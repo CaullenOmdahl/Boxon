@@ -186,6 +186,7 @@ BOXON_BACKEND=vulkan boxon.exe run <path/to/target.exe> --execute --console seri
 ```
 
 - **Backend Selection:** `BOXON_BACKEND=vulkan` (default fast path) or `BOXON_BACKEND=d3d12` (`vkd3d-proton` oracle path with `WINEDLLOVERRIDES="d3d12,d3d12core,dxgi,d3dcompiler_47=n"` and external `VKD3D_SHADER_CACHE_PATH`).
+- **GPU Selection (`vulkan` path):** `BOXON_GPU=pci:0000:03:00.0` or `[gpu] device` in `boxon.toml` picks the GPU by PCI address, device UUID or name; by default the first discrete GPU able to run the engine, else an integrated one. `boxon config` lists the GPUs and the choice ([docs/gpu-selection.md](docs/gpu-selection.md)).
 - **Input & Overlay:** XInput controllers, DualSense / DualSense Edge (USB or Bluetooth HID), keyboard fallback (`WASD`/`IJKL` sticks, arrows D-pad, `Enter`/`O` A/B, `Backspace`/`X`/`Y` face buttons, `Q`/`E`/`Z`/`C` shoulders/triggers, `Esc`/`Tab` Menu/View), **`Alt+Enter` / `F11`** for borderless fullscreen, and **`F10` / 250 ms `View + Menu` hold** for the in-runtime Quality Overlay.
 - **CLI Utilities:** `inspect`, `census`, `translate`, `warm`, `config` (details in [docs/architecture.md](docs/architecture.md) and [docs/direct-vulkan-backend.md](docs/direct-vulkan-backend.md)).
 

@@ -6,6 +6,7 @@
 //! to the GPU as a `VkBuffer` with a device address. See README.md.
 
 mod freelist;
+pub mod gpusel;
 pub mod lookup;
 mod bindlog;
 /// The bind log (`UMEM_BINDLOG`) for the renderer's own lines on the same clock (`bindlog_line`).
@@ -119,8 +120,10 @@ pub struct Config {
     pub vram_headroom: u64,
     /// Artificial cap on VRAM bytes this library holds (tests, or a hard budget).
     pub vram_limit: Option<u64>,
-    /// Index into the physical device list; default: first discrete GPU.
-    pub device_index: Option<usize>,
+    /// The GPU to use: a `gpusel` selector as the user wrote it (PCI address, device UUID or a piece
+    /// of the name; `BOXON_GPU`, boxon.toml `[gpu] device`), never a list position. None: the first
+    /// discrete GPU able to run the engine, else the first able integrated one (`gpusel::choose`).
+    pub gpu: Option<String>,
     /// Enable every Vulkan 1.0-1.3 feature the device offers (a renderer shares this device).
     pub full_features: bool,
     /// Place EVERY commit in this kind whatever was asked (`UMEM_PLACE=gtt|gttwc|vram` set it until the
@@ -138,7 +141,7 @@ impl Default for Config {
             vram_headroom: GIB,
             // The title's cap comes from the PE at init (boxon-hle umem.rs `TITLE_VRAM_MAX`; was `UMEM_VRAM_MAX_MB`).
             vram_limit: None,
-            device_index: None,
+            gpu: None,
             full_features: false,
             force_kind: None,
             log: Arc::new(|s| eprintln!("umem: {s}")),
@@ -693,11 +696,14 @@ impl Memory {
             let instance = entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(&iexts), None)?;
             if va_report { bindlog::attach(&entry, &instance); }
             let pdevs = instance.enumerate_physical_devices()?;
-            let pdev = match cfg.device_index {
-                Some(i) => *pdevs.get(i).ok_or(Error::Setup("no such device".into()))?,
-                None => *pdevs.iter().find(|p| instance.get_physical_device_properties(**p).device_type
-                    == vk::PhysicalDeviceType::DISCRETE_GPU).ok_or(Error::Setup("no discrete GPU".into()))?,
-            };
+            // The device (gpusel.rs, docs/gpu-selection.md): the list and the choice, logged once per Memory.
+            let needs = gpusel::Needs::umem(cfg.full_features);
+            let gpus: Vec<gpusel::GpuInfo> = pdevs.iter().map(|&p| gpusel::describe(&instance, p)).collect();
+            for g in &gpus { (cfg.log)(&format!("gpu: {}", g.line(needs))); }
+            let sel = gpusel::Selector::parse_setting(cfg.gpu.as_deref()).map_err(Error::Setup)?;
+            let choice = gpusel::choose(&gpus, sel.as_ref(), needs).map_err(Error::Setup)?;
+            (cfg.log)(&format!("gpu: using {}", choice.explain(&gpus, sel.as_ref(), needs)));
+            let pdev = pdevs[choice.index];
             let avail = instance.enumerate_device_extension_properties(pdev)?;
             let has = |n: &std::ffi::CStr| avail.iter().any(|e| e.extension_name_as_c_str().map(|x| x == n).unwrap_or(false));
             let mut exts = vec![];

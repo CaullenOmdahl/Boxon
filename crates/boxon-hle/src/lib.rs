@@ -37,6 +37,21 @@ pub fn is_vulkan_backend() -> bool {
     })
 }
 
+/// The direct Vulkan engine's GPU list and the device it would run on for `selector` (boxon-core
+/// `Config::gpu`; None: `BOXON_GPU`), as text or JSON, for `boxon config` (docs/gpu-selection.md).
+/// Err when it cannot be asked: off Wine, or without a current unix library.
+pub fn gpu_report(selector: Option<&str>, json: bool) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        modules::vk_hle::umem::gpu_report(selector, json)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (selector, json);
+        Err("the direct Vulkan engine runs only in the Windows build, under Wine/Proton".into())
+    }
+}
+
 /// Sets the active console profile on both D3D12 and Vulkan GPU crates.
 pub fn set_console(c: console::Console) {
     boxon_gpu::console::set(c);

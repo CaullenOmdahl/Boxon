@@ -23,8 +23,20 @@ pub struct Config {
     pub data_dir: PathBuf,
     /// Additional target binaries / homebrew test workloads used to exercise platform-level code.
     pub test_titles: Vec<PathBuf>,
+    /// The GPU the direct Vulkan engine runs on (`BOXON_GPU`, else `[gpu] device`); None: its default.
+    pub gpu: Option<GpuSetting>,
     /// The config file that was read, if any.
     pub source: Option<PathBuf>,
+}
+
+/// A GPU named by the user. The engine's unix side parses and matches it (greenfield/umem/src/gpusel.rs,
+/// docs/gpu-selection.md): a PCI address (`pci:0000:03:00.0`), a device UUID (`uuid:...`) or a piece of
+/// the device name (`name:780M`); `auto` is the default rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpuSetting {
+    pub selector: String,
+    /// Where it was set: `BOXON_GPU` or `config file`.
+    pub from: &'static str,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -32,6 +44,14 @@ pub struct Config {
 struct FileConfig {
     #[serde(default)]
     paths: FilePaths,
+    #[serde(default)]
+    gpu: FileGpu,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileGpu {
+    device: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -79,7 +99,7 @@ impl Config {
             }
             None => (None, FileConfig::default()),
         };
-        Self::resolve(parsed.paths, source, |k| {
+        let env = |k: &str| {
             let suffix = k
                 .strip_prefix("BOXON_")
                 .or_else(|| k.strip_prefix("VICTORY_"))
@@ -87,7 +107,10 @@ impl Config {
             std::env::var_os(format!("BOXON_{suffix}"))
                 .filter(|v| !v.is_empty())
                 .or_else(|| std::env::var_os(format!("VICTORY_{suffix}")).filter(|v| !v.is_empty()))
-        })
+        };
+        let mut cfg = Self::resolve(parsed.paths, source, env)?;
+        cfg.gpu = resolve_gpu(parsed.gpu.device, env);
+        Ok(cfg)
     }
 
     fn resolve(
@@ -118,6 +141,7 @@ impl Config {
             cache_dir,
             data_dir,
             test_titles,
+            gpu: None,
             source,
         })
     }
@@ -139,6 +163,24 @@ impl Config {
     pub fn data_subdir(&self, sub: &str) -> Result<PathBuf> {
         subdir(&self.data_dir, sub)
     }
+}
+
+/// `BOXON_GPU`, else the file's `[gpu] device`; blanks are unset.
+fn resolve_gpu(
+    file: Option<String>,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<GpuSetting> {
+    let set = |v: String| Some(v.trim().to_owned()).filter(|v| !v.is_empty());
+    if let Some(selector) = env("BOXON_GPU").and_then(|v| set(v.to_string_lossy().into_owned())) {
+        return Some(GpuSetting {
+            selector,
+            from: "BOXON_GPU",
+        });
+    }
+    file.and_then(set).map(|selector| GpuSetting {
+        selector,
+        from: "config file",
+    })
 }
 
 fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
@@ -286,6 +328,40 @@ mod tests {
         let text = include_str!("../../../boxon.example.toml");
         let parsed: FileConfig = toml::from_str(text).unwrap();
         assert!(parsed.paths.game_dir.is_some());
+        // The [gpu] example, uncommented, parses too.
+        let gpu = text.replace("# device = ", "device = ");
+        let parsed: FileConfig = toml::from_str(&gpu).unwrap();
+        assert_eq!(parsed.gpu.device.as_deref(), Some("pci:0000:03:00.0"));
+    }
+
+    #[test]
+    fn gpu_setting_env_overrides_file_and_blanks_are_unset() {
+        let file = || Some("name:780M".to_owned());
+        let none = |_: &str| None;
+        assert_eq!(
+            resolve_gpu(file(), none),
+            Some(GpuSetting {
+                selector: "name:780M".into(),
+                from: "config file"
+            })
+        );
+        let env = |k: &str| (k == "BOXON_GPU").then(|| OsString::from(" pci:0000:03:00.0 "));
+        assert_eq!(
+            resolve_gpu(file(), env),
+            Some(GpuSetting {
+                selector: "pci:0000:03:00.0".into(),
+                from: "BOXON_GPU"
+            })
+        );
+        let blank = |k: &str| (k == "BOXON_GPU").then(|| OsString::from("  "));
+        assert_eq!(resolve_gpu(file(), blank).unwrap().from, "config file");
+        assert_eq!(resolve_gpu(Some("   ".into()), none), None);
+        assert_eq!(resolve_gpu(None, none), None);
+    }
+
+    #[test]
+    fn unknown_gpu_keys_are_refused() {
+        assert!(toml::from_str::<FileConfig>("[gpu]\nindex = 1\n").is_err());
     }
 
     #[test]

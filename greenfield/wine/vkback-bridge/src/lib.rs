@@ -76,8 +76,19 @@ extern "C" fn hello(args: *mut c_void) -> i32 {
         c.o[0] = unsafe { GetCurrentProcessId() } as u64;
         c.o[1] = unsafe { GetCurrentThreadId() } as u64;
     }
+    c.o[2] = LIVE_OP_COUNT as u64;
     c.ret = 0;
     0
+}
+
+/// `len` bytes of UTF-8 at `at` in this process (a string the PE side passed), None for a null pointer.
+fn pe_text(at: u64, len: u64) -> Option<String> {
+    if at == 0 {
+        return None;
+    }
+    // SAFETY: the PE side passes a pointer to `len` bytes it keeps alive for the call.
+    let b = unsafe { std::slice::from_raw_parts(at as *const u8, len as usize) };
+    Some(String::from_utf8_lossy(b).into_owned())
 }
 
 extern "C" fn create_bo(args: *mut c_void) -> i32 {
@@ -150,6 +161,7 @@ extern "C" fn init(args: *mut c_void) -> i32 {
     let mut cfg = Config::default();
     // vkback renders on this device: every feature, and the surface extensions.
     cfg.full_features = true;
+    cfg.gpu = pe_text(c.a[4], c.a[5]).or_else(umem::gpusel::env_selector);
     if c.a[1] != 0 { cfg.vram_limit = Some(c.a[1]); }
     if c.a[2] != 0 { cfg.chunk_size = c.a[2]; }
     cfg.log = std::sync::Arc::new(|s| eprintln!("umem: {s}"));
@@ -368,7 +380,46 @@ const FUNCS: [Entry; LIVE_OP_COUNT] = [
     hello, create_bo, map_fd, close_fd, init, commit, commit_attr, view, unview, decommit, protect,
     pool_create, pool_view, pool_release, pool_destroy, pool_kind, locate, stats,
     budget, gpu_copy, gpu_fill, last_error, live_events, live_stats, live_done, live_guards, cpu_read_slow, live_window, live_remap, live_remaps, live_hotkey, live_frame, live_overlay,
+    gpu_report,
 ];
+
+/// `OP_GPU_REPORT`: the device list and the choice `init` would make (same needs: umem with vkback on it).
+extern "C" fn gpu_report(args: *mut c_void) -> i32 {
+    let c = unsafe { &mut *(args as *mut Call) };
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let sel = pe_text(c.a[2], c.a[3]).or_else(umem::gpusel::env_selector);
+        let notes = forget_device_select();
+        let devs = match umem::gpusel::list() {
+            Ok(d) => d,
+            Err(e) => {
+                *LAST_ERROR.lock().unwrap_or_else(|p| p.into_inner()) = e;
+                return -5;
+            }
+        };
+        let text = umem::gpusel::report(&devs, sel.as_deref(), umem::gpusel::Needs::umem(true), &notes, c.a[4] == 1);
+        if c.a[0] != 0 && text.len() as u64 <= c.a[1] {
+            // SAFETY: the PE side's buffer of a1 bytes, alive for the call.
+            unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), c.a[0] as *mut u8, text.len()) };
+        }
+        text.len() as i64
+    }));
+    c.ret = r.unwrap_or(-999);
+    0
+}
+
+/// Removes what makes Mesa's device-select layer hide or reorder devices (`DRI_PRIME`, also with `!`;
+/// `MESA_VK_DEVICE_SELECT*`), so the report lists every device; one note per variable that was set.
+fn forget_device_select() -> Vec<String> {
+    let names: Vec<String> = std::env::vars_os()
+        .filter_map(|(k, _)| k.into_string().ok())
+        .filter(|k| k == "DRI_PRIME" || k.starts_with("MESA_VK_DEVICE_SELECT"))
+        .collect();
+    names.into_iter().map(|k| {
+        let v = std::env::var_os(&k).unwrap_or_default();
+        std::env::remove_var(&k);
+        format!("{k}={} was set; ignored for this list (a run with it set may see fewer devices, in another order)", v.to_string_lossy())
+    }).collect()
+}
 
 pub const fn funcs_ptr() -> &'static [Entry; LIVE_OP_COUNT] {
     &FUNCS

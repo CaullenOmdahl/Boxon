@@ -46,8 +46,8 @@ mod codes {
     include!("../../../../../greenfield/wine/codes.rs");
 }
 use codes::{
-    Call, OP_BUDGET, OP_COMMIT_ATTR, OP_CPU_READ_SLOW, OP_DECOMMIT, OP_INIT, OP_LAST_ERROR, OP_POOL_CREATE, OP_POOL_KIND,
-    OP_POOL_RELEASE, OP_POOL_VIEW, OP_STATS, OP_UNVIEW,
+    Call, OP_BUDGET, OP_COMMIT_ATTR, OP_CPU_READ_SLOW, OP_DECOMMIT, OP_GPU_REPORT, OP_HELLO, OP_INIT, OP_LAST_ERROR,
+    OP_POOL_CREATE, OP_POOL_KIND, OP_POOL_RELEASE, OP_POOL_VIEW, OP_STATS, OP_UNVIEW,
 };
 pub(crate) use codes::GpuPoolOp;
 
@@ -115,6 +115,18 @@ fn client() -> Option<&'static Client> {
 /// (~3,031 MB total working set).
 const TITLE_VRAM_MAX: u64 = 3584 * MIB;
 
+/// The GPU selector for the direct Vulkan engine (boxon-core `Config::gpu`: `BOXON_GPU`, else boxon.toml
+/// `[gpu] device`), as the user wrote it: umem parses it on the unix side (greenfield/umem/src/gpusel.rs).
+fn configured_gpu() -> Option<String> {
+    match boxon_core::Config::load() {
+        Ok(c) => c.gpu.map(|g| g.selector),
+        Err(e) => {
+            tracing::warn!("umem: config not read ({e:#}); GPU selector from BOXON_GPU only");
+            boxon_core::env::var("BOXON_GPU").filter(|v| !v.trim().is_empty())
+        }
+    }
+}
+
 fn load() -> Option<Client> {
     let (dispatch, funcs) = boxon_gpu_vk::unixgate::open_vkback()?;
     let c = Client {
@@ -131,7 +143,14 @@ fn load() -> Option<Client> {
     // objects was cut where the first ends (vk39: 1.26M views over 4 MiB cut); it cost nothing (vk51 16.3 fps
     // against vk34 16.0 fps, geometry.md, round 4).
     init.a[1] = TITLE_VRAM_MAX;
-    // SAFETY: `init` outlives the synchronous call through `unixgate`.
+    // The GPU (docs/gpu-selection.md): umem logs the device list and its choice; a selector naming a device
+    // that cannot run the engine, or no able device at all, fails init with the reason (last_error).
+    let gpu = configured_gpu();
+    if let Some(g) = &gpu {
+        init.a[4] = g.as_ptr() as u64;
+        init.a[5] = g.len() as u64;
+    }
+    // SAFETY: `init` and `gpu` outlive the synchronous call through `unixgate`.
     let st = unsafe { boxon_gpu_vk::unixgate::dispatch(c.dispatch, c.funcs, OP_INIT, (&raw mut init).cast()) };
     if st != 0 || init.ret != 0 {
         tracing::warn!(
@@ -150,6 +169,34 @@ fn load() -> Option<Client> {
     std::thread::Builder::new().name("umem-summary".into()).spawn(summary).ok();
     super::cpuprobe::start();
     Some(c)
+}
+
+/// The direct Vulkan engine's GPU list and the device it would choose for `selector` (None: the unix
+/// side reads `BOXON_GPU`), as text or JSON (umem gpusel `report`), for `boxon config`.
+pub fn gpu_report(selector: Option<&str>, json: bool) -> Result<String, String> {
+    let Some((dispatch, funcs)) = boxon_gpu_vk::unixgate::open_vkback() else {
+        return Err("the direct Vulkan unix bridge could not be opened".into());
+    };
+    let c = Client { dispatch, funcs, max_alloc: 0, max_total: 0 };
+    let hello = call(&c, OP_HELLO, &[]);
+    if hello.ret != 0 || hello.o[2] <= u64::from(OP_GPU_REPORT) {
+        return Err("the Vulkan bridge has no GPU report (an older build, or umem-unix): rebuild and reinstall libvkback_unix.so".into());
+    }
+    let (sp, sl) = selector.map_or((0, 0), |s| (s.as_ptr() as u64, s.len() as u64));
+    let mut cap = 16 * 1024;
+    loop {
+        let mut buf = vec![0u8; cap];
+        let r = call(&c, OP_GPU_REPORT, &[buf.as_mut_ptr() as u64, cap as u64, sp, sl, u64::from(json)]);
+        if r.ret < 0 {
+            return Err(format!("GPU report failed ({}): {}", r.ret, last_error(&c)));
+        }
+        let n = r.ret as usize;
+        if n <= cap {
+            buf.truncate(n);
+            return Ok(String::from_utf8_lossy(&buf).into_owned());
+        }
+        cap = n;
+    }
 }
 
 /// The checked entry point for CPU reads of title memory by our own code (HLE): false when part

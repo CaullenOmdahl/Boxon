@@ -10,7 +10,8 @@ pub struct Call {
     pub ret: i64,
 }
 
-/// o0 = Linux pid, o1 = tid.
+/// o0 = Linux pid, o1 = tid, o2 = entries in this library's call table. Wine does not bounds-check
+/// a call code, so check o2 before a call the library may predate (0: older than `OP_GPU_REPORT`).
 pub const OP_HELLO: u32 = 0;
 /// a0 = domain (2 GTT, 4 VRAM), a1 = size; ret = dma-buf fd (raw amdgpu, no umem involved).
 pub const OP_CREATE_BO: u32 = 1;
@@ -18,7 +19,9 @@ pub const OP_CREATE_BO: u32 = 1;
 pub const OP_MAP_FD: u32 = 2;
 /// a0 = fd.
 pub const OP_CLOSE_FD: u32 = 3;
-/// a1 = vram_limit (0 = none), a2 = chunk_size (0 = default). o0 = device bias (0 until the first window
+/// a1 = vram_limit (0 = none), a2 = chunk_size (0 = default), a4 = pointer to the GPU selector (UTF-8,
+/// umem `Config::gpu`: boxon.toml `[gpu] device` or `BOXON_GPU`, resolved by the PE side), a5 = its length
+/// (a4 = 0: none given; the unix side reads `BOXON_GPU` itself). o0 = device bias (0 until the first window
 /// is made), o1 = 1 if capture/replay. (a0 bit 0 and a3 chose the sparse mode and its bias until flatimpl.)
 pub const OP_INIT: u32 = 4;
 /// a0 = kind (0 Vram, 1 GttCached, 2 GttWriteCombined), a1 = addr, a2 = len, a3 = prot (0 none, 1 r, 2 rw).
@@ -126,8 +129,15 @@ pub const OP_LIVE_FRAME: u32 = 31;
 /// a0 = command (0 = sync, 1 = nav action in a1, 2 = storage path ptr in a1 / len in a2).
 /// o0 = 1 if overlay open, o1 = live render scale f32 bits (0 = default), o2 = live fps limit (u32::MAX = default), o3 = upscaler kind (0 = default).
 pub const OP_LIVE_OVERLAY: u32 = 32;
+/// The GPU list and the device the engine would choose (umem gpusel `report`), for `boxon config`
+/// (vkback-unix only; check `OP_HELLO` o2 first). a0 = pointer to a buffer, a1 = its capacity, a2 = pointer
+/// to the GPU selector (UTF-8; 0 = none given, read `BOXON_GPU`), a3 = its length, a4 = 1 for JSON, else
+/// text. ret = the report's length in bytes (written only when it fits: call again with a bigger buffer),
+/// negative = error (OP_LAST_ERROR). Removes `DRI_PRIME` and `MESA_VK_DEVICE_SELECT*` from the process
+/// environment first so the list is complete: call it only in a process that runs no title.
+pub const OP_GPU_REPORT: u32 = 33;
 /// Entries of vkback-unix's call table (every call above).
-pub const LIVE_OP_COUNT: usize = OP_LIVE_OVERLAY as usize + 1;
+pub const LIVE_OP_COUNT: usize = OP_GPU_REPORT as usize + 1;
 /// Entries of umem-unix's call table: OP_HELLO..=OP_LAST_ERROR; the OP_LIVE_* calls are vkback-unix's
 /// only. Both counts derive from the last call of their table, and each table's array type
 /// (`[Entry; N]`) makes a missing or extra entry a build error. (OP_COUNT 27 was hand-kept,

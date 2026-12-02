@@ -17,3 +17,12 @@ game_dir = 'D:\boxon-data\target'
 # Additional homebrew test workloads / D3D12.X binaries used to test platform-level code.
 # env: BOXON_TEST_TITLES (separated by ';')
 test_titles = []
+
+[gpu]
+# The GPU the direct Vulkan engine (BOXON_BACKEND=vulkan) runs on. Name it the way `boxon config`
+# lists it: its PCI address (pci:0000:03:00.0), its device UUID (uuid:...), or a piece of its name
+# (name:780M); never a position in the list, which changes between boots. Unset or 'auto': the first
+# discrete GPU able to run the engine, else an integrated one. A named GPU that is not present (an
+# unplugged eGPU) falls back to that rule with a warning. The D3D12 path does not read it yet.
+# See docs/gpu-selection.md.   env: BOXON_GPU
+# device = 'pci:0000:03:00.0'

@@ -139,8 +139,13 @@ enum Command {
         #[arg(last = true)]
         title_args: Vec<String>,
     },
-    /// Show the resolved configuration and check it.
-    Config,
+    /// Show the resolved configuration and check it, with the GPUs the direct
+    /// Vulkan engine sees and the one it would run on (docs/gpu-selection.md).
+    Config {
+        /// Print only the GPU list and choice, as JSON (for a front end).
+        #[arg(long)]
+        gpu_json: bool,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -217,7 +222,7 @@ fn main() -> Result<()> {
             console,
             title_args,
         } => run::run(&exe, unimplemented, strict, execute, console, &title_args),
-        Command::Config => show_config(),
+        Command::Config { gpu_json } => show_config(gpu_json),
     }
 }
 
@@ -238,8 +243,15 @@ fn parse_lanes(s: &str) -> Result<(u32, u32), String> {
     Ok((a, b))
 }
 
-fn show_config() -> Result<()> {
+fn show_config(gpu_json: bool) -> Result<()> {
     let cfg = boxon_core::Config::load()?;
+    let gpu = cfg.gpu.as_ref().map(|g| g.selector.as_str());
+    if gpu_json {
+        let report =
+            boxon_hle::gpu_report(gpu, true).map_err(|e| anyhow::anyhow!("GPU report: {e}"))?;
+        print!("{report}");
+        return Ok(());
+    }
     let status = |p: &Option<PathBuf>| match p {
         Some(p) if p.exists() => format!("{}", p.display()),
         Some(p) => format!("{}  (does not exist)", p.display()),
@@ -256,6 +268,18 @@ fn show_config() -> Result<()> {
     println!("data_dir    : {}", cfg.data_dir.display());
     for t in &cfg.test_titles {
         println!("test_title  : {}", status(&Some(t.clone())));
+    }
+    match &cfg.gpu {
+        Some(g) => println!("gpu.device  : {}  (from {})", g.selector, g.from),
+        None => println!(
+            "gpu.device  : (not set: the first discrete GPU able to run the engine, else an integrated one)"
+        ),
+    }
+    // Asks the engine's unix library: the same list and rule a run uses. Enumerating wakes a
+    // runtime-suspended GPU for a few seconds.
+    match boxon_hle::gpu_report(gpu, false) {
+        Ok(report) => print!("{report}"),
+        Err(e) => println!("gpu         : (list unavailable: {e})"),
     }
     for p in cfg
         .game_dir

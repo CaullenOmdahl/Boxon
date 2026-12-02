@@ -1,0 +1,109 @@
+# GPU selection for the direct Vulkan engine
+
+> **Scope:** `BOXON_BACKEND=vulkan` (umem's device and the vkback renderer on it, plus vkback's own
+> device in the replay tools). The D3D12 path still takes DXGI's high-performance adapter and does
+> not read this setting.
+> **Code:** `greenfield/umem/src/gpusel.rs` (selection, report), `umem::Memory::new`,
+> `vkback::dev::Dev::new`, `greenfield/wine/*-unix` (`OP_INIT`, `OP_GPU_REPORT`),
+> `crates/boxon-hle/src/modules/vk_hle/umem.rs` (passes the setting), `boxon config`.
+
+## Setting
+
+| Where | Key |
+|---|---|
+| Environment (wins) | `BOXON_GPU=<selector>` |
+| `boxon.toml` | `[gpu]` `device = '<selector>'` |
+
+A selector names one device the way `boxon config` lists it:
+
+| Form | Example | Matches |
+|---|---|---|
+| PCI address | `pci:0000:03:00.0`, `03:00.0`, `pci-0000_03_00_0` (DRI_PRIME's form) | VK_EXT_pci_bus_info, exactly |
+| Device UUID | `uuid:00000000-0300-0000-0000-000000000000` (32 hex digits; dashes optional) | `deviceUUID`, exactly |
+| Name | `name:780M`, or any other text | a case-insensitive piece of the device name |
+| Default | unset, blank or `auto` | the rule below |
+
+A bare number (`0`, `1`) is refused: a position in Vulkan's device list changes with drivers,
+layers and hot-plugged GPUs. Use `name:1` to match a name that is a number.
+
+Prefer the PCI address. On RADV the UUID is built from the PCI address, so the two are equal; on
+NVIDIA the UUID belongs to the card and survives moving it to another slot. A name that matches
+several devices (two identical cards) takes the first one able to run the engine, and the log says
+which selector picks the other.
+
+## Rule
+
+1. A selector that matches a device able to run the engine: that device.
+2. A selector that matches only devices that cannot run it: **error**, naming each one and what it
+   lacks. The engine does not switch to another GPU behind the user's back.
+3. A selector that matches nothing (an unplugged eGPU, a card moved to another slot): the default
+   rule, with a warning in the log and in `boxon config`.
+4. Default: the first **discrete** GPU able to run the engine, else the first **integrated** one
+   (APU laptops, desktops without a card, a discrete GPU that lacks a requirement). CPU and virtual
+   devices are never taken unless a selector names them.
+5. Nothing able: **error** listing every device and what it lacks.
+
+"Able to run the engine" is a fixed list of hard requirements (`gpusel::Caps::missing`):
+
+- always: Vulkan 1.3, a graphics+compute queue family;
+- umem (title memory): `VK_KHR_external_memory_fd`, `VK_EXT_external_memory_dma_buf`,
+  `sparseBinding` + `sparseResidencyBuffer`, a non-graphics queue family with sparse binding,
+  `bufferDeviceAddressCaptureReplay`;
+- the renderer (vkback): `VK_EXT_descriptor_buffer`, `VK_EXT_robustness2`, `VK_EXT_mesh_shader`.
+
+Which devices meet them is whatever the driver reports, not a table kept here: `boxon config` shows
+it per device ("can run the engine", or what it lacks).
+
+## Log
+
+umem logs every device once when it starts (`umem: gpu: ...` on the unix side's stderr, in the
+Proton log), then the choice and why:
+
+```text
+umem: gpu: AMD Radeon RX 6800 (RADV NAVI21) | discrete | 1002:73bf | radv | 0000:0b:00.0 | uuid 00000000-0b00-0000-0000-000000000000 | 16.0 GiB local | can run the engine
+umem: gpu: using AMD Radeon RX 6800 (RADV NAVI21) (discrete, 0000:0b:00.0): the first discrete GPU able to run the engine
+```
+
+Columns: name, type, vendor:device id, driver, PCI address, UUID, largest device-local heap, and
+either "can run the engine" or what it lacks. vkback's replay tools print the same lines
+(`vkback: gpu: ...`). When umem cannot start, the PE side's `umem: init failed` warning carries the
+reason.
+
+## `boxon config`
+
+Run under Wine/Proton, `boxon config` asks the engine's unix library (`libvkback_unix.so`,
+`OP_GPU_REPORT`) for the same list and rule a run uses, without creating a device:
+
+```text
+gpu.device  : 0b:00.0  (from BOXON_GPU)
+gpu         : AMD Radeon RX 6800 (RADV NAVI21) | discrete | ... | can run the engine
+gpu chosen  : AMD Radeon RX 6800 (RADV NAVI21) (discrete, 0000:0b:00.0): named by GPU selector pci:0000:0b:00.0
+```
+
+`boxon config --gpu-json` prints only that report as one JSON object, for a front end:
+
+```json
+{"selector": "0b:00.0", "selector_parsed": "pci:0000:0b:00.0", "selector_unmatched": false,
+ "devices": [{"name": "...", "type": "discrete", "vendor_id": "1002", "device_id": "73bf",
+              "driver": "radv", "pci": "0000:0b:00.0", "uuid": "...", "local_heap_bytes": 17163091968,
+              "select_with": "pci:0000:0b:00.0", "missing": []}],
+ "chosen": 0, "reason": "...", "error": null, "notes": []}
+```
+
+`select_with` is the selector to store for that device; `chosen` is a position in this report's
+`devices` only (never store it); `error` is set, and `chosen` null, when no device would be used.
+
+For the list, the report removes `DRI_PRIME` and `MESA_VK_DEVICE_SELECT*` from its own process
+environment, so Mesa's device-select layer neither hides nor reorders devices, and adds a `notes`
+entry for each one that was set (a run with them set may see fewer devices).
+`MESA_VK_DEVICE_SELECT=list` is the exception: Wine's own startup enumerates Vulkan devices before
+boxon runs, and the layer prints the list and exits there.
+
+Enumerating Vulkan devices opens every GPU's render node, which wakes a runtime-suspended discrete
+GPU for a few seconds. Under Wine that already happens when the prefix starts (the `=list` case
+above shows Wine's processes enumerating), so the report adds little; still, a front end should not
+run it in a loop, and should not start Wine just to show the list when the user is not choosing.
+
+Off Wine, or with a unix library built before this change, `boxon config` says the list is
+unavailable and why (`OP_HELLO` reports the size of the library's call table, so an older library
+is detected instead of called out of bounds).

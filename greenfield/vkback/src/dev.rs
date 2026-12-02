@@ -58,12 +58,18 @@ impl Dev {
             let entry = umem::load_entry().map_err(|e| e.to_string())?;
             let app = vk::ApplicationInfo::default().api_version(vk::make_api_version(0, 1, 3, 0));
             let instance = entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None).map_err(e)?;
-            let phys = instance
-                .enumerate_physical_devices()
-                .map_err(e)?
-                .into_iter()
-                .find(|&p| instance.get_physical_device_properties(p).device_type == vk::PhysicalDeviceType::DISCRETE_GPU)
-                .ok_or("no discrete GPU")?;
+            // The device: `BOXON_GPU` names one (PCI address, UUID, a piece of the name), else the first
+            // discrete GPU able to render, else an able integrated one (umem gpusel.rs, docs/gpu-selection.md).
+            let pdevs = instance.enumerate_physical_devices().map_err(e)?;
+            let needs = umem::gpusel::Needs::RENDERER;
+            let gpus: Vec<umem::gpusel::GpuInfo> = pdevs.iter().map(|&p| umem::gpusel::describe(&instance, p)).collect();
+            for g in &gpus {
+                eprintln!("vkback: gpu: {}", g.line(needs));
+            }
+            let sel = umem::gpusel::Selector::parse_setting(umem::gpusel::env_selector().as_deref())?;
+            let choice = umem::gpusel::choose(&gpus, sel.as_ref(), needs)?;
+            eprintln!("vkback: gpu: using {}", choice.explain(&gpus, sel.as_ref(), needs));
+            let phys = pdevs[choice.index];
             let props = instance.get_physical_device_properties(phys);
             let name = props.device_name_as_c_str().map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
             let family = instance
