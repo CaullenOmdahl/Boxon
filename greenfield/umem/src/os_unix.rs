@@ -1,0 +1,178 @@
+//! Unix (`mmap` + `dma-buf`) platform backend for `umem`.
+
+use crate::lookup::PAGE;
+use crate::{memreport, os_err, Error, Kind, Memory, Prot, RawChunk, Result};
+use ash::vk;
+
+pub(crate) type ExtDev = ash::khr::external_memory_fd::Device;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OsHandle(pub(crate) i32);
+
+impl OsHandle {
+    pub(crate) fn dummy() -> Self { Self(-1) }
+    pub(crate) fn can_alias(&self) -> bool { self.0 >= 0 }
+    pub(crate) fn needs_sync_reap(&self) -> bool { false }
+    #[cfg(test)]
+    pub(crate) fn fake(id: i32) -> Self { Self(id) }
+}
+
+pub(crate) fn prot_bits(p: Prot) -> i32 {
+    match p {
+        Prot::None => libc::PROT_NONE,
+        Prot::Read => libc::PROT_READ,
+        Prot::ReadWrite => libc::PROT_READ | libc::PROT_WRITE,
+    }
+}
+
+pub(crate) unsafe fn load_entry() -> Result<ash::Entry> {
+    ash::Entry::load().map_err(|e| Error::Setup(format!("vulkan loader: {e}")))
+}
+
+pub(crate) fn instance_surface_exts() -> [&'static std::ffi::CStr; 2] {
+    [ash::khr::surface::NAME, ash::khr::xcb_surface::NAME]
+}
+
+pub(crate) fn create_ext_dev(instance: &ash::Instance, device: &ash::Device) -> ExtDev {
+    ash::khr::external_memory_fd::Device::new(instance, device)
+}
+
+pub(crate) fn probe_device(_device: &ash::Device, _ext: &mut ExtDev, _types: &[Option<u32>; 3]) {}
+
+pub(crate) fn supports_host_alias(_mem: &Memory) -> bool { true }
+
+pub(crate) unsafe fn map_view(handle: &OsHandle, off: u64, len: u64, at: usize, prot: Prot) -> Result<()> {
+    let _t = crate::span!("sys mmap");
+    let p = libc::mmap(at as *mut _, len as usize, prot_bits(prot),
+        libc::MAP_SHARED | libc::MAP_FIXED, handle.0, off as libc::off_t);
+    if p == libc::MAP_FAILED { return Err(os_err()); }
+    Ok(())
+}
+
+/// Replace `[at, at+len)` by an inaccessible reservation.
+pub(crate) unsafe fn map_none(at: usize, len: u64) {
+    let _t = crate::span!("sys map_none");
+    libc::mmap(at as *mut _, len as usize, libc::PROT_NONE,
+        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED | libc::MAP_NORESERVE, -1, 0);
+}
+
+pub(crate) unsafe fn protect_range(at: usize, len: usize, prot: Prot) -> Result<()> {
+    let _t = crate::span!("sys mprotect");
+    if libc::mprotect(at as *mut _, len, prot_bits(prot)) != 0 {
+        return Err(os_err());
+    }
+    Ok(())
+}
+
+pub(crate) unsafe fn read_backing(handle: &OsHandle, off: u64, out: &mut [u8]) -> Result<()> {
+    let (base, pre) = (off / PAGE * PAGE, (off % PAGE) as usize);
+    let _t = crate::span!("sys read_backing");
+    let p = libc::mmap(std::ptr::null_mut(), out.len() + pre, libc::PROT_READ,
+        libc::MAP_SHARED, handle.0, base as libc::off_t);
+    if p == libc::MAP_FAILED { return Err(os_err()); }
+    std::ptr::copy_nonoverlapping((p as *const u8).add(pre), out.as_mut_ptr(), out.len());
+    libc::munmap(p, out.len() + pre);
+    Ok(())
+}
+
+pub(crate) unsafe fn hash_sample(handle: &OsHandle, off: u64, len: usize) -> Option<u64> {
+    let (base, pre) = (off / PAGE * PAGE, (off % PAGE) as usize);
+    let p = libc::mmap(std::ptr::null_mut(), len + pre, libc::PROT_READ,
+        libc::MAP_SHARED, handle.0, base as libc::off_t);
+    if p == libc::MAP_FAILED { return None; }
+    let h = crate::content_hash((p as *const u8).add(pre), len);
+    libc::munmap(p, len + pre);
+    Some(h)
+}
+
+pub(crate) unsafe fn release_handle(handle: OsHandle) {
+    if handle.0 >= 0 {
+        libc::close(handle.0);
+    }
+}
+
+/// Reserve address space (PROT_NONE). With `at`, exactly there or fail.
+pub fn reserve(at: Option<usize>, len: u64) -> Result<usize> {
+    let (hint, extra) = match at { Some(a) => (a, libc::MAP_FIXED_NOREPLACE), None => (0, 0) };
+    let p = unsafe {
+        libc::mmap(hint as *mut _, len as usize, libc::PROT_NONE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | extra, -1, 0)
+    };
+    if p == libc::MAP_FAILED { return Err(os_err()); }
+    if let Some(a) = at {
+        if p as usize != a {
+            unsafe { libc::munmap(p, len as usize) };
+            return Err(Error::Overlap);
+        }
+    }
+    Ok(p as usize)
+}
+
+pub(crate) fn now_ns() -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+
+pub(crate) fn abort_process() {
+    // SIGKILL, not abort(): under Wine a SIGABRT on a thread of the unix library goes into Wine's
+    // own signal handler, which may turn it into an exception the title catches and runs on.
+    unsafe {
+        libc::kill(libc::getpid(), libc::SIGKILL);
+    }
+}
+
+pub(crate) fn is_committed_private(_addr: usize, _len: u64) -> bool {
+    false
+}
+
+pub(crate) fn check_cpu_view_range(_addr: usize, _len: u64, _off: u64) -> Result<()> {
+    Ok(())
+}
+
+pub(crate) fn needs_64k_suballoc() -> bool {
+    false
+}
+
+pub(crate) unsafe fn make_chunk(mem: &Memory, kind: Kind, size: u64) -> Result<RawChunk> {
+    let _t = crate::span!("vk new_chunk");
+    let _tag = memreport::tag(["umem chunk vram", "umem chunk gtt", "umem chunk gttwc"][kind.index()]);
+    let ty = mem.types[kind.index()].ok_or(Error::NoMemoryType(kind))?;
+    let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+    let mut exp = vk::ExportMemoryAllocateInfo::default()
+        .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+    let memory = mem.device.allocate_memory(&vk::MemoryAllocateInfo::default()
+        .allocation_size(size).memory_type_index(ty).push_next(&mut exp).push_next(&mut flags), None)
+        .map_err(|e| if e == vk::Result::ERROR_OUT_OF_DEVICE_MEMORY || e == vk::Result::ERROR_OUT_OF_HOST_MEMORY
+            { Error::OutOfMemory(kind) } else { e.into() })?;
+    let mut ext = vk::ExternalMemoryBufferCreateInfo::default()
+        .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+    use vk::BufferUsageFlags as U;
+    let buffer = match mem.device.create_buffer(&vk::BufferCreateInfo::default().size(size)
+        .usage(U::TRANSFER_SRC | U::TRANSFER_DST | U::SHADER_DEVICE_ADDRESS | U::STORAGE_BUFFER
+            | U::UNIFORM_BUFFER | U::VERTEX_BUFFER | U::INDEX_BUFFER | U::INDIRECT_BUFFER
+            | U::STORAGE_TEXEL_BUFFER | U::UNIFORM_TEXEL_BUFFER)
+        .push_next(&mut ext), None) {
+        Ok(b) => b,
+        Err(e) => { mem.device.free_memory(memory, None); return Err(e.into()); }
+    };
+    let req = mem.device.get_buffer_memory_requirements(buffer);
+    let fail = |e: Error| { mem.device.destroy_buffer(buffer, None); mem.device.free_memory(memory, None); e };
+    if req.memory_type_bits & (1 << ty) == 0 { return Err(fail(Error::NoMemoryType(kind))); }
+    if let Err(e) = mem.device.bind_buffer_memory(buffer, memory, 0) { return Err(fail(e.into())); }
+    let da = mem.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer));
+    let fd = match mem.ext.get_memory_fd(&vk::MemoryGetFdInfoKHR::default().memory(memory)
+        .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)) {
+        Ok(fd) => fd,
+        Err(e) => return Err(fail(e.into())),
+    };
+    Ok(RawChunk { memory, buffer, handle: OsHandle(fd), device_address: da, mem_type: ty })
+}
+
+pub(crate) unsafe fn make_external_chunk(_mem: &Memory, _kind: Kind, _addr: usize, _len: u64) -> Result<RawChunk> {
+    Err(Error::Invalid("external non-section chunk unsupported on unix"))
+}
+
+pub(crate) unsafe fn make_private_placeholder_chunk(_mem: &Memory, _kind: Kind, _addr: usize, _len: u64, _prot: Prot) -> Result<RawChunk> {
+    Err(Error::Invalid("private placeholder fallback only on windows"))
+}

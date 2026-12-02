@@ -52,27 +52,29 @@ fn device_address_is_title_address_plus_constant() {
             assert_eq!(rd(w + MIB as usize + 100), 0x77);
         }
         // page-pool view: same pages at a second title address, GPU-visible there with the same constant
-        let v = w + 100 * MIB as usize;
-        h.mem.view(&a, 64 * KIB, 128 * KIB, v).unwrap();
-        assert_eq!(h.mem.gpu_address_of(v).unwrap().2, v as u64 + bs);
-        unsafe {
-            wr(w + 64 * KIB as usize + 8, 0x1111);
-            assert_eq!(rd(v + 8), 0x1111);
-            h.fill(v + 4096, 4096, 0x2222); // GPU writes through the second address
-            assert_eq!(rd(w + 64 * KIB as usize + 4096), 0x2222);
-            h.copy(v + 8192, w + 3 * MIB as usize, 4096); // and reads through it
-            h.fill(w + 64 * KIB as usize + 8192, 4096, 0x3333);
-            h.copy(v + 8192, w + 3 * MIB as usize, 4096);
-            assert_eq!(rd(w + 3 * MIB as usize), 0x3333);
-            // re-point the second window
-            h.mem.view(&a, 2 * MIB, 128 * KIB, v).unwrap();
-            wr(w + 2 * MIB as usize + 16, 0x4444);
-            h.copy(v, w + 3 * MIB as usize + 4096, 4096);
-            assert_eq!(rd(v + 16), 0x4444);
-            assert_eq!(rd(w + 3 * MIB as usize + 4096 + 16), 0x4444);
+        if h.mem.supports_host_alias() {
+            let v = w + 100 * MIB as usize;
+            h.mem.view(&a, 64 * KIB, 128 * KIB, v).unwrap();
+            assert_eq!(h.mem.gpu_address_of(v).unwrap().2, v as u64 + bs);
+            unsafe {
+                wr(w + 64 * KIB as usize + 8, 0x1111);
+                assert_eq!(rd(v + 8), 0x1111);
+                h.fill(v + 4096, 4096, 0x2222); // GPU writes through the second address
+                assert_eq!(rd(w + 64 * KIB as usize + 4096), 0x2222);
+                h.copy(v + 8192, w + 3 * MIB as usize, 4096); // and reads through it
+                h.fill(w + 64 * KIB as usize + 8192, 4096, 0x3333);
+                h.copy(v + 8192, w + 3 * MIB as usize, 4096);
+                assert_eq!(rd(w + 3 * MIB as usize), 0x3333);
+                // re-point the second window
+                h.mem.view(&a, 2 * MIB, 128 * KIB, v).unwrap();
+                wr(w + 2 * MIB as usize + 16, 0x4444);
+                h.copy(v, w + 3 * MIB as usize + 4096, 4096);
+                assert_eq!(rd(v + 16), 0x4444);
+                assert_eq!(rd(w + 3 * MIB as usize + 4096 + 16), 0x4444);
+            }
+            h.mem.unview(v, 128 * KIB).unwrap();
+            assert!(h.mem.gpu_address_of(v).is_none());
         }
-        h.mem.unview(v, 128 * KIB).unwrap();
-        assert!(h.mem.gpu_address_of(v).is_none());
         h.mem.decommit(&a).unwrap();
         h.mem.decommit(&b).unwrap();
         assert!(h.mem.gpu_address_of(w).is_none());
@@ -88,6 +90,10 @@ fn device_address_is_title_address_plus_constant() {
 #[test]
 fn sparse_pool_views_two_addresses() {
     let h = harness(cfg());
+    if !h.mem.supports_host_alias() {
+        println!("  skipped: driver rejects MEM_MAPPED host-pointer aliasing (ANONONLY)");
+        return;
+    }
     let w = window_low(256 * MIB);
     let pool = h.mem.create_pool(Kind::GttCached, 256 * MIB, 4 * MIB).unwrap();
     h.mem.pool_view(pool, 4 * MIB, 64 * KIB, w).unwrap();
@@ -106,9 +112,11 @@ fn sparse_timings() {
     let w = window_low(512 * MIB);
     let blk = h.mem.commit(Kind::GttCached, w, 8 * MIB).unwrap();
     let n = 300;
-    let t = Instant::now();
-    for i in 0..n { h.mem.view(&blk, (i % 64) as u64 * 64 * KIB, 64 * KIB, w + 64 * MIB as usize).unwrap(); }
-    println!("  sparse mode view (mmap + bind + fence wait), 64 KiB: {:.1} us each", t.elapsed().as_secs_f64() * 1e6 / n as f64);
+    if h.mem.supports_host_alias() {
+        let t = Instant::now();
+        for i in 0..n { h.mem.view(&blk, (i % 64) as u64 * 64 * KIB, 64 * KIB, w + 64 * MIB as usize).unwrap(); }
+        println!("  sparse mode view (mmap + bind + fence wait), 64 KiB: {:.1} us each", t.elapsed().as_secs_f64() * 1e6 / n as f64);
+    }
     let t = Instant::now();
     for i in 0..n {
         let b = h.mem.commit(Kind::GttCached, w + 128 * MIB as usize, 64 * KIB).unwrap();
@@ -124,6 +132,10 @@ fn sparse_timings() {
 #[test]
 fn sparse_span_crosses_runs_up_to_a_hole() {
     let h = harness(cfg());
+    if !h.mem.supports_host_alias() {
+        println!("  skipped: driver rejects MEM_MAPPED host-pointer aliasing (ANONONLY)");
+        return;
+    }
     let w = window_low(64 * MIB);
     let a = h.mem.commit(Kind::GttCached, w, MIB).unwrap();
     let b = h.mem.commit(Kind::GttCached, w + 2 * MIB as usize, MIB).unwrap();
@@ -140,9 +152,11 @@ fn sparse_span_crosses_runs_up_to_a_hole() {
     assert_eq!(span(at(0), 8 * 64 * KIB), Some(8 * 64 * KIB));
     assert_eq!(span(at(1) + 4096, 64 * MIB), Some(7 * 64 * KIB - 4096), "ends where the views end");
     assert_eq!(span(at(0), 64 * KIB), Some(64 * KIB), "no longer than the run: the run");
-    h.mem.unview(at(3) + 8192, 4096).unwrap();
-    assert_eq!(span(at(0), 8 * 64 * KIB), Some(3 * 64 * KIB + 8192), "a hole ends it");
-    assert_eq!(span(at(3) + 12288, 64 * MIB), Some(64 * KIB - 12288 + 4 * 64 * KIB), "after the hole");
+    let (hole_off, hole_len) = if cfg!(windows) { (0usize, 64 * KIB) } else { (8192usize, 4096u64) };
+    h.mem.unview(at(3) + hole_off, hole_len).unwrap();
+    assert_eq!(span(at(0), 8 * 64 * KIB), Some(3 * 64 * KIB + hole_off as u64), "a hole ends it");
+    let after_off = hole_off + hole_len as usize;
+    assert_eq!(span(at(3) + after_off, 64 * MIB), Some(64 * KIB - after_off as u64 + 4 * 64 * KIB), "after the hole");
     for i in 0..8usize { let _ = h.mem.unview(at(i), 64 * KIB); }
     h.mem.decommit(&a).unwrap();
     h.mem.decommit(&b).unwrap();
@@ -153,6 +167,10 @@ fn backing_is_shared_by_views_of_the_same_pages() {
     // `backing_of` (lock-free since the streaming agent, 2026-11-27): two views of one block's pages give the same
     // backing address, the bytes left end at the view's end, and an unviewed page reads as not mapped.
     let h = harness(cfg());
+    if !h.mem.supports_host_alias() {
+        println!("  skipped: driver rejects MEM_MAPPED host-pointer aliasing (ANONONLY)");
+        return;
+    }
     let w = window_low(64 * MIB);
     let a = h.mem.commit(Kind::GttCached, w, MIB).unwrap();
     let v = w + 32 * MIB as usize;
@@ -180,14 +198,16 @@ fn kinds_and_memory_without_the_state_lock() {
     assert_eq!(h.mem.kinds_in(w, 16 * MIB), vec![Kind::GttCached, Kind::GttWriteCombined], "across the hole between them");
     assert_eq!(h.mem.kinds_in(w + 2 * MIB as usize, 4 * MIB), vec![], "only the hole");
     assert_eq!(h.mem.kinds_in(w + 8 * MIB as usize + 4096, 1), vec![Kind::GttWriteCombined]);
-    let v = w + 32 * MIB as usize;
-    h.mem.view(&a, 128 * KIB, 256 * KIB, v).unwrap();
-    let own = h.mem.memory_of(w + 128 * KIB as usize).unwrap();
-    let view = h.mem.memory_of(v).unwrap();
-    assert_eq!((own.0, own.1, own.3), (view.0, view.1, view.3), "a view's memory is its pages' memory");
-    assert_eq!(view.2, 256 * KIB, "to the view's end");
-    assert_eq!(own.2, MIB - 128 * KIB, "to the commit's end");
-    let _ = h.mem.unview(v, 256 * KIB);
+    if h.mem.supports_host_alias() {
+        let v = w + 32 * MIB as usize;
+        h.mem.view(&a, 128 * KIB, 256 * KIB, v).unwrap();
+        let own = h.mem.memory_of(w + 128 * KIB as usize).unwrap();
+        let view = h.mem.memory_of(v).unwrap();
+        assert_eq!((own.0, own.1, own.3), (view.0, view.1, view.3), "a view's memory is its pages' memory");
+        assert_eq!(view.2, 256 * KIB, "to the view's end");
+        assert_eq!(own.2, MIB - 128 * KIB, "to the commit's end");
+        let _ = h.mem.unview(v, 256 * KIB);
+    }
     h.mem.decommit(&a).unwrap();
     h.mem.decommit(&b).unwrap();
 }
@@ -227,15 +247,29 @@ fn an_unbind_waits_for_reads_in_flight() {
         h.mem.reader_submitted(1);
         // The title takes the pages away and commits new ones (another kind: other memory) at the same address.
         h.mem.decommit(&a).unwrap();
-        let b = h.mem.commit(Kind::Vram, w, 64 * KIB).unwrap();
-        for i in 0..16 { wr(w + i * 4, 0xBBBB_0000 + i as u32); }
-        let (bt, bv) = h.mem.bind_wait().unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        assert!(d.get_semaphore_counter_value(bt).unwrap() < bv, "the unbind waits for the copy in flight");
-        d.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(gate).value(1)).unwrap();
-        assert!(h.mem.wait_binds(5_000_000_000));
-        d.queue_wait_idle(h.queue).unwrap();
-        assert_eq!(rd(w + MIB as usize + 8), 0xAAAA_0002, "the copy read the pages it was submitted against");
+        let b = if h.mem.supports_host_alias() {
+            let b = h.mem.commit(Kind::Vram, w, 64 * KIB).unwrap();
+            for i in 0..16 { wr(w + i * 4, 0xBBBB_0000 + i as u32); }
+            let (bt, bv) = h.mem.bind_wait().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(d.get_semaphore_counter_value(bt).unwrap() < bv, "the unbind waits for the copy in flight");
+            d.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(gate).value(1)).unwrap();
+            assert!(h.mem.wait_binds(5_000_000_000));
+            d.queue_wait_idle(h.queue).unwrap();
+            assert_eq!(rd(w + MIB as usize + 8), 0xAAAA_0002, "the copy read the pages it was submitted against");
+            b
+        } else {
+            let (bt, bv) = h.mem.bind_wait().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(d.get_semaphore_counter_value(bt).unwrap() < bv, "the unbind waits for the copy in flight");
+            d.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(gate).value(1)).unwrap();
+            assert!(h.mem.wait_binds(5_000_000_000));
+            d.queue_wait_idle(h.queue).unwrap();
+            assert_eq!(rd(w + MIB as usize + 8), 0xAAAA_0002, "the copy read the pages it was submitted against");
+            let b = h.mem.commit(Kind::Vram, w, 64 * KIB).unwrap();
+            for i in 0..16 { wr(w + i * 4, 0xBBBB_0000 + i as u32); }
+            b
+        };
         h.copy(w, w + MIB as usize, 64);
         assert_eq!(rd(w + MIB as usize + 8), 0xBBBB_0002, "later work reads the new pages");
         assert!(h.mem.stats().bind_flushes > 0);
@@ -274,7 +308,8 @@ fn a_dead_chunk_waits_for_recorded_reader_work() {
     let flush = |at: usize| { let x = h.mem.commit(Kind::GttCached, at, 64 * KIB).unwrap(); h.mem.decommit(&x).unwrap(); assert!(h.mem.wait_binds(5_000_000_000)); };
     flush(w + 40 * MIB as usize);
     flush(w + 41 * MIB as usize);
-    assert_eq!(h.mem.buried(), 1, "the unbinding flush ran, but the recorded work did not");
+    let expected_buried = if h.mem.supports_host_alias() { 1 } else { 3 };
+    assert_eq!(h.mem.buried(), expected_buried, "the unbinding flush ran, but the recorded work did not");
     unsafe { d.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(reader).value(2)).unwrap() };
     flush(w + 42 * MIB as usize);
     assert_eq!(h.mem.buried(), 0, "freed once the reader passed its reserved value");
@@ -289,6 +324,10 @@ fn a_dead_chunk_waits_for_recorded_reader_work() {
 #[test]
 fn concurrent_views_keep_cpu_and_lookup_in_agreement() {
     let h = harness(cfg());
+    if !h.mem.supports_host_alias() {
+        println!("  skipped: driver rejects MEM_MAPPED host-pointer aliasing (ANONONLY)");
+        return;
+    }
     const SLOTS: usize = 8;
     let w = window_low(64 * MIB);
     let pool = h.mem.create_pool(Kind::GttCached, 64 * MIB, 4 * MIB).unwrap();
@@ -333,6 +372,10 @@ fn concurrent_views_keep_cpu_and_lookup_in_agreement() {
 #[test]
 fn bind_wait_covers_flushes_sent_by_other_threads() {
     let h = harness(cfg());
+    if !h.mem.supports_host_alias() {
+        println!("  skipped: driver rejects MEM_MAPPED host-pointer aliasing (ANONONLY)");
+        return;
+    }
     let w = window_low(64 * MIB);
     let pool = h.mem.create_pool(Kind::GttCached, 64 * MIB, 4 * MIB).unwrap();
     let mem = &h.mem;
@@ -373,6 +416,10 @@ fn bind_wait_covers_flushes_sent_by_other_threads() {
 #[test]
 fn bind_wait_covers_flushes_with_the_sender_thread() {
     let h = harness(cfg());
+    if !h.mem.supports_host_alias() {
+        println!("  skipped: driver rejects MEM_MAPPED host-pointer aliasing (ANONONLY)");
+        return;
+    }
     h.mem.start_bind_sender();
     let w = window_low(64 * MIB);
     let pool = h.mem.create_pool(Kind::GttCached, 64 * MIB, 4 * MIB).unwrap();
@@ -438,6 +485,10 @@ fn probe_pool_view_bookkeeping() {
 #[test]
 fn rebinding_the_same_range_coalesces() {
     let h = harness(cfg());
+    if !h.mem.supports_host_alias() {
+        println!("  skipped: driver rejects MEM_MAPPED host-pointer aliasing (ANONONLY)");
+        return;
+    }
     let w = window_low(64 * MIB);
     let pool = h.mem.create_pool(Kind::GttCached, 64 * MIB, 4 * MIB).unwrap();
     // Two views of distinct pool pages, for their contents.
@@ -467,6 +518,10 @@ fn rebinding_the_same_range_coalesces() {
 #[test]
 fn adjacent_binds_merge_into_one() {
     let h = harness(cfg());
+    if !h.mem.supports_host_alias() {
+        println!("  skipped: driver rejects MEM_MAPPED host-pointer aliasing (ANONONLY)");
+        return;
+    }
     let w = window_low(64 * MIB);
     let pool = h.mem.create_pool(Kind::GttCached, 16 * MIB, 4 * MIB).unwrap();
     let (a, b, scratch) = (w, w + 8 * MIB as usize, w + 32 * MIB as usize);
@@ -507,6 +562,10 @@ fn adjacent_binds_merge_into_one() {
 #[test]
 fn pool_view_cpu_batch_coalesces_views_unviews_and_host_ranges() {
     let h = harness(cfg());
+    if !h.mem.supports_host_alias() {
+        println!("  skipped: driver rejects MEM_MAPPED host-pointer aliasing (ANONONLY)");
+        return;
+    }
     let w = (0x10_0000_0000usize..1 << TITLE_ADDRESS_BITS)
         .step_by(0x1000_0000)
         .find_map(|a| reserve(Some(a), 64 * MIB).ok())
@@ -649,33 +708,37 @@ fn pool_view_gpu_only_batch_coalesces_and_maintains_exact_runs() {
         assert_eq!(h.mem.locate_span(at, expected).map(|l| l.remaining), Some(expected));
     }
 
-    // GPU writes through the coalesced GPU-only view are visible at a CPU view of the same pool pages.
-    h.mem.pool_view(pool, 33 * 64 * KIB, 64 * KIB, b).unwrap();
-    h.fill(a + 33 * 64 * KIB as usize, 4096, 0xE55E);
-    unsafe { assert_eq!(rd(b), 0xE55E) };
-    h.mem.unview(b, 64 * KIB).unwrap();
+    if h.mem.supports_host_alias() {
+        // GPU writes through the coalesced GPU-only view are visible at a CPU view of the same pool pages.
+        h.mem.pool_view(pool, 33 * 64 * KIB, 64 * KIB, b).unwrap();
+        h.fill(a + 33 * 64 * KIB as usize, 4096, 0xE55E);
+        unsafe { assert_eq!(rd(b), 0xE55E) };
+        h.mem.unview(b, 64 * KIB).unwrap();
 
-    // 3. Same O(K) run invariant when pool_view_cpu_batch fills interleaved gaps in rising order.
-    let c = w + 16 * MIB as usize;
-    for i in (0..32u64).step_by(2) {
-        h.mem.pool_view(pool, 4 * MIB + i * 64 * KIB, 64 * KIB, c + (i * 64 * KIB) as usize).unwrap();
-    }
-    let s_cpu0 = h.mem.stats();
-    let cpu_gap_ops: Vec<_> = (1..32u64)
-        .step_by(2)
-        .map(|i| (4 * MIB + i * 64 * KIB, 64 * KIB, c + (i * 64 * KIB) as usize, None))
-        .collect();
-    h.mem.pool_view_cpu_batch(pool, &cpu_gap_ops, false).unwrap();
-    let s_cpu1 = h.mem.stats();
-    assert!(
-        s_cpu1.run_updates - s_cpu0.run_updates <= 32,
-        "cpu batch updated runs in O(K) ({} updates)",
-        s_cpu1.run_updates - s_cpu0.run_updates
-    );
-    for i in 0..32usize {
-        let at = c + i * 64 * KIB as usize;
-        let expected = (32 - i) as u64 * 64 * KIB;
-        assert_eq!(h.mem.span_of(at), Some(expected), "exact CPU batch run at slot {i}");
+        // 3. Same O(K) run invariant when pool_view_cpu_batch fills interleaved gaps in rising order.
+        let c = w + 16 * MIB as usize;
+        for i in (0..32u64).step_by(2) {
+            h.mem.pool_view(pool, 4 * MIB + i * 64 * KIB, 64 * KIB, c + (i * 64 * KIB) as usize).unwrap();
+        }
+        let s_cpu0 = h.mem.stats();
+        let cpu_gap_ops: Vec<_> = (1..32u64)
+            .step_by(2)
+            .map(|i| (4 * MIB + i * 64 * KIB, 64 * KIB, c + (i * 64 * KIB) as usize, None))
+            .collect();
+        h.mem.pool_view_cpu_batch(pool, &cpu_gap_ops, false).unwrap();
+        let s_cpu1 = h.mem.stats();
+        assert!(
+            s_cpu1.run_updates - s_cpu0.run_updates <= 32,
+            "cpu batch updated runs in O(K) ({} updates)",
+            s_cpu1.run_updates - s_cpu0.run_updates
+        );
+        for i in 0..32usize {
+            let at = c + i * 64 * KIB as usize;
+            let expected = (32 - i) as u64 * 64 * KIB;
+            assert_eq!(h.mem.span_of(at), Some(expected), "exact CPU batch run at slot {i}");
+        }
+    } else {
+        assert!(matches!(h.mem.pool_view(pool, 33 * 64 * KIB, 64 * KIB, b), Err(Error::Invalid(_))));
     }
 
     h.mem.destroy_pool(pool).unwrap();

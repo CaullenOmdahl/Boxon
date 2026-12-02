@@ -20,7 +20,7 @@ name = "guard_runs"
 harness = false
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = "0.61.2"
+windows-sys = { version = "0.61.2", features = ["Win32_System_LibraryLoader"] }
 windows = { version = "0.62.2", optional = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",

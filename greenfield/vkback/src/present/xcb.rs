@@ -249,6 +249,85 @@ pub fn drain(x: &Xcb, c: *mut Conn, window: u32) -> Seen {
     seen
 }
 
+pub struct Host {
+    x: &'static Xcb,
+    conn: *mut Conn,
+    parent32: u32,
+    child: u32,
+    x_errors: std::collections::HashMap<(u8, u8), u64>,
+}
+
+pub fn is_ready(parent: u64) -> bool {
+    parent != 0
+}
+
+impl Host {
+    pub fn open(parent: u64, log: &mut dyn FnMut(&str)) -> Result<(Host, u32, u32), String> {
+        let x = Xcb::load()?;
+        let parent32 = u32::try_from(parent).map_err(|_| format!("{parent:#x} is no X window id"))?;
+        unsafe {
+            // DISPLAY is Wine's own (the process's environment): the same server as the window.
+            let conn = (x.connect)(std::ptr::null(), std::ptr::null_mut());
+            if (x.has_error)(conn) != 0 {
+                (x.disconnect)(conn);
+                return Err("xcb_connect failed (DISPLAY?)".into());
+            }
+            let (w, h) = match x.size(conn, parent32) {
+                Ok(s) => s,
+                Err(code) => {
+                    (x.disconnect)(conn);
+                    return Err(format!("the game window cannot be read (X error {code})"));
+                }
+            };
+            // Size changes and unmaps (minimise) of the game window come to us as events.
+            x.watch(conn, parent32);
+            let child = x.child(conn, parent32, w, h);
+            (x.map_window)(conn, child);
+            (x.flush)(conn);
+            log(&format!("vkback live: presenting into the game window {parent:#x} ({w}x{h}) through our child window {child:#x}"));
+            Ok((Host { x, conn, parent32, child, x_errors: Default::default() }, w, h))
+        }
+    }
+
+    pub fn create_surface(&self, entry: &ash::Entry, instance: &ash::Instance) -> Result<ash::vk::SurfaceKHR, String> {
+        let xs = ash::khr::xcb_surface::Instance::new(entry, instance);
+        unsafe {
+            xs.create_xcb_surface(&ash::vk::XcbSurfaceCreateInfoKHR::default().connection(self.conn.cast()).window(self.child), None)
+        }
+        .map_err(|e| format!("xcb surface: {e}"))
+    }
+
+    pub fn poll(&mut self, log: &mut dyn FnMut(&str)) -> Seen {
+        let seen = drain(self.x, self.conn, self.parent32);
+        for &e in &seen.errors {
+            let n = self.x_errors.entry(e).or_default();
+            *n += 1;
+            if *n == 1 {
+                log(&format!("vkback live: X error {} on request {} of our window connection (each kind logged once)", e.1, e.0));
+            }
+        }
+        seen
+    }
+
+    pub fn resize(&self, w: u32, h: u32) {
+        self.x.resize(self.conn, self.child, w, h);
+        // The size must be the server's before the surface's extent is asked for (Mesa asks on
+        // the same connection, so a round trip after the request is enough).
+        let _ = self.x.size(self.conn, self.child);
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        unsafe {
+            // Gone already if the game window was destroyed (an error event nobody reads then).
+            (self.x.destroy_window)(self.conn, self.child);
+            (self.x.flush)(self.conn);
+            (self.x.disconnect)(self.conn);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

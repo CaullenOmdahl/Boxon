@@ -8,8 +8,29 @@ use crate::snapshot::{self, SparseMemory};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io;
-use std::os::unix::fs::FileExt;
 use vicrec::event::{Parsed, Reader};
+
+#[allow(unused_mut)]
+fn read_exact_at(f: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        f.read_exact_at(buf, offset)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        while !buf.is_empty() {
+            let n = f.seek_read(buf, offset)?;
+            if n == 0 {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected EOF"));
+            }
+            offset += n as u64;
+            buf = &mut buf[n..];
+        }
+        Ok(())
+    }
+}
 
 /// A slot's 32 bytes at the time of a read.
 pub type Slot32 = [u8; 32];
@@ -51,7 +72,7 @@ pub fn collect(scan: &Scan, heap: (u64, u64), want: impl Fn(usize) -> bool) -> i
                 if addr < hi && addr + u64::from(len) > lo {
                     if let Some(f) = &same {
                         buf.resize(len as usize, 0);
-                        if f.read_exact_at(&mut buf, offset).is_ok() {
+                        if read_exact_at(f, &mut buf, offset).is_ok() {
                             mem.write(addr, &buf);
                         }
                     }

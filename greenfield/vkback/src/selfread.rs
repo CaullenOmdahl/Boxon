@@ -37,9 +37,24 @@ fn on() -> bool {
 }
 
 fn faults() -> (u64, u64) {
-    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
-    unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut ru) };
-    (ru.ru_minflt as u64, ru.ru_majflt as u64)
+    #[cfg(unix)]
+    {
+        let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+        unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut ru) };
+        (ru.ru_minflt as u64, ru.ru_majflt as u64)
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut pmc: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+        pmc.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        if unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) } != 0 {
+            (pmc.PageFaultCount as u64, 0)
+        } else {
+            (0, 0)
+        }
+    }
 }
 
 fn measured<R>(s: &Site, f: impl FnOnce() -> R) -> R {
@@ -137,15 +152,23 @@ fn read_self_inner(addr: u64, out: &mut [u8]) -> bool {
     if UMEM.get().is_some_and(|m| !m.cpu_read_ok(addr as usize, out.len() as u64, "vkback live read_self")) {
         return false;
     }
-    let local = libc::iovec { iov_base: out.as_mut_ptr().cast(), iov_len: out.len() };
-    let remote = libc::iovec { iov_base: addr as *mut libc::c_void, iov_len: out.len() };
-    let n = unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) };
-    if n == out.len() as isize {
-        return true;
+    #[cfg(unix)]
+    {
+        let local = libc::iovec { iov_base: out.as_mut_ptr().cast(), iov_len: out.len() };
+        let remote = libc::iovec { iov_base: addr as *mut libc::c_void, iov_len: out.len() };
+        let n = unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) };
+        n == out.len() as isize
     }
-    // umem's own mappings (VRAM, write-combined GTT) are PFN mappings process_vm_readv refuses;
-    // they are never read by the CPU here (0.02-0.16 GB/s): the GPU fills textures from them.
-    false
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut n = 0usize;
+        unsafe {
+            ReadProcessMemory(GetCurrentProcess(), addr as *const std::ffi::c_void, out.as_mut_ptr().cast(), out.len(), &mut n) != 0
+                && n == out.len()
+        }
+    }
 }
 
 /// Reads a few bytes (a label, a fence value) at `addr` of this process, umem's mappings included:
@@ -185,11 +208,16 @@ fn peek_small_inner(addr: u64, out: &mut [u8]) -> bool {
 
 /// A pipe for fault-safe reads of this process's memory ([`peek_small`] has one behind a lock; a
 /// diagnostic thread that reads a lot takes its own, so it never holds the renderer's up).
+#[cfg(unix)]
 pub(crate) struct Peeker {
     r: i32,
     w: i32,
 }
 
+#[cfg(windows)]
+pub(crate) struct Peeker;
+
+#[cfg(unix)]
 impl Peeker {
     pub(crate) fn new() -> Option<Peeker> {
         let mut fds = [0i32; 2];
@@ -226,12 +254,34 @@ impl Peeker {
     }
 }
 
+#[cfg(unix)]
 impl Drop for Peeker {
     fn drop(&mut self) {
         // SAFETY: the descriptors are this pipe's own.
         unsafe {
             libc::close(self.r);
             libc::close(self.w);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Peeker {
+    pub(crate) fn new() -> Option<Peeker> {
+        Some(Peeker)
+    }
+
+    /// Reads `out.len()` bytes (at most 32 KiB) at `addr`; false when any of it is not mapped.
+    pub(crate) fn peek(&self, addr: u64, out: &mut [u8]) -> bool {
+        use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        if addr == 0 || out.is_empty() || out.len() > 32768 {
+            return false;
+        }
+        let mut n = 0usize;
+        unsafe {
+            ReadProcessMemory(GetCurrentProcess(), addr as *const std::ffi::c_void, out.as_mut_ptr().cast(), out.len(), &mut n) != 0
+                && n == out.len()
         }
     }
 }
@@ -272,20 +322,39 @@ mod tests {
     #[test]
     fn a_peek_that_ends_in_unmapped_memory_leaves_the_pipe_empty() {
         const PAGE: usize = 4096;
-        // SAFETY: an anonymous mapping of our own, its second half unmapped again.
-        let at = unsafe { libc::mmap(std::ptr::null_mut(), 16 * PAGE, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
-        assert_ne!(at, libc::MAP_FAILED);
-        unsafe {
-            std::ptr::write_bytes(at.cast::<u8>(), 0x5a, 8 * PAGE);
-            assert_eq!(libc::munmap(at.cast::<u8>().add(8 * PAGE).cast(), 8 * PAGE), 0);
+        #[cfg(unix)]
+        {
+            // SAFETY: an anonymous mapping of our own, its second half unmapped again.
+            let at = unsafe { libc::mmap(std::ptr::null_mut(), 16 * PAGE, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
+            assert_ne!(at, libc::MAP_FAILED);
+            unsafe {
+                std::ptr::write_bytes(at.cast::<u8>(), 0x5a, 8 * PAGE);
+                assert_eq!(libc::munmap(at.cast::<u8>().add(8 * PAGE).cast(), 8 * PAGE), 0);
+            }
+            let mut out = vec![0u8; 8 * PAGE];
+            // 7 readable pages, then nothing: more than a pipe holds over the 40 tries if they stayed in it.
+            for _ in 0..40 {
+                assert!(!peek_small(at as u64 + PAGE as u64, &mut out));
+            }
+            assert!(peek_small(at as u64, &mut out));
+            assert!(out.iter().all(|b| *b == 0x5a));
+            unsafe { libc::munmap(at, 8 * PAGE) };
         }
-        let mut out = vec![0u8; 8 * PAGE];
-        // 7 readable pages, then nothing: more than a pipe holds over the 40 tries if they stayed in it.
-        for _ in 0..40 {
-            assert!(!peek_small(at as u64 + PAGE as u64, &mut out));
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE};
+            let at = unsafe { VirtualAlloc(std::ptr::null(), 16 * PAGE, MEM_RESERVE, PAGE_NOACCESS) };
+            assert!(!at.is_null());
+            let committed = unsafe { VirtualAlloc(at, 8 * PAGE, MEM_COMMIT, PAGE_READWRITE) };
+            assert_eq!(committed, at);
+            unsafe { std::ptr::write_bytes(at.cast::<u8>(), 0x5a, 8 * PAGE) };
+            let mut out = vec![0u8; 8 * PAGE];
+            for _ in 0..40 {
+                assert!(!peek_small(at as u64 + PAGE as u64, &mut out));
+            }
+            assert!(peek_small(at as u64, &mut out));
+            assert!(out.iter().all(|b| *b == 0x5a));
+            unsafe { VirtualFree(at, 0, MEM_RELEASE) };
         }
-        assert!(peek_small(at as u64, &mut out));
-        assert!(out.iter().all(|b| *b == 0x5a));
-        unsafe { libc::munmap(at, 8 * PAGE) };
     }
 }

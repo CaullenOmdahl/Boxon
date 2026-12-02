@@ -20,7 +20,14 @@ mod menu;
 mod overlay;
 mod scale;
 mod shot;
+#[cfg(unix)]
 mod xcb;
+#[cfg(windows)]
+mod win32;
+#[cfg(unix)]
+use xcb as platform;
+#[cfg(windows)]
+use win32 as platform;
 
 /// What a present shows: the title's frame (with the compile line over it for a moment after a
 /// wait, `line`), or the last one shown with the compile line over it (`pipewait`).
@@ -65,17 +72,20 @@ impl Window {
     pub fn show(&mut self, d: &Dev, run: &dyn Fn(Box<dyn FnOnce() + Send>), what: Source, log: &mut dyn FnMut(&str)) -> bool {
         let want = GAME_WINDOW.load(Relaxed);
         if self.presenter.as_ref().is_some_and(|p| p.parent != want) {
-            log(&format!("vkback live: the title's window is now X window {want:#x}; the presenter moves there"));
+            log(&format!("vkback live: the title's window is now {want:#x}; the presenter moves there"));
             self.presenter = None;
         }
         if want == 0 {
             self.no_window += 1;
             if self.no_window == 1 {
-                log("vkback live: no game window known (the PE side sends it in standalone, over winex11 only); frames are not shown until it comes");
+                log("vkback live: no game window known yet; frames are not shown until it comes");
             }
             return false;
         }
         if self.presenter.is_none() {
+            if !platform::is_ready(want) {
+                return false;
+            }
             if self.failed_for == want {
                 return false;
             }
@@ -233,15 +243,11 @@ impl<S: RingSlot> FrameRing<S> {
 }
 
 struct Presenter {
-    x: &'static xcb::Xcb,
-    conn: *mut xcb::Conn,
-    /// The game window (Wine's whole window) and our child in it.
+    host: platform::Host,
+    /// The game window handle (`XID` on Unix, `HWND` on Windows).
     parent: u64,
-    child: u32,
     /// False while the game window is unmapped (minimised): frames are not shown then.
     mapped: bool,
-    /// X errors on our connection, by (major request, error code): each kind logged once.
-    x_errors: std::collections::HashMap<(u8, u8), u64>,
     surface_fn: ash::khr::surface::Instance,
     swap_fn: ash::khr::swapchain::Device,
     surface: vk::SurfaceKHR,
@@ -315,28 +321,8 @@ pub fn count_left(req: &std::path::Path) -> Option<u32> {
 
 impl Presenter {
     fn new(d: &Dev, parent: u64, log: &mut dyn FnMut(&str)) -> Result<Presenter, String> {
-        let x = xcb::Xcb::load()?;
-        let parent32 = u32::try_from(parent).map_err(|_| format!("{parent:#x} is no X window id"))?;
+        let (host, w, h) = platform::Host::open(parent, log)?;
         unsafe {
-            // DISPLAY is Wine's own (the process's environment): the same server as the window.
-            let conn = (x.connect)(std::ptr::null(), std::ptr::null_mut());
-            if (x.has_error)(conn) != 0 {
-                (x.disconnect)(conn);
-                return Err("xcb_connect failed (DISPLAY?)".into());
-            }
-            let (w, h) = match x.size(conn, parent32) {
-                Ok(s) => s,
-                Err(code) => {
-                    (x.disconnect)(conn);
-                    return Err(format!("the game window cannot be read (X error {code})"));
-                }
-            };
-            // Size changes and unmaps (minimise) of the game window come to us as events.
-            x.watch(conn, parent32);
-            let child = x.child(conn, parent32, w, h);
-            (x.map_window)(conn, child);
-            (x.flush)(conn);
-            log(&format!("vkback live: presenting into the game window {parent:#x} ({w}x{h}) through our child window {child:#x}"));
             let mut scales: [Option<scale::Scale>; PRESENT_SLOTS] = Default::default();
             let mut scale_ok = true;
             for slot_scale in &mut scales {
@@ -353,12 +339,9 @@ impl Presenter {
                 scales = Default::default();
             }
             let mut p = Presenter {
-                x,
-                conn,
+                host,
                 parent,
-                child,
                 mapped: true,
-                x_errors: Default::default(),
                 surface_fn: ash::khr::surface::Instance::new(&d.entry, &d.instance),
                 swap_fn: ash::khr::swapchain::Device::new(&d.instance, &d.dev),
                 surface: vk::SurfaceKHR::null(),
@@ -393,10 +376,7 @@ impl Presenter {
                 menu_scratch: Vec::new(),
             };
             // From here on Drop frees what was made.
-            let xs = ash::khr::xcb_surface::Instance::new(&d.entry, &d.instance);
-            p.surface = xs
-                .create_xcb_surface(&vk::XcbSurfaceCreateInfoKHR::default().connection(conn.cast()).window(child), None)
-                .map_err(|e| format!("xcb surface: {e}"))?;
+            p.surface = p.host.create_surface(&d.entry, &d.instance)?;
             if !p.surface_fn.get_physical_device_surface_support(d.phys, d.family, p.surface).unwrap_or(false) {
                 return Err("queue family cannot present to the surface".into());
             }
@@ -856,14 +836,7 @@ impl Presenter {
     /// The game window's events since the last frame: our child follows its size, a minimise
     /// stops showing, a destroy ends the presenter.
     fn follow(&mut self, d: &Dev, log: &mut dyn FnMut(&str)) -> Result<(), ShowError> {
-        let seen = xcb::drain(self.x, self.conn, self.parent as u32);
-        for e in seen.errors {
-            let n = self.x_errors.entry(e).or_default();
-            *n += 1;
-            if *n == 1 {
-                log(&format!("vkback live: X error {} on request {} of our window connection (each kind logged once)", e.1, e.0));
-            }
-        }
+        let seen = self.host.poll(log);
         if seen.destroyed {
             return Err(Gone);
         }
@@ -873,10 +846,7 @@ impl Presenter {
         if let Some((w, h)) = seen.size
             && (w, h) != (self.extent.width, self.extent.height)
         {
-            self.x.resize(self.conn, self.child, w, h);
-            // The size must be the server's before the surface's extent is asked for (Mesa asks on
-            // the same connection, so a round trip after the request is enough).
-            let _ = self.x.size(self.conn, self.child);
+            self.host.resize(w, h);
             self.recreate(d, log)?;
             log(&format!("vkback live: the game window is now {w}x{h}; swapchain made again"));
         }
@@ -1217,10 +1187,6 @@ impl Drop for Presenter {
                 self.dev.destroy_buffer(b.buf, None);
                 self.dev.free_memory(b.mem, None);
             }
-            // Gone already if the game window was destroyed (an error event nobody reads then).
-            (self.x.destroy_window)(self.conn, self.child);
-            (self.x.flush)(self.conn);
-            (self.x.disconnect)(self.conn);
         }
     }
 }

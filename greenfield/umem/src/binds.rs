@@ -130,7 +130,7 @@ pub(crate) struct Dead {
     pub(crate) after: u64,
     /// The reader timeline value to pass before the memory goes (`reader_reserved` at `bury`).
     pub(crate) reader_after: u64,
-    pub(crate) fd: i32,
+    pub(crate) handle: crate::os::OsHandle,
     pub(crate) buffer: vk::Buffer,
     pub(crate) memory: vk::DeviceMemory,
 }
@@ -202,6 +202,24 @@ impl Order {
     fn publish(&self, n: u64) {
         self.queued.store(n, Ordering::Release);
         self.dirty.store(false, Ordering::Release);
+    }
+
+    /// Whether the reader timeline has already passed `reader_reserved` so buried chunks can be
+    /// reaped as soon as their unbind flush completes.
+    pub(crate) fn can_reap_now(&self, device: &ash::Device) -> bool {
+        let reader = self.reader.load(Ordering::Acquire);
+        if reader == 0 {
+            return true;
+        }
+        let read = unsafe {
+            device.get_semaphore_counter_value(<vk::Semaphore as vk::Handle>::from_raw(reader))
+        }
+        .unwrap_or(0);
+        let need = self
+            .reader_reserved
+            .load(Ordering::Acquire)
+            .max(self.reader_submitted.load(Ordering::Acquire));
+        need <= read
     }
 }
 
@@ -557,7 +575,7 @@ impl Memory {
 
     /// Frees a chunk's Vulkan objects once the GPU is past everything queued so far (its unbinds,
     /// and the reader's work submitted before them).
-    pub(crate) unsafe fn bury(&self, st: &mut State, fd: i32, buffer: vk::Buffer, memory: vk::DeviceMemory) {
+    pub(crate) unsafe fn bury(&self, st: &mut State, handle: crate::os::OsHandle, buffer: vk::Buffer, memory: vk::DeviceMemory) {
         let o = self.order();
         let (prepare_now, after) = bury_action(st.pending.is_empty(), o.sender.get().is_some(), o.taken.load(Ordering::Acquire));
         if !st.pending.is_empty() {
@@ -569,7 +587,7 @@ impl Memory {
             self.prepare(st, false);
         }
         let reader_after = o.reader_reserved.load(Ordering::Acquire);
-        st.graveyard.push(Dead { after, reader_after, fd, buffer, memory });
+        st.graveyard.push(Dead { after, reader_after, handle, buffer, memory });
     }
 
     /// Frees the buried chunks whose flush ran and whose reader work is done (`reader_reserve`).
@@ -582,16 +600,20 @@ impl Memory {
         let read = if reader == 0 { u64::MAX } else {
             unsafe { self.device.get_semaphore_counter_value(<vk::Semaphore as vk::Handle>::from_raw(reader)) }.unwrap_or(0)
         };
-        st.graveyard.retain(|d| {
-            if d.after > done || d.reader_after > read { return true; }
+        let mut i = 0;
+        while i < st.graveyard.len() {
+            if st.graveyard[i].after > done || st.graveyard[i].reader_after > read {
+                i += 1;
+                continue;
+            }
+            let d = st.graveyard.remove(i);
             unsafe {
-                libc::close(d.fd);
                 self.device.destroy_buffer(d.buffer, None);
                 self.device.free_memory(d.memory, None);
+                crate::os::release_handle(d.handle);
             }
             bindlog::line(format_args!("chunk freed mem={:#x}", vk::Handle::as_raw(d.memory)));
-            false
-        });
+        }
     }
 
     /// Chunks whose memory is kept for the GPU (`bury`), not freed yet (tests, diagnostics).
@@ -600,9 +622,9 @@ impl Memory {
     /// Teardown: everything buried is freed (the device is idle).
     pub(crate) unsafe fn reap_all(&self, st: &mut State) {
         for d in st.graveyard.drain(..) {
-            libc::close(d.fd);
             self.device.destroy_buffer(d.buffer, None);
             self.device.free_memory(d.memory, None);
+            crate::os::release_handle(d.handle);
         }
     }
 }

@@ -177,16 +177,29 @@ mod tests {
 
     #[test]
     fn slot_range_and_stale_base_are_counted() {
-        assert!(check_slot(2, 7, 8));
-        let before = COUNTS[1].load(Relaxed);
-        assert!(!check_slot(2, 8, 8));
-        assert_eq!(COUNTS[1].load(Relaxed), before + 1);
-        set_bases(0x1000, 0x2000);
-        let before = COUNTS[0].load(Relaxed);
-        check_bind([0x1000, 0x2000]);
-        assert_eq!(COUNTS[0].load(Relaxed), before);
-        check_bind([0, 0x2000]);
-        assert_eq!(COUNTS[0].load(Relaxed), before + 1);
-        assert!(take_notes().iter().any(|n| n.0 == KINDS[0]));
+        static STRICT_SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        fn on_strict(msg: &str) {
+            STRICT_SEEN.lock().unwrap().push(msg.to_owned());
+        }
+        STRICT_SEEN.lock().unwrap().clear();
+        umem::loud::with_strict_hook(on_strict, || {
+            assert!(check_slot(2, 7, 8));
+            let before = COUNTS[1].load(Relaxed);
+            assert!(!check_slot(2, 8, 8));
+            assert_eq!(COUNTS[1].load(Relaxed), before + 1);
+            set_bases(0x1000, 0x2000);
+            let before = COUNTS[0].load(Relaxed);
+            check_bind([0x1000, 0x2000]);
+            assert_eq!(COUNTS[0].load(Relaxed), before);
+            check_bind([0, 0x2000]);
+            assert_eq!(COUNTS[0].load(Relaxed), before + 1);
+            assert!(take_notes().iter().any(|n| n.0 == KINDS[0]));
+        });
+        if umem::loud::strict() {
+            let seen = STRICT_SEEN.lock().unwrap();
+            assert_eq!(seen.len(), 2, "expected 2 strict aborts, got {seen:?}");
+            assert!(seen[0].contains("ERROR invariant") && seen[0].contains(KINDS[1]));
+            assert!(seen[1].contains("ERROR invariant") && seen[1].contains(KINDS[0]));
+        }
     }
 }

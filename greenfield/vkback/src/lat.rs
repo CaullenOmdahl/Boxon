@@ -30,9 +30,26 @@ pub fn on() -> bool {
 }
 
 pub fn now_ns() -> u64 {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+    #[cfg(unix)]
+    {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+        ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+    }
+    #[cfg(windows)]
+    {
+        use std::sync::OnceLock;
+        use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+        static FREQ: OnceLock<i64> = OnceLock::new();
+        let freq = *FREQ.get_or_init(|| {
+            let mut f = 0i64;
+            unsafe { QueryPerformanceFrequency(&mut f) };
+            f.max(1)
+        });
+        let mut qpc = 0i64;
+        unsafe { QueryPerformanceCounter(&mut qpc) };
+        ((qpc as u128 * 1_000_000_000) / freq as u128) as u64
+    }
 }
 
 /// One event now.
@@ -90,11 +107,27 @@ pub fn ev_text(kind: &str, text: &str) {
 /// The calling thread's CPU time (ns) and rusage counters: voluntary and involuntary switches, minor and major
 /// faults (`split_line`).
 pub fn thread_usage() -> (u64, [i64; 4]) {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
-    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
-    unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut ru) };
-    (ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64, [ru.ru_nvcsw, ru.ru_nivcsw, ru.ru_minflt, ru.ru_majflt])
+    #[cfg(unix)]
+    {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+        let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+        unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut ru) };
+        (ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64, [ru.ru_nvcsw, ru.ru_nivcsw, ru.ru_minflt, ru.ru_majflt])
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+        let (mut cr, mut ex, mut k, mut u): (FILETIME, FILETIME, FILETIME, FILETIME) = unsafe { std::mem::zeroed() };
+        let cpu_ns = if unsafe { GetThreadTimes(GetCurrentThread(), &mut cr, &mut ex, &mut k, &mut u) } != 0 {
+            let ft = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+            (ft(k) + ft(u)) * 100
+        } else {
+            0
+        };
+        (cpu_ns, [0; 4])
+    }
 }
 
 /// One label of the renderer's CPU time profile (`VulkanBackend::pf`).
@@ -318,13 +351,8 @@ pub fn flush() {
 pub fn thread_lines() -> Vec<String> {
     static CPU_LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static RU_LAST: Mutex<[i64; 4]> = Mutex::new([0; 4]);
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
-    let cpu_ns = ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64;
+    let (cpu_ns, now) = thread_usage();
     let last = CPU_LAST.swap(cpu_ns, Relaxed);
-    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
-    unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut ru) };
-    let now = [ru.ru_nvcsw, ru.ru_nivcsw, ru.ru_minflt, ru.ru_majflt];
     let was = std::mem::replace(&mut *RU_LAST.lock().unwrap_or_else(|p| p.into_inner()), now);
     let mine = umem::lockwait::take_thread().into_iter().map(|(s, d, n)| (String::new(), s, d, n));
     let mut v = vec![
@@ -351,29 +379,36 @@ pub fn thread_lines() -> Vec<String> {
 /// stall time (PSI `some`), swap-ins and swap-outs (`/proc/vmstat`, pages) and the process's swapped-out
 /// memory (`VmSwap`). Reads four small proc files once per profile line.
 fn stall_line() -> String {
-    static LAST: Mutex<[u64; 5]> = Mutex::new([0; 5]);
-    let read = |p: &str| std::fs::read_to_string(p).unwrap_or_default();
-    let run_delay = read("/proc/thread-self/schedstat").split_whitespace().nth(1).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
-    let psi = |p: &str| {
-        read(p).lines().find(|l| l.starts_with("some")).and_then(|l| l.rsplit("total=").next().and_then(|t| t.trim().parse::<u64>().ok())).unwrap_or(0)
-    };
-    let (mem_us, io_us) = (psi("/proc/pressure/memory"), psi("/proc/pressure/io"));
-    let vmstat = read("/proc/vmstat");
-    let vm = |k: &str| vmstat.lines().find_map(|l| l.strip_prefix(k).and_then(|r| r.trim().parse::<u64>().ok())).unwrap_or(0);
-    let now = [run_delay, mem_us, io_us, vm("pswpin "), vm("pswpout ")];
-    let was = std::mem::replace(&mut *umem::lockwait::lock(&LAST).unwrap_or_else(|p| p.into_inner()), now);
-    let swapped = read("/proc/self/status").lines().find_map(|l| l.strip_prefix("VmSwap:").map(|r| r.trim().to_string())).unwrap_or_default();
-    format!(
-        "  stalls since the last line: renderer waited for a CPU {} ms; system memory stalls (PSI some) {} ms, IO {} ms; swap-ins {} pages, swap-outs {} (system); this process swapped out {swapped}",
-        now[0].wrapping_sub(was[0]) / 1_000_000,
-        now[1].wrapping_sub(was[1]) / 1000,
-        now[2].wrapping_sub(was[2]) / 1000,
-        now[3].wrapping_sub(was[3]),
-        now[4].wrapping_sub(was[4]),
-    )
+    #[cfg(unix)]
+    {
+        static LAST: Mutex<[u64; 5]> = Mutex::new([0; 5]);
+        let read = |p: &str| std::fs::read_to_string(p).unwrap_or_default();
+        let run_delay = read("/proc/thread-self/schedstat").split_whitespace().nth(1).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        let psi = |p: &str| {
+            read(p).lines().find(|l| l.starts_with("some")).and_then(|l| l.rsplit("total=").next().and_then(|t| t.trim().parse::<u64>().ok())).unwrap_or(0)
+        };
+        let (mem_us, io_us) = (psi("/proc/pressure/memory"), psi("/proc/pressure/io"));
+        let vmstat = read("/proc/vmstat");
+        let vm = |k: &str| vmstat.lines().find_map(|l| l.strip_prefix(k).and_then(|r| r.trim().parse::<u64>().ok())).unwrap_or(0);
+        let now = [run_delay, mem_us, io_us, vm("pswpin "), vm("pswpout ")];
+        let was = std::mem::replace(&mut *umem::lockwait::lock(&LAST).unwrap_or_else(|p| p.into_inner()), now);
+        let swapped = read("/proc/self/status").lines().find_map(|l| l.strip_prefix("VmSwap:").map(|r| r.trim().to_string())).unwrap_or_default();
+        format!(
+            "  stalls since the last line: renderer waited for a CPU {} ms; system memory stalls (PSI some) {} ms, IO {} ms; swap-ins {} pages, swap-outs {} (system); this process swapped out {swapped}",
+            now[0].wrapping_sub(was[0]) / 1_000_000,
+            now[1].wrapping_sub(was[1]) / 1000,
+            now[2].wrapping_sub(was[2]) / 1000,
+            now[3].wrapping_sub(was[3]),
+            now[4].wrapping_sub(was[4]),
+        )
+    }
+    #[cfg(windows)]
+    {
+        "  stalls: (unavailable on Windows)".into()
+    }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod stall_tests {
     #[test]
     fn stall_line_reads_the_proc_files() {

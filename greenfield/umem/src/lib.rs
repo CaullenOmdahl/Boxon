@@ -17,7 +17,16 @@ mod binds;
 pub mod switches;
 mod mapping;
 pub mod loud;
+#[cfg_attr(unix, path = "os_unix.rs")]
+#[cfg_attr(windows, path = "os_win.rs")]
+mod os;
 pub mod timeline;
+
+/// Load the Vulkan entry point (`vulkan-1.dll` via `raw-dylib` on Windows, `ash::Entry::load` on Unix).
+pub fn load_entry() -> Result<ash::Entry> {
+    unsafe { os::load_entry() }
+}
+pub use os::reserve;
 
 use ash::vk;
 use freelist::FreeList;
@@ -85,12 +94,6 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// CPU protection of a mapping.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Prot { None, Read, ReadWrite }
-impl Prot {
-    fn bits(self) -> i32 {
-        match self { Prot::None => libc::PROT_NONE, Prot::Read => libc::PROT_READ,
-                     Prot::ReadWrite => libc::PROT_READ | libc::PROT_WRITE }
-    }
-}
 
 /// Title addresses the GPU reaches lie below `1 << TITLE_ADDRESS_BITS`: one sparse window (the title
 /// window, window 0) holds them all at device address `bias + title address`, which shaders reach
@@ -235,14 +238,15 @@ pub struct Stats {
 pub(crate) struct RawChunk {
     memory: vk::DeviceMemory,
     buffer: vk::Buffer,
-    fd: i32,
+    handle: os::OsHandle,
     device_address: u64,
+    mem_type: u32,
 }
 
 #[cfg(test)]
 impl RawChunk {
-    pub(crate) fn fake(fd: i32) -> Self {
-        Self { memory: vk::DeviceMemory::null(), buffer: vk::Buffer::null(), fd, device_address: 0 }
+    pub(crate) fn fake(id: i32) -> Self {
+        Self { memory: vk::DeviceMemory::null(), buffer: vk::Buffer::null(), handle: os::OsHandle::fake(id), device_address: 0, mem_type: 0 }
     }
 }
 
@@ -264,7 +268,8 @@ struct Chunk {
     kind: Kind,
     memory: vk::DeviceMemory,
     buffer: vk::Buffer,
-    fd: i32,
+    handle: os::OsHandle,
+    mem_type: u32,
     size: u64,
     device_address: u64,
     free: FreeList,
@@ -309,7 +314,7 @@ pub(crate) struct Stale {
 const STALE_SAMPLE: u64 = 64;
 
 /// A cheap hash of `len` bytes at `p` (the detector compares two of them).
-unsafe fn content_hash(p: *const u8, len: usize) -> u64 {
+pub(crate) unsafe fn content_hash(p: *const u8, len: usize) -> u64 {
     let words = std::slice::from_raw_parts(p as *const u64, len / 8);
     words.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &w| (h ^ w).wrapping_mul(0x0100_0000_01b3).rotate_left(5))
 }
@@ -394,12 +399,12 @@ impl State {
 
     /// Books a chunk made by `Memory::make_chunk` (under the state lock).
     pub(crate) fn enter_chunk(&mut self, held: &[std::sync::atomic::AtomicU64; 3], kind: Kind, size: u64, dedicated: bool, raw: RawChunk) -> u32 {
-        let RawChunk { memory, buffer, fd, device_address: da } = raw;
+        let RawChunk { memory, buffer, handle, device_address: da, mem_type } = raw;
         let id = self.next_chunk;
         self.next_chunk += 1;
         bindlog::line(format_args!("chunk new {id} mem={:#x} buf={:#x} da={da:#x} size={size:#x} {kind:?}",
             vk::Handle::as_raw(memory), vk::Handle::as_raw(buffer)));
-        self.chunks.insert(id, Chunk { kind, memory, buffer, fd, size, device_address: da,
+        self.chunks.insert(id, Chunk { kind, memory, buffer, handle, mem_type, size, device_address: da,
             free: FreeList::new(size), dedicated });
         self.by_kind[kind.index()].push(id);
         held[kind.index()].fetch_add(size, Relaxed);
@@ -441,7 +446,7 @@ pub(crate) fn try_alloc_extents(
     let mut off = 0u64;
     while off < len {
         let n = (len - off).min(max_bo);
-        let align = if n >= 64 * KIB { 64 * KIB } else { PAGE };
+        let align = if os::needs_64k_suballoc() || n >= 64 * KIB { 64 * KIB } else { PAGE };
         if n <= chunk_size / 2 {
             let mut found = None;
             for &id in &st.by_kind[kind.index()] {
@@ -543,7 +548,7 @@ pub struct Memory {
     instance: ash::Instance,
     pdev: vk::PhysicalDevice,
     device: ash::Device,
-    fdx: ash::khr::external_memory_fd::Device,
+    ext: os::ExtDev,
     queue_family: u32,
     has_budget: bool,
     capture_replay: bool,
@@ -667,44 +672,17 @@ pub fn warn(line: &str) {
 
 fn os_err() -> Error { Error::Os(std::io::Error::last_os_error()) }
 
-unsafe fn map_fd(fd: i32, off: u64, len: u64, at: usize, prot: i32) -> Result<()> {
-    let _t = crate::span!("sys mmap");
-    let p = libc::mmap(at as *mut _, len as usize, prot,
-        libc::MAP_SHARED | libc::MAP_FIXED, fd, off as libc::off_t);
-    if p == libc::MAP_FAILED { return Err(os_err()); }
-    Ok(())
-}
-
-/// Replace `[at, at+len)` by an inaccessible reservation.
-unsafe fn map_none(at: usize, len: u64) {
-    let _t = crate::span!("sys map_none");
-    libc::mmap(at as *mut _, len as usize, libc::PROT_NONE,
-        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED | libc::MAP_NORESERVE, -1, 0);
-}
-
-/// Reserve address space (PROT_NONE). With `at`, exactly there or fail.
-pub fn reserve(at: Option<usize>, len: u64) -> Result<usize> {
-    let (hint, extra) = match at { Some(a) => (a, libc::MAP_FIXED_NOREPLACE), None => (0, 0) };
-    let p = unsafe {
-        libc::mmap(hint as *mut _, len as usize, libc::PROT_NONE,
-            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | extra, -1, 0)
-    };
-    if p == libc::MAP_FAILED { return Err(os_err()); }
-    if let Some(a) = at { if p as usize != a { unsafe { libc::munmap(p, len as usize) }; return Err(Error::Overlap); } }
-    Ok(p as usize)
-}
-
 impl Memory {
     pub fn new(cfg: Config) -> Result<Memory> {
         unsafe {
-            let entry = ash::Entry::load().map_err(|e| Error::Setup(format!("vulkan loader: {e}")))?;
+            let entry = os::load_entry()?;
             let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
             // full_features (a renderer on this device): the surface extensions too, so it can present.
             let iexts_avail = entry.enumerate_instance_extension_properties(None).unwrap_or_default();
             let ihas = |n: &std::ffi::CStr| iexts_avail.iter().any(|e| e.extension_name_as_c_str().map(|x| x == n).unwrap_or(false));
             let mut iexts = vec![];
             if cfg.full_features {
-                for n in [ash::khr::surface::NAME, ash::khr::xcb_surface::NAME] {
+                for n in os::instance_surface_exts() {
                     if ihas(n) { iexts.push(n.as_ptr()); }
                 }
             }
@@ -722,11 +700,22 @@ impl Memory {
             };
             let avail = instance.enumerate_device_extension_properties(pdev)?;
             let has = |n: &std::ffi::CStr| avail.iter().any(|e| e.extension_name_as_c_str().map(|x| x == n).unwrap_or(false));
-            for need in [ash::khr::external_memory_fd::NAME, ash::ext::external_memory_dma_buf::NAME] {
-                if !has(need) { return Err(Error::Setup(format!("missing device extension {need:?}"))); }
+            let mut exts = vec![];
+            #[cfg(unix)]
+            {
+                for need in [ash::khr::external_memory_fd::NAME, ash::ext::external_memory_dma_buf::NAME] {
+                    if !has(need) { return Err(Error::Setup(format!("missing device extension {need:?}"))); }
+                    exts.push(need.as_ptr());
+                }
+            }
+            #[cfg(windows)]
+            {
+                if !has(ash::ext::external_memory_host::NAME) {
+                    return Err(Error::Setup("missing device extension \"VK_EXT_external_memory_host\"".into()));
+                }
+                exts.push(ash::ext::external_memory_host::NAME.as_ptr());
             }
             let has_budget = has(ash::ext::memory_budget::NAME);
-            let mut exts = vec![ash::khr::external_memory_fd::NAME.as_ptr(), ash::ext::external_memory_dma_buf::NAME.as_ptr()];
             if has_budget { exts.push(ash::ext::memory_budget::NAME.as_ptr()); }
             let va_report = va_report && has(ash::ext::device_address_binding_report::NAME);
             if va_report { exts.push(ash::ext::device_address_binding_report::NAME.as_ptr()); }
@@ -826,7 +815,7 @@ impl Memory {
                 if va_report { dci = dci.push_next(&mut vaf); }
                 instance.create_device(pdev, &dci, None)?
             };
-            let fdx = ash::khr::external_memory_fd::Device::new(&instance, &device);
+            let mut ext = os::create_ext_dev(&instance, &device);
 
             if !(sparse_ok && capture_replay) {
                 return Err(Error::Setup("umem needs sparse binding + capture replay (the title windows)".into()));
@@ -850,13 +839,29 @@ impl Memory {
                 find(F::HOST_VISIBLE | F::HOST_COHERENT | F::HOST_CACHED, F::DEVICE_LOCAL),
                 find(F::HOST_VISIBLE | F::HOST_COHERENT, F::DEVICE_LOCAL | F::HOST_CACHED),
             ];
+            os::probe_device(&device, &mut ext, &types);
             let heaps = types.map(|t| t.map(|t| mp.memory_types[t as usize].heap_index).unwrap_or(0));
+            #[cfg(windows)]
+            let mut host_props = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
             let mut p11 = vk::PhysicalDeviceMaintenance3Properties::default();
             let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p11);
+            #[cfg(windows)]
+            {
+                p2 = p2.push_next(&mut host_props);
+            }
             instance.get_physical_device_properties2(pdev, &mut p2);
+            #[cfg(windows)]
+            if host_props.min_imported_host_pointer_alignment == 0
+                || host_props.min_imported_host_pointer_alignment > os::WIN_GRAN
+            {
+                return Err(Error::Setup(format!(
+                    "VK_EXT_external_memory_host min alignment {} exceeds 64 KiB",
+                    host_props.min_imported_host_pointer_alignment
+                )));
+            }
             let max_bo = cfg.max_bo.min(p11.max_memory_allocation_size) / PAGE * PAGE;
             Ok(Memory {
-                cfg, _entry: entry, instance, pdev, device, fdx, queue_family: qf, has_budget, capture_replay, sparse_queue, present_queue, order, device_bias: 0.into(),
+                cfg, _entry: entry, instance, pdev, device, ext, queue_family: qf, has_budget, capture_replay, sparse_queue, present_queue, order, device_bias: 0.into(),
                 types, heaps, max_bo, lookup: Lookup::new(), state: Mutex::new(State::new()), idle: Condvar::new(),
                 held: Default::default(), used: Default::default(), host_cache: HostCache::new(),
             })
@@ -872,6 +877,8 @@ impl Memory {
         self.device_bias.load(std::sync::atomic::Ordering::Relaxed)
     }
     pub fn has_capture_replay(&self) -> bool { self.capture_replay }
+    /// Whether the Vulkan driver supports host-pointer aliasing (`MapViewOfFile3` / `dma-buf` `mmap`).
+    pub fn supports_host_alias(&self) -> bool { os::supports_host_alias(self) }
     /// VK_EXT_conservative_rasterization enabled (full_features and offered: no feature struct).
     pub fn has_conservative(&self) -> bool {
         self.cfg.full_features && unsafe { self.instance.enumerate_device_extension_properties(self.pdev) }
@@ -966,49 +973,17 @@ impl Memory {
         self.can_grow_pending(kind, size, 0)
     }
 
-    /// A chunk's Vulkan objects (memory, buffer, device address, dma-buf fd), made without the state lock:
-    /// vkAllocateMemory with the export takes ~0.7 ms (stream4 m1-old: `vk new_chunk` 1,177 ms for 1,614 calls
-    /// in 5 s of the streaming phase, all inside `held pool_view`). [`Self::enter_chunk`] books it.
+    /// A chunk's Vulkan objects (memory, buffer, device address, OS handle), made without the state lock.
+    /// [`Self::enter_chunk`] books it.
     pub(crate) unsafe fn make_chunk(&self, kind: Kind, size: u64) -> Result<RawChunk> {
-        let _t = crate::span!("vk new_chunk");
-        let _tag = memreport::tag(["umem chunk vram", "umem chunk gtt", "umem chunk gttwc"][kind.index()]);
-        let ty = self.types[kind.index()].ok_or(Error::NoMemoryType(kind))?;
-        let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-        let mut exp = vk::ExportMemoryAllocateInfo::default()
-            .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
-        let memory = self.device.allocate_memory(&vk::MemoryAllocateInfo::default()
-            .allocation_size(size).memory_type_index(ty).push_next(&mut exp).push_next(&mut flags), None)
-            .map_err(|e| if e == vk::Result::ERROR_OUT_OF_DEVICE_MEMORY || e == vk::Result::ERROR_OUT_OF_HOST_MEMORY
-                { Error::OutOfMemory(kind) } else { e.into() })?;
-        let mut ext = vk::ExternalMemoryBufferCreateInfo::default()
-            .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
-        use vk::BufferUsageFlags as U;
-        let buffer = match self.device.create_buffer(&vk::BufferCreateInfo::default().size(size)
-            .usage(U::TRANSFER_SRC | U::TRANSFER_DST | U::SHADER_DEVICE_ADDRESS | U::STORAGE_BUFFER
-                | U::UNIFORM_BUFFER | U::VERTEX_BUFFER | U::INDEX_BUFFER | U::INDIRECT_BUFFER
-                | U::STORAGE_TEXEL_BUFFER | U::UNIFORM_TEXEL_BUFFER)
-            .push_next(&mut ext), None) {
-            Ok(b) => b,
-            Err(e) => { self.device.free_memory(memory, None); return Err(e.into()); }
-        };
-        let req = self.device.get_buffer_memory_requirements(buffer);
-        let fail = |e: Error| { self.device.destroy_buffer(buffer, None); self.device.free_memory(memory, None); e };
-        if req.memory_type_bits & (1 << ty) == 0 { return Err(fail(Error::NoMemoryType(kind))); }
-        if let Err(e) = self.device.bind_buffer_memory(buffer, memory, 0) { return Err(fail(e.into())); }
-        let da = self.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer));
-        let fd = match self.fdx.get_memory_fd(&vk::MemoryGetFdInfoKHR::default().memory(memory)
-            .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)) {
-            Ok(fd) => fd,
-            Err(e) => return Err(fail(e.into())),
-        };
-        Ok(RawChunk { memory, buffer, fd, device_address: da })
+        os::make_chunk(self, kind, size)
     }
 
     /// Frees a chunk made by [`Self::make_chunk`] that was never booked (no mapping, bind or GPU use named it).
     pub(crate) unsafe fn free_raw_chunk(&self, raw: RawChunk) {
-        libc::close(raw.fd);
         self.device.destroy_buffer(raw.buffer, None);
         self.device.free_memory(raw.memory, None);
+        os::release_handle(raw.handle);
     }
 
     /// Books a chunk made by [`Self::make_chunk`] (under the state lock).
@@ -1020,7 +995,7 @@ impl Memory {
         self.unbind_stale(st, id, 0, u64::MAX);
         if let Some(c) = st.chunks.remove(&id) {
             bindlog::line(format_args!("chunk dead {id} da={:#x} size={:#x}", c.device_address, c.size));
-            self.bury(st, c.fd, c.buffer, c.memory);
+            self.bury(st, c.handle, c.buffer, c.memory);
             st.by_kind[c.kind.index()].retain(|&x| x != id);
             self.held[c.kind.index()].fetch_sub(c.size, Relaxed);
             st.stats.chunks_freed += 1;
@@ -1059,12 +1034,10 @@ impl Memory {
     fn check_sample(&self, st: &mut State, s: usize, v: &Stale, before: u64) {
         let Some(c) = st.chunks.get(&v.chunk) else { return };
         let len = v.end - s;
-        let page = PAGE;
-        let (off, pre) = (v.chunk_off / page * page, (v.chunk_off % page) as usize);
-        let p = unsafe { libc::mmap(std::ptr::null_mut(), len + pre, libc::PROT_READ, libc::MAP_SHARED, c.fd, off as libc::off_t) };
-        if p == libc::MAP_FAILED { st.stats.stale_checks_failed += 1; return; }
-        let now = unsafe { content_hash((p as *const u8).add(pre), len) };
-        unsafe { libc::munmap(p, len + pre) };
+        let Some(now) = (unsafe { os::hash_sample(&c.handle, v.chunk_off, len) }) else {
+            st.stats.stale_checks_failed += 1;
+            return;
+        };
         st.stats.stale_checks += 1;
         if now == before { return; }
         // Shown at another address meanwhile (the title may write it there): not a stray write.
@@ -1155,7 +1128,7 @@ impl Memory {
             let _l = crate::span!("book lookup insert");
             let rec = self.lookup.insert(RecordData { start: s, len: hi - s, buffer: vk::Handle::as_raw(w.buffer),
                 buffer_offset: s - (idx << WIN_SHIFT), device_base: w.da, run, backing: c.device_address + off,
-                memory: vk::Handle::as_raw(c.memory), memory_off: off, memory_size: c.size, kind: c.kind.index() as u64 }).map_err(Error::Invalid)?;
+                memory: vk::Handle::as_raw(c.memory), memory_off: off, memory_size: c.size, kind: c.kind.index() as u64, mem_type: c.mem_type }).map_err(Error::Invalid)?;
             recs.push((rec, s, hi - s));
             s = hi;
         }
@@ -1353,8 +1326,7 @@ impl Memory {
         if off >= d.memory_size {
             return None;
         }
-        let ty = self.types[d.kind as usize]?;
-        Some((<vk::DeviceMemory as vk::Handle>::from_raw(d.memory), off, (d.run - delta).min(d.memory_size - off), ty))
+        Some((<vk::DeviceMemory as vk::Handle>::from_raw(d.memory), off, (d.run - delta).min(d.memory_size - off), d.mem_type))
     }
 
     /// The checked entry point for CPU reads of title memory by our own code (HLE, vkback):
@@ -1449,7 +1421,7 @@ impl Drop for Memory {
     fn drop(&mut self) {
         unsafe {
             let mut st = crate::lockwait::lock(&self.state).unwrap();
-            for (&s, m) in st.maps.iter() { map_none(s, m.len); }
+            for (&s, m) in st.maps.iter() { os::map_none(s, m.len); }
             // Queued binds name the windows and chunks: they run (or are dropped) before those go.
             st.pending.clear(); st.pending_ranges.clear(); self.drop_unsent(); self.set_reader_timeline(vk::Semaphore::null());
             self.device.device_wait_idle().ok();

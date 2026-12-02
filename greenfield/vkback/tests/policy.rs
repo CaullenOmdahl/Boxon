@@ -31,7 +31,16 @@ const READERS: &[&str] = &["env::var(\"", "env::var_os(\"", "envc!(\"", "getenv(
 const KINDS: &[&str] = &["mode", "debug", "ab", "tune", "path", "test", "external", "gpu", "option"];
 
 fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
+    let raw = env!("CARGO_MANIFEST_DIR");
+    #[cfg(windows)]
+    let manifest = if raw.starts_with('/') {
+        PathBuf::from(format!("Z:{}", raw.replace('/', "\\")))
+    } else {
+        PathBuf::from(raw)
+    };
+    #[cfg(not(windows))]
+    let manifest = PathBuf::from(raw);
+    manifest.join("../..").canonicalize().unwrap()
 }
 
 fn policy_file(name: &str) -> String {
@@ -55,7 +64,7 @@ fn sources() -> Vec<(String, String)> {
                     walk(&p, root, out);
                 }
             } else if name.ends_with(".rs") {
-                let rel = p.strip_prefix(root).unwrap().to_string_lossy().into_owned();
+                let rel = p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
                 out.push((rel, std::fs::read_to_string(&p).unwrap_or_default()));
             }
         }

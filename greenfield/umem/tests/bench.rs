@@ -23,10 +23,12 @@ fn timings() {
         }
         // view cost
         let blk = h.mem.commit(kind, w, 64 * MIB).unwrap();
-        let n = 2000;
-        let t = Instant::now();
-        for i in 0..n { h.mem.view(&blk, (i % 1000) as u64 * 64 * KIB, 64 * KIB, w + 128 * MIB as usize).unwrap(); }
-        println!("  view (re-point 64 KiB): {:.2} us", us(t, n));
+        if h.mem.supports_host_alias() {
+            let n = 2000;
+            let t = Instant::now();
+            for i in 0..n { h.mem.view(&blk, (i % 1000) as u64 * 64 * KIB, 64 * KIB, w + 128 * MIB as usize).unwrap(); }
+            println!("  view (re-point 64 KiB): {:.2} us", us(t, n));
+        }
         // lookup cost
         let n = 5_000_000u32;
         let mut s = 0u64;

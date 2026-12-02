@@ -534,11 +534,48 @@ impl Workers {
     }
 }
 
+fn resolve_host_path(p: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(s) = p.to_str()
+        && s.starts_with('/')
+    {
+        return PathBuf::from(format!("Z:{}", s.replace('/', "\\")));
+    }
+    p
+}
+
+fn pid_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        std::path::Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED};
+        use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        const STILL_ACTIVE: u32 = 259;
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if h.is_null() {
+            return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
+        }
+        let mut code = 0u32;
+        let ok = unsafe { GetExitCodeProcess(h, &mut code) };
+        unsafe { CloseHandle(h) };
+        ok != 0 && code == STILL_ACTIVE
+    }
+}
+
 /// Where the pipeline cache of this device is kept.
 pub fn cache_path(props: &vk::PhysicalDeviceProperties) -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(|v| resolve_host_path(PathBuf::from(v)).join("boxon"))
+        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| resolve_host_path(PathBuf::from(h)).join(".cache").join("boxon")));
+    #[cfg(windows)]
+    let base = base.or_else(|| std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(|l| PathBuf::from(l).join("Boxon")));
+    let base = base?;
     let uuid: String = props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect();
-    Some(base.join("boxon").join("vkback").join(format!("pipelines-{:04x}-{:04x}-{uuid}.bin", props.vendor_id, props.device_id)))
+    Some(base.join("vkback").join(format!("pipelines-{:04x}-{:04x}-{uuid}.bin", props.vendor_id, props.device_id)))
 }
 
 /// Removes the temporary files `save_cache` left when its process was killed mid-save
@@ -550,7 +587,7 @@ fn remove_stale_temps(path: &std::path::Path) {
     for e in entries.flatten() {
         let name = e.file_name();
         let Some(pid) = name.to_str().and_then(|n| n.strip_prefix(&prefix)).and_then(|p| p.parse::<u32>().ok()) else { continue };
-        if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
+        if !pid_alive(pid) {
             let _ = std::fs::remove_file(e.path());
         }
     }
@@ -639,7 +676,7 @@ mod tests {
         p.device_id = 0x7550;
         p.pipeline_cache_uuid[0] = 0xab;
         let path = super::cache_path(&p).unwrap();
-        let s = path.to_string_lossy();
+        let s = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
         assert!(s.contains("boxon/vkback/pipelines-1002-7550-ab00"), "{s}");
     }
 

@@ -7,15 +7,11 @@
 //! queue call (Execute, Signal, Wait, Present) and at 8 MiB. The unix side copies a batch and
 //! returns; its renderer thread replays it on the umem device and shows the title's present source
 //! in the title's own window ([`send_window`]).
-use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
-/// The unix library's call codes and argument block: one definition for both sides.
-#[allow(dead_code)]
-pub(crate) mod codes {
-    include!("../../../greenfield/wine/codes.rs");
-}
+/// The unix/bridge library's call codes and argument block: one definition for both sides.
+pub(crate) use crate::unixgate::codes;
 use codes::{Call, DONE_STAMP_GPU, DONE_STAMP_SYSTEM, OP_LIVE_DONE, OP_LIVE_EVENTS, OP_LIVE_GUARDS, OP_LIVE_OVERLAY, OP_LIVE_STATS, OP_LIVE_WINDOW};
 /// Event kind (`vicrec::event::WRITTEN`): title memory written, (address, length) u64 pairs.
 const WRITTEN: u8 = 9;
@@ -30,20 +26,8 @@ const FLUSH_AT: usize = 256 << 10;
 static STAMPS: AtomicU64 = AtomicU64::new(0);
 
 struct Client {
-    dispatch: unsafe extern "system" fn(u64, u32, *mut c_void) -> i32,
+    dispatch: crate::unixgate::Dispatcher,
     funcs: u64,
-}
-
-#[link(name = "ntdll", kind = "raw-dylib")]
-unsafe extern "system" {
-    fn NtQueryVirtualMemory(process: *mut c_void, at: *const c_void, class: u32, out: *mut c_void, len: usize, returned: *mut usize) -> i32;
-}
-
-#[repr(C)]
-struct UnicodeString {
-    length: u16,
-    max: u16,
-    buffer: *const u16,
 }
 
 /// `BOXON_VKBACK_FENCE_LOG=1` (standalone): every queue signal, CPU signal and fence the GPU
@@ -138,18 +122,24 @@ fn send_window() {
         }
         return;
     }
-    let name: Vec<u16> = "__wine_x11_whole_window\0".encode_utf16().collect();
-    // SAFETY: a property read of the title's window; the name is NUL-terminated.
-    let xid = unsafe { GetPropW(hwnd as HWND, name.as_ptr()) } as u64;
-    if xid == 0 {
-        if !WARNED.swap(true, Relaxed) {
-            tracing::warn!(
-                hwnd = format_args!("{hwnd:#x}"),
-                "vkback live: the title's window has no X11 window (__wine_x11_whole_window unset; the winewayland driver?): vkback presents through winex11 only, so nothing is shown"
-            );
+    let in_process = crate::unixgate::use_in_process();
+    let xid = if in_process {
+        hwnd as u64
+    } else {
+        let name: Vec<u16> = "__wine_x11_whole_window\0".encode_utf16().collect();
+        // SAFETY: a property read of the title's window; the name is NUL-terminated.
+        let xid = unsafe { GetPropW(hwnd as HWND, name.as_ptr()) } as u64;
+        if xid == 0 {
+            if !WARNED.swap(true, Relaxed) {
+                tracing::warn!(
+                    hwnd = format_args!("{hwnd:#x}"),
+                    "vkback live: the title's window has no X11 window (__wine_x11_whole_window unset; the winewayland driver?): vkback presents through winex11 only, so nothing is shown"
+                );
+            }
+            return;
         }
-        return;
-    }
+        xid
+    };
     if SENT.swap(xid, Relaxed) == xid {
         return;
     }
@@ -248,72 +238,11 @@ pub(crate) fn frame_presented() {
 static CLIENT: OnceLock<Option<Client>> = OnceLock::new();
 
 fn client() -> Option<&'static Client> {
-    CLIENT.get_or_init(load).as_ref()
-}
-
-fn normalize_unix_path(raw: &str) -> String {
-    let mut s = raw.trim();
-    for prefix in [r"\\?\unix", r"\??\unix", r"\\?\Z:", r"\\?\z:", r"\??\Z:", r"\??\z:"] {
-        if let Some(rest) = s.strip_prefix(prefix) {
-            s = rest;
-            break;
-        }
-    }
-    if s.len() >= 2 && s.as_bytes()[1] == b':' && matches!(s.as_bytes()[0], b'Z' | b'z') {
-        s = &s[2..];
-    }
-    let replaced = s.replace('\\', "/");
-    if replaced.starts_with('/') {
-        replaced
-    } else {
-        format!("/{replaced}")
-    }
-}
-
-fn resolve_unix_so(
-    env_override: Option<&str>,
-    home: Option<&str>,
-    wine_home: Option<&str>,
-    is_file: impl Fn(&str) -> bool,
-) -> String {
-    if let Some(v) = env_override.map(str::trim).filter(|v| !v.is_empty()) {
-        return normalize_unix_path(v);
-    }
-    if let Some(raw_home) = home.or(wine_home).map(str::trim).filter(|v| !v.is_empty()) {
-        let h = normalize_unix_path(raw_home);
-        let cand = format!("{}/.cache/boxon-vulkan/bin/libvkback_unix.so", h.trim_end_matches('/'));
-        let win = format!("Z:{}", cand.replace('/', "\\"));
-        if is_file(&cand) || is_file(&win) {
-            return cand;
-        }
-    }
-    "/tmp/libvkback_unix.so".into()
-}
-
-fn load() -> Option<Client> {
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let env_so = boxon_core::env::var("BOXON_UMEM_SO");
-    let home = std::env::var("HOME").ok();
-    let wine_home = std::env::var("WINEHOMEDIR").ok();
-    let so = resolve_unix_so(env_so.as_deref(), home.as_deref(), wine_home.as_deref(), |p| {
-        std::path::Path::new(p).is_file()
-    });
-    let name: Vec<u16> = format!("\\??\\Z:{}", so.replace('/', "\\")).encode_utf16().collect();
-    let us = UnicodeString { length: (name.len() * 2) as u16, max: (name.len() * 2) as u16, buffer: name.as_ptr() };
-    // SAFETY: lookups in ntdll; the query fills 16 bytes.
-    unsafe {
-        let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
-        let var = GetProcAddress(ntdll, c"__wine_unix_call_dispatcher".as_ptr().cast())?;
-        let dispatch: u64 = *(var as *const u64);
-        let mut res = [0u64; 2];
-        let st = NtQueryVirtualMemory(GetCurrentProcess() as *mut c_void, (&raw const us).cast(), 1002, res.as_mut_ptr().cast(), 16, std::ptr::null_mut());
-        if st != 0 {
-            tracing::warn!(status = format_args!("{st:#x}"), %so, "vkback live: the unix library did not load");
-            return None;
-        }
-        Some(Client { dispatch: std::mem::transmute::<u64, unsafe extern "system" fn(u64, u32, *mut c_void) -> i32>(dispatch), funcs: res[1] })
-    }
+    CLIENT
+        .get_or_init(|| {
+            crate::unixgate::open_vkback().map(|(dispatch, funcs)| Client { dispatch, funcs })
+        })
+        .as_ref()
 }
 
 static BUF: Mutex<Vec<u8>> = Mutex::new(Vec::new());
@@ -608,29 +537,4 @@ fn send(b: &mut Vec<u8>, queue: bool) {
         SENT.fetch_add(b.len() as u64, Relaxed);
     }
     b.clear();
-}
-
-#[cfg(test)]
-mod tests {
-    use super::resolve_unix_so;
-
-    #[test]
-    fn resolves_home_via_win32_z_drive_without_override() {
-        let win_expected = r"Z:\home\user\.cache\boxon-vulkan\bin\libvkback_unix.so";
-        let resolved = resolve_unix_so(None, Some("/home/user"), None, |p| p == win_expected);
-        assert_eq!(resolved, "/home/user/.cache/boxon-vulkan/bin/libvkback_unix.so");
-    }
-
-    #[test]
-    fn resolves_winehomedir_and_normalizes_override() {
-        let win_expected = r"Z:\home\wineuser\.cache\boxon-vulkan\bin\libvkback_unix.so";
-        let from_winehome = resolve_unix_so(None, None, Some(r"\??\unix\home\wineuser"), |p| p == win_expected);
-        assert_eq!(from_winehome, "/home/wineuser/.cache/boxon-vulkan/bin/libvkback_unix.so");
-
-        let from_env = resolve_unix_so(Some(r"Z:\custom\dir\libvkback_unix.so"), Some("/home/user"), None, |_| false);
-        assert_eq!(from_env, "/custom/dir/libvkback_unix.so");
-
-        let fallback = resolve_unix_so(None, Some("/home/user"), None, |_| false);
-        assert_eq!(fallback, "/tmp/libvkback_unix.so");
-    }
 }

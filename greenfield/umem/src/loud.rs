@@ -34,6 +34,27 @@ static KINDS: Mutex<Vec<(String, u64, u64)>> = Mutex::new(Vec::new());
 /// What a strict abort does after logging (tests replace it).
 static ON_STRICT: Mutex<Option<fn(&str)>> = Mutex::new(None);
 
+std::thread_local! {
+    static THREAD_STRICT: std::cell::Cell<Option<fn(&str)>> = const { std::cell::Cell::new(None) };
+}
+
+struct StrictHookGuard(Option<fn(&str)>);
+
+impl Drop for StrictHookGuard {
+    fn drop(&mut self) {
+        THREAD_STRICT.with(|c| c.set(self.0));
+    }
+}
+
+/// Test-only RAII thread-local strict-abort hook so invariant-counting tests can verify strict
+/// aborts without killing the test process or weakening `VKB_STRICT=1` on other threads.
+#[doc(hidden)]
+pub fn with_strict_hook<R>(hook: fn(&str), body: impl FnOnce() -> R) -> R {
+    let prev = THREAD_STRICT.with(|c| c.replace(Some(hook)));
+    let _guard = StrictHookGuard(prev);
+    body()
+}
+
 /// One rule-32 error of kind `kind` (a fixed text naming what was unexpected; no numbers in it, so
 /// hits of one kind count together). `detail` gives the full context (raw words, hash, queue,
 /// frame) and is called only for a hit that is logged in full. Returns the hit's number in its kind.
@@ -80,6 +101,10 @@ fn report(tag: &str, kind: &str, detail: impl FnOnce() -> String, at: &'static L
 fn abort(line: &str) {
     let bt = std::backtrace::Backtrace::force_capture();
     let text = format!("VKB_STRICT abort: {line}\nstack:\n{bt}");
+    if let Some(f) = THREAD_STRICT.with(|c| c.get()) {
+        f(&text);
+        return;
+    }
     if let Some(f) = *ON_STRICT.lock().unwrap_or_else(|e| e.into_inner()) {
         f(&text);
         return;
@@ -89,11 +114,7 @@ fn abort(line: &str) {
     crate::warn(&format!("VKB_STRICT abort: {line} (stack in log.txt)"));
     // Give the log writer thread a moment to put the line into vk.log.
     std::thread::sleep(std::time::Duration::from_millis(300));
-    // SIGKILL, not abort(): under Wine a SIGABRT on a thread of the unix library goes into Wine's
-    // own signal handler, which may turn it into an exception the title catches and runs on.
-    unsafe {
-        libc::kill(libc::getpid(), libc::SIGKILL);
-    }
+    crate::os::abort_process();
 }
 
 /// The counts for a stats line: every kind hit since the last summary with its window and total,

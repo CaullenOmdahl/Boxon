@@ -85,7 +85,6 @@ impl TitleMemory {
 
     /// Collects the CPU writes of (from_seq, to_seq] that hit committed memory.
     pub fn collect_writes(&mut self, scan: &Scan, from_seq: u64, to_seq: u64) -> Result<(u64, usize), String> {
-        use std::os::unix::fs::FileExt;
         use vicrec::event::{Parsed, Reader};
         let same = std::fs::File::open(scan.folder.join("same.bin")).ok();
         let mut r = Reader::open(&scan.folder.join("events.bin")).map_err(|e| e.to_string())?;
@@ -119,7 +118,7 @@ impl TitleMemory {
                 Parsed::Same { addr, len, offset, .. } => {
                     if let Some(f) = &same {
                         buf.resize(len as usize, 0);
-                        if f.read_exact_at(&mut buf, offset).is_ok() {
+                        if read_exact_at(f, &mut buf, offset).is_ok() {
                             clip(addr, &buf, e.seq, &mut out, &mut bytes);
                         }
                     }
@@ -226,5 +225,27 @@ impl Drop for TitleMemory {
         for b in self.blocks.drain(..) {
             let _ = self.m.decommit(&b);
         }
+    }
+}
+
+#[allow(unused_mut)]
+fn read_exact_at(f: &std::fs::File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        f.read_exact_at(buf, offset)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        while !buf.is_empty() {
+            let n = f.seek_read(buf, offset)?;
+            if n == 0 {
+                return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "unexpected EOF"));
+            }
+            offset += n as u64;
+            buf = &mut buf[n..];
+        }
+        Ok(())
     }
 }

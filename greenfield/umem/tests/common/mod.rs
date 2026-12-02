@@ -92,7 +92,9 @@ impl Drop for Harness {
 pub unsafe fn rd(a: usize) -> u32 { std::ptr::read_volatile(a as *const u32) }
 pub unsafe fn wr(a: usize, v: u32) { std::ptr::write_volatile(a as *mut u32, v) }
 
-/// Is the first byte at `a` readable (without faulting)? Uses write(2) to a pipe.
+/// Is the first byte at `a` readable (without faulting)? Uses write(2) to a pipe on Unix,
+/// or `VirtualQuery` on Windows.
+#[cfg(unix)]
 pub fn readable(a: usize) -> bool {
     unsafe {
         let mut fds = [0i32; 2];
@@ -101,6 +103,36 @@ pub fn readable(a: usize) -> bool {
         libc::close(fds[0]);
         libc::close(fds[1]);
         r == 1
+    }
+}
+
+#[cfg(windows)]
+pub fn readable(a: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        VirtualQuery, MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ,
+        PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_READONLY,
+        PAGE_READWRITE, PAGE_WRITECOPY,
+    };
+    unsafe {
+        let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+        if VirtualQuery(
+            a as *const std::ffi::c_void,
+            &mut mbi,
+            size_of::<MEMORY_BASIC_INFORMATION>(),
+        ) == 0
+        {
+            return false;
+        }
+        mbi.State == MEM_COMMIT
+            && (mbi.Protect & PAGE_GUARD) == 0
+            && (mbi.Protect
+                & (PAGE_READONLY
+                    | PAGE_READWRITE
+                    | PAGE_WRITECOPY
+                    | PAGE_EXECUTE_READ
+                    | PAGE_EXECUTE_READWRITE
+                    | PAGE_EXECUTE_WRITECOPY))
+                != 0
     }
 }
 

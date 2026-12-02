@@ -14,8 +14,29 @@ use crate::memfile::MemReader;
 use crate::regions::{self, Regions};
 use std::collections::{BTreeMap, HashSet};
 use std::io;
-use std::os::unix::fs::FileExt;
 use std::path::Path;
+
+#[allow(unused_mut)]
+fn read_exact_at(f: &std::fs::File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        f.read_exact_at(buf, offset)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        while !buf.is_empty() {
+            let n = f.seek_read(buf, offset)?;
+            if n == 0 {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected EOF"));
+            }
+            offset += n as u64;
+            buf = &mut buf[n..];
+        }
+        Ok(())
+    }
+}
 
 /// Where title memory lives. Addresses are the title's own.
 pub trait MemoryBackend {
@@ -111,24 +132,39 @@ impl AnonMmap {
 
 impl MemoryBackend for AnonMmap {
     fn reserve(&mut self, base: u64, len: u64) -> io::Result<()> {
-        // SAFETY: MAP_FIXED_NOREPLACE never replaces an existing mapping.
-        let p = unsafe {
-            libc::mmap(
-                base as *mut libc::c_void,
-                len as usize,
-                libc::PROT_NONE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_FIXED_NOREPLACE,
-                -1,
-                0,
-            )
-        };
-        if p == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
+        #[cfg(unix)]
+        {
+            // SAFETY: MAP_FIXED_NOREPLACE never replaces an existing mapping.
+            let p = unsafe {
+                libc::mmap(
+                    base as *mut libc::c_void,
+                    len as usize,
+                    libc::PROT_NONE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_FIXED_NOREPLACE,
+                    -1,
+                    0,
+                )
+            };
+            if p == libc::MAP_FAILED {
+                return Err(io::Error::last_os_error());
+            }
+            if p as u64 != base {
+                // Old kernels ignore the flag and treat it as a hint.
+                unsafe { libc::munmap(p, len as usize) };
+                return Err(io::Error::other(format!("mapped at {:#x}, not {base:#x}", p as u64)));
+            }
         }
-        if p as u64 != base {
-            // Old kernels ignore the flag and treat it as a hint.
-            unsafe { libc::munmap(p, len as usize) };
-            return Err(io::Error::other(format!("mapped at {:#x}, not {base:#x}", p as u64)));
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS};
+            let p = unsafe { VirtualAlloc(base as *const std::ffi::c_void, len as usize, MEM_RESERVE, PAGE_NOACCESS) };
+            if p.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            if p as u64 != base {
+                unsafe { VirtualFree(p, 0, MEM_RELEASE) };
+                return Err(io::Error::other(format!("mapped at {:#x}, not {base:#x}", p as u64)));
+            }
         }
         self.reserved.insert(base, len);
         Ok(())
@@ -144,19 +180,33 @@ impl MemoryBackend for AnonMmap {
         let mut g = addr & !(GRANULE - 1);
         while g < end {
             if self.region_of(g).is_none() {
-                // SAFETY: MAP_FIXED_NOREPLACE never replaces a mapping.
-                let p = unsafe {
-                    libc::mmap(
-                        g as *mut libc::c_void,
-                        GRANULE as usize,
-                        libc::PROT_READ | libc::PROT_WRITE,
-                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
-                        -1,
-                        0,
-                    )
-                };
-                if p == libc::MAP_FAILED || p as u64 != g {
-                    return Err(io::Error::other(format!("{g:#x} is outside the reserved regions and cannot be mapped")));
+                #[cfg(unix)]
+                {
+                    // SAFETY: MAP_FIXED_NOREPLACE never replaces a mapping.
+                    let p = unsafe {
+                        libc::mmap(
+                            g as *mut libc::c_void,
+                            GRANULE as usize,
+                            libc::PROT_READ | libc::PROT_WRITE,
+                            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
+                            -1,
+                            0,
+                        )
+                    };
+                    if p == libc::MAP_FAILED || p as u64 != g {
+                        return Err(io::Error::other(format!("{g:#x} is outside the reserved regions and cannot be mapped")));
+                    }
+                }
+                #[cfg(windows)]
+                {
+                    use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
+                    let p = unsafe { VirtualAlloc(g as *const std::ffi::c_void, GRANULE as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+                    if p.is_null() || p as u64 != g {
+                        if !p.is_null() {
+                            unsafe { VirtualFree(p, 0, MEM_RELEASE) };
+                        }
+                        return Err(io::Error::other(format!("{g:#x} is outside the reserved regions and cannot be mapped")));
+                    }
                 }
                 self.reserved.insert(g, GRANULE);
                 self.committed.insert(g);
@@ -167,13 +217,25 @@ impl MemoryBackend for AnonMmap {
         let mut g = addr & !(GRANULE - 1);
         while g < end {
             if self.committed.insert(g) {
-                // SAFETY: the granule lies inside a range we reserved.
-                let r = unsafe {
-                    libc::mprotect(g as *mut libc::c_void, GRANULE as usize, libc::PROT_READ | libc::PROT_WRITE)
-                };
-                if r != 0 {
-                    self.committed.remove(&g);
-                    return Err(io::Error::last_os_error());
+                #[cfg(unix)]
+                {
+                    // SAFETY: the granule lies inside a range we reserved.
+                    let r = unsafe {
+                        libc::mprotect(g as *mut libc::c_void, GRANULE as usize, libc::PROT_READ | libc::PROT_WRITE)
+                    };
+                    if r != 0 {
+                        self.committed.remove(&g);
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                #[cfg(windows)]
+                {
+                    use windows_sys::Win32::System::Memory::{VirtualAlloc, MEM_COMMIT, PAGE_READWRITE};
+                    let p = unsafe { VirtualAlloc(g as *const std::ffi::c_void, GRANULE as usize, MEM_COMMIT, PAGE_READWRITE) };
+                    if p.is_null() {
+                        self.committed.remove(&g);
+                        return Err(io::Error::last_os_error());
+                    }
                 }
             }
             g += GRANULE;
@@ -226,15 +288,44 @@ pub struct HostMapping {
 }
 
 pub fn self_maps() -> Vec<HostMapping> {
-    let text = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
-    text.lines()
-        .filter_map(|l| {
-            let mut f = l.split_whitespace();
-            let (s, e) = f.next()?.split_once('-')?;
-            let name = f.nth(4).unwrap_or("").to_owned();
-            Some(HostMapping { start: u64::from_str_radix(s, 16).ok()?, end: u64::from_str_radix(e, 16).ok()?, name })
-        })
-        .collect()
+    #[cfg(unix)]
+    {
+        let text = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+        text.lines()
+            .filter_map(|l| {
+                let mut f = l.split_whitespace();
+                let (s, e) = f.next()?.split_once('-')?;
+                let name = f.nth(4).unwrap_or("").to_owned();
+                Some(HostMapping { start: u64::from_str_radix(s, 16).ok()?, end: u64::from_str_radix(e, 16).ok()?, name })
+            })
+            .collect()
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_FREE};
+        let mut out = Vec::new();
+        let mut cur = 0usize;
+        let limit = 0x7fff_ffff_ffffusize;
+        while cur < limit {
+            let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            let got = unsafe {
+                VirtualQuery(cur as *const std::ffi::c_void, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>())
+            };
+            if got == 0 || mbi.RegionSize == 0 {
+                break;
+            }
+            let start = mbi.BaseAddress as u64;
+            let end = start.saturating_add(mbi.RegionSize as u64);
+            if mbi.State != MEM_FREE {
+                out.push(HostMapping { start, end, name: String::new() });
+            }
+            cur = match (mbi.BaseAddress as usize).checked_add(mbi.RegionSize) {
+                Some(n) if n > cur => n,
+                _ => break,
+            };
+        }
+        out
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -390,7 +481,7 @@ pub fn restore(folder: &Path, backend: &mut dyn MemoryBackend, upto_frames: Opti
                         return false;
                     };
                     buf.resize(len as usize, 0);
-                    if let Err(e) = f.read_exact_at(&mut buf, offset) {
+                    if let Err(e) = read_exact_at(f, &mut buf, offset) {
                         err = Some(e);
                         return false;
                     }

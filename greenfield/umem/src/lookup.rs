@@ -49,6 +49,7 @@ pub struct RecordData {
     pub memory_off: u64,
     pub memory_size: u64,
     pub kind: u64,
+    pub mem_type: u32,
 }
 
 #[derive(Default)]
@@ -65,6 +66,7 @@ struct Record {
     memory_off: AtomicU64,
     memory_size: AtomicU64,
     kind: AtomicU64,
+    mem_type: AtomicU32,
 }
 
 struct Writer {
@@ -197,6 +199,7 @@ impl Lookup {
         r.memory_off.store(d.memory_off, Relaxed);
         r.memory_size.store(d.memory_size, Relaxed);
         r.kind.store(d.kind, Relaxed);
+        r.mem_type.store(d.mem_type, Relaxed);
         r.seq.store((s.wrapping_add(1) | 1).wrapping_add(1), Release);
         for (a, l) in pieces(d.start, d.start + d.len) {
             unsafe { self.set_slot(&mut w, a, l, ((i as u64) << 1) | 1) };
@@ -262,6 +265,7 @@ impl Lookup {
                     memory_off: r.memory_off.load(Relaxed),
                     memory_size: r.memory_size.load(Relaxed),
                     kind: r.kind.load(Relaxed),
+                    mem_type: r.mem_type.load(Relaxed),
                 };
                 fence(Acquire);
                 if r.seq.load(Relaxed) != s1 { return self.busy(next_page); }
@@ -293,7 +297,7 @@ impl Drop for Lookup {
 mod tests {
     use super::*;
     fn rd(start: u64, len: u64, off: u64) -> RecordData {
-        RecordData { start, len, buffer: 7, buffer_offset: off, device_base: 1000, run: len, backing: 5000 + off, memory: 9, memory_off: off, memory_size: 1 << 30, kind: 0 }
+        RecordData { start, len, buffer: 7, buffer_offset: off, device_base: 1000, run: len, backing: 5000 + off, memory: 9, memory_off: off, memory_size: 1 << 30, kind: 0, mem_type: 0 }
     }
     #[test]
     fn insert_get_remove_boundaries() {

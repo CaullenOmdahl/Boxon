@@ -422,6 +422,7 @@ version = "0.1.0"
 dependencies = [
  "ash",
  "libc",
+ "windows-sys",
 ]
 
 [[package]]
@@ -443,6 +444,7 @@ dependencies = [
  "blake3",
  "libc",
  "lz4_flex",
+ "windows-sys",
 ]
 
 [[package]]
@@ -460,6 +462,7 @@ dependencies = [
  "serde_json",
  "umem",
  "vicrec",
+ "windows-sys",
 ]
 
 [[package]]

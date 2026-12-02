@@ -232,7 +232,7 @@ impl Tools {
     /// it every rectangle list quietly draws as triangles, the half-square grid over the screen
     /// (2026-11-27, faces f1: a copied translate-dir without rect-gs). Empty when all are there.
     pub fn missing(&self) -> Vec<String> {
-        let rect = self.translate_dir.with_file_name("rect-gs");
+        let rect = self.translate_dir.with_file_name(format!("rect-gs{}", std::env::consts::EXE_SUFFIX));
         [(&self.translate_dir, "translate-dir (no shader translates)"), (&self.probe, "dxil-probe (no shader translates)"), (&rect, "rect-gs beside translate-dir (rectangle lists would draw as triangles: the half-square grid; copy rect-gs with translate-dir)")]
             .into_iter()
             .filter(|(p, _)| !p.is_file())
@@ -255,7 +255,7 @@ impl Tools {
         for e in std::fs::read_dir(&self.scratch).into_iter().flatten().flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             let pid = name.split('-').next().and_then(|p| p.parse::<u32>().ok());
-            if pid.is_some_and(|p| !Path::new(&format!("/proc/{p}")).exists()) && std::fs::remove_dir_all(e.path()).is_ok() {
+            if pid.is_some_and(|p| !pid_alive(p)) && std::fs::remove_dir_all(e.path()).is_ok() {
                 n += 1;
             }
         }
@@ -716,7 +716,10 @@ impl Tools {
     /// hidden by stages an older tool made.
     pub(super) fn rect_tool(&self) -> &'static str {
         static TOOL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-        TOOL.get_or_init(|| std::fs::read(self.translate_dir.with_file_name("rect-gs")).map_or_else(|_| "unknown".into(), |b| blake3::hash(&b).to_hex()[..16].to_owned()))
+        TOOL.get_or_init(|| {
+            let p = self.translate_dir.with_file_name(format!("rect-gs{}", std::env::consts::EXE_SUFFIX));
+            std::fs::read(p).map_or_else(|_| "unknown".into(), |b| blake3::hash(&b).to_hex()[..16].to_owned())
+        })
     }
 
     /// The rectangle-list geometry stage of vertex shader `vs` with pixel shader `ps`, if memory
@@ -795,7 +798,7 @@ impl Tools {
             None => "-".into(),
         };
         let gs_dxil = dir.join("gs.dxil");
-        let tool = self.translate_dir.with_file_name("rect-gs");
+        let tool = self.translate_dir.with_file_name(format!("rect-gs{}", std::env::consts::EXE_SUFFIX));
         let o = Command::new(&tool).arg(&vs_dxil).arg(&ps_dxil).arg(&gs_dxil).output().map_err(|e| format!("{}: {e}", tool.display()))?;
         if !o.status.success() {
             return Err(format!("rect-gs: {}", String::from_utf8_lossy(&o.stderr).trim()));
@@ -807,5 +810,26 @@ impl Tools {
             return Err(format!("dxil-spirv (rect gs): {said}"));
         }
         std::fs::read(&spv).map_err(|e| e.to_string())
+    }
+}
+
+fn pid_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED};
+        use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        const STILL_ACTIVE: u32 = 259;
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if h.is_null() {
+            return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
+        }
+        let mut code = 0u32;
+        let ok = unsafe { GetExitCodeProcess(h, &mut code) };
+        unsafe { CloseHandle(h) };
+        ok != 0 && code == STILL_ACTIVE
     }
 }

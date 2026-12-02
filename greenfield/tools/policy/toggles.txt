@@ -114,6 +114,7 @@ OUT_DIR                          external  cargo: where build.rs puts the compil
 GLSLC                            path      vkback build.rs: the glslc to compile shaders/*.comp with (default glslc on PATH)
 ENABLE_VULKAN_RENDERDOC_CAPTURE  external  RenderDoc: pipeline cache off
 HOME                             external
+LOCALAPPDATA                     external
 MESA_VK_TRACE                    external  pipeline cache off under a trace
 XDG_CACHE_HOME                   external
 XDG_CONFIG_HOME                  external
@@ -173,6 +174,9 @@ BOXON_TIMELINE_AT                      gpu
 BOXON_TIMELINE_FRAMES                  gpu
 BOXON_TRANSLATOR                       gpu
 BOXON_UMEM_SO                            gpu
+BOXON_VKB_UNIX                           path   override path to Wine libvkback_unix.so (unixgate.rs)
+VKB_UNIX_LIB                             path   override path to Wine libvkback_unix.so (unixgate.rs)
+BOXON_VKBACK_UNIX_DISABLE                option 1 = disable Wine libvkback_unix.so and route in-process via vkback-bridge (auto on native Windows)
 BOXON_UPLOAD_LOW                       gpu
 BOXON_VIEW_GUARD                       gpu
 BOXON_VIEW_INLINE                      gpu

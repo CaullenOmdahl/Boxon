@@ -1,11 +1,17 @@
 use super::*;
+#[cfg(unix)]
 use crate::shaderdb::{self, Db, Kind, Write};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::sync::atomic::Ordering::Relaxed;
+#[cfg(unix)]
 use std::sync::Arc;
 
 /// A folder of its own under the system's temporary folder.
+#[cfg(unix)]
 pub(super) fn scratch(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("vkback-shader-test-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
@@ -14,6 +20,7 @@ pub(super) fn scratch(name: &str) -> PathBuf {
 }
 
 /// An executable shell script standing in for a tool.
+#[cfg(unix)]
 pub(super) fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
     let p = dir.join(name);
     std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
@@ -23,6 +30,7 @@ pub(super) fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
 
 /// `f` again while the kernel says a script just written is still open for writing (another
 /// test's fork inherited the descriptor for a moment).
+#[cfg(unix)]
 pub(super) fn settled<T>(mut f: impl FnMut() -> Result<T, String>) -> Result<T, String> {
     for _ in 0..50 {
         match f() {
@@ -35,6 +43,7 @@ pub(super) fn settled<T>(mut f: impl FnMut() -> Result<T, String>) -> Result<T, 
 
 /// Audit A24: the cache's name follows what the translator itself says a translation depends on
 /// (`translate-dir --fingerprint`), not a list of switches kept here.
+#[cfg(unix)]
 #[test]
 fn the_cache_folder_follows_the_translators_fingerprint() {
     let d = scratch("folder");
@@ -59,12 +68,17 @@ fn the_cache_folder_follows_the_translators_fingerprint() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+#[cfg(unix)]
 const META: &str = r#"{"stage":"VS","user_data":[[8,0,2,0],[9,1,2,0]],"user_dwords":16,"root_cbvs":[],"root_srvs":[255,3],"root_uavs":[],"static_samplers":0,"samplers":[]}"#;
+#[cfg(not(unix))]
+const META: &str = r#"{"stage":"VS","user_data":[[8,0,2,0],[9,1,2,0]],"user_dwords":16,"root_cbvs":[],"root_srvs":[255,3],"root_uavs":[],"static_samplers":0,"samplers":[]}"#;
+#[cfg(unix)]
 const HASH: &str = "00aa11bb22cc33dd44ee55ff66778899";
 
 /// Stand-ins for translate-dir and dxil-probe in a new folder: translate-dir's path, the probe's.
 /// The probe fails while `<dir>/probe-fails` exists; each translate-dir run adds a line to
 /// `<dir>/runs`.
+#[cfg(unix)]
 fn fake_tools(name: &str) -> (PathBuf, PathBuf, PathBuf) {
     let d = scratch(name);
     let translate_dir = script(&d, "translate-dir", &format!(
@@ -77,6 +91,7 @@ fn fake_tools(name: &str) -> (PathBuf, PathBuf, PathBuf) {
 }
 
 /// Offline tools over a folder with one container (`vertex-<HASH>.bin`).
+#[cfg(unix)]
 fn offline(name: &str) -> (PathBuf, Tools) {
     let (d, translate_dir, probe) = fake_tools(name);
     std::fs::create_dir_all(d.join("containers")).unwrap();
@@ -86,20 +101,24 @@ fn offline(name: &str) -> (PathBuf, Tools) {
 }
 
 /// The same files and database as `t`, nothing in memory: what another run starts with.
+#[cfg(unix)]
 fn again(t: &Tools) -> Tools {
     Tools::offline(t.containers.clone(), t.db.clone(), t.translate_dir.clone(), t.probe.clone())
 }
 
+#[cfg(unix)]
 fn files(dir: &Path) -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
     v.sort();
     v
 }
 
+#[cfg(unix)]
 fn runs(d: &Path) -> usize {
     std::fs::read_to_string(d.join("runs")).unwrap_or_default().lines().count()
 }
 
+#[cfg(unix)]
 fn rows(t: &Tools) -> (u64, u64) {
     let db = Db::open(&t.db, Kind::Translations).unwrap();
     (db.count("shaders").unwrap(), db.count("dxil").unwrap())
@@ -107,6 +126,7 @@ fn rows(t: &Tools) -> (u64, u64) {
 
 /// A translation is one row (and its DXIL's); no file stays, in the scratch folder or elsewhere.
 /// A later run reads the row instead of translating.
+#[cfg(unix)]
 #[test]
 fn a_translation_is_a_row_and_leaves_no_file() {
     let (d, tools) = offline("row");
@@ -144,6 +164,7 @@ fn a_translation_is_a_row_and_leaves_no_file() {
 
 /// Audit A25: an entry of another shape, or cut, is made again and counted; it failed its shader
 /// for good while entries were files (and `unwrap`s panicked the thread).
+#[cfg(unix)]
 #[test]
 fn an_unusable_entry_is_made_again_and_counted() {
     let (d, tools) = offline("remade");
@@ -210,6 +231,7 @@ fn an_unusable_entry_is_made_again_and_counted() {
 /// Live: the title's container and the translation are in memory at once and reach the databases
 /// through the writer thread; the caller's thread writes nothing, and what was written leaves
 /// memory.
+#[cfg(unix)]
 #[test]
 fn a_live_run_keeps_in_memory_what_is_not_written_yet() {
     let (d, translate_dir, probe) = fake_tools("live");
@@ -264,6 +286,7 @@ fn a_live_run_keeps_in_memory_what_is_not_written_yet() {
 
 /// A run without a store (`VKB_SHADER_STORE=0`): containers stay in memory, translations go to
 /// the run's own database.
+#[cfg(unix)]
 #[test]
 fn a_run_without_a_store_translates_from_memory() {
     let (d, translate_dir, probe) = fake_tools("nostore");
@@ -303,6 +326,7 @@ fn spirv_that_is_not_whole_words_is_an_error() {
     assert!(spirv_words(&[]).is_err());
 }
 
+#[cfg(unix)]
 #[test]
 fn no_fingerprint_no_cache_folder() {
     let d = scratch("nokey");

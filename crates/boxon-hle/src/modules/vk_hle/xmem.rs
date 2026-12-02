@@ -251,7 +251,7 @@ pub extern "system" fn XMemVirtualAlloc(
 /// not put in place).
 fn commit_whole() -> bool {
     static ON: LazyLock<bool> = LazyLock::new(|| {
-        on_wine() && (super::umem::enabled() || boxon_core::env::flag("BOXON_INPLACE_COMMIT"))
+        super::umem::enabled() || (on_wine() && boxon_core::env::flag("BOXON_INPLACE_COMMIT"))
     });
     *ON
 }
@@ -2140,6 +2140,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
             pending_cpu_unmaps.push(run);
         }
     }
+    let in_proc = boxon_gpu_vk::unixgate::use_in_process();
     if !cpu_pool_maps.is_empty() {
         cpu_pool_maps.sort_by_key(|op| op.at);
         let mut prepared = Vec::with_capacity(cpu_pool_maps.len());
@@ -2151,15 +2152,22 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
             if op.had && op.pool {
                 boxon_gpu_vk::title_umem_mapped(op.at, PAGE, false);
                 super::viewspace::hidden(op.at, PAGE);
-                let mut old = 0;
-                // SAFETY: `op.at` is a `PAGE`-sized private commit from `show_pool`.
-                if unsafe { VirtualProtect(op.at as *const c_void, PAGE, PAGE_NOACCESS, &mut old) } == 0 {
-                    tracing::warn!(address = format_args!("{:#x}", op.at), error = %std::io::Error::last_os_error(), "pool pages protect failed");
-                    super::umem::pool_hide(op.at, PAGE);
-                    unsafe { VirtualFree(op.at as *mut c_void, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) };
-                    done.push((op, false));
-                    continue;
+                if !in_proc {
+                    let mut old = 0;
+                    // SAFETY: `op.at` is a `PAGE`-sized private commit from `show_pool`.
+                    if unsafe { VirtualProtect(op.at as *const c_void, PAGE, PAGE_NOACCESS, &mut old) } == 0 {
+                        tracing::warn!(address = format_args!("{:#x}", op.at), error = %std::io::Error::last_os_error(), "pool pages protect failed");
+                        super::umem::pool_hide(op.at, PAGE);
+                        // SAFETY: revert the private commit back to a placeholder.
+                        unsafe { VirtualFree(op.at as *mut c_void, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) };
+                        done.push((op, false));
+                        continue;
+                    }
                 }
+            } else if in_proc {
+                // In-process Windows `umem` replaces the placeholder directly via `MapViewOfFile3`.
+                // SAFETY: `op.at` is inside a placeholder; ensure it is split to `PAGE`.
+                unsafe { VirtualFree(op.at as *mut c_void, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) };
             } else {
                 // SAFETY: `op.at` is a `PAGE`-sized placeholder (`split` or `hide` above).
                 let at = unsafe {
@@ -2207,8 +2215,12 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
         let ok_batch = counted(kind, || super::umem::pool_cpu_batch(&cpu_batch_ops, false));
         for run in pending_cpu_unmaps {
             for op in run {
-                // SAFETY: a commit of ours over a placeholder; it becomes one again.
-                let freed = unsafe { VirtualFree(op.at as *mut c_void, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) } != 0;
+                let freed = if in_proc {
+                    ok_batch
+                } else {
+                    // SAFETY: a commit of ours over a placeholder; it becomes one again.
+                    (unsafe { VirtualFree(op.at as *mut c_void, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) }) != 0
+                };
                 done.push((op, ok_batch && freed));
             }
         }
@@ -2221,22 +2233,30 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                     if op.had && op.pool {
                         super::umem::pool_hide(op.at, PAGE);
                     }
-                    // SAFETY: revert the commit back to a placeholder.
-                    unsafe { VirtualFree(op.at as *mut c_void, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) };
+                    if !in_proc {
+                        // SAFETY: revert the commit back to a placeholder.
+                        unsafe { VirtualFree(op.at as *mut c_void, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) };
+                    }
                     done.push((op, false));
                 }
                 continue;
             }
             for op in run {
-                let mut old = 0;
-                // SAFETY: the commit is in place and umem mapped the pool pages over it.
-                if unsafe { VirtualProtect(op.at as *const c_void, PAGE, PAGE_READWRITE, &mut old) } != 0 {
+                if in_proc {
                     boxon_gpu_vk::title_umem_mapped(op.at, PAGE, true);
                     done.push((op, true));
                 } else {
-                    super::umem::pool_hide(op.at, PAGE);
-                    unsafe { VirtualFree(op.at as *mut c_void, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) };
-                    done.push((op, false));
+                    let mut old = 0;
+                    // SAFETY: the commit is in place and umem mapped the pool pages over it.
+                    if unsafe { VirtualProtect(op.at as *const c_void, PAGE, PAGE_READWRITE, &mut old) } != 0 {
+                        boxon_gpu_vk::title_umem_mapped(op.at, PAGE, true);
+                        done.push((op, true));
+                    } else {
+                        super::umem::pool_hide(op.at, PAGE);
+                        // SAFETY: revert the commit back to a placeholder.
+                        unsafe { VirtualFree(op.at as *mut c_void, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) };
+                        done.push((op, false));
+                    }
                 }
             }
         }
@@ -2421,30 +2441,38 @@ fn map_runs(physical: &mut Physical, runs: Vec<(usize, usize, Slice)>, fail_end:
             return true;
         }
         if none_gpu {
+            let in_proc = boxon_gpu_vk::unixgate::use_in_process();
             let mut prepared = Vec::with_capacity(runs.len());
             let mut batch_ops = Vec::with_capacity(runs.len());
             for (at, len, slice) in runs {
                 physical.holes.remove(&at);
-                // SAFETY: splits and replaces a placeholder as in `show_pool`.
-                let mapped_at = unsafe {
-                    VirtualFree(at as *mut c_void, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
-                    VirtualAlloc2(
-                        GetCurrentProcess(),
-                        at as *const c_void,
-                        len,
-                        MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER,
-                        PAGE_NOACCESS,
-                        std::ptr::null_mut(),
-                        0,
-                    )
-                } as usize;
-                if mapped_at != at {
-                    tracing::warn!(address = format_args!("{at:#x}"), len, error = %std::io::Error::last_os_error(), "mapping pool pages failed (not a placeholder?)");
-                    for (pat, plen, _) in prepared {
-                        unsafe { VirtualFree(pat as *mut c_void, plen, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) };
+                if in_proc {
+                    // In-process Windows `umem` replaces the placeholder via `MapViewOfFile3`.
+                    // SAFETY: splits an enclosing placeholder if needed.
+                    unsafe { VirtualFree(at as *mut c_void, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) };
+                } else {
+                    // SAFETY: splits and replaces a placeholder as in `show_pool`.
+                    let mapped_at = unsafe {
+                        VirtualFree(at as *mut c_void, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+                        VirtualAlloc2(
+                            GetCurrentProcess(),
+                            at as *const c_void,
+                            len,
+                            MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER,
+                            PAGE_NOACCESS,
+                            std::ptr::null_mut(),
+                            0,
+                        )
+                    } as usize;
+                    if mapped_at != at {
+                        tracing::warn!(address = format_args!("{at:#x}"), len, error = %std::io::Error::last_os_error(), "mapping pool pages failed (not a placeholder?)");
+                        for (pat, plen, _) in prepared {
+                            // SAFETY: revert prior commits in this batch back to placeholders.
+                            unsafe { VirtualFree(pat as *mut c_void, plen, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) };
+                        }
+                        super::umem::remap_failed(at, fail_end - at);
+                        return false;
                     }
-                    super::umem::remap_failed(at, fail_end - at);
-                    return false;
                 }
                 let off = slice.section.pool.unwrap() + (slice.index * PAGE) as u64;
                 super::viewspace::shown(at, len, off);
@@ -2453,24 +2481,31 @@ fn map_runs(physical: &mut Physical, runs: Vec<(usize, usize, Slice)>, fail_end:
             }
             if !counted(Call::Map, || super::umem::pool_cpu_batch(&batch_ops, false)) {
                 let first_at = prepared[0].0;
-                for (at, len, _) in prepared {
-                    unsafe { VirtualFree(at as *mut c_void, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) };
+                if !in_proc {
+                    for (at, len, _) in prepared {
+                        // SAFETY: revert the commit back to a placeholder.
+                        unsafe { VirtualFree(at as *mut c_void, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) };
+                    }
                 }
                 super::umem::remap_failed(first_at, fail_end - first_at);
                 return false;
             }
             for (idx, (at, len, slice)) in prepared.iter().enumerate() {
-                let mut old = 0;
-                // SAFETY: the commit is in place and umem mapped the pool pages over it.
-                if unsafe { VirtualProtect(*at as *const c_void, *len, PAGE_READWRITE, &mut old) } == 0 {
-                    tracing::warn!(address = format_args!("{:#x}", *at), len = *len, error = %std::io::Error::last_os_error(), "pool pages protect failed");
-                    for &(rat, rlen, _) in &prepared[idx..] {
-                        super::umem::pool_hide(rat, rlen);
-                        unsafe { VirtualFree(rat as *mut c_void, rlen, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) };
+                if !in_proc {
+                    let mut old = 0;
+                    // SAFETY: the commit is in place and umem mapped the pool pages over it.
+                    if unsafe { VirtualProtect(*at as *const c_void, *len, PAGE_READWRITE, &mut old) } == 0 {
+                        tracing::warn!(address = format_args!("{:#x}", *at), len = *len, error = %std::io::Error::last_os_error(), "pool pages protect failed");
+                        for &(rat, rlen, _) in &prepared[idx..] {
+                            super::umem::pool_hide(rat, rlen);
+                            // SAFETY: revert the commit back to a placeholder.
+                            unsafe { VirtualFree(rat as *mut c_void, rlen, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) };
+                        }
+                        super::umem::remap_failed(*at, fail_end - *at);
+                        return false;
                     }
-                    super::umem::remap_failed(*at, fail_end - *at);
-                    return false;
                 }
+                let _ = idx;
                 boxon_gpu_vk::title_umem_mapped(*at, *len, true);
                 shown_mut().note(*at, *len, slice);
                 boxon_gpu_vk::title_memory_remapped(*at, *len);
@@ -2582,6 +2617,19 @@ fn show_pool(base: usize, len: usize, offset: u64) -> bool {
         boxon_gpu_vk::title_gpu_only_mapped(base, len, true);
         return true;
     }
+    if boxon_gpu_vk::unixgate::use_in_process() {
+        // Native Windows `umem` (`MapViewOfFile3(..., MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE)`)
+        // requires the target region to remain a `MEM_RESERVE_PLACEHOLDER`, not private commit.
+        // SAFETY: splits an enclosing placeholder if needed; harmless when already exact.
+        unsafe { VirtualFree(base as *mut c_void, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) };
+        super::viewspace::shown(base, len, offset);
+        if !super::umem::pool_show(offset, len, base) {
+            tracing::warn!(address = format_args!("{base:#x}"), len, "pool pages not shown");
+            return false;
+        }
+        boxon_gpu_vk::title_umem_mapped(base, len, true);
+        return true;
+    }
     // SAFETY: splits the placeholder around the range (failing harmlessly
     // when the range is the whole placeholder), then replaces it; both act
     // only on placeholders.
@@ -2637,6 +2685,10 @@ fn hide(at: usize, len: usize, pool: bool) -> bool {
         boxon_gpu_vk::title_umem_mapped(at, len, false);
         super::viewspace::hidden(at, len);
         super::umem::pool_hide(at, len);
+        if boxon_gpu_vk::unixgate::use_in_process() {
+            // In-process Windows `umem` already restored the placeholder via `UnmapViewOfFile2(..., MEM_PRESERVE_PLACEHOLDER)`.
+            return true;
+        }
         // SAFETY: a commit of ours over a placeholder; it becomes one again.
         return unsafe { VirtualFree(at as *mut c_void, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) } != 0;
     }
@@ -2861,16 +2913,21 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         }
     }
     if !cpu_pool.is_empty() {
+        let in_proc = boxon_gpu_vk::unixgate::use_in_process();
         let mut ops = Vec::new();
         for &(at, size) in &cpu_pool {
             boxon_gpu_vk::title_umem_mapped(at, size, false);
             super::viewspace::hidden(at, size);
             push_unmap(&mut ops, at, size);
         }
-        let _ = counted(Call::Unmap, || super::umem::pool_cpu_batch(&ops, false));
+        let ok_batch = counted(Call::Unmap, || super::umem::pool_cpu_batch(&ops, false));
         for (at, size) in cpu_pool {
-            // SAFETY: a commit of ours over a placeholder; it becomes one again.
-            let gone = unsafe { VirtualFree(at as *mut c_void, size, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) } != 0;
+            let gone = if in_proc {
+                ok_batch
+            } else {
+                // SAFETY: a commit of ours over a placeholder; it becomes one again.
+                (unsafe { VirtualFree(at as *mut c_void, size, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) }) != 0
+            };
             if gone && at >= base && at + size <= end {
                 physical.holes.insert(at, size);
             }

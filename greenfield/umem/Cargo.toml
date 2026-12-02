@@ -5,5 +5,16 @@ edition = "2021"
 
 [dependencies]
 ash = "=0.38.0"
+
+[target.'cfg(unix)'.dependencies]
 libc = "=0.2.191"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }

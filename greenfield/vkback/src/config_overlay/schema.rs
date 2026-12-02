@@ -352,29 +352,51 @@ fn load_schema_file(path: &Path) -> Option<(PathBuf, ExternalConfigSchema)> {
     Some((path.to_path_buf(), schema))
 }
 
+fn resolve_host_path(p: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(s) = p.to_str()
+        && s.starts_with('/')
+    {
+        return PathBuf::from(format!("Z:{}", s.replace('/', "\\")));
+    }
+    p
+}
+
 fn profile_search_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(d) = std::env::var_os("BOXON_DATA_DIR").filter(|v| !v.is_empty()) {
-        dirs.push(PathBuf::from(d).join("profiles"));
+        dirs.push(resolve_host_path(PathBuf::from(d)).join("profiles"));
     }
     let xdg_data = std::env::var_os("XDG_DATA_HOME")
         .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| PathBuf::from(h).join(".local/share")));
+        .map(|v| resolve_host_path(PathBuf::from(v)))
+        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| resolve_host_path(PathBuf::from(h)).join(".local/share")));
     if let Some(d) = xdg_data {
         dirs.push(d.join("boxon/profiles"));
     }
     let xdg_cfg = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| PathBuf::from(h).join(".config")));
+        .map(|v| resolve_host_path(PathBuf::from(v)))
+        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| resolve_host_path(PathBuf::from(h)).join(".config")));
     if let Some(c) = xdg_cfg {
         dirs.push(c.join("boxon/profiles"));
+    }
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(local).join("Boxon/profiles"));
     }
     dirs
 }
 
 pub fn translate_storage_hint(raw: &str) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        if (raw.len() >= 3 && raw.as_bytes()[1] == b':') || raw.starts_with('/') {
+            return Some(resolve_host_path(PathBuf::from(raw)));
+        }
+        return None;
+    }
+    #[cfg(not(windows))]
     if raw.len() >= 3 && raw.as_bytes()[1] == b':' {
         let drive = raw.as_bytes()[0].to_ascii_lowercase() as char;
         let rest = raw[2..].replace('\\', "/");
@@ -417,10 +439,10 @@ pub fn resolve_target_path(schema: &ExternalConfigSchema, storage_hint: Option<&
     }
     let mut data_roots = Vec::new();
     if let Some(d) = std::env::var_os("BOXON_DATA_DIR").filter(|v| !v.is_empty()) {
-        data_roots.push(PathBuf::from(d));
+        data_roots.push(resolve_host_path(PathBuf::from(d)));
     }
     if let Some(wp) = std::env::var_os("WINEPREFIX").filter(|v| !v.is_empty()) {
-        let users = PathBuf::from(wp).join("drive_c/users");
+        let users = resolve_host_path(PathBuf::from(wp)).join("drive_c/users");
         if let Ok(rd) = std::fs::read_dir(users) {
             for e in rd.flatten() {
                 data_roots.push(e.path().join("AppData/Local/boxon/data"));
@@ -428,9 +450,13 @@ pub fn resolve_target_path(schema: &ExternalConfigSchema, storage_hint: Option<&
         }
     }
     if let Some(d) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-        data_roots.push(PathBuf::from(d).join("boxon/data"));
+        data_roots.push(resolve_host_path(PathBuf::from(d)).join("boxon/data"));
     } else if let Some(h) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        data_roots.push(PathBuf::from(h).join(".local/share/boxon/data"));
+        data_roots.push(resolve_host_path(PathBuf::from(h)).join(".local/share/boxon/data"));
+    }
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        data_roots.push(PathBuf::from(local).join("Boxon/data"));
     }
     let title_id = std::env::var_os("BOXON_TITLE_ID").filter(|v| !v.is_empty()).map(|v| v.to_string_lossy().into_owned());
     resolve_target_in_roots(&data_roots, title_id.as_deref(), &schema.target_rel_path)

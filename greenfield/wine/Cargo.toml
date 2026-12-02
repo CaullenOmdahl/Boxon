@@ -1,3 +1,3 @@
 [workspace]
-members = ["umem-unix", "umem-pe", "vkback-unix"]
+members = ["umem-unix", "umem-pe", "vkback-bridge", "vkback-unix"]
 resolver = "2"

@@ -32,9 +32,7 @@ fn log() -> Option<&'static Mutex<(std::fs::File, Vec<u8>)>> {
 }
 
 fn now_ns() -> u64 {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+    crate::os::now_ns()
 }
 
 /// The log is on (`UMEM_BINDLOG`): `Memory::new` then turns on the address binding report.

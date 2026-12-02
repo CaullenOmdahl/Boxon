@@ -307,8 +307,24 @@ fn samplers_len(m: &serde_json::Value) -> u32 {
     m["static_samplers"].as_u64().unwrap_or(0) as u32
 }
 
+fn resolve_host_path(p: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(s) = p.to_str()
+        && s.starts_with('/')
+    {
+        return PathBuf::from(format!("Z:{}", s.replace('/', "\\")));
+    }
+    p
+}
+
 fn tool_candidates(xdg_data_home: Option<&Path>, home: Option<&Path>) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
+    #[cfg(windows)]
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        dirs.push(dir.to_path_buf());
+    }
     if let Some(h) = home {
         dirs.push(h.join(".cache/boxon-vulkan/bin"));
     }
@@ -316,6 +332,10 @@ fn tool_candidates(xdg_data_home: Option<&Path>, home: Option<&Path>) -> Vec<Pat
         dirs.push(d.join("boxon/vkback"));
     } else if let Some(h) = home {
         dirs.push(h.join(".local/share/boxon/vkback"));
+    }
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(local).join("Boxon/vkback"));
     }
     if let Some(d) = xdg_data_home {
         dirs.push(d.join("victory/vkback"));
@@ -333,21 +353,25 @@ fn tool_candidates(xdg_data_home: Option<&Path>, home: Option<&Path>) -> Vec<Pat
 /// `~/.cache/boxon-vulkan/bin`, `$XDG_DATA_HOME/boxon/vkback` (or `~/.local/share/boxon/vkback`),
 /// then legacy read-only fallback.
 pub fn installed_tool(name: &str) -> Option<PathBuf> {
-    let xdg = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()).map(PathBuf::from);
-    let home = std::env::var_os("HOME").filter(|v| !v.is_empty()).map(PathBuf::from);
+    let xdg = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()).map(|v| resolve_host_path(PathBuf::from(v)));
+    let home = std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|v| resolve_host_path(PathBuf::from(v)));
+    let bin = format!("{name}{}", std::env::consts::EXE_SUFFIX);
     tool_candidates(xdg.as_deref(), home.as_deref())
         .into_iter()
-        .map(|d| d.join(name))
+        .map(|d| d.join(&bin))
         .find(|p| p.is_file())
 }
 
 /// Primary default path for an installed shader tool when none of the candidate paths exist yet.
 pub fn default_tool_path(name: &str) -> PathBuf {
+    let bin = format!("{name}{}", std::env::consts::EXE_SUFFIX);
     let base = std::env::var_os("XDG_DATA_HOME")
         .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| PathBuf::from(h).join(".local/share")));
-    base.map_or_else(|| PathBuf::from(name), |d| d.join("boxon/vkback").join(name))
+        .map(|v| resolve_host_path(PathBuf::from(v)).join("boxon"))
+        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| resolve_host_path(PathBuf::from(h)).join(".local/share/boxon")));
+    #[cfg(windows)]
+    let base = base.or_else(|| std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(|l| PathBuf::from(l).join("Boxon")));
+    base.map_or_else(|| PathBuf::from(&bin), |d| d.join("vkback").join(&bin))
 }
 
 pub(crate) mod tools;

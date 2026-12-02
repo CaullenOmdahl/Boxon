@@ -65,15 +65,32 @@ pub fn is_warm_id(id: u64) -> bool {
     id & 0xFFFF_0000_0000_0000 == WARM_TAG
 }
 
+fn resolve_host_path(p: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(s) = p.to_str()
+        && s.starts_with('/')
+    {
+        return PathBuf::from(format!("Z:{}", s.replace('/', "\\")));
+    }
+    p
+}
+
 /// The store's folder: `VKB_SHADER_STORE` (`0`: no store, nothing recorded or warmed), else
 /// `$XDG_DATA_HOME/boxon/shader-store` or `~/.local/share/boxon/shader-store`.
 /// Owner: cold-cache agent (2026-11-27). Reason: runs that must start cold (a cold-cache test)
 /// and tools pointed at another store. Removal: not planned (a path, not an A/B switch).
 pub fn dir() -> Option<PathBuf> {
     let vkb = std::env::var_os("VKB_SHADER_STORE");
-    let xdg = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()).map(PathBuf::from);
-    let home = std::env::var_os("HOME").filter(|v| !v.is_empty()).map(PathBuf::from);
-    dir_from(vkb.as_deref(), xdg.as_deref(), home.as_deref())
+    let xdg = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()).map(|v| resolve_host_path(PathBuf::from(v)));
+    let home = std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|v| resolve_host_path(PathBuf::from(v)));
+    let out = dir_from(vkb.as_deref(), xdg.as_deref(), home.as_deref());
+    #[cfg(windows)]
+    let out = out.or_else(|| {
+        (vkb.as_deref() != Some(std::ffi::OsStr::new("0")))
+            .then(|| std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(|l| PathBuf::from(l).join("Boxon/shader-store")))
+            .flatten()
+    });
+    out
 }
 
 fn dir_from(vkb_shader_store: Option<&std::ffi::OsStr>, xdg_data_home: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
@@ -92,8 +109,8 @@ fn dir_from(vkb_shader_store: Option<&std::ffi::OsStr>, xdg_data_home: Option<&P
 /// and returns the first existing directory.
 pub fn legacy_dir() -> Option<PathBuf> {
     let vkb = std::env::var_os("VKB_SHADER_STORE");
-    let xdg = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()).map(PathBuf::from);
-    let home = std::env::var_os("HOME").filter(|v| !v.is_empty()).map(PathBuf::from);
+    let xdg = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()).map(|v| resolve_host_path(PathBuf::from(v)));
+    let home = std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|v| resolve_host_path(PathBuf::from(v)));
     legacy_dir_from(vkb.as_deref(), xdg.as_deref(), home.as_deref())
 }
 

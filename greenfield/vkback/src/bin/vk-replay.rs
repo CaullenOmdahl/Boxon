@@ -36,7 +36,7 @@ fn main() {
     let mut dumps: Vec<u64> = vec![];
     let mut closure: Option<usize> = None;
     let mut first = 0u32; // 1-based first present to replay with GPU work (0: only `present`)
-    let mut out = PathBuf::from("/tmp/vk-frame");
+    let mut out = std::env::temp_dir().join("vk-frame");
     let mut containers = None;
     while let Some(x) = a.next() {
         match x.as_str() {

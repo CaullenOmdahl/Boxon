@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 #[test]
 fn bind_sparse_with_a_pending_wait_returns_at_once() {
     unsafe {
-        let entry = ash::Entry::load().unwrap();
+        let entry = umem::load_entry().unwrap();
         let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
         let inst = entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None).unwrap();
         let pdev = *inst.enumerate_physical_devices().unwrap().iter()

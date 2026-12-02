@@ -53,20 +53,8 @@ pub(crate) use codes::GpuPoolOp;
 
 const MIB: u64 = 1 << 20;
 
-#[link(name = "ntdll", kind = "raw-dylib")]
-unsafe extern "system" {
-    fn NtQueryVirtualMemory(process: *mut c_void, at: *const c_void, class: u32, out: *mut c_void, len: usize, returned: *mut usize) -> i32;
-}
-
-#[repr(C)]
-struct UnicodeString {
-    length: u16,
-    max: u16,
-    buffer: *const u16,
-}
-
 struct Client {
-    dispatch: unsafe extern "system" fn(u64, u32, *mut c_void) -> i32,
+    dispatch: boxon_gpu_vk::unixgate::Dispatcher,
     funcs: u64,
     max_alloc: u64,
     max_total: u64,
@@ -93,13 +81,18 @@ fn mine() -> MutexGuard<'static, BTreeMap<usize, Mine>> {
     M.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Whether title GPU memory is umem's: always under Wine (`BOXON_UMEM=0` disables).
+fn enabled_for(vulkan_backend: bool, umem_enabled_unless_zero: bool) -> bool {
+    vulkan_backend && umem_enabled_unless_zero
+}
+
+/// Whether title GPU memory is umem's: active when Vulkan backend is selected (`BOXON_UMEM=0` disables).
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        crate::is_vulkan_backend()
-            && boxon_core::env::enabled_unless_zero("BOXON_UMEM")
-            && super::xmem::on_wine()
+        enabled_for(
+            crate::is_vulkan_backend(),
+            boxon_core::env::enabled_unless_zero("BOXON_UMEM"),
+        )
     })
 }
 
@@ -122,96 +115,41 @@ fn client() -> Option<&'static Client> {
 /// (~3,031 MB total working set).
 const TITLE_VRAM_MAX: u64 = 3584 * MIB;
 
-fn normalize_unix_path(raw: &str) -> String {
-    let mut s = raw.trim();
-    for prefix in [r"\\?\unix", r"\??\unix", r"\\?\Z:", r"\\?\z:", r"\??\Z:", r"\??\z:"] {
-        if let Some(rest) = s.strip_prefix(prefix) {
-            s = rest;
-            break;
-        }
-    }
-    if s.len() >= 2 && s.as_bytes()[1] == b':' && matches!(s.as_bytes()[0], b'Z' | b'z') {
-        s = &s[2..];
-    }
-    let replaced = s.replace('\\', "/");
-    if replaced.starts_with('/') {
-        replaced
-    } else {
-        format!("/{replaced}")
-    }
-}
-
-fn resolve_unix_so(
-    env_override: Option<&str>,
-    home: Option<&str>,
-    wine_home: Option<&str>,
-    is_file: impl Fn(&str) -> bool,
-) -> String {
-    if let Some(v) = env_override.map(str::trim).filter(|v| !v.is_empty()) {
-        return normalize_unix_path(v);
-    }
-    if let Some(raw_home) = home.or(wine_home).map(str::trim).filter(|v| !v.is_empty()) {
-        let h = normalize_unix_path(raw_home);
-        let cand = format!("{}/.cache/boxon-vulkan/bin/libvkback_unix.so", h.trim_end_matches('/'));
-        let win = format!("Z:{}", cand.replace('/', "\\"));
-        if is_file(&cand) || is_file(&win) {
-            return cand;
-        }
-    }
-    "/tmp/libvkback_unix.so".into()
-}
-
 fn load() -> Option<Client> {
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let env_so = boxon_core::env::var("BOXON_UMEM_SO");
-    let home = std::env::var("HOME").ok();
-    let wine_home = std::env::var("WINEHOMEDIR").ok();
-    let so = resolve_unix_so(env_so.as_deref(), home.as_deref(), wine_home.as_deref(), |p| {
-        std::path::Path::new(p).is_file()
-    });
-    // "/a/b.so" -> "\??\Z:\a\b.so"
-    let name: Vec<u16> = format!("\\??\\Z:{}", so.replace('/', "\\")).encode_utf16().collect();
-    let us = UnicodeString { length: (name.len() * 2) as u16, max: (name.len() * 2) as u16, buffer: name.as_ptr() };
-    // SAFETY: lookups in ntdll; the query fills 16 bytes.
-    unsafe {
-        let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
-        let var = GetProcAddress(ntdll, c"__wine_unix_call_dispatcher".as_ptr().cast());
-        let Some(var) = var else {
-            tracing::warn!("umem: ntdll has no __wine_unix_call_dispatcher");
-            return None;
-        };
-        let dispatch: u64 = *(var as *const u64);
-        let mut res = [0u64; 2];
-        let st = NtQueryVirtualMemory(GetCurrentProcess() as *mut c_void, (&raw const us).cast(), 1002, res.as_mut_ptr().cast(), 16, std::ptr::null_mut());
-        if st != 0 {
-            tracing::warn!(status = format_args!("{st:#x}"), %so, "umem: the unix library did not load");
-            return None;
-        }
-        let c = Client {
-            dispatch: std::mem::transmute::<u64, unsafe extern "system" fn(u64, u32, *mut c_void) -> i32>(dispatch),
-            funcs: res[1],
-            // Allocation caps (`BOXON_UMEM_MAX_ALLOC_MB` / `BOXON_UMEM_MAX_TOTAL_MB` defaults).
-            max_alloc: 8192 * MIB,
-            max_total: 16384 * MIB,
-        };
-        let mut init = Call::default();
-        // umem binds every title byte into sparse windows at `title address + bias` (its only mode since flatimpl;
-        // umem `BIAS_REQUEST`), so a range of title addresses is one GPU range whatever buffer objects back it, and
-        // shaders read title memory by address through the title window. Without it a buffer view over two buffer
-        // objects was cut where the first ends (vk39: 1.26M views over 4 MiB cut); it cost nothing (vk51 16.3 fps
-        // against vk34 16.0 fps, geometry.md, round 4).
-        init.a[1] = TITLE_VRAM_MAX;
-        let st = boxon_gpu_vk::unixgate::dispatch(c.dispatch, c.funcs, OP_INIT, (&raw mut init).cast());
-        if st != 0 || init.ret != 0 {
-            tracing::warn!(status = st, ret = init.ret, error = %last_error(&c), "umem: init failed");
-            return None;
-        }
-        tracing::info!(%so, capture_replay = init.o[1], device_bias = %format!("{:#x}", init.o[0]), "umem: on (title GPU memory placed by umem by its attributes, VRAM title memory at most {} MiB)", TITLE_VRAM_MAX / MIB);
-        std::thread::Builder::new().name("umem-summary".into()).spawn(summary).ok();
-        super::cpuprobe::start();
-        Some(c)
+    let (dispatch, funcs) = boxon_gpu_vk::unixgate::open_vkback()?;
+    let c = Client {
+        dispatch,
+        funcs,
+        // Allocation caps (`BOXON_UMEM_MAX_ALLOC_MB` / `BOXON_UMEM_MAX_TOTAL_MB` defaults).
+        max_alloc: 8192 * MIB,
+        max_total: 16384 * MIB,
+    };
+    let mut init = Call::default();
+    // umem binds every title byte into sparse windows at `title address + bias` (its only mode since flatimpl;
+    // umem `BIAS_REQUEST`), so a range of title addresses is one GPU range whatever buffer objects back it, and
+    // shaders read title memory by address through the title window. Without it a buffer view over two buffer
+    // objects was cut where the first ends (vk39: 1.26M views over 4 MiB cut); it cost nothing (vk51 16.3 fps
+    // against vk34 16.0 fps, geometry.md, round 4).
+    init.a[1] = TITLE_VRAM_MAX;
+    // SAFETY: `init` outlives the synchronous call through `unixgate`.
+    let st = unsafe { boxon_gpu_vk::unixgate::dispatch(c.dispatch, c.funcs, OP_INIT, (&raw mut init).cast()) };
+    if st != 0 || init.ret != 0 {
+        tracing::warn!(
+            "{}",
+            boxon_gpu_vk::unixgate::format_bridge_init_error(st, init.ret, &last_error(&c))
+        );
+        return None;
     }
+    tracing::info!(
+        in_process = boxon_gpu_vk::unixgate::use_in_process(),
+        capture_replay = init.o[1],
+        device_bias = %format!("{:#x}", init.o[0]),
+        "umem: on (title GPU memory placed by umem by its attributes, VRAM title memory at most {} MiB)",
+        TITLE_VRAM_MAX / MIB
+    );
+    std::thread::Builder::new().name("umem-summary".into()).spawn(summary).ok();
+    super::cpuprobe::start();
+    Some(c)
 }
 
 /// The checked entry point for CPU reads of title memory by our own code (HLE): false when part
@@ -484,10 +422,16 @@ fn create_pool(c: &Client) -> Option<PagePool> {
 /// Address space of ours for the pool's window, above the title's 40 bits where the host allows.
 fn reserve_window(len: usize) -> Option<usize> {
     use windows_sys::Win32::System::Memory::{
-        MEM_ADDRESS_REQUIREMENTS, MEM_EXTENDED_PARAMETER, MEM_RESERVE, MemExtendedParameterAddressRequirements,
-        PAGE_NOACCESS, VirtualAlloc, VirtualAlloc2,
+        MEM_ADDRESS_REQUIREMENTS, MEM_EXTENDED_PARAMETER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER,
+        MemExtendedParameterAddressRequirements, PAGE_NOACCESS, VirtualAlloc, VirtualAlloc2,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let in_proc = boxon_gpu_vk::unixgate::use_in_process();
+    let alloc_flags = if in_proc {
+        MEM_RESERVE | MEM_RESERVE_PLACEHOLDER
+    } else {
+        MEM_RESERVE
+    };
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: (1usize << 41) as *mut c_void,
         HighestEndingAddress: 0x7fef_ffff_ffff_usize as *mut c_void,
@@ -497,13 +441,36 @@ fn reserve_window(len: usize) -> Option<usize> {
     parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
     parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
     // SAFETY: a plain reservation; the parameter outlives the call.
-    let mut at =
-        unsafe { VirtualAlloc2(GetCurrentProcess(), std::ptr::null(), len, MEM_RESERVE, PAGE_NOACCESS, &mut parameter, 1) }
-            as usize;
+    let mut at = unsafe {
+        VirtualAlloc2(
+            GetCurrentProcess(),
+            std::ptr::null(),
+            len,
+            alloc_flags,
+            PAGE_NOACCESS,
+            &mut parameter,
+            1,
+        )
+    } as usize;
     if at == 0 {
         tracing::info!(error = %std::io::Error::last_os_error(), "umem: the pool's window not above 2^41, anywhere then");
-        // SAFETY: as above.
-        at = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        at = if in_proc {
+            // SAFETY: fallback placeholder reservation without address constraint.
+            (unsafe {
+                VirtualAlloc2(
+                    GetCurrentProcess(),
+                    std::ptr::null(),
+                    len,
+                    alloc_flags,
+                    PAGE_NOACCESS,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            }) as usize
+        } else {
+            // SAFETY: as above.
+            (unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE, PAGE_NOACCESS) }) as usize
+        };
     }
     if at == 0 {
         tracing::warn!(error = %std::io::Error::last_os_error(), "umem: no address space for the page pool's window");
@@ -843,6 +810,14 @@ fn pool_window_with(
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn enabled_depends_on_vulkan_backend_and_umem_toggle_not_wine() {
+        assert!(enabled_for(true, true));
+        assert!(!enabled_for(true, false));
+        assert!(!enabled_for(false, true));
+        assert!(!enabled_for(false, false));
+    }
 
     #[test]
     fn pool_window_expands_to_chunk_and_dedups_concurrent_threads() {

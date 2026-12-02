@@ -302,12 +302,24 @@ fn format_conf(s: &OverlayState) -> String {
     out
 }
 
+fn resolve_host_path(p: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(s) = p.to_str()
+        && s.starts_with('/')
+    {
+        return PathBuf::from(format!("Z:{}", s.replace('/', "\\")));
+    }
+    p
+}
+
 fn default_conf_path() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| PathBuf::from(h).join(".config")))?;
-    Some(base.join("boxon").join("overlay.conf"))
+        .map(|v| resolve_host_path(PathBuf::from(v)).join("boxon"))
+        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| resolve_host_path(PathBuf::from(h)).join(".config").join("boxon")));
+    #[cfg(windows)]
+    let base = base.or_else(|| std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(|l| PathBuf::from(l).join("Boxon")));
+    Some(base?.join("overlay.conf"))
 }
 
 fn save_conf(s: &OverlayState) {

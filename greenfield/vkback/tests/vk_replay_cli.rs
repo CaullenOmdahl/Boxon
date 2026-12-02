@@ -1,8 +1,15 @@
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Output};
 
-const REPLAY: &str = env!("CARGO_BIN_EXE_vk-replay");
+fn replay_bin() -> PathBuf {
+    let raw = env!("CARGO_BIN_EXE_vk-replay");
+    #[cfg(windows)]
+    if raw.starts_with('/') {
+        return PathBuf::from(format!("Z:{}", raw.replace('/', "\\")));
+    }
+    PathBuf::from(raw)
+}
 
 fn missing_path(name: &str) -> PathBuf {
     let path = std::env::temp_dir().join(format!("vk-replay-cli-{}-{name}", std::process::id()));
@@ -24,7 +31,7 @@ fn check_error(output: Output, code: i32, message: &str) -> String {
 
 #[test]
 fn help_lists_the_required_shader_directory() {
-    let output = Command::new(REPLAY).arg("--help").output().unwrap();
+    let output = Command::new(replay_bin()).arg("--help").output().unwrap();
     assert!(output.status.success());
     assert!(String::from_utf8_lossy(&output.stdout).contains("<capture> --containers DIR"));
 }
@@ -32,7 +39,7 @@ fn help_lists_the_required_shader_directory() {
 #[test]
 fn missing_shader_directory_is_reported_before_opening_the_capture() {
     let capture = missing_path("capture");
-    let output = Command::new(REPLAY).arg(&capture).output().unwrap();
+    let output = Command::new(replay_bin()).arg(&capture).output().unwrap();
     let stderr = check_error(output, 2, "missing required --containers DIR");
     assert!(stderr.contains("Usage: vk-replay"));
 
@@ -41,7 +48,7 @@ fn missing_shader_directory_is_reported_before_opening_the_capture() {
         &["--containers", "--present", "1"],
         &["--containers", ""],
     ] {
-        let output = Command::new(REPLAY)
+        let output = Command::new(replay_bin())
             .arg(&capture)
             .args(args)
             .output()
@@ -54,8 +61,9 @@ fn missing_shader_directory_is_reported_before_opening_the_capture() {
 fn missing_path_and_regular_file_are_rejected_as_shader_directories() {
     let capture = missing_path("capture");
     let unavailable = missing_path("shaders");
-    for containers in [unavailable.as_path(), Path::new(REPLAY)] {
-        let output = Command::new(REPLAY)
+    let replay = replay_bin();
+    for containers in [unavailable.as_path(), replay.as_path()] {
+        let output = Command::new(&replay)
             .arg(&capture)
             .arg("--containers")
             .arg(containers)
@@ -69,7 +77,7 @@ fn missing_path_and_regular_file_are_rejected_as_shader_directories() {
 #[test]
 fn valid_shader_directory_reaches_capture_handling() {
     let capture = missing_path("capture");
-    let output = Command::new(REPLAY)
+    let output = Command::new(replay_bin())
         .arg(&capture)
         .arg("--containers")
         .arg(std::env::temp_dir())
@@ -119,7 +127,7 @@ fn an_explicit_shader_directory_allows_a_dry_run() {
     fs::write(capture.join("views.bin"), [0; 12]).unwrap();
     fs::write(capture.join("regions.txt"), "").unwrap();
 
-    let output = Command::new(REPLAY)
+    let output = Command::new(replay_bin())
         .arg(&capture)
         .arg("--containers")
         .arg(&containers)

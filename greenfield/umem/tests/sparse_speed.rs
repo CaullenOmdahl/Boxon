@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! Shader read speed through the sparse (PRT) windows, contiguous and scattered. (The plain-buffer arm went
 //! with umem's per-chunk mode, flatimpl 2026-11-29.)
 //! Needs `glslc` on PATH. Streaming reads and dependent (pointer-chasing) reads.

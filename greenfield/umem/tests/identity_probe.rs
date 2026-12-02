@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! Probe: can a block's device address equal its title CPU address?
 mod common;
 use ash::vk;
