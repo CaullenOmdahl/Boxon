@@ -500,12 +500,74 @@ pub(crate) extern "system" fn allocation_info2(
         unsafe { std::slice::from_raw_parts(descs, count as usize) }
     };
     let plain: Vec<ResourceDesc> = descs.iter().map(ResourceDesc1::plain).collect();
-    let total = place(plain.iter(), |i, info| {
-        if !each.is_null() {
-            // SAFETY: the title passes room for `count` entries.
-            unsafe { each.add(i).write(info) };
+    let feedback_sizes: Vec<Option<(u64, u64)>> = descs
+        .iter()
+        .map(|d| {
+            crate::sampler_feedback::is_feedback_desc(d.format, d.mip_region).then(|| {
+                crate::sampler_feedback::allocation_size(
+                    d.width,
+                    d.height,
+                    d.depth_or_array_size,
+                    d.mip_region,
+                )
+            })?
+        })
+        .collect();
+    let total = if feedback_sizes.iter().any(Option::is_some) {
+        let mut total = AllocationInfo {
+            size: 0,
+            alignment: KIB_64,
+        };
+        for (i, (d, fb)) in plain.iter().zip(feedback_sizes.iter()).enumerate() {
+            let one = if let Some((size, alignment)) = *fb {
+                AllocationInfo {
+                    size,
+                    alignment: alignment.max(descs[i].alignment),
+                }
+            } else if let Some(one) = footprint(d) {
+                one
+            } else {
+                if !each.is_null() {
+                    // SAFETY: room for `count` entries.
+                    unsafe {
+                        each.add(i).write(AllocationInfo1 {
+                            offset: u64::MAX,
+                            alignment: 0,
+                            size: u64::MAX,
+                        });
+                    }
+                }
+                let bad = AllocationInfo {
+                    size: u64::MAX,
+                    alignment: 0,
+                };
+                // SAFETY: caller passes room for the return value.
+                unsafe { out.write(bad) };
+                return out;
+            };
+            let offset = total.size.next_multiple_of(one.alignment);
+            if !each.is_null() {
+                // SAFETY: room for `count` entries.
+                unsafe {
+                    each.add(i).write(AllocationInfo1 {
+                        offset,
+                        alignment: one.alignment,
+                        size: one.size,
+                    });
+                }
+            }
+            total.size = offset + one.size;
+            total.alignment = total.alignment.max(one.alignment);
         }
-    });
+        total
+    } else {
+        place(plain.iter(), |i, info| {
+            if !each.is_null() {
+                // SAFETY: the title passes room for `count` entries.
+                unsafe { each.add(i).write(info) };
+            }
+        })
+    };
     // SAFETY: the caller passes room for the value.
     unsafe { out.write(total) };
     out
@@ -1522,6 +1584,32 @@ mod tests {
         assert_eq!(each[0].offset, 0);
         assert_eq!(each[1].offset, KIB_64);
         assert_eq!(each[1].size, footprint(&plain[1]).unwrap().size);
+
+        // Sampler feedback ResourceDesc1 with non-zero mip_region computes valid 64 KiB allocation.
+        let fb = ResourceDesc1 {
+            dimension: 3,
+            alignment: 0,
+            width: 4096,
+            height: 2048,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: crate::sampler_feedback::DXGI_FORMAT_SAMPLER_FEEDBACK_MIN_MIP_OPAQUE,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 0,
+            mip_region: [16, 16, 1],
+        };
+        let mut fb_total = no_info;
+        let mut fb_each = [AllocationInfo1 {
+            offset: 0,
+            alignment: 0,
+            size: 0,
+        }];
+        allocation_info2(&mut fb_total, std::ptr::null(), 0, 1, &fb, fb_each.as_mut_ptr());
+        assert_eq!(fb_total.size, KIB_64);
+        assert_eq!(fb_total.alignment, KIB_64);
+        assert_eq!(fb_each[0].size, KIB_64);
     }
 
     #[test]

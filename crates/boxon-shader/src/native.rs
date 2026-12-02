@@ -125,6 +125,9 @@ const MS_INFO: usize = 0x448;
 /// Unpacked blobs are a few KiB; refuse to allocate for absurd sizes.
 const MAX_UNPACKED: u64 = 16 << 20;
 
+/// D3D12 maximum payload byte count passed from an amplification shader to mesh groups (16 KiB).
+pub const MAX_AMPLIFICATION_PAYLOAD_BYTES: u32 = 16 * 1024;
+
 /// Hardware shader stage a native program runs as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum HwStage {
@@ -136,6 +139,8 @@ pub enum HwStage {
     Ps,
     /// Mesh shader.
     Ms,
+    /// Amplification / task shader.
+    As,
     Cs,
 }
 
@@ -145,7 +150,7 @@ impl HwStage {
     pub fn user_sgpr(self, index: u8) -> u8 {
         match self {
             HwStage::Ls | HwStage::Hs | HwStage::Es | HwStage::Gs | HwStage::Ms => index + 8,
-            HwStage::Vs | HwStage::Ps | HwStage::Cs => index,
+            HwStage::Vs | HwStage::Ps | HwStage::As | HwStage::Cs => index,
         }
     }
 }
@@ -294,6 +299,14 @@ pub enum StageIo {
     },
     Cs(ComputeIo),
     Ms(MeshIo),
+    As(AmplificationIo),
+}
+
+/// An amplification (task) shader's dispatch settings and mesh payload size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AmplificationIo {
+    pub compute: ComputeIo,
+    pub payload_bytes: u32,
 }
 
 /// A mesh program's outputs and limits. It runs as one hardware NGG stage:

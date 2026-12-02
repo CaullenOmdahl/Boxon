@@ -95,6 +95,7 @@ pub mod resource;
 pub mod root;
 #[cfg(windows)]
 mod safecopy;
+pub mod sampler_feedback;
 #[cfg(windows)]
 mod spread;
 #[cfg(windows)]

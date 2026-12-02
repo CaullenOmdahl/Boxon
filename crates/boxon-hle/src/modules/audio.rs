@@ -1354,4 +1354,52 @@ mod tests {
         (m.release)(acp);
         assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
     }
+
+    #[test]
+    fn xma2_hardware_context_decode_and_corrupt_packet_recovery() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let mut request = ShapeContexts {
+            counts: [0, 0, 0, 0, 4, 0],
+            arrays: [std::ptr::null_mut(); 6],
+            apu: [0; 6],
+        };
+        assert_eq!(AcpHalAllocateShapeContexts(&mut request), S_OK);
+        let context = Context(request.arrays[4].cast::<u32>().wrapping_add(16));
+
+        let (mut input, mut input_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut input, &mut input_apu, 0x1000, 0x800, 1), S_OK);
+        let stream = silent_stream();
+        // SAFETY: two packets allocated.
+        unsafe { std::ptr::copy_nonoverlapping(stream.as_ptr(), input.cast(), stream.len()) };
+        let (mut output, mut output_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(
+            ApuAlloc(&mut output, &mut output_apu, 0x400, 0x100, 2),
+            S_OK
+        );
+
+        // Configure voice 1 on the valid silent XMA2 stream, then overwrite with corrupt packet bytes.
+        context.set(0, 2 | 1 << 20 | 4 << 22);
+        context.set(1, 1 << 31 | 3 << 27);
+        context.set(2, 32);
+        context.set(5, input_apu);
+        context.set(7, output_apu);
+        assert!(xma_command(ENABLE_XMA, |at| [1].get(at).copied()));
+        xma().pump();
+        assert_eq!(context.field(1, 31, 1), 0);
+
+        // Corrupt packet payload: must fail cleanly without panicking inside hardware pump loop.
+        assert!(xma_command(DISABLE_XMA, |at| [1].get(at).copied()));
+        // SAFETY: two packets allocated.
+        unsafe { input.cast::<u8>().write_bytes(0xFF, 0x1000) };
+        context.set(0, 2 | 1 << 20 | 4 << 22);
+        context.set(1, 1 << 31 | 3 << 27);
+        context.set(2, 32);
+        assert!(xma_command(ENABLE_XMA, |at| [1].get(at).copied()));
+        xma().pump();
+        assert!(xma_command(DISABLE_XMA, |at| [1].get(at).copied()));
+
+        ApuFree(input);
+        ApuFree(output);
+        assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
+    }
 }

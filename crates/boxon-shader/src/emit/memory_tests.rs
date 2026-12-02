@@ -862,3 +862,180 @@ fn memory_opcode_refusals() {
         }
     }
 }
+
+#[test]
+fn ray_query_bvh64_intersect_lowers_to_dxil() {
+    let mut body = Vec::new();
+    // Seed v[1:12] with a ray descriptor & BVH node pointer; descriptor lives in s[8:11] (rsrc=8 -> slot 2).
+    for reg in 1..=12u32 {
+        mov(&mut body, reg, 0x3F80_0000);
+    }
+    // image_bvh64_intersect_ray v[13:16], [v1..v12], s[8:11]
+    body.extend([
+        0xF19C_9F07,
+        0x0000_0D01 | (2 << 16),
+        0x0504_0302,
+        0x0908_0706,
+        0x000C_0B0A,
+    ]);
+    // Store result v13 to the raw UAV at offset 0.
+    body.extend(buf(0x1C, 0, 13, 0));
+    let mut words = vec![
+        0xBE85_0380u32, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], null
+    ];
+    words.extend(body);
+    words.push(0xBF81_0000);
+    let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 20,
+        layout: vec![RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 4,
+            slot: 0,
+        }],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 0,
+        }],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: (5 << 1) | (2 << 15),
+            threads: [32, 1, 1],
+        }),
+        code,
+    };
+    let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+    assert!(resource::traces_rays(&p), "BVH64 intersection must set traces_rays()");
+    let res = resource::track_with(&p, &native.layout, native.stage, true).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let empty = super::container::build(&[]);
+    let emitted =
+        emit(&Container::parse(&empty).unwrap(), &native, &p, &st, &io, &res, crate::emit::Target::ANY)
+            .unwrap();
+    assert_eq!(emitted.stage, HwStage::Cs);
+    let dxbc = Container::parse(&emitted.dxil).unwrap();
+    let prog = crate::dxil::DxilProgram::parse(dxbc.part(crate::FourCC::DXIL).unwrap().data).unwrap();
+    assert_eq!(prog.kind, crate::ShaderKind::Compute);
+}
+
+#[test]
+fn ray_query_traces_rays_absent_for_plain_compute() {
+    let mut body = Vec::new();
+    mov(&mut body, 13, 42);
+    body.extend(buf(0x1C, 0, 13, 0));
+    let mut code_words = vec![0xBE85_0380u32, 0xF408_0202, 0xFA00_0000];
+    code_words.extend(body);
+    code_words.push(0xBF81_0000);
+    let code: Vec<u8> = code_words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let p = ir::build(&code, false, 16).unwrap();
+    assert!(!resource::traces_rays(&p));
+}
+
+#[test]
+fn amplification_dxil_program_kind_and_stage_io() {
+    use crate::native::{AmplificationIo, MAX_AMPLIFICATION_PAYLOAD_BYTES};
+
+    // 1. DxilProgram::parse recognizes Amplification (kind = 14) in DXIL parts.
+    let fake_bc = [0x42, 0x43, 0xC0, 0xDE, 1, 2, 3, 4];
+    let as_part = crate::dxil::build_standard(14, (6, 6), 0x106, &fake_bc);
+    let parsed = crate::dxil::DxilProgram::parse(&as_part).unwrap();
+    assert_eq!(parsed.kind, crate::ShaderKind::Amplification);
+    assert_eq!(parsed.shader_model, (6, 6));
+
+    // 2. Native HwStage::As lowers through IR -> emit into an Amplification DXBC container.
+    let mut body = Vec::new();
+    mov(&mut body, 13, 1);
+    body.extend(buf(0x1C, 0, 13, 0));
+    let mut words = vec![0xBE85_0380u32, 0xF408_0202, 0xFA00_0000];
+    words.extend(body);
+    words.push(0xBF81_0000);
+    let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let native = NativeProgram {
+        stage: HwStage::As,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 4,
+            slot: 0,
+        }],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 0,
+        }],
+        io: StageIo::As(AmplificationIo {
+            compute: ComputeIo {
+                rsrc2: (5 << 1) | (2 << 15),
+                threads: [32, 1, 1],
+            },
+            payload_bytes: MAX_AMPLIFICATION_PAYLOAD_BYTES,
+        }),
+        code,
+    };
+    let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let empty = super::container::build(&[]);
+    let emitted =
+        emit(&Container::parse(&empty).unwrap(), &native, &p, &st, &io, &res, crate::emit::Target::ANY)
+            .unwrap();
+    assert_eq!(emitted.stage, HwStage::As);
+    let dxbc = Container::parse(&emitted.dxil).unwrap();
+    let prog = crate::dxil::DxilProgram::parse(dxbc.part(crate::FourCC::DXIL).unwrap().data).unwrap();
+    assert_eq!(prog.kind, crate::ShaderKind::Amplification);
+}
+
+#[test]
+fn amplification_rejects_oversized_payload() {
+    use crate::native::{AmplificationIo, MAX_AMPLIFICATION_PAYLOAD_BYTES};
+
+    let words = [0xBE85_0380u32, 0xBF81_0000];
+    let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let native = NativeProgram {
+        stage: HwStage::As,
+        wave64: false,
+        vgprs: 8,
+        layout: Vec::new(),
+        used: Vec::new(),
+        io: StageIo::As(AmplificationIo {
+            compute: ComputeIo {
+                rsrc2: 5 << 1,
+                threads: [32, 1, 1],
+            },
+            payload_bytes: MAX_AMPLIFICATION_PAYLOAD_BYTES + 4,
+        }),
+        code,
+    };
+    let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let empty = super::container::build(&[]);
+    let err =
+        emit(&Container::parse(&empty).unwrap(), &native, &p, &st, &io, &res, crate::emit::Target::ANY)
+            .unwrap_err();
+    assert!(matches!(err, ShaderError::Unsupported { .. }));
+}

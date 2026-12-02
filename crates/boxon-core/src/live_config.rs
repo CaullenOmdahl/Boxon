@@ -15,6 +15,7 @@ static FRAME_INTERVAL_EPOCH: AtomicU64 = AtomicU64::new(0);
 static UPSCALER_KIND: AtomicU32 = AtomicU32::new(6);
 static BORDERLESS_STATE: AtomicBool = AtomicBool::new(false);
 static F10_WNDPROC_MS: AtomicU64 = AtomicU64::new(0);
+static OVERLAY_IO_DISABLED: AtomicBool = AtomicBool::new(false);
 
 static SCALE_HOOK: AtomicUsize = AtomicUsize::new(0);
 static FPS_HOOK: AtomicUsize = AtomicUsize::new(0);
@@ -209,7 +210,7 @@ pub fn parse_overlay_conf(text: &str) -> OverlayDefaults {
 
 /// Loads `~/.config/boxon/overlay.conf` once in non-test builds.
 pub fn load_overlay_defaults() -> OverlayDefaults {
-    if cfg!(test) {
+    if cfg!(test) || OVERLAY_IO_DISABLED.load(Ordering::Relaxed) {
         return OverlayDefaults::default();
     }
     let Some(path) = overlay_conf_path() else {
@@ -443,7 +444,7 @@ fn persist_d3d12_conf_to(state: &D3d12OverlayState, path: &Path) {
 }
 
 fn persist_d3d12_conf(state: &D3d12OverlayState) {
-    if cfg!(test) {
+    if cfg!(test) || OVERLAY_IO_DISABLED.load(Ordering::Relaxed) {
         return;
     }
     let Some(path) = overlay_conf_path() else {
@@ -522,6 +523,23 @@ pub fn overlay_d3d12_snapshot() -> D3d12OverlaySnapshot {
     }
 }
 
+/// Resets D3D12 overlay global state and disables `overlay.conf` disk I/O for cross-crate tests.
+#[doc(hidden)]
+pub fn reset_d3d12_overlay_for_test() {
+    OVERLAY_IO_DISABLED.store(true, Ordering::Relaxed);
+    set_overlay_open(false);
+    RENDER_SCALE_BITS.store(0, Ordering::Relaxed);
+    FPS_LIMIT.store(u32::MAX, Ordering::Relaxed);
+    FRAME_INTERVAL_NS.store(u64::MAX, Ordering::Relaxed);
+    FRAME_INTERVAL_EPOCH.store(0, Ordering::Relaxed);
+    FULLSCREEN_HOOK.store(0, Ordering::Release);
+    BORDERLESS_STATE.store(false, Ordering::Release);
+    SCALE_HOOK.store(0, Ordering::Release);
+    FPS_HOOK.store(0, Ordering::Release);
+    let mut st = D3D12_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    *st = D3d12OverlayState::new();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -533,17 +551,7 @@ mod tests {
     }
 
     fn reset_d3d12_state_for_test() {
-        set_overlay_open(false);
-        RENDER_SCALE_BITS.store(0, Ordering::Relaxed);
-        FPS_LIMIT.store(u32::MAX, Ordering::Relaxed);
-        FRAME_INTERVAL_NS.store(u64::MAX, Ordering::Relaxed);
-        FRAME_INTERVAL_EPOCH.store(0, Ordering::Relaxed);
-        FULLSCREEN_HOOK.store(0, Ordering::Release);
-        BORDERLESS_STATE.store(false, Ordering::Release);
-        SCALE_HOOK.store(0, Ordering::Release);
-        FPS_HOOK.store(0, Ordering::Release);
-        let mut st = D3D12_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        *st = D3d12OverlayState::new();
+        reset_d3d12_overlay_for_test();
     }
 
     #[test]

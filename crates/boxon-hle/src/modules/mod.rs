@@ -31,6 +31,7 @@ pub mod net;
 pub mod party;
 pub mod speech;
 pub mod storage;
+pub mod video;
 pub mod vk_hle;
 pub mod xasync;
 pub mod xg;

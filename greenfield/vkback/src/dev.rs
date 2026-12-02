@@ -1,5 +1,8 @@
 //! Vulkan instance/device with every feature RADV offers (the title's shaders
 //! need bindless arrays, BDA, the memory model, typed UAV access).
+pub mod rtcaps;
+pub mod vrs;
+
 use ash::{Device, Entry, Instance, vk};
 
 pub struct Dev {
@@ -27,6 +30,10 @@ pub struct Dev {
     /// VK_EXT_custom_border_color is enabled with customBorderColorWithoutFormat (umem's device): heap
     /// samplers with other border colours get them (`viewdesc::border_color`).
     pub custom_border: bool,
+    /// DXR 1.1 acceleration-structure and ray-query capabilities.
+    pub ray_query: rtcaps::RayQueryCapabilities,
+    /// Tier-1 / Tier-2 Variable Rate Shading (`VK_KHR_fragment_shading_rate`) capabilities.
+    pub vrs: vrs::VrsCaps,
     /// The memory layer that owns the device (keeps it alive).
     pub keep: Option<std::sync::Arc<umem::Memory>>,
 }
@@ -107,7 +114,9 @@ impl Dev {
             let limits = props.limits;
             let m5 = has_m5.then(|| ash::khr::maintenance5::Device::new(&instance, &dev));
             let depth_bounds = instance.get_physical_device_features(phys).depth_bounds == vk::TRUE;
-            Ok(Dev { entry, instance, phys, dev, queue, family, present_queue: None, mem, pool, name, limits, m5, min_lod: false, depth_bounds, conservative: false, custom_border: false, keep: None })
+            let ray_query = rtcaps::RayQueryCapabilities::probe(&instance, phys, |ext| has_ext(&instance, phys, ext));
+            let vrs = vrs::VrsCaps::probe(&instance, phys, |ext| has_ext(&instance, phys, ext));
+            Ok(Dev { entry, instance, phys, dev, queue, family, present_queue: None, mem, pool, name, limits, m5, min_lod: false, depth_bounds, conservative: false, custom_border: false, ray_query, vrs, keep: None })
         }
     }
 
@@ -134,7 +143,9 @@ impl Dev {
             crate::pipejob::DEPTH_CLIP_EXT.store(m.has_depth_clip_enable(), std::sync::atomic::Ordering::Relaxed);
             let depth_bounds = instance.get_physical_device_features(phys).depth_bounds == vk::TRUE;
             let present_queue = m.present_queue();
-            Ok(Dev { entry, instance, phys, dev, queue, family, present_queue, mem, pool, name, limits, m5, min_lod, depth_bounds, conservative, custom_border, keep: Some(m) })
+            let ray_query = rtcaps::RayQueryCapabilities::probe(&instance, phys, |ext| has_ext(&instance, phys, ext));
+            let vrs = vrs::VrsCaps::probe(&instance, phys, |ext| has_ext(&instance, phys, ext));
+            Ok(Dev { entry, instance, phys, dev, queue, family, present_queue, mem, pool, name, limits, m5, min_lod, depth_bounds, conservative, custom_border, ray_query, vrs, keep: Some(m) })
         }
     }
 

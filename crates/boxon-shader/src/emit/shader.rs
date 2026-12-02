@@ -109,6 +109,8 @@ pub(crate) struct Shader {
     pub prims: Vec<SigElement>,
     /// A mesh shader (`threads` is its thread-group size).
     pub mesh: Option<Mesh>,
+    /// An amplification (task) shader payload size in bytes (`<= 16 KiB`).
+    pub amplification: Option<u32>,
     /// A geometry shader from triangles to two-triangle strips
     /// (`rectangle`).
     pub rectangles: bool,
@@ -196,6 +198,7 @@ impl Shader {
             outputs: Vec::new(),
             prims: Vec::new(),
             mesh: None,
+            amplification: None,
             rectangles: false,
             user_data: 0,
             samplers: 0,
@@ -957,9 +960,10 @@ impl Shader {
         let version = self.m.md_node(vec![Some(one), Some(six)]);
         self.m.named_md("dx.version", vec![version]);
         self.m.named_md("dx.valver", vec![version]);
-        // Program kinds: 0 pixel, 1 vertex, 2 geometry, 5 compute, 13 mesh.
+        // Program kinds: 0 pixel, 1 vertex, 2 geometry, 5 compute, 13 mesh, 14 amplification.
         let (name, kind) = match (self.threads, self.pixel) {
             _ if self.mesh.is_some() => ("ms", 13u32),
+            _ if self.amplification.is_some() => ("as", 14u32),
             _ if self.rectangles => ("gs", 2),
             (Some(_), _) => ("cs", 5u32),
             (None, true) => ("ps", 0),

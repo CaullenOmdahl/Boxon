@@ -227,9 +227,13 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
             }
             (loaded, &[][..], &outputs[..])
         }
-        // Compute: thread ids in v0-v2, group ids and the group info in the
+        // Compute / Amplification: thread ids in v0-v2, group ids and the group info in the
         // SGPRs after the user data.
-        (StageIo::Cs(cs), HwStage::Cs) => {
+        (StageIo::Cs(cs), HwStage::Cs)
+        | (
+            StageIo::As(crate::native::AmplificationIo { compute: cs, .. }),
+            HwStage::As,
+        ) => {
             let (ids, info) = cs.system_sgprs();
             let mut loaded: Vec<(Reg, Input)> = (0..cs.thread_id_vgprs())
                 .map(|c| (Reg::V(c), Input::ThreadIdInGroup(c)))
@@ -291,6 +295,7 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
         inputs,
         initialized_sgprs: match &native.io {
             StageIo::Cs(cs) => Some(cs.initialized_sgprs()),
+            StageIo::As(as_io) => Some(as_io.compute.initialized_sgprs()),
             _ => None,
         },
         ..Io::default()

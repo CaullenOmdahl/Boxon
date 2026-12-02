@@ -572,7 +572,7 @@ mod tests {
     use std::sync::Mutex;
 
     use boxon_core::live_config::{
-        is_overlay_open, overlay_d3d12_nav, overlay_d3d12_snapshot, set_overlay_open,
+        is_overlay_open, overlay_d3d12_nav, overlay_d3d12_snapshot, reset_d3d12_overlay_for_test,
     };
 
     use super::*;
@@ -582,7 +582,7 @@ mod tests {
     #[test]
     fn overlay_f10_hotkey_toggles_and_nav_updates_d3d12_snapshot() {
         let _guard = OVERLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        set_overlay_open(false);
+        reset_d3d12_overlay_for_test();
 
         assert!(is_overlay_hotkey(WM_KEYDOWN, VK_F10, 0));
         assert!(is_overlay_hotkey(WM_SYSKEYDOWN, VK_F10, 0));

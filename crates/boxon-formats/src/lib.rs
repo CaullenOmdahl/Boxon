@@ -11,6 +11,7 @@ pub mod manifest;
 pub mod texture;
 pub mod xma;
 pub mod xor;
+pub mod xvc;
 
 #[cfg(test)]
 pub(crate) fn env_var(key: &str) -> Result<String, std::env::VarError> {

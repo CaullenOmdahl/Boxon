@@ -510,12 +510,12 @@ fn prepare(container: &[u8]) -> Result<Prepared<'_>, ShaderError> {
         .find(|p| {
             matches!(
                 p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms
+                HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms | HwStage::As
             )
         })
         .ok_or(ShaderError::Unsupported {
             offset: 0,
-            what: "a container without a vertex, pixel, compute or mesh program",
+            what: "a container without a vertex, pixel, compute, amplification or mesh program",
         })?;
     let mut p = ir::build(&native.patched_code(), native.wave64, native.vgprs)?;
     // Spilled user-data tables belong to the ray-tracing BVH builder
@@ -587,7 +587,7 @@ pub fn translate_for(container: &[u8], target: Target) -> Result<HostShader, Sha
         let res = resource::track_with(&prep.p, &prep.native.layout, prep.native.stage, addresses)?;
         emit(&prep.c, &prep.native, &prep.p, &prep.st, &prep.io, &res, target)
     };
-    let compute = prep.native.stage == HwStage::Cs && rays();
+    let compute = matches!(prep.native.stage, HwStage::Cs | HwStage::As) && rays();
     let plain = match with(prep.traces && compute) {
         Err(ShaderError::Unsupported { .. }) if compute && !prep.traces => with(true),
         Err(ShaderError::Unsupported { .. }) if compute => with(false),
@@ -959,6 +959,21 @@ fn emit_program_pruned(
         io,
         res,
     } = *input;
+    if let crate::native::StageIo::As(as_io) = &native.io {
+        if as_io.payload_bytes > crate::native::MAX_AMPLIFICATION_PAYLOAD_BYTES {
+            return Err(ShaderError::Unsupported {
+                offset: 0,
+                what: "amplification shader payload exceeds 16 KiB limit",
+            });
+        }
+        let lanes: u64 = as_io.compute.threads.iter().map(|&n| u64::from(n)).product();
+        if lanes == 0 || lanes > 128 {
+            return Err(ShaderError::Unsupported {
+                offset: 0,
+                what: "amplification thread-group size outside 1..=128",
+            });
+        }
+    }
     let mut parts = lower_parts(c, native, p, st, io, res, target)?;
     let _clamp = ClampGuard::new(target);
     let l = match lower::lower_pruned(&parts, keep) {

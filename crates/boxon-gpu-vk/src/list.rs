@@ -518,6 +518,21 @@ pub(crate) extern "system" fn reset_x(this: This, allocator: This, pipeline: Thi
 /// a draw reads; depth order and shading rate hints): any arguments, nothing returned.
 extern "system" fn ignored_state(_: This) {}
 
+/// `RSSetShadingRate(rate, combiners)` (slot 124 / `0x3e0`, newer `0x3f0`). Validates the D3D12
+/// rate enum (`0x0, 0x1, 0x4, 0x5, 0x6, 0x9, 0xA`) and safely ignores null combiner pointers.
+extern "system" fn shading_rate(this: This, rate: u32, combiners: *const u32) {
+    let _ = this;
+    let valid_rate = matches!(rate, 0x0 | 0x1 | 0x4 | 0x5 | 0x6 | 0x9 | 0xA);
+    if !valid_rate {
+        tracing::debug!(rate, "RSSetShadingRate: unrecognized shading rate enum");
+    }
+    if !combiners.is_null() {
+        // SAFETY: D3D12 passes an array of two D3D12_SHADING_RATE_COMBINER values when non-null.
+        let ops = unsafe { std::slice::from_raw_parts(combiners, 2) };
+        tracing::trace!(rate, combiners = ?ops, "RSSetShadingRate");
+    }
+}
+
 /// Newer list slot 142 (0x470, `(u64)`), still ignored: `OMSetSampleMaskX`
 /// (LOD fades with complementary 2x2 quad masks; queue row smask). Diagnostics
 /// builds count it for that row: calls, and each new distinct value (the first 32) with the call
@@ -988,7 +1003,7 @@ const METHODS: [(usize, *const ()); 52] = [
     (73, ignored_state as *const ()),             // 0x248 pixel shader depth order
     (83, copy_texture_region_x as *const ()),     // 0x298
     (84, copy_resource_x as *const ()),           // 0x2a0
-    (124, ignored_state as *const ()),            // 0x3e0 shading rate
+    (124, shading_rate as *const ()),             // 0x3e0 shading rate
     (127, state::dispatch_mesh as *const ()),     // 0x3f8 mesh dispatch
 ];
 /// The rest of [`METHODS`], kept apart only to stay readable.
@@ -1125,5 +1140,49 @@ mod tests {
         for object in [buffer, list, allocator] {
             assert_eq!(release(object), 0);
         }
+    }
+
+    #[cfg(all(windows, feature = "vklive"))]
+    #[test]
+    fn dispatch_mesh_and_dispatch_mesh_x_vtable_and_recording() {
+        let _ = take_counts();
+        let null = std::ptr::null();
+        let mut allocator = null;
+        assert_eq!(
+            create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator),
+            S_OK
+        );
+        let mut list = null;
+        assert_eq!(
+            create_list(null, 0, 0, allocator, null, &LIST_IIDS[7], &mut list),
+            S_OK
+        );
+
+        assert_eq!(
+            crate::record::Entry::from_u16(40),
+            Some(crate::record::Entry::DispatchMesh)
+        );
+        assert_eq!(
+            crate::record::Entry::from_u16(44),
+            Some(crate::record::Entry::DispatchMeshX)
+        );
+
+        type DispatchMeshFn = extern "system" fn(This, u32, u32, u32);
+        type DispatchMeshXFn = extern "system" fn(This, u32, u64, u64, u64);
+        slot::<DispatchMeshFn>(list, 0x3f8)(list, 4, 2, 1);
+        slot::<DispatchMeshXFn>(list, 0x310)(list, 8, 0, 0, 0x1000);
+        // Indirect DispatchMeshX logs and returns safely without panicking.
+        slot::<DispatchMeshXFn>(list, 0x310)(list, 8, 0, 0x2000, 0x1000);
+        // Shading rate slot accepts null or two combiners safely.
+        let combiners = [1u32, 3u32];
+        type ShadingRateFn = extern "system" fn(This, u32, *const u32);
+        slot::<ShadingRateFn>(list, 0x3e0)(list, 0x5, combiners.as_ptr());
+        slot::<ShadingRateFn>(list, 0x3e0)(list, 0x0, std::ptr::null());
+
+        let (draws, _) = take_counts();
+        assert_eq!(draws, 3);
+        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        assert_eq!(release(list), 0);
+        assert_eq!(release(allocator), 0);
     }
 }

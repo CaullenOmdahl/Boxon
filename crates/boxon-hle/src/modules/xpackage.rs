@@ -3,9 +3,12 @@
 //! The package is the folder of the title's executable (`G:` to the title).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::collections::BTreeMap;
 use std::ffi::{c_char, c_void};
-use std::path::Path;
-use std::sync::OnceLock;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+use boxon_formats::xvc::{XvcError, XvcPackage};
 
 use super::xasync::{self, AsyncBlock};
 use super::xgameruntime::{
@@ -224,12 +227,159 @@ extern "system" fn uninstall_chunks(
     if is_ours(id) { S_OK } else { NO_PACKAGE }
 }
 
-/// Mount handles only come from mounting another package, and there is
-/// none.
-extern "system" fn mount_path(_: This, _: *const c_void, _: usize, _: *mut u8) -> HRESULT {
-    xasync::E_INVALIDARG
+#[derive(Debug)]
+enum MountTarget {
+    Xvc(XvcPackage),
+    HostDir(PathBuf),
 }
-extern "system" fn close_mount(_: This, _: *const c_void) {}
+
+#[derive(Debug)]
+struct ActiveMount {
+    id: String,
+    mount_path: String,
+    target: MountTarget,
+}
+
+#[derive(Default)]
+struct MountRegistry {
+    next_id: usize,
+    by_pkg: BTreeMap<String, usize>,
+    by_handle: BTreeMap<usize, ActiveMount>,
+}
+
+static MOUNTS: Mutex<MountRegistry> = Mutex::new(MountRegistry {
+    next_id: 0x4D4E_0001,
+    by_pkg: BTreeMap::new(),
+    by_handle: BTreeMap::new(),
+});
+
+fn mounts_lock() -> std::sync::MutexGuard<'static, MountRegistry> {
+    MOUNTS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Registers a read-only virtual package (`XVC1`) for `XPackageMountAsync` + VFS reads.
+pub fn register_xvc_mount(id: &str, path: &Path) -> Result<usize, XvcError> {
+    let pkg = XvcPackage::open_file(path)?;
+    let mut reg = mounts_lock();
+    if let Some(old) = reg.by_pkg.remove(id) {
+        reg.by_handle.remove(&old);
+    }
+    let handle = reg.next_id;
+    reg.next_id += 1;
+    let mount_path = format!("vfs://{id}/");
+    reg.by_pkg.insert(id.to_owned(), handle);
+    reg.by_handle.insert(
+        handle,
+        ActiveMount {
+            id: id.to_owned(),
+            mount_path,
+            target: MountTarget::Xvc(pkg),
+        },
+    );
+    Ok(handle)
+}
+
+/// Registers an existing host directory as an `XPackageMountAsync` target without duplicating assets.
+pub fn register_host_dir_mount(id: &str, dir: &Path) -> std::io::Result<usize> {
+    if !dir.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "host mount target is not a directory",
+        ));
+    }
+    let mut reg = mounts_lock();
+    if let Some(old) = reg.by_pkg.remove(id) {
+        reg.by_handle.remove(&old);
+    }
+    let handle = reg.next_id;
+    reg.next_id += 1;
+    let mount_path = dir.to_string_lossy().into_owned();
+    reg.by_pkg.insert(id.to_owned(), handle);
+    reg.by_handle.insert(
+        handle,
+        ActiveMount {
+            id: id.to_owned(),
+            mount_path,
+            target: MountTarget::HostDir(dir.to_path_buf()),
+        },
+    );
+    Ok(handle)
+}
+
+pub fn unregister_mount(id: &str) {
+    let mut reg = mounts_lock();
+    if let Some(handle) = reg.by_pkg.remove(id) {
+        reg.by_handle.remove(&handle);
+    }
+}
+
+/// Reads an asset from a mounted `XPackageMount` handle.
+pub fn read_mounted_file(handle: *const c_void, rel_path: &str) -> Result<Vec<u8>, XvcError> {
+    let reg = mounts_lock();
+    let entry = reg
+        .by_handle
+        .get(&(handle as usize))
+        .ok_or(XvcError::Io("invalid mount handle".to_owned()))?;
+    match &entry.target {
+        MountTarget::Xvc(pkg) => pkg
+            .read(rel_path)
+            .map(<[u8]>::to_vec)
+            .ok_or_else(|| XvcError::Io(format!("missing virtual entry: {rel_path}"))),
+        MountTarget::HostDir(root) => {
+            let norm = boxon_formats::xvc::normalize_virtual_path(rel_path)?;
+            std::fs::read(root.join(norm)).map_err(|e| XvcError::Io(e.to_string()))
+        }
+    }
+}
+
+/// Writes an asset on a mounted handle; strictly refused on read-only virtual packages.
+pub fn write_mounted_file(
+    handle: *const c_void,
+    _rel_path: &str,
+    _data: &[u8],
+) -> Result<(), XvcError> {
+    let reg = mounts_lock();
+    let entry = reg
+        .by_handle
+        .get(&(handle as usize))
+        .ok_or(XvcError::Io("invalid mount handle".to_owned()))?;
+    match &entry.target {
+        MountTarget::Xvc(_) => Err(XvcError::ReadOnly),
+        MountTarget::HostDir(_) => Err(XvcError::ReadOnly),
+    }
+}
+
+extern "system" fn mount_path_size(
+    _: This,
+    mount: *const c_void,
+    out_size: *mut usize,
+) -> HRESULT {
+    let reg = mounts_lock();
+    let Some(active) = reg.by_handle.get(&(mount as usize)) else {
+        return xasync::E_INVALIDARG;
+    };
+    put(out_size, active.mount_path.len() + 1)
+}
+
+extern "system" fn mount_path(
+    _: This,
+    mount: *const c_void,
+    size: usize,
+    buffer: *mut u8,
+) -> HRESULT {
+    let reg = mounts_lock();
+    let Some(active) = reg.by_handle.get(&(mount as usize)) else {
+        return xasync::E_INVALIDARG;
+    };
+    put_string(&active.mount_path, size, buffer, std::ptr::null_mut())
+}
+
+extern "system" fn close_mount(_: This, mount: *const c_void) {
+    let mut reg = mounts_lock();
+    if let Some(removed) = reg.by_handle.remove(&(mount as usize)) {
+        reg.by_pkg.remove(&removed.id);
+    }
+}
 
 /// Only other packages are uninstalled this way, and none is installed.
 extern "system" fn uninstall_package(_: This, id: *const c_char) -> bool {
@@ -243,11 +393,18 @@ extern "system" fn uninstall_package(_: This, id: *const c_char) -> bool {
 static MOUNT: u8 = 0;
 
 extern "system" fn mount_async(_: This, id: *const c_char, block: *mut AsyncBlock) -> HRESULT {
-    tracing::info!(
-        id = text(id).unwrap_or_default(),
-        "package mount: not installed"
-    );
-    xasync::finished(block, (&raw const MOUNT).cast(), NO_PACKAGE)
+    let Some(name) = text(id) else {
+        return xasync::E_INVALIDARG;
+    };
+    let handle = mounts_lock().by_pkg.get(&name).copied();
+    let result = match handle {
+        Some(h) => Ok(xasync::bytes(h as *const c_void)),
+        None => {
+            tracing::info!(id = %name, "package mount: not installed");
+            Err(NO_PACKAGE)
+        }
+    };
+    xasync::finished_with(block, (&raw const MOUNT).cast(), result)
 }
 extern "system" fn mount_result(
     _: This,
@@ -296,7 +453,7 @@ static VTABLE: Methods<40> = Methods([
     missing::<21> as *const (),         // 0xa8
     missing::<22> as *const (),         // 0xb0
     missing::<23> as *const (),         // 0xb8 mount (deprecated)
-    missing::<24> as *const (),         // 0xc0 mount path size
+    mount_path_size as *const (),       // 0xc0 mount path size
     mount_path as *const (),            // 0xc8
     close_mount as *const (),           // 0xd0
     missing::<27> as *const (),         // 0xd8
@@ -370,5 +527,82 @@ mod tests {
             S_OK
         );
         assert_eq!(xasync::XAsyncGetStatus(&mut block, true), NO_PACKAGE);
+    }
+
+    #[test]
+    fn xvc_vfs_readonly_mount_and_xpackage_mount() {
+        let _td = tempfile::tempdir().unwrap();
+        let xvc_path = match std::env::var_os("BOXON_TEST_XVC") {
+            Some(p) => PathBuf::from(p),
+            None => {
+                let p = _td.path().join("pkg_xvc.bin");
+                let cfg = b"<Game configVersion=\"0\"><Identity Name=\"VfsTest\" Publisher=\"CN=Test\" Version=\"1.0.0.0\"/><TitleId>45450001</TitleId><ExecutableList><Executable Name=\"app.exe\"/></ExecutableList><ShellVisuals DefaultDisplayName=\"VFS Test\"/></Game>";
+                std::fs::write(
+                    &p,
+                    boxon_formats::xvc::build(&[
+                        ("MicrosoftGame.config", cfg),
+                        ("hello.txt", b"scarlett-vfs-payload"),
+                    ]),
+                )
+                .unwrap();
+                p
+            }
+        };
+
+        let pkg_id = "test_xvc_pkg_45450001";
+        register_xvc_mount(pkg_id, &xvc_path).unwrap();
+
+        let this: This = &OBJECT;
+        type MountAsyncFn = extern "system" fn(This, *const c_char, *mut AsyncBlock) -> HRESULT;
+        type MountResultFn = extern "system" fn(This, *mut AsyncBlock, *mut *const c_void) -> HRESULT;
+        type MountSizeFn = extern "system" fn(This, *const c_void, *mut usize) -> HRESULT;
+        type MountPathFn = extern "system" fn(This, *const c_void, usize, *mut u8) -> HRESULT;
+        type CloseMountFn = extern "system" fn(This, *const c_void);
+
+        let mut block = AsyncBlock {
+            queue: std::ptr::null(),
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        };
+        let c_id = std::ffi::CString::new(pkg_id).unwrap();
+        assert_eq!(
+            method::<MountAsyncFn>(&OBJECT, 0x128)(this, c_id.as_ptr(), &mut block),
+            S_OK
+        );
+        assert_eq!(xasync::XAsyncGetStatus(&mut block, true), S_OK);
+        let mut handle: *const c_void = std::ptr::null();
+        assert_eq!(
+            method::<MountResultFn>(&OBJECT, 0x130)(this, &mut block, &mut handle),
+            S_OK
+        );
+        assert!(!handle.is_null());
+
+        let mut needed = 0usize;
+        assert_eq!(
+            method::<MountSizeFn>(&OBJECT, 0xc0)(this, handle, &mut needed),
+            S_OK
+        );
+        let mut path_buf = vec![0u8; needed];
+        assert_eq!(
+            method::<MountPathFn>(&OBJECT, 0xc8)(this, handle, path_buf.len(), path_buf.as_mut_ptr()),
+            S_OK
+        );
+        let path_str = std::str::from_utf8(&path_buf[..needed - 1]).unwrap();
+        assert!(path_str.starts_with("vfs://"));
+
+        // Verify MicrosoftGame.config inside the XVC mount parses cleanly.
+        let manifest_bytes = read_mounted_file(handle, "MicrosoftGame.config").unwrap();
+        let manifest =
+            boxon_formats::manifest::GameManifest::parse(std::str::from_utf8(&manifest_bytes).unwrap());
+        assert_ne!(manifest.title_id, 0);
+        // Verify read-only write refusal.
+        assert_eq!(
+            write_mounted_file(handle, "hello.txt", b"deny"),
+            Err(XvcError::ReadOnly)
+        );
+
+        method::<CloseMountFn>(&OBJECT, 0xd0)(this, handle);
+        unregister_mount(pkg_id);
     }
 }

@@ -1426,7 +1426,12 @@ impl<'a> Lower<'a> {
         let mut rows = None;
         let mut split = false;
         let mut wants_console_flow = false;
-        if let StageIo::Cs(cs) = x.native.io {
+        if let StageIo::Cs(cs)
+        | StageIo::As(crate::native::AmplificationIo { compute: cs, .. }) = x.native.io
+        {
+            if let StageIo::As(as_io) = x.native.io {
+                s.amplification = Some(as_io.payload_bytes);
+            }
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
             // Code reading other lanes needs the console's wave size and
@@ -1705,7 +1710,7 @@ impl<'a> Lower<'a> {
             },
             half_input_spills: half_input_spills(&half_inputs(&x.native.io, &x.inputs), &x.inputs),
             mask_data: match x.native.stage {
-                HwStage::Cs => MaskData::Console,
+                HwStage::Cs | HwStage::As => MaskData::Console,
                 HwStage::Ps | HwStage::Vs | HwStage::Ms => MaskData::Host,
                 _ => MaskData::None,
             },

@@ -89,9 +89,9 @@ impl Cursor<'_> {
             let previous = self.pos / PACKET_BITS;
             if previous > 0 {
                 let skip = packet(self.data, previous - 1)?.skip as usize;
-                self.pos = (previous + skip) * PACKET_BITS;
+                self.pos = previous.checked_add(skip)?.checked_mul(PACKET_BITS)?;
             }
-            self.pos += HEADER_BITS;
+            self.pos = self.pos.checked_add(HEADER_BITS)?;
         }
         let byte = *self.data.get(self.pos / 8)?;
         let bit = (byte >> (7 - self.pos % 8)) & 1;
@@ -177,7 +177,7 @@ impl Bits<'_> {
     }
 
     fn read(&mut self, n: u32) -> u32 {
-        if n == 0 {
+        if n == 0 || n > 32 {
             return 0;
         }
         let v = self.peek32() >> (32 - n);
@@ -222,7 +222,7 @@ impl Vlc {
 
     fn read(&self, bits: &mut Bits) -> i32 {
         let v = bits.peek32();
-        let i = self.codes.partition_point(|c| c.0 <= v) - 1;
+        let i = self.codes.partition_point(|c| c.0 <= v).saturating_sub(1);
         let (_, len, symbol) = self.codes[i];
         bits.pos += len as usize;
         symbol
@@ -779,11 +779,19 @@ impl Decoder {
                                 ((code & 0x3f) >> 1, (code >> 6) as i32, code & 1 == 0)
                             }
                             1 => break,
-                            _ => (
-                                SCALE_RL_RUN[idx as usize] as u32,
-                                SCALE_RL_LEVEL[idx as usize] as i32,
-                                !b.bit(),
-                            ),
+                            _ => {
+                                let Ok(u) = usize::try_from(idx) else {
+                                    return Err(Error("scale factor vlc"));
+                                };
+                                if u >= SCALE_RL_RUN.len() || u >= SCALE_RL_LEVEL.len() {
+                                    return Err(Error("scale factor table index"));
+                                }
+                                (
+                                    SCALE_RL_RUN[u] as u32,
+                                    SCALE_RL_LEVEL[u] as i32,
+                                    !b.bit(),
+                                )
+                            }
                         };
                         band += skip as usize;
                         if band >= self.num_bands {
@@ -828,7 +836,7 @@ impl Decoder {
                 self.channels_for_cur_subframe += 1;
             }
         }
-        if self.channels_for_cur_subframe == 0 {
+        if self.channels_for_cur_subframe == 0 || subframe_len < MIN_SUBFRAME || b.overread() {
             return Err(Error("no channel in subframe"));
         }
         if total_samples == 0 {
@@ -1242,6 +1250,30 @@ mod tests {
                 best.1
             );
             assert!(errors == 0 && snr > 40.0);
+        }
+    }
+
+    #[test]
+    fn xma_corrupt_bitstreams_fail_cleanly_without_panic() {
+        assert!(packet(&[], 0).is_none());
+        assert!(packet(&[0u8; 3], 0).is_none());
+        assert!(read_frame(&[], 32).is_none());
+        assert!(read_frame(&[0u8; PACKET_BYTES], 32).is_none());
+        assert!(read_frame(&[0xFFu8; PACKET_BYTES], 32).is_none());
+
+        for channels in [1usize, 2] {
+            let mut dec = Decoder::new(channels, 48_000);
+            let mut pcm = Vec::new();
+            assert!(dec.decode(&[], 0, &mut pcm).is_err());
+            assert!(dec.decode(&[0u8; 64], 15, &mut pcm).is_err());
+            pcm.clear();
+            let _ = dec.decode(&[0xFFu8; 512], 512 * 8, &mut pcm);
+            assert_eq!(pcm.len(), FRAME_SAMPLES * channels);
+            pcm.clear();
+            let mut mixed = [0xA5u8; 256];
+            mixed[0] = 0x04;
+            let _ = dec.decode(&mixed, 256 * 8, &mut pcm);
+            assert_eq!(pcm.len(), FRAME_SAMPLES * channels);
         }
     }
 }
