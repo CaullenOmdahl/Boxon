@@ -121,8 +121,8 @@ pub struct Config {
     /// Artificial cap on VRAM bytes this library holds (tests, or a hard budget).
     pub vram_limit: Option<u64>,
     /// The GPU to use: a `gpusel` selector as the user wrote it (PCI address, device UUID or a piece
-    /// of the name; `BOXON_GPU`, boxon.toml `[gpu] device`), never a list position. None: the first
-    /// discrete GPU able to run the engine, else the first able integrated one (`gpusel::choose`).
+    /// of the name; boxon.toml `[gpu] device`), never a list position. None: `BOXON_GPU`, else (unset
+    /// or `auto`) the first discrete GPU able to run the engine, else the first able integrated one.
     pub gpu: Option<String>,
     /// Enable every Vulkan 1.0-1.3 feature the device offers (a renderer shares this device).
     pub full_features: bool,
@@ -700,8 +700,9 @@ impl Memory {
             let needs = gpusel::Needs::umem(cfg.full_features);
             let gpus: Vec<gpusel::GpuInfo> = pdevs.iter().map(|&p| gpusel::describe(&instance, p)).collect();
             for g in &gpus { (cfg.log)(&format!("gpu: {}", g.line(needs))); }
-            let sel = gpusel::Selector::parse_setting(cfg.gpu.as_deref()).map_err(Error::Setup)?;
-            let choice = gpusel::choose(&gpus, sel.as_ref(), needs).map_err(Error::Setup)?;
+            let fail = |e: String| { (cfg.log)(&format!("gpu: ERROR {e}")); Error::Setup(e) };
+            let sel = gpusel::Selector::parse_setting(cfg.gpu.clone().or_else(gpusel::env_selector).as_deref()).map_err(fail)?;
+            let choice = gpusel::choose(&gpus, sel.as_ref(), needs).map_err(fail)?;
             (cfg.log)(&format!("gpu: using {}", choice.explain(&gpus, sel.as_ref(), needs)));
             let pdev = pdevs[choice.index];
             let avail = instance.enumerate_device_extension_properties(pdev)?;

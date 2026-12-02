@@ -18,7 +18,7 @@ game_dir = 'D:\boxon-data\target'
 # env: BOXON_TEST_TITLES (separated by ';')
 test_titles = []
 
-[gpu]
+# [gpu]
 # The GPU the direct Vulkan engine (BOXON_BACKEND=vulkan) runs on. Name it the way `boxon config`
 # lists it: its PCI address (pci:0000:03:00.0), its device UUID (uuid:...), or a piece of its name
 # (name:780M); never a position in the list, which changes between boots. Unset or 'auto': the first

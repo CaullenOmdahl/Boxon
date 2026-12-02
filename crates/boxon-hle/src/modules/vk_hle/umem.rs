@@ -117,7 +117,11 @@ const TITLE_VRAM_MAX: u64 = 3584 * MIB;
 
 /// The GPU selector for the direct Vulkan engine (boxon-core `Config::gpu`: `BOXON_GPU`, else boxon.toml
 /// `[gpu] device`), as the user wrote it: umem parses it on the unix side (greenfield/umem/src/gpusel.rs).
+/// The one `boxon run` recorded at start, else the config read now.
 fn configured_gpu() -> Option<String> {
+    if let Some(recorded) = crate::recorded_gpu_selector() {
+        return recorded;
+    }
     match boxon_core::Config::load() {
         Ok(c) => c.gpu.map(|g| g.selector),
         Err(e) => {
@@ -149,6 +153,10 @@ fn load() -> Option<Client> {
     if let Some(g) = &gpu {
         init.a[4] = g.as_ptr() as u64;
         init.a[5] = g.len() as u64;
+        // Libraries from before GPU selection report no table size and ignore a4/a5.
+        if call(&c, OP_HELLO, &[]).o[2] == 0 {
+            tracing::warn!(%so, selector = %g, "umem: this unix library predates GPU selection and ignores the GPU setting (rebuild and reinstall it)");
+        }
     }
     // SAFETY: `init` and `gpu` outlive the synchronous call through `unixgate`.
     let st = unsafe { boxon_gpu_vk::unixgate::dispatch(c.dispatch, c.funcs, OP_INIT, (&raw mut init).cast()) };
@@ -238,8 +246,9 @@ fn call(c: &Client, op: u32, a: &[u64]) -> Call {
 }
 
 fn last_error(c: &Client) -> String {
-    let mut buf = [0u8; 256];
-    call(c, OP_LAST_ERROR, &[buf.as_mut_ptr() as u64, 256]);
+    // 1 KiB: GPU selection errors name every device and what it lacks.
+    let mut buf = [0u8; 1024];
+    call(c, OP_LAST_ERROR, &[buf.as_mut_ptr() as u64, 1024]);
     String::from_utf8_lossy(&buf[..buf.iter().position(|&b| b == 0).unwrap_or(0)]).into_owned()
 }
 

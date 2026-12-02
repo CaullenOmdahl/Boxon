@@ -52,6 +52,22 @@ pub fn gpu_report(selector: Option<&str>, json: bool) -> Result<String, String> 
     }
 }
 
+/// The GPU selector `boxon run` resolved at start (boxon-core `Config::gpu`). umem starts later, at the
+/// title's first GPU allocation, when the title may have changed the current directory that boxon.toml
+/// is found in, so it takes this rather than reading the config again.
+static GPU_SELECTOR: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+/// Records the GPU selector for umem's init (call once, before the title runs).
+pub fn set_gpu_selector(selector: Option<String>) {
+    let _ = GPU_SELECTOR.set(selector);
+}
+
+/// The selector [`set_gpu_selector`] recorded; None when nothing was recorded (not `boxon run`).
+#[cfg(windows)]
+pub(crate) fn recorded_gpu_selector() -> Option<Option<String>> {
+    GPU_SELECTOR.get().cloned()
+}
+
 /// Sets the active console profile on both D3D12 and Vulkan GPU crates.
 pub fn set_console(c: console::Console) {
     boxon_gpu::console::set(c);

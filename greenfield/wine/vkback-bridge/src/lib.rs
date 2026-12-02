@@ -161,7 +161,7 @@ extern "C" fn init(args: *mut c_void) -> i32 {
     let mut cfg = Config::default();
     // vkback renders on this device: every feature, and the surface extensions.
     cfg.full_features = true;
-    cfg.gpu = pe_text(c.a[4], c.a[5]).or_else(umem::gpusel::env_selector);
+    cfg.gpu = pe_text(c.a[4], c.a[5]); // None: umem reads BOXON_GPU
     if c.a[1] != 0 { cfg.vram_limit = Some(c.a[1]); }
     if c.a[2] != 0 { cfg.chunk_size = c.a[2]; }
     cfg.log = std::sync::Arc::new(|s| eprintln!("umem: {s}"));
@@ -410,15 +410,19 @@ extern "C" fn gpu_report(args: *mut c_void) -> i32 {
 /// Removes what makes Mesa's device-select layer hide or reorder devices (`DRI_PRIME`, also with `!`;
 /// `MESA_VK_DEVICE_SELECT*`), so the report lists every device; one note per variable that was set.
 fn forget_device_select() -> Vec<String> {
+    // Kept for the process: a second report (the PE side's retry with a bigger buffer) finds them gone.
+    static NOTES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut notes = NOTES.lock().unwrap_or_else(|p| p.into_inner());
     let names: Vec<String> = std::env::vars_os()
         .filter_map(|(k, _)| k.into_string().ok())
         .filter(|k| k == "DRI_PRIME" || k.starts_with("MESA_VK_DEVICE_SELECT"))
         .collect();
-    names.into_iter().map(|k| {
+    for k in names {
         let v = std::env::var_os(&k).unwrap_or_default();
         std::env::remove_var(&k);
-        format!("{k}={} was set; ignored for this list (a run with it set may see fewer devices, in another order)", v.to_string_lossy())
-    }).collect()
+        notes.push(format!("{k}={} was set; ignored for this list (a run with it set may see fewer devices, in another order)", v.to_string_lossy()));
+    }
+    notes.clone()
 }
 
 pub const fn funcs_ptr() -> &'static [Entry; LIVE_OP_COUNT] {

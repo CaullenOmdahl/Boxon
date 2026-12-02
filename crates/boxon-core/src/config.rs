@@ -329,7 +329,9 @@ mod tests {
         let parsed: FileConfig = toml::from_str(text).unwrap();
         assert!(parsed.paths.game_dir.is_some());
         // The [gpu] example, uncommented, parses too.
-        let gpu = text.replace("# device = ", "device = ");
+        let gpu = text
+            .replace("# [gpu]", "[gpu]")
+            .replace("# device = ", "device = ");
         let parsed: FileConfig = toml::from_str(&gpu).unwrap();
         assert_eq!(parsed.gpu.device.as_deref(), Some("pci:0000:03:00.0"));
     }

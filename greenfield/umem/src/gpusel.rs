@@ -15,8 +15,8 @@
 use ash::vk;
 use std::fmt;
 
-/// The environment variable the engine's own tools read (`Dev::new`, the unix libraries when the
-/// PE side passes no selector). The PE side resolves it with boxon.toml's `[gpu] device`.
+/// The environment variable `Memory::new` (when its caller gives no selector) and `Dev::new` read.
+/// The PE side resolves it with boxon.toml's `[gpu] device` and passes the result to the unix side.
 pub const ENV: &str = "BOXON_GPU";
 
 /// A selector from [`ENV`], if set to anything but blanks.
@@ -343,9 +343,14 @@ impl Choice {
         let g = &devs[self.index];
         let why = match self.reason {
             Reason::Selected { matches: 1 } => format!("named by GPU selector {}", sel.map_or_else(String::new, |s| s.to_string())),
-            Reason::Selected { matches } => format!(
-                "first able device of {matches} that GPU selector {} matches (name one with {} to pick another)",
-                sel.map_or_else(String::new, |s| s.to_string()), g.selector()),
+            Reason::Selected { matches } => {
+                let others: Vec<String> = devs.iter().enumerate()
+                    .filter(|&(i, d)| i != self.index && sel.is_some_and(|s| s.matches(d)))
+                    .map(|(_, d)| d.selector().to_string()).collect();
+                format!(
+                    "first able device of {matches} that GPU selector {} matches (to use another, name it: {})",
+                    sel.map_or_else(String::new, |s| s.to_string()), others.join(", "))
+            }
             Reason::FirstDiscrete => "the first discrete GPU able to run the engine".to_owned(),
             Reason::Integrated => {
                 let discrete: Vec<String> = devs.iter().filter(|d| d.kind == GpuType::Discrete)
@@ -583,7 +588,8 @@ mod tests {
         let sel = Selector::parse("rx 6800").unwrap();
         let c = choose(&devs, Some(&sel), LIVE).unwrap();
         assert_eq!((c.index, c.reason), (1, Reason::Selected { matches: 2 }));
-        assert!(c.explain(&devs, Some(&sel), LIVE).contains("name one with pci:0000:08:00.0"));
+        let why = c.explain(&devs, Some(&sel), LIVE);
+        assert!(why.contains("(to use another, name it: pci:0000:03:00.0)"), "{why}");
     }
 
     #[test]

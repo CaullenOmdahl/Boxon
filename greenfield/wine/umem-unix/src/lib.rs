@@ -113,12 +113,12 @@ extern "C" fn init(args: *mut c_void) -> i32 {
         return 0;
     }
     let mut cfg = Config::default();
-    // The GPU selector the PE side resolved (OP_INIT a4/a5), else BOXON_GPU (umem gpusel.rs).
+    // The GPU selector the PE side resolved (OP_INIT a4/a5); None: umem reads BOXON_GPU (gpusel.rs).
     cfg.gpu = (c.a[4] != 0).then(|| {
         // SAFETY: the PE side passes a pointer to a5 bytes it keeps alive for the call.
         let b = unsafe { std::slice::from_raw_parts(c.a[4] as *const u8, c.a[5] as usize) };
         String::from_utf8_lossy(b).into_owned()
-    }).or_else(umem::gpusel::env_selector);
+    });
     if c.a[1] != 0 { cfg.vram_limit = Some(c.a[1]); }
     if c.a[2] != 0 { cfg.chunk_size = c.a[2]; }
     cfg.log = std::sync::Arc::new(|s| eprintln!("umem: {s}"));

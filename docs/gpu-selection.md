@@ -28,8 +28,10 @@ layers and hot-plugged GPUs. Use `name:1` to match a name that is a number.
 
 Prefer the PCI address. On RADV the UUID is built from the PCI address, so the two are equal; on
 NVIDIA the UUID belongs to the card and survives moving it to another slot. A name that matches
-several devices (two identical cards) takes the first one able to run the engine, and the log says
-which selector picks the other.
+several devices (two identical cards) takes the first one able to run the engine, and the log names
+the selectors of the others. Two Vulkan drivers for one card (RADV and AMDVLK both installed) list
+it twice with the same PCI address; the selector takes the first able one, so pick the driver with
+the loader's own settings (`VK_DRIVER_FILES`) if it matters.
 
 ## Rule
 
@@ -67,7 +69,7 @@ umem: gpu: using AMD Radeon RX 6800 (RADV NAVI21) (discrete, 0000:0b:00.0): the 
 Columns: name, type, vendor:device id, driver, PCI address, UUID, largest device-local heap, and
 either "can run the engine" or what it lacks. vkback's replay tools print the same lines
 (`vkback: gpu: ...`). When umem cannot start, the PE side's `umem: init failed` warning carries the
-reason.
+reason, and umem's log has the full text (`umem: gpu: ERROR ...`).
 
 ## `boxon config`
 

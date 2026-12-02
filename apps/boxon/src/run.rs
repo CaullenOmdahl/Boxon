@@ -25,6 +25,8 @@ pub fn run(
         boxon_loader::before_threads_end(boxon_gpu_vk::unixgate::close);
     }
     let cfg = boxon_core::Config::load()?;
+    // Resolved now: umem starts at the title's first GPU allocation, possibly in another directory.
+    boxon_hle::set_gpu_selector(cfg.gpu.as_ref().map(|g| g.selector.clone()));
     if !boxon_hle::is_vulkan_backend() {
         boxon_hle::modules::xmem::register_page_gen_oracle();
     }
