@@ -517,13 +517,15 @@ impl GraphicsState {
             .map(|e| {
                 let slot = e.InputSlot.min(31) as usize;
                 let format = e.Format.0 as u32;
+                let bytes = crate::resource::element(format).map_or(0, |(b, _)| b as u32);
                 let offset = if e.AlignedByteOffset == D3D12_APPEND_ALIGNED_ELEMENT {
                     next[slot]
+                        .checked_next_multiple_of(bytes.clamp(1, 4))
+                        .unwrap_or(u32::MAX)
                 } else {
                     e.AlignedByteOffset
                 };
-                let bytes = crate::resource::element(format).map_or(0, |(b, _)| b as u32);
-                next[slot] = offset + bytes;
+                next[slot] = offset.saturating_add(bytes);
                 Input {
                     slot: slot as u32,
                     offset,
@@ -1513,6 +1515,78 @@ mod tests {
             decoded.names[1].as_ptr().cast::<u8>()
         );
         assert!(GraphicsState::decode(&encoded[..encoded.len() - 1]).is_none());
+    }
+
+    #[test]
+    fn a8_unorm_render_target_and_append_aligned_element_strides() {
+        assert_eq!(crate::resource::element(65), Some((1, 1)));
+        assert_eq!(crate::resource::family(65), 65);
+        assert_eq!(crate::resource::family(61), 60);
+        assert_eq!(crate::resource::target_format(65), 65);
+
+        let desc_for = |format| D3D12_INPUT_ELEMENT_DESC {
+            SemanticName: PCSTR(c"TEXCOORD".as_ptr().cast()),
+            SemanticIndex: 0,
+            Format: format,
+            InputSlot: 0,
+            AlignedByteOffset: D3D12_APPEND_ALIGNED_ELEMENT,
+            InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+            InstanceDataStepRate: 0,
+        };
+        let mut g = GraphicsState::default();
+        g.inputs = vec![
+            desc_for(DXGI_FORMAT_A8_UNORM),
+            desc_for(DXGI_FORMAT_R16_UNORM),
+            desc_for(DXGI_FORMAT_R32G32_FLOAT),
+            desc_for(DXGI_FORMAT_R8_UNORM),
+            desc_for(DXGI_FORMAT_R32_FLOAT),
+        ];
+        let offsets: Vec<u32> = g.elements().iter().map(|e| e.offset).collect();
+        assert_eq!(offsets, vec![0, 2, 4, 12, 16]);
+
+        g.inputs = vec![
+            D3D12_INPUT_ELEMENT_DESC {
+                AlignedByteOffset: u32::MAX - 8,
+                ..desc_for(DXGI_FORMAT_R32G32B32A32_FLOAT)
+            },
+            desc_for(DXGI_FORMAT_R32_FLOAT),
+        ];
+        let _ = g.elements();
+
+        if let Some(host) = crate::host::host() {
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            };
+            let tex_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 32,
+                Height: 32,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                ..Default::default()
+            };
+            let mut rt: Option<ID3D12Resource> = None;
+            // SAFETY: valid D3D12 device and A8_UNORM render-target description.
+            unsafe {
+                host.device
+                    .CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &tex_desc,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        None,
+                        &mut rt,
+                    )
+                    .expect("CreateCommittedResource A8_UNORM render target");
+            }
+            let rt = rt.unwrap();
+            let _ = host.rtv(&rt, None);
+            assert_eq!(crate::compose::view(&tex_desc), Some(DXGI_FORMAT_A8_UNORM));
+        }
     }
 }
 

@@ -1235,6 +1235,9 @@ impl Shadow {
             return;
         }
         let len = len.min(self.left(address));
+        if len == 0 {
+            return;
+        }
         list.defer_gpu_write(self, address as usize, len as usize);
     }
 
@@ -1245,6 +1248,9 @@ impl Shadow {
             return;
         }
         let len = len.min(self.left(address));
+        if len == 0 {
+            return;
+        }
         list.defer_gpu_write_unmarked(self, address as usize, len as usize);
     }
 
@@ -1255,7 +1261,7 @@ impl Shadow {
     /// 174 MB heap dozens of times), in reused memory (fresh snapshots cost
     /// ~2.3 million page faults per world frame).
     pub(crate) fn writing(&self, address: usize, len: usize) {
-        if self.direct.is_some() {
+        if len == 0 || self.direct.is_some() {
             return;
         }
         if self.card.is_some() {
@@ -2154,7 +2160,7 @@ impl Shadow {
     }
 
     pub(crate) fn copy_back(&self, address: usize, len: usize) -> usize {
-        if self.gone.load(Ordering::Relaxed) {
+        if len == 0 || self.gone.load(Ordering::Relaxed) {
             return 0;
         }
         if self.direct.is_some() || self.card.is_some() {
@@ -7920,6 +7926,31 @@ mod find_cache_tests {
         assert_eq!(fallback, PAGE);
         unregister(resource, page_addr as u64);
         let _ = backing.len();
+    }
+
+    #[test]
+    fn zero_sized_uav_readback_safely_clamps_without_panic() {
+        let Some(_host) = crate::host::host() else {
+            return;
+        };
+        let mut backing = vec![0x44u8; 4096];
+        let base = backing.as_mut_ptr() as usize;
+        let resource = base | 0x3;
+        register(resource, base as u64, backing.len() as u64);
+        let s = find(base as u64, 64).expect("shadow");
+
+        // Zero-length or past-end UAV writes/readbacks clamp safely and write 0 bytes.
+        assert_eq!(s.left((base + backing.len()) as u64), 0);
+        assert_eq!(s.left((base + backing.len() + 512) as u64), 0);
+        s.writing(base, 0);
+        s.writing(base + backing.len(), 64);
+        assert_eq!(s.copy_back(base, 0), 0);
+        assert_eq!(s.copy_back(base + backing.len(), 64), 0);
+        assert_eq!(s.inside(base + backing.len() + 128, 64), (backing.len(), backing.len()));
+        assert!(backing.iter().all(|&b| b == 0x44));
+
+        drop(s);
+        unregister(resource, base as u64);
     }
 }
 

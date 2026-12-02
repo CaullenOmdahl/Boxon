@@ -53,6 +53,8 @@ mod memory;
 mod timeline;
 pub mod memstat;
 pub mod object;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod overlay;
 pub mod pipeline;
 #[cfg(windows)]
 mod port_cbv;

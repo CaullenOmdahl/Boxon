@@ -432,6 +432,7 @@ impl Hub {
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             (pads, source.keys())
         };
+        static TRACKER: Mutex<OverlayInputTracker> = Mutex::new(OverlayInputTracker::new());
         if crate::is_vulkan_backend() {
             static SENT_STORAGE: std::sync::atomic::AtomicBool =
                 std::sync::atomic::AtomicBool::new(false);
@@ -455,7 +456,6 @@ impl Hub {
                     boxon_gpu_vk::hotkey(0x70 + i);
                 }
             }
-            static TRACKER: Mutex<OverlayInputTracker> = Mutex::new(OverlayInputTracker::new());
             let was_open = boxon_core::live_config::is_overlay_open();
             let actions = lock(&TRACKER).step(&pads, &keys, was_open);
             for act in actions {
@@ -464,8 +464,25 @@ impl Hub {
             if was_open || boxon_core::live_config::is_overlay_open() {
                 mask_inputs_for_overlay(&mut pads, &mut keys);
             }
-        } else if boxon_core::live_config::is_overlay_open() {
-            mask_inputs_for_overlay(&mut pads, &mut keys);
+        } else {
+            static F10_HELD: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            let f10_down = keys.iter().any(|k| k.virtual_key == 0x79);
+            let f10_edge = f10_down && !F10_HELD.swap(f10_down, Ordering::Relaxed);
+            if f10_edge && !boxon_core::live_config::f10_handled_by_wndproc_recently() {
+                boxon_core::live_config::overlay_d3d12_nav(NAV_TOGGLE);
+            }
+            let was_open = boxon_core::live_config::is_overlay_open();
+            let actions = lock(&TRACKER).step(&pads, &keys, was_open);
+            for act in actions {
+                boxon_core::live_config::overlay_d3d12_nav(act);
+            }
+            if f10_down {
+                keys.retain(|k| k.virtual_key != 0x79);
+            }
+            if was_open || boxon_core::live_config::is_overlay_open() {
+                mask_inputs_for_overlay(&mut pads, &mut keys);
+            }
         }
         let events = self.state().poll(&self.devices, pads, keys);
         self.deliver(events);
@@ -516,8 +533,11 @@ const NAV_BACK: u64 = 7;
 const NAV_PREV_TAB: u64 = 8;
 const NAV_NEXT_TAB: u64 = 9;
 
+const VIEW_MENU_HOLD: Duration = Duration::from_millis(250);
+
 struct OverlayInputTracker {
-    prev_view_menu: bool,
+    view_menu_since: Option<Instant>,
+    view_menu_fired: bool,
     prev_nav_mask: u16,
     repeat_ticks: [u16; 4],
 }
@@ -525,22 +545,49 @@ struct OverlayInputTracker {
 impl OverlayInputTracker {
     const fn new() -> Self {
         Self {
-            prev_view_menu: false,
+            view_menu_since: None,
+            view_menu_fired: false,
             prev_nav_mask: 0,
             repeat_ticks: [0; 4],
         }
     }
 
     fn step(&mut self, pads: &[Option<PadState>; PADS], keys: &[KeyState], open: bool) -> Vec<u64> {
+        self.step_at(pads, keys, open, Instant::now())
+    }
+
+    fn step_at(
+        &mut self,
+        pads: &[Option<PadState>; PADS],
+        keys: &[KeyState],
+        open: bool,
+        now: Instant,
+    ) -> Vec<u64> {
         let mut actions = Vec::new();
         let view_menu_now = pads
             .iter()
             .flatten()
             .any(|p| p.buttons & (VIEW | MENU) == (VIEW | MENU));
-        let toggle = view_menu_now && !self.prev_view_menu;
-        self.prev_view_menu = view_menu_now;
-        if toggle {
-            actions.push(NAV_TOGGLE);
+        let mut toggle = false;
+        if view_menu_now {
+            match self.view_menu_since {
+                None => {
+                    self.view_menu_since = Some(now);
+                    self.view_menu_fired = false;
+                }
+                Some(since)
+                    if !self.view_menu_fired
+                        && now.saturating_duration_since(since) >= VIEW_MENU_HOLD =>
+                {
+                    self.view_menu_fired = true;
+                    toggle = true;
+                    actions.push(NAV_TOGGLE);
+                }
+                Some(_) => {}
+            }
+        } else {
+            self.view_menu_since = None;
+            self.view_menu_fired = false;
         }
         let mut mask = 0u16;
         let has_key = |vk: u8| keys.iter().any(|k| k.virtual_key == vk);
@@ -3030,9 +3077,18 @@ mod tests {
             ..Default::default()
         }];
 
-        // Edge-triggered View + Menu toggles overlay once while held.
-        assert_eq!(tracker.step(&pads, &keys, false), vec![NAV_TOGGLE]);
-        assert!(tracker.step(&pads, &keys, true).is_empty());
+        // Edge-triggered View + Menu requires 250 ms hold and toggles overlay once while held.
+        let t0 = Instant::now();
+        assert!(tracker.step_at(&pads, &keys, false, t0).is_empty());
+        assert_eq!(
+            tracker.step_at(&pads, &keys, false, t0 + VIEW_MENU_HOLD),
+            vec![NAV_TOGGLE]
+        );
+        assert!(
+            tracker
+                .step_at(&pads, &keys, true, t0 + Duration::from_millis(400))
+                .is_empty()
+        );
 
         // Release View + Menu, press DPad Down + A + Tab.
         pads[0] = Some(PadState {
@@ -3061,5 +3117,71 @@ mod tests {
         let events = state.poll(&devices, pads, keys);
         assert!(events.is_empty());
         assert!(state.slots[0].connected);
+    }
+
+    #[test]
+    fn view_menu_short_hold_under_250ms_does_not_open_overlay() {
+        let mut tracker = OverlayInputTracker::new();
+        let held: [Option<PadState>; PADS] = [
+            Some(PadState {
+                buttons: VIEW | MENU,
+                ..Default::default()
+            }),
+            None,
+            None,
+            None,
+        ];
+        let released: [Option<PadState>; PADS] = [Some(PadState::default()), None, None, None];
+        let t0 = Instant::now();
+
+        // Short taps under 250 ms must not trigger toggle.
+        assert!(tracker.step_at(&held, &[], false, t0).is_empty());
+        assert!(
+            tracker
+                .step_at(&held, &[], false, t0 + Duration::from_millis(100))
+                .is_empty()
+        );
+        assert!(
+            tracker
+                .step_at(&held, &[], false, t0 + Duration::from_millis(249))
+                .is_empty()
+        );
+
+        // Releasing resets the hold timer so a subsequent press still requires a full 250 ms hold.
+        assert!(
+            tracker
+                .step_at(&released, &[], false, t0 + Duration::from_millis(250))
+                .is_empty()
+        );
+        let t1 = t0 + Duration::from_millis(300);
+        assert!(tracker.step_at(&held, &[], false, t1).is_empty());
+        assert!(
+            tracker
+                .step_at(&held, &[], false, t1 + Duration::from_millis(200))
+                .is_empty()
+        );
+        assert_eq!(
+            tracker.step_at(&held, &[], false, t1 + Duration::from_millis(250)),
+            vec![NAV_TOGGLE]
+        );
+        // Re-evaluating while still held does not double-toggle.
+        assert!(
+            tracker
+                .step_at(&held, &[], true, t1 + Duration::from_millis(600))
+                .is_empty()
+        );
+
+        // After releasing, another >=250 ms hold toggles closed.
+        assert!(
+            tracker
+                .step_at(&released, &[], true, t1 + Duration::from_millis(650))
+                .is_empty()
+        );
+        let t2 = t1 + Duration::from_millis(700);
+        assert!(tracker.step_at(&held, &[], true, t2).is_empty());
+        assert_eq!(
+            tracker.step_at(&held, &[], true, t2 + Duration::from_millis(250)),
+            vec![NAV_TOGGLE]
+        );
     }
 }

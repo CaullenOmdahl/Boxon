@@ -14,10 +14,27 @@ static FRAME_INTERVAL_NS: AtomicU64 = AtomicU64::new(u64::MAX);
 static FRAME_INTERVAL_EPOCH: AtomicU64 = AtomicU64::new(0);
 static UPSCALER_KIND: AtomicU32 = AtomicU32::new(6);
 static BORDERLESS_STATE: AtomicBool = AtomicBool::new(false);
+static F10_WNDPROC_MS: AtomicU64 = AtomicU64::new(0);
 
 static SCALE_HOOK: AtomicUsize = AtomicUsize::new(0);
 static FPS_HOOK: AtomicUsize = AtomicUsize::new(0);
 static FULLSCREEN_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+fn monotonic_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+/// Records that a top-level Win32 window procedure handled a `VK_F10` overlay toggle.
+pub fn note_d3d12_f10_wndproc() {
+    F10_WNDPROC_MS.store(monotonic_ms(), Ordering::Release);
+}
+
+/// Returns `true` if a Win32 window procedure already handled `VK_F10` within the last 100 ms.
+pub fn f10_handled_by_wndproc_recently() -> bool {
+    let last = F10_WNDPROC_MS.load(Ordering::Acquire);
+    last != 0 && monotonic_ms().saturating_sub(last) <= 100
+}
 
 /// Returns whether the live configuration overlay is currently open.
 #[inline]
@@ -403,19 +420,13 @@ fn merge_overlay_conf_text(
     out
 }
 
-fn persist_d3d12_conf(state: &D3d12OverlayState) {
-    if cfg!(test) {
-        return;
-    }
-    let Some(path) = overlay_conf_path() else {
-        return;
-    };
+fn persist_d3d12_conf_to(state: &D3d12OverlayState, path: &Path) {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         let _ = std::fs::create_dir_all(parent);
     }
-    let existing = std::fs::read_to_string(&path).ok();
+    let existing = std::fs::read_to_string(path).ok();
     let fps_val = FPS_LIMIT.load(Ordering::Relaxed);
     let fps_opt = (fps_val != u32::MAX).then_some(fps_val);
     let content = merge_overlay_conf_text(
@@ -426,9 +437,19 @@ fn persist_d3d12_conf(state: &D3d12OverlayState) {
     );
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
     let tmp = path.with_file_name(format!(".{name}.tmp.{}", std::process::id()));
-    if std::fs::write(&tmp, content).and_then(|()| std::fs::rename(&tmp, &path)).is_err() {
+    if std::fs::write(&tmp, content).and_then(|()| std::fs::rename(&tmp, path)).is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
+}
+
+fn persist_d3d12_conf(state: &D3d12OverlayState) {
+    if cfg!(test) {
+        return;
+    }
+    let Some(path) = overlay_conf_path() else {
+        return;
+    };
+    persist_d3d12_conf_to(state, &path);
 }
 
 /// Handles `NAV_*` actions (`1` = Toggle, `2` = Up, `3` = Down, `4` = Left, `5` = Right,
@@ -687,5 +708,36 @@ console_profile = series-x
         assert!(merged.contains("render_scale = 0.85\n"));
         assert!(merged.contains("fps_limit = 60\n"));
         assert!(merged.contains("console_profile = series-s\n"));
+    }
+
+    #[test]
+    fn d3d12_nav_persists_overlay_conf_changes() {
+        let _guard = test_guard();
+        reset_d3d12_state_for_test();
+
+        assert!(overlay_d3d12_nav(NAV_TOGGLE));
+        assert!(overlay_d3d12_nav(NAV_RIGHT)); // 0.70
+        assert!(overlay_d3d12_nav(NAV_DOWN));
+        assert!(overlay_d3d12_nav(NAV_RIGHT)); // 30 fps
+        assert!(overlay_d3d12_nav(NAV_RIGHT)); // 45 fps
+        assert!(overlay_d3d12_nav(NAV_DOWN));
+        assert!(overlay_d3d12_nav(NAV_DOWN));
+        assert!(overlay_d3d12_nav(NAV_CONFIRM)); // series-s
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("overlay.conf");
+        std::fs::write(&path, "present_mode = immediate\nrender_scale = 0.50\n").unwrap();
+        {
+            let st = D3D12_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            persist_d3d12_conf_to(&st, &path);
+        }
+        let persisted = std::fs::read_to_string(&path).unwrap();
+        let parsed = parse_overlay_conf(&persisted);
+        assert_eq!(parsed.render_scale, Some(0.70));
+        assert_eq!(parsed.fps_limit, Some(45));
+        assert_eq!(parsed.console_profile.as_deref(), Some("series-s"));
+        assert!(persisted.contains("present_mode = immediate\n"));
+
+        reset_d3d12_state_for_test();
     }
 }

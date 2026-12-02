@@ -323,7 +323,7 @@ pub(crate) fn to_check(frame: u64) -> Vec<usize> {
 }
 
 #[inline]
-fn should_warn_missed(all: u64) -> bool {
+pub fn should_warn_missed(all: u64) -> bool {
     all < 20 || all.is_power_of_two()
 }
 

@@ -3630,6 +3630,9 @@ impl Host {
         let copying = std::time::Instant::now();
         if back.len() <= 1 {
             for (shadow, address, len) in &back {
+                if *len == 0 {
+                    continue;
+                }
                 let written = shadow.copy_back(*address, *len);
                 COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
             }
@@ -3639,6 +3642,9 @@ impl Host {
             let mut groups: Vec<Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>> =
                 Vec::new();
             for item in back {
+                if item.2 == 0 {
+                    continue;
+                }
                 if let Some(g) = groups
                     .iter_mut()
                     .find(|g| std::sync::Arc::ptr_eq(&g[0].0, &item.0))
@@ -3648,12 +3654,12 @@ impl Host {
                     groups.push(vec![item]);
                 }
             }
-            if groups.len() <= 1 {
+            if groups.len() == 1 {
                 for (shadow, address, len) in &groups[0] {
                     let written = shadow.copy_back(*address, *len);
                     COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
                 }
-            } else {
+            } else if groups.len() > 1 {
                 in_parallel(&groups, 8, |chunk| {
                     for g in chunk {
                         for (shadow, address, len) in g {
@@ -5055,6 +5061,9 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
+        if len == 0 {
+            return;
+        }
         if crate::wc::skip_no_back(
             address,
             len,
@@ -5084,6 +5093,9 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
+        if len == 0 {
+            return;
+        }
         shadow.pin_sparse_l0(address, len);
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
@@ -9254,6 +9266,7 @@ impl Host {
                 copy.keep(texture);
             }
             let list = &copy.list;
+            let overlay_open = boxon_core::live_config::is_overlay_open();
             list.ResourceBarrier(&[
                 transition(texture, state, D3D12_RESOURCE_STATE_COPY_SOURCE),
                 transition(
@@ -9275,14 +9288,31 @@ impl Host {
             };
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
-            list.ResourceBarrier(&[
-                transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, state),
-                transition(
+            if overlay_open {
+                list.ResourceBarrier(&[transition(
                     &back,
                     D3D12_RESOURCE_STATE_COPY_DEST,
-                    D3D12_RESOURCE_STATE_PRESENT,
-                ),
-            ]);
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                )]);
+                crate::overlay::draw_onto(self, copy, &back, width, height, format);
+                list.ResourceBarrier(&[
+                    transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, state),
+                    transition(
+                        &back,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        D3D12_RESOURCE_STATE_PRESENT,
+                    ),
+                ]);
+            } else {
+                list.ResourceBarrier(&[
+                    transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, state),
+                    transition(
+                        &back,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_PRESENT,
+                    ),
+                ]);
+            }
             copy.close();
             if let Some(i) = slot {
                 let arc = p.ahead[i].0.clone();
@@ -9449,6 +9479,9 @@ impl Host {
                 }
                 drop(presenter);
                 return scene.and_then(|s| self.present(s.0, s.1, frame)).map(|_| ());
+            }
+            if boxon_core::live_config::is_overlay_open() {
+                crate::overlay::draw_onto(self, copy, &back, width, height, format);
             }
             #[cfg(feature = "diagnostics")]
             let capture = if want_save {
@@ -10268,6 +10301,20 @@ extern "system" fn window_proc(
     }
     if crate::is_fullscreen_hotkey(message, wparam.0, lparam.0) {
         toggle_borderless(hwnd);
+        return LRESULT(0);
+    }
+    if message == WM_SYSCOMMAND && (wparam.0 & 0xFFF0) == SC_KEYMENU as usize {
+        return LRESULT(0);
+    }
+    if crate::overlay::is_overlay_hotkey(message, wparam.0, lparam.0) {
+        boxon_core::live_config::note_d3d12_f10_wndproc();
+        boxon_core::live_config::overlay_d3d12_nav(1);
+        return LRESULT(0);
+    }
+    if boxon_core::live_config::is_overlay_open()
+        && let Some(action) = crate::overlay::overlay_nav_for_key(message, wparam.0, lparam.0)
+    {
+        boxon_core::live_config::overlay_d3d12_nav(action);
         return LRESULT(0);
     }
     if message == WM_SYSCHAR && wparam.0 == VK_RETURN.0 as usize && (lparam.0 & (1 << 29)) != 0 {

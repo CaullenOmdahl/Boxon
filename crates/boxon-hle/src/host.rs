@@ -95,15 +95,19 @@ impl HostPolicy {
         }
         let address = imp::resolve(dll, symbol)?;
         #[cfg(windows)]
-        if crate::is_vulkan_backend()
-            && let ImportSymbol::Name { name, .. } = symbol
-        {
-            let ours = boxon_gpu_vk::titlewrite::import(name, address);
-            let ours = boxon_gpu_vk::port_descriptors::import(name, ours);
+        if let ImportSymbol::Name { name, .. } = symbol {
+            if crate::is_vulkan_backend() {
+                let ours = boxon_gpu_vk::titlewrite::import(name, address);
+                let ours = boxon_gpu_vk::port_descriptors::import(name, ours);
+                if ours != address {
+                    return Some(ours);
+                }
+                return Some(boxon_gpu_vk::timeline::import(name, address));
+            }
+            let ours = boxon_gpu_vk::port_descriptors::import(name, address);
             if ours != address {
                 return Some(ours);
             }
-            return Some(boxon_gpu_vk::timeline::import(name, address));
         }
         Some(address)
     }
@@ -171,5 +175,105 @@ mod imp {
 mod imp {
     pub(super) fn resolve(_dll: &str, _symbol: &boxon_pe::ImportSymbol) -> Option<usize> {
         None
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn port_descriptors_hooks_rtl_copy_and_move_memory_on_d3d12() {
+        assert!(!crate::is_vulkan_backend());
+        let policy = HostPolicy::default();
+        for (dll, name) in [
+            ("ntdll.dll", "RtlCopyMemory"),
+            ("ntdll.dll", "RtlMoveMemory"),
+            ("ucrtbase.dll", "memcpy"),
+            ("ucrtbase.dll", "memmove"),
+        ] {
+            let sym = ImportSymbol::Name {
+                hint: 0,
+                name: name.into(),
+            };
+            let resolved = policy.resolve(dll, &sym).expect(name);
+            let host_fn = function(dll, name).expect(name);
+            let expected = boxon_gpu_vk::port_descriptors::import(name, host_fn);
+            assert_eq!(resolved, expected, "{dll}!{name}");
+            assert_ne!(resolved, host_fn, "{dll}!{name} must route to port_descriptors");
+        }
+
+        // Exercise the resolved RtlMoveMemory hook on an overlapping region.
+        let move_fn: unsafe extern "system" fn(*mut u8, *const u8, usize) -> *mut u8 = {
+            let sym = ImportSymbol::Name {
+                hint: 0,
+                name: "RtlMoveMemory".into(),
+            };
+            let ptr = policy.resolve("ntdll.dll", &sym).unwrap();
+            // SAFETY: resolved pointer has `copied(..., overlap=true)` C/system-unwind signature.
+            unsafe { std::mem::transmute(ptr) }
+        };
+        let mut buf: Vec<u8> = (0u8..48).collect();
+        // SAFETY: both slices lie inside `buf` for 32 bytes.
+        unsafe { move_fn(buf.as_mut_ptr().add(8), buf.as_ptr(), 32) };
+        let mut expected_buf: Vec<u8> = (0u8..48).collect();
+        expected_buf.copy_within(0..32, 8);
+        assert_eq!(buf, expected_buf);
+
+        // Verify WARN throttling caps at first 20 warnings, then powers of two.
+        for i in 0..20u64 {
+            assert!(boxon_gpu_vk::port_descriptors::should_warn_missed(i), "{i}");
+        }
+        assert!(!boxon_gpu_vk::port_descriptors::should_warn_missed(20));
+        assert!(boxon_gpu_vk::port_descriptors::should_warn_missed(32));
+        assert!(!boxon_gpu_vk::port_descriptors::should_warn_missed(33));
+        assert!(boxon_gpu_vk::port_descriptors::should_warn_missed(64));
+    }
+
+    #[test]
+    fn port_descriptors_four_unrolled_vmovups_applies_on_d3d12() {
+        use boxon_loader::descriptor_sites::{Hooked, Site, StoreKind, apply};
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+
+        let site = Site {
+            window: 0x1000,
+            store: 7,
+            len: 19,
+            kind: StoreKind::FourUnrolled { base_reg: 3 },
+            bytes: vec![
+                0xc4, 0xc1, 0x7c, 0x10, 0x5c, 0x24, 0x60, // vmovups ymm3, [r12+0x60]
+                0xc5, 0xfc, 0x11, 0x5b, 0x60, // vmovups [rbx+0x60], ymm3
+                0xc5, 0xfc, 0x11, 0x53, 0x40, // vmovups [rbx+0x40], ymm2
+                0xc5, 0xfc, 0x11, 0x4b, 0x20, // vmovups [rbx+0x20], ymm1
+                0xc5, 0xfc, 0x11, 0x03, // vmovups [rbx], ymm0
+                0x31, 0xc0, // xor eax, eax
+            ],
+        };
+
+        // SAFETY: allocates private RWX memory to test D3D12 4-slot vmovups patching.
+        unsafe {
+            let place = VirtualAlloc(
+                std::ptr::null(),
+                0x10000,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_EXECUTE_READWRITE,
+            ) as usize;
+            assert_ne!(place, 0);
+            std::ptr::copy_nonoverlapping(
+                site.bytes.as_ptr(),
+                (place + site.window) as *mut u8,
+                site.bytes.len(),
+            );
+            let res = apply(
+                place,
+                0x10000,
+                crate::port_descriptors::marks_address(),
+                &[site],
+            );
+            assert_eq!(res, vec![Hooked::Done]);
+            let _ = VirtualFree(place as *mut _, 0, MEM_RELEASE);
+        }
     }
 }

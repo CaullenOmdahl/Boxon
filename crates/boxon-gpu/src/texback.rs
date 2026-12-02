@@ -30,16 +30,28 @@ fn parse_kinds(spec: &str) -> Vec<(u64, u32, u32)> {
         .collect()
 }
 
+fn resolve_kinds(spec: Option<&str>) -> Vec<(u64, u32, u32)> {
+    let list = match spec.map(str::trim) {
+        None | Some("1") => DEFAULT_KINDS,
+        Some(s)
+            if s.is_empty()
+                || s == "0"
+                || s.eq_ignore_ascii_case("off")
+                || s.eq_ignore_ascii_case("false") =>
+        {
+            ""
+        }
+        Some(s) => s,
+    };
+    parse_kinds(list)
+}
+
 /// The kinds copied back: `(width, height, dxgi_format)`.
 fn kinds() -> &'static [(u64, u32, u32)] {
     static KINDS: OnceLock<Vec<(u64, u32, u32)>> = OnceLock::new();
     KINDS.get_or_init(|| {
-        let list = match boxon_core::env::var_result("BOXON_TEXTURE_BACK").as_deref() {
-            Ok("1") => DEFAULT_KINDS.to_owned(),
-            Ok(spec) => spec.to_owned(),
-            Err(_) => String::new(),
-        };
-        let parsed = parse_kinds(&list);
+        let env = boxon_core::env::var_result("BOXON_TEXTURE_BACK");
+        let parsed = resolve_kinds(env.ok().as_deref());
         if !parsed.is_empty() {
             tracing::info!(
                 ?parsed,
@@ -188,6 +200,9 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
             .checked_mul(u64::from(format.Depth))?;
         total = total.max(footprint.Offset.checked_add(pitched)?);
     }
+    if total == 0 {
+        return None;
+    }
     let (buffer, mapped) = host.readback_buffer(total)?;
     if mapped.is_null() {
         return None;
@@ -243,6 +258,9 @@ pub(crate) fn land(back: &Back) -> usize {
         static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     let (at, end) = back.range();
+    if at == 0 || end <= at {
+        return 0;
+    }
     let size = end - at;
     let ok = SCRATCH.with(|cell| -> bool {
         let mut tiled = cell.borrow_mut();
@@ -323,5 +341,54 @@ mod tests {
         released(93);
         assert!(!far.valid.load(Ordering::Acquire));
         assert!(track(94, 0x2000, 0x3000).valid.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn sw64kb_r_x_r32_and_r32g32_uav_texback_roundtrip() {
+        use crate::resource::{ResourceDesc, texture_layout};
+        use boxon_formats::texture::Swizzle;
+
+        // Default (unset) enables UAV texback for R32/R32G32 kinds; explicit "0"/"off" disables.
+        let defaults = resolve_kinds(None);
+        assert!(defaults.contains(&(256, 256, 41))); // R32_FLOAT
+        assert!(defaults.contains(&(256, 256, 16))); // R32G32_FLOAT
+        assert!(resolve_kinds(Some("0")).is_empty());
+        assert!(resolve_kinds(Some("off")).is_empty());
+
+        for (format, bpp) in [(41u32, 4usize), (16u32, 8usize)] {
+            let desc = ResourceDesc {
+                dimension: 3, // TEXTURE_2D
+                alignment: 0,
+                width: 256,
+                height: 256,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format,
+                sample_count: 1,
+                sample_quality: 0,
+                layout: 0x100 | Swizzle::SW_64KB_R_X.0,
+                flags: 4, // ALLOW_UNORDERED_ACCESS
+            };
+            let tex = texture_layout(&desc).expect("SW_64KB_R_X layout");
+            assert_eq!(tex.planes.len(), 1);
+            let layout = &tex.planes[0].layout;
+            assert_eq!(layout.desc.swizzle, Swizzle::SW_64KB_R_X);
+
+            let pitch = 256 * bpp;
+            let mut linear = vec![0u8; 256 * pitch];
+            for (i, chunk) in linear.chunks_exact_mut(4).enumerate() {
+                let val = (0x3f80_0000u32).wrapping_add((i as u32) * 13);
+                chunk.copy_from_slice(&val.to_le_bytes());
+            }
+            let mut tiled = vec![0u8; tex.size as usize];
+            layout
+                .tile(&mut tiled, 0, 0, &linear, pitch, linear.len())
+                .expect("tile SW_64KB_R_X");
+            let mut roundtrip = vec![0u8; linear.len()];
+            layout
+                .detile(&tiled, 0, 0, &mut roundtrip, pitch, linear.len())
+                .expect("detile SW_64KB_R_X");
+            assert_eq!(roundtrip, linear, "format {format}");
+        }
     }
 }

@@ -154,35 +154,36 @@ pub fn run(
     if execute && boxon_hle::is_vulkan_backend() {
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { boxon_loader::write_sites::apply_asked(&image_name, image.base(), image_size) };
-        if boxon_hle::port_descriptors::on() {
-            let sites = profile
-                .as_ref()
-                .map(|p| descriptor_sites_for(&p.descriptor_sites))
-                .unwrap_or_default();
-            if sites.is_empty() {
-                println!(
-                    "renderer port 2: no descriptor sites in profile; leaving target stores untouched"
-                );
-            } else {
-                use boxon_loader::descriptor_sites::{Hooked, apply};
-                // SAFETY: the image stays mapped and nothing of it has run yet.
-                let done = unsafe {
-                    apply(
-                        image.base(),
-                        image_size,
-                        boxon_hle::port_descriptors::marks_address(),
-                        &sites,
-                    )
-                };
-                let patched = done.iter().filter(|d| **d == Hooked::Done).count();
-                println!(
-                    "renderer port 2: {patched} of {} descriptor record stores patched",
-                    sites.len()
-                );
-                boxon_hle::port_descriptors::hooked(image.base(), image_size, patched);
-                if let Some((s, l)) = boxon_loader::descriptor_sites::last_stub_range() {
-                    boxon_hle::port_descriptors::set_stub_range(s, l);
-                }
+    }
+    #[cfg(windows)]
+    if execute && boxon_hle::port_descriptors::on() {
+        let sites = profile
+            .as_ref()
+            .map(|p| descriptor_sites_for(&p.descriptor_sites))
+            .unwrap_or_default();
+        if sites.is_empty() {
+            println!(
+                "renderer port 2: no descriptor sites in profile; leaving target stores untouched"
+            );
+        } else {
+            use boxon_loader::descriptor_sites::{Hooked, apply};
+            // SAFETY: the image stays mapped and nothing of it has run yet.
+            let done = unsafe {
+                apply(
+                    image.base(),
+                    image_size,
+                    boxon_hle::port_descriptors::marks_address(),
+                    &sites,
+                )
+            };
+            let patched = done.iter().filter(|d| **d == Hooked::Done).count();
+            println!(
+                "renderer port 2: {patched} of {} descriptor record stores patched",
+                sites.len()
+            );
+            boxon_hle::port_descriptors::hooked(image.base(), image_size, patched);
+            if let Some((s, l)) = boxon_loader::descriptor_sites::last_stub_range() {
+                boxon_hle::port_descriptors::set_stub_range(s, l);
             }
         }
     }

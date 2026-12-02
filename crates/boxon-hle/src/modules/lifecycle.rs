@@ -810,6 +810,16 @@ extern "system" fn window_proc(
         toggle_title_borderless(hwnd);
         return 0;
     }
+    if !crate::is_vulkan_backend()
+        && is_top_level_hwnd(hwnd)
+        && (lparam & (1 << 30)) == 0
+        && matches!(message, wm::WM_KEYDOWN | wm::WM_SYSKEYDOWN)
+        && wparam == 0x79
+    {
+        boxon_core::live_config::note_d3d12_f10_wndproc();
+        boxon_core::live_config::overlay_d3d12_nav(1);
+        return 0;
+    }
     // Suppress the system beep when pressing Alt+Enter on a top-level title window.
     if is_top_level_hwnd(hwnd)
         && message == wm::WM_SYSCHAR
