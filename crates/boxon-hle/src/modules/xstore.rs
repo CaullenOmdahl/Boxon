@@ -38,6 +38,7 @@ pub const DURABLES_IID: Guid = Guid::new(
 
 pub static OBJECT: Object = Object::new("store", &VTABLE);
 pub const INTERFACES: &[Interface] = &[
+    (PROVIDER, PROVIDER, &OBJECT),
     (PROVIDER, IID_2026, &OBJECT),
     (PROVIDER, DURABLES_IID, &OBJECT),
 ];

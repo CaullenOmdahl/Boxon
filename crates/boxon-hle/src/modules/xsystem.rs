@@ -51,6 +51,7 @@ pub const IID_2026: Guid = Guid::new(
 );
 
 pub const INTERFACES: &[Interface] = &[
+    (PROVIDER, PROVIDER, &OBJECT),
     (PROVIDER, IID, &OBJECT),
     (PROVIDER, IID_2026, &OBJECT),
     (ANALYTICS, ANALYTICS, &ANALYTICS_OBJECT),

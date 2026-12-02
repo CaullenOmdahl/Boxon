@@ -50,6 +50,7 @@ pub static INVITES_OBJECT: Object = Object::new("invites", &INVITES_VTABLE);
 pub static EVENTS_OBJECT: Object = Object::new("events", &EVENTS_VTABLE);
 
 pub const INTERFACES: &[Interface] = &[
+    (TITLE_PROVIDER, TITLE_PROVIDER, &TITLE_OBJECT),
     (TITLE_PROVIDER, TITLE_IID, &TITLE_OBJECT),
     (FEATURES, FEATURES, &FEATURES_OBJECT),
     (INVITES, INVITES, &INVITES_OBJECT),

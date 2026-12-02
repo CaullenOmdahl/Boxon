@@ -28,7 +28,10 @@ pub const IID_2026: Guid = Guid::new(
 );
 
 pub static OBJECT: Object = Object::new("game ui", &VTABLE);
-pub const INTERFACES: &[Interface] = &[(PROVIDER, IID_2026, &OBJECT)];
+pub const INTERFACES: &[Interface] = &[
+    (PROVIDER, PROVIDER, &OBJECT),
+    (PROVIDER, IID_2026, &OBJECT),
+];
 
 type This = *const Object;
 

@@ -28,6 +28,7 @@ pub mod lifecycle;
 pub mod media;
 #[cfg(windows)]
 pub mod net;
+pub mod party;
 pub mod speech;
 pub mod storage;
 pub mod vk_hle;
@@ -41,6 +42,7 @@ pub mod xgameui;
 pub mod xmem;
 pub mod xnetworking;
 pub mod xpackage;
+pub mod xsapi;
 pub mod xstore;
 pub mod xsystem;
 pub mod xuser;
@@ -61,6 +63,8 @@ pub(crate) fn all() -> Vec<HleModule> {
         audio::module(),
         dsp::module(),
         xg::module(),
+        xsapi::module(),
+        party::module(),
     ];
     #[cfg(windows)]
     all.push(apu::module());

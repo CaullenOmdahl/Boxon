@@ -144,6 +144,7 @@ pub const INTERFACES: &[Interface] = &[
     // the same slots with the same arguments (0x108/0x110 change events).
     (PROVIDER, PROVIDER, &OBJECT),
     (PROVIDER, GAMERTAG_IID, &GAMERTAG_OBJECT),
+    (DEVICE_PROVIDER, DEVICE_PROVIDER, &DEVICE_OBJECT),
     (DEVICE_PROVIDER, DEVICE_IID, &DEVICE_OBJECT),
 ];
 

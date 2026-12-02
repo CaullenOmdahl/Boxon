@@ -36,7 +36,11 @@ pub const IID_2026: Guid = Guid::new(
 );
 
 pub static OBJECT: Object = Object::new("persistent local storage", &VTABLE);
-pub const INTERFACES: &[Interface] = &[(PROVIDER, IID, &OBJECT), (PROVIDER, IID_2026, &OBJECT)];
+pub const INTERFACES: &[Interface] = &[
+    (PROVIDER, PROVIDER, &OBJECT),
+    (PROVIDER, IID, &OBJECT),
+    (PROVIDER, IID_2026, &OBJECT),
+];
 
 const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 

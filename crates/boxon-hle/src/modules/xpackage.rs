@@ -31,7 +31,10 @@ pub const IID_2026: Guid = Guid::new(
 );
 
 pub static OBJECT: Object = Object::new("package", &VTABLE);
-pub const INTERFACES: &[Interface] = &[(PROVIDER, IID_2026, &OBJECT)];
+pub const INTERFACES: &[Interface] = &[
+    (PROVIDER, PROVIDER, &OBJECT),
+    (PROVIDER, IID_2026, &OBJECT),
+];
 
 /// The documented "could not resolve an identifier for the package".
 pub const NO_PACKAGE: HRESULT = 0x8924_5208_u32 as i32;

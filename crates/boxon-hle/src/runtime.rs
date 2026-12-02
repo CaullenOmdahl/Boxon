@@ -157,26 +157,39 @@ pub struct Title {
     /// Game saves live beside it ([`Title::saves`]).
     pub storage: PathBuf,
     pub storage_bytes: u64,
+    pub identity: boxon_formats::manifest::Identity,
+    pub scid: String,
+    pub msa_app_id: String,
+    pub display_name: String,
+    pub splash_image: String,
+    pub logo_image: String,
+    pub executables: Vec<boxon_formats::manifest::ExecutableEntry>,
+    pub languages: Vec<String>,
+    pub target_device_family: String,
+    pub virtual_memory_mb: Option<u64>,
 }
 
 impl Title {
-    /// Id, store id and storage quota from the manifest (zero or empty
-    /// where it has none); the storage folder is left for the caller.
+    /// Parses `MicrosoftGame.config` metadata (zero or empty where absent);
+    /// the storage folder is left for the caller.
     pub fn from_manifest(text: &str) -> Title {
-        let elements = elements(text);
-        let get = |path: &str| {
-            elements
-                .iter()
-                .find(|(p, _)| p == path)
-                .map(|(_, text)| text.as_str())
-        };
-        let id = get("Game/TitleId").and_then(|v| u32::from_str_radix(v, 16).ok());
-        let storage_mb = get("Game/PersistentLocalStorage/SizeMB").and_then(|v| v.parse().ok());
+        let parsed = boxon_formats::manifest::GameManifest::parse(text);
+        let display_name = parsed.display_name().to_owned();
         Title {
-            id: id.unwrap_or(0),
-            store_id: get("Game/StoreId").unwrap_or_default().to_owned(),
+            id: parsed.title_id,
+            store_id: parsed.store_id,
             storage: PathBuf::new(),
-            storage_bytes: storage_mb.unwrap_or(0) << 20,
+            storage_bytes: parsed.storage_mb.saturating_mul(1 << 20),
+            identity: parsed.identity,
+            scid: parsed.scid,
+            msa_app_id: parsed.msa_app_id,
+            display_name,
+            splash_image: parsed.visuals.splash_screen_image,
+            logo_image: parsed.visuals.square_150x150_logo,
+            executables: parsed.executables,
+            languages: parsed.languages,
+            target_device_family: parsed.target_device_family,
+            virtual_memory_mb: parsed.virtual_memory_mb,
         }
     }
 
@@ -185,54 +198,6 @@ impl Title {
     pub fn saves(&self) -> PathBuf {
         self.storage.with_file_name("saves")
     }
-}
-
-/// Each element of an XML text as its path from the root (`Game/TitleId`)
-/// and its trimmed text up to the first child, the predefined entities
-/// decoded; comments, CDATA sections, declarations and attributes are
-/// skipped.
-fn elements(text: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let mut path: Vec<&str> = Vec::new();
-    let mut rest = text;
-    while let Some(open) = rest.find('<') {
-        rest = &rest[open..];
-        let end = if rest.starts_with("<!--") {
-            rest.find("-->").map(|e| e + 3)
-        } else if rest.starts_with("<![CDATA[") {
-            rest.find("]]>").map(|e| e + 3)
-        } else {
-            rest.find('>').map(|e| e + 1)
-        };
-        let Some(end) = end else { break };
-        let tag = &rest[1..end - 1];
-        rest = &rest[end..];
-        if tag.starts_with(['!', '?']) {
-            continue;
-        }
-        if let Some(name) = tag.strip_prefix('/') {
-            if let Some(at) = path.iter().rposition(|n| *n == name.trim()) {
-                path.truncate(at);
-            }
-            continue;
-        }
-        let closed = tag.ends_with('/');
-        let name = tag
-            .trim_end_matches('/')
-            .split_whitespace()
-            .next()
-            .unwrap_or("");
-        path.push(name);
-        let body = rest[..rest.find('<').unwrap_or(rest.len())].trim();
-        let body = [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&apos;", "'"), ("&amp;", "&")]
-            .iter()
-            .fold(body.to_owned(), |b, (entity, c)| b.replace(entity, c));
-        out.push((path.join("/"), body));
-        if closed {
-            path.pop();
-        }
-    }
-    out
 }
 
 static TITLE: Mutex<Option<Title>> = Mutex::new(None);
@@ -311,6 +276,44 @@ mod tests {
         assert_eq!((t.id, t.storage_bytes), (0x639A_A8DD, 1024 << 20));
         assert_eq!(t.store_id, "9&C");
         assert_eq!(Title::from_manifest("").storage_bytes, 0);
+    }
+
+    #[test]
+    fn manifest_extracts_scid_msa_visuals_executables_and_handles_malformed() {
+        let text = "\u{feff}<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
+            <Game configVersion=\"1\">\n\
+              <!-- <TitleId>00000000</TitleId> -->\n\
+              <![CDATA[ <TitleId>BAD00000</TitleId> ]]>\n\
+              <Identity Name=\"Boxon.Sample\" Publisher=\"CN=Boxon\" Version=\"2.0.0.0\"/>\n\
+              <TitleId>BEEF4444</TitleId>\n\
+              <StoreId>9NBLGGH4NNS1</StoreId>\n\
+              <MSAAppId>0000000040123456</MSAAppId>\n\
+              <ExtendedProperties>\n\
+                <ExtendedProperty Name=\"Scid\" Value=\"00000000-0000-0000-0000-0000BEEF4444\"/>\n\
+              </ExtendedProperties>\n\
+              <ShellVisuals DefaultDisplayName=\"Homebrew GDK Probe\" SplashScreenImage=\"Assets\\Splash.png\" Square150x150Logo=\"Assets\\Logo.png\"/>\n\
+              <ExecutableList>\n\
+                <Executable Name=\"stub_gdk_matrix.exe\" Id=\"Game\" TargetDeviceFamily=\"Scarlett\"/>\n\
+              </ExecutableList>\n\
+              <PersistentLocalStorage><SizeMB>512</SizeMB></PersistentLocalStorage>\n\
+              <Resources><Resource Language=\"en-us\"/></Resources>\n\
+            </Game>";
+        let t = Title::from_manifest(text);
+        assert_eq!(t.id, 0xBEEF_4444);
+        assert_eq!(t.store_id, "9NBLGGH4NNS1");
+        assert_eq!(t.msa_app_id, "0000000040123456");
+        assert_eq!(t.scid, "00000000-0000-0000-0000-0000BEEF4444");
+        assert_eq!(t.display_name, "Homebrew GDK Probe");
+        assert_eq!(t.splash_image, "Assets\\Splash.png");
+        assert_eq!(t.logo_image, "Assets\\Logo.png");
+        assert_eq!(t.executables.len(), 1);
+        assert_eq!(t.executables[0].name, "stub_gdk_matrix.exe");
+        assert_eq!(t.target_device_family, "Scarlett");
+        assert_eq!(t.storage_bytes, 512 << 20);
+        assert_eq!(t.languages, vec!["en-us"]);
+
+        let truncated = Title::from_manifest("<Game><TitleId>1234");
+        assert_eq!(truncated.storage_bytes, 0);
     }
 
     #[test]

@@ -97,6 +97,66 @@ unsafe impl<const N: usize> Sync for Methods<N> {}
 /// A (provider, interface id) pair a title may ask for, and our object.
 pub type Interface = (Guid, Guid, &'static Object);
 
+/// Structured diagnostic record for an unimplemented `(provider, iid)` GDK query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingApi {
+    pub provider: Guid,
+    pub iid: Guid,
+    pub area: &'static str,
+}
+
+/// Maps a known GDK runtime COM provider GUID to its subsystem area name.
+pub fn known_provider_area(provider: Guid) -> Option<&'static str> {
+    if provider == xasync::PROVIDER {
+        Some("xasync")
+    } else if provider == xuser::PROVIDER {
+        Some("xuser")
+    } else if provider == xuser::DEVICE_PROVIDER {
+        Some("xuser.device")
+    } else if provider == xsystem::PROVIDER {
+        Some("xsystem")
+    } else if provider == xsystem::ANALYTICS {
+        Some("xsystem.analytics")
+    } else if provider == xgame::TITLE_PROVIDER {
+        Some("xgame.title")
+    } else if provider == xgame::FEATURES {
+        Some("xgame.features")
+    } else if provider == xgame::INVITES {
+        Some("xgame.invites")
+    } else if provider == xgame::EVENTS {
+        Some("xgame.events")
+    } else if provider == storage::PROVIDER {
+        Some("storage")
+    } else if provider == xnetworking::PROVIDER {
+        Some("xnetworking")
+    } else if provider == xpackage::PROVIDER {
+        Some("xpackage")
+    } else if provider == display::HDR_PROVIDER {
+        Some("display.hdr")
+    } else if provider == display::SHELL {
+        Some("display.shell")
+    } else if provider == display::CAPTURE_PROVIDER {
+        Some("display.capture")
+    } else if provider == xgamesave::PROVIDER {
+        Some("xgamesave")
+    } else if provider == xstore::PROVIDER {
+        Some("xstore")
+    } else if provider == xgameui::PROVIDER {
+        Some("xgameui")
+    } else if provider == speech::PROVIDER {
+        Some("xaccessibility/speech")
+    } else {
+        None
+    }
+}
+
+static MISSING_APIS: RwLock<Vec<MissingApi>> = RwLock::new(Vec::new());
+
+/// Returns every distinct unimplemented `(provider, iid)` pair observed via `QueryApiImpl`.
+pub fn missing_api_reports() -> Vec<MissingApi> {
+    MISSING_APIS.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 const AREAS: &[&[Interface]] = &[
     xasync::INTERFACES,
     xuser::INTERFACES,
@@ -251,13 +311,15 @@ pub extern "system" fn QueryApiImpl(
     let found = FLAT_INTERFACES.iter().find(|&&(p, i, _)| {
         p.data1 == provider.data1 && i.data1 == iid.data1 && p == provider && i == iid
     });
-    if let Some(&(_, _, object)) = found
-        && !out.is_null()
-    {
+    if let Some(&(_, _, object)) = found {
+        if out.is_null() {
+            return NOT_SUPPORTED;
+        }
         // SAFETY: checked non-null; the title passes room for a pointer.
         unsafe { out.write((object as *mut Object).cast()) };
         return S_OK;
     }
+    let area = known_provider_area(provider).unwrap_or("unknown");
     let seen = QUERIED
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -266,7 +328,15 @@ pub extern "system" fn QueryApiImpl(
         let mut queried = QUERIED.write().unwrap_or_else(|e| e.into_inner());
         if !queried.contains(&(provider, iid)) {
             queried.push((provider, iid));
-            tracing::warn!(%provider, %iid, "runtime API area not implemented");
+            MISSING_APIS
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(MissingApi {
+                    provider,
+                    iid,
+                    area,
+                });
+            tracing::warn!(%provider, %iid, area, "runtime API area not implemented (missing GDK IID)");
         }
     }
     NOT_SUPPORTED
@@ -352,5 +422,26 @@ mod tests {
             assert!(!kernel32.is_null(), "host DLLs still load from the host");
             assert!(!GetProcAddress(kernel32, c"GetTickCount".as_ptr().cast()).is_null());
         }
+    }
+
+    #[test]
+    fn expanded_gdk_iid_matrix_and_missing_api_reports() {
+        for area in AREAS {
+            for &(provider, iid, _) in *area {
+                let mut out = std::ptr::null_mut();
+                assert_eq!(QueryApiImpl(&provider, &iid, &mut out), S_OK, "{provider} {iid}");
+                assert!(!out.is_null());
+                assert_eq!(QueryApiImpl(&provider, &iid, std::ptr::null_mut()), NOT_SUPPORTED);
+            }
+        }
+        let fake_iid = Guid::new(0xdead_beef, 0, 0, [0, 0, 0, 0, 0, 0, 0, 0x02]);
+        let untouched = 0x5678 as *mut c_void;
+        let mut out = untouched;
+        assert_eq!(QueryApiImpl(&xstore::PROVIDER, &fake_iid, &mut out), NOT_SUPPORTED);
+        assert_eq!(out, untouched);
+        let reports = missing_api_reports();
+        assert!(reports.iter().any(|r| {
+            r.provider == xstore::PROVIDER && r.iid == fake_iid && r.area == "xstore"
+        }));
     }
 }

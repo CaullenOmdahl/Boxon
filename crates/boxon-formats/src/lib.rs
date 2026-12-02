@@ -7,6 +7,7 @@
 
 pub mod bcpack;
 mod detile;
+pub mod manifest;
 pub mod texture;
 pub mod xma;
 pub mod xor;
