@@ -1,0 +1,186 @@
+# Toggle registry (AGENTS.md rule 2): every environment variable the code under greenfield/ and
+# crates/boxon-gpu-vk reads, one per line: NAME KIND [runtime] [note]. Checked by
+# greenfield/vkback/tests/policy.rs (`cargo test` in greenfield/vkback): a variable read but not
+# listed fails, and so does an entry no code reads.
+#
+# The owner, reason and removal condition stay in the comment at the toggle's definition (one
+# place, rule 3); this file is the inventory that makes a new or forgotten toggle visible.
+#
+# Runtime column: `runtime` as the third word marks a switch that can change mid-run through
+# `<VKB_LIVE_SHOT>.toggle` (NAME=VALUE lines; vkback switches.rs, umem switches.rs says how to add
+# one; <scratch>/coord/toggle-ab.sh alternates arms in one session). Lines without it are read
+# once (at start, or when their pipelines/images are made). policy.rs checks it against the code.
+#
+# Kinds:
+#   mode      selects the architecture (kept until the D3D12 path is gone)
+#   ab        A/B switch with an open question: removed when the question is answered
+#   debug     diagnostic or probe, off by default: removed when its removal condition is met
+#   tune      a number (size, limit, thread count) with a measured default
+#   path      where files are read or written
+#   test      a test hook or test tool (code under tests/ and #[cfg(test)] is not scanned)
+#   external  set by someone else (the system, Mesa, RenderDoc, cargo)
+#   gpu       boxon-gpu-vk toggle not reviewed yet for the vkback path (most serve the D3D12 path)
+#   option    a kept user option (not removed when an A/B ends): a setting the user chooses, off by default
+
+# --- greenfield: vkback, vkback-unix, umem
+VKB_STRICT             option 1 = every rule-32 error (umem loud.rs, boxon-hle loud.rs) aborts with its line and a stack; gates run once per branch with it (AGENTS.md rule 32d)
+VKB_FILL_PARTIAL       ab     0 = a texture fill is refused whole while any page of its memory is not mapped, instead of zeros there (fill.rs, vram-3)
+VKB_COVER              debug  coverage dump of one pipeline
+VKB_CLAMP_VERIFY       debug  1 = check indirect dispatches at risk of args read early by the epoch prologue clamp (sync.rs verify_clamp, gpu-hints #5)
+VKB_DIFFBUF            debug  buffer diff
+VKB_DRY                debug  vk-replay: no GPU work
+VKB_VALDUMP            debug  <pixel hash prefix>[:<w>x<h>]: every 32-bit value of that pixel shader at the probe point's 32x32 texels -> <shot>.valdump.bin (valdump.rs, jar)
+VKB_DXIL_PROBE         path   dxil-probe tool
+VKB_FILL               test   constant ramp into one R32_FLOAT texture
+VKB_ARENA_BLOCK_MB     debug  arena block size (device-loss stress: many fresh allocations, devlost-3)
+VKB_GPUCMP             debug  compare a view's bytes as the GPU reads them
+VKB_XOR_DETILE         ab     SW_64KB_R_X textures get addresses (frame tiling.rs); =0 every XOR mode unaddressable
+VKB_HEAP_SLOTS         tune
+VKB_KEEP_DESTROYED     debug  keep destroyed objects (texture code)
+VKB_LAT                debug  latency trace (lat.rs)
+VKB_FREC_ARM           debug  gpuprof on every frame of a window, slow frames kept (frec.rs)
+VKB_LINEAR_INPLACE     ab     linear textures in place (texture code)
+VKB_LIVE_CACHE         path   folder of the translations databases, one SQLite file per translator key (default <store>/db, without a store <VKB_LIVE_DIR>/shader-db; shaderdb.rs)
+VKB_LIVE_DIR           path
+VKB_LIVE_LOG           path
+VKB_LIVE_SHOT          debug  screenshots
+VKB_MARKS              ab     per-op GPU timestamps (cost 5-20 ms; off for GPU busy figures)
+VKB_MERGE_PASS         ab     merged render passes (replay: within noise)
+VKB_MSDEBUG            debug  mesh shader debug
+VKB_NARROW             ab     narrow barrier scopes (replay: within noise)
+VKB_NOP_TIMING         debug  vk-replay
+VKB_NO_PIPELINE_CACHE  debug
+VKB_NO_RTBUILD         ab     vk-replay only: drop the ray-tracing structure builder (recordings use the recording arena, where the builder does not work yet; remove when replays run the builder)
+VKB_PEEK               debug
+VKB_POOL_TRIM_MS       debug runtime  command pool trim interval in ms; 0 = every retire (stress repro of the m2 device loss, residency.rs)
+VKB_DBUF0_SENTINEL     debug  1 = keep the old resource descriptor buffer after the move to BAR, storage bindings -> a canary checked once a second (m2 device-loss test, desccheck.rs)
+VKB_LIST_THREADS       tune runtime   threads that translate closed command lists into tapes at Execute; 1 = serial on the renderer (live/execpar.rs)
+VKB_REC_THREADS        tune runtime   threads that record taped lists into Vulkan; 1 = every command on the renderer (tape.rs)
+VKB_PIPE_THREADS       tune   pipeline workers during play (default 3; all cores but two while waiting or warming, pipejob.rs)
+VKB_PREAPPLY           debug  vk-replay
+VKB_PRESENT_CALL       ab     present target from Present, not from the barrier hint
+VKB_PRESENT_MODE       option swapchain present mode override (fifo, mailbox, immediate; default prefers immediate/mailbox, fifo uses 3 images for vsync/streaming, present.rs)
+VKB_PROBE              debug  vk-replay
+VKB_PTRACE_ANY         debug  prctl(PR_SET_PTRACER_ANY) for eu-stack
+VKB_REFRESH_MB         tune
+VKB_REFRESH_MS         tune
+VKB_ROOT_VRAM          ab     t254/scratch in BAR VRAM (replay: no difference, one run)
+VKB_RTCHECK            path   structure check: builder stages, header changes, bad instances per frame, to this file (rtcheck.rs, struct-writer)
+VKB_RTCHECK_OPS        debug  <frames>[:<times>]: per-op frames once a structure header is none for two frames (rtcheck.rs)
+VKB_SHADER_OVERLAY     ab     "Compiling shaders N/M" line while draws wait for pipelines (default on; 0: no line, draws wait either way)
+VKB_SHADER_STORE       path   shader store folder (default ~/.local/share/boxon/shader-store; 0: no recording, no warm-up; shaderstore.rs)
+VKB_SKIP_FILE          debug  pipelines to skip
+VKB_STATS              debug  pipeline statistics query
+VKB_SYNC               ab     global / title-all instead of precise sync (sync-bug bisect)
+VKB_SYNC_OPS           debug  submit and wait per op: the only way to pin a hang
+VKB_TEST_SHADER        debug  vk-replay
+VKB_TEXTURE_ROOM       ab     texture budget (texture code)
+VKB_GTT_BUDGET_GB      ab     caps the GTT budget the texture line reads (streaming A/B)
+UMEM_BIND_COALESCE     ab runtime     0 = flush instead of replacing a pending bind of the same range (umem binds.rs)
+UMEM_BIND_MERGE        ab runtime     0 = one SparseMemoryBind per queued piece instead of merging adjacent ones (umem binds.rs)
+UMEM_LAZY_UNBIND       option KEPT USER OPTION (default off, opt-in for play when performance is needed; UMEM_STRICT=1 forces it off; never in debug, crash-hunt or gate runs): unview leaves the GPU binding in place for up to UMEM_LAZY_UNBIND_MS, a bind of the range in that time replaces it, else it is unbound then, and always before its chunk range is freed. Deviation: GPU reads of an unviewed range see the old page instead of faulting, stray GPU writes corrupt that page instead of faulting (hides faults like m2) (umem binds.rs, title-waits row 6s4)
+UMEM_LAZY_UNBIND_MS    tune   how long an unviewed range may stay bound on the GPU under UMEM_LAZY_UNBIND before the sender unbinds it (default 1000 ms; umem binds.rs, title-waits row 6s4)
+UMEM_STRICT            debug  1 = umem takes no shortcut that hides GPU faults: forces UMEM_LAZY_UNBIND off (umem binds.rs, title-waits row 6s4)
+VKB_FAULT_SITES        debug  time and fault counts of the renderer's reads of its own memory (selfread.rs)
+VKB_CLEAR_CONVERT      ab     0 = clear integer targets with float bits instead of vkd3d per-format values (sentinel A/B)
+VKB_TEXTURE_SWEEP      ab     texture sweep (texture code)
+VKB_TEX_LAZY           ab     vk-replay
+VKB_TEX_POLL           ab     texture polling (texture code)
+VKB_TITLE_KIND         ab     title memory kind in the replay (+11% in GTT, one run)
+VKB_TRACE              debug
+VKB_TRANSLATE_DIR      path
+VKB_TRANSLATE_THREADS  tune
+VKB_WATCH              debug  ranges (may be empty); with it <shot>.watch arms ranges and per-op frames during a run (watch.rs)
+VKB_WATCHMEM           debug
+VKB_WATCH_BIND         debug
+VKB_WATCH_PIPELINE     debug
+VKB_WATCH_ROOT_AT      debug  only ops with a root view at these addresses are saved, before and after (dump.rs watch_roots, struct-writer)
+VKB_WATCH_ROOT_KB      debug  KiB saved at each root view / constant address of a watched op (dump.rs watch_roots, gi-chain)
+VKB_WATCH_SAVE         debug  save a watched op's bindless views and images (dump.rs watch_save, hair); root views and fault pages too (watch_roots, fault_report)
+VKB_WATCH_SHADER       debug
+VKB_WINDOW             tune   collect window
+UMEM_TIMELINE          debug  1 = title memory mapping timeline: each hole a reader meets (texture fills, buffer views) is classed never mapped / after an unmap / race, with delays, in the stats line (umem timeline.rs, memtimeline)
+UMEM_BINDLOG           debug  umem sparse bind log (device-loss study, bindlog.rs)
+UMEM_MEMREPORT         debug  device memory by owner in the memory line (VRAM study, memreport.rs)
+UMEM_SPARSE            test   umem-test
+UMEM_UNIX_SO           test   umem-test
+# BOXON_SHADER_LOOP_LIMIT and the translator's other BOXON_* switches are read in greenfield/vkshader
+# (not walked here); its build.rs lists them (BOXON_SHADER_SWITCHES) and each one's value keys
+# the shader cache through `translate-dir --fingerprint` (vkback shader.rs `cache_folder`).
+
+# --- external and test
+CARGO_MANIFEST_DIR               external
+OUT_DIR                          external  cargo: where build.rs puts the compiled compute shaders
+GLSLC                            path      vkback build.rs: the glslc to compile shaders/*.comp with (default glslc on PATH)
+ENABLE_VULKAN_RENDERDOC_CAPTURE  external  RenderDoc: pipeline cache off
+HOME                             external
+MESA_VK_TRACE                    external  pipeline cache off under a trace
+XDG_CACHE_HOME                   external
+XDG_CONFIG_HOME                  external
+XDG_DATA_HOME                    external
+WINEPREFIX                       external
+WINEHOMEDIR                      external
+BOXON_DATA_DIR                   gpu
+BOXON_OVERLAY_SCHEMA             path      external overlay config schema (.overlay.toml / .overlay.json; config_overlay.rs)
+BOXON_RENDER_SCALE               gpu
+BOXON_TITLE_ID                   option    title identifier for external overlay schema discovery (config_overlay.rs)
+BOXON_UPSCALER                   gpu
+VICTORY_RENDER_SCALE             gpu
+VICTORY_UPSCALER                 gpu
+
+# --- crates/boxon-gpu-vk
+BOXON_AB                               gpu
+BOXON_ASK_NORESET                      gpu
+BOXON_BVH_BOUNDS                       gpu
+BOXON_BVH_FENCES                       gpu
+BOXON_COPY_BESIDE                      gpu
+BOXON_DISPLAY_MODE                     gpu
+BOXON_F16_NEAREST                      gpu
+BOXON_FAST_CORES                       gpu
+BOXON_FIRSTLANE_OWN                    gpu
+BOXON_FIRST_HALF                       gpu
+BOXON_GUARDS_UNLOCKED_PROTECT          gpu
+BOXON_GUARD_ASK                        gpu
+BOXON_GUARD_HOLES                      gpu
+BOXON_GUARD_REST                       gpu
+BOXON_HEAP_SYNC                        gpu
+BOXON_HELPER_OWN                       gpu
+BOXON_HOLES_TOLD                       gpu
+BOXON_KNOWN_HOLES                      gpu
+BOXON_LANE_CORE                        gpu
+BOXON_LATE_WAITS                       gpu
+BOXON_LIGHT_REFRESH                    gpu
+BOXON_MESH_OUTPUT_STRICT               gpu
+BOXON_OPEN_ONE_VIEW                    gpu
+BOXON_PAGE_PARTS                       gpu
+BOXON_PAGE_WRITES                      gpu
+BOXON_PLACED_FILLER                    gpu
+BOXON_PORT_DESCRIPTORS                 gpu
+BOXON_PORT_DESCRIPTORS_CHECK           gpu
+BOXON_PORT_DESCRIPTORS_EVERY           gpu
+BOXON_SAFE_COPY                        gpu
+BOXON_SAME_RECORDS                     gpu
+BOXON_SHADER_FRESH                     gpu
+BOXON_SHADER_KEY                       gpu
+BOXON_SHADER_SAVE                      gpu
+BOXON_DESERIALIZE_CENSUS               debug  <dir>: 0x1c8/0x218 descriptions vs pipelines made the normal way later (deserialize.rs, loosepipe)
+BOXON_STORE_BESIDE                     gpu
+BOXON_STRICT_JOINS                     gpu
+BOXON_SYNC_FINE                        gpu
+BOXON_TAKE_PARTS                       gpu
+BOXON_TIMELINE                         gpu
+BOXON_TIMELINE_AT                      gpu
+BOXON_TIMELINE_FRAMES                  gpu
+BOXON_TRANSLATOR                       gpu
+BOXON_UMEM_SO                            gpu
+BOXON_UPLOAD_LOW                       gpu
+BOXON_VIEW_GUARD                       gpu
+BOXON_VIEW_INLINE                      gpu
+BOXON_VIEW_THREADS                     gpu
+BOXON_VKBACK_DEDUPE                    gpu
+BOXON_VKBACK_FENCE_LOG                 gpu
+BOXON_WAVE_DEEP_SKIPS                  gpu
+BOXON_WAVE_LOCAL                       gpu
+BOXON_WAVE_OWN_BITS                    gpu
+BOXON_WAVE_WIDE                        gpu
+BOXON_WRITE_SITES                      gpu

@@ -1,0 +1,39 @@
+[package]
+name = "boxon-vkshader"
+description = "D3D12.X shader containers (DXBC/DXIL + precompiled GFX10) to host shaders (Boxon vkback ABI)."
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+thiserror = "2.0.21"
+zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
+blake3 = "1.8.7"
+
+[features]
+host = ["dep:windows"]
+diagnostics = []
+
+[[bench]]
+name = "guard_runs"
+harness = false
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = "0.61.2"
+windows = { version = "0.62.2", optional = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }

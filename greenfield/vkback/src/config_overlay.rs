@@ -1,0 +1,958 @@
+//! In-game quality & graphics configuration overlay state, persistence, and live settings.
+//!
+//! Tier 1 (`vkback` live): PresentMode, Forced Anisotropic Filtering, Mip LOD Bias, Present
+//! Sharpening, Streaming Detile Budget (`VKB_REFRESH_MB`), and Mini-HUD (`Off`/`Compact`/`Detailed`).
+//! Tier 2 (`boxon-loader` / `boxon-gpu-vk` live + `[Restart]`): live Render Scale (`0.50..=1.00`,
+//! clamped `>= 0.67` on FSR Upscaler 7), live FPS Limit (`30`/`40`/`60`/`90`/`120`/`Uncapped`),
+//! plus `[Restart]` Output Resolution and Console Profile persisted to `~/.config/boxon/overlay.conf`.
+//! Tier 3 (`ExternalConfig`): optional, schema-driven atomic config editor for D3D12.X custom
+//! software and homebrew test workloads, loaded dynamically from `BOXON_OVERLAY_SCHEMA` or
+//! `~/.local/share/boxon/profiles/<title_id>.overlay.{toml,json}`.
+
+mod schema;
+mod target;
+mod toml_parse;
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicI8, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+pub const NAV_TOGGLE: u64 = 1;
+pub const NAV_UP: u64 = 2;
+pub const NAV_DOWN: u64 = 3;
+pub const NAV_LEFT: u64 = 4;
+pub const NAV_RIGHT: u64 = 5;
+pub const NAV_CONFIRM: u64 = 6;
+pub const NAV_BACK: u64 = 7;
+pub const NAV_PREV_TAB: u64 = 8;
+pub const NAV_NEXT_TAB: u64 = 9;
+
+pub const OUTPUT_MODES: [(u32, u32); 5] = [(1280, 720), (1664, 936), (1920, 1080), (2560, 1440), (3840, 2160)];
+pub const FPS_CHOICES: [u32; 6] = [30, 40, 60, 90, 120, 0];
+pub const ANISO_CHOICES: [u8; 4] = [0, 4, 8, 16];
+pub const REFRESH_MB_CHOICES: [u32; 4] = [32, 64, 128, 256];
+pub const RENDER_SCALE_STEPS: [u32; 12] = [50, 55, 60, 65, 67, 70, 75, 80, 85, 90, 95, 100];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PresentModeChoice {
+    Immediate = 0,
+    Mailbox = 1,
+    Fifo = 2,
+}
+
+impl PresentModeChoice {
+    pub fn as_str(self) -> &'static str {
+        match self { Self::Immediate => "immediate", Self::Mailbox => "mailbox", Self::Fifo => "fifo" }
+    }
+    pub fn label(self) -> &'static str {
+        match self { Self::Immediate => "Immediate", Self::Mailbox => "Mailbox", Self::Fifo => "Fifo" }
+    }
+    pub fn from_u8(v: u8) -> Self {
+        match v { 1 => Self::Mailbox, 2 => Self::Fifo, _ => Self::Immediate }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "immediate" => Some(Self::Immediate),
+            "mailbox" => Some(Self::Mailbox),
+            "fifo" => Some(Self::Fifo),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MiniHudMode { Off = 0, Compact = 1, Detailed = 2 }
+
+impl MiniHudMode {
+    pub fn from_u8(v: u8) -> Self {
+        match v { 1 => Self::Compact, 2 => Self::Detailed, _ => Self::Off }
+    }
+    pub fn label(self) -> &'static str {
+        match self { Self::Off => "Off", Self::Compact => "Compact", Self::Detailed => "Detailed" }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self { Self::Off => "off", Self::Compact => "compact", Self::Detailed => "detailed" }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" | "0" => Some(Self::Off),
+            "compact" | "1" => Some(Self::Compact),
+            "detailed" | "2" => Some(Self::Detailed),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tab { Renderer = 0, Display = 1, ExternalConfig = 2 }
+
+impl Tab {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Renderer => "[1] Renderer",
+            Self::Display => "[2] Display & Pacing",
+            Self::ExternalConfig => "[3] External Config",
+        }
+    }
+    pub fn from_usize(i: usize) -> Self {
+        match i % 3 { 1 => Self::Display, 2 => Self::ExternalConfig, _ => Self::Renderer }
+    }
+}
+
+static OPEN: AtomicBool = AtomicBool::new(false);
+static MINI_HUD: AtomicU8 = AtomicU8::new(0);
+static PRESENT_MODE: AtomicU8 = AtomicU8::new(0);
+static SWAPCHAIN_DIRTY: AtomicBool = AtomicBool::new(false);
+static ANISO: AtomicU8 = AtomicU8::new(0);
+static MIP_BIAS_STEPS: AtomicI8 = AtomicI8::new(0);
+static SAMPLER_EPOCH: AtomicU64 = AtomicU64::new(1);
+static SHARPEN_TENTHS: AtomicU8 = AtomicU8::new(0);
+static REFRESH_MB: AtomicU32 = AtomicU32::new(64);
+static RENDER_SCALE_BITS: AtomicU32 = AtomicU32::new((2.0_f32 / 3.0).to_bits());
+static RENDER_SCALE_OVERRIDDEN: AtomicBool = AtomicBool::new(false);
+static FPS_LIMIT: AtomicU32 = AtomicU32::new(u32::MAX);
+static UPSCALER: AtomicU32 = AtomicU32::new(6);
+static UI_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Debug)]
+pub struct MenuRow {
+    pub label: String,
+    pub value: String,
+    pub restart_required: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct MenuSnapshot {
+    pub open: bool,
+    pub tab: Tab,
+    pub selected: usize,
+    pub scroll: usize,
+    pub rows: Vec<MenuRow>,
+    pub status: Option<String>,
+    pub epoch: u64,
+}
+
+struct OverlayState {
+    initialized: bool,
+    tab: Tab,
+    selected: usize,
+    scroll: usize,
+    output_idx: usize,
+    console_profile: u8,
+    ext_schema: Option<schema::ExternalConfigSchema>,
+    ext_schema_path_override: Option<PathBuf>,
+    ext_target_path_override: Option<PathBuf>,
+    ext_values: Vec<String>,
+    ext_preset_idx: usize,
+    ext_loaded: bool,
+    ext_target_exists: bool,
+    ext_target_path: Option<PathBuf>,
+    storage_hint: Option<String>,
+    status: Option<String>,
+    conf_path_override: Option<PathBuf>,
+}
+
+impl Default for OverlayState {
+    fn default() -> Self {
+        Self {
+            initialized: false,
+            tab: Tab::Renderer,
+            selected: 0,
+            scroll: 0,
+            output_idx: 4, // 3840x2160
+            console_profile: 0, // series-x
+            ext_schema: None,
+            ext_schema_path_override: None,
+            ext_target_path_override: None,
+            ext_values: Vec::new(),
+            ext_preset_idx: 0,
+            ext_loaded: false,
+            ext_target_exists: false,
+            ext_target_path: None,
+            storage_hint: None,
+            status: None,
+            conf_path_override: None,
+        }
+    }
+}
+
+static STATE: OnceLock<Mutex<OverlayState>> = OnceLock::new();
+
+fn state() -> &'static Mutex<OverlayState> {
+    STATE.get_or_init(|| Mutex::new(OverlayState::default()))
+}
+
+fn ensure_init(s: &mut OverlayState) {
+    if s.initialized {
+        return;
+    }
+    s.initialized = true;
+    let conf_path = s.conf_path_override.clone().or_else(default_conf_path);
+    if let Some(p) = conf_path
+        && let Ok(text) = std::fs::read_to_string(&p)
+    {
+        apply_conf_text(s, &text);
+    }
+    if let Ok(v) = std::env::var("VKB_PRESENT_MODE")
+        && let Some(m) = PresentModeChoice::parse(&v)
+    {
+        PRESENT_MODE.store(m as u8, Ordering::Relaxed);
+    }
+    if let Ok(v) = std::env::var("VKB_REFRESH_MB")
+        && let Ok(mb) = v.trim().parse::<u32>()
+    {
+        REFRESH_MB.store(mb.clamp(16, 1024), Ordering::Relaxed);
+    }
+    if let Ok(v) = std::env::var("BOXON_UPSCALER").or_else(|_| std::env::var("VICTORY_UPSCALER"))
+        && let Ok(k) = v.trim().parse::<u32>()
+        && matches!(k, 6 | 7)
+    {
+        UPSCALER.store(k, Ordering::Relaxed);
+    }
+    if let Ok(v) = std::env::var("BOXON_RENDER_SCALE").or_else(|_| std::env::var("VICTORY_RENDER_SCALE"))
+        && let Ok(sc) = v.trim().parse::<f32>()
+        && (0.5..=1.0).contains(&sc)
+    {
+        RENDER_SCALE_BITS.store(sc.to_bits(), Ordering::Relaxed);
+        RENDER_SCALE_OVERRIDDEN.store(true, Ordering::Relaxed);
+    }
+}
+
+fn apply_conf_text(s: &mut OverlayState, text: &str) {
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let (k, v) = (k.trim(), v.trim());
+        match k {
+            "present_mode" => if let Some(m) = PresentModeChoice::parse(v) { PRESENT_MODE.store(m as u8, Ordering::Relaxed); },
+            "aniso" => match v.to_ascii_lowercase().as_str() {
+                "off" | "0" => ANISO.store(0, Ordering::Relaxed),
+                "4" | "4x" => ANISO.store(4, Ordering::Relaxed),
+                "8" | "8x" => ANISO.store(8, Ordering::Relaxed),
+                "16" | "16x" => ANISO.store(16, Ordering::Relaxed),
+                _ => {}
+            },
+            "mip_lod_bias" => if let Ok(b) = v.parse::<f32>() && b.is_finite() {
+                MIP_BIAS_STEPS.store((b * 4.0).round().clamp(-8.0, 4.0) as i8, Ordering::Relaxed);
+            },
+            "sharpen" => if v.eq_ignore_ascii_case("off") {
+                SHARPEN_TENTHS.store(0, Ordering::Relaxed);
+            } else if let Ok(sh) = v.parse::<f32>() && sh.is_finite() {
+                SHARPEN_TENTHS.store(if sh <= 0.05 { 0 } else { ((sh * 10.0).round() as u8).clamp(2, 10) }, Ordering::Relaxed);
+            },
+            "refresh_mb" => if let Ok(mb) = v.parse::<u32>() && REFRESH_MB_CHOICES.contains(&mb) { REFRESH_MB.store(mb, Ordering::Relaxed); },
+            "mini_hud" => if let Some(m) = MiniHudMode::parse(v) { MINI_HUD.store(m as u8, Ordering::Relaxed); },
+            "render_scale" => if let Ok(sc) = v.parse::<f32>() && (0.5..=1.0).contains(&sc) {
+                RENDER_SCALE_BITS.store(sc.to_bits(), Ordering::Relaxed);
+                RENDER_SCALE_OVERRIDDEN.store(true, Ordering::Relaxed);
+            },
+            "fps_limit" => if v.eq_ignore_ascii_case("uncapped") || v == "0" {
+                FPS_LIMIT.store(0, Ordering::Relaxed);
+            } else if let Ok(fps) = v.parse::<u32>() && (1..=1000).contains(&fps) {
+                FPS_LIMIT.store(fps, Ordering::Relaxed);
+            },
+            "output_resolution" => if let Some((w, h)) = v.split_once(['x', 'X'])
+                && let (Ok(w), Ok(h)) = (w.trim().parse::<u32>(), h.trim().parse::<u32>())
+                && let Some(idx) = OUTPUT_MODES.iter().position(|&m| m == (w, h))
+            {
+                s.output_idx = idx;
+            },
+            "console_profile" => match v.to_ascii_lowercase().as_str() {
+                "series-x" => s.console_profile = 0,
+                "series-s" => s.console_profile = 1,
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+}
+
+fn format_conf(s: &OverlayState) -> String {
+    let aniso = match ANISO.load(Ordering::Relaxed) { 4 => "4x", 8 => "8x", 16 => "16x", _ => "off" };
+    let bias = mip_lod_bias();
+    let sharpen = match SHARPEN_TENTHS.load(Ordering::Relaxed) {
+        0 => "off".to_owned(),
+        t => format!("{:.1}", f32::from(t) * 0.1),
+    };
+    let (ow, oh) = OUTPUT_MODES[s.output_idx];
+    let console = if s.console_profile == 1 { "series-s" } else { "series-x" };
+    let scale = f32::from_bits(RENDER_SCALE_BITS.load(Ordering::Relaxed));
+    let mut out = format!(
+        "# Boxon in-game overlay configuration\n\
+         present_mode = {}\n\
+         aniso = {aniso}\n\
+         mip_lod_bias = {bias:.2}\n\
+         sharpen = {sharpen}\n\
+         refresh_mb = {}\n\
+         mini_hud = {}\n\
+         render_scale = {scale:.2}\n\
+         output_resolution = {ow}x{oh}\n\
+         console_profile = {console}\n",
+        present_mode().as_str(),
+        refresh_mb(),
+        mini_hud_mode().as_str(),
+    );
+    let fps = FPS_LIMIT.load(Ordering::Relaxed);
+    if fps != u32::MAX {
+        let fps_str = if fps == 0 { "uncapped".to_owned() } else { fps.to_string() };
+        out.push_str(&format!("fps_limit = {fps_str}\n"));
+    }
+    out
+}
+
+fn default_conf_path() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| PathBuf::from(h).join(".config")))?;
+    Some(base.join("boxon").join("overlay.conf"))
+}
+
+fn save_conf(s: &OverlayState) {
+    if cfg!(test) && s.conf_path_override.is_none() {
+        return;
+    }
+    let Some(path) = s.conf_path_override.clone().or_else(default_conf_path) else {
+        return;
+    };
+    let _ = target::write_atomic(&path, &format_conf(s));
+}
+
+fn clamp_external_selection(s: &mut OverlayState) {
+    if s.tab == Tab::ExternalConfig {
+        let count = row_count(s);
+        if s.selected >= count {
+            s.selected = count.saturating_sub(1);
+        }
+        s.scroll = s.scroll.min(count.saturating_sub(VISIBLE_ROWS));
+        keep_visible(s, count);
+    }
+}
+
+fn ensure_external_loaded(s: &mut OverlayState) {
+    if s.ext_loaded {
+        return;
+    }
+    s.ext_loaded = true;
+    let loaded = schema::discover_and_load_schema(s.storage_hint.as_deref(), s.ext_schema_path_override.as_deref());
+    let Some((_schema_path, schema)) = loaded else {
+        s.ext_schema = None;
+        s.ext_values.clear();
+        s.ext_preset_idx = 0;
+        s.ext_target_exists = false;
+        s.ext_target_path = None;
+        s.status = Some("No external config schema loaded".to_owned());
+        clamp_external_selection(s);
+        return;
+    };
+    let target_path = s
+        .ext_target_path_override
+        .clone()
+        .or_else(|| schema::resolve_target_path(&schema, s.storage_hint.as_deref()));
+    if let Some(path) = target_path.as_ref()
+        && let Ok(text) = std::fs::read_to_string(path)
+    {
+        s.ext_values = schema.load_values(&text);
+        s.ext_target_exists = true;
+        s.status = Some(format!("Loaded {}", path.file_name().unwrap_or_default().to_string_lossy()));
+    } else {
+        s.ext_values = schema.default_values();
+        s.ext_target_exists = false;
+        let name = target_path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| schema.target_rel_path.display().to_string());
+        s.status = Some(format!("{name}: absent (schema defaults)"));
+    }
+    s.ext_preset_idx = 0;
+    s.ext_target_path = target_path;
+    s.ext_schema = Some(schema);
+    clamp_external_selection(s);
+}
+
+fn save_external(s: &mut OverlayState) {
+    let Some(schema) = s.ext_schema.as_ref() else {
+        s.status = Some("No external config schema loaded".to_owned());
+        return;
+    };
+    if cfg!(test) && s.ext_target_path.is_none() && s.ext_target_path_override.is_none() {
+        return;
+    }
+    let Some(path) = s
+        .ext_target_path
+        .clone()
+        .or_else(|| s.ext_target_path_override.clone())
+        .or_else(|| schema::resolve_target_path(schema, s.storage_hint.as_deref()))
+    else {
+        s.status = Some("External target config path unknown".to_owned());
+        return;
+    };
+    s.ext_target_path = Some(path.clone());
+    let existing = std::fs::read_to_string(&path).ok();
+    let rendered = schema.apply_to_target(existing.as_deref(), &s.ext_values);
+    match target::write_atomic(&path, &rendered) {
+        Ok(()) => {
+            s.ext_target_exists = true;
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            s.status = Some(format!("Saved {name} [Restart]"));
+        }
+        Err(e) => s.status = Some(format!("Save failed: {e}")),
+    }
+}
+
+pub fn init_once() {
+    let mut g = state().lock().unwrap_or_else(|p| p.into_inner());
+    ensure_init(&mut g);
+}
+
+#[inline]
+pub fn is_open() -> bool {
+    OPEN.load(Ordering::Relaxed)
+}
+
+pub fn set_open(open: bool) {
+    let mut g = state().lock().unwrap_or_else(|p| p.into_inner());
+    ensure_init(&mut g);
+    if open && g.tab == Tab::ExternalConfig {
+        ensure_external_loaded(&mut g);
+    }
+    OPEN.store(open, Ordering::Relaxed);
+    UI_EPOCH.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn toggle() -> bool {
+    let next = !OPEN.load(Ordering::Relaxed);
+    set_open(next);
+    next
+}
+
+#[inline]
+pub fn mini_hud_mode() -> MiniHudMode {
+    MiniHudMode::from_u8(MINI_HUD.load(Ordering::Relaxed))
+}
+
+pub fn present_mode() -> PresentModeChoice {
+    PresentModeChoice::from_u8(PRESENT_MODE.load(Ordering::Relaxed))
+}
+
+pub fn take_swapchain_dirty() -> bool {
+    SWAPCHAIN_DIRTY.swap(false, Ordering::AcqRel)
+}
+
+#[inline]
+pub fn aniso_override() -> u8 {
+    ANISO.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn mip_lod_bias() -> f32 {
+    f32::from(MIP_BIAS_STEPS.load(Ordering::Relaxed)) * 0.25
+}
+
+#[inline]
+pub fn sampler_epoch() -> u64 {
+    SAMPLER_EPOCH.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn sharpen() -> f32 {
+    let t = SHARPEN_TENTHS.load(Ordering::Relaxed);
+    if t == 0 { 0.0 } else { f32::from(t) * 0.1 }
+}
+
+#[inline]
+pub fn refresh_mb() -> u32 {
+    REFRESH_MB.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn refresh_budget_bytes() -> u64 {
+    u64::from(refresh_mb()) << 20
+}
+
+#[inline]
+pub fn ui_epoch() -> u64 {
+    UI_EPOCH.load(Ordering::Relaxed)
+}
+
+pub fn live_pe_outputs() -> (u64, u64, u64) {
+    let scale_bits = if RENDER_SCALE_OVERRIDDEN.load(Ordering::Relaxed) {
+        u64::from(RENDER_SCALE_BITS.load(Ordering::Relaxed))
+    } else {
+        0
+    };
+    let fps = u64::from(FPS_LIMIT.load(Ordering::Relaxed));
+    let upscaler = u64::from(UPSCALER.load(Ordering::Relaxed));
+    (scale_bits, fps, upscaler)
+}
+
+pub fn set_storage_hint(hint: &str) {
+    let mut g = state().lock().unwrap_or_else(|p| p.into_inner());
+    ensure_init(&mut g);
+    g.storage_hint = Some(hint.to_owned());
+    g.ext_loaded = false;
+    g.ext_target_path = None;
+    if is_open() && g.tab == Tab::ExternalConfig {
+        ensure_external_loaded(&mut g);
+        UI_EPOCH.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+pub fn nav(action: u64) {
+    let mut g = state().lock().unwrap_or_else(|p| p.into_inner());
+    ensure_init(&mut g);
+    if action == NAV_TOGGLE {
+        let next = !OPEN.load(Ordering::Relaxed);
+        OPEN.store(next, Ordering::Relaxed);
+        if next && g.tab == Tab::ExternalConfig {
+            ensure_external_loaded(&mut g);
+        }
+        UI_EPOCH.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    if !OPEN.load(Ordering::Relaxed) {
+        return;
+    }
+    match action {
+        NAV_BACK => {
+            OPEN.store(false, Ordering::Relaxed);
+        }
+        NAV_PREV_TAB => {
+            g.tab = Tab::from_usize((g.tab as usize + 2) % 3);
+            g.selected = 0;
+            g.scroll = 0;
+            if g.tab == Tab::ExternalConfig {
+                ensure_external_loaded(&mut g);
+            }
+        }
+        NAV_NEXT_TAB => {
+            g.tab = Tab::from_usize((g.tab as usize + 1) % 3);
+            g.selected = 0;
+            g.scroll = 0;
+            if g.tab == Tab::ExternalConfig {
+                ensure_external_loaded(&mut g);
+            }
+        }
+        NAV_UP => {
+            let count = row_count(&g);
+            g.selected = if g.selected == 0 { count - 1 } else { g.selected - 1 };
+            keep_visible(&mut g, count);
+        }
+        NAV_DOWN => {
+            let count = row_count(&g);
+            g.selected = (g.selected + 1) % count;
+            keep_visible(&mut g, count);
+        }
+        NAV_LEFT => adjust_row(&mut g, -1, false),
+        NAV_RIGHT => adjust_row(&mut g, 1, false),
+        NAV_CONFIRM => adjust_row(&mut g, 1, true),
+        _ => {}
+    }
+    UI_EPOCH.fetch_add(1, Ordering::Relaxed);
+}
+
+pub const VISIBLE_ROWS: usize = 12;
+
+fn keep_visible(g: &mut OverlayState, _count: usize) {
+    if g.selected < g.scroll {
+        g.scroll = g.selected;
+    } else if g.selected >= g.scroll + VISIBLE_ROWS {
+        g.scroll = g.selected + 1 - VISIBLE_ROWS;
+    }
+}
+
+fn row_count(g: &OverlayState) -> usize {
+    match g.tab {
+        Tab::Renderer => 6,
+        Tab::Display => 4,
+        Tab::ExternalConfig => match &g.ext_schema {
+            None => 1,
+            Some(schema) => usize::from(!schema.presets.is_empty()) + schema.fields.len() + 1,
+        },
+    }
+}
+
+fn cycle_index(len: usize, cur: usize, dir: i32) -> usize {
+    if dir < 0 {
+        (cur + len - 1) % len
+    } else {
+        (cur + 1) % len
+    }
+}
+
+fn adjust_row(g: &mut OverlayState, dir: i32, confirm: bool) {
+    match g.tab {
+        Tab::Renderer => {
+            match g.selected {
+                0 => {
+                    let cur = PRESENT_MODE.load(Ordering::Relaxed) as usize;
+                    let next = cycle_index(3, cur, dir) as u8;
+                    PRESENT_MODE.store(next, Ordering::Relaxed);
+                    SWAPCHAIN_DIRTY.store(true, Ordering::Release);
+                }
+                1 => {
+                    let cur = ANISO.load(Ordering::Relaxed);
+                    let idx = ANISO_CHOICES.iter().position(|&a| a == cur).unwrap_or(0);
+                    let next = ANISO_CHOICES[cycle_index(ANISO_CHOICES.len(), idx, dir)];
+                    ANISO.store(next, Ordering::Relaxed);
+                    SAMPLER_EPOCH.fetch_add(1, Ordering::Relaxed);
+                }
+                2 => {
+                    let cur = MIP_BIAS_STEPS.load(Ordering::Relaxed);
+                    let next = if confirm && cur == 4 { -8 } else { (cur + dir as i8).clamp(-8, 4) };
+                    MIP_BIAS_STEPS.store(next, Ordering::Relaxed);
+                    SAMPLER_EPOCH.fetch_add(1, Ordering::Relaxed);
+                }
+                3 => {
+                    let cur = SHARPEN_TENTHS.load(Ordering::Relaxed);
+                    let next = if dir < 0 {
+                        if cur <= 2 { 0 } else { cur - 1 }
+                    } else if cur == 0 {
+                        2
+                    } else if cur >= 10 {
+                        if confirm { 0 } else { 10 }
+                    } else {
+                        cur + 1
+                    };
+                    SHARPEN_TENTHS.store(next, Ordering::Relaxed);
+                }
+                4 => {
+                    let cur = REFRESH_MB.load(Ordering::Relaxed);
+                    let idx = REFRESH_MB_CHOICES.iter().position(|&m| m == cur).unwrap_or(1);
+                    let next = REFRESH_MB_CHOICES[cycle_index(REFRESH_MB_CHOICES.len(), idx, dir)];
+                    REFRESH_MB.store(next, Ordering::Relaxed);
+                }
+                5 => {
+                    let cur = MINI_HUD.load(Ordering::Relaxed) as usize;
+                    MINI_HUD.store(cycle_index(3, cur, dir) as u8, Ordering::Relaxed);
+                }
+                _ => {}
+            }
+            save_conf(g);
+        }
+        Tab::Display => {
+            match g.selected {
+                0 => {
+                    let cur_pct = (f32::from_bits(RENDER_SCALE_BITS.load(Ordering::Relaxed)) * 100.0).round() as u32;
+                    let min_pct = if UPSCALER.load(Ordering::Relaxed) == 7 { 67 } else { 50 };
+                    let valid: Vec<u32> = RENDER_SCALE_STEPS.iter().copied().filter(|&p| p >= min_pct).collect();
+                    let idx = valid.iter().position(|&p| p >= cur_pct).unwrap_or(0);
+                    let next_idx = if dir < 0 {
+                        if idx == 0 { if confirm { valid.len() - 1 } else { 0 } } else { idx - 1 }
+                    } else if idx + 1 >= valid.len() {
+                        if confirm { 0 } else { valid.len() - 1 }
+                    } else {
+                        idx + 1
+                    };
+                    let pct = valid[next_idx];
+                    let val = if pct == 67 { 2.0_f32 / 3.0 } else { pct as f32 / 100.0 };
+                    RENDER_SCALE_BITS.store(val.to_bits(), Ordering::Relaxed);
+                    RENDER_SCALE_OVERRIDDEN.store(true, Ordering::Relaxed);
+                }
+                1 => {
+                    let cur = FPS_LIMIT.load(Ordering::Relaxed);
+                    let idx = FPS_CHOICES.iter().position(|&f| f == cur).unwrap_or(0);
+                    let next = FPS_CHOICES[cycle_index(FPS_CHOICES.len(), idx, dir)];
+                    FPS_LIMIT.store(next, Ordering::Relaxed);
+                }
+                2 => {
+                    g.output_idx = cycle_index(OUTPUT_MODES.len(), g.output_idx, dir);
+                }
+                3 => {
+                    g.console_profile = cycle_index(2, g.console_profile as usize, dir) as u8;
+                }
+                _ => {}
+            }
+            save_conf(g);
+        }
+        Tab::ExternalConfig => {
+            ensure_external_loaded(g);
+            let Some(schema) = g.ext_schema.clone() else {
+                g.status = Some("No external config schema loaded".to_owned());
+                return;
+            };
+            let has_presets = !schema.presets.is_empty();
+            let save_row = usize::from(has_presets) + schema.fields.len();
+            if has_presets && g.selected == 0 {
+                if !confirm {
+                    g.ext_preset_idx = cycle_index(schema.presets.len(), g.ext_preset_idx, dir);
+                }
+                g.ext_values = schema.apply_preset(g.ext_preset_idx);
+                save_external(g);
+            } else if g.selected == save_row {
+                if confirm || dir != 0 {
+                    save_external(g);
+                }
+            } else if let Some(field_idx) = g.selected.checked_sub(usize::from(has_presets))
+                && let Some(field) = schema.fields.get(field_idx)
+            {
+                let cur = g.ext_values.get(field_idx).map_or(field.default.as_str(), String::as_str);
+                let next = schema::step_value(field, cur, dir);
+                if let Some(slot) = g.ext_values.get_mut(field_idx) {
+                    *slot = next;
+                }
+                if g.ext_target_exists {
+                    save_external(g);
+                } else {
+                    g.status = Some("Edited (use Save Config to create target file)".to_owned());
+                }
+            }
+        }
+    }
+}
+
+pub fn snapshot() -> MenuSnapshot {
+    let mut g = state().lock().unwrap_or_else(|p| p.into_inner());
+    ensure_init(&mut g);
+    let open = OPEN.load(Ordering::Relaxed);
+    if open && g.tab == Tab::ExternalConfig {
+        ensure_external_loaded(&mut g);
+    }
+    let rows = match g.tab {
+        Tab::Renderer => vec![
+            MenuRow { label: "Present Mode".into(), value: present_mode().label().into(), restart_required: false },
+            MenuRow { label: "Forced Aniso".into(), value: match aniso_override() { 0 => "Off".into(), a => format!("{a}x") }, restart_required: false },
+            MenuRow { label: "Mip LOD Bias".into(), value: format!("{:+.2}", mip_lod_bias()), restart_required: false },
+            MenuRow { label: "Present Sharpen".into(), value: match SHARPEN_TENTHS.load(Ordering::Relaxed) { 0 => "Off".into(), t => format!("{:.1}", f32::from(t) * 0.1) }, restart_required: false },
+            MenuRow { label: "Detile Budget".into(), value: format!("{} MiB", refresh_mb()), restart_required: false },
+            MenuRow { label: "Mini-HUD".into(), value: mini_hud_mode().label().into(), restart_required: false },
+        ],
+        Tab::Display => {
+            let scale = f32::from_bits(RENDER_SCALE_BITS.load(Ordering::Relaxed));
+            let fps = FPS_LIMIT.load(Ordering::Relaxed);
+            let fps_val = match fps {
+                u32::MAX => "30 (Default)".into(),
+                0 => "Uncapped".into(),
+                f => format!("{f} FPS"),
+            };
+            let (ow, oh) = OUTPUT_MODES[g.output_idx];
+            let console = if g.console_profile == 1 { "series-s" } else { "series-x" };
+            let fsr_tag = if UPSCALER.load(Ordering::Relaxed) == 7 { " (FSR>=.67)" } else { "" };
+            vec![
+                MenuRow { label: format!("Render Scale{fsr_tag}"), value: format!("{scale:.2}"), restart_required: false },
+                MenuRow { label: "FPS Limit".into(), value: fps_val, restart_required: false },
+                MenuRow { label: "Output Res".into(), value: format!("{ow}x{oh}"), restart_required: true },
+                MenuRow { label: "Console Profile".into(), value: console.into(), restart_required: true },
+            ]
+        }
+        Tab::ExternalConfig => match g.ext_schema.as_ref() {
+            None => {
+                return MenuSnapshot {
+                    open,
+                    tab: g.tab,
+                    selected: 0,
+                    scroll: 0,
+                    rows: vec![MenuRow { label: "Schema".into(), value: "None loaded".into(), restart_required: false }],
+                    status: Some("No external config schema loaded".to_owned()),
+                    epoch: UI_EPOCH.load(Ordering::Relaxed),
+                };
+            }
+            Some(schema) => {
+                let mut v = Vec::with_capacity(schema.fields.len() + 2);
+                if !schema.presets.is_empty() {
+                    let pname = schema.presets.get(g.ext_preset_idx).map_or("Custom", |p| p.name.as_str());
+                    v.push(MenuRow { label: "Preset".into(), value: pname.into(), restart_required: true });
+                }
+                for (i, field) in schema.fields.iter().enumerate() {
+                    let val = g.ext_values.get(i).cloned().unwrap_or_else(|| field.default.clone());
+                    v.push(MenuRow { label: field.label.clone(), value: val, restart_required: field.restart_required });
+                }
+                let save_val = if g.ext_target_exists { "[Write]" } else { "[Create]" };
+                v.push(MenuRow { label: "Save Config".into(), value: save_val.into(), restart_required: true });
+                v
+            }
+        },
+    };
+    MenuSnapshot {
+        open,
+        tab: g.tab,
+        selected: g.selected,
+        scroll: g.scroll,
+        rows,
+        status: if g.tab == Tab::ExternalConfig { g.status.clone() } else { None },
+        epoch: UI_EPOCH.load(Ordering::Relaxed),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    const TEST_SCHEMA_TOML: &str = r#"
+[schema]
+title = "Homebrew Test Workload"
+format = "xml_value_attr"
+target_rel_path = "config/workload.xml"
+root_tag = "Config"
+section_tag = "graphics"
+
+[[presets]]
+name = "Baseline"
+values = { dynamicShadows = false, lodScale = 1.0 }
+
+[[presets]]
+name = "High"
+values = { dynamicShadows = true, lodScale = 1.5 }
+
+[[fields]]
+key = "dynamicShadows"
+label = "Dynamic Shadows"
+kind = "bool"
+default = "false"
+
+[[fields]]
+key = "lodScale"
+label = "LOD Scale"
+kind = "float"
+default = "1.0"
+min = 0.5
+max = 2.0
+step = 0.25
+precision = 2
+"#;
+
+    #[test]
+    fn state_machine_nav_clamping_absent_schema_and_external_persistence() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = std::env::temp_dir().join(format!("vkback-overlay-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conf_path = dir.join("overlay.conf");
+        let schema_path = dir.join("workload.overlay.toml");
+        let target_path = dir.join("workload.xml");
+        std::fs::write(&schema_path, TEST_SCHEMA_TOML).unwrap();
+
+        {
+            let mut g = state().lock().unwrap();
+            *g = OverlayState {
+                initialized: true,
+                conf_path_override: Some(conf_path.clone()),
+                ..Default::default()
+            };
+        }
+        OPEN.store(false, Ordering::Relaxed);
+        UPSCALER.store(7, Ordering::Relaxed); // FSR: scale clamped >= 0.67
+        RENDER_SCALE_BITS.store((0.67_f32).to_bits(), Ordering::Relaxed);
+
+        // Toggle open
+        nav(NAV_TOGGLE);
+        assert!(is_open());
+
+        // Move to Display & Pacing tab, try stepping Render Scale down under FSR=7 -> clamped >= 0.67
+        nav(NAV_NEXT_TAB);
+        assert_eq!(snapshot().tab, Tab::Display);
+        nav(NAV_LEFT);
+        let scale = f32::from_bits(RENDER_SCALE_BITS.load(Ordering::Relaxed));
+        assert!(scale >= 0.666, "FSR scale must stay >= 0.67, got {scale}");
+
+        // Move to Output Res (row 2) and Console Profile (row 3) and persist
+        nav(NAV_DOWN);
+        nav(NAV_DOWN);
+        nav(NAV_RIGHT);
+        nav(NAV_DOWN);
+        nav(NAV_RIGHT);
+        let conf_text = std::fs::read_to_string(&conf_path).unwrap();
+        assert!(conf_text.contains("output_resolution = "));
+        assert!(conf_text.contains("console_profile = series-s"));
+
+        // Move to Tab 3 (External Config) with NO schema loaded -> clean absent state, zero writes
+        nav(NAV_NEXT_TAB);
+        let snap = snapshot();
+        assert_eq!(snap.tab, Tab::ExternalConfig);
+        assert_eq!(snap.rows.len(), 1);
+        assert_eq!(snap.rows[0].label, "Schema");
+        assert_eq!(snap.rows[0].value, "None loaded");
+        assert_eq!(snap.status.as_deref(), Some("No external config schema loaded"));
+        nav(NAV_RIGHT);
+        assert!(!target_path.exists());
+
+        // Now attach external schema + target path override and verify reload + preset write
+        {
+            let mut g = state().lock().unwrap();
+            g.ext_schema_path_override = Some(schema_path.clone());
+            g.ext_target_path_override = Some(target_path.clone());
+            g.ext_loaded = false;
+        }
+        nav(NAV_PREV_TAB);
+        nav(NAV_NEXT_TAB);
+        let loaded_snap = snapshot();
+        assert_eq!(loaded_snap.rows[0].label, "Preset");
+        assert_eq!(loaded_snap.rows[1].label, "Dynamic Shadows");
+        assert_eq!(loaded_snap.rows[3].label, "Save Config");
+        assert!(loaded_snap.status.as_deref().unwrap_or("").contains("absent"));
+
+        nav(NAV_RIGHT); // Preset -> High (writes target XML atomically)
+        assert!(target_path.is_file());
+        let xml = std::fs::read_to_string(&target_path).unwrap();
+        assert!(xml.contains("<dynamicShadows value=\"true\" />"));
+        assert!(xml.contains("<lodScale value=\"1.50\" />"));
+
+        // Step field row directly and verify updated value persists
+        nav(NAV_DOWN); // Dynamic Shadows (row 1)
+        nav(NAV_RIGHT); // true -> false
+        let xml_after_field = std::fs::read_to_string(&target_path).unwrap();
+        assert!(xml_after_field.contains("<dynamicShadows value=\"false\" />"));
+
+        // Close with Back
+        nav(NAV_BACK);
+        assert!(!is_open());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn external_config_scroll_clamps_when_switching_to_smaller_schema() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = std::env::temp_dir().join(format!("vkback-scroll-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conf_path = dir.join("overlay.conf");
+        let large_schema_path = dir.join("large.overlay.toml");
+        let small_schema_path = dir.join("small.overlay.toml");
+
+        let mut large_toml = String::from("[schema]\ntitle = \"Large\"\nformat = \"xml_value_attr\"\ntarget_rel_path = \"cfg.xml\"\n");
+        for i in 0..16 {
+            large_toml.push_str(&format!("[[fields]]\nkey = \"k{i}\"\nkind = \"bool\"\ndefault = false\n"));
+        }
+        std::fs::write(&large_schema_path, large_toml).unwrap();
+        std::fs::write(&small_schema_path, TEST_SCHEMA_TOML).unwrap();
+
+        {
+            let mut g = state().lock().unwrap();
+            *g = OverlayState {
+                initialized: true,
+                tab: Tab::ExternalConfig,
+                conf_path_override: Some(conf_path),
+                ext_schema_path_override: Some(large_schema_path),
+                ..Default::default()
+            };
+        }
+        OPEN.store(true, Ordering::Relaxed);
+        let s0 = snapshot();
+        assert_eq!(s0.rows.len(), 17); // 16 fields + Save Config
+
+        for _ in 0..15 {
+            nav(NAV_DOWN);
+        }
+        let s_scrolled = snapshot();
+        assert_eq!(s_scrolled.selected, 15);
+        assert!(s_scrolled.scroll > 0);
+
+        {
+            let mut g = state().lock().unwrap();
+            g.ext_schema_path_override = Some(small_schema_path);
+            g.ext_loaded = false;
+        }
+        let s_small = snapshot();
+        assert_eq!(s_small.rows.len(), 4);
+        assert_eq!(s_small.selected, 3);
+        assert_eq!(s_small.scroll, 0);
+
+        OPEN.store(false, Ordering::Relaxed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

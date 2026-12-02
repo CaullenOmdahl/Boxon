@@ -1,0 +1,33 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+// Detiles a title texture on the GPU from runs factored by row (frame::texture::RowRuns, built by
+// frame::tiling::Layout::row_runs): every row of a subresource repeats one pattern of runs from its
+// own bases, so the table is O(width + height) instead of one entry per run (detile.comp).
+// Table words: [rows section, pattern section, segment count], segments (first invocation,
+// first row, first pattern run, pattern runs), pattern (tiled, linear, length), rows (tiled,
+// linear). All byte offsets and lengths are multiples of 4. One invocation per run, as
+// RowRuns::run computes it.
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint w[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Table { uint r[]; };
+layout(push_constant) uniform P { Words src; Words dst; Table table; uint count; } p;
+layout(local_size_x = 64) in;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.count) return;
+    uint rows_at = p.table.r[0], pat_at = p.table.r[1], nseg = p.table.r[2];
+    // The last segment whose first invocation is <= i (segment 0 starts at 0).
+    uint lo = 0u, hi = nseg;
+    while (hi - lo > 1u) {
+        uint mid = (lo + hi) >> 1u;
+        if (p.table.r[3u + 4u * mid] <= i) lo = mid; else hi = mid;
+    }
+    uint g = 3u + 4u * lo;
+    uint first = p.table.r[g], row0 = p.table.r[g + 1u], pat0 = p.table.r[g + 2u], runs = p.table.r[g + 3u];
+    uint local = i - first;
+    uint row = row0 + local / runs, k = pat0 + local % runs;
+    uint t = (p.table.r[rows_at + 2u * row] + p.table.r[pat_at + 3u * k]) >> 2u;
+    uint l = (p.table.r[rows_at + 2u * row + 1u] + p.table.r[pat_at + 3u * k + 1u]) >> 2u;
+    uint n = p.table.r[pat_at + 3u * k + 2u] >> 2u;
+    for (uint c = 0u; c < n; c++) p.dst.w[l + c] = p.src.w[t + c];
+}

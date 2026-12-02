@@ -1,0 +1,91 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+// Present downscale (present.rs, present/scale.rs): the title's finished frame shrunk into the
+// letterboxed window rectangle with an AREA (box) filter. Each output pixel is the
+// coverage-weighted average of every source pixel its footprint covers, so nothing is skipped
+// (a 2x2 bilinear tap reads a quarter of the pixels of a 1.5x shrink: aliasing and shimmer).
+// The average runs in linear light: the title writes display-encoded (sRGB) values into a UNORM
+// image, so they are decoded first and the result is encoded again.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform texture2D src;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D dst;
+layout(set = 0, binding = 2) uniform texture2D over;
+layout(push_constant) uniform P {
+    ivec2 src_size;
+    ivec2 dst_size;
+    ivec2 over_size;
+    uint flags; // bit 0: decode sRGB after the fetch (UNORM holding sRGB-encoded values), bit 1: encode the result, bit 2: composite over
+    float sharpen;
+} p;
+
+vec3 decode(vec3 c) {
+    return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), greaterThan(c, vec3(0.04045)));
+}
+vec3 encode(vec3 c) {
+    return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, greaterThan(c, vec3(0.0031308)));
+}
+
+void main() {
+    ivec2 o = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(o, p.dst_size))) return;
+    vec2 scale = vec2(p.src_size) / vec2(p.dst_size);
+    vec2 lo = vec2(o) * scale;
+    vec2 hi = vec2(o + 1) * scale;
+    ivec2 j0 = ivec2(floor(lo));
+    ivec2 j1 = min(ivec2(ceil(hi)), p.src_size);
+    vec4 sum = vec4(0.0);
+    float wsum = 0.0;
+    for (int y = j0.y; y < j1.y; y++) {
+        float wy = min(hi.y, float(y + 1)) - max(lo.y, float(y));
+        for (int x = j0.x; x < j1.x; x++) {
+            float w = (min(hi.x, float(x + 1)) - max(lo.x, float(x))) * wy;
+            vec4 c = texelFetch(src, ivec2(x, y), 0);
+            if ((p.flags & 1u) != 0u) c.rgb = decode(c.rgb);
+            sum += c * w;
+            wsum += w;
+        }
+    }
+    vec4 r = sum / wsum;
+    if (p.sharpen > 0.0) {
+        ivec2 center = clamp(ivec2(floor((vec2(o) + 0.5) * scale)), ivec2(0), p.src_size - 1);
+        ivec2 step = max(ivec2(1), ivec2(round(scale)));
+        vec3 n = texelFetch(src, clamp(center + ivec2(0, -step.y), ivec2(0), p.src_size - 1), 0).rgb;
+        vec3 s = texelFetch(src, clamp(center + ivec2(0,  step.y), ivec2(0), p.src_size - 1), 0).rgb;
+        vec3 e = texelFetch(src, clamp(center + ivec2( step.x, 0), ivec2(0), p.src_size - 1), 0).rgb;
+        vec3 w = texelFetch(src, clamp(center + ivec2(-step.x, 0), ivec2(0), p.src_size - 1), 0).rgb;
+        if ((p.flags & 1u) != 0u) {
+            n = decode(n);
+            s = decode(s);
+            e = decode(e);
+            w = decode(w);
+        }
+        vec3 mn = min(r.rgb, min(min(n, s), min(e, w)));
+        vec3 mx = max(r.rgb, max(max(n, s), max(e, w)));
+        vec3 avg = 0.25 * (n + s + e + w);
+        vec3 amp = clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0);
+        r.rgb = clamp(r.rgb + (p.sharpen * 0.65) * sqrt(amp) * (r.rgb - avg), 0.0, 1.0);
+    }
+    if ((p.flags & 2u) != 0u) r.rgb = encode(clamp(r.rgb, 0.0, 1.0));
+    if ((p.flags & 4u) != 0u) {
+        vec2 os = vec2(p.over_size) / vec2(p.dst_size);
+        vec2 o0 = vec2(o) * os;
+        vec2 o1 = vec2(o + 1) * os;
+        ivec2 ox0 = clamp(ivec2(floor(o0)), ivec2(0), p.over_size - 1);
+        ivec2 ox1 = clamp(ivec2(ceil(o1)) - 1, ivec2(0), p.over_size - 1);
+        vec4 oa = vec4(0.0);
+        float ow = 0.0;
+        for (int y = ox0.y; y <= ox1.y; y++) {
+            float wy = min(float(y + 1), o1.y) - max(float(y), o0.y);
+            for (int x = ox0.x; x <= ox1.x; x++) {
+                float wx = min(float(x + 1), o1.x) - max(float(x), o0.x);
+                float w = max(wx * wy, 0.0);
+                oa += texelFetch(over, ivec2(x, y), 0) * w;
+                ow += w;
+            }
+        }
+        vec4 ov = ow > 0.0 ? oa / ow : vec4(0.0);
+        float a = clamp(ov.a, 0.0, 1.0);
+        r = vec4(clamp(ov.rgb + r.rgb * (1.0 - a), 0.0, 1.0), 1.0);
+    }
+    imageStore(dst, o, r);
+}

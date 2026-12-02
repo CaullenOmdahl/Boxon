@@ -1,0 +1,13 @@
+# Native Linux tool (own workspace): the console ISA of a shader container as SP3 text, with its I/O, root
+# layout and used resources. Pairs with `spirv-dis` of the translated module (docs/tools.md,
+# "Console ISA vs translated SPIR-V").
+[package]
+name = "isa-disasm"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+boxon-vkshader = { path = "../../vkshader" }
+
+[workspace]

@@ -1,0 +1,23 @@
+[package]
+name = "boxon-game"
+description = "Title profile registry and shader container archive helpers for the Boxon Custom Software Runtime."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+boxon-core.workspace = true
+memchr.workspace = true
+miniz_oxide.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

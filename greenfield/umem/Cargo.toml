@@ -1,0 +1,9 @@
+[package]
+name = "umem"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ash = "=0.38.0"
+libc = "=0.2.191"
+

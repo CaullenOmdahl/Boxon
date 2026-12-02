@@ -1,0 +1,42 @@
+[package]
+name = "boxon-loader"
+description = "Maps and binds D3D12.X x86-64 PE32+ target binaries natively inside the Boxon Custom Software Runtime."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+boxon-core.workspace = true
+boxon-pe.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+blake3.workspace = true
+memchr.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Wdk_System_SystemServices",
+    "Wdk_System_Threading",
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Performance",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[features]
+# Debugging switches (scheduled stack dumps and the like).
+diagnostics = []
+
+[lints]
+workspace = true

@@ -1,0 +1,11 @@
+[package]
+name = "vicrec"
+version = "0.1.0"
+edition = "2024"
+description = "Native Linux reader for Boxon console-level captures (VICREC02) and a title-memory restore"
+publish = false
+
+[dependencies]
+blake3 = "1"
+libc = "0.2"
+lz4_flex = "0.14"

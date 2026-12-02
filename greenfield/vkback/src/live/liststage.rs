@@ -1,0 +1,922 @@
+//! The list stage of a batch: what of the title's event stream only builds list recordings, split
+//! from the renderer so it can run on a thread of its own (vkback-unix `decoder`).
+//!
+//! The title records its lists on its own threads; their calls and the slot and target records
+//! they read arrive interleaved with everything else. Sorting them into per-list recordings
+//! (`Rec`s: a copy of each call's arguments and slot reads) touches no backend state, yet it was
+//! ~6.5 ms of the renderer's ~48 ms on CPU a present in the settled cell (cpu-perf-1 prof1:
+//! `event_inner` without `call_inner`, most of it copies and the allocator). `Decoder` does that
+//! part: it keeps the pending slot and target records and the open and closed lists, and hands the
+//! renderer a `Decoded` batch: the events it still has to act on, in stream order, each Execute
+//! with the slots read before it and its lists' recordings as closed at that point of the stream.
+//! The renderer therefore sees exactly the order it saw before; only who builds the recordings
+//! changed. A handled batch goes back to the decoder (`reuse`), which frees or reuses its buffers:
+//! what one thread allocates the same thread frees.
+//!
+//! Reference (rule 9): boxon-gpu-vk has no such stage, its lists are recorded into host lists on
+//! the title's threads (host.rs `HostList`); vkd3d-proton likewise records on the caller's thread.
+//! vkback replays the calls at Execute, so the recording is ours to build, and the title's
+//! threads already deliver it in parallel.
+
+use super::*;
+use std::ops::Range;
+
+#[derive(Clone, Copy)]
+pub(super) enum SyncStep {
+    Draw,
+    Dispatch,
+    Clear,
+    Copy,
+    BarrierAlways,
+    BarrierRrOnly,
+    Indirect { sig: u64 },
+    CondResolve { call_idx: u32 },
+}
+
+/// Closed list recording plus Stage 1 / wait / label metadata precomputed on the decoder thread.
+pub(super) struct ClosedList {
+    pub(super) calls: Vec<Rec>,
+    pub(super) has_waits: bool,
+    pub(super) wait_write_idxs: Vec<u32>,
+    pub(super) label_writes: Vec<(u64, u64)>,
+    pub(super) par_fb: u8,
+    pub(super) max_seq: u64,
+    pub(super) total_slots: u64,
+    pub(super) n_indirects: u32,
+    pub(super) has_deduped_slot: bool,
+    pub(super) last_op_idx: Option<u32>,
+    pub(super) slot_calls: Vec<u32>,
+    pub(super) dedup_slots: Vec<SlotRead>,
+    pub(super) pipes: Vec<(u64, u64, u8)>,
+    pub(super) objs: Vec<(u64, u64)>,
+    pub(super) ind_sigs: Vec<(u64, u64, bool)>,
+    pub(super) special_calls: Vec<u32>,
+    pub(super) sync_steps: Vec<SyncStep>,
+}
+
+impl std::ops::Deref for ClosedList {
+    type Target = Vec<Rec>;
+    #[inline]
+    fn deref(&self) -> &Vec<Rec> {
+        &self.calls
+    }
+}
+
+impl ClosedList {
+    fn build(calls: Vec<Rec>, seen_slots: &mut crate::fx::HashSet<(u64, [u32; 3])>) -> Self {
+        const WRITES: u32 = 0x4 | 0x8 | 0x10 | 0x100 | 0x400 | 0x1000;
+        let read_only = |s: u32| s != 0 && s & WRITES == 0;
+
+        let mut has_waits = false;
+        let mut wait_write_idxs = Vec::new();
+        let mut label_writes = Vec::new();
+        let mut par_fb = 0u8;
+        let mut max_seq = 0u64;
+        let mut total_slots = 0u64;
+        let mut n_indirects = 0u32;
+        let mut has_deduped_slot = false;
+        let mut last_op_idx = None;
+        let n_calls = calls.len();
+        let mut slot_calls = Vec::new();
+        let mut dedup_slots = Vec::new();
+        seen_slots.clear();
+        let mut pipes: Vec<(u64, u64, u8)> = Vec::with_capacity((n_calls / 8).clamp(4, 64));
+        let mut objs: Vec<(u64, u64)> = Vec::with_capacity((n_calls / 4).clamp(4, 64));
+        let mut ind_sigs: Vec<(u64, u64, bool)> = Vec::new();
+        let mut special_calls = Vec::new();
+        let mut sync_steps: Vec<SyncStep> = Vec::with_capacity((n_calls / 4).clamp(8, 256));
+
+        let add_pipe = |pipes: &mut Vec<(u64, u64, u8)>, p: u64, seq: u64, flags: u8| {
+            if p == 0 {
+                return;
+            }
+            if let Some(last) = pipes.iter_mut().find(|x| x.0 == p) {
+                last.1 = last.1.max(seq);
+                last.2 |= flags;
+            } else {
+                pipes.push((p, seq, flags));
+            }
+        };
+        let add_obj = |objs: &mut Vec<(u64, u64)>, id: u64, seq: u64| {
+            if id == 0 {
+                return;
+            }
+            if let Some(prev) = objs.iter_mut().rev().take(8).find(|x| x.0 == id) {
+                prev.1 = prev.1.max(seq);
+            } else {
+                objs.push((id, seq));
+            }
+        };
+        let push_sync = |steps: &mut Vec<SyncStep>, s: SyncStep| {
+            match (steps.last(), s) {
+                (Some(SyncStep::Draw), SyncStep::Draw)
+                | (Some(SyncStep::Dispatch), SyncStep::Dispatch)
+                | (Some(SyncStep::BarrierAlways), SyncStep::BarrierAlways)
+                | (Some(SyncStep::BarrierAlways), SyncStep::BarrierRrOnly)
+                | (Some(SyncStep::BarrierRrOnly), SyncStep::BarrierRrOnly) => {}
+                (Some(SyncStep::Indirect { sig: a }), SyncStep::Indirect { sig: b }) if *a == b => {}
+                (Some(SyncStep::BarrierRrOnly), SyncStep::BarrierAlways) => {
+                    *steps.last_mut().unwrap() = SyncStep::BarrierAlways;
+                }
+                _ => steps.push(s),
+            }
+        };
+
+        let valid_edges = calls.len() >= 2
+            && calls.first().map(|c| c.entry) == Some(Entry::ListReset as u16)
+            && calls.last().map(|c| c.entry) == Some(Entry::ListClose as u16);
+        if !valid_edges {
+            par_fb = 255;
+        }
+
+        let mut cur_pipe = 0u64;
+        let mut cur_topo = 0u32;
+        for (idx, c) in calls.iter().enumerate() {
+            let cidx = idx as u32;
+            if c.seq > max_seq {
+                max_seq = c.seq;
+            }
+            if !c.slots.is_empty() {
+                total_slots += c.slots.len() as u64;
+                slot_calls.push(cidx);
+                for r in &c.slots {
+                    if r.addr & DEDUPED != 0 {
+                        has_deduped_slot = true;
+                    } else {
+                        let cw = if r.words[0] == frame::views::VIEW_TAG { r.words } else { [1, 0, 0] };
+                        if seen_slots.insert((r.addr, cw)) {
+                            dedup_slots.push(*r);
+                        }
+                    }
+                }
+            }
+            let Some(e) = Entry::from_u16(c.entry) else {
+                if par_fb == 0 && idx > 0 && idx + 1 < calls.len() {
+                    par_fb = 1;
+                }
+                continue;
+            };
+            match e {
+                Entry::Write32 => {
+                    wait_write_idxs.push(cidx);
+                    let mut a = frame::rd::Rd::new(&c.args);
+                    let (address, value) = (a.u64(), a.u32());
+                    if address != 0 {
+                        label_writes.push((address, u64::from(value)));
+                    }
+                }
+                Entry::Write64 => {
+                    wait_write_idxs.push(cidx);
+                    let mut a = frame::rd::Rd::new(&c.args);
+                    let (address, value, _a, b) = (a.u64(), a.u64(), a.u32(), a.u32());
+                    if b == 0 && address != 0 {
+                        label_writes.push((address, value));
+                    }
+                }
+                Entry::WaitValue | Entry::WaitValue64 => {
+                    has_waits = true;
+                    wait_write_idxs.push(cidx);
+                }
+                _ => {}
+            }
+            if par_fb != 0 {
+                continue;
+            }
+            if idx == 0 {
+                let mut a0 = frame::rd::Rd::new(&c.args);
+                let _ = a0.u64();
+                cur_pipe = a0.u64();
+                add_pipe(&mut pipes, cur_pipe, c.seq, 0);
+                continue;
+            }
+            if idx + 1 == calls.len() {
+                continue;
+            }
+            match e {
+                Entry::GraphicsTable | Entry::ComputeTable | Entry::GraphicsConstant
+                | Entry::ComputeConstant | Entry::GraphicsView | Entry::ComputeView
+                | Entry::StencilRef | Entry::DepthBounds | Entry::BlendFactor | Entry::IndexBuffer
+                | Entry::VertexBuffers | Entry::Viewports | Entry::Scissors | Entry::ListResetX
+                | Entry::CopyResourceX | Entry::CopyTextureRegionX
+                | Entry::WaitValue | Entry::WaitValue64
+                | Entry::QueryMark | Entry::AllocateUpload => {}
+                Entry::Draw | Entry::DrawIndexed => {
+                    if cur_pipe == 0 {
+                        par_fb = 4;
+                    } else {
+                        add_pipe(&mut pipes, cur_pipe, c.seq, 1 | if cur_topo == 17 { 2 } else { 0 });
+                        push_sync(&mut sync_steps, SyncStep::Draw);
+                        last_op_idx = Some(cidx);
+                    }
+                }
+                Entry::Dispatch => {
+                    if cur_pipe == 0 {
+                        par_fb = 4;
+                    } else {
+                        add_pipe(&mut pipes, cur_pipe, c.seq, 1);
+                        push_sync(&mut sync_steps, SyncStep::Dispatch);
+                        last_op_idx = Some(cidx);
+                    }
+                }
+                Entry::DispatchMesh => {
+                    if cur_pipe == 0 {
+                        par_fb = 4;
+                    } else {
+                        add_pipe(&mut pipes, cur_pipe, c.seq, 1);
+                        push_sync(&mut sync_steps, SyncStep::Draw);
+                        last_op_idx = Some(cidx);
+                    }
+                }
+                Entry::DispatchMeshX => {
+                    let mut a = frame::rd::Rd::new(&c.args);
+                    let (_groups, _flags, indirect, _payload) = (a.u32(), a.u64(), a.u64(), a.u64());
+                    if indirect != 0 || cur_pipe == 0 {
+                        par_fb = 4;
+                    } else {
+                        add_pipe(&mut pipes, cur_pipe, c.seq, 1);
+                        push_sync(&mut sync_steps, SyncStep::Draw);
+                        last_op_idx = Some(cidx);
+                    }
+                }
+                Entry::DispatchX => {
+                    let mut a = frame::rd::Rd::new(&c.args);
+                    let raw = a.bytes().unwrap_or(&[]);
+                    if raw.len() < 16 || cur_pipe == 0 {
+                        par_fb = 4;
+                    } else {
+                        let flags = u32::from_le_bytes(raw[12..16].try_into().unwrap());
+                        add_pipe(&mut pipes, cur_pipe, c.seq, 1 | if flags & 0x20 != 0 { 4 } else { 0 });
+                        push_sync(&mut sync_steps, SyncStep::Dispatch);
+                        last_op_idx = Some(cidx);
+                    }
+                }
+                Entry::SetPipeline => {
+                    let mut a = frame::rd::Rd::new(&c.args);
+                    cur_pipe = a.u64();
+                    add_pipe(&mut pipes, cur_pipe, c.seq, 0);
+                }
+                Entry::Topology => {
+                    let mut a = frame::rd::Rd::new(&c.args);
+                    cur_topo = a.u32();
+                }
+                Entry::GraphicsConstants | Entry::ComputeConstants => {
+                    let mut a = frame::rd::Rd::new(&c.args);
+                    let (_slot, count) = (a.u32(), a.u32());
+                    let values = a.bytes().unwrap_or(&[]);
+                    if (count as usize).min(values.len() / 4) > 128 {
+                        par_fb = 1;
+                    }
+                }
+                Entry::Heaps => {
+                    let mut a = frame::rd::Rd::new(&c.args);
+                    let _ = a.u32();
+                    let hb = a.bytes().unwrap_or(&[]);
+                    if hb.len() / 8 > 4 {
+                        par_fb = 1;
+                    } else {
+                        for chunk in hb.chunks_exact(8) {
+                            add_obj(&mut objs, u64::from_le_bytes(chunk.try_into().unwrap()), c.seq);
+                        }
+                    }
+                }
+                Entry::Barrier => {
+                    let mut a = frame::rd::Rd::new(&c.args);
+                    let _ = a.u32();
+                    let b = a.bytes().unwrap_or(&[]);
+                    let (mut non_rr, mut rr_any) = (false, false);
+                    for chunk in b.chunks_exact(ResBarrier::SIZE) {
+                        let x = ResBarrier::parse_one(chunk);
+                        match x {
+                            ResBarrier::Transition { resource, flags, before, after, .. } => {
+                                add_obj(&mut objs, resource, c.seq);
+                                rr_any = true;
+                                if !(flags & 1 != 0 || (read_only(before) && read_only(after))) {
+                                    non_rr = true;
+                                }
+                            }
+                            ResBarrier::Uav { resource } => {
+                                add_obj(&mut objs, resource, c.seq);
+                                non_rr = true;
+                            }
+                            ResBarrier::Aliasing { before, after } => {
+                                add_obj(&mut objs, before, c.seq);
+                                add_obj(&mut objs, after, c.seq);
+                                non_rr = true;
+                            }
+                            ResBarrier::Other(_) => non_rr = true,
+                        }
+                    }
+                    if non_rr {
+                        push_sync(&mut sync_steps, SyncStep::BarrierAlways);
+                    } else if rr_any {
+                        push_sync(&mut sync_steps, SyncStep::BarrierRrOnly);
+                    }
+                }
+                Entry::BarrierGroupsFull => {
+                    let mut a = frame::rd::Rd::new(&c.args);
+                    let count = a.u32();
+                    let groups = a.bytes().unwrap_or(&[]);
+                    let n = (groups.len() / 16).min(count as usize);
+                    let mut has_31 = false;
+                    for gi in 0..n {
+                        let kind = frame::rd::u32_at(groups, gi * 16);
+                        let b = a.bytes().unwrap_or(&[]);
+                        match kind {
+                            1 => {
+                                for chunk in b.chunks_exact(64) {
+                                    add_obj(&mut objs, frame::rd::u64_at(chunk, 24), c.seq);
+                                    if frame::rd::u32_at(chunk, 20) == 31 {
+                                        has_31 = true;
+                                    }
+                                }
+                            }
+                            2 => {
+                                for chunk in b.chunks_exact(40) {
+                                    add_obj(&mut objs, frame::rd::u64_at(chunk, 16), c.seq);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if has_31 {
+                        special_calls.push(cidx);
+                    }
+                    push_sync(&mut sync_steps, SyncStep::BarrierAlways);
+                }
+                Entry::Sync => push_sync(&mut sync_steps, SyncStep::BarrierAlways),
+                Entry::Targets => {
+                    let mut a = frame::rd::Rd::new(&c.args);
+                    let count = a.u32();
+                    let hb = a.bytes().unwrap_or(&[]);
+                    let single = a.i32() != 0;
+                    let hn = hb.len() / 8;
+                    let n = if single && hn == 0 { 0 } else if single { count as usize } else { (count as usize).min(hn) };
+                    if n > 8 || hn > 8 {
+                        par_fb = 1;
+                    } else {
+                        special_calls.push(cidx);
+                    }
+                }
+                Entry::ClearRtv | Entry::ClearDsv => {
+                    let mut a = frame::rd::Rd::new(&c.args);
+                    let _ = a.u64();
+                    if e == Entry::ClearRtv && a.bytes().unwrap_or(&[]).len() < 16 {
+                        par_fb = 1;
+                    } else {
+                        special_calls.push(cidx);
+                        push_sync(&mut sync_steps, SyncStep::Clear);
+                        last_op_idx = Some(cidx);
+                    }
+                }
+                Entry::CopyBufferRegion | Entry::CopyResource | Entry::CopyMemory | Entry::Write32 | Entry::Write64 => {
+                    special_calls.push(cidx);
+                    push_sync(&mut sync_steps, SyncStep::Copy);
+                    last_op_idx = Some(cidx);
+                }
+                Entry::ResolveQueries => {
+                    special_calls.push(cidx);
+                    push_sync(&mut sync_steps, SyncStep::CondResolve { call_idx: cidx });
+                    last_op_idx = Some(cidx);
+                }
+                Entry::ExecuteIndirect => {
+                    if cur_pipe == 0 {
+                        par_fb = 4;
+                    } else {
+                        let mut a = frame::rd::Rd::new(&c.args);
+                        let (sig, _max, args, _off, cnt, _coff) = (a.u64(), a.u32(), a.u64(), a.u64(), a.u64(), a.u64());
+                        add_pipe(&mut pipes, cur_pipe, c.seq, 1);
+                        add_obj(&mut objs, sig, c.seq);
+                        add_obj(&mut objs, args, c.seq);
+                        add_obj(&mut objs, cnt, c.seq);
+                        let item = (sig, cur_pipe, cur_topo == 17);
+                        if !ind_sigs.contains(&item) {
+                            ind_sigs.push(item);
+                        }
+                        n_indirects += 1;
+                        push_sync(&mut sync_steps, SyncStep::Indirect { sig });
+                        last_op_idx = Some(cidx);
+                    }
+                }
+                Entry::CopyTextureRegion => par_fb = 2,
+                Entry::Resolve => par_fb = 3,
+                _ => par_fb = 1,
+            }
+        }
+        Self {
+            calls,
+            has_waits,
+            wait_write_idxs,
+            label_writes,
+            par_fb,
+            max_seq,
+            total_slots,
+            n_indirects,
+            has_deduped_slot,
+            last_op_idx,
+            slot_calls,
+            dedup_slots,
+            pipes,
+            objs,
+            ind_sigs,
+            special_calls,
+            sync_steps,
+        }
+    }
+}
+
+/// One event of a batch that the renderer acts on.
+pub(super) enum Item {
+    /// Handled from the batch's bytes: creations, releases, written title memory, calls that are
+    /// not a list's (`at`: the payload).
+    Event { kind: u8, seq: u64, at: Range<usize> },
+    /// An Execute (`at`: its payload) with the slots read before it (boxon-gpu-vk's index slots)
+    /// and, per list it names, the recording closed when the Execute came (None: not closed).
+    Execute { seq: u64, at: Range<usize>, slots: Vec<SlotRead>, lists: Vec<Option<Arc<ClosedList>>> },
+}
+
+/// A batch after the list stage.
+pub struct Decoded {
+    pub(super) bytes: Vec<u8>,
+    pub(super) items: Vec<Item>,
+    /// Events, calls, slot-read events, list calls in the batch.
+    pub(super) counts: [u64; 4],
+    /// The decoder's time for it.
+    pub(super) took: std::time::Duration,
+}
+
+impl Decoded {
+    /// The batch's size as the title sent it.
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+}
+
+/// Slot reads of one call above this many are handed over without a copy (`Decoder::take_slots`).
+const BIG_SLOTS: usize = 512;
+
+#[derive(Default)]
+pub struct Decoder {
+    pending: Vec<SlotRead>,
+    pending_targets: Vec<(u64, [u8; TargetRecord::SIZE])>,
+    open: HashMap<u64, Vec<Rec>>,
+    /// Closed lists' recordings, shared with the Executes that name them (`Item::Execute`) and the
+    /// parts of them a queue holds (`Held::Part`): a Reset records into another Vec while those
+    /// still read the old one.
+    closed: HashMap<u64, Arc<ClosedList>>,
+    /// Emptied slot-read buffers of re-recorded lists, for the next calls' records: a fresh
+    /// buffer per call and its free at the list's next recording were most of the renderer's
+    /// allocator time (perf-2 p16). At most `SLOT_POOL` kept.
+    slot_pool: Vec<Vec<SlotRead>>,
+    /// Buffers of an Execute's index slots (tens of thousands of reads), for `pending` to fill
+    /// again: taken whole, so those reads are not copied. Kept apart from `slot_pool`, whose
+    /// buffers stay with a call's record for a frame or longer and must stay small.
+    big_pool: Vec<Vec<SlotRead>>,
+    /// Emptied recordings whose list was not the next to be reset.
+    list_pool: Vec<Vec<Rec>>,
+    /// Emptied item lists of handled batches.
+    item_pool: Vec<Vec<Item>>,
+    seen_slots: crate::fx::HashSet<(u64, [u32; 3])>,
+    pending_seen: crate::fx::HashSet<u64>,
+}
+
+impl Decoder {
+    /// A batch's events (kind u8, seq u64, len u32, payload, as in `events.bin`) through the list
+    /// stage.
+    pub fn decode(&mut self, bytes: Vec<u8>) -> Decoded {
+        let t0 = std::time::Instant::now();
+        let mut items = self.item_pool.pop().unwrap_or_default();
+        let mut counts = [0u64; 4];
+        let mut at = 0;
+        while bytes.len() - at >= 13 {
+            let kind = bytes[at];
+            let seq = u64::from_le_bytes(bytes[at + 1..at + 9].try_into().unwrap());
+            let len = u32::from_le_bytes(bytes[at + 9..at + 13].try_into().unwrap()) as usize;
+            if bytes.len() - at < 13 + len {
+                break;
+            }
+            let range = at + 13..at + 13 + len;
+            self.event(kind, seq, &bytes[range.clone()], range, &mut items, &mut counts);
+            at += 13 + len;
+        }
+        Decoded { bytes, items, counts, took: t0.elapsed() }
+    }
+
+    fn event(&mut self, kind: u8, seq: u64, payload: &[u8], at: Range<usize>, items: &mut Vec<Item>, counts: &mut [u64; 4]) {
+        counts[0] += 1;
+        if kind == vicrec::event::SLOTS {
+            let n = payload.len() / 20;
+            self.pending.reserve(n);
+            let mut prev = self.pending.last().and_then(|r| (r.addr & DEDUPED == 0).then_some(r.addr));
+            for c in payload.chunks_exact(20) {
+                let addr = u64::from_le_bytes(c[..8].try_into().unwrap());
+                let words = [
+                    u32::from_le_bytes(c[8..12].try_into().unwrap()),
+                    u32::from_le_bytes(c[12..16].try_into().unwrap()),
+                    u32::from_le_bytes(c[16..20].try_into().unwrap()),
+                ];
+                if addr & DEDUPED == 0 {
+                    if prev == Some(addr) {
+                        if let Some(last) = self.pending.last_mut() {
+                            last.words = words;
+                            continue;
+                        }
+                    }
+                    prev = Some(addr);
+                } else {
+                    prev = None;
+                }
+                self.pending.push(SlotRead { addr, words });
+            }
+            counts[2] += n as u64;
+            return;
+        }
+        if kind == vicrec::event::WRITTEN {
+            items.push(Item::Event { kind, seq, at });
+            return;
+        }
+        match (Event { kind, seq, payload }).parse() {
+            Parsed::Gone(id) => {
+                // (Its recordings go with it; the renderer does the rest.)
+                if let Some(v) = self.open.remove(&id) {
+                    self.spare(v);
+                }
+                if let Some(v) = self.closed.remove(&id) {
+                    self.spent(v);
+                }
+                items.push(Item::Event { kind, seq, at });
+            }
+            Parsed::Memory { addr, data } if data.len() == 12 => {
+                counts[2] += 1;
+                let w = |i: usize| u32::from_le_bytes(data[i * 4..i * 4 + 4].try_into().unwrap());
+                self.push_pending(SlotRead { addr, words: [w(0), w(1), w(2)] });
+            }
+            // A target record as the list call after it read it (boxon-gpu-vk `record::target`).
+            Parsed::Memory { addr, data } if data.len() == TargetRecord::SIZE => {
+                self.pending_targets.push((addr, data.try_into().unwrap()));
+            }
+            Parsed::Call { entry, this, args } => {
+                counts[1] += 1;
+                if entry < 100 {
+                    self.list_call(seq, entry, this, args, counts);
+                    return;
+                }
+                // Not a list's call: the records read before it are not a list's either. Only an
+                // Execute's are used (the slots boxon-gpu-vk brought its host heaps up to date with).
+                self.pending_targets.clear();
+                if entry == Entry::Execute as u16 {
+                    let lists = match decode::decode_call(entry, this, args) {
+                        Ok(decode::CallRec { call: Call::Execute { lists }, .. }) => lists.iter().map(|l| self.closed.get(l).cloned()).collect(),
+                        _ => Vec::new(),
+                    };
+                    let slots = self.take_execute_slots();
+                    items.push(Item::Execute { seq, at, slots, lists });
+                } else {
+                    self.pending.clear();
+                    items.push(Item::Event { kind, seq, at });
+                }
+            }
+            Parsed::Create { .. } => items.push(Item::Event { kind, seq, at }),
+            _ => {}
+        }
+    }
+
+    /// A list's call: into its open recording, with the slot and target records read before it.
+    fn list_call(&mut self, seq: u64, entry: u16, this: u64, args: &[u8], counts: &mut [u64; 4]) {
+        let Some(e) = Entry::from_u16(entry) else {
+            self.pending.clear();
+            self.pending_targets.clear();
+            return;
+        };
+        let slots = self.take_slots();
+        let targets = if self.pending_targets.is_empty() { Vec::new() } else { let v = self.pending_targets.clone(); self.pending_targets.clear(); v };
+        let rec = Rec { seq, entry, this, args: Args::new(args), slots, targets };
+        match e {
+            Entry::ListReset => {
+                // The list's previous recording is gone with the reset (D3D12: a list is
+                // executed only closed, and Reset begins a new recording), so its buffers
+                // are reused rather than freed once the new one closes. One an Execute or a
+                // held part still reads comes back later (`reuse`); a spare one is taken then.
+                let mut v = self
+                    .closed
+                    .remove(&this)
+                    .and_then(|old| Arc::try_unwrap(old).ok())
+                    .map(|old| self.recycle(old.calls))
+                    .or_else(|| self.list_pool.pop())
+                    .unwrap_or_default();
+                v.push(rec);
+                if let Some(stale) = self.open.insert(this, v) {
+                    self.spare(stale);
+                }
+            }
+            Entry::ListClose => {
+                let mut v = self.open.remove(&this).unwrap_or_default();
+                v.push(rec);
+                self.closed.insert(this, Arc::new(ClosedList::build(v, &mut self.seen_slots)));
+            }
+            // (Their work comes as the plain call they make, recorded after them. Not so DispatchX,
+            // which boxon-gpu-vk runs itself, with its flags.)
+            Entry::ListResetX | Entry::CopyResourceX | Entry::CopyTextureRegionX => self.give_back(rec),
+            _ => match self.open.get_mut(&this) {
+                Some(v) => v.push(rec),
+                None => self.give_back(rec),
+            },
+        }
+        counts[3] += 1;
+    }
+
+    #[inline]
+    fn push_pending(&mut self, r: SlotRead) {
+        if r.addr & DEDUPED == 0 {
+            if let Some(last) = self.pending.last_mut() {
+                if last.addr == r.addr {
+                    last.words = r.words;
+                    return;
+                }
+            }
+        }
+        self.pending.push(r);
+    }
+
+    /// Coalesces duplicate `addr`s in `self.pending` before an `Execute`, keeping only the final
+    /// `SlotRead` for each `addr` while preserving order and any `DEDUPED` check entries.
+    fn coalesce_pending_slots(&mut self) {
+        let len = self.pending.len();
+        if len <= 1 {
+            return;
+        }
+        // Fast path: live `pack_loose` emits strictly increasing unique addresses.
+        if self.pending.windows(2).all(|w| w[0].addr < w[1].addr && (w[0].addr & DEDUPED) == 0 && (w[1].addr & DEDUPED) == 0) {
+            return;
+        }
+        self.pending_seen.clear();
+        let mut write = len;
+        for i in (0..len).rev() {
+            let r = self.pending[i];
+            if r.addr & DEDUPED != 0 || self.pending_seen.insert(r.addr) {
+                write -= 1;
+                self.pending[write] = r;
+            }
+        }
+        if write > 0 {
+            let kept = len - write;
+            self.pending.copy_within(write..len, 0);
+            self.pending.truncate(kept);
+        }
+        self.pending_seen.clear();
+        if self.pending_seen.capacity() > 131_072 {
+            self.pending_seen.shrink_to(16_384);
+        }
+    }
+
+    fn take_execute_slots(&mut self) -> Vec<SlotRead> {
+        self.coalesce_pending_slots();
+        self.take_slots()
+    }
+
+    /// The slot reads pending, for the call that read them. A few are copied into a recycled
+    /// buffer (`slot_pool`), so `pending` keeps its capacity; many (an Execute's index slots) are
+    /// handed over as they are and `pending` goes on in a buffer of that size (`big_pool`).
+    fn take_slots(&mut self) -> Vec<SlotRead> {
+        if self.pending.is_empty() {
+            return Vec::new();
+        }
+        if self.pending.len() > BIG_SLOTS {
+            let next = self.big_pool.pop().unwrap_or_default();
+            return std::mem::replace(&mut self.pending, next);
+        }
+        let mut v = self.slot_pool.pop().unwrap_or_default();
+        v.extend_from_slice(&self.pending);
+        self.pending.clear();
+        v
+    }
+
+    /// A slot-read buffer no record needs any more.
+    fn keep_slots(&mut self, mut v: Vec<SlotRead>) {
+        const SLOT_POOL: usize = 1 << 16;
+        const BIG_POOL: usize = 64;
+        v.clear();
+        if v.capacity() > BIG_SLOTS {
+            if self.big_pool.len() < BIG_POOL {
+                self.big_pool.push(v);
+            }
+        } else if v.capacity() > 0 && self.slot_pool.len() < SLOT_POOL {
+            self.slot_pool.push(v);
+        }
+    }
+
+    /// A record that goes into no recording: its buffers stay.
+    fn give_back(&mut self, r: Rec) {
+        self.keep_slots(r.slots);
+    }
+
+    /// Empties a list's records, keeping their slot-read buffers; returns the empty list.
+    fn recycle(&mut self, mut old: Vec<Rec>) -> Vec<Rec> {
+        for r in old.drain(..) {
+            self.keep_slots(r.slots);
+        }
+        old
+    }
+
+    /// A recording nothing records into any more: emptied and kept for a later list.
+    fn spare(&mut self, v: Vec<Rec>) {
+        const LIST_POOL: usize = 1024;
+        let v = self.recycle(v);
+        if v.capacity() > 0 && self.list_pool.len() < LIST_POOL {
+            self.list_pool.push(v);
+        }
+    }
+
+    /// A closed recording one holder is done with: reused if that was the last.
+    fn spent(&mut self, v: Arc<ClosedList>) {
+        if let Ok(cl) = Arc::try_unwrap(v) {
+            self.spare(cl.calls);
+        }
+    }
+
+    /// Takes a batch the renderer has handled: its buffers are reused or freed here, on the thread
+    /// that made them.
+    pub fn reuse(&mut self, d: Decoded) {
+        const ITEM_POOL: usize = 64;
+        let mut items = d.items;
+        for i in items.drain(..) {
+            if let Item::Execute { slots, lists, .. } = i {
+                self.keep_slots(slots);
+                for l in lists.into_iter().flatten() {
+                    self.spent(l);
+                }
+            }
+        }
+        if self.item_pool.len() < ITEM_POOL {
+            self.item_pool.push(items);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ev(out: &mut Vec<u8>, kind: u8, seq: u64, payload: &[u8]) {
+        out.push(kind);
+        out.extend_from_slice(&seq.to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(payload);
+    }
+
+    fn call(out: &mut Vec<u8>, seq: u64, entry: u16, this: u64, args: &[u8]) {
+        let mut p = entry.to_le_bytes().to_vec();
+        p.extend_from_slice(&this.to_le_bytes());
+        p.extend_from_slice(args);
+        ev(out, vicrec::event::CALL, seq, &p);
+    }
+
+    fn slots(out: &mut Vec<u8>, seq: u64, n: u64) {
+        let mut p = vec![];
+        for i in 0..n {
+            p.extend_from_slice(&(0x1000 + 32 * i).to_le_bytes());
+            for w in [i as u32, 7, 9] {
+                p.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        ev(out, vicrec::event::SLOTS, seq, &p);
+    }
+
+    fn execute(out: &mut Vec<u8>, seq: u64, queue: u64, lists: &[u64]) {
+        let mut a = (lists.len() as u32).to_le_bytes().to_vec();
+        a.extend_from_slice(&(8 * lists.len() as u32).to_le_bytes());
+        for l in lists {
+            a.extend_from_slice(&l.to_le_bytes());
+        }
+        call(out, seq, Entry::Execute as u16, queue, &a);
+    }
+
+    /// Two lists recorded interleaved (as the title's threads deliver them), then an Execute of
+    /// both and of one never closed: the renderer gets the Execute with each list's calls in the
+    /// list's own order, each call with the slot reads that came before it, and the slots read
+    /// before the Execute itself; a list call makes no item.
+    #[test]
+    fn an_execute_brings_its_lists_as_closed_and_its_own_slots() {
+        let (a, b, never) = (0xA0u64, 0xB0u64, 0xC0u64);
+        let mut s = vec![];
+        call(&mut s, 1, Entry::ListReset as u16, a, &[0; 16]);
+        call(&mut s, 2, Entry::ListReset as u16, b, &[0; 16]);
+        slots(&mut s, 3, 2);
+        call(&mut s, 4, Entry::Draw as u16, a, &[1; 16]);
+        call(&mut s, 5, Entry::Draw as u16, b, &[2; 16]);
+        slots(&mut s, 6, 3);
+        call(&mut s, 7, Entry::Draw as u16, b, &[3; 16]);
+        call(&mut s, 8, Entry::ListClose as u16, b, &[]);
+        call(&mut s, 9, Entry::ListClose as u16, a, &[]);
+        slots(&mut s, 10, 5);
+        execute(&mut s, 11, 0x900, &[a, never, b]);
+        call(&mut s, 12, Entry::Signal as u16, 0x900, &[0; 16]);
+        let mut dec = Decoder::default();
+        let d = dec.decode(s);
+        assert_eq!(d.items.len(), 2);
+        let Item::Execute { seq, slots, lists, at } = &d.items[0] else { panic!("the first item is the Execute") };
+        assert_eq!((*seq, slots.len()), (11, 5));
+        assert!(matches!(decode::decode_call(Entry::Execute as u16, 0x900, &d.bytes[at.clone()][10..]).unwrap().call, Call::Execute { lists } if lists == [a, never, b]));
+        let seqs = |i: usize| lists[i].as_ref().map(|l| l.iter().map(|r| (r.seq, r.slots.len())).collect::<Vec<_>>());
+        assert_eq!(seqs(0), Some(vec![(1, 0), (4, 2), (9, 0)]));
+        assert_eq!(seqs(1), None);
+        assert_eq!(seqs(2), Some(vec![(2, 0), (5, 0), (7, 3), (8, 0)]));
+        assert!(matches!(&d.items[1], Item::Event { seq: 12, .. }));
+        // Events, calls, slot reads, list calls.
+        assert_eq!(d.counts, [12, 9, 10, 7]);
+    }
+
+    /// A list reset while an Execute still holds its last recording records into another buffer:
+    /// the Execute's copy is not changed under the renderer, and a list executed twice without a
+    /// new recording comes with the same one. A released list is no longer executable.
+    #[test]
+    fn a_reset_leaves_the_recording_an_execute_holds() {
+        let a = 0xA0u64;
+        let mut s = vec![];
+        call(&mut s, 1, Entry::ListReset as u16, a, &[0; 16]);
+        call(&mut s, 2, Entry::Draw as u16, a, &[1; 16]);
+        call(&mut s, 3, Entry::ListClose as u16, a, &[]);
+        execute(&mut s, 4, 0x900, &[a]);
+        execute(&mut s, 5, 0x900, &[a]);
+        call(&mut s, 6, Entry::ListReset as u16, a, &[0; 16]);
+        call(&mut s, 7, Entry::ListClose as u16, a, &[]);
+        execute(&mut s, 8, 0x900, &[a]);
+        ev(&mut s, vicrec::event::GONE, 9, &a.to_le_bytes());
+        execute(&mut s, 10, 0x900, &[a]);
+        let mut dec = Decoder::default();
+        let d = dec.decode(s);
+        let lens: Vec<Option<usize>> = d.items.iter().filter_map(|i| match i {
+            Item::Execute { lists, .. } => Some(lists[0].as_ref().map(|l| l.len())),
+            _ => None,
+        }).collect();
+        assert_eq!(lens, vec![Some(3), Some(3), Some(2), None]);
+        let (Item::Execute { lists: l0, .. }, Item::Execute { lists: l1, .. }) = (&d.items[0], &d.items[1]) else { panic!() };
+        assert!(Arc::ptr_eq(l0[0].as_ref().unwrap(), l1[0].as_ref().unwrap()));
+        // The handled batch's buffers come back and are used again.
+        dec.reuse(d);
+        assert_eq!(dec.list_pool.len(), 2);
+        assert_eq!(dec.item_pool.len(), 1);
+    }
+
+    /// Many slot reads before an Execute are handed over, not copied; a few are copied and
+    /// `pending` keeps its buffer. Slots read before a call that is no list's and no Execute are
+    /// not the next call's.
+    #[test]
+    fn slot_reads_go_to_the_call_after_them() {
+        let mut s = vec![];
+        slots(&mut s, 1, BIG_SLOTS as u64 + 1);
+        execute(&mut s, 2, 0x900, &[]);
+        slots(&mut s, 3, 4);
+        call(&mut s, 4, Entry::Signal as u16, 0x900, &[0; 16]);
+        execute(&mut s, 5, 0x900, &[]);
+        let mut dec = Decoder::default();
+        let d = dec.decode(s);
+        let n: Vec<usize> = d.items.iter().filter_map(|i| match i {
+            Item::Execute { slots, .. } => Some(slots.len()),
+            _ => None,
+        }).collect();
+        assert_eq!(n, vec![BIG_SLOTS + 1, 0]);
+        dec.reuse(d);
+        assert_eq!(dec.big_pool.len(), 1);
+    }
+
+    #[test]
+    fn execute_slots_coalesce_duplicates_preserving_final_value_and_list_boundaries() {
+        let a = 0xA0u64;
+        let (s1, s2, s3) = (0x1000u64, 0x1020u64, 0x1040u64);
+        let push_slot = |out: &mut Vec<u8>, seq: u64, pairs: &[(u64, [u32; 3])]| {
+            let mut p = Vec::with_capacity(pairs.len() * 20);
+            for &(addr, words) in pairs {
+                p.extend_from_slice(&addr.to_le_bytes());
+                for w in words {
+                    p.extend_from_slice(&w.to_le_bytes());
+                }
+            }
+            ev(out, vicrec::event::SLOTS, seq, &p);
+        };
+        let mut s = vec![];
+        call(&mut s, 1, Entry::ListReset as u16, a, &[0; 16]);
+        // Intervening list call reads s1=[1,0,0], must not be merged into Execute's SLOTS.
+        push_slot(&mut s, 2, &[(s1, [1, 0, 0])]);
+        call(&mut s, 3, Entry::Draw as u16, a, &[1; 16]);
+        call(&mut s, 4, Entry::ListClose as u16, a, &[]);
+        // Multiple SLOTS batches before Execute overwriting s1 and s2 consecutively and non-consecutively.
+        push_slot(&mut s, 5, &[(s1, [2, 0, 0]), (s1, [3, 0, 0]), (s2, [4, 0, 0])]);
+        push_slot(&mut s, 6, &[(s3, [5, 0, 0]), (s1, [6, 0, 0]), (s2, [7, 0, 0])]);
+        execute(&mut s, 7, 0x900, &[a]);
+
+        let mut dec = Decoder::default();
+        let d = dec.decode(s);
+        let Item::Execute { slots, lists, .. } = &d.items[0] else { panic!("expected Execute") };
+        let list_pairs: Vec<(u64, [u32; 3])> = lists[0].as_ref().unwrap().calls[1].slots.iter().map(|r| (r.addr, r.words)).collect();
+        assert_eq!(list_pairs, vec![(s1, [1, 0, 0])]);
+        let exec_pairs: Vec<(u64, [u32; 3])> = slots.iter().map(|r| (r.addr, r.words)).collect();
+        assert_eq!(
+            exec_pairs,
+            vec![(s3, [5, 0, 0]), (s1, [6, 0, 0]), (s2, [7, 0, 0])]
+        );
+    }
+}

@@ -1,0 +1,50 @@
+#version 460
+// scopetest.comp: the structure builder's bottom-up climb as a probe of the card's memory scopes
+// (src/bin/vk-scopetest.rs; learnings known-wrong.md). A complete binary tree over `leaves` threads as a
+// heap (node n, children 2n and 2n + 1, leaf i at leaves + i). A thread stores its node's value (the number
+// of leaves under it), adds one to the parent's counter, and goes on only as the second arrival: then it
+// loads its sibling's value, which the sibling's thread stored before it added to the counter.
+// The tree writer does the same with boxes (console: stores GLC, loads GLC+DLC = device scope).
+layout(local_size_x = 32) in;
+// The same buffer twice: plain (CU scope on GFX12) and volatile (device scope: Mesa maps the
+// decoration, like the Volatile memory-access bit coherent.rs sets, to ACCESS_VOLATILE, and
+// ac_get_hw_cache_flags picks gfx12_scope_device for it).
+layout(set = 0, binding = 0) buffer NodesCu { uint v[]; } cu;
+layout(set = 0, binding = 1) volatile buffer NodesDev { uint v[]; } dev;
+layout(set = 0, binding = 2) buffer Counters { uint c[]; } cnt;
+layout(set = 0, binding = 3) buffer Result { uint wrong; uint roots; uint first[14]; } res;
+// mode bit 0: loads in device scope; bit 1: stores in device scope; bit 2: every thread first reads the
+// siblings of all its ancestors (so its unit's cache holds their lines from before they are written).
+layout(push_constant) uniform Pc { uint leaves; uint mode; } pc;
+
+uint ld(uint i) { if ((pc.mode & 1u) != 0u) return dev.v[i]; return cu.v[i]; }
+void st(uint i, uint x) { if ((pc.mode & 2u) != 0u) dev.v[i] = x; else cu.v[i] = x; }
+
+void main() {
+    uint leaf = gl_GlobalInvocationID.x;
+    if (leaf >= pc.leaves) return;
+    uint node = pc.leaves + leaf;
+    uint val = 1u;
+    if ((pc.mode & 4u) != 0u) {
+        uint seen = 0u;
+        for (uint n = node; n > 1u; n >>= 1) seen |= ld(n ^ 1u);
+        // Never true (values stay below 2^31); keeps the reads alive.
+        if (seen == 0xffffffffu) val = 2u;
+    }
+    st(node, val);
+    while (node > 1u) {
+        memoryBarrier();
+        uint prev = atomicAdd(cnt.c[node >> 1], 1u);
+        memoryBarrier();
+        if (prev == 0u) return;
+        uint sib = ld(node ^ 1u);
+        if (sib != val) {
+            uint k = atomicAdd(res.wrong, 1u);
+            if (k < 7u) { res.first[2u * k] = node ^ 1u; res.first[2u * k + 1u] = sib; }
+        }
+        val += sib;
+        node >>= 1;
+        st(node, val);
+    }
+    atomicAdd(res.roots, 1u);
+}

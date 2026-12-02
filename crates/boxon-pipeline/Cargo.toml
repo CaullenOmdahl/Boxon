@@ -1,0 +1,20 @@
+[package]
+name = "boxon-pipeline"
+description = "Offline conversion of user-supplied D3D12.X target binary assets into host formats, with a content-addressed cache."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+boxon-core.workspace = true
+anyhow.workspace = true
+blake3.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

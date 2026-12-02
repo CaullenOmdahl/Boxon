@@ -1,0 +1,37 @@
+[package]
+name = "boxon"
+description = "Command-line front end: inspect, census, convert, run."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+boxon-core.workspace = true
+boxon-pe.workspace = true
+boxon-loader.workspace = true
+boxon-hle.workspace = true
+boxon-gpu.workspace = true
+boxon-gpu-vk = { workspace = true, features = ["vklive"] }
+boxon-shader = { workspace = true, features = ["host"] }
+boxon-game.workspace = true
+anyhow.workspace = true
+blake3.workspace = true
+memchr.workspace = true
+clap.workspace = true
+walkdir.workspace = true
+
+[features]
+# Debug-level logs and the debugging switches (frame capture, stack dumps,
+# the host debug layer, scripted keys). Off in a plain release build.
+diagnostics = [
+    "boxon-core/diagnostics",
+    "boxon-hle/diagnostics",
+    "boxon-loader/diagnostics",
+    "boxon-shader/diagnostics",
+    "boxon-gpu-vk/diagnostics",
+]
+
+[lints]
+workspace = true

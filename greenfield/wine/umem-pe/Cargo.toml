@@ -1,0 +1,15 @@
+[package]
+name = "umem-pe"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "umem"
+crate-type = ["cdylib"]
+
+[[bin]]
+name = "umem-test"
+path = "src/bin/umem-test.rs"
+
+[profile.release]
+debug = false

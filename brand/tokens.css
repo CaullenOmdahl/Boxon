@@ -1,0 +1,111 @@
+/* Boxon — generated from tokens.json by gen_tokens_css.py. Do not edit by hand. */
+
+:root, [data-theme="dark"] {
+  color-scheme: dark;
+  --ground: #0b0d12;
+  --panel: #14171f;
+  --well: #0b0d12;
+  --line: #262c3a;
+  --line-control: #5b6579;
+  --ink: #f6f8fa;
+  --ink-muted: #b8c1d1;
+  --signal: #f59e0b;
+  --on-signal: #0b0d12;
+  --signal-text: #f59e0b;
+  --brand-x: #ff2400;
+  --mark-face-left: #b8c1d1;
+  --mark-face-right: #5b6579;
+  --series-cpu: #60a5fa;
+  --series-sync: #c084fc;
+  --series-gpu: #2dd4bf;
+  --status-ok: #4ade80;
+  --status-fault: #fb7185;
+  --focus: #f59e0b;
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+  --ground: #f3f5f8;
+  --panel: #ffffff;
+  --well: #eceff4;
+  --line: #d5dae3;
+  --line-control: #7a8599;
+  --ink: #0b0d12;
+  --ink-muted: #4a5466;
+  --signal-text: #b45309;
+  --brand-x: #e0201b;
+  --mark-face-left: #4a5466;
+  --mark-face-right: #0b0d12;
+  --series-cpu: #1d4ed8;
+  --series-sync: #7e22ce;
+  --series-gpu: #0f766e;
+  --status-ok: #15803d;
+  --status-fault: #be123c;
+  --focus: #b45309;
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) {
+    color-scheme: light;
+    --ground: #f3f5f8;
+    --panel: #ffffff;
+    --well: #eceff4;
+    --line: #d5dae3;
+    --line-control: #7a8599;
+    --ink: #0b0d12;
+    --ink-muted: #4a5466;
+    --signal-text: #b45309;
+    --brand-x: #e0201b;
+    --mark-face-left: #4a5466;
+    --mark-face-right: #0b0d12;
+    --series-cpu: #1d4ed8;
+    --series-sync: #7e22ce;
+    --series-gpu: #0f766e;
+    --status-ok: #15803d;
+    --status-fault: #be123c;
+    --focus: #b45309;
+  }
+}
+
+:root {
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-panel: 18px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --radius-0: 0;
+  --radius-bar: 3px;
+  --radius-control: 4px;
+  --radius-dot: 50%;
+  --control-height: 44px;
+  --bar-height: 28px;
+  --band-height: 20px;
+  --font-display: "Barlow Condensed", "Arial Narrow", sans-serif;
+  --font-sans: Inter, system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", monospace;
+}
+
+.display-xl { font-family: var(--font-display); font-size: 64px; line-height: 0.95; font-weight: 800; letter-spacing: 0.02em; }
+
+.readout { font-family: var(--font-display); font-size: 28px; line-height: 32px; font-weight: 800; letter-spacing: 0.01em; }
+
+.heading { font-family: var(--font-display); font-size: 24px; line-height: 28px; font-weight: 800; letter-spacing: 0.03em; }
+
+.panel-title { font-family: var(--font-display); font-size: 20px; line-height: 24px; font-weight: 800; letter-spacing: 0.04em; }
+
+.wordmark { font-family: var(--font-display); font-size: 28px; line-height: 32px; font-weight: 700; letter-spacing: 0.22em; }
+
+.body { font-family: var(--font-sans); font-size: 15px; line-height: 22px; font-weight: 500; }
+
+.label { font-family: var(--font-sans); font-size: 13px; line-height: 18px; font-weight: 500; }
+
+.caption { font-family: var(--font-sans); font-size: 12px; line-height: 16px; font-weight: 500; }
+
+.data { font-family: var(--font-mono); font-size: 13px; line-height: 18px; font-weight: 700; }
+
+.data-lg { font-family: var(--font-mono); font-size: 16px; line-height: 20px; font-weight: 700; }
+
+.data-sm { font-family: var(--font-mono); font-size: 12px; line-height: 16px; font-weight: 600; }

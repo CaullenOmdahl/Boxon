@@ -1,0 +1,74 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "apps/*", "xtask"]
+# Fixtures are standalone crates built on demand by integration tests.
+exclude = ["tests/fixtures", "greenfield"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace.dependencies]
+# Internal crates
+boxon-core = { path = "crates/boxon-core" }
+boxon-pe = { path = "crates/boxon-pe" }
+boxon-loader = { path = "crates/boxon-loader" }
+boxon-hle = { path = "crates/boxon-hle" }
+boxon-gpu = { path = "crates/boxon-gpu" }
+boxon-gpu-vk = { path = "crates/boxon-gpu-vk" }
+boxon-shader = { path = "crates/boxon-shader" }
+boxon-formats = { path = "crates/boxon-formats" }
+boxon-pipeline = { path = "crates/boxon-pipeline" }
+boxon-game = { path = "crates/boxon-game" }
+
+# External crates
+anyhow = "1.0.104"
+thiserror = "2.0.21"
+clap = { version = "4.6.9", features = ["derive"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+serde = { version = "1.0.229", features = ["derive"] }
+toml = "1.2.2"
+object = { version = "0.41.0", default-features = false, features = ["read_core", "pe", "coff", "archive", "std"] }
+windows-sys = "0.61.2"
+windows = "0.62.2"
+windows-core = "0.62.2"
+blake3 = "1.8.7"
+memchr = "2.8.3"
+miniz_oxide = "0.9.1"
+zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
+walkdir = "2.5.1"
+tempfile = "3.27.0"
+# Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
+opus-pure = "0.2.4"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "warn"
+
+[profile.dev.package."*"]
+# Dependencies (hashing, parsing) are hot paths when chewing through
+# gigabytes of binary and shader data; keep them fast even in debug builds.
+opt-level = 2
+
+[profile.release]
+debug = "line-tables-only"
+# One codegen unit and thin LTO: the port spends its time hashing, copying and
+# translating, so cross-crate inlining pays for the slower build.
+lto = "thin"
+codegen-units = 1
+
+# The development build: release code generation plus the `diagnostics`
+# feature (`cargo build --profile diag -p boxon --features diagnostics`),
+# kept in its own folder so it does not evict the plain release build.
+[profile.diag]
+inherits = "release"
+lto = false
+codegen-units = 16

@@ -1,0 +1,16 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+// Detiles a title texture on the GPU: copies the runs frame::tiling computes (tiled byte offset,
+// linear byte offset, length; all multiples of 4) from title memory (umem) to a linear buffer,
+// which a buffer-to-image copy then puts in the image. One invocation per run.
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint w[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Runs { uint r[]; };
+layout(push_constant) uniform P { Words src; Words dst; Runs runs; uint count; } p;
+layout(local_size_x = 64) in;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.count) return;
+    uint t = p.runs.r[3u * i] >> 2u, l = p.runs.r[3u * i + 1u] >> 2u, n = p.runs.r[3u * i + 2u] >> 2u;
+    for (uint k = 0u; k < n; k++) p.dst.w[l + k] = p.src.w[t + k];
+}

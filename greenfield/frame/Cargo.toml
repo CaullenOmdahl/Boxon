@@ -1,0 +1,12 @@
+[package]
+name = "frame"
+version = "0.1.0"
+edition = "2024"
+description = "Native Linux replayer skeleton: decodes a VICREC02 capture into typed calls and drives a Backend"
+publish = false
+
+[dependencies]
+vicrec = { path = "../vicrec" }
+boxon-formats = { path = "../../crates/boxon-formats" }
+blake3 = "1"
+lz4_flex = "0.14"

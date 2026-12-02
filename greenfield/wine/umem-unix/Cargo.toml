@@ -1,0 +1,13 @@
+[package]
+name = "umem-unix"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "umem_unix"
+crate-type = ["cdylib"]
+
+[dependencies]
+libc = "=0.2.191"
+ash = "=0.38.0"
+umem = { path = "../../umem" }

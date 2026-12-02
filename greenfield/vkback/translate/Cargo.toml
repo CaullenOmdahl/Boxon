@@ -1,0 +1,15 @@
+# Native Linux tool (separate workspace, not part of the Windows PE build): translates console shader
+# containers with the CURRENT boxon-vkshader, same host settings as the RX 9070 XT run.
+[package]
+name = "translate-dir"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+# `diagnostics`: BOXON_SHADER_LOOP_LIMIT is honoured, as on the PE side (boxon-vkshader's
+# loop_limit reads it only with this feature; without, translated loops ran to 2^20).
+boxon-vkshader = { path = "../../vkshader", features = ["diagnostics"] }
+rayon = "1"
+
+[workspace]

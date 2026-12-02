@@ -1,0 +1,19 @@
+# Copy to `boxon.toml` (git-ignored) and point it at YOUR files.
+# Every path must be OUTSIDE the repository; the tools refuse otherwise.
+# Environment variables (shown below) take precedence over this file.
+# BOXON_CONFIG selects a different config file.
+
+[paths]
+# Your own custom software / D3D12.X target binary directory.  env: BOXON_GAME_DIR
+game_dir = 'D:\boxon-data\target'
+
+# Derived data. Default: %LOCALAPPDATA%\Boxon\cache (~/.cache/boxon).   env: BOXON_CACHE_DIR
+# cache_dir = 'D:\boxon-data\cache'
+
+# Persistent local storage, kept apart from the cache.
+# Default: %LOCALAPPDATA%\Boxon\data (~/.local/share/boxon).   env: BOXON_DATA_DIR
+# data_dir = 'D:\boxon-data\data'
+
+# Additional homebrew test workloads / D3D12.X binaries used to test platform-level code.
+# env: BOXON_TEST_TITLES (separated by ';')
+test_titles = []

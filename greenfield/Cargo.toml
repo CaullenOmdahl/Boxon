@@ -1,0 +1,9 @@
+# Linux-native greenfield workspace (separate from the workspace that builds
+# boxon.exe). Each greenfield branch adds its own member.
+[workspace]
+resolver = "3"
+members = ["vicrec", "frame", "vkback", "umem", "vkshader"]
+exclude = ["wine"]
+
+[profile.release]
+debug = false

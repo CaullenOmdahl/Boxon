@@ -1,0 +1,92 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+// Copies one ExecuteIndirect record of the title's argument memory to a scratch slot, clamped as
+// boxon-gpu-vk's indirect.rs does (garbage in slots the title has not filled must not hang the GPU):
+// - a count buffer (`cnt`, 0: none) whose count is 0 makes the record empty;
+// - draws: MOST_DRAW (2^23) vertices or indices an instance or more run empty, instances capped
+//   so the record stays under 2^26;
+// - dispatches: up to WIDEST (2^20, AMD) groups in x as asked, else 65,535; y and z 65,535; over
+//   GROUPS (2^20) groups in all run empty;
+// - mesh dispatches: the console's are one-dimensional and its records carry only x (the title leaves
+//   y and z 0 or garbage: [1593, 0, 0] is a filled record). x groups run as (x, 1, 1); over 65,535 groups
+//   (the all-ones of a slot the title has not filled) run empty. Before 2026-11-29 y and z were
+//   min(y, 1), min(z, 1), so a record with y or z 0 ran no group at all, uncounted: shoreline and
+//   water surfaces and their shadows were never drawn (shore-jar; upstream indirect.rs / indirect/batch.rs).
+// Every record changed here other than by its count (AGENTS.md rule 32) is reported: the report buffer at
+// REP_LO/REP_HI (specialization constants) counts them in word 0 and keeps the last 64 as 8 words each:
+// the tag (`tag`, the CPU's index of the op: pipeline and frame), kind | why << 8, the five words read.
+// why: 1 mesh x over 65,535 (run empty), 2 mesh y or z neither 0 nor 1 (run as x, 1, 1), 4 draw count
+// 2^23 or more (run empty), 8 draw instances capped, 16 dispatch dimensions capped, 32 dispatch over
+// GROUPS (run empty). clampreport.rs reads it at each present.
+// Verify mode (kind | 16, VKB_CLAMP_VERIFY=1, sync.rs `verify_clamp`): run in line right before the op,
+// it clamps the record as it is now and compares with what the epoch's prologue wrote to the scratch slot
+// (`dst`), writing nothing there; a difference is reported with why 64 (the arguments changed after the
+// prologue's clamp read them), the prologue's first word in the entry's last word.
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint w[]; };
+layout(push_constant) uniform P { Words src; Words dst; uint kind; uint tag; Words cnt; } p;
+layout(constant_id = 0) const uint REP_LO = 0u;
+layout(constant_id = 1) const uint REP_HI = 0u;
+layout(local_size_x = 64) in;
+const uint WIDEST = 1u << 20;
+const uint GROUPS = 1u << 20;
+const uint MOST_DRAW = 1u << 23;
+void main() {
+    Words src = p.src;
+    Words dst = p.dst;
+    uint raw_kind = p.kind;
+    uint tag = p.tag;
+    Words cnt = p.cnt;
+    if ((raw_kind & 32u) != 0u) {
+        uint idx = gl_GlobalInvocationID.x;
+        if (idx >= tag) return;
+        uint o = idx * 8u;
+        src = Words(packUint2x32(uvec2(p.src.w[o], p.src.w[o + 1u])));
+        dst = Words(packUint2x32(uvec2(p.src.w[o + 2u], p.src.w[o + 3u])));
+        raw_kind = p.src.w[o + 4u];
+        tag = p.src.w[o + 5u];
+        cnt = Words(packUint2x32(uvec2(p.src.w[o + 6u], p.src.w[o + 7u])));
+    } else if (gl_GlobalInvocationID.x != 0u) {
+        return;
+    }
+    bool verify = (raw_kind & 16u) != 0u;
+    uint kind = raw_kind & 15u;
+    uint a = src.w[0], b = src.w[1], c = src.w[2], d = src.w[3], e = 0;
+    if (kind == 1u) e = src.w[4];
+    uint a0 = a, b0 = b, c0 = c;
+    uint why = 0u;
+    bool counted_out = uint64_t(cnt) != 0ul && cnt.w[0] == 0u;
+    if (kind == 0u || kind == 1u) { // Draw / DrawIndexed: count, instances, ...
+        if (a >= MOST_DRAW && !counted_out) why |= 4u;
+        if (a >= MOST_DRAW || counted_out) { a = 0u; b = 0u; }
+        uint cap = (1u << 26) / max(a, 1u);
+        if (b > cap) { b = cap; why |= 8u; }
+    } else if (kind == 2u) {            // Dispatch
+        a = min(a, a <= WIDEST ? WIDEST : 65535u); b = min(b, 65535u); c = min(c, 65535u);
+        if (a != a0 || b != b0 || c != c0) why |= 16u;
+        bool over = (b != 0u && a > GROUPS / b) || (c != 0u && a * b > GROUPS / c);
+        if (over && !counted_out) why |= 32u;
+        if (over || counted_out) { a = 0u; b = 0u; c = 0u; }
+    } else {                            // mesh dispatches: x only
+        if (a > 65535u && !counted_out) why |= 1u;
+        if (b > 1u || c > 1u) why |= 2u;
+        if (a > 65535u || counted_out) { a = 0u; }
+        b = 1u; c = 1u;
+    }
+    if (verify) {
+        bool same = a == dst.w[0] && b == dst.w[1] && c == dst.w[2] && d == dst.w[3] && e == dst.w[4];
+        why = same ? 0u : 64u;
+    }
+    if (why != 0u) {
+        uint64_t at = packUint2x32(uvec2(REP_LO, REP_HI));
+        if (at != 0ul) {
+            Words r = Words(at);
+            uint i = atomicAdd(r.w[0], 1u);
+            uint s = 1u + (i % 64u) * 8u;
+            r.w[s] = tag; r.w[s + 1u] = kind | (why << 8); r.w[s + 2u] = a0; r.w[s + 3u] = b0; r.w[s + 4u] = c0;
+            r.w[s + 5u] = d; r.w[s + 6u] = e; r.w[s + 7u] = verify ? dst.w[0] : 0u;
+        }
+    }
+    if (verify) return;
+    dst.w[0] = a; dst.w[1] = b; dst.w[2] = c; dst.w[3] = d; dst.w[4] = e;
+}

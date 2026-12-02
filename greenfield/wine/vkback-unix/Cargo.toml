@@ -1,0 +1,14 @@
+[package]
+name = "vkback-unix"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "vkback_unix"
+crate-type = ["cdylib"]
+
+[dependencies]
+libc = "=0.2.191"
+ash = "=0.38.0"
+umem = { path = "../../umem" }
+vkback = { path = "../../vkback" }

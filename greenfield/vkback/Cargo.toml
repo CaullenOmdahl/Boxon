@@ -1,0 +1,24 @@
+[package]
+name = "vkback"
+version = "0.1.0"
+edition = "2024"
+description = "Vulkan backend for the frame replayer (shaders via dxil-spirv)"
+publish = false
+
+[dependencies]
+frame = { path = "../frame" }
+# The tex-diff differential (src/bin/vk-texdiff.rs) mirrors the D3D12 path over boxon-formats.
+boxon-formats = { path = "../../crates/boxon-formats" }
+ash = "=0.38.0"
+serde_json = "1"
+png = "0.18"
+umem = { path = "../umem" }
+vicrec = { path = "../vicrec" }
+libc = "=0.2.191"
+blake3 = "1"
+# The shader databases (shaderdb.rs): SQLite compiled in (`bundled`), so the game needs no system library.
+rusqlite = { version = "0.43", features = ["bundled"] }
+
+[dev-dependencies]
+# Only for the check that the t255 layout matches the translator (tests::slot_tables_match_the_translator).
+boxon-vkshader = { path = "../vkshader" }

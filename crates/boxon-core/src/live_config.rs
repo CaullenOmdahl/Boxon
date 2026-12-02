@@ -1,0 +1,691 @@
+//! Live configuration bridge shared across `boxon-hle`, `boxon-gpu-vk`, and `boxon-loader`.
+//!
+//! Holds lock-free atomics for overlay open state (zero-cost relaxed check in `gameinput.rs`),
+//! live render scale, live FPS limit / frame pacing interval, and `overlay.conf` startup defaults.
+
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+
+static OVERLAY_OPEN: AtomicBool = AtomicBool::new(false);
+static RENDER_SCALE_BITS: AtomicU32 = AtomicU32::new(0);
+static FPS_LIMIT: AtomicU32 = AtomicU32::new(u32::MAX);
+static FRAME_INTERVAL_NS: AtomicU64 = AtomicU64::new(u64::MAX);
+static FRAME_INTERVAL_EPOCH: AtomicU64 = AtomicU64::new(0);
+static UPSCALER_KIND: AtomicU32 = AtomicU32::new(6);
+static BORDERLESS_STATE: AtomicBool = AtomicBool::new(false);
+
+static SCALE_HOOK: AtomicUsize = AtomicUsize::new(0);
+static FPS_HOOK: AtomicUsize = AtomicUsize::new(0);
+static FULLSCREEN_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns whether the live configuration overlay is currently open.
+#[inline]
+pub fn is_overlay_open() -> bool {
+    OVERLAY_OPEN.load(Ordering::Relaxed)
+}
+
+/// Updates whether the live configuration overlay is currently open.
+pub fn set_overlay_open(open: bool) {
+    OVERLAY_OPEN.store(open, Ordering::Relaxed);
+}
+
+/// Registers the loader hook called when render scale changes live mid-scene.
+pub fn register_scale_hook(hook: fn(f32)) {
+    SCALE_HOOK.store(hook as usize, Ordering::Release);
+}
+
+/// Registers the loader hook called when FPS limit changes live mid-scene.
+pub fn register_fps_hook(hook: fn(u32)) {
+    FPS_HOOK.store(hook as usize, Ordering::Release);
+}
+
+/// Active upscaler kind (`6` = title's own, `7` = AMD FidelityFX).
+pub fn set_upscaler_kind(kind: u32) {
+    UPSCALER_KIND.store(kind, Ordering::Relaxed);
+}
+
+pub fn upscaler_kind() -> u32 {
+    UPSCALER_KIND.load(Ordering::Relaxed)
+}
+
+/// Sets the live render scale and notifies any registered loader hook.
+pub fn set_live_render_scale(scale: f32) {
+    let clamped = scale.clamp(0.5, 1.0);
+    let prev = RENDER_SCALE_BITS.swap(clamped.to_bits(), Ordering::Relaxed);
+    if prev != clamped.to_bits() {
+        let addr = SCALE_HOOK.load(Ordering::Acquire);
+        if addr != 0 {
+            // SAFETY: `addr` was stored from a `fn(f32)` via `register_scale_hook`.
+            let hook: fn(f32) = unsafe { std::mem::transmute(addr) };
+            hook(clamped);
+        }
+    }
+}
+
+/// Current live render scale if set (`None` before first live sync).
+pub fn live_render_scale() -> Option<f32> {
+    let bits = RENDER_SCALE_BITS.load(Ordering::Relaxed);
+    (bits != 0).then(|| f32::from_bits(bits))
+}
+
+/// Sets the live FPS cap (`0` = uncapped, `> 0` = capped FPS) and notifies hooks + frame pacer.
+pub fn set_live_fps_limit(fps: u32) {
+    let prev = FPS_LIMIT.swap(fps, Ordering::Relaxed);
+    let ns = if fps == 0 {
+        0
+    } else {
+        1_000_000_000 / u64::from(fps)
+    };
+    FRAME_INTERVAL_NS.store(ns, Ordering::Relaxed);
+    if prev != fps {
+        FRAME_INTERVAL_EPOCH.fetch_add(1, Ordering::Release);
+        let addr = FPS_HOOK.load(Ordering::Acquire);
+        if addr != 0 {
+            // SAFETY: `addr` was stored from a `fn(u32)` via `register_fps_hook`.
+            let hook: fn(u32) = unsafe { std::mem::transmute(addr) };
+            hook(fps);
+        }
+    }
+}
+
+/// Live frame interval override in nanoseconds (`Some(0)` = uncapped, `None` = no live override).
+pub fn frame_interval_override() -> Option<(u64, u64)> {
+    let ns = FRAME_INTERVAL_NS.load(Ordering::Relaxed);
+    if ns == u64::MAX {
+        return None;
+    }
+    Some((ns, FRAME_INTERVAL_EPOCH.load(Ordering::Acquire)))
+}
+
+/// Startup defaults parsed from `~/.config/boxon/overlay.conf`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct OverlayDefaults {
+    pub output_resolution: Option<(u32, u32)>,
+    pub console_profile: Option<String>,
+    pub render_scale: Option<f32>,
+    pub fps_limit: Option<u32>,
+}
+
+/// Converts a host Unix path (`/home/...`) to Wine `Z:\...` under `cfg(windows)`.
+pub fn resolve_host_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(s) = path.to_str()
+        && s.starts_with('/')
+        && !s.starts_with("//")
+    {
+        return PathBuf::from(format!("Z:{}", s.replace('/', "\\")));
+    }
+    path.to_path_buf()
+}
+
+/// Path to `~/.config/boxon/overlay.conf` (respecting `XDG_CONFIG_HOME`, falling back to
+/// `%LOCALAPPDATA%\Boxon\overlay.conf` when `XDG_CONFIG_HOME` and `HOME` are unset).
+pub fn overlay_conf_path() -> Option<PathBuf> {
+    overlay_conf_path_with(|k| std::env::var_os(k).filter(|v| !v.is_empty()))
+}
+
+fn overlay_conf_path_with(
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    let non_empty = |k: &str| env(k).filter(|v| !v.is_empty());
+    if let Some(xdg) = non_empty("XDG_CONFIG_HOME") {
+        return Some(
+            resolve_host_path(&PathBuf::from(xdg))
+                .join("boxon")
+                .join("overlay.conf"),
+        );
+    }
+    if let Some(home) = non_empty("HOME") {
+        let base = PathBuf::from(home).join(".config");
+        return Some(resolve_host_path(&base).join("boxon").join("overlay.conf"));
+    }
+    non_empty("LOCALAPPDATA")
+        .map(|local| PathBuf::from(local).join("Boxon").join("overlay.conf"))
+}
+
+/// Parses `overlay.conf` text into startup defaults.
+pub fn parse_overlay_conf(text: &str) -> OverlayDefaults {
+    let mut out = OverlayDefaults::default();
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let k = k.trim();
+        let v = v.trim();
+        match k {
+            "output_resolution" => {
+                if let Some((w, h)) = v.split_once(['x', 'X'])
+                    && let (Ok(w), Ok(h)) = (w.trim().parse::<u32>(), h.trim().parse::<u32>())
+                {
+                    out.output_resolution = Some((w, h));
+                }
+            }
+            "console_profile" => {
+                let lower = v.to_ascii_lowercase();
+                if matches!(lower.as_str(), "series-s" | "series-x") {
+                    out.console_profile = Some(lower);
+                }
+            }
+            "render_scale" => {
+                if let Ok(s) = v.parse::<f32>()
+                    && (0.5..=1.0).contains(&s)
+                {
+                    out.render_scale = Some(s);
+                }
+            }
+            "fps_limit" => {
+                if v.eq_ignore_ascii_case("uncapped") || v == "0" {
+                    out.fps_limit = Some(0);
+                } else if let Ok(fps) = v.parse::<u32>()
+                    && (1..=1000).contains(&fps)
+                {
+                    out.fps_limit = Some(fps);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Loads `~/.config/boxon/overlay.conf` once in non-test builds.
+pub fn load_overlay_defaults() -> OverlayDefaults {
+    if cfg!(test) {
+        return OverlayDefaults::default();
+    }
+    let Some(path) = overlay_conf_path() else {
+        return OverlayDefaults::default();
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return OverlayDefaults::default();
+    };
+    parse_overlay_conf(&text)
+}
+
+const NAV_TOGGLE: u64 = 1;
+const NAV_UP: u64 = 2;
+const NAV_DOWN: u64 = 3;
+const NAV_LEFT: u64 = 4;
+const NAV_RIGHT: u64 = 5;
+const NAV_CONFIRM: u64 = 6;
+const NAV_BACK: u64 = 7;
+const NAV_PREV_TAB: u64 = 8;
+const NAV_NEXT_TAB: u64 = 9;
+
+const D3D12_ROW_COUNT: usize = 4;
+const D3D12_FPS_CHOICES: [u32; 6] = [0, 30, 45, 60, 90, 120];
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct D3d12OverlaySnapshot {
+    pub render_scale: f32,
+    pub fps_limit: u32,
+    pub borderless: bool,
+    pub console_series_s: bool,
+    pub cursor: usize,
+}
+
+struct D3d12OverlayState {
+    initialized: bool,
+    cursor: usize,
+    console_series_s: bool,
+    render_scale_default: f32,
+    fps_default: u32,
+}
+
+impl D3d12OverlayState {
+    const fn new() -> Self {
+        Self {
+            initialized: false,
+            cursor: 0,
+            console_series_s: false,
+            render_scale_default: 2.0 / 3.0,
+            fps_default: 0,
+        }
+    }
+
+    fn ensure_init(&mut self) {
+        if self.initialized {
+            return;
+        }
+        self.initialized = true;
+        let defaults = load_overlay_defaults();
+        if let Some(scale) = defaults.render_scale {
+            self.render_scale_default = scale;
+        }
+        if let Some(fps) = defaults.fps_limit {
+            self.fps_default = fps;
+        }
+        if let Some(profile) = defaults.console_profile.as_deref() {
+            self.console_series_s = profile == "series-s";
+        } else if !cfg!(test)
+            && crate::env::var_result("BOXON_CONSOLE")
+                .is_ok_and(|v| v.trim().eq_ignore_ascii_case("series-s"))
+        {
+            self.console_series_s = true;
+        }
+    }
+
+    fn effective_render_scale(&self) -> f32 {
+        live_render_scale().unwrap_or(self.render_scale_default)
+    }
+
+    fn effective_fps_limit(&self) -> u32 {
+        let live = FPS_LIMIT.load(Ordering::Relaxed);
+        if live != u32::MAX {
+            live
+        } else {
+            self.fps_default
+        }
+    }
+}
+
+static D3D12_STATE: Mutex<D3d12OverlayState> = Mutex::new(D3d12OverlayState::new());
+
+/// Registers the Win32 window fullscreen toggle callback (`fn() -> bool`, returning the new borderless state).
+pub fn register_fullscreen_hook(hook: fn() -> bool) {
+    FULLSCREEN_HOOK.store(hook as usize, Ordering::Release);
+}
+
+/// Invokes the registered fullscreen hook if present and updates `borderless` state.
+pub fn trigger_fullscreen_toggle() -> bool {
+    let addr = FULLSCREEN_HOOK.load(Ordering::Acquire);
+    if addr != 0 {
+        // SAFETY: `addr` was stored from a `fn() -> bool` via `register_fullscreen_hook`.
+        let hook: fn() -> bool = unsafe { std::mem::transmute(addr) };
+        let next = hook();
+        BORDERLESS_STATE.store(next, Ordering::Release);
+        next
+    } else {
+        !BORDERLESS_STATE.fetch_xor(true, Ordering::AcqRel)
+    }
+}
+
+/// Updates cached borderless state when toggled via `Alt+Enter` or `F11` directly on the window.
+pub fn set_borderless_state(borderless: bool) {
+    BORDERLESS_STATE.store(borderless, Ordering::Release);
+}
+
+fn step_render_scale(cur: f32, dir: i32, confirm: bool) -> f32 {
+    let scaled = cur.clamp(0.5, 1.0) * 20.0;
+    let rounded = scaled.round();
+    let on_grid = (scaled - rounded).abs() < 1e-3;
+    let next_step = if on_grid {
+        let s = rounded as i32;
+        if confirm && dir > 0 && s >= 20 {
+            10
+        } else {
+            (s + dir).clamp(10, 20)
+        }
+    } else if dir < 0 {
+        (scaled.floor() as i32).clamp(10, 20)
+    } else {
+        (scaled.ceil() as i32).clamp(10, 20)
+    };
+    (next_step as f32) / 20.0
+}
+
+fn step_fps_limit(cur: u32, dir: i32) -> u32 {
+    let idx = D3D12_FPS_CHOICES.iter().position(|&f| f == cur).unwrap_or(0);
+    let len = D3D12_FPS_CHOICES.len();
+    let next = if dir < 0 {
+        (idx + len - 1) % len
+    } else {
+        (idx + 1) % len
+    };
+    D3D12_FPS_CHOICES[next]
+}
+
+fn merge_overlay_conf_text(
+    existing: Option<&str>,
+    render_scale: f32,
+    fps_limit: Option<u32>,
+    console_series_s: bool,
+) -> String {
+    let console_val = if console_series_s {
+        "series-s"
+    } else {
+        "series-x"
+    };
+    let fps_str = fps_limit.map(|f| {
+        if f == 0 {
+            "uncapped".to_owned()
+        } else {
+            f.to_string()
+        }
+    });
+    let mut seen_scale = false;
+    let mut seen_fps = false;
+    let mut seen_console = false;
+    let mut lines: Vec<String> = Vec::new();
+    if let Some(src) = existing {
+        for raw in src.lines() {
+            let trimmed = raw.split('#').next().unwrap_or("").trim();
+            if let Some((k, _)) = trimmed.split_once('=') {
+                match k.trim() {
+                    "render_scale" => {
+                        lines.push(format!("render_scale = {render_scale:.2}"));
+                        seen_scale = true;
+                        continue;
+                    }
+                    "fps_limit" => {
+                        if let Some(ref f) = fps_str {
+                            lines.push(format!("fps_limit = {f}"));
+                            seen_fps = true;
+                            continue;
+                        }
+                    }
+                    "console_profile" => {
+                        lines.push(format!("console_profile = {console_val}"));
+                        seen_console = true;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            lines.push(raw.to_owned());
+        }
+    } else {
+        lines.push("# Boxon live overlay configuration".to_owned());
+    }
+    if !seen_scale {
+        lines.push(format!("render_scale = {render_scale:.2}"));
+    }
+    if !seen_fps && let Some(ref f) = fps_str {
+        lines.push(format!("fps_limit = {f}"));
+    }
+    if !seen_console {
+        lines.push(format!("console_profile = {console_val}"));
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+fn persist_d3d12_conf(state: &D3d12OverlayState) {
+    if cfg!(test) {
+        return;
+    }
+    let Some(path) = overlay_conf_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let existing = std::fs::read_to_string(&path).ok();
+    let fps_val = FPS_LIMIT.load(Ordering::Relaxed);
+    let fps_opt = (fps_val != u32::MAX).then_some(fps_val);
+    let content = merge_overlay_conf_text(
+        existing.as_deref(),
+        state.effective_render_scale(),
+        fps_opt,
+        state.console_series_s,
+    );
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
+    let tmp = path.with_file_name(format!(".{name}.tmp.{}", std::process::id()));
+    if std::fs::write(&tmp, content).and_then(|()| std::fs::rename(&tmp, &path)).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// Handles `NAV_*` actions (`1` = Toggle, `2` = Up, `3` = Down, `4` = Left, `5` = Right,
+/// `6` = Confirm, `7` = Back, `8` = PrevTab, `9` = NextTab) for the Windows D3D12 backend
+/// and returns whether the overlay is now open.
+pub fn overlay_d3d12_nav(action: u64) -> bool {
+    let mut state = D3D12_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    state.ensure_init();
+    if action == NAV_TOGGLE {
+        let next = !is_overlay_open();
+        set_overlay_open(next);
+        return next;
+    }
+    if !is_overlay_open() {
+        return false;
+    }
+    match action {
+        NAV_BACK => {
+            set_overlay_open(false);
+            return false;
+        }
+        NAV_UP => {
+            state.cursor = (state.cursor + D3D12_ROW_COUNT - 1) % D3D12_ROW_COUNT;
+        }
+        NAV_DOWN => {
+            state.cursor = (state.cursor + 1) % D3D12_ROW_COUNT;
+        }
+        NAV_PREV_TAB | NAV_NEXT_TAB => {}
+        NAV_LEFT | NAV_RIGHT | NAV_CONFIRM => {
+            let dir = if action == NAV_LEFT { -1 } else { 1 };
+            let confirm = action == NAV_CONFIRM;
+            match state.cursor % D3D12_ROW_COUNT {
+                0 => {
+                    let next = step_render_scale(state.effective_render_scale(), dir, confirm);
+                    set_live_render_scale(next);
+                }
+                1 => {
+                    let next = step_fps_limit(state.effective_fps_limit(), dir);
+                    set_live_fps_limit(next);
+                }
+                2 => {
+                    drop(state);
+                    let _ = trigger_fullscreen_toggle();
+                    let state = D3D12_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                    persist_d3d12_conf(&state);
+                    return is_overlay_open();
+                }
+                3 => {
+                    state.console_series_s = !state.console_series_s;
+                }
+                _ => {}
+            }
+            persist_d3d12_conf(&state);
+        }
+        _ => {}
+    }
+    is_overlay_open()
+}
+
+/// Returns a snapshot of the D3D12 live overlay state for rendering.
+pub fn overlay_d3d12_snapshot() -> D3d12OverlaySnapshot {
+    let mut state = D3D12_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    state.ensure_init();
+    D3d12OverlaySnapshot {
+        render_scale: state.effective_render_scale(),
+        fps_limit: state.effective_fps_limit(),
+        borderless: BORDERLESS_STATE.load(Ordering::Acquire),
+        console_series_s: state.console_series_s,
+        cursor: state.cursor % D3D12_ROW_COUNT,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    fn test_guard() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn reset_d3d12_state_for_test() {
+        set_overlay_open(false);
+        RENDER_SCALE_BITS.store(0, Ordering::Relaxed);
+        FPS_LIMIT.store(u32::MAX, Ordering::Relaxed);
+        FRAME_INTERVAL_NS.store(u64::MAX, Ordering::Relaxed);
+        FRAME_INTERVAL_EPOCH.store(0, Ordering::Relaxed);
+        FULLSCREEN_HOOK.store(0, Ordering::Release);
+        BORDERLESS_STATE.store(false, Ordering::Release);
+        SCALE_HOOK.store(0, Ordering::Release);
+        FPS_HOOK.store(0, Ordering::Release);
+        let mut st = D3D12_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        *st = D3d12OverlayState::new();
+    }
+
+    #[test]
+    fn parses_overlay_conf_defaults() {
+        let conf = "
+# comment
+output_resolution = 2560x1440
+console_profile = series-s
+render_scale = 0.75
+fps_limit = 60
+";
+        let d = parse_overlay_conf(conf);
+        assert_eq!(d.output_resolution, Some((2560, 1440)));
+        assert_eq!(d.console_profile.as_deref(), Some("series-s"));
+        assert_eq!(d.render_scale, Some(0.75));
+        assert_eq!(d.fps_limit, Some(60));
+        assert_eq!(parse_overlay_conf("fps_limit = uncapped").fps_limit, Some(0));
+    }
+
+    #[test]
+    fn overlay_conf_path_respects_xdg_home_and_localappdata_fallback() {
+        let xdg = overlay_conf_path_with(|k| match k {
+            "XDG_CONFIG_HOME" => Some(OsString::from("/xdg/cfg")),
+            "HOME" => Some(OsString::from("/home/u")),
+            "LOCALAPPDATA" => Some(OsString::from(r"C:\Users\u\AppData\Local")),
+            _ => None,
+        });
+        assert_eq!(
+            xdg,
+            Some(resolve_host_path(Path::new("/xdg/cfg")).join("boxon").join("overlay.conf"))
+        );
+
+        let home = overlay_conf_path_with(|k| match k {
+            "XDG_CONFIG_HOME" => Some(OsString::new()),
+            "HOME" => Some(OsString::from("/home/u")),
+            "LOCALAPPDATA" => Some(OsString::from(r"C:\Users\u\AppData\Local")),
+            _ => None,
+        });
+        assert_eq!(
+            home,
+            Some(
+                resolve_host_path(Path::new("/home/u/.config"))
+                    .join("boxon")
+                    .join("overlay.conf")
+            )
+        );
+
+        let local = overlay_conf_path_with(|k| match k {
+            "XDG_CONFIG_HOME" => Some(OsString::new()),
+            "HOME" => Some(OsString::new()),
+            "LOCALAPPDATA" => Some(OsString::from(r"C:\Users\u\AppData\Local")),
+            _ => None,
+        });
+        assert_eq!(
+            local,
+            Some(PathBuf::from(r"C:\Users\u\AppData\Local").join("Boxon").join("overlay.conf"))
+        );
+
+        assert_eq!(overlay_conf_path_with(|_| None), None);
+        assert_eq!(overlay_conf_path_with(|_| Some(OsString::new())), None);
+    }
+
+    #[test]
+    fn d3d12_nav_toggles_moves_cursor_and_updates_settings() {
+        let _guard = test_guard();
+        reset_d3d12_state_for_test();
+
+        // Closed initially: non-toggle actions are ignored.
+        assert!(!is_overlay_open());
+        assert!(!overlay_d3d12_nav(NAV_DOWN));
+        assert!(!overlay_d3d12_nav(NAV_RIGHT));
+
+        // Open overlay.
+        assert!(overlay_d3d12_nav(NAV_TOGGLE));
+        assert!(is_overlay_open());
+
+        // Row 0: Render Scale steps by 0.05 and updates live_render_scale().
+        assert!(overlay_d3d12_nav(NAV_RIGHT)); // from 2/3 -> 0.70
+        let snap = overlay_d3d12_snapshot();
+        assert_eq!(snap.cursor, 0);
+        assert!((snap.render_scale - 0.70).abs() < 1e-4);
+        assert!((live_render_scale().unwrap() - 0.70).abs() < 1e-4);
+
+        assert!(overlay_d3d12_nav(NAV_LEFT)); // 0.70 -> 0.65
+        assert!((overlay_d3d12_snapshot().render_scale - 0.65).abs() < 1e-4);
+
+        for _ in 0..10 {
+            overlay_d3d12_nav(NAV_LEFT);
+        }
+        assert!((overlay_d3d12_snapshot().render_scale - 0.50).abs() < 1e-4);
+
+        for _ in 0..15 {
+            overlay_d3d12_nav(NAV_RIGHT);
+        }
+        assert!((overlay_d3d12_snapshot().render_scale - 1.00).abs() < 1e-4);
+        assert!(overlay_d3d12_nav(NAV_CONFIRM)); // wraps 1.00 -> 0.50
+        assert!((overlay_d3d12_snapshot().render_scale - 0.50).abs() < 1e-4);
+
+        // Row 1: FPS Limit cycles [0, 30, 45, 60, 90, 120].
+        assert!(overlay_d3d12_nav(NAV_DOWN));
+        assert_eq!(overlay_d3d12_snapshot().cursor, 1);
+        assert_eq!(overlay_d3d12_snapshot().fps_limit, 0);
+        assert!(overlay_d3d12_nav(NAV_RIGHT));
+        assert_eq!(overlay_d3d12_snapshot().fps_limit, 30);
+        assert_eq!(frame_interval_override().map(|(ns, _)| ns), Some(1_000_000_000 / 30));
+        assert!(overlay_d3d12_nav(NAV_RIGHT));
+        assert_eq!(overlay_d3d12_snapshot().fps_limit, 45);
+        assert!(overlay_d3d12_nav(NAV_RIGHT));
+        assert_eq!(overlay_d3d12_snapshot().fps_limit, 60);
+        assert!(overlay_d3d12_nav(NAV_LEFT));
+        assert_eq!(overlay_d3d12_snapshot().fps_limit, 45);
+        assert!(overlay_d3d12_nav(NAV_LEFT));
+        overlay_d3d12_nav(NAV_LEFT);
+        assert_eq!(overlay_d3d12_snapshot().fps_limit, 0);
+        assert_eq!(frame_interval_override().map(|(ns, _)| ns), Some(0));
+
+        // Row 2: Display Mode calls registered fullscreen hook & updates borderless.
+        static HOOK_STATE: AtomicBool = AtomicBool::new(false);
+        fn test_hook() -> bool {
+            !HOOK_STATE.fetch_xor(true, Ordering::AcqRel)
+        }
+        HOOK_STATE.store(false, Ordering::Release);
+        register_fullscreen_hook(test_hook);
+        assert!(overlay_d3d12_nav(NAV_DOWN));
+        assert_eq!(overlay_d3d12_snapshot().cursor, 2);
+        assert!(!overlay_d3d12_snapshot().borderless);
+        assert!(overlay_d3d12_nav(NAV_CONFIRM));
+        assert!(overlay_d3d12_snapshot().borderless);
+        set_borderless_state(false);
+        assert!(!overlay_d3d12_snapshot().borderless);
+
+        // Row 3: Console Profile toggles series-x / series-s, NAV_DOWN wraps to 0.
+        assert!(overlay_d3d12_nav(NAV_DOWN));
+        assert_eq!(overlay_d3d12_snapshot().cursor, 3);
+        assert!(!overlay_d3d12_snapshot().console_series_s);
+        assert!(overlay_d3d12_nav(NAV_RIGHT));
+        assert!(overlay_d3d12_snapshot().console_series_s);
+        assert!(overlay_d3d12_nav(NAV_DOWN));
+        assert_eq!(overlay_d3d12_snapshot().cursor, 0);
+        assert!(overlay_d3d12_nav(NAV_UP));
+        assert_eq!(overlay_d3d12_snapshot().cursor, 3);
+
+        // Back closes overlay.
+        assert!(!overlay_d3d12_nav(NAV_BACK));
+        assert!(!is_overlay_open());
+
+        reset_d3d12_state_for_test();
+    }
+
+    #[test]
+    fn merge_overlay_conf_preserves_other_keys() {
+        let existing = "\
+# Boxon live overlay configuration
+present_mode = mailbox
+output_resolution = 2560x1440
+render_scale = 0.75
+console_profile = series-x
+";
+        let merged = merge_overlay_conf_text(Some(existing), 0.85, Some(60), true);
+        assert!(merged.contains("present_mode = mailbox\n"));
+        assert!(merged.contains("output_resolution = 2560x1440\n"));
+        assert!(merged.contains("render_scale = 0.85\n"));
+        assert!(merged.contains("fps_limit = 60\n"));
+        assert!(merged.contains("console_profile = series-s\n"));
+    }
+}
