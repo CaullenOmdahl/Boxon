@@ -127,6 +127,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "boxon-bench"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "rusqlite",
+ "serde",
+ "tempfile",
+]
+
+[[package]]
 name = "boxon-core"
 version = "0.1.0"
 dependencies = [
@@ -143,6 +154,9 @@ dependencies = [
 [[package]]
 name = "boxon-formats"
 version = "0.1.0"
+dependencies = [
+ "miniz_oxide 0.9.1",
+]
 
 [[package]]
 name = "boxon-game"
@@ -246,6 +260,16 @@ dependencies = [
  "boxon-core",
  "tempfile",
  "tracing",
+]
+
+[[package]]
+name = "boxon-save-tool"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "boxon-formats",
+ "boxon-hle",
+ "clap",
 ]
 
 [[package]]

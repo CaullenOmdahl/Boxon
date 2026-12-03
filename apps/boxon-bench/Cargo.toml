@@ -1,0 +1,19 @@
+[package]
+name = "boxon-bench"
+description = "Multi-title GPU benchmark sweep harness and SQLite regression analyzer."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rusqlite.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

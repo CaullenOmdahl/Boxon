@@ -939,6 +939,210 @@ static VTABLE: Methods<30> = Methods([
     submit_result as *const (),        // 0xe8
 ]);
 
+/// Decoded container/blob metadata returned by a [`SaveDecoder`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedSaveMetadata {
+    pub format: String,
+    pub xuid: Option<u64>,
+    pub title: Option<String>,
+    pub payload_len: usize,
+}
+
+/// Pluggable title-specific or global save format decoder.
+pub trait SaveDecoder: Send + Sync {
+    fn id(&self) -> &'static str;
+    fn can_decode(&self, data: &[u8]) -> bool;
+    fn decode_metadata(&self, data: &[u8]) -> Result<DecodedSaveMetadata, String>;
+}
+
+/// Decoder for verified `ASAV\x02` containers.
+pub struct AsavSaveDecoder;
+
+impl SaveDecoder for AsavSaveDecoder {
+    fn id(&self) -> &'static str {
+        "asav2"
+    }
+
+    fn can_decode(&self, data: &[u8]) -> bool {
+        data.starts_with(boxon_formats::asav::MAGIC)
+    }
+
+    fn decode_metadata(&self, data: &[u8]) -> Result<DecodedSaveMetadata, String> {
+        let parsed = boxon_formats::asav::parse_and_verify(data).map_err(|e| e.to_string())?;
+        Ok(DecodedSaveMetadata {
+            format: "asav2".to_owned(),
+            xuid: Some(parsed.xuid),
+            title: Some(parsed.title),
+            payload_len: parsed.payload.len(),
+        })
+    }
+}
+
+/// Generic opaque-blob fallback decoder used when no specialized decoder matches.
+pub struct GenericSaveDecoder;
+
+impl SaveDecoder for GenericSaveDecoder {
+    fn id(&self) -> &'static str {
+        "generic"
+    }
+
+    fn can_decode(&self, _data: &[u8]) -> bool {
+        true
+    }
+
+    fn decode_metadata(&self, data: &[u8]) -> Result<DecodedSaveMetadata, String> {
+        Ok(DecodedSaveMetadata {
+            format: "generic".to_owned(),
+            xuid: None,
+            title: None,
+            payload_len: data.len(),
+        })
+    }
+}
+
+/// Registry resolving per-title decoders, then global decoders, then [`GenericSaveDecoder`].
+#[derive(Default)]
+pub struct SaveDecoderRegistry {
+    title_decoders: std::collections::HashMap<u32, Vec<Box<dyn SaveDecoder>>>,
+    global_decoders: Vec<Box<dyn SaveDecoder>>,
+}
+
+impl SaveDecoderRegistry {
+    /// Creates an empty decoder registry (always falls back to [`GenericSaveDecoder`]).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a registry pre-populated with built-in global decoders (`ASAV\x02`).
+    pub fn with_defaults() -> Self {
+        let mut reg = Self::new();
+        reg.register_global(Box::new(AsavSaveDecoder));
+        reg
+    }
+
+    /// Registers a decoder checked first for saves belonging to `title_id`.
+    pub fn register_for_title(&mut self, title_id: u32, decoder: Box<dyn SaveDecoder>) {
+        self.title_decoders
+            .entry(title_id)
+            .or_default()
+            .push(decoder);
+    }
+
+    /// Registers a decoder checked for any title after per-title decoders.
+    pub fn register_global(&mut self, decoder: Box<dyn SaveDecoder>) {
+        self.global_decoders.push(decoder);
+    }
+
+    /// Decodes save metadata, trying `title_id` decoders, then global decoders, then generic fallback.
+    pub fn decode(&self, title_id: Option<u32>, data: &[u8]) -> Result<DecodedSaveMetadata, String> {
+        if let Some(tid) = title_id
+            && let Some(decoders) = self.title_decoders.get(&tid)
+        {
+            for dec in decoders {
+                if dec.can_decode(data) {
+                    return dec.decode_metadata(data);
+                }
+            }
+        }
+        for dec in &self.global_decoders {
+            if dec.can_decode(data) {
+                return dec.decode_metadata(data);
+            }
+        }
+        GenericSaveDecoder.decode_metadata(data)
+    }
+}
+
+/// Summary of one committed `XGameSave` container on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaveContainerSummary {
+    pub name: String,
+    pub display: String,
+    pub version: u64,
+    pub dir: PathBuf,
+    pub blobs: Vec<(String, u64)>,
+}
+
+/// Validates an `XGameSave` container name using the runtime's container path grammar.
+pub fn is_valid_container_name(name: &str) -> bool {
+    valid_container(name)
+}
+
+/// Scans an `XGameSave` root directory and returns every committed container summary.
+pub fn inspect_save_dir(root: &Path) -> std::io::Result<Vec<SaveContainerSummary>> {
+    let entries = match std::fs::read_dir(root) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        if let Ok(Some(ver)) = current(&path) {
+            let blobs = ver.sizes();
+            out.push(SaveContainerSummary {
+                name: ver.name,
+                display: ver.display,
+                version: ver.number,
+                dir: path,
+                blobs,
+            });
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(out)
+}
+
+/// Reads all committed blobs belonging to container `name` under `root`.
+pub fn read_container_blobs(root: &Path, name: &str) -> std::io::Result<Vec<(String, Vec<u8>)>> {
+    if !valid_container(name) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid XGameSave container name",
+        ));
+    }
+    let dir = container_dir(root, name);
+    let Some(ver) = current_named(&dir, name)? else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "container not found",
+        ));
+    };
+    let mut out = Vec::with_capacity(ver.blobs.len());
+    for (i, bname) in ver.blobs.iter().enumerate() {
+        let data = std::fs::read(ver.blob(i))?;
+        out.push((bname.clone(), data));
+    }
+    Ok(out)
+}
+
+/// Commits a single named blob into container `name` under `root`, creating or advancing its version.
+pub fn import_container_blob(
+    root: &Path,
+    name: &str,
+    display: &str,
+    blob_name: &str,
+    data: &[u8],
+) -> std::io::Result<u64> {
+    if !valid_container(name) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid XGameSave container name",
+        ));
+    }
+    let dir = container_dir(root, name);
+    let next_ver = match current(&dir) {
+        Ok(prev) => prev.map_or(1, |v| v.number + 1),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 1,
+        Err(e) => return Err(e),
+    };
+    commit(&dir, next_ver, name, display, &[(blob_name, Source::Data(data))])?;
+    Ok(next_ver)
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::BufRead;
@@ -1330,5 +1534,82 @@ mod tests {
         assert!(found.is_empty());
         close_container(this, container);
         close_provider(this, provider);
+    }
+
+    #[test]
+    fn save_decoder_pluggable_per_title_and_generic_fallback() {
+        struct CustomTitleDecoder;
+        impl SaveDecoder for CustomTitleDecoder {
+            fn id(&self) -> &'static str {
+                "custom-test"
+            }
+            fn can_decode(&self, data: &[u8]) -> bool {
+                data.starts_with(b"CUST")
+            }
+            fn decode_metadata(&self, data: &[u8]) -> Result<DecodedSaveMetadata, String> {
+                Ok(DecodedSaveMetadata {
+                    format: "custom-test".to_owned(),
+                    xuid: Some(0xCAFE),
+                    title: Some("Custom Header".to_owned()),
+                    payload_len: data.len().saturating_sub(4),
+                })
+            }
+        }
+
+        let mut reg = SaveDecoderRegistry::with_defaults();
+        reg.register_for_title(0x1111_2222, Box::new(CustomTitleDecoder));
+
+        // Title-specific decoder matches only its registered title_id.
+        let custom_blob = b"CUSTpayload";
+        let m1 = reg.decode(Some(0x1111_2222), custom_blob).unwrap();
+        assert_eq!(m1.format, "custom-test");
+        assert_eq!(m1.xuid, Some(0xCAFE));
+        assert_eq!(m1.payload_len, 7);
+
+        let m2 = reg.decode(Some(0x9999_0000), custom_blob).unwrap();
+        assert_eq!(m2.format, "generic");
+        assert_eq!(m2.payload_len, custom_blob.len());
+
+        // Built-in global ASAV\x02 decoder decodes verified containers.
+        let asav_blob = boxon_formats::asav::build(b"state-bytes", 0x42, "AutoSlot");
+        let m3 = reg.decode(None, &asav_blob).unwrap();
+        assert_eq!(m3.format, "asav2");
+        assert_eq!(m3.xuid, Some(0x42));
+        assert_eq!(m3.payload_len, 11);
+    }
+
+    #[test]
+    fn xgamesave_invalid_container_names_rejected() {
+        let too_long = "a".repeat(257);
+        for bad in [
+            "",
+            "..",
+            "a/../b",
+            "bad.",
+            r"a\b",
+            "bad space",
+            too_long.as_str(),
+        ] {
+            assert!(
+                !is_valid_container_name(bad),
+                "expected container name {bad:?} to be rejected"
+            );
+        }
+        for good in ["slot_01", "profile/save-1.dat"] {
+            assert!(
+                is_valid_container_name(good),
+                "expected container name {good:?} to be accepted"
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        assert!(import_container_blob(dir.path(), "bad..", "Bad", "b", b"x").is_err());
+        assert_eq!(
+            import_container_blob(dir.path(), "slot_01", "Slot 1", "state.dat", b"abc").unwrap(),
+            1
+        );
+        let summary = inspect_save_dir(dir.path()).unwrap();
+        assert_eq!(summary.len(), 1);
+        assert_eq!(summary[0].name, "slot_01");
     }
 }
