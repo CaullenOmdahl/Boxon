@@ -189,6 +189,9 @@ impl LaunchPlan {
             ),
             ("BOXON_FPS_LIMIT".to_owned(), cfg.fps_limit.to_string()),
         ];
+        if !cfg.gpu_selector.is_empty() {
+            env.push(("BOXON_GPU".to_owned(), cfg.gpu_selector.clone()));
+        }
         if !cfg.cache_dir.is_empty() {
             env.push(("BOXON_CACHE_DIR".to_owned(), cfg.cache_dir.clone()));
         }

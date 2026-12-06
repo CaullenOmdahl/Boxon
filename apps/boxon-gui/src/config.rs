@@ -14,10 +14,14 @@ pub struct GlobalConfig {
     pub wine_path: String,
     pub backend: String,
     pub console_profile: String,
+    pub gpu_selector: String,
     pub render_scale: f32,
     pub fps_limit: u32,
     pub cache_dir: String,
     pub data_dir: String,
+    pub dark_theme: bool,
+    pub setup_completed: bool,
+    pub developer_mode: bool,
     pub extra_args: Vec<String>,
 }
 
@@ -29,10 +33,14 @@ impl Default for GlobalConfig {
             wine_path: String::new(),
             backend: "vulkan".to_owned(),
             console_profile: "series-x".to_owned(),
+            gpu_selector: String::new(),
             render_scale: 1.0,
             fps_limit: 60,
             cache_dir: String::new(),
             data_dir: String::new(),
+            dark_theme: true,
+            setup_completed: false,
+            developer_mode: false,
             extra_args: Vec::new(),
         }
     }
@@ -56,6 +64,7 @@ pub struct TitleOverrideConfig {
 pub struct EffectiveConfig {
     pub backend: String,
     pub console_profile: String,
+    pub gpu_selector: String,
     pub render_scale: f32,
     pub fps_limit: u32,
     pub cache_dir: String,
@@ -72,6 +81,7 @@ impl EffectiveConfig {
             console_profile: ov
                 .console_profile
                 .unwrap_or_else(|| global.console_profile.clone()),
+            gpu_selector: global.gpu_selector.clone(),
             render_scale: ov.render_scale.unwrap_or(global.render_scale).clamp(0.5, 1.0),
             fps_limit: ov.fps_limit.unwrap_or(global.fps_limit),
             cache_dir: ov.cache_dir.unwrap_or_else(|| global.cache_dir.clone()),
