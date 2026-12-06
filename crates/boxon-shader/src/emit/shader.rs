@@ -31,6 +31,9 @@ thread_local! {
     /// Per-thread override for [`constants_raw`] in unit tests.
     pub(crate) static CONSTANTS_RAW_HERE: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
+    /// Per-thread override for [`heap_first_lane`] in unit tests.
+    pub(crate) static HEAP_FIRST_LANE_HERE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Whether shaders read constant buffers as raw byte buffers (`t<slot>` root
@@ -43,6 +46,18 @@ pub fn constants_raw() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::env_var("BOXON_PORT_CBV").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Whether uniform descriptor heap indices are scalarized with
+/// `waveReadLaneFirst.i32` (`BOXON_HEAP_FIRST_LANE=1`, off by default) to
+/// avoid RADV/ACO waterfall loops on RDNA2 GPUs (Issue #64).
+pub fn heap_first_lane() -> bool {
+    #[cfg(test)]
+    if let Some(on) = HEAP_FIRST_LANE_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::env_var("BOXON_HEAP_FIRST_LANE").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
@@ -506,6 +521,13 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
+        let index = if heap_first_lane() && !nonuniform {
+            self.flags |= flags::WAVE_OPS;
+            let i32t = self.t.i32;
+            self.op(block, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[index])
+        } else {
+            index
+        };
         // On Tier-1/Tier-2 D3D12 hosts (view_slots < VIEW_SLOTS), virtual title
         // slots past the direct prefix are compacted into the 1M heap and
         // translated through the `REMAP_AT` table in `t0` (`STRIDE_SPACE`).
@@ -1320,5 +1342,34 @@ mod tests {
         let part = container.part(FourCC::SFI0).unwrap();
         let features = u64::from_le_bytes(part.data.try_into().unwrap());
         assert_eq!(features & 0x1040_0000, 0, "untaken atomic64 flags leaked: {features:#x}");
+    }
+
+    #[test]
+    fn heap_first_lane_wraps_uniform_indices_only() {
+        use super::super::bitcode::Term;
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                super::HEAP_FIRST_LANE_HERE.with(|c| c.set(None));
+            }
+        }
+        let _reset = Reset;
+        super::HEAP_FIRST_LANE_HERE.with(|c| c.set(Some(true)));
+
+        let mut uniform_shader = Shader::new(false);
+        uniform_shader.threads = Some([1, 1, 1]);
+        let b = uniform_shader.entry;
+        let idx = uniform_shader.m.i32(3);
+        let _ = uniform_shader.heap_handle(b, idx, false, false, (11, 0));
+        uniform_shader.m.terminate(b, Term::Ret);
+        assert_eq!(uniform_shader.m.written_calls("dx.op.waveReadLaneFirst.i32"), 1);
+
+        let mut div_shader = Shader::new(false);
+        div_shader.threads = Some([1, 1, 1]);
+        let b2 = div_shader.entry;
+        let idx2 = div_shader.m.i32(3);
+        let _ = div_shader.heap_handle(b2, idx2, false, true, (11, 0));
+        div_shader.m.terminate(b2, Term::Ret);
+        assert_eq!(div_shader.m.written_calls("dx.op.waveReadLaneFirst.i32"), 0);
     }
 }

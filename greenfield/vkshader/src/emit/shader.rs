@@ -118,6 +118,25 @@ pub const USER_ROOT_ADDRESS: u32 = 0x104;
 /// ([`crate::spill::is_spilled`]).
 pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 
+#[cfg(test)]
+thread_local! {
+    /// Per-thread override for [`heap_first_lane`] in unit tests.
+    pub(crate) static HEAP_FIRST_LANE_HERE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Whether uniform descriptor heap indices are scalarized with
+/// `waveReadLaneFirst.i32` (`BOXON_HEAP_FIRST_LANE=1`, off by default) to
+/// avoid RADV/ACO waterfall loops on RDNA2 GPUs (Issue #64).
+pub fn heap_first_lane() -> bool {
+    #[cfg(test)]
+    if let Some(on) = HEAP_FIRST_LANE_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::env_var("BOXON_HEAP_FIRST_LANE").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
     /// ForceEarlyDepthStencil: HLSL's `[earlydepthstencil]` (no `SFI0` bit).
@@ -508,6 +527,13 @@ impl Shader {
         props: (u32, u32),
         bounded: bool,
     ) -> V {
+        let index = if heap_first_lane() && !nonuniform {
+            self.flags |= flags::WAVE_OPS;
+            let i32t = self.t.i32;
+            self.op(block, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[index])
+        } else {
+            index
+        };
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         // (the raw twins of buffer views lie past it: such an index comes bounded)
         let limit = if bounded { 0 } else { VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed) };
@@ -1033,5 +1059,56 @@ impl Shader {
             list.push(Some(self.m.md_node(ops)));
         }
         Some(self.m.md_node(list))
+    }
+}
+
+#[cfg(test)]
+mod heap_first_lane_tests {
+    use super::*;
+    use super::super::bitcode::Term;
+    use crate::dxbc::{Container, FourCC};
+
+    #[test]
+    fn heap_first_lane_wraps_uniform_indices_only() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                HEAP_FIRST_LANE_HERE.with(|c| c.set(None));
+            }
+        }
+        let _reset = Reset;
+        HEAP_FIRST_LANE_HERE.with(|c| c.set(Some(true)));
+
+        let mut uniform_shader = Shader::new(false);
+        uniform_shader.threads = Some([1, 1, 1]);
+        let b = uniform_shader.entry;
+        let zero = uniform_shader.m.i32(0);
+        let tid = uniform_shader.op(b, "threadId.i32", Attr::ReadNone, uniform_shader.t.i32, 93, &[zero]);
+        let h = uniform_shader.heap_handle(b, tid, false, false, (10 | 0x1000, 0x409));
+        let v = uniform_shader.m.f32(0);
+        let mask = uniform_shader.m.i8(0xF);
+        uniform_shader.op(b, "bufferStore.f32", Attr::NoUnwind, uniform_shader.t.void, 69, &[h, zero, zero, v, v, v, v, mask]);
+        uniform_shader.m.terminate(b, Term::Ret);
+        assert_ne!(uniform_shader.flags & flags::WAVE_OPS, 0);
+        let d1 = uniform_shader.finish();
+        let c1 = Container::parse(&d1).unwrap();
+        let f1 = u64::from_le_bytes(c1.part(FourCC::SFI0).unwrap().data.try_into().unwrap());
+        assert_ne!(f1 & 0x4000, 0);
+
+        let mut div_shader = Shader::new(false);
+        div_shader.threads = Some([1, 1, 1]);
+        let b2 = div_shader.entry;
+        let zero2 = div_shader.m.i32(0);
+        let tid2 = div_shader.op(b2, "threadId.i32", Attr::ReadNone, div_shader.t.i32, 93, &[zero2]);
+        let h2 = div_shader.heap_handle(b2, tid2, false, true, (10 | 0x1000, 0x409));
+        let v2 = div_shader.m.f32(0);
+        let mask2 = div_shader.m.i8(0xF);
+        div_shader.op(b2, "bufferStore.f32", Attr::NoUnwind, div_shader.t.void, 69, &[h2, zero2, zero2, v2, v2, v2, v2, mask2]);
+        div_shader.m.terminate(b2, Term::Ret);
+        assert_eq!(div_shader.flags & flags::WAVE_OPS, 0);
+        let d2 = div_shader.finish();
+        let c2 = Container::parse(&d2).unwrap();
+        let f2 = u64::from_le_bytes(c2.part(FourCC::SFI0).unwrap().data.try_into().unwrap());
+        assert_eq!(f2 & 0x4000, 0);
     }
 }
