@@ -4,7 +4,7 @@
 
 use super::*;
 
-const PARALLEL_SLOTS_MIN: usize = usize::MAX;
+const PARALLEL_SLOTS_MIN: usize = 1024;
 
 /// Canonical sentinel stored in `SlotCache` for any non-view descriptor (`words[0] != VIEW_TAG`).
 /// Must be non-zero (`!= [0; 3]`, which `Paged::pages` reserves for unset slots) and distinct from `VIEW_TAG`.
@@ -35,6 +35,7 @@ pub(super) struct ChunkOut {
 
 pub(super) struct SlotPrepSnap<'a> {
     pub(super) slot_cache: crate::slotcache::PagedSnap<'a, [u32; 3]>,
+    pub(super) stale_words: &'a HashMap<u64, [u32; 3]>,
     pub(super) table: &'a ViewTable,
     pub(super) view_heaps: &'a [(u64, u64)],
     pub(super) buffers: &'a HashMap<u64, (u64, u64)>,
@@ -96,6 +97,11 @@ fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: us
             sorted_unique = false;
         }
         prev_addr = r.addr;
+
+        if !snap.stale_words.is_empty() && snap.stale_words.contains_key(&r.addr) {
+            items.push(ChunkItem::Fallback { slot_idx: (base_idx + i) as u32, hits_before: hits });
+            continue;
+        }
 
         let (hit, fidx) = snap.slot_cache.fast_holds(r.addr, cache_words_for(r.words));
         if hit {
@@ -280,32 +286,137 @@ fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: us
     ChunkOut { items, hits, buf_count, sorted_unique, first_addr, last_addr }
 }
 
+struct SlotPrepJob {
+    epoch: u64,
+    snap_ptr: usize,
+    slots_ptr: usize,
+    slots_len: usize,
+    n_workers: usize,
+    ranges: [(usize, usize); 3],
+    out_ptr: usize,
+}
+
+struct SlotPrepPool {
+    dispatch_lock: std::sync::Mutex<()>,
+    state: std::sync::Mutex<SlotPrepJob>,
+    wake: std::sync::Condvar,
+    done_count: std::sync::atomic::AtomicUsize,
+    done_lock: std::sync::Mutex<()>,
+    done_cv: std::sync::Condvar,
+}
+
+impl SlotPrepPool {
+    fn new() -> Arc<Self> {
+        let pool = Arc::new(Self {
+            dispatch_lock: std::sync::Mutex::new(()),
+            state: std::sync::Mutex::new(SlotPrepJob {
+                epoch: 0,
+                snap_ptr: 0,
+                slots_ptr: 0,
+                slots_len: 0,
+                n_workers: 0,
+                ranges: [(0, 0); 3],
+                out_ptr: 0,
+            }),
+            wake: std::sync::Condvar::new(),
+            done_count: std::sync::atomic::AtomicUsize::new(0),
+            done_lock: std::sync::Mutex::new(()),
+            done_cv: std::sync::Condvar::new(),
+        });
+        for worker_idx in 0..3usize {
+            let p = Arc::clone(&pool);
+            let _ = std::thread::Builder::new()
+                .name(format!("vkback-slot{worker_idx}"))
+                .spawn(move || {
+                    let mut seen_epoch = 0u64;
+                    loop {
+                        let job = {
+                            let mut st = p.state.lock().unwrap_or_else(|e| e.into_inner());
+                            while st.epoch == seen_epoch {
+                                st = p.wake.wait(st).unwrap_or_else(|e| e.into_inner());
+                            }
+                            seen_epoch = st.epoch;
+                            if worker_idx >= st.n_workers {
+                                None
+                            } else {
+                                Some((st.snap_ptr, st.slots_ptr, st.slots_len, st.ranges[worker_idx], st.out_ptr, st.n_workers))
+                            }
+                        };
+                        let Some((snap_ptr, slots_ptr, slots_len, (a, b), out_ptr, n_workers)) = job else {
+                            continue;
+                        };
+                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                            let snap = &*(snap_ptr as *const SlotPrepSnap<'_>);
+                            let slots = std::slice::from_raw_parts(slots_ptr as *const SlotRead, slots_len);
+                            prepare_slots_chunk(snap, &slots[a..b], a)
+                        }));
+                        if let Ok(chunk) = res {
+                            // SAFETY: `worker_idx < n_workers <= 3` and each worker writes only its disjoint slot before signaling completion.
+                            unsafe { *(out_ptr as *mut Option<ChunkOut>).add(worker_idx) = Some(chunk) };
+                        }
+                        if p.done_count.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1 == n_workers {
+                            let _g = p.done_lock.lock().unwrap_or_else(|e| e.into_inner());
+                            p.done_cv.notify_one();
+                        }
+                    }
+                });
+        }
+        pool
+    }
+}
+
 pub(super) fn prepare_slots_parallel(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], threads: usize) -> Vec<ChunkOut> {
+    static POOL: std::sync::OnceLock<Arc<SlotPrepPool>> = std::sync::OnceLock::new();
     let n_chunks = threads.clamp(1, 4).min(slots.len().div_ceil(256).max(1));
     if n_chunks <= 1 {
         return vec![prepare_slots_chunk(snap, slots, 0)];
     }
     let chunk_len = slots.len().div_ceil(n_chunks);
-    let mut ranges = Vec::with_capacity(n_chunks);
-    let mut start = 0;
-    while start < slots.len() {
+    let mut ranges = [(0usize, 0usize); 4];
+    let mut actual_chunks = 0usize;
+    let mut start = 0usize;
+    while start < slots.len() && actual_chunks < 4 {
         let end = (start + chunk_len).min(slots.len());
-        ranges.push((start, end));
+        ranges[actual_chunks] = (start, end);
+        actual_chunks += 1;
         start = end;
     }
-    let (first, rest) = ranges.split_first().unwrap();
-    std::thread::scope(|s| {
-        let handles: Vec<_> = rest
-            .iter()
-            .map(|&(a, b)| s.spawn(move || prepare_slots_chunk(snap, &slots[a..b], a)))
-            .collect();
-        let mut out = Vec::with_capacity(ranges.len());
-        out.push(prepare_slots_chunk(snap, &slots[first.0..first.1], first.0));
-        for h in handles {
-            out.push(h.join().expect("slot prep worker panicked"));
+    if actual_chunks <= 1 {
+        return vec![prepare_slots_chunk(snap, slots, 0)];
+    }
+    let n_workers = actual_chunks - 1;
+    let pool = POOL.get_or_init(SlotPrepPool::new);
+    let _dispatch = pool.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut worker_out: [Option<ChunkOut>; 3] = [None, None, None];
+    pool.done_count.store(0, std::sync::atomic::Ordering::Release);
+    {
+        let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.snap_ptr = (snap as *const SlotPrepSnap<'_>) as usize;
+        st.slots_ptr = slots.as_ptr() as usize;
+        st.slots_len = slots.len();
+        st.n_workers = n_workers;
+        st.ranges.copy_from_slice(&ranges[1..4]);
+        st.out_ptr = worker_out.as_mut_ptr() as usize;
+        st.epoch += 1;
+    }
+    pool.wake.notify_all();
+
+    let (a0, b0) = ranges[0];
+    let first = prepare_slots_chunk(snap, &slots[a0..b0], a0);
+
+    {
+        let mut dg = pool.done_lock.lock().unwrap_or_else(|e| e.into_inner());
+        while pool.done_count.load(std::sync::atomic::Ordering::Acquire) < n_workers {
+            dg = pool.done_cv.wait(dg).unwrap_or_else(|e| e.into_inner());
         }
-        out
-    })
+    }
+
+    let mut out = Vec::with_capacity(actual_chunks);
+    out.push(first);
+    for slot in worker_out.iter_mut().take(n_workers) {
+        out.push(slot.take().expect("slot prep worker panicked"));
+    }
+    out
 }
 
 fn has_duplicates_or_deduped(slots: &[SlotRead]) -> bool {
@@ -399,7 +510,6 @@ impl Live {
                 self.slot_cache.set_fast_range(s, e);
             }
             if slots.len() >= PARALLEL_SLOTS_MIN
-                && self.stale_words.is_empty()
                 && self.be.live
                 && self.be.watch.is_none()
                 && self.be.slot_dbg.is_empty()
@@ -410,6 +520,7 @@ impl Live {
                 let chunks = {
                     let snap = SlotPrepSnap {
                         slot_cache: self.slot_cache.snap(),
+                        stale_words: &self.stale_words,
                         table: &self.table,
                         view_heaps: &self.be.view_heaps,
                         buffers: &self.be.buffers,
@@ -998,8 +1109,11 @@ mod tests {
         }
 
         let view_heaps = vec![(heap_start, heap_end)];
+        let mut stale_words = HashMap::default();
+        stale_words.insert(slots[15].addr, slots[15].words);
         let snap = SlotPrepSnap {
             slot_cache: cache.snap(),
+            stale_words: &stale_words,
             table: &table,
             view_heaps: &view_heaps,
             buffers: &buffers,
@@ -1014,6 +1128,10 @@ mod tests {
 
         let serial = prepare_slots_chunk(&snap, &slots, 0);
         let parallel = prepare_slots_parallel(&snap, &slots, 4);
+        assert!(matches!(
+            serial.items.iter().find(|it| matches!(it, ChunkItem::Fallback { slot_idx: 15, .. })),
+            Some(ChunkItem::Fallback { slot_idx: 15, .. })
+        ));
 
         assert_eq!(parallel.len(), 4);
         assert_eq!(parallel.iter().map(|c| c.hits).sum::<u64>(), serial.hits);
