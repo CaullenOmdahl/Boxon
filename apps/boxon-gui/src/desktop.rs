@@ -1,0 +1,236 @@
+//! Cross-platform desktop helpers (native folder/file pickers and file-manager launchers)
+//! using built-in OS tools without external crate dependencies.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+
+use eframe::egui;
+
+/// Identifies which text field a native picker dialog should populate upon completion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickerTarget {
+    LibraryRoot,
+    SaveRoot,
+    BackupDir,
+    ImportFile,
+    ProfileToml,
+    CacheDir,
+    RuntimeBin,
+    WineBin,
+}
+
+/// Completed selection produced by a background picker dialog thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PickerOutcome {
+    pub target: PickerTarget,
+    pub path: PathBuf,
+}
+
+/// Launches a native folder or file picker off the UI thread and wakes egui when done.
+pub fn spawn_picker(
+    target: PickerTarget,
+    is_dir: bool,
+    title: &str,
+    start_dir: Option<&Path>,
+    slot: Arc<Mutex<Option<PickerOutcome>>>,
+    ctx: egui::Context,
+) {
+    let title = title.to_owned();
+    let start = start_dir.filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf);
+    std::thread::spawn(move || {
+        let picked = if is_dir {
+            pick_folder(&title, start.as_deref())
+        } else {
+            pick_file(&title, start.as_deref())
+        };
+        if let Some(path) = picked {
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(PickerOutcome { target, path });
+            ctx.request_repaint();
+        }
+    });
+}
+
+/// Opens a native OS folder selection dialog, returning `None` if cancelled or unavailable.
+pub fn pick_folder(title: &str, start_dir: Option<&Path>) -> Option<PathBuf> {
+    pick_native(true, title, start_dir)
+}
+
+/// Opens a native OS file selection dialog, returning `None` if cancelled or unavailable.
+pub fn pick_file(title: &str, start_dir: Option<&Path>) -> Option<PathBuf> {
+    pick_native(false, title, start_dir)
+}
+
+/// Opens an existing file or folder in the user's system file manager.
+pub fn open_in_file_manager(path: &Path) -> Result<(), String> {
+    if path.as_os_str().is_empty() {
+        return Err("No folder path is set yet.".to_owned());
+    }
+    if !path.exists() {
+        return Err(format!("Folder does not exist yet: {}", path.display()));
+    }
+    let target = if path.is_file() {
+        path.parent().unwrap_or(path)
+    } else {
+        path
+    };
+
+    #[cfg(target_os = "linux")]
+    let mut cmd = {
+        let mut c = Command::new("xdg-open");
+        c.arg(target);
+        c
+    };
+
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut c = Command::new("explorer");
+        c.arg(target);
+        c.creation_flags(CREATE_NO_WINDOW);
+        c
+    };
+
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = Command::new("open");
+        c.arg(target);
+        c
+    };
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    return Err(format!(
+        "Opening folders is not supported on this platform ({}).",
+        target.display()
+    ));
+
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Could not open {}: {e}", target.display()))
+}
+
+#[cfg(target_os = "linux")]
+fn pick_native(is_dir: bool, title: &str, start_dir: Option<&Path>) -> Option<PathBuf> {
+    let mut zenity = Command::new("zenity");
+    zenity.arg("--file-selection").arg("--title").arg(title);
+    if is_dir {
+        zenity.arg("--directory");
+    }
+    if let Some(dir) = start_dir.filter(|p| p.exists()) {
+        let mut formatted = dir.display().to_string();
+        if dir.is_dir() && !formatted.ends_with('/') {
+            formatted.push('/');
+        }
+        zenity.arg("--filename").arg(formatted);
+    }
+    if let Ok(out) = zenity.output()
+        && out.status.success()
+    {
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if !s.is_empty() {
+            return Some(PathBuf::from(s));
+        }
+    }
+
+    let mut kdialog = Command::new("kdialog");
+    kdialog.arg("--title").arg(title);
+    if is_dir {
+        kdialog.arg("--getexistingdirectory");
+    } else {
+        kdialog.arg("--getopenfilename");
+    }
+    if let Some(dir) = start_dir.filter(|p| p.exists()) {
+        kdialog.arg(dir);
+    }
+    if let Ok(out) = kdialog.output()
+        && out.status.success()
+    {
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if !s.is_empty() {
+            return Some(PathBuf::from(s));
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn pick_native(is_dir: bool, title: &str, start_dir: Option<&Path>) -> Option<PathBuf> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let script = if is_dir {
+        "Add-Type -AssemblyName System.Windows.Forms; \
+         $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
+         $d.Description = $env:BOXON_PICKER_TITLE; \
+         if ($env:BOXON_PICKER_START -and (Test-Path $env:BOXON_PICKER_START)) { $d.SelectedPath = $env:BOXON_PICKER_START }; \
+         if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.SelectedPath) }"
+    } else {
+        "Add-Type -AssemblyName System.Windows.Forms; \
+         $d = New-Object System.Windows.Forms.OpenFileDialog; \
+         $d.Title = $env:BOXON_PICKER_TITLE; \
+         if ($env:BOXON_PICKER_START -and (Test-Path $env:BOXON_PICKER_START)) { $d.InitialDirectory = $env:BOXON_PICKER_START }; \
+         if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.FileName) }"
+    };
+
+    let mut cmd = Command::new("powershell");
+    cmd.args(["-NoProfile", "-STA", "-Command", script])
+        .env("BOXON_PICKER_TITLE", title)
+        .creation_flags(CREATE_NO_WINDOW);
+    if let Some(dir) = start_dir {
+        cmd.env("BOXON_PICKER_START", dir);
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (!s.is_empty()).then(|| PathBuf::from(s))
+}
+
+#[cfg(target_os = "macos")]
+fn pick_native(is_dir: bool, title: &str, start_dir: Option<&Path>) -> Option<PathBuf> {
+    let verb = if is_dir { "choose folder" } else { "choose file" };
+    let script = format!(
+        "POSIX path of ({verb} with prompt \"{}\"{})",
+        title.replace('"', "\\\""),
+        start_dir
+            .filter(|d| d.exists())
+            .map(|d| format!(
+                " default location POSIX file \"{}\"",
+                d.display().to_string().replace('"', "\\\"")
+            ))
+            .unwrap_or_default()
+    );
+    let out = Command::new("osascript")
+        .args(["-e", &script])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (!s.is_empty()).then(|| PathBuf::from(s))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+fn pick_native(_is_dir: bool, _title: &str, _start_dir: Option<&Path>) -> Option<PathBuf> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_in_file_manager_rejects_empty_or_missing_paths() {
+        let err_empty = open_in_file_manager(Path::new("")).expect_err("empty path should fail");
+        assert!(err_empty.contains("No folder path"));
+
+        let missing = Path::new("/nonexistent-boxon-desktop-test-dir-12345");
+        let err_missing = open_in_file_manager(missing).expect_err("missing path should fail");
+        assert!(err_missing.contains("does not exist"));
+    }
+}

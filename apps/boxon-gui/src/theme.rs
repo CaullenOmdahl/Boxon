@@ -290,6 +290,21 @@ pub fn secondary_button(ui: &mut egui::Ui, p: &Palette, text: &str) -> Response 
     ui.add(btn)
 }
 
+/// Accent danger/stop button for cancelling an active launch or warm task.
+pub fn stop_button(ui: &mut egui::Ui, p: &Palette, text: &str) -> Response {
+    let btn = egui::Button::new(
+        RichText::new(text)
+            .size(14.0)
+            .strong()
+            .color(Color32::WHITE),
+    )
+    .fill(p.status_fault)
+    .stroke(Stroke::new(1.0, p.status_fault))
+    .corner_radius(CornerRadius::same(4))
+    .min_size(Vec2::new(84.0, 38.0));
+    ui.add(btn)
+}
+
 /// Renders a notice strip with a 3 px colored left stripe (`.notice`).
 pub fn notice_banner(ui: &mut egui::Ui, p: &Palette, tone: Tone, prefix: &str, body: &str) {
     let accent = tone.color(p);

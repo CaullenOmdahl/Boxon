@@ -1,6 +1,7 @@
 //! Multi-title desktop launcher GUI for the Boxon Custom Software Runtime.
 
 mod config;
+mod desktop;
 mod gpu;
 mod library;
 mod runner;

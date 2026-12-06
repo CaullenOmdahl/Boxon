@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, RichText, Stroke, Vec2};
 
@@ -9,16 +10,19 @@ use crate::config::{
     EffectiveConfig, GlobalConfig, TitleOverrideConfig, load_global_config, load_title_override,
     reset_title_override, save_global_config, save_title_override,
 };
+use crate::desktop::{PickerOutcome, PickerTarget, spawn_picker};
 use crate::gpu::{HardwareReport, detect_hardware};
 use crate::library::{DiscoveryReport, TitleEntry, discover_library};
-use crate::runner::{LaunchPlan, LaunchStatus, RuntimeProbe, run_isolated_child};
+use crate::runner::{
+    LaunchController, LaunchPlan, LaunchStatus, RuntimeProbe, run_isolated_child_cancellable,
+};
 use crate::saves::{
     backup_save_root, export_container, import_container, inspect_blob_metadata, list_containers,
 };
 use crate::schema::{TitleProfileDocument, load_profile_doc, save_profile_doc};
 use crate::theme::{
     Palette, Tone, apply_theme, info_tip, keycap, notice_banner, paint_boxon_brand, panel_frame,
-    primary_button, secondary_button, status_pill,
+    primary_button, secondary_button, status_pill, stop_button,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -58,6 +62,8 @@ pub struct BoxonApp {
     status_prefix: String,
     status_line: String,
     launch_state: Arc<Mutex<LaunchStatus>>,
+    launch_ctrl: Arc<LaunchController>,
+    pending_picker: Arc<Mutex<Option<PickerOutcome>>>,
     theme_applied_dark: Option<bool>,
 }
 
@@ -114,6 +120,8 @@ impl Default for BoxonApp {
             status_line: "Boxon detected your hardware and is ready to prepare or run titles."
                 .to_owned(),
             launch_state: Arc::new(Mutex::new(LaunchStatus::Idle)),
+            launch_ctrl: Arc::new(LaunchController::default()),
+            pending_picker: Arc::new(Mutex::new(None)),
             theme_applied_dark: None,
         };
         if let Some(idx) = app.selected_idx {
@@ -164,6 +172,70 @@ impl BoxonApp {
 
     fn save_global(&mut self) {
         let _ = save_global_config(&self.config_dir.join("boxon-gui.toml"), &self.global_cfg);
+    }
+
+    fn poll_pending_picker(&mut self) {
+        let picked = self
+            .pending_picker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let Some(outcome) = picked else {
+            return;
+        };
+        let path_str = outcome.path.display().to_string();
+        match outcome.target {
+            PickerTarget::LibraryRoot => {
+                self.global_cfg.library_root = path_str;
+                self.save_global();
+                self.rescan_library();
+            }
+            PickerTarget::SaveRoot => self.save_root_buf = path_str,
+            PickerTarget::BackupDir => self.backup_dir_buf = path_str,
+            PickerTarget::ImportFile => self.import_src_buf = path_str,
+            PickerTarget::ProfileToml => {
+                self.profile_path_buf = path_str;
+                match load_profile_doc(&outcome.path) {
+                    Ok(doc) => {
+                        self.profile_doc = Some(doc);
+                        self.schema_feedback = "Loaded profile file.".to_owned();
+                    }
+                    Err(e) => self.schema_feedback = format!("Load error: {e}"),
+                }
+            }
+            PickerTarget::CacheDir => self.global_cfg.cache_dir = path_str,
+            PickerTarget::RuntimeBin => self.global_cfg.runtime_path = path_str,
+            PickerTarget::WineBin => self.global_cfg.wine_path = path_str,
+        }
+    }
+
+    fn browse_button(
+        &self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        target: PickerTarget,
+        is_dir: bool,
+        title: &str,
+        current_path: &str,
+    ) {
+        if secondary_button(ui, p, "Browse...").clicked() {
+            let start = Path::new(current_path);
+            let start_dir = if current_path.is_empty() {
+                None
+            } else if start.is_file() {
+                start.parent()
+            } else {
+                Some(start)
+            };
+            spawn_picker(
+                target,
+                is_dir,
+                title,
+                start_dir,
+                Arc::clone(&self.pending_picker),
+                ui.ctx().clone(),
+            );
+        }
     }
 
     fn refresh_hardware(&mut self) {
@@ -227,7 +299,20 @@ impl BoxonApp {
         );
     }
 
-    fn launch_selected(&mut self, warm_first: bool) {
+    fn launch_selected(&mut self, ctx: &egui::Context, warm_first: bool) {
+        if self
+            .launch_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_active()
+        {
+            self.set_notice(
+                Tone::Warn,
+                "Already running:",
+                "Stop the current session before launching another.",
+            );
+            return;
+        }
         let Some(entry) = self.selected_entry().cloned() else {
             self.set_notice(Tone::Warn, "Heads up:", "Select a title before pressing PLAY.");
             return;
@@ -262,28 +347,37 @@ impl BoxonApp {
         let plan = LaunchPlan::build_warm_and_run_commands(&runtime, &exe, shaders_opt, &eff);
 
         let state = Arc::clone(&self.launch_state);
+        let ctrl = Arc::clone(&self.launch_ctrl);
+        let repaint = ctx.clone();
+        ctrl.reset();
         *state.lock().unwrap_or_else(|e| e.into_inner()) = if plan.warm_cmd.is_some() {
             LaunchStatus::Warming
         } else {
             LaunchStatus::Running
         };
+        repaint.request_repaint();
 
         std::thread::spawn(move || {
             if let Some(ref warm) = plan.warm_cmd
                 && let Some((prog, args)) = warm.split_first()
             {
                 let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                let warm_res = run_isolated_child(Path::new(prog), &arg_refs, &plan.env, None);
-                if let LaunchStatus::Failed(msg) = warm_res {
-                    *state.lock().unwrap_or_else(|e| e.into_inner()) = LaunchStatus::Failed(msg);
+                let warm_res =
+                    run_isolated_child_cancellable(Path::new(prog), &arg_refs, &plan.env, None, &ctrl);
+                if matches!(warm_res, LaunchStatus::Failed(_) | LaunchStatus::Stopped) {
+                    *state.lock().unwrap_or_else(|e| e.into_inner()) = warm_res;
+                    repaint.request_repaint();
                     return;
                 }
             }
             *state.lock().unwrap_or_else(|e| e.into_inner()) = LaunchStatus::Running;
+            repaint.request_repaint();
             if let Some((prog, args)) = plan.run_cmd.split_first() {
                 let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                let res = run_isolated_child(Path::new(prog), &arg_refs, &plan.env, None);
+                let res =
+                    run_isolated_child_cancellable(Path::new(prog), &arg_refs, &plan.env, None, &ctrl);
                 *state.lock().unwrap_or_else(|e| e.into_inner()) = res;
+                repaint.request_repaint();
             }
         });
 
@@ -295,6 +389,92 @@ impl BoxonApp {
                 entry.display_name, entry.title_id, eff.backend
             ),
         );
+    }
+
+    fn warm_selected(&mut self, ctx: &egui::Context) {
+        if self
+            .launch_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_active()
+        {
+            self.set_notice(
+                Tone::Warn,
+                "Already busy:",
+                "Stop or wait for the active process before preparing shaders.",
+            );
+            return;
+        }
+        let Some(entry) = self.selected_entry().cloned() else {
+            self.set_notice(Tone::Warn, "Heads up:", "Select a title in Library first.");
+            return;
+        };
+        let shaders_dir = entry.root_dir.join("shaders");
+        if !shaders_dir.is_dir() {
+            self.set_notice(
+                Tone::Info,
+                "No pre-build needed:",
+                format!(
+                    "{} has no offline shader folder; shaders compile automatically during gameplay.",
+                    entry.display_name
+                ),
+            );
+            return;
+        }
+        let exe = entry
+            .executable
+            .clone()
+            .unwrap_or_else(|| entry.root_dir.join("game.exe"));
+
+        let rt_override = (!self.global_cfg.runtime_path.is_empty())
+            .then(|| Path::new(self.global_cfg.runtime_path.as_str()));
+        let wine_override = (!self.global_cfg.wine_path.is_empty())
+            .then(|| Path::new(self.global_cfg.wine_path.as_str()));
+
+        let runtime = match RuntimeProbe::find_runtime(rt_override, wine_override) {
+            Ok(r) => r,
+            Err(e) => {
+                self.set_notice(Tone::Fault, "Setup check failed:", e.to_string());
+                self.refresh_hardware();
+                self.view = View::Problems;
+                return;
+            }
+        };
+
+        let eff = EffectiveConfig::resolve(&self.global_cfg, Some(&self.title_override));
+        let plan =
+            LaunchPlan::build_warm_and_run_commands(&runtime, &exe, Some(&shaders_dir), &eff);
+
+        let state = Arc::clone(&self.launch_state);
+        let ctrl = Arc::clone(&self.launch_ctrl);
+        let repaint = ctx.clone();
+        ctrl.reset();
+        *state.lock().unwrap_or_else(|e| e.into_inner()) = LaunchStatus::Warming;
+        repaint.request_repaint();
+
+        std::thread::spawn(move || {
+            let res = if let Some(ref warm) = plan.warm_cmd
+                && let Some((prog, args)) = warm.split_first()
+            {
+                let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                run_isolated_child_cancellable(Path::new(prog), &arg_refs, &plan.env, None, &ctrl)
+            } else {
+                LaunchStatus::Exited(0)
+            };
+            *state.lock().unwrap_or_else(|e| e.into_inner()) = res;
+            repaint.request_repaint();
+        });
+
+        self.set_notice(
+            Tone::Info,
+            "Preparing shaders:",
+            format!("Pre-building shaders for {} without launching the game.", entry.display_name),
+        );
+    }
+
+    fn stop_active_launch(&mut self) {
+        self.launch_ctrl.request_stop();
+        self.set_notice(Tone::Warn, "Stopping:", "Requested the active session to stop.");
     }
 
     fn show_sidebar(&mut self, ui: &mut egui::Ui, p: &Palette, launch_snapshot: &LaunchStatus) {
@@ -542,6 +722,15 @@ impl BoxonApp {
             ui.horizontal(|ui| {
                 ui.label("Library folder:");
                 ui.text_edit_singleline(&mut self.global_cfg.library_root);
+                let lib_dir = self.global_cfg.library_root.clone();
+                self.browse_button(
+                    ui,
+                    p,
+                    PickerTarget::LibraryRoot,
+                    true,
+                    "Choose Library Folder",
+                    &lib_dir,
+                );
                 if secondary_button(ui, p, "Scan folder").clicked() {
                     self.rescan_library();
                 }
@@ -617,6 +806,15 @@ impl BoxonApp {
                     self.save_global();
                     self.rescan_library();
                 }
+                let lib_dir = self.global_cfg.library_root.clone();
+                self.browse_button(
+                    ui,
+                    p,
+                    PickerTarget::LibraryRoot,
+                    true,
+                    "Choose Library Folder",
+                    &lib_dir,
+                );
                 ui.text_edit_singleline(&mut self.global_cfg.library_root);
                 ui.label(RichText::new("Folder:").color(p.ink_muted));
             });
@@ -684,16 +882,30 @@ impl BoxonApp {
 
         if let Some(entry) = self.selected_entry().cloned() {
             ui.add_space(6.0);
+            let is_active = launch_snapshot.is_active();
             panel_frame(p).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    if primary_button(ui, p, "PLAY").clicked() {
-                        self.launch_selected(true);
-                    }
-                    if secondary_button(ui, p, "Launch direct").clicked() {
-                        self.launch_selected(false);
+                    ui.add_enabled_ui(!is_active, |ui| {
+                        if primary_button(ui, p, "PLAY").clicked() {
+                            self.launch_selected(ui.ctx(), true);
+                        }
+                        if secondary_button(ui, p, "Launch direct").clicked() {
+                            self.launch_selected(ui.ctx(), false);
+                        }
+                    });
+                    if is_active && stop_button(ui, p, "Stop").clicked() {
+                        self.stop_active_launch();
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(format!("State: {launch_snapshot:?}")).monospace().size(12.0).color(p.ink_muted));
+                        ui.label(
+                            RichText::new(launch_snapshot.display_label())
+                                .size(12.0)
+                                .strong()
+                                .color(if is_active { p.signal_text } else { p.ink_muted }),
+                        );
+                        if is_active {
+                            ui.spinner();
+                        }
                     });
                 });
                 ui.add_space(6.0);
@@ -711,7 +923,7 @@ impl BoxonApp {
         }
     }
 
-    fn show_preparation(&mut self, ui: &mut egui::Ui, p: &Palette) {
+    fn show_preparation(&mut self, ui: &mut egui::Ui, p: &Palette, launch_snapshot: &LaunchStatus) {
         ui.heading(RichText::new("GAME PREPARATION").size(24.0).strong());
         ui.horizontal(|ui| {
             ui.label(
@@ -721,7 +933,7 @@ impl BoxonApp {
             info_tip(
                 ui,
                 p,
-                "Runs `boxon translate <shaders> --cache` into your configured cache directory.",
+                "Runs shader cache preparation into your configured cache directory without starting the game.",
             );
         });
         ui.add_space(8.0);
@@ -740,12 +952,21 @@ impl BoxonApp {
                 .size(12.0),
             );
             ui.add_space(8.0);
+            let is_active = launch_snapshot.is_active();
             if let Some(entry) = self.selected_entry().cloned() {
                 ui.label(format!("Selected title: {} ({})", entry.display_name, entry.title_id));
                 let has_shaders = entry.root_dir.join("shaders").is_dir();
                 ui.horizontal(|ui| {
-                    if primary_button(ui, p, "Prepare shaders now").clicked() {
-                        self.launch_selected(true);
+                    ui.add_enabled_ui(!is_active, |ui| {
+                        if primary_button(ui, p, "Prepare shaders now").clicked() {
+                            self.warm_selected(ui.ctx());
+                        }
+                    });
+                    if matches!(launch_snapshot, LaunchStatus::Warming) {
+                        ui.spinner();
+                        if stop_button(ui, p, "Stop").clicked() {
+                            self.stop_active_launch();
+                        }
                     }
                     if !has_shaders {
                         ui.label(
@@ -787,6 +1008,15 @@ impl BoxonApp {
             ui.horizontal(|ui| {
                 ui.label("Profile TOML:");
                 ui.text_edit_singleline(&mut self.profile_path_buf);
+                let prof = self.profile_path_buf.clone();
+                self.browse_button(
+                    ui,
+                    p,
+                    PickerTarget::ProfileToml,
+                    false,
+                    "Choose Profile File",
+                    &prof,
+                );
                 if secondary_button(ui, p, "Load").clicked() {
                     match load_profile_doc(Path::new(&self.profile_path_buf)) {
                         Ok(doc) => {
@@ -832,6 +1062,15 @@ impl BoxonApp {
             ui.horizontal(|ui| {
                 ui.label("XGameSave Root:");
                 ui.text_edit_singleline(&mut self.save_root_buf);
+                let save_root = self.save_root_buf.clone();
+                self.browse_button(
+                    ui,
+                    p,
+                    PickerTarget::SaveRoot,
+                    true,
+                    "Choose Saves Folder",
+                    &save_root,
+                );
                 if secondary_button(ui, p, "Refresh").clicked() {
                     match list_containers(Path::new(&self.save_root_buf)) {
                         Ok(list) => {
@@ -845,6 +1084,15 @@ impl BoxonApp {
             ui.horizontal(|ui| {
                 ui.label("Backup / Export Dir:");
                 ui.text_edit_singleline(&mut self.backup_dir_buf);
+                let backup_dir = self.backup_dir_buf.clone();
+                self.browse_button(
+                    ui,
+                    p,
+                    PickerTarget::BackupDir,
+                    true,
+                    "Choose Backup / Export Folder",
+                    &backup_dir,
+                );
                 if secondary_button(ui, p, "Backup All").clicked() {
                     match backup_save_root(Path::new(&self.save_root_buf), Path::new(&self.backup_dir_buf)) {
                         Ok(n) => self.set_notice(Tone::Ok, "Backup:", format!("Backed up {n} blob(s).")),
@@ -855,6 +1103,15 @@ impl BoxonApp {
             ui.horizontal(|ui| {
                 ui.label("Import File:");
                 ui.text_edit_singleline(&mut self.import_src_buf);
+                let import_src = self.import_src_buf.clone();
+                self.browse_button(
+                    ui,
+                    p,
+                    PickerTarget::ImportFile,
+                    false,
+                    "Choose Save File to Import",
+                    &import_src,
+                );
                 ui.label("Container:");
                 ui.text_edit_singleline(&mut self.import_container_buf);
                 if primary_button(ui, p, "Import").clicked() {
@@ -924,10 +1181,32 @@ impl BoxonApp {
                     ui.end_row();
                 }
                 ui.label("Saves Dir:");
-                ui.text_edit_singleline(&mut self.global_cfg.data_dir);
+                ui.horizontal(|ui| {
+                    ui.text_edit_singleline(&mut self.global_cfg.data_dir);
+                    let dd = self.global_cfg.data_dir.clone();
+                    self.browse_button(
+                        ui,
+                        p,
+                        PickerTarget::SaveRoot,
+                        true,
+                        "Choose Saves Folder",
+                        &dd,
+                    );
+                });
                 ui.end_row();
                 ui.label("Cache Dir:");
-                ui.text_edit_singleline(&mut self.global_cfg.cache_dir);
+                ui.horizontal(|ui| {
+                    ui.text_edit_singleline(&mut self.global_cfg.cache_dir);
+                    let cd = self.global_cfg.cache_dir.clone();
+                    self.browse_button(
+                        ui,
+                        p,
+                        PickerTarget::CacheDir,
+                        true,
+                        "Choose Shader Cache Folder",
+                        &cd,
+                    );
+                });
                 ui.end_row();
             });
 
@@ -936,10 +1215,28 @@ impl BoxonApp {
                 ui.horizontal(|ui| {
                     ui.label("Boxon Binary Path:");
                     ui.text_edit_singleline(&mut self.global_cfg.runtime_path);
+                    let rp = self.global_cfg.runtime_path.clone();
+                    self.browse_button(
+                        ui,
+                        p,
+                        PickerTarget::RuntimeBin,
+                        false,
+                        "Choose Boxon Executable",
+                        &rp,
+                    );
                 });
                 ui.horizontal(|ui| {
                     ui.label("Wine/Proton Runner:");
                     ui.text_edit_singleline(&mut self.global_cfg.wine_path);
+                    let wp = self.global_cfg.wine_path.clone();
+                    self.browse_button(
+                        ui,
+                        p,
+                        PickerTarget::WineBin,
+                        false,
+                        "Choose Wine or Proton Runner",
+                        &wp,
+                    );
                 });
             }
 
@@ -1026,6 +1323,7 @@ impl BoxonApp {
 
 impl eframe::App for BoxonApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.poll_pending_picker();
         let p = Palette::from_dark(self.global_cfg.dark_theme);
         if self.theme_applied_dark != Some(p.dark) {
             apply_theme(ui.ctx(), &p);
@@ -1036,6 +1334,9 @@ impl eframe::App for BoxonApp {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        if launch_snapshot.is_active() {
+            ui.ctx().request_repaint_after(Duration::from_millis(200));
+        }
 
         let in_setup = matches!(
             self.view,
@@ -1057,7 +1358,7 @@ impl eframe::App for BoxonApp {
                     View::SetupFolder => self.show_setup_folder(ui, &p),
                     View::SetupReady => self.show_setup_ready(ui, &p),
                     View::Library => self.show_library(ui, &p, &launch_snapshot),
-                    View::Preparation => self.show_preparation(ui, &p),
+                    View::Preparation => self.show_preparation(ui, &p, &launch_snapshot),
                     View::OverlayProfiles => self.show_overlay_profiles(ui, &p),
                     View::Saves => self.show_saves(ui, &p),
                     View::Settings => self.show_settings(ui, &p),
