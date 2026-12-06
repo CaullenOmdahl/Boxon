@@ -353,13 +353,24 @@ pub fn run_isolated_child_cancellable(
     cwd: Option<&Path>,
     ctrl: &LaunchController,
 ) -> LaunchStatus {
+    run_isolated_child_with_output(program, args, env, cwd, ctrl).0
+}
+
+/// Runs a cancellable child process and returns both its [`LaunchStatus`] and captured stdout.
+pub fn run_isolated_child_with_output(
+    program: &Path,
+    args: &[&str],
+    env: &[(String, String)],
+    cwd: Option<&Path>,
+    ctrl: &LaunchController,
+) -> (LaunchStatus, String) {
     if ctrl.is_stop_requested() {
-        return LaunchStatus::Stopped;
+        return (LaunchStatus::Stopped, String::new());
     }
     let mut cmd = Command::new(program);
     cmd.args(args)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     for (k, v) in env {
         cmd.env(k, v);
@@ -370,8 +381,21 @@ pub fn run_isolated_child_cancellable(
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => return LaunchStatus::Failed(format!("could not start {}: {e}", program.display())),
+        Err(e) => {
+            return (
+                LaunchStatus::Failed(format!("could not start {}: {e}", program.display())),
+                String::new(),
+            );
+        }
     };
+
+    let stdout_handle = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = pipe.read_to_string(&mut buf);
+            buf
+        })
+    });
 
     let stderr_handle = child.stderr.take().map(|mut pipe| {
         std::thread::spawn(move || {
@@ -393,7 +417,10 @@ pub fn run_isolated_child_cancellable(
                 let _ = c.kill();
                 let _ = c.wait();
                 *guard = None;
-                return LaunchStatus::Stopped;
+                let stdout = stdout_handle
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
+                return (LaunchStatus::Stopped, stdout);
             }
             match c.try_wait() {
                 Ok(Some(st)) => {
@@ -413,15 +440,18 @@ pub fn run_isolated_child_cancellable(
         std::thread::sleep(Duration::from_millis(50));
     };
 
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
     let stderr = stderr_handle
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
 
     if ctrl.is_stop_requested() {
-        return LaunchStatus::Stopped;
+        return (LaunchStatus::Stopped, stdout);
     }
 
-    match exit_status {
+    let status = match exit_status {
         Some(Ok(st)) if st.success() => LaunchStatus::Exited(0),
         Some(Ok(st)) => {
             let code = st.code().unwrap_or(-1);
@@ -434,7 +464,8 @@ pub fn run_isolated_child_cancellable(
         }
         Some(Err(e)) => LaunchStatus::Failed(format!("failed waiting for process: {e}")),
         None => LaunchStatus::Stopped,
-    }
+    };
+    (status, stdout)
 }
 
 #[cfg(test)]

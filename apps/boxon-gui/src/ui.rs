@@ -17,6 +17,7 @@ use crate::gpu::{HardwareReport, detect_hardware};
 use crate::library::{DiscoveryReport, TitleEntry, discover_library};
 use crate::runner::{
     LaunchController, LaunchPlan, LaunchStatus, RuntimeProbe, run_isolated_child_cancellable,
+    run_isolated_child_with_output,
 };
 use crate::saves::{
     backup_save_root, export_container, import_container, inspect_blob_metadata, list_containers,
@@ -70,6 +71,7 @@ pub struct BoxonApp {
     pending_hardware: Arc<Mutex<Option<HardwareReport>>>,
     library_busy: bool,
     pending_library: Arc<Mutex<Option<(PathBuf, DiscoveryReport)>>>,
+    pending_notice: Arc<Mutex<Option<(Tone, String, String)>>>,
     theme_applied_dark: Option<bool>,
 }
 
@@ -132,6 +134,7 @@ impl Default for BoxonApp {
             pending_hardware: Arc::new(Mutex::new(None)),
             library_busy: false,
             pending_library: Arc::new(Mutex::new(None)),
+            pending_notice: Arc::new(Mutex::new(None)),
             theme_applied_dark: None,
         };
         if let Some(idx) = app.selected_idx {
@@ -266,6 +269,31 @@ pub(crate) fn parse_optional_f32_range(
     Ok(Some(val))
 }
 
+pub(crate) fn resolve_shader_scan_dir(title_root: &Path) -> PathBuf {
+    let sub = title_root.join("shaders");
+    if sub.is_dir() {
+        sub
+    } else {
+        title_root.to_path_buf()
+    }
+}
+
+pub(crate) fn summarize_translate_output(stdout: &str) -> String {
+    let mut parts = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("containers") || trimmed.starts_with("programs") {
+            let compact: String = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+            parts.push(compact);
+        }
+    }
+    if parts.is_empty() {
+        "Shader pre-build finished cleanly.".to_owned()
+    } else {
+        parts.join(" | ")
+    }
+}
+
 impl BoxonApp {
     /// Creates a new Revision 3 launcher window state backed by default configuration paths.
     pub fn new() -> Self {
@@ -358,6 +386,15 @@ impl BoxonApp {
                 ),
             );
             self.refresh_hardware_async(ctx);
+        }
+
+        let notice = self
+            .pending_notice
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some((tone, prefix, msg)) = notice {
+            self.set_notice(tone, &prefix, msg);
         }
     }
 
@@ -624,21 +661,10 @@ impl BoxonApp {
             return;
         }
         let Some(entry) = self.selected_entry().cloned() else {
-            self.set_notice(Tone::Warn, "Heads up:", "Select a title in Library first.");
+            self.set_notice(Tone::Warn, "Heads up:", "Select a game in Library first.");
             return;
         };
-        let shaders_dir = entry.root_dir.join("shaders");
-        if !shaders_dir.is_dir() {
-            self.set_notice(
-                Tone::Info,
-                "No pre-build needed:",
-                format!(
-                    "{} has no offline shader folder; shaders compile automatically during gameplay.",
-                    entry.display_name
-                ),
-            );
-            return;
-        }
+        let scan_dir = resolve_shader_scan_dir(&entry.root_dir);
         let exe = entry
             .executable
             .clone()
@@ -661,24 +687,49 @@ impl BoxonApp {
 
         let eff = EffectiveConfig::resolve(&self.global_cfg, Some(&self.title_override));
         let plan =
-            LaunchPlan::build_warm_and_run_commands(&runtime, &exe, Some(&shaders_dir), &eff);
+            LaunchPlan::build_warm_and_run_commands(&runtime, &exe, Some(&scan_dir), &eff);
 
         let state = Arc::clone(&self.launch_state);
         let ctrl = Arc::clone(&self.launch_ctrl);
+        let notice_slot = Arc::clone(&self.pending_notice);
+        let title_name = entry.display_name.clone();
         let repaint = ctx.clone();
         ctrl.reset();
         *state.lock().unwrap_or_else(|e| e.into_inner()) = LaunchStatus::Warming;
         repaint.request_repaint();
 
         std::thread::spawn(move || {
-            let res = if let Some(ref warm) = plan.warm_cmd
+            let (res, stdout) = if let Some(ref warm) = plan.warm_cmd
                 && let Some((prog, args)) = warm.split_first()
             {
                 let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                run_isolated_child_cancellable(Path::new(prog), &arg_refs, &plan.env, None, &ctrl)
+                run_isolated_child_with_output(Path::new(prog), &arg_refs, &plan.env, None, &ctrl)
             } else {
-                LaunchStatus::Exited(0)
+                (LaunchStatus::Exited(0), String::new())
             };
+            let note = match &res {
+                LaunchStatus::Exited(0) => (
+                    Tone::Ok,
+                    "Shaders ready:".to_owned(),
+                    format!("{title_name}: {}", summarize_translate_output(&stdout)),
+                ),
+                LaunchStatus::Stopped => (
+                    Tone::Warn,
+                    "Stopped:".to_owned(),
+                    format!("Stopped shader pre-build for {title_name}."),
+                ),
+                LaunchStatus::Failed(err) => (
+                    Tone::Fault,
+                    "Shader build failed:".to_owned(),
+                    err.clone(),
+                ),
+                other => (
+                    Tone::Info,
+                    "Shader build finished:".to_owned(),
+                    other.display_label(),
+                ),
+            };
+            *notice_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(note);
             *state.lock().unwrap_or_else(|e| e.into_inner()) = res;
             repaint.request_repaint();
         });
@@ -686,7 +737,11 @@ impl BoxonApp {
         self.set_notice(
             Tone::Info,
             "Preparing shaders:",
-            format!("Pre-building shaders for {} without launching the game.", entry.display_name),
+            format!(
+                "Scanning {} and pre-building shader caches for {}.",
+                scan_dir.display(),
+                entry.display_name
+            ),
         );
     }
 
@@ -1196,8 +1251,14 @@ impl BoxonApp {
             ui.add_space(8.0);
             let is_active = launch_snapshot.is_active();
             if let Some(entry) = self.selected_entry().cloned() {
+                let scan_dir = resolve_shader_scan_dir(&entry.root_dir);
                 ui.label(format!("Selected game: {} ({})", entry.display_name, entry.title_id));
-                let has_shaders = entry.root_dir.join("shaders").is_dir();
+                ui.label(
+                    RichText::new(format!("Scan target: {}", scan_dir.display()))
+                        .monospace()
+                        .size(12.0)
+                        .color(p.ink_muted),
+                );
                 ui.horizontal(|ui| {
                     ui.add_enabled_ui(!is_active, |ui| {
                         if primary_button(ui, p, "Prepare shaders now").clicked() {
@@ -1209,13 +1270,6 @@ impl BoxonApp {
                         if stop_button(ui, p, "Stop").clicked() {
                             self.stop_active_launch();
                         }
-                    }
-                    if !has_shaders {
-                        ui.label(
-                            RichText::new("No offline shader pack needed; shaders build automatically on launch.")
-                                .size(12.0)
-                                .color(p.ink_muted),
-                        );
                     }
                 });
             } else {
@@ -1766,5 +1820,24 @@ mod tests {
         assert_eq!(parse_optional_f32_range("", 0.5, 1.0, "Scale").unwrap(), None);
         assert!(parse_optional_f32_range("1.25", 0.5, 1.0, "Scale").is_err());
         assert!(parse_optional_f32_range("0.75", 0.5, 1.0, "Scale").unwrap().is_some());
+    }
+
+    #[test]
+    fn shader_scan_dir_falls_back_to_game_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(resolve_shader_scan_dir(tmp.path()), tmp.path());
+
+        let sub = tmp.path().join("shaders");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert_eq!(resolve_shader_scan_dir(tmp.path()), sub);
+    }
+
+    #[test]
+    fn summarize_translate_output_extracts_counts() {
+        let out = "containers   14 (2 duplicates skipped)\nprograms     120 of 120 translated\n";
+        let summary = summarize_translate_output(out);
+        assert!(summary.contains("containers 14"));
+        assert!(summary.contains("programs 120"));
+        assert!(summarize_translate_output("").contains("finished cleanly"));
     }
 }
