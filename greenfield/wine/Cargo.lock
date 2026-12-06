@@ -45,6 +45,9 @@ dependencies = [
 [[package]]
 name = "boxon-formats"
 version = "0.1.0"
+dependencies = [
+ "miniz_oxide 0.9.1",
+]
 
 [[package]]
 name = "cc"
@@ -447,6 +450,8 @@ dependencies = [
  "boxon-formats",
  "frame",
  "libc",
+ "memchr",
+ "miniz_oxide 0.8.9",
  "png",
  "rusqlite",
  "serde_json",

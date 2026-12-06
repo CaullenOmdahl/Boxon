@@ -460,6 +460,8 @@ dependencies = [
  "boxon-vkshader",
  "frame",
  "libc",
+ "memchr",
+ "miniz_oxide 0.8.9",
  "png",
  "rusqlite",
  "serde_json",

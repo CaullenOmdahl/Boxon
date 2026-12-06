@@ -26,6 +26,7 @@
 BOXON_GPU              option Vulkan device selector (PCI address, UUID, or substring) over [gpu] device in boxon.toml (gpusel.rs)
 VKB_STRICT             option 1 = every rule-32 error (umem loud.rs, boxon-hle loud.rs) aborts with its line and a stack; gates run once per branch with it (AGENTS.md rule 32d)
 VKB_FILL_PARTIAL       ab     0 = a texture fill is refused whole while any page of its memory is not mapped, instead of zeros there (fill.rs, vram-3)
+VKB_GPL                ab     0 = disable VK_EXT_graphics_pipeline_library fast-linking (use monolithic graphics pipelines, gpl.rs)
 VKB_COVER              debug  coverage dump of one pipeline
 VKB_CLAMP_VERIFY       debug  1 = check indirect dispatches at risk of args read early by the epoch prologue clamp (sync.rs verify_clamp, gpu-hints #5)
 VKB_DIFFBUF            debug  buffer diff
@@ -58,6 +59,7 @@ VKB_DBUF0_SENTINEL     debug  1 = keep the old resource descriptor buffer after 
 VKB_LIST_THREADS       tune runtime   threads that translate closed command lists into tapes at Execute; 1 = serial on the renderer (live/execpar.rs)
 VKB_REC_THREADS        tune runtime   threads that record taped lists into Vulkan; 1 = every command on the renderer (tape.rs)
 VKB_PIPE_THREADS       tune   pipeline workers during play (default 3; all cores but two while waiting or warming, pipejob.rs)
+VKB_PORTWATCH_CSV      path   frame time CSV log written by Presenter::present (present.rs)
 VKB_PREAPPLY           debug  vk-replay
 VKB_PRESENT_CALL       ab     present target from Present, not from the barrier hint
 VKB_PRESENT_MODE       option swapchain present mode override (fifo, mailbox, immediate; default prefers immediate/mailbox, fifo uses 3 images for vsync/streaming, present.rs)

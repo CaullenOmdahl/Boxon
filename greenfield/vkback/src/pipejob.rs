@@ -29,6 +29,7 @@ pub struct Job {
     /// [`subgroup_size`]; `None` for the rectangle geometry stage and caches made before them).
     pub stages: Vec<(vk::ShaderStageFlags, Code, Option<crate::shader::Waves>)>,
     pub layout: vk::PipelineLayout,
+    pub sampler_key: [u8; 16],
     pub gfx: Option<Gfx>,
 }
 
@@ -77,7 +78,7 @@ pub static WAVE32_STAGES: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 /// Mesh and task stages keep 64 lanes: RADV compiles mesh shaders as wave64 anyway
 /// (vkback-descriptors-and-hangs.md, `api_subgroup_size 64`), and the choice below was only
 /// measured for compute. Graphics stages ask for none (as before).
-fn stage_size(st: vk::ShaderStageFlags, waves: Option<crate::shader::Waves>) -> Option<u32> {
+pub(crate) fn stage_size(st: vk::ShaderStageFlags, waves: Option<crate::shader::Waves>) -> Option<u32> {
     // AGENTS.md rule 29: a compute stage runs at the wave size the console ran it ([`console_size`]),
     // never forced against a declaration. The A/B switch VKB_WAVES (64, vkd3d, driver) and its bisect
     // list VKB_WAVES_ONLY were removed in the instance-node merge (2026-11-29, rule 28): their removal
@@ -150,8 +151,13 @@ pub fn subgroup_size(w: crate::shader::Waves, subgroups: bool) -> Option<u32> {
 
 /// Makes the pipeline of `job` (any thread).
 pub fn make(dev: &ash::Device, cache: vk::PipelineCache, job: &Job) -> Result<vk::Pipeline, String> {
+    make_gpl(dev, cache, None, job)
+}
+
+/// Makes the pipeline of `job`, using `gpl` fast-linking when enabled.
+pub fn make_gpl(dev: &ash::Device, cache: vk::PipelineCache, gpl: Option<&crate::gpl::GplCache>, job: &Job) -> Result<vk::Pipeline, String> {
     let t0 = std::time::Instant::now();
-    let r = make_with(dev, cache, job, vk::PipelineCreateFlags::empty());
+    let r = make_with_gpl(dev, cache, gpl, job, vk::PipelineCreateFlags::empty());
     crate::frec::add(crate::frec::C::PipeN, 1);
     crate::frec::add(crate::frec::C::PipeUs, t0.elapsed().as_micros() as u64);
     r
@@ -160,6 +166,17 @@ pub fn make(dev: &ash::Device, cache: vk::PipelineCache, job: &Job) -> Result<vk
 /// [`make`] with extra creation flags for a compute pipeline (the offline cost tool's capture
 /// flags, vk-xlcost): the same SPIR-V patches and subgroup sizes as a run.
 pub fn make_with(dev: &ash::Device, cache: vk::PipelineCache, job: &Job, extra: vk::PipelineCreateFlags) -> Result<vk::Pipeline, String> {
+    make_with_gpl(dev, cache, None, job, extra)
+}
+
+/// [`make_with`] with optional `VK_EXT_graphics_pipeline_library` fast-linking.
+pub fn make_with_gpl(
+    dev: &ash::Device,
+    cache: vk::PipelineCache,
+    gpl: Option<&crate::gpl::GplCache>,
+    job: &Job,
+    extra: vk::PipelineCreateFlags,
+) -> Result<vk::Pipeline, String> {
     unsafe {
         let mut modules = vec![];
         let mut uses = crate::pipestate::SpirvUses::default();
@@ -214,7 +231,16 @@ pub fn make_with(dev: &ash::Device, cache: vk::PipelineCache, job: &Job, extra: 
             sci.push(ci);
         }
         let r = match &job.gfx {
-            Some(g) => make_gfx(dev, cache, g, &sci, job.layout, &uses),
+            Some(g) => {
+                if extra.is_empty()
+                    && let Some(gpl_cache) = gpl
+                    && let Some(res) = crate::gpl::try_make_gfx(dev, cache, gpl_cache, job, g, &sci, &uses)
+                {
+                    res
+                } else {
+                    make_gfx(dev, cache, g, &sci, job.layout, &uses)
+                }
+            }
             None => {
                 let ci = vk::ComputePipelineCreateInfo::default().flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT | extra).stage(sci[0]).layout(job.layout);
                 dev.create_compute_pipelines(cache, &[ci], None).map(|p| p[0]).map_err(|(_, e)| format!("compute pipeline: {e}"))
@@ -417,6 +443,7 @@ pub struct Workers {
     pub done: Arc<(Mutex<Vec<Done>>, Condvar)>,
     /// Threads made (`all`): the most that may work at once.
     pub all: usize,
+    handles: Vec<std::thread::JoinHandle<()>>,
 }
 
 /// Pipeline workers during play (`VKB_PIPE_THREADS`, tune, default 3): few, beside the title's own
@@ -446,13 +473,14 @@ struct Queues {
 
 impl Workers {
     /// `all` threads, `active` of them taking jobs at first.
-    pub fn new(dev: &ash::Device, cache: vk::PipelineCache, all: usize, active: usize) -> Workers {
+    pub fn new(dev: &ash::Device, cache: vk::PipelineCache, gpl: Option<Arc<crate::gpl::GplCache>>, all: usize, active: usize) -> Workers {
         let all = all.max(1);
         let queue: Arc<(Mutex<Queues>, Condvar)> = Arc::new((Mutex::new(Queues { active: active.clamp(1, all), ..Default::default() }), Condvar::new()));
         let done: Arc<(Mutex<Vec<Done>>, Condvar)> = Arc::default();
+        let mut handles = Vec::with_capacity(all);
         for i in 0..all {
-            let (dev, queue, done) = (dev.clone(), queue.clone(), done.clone());
-            let _ = std::thread::Builder::new().name(format!("vkback-pipe{i}")).spawn(move || {
+            let (dev, queue, done, gpl) = (dev.clone(), queue.clone(), done.clone(), gpl.clone());
+            if let Ok(h) = std::thread::Builder::new().name(format!("vkback-pipe{i}")).spawn(move || {
                 loop {
                     let job = {
                         let mut q = umem::lockwait::lock(&queue.0).unwrap_or_else(|e| e.into_inner());
@@ -468,13 +496,15 @@ impl Workers {
                             q = queue.1.wait(q).unwrap_or_else(|e| e.into_inner());
                         }
                     };
-                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make(&dev, cache, &job))).unwrap_or_else(|_| Err("pipeline make panicked".into()));
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make_gpl(&dev, cache, gpl.as_deref(), &job))).unwrap_or_else(|_| Err("pipeline make panicked".into()));
                     umem::lockwait::lock(&done.0).unwrap_or_else(|e| e.into_inner()).push((job.id, job.n, r));
                     done.1.notify_all();
                 }
-            });
+            }) {
+                handles.push(h);
+            }
         }
-        Workers { queue, done, all }
+        Workers { queue, done, all, handles }
     }
 
     /// How many workers take jobs from now on (1..=all); the others finish their job and wait.
@@ -531,6 +561,14 @@ impl Workers {
     pub fn close(&self) {
         umem::lockwait::lock(&self.queue.0).unwrap_or_else(|e| e.into_inner()).closed = true;
         self.queue.1.notify_all();
+    }
+
+    /// Signals close and waits for all worker threads to exit.
+    pub fn join(&mut self) {
+        self.close();
+        for h in self.handles.drain(..) {
+            let _ = h.join();
+        }
     }
 }
 

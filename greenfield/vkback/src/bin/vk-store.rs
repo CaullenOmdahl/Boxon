@@ -50,6 +50,7 @@ fn main() {
     };
     let r = match args.first().map(String::as_str) {
         Some("seed") if args.len() > 1 => seed(&store, &args[1..]),
+        Some("seed-game") if args.len() > 1 => seed_game(&store, &args[1..]),
         Some("warm") if args.len() <= 2 => warm(&store),
         Some("import") => import(&store, &args[1..]),
         Some("stat") => stat(&store, args.get(1).is_some_and(|a| a == "--check")),
@@ -58,7 +59,7 @@ fn main() {
         Some("bake-pipelines") => bake_pipelines(&store, &args[1..]),
         _ => {
             eprintln!(
-                "usage: vk-store warm | vk-store seed <dir>... | vk-store import [<cache folder>... | -] | vk-store stat [--check] | \
+                "usage: vk-store warm | vk-store seed <dir>... | vk-store seed-game <path>... | vk-store import [<cache folder>... | -] | vk-store stat [--check] | \
                  vk-store gc [--dry-run] | \
                  vk-store bake-compute [--jobs N] [--db <tr-*.sqlite>] [--limit N] | \
                  vk-store bake-pipelines [--jobs N] [--db <tr-*.sqlite>] [--merge <source.sqlite>] [--limit N]"
@@ -173,6 +174,112 @@ fn seed(store: &Path, dirs: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn collect_game_files(paths: &[String]) -> Vec<PathBuf> {
+    const MAX_FILE: u64 = 2 << 30;
+    let mut files = Vec::new();
+    let mut stack: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+    while let Some(p) = stack.pop() {
+        if p.is_file() {
+            if std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0) <= MAX_FILE {
+                files.push(p);
+            }
+            continue;
+        }
+        let Ok(rd) = std::fs::read_dir(&p) else { continue };
+        for ent in rd.flatten() {
+            let Ok(ft) = ent.file_type() else { continue };
+            let name = ent.file_name().to_string_lossy().into_owned();
+            if ft.is_dir() {
+                if !name.starts_with('.') && name != "shader-store" && name != "saves" {
+                    stack.push(ent.path());
+                }
+            } else if ft.is_file() && ent.metadata().map(|m| m.len()).unwrap_or(0) <= MAX_FILE {
+                files.push(ent.path());
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+fn extract_sgd5_containers(data: &[u8]) -> Vec<Vec<u8>> {
+    const MARKER: [u8; 4] = 0x000D_DCE7_u32.to_le_bytes();
+    const MAX_UNPACKED: usize = 64 << 20;
+    let u32_at = |o: usize| -> Option<usize> {
+        data.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
+    };
+    let mut out = Vec::new();
+    if memchr::memmem::find(data, b"SGD5").is_none() {
+        return out;
+    }
+    for at in memchr::memmem::find_iter(data, &MARKER) {
+        let Some(prev_at) = at.checked_sub(4) else { continue };
+        let (Some(n), Some(n2), Some(unpacked_size)) = (u32_at(prev_at), u32_at(at + 4), u32_at(at + 8)) else {
+            continue;
+        };
+        if n != n2 || n < 12 || unpacked_size > MAX_UNPACKED {
+            continue;
+        }
+        let Some(packed) = data.get(at + 12..at + n) else { continue };
+        if let Ok(unpacked) = miniz_oxide::inflate::decompress_to_vec_with_limit(packed, unpacked_size)
+            && unpacked.len() == unpacked_size
+        {
+            out.push(unpacked);
+        }
+    }
+    out
+}
+
+fn seed_game(store: &Path, paths: &[String]) -> Result<(), String> {
+    let t0 = std::time::Instant::now();
+    let source = shaderstore::source_path(store);
+    let mut out = Batch::new(&source, Kind::Source)?;
+    let (legacy_source, _) = legacy_fallbacks(&source, &source, false);
+    let mut known: HashSet<(String, String)> = merged_containers(&source, legacy_source.as_deref())?
+        .into_iter()
+        .map(|(st, h, _)| (st, h))
+        .collect();
+
+    let files = collect_game_files(paths);
+    let total_files = files.len();
+    let (mut seen, mut added) = (0u64, 0u64);
+    eprintln!("vk-store seed-game: 0/{total_files}");
+
+    let mut ingest = |bytes: &[u8]| -> Result<(), String> {
+        let Some(stage) = vkback::fmt::container_stage(bytes) else {
+            return Ok(());
+        };
+        seen += 1;
+        let hash = shaderstore::hex(&shaderstore::hash16(bytes));
+        if known.insert((stage.to_owned(), hash.clone())) {
+            out.add(Write::Container { stage: stage.to_owned(), hash, code: Arc::new(bytes.to_vec()) }, bytes.len())?;
+            added += 1;
+        }
+        Ok(())
+    };
+
+    for (idx, path) in files.iter().enumerate() {
+        if let Ok(data) = std::fs::read(path) {
+            for unpacked in extract_sgd5_containers(&data) {
+                ingest(&unpacked)?;
+            }
+            for off in memchr::memmem::find_iter(&data, b"DXBC") {
+                if let Some(sz) = vkback::fmt::container_size(&data[off..]) {
+                    ingest(&data[off..off + sz])?;
+                }
+            }
+        }
+        eprintln!("vk-store seed-game: {}/{total_files}", idx + 1);
+    }
+    out.flush()?;
+    println!(
+        "vk-store seed-game: {seen} containers scanned -> {added} new ({} in store) in {:.1} s",
+        known.len(),
+        t0.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
 /// Where the translations databases are: `VKB_LIVE_CACHE` as the live renderer reads it
 /// (vkback-unix), else the store's.
 fn db_base(store: &Path) -> PathBuf {
@@ -218,13 +325,8 @@ fn merged_states(source: &Path, legacy_source: Option<&Path>) -> Result<HashMap<
 
 fn warm(store: &Path) -> Result<(), String> {
     let t0 = std::time::Instant::now();
-    let gf = concat!(env!("CARGO_MANIFEST_DIR"));
-    let translate_dir: PathBuf = std::env::var_os("VKB_TRANSLATE_DIR").map(Into::into).unwrap_or_else(|| format!("{gf}/translate/target/release/translate-dir{}", std::env::consts::EXE_SUFFIX).into());
-    // No default: the live renderer's is a path compiled into vkback-unix; the run scripts pass it.
-    let probe = std::env::var_os("VKB_DXIL_PROBE").map(PathBuf::from).ok_or("warm: VKB_DXIL_PROBE not set")?;
-    let (folder, _build) = vkback::shader::cache_folder(&translate_dir, &probe).map_err(|e| format!("warm: no shader cache key: {e}"))?;
+    let (db, translate_dir, probe) = resolve_tr_db(store, None)?;
     let source = shaderstore::source_path(store);
-    let db = shaderdb::tr_path(&db_base(store), &folder);
     let (legacy_source, legacy_db) = legacy_fallbacks(&source, &db, true);
     let tools = Tools::offline(Containers::Store(Some(source.clone())), db.clone(), translate_dir, probe)
         .with_legacy(legacy_source.clone(), legacy_db);
@@ -242,14 +344,18 @@ fn warm(store: &Path) -> Result<(), String> {
         all_wanted.insert((st.clone(), h.clone()));
     }
     let have: Vec<(String, String)> = all_wanted.iter().filter(|(st, h)| tools.container_written(st, h)).cloned().collect();
-    let no_container = all_wanted.len() - have.len();
+    let total = have.len();
+    let no_container = all_wanted.len() - total;
     let cached = have.iter().filter(|(st, h)| tools.usable(st, h)).count();
+    eprintln!("vk-store warm: {cached}/{total}");
     let ok = tools.prepare(&have);
     let t_translate = t0.elapsed();
     let failed = have.iter().filter(|(st, h)| !tools.usable(st, h)).count();
+    if total > 0 {
+        eprintln!("vk-store warm: {total}/{total}");
+    }
     println!(
-        "vk-store warm: {} shaders wanted ({recorded} pipelines recorded), {no_container} without a container; {cached} already translated in {}, {ok} translated now ({:.1} s), {failed} not translatable; cache entries unusable and made again {}; database reads or writes failed {}; {swept} scratch folders of killed runs removed; {:.1} s in all",
-        all_wanted.len(),
+        "vk-store warm: {total} shaders -> {cached} cached, {ok} translated, {failed} failed, {no_container} missing ({recorded} pipelines) in {} ({:.1} s; remade {}, db_err {}, swept {swept}, {:.1} s total)",
         db.display(),
         t_translate.as_secs_f64(),
         vkback::shader::cache_remade_report(),
@@ -495,6 +601,7 @@ struct BakeDevice {
 
 impl BakeDevice {
     fn open() -> Result<Self, String> {
+        vkback::config_overlay::init_once();
         if let Some(reason) = pipejob::cache_skip_reason(
             std::env::var("MESA_VK_TRACE").ok().as_deref(),
             std::env::var("ENABLE_VULKAN_RENDERDOC_CAPTURE").ok().as_deref(),
@@ -643,7 +750,7 @@ fn bake_compute(store: &Path, raw_args: &[String]) -> Result<(), String> {
             s.spawn(|| loop {
                 let i = next.fetch_add(1, Relaxed);
                 let Some(hash) = hashes.get(i) else { break };
-                let Some(tr) = tools.ready("compute", hash) else {
+                let Some(tr) = tools.ready("compute", hash).or_else(|| tools.obtain("compute", hash).ok()) else {
                     untranslated.fetch_add(1, Relaxed);
                     continue;
                 };
@@ -654,6 +761,7 @@ fn bake_compute(store: &Path, raw_args: &[String]) -> Result<(), String> {
                             n: 0,
                             stages: vec![(vk::ShaderStageFlags::COMPUTE, Code::Db(tools.clone(), "compute".into(), hash.clone()), tr.waves)],
                             layout: pipe_layout,
+                            sampler_key: [0; 16],
                             gfx: None,
                         };
                         match pipejob::make(&bd.dev.dev, bd.pcache, &job) {
@@ -680,6 +788,9 @@ fn bake_compute(store: &Path, raw_args: &[String]) -> Result<(), String> {
         }
     });
 
+    if total > 0 {
+        eprintln!("vk-store bake-compute: {total}/{total}");
+    }
     let after_bytes = bd.save_and_close()?;
     if let Some(err) = first_err.into_inner().unwrap() {
         eprintln!("vk-store bake-compute: first failure: {err}");
@@ -727,6 +838,7 @@ fn bake_pipelines(store: &Path, raw_args: &[String]) -> Result<(), String> {
     }
     let state_map = merged_states(&source, legacy_source.as_deref())?;
     let bd = BakeDevice::open()?;
+    let gpl = vkback::gpl::enabled(bd.dev.gpl_fast).then(vkback::gpl::GplCache::default);
     let pcache_path = bd.pcache_path.clone();
     let before_mb = bd.before_bytes as f64 / 1048576.0;
     let total = entries.len();
@@ -798,14 +910,15 @@ fn bake_pipelines(store: &Path, raw_args: &[String]) -> Result<(), String> {
                     }
                 };
                 let is_gfx = gfx.is_some();
+                let sampler_key = layout::samplers_key(&trs);
                 match layout::pipeline_layout_for(&bd.dev, bd.base_layout.sets, &trs) {
                     Ok((pipe_layout, set2, samplers)) => {
                         let has_rect = stages.iter().any(|(f, _, _)| *f == vk::ShaderStageFlags::GEOMETRY);
-                        let mut job = Job { id: 0, n: 0, stages, layout: pipe_layout, gfx };
-                        let made = pipejob::make(&bd.dev.dev, bd.pcache, &job).or_else(|e| {
+                        let mut job = Job { id: 0, n: 0, stages, layout: pipe_layout, sampler_key, gfx };
+                        let made = pipejob::make_gpl(&bd.dev.dev, bd.pcache, gpl.as_ref(), &job).or_else(|e| {
                             if is_gfx && has_rect {
                                 job.stages.retain(|(f, _, _)| *f != vk::ShaderStageFlags::GEOMETRY);
-                                pipejob::make(&bd.dev.dev, bd.pcache, &job)
+                                pipejob::make_gpl(&bd.dev.dev, bd.pcache, gpl.as_ref(), &job)
                             } else {
                                 Err(e)
                             }
@@ -834,6 +947,13 @@ fn bake_pipelines(store: &Path, raw_args: &[String]) -> Result<(), String> {
         }
     });
 
+    if total > 0 {
+        eprintln!("vk-store bake-pipelines: {total}/{total}");
+    }
+    if let Some(ref g) = gpl {
+        eprintln!("vk-store bake-pipelines: {}", g.summary());
+        g.destroy(&bd.dev.dev);
+    }
     let after_bytes = bd.save_and_close()?;
     if let Some(err) = first_err.into_inner().unwrap() {
         eprintln!("vk-store bake-pipelines: first failure: {err}");

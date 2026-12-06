@@ -34,6 +34,7 @@ pub mod config_overlay;
 pub mod texwatch;
 pub mod backoff;
 pub mod pipejob;
+pub mod gpl;
 pub mod layout;
 pub mod pipestate;
 mod readback;
@@ -572,6 +573,7 @@ pub struct VulkanBackend {
     /// Live: pipelines made by workers (`pipejob`): queued ones by object, failures, the per-frame
     /// wait budget and what this frame waited.
     workers: Option<pipejob::Workers>,
+    gpl: Option<std::sync::Arc<gpl::GplCache>>,
     making: HashMap<u64, (u64, PartPipe)>,
     making_n: u64,
     pipe_failed: HashMap<u64, String>,
@@ -745,6 +747,7 @@ impl VulkanBackend {
             let samplers: Vec<vk::Sampler> = vec![];
             let mesh = ash::ext::mesh_shader::Device::new(&d.instance, &d.dev);
             let vk = tape::Tape::new(tape::Fns { dev: d.dev.clone(), m5: d.m5.clone(), mesh, dbx: dbx.clone() }, d.pool, d.family);
+            let gpl_on = gpl::enabled(d.gpl_fast);
             let mut be = VulkanBackend {
                 status: vec![],
                 list_start: (0, 0, 0, BTreeMap::new()),
@@ -927,6 +930,7 @@ impl VulkanBackend {
                 pcache_off: None,
                 pcache_saved: (std::time::Instant::now(), 0),
                 workers: None,
+                gpl: gpl_on.then(|| std::sync::Arc::new(gpl::GplCache::default())),
                 making: HashMap::new(),
                 making_n: 0,
                 pipe_failed: HashMap::new(),
@@ -2098,14 +2102,15 @@ impl VulkanBackend {
             }
             pipejob::Gfx { g, vbinds, vattrs }
         });
+        let sampler_key = layout::samplers_key(&trs);
         let part = PartPipe { vb_slots: std::mem::take(&mut self.last_vb_slots), vb_floats: std::mem::take(&mut self.last_vb_floats), rect_gs: rect_gs.is_some(), trs, layout, set2_layout, samplers };
         self.making_n += 1;
-        let job = pipejob::Job { id, n: self.making_n, stages, layout, gfx };
+        let job = pipejob::Job { id, n: self.making_n, stages, layout, sampler_key, gfx };
         if self.live {
             // Live: made by the workers; a draw waits for it (`wait_made`, no drops).
             if self.workers.is_none() {
                 // All the busy count made, the play count at work (pipewait `workers_busy`).
-                self.workers = Some(pipejob::Workers::new(&self.d.dev, self.pcache, pipejob::busy_threads(), pipejob::play_threads()));
+                self.workers = Some(pipejob::Workers::new(&self.d.dev, self.pcache, self.gpl.clone(), pipejob::busy_threads(), pipejob::play_threads()));
                 self.hold_workers_made();
             }
             match self.workers.as_ref().unwrap().send(job, wait) {
@@ -2117,11 +2122,11 @@ impl VulkanBackend {
                 Err(job) => {
                     // Made here, on the renderer: a stall like the waits (`overlay_tick`).
                     self.overlay_tick();
-                    return self.pipe_made(id, pipejob::make(&self.d.dev, self.pcache, &job), part);
+                    return self.pipe_made(id, pipejob::make_gpl(&self.d.dev, self.pcache, self.gpl.as_deref(), &job), part);
                 }
             }
         }
-        let r = pipejob::make(&self.d.dev, self.pcache, &job);
+        let r = pipejob::make_gpl(&self.d.dev, self.pcache, self.gpl.as_deref(), &job);
         self.pipe_made(id, r, part)
     }
 
@@ -3107,8 +3112,8 @@ impl Backend for VulkanBackend {
 
 impl Drop for VulkanBackend {
     fn drop(&mut self) {
-        if let Some(w) = self.workers.as_ref() {
-            w.close();
+        if let Some(mut w) = self.workers.take() {
+            w.join();
         }
         if let Some(path) = self.pcache_path.as_ref().filter(|_| self.pcache_off.is_none()) {
             let _ = pipejob::save_cache(&self.d.dev, self.pcache, path);
@@ -3125,6 +3130,9 @@ impl Drop for VulkanBackend {
                 for s in p.samplers {
                     self.d.dev.destroy_sampler(s, None);
                 }
+            }
+            if let Some(g) = &self.gpl {
+                g.destroy(&self.d.dev);
             }
             for v in self.buffer_views.drain(..) {
                 self.d.dev.destroy_buffer_view(v, None);
@@ -3267,15 +3275,7 @@ fn console_sampler(words: &[u32; 27]) -> [u32; 13] {
     ]
 }
 
-/// boxon-gpu-vk's `resource::pc_format`: the console's depth formats 118-120 as the PC's 45-47.
-fn pc_format(format: u32) -> u32 {
-    match format {
-        118 => 45,
-        119 => 46,
-        120 => 47,
-        other => other,
-    }
-}
+pub(crate) use fmt::{half_to_f32, pc_format};
 
 /// About the bytes an image takes (no padding or alignment).
 /// Block-compressed formats: `bpp` is bytes per 4x4 block (as the copies use it), so the sides count
@@ -3286,17 +3286,6 @@ fn img_bytes(i: &Img) -> u64 {
     let side = |v: u64| if fmt::is_bc(i.fmt) { v.max(1).div_ceil(4) } else { v.max(1) };
     let b = side(d.width >> i.base) * side(u64::from(d.height >> i.base)) * u64::from(d.depth_or_array.max(1)) * u64::from(i.bpp.max(1)) * u64::from(d.samples.max(1));
     if i.mips > 1 { b * 4 / 3 } else { b }
-}
-
-fn half_to_f32(h: u16) -> f32 {
-    let s = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
-    let e = (h >> 10) & 0x1f;
-    let m = f32::from(h & 0x3ff);
-    match e {
-        0 => s * m * 2f32.powi(-24),
-        31 => if m == 0.0 { s * f32::INFINITY } else { f32::NAN },
-        _ => s * (1.0 + m / 1024.0) * 2f32.powi(i32::from(e) - 15),
-    }
 }
 
 #[cfg(test)]

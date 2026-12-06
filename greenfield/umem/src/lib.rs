@@ -555,6 +555,7 @@ pub struct Memory {
     queue_family: u32,
     has_budget: bool,
     capture_replay: bool,
+    gpl_fast: bool,
     sparse_queue: vk::Queue,
     present_queue: Option<(vk::Queue, u32)>,
     /// Binds ordered against the reader's GPU work (`binds`).
@@ -756,7 +757,7 @@ impl Memory {
             }
             let feats = vk::PhysicalDeviceFeatures::default()
                 .sparse_binding(sparse_ok).sparse_residency_buffer(sparse_ok);
-            let device = if cfg.full_features {
+            let (device, gpl_ok) = if cfg.full_features {
                 let mut g11 = vk::PhysicalDeviceVulkan11Features::default();
                 let mut g12 = vk::PhysicalDeviceVulkan12Features::default();
                 let mut g13 = vk::PhysicalDeviceVulkan13Features::default();
@@ -771,6 +772,7 @@ impl Memory {
                 let mut interlock = vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT::default();
                 let mut depth_clip = vk::PhysicalDeviceDepthClipEnableFeaturesEXT::default();
                 let mut border = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default();
+                let mut gpl_feat = vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default();
                 let mut exts = exts.clone();
                 let mut g2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut g11).push_next(&mut g12).push_next(&mut g13);
                 if has(ash::ext::mesh_shader::NAME) { exts.push(ash::ext::mesh_shader::NAME.as_ptr()); g2 = g2.push_next(&mut mesh); }
@@ -799,6 +801,13 @@ impl Memory {
                 // Border colours other than the three standard ones (heap samplers' BorderColor), as vkd3d-proton
                 // (resource.c:8505-8540, without format).
                 if has(ash::ext::custom_border_color::NAME) { exts.push(ash::ext::custom_border_color::NAME.as_ptr()); g2 = g2.push_next(&mut border); }
+                // Graphics pipeline library: fast-link unrecorded graphics PSOs from cached shader libraries.
+                let want_gpl = has(ash::khr::pipeline_library::NAME) && has(ash::ext::graphics_pipeline_library::NAME);
+                if want_gpl {
+                    exts.push(ash::khr::pipeline_library::NAME.as_ptr());
+                    exts.push(ash::ext::graphics_pipeline_library::NAME.as_ptr());
+                    g2 = g2.push_next(&mut gpl_feat);
+                }
                 // Every queried feature stays on, robustBufferAccess included: robustBufferAccess2 requires it
                 // (VUID-VkPhysicalDeviceRobustness2FeaturesEXT-robustBufferAccess2-04000), and vkd3d-proton
                 // enables both (device.c:2625 requires robustness2; it never turns robustBufferAccess off).
@@ -815,12 +824,14 @@ impl Memory {
                 let mut dci = vk::DeviceCreateInfo::default().queue_create_infos(&qci).enabled_extension_names(&exts).push_next(&mut g2);
                 if va_report { dci = dci.push_next(&mut vaf); }
                 if report { dci = dci.push_next(&mut report_ci); }
-                instance.create_device(pdev, &dci, None)?
+                let dev = instance.create_device(pdev, &dci, None)?;
+                let gpl_ok = want_gpl && gpl_feat.graphics_pipeline_library == vk::TRUE;
+                (dev, gpl_ok)
             } else {
                 let mut dci = vk::DeviceCreateInfo::default()
                     .enabled_features(&feats).queue_create_infos(&qci).enabled_extension_names(&exts).push_next(&mut f12);
                 if va_report { dci = dci.push_next(&mut vaf); }
-                instance.create_device(pdev, &dci, None)?
+                (instance.create_device(pdev, &dci, None)?, false)
             };
             let mut ext = os::create_ext_dev(&instance, &device);
 
@@ -851,12 +862,17 @@ impl Memory {
             #[cfg(windows)]
             let mut host_props = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
             let mut p11 = vk::PhysicalDeviceMaintenance3Properties::default();
+            let mut gpl_props = vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT::default();
             let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p11);
+            if gpl_ok {
+                p2 = p2.push_next(&mut gpl_props);
+            }
             #[cfg(windows)]
             {
                 p2 = p2.push_next(&mut host_props);
             }
             instance.get_physical_device_properties2(pdev, &mut p2);
+            let gpl_fast = gpl_ok && gpl_props.graphics_pipeline_library_fast_linking == vk::TRUE;
             #[cfg(windows)]
             if host_props.min_imported_host_pointer_alignment == 0
                 || host_props.min_imported_host_pointer_alignment > os::WIN_GRAN
@@ -868,7 +884,7 @@ impl Memory {
             }
             let max_bo = cfg.max_bo.min(p11.max_memory_allocation_size) / PAGE * PAGE;
             Ok(Memory {
-                cfg, _entry: entry, instance, pdev, device, ext, queue_family: qf, has_budget, capture_replay, sparse_queue, present_queue, order, device_bias: 0.into(),
+                cfg, _entry: entry, instance, pdev, device, ext, queue_family: qf, has_budget, capture_replay, gpl_fast, sparse_queue, present_queue, order, device_bias: 0.into(),
                 types, heaps, max_bo, lookup: Lookup::new(), state: Mutex::new(State::new()), idle: Condvar::new(),
                 held: Default::default(), used: Default::default(), host_cache: HostCache::new(),
             })
@@ -884,6 +900,8 @@ impl Memory {
         self.device_bias.load(std::sync::atomic::Ordering::Relaxed)
     }
     pub fn has_capture_replay(&self) -> bool { self.capture_replay }
+    /// `VK_EXT_graphics_pipeline_library` enabled with `graphicsPipelineLibraryFastLinking`.
+    pub fn has_gpl_fast(&self) -> bool { self.gpl_fast }
     /// Whether the Vulkan driver supports host-pointer aliasing (`MapViewOfFile3` / `dma-buf` `mmap`).
     pub fn supports_host_alias(&self) -> bool { os::supports_host_alias(self) }
     /// VK_EXT_conservative_rasterization enabled (full_features and offered: no feature struct).

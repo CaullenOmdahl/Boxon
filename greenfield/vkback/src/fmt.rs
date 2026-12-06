@@ -155,6 +155,43 @@ pub fn blend_op(o: u32) -> ash::vk::BlendOp {
     }
 }
 
+/// Total byte size declared in a DXBC container header, if valid and within `container.len()`.
+pub fn container_size(container: &[u8]) -> Option<usize> {
+    if container.get(..4) != Some(b"DXBC") || container.len() < 32 {
+        return None;
+    }
+    let sz = u32::from_le_bytes(container.get(24..28)?.try_into().ok()?) as usize;
+    (sz >= 32 && sz <= container.len()).then_some(sz)
+}
+
+/// Shader store stage name (`"pixel"`, `"vertex"`, `"compute"`, `"mesh"`, `"amplification"`)
+/// parsed from a DXBC container's `DXIL`, `SHDR`, `SHEX`, or `ACCC` part.
+pub fn container_stage(container: &[u8]) -> Option<&'static str> {
+    let sz = container_size(container)?;
+    let slice = &container[..sz];
+    let u = |o: usize| slice.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    let parts = u(28)? as usize;
+    for i in 0..parts {
+        let off = u(32 + 4 * i)? as usize;
+        match slice.get(off..off + 4) {
+            Some(b"DXIL" | b"SHDR" | b"SHEX") => {
+                let ver = u(off + 8)?;
+                return match (ver >> 16) as u16 {
+                    0 => Some("pixel"),
+                    1 => Some("vertex"),
+                    5 => Some("compute"),
+                    13 => Some("mesh"),
+                    14 => Some("amplification"),
+                    _ => None,
+                };
+            }
+            Some(b"ACCC") => return Some("compute"),
+            _ => {}
+        }
+    }
+    None
+}
+
 /// The input signature of a DXBC container (ISG1, or ISGN): (semantic name, index, register,
 /// system value).
 pub fn input_signature(container: &[u8]) -> Vec<(String, u32, u32, u32)> {
@@ -266,6 +303,27 @@ pub fn is_vk_integer(f: F) -> bool {
     )
 }
 
+/// boxon-gpu-vk's `resource::pc_format`: the console's depth formats 118-120 as the PC's 45-47.
+pub fn pc_format(format: u32) -> u32 {
+    match format {
+        118 => 45,
+        119 => 46,
+        120 => 47,
+        other => other,
+    }
+}
+
+pub fn half_to_f32(h: u16) -> f32 {
+    let s = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let e = (h >> 10) & 0x1f;
+    let m = f32::from(h & 0x3ff);
+    match e {
+        0 => s * m * 2f32.powi(-24),
+        31 => if m == 0.0 { s * f32::INFINITY } else { f32::NAN },
+        _ => s * (1.0 + m / 1024.0) * 2f32.powi(i32::from(e) - 15),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,5 +364,34 @@ mod tests {
         assert_eq!(dxgi(115, false).unwrap().1, 2);
         assert_eq!(dxgi(45, true).unwrap().0, F::D32_SFLOAT_S8_UINT);
         assert_eq!(dxgi(65, false), Some((F::A8_UNORM_KHR, 1)));
+    }
+
+    fn fake_dxbc(fourcc: &[u8; 4], version: u32) -> Vec<u8> {
+        let part_off = 36u32;
+        let total = 48u32;
+        let mut out = vec![0u8; total as usize];
+        out[0..4].copy_from_slice(b"DXBC");
+        out[24..28].copy_from_slice(&total.to_le_bytes());
+        out[28..32].copy_from_slice(&1u32.to_le_bytes());
+        out[32..36].copy_from_slice(&part_off.to_le_bytes());
+        out[36..40].copy_from_slice(fourcc);
+        out[40..44].copy_from_slice(&4u32.to_le_bytes());
+        out[44..48].copy_from_slice(&version.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn container_size_and_stage_parse_dxbc_parts() {
+        let mut ps = fake_dxbc(b"DXIL", (0 << 16) | 0x60);
+        ps.extend_from_slice(&[0xAA; 16]);
+        assert_eq!(container_size(&ps), Some(48));
+        assert_eq!(container_stage(&ps), Some("pixel"));
+        assert_eq!(container_stage(&fake_dxbc(b"SHDR", 1 << 16)), Some("vertex"));
+        assert_eq!(container_stage(&fake_dxbc(b"SHEX", 5 << 16)), Some("compute"));
+        assert_eq!(container_stage(&fake_dxbc(b"DXIL", 13 << 16)), Some("mesh"));
+        assert_eq!(container_stage(&fake_dxbc(b"DXIL", 14 << 16)), Some("amplification"));
+        assert_eq!(container_stage(&fake_dxbc(b"ACCC", 0)), Some("compute"));
+        assert_eq!(container_size(b"NOT_DXBC"), None);
+        assert_eq!(container_stage(&ps[..40]), None);
     }
 }

@@ -82,6 +82,49 @@ pub fn pipeline_layout_for(
     with_samplers(d, sets, &descs)
 }
 
+/// 128-bit digest of the merged `s0..s8` immutable samplers for `trs` (used as part of GPL library keys).
+pub fn samplers_key(trs: &[crate::shader::Translated]) -> [u8; 16] {
+    let mut descs: [Option<SamplerDesc>; 9] = [None; 9];
+    for tr in trs {
+        for (i, q) in tr.samplers.iter().enumerate().take(9) {
+            descs[i].get_or_insert(*q);
+        }
+    }
+    let mut h = blake3::Hasher::new();
+    for q in descs {
+        match q {
+            None => {
+                h.update(&[0]);
+            }
+            Some(s) => {
+                h.update(&[1]);
+                h.update(&s.filter.to_le_bytes());
+                for a in s.address {
+                    h.update(&a.to_le_bytes());
+                }
+                h.update(&s.bias.to_bits().to_le_bytes());
+                h.update(&s.aniso.to_le_bytes());
+                h.update(&s.cmp.to_le_bytes());
+                h.update(&s.border.to_le_bytes());
+                match s.border_rgba {
+                    None => {
+                        h.update(&[0]);
+                    }
+                    Some(rgba) => {
+                        h.update(&[1]);
+                        for f in rgba {
+                            h.update(&f.to_bits().to_le_bytes());
+                        }
+                    }
+                }
+                h.update(&s.min_lod.to_bits().to_le_bytes());
+                h.update(&s.max_lod.to_bits().to_le_bytes());
+            }
+        }
+    }
+    h.finalize().as_bytes()[..16].try_into().unwrap()
+}
+
 /// A D3D12 sampler (static description or heap sampler) as a Vulkan sampler.
 pub fn sampler(d: &Dev, q: Option<&SamplerDesc>) -> Result<vk::Sampler, String> {
     let dflt = SamplerDesc { filter: 0x15, address: [3, 3, 3], bias: 0.0, aniso: 1, cmp: 1, border: 0, border_rgba: None, min_lod: 0.0, max_lod: 1000.0 };
@@ -110,8 +153,8 @@ pub fn sampler(d: &Dev, q: Option<&SamplerDesc>) -> Result<vk::Sampler, String> 
         _ => None,
     };
     let forced_aniso = crate::config_overlay::aniso_override();
-    let linear_non_cmp = !cmp && (aniso || (f & 0x14 == 0x14));
-    let (aniso_en, max_aniso) = if forced_aniso > 0 && linear_non_cmp {
+    let force = forced_aniso > 0 && should_force_aniso(f, cmp, reduction.is_some(), q.min_lod, q.max_lod);
+    let (aniso_en, max_aniso) = if force {
         (true, q.aniso.max(u32::from(forced_aniso)).clamp(1, 16) as f32)
     } else {
         (aniso && q.aniso > 1, q.aniso.clamp(1, 16) as f32)
@@ -146,4 +189,32 @@ pub fn sampler(d: &Dev, q: Option<&SamplerDesc>) -> Result<vk::Sampler, String> 
     }
     // SAFETY: plain object creation; the chained structs outlive the call.
     unsafe { d.dev.create_sampler(&ci, None) }.map_err(|e| format!("sampler: {e}"))
+}
+
+fn should_force_aniso(filter: u32, cmp: bool, has_reduction: bool, min_lod: f32, max_lod: f32) -> bool {
+    if cmp || has_reduction {
+        return false;
+    }
+    let aniso = filter & 0x40 != 0;
+    let trilinear_mipmapped = filter & 0x15 == 0x15 && max_lod > min_lod;
+    aniso || trilinear_mipmapped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_force_aniso;
+
+    #[test]
+    fn force_aniso_allows_trilinear_mipmapped_and_explicit_aniso() {
+        assert!(should_force_aniso(0x15, false, false, 0.0, 1000.0));
+        assert!(should_force_aniso(0x55, false, false, 0.0, 0.0));
+    }
+
+    #[test]
+    fn force_aniso_skips_point_mip_single_mip_cmp_and_reduction() {
+        assert!(!should_force_aniso(0x14, false, false, 0.0, 1000.0));
+        assert!(!should_force_aniso(0x15, false, false, 0.0, 0.0));
+        assert!(!should_force_aniso(0x95, true, false, 0.0, 1000.0));
+        assert!(!should_force_aniso(0x115, false, true, 0.0, 1000.0));
+    }
 }
