@@ -70,7 +70,14 @@ impl VulkanBackend {
             self.placed_keys.insert(id, (address, desc));
             return;
         }
-        let Some(len) = self.tex.as_mut().and_then(|p| p(&frame::texture::TexKey::Placed { address, desc })).and_then(|(i, _)| i.tiled_bytes) else { return };
+        let Some(len) = self
+            .fill_info
+            .get(&id)
+            .and_then(|info| info.tiled_bytes)
+            .or_else(|| self.tex.as_mut().and_then(|p| p(&frame::texture::TexKey::Placed { address, desc })).and_then(|(i, _)| i.tiled_bytes))
+        else {
+            return;
+        };
         let end = address + len.max(1);
         let gone: Vec<u64> = self
             .placed_at

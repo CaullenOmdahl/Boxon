@@ -132,6 +132,7 @@ impl VulkanBackend {
             return self.room_at.1;
         }
         self.arena.reclaim_empty(&self.d.dev, self.completed_serial());
+        self.life.gtt_room_at = None;
         let was_room = self.room_at.1;
         let room = self.over_line().is_none_or(|(v, g, _)| room_with_hysteresis(was_room, v, g, ROOM_HYSTERESIS));
         // Room again: the refused slots are forgotten in Live's slot cache and written again from
@@ -154,13 +155,20 @@ impl VulkanBackend {
     /// They are retired once the GPU is past them and made again from title memory when a slot or
     /// a copy names them (`ensure_image`). `VKB_TEXTURE_SWEEP=0`: none go.
     pub(crate) fn let_go_idle(&mut self) {
+        const MAX_EVICT_PER_PRESENT: usize = 64;
         if self.arena.reclaim_empty(&self.d.dev, self.completed_serial()) > 0 {
             self.room_at.0 = std::time::Instant::now() - std::time::Duration::from_secs(1);
+            self.life.gtt_room_at = None;
         }
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *OFF.get_or_init(|| crate::envc!("VKB_TEXTURE_SWEEP").is_ok_and(|v| v == "0")) || self.unnamed.is_empty() {
             return;
         }
+        let sweep_ms = if self.room_at.1 { 250u128 } else { 100u128 };
+        if self.life.sweep_at.is_some_and(|t| t.elapsed().as_millis() < sweep_ms) {
+            return;
+        }
+        self.life.sweep_at = Some(std::time::Instant::now());
         let Some((ov, og, budget)) = self.over_line() else { return };
         let pct = (budget / 100) as i64;
         let over = ov.max(og);
@@ -177,7 +185,12 @@ impl VulkanBackend {
             .filter(|&(_, &(at, f))| frame.saturating_sub(f) >= 4 && at.elapsed().as_millis() >= ms)
             .map(|(&id, &(at, _))| (at, id))
             .collect();
+        if idle.len() > MAX_EVICT_PER_PRESENT {
+            idle.select_nth_unstable(MAX_EVICT_PER_PRESENT);
+            idle.truncate(MAX_EVICT_PER_PRESENT);
+        }
         idle.sort_unstable();
+        let mut evicted = false;
         for (_, id) in idle {
             if to_free <= 0 {
                 break;
@@ -199,9 +212,13 @@ impl VulkanBackend {
             self.fill_info.remove(&id);
             self.img_slots.remove(&id);
             self.let_go.0 += 1;
+            evicted = true;
         }
-        self.texw.publish();
-        self.room_at.0 = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        if evicted {
+            self.texw.publish();
+            self.room_at.0 = std::time::Instant::now() - std::time::Duration::from_secs(1);
+            self.life.gtt_room_at = None;
+        }
         self.pf("tex: let go idle (sweep)", t0);
     }
 }

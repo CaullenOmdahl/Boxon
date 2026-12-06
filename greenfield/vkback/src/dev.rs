@@ -119,6 +119,7 @@ impl Dev {
                 )
                 .map_err(e)?;
             let mem = instance.get_physical_device_memory_properties(phys);
+            crate::arena::init_block_for_vram(device_local_vram_bytes(&mem));
             let limits = props.limits;
             let m5 = has_m5.then(|| ash::khr::maintenance5::Device::new(&instance, &dev));
             let depth_bounds = instance.get_physical_device_features(phys).depth_bounds == vk::TRUE;
@@ -143,6 +144,7 @@ impl Dev {
                 .create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None)
                 .map_err(e)?;
             let mem = instance.get_physical_device_memory_properties(phys);
+            crate::arena::init_block_for_vram(device_local_vram_bytes(&mem));
             let limits = instance.get_physical_device_properties(phys).limits;
             let m5 = m.has_maintenance5().then(|| ash::khr::maintenance5::Device::new(&instance, &dev));
             let min_lod = m.has_min_lod();
@@ -292,4 +294,12 @@ static QUEUE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Held while submitting to (or presenting on, or waiting idle for) the device queue.
 pub fn queue_lock() -> std::sync::MutexGuard<'static, ()> {
     umem::lockwait::lock(&QUEUE).unwrap_or_else(|p| p.into_inner())
+}
+
+fn device_local_vram_bytes(mem: &vk::PhysicalDeviceMemoryProperties) -> u64 {
+    mem.memory_heaps[..mem.memory_heap_count as usize]
+        .iter()
+        .filter(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+        .map(|h| h.size)
+        .sum()
 }

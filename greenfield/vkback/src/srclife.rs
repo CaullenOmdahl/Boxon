@@ -52,6 +52,10 @@ pub(crate) struct Life {
     pub(crate) heap: u64,
     /// Images in GTT memory now, with their approximate bytes.
     gtt: HashMap<vk::Image, u64>,
+    /// Cached GTT headroom decision (`over_line().1 < 0`), valid across a 100 ms burst window.
+    pub(crate) gtt_room_at: Option<(Instant, bool)>,
+    /// Last time `let_go_idle` ran an eviction/budget check.
+    pub(crate) sweep_at: Option<Instant>,
     /// Textures made in GTT, refused past both lines (counters).
     pub(crate) spilled: u64,
     pub(crate) refused_both: u64,
@@ -98,7 +102,14 @@ impl VulkanBackend {
         if self.room_for_textures() {
             return Place::Vram;
         }
-        let gtt_room = self.over_line().is_none_or(|(_, g, _)| g < 0);
+        let gtt_room = match self.life.gtt_room_at {
+            Some((at, room)) if at.elapsed().as_millis() < 100 => room,
+            _ => {
+                let room = self.over_line().is_none_or(|(_, g, _)| g < 0);
+                self.life.gtt_room_at = Some((Instant::now(), room));
+                room
+            }
+        };
         if gtt_room {
             self.life.next_in_gtt = true;
             return Place::Gtt;

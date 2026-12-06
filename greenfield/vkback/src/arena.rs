@@ -3,14 +3,43 @@
 //! allocation each was most of an image's creation (tex-r10).
 use ash::vk;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Size of one block; images larger than a quarter of it get memory of their own. 256 MiB;
-/// `VKB_ARENA_BLOCK_MB` sets it (stress toggle, owner devlost-3: small blocks make many fresh
-/// allocations mid-world, the moment the 2026-11-27 device losses followed (devlost-3.md); removed
-/// once six stressed runs of the fresh-block rule ran clean and it merged).
+static AUTO_BLOCK: AtomicU64 = AtomicU64::new(256 << 20);
+static ENV_BLOCK: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+
+/// Computes the default arena block size in bytes from total device-local VRAM:
+/// 32 MiB for <= 8 GiB, 64 MiB for < 12 GiB, and 256 MiB for >= 12 GiB (or unknown 0).
+pub(crate) fn auto_block_bytes(vram_bytes: u64) -> u64 {
+    if vram_bytes == 0 || vram_bytes >= (12 << 30) {
+        256 << 20
+    } else if vram_bytes <= (8 << 30) {
+        32 << 20
+    } else {
+        64 << 20
+    }
+}
+
+/// Configures the automatic arena block size from detected physical-device VRAM when
+/// `VKB_ARENA_BLOCK_MB` is not overriding it.
+pub fn init_block_for_vram(vram_bytes: u64) {
+    AUTO_BLOCK.store(auto_block_bytes(vram_bytes), Ordering::Relaxed);
+}
+
+/// Size of one block; images larger than a quarter of it get memory of their own. Defaults to
+/// 32 MiB on <= 8 GiB VRAM GPUs, 64 MiB on < 12 GiB, 256 MiB on >= 12 GiB; `VKB_ARENA_BLOCK_MB`
+/// overrides it.
 pub fn block() -> u64 {
-    static B: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *B.get_or_init(|| crate::envc!("VKB_ARENA_BLOCK_MB").ok().and_then(|v| v.parse::<u64>().ok()).filter(|&m| m >= 4).unwrap_or(256) << 20)
+    if let Some(b) = *ENV_BLOCK.get_or_init(|| {
+        crate::envc!("VKB_ARENA_BLOCK_MB")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&m| m >= 4)
+            .map(|m| m << 20)
+    }) {
+        return b;
+    }
+    AUTO_BLOCK.load(Ordering::Relaxed)
 }
 
 struct Block {
@@ -708,5 +737,17 @@ mod tests {
         assert_eq!(a.reclaim_empty_with(10, |m| freed_burst.push(m)), 1);
         assert_eq!(a.blocks(), 2);
         assert_eq!(freed_burst, vec![m4]);
+    }
+
+    #[test]
+    fn auto_block_scales_with_vram() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        assert_eq!(super::auto_block_bytes(0), 256 * MIB);
+        assert_eq!(super::auto_block_bytes(6 * GIB), 32 * MIB);
+        assert_eq!(super::auto_block_bytes(8 * GIB), 32 * MIB);
+        assert_eq!(super::auto_block_bytes(10 * GIB), 64 * MIB);
+        assert_eq!(super::auto_block_bytes(12 * GIB), 256 * MIB);
+        assert_eq!(super::auto_block_bytes(16 * GIB), 256 * MIB);
     }
 }

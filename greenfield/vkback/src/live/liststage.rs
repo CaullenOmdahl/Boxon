@@ -21,6 +21,93 @@
 use super::*;
 use std::ops::Range;
 
+#[derive(Clone, Copy, Default)]
+struct SlotDedupeEntry {
+    epoch: u32,
+    addr: u64,
+    words: [u32; 3],
+}
+
+/// Epoch-stamped open-addressing hash table for O(1) clearing of `(addr, words)` per list.
+pub(super) struct SlotDedupeTable {
+    entries: Vec<SlotDedupeEntry>,
+    epoch: u32,
+    len: usize,
+}
+
+impl Default for SlotDedupeTable {
+    fn default() -> Self {
+        Self::with_capacity(4096)
+    }
+}
+
+impl SlotDedupeTable {
+    fn with_capacity(cap: usize) -> Self {
+        let cap = cap.max(16).next_power_of_two();
+        Self { entries: vec![SlotDedupeEntry::default(); cap], epoch: 1, len: 0 }
+    }
+
+    #[inline(always)]
+    fn hash(addr: u64, words: [u32; 3]) -> usize {
+        let mut h = addr.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        h ^= u64::from(words[0]).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^= (u64::from(words[1]) | (u64::from(words[2]) << 32)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        h ^= h >> 30;
+        h as usize
+    }
+
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        self.len = 0;
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            for e in &mut self.entries {
+                e.epoch = 0;
+            }
+            self.epoch = 1;
+        }
+    }
+
+    fn grow(&mut self) {
+        let new_cap = self.entries.len() * 2;
+        let mask = new_cap - 1;
+        let mut new_entries = vec![SlotDedupeEntry::default(); new_cap];
+        let epoch = self.epoch;
+        for e in &self.entries {
+            if e.epoch == epoch {
+                let mut i = Self::hash(e.addr, e.words) & mask;
+                while new_entries[i].epoch == epoch {
+                    i = (i + 1) & mask;
+                }
+                new_entries[i] = *e;
+            }
+        }
+        self.entries = new_entries;
+    }
+
+    #[inline]
+    pub(super) fn insert(&mut self, addr: u64, words: [u32; 3]) -> bool {
+        if (self.len + 1) * 2 > self.entries.len() {
+            self.grow();
+        }
+        let mask = self.entries.len() - 1;
+        let epoch = self.epoch;
+        let mut i = Self::hash(addr, words) & mask;
+        loop {
+            let e = &mut self.entries[i];
+            if e.epoch != epoch {
+                *e = SlotDedupeEntry { epoch, addr, words };
+                self.len += 1;
+                return true;
+            }
+            if e.addr == addr && e.words == words {
+                return false;
+            }
+            i = (i + 1) & mask;
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum SyncStep {
     Draw,
@@ -63,7 +150,7 @@ impl std::ops::Deref for ClosedList {
 }
 
 impl ClosedList {
-    fn build(calls: Vec<Rec>, seen_slots: &mut crate::fx::HashSet<(u64, [u32; 3])>) -> Self {
+    fn build(calls: Vec<Rec>, seen_slots: &mut SlotDedupeTable) -> Self {
         const WRITES: u32 = 0x4 | 0x8 | 0x10 | 0x100 | 0x400 | 0x1000;
         let read_only = |s: u32| s != 0 && s & WRITES == 0;
 
@@ -88,6 +175,11 @@ impl ClosedList {
 
         let add_pipe = |pipes: &mut Vec<(u64, u64, u8)>, p: u64, seq: u64, flags: u8| {
             if p == 0 {
+                return;
+            }
+            if let Some(last) = pipes.last_mut().filter(|x| x.0 == p) {
+                last.1 = last.1.max(seq);
+                last.2 |= flags;
                 return;
             }
             if let Some(last) = pipes.iter_mut().find(|x| x.0 == p) {
@@ -144,7 +236,7 @@ impl ClosedList {
                         has_deduped_slot = true;
                     } else {
                         let cw = if r.words[0] == frame::views::VIEW_TAG { r.words } else { [1, 0, 0] };
-                        if seen_slots.insert((r.addr, cw)) {
+                        if seen_slots.insert(r.addr, cw) {
                             dedup_slots.push(*r);
                         }
                     }
@@ -479,7 +571,7 @@ pub struct Decoder {
     list_pool: Vec<Vec<Rec>>,
     /// Emptied item lists of handled batches.
     item_pool: Vec<Vec<Item>>,
-    seen_slots: crate::fx::HashSet<(u64, [u32; 3])>,
+    seen_slots: SlotDedupeTable,
     pending_seen: crate::fx::HashSet<u64>,
 }
 
@@ -918,5 +1010,30 @@ mod tests {
             exec_pairs,
             vec![(s3, [5, 0, 0]), (s1, [6, 0, 0]), (s2, [7, 0, 0])]
         );
+    }
+
+    #[test]
+    fn slot_dedupe_table_clears_across_generations_wraps_and_grows() {
+        let mut t = super::SlotDedupeTable::with_capacity(16);
+        assert!(t.insert(0x1000, [1, 2, 3]));
+        assert!(!t.insert(0x1000, [1, 2, 3]));
+        assert!(t.insert(0x1000, [1, 2, 4]));
+
+        t.clear();
+        assert!(t.insert(0x1000, [1, 2, 3]));
+
+        // Grow past initial capacity.
+        for i in 0..40u64 {
+            assert!(t.insert(0x2000 + i * 32, [i as u32, 0, 0]));
+        }
+        for i in 0..40u64 {
+            assert!(!t.insert(0x2000 + i * 32, [i as u32, 0, 0]));
+        }
+
+        // Test u32::MAX -> 0 generation wraparound resets table cleanly.
+        t.epoch = u32::MAX;
+        t.clear();
+        assert_eq!(t.epoch, 1);
+        assert!(t.insert(0x2000, [0, 0, 0]));
     }
 }

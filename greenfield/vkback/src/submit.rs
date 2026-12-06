@@ -239,6 +239,7 @@ impl VulkanBackend {
         let state: std::sync::Arc<(std::sync::Mutex<SubState>, std::sync::Condvar)> = Default::default();
         let (dev, queue, timeline, st, mem) = (self.d.dev.clone(), self.d.queue, self.timeline, state.clone(), self.d.keep.clone());
         let spawned = std::thread::Builder::new().name("vkback-submit".into()).spawn(move || {
+            boost_thread_priority();
             while let Ok(first) = rx.recv() {
                 let mut jobs = vec![first];
                 while let Ok(j) = rx.try_recv() {
@@ -372,5 +373,13 @@ impl VulkanBackend {
                 self.held_failed.set(true);
             }
         }
+    }
+}
+
+/// Best-effort priority boost for time-critical submit/renderer worker threads on Unix.
+fn boost_thread_priority() {
+    #[cfg(unix)]
+    unsafe {
+        let _ = libc::setpriority(libc::PRIO_PROCESS, 0, -5);
     }
 }
