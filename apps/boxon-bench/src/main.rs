@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use boxon_bench::{compare_runs, init_schema, list_scenes, run_sweep};
+use boxon_bench::{compare_runs, init_schema, list_builtin_routes, list_scenes, run_sweep};
 use clap::{Parser, Subcommand};
 use rusqlite::Connection;
 
@@ -14,6 +14,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Lists built-in deterministic scripted benchmark routes.
+    Routes,
     /// Runs a benchmark sweep matrix for a single title ID into benchmarks.sqlite.
     Sweep {
         #[arg(long)]
@@ -61,6 +63,11 @@ fn open_db(path: &PathBuf) -> Result<Connection> {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
+        Cmd::Routes => {
+            for r in list_builtin_routes() {
+                println!("{}\t{}s\t{}\tsteps={}", r.route_key, r.duration_secs, r.label, r.steps.len());
+            }
+        }
         Cmd::Sweep {
             title_id,
             db,
@@ -91,13 +98,19 @@ fn main() -> Result<()> {
             let rows = compare_runs(&conn, &title_id, &base, &head)?;
             for r in rows {
                 println!(
-                    "{}: {}={:.2} fps -> {}={:.2} fps ({:+.1}%)",
+                    "{}: {}={:.2} fps -> {}={:.2} fps ({:+.1}%) | p99 {:.1}->{:.1} ms | prep {:.1}->{:.1} ms | vram {:.0}->{:.0} MB",
                     r.scene_key,
                     r.base_variant,
                     r.base_fps,
                     r.head_variant,
                     r.head_fps,
-                    r.fps_delta_pct
+                    r.fps_delta_pct,
+                    r.base_p99_ms,
+                    r.head_p99_ms,
+                    r.base_cpu_prep_ms,
+                    r.head_cpu_prep_ms,
+                    r.base_vram_peak_mb,
+                    r.head_vram_peak_mb
                 );
             }
         }
