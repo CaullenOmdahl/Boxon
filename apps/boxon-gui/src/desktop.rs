@@ -220,6 +220,18 @@ fn pick_native(_is_dir: bool, _title: &str, _start_dir: Option<&Path>) -> Option
     None
 }
 
+/// Replaces any occurrence of the active user's home directory path with `~` before sharing.
+pub fn sanitize_home_in_text(text: &str, home_dir: Option<&str>) -> String {
+    let Some(home) = home_dir.map(str::trim).filter(|s| !s.is_empty()) else {
+        return text.to_owned();
+    };
+    let clean_home = home.trim_end_matches(['/', '\\']);
+    if clean_home.is_empty() {
+        return text.to_owned();
+    }
+    text.replace(clean_home, "~")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,5 +244,14 @@ mod tests {
         let missing = Path::new("/nonexistent-boxon-desktop-test-dir-12345");
         let err_missing = open_in_file_manager(missing).expect_err("missing path should fail");
         assert!(err_missing.contains("does not exist"));
+    }
+
+    #[test]
+    fn diagnostics_report_sanitizes_home_directory() {
+        let raw = "OS: linux\nLibrary: /home/exampleuser/Games/Library\nSaves: /home/exampleuser/.local/share/boxon/saves";
+        let sanitized = sanitize_home_in_text(raw, Some("/home/exampleuser/"));
+        assert!(!sanitized.contains("exampleuser"));
+        assert!(sanitized.contains("~/Games/Library"));
+        assert!(sanitized.contains("~/.local/share/boxon/saves"));
     }
 }

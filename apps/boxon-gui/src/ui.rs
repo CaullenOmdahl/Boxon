@@ -10,7 +10,9 @@ use crate::config::{
     EffectiveConfig, GlobalConfig, TitleOverrideConfig, load_global_config, load_title_override,
     reset_title_override, save_global_config, save_title_override,
 };
-use crate::desktop::{PickerOutcome, PickerTarget, spawn_picker};
+use crate::desktop::{
+    PickerOutcome, PickerTarget, open_in_file_manager, sanitize_home_in_text, spawn_picker,
+};
 use crate::gpu::{HardwareReport, detect_hardware};
 use crate::library::{DiscoveryReport, TitleEntry, discover_library};
 use crate::runner::{
@@ -384,6 +386,61 @@ impl BoxonApp {
                 start_dir,
                 Arc::clone(&self.pending_picker),
                 ui.ctx().clone(),
+            );
+        }
+    }
+
+    fn open_folder_button(&mut self, ui: &mut egui::Ui, p: &Palette, label: &str, target: &Path) {
+        if secondary_button(ui, p, label).clicked()
+            && let Err(err) = open_in_file_manager(target)
+        {
+            self.set_notice(Tone::Fault, "Could not open folder:", err);
+        }
+    }
+
+    fn build_diagnostics_report(&self, launch_snapshot: &LaunchStatus) -> String {
+        let mut lines = vec![
+            "Boxon Launcher Diagnostics".to_owned(),
+            format!("OS / Arch: {} / {}", std::env::consts::OS, std::env::consts::ARCH),
+            format!("Backend: {}", self.global_cfg.backend),
+            format!(
+                "Render Scale: {:.2} | FPS Limit: {}",
+                self.global_cfg.render_scale, self.global_cfg.fps_limit
+            ),
+            format!("Active GPU: {}", self.hardware.active_gpu_name()),
+            format!("Library Games: {}", self.report.entries.len()),
+            format!("Last Session State: {}", launch_snapshot.display_label()),
+            String::new(),
+            "Detected Graphics Adapters:".to_owned(),
+        ];
+        for g in &self.hardware.gpus {
+            lines.push(format!("- {} [{}] (usable={}): {}", g.name, g.kind, g.usable, g.detail));
+        }
+        lines.push(String::new());
+        lines.push("Readiness Checks:".to_owned());
+        for c in &self.hardware.checks {
+            let tag = if c.ok { "OK" } else { "ISSUE" };
+            lines.push(format!("- [{tag}] {}: {}", c.label, c.why));
+        }
+        let home_env = std::env::var("HOME")
+            .ok()
+            .or_else(|| std::env::var("USERPROFILE").ok());
+        sanitize_home_in_text(&lines.join("\n"), home_env.as_deref())
+    }
+
+    fn copy_diagnostics_button(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        launch_snapshot: &LaunchStatus,
+    ) {
+        if secondary_button(ui, p, "Copy diagnostics").clicked() {
+            let report = self.build_diagnostics_report(launch_snapshot);
+            ui.ctx().copy_text(report);
+            self.set_notice(
+                Tone::Ok,
+                "Copied:",
+                "System and runtime diagnostics copied to clipboard.",
             );
         }
     }
@@ -984,21 +1041,22 @@ impl BoxonApp {
                         self.rescan_library_async(ui.ctx());
                     }
                 });
-                let lib_dir = self.global_cfg.library_root.clone();
+                let lib_dir = PathBuf::from(&self.global_cfg.library_root);
+                self.open_folder_button(ui, p, "Open folder", &lib_dir);
+                let lib_dir_str = self.global_cfg.library_root.clone();
                 self.browse_button(
                     ui,
                     p,
                     PickerTarget::LibraryRoot,
                     true,
                     "Choose Library Folder",
-                    &lib_dir,
+                    &lib_dir_str,
                 );
                 ui.text_edit_singleline(&mut self.global_cfg.library_root);
                 ui.label(RichText::new("Folder:").color(p.ink_muted));
             });
         });
 
-        notice_banner(ui, p, self.status_tone, &self.status_prefix, &self.status_line);
         ui.add_space(4.0);
 
         if self.report.entries.is_empty() {
@@ -1079,6 +1137,7 @@ impl BoxonApp {
                     if is_active && stop_button(ui, p, "Stop").clicked() {
                         self.stop_active_launch();
                     }
+                    self.open_folder_button(ui, p, "Open game folder", &entry.root_dir);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
                             RichText::new(launch_snapshot.display_label())
@@ -1123,14 +1182,17 @@ impl BoxonApp {
         panel_frame(p).show(ui, |ui| {
             let eff = EffectiveConfig::resolve(&self.global_cfg, Some(&self.title_override));
             let resolved_cache = resolve_cache_dir(&eff.cache_dir);
-            ui.label(
-                RichText::new(format!(
-                    "Shader cache folder: {}",
-                    resolved_cache.display()
-                ))
-                .monospace()
-                .size(12.0),
-            );
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Shader cache folder: {}",
+                        resolved_cache.display()
+                    ))
+                    .monospace()
+                    .size(12.0),
+                );
+                self.open_folder_button(ui, p, "Open folder", &resolved_cache);
+            });
             ui.add_space(8.0);
             let is_active = launch_snapshot.is_active();
             if let Some(entry) = self.selected_entry().cloned() {
@@ -1281,6 +1343,8 @@ impl BoxonApp {
                     "Choose Saves Folder",
                     &save_root,
                 );
+                let save_path = PathBuf::from(&self.save_root_buf);
+                self.open_folder_button(ui, p, "Open folder", &save_path);
                 if secondary_button(ui, p, "Refresh").clicked() {
                     match list_containers(Path::new(&self.save_root_buf)) {
                         Ok(list) => {
@@ -1303,6 +1367,8 @@ impl BoxonApp {
                     "Choose Backup / Export Folder",
                     &backup_dir,
                 );
+                let backup_path = PathBuf::from(&self.backup_dir_buf);
+                self.open_folder_button(ui, p, "Open folder", &backup_path);
                 if secondary_button(ui, p, "Backup All").clicked() {
                     match backup_save_root(Path::new(&self.save_root_buf), Path::new(&self.backup_dir_buf)) {
                         Ok(n) => self.set_notice(Tone::Ok, "Backup:", format!("Backed up {n} file(s).")),
@@ -1378,7 +1444,7 @@ impl BoxonApp {
         });
     }
 
-    fn show_settings(&mut self, ui: &mut egui::Ui, p: &Palette) {
+    fn show_settings(&mut self, ui: &mut egui::Ui, p: &Palette, launch_snapshot: &LaunchStatus) {
         ui.heading(RichText::new("SETTINGS").size(24.0).strong());
         ui.add_space(6.0);
         panel_frame(p).show(ui, |ui| {
@@ -1448,6 +1514,7 @@ impl BoxonApp {
                         "Choose Saves Folder",
                         &dd,
                     );
+                    self.open_folder_button(ui, p, "Open folder", Path::new(&dd));
                 });
                 ui.end_row();
                 ui.label("Shader cache folder:");
@@ -1462,6 +1529,8 @@ impl BoxonApp {
                         "Choose Shader Cache Folder",
                         &cd,
                     );
+                    let resolved_cd = resolve_cache_dir(&cd);
+                    self.open_folder_button(ui, p, "Open folder", &resolved_cd);
                 });
                 ui.end_row();
             });
@@ -1500,12 +1569,15 @@ impl BoxonApp {
                 });
             }
 
-            if primary_button(ui, p, "Save Settings").clicked() {
-                if self.save_global() {
+            ui.horizontal(|ui| {
+                if primary_button(ui, p, "Save Settings").clicked()
+                    && self.save_global()
+                {
                     self.refresh_hardware_async(ui.ctx());
                     self.set_notice(Tone::Ok, "Saved:", "Global settings updated.");
                 }
-            }
+                self.copy_diagnostics_button(ui, p, launch_snapshot);
+            });
         });
 
         ui.add_space(8.0);
@@ -1570,7 +1642,7 @@ impl BoxonApp {
         });
     }
 
-    fn show_problems(&mut self, ui: &mut egui::Ui, p: &Palette) {
+    fn show_problems(&mut self, ui: &mut egui::Ui, p: &Palette, launch_snapshot: &LaunchStatus) {
         ui.heading(RichText::new("PROBLEMS").size(24.0).strong());
         ui.add_space(6.0);
         let failing: Vec<_> = self.hardware.checks.iter().filter(|c| !c.ok).cloned().collect();
@@ -1606,6 +1678,7 @@ impl BoxonApp {
             if secondary_button(ui, p, "Open Settings").clicked() {
                 self.view = View::Settings;
             }
+            self.copy_diagnostics_button(ui, p, launch_snapshot);
         });
     }
 }
@@ -1642,16 +1715,22 @@ impl eframe::App for BoxonApp {
                     .inner_margin(Margin::symmetric(24, 20)),
             )
             .show(ui, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| match self.view {
-                    View::SetupGraphics => self.show_setup_graphics(ui, &p),
-                    View::SetupFolder => self.show_setup_folder(ui, &p),
-                    View::SetupReady => self.show_setup_ready(ui, &p),
-                    View::Library => self.show_library(ui, &p, &launch_snapshot),
-                    View::Preparation => self.show_preparation(ui, &p, &launch_snapshot),
-                    View::OverlayProfiles => self.show_overlay_profiles(ui, &p),
-                    View::Saves => self.show_saves(ui, &p),
-                    View::Settings => self.show_settings(ui, &p),
-                    View::Problems => self.show_problems(ui, &p),
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    if !in_setup {
+                        notice_banner(ui, &p, self.status_tone, &self.status_prefix, &self.status_line);
+                        ui.add_space(8.0);
+                    }
+                    match self.view {
+                        View::SetupGraphics => self.show_setup_graphics(ui, &p),
+                        View::SetupFolder => self.show_setup_folder(ui, &p),
+                        View::SetupReady => self.show_setup_ready(ui, &p),
+                        View::Library => self.show_library(ui, &p, &launch_snapshot),
+                        View::Preparation => self.show_preparation(ui, &p, &launch_snapshot),
+                        View::OverlayProfiles => self.show_overlay_profiles(ui, &p),
+                        View::Saves => self.show_saves(ui, &p),
+                        View::Settings => self.show_settings(ui, &p, &launch_snapshot),
+                        View::Problems => self.show_problems(ui, &p, &launch_snapshot),
+                    }
                 });
             });
     }
