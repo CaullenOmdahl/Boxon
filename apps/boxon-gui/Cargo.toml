@@ -1,0 +1,27 @@
+[package]
+name = "boxon-gui"
+description = "Multi-title desktop launcher GUI for the Boxon Custom Software Runtime."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+boxon-core.workspace = true
+boxon-formats.workspace = true
+boxon-game.workspace = true
+boxon-hle.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+toml.workspace = true
+walkdir.workspace = true
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
