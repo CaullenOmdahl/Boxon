@@ -64,6 +64,10 @@ pub struct BoxonApp {
     launch_state: Arc<Mutex<LaunchStatus>>,
     launch_ctrl: Arc<LaunchController>,
     pending_picker: Arc<Mutex<Option<PickerOutcome>>>,
+    hardware_busy: bool,
+    pending_hardware: Arc<Mutex<Option<HardwareReport>>>,
+    library_busy: bool,
+    pending_library: Arc<Mutex<Option<(PathBuf, DiscoveryReport)>>>,
     theme_applied_dark: Option<bool>,
 }
 
@@ -122,6 +126,10 @@ impl Default for BoxonApp {
             launch_state: Arc::new(Mutex::new(LaunchStatus::Idle)),
             launch_ctrl: Arc::new(LaunchController::default()),
             pending_picker: Arc::new(Mutex::new(None)),
+            hardware_busy: false,
+            pending_hardware: Arc::new(Mutex::new(None)),
+            library_busy: false,
+            pending_library: Arc::new(Mutex::new(None)),
             theme_applied_dark: None,
         };
         if let Some(idx) = app.selected_idx {
@@ -158,6 +166,104 @@ fn default_data_dir() -> PathBuf {
     PathBuf::from(".boxon-saves")
 }
 
+fn default_cache_dir() -> PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(xdg).join("boxon");
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(home).join(".cache").join("boxon");
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        return PathBuf::from(local).join("Boxon").join("cache");
+    }
+    PathBuf::from(".boxon-cache")
+}
+
+pub(crate) fn resolve_cache_dir(custom: &str) -> PathBuf {
+    let trimmed = custom.trim();
+    if trimmed.is_empty() {
+        default_cache_dir()
+    } else {
+        PathBuf::from(trimmed)
+    }
+}
+
+pub(crate) fn clear_shader_cache_dir(dir: &Path) -> Result<(usize, u64), String> {
+    if dir.as_os_str().is_empty() || dir.parent().is_none() {
+        return Err("Refusing to clear an empty or root directory path.".to_owned());
+    }
+    if !dir.exists() {
+        return Ok((0, 0));
+    }
+    if !dir.is_dir() {
+        return Err(format!("Cache path is not a folder: {}", dir.display()));
+    }
+    remove_dir_contents(dir)
+}
+
+fn remove_dir_contents(dir: &Path) -> Result<(usize, u64), String> {
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    let rd = std::fs::read_dir(dir)
+        .map_err(|e| format!("Could not read cache folder {}: {e}", dir.display()))?;
+    for entry in rd {
+        let entry = entry.map_err(|e| format!("Cache folder error: {e}"))?;
+        let path = entry.path();
+        if path.is_dir() {
+            let (f, b) = remove_dir_contents(&path)?;
+            files += f;
+            bytes += b;
+            std::fs::remove_dir(&path)
+                .map_err(|e| format!("Could not remove folder {}: {e}", path.display()))?;
+        } else {
+            let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            std::fs::remove_file(&path)
+                .map_err(|e| format!("Could not remove {}: {e}", path.display()))?;
+            files += 1;
+            bytes += sz;
+        }
+    }
+    Ok((files, bytes))
+}
+
+pub(crate) fn parse_optional_u32_range(
+    raw: &str,
+    min: u32,
+    max: u32,
+    label: &str,
+) -> Result<Option<u32>, String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Ok(None);
+    }
+    let val = t
+        .parse::<u32>()
+        .map_err(|_| format!("{label} must be a whole number between {min} and {max}."))?;
+    if val < min || val > max {
+        return Err(format!("{label} must be between {min} and {max}."));
+    }
+    Ok(Some(val))
+}
+
+pub(crate) fn parse_optional_f32_range(
+    raw: &str,
+    min: f32,
+    max: f32,
+    label: &str,
+) -> Result<Option<f32>, String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Ok(None);
+    }
+    let val = t
+        .parse::<f32>()
+        .map_err(|_| format!("{label} must be a number between {min:.2} and {max:.2}."))?;
+    if !val.is_finite() || val < min || val > max {
+        return Err(format!("{label} must be between {min:.2} and {max:.2}."));
+    }
+    Ok(Some(val))
+}
+
 impl BoxonApp {
     /// Creates a new Revision 3 launcher window state backed by default configuration paths.
     pub fn new() -> Self {
@@ -170,42 +276,86 @@ impl BoxonApp {
         self.status_line = msg.into();
     }
 
-    fn save_global(&mut self) {
-        let _ = save_global_config(&self.config_dir.join("boxon-gui.toml"), &self.global_cfg);
+    fn save_global(&mut self) -> bool {
+        match save_global_config(&self.config_dir.join("boxon-gui.toml"), &self.global_cfg) {
+            Ok(()) => true,
+            Err(e) => {
+                self.set_notice(Tone::Fault, "Could not save settings:", e.to_string());
+                false
+            }
+        }
     }
 
-    fn poll_pending_picker(&mut self) {
+    fn poll_background_tasks(&mut self, ctx: &egui::Context) {
         let picked = self
             .pending_picker
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        let Some(outcome) = picked else {
-            return;
-        };
-        let path_str = outcome.path.display().to_string();
-        match outcome.target {
-            PickerTarget::LibraryRoot => {
-                self.global_cfg.library_root = path_str;
-                self.save_global();
-                self.rescan_library();
-            }
-            PickerTarget::SaveRoot => self.save_root_buf = path_str,
-            PickerTarget::BackupDir => self.backup_dir_buf = path_str,
-            PickerTarget::ImportFile => self.import_src_buf = path_str,
-            PickerTarget::ProfileToml => {
-                self.profile_path_buf = path_str;
-                match load_profile_doc(&outcome.path) {
-                    Ok(doc) => {
-                        self.profile_doc = Some(doc);
-                        self.schema_feedback = "Loaded profile file.".to_owned();
-                    }
-                    Err(e) => self.schema_feedback = format!("Load error: {e}"),
+        if let Some(outcome) = picked {
+            let path_str = outcome.path.display().to_string();
+            match outcome.target {
+                PickerTarget::LibraryRoot => {
+                    self.global_cfg.library_root = path_str;
+                    let _ = self.save_global();
+                    self.rescan_library_async(ctx);
                 }
+                PickerTarget::SaveRoot => self.save_root_buf = path_str,
+                PickerTarget::BackupDir => self.backup_dir_buf = path_str,
+                PickerTarget::ImportFile => self.import_src_buf = path_str,
+                PickerTarget::ProfileToml => {
+                    self.profile_path_buf = path_str;
+                    match load_profile_doc(&outcome.path) {
+                        Ok(doc) => {
+                            self.profile_doc = Some(doc);
+                            self.schema_feedback = "Loaded profile file.".to_owned();
+                        }
+                        Err(e) => self.schema_feedback = format!("Load error: {e}"),
+                    }
+                }
+                PickerTarget::CacheDir => self.global_cfg.cache_dir = path_str,
+                PickerTarget::RuntimeBin => self.global_cfg.runtime_path = path_str,
+                PickerTarget::WineBin => self.global_cfg.wine_path = path_str,
             }
-            PickerTarget::CacheDir => self.global_cfg.cache_dir = path_str,
-            PickerTarget::RuntimeBin => self.global_cfg.runtime_path = path_str,
-            PickerTarget::WineBin => self.global_cfg.wine_path = path_str,
+        }
+
+        let hw_done = self
+            .pending_hardware
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(hw) = hw_done {
+            self.hardware = hw;
+            self.hardware_busy = false;
+        }
+
+        let lib_done = self
+            .pending_library
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some((root, rep)) = lib_done {
+            self.report = rep;
+            self.library_busy = false;
+            self.selected_idx = (!self.report.entries.is_empty()).then_some(0);
+            if let Some(idx) = self.selected_idx {
+                self.select_title(idx);
+            }
+            self.set_notice(
+                if self.report.entries.is_empty() {
+                    Tone::Warn
+                } else {
+                    Tone::Ok
+                },
+                "Scan complete:",
+                format!(
+                    "{} game(s) found in {} ({} skipped).",
+                    self.report.entries.len(),
+                    root.display(),
+                    self.report.skipped.len()
+                ),
+            );
+            self.refresh_hardware_async(ctx);
         }
     }
 
@@ -238,14 +388,25 @@ impl BoxonApp {
         }
     }
 
-    fn refresh_hardware(&mut self) {
-        self.hardware = detect_hardware(
-            (!self.global_cfg.runtime_path.is_empty())
-                .then(|| Path::new(&self.global_cfg.runtime_path)),
-            (!self.global_cfg.wine_path.is_empty()).then(|| Path::new(&self.global_cfg.wine_path)),
-            Path::new(&self.global_cfg.library_root),
-            Path::new(&self.global_cfg.data_dir),
-        );
+    fn refresh_hardware_async(&mut self, ctx: &egui::Context) {
+        if self.hardware_busy {
+            return;
+        }
+        self.hardware_busy = true;
+        let rt = (!self.global_cfg.runtime_path.is_empty())
+            .then(|| PathBuf::from(&self.global_cfg.runtime_path));
+        let wine = (!self.global_cfg.wine_path.is_empty())
+            .then(|| PathBuf::from(&self.global_cfg.wine_path));
+        let lib_root = PathBuf::from(&self.global_cfg.library_root);
+        let data_dir = PathBuf::from(&self.global_cfg.data_dir);
+        let slot = Arc::clone(&self.pending_hardware);
+        let repaint = ctx.clone();
+        repaint.request_repaint();
+        std::thread::spawn(move || {
+            let hw = detect_hardware(rt.as_deref(), wine.as_deref(), &lib_root, &data_dir);
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(hw);
+            repaint.request_repaint();
+        });
     }
 
     fn selected_entry(&self) -> Option<&TitleEntry> {
@@ -272,31 +433,31 @@ impl BoxonApp {
                 &entry.title_id,
                 &entry.display_name,
             ));
+            if self.profile_path_buf.trim().is_empty() {
+                self.profile_path_buf = self
+                    .config_dir
+                    .join("profiles")
+                    .join(format!("{}.toml", entry.title_id))
+                    .display()
+                    .to_string();
+            }
         }
     }
 
-    fn rescan_library(&mut self) {
-        let root = PathBuf::from(&self.global_cfg.library_root);
-        self.report = discover_library(&root);
-        self.selected_idx = (!self.report.entries.is_empty()).then_some(0);
-        if let Some(idx) = self.selected_idx {
-            self.select_title(idx);
+    fn rescan_library_async(&mut self, ctx: &egui::Context) {
+        if self.library_busy {
+            return;
         }
-        self.refresh_hardware();
-        self.set_notice(
-            if self.report.entries.is_empty() {
-                Tone::Warn
-            } else {
-                Tone::Ok
-            },
-            "Scan complete:",
-            format!(
-                "{} title(s) discovered in {} ({} skipped).",
-                self.report.entries.len(),
-                root.display(),
-                self.report.skipped.len()
-            ),
-        );
+        let root = PathBuf::from(&self.global_cfg.library_root);
+        self.library_busy = true;
+        let slot = Arc::clone(&self.pending_library);
+        let repaint = ctx.clone();
+        repaint.request_repaint();
+        std::thread::spawn(move || {
+            let rep = discover_library(&root);
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((root, rep));
+            repaint.request_repaint();
+        });
     }
 
     fn launch_selected(&mut self, ctx: &egui::Context, warm_first: bool) {
@@ -335,7 +496,7 @@ impl BoxonApp {
             Ok(r) => r,
             Err(e) => {
                 self.set_notice(Tone::Fault, "Setup check failed:", e.to_string());
-                self.refresh_hardware();
+                self.refresh_hardware_async(ctx);
                 self.view = View::Problems;
                 return;
             }
@@ -435,7 +596,7 @@ impl BoxonApp {
             Ok(r) => r,
             Err(e) => {
                 self.set_notice(Tone::Fault, "Setup check failed:", e.to_string());
-                self.refresh_hardware();
+                self.refresh_hardware_async(ctx);
                 self.view = View::Problems;
                 return;
             }
@@ -519,7 +680,7 @@ impl BoxonApp {
                             .link(RichText::new("Check again").size(12.0).color(p.signal_text))
                             .clicked()
                         {
-                            self.refresh_hardware();
+                            self.refresh_hardware_async(ui.ctx());
                         }
                     });
                     ui.add_space(6.0);
@@ -686,16 +847,22 @@ impl BoxonApp {
             }
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if secondary_button(ui, p, "Detect graphics again").clicked() {
-                    self.refresh_hardware();
+                ui.add_enabled_ui(!self.hardware_busy, |ui| {
+                    if secondary_button(ui, p, "Detect graphics again").clicked() {
+                        self.refresh_hardware_async(ui.ctx());
+                    }
+                });
+                if self.hardware_busy {
+                    ui.spinner();
+                    ui.label(RichText::new("Checking hardware...").size(12.0).color(p.ink_muted));
                 }
                 if primary_button(ui, p, "Continue").clicked() {
-                    self.save_global();
+                    let _ = self.save_global();
                     self.view = View::SetupFolder;
                 }
                 if secondary_button(ui, p, "Skip setup").clicked() {
                     self.global_cfg.setup_completed = true;
-                    self.save_global();
+                    let _ = self.save_global();
                     self.view = View::Library;
                 }
             });
@@ -707,20 +874,20 @@ impl BoxonApp {
         ui.heading(RichText::new("CHOOSE LIBRARY FOLDER").size(24.0).strong());
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new("Point Boxon to the directory containing unpacked D3D12.X packages.")
+                RichText::new("Choose the main folder where your games are stored.")
                     .color(p.ink_muted),
             );
             info_tip(
                 ui,
                 p,
-                "Each folder should contain a MicrosoftGame.config manifest and its Windows PE64 binary.",
+                "Each game subfolder needs a MicrosoftGame.config manifest and its Windows game executable.",
             );
         });
         ui.add_space(8.0);
 
         panel_frame(p).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label("Library folder:");
+                ui.label("Games folder:");
                 ui.text_edit_singleline(&mut self.global_cfg.library_root);
                 let lib_dir = self.global_cfg.library_root.clone();
                 self.browse_button(
@@ -731,8 +898,14 @@ impl BoxonApp {
                     "Choose Library Folder",
                     &lib_dir,
                 );
-                if secondary_button(ui, p, "Scan folder").clicked() {
-                    self.rescan_library();
+                ui.add_enabled_ui(!self.library_busy, |ui| {
+                    if secondary_button(ui, p, "Scan folder").clicked() {
+                        self.rescan_library_async(ui.ctx());
+                    }
+                });
+                if self.library_busy {
+                    ui.spinner();
+                    ui.label(RichText::new("Scanning folder...").size(12.0).color(p.ink_muted));
                 }
             });
             ui.add_space(6.0);
@@ -742,15 +915,15 @@ impl BoxonApp {
                     p,
                     Tone::Ok,
                     "Found:",
-                    &format!("{} playable package(s) ready.", self.report.entries.len()),
+                    &format!("{} playable game(s) ready.", self.report.entries.len()),
                 );
-            } else if !self.global_cfg.library_root.is_empty() {
+            } else if !self.global_cfg.library_root.is_empty() && !self.library_busy {
                 notice_banner(
                     ui,
                     p,
                     Tone::Warn,
-                    "No packages found yet:",
-                    "Check that subfolders include MicrosoftGame.config.",
+                    "No games found yet:",
+                    "Make sure each game subfolder contains MicrosoftGame.config.",
                 );
             }
             ui.add_space(10.0);
@@ -759,8 +932,8 @@ impl BoxonApp {
                     self.view = View::SetupGraphics;
                 }
                 if primary_button(ui, p, "Continue").clicked() {
-                    self.save_global();
-                    self.refresh_hardware();
+                    let _ = self.save_global();
+                    self.refresh_hardware_async(ui.ctx());
                     self.view = View::SetupReady;
                 }
             });
@@ -787,7 +960,7 @@ impl BoxonApp {
             ui.add_space(12.0);
             if primary_button(ui, p, "Open Library").clicked() {
                 self.global_cfg.setup_completed = true;
-                self.save_global();
+                let _ = self.save_global();
                 self.view = View::Library;
             }
         });
@@ -799,13 +972,18 @@ impl BoxonApp {
             info_tip(
                 ui,
                 p,
-                "Press PLAY on any discovered title. Boxon automatically prepares shader caches before launch.",
+                "Press PLAY on any discovered game. Boxon automatically prepares graphics shaders before launch.",
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if secondary_button(ui, p, "Scan").clicked() {
-                    self.save_global();
-                    self.rescan_library();
+                if self.library_busy {
+                    ui.spinner();
                 }
+                ui.add_enabled_ui(!self.library_busy, |ui| {
+                    if secondary_button(ui, p, "Scan").clicked() {
+                        let _ = self.save_global();
+                        self.rescan_library_async(ui.ctx());
+                    }
+                });
                 let lib_dir = self.global_cfg.library_root.clone();
                 self.browse_button(
                     ui,
@@ -831,9 +1009,9 @@ impl BoxonApp {
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.vertical_centered(|ui| {
-                        ui.label(RichText::new("NO TITLES YET").size(20.0).strong());
+                        ui.label(RichText::new("NO GAMES YET").size(20.0).strong());
                         ui.label(
-                            RichText::new("Choose the folder where your unpacked MicrosoftGame.config packages live.")
+                            RichText::new("Choose the folder where your game folders are stored.")
                                 .color(p.ink_muted),
                         );
                         ui.add_space(8.0);
@@ -869,7 +1047,12 @@ impl BoxonApp {
                             );
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            status_pill(ui, p, Tone::Ok, if e.executable.is_some() { "Ready" } else { "No EXE" });
+                            status_pill(
+                                ui,
+                                p,
+                                if e.executable.is_some() { Tone::Ok } else { Tone::Warn },
+                                if e.executable.is_some() { "Ready" } else { "Missing executable" },
+                            );
                         });
                     });
                 })
@@ -927,26 +1110,23 @@ impl BoxonApp {
         ui.heading(RichText::new("GAME PREPARATION").size(24.0).strong());
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new("Pre-translate RDNA2 / DXIL shaders to SPIR-V once so runs avoid compile hitches.")
+                RichText::new("Pre-build graphics shaders once so games start faster and run smoothly.")
                     .color(p.ink_muted),
             );
             info_tip(
                 ui,
                 p,
-                "Runs shader cache preparation into your configured cache directory without starting the game.",
+                "Runs offline shader pre-translation into your shader cache folder without starting the game.",
             );
         });
         ui.add_space(8.0);
         panel_frame(p).show(ui, |ui| {
             let eff = EffectiveConfig::resolve(&self.global_cfg, Some(&self.title_override));
+            let resolved_cache = resolve_cache_dir(&eff.cache_dir);
             ui.label(
                 RichText::new(format!(
-                    "Shader cache directory: {}",
-                    if eff.cache_dir.is_empty() {
-                        "(default system cache)"
-                    } else {
-                        eff.cache_dir.as_str()
-                    }
+                    "Shader cache folder: {}",
+                    resolved_cache.display()
                 ))
                 .monospace()
                 .size(12.0),
@@ -954,7 +1134,7 @@ impl BoxonApp {
             ui.add_space(8.0);
             let is_active = launch_snapshot.is_active();
             if let Some(entry) = self.selected_entry().cloned() {
-                ui.label(format!("Selected title: {} ({})", entry.display_name, entry.title_id));
+                ui.label(format!("Selected game: {} ({})", entry.display_name, entry.title_id));
                 let has_shaders = entry.root_dir.join("shaders").is_dir();
                 ui.horizontal(|ui| {
                     ui.add_enabled_ui(!is_active, |ui| {
@@ -970,28 +1150,50 @@ impl BoxonApp {
                     }
                     if !has_shaders {
                         ui.label(
-                            RichText::new("No `shaders/` folder found; shaders translate on first run.")
+                            RichText::new("No offline shader pack needed; shaders build automatically on launch.")
                                 .size(12.0)
                                 .color(p.ink_muted),
                         );
                     }
                 });
             } else {
-                ui.label(RichText::new("Select a title in Library first.").color(p.ink_muted));
+                ui.label(RichText::new("Select a game in Library first.").color(p.ink_muted));
             }
             ui.separator();
             if !self.confirm_clear_cache {
-                if secondary_button(ui, p, "Reset local cache state").clicked() {
+                if secondary_button(ui, p, "Clear cached shaders").clicked() {
                     self.confirm_clear_cache = true;
                 }
             } else {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Confirm resetting cache setting?").strong());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Remove cached shader files inside {}?",
+                            resolved_cache.display()
+                        ))
+                        .strong(),
+                    );
                     if secondary_button(ui, p, "Confirm").clicked() {
-                        self.global_cfg.cache_dir.clear();
-                        self.save_global();
+                        match clear_shader_cache_dir(&resolved_cache) {
+                            Ok((0, _)) => self.set_notice(
+                                Tone::Info,
+                                "Already clear:",
+                                format!("No cached shader files found in {}.", resolved_cache.display()),
+                            ),
+                            Ok((count, bytes)) => {
+                                let mb = bytes as f64 / (1024.0 * 1024.0);
+                                self.set_notice(
+                                    Tone::Ok,
+                                    "Cache cleared:",
+                                    format!(
+                                        "Removed {count} file(s) ({mb:.2} MB) from {}.",
+                                        resolved_cache.display()
+                                    ),
+                                );
+                            }
+                            Err(e) => self.set_notice(Tone::Fault, "Clear failed:", e),
+                        }
                         self.confirm_clear_cache = false;
-                        self.set_notice(Tone::Ok, "Cleared:", "Reset custom shader cache directory setting.");
                     }
                     if secondary_button(ui, p, "Cancel").clicked() {
                         self.confirm_clear_cache = false;
@@ -1003,10 +1205,14 @@ impl BoxonApp {
 
     fn show_overlay_profiles(&mut self, ui: &mut egui::Ui, p: &Palette) {
         ui.heading(RichText::new("OVERLAY & PROFILES").size(24.0).strong());
+        ui.label(
+            RichText::new("Fine-tune per-game settings and save them to a profile file.")
+                .color(p.ink_muted),
+        );
         ui.add_space(6.0);
         panel_frame(p).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label("Profile TOML:");
+                ui.label("Game profile file:");
                 ui.text_edit_singleline(&mut self.profile_path_buf);
                 let prof = self.profile_path_buf.clone();
                 self.browse_button(
@@ -1021,7 +1227,7 @@ impl BoxonApp {
                     match load_profile_doc(Path::new(&self.profile_path_buf)) {
                         Ok(doc) => {
                             self.profile_doc = Some(doc);
-                            self.schema_feedback = "Loaded profile TOML.".to_owned();
+                            self.schema_feedback = "Loaded profile file.".to_owned();
                         }
                         Err(e) => self.schema_feedback = format!("Load error: {e}"),
                     }
@@ -1030,7 +1236,7 @@ impl BoxonApp {
                     && let Some(ref doc) = self.profile_doc
                 {
                     match save_profile_doc(Path::new(&self.profile_path_buf), doc) {
-                        Ok(()) => self.schema_feedback = "Saved profile TOML.".to_owned(),
+                        Ok(()) => self.schema_feedback = "Saved profile file.".to_owned(),
                         Err(e) => self.schema_feedback = format!("Save error: {e}"),
                     }
                 }
@@ -1056,11 +1262,15 @@ impl BoxonApp {
     }
 
     fn show_saves(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        ui.heading(RichText::new("SAVES & CONTAINERS").size(24.0).strong());
+        ui.heading(RichText::new("SAVES & BACKUPS").size(24.0).strong());
+        ui.label(
+            RichText::new("Back up, inspect, or import save slots stored by Boxon.")
+                .color(p.ink_muted),
+        );
         ui.add_space(6.0);
         panel_frame(p).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label("XGameSave Root:");
+                ui.label("Saves folder:");
                 ui.text_edit_singleline(&mut self.save_root_buf);
                 let save_root = self.save_root_buf.clone();
                 self.browse_button(
@@ -1075,14 +1285,14 @@ impl BoxonApp {
                     match list_containers(Path::new(&self.save_root_buf)) {
                         Ok(list) => {
                             self.containers = list;
-                            self.set_notice(Tone::Ok, "Saves:", format!("Found {} container(s).", self.containers.len()));
+                            self.set_notice(Tone::Ok, "Saves:", format!("Found {} save slot(s).", self.containers.len()));
                         }
                         Err(e) => self.set_notice(Tone::Fault, "Save scan error:", e.to_string()),
                     }
                 }
             });
             ui.horizontal(|ui| {
-                ui.label("Backup / Export Dir:");
+                ui.label("Backup / Export folder:");
                 ui.text_edit_singleline(&mut self.backup_dir_buf);
                 let backup_dir = self.backup_dir_buf.clone();
                 self.browse_button(
@@ -1095,13 +1305,13 @@ impl BoxonApp {
                 );
                 if secondary_button(ui, p, "Backup All").clicked() {
                     match backup_save_root(Path::new(&self.save_root_buf), Path::new(&self.backup_dir_buf)) {
-                        Ok(n) => self.set_notice(Tone::Ok, "Backup:", format!("Backed up {n} blob(s).")),
+                        Ok(n) => self.set_notice(Tone::Ok, "Backup:", format!("Backed up {n} file(s).")),
                         Err(e) => self.set_notice(Tone::Fault, "Backup failed:", e.to_string()),
                     }
                 }
             });
             ui.horizontal(|ui| {
-                ui.label("Import File:");
+                ui.label("Import file:");
                 ui.text_edit_singleline(&mut self.import_src_buf);
                 let import_src = self.import_src_buf.clone();
                 self.browse_button(
@@ -1112,7 +1322,7 @@ impl BoxonApp {
                     "Choose Save File to Import",
                     &import_src,
                 );
-                ui.label("Container:");
+                ui.label("Slot name:");
                 ui.text_edit_singleline(&mut self.import_container_buf);
                 if primary_button(ui, p, "Import").clicked() {
                     match import_container(
@@ -1128,7 +1338,7 @@ impl BoxonApp {
                             {
                                 self.set_notice(Tone::Ok, "Imported:", format!("v{v} (format {}, {} bytes).", meta.format, meta.payload_len));
                             } else {
-                                self.set_notice(Tone::Ok, "Imported:", format!("Container committed at v{v}."));
+                                self.set_notice(Tone::Ok, "Imported:", format!("Saved slot updated to v{v}."));
                             }
                         }
                         Err(e) => self.set_notice(Tone::Fault, "Import failed:", e.to_string()),
@@ -1136,15 +1346,32 @@ impl BoxonApp {
                 }
             });
             ui.separator();
-            for c in &self.containers {
+            for c in self.containers.clone() {
                 ui.horizontal(|ui| {
-                    ui.label(format!("{} (v{}, {} blob(s))", c.name, c.version, c.blobs.len()));
-                    if secondary_button(ui, p, "Export").clicked() && !self.backup_dir_buf.is_empty() {
-                        let _ = export_container(
-                            Path::new(&self.save_root_buf),
-                            &c.name,
-                            &PathBuf::from(&self.backup_dir_buf).join(&c.name),
-                        );
+                    ui.label(format!("{} (v{}, {} file(s))", c.name, c.version, c.blobs.len()));
+                    if secondary_button(ui, p, "Export").clicked() {
+                        if self.backup_dir_buf.trim().is_empty() {
+                            self.set_notice(
+                                Tone::Warn,
+                                "Export folder needed:",
+                                "Choose a Backup / Export folder above before exporting a save slot.",
+                            );
+                        } else {
+                            let dest = PathBuf::from(self.backup_dir_buf.trim()).join(&c.name);
+                            match export_container(Path::new(&self.save_root_buf), &c.name, &dest) {
+                                Ok(files) => self.set_notice(
+                                    Tone::Ok,
+                                    "Exported:",
+                                    format!(
+                                        "Exported {} ({} file(s)) to {}.",
+                                        c.name,
+                                        files.len(),
+                                        dest.display()
+                                    ),
+                                ),
+                                Err(e) => self.set_notice(Tone::Fault, "Export failed:", e.to_string()),
+                            }
+                        }
                     }
                 });
             }
@@ -1155,32 +1382,61 @@ impl BoxonApp {
         ui.heading(RichText::new("SETTINGS").size(24.0).strong());
         ui.add_space(6.0);
         panel_frame(p).show(ui, |ui| {
+            let prev_dark = self.global_cfg.dark_theme;
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Appearance:").strong());
                 ui.selectable_value(&mut self.global_cfg.dark_theme, true, "Pit wall (dark)");
                 ui.selectable_value(&mut self.global_cfg.dark_theme, false, "Daylight (light)");
             });
+            if self.global_cfg.dark_theme != prev_dark {
+                let _ = self.save_global();
+            }
             ui.separator();
 
             egui::Grid::new("rev3_settings_grid").num_columns(2).show(ui, |ui| {
-                ui.label("Backend:");
+                ui.label("Graphics mode:");
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.global_cfg.backend, "vulkan".to_owned(), "Boxon (Vulkan)");
                     ui.selectable_value(&mut self.global_cfg.backend, "d3d12".to_owned(), "Compatibility (D3D12)");
                 });
                 ui.end_row();
-                ui.label("Render Scale:");
+                ui.label("Resolution scale:");
                 ui.add(egui::Slider::new(&mut self.global_cfg.render_scale, 0.5..=1.0));
                 ui.end_row();
-                ui.label("FPS Limit (0 = uncapped):");
+                ui.label("FPS limit (0 = unlimited):");
                 ui.add(egui::DragValue::new(&mut self.global_cfg.fps_limit).range(0..=240));
                 ui.end_row();
-                if self.hardware.gpus.len() > 1 || self.global_cfg.developer_mode {
-                    ui.label("GPU Selector (`BOXON_GPU`):");
-                    ui.text_edit_singleline(&mut self.global_cfg.gpu_selector);
+                if self.hardware.gpus.len() > 1 || !self.global_cfg.gpu_selector.is_empty() {
+                    ui.label("Graphics card:");
+                    let selected_gpu_label = if self.global_cfg.gpu_selector.is_empty() {
+                        "Automatic (Recommended)".to_owned()
+                    } else {
+                        self.hardware
+                            .gpus
+                            .iter()
+                            .find(|g| g.selector == self.global_cfg.gpu_selector)
+                            .map(|g| format!("{} ({})", g.name, g.kind))
+                            .unwrap_or_else(|| self.global_cfg.gpu_selector.clone())
+                    };
+                    egui::ComboBox::from_id_salt("settings_gpu_combo")
+                        .selected_text(selected_gpu_label)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.global_cfg.gpu_selector,
+                                String::new(),
+                                "Automatic (Recommended)",
+                            );
+                            for g in &self.hardware.gpus {
+                                ui.selectable_value(
+                                    &mut self.global_cfg.gpu_selector,
+                                    g.selector.clone(),
+                                    format!("{} ({})", g.name, g.kind),
+                                );
+                            }
+                        });
                     ui.end_row();
                 }
-                ui.label("Saves Dir:");
+                ui.label("Saves folder:");
                 ui.horizontal(|ui| {
                     ui.text_edit_singleline(&mut self.global_cfg.data_dir);
                     let dd = self.global_cfg.data_dir.clone();
@@ -1194,7 +1450,7 @@ impl BoxonApp {
                     );
                 });
                 ui.end_row();
-                ui.label("Cache Dir:");
+                ui.label("Shader cache folder:");
                 ui.horizontal(|ui| {
                     ui.text_edit_singleline(&mut self.global_cfg.cache_dir);
                     let cd = self.global_cfg.cache_dir.clone();
@@ -1213,7 +1469,11 @@ impl BoxonApp {
             ui.checkbox(&mut self.global_cfg.developer_mode, "Developer options");
             if self.global_cfg.developer_mode {
                 ui.horizontal(|ui| {
-                    ui.label("Boxon Binary Path:");
+                    ui.label("Raw GPU Selector (`BOXON_GPU`):");
+                    ui.text_edit_singleline(&mut self.global_cfg.gpu_selector);
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Boxon Executable:");
                     ui.text_edit_singleline(&mut self.global_cfg.runtime_path);
                     let rp = self.global_cfg.runtime_path.clone();
                     self.browse_button(
@@ -1226,7 +1486,7 @@ impl BoxonApp {
                     );
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Wine/Proton Runner:");
+                    ui.label("Wine / Proton Runner:");
                     ui.text_edit_singleline(&mut self.global_cfg.wine_path);
                     let wp = self.global_cfg.wine_path.clone();
                     self.browse_button(
@@ -1241,48 +1501,71 @@ impl BoxonApp {
             }
 
             if primary_button(ui, p, "Save Settings").clicked() {
-                self.save_global();
-                self.refresh_hardware();
-                self.set_notice(Tone::Ok, "Saved:", "Global launcher configuration updated.");
+                if self.save_global() {
+                    self.refresh_hardware_async(ui.ctx());
+                    self.set_notice(Tone::Ok, "Saved:", "Global settings updated.");
+                }
             }
         });
 
         ui.add_space(8.0);
         panel_frame(p).show(ui, |ui| {
-            ui.label(RichText::new("PER-TITLE OVERRIDE").strong());
+            ui.label(RichText::new("PER-GAME OVERRIDES").strong());
             if let Some(entry) = self.selected_entry().cloned() {
-                ui.label(format!("Active Title: {} ({})", entry.display_name, entry.title_id));
+                ui.label(format!("Selected game: {} ({})", entry.display_name, entry.title_id));
                 ui.horizontal(|ui| {
-                    ui.label("FPS Override (blank = inherit):");
+                    ui.label("FPS limit override (blank = use default):");
                     ui.text_edit_singleline(&mut self.override_fps_buf);
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Scale Override (blank = inherit):");
+                    ui.label("Resolution scale override (blank = use default):");
                     ui.text_edit_singleline(&mut self.override_scale_buf);
                 });
                 ui.horizontal(|ui| {
                     if primary_button(ui, p, "Save Override").clicked() {
-                        self.title_override.fps_limit = self.override_fps_buf.trim().parse().ok();
-                        self.title_override.render_scale = self.override_scale_buf.trim().parse().ok();
-                        match save_title_override(
-                            &self.config_dir.join("titles"),
-                            &entry.title_id,
-                            &self.title_override,
+                        match (
+                            parse_optional_u32_range(&self.override_fps_buf, 0, 240, "FPS limit"),
+                            parse_optional_f32_range(
+                                &self.override_scale_buf,
+                                0.5,
+                                1.0,
+                                "Resolution scale",
+                            ),
                         ) {
-                            Ok(()) => self.set_notice(Tone::Ok, "Saved:", format!("Updated overrides for {}.", entry.title_id)),
-                            Err(e) => self.set_notice(Tone::Fault, "Error:", e.to_string()),
+                            (Ok(fps), Ok(scale)) => {
+                                self.title_override.fps_limit = fps;
+                                self.title_override.render_scale = scale;
+                                match save_title_override(
+                                    &self.config_dir.join("titles"),
+                                    &entry.title_id,
+                                    &self.title_override,
+                                ) {
+                                    Ok(()) => self.set_notice(
+                                        Tone::Ok,
+                                        "Saved:",
+                                        format!("Updated overrides for {}.", entry.display_name),
+                                    ),
+                                    Err(e) => self.set_notice(Tone::Fault, "Could not save override:", e.to_string()),
+                                }
+                            }
+                            (Err(e), _) | (_, Err(e)) => {
+                                self.set_notice(Tone::Fault, "Invalid override:", e);
+                            }
                         }
                     }
-                    if secondary_button(ui, p, "Reset to Global").clicked() {
+                    if secondary_button(ui, p, "Reset to Default").clicked() {
                         self.title_override = TitleOverrideConfig::default();
                         self.override_fps_buf.clear();
                         self.override_scale_buf.clear();
-                        let _ = reset_title_override(&self.config_dir.join("titles"), &entry.title_id);
-                        self.set_notice(Tone::Info, "Reset:", format!("{} now inherits global defaults.", entry.title_id));
+                        if let Err(e) = reset_title_override(&self.config_dir.join("titles"), &entry.title_id) {
+                            self.set_notice(Tone::Fault, "Reset failed:", e.to_string());
+                        } else {
+                            self.set_notice(Tone::Info, "Reset:", format!("{} now uses default settings.", entry.display_name));
+                        }
                     }
                 });
             } else {
-                ui.label(RichText::new("Select a title in Library to edit per-title overrides.").color(p.ink_muted));
+                ui.label(RichText::new("Select a game in Library to edit per-game overrides.").color(p.ink_muted));
             }
         });
     }
@@ -1311,8 +1594,14 @@ impl BoxonApp {
             }
         }
         ui.horizontal(|ui| {
-            if primary_button(ui, p, "Check again").clicked() {
-                self.refresh_hardware();
+            ui.add_enabled_ui(!self.hardware_busy, |ui| {
+                if primary_button(ui, p, "Check again").clicked() {
+                    self.refresh_hardware_async(ui.ctx());
+                }
+            });
+            if self.hardware_busy {
+                ui.spinner();
+                ui.label(RichText::new("Checking hardware...").size(12.0).color(p.ink_muted));
             }
             if secondary_button(ui, p, "Open Settings").clicked() {
                 self.view = View::Settings;
@@ -1323,7 +1612,7 @@ impl BoxonApp {
 
 impl eframe::App for BoxonApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.poll_pending_picker();
+        self.poll_background_tasks(ui.ctx());
         let p = Palette::from_dark(self.global_cfg.dark_theme);
         if self.theme_applied_dark != Some(p.dark) {
             apply_theme(ui.ctx(), &p);
@@ -1334,8 +1623,8 @@ impl eframe::App for BoxonApp {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        if launch_snapshot.is_active() {
-            ui.ctx().request_repaint_after(Duration::from_millis(200));
+        if launch_snapshot.is_active() || self.hardware_busy || self.library_busy {
+            ui.ctx().request_repaint_after(Duration::from_millis(120));
         }
 
         let in_setup = matches!(
@@ -1365,5 +1654,38 @@ impl eframe::App for BoxonApp {
                     View::Problems => self.show_problems(ui, &p),
                 });
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_shader_cache_deletes_nested_files_and_counts_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let nested = tmp.path().join("pipelines");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(tmp.path().join("a.bin"), vec![1u8; 64]).unwrap();
+        std::fs::write(nested.join("b.spv"), vec![2u8; 128]).unwrap();
+
+        let (count, bytes) = clear_shader_cache_dir(tmp.path()).expect("cache clear should succeed");
+        assert_eq!(count, 2);
+        assert_eq!(bytes, 192);
+        assert!(tmp.path().is_dir());
+        assert!(!tmp.path().join("a.bin").exists());
+        assert!(!nested.exists());
+    }
+
+    #[test]
+    fn override_input_validation_rejects_bad_values() {
+        assert_eq!(parse_optional_u32_range("", 0, 240, "FPS").unwrap(), None);
+        assert_eq!(parse_optional_u32_range("60", 0, 240, "FPS").unwrap(), Some(60));
+        assert!(parse_optional_u32_range("999", 0, 240, "FPS").is_err());
+        assert!(parse_optional_u32_range("abc", 0, 240, "FPS").is_err());
+
+        assert_eq!(parse_optional_f32_range("", 0.5, 1.0, "Scale").unwrap(), None);
+        assert!(parse_optional_f32_range("1.25", 0.5, 1.0, "Scale").is_err());
+        assert!(parse_optional_f32_range("0.75", 0.5, 1.0, "Scale").unwrap().is_some());
     }
 }
