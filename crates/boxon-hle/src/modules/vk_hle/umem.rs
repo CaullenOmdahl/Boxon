@@ -155,7 +155,7 @@ fn load() -> Option<Client> {
         init.a[5] = g.len() as u64;
         // Libraries from before GPU selection report no table size and ignore a4/a5.
         if call(&c, OP_HELLO, &[]).o[2] == 0 {
-            tracing::warn!(%so, selector = %g, "umem: this unix library predates GPU selection and ignores the GPU setting (rebuild and reinstall it)");
+            tracing::warn!(in_process = boxon_gpu_vk::unixgate::use_in_process(), selector = %g, "umem: this unix library predates GPU selection and ignores the GPU setting (rebuild and reinstall it)");
         }
     }
     // SAFETY: `init` and `gpu` outlive the synchronous call through `unixgate`.

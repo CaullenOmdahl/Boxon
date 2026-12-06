@@ -23,6 +23,7 @@
 #   option    a kept user option (not removed when an A/B ends): a setting the user chooses, off by default
 
 # --- greenfield: vkback, vkback-unix, umem
+BOXON_GPU              option Vulkan device selector (PCI address, UUID, or substring) over [gpu] device in boxon.toml (gpusel.rs)
 VKB_STRICT             option 1 = every rule-32 error (umem loud.rs, boxon-hle loud.rs) aborts with its line and a stack; gates run once per branch with it (AGENTS.md rule 32d)
 VKB_FILL_PARTIAL       ab     0 = a texture fill is refused whole while any page of its memory is not mapped, instead of zeros there (fill.rs, vram-3)
 VKB_COVER              debug  coverage dump of one pipeline
