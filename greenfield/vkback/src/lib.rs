@@ -2000,21 +2000,19 @@ impl VulkanBackend {
             self.warm_used(k);
         }
         self.store_used(id);
-        self.hold_want(id);
+        let wait = !(self.live && self.pipelines.get(&id).is_some_and(pipewait::allow_async_pso));
+        if wait { self.hold_want(id); } else {
+            self.collect_made(std::time::Duration::ZERO);
+            if self.built.contains_key(&id) { return Ok(()); }
+        }
         let t0 = crate::tick::Tick::now();
-        let mut r = self.build_pipeline_inner(id, true);
-        if r == Err(NotMade::Being(Being::AgainWithoutRect)) {
-            // Refused with the rectangle geometry stage: made again without it, waited for too.
+        let mut r = self.build_pipeline_inner(id, wait);
+        if wait && r == Err(NotMade::Being(Being::AgainWithoutRect)) {
             r = self.build_pipeline_inner(id, true);
         }
         self.wait_over();
         self.pf("build: pipeline (translate lookup + vkCreate)", t0);
-        // Only a wait given up (pipewait `STUCK`), or a job past it, leaves a pipeline being made
-        // here: the draw is dropped and the pipeline is stuck from now on (`stuck_draw`).
-        if let Err(NotMade::Being(_)) = r {
-            self.gave_up(id);
-        }
-        r
+        self.finish_build_pipeline(id, wait, r)
     }
 
     /// Wait once a draw asks for it.

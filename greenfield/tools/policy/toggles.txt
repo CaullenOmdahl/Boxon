@@ -27,6 +27,7 @@ BOXON_GPU              option Vulkan device selector (PCI address, UUID, or subs
 VKB_STRICT             option 1 = every rule-32 error (umem loud.rs, boxon-hle loud.rs) aborts with its line and a stack; gates run once per branch with it (AGENTS.md rule 32d)
 VKB_FILL_PARTIAL       ab     0 = a texture fill is refused whole while any page of its memory is not mapped, instead of zeros there (fill.rs, vram-3)
 VKB_GPL                ab     0 = disable VK_EXT_graphics_pipeline_library fast-linking (use monolithic graphics pipelines, gpl.rs)
+VKB_ASYNC_GFX_PSO      ab     1 = non-blocking async compilation for non-screen graphics PSOs (keeps screen_pass and compute synchronous; pipewait.rs)
 VKB_COVER              debug  coverage dump of one pipeline
 VKB_CLAMP_VERIFY       debug  1 = check indirect dispatches at risk of args read early by the epoch prologue clamp (sync.rs verify_clamp, gpu-hints #5)
 VKB_DIFFBUF            debug  buffer diff

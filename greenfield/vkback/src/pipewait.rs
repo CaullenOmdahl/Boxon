@@ -72,6 +72,8 @@ pub(crate) enum Being {
     OnWorker,
     /// Not waited for: given up before, or its translation job runs past [`STUCK`] (`stuck_draw`).
     Stuck,
+    /// Compiling asynchronously in the background under `VKB_ASYNC_GFX_PSO=1`.
+    AsyncCompiling,
 }
 
 impl std::fmt::Display for NotMade {
@@ -83,6 +85,7 @@ impl std::fmt::Display for NotMade {
             NotMade::Being(Being::AgainWithoutRect) => "being made (again without the rectangle geometry stage)",
             NotMade::Being(Being::OnWorker) => "being made (pipeline on a worker, given up after 12 s)",
             NotMade::Being(Being::Stuck) => "given up as stuck (not waited for; drawn again once it is made)",
+            NotMade::Being(Being::AsyncCompiling) => "compiling asynchronously in the background",
         })
     }
 }
@@ -105,6 +108,37 @@ impl From<&str> for NotMade {
 /// Reason: the user asked for the line to be switchable. Removal: once the user settles on it.
 pub fn hold_on() -> bool {
     crate::envc!("VKB_SHADER_OVERLAY").map_or(true, |v| v != "0")
+}
+
+/// `VKB_ASYNC_GFX_PSO=1`: allow unrecorded non-screen graphics PSOs to compile
+/// asynchronously in the background without stalling the render thread, while
+/// keeping `screen_pass` graphics PSOs and all compute / cull-first shaders
+/// synchronous (Issue #68).
+pub(crate) fn async_gfx_pso_on() -> bool {
+    crate::envc!("VKB_ASYNC_GFX_PSO").is_ok_and(|v| v == "1")
+}
+
+/// Returns true if a compute shader name is a visibility/culling pass that must
+/// execute synchronously before downstream draws.
+pub(crate) fn is_cull_first_compute(name: &str) -> bool {
+    const PREFIXES: &[&str] = &["depthpyramid", "batchcull", "cs_visibility", "cullmaskpass"];
+    let lower = name.to_ascii_lowercase();
+    PREFIXES.iter().any(|p| lower.contains(p))
+}
+
+/// Returns true if a pipeline is a screen/composite/post-process graphics pass
+/// (or non-graphics / unparsed) that must stay synchronous to avoid black frames.
+pub(crate) fn is_screen_pass_gfx(info: &frame::objects::PipelineInfo) -> bool {
+    let Some(g) = info.graphics.as_deref() else {
+        return true;
+    };
+    g.inputs.is_empty() || (!g.depth_enable && g.depth_write_mask == 0 && g.rt_count == 1)
+}
+
+/// Whether `build_pipeline` may dispatch `info` asynchronously without waiting
+/// when `VKB_ASYNC_GFX_PSO=1` (excludes compute, unparsed, and `screen_pass` PSOs).
+pub(crate) fn allow_async_pso(info: &frame::objects::PipelineInfo) -> bool {
+    async_gfx_pso_on() && info.graphics.is_some() && !is_screen_pass_gfx(info)
 }
 
 /// How long the renderer waits for pipelines before the on-screen line is shown.
@@ -430,11 +464,130 @@ impl VulkanBackend {
             }
         }
     }
+
+    /// Finalizes a `build_pipeline` attempt: skips `gave_up` when an async
+    /// non-screen graphics PSO (`!wait`) is still compiling in the background.
+    pub(crate) fn finish_build_pipeline(
+        &mut self,
+        id: u64,
+        wait: bool,
+        r: Result<(), NotMade>,
+    ) -> Result<(), NotMade> {
+        if !wait {
+            if r.is_ok() && self.built.contains_key(&id) {
+                return Ok(());
+            }
+            if r.is_ok() || matches!(r, Err(NotMade::Being(_))) {
+                return Err(NotMade::Being(Being::AsyncCompiling));
+            }
+            return r;
+        }
+        if let Err(NotMade::Being(_)) = r {
+            self.gave_up(id);
+        }
+        r
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use frame::gfx::{GraphicsState, InputElement, RtBlend};
+    use frame::objects::PipelineInfo;
+
+    fn sample_gfx_state(inputs: usize, depth_enable: bool, depth_write_mask: u32, rt_count: u32) -> GraphicsState {
+        let zero_blend = RtBlend {
+            blend_enable: false,
+            logic_enable: false,
+            src: 0,
+            dst: 0,
+            op: 0,
+            src_alpha: 0,
+            dst_alpha: 0,
+            op_alpha: 0,
+            logic_op: 0,
+            write_mask: 0xf,
+        };
+        GraphicsState {
+            alpha_to_coverage: false,
+            independent_blend: false,
+            blend: [zero_blend; 8],
+            sample_mask: u32::MAX,
+            fill_mode: 3,
+            cull_mode: 1,
+            front_ccw: false,
+            depth_bias: 0,
+            depth_bias_clamp: 0.0,
+            slope_scaled_bias: 0.0,
+            depth_clip: true,
+            multisample: false,
+            aa_lines: false,
+            forced_samples: 0,
+            conservative: 0,
+            depth_enable,
+            depth_write_mask,
+            depth_func: 4,
+            depth_bounds: false,
+            stencil_enable: false,
+            stencil_read_mask: 0,
+            stencil_write_mask: 0,
+            stencil_faces: [[0; 4]; 2],
+            inputs: (0..inputs)
+                .map(|idx| InputElement {
+                    name: format!("ATTR{idx}"),
+                    semantic_index: idx as u32,
+                    format: 6,
+                    slot: 0,
+                    offset: (idx as u32) * 12,
+                    class: 0,
+                    step_rate: 0,
+                })
+                .collect(),
+            strip_cut: 0,
+            topology: 3,
+            rt_formats: [28; 8],
+            rt_count,
+            depth_format: if depth_enable { 45 } else { 0 },
+            host_rt_formats: [28; 8],
+            host_depth_format: if depth_enable { 45 } else { 0 },
+            samples: 1,
+            sample_quality: 0,
+        }
+    }
+
+    #[test]
+    fn cull_first_compute_and_screen_pass_classification() {
+        assert!(is_cull_first_compute("CS_Visibility_Main"));
+        assert!(is_cull_first_compute("DepthPyramidBuild"));
+        assert!(is_cull_first_compute("BatchCullCS"));
+        assert!(is_cull_first_compute("CullMaskPass"));
+        assert!(!is_cull_first_compute("ShadowCompositeCS"));
+
+        let compute_pipe = PipelineInfo { shaders: vec![], graphics: None, graphics_bad: false };
+        assert!(is_screen_pass_gfx(&compute_pipe));
+
+        let fullscreen_pipe = PipelineInfo {
+            shaders: vec![],
+            graphics: Some(Box::new(sample_gfx_state(0, false, 0, 1))),
+            graphics_bad: false,
+        };
+        assert!(is_screen_pass_gfx(&fullscreen_pipe));
+
+        let composite_no_depth = PipelineInfo {
+            shaders: vec![],
+            graphics: Some(Box::new(sample_gfx_state(2, false, 0, 1))),
+            graphics_bad: false,
+        };
+        assert!(is_screen_pass_gfx(&composite_no_depth));
+
+        let world_mesh_pipe = PipelineInfo {
+            shaders: vec![],
+            graphics: Some(Box::new(sample_gfx_state(3, true, 1, 4))),
+            graphics_bad: false,
+        };
+        assert!(!is_screen_pass_gfx(&world_mesh_pipe));
+        assert_eq!(NotMade::Being(Being::AsyncCompiling).to_string(), "compiling asynchronously in the background");
+    }
 
     /// Audit A26 (rule 3): what the renderer does with a pipeline that is not made hangs on
     /// [`NotMade`], not on the wording of a message.
