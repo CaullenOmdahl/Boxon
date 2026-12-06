@@ -1141,8 +1141,14 @@ pub(crate) fn with_ahead_pages<R>(f: impl FnOnce(&mut dyn FnMut(usize) -> bool) 
     let ranges = ahead.ranges.as_slice();
     let mut cur = 0usize;
     f(&mut |p| {
-        while cur < ranges.len() && ranges[cur].1 <= p {
-            cur += 1;
+        if cur < ranges.len() && ranges[cur].1 <= p {
+            if ranges.len() - cur > 8 {
+                cur += ranges[cur..].partition_point(|&(_, hi)| hi <= p);
+            } else {
+                while cur < ranges.len() && ranges[cur].1 <= p {
+                    cur += 1;
+                }
+            }
         }
         cur < ranges.len() && ranges[cur].0 <= p && p < ranges[cur].1
     })
@@ -1233,6 +1239,43 @@ pub(crate) fn is_clean_guarded(start: usize, end: usize, expected_epoch: u64) ->
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let (bfirst, blast) = (first * PAGE / BLOCK, (last * PAGE).div_ceil(BLOCK));
     PUBLISHED.all(bfirst, blast) && region_epoch(start, end) == expected_epoch
+}
+
+/// Zero-allocation fast check for clean guarded spans: returns
+/// `Some(current_region_epoch)` iff `[start, end)` is completely published
+/// clean under `GUARDS` and either its region epoch still matches `clean_epoch`
+/// or no `JOURNALS` entry in `[first, last)` is newer than `last_asked`.
+pub(crate) fn clean_guarded_or_journal(
+    start: usize,
+    end: usize,
+    last_asked: u64,
+    clean_epoch: Option<u64>,
+) -> Option<u64> {
+    if start >= end || !light_refresh() {
+        return None;
+    }
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let (bfirst, blast) = (first * PAGE / BLOCK, (last * PAGE).div_ceil(BLOCK));
+    if !PUBLISHED.all(bfirst, blast) {
+        return None;
+    }
+    let ep = region_epoch(start, end);
+    if clean_epoch == Some(ep) {
+        return Some(ep);
+    }
+    let s0 = first >> JOURNAL_PAGE_STRIPE_SHIFT;
+    let s1 = (last - 1) >> JOURNAL_PAGE_STRIPE_SHIFT;
+    for stripe in s0..=s1 {
+        let lo = first.max(stripe << JOURNAL_PAGE_STRIPE_SHIFT);
+        let hi = last.min((stripe + 1) << JOURNAL_PAGE_STRIPE_SHIFT);
+        let j = JOURNALS[stripe & (JOURNAL_SHARDS - 1)]
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if j.range(lo..hi).any(|(_, &w)| w > last_asked) {
+            return None;
+        }
+    }
+    Some(ep)
 }
 
 /// [`writes_guarded`] with optional `marks` collection for `BOXON_COLD_SKIP`.
@@ -2081,25 +2124,37 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
                     g.opened.retain(|_, &mut until| until > now);
                 }
             }
-            let dirty: Vec<usize> = g.dirty.range(first..last).copied().collect();
-            if dirty.is_empty() {
-                return Some(Vec::new());
+            thread_local! {
+                static DIRTY_SCRATCH: std::cell::RefCell<Vec<usize>> =
+                    const { std::cell::RefCell::new(Vec::new()) };
             }
             let mut written = Vec::new();
             let mut to_arm = Vec::new();
-            for block in dirty {
-                if (!g.pins.is_empty() && g.pinned(block)) || g.opened.contains_key(&block) {
-                    written.extend(block * BLOCK / PAGE..(block + 1) * BLOCK / PAGE);
-                    bump_region_epochs(block * BLOCK, (block + 1) * BLOCK);
-                } else if g.holes.contains(&block) || g.clean.contains(&block) {
-                    g.dirty.remove(&block);
-                } else if g.protected.contains(&block) {
-                    g.clean.insert(block);
-                    g.dirty.remove(&block);
-                    written.extend(block * BLOCK / PAGE..(block + 1) * BLOCK / PAGE);
-                } else {
-                    to_arm.push(block);
+            let any_dirty = DIRTY_SCRATCH.with(|cell| {
+                let mut dirty = cell.borrow_mut();
+                dirty.clear();
+                dirty.extend(g.dirty.range(first..last).copied());
+                if dirty.is_empty() {
+                    return false;
                 }
+                for &block in dirty.iter() {
+                    if (!g.pins.is_empty() && g.pinned(block)) || g.opened.contains_key(&block) {
+                        written.extend(block * BLOCK / PAGE..(block + 1) * BLOCK / PAGE);
+                        bump_region_epochs(block * BLOCK, (block + 1) * BLOCK);
+                    } else if g.holes.contains(&block) || g.clean.contains(&block) {
+                        g.dirty.remove(&block);
+                    } else if g.protected.contains(&block) {
+                        g.clean.insert(block);
+                        g.dirty.remove(&block);
+                        written.extend(block * BLOCK / PAGE..(block + 1) * BLOCK / PAGE);
+                    } else {
+                        to_arm.push(block);
+                    }
+                }
+                true
+            });
+            if !any_dirty {
+                return Some(Vec::new());
             }
             if !to_arm.is_empty() {
                 arm_blocks(g, to_arm, &mut written);
@@ -3155,6 +3210,37 @@ pub fn title_memory_written(at: usize, len: usize) {
     }
 }
 
+/// Opens a single non-aliased protected `block` directly, releasing `g`
+/// before invoking `VirtualProtect` so other threads do not stall on the lock.
+fn open_unaliased_block(
+    mut g: std::sync::RwLockWriteGuard<'static, Guards>,
+    block: usize,
+) {
+    PUBLISHED.clear(block);
+    g.clean.remove(&block);
+    g.dirty.insert(block);
+    let now = std::time::Instant::now();
+    let is_hot = g.hot_until.get(&block).is_some_and(|&t| now < t);
+    let rest = if is_hot { guard_hot() } else { guard_rest() };
+    g.hot_until
+        .insert(block, now + std::time::Duration::from_millis(250));
+    if !rest.is_zero() {
+        g.opened.insert(block, now + rest);
+    }
+    drop(g);
+    let mut old = 0;
+    // SAFETY: `block` was guarded `PAGE_READONLY` and removed from `g.protected`.
+    unsafe {
+        windows_sys::Win32::System::Memory::VirtualProtect(
+            (block * BLOCK) as *const _,
+            BLOCK,
+            windows_sys::Win32::System::Memory::PAGE_READWRITE,
+            &mut old,
+        );
+    }
+    bump_region_epochs(block * BLOCK, (block + 1) * BLOCK);
+}
+
 /// Opens a guarded block at `at` (or returns `true` if another thread already
 /// made it read-write). Called both by our own VEH handler and by
 /// `host::safe_copy`'s VEH handler on write faults.
@@ -3186,29 +3272,7 @@ pub(crate) fn try_open_guarded(at: usize) -> bool {
                 return true;
             }
         } else if g.protected.remove(&block) {
-            PUBLISHED.clear(block);
-            g.clean.remove(&block);
-            g.dirty.insert(block);
-            let now = std::time::Instant::now();
-            let is_hot = g.hot_until.get(&block).is_some_and(|&t| now < t);
-            let rest = if is_hot { guard_hot() } else { guard_rest() };
-            g.hot_until
-                .insert(block, now + std::time::Duration::from_millis(250));
-            if !rest.is_zero() {
-                g.opened.insert(block, now + rest);
-            }
-            drop(g);
-            let mut old = 0;
-            // SAFETY: `block` was guarded `PAGE_READONLY` and is serialized by `stripe`.
-            unsafe {
-                windows_sys::Win32::System::Memory::VirtualProtect(
-                    (block * BLOCK) as *const _,
-                    BLOCK,
-                    windows_sys::Win32::System::Memory::PAGE_READWRITE,
-                    &mut old,
-                );
-            }
-            bump_region_epochs(block * BLOCK, (block + 1) * BLOCK);
+            open_unaliased_block(g, block);
             PORT_GUARD_OPENED.fetch_add(1, Ordering::Relaxed);
             drop(stripe);
             notify_placed_texture(block);
@@ -3223,11 +3287,19 @@ pub(crate) fn try_open_guarded(at: usize) -> bool {
             }
         }
     } else {
+        let block = at / BLOCK;
         let mut g = guards_mut();
+        if !g.aliased.contains(&block) && g.protected.remove(&block) {
+            open_unaliased_block(g, block);
+            notify_placed_texture(block);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::GuardFaults, 1);
+            return true;
+        }
         let opened = open(&mut g, at, at + 1, true);
         drop(g);
         if opened {
-            notify_placed_texture(at / BLOCK);
+            notify_placed_texture(block);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::GuardFaults, 1);
             return true;
@@ -4340,6 +4412,126 @@ mod tests {
 
         let (ask_clean, w_clean) = writes_guarded(view, view + len).expect("subsequent check");
         assert!(w_clean.iter().all(|&(_, w)| w < ask_clean));
+
+        title_memory_remapped(view, len);
+        journal_clear_range(view / PAGE, (view + len).div_ceil(PAGE));
+        // SAFETY: unmaps and closes handles owned exclusively by this test.
+        unsafe {
+            assert_ne!(
+                UnmapViewOfFile(windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: view as *mut _
+                }),
+                0
+            );
+            assert_ne!(CloseHandle(section), 0);
+        }
+    }
+
+    #[test]
+    fn clean_guarded_or_journal_checks_epoch_and_journal_without_allocating() {
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
+        };
+        let len = BLOCK;
+        // SAFETY: pagefile-backed section owned by this test.
+        let section: HANDLE = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                len as u32,
+                std::ptr::null(),
+            )
+        };
+        assert!(!section.is_null());
+        // SAFETY: maps full section exclusively for this test.
+        let view = unsafe { MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, len) }.Value as usize;
+        assert_ne!(view, 0);
+
+        let (ask1, _) = writes_guarded(view, view + len).expect("initial guard");
+        let ep1 = clean_guarded_or_journal(view, view + len, ask1, None)
+            .expect("published clean block must match without journal writes");
+        assert_eq!(
+            clean_guarded_or_journal(view, view + len, ask1, Some(ep1)),
+            Some(ep1)
+        );
+
+        // Simulated write fault invalidates PUBLISHED bit and clears clean status.
+        assert!(try_open_guarded(view));
+        assert_eq!(
+            clean_guarded_or_journal(view, view + len, ask1, Some(ep1)),
+            None
+        );
+
+        title_memory_remapped(view, len);
+        journal_clear_range(view / PAGE, (view + len).div_ceil(PAGE));
+        // SAFETY: unmaps and closes handles owned exclusively by this test.
+        unsafe {
+            assert_ne!(
+                UnmapViewOfFile(windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: view as *mut _
+                }),
+                0
+            );
+            assert_ne!(CloseHandle(section), 0);
+        }
+    }
+
+    #[test]
+    fn with_ahead_pages_binary_searches_sparse_runs() {
+        static AHEAD_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _lock = AHEAD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut ahead = super::AHEAD.write().unwrap_or_else(|e| e.into_inner());
+            ahead.ranges = (0..24usize).map(|i| (i * 10 + 1, i * 10 + 4)).collect();
+            ahead.asked = 1;
+            super::AHEAD_ACTIVE.store(true, super::Ordering::Release);
+        }
+        let hits = with_ahead_pages(|pred| {
+            [1, 3, 4, 51, 95, 192, 233, 234, 999].map(|p| pred(p))
+        });
+        assert_eq!(hits, [true, true, false, true, false, true, true, false, false]);
+        super::ask_once_end();
+    }
+
+    #[test]
+    fn non_port_guard_single_block_veh_fast_path_opens_cleanly() {
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
+        };
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                super::PORT_GUARD_HERE.with(|c| c.set(None));
+            }
+        }
+        super::PORT_GUARD_HERE.with(|c| c.set(Some(false)));
+        let _reset = Reset;
+
+        let len = BLOCK;
+        // SAFETY: pagefile-backed section owned by this test.
+        let section: HANDLE = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                len as u32,
+                std::ptr::null(),
+            )
+        };
+        assert!(!section.is_null());
+        // SAFETY: maps full section exclusively for this test.
+        let view = unsafe { MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, len) }.Value as usize;
+        assert_ne!(view, 0);
+
+        let _ = writes_guarded(view, view + len).expect("initial guard");
+        assert!(!writable(view));
+        assert!(try_open_guarded(view));
+        assert!(writable(view), "single-block fast path must open block as PAGE_READWRITE");
 
         title_memory_remapped(view, len);
         journal_clear_range(view / PAGE, (view + len).div_ceil(PAGE));
