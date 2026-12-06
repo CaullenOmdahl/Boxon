@@ -641,6 +641,18 @@ struct Lower<'a> {
     console_flat: Option<V>,
     /// Group-shared slots the two halves exchange a dword through.
     xchg: Option<V>,
+    /// Number of 2-dword banks in `xchg` (2 when <= 32 KiB TGSM, else 1).
+    xchg_banks: u32,
+    /// Next bank index (`0` or `1`) for ping-pong exchange in straight-line code.
+    xchg_bank: u32,
+    /// Group-shared slots the two halves exchange a 2-dword pair through.
+    xchg_pair: Option<V>,
+    /// Number of 4-dword banks in `xchg_pair` (2 when <= 32 KiB TGSM, else 1).
+    xchg_pair_banks: u32,
+    /// Next bank index (`0` or `1`) for ping-pong pair exchange.
+    xchg_pair_bank: u32,
+    /// True if the IR CFG has any cyclic back-edge (requires full barrier reset).
+    has_loops: bool,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
@@ -1379,6 +1391,54 @@ fn code_table_start(
     }
 }
 
+/// Selects 2-bank ping-pong LDS exchange when adding two banks of `bank_bytes`
+/// stays within the 32 KiB (32,768 byte) TGSM limit, else falls back to 1 bank.
+pub(crate) fn select_xchg_banks(existing_lds_bytes: u32, bank_bytes: u32) -> u32 {
+    if existing_lds_bytes.saturating_add(bank_bytes.saturating_mul(2)) <= 32_768 {
+        2
+    } else {
+        1
+    }
+}
+
+/// Returns true iff loading `dwords` at `offset_in_page` stays within a 64 KiB page.
+pub(crate) fn smem_stays_in_page(offset_in_page: u32, dwords: u32) -> bool {
+    offset_in_page <= 65_536u32.saturating_sub(4 * dwords)
+}
+
+fn lds_dwords_bytes(native: &NativeProgram) -> u32 {
+    match &native.io {
+        crate::native::StageIo::Cs(cs) => cs.lds_bytes(),
+        crate::native::StageIo::Ms(ms) => ms.lds_bytes,
+        _ => 0,
+    }
+}
+
+/// Returns true iff `p` contains any CFG cycle (back-edge in DFS).
+fn program_has_back_edge(p: &Program) -> bool {
+    let n = p.blocks.len();
+    let mut succs = vec![Vec::new(); n];
+    for (b, blk) in p.blocks.iter().enumerate() {
+        for &pr in &blk.preds {
+            if pr < n {
+                succs[pr].push(b);
+            }
+        }
+    }
+    let mut state = vec![0u8; n];
+    fn dfs(succs: &[Vec<usize>], b: usize, state: &mut [u8]) -> bool {
+        state[b] = 1;
+        for &s in &succs[b] {
+            if state[s] == 1 || (state[s] == 0 && dfs(succs, s, state)) {
+                return true;
+            }
+        }
+        state[b] = 2;
+        false
+    }
+    n > 0 && dfs(&succs, 0, &mut state)
+}
+
 impl<'a> Lower<'a> {
     fn new(
         x: &'a Parts<'a>,
@@ -1700,6 +1760,12 @@ impl<'a> Lower<'a> {
             wants_console_flow,
             console_flat: None,
             xchg: None,
+            xchg_banks: select_xchg_banks(lds_dwords_bytes(&x.native), 8),
+            xchg_bank: 0,
+            xchg_pair: None,
+            xchg_pair_banks: select_xchg_banks(lds_dwords_bytes(&x.native), 16),
+            xchg_pair_bank: 0,
+            has_loops: program_has_back_edge(p),
             flat: None,
             no_barrier,
             pruned: keep.is_some(),
@@ -6880,7 +6946,8 @@ impl<'a> Lower<'a> {
             let not3 = self.s.m.i32(!3);
             let addr = self.s.m.bin(c, Bin::And, addr, not3);
             let st = (stride != 0).then(|| self.s.m.i32(stride));
-            for k in 0..count {
+            let mut k = 0;
+            while k < count {
                 let off = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(c, Bin::Add, addr, off);
                 let (idx, elem_off) = match st {
@@ -6890,7 +6957,8 @@ impl<'a> Lower<'a> {
                     ),
                     None => (a, self.s.m.undef(self.s.t.i32)),
                 };
-                let mask = self.s.m.i8(1);
+                let vec4 = stride == 0 && k + 4 <= count;
+                let mask = self.s.m.i8(if vec4 { 0xF } else { 1 });
                 let al = self.s.m.i32(4);
                 let r = self.s.op(
                     c,
@@ -6900,8 +6968,12 @@ impl<'a> Lower<'a> {
                     139,
                     &[h, idx, elem_off, mask, al],
                 );
-                let x = self.s.m.extract(c, r, 0);
-                out.push(self.as_int(x));
+                let lanes = if vec4 { 4 } else { 1 };
+                for lane in 0..lanes {
+                    let x = self.s.m.extract(c, r, lane);
+                    out.push(self.as_int(x));
+                }
+                k += lanes;
             }
             return out;
         }
@@ -14577,6 +14649,10 @@ impl<'a> Lower<'a> {
     /// shared dwords between group barriers, which every thread of the
     /// group reaches (see [`CONSOLE_FLOW`]). A group of 32 threads or
     /// fewer has no upper half: its lanes count as inactive there (0).
+    ///
+    /// Uses 2-bank ping-pong LDS on acyclic CFGs so straight-line exchanges
+    /// cut barriers by 50% (2 -> 1), falling back to 1-bank + trailing barrier
+    /// near 32 KiB TGSM or inside loops.
     fn exchange(&mut self, at: usize, x: V) -> (V, V) {
         let threads: u32 = self.s.threads.expect("compute").iter().product();
         let z = self.s.m.i32(0);
@@ -14584,31 +14660,97 @@ impl<'a> Lower<'a> {
             return (x, z);
         }
         let (_, half) = self.console_lane();
+        let banks = self.xchg_banks;
+        let bank = self.xchg_bank % banks;
         let slots = match self.xchg {
             Some(g) => g,
             None => {
-                let arr = self.s.m.array(2, self.s.t.i32);
+                let arr = self.s.m.array(2 * banks, self.s.t.i32);
                 let g = self.s.m.global("xchg", arr, 3);
                 self.xchg = Some(g);
                 g
             }
         };
         let void = self.s.t.void;
-        // Thread-group sync with a group-shared memory fence.
         let mode = self.s.m.i32(1 | 8);
-        let mine = self.s.m.element(at, slots, half);
+        let base_off = self.s.m.i32(bank * 2);
+        let mine_idx = if bank == 0 {
+            half
+        } else {
+            self.s.m.bin(at, Bin::Add, base_off, half)
+        };
+        let mine = self.s.m.element(at, slots, mine_idx);
         self.s.m.store(at, mine, x);
         self.s
             .op(at, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
-        let one = self.s.m.i32(1);
-        let p0 = self.s.m.element(at, slots, z);
-        let p1 = self.s.m.element(at, slots, one);
+        let i0 = self.s.m.i32(bank * 2);
+        let i1 = self.s.m.i32(bank * 2 + 1);
+        let p0 = self.s.m.element(at, slots, i0);
+        let p1 = self.s.m.element(at, slots, i1);
         let lo = self.s.m.load(at, p0);
         let hi = self.s.m.load(at, p1);
-        // Both read before the next exchange writes.
+        if banks == 2 {
+            self.xchg_bank ^= 1;
+        }
+        if banks == 1 || self.has_loops {
+            // 1-bank or cyclic CFG: guard before next write into the same bank.
+            self.s
+                .op(at, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        }
+        (lo, hi)
+    }
+
+    /// Exchanges a 2-dword pair `(x, y)` across both 32-lane halves in one
+    /// barrier (saving 50% barriers vs two scalar [`Self::exchange`] calls).
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn exchange_halves_pair(&mut self, at: usize, x: V, y: V) -> ((V, V), (V, V)) {
+        let threads: u32 = self.s.threads.expect("compute").iter().product();
+        let z = self.s.m.i32(0);
+        if threads <= 32 {
+            return ((x, z), (y, z));
+        }
+        let (_, half) = self.console_lane();
+        let banks = self.xchg_pair_banks;
+        let bank = self.xchg_pair_bank % banks;
+        let slots = match self.xchg_pair {
+            Some(g) => g,
+            None => {
+                let arr = self.s.m.array(4 * banks, self.s.t.i32);
+                let g = self.s.m.global("xchg_pair", arr, 3);
+                self.xchg_pair = Some(g);
+                g
+            }
+        };
+        let void = self.s.t.void;
+        let mode = self.s.m.i32(1 | 8);
+        let base_x = self.s.m.i32(bank * 4);
+        let base_y = self.s.m.i32(bank * 4 + 2);
+        let ix = if bank == 0 { half } else { self.s.m.bin(at, Bin::Add, base_x, half) };
+        let iy = self.s.m.bin(at, Bin::Add, base_y, half);
+        let px = self.s.m.element(at, slots, ix);
+        let py = self.s.m.element(at, slots, iy);
+        self.s.m.store(at, px, x);
+        self.s.m.store(at, py, y);
         self.s
             .op(at, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
-        (lo, hi)
+        let i0 = self.s.m.i32(bank * 4);
+        let i1 = self.s.m.i32(bank * 4 + 1);
+        let i2 = self.s.m.i32(bank * 4 + 2);
+        let i3 = self.s.m.i32(bank * 4 + 3);
+        let px0 = self.s.m.element(at, slots, i0);
+        let px1 = self.s.m.element(at, slots, i1);
+        let py0 = self.s.m.element(at, slots, i2);
+        let py1 = self.s.m.element(at, slots, i3);
+        let x_pair = (self.s.m.load(at, px0), self.s.m.load(at, px1));
+        let y_pair = (self.s.m.load(at, py0), self.s.m.load(at, py1));
+        if banks == 2 {
+            self.xchg_pair_bank ^= 1;
+        }
+        if banks == 1 || self.has_loops {
+            self.s
+                .op(at, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        }
+        (x_pair, y_pair)
     }
 
     /// A forward edge into loop header `to` (from DXIL block `via`) starts
@@ -16482,7 +16624,7 @@ mod tests {
             console_cf: false,
             per_lane_only: false,
         };
-        let bad = HashMap::default();
+        let bad = super::HashMap::default();
         let mut l = super::Lower::new(&parts, &bad, false, None);
         assert!(l.lower_ir().is_ok());
         assert_eq!(l.mask_data, super::MaskData::Host);
@@ -17981,6 +18123,189 @@ mod loop88_tests {
             .unwrap();
             assert_eq!(l.tertiary_i32_opcodes, vec![expected_dxil_op]);
             assert!(l.instructions <= 25, "count={}", l.instructions);
+        }
+    }
+
+    #[test]
+    fn ping_pong_lds_uses_two_banks_below_32kib_and_one_bank_fallback() {
+        assert_eq!(super::select_xchg_banks(0, 8), 2);
+        assert_eq!(super::select_xchg_banks(32_752, 8), 2);
+        assert_eq!(super::select_xchg_banks(32_760, 8), 1);
+        assert_eq!(super::select_xchg_banks(32_736, 16), 2);
+        assert_eq!(super::select_xchg_banks(32_740, 16), 1);
+    }
+
+    #[test]
+    fn wave64_in_wave32_ping_pong_and_pair_reduce_barriers() {
+        let words = [
+            0xBE81_0380u32, // s1 = 0
+            0xF408_0200,
+            0xFA00_0000, // s[8:11] = UAV
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xBF81_0000, // s_endpgm
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 4,
+            layout: vec![RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            }],
+            io: crate::native::StageIo::Cs(ComputeIo {
+                rsrc2: 2,
+                threads: [64, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = crate::ir::build(&native.code, true, native.vgprs).unwrap();
+        let st = crate::structure::structure(&p).unwrap();
+        let io = crate::io::raise(&p, &native).unwrap();
+        let res = crate::resource::track(&p, &native.layout, native.stage).unwrap();
+        let parts = super::Parts {
+            native: &native,
+            psv: None,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+            target: crate::emit::Target::ANY,
+            console_cf: false,
+            per_lane_only: false,
+        };
+        let bad = super::HashMap::default();
+        let mut l = super::Lower::new(&parts, &bad, false, None);
+        assert_eq!(l.xchg_banks, 2);
+        assert!(!l.has_loops);
+        let c = l.s.entry;
+        let x = l.s.m.i32(11);
+        let y = l.s.m.i32(22);
+        let _ = l.exchange(c, x);
+        let _ = l.exchange(c, y);
+        // Acyclic 2-bank ping-pong uses 1 barrier per exchange instead of 2.
+        assert_eq!(l.s.m.written_calls("dx.op.barrier"), 2);
+        let _ = l.exchange_halves_pair(c, x, y);
+        assert_eq!(l.s.m.written_calls("dx.op.barrier"), 3);
+    }
+
+    #[test]
+    fn smem_stays_in_page_checks_64k_boundary() {
+        assert!(super::smem_stays_in_page(65_504, 8));
+        assert!(!super::smem_stays_in_page(65_508, 8));
+        assert!(super::smem_stays_in_page(65_472, 16));
+        assert!(!super::smem_stays_in_page(65_476, 16));
+    }
+
+    #[test]
+    fn smem_raw_x8_and_x16_vectorize_to_fewer_loads() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                super::super::shader::CONSTANTS_RAW_HERE.with(|c| c.set(None));
+            }
+        }
+        let _reset = Reset;
+        super::super::shader::CONSTANTS_RAW_HERE.with(|c| c.set(Some(true)));
+
+        for (dwords, expected_raw_loads) in [(8u32, 2usize), (16u32, 4usize), (11u32, 5usize)] {
+            let words = [
+                0xBE81_0380u32, // s1 = 0
+                0xF408_0200,
+                0xFA00_0000, // s[8:11] = Srv
+                0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+                0xBF81_0000, // s_endpgm
+            ];
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 4,
+                layout: vec![RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                }],
+                used: vec![UsedResource {
+                    kind: ResourceType::Srv,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 16,
+                    user_data: 0,
+                    slot: 0,
+                }],
+                io: crate::native::StageIo::Cs(ComputeIo {
+                    rsrc2: 2,
+                    threads: [32, 1, 1],
+                }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = crate::ir::build(&native.code, false, native.vgprs).unwrap();
+            let st = crate::structure::structure(&p).unwrap();
+            let io = crate::io::raise(&p, &native).unwrap();
+            let res = crate::resource::track(&p, &native.layout, native.stage).unwrap();
+            let parts = super::Parts {
+                native: &native,
+                psv: None,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: vec![],
+                outputs: vec![],
+                prims: vec![],
+                mesh_stride: 0,
+                target: crate::emit::Target::ANY,
+                console_cf: false,
+                per_lane_only: false,
+            };
+            let bad = super::HashMap::default();
+            let mut l = super::Lower::new(&parts, &bad, false, None);
+            let c = l.s.entry;
+            l.cur = c;
+            let zero = l.s.m.i32(0);
+            let h = l.s.heap_handle(c, zero, false, false, (11 | 0x1000, 0x409));
+            let addr = l.s.m.i32(0);
+            let got = l.view_dwords(h, Some(0), addr, Some(0), dwords);
+            assert_eq!(got.len(), dwords as usize);
+            let mut acc = got[0];
+            for &v in &got[1..] {
+                acc = l.s.m.bin(c, super::Bin::Xor, acc, v);
+            }
+            let f = l.s.m.cast(c, super::Cast::Bitcast, acc, l.s.t.f32);
+            let iu = l.s.m.undef(l.s.t.i32);
+            let mask = l.s.m.i8(0xF);
+            l.s.op(
+                c,
+                "bufferStore.f32",
+                super::Attr::NoUnwind,
+                l.s.t.void,
+                69,
+                &[h, zero, iu, f, f, f, f, mask],
+            );
+            l.s.m.terminate(c, super::Term::Ret);
+            assert_eq!(l.s.m.written_calls("dx.op.rawBufferLoad.f32"), expected_raw_loads);
         }
     }
 }
