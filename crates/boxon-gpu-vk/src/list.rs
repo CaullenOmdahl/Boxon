@@ -1167,17 +1167,26 @@ mod tests {
             Some(crate::record::Entry::DispatchMeshX)
         );
 
+        let slot_offset = |s: usize| {
+            let effective = if crate::device::newer() {
+                newer_slot(s)
+            } else {
+                s
+            };
+            effective * 8
+        };
+
         type DispatchMeshFn = extern "system" fn(This, u32, u32, u32);
         type DispatchMeshXFn = extern "system" fn(This, u32, u64, u64, u64);
-        slot::<DispatchMeshFn>(list, 0x3f8)(list, 4, 2, 1);
-        slot::<DispatchMeshXFn>(list, 0x310)(list, 8, 0, 0, 0x1000);
+        slot::<DispatchMeshFn>(list, slot_offset(127))(list, 4, 2, 1);
+        slot::<DispatchMeshXFn>(list, slot_offset(98))(list, 8, 0, 0, 0x1000);
         // Indirect DispatchMeshX logs and returns safely without panicking.
-        slot::<DispatchMeshXFn>(list, 0x310)(list, 8, 0, 0x2000, 0x1000);
+        slot::<DispatchMeshXFn>(list, slot_offset(98))(list, 8, 0, 0x2000, 0x1000);
         // Shading rate slot accepts null or two combiners safely.
         let combiners = [1u32, 3u32];
         type ShadingRateFn = extern "system" fn(This, u32, *const u32);
-        slot::<ShadingRateFn>(list, 0x3e0)(list, 0x5, combiners.as_ptr());
-        slot::<ShadingRateFn>(list, 0x3e0)(list, 0x0, std::ptr::null());
+        slot::<ShadingRateFn>(list, slot_offset(124))(list, 0x5, combiners.as_ptr());
+        slot::<ShadingRateFn>(list, slot_offset(124))(list, 0x0, std::ptr::null());
 
         let (draws, _) = take_counts();
         assert_eq!(draws, 3);

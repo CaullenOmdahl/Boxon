@@ -45,6 +45,9 @@ dependencies = [
 [[package]]
 name = "boxon-formats"
 version = "0.1.0"
+dependencies = [
+ "miniz_oxide 0.9.1",
+]
 
 [[package]]
 name = "boxon-vkshader"
