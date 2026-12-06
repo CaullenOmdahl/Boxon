@@ -11,10 +11,19 @@ const PAGE: u64 = 4096;
 const STEP: u64 = 16;
 const PER_PAGE: usize = (PAGE / STEP) as usize;
 
+const MAX_FAST_SLOTS: usize = 4_194_304;
+const MAX_EXTRA_FAST: usize = 3;
+
 #[derive(Clone, Copy)]
 pub(crate) struct FastSlot<T: Copy> {
     pub(crate) set: bool,
     pub(crate) val: T,
+}
+
+pub(crate) struct FastRange<T: Copy> {
+    start: u64,
+    bytes: u64,
+    slots: Box<[FastSlot<T>]>,
 }
 
 /// A value per slot address, paged (see the module). `T::default()` is "nothing".
@@ -26,6 +35,7 @@ pub struct Paged<T: Copy + Default + PartialEq> {
     fast_start: u64,
     fast_bytes: u64,
     fast: Box<[FastSlot<T>]>,
+    extra_fast: Vec<FastRange<T>>,
 }
 
 /// Immutable `Send + Sync` snapshot of a [`Paged`] map (omits the `last` page cursor).
@@ -35,24 +45,50 @@ pub(crate) struct PagedSnap<'a, T: Copy + Default + PartialEq> {
     fast_start: u64,
     fast_bytes: u64,
     fast: &'a [FastSlot<T>],
+    extra_fast: &'a [FastRange<T>],
 }
 
 #[inline(always)]
-fn prefetch_fast<T: Copy>(fast_start: u64, fast_bytes: u64, fast: &[FastSlot<T>], addr: u64) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        let off = addr.wrapping_sub(fast_start);
-        if off < fast_bytes {
+fn prefetch_flat<T: Copy>(start: u64, bytes: u64, slots: &[FastSlot<T>], addr: u64) -> bool {
+    let off = addr.wrapping_sub(start);
+    if off < bytes {
+        #[cfg(target_arch = "x86_64")]
+        {
             let i = (off >> 5) as usize;
-            // SAFETY: `off < fast_bytes` and `fast.len() == fast_bytes >> 5`.
+            // SAFETY: `off < bytes` and `slots.len() == bytes >> 5`.
             unsafe {
-                let p = fast.as_ptr().add(i).cast::<i8>();
+                let p = slots.as_ptr().add(i).cast::<i8>();
                 core::arch::x86_64::_mm_prefetch(p, core::arch::x86_64::_MM_HINT_T0);
             }
         }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = (slots, addr);
+        return true;
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = (fast_start, fast_bytes, fast, addr);
+    false
+}
+
+#[inline(always)]
+fn prefetch_fast<T: Copy>(fast_start: u64, fast_bytes: u64, fast: &[FastSlot<T>], extra: &[FastRange<T>], addr: u64) {
+    if prefetch_flat(fast_start, fast_bytes, fast, addr) {
+        return;
+    }
+    for r in extra {
+        if prefetch_flat(r.start, r.bytes, &r.slots, addr) {
+            return;
+        }
+    }
+}
+
+#[inline(always)]
+fn flat_get<T: Copy>(start: u64, bytes: u64, slots: &[FastSlot<T>], addr: u64) -> Option<FastSlot<T>> {
+    let off = addr.wrapping_sub(start);
+    if off < bytes && (off & 31) == 0 {
+        let i = (off >> 5) as usize;
+        // SAFETY: `off < bytes` and `slots.len() == bytes >> 5`.
+        return Some(unsafe { *slots.get_unchecked(i) });
+    }
+    None
 }
 
 #[inline(always)]
@@ -79,12 +115,17 @@ impl<T: Copy + Default + PartialEq> PagedSnap<'_, T> {
             let e = unsafe { *self.fast.get_unchecked(i) };
             return (e.set && e.val == words, Some(i as u32));
         }
+        for r in self.extra_fast {
+            if let Some(e) = flat_get(r.start, r.bytes, &r.slots, addr) {
+                return (e.set && e.val == words, None);
+            }
+        }
         (holds_paged(self.pages, self.odd, addr, words), None)
     }
 
     #[inline(always)]
     pub(crate) fn prefetch(&self, addr: u64) {
-        prefetch_fast(self.fast_start, self.fast_bytes, self.fast, addr);
+        prefetch_fast(self.fast_start, self.fast_bytes, self.fast, self.extra_fast, addr);
     }
 }
 
@@ -97,6 +138,7 @@ impl<T: Copy + Default + PartialEq> Default for Paged<T> {
             fast_start: 0,
             fast_bytes: 0,
             fast: Box::default(),
+            extra_fast: Vec::new(),
         }
     }
 }
@@ -111,17 +153,57 @@ impl<T: Copy + Default + PartialEq> Paged<T> {
     /// Installs a flat O(1) array for 32-byte view-heap slots in `[start, end)`, preserving any
     /// existing entries across transitions.
     pub fn set_fast_range(&mut self, start: u64, end: u64) {
-        if start == 0 || end <= start || (start & 31) != 0 || (end & 31) != 0 {
+        self.set_fast_ranges(&[(start, end)]);
+    }
+
+    /// Installs flat O(1) arrays for the largest 32-byte view-heap range plus up to 3 secondary
+    /// non-overlapping ranges, preserving any existing entries across transitions.
+    pub fn set_fast_ranges(&mut self, ranges: &[(u64, u64)]) {
+        let mut valid: Vec<(u64, u64)> = ranges
+            .iter()
+            .copied()
+            .filter(|&(start, end)| {
+                start != 0 && end > start && (start & 31) == 0 && (end & 31) == 0 && {
+                    let count = ((end - start) >> 5) as usize;
+                    count > 0 && count <= MAX_FAST_SLOTS
+                }
+            })
+            .collect();
+        if valid.is_empty() {
             return;
         }
-        let bytes = end - start;
-        let count = (bytes >> 5) as usize;
-        if count == 0 || count > 4_194_304 {
+        valid.sort_unstable_by(|a, b| (b.1 - b.0).cmp(&(a.1 - a.0)).then_with(|| a.0.cmp(&b.0)));
+
+        let mut selected: Vec<(u64, u64)> = Vec::with_capacity(1 + MAX_EXTRA_FAST);
+        let mut extra_slots = 0usize;
+        for (start, end) in valid {
+            if selected.iter().any(|&(s, e)| start < e && end > s) {
+                continue;
+            }
+            if selected.is_empty() {
+                selected.push((start, end));
+            } else {
+                let count = ((end - start) >> 5) as usize;
+                if selected.len() - 1 >= MAX_EXTRA_FAST || extra_slots + count > MAX_FAST_SLOTS {
+                    continue;
+                }
+                extra_slots += count;
+                selected.push((start, end));
+            }
+        }
+
+        let (p_start, p_end) = selected[0];
+        let p_bytes = p_end - p_start;
+        let extra_matches = self.extra_fast.len() == selected.len() - 1
+            && self
+                .extra_fast
+                .iter()
+                .zip(&selected[1..])
+                .all(|(cur, &(s, e))| cur.start == s && cur.bytes == e - s);
+        if self.fast_start == p_start && self.fast_bytes == p_bytes && extra_matches {
             return;
         }
-        if self.fast_start == start && self.fast_bytes == bytes {
-            return;
-        }
+
         let def = T::default();
         if !self.fast.is_empty() {
             let old_start = self.fast_start;
@@ -130,29 +212,57 @@ impl<T: Copy + Default + PartialEq> Paged<T> {
             self.fast_bytes = 0;
             for (idx, e) in old.iter().copied().enumerate() {
                 if e.set {
-                    let addr = old_start + ((idx as u64) << 5);
-                    self.insert_slow(addr, e.val);
+                    self.insert_slow(old_start + ((idx as u64) << 5), e.val);
                 }
             }
         }
-        let mut flat = vec![FastSlot { set: false, val: def }; count].into_boxed_slice();
+        for r in std::mem::take(&mut self.extra_fast) {
+            for (idx, e) in r.slots.iter().copied().enumerate() {
+                if e.set {
+                    self.insert_slow(r.start + ((idx as u64) << 5), e.val);
+                }
+            }
+        }
+
+        let mut flat = vec![FastSlot { set: false, val: def }; (p_bytes >> 5) as usize].into_boxed_slice();
+        let mut extra: Vec<FastRange<T>> = selected[1..]
+            .iter()
+            .map(|&(s, e)| {
+                let bytes = e - s;
+                FastRange {
+                    start: s,
+                    bytes,
+                    slots: vec![FastSlot { set: false, val: def }; (bytes >> 5) as usize].into_boxed_slice(),
+                }
+            })
+            .collect();
+
         for (&page, arr) in &mut self.pages {
             let base = page * PAGE;
-            if base + PAGE <= start || base >= end {
+            let page_end = base + PAGE;
+            if !selected.iter().any(|&(s, e)| base < e && page_end > s) {
                 continue;
             }
             for (j, slot) in arr.iter_mut().enumerate() {
                 let addr = base + (j as u64) * STEP;
-                if addr >= start && addr < end && (addr & 31) == 0 && *slot != def {
-                    flat[((addr - start) >> 5) as usize] = FastSlot { set: true, val: *slot };
+                if (addr & 31) != 0 || *slot == def {
+                    continue;
+                }
+                if addr >= p_start && addr < p_end {
+                    flat[((addr - p_start) >> 5) as usize] = FastSlot { set: true, val: *slot };
+                    *slot = def;
+                } else if let Some(r) = extra.iter_mut().find(|r| addr >= r.start && addr < r.start + r.bytes) {
+                    r.slots[((addr - r.start) >> 5) as usize] = FastSlot { set: true, val: *slot };
                     *slot = def;
                 }
             }
         }
+
         self.last = None;
-        self.fast_start = start;
-        self.fast_bytes = bytes;
+        self.fast_start = p_start;
+        self.fast_bytes = p_bytes;
         self.fast = flat;
+        self.extra_fast = extra;
     }
 
     #[inline]
@@ -196,11 +306,25 @@ impl<T: Copy + Default + PartialEq> Paged<T> {
             fast_start: self.fast_start,
             fast_bytes: self.fast_bytes,
             fast: &self.fast,
+            extra_fast: &self.extra_fast,
         }
     }
 
+    #[inline(always)]
+    fn extra_slot_mut(&mut self, addr: u64) -> Option<&mut FastSlot<T>> {
+        for r in &mut self.extra_fast {
+            let off = addr.wrapping_sub(r.start);
+            if off < r.bytes && (off & 31) == 0 {
+                let i = (off >> 5) as usize;
+                // SAFETY: `off < r.bytes` and `r.slots.len() == r.bytes >> 5`.
+                return Some(unsafe { r.slots.get_unchecked_mut(i) });
+            }
+        }
+        None
+    }
+
     /// Whether `words` are what the slot at `addr` holds in the cache, and its flat slot index if
-    /// `addr` lies in the active fast view-heap range.
+    /// `addr` lies in the active primary fast view-heap range.
     #[inline(always)]
     pub fn fast_holds(&mut self, addr: u64, words: T) -> (bool, Option<u32>) {
         let off = addr.wrapping_sub(self.fast_start);
@@ -210,6 +334,11 @@ impl<T: Copy + Default + PartialEq> Paged<T> {
             let e = unsafe { *self.fast.get_unchecked(i) };
             return (e.set && e.val == words, Some(i as u32));
         }
+        for r in &self.extra_fast {
+            if let Some(e) = flat_get(r.start, r.bytes, &r.slots, addr) {
+                return (e.set && e.val == words, None);
+            }
+        }
         (self.holds_slow(addr, words), None)
     }
 
@@ -217,14 +346,7 @@ impl<T: Copy + Default + PartialEq> Paged<T> {
     /// never cached: a view's first word is its tag.)
     #[inline]
     pub fn holds(&mut self, addr: u64, words: T) -> bool {
-        let off = addr.wrapping_sub(self.fast_start);
-        if off < self.fast_bytes && (off & 31) == 0 {
-            let i = (off >> 5) as usize;
-            // SAFETY: `off < self.fast_bytes` and `self.fast.len() == self.fast_bytes >> 5`.
-            let e = unsafe { *self.fast.get_unchecked(i) };
-            return e.set && e.val == words;
-        }
-        self.holds_slow(addr, words)
+        self.fast_holds(addr, words).0
     }
 
     #[inline]
@@ -245,13 +367,19 @@ impl<T: Copy + Default + PartialEq> Paged<T> {
             unsafe { *self.fast.get_unchecked_mut(i) = FastSlot { set: true, val: words } };
             return;
         }
+        if let Some(slot) = self.extra_slot_mut(addr) {
+            if !slot.set || slot.val != words {
+                *slot = FastSlot { set: true, val: words };
+            }
+            return;
+        }
         self.insert_slow(addr, words);
     }
 
     /// Prefetches the fast-slot cache line for `addr` into L1 (`x86_64` hint; no-op elsewhere).
     #[inline(always)]
     pub fn prefetch(&self, addr: u64) {
-        prefetch_fast(self.fast_start, self.fast_bytes, &self.fast, addr);
+        prefetch_fast(self.fast_start, self.fast_bytes, &self.fast, &self.extra_fast, addr);
     }
 
     /// Inserts using a `fast_idx` already computed by [`Paged::fast_holds`].
@@ -271,6 +399,12 @@ impl<T: Copy + Default + PartialEq> Paged<T> {
                 return;
             }
         }
+        if let Some(slot) = self.extra_slot_mut(addr) {
+            if !slot.set || slot.val != words {
+                *slot = FastSlot { set: true, val: words };
+            }
+            return;
+        }
         self.insert_slow(addr, words);
     }
 
@@ -283,6 +417,11 @@ impl<T: Copy + Default + PartialEq> Paged<T> {
             // SAFETY: `off < self.fast_bytes` and `self.fast.len() == self.fast_bytes >> 5`.
             let e = unsafe { *self.fast.get_unchecked(i) };
             return if e.set { e.val } else { T::default() };
+        }
+        for r in &self.extra_fast {
+            if let Some(e) = flat_get(r.start, r.bytes, &r.slots, addr) {
+                return if e.set { e.val } else { T::default() };
+            }
         }
         if addr % STEP != 0 {
             return self.odd.get(&addr).copied().unwrap_or_default();
@@ -298,6 +437,10 @@ impl<T: Copy + Default + PartialEq> Paged<T> {
             let i = (off >> 5) as usize;
             // SAFETY: `off < self.fast_bytes` and `self.fast.len() == self.fast_bytes >> 5`.
             unsafe { *self.fast.get_unchecked_mut(i) = FastSlot { set: false, val: T::default() } };
+            return;
+        }
+        if let Some(slot) = self.extra_slot_mut(addr) {
+            *slot = FastSlot { set: false, val: T::default() };
             return;
         }
         if addr % STEP != 0 {
@@ -319,6 +462,11 @@ impl<T: Copy + Default + PartialEq> Paged<T> {
             // SAFETY: `off < self.fast_bytes` and `self.fast.len() == self.fast_bytes >> 5`.
             let e = unsafe { *self.fast.get_unchecked(i) };
             return if e.set { e.val } else { T::default() };
+        }
+        for r in &self.extra_fast {
+            if let Some(e) = flat_get(r.start, r.bytes, &r.slots, addr) {
+                return if e.set { e.val } else { T::default() };
+            }
         }
         if addr % STEP != 0 {
             return self.odd.get(&addr).copied().unwrap_or_default();
@@ -464,5 +612,32 @@ mod bits_tests {
         c.remove(h1 + 32 * 5);
         assert_eq!(c.get(h1 + 32 * 5), [0, 0, 0]);
         assert_eq!(c.fast_holds(h2 + 32 * 2, [9, 8, 7]), (true, Some(2)));
+    }
+
+    #[test]
+    fn multiple_fast_ranges_serve_primary_and_secondary_heaps() {
+        let mut c: super::SlotCache = Default::default();
+        let h_big = 0x1_0000_0000u64;
+        let h_big_end = h_big + 128 * 32;
+        let h_sec = 0x2_0000_0000u64;
+        let h_sec_end = h_sec + 32 * 32;
+
+        c.insert(h_sec + 32 * 4, [7, 7, 7]);
+        c.set_fast_ranges(&[(h_sec, h_sec_end), (h_big, h_big_end)]);
+
+        // Primary range yields `Some(slot_idx)` and secondary yields `None` while still using flat lookup.
+        c.insert(h_big + 32 * 3, [1, 1, 1]);
+        assert_eq!(c.fast_holds(h_big + 32 * 3, [1, 1, 1]), (true, Some(3)));
+        assert_eq!(c.fast_holds(h_sec + 32 * 4, [7, 7, 7]), (true, None));
+        assert_eq!(c.get_shared(h_sec + 32 * 4), [7, 7, 7]);
+
+        c.insert_at(h_sec + 32 * 5, None, [8, 8, 8]);
+        assert_eq!(c.snap().fast_holds(h_sec + 32 * 5, [8, 8, 8]), (true, None));
+        c.remove(h_sec + 32 * 4);
+        assert_eq!(c.get(h_sec + 32 * 4), [0, 0, 0]);
+
+        // Reconfiguring migrates secondary entries back to `pages`.
+        c.set_fast_ranges(&[(h_big, h_big_end)]);
+        assert_eq!(c.get(h_sec + 32 * 5), [8, 8, 8]);
     }
 }

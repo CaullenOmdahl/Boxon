@@ -743,3 +743,34 @@ fn pool_view_gpu_only_batch_coalesces_and_maintains_exact_runs() {
 
     h.mem.destroy_pool(pool).unwrap();
 }
+
+#[test]
+fn rising_single_views_cap_backward_run_updates_while_locate_span_stays_full() {
+    let h = harness(cfg());
+    let w = (0x10_0000_0000usize..1 << TITLE_ADDRESS_BITS)
+        .step_by(0x1000_0000)
+        .find_map(|a| reserve(Some(a), 16 * MIB).ok())
+        .unwrap();
+    let pool = h.mem.create_pool(Kind::GttCached, 8 * MIB, 4 * MIB).unwrap();
+    let a = w;
+
+    let s_before = h.mem.stats();
+    for i in 0..64u64 {
+        h.mem
+            .pool_view_gpu_only(pool, i * 64 * KIB, 64 * KIB, a + (i * 64 * KIB) as usize, None)
+            .unwrap();
+    }
+    let s_after = h.mem.stats();
+    let updates = s_after.run_updates - s_before.run_updates;
+    assert!(
+        updates <= 64 * 16,
+        "expected linear capped run updates (<= 1024), got {updates}"
+    );
+    assert_eq!(
+        h.mem.locate_span(a, 64 * 64 * KIB).map(|l| l.remaining),
+        Some(64 * 64 * KIB),
+        "locate_span must still traverse full contiguous span via committed_from"
+    );
+
+    h.mem.destroy_pool(pool).unwrap();
+}

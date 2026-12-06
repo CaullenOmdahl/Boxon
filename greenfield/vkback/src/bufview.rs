@@ -134,7 +134,15 @@ impl VulkanBackend {
             if self.hot_counts.record_addr_zero() {
                 self.note("buffer view of address 0 (null)", || format!("slot {index} len {len}"));
             }
-            self.write_null_slot(index);
+            let already_null = u64::from(index) < SLOT_STRIDES_COUNT
+                && !self.non_null_slots.contains(index)
+                && !had_buf
+                && entry == 0
+                && !self.image_slots.contains(index)
+                && !self.read_hooks.contains(index);
+            if !already_null {
+                self.write_null_slot(index);
+            }
             return false;
         }
         // A view that does not start on 4 bytes is no storage buffer the GPU can take (bound in

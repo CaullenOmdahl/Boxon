@@ -1127,7 +1127,7 @@ impl Memory {
         fixups.sort_unstable();
         fixups.dedup();
         for &at in fixups.iter().rev() {
-            self.set_runs_before(st, at);
+            self.set_runs_before_capped(st, at, None);
         }
     }
 

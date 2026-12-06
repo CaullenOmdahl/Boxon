@@ -23,6 +23,49 @@ pub(crate) enum Ensured {
     Failed,
 }
 
+/// Hysteresis gap (bytes) between tripping the residency spill/refuse line (`ov >= 0` or `og >= 0`)
+/// and draining `refused_slots` once memory drops back under the line.
+const ROOM_HYSTERESIS: i64 = 384 << 20;
+
+/// Computes `(over_vram, over_gtt)` in bytes (negative means under the line / headroom remains).
+///
+/// Uses a single budget-relative VRAM headroom (`max(budget / 8, 1.5 GiB)`) and a scaled
+/// render-target reserve (`min(budget / 10, 1.5 GiB)` minus existing render-target bytes), crediting
+/// all usable free device-local arena bytes across allocated blocks.
+pub(crate) fn compute_over_line(
+    vram_usage: u64,
+    vram_budget: u64,
+    gtt_usage: u64,
+    gtt_budget: u64,
+    targets: u64,
+    arena_free: u64,
+) -> (i64, i64) {
+    let vram_headroom = (vram_budget / 8).max(1536 << 20);
+    let vram_line = vram_budget.saturating_sub(vram_headroom);
+    let rt_reserve = (vram_budget / 10).min(1536 << 20);
+    let kept = rt_reserve.saturating_sub(targets);
+    let ov = (vram_usage + kept).saturating_sub(arena_free) as i64 - vram_line as i64;
+    let gtt_headroom = (gtt_budget / 10).max(2 << 30);
+    let gtt_line = gtt_budget.saturating_sub(gtt_headroom);
+    let og = if gtt_budget == 0 {
+        i64::MIN / 2
+    } else {
+        gtt_usage as i64 - gtt_line as i64
+    };
+    (ov, og)
+}
+
+/// Evaluates whether there is room for new VRAM textures, requiring `hysteresis` extra headroom to
+/// re-enable VRAM placement after having tripped the line.
+#[inline]
+pub(crate) fn room_with_hysteresis(was_room: bool, ov: i64, og: i64, hysteresis: i64) -> bool {
+    if was_room {
+        ov < 0 && og < 0
+    } else {
+        ov < -hysteresis && og < -hysteresis
+    }
+}
+
 impl VulkanBackend {
     /// Makes the image of a texture let go or refused, if there is room (or `force`: a copy needs
     /// it). False if it has none.
@@ -54,30 +97,16 @@ impl VulkanBackend {
     }
 
     /// How far the card's memory and the PC's (GTT) stand from their lines, in bytes (negative:
-    /// under), and the VRAM budget: the D3D12 path's `room`. In use counts the render-target
-    /// reserve (3 GiB less the render targets' bytes, `targets_room_kept`) and not the free space
-    /// in the image arena (its blocks stay allocated). The VRAM line leaves a quarter of the budget or 4 GiB free
-    /// (74 % of a 16 GB card), the GTT line a tenth or 2 GiB, whichever is more. GTT has a line too: with
-    /// every kind forced to GTT (`UMEM_PLACE=gtt`, before placement by attribute) the title's memory was GTT (about 11.7 of the stock TTM limit's 16 GB) and
-    /// command submission fails past it. `None`: no budget known.
+    /// under), and the VRAM budget: the D3D12 path's `room`.
     pub(crate) fn over_line(&self) -> Option<(i64, i64, u64)> {
         let tm = self.tm.as_ref()?;
-        // VRAM keeps a quarter of the budget or 4 GiB free (was a tenth or 2 GiB, as GTT still does): at 14.0 of
-        // 16.3 GB the compositor could no longer pin its framebuffer (kernel -ENOMEM) and the desktop froze
-        // (2026-11-28). Interim until the line covers all our VRAM (queue row 5, vram-2).
-        let line = |budget: u64, vram: bool| {
-            let free = if vram { (budget / 4).max(4 << 30) } else { (budget / 10).max(2 << 30) };
-            budget / 100 * 100u64.saturating_sub((free * 100).div_ceil(budget.max(1))).clamp(50, 90)
-        };
         let v = tm.m.budget(umem::Kind::Vram);
         let g = gtt_budget(tm);
         if v.heap_budget == 0 {
             return None;
         }
         // The bytes of render targets, depth and UAV textures, summed over every image at most once
-        // a second (the sum per call was 1.4 % of the renderer in the world, p28). Safe to be that
-        // stale: it only shrinks the 3 GB kept for targets (a heuristic of the D3D12 path's
-        // `room`); targets made within the second shift the line by their size at most.
+        // a second (the sum per call was 1.4 % of the renderer in the world, p28).
         let targets = match self.target_bytes.get() {
             (Some(at), b) if at.elapsed() < std::time::Duration::from_secs(1) => b,
             _ => {
@@ -86,12 +115,9 @@ impl VulkanBackend {
                 b
             }
         };
-        let kept = (3u64 << 30).saturating_sub(targets);
-        // (The free bytes of the card's blocks only: GTT blocks hold the textures spilled there, srclife.rs.)
-        let arena_free = self.arena.free_where(|ty| self.device_local(ty)).min(crate::arena::block());
-        let vram_line = line(v.heap_budget, true).min(11_900 << 20);
-        let ov = (v.heap_usage + kept).saturating_sub(arena_free) as i64 - vram_line as i64;
-        let og = if g.heap_budget == 0 { i64::MIN / 2 } else { g.heap_usage as i64 - line(g.heap_budget, false) as i64 };
+        // Credit all usable free bytes in device-local arena blocks (GTT blocks hold spilled textures).
+        let arena_free = self.arena.free_where(|ty| self.device_local(ty));
+        let (ov, og) = compute_over_line(v.heap_usage, v.heap_budget, g.heap_usage, g.heap_budget, targets, arena_free);
         Some((ov, og, v.heap_budget))
     }
 
@@ -106,12 +132,12 @@ impl VulkanBackend {
             return self.room_at.1;
         }
         self.arena.reclaim_empty(&self.d.dev, self.completed_serial());
-        let room = self.over_line().is_none_or(|(v, g, _)| v < 0 && g < 0);
+        let was_room = self.room_at.1;
+        let room = self.over_line().is_none_or(|(v, g, _)| room_with_hysteresis(was_room, v, g, ROOM_HYSTERESIS));
         // Room again: the refused slots are forgotten in Live's slot cache and written again from
         // title memory at the next Execute (`retry_slots`; not before: each refusal is a write,
-        // tex-r25 refused 3 million). boxon-gpu-vk sends a slot only when the title writes it
-        // (`descriptor::sent`); without the retry they stayed null (heapsync/hs4: grass, trees).
-        if room && !self.room_at.1 {
+        // tex-r25 refused 3 million).
+        if room && !was_room {
             let refused: Vec<u64> = self.refused_slots.drain().collect();
             self.uncache.extend_from_slice(&refused);
             self.retry_slots.extend(refused);
@@ -276,4 +302,42 @@ pub(crate) fn gtt_budget(tm: &crate::tmem::TitleMemory) -> umem::Budget {
         g.heap_budget = g.heap_budget.min(c);
     }
     g
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{compute_over_line, room_with_hysteresis, ROOM_HYSTERESIS};
+
+    const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn budget_16gb_credits_arena_free_without_premature_spill() {
+        let (ov, og) = compute_over_line(
+            11_232 * MIB,
+            14_256 * MIB,
+            12_287 * MIB,
+            31_980 * MIB,
+            500 * MIB,
+            2_405 * MIB,
+        );
+        assert!(ov < 0, "16 GB GPU with 2.4 GB arena free must remain under VRAM line (ov={ov})");
+        assert!(og < 0, "GTT with ~20 GB headroom must remain under GTT line (og={og})");
+    }
+
+    #[test]
+    fn multi_block_arena_free_is_not_clamped_to_single_block() {
+        let single_block = compute_over_line(12_000 * MIB, 14_256 * MIB, 0, 31_980 * MIB, 1_536 * MIB, 256 * MIB).0;
+        let multi_block = compute_over_line(12_000 * MIB, 14_256 * MIB, 0, 31_980 * MIB, 1_536 * MIB, 2_048 * MIB).0;
+        assert_eq!(single_block - multi_block, ((2_048 - 256) * MIB) as i64);
+        assert!(multi_block < 0);
+    }
+
+    #[test]
+    fn hysteresis_prevents_retry_oscillation() {
+        assert!(room_with_hysteresis(true, -1, -1, ROOM_HYSTERESIS));
+        assert!(!room_with_hysteresis(true, 0, -1_000_000, ROOM_HYSTERESIS));
+        assert!(!room_with_hysteresis(false, -(100 * MIB as i64), -1_000_000_000, ROOM_HYSTERESIS));
+        assert!(!room_with_hysteresis(false, -ROOM_HYSTERESIS, -1_000_000_000, ROOM_HYSTERESIS));
+        assert!(room_with_hysteresis(false, -ROOM_HYSTERESIS - 1, -ROOM_HYSTERESIS - 1, ROOM_HYSTERESIS));
+    }
 }

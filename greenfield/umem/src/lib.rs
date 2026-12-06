@@ -1229,19 +1229,24 @@ impl Memory {
         Ok((removed, left_ms))
     }
 
+    const MAX_RUN_BACKWALK: usize = 16;
+
     /// Brings the `run` of the mappings that end at `at` (and of those that run into them) up to
-    /// date after the mappings from `at` on changed. Walks back while the runs change: a pool
-    /// filled 64 KiB view by view in rising order rewrites every earlier view of its chunk each
-    /// time (quadratic in views per chunk; counted in `Stats::run_updates`).
+    /// date after the mappings from `at` on changed. Walks back while the runs change. Passing
+    /// `max_steps = Some(k)` bounds extending walks to `k` mappings (`O(1)` per unbatched rising
+    /// view; `locate_span` hops seamlessly via `committed_from` beyond `run`), while shrinks
+    /// (`run < m.run`) are never truncated.
     fn set_runs_before(&self, st: &mut State, at: usize) {
+        self.set_runs_before_capped(st, at, Some(Self::MAX_RUN_BACKWALK));
+    }
+
+    fn set_runs_before_capped(&self, st: &mut State, at: usize, max_steps: Option<usize>) {
         let _t = crate::span!("book set_runs_before");
-        // Per chunk. Runs across chunks made this walk go back over whole title regions:
-        // 154M rewrites for 487k mappings in vk53. `locate_span` looks across chunks only for a view longer than
-        // its run (`locate_span`).
         let mut next = st.maps.get(&at).map(|m| (m.chunk, m.chunk_off, m.run));
         let mut at = at;
+        let mut steps = 0usize;
         loop {
-            let Some((&ms, m)) = st.maps.range(..at).next_back() else { return };
+            let Some((&ms, m)) = st.maps.range_mut(..at).next_back() else { return };
             if ms + m.len as usize != at {
                 return;
             }
@@ -1249,13 +1254,16 @@ impl Memory {
             if run == m.run {
                 return;
             }
-            let m = st.maps.get_mut(&ms).unwrap();
+            if run > m.run && max_steps.is_some_and(|cap| steps >= cap) {
+                return;
+            }
             m.run = run;
             for &(r, _, _) in &m.recs {
                 self.lookup.set_run(r, run);
             }
             next = Some((m.chunk, m.chunk_off, run));
             st.stats.run_updates += 1;
+            steps += 1;
             at = ms;
         }
     }

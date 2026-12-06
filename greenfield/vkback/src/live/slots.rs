@@ -5,6 +5,8 @@
 use super::*;
 
 const PARALLEL_SLOTS_MIN: usize = 1024;
+const MAX_PREP_THREADS: usize = 8;
+const MAX_PREP_WORKERS: usize = MAX_PREP_THREADS - 1;
 
 /// Canonical sentinel stored in `SlotCache` for any non-view descriptor (`words[0] != VIEW_TAG`).
 /// Must be non-zero (`!= [0; 3]`, which `Paged::pages` reserves for unset slots) and distinct from `VIEW_TAG`.
@@ -21,6 +23,7 @@ pub(super) enum ChunkItem {
     HitHook { addr: u64, idx: u32 },
     Buf { addr: u64, fidx: u32, words: [u32; 3], index: u32, kind: u32, cbv: bool, twin: bool, buf_addr: u64, len: u64, entry: u32 },
     Null { addr: u64, fidx: Option<u32>, words: [u32; 3] },
+    AddrZero { addr: u64, fidx: Option<u32>, words: [u32; 3], len: u64 },
     Fallback { slot_idx: u32, hits_before: u64 },
 }
 
@@ -130,7 +133,11 @@ fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: us
             continue;
         }
         if let Some((address, size)) = frame::views::decode_constant_words(r.words) {
-            if snap.fast_aside && address != 0 && address % snap.view_align == 0 {
+            if address == 0 {
+                items.push(ChunkItem::AddrZero { addr: r.addr, fidx, words: r.words, len: u64::from(size) });
+                continue;
+            }
+            if snap.fast_aside && address % snap.view_align == 0 {
                 if let Some(idx) = pure_fast_idx(snap, fidx) {
                     buf_count += 1;
                     items.push(ChunkItem::Buf {
@@ -156,7 +163,11 @@ fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: us
             frame::views::ResolvedRef::Placed { unordered, resource, rest, address }
                 if rest[1] != crate::viewdesc::SRV_STRUCTURE && resource[0] == 1 =>
             {
-                if snap.fast_aside && address != 0 && address % snap.view_align == 0 {
+                if address == 0 {
+                    items.push(ChunkItem::AddrZero { addr: r.addr, fidx, words: r.words, len: 0 });
+                    continue;
+                }
+                if snap.fast_aside && address % snap.view_align == 0 {
                     if let Some(idx) = pure_fast_idx(snap, fidx) {
                         let rsize = u64::from(resource[4]) | u64::from(resource[5]) << 32;
                         let desc: [u32; 10] = rest[..10].try_into().unwrap();
@@ -186,7 +197,11 @@ fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: us
                 items.push(ChunkItem::Fallback { slot_idx: (base_idx + i) as u32, hits_before: hits });
             }
             frame::views::ResolvedRef::Borrowed(&frame::views::View::Constant { address, size }) => {
-                if snap.fast_aside && address != 0 && address % snap.view_align == 0 {
+                if address == 0 {
+                    items.push(ChunkItem::AddrZero { addr: r.addr, fidx, words: r.words, len: u64::from(size) });
+                    continue;
+                }
+                if snap.fast_aside && address % snap.view_align == 0 {
                     if let Some(idx) = pure_fast_idx(snap, fidx) {
                         buf_count += 1;
                         items.push(ChunkItem::Buf {
@@ -209,6 +224,7 @@ fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: us
             frame::views::ResolvedRef::Borrowed(frame::views::View::Shader { resource, desc: Some(d) })
                 if d[1] == 1 =>
             {
+                let mut zero_addr = false;
                 if snap.fast_aside {
                     if let (Some(idx), Some(&(base, rsize))) = (pure_fast_idx(snap, fidx), snap.buffers.get(resource)) {
                         let (first, num, stride, raw) = crate::viewdesc::buffer(true, d);
@@ -216,7 +232,9 @@ fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: us
                             let (esize, entry) = if raw { (4u64, 1u32) } else { (u64::from(stride), stride) };
                             if let Some(off) = first.checked_mul(esize) {
                                 if let Some(at) = base.checked_add(off) {
-                                    if at != 0 && at % snap.view_align == 0 {
+                                    if at == 0 {
+                                        zero_addr = true;
+                                    } else if at % snap.view_align == 0 {
                                         let len = num.saturating_mul(esize).min(rsize.saturating_sub(off));
                                         buf_count += 1;
                                         items.push(ChunkItem::Buf {
@@ -238,11 +256,16 @@ fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: us
                         }
                     }
                 }
-                items.push(ChunkItem::Fallback { slot_idx: (base_idx + i) as u32, hits_before: hits });
+                if zero_addr {
+                    items.push(ChunkItem::AddrZero { addr: r.addr, fidx, words: r.words, len: 0 });
+                } else {
+                    items.push(ChunkItem::Fallback { slot_idx: (base_idx + i) as u32, hits_before: hits });
+                }
             }
             frame::views::ResolvedRef::Borrowed(frame::views::View::Unordered { resource, desc: Some(d), .. })
                 if d[1] == 1 =>
             {
+                let mut zero_addr = false;
                 if snap.fast_aside {
                     if let (Some(idx), Some(&(base, rsize))) = (pure_fast_idx(snap, fidx), snap.buffers.get(resource)) {
                         let (first, num, stride, raw) = crate::viewdesc::buffer(false, d);
@@ -250,7 +273,9 @@ fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: us
                             let (esize, entry) = if raw { (4u64, 1u32) } else { (u64::from(stride), stride) };
                             if let Some(off) = first.checked_mul(esize) {
                                 if let Some(at) = base.checked_add(off) {
-                                    if at != 0 && at % snap.view_align == 0 {
+                                    if at == 0 {
+                                        zero_addr = true;
+                                    } else if at % snap.view_align == 0 {
                                         let len = num.saturating_mul(esize).min(rsize.saturating_sub(off));
                                         buf_count += 1;
                                         items.push(ChunkItem::Buf {
@@ -272,7 +297,11 @@ fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: us
                         }
                     }
                 }
-                items.push(ChunkItem::Fallback { slot_idx: (base_idx + i) as u32, hits_before: hits });
+                if zero_addr {
+                    items.push(ChunkItem::AddrZero { addr: r.addr, fidx, words: r.words, len: 0 });
+                } else {
+                    items.push(ChunkItem::Fallback { slot_idx: (base_idx + i) as u32, hits_before: hits });
+                }
             }
             frame::views::ResolvedRef::Stale => {
                 items.push(ChunkItem::Null { addr: r.addr, fidx, words: r.words });
@@ -292,7 +321,7 @@ struct SlotPrepJob {
     slots_ptr: usize,
     slots_len: usize,
     n_workers: usize,
-    ranges: [(usize, usize); 3],
+    ranges: [(usize, usize); MAX_PREP_WORKERS],
     out_ptr: usize,
 }
 
@@ -315,7 +344,7 @@ impl SlotPrepPool {
                 slots_ptr: 0,
                 slots_len: 0,
                 n_workers: 0,
-                ranges: [(0, 0); 3],
+                ranges: [(0, 0); MAX_PREP_WORKERS],
                 out_ptr: 0,
             }),
             wake: std::sync::Condvar::new(),
@@ -323,7 +352,10 @@ impl SlotPrepPool {
             done_lock: std::sync::Mutex::new(()),
             done_cv: std::sync::Condvar::new(),
         });
-        for worker_idx in 0..3usize {
+        let spawn_workers = std::thread::available_parallelism()
+            .map_or(MAX_PREP_WORKERS, |n| n.get().saturating_sub(1))
+            .clamp(1, MAX_PREP_WORKERS);
+        for worker_idx in 0..spawn_workers {
             let p = Arc::clone(&pool);
             let _ = std::thread::Builder::new()
                 .name(format!("vkback-slot{worker_idx}"))
@@ -351,7 +383,7 @@ impl SlotPrepPool {
                             prepare_slots_chunk(snap, &slots[a..b], a)
                         }));
                         if let Ok(chunk) = res {
-                            // SAFETY: `worker_idx < n_workers <= 3` and each worker writes only its disjoint slot before signaling completion.
+                            // SAFETY: `worker_idx < n_workers <= MAX_PREP_WORKERS` and each worker writes only its disjoint slot before signaling completion.
                             unsafe { *(out_ptr as *mut Option<ChunkOut>).add(worker_idx) = Some(chunk) };
                         }
                         if p.done_count.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1 == n_workers {
@@ -367,15 +399,18 @@ impl SlotPrepPool {
 
 pub(super) fn prepare_slots_parallel(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], threads: usize) -> Vec<ChunkOut> {
     static POOL: std::sync::OnceLock<Arc<SlotPrepPool>> = std::sync::OnceLock::new();
-    let n_chunks = threads.clamp(1, 4).min(slots.len().div_ceil(256).max(1));
+    let max_threads = std::thread::available_parallelism()
+        .map_or(MAX_PREP_THREADS, |n| n.get())
+        .clamp(2, MAX_PREP_THREADS);
+    let n_chunks = threads.clamp(1, max_threads).min(slots.len().div_ceil(256).max(1));
     if n_chunks <= 1 {
         return vec![prepare_slots_chunk(snap, slots, 0)];
     }
     let chunk_len = slots.len().div_ceil(n_chunks);
-    let mut ranges = [(0usize, 0usize); 4];
+    let mut ranges = [(0usize, 0usize); MAX_PREP_THREADS];
     let mut actual_chunks = 0usize;
     let mut start = 0usize;
-    while start < slots.len() && actual_chunks < 4 {
+    while start < slots.len() && actual_chunks < MAX_PREP_THREADS {
         let end = (start + chunk_len).min(slots.len());
         ranges[actual_chunks] = (start, end);
         actual_chunks += 1;
@@ -387,7 +422,7 @@ pub(super) fn prepare_slots_parallel(snap: &SlotPrepSnap<'_>, slots: &[SlotRead]
     let n_workers = actual_chunks - 1;
     let pool = POOL.get_or_init(SlotPrepPool::new);
     let _dispatch = pool.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
-    let mut worker_out: [Option<ChunkOut>; 3] = [None, None, None];
+    let mut worker_out: [Option<ChunkOut>; MAX_PREP_WORKERS] = std::array::from_fn(|_| None);
     pool.done_count.store(0, std::sync::atomic::Ordering::Release);
     {
         let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -395,7 +430,7 @@ pub(super) fn prepare_slots_parallel(snap: &SlotPrepSnap<'_>, slots: &[SlotRead]
         st.slots_ptr = slots.as_ptr() as usize;
         st.slots_len = slots.len();
         st.n_workers = n_workers;
-        st.ranges.copy_from_slice(&ranges[1..4]);
+        st.ranges.copy_from_slice(&ranges[1..MAX_PREP_THREADS]);
         st.out_ptr = worker_out.as_mut_ptr() as usize;
         st.epoch += 1;
     }
@@ -506,15 +541,13 @@ impl Live {
     fn slot_reads_inner(&mut self, slots: &[SlotRead], seq: u64) {
         self.ev_counts[4] += slots.len() as u64;
         if self.trace.is_none() && self.be.direct {
-            if let Some(&(s, e)) = self.be.view_heaps.iter().max_by_key(|&&(s, e)| e - s) {
-                self.slot_cache.set_fast_range(s, e);
-            }
+            self.slot_cache.set_fast_ranges(&self.be.view_heaps);
             if slots.len() >= PARALLEL_SLOTS_MIN
                 && self.be.live
                 && self.be.watch.is_none()
                 && self.be.slot_dbg.is_empty()
             {
-                let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 4);
+                let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, MAX_PREP_THREADS);
                 let fast_aside = self.be.can_fast_aside_buf();
                 self.be.stride_zeros_owed();
                 let chunks = {
@@ -577,7 +610,10 @@ impl Live {
             for (ii, item) in items.iter().enumerate() {
                 if ii + 8 < m {
                     let na = match items[ii + 8] {
-                        ChunkItem::Buf { addr, .. } | ChunkItem::Null { addr, .. } | ChunkItem::HitHook { addr, .. } => addr,
+                        ChunkItem::Buf { addr, .. }
+                        | ChunkItem::Null { addr, .. }
+                        | ChunkItem::AddrZero { addr, .. }
+                        | ChunkItem::HitHook { addr, .. } => addr,
                         ChunkItem::Fallback { slot_idx, .. } => slots[slot_idx as usize].addr,
                     };
                     self.slot_cache.prefetch(na);
@@ -621,6 +657,11 @@ impl Live {
                     ChunkItem::Null { addr, fidx, words } => {
                         if self.be.write_not_a_view_slot(addr, fidx, words) {
                             self.slot_cache.insert_at(addr, fidx, cache_words_for(words));
+                        }
+                    }
+                    ChunkItem::AddrZero { addr, fidx, words, len } => {
+                        if self.be.write_addr_zero_slot(addr, fidx, len) {
+                            self.slot_cache.insert_at(addr, fidx, words);
                         }
                     }
                     ChunkItem::Fallback { slot_idx, hits_before } => {
@@ -683,7 +724,12 @@ impl Live {
                                 continue;
                             }
                         } else if let Some((address, size)) = frame::views::decode_constant_words(r.words) {
-                            if fast_aside && address != 0 && address % view_align == 0 {
+                            if address == 0 {
+                                if self.be.write_addr_zero_slot(r.addr, fidx, u64::from(size)) {
+                                    self.slot_cache.insert_at(r.addr, fidx, r.words);
+                                    continue;
+                                }
+                            } else if fast_aside && address % view_align == 0 {
                                 if let Some(idx) = fidx {
                                     if self.be.write_aligned_buf_aside(r.addr, idx, 0, true, false, address, u64::from(size), 0) {
                                         self.slot_cache.insert_at(r.addr, fidx, r.words);
@@ -1173,5 +1219,50 @@ mod tests {
         assert!(cache.fast_holds(a_paged, cache_words_for([0, 0, 0])).0);
         // Any real VIEW_TAG misses canonical non-view entry and evicts cleanly.
         assert!(!cache.fast_holds(a_fast, cache_words_for([VIEW_TAG, 7, 1])).0);
+    }
+
+    #[test]
+    fn address_zero_cbv_emits_addr_zero_instead_of_fallback() {
+        let heap_start = 0x1_0000_0000u64;
+        let heap_slots = 64u32;
+        let heap_end = heap_start + u64::from(heap_slots) * 32;
+        let mut cache = crate::slotcache::SlotCache::default();
+        cache.set_fast_range(heap_start, heap_end);
+
+        let table = ViewTable::default();
+        let buffers = HashMap::default();
+        let stale_words = HashMap::default();
+        let read_hooks = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let image_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let view_heaps = vec![(heap_start, heap_end)];
+        let snap = SlotPrepSnap {
+            slot_cache: cache.snap(),
+            stale_words: &stale_words,
+            table: &table,
+            view_heaps: &view_heaps,
+            buffers: &buffers,
+            read_hooks: &read_hooks,
+            image_slots: &image_slots,
+            heap_slots,
+            strides_cap: u64::from(heap_slots),
+            view_align: 4,
+            fast_aside: true,
+            index_slots: true,
+        };
+
+        let size = 64u32;
+        let payload = u64::from(size) << 47;
+        let zero_cbv_words = [VIEW_TAG, payload as u32, ((payload >> 32) as u32) | (1 << 30)];
+        let addr = heap_start + 32;
+        let out = prepare_slots_chunk(&snap, &[SlotRead { addr, words: zero_cbv_words }], 0);
+        assert_eq!(
+            out.items,
+            vec![ChunkItem::AddrZero {
+                addr,
+                fidx: Some(1),
+                words: zero_cbv_words,
+                len: u64::from(size),
+            }]
+        );
     }
 }

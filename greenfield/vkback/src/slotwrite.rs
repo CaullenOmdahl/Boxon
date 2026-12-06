@@ -103,9 +103,7 @@ impl VulkanBackend {
     pub(crate) fn rebuild_view_heaps(&mut self) {
         self.view_heaps = self.heaps.values().filter(|h| h.kind == 0).map(|h| (h.start, h.start + u64::from(h.count) * 32)).collect();
         self.hot_counts.clear_view_heap();
-        if let Some(&(s, e)) = self.view_heaps.iter().max_by_key(|&&(s, e)| e - s) {
-            self.view_addr.set_fast_range(s, e);
-        }
+        self.view_addr.set_fast_ranges(&self.view_heaps);
     }
 
     /// Shared hook dispatch when a live in-list op actually reads slot `index` (`!index_slots`).
@@ -680,14 +678,8 @@ impl VulkanBackend {
         self.hot_counts.inc_write_view();
     }
 
-    /// Fast path for `ResolvedRef::NotAView` / `Stale` (`live/slots.rs`): avoids building `SlotView`,
-    /// closure overhead in `write_slot`, and redundant `Job::Null` writes when the slot is already null.
     #[inline]
-    pub(crate) fn write_not_a_view_slot(&mut self, addr: u64, fast_idx: Option<u32>, words: [u32; 3]) -> bool {
-        if self.watch.is_some() {
-            return false;
-        }
-        let index = fast_idx.or_else(|| self.slot_index(addr));
+    fn write_nullish_fast_body(&mut self, addr: u64, index: Option<u32>) {
         if self.precise && !self.direct {
             if !self.index_slots {
                 self.cur_reads.insert(addr);
@@ -695,9 +687,6 @@ impl VulkanBackend {
             if self.epoch_reads.contains(&addr) {
                 self.conflict = true;
             }
-        }
-        if self.hot_counts.record_not_a_view() {
-            self.note("slot is not a view", || format!("{addr:#x} {words:x?}"));
         }
         if let Some(index) = index {
             if !self.image_slots.contains(index)
@@ -724,6 +713,35 @@ impl VulkanBackend {
             }
         }
         self.end_fast_slot(addr);
+    }
+
+    /// Fast path for `ResolvedRef::NotAView` / `Stale` (`live/slots.rs`): avoids building `SlotView`,
+    /// closure overhead in `write_slot`, and redundant `Job::Null` writes when the slot is already null.
+    #[inline]
+    pub(crate) fn write_not_a_view_slot(&mut self, addr: u64, fast_idx: Option<u32>, words: [u32; 3]) -> bool {
+        if self.watch.is_some() {
+            return false;
+        }
+        let index = fast_idx.or_else(|| self.slot_index(addr));
+        if self.hot_counts.record_not_a_view() {
+            self.note("slot is not a view", || format!("{addr:#x} {words:x?}"));
+        }
+        self.write_nullish_fast_body(addr, index);
+        true
+    }
+
+    /// Fast path for address-0 buffer/CBV views (`live/slots.rs`), avoiding serial fallback bailouts
+    /// and eliding redundant `Job::Null` writes when the slot is already null.
+    #[inline]
+    pub(crate) fn write_addr_zero_slot(&mut self, addr: u64, fast_idx: Option<u32>, len: u64) -> bool {
+        if self.watch.is_some() {
+            return false;
+        }
+        let index = fast_idx.or_else(|| self.slot_index(addr));
+        if self.hot_counts.record_addr_zero() {
+            self.note("buffer view of address 0 (null)", || format!("slot {index:?} len {len}"));
+        }
+        self.write_nullish_fast_body(addr, index);
         true
     }
 
