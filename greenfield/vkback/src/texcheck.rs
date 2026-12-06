@@ -43,7 +43,7 @@ impl VulkanBackend {
                 i += 1;
                 let (Some(img), Some(info)) = (self.images.get(&id).copied(), self.fill_info.get(&id).cloned()) else { continue };
                 let n0 = work.len();
-                if !matches!(self.gpu_fill_prepare(&img, &info, &mut temps, &mut work, false, true), Ok(crate::fill::Prepared::Yes)) || work.len() != n0 + 1 {
+                if !matches!(self.gpu_fill_prepare(&img, &info, None, &mut temps, &mut work, false, true), Ok(crate::fill::Prepared::Yes)) || work.len() != n0 + 1 {
                     failed += 1;
                     continue;
                 }

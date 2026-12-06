@@ -257,10 +257,19 @@ impl VulkanBackend {
             // Not written: the live side must not take these words for written (`slot_cache`).
             return Exit::Uncached;
         };
+        let is_tex_srv = matches!(
+            view,
+            View::Shader { desc: Some(d), .. } if d[1] != 1
+        ) || matches!(
+            view,
+            View::Placed { unordered: false, resource: r, desc: d, .. } if r[0] != 1 && d[1] != 1
+        );
+        let prev_srv = self.pin_prev_srv(index, is_tex_srv);
         // What the slot showed before this write (`supersede_placed`, the idle sweep, twins). A view
         // that cannot be made below reads as null, not as the slot's previous view, as boxon-gpu-vk's
         // `HostHeap::make_at` (descriptor/host.rs: `if kept.is_none() { null_for(view, ..) }`).
         self.slot_reset(index);
+        let mut slot_inner = || -> Exit {
         self.slot_writes.0 += 1;
         // Replay statistics only: a set of every slot ever written was a cache miss per write live.
         if !self.live && !self.written.insert(index) {
@@ -535,7 +544,8 @@ impl VulkanBackend {
             // view's minLod (VK_EXT_image_view_min_lod), else the first level rounds down to it. A streaming
             // title clamps sampling above the levels it has not loaded yet: their memory holds other bytes.
             let mut min_lod = 0;
-            let clamp = if srv { (viewdesc::srv_min_lod(desc) - img.base as f32).max(0.0) } else { 0.0 };
+            let partial_lod = if srv { self.life.partial_min_lod.get(&img.image).copied().unwrap_or(0) as f32 } else { 0.0 };
+            let clamp = if srv { (viewdesc::srv_min_lod(desc).max(partial_lod) - img.base as f32).max(0.0) } else { 0.0 };
             if clamp > 0.0 {
                 let fixed = |v: f32| (v * 256.0) as i64;
                 if fixed(clamp) > fixed((mip + mips).saturating_sub(1) as f32) {
@@ -593,8 +603,8 @@ impl VulkanBackend {
                 // Before `hold_new`: a slot held null now shows the image later without a write.
                 self.texback_slot(index, (!srv).then_some(resource));
                 // An image made while earlier batches may still run shows only once they ran
-                // (devlost-3, `hold_new`; boxon-gpu-vk show_new_later): null until then.
-                if self.hold_new(v.addr, index, im) {
+                // (devlost-3, `hold_new`; boxon-gpu-vk show_new_later): keep prior SRV or null until then.
+                if self.hold_new_keep_prev(v.addr, index, im, prev_srv) {
                     self.pf_count("be:   hold_new held a new image's slot (count only)");
                     return Exit::Own("hold_new: uncached there, written again once the GPU passed the batches sent before the image (arena.later)");
                 }
@@ -613,6 +623,10 @@ impl VulkanBackend {
                 Exit::Retry
             }
         }
+        };
+        let inner_exit = slot_inner();
+        self.unpin_prev_srv(prev_srv);
+        inner_exit
     };
         let exit = body();
         self.slot_exit(v.addr, exit);
@@ -879,7 +893,8 @@ impl VulkanBackend {
         let orig_mip = mip;
         let vfmt = if desc[0] == 0 || img.depth { img.fmt } else { fmt::dxgi(desc[0], false).map_or(img.fmt, |f| f.0) };
         let mut min_lod = 0;
-        let clamp = if srv { (viewdesc::srv_min_lod(desc) - img.base as f32).max(0.0) } else { 0.0 };
+        let partial_lod = if srv { self.life.partial_min_lod.get(&img.image).copied().unwrap_or(0) as f32 } else { 0.0 };
+        let clamp = if srv { (viewdesc::srv_min_lod(desc).max(partial_lod) - img.base as f32).max(0.0) } else { 0.0 };
         if clamp > 0.0 {
             let fixed = |v: f32| (v * 256.0) as i64;
             if fixed(clamp) > fixed((mip + mips).saturating_sub(1) as f32) {
@@ -899,7 +914,11 @@ impl VulkanBackend {
         let key = if srv { Some(key) } else { self.uav_key(key, img.fmt, &img.desc) }?;
         let view = self.view_for(key, img.depth, srv).ok()?;
 
-        let index = self.begin_fast_slot(addr, Some(index))?;
+        let prev_srv = self.pin_prev_srv(index, srv);
+        let Some(index) = self.begin_fast_slot(addr, Some(index)) else {
+            self.unpin_prev_srv(prev_srv);
+            return None;
+        };
         if self.buffer_slots.remove(index) {
             self.stride_owed = Some(index);
             self.stride_zeros_owed();
@@ -909,11 +928,13 @@ impl VulkanBackend {
         }
         let binding = if srv { 0 } else { 1 };
         self.texback_slot(index, (!srv).then_some(resource));
-        if self.hold_new(addr, index, Some(img.image)) {
+        if self.hold_new_keep_prev(addr, index, Some(img.image), prev_srv) {
+            self.unpin_prev_srv(prev_srv);
             self.pf_count("be:   hold_new held a new image's slot (count only)");
             self.end_fast_slot(addr);
             return Some(false);
         }
+        self.unpin_prev_srv(prev_srv);
         let blob = self.img_blob(binding, view);
         self.queue_desc(binding, index, &blob);
         self.show_image(index, Some(img.image));
@@ -1001,6 +1022,38 @@ impl VulkanBackend {
     pub fn retry_dropped(&mut self, addr: u64, why: &str) {
         self.slot_retry.done(addr);
         self.note(why, || format!("{addr:#x}"));
+    }
+
+    /// Temporarily pins the previously shown SRV image at `index` across `slot_reset` so `hold_new`
+    /// can keep it alive instead of flashing null when a replacement image isn't ready yet.
+    #[inline]
+    fn pin_prev_srv(&mut self, index: u32, srv: bool) -> Option<vk::Image> {
+        if !srv || !self.image_slots.contains(index) {
+            return None;
+        }
+        let raw = self.shown.0.get(index as usize).copied().unwrap_or(0);
+        if raw == 0 {
+            return None;
+        }
+        *self.shown.1.entry(raw).or_insert(0) += 1;
+        Some(<vk::Image as vk::Handle>::from_raw(raw))
+    }
+
+    /// Releases the temporary reference added by [`Self::pin_prev_srv`], retiring any
+    /// superseded image once its final active slot pin drops to zero.
+    #[inline]
+    fn unpin_prev_srv(&mut self, prev: Option<vk::Image>) {
+        let Some(img) = prev else { return };
+        let raw = vk::Handle::as_raw(img);
+        if let Some(n) = self.shown.1.get_mut(&raw) {
+            *n -= 1;
+            if *n == 0 {
+                self.shown.1.remove(&raw);
+                if let Some((views, kept_img)) = self.kept_shown.remove(&raw) {
+                    self.retired.push((self.serial + 1, views, Some(kept_img)));
+                }
+            }
+        }
     }
 
     /// Before a slot is written (`write_view`): what it showed goes (its image, twin, copy of an

@@ -17,7 +17,7 @@
 
 use crate::{img_bytes, VulkanBackend};
 use ash::vk;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 /// How long a copy's first page must have been unmapped before the copy goes: boxon-gpu-vk's
@@ -44,6 +44,51 @@ pub(crate) enum Place {
     None,
 }
 
+/// Bounded FIFO tracker mapping unmapped gap page numbers to waiting texture IDs.
+#[derive(Default)]
+pub(crate) struct GapTracker {
+    pages: HashMap<u64, Vec<u64>>,
+    order: VecDeque<u64>,
+}
+
+impl GapTracker {
+    pub(crate) fn record_with_cap(&mut self, page: u64, tex_id: Option<u64>, cap: usize) {
+        if !self.pages.contains_key(&page) {
+            while self.pages.len() >= cap {
+                let Some(oldest) = self.order.pop_front() else {
+                    break;
+                };
+                self.pages.remove(&oldest);
+            }
+            self.pages.insert(page, Vec::new());
+            self.order.push_back(page);
+        }
+        if let Some(id) = tex_id {
+            if let Some(ids) = self.pages.get_mut(&page) {
+                if !ids.contains(&id) && ids.len() < 8 {
+                    ids.push(id);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn record(&mut self, page: u64, tex_id: Option<u64>) {
+        self.record_with_cap(page, tex_id, GAP_PAGES_MAX);
+    }
+
+    pub(crate) fn take(&mut self, page: u64) -> Option<Vec<u64>> {
+        self.pages.remove(&page)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.pages.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.pages.is_empty()
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Life {
     /// The next `make_image` takes GTT memory (`Place::Gtt`), taken by it.
@@ -56,6 +101,10 @@ pub(crate) struct Life {
     pub(crate) gtt_room_at: Option<(Instant, bool)>,
     /// Last time `let_go_idle` ran an eviction/budget check.
     pub(crate) sweep_at: Option<Instant>,
+    /// Highest mapped mip level for partially-filled images whose top mips are unmapped.
+    pub(crate) partial_min_lod: HashMap<vk::Image, u32>,
+    /// Last `frame_no` in which each watched texture ID was refreshed.
+    pub(crate) last_refreshed_frame: HashMap<u64, u64>,
     /// Textures made in GTT, refused past both lines (counters).
     pub(crate) spilled: u64,
     pub(crate) refused_both: u64,
@@ -74,11 +123,9 @@ pub(crate) struct Life {
     pub(crate) partial_shape: [u64; 5],
     /// Copies whose source was a partly filled texture (counter).
     pub(crate) partial_copied: u64,
-    /// Parity question (CopyPageMappings applied at call time, not in queue order): the first unmapped page of each
-    /// fill that found a gap (title page number), until a remap report for it comes in stream order. Then: still
-    /// unmapped at the report (the report is the unmap: the fill, earlier in stream order, saw an unmap from its
-    /// future), or mapped (the page came later). Counters; the set is cut back at `GAP_PAGES_MAX`.
-    pub(crate) gap_seen: std::collections::HashSet<u64>,
+    /// Gap pages seen during partial fills, paired with waiting texture IDs for immediate wakeup
+    /// when `umem` maps those pages.
+    pub(crate) gaps: GapTracker,
     pub(crate) gap_unmap_ahead: u64,
     pub(crate) gap_mapped_later: u64,
 }
@@ -87,6 +134,7 @@ impl Life {
     /// `image` was freed (its memory goes back).
     pub(crate) fn image_freed(&mut self, image: vk::Image) {
         self.gtt.remove(&image);
+        self.partial_min_lod.remove(&image);
     }
 
     pub(crate) fn in_gtt(&mut self, image: vk::Image, bytes: u64) {
@@ -224,17 +272,22 @@ impl VulkanBackend {
         gone
     }
 
-    /// Remap reports (title ranges written, in stream order) against the gap pages fills saw (`Life::gap_seen`).
+    /// Remap reports (title ranges written, in stream order) against the gap pages fills saw (`Life::gaps`).
     pub(crate) fn gap_reports(&mut self, ranges: &[(u64, u64)]) {
-        if self.life.gap_seen.is_empty() {
+        if self.life.gaps.is_empty() {
             return;
         }
         const PAGE: u64 = crate::texwatch::PAGE;
         for &(start, len) in ranges {
             for p in start / PAGE..(start + len.max(1)).div_ceil(PAGE) {
-                if self.life.gap_seen.remove(&p) {
+                if let Some(waiting_ids) = self.life.gaps.take(p) {
                     if self.source_mapped(p * PAGE) {
                         self.life.gap_mapped_later += 1;
+                        for id in waiting_ids {
+                            if self.texw.watched(id) {
+                                self.texw.dirty.insert(id);
+                            }
+                        }
                     } else {
                         self.life.gap_unmap_ahead += 1;
                     }
@@ -268,12 +321,35 @@ impl VulkanBackend {
             "; partial fills by missing levels: only the largest {} a hole {} the tail too {} padding {} no layout {}; completed after <50 ms {} <250 {} <1 s {} <5 s {} later {} (at a time-only retry {}, named at the partial fill {}); went while partial: unnamed {} named {}; partly filled now: named {}; copies from a partly filled texture {}; gap pages reported later: still unmapped (an unmap ahead of the fill in stream order) {} mapped {} (waiting {})",
             l.partial_shape[0], l.partial_shape[1], l.partial_shape[2], l.partial_shape[3], l.partial_shape[4],
             w.partial_done[0], w.partial_done[1], w.partial_done[2], w.partial_done[3], w.partial_done[4], w.partial_done_timer, w.partial_done_named,
-            w.partial_never[0], w.partial_never[1], w.partial_named_now(|id| self.naming.contains_key(&id)), l.partial_copied, l.gap_unmap_ahead, l.gap_mapped_later, l.gap_seen.len()
+            w.partial_never[0], w.partial_never[1], w.partial_named_now(|id| self.naming.contains_key(&id)), l.partial_copied, l.gap_unmap_ahead, l.gap_mapped_later, l.gaps.len()
         );
         format!(
             "  texture life: in GTT {} (~{} MB; spilled {}, refused past both lines {}); copies whose first page is unmapped {n} (~{} MB), named {named} (~{} MB); let go for a source gone {} unnamed {} named ({} MB, {} slots nulled, {} slot writes kept null while gone); stale texture-seconds: no contents {:.0} ({} now), an older fill {:.0} ({} now), partial {:.0} ({} now); partial fills {} (reads skipped, nothing new mapped: {})",
             l.gtt.len(), gtt_b >> 20, l.spilled, l.refused_both, b >> 20, named_b >> 20, l.freed.0, l.freed.1, l.freed.2 >> 20, l.slots_nulled, l.still_gone,
             secs[0], now[0], secs[1], now[1], secs[2], now[2], self.texw.partial_fills, self.texw.partial_skipped
         ) + &parity
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GapTracker;
+
+    #[test]
+    fn gap_tracker_evicts_oldest_fifo_and_dedupes_waiters() {
+        let mut g = GapTracker::default();
+        g.record_with_cap(10, Some(100), 3);
+        g.record_with_cap(10, Some(100), 3); // dup tex_id ignored
+        g.record_with_cap(10, Some(101), 3);
+        g.record_with_cap(11, Some(102), 3);
+        g.record_with_cap(12, Some(103), 3);
+        // Fourth distinct page evicts oldest (10) while keeping 11 and 12.
+        g.record_with_cap(13, Some(104), 3);
+        assert_eq!(g.len(), 3);
+        assert!(g.take(10).is_none());
+        assert_eq!(g.take(11), Some(vec![102]));
+        assert_eq!(g.take(12), Some(vec![103]));
+        assert_eq!(g.take(13), Some(vec![104]));
+        assert!(g.is_empty());
     }
 }

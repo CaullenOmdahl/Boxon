@@ -131,6 +131,10 @@ impl VulkanBackend {
             let kept = if old == GPU_FILLED { self.fill_info.get(&id).cloned() } else { None };
             // A partly filled texture due by time alone: read again only if more of its memory is mapped now.
             let timer = self.texw.by_timer(id);
+            if !is_forced && !timer && self.life.last_refreshed_frame.get(&id) == Some(&self.frame_no) {
+                self.texw.dirty.insert(id);
+                continue;
+            }
             if let (true, Some(info)) = (timer, kept.as_ref()) {
                 let held = self.tm.as_ref().map_or(0, |t| t.backing_held(fill::address_of(info), fill::tiled_of(info)).iter().map(|r| r.1).sum());
                 if self.texw.partial_unchanged(id, held) {
@@ -149,10 +153,11 @@ impl VulkanBackend {
             match got {
                 Some((info, None)) if old == GPU_FILLED => {
                     let t1 = crate::tick::Tick::now();
-                    let prepared = self.gpu_fill_prepare(&img, &info, &mut temps, &mut work, true, true);
+                    let prepared = self.gpu_fill_prepare(&img, &info, Some(id), &mut temps, &mut work, true, true);
                     self.pf("tex:  of which fill prepare (runs, buffers)", t1);
                     match prepared {
                         Ok(fill::Prepared::Yes) => {
+                            self.life.last_refreshed_frame.insert(id, self.frame_no);
                             self.refreshed.0 += 1;
                             self.refreshed.1 += info.contents_bytes;
                             self.texw.refresh_bytes += info.contents_bytes;
@@ -280,7 +285,7 @@ impl VulkanBackend {
                 if let Some(info) = self.fill_info.get(&id).map(|i| (**i).clone()) {
                     // (The poll comes round to every texture again: a refusal needs no retry of
                     // its own here, only the count; refusals are counted in the prepare.)
-                    match self.gpu_fill_prepare(&img, &info, &mut temps, &mut work, false, true) {
+                    match self.gpu_fill_prepare(&img, &info, Some(id), &mut temps, &mut work, false, true) {
                         Ok(fill::Prepared::Yes) => {
                             self.refreshed.0 += 1;
                             self.refreshed.1 += info.contents_bytes;

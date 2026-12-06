@@ -550,7 +550,22 @@ impl crate::VulkanBackend {
         self.done_serial
     }
 
+    /// Like [`Self::hold_new_keep_prev`], falling back to writing a null descriptor.
+    #[allow(dead_code)]
     pub(crate) fn hold_new(&mut self, addr: u64, index: u32, image: Option<vk::Image>) -> bool {
+        self.hold_new_keep_prev(addr, index, image, None)
+    }
+
+    /// Holds back showing a freshly made image while earlier batches are still in flight. When
+    /// `prev_img` is a valid previously-shown SRV image for the same slot, preserves the prior
+    /// descriptor view and keeps `prev_img` alive instead of flashing null for 1+ frames.
+    pub(crate) fn hold_new_keep_prev(
+        &mut self,
+        addr: u64,
+        index: u32,
+        image: Option<vk::Image>,
+        prev_img: Option<vk::Image>,
+    ) -> bool {
         let Some(&made) = image.and_then(|i| self.arena.fresh.get(&i)) else { return false };
         if made == 0 || self.done_serial >= made {
             return false;
@@ -559,8 +574,19 @@ impl crate::VulkanBackend {
         if done >= made {
             return false;
         }
-        self.note("slot of an image made while batches sent before it ran: null until they ran (boxon-gpu-vk show_new_later)", || format!("{addr:#x}"));
-        self.write_null_slot(index);
+        if let Some(prev) = prev_img.filter(|&p| Some(p) != image && !self.arena.fresh.contains_key(&p)) {
+            self.note(
+                "slot of an image made while batches sent before it ran: kept previous image until they ran",
+                || format!("{addr:#x}"),
+            );
+            self.show_image(index, Some(prev));
+        } else {
+            self.note(
+                "slot of an image made while batches sent before it ran: null until they ran (boxon-gpu-vk show_new_later)",
+                || format!("{addr:#x}"),
+            );
+            self.write_null_slot(index);
+        }
         self.uncache.push(addr);
         self.arena.later.push((addr, made));
         true

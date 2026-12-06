@@ -74,6 +74,18 @@ fn partial_shape(info: &frame::texture::TextureInfo, pieces: &[(u64, u64, u64)])
     if held.iter().filter(|&&m| m <= smallest_missing).all(|m| missing.contains(m)) { 0 } else { 1 }
 }
 
+/// Returns the smallest held mip level whose byte range in `info` is completely free of
+/// `ZERO_PIECE` gaps in `pieces`. Returns `None` if `info` has no layout or all levels have gaps.
+pub(crate) fn first_mapped_mip(info: &frame::texture::TextureInfo, pieces: &[(u64, u64, u64)]) -> Option<u32> {
+    let levels = info.level_ranges()?;
+    let gap = |a: u64, b: u64| pieces.iter().any(|&(s, n, d)| d == ZERO_PIECE && s < b && a < s + n);
+    info.subresources
+        .iter()
+        .map(|s| s.mip)
+        .filter(|&m| levels.get(m as usize).is_some_and(|&(a, b)| a < b && !gap(a, b)))
+        .min()
+}
+
 /// The device address marking a piece of a texture that is not mapped (read from the zero buffer).
 const ZERO_PIECE: u64 = u64::MAX;
 
@@ -190,7 +202,7 @@ impl VulkanBackend {
                     let mut temps = vec![];
                     let mut rec = vec![];
                     let ts = crate::tick::Tick::now();
-                    let prepared = self.gpu_fill_prepare(img, &info, &mut temps, &mut rec, speculative, false)?;
+                    let prepared = self.gpu_fill_prepare(img, &info, Some(id), &mut temps, &mut rec, speculative, false)?;
                     self.pf("fill:  of which gpu_fill_prepare (first fills)", ts);
                     if !matches!(prepared, Prepared::Yes) {
                         for t in temps {
@@ -309,7 +321,7 @@ impl VulkanBackend {
     /// ring waits 0-171 against 276-291 ms per 45 s of stream-in, no frame change in that scene).
     /// `refill`: the texture has contents from an earlier fill (kept when none of its memory is mapped).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn gpu_fill_prepare(&mut self, img: &Img, info: &frame::texture::TextureInfo, temps: &mut Vec<dev::Buf>, rec: &mut Vec<FillWork>, defer: bool, refill: bool) -> Result<Prepared, String> {
+    pub(crate) fn gpu_fill_prepare(&mut self, img: &Img, info: &frame::texture::TextureInfo, tex_id: Option<u64>, temps: &mut Vec<dev::Buf>, rec: &mut Vec<FillWork>, defer: bool, refill: bool) -> Result<Prepared, String> {
         let frame::texture::Source::TitleMemory { address, tiled_bytes } = info.source else { return Ok(Prepared::Never) };
         if self.detile.0 == vk::Pipeline::null() || info.contents_bytes == 0 {
             return Ok(Prepared::Never);
@@ -327,7 +339,7 @@ impl VulkanBackend {
             let mut at = 0u64;
             let mut gap = None;
             while at < tiled_bytes {
-                let Some(l) = tm.locate(address + at).filter(|l| l.remaining != 0 && l.device_address % 4 == 0) else {
+                let Some(l) = tm.locate_span(address + at, tiled_bytes - at).filter(|l| l.remaining != 0 && l.device_address % 4 == 0) else {
                     if !partial {
                         gap = Some(at);
                         break;
@@ -363,10 +375,7 @@ impl VulkanBackend {
                     format!("{address:#x}+{at:#x} of {tiled_bytes:#x} fmt {} {}x{} {tl}", info.format, info.width, info.height)
                 });
                 if self.live {
-                    if self.life.gap_seen.len() >= crate::srclife::GAP_PAGES_MAX {
-                        self.life.gap_seen.clear();
-                    }
-                    self.life.gap_seen.insert((address + at) / crate::texwatch::PAGE);
+                    self.life.gaps.record((address + at) / crate::texwatch::PAGE, tex_id);
                 }
                 // The title may commit the rest later (it streams a chain in from its small levels). A refill of a
                 // texture none of whose memory is mapped keeps its last contents: the title streams a texture out by
@@ -384,7 +393,23 @@ impl VulkanBackend {
             // streaming a chain in from its small levels; or a smaller level too) (`Life::partial_shape`).
             let shape = partial_shape(info, &pieces);
             self.life.partial_shape[shape] += 1;
+            if let Some(m) = first_mapped_mip(info, &pieces).filter(|&m| m > 0) {
+                self.life.partial_min_lod.insert(img.image, m);
+            }
             pieces = self.zero_pieces(pieces)?;
+        } else if self.life.partial_min_lod.remove(&img.image).is_some() {
+            if let Some(id) = tex_id {
+                if let Some(slots) = self.img_slots.get(&id) {
+                    let heap = self.life.heap;
+                    for &s in slots {
+                        if self.slot_img.get(s as usize) == Some(&id) {
+                            let sa = heap + u64::from(s) * 32;
+                            self.uncache.push(sa);
+                            self.retry_slots.push(sa);
+                        }
+                    }
+                }
+            }
         }
         self.pf("fill:   of which umem pieces (locate per piece)", tl);
         // The runs depend only on the texture's shape: one GPU buffer of them per shape, kept, for
@@ -1011,5 +1036,29 @@ mod tests {
         }
         assert_eq!(checked, 8);
         assert!(rows_checked >= 2, "only {rows_checked} shapes took the row table");
+    }
+
+    #[test]
+    fn first_mapped_mip_detects_highest_mapped_level() {
+        let desc = ResourceDesc { dimension: 3, alignment: 0, width: 512, height: 512, depth_or_array: 1, mips: 0, format: 61, samples: 1, quality: 0, layout: 0x105, flags: 0 };
+        let info = TextureInfo::build(TexKey::Object(1), desc, Some(0x10000), None, 0).unwrap();
+        let levels = info.level_ranges().expect("tiled layout has level ranges");
+        let (m0_s, m0_e) = levels[0];
+        let (m1_s, m1_e) = levels[1];
+        assert!(levels.len() >= 2 && (m0_e <= m1_s || m1_e <= m0_s));
+        let total = info.tiled_bytes.unwrap();
+        assert_eq!(first_mapped_mip(&info, &[(0, total, 0x9000_0000)]), Some(0));
+        assert_eq!(
+            first_mapped_mip(
+                &info,
+                &[
+                    (0, m0_s, 0x9000_0000),
+                    (m0_s, m0_e - m0_s, ZERO_PIECE),
+                    (m0_e, total - m0_e, 0x9000_0000 + m0_e),
+                ],
+            ),
+            Some(1)
+        );
+        assert_eq!(first_mapped_mip(&info, &[(0, total, ZERO_PIECE)]), None);
     }
 }
