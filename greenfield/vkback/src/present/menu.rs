@@ -10,9 +10,14 @@ use crate::config_overlay::{MenuSnapshot, MiniHudMode, Tab, VISIBLE_ROWS};
 #[derive(Clone, Copy, Default)]
 pub struct HudStats {
     pub fps: f32,
+    pub avg_fps: f32,
+    pub p99_fps: f32,
     pub frame_ms: f32,
+    pub p99_ms: f32,
+    pub max_ms: f32,
     pub vram_used_mb: u64,
     pub vram_budget_mb: u64,
+    pub vram_peak_mb: u64,
 }
 
 /// Renders the corner Mini-HUD into `px` (cleared and resized as needed), returning
@@ -20,6 +25,7 @@ pub struct HudStats {
 pub fn render_mini_hud(
     mode: MiniHudMode,
     stats: HudStats,
+    frame_hist: &[f32],
     ew: u32,
     eh: u32,
     px: &mut Vec<u32>,
@@ -30,42 +36,191 @@ pub fn render_mini_hud(
     let s = scale(eh);
     let pad = 4 * s;
     let line_h = 9 * s;
-    let lines: Vec<String> = match mode {
-        MiniHudMode::Off => return None,
-        MiniHudMode::Compact => vec![format!(
-            "{:.1} FPS  {:.1}ms  VRAM {:.1}/{:.1}G",
+    let margin = eh / 40;
+
+    if mode == MiniHudMode::Compact {
+        let line = format!(
+            "{:.1} FPS  {:.1}ms  P99 {:.1}ms  VRAM {:.1}/{:.1}G",
             stats.fps,
             stats.frame_ms,
+            stats.p99_ms,
             stats.vram_used_mb as f32 / 1024.0,
             stats.vram_budget_mb as f32 / 1024.0,
-        )],
-        MiniHudMode::Detailed => vec![
-            format!("FPS: {:.1} ({:.2} ms)", stats.fps, stats.frame_ms),
-            format!(
-                "VRAM: {} / {} MiB",
-                stats.vram_used_mb, stats.vram_budget_mb
-            ),
-            format!(
-                "Mode: {}  Sharpen: {:.1}",
-                crate::config_overlay::present_mode().label(),
-                crate::config_overlay::sharpen(),
-            ),
-        ],
-    };
-    let max_chars = lines.iter().map(|l| l.chars().count()).max().unwrap_or(1) as u32;
-    let pw = max_chars * 6 * s + 2 * pad;
-    let ph = (lines.len() as u32) * line_h + 2 * pad;
-    let margin = eh / 40;
-    if pw + margin > ew || ph + margin > eh {
+        );
+        let pw = line.chars().count() as u32 * 6 * s + 2 * pad;
+        let ph = line_h + 2 * pad;
+        if pw + margin > ew || ph + margin > eh {
+            return None;
+        }
+        px.clear();
+        px.resize((pw * ph) as usize, premul(12, 15, 22, 205));
+        stroke_rect(px, pw, ph, 0, 0, pw, ph, s, premul(90, 145, 220, 210));
+        draw_text(px, pw, ph, pad, pad, s, &line, premul(236, 242, 250, 245));
+        return Some((margin, margin, pw, ph));
+    }
+
+    // Detailed live telemetry card: FPS/1% lows, 120-frame frametime graph, VRAM bar, active settings.
+    let cols = 42u32;
+    let header_h = 12 * s;
+    let graph_h = 28 * s;
+    let vram_bar_h = 4 * s;
+    let pw = (cols * 6 * s + 2 * pad).min(ew.saturating_sub(margin));
+    let ph = (header_h + pad + line_h * 2 + 2 * s + graph_h + 4 * s + line_h + vram_bar_h + 4 * s + line_h + pad)
+        .min(eh.saturating_sub(margin));
+    if pw < 24 * s || ph < header_h + graph_h + 20 * s || pw + margin > ew || ph + margin > eh {
         return None;
     }
+
+    let bg = premul(12, 15, 22, 215);
+    let border = premul(90, 145, 220, 220);
+    let header_bg = premul(22, 28, 40, 235);
+    let text_col = premul(236, 242, 250, 245);
+    let dim_col = premul(160, 174, 196, 225);
+    let accent_col = premul(130, 210, 255, 250);
+    let green = premul(74, 222, 128, 245);
+    let amber = premul(251, 191, 36, 245);
+    let red = premul(251, 113, 133, 245);
+
     px.clear();
-    px.resize((pw * ph) as usize, premul(14, 16, 22, 195));
-    stroke_rect(px, pw, ph, 0, 0, pw, ph, s, premul(90, 140, 210, 210));
-    let text_col = premul(235, 240, 250, 245);
-    for (i, line) in lines.iter().enumerate() {
-        draw_text(px, pw, ph, pad, pad + i as u32 * line_h, s, line, text_col);
+    px.resize((pw * ph) as usize, bg);
+    fill_rect(px, pw, ph, 0, 0, pw, header_h, header_bg);
+    stroke_rect(px, pw, ph, 0, 0, pw, ph, s, border);
+
+    // Header
+    draw_text(px, pw, ph, pad, 2 * s, s, "BOXON LIVE", accent_col);
+    let mode_tag = format!(
+        "{}x{} {}",
+        ew,
+        eh,
+        crate::config_overlay::present_mode().label().to_ascii_uppercase()
+    );
+    let tag_w = (mode_tag.chars().count() as u32) * 6 * s;
+    let tag_x = pw.saturating_sub(pad + tag_w);
+    if tag_x > pad + 11 * 6 * s {
+        draw_text(px, pw, ph, tag_x, 2 * s, s, &mode_tag, dim_col);
     }
+
+    // FPS / Avg / 1% Low + MS / P99 / Max
+    let mut y = header_h + pad;
+    let fps_col = if stats.fps >= 55.0 {
+        green
+    } else if stats.fps >= 30.0 {
+        amber
+    } else {
+        red
+    };
+    let fps_line = format!(
+        "FPS {:5.1}  AVG {:5.1}  1% {:5.1}",
+        stats.fps, stats.avg_fps, stats.p99_fps
+    );
+    draw_text(px, pw, ph, pad, y, s, &fps_line, fps_col);
+    y += line_h;
+
+    let ms_line = format!(
+        "MS {:5.2}   P99 {:5.1}  MAX {:5.1}",
+        stats.frame_ms, stats.p99_ms, stats.max_ms
+    );
+    draw_text(px, pw, ph, pad, y, s, &ms_line, text_col);
+    y += line_h + 2 * s;
+
+    // 120-frame rolling frametime graph with 16.7 ms (60 FPS) & 33.3 ms (30 FPS) reference lines
+    let graph_w = pw.saturating_sub(2 * pad);
+    if graph_w > 4 * s && graph_h > 4 * s {
+        let gx = pad;
+        let gy = y;
+        fill_rect(px, pw, ph, gx, gy, graph_w, graph_h, premul(8, 10, 15, 230));
+        stroke_rect(px, pw, ph, gx, gy, graph_w, graph_h, 1, premul(55, 70, 95, 210));
+
+        let inner_x = gx + 1;
+        let inner_y = gy + 1;
+        let inner_w = graph_w.saturating_sub(2);
+        let inner_h = graph_h.saturating_sub(2);
+        let ceil_ms = stats.max_ms.clamp(50.0, 100.0);
+
+        for (ref_ms, ref_col) in [
+            (16.67f32, premul(74, 222, 128, 70)),
+            (33.33f32, premul(251, 191, 36, 70)),
+        ] {
+            if ref_ms < ceil_ms && inner_h > 2 {
+                let h_px = ((ref_ms / ceil_ms) * inner_h as f32).round() as u32;
+                let ry = inner_y + inner_h.saturating_sub(h_px.max(1));
+                fill_rect(px, pw, ph, inner_x, ry, inner_w, 1, ref_col);
+            }
+        }
+
+        if !frame_hist.is_empty() && inner_w > 0 && inner_h > 0 {
+            let bar_w = (inner_w / 120).max(1);
+            let max_bars = (inner_w / bar_w) as usize;
+            let take_n = frame_hist.len().min(max_bars);
+            let slice = &frame_hist[frame_hist.len() - take_n..];
+            let start_x = inner_x + inner_w.saturating_sub(take_n as u32 * bar_w);
+            let fill_w = if bar_w > 1 { bar_w - 1 } else { 1 };
+            for (i, &dt) in slice.iter().enumerate() {
+                let frac = (dt / ceil_ms).clamp(0.0, 1.0);
+                let bh = ((frac * inner_h as f32).round() as u32).max(1);
+                let bx = start_x + i as u32 * bar_w;
+                let by = inner_y + inner_h.saturating_sub(bh);
+                let bar_col = if dt <= 16.7 {
+                    green
+                } else if dt <= 33.3 {
+                    amber
+                } else {
+                    red
+                };
+                fill_rect(px, pw, ph, bx, by, fill_w, bh, bar_col);
+            }
+        }
+    }
+    y += graph_h + 4 * s;
+
+    // VRAM usage + bar
+    let vram_line = format!(
+        "VRAM {} / {} MiB  PK {}",
+        stats.vram_used_mb, stats.vram_budget_mb, stats.vram_peak_mb
+    );
+    draw_text(px, pw, ph, pad, y, s, &vram_line, text_col);
+    y += line_h;
+
+    if graph_w > 4 * s {
+        fill_rect(px, pw, ph, pad, y, graph_w, vram_bar_h, premul(24, 30, 44, 230));
+        if stats.vram_budget_mb > 0 {
+            let frac = (stats.vram_used_mb as f32 / stats.vram_budget_mb as f32).clamp(0.0, 1.0);
+            let fill_w = ((frac * graph_w as f32).round() as u32).min(graph_w);
+            let vram_col = if frac > 0.92 {
+                red
+            } else if frac > 0.80 {
+                amber
+            } else {
+                premul(96, 165, 250, 240)
+            };
+            if fill_w > 0 {
+                fill_rect(px, pw, ph, pad, y, fill_w, vram_bar_h, vram_col);
+            }
+        }
+    }
+    y += vram_bar_h + 4 * s;
+
+    // Renderer settings footer
+    let aniso = match crate::config_overlay::aniso_override() {
+        4 => "4X",
+        8 => "8X",
+        16 => "16X",
+        _ => "OFF",
+    };
+    let sh = crate::config_overlay::sharpen();
+    let sharp = if sh <= 0.05 {
+        "OFF".to_owned()
+    } else {
+        format!("{sh:.1}")
+    };
+    let footer = format!(
+        "AF {}  SHARP {}  DETILE {}M",
+        aniso,
+        sharp,
+        crate::config_overlay::refresh_mb()
+    );
+    draw_text(px, pw, ph, pad, y, s, &footer, dim_col);
+
     Some((margin, margin, pw, ph))
 }
 
@@ -221,15 +376,22 @@ mod tests {
         assert!(rect.0 + rect.2 <= 1920);
         assert!(rect.1 + rect.3 <= 1080);
 
-        let hud = render_mini_hud(
-            MiniHudMode::Detailed,
-            HudStats { fps: 60.0, frame_ms: 16.7, vram_used_mb: 4096, vram_budget_mb: 16384 },
-            1920,
-            1080,
-            &mut px,
-        )
-        .unwrap();
+        let hist = [14.2f32, 16.6, 22.4, 38.0, 15.1];
+        let stats = HudStats {
+            fps: 60.0,
+            avg_fps: 56.2,
+            p99_fps: 26.3,
+            frame_ms: 16.7,
+            p99_ms: 38.0,
+            max_ms: 38.0,
+            vram_used_mb: 4096,
+            vram_budget_mb: 16384,
+            vram_peak_mb: 4608,
+        };
+        let hud = render_mini_hud(MiniHudMode::Detailed, stats, &hist, 1920, 1080, &mut px).unwrap();
         assert_eq!(px.len(), (hud.2 * hud.3) as usize);
-        assert!(render_mini_hud(MiniHudMode::Off, HudStats::default(), 1920, 1080, &mut px).is_none());
+        let compact = render_mini_hud(MiniHudMode::Compact, stats, &hist, 1920, 1080, &mut px).unwrap();
+        assert_eq!(px.len(), (compact.2 * compact.3) as usize);
+        assert!(render_mini_hud(MiniHudMode::Off, HudStats::default(), &hist, 1920, 1080, &mut px).is_none());
     }
 }

@@ -306,9 +306,18 @@ struct Presenter {
     /// Frame timing & cached VRAM stats for the Mini-HUD.
     last_frame: Option<std::time::Instant>,
     ema_ms: f32,
+    frame_hist: [f32; 120],
+    frame_hist_pos: usize,
+    frame_hist_len: usize,
     vram_cached: (Option<std::time::Instant>, u64, u64),
+    vram_peak_mb: u64,
+    frame_csv: Option<(std::io::BufWriter<std::fs::File>, std::time::Instant)>,
     /// Reusable pixel scratch buffers for Mini-HUD and config overlay (0 allocations when closed).
     hud_scratch: Vec<u32>,
+    hud_last_draw: Option<std::time::Instant>,
+    hud_last_mode: crate::config_overlay::MiniHudMode,
+    hud_last_extent: (u32, u32),
+    hud_cached_rect: Option<(u32, u32, u32, u32)>,
     menu_scratch: Vec<u32>,
 }
 
@@ -371,8 +380,32 @@ impl Presenter {
                 present_mode: vk::PresentModeKHR::FIFO,
                 last_frame: None,
                 ema_ms: 0.0,
+                frame_hist: [0.0; 120],
+                frame_hist_pos: 0,
+                frame_hist_len: 0,
                 vram_cached: (None, 0, 0),
+                vram_peak_mb: 0,
+                frame_csv: crate::envc!("VKB_PORTWATCH_CSV").ok().and_then(|raw| {
+                    let path = std::path::PathBuf::from(raw);
+                    if path.as_os_str().is_empty() {
+                        return None;
+                    }
+                    if let Some(parent) = path.parent()
+                        && !parent.as_os_str().is_empty()
+                    {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let file = std::fs::File::create(&path).ok()?;
+                    let mut writer = std::io::BufWriter::new(file);
+                    use std::io::Write as _;
+                    let _ = writeln!(writer, "TimeInSeconds,MsBetweenPresents");
+                    Some((writer, std::time::Instant::now()))
+                }),
                 hud_scratch: Vec::new(),
+                hud_last_draw: None,
+                hud_last_mode: crate::config_overlay::MiniHudMode::Off,
+                hud_last_extent: (0, 0),
+                hud_cached_rect: None,
                 menu_scratch: Vec::new(),
             };
             // From here on Drop frees what was made.
@@ -763,22 +796,59 @@ impl Presenter {
             }
         }
         let hud_rect = if hud_mode != crate::config_overlay::MiniHudMode::Off {
-            if self.vram_cached.0.is_none_or(|t| t.elapsed().as_millis() >= 250) {
-                let (used, budget) = d.keep.as_ref().map_or((0, 0), |m| {
-                    let b = m.budget(umem::Kind::Vram);
-                    (b.heap_usage >> 20, b.heap_budget >> 20)
-                });
-                self.vram_cached = (Some(std::time::Instant::now()), used, budget);
+            let need_redraw = self.hud_cached_rect.is_none()
+                || self.hud_last_mode != hud_mode
+                || self.hud_last_extent != (ew, eh)
+                || self.hud_last_draw.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(100));
+            if need_redraw {
+                if self.vram_cached.0.is_none_or(|t| t.elapsed().as_millis() >= 250) {
+                    let (used, budget) = d.keep.as_ref().map_or((0, 0), |m| {
+                        let b = m.budget(umem::Kind::Vram);
+                        (b.heap_usage >> 20, b.heap_budget >> 20)
+                    });
+                    self.vram_peak_mb = self.vram_peak_mb.max(used);
+                    self.vram_cached = (Some(std::time::Instant::now()), used, budget);
+                }
+                let len = self.frame_hist_len.min(self.frame_hist.len());
+                let mut ordered_hist = [0.0f32; 120];
+                if len > 0 {
+                    let start = if len < self.frame_hist.len() { 0 } else { self.frame_hist_pos };
+                    for (i, slot) in ordered_hist[..len].iter_mut().enumerate() {
+                        *slot = self.frame_hist[(start + i) % self.frame_hist.len()];
+                    }
+                }
+                let mut sorted = ordered_hist;
+                sorted[..len].sort_by(|a, b| a.total_cmp(b));
+                let frame_ms = self.ema_ms.max(0.01);
+                let fps = if self.ema_ms > 0.0 { 1000.0 / frame_ms } else { 0.0 };
+                let avg_ms = if len > 0 {
+                    ordered_hist[..len].iter().sum::<f32>() / len as f32
+                } else {
+                    self.ema_ms
+                };
+                let p99_ms = if len > 0 { sorted[((len - 1) * 99) / 100] } else { self.ema_ms };
+                let max_ms = if len > 0 { sorted[len - 1] } else { self.ema_ms };
+                let avg_fps = if avg_ms > 0.01 { 1000.0 / avg_ms } else { fps };
+                let p99_fps = if p99_ms > 0.01 { 1000.0 / p99_ms } else { fps };
+                let stats = menu::HudStats {
+                    fps,
+                    avg_fps,
+                    p99_fps,
+                    frame_ms: self.ema_ms,
+                    p99_ms,
+                    max_ms,
+                    vram_used_mb: self.vram_cached.1,
+                    vram_budget_mb: self.vram_cached.2,
+                    vram_peak_mb: self.vram_peak_mb,
+                };
+                self.hud_cached_rect = menu::render_mini_hud(hud_mode, stats, &ordered_hist[..len], ew, eh, &mut self.hud_scratch);
+                self.hud_last_draw = Some(std::time::Instant::now());
+                self.hud_last_mode = hud_mode;
+                self.hud_last_extent = (ew, eh);
             }
-            let frame_ms = self.ema_ms.max(0.01);
-            let stats = menu::HudStats {
-                fps: if self.ema_ms > 0.0 { 1000.0 / frame_ms } else { 0.0 },
-                frame_ms: self.ema_ms,
-                vram_used_mb: self.vram_cached.1,
-                vram_budget_mb: self.vram_cached.2,
-            };
-            menu::render_mini_hud(hud_mode, stats, ew, eh, &mut self.hud_scratch)
+            self.hud_cached_rect
         } else {
+            self.hud_cached_rect = None;
             None
         };
         let menu_rect = if menu_open {
@@ -960,6 +1030,16 @@ impl Presenter {
         if let Some(prev) = self.last_frame.replace(now) {
             let dt = now.duration_since(prev).as_secs_f32() * 1000.0;
             self.ema_ms = if self.ema_ms == 0.0 { dt } else { self.ema_ms * 0.9 + dt * 0.1 };
+            self.frame_hist[self.frame_hist_pos] = dt;
+            self.frame_hist_pos = (self.frame_hist_pos + 1) % self.frame_hist.len();
+            self.frame_hist_len = (self.frame_hist_len + 1).min(self.frame_hist.len());
+            if let Some((ref mut writer, start)) = self.frame_csv {
+                use std::io::Write as _;
+                let _ = writeln!(writer, "{:.6},{:.3}", now.duration_since(start).as_secs_f64(), dt);
+                if self.frame_hist_pos == 0 {
+                    let _ = writer.flush();
+                }
+            }
         }
         unsafe {
             // Poll completed front slots in FIFO submission order without blocking.
