@@ -8,6 +8,43 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{CStr, c_void};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
+
+fn title_priority_max() -> i32 {
+    static MAX: OnceLock<i32> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("BOXON_TITLE_PRIORITY_MAX")
+            .ok()
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .unwrap_or(0)
+    })
+}
+
+/// Clamps guest worker thread priority boosts (`1..15`) to `max_boost` while preserving
+/// `<= 0` (idle/below-normal/normal) and `>= 15` (`TIME_CRITICAL`) audio/timing priorities.
+pub(crate) fn clamp_title_thread_priority(requested: i32, max_boost: i32) -> i32 {
+    if requested <= 0 || requested >= THREAD_PRIORITY_TIME_CRITICAL {
+        return requested;
+    }
+    requested.min(max_boost.max(0))
+}
+
+/// Clamps guest worker priority boosts so title streaming threads cannot preempt renderer/submit
+/// threads on saturated CPUs (`BOXON_TITLE_PRIORITY_MAX`, default `0`).
+pub extern "system" fn SetThreadPriority(h_thread: *mut c_void, n_priority: i32) -> i32 {
+    static LOGGED_CLAMP: AtomicBool = AtomicBool::new(false);
+    let max_boost = title_priority_max();
+    let effective = clamp_title_thread_priority(n_priority, max_boost);
+    if effective != n_priority && !LOGGED_CLAMP.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            "kernel: clamping guest SetThreadPriority {n_priority} -> {effective} (BOXON_TITLE_PRIORITY_MAX={max_boost})"
+        );
+    }
+    host::set_thread_priority(h_thread, effective)
+}
 
 use crate::{HleModule, HostPolicy, hle_export, registry, runtime};
 
@@ -466,6 +503,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(SetUnhandledExceptionFilter),
             hle_export!(VirtualFree),
             hle_export!(VirtualProtect),
+            hle_export!(SetThreadPriority),
         ],
     }
 }
@@ -486,7 +524,9 @@ mod host {
         DisableThreadLibraryCalls, GetModuleFileNameA, GetModuleFileNameW, GetModuleHandleA,
         GetModuleHandleW, GetProcAddress, LoadLibraryExA, LoadLibraryExW,
     };
-    use windows_sys::Win32::System::Threading::TerminateProcess;
+    use windows_sys::Win32::System::Threading::{
+        SetThreadPriority as HostSetThreadPriority, TerminateProcess,
+    };
 
     unsafe extern "C" {
         #[link_name = "exit"]
@@ -571,6 +611,11 @@ mod host {
     pub(super) fn terminate_process(process: *mut c_void, code: u32) -> i32 {
         // SAFETY: see above.
         unsafe { TerminateProcess(process, code) }
+    }
+
+    pub(super) fn set_thread_priority(thread: *mut c_void, priority: i32) -> i32 {
+        // SAFETY: forwarding the title's handle with a clamped priority.
+        unsafe { HostSetThreadPriority(thread, priority) }
     }
 
     pub(super) fn virtual_free(address: *mut c_void, size: usize, free_type: u32) -> i32 {
@@ -743,6 +788,10 @@ mod host {
         std::process::exit(code as i32)
     }
 
+    pub(super) fn set_thread_priority(_: *mut c_void, _: i32) -> i32 {
+        1
+    }
+
     pub(super) fn virtual_free(_: *mut c_void, _: usize, _: u32) -> i32 {
         0
     }
@@ -879,5 +928,17 @@ mod tests {
         let ptr_a = GetCommandLineA();
         assert!(!ptr_a.is_null());
         assert_eq!(narrow(ptr_a), text_w);
+    }
+
+    #[test]
+    fn clamp_title_thread_priority_caps_boosts_only() {
+        assert_eq!(clamp_title_thread_priority(1, 0), 0);
+        assert_eq!(clamp_title_thread_priority(2, 0), 0);
+        assert_eq!(clamp_title_thread_priority(15, 0), 15);
+        assert_eq!(clamp_title_thread_priority(0, 0), 0);
+        assert_eq!(clamp_title_thread_priority(-1, 0), -1);
+        assert_eq!(clamp_title_thread_priority(-15, 0), -15);
+        assert_eq!(clamp_title_thread_priority(2, 1), 1);
+        assert_eq!(clamp_title_thread_priority(1, 1), 1);
     }
 }
