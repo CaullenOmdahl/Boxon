@@ -877,43 +877,50 @@ impl VulkanBackend {
         desc: &[u32; 10],
         known_placed: bool,
     ) -> Option<bool> {
-        static WATCH_SH_TEX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if resource == 0 || self.watch.is_some() || *WATCH_SH_TEX.get_or_init(|| crate::envc!("VKB_WATCH_SHADER").is_ok()) {
+        if resource == 0 || !watch_sh_tex_off(self.watch.is_some()) {
             return None;
         }
         let index = fast_idx.or_else(|| self.slot_index(addr))?;
         if index >= self.cfg.heap_slots {
             return None;
         }
-        let &img = self.images.get(&resource)?;
-        if img.depth && !srv {
-            return None;
-        }
-        let (ty, mut mip, mut mips, layer, layers) = view_range(srv, desc, &img).ok()?;
-        let orig_mip = mip;
-        let vfmt = if desc[0] == 0 || img.depth { img.fmt } else { fmt::dxgi(desc[0], false).map_or(img.fmt, |f| f.0) };
-        let mut min_lod = 0;
-        let partial_lod = if srv { self.life.partial_min_lod.get(&img.image).copied().unwrap_or(0) as f32 } else { 0.0 };
-        let clamp = if srv { (viewdesc::srv_min_lod(desc).max(partial_lod) - img.base as f32).max(0.0) } else { 0.0 };
-        if clamp > 0.0 {
-            let fixed = |v: f32| (v * 256.0) as i64;
-            if fixed(clamp) > fixed((mip + mips).saturating_sub(1) as f32) {
+        let (image, view, clamped) = if srv {
+            let (image, depth, key, clamped) = resolve_srv_key(
+                &self.images,
+                &self.life.partial_min_lod,
+                self.d.min_lod,
+                resource,
+                desc,
+            )?;
+            let view = self.view_for(key, depth, true).ok()?;
+            (image, view, clamped)
+        } else {
+            let &img = self.images.get(&resource)?;
+            if img.depth {
                 return None;
             }
-            if clamp > mip as f32 {
-                if self.d.min_lod {
-                    min_lod = (fixed(clamp) as f32 / 256.0).to_bits();
-                } else {
-                    let first = clamp as u32;
-                    mips -= first - mip;
-                    mip = first;
-                }
-            }
-        }
-        let key = ViewKey { image: img.image, ty, fmt: vfmt, mip, mips, layer, layers, min_lod, comps: viewdesc::components(srv, desc, img.depth) };
-        let key = if srv { Some(key) } else { self.uav_key(key, img.fmt, &img.desc) }?;
-        let view = self.view_for(key, img.depth, srv).ok()?;
+            let (ty, mip, mips, layer, layers) = view_range(false, desc, &img).ok()?;
+            let key = ViewKey { image: img.image, ty, fmt: img.fmt, mip, mips, layer, layers, min_lod: 0, comps: viewdesc::components(false, desc, img.depth) };
+            let key = self.uav_key(key, img.fmt, &img.desc)?;
+            let view = self.view_for(key, img.depth, false).ok()?;
+            (img.image, view, false)
+        };
+        self.commit_resolved_texture_slot(addr, index, srv, resource, image, view, clamped, known_placed)
+    }
 
+    /// Commits a pre-resolved `(image, view)` to descriptor slot `index` (`write_existing_texture_slot`
+    /// and `live/slots.rs::ChunkItem::Tex`).
+    pub(crate) fn commit_resolved_texture_slot(
+        &mut self,
+        addr: u64,
+        index: u32,
+        srv: bool,
+        resource: u64,
+        image: vk::Image,
+        view: vk::ImageView,
+        clamped: bool,
+        known_placed: bool,
+    ) -> Option<bool> {
         let prev_srv = self.pin_prev_srv(index, srv);
         let Some(index) = self.begin_fast_slot(addr, Some(index)) else {
             self.unpin_prev_srv(prev_srv);
@@ -923,12 +930,12 @@ impl VulkanBackend {
             self.stride_owed = Some(index);
             self.stride_zeros_owed();
         }
-        if clamp > orig_mip as f32 {
+        if clamped {
             self.min_lod_views += 1;
         }
         let binding = if srv { 0 } else { 1 };
         self.texback_slot(index, (!srv).then_some(resource));
-        if self.hold_new_keep_prev(addr, index, Some(img.image), prev_srv) {
+        if self.hold_new_keep_prev(addr, index, Some(image), prev_srv) {
             self.unpin_prev_srv(prev_srv);
             self.pf_count("be:   hold_new held a new image's slot (count only)");
             self.end_fast_slot(addr);
@@ -937,7 +944,7 @@ impl VulkanBackend {
         self.unpin_prev_srv(prev_srv);
         let blob = self.img_blob(binding, view);
         self.queue_desc(binding, index, &blob);
-        self.show_image(index, Some(img.image));
+        self.show_image(index, Some(image));
         if known_placed || self.placed_keys.contains_key(&resource) || self.evictable(resource) {
             self.slot_set(index, Some(resource));
         }
@@ -1153,6 +1160,64 @@ impl VulkanBackend {
             }
         }
     }
+}
+
+/// Returns `true` when texture shader-watch logging is disabled and parallel/fast texture slot
+/// resolution is allowed.
+#[inline]
+pub(crate) fn watch_sh_tex_off(watch_active: bool) -> bool {
+    static WATCH_SH_TEX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !watch_active && !*WATCH_SH_TEX.get_or_init(|| crate::envc!("VKB_WATCH_SHADER").is_ok())
+}
+
+/// Read-only SRV view key resolution used by both [`VulkanBackend::write_existing_texture_slot`]
+/// and parallel slot preparation (`live/slots.rs`).
+pub(crate) fn resolve_srv_key(
+    images: &HashMap<u64, Img>,
+    partial_min_lod: &std::collections::HashMap<vk::Image, u32>,
+    min_lod_supported: bool,
+    resource: u64,
+    desc: &[u32; 10],
+) -> Option<(vk::Image, bool, ViewKey, bool)> {
+    let &img = images.get(&resource)?;
+    let (ty, mut mip, mut mips, layer, layers) = view_range(true, desc, &img).ok()?;
+    let orig_mip = mip;
+    let vfmt = if desc[0] == 0 || img.depth { img.fmt } else { fmt::dxgi(desc[0], false).map_or(img.fmt, |f| f.0) };
+    let mut min_lod = 0;
+    let partial_lod = partial_min_lod.get(&img.image).copied().unwrap_or(0) as f32;
+    let clamp = (viewdesc::srv_min_lod(desc).max(partial_lod) - img.base as f32).max(0.0);
+    if clamp > 0.0 {
+        let fixed = |v: f32| (v * 256.0) as i64;
+        if fixed(clamp) > fixed((mip + mips).saturating_sub(1) as f32) {
+            return None;
+        }
+        if clamp > mip as f32 {
+            if min_lod_supported {
+                min_lod = (fixed(clamp) as f32 / 256.0).to_bits();
+            } else {
+                let first = clamp as u32;
+                mips -= first - mip;
+                mip = first;
+            }
+        }
+    }
+    let key = ViewKey { image: img.image, ty, fmt: vfmt, mip, mips, layer, layers, min_lod, comps: viewdesc::components(true, desc, img.depth) };
+    Some((img.image, img.depth, key, clamp > orig_mip as f32))
+}
+
+/// Read-only lookup of an already-created SRV `vk::ImageView` for parallel slot preparation.
+#[inline]
+pub(crate) fn resolve_existing_srv_view(
+    images: &HashMap<u64, Img>,
+    views: &HashMap<ViewKey, vk::ImageView>,
+    partial_min_lod: &std::collections::HashMap<vk::Image, u32>,
+    min_lod_supported: bool,
+    resource: u64,
+    desc: &[u32; 10],
+) -> Option<(vk::Image, vk::ImageView, bool)> {
+    let (image, _depth, key, clamped) = resolve_srv_key(images, partial_min_lod, min_lod_supported, resource, desc)?;
+    let &view = views.get(&key)?;
+    Some((image, view, clamped))
 }
 
 #[cfg(test)]
