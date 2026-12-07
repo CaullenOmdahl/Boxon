@@ -29,7 +29,17 @@ pub(super) enum ChunkItem {
         cbv: bool,
         clear_img: bool,
     },
-    Tex { addr: u64, fidx: u32, words: [u32; 3], resource: u64, image: ash::vk::Image, view: ash::vk::ImageView, known_placed: bool, clamped: bool },
+    Tex {
+        addr: u64,
+        fidx: u32,
+        words: [u32; 3],
+        resource: u64,
+        image: ash::vk::Image,
+        view: ash::vk::ImageView,
+        srv: bool,
+        known_placed: bool,
+        clamped: bool,
+    },
     Null { addr: u64, fidx: Option<u32>, words: [u32; 3] },
     NullPresharded { addr: u64, fidx: u32, words: [u32; 3] },
     NullAlready { addr: u64, fidx: u32, words: [u32; 3] },
@@ -48,6 +58,9 @@ pub(super) struct ChunkOut {
     pub(super) fallback_count: usize,
     pub(super) fb_uav_tex: usize,
     pub(super) fb_tex_miss: usize,
+    pub(super) fb_buf_fail: usize,
+    pub(super) fb_struct: usize,
+    pub(super) fb_sampler: usize,
     pub(super) fb_other: usize,
     pub(super) sorted_unique: bool,
     pub(super) first_addr: u64,
@@ -70,6 +83,8 @@ pub(super) struct SlotPrepSnap<'a> {
     pub(super) image_slots: &'a crate::slotcache::SlotBits,
     pub(super) non_null_slots: &'a crate::slotcache::SlotBits,
     pub(super) buffer_slots: &'a crate::slotcache::SlotBits,
+    pub(super) instance: Option<&'a ash::Instance>,
+    pub(super) phys: ash::vk::PhysicalDevice,
     pub(super) heap_slots: u32,
     pub(super) strides_cap: u64,
     pub(super) view_align: u64,
@@ -107,14 +122,10 @@ fn decode_buf_view(
     desc: &[u32; 10],
     base: u64,
     rsize: u64,
-    placed: bool,
     view_align: u64,
     texel_align: u64,
 ) -> Option<(u64, u64, u32, Option<(bool, u32)>, bool)> {
     let (first, num, stride, raw0) = crate::viewdesc::buffer(srv, desc);
-    if placed && first != 0 {
-        return None;
-    }
     let raw = raw0 || desc[0] == 39;
     let (esize, entry, texel) = if raw {
         (4u64, 1u32, None)
@@ -124,7 +135,7 @@ fn decode_buf_view(
         let b = crate::fmt::dxgi(desc[0], false).map_or(4, |f| f.1);
         (u64::from(b), b | crate::fmt::view_kind(desc[0]), Some((srv, desc[0])))
     };
-    let off = if placed { 0 } else { first.checked_mul(esize)? };
+    let off = first.checked_mul(esize)?;
     let at = base.checked_add(off)?;
     if at == 0 {
         return Some((0, 0, 0, None, true));
@@ -188,6 +199,9 @@ fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: us
     let mut fallback_count = 0usize;
     let mut fb_uav_tex = 0usize;
     let mut fb_tex_miss = 0usize;
+    let mut fb_buf_fail = 0usize;
+    let mut fb_struct = 0usize;
+    let mut fb_sampler = 0usize;
     let mut fb_other = 0usize;
     let mut sorted_unique = true;
     let mut prev_addr = 0u64;
@@ -288,7 +302,7 @@ fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: us
                 }
             }
             fallback_count += 1;
-            fb_other += 1;
+            fb_buf_fail += 1;
             items.push(ChunkItem::Fallback { slot_idx: (base_idx + i) as u32, hits_before: hits });
             continue;
         }
@@ -310,7 +324,6 @@ fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: us
                             &desc,
                             address,
                             rsize,
-                            true,
                             snap.view_align,
                             snap.texel_align,
                         ) {
@@ -321,7 +334,7 @@ fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: us
                     }
                 }
                 fallback_count += 1;
-                fb_other += 1;
+                fb_buf_fail += 1;
                 items.push(ChunkItem::Fallback { slot_idx: (base_idx + i) as u32, hits_before: hits });
             }
             frame::views::ResolvedRef::Placed { unordered: false, resource, rest, address }
@@ -355,6 +368,7 @@ fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: us
                                 resource: pid,
                                 image,
                                 view,
+                                srv: true,
                                 known_placed: true,
                                 clamped,
                             });
@@ -378,7 +392,7 @@ fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: us
                     }
                 }
                 fallback_count += 1;
-                fb_other += 1;
+                fb_buf_fail += 1;
                 items.push(ChunkItem::Fallback { slot_idx: (base_idx + i) as u32, hits_before: hits });
             }
             frame::views::ResolvedRef::Borrowed(frame::views::View::Shader { resource, desc: Some(d) })
@@ -387,7 +401,7 @@ fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: us
                 let mut zero_addr = false;
                 if snap.fast_aside {
                     if let (Some((idx, clear_img)), Some(&(base, rsize))) = (pure_fast_idx(snap, fidx), snap.buffers.get(resource)) {
-                        match decode_buf_view(true, d, base, rsize, false, snap.view_align, snap.texel_align) {
+                        match decode_buf_view(true, d, base, rsize, snap.view_align, snap.texel_align) {
                             Some((_, _, _, _, true)) => zero_addr = true,
                             Some((at, len, entry, texel, false)) => {
                                 push_buf_job(snap, &mut sharded, &mut items, &mut buf_count, idx, 0, false, true, clear_img, at, len, entry, texel, r.addr, r.words);
@@ -401,7 +415,7 @@ fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: us
                     items.push(ChunkItem::AddrZero { addr: r.addr, fidx, words: r.words, len: 0 });
                 } else {
                     fallback_count += 1;
-                    fb_other += 1;
+                    fb_buf_fail += 1;
                     items.push(ChunkItem::Fallback { slot_idx: (base_idx + i) as u32, hits_before: hits });
                 }
             }
@@ -427,6 +441,7 @@ fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: us
                         resource: *resource,
                         image,
                         view,
+                        srv: true,
                         known_placed: false,
                         clamped,
                     });
@@ -442,7 +457,7 @@ fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: us
                 let mut zero_addr = false;
                 if snap.fast_aside {
                     if let (Some((idx, clear_img)), Some(&(base, rsize))) = (pure_fast_idx(snap, fidx), snap.buffers.get(resource)) {
-                        match decode_buf_view(false, d, base, rsize, false, snap.view_align, snap.texel_align) {
+                        match decode_buf_view(false, d, base, rsize, snap.view_align, snap.texel_align) {
                             Some((_, _, _, _, true)) => zero_addr = true,
                             Some((at, len, entry, texel, false)) => {
                                 push_buf_job(snap, &mut sharded, &mut items, &mut buf_count, idx, 1, false, true, clear_img, at, len, entry, texel, r.addr, r.words);
@@ -456,20 +471,84 @@ fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: us
                     items.push(ChunkItem::AddrZero { addr: r.addr, fidx, words: r.words, len: 0 });
                 } else {
                     fallback_count += 1;
-                    fb_other += 1;
+                    fb_buf_fail += 1;
                     items.push(ChunkItem::Fallback { slot_idx: (base_idx + i) as u32, hits_before: hits });
                 }
             }
-            frame::views::ResolvedRef::Placed { unordered: true, resource, rest, .. }
+            frame::views::ResolvedRef::Placed { unordered: true, resource, rest, address }
                 if rest[1] != crate::viewdesc::SRV_STRUCTURE && resource[0] != 1 =>
             {
+                if address != 0
+                    && snap.watch_sh_tex_off
+                    && let Some(instance) = snap.instance
+                    && let Some(idx) = fidx
+                    && idx < snap.heap_slots
+                    && !snap.targets_at.contains_key(&address)
+                {
+                    let mut key_words = *resource;
+                    key_words[1] = 0;
+                    key_words[13] = 0;
+                    if let Some(&pid) = snap.placed_ids.get(&(address, key_words)) {
+                        let desc: &[u32; 10] = rest[..10].try_into().unwrap();
+                        if let Some((image, view)) = crate::slotwrite::resolve_existing_uav_view(
+                            instance,
+                            snap.phys,
+                            snap.images,
+                            snap.views,
+                            pid,
+                            desc,
+                        ) {
+                            tex_count += 1;
+                            items.push(ChunkItem::Tex {
+                                addr: r.addr,
+                                fidx: idx,
+                                words: r.words,
+                                resource: pid,
+                                image,
+                                view,
+                                srv: false,
+                                known_placed: true,
+                                clamped: false,
+                            });
+                            continue;
+                        }
+                    }
+                }
                 fallback_count += 1;
                 fb_uav_tex += 1;
                 items.push(ChunkItem::Fallback { slot_idx: (base_idx + i) as u32, hits_before: hits });
             }
-            frame::views::ResolvedRef::Borrowed(frame::views::View::Unordered { desc: Some(d), .. })
+            frame::views::ResolvedRef::Borrowed(frame::views::View::Unordered { resource, desc: Some(d), .. })
                 if d[1] != 1 && d[1] != crate::viewdesc::SRV_STRUCTURE =>
             {
+                if *resource != 0
+                    && snap.watch_sh_tex_off
+                    && let Some(instance) = snap.instance
+                    && let Some(idx) = fidx
+                    && idx < snap.heap_slots
+                    && let Some((image, view)) = crate::slotwrite::resolve_existing_uav_view(
+                        instance,
+                        snap.phys,
+                        snap.images,
+                        snap.views,
+                        *resource,
+                        d,
+                    )
+                {
+                    tex_count += 1;
+                    items.push(ChunkItem::Tex {
+                        addr: r.addr,
+                        fidx: idx,
+                        words: r.words,
+                        resource: *resource,
+                        image,
+                        view,
+                        srv: false,
+                        known_placed: false,
+                        clamped: false,
+                    });
+                    continue;
+                }
                 fallback_count += 1;
                 fb_uav_tex += 1;
                 items.push(ChunkItem::Fallback { slot_idx: (base_idx + i) as u32, hits_before: hits });
@@ -477,6 +556,24 @@ fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: us
             frame::views::ResolvedRef::Stale => {
                 null_count += 1;
                 items.push(ChunkItem::Null { addr: r.addr, fidx, words: r.words });
+            }
+            frame::views::ResolvedRef::Placed { rest, .. } if rest[1] == crate::viewdesc::SRV_STRUCTURE => {
+                fallback_count += 1;
+                fb_struct += 1;
+                items.push(ChunkItem::Fallback { slot_idx: (base_idx + i) as u32, hits_before: hits });
+            }
+            frame::views::ResolvedRef::Borrowed(frame::views::View::Shader { desc: Some(d), .. })
+            | frame::views::ResolvedRef::Borrowed(frame::views::View::Unordered { desc: Some(d), .. })
+                if d[1] == crate::viewdesc::SRV_STRUCTURE =>
+            {
+                fallback_count += 1;
+                fb_struct += 1;
+                items.push(ChunkItem::Fallback { slot_idx: (base_idx + i) as u32, hits_before: hits });
+            }
+            frame::views::ResolvedRef::Borrowed(frame::views::View::Sampler(_) | frame::views::View::ConsoleSampler(_)) => {
+                fallback_count += 1;
+                fb_sampler += 1;
+                items.push(ChunkItem::Fallback { slot_idx: (base_idx + i) as u32, hits_before: hits });
             }
             _ => {
                 fallback_count += 1;
@@ -497,6 +594,9 @@ fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: us
         fallback_count,
         fb_uav_tex,
         fb_tex_miss,
+        fb_buf_fail,
+        fb_struct,
+        fb_sampler,
         fb_other,
         sorted_unique,
         first_addr,
@@ -766,6 +866,8 @@ impl Live {
                         image_slots: &self.be.image_slots,
                         non_null_slots: &self.be.non_null_slots,
                         buffer_slots: &self.be.buffer_slots,
+                        instance: Some(&self.be.d.instance),
+                        phys: self.be.d.phys,
                         heap_slots: self.be.cfg.heap_slots,
                         strides_cap: self.be.non_null_slots.bit_cap(),
                         view_align: self.be.view_align(),
@@ -823,6 +925,9 @@ impl Live {
         let total_fb: usize = chunks.iter().map(|c| c.fallback_count).sum();
         let total_fb_uav_tex: usize = chunks.iter().map(|c| c.fb_uav_tex).sum();
         let total_fb_tex_miss: usize = chunks.iter().map(|c| c.fb_tex_miss).sum();
+        let total_fb_buf_fail: usize = chunks.iter().map(|c| c.fb_buf_fail).sum();
+        let total_fb_struct: usize = chunks.iter().map(|c| c.fb_struct).sum();
+        let total_fb_sampler: usize = chunks.iter().map(|c| c.fb_sampler).sum();
         let total_fb_other: usize = chunks.iter().map(|c| c.fb_other).sum();
         self.be.pf_count_n("slots: items Buf (count only)", total_bufs as u64);
         self.be.pf_count_n("slots: items Tex (count only)", total_tex as u64);
@@ -831,6 +936,9 @@ impl Live {
         self.be.pf_count_n("slots: items Fallback (count only)", total_fb as u64);
         self.be.pf_count_n("slots: fb_uav_tex (count only)", total_fb_uav_tex as u64);
         self.be.pf_count_n("slots: fb_tex_miss (count only)", total_fb_tex_miss as u64);
+        self.be.pf_count_n("slots: fb_buf_fail (count only)", total_fb_buf_fail as u64);
+        self.be.pf_count_n("slots: fb_struct (count only)", total_fb_struct as u64);
+        self.be.pf_count_n("slots: fb_sampler (count only)", total_fb_sampler as u64);
         self.be.pf_count_n("slots: fb_other (count only)", total_fb_other as u64);
         let base_rep0 = self.be.base_replaced;
         let mut hits = 0u64;
@@ -885,14 +993,14 @@ impl Live {
                         }
                         self.slot_cache.insert_at(addr, Some(fidx), words);
                     }
-                    ChunkItem::Tex { addr, fidx, words, resource, image, view, known_placed, clamped } => {
+                    ChunkItem::Tex { addr, fidx, words, resource, image, view, srv, known_placed, clamped } => {
                         if !known_placed {
                             self.obj(resource, seq);
                         }
                         if let Some(cache) = self.be.commit_resolved_texture_slot(
                             addr,
                             fidx,
-                            true,
+                            srv,
                             resource,
                             image,
                             view,
@@ -1504,6 +1612,8 @@ mod tests {
             image_slots: &image_slots,
             non_null_slots: &image_slots,
             buffer_slots: &image_slots,
+            instance: None,
+            phys: ash::vk::PhysicalDevice::null(),
             heap_slots,
             strides_cap: u64::from(heap_slots),
             view_align: 4,
@@ -1600,6 +1710,8 @@ mod tests {
             image_slots: &image_slots,
             non_null_slots: &image_slots,
             buffer_slots: &image_slots,
+            instance: None,
+            phys: ash::vk::PhysicalDevice::null(),
             heap_slots,
             strides_cap: u64::from(heap_slots),
             view_align: 4,
@@ -1666,6 +1778,8 @@ mod tests {
             image_slots: &image_slots,
             non_null_slots: &non_null_slots,
             buffer_slots: &buffer_slots,
+            instance: None,
+            phys: ash::vk::PhysicalDevice::null(),
             heap_slots,
             strides_cap: u64::from(heap_slots),
             view_align: 4,
@@ -1790,6 +1904,8 @@ mod tests {
             image_slots: &image_slots,
             non_null_slots: &image_slots,
             buffer_slots: &image_slots,
+            instance: None,
+            phys: ash::vk::PhysicalDevice::null(),
             heap_slots,
             strides_cap: u64::from(heap_slots),
             view_align: 4,
@@ -1815,6 +1931,7 @@ mod tests {
                 resource: res_id,
                 image: vk_img,
                 view: vk_view,
+                srv: true,
                 known_placed: false,
                 clamped: false,
             }]
@@ -1876,6 +1993,8 @@ mod tests {
             image_slots: &image_slots,
             non_null_slots: &non_null_slots,
             buffer_slots: &non_null_slots,
+            instance: None,
+            phys: ash::vk::PhysicalDevice::null(),
             heap_slots,
             strides_cap: u64::from(heap_slots),
             view_align: 4,
@@ -1963,6 +2082,8 @@ mod tests {
             image_slots: &image_slots,
             non_null_slots: &non_null_slots,
             buffer_slots: &buffer_slots,
+            instance: None,
+            phys: ash::vk::PhysicalDevice::null(),
             heap_slots,
             strides_cap: u64::from(heap_slots),
             view_align: 4,
@@ -1980,5 +2101,19 @@ mod tests {
             out.sharded[5 & (crate::descjob::DESC_SHARDS - 1)].as_slice(),
             [crate::descjob::Job::Null { index: 5, zero_stride: true }]
         ));
+    }
+
+    #[test]
+    fn decode_buf_view_supports_placed_non_zero_first_element() {
+        let mut desc = [0u32; 10];
+        desc[0] = 42; // DXGI_FORMAT_R32_UINT (4 bytes/elem)
+        desc[1] = 1; // Buffer
+        desc[4] = 8; // FirstElement = 8 -> off = 32
+        desc[6] = 100; // NumElements = 100 -> clamped to rsize - 32
+        let (at, len, _entry, texel, zero) = decode_buf_view(true, &desc, 0x8000_0000, 128, 4, 4).unwrap();
+        assert!(!zero);
+        assert_eq!(at, 0x8000_0020);
+        assert_eq!(len, 96);
+        assert_eq!(texel, Some((true, 42)));
     }
 }

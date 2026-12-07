@@ -926,7 +926,7 @@ impl VulkanBackend {
         clamped: bool,
         known_placed: bool,
     ) -> Option<bool> {
-        if srv && !self.arena.is_fresh(image) {
+        if !self.arena.is_fresh(image) {
             let index = self.begin_fast_slot_with_reset(addr, Some(index), false)?;
             if self.buffer_slots.remove(index) {
                 self.stride_owed = Some(index);
@@ -935,8 +935,10 @@ impl VulkanBackend {
             if clamped {
                 self.min_lod_views += 1;
             }
-            let blob = self.img_blob(0, view);
-            self.queue_desc(0, index, &blob);
+            let binding = if srv { 0 } else { 1 };
+            self.texback_slot(index, (!srv).then_some(resource));
+            let blob = self.img_blob(binding, view);
+            self.queue_desc(binding, index, &blob);
             self.show_image(index, Some(image));
             if known_placed || self.placed_keys.contains_key(&resource) || self.evictable(resource) {
                 self.slot_set(index, Some(resource));
@@ -1256,6 +1258,37 @@ pub(crate) fn resolve_existing_srv_view(
     let (image, _depth, key, clamped) = resolve_srv_key(images, partial_min_lod, min_lod_supported, resource, desc)?;
     let &view = views.get(&key)?;
     Some((image, view, clamped))
+}
+
+/// Read-only lookup of an already-created UAV `vk::ImageView` for parallel slot preparation.
+#[inline]
+pub(crate) fn resolve_existing_uav_view(
+    instance: &ash::Instance,
+    phys: vk::PhysicalDevice,
+    images: &HashMap<u64, Img>,
+    views: &HashMap<ViewKey, vk::ImageView>,
+    resource: u64,
+    desc: &[u32; 10],
+) -> Option<(vk::Image, vk::ImageView)> {
+    let &img = images.get(&resource)?;
+    if img.depth {
+        return None;
+    }
+    let (ty, mip, mips, layer, layers) = view_range(false, desc, &img).ok()?;
+    let key = ViewKey {
+        image: img.image,
+        ty,
+        fmt: img.fmt,
+        mip,
+        mips,
+        layer,
+        layers,
+        min_lod: 0,
+        comps: viewdesc::components(false, desc, img.depth),
+    };
+    let key = VulkanBackend::uav_key_ro(instance, phys, key, img.fmt, &img.desc)?;
+    let &view = views.get(&key)?;
+    Some((img.image, view))
 }
 
 #[cfg(test)]
