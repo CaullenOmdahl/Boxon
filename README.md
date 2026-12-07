@@ -65,7 +65,7 @@ Overlapped off-thread work (outside `vkback-live` critical path): `liststage` `1
 | **Series X** | `series-x` | `3840×2160` @ `0.67×` | `true` | `0` | `native` | `auto` |
 | **Max** | `series-x` | `3840×2160` @ `1.00×` | `true` | `0` | `native` | `auto` |
 
-All presets run uncapped (`fps_limit = 0`) on Direct Vulkan (`vkback` + `umem`) with a warmed PSO cache.
+All presets run uncapped (`fps_limit = 0`) on Direct Vulkan (`vkback` + `umem`) with a warmed PSO cache. · See [docs/release-benchmark-policy.md](docs/release-benchmark-policy.md) for pre-release gate criteria.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="brand/readme/divider-dark.svg">
