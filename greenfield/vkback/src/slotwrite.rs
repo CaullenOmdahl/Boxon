@@ -204,7 +204,7 @@ impl VulkanBackend {
         };
         // The console's sampler description, as boxon-gpu-vk's sampler::console turns it into the
         // D3D12 form (filter, address x3, bias, anisotropy, comparison, border x4, min/max LOD).
-        let console_sampler = if let View::ConsoleSampler(c) = view { Some(console_sampler(c)) } else { None };
+        let console_sampler = if let View::ConsoleSampler(c) = view { Some(crate::viewdesc::console_sampler(c)) } else { None };
         let view = match &console_sampler {
             Some(w) => &View::Sampler(*w),
             None => view,

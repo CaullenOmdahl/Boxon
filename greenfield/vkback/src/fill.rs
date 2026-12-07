@@ -768,21 +768,7 @@ impl VulkanBackend {
                 .begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
                 .map_err(|e| e.to_string())?;
             record_detile(&self.d, self.detile.1, cb, work);
-            for w in work {
-                self.d.dev.cmd_copy_buffer_to_image(cb, w.lin, w.image, vk::ImageLayout::GENERAL, &w.regions);
-            }
-            let b = [vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ)];
-            self.d.dev.cmd_pipeline_barrier(
-                cb,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::TRANSFER,
-                vk::DependencyFlags::empty(),
-                &b,
-                &[],
-                &[],
-            );
+            record_async_copies(&self.d.dev, cb, work);
             self.d.dev.end_command_buffer(cb).map_err(|e| e.to_string())?;
         }
         self.async_serial += 1;
@@ -911,6 +897,28 @@ impl VulkanBackend {
         }
         let loc = self.footprint_span(addr, format, width, height, depth, row_pitch, "texture upload footprint past its buffer object run", "texture upload from memory that is not committed")?;
         Some((loc.buffer, loc.offset))
+    }
+}
+
+/// Records buffer-to-image copies and the transfer-to-shader visibility barrier onto a dedicated
+/// async fill command buffer (`Dev::async_pool`), intentionally outside the main taped list.
+fn record_async_copies(dev: &ash::Device, cb: vk::CommandBuffer, work: &[FillWork]) {
+    unsafe {
+        for w in work {
+            dev.cmd_copy_buffer_to_image(cb, w.lin, w.image, vk::ImageLayout::GENERAL, &w.regions);
+        }
+        let b = [vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ)];
+        dev.cmd_pipeline_barrier(
+            cb,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::TRANSFER,
+            vk::DependencyFlags::empty(),
+            &b,
+            &[],
+            &[],
+        );
     }
 }
 

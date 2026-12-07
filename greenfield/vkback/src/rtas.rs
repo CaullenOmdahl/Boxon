@@ -1,6 +1,8 @@
 //! Host hardware ray-tracing acceleration structure (`VK_KHR_acceleration_structure`) manager:
 //! immutable BLAS deduplication/sharing, TLAS instance descriptor packing, scratch-buffer alignment,
-//! overlapping-build UAV barriers, and timeline-deferred destruction.
+//! overlapping-build UAV barriers, timeline-deferred destruction, and console BVH lifting helpers.
+
+pub mod bvh_extract;
 
 use ash::vk;
 use std::collections::HashMap;
@@ -89,6 +91,78 @@ pub fn scratch_uav_barrier() -> vk::MemoryBarrier2<'static> {
                 | vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR
                 | vk::AccessFlags2::SHADER_READ,
         )
+}
+
+/// Triangle vertex-stream descriptor used to populate a host Vulkan BLAS geometry build.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlasBuildInput {
+    pub vertex_device_addr: u64,
+    pub vertex_count: u32,
+    pub vertex_stride: u64,
+    pub triangle_count: u32,
+    pub allow_update: bool,
+}
+
+/// Builds a `VK_GEOMETRY_TYPE_TRIANGLES_KHR` (`R32G32B32_SFLOAT`, `OPAQUE`) geometry and build-range
+/// pair for a bottom-level acceleration structure.
+pub fn blas_triangle_geometry(
+    input: &BlasBuildInput,
+) -> (vk::AccelerationStructureGeometryKHR<'static>, vk::AccelerationStructureBuildRangeInfoKHR) {
+    let triangles = vk::AccelerationStructureGeometryTrianglesDataKHR::default()
+        .vertex_format(vk::Format::R32G32B32_SFLOAT)
+        .vertex_data(vk::DeviceOrHostAddressConstKHR {
+            device_address: input.vertex_device_addr,
+        })
+        .vertex_stride(input.vertex_stride)
+        .max_vertex(input.vertex_count.saturating_sub(1))
+        .index_type(vk::IndexType::NONE_KHR);
+    let geom = vk::AccelerationStructureGeometryKHR::default()
+        .geometry_type(vk::GeometryTypeKHR::TRIANGLES)
+        .flags(vk::GeometryFlagsKHR::OPAQUE)
+        .geometry(vk::AccelerationStructureGeometryDataKHR { triangles });
+    let range = vk::AccelerationStructureBuildRangeInfoKHR::default()
+        .primitive_count(input.triangle_count);
+    (geom, range)
+}
+
+/// Builds a `VK_GEOMETRY_TYPE_INSTANCES_KHR` geometry and build-range pair referencing an array of
+/// `VkAccelerationStructureInstanceKHR` structs in device memory for a TLAS build.
+pub fn tlas_instance_geometry(
+    instance_buffer_addr: u64,
+    instance_count: u32,
+) -> (vk::AccelerationStructureGeometryKHR<'static>, vk::AccelerationStructureBuildRangeInfoKHR) {
+    let instances = vk::AccelerationStructureGeometryInstancesDataKHR::default()
+        .array_of_pointers(false)
+        .data(vk::DeviceOrHostAddressConstKHR {
+            device_address: instance_buffer_addr,
+        });
+    let geom = vk::AccelerationStructureGeometryKHR::default()
+        .geometry_type(vk::GeometryTypeKHR::INSTANCES)
+        .geometry(vk::AccelerationStructureGeometryDataKHR { instances });
+    let range = vk::AccelerationStructureBuildRangeInfoKHR::default()
+        .primitive_count(instance_count);
+    (geom, range)
+}
+
+/// Records `vkCmdBuildAccelerationStructuresKHR` on `cb` followed by `scratch_uav_barrier()` so
+/// subsequent overlapping scratch builds and ray-query shader reads observe the finished AS writes.
+///
+/// # Safety
+/// All Vulkan handles, device addresses (dst AS, scratch buffer, geometry/instance buffers), and
+/// synchronization state inside `build_info` / `ranges` must be valid for `cb`'s queue.
+pub unsafe fn record_as_build_with_barrier(
+    dev: &ash::Device,
+    accel_fn: &ash::khr::acceleration_structure::Device,
+    cb: vk::CommandBuffer,
+    build_info: &vk::AccelerationStructureBuildGeometryInfoKHR<'_>,
+    ranges: &[vk::AccelerationStructureBuildRangeInfoKHR],
+) {
+    let barrier = [scratch_uav_barrier()];
+    let dep = vk::DependencyInfo::default().memory_barriers(&barrier);
+    unsafe {
+        accel_fn.cmd_build_acceleration_structures(cb, std::slice::from_ref(build_info), &[ranges]);
+        dev.cmd_pipeline_barrier2(cb, &dep);
+    }
 }
 
 /// Cumulative RTAS pool counters for telemetry and frame inspection.
@@ -323,5 +397,34 @@ mod tests {
         assert_eq!(RtasPool::align_scratch(1, 256), 256);
         assert_eq!(RtasPool::align_scratch(256, 256), 256);
         assert_eq!(RtasPool::align_scratch(257, 128), 384);
+    }
+
+    #[test]
+    fn blas_and_tlas_geometry_descriptors_match_vulkan_spec() {
+        let blas_in = BlasBuildInput {
+            vertex_device_addr: 0x8000_0000,
+            vertex_count: 150,
+            vertex_stride: 12,
+            triangle_count: 50,
+            allow_update: false,
+        };
+        let (b_geom, b_range) = blas_triangle_geometry(&blas_in);
+        assert_eq!(b_geom.geometry_type, vk::GeometryTypeKHR::TRIANGLES);
+        assert_eq!(b_geom.flags, vk::GeometryFlagsKHR::OPAQUE);
+        assert_eq!(b_range.primitive_count, 50);
+        unsafe {
+            assert_eq!(b_geom.geometry.triangles.vertex_format, vk::Format::R32G32B32_SFLOAT);
+            assert_eq!(b_geom.geometry.triangles.vertex_stride, 12);
+            assert_eq!(b_geom.geometry.triangles.max_vertex, 149);
+            assert_eq!(b_geom.geometry.triangles.vertex_data.device_address, 0x8000_0000);
+        }
+
+        let (t_geom, t_range) = tlas_instance_geometry(0x9000_0000, 12);
+        assert_eq!(t_geom.geometry_type, vk::GeometryTypeKHR::INSTANCES);
+        assert_eq!(t_range.primitive_count, 12);
+        unsafe {
+            assert_eq!(t_geom.geometry.instances.array_of_pointers, vk::FALSE);
+            assert_eq!(t_geom.geometry.instances.data.device_address, 0x9000_0000);
+        }
     }
 }
