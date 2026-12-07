@@ -55,6 +55,7 @@ impl VulkanBackend {
     /// a null image view and address 0, so the programs walked title address 0.
     pub(crate) fn write_structure_view(&mut self, index: u32, slot_addr: u64, at: u64, words: &[u32]) {
         self.view_addr.insert(slot_addr, at);
+        self.rtas.register_structure_view(index, at, self.present_no);
         let st = self.strides.as_ref().map(|b| b.buf).filter(|_| u64::from(index) < SLOT_STRIDES_COUNT);
         if let Some(st) = st {
             // The entries `slot_reset` owed are these.

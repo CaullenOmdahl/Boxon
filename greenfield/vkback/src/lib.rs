@@ -681,6 +681,8 @@ pub struct VulkanBackend {
     /// that needs the float bits back (the c5/c5b losses were a build confound, correctness.md).
     pub clear_convert: bool,
     pub sync_stats: SyncStats,
+    pub(crate) rtas: rtas::RtasPool,
+    accel_fn: Option<ash::khr::acceleration_structure::Device>,
 }
 
 /// Counters of the precise sync mode.
@@ -754,6 +756,8 @@ impl VulkanBackend {
             let mesh = ash::ext::mesh_shader::Device::new(&d.instance, &d.dev);
             let vk = tape::Tape::new(tape::Fns { dev: d.dev.clone(), m5: d.m5.clone(), mesh, dbx: dbx.clone() }, d.pool, d.family);
             let gpl_on = gpl::enabled(d.gpl_fast);
+            let accel_fn = rtas::RtasPool::is_supported(&d).then(|| ash::khr::acceleration_structure::Device::new(&d.instance, &d.dev));
+            let rtas = rtas::RtasPool::new(if accel_fn.is_some() { rtas::RtasPool::query_min_scratch_alignment(&d.instance, d.phys) } else { 256 });
             let mut be = VulkanBackend {
                 status: vec![],
                 list_start: (0, 0, 0, BTreeMap::new()),
@@ -995,6 +999,8 @@ impl VulkanBackend {
                 prof_indirect: vec![],
                 clear_convert: crate::envc!("VKB_CLEAR_CONVERT").map_or(true, |v| v != "0"),
                 sync_stats: SyncStats::default(),
+                rtas,
+                accel_fn,
             };
             be.mk_pool = be.d.dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(MK_CAP), None).map_err(|e| format!("timestamp pool: {e}"))?;
             let mp = be.mk_pool;
@@ -1385,6 +1391,9 @@ impl VulkanBackend {
             r.retire(done);
         }
         self.exact.retire(done);
+        if let Some(accel_fn) = &self.accel_fn {
+            unsafe { self.rtas.destroy_retired(&self.d.dev, accel_fn, done) };
+        }
         if let Some((_, r)) = self.run_ring.as_mut() {
             r.retire(done);
         }
@@ -3205,6 +3214,9 @@ impl Drop for VulkanBackend {
             }
             self.tm = None;
             self.wait_gpu();
+            if let Some(accel_fn) = &self.accel_fn {
+                self.rtas.destroy_all(&self.d.dev, accel_fn);
+            }
             for b in std::mem::take(&mut self.setup_temps) {
                 self.d.free_buf(b);
             }
