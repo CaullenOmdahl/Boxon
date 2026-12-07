@@ -517,13 +517,17 @@ impl VulkanBackend {
         if got.is_none() && defer && self.fill_ring.as_ref().is_some_and(|(_, r)| lin_len <= r.size && r.oldest().is_some()) {
             return Ok(Prepared::Busy);
         }
-        while got.is_none() && self.fill_ring.as_ref().is_some_and(|(_, r)| lin_len <= r.size && r.oldest().is_some()) {
+        while got.is_none() && self.fill_ring.as_ref().is_some_and(|(_, r)| lin_len <= r.size && r.oldest_dual().is_some()) {
             let t1 = crate::tick::Tick::now();
-            self.flush_setup();
-            let oldest = self.fill_ring.as_ref().and_then(|(_, r)| r.oldest()).unwrap_or(0);
-            let sems = [self.timeline];
-            let vals = [oldest.min(self.serial)];
-            if unsafe { self.d.dev.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&vals), 5_000_000_000) }.is_err() {
+            let (oldest_main, oldest_async) = self.fill_ring.as_ref().and_then(|(_, r)| r.oldest_dual()).unwrap_or((0, 0));
+            let info = if oldest_async > 0 {
+                ([self.d.async_timeline], [oldest_async])
+            } else {
+                self.flush_setup();
+                ([self.timeline], [oldest_main.min(self.serial)])
+            };
+            let wait = vk::SemaphoreWaitInfo::default().semaphores(&info.0).values(&info.1);
+            if unsafe { self.d.dev.wait_semaphores(&wait, 5_000_000_000) }.is_err() {
                 break;
             }
             self.retire();
@@ -785,6 +789,9 @@ impl VulkanBackend {
         }
         self.async_wait_pending.set(next);
         self.async_inflight.push((next, cb));
+        if let Some((_, r)) = self.fill_ring.as_mut() {
+            r.retag_async(self.serial + 1, next);
+        }
         self.pf_count("rec:  setup flush: async queue fills");
         Ok(true)
     }

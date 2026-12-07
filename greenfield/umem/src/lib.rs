@@ -1472,7 +1472,7 @@ impl Drop for Memory {
             let mut st = crate::lockwait::lock(&self.state).unwrap();
             for (&s, m) in st.maps.iter() { os::map_none(s, m.len); }
             // Queued binds name the windows and chunks: they run (or are dropped) before those go.
-            st.pending.clear(); st.pending_ranges.clear(); self.drop_unsent(); self.set_reader_timeline(vk::Semaphore::null());
+            st.pending.clear(); st.pending_ranges.clear(); self.drop_unsent(); self.set_reader_timeline(vk::Semaphore::null()); self.set_async_reader_timeline(vk::Semaphore::null());
             self.device.device_wait_idle().ok();
             let ids: Vec<u32> = st.chunks.keys().copied().collect();
             for id in ids { self.destroy_chunk(&mut st, id); }

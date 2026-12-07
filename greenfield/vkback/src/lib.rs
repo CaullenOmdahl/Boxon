@@ -750,7 +750,7 @@ impl VulkanBackend {
             let timeline = d.dev.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut tl), None).map_err(e)?;
             // umem's sparse unbinds wait for this timeline at the last value submitted (`dev::submit_on`).
             if let Some(m) = &d.keep {
-                m.set_reader_timeline(timeline); m.reader_reserve(1); // work recorded before the first submission signals 1 (`bump_serial`)
+                m.set_reader_timeline(timeline); m.set_async_reader_timeline(d.async_timeline); m.reader_reserve(1); // work recorded before the first submission signals 1 (`bump_serial`)
             }
             let (set_layouts, pipe_layout) = (layout.sets, layout.pipe);
             let samplers: Vec<vk::Sampler> = vec![];
@@ -1346,16 +1346,17 @@ impl VulkanBackend {
         if unsafe { self.d.dev.wait_semaphores(&info, u64::MAX) }.is_err() {
             self.lost = true;
         }
+        if self.d.async_pool.is_some() && self.async_serial > 0 { let (s, v) = ([self.d.async_timeline], [self.async_serial]); unsafe { self.d.dev.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&s).values(&v), u64::MAX) }.ok(); }
         self.retire();
     }
 
     /// Frees command buffers of finished batches.
     fn retire(&mut self) {
         let done = unsafe { self.d.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
+        let async_done = if self.d.async_pool.is_some() { unsafe { self.d.dev.get_semaphore_counter_value(self.d.async_timeline) }.unwrap_or(0) } else { 0 };
         if let Some((apool, _, _)) = self.d.async_pool
             && !self.async_inflight.is_empty()
         {
-            let async_done = unsafe { self.d.dev.get_semaphore_counter_value(self.d.async_timeline) }.unwrap_or(0);
             let mut freed = Vec::new();
             let mut keep = Vec::with_capacity(self.async_inflight.len());
             for (s, cb) in std::mem::take(&mut self.async_inflight) {
@@ -1397,7 +1398,7 @@ impl VulkanBackend {
         }
         self.inflight_temps = keep;
         if let Some((_, r)) = self.fill_ring.as_mut() {
-            r.retire(done);
+            r.retire_dual(done, async_done);
         }
         self.exact.retire(done);
         if let Some(accel_fn) = &self.accel_fn {
@@ -3241,7 +3242,7 @@ impl Drop for VulkanBackend {
                 self.d.free_buf(canary);
             }
             if let Some(m) = &self.d.keep {
-                m.set_reader_timeline(vk::Semaphore::null());
+                m.set_reader_timeline(vk::Semaphore::null()); m.set_async_reader_timeline(vk::Semaphore::null());
             }
             self.d.dev.destroy_semaphore(self.timeline, None);
             self.d.dev.destroy_pipeline(self.clamp.0, None);
