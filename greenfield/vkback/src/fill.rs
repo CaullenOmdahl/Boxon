@@ -185,7 +185,12 @@ impl VulkanBackend {
                     }
                     // Only the levels the title holds (`held_from`); the ones below stay clear, no view
                     // reads them until one that starts lower fills them (`hold_lower`).
-                    let from = info.hold_from(self.held_from.get(&id).copied().unwrap_or(0));
+                    let min_from = self.held_from.get(&id).copied().unwrap_or(0).max(if img.desc.flags & 7 == 0 {
+                        crate::config_overlay::mip_drop()
+                    } else {
+                        0
+                    });
+                    let from = info.hold_from(min_from);
                     let forced = self.texw.forced.remove(&id);
                     let speculative = self.live && self.index_slots && !forced && !self.images.contains_key(&id) && img.desc.flags & 7 == 0 && !self.tex_poll;
                     if speculative && (again || self.texw.refresh_over_budget(self.frame_no, 0)) {

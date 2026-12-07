@@ -172,7 +172,7 @@ impl VulkanBackend {
         let Some((ov, og, budget)) = self.over_line() else { return };
         let pct = (budget / 100) as i64;
         let over = ov.max(og);
-        if over < -2 * pct {
+        if over < -2 * pct || (budget >= (20 << 30) && over < 0) {
             return;
         }
         let t0 = crate::tick::Tick::now();

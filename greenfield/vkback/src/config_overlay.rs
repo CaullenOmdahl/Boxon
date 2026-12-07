@@ -28,7 +28,7 @@ pub const NAV_PREV_TAB: u64 = 8;
 pub const NAV_NEXT_TAB: u64 = 9;
 
 pub const OUTPUT_MODES: [(u32, u32); 5] = [(1280, 720), (1664, 936), (1920, 1080), (2560, 1440), (3840, 2160)];
-pub const FPS_CHOICES: [u32; 6] = [30, 40, 60, 90, 120, 0];
+pub const FPS_CHOICES: [u32; 7] = [30, 40, 48, 60, 90, 120, 0];
 pub const ANISO_CHOICES: [u8; 4] = [0, 4, 8, 16];
 pub const REFRESH_MB_CHOICES: [u32; 4] = [32, 64, 128, 256];
 pub const RENDER_SCALE_STEPS: [u32; 12] = [50, 55, 60, 65, 67, 70, 75, 80, 85, 90, 95, 100];
@@ -108,6 +108,7 @@ static MIP_BIAS_STEPS: AtomicI8 = AtomicI8::new(0);
 static SAMPLER_EPOCH: AtomicU64 = AtomicU64::new(1);
 static SHARPEN_TENTHS: AtomicU8 = AtomicU8::new(0);
 static REFRESH_MB: AtomicU32 = AtomicU32::new(64);
+static MIP_DROP: AtomicU8 = AtomicU8::new(0);
 static RENDER_SCALE_BITS: AtomicU32 = AtomicU32::new((2.0_f32 / 3.0).to_bits());
 static RENDER_SCALE_OVERRIDDEN: AtomicBool = AtomicBool::new(false);
 static FPS_LIMIT: AtomicU32 = AtomicU32::new(u32::MAX);
@@ -243,6 +244,7 @@ fn apply_conf_text(s: &mut OverlayState, text: &str) {
                 SHARPEN_TENTHS.store(if sh <= 0.05 { 0 } else { ((sh * 10.0).round() as u8).clamp(2, 10) }, Ordering::Relaxed);
             },
             "refresh_mb" => if let Ok(mb) = v.parse::<u32>() && REFRESH_MB_CHOICES.contains(&mb) { REFRESH_MB.store(mb, Ordering::Relaxed); },
+            "mip_drop" => if let Ok(md) = v.parse::<u8>() { MIP_DROP.store(md.min(2), Ordering::Relaxed); },
             "mini_hud" => if let Some(m) = MiniHudMode::parse(v) { MINI_HUD.store(m as u8, Ordering::Relaxed); },
             "render_scale" => if let Ok(sc) = v.parse::<f32>() && (0.5..=1.0).contains(&sc) {
                 RENDER_SCALE_BITS.store(sc.to_bits(), Ordering::Relaxed);
@@ -298,6 +300,10 @@ fn format_conf(s: &OverlayState) -> String {
     if fps != u32::MAX {
         let fps_str = if fps == 0 { "uncapped".to_owned() } else { fps.to_string() };
         out.push_str(&format!("fps_limit = {fps_str}\n"));
+    }
+    let drop = mip_drop();
+    if drop > 0 {
+        out.push_str(&format!("mip_drop = {drop}\n"));
     }
     out
 }
@@ -486,6 +492,17 @@ pub fn refresh_budget_bytes() -> u64 {
 }
 
 #[inline]
+pub fn mip_drop() -> u32 {
+    u32::from(MIP_DROP.load(Ordering::Relaxed).min(2))
+}
+
+#[inline]
+pub fn fps_limit() -> u32 {
+    let f = FPS_LIMIT.load(Ordering::Relaxed);
+    if f == u32::MAX { 0 } else { f }
+}
+
+#[inline]
 pub fn ui_epoch() -> u64 {
     UI_EPOCH.load(Ordering::Relaxed)
 }
@@ -578,7 +595,7 @@ fn keep_visible(g: &mut OverlayState, _count: usize) {
 
 fn row_count(g: &OverlayState) -> usize {
     match g.tab {
-        Tab::Renderer => 6,
+        Tab::Renderer => 7,
         Tab::Display => 4,
         Tab::ExternalConfig => match &g.ext_schema {
             None => 1,
@@ -640,6 +657,10 @@ fn adjust_row(g: &mut OverlayState, dir: i32, confirm: bool) {
                 5 => {
                     let cur = MINI_HUD.load(Ordering::Relaxed) as usize;
                     MINI_HUD.store(cycle_index(3, cur, dir) as u8, Ordering::Relaxed);
+                }
+                6 => {
+                    let cur = MIP_DROP.load(Ordering::Relaxed).min(2) as usize;
+                    MIP_DROP.store(cycle_index(3, cur, dir) as u8, Ordering::Relaxed);
                 }
                 _ => {}
             }
@@ -731,6 +752,15 @@ pub fn snapshot() -> MenuSnapshot {
             MenuRow { label: "Present Sharpen".into(), value: match SHARPEN_TENTHS.load(Ordering::Relaxed) { 0 => "Off".into(), t => format!("{:.1}", f32::from(t) * 0.1) }, restart_required: false },
             MenuRow { label: "Detile Budget".into(), value: format!("{} MiB", refresh_mb()), restart_required: false },
             MenuRow { label: "Mini-HUD".into(), value: mini_hud_mode().label().into(), restart_required: false },
+            MenuRow {
+                label: "Mip Drop (Low-VRAM)".into(),
+                value: match mip_drop() {
+                    1 => "-1 mip".into(),
+                    2 => "-2 mips".into(),
+                    _ => "Off (Native)".into(),
+                },
+                restart_required: false,
+            },
         ],
         Tab::Display => {
             let scale = f32::from_bits(RENDER_SCALE_BITS.load(Ordering::Relaxed));
@@ -966,5 +996,23 @@ precision = 2
 
         OPEN.store(false, Ordering::Relaxed);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mip_drop_defaults_zero_cycles_and_roundtrips() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        MIP_DROP.store(0, Ordering::Relaxed);
+        assert_eq!(mip_drop(), 0);
+        assert_eq!(FPS_CHOICES, [30, 40, 48, 60, 90, 120, 0]);
+
+        let mut g = OverlayState { initialized: true, ..Default::default() };
+        apply_conf_text(&mut g, "mip_drop = 2\nfps_limit = 48\n");
+        assert_eq!(mip_drop(), 2);
+        assert_eq!(fps_limit(), 48);
+        let text = format_conf(&g);
+        assert!(text.contains("mip_drop = 2"));
+        assert!(text.contains("fps_limit = 48"));
+        MIP_DROP.store(0, Ordering::Relaxed);
+        FPS_LIMIT.store(u32::MAX, Ordering::Relaxed);
     }
 }

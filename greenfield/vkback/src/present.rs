@@ -18,8 +18,10 @@ mod blend;
 mod line;
 mod menu;
 mod overlay;
+mod pacer;
 mod scale;
 mod shot;
+use pacer::{hdr10_on, pick_surface_format, present_rect, ultrawide_on, FramePacer};
 #[cfg(unix)]
 mod xcb;
 #[cfg(windows)]
@@ -319,6 +321,7 @@ struct Presenter {
     hud_last_extent: (u32, u32),
     hud_cached_rect: Option<(u32, u32, u32, u32)>,
     menu_scratch: Vec<u32>,
+    pacer: FramePacer,
 }
 
 /// A request file (`<shot>.rdc`) asks for N frames in a row when it holds the number
@@ -407,6 +410,7 @@ impl Presenter {
                 hud_last_extent: (0, 0),
                 hud_cached_rect: None,
                 menu_scratch: Vec::new(),
+                pacer: FramePacer::default(),
             };
             // From here on Drop frees what was made.
             p.surface = p.host.create_surface(&d.entry, &d.instance)?;
@@ -1021,6 +1025,10 @@ impl Presenter {
             self.recreate(d, log)?;
             log(&format!("vkback live: swapchain recreated for present mode {:?}", self.present_mode));
         }
+        let fps_cap = crate::config_overlay::fps_limit();
+        if fps_cap > 0 && fps_cap < u32::MAX {
+            self.pacer.pace(fps_cap);
+        }
         let now = std::time::Instant::now();
         if let Some(prev) = self.last_frame.replace(now) {
             let dt = now.duration_since(prev).as_secs_f32() * 1000.0;
@@ -1619,74 +1627,4 @@ mod tests {
         assert!(ring.slots.iter().all(|s| !s.in_flight));
         assert_eq!(ring.acquire_slot(), Some(0));
     }
-
-    #[test]
-    fn ultrawide_and_hdr10_helpers_match_expected_modes() {
-        // 16:9 content inside 3440x1440 (21:9): letterboxed unless ultrawide passthrough is on.
-        let lb = super::present_rect(3440, 1440, 2560, 1440, false);
-        assert_eq!(lb, (440, 0, 2560, 1440));
-        let uw = super::present_rect(3440, 1440, 2560, 1440, true);
-        assert_eq!(uw, (0, 0, 3440, 1440));
-        // Standard 16:9 output stays 1:1 even when ultrawide flag is set.
-        assert_eq!(super::present_rect(2560, 1440, 2560, 1440, true), (0, 0, 2560, 1440));
-
-        let sdr = vk::SurfaceFormatKHR {
-            format: vk::Format::B8G8R8A8_UNORM,
-            color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
-        };
-        let hdr = vk::SurfaceFormatKHR {
-            format: vk::Format::A2B10G10R10_UNORM_PACK32,
-            color_space: vk::ColorSpaceKHR::HDR10_ST2084_EXT,
-        };
-        assert_eq!(super::pick_surface_format(&[sdr, hdr], false), Some(sdr));
-        assert_eq!(super::pick_surface_format(&[sdr, hdr], true), Some(hdr));
-        assert_eq!(super::pick_surface_format(&[sdr], true), Some(sdr));
-    }
-}
-
-fn ultrawide_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::envc!("VKB_ULTRAWIDE").is_ok_and(|v| v == "1"))
-}
-
-fn hdr10_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::envc!("VKB_HDR10").is_ok_and(|v| v == "1"))
-}
-
-/// Computes `(ox, oy, bw, bh)` destination rectangle in window pixels (`ew` x `eh`),
-/// filling native ultrawide (>16:9) viewports when `ultrawide` is enabled or letterboxing 16:9.
-pub(crate) fn present_rect(ew: u32, eh: u32, src_w: u32, src_h: u32, ultrawide: bool) -> (i32, i32, i32, i32) {
-    if ultrawide && (ew as f32 / eh.max(1) as f32) > (16.0 / 9.0 + 0.05) {
-        return (0, 0, ew as i32, eh as i32);
-    }
-    let (ww, wh) = (ew as f32, eh as f32);
-    let s = (ww / src_w.max(1) as f32).min(wh / src_h.max(1) as f32);
-    let (bw, bh) = (((src_w as f32 * s) as i32).max(1), ((src_h as f32 * s) as i32).max(1));
-    let (ox, oy) = ((ww as i32 - bw) / 2, (wh as i32 - bh) / 2);
-    (ox, oy, bw, bh)
-}
-
-/// Selects an HDR10 ST2084 10-bit surface format when `want_hdr10` is enabled and supported,
-/// otherwise preferring `B8G8R8A8_UNORM` SDR.
-pub(crate) fn pick_surface_format(
-    formats: &[vk::SurfaceFormatKHR],
-    want_hdr10: bool,
-) -> Option<vk::SurfaceFormatKHR> {
-    if want_hdr10 {
-        if let Some(hdr) = formats.iter().copied().find(|f| {
-            f.color_space == vk::ColorSpaceKHR::HDR10_ST2084_EXT
-                && matches!(
-                    f.format,
-                    vk::Format::A2B10G10R10_UNORM_PACK32 | vk::Format::A2R10G10B10_UNORM_PACK32
-                )
-        }) {
-            return Some(hdr);
-        }
-    }
-    formats
-        .iter()
-        .find(|f| f.format == vk::Format::B8G8R8A8_UNORM)
-        .or(formats.first())
-        .copied()
 }

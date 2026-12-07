@@ -119,14 +119,43 @@ impl VulkanBackend {
                 let image = self.d.dev.create_image(&ci, None).ok()?;
                 let req = self.d.dev.get_image_memory_requirements(image);
                 let _tag = umem::memreport::tag("vkback twin");
-                let Ok(mem) = self.own_memory(req, image) else {
-                    self.d.dev.destroy_image(image, None);
-                    return None;
+                let sub = if self.live {
+                    self.d
+                        .find_mem(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                        .and_then(|ty| self.arena_memory(image, ty, req))
+                } else {
+                    None
                 };
-                let _ = self.d.dev.bind_image_memory(image, mem, 0);
+                let mem = match sub {
+                    Some((amem, off, piece)) => {
+                        if self.d.dev.bind_image_memory(image, amem, off).is_err() {
+                            self.arena.free(piece);
+                            self.d.dev.destroy_image(image, None);
+                            return None;
+                        }
+                        self.arena_of.insert(image, piece);
+                        vk::DeviceMemory::null()
+                    }
+                    None => {
+                        let Ok(mem) = self.own_memory(req, image) else {
+                            self.d.dev.destroy_image(image, None);
+                            return None;
+                        };
+                        if self.d.dev.bind_image_memory(image, mem, 0).is_err() {
+                            self.d.dev.destroy_image(image, None);
+                            self.d.dev.free_memory(mem, None);
+                            return None;
+                        }
+                        mem
+                    }
+                };
                 let Ok(buf) = self.d.buffer(off.max(16), vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST, false) else {
                     self.d.dev.destroy_image(image, None);
-                    self.d.dev.free_memory(mem, None);
+                    if mem != vk::DeviceMemory::null() {
+                        self.d.dev.free_memory(mem, None);
+                    } else if let Some(piece) = self.arena_of.remove(&image) {
+                        self.arena.free(piece);
+                    }
                     return None;
                 };
                 let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(vk::REMAINING_MIP_LEVELS).layer_count(vk::REMAINING_ARRAY_LAYERS);

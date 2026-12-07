@@ -32,13 +32,21 @@ impl VulkanBackend {
             self.note("texture with MipLevels 0 (full chain)", || format!("{}x{} fmt {} -> {mips} levels", desc.width, desc.height, desc.format));
         }
         let (mut extent, mut base) = (extent, 0);
-        // A placed texture read from a level other than 0: only the levels from there on.
-        if let (true, Some(k @ frame::texture::TexKey::Placed { .. }), Some(&first)) = (self.live && desc.flags & 7 == 0, key, self.held_from.get(&id)) {
-            base = self.tex.as_mut().and_then(|p| p(&k)).map_or(0, |(info, _)| info.base_level(first)).min(mips - 1);
-            if base > 0 {
-                extent = vk::Extent3D { width: (extent.width >> base).max(1), height: (extent.height >> base).max(1), depth: 1 };
-                mips -= base;
-                self.base_images += 1;
+        // A placed texture read from a level other than 0 (or opted into low-VRAM mip drop): only the levels from there on.
+        if self.live && desc.flags & 7 == 0 && mips > 1 {
+            let opt_drop = crate::config_overlay::mip_drop();
+            let first = match (key, self.held_from.get(&id)) {
+                (Some(frame::texture::TexKey::Placed { .. }), Some(&f)) => Some(f.max(opt_drop)),
+                (Some(frame::texture::TexKey::Placed { .. }), None) if opt_drop > 0 => Some(opt_drop),
+                _ => None,
+            };
+            if let (Some(k), Some(first)) = (key, first) {
+                base = self.tex.as_mut().and_then(|p| p(&k)).map_or(opt_drop, |(info, _)| info.base_level(first)).min(mips - 1);
+                if base > 0 {
+                    extent = vk::Extent3D { width: (extent.width >> base).max(1), height: (extent.height >> base).max(1), depth: 1 };
+                    mips -= base;
+                    self.base_images += 1;
+                }
             }
         }
         let tp = crate::tick::Tick::now();

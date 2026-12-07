@@ -517,9 +517,7 @@ impl crate::VulkanBackend {
         };
         self.pf("img:    of which memory of its own (vkAllocateMemory)", t0);
         if self.live {
-            self.arena.made(image, self.serial);
-            let s = self.serial + 1;
-            self.wait_fresh(s, "image memory of its own waited for (GPU past a submission made after its allocation)");
+            self.arena.made(image, self.last_draw_serial);
         }
         Ok(mem)
     }
