@@ -758,7 +758,8 @@ impl VulkanBackend {
             let vk = tape::Tape::new(tape::Fns { dev: d.dev.clone(), m5: d.m5.clone(), mesh, dbx: dbx.clone() }, d.pool, d.family);
             let gpl_on = gpl::enabled(d.gpl_fast);
             let accel_fn = rtas::RtasPool::is_supported(&d).then(|| ash::khr::acceleration_structure::Device::new(&d.instance, &d.dev));
-            let rtas = rtas::RtasPool::new(if accel_fn.is_some() { rtas::RtasPool::query_min_scratch_alignment(&d.instance, d.phys) } else { 256 });
+            let mut rtas = rtas::RtasPool::new(if accel_fn.is_some() { rtas::RtasPool::query_min_scratch_alignment(&d.instance, d.phys) } else { 256 });
+            if accel_fn.is_some() { rtas.set_desc_layout(dbx.get_descriptor_set_layout_binding_offset(l0, layout::AS_BINDING), props.acceleration_structure_descriptor_size as u64, n.max(RAW_TWIN)); }
             let mut be = VulkanBackend {
                 status: vec![],
                 list_start: (0, 0, 0, BTreeMap::new()),
@@ -1187,7 +1188,7 @@ impl VulkanBackend {
             self.null_blobs[b] = blob;
             self.fill_array(b as u32, cnt, &blob)?;
         }
-        self.desc_ctx_reset();
+        self.desc_ctx_reset(); self.null_fill_as()?;
         let s = self.make_sampler(None, false)?;
         self.heap_samplers.push(s);
         let blob = self.sampler_blob(s);
