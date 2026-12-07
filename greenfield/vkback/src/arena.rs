@@ -222,6 +222,11 @@ impl Arena {
         self.fresh.contains_key(&image)
     }
 
+    /// Read-only view of newly created images awaiting GPU batch completion.
+    pub fn fresh_images(&self) -> &std::collections::HashMap<vk::Image, u64> {
+        &self.fresh
+    }
+
     /// Blocks held and bytes free in them (diagnostics).
     pub fn usage(&self) -> (usize, u64) {
         (self.blocks(), self.blocks.iter().filter(|b| b.memory != vk::DeviceMemory::null()).map(|b| b.free.values().sum::<u64>()).sum())

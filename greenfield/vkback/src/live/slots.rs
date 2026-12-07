@@ -168,6 +168,14 @@ impl Live {
                         index_slots: self.be.index_slots,
                         min_lod_supported: self.be.d.min_lod,
                         watch_sh_tex_off,
+                        fresh_images: self.be.arena.fresh_images(),
+                        img_blobs: &self.be.img_blobs,
+                        slot_img: &self.be.slot_img,
+                        shown0: &self.be.shown.0,
+                        desc_boff: self.be.boff.first().copied().unwrap_or(0),
+                        desc_dsz: self.be.dsz[0],
+                        desc_cnt: crate::desc_counts(self.be.cfg.heap_slots)[0],
+                        paced_set_empty: self.be.texw.paced_set.is_empty(),
                     };
                     let mut chunks = PREP_CHUNKS.with(|c| std::mem::take(&mut *c.borrow_mut()));
                     let n_chunks = prepare_slots_parallel_into(&snap, slots, threads, &mut chunks);
@@ -204,7 +212,7 @@ impl Live {
                 self.be.pf_count("slots: serial (had dups/deduped, count only)");
             }
             let ts = crate::tick::Tick::now();
-            let batch = slots.len() >= 256 && self.be.live;
+            let batch = slots.len() >= 16 && self.be.live;
             if batch {
                 self.be.begin_aside_batch();
             }
@@ -262,6 +270,7 @@ impl Live {
         let base_rep0 = self.be.base_replaced;
         let mut hits = 0u64;
         let mut batched_bufs = 0u64;
+        let mut batched_texs = 0u64;
         let mut batched_null_already = 0u64;
         let mut sample_nav = self.be.hot_counts.not_a_view_sampling();
         let mut sample_az = self.be.hot_counts.addr_zero_sampling();
@@ -293,6 +302,7 @@ impl Live {
                     let (na, is_buf) = match items[ii + 24] {
                         ChunkItem::Buf { addr, .. } => (addr, true),
                         ChunkItem::Tex { addr, .. }
+                        | ChunkItem::TexPresharded { addr, .. }
                         | ChunkItem::Null { addr, .. }
                         | ChunkItem::NullPresharded { addr, .. }
                         | ChunkItem::NullAlready { addr, .. }
@@ -363,7 +373,38 @@ impl Live {
                         retry_empty = self.be.slot_retry.is_empty();
                         tex_dur += tt.elapsed();
                     }
-                    ChunkItem::NullPresharded { addr, fidx, cache_fast, words, kind } => {
+                    ChunkItem::TexPresharded { addr, fidx, cache_fast, words, resource, image, known_placed, clamped } => {
+                        let tt = crate::tick::Tick::now();
+                        if !known_placed && resource != 0 {
+                            self.obj(resource, seq);
+                        }
+                        if clamped {
+                            self.be.min_lod_views += 1;
+                        }
+                        self.be.non_null_slots.insert(fidx);
+                        self.be.show_image(fidx, Some(image));
+                        if resource != 0 && (known_placed || self.be.placed_keys.contains_key(&resource) || self.be.evictable(resource)) {
+                            self.be.slot_set(fidx, Some(resource));
+                        } else if self.be.slot_img.get(fidx as usize).copied().unwrap_or(0) != 0 {
+                            self.be.slot_set(fidx, None);
+                        }
+                        if known_placed && !self.be.texw.paced_set.is_empty() {
+                            self.be.texw.paced_set.remove(&addr);
+                        }
+                        if !self.be.index_slots {
+                            self.be.slot_read_at_index(addr, fidx);
+                        }
+                        if !retry_empty {
+                            if let Some(tries) = self.be.slot_retry.done(addr) {
+                                self.be.note("slot written at a retry (what it lacked is there now)", || format!("{addr:#x} after {tries} tries"));
+                                retry_empty = self.be.slot_retry.is_empty();
+                            }
+                        }
+                        batched_texs += 1;
+                        self.slot_cache.insert_at(addr, cache_fast.then_some(fidx), words);
+                        tex_dur += tt.elapsed();
+                    }
+                    ChunkItem::NullPresharded { addr, fidx, cache_fast, words, kind, clear_img } => {
                         match kind {
                             NullKind::NotAView => {
                                 if !sample_nav {
@@ -392,6 +433,10 @@ impl Live {
                                 self.be.note("slot written at a retry (what it lacked is there now)", || format!("{addr:#x} after {tries} tries"));
                                 retry_empty = self.be.slot_retry.is_empty();
                             }
+                        }
+                        if clear_img && self.be.image_slots.remove(fidx) {
+                            self.be.slot_set(fidx, None);
+                            self.be.show_image(fidx, None);
                         }
                         self.be.buffer_slots.remove(fidx);
                         self.be.non_null_slots.remove(fidx);
@@ -544,14 +589,15 @@ impl Live {
         let mut fast_dur = std::time::Duration::ZERO;
         if committed_chunks > 0 {
             let committed = &chunks[..committed_chunks];
-            let (mut fast_bufs, mut fast_nulls, mut fast_nav, mut fast_az) = (0usize, 0usize, 0u64, 0u64);
+            let (mut fast_bufs, mut fast_texs, mut fast_nulls, mut fast_nav, mut fast_az) = (0usize, 0usize, 0usize, 0u64, 0u64);
             for c in committed {
                 fast_bufs += c.fast_buf_count;
+                fast_texs += c.fast_tex_count;
                 fast_nulls += c.fast_null_count;
                 fast_nav += c.fast_nav_count;
                 fast_az += c.fast_az_count;
             }
-            if fast_bufs + fast_nulls > 0 {
+            if fast_bufs + fast_nulls + fast_texs > 0 {
                 let tfp = crate::tick::Tick::now();
                 let (slot_cache_ptr, slot_cache_len) = self.slot_cache.fast_mut_ptr();
                 let (view_addr_ptr, view_addr_len) = self.be.view_addr.fast_mut_ptr();
@@ -573,12 +619,13 @@ impl Live {
                 fast_dur = tfp.elapsed();
             }
             batched_bufs += fast_bufs as u64;
+            batched_texs += fast_texs as u64;
             batched_null_already += fast_nulls as u64;
             batched_nav += fast_nav;
             batched_az += fast_az;
         }
-        self.be.slot_writes.0 += batched_bufs;
-        self.be.hot_counts.add_write_view(batched_bufs + batched_null_already);
+        self.be.slot_writes.0 += batched_bufs + batched_texs;
+        self.be.hot_counts.add_write_view(batched_bufs + batched_texs + batched_null_already);
         if batched_nav > 0 {
             self.be.hot_counts.add_not_a_view_extra(batched_nav);
         }
@@ -1037,6 +1084,8 @@ mod tests {
 
     static EMPTY_GONE: std::sync::LazyLock<crate::fx::HashSet<u64>> = std::sync::LazyLock::new(crate::fx::HashSet::default);
     static EMPTY_NULLS: std::sync::LazyLock<HashMap<(u32, bool), (crate::Img, ash::vk::ImageView)>> = std::sync::LazyLock::new(HashMap::default);
+    static EMPTY_FRESH: std::sync::LazyLock<std::collections::HashMap<ash::vk::Image, u64>> = std::sync::LazyLock::new(std::collections::HashMap::default);
+    static EMPTY_BLOBS: std::sync::LazyLock<HashMap<(u32, u64), crate::Blob>> = std::sync::LazyLock::new(HashMap::default);
 
     #[test]
     fn caches_views_notaview_and_stale_only() {
@@ -1175,6 +1224,14 @@ mod tests {
             sample_az: false,
             stride_owed_none: true,
             watch_sh_tex_off: true,
+            fresh_images: &EMPTY_FRESH,
+            img_blobs: &EMPTY_BLOBS,
+            slot_img: &[],
+            shown0: &[],
+            desc_boff: 0,
+            desc_dsz: 64,
+            desc_cnt: crate::desc_counts(1_245_184)[0],
+            paced_set_empty: true,
         };
 
         let serial = prepare_slots_chunk(&snap, &slots, 0);
@@ -1282,6 +1339,14 @@ mod tests {
             sample_az: false,
             stride_owed_none: true,
             watch_sh_tex_off: true,
+            fresh_images: &EMPTY_FRESH,
+            img_blobs: &EMPTY_BLOBS,
+            slot_img: &[],
+            shown0: &[],
+            desc_boff: 0,
+            desc_dsz: 64,
+            desc_cnt: crate::desc_counts(1_245_184)[0],
+            paced_set_empty: true,
         };
 
         let size = 64u32;
@@ -1360,6 +1425,14 @@ mod tests {
             sample_az: false,
             stride_owed_none: true,
             watch_sh_tex_off: true,
+            fresh_images: &EMPTY_FRESH,
+            img_blobs: &EMPTY_BLOBS,
+            slot_img: &[],
+            shown0: &[],
+            desc_boff: 0,
+            desc_dsz: 64,
+            desc_cnt: crate::desc_counts(1_245_184)[0],
+            paced_set_empty: true,
         };
 
         let bad_words = [0x3fb3_3333, 1, 2];
@@ -1374,7 +1447,7 @@ mod tests {
             out.items,
             vec![
                 ChunkItem::NullAlready { addr: addr_clean, fidx: 1, cache_fast: true, words: bad_words, kind: NullKind::NotAView },
-                ChunkItem::NullPresharded { addr: addr_dirty, fidx: 2, cache_fast: true, words: bad_words, kind: NullKind::NotAView },
+                ChunkItem::NullPresharded { addr: addr_dirty, fidx: 2, cache_fast: true, words: bad_words, kind: NullKind::NotAView, clear_img: false },
             ]
         );
     }
@@ -1495,6 +1568,14 @@ mod tests {
             sample_az: false,
             stride_owed_none: true,
             watch_sh_tex_off: true,
+            fresh_images: &EMPTY_FRESH,
+            img_blobs: &EMPTY_BLOBS,
+            slot_img: &[],
+            shown0: &[],
+            desc_boff: 0,
+            desc_dsz: 64,
+            desc_cnt: crate::desc_counts(1_245_184)[0],
+            paced_set_empty: true,
         };
 
         let addr = heap_start + 64;
@@ -1594,6 +1675,14 @@ mod tests {
             sample_az: false,
             stride_owed_none: true,
             watch_sh_tex_off: true,
+            fresh_images: &EMPTY_FRESH,
+            img_blobs: &EMPTY_BLOBS,
+            slot_img: &[],
+            shown0: &[],
+            desc_boff: 0,
+            desc_dsz: 64,
+            desc_cnt: crate::desc_counts(1_245_184)[0],
+            paced_set_empty: true,
         };
 
         // Slot 1 holds image_slots bit: overwriting with inline CBV emits Buf { clear_img: true }.
@@ -1692,12 +1781,20 @@ mod tests {
             sample_az: false,
             stride_owed_none: true,
             watch_sh_tex_off: true,
+            fresh_images: &EMPTY_FRESH,
+            img_blobs: &EMPTY_BLOBS,
+            slot_img: &[],
+            shown0: &[],
+            desc_boff: 0,
+            desc_dsz: 64,
+            desc_cnt: crate::desc_counts(1_245_184)[0],
+            paced_set_empty: true,
         };
         let bad = [0x3f80_0000, 0, 0];
         let out = prepare_slots_chunk(&snap, &[SlotRead { addr: heap_start + 5 * 32, words: bad }], 0);
         assert_eq!(
             out.items,
-            vec![ChunkItem::NullPresharded { addr: heap_start + 5 * 32, fidx: 5, cache_fast: true, words: bad, kind: NullKind::NotAView }]
+            vec![ChunkItem::NullPresharded { addr: heap_start + 5 * 32, fidx: 5, cache_fast: true, words: bad, kind: NullKind::NotAView, clear_img: false }]
         );
         assert!(matches!(
             out.sharded[5 & (crate::descjob::DESC_SHARDS - 1)].as_slice(),
@@ -1779,6 +1876,14 @@ mod tests {
             sample_az: false,
             stride_owed_none: true,
             watch_sh_tex_off: true,
+            fresh_images: &EMPTY_FRESH,
+            img_blobs: &EMPTY_BLOBS,
+            slot_img: &[],
+            shown0: &[],
+            desc_boff: 0,
+            desc_dsz: 64,
+            desc_cnt: crate::desc_counts(1_245_184)[0],
+            paced_set_empty: true,
         };
         let payload = (0x5000_0000u64 & ((1 << 47) - 1)) | (64u64 << 47);
         let cbv_words = [VIEW_TAG, payload as u32, ((payload >> 32) as u32) | (1 << 30)];
@@ -1857,6 +1962,14 @@ mod tests {
             sample_az: false,
             stride_owed_none: true,
             watch_sh_tex_off: true,
+            fresh_images: &EMPTY_FRESH,
+            img_blobs: &EMPTY_BLOBS,
+            slot_img: &[],
+            shown0: &[],
+            desc_boff: 0,
+            desc_dsz: 64,
+            desc_cnt: crate::desc_counts(1_245_184)[0],
+            paced_set_empty: true,
         };
         let w_srv = [VIEW_TAG, 0, 1];
         let w_uav = [VIEW_TAG, 1, 2];
@@ -1886,6 +1999,7 @@ mod tests {
                     cache_fast: true,
                     words: w_uav,
                     kind: NullKind::GoneBuf,
+                    clear_img: false,
                 },
             ]
         );
@@ -1987,6 +2101,14 @@ mod tests {
             sample_az: false,
             stride_owed_none: true,
             watch_sh_tex_off: true,
+            fresh_images: &EMPTY_FRESH,
+            img_blobs: &EMPTY_BLOBS,
+            slot_img: &[],
+            shown0: &[],
+            desc_boff: 0,
+            desc_dsz: 64,
+            desc_cnt: crate::desc_counts(1_245_184)[0],
+            paced_set_empty: true,
         };
         let w_zero = [VIEW_TAG, 0, 1];
         let w_gone = [VIEW_TAG, 1, 2];
@@ -2087,6 +2209,14 @@ mod tests {
             sample_az: false,
             stride_owed_none: true,
             watch_sh_tex_off: true,
+            fresh_images: &EMPTY_FRESH,
+            img_blobs: &EMPTY_BLOBS,
+            slot_img: &[],
+            shown0: &[],
+            desc_boff: 0,
+            desc_dsz: 64,
+            desc_cnt: crate::desc_counts(1_245_184)[0],
+            paced_set_empty: true,
         };
         let mut reads1 = Vec::with_capacity(1024);
         for i in 0..1024u32 {
@@ -2228,6 +2358,14 @@ mod tests {
             index_slots: true,
             min_lod_supported: false,
             watch_sh_tex_off: true,
+            fresh_images: &EMPTY_FRESH,
+            img_blobs: &EMPTY_BLOBS,
+            slot_img: &[],
+            shown0: &[],
+            desc_boff: 0,
+            desc_dsz: 64,
+            desc_cnt: crate::desc_counts(1_245_184)[0],
+            paced_set_empty: true,
         };
         let mut chunks = Vec::new();
         let n_chunks = prepare_slots_parallel_into(&snap, &reads, 8, &mut chunks);
@@ -2265,5 +2403,153 @@ mod tests {
             assert_eq!(buf_par.contains(fidx), buf_ser.contains(fidx));
             assert_eq!(non_null_par.contains(fidx), non_null_ser.contains(fidx));
         }
+    }
+
+    #[test]
+    fn preshards_srv_blobs_and_image_slot_nulls_on_workers() {
+        use ash::vk::Handle;
+        use frame::views::{VIEW_TAG, View};
+
+        let heap_start = 0x1_0000_0000u64;
+        let heap_slots = 16u32;
+        let heap_end = heap_start + u64::from(heap_slots) * 32;
+        let mut slot_cache = crate::slotcache::SlotCache::default();
+        slot_cache.set_fast_range(heap_start, heap_end);
+
+        let img_handle = ash::vk::Image::from_raw(0x1111);
+        let view_handle = ash::vk::ImageView::from_raw(0x2222);
+        let res_id = 0x9001u64;
+        let img = crate::Img {
+            image: img_handle,
+            mem: ash::vk::DeviceMemory::null(),
+            desc: ResourceDesc {
+                dimension: 3,
+                width: 64,
+                height: 64,
+                depth_or_array: 1,
+                mips: 1,
+                format: 87,
+                samples: 1,
+                quality: 0,
+                layout: 0,
+                alignment: 0,
+                flags: 0,
+            },
+            fmt: ash::vk::Format::B8G8R8A8_UNORM,
+            bpp: 4,
+            layers: 1,
+            mips: 1,
+            depth: false,
+            base: 0,
+        };
+        let mut images = HashMap::default();
+        images.insert(res_id, img);
+        let mut desc = [0u32; 10];
+        desc[1] = 4; // Texture2D
+        let mut views = HashMap::default();
+        let vk_key = crate::ViewKey {
+            image: img_handle,
+            ty: ash::vk::ImageViewType::TYPE_2D,
+            fmt: ash::vk::Format::B8G8R8A8_UNORM,
+            mip: 0,
+            mips: 1,
+            layer: 0,
+            layers: 1,
+            min_lod: 0,
+            comps: crate::viewdesc::components(true, &desc, false),
+        };
+        views.insert(vk_key, view_handle);
+        let mut img_blobs = HashMap::default();
+        let mut blob = crate::Blob::new(32);
+        blob.data[0] = 0xAB;
+        img_blobs.insert((0u32, view_handle.as_raw()), blob);
+
+        let mut table = ViewTable::default();
+        table.entries.push((View::Shader { resource: res_id, desc: Some(desc) }, 1));
+
+        let read_hooks = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let mut image_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        image_slots.insert(2);
+        image_slots.insert(3);
+        let mut non_null_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        non_null_slots.insert(2);
+        non_null_slots.insert(3);
+        let buffer_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let view_heaps = vec![(heap_start, heap_end)];
+        let buffers = HashMap::default();
+        let stale_words = HashMap::default();
+        let placed_ids = HashMap::default();
+        let targets_at = std::collections::BTreeMap::new();
+        let held_from = HashMap::default();
+        let partial_min_lod = std::collections::HashMap::new();
+        let slot_img = vec![0u64, 0, res_id, res_id];
+        let shown0 = vec![0u64, 0, img_handle.as_raw(), img_handle.as_raw()];
+
+        let snap = SlotPrepSnap {
+            slot_cache: slot_cache.snap(),
+            stale_words: &stale_words,
+            table: &table,
+            view_heaps: &view_heaps,
+            buffers: &buffers,
+            gone_ids: &EMPTY_GONE,
+            placed_ids: &placed_ids,
+            targets_at: &targets_at,
+            held_from: &held_from,
+            images: &images,
+            views: &views,
+            nulls: &EMPTY_NULLS,
+            partial_min_lod: &partial_min_lod,
+            read_hooks: &read_hooks,
+            image_slots: &image_slots,
+            non_null_slots: &non_null_slots,
+            buffer_slots: &buffer_slots,
+            instance: None,
+            phys: ash::vk::PhysicalDevice::null(),
+            heap_slots,
+            strides_cap: u64::from(heap_slots),
+            slot_cache_fast_len: heap_slots as usize,
+            view_addr_fast_len: heap_slots as usize,
+            bits_words_len: 1,
+            retry_bloom: None,
+            sample_nav: false,
+            sample_az: false,
+            stride_owed_none: true,
+            view_align: 4,
+            texel_align: 4,
+            fast_aside: true,
+            has_strides: false,
+            index_slots: true,
+            min_lod_supported: false,
+            watch_sh_tex_off: true,
+            fresh_images: &EMPTY_FRESH,
+            img_blobs: &img_blobs,
+            slot_img: &slot_img,
+            shown0: &shown0,
+            desc_boff: 0,
+            desc_dsz: 32,
+            desc_cnt: crate::desc_counts(1_245_184)[0],
+            paced_set_empty: true,
+        };
+
+        let w_srv = [VIEW_TAG, 0, 1];
+        let w_bad = [0x3f80_0000, 0, 0];
+        let out = prepare_slots_chunk(
+            &snap,
+            &[
+                SlotRead { addr: heap_start + 32, words: w_srv }, // slot 1: new slot -> TexPresharded
+                SlotRead { addr: heap_start + 64, words: w_srv }, // slot 2: matching slot_img+shown0 -> FastCommit op=4
+                SlotRead { addr: heap_start + 96, words: w_bad }, // slot 3: image_slots set -> NullPresharded clear_img=true
+            ],
+            0,
+        );
+        assert_eq!(out.tex_count, 2);
+        assert_eq!(out.fast_tex_count, 1);
+        assert_eq!(out.items.len(), 2);
+        assert!(matches!(out.items[0], ChunkItem::TexPresharded { fidx: 1, .. }));
+        assert!(matches!(out.items[1], ChunkItem::NullPresharded { fidx: 3, clear_img: true, .. }));
+        assert!(matches!(
+            out.fast_commits[fast_commit_shard(2)].as_slice(),
+            [FastCommit { fidx: 2, op: 4, .. }]
+        ));
     }
 }

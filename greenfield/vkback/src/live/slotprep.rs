@@ -33,8 +33,18 @@ pub(super) enum ChunkItem {
         known_placed: bool,
         clamped: bool,
     },
+    TexPresharded {
+        addr: u64,
+        fidx: u32,
+        cache_fast: bool,
+        words: [u32; 3],
+        resource: u64,
+        image: ash::vk::Image,
+        known_placed: bool,
+        clamped: bool,
+    },
     Null { addr: u64, fidx: Option<u32>, words: [u32; 3] },
-    NullPresharded { addr: u64, fidx: u32, cache_fast: bool, words: [u32; 3], kind: NullKind },
+    NullPresharded { addr: u64, fidx: u32, cache_fast: bool, words: [u32; 3], kind: NullKind, clear_img: bool },
     NullAlready { addr: u64, fidx: u32, cache_fast: bool, words: [u32; 3], kind: NullKind },
     AddrZero { addr: u64, fidx: Option<u32>, words: [u32; 3], len: u64 },
     Fallback { slot_idx: u32, hits_before: u64 },
@@ -45,7 +55,7 @@ pub(super) const COMMIT_SHARDS: usize = 8;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct FastCommit {
     pub(super) fidx: u32,
-    /// 0 = CBV Buf, 1 = SRV/UAV Buf, 2 = NullPresharded, 3 = NullAlready
+    /// 0 = CBV Buf, 1 = SRV/UAV Buf, 2 = NullPresharded, 3 = NullAlready, 4 = TexPresharded (same image/resource)
     pub(super) op: u8,
     pub(super) words: [u32; 3],
     pub(super) buf_addr: u64,
@@ -61,6 +71,7 @@ pub(super) struct ChunkOut {
     pub(super) buf_count: usize,
     pub(super) fast_buf_count: usize,
     pub(super) tex_count: usize,
+    pub(super) fast_tex_count: usize,
     pub(super) null_count: usize,
     pub(super) fast_null_count: usize,
     pub(super) null_already_count: usize,
@@ -99,6 +110,7 @@ impl ChunkOut {
         self.buf_count = 0;
         self.fast_buf_count = 0;
         self.tex_count = 0;
+        self.fast_tex_count = 0;
         self.null_count = 0;
         self.fast_null_count = 0;
         self.null_already_count = 0;
@@ -160,6 +172,14 @@ pub(super) struct SlotPrepSnap<'a> {
     pub(super) index_slots: bool,
     pub(super) min_lod_supported: bool,
     pub(super) watch_sh_tex_off: bool,
+    pub(super) fresh_images: &'a std::collections::HashMap<ash::vk::Image, u64>,
+    pub(super) img_blobs: &'a HashMap<(u32, u64), crate::Blob>,
+    pub(super) slot_img: &'a [u64],
+    pub(super) shown0: &'a [u64],
+    pub(super) desc_boff: u64,
+    pub(super) desc_dsz: u64,
+    pub(super) desc_cnt: u32,
+    pub(super) paced_set_empty: bool,
 }
 
 #[inline(always)]
@@ -285,7 +305,7 @@ fn can_fast_commit(snap: &SlotPrepSnap<'_>, addr: u64, idx: u32, cache_fast: boo
 }
 
 #[inline(always)]
-fn fast_commit_shard(idx: u32) -> usize {
+pub(super) fn fast_commit_shard(idx: u32) -> usize {
     ((idx >> 12) as usize) & (COMMIT_SHARDS - 1)
 }
 
@@ -309,12 +329,12 @@ fn try_push_null(
     };
     if idx >= snap.heap_slots
         || u64::from(idx) >= snap.strides_cap
-        || snap.image_slots.contains(idx)
         || snap.read_hooks.contains(idx)
     {
         return false;
     }
-    if !snap.non_null_slots.contains(idx) && !snap.buffer_slots.contains(idx) {
+    let has_img = snap.image_slots.contains(idx);
+    if !has_img && !snap.non_null_slots.contains(idx) && !snap.buffer_slots.contains(idx) {
         if snap.stride_owed_none && can_fast_commit(snap, addr, idx, cache_fast, false) {
             let (sample_ok, cw, add_nav, add_az) = match kind {
                 NullKind::NotAView => (!snap.sample_nav, NON_VIEW_WORDS, 1, 0),
@@ -338,11 +358,11 @@ fn try_push_null(
         *null_already_count += 1;
         items.push(ChunkItem::NullAlready { addr, fidx: idx, cache_fast, words, kind });
         true
-    } else if snap.fast_aside && snap.non_null_slots.contains(idx) {
+    } else if snap.fast_aside && (has_img || snap.non_null_slots.contains(idx)) {
         let zero_stride = snap.buffer_slots.contains(idx) && snap.has_strides;
         sharded[(idx as usize) & (crate::descjob::DESC_SHARDS - 1)]
             .push(crate::descjob::Job::Null { index: idx, zero_stride });
-        if can_fast_commit(snap, addr, idx, cache_fast, false) {
+        if !has_img && can_fast_commit(snap, addr, idx, cache_fast, false) {
             let (sample_ok, cw, add_nav, add_az) = match kind {
                 NullKind::NotAView => (!snap.sample_nav, NON_VIEW_WORDS, 1, 0),
                 NullKind::AddrZero(_) => (!snap.sample_az, words, 0, 1),
@@ -363,11 +383,93 @@ fn try_push_null(
             }
         }
         *null_count += 1;
-        items.push(ChunkItem::NullPresharded { addr, fidx: idx, cache_fast, words, kind });
+        items.push(ChunkItem::NullPresharded { addr, fidx: idx, cache_fast, words, kind, clear_img: has_img });
         true
     } else {
         false
     }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn push_tex_item(
+    snap: &SlotPrepSnap<'_>,
+    sharded: &mut [Vec<crate::descjob::Job>; crate::descjob::DESC_SHARDS],
+    items: &mut Vec<ChunkItem>,
+    out: &mut ChunkOut,
+    tex_count: &mut usize,
+    addr: u64,
+    idx: u32,
+    cache_fast: bool,
+    words: [u32; 3],
+    resource: u64,
+    image: ash::vk::Image,
+    view: ash::vk::ImageView,
+    srv: bool,
+    known_placed: bool,
+    clamped: bool,
+) {
+    *tex_count += 1;
+    if srv
+        && snap.fast_aside
+        && u64::from(idx) < snap.strides_cap
+        && crate::desccheck::check_slot(0, idx, snap.desc_cnt)
+        && !snap.read_hooks.contains(idx)
+        && !snap.buffer_slots.contains(idx)
+        && !snap.fresh_images.contains_key(&image)
+        && let Some(blob) = snap.img_blobs.get(&(0, ash::vk::Handle::as_raw(view)))
+    {
+        let off = snap.desc_boff + u64::from(idx) * snap.desc_dsz;
+        sharded[(idx as usize) & (crate::descjob::DESC_SHARDS - 1)].push(crate::descjob::Job::Bytes {
+            sel: 0,
+            len: blob.len as u8,
+            off,
+            data: blob.data,
+        });
+        let raw_img = ash::vk::Handle::as_raw(image);
+        if snap.index_slots
+            && !clamped
+            && resource != 0
+            && (!known_placed || snap.paced_set_empty)
+            && snap.image_slots.contains(idx)
+            && snap.non_null_slots.contains(idx)
+            && snap.slot_img.get(idx as usize).copied().unwrap_or(0) == resource
+            && snap.shown0.get(idx as usize).copied().unwrap_or(0) == raw_img
+            && can_fast_commit(snap, addr, idx, cache_fast, false)
+        {
+            out.fast_commits[fast_commit_shard(idx)].push(FastCommit {
+                fidx: idx,
+                op: 4,
+                words,
+                buf_addr: 0,
+            });
+            out.fast_tex_count += 1;
+            return;
+        }
+        items.push(ChunkItem::TexPresharded {
+            addr,
+            fidx: idx,
+            cache_fast,
+            words,
+            resource,
+            image,
+            known_placed,
+            clamped,
+        });
+        return;
+    }
+    items.push(ChunkItem::Tex {
+        addr,
+        fidx: idx,
+        cache_fast,
+        words,
+        resource,
+        image,
+        view,
+        srv,
+        known_placed,
+        clamped,
+    });
 }
 
 #[inline(always)]
@@ -642,19 +744,7 @@ pub(super) fn prepare_slots_chunk_into(snap: &SlotPrepSnap<'_>, slots: &[SlotRea
                                 desc,
                             )
                         {
-                            tex_count += 1;
-                            items.push(ChunkItem::Tex {
-                                addr: r.addr,
-                                fidx: idx,
-                                cache_fast,
-                                words: r.words,
-                                resource: pid,
-                                image,
-                                view,
-                                srv: true,
-                                known_placed: true,
-                                clamped,
-                            });
+                            push_tex_item(snap, &mut sharded, &mut items, out, &mut tex_count, r.addr, idx, cache_fast, r.words, pid, image, view, true, true, clamped);
                             continue;
                         }
                     }
@@ -761,19 +851,7 @@ pub(super) fn prepare_slots_chunk_into(snap: &SlotPrepSnap<'_>, slots: &[SlotRea
                         && idx < snap.heap_slots
                         && let Some(&(img, view)) = snap.nulls.get(&(d[1], false))
                     {
-                        tex_count += 1;
-                        items.push(ChunkItem::Tex {
-                            addr: r.addr,
-                            fidx: idx,
-                            cache_fast,
-                            words: r.words,
-                            resource: 0,
-                            image: img.image,
-                            view,
-                            srv: true,
-                            known_placed: false,
-                            clamped: false,
-                        });
+                        push_tex_item(snap, &mut sharded, &mut items, out, &mut tex_count, r.addr, idx, cache_fast, r.words, 0, img.image, view, true, false, false);
                         continue;
                     }
                 } else if snap.gone_ids.contains(resource) {
@@ -803,19 +881,7 @@ pub(super) fn prepare_slots_chunk_into(snap: &SlotPrepSnap<'_>, slots: &[SlotRea
                         d,
                     )
                 {
-                    tex_count += 1;
-                    items.push(ChunkItem::Tex {
-                        addr: r.addr,
-                        fidx: idx,
-                        cache_fast,
-                        words: r.words,
-                        resource: *resource,
-                        image,
-                        view,
-                        srv: true,
-                        known_placed: false,
-                        clamped,
-                    });
+                    push_tex_item(snap, &mut sharded, &mut items, out, &mut tex_count, r.addr, idx, cache_fast, r.words, *resource, image, view, true, false, clamped);
                     continue;
                 }
                 fallback_count += 1;
@@ -1318,6 +1384,9 @@ fn apply_fast_commit_shard(ctx: &FastCommitCtx, chunks: &[ChunkOut], shard: usiz
                         crate::slotcache::SlotBits::remove_raw_disjoint(ctx.buf_words_ptr, ctx.buf_summary_ptr, fc.fidx);
                         crate::slotcache::SlotBits::remove_raw_disjoint(ctx.non_null_words_ptr, ctx.non_null_summary_ptr, fc.fidx);
                     }
+                    4 => {
+                        crate::slotcache::SlotBits::insert_raw_disjoint(ctx.non_null_words_ptr, ctx.non_null_summary_ptr, fc.fidx);
+                    }
                     _ => {}
                 }
                 crate::slotcache::Paged::write_fast_raw(ctx.slot_cache_ptr, i, fc.words);
@@ -1327,7 +1396,7 @@ fn apply_fast_commit_shard(ctx: &FastCommitCtx, chunks: &[ChunkOut], shard: usiz
 }
 
 pub(super) fn commit_fast_parallel(ctx: &FastCommitCtx, chunks: &[ChunkOut], threads: usize) {
-    let total: usize = chunks.iter().map(|c| c.fast_buf_count + c.fast_null_count).sum();
+    let total: usize = chunks.iter().map(|c| c.fast_buf_count + c.fast_null_count + c.fast_tex_count).sum();
     if total == 0 {
         return;
     }

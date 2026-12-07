@@ -2316,8 +2316,8 @@ pub(crate) const DESC_MAX: usize = 64;
 /// A descriptor blob (at most [`DESC_MAX`] bytes), without a heap allocation per descriptor.
 #[derive(Clone, Copy)]
 pub(crate) struct Blob {
-    data: [u8; DESC_MAX],
-    len: usize,
+    pub(crate) data: [u8; DESC_MAX],
+    pub(crate) len: usize,
 }
 
 impl Blob {
