@@ -7,11 +7,14 @@ use ash::vk;
 use std::collections::HashMap;
 
 const SLAB_BYTES: u64 = 64 << 20;
-const MAX_SLABS: usize = 12;
+const MAX_SLABS: usize = 14;
 const AS_ALIGN: u64 = 256;
 const TLAS_RING_SLOTS: usize = 4;
 const MAX_TLAS_INSTANCES: usize = 65_536;
 const GEOM_STRIDE: usize = 56;
+const RETIRE_SERIAL_MARGIN: u64 = 64;
+const COMPACT_QUERY_CAP: u32 = 4096;
+const COMPACT_DRAIN_BUDGET: usize = 256;
 
 /// Maps a DXGI vertex format code to `(VkFormat, min_bytes_per_vertex)` supported by
 /// `VK_KHR_acceleration_structure` triangle builds.
@@ -55,12 +58,21 @@ struct TlasSlot {
     accel: vk::AccelerationStructureKHR,
     device_address: u64,
     capacity: u64,
+    used_blas: crate::fx::HashSet<u64>,
 }
 
 #[derive(Default)]
 struct TlasRing {
     slots: Vec<TlasSlot>,
     cursor: usize,
+}
+
+struct PendingCompact {
+    dst_va: u64,
+    orig_accel: vk::AccelerationStructureKHR,
+    orig_da: u64,
+    query_idx: u32,
+    ready_serial: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -85,9 +97,12 @@ pub(crate) struct LiveRtasState {
     slab_cursor: u64,
     free_ranges: Vec<(u64, vk::Buffer, u64, u64)>,
     guest_blas: HashMap<u64, LiveAsHandle>,
-    guest_blas_alias: HashMap<u64, u64>,
+    guest_blas_alias: HashMap<u64, (u64, u64)>,
     tlas_rings: HashMap<u64, TlasRing>,
     scratch: Option<Buf>,
+    compact_query_pool: vk::QueryPool,
+    free_compact_queries: Vec<u32>,
+    pending_compacts: Vec<PendingCompact>,
     pub(crate) stats: LiveBuildStats,
 }
 
@@ -103,6 +118,7 @@ impl std::fmt::Debug for LiveRtasState {
 }
 
 impl LiveRtasState {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn blas_address_for(&self, guest_va: u64) -> Option<u64> {
         if guest_va == 0 {
             return None;
@@ -110,7 +126,7 @@ impl LiveRtasState {
         if let Some(h) = self.guest_blas.get(&guest_va) {
             return Some(h.device_address);
         }
-        self.guest_blas_alias.get(&guest_va).copied()
+        self.guest_blas_alias.get(&guest_va).map(|&(_, da)| da)
     }
 
     pub(crate) fn blas_address_for_mut(&mut self, guest_va: u64, frame: u64) -> Option<u64> {
@@ -121,14 +137,17 @@ impl LiveRtasState {
             h.last_used_frame = frame;
             return Some(h.device_address);
         }
-        let da = self.guest_blas_alias.get(&guest_va).copied()?;
-        for h in self.guest_blas.values_mut() {
-            if h.device_address == da {
-                h.last_used_frame = frame;
-                break;
-            }
+        let &(primary_va, da) = self.guest_blas_alias.get(&guest_va)?;
+        if let Some(h) = self.guest_blas.get_mut(&primary_va) {
+            h.last_used_frame = frame;
         }
         Some(da)
+    }
+
+    pub(crate) fn is_blas_pinned(&self, device_address: u64) -> bool {
+        self.tlas_rings
+            .values()
+            .any(|r| r.slots.iter().any(|s| s.used_blas.contains(&device_address)))
     }
 
     pub(crate) fn evict_stale_blas(
@@ -141,7 +160,10 @@ impl LiveRtasState {
         let stale: Vec<u64> = self
             .guest_blas
             .iter()
-            .filter(|(_, h)| current_frame.saturating_sub(h.last_used_frame) >= min_age)
+            .filter(|(_, h)| {
+                current_frame.saturating_sub(h.last_used_frame) >= min_age
+                    && !self.is_blas_pinned(h.device_address)
+            })
             .map(|(&va, _)| va)
             .collect();
         let mut evicted_das = Vec::with_capacity(stale.len());
@@ -153,25 +175,89 @@ impl LiveRtasState {
             }
         }
         if !evicted_das.is_empty() {
-            self.guest_blas_alias.retain(|_, da| !evicted_das.contains(da));
+            self.guest_blas_alias.retain(|_, (_, da)| !evicted_das.contains(da));
         }
         stale.len()
+    }
+
+    /// Reclaims stale BLAS entries using progressive LRU age floors (`60 -> 15 -> 4` frames).
+    pub(crate) fn evict_tiered_blas(
+        &mut self,
+        current_frame: u64,
+        retire_serial: u64,
+        retired_accels: &mut Vec<vk::AccelerationStructureKHR>,
+    ) -> usize {
+        for min_age in [60u64, 15, 4] {
+            let n = self.evict_stale_blas(current_frame, min_age, retire_serial, retired_accels);
+            if n > 0 {
+                return n;
+            }
+        }
+        0
     }
 
     pub(crate) fn record_alias(&mut self, dst_va: u64, src_va: u64) {
         if dst_va == 0 || src_va == 0 {
             return;
         }
-        if let Some(da) = self.blas_address_for(src_va) {
-            self.guest_blas_alias.insert(dst_va, da);
+        if let Some(h) = self.guest_blas.get(&src_va) {
+            self.guest_blas_alias.insert(dst_va, (src_va, h.device_address));
+        } else if let Some(&(primary_va, da)) = self.guest_blas_alias.get(&src_va) {
+            self.guest_blas_alias.insert(dst_va, (primary_va, da));
         }
     }
 
+    /// Sorts and merges contiguous completed free slab intervals on the same `slab_buf`.
+    fn coalesce_free_ranges(&mut self, completed_serial: u64) {
+        use vk::Handle;
+        if self.free_ranges.len() <= 1 {
+            return;
+        }
+        let mut ready = Vec::with_capacity(self.free_ranges.len());
+        let mut pending = Vec::new();
+        for item in self.free_ranges.drain(..) {
+            if item.0 <= completed_serial {
+                ready.push(item);
+            } else {
+                pending.push(item);
+            }
+        }
+        ready.sort_unstable_by_key(|&(serial, buf, off, _)| (buf.as_raw(), off, serial));
+        let mut merged: Vec<(u64, vk::Buffer, u64, u64)> = Vec::with_capacity(ready.len());
+        for (serial, buf, off, cap) in ready {
+            if let Some(last) = merged.last_mut()
+                && last.1 == buf
+                && last.2.saturating_add(last.3) == off
+            {
+                last.0 = last.0.max(serial);
+                last.3 = last.3.saturating_add(cap);
+            } else {
+                merged.push((serial, buf, off, cap));
+            }
+        }
+        merged.extend(pending);
+        self.free_ranges = merged;
+    }
+
     fn take_free_range(&mut self, size: u64, completed_serial: u64) -> Option<(vk::Buffer, u64, u64)> {
-        let idx = self
-            .free_ranges
-            .iter()
-            .position(|&(ready, _, _, cap)| ready <= completed_serial && cap >= size)?;
+        let pick_best = |ranges: &[(u64, vk::Buffer, u64, u64)]| {
+            ranges
+                .iter()
+                .enumerate()
+                .filter(|&(_, &(ready, _, _, cap))| ready <= completed_serial && cap >= size)
+                .min_by_key(|&(_, &(_, _, _, cap))| cap)
+                .map(|(i, _)| i)
+        };
+        let idx = match pick_best(&self.free_ranges) {
+            Some(i) => i,
+            None => {
+                if self.free_ranges.len() <= 1 {
+                    return None;
+                }
+                self.coalesce_free_ranges(completed_serial);
+                pick_best(&self.free_ranges)?
+            }
+        };
         let (ready, buf, off, cap) = self.free_ranges.swap_remove(idx);
         if cap >= size + AS_ALIGN {
             self.free_ranges.push((ready, buf, off + size, cap - size));
@@ -231,6 +317,19 @@ impl LiveRtasState {
         Ok(RtasPool::align_scratch(addr, align))
     }
 
+    fn ensure_compact_query_pool(&mut self, d: &crate::dev::Dev) -> Option<(vk::QueryPool, u32)> {
+        if self.compact_query_pool == vk::QueryPool::null() {
+            let ci = vk::QueryPoolCreateInfo::default()
+                .query_type(vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR)
+                .query_count(COMPACT_QUERY_CAP);
+            let pool = unsafe { d.dev.create_query_pool(&ci, None) }.ok()?;
+            self.compact_query_pool = pool;
+            self.free_compact_queries = (0..COMPACT_QUERY_CAP).rev().collect();
+        }
+        let q_idx = self.free_compact_queries.pop()?;
+        Some((self.compact_query_pool, q_idx))
+    }
+
     pub(crate) unsafe fn destroy_all(
         &mut self,
         dev: &ash::Device,
@@ -264,6 +363,12 @@ impl LiveRtasState {
                 dev.free_memory(scratch.mem, None);
             }
         }
+        if self.compact_query_pool != vk::QueryPool::null() {
+            unsafe { dev.destroy_query_pool(self.compact_query_pool, None) };
+            self.compact_query_pool = vk::QueryPool::null();
+        }
+        self.free_compact_queries.clear();
+        self.pending_compacts.clear();
         self.free_ranges.clear();
         self.guest_blas_alias.clear();
         self.slab_cursor = 0;
@@ -394,10 +499,12 @@ impl VulkanBackend {
         if vk_geoms.is_empty() {
             return;
         }
-        let build_flags = if guest_flags & 0x8 != 0 {
+        let is_dynamic = guest_flags & 0x8 != 0;
+        let build_flags = if is_dynamic {
             vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_BUILD
         } else {
             vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE
+                | vk::BuildAccelerationStructureFlagsKHR::ALLOW_COMPACTION
         };
         let mut build_info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
             .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
@@ -416,20 +523,31 @@ impl VulkanBackend {
         let completed = self.completed_serial();
         let align = self.rtas.scratch_min_alignment;
         if let Some(old) = self.rtas.live.guest_blas.remove(&dst_va) {
-            self.rtas.queue_retire(self.serial + 2, old.accel, vk::Buffer::null(), vk::DeviceMemory::null());
-            self.rtas.live.free_ranges.push((self.serial + 2, old.slab_buf, old.offset, old.capacity));
+            let retire = self.serial + if self.rtas.live.is_blas_pinned(old.device_address) { RETIRE_SERIAL_MARGIN } else { 2 };
+            self.rtas.queue_retire(retire, old.accel, vk::Buffer::null(), vk::DeviceMemory::null());
+            self.rtas.live.free_ranges.push((retire, old.slab_buf, old.offset, old.capacity));
+            self.rtas.live.guest_blas_alias.retain(|_, &mut (_, da)| da != old.device_address);
         }
         let alloc = match self.rtas.live.alloc_slab_range(&self.d, sizes.acceleration_structure_size, completed) {
             Some(found) => Some(found),
             None => {
-                let mut accels = Vec::new();
-                if self.rtas.live.evict_stale_blas(self.present_no, 60, self.serial + 2, &mut accels) > 0 {
-                    for a in accels {
-                        self.rtas.queue_retire(self.serial + 2, a, vk::Buffer::null(), vk::DeviceMemory::null());
-                    }
-                    self.rtas.live.alloc_slab_range(&self.d, sizes.acceleration_structure_size, completed)
+                self.drain_blas_compactions();
+                self.rtas.live.coalesce_free_ranges(completed);
+                if let Some(found) = self.rtas.live.alloc_slab_range(&self.d, sizes.acceleration_structure_size, completed) {
+                    Some(found)
                 } else {
-                    None
+                    let mut accels = Vec::new();
+                    let retire = self.serial + 2;
+                    let evicted = self.rtas.live.evict_tiered_blas(self.present_no, retire, &mut accels);
+                    for a in accels {
+                        self.rtas.queue_retire(retire, a, vk::Buffer::null(), vk::DeviceMemory::null());
+                    }
+                    self.rtas.live.coalesce_free_ranges(completed);
+                    if evicted > 0 || !self.rtas.live.free_ranges.is_empty() {
+                        self.rtas.live.alloc_slab_range(&self.d, sizes.acceleration_structure_size, completed)
+                    } else {
+                        None
+                    }
                 }
             }
         };
@@ -456,11 +574,38 @@ impl VulkanBackend {
             .dst_acceleration_structure(accel)
             .scratch_data(vk::DeviceOrHostAddressKHR { device_address: scratch_addr });
 
+        let compact_query = if !is_dynamic {
+            self.rtas.live.ensure_compact_query_pool(&self.d)
+        } else {
+            None
+        };
         if self.record_setup(|d, cb| unsafe {
             record_as_build_with_barrier(&d.dev, &accel_fn, cb, &build_info, &vk_ranges);
+            if let Some((qpool, q_idx)) = compact_query {
+                d.dev.cmd_reset_query_pool(cb, qpool, q_idx, 1);
+                accel_fn.cmd_write_acceleration_structures_properties(
+                    cb,
+                    &[accel],
+                    vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR,
+                    qpool,
+                    q_idx,
+                );
+            }
         }).is_err() {
+            if let Some((_, q_idx)) = compact_query {
+                self.rtas.live.free_compact_queries.push(q_idx);
+            }
             unsafe { accel_fn.destroy_acceleration_structure(accel, None) };
             return;
+        }
+        if let Some((_, q_idx)) = compact_query {
+            self.rtas.live.pending_compacts.push(PendingCompact {
+                dst_va,
+                orig_accel: accel,
+                orig_da: device_address,
+                query_idx: q_idx,
+                ready_serial: self.serial + 2,
+            });
         }
         self.rtas.live.guest_blas.insert(dst_va, LiveAsHandle {
             accel,
@@ -477,7 +622,126 @@ impl VulkanBackend {
         }
     }
 
+    fn drain_blas_compactions(&mut self) {
+        if self.rtas.live.pending_compacts.is_empty()
+            || self.rtas.live.compact_query_pool == vk::QueryPool::null()
+        {
+            return;
+        }
+        let Some(accel_fn) = self.accel_fn.clone() else { return };
+        let qpool = self.rtas.live.compact_query_pool;
+        let completed = self.completed_serial();
+        let pending = std::mem::take(&mut self.rtas.live.pending_compacts);
+        let mut remaining = Vec::new();
+        let mut drained = 0usize;
+
+        for p in pending {
+            if p.ready_serial > completed || drained >= COMPACT_DRAIN_BUDGET {
+                remaining.push(p);
+                continue;
+            }
+            let Some(old_cap) = self
+                .rtas
+                .live
+                .guest_blas
+                .get(&p.dst_va)
+                .filter(|h| h.device_address == p.orig_da)
+                .map(|h| h.capacity)
+            else {
+                self.rtas.live.free_compact_queries.push(p.query_idx);
+                continue;
+            };
+            let mut sz = [0u64; 1];
+            let res = unsafe {
+                self.d.dev.get_query_pool_results(
+                    qpool,
+                    p.query_idx,
+                    &mut sz,
+                    vk::QueryResultFlags::TYPE_64,
+                )
+            };
+            match res {
+                Err(vk::Result::NOT_READY) => {
+                    remaining.push(p);
+                    continue;
+                }
+                Err(_) => {
+                    self.rtas.live.free_compact_queries.push(p.query_idx);
+                    continue;
+                }
+                Ok(()) => {
+                    self.rtas.live.free_compact_queries.push(p.query_idx);
+                }
+            }
+            drained += 1;
+            let compacted = RtasPool::align_scratch(sz[0].max(AS_ALIGN), AS_ALIGN);
+            if sz[0] == 0 || compacted + (old_cap / 8).max(AS_ALIGN) > old_cap {
+                continue;
+            }
+            let Some((slab_buf, offset, capacity, _)) =
+                self.rtas.live.alloc_slab_range(&self.d, compacted, completed)
+            else {
+                continue;
+            };
+            let as_ci = vk::AccelerationStructureCreateInfoKHR::default()
+                .buffer(slab_buf)
+                .offset(offset)
+                .size(compacted)
+                .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL);
+            let Ok(compact_accel) = (unsafe { accel_fn.create_acceleration_structure(&as_ci, None) }) else {
+                self.rtas.live.free_ranges.push((completed, slab_buf, offset, capacity));
+                continue;
+            };
+            let addr_info = vk::AccelerationStructureDeviceAddressInfoKHR::default()
+                .acceleration_structure(compact_accel);
+            let compact_da = unsafe { accel_fn.get_acceleration_structure_device_address(&addr_info) };
+            let copy_ok = self.record_setup(|d, cb| unsafe {
+                let copy_info = vk::CopyAccelerationStructureInfoKHR::default()
+                    .src(p.orig_accel)
+                    .dst(compact_accel)
+                    .mode(vk::CopyAccelerationStructureModeKHR::COMPACT);
+                let barrier = [crate::rtas::scratch_uav_barrier()];
+                let dep = vk::DependencyInfo::default().memory_barriers(&barrier);
+                accel_fn.cmd_copy_acceleration_structure(cb, &copy_info);
+                d.dev.cmd_pipeline_barrier2(cb, &dep);
+            });
+            if copy_ok.is_err() {
+                unsafe { accel_fn.destroy_acceleration_structure(compact_accel, None) };
+                self.rtas.live.free_ranges.push((completed, slab_buf, offset, capacity));
+                continue;
+            }
+            let Some(old) = self.rtas.live.guest_blas.get_mut(&p.dst_va) else {
+                unsafe { accel_fn.destroy_acceleration_structure(compact_accel, None) };
+                self.rtas.live.free_ranges.push((completed, slab_buf, offset, capacity));
+                continue;
+            };
+            let last_used_frame = old.last_used_frame;
+            let old_entry = std::mem::replace(
+                old,
+                LiveAsHandle {
+                    accel: compact_accel,
+                    device_address: compact_da,
+                    slab_buf,
+                    offset,
+                    capacity,
+                    last_used_frame,
+                },
+            );
+            for (_, da) in self.rtas.live.guest_blas_alias.values_mut() {
+                if *da == p.orig_da {
+                    *da = compact_da;
+                }
+            }
+            let retire = self.serial + if self.rtas.live.is_blas_pinned(p.orig_da) { RETIRE_SERIAL_MARGIN } else { 2 };
+            self.rtas.queue_retire(retire, old_entry.accel, vk::Buffer::null(), vk::DeviceMemory::null());
+            self.rtas.live.free_ranges.push((retire, old_entry.slab_buf, old_entry.offset, old_entry.capacity));
+        }
+
+        self.rtas.live.pending_compacts.extend(remaining);
+    }
+
     fn live_build_tlas(&mut self, dst_va: u64, guest_flags: u32, num_descs: u32, instances_va: u64) {
+        self.drain_blas_compactions();
         let count = (num_descs as usize).min(MAX_TLAS_INSTANCES);
         if count == 0 || instances_va == 0 {
             return;
@@ -493,6 +757,7 @@ impl VulkanBackend {
         }
 
         let (mut total, mut mapped, mut unmapped, mut zero) = (0u64, 0u64, 0u64, 0u64);
+        let mut used_blas: crate::fx::HashSet<u64> = crate::fx::HashSet::default();
         let frame_no = self.present_no;
         for chunk in raw.chunks_exact_mut(64) {
             total += 1;
@@ -500,6 +765,7 @@ impl VulkanBackend {
             if guest_blas_va == 0 {
                 zero += 1;
             } else if let Some(da) = self.rtas.live.blas_address_for_mut(guest_blas_va, frame_no) {
+                used_blas.insert(da);
                 chunk[56..64].copy_from_slice(&da.to_le_bytes());
                 mapped += 1;
             } else {
@@ -551,7 +817,7 @@ impl VulkanBackend {
             return;
         };
 
-        let retire_serial = self.serial + 8;
+        let retire_serial = self.serial + RETIRE_SERIAL_MARGIN;
         let mut retire_old: Option<TlasSlot> = None;
         let (tlas_accel, tlas_da) = {
             let ring = self.rtas.live.tlas_rings.entry(dst_va).or_default();
@@ -569,7 +835,13 @@ impl VulkanBackend {
                 };
                 let addr_info = vk::AccelerationStructureDeviceAddressInfoKHR::default().acceleration_structure(accel);
                 let device_address = unsafe { accel_fn.get_acceleration_structure_device_address(&addr_info) };
-                ring.slots.push(TlasSlot { buf, accel, device_address, capacity: alloc_bytes });
+                ring.slots.push(TlasSlot {
+                    buf,
+                    accel,
+                    device_address,
+                    capacity: alloc_bytes,
+                    used_blas: crate::fx::HashSet::default(),
+                });
                 ring.slots.len() - 1
             } else {
                 let idx = ring.cursor % ring.slots.len();
@@ -588,10 +860,20 @@ impl VulkanBackend {
                     };
                     let addr_info = vk::AccelerationStructureDeviceAddressInfoKHR::default().acceleration_structure(accel);
                     let device_address = unsafe { accel_fn.get_acceleration_structure_device_address(&addr_info) };
-                    retire_old = Some(std::mem::replace(&mut ring.slots[idx], TlasSlot { buf, accel, device_address, capacity: alloc_bytes }));
+                    retire_old = Some(std::mem::replace(
+                        &mut ring.slots[idx],
+                        TlasSlot {
+                            buf,
+                            accel,
+                            device_address,
+                            capacity: alloc_bytes,
+                            used_blas: crate::fx::HashSet::default(),
+                        },
+                    ));
                 }
                 idx
             };
+            ring.slots[slot_idx].used_blas = used_blas;
             (ring.slots[slot_idx].accel, ring.slots[slot_idx].device_address)
         };
         let mut extra_slots = Vec::new();
@@ -611,11 +893,12 @@ impl VulkanBackend {
         }
 
         self.rtas.live.stats.host_tlas_built += 1;
-        if self.rtas.live.stats.host_tlas_built % 60 == 0 && self.rtas.live.slabs.len() >= MAX_SLABS.saturating_sub(1) {
+        if self.rtas.live.stats.host_tlas_built % 10 == 0 && self.rtas.live.slabs.len() >= MAX_SLABS.saturating_sub(2) {
             let mut accels = Vec::new();
-            self.rtas.live.evict_stale_blas(frame_no, 60, retire_serial, &mut accels);
+            let evict_retire = self.serial + 2;
+            self.rtas.live.evict_stale_blas(frame_no, 60, evict_retire, &mut accels);
             for a in accels {
-                self.rtas.queue_retire(retire_serial, a, vk::Buffer::null(), vk::DeviceMemory::null());
+                self.rtas.queue_retire(evict_retire, a, vk::Buffer::null(), vk::DeviceMemory::null());
             }
         }
         self.rtas.register_guest_tlas(dst_va, tlas_da);
@@ -711,5 +994,122 @@ mod tests {
         assert_eq!(st.blas_address_for(0x2000), Some(0xB000));
         assert_eq!(st.blas_address_for(0x2001), Some(0xB000));
         assert_eq!(st.free_ranges, vec![(42, vk::Buffer::null(), 0, 512)]);
+    }
+
+    #[test]
+    fn coalesce_merges_contiguous_ready_ranges_same_buffer_only() {
+        use vk::Handle;
+        let mut st = LiveRtasState::default();
+        let b1 = vk::Buffer::from_raw(1);
+        let b2 = vk::Buffer::from_raw(2);
+        st.free_ranges = vec![
+            (5, b1, 512, 256),
+            (3, b1, 256, 256),
+            (20, b1, 768, 256), // not ready at serial 10
+            (4, b2, 256, 256),  // different buffer
+        ];
+        // Requesting 512 triggers coalescing of ready (256, 256) + (512, 256) on b1.
+        assert_eq!(st.take_free_range(512, 10), Some((b1, 256, 512)));
+        assert_eq!(st.free_ranges.len(), 2);
+        assert!(st.free_ranges.contains(&(20, b1, 768, 256)));
+        assert!(st.free_ranges.contains(&(4, b2, 256, 256)));
+    }
+
+    #[test]
+    fn alias_hit_updates_primary_last_used_and_tiered_eviction_falls_through() {
+        let mut st = LiveRtasState::default();
+        st.guest_blas.insert(0x1000, LiveAsHandle {
+            accel: vk::AccelerationStructureKHR::null(),
+            device_address: 0xA000,
+            slab_buf: vk::Buffer::null(),
+            offset: 0,
+            capacity: 256,
+            last_used_frame: 10,
+        });
+        st.guest_blas.insert(0x2000, LiveAsHandle {
+            accel: vk::AccelerationStructureKHR::null(),
+            device_address: 0xB000,
+            slab_buf: vk::Buffer::null(),
+            offset: 256,
+            capacity: 256,
+            last_used_frame: 85,
+        });
+        st.record_alias(0x3000, 0x1000);
+        // Chained alias hit bumps primary 0x1000 to frame 98 so age-60 and age-15 skip both? Wait: 0x2000 is age 15 at frame 100!
+        assert_eq!(st.blas_address_for_mut(0x3000, 98), Some(0xA000));
+        assert_eq!(st.guest_blas[&0x1000].last_used_frame, 98);
+
+        let mut accels = Vec::new();
+        assert_eq!(st.evict_tiered_blas(100, 50, &mut accels), 1);
+        assert_eq!(st.blas_address_for(0x2000), None);
+        assert_eq!(st.blas_address_for(0x1000), Some(0xA000));
+        assert_eq!(st.blas_address_for(0x3000), Some(0xA000));
+    }
+
+    fn dummy_tlas_slot(used_blas: crate::fx::HashSet<u64>) -> TlasSlot {
+        TlasSlot {
+            buf: Buf {
+                buf: vk::Buffer::null(),
+                mem: vk::DeviceMemory::null(),
+                ptr: std::ptr::null_mut(),
+                size: 0,
+                addr: 0,
+            },
+            accel: vk::AccelerationStructureKHR::null(),
+            device_address: 0,
+            capacity: 0,
+            used_blas,
+        }
+    }
+
+    #[test]
+    fn evict_stale_blas_skips_entries_pinned_by_active_tlas_ring() {
+        let mut st = LiveRtasState::default();
+        st.guest_blas.insert(0x1000, LiveAsHandle {
+            accel: vk::AccelerationStructureKHR::null(),
+            device_address: 0xA000,
+            slab_buf: vk::Buffer::null(),
+            offset: 0,
+            capacity: 256,
+            last_used_frame: 1,
+        });
+        st.guest_blas.insert(0x2000, LiveAsHandle {
+            accel: vk::AccelerationStructureKHR::null(),
+            device_address: 0xB000,
+            slab_buf: vk::Buffer::null(),
+            offset: 256,
+            capacity: 256,
+            last_used_frame: 1,
+        });
+        let mut pinned = crate::fx::HashSet::default();
+        pinned.insert(0xA000);
+        let mut ring = TlasRing::default();
+        ring.slots.push(dummy_tlas_slot(pinned));
+        ring.slots.push(dummy_tlas_slot(crate::fx::HashSet::default()));
+        st.tlas_rings.insert(0xda10_0000, ring);
+
+        let mut accels = Vec::new();
+        assert_eq!(st.evict_tiered_blas(100, 50, &mut accels), 1);
+        assert_eq!(st.blas_address_for(0x1000), Some(0xA000));
+        assert_eq!(st.blas_address_for(0x2000), None);
+    }
+
+    #[test]
+    fn removing_primary_blas_prunes_stale_aliases_by_device_address() {
+        let mut st = LiveRtasState::default();
+        st.guest_blas.insert(0x1000, LiveAsHandle {
+            accel: vk::AccelerationStructureKHR::null(),
+            device_address: 0xA000,
+            slab_buf: vk::Buffer::null(),
+            offset: 0,
+            capacity: 256,
+            last_used_frame: 10,
+        });
+        st.record_alias(0x3000, 0x1000);
+        assert_eq!(st.blas_address_for(0x3000), Some(0xA000));
+
+        let old = st.guest_blas.remove(&0x1000).unwrap();
+        st.guest_blas_alias.retain(|_, &mut (_, da)| da != old.device_address);
+        assert_eq!(st.blas_address_for(0x3000), None);
     }
 }
