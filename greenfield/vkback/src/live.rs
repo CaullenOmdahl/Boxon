@@ -339,6 +339,7 @@ impl Live {
         crate::watch::start();
         be.use_direct_descriptors();
         be.lat_init();
+        crate::submit::boost_thread_priority();
         be.start_submitter();
         be.warm_init();
         let mut live = Live {

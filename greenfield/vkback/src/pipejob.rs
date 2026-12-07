@@ -446,6 +446,24 @@ pub struct Workers {
     handles: Vec<std::thread::JoinHandle<()>>,
 }
 
+const AMD_VENDOR_ID: u32 = 0x1002;
+const WIN_AMD_BUSY_CAP: usize = 4;
+static VENDOR_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub(crate) fn init_vendor_id(vendor_id: u32) {
+    VENDOR_ID.store(vendor_id, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[inline]
+fn compute_busy_threads(cores: usize, play: usize, is_windows: bool, vendor_id: u32, env_override: bool) -> usize {
+    let base = cores.saturating_sub(2).max(play);
+    if is_windows && vendor_id == AMD_VENDOR_ID && !env_override {
+        base.min(WIN_AMD_BUSY_CAP).max(1)
+    } else {
+        base
+    }
+}
+
 /// Pipeline workers during play (`VKB_PIPE_THREADS`, tune, default 3): few, beside the title's own
 /// threads. While the renderer waits for pipelines (a draw's wait, the compile hold) or the store's
 /// warm-up is starting recorded pipelines, every worker works ([`busy_threads`]: all cores but
@@ -454,10 +472,17 @@ pub fn play_threads() -> usize {
     crate::envc!("VKB_PIPE_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(3).max(1)
 }
 
-/// Workers while loading or waiting for pipelines: all cores but two (at least the play count).
+/// Workers while loading or waiting for pipelines: all cores but two (at least the play count),
+/// capped on Windows AMD drivers (`0x1002`) unless `VKB_PIPE_THREADS` overrides it.
 pub fn busy_threads() -> usize {
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    cores.saturating_sub(2).max(play_threads())
+    compute_busy_threads(
+        cores,
+        play_threads(),
+        cfg!(windows),
+        VENDOR_ID.load(std::sync::atomic::Ordering::Relaxed),
+        crate::envc!("VKB_PIPE_THREADS").is_ok(),
+    )
 }
 
 /// Jobs not taken yet: those a draw waits for go first, the warm-up's after them (a draw that
@@ -727,6 +752,14 @@ mod tests {
         assert!(r(Some("rgp"), None).is_some());
         assert!(r(Some(""), None).is_some());
         assert!(r(None, Some("1")).is_some());
+    }
+
+    #[test]
+    fn windows_amd_caps_busy_threads_unless_overridden() {
+        assert_eq!(super::compute_busy_threads(16, 3, true, 0x1002, false), 4);
+        assert_eq!(super::compute_busy_threads(16, 6, true, 0x1002, true), 14);
+        assert_eq!(super::compute_busy_threads(16, 3, false, 0x1002, false), 14);
+        assert_eq!(super::compute_busy_threads(16, 3, true, 0x10de, false), 14);
     }
 }
 
