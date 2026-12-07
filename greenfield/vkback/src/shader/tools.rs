@@ -6,7 +6,7 @@ use crate::shaderdb::{self, Kind, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 /// A lock of `Mem`'s, whatever panicked while holding it: its tables are single inserts and
 /// removes, valid whatever happened beside them (as xlate.rs takes its job map).
@@ -139,6 +139,9 @@ pub struct ToolSet {
     pub mem: Arc<Mem>,
     /// Live: the thread that writes. `None`: written by the caller (tools, the replayer).
     pub writer: Option<Arc<shaderdb::Writer>>,
+    /// True in live runs with a native `translate-dir` binary so shader DXIL emission runs
+    /// in-process via `boxon-vkshader` instead of spawning `translate-dir` subprocesses (#137).
+    pub in_process: bool,
 }
 
 impl std::ops::Deref for Tools {
@@ -172,6 +175,154 @@ fn same_path(a: &Path, b: &Path) -> bool {
     a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(ca), Ok(cb)) if ca == cb)
 }
 
+fn is_script_binary(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 2];
+    f.read_exact(&mut magic).is_ok() && &magic == b"#!"
+}
+
+fn init_inprocess_translator() {
+    static ONCE: OnceLock<()> = OnceLock::new();
+    ONCE.get_or_init(|| {
+        boxon_vkshader::emit::set_vkback_host();
+        boxon_vkshader::emit::set_early_depth(true);
+    });
+}
+
+fn stage_name(s: boxon_vkshader::HwStage) -> &'static str {
+    use boxon_vkshader::HwStage;
+    match s {
+        HwStage::Ls => "LS",
+        HwStage::Hs => "HS",
+        HwStage::Es => "ES",
+        HwStage::Gs => "GS",
+        HwStage::Vs => "VS",
+        HwStage::Ps => "PS",
+        HwStage::Ms => "MS",
+        HwStage::Cs => "CS",
+    }
+}
+
+fn root_code(r: boxon_vkshader::RootType) -> u32 {
+    use boxon_vkshader::RootType;
+    match r {
+        RootType::Constants => 0,
+        RootType::Descriptor => 1,
+        RootType::Table => 2,
+        RootType::ImmediateSampler => 3,
+        RootType::ResourceHeap => 4,
+        RootType::SamplerHeap => 5,
+        RootType::Other(x) => 6 + x,
+    }
+}
+
+fn json_u8_list(v: &[u8]) -> String {
+    format!("[{}]", v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","))
+}
+
+fn json_str(text: &str) -> String {
+    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn format_meta_json(s: &boxon_vkshader::emit::HostShader, threads: Option<[u32; 3]>) -> String {
+    use std::fmt::Write as _;
+    let mut o = String::new();
+    write!(o, "{{\"stage\":\"{}\",\"user_data\":[", stage_name(s.stage)).unwrap();
+    o += &s
+        .user_data
+        .iter()
+        .map(|u| format!("[{},{},{},{}]", u.index, u.slot, root_code(u.root), u.dword))
+        .collect::<Vec<_>>()
+        .join(",");
+    write!(
+        o,
+        "],\"user_dwords\":{},\"root_cbvs\":{},\"root_srvs\":{},\"root_uavs\":{},\"root_indexed_views\":[",
+        s.user_data_dwords(),
+        json_u8_list(&s.root_cbvs),
+        json_u8_list(&s.root_srvs),
+        json_u8_list(&s.root_uavs)
+    )
+    .unwrap();
+    o += &s
+        .root_indexed_views
+        .iter()
+        .map(|v| {
+            format!(
+                "[{},{},{},{},{}]",
+                v.table_slot, v.constant_slot, v.constant_dword, v.byte_offset, v.shift
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    write!(o, "],\"static_samplers\":{},\"samplers\":[", s.static_samplers.len()).unwrap();
+    o += &s
+        .static_samplers
+        .iter()
+        .map(|q| {
+            format!(
+                "{{\"filter\":{},\"address\":[{},{},{}],\"bias\":{},\"aniso\":{},\"cmp\":{},\"border\":{},\"min_lod\":{},\"max_lod\":{}}}",
+                q.filter_for_host(true),
+                q.address[0],
+                q.address[1],
+                q.address[2],
+                q.mip_lod_bias,
+                q.max_anisotropy,
+                q.comparison,
+                q.border,
+                q.min_lod,
+                q.max_lod
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    o += "]";
+    if let Some([x, y, z]) = threads {
+        write!(o, ",\"threads\":[{x},{y},{z}]").unwrap();
+    }
+    if let Some(why) = s.kept_per_lane {
+        write!(o, ",\"kept_per_lane\":{}", json_str(why)).unwrap();
+    }
+    o += "}";
+    o
+}
+
+fn cs_threads(container: &[u8]) -> Option<[u32; 3]> {
+    let c = boxon_vkshader::Container::parse(container).ok()?;
+    let part = c.part(boxon_vkshader::FourCC::DXIL).or(c.part(boxon_vkshader::FourCC::ACCC))?;
+    boxon_vkshader::native_programs(part.data).ok()?.iter().find_map(|p| match &p.io {
+        boxon_vkshader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
+        _ => None,
+    })
+}
+
+fn translate_in_process(stage: &str, hash: &str, dir: &Path, container: &[u8]) -> Result<PathBuf, String> {
+    init_inprocess_translator();
+    let res = std::panic::catch_unwind(|| boxon_vkshader::emit::translate(container));
+    let hs = match res {
+        Ok(Ok(hs)) => hs,
+        Ok(Err(e)) => return Err(format!("boxon-vkshader failed on {stage}-{hash}.bin: {e:?}")),
+        Err(p) => {
+            let msg = p
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| p.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("panic");
+            return Err(format!("boxon-vkshader panicked on {stage}-{hash}.bin: {msg}"));
+        }
+    };
+    let sname = stage_name(hs.stage);
+    let out_dir = dir.join("out").join(sname);
+    std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+    let threads = if hs.stage == boxon_vkshader::HwStage::Cs { cs_threads(container) } else { None };
+    let meta = format_meta_json(&hs, threads);
+    std::fs::write(out_dir.join(format!("{hash}.dxil")), &hs.dxil).map_err(|e| e.to_string())?;
+    std::fs::write(out_dir.join(format!("{hash}.meta.json")), meta).map_err(|e| e.to_string())?;
+    Ok(out_dir)
+}
+
 fn read_legacy<T>(path: Option<&PathBuf>, kind: Kind, f: impl FnOnce(&shaderdb::Db) -> Result<T, String>) -> Option<T> {
     let p = path.filter(|p| p.is_file())?;
     match shaderdb::with_readonly(p, kind, f) {
@@ -202,7 +353,7 @@ impl Tools {
     /// For a tool or the replayer: reads and writes on the caller's threads.
     pub fn offline(containers: Containers, db: PathBuf, translate_dir: PathBuf, probe: PathBuf) -> Tools {
         let scratch = db.with_file_name("tmp");
-        Tools(Arc::new(ToolSet { containers, legacy_source: None, db, legacy_db: None, scratch, translate_dir, probe, mem: Arc::default(), writer: None }))
+        Tools(Arc::new(ToolSet { containers, legacy_source: None, db, legacy_db: None, scratch, translate_dir, probe, mem: Arc::default(), writer: None, in_process: false }))
     }
 
     /// For the live renderer: containers from the store's database `source` (`None`: no store)
@@ -212,7 +363,8 @@ impl Tools {
         let m2 = mem.clone();
         let writer = shaderdb::Writer::start(Some(db.clone()), source.clone(), WRITER_LIMIT, Box::new(move |w| m2.written(w)));
         let scratch = db.with_file_name("tmp");
-        Tools(Arc::new(ToolSet { containers: Containers::Store(source), legacy_source: None, db, legacy_db: None, scratch, translate_dir, probe, mem, writer: Some(writer) }))
+        let in_process = !is_script_binary(&translate_dir);
+        Tools(Arc::new(ToolSet { containers: Containers::Store(source), legacy_source: None, db, legacy_db: None, scratch, translate_dir, probe, mem, writer: Some(writer), in_process }))
     }
 
     /// Attaches optional read-only legacy fallback databases (`source.sqlite` and `tr-<key>.sqlite`).
@@ -614,6 +766,9 @@ impl Tools {
 
     /// translate-dir over the one container in `dir`: the folder its output has the shader in.
     fn translate_one(&self, stage: &str, hash: &str, dir: &Path, container: &[u8]) -> Result<PathBuf, String> {
+        if self.in_process {
+            return translate_in_process(stage, hash, dir, container);
+        }
         let (tmp_in, tmp_out) = (dir.join("in"), dir.join("out"));
         std::fs::create_dir_all(&tmp_in).map_err(|e| e.to_string())?;
         let name = format!("{stage}-{hash}.bin");
@@ -837,5 +992,34 @@ fn pid_alive(pid: u32) -> bool {
         let ok = unsafe { GetExitCodeProcess(h, &mut code) };
         unsafe { CloseHandle(h) };
         ok != 0 && code == STILL_ACTIVE
+    }
+}
+
+#[cfg(test)]
+mod inprocess_tests {
+    use super::*;
+
+    #[test]
+    fn is_script_binary_distinguishes_shebang_from_elf() {
+        let dir = std::env::temp_dir().join(format!("vkback-inproc-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("mock-translate");
+        let elf = dir.join("real-translate");
+        std::fs::write(&script, b"#!/bin/sh\necho ok\n").unwrap();
+        std::fs::write(&elf, b"\x7fELF\x02\x01\x01").unwrap();
+        assert!(is_script_binary(&script));
+        assert!(!is_script_binary(&elf));
+        assert!(!is_script_binary(&dir.join("missing")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn translate_in_process_returns_err_on_corrupt_container() {
+        let dir = std::env::temp_dir().join(format!("vkback-inproc-err-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let err = translate_in_process("compute", "deadbeef", &dir, b"not a valid xbox container")
+            .expect_err("corrupt bytes must error cleanly");
+        assert!(err.contains("boxon-vkshader failed"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

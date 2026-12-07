@@ -50,6 +50,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "boxon-vkshader"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "thiserror",
+ "windows-sys",
+ "zlib-rs",
+]
+
+[[package]]
 name = "cc"
 version = "1.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -448,6 +458,7 @@ dependencies = [
  "ash",
  "blake3",
  "boxon-formats",
+ "boxon-vkshader",
  "frame",
  "libc",
  "memchr",
