@@ -82,6 +82,8 @@
 
 mod bitcode;
 mod container;
+mod counted;
+pub mod rules;
 #[cfg(all(test, windows))]
 mod cube_lod_tests;
 #[cfg(all(test, windows))]

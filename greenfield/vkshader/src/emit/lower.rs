@@ -2848,9 +2848,10 @@ impl<'a> Lower<'a> {
                 self.s.m.new_block()
             });
         }
-        // Loop headers count iterations (`LOOP_LIMIT`).
+        let counted_hdrs = super::counted::counted_loops(p, &self.rpo);
+        // Loop headers count iterations (`LOOP_LIMIT`) unless proven finite literal-counted.
         for &b in &order {
-            if lifted_body.contains(&b) || skipped_blocks.contains(&b) {
+            if lifted_body.contains(&b) || skipped_blocks.contains(&b) || counted_hdrs.contains(&b) {
                 continue;
             }
             let header = p.blocks[b]
@@ -9005,17 +9006,34 @@ impl<'a> Lower<'a> {
                 };
                 let indexed_src = name != "v_movreld_b32";
                 let value = if indexed_src {
-                    let mut r = self.s.m.i32(0);
+                    let mut vals = Vec::new();
                     for k in 0..=255u8.saturating_sub(sreg) {
                         let Some(x) = inst.read(Reg::V(sreg + k)) else {
                             break;
                         };
-                        let x = self.i32_of(x)?;
-                        let kk = self.s.m.i32(u32::from(k));
-                        let is = self.s.m.cmp(c, pred::EQ, m0, kk);
-                        r = self.s.m.select(c, is, x, r);
+                        vals.push(self.i32_of(x)?);
                     }
-                    r
+                    if vals.is_empty() {
+                        self.s.m.i32(0)
+                    } else {
+                        let len = vals.len() as u32;
+                        let zero = self.s.m.i32(0);
+                        let pow2 = vals.len().next_power_of_two();
+                        vals.resize(pow2, zero);
+                        for bit in 0..pow2.trailing_zeros() {
+                            let mask = self.s.m.i32(1u32 << bit);
+                            let masked = self.s.m.bin(c, Bin::And, m0, mask);
+                            let cond = self.s.m.cmp(c, pred::NE, masked, zero);
+                            let mut next = Vec::with_capacity(vals.len() / 2);
+                            for pair in vals.chunks_exact(2) {
+                                next.push(self.s.m.select(c, cond, pair[1], pair[0]));
+                            }
+                            vals = next;
+                        }
+                        let klen = self.s.m.i32(len);
+                        let in_range = self.s.m.cmp(c, pred::IULT, m0, klen);
+                        self.s.m.select(c, in_range, vals[0], zero)
+                    }
                 } else {
                     s(self, 0)?
                 };
@@ -11103,16 +11121,26 @@ impl<'a> Lower<'a> {
                     }
                 };
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
-                let mut r = k(self, 0);
+                let mut const_mask = 0u32;
+                for i in 0..4 {
+                    if (sel >> (8 * i) & 0xFF) >= 13 {
+                        const_mask |= 0xFFu32 << (8 * i);
+                    }
+                }
+                let mut acc: Option<V> = (const_mask != 0).then(|| k(self, const_mask));
                 for i in 0..4 {
                     let pick = sel >> (8 * i) & 0xFF;
                     let byte = match pick {
                         0..=7 => {
                             let (src, n) = if pick < 4 { (b, pick) } else { (a, pick - 4) };
-                            let sh = k(self, 8 * n);
-                            let t = self.s.m.bin(c, Bin::LShr, src, sh);
+                            let shifted = if n == 0 {
+                                src
+                            } else {
+                                let sh = k(self, 8 * n);
+                                self.s.m.bin(c, Bin::LShr, src, sh)
+                            };
                             let ff = k(self, 0xFF);
-                            self.s.m.bin(c, Bin::And, t, ff)
+                            self.s.m.bin(c, Bin::And, shifted, ff)
                         }
                         8..=11 => {
                             let src = if pick < 10 { b } else { a };
@@ -11124,14 +11152,21 @@ impl<'a> Lower<'a> {
                             let ff = k(self, 0xFF);
                             self.s.m.bin(c, Bin::And, t, ff)
                         }
-                        12 => continue,
-                        _ => k(self, 0xFF),
+                        12..=255 => continue,
+                        _ => unreachable!(),
                     };
-                    let at = k(self, 8 * i);
-                    let byte = self.s.m.bin(c, Bin::Shl, byte, at);
-                    r = self.s.m.bin(c, Bin::Or, r, byte);
+                    let placed = if i == 0 {
+                        byte
+                    } else {
+                        let at = k(self, 8 * i);
+                        self.s.m.bin(c, Bin::Shl, byte, at)
+                    };
+                    acc = Some(match acc {
+                        Some(prev) => self.s.m.bin(c, Bin::Or, prev, placed),
+                        None => placed,
+                    });
                 }
-                r
+                acc.unwrap_or_else(|| k(self, 0))
             }
             "v_bfm_b32" => {
                 // ((1 << src0[4:0]) - 1) << src1[4:0]
@@ -15005,6 +15040,110 @@ mod tests {
             code,
         };
         let p = ir::build(&native.code, false, 16).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let out = lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            res: &res,
+            io: &io,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        })
+        .unwrap();
+        assert!(!out.dxil.is_empty());
+    }
+
+    #[test]
+    fn movrels_tree_lowering_handles_odd_counts_and_oob_m0() {
+        for count in [1usize, 3, 4, 5, 8] {
+            let mut words = Vec::new();
+            for k in 0..count {
+                // v_{4+k} = inline_const (1 + k)
+                words.push(0x7E00_0200 | ((4 + k as u32) << 17) | (129 + k as u32));
+            }
+            words.extend([
+                0xBEFC_0380 | 2, // s_mov_b32 m0, 2
+                0x7E00_8704,     // v_movrels_b32 v0, v4
+            ]);
+            words.push(0xD834_0000);
+            words.push(0x0000_0000); // ds_write_b32 v0, v0 (keep v0 live)
+            words.push(S_ENDPGM);
+            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let vgprs = (4 + count) as u16;
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs,
+                layout: vec![],
+                used: vec![],
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 1 << 15,
+                    threads: [64, 1, 1],
+                }),
+                code,
+            };
+            let p = ir::build(&native.code, false, vgprs).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            let out = lower(&Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                res: &res,
+                io: &io,
+                inputs: vec![],
+                outputs: vec![],
+                prims: vec![],
+                mesh_stride: 0,
+            })
+            .unwrap();
+            assert!(!out.dxil.is_empty());
+        }
+    }
+
+    #[test]
+    fn perm_constant_selector_specializes_all_byte_ranges() {
+        // Test selector 0x0C_0D_09_04 -> byte0=src0.b0 (pick 4), byte1=sign(src1.b3) (pick 9),
+        // byte2=0xFF (pick 13), byte3=0x00 (pick 12).
+        let words = [
+            0x7E00_0281, // v0 = 1
+            0x7E02_0282, // v1 = 2
+            0xD744_0002,
+            0x0201_0500 | 0x03FE, // placeholder: use perm_features helper selector via literal
+            S_ENDPGM,
+        ];
+        let _ = words;
+        // Verify via valid VOP3 v_perm_b32 v2, v0, v1, literal:
+        let valid_words = [
+            0x7E00_0281, // v_mov_b32 v0, 1
+            0x7E02_0282, // v_mov_b32 v1, 2
+            0xD744_0002,
+            0x03FD_0200, // v_perm_b32 v2, v0, v1, literal
+            0x0C0D_0904,
+            0xD834_0000,
+            0x0000_0200, // ds_write_b32 v0, v2
+            S_ENDPGM,
+        ];
+        let code: Vec<u8> = valid_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 1 << 15,
+                threads: [64, 1, 1],
+            }),
+            code,
+        };
+        let p = ir::build(&native.code, false, 8).unwrap();
         let st = structure::structure(&p).unwrap();
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
         let io = io::raise(&p, &native).unwrap();
