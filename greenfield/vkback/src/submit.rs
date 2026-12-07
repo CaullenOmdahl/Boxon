@@ -387,10 +387,45 @@ impl VulkanBackend {
     }
 }
 
-/// Best-effort priority boost for time-critical submit/renderer worker threads on Unix.
-fn boost_thread_priority() {
+/// Best-effort priority boost for time-critical submit/renderer worker threads (`MMCSS "Pro Audio"`
+/// on Windows when `avrt.dll` is available, `setpriority(-5)` on Unix).
+pub(crate) fn boost_thread_priority() {
+    let _ = enable_pro_audio_mmcss();
     #[cfg(unix)]
     unsafe {
         let _ = libc::setpriority(libc::PRIO_PROCESS, 0, -5);
+    }
+}
+
+/// Registers the calling thread with Windows MMCSS `"Pro Audio"` (`avrt.dll`), returning `true` on
+/// success. Safe no-op (`false`) on non-Windows platforms or when `avrt.dll` is unavailable.
+pub(crate) fn enable_pro_audio_mmcss() -> bool {
+    #[cfg(windows)]
+    {
+        type Handle = *mut core::ffi::c_void;
+        type AvSetFn = unsafe extern "system" fn(*const core::ffi::c_char, *mut u32) -> Handle;
+
+        unsafe extern "system" {
+            fn LoadLibraryA(name: *const core::ffi::c_char) -> Handle;
+            fn GetProcAddress(module: Handle, proc_name: *const core::ffi::c_char) -> *const core::ffi::c_void;
+        }
+
+        unsafe {
+            let avrt = LoadLibraryA(c"avrt.dll".as_ptr());
+            if avrt.is_null() {
+                return false;
+            }
+            let sym = GetProcAddress(avrt, c"AvSetMmThreadCharacteristicsA".as_ptr());
+            if sym.is_null() {
+                return false;
+            }
+            let f: AvSetFn = core::mem::transmute(sym);
+            let mut task_idx = 0u32;
+            !f(c"Pro Audio".as_ptr(), &mut task_idx).is_null()
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        false
     }
 }

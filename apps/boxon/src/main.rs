@@ -12,6 +12,23 @@ mod title_patch;
 mod translate;
 mod warm;
 
+#[cfg(windows)]
+#[repr(transparent)]
+pub struct AgilitySdkPath(*const core::ffi::c_char);
+
+#[cfg(windows)]
+unsafe impl Sync for AgilitySdkPath {}
+
+#[cfg(windows)]
+#[allow(non_upper_case_globals)]
+#[unsafe(no_mangle)]
+pub static D3D12SDKVersion: u32 = 614;
+
+#[cfg(windows)]
+#[allow(non_upper_case_globals)]
+#[unsafe(no_mangle)]
+pub static D3D12SDKPath: AgilitySdkPath = AgilitySdkPath(c".\\D3D12\\".as_ptr());
+
 use std::path::PathBuf;
 
 use anyhow::Result;

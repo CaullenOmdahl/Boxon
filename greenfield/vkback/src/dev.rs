@@ -43,6 +43,8 @@ pub struct Dev {
     pub gpl_fast: bool,
     /// `VK_KHR_present_id` + `VK_KHR_present_wait` enabled for scanout pacing.
     pub present_wait: bool,
+    /// PCI vendor ID of the physical device (e.g. `0x1002` for AMD).
+    pub vendor_id: u32,
     /// The memory layer that owns the device (keeps it alive).
     pub keep: Option<std::sync::Arc<umem::Memory>>,
 }
@@ -93,6 +95,8 @@ impl Dev {
             eprintln!("vkback: gpu: using {}", choice.explain(&gpus, sel.as_ref(), needs));
             let phys = pdevs[choice.index];
             let props = instance.get_physical_device_properties(phys);
+            let vendor_id = props.vendor_id;
+            crate::pipejob::init_vendor_id(vendor_id);
             let name = props.device_name_as_c_str().map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
             let family = instance
                 .get_physical_device_queue_family_properties(phys)
@@ -146,7 +150,7 @@ impl Dev {
             let ray_query = rtcaps::RayQueryCapabilities::probe(&instance, phys, |ext| has_ext(&instance, phys, ext));
             let vrs = vrs::VrsCaps::probe(&instance, phys, |ext| has_ext(&instance, phys, ext));
             let (async_timeline, async_pool) = init_async_queue(&dev, None, None);
-            Ok(Dev { entry, instance, phys, dev, queue, family, present_queue: None, compute_queue: None, transfer_queue: None, async_timeline, async_pool, mem, pool, name, limits, m5, min_lod: false, depth_bounds, conservative: false, custom_border: false, ray_query, vrs, gpl_fast: false, present_wait: false, keep: None })
+            Ok(Dev { entry, instance, phys, dev, queue, family, present_queue: None, compute_queue: None, transfer_queue: None, async_timeline, async_pool, mem, pool, name, limits, m5, min_lod: false, depth_bounds, conservative: false, custom_border: false, ray_query, vrs, gpl_fast: false, present_wait: false, vendor_id, keep: None })
         }
     }
 
@@ -159,13 +163,16 @@ impl Dev {
             let dev = m.device().clone();
             let phys = m.physical_device();
             let family = m.queue_family();
-            let name = instance.get_physical_device_properties(phys).device_name_as_c_str().map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
+            let props = instance.get_physical_device_properties(phys);
+            let vendor_id = props.vendor_id;
+            crate::pipejob::init_vendor_id(vendor_id);
+            let name = props.device_name_as_c_str().map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
             let queue = dev.get_device_queue(family, 0);
             let pool = dev
                 .create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None)
                 .map_err(e)?;
             let mem = instance.get_physical_device_memory_properties(phys);
-            let limits = instance.get_physical_device_properties(phys).limits;
+            let limits = props.limits;
             crate::arena::init_device_limits(device_local_vram_bytes(&mem), limits.max_memory_allocation_count);
             let m5 = m.has_maintenance5().then(|| ash::khr::maintenance5::Device::new(&instance, &dev));
             let min_lod = m.has_min_lod();
@@ -181,7 +188,7 @@ impl Dev {
             let gpl_fast = m.has_gpl_fast();
             let present_wait = m.has_present_wait();
             let (async_timeline, async_pool) = init_async_queue(&dev, compute_queue, transfer_queue);
-            Ok(Dev { entry, instance, phys, dev, queue, family, present_queue, compute_queue, transfer_queue, async_timeline, async_pool, mem, pool, name, limits, m5, min_lod, depth_bounds, conservative, custom_border, ray_query, vrs, gpl_fast, present_wait, keep: Some(m) })
+            Ok(Dev { entry, instance, phys, dev, queue, family, present_queue, compute_queue, transfer_queue, async_timeline, async_pool, mem, pool, name, limits, m5, min_lod, depth_bounds, conservative, custom_border, ray_query, vrs, gpl_fast, present_wait, vendor_id, keep: Some(m) })
         }
     }
 
