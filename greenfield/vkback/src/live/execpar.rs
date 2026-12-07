@@ -488,7 +488,7 @@ impl Live {
             if !self.stale_words.is_empty() && self.stale_words.contains_key(&r.addr) {
                 return None;
             }
-            let (hit, fidx) = self.slot_cache.fast_holds(r.addr, r.words);
+            let (hit, fidx) = self.slot_cache.fast_holds(r.addr, super::slots::cache_words_for(r.words));
             if hit {
                 match fidx {
                     Some(idx) => {

@@ -4,7 +4,7 @@
 
 use super::*;
 
-const PARALLEL_SLOTS_MIN: usize = 1024;
+const PARALLEL_SLOTS_MIN: usize = 512;
 const MAX_PREP_THREADS: usize = 8;
 const MAX_PREP_WORKERS: usize = MAX_PREP_THREADS - 1;
 
@@ -14,7 +14,7 @@ const NON_VIEW_WORDS: [u32; 3] = [1, 0, 0];
 const _: () = assert!(frame::views::VIEW_TAG != 1);
 
 #[inline(always)]
-fn cache_words_for(words: [u32; 3]) -> [u32; 3] {
+pub(super) fn cache_words_for(words: [u32; 3]) -> [u32; 3] {
     if words[0] == frame::views::VIEW_TAG { words } else { NON_VIEW_WORDS }
 }
 
@@ -23,6 +23,7 @@ pub(super) enum ChunkItem {
     HitHook { addr: u64, idx: u32 },
     Buf { addr: u64, fidx: u32, words: [u32; 3], index: u32, kind: u32, cbv: bool, twin: bool, buf_addr: u64, len: u64, entry: u32 },
     Null { addr: u64, fidx: Option<u32>, words: [u32; 3] },
+    NullAlready { addr: u64, fidx: u32, words: [u32; 3] },
     AddrZero { addr: u64, fidx: Option<u32>, words: [u32; 3], len: u64 },
     Fallback { slot_idx: u32, hits_before: u64 },
 }
@@ -44,6 +45,9 @@ pub(super) struct SlotPrepSnap<'a> {
     pub(super) buffers: &'a HashMap<u64, (u64, u64)>,
     pub(super) read_hooks: &'a crate::slotcache::SlotBits,
     pub(super) image_slots: &'a crate::slotcache::SlotBits,
+    pub(super) non_null_slots: &'a crate::slotcache::SlotBits,
+    pub(super) buffer_slots: &'a crate::slotcache::SlotBits,
+    pub(super) slot_retry_empty: bool,
     pub(super) heap_slots: u32,
     pub(super) strides_cap: u64,
     pub(super) view_align: u64,
@@ -129,7 +133,18 @@ fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: us
         }
 
         if r.words[0] != frame::views::VIEW_TAG {
-            items.push(ChunkItem::Null { addr: r.addr, fidx, words: r.words });
+            if snap.slot_retry_empty
+                && let Some(idx) = fidx
+                && u64::from(idx) < snap.strides_cap
+                && !snap.image_slots.contains(idx)
+                && !snap.read_hooks.contains(idx)
+                && !snap.non_null_slots.contains(idx)
+                && !snap.buffer_slots.contains(idx)
+            {
+                items.push(ChunkItem::NullAlready { addr: r.addr, fidx: idx, words: r.words });
+            } else {
+                items.push(ChunkItem::Null { addr: r.addr, fidx, words: r.words });
+            }
             continue;
         }
         if let Some((address, size)) = frame::views::decode_constant_words(r.words) {
@@ -455,13 +470,20 @@ pub(super) fn prepare_slots_parallel(snap: &SlotPrepSnap<'_>, slots: &[SlotRead]
 }
 
 fn has_duplicates_or_deduped(slots: &[SlotRead]) -> bool {
-    let mut seen = crate::fx::HashSet::with_capacity_and_hasher(slots.len(), Default::default());
-    for r in slots {
-        if r.addr & DEDUPED != 0 || !seen.insert(r.addr) {
-            return true;
-        }
+    thread_local! {
+        static SEEN: std::cell::RefCell<crate::fx::HashSet<u64>> =
+            std::cell::RefCell::new(crate::fx::HashSet::with_capacity_and_hasher(2048, Default::default()));
     }
-    false
+    SEEN.with(|cell| {
+        let mut seen = cell.borrow_mut();
+        seen.clear();
+        for r in slots {
+            if r.addr & DEDUPED != 0 || !seen.insert(r.addr) {
+                return true;
+            }
+        }
+        false
+    })
 }
 
 impl Live {
@@ -559,6 +581,9 @@ impl Live {
                         buffers: &self.be.buffers,
                         read_hooks: &self.be.read_hooks,
                         image_slots: &self.be.image_slots,
+                        non_null_slots: &self.be.non_null_slots,
+                        buffer_slots: &self.be.buffer_slots,
+                        slot_retry_empty: self.be.slot_retry.is_empty(),
                         heap_slots: self.be.cfg.heap_slots,
                         strides_cap: self.be.non_null_slots.bit_cap(),
                         view_align: self.be.view_align(),
@@ -612,6 +637,7 @@ impl Live {
                     let na = match items[ii + 8] {
                         ChunkItem::Buf { addr, .. }
                         | ChunkItem::Null { addr, .. }
+                        | ChunkItem::NullAlready { addr, .. }
                         | ChunkItem::AddrZero { addr, .. }
                         | ChunkItem::HitHook { addr, .. } => addr,
                         ChunkItem::Fallback { slot_idx, .. } => slots[slot_idx as usize].addr,
@@ -656,7 +682,18 @@ impl Live {
                     }
                     ChunkItem::Null { addr, fidx, words } => {
                         if self.be.write_not_a_view_slot(addr, fidx, words) {
-                            self.slot_cache.insert_at(addr, fidx, cache_words_for(words));
+                            self.slot_cache.insert_at(addr, fidx, NON_VIEW_WORDS);
+                        }
+                    }
+                    ChunkItem::NullAlready { addr, fidx, words } => {
+                        if self.be.stride_owed.is_none() {
+                            if self.be.hot_counts.record_not_a_view() {
+                                self.be.note("slot is not a view", || format!("{addr:#x} {words:x?}"));
+                            }
+                            self.be.hot_counts.inc_write_view();
+                            self.slot_cache.insert_at(addr, Some(fidx), NON_VIEW_WORDS);
+                        } else if self.be.write_not_a_view_slot(addr, Some(fidx), words) {
+                            self.slot_cache.insert_at(addr, Some(fidx), NON_VIEW_WORDS);
                         }
                     }
                     ChunkItem::AddrZero { addr, fidx, words, len } => {
@@ -1165,6 +1202,9 @@ mod tests {
             buffers: &buffers,
             read_hooks: &read_hooks,
             image_slots: &image_slots,
+            non_null_slots: &image_slots,
+            buffer_slots: &image_slots,
+            slot_retry_empty: true,
             heap_slots,
             strides_cap: u64::from(heap_slots),
             view_align: 4,
@@ -1243,6 +1283,9 @@ mod tests {
             buffers: &buffers,
             read_hooks: &read_hooks,
             image_slots: &image_slots,
+            non_null_slots: &image_slots,
+            buffer_slots: &image_slots,
+            slot_retry_empty: true,
             heap_slots,
             strides_cap: u64::from(heap_slots),
             view_align: 4,
@@ -1264,5 +1307,68 @@ mod tests {
                 len: u64::from(size),
             }]
         );
+    }
+
+    #[test]
+    fn non_view_already_null_emits_null_already_fast_path() {
+        let heap_start = 0x1_0000_0000u64;
+        let heap_slots = 64u32;
+        let heap_end = heap_start + u64::from(heap_slots) * 32;
+        let mut cache = crate::slotcache::SlotCache::default();
+        cache.set_fast_range(heap_start, heap_end);
+
+        let table = ViewTable::default();
+        let buffers = HashMap::default();
+        let stale_words = HashMap::default();
+        let read_hooks = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let image_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let mut non_null_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        non_null_slots.insert(2);
+        let buffer_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let view_heaps = vec![(heap_start, heap_end)];
+        let snap = SlotPrepSnap {
+            slot_cache: cache.snap(),
+            stale_words: &stale_words,
+            table: &table,
+            view_heaps: &view_heaps,
+            buffers: &buffers,
+            read_hooks: &read_hooks,
+            image_slots: &image_slots,
+            non_null_slots: &non_null_slots,
+            buffer_slots: &buffer_slots,
+            slot_retry_empty: true,
+            heap_slots,
+            strides_cap: u64::from(heap_slots),
+            view_align: 4,
+            fast_aside: true,
+            index_slots: true,
+        };
+
+        let bad_words = [0x3fb3_3333, 1, 2];
+        let addr_clean = heap_start + 32; // slot 1: already null -> NullAlready
+        let addr_dirty = heap_start + 64; // slot 2: was non-null -> Null
+        let out = prepare_slots_chunk(
+            &snap,
+            &[SlotRead { addr: addr_clean, words: bad_words }, SlotRead { addr: addr_dirty, words: bad_words }],
+            0,
+        );
+        assert_eq!(
+            out.items,
+            vec![
+                ChunkItem::NullAlready { addr: addr_clean, fidx: 1, words: bad_words },
+                ChunkItem::Null { addr: addr_dirty, fidx: Some(2), words: bad_words },
+            ]
+        );
+    }
+
+    #[test]
+    fn has_duplicates_or_deduped_reuses_scratch_and_detects_both() {
+        let a = SlotRead { addr: 0x1000, words: [0; 3] };
+        let b = SlotRead { addr: 0x1020, words: [0; 3] };
+        assert!(!has_duplicates_or_deduped(&[a, b]));
+        assert!(has_duplicates_or_deduped(&[a, b, a]));
+        let ded = SlotRead { addr: 0x1040 | DEDUPED, words: [0; 3] };
+        assert!(has_duplicates_or_deduped(&[a, ded]));
+        assert!(!has_duplicates_or_deduped(&[b, a]));
     }
 }
