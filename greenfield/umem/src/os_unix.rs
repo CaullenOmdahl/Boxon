@@ -56,6 +56,61 @@ pub(crate) unsafe fn map_none(at: usize, len: u64) {
         libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED | libc::MAP_NORESERVE, -1, 0);
 }
 
+/// Coalesces contiguous or overlapping `(at, len)` reservation ranges into sorted minimal spans.
+pub(crate) fn merge_none_ranges(ranges: &[(usize, u64)]) -> Vec<(usize, u64)> {
+    let mut v: Vec<(usize, u64)> = ranges.iter().copied().filter(|r| r.1 > 0).collect();
+    v.sort_unstable_by_key(|r| r.0);
+    let mut out: Vec<(usize, u64)> = Vec::with_capacity(v.len());
+    for (at, len) in v {
+        if let Some(last) = out.last_mut() {
+            let last_end = last.0.saturating_add(last.1 as usize);
+            if at <= last_end {
+                let end = last_end.max(at.saturating_add(len as usize));
+                last.1 = (end - last.0) as u64;
+                continue;
+            }
+        }
+        out.push((at, len));
+    }
+    out
+}
+
+/// Replaces multiple `[at, at+len)` ranges with `PROT_NONE` reservations using coalesced `mmap`
+/// syscalls, returning the number of `mmap` calls issued.
+pub(crate) unsafe fn map_none_coalesced(ranges: &[(usize, u64)]) -> usize {
+    let merged = merge_none_ranges(ranges);
+    for &(at, len) in &merged {
+        unsafe { map_none(at, len) };
+    }
+    merged.len()
+}
+
+/// Maps multiple `(at, len, handle, off)` views while coalescing adjacent runs backed by the same
+/// dma-buf fd and contiguous offset before invoking `map_view`, returning the syscall count.
+#[allow(dead_code)]
+pub(crate) unsafe fn map_views_coalesced(pieces: &[(usize, u64, &OsHandle, u64)], prot: Prot) -> Result<usize> {
+    let mut grouped: Vec<(usize, u64, &OsHandle, u64)> = Vec::with_capacity(pieces.len());
+    for &(at, len, handle, off) in pieces {
+        if len == 0 {
+            continue;
+        }
+        if let Some(last) = grouped.last_mut() {
+            if last.2 .0 == handle.0
+                && last.0.saturating_add(last.1 as usize) == at
+                && last.3.saturating_add(last.1) == off
+            {
+                last.1 += len;
+                continue;
+            }
+        }
+        grouped.push((at, len, handle, off));
+    }
+    for &(at, len, handle, off) in &grouped {
+        unsafe { map_view(handle, off, len, at, prot)? };
+    }
+    Ok(grouped.len())
+}
+
 pub(crate) unsafe fn protect_range(at: usize, len: usize, prot: Prot) -> Result<()> {
     let _t = crate::span!("sys mprotect");
     if libc::mprotect(at as *mut _, len, prot_bits(prot)) != 0 {
@@ -175,4 +230,16 @@ pub(crate) unsafe fn make_external_chunk(_mem: &Memory, _kind: Kind, _addr: usiz
 
 pub(crate) unsafe fn make_private_placeholder_chunk(_mem: &Memory, _kind: Kind, _addr: usize, _len: u64, _prot: Prot) -> Result<RawChunk> {
     Err(Error::Invalid("private placeholder fallback only on windows"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_none_ranges_coalesces_adjacent_pages_to_one_span() {
+        const P: usize = 64 * 1024;
+        let ranges = [(0x10_0000 + 2 * P, P as u64), (0x10_0000, P as u64), (0x10_0000 + P, P as u64), (0x10_0000 + 3 * P, P as u64)];
+        assert_eq!(merge_none_ranges(&ranges), vec![(0x10_0000, 4 * P as u64)]);
+    }
 }

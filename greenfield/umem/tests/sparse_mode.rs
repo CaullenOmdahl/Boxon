@@ -789,3 +789,22 @@ fn map_gen_increments_on_mapping_and_unview() {
     assert!(g2 > g1, "map_gen must advance on unview ({g1} -> {g2})");
     h.mem.destroy_pool(pool).unwrap();
 }
+
+#[test]
+fn unview_batch_coalesces_adjacent_unviews_under_single_lock() {
+    let h = harness(cfg());
+    let w = window_low(16 * MIB);
+    let pool = h.mem.create_pool(Kind::GttCached, 4 * MIB, 2 * MIB).unwrap();
+    let ops: Vec<(u64, u64, usize, Option<Kind>)> = (0..8u64)
+        .map(|i| (i * 64 * KIB, 64 * KIB, w + (i * 64 * KIB) as usize, None))
+        .collect();
+    h.mem.pool_view_cpu_batch(pool, &ops, false).unwrap();
+    let unviews: Vec<(usize, u64)> = (0..8u64)
+        .map(|i| (w + (i * 64 * KIB) as usize, 64 * KIB))
+        .collect();
+    h.mem.unview_batch(&unviews).unwrap();
+    for (addr, _) in unviews {
+        assert!(h.mem.gpu_address_of(addr).is_none());
+    }
+    h.mem.destroy_pool(pool).unwrap();
+}

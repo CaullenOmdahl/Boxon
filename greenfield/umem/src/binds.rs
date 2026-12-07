@@ -244,12 +244,12 @@ pub(crate) fn lazy_unbind_on() -> bool {
     })
 }
 
-/// `UMEM_LAZY_UNBIND_MS` (tune, default 1000; read once): how long an unviewed range may stay bound on
+/// `UMEM_LAZY_UNBIND_MS` (tune, default 250; read once): how long an unviewed range may stay bound on
 /// the GPU before the sender unbinds it (`Memory::expire_stale`). 0 = unbound at the sender's next
 /// pass (a few ms): only the pairs of an unview and a bind of the same range in that time are saved.
 pub(crate) fn lazy_unbind_window() -> std::time::Duration {
     static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    std::time::Duration::from_millis(*MS.get_or_init(|| std::env::var("UMEM_LAZY_UNBIND_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1000)))
+    std::time::Duration::from_millis(*MS.get_or_init(|| std::env::var("UMEM_LAZY_UNBIND_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(250)))
 }
 
 /// Drops the stale entries (`State::stale`) inside `[s, e)` (a bind replaces them: the pair of an unview

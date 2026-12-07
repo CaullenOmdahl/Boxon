@@ -64,6 +64,8 @@ VKB_PORTWATCH_CSV      path   frame time CSV log written by Presenter::present (
 VKB_PREAPPLY           debug  vk-replay
 VKB_PRESENT_CALL       ab     present target from Present, not from the barrier hint
 VKB_PRESENT_MODE       option swapchain present mode override (fifo, mailbox, immediate; default prefers immediate/mailbox, fifo uses 3 images for vsync/streaming, present.rs)
+VKB_PRESENT_WAIT       ab     0 = disable VK_KHR_present_id / VK_KHR_present_wait scanout pacing (default on when driver supports both, present.rs)
+VKB_ASYNC_QUEUES       ab     0 = disable dedicated async compute/transfer queue probing/handoff (default on when supported, dev.rs)
 VKB_PROBE              debug  vk-replay
 VKB_PTRACE_ANY         debug  prctl(PR_SET_PTRACER_ANY) for eu-stack
 VKB_REFRESH_MB         tune
@@ -83,7 +85,7 @@ VKB_GTT_BUDGET_GB      ab     caps the GTT budget the texture line reads (stream
 UMEM_BIND_COALESCE     ab runtime     0 = flush instead of replacing a pending bind of the same range (umem binds.rs)
 UMEM_BIND_MERGE        ab runtime     0 = one SparseMemoryBind per queued piece instead of merging adjacent ones (umem binds.rs)
 UMEM_LAZY_UNBIND       option KEPT USER OPTION (default off, opt-in for play when performance is needed; UMEM_STRICT=1 forces it off; never in debug, crash-hunt or gate runs): unview leaves the GPU binding in place for up to UMEM_LAZY_UNBIND_MS, a bind of the range in that time replaces it, else it is unbound then, and always before its chunk range is freed. Deviation: GPU reads of an unviewed range see the old page instead of faulting, stray GPU writes corrupt that page instead of faulting (hides faults like m2) (umem binds.rs, title-waits row 6s4)
-UMEM_LAZY_UNBIND_MS    tune   how long an unviewed range may stay bound on the GPU under UMEM_LAZY_UNBIND before the sender unbinds it (default 1000 ms; umem binds.rs, title-waits row 6s4)
+UMEM_LAZY_UNBIND_MS    tune   how long an unviewed range may stay bound on the GPU under UMEM_LAZY_UNBIND before the sender unbinds it (default 250 ms; umem binds.rs, title-waits row 6s4)
 UMEM_STRICT            debug  1 = umem takes no shortcut that hides GPU faults: forces UMEM_LAZY_UNBIND off (umem binds.rs, title-waits row 6s4)
 VKB_FAULT_SITES        debug  time and fault counts of the renderer's reads of its own memory (selfread.rs)
 VKB_CLEAR_CONVERT      ab     0 = clear integer targets with float bits instead of vkd3d per-format values (sentinel A/B)

@@ -7,6 +7,8 @@
 
 mod freelist;
 pub mod gpusel;
+mod hostcache;
+use hostcache::HostCache;
 pub mod lookup;
 mod bindlog;
 /// The bind log (`UMEM_BINDLOG`) for the renderer's own lines on the same clock (`bindlog_line`).
@@ -556,8 +558,11 @@ pub struct Memory {
     has_budget: bool,
     capture_replay: bool,
     gpl_fast: bool,
+    present_wait: bool,
     sparse_queue: vk::Queue,
     present_queue: Option<(vk::Queue, u32)>,
+    compute_queue: Option<(vk::Queue, u32)>,
+    transfer_queue: Option<(vk::Queue, u32)>,
     /// Binds ordered against the reader's GPU work (`binds`).
     order: binds::Order,
     device_bias: std::sync::atomic::AtomicU64,
@@ -577,59 +582,6 @@ pub struct Memory {
     host_cache: HostCache,
     /// Monotonic generation incremented whenever title-to-GPU mappings are inserted or carved.
     map_gen: std::sync::atomic::AtomicU64,
-}
-
-/// Fixed 16-slot monotonic atomic `(start, end)` cache for `Memory::host_range`.
-/// `start == 0` marks an empty slot; `end` is stored before `start` (`Release`) and `start` is
-/// loaded before `end` (`Acquire`), so any reader observing `start != 0` sees a valid `[start, end)`.
-struct HostCache([(std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicUsize); 16]);
-
-impl HostCache {
-    const fn new() -> Self {
-        Self([const { (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0)) }; 16])
-    }
-
-    #[inline]
-    fn contains(&self, at: usize, len: u64) -> bool {
-        use std::sync::atomic::Ordering::Acquire;
-        let Ok(len) = usize::try_from(len) else { return false };
-        let Some(end) = at.checked_add(len) else { return false };
-        for (s, e) in &self.0 {
-            let cs = s.load(Acquire);
-            if cs != 0 && at >= cs && e.load(Acquire) >= end {
-                return true;
-            }
-        }
-        false
-    }
-
-    /// Updates an empty or subsumed slot under the `Memory::state` lock.
-    fn insert(&self, ms: usize, me: usize) {
-        use std::sync::atomic::Ordering::Release;
-        if ms == 0 {
-            return;
-        }
-        let mut empty = None;
-        let mut subsumed = None;
-        for (i, (s, e)) in self.0.iter().enumerate() {
-            let cs = s.load(Relaxed);
-            if cs == 0 {
-                empty.get_or_insert(i);
-            } else {
-                let ce = e.load(Relaxed);
-                if cs <= ms && ce >= me {
-                    return;
-                }
-                if ms <= cs && ce <= me {
-                    subsumed.get_or_insert(i);
-                }
-            }
-        }
-        if let Some(i) = subsumed.or(empty) {
-            self.0[i].1.store(me, Release);
-            self.0[i].0.store(ms, Release);
-        }
-    }
 }
 
 /// CPU reads of VRAM or write-combined GTT by our own code, per caller: bytes since the last
@@ -747,19 +699,32 @@ impl Memory {
                 .buffer_device_address_capture_replay(capture_replay).timeline_semaphore(true);
             let prio = [1.0f32];
             let prio2 = [1.0f32, 1.0f32];
+            let prio3 = [1.0f32, 1.0f32, 1.0f32];
             let qfs = instance.get_physical_device_queue_family_properties(pdev);
             // Binds go through their own queue (a compute family if there is one),
             // so they never need the caller's queue.
             let bind_qf = qfs.iter().position(|q| q.queue_flags.contains(vk::QueueFlags::SPARSE_BINDING)
                 && !q.queue_flags.contains(vk::QueueFlags::GRAPHICS)).map(|i| i as u32);
+            let transfer_qf = qfs.iter().enumerate().position(|(i, q)| {
+                let idx = i as u32;
+                idx != qf
+                    && Some(idx) != bind_qf
+                    && q.queue_flags.contains(vk::QueueFlags::TRANSFER)
+                    && !q.queue_flags.contains(vk::QueueFlags::GRAPHICS)
+                    && !q.queue_flags.contains(vk::QueueFlags::COMPUTE)
+            }).map(|i| i as u32);
             let mut qci = vec![vk::DeviceQueueCreateInfo::default().queue_family_index(qf).queue_priorities(&prio)];
             if let Some(b) = bind_qf {
-                let p: &[f32] = if qfs[b as usize].queue_count >= 2 { &prio2 } else { &prio };
+                let n = qfs[b as usize].queue_count;
+                let p: &[f32] = if n >= 3 { &prio3 } else if n >= 2 { &prio2 } else { &prio };
                 qci.push(vk::DeviceQueueCreateInfo::default().queue_family_index(b).queue_priorities(p));
+            }
+            if let Some(t) = transfer_qf {
+                qci.push(vk::DeviceQueueCreateInfo::default().queue_family_index(t).queue_priorities(&prio));
             }
             let feats = vk::PhysicalDeviceFeatures::default()
                 .sparse_binding(sparse_ok).sparse_residency_buffer(sparse_ok);
-            let (device, gpl_ok) = if cfg.full_features {
+            let (device, gpl_ok, present_wait) = if cfg.full_features {
                 let mut g11 = vk::PhysicalDeviceVulkan11Features::default();
                 let mut g12 = vk::PhysicalDeviceVulkan12Features::default();
                 let mut g13 = vk::PhysicalDeviceVulkan13Features::default();
@@ -803,6 +768,17 @@ impl Memory {
                 // Border colours other than the three standard ones (heap samplers' BorderColor), as vkd3d-proton
                 // (resource.c:8505-8540, without format).
                 if has(ash::ext::custom_border_color::NAME) { exts.push(ash::ext::custom_border_color::NAME.as_ptr()); g2 = g2.push_next(&mut border); }
+                let want_present_wait = surface
+                    && has(ash::khr::swapchain::NAME)
+                    && has(ash::khr::present_id::NAME)
+                    && has(ash::khr::present_wait::NAME);
+                let mut pid_feat = vk::PhysicalDevicePresentIdFeaturesKHR::default();
+                let mut pwait_feat = vk::PhysicalDevicePresentWaitFeaturesKHR::default();
+                if want_present_wait {
+                    exts.push(ash::khr::present_id::NAME.as_ptr());
+                    exts.push(ash::khr::present_wait::NAME.as_ptr());
+                    g2 = g2.push_next(&mut pid_feat).push_next(&mut pwait_feat);
+                }
                 // Graphics pipeline library: fast-link unrecorded graphics PSOs from cached shader libraries.
                 let want_gpl = has(ash::khr::pipeline_library::NAME) && has(ash::ext::graphics_pipeline_library::NAME);
                 if want_gpl {
@@ -828,12 +804,15 @@ impl Memory {
                 if report { dci = dci.push_next(&mut report_ci); }
                 let dev = instance.create_device(pdev, &dci, None)?;
                 let gpl_ok = want_gpl && gpl_feat.graphics_pipeline_library == vk::TRUE;
-                (dev, gpl_ok)
+                let pwait_ok = want_present_wait
+                    && pid_feat.present_id == vk::TRUE
+                    && pwait_feat.present_wait == vk::TRUE;
+                (dev, gpl_ok, pwait_ok)
             } else {
                 let mut dci = vk::DeviceCreateInfo::default()
                     .enabled_features(&feats).queue_create_infos(&qci).enabled_extension_names(&exts).push_next(&mut f12);
                 if va_report { dci = dci.push_next(&mut vaf); }
-                (instance.create_device(pdev, &dci, None)?, false)
+                (instance.create_device(pdev, &dci, None)?, false, false)
             };
             let mut ext = os::create_ext_dev(&instance, &device);
 
@@ -847,6 +826,10 @@ impl Memory {
             let present_queue = bind_qf
                 .filter(|&b| qfs[b as usize].queue_count >= 2)
                 .map(|b| (device.get_device_queue(b, 1), b));
+            let compute_queue = bind_qf
+                .filter(|&b| qfs[b as usize].queue_count >= 3 && qfs[b as usize].queue_flags.contains(vk::QueueFlags::COMPUTE))
+                .map(|b| (device.get_device_queue(b, 2), b));
+            let transfer_queue = transfer_qf.map(|t| (device.get_device_queue(t, 0), t));
             let order = binds::Order::new(&device)?;
             let mp = instance.get_physical_device_memory_properties(pdev);
             type F = vk::MemoryPropertyFlags;
@@ -886,7 +869,7 @@ impl Memory {
             }
             let max_bo = cfg.max_bo.min(p11.max_memory_allocation_size) / PAGE * PAGE;
             Ok(Memory {
-                cfg, _entry: entry, instance, pdev, device, ext, queue_family: qf, has_budget, capture_replay, gpl_fast, sparse_queue, present_queue, order, device_bias: 0.into(),
+                cfg, _entry: entry, instance, pdev, device, ext, queue_family: qf, has_budget, capture_replay, gpl_fast, present_wait, sparse_queue, present_queue, compute_queue, transfer_queue, order, device_bias: 0.into(),
                 types, heaps, max_bo, lookup: Lookup::new(), state: Mutex::new(State::new()), idle: Condvar::new(),
                 held: Default::default(), used: Default::default(), host_cache: HostCache::new(),
                 map_gen: 1.into(),
@@ -898,6 +881,8 @@ impl Memory {
     pub fn instance(&self) -> &ash::Instance { &self.instance }
     pub fn queue_family(&self) -> u32 { self.queue_family }
     pub fn present_queue(&self) -> Option<(vk::Queue, u32)> { self.present_queue }
+    pub fn compute_queue(&self) -> Option<(vk::Queue, u32)> { self.compute_queue }
+    pub fn transfer_queue(&self) -> Option<(vk::Queue, u32)> { self.transfer_queue }
     /// `device address = title address + device_bias()` for every mapped byte (0 until the first window is made).
     pub fn device_bias(&self) -> u64 {
         self.device_bias.load(std::sync::atomic::Ordering::Relaxed)
@@ -909,6 +894,8 @@ impl Memory {
     pub fn has_capture_replay(&self) -> bool { self.capture_replay }
     /// `VK_EXT_graphics_pipeline_library` enabled with `graphicsPipelineLibraryFastLinking`.
     pub fn has_gpl_fast(&self) -> bool { self.gpl_fast }
+    /// `VK_KHR_present_id` + `VK_KHR_present_wait` enabled with device features active.
+    pub fn has_present_wait(&self) -> bool { self.present_wait }
     /// Whether the Vulkan driver supports host-pointer aliasing (`MapViewOfFile3` / `dma-buf` `mmap`).
     pub fn supports_host_alias(&self) -> bool { os::supports_host_alias(self) }
     /// VK_EXT_conservative_rasterization enabled (full_features and offered: no feature struct).
@@ -1507,37 +1494,5 @@ mod host_range_tests {
         assert_eq!(st.host.len(), 1, "touching ranges merge");
         assert!(st.in_host(w, 0x30000));
         assert!(!st.in_host(w, 0x30001) && !st.in_host(w - 0x1000, 0x2000));
-    }
-
-    #[test]
-    fn host_cache_hits_merges_wraps_and_overflows_cleanly() {
-        let cache = super::HostCache::new();
-        let mut st = super::State::new();
-        let w = 1usize << 41;
-        // Empty cache misses.
-        assert!(!cache.contains(w, 0x10000));
-        let (ms, me) = st.add_host(w, 0x10000);
-        cache.insert(ms, me);
-        assert!(cache.contains(w, 0x10000));
-        assert!(cache.contains(w + 0x1000, 0x4000));
-        assert!(!cache.contains(w, 0x20000));
-        // Overflow / wrap-around must never false-hit.
-        assert!(!cache.contains(usize::MAX - 0x1000, 0x2000));
-        assert!(!cache.contains(w, u64::MAX));
-        // Merging contiguous range replaces the subsumed slot rather than leaking a slot.
-        let (ms, me) = st.add_host(w + 0x10000, 0x10000);
-        cache.insert(ms, me);
-        assert!(cache.contains(w, 0x20000));
-        assert_eq!(cache.0[1].0.load(std::sync::atomic::Ordering::Relaxed), 0, "subsumed slot 0 reused");
-        // Filling >16 disjoint slots leaves the 16 cached slots intact and falls back on miss.
-        for i in 1usize..20 {
-            let start = w + i * 0x100_0000;
-            let (ms, me) = st.add_host(start, 0x10000);
-            cache.insert(ms, me);
-        }
-        assert!(cache.contains(w, 0x20000));
-        assert!(cache.contains(w + 15 * 0x100_0000, 0x10000));
-        assert!(!cache.contains(w + 19 * 0x100_0000, 0x10000), "17th+ disjoint range misses fast path");
-        assert!(st.in_host(w + 19 * 0x100_0000, 0x10000), "still recorded in State::host");
     }
 }

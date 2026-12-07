@@ -73,7 +73,8 @@ impl VulkanBackend {
         if ty == vk::ImageType::TYPE_3D {
             flags |= vk::ImageCreateFlags::TYPE_2D_ARRAY_COMPATIBLE;
         }
-        let ci = vk::ImageCreateInfo::default()
+        let async_fams = self.d.async_families();
+        let mut ci = vk::ImageCreateInfo::default()
             .flags(flags)
             .image_type(ty)
             .format(fmt)
@@ -84,6 +85,11 @@ impl VulkanBackend {
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(usage)
             .initial_layout(vk::ImageLayout::UNDEFINED);
+        if (desc.flags & 7) == 0 && async_fams.len() > 1 {
+            ci = ci
+                .sharing_mode(vk::SharingMode::CONCURRENT)
+                .queue_family_indices(&async_fams);
+        }
         unsafe {
             let t0 = crate::tick::Tick::now();
             let image = self.d.dev.create_image(&ci, None).map_err(|e| format!("create_image {desc:?}: {e}"))?;

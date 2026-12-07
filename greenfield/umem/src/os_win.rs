@@ -588,6 +588,15 @@ pub(crate) unsafe fn map_none(at: usize, len: u64) {
     }
 }
 
+pub(crate) unsafe fn map_none_coalesced(ranges: &[(usize, u64)]) -> usize {
+    for &(at, len) in ranges {
+        if len > 0 {
+            unsafe { map_none(at, len) };
+        }
+    }
+    ranges.len()
+}
+
 pub(crate) unsafe fn protect_range(at: usize, len: usize, prot: Prot) -> Result<()> {
     let _t = crate::span!("sys VirtualProtect");
     let mut old: PAGE_PROTECTION_FLAGS = 0;

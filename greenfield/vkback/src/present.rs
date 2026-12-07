@@ -322,6 +322,8 @@ struct Presenter {
     hud_cached_rect: Option<(u32, u32, u32, u32)>,
     menu_scratch: Vec<u32>,
     pacer: FramePacer,
+    present_wait_fn: Option<ash::khr::present_wait::Device>,
+    next_present_id: u64,
 }
 
 /// A request file (`<shot>.rdc`) asks for N frames in a row when it holds the number
@@ -411,6 +413,9 @@ impl Presenter {
                 hud_cached_rect: None,
                 menu_scratch: Vec::new(),
                 pacer: FramePacer::default(),
+                present_wait_fn: (d.present_wait && crate::envc!("VKB_PRESENT_WAIT").map_or(true, |v| v != "0"))
+                    .then(|| ash::khr::present_wait::Device::new(&d.instance, &d.dev)),
+                next_present_id: 1,
             };
             // From here on Drop frees what was made.
             p.surface = p.host.create_surface(&d.entry, &d.instance)?;
@@ -542,6 +547,7 @@ impl Presenter {
             }
             self.images = self.swap_fn.get_swapchain_images(self.swapchain).map_err(|e| e.to_string())?;
             self.present_mode = mode;
+            self.next_present_id = 1;
             // The device is idle (above): no present waits on the old ones.
             for s in self.done.drain(..) {
                 d.dev.destroy_semaphore(s, None);
@@ -1092,6 +1098,16 @@ impl Presenter {
                     if self.slots.slots[slot_idx].scale.is_none() { "bilinear blit (no area filter)" } else { "area filter" },
                 ));
             }
+            if let Some(ref pw) = self.present_wait_fn
+                && self.next_present_id > 2
+            {
+                let target = self.next_present_id - 2;
+                if let Err(vk::Result::ERROR_OUT_OF_DATE_KHR) = pw.wait_for_present(self.swapchain, target, 16_000_000) {
+                    self.skipped += 1;
+                    self.recreate(d, log)?;
+                    return Ok(());
+                }
+            }
             let acquire_sem = self.slots.slots[slot_idx].acquire;
             // Never wait for the window: the title's fences are answered on this thread. No free
             // image now means this frame is not shown (live4-w2: up to 0.5 s per present waiting).
@@ -1187,6 +1203,13 @@ impl Presenter {
             };
             // On the submission thread, after the frame's work (`Queued::run`).
             lock_out(&self.out.0).queued += 1;
+            let present_id = if self.present_wait_fn.is_some() {
+                let id = self.next_present_id;
+                self.next_present_id += 1;
+                id
+            } else {
+                0
+            };
             let job = Queued {
                 dev: d.dev.clone(),
                 swap_fn: self.swap_fn.clone(),
@@ -1197,6 +1220,7 @@ impl Presenter {
                 fence,
                 swapchain: self.swapchain,
                 idx,
+                present_id,
                 guard: PresentGuard(self.out.clone()),
                 present_tx: self.present_tx.clone(),
             };
@@ -1300,6 +1324,7 @@ struct PresentCall {
     queue: vk::Queue,
     swapchain: vk::SwapchainKHR,
     idx: u32,
+    present_id: u64,
     done: vk::Semaphore,
     guard: PresentGuard,
 }
@@ -1309,7 +1334,13 @@ impl PresentCall {
         let signals = [self.done];
         let sc = [self.swapchain];
         let ix = [self.idx];
-        let p = unsafe { self.swap_fn.queue_present(self.queue, &vk::PresentInfoKHR::default().wait_semaphores(&signals).swapchains(&sc).image_indices(&ix)) };
+        let pids = [self.present_id];
+        let mut pid = vk::PresentIdKHR::default().present_ids(&pids);
+        let mut pi = vk::PresentInfoKHR::default().wait_semaphores(&signals).swapchains(&sc).image_indices(&ix);
+        if self.present_id > 0 {
+            pi = pi.push_next(&mut pid);
+        }
+        let p = unsafe { self.swap_fn.queue_present(self.queue, &pi) };
         crate::lat::ev("qpresent", self.idx as u64, 0);
         let mut g = lock_out(&self.guard.0 .0);
         if let Err(e) = p {
@@ -1331,6 +1362,7 @@ struct Queued {
     fence: vk::Fence,
     swapchain: vk::SwapchainKHR,
     idx: u32,
+    present_id: u64,
     guard: PresentGuard,
     present_tx: Option<(std::sync::mpsc::Sender<PresentCall>, vk::Queue)>,
 }
@@ -1365,6 +1397,7 @@ impl Queued {
                     queue: pq,
                     swapchain: self.swapchain,
                     idx: self.idx,
+                    present_id: self.present_id,
                     done: self.done,
                     guard: self.guard,
                 });
@@ -1374,7 +1407,13 @@ impl Queued {
         let p = r.is_ok().then(|| {
             let sc = [self.swapchain];
             let ix = [self.idx];
-            unsafe { self.swap_fn.queue_present(self.queue, &vk::PresentInfoKHR::default().wait_semaphores(&signals).swapchains(&sc).image_indices(&ix)) }
+            let pids = [self.present_id];
+            let mut pid = vk::PresentIdKHR::default().present_ids(&pids);
+            let mut pi = vk::PresentInfoKHR::default().wait_semaphores(&signals).swapchains(&sc).image_indices(&ix);
+            if self.present_id > 0 {
+                pi = pi.push_next(&mut pid);
+            }
+            unsafe { self.swap_fn.queue_present(self.queue, &pi) }
         });
         drop(q);
         // Latency trace: when the frame really went to the display (the renderer's "present" is when it

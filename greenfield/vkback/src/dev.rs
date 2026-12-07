@@ -13,6 +13,11 @@ pub struct Dev {
     pub queue: vk::Queue,
     pub family: u32,
     pub present_queue: Option<(vk::Queue, u32)>,
+    pub compute_queue: Option<(vk::Queue, u32)>,
+    pub transfer_queue: Option<(vk::Queue, u32)>,
+    /// Dedicated timeline semaphore + command pool/queue for async transfer/compute handoff (`VKB_ASYNC_QUEUES`).
+    pub async_timeline: vk::Semaphore,
+    pub async_pool: Option<(vk::CommandPool, vk::Queue, u32)>,
     pub mem: vk::PhysicalDeviceMemoryProperties,
     pub pool: vk::CommandPool,
     pub name: String,
@@ -36,8 +41,23 @@ pub struct Dev {
     pub vrs: vrs::VrsCaps,
     /// `VK_EXT_graphics_pipeline_library` enabled with `graphicsPipelineLibraryFastLinking`.
     pub gpl_fast: bool,
+    /// `VK_KHR_present_id` + `VK_KHR_present_wait` enabled for scanout pacing.
+    pub present_wait: bool,
     /// The memory layer that owns the device (keeps it alive).
     pub keep: Option<std::sync::Arc<umem::Memory>>,
+}
+
+impl Drop for Dev {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some((apool, _, _)) = self.async_pool.take() {
+                self.dev.destroy_command_pool(apool, None);
+            }
+            if self.async_timeline != vk::Semaphore::null() {
+                self.dev.destroy_semaphore(self.async_timeline, None);
+            }
+        }
+    }
 }
 
 pub struct Buf {
@@ -125,7 +145,8 @@ impl Dev {
             let depth_bounds = instance.get_physical_device_features(phys).depth_bounds == vk::TRUE;
             let ray_query = rtcaps::RayQueryCapabilities::probe(&instance, phys, |ext| has_ext(&instance, phys, ext));
             let vrs = vrs::VrsCaps::probe(&instance, phys, |ext| has_ext(&instance, phys, ext));
-            Ok(Dev { entry, instance, phys, dev, queue, family, present_queue: None, mem, pool, name, limits, m5, min_lod: false, depth_bounds, conservative: false, custom_border: false, ray_query, vrs, gpl_fast: false, keep: None })
+            let (async_timeline, async_pool) = init_async_queue(&dev, None, None);
+            Ok(Dev { entry, instance, phys, dev, queue, family, present_queue: None, compute_queue: None, transfer_queue: None, async_timeline, async_pool, mem, pool, name, limits, m5, min_lod: false, depth_bounds, conservative: false, custom_border: false, ray_query, vrs, gpl_fast: false, present_wait: false, keep: None })
         }
     }
 
@@ -153,10 +174,14 @@ impl Dev {
             crate::pipejob::DEPTH_CLIP_EXT.store(m.has_depth_clip_enable(), std::sync::atomic::Ordering::Relaxed);
             let depth_bounds = instance.get_physical_device_features(phys).depth_bounds == vk::TRUE;
             let present_queue = m.present_queue();
+            let compute_queue = m.compute_queue();
+            let transfer_queue = m.transfer_queue();
             let ray_query = rtcaps::RayQueryCapabilities::probe(&instance, phys, |ext| has_ext(&instance, phys, ext));
             let vrs = vrs::VrsCaps::probe(&instance, phys, |ext| has_ext(&instance, phys, ext));
             let gpl_fast = m.has_gpl_fast();
-            Ok(Dev { entry, instance, phys, dev, queue, family, present_queue, mem, pool, name, limits, m5, min_lod, depth_bounds, conservative, custom_border, ray_query, vrs, gpl_fast, keep: Some(m) })
+            let present_wait = m.has_present_wait();
+            let (async_timeline, async_pool) = init_async_queue(&dev, compute_queue, transfer_queue);
+            Ok(Dev { entry, instance, phys, dev, queue, family, present_queue, compute_queue, transfer_queue, async_timeline, async_pool, mem, pool, name, limits, m5, min_lod, depth_bounds, conservative, custom_border, ray_query, vrs, gpl_fast, present_wait, keep: Some(m) })
         }
     }
 
@@ -296,10 +321,97 @@ pub fn queue_lock() -> std::sync::MutexGuard<'static, ()> {
     umem::lockwait::lock(&QUEUE).unwrap_or_else(|p| p.into_inner())
 }
 
+impl Dev {
+    /// Distinct queue family indices allowed to access streamed images when async queues are active.
+    pub fn async_families(&self) -> Vec<u32> {
+        dedup_queue_families(self.family, self.async_pool.map(|(_, _, f)| f))
+    }
+
+    /// Submits `cbs` onto the dedicated async compute/transfer queue (under its own queue mutex,
+    /// without blocking `dev::QUEUE`) with timeline wait/signal handoff.
+    #[allow(dead_code)]
+    pub fn submit_async_timeline(
+        &self,
+        cbs: &[vk::CommandBuffer],
+        wait: Option<(vk::Semaphore, u64, vk::PipelineStageFlags)>,
+        signal_val: u64,
+    ) -> ash::prelude::VkResult<()> {
+        let Some((_, queue, _)) = self.async_pool else {
+            return Err(vk::Result::ERROR_FEATURE_NOT_PRESENT);
+        };
+        let _aq = umem::lockwait::lock(&ASYNC_QUEUE).unwrap_or_else(|p| p.into_inner());
+        let (ws, wv, wst): (Vec<_>, Vec<_>, Vec<_>) = match wait {
+            Some((s, v, st)) => (vec![s], vec![v], vec![st]),
+            None => (vec![], vec![], vec![]),
+        };
+        let ss = [self.async_timeline];
+        let sv = [signal_val];
+        let mut tsi = vk::TimelineSemaphoreSubmitInfo::default()
+            .wait_semaphore_values(&wv)
+            .signal_semaphore_values(&sv);
+        let si = vk::SubmitInfo::default()
+            .wait_semaphores(&ws)
+            .wait_dst_stage_mask(&wst)
+            .command_buffers(cbs)
+            .signal_semaphores(&ss)
+            .push_next(&mut tsi);
+        unsafe { self.dev.queue_submit(queue, &[si], vk::Fence::null()) }
+    }
+}
+
+fn init_async_queue(
+    dev: &Device,
+    compute_queue: Option<(vk::Queue, u32)>,
+    transfer_queue: Option<(vk::Queue, u32)>,
+) -> (vk::Semaphore, Option<(vk::CommandPool, vk::Queue, u32)>) {
+    let mut st = vk::SemaphoreTypeCreateInfo::default()
+        .semaphore_type(vk::SemaphoreType::TIMELINE)
+        .initial_value(0);
+    let async_timeline = unsafe { dev.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut st), None) }
+        .unwrap_or(vk::Semaphore::null());
+    let enabled = crate::envc!("VKB_ASYNC_QUEUES").map_or(true, |v| v != "0");
+    let pool = if enabled && async_timeline != vk::Semaphore::null() {
+        compute_queue.or(transfer_queue).and_then(|(q, f)| {
+            unsafe {
+                dev.create_command_pool(
+                    &vk::CommandPoolCreateInfo::default()
+                        .queue_family_index(f)
+                        .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                    None,
+                )
+            }
+            .ok()
+            .map(|p| (p, q, f))
+        })
+    } else {
+        None
+    };
+    (async_timeline, pool)
+}
+
+fn dedup_queue_families(primary: u32, async_qf: Option<u32>) -> Vec<u32> {
+    match async_qf {
+        Some(f) if f != primary => vec![primary, f],
+        _ => vec![primary],
+    }
+}
+
+static ASYNC_QUEUE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn device_local_vram_bytes(mem: &vk::PhysicalDeviceMemoryProperties) -> u64 {
     mem.memory_heaps[..mem.memory_heap_count as usize]
         .iter()
         .filter(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
         .map(|h| h.size)
         .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn async_queue_families_deduplicates_primary_family() {
+        assert_eq!(super::dedup_queue_families(0, None), vec![0]);
+        assert_eq!(super::dedup_queue_families(0, Some(0)), vec![0]);
+        assert_eq!(super::dedup_queue_families(0, Some(1)), vec![0, 1]);
+    }
 }

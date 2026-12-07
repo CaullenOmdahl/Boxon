@@ -209,9 +209,8 @@ impl Memory {
     /// Step 3 of the unmapping operations: replace the removed pieces mapped for the CPU by reservations
     /// (a GPU-only piece has nothing mapped), then drop the claim.
     fn finish_unmap(&self, removed: &[(usize, u64, bool)], c: Claim) {
-        for (a, l) in coalesce_unmap_ranges(removed) {
-            unsafe { os::map_none(a, l) };
-        }
+        let merged = coalesce_unmap_ranges(removed);
+        unsafe { os::map_none_coalesced(&merged) };
         let mut st = self.lock_state();
         self.unclaim(&mut st, c);
     }
@@ -603,6 +602,60 @@ impl Memory {
             return Ok(());
         }
         let claim = st.claim(vec![(at, end)], vec![]);
+        drop(held);
+        drop(st);
+        self.finish_unmap(&removed, claim);
+        Ok(())
+    }
+
+    /// Drops multiple `[at, at + len)` mappings under a single `Memory::state` acquisition,
+    /// coalescing contiguous `map_none` unmap syscalls and deferring run updates.
+    pub fn unview_batch(&self, ranges: &[(usize, u64)]) -> Result<()> {
+        let _send = self.send_after();
+        let mut clean = Vec::with_capacity(ranges.len());
+        for &(at, len) in ranges {
+            if len == 0 {
+                continue;
+            }
+            Self::check_range(at, len)?;
+            clean.push((at, at + len as usize, len));
+        }
+        if clean.is_empty() {
+            return Ok(());
+        }
+        let st = self.lock_state();
+        let mut st = self.wait_for(st, |st| clean.iter().all(|&(s, e, _)| st.range_free(s, e)));
+        let held = crate::span!("held unview_batch");
+        for &(at, end, len) in &clean {
+            let has_section_cpu = st.maps.range(..end).rev()
+                .take_while(|(&ms, m)| ms + m.len as usize > at)
+                .any(|(_, m)| m.cpu && st.chunks.get(&m.chunk).is_some_and(|c| c.handle.can_alias()));
+            if has_section_cpu {
+                os::check_cpu_view_range(at, len, 0)?;
+            }
+        }
+        st.lazy_now = crate::binds::lazy_unbind_on();
+        let mut removed = Vec::new();
+        let mut fixups = Vec::new();
+        for &(at, end, _) in &clean {
+            match self.carve_with(&mut st, at, end, true, false) {
+                Ok((rem, left_ms)) => {
+                    removed.extend(rem);
+                    fixups.push(left_ms.unwrap_or(at));
+                }
+                Err(e) => {
+                    st.lazy_now = false;
+                    return Err(e);
+                }
+            }
+        }
+        st.lazy_now = false;
+        self.flush_run_fixups_with(&mut st, &mut fixups, Some(Self::MAX_RUN_BACKWALK));
+        if !removed.iter().any(|r| r.2) {
+            return Ok(());
+        }
+        let claim_ranges: Vec<(usize, usize)> = clean.iter().map(|&(s, e, _)| (s, e)).collect();
+        let claim = st.claim(claim_ranges, vec![]);
         drop(held);
         drop(st);
         self.finish_unmap(&removed, claim);
@@ -1098,9 +1151,7 @@ impl Memory {
 
             let covered: Vec<(usize, usize)> = pieces.iter().map(|&(dst, len, ..)| (dst, dst + len as usize)).collect();
             let to_unmap = subtract_intervals(&cpu_removed, &covered);
-            for &(a, l) in &to_unmap {
-                unsafe { os::map_none(a, l) };
-            }
+            unsafe { os::map_none_coalesced(&to_unmap) };
             let mut mapped = 0usize;
             let mut map_res = Ok(());
             for (dst, len, _, chunk_off, handle) in &pieces {
