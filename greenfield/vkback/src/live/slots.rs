@@ -5,7 +5,7 @@
 use super::*;
 
 const PARALLEL_SLOTS_MIN: usize = 512;
-const MAX_PREP_THREADS: usize = 8;
+const MAX_PREP_THREADS: usize = 12;
 const MAX_PREP_WORKERS: usize = MAX_PREP_THREADS - 1;
 
 /// Canonical sentinel stored in `SlotCache` for any non-view descriptor (`words[0] != VIEW_TAG`).
@@ -34,6 +34,8 @@ pub(super) struct ChunkOut {
     pub(super) hits: u64,
     pub(super) buf_count: usize,
     pub(super) tex_count: usize,
+    pub(super) null_count: usize,
+    pub(super) null_already_count: usize,
     pub(super) fallback_count: usize,
     pub(super) sorted_unique: bool,
     pub(super) first_addr: u64,
@@ -94,11 +96,13 @@ fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: us
     let mut hits = 0u64;
     let mut buf_count = 0usize;
     let mut tex_count = 0usize;
+    let mut null_count = 0usize;
+    let mut null_already_count = 0usize;
     let mut fallback_count = 0usize;
     let mut sorted_unique = true;
     let mut prev_addr = 0u64;
-    let mut items = Vec::new();
     let n = slots.len();
+    let mut items = Vec::with_capacity((n / 2).clamp(16, 8192));
     let first_addr = slots.first().map_or(0, |r| r.addr);
     let last_addr = slots.last().map_or(0, |r| r.addr);
 
@@ -154,8 +158,10 @@ fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: us
                 && !snap.non_null_slots.contains(idx)
                 && !snap.buffer_slots.contains(idx)
             {
+                null_already_count += 1;
                 items.push(ChunkItem::NullAlready { addr: r.addr, fidx: idx, words: r.words });
             } else {
+                null_count += 1;
                 items.push(ChunkItem::Null { addr: r.addr, fidx, words: r.words });
             }
             continue;
@@ -408,6 +414,7 @@ fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: us
                 }
             }
             frame::views::ResolvedRef::Stale => {
+                null_count += 1;
                 items.push(ChunkItem::Null { addr: r.addr, fidx, words: r.words });
             }
             _ => {
@@ -417,7 +424,18 @@ fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: us
         }
     }
 
-    ChunkOut { items, hits, buf_count, tex_count, fallback_count, sorted_unique, first_addr, last_addr }
+    ChunkOut {
+        items,
+        hits,
+        buf_count,
+        tex_count,
+        null_count,
+        null_already_count,
+        fallback_count,
+        sorted_unique,
+        first_addr,
+        last_addr,
+    }
 }
 
 struct SlotPrepJob {
@@ -659,7 +677,8 @@ impl Live {
                 && self.be.watch.is_none()
                 && self.be.slot_dbg.is_empty()
             {
-                let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, MAX_PREP_THREADS);
+                let avail = std::thread::available_parallelism().map_or(MAX_PREP_THREADS, |n| n.get()).clamp(2, MAX_PREP_THREADS);
+                let threads = (slots.len() / 512).clamp(2, avail);
                 let fast_aside = self.be.can_fast_aside_buf();
                 self.be.stride_zeros_owed();
                 let tp = crate::tick::Tick::now();
@@ -730,13 +749,19 @@ impl Live {
         self.be.begin_aside_batch();
         let total_bufs: usize = chunks.iter().map(|c| c.buf_count).sum();
         let total_tex: usize = chunks.iter().map(|c| c.tex_count).sum();
+        let total_null: usize = chunks.iter().map(|c| c.null_count).sum();
+        let total_null_already: usize = chunks.iter().map(|c| c.null_already_count).sum();
         let total_fb: usize = chunks.iter().map(|c| c.fallback_count).sum();
-        let now = crate::tick::Tick::now();
-        self.be.pf_batch("slots: items Tex (count only)", now, total_tex as u64);
-        self.be.pf_batch("slots: items Fallback (count only)", now, total_fb as u64);
+        self.be.pf_count_n("slots: items Buf (count only)", total_bufs as u64);
+        self.be.pf_count_n("slots: items Tex (count only)", total_tex as u64);
+        self.be.pf_count_n("slots: items Null (count only)", total_null as u64);
+        self.be.pf_count_n("slots: items NullAlready (count only)", total_null_already as u64);
+        self.be.pf_count_n("slots: items Fallback (count only)", total_fb as u64);
         self.be.aside.get_mut().reserve_sharded(total_bufs.div_ceil(4));
         let base_rep0 = self.be.base_replaced;
         let mut hits = 0u64;
+        let mut batched_bufs = 0u64;
+        let mut batched_null_already = 0u64;
         let mut bailed_at: Option<usize> = None;
 
         'outer: for chunk in chunks {
@@ -782,13 +807,12 @@ impl Live {
                             texel: None,
                             entry: entry_opt,
                         });
-                        self.be.slot_writes.0 += 1;
+                        batched_bufs += 1;
                         if !self.be.slot_retry.is_empty() {
                             if let Some(tries) = self.be.slot_retry.done(addr) {
                                 self.be.note("slot written at a retry (what it lacked is there now)", || format!("{addr:#x} after {tries} tries"));
                             }
                         }
-                        self.be.hot_counts.inc_write_view();
                         self.slot_cache.insert_at(addr, Some(fidx), words);
                     }
                     ChunkItem::Tex { addr, fidx, words, resource, image, view, known_placed, clamped } => {
@@ -830,7 +854,7 @@ impl Live {
                             if self.be.hot_counts.record_not_a_view() {
                                 self.be.note("slot is not a view", || format!("{addr:#x} {words:x?}"));
                             }
-                            self.be.hot_counts.inc_write_view();
+                            batched_null_already += 1;
                             self.slot_cache.insert_at(addr, Some(fidx), NON_VIEW_WORDS);
                         } else if self.be.write_not_a_view_slot(addr, Some(fidx), words) {
                             self.slot_cache.insert_at(addr, Some(fidx), NON_VIEW_WORDS);
@@ -853,6 +877,8 @@ impl Live {
             }
             hits += chunk.hits;
         }
+        self.be.slot_writes.0 += batched_bufs;
+        self.be.hot_counts.add_write_view(batched_bufs + batched_null_already);
         self.be.flush_aside_batch();
         self.ev_counts[6] += hits;
         if let Some(next) = bailed_at {

@@ -116,28 +116,33 @@ impl VulkanBackend {
             let done = unsafe { self.d.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
             umem::bindlog_line(format_args!("slot {index} img={:#x} serial={} done={done}", image.map_or(0, |m| m.as_raw()), self.serial));
         }
-        if self.shown.0.len() <= i {
-            if image.is_none() {
-                return;
+        let new_raw = image.map_or(0, |m| m.as_raw());
+        let old_raw = self.shown.0.get(i).copied().unwrap_or(0);
+        if old_raw == new_raw {
+            if new_raw != 0 {
+                self.image_slots.insert(index);
             }
+            return;
+        }
+        if self.shown.0.len() <= i {
             self.shown.0.resize(i + 1, 0);
         }
-        let old = std::mem::replace(&mut self.shown.0[i], image.map_or(0, |m| m.as_raw()));
-        if old != 0 {
-            if let Some(n) = self.shown.1.get_mut(&old) {
+        self.shown.0[i] = new_raw;
+        if old_raw != 0 {
+            if let Some(n) = self.shown.1.get_mut(&old_raw) {
                 *n -= 1;
                 if *n == 0 {
-                    self.shown.1.remove(&old);
+                    self.shown.1.remove(&old_raw);
                     // The last slot of an image kept for its slots (`retire_image`) shows something else.
-                    if let Some((views, img)) = self.kept_shown.remove(&old) {
+                    if let Some((views, img)) = self.kept_shown.remove(&old_raw) {
                         self.retired.push((self.serial + 1, views, Some(img)));
                     }
                 }
             }
         }
-        if let Some(m) = image {
+        if image.is_some() {
             self.image_slots.insert(index);
-            *self.shown.1.entry(m.as_raw()).or_insert(0) += 1;
+            *self.shown.1.entry(new_raw).or_insert(0) += 1;
         }
     }
 

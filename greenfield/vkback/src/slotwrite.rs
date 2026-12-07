@@ -642,7 +642,7 @@ impl VulkanBackend {
     /// slot's stride/buffer state immediately). Returns `None` when watch logging is enabled or
     /// the slot is out of heap bounds.
     #[inline]
-    fn begin_fast_slot(&mut self, addr: u64, fast_idx: Option<u32>) -> Option<u32> {
+    fn begin_fast_slot_with_reset(&mut self, addr: u64, fast_idx: Option<u32>, reset_img: bool) -> Option<u32> {
         static WATCH_SH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if self.watch.is_some() || *WATCH_SH.get_or_init(|| crate::envc!("VKB_WATCH_SHADER").is_ok()) {
             return None;
@@ -662,7 +662,7 @@ impl VulkanBackend {
                 self.conflict = true;
             }
         }
-        if self.image_slots.contains(index) && self.image_slots.remove(index) {
+        if reset_img && self.image_slots.contains(index) && self.image_slots.remove(index) {
             self.slot_set(index, None);
             self.show_image(index, None);
         }
@@ -679,6 +679,11 @@ impl VulkanBackend {
             self.slot_writes.1 += 1;
         }
         Some(index)
+    }
+
+    #[inline]
+    fn begin_fast_slot(&mut self, addr: u64, fast_idx: Option<u32>) -> Option<u32> {
+        self.begin_fast_slot_with_reset(addr, fast_idx, true)
     }
 
     /// Shared teardown for fast-path slot writes (retry cleanup, counter).
@@ -921,6 +926,27 @@ impl VulkanBackend {
         clamped: bool,
         known_placed: bool,
     ) -> Option<bool> {
+        if srv && !self.arena.is_fresh(image) {
+            let index = self.begin_fast_slot_with_reset(addr, Some(index), false)?;
+            if self.buffer_slots.remove(index) {
+                self.stride_owed = Some(index);
+                self.stride_zeros_owed();
+            }
+            if clamped {
+                self.min_lod_views += 1;
+            }
+            let blob = self.img_blob(0, view);
+            self.queue_desc(0, index, &blob);
+            self.show_image(index, Some(image));
+            if known_placed || self.placed_keys.contains_key(&resource) || self.evictable(resource) {
+                self.slot_set(index, Some(resource));
+            } else if self.slot_img.get(index as usize).copied().unwrap_or(0) != 0 {
+                self.slot_set(index, None);
+            }
+            self.slot_read_hooks(addr, index);
+            self.end_fast_slot(addr);
+            return Some(true);
+        }
         let prev_srv = self.pin_prev_srv(index, srv);
         let Some(index) = self.begin_fast_slot(addr, Some(index)) else {
             self.unpin_prev_srv(prev_srv);
@@ -1096,6 +1122,18 @@ impl VulkanBackend {
 
     /// Slot `index` shows `new` now (None: no evictable image).
     pub(crate) fn slot_set(&mut self, index: u32, new: Option<u64>) {
+        if let Some(id) = new
+            && self.slot_img.get(index as usize).copied().unwrap_or(0) == id
+        {
+            self.image_slots.insert(index);
+            if !self.twins.is_empty() && self.has_twin(id) {
+                self.read_hooks.insert(index);
+            }
+            if self.texw.wake_deferred(id) && !self.index_slots {
+                self.refresh_dirty();
+            }
+            return;
+        }
         let old = self.slot_img.get_mut(index as usize).map_or(0, std::mem::take);
         if old != 0 {
             if let Some(n) = self.naming.get_mut(&old) {
