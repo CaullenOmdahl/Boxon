@@ -120,6 +120,7 @@ pub(crate) fn async_gfx_pso_on() -> bool {
 
 /// Returns true if a compute shader name is a visibility/culling pass that must
 /// execute synchronously before downstream draws.
+#[allow(dead_code)]
 pub(crate) fn is_cull_first_compute(name: &str) -> bool {
     const PREFIXES: &[&str] = &["depthpyramid", "batchcull", "cs_visibility", "cullmaskpass"];
     let lower = name.to_ascii_lowercase();
@@ -135,10 +136,23 @@ pub(crate) fn is_screen_pass_gfx(info: &frame::objects::PipelineInfo) -> bool {
     g.inputs.is_empty() || (!g.depth_enable && g.depth_write_mask == 0 && g.rt_count == 1)
 }
 
+/// Returns true if `info` references a one-time LUT, tonemap, or decoration pass that must not
+/// be deferred or dropped by async PSO pacing.
+pub(crate) fn is_lut_or_decor_pass(info: &frame::objects::PipelineInfo) -> bool {
+    const TAGS: &[&str] = &["lut", "tonemap", "decor"];
+    info.shaders.iter().any(|(stage, _)| {
+        let lower = stage.to_ascii_lowercase();
+        TAGS.iter().any(|t| lower.contains(t))
+    })
+}
+
 /// Whether `build_pipeline` may dispatch `info` asynchronously without waiting
-/// when `VKB_ASYNC_GFX_PSO=1` (excludes compute, unparsed, and `screen_pass` PSOs).
+/// when `VKB_ASYNC_GFX_PSO=1` (excludes compute, unparsed, LUT/tonemap/decor, and `screen_pass` PSOs).
 pub(crate) fn allow_async_pso(info: &frame::objects::PipelineInfo) -> bool {
-    async_gfx_pso_on() && info.graphics.is_some() && !is_screen_pass_gfx(info)
+    async_gfx_pso_on()
+        && info.graphics.is_some()
+        && !is_screen_pass_gfx(info)
+        && !is_lut_or_decor_pass(info)
 }
 
 /// How long the renderer waits for pipelines before the on-screen line is shown.
@@ -586,6 +600,14 @@ mod tests {
             graphics_bad: false,
         };
         assert!(!is_screen_pass_gfx(&world_mesh_pipe));
+        assert!(!is_lut_or_decor_pass(&world_mesh_pipe));
+
+        let lut_pipe = PipelineInfo {
+            shaders: vec![("ps_TonemapLUT".into(), 1)],
+            graphics: Some(Box::new(sample_gfx_state(3, true, 1, 4))),
+            graphics_bad: false,
+        };
+        assert!(is_lut_or_decor_pass(&lut_pipe));
         assert_eq!(NotMade::Being(Being::AsyncCompiling).to_string(), "compiling asynchronously in the background");
     }
 

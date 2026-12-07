@@ -503,12 +503,11 @@ impl Presenter {
                 return Err("window has no size".into());
             }
             let formats = self.surface_fn.get_physical_device_surface_formats(d.phys, self.surface).map_err(|e| e.to_string())?;
-            let f = formats
-                .iter()
-                .find(|f| f.format == vk::Format::B8G8R8A8_UNORM)
-                .or(formats.first())
-                .copied()
-                .ok_or("no surface format")?;
+            let want_hdr10 = hdr10_on();
+            let f = pick_surface_format(&formats, want_hdr10).ok_or("no surface format")?;
+            if want_hdr10 && f.color_space == vk::ColorSpaceKHR::HDR10_ST2084_EXT {
+                log(&format!("vkback present: selected HDR10 ST2084 format {:?}", f.format));
+            }
             let modes = self.surface_fn.get_physical_device_surface_present_modes(d.phys, self.surface).unwrap_or_default();
             crate::config_overlay::init_once();
             // Default avoids letting the window pace the title's work; `VKB_PRESENT_MODE=fifo|mailbox`
@@ -653,11 +652,7 @@ impl Presenter {
         unsafe {
             match *what {
                 Source::Title { src, w, h, fmt, over, line } => {
-                    // Keep the aspect ratio: letterbox into the window.
-                    let (ww, wh) = (ew as f32, eh as f32);
-                    let s = (ww / w as f32).min(wh / h as f32);
-                    let (bw, bh) = (((w as f32 * s) as i32).max(1), ((h as f32 * s) as i32).max(1));
-                    let (ox, oy) = ((ww as i32 - bw) / 2, (wh as i32 - bh) / 2);
+                    let (ox, oy, bw, bh) = present_rect(ew, eh, w, h, ultrawide_on());
                     // A shrink, 2-plane composite, or present sharpening goes through the compute shader (scale.rs);
                     // an uncomposited 1:1 copy or enlargement goes through the blit.
                     let sharpen = crate::config_overlay::sharpen();
@@ -1624,4 +1619,74 @@ mod tests {
         assert!(ring.slots.iter().all(|s| !s.in_flight));
         assert_eq!(ring.acquire_slot(), Some(0));
     }
+
+    #[test]
+    fn ultrawide_and_hdr10_helpers_match_expected_modes() {
+        // 16:9 content inside 3440x1440 (21:9): letterboxed unless ultrawide passthrough is on.
+        let lb = super::present_rect(3440, 1440, 2560, 1440, false);
+        assert_eq!(lb, (440, 0, 2560, 1440));
+        let uw = super::present_rect(3440, 1440, 2560, 1440, true);
+        assert_eq!(uw, (0, 0, 3440, 1440));
+        // Standard 16:9 output stays 1:1 even when ultrawide flag is set.
+        assert_eq!(super::present_rect(2560, 1440, 2560, 1440, true), (0, 0, 2560, 1440));
+
+        let sdr = vk::SurfaceFormatKHR {
+            format: vk::Format::B8G8R8A8_UNORM,
+            color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
+        };
+        let hdr = vk::SurfaceFormatKHR {
+            format: vk::Format::A2B10G10R10_UNORM_PACK32,
+            color_space: vk::ColorSpaceKHR::HDR10_ST2084_EXT,
+        };
+        assert_eq!(super::pick_surface_format(&[sdr, hdr], false), Some(sdr));
+        assert_eq!(super::pick_surface_format(&[sdr, hdr], true), Some(hdr));
+        assert_eq!(super::pick_surface_format(&[sdr], true), Some(sdr));
+    }
+}
+
+fn ultrawide_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envc!("VKB_ULTRAWIDE").is_ok_and(|v| v == "1"))
+}
+
+fn hdr10_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envc!("VKB_HDR10").is_ok_and(|v| v == "1"))
+}
+
+/// Computes `(ox, oy, bw, bh)` destination rectangle in window pixels (`ew` x `eh`),
+/// filling native ultrawide (>16:9) viewports when `ultrawide` is enabled or letterboxing 16:9.
+pub(crate) fn present_rect(ew: u32, eh: u32, src_w: u32, src_h: u32, ultrawide: bool) -> (i32, i32, i32, i32) {
+    if ultrawide && (ew as f32 / eh.max(1) as f32) > (16.0 / 9.0 + 0.05) {
+        return (0, 0, ew as i32, eh as i32);
+    }
+    let (ww, wh) = (ew as f32, eh as f32);
+    let s = (ww / src_w.max(1) as f32).min(wh / src_h.max(1) as f32);
+    let (bw, bh) = (((src_w as f32 * s) as i32).max(1), ((src_h as f32 * s) as i32).max(1));
+    let (ox, oy) = ((ww as i32 - bw) / 2, (wh as i32 - bh) / 2);
+    (ox, oy, bw, bh)
+}
+
+/// Selects an HDR10 ST2084 10-bit surface format when `want_hdr10` is enabled and supported,
+/// otherwise preferring `B8G8R8A8_UNORM` SDR.
+pub(crate) fn pick_surface_format(
+    formats: &[vk::SurfaceFormatKHR],
+    want_hdr10: bool,
+) -> Option<vk::SurfaceFormatKHR> {
+    if want_hdr10 {
+        if let Some(hdr) = formats.iter().copied().find(|f| {
+            f.color_space == vk::ColorSpaceKHR::HDR10_ST2084_EXT
+                && matches!(
+                    f.format,
+                    vk::Format::A2B10G10R10_UNORM_PACK32 | vk::Format::A2R10G10B10_UNORM_PACK32
+                )
+        }) {
+            return Some(hdr);
+        }
+    }
+    formats
+        .iter()
+        .find(|f| f.format == vk::Format::B8G8R8A8_UNORM)
+        .or(formats.first())
+        .copied()
 }

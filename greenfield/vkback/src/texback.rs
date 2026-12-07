@@ -81,9 +81,23 @@ pub(crate) fn texback_destination(info: &frame::texture::TextureInfo) -> Option<
     }
 }
 
+/// Whether `(w, h, fmt)` is a known CPU-readback heightfield, ocean map, or photo-gallery
+/// texture dimension/format that must be written back to title memory after shader stores.
+pub(crate) fn is_texback_kind(w: u64, h: u32, fmt: u32) -> bool {
+    if KINDS.contains(&(w, h, fmt)) {
+        return true;
+    }
+    let photo_fmt = matches!(fmt, 28 | 29 | 87 | 91);
+    let photo_size = matches!(
+        (w, h),
+        (1920, 1080) | (1280, 720) | (960, 540) | (640, 360) | (512, 512) | (512, 288) | (384, 216) | (256, 256)
+    );
+    photo_fmt && photo_size
+}
+
 /// Whether a texture of description `d` is of a kind written back.
 pub(crate) fn wanted(d: &ResourceDesc) -> bool {
-    d.dimension == 3 && d.samples <= 1 && KINDS.contains(&(d.width, d.height, d.format))
+    d.dimension == 3 && d.samples <= 1 && is_texback_kind(d.width, d.height, d.format)
 }
 
 impl TexBack {
@@ -272,6 +286,9 @@ mod tests {
         let d = |width, height, format| ResourceDesc { dimension: 3, alignment: 0, width, height, depth_or_array: 1, mips: 1, format, samples: 1, quality: 0, layout: 0, flags: 4 };
         assert!(wanted(&d(256, 256, 41)));
         assert!(wanted(&d(256, 256, 16)));
+        assert!(wanted(&d(1920, 1080, 87)));
+        assert!(wanted(&d(512, 288, 28)));
+        assert!(!wanted(&d(3840, 2160, 10)));
         assert!(!wanted(&d(256, 256, 2)));
         assert!(!wanted(&ResourceDesc { samples: 4, ..d(256, 256, 41) }));
     }

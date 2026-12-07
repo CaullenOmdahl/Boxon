@@ -801,8 +801,19 @@ impl VulkanBackend {
 /// one-shot's real buffer (texture checks, tests; never a list's).
 pub(crate) fn record_detile(d: &impl DetileCmds, layout: vk::PipelineLayout, cb: vk::CommandBuffer, work: &[FillWork]) {
     unsafe {
-        let b = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE);
-        d.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[b], &[], &[]);
+        let has_dispatches = work.iter().any(|w| !w.dispatches.is_empty());
+        let b = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::HOST_WRITE | vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE);
+        d.cmd_pipeline_barrier(
+            cb,
+            vk::PipelineStageFlags::HOST | vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+            vk::DependencyFlags::empty(),
+            &[b],
+            &[],
+            &[],
+        );
         let mut bound = vk::Pipeline::null();
         for w in work {
             for (pipe, pc, n) in &w.dispatches {
@@ -814,8 +825,10 @@ pub(crate) fn record_detile(d: &impl DetileCmds, layout: vk::PipelineLayout, cb:
                 d.cmd_dispatch(cb, n.div_ceil(64), 1, 1);
             }
         }
-        let b = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ);
-        d.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[b], &[], &[]);
+        if has_dispatches {
+            let b = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ);
+            d.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[b], &[], &[]);
+        }
         // Byte runs write bytes no word run covers (word runs cover whole words of their own bytes).
         let mut any = false;
         for w in work {

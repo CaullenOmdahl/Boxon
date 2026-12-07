@@ -86,8 +86,15 @@ impl SyncScopes {
         )
     }
 
+    /// Flushes accumulated scopes targeting `dst_stage`, narrowing destination access masks when
+    /// `narrow` is active and `dst_stage` is narrower than `ALL_COMMANDS`.
     #[inline]
-    pub fn step_all(&mut self, since: &mut StageScope, narrow: bool) -> (vk::MemoryBarrier2<'static>, bool) {
+    pub fn step_for(
+        &mut self,
+        since: &mut StageScope,
+        narrow: bool,
+        dst_stage: vk::PipelineStageFlags2,
+    ) -> (vk::MemoryBarrier2<'static>, bool) {
         let raw = self.take_all(since);
         let (src, acc) = if narrow {
             raw
@@ -95,16 +102,27 @@ impl SyncScopes {
             (vk::PipelineStageFlags2::ALL_COMMANDS, vk::AccessFlags2::MEMORY_WRITE | vk::AccessFlags2::MEMORY_READ)
         };
         let is_narrow = narrow && !src.intersects(vk::PipelineStageFlags2::ALL_GRAPHICS | vk::PipelineStageFlags2::ALL_COMMANDS);
-        let mut dst_acc = vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE | vk::AccessFlags2::INDIRECT_COMMAND_READ;
+        let mut dst_acc = if narrow && dst_stage == vk::PipelineStageFlags2::COMPUTE_SHADER {
+            vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE | vk::AccessFlags2::UNIFORM_READ
+        } else if narrow && dst_stage == vk::PipelineStageFlags2::ALL_TRANSFER {
+            vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE
+        } else {
+            vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE | vk::AccessFlags2::INDIRECT_COMMAND_READ
+        };
         if !narrow || acc.contains(vk::AccessFlags2::TRANSFER_WRITE) {
             dst_acc |= vk::AccessFlags2::DESCRIPTOR_BUFFER_READ_EXT;
         }
         let b = vk::MemoryBarrier2::default()
             .src_stage_mask(if src.is_empty() { vk::PipelineStageFlags2::TOP_OF_PIPE } else { src })
             .src_access_mask(acc)
-            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .dst_stage_mask(dst_stage)
             .dst_access_mask(dst_acc);
         (b, is_narrow)
+    }
+
+    #[inline]
+    pub fn step_all(&mut self, since: &mut StageScope, narrow: bool) -> (vk::MemoryBarrier2<'static>, bool) {
+        self.step_for(since, narrow, vk::PipelineStageFlags2::ALL_COMMANDS)
     }
 }
 
@@ -608,5 +626,23 @@ mod tests {
 
         // Second compute dispatch with no writes since and empty `to_cs` emits no redundant barrier.
         assert!(pending.step_to_cs(&mut since).is_none());
+    }
+
+    #[test]
+    fn step_for_narrows_destination_stage_and_access_masks() {
+        let mut since = VulkanBackend::class_scope("op: dispatch");
+        let mut pending = SyncScopes::default();
+        let (b_cs, is_narrow) = pending.step_for(&mut since, true, vk::PipelineStageFlags2::COMPUTE_SHADER);
+        assert!(is_narrow);
+        assert_eq!(b_cs.dst_stage_mask, vk::PipelineStageFlags2::COMPUTE_SHADER);
+        assert_eq!(
+            b_cs.dst_access_mask,
+            vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE | vk::AccessFlags2::UNIFORM_READ
+        );
+
+        let mut since_tr = VulkanBackend::class_scope("op: copy");
+        let (b_tr, _) = pending.step_for(&mut since_tr, true, vk::PipelineStageFlags2::ALL_TRANSFER);
+        assert_eq!(b_tr.dst_stage_mask, vk::PipelineStageFlags2::ALL_TRANSFER);
+        assert!(b_tr.dst_access_mask.contains(vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE));
     }
 }
