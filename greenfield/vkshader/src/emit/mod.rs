@@ -80,6 +80,7 @@
 //!   shaders and draws triangle lists with the title's own vertex counts.
 //!   It binds nothing.
 
+mod alike;
 mod bitcode;
 mod container;
 mod counted;
@@ -103,6 +104,7 @@ mod memflat_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
 mod lower;
+mod made;
 mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
@@ -130,6 +132,7 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
+pub use bitcode::pairs::with_wave_pairs;
 pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_rdna, set_vkback_host, VKBACK_RAW_VIEWS};
 pub use rect::rect_list_gs;

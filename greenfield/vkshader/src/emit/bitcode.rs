@@ -10,6 +10,7 @@ use std::collections::HashMap;
 pub mod census;
 mod guarded_facts;
 pub mod opt;
+pub mod pairs;
 mod reuse;
 mod uniformity;
 

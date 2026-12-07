@@ -411,9 +411,12 @@ struct Lower<'a> {
     /// With `local`: every mask read and lane read is taken per host wave
     /// ([`with_local_waves_any`]).
     local_any: bool,
-    /// With `exchange`: VGPR values every lane holds alike ([`lane_uniform`]); a first-lane
+    /// With `exchange`: VGPR values every lane holds alike ([`super::alike`]); a first-lane
     /// read of one needs nothing from the other host wave.
     uniform: HashSet<Value>,
+    /// With `exchange`: VGPR and mask values purely derived from wave-uniform scalars and
+    /// constants ([`super::made`]), avoiding cross-half barriers when read via `v_readfirstlane`.
+    made: super::made::Made,
     /// With `exchange`: the wave ORs that only steer a loop over each lane's own bits, which
     /// a host wave takes over its own lanes wherever they stand ([`super::own_bits`]).
     own_bits: super::own_bits::OwnBits,
@@ -440,8 +443,9 @@ struct Lower<'a> {
     balloting: HashSet<Value>,
     /// Block writing each value.
     def_block: HashMap<Value, usize>,
-    /// IR block being lowered.
+    /// IR block being lowered, and active instruction's IR guard.
     cur_ir: usize,
+    cur_ir_guard: Option<crate::structure::Bool>,
     /// Whole-wave sections by block and start index.
     sections: HashMap<usize, HashMap<usize, super::wave::Section>>,
     /// Values written in a section that code outside it reads.
@@ -893,81 +897,7 @@ fn need(block: usize) {
     });
 }
 
-/// VGPR values that are the same in every lane holding them (`all` is [`all_lane_blocks`]):
-/// written by an instruction every arriving lane runs (no guard), lane by lane, from scalars,
-/// constants and such values; or loaded from an address made of them. The compiler keeps
-/// wave-uniform data in VGPRs and fetches it with `v_readfirstlane`.
-/// shortcut: a value joined by a phi counts only where every predecessor is a block all lanes
-/// run (no lane branch can have split the arriving lanes); loop-carried values never do.
-fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSet<Value> {
-    let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
-    let mut same: HashSet<Value> = HashSet::new();
-    for b in crate::ir::reverse_postorder(&p.blocks) {
-        let block = &p.blocks[b];
-        let whole = block.preds.iter().all(|&q| all.get(q).copied().unwrap_or(false));
-        for phi in &block.phis {
-            if matches!(phi.reg, Reg::V(_)) && whole && phi.args.iter().all(|a| same.contains(a)) {
-                same.insert(phi.value);
-            }
-        }
-        for (i, inst) in block.insts.iter().enumerate() {
-            let name = inst.name();
-            if st.guards[b][i].is_some() {
-                continue; // lanes outside EXEC keep another value
-            }
-            let alike = match &inst.fields {
-                Fields::Valu(v)
-                    if v.dpp.is_none()
-                        && v.sdwa.is_none()
-                        && !name.starts_with("v_mbcnt")
-                        && !name.starts_with("v_cmpx")
-                        && !name.contains("lane") =>
-                {
-                    v.src.iter().all(|op| match *op {
-                        Operand::Vector { reg, dwords } => {
-                            // every dword of the operand the instruction reads (not the old value
-                            // of a higher-numbered destination register that IR keeps for guards).
-                            // A relative move reads the register `M0` past this one, and a
-                            // swap or a relative store keeps or moves old values: for those
-                            // every register read from this one on counts.
-                            let whole = name.starts_with("v_movrel") || name.starts_with("v_swap");
-                            let end = reg.saturating_add(dwords);
-                            let read: Vec<Value> = inst
-                                .reads
-                                .iter()
-                                .filter(|r| matches!(r.0, Reg::V(x) if x >= reg && (whole || x < end)))
-                                .map(|r| r.1)
-                                .collect();
-                            !read.is_empty() && read.iter().all(|x| same.contains(x))
-                        }
-                        // a scalar is one value; a lane mask is not, unless a compare of such values made it
-                        Operand::Scalar { code, dwords } if code != NULL => {
-                            (code..code.saturating_add(dwords)).all(|c| {
-                                inst.read(Reg::S(c)).is_none_or(|x| !is_mask(x) || same.contains(&x))
-                            })
-                        }
-                        _ => true,
-                    })
-                }
-                Fields::Ds {
-                    addr: Some(Operand::Vector { reg, .. }),
-                    gds: false,
-                    ..
-                } if name.starts_with("ds_read") && !name.contains("_d16") => {
-                    // An unguarded LDS read from a wave-uniform address gives the same value
-                    // in every arriving lane. `_d16` forms preserve the other half of the
-                    // destination register and are left out.
-                    inst.read(Reg::V(*reg)).is_some_and(|x| same.contains(&x))
-                }
-                _ => false,
-            };
-            if alike {
-                same.extend(inst.writes.iter().filter(|w| w.0 != Reg::Scc).map(|w| w.1));
-            }
-        }
-    }
-    same
-}
+// `lane_uniform` was superseded by `super::made` and `super::alike`.
 
 /// What a register value holds, for [`wave_local`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2082,6 +2012,14 @@ impl<'a> Lower<'a> {
             });
             !has_loops && x.st.exits.iter().all(|e| matches!(e, LaneExit::Jump(_) | LaneExit::End))
         };
+        let made = match &exchange {
+            Some((_, false, _)) if !LOCAL_WAVES.get() => super::made::find(p, x.st),
+            _ => Default::default(),
+        };
+        let uniform = match &exchange {
+            Some((_, false, all)) if !LOCAL_WAVES.get() => super::alike::find(p, x.st, all, &made),
+            _ => HashSet::new(),
+        };
         Lower {
             s,
             x,
@@ -2160,10 +2098,8 @@ impl<'a> Lower<'a> {
             local: exchange.is_some() && LOCAL_WAVES.get(),
             local_ok: false,
             local_any: LOCAL_ANY.get(),
-            uniform: match &exchange {
-                Some((_, false, all)) if !LOCAL_WAVES.get() => lane_uniform(p, x.st, all),
-                _ => HashSet::new(),
-            },
+            uniform,
+            made,
             own_bits: match &exchange {
                 Some((_, false, _)) if !LOCAL_WAVES.get() && own_bits_on() => {
                     super::own_bits::find(p, x.st, crate::env_var_os("BOXON_WAVE_WHY").is_some())
@@ -2204,6 +2140,7 @@ impl<'a> Lower<'a> {
                 })
                 .collect(),
             cur_ir: 0,
+            cur_ir_guard: None,
             sections: HashMap::new(),
             section_out: HashSet::new(),
             code_table: None,
@@ -8674,6 +8611,7 @@ impl<'a> Lower<'a> {
     }
 
     fn valu(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
+        self.cur_ir_guard = self.x.st.guards[b][i];
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
@@ -9815,9 +9753,12 @@ impl<'a> Lower<'a> {
                 // two host waves that exchange: the console's first lane may be in the other
                 // one, unless every lane holds the same value
                 let alike = match v.src.first() {
-                    Some(&Operand::Vector { reg, .. }) => {
-                        inst.read(Reg::V(reg)).is_some_and(|x| self.uniform.contains(&x))
-                    }
+                    Some(&Operand::Vector { reg, .. }) => inst.read(Reg::V(reg)).is_some_and(|x| {
+                        self.uniform.contains(&x)
+                            || self
+                                .made
+                                .is_scalar_derived(x, self.cur_ir, self.cur_ir_guard)
+                    }),
                     _ => true,
                 };
                 let halves = self.exchange.as_ref().is_some_and(|e| !e.1) && !self.local;
