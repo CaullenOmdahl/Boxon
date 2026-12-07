@@ -396,15 +396,6 @@ impl Aside {
     }
 
     #[inline(always)]
-    pub(crate) fn push_buf_sharded(&mut self, b: BufJob) {
-        if self.sharding {
-            self.sharded[(b.index as usize) & (DESC_SHARDS - 1)].push(Job::Buf(b));
-        } else {
-            self.jobs.push(Job::Buf(b));
-        }
-    }
-
-    #[inline(always)]
     pub(crate) fn push_null_sharded(&mut self, index: u32, zero_stride: bool) {
         let j = Job::Null { index, zero_stride };
         if self.sharding {
@@ -414,13 +405,24 @@ impl Aside {
         }
     }
 
+    /// Appends pre-sharded jobs produced by parallel slot preparation workers in bulk.
     #[inline]
-    pub(crate) fn reserve_sharded(&mut self, per_shard: usize) {
-        if per_shard == 0 || !self.sharding {
-            return;
-        }
-        for v in &mut self.sharded {
-            v.reserve(per_shard);
+    pub(crate) fn extend_sharded(&mut self, mut src: [Vec<Job>; DESC_SHARDS]) {
+        if self.sharding {
+            for (dst, s) in self.sharded.iter_mut().zip(src.iter_mut()) {
+                if s.is_empty() {
+                    continue;
+                }
+                if dst.is_empty() {
+                    std::mem::swap(dst, s);
+                } else {
+                    dst.append(s);
+                }
+            }
+        } else {
+            for s in &mut src {
+                self.jobs.append(s);
+            }
         }
     }
 
@@ -497,7 +499,7 @@ fn lock(h: &Helper) -> std::sync::MutexGuard<'_, Shared> {
     umem::lockwait::lock(&h.0).unwrap_or_else(|e| e.into_inner())
 }
 
-const DESC_SHARDS: usize = 4;
+pub(crate) const DESC_SHARDS: usize = 4;
 const PARALLEL_MIN: usize = 256;
 
 /// Maps any descriptor job to the logical resource slot index it affects so jobs targeting the
@@ -1088,8 +1090,8 @@ mod tests {
         a.enable_sharding(&boff, &dsz);
         assert!(a.jobs.is_empty());
         // Batched sharded pushes land behind earlier flat writes for the same slot.
-        a.push_buf_sharded(BufJob { index: 5, kind: 0, cbv: true, twin: false, addr: 0x1000, len: 64, texel: None, entry: None });
-        a.push_buf_sharded(BufJob { index: 7, kind: 0, cbv: false, twin: true, addr: 0x2000, len: 128, texel: None, entry: Some(1) });
+        a.push_buf(BufJob { index: 5, kind: 0, cbv: true, twin: false, addr: 0x1000, len: 64, texel: None, entry: None });
+        a.push_buf(BufJob { index: 7, kind: 0, cbv: false, twin: true, addr: 0x2000, len: 128, texel: None, entry: Some(1) });
         assert!(a.has_pending());
         let batch = a.take_batch_jobs(Vec::new, Default::default).expect("sharded batch");
         assert!(a.sent);
