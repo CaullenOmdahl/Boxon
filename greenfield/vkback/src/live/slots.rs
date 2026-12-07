@@ -261,6 +261,7 @@ impl Live {
         let mut batched_nav = 0u64;
         let mut batched_az = 0u64;
         let mut fb_dur = std::time::Duration::ZERO;
+        let mut tex_dur = std::time::Duration::ZERO;
         let mut aside_dur = std::time::Duration::ZERO;
         let mut bailed_at: Option<usize> = None;
         {
@@ -325,6 +326,7 @@ impl Live {
                         self.slot_cache.insert_at(addr, cache_idx, words);
                     }
                     ChunkItem::Tex { addr, fidx, cache_fast, words, resource, image, view, srv, known_placed, clamped } => {
+                        let tt = crate::tick::Tick::now();
                         if !known_placed && resource != 0 {
                             self.obj(resource, seq);
                         }
@@ -353,6 +355,7 @@ impl Live {
                             }
                         }
                         retry_empty = self.be.slot_retry.is_empty();
+                        tex_dur += tt.elapsed();
                     }
                     ChunkItem::NullPresharded { addr, fidx, cache_fast, words, kind } => {
                         job_counts[(fidx as usize) & (crate::descjob::DESC_SHARDS - 1)] += 1;
@@ -543,6 +546,9 @@ impl Live {
         if !fb_dur.is_zero() {
             self.be.pf_add("slots:  commit: fallback (slot_read_one)", fb_dur);
         }
+        if !tex_dur.is_zero() {
+            self.be.pf_add("slots:  commit: tex (commit_resolved)", tex_dur);
+        }
         if !aside_dur.is_zero() {
             self.be.pf_add("slots:  commit: aside extend+flush", aside_dur);
         }
@@ -693,7 +699,32 @@ impl Live {
                                     }
                                 }
                                 MissAct::ResBuf(srv, resource, desc) => {
-                                    if fast_aside && resource != 0 {
+                                    if resource == 0 || self.be.gone_ids.contains(&resource) {
+                                        if fast_aside
+                                            && let Some(idx) = fidx
+                                            && idx < self.be.cfg.heap_slots
+                                            && u64::from(idx) < crate::SLOT_STRIDES_COUNT
+                                            && !self.be.image_slots.contains(idx)
+                                            && !self.be.read_hooks.contains(idx)
+                                            && self.be.stride_owed.is_none()
+                                        {
+                                            if !self.be.slot_retry.is_empty() {
+                                                let _ = self.be.slot_retry.done(r.addr);
+                                            }
+                                            let had_buf = self.be.buffer_slots.remove(idx);
+                                            if self.be.non_null_slots.remove(idx) {
+                                                self.be.aside.get_mut().push_null_sharded(idx, had_buf && self.be.strides.is_some());
+                                            } else if had_buf {
+                                                if let Some(st) = self.be.strides.as_ref().map(|b| b.buf) {
+                                                    self.be.queue_write(st, u64::from(idx) * 4, &0u32.to_le_bytes());
+                                                    self.be.queue_write(st, crate::VIEW_ADDRESSES + u64::from(idx) * 8, &0u64.to_le_bytes());
+                                                }
+                                            }
+                                            self.be.hot_counts.add_write_view(1);
+                                            self.slot_cache.insert_at(r.addr, fidx, r.words);
+                                            continue;
+                                        }
+                                    } else if fast_aside {
                                         if let Some(idx) = fidx {
                                             if let Some(&(base, rsize)) = self.be.buffers.get(&resource) {
                                                 if let Some((at, len, entry, None, false)) = slotprep::decode_buf_view(srv, &desc, base, rsize, view_align, texel_align) {
@@ -711,6 +742,22 @@ impl Live {
                                     }
                                 }
                                 MissAct::ResTex(srv, resource, desc) => {
+                                    if (resource == 0 || self.be.gone_ids.contains(&resource))
+                                        && let Some(idx) = fidx
+                                        && idx < self.be.cfg.heap_slots
+                                        && !self.be.read_hooks.contains(idx)
+                                        && let Some(&(null_img, null_view)) = self.be.nulls.get(&(desc[1], !srv))
+                                    {
+                                        if let Some(cache) = self.be.commit_resolved_texture_slot(r.addr, idx, srv, 0, null_img.image, null_view, false, false) {
+                                            if cache {
+                                                self.slot_cache.insert_at(r.addr, fidx, r.words);
+                                            } else {
+                                                self.forget_slots();
+                                                stale_empty = self.stale_words.is_empty();
+                                            }
+                                            continue;
+                                        }
+                                    }
                                     if let Some(cache) = self.be.write_existing_texture_slot(r.addr, fidx, srv, resource, &desc, false) {
                                         if cache {
                                             self.slot_cache.insert_at(r.addr, fidx, r.words);
