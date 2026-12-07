@@ -489,6 +489,11 @@ impl TexWatch {
         self.pending_img_clears.push((image, range, is_depth));
     }
 
+    /// Returns true if any setup image layout transitions or clears are queued.
+    pub fn has_pending_img_setup(&self) -> bool {
+        !self.pending_img_barriers.is_empty() || !self.pending_img_clears.is_empty()
+    }
+
     /// Takes all queued setup image layout transitions and clears.
     pub fn take_pending_img_setup(&mut self) -> (Vec<(vk::Image, vk::ImageSubresourceRange)>, Vec<(vk::Image, vk::ImageSubresourceRange, bool)>) {
         (std::mem::take(&mut self.pending_img_barriers), std::mem::take(&mut self.pending_img_clears))

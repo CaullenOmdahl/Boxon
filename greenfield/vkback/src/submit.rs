@@ -11,7 +11,8 @@ pub(crate) enum Job {
     /// Command buffers, signalling the timeline at the serial (merged with the batches next to them).
     /// The ticket, when present, is the descriptor helper round these lists read (`descjob`).
     /// Taped command buffers come with the batches that record them (`tape::resolve`).
-    Batch(Vec<vk::CommandBuffer>, u64, Option<crate::descjob::Ticket>, Vec<std::sync::Arc<crate::tape::Batch>>),
+    /// `async_wait`: non-zero timeline value on `Dev::async_timeline` to wait for before submitting.
+    Batch(Vec<vk::CommandBuffer>, u64, Option<crate::descjob::Ticket>, Vec<std::sync::Arc<crate::tape::Batch>>, u64),
     /// Queue work of its own, run in order with the batches: the present's blit and
     /// vkQueuePresent (vkd3d-proton's `VKD3D_SUBMISSION_QUEUE_USING_CALLBACK`, `queue_call`).
     Call(Box<dyn FnOnce() + Send>),
@@ -206,17 +207,19 @@ impl VulkanBackend {
                 self.lat_pending.borrow_mut().push((serial, q, [two[0], two[1]]));
             }
         }
+        let async_wait = self.async_wait_pending.replace(0);
         if let Some(sub) = &self.submitter {
             // The submission thread takes it (merging what queues up meanwhile).
             umem::lockwait::lock(&sub.state.0).unwrap_or_else(|p| p.into_inner()).pending += 1;
-            if sub.tx.send(Job::Batch(cbs, serial, ticket, tapes)).is_err() {
+            if sub.tx.send(Job::Batch(cbs, serial, ticket, tapes, async_wait)).is_err() {
                 self.held_failed.set(true);
             }
             return;
         }
         let t0 = crate::tick::Tick::now();
         crate::tape::resolve(&mut cbs, &tapes);
-        let r = self.d.submit(&cbs, Some((self.timeline, serial)), vk::Fence::null());
+        let wait = (async_wait > 0).then_some((self.d.async_timeline, async_wait, vk::PipelineStageFlags::ALL_COMMANDS));
+        let r = dev::submit_on_wait(&self.d.dev, self.d.queue, self.d.keep.as_deref(), &cbs, wait, Some((self.timeline, serial)), vk::Fence::null());
         self.pf("rec: vkQueueSubmit", t0);
         lat::ev("submit", serial, n);
         umem::bindlog_line(format_args!("submitted {serial}"));
@@ -237,7 +240,7 @@ impl VulkanBackend {
         }
         let (tx, rx) = std::sync::mpsc::channel::<Job>();
         let state: std::sync::Arc<(std::sync::Mutex<SubState>, std::sync::Condvar)> = Default::default();
-        let (dev, queue, timeline, st, mem) = (self.d.dev.clone(), self.d.queue, self.timeline, state.clone(), self.d.keep.clone());
+        let (dev, queue, timeline, async_timeline, st, mem) = (self.d.dev.clone(), self.d.queue, self.timeline, self.d.async_timeline, state.clone(), self.d.keep.clone());
         let spawned = std::thread::Builder::new().name("vkback-submit".into()).spawn(move || {
             boost_thread_priority();
             while let Ok(first) = rx.recv() {
@@ -246,7 +249,7 @@ impl VulkanBackend {
                     jobs.push(j);
                 }
                 let n = jobs.len();
-                let (mut cbs, mut serial, mut failed, mut submits) = (Vec::<vk::CommandBuffer>::new(), 0u64, false, 0u64);
+                let (mut cbs, mut serial, mut failed, mut submits, mut async_wait) = (Vec::<vk::CommandBuffer>::new(), 0u64, false, 0u64, 0u64);
                 let (mut calls, mut call_time) = (0u64, std::time::Duration::ZERO);
                 let own = std::cell::Cell::new([(0u64, std::time::Duration::ZERO); 2]);
                 let add = |i: usize, t0: std::time::Instant| {
@@ -258,7 +261,7 @@ impl VulkanBackend {
                 let mut ticket: Option<crate::descjob::Ticket> = None;
                 type PendingBatch = (Vec<vk::CommandBuffer>, Vec<std::sync::Arc<crate::tape::Batch>>);
                 let mut pending_batches: Vec<PendingBatch> = Vec::new();
-                let mut submit = |cbs: &mut Vec<vk::CommandBuffer>, pending: &mut Vec<PendingBatch>, serial: u64, ticket: &mut Option<crate::descjob::Ticket>| {
+                let mut submit = |cbs: &mut Vec<vk::CommandBuffer>, pending: &mut Vec<PendingBatch>, serial: u64, async_wait: &mut u64, ticket: &mut Option<crate::descjob::Ticket>| {
                     if pending.is_empty() && cbs.is_empty() {
                         return;
                     }
@@ -278,8 +281,11 @@ impl VulkanBackend {
                     if cbs.is_empty() {
                         return;
                     }
+                    let aw = std::mem::take(async_wait);
+                    let wait = (aw > 0 && async_timeline != vk::Semaphore::null())
+                        .then_some((async_timeline, aw, vk::PipelineStageFlags::ALL_COMMANDS));
                     let t0 = std::time::Instant::now();
-                    let r = dev::submit_on(&dev, queue, mem.as_deref(), cbs, Some((timeline, serial)), vk::Fence::null());
+                    let r = dev::submit_on_wait(&dev, queue, mem.as_deref(), cbs, wait, Some((timeline, serial)), vk::Fence::null());
                     add(0, t0);
                     lat::ev("submit", serial, cbs.len() as u64);
                     umem::bindlog_line(format_args!("submitted {serial}"));
@@ -289,16 +295,17 @@ impl VulkanBackend {
                 };
                 for j in jobs {
                     match j {
-                        Job::Batch(c, s, t, tapes) => {
+                        Job::Batch(c, s, t, tapes, aw) => {
                             pending_batches.push((c, tapes));
                             serial = serial.max(s);
+                            async_wait = async_wait.max(aw);
                             if t.is_some() {
                                 ticket = t;
                             }
                         }
                         // What came before it goes first (one submission), then the call.
                         Job::Call(f) => {
-                            submit(&mut cbs, &mut pending_batches, serial, &mut ticket);
+                            submit(&mut cbs, &mut pending_batches, serial, &mut async_wait, &mut ticket);
                             let t0 = std::time::Instant::now();
                             f();
                             calls += 1;
@@ -306,7 +313,7 @@ impl VulkanBackend {
                         }
                     }
                 }
-                submit(&mut cbs, &mut pending_batches, serial, &mut ticket);
+                submit(&mut cbs, &mut pending_batches, serial, &mut async_wait, &mut ticket);
                 let mut g = umem::lockwait::lock(&st.0).unwrap_or_else(|p| p.into_inner());
                 g.pending -= n;
                 g.submits += submits;

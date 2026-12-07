@@ -664,7 +664,7 @@ impl VulkanBackend {
             self.byte_run_fills.0 += 1;
             self.byte_run_fills.1 += byte_copies.len() as u64;
         }
-        rec.push(FillWork { dispatches, byte_copies, lin: lin_buf, image: img.image, regions, pieces, lin_off, bytes: lin_len, partial });
+        rec.push(FillWork { dispatches, byte_copies, lin: lin_buf, image: img.image, regions, pieces, lin_off, bytes: lin_len, partial, sampled: img.desc.flags & 7 == 0 });
         self.gpu_filled += 1;
         Prepared::Yes
     }
@@ -719,6 +719,9 @@ impl VulkanBackend {
             return Ok(());
         }
         if self.live {
+            if self.submit_async_fills(&work)? {
+                return Ok(());
+            }
             // Into the setup job, recorded with its other fills at the end (`take_setup`); the job
             // is sent once it holds `VKB_SETUP_MB` (64) of fills or 256 of them, so no GPU job
             // runs for seconds (the ring timeouts of live4 w4/w5 followed 256 MB setup jobs).
@@ -734,6 +737,70 @@ impl VulkanBackend {
             return Ok(());
         }
         self.record_fill_phases_now(&work)
+    }
+
+    /// Offloads sampled-texture fills onto the dedicated async compute queue when no pending
+    /// graphics setup barriers/clears remain for the batch, chaining via timeline semaphores.
+    pub(crate) fn submit_async_fills(&mut self, work: &[FillWork]) -> Result<bool, String> {
+        let Some((apool, _, _)) = self.d.async_pool else {
+            return Ok(false);
+        };
+        if work.is_empty()
+            || !self.live
+            || self.submitter.is_none()
+            || !self.batch
+            || self.setup.is_some()
+            || !self.setup_temps.is_empty()
+            || self.texw.has_pending_img_setup()
+            || !work.iter().all(|w| w.sampled)
+        {
+            return Ok(false);
+        }
+        let cb = unsafe {
+            self.d
+                .dev
+                .allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(apool).command_buffer_count(1))
+                .map_err(|e| e.to_string())?[0]
+        };
+        unsafe {
+            self.d
+                .dev
+                .begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
+                .map_err(|e| e.to_string())?;
+            record_detile(&self.d, self.detile.1, cb, work);
+            for w in work {
+                self.d.dev.cmd_copy_buffer_to_image(cb, w.lin, w.image, vk::ImageLayout::GENERAL, &w.regions);
+            }
+            let b = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ)];
+            self.d.dev.cmd_pipeline_barrier(
+                cb,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &b,
+                &[],
+                &[],
+            );
+            self.d.dev.end_command_buffer(cb).map_err(|e| e.to_string())?;
+        }
+        self.async_serial += 1;
+        let next = self.async_serial;
+        let wait = (self.serial > 0).then_some((
+            self.timeline,
+            self.serial,
+            vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+        ));
+        if let Err(e) = self.d.submit_async_timeline(&[cb], wait, next) {
+            unsafe { self.d.dev.free_command_buffers(apool, &[cb]) };
+            self.async_serial -= 1;
+            return Err(e.to_string());
+        }
+        self.async_wait_pending.set(next);
+        self.async_inflight.push((next, cb));
+        self.pf_count("rec:  setup flush: async queue fills");
+        Ok(true)
     }
 
     /// The fills' two phases into `cb`: the detile into each fill's linear bytes ([`record_detile`]),
@@ -1079,6 +1146,7 @@ mod tests {
                 lin_off: 0,
                 bytes: want.len() as u64,
                 partial: false,
+                sampled: false,
             }];
             d.one_shot(|cb| unsafe {
                 record_detile(&d, detile.1, cb, &work);
@@ -1101,7 +1169,7 @@ mod tests {
                 }
                 pc[16..24].copy_from_slice(&tb.addr.to_le_bytes());
                 pc[24..28].copy_from_slice(&count.to_le_bytes());
-                let work = [FillWork { dispatches: vec![(detile.2, pc, count)], byte_copies: vec![], lin: lin.buf, image: vk::Image::null(), regions: vec![], pieces: vec![], lin_off: 0, bytes: want.len() as u64, partial: false }];
+                let work = [FillWork { dispatches: vec![(detile.2, pc, count)], byte_copies: vec![], lin: lin.buf, image: vk::Image::null(), regions: vec![], pieces: vec![], lin_off: 0, bytes: want.len() as u64, partial: false, sampled: false }];
                 d.one_shot(|cb| unsafe {
                     record_detile(&d, detile.1, cb, &work);
                     let b = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);

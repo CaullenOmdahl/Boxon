@@ -137,6 +137,8 @@ struct FillWork {
     bytes: u64,
     /// Read from the mapped part of the texture's memory, zeros for the rest (`fill::partial_fill_on`).
     partial: bool,
+    /// True for sampled textures (`desc.flags & 7 == 0`) created with async queue sharing.
+    sampled: bool,
 }
 
 /// `tex_keys` hash of a texture the GPU fills from title memory (refreshed without a CPU read).
@@ -302,6 +304,9 @@ pub struct VulkanBackend {
     pub(crate) last_draw_serial: u64,
     /// Highest observed completed value of `timeline` (`refresh_done_serial`).
     pub(crate) done_serial: u64,
+    pub(crate) async_serial: u64,
+    pub(crate) async_wait_pending: std::cell::Cell<u64>,
+    pub(crate) async_inflight: Vec<(u64, vk::CommandBuffer)>,
     inflight: Vec<(u64, Vec<vk::CommandBuffer>)>,
     samplers: Vec<vk::Sampler>,
     // objects
@@ -772,6 +777,9 @@ impl VulkanBackend {
                 serial: 0,
                 last_draw_serial: 0,
                 done_serial: 0,
+                async_serial: 0,
+                async_wait_pending: std::cell::Cell::new(0),
+                async_inflight: vec![],
                 inflight: vec![],
                 samplers,
                 images: HashMap::new(),
@@ -1328,6 +1336,24 @@ impl VulkanBackend {
     /// Frees command buffers of finished batches.
     fn retire(&mut self) {
         let done = unsafe { self.d.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
+        if let Some((apool, _, _)) = self.d.async_pool
+            && !self.async_inflight.is_empty()
+        {
+            let async_done = unsafe { self.d.dev.get_semaphore_counter_value(self.d.async_timeline) }.unwrap_or(0);
+            let mut freed = Vec::new();
+            let mut keep = Vec::with_capacity(self.async_inflight.len());
+            for (s, cb) in std::mem::take(&mut self.async_inflight) {
+                if s <= async_done {
+                    freed.push(cb);
+                } else {
+                    keep.push((s, cb));
+                }
+            }
+            self.async_inflight = keep;
+            if !freed.is_empty() {
+                unsafe { self.d.dev.free_command_buffers(apool, &freed) };
+            }
+        }
         self.lat_collect(done);
         self.fill_clock_collect(done);
         let mut keep = vec![];
