@@ -93,6 +93,7 @@ UMEM_STRICT            debug  1 = umem takes no shortcut that hides GPU faults: 
 VKB_FAULT_SITES        debug  time and fault counts of the renderer's reads of its own memory (selfread.rs)
 VKB_CLEAR_CONVERT      ab     0 = clear integer targets with float bits instead of vkd3d per-format values (sentinel A/B)
 VKB_TEXTURE_SWEEP      ab     texture sweep (texture code)
+VKB_TEXCHECK_LIMIT     debug  max textures checked by <VKB_LIVE_SHOT>.texcheck (0/unset = all; texcheck.rs)
 VKB_TEX_LAZY           ab     vk-replay
 VKB_TEX_POLL           ab     texture polling (texture code)
 VKB_TITLE_KIND         ab     title memory kind in the replay (+11% in GTT, one run)

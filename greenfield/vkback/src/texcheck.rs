@@ -24,12 +24,20 @@ impl VulkanBackend {
         // staging buffer of its own (in `temps`, freed per batch).
         let ring = self.fill_ring.take();
         let live = std::mem::replace(&mut self.live, false);
-        let ids: Vec<u64> = self
+        // Cap checked textures so <VKB_LIVE_SHOT>.texcheck completes in ~1s instead of scanning all live textures;
+        // owner: runtime/textures, removal: once texcheck itself is removed.
+        let limit = std::env::var("VKB_TEXCHECK_LIMIT").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+        let mut ids: Vec<u64> = self
             .tex_keys
             .iter()
             .filter(|(id, (_, v))| *v == GPU_FILLED && self.img_slots.get(id).is_some_and(|s| !s.is_empty()) && self.fill_info.contains_key(id))
             .map(|(&id, _)| id)
             .collect();
+        let total_shown = ids.len();
+        if limit > 0 && ids.len() > limit {
+            ids.sort_unstable();
+            ids.truncate(limit);
+        }
         let (mut same, mut differ, mut differ_dirty, mut failed) = (0u64, 0u64, 0u64, 0u64);
         let mut worst: Vec<(f64, u64)> = vec![];
         let mut i = 0;
@@ -132,9 +140,13 @@ impl VulkanBackend {
         }
         self.fill_ring = ring;
         self.live = live;
+        let checked_label = if ids.len() < total_shown {
+            format!("{} of {total_shown}", ids.len())
+        } else {
+            format!("{total_shown}")
+        };
         out.push(format!(
-            "texcheck: {} textures shown and GPU-filled: same {same}, differ {differ} (not dirty) + {differ_dirty} (dirty, refill pending), not checked {failed}",
-            ids.len()
+            "texcheck: {checked_label} textures shown and GPU-filled: same {same}, differ {differ} (not dirty) + {differ_dirty} (dirty, refill pending), not checked {failed}",
         ));
         out
     }

@@ -1,3 +1,9 @@
 [workspace]
 members = ["umem-unix", "umem-pe", "vkback-bridge", "vkback-unix"]
 resolver = "2"
+
+[profile.fast]
+inherits = "release"
+opt-level = 2
+debug = false
+incremental = true
