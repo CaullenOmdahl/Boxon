@@ -176,6 +176,7 @@ pub fn effective_overlay_config(global: &GlobalConfig, eff: &EffectiveConfig) ->
         out.mip_drop = 0;
         out.streaming_budget_mb = 0;
         out.shadow_scale = "native".to_owned();
+        out.rt_enabled = eff.launch_mode.eq_ignore_ascii_case("portwatch_rt_on");
         out.fps_limit = if eff.fps_limit == 0 { 0 } else { 60 };
         if out.mini_hud.trim().is_empty() || out.mini_hud.eq_ignore_ascii_case("off") {
             out.mini_hud = "compact".to_owned();
@@ -436,5 +437,26 @@ mod tests {
         assert!(body.contains("streaming_budget_mb = 1024"));
         assert!(body.contains("shadow_scale = half"));
         assert!(body.contains("rt_enabled = false"));
+    }
+
+    #[test]
+    fn portwatch_effective_overlay_forces_matching_rt_enabled() {
+        let global_on = GlobalConfig {
+            launch_mode: "portwatch_rt_off".to_owned(),
+            rt_enabled: true,
+            ..GlobalConfig::default()
+        };
+        let eff_off = EffectiveConfig::resolve(&global_on, None);
+        let ov_off = effective_overlay_config(&global_on, &eff_off);
+        assert!(!ov_off.rt_enabled);
+
+        let global_off = GlobalConfig {
+            launch_mode: "portwatch_rt_on".to_owned(),
+            rt_enabled: false,
+            ..GlobalConfig::default()
+        };
+        let eff_on = EffectiveConfig::resolve(&global_off, None);
+        let ov_on = effective_overlay_config(&global_off, &eff_on);
+        assert!(ov_on.rt_enabled);
     }
 }

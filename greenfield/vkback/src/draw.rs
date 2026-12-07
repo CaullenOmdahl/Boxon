@@ -455,6 +455,10 @@ impl crate::VulkanBackend {
             self.note("pipeline skipped (skip list)", || format!("{id:#x}"));
             return;
         }
+        if !crate::config_overlay::rt_enabled() && self.builders.contains(&id) {
+            self.note("rt builder dispatch skipped (BOXON_RT=0)", || format!("{id:#x}"));
+            return;
+        }
         if let Err(e) = self.build_pipeline(id) {
             self.fail("compute pipeline unavailable", || e.to_string());
             return;
