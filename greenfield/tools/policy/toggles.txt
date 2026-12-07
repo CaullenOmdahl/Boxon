@@ -68,7 +68,7 @@ VKB_PREAPPLY           debug  vk-replay
 VKB_PRESENT_CALL       ab     present target from Present, not from the barrier hint
 VKB_PRESENT_MODE       option swapchain present mode override (fifo, mailbox, immediate; default prefers immediate/mailbox, fifo uses 3 images for vsync/streaming, present.rs)
 VKB_PRESENT_WAIT       ab     0 = disable VK_KHR_present_id / VK_KHR_present_wait scanout pacing (default on when driver supports both, present.rs)
-VKB_ASYNC_QUEUES       ab     0 = disable dedicated async compute/transfer queue probing/handoff (default on when supported, dev.rs)
+VKB_ASYNC_QUEUES       ab     1 = opt-in dedicated async compute queue fill handoff (off by default pending QFOT + umem bind flush, dev.rs)
 VKB_PROBE              debug  vk-replay
 VKB_PTRACE_ANY         debug  prctl(PR_SET_PTRACER_ANY) for eu-stack
 VKB_REFRESH_MB         tune
