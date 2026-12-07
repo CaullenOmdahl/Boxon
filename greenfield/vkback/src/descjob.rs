@@ -405,7 +405,47 @@ impl Aside {
         }
     }
 
+    /// Reserves capacity in each shard before extending from prepared slot chunks.
+    #[inline]
+    pub(crate) fn reserve_sharded(&mut self, add: &[usize; DESC_SHARDS]) {
+        if self.sharding {
+            for (dst, &n) in self.sharded.iter_mut().zip(add.iter()) {
+                if n > 0 {
+                    dst.reserve(n);
+                }
+            }
+        } else {
+            let n: usize = add.iter().sum();
+            if n > 0 {
+                self.jobs.reserve(n);
+            }
+        }
+    }
+
+    /// Appends pre-sharded jobs produced by parallel slot preparation workers in bulk,
+    /// clearing `src` in place so its chunk buffers keep their allocated capacity across calls.
+    #[inline]
+    pub(crate) fn extend_sharded_reuse(&mut self, src: &mut [Vec<Job>; DESC_SHARDS]) {
+        if self.sharding {
+            for (dst, s) in self.sharded.iter_mut().zip(src.iter_mut()) {
+                if s.is_empty() {
+                    continue;
+                }
+                dst.extend_from_slice(s);
+                s.clear();
+            }
+        } else {
+            for s in src.iter_mut() {
+                if !s.is_empty() {
+                    self.jobs.extend_from_slice(s);
+                    s.clear();
+                }
+            }
+        }
+    }
+
     /// Appends pre-sharded jobs produced by parallel slot preparation workers in bulk.
+    #[allow(dead_code)]
     #[inline]
     pub(crate) fn extend_sharded(&mut self, mut src: [Vec<Job>; DESC_SHARDS]) {
         if self.sharding {

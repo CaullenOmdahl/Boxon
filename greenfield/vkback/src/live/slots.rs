@@ -114,6 +114,9 @@ impl Live {
     }
 
     fn slot_reads_inner(&mut self, slots: &[SlotRead], seq: u64) {
+        thread_local! {
+            static PREP_CHUNKS: std::cell::RefCell<Vec<slotprep::ChunkOut>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
         self.ev_counts[4] += slots.len() as u64;
         if self.trace.is_none() && self.be.direct {
             self.slot_cache.set_fast_ranges(&self.be.view_heaps);
@@ -128,7 +131,7 @@ impl Live {
                 self.be.stride_zeros_owed();
                 let tp = crate::tick::Tick::now();
                 let watch_sh_tex_off = crate::slotwrite::watch_sh_tex_off(self.be.watch.is_some());
-                let mut chunks = {
+                let (mut chunks, n_chunks) = {
                     let snap = SlotPrepSnap {
                         slot_cache: self.slot_cache.snap(),
                         stale_words: &self.stale_words,
@@ -159,12 +162,14 @@ impl Live {
                         min_lod_supported: self.be.d.min_lod,
                         watch_sh_tex_off,
                     };
-                    prepare_slots_parallel(&snap, slots, threads)
+                    let mut chunks = PREP_CHUNKS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+                    let n_chunks = prepare_slots_parallel_into(&snap, slots, threads, &mut chunks);
+                    self.be.pf("slots: parallel prep", tp);
+                    (chunks, n_chunks)
                 };
-                self.be.pf("slots: parallel prep", tp);
-                let mut all_sorted_unique = chunks.iter().all(|c| c.sorted_unique);
+                let mut all_sorted_unique = chunks[..n_chunks].iter().all(|c| c.sorted_unique);
                 if all_sorted_unique {
-                    for w in chunks.windows(2) {
+                    for w in chunks[..n_chunks].windows(2) {
                         if w[0].last_addr >= w[1].first_addr {
                             all_sorted_unique = false;
                             break;
@@ -173,10 +178,22 @@ impl Live {
                 }
                 if all_sorted_unique || !has_duplicates_or_deduped(slots) {
                     let tc = crate::tick::Tick::now();
-                    self.commit_prepared_chunks(slots, &mut chunks, seq);
+                    self.commit_prepared_chunks(slots, &mut chunks[..n_chunks], seq);
                     self.be.pf("slots: parallel commit", tc);
+                    PREP_CHUNKS.with(|c| {
+                        let mut slot = c.borrow_mut();
+                        if chunks.capacity() > slot.capacity() {
+                            *slot = chunks;
+                        }
+                    });
                     return;
                 }
+                PREP_CHUNKS.with(|c| {
+                    let mut slot = c.borrow_mut();
+                    if chunks.capacity() > slot.capacity() {
+                        *slot = chunks;
+                    }
+                });
                 self.be.pf_count("slots: serial (had dups/deduped, count only)");
             }
             let ts = crate::tick::Tick::now();
@@ -246,6 +263,17 @@ impl Live {
         let mut fb_dur = std::time::Duration::ZERO;
         let mut aside_dur = std::time::Duration::ZERO;
         let mut bailed_at: Option<usize> = None;
+        {
+            let ta = crate::tick::Tick::now();
+            let mut total_jobs = [0usize; crate::descjob::DESC_SHARDS];
+            for c in chunks.iter() {
+                for (dst, src) in total_jobs.iter_mut().zip(c.sharded.iter()) {
+                    *dst += src.len();
+                }
+            }
+            self.be.aside.get_mut().reserve_sharded(&total_jobs);
+            aside_dur += ta.elapsed();
+        }
 
         'outer: for chunk in chunks.iter_mut() {
             let mut job_counts = [0usize; crate::descjob::DESC_SHARDS];
@@ -488,7 +516,7 @@ impl Live {
                                 chunk.sharded[s].truncate(*cnt);
                             }
                             let ta = crate::tick::Tick::now();
-                            self.be.aside.get_mut().extend_sharded(std::mem::take(&mut chunk.sharded));
+                            self.be.aside.get_mut().extend_sharded_reuse(&mut chunk.sharded);
                             aside_dur += ta.elapsed();
                             bailed_at = Some(slot_idx as usize + 1);
                             break 'outer;
@@ -497,7 +525,7 @@ impl Live {
                 }
             }
             let ta = crate::tick::Tick::now();
-            self.be.aside.get_mut().extend_sharded(std::mem::take(&mut chunk.sharded));
+            self.be.aside.get_mut().extend_sharded_reuse(&mut chunk.sharded);
             aside_dur += ta.elapsed();
             hits += chunk.hits;
         }
@@ -1838,5 +1866,84 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn parallel_slot_prep_into_reuses_chunk_buffers_without_stale_state() {
+        let mut table = ViewTable::default();
+        let heap_slots = 4096u32;
+        let heap_start = 0x5000_0000u64;
+        let view_heaps = vec![(heap_start, heap_start + u64::from(heap_slots) * 32)];
+        let mut slot_cache = crate::slotcache::SlotCache::default();
+        slot_cache.set_fast_ranges(&view_heaps);
+        let stale_words = HashMap::default();
+        let mut buffers = HashMap::default();
+        buffers.insert(1u64, (0x1000_0000u64, 4096u64));
+        table.entries.push((View::Constant { address: 0x2000_0000, size: 256 }, 1));
+        table.entries.push((View::Constant { address: 0x3000_0000, size: 512 }, 1));
+        let gone_ids = crate::fx::HashSet::default();
+        let placed_ids = HashMap::default();
+        let targets_at = std::collections::BTreeMap::new();
+        let held_from = HashMap::default();
+        let images = HashMap::default();
+        let views = HashMap::default();
+        let nulls = HashMap::default();
+        let partial_min_lod = std::collections::HashMap::new();
+        let read_hooks = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let image_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let non_null_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let buffer_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let snap = SlotPrepSnap {
+            slot_cache: slot_cache.snap(),
+            stale_words: &stale_words,
+            table: &table,
+            view_heaps: &view_heaps,
+            buffers: &buffers,
+            gone_ids: &gone_ids,
+            placed_ids: &placed_ids,
+            targets_at: &targets_at,
+            held_from: &held_from,
+            images: &images,
+            views: &views,
+            nulls: &nulls,
+            partial_min_lod: &partial_min_lod,
+            read_hooks: &read_hooks,
+            image_slots: &image_slots,
+            non_null_slots: &non_null_slots,
+            buffer_slots: &buffer_slots,
+            instance: None,
+            phys: ash::vk::PhysicalDevice::null(),
+            heap_slots,
+            strides_cap: u64::from(heap_slots),
+            view_align: 4,
+            texel_align: 4,
+            fast_aside: true,
+            has_strides: false,
+            index_slots: true,
+            min_lod_supported: false,
+            watch_sh_tex_off: true,
+        };
+        let mut reads1 = Vec::with_capacity(1024);
+        for i in 0..1024u32 {
+            reads1.push(SlotRead { addr: heap_start + u64::from(i) * 32, words: [VIEW_TAG, 0, 1] });
+        }
+        let mut chunks = Vec::new();
+        let n1 = prepare_slots_parallel_into(&snap, &reads1, 4, &mut chunks);
+        assert_eq!(n1, 4);
+        let cap0 = chunks[0].items.capacity();
+        let cap_ptr = chunks[0].items.as_ptr();
+
+        // Second call with smaller count and a different view index must reset counters cleanly and keep allocation.
+        let mut reads2 = Vec::with_capacity(600);
+        for i in 0..600u32 {
+            reads2.push(SlotRead { addr: heap_start + u64::from(i + 1500) * 32, words: [VIEW_TAG, 1, 1] });
+        }
+        let n2 = prepare_slots_parallel_into(&snap, &reads2, 4, &mut chunks);
+        assert_eq!(n2, 3);
+        assert_eq!(chunks[0].items.as_ptr(), cap_ptr);
+        assert_eq!(chunks[0].items.capacity(), cap0);
+        let total_bufs: usize = chunks[..n2].iter().map(|c| c.buf_count).sum();
+        assert_eq!(total_bufs, 600);
+        assert!(chunks[0].items.iter().all(|it| matches!(it, ChunkItem::Buf { buf_addr: 0x3000_0000, .. })));
     }
 }
