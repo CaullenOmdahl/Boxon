@@ -185,6 +185,20 @@ pub struct StructureViewBinding {
     pub tlas_device_address: u64,
 }
 
+/// Live telemetry collected from intercepted `XboxBvhBuilder.dll` calls (`bvh_hook`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RtasHookTelemetry {
+    pub tlas_builds: u64,
+    pub blas_builds: u64,
+    pub blas_rehydrates: u64,
+    pub copies: u64,
+    pub total_instances: u64,
+    pub total_geoms: u64,
+    pub total_tris: u64,
+    pub seen_tlas_vas: Vec<u64>,
+    pub seen_vf_if: Vec<(u32, u32)>,
+}
+
 /// Host pool managing immutable BLAS sharing, guest structure-view tracking, and timeline-deferred cleanup.
 #[derive(Debug, Default)]
 pub struct RtasPool {
@@ -196,6 +210,7 @@ pub struct RtasPool {
     retired: Vec<(u64, vk::AccelerationStructureKHR, vk::Buffer, vk::DeviceMemory)>,
     pub scratch_min_alignment: u64,
     pub stats: RtasStats,
+    pub hook: RtasHookTelemetry,
 }
 
 impl RtasPool {
@@ -291,6 +306,58 @@ impl RtasPool {
 
     pub(crate) fn tlas_address_for(&self, guest_va: u64) -> Option<u64> {
         self.guest_tlas.get(&guest_va).copied()
+    }
+
+    pub fn note_build(&mut self, kind: u8, dst_va: u64, as_type: u32, num_descs: u32, _instances_va: u64, geoms: &[u8]) {
+        for chunk in geoms.chunks_exact(56) {
+            let index_fmt = u32::from_le_bytes(chunk[8..12].try_into().unwrap());
+            let vertex_fmt = u32::from_le_bytes(chunk[12..16].try_into().unwrap());
+            let index_count = u32::from_le_bytes(chunk[16..20].try_into().unwrap());
+            let vertex_count = u32::from_le_bytes(chunk[20..24].try_into().unwrap());
+            let tris = if index_count > 0 { index_count / 3 } else { vertex_count / 3 };
+            self.hook.total_tris += u64::from(tris);
+            let pair = (vertex_fmt, index_fmt);
+            if self.hook.seen_vf_if.len() < 16 && !self.hook.seen_vf_if.contains(&pair) {
+                self.hook.seen_vf_if.push(pair);
+            }
+        }
+        if as_type == 0 {
+            self.hook.tlas_builds += 1;
+            self.hook.total_instances += u64::from(num_descs);
+            if dst_va != 0 && self.hook.seen_tlas_vas.len() < 16 && !self.hook.seen_tlas_vas.contains(&dst_va) {
+                self.hook.seen_tlas_vas.push(dst_va);
+            }
+        } else if as_type == 1 {
+            if kind == 1 {
+                self.hook.blas_rehydrates += 1;
+            } else {
+                self.hook.blas_builds += 1;
+            }
+            self.hook.total_geoms += u64::from(num_descs);
+        }
+    }
+
+    pub fn note_copy(&mut self, _dst_va: u64, _src_va: u64, _mode: u32) {
+        self.hook.copies += 1;
+    }
+
+    pub fn telemetry_summary(&self) -> Option<String> {
+        let h = &self.hook;
+        if h.tlas_builds == 0 && h.blas_builds == 0 && h.blas_rehydrates == 0 && h.copies == 0 {
+            return None;
+        }
+        Some(format!(
+            "rtas hook: tlas={} (insts={}, vas={:x?}), blas={} (geoms={}, tris={}), rehydrate={}, copies={}, fmts(vf,if)={:?}",
+            h.tlas_builds,
+            h.total_instances,
+            h.seen_tlas_vas,
+            h.blas_builds,
+            h.total_geoms,
+            h.total_tris,
+            h.blas_rehydrates,
+            h.copies,
+            h.seen_vf_if,
+        ))
     }
 
     /// Number of currently tracked non-null guest structure SRV slots.
@@ -587,5 +654,34 @@ mod tests {
         assert_eq!(pool.tlas_address_for(0xdead_beef), Some(0x1_0000_0000));
         pool.register_guest_tlas(0xdead_beef, 0);
         assert_eq!(pool.tlas_address_for(0xdead_beef), None);
+    }
+
+    #[test]
+    fn hook_telemetry_tracks_tlas_blas_rehydrate_and_copy() {
+        let mut pool = RtasPool::new(256);
+        assert!(pool.telemetry_summary().is_none());
+
+        pool.note_build(0, 0xda1f_a9a00, 0, 128, 0xdead_0000, &[]);
+        let mut geom = [0u8; 56];
+        geom[8..12].copy_from_slice(&57u32.to_le_bytes());
+        geom[12..16].copy_from_slice(&6u32.to_le_bytes());
+        geom[16..20].copy_from_slice(&300u32.to_le_bytes());
+        geom[20..24].copy_from_slice(&120u32.to_le_bytes());
+        pool.note_build(0, 0x8000_0000, 1, 1, 0, &geom);
+        pool.note_build(1, 0x8000_1000, 1, 2, 0, &[]);
+        pool.note_copy(0x9000_0000, 0xda1f_a9a00, 0);
+
+        assert_eq!(pool.hook.tlas_builds, 1);
+        assert_eq!(pool.hook.total_instances, 128);
+        assert_eq!(pool.hook.blas_builds, 1);
+        assert_eq!(pool.hook.blas_rehydrates, 1);
+        assert_eq!(pool.hook.total_geoms, 3);
+        assert_eq!(pool.hook.total_tris, 100);
+        assert_eq!(pool.hook.copies, 1);
+        assert_eq!(pool.hook.seen_tlas_vas, vec![0xda1f_a9a00]);
+        assert_eq!(pool.hook.seen_vf_if, vec![(6, 57)]);
+        let line = pool.telemetry_summary().unwrap();
+        assert!(line.contains("rtas hook: tlas=1 (insts=128"));
+        assert!(line.contains("blas=1 (geoms=3, tris=100), rehydrate=1, copies=1"));
     }
 }

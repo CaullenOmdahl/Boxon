@@ -126,6 +126,22 @@ pub enum Call<'a> {
     /// structure builder; its programs can store by address; the root parameters they read as root
     /// UAVs (a bit per slot). Records from before the last two read as (builder, builder, 0).
     PipelineBuilder { pipeline: u64, builder: bool },
+    /// Live (`bvh_hook`): guest ray-tracing acceleration structure build/rehydrate call.
+    RtasBuild {
+        cmd_list: u64,
+        kind: u8,
+        dst_va: u64,
+        src_va: u64,
+        scratch_va: u64,
+        as_type: u32,
+        flags: u32,
+        num_descs: u32,
+        descs_layout: u32,
+        instances_va: u64,
+        geoms: Vec<u8>,
+    },
+    /// Live (`bvh_hook`): guest ray-tracing acceleration structure copy call.
+    RtasCopy { cmd_list: u64, dst_va: u64, src_va: u64, mode: u32 },
 }
 
 /// A decoded object creation's arguments.
@@ -383,6 +399,39 @@ pub fn decode_call<'a>(entry: u16, this: u64, args: &'a [u8]) -> Result<CallRec<
             let (pipeline, flags) = (a.u64(), a.u32());
             Call::PipelineBuilder { pipeline, builder: flags & 1 != 0 }
         }
+        RtasBuild => {
+            let cmd_list = a.u64();
+            let kind = a.u8();
+            let dst_va = a.u64();
+            let src_va = a.u64();
+            let scratch_va = a.u64();
+            let as_type = a.u32();
+            let flags = a.u32();
+            let num_descs = a.u32();
+            let descs_layout = a.u32();
+            let instances_va = a.u64();
+            let geoms = a.bytes().unwrap_or(&[]).to_vec();
+            Call::RtasBuild {
+                cmd_list,
+                kind,
+                dst_va,
+                src_va,
+                scratch_va,
+                as_type,
+                flags,
+                num_descs,
+                descs_layout,
+                instances_va,
+                geoms,
+            }
+        }
+        RtasCopy => {
+            let cmd_list = a.u64();
+            let dst_va = a.u64();
+            let src_va = a.u64();
+            let mode = a.u32();
+            Call::RtasCopy { cmd_list, dst_va, src_va, mode }
+        }
         other => return Err(DecodeError::WrongKind(other)),
     };
     if a.over {
@@ -531,5 +580,53 @@ mod pipeline_builder_tests {
         let r = decode_call(Entry::PipelineBuilder as u16, 0, &a).unwrap();
         assert_eq!(r.call, Call::PipelineBuilder { pipeline: 0x5b09_d440, builder: true });
         assert_eq!(r.leftover, 0);
+    }
+
+    #[test]
+    fn reads_rtas_build_and_copy() {
+        let mut build = Vec::new();
+        build.extend_from_slice(&0x1111u64.to_le_bytes());
+        build.push(1);
+        build.extend_from_slice(&0x2222u64.to_le_bytes());
+        build.extend_from_slice(&0x3333u64.to_le_bytes());
+        build.extend_from_slice(&0x4444u64.to_le_bytes());
+        build.extend_from_slice(&1u32.to_le_bytes());
+        build.extend_from_slice(&4u32.to_le_bytes());
+        build.extend_from_slice(&2u32.to_le_bytes());
+        build.extend_from_slice(&0u32.to_le_bytes());
+        build.extend_from_slice(&0u64.to_le_bytes());
+        let g = [7u8; 48];
+        build.extend_from_slice(&(g.len() as u32).to_le_bytes());
+        build.extend_from_slice(&g);
+        let rb = decode_call(Entry::RtasBuild as u16, 0, &build).unwrap();
+        assert_eq!(
+            rb.call,
+            Call::RtasBuild {
+                cmd_list: 0x1111,
+                kind: 1,
+                dst_va: 0x2222,
+                src_va: 0x3333,
+                scratch_va: 0x4444,
+                as_type: 1,
+                flags: 4,
+                num_descs: 2,
+                descs_layout: 0,
+                instances_va: 0,
+                geoms: g.to_vec(),
+            }
+        );
+        assert_eq!(rb.leftover, 0);
+
+        let mut copy = Vec::new();
+        copy.extend_from_slice(&0x5555u64.to_le_bytes());
+        copy.extend_from_slice(&0x6666u64.to_le_bytes());
+        copy.extend_from_slice(&0x7777u64.to_le_bytes());
+        copy.extend_from_slice(&2u32.to_le_bytes());
+        let rc = decode_call(Entry::RtasCopy as u16, 0, &copy).unwrap();
+        assert_eq!(
+            rc.call,
+            Call::RtasCopy { cmd_list: 0x5555, dst_va: 0x6666, src_va: 0x7777, mode: 2 }
+        );
+        assert_eq!(rc.leftover, 0);
     }
 }
