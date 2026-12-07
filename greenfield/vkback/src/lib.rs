@@ -1403,6 +1403,7 @@ impl VulkanBackend {
         if let Some(accel_fn) = &self.accel_fn {
             unsafe { self.rtas.destroy_retired(&self.d.dev, accel_fn, done) };
         }
+        self.arena.take_made(self.serial + 1);
         if let Some((_, r)) = self.run_ring.as_mut() {
             r.retire(done);
         }

@@ -243,22 +243,25 @@ impl Live {
 
         'outer: for chunk in chunks.iter_mut() {
             let mut job_counts = [0usize; crate::descjob::DESC_SHARDS];
+            let mut retry_empty = self.be.slot_retry.is_empty();
             let items = &chunk.items;
             let m = items.len();
             for (ii, item) in items.iter().enumerate() {
                 if ii + 24 < m {
-                    let na = match items[ii + 24] {
-                        ChunkItem::Buf { addr, .. }
-                        | ChunkItem::Tex { addr, .. }
+                    let (na, is_buf) = match items[ii + 24] {
+                        ChunkItem::Buf { addr, .. } => (addr, true),
+                        ChunkItem::Tex { addr, .. }
                         | ChunkItem::Null { addr, .. }
                         | ChunkItem::NullPresharded { addr, .. }
                         | ChunkItem::NullAlready { addr, .. }
                         | ChunkItem::AddrZero { addr, .. }
-                        | ChunkItem::HitHook { addr, .. } => addr,
-                        ChunkItem::Fallback { slot_idx, .. } => slots[slot_idx as usize].addr,
+                        | ChunkItem::HitHook { addr, .. } => (addr, false),
+                        ChunkItem::Fallback { slot_idx, .. } => (slots[slot_idx as usize].addr, false),
                     };
                     self.slot_cache.prefetch(na);
-                    self.be.view_addr.prefetch(na);
+                    if is_buf {
+                        self.be.view_addr.prefetch(na);
+                    }
                 }
                 match *item {
                     ChunkItem::HitHook { addr, idx } => {
@@ -279,9 +282,10 @@ impl Live {
                         }
                         self.be.non_null_slots.insert(fidx);
                         batched_bufs += 1;
-                        if !self.be.slot_retry.is_empty() {
+                        if !retry_empty {
                             if let Some(tries) = self.be.slot_retry.done(addr) {
                                 self.be.note("slot written at a retry (what it lacked is there now)", || format!("{addr:#x} after {tries} tries"));
+                                retry_empty = self.be.slot_retry.is_empty();
                             }
                         }
                         self.slot_cache.insert_at(addr, cache_idx, words);
@@ -314,6 +318,7 @@ impl Live {
                                 self.be.stride_zeros_owed();
                             }
                         }
+                        retry_empty = self.be.slot_retry.is_empty();
                     }
                     ChunkItem::NullPresharded { addr, fidx, cache_fast, words, kind } => {
                         job_counts[(fidx as usize) & (crate::descjob::DESC_SHARDS - 1)] += 1;
@@ -330,15 +335,21 @@ impl Live {
                             }
                             NullKind::GoneBuf => {}
                         }
-                        if !self.be.slot_retry.is_empty() {
+                        if !retry_empty {
                             if let Some(tries) = self.be.slot_retry.done(addr) {
                                 self.be.note("slot written at a retry (what it lacked is there now)", || format!("{addr:#x} after {tries} tries"));
+                                retry_empty = self.be.slot_retry.is_empty();
                             }
                         }
                         self.be.buffer_slots.remove(fidx);
                         self.be.non_null_slots.remove(fidx);
                         batched_null_already += 1;
-                        self.slot_cache.insert_at(addr, cache_fast.then_some(fidx), cache_words_for(words));
+                        let cw = match kind {
+                            NullKind::NotAView => NON_VIEW_WORDS,
+                            NullKind::AddrZero(_) => words,
+                            NullKind::GoneBuf => cache_words_for(words),
+                        };
+                        self.slot_cache.insert_at(addr, cache_fast.then_some(fidx), cw);
                     }
                     ChunkItem::Null { addr, fidx, words } => {
                         if fast_aside
@@ -354,9 +365,10 @@ impl Live {
                             if self.be.hot_counts.record_not_a_view() {
                                 self.be.note("slot is not a view", || format!("{addr:#x} {words:x?}"));
                             }
-                            if !self.be.slot_retry.is_empty() {
+                            if !retry_empty {
                                 if let Some(tries) = self.be.slot_retry.done(addr) {
                                     self.be.note("slot written at a retry (what it lacked is there now)", || format!("{addr:#x} after {tries} tries"));
+                                    retry_empty = self.be.slot_retry.is_empty();
                                 }
                             }
                             let had_buf = self.be.buffer_slots.remove(idx);
@@ -370,15 +382,24 @@ impl Live {
                             }
                             batched_null_already += 1;
                             self.slot_cache.insert_at(addr, Some(idx), NON_VIEW_WORDS);
-                        } else if self.be.write_not_a_view_slot(addr, fidx, words) {
-                            self.slot_cache.insert_at(addr, fidx, NON_VIEW_WORDS);
+                        } else {
+                            if self.be.write_not_a_view_slot(addr, fidx, words) {
+                                self.slot_cache.insert_at(addr, fidx, NON_VIEW_WORDS);
+                            }
+                            retry_empty = self.be.slot_retry.is_empty();
                         }
                     }
                     ChunkItem::NullAlready { addr, fidx, cache_fast, words, kind } => {
                         let cache_idx = cache_fast.then_some(fidx);
-                        if !self.be.slot_retry.is_empty() {
+                        if !retry_empty {
                             let _ = self.be.slot_retry.done(addr);
+                            retry_empty = self.be.slot_retry.is_empty();
                         }
+                        let cw = match kind {
+                            NullKind::NotAView => NON_VIEW_WORDS,
+                            NullKind::AddrZero(_) => words,
+                            NullKind::GoneBuf => cache_words_for(words),
+                        };
                         if self.be.stride_owed.is_none() {
                             match kind {
                                 NullKind::NotAView => {
@@ -394,7 +415,7 @@ impl Live {
                                 NullKind::GoneBuf => {}
                             }
                             batched_null_already += 1;
-                            self.slot_cache.insert_at(addr, cache_idx, cache_words_for(words));
+                            self.slot_cache.insert_at(addr, cache_idx, cw);
                         } else {
                             let ok = match kind {
                                 NullKind::NotAView => self.be.write_not_a_view_slot(addr, cache_idx, words),
@@ -404,8 +425,9 @@ impl Live {
                                     false
                                 }
                             };
+                            retry_empty = self.be.slot_retry.is_empty();
                             if ok {
-                                self.slot_cache.insert_at(addr, cache_idx, cache_words_for(words));
+                                self.slot_cache.insert_at(addr, cache_idx, cw);
                             }
                         }
                     }
@@ -413,9 +435,11 @@ impl Live {
                         if self.be.write_addr_zero_slot(addr, fidx, len) {
                             self.slot_cache.insert_at(addr, fidx, words);
                         }
+                        retry_empty = self.be.slot_retry.is_empty();
                     }
                     ChunkItem::Fallback { slot_idx, hits_before } => {
                         self.slot_read_one(&slots[slot_idx as usize], seq);
+                        retry_empty = self.be.slot_retry.is_empty();
                         if self.be.stride_owed.is_some() {
                             self.be.stride_zeros_owed();
                         }
