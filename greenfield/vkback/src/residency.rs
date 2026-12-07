@@ -44,7 +44,13 @@ pub(crate) fn compute_over_line(
     let vram_line = vram_budget.saturating_sub(vram_headroom);
     let rt_reserve = (vram_budget / 10).min(1536 << 20);
     let kept = rt_reserve.saturating_sub(targets);
-    let ov = (vram_usage + kept).saturating_sub(arena_free) as i64 - vram_line as i64;
+    let mut ov = (vram_usage + kept).saturating_sub(arena_free) as i64 - vram_line as i64;
+    let phys_headroom = (vram_budget / 12).max(1024 << 20);
+    let phys_line = vram_budget.saturating_sub(phys_headroom);
+    let phys_ov = vram_usage as i64 - phys_line as i64;
+    if phys_ov > 0 {
+        ov = ov.max(phys_ov);
+    }
     let gtt_headroom = (gtt_budget / 10).max(2 << 30);
     let gtt_line = gtt_budget.saturating_sub(gtt_headroom);
     let og = if gtt_budget == 0 {
@@ -159,7 +165,6 @@ impl VulkanBackend {
     /// They are retired once the GPU is past them and made again from title memory when a slot or
     /// a copy names them (`ensure_image`). `VKB_TEXTURE_SWEEP=0`: none go.
     pub(crate) fn let_go_idle(&mut self) {
-        const MAX_EVICT_PER_PRESENT: usize = 64;
         if self.arena.reclaim_empty(&self.d.dev, self.completed_serial()) > 0 {
             self.room_at.0 = std::time::Instant::now() - std::time::Duration::from_secs(1);
             self.life.gtt_room_at = None;
@@ -181,17 +186,23 @@ impl VulkanBackend {
         }
         let t0 = crate::tick::Tick::now();
         let ms = if over <= 5 * pct { 5000 } else { 1500 };
+        let max_evict = if over > 0 { 512 } else { 256 };
+        let vram_pressure = ov >= og;
         let mut to_free = over + 5 * pct;
         let frame = self.frame_no;
         let mut idle: Vec<(std::time::Instant, u64)> = self
             .unnamed
             .iter()
-            .filter(|&(_, &(at, f))| frame.saturating_sub(f) >= 4 && at.elapsed().as_millis() >= ms)
+            .filter(|&(id, &(at, f))| {
+                frame.saturating_sub(f) >= 4
+                    && at.elapsed().as_millis() >= ms
+                    && (!vram_pressure || !self.images.get(id).is_some_and(|img| self.life.is_gtt(img.image)))
+            })
             .map(|(&id, &(at, _))| (at, id))
             .collect();
-        if idle.len() > MAX_EVICT_PER_PRESENT {
-            idle.select_nth_unstable(MAX_EVICT_PER_PRESENT);
-            idle.truncate(MAX_EVICT_PER_PRESENT);
+        if idle.len() > max_evict {
+            idle.select_nth_unstable(max_evict);
+            idle.truncate(max_evict);
         }
         idle.sort_unstable();
         let mut evicted = false;
@@ -360,5 +371,14 @@ mod tests {
         assert!(!room_with_hysteresis(false, -(100 * MIB as i64), -1_000_000_000, ROOM_HYSTERESIS));
         assert!(!room_with_hysteresis(false, -ROOM_HYSTERESIS, -1_000_000_000, ROOM_HYSTERESIS));
         assert!(room_with_hysteresis(false, -ROOM_HYSTERESIS - 1, -ROOM_HYSTERESIS - 1, ROOM_HYSTERESIS));
+    }
+
+    #[test]
+    fn physical_vram_ceiling_overrides_fragmented_arena_free() {
+        let (ov_high, _) = compute_over_line(13_392 * MIB, 14_146 * MIB, 11_006 * MIB, 31_978 * MIB, 4_026 * MIB, 1_630 * MIB);
+        assert!(ov_high > 0, "94.7% physical VRAM must trip over_line despite arena_free (ov={ov_high})");
+
+        let (ov_ok, _) = compute_over_line(12_000 * MIB, 14_146 * MIB, 0, 31_978 * MIB, 4_026 * MIB, 1_630 * MIB);
+        assert!(ov_ok < 0, "healthy VRAM must keep crediting arena_free (ov={ov_ok})");
     }
 }
