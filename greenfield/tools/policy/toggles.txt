@@ -108,6 +108,10 @@ VKB_WATCH_SHADER       debug
 VKB_WINDOW             tune   collect window
 VKB_ULTRAWIDE          option 1 = native ultrawide presentation passthrough without 16:9 letterboxing (present.rs)
 VKB_HDR10              option 1 = prefer HDR10 ST2084 10-bit swapchain surface format when supported (present.rs)
+VKB_UPSCALER           option spatial upscaler mode override (auto, fsr, builtin, blit; present/fsr.rs)
+BOXON_UPSCALER         option spatial upscaler mode fallback alias (auto, fsr, builtin, blit; present/fsr.rs)
+VKB_FSR_PATH           path   folder or shared library path for external AMD FidelityFX FSR 3.1 Vulkan SDK (present/fsr.rs)
+BOXON_FSR_PATH         path   alias for VKB_FSR_PATH (present/fsr.rs)
 UMEM_TIMELINE          debug  1 = title memory mapping timeline: each hole a reader meets (texture fills, buffer views) is classed never mapped / after an unmap / race, with delays, in the stats line (umem timeline.rs, memtimeline)
 UMEM_BINDLOG           debug  umem sparse bind log (device-loss study, bindlog.rs)
 UMEM_MEMREPORT         debug  device memory by owner in the memory line (VRAM study, memreport.rs)

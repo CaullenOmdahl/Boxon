@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex};
 
 mod blend;
+mod fsr;
 mod line;
 mod menu;
 mod overlay;
@@ -337,6 +338,8 @@ impl Presenter {
     fn new(d: &Dev, parent: u64, log: &mut dyn FnMut(&str)) -> Result<Presenter, String> {
         let (host, w, h) = platform::Host::open(parent, log)?;
         unsafe {
+            let fsr_hook = fsr::FsrHook::cached();
+            log(&format!("vkback live: upscaler: {}", fsr_hook.summary()));
             let mut scales: [Option<scale::Scale>; PRESENT_SLOTS] = Default::default();
             let mut scale_ok = true;
             for slot_scale in &mut scales {
@@ -667,7 +670,10 @@ impl Presenter {
                     // an uncomposited 1:1 copy or enlargement goes through the blit.
                     let sharpen = crate::config_overlay::sharpen();
                     let shrink = (bw as u32) < w || (bh as u32) < h;
-                    let use_scale = shrink || over.is_some() || sharpen > 0.0;
+                    let enlarge = (bw as u32) > w || (bh as u32) > h;
+                    let fsr_on = fsr::FsrHook::cached().allow_compute_upscale();
+                    let eff_sharpen = if fsr_on { fsr::default_rcas_sharpness(enlarge, sharpen) } else { sharpen };
+                    let use_scale = shrink || (enlarge && fsr_on) || over.is_some() || eff_sharpen > 0.0;
                     let flags = if use_scale { scale::flags_for(d, fmt) } else { None };
                     let filter = match (self.scale.as_mut(), flags) {
                         (Some(sc), Some(_)) => match sc.prepare(d, cb, src, fmt, bw as u32, bh as u32, over.map(|(img, _, _, fmt)| (img, fmt))) {
@@ -735,7 +741,7 @@ impl Presenter {
                         }
                     }
                     if filter {
-                        self.scale.as_ref().unwrap().record(cb, (w, h), (bw as u32, bh as u32), over.map(|(_, ow, oh, _)| (ow, oh)), flags.unwrap(), sharpen);
+                        self.scale.as_ref().unwrap().record(cb, (w, h), (bw as u32, bh as u32), over.map(|(_, ow, oh, _)| (ow, oh)), flags.unwrap(), eff_sharpen);
                         // The filter's write -> the copies' read, and the clears -> the copies.
                         let b = vk::MemoryBarrier::default()
                             .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)

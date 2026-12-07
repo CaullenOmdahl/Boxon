@@ -25,27 +25,70 @@ vec3 encode(vec3 c) {
     return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, greaterThan(c, vec3(0.0031308)));
 }
 
+vec4 cubic_weights(float x) {
+    float x2 = x * x;
+    float x3 = x2 * x;
+    return vec4(
+        -0.5 * x + x2 - 0.5 * x3,
+        1.0 - 2.5 * x2 + 1.5 * x3,
+        0.5 * x + 2.0 * x2 - 1.5 * x3,
+        -0.5 * x2 + 0.5 * x3
+    );
+}
+
+vec4 fetch_linear(ivec2 coord) {
+    vec4 c = texelFetch(src, clamp(coord, ivec2(0), p.src_size - 1), 0);
+    if ((p.flags & 1u) != 0u) c.rgb = decode(c.rgb);
+    return c;
+}
+
 void main() {
     ivec2 o = ivec2(gl_GlobalInvocationID.xy);
     if (any(greaterThanEqual(o, p.dst_size))) return;
     vec2 scale = vec2(p.src_size) / vec2(p.dst_size);
-    vec2 lo = vec2(o) * scale;
-    vec2 hi = vec2(o + 1) * scale;
-    ivec2 j0 = ivec2(floor(lo));
-    ivec2 j1 = min(ivec2(ceil(hi)), p.src_size);
-    vec4 sum = vec4(0.0);
-    float wsum = 0.0;
-    for (int y = j0.y; y < j1.y; y++) {
-        float wy = min(hi.y, float(y + 1)) - max(lo.y, float(y));
-        for (int x = j0.x; x < j1.x; x++) {
-            float w = (min(hi.x, float(x + 1)) - max(lo.x, float(x))) * wy;
-            vec4 c = texelFetch(src, ivec2(x, y), 0);
-            if ((p.flags & 1u) != 0u) c.rgb = decode(c.rgb);
-            sum += c * w;
-            wsum += w;
+    vec4 r;
+    if (p.dst_size.x > p.src_size.x || p.dst_size.y > p.src_size.y) {
+        // Edge-clamped 4x4 Catmull-Rom upscaler in linear light for enlargement (e.g. 1440p -> 4K).
+        vec2 uv = (vec2(o) + 0.5) * scale - 0.5;
+        ivec2 base = ivec2(floor(uv));
+        vec2 f = uv - vec2(base);
+        vec4 wx = cubic_weights(f.x);
+        vec4 wy = cubic_weights(f.y);
+        vec4 acc = vec4(0.0);
+        vec3 mn2 = vec3(1e9);
+        vec3 mx2 = vec3(-1e9);
+        for (int j = -1; j <= 2; j++) {
+            float w_row = (j == -1) ? wy.x : (j == 0 ? wy.y : (j == 1 ? wy.z : wy.w));
+            vec4 row = vec4(0.0);
+            for (int i = -1; i <= 2; i++) {
+                float w_col = (i == -1) ? wx.x : (i == 0 ? wx.y : (i == 1 ? wx.z : wx.w));
+                vec4 c = fetch_linear(base + ivec2(i, j));
+                if (i >= 0 && i <= 1 && j >= 0 && j <= 1) {
+                    mn2 = min(mn2, c.rgb);
+                    mx2 = max(mx2, c.rgb);
+                }
+                row += c * w_col;
+            }
+            acc += row * w_row;
         }
+        r = vec4(clamp(acc.rgb, mn2, mx2), clamp(acc.a, 0.0, 1.0));
+    } else {
+        vec2 lo = vec2(o) * scale;
+        vec2 hi = vec2(o + 1) * scale;
+        ivec2 j0 = ivec2(floor(lo));
+        ivec2 j1 = min(ivec2(ceil(hi)), p.src_size);
+        vec4 sum = vec4(0.0);
+        float wsum = 0.0;
+        for (int y = j0.y; y < j1.y; y++) {
+            float wy = min(hi.y, float(y + 1)) - max(lo.y, float(y));
+            for (int x = j0.x; x < j1.x; x++) {
+                float w = (min(hi.x, float(x + 1)) - max(lo.x, float(x))) * wy;
+                sum += fetch_linear(ivec2(x, y)) * w;
+                wsum += w;
+            }
+        }
+        r = sum / max(wsum, 1e-6);
     }
-    vec4 r = sum / wsum;
     if (p.sharpen > 0.0) {
         ivec2 center = clamp(ivec2(floor((vec2(o) + 0.5) * scale)), ivec2(0), p.src_size - 1);
         ivec2 step = max(ivec2(1), ivec2(round(scale)));
