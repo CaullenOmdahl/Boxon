@@ -884,6 +884,8 @@ impl Memory {
                 )));
             }
             let max_bo = cfg.max_bo.min(p11.max_memory_allocation_size) / PAGE * PAGE;
+            let mut cfg = cfg;
+            gpusel::clamp_vram_limit_for_device(&mp, &mut cfg);
             Ok(Memory {
                 cfg, _entry: entry, instance, pdev, device, ext, queue_family: qf, has_budget, capture_replay, gpl_fast, present_wait, ray_query, sparse_queue, present_queue, compute_queue, transfer_queue, order, device_bias: 0.into(),
                 types, heaps, max_bo, lookup: Lookup::new(), state: Mutex::new(State::new()), idle: Condvar::new(),

@@ -37,6 +37,7 @@ impl VulkanBackend {
             let is_cube_or_array = ty == vk::ImageType::TYPE_2D && layers > 1;
             let opt_drop = effective_opt_mip_drop(
                 crate::config_overlay::mip_drop(),
+                crate::config_overlay::max_tex_dim(),
                 crate::config_overlay::shadow_scale_pct(),
                 is_depth,
                 is_cube_or_array,
@@ -292,26 +293,53 @@ fn img_init_barrier(image: vk::Image, range: vk::ImageSubresourceRange) -> vk::I
 #[inline]
 fn effective_opt_mip_drop(
     base_drop: u32,
+    max_tex_dim: u32,
     shadow_scale_pct: u8,
     is_depth: bool,
     is_cube_or_array: bool,
     width: u64,
     height: u32,
 ) -> u32 {
-    if shadow_scale_pct < 100 && (is_depth || (is_cube_or_array && width >= 512 && width == u64::from(height))) {
-        base_drop.saturating_add(1)
+    let dim_drop = if max_tex_dim > 0 {
+        let mut d = width.max(u64::from(height));
+        let mut drops = 0u32;
+        while d > u64::from(max_tex_dim) {
+            d >>= 1;
+            drops += 1;
+        }
+        drops
     } else {
-        base_drop
+        0
+    };
+    let mut drop = base_drop.max(dim_drop);
+    if is_depth || (is_cube_or_array && width >= 512 && width == u64::from(height)) {
+        if shadow_scale_pct <= 25 {
+            drop = drop.saturating_add(2);
+        } else if shadow_scale_pct < 100 {
+            drop = drop.saturating_add(1);
+        }
     }
+    drop
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
-    fn half_shadow_scale_bumps_depth_and_large_cube_probes_by_one_mip() {
-        assert_eq!(super::effective_opt_mip_drop(0, 100, true, false, 2048, 2048), 0);
-        assert_eq!(super::effective_opt_mip_drop(0, 50, true, false, 2048, 2048), 1);
-        assert_eq!(super::effective_opt_mip_drop(1, 50, false, true, 1024, 1024), 2);
-        assert_eq!(super::effective_opt_mip_drop(0, 50, false, false, 2048, 2048), 0);
+    fn half_and_quarter_shadow_scale_bump_depth_and_large_cube_probes() {
+        assert_eq!(super::effective_opt_mip_drop(0, 0, 100, true, false, 2048, 2048), 0);
+        assert_eq!(super::effective_opt_mip_drop(0, 0, 50, true, false, 2048, 2048), 1);
+        assert_eq!(super::effective_opt_mip_drop(0, 0, 25, true, false, 2048, 2048), 2);
+        assert_eq!(super::effective_opt_mip_drop(1, 0, 50, false, true, 1024, 1024), 2);
+        assert_eq!(super::effective_opt_mip_drop(1, 0, 25, false, true, 1024, 1024), 3);
+        assert_eq!(super::effective_opt_mip_drop(0, 0, 50, false, false, 2048, 2048), 0);
+    }
+
+    #[test]
+    fn max_tex_dim_caps_large_textures_without_blurring_small_ui() {
+        assert_eq!(super::effective_opt_mip_drop(0, 512, 100, false, false, 4096, 4096), 3);
+        assert_eq!(super::effective_opt_mip_drop(0, 512, 100, false, false, 2048, 1024), 2);
+        assert_eq!(super::effective_opt_mip_drop(0, 512, 100, false, false, 512, 512), 0);
+        assert_eq!(super::effective_opt_mip_drop(0, 512, 100, false, false, 256, 256), 0);
+        assert_eq!(super::effective_opt_mip_drop(1, 512, 100, false, false, 4096, 4096), 3);
     }
 }

@@ -206,10 +206,10 @@ impl VulkanBackend {
                     if !again {
                         self.count_tiling(&info);
                     }
-                    // Only the levels the title holds (`held_from`); the ones below stay clear, no view
-                    // reads them until one that starts lower fills them (`hold_lower`).
+                    // Only the levels the title holds (`held_from`) and the image actually allocates (`img.base`);
+                    // the ones below stay clear, no view reads them until one that starts lower fills them (`hold_lower`).
                     let min_from = self.held_from.get(&id).copied().unwrap_or(0).max(if img.desc.flags & 7 == 0 {
-                        crate::config_overlay::mip_drop()
+                        img.base.max(crate::config_overlay::mip_drop())
                     } else {
                         0
                     });
@@ -503,9 +503,9 @@ impl VulkanBackend {
         // reads it; a buffer of its own when the ring is full or the texture larger than it.
         let lin_len = info.contents_bytes.next_multiple_of(4);
         if self.live && self.fill_ring.is_none() {
-            let mb: u64 = 256;
-            if let Ok(b) = self.d.buffer(mb << 20, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST, false) {
-                self.fill_ring = Some((b, arena::Ring::new(mb << 20)));
+            let bytes = fill_ring_bytes(crate::arena::detected_vram_bytes(), crate::config_overlay::mip_drop());
+            if let Ok(b) = self.d.buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST, false) {
+                self.fill_ring = Some((b, arena::Ring::new(bytes)));
             }
         }
         let mut tag = self.serial + 1;
@@ -1054,6 +1054,18 @@ fn row_words(info: &frame::texture::TextureInfo) -> Option<(Vec<u32>, u32)> {
 }
 
 
+/// Scales the persistent detile staging ring (`fill_ring`) by detected physical VRAM and
+/// `mip_drop` so low-VRAM GPUs or mip-dropped presets do not reserve a full 256 MiB ring.
+pub(crate) fn fill_ring_bytes(vram_bytes: u64, mip_drop: u32) -> u64 {
+    if (vram_bytes > 0 && vram_bytes <= (6 << 30)) || mip_drop >= 2 {
+        64 << 20
+    } else if (vram_bytes > 0 && vram_bytes <= (8 << 30)) || mip_drop >= 1 {
+        128 << 20
+    } else {
+        256 << 20
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1226,5 +1238,17 @@ mod tests {
             Some(1)
         );
         assert_eq!(first_mapped_mip(&info, &[(0, total, ZERO_PIECE)]), None);
+    }
+
+    #[test]
+    fn fill_ring_bytes_scales_with_vram_and_mip_drop() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        assert_eq!(fill_ring_bytes(16 * GIB, 0), 256 * MIB);
+        assert_eq!(fill_ring_bytes(0, 0), 256 * MIB);
+        assert_eq!(fill_ring_bytes(8 * GIB, 0), 128 * MIB);
+        assert_eq!(fill_ring_bytes(16 * GIB, 1), 128 * MIB);
+        assert_eq!(fill_ring_bytes(6 * GIB, 0), 64 * MIB);
+        assert_eq!(fill_ring_bytes(16 * GIB, 2), 64 * MIB);
     }
 }

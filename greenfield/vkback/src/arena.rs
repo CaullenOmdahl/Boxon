@@ -39,11 +39,18 @@ pub(crate) fn streamed_block_bytes(vram_bytes: u64, active_blocks: usize, max_al
     if max_alloc_count > 0 && (active_blocks as u64) >= (max_alloc_count / 4).max(1) {
         return auto_block_bytes(vram_bytes);
     }
-    if vram_bytes > 0 && vram_bytes < (12 << 30) {
+    if vram_bytes > 0 && vram_bytes <= (6 << 30) {
+        16 << 20
+    } else if vram_bytes > 0 && vram_bytes < (12 << 30) {
         32 << 20
     } else {
         128 << 20
     }
+}
+
+/// Returns the detected device-local VRAM size in bytes (0 if uninitialized).
+pub(crate) fn detected_vram_bytes() -> u64 {
+    AUTO_VRAM.load(Ordering::Relaxed)
 }
 
 /// Configures the automatic arena block sizes from detected physical-device VRAM and
@@ -990,5 +997,15 @@ mod tests {
 
         r.retire_dual(100, 3);
         assert_eq!(r.oldest_dual(), None);
+    }
+
+    #[test]
+    fn streamed_block_bytes_uses_16mb_tier_for_6gb_or_less() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        assert_eq!(streamed_block_bytes(4 * GIB, 0, 4096), 16 * MIB);
+        assert_eq!(streamed_block_bytes(6 * GIB, 0, 4096), 16 * MIB);
+        assert_eq!(streamed_block_bytes(8 * GIB, 0, 4096), 32 * MIB);
+        assert_eq!(streamed_block_bytes(16 * GIB, 0, 4096), 128 * MIB);
     }
 }

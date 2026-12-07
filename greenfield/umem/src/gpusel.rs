@@ -505,6 +505,40 @@ pub fn list() -> Result<Vec<GpuInfo>, String> {
     }
 }
 
+/// Clamps `vram_limit` based on detected device-local physical VRAM so low-VRAM GPUs (<= 8 GiB)
+/// reserve room for host render targets and image arenas instead of letting guest write-combined
+/// heaps claim 3.5 GiB of device-local VRAM before spilling to GTT-WC.
+pub fn effective_vram_limit(vram_bytes: u64, requested: Option<u64>) -> Option<u64> {
+    if vram_bytes == 0 || vram_bytes >= 12 * crate::GIB {
+        return requested;
+    }
+    let cap = if vram_bytes <= 6 * crate::GIB {
+        512 * crate::MIB
+    } else if vram_bytes <= 8 * crate::GIB {
+        1536 * crate::MIB
+    } else {
+        2560 * crate::MIB
+    };
+    Some(requested.map_or(cap, |r| r.min(cap)))
+}
+
+pub(crate) fn clamp_vram_limit_for_device(mp: &vk::PhysicalDeviceMemoryProperties, cfg: &mut crate::Config) {
+    let vram_bytes = (0..mp.memory_heap_count)
+        .filter(|&i| mp.memory_heaps[i as usize].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+        .map(|i| mp.memory_heaps[i as usize].size)
+        .max()
+        .unwrap_or(0);
+    let prev = cfg.vram_limit;
+    cfg.vram_limit = effective_vram_limit(vram_bytes, prev);
+    if cfg.vram_limit != prev {
+        (cfg.log)(&format!(
+            "umem: clamped vram_limit to {} MiB for {} MiB device-local VRAM",
+            cfg.vram_limit.unwrap_or(0) / crate::MIB,
+            vram_bytes / crate::MIB,
+        ));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -525,6 +559,19 @@ mod tests {
         let devs = [gpu("Radeon 780M", GpuType::Integrated, 0xc5, Caps::ALL), gpu("RX 9070 XT", GpuType::Discrete, 3, Caps::ALL)];
         let c = choose(&devs, None, LIVE).unwrap();
         assert_eq!(c, Choice { index: 1, reason: Reason::FirstDiscrete, unmatched: false });
+    }
+
+    #[test]
+    fn effective_vram_limit_clamps_for_low_vram_gpus() {
+        use crate::{GIB, MIB};
+        assert_eq!(effective_vram_limit(16 * GIB, Some(3584 * MIB)), Some(3584 * MIB));
+        assert_eq!(effective_vram_limit(16 * GIB, None), None);
+        assert_eq!(effective_vram_limit(0, Some(3584 * MIB)), Some(3584 * MIB));
+        assert_eq!(effective_vram_limit(10 * GIB, Some(3584 * MIB)), Some(2560 * MIB));
+        assert_eq!(effective_vram_limit(8 * GIB, Some(3584 * MIB)), Some(1536 * MIB));
+        assert_eq!(effective_vram_limit(8 * GIB, Some(512 * MIB)), Some(512 * MIB));
+        assert_eq!(effective_vram_limit(6 * GIB, Some(3584 * MIB)), Some(512 * MIB));
+        assert_eq!(effective_vram_limit(4 * GIB, None), Some(512 * MIB));
     }
 
     #[test]

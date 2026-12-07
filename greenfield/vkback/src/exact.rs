@@ -33,10 +33,25 @@ pub(crate) struct Key {
     pub kind: ExactKind,
 }
 
-/// Size of the buffer the homes live in.
+/// Default size of the buffer the homes live in on >= 12 GiB VRAM GPUs.
 pub(crate) const SIZE: u64 = 256 << 20;
-/// The largest view that gets a home (the world's largest seen: a 288 KB index view).
+/// Default largest view that gets a home on >= 12 GiB VRAM GPUs (the world's largest seen: 288 KB).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const MOST: u64 = SIZE / 4;
+
+/// Scales the persistent unaligned-view copy buffer by detected device-local VRAM so low-VRAM GPUs
+/// do not reserve 256 MiB for small unaligned buffer views.
+pub(crate) fn exact_pool_bytes(vram_bytes: u64) -> u64 {
+    if vram_bytes > 0 && vram_bytes <= (6 << 30) {
+        32 << 20
+    } else if vram_bytes > 0 && vram_bytes <= (8 << 30) {
+        64 << 20
+    } else if vram_bytes > 0 && vram_bytes < (12 << 30) {
+        128 << 20
+    } else {
+        SIZE
+    }
+}
 
 impl Key {
     /// Bytes the copy takes in the descriptor (whole dwords).
@@ -64,6 +79,7 @@ struct Home {
 #[derive(Default)]
 pub(crate) struct Homes {
     started: bool,
+    cap: u64,
     free: BTreeMap<u64, u64>,
     homes: HashMap<Key, Home>,
     slots: HashMap<u32, Key>,
@@ -75,18 +91,25 @@ pub(crate) struct Homes {
 impl Homes {
     /// Slot `index` shows `key` from now on: the offset of its home, `None` when it gets none (too
     /// large, or no room). What the slot showed before is let go (`detach`).
+    #[cfg(test)]
     pub(crate) fn attach(&mut self, index: u32, key: Key, serial: u64) -> Option<u64> {
+        self.attach_with_cap(index, key, serial, SIZE)
+    }
+
+    pub(crate) fn attach_with_cap(&mut self, index: u32, key: Key, serial: u64, cap: u64) -> Option<u64> {
         self.detach(index, serial);
         if !self.started {
             self.started = true;
-            self.free.insert(0, SIZE);
+            self.cap = cap.max(1);
+            self.free.insert(0, self.cap);
         }
         if let Some(h) = self.homes.get_mut(&key) {
             h.refs += 1;
             self.slots.insert(index, key);
             return Some(h.off);
         }
-        if key.len == 0 || key.len > MOST {
+        let most = self.cap / 4;
+        if key.len == 0 || key.len > most {
             return None;
         }
         let off = crate::arena::take(&mut self.free, key.span(), 256)?;
@@ -301,6 +324,7 @@ impl VulkanBackend {
             }
             return;
         }
+        let pool_cap = exact_pool_bytes(crate::arena::detected_vram_bytes());
         if self.exact_buf.is_none() {
             let usage = vk::BufferUsageFlags::STORAGE_BUFFER
                 | vk::BufferUsageFlags::UNIFORM_BUFFER
@@ -308,7 +332,7 @@ impl VulkanBackend {
                 | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER
                 | vk::BufferUsageFlags::TRANSFER_DST
                 | vk::BufferUsageFlags::TRANSFER_SRC;
-            match self.d.buffer(SIZE, usage, false) {
+            match self.d.buffer(pool_cap, usage, false) {
                 Ok(b) => self.exact_buf = Some(b),
                 Err(e) => {
                     self.fail("buffer view not on 4 bytes: no buffer for copies (null)", || e);
@@ -316,7 +340,7 @@ impl VulkanBackend {
                 }
             }
         }
-        let Some(off) = self.exact.attach(index, key, self.serial + 1) else {
+        let Some(off) = self.exact.attach_with_cap(index, key, self.serial + 1, pool_cap) else {
             self.fail("buffer view not on 4 bytes without room for a copy (null)", || format!("{:#x} len {}", key.addr, key.len));
             return;
         };
@@ -568,5 +592,17 @@ mod tests {
         assert_eq!(exact_copy_plan(&[(64, 0), (32, 64)], 128, 128), Some((0, true)));
         // Empty spans handled by caller.
         assert_eq!(exact_copy_plan(&[], 100, 100), None);
+    }
+
+    #[test]
+    fn exact_pool_bytes_scales_with_physical_vram() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        assert_eq!(exact_pool_bytes(4 * GIB), 32 * MIB);
+        assert_eq!(exact_pool_bytes(6 * GIB), 32 * MIB);
+        assert_eq!(exact_pool_bytes(8 * GIB), 64 * MIB);
+        assert_eq!(exact_pool_bytes(10 * GIB), 128 * MIB);
+        assert_eq!(exact_pool_bytes(16 * GIB), 256 * MIB);
+        assert_eq!(exact_pool_bytes(0), 256 * MIB);
     }
 }
