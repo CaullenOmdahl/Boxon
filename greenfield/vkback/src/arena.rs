@@ -787,13 +787,6 @@ impl crate::VulkanBackend {
                 }
                 Got::Own => return None,
                 Got::Wait(s) => {
-                    if self.live && !is_target {
-                        self.note(
-                            "image memory bypassed fresh arena block wait (using own memory until spare ready)",
-                            || format!("serial {s}"),
-                        );
-                        return None;
-                    }
                     if !self.wait_fresh(s, "image memory waited for a fresh arena block (GPU past a submission made after its allocation)") {
                         // Safe fallback: memory of its own, which waits the same way (`own_memory`).
                         return None;
