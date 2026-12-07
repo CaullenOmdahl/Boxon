@@ -4,7 +4,7 @@
 
 use super::*;
 
-const PARALLEL_SLOTS_MIN: usize = 512;
+const PARALLEL_SLOTS_MIN: usize = 128;
 const MAX_PREP_THREADS: usize = 12;
 const MAX_PREP_WORKERS: usize = MAX_PREP_THREADS - 1;
 
@@ -123,7 +123,7 @@ impl Live {
                 && self.be.slot_dbg.is_empty()
             {
                 let avail = std::thread::available_parallelism().map_or(MAX_PREP_THREADS, |n| n.get()).clamp(2, MAX_PREP_THREADS);
-                let threads = (slots.len() / 512).clamp(2, avail);
+                let threads = (slots.len() / 128).clamp(2, avail);
                 let fast_aside = self.be.can_fast_aside_buf();
                 self.be.stride_zeros_owed();
                 let tp = crate::tick::Tick::now();
@@ -203,7 +203,10 @@ impl Live {
         let total_null: usize = chunks.iter().map(|c| c.null_count).sum();
         let total_null_already: usize = chunks.iter().map(|c| c.null_already_count).sum();
         let total_fb: usize = chunks.iter().map(|c| c.fallback_count).sum();
-        let total_fb_uav_tex: usize = chunks.iter().map(|c| c.fb_uav_tex).sum();
+        let total_fb_uav_depth: usize = chunks.iter().map(|c| c.fb_uav_depth).sum();
+        let total_fb_uav_target: usize = chunks.iter().map(|c| c.fb_uav_target).sum();
+        let total_fb_uav_no_view: usize = chunks.iter().map(|c| c.fb_uav_no_view).sum();
+        let total_fb_uav_other: usize = chunks.iter().map(|c| c.fb_uav_other).sum();
         let total_fb_tex_miss: usize = chunks.iter().map(|c| c.fb_tex_miss).sum();
         let total_fb_buf_no_idx: usize = chunks.iter().map(|c| c.fb_buf_no_idx).sum();
         let total_fb_buf_hook: usize = chunks.iter().map(|c| c.fb_buf_hook).sum();
@@ -217,7 +220,10 @@ impl Live {
         self.be.pf_count_n("slots: items Null (count only)", total_null as u64);
         self.be.pf_count_n("slots: items NullAlready (count only)", total_null_already as u64);
         self.be.pf_count_n("slots: items Fallback (count only)", total_fb as u64);
-        self.be.pf_count_n("slots: fb_uav_tex (count only)", total_fb_uav_tex as u64);
+        self.be.pf_count_n("slots: fb_uav_depth (count only)", total_fb_uav_depth as u64);
+        self.be.pf_count_n("slots: fb_uav_target (count only)", total_fb_uav_target as u64);
+        self.be.pf_count_n("slots: fb_uav_no_view (count only)", total_fb_uav_no_view as u64);
+        self.be.pf_count_n("slots: fb_uav_other (count only)", total_fb_uav_other as u64);
         self.be.pf_count_n("slots: fb_tex_miss (count only)", total_fb_tex_miss as u64);
         self.be.pf_count_n("slots: fb_buf_no_idx (count only)", total_fb_buf_no_idx as u64);
         self.be.pf_count_n("slots: fb_buf_hook (count only)", total_fb_buf_hook as u64);
@@ -237,8 +243,8 @@ impl Live {
             let items = &chunk.items;
             let m = items.len();
             for (ii, item) in items.iter().enumerate() {
-                if ii + 8 < m {
-                    let na = match items[ii + 8] {
+                if ii + 24 < m {
+                    let na = match items[ii + 24] {
                         ChunkItem::Buf { addr, .. }
                         | ChunkItem::Tex { addr, .. }
                         | ChunkItem::Null { addr, .. }
@@ -261,9 +267,6 @@ impl Live {
                         if clear_img && self.be.image_slots.remove(fidx) {
                             self.be.slot_set(fidx, None);
                             self.be.show_image(fidx, None);
-                        }
-                        if self.be.stride_owed.is_some() {
-                            self.be.stride_zeros_owed();
                         }
                         self.be.view_addr.insert_at(addr, cache_idx, buf_addr);
                         if cbv {
@@ -304,13 +307,13 @@ impl Live {
                             }
                         } else {
                             self.slot_read_one(&SlotRead { addr, words }, seq);
+                            if self.be.stride_owed.is_some() {
+                                self.be.stride_zeros_owed();
+                            }
                         }
                     }
                     ChunkItem::NullPresharded { addr, fidx, cache_fast, words, kind } => {
                         job_counts[(fidx as usize) & (crate::descjob::DESC_SHARDS - 1)] += 1;
-                        if self.be.stride_owed.is_some() {
-                            self.be.stride_zeros_owed();
-                        }
                         match kind {
                             NullKind::NotAView => {
                                 if self.be.hot_counts.record_not_a_view() {
@@ -410,6 +413,9 @@ impl Live {
                     }
                     ChunkItem::Fallback { slot_idx, hits_before } => {
                         self.slot_read_one(&slots[slot_idx as usize], seq);
+                        if self.be.stride_owed.is_some() {
+                            self.be.stride_zeros_owed();
+                        }
                         if !self.stale_words.is_empty() || self.be.base_replaced != base_rep0 {
                             hits += hits_before;
                             for (s, cnt) in job_counts.iter().enumerate() {
