@@ -243,6 +243,8 @@ impl Live {
         let mut sample_az = self.be.hot_counts.addr_zero_sampling();
         let mut batched_nav = 0u64;
         let mut batched_az = 0u64;
+        let mut fb_dur = std::time::Duration::ZERO;
+        let mut aside_dur = std::time::Duration::ZERO;
         let mut bailed_at: Option<usize> = None;
 
         'outer: for chunk in chunks.iter_mut() {
@@ -471,6 +473,7 @@ impl Live {
                         sample_az = self.be.hot_counts.addr_zero_sampling();
                     }
                     ChunkItem::Fallback { slot_idx, hits_before } => {
+                        let tf = crate::tick::Tick::now();
                         self.slot_read_one(&slots[slot_idx as usize], seq);
                         retry_empty = self.be.slot_retry.is_empty();
                         sample_nav = self.be.hot_counts.not_a_view_sampling();
@@ -478,19 +481,24 @@ impl Live {
                         if self.be.stride_owed.is_some() {
                             self.be.stride_zeros_owed();
                         }
+                        fb_dur += tf.elapsed();
                         if !self.stale_words.is_empty() || self.be.base_replaced != base_rep0 {
                             hits += hits_before;
                             for (s, cnt) in job_counts.iter().enumerate() {
                                 chunk.sharded[s].truncate(*cnt);
                             }
+                            let ta = crate::tick::Tick::now();
                             self.be.aside.get_mut().extend_sharded(std::mem::take(&mut chunk.sharded));
+                            aside_dur += ta.elapsed();
                             bailed_at = Some(slot_idx as usize + 1);
                             break 'outer;
                         }
                     }
                 }
             }
+            let ta = crate::tick::Tick::now();
             self.be.aside.get_mut().extend_sharded(std::mem::take(&mut chunk.sharded));
+            aside_dur += ta.elapsed();
             hits += chunk.hits;
         }
         self.be.slot_writes.0 += batched_bufs;
@@ -501,7 +509,15 @@ impl Live {
         if batched_az > 0 {
             self.be.hot_counts.add_addr_zero_extra(batched_az);
         }
+        let ta = crate::tick::Tick::now();
         self.be.flush_aside_batch();
+        aside_dur += ta.elapsed();
+        if !fb_dur.is_zero() {
+            self.be.pf_add("slots:  commit: fallback (slot_read_one)", fb_dur);
+        }
+        if !aside_dur.is_zero() {
+            self.be.pf_add("slots:  commit: aside extend+flush", aside_dur);
+        }
         self.ev_counts[6] += hits;
         if let Some(next) = bailed_at {
             if next < slots.len() {
