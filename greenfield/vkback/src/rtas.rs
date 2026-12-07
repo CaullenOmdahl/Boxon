@@ -351,6 +351,29 @@ impl RtasPool {
         }
     }
 
+    pub(crate) fn clear_structure_view(&mut self, slot: u32) -> bool {
+        self.structure_views.remove(&slot).is_some()
+    }
+
+    pub(crate) fn replace_tlas_address(&mut self, old_da: u64, new_da: u64) -> Vec<u32> {
+        if old_da == 0 || old_da == new_da {
+            return Vec::new();
+        }
+        for da in self.guest_tlas.values_mut() {
+            if *da == old_da {
+                *da = new_da;
+            }
+        }
+        let mut slots = Vec::new();
+        for b in self.structure_views.values_mut() {
+            if b.tlas_device_address == old_da {
+                b.tlas_device_address = new_da;
+                slots.push(b.slot);
+            }
+        }
+        slots
+    }
+
     pub(crate) fn slots_for_guest_tlas(&self, guest_va: u64) -> Vec<u32> {
         self.structure_views
             .values()

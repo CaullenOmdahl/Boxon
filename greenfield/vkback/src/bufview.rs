@@ -43,7 +43,9 @@ impl VulkanBackend {
         Ok(())
     }
 
-    /// Writes `tlas_addr` (0 = null) to binding 7 (`AS_BINDING`) at heap slot `index`.
+    /// Writes `tlas_addr` (0 = null) to binding 7 (`AS_BINDING`) at heap slot `index` in GPU setup
+    /// command order so live descriptor buffers never swap in an unsubmitted TLAS address ahead of
+    /// in-flight work.
     pub(crate) fn write_as_slot(&mut self, index: u32, tlas_addr: u64) {
         let Some((boff, dsz, cnt)) = self.rtas.desc_layout() else {
             return;
@@ -52,7 +54,17 @@ impl VulkanBackend {
             return;
         }
         let blob = as_blob(&self.dbx, dsz, tlas_addr);
-        self.queue_write(self.dbuf0.buf, boff + u64::from(index) * dsz, &blob);
+        let dbuf = self.dbuf0.buf;
+        let off = boff + u64::from(index) * dsz;
+        let _ = self.record_setup(|d, cb| unsafe {
+            d.dev.cmd_update_buffer(cb, dbuf, off, &blob);
+            let b = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .dst_access_mask(vk::AccessFlags2::DESCRIPTOR_BUFFER_READ_EXT | vk::AccessFlags2::MEMORY_READ)];
+            d.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&b));
+        });
     }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn write_buffer_view(&mut self, index: u32, slot_addr: u64, srv: bool, base: u64, rsize: u64, format: u32, first: u64, num: u64, stride: u32, raw: bool) {

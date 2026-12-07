@@ -121,7 +121,14 @@ impl LiveRtasState {
             h.last_used_frame = frame;
             return Some(h.device_address);
         }
-        self.guest_blas_alias.get(&guest_va).copied()
+        let da = self.guest_blas_alias.get(&guest_va).copied()?;
+        for h in self.guest_blas.values_mut() {
+            if h.device_address == da {
+                h.last_used_frame = frame;
+                break;
+            }
+        }
+        Some(da)
     }
 
     pub(crate) fn evict_stale_blas(
@@ -538,23 +545,23 @@ impl VulkanBackend {
                 &mut sizes,
             );
         }
-        let need_bytes = sizes.acceleration_structure_size.max(256);
+        let alloc_bytes = sizes.acceleration_structure_size.max(64 << 10).next_power_of_two();
         let align = self.rtas.scratch_min_alignment;
         let Ok(scratch_addr) = self.rtas.live.ensure_scratch(&self.d, align, sizes.build_scratch_size, &mut self.setup_temps) else {
             return;
         };
 
-        let retire_serial = self.serial + 2;
+        let retire_serial = self.serial + 8;
         let mut retire_old: Option<TlasSlot> = None;
         let (tlas_accel, tlas_da) = {
             let ring = self.rtas.live.tlas_rings.entry(dst_va).or_default();
             let slot_idx = if ring.slots.len() < TLAS_RING_SLOTS {
-                let Ok(buf) = self.d.buffer(need_bytes, vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR, false) else {
+                let Ok(buf) = self.d.buffer(alloc_bytes, vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR, false) else {
                     return;
                 };
                 let as_ci = vk::AccelerationStructureCreateInfoKHR::default()
                     .buffer(buf.buf)
-                    .size(need_bytes)
+                    .size(alloc_bytes)
                     .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL);
                 let Ok(accel) = (unsafe { accel_fn.create_acceleration_structure(&as_ci, None) }) else {
                     self.d.free_buf(buf);
@@ -562,18 +569,18 @@ impl VulkanBackend {
                 };
                 let addr_info = vk::AccelerationStructureDeviceAddressInfoKHR::default().acceleration_structure(accel);
                 let device_address = unsafe { accel_fn.get_acceleration_structure_device_address(&addr_info) };
-                ring.slots.push(TlasSlot { buf, accel, device_address, capacity: need_bytes });
+                ring.slots.push(TlasSlot { buf, accel, device_address, capacity: alloc_bytes });
                 ring.slots.len() - 1
             } else {
                 let idx = ring.cursor % ring.slots.len();
                 ring.cursor = idx + 1;
-                if ring.slots[idx].capacity < need_bytes {
-                    let Ok(buf) = self.d.buffer(need_bytes, vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR, false) else {
+                if ring.slots[idx].capacity < sizes.acceleration_structure_size.max(256) {
+                    let Ok(buf) = self.d.buffer(alloc_bytes, vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR, false) else {
                         return;
                     };
                     let as_ci = vk::AccelerationStructureCreateInfoKHR::default()
                         .buffer(buf.buf)
-                        .size(need_bytes)
+                        .size(alloc_bytes)
                         .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL);
                     let Ok(accel) = (unsafe { accel_fn.create_acceleration_structure(&as_ci, None) }) else {
                         self.d.free_buf(buf);
@@ -581,13 +588,15 @@ impl VulkanBackend {
                     };
                     let addr_info = vk::AccelerationStructureDeviceAddressInfoKHR::default().acceleration_structure(accel);
                     let device_address = unsafe { accel_fn.get_acceleration_structure_device_address(&addr_info) };
-                    retire_old = Some(std::mem::replace(&mut ring.slots[idx], TlasSlot { buf, accel, device_address, capacity: need_bytes }));
+                    retire_old = Some(std::mem::replace(&mut ring.slots[idx], TlasSlot { buf, accel, device_address, capacity: alloc_bytes }));
                 }
                 idx
             };
             (ring.slots[slot_idx].accel, ring.slots[slot_idx].device_address)
         };
+        let mut extra_slots = Vec::new();
         if let Some(old) = retire_old {
+            extra_slots = self.rtas.replace_tlas_address(old.device_address, tlas_da);
             self.rtas.queue_retire(retire_serial, old.accel, old.buf.buf, old.buf.mem);
         }
 
@@ -610,7 +619,12 @@ impl VulkanBackend {
             }
         }
         self.rtas.register_guest_tlas(dst_va, tlas_da);
-        let slots = self.rtas.slots_for_guest_tlas(dst_va);
+        let mut slots = self.rtas.slots_for_guest_tlas(dst_va);
+        for s in extra_slots {
+            if !slots.contains(&s) {
+                slots.push(s);
+            }
+        }
         for slot in slots {
             self.write_as_slot(slot, tlas_da);
             self.rtas.live.stats.tlas_slots_updated += 1;

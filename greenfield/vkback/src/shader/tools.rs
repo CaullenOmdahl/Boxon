@@ -548,7 +548,10 @@ impl Tools {
                 }
             }
         }
-        let _ = Command::new(&self.translate_dir).arg(&tin).arg(&tout).output();
+        let mut cmd = Command::new(&self.translate_dir);
+        cmd.arg(&tin).arg(&tout);
+        super::apply_rt_env(&mut cmd);
+        let _ = cmd.output();
         // (dir, hash) of every translated shader
         let mut found = vec![];
         for d in std::fs::read_dir(&tout).into_iter().flatten().flatten() {
@@ -615,7 +618,10 @@ impl Tools {
         std::fs::create_dir_all(&tmp_in).map_err(|e| e.to_string())?;
         let name = format!("{stage}-{hash}.bin");
         std::fs::write(tmp_in.join(&name), container).map_err(|e| format!("{}: {e}", tmp_in.display()))?;
-        let o = Command::new(&self.translate_dir).arg(&tmp_in).arg(&tmp_out).output().map_err(|e| e.to_string())?;
+        let mut cmd = Command::new(&self.translate_dir);
+        cmd.arg(&tmp_in).arg(&tmp_out);
+        super::apply_rt_env(&mut cmd);
+        let o = cmd.output().map_err(|e| e.to_string())?;
         if !o.status.success() {
             return Err(format!("translate-dir: {}", String::from_utf8_lossy(&o.stderr)));
         }

@@ -190,9 +190,20 @@ pub fn tools_fingerprint(translate_dir: &std::path::Path, probe: &std::path::Pat
 /// `Err`: a tool cannot be read or translate-dir does not answer `--fingerprint` (a build from
 /// before it). There is no key to fall back on that would not share a folder between translators,
 /// so the callers refuse to start.
+/// Propagates disabled hardware RT state (`BOXON_RT=0` / `VKB_HW_RT=0` / overlay config) to
+/// `translate-dir` so SPIR-V caches never mix `OpRayQueryKHR` and software-BVH translations.
+pub(crate) fn apply_rt_env(cmd: &mut Command) {
+    if !crate::rtas::hw_rt_enabled() {
+        cmd.env("BOXON_HW_RT_LIFT", "0");
+    }
+}
+
 pub fn cache_folder(translate_dir: &Path, probe: &Path) -> Result<(String, String), String> {
     let build = tools_fingerprint(translate_dir, probe).ok_or_else(|| format!("{} or {} cannot be read", translate_dir.display(), probe.display()))?;
-    let o = Command::new(translate_dir).arg("--fingerprint").output().map_err(|e| format!("{} --fingerprint: {e}", translate_dir.display()))?;
+    let mut cmd = Command::new(translate_dir);
+    cmd.arg("--fingerprint");
+    apply_rt_env(&mut cmd);
+    let o = cmd.output().map_err(|e| format!("{} --fingerprint: {e}", translate_dir.display()))?;
     let said = String::from_utf8_lossy(&o.stdout).trim().to_owned();
     if !o.status.success() || said.is_empty() || !said.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(format!("{} does not answer --fingerprint (built before 2026-11-28? rebuild greenfield/vkback/translate): {}", translate_dir.display(), String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("no output")));

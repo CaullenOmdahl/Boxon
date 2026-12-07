@@ -26,6 +26,7 @@
 BOXON_GPU              option Vulkan device selector (PCI address, UUID, or substring) over [gpu] device in boxon.toml (gpusel.rs)
 BOXON_RT               option 0 = disable ray tracing via overlay/launcher preset (config_overlay.rs)
 BOXON_HW_RT            option 0 = force software BVH traversal instead of hardware VK_KHR_ray_query / RTAS (rtas.rs)
+BOXON_HW_RT_LIFT       option 0 = disable BVH loop lifting to VK_KHR_ray_query in vkshader (rayquery.rs, shader.rs)
 VKB_HW_RT              option 0 = force software BVH traversal instead of hardware VK_KHR_ray_query / RTAS (rtas.rs)
 VKB_STRICT             option 1 = every rule-32 error (umem loud.rs, boxon-hle loud.rs) aborts with its line and a stack; gates run once per branch with it (AGENTS.md rule 32d)
 VKB_FILL_PARTIAL       ab     0 = a texture fill is refused whole while any page of its memory is not mapped, instead of zeros there (fill.rs, vram-3)

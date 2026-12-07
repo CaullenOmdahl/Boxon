@@ -2817,11 +2817,31 @@ impl<'a> Lower<'a> {
     fn run(mut self, counted: bool) -> Result<Lowered, Stop> {
         let p = self.x.p;
         self.find_coherent();
+        let lifted_loops = super::rayquery::find_liftable_bvh_loops(
+            p,
+            self.x.native,
+            self.x.res,
+            self.x.st,
+        );
+        let mut lifted_body: HashSet<usize> = HashSet::new();
+        let mut skipped_blocks: HashSet<usize> = HashSet::new();
+        for l in lifted_loops.values() {
+            lifted_body.extend(&l.body);
+            for &b in &l.body {
+                if b != l.header {
+                    skipped_blocks.insert(b);
+                }
+            }
+            skipped_blocks.extend(&l.skipped_trampolines);
+        }
         let order = crate::ir::reverse_postorder(&p.blocks);
         for (n, &b) in order.iter().enumerate() {
             self.rpo[b] = n;
         }
         for (n, &b) in order.iter().enumerate() {
+            if skipped_blocks.contains(&b) {
+                continue;
+            }
             self.block[b] = Some(if n == 0 {
                 self.s.entry
             } else {
@@ -2830,6 +2850,9 @@ impl<'a> Lower<'a> {
         }
         // Loop headers count iterations (`LOOP_LIMIT`).
         for &b in &order {
+            if lifted_body.contains(&b) || skipped_blocks.contains(&b) {
+                continue;
+            }
             let header = p.blocks[b]
                 .preds
                 .iter()
@@ -2853,6 +2876,9 @@ impl<'a> Lower<'a> {
             self.dispatch_threads_prologue(&order);
         }
         for &b in &order {
+            if skipped_blocks.contains(&b) {
+                continue;
+            }
             self.cur = self.block[b].expect("reachable");
             self.cur_ir = b;
             let preds: Vec<usize> = p.blocks[b]
@@ -2862,6 +2888,12 @@ impl<'a> Lower<'a> {
                 .filter(|&q| self.block[q].is_some())
                 .collect();
             self.exported[b] = !preds.is_empty() && preds.iter().all(|&q| self.exported_out(q));
+            if let Some(lifted) = lifted_loops.get(&b) {
+                let offset = p.blocks[b].offset;
+                self.lift_bvh_loop(lifted)
+                    .map_err(|w| unsupported(offset, w))?;
+                continue;
+            }
             for (i, phi) in p.blocks[b].phis.iter().enumerate() {
                 let val = match phi.reg {
                     Reg::S(c) if c == EXEC || c == EXEC + 1 => Val::Missing("a lane mask"),
@@ -2935,6 +2967,64 @@ impl<'a> Lower<'a> {
             user_data,
             samplers: self.samplers,
         })
+    }
+
+    fn lift_bvh_loop(&mut self, lifted: &super::rayquery::LiftedLoop) -> Result<(), Why> {
+        use super::rayquery::{LiftedOut, emit_heap_tlas_handle, emit_inline_ray_query};
+        let slot = self.heap_index(lifted.tlas_load_site, 0, false)?;
+        let tlas_handle = emit_heap_tlas_handle(&mut self.s, self.cur, slot);
+        let orig_i = [
+            self.i32_of(lifted.origin[0])?,
+            self.i32_of(lifted.origin[1])?,
+            self.i32_of(lifted.origin[2])?,
+        ];
+        let dir_i = [
+            self.i32_of(lifted.direction[0])?,
+            self.i32_of(lifted.direction[1])?,
+            self.i32_of(lifted.direction[2])?,
+        ];
+        let tmax_i = self.i32_of(lifted.t_max)?;
+        let origin = [
+            self.as_float(orig_i[0]),
+            self.as_float(orig_i[1]),
+            self.as_float(orig_i[2]),
+        ];
+        let direction = [
+            self.as_float(dir_i[0]),
+            self.as_float(dir_i[1]),
+            self.as_float(dir_i[2]),
+        ];
+        let t_min = self.s.m.f32(0);
+        let t_max = self.as_float(tmax_i);
+        let ray_flags = self.s.m.i32(lifted.ray_flags);
+        let instance_mask = self.s.m.i32(0xff);
+        let (merge_bb, rq) = emit_inline_ray_query(
+            &mut self.s,
+            self.cur,
+            tlas_handle,
+            ray_flags,
+            instance_mask,
+            origin,
+            t_min,
+            direction,
+            t_max,
+        );
+        self.cur = merge_bb;
+        for &(ir_val, kind) in &lifted.outputs {
+            let val = match kind {
+                LiftedOut::Status => Val::I32(rq.status),
+                LiftedOut::HitT => Val::I32(self.as_int(rq.t)),
+                LiftedOut::Zero => Val::I32(self.s.m.i32(0)),
+                LiftedOut::PassThrough(ext_v) => self.get(ext_v)?,
+            };
+            self.vals.insert(ir_val, val);
+        }
+        self.tail[lifted.header] = Some(merge_bb);
+        self.tail[lifted.exit_pred] = Some(merge_bb);
+        let next_bb = self.block[lifted.next_ir].expect("reachable");
+        self.enter_loop(lifted.header, lifted.next_ir, merge_bb);
+        self.s.m.terminate(merge_bb, Term::Br(next_bb));
+        Ok(())
     }
 
     fn exported_out(&self, b: usize) -> bool {

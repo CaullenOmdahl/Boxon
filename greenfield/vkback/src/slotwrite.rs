@@ -197,6 +197,9 @@ impl VulkanBackend {
                     // left the slot's twin and stride entries, so a nulled slot that had shown a
                     // depth texture's twin still marked the twin written at every read.
                     self.slot_reset(index);
+                    if self.rtas.clear_structure_view(index) {
+                        self.write_as_slot(index, 0);
+                    }
                     self.write_null_slot(index);
                 }
             }
@@ -269,6 +272,18 @@ impl VulkanBackend {
         // that cannot be made below reads as null, not as the slot's previous view, as boxon-gpu-vk's
         // `HostHeap::make_at` (descriptor/host.rs: `if kept.is_none() { null_for(view, ..) }`).
         self.slot_reset(index);
+        if self.rtas.clear_structure_view(index)
+            && !matches!(
+                view,
+                View::Shader { desc: Some(d), .. } if d[1] == viewdesc::SRV_STRUCTURE
+            )
+            && !matches!(
+                view,
+                View::Placed { unordered: false, desc: d, .. } if d[1] == viewdesc::SRV_STRUCTURE
+            )
+        {
+            self.write_as_slot(index, 0);
+        }
         let mut slot_inner = || -> Exit {
         self.slot_writes.0 += 1;
         // Replay statistics only: a set of every slot ever written was a cache miss per write live.
@@ -727,6 +742,9 @@ impl VulkanBackend {
                 }
             } else {
                 self.slot_reset(index);
+                if self.rtas.clear_structure_view(index) {
+                    self.write_as_slot(index, 0);
+                }
                 self.write_null_slot(index);
                 self.stride_zeros_owed();
             }

@@ -598,4 +598,312 @@ void main() {
             pool.destroy_all(&d.dev, &accel_fn);
         }
     }
+
+    fn compile_dbuf_ray_query_test_spirv(use_const0: bool, use_nonuniform: bool) -> Vec<u32> {
+        let idx_expr = if use_const0 {
+            "0u"
+        } else if use_nonuniform {
+            "nonuniformEXT(as_slot)"
+        } else {
+            "as_slot"
+        };
+        let src = format!(r#"
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_nonuniform_qualifier : require
+
+layout(local_size_x = 1) in;
+layout(push_constant) uniform PC {{ uint as_slot; uint out_slot; }};
+layout(set = 0, binding = 7) uniform accelerationStructureEXT u_as[];
+
+struct RayResult {{
+    uint status;
+    float t;
+    float u;
+    float v;
+}};
+
+layout(std430, set = 0, binding = 4) writeonly buffer OutBuf {{
+    RayResult results[3];
+}} u_out[];
+
+void main() {{
+    vec3 origins[3] = vec3[3](vec3(0.0), vec3(0.0), vec3(0.0));
+    vec3 dirs[3] = vec3[3](vec3(0.0, 0.0, 1.0), vec3(0.0, 0.0, -1.0), vec3(0.0, 0.0, 1.0));
+    for (uint i = 0u; i < 3u; ++i) {{
+        rayQueryEXT rq;
+        rayQueryInitializeEXT(rq, u_as[{idx_expr}], gl_RayFlagsOpaqueEXT, 0xFFu, origins[i], 0.0, dirs[i], 10.0);
+        uint steps = 0u;
+        while (rayQueryProceedEXT(rq)) {{
+            steps += 1u;
+            if (steps >= 4096u) {{
+                rayQueryTerminateEXT(rq);
+                break;
+            }}
+        }}
+        uint st = rayQueryGetIntersectionTypeEXT(rq, true);
+        if (st != gl_RayQueryCommittedIntersectionNoneEXT) {{
+            float t = rayQueryGetIntersectionTEXT(rq, true);
+            vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+            u_out[out_slot].results[i] = RayResult(1u, t, bary.x, bary.y);
+        }} else {{
+            u_out[out_slot].results[i] = RayResult(0u, 10.0, 0.0, 0.0);
+        }}
+    }}
+}}
+"#);
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let uniq = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = std::env::temp_dir().join(format!("vkback_dbuf_rq_{}_{}.comp", std::process::id(), uniq));
+        let spv = std::env::temp_dir().join(format!("vkback_dbuf_rq_{}_{}.spv", std::process::id(), uniq));
+        std::fs::write(&tmp, src).expect("write temp glsl");
+        let out = std::process::Command::new("glslc")
+            .args(["--target-env=vulkan1.3", "-O", "-o"])
+            .arg(&spv)
+            .arg(&tmp)
+            .output()
+            .expect("invoke glslc");
+        let _ = std::fs::remove_file(&tmp);
+        assert!(out.status.success(), "glslc failed: {}", String::from_utf8_lossy(&out.stderr));
+        let bytes = std::fs::read(&spv).expect("read compiled spv");
+        let _ = std::fs::remove_file(&spv);
+        bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+    }
+
+    #[test]
+    #[ignore = "GPU"]
+    fn gpu_radv_descriptor_buffer_ray_query() {
+        let d = Dev::new().expect("Dev::new on host GPU");
+        assert!(RtasPool::is_supported(&d));
+        let accel_fn = ash::khr::acceleration_structure::Device::new(&d.instance, &d.dev);
+        let dbx = ash::ext::descriptor_buffer::Device::new(&d.instance, &d.dev);
+        let align = RtasPool::query_min_scratch_alignment(&d.instance, d.phys);
+        let mut pool = RtasPool::new(align);
+
+        let (mem, root_ptr) = build_synthetic_console_bvh_at_z2();
+        let key = BlasKey {
+            guest_va: 0x1_0000_0000,
+            byte_len: mem.len() as u64,
+            content_hash: 0x5555_aaaa_1234_5678,
+            allow_update: false,
+        };
+        let tlas = unsafe {
+            lift_console_bvh_to_tlas(&d, &accel_fn, &mut pool, key, &mem, root_ptr, 1, 1)
+                .expect("lift succeeds")
+                .expect("tlas created")
+        };
+
+        let heap_slots = crate::RAW_TWIN.max(64);
+        let layout = crate::layout::make(&d, heap_slots).expect("layout::make");
+        let [l0, _] = layout.sets;
+        let mut props = vk::PhysicalDeviceDescriptorBufferPropertiesEXT::default();
+        let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut props);
+        unsafe { d.instance.get_physical_device_properties2(d.phys, &mut p2) };
+        let as_dsz = props.acceleration_structure_descriptor_size as u64;
+        let ssbo_dsz = props.storage_buffer_descriptor_size as u64;
+        let as_boff = unsafe { dbx.get_descriptor_set_layout_binding_offset(l0, crate::layout::AS_BINDING) };
+        let ssbo_boff = unsafe { dbx.get_descriptor_set_layout_binding_offset(l0, 4) };
+        let size0 = unsafe { dbx.get_descriptor_set_layout_size(l0) };
+        let dbuf0 = d.buffer(size0, vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT | vk::BufferUsageFlags::TRANSFER_DST, false).expect("dbuf0");
+        let dbuf1 = d.buffer(2048 * props.sampler_descriptor_size as u64, vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT | vk::BufferUsageFlags::TRANSFER_DST, false).expect("dbuf1");
+
+        let valid_blob = crate::bufview::as_blob(&dbx, as_dsz, tlas.device_address);
+        let null_blob = crate::bufview::as_blob(&dbx, as_dsz, 0);
+        eprintln!(
+            "dbuf0={:#x} size0={size0} as_boff={as_boff} as_dsz={as_dsz} ssbo_boff={ssbo_boff} ssbo_dsz={ssbo_dsz} tlas_da={:#x} valid_blob={:02x?} null_blob={:02x?}",
+            dbuf0.addr, tlas.device_address, &valid_blob[..], &null_blob[..]
+        );
+
+        let out_bytes = (std::mem::size_of::<GpuRayResult>() * 3) as u64;
+        let out_buf = d.buffer(out_bytes, vk::BufferUsageFlags::STORAGE_BUFFER, true).expect("out_buf");
+        let mut ssbo_blob = vec![0u8; ssbo_dsz as usize];
+        let addr_info = vk::DescriptorAddressInfoEXT::default().address(out_buf.addr).range(out_bytes);
+        let ssbo_get = vk::DescriptorGetInfoEXT::default().ty(vk::DescriptorType::STORAGE_BUFFER).data(vk::DescriptorDataEXT { p_storage_buffer: &addr_info });
+        unsafe { dbx.get_descriptor(&ssbo_get, &mut ssbo_blob) };
+
+        let spv_const0 = compile_dbuf_ray_query_test_spirv(true, false);
+        let spv_uniform = compile_dbuf_ray_query_test_spirv(false, false);
+        let spv_nonuniform = compile_dbuf_ray_query_test_spirv(false, true);
+        unsafe {
+            d.one_shot(|cb| {
+                d.dev.cmd_fill_buffer(cb, dbuf0.buf, as_boff, as_dsz * 8, 0);
+                let fill_b = vk::MemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE);
+                d.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&[fill_b]));
+                d.dev.cmd_update_buffer(cb, dbuf0.buf, as_boff, &valid_blob);
+                d.dev.cmd_update_buffer(cb, dbuf0.buf, as_boff + as_dsz, &null_blob);
+                d.dev.cmd_update_buffer(cb, dbuf0.buf, ssbo_boff, &ssbo_blob);
+                let b = vk::MemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    .dst_access_mask(vk::AccessFlags2::DESCRIPTOR_BUFFER_READ_EXT | vk::AccessFlags2::MEMORY_READ);
+                d.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&[b]));
+            }).expect("init dbuf0");
+
+            let entry = std::ffi::CString::new("main").unwrap();
+            let make_pipe = |spv: &[u32]| {
+                let shader = d.dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(spv), None).expect("shader");
+                let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(shader).name(&entry);
+                let pipe = d.dev.create_compute_pipelines(
+                    vk::PipelineCache::null(),
+                    &[vk::ComputePipelineCreateInfo::default().flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT).stage(stage).layout(layout.pipe)],
+                    None,
+                ).expect("pipeline")[0];
+                (shader, pipe)
+            };
+            let run_case = |label: &str, pipe: vk::Pipeline, as_slot: u32| {
+                std::ptr::write_bytes(out_buf.ptr, 0, out_bytes as usize);
+                let res = d.one_shot(|cb| {
+                    let infos = [
+                        vk::DescriptorBufferBindingInfoEXT::default().address(dbuf0.addr).usage(vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT),
+                        vk::DescriptorBufferBindingInfoEXT::default().address(dbuf1.addr).usage(vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT),
+                    ];
+                    d.dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe);
+                    dbx.cmd_bind_descriptor_buffers(cb, &infos);
+                    dbx.cmd_set_descriptor_buffer_offsets(cb, vk::PipelineBindPoint::COMPUTE, layout.pipe, 0, &[0, 1], &[0, 0]);
+                    let pc = [as_slot, 0u32];
+                    let pc_bytes: &[u8] = std::slice::from_raw_parts(pc.as_ptr() as *const u8, 8);
+                    d.dev.cmd_push_constants(cb, layout.pipe, vk::ShaderStageFlags::ALL, 0, pc_bytes);
+                    d.dev.cmd_dispatch(cb, 1, 1, 1);
+                });
+                let got = std::slice::from_raw_parts(out_buf.ptr as *const GpuRayResult, 3).to_vec();
+                eprintln!("{label} (slot={as_slot}): res={res:?} got={got:?}");
+                (res, got)
+            };
+
+            let (s0, p0) = make_pipe(&spv_const0);
+            let (s1, p1) = make_pipe(&spv_uniform);
+            let (s2, p2) = make_pipe(&spv_nonuniform);
+
+            for (label, p) in [("const0 valid", p0), ("uniform valid", p1), ("nonuniform valid", p2)] {
+                let (res, got) = run_case(label, p, 0);
+                res.expect(label);
+                assert_eq!(got[0].status, 1, "{label} hit status: {got:?}");
+                assert!((got[0].t - 2.0).abs() < 1e-3, "{label} hit t: {got:?}");
+                assert_eq!(got[1].status, 0, "{label} miss status: {got:?}");
+            }
+            let (res_null, got_null) = run_case("uniform null", p1, 1);
+            res_null.expect("uniform null");
+            assert_eq!(got_null[0].status, 0, "null AS should miss: {got_null:?}");
+
+            for (s, p) in [(s0, p0), (s1, p1), (s2, p2)] {
+                d.dev.destroy_pipeline(p, None);
+                d.dev.destroy_shader_module(s, None);
+            }
+            d.dev.destroy_pipeline_layout(layout.pipe, None);
+            d.dev.destroy_descriptor_set_layout(layout.sets[0], None);
+            d.dev.destroy_descriptor_set_layout(layout.sets[1], None);
+            d.free_buf(out_buf);
+            d.free_buf(dbuf0);
+            d.free_buf(dbuf1);
+            tlas.destroy(&d.dev, &accel_fn);
+            pool.destroy_all(&d.dev, &accel_fn);
+        }
+    }
+
+    #[test]
+    #[ignore = "GPU"]
+    fn gpu_radv_umem_descriptor_buffer_ray_query() {
+        let m = std::sync::Arc::new(
+            umem::Memory::new(umem::Config {
+                full_features: true,
+                vram_headroom: 512 << 20,
+                ..Default::default()
+            })
+            .expect("umem::Memory::new"),
+        );
+        let d = Dev::from_umem(m).expect("Dev::from_umem");
+        assert!(RtasPool::is_supported(&d));
+        let accel_fn = ash::khr::acceleration_structure::Device::new(&d.instance, &d.dev);
+        let dbx = ash::ext::descriptor_buffer::Device::new(&d.instance, &d.dev);
+        let align = RtasPool::query_min_scratch_alignment(&d.instance, d.phys);
+        let mut pool = RtasPool::new(align);
+
+        let (mem, root_ptr) = build_synthetic_console_bvh_at_z2();
+        let key = BlasKey {
+            guest_va: 0x1_0000_0000,
+            byte_len: mem.len() as u64,
+            content_hash: 0x5555_aaaa_1234_5678,
+            allow_update: false,
+        };
+        let tlas = unsafe {
+            lift_console_bvh_to_tlas(&d, &accel_fn, &mut pool, key, &mem, root_ptr, 1, 1)
+                .expect("lift succeeds")
+                .expect("tlas created")
+        };
+
+        let heap_slots = crate::RAW_TWIN.max(64);
+        let layout = crate::layout::make(&d, heap_slots).expect("layout::make");
+        let [l0, _] = layout.sets;
+        let mut props = vk::PhysicalDeviceDescriptorBufferPropertiesEXT::default();
+        let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut props);
+        unsafe { d.instance.get_physical_device_properties2(d.phys, &mut p2) };
+        let as_dsz = props.acceleration_structure_descriptor_size as u64;
+        let ssbo_dsz = props.storage_buffer_descriptor_size as u64;
+        let as_boff = unsafe { dbx.get_descriptor_set_layout_binding_offset(l0, crate::layout::AS_BINDING) };
+        let ssbo_boff = unsafe { dbx.get_descriptor_set_layout_binding_offset(l0, 4) };
+        let size0 = unsafe { dbx.get_descriptor_set_layout_size(l0) };
+        let dbuf0 = d.buffer_bar(size0, vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT | vk::BufferUsageFlags::TRANSFER_DST).expect("dbuf0 bar");
+        let dbuf1 = d.buffer_bar(2048 * props.sampler_descriptor_size as u64, vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT | vk::BufferUsageFlags::TRANSFER_DST).expect("dbuf1 bar");
+
+        let slot = 1_500_000u32;
+        let valid_blob = crate::bufview::as_blob(&dbx, as_dsz, tlas.device_address);
+        let out_bytes = (std::mem::size_of::<GpuRayResult>() * 3) as u64;
+        let out_buf = d.buffer(out_bytes, vk::BufferUsageFlags::STORAGE_BUFFER, true).expect("out_buf");
+        let mut ssbo_blob = vec![0u8; ssbo_dsz as usize];
+        let addr_info = vk::DescriptorAddressInfoEXT::default().address(out_buf.addr).range(out_bytes);
+        let ssbo_get = vk::DescriptorGetInfoEXT::default().ty(vk::DescriptorType::STORAGE_BUFFER).data(vk::DescriptorDataEXT { p_storage_buffer: &addr_info });
+        unsafe { dbx.get_descriptor(&ssbo_get, &mut ssbo_blob) };
+
+        unsafe {
+            std::ptr::write_bytes(dbuf0.ptr.add(as_boff as usize + slot as usize * as_dsz as usize), 0, as_dsz as usize);
+            std::ptr::copy_nonoverlapping(valid_blob.as_ptr(), dbuf0.ptr.add(as_boff as usize + slot as usize * as_dsz as usize), valid_blob.len());
+            std::ptr::copy_nonoverlapping(ssbo_blob.as_ptr(), dbuf0.ptr.add(ssbo_boff as usize), ssbo_blob.len());
+            std::ptr::write_bytes(out_buf.ptr, 0, out_bytes as usize);
+        }
+
+        let spv = compile_dbuf_ray_query_test_spirv(false, false);
+        unsafe {
+            let shader = d.dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&spv), None).expect("shader");
+            let entry = std::ffi::CString::new("main").unwrap();
+            let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(shader).name(&entry);
+            let pipe = d.dev.create_compute_pipelines(
+                vk::PipelineCache::null(),
+                &[vk::ComputePipelineCreateInfo::default().flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT).stage(stage).layout(layout.pipe)],
+                None,
+            ).expect("pipeline")[0];
+
+            d.one_shot(|cb| {
+                let infos = [
+                    vk::DescriptorBufferBindingInfoEXT::default().address(dbuf0.addr).usage(vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT),
+                    vk::DescriptorBufferBindingInfoEXT::default().address(dbuf1.addr).usage(vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT),
+                ];
+                d.dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe);
+                dbx.cmd_bind_descriptor_buffers(cb, &infos);
+                dbx.cmd_set_descriptor_buffer_offsets(cb, vk::PipelineBindPoint::COMPUTE, layout.pipe, 0, &[0, 1], &[0, 0]);
+                let pc = [slot, 0u32];
+                let pc_bytes: &[u8] = std::slice::from_raw_parts(pc.as_ptr() as *const u8, 8);
+                d.dev.cmd_push_constants(cb, layout.pipe, vk::ShaderStageFlags::ALL, 0, pc_bytes);
+                d.dev.cmd_dispatch(cb, 1, 1, 1);
+            }).expect("umem direct dbuf ray_query");
+            let got = std::slice::from_raw_parts(out_buf.ptr as *const GpuRayResult, 3);
+            eprintln!("umem direct dbuf (slot={slot}): {got:?}");
+            assert_eq!(got[0].status, 1, "expected hit: {got:?}");
+
+            d.dev.destroy_pipeline(pipe, None);
+            d.dev.destroy_shader_module(shader, None);
+            d.dev.destroy_pipeline_layout(layout.pipe, None);
+            d.dev.destroy_descriptor_set_layout(layout.sets[0], None);
+            d.dev.destroy_descriptor_set_layout(layout.sets[1], None);
+            d.free_buf(out_buf);
+            d.free_buf(dbuf0);
+            d.free_buf(dbuf1);
+            tlas.destroy(&d.dev, &accel_fn);
+            pool.destroy_all(&d.dev, &accel_fn);
+        }
+    }
 }
