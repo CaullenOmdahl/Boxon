@@ -117,6 +117,7 @@ static RENDER_SCALE_OVERRIDDEN: AtomicBool = AtomicBool::new(false);
 static FPS_LIMIT: AtomicU32 = AtomicU32::new(u32::MAX);
 static UPSCALER: AtomicU32 = AtomicU32::new(6);
 static UI_EPOCH: AtomicU64 = AtomicU64::new(1);
+static INIT_DONE: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Debug)]
 pub struct MenuRow {
@@ -224,6 +225,7 @@ fn ensure_init(s: &mut OverlayState) {
         let off = matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off");
         RT_ENABLED.store(!off, Ordering::Relaxed);
     }
+    INIT_DONE.store(true, Ordering::Release);
 }
 
 fn apply_conf_text(s: &mut OverlayState, text: &str) {
@@ -335,7 +337,7 @@ fn format_conf(s: &OverlayState) -> String {
     if budget > 0 {
         out.push_str(&format!("streaming_budget_mb = {budget}\n"));
     }
-    if !rt_enabled() {
+    if !RT_ENABLED.load(Ordering::Relaxed) {
         out.push_str("rt_enabled = false\n");
     }
     out
@@ -544,6 +546,10 @@ pub fn streaming_budget_mb() -> u32 {
 
 #[inline]
 pub fn rt_enabled() -> bool {
+    if !INIT_DONE.load(Ordering::Acquire) {
+        let mut g = state().lock().unwrap_or_else(|p| p.into_inner());
+        ensure_init(&mut g);
+    }
     RT_ENABLED.load(Ordering::Relaxed)
 }
 
@@ -1070,6 +1076,7 @@ precision = 2
             let mut st = state().lock().unwrap_or_else(|p| p.into_inner());
             st.initialized = true;
             st.conf_path_override = None;
+            INIT_DONE.store(true, Ordering::Release);
         }
         MIP_DROP.store(0, Ordering::Relaxed);
         REFRESH_MB.store(64, Ordering::Relaxed);

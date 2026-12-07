@@ -54,15 +54,17 @@ impl VulkanBackend {
     /// view its buffer range's start. Before, such a view fell to the texture path with resource 0:
     /// a null image view and address 0, so the programs walked title address 0.
     pub(crate) fn write_structure_view(&mut self, index: u32, slot_addr: u64, at: u64, words: &[u32]) {
-        self.view_addr.insert(slot_addr, at);
-        self.rtas.register_structure_view(index, at, self.present_no);
-        if at != 0 {
+        let rt_on = crate::config_overlay::rt_enabled();
+        let eff_at = if rt_on { at } else { 0 };
+        self.view_addr.insert(slot_addr, eff_at);
+        self.rtas.register_structure_view(index, eff_at, self.present_no);
+        if eff_at != 0 {
             if let (Some(accel_fn), Some(tm)) = (self.accel_fn.as_ref(), self.tm.as_ref()) {
                 const LIFT_WINDOW_BYTES: usize = 4096;
-                if tm.is_committed(at, LIFT_WINDOW_BYTES as u64) {
-                    // SAFETY: `tm.is_committed` guarantees `[at, at + LIFT_WINDOW_BYTES)` is mapped.
-                    let slice = unsafe { std::slice::from_raw_parts(at as *const u8, LIFT_WINDOW_BYTES) };
-                    let _ = self.rtas.try_lift_guest_structure(&self.d, accel_fn, index, at, slice, self.present_no, self.serial + 1);
+                if tm.is_committed(eff_at, LIFT_WINDOW_BYTES as u64) {
+                    // SAFETY: `tm.is_committed` guarantees `[eff_at, eff_at + LIFT_WINDOW_BYTES)` is mapped.
+                    let slice = unsafe { std::slice::from_raw_parts(eff_at as *const u8, LIFT_WINDOW_BYTES) };
+                    let _ = self.rtas.try_lift_guest_structure(&self.d, accel_fn, index, eff_at, slice, self.present_no, self.serial + 1);
                 }
             }
         }
@@ -72,16 +74,18 @@ impl VulkanBackend {
             if self.stride_owed == Some(index) {
                 self.stride_owed = None;
             }
-            if at != 0 {
+            if eff_at != 0 {
                 self.buffer_slots.insert(index);
             }
             self.queue_write(st, u64::from(index) * 4, &0u32.to_le_bytes());
-            self.queue_write(st, VIEW_ADDRESSES + u64::from(index) * 8, &at.to_le_bytes());
+            self.queue_write(st, VIEW_ADDRESSES + u64::from(index) * 8, &eff_at.to_le_bytes());
         }
-        if at == 0 {
+        if !rt_on && at != 0 {
+            self.note("structure view nulled (BOXON_RT=0)", || format!("slot {index} at {at:#x}"));
+        } else if eff_at == 0 {
             self.fail("structure view without an address (null)", || format!("slot {index} words {:x?}", &words[..words.len().min(8)]));
         } else {
-            self.note("census: structure view, its Location is the view's address", || format!("slot {index} at {at:#x} words {:x?}", &words[..words.len().min(8)]));
+            self.note("census: structure view, its Location is the view's address", || format!("slot {index} at {eff_at:#x} words {:x?}", &words[..words.len().min(8)]));
         }
         self.write_null_slot(index);
     }
