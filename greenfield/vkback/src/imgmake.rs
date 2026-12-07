@@ -32,9 +32,17 @@ impl VulkanBackend {
             self.note("texture with MipLevels 0 (full chain)", || format!("{}x{} fmt {} -> {mips} levels", desc.width, desc.height, desc.format));
         }
         let (mut extent, mut base) = (extent, 0);
-        // A placed texture read from a level other than 0 (or opted into low-VRAM mip drop): only the levels from there on.
+        // A placed texture read from a level other than 0 (or opted into low-VRAM mip drop / half-res shadows): only the levels from there on.
         if self.live && desc.flags & 7 == 0 && mips > 1 {
-            let opt_drop = crate::config_overlay::mip_drop();
+            let is_cube_or_array = ty == vk::ImageType::TYPE_2D && layers > 1;
+            let opt_drop = effective_opt_mip_drop(
+                crate::config_overlay::mip_drop(),
+                crate::config_overlay::shadow_scale_pct(),
+                is_depth,
+                is_cube_or_array,
+                desc.width,
+                desc.height,
+            );
             let first = match (key, self.held_from.get(&id)) {
                 (Some(frame::texture::TexKey::Placed { .. }), Some(&f)) => Some(f.max(opt_drop)),
                 (Some(frame::texture::TexKey::Placed { .. }), None) if opt_drop > 0 => Some(opt_drop),
@@ -279,4 +287,31 @@ fn img_init_barrier(image: vk::Image, range: vk::ImageSubresourceRange) -> vk::I
         .new_layout(vk::ImageLayout::GENERAL)
         .image(image)
         .subresource_range(range)
+}
+
+#[inline]
+fn effective_opt_mip_drop(
+    base_drop: u32,
+    shadow_scale_pct: u8,
+    is_depth: bool,
+    is_cube_or_array: bool,
+    width: u64,
+    height: u32,
+) -> u32 {
+    if shadow_scale_pct < 100 && (is_depth || (is_cube_or_array && width >= 512 && width == u64::from(height))) {
+        base_drop.saturating_add(1)
+    } else {
+        base_drop
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn half_shadow_scale_bumps_depth_and_large_cube_probes_by_one_mip() {
+        assert_eq!(super::effective_opt_mip_drop(0, 100, true, false, 2048, 2048), 0);
+        assert_eq!(super::effective_opt_mip_drop(0, 50, true, false, 2048, 2048), 1);
+        assert_eq!(super::effective_opt_mip_drop(1, 50, false, true, 1024, 1024), 2);
+        assert_eq!(super::effective_opt_mip_drop(0, 50, false, false, 2048, 2048), 0);
+    }
 }
