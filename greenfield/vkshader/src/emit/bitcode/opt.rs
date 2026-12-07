@@ -30,7 +30,7 @@
 //! Which passes run is `emit::shader_opt()` (`BOXON_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::{
     Attr, Bin, Cast, Const, Func, MdDef, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
@@ -91,7 +91,7 @@ pub(crate) struct Usage {
 
 /// What makes two instructions without an effect the same value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum Key {
+pub(super) enum Key {
     Bin(u8, V, V),
     Cast(u8, Ty, V),
     Cmp(u8, V, V),
@@ -104,11 +104,11 @@ enum Key {
 
 /// The blocks reached from the entry, each after the blocks that dominate
 /// it, and each block's children in the dominator tree.
-struct Tree {
-    order: Vec<usize>,
-    children: Vec<Vec<usize>>,
+pub(super) struct Tree {
+    pub(super) order: Vec<usize>,
+    pub(super) children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
-    preds: Vec<Vec<usize>>,
+    pub(super) preds: Vec<Vec<usize>>,
 }
 
 /// The comparison that holds exactly when `p` does not (floats 0-15,
@@ -132,16 +132,16 @@ fn opposite(p: u8) -> u8 {
 /// What holds in the block being walked: values that are a known bit there,
 /// and comparisons (by their operands) with a known outcome.
 #[derive(Default)]
-struct Facts {
-    bits: HashMap<V, bool>,
-    compares: HashMap<(u8, V, V), bool>,
+pub(super) struct Facts {
+    pub(super) bits: HashMap<V, bool>,
+    pub(super) compares: HashMap<(u8, V, V), bool>,
 }
 
 /// The facts a block added, to forget when its part of the tree is done.
 #[derive(Default)]
-struct Learned {
-    bits: Vec<V>,
-    compares: Vec<(u8, V, V)>,
+pub(super) struct Learned {
+    pub(super) bits: Vec<V>,
+    pub(super) compares: Vec<(u8, V, V)>,
 }
 
 fn mask(bits: u32) -> u64 {
@@ -169,7 +169,7 @@ fn resolve(repl: &[Option<V>], mut v: V) -> V {
 }
 
 /// Replaces every value `op` reads by `f` of it.
-fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
+pub(super) fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
     match op {
         Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
             *a = f(*a);
@@ -229,17 +229,43 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
+        if passes & FOLD != 0 {
+            self.simplify_cfg();
+        }
         if passes & (FOLD | REUSE | FACTS | LOADS) != 0 {
+            let mut did_retype = false;
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
             for _ in 0..4 {
                 let mut changed = self.merge(passes);
+                if passes & FACTS != 0 && !self.blocks.is_empty() {
+                    let tree = self.dominator_tree();
+                    if super::guarded_facts::run(self, &tree) {
+                        changed = true;
+                        changed |= self.merge(passes & (FOLD | REUSE | FACTS));
+                    }
+                }
                 if passes & FOLD != 0 {
-                    changed |= self.prune();
+                    let pruned = self.prune();
+                    let cfg = self.simplify_cfg();
+                    changed |= pruned | cfg;
+                }
+                if passes & FOLD != 0 && !did_retype {
+                    if self.retype_float_phis() {
+                        changed = true;
+                    }
+                    did_retype = true;
                 }
                 if !changed {
                     break;
+                }
+            }
+            if passes & (REUSE | LOADS) != 0 && !self.blocks.is_empty() {
+                let effects = self.effects();
+                let tree = self.dominator_tree();
+                if super::reuse::run(self, &tree, &effects) {
+                    self.merge(passes);
                 }
             }
         }
@@ -272,7 +298,7 @@ impl Module {
         seen
     }
 
-    fn dominator_tree(&self) -> Tree {
+    pub(super) fn dominator_tree(&self) -> Tree {
         let n = self.blocks.len();
         let succs = |b: usize| successors(self.blocks[b].term);
         // Reverse postorder, as `write` lays the blocks out.
@@ -353,7 +379,14 @@ impl Module {
 
     /// Notes that `v` (an i1) is `holds` in the block being walked, and what
     /// follows from it for the values `v` was made of.
-    fn learn(&self, v: V, holds: bool, facts: &mut Facts, learned: &mut Learned, depth: u32) {
+    pub(super) fn learn(
+        &self,
+        v: V,
+        holds: bool,
+        facts: &mut Facts,
+        learned: &mut Learned,
+        depth: u32,
+    ) {
         let V::Inst(i) = v else { return };
         if facts.bits.contains_key(&v) {
             return;
@@ -382,19 +415,30 @@ impl Module {
                 };
                 self.learn(x, holds != (k != 0), facts, learned, depth - 1);
             }
-            // The opposite comparison of the same operands.
-            Op::Cmp(p, a, b) => {
-                let key = (opposite(p), a, b);
-                if let std::collections::hash_map::Entry::Vacant(e) = facts.compares.entry(key) {
-                    e.insert(!holds);
-                    learned.compares.push(key);
+            // Both the comparison and its opposite on the same operands.
+            Op::Cmp(p, a, b) if (0..=15).contains(&p) || (32..=41).contains(&p) => {
+                for (key, val) in [((p, a, b), holds), ((opposite(p), a, b), !holds)] {
+                    if let std::collections::hash_map::Entry::Vacant(e) = facts.compares.entry(key)
+                    {
+                        e.insert(val);
+                        learned.compares.push(key);
+                    }
                 }
             }
             _ => {}
         }
     }
 
-    fn int_bits(&self, ty: Ty) -> Option<u32> {
+    pub(super) fn forget_facts(&self, facts: &mut Facts, learned: Learned) {
+        for v in learned.bits {
+            facts.bits.remove(&v);
+        }
+        for k in learned.compares {
+            facts.compares.remove(&k);
+        }
+    }
+
+    pub(super) fn int_bits(&self, ty: Ty) -> Option<u32> {
         match self.types[ty.0 as usize] {
             TypeDef::Int(bits) => Some(bits),
             _ => None,
@@ -695,7 +739,7 @@ impl Module {
     }
 
     /// What kind of instruction `i` is for merging.
-    fn class(&self, effects: &[Effect], i: u32) -> Effect {
+    pub(super) fn class(&self, effects: &[Effect], i: u32) -> Effect {
         match &self.insts[i as usize].op {
             Op::Bin(..)
             | Op::Cast(..)
@@ -723,7 +767,7 @@ impl Module {
         }
     }
 
-    fn key(&self, i: u32) -> Option<Key> {
+    pub(super) fn key(&self, i: u32) -> Option<Key> {
         let inst = &self.insts[i as usize];
         Some(match &inst.op {
             Op::Bin(op, a, b) => {
@@ -1279,6 +1323,461 @@ impl Module {
             }
         }
     }
+
+    /// Simplifies the control-flow graph:
+    /// - Collapses degenerate `CondBr(c, t, t)` to `Br(t)`.
+    /// - Bypasses empty trampoline blocks (`phis.is_empty() && body.is_empty()`).
+    /// - Merges single-predecessor `Br(b)` chains into their predecessor.
+    pub(crate) fn simplify_cfg(&mut self) -> bool {
+        if self.blocks.is_empty() {
+            return false;
+        }
+        let mut total_changed = false;
+        loop {
+            let mut round_changed = false;
+            let reached = self.reached();
+
+            // 1. Collapse `CondBr(c, t, t)` -> `Br(t)` when target PHIs agree on `b`.
+            for b in 0..self.blocks.len() {
+                if !reached[b] {
+                    continue;
+                }
+                let Some(Term::CondBr(_, t, f)) = self.blocks[b].term else {
+                    continue;
+                };
+                if t != f {
+                    continue;
+                }
+                let ok = self.blocks[t].phis.iter().all(|&p| {
+                    let Op::Phi(inc) = &self.insts[p as usize].op else {
+                        return false;
+                    };
+                    let mut seen = None;
+                    for &(v, from) in inc {
+                        if from == b {
+                            match seen {
+                                None => seen = Some(v),
+                                Some(prev) if prev == v => {}
+                                Some(_) => return false,
+                            }
+                        }
+                    }
+                    true
+                });
+                if !ok {
+                    continue;
+                }
+                for &p in &self.blocks[t].phis {
+                    if let Op::Phi(inc) = &mut self.insts[p as usize].op {
+                        let mut kept_one = false;
+                        inc.retain(|&(_, from)| {
+                            if from != b {
+                                true
+                            } else if !kept_one {
+                                kept_one = true;
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                    }
+                }
+                self.blocks[b].term = Some(Term::Br(t));
+                round_changed = true;
+            }
+
+            // Compute reached predecessors after folding same-target branches.
+            let reached = self.reached();
+            let mut preds = vec![Vec::new(); self.blocks.len()];
+            for b in 0..self.blocks.len() {
+                if !reached[b] {
+                    continue;
+                }
+                for &s in successors(self.blocks[b].term).iter() {
+                    preds[s].push(b);
+                }
+            }
+
+            // 2. Bypass empty trampoline blocks (`u != 0`).
+            for u in 1..self.blocks.len() {
+                if !reached[u] || preds[u].is_empty() {
+                    continue;
+                }
+                let blk = &self.blocks[u];
+                let Some(Term::Br(t)) = blk.term else {
+                    continue;
+                };
+                if t == u || !blk.phis.is_empty() || !blk.body.is_empty() {
+                    continue;
+                }
+                // Check predecessor uniqueness and avoid creating duplicate edges to `t` with PHIs.
+                let t_has_phis = !self.blocks[t].phis.is_empty();
+                let mut seen_p = HashSet::new();
+                let safe = preds[u].iter().all(|&p| {
+                    if p == u {
+                        return false;
+                    }
+                    if !t_has_phis {
+                        return true;
+                    }
+                    seen_p.insert(p) && !successors(self.blocks[p].term).contains(&t)
+                });
+                if !safe {
+                    continue;
+                }
+                for &p in &preds[u] {
+                    match self.blocks[p].term {
+                        Some(Term::Br(dst)) if dst == u => {
+                            self.blocks[p].term = Some(Term::Br(t));
+                        }
+                        Some(Term::CondBr(c, dt, df)) => {
+                            let nt = if dt == u { t } else { dt };
+                            let nf = if df == u { t } else { df };
+                            self.blocks[p].term = Some(Term::CondBr(c, nt, nf));
+                        }
+                        _ => {}
+                    }
+                }
+                for &phi_id in &self.blocks[t].phis {
+                    if let Op::Phi(inc) = &mut self.insts[phi_id as usize].op {
+                        let val = inc.iter().find(|&&(_, from)| from == u).map(|&(v, _)| v);
+                        inc.retain(|&(_, from)| from != u);
+                        if let Some(v) = val {
+                            for &p in &preds[u] {
+                                inc.push((v, p));
+                            }
+                        }
+                    }
+                }
+                self.blocks[u].term = None;
+                round_changed = true;
+                break;
+            }
+            if round_changed {
+                total_changed = true;
+                continue;
+            }
+
+            // 3. Merge single-predecessor `Br(b)` chains.
+            let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
+            let mut merged = false;
+            for p in 0..self.blocks.len() {
+                if !reached[p] {
+                    continue;
+                }
+                let Some(Term::Br(b)) = self.blocks[p].term else {
+                    continue;
+                };
+                if b == 0 || b == p || preds[b].len() != 1 || preds[b][0] != p {
+                    continue;
+                }
+                let phis = std::mem::take(&mut self.blocks[b].phis);
+                let mut phi_ok = true;
+                for &phi_id in &phis {
+                    if let Op::Phi(inc) = &self.insts[phi_id as usize].op
+                        && let [(v, from)] = inc[..]
+                        && from == p
+                        && v != V::Inst(phi_id)
+                    {
+                        repl[phi_id as usize] = Some(v);
+                    } else {
+                        phi_ok = false;
+                        break;
+                    }
+                }
+                if !phi_ok {
+                    self.blocks[b].phis = phis;
+                    continue;
+                }
+                let mut b_body = std::mem::take(&mut self.blocks[b].body);
+                let b_term = self.blocks[b].term.take();
+                self.blocks[p].body.append(&mut b_body);
+                self.blocks[p].term = b_term;
+                for &s in successors(b_term).iter() {
+                    for &phi_id in &self.blocks[s].phis {
+                        if let Op::Phi(inc) = &mut self.insts[phi_id as usize].op {
+                            for &mut (_, ref mut from) in inc.iter_mut() {
+                                if *from == b {
+                                    *from = p;
+                                }
+                            }
+                        }
+                    }
+                }
+                merged = true;
+                round_changed = true;
+                break;
+            }
+            if merged {
+                let has_repl = repl.iter().any(|r| r.is_some());
+                if has_repl {
+                    let reached = self.reached();
+                    for (blk_idx, blk) in self.blocks.iter_mut().enumerate() {
+                        if !reached[blk_idx] {
+                            continue;
+                        }
+                        if let Some(Term::CondBr(c, t, f)) = blk.term {
+                            blk.term = Some(Term::CondBr(resolve(&repl, c), t, f));
+                        }
+                        for &i in blk.phis.iter().chain(&blk.body) {
+                            map_operands(&mut self.insts[i as usize].op, |v| resolve(&repl, v));
+                        }
+                    }
+                }
+            }
+            if round_changed {
+                total_changed = true;
+            } else {
+                break;
+            }
+        }
+        if total_changed {
+            let reached = self.reached();
+            for (b, blk) in self.blocks.iter().enumerate() {
+                if !reached[b] {
+                    continue;
+                }
+                for &p in &blk.phis {
+                    if let Op::Phi(inc) = &mut self.insts[p as usize].op {
+                        inc.retain(|&(_, from)| reached[from]);
+                    }
+                }
+            }
+        }
+        total_changed
+    }
+
+    /// Retypes `i32` block-entry PHIs (and `Select`s) that strictly transport
+    /// bitcast `f32` values into `f32` operations, eliminating `bitcast` churn.
+    pub(crate) fn retype_float_phis(&mut self) -> bool {
+        if self.blocks.is_empty() {
+            return false;
+        }
+        let i32t = self.int(32);
+        let f32t = self.float();
+        let reached = self.reached();
+        let n = self.insts.len();
+        let mut cand = vec![false; n];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &i in blk.phis.iter().chain(&blk.body) {
+                let inst = &self.insts[i as usize];
+                if inst.ty == i32t && matches!(inst.op, Op::Phi(_) | Op::Select(..)) {
+                    cand[i as usize] = true;
+                }
+            }
+        }
+        if !cand.iter().any(|&c| c) {
+            return false;
+        }
+
+        let is_float_const = |v: V| -> Option<u32> {
+            let V::Const(ci) = v else { return None };
+            match self.consts[ci as usize].1 {
+                Const::Int(x) => {
+                    let bits = (x as u64 & 0xFFFF_FFFF) as u32;
+                    (!f32::from_bits(bits).is_nan()).then_some(bits)
+                }
+                _ => None,
+            }
+        };
+        let is_undef_i32 = |v: V| matches!(v, V::Const(ci) if self.consts[ci as usize] == (i32t, Const::Undef));
+        let is_f32_bitcast = |v: V| -> Option<V> {
+            let V::Inst(j) = v else { return None };
+            match self.insts[j as usize].op {
+                Op::Cast(Cast::Bitcast, inner) if self.type_of(inner) == f32t => Some(inner),
+                _ => None,
+            }
+        };
+
+        // Fixed-point elimination of invalid float-carrying candidates.
+        loop {
+            let mut pruned = false;
+            // 1. Check operands of each candidate.
+            for i in 0..n {
+                if !cand[i] {
+                    continue;
+                }
+                let ok_src = |v: V| {
+                    matches!(v, V::Inst(s) if cand[s as usize])
+                        || is_f32_bitcast(v).is_some()
+                        || is_undef_i32(v)
+                        || is_float_const(v).is_some()
+                };
+                let ok = match &self.insts[i].op {
+                    Op::Phi(inc) => inc.iter().all(|&(v, _)| ok_src(v)),
+                    Op::Select(_, t, f) => ok_src(*t) && ok_src(*f),
+                    _ => false,
+                };
+                if !ok {
+                    cand[i] = false;
+                    pruned = true;
+                }
+            }
+
+            // 2. Check every reachable consumer of each candidate.
+            for (b, blk) in self.blocks.iter().enumerate() {
+                if !reached[b] {
+                    continue;
+                }
+                if let Some(Term::CondBr(V::Inst(c), ..)) = blk.term {
+                    if cand[c as usize] {
+                        cand[c as usize] = false;
+                        pruned = true;
+                    }
+                }
+                for &u in blk.phis.iter().chain(&blk.body) {
+                    let check_val = |v: V, cand: &mut [bool], pruned: &mut bool| {
+                        if let V::Inst(s) = v
+                            && cand[s as usize]
+                        {
+                            let valid_user = if cand[u as usize] {
+                                match &self.insts[u as usize].op {
+                                    Op::Phi(_) => true,
+                                    Op::Select(cond, _, _) => *cond != v,
+                                    _ => false,
+                                }
+                            } else {
+                                self.insts[u as usize].ty == f32t
+                                    && matches!(
+                                        self.insts[u as usize].op,
+                                        Op::Cast(Cast::Bitcast, inner) if inner == v
+                                    )
+                            };
+                            if !valid_user {
+                                cand[s as usize] = false;
+                                *pruned = true;
+                            }
+                        }
+                    };
+                    let op = self.insts[u as usize].op.clone();
+                    for_each_operand(&op, |v| check_val(v, &mut cand, &mut pruned));
+                }
+            }
+            for md in &self.mds {
+                if let MdDef::Value(_, V::Inst(i)) = md
+                    && cand[*i as usize]
+                {
+                    cand[*i as usize] = false;
+                    pruned = true;
+                }
+            }
+
+            if !pruned {
+                break;
+            }
+        }
+
+        // Only retype components connected to at least one actual float bitcast
+        // (avoids retyping isolated constant-zero or undef integer PHIs).
+        // Propagate along BOTH directions of candidate edges so every operand
+        // candidate of a retyped node stays retyped.
+        let mut connected = vec![false; n];
+        let mut work = Vec::new();
+        for i in 0..n {
+            if !cand[i] {
+                continue;
+            }
+            let has_src = match &self.insts[i].op {
+                Op::Phi(inc) => inc.iter().any(|&(v, _)| is_f32_bitcast(v).is_some()),
+                Op::Select(_, t, f) => {
+                    is_f32_bitcast(*t).is_some() || is_f32_bitcast(*f).is_some()
+                }
+                _ => false,
+            };
+            if has_src {
+                connected[i] = true;
+                work.push(i as u32);
+            }
+        }
+        while let Some(u) = work.pop() {
+            let push_if_cand = |v: V, connected: &mut [bool], work: &mut Vec<u32>| {
+                if let V::Inst(s) = v
+                    && cand[s as usize]
+                    && !connected[s as usize]
+                {
+                    connected[s as usize] = true;
+                    work.push(s);
+                }
+            };
+            match &self.insts[u as usize].op {
+                Op::Phi(inc) => {
+                    for &(v, _) in inc {
+                        push_if_cand(v, &mut connected, &mut work);
+                    }
+                }
+                Op::Select(_, t, f) => {
+                    push_if_cand(*t, &mut connected, &mut work);
+                    push_if_cand(*f, &mut connected, &mut work);
+                }
+                _ => {}
+            }
+            for i in 0..n {
+                if cand[i] && !connected[i] {
+                    let reads_u = match &self.insts[i].op {
+                        Op::Phi(inc) => inc.iter().any(|&(v, _)| v == V::Inst(u)),
+                        Op::Select(_, t, f) => *t == V::Inst(u) || *f == V::Inst(u),
+                        _ => false,
+                    };
+                    if reads_u {
+                        connected[i] = true;
+                        work.push(i as u32);
+                    }
+                }
+            }
+        }
+        for i in 0..n {
+            cand[i] &= connected[i];
+        }
+        if !cand.iter().any(|&c| c) {
+            return false;
+        }
+
+        let undef_f32 = self.undef(f32t);
+        for i in 0..n {
+            if !cand[i] {
+                continue;
+            }
+            let unwrap = |m: &mut Module, v: V| -> V {
+                if let V::Inst(s) = v
+                    && cand[s as usize]
+                {
+                    return v;
+                }
+                if let V::Inst(j) = v
+                    && let Op::Cast(Cast::Bitcast, inner) = m.insts[j as usize].op
+                {
+                    return inner;
+                }
+                if let V::Const(ci) = v {
+                    match m.consts[ci as usize].1 {
+                        Const::Undef => return undef_f32,
+                        Const::Int(x) => return m.f32((x as u64 & 0xFFFF_FFFF) as u32),
+                        _ => {}
+                    }
+                }
+                v
+            };
+            self.insts[i].ty = f32t;
+            match self.insts[i].op.clone() {
+                Op::Phi(mut inc) => {
+                    for entry in &mut inc {
+                        entry.0 = unwrap(self, entry.0);
+                    }
+                    self.insts[i].op = Op::Phi(inc);
+                }
+                Op::Select(c, t, f) => {
+                    let nt = unwrap(self, t);
+                    let nf = unwrap(self, f);
+                    self.insts[i].op = Op::Select(c, nt, nf);
+                }
+                _ => {}
+            }
+        }
+        true
+    }
 }
 
 #[cfg(test)]
@@ -1722,15 +2221,17 @@ mod tests {
         m.set_phi(q, vec![(p, meet), (y, other)]);
         m.call(join, writes, vec![q, q]);
         m.optimise(ALL);
-        assert!(matches!(m.blocks[then].term, Some(Term::Br(t)) if t == deep));
+        assert!(matches!(m.blocks[b].term, Some(Term::CondBr(_, t, f)) if t == meet && f == join));
+        assert!(matches!(m.blocks[meet].term, Some(Term::Br(t)) if t == join));
         assert_eq!(stores(&m, meet), [[x, x]]);
         assert!(m.blocks[meet].phis.is_empty());
         assert_eq!(body(&m, never), 0, "emptied: nothing reaches it");
+        assert_eq!(body(&m, then), 0, "trampoline bypassed");
+        assert_eq!(body(&m, deep), 0, "trampoline bypassed");
         let Op::Phi(incoming) = &m.insts[m.blocks[join].phis[0] as usize].op else {
             panic!()
         };
-        assert_eq!(incoming, &vec![(x, meet), (y, other)]);
-        let _ = b;
+        assert_eq!(incoming, &vec![(x, meet), (y, b)]);
         m.write();
     }
 
@@ -2333,5 +2834,87 @@ mod tests {
         }
         // The programs are of the wasteful kind: the passes find work.
         assert!(removed > 4000, "{removed} instructions removed");
+    }
+
+    #[test]
+    fn simplify_cfg_collapses_trampolines_and_chains() {
+        let mut k = kit();
+        let entry = k.b;
+        let t1 = k.m.new_block();
+        let t2 = k.m.new_block();
+        let c1 = k.m.new_block();
+        let c2 = k.m.new_block();
+        let exit = k.m.new_block();
+
+        let (z, one) = (k.m.i32(0), k.m.i32(1));
+        let v = k.m.call(entry, k.reads, vec![z, z]);
+        let cond = k.m.cmp(entry, pred::NE, v, z);
+        k.m.terminate(entry, Term::CondBr(cond, t1, t2));
+        k.m.terminate(t1, Term::Br(c1));
+        k.m.terminate(t2, Term::Br(c2));
+        let added = k.m.bin(c1, Bin::Add, v, one);
+        k.m.terminate(c1, Term::Br(exit));
+        k.m.terminate(c2, Term::Br(exit));
+
+        let i32t = k.m.int(32);
+        let phi = k.m.phi(exit, i32t);
+        k.m.set_phi(phi, vec![(added, c1), (z, c2)]);
+        k.m.call(exit, k.writes, vec![z, phi]);
+        k.m.terminate(exit, Term::Ret);
+
+        let before = k.m.reached().into_iter().filter(|&r| r).count();
+        assert_eq!(before, 6);
+        assert!(k.m.simplify_cfg());
+        let after = k.m.reached().into_iter().filter(|&r| r).count();
+        assert_eq!(after, 3, "empty trampolines and single-pred chain must collapse");
+        let _ = k.m.write();
+    }
+
+    #[test]
+    fn retype_float_phis_eliminates_i32_phi_and_select_bitcasts() {
+        let mut m = Module::default();
+        let void = m.void();
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let ld_ty = m.func_ty(f32t, vec![i32t]);
+        let st_ty = m.func_ty(void, vec![f32t]);
+        let main_ty = m.func_ty(void, vec![]);
+        for ft in [ld_ty, st_ty, main_ty] {
+            m.ptr(ft);
+        }
+        let ld = m.function("dx.op.bufferLoad.f32", ld_ty, Some(Attr::ReadOnly), false);
+        let st = m.function("dx.op.bufferStore.f32", st_ty, Some(Attr::NoUnwind), false);
+        m.function("main", main_ty, None, true);
+
+        let (b0, b1, b2, join) = (m.new_block(), m.new_block(), m.new_block(), m.new_block());
+        let k0 = m.i32(0);
+        let f0 = m.f32(0x3f80_0000);
+        let x = m.call(b0, ld, vec![k0]);
+        let cond = m.cmp(b0, super::super::pred::OEQ, x, f0);
+        m.terminate(b0, Term::CondBr(cond, b1, b2));
+
+        let bx = m.cast(b1, Cast::Bitcast, x, i32t);
+        let s = m.select(b1, cond, bx, k0); // 0.0f bits in i32
+        m.terminate(b1, Term::Br(join));
+
+        let bf0 = m.cast(b2, Cast::Bitcast, f0, i32t);
+        m.terminate(b2, Term::Br(join));
+
+        let phi = m.phi(join, i32t);
+        m.set_phi(phi, vec![(s, b1), (bf0, b2)]);
+        let out_f = m.cast(join, Cast::Bitcast, phi, f32t);
+        let _ = m.call(join, st, vec![out_f]);
+        m.terminate(join, Term::Ret);
+
+        m.optimise(DEFAULT);
+
+        let bitcasts = m
+            .blocks
+            .iter()
+            .flat_map(|b| b.body.iter())
+            .filter(|&&i| matches!(m.insts[i as usize].op, Op::Cast(Cast::Bitcast, _)))
+            .count();
+        assert_eq!(bitcasts, 0, "float PHI + select should leave zero bitcasts");
+        let _ = m.write();
     }
 }
