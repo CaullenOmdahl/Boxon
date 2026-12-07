@@ -141,6 +141,10 @@ impl Life {
         self.gtt.insert(image, bytes);
         self.spilled += 1;
     }
+
+    pub(crate) fn is_gtt(&self, image: vk::Image) -> bool {
+        self.gtt.contains_key(&image)
+    }
 }
 
 impl VulkanBackend {
