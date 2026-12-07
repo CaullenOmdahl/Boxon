@@ -203,10 +203,14 @@ pub(crate) unsafe fn make_chunk(mem: &Memory, kind: Kind, size: u64) -> Result<R
     let mut ext = vk::ExternalMemoryBufferCreateInfo::default()
         .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
     use vk::BufferUsageFlags as U;
+    let mut usage = U::TRANSFER_SRC | U::TRANSFER_DST | U::SHADER_DEVICE_ADDRESS | U::STORAGE_BUFFER
+        | U::UNIFORM_BUFFER | U::VERTEX_BUFFER | U::INDEX_BUFFER | U::INDIRECT_BUFFER
+        | U::STORAGE_TEXEL_BUFFER | U::UNIFORM_TEXEL_BUFFER;
+    if mem.has_ray_query() {
+        usage |= U::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
+    }
     let buffer = match mem.device.create_buffer(&vk::BufferCreateInfo::default().size(size)
-        .usage(U::TRANSFER_SRC | U::TRANSFER_DST | U::SHADER_DEVICE_ADDRESS | U::STORAGE_BUFFER
-            | U::UNIFORM_BUFFER | U::VERTEX_BUFFER | U::INDEX_BUFFER | U::INDIRECT_BUFFER
-            | U::STORAGE_TEXEL_BUFFER | U::UNIFORM_TEXEL_BUFFER)
+        .usage(usage)
         .push_next(&mut ext), None) {
         Ok(b) => b,
         Err(e) => { mem.device.free_memory(memory, None); return Err(e.into()); }

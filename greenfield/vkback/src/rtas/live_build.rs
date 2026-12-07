@@ -1,0 +1,701 @@
+//! Live Phase 3 host Vulkan BLAS/TLAS construction driven by the `XboxBvhBuilder.dll`
+//! passthrough stream (`Call::RtasBuild` and `Call::RtasCopy`).
+
+use crate::rtas::{RtasPool, blas_triangle_geometry_raw, record_as_build_with_barrier, tlas_instance_geometry};
+use crate::{VulkanBackend, dev::Buf};
+use ash::vk;
+use std::collections::HashMap;
+
+const SLAB_BYTES: u64 = 64 << 20;
+const MAX_SLABS: usize = 12;
+const AS_ALIGN: u64 = 256;
+const TLAS_RING_SLOTS: usize = 4;
+const MAX_TLAS_INSTANCES: usize = 65_536;
+const GEOM_STRIDE: usize = 56;
+
+/// Maps a DXGI vertex format code to `(VkFormat, min_bytes_per_vertex)` supported by
+/// `VK_KHR_acceleration_structure` triangle builds.
+pub(crate) fn dxgi_vertex_format(fmt: u32) -> Option<(vk::Format, u64)> {
+    match fmt {
+        2 => Some((vk::Format::R32G32B32A32_SFLOAT, 16)),
+        6 => Some((vk::Format::R32G32B32_SFLOAT, 12)),
+        10 => Some((vk::Format::R16G16B16A16_SFLOAT, 8)),
+        11 => Some((vk::Format::R16G16B16A16_UNORM, 8)),
+        13 => Some((vk::Format::R16G16B16A16_SNORM, 8)),
+        16 => Some((vk::Format::R32G32_SFLOAT, 8)),
+        34 => Some((vk::Format::R16G16_SFLOAT, 4)),
+        35 => Some((vk::Format::R16G16_UNORM, 4)),
+        37 => Some((vk::Format::R16G16_SNORM, 4)),
+        _ => None,
+    }
+}
+
+/// Maps a DXGI index format code to `(VkIndexType, bytes_per_index)`.
+pub(crate) fn dxgi_index_type(fmt: u32) -> Option<(vk::IndexType, u64)> {
+    match fmt {
+        0 => Some((vk::IndexType::NONE_KHR, 0)),
+        53 | 57 => Some((vk::IndexType::UINT16, 2)),
+        39 | 42 => Some((vk::IndexType::UINT32, 4)),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LiveAsHandle {
+    accel: vk::AccelerationStructureKHR,
+    device_address: u64,
+    slab_buf: vk::Buffer,
+    offset: u64,
+    capacity: u64,
+    last_used_frame: u64,
+}
+
+struct TlasSlot {
+    buf: Buf,
+    accel: vk::AccelerationStructureKHR,
+    device_address: u64,
+    capacity: u64,
+}
+
+#[derive(Default)]
+struct TlasRing {
+    slots: Vec<TlasSlot>,
+    cursor: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct LiveBuildStats {
+    pub host_blas_built: u64,
+    pub host_blas_reused: u64,
+    pub host_blas_skipped_fmt: u64,
+    pub host_blas_skipped_unmapped: u64,
+    pub host_blas_skipped_oom: u64,
+    pub host_tlas_built: u64,
+    pub host_tlas_skipped_unmapped: u64,
+    pub tlas_inst_total: u64,
+    pub tlas_inst_mapped: u64,
+    pub tlas_inst_unmapped: u64,
+    pub tlas_inst_zero: u64,
+    pub tlas_slots_updated: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct LiveRtasState {
+    slabs: Vec<Buf>,
+    slab_cursor: u64,
+    free_ranges: Vec<(u64, vk::Buffer, u64, u64)>,
+    guest_blas: HashMap<u64, LiveAsHandle>,
+    guest_blas_alias: HashMap<u64, u64>,
+    tlas_rings: HashMap<u64, TlasRing>,
+    scratch: Option<Buf>,
+    pub(crate) stats: LiveBuildStats,
+}
+
+impl std::fmt::Debug for LiveRtasState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LiveRtasState")
+            .field("slabs", &self.slabs.len())
+            .field("guest_blas", &self.guest_blas.len())
+            .field("tlas_rings", &self.tlas_rings.len())
+            .field("stats", &self.stats)
+            .finish()
+    }
+}
+
+impl LiveRtasState {
+    pub(crate) fn blas_address_for(&self, guest_va: u64) -> Option<u64> {
+        if guest_va == 0 {
+            return None;
+        }
+        if let Some(h) = self.guest_blas.get(&guest_va) {
+            return Some(h.device_address);
+        }
+        self.guest_blas_alias.get(&guest_va).copied()
+    }
+
+    pub(crate) fn blas_address_for_mut(&mut self, guest_va: u64, frame: u64) -> Option<u64> {
+        if guest_va == 0 {
+            return None;
+        }
+        if let Some(h) = self.guest_blas.get_mut(&guest_va) {
+            h.last_used_frame = frame;
+            return Some(h.device_address);
+        }
+        self.guest_blas_alias.get(&guest_va).copied()
+    }
+
+    pub(crate) fn evict_stale_blas(
+        &mut self,
+        current_frame: u64,
+        min_age: u64,
+        retire_serial: u64,
+        retired_accels: &mut Vec<vk::AccelerationStructureKHR>,
+    ) -> usize {
+        let stale: Vec<u64> = self
+            .guest_blas
+            .iter()
+            .filter(|(_, h)| current_frame.saturating_sub(h.last_used_frame) >= min_age)
+            .map(|(&va, _)| va)
+            .collect();
+        let mut evicted_das = Vec::with_capacity(stale.len());
+        for va in &stale {
+            if let Some(h) = self.guest_blas.remove(va) {
+                retired_accels.push(h.accel);
+                evicted_das.push(h.device_address);
+                self.free_ranges.push((retire_serial, h.slab_buf, h.offset, h.capacity));
+            }
+        }
+        if !evicted_das.is_empty() {
+            self.guest_blas_alias.retain(|_, da| !evicted_das.contains(da));
+        }
+        stale.len()
+    }
+
+    pub(crate) fn record_alias(&mut self, dst_va: u64, src_va: u64) {
+        if dst_va == 0 || src_va == 0 {
+            return;
+        }
+        if let Some(da) = self.blas_address_for(src_va) {
+            self.guest_blas_alias.insert(dst_va, da);
+        }
+    }
+
+    fn take_free_range(&mut self, size: u64, completed_serial: u64) -> Option<(vk::Buffer, u64, u64)> {
+        let idx = self
+            .free_ranges
+            .iter()
+            .position(|&(ready, _, _, cap)| ready <= completed_serial && cap >= size)?;
+        let (ready, buf, off, cap) = self.free_ranges.swap_remove(idx);
+        if cap >= size + AS_ALIGN {
+            self.free_ranges.push((ready, buf, off + size, cap - size));
+            Some((buf, off, size))
+        } else {
+            Some((buf, off, cap))
+        }
+    }
+
+    fn alloc_slab_range(
+        &mut self,
+        d: &crate::dev::Dev,
+        need: u64,
+        completed_serial: u64,
+    ) -> Option<(vk::Buffer, u64, u64, bool)> {
+        let size = RtasPool::align_scratch(need.max(AS_ALIGN), AS_ALIGN);
+        if size > SLAB_BYTES {
+            return None;
+        }
+        if let Some((buf, off, cap)) = self.take_free_range(size, completed_serial) {
+            return Some((buf, off, cap, true));
+        }
+        if let Some(slab) = self.slabs.last() {
+            let off = RtasPool::align_scratch(self.slab_cursor, AS_ALIGN);
+            if off + size <= slab.size {
+                self.slab_cursor = off + size;
+                return Some((slab.buf, off, size, false));
+            }
+        }
+        if self.slabs.len() >= MAX_SLABS {
+            return None;
+        }
+        let slab = d
+            .buffer(
+                SLAB_BYTES,
+                vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR,
+                false,
+            )
+            .ok()?;
+        let buf = slab.buf;
+        self.slabs.push(slab);
+        self.slab_cursor = size;
+        Some((buf, 0, size, false))
+    }
+
+    fn ensure_scratch(&mut self, d: &crate::dev::Dev, align: u64, need: u64, retired_temps: &mut Vec<Buf>) -> Result<u64, String> {
+        let aligned_need = RtasPool::align_scratch(need.max(256), align) + align;
+        let enough = self.scratch.as_ref().is_some_and(|b| b.size >= aligned_need);
+        if !enough {
+            let cap = aligned_need.max(4 << 20).next_power_of_two();
+            let buf = d.buffer(cap, vk::BufferUsageFlags::STORAGE_BUFFER, false)?;
+            if let Some(old) = self.scratch.replace(buf) {
+                retired_temps.push(old);
+            }
+        }
+        let addr = self.scratch.as_ref().map_or(0, |b| b.addr);
+        Ok(RtasPool::align_scratch(addr, align))
+    }
+
+    pub(crate) unsafe fn destroy_all(
+        &mut self,
+        dev: &ash::Device,
+        accel_fn: &ash::khr::acceleration_structure::Device,
+    ) {
+        for (_, h) in self.guest_blas.drain() {
+            if h.accel != vk::AccelerationStructureKHR::null() {
+                unsafe { accel_fn.destroy_acceleration_structure(h.accel, None) };
+            }
+        }
+        for (_, mut ring) in self.tlas_rings.drain() {
+            for slot in ring.slots.drain(..) {
+                unsafe {
+                    if slot.accel != vk::AccelerationStructureKHR::null() {
+                        accel_fn.destroy_acceleration_structure(slot.accel, None);
+                    }
+                    dev.destroy_buffer(slot.buf.buf, None);
+                    dev.free_memory(slot.buf.mem, None);
+                }
+            }
+        }
+        for slab in self.slabs.drain(..) {
+            unsafe {
+                dev.destroy_buffer(slab.buf, None);
+                dev.free_memory(slab.mem, None);
+            }
+        }
+        if let Some(scratch) = self.scratch.take() {
+            unsafe {
+                dev.destroy_buffer(scratch.buf, None);
+                dev.free_memory(scratch.mem, None);
+            }
+        }
+        self.free_ranges.clear();
+        self.guest_blas_alias.clear();
+        self.slab_cursor = 0;
+    }
+}
+
+impl VulkanBackend {
+    /// Telemetry + live Phase 3 Vulkan BLAS/TLAS build hook invoked from `live.rs` on `RtasBuild`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn handle_rtas_build(
+        &mut self,
+        kind: u8,
+        dst_va: u64,
+        flags: u32,
+        as_type: u32,
+        num_descs: u32,
+        instances_va: u64,
+        geoms: &[u8],
+    ) {
+        self.rtas.note_build(kind, dst_va, as_type, num_descs, instances_va, geoms);
+        if !crate::rtas::hw_rt_enabled() || self.accel_fn.is_none() || self.tm.is_none() || dst_va == 0 {
+            return;
+        }
+        match as_type {
+            1 => self.live_build_blas(dst_va, flags, geoms),
+            0 => self.live_build_tlas(dst_va, flags, num_descs, instances_va),
+            _ => {}
+        }
+    }
+
+    /// Telemetry + alias tracking hook invoked from `live.rs` on `RtasCopy`.
+    pub(crate) fn handle_rtas_copy(&mut self, dst_va: u64, src_va: u64, mode: u32) {
+        self.rtas.note_copy(dst_va, src_va, mode);
+        self.rtas.live.record_alias(dst_va, src_va);
+        if let Some(tlas_da) = self.rtas.tlas_address_for(src_va) {
+            self.rtas.register_guest_tlas(dst_va, tlas_da);
+            let slots = self.rtas.slots_for_guest_tlas(dst_va);
+            for slot in slots {
+                self.write_as_slot(slot, tlas_da);
+                self.rtas.live.stats.tlas_slots_updated += 1;
+            }
+        }
+    }
+
+    fn live_build_blas(&mut self, dst_va: u64, guest_flags: u32, geoms: &[u8]) {
+        if geoms.is_empty() {
+            return;
+        }
+        let Some(tm) = self.tm.as_ref() else { return };
+        let Some(accel_fn) = self.accel_fn.clone() else { return };
+
+        let mut vk_geoms = Vec::with_capacity(geoms.len() / GEOM_STRIDE);
+        let mut vk_ranges = Vec::with_capacity(geoms.len() / GEOM_STRIDE);
+        let mut prim_counts = Vec::with_capacity(geoms.len() / GEOM_STRIDE);
+
+        for chunk in geoms.chunks_exact(GEOM_STRIDE) {
+            let geom_type = u32::from_le_bytes(chunk[0..4].try_into().unwrap());
+            let g_flags = u32::from_le_bytes(chunk[4..8].try_into().unwrap());
+            let index_fmt = u32::from_le_bytes(chunk[8..12].try_into().unwrap());
+            let vertex_fmt = u32::from_le_bytes(chunk[12..16].try_into().unwrap());
+            let index_count = u32::from_le_bytes(chunk[16..20].try_into().unwrap());
+            let vertex_count = u32::from_le_bytes(chunk[20..24].try_into().unwrap());
+            let index_va = u64::from_le_bytes(chunk[24..32].try_into().unwrap());
+            let vertex_va = u64::from_le_bytes(chunk[32..40].try_into().unwrap());
+            let vertex_stride = u64::from_le_bytes(chunk[40..48].try_into().unwrap());
+            let transform_va = u64::from_le_bytes(chunk[48..56].try_into().unwrap());
+
+            if geom_type != 0 || vertex_va == 0 || vertex_count == 0 {
+                continue;
+            }
+            let Some((vfmt, min_vbytes)) = dxgi_vertex_format(vertex_fmt) else {
+                self.rtas.live.stats.host_blas_skipped_fmt += 1;
+                return;
+            };
+            let Some((itype, ibytes)) = dxgi_index_type(index_fmt) else {
+                self.rtas.live.stats.host_blas_skipped_fmt += 1;
+                return;
+            };
+            let stride = vertex_stride.max(min_vbytes);
+            let Some(v_bytes) = u64::from(vertex_count).checked_mul(stride) else { return };
+            let prim_count = if itype != vk::IndexType::NONE_KHR { index_count / 3 } else { vertex_count / 3 };
+            if prim_count == 0 || v_bytes == 0 {
+                continue;
+            }
+            let Some(v_loc) = tm.locate_span(vertex_va, v_bytes).filter(|l| l.remaining >= v_bytes) else {
+                self.rtas.live.stats.host_blas_skipped_unmapped += 1;
+                return;
+            };
+            let i_da = if itype != vk::IndexType::NONE_KHR {
+                let i_bytes = u64::from(index_count) * ibytes;
+                if index_va == 0 || i_bytes == 0 {
+                    return;
+                }
+                let Some(i_loc) = tm.locate_span(index_va, i_bytes).filter(|l| l.remaining >= i_bytes) else {
+                    self.rtas.live.stats.host_blas_skipped_unmapped += 1;
+                    return;
+                };
+                i_loc.device_address
+            } else {
+                0
+            };
+            let t_da = if transform_va != 0 {
+                let Some(t_loc) = tm.locate_span(transform_va, 48).filter(|l| l.remaining >= 48) else {
+                    self.rtas.live.stats.host_blas_skipped_unmapped += 1;
+                    return;
+                };
+                t_loc.device_address
+            } else {
+                0
+            };
+            let geom_flags = if g_flags & 1 != 0 { vk::GeometryFlagsKHR::OPAQUE } else { vk::GeometryFlagsKHR::empty() };
+            let (g, r) = blas_triangle_geometry_raw(
+                vfmt,
+                v_loc.device_address,
+                stride,
+                vertex_count,
+                itype,
+                i_da,
+                t_da,
+                prim_count,
+                geom_flags,
+            );
+            vk_geoms.push(g);
+            vk_ranges.push(r);
+            prim_counts.push(prim_count);
+        }
+
+        if vk_geoms.is_empty() {
+            return;
+        }
+        let build_flags = if guest_flags & 0x8 != 0 {
+            vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_BUILD
+        } else {
+            vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE
+        };
+        let mut build_info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
+            .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
+            .flags(build_flags)
+            .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
+            .geometries(&vk_geoms);
+        let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
+        unsafe {
+            accel_fn.get_acceleration_structure_build_sizes(
+                vk::AccelerationStructureBuildTypeKHR::DEVICE,
+                &build_info,
+                &prim_counts,
+                &mut sizes,
+            );
+        }
+        let completed = self.completed_serial();
+        let align = self.rtas.scratch_min_alignment;
+        if let Some(old) = self.rtas.live.guest_blas.remove(&dst_va) {
+            self.rtas.queue_retire(self.serial + 2, old.accel, vk::Buffer::null(), vk::DeviceMemory::null());
+            self.rtas.live.free_ranges.push((self.serial + 2, old.slab_buf, old.offset, old.capacity));
+        }
+        let alloc = match self.rtas.live.alloc_slab_range(&self.d, sizes.acceleration_structure_size, completed) {
+            Some(found) => Some(found),
+            None => {
+                let mut accels = Vec::new();
+                if self.rtas.live.evict_stale_blas(self.present_no, 60, self.serial + 2, &mut accels) > 0 {
+                    for a in accels {
+                        self.rtas.queue_retire(self.serial + 2, a, vk::Buffer::null(), vk::DeviceMemory::null());
+                    }
+                    self.rtas.live.alloc_slab_range(&self.d, sizes.acceleration_structure_size, completed)
+                } else {
+                    None
+                }
+            }
+        };
+        let Some((slab_buf, offset, capacity, reused)) = alloc else {
+            self.rtas.live.stats.host_blas_skipped_oom += 1;
+            return;
+        };
+        let Ok(scratch_addr) = self.rtas.live.ensure_scratch(&self.d, align, sizes.build_scratch_size, &mut self.setup_temps) else {
+            self.rtas.live.stats.host_blas_skipped_oom += 1;
+            return;
+        };
+        let as_ci = vk::AccelerationStructureCreateInfoKHR::default()
+            .buffer(slab_buf)
+            .offset(offset)
+            .size(sizes.acceleration_structure_size.max(AS_ALIGN))
+            .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL);
+        let Ok(accel) = (unsafe { accel_fn.create_acceleration_structure(&as_ci, None) }) else {
+            self.rtas.live.stats.host_blas_skipped_oom += 1;
+            return;
+        };
+        let addr_info = vk::AccelerationStructureDeviceAddressInfoKHR::default().acceleration_structure(accel);
+        let device_address = unsafe { accel_fn.get_acceleration_structure_device_address(&addr_info) };
+        build_info = build_info
+            .dst_acceleration_structure(accel)
+            .scratch_data(vk::DeviceOrHostAddressKHR { device_address: scratch_addr });
+
+        if self.record_setup(|d, cb| unsafe {
+            record_as_build_with_barrier(&d.dev, &accel_fn, cb, &build_info, &vk_ranges);
+        }).is_err() {
+            unsafe { accel_fn.destroy_acceleration_structure(accel, None) };
+            return;
+        }
+        self.rtas.live.guest_blas.insert(dst_va, LiveAsHandle {
+            accel,
+            device_address,
+            slab_buf,
+            offset,
+            capacity,
+            last_used_frame: self.present_no,
+        });
+        if reused {
+            self.rtas.live.stats.host_blas_reused += 1;
+        } else {
+            self.rtas.live.stats.host_blas_built += 1;
+        }
+    }
+
+    fn live_build_tlas(&mut self, dst_va: u64, guest_flags: u32, num_descs: u32, instances_va: u64) {
+        let count = (num_descs as usize).min(MAX_TLAS_INSTANCES);
+        if count == 0 || instances_va == 0 {
+            return;
+        }
+        let Some(tm) = self.tm.as_ref() else { return };
+        let Some(accel_fn) = self.accel_fn.clone() else { return };
+
+        let byte_len = count * 64;
+        let mut raw = vec![0u8; byte_len];
+        if tm.m.read_backing(instances_va as usize, &mut raw).is_err() {
+            self.rtas.live.stats.host_tlas_skipped_unmapped += 1;
+            return;
+        }
+
+        let (mut total, mut mapped, mut unmapped, mut zero) = (0u64, 0u64, 0u64, 0u64);
+        let frame_no = self.present_no;
+        for chunk in raw.chunks_exact_mut(64) {
+            total += 1;
+            let guest_blas_va = u64::from_le_bytes(chunk[56..64].try_into().unwrap());
+            if guest_blas_va == 0 {
+                zero += 1;
+            } else if let Some(da) = self.rtas.live.blas_address_for_mut(guest_blas_va, frame_no) {
+                chunk[56..64].copy_from_slice(&da.to_le_bytes());
+                mapped += 1;
+            } else {
+                chunk[56..64].copy_from_slice(&0u64.to_le_bytes());
+                unmapped += 1;
+            }
+        }
+        self.rtas.live.stats.tlas_inst_total += total;
+        self.rtas.live.stats.tlas_inst_mapped += mapped;
+        self.rtas.live.stats.tlas_inst_unmapped += unmapped;
+        self.rtas.live.stats.tlas_inst_zero += zero;
+
+        let Ok(ibuf) = self.d.buffer(
+            byte_len as u64,
+            vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR,
+            true,
+        ) else {
+            return;
+        };
+        unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), ibuf.ptr, byte_len) };
+        let ibuf_addr = ibuf.addr;
+        self.setup_temps.push(ibuf);
+
+        let (geom, range) = tlas_instance_geometry(ibuf_addr, count as u32);
+        let geoms = [geom];
+        let ranges = [range];
+        let build_flags = if guest_flags & 0x8 != 0 {
+            vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_BUILD
+        } else {
+            vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE
+        };
+        let mut build_info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
+            .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL)
+            .flags(build_flags)
+            .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
+            .geometries(&geoms);
+        let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
+        unsafe {
+            accel_fn.get_acceleration_structure_build_sizes(
+                vk::AccelerationStructureBuildTypeKHR::DEVICE,
+                &build_info,
+                &[count as u32],
+                &mut sizes,
+            );
+        }
+        let need_bytes = sizes.acceleration_structure_size.max(256);
+        let align = self.rtas.scratch_min_alignment;
+        let Ok(scratch_addr) = self.rtas.live.ensure_scratch(&self.d, align, sizes.build_scratch_size, &mut self.setup_temps) else {
+            return;
+        };
+
+        let retire_serial = self.serial + 2;
+        let mut retire_old: Option<TlasSlot> = None;
+        let (tlas_accel, tlas_da) = {
+            let ring = self.rtas.live.tlas_rings.entry(dst_va).or_default();
+            let slot_idx = if ring.slots.len() < TLAS_RING_SLOTS {
+                let Ok(buf) = self.d.buffer(need_bytes, vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR, false) else {
+                    return;
+                };
+                let as_ci = vk::AccelerationStructureCreateInfoKHR::default()
+                    .buffer(buf.buf)
+                    .size(need_bytes)
+                    .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL);
+                let Ok(accel) = (unsafe { accel_fn.create_acceleration_structure(&as_ci, None) }) else {
+                    self.d.free_buf(buf);
+                    return;
+                };
+                let addr_info = vk::AccelerationStructureDeviceAddressInfoKHR::default().acceleration_structure(accel);
+                let device_address = unsafe { accel_fn.get_acceleration_structure_device_address(&addr_info) };
+                ring.slots.push(TlasSlot { buf, accel, device_address, capacity: need_bytes });
+                ring.slots.len() - 1
+            } else {
+                let idx = ring.cursor % ring.slots.len();
+                ring.cursor = idx + 1;
+                if ring.slots[idx].capacity < need_bytes {
+                    let Ok(buf) = self.d.buffer(need_bytes, vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR, false) else {
+                        return;
+                    };
+                    let as_ci = vk::AccelerationStructureCreateInfoKHR::default()
+                        .buffer(buf.buf)
+                        .size(need_bytes)
+                        .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL);
+                    let Ok(accel) = (unsafe { accel_fn.create_acceleration_structure(&as_ci, None) }) else {
+                        self.d.free_buf(buf);
+                        return;
+                    };
+                    let addr_info = vk::AccelerationStructureDeviceAddressInfoKHR::default().acceleration_structure(accel);
+                    let device_address = unsafe { accel_fn.get_acceleration_structure_device_address(&addr_info) };
+                    retire_old = Some(std::mem::replace(&mut ring.slots[idx], TlasSlot { buf, accel, device_address, capacity: need_bytes }));
+                }
+                idx
+            };
+            (ring.slots[slot_idx].accel, ring.slots[slot_idx].device_address)
+        };
+        if let Some(old) = retire_old {
+            self.rtas.queue_retire(retire_serial, old.accel, old.buf.buf, old.buf.mem);
+        }
+
+        build_info = build_info
+            .dst_acceleration_structure(tlas_accel)
+            .scratch_data(vk::DeviceOrHostAddressKHR { device_address: scratch_addr });
+
+        if self.record_setup(|d, cb| unsafe {
+            record_as_build_with_barrier(&d.dev, &accel_fn, cb, &build_info, &ranges);
+        }).is_err() {
+            return;
+        }
+
+        self.rtas.live.stats.host_tlas_built += 1;
+        if self.rtas.live.stats.host_tlas_built % 60 == 0 && self.rtas.live.slabs.len() >= MAX_SLABS.saturating_sub(1) {
+            let mut accels = Vec::new();
+            self.rtas.live.evict_stale_blas(frame_no, 60, retire_serial, &mut accels);
+            for a in accels {
+                self.rtas.queue_retire(retire_serial, a, vk::Buffer::null(), vk::DeviceMemory::null());
+            }
+        }
+        self.rtas.register_guest_tlas(dst_va, tlas_da);
+        let slots = self.rtas.slots_for_guest_tlas(dst_va);
+        for slot in slots {
+            self.write_as_slot(slot, tlas_da);
+            self.rtas.live.stats.tlas_slots_updated += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_dxgi_vertex_and_index_formats() {
+        assert_eq!(dxgi_vertex_format(6), Some((vk::Format::R32G32B32_SFLOAT, 12)));
+        assert_eq!(dxgi_vertex_format(16), Some((vk::Format::R32G32_SFLOAT, 8)));
+        assert_eq!(dxgi_vertex_format(2), Some((vk::Format::R32G32B32A32_SFLOAT, 16)));
+        assert_eq!(dxgi_vertex_format(10), Some((vk::Format::R16G16B16A16_SFLOAT, 8)));
+        assert_eq!(dxgi_vertex_format(999), None);
+
+        assert_eq!(dxgi_index_type(0), Some((vk::IndexType::NONE_KHR, 0)));
+        assert_eq!(dxgi_index_type(53), Some((vk::IndexType::UINT16, 2)));
+        assert_eq!(dxgi_index_type(57), Some((vk::IndexType::UINT16, 2)));
+        assert_eq!(dxgi_index_type(42), Some((vk::IndexType::UINT32, 4)));
+        assert_eq!(dxgi_index_type(99), None);
+    }
+
+    #[test]
+    fn live_state_resolves_blas_alias() {
+        let mut st = LiveRtasState::default();
+        st.guest_blas.insert(0x8000_1000, LiveAsHandle {
+            accel: vk::AccelerationStructureKHR::null(),
+            device_address: 0xDEAD_BEEF_0000,
+            slab_buf: vk::Buffer::null(),
+            offset: 0,
+            capacity: 256,
+            last_used_frame: 10,
+        });
+        assert_eq!(st.blas_address_for(0x8000_1000), Some(0xDEAD_BEEF_0000));
+        st.record_alias(0x9000_2000, 0x8000_1000);
+        assert_eq!(st.blas_address_for(0x9000_2000), Some(0xDEAD_BEEF_0000));
+        assert_eq!(st.blas_address_for(0), None);
+    }
+
+    #[test]
+    fn free_range_splits_remainder_when_oversized() {
+        let mut st = LiveRtasState::default();
+        st.free_ranges.push((10, vk::Buffer::null(), 1024, 1024));
+        assert_eq!(st.take_free_range(512, 5), None);
+        assert_eq!(st.take_free_range(512, 10), Some((vk::Buffer::null(), 1024, 512)));
+        assert_eq!(st.free_ranges, vec![(10, vk::Buffer::null(), 1536, 512)]);
+        assert_eq!(st.take_free_range(512, 10), Some((vk::Buffer::null(), 1536, 512)));
+        assert!(st.free_ranges.is_empty());
+    }
+
+    #[test]
+    fn evict_stale_blas_reclaims_ranges_and_drops_aliases() {
+        let mut st = LiveRtasState::default();
+        st.guest_blas.insert(0x1000, LiveAsHandle {
+            accel: vk::AccelerationStructureKHR::null(),
+            device_address: 0xA000,
+            slab_buf: vk::Buffer::null(),
+            offset: 0,
+            capacity: 512,
+            last_used_frame: 10,
+        });
+        st.guest_blas.insert(0x2000, LiveAsHandle {
+            accel: vk::AccelerationStructureKHR::null(),
+            device_address: 0xB000,
+            slab_buf: vk::Buffer::null(),
+            offset: 512,
+            capacity: 512,
+            last_used_frame: 80,
+        });
+        st.record_alias(0x1001, 0x1000);
+        st.record_alias(0x2001, 0x2000);
+        assert_eq!(st.blas_address_for_mut(0x2000, 95), Some(0xB000));
+
+        let mut accels = Vec::new();
+        let n = st.evict_stale_blas(100, 60, 42, &mut accels);
+        assert_eq!(n, 1);
+        assert_eq!(accels.len(), 1);
+        assert_eq!(st.blas_address_for(0x1000), None);
+        assert_eq!(st.blas_address_for(0x1001), None);
+        assert_eq!(st.blas_address_for(0x2000), Some(0xB000));
+        assert_eq!(st.blas_address_for(0x2001), Some(0xB000));
+        assert_eq!(st.free_ranges, vec![(42, vk::Buffer::null(), 0, 512)]);
+    }
+}

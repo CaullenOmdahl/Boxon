@@ -591,12 +591,12 @@ impl Live {
             self.be.set_builder(pipeline, builder);
             return;
         }
-        if let Call::RtasBuild { kind, dst_va, as_type, num_descs, instances_va, geoms, .. } = rec.call {
-            self.be.rtas.note_build(kind, dst_va, as_type, num_descs, instances_va, &geoms);
+        if let Call::RtasBuild { kind, dst_va, flags, as_type, num_descs, instances_va, geoms, .. } = rec.call {
+            self.be.handle_rtas_build(kind, dst_va, flags, as_type, num_descs, instances_va, &geoms);
             return;
         }
         if let Call::RtasCopy { dst_va, src_va, mode, .. } = rec.call {
-            self.be.rtas.note_copy(dst_va, src_va, mode);
+            self.be.handle_rtas_copy(dst_va, src_va, mode);
             return;
         }
         if matches!(rec.call, Call::ViewEntry { .. } | Call::ViewShape { .. } | Call::ViewForget { .. }) {

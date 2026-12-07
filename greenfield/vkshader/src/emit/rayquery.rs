@@ -63,6 +63,15 @@ fn emit_finite_ray_guard(
     s.m.bin(block, Bin::And, ok, bounds_ok)
 }
 
+/// DXIL `ResourceKind::RTAccelerationStructure` (`16`, matching `probe.cpp` `KIND[16] = "rtas"`).
+pub(crate) const RESOURCE_KIND_RTAS: u32 = 16;
+
+/// Creates an SM 6.6 `ResourceDescriptorHeap[]` handle annotated as `RTAccelerationStructure`
+/// (`set = 0, binding = 7` in `vkback` / `dxil-probe`).
+pub(crate) fn emit_heap_tlas_handle(s: &mut Shader, block: usize, slot_index: V) -> V {
+    s.heap_handle(block, slot_index, false, false, (RESOURCE_KIND_RTAS, 0))
+}
+
 /// Emits a bounded, NaN-guarded DXIL 1.5 inline `RayQuery` sequence into `s`, returning the
 /// continuation basic block index and committed hit phis (`RayQueryResult`).
 #[allow(clippy::too_many_arguments)]
@@ -275,5 +284,76 @@ mod tests {
                 "expected {expected} to be pre-registered before sentinel"
             );
         }
+    }
+
+    #[test]
+    fn compiles_inline_ray_query_to_spirv_via_dxil_probe() {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let probe = std::path::PathBuf::from(home).join(".cache/boxon-vulkan/bin/dxil-probe");
+        if !probe.is_file() {
+            return;
+        }
+        let mut s = Shader::new(false);
+        s.threads = Some([8, 8, 1]);
+        let entry = s.entry;
+        let zero = s.m.i32(0);
+        let one = s.m.i32(1);
+        let tlas_handle = emit_heap_tlas_handle(&mut s, entry, zero);
+        let origin = [s.m.f32(0), s.m.f32(0), s.m.f32(0)];
+        let direction = [s.m.f32(0), s.m.f32(0), s.m.f32(1.0f32.to_bits())];
+        let t_min = s.m.f32(0);
+        let t_max = s.m.f32(100.0f32.to_bits());
+        let mask = s.m.i32(0xff);
+        let (done_bb, res) = emit_inline_ray_query(
+            &mut s,
+            entry,
+            tlas_handle,
+            zero,
+            mask,
+            origin,
+            t_min,
+            direction,
+            t_max,
+        );
+        let uav = s.heap_handle(done_bb, one, false, false, (10 | 0x1000, 0x409));
+        let status_f = s.m.cast(done_bb, Cast::UiToFp, res.status, s.t.f32);
+        let mask_f = s.m.i8(0xF);
+        s.op(
+            done_bb,
+            "bufferStore.f32",
+            Attr::NoUnwind,
+            s.t.void,
+            69,
+            &[uav, zero, zero, status_f, res.t, res.bary_u, res.bary_v, mask_f],
+        );
+        s.m.terminate(done_bb, Term::Ret);
+
+        let dxbc = s.finish();
+        let dir = std::env::temp_dir().join(format!("boxon-rq-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let in_dxil = dir.join("rq.dxil");
+        let out_spv = dir.join("rq.spv");
+        std::fs::write(&in_dxil, &dxbc).unwrap();
+
+        let out = std::process::Command::new(&probe)
+            .arg(&in_dxil)
+            .arg(&out_spv)
+            .output()
+            .expect("run dxil-probe");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "dxil-probe failed: stdout={stdout} stderr={stderr}");
+        assert!(stdout.contains("\"status\":\"ok\""), "dxil-probe convert failed: {stdout}");
+        assert!(stdout.contains("\"srv:rtas:heap\":1"), "expected RTAS heap binding in {stdout}");
+
+        if let Ok(dis) = std::process::Command::new("spirv-dis").arg("--no-header").arg(&out_spv).output() {
+            if dis.status.success() {
+                let spv_txt = String::from_utf8_lossy(&dis.stdout);
+                assert!(spv_txt.contains("OpRayQueryInitializeKHR"), "missing OpRayQueryInitializeKHR in SPIR-V");
+                assert!(spv_txt.contains("OpRayQueryProceedKHR"), "missing OpRayQueryProceedKHR in SPIR-V");
+                assert!(spv_txt.contains("Binding 7"), "missing Binding 7 (AS_BINDING) in SPIR-V");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

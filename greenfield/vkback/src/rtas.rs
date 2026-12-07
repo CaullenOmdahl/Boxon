@@ -4,6 +4,7 @@
 
 pub mod bvh_extract;
 pub mod gpu_build;
+pub mod live_build;
 
 use ash::vk;
 use std::collections::HashMap;
@@ -126,6 +127,47 @@ pub fn blas_triangle_geometry(
     (geom, range)
 }
 
+/// Builds a `VK_GEOMETRY_TYPE_TRIANGLES_KHR` geometry and build-range pair from raw guest stream
+/// parameters (vertex format/address/stride, optional index buffer, optional 3x4 transform matrix).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn blas_triangle_geometry_raw(
+    vertex_format: vk::Format,
+    vertex_device_addr: u64,
+    vertex_stride: u64,
+    vertex_count: u32,
+    index_type: vk::IndexType,
+    index_device_addr: u64,
+    transform_device_addr: u64,
+    triangle_count: u32,
+    flags: vk::GeometryFlagsKHR,
+) -> (vk::AccelerationStructureGeometryKHR<'static>, vk::AccelerationStructureBuildRangeInfoKHR) {
+    let mut triangles = vk::AccelerationStructureGeometryTrianglesDataKHR::default()
+        .vertex_format(vertex_format)
+        .vertex_data(vk::DeviceOrHostAddressConstKHR {
+            device_address: vertex_device_addr,
+        })
+        .vertex_stride(vertex_stride)
+        .max_vertex(vertex_count.saturating_sub(1))
+        .index_type(index_type);
+    if index_type != vk::IndexType::NONE_KHR {
+        triangles = triangles.index_data(vk::DeviceOrHostAddressConstKHR {
+            device_address: index_device_addr,
+        });
+    }
+    if transform_device_addr != 0 {
+        triangles = triangles.transform_data(vk::DeviceOrHostAddressConstKHR {
+            device_address: transform_device_addr,
+        });
+    }
+    let geom = vk::AccelerationStructureGeometryKHR::default()
+        .geometry_type(vk::GeometryTypeKHR::TRIANGLES)
+        .flags(flags)
+        .geometry(vk::AccelerationStructureGeometryDataKHR { triangles });
+    let range = vk::AccelerationStructureBuildRangeInfoKHR::default()
+        .primitive_count(triangle_count);
+    (geom, range)
+}
+
 /// Builds a `VK_GEOMETRY_TYPE_INSTANCES_KHR` geometry and build-range pair referencing an array of
 /// `VkAccelerationStructureInstanceKHR` structs in device memory for a TLAS build.
 pub fn tlas_instance_geometry(
@@ -208,6 +250,7 @@ pub struct RtasPool {
     desc_layout: Option<(u64, u64, u32)>,
     slot_tlas: HashMap<u32, gpu_build::BuiltAs>,
     retired: Vec<(u64, vk::AccelerationStructureKHR, vk::Buffer, vk::DeviceMemory)>,
+    pub(crate) live: live_build::LiveRtasState,
     pub scratch_min_alignment: u64,
     pub stats: RtasStats,
     pub hook: RtasHookTelemetry,
@@ -295,13 +338,25 @@ impl RtasPool {
         self.desc_layout
     }
 
-    #[allow(dead_code)] // Populated by XboxBvhBuilder TLAS builds in Phase 2 (#61).
     pub(crate) fn register_guest_tlas(&mut self, guest_va: u64, tlas_device_address: u64) {
         if guest_va == 0 || tlas_device_address == 0 {
             self.guest_tlas.remove(&guest_va);
         } else {
             self.guest_tlas.insert(guest_va, tlas_device_address);
+            for b in self.structure_views.values_mut() {
+                if b.guest_va == guest_va {
+                    b.tlas_device_address = tlas_device_address;
+                }
+            }
         }
+    }
+
+    pub(crate) fn slots_for_guest_tlas(&self, guest_va: u64) -> Vec<u32> {
+        self.structure_views
+            .values()
+            .filter(|b| b.guest_va == guest_va)
+            .map(|b| b.slot)
+            .collect()
     }
 
     pub(crate) fn tlas_address_for(&self, guest_va: u64) -> Option<u64> {
@@ -343,11 +398,12 @@ impl RtasPool {
 
     pub fn telemetry_summary(&self) -> Option<String> {
         let h = &self.hook;
+        let ls = &self.live.stats;
         if h.tlas_builds == 0 && h.blas_builds == 0 && h.blas_rehydrates == 0 && h.copies == 0 {
             return None;
         }
         Some(format!(
-            "rtas hook: tlas={} (insts={}, vas={:x?}), blas={} (geoms={}, tris={}), rehydrate={}, copies={}, fmts(vf,if)={:?}",
+            "rtas hook: tlas={} (insts={}, vas={:x?}), blas={} (geoms={}, tris={}), rehydrate={}, copies={}, fmts(vf,if)={:?}; host blas={}/{} (skip fmt={} unmap={} oom={}), tlas={} (insts map={} unmap={} zero={}, skip_unmap={}, slots={})",
             h.tlas_builds,
             h.total_instances,
             h.seen_tlas_vas,
@@ -357,6 +413,17 @@ impl RtasPool {
             h.blas_rehydrates,
             h.copies,
             h.seen_vf_if,
+            ls.host_blas_built,
+            ls.host_blas_reused,
+            ls.host_blas_skipped_fmt,
+            ls.host_blas_skipped_unmapped,
+            ls.host_blas_skipped_oom,
+            ls.host_tlas_built,
+            ls.tlas_inst_mapped,
+            ls.tlas_inst_unmapped,
+            ls.tlas_inst_zero,
+            ls.host_tlas_skipped_unmapped,
+            ls.tlas_slots_updated,
         ))
     }
 
@@ -497,6 +564,7 @@ impl RtasPool {
                 }
             }
         }
+        unsafe { self.live.destroy_all(dev, accel_fn) };
         unsafe { self.destroy_retired(dev, accel_fn, u64::MAX) };
     }
 }
