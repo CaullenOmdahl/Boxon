@@ -46,7 +46,7 @@ pub(crate) fn compute_over_line(
     let rt_reserve = (vram_budget / 10).min(1536 << 20);
     let kept = rt_reserve.saturating_sub(targets);
     let ov = (vram_usage + kept).saturating_sub(arena_free) as i64 - vram_line as i64;
-    let gtt_headroom = (gtt_budget / 10).max(2 << 30);
+    let gtt_headroom = (gtt_budget / 10).max(2 << 30).min(gtt_budget / 6);
     let gtt_line = gtt_budget.saturating_sub(gtt_headroom);
     let og = if gtt_budget == 0 {
         i64::MIN / 2
@@ -75,6 +75,13 @@ pub(crate) fn apply_streaming_budget(
     } else {
         (phys_ov, phys_budget)
     }
+}
+
+/// Soft cap on idle streamed arena texture bytes (`clamp(budget / 6, 512 MiB, 2 GiB)`) so
+/// long sessions do not accumulate unbounded stale texture copies below the hard VRAM pressure line.
+#[inline]
+pub(crate) fn arena_streamed_cap_bytes(vram_budget: u64) -> u64 {
+    (vram_budget / 6).clamp(512 << 20, 2048 << 20)
 }
 
 /// Evaluates whether there is room for new VRAM textures, requiring `hysteresis` extra headroom to
@@ -202,14 +209,31 @@ impl VulkanBackend {
         let Some((ov, og, budget)) = self.over_line() else { return };
         let pct = (budget / 100) as i64;
         let over = ov.max(og);
-        if over < -2 * pct || (budget >= (20 << 30) && over < 0) {
+        let streamed_bytes = self.target_bytes.get().2;
+        let streamed_cap = arena_streamed_cap_bytes(budget);
+        let soft_cap = over < -2 * pct && (self.unnamed.len() > 2048 || streamed_bytes > streamed_cap);
+        if (over < -2 * pct || (budget >= (20 << 30) && over < 0)) && !soft_cap {
             return;
         }
         let t0 = crate::tick::Tick::now();
-        let ms = if over <= 5 * pct { 5000 } else { 1500 };
-        let max_evict = if over > 0 { 512 } else { 256 };
-        let vram_pressure = ov >= og;
-        let mut to_free = over + 5 * pct;
+        let ms = if !soft_cap {
+            if over <= 5 * pct { 5000 } else { 1500 }
+        } else {
+            10_000
+        };
+        let max_evict = if soft_cap {
+            128
+        } else if over > 0 {
+            512
+        } else {
+            256
+        };
+        let vram_pressure = !soft_cap && ov >= og;
+        let mut to_free = if soft_cap {
+            (streamed_bytes.saturating_sub(streamed_cap) as i64).max(if self.unnamed.len() > 2048 { 64 << 20 } else { 0 })
+        } else {
+            over + 5 * pct
+        };
         let frame = self.frame_no;
         let mut idle: Vec<(std::time::Instant, u64)> = self
             .unnamed
@@ -218,6 +242,7 @@ impl VulkanBackend {
                 frame.saturating_sub(f) >= 4
                     && at.elapsed().as_millis() >= ms
                     && (!vram_pressure || !self.images.get(id).is_some_and(|img| self.life.is_gtt(img.image)))
+                    && (!soft_cap || self.images.get(id).is_some_and(|img| self.arena_of.contains_key(&img.image)))
             })
             .map(|(&id, &(at, _))| (at, id))
             .collect();
@@ -359,7 +384,7 @@ pub(crate) fn gtt_budget(tm: &crate::tmem::TitleMemory) -> umem::Budget {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_streaming_budget, compute_over_line, room_with_hysteresis, ROOM_HYSTERESIS};
+    use super::{apply_streaming_budget, arena_streamed_cap_bytes, compute_over_line, room_with_hysteresis, ROOM_HYSTERESIS};
 
     const MIB: u64 = 1 << 20;
 
@@ -412,5 +437,15 @@ mod tests {
         let (ov_over, eff_budget) = apply_streaming_budget(phys_ov, 14_256 * MIB, 1_200 * MIB, 1_024 * MIB);
         assert_eq!(ov_over, (176 * MIB) as i64);
         assert_eq!(eff_budget, 1_024 * MIB);
+    }
+
+    #[test]
+    fn gtt_headroom_caps_cleanly_on_16gb_ram_hosts() {
+        // 8 GiB GTT budget must reserve 8 GiB / 6 (~1.33 GiB), not a fixed 2 GiB (25%).
+        let (_, og) = compute_over_line(4_096 * MIB, 8_192 * MIB, 6_400 * MIB, 8_192 * MIB, 512 * MIB, 0);
+        assert!(og < 0, "6.4 GiB used on 8 GiB GTT must stay under ~6.67 GiB line (og={og})");
+        assert_eq!(arena_streamed_cap_bytes(14_256 * MIB), 2_048 * MIB);
+        assert_eq!(arena_streamed_cap_bytes(6_144 * MIB), 1_024 * MIB);
+        assert_eq!(arena_streamed_cap_bytes(2_048 * MIB), 512 * MIB);
     }
 }

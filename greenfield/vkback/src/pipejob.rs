@@ -659,6 +659,32 @@ fn remove_stale_temps(path: &std::path::Path) {
 /// Above this the saved cache is not loaded: typical multi-thousand-pipeline caches already use ~300 MB, so 2 GiB
 /// leaves ample headroom for extended play without re-introducing multi-GB RGP capture caches.
 pub const MAX_CACHE_BYTES: u64 = 2 << 30;
+pub const MAX_CACHE_BYTES_LOW_RAM: u64 = 512 << 20;
+
+/// Returns the pipeline cache size cap for a system with `total_ram_bytes` host RAM, lowering
+/// to 512 MiB on `<= 16 GiB` RAM machines so loading + driver copies do not exhaust memory.
+#[inline]
+pub fn max_cache_bytes_for_ram(total_ram_bytes: u64) -> u64 {
+    if total_ram_bytes > 0 && total_ram_bytes <= (16 << 30) {
+        MAX_CACHE_BYTES_LOW_RAM
+    } else {
+        MAX_CACHE_BYTES
+    }
+}
+
+/// Detects physical host RAM via `/proc/meminfo` (on Linux) and returns the pipeline cache cap.
+pub fn max_cache_bytes() -> u64 {
+    let mem_kb = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("MemTotal:"))
+                .and_then(|v| v.split_whitespace().next())
+                .and_then(|n| n.parse::<u64>().ok())
+        })
+        .unwrap_or(0);
+    max_cache_bytes_for_ram(mem_kb.saturating_mul(1024))
+}
 
 /// Why the shared pipeline cache must be neither loaded nor saved in this process, if it must not:
 /// `mesa_vk_trace` is MESA_VK_TRACE (any value: RADV keeps shader IR in its pipelines for RGP, and saving would put
@@ -695,8 +721,9 @@ pub fn load_cache(dev: &ash::Device, path: Option<&PathBuf>, skip: Option<&'stat
         how = CacheLoad::Skipped(r);
     } else if let Some(p) = path {
         remove_stale_temps(p);
+        let max_bytes = max_cache_bytes();
         match std::fs::metadata(p).map(|m| m.len()) {
-            Ok(n) if n > MAX_CACHE_BYTES => how = CacheLoad::TooBig(n),
+            Ok(n) if n > max_bytes => how = CacheLoad::TooBig(n),
             Ok(_) => {
                 if let Ok(d) = std::fs::read(p) {
                     how = CacheLoad::Loaded(d.len() as u64);
@@ -760,6 +787,14 @@ mod tests {
         assert_eq!(super::compute_busy_threads(16, 6, true, 0x1002, true), 14);
         assert_eq!(super::compute_busy_threads(16, 3, false, 0x1002, false), 14);
         assert_eq!(super::compute_busy_threads(16, 3, true, 0x10de, false), 14);
+    }
+
+    #[test]
+    fn pipeline_cache_cap_scales_for_16gb_ram_hosts() {
+        assert_eq!(super::max_cache_bytes_for_ram(16 << 30), super::MAX_CACHE_BYTES_LOW_RAM);
+        assert_eq!(super::max_cache_bytes_for_ram(12 << 30), super::MAX_CACHE_BYTES_LOW_RAM);
+        assert_eq!(super::max_cache_bytes_for_ram(32 << 30), super::MAX_CACHE_BYTES);
+        assert_eq!(super::max_cache_bytes_for_ram(0), super::MAX_CACHE_BYTES);
     }
 }
 
