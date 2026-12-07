@@ -160,13 +160,17 @@ pub enum Entry {
     /// (`pipeline::memory_use`): pipeline (u64), flags (u32: 1 builder, 2 stores by address), root
     /// UAV slots (u64, a bit per root parameter).
     PipelineBuilder = 316,
+    /// Live (`bvh_hook`): guest ray-tracing acceleration structure build/rehydrate call.
+    RtasBuild = 317,
+    /// Live (`bvh_hook`): guest ray-tracing acceleration structure copy call.
+    RtasCopy = 318,
 }
 
 impl Entry {
     /// The entry with the number `n`, for readers of the file.
     pub fn from_u16(n: u16) -> Option<Entry> {
         use Entry::*;
-        const ALL: [Entry; 89] = [
+        const ALL: [Entry; 91] = [
             ListClose, ListReset, Draw, DrawIndexed, Dispatch, CopyBufferRegion, CopyTextureRegion,
             CopyResource, Resolve, Topology, Viewports, Scissors, BlendFactor, StencilRef,
             SetPipeline, Barrier, Heaps, ComputeTable, GraphicsTable, ComputeConstant,
@@ -182,7 +186,7 @@ impl Entry {
             RegisterPagePool, CreatePipeline, CreateCbv, CreateSrv, CreateUav, CreateRtv, CreateDsv,
             CreateSampler, CreateSamplerX, CreatePlacedSrv, CreatePlacedUav, CopyDescriptorsSimple,
             CopyDescriptors, FenceSignal, UnregisterPagePool, ViewEntry, ViewShape, ViewForget,
-            PipelineBuilder,
+            PipelineBuilder, RtasBuild, RtasCopy,
         ];
         ALL.into_iter().find(|e| *e as u16 == n)
     }

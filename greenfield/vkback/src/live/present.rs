@@ -81,6 +81,9 @@ impl Live {
             (self.log)(&format!("  {}", self.be.cfg.tools.report()));
             (self.log)(&format!("  memory: {}; {}; {}", self.be.mem_report(), self.be.hold_report(), self.be.store_report()));
             (self.log)(&format!("  pipeline state since the last line: {}", self.be.pstate.report()));
+            if let Some(line) = self.be.rtas.telemetry_summary() {
+                (self.log)(&format!("  {line}"));
+            }
             self.be.flush_hot_notes();
             for l in crate::notes::window_lines(&mut self.be.issues) {
                 (self.log)(&l);

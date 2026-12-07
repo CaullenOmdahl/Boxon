@@ -149,9 +149,32 @@ pub fn run(
     for (name, dll) in &dlls {
         show(name, dll.bind_imports(&with_dlls, policy)?);
     }
+    struct BvhHookResolver<'a>(&'a dyn boxon_loader::ImportResolver);
+    impl boxon_loader::ImportResolver for BvhHookResolver<'_> {
+        fn resolve(&self, dll: &str, symbol: &boxon_pe::ImportSymbol) -> boxon_loader::Resolution {
+            let found = self.0.resolve(dll, symbol);
+            if let boxon_loader::Resolution::Found {
+                address,
+                provenance: boxon_loader::Provenance::Title,
+            } = found
+                && let boxon_pe::ImportSymbol::Name { name, .. } = symbol
+                && let Some(hook) = boxon_gpu_vk::bvh_hook::resolve(dll, name, address)
+            {
+                return boxon_loader::Resolution::Found {
+                    address: hook,
+                    provenance: boxon_loader::Provenance::Hle,
+                };
+            }
+            found
+        }
+    }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
     boxon_hle::runtime::set_command_line(&format!("G:\\{exe_name}"), title_args);
-    show(&exe_name, image.bind_imports(&with_dlls, policy)?);
+    if boxon_hle::is_vulkan_backend() {
+        show(&exe_name, image.bind_imports(&BvhHookResolver(&with_dlls), policy)?);
+    } else {
+        show(&exe_name, image.bind_imports(&with_dlls, policy)?);
+    }
     #[cfg(windows)]
     if execute && boxon_hle::is_vulkan_backend() {
         // SAFETY: the image stays mapped, and nothing of it has run yet.

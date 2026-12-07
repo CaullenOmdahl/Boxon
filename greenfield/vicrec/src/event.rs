@@ -75,6 +75,7 @@ entries! {
     CreatePlacedUav = 308, CopyDescriptorsSimple = 309, CopyDescriptors = 310,
     FenceSignal = 311, UnregisterPagePool = 312,
     ViewEntry = 313, ViewShape = 314, ViewForget = 315, PipelineBuilder = 316,
+    RtasBuild = 317, RtasCopy = 318,
 }
 
 impl Entry {
