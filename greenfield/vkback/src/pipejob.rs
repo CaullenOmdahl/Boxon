@@ -486,14 +486,56 @@ pub fn busy_threads() -> usize {
 }
 
 /// Jobs not taken yet: those a draw waits for go first, the warm-up's after them (a draw that
-/// wants a pipeline still queued for the warm-up moves it forward, `promote`).
+/// wants a pipeline still queued for the warm-up moves it forward, `promote`), plus active worker
+/// tracking so `promote` can inherit priority when a frame stalls on an in-flight worker.
 #[derive(Default)]
 struct Queues {
     urgent: std::collections::VecDeque<Job>,
     warm: std::collections::VecDeque<Job>,
+    inflight: std::collections::HashMap<u64, (u32, bool)>,
     closed: bool,
     /// Workers with an index below this take jobs; the others wait ([`Workers::set_active`]).
     active: usize,
+}
+
+fn current_worker_tid() -> u32 {
+    #[cfg(target_os = "linux")]
+    {
+        unsafe { libc::syscall(libc::SYS_gettid) as u32 }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
+}
+
+fn set_worker_nice(tid: u32, nice: i32) {
+    #[cfg(target_os = "linux")]
+    if tid != 0 {
+        unsafe {
+            let _ = libc::setpriority(libc::PRIO_PROCESS, tid as libc::id_t, nice as libc::c_int);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (tid, nice);
+}
+
+struct InflightGuard<'a> {
+    queue: &'a Mutex<Queues>,
+    id: u64,
+    tid: u32,
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        let boosted = {
+            let mut q = umem::lockwait::lock(self.queue).unwrap_or_else(|e| e.into_inner());
+            q.inflight.remove(&self.id).is_some_and(|(_, b)| b)
+        };
+        if boosted {
+            set_worker_nice(self.tid, 0);
+        }
+    }
 }
 
 impl Workers {
@@ -506,6 +548,7 @@ impl Workers {
         for i in 0..all {
             let (dev, queue, done, gpl) = (dev.clone(), queue.clone(), done.clone(), gpl.clone());
             if let Ok(h) = std::thread::Builder::new().name(format!("vkback-pipe{i}")).spawn(move || {
+                let my_tid = current_worker_tid();
                 loop {
                     let job = {
                         let mut q = umem::lockwait::lock(&queue.0).unwrap_or_else(|e| e.into_inner());
@@ -515,13 +558,18 @@ impl Workers {
                             }
                             if i < q.active {
                                 if let Some(j) = q.urgent.pop_front().or_else(|| q.warm.pop_front()) {
+                                    q.inflight.insert(j.id, (my_tid, false));
                                     break j;
                                 }
                             }
                             q = queue.1.wait(q).unwrap_or_else(|e| e.into_inner());
                         }
                     };
-                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make_gpl(&dev, cache, gpl.as_deref(), &job))).unwrap_or_else(|_| Err("pipeline make panicked".into()));
+                    let r = {
+                        let _guard = InflightGuard { queue: &queue.0, id: job.id, tid: my_tid };
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make_gpl(&dev, cache, gpl.as_deref(), &job)))
+                            .unwrap_or_else(|_| Err("pipeline make panicked".into()))
+                    };
                     umem::lockwait::lock(&done.0).unwrap_or_else(|e| e.into_inner()).push((job.id, job.n, r));
                     done.1.notify_all();
                 }
@@ -563,12 +611,21 @@ impl Workers {
     }
 
     /// A draw waits for pipeline `id`: if the warm-up queued it and no worker took it yet, it
-    /// goes first.
+    /// goes first; if a worker is already compiling `id`, boost that worker's priority until done.
     pub fn promote(&self, id: u64) {
         let mut q = umem::lockwait::lock(&self.queue.0).unwrap_or_else(|e| e.into_inner());
         if let Some(at) = q.warm.iter().position(|j| j.id == id) {
             let job = q.warm.remove(at).unwrap();
             q.urgent.push_back(job);
+            return;
+        }
+        if let Some(&mut (tid, ref mut boosted)) = q.inflight.get_mut(&id)
+            && !*boosted
+            && tid != 0
+        {
+            *boosted = true;
+            drop(q);
+            set_worker_nice(tid, -5);
         }
     }
 
@@ -864,5 +921,23 @@ mod wave_tests {
         let line = r#"{"status":"ok","wg":[8,4,1],"wave":[32,0,0],"hwave":[0,32],"warn":"","res":{}}"#;
         assert_eq!(Waves::from_probe(line), Some(w([32, 0, 0], [0, 32])));
         assert_eq!(Waves::from_probe(r#"{"status":"fail"}"#), None);
+    }
+
+    #[test]
+    fn inflight_guard_tracks_and_clears_boosted_worker() {
+        use super::{InflightGuard, Mutex, Queues};
+        let queue = Mutex::new(Queues::default());
+        {
+            let mut q = umem::lockwait::lock(&queue).unwrap();
+            q.inflight.insert(42, (0, false));
+            if let Some((_, b)) = q.inflight.get_mut(&42) {
+                *b = true;
+            }
+        }
+        {
+            let _guard = InflightGuard { queue: &queue, id: 42, tid: 0 };
+            assert_eq!(umem::lockwait::lock(&queue).unwrap().inflight.get(&42), Some(&(0, true)));
+        }
+        assert!(umem::lockwait::lock(&queue).unwrap().inflight.is_empty());
     }
 }

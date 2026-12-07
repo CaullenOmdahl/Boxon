@@ -701,18 +701,23 @@ impl Live {
                             self.stats.dropped_lists += 1;
                             continue;
                         }
+                        if self.trace.is_none() && v.is_skippable() {
+                            continue;
+                        }
                         if self.obj(l, seq).is_none() {
                             continue;
                         }
                         ran_pairs.push((l, v));
                     }
-                    self.run_whole_lists(&ran_pairs);
-                    let ran: Vec<u64> = ran_pairs.iter().map(|&(l, _)| l).collect();
-                    self.be.submit(this, &ran);
-                    let serial = self.be.submitted_serial();
-                    for &(_, v) in &ran_pairs {
-                        for &(a, val) in &v.label_writes {
-                            self.label_writes.insert(a, (val, serial));
+                    if !ran_pairs.is_empty() {
+                        self.run_whole_lists(&ran_pairs);
+                        let ran: Vec<u64> = ran_pairs.iter().map(|&(l, _)| l).collect();
+                        self.be.submit(this, &ran);
+                        let serial = self.be.submitted_serial();
+                        for &(_, v) in &ran_pairs {
+                            for &(a, val) in &v.label_writes {
+                                self.label_writes.insert(a, (val, serial));
+                            }
                         }
                     }
                 }

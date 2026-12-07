@@ -520,6 +520,21 @@ impl ClosedList {
     }
 }
 
+impl ClosedList {
+    /// True when this closed list recorded zero GPU work, waits, label writes, barriers,
+    /// special ops, fallback calls, or descriptor slot reads and can be skipped at `Execute`.
+    #[inline]
+    pub(super) fn is_skippable(&self) -> bool {
+        self.last_op_idx.is_none()
+            && self.par_fb == 0
+            && !self.has_waits
+            && self.label_writes.is_empty()
+            && self.special_calls.is_empty()
+            && self.sync_steps.is_empty()
+            && self.total_slots == 0
+    }
+}
+
 /// One event of a batch that the renderer acts on.
 pub(super) enum Item {
     /// Handled from the batch's bytes: creations, releases, written title memory, calls that are
@@ -1058,5 +1073,22 @@ mod tests {
         assert_eq!(cl.special_calls, vec![1]);
         assert_eq!(cl.last_op_idx, Some(1));
         assert!(matches!(cl.sync_steps.as_slice(), [SyncStep::Copy]));
+        assert!(!cl.is_skippable());
+    }
+
+    #[test]
+    fn empty_state_only_list_is_skippable() {
+        let a = 0xC0u64;
+        let mut s = vec![];
+        call(&mut s, 1, Entry::ListReset as u16, a, &[0; 16]);
+        call(&mut s, 2, Entry::SetPipeline as u16, a, &0x100u64.to_le_bytes());
+        call(&mut s, 3, Entry::ListClose as u16, a, &[]);
+        execute(&mut s, 4, 0x900, &[a]);
+
+        let mut dec = Decoder::default();
+        let d = dec.decode(s);
+        let Item::Execute { lists, .. } = &d.items[0] else { panic!("expected Execute") };
+        let cl = lists[0].as_ref().unwrap();
+        assert!(cl.is_skippable());
     }
 }
