@@ -297,6 +297,9 @@ impl VulkanBackend {
                 for j in jobs {
                     match j {
                         Job::Batch(c, s, t, tapes, aw) => {
+                            if aw > 0 && !pending_batches.is_empty() {
+                                submit(&mut cbs, &mut pending_batches, serial, &mut async_wait, &mut ticket);
+                            }
                             pending_batches.push((c, tapes));
                             serial = serial.max(s);
                             async_wait = async_wait.max(aw);

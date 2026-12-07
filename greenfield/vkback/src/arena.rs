@@ -541,8 +541,8 @@ impl Arena {
 pub struct Ring {
     pub size: u64,
     head: u64,
-    /// Pieces in use, oldest first: (start, end, serial).
-    live: std::collections::VecDeque<(u64, u64, u64)>,
+    /// Pieces in use, oldest first: `(start, end, main_serial, async_serial)`.
+    live: std::collections::VecDeque<(u64, u64, u64, u64)>,
 }
 
 impl Ring {
@@ -550,7 +550,7 @@ impl Ring {
         Ring { size, head: 0, live: Default::default() }
     }
 
-    /// `len` bytes (aligned to 256) for work done by serial `tag`; `None` when the ring is full.
+    /// `len` bytes (aligned to 256) for work done by main serial `tag`; `None` when the ring is full.
     pub fn alloc(&mut self, len: u64, tag: u64) -> Option<u64> {
         let len = len.max(1).next_multiple_of(256);
         if len > self.size {
@@ -583,18 +583,38 @@ impl Ring {
             }
         };
         self.head = start + len;
-        self.live.push_back((start, start + len, tag));
+        self.live.push_back((start, start + len, tag, 0));
         Some(start)
     }
 
-    /// The serial the oldest piece in use waits for.
+    /// The main serial the oldest piece in use waits for.
     pub fn oldest(&self) -> Option<u64> {
         self.live.front().map(|p| p.2)
     }
 
-    /// The timeline passed `done`.
+    /// `(main_serial, async_serial)` the oldest piece in use waits for.
+    pub fn oldest_dual(&self) -> Option<(u64, u64)> {
+        self.live.front().map(|p| (p.2, p.3))
+    }
+
+    /// Re-tags buffered pieces prepared for `main_tag` to `async_tag` after async-queue submission.
+    pub fn retag_async(&mut self, main_tag: u64, async_tag: u64) {
+        for p in &mut self.live {
+            if p.2 == main_tag {
+                p.2 = 0;
+                p.3 = async_tag;
+            }
+        }
+    }
+
+    /// The primary timeline passed `done` (retires non-async pieces only).
     pub fn retire(&mut self, done: u64) {
-        while self.live.front().is_some_and(|p| p.2 <= done) {
+        self.retire_dual(done, 0);
+    }
+
+    /// Retires leading pieces whose main and async timelines have passed `main_done` and `async_done`.
+    pub fn retire_dual(&mut self, main_done: u64, async_done: u64) {
+        while self.live.front().is_some_and(|p| p.2 <= main_done && p.3 <= async_done) {
             self.live.pop_front();
         }
     }
@@ -954,5 +974,21 @@ mod tests {
         done_tx.send((0, true, blk, Some(m_wait), 15)).unwrap();
         a.pending.push((0, true));
         assert!(matches!(a.alloc_with(None, 0, true, req, 10, 20), Got::Wait(15)));
+    }
+
+    #[test]
+    fn dual_timeline_ring_waits_for_async_completion() {
+        let mut r = Ring::new(1024);
+        assert_eq!(r.alloc(512, 10), Some(0));
+        assert_eq!(r.alloc(256, 11), Some(512));
+        r.retag_async(10, 3);
+        assert_eq!(r.oldest_dual(), Some((0, 3)));
+
+        // Even if main timeline far exceeds 10, async piece 0 cannot retire until async_done >= 3.
+        r.retire_dual(100, 2);
+        assert_eq!(r.oldest_dual(), Some((0, 3)));
+
+        r.retire_dual(100, 3);
+        assert_eq!(r.oldest_dual(), None);
     }
 }

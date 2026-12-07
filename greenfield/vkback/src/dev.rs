@@ -394,11 +394,19 @@ impl Dev {
         let Some((_, queue, _)) = self.async_pool else {
             return Err(vk::Result::ERROR_FEATURE_NOT_PRESENT);
         };
+        let bind_w = self.keep.as_deref().and_then(|m| m.bind_wait());
         let _aq = umem::lockwait::lock(&ASYNC_QUEUE).unwrap_or_else(|p| p.into_inner());
-        let (ws, wv, wst): (Vec<_>, Vec<_>, Vec<_>) = match wait {
-            Some((s, v, st)) => (vec![s], vec![v], vec![st]),
-            None => (vec![], vec![], vec![]),
-        };
+        let (mut ws, mut wv, mut wst) = (Vec::new(), Vec::new(), Vec::new());
+        if let Some((s, v, st)) = wait {
+            ws.push(s);
+            wv.push(v);
+            wst.push(st);
+        }
+        if let Some((bs, bv)) = bind_w {
+            ws.push(bs);
+            wv.push(bv);
+            wst.push(vk::PipelineStageFlags::ALL_COMMANDS);
+        }
         let ss = [self.async_timeline];
         let sv = [signal_val];
         let mut tsi = vk::TimelineSemaphoreSubmitInfo::default()
@@ -410,7 +418,11 @@ impl Dev {
             .command_buffers(cbs)
             .signal_semaphores(&ss)
             .push_next(&mut tsi);
-        unsafe { self.dev.queue_submit(queue, &[si], vk::Fence::null()) }
+        unsafe { self.dev.queue_submit(queue, &[si], vk::Fence::null()) }?;
+        if let Some(m) = self.keep.as_deref() {
+            m.async_reader_submitted(signal_val);
+        }
+        Ok(())
     }
 }
 
@@ -423,8 +435,9 @@ fn init_async_queue(
         .initial_value(0);
     let async_timeline = unsafe { dev.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut st), None) }
         .unwrap_or(vk::Semaphore::null());
-    // Opt-in only (`VKB_ASYNC_QUEUES=1`) until queue-family ownership transfer (QFOT) barriers
-    // and `umem` sparse-bind flushes are wired for `VK_SHARING_MODE_EXCLUSIVE` images.
+    // Hardened (`umem` sparse-bind/async-reader waits, dual-timeline `fill_ring` retirement, and
+    // `vkback-submit` batch-merge flush), but kept opt-in (`VKB_ASYNC_QUEUES=1`) until the guest
+    // world-entry crash (`boxon-image+0x23cf683`, issue #102) is root-caused.
     let enabled = crate::envc!("VKB_ASYNC_QUEUES").is_ok_and(|v| v == "1");
     // Require a compute-capable queue because `record_fill_phases` runs compute detile dispatches
     // before buffer-to-image copies; transfer-only queues cannot dispatch compute shaders.

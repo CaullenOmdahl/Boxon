@@ -118,6 +118,9 @@ pub(crate) struct Order {
     /// The reader's timeline semaphore (raw handle, 0 = none) and the last value it submitted.
     reader: AtomicU64,
     reader_submitted: AtomicU64,
+    /// Dedicated async-compute reader timeline (raw handle, 0 = none) and last value submitted.
+    async_reader: AtomicU64,
+    async_submitted: AtomicU64,
     /// The highest reader timeline value work recorded so far (submitted or not) will signal
     /// (`reader_reserve`).
     reader_reserved: AtomicU64,
@@ -130,6 +133,8 @@ pub(crate) struct Dead {
     pub(crate) after: u64,
     /// The reader timeline value to pass before the memory goes (`reader_reserved` at `bury`).
     pub(crate) reader_after: u64,
+    /// The async reader timeline value to pass before the memory goes (`async_submitted` at `bury`).
+    pub(crate) async_after: u64,
     pub(crate) handle: crate::os::OsHandle,
     pub(crate) buffer: vk::Buffer,
     pub(crate) memory: vk::DeviceMemory,
@@ -171,7 +176,7 @@ impl Order {
     pub(crate) fn new(device: &ash::Device) -> Result<Order> {
         let mut tl = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
         let tl = unsafe { device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut tl), None)? };
-        Ok(Order { tl, queued: 0.into(), taken: 0.into(), dirty: false.into(), outbox: Mutex::new(VecDeque::new()), sending: Mutex::new(()), reader: 0.into(), reader_submitted: 0.into(), reader_reserved: 0.into(), sender: Default::default() })
+        Ok(Order { tl, queued: 0.into(), taken: 0.into(), dirty: false.into(), outbox: Mutex::new(VecDeque::new()), sending: Mutex::new(()), reader: 0.into(), reader_submitted: 0.into(), async_reader: 0.into(), async_submitted: 0.into(), reader_reserved: 0.into(), sender: Default::default() })
     }
 
     pub(crate) unsafe fn destroy(&self, device: &ash::Device) { device.destroy_semaphore(self.tl, None); }
@@ -204,22 +209,34 @@ impl Order {
         self.dirty.store(false, Ordering::Release);
     }
 
-    /// Whether the reader timeline has already passed `reader_reserved` so buried chunks can be
-    /// reaped as soon as their unbind flush completes.
+    /// Whether both the primary and async reader timelines have already passed their submitted/reserved
+    /// values so buried chunks can be reaped as soon as their unbind flush completes.
     pub(crate) fn can_reap_now(&self, device: &ash::Device) -> bool {
         let reader = self.reader.load(Ordering::Acquire);
-        if reader == 0 {
-            return true;
+        if reader != 0 {
+            let read = unsafe {
+                device.get_semaphore_counter_value(<vk::Semaphore as vk::Handle>::from_raw(reader))
+            }
+            .unwrap_or(0);
+            let need = self
+                .reader_reserved
+                .load(Ordering::Acquire)
+                .max(self.reader_submitted.load(Ordering::Acquire));
+            if need > read {
+                return false;
+            }
         }
-        let read = unsafe {
-            device.get_semaphore_counter_value(<vk::Semaphore as vk::Handle>::from_raw(reader))
+        let ar = self.async_reader.load(Ordering::Acquire);
+        if ar != 0 {
+            let aread = unsafe {
+                device.get_semaphore_counter_value(<vk::Semaphore as vk::Handle>::from_raw(ar))
+            }
+            .unwrap_or(0);
+            if self.async_submitted.load(Ordering::Acquire) > aread {
+                return false;
+            }
         }
-        .unwrap_or(0);
-        let need = self
-            .reader_reserved
-            .load(Ordering::Acquire)
-            .max(self.reader_submitted.load(Ordering::Acquire));
-        need <= read
+        true
     }
 }
 
@@ -350,6 +367,16 @@ impl Memory {
     /// The reader submitted work signalling `value` on its timeline (call after vkQueueSubmit returned).
     pub fn reader_submitted(&self, value: u64) {
         self.order().reader_submitted.fetch_max(value, Ordering::AcqRel);
+    }
+
+    /// Registers/clears the secondary async-compute reader timeline (`vkback::Dev::async_timeline`).
+    pub fn set_async_reader_timeline(&self, sem: vk::Semaphore) {
+        self.order().async_reader.store(vk::Handle::as_raw(sem), Ordering::Release);
+    }
+
+    /// Records a submitted value on the async-compute reader timeline (after `queue_submit` returns).
+    pub fn async_reader_submitted(&self, value: u64) {
+        self.order().async_submitted.fetch_max(value, Ordering::AcqRel);
     }
 
     /// Everything the reader recorded so far, or records until its next call, signals at most
@@ -504,10 +531,13 @@ impl Memory {
         let n = o.taken.load(Ordering::Acquire) + 1;
         let reader = o.reader.load(Ordering::Acquire);
         let after = if needs_reader { o.reader_submitted.load(Ordering::Acquire) } else { 0 };
+        let async_reader = o.async_reader.load(Ordering::Acquire);
+        let async_after = if needs_reader { o.async_submitted.load(Ordering::Acquire) } else { 0 };
         let mut waits = vec![];
         let mut wvals = vec![];
         if n > 1 { waits.push(o.tl); wvals.push(n - 1); }
         if reader != 0 && after > 0 { waits.push(<vk::Semaphore as vk::Handle>::from_raw(reader)); wvals.push(after); }
+        if async_reader != 0 && async_after > 0 { waits.push(<vk::Semaphore as vk::Handle>::from_raw(async_reader)); wvals.push(async_after); }
         // Number and outbox change together under the state lock, so the outbox is in number order.
         o.taken.store(n, Ordering::Release);
         o.mark_dirty();
@@ -587,10 +617,11 @@ impl Memory {
             self.prepare(st, false);
         }
         let reader_after = o.reader_reserved.load(Ordering::Acquire);
-        st.graveyard.push(Dead { after, reader_after, handle, buffer, memory });
+        let async_after = o.async_submitted.load(Ordering::Acquire);
+        st.graveyard.push(Dead { after, reader_after, async_after, handle, buffer, memory });
     }
 
-    /// Frees the buried chunks whose flush ran and whose reader work is done (`reader_reserve`).
+    /// Frees the buried chunks whose flush ran and whose reader work is done (`reader_reserve` + async).
     pub(crate) fn reap(&self, st: &mut State) {
         let o = self.order();
         if st.graveyard.is_empty() { return; }
@@ -600,9 +631,13 @@ impl Memory {
         let read = if reader == 0 { u64::MAX } else {
             unsafe { self.device.get_semaphore_counter_value(<vk::Semaphore as vk::Handle>::from_raw(reader)) }.unwrap_or(0)
         };
+        let async_reader = o.async_reader.load(Ordering::Acquire);
+        let async_read = if async_reader == 0 { u64::MAX } else {
+            unsafe { self.device.get_semaphore_counter_value(<vk::Semaphore as vk::Handle>::from_raw(async_reader)) }.unwrap_or(0)
+        };
         let mut i = 0;
         while i < st.graveyard.len() {
-            if st.graveyard[i].after > done || st.graveyard[i].reader_after > read {
+            if st.graveyard[i].after > done || st.graveyard[i].reader_after > read || st.graveyard[i].async_after > async_read {
                 i += 1;
                 continue;
             }
@@ -708,7 +743,7 @@ mod tests {
     }
 
     fn order() -> Order {
-        Order { tl: vk::Semaphore::null(), queued: 0.into(), taken: 0.into(), dirty: false.into(), outbox: Mutex::new(VecDeque::new()), sending: Mutex::new(()), reader: 0.into(), reader_submitted: 0.into(), reader_reserved: 0.into(), sender: Default::default() }
+        Order { tl: vk::Semaphore::null(), queued: 0.into(), taken: 0.into(), dirty: false.into(), outbox: Mutex::new(VecDeque::new()), sending: Mutex::new(()), reader: 0.into(), reader_submitted: 0.into(), async_reader: 0.into(), async_submitted: 0.into(), reader_reserved: 0.into(), sender: Default::default() }
     }
 
     /// The interleaving of a flush on one thread (binds queued, the flush's call, its publish) with a
