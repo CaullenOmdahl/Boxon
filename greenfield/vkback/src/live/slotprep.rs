@@ -40,6 +40,7 @@ pub(super) enum ChunkItem {
     Fallback { slot_idx: u32, hits_before: u64 },
 }
 
+#[derive(Default)]
 pub(super) struct ChunkOut {
     pub(super) items: Vec<ChunkItem>,
     pub(super) sharded: [Vec<crate::descjob::Job>; crate::descjob::DESC_SHARDS],
@@ -65,6 +66,37 @@ pub(super) struct ChunkOut {
     pub(super) sorted_unique: bool,
     pub(super) first_addr: u64,
     pub(super) last_addr: u64,
+}
+
+impl ChunkOut {
+    fn clear_for_reuse(&mut self) {
+        self.items.clear();
+        for s in &mut self.sharded {
+            s.clear();
+        }
+        self.hits = 0;
+        self.buf_count = 0;
+        self.tex_count = 0;
+        self.null_count = 0;
+        self.null_already_count = 0;
+        self.fallback_count = 0;
+        self.fb_uav_depth = 0;
+        self.fb_uav_target = 0;
+        self.fb_uav_no_view = 0;
+        self.fb_uav_no_placed = 0;
+        self.fb_uav_other = 0;
+        self.fb_tex_miss = 0;
+        self.fb_buf_no_idx = 0;
+        self.fb_buf_hook = 0;
+        self.fb_buf_no_res = 0;
+        self.fb_buf_align = 0;
+        self.fb_struct = 0;
+        self.fb_sampler = 0;
+        self.fb_other = 0;
+        self.sorted_unique = true;
+        self.first_addr = 0;
+        self.last_addr = 0;
+    }
 }
 
 pub(super) struct SlotPrepSnap<'a> {
@@ -290,7 +322,15 @@ fn push_buf_job(
     items.push(ChunkItem::Buf { addr, fidx: idx, cache_fast, words, buf_addr, cbv, clear_img });
 }
 
+#[cfg(test)]
 pub(super) fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: usize) -> ChunkOut {
+    let mut out = ChunkOut::default();
+    prepare_slots_chunk_into(snap, slots, base_idx, &mut out);
+    out
+}
+
+pub(super) fn prepare_slots_chunk_into(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: usize, out: &mut ChunkOut) {
+    out.clear_for_reuse();
     let mut last_heap = (0u64, 0u64);
     let mut hits = 0u64;
     let mut buf_count = 0usize;
@@ -314,13 +354,20 @@ pub(super) fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], b
     let mut sorted_unique = true;
     let mut prev_addr = 0u64;
     let n = slots.len();
-    let mut items = Vec::with_capacity((n / 2).clamp(16, 8192));
-    let mut sharded: [Vec<crate::descjob::Job>; crate::descjob::DESC_SHARDS] = if snap.fast_aside && n >= 64 {
+    let want_items = (n / 2).clamp(16, 8192);
+    if out.items.capacity() < want_items {
+        out.items.reserve(want_items - out.items.capacity());
+    }
+    if snap.fast_aside && n >= 64 {
         let cap = (n / 8).clamp(8, 2048);
-        std::array::from_fn(|_| Vec::with_capacity(cap))
-    } else {
-        Default::default()
-    };
+        for s in &mut out.sharded {
+            if s.capacity() < cap {
+                s.reserve(cap - s.capacity());
+            }
+        }
+    }
+    let mut items = std::mem::take(&mut out.items);
+    let mut sharded = std::mem::take(&mut out.sharded);
     let first_addr = slots.first().map_or(0, |r| r.addr);
     let last_addr = slots.last().map_or(0, |r| r.addr);
 
@@ -870,32 +917,30 @@ pub(super) fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], b
         }
     }
 
-    ChunkOut {
-        items,
-        sharded,
-        hits,
-        buf_count,
-        tex_count,
-        null_count,
-        null_already_count,
-        fallback_count,
-        fb_uav_depth,
-        fb_uav_target,
-        fb_uav_no_view,
-        fb_uav_no_placed,
-        fb_uav_other,
-        fb_tex_miss,
-        fb_buf_no_idx,
-        fb_buf_hook,
-        fb_buf_no_res,
-        fb_buf_align,
-        fb_struct,
-        fb_sampler,
-        fb_other,
-        sorted_unique,
-        first_addr,
-        last_addr,
-    }
+    out.items = items;
+    out.sharded = sharded;
+    out.hits = hits;
+    out.buf_count = buf_count;
+    out.tex_count = tex_count;
+    out.null_count = null_count;
+    out.null_already_count = null_already_count;
+    out.fallback_count = fallback_count;
+    out.fb_uav_depth = fb_uav_depth;
+    out.fb_uav_target = fb_uav_target;
+    out.fb_uav_no_view = fb_uav_no_view;
+    out.fb_uav_no_placed = fb_uav_no_placed;
+    out.fb_uav_other = fb_uav_other;
+    out.fb_tex_miss = fb_tex_miss;
+    out.fb_buf_no_idx = fb_buf_no_idx;
+    out.fb_buf_hook = fb_buf_hook;
+    out.fb_buf_no_res = fb_buf_no_res;
+    out.fb_buf_align = fb_buf_align;
+    out.fb_struct = fb_struct;
+    out.fb_sampler = fb_sampler;
+    out.fb_other = fb_other;
+    out.sorted_unique = sorted_unique;
+    out.first_addr = first_addr;
+    out.last_addr = last_addr;
 }
 
 struct SlotPrepJob {
@@ -912,6 +957,7 @@ struct SlotPrepPool {
     dispatch_lock: std::sync::Mutex<()>,
     state: std::sync::Mutex<SlotPrepJob>,
     wake: std::sync::Condvar,
+    panicked: std::sync::atomic::AtomicBool,
     done_count: std::sync::atomic::AtomicUsize,
     done_lock: std::sync::Mutex<()>,
     done_cv: std::sync::Condvar,
@@ -931,6 +977,7 @@ impl SlotPrepPool {
                 out_ptr: 0,
             }),
             wake: std::sync::Condvar::new(),
+            panicked: std::sync::atomic::AtomicBool::new(false),
             done_count: std::sync::atomic::AtomicUsize::new(0),
             done_lock: std::sync::Mutex::new(()),
             done_cv: std::sync::Condvar::new(),
@@ -963,11 +1010,11 @@ impl SlotPrepPool {
                         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
                             let snap = &*(snap_ptr as *const SlotPrepSnap<'_>);
                             let slots = std::slice::from_raw_parts(slots_ptr as *const SlotRead, slots_len);
-                            prepare_slots_chunk(snap, &slots[a..b], a)
+                            let out = &mut *(out_ptr as *mut ChunkOut).add(worker_idx + 1);
+                            prepare_slots_chunk_into(snap, &slots[a..b], a, out);
                         }));
-                        if let Ok(chunk) = res {
-                            // SAFETY: `worker_idx < n_workers <= MAX_PREP_WORKERS` and each worker writes only its disjoint slot before signaling completion.
-                            unsafe { *(out_ptr as *mut Option<ChunkOut>).add(worker_idx) = Some(chunk) };
+                        if res.is_err() {
+                            p.panicked.store(true, std::sync::atomic::Ordering::Release);
                         }
                         if p.done_count.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1 == n_workers {
                             let _g = p.done_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -980,14 +1027,31 @@ impl SlotPrepPool {
     }
 }
 
+#[cfg(test)]
 pub(super) fn prepare_slots_parallel(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], threads: usize) -> Vec<ChunkOut> {
+    let mut chunks = Vec::new();
+    let n = prepare_slots_parallel_into(snap, slots, threads, &mut chunks);
+    chunks.truncate(n);
+    chunks
+}
+
+pub(super) fn prepare_slots_parallel_into(
+    snap: &SlotPrepSnap<'_>,
+    slots: &[SlotRead],
+    threads: usize,
+    chunks: &mut Vec<ChunkOut>,
+) -> usize {
     static POOL: std::sync::OnceLock<Arc<SlotPrepPool>> = std::sync::OnceLock::new();
     let max_threads = std::thread::available_parallelism()
         .map_or(MAX_PREP_THREADS, |n| n.get())
         .clamp(2, MAX_PREP_THREADS);
     let n_chunks = threads.clamp(1, max_threads).min(slots.len().div_ceil(256).max(1));
+    if chunks.is_empty() {
+        chunks.push(ChunkOut::default());
+    }
     if n_chunks <= 1 {
-        return vec![prepare_slots_chunk(snap, slots, 0)];
+        prepare_slots_chunk_into(snap, slots, 0, &mut chunks[0]);
+        return 1;
     }
     let chunk_len = slots.len().div_ceil(n_chunks);
     let mut ranges = [(0usize, 0usize); MAX_PREP_THREADS];
@@ -1000,12 +1064,17 @@ pub(super) fn prepare_slots_parallel(snap: &SlotPrepSnap<'_>, slots: &[SlotRead]
         start = end;
     }
     if actual_chunks <= 1 {
-        return vec![prepare_slots_chunk(snap, slots, 0)];
+        prepare_slots_chunk_into(snap, slots, 0, &mut chunks[0]);
+        return 1;
+    }
+    while chunks.len() < actual_chunks {
+        chunks.push(ChunkOut::default());
     }
     let n_workers = actual_chunks - 1;
     let pool = POOL.get_or_init(SlotPrepPool::new);
     let _dispatch = pool.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
-    let mut worker_out: [Option<ChunkOut>; MAX_PREP_WORKERS] = std::array::from_fn(|_| None);
+    let out_ptr = chunks.as_mut_ptr() as usize;
+    pool.panicked.store(false, std::sync::atomic::Ordering::Release);
     pool.done_count.store(0, std::sync::atomic::Ordering::Release);
     {
         let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1014,13 +1083,14 @@ pub(super) fn prepare_slots_parallel(snap: &SlotPrepSnap<'_>, slots: &[SlotRead]
         st.slots_len = slots.len();
         st.n_workers = n_workers;
         st.ranges.copy_from_slice(&ranges[1..MAX_PREP_THREADS]);
-        st.out_ptr = worker_out.as_mut_ptr() as usize;
+        st.out_ptr = out_ptr;
         st.epoch += 1;
     }
     pool.wake.notify_all();
 
     let (a0, b0) = ranges[0];
-    let first = prepare_slots_chunk(snap, &slots[a0..b0], a0);
+    // SAFETY: `out_ptr` has `chunks.len() >= actual_chunks >= 1` slots and workers only touch indices `1..=n_workers`.
+    unsafe { prepare_slots_chunk_into(snap, &slots[a0..b0], a0, &mut *(out_ptr as *mut ChunkOut)) };
 
     {
         let mut dg = pool.done_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1028,11 +1098,6 @@ pub(super) fn prepare_slots_parallel(snap: &SlotPrepSnap<'_>, slots: &[SlotRead]
             dg = pool.done_cv.wait(dg).unwrap_or_else(|e| e.into_inner());
         }
     }
-
-    let mut out = Vec::with_capacity(actual_chunks);
-    out.push(first);
-    for slot in worker_out.iter_mut().take(n_workers) {
-        out.push(slot.take().expect("slot prep worker panicked"));
-    }
-    out
+    assert!(!pool.panicked.load(std::sync::atomic::Ordering::Acquire), "slot prep worker panicked");
+    actual_chunks
 }
