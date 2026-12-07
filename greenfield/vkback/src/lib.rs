@@ -2370,7 +2370,7 @@ enum NoRange {
 
 /// Mip/layer range and view type of a D3D12 SRV/UAV description (`viewdesc::range`), in the
 /// image's levels (`Img::base`).
-fn view_range(srv: bool, d: &[u32; 10], img: &Img) -> Result<(vk::ImageViewType, u32, u32, u32, u32), NoRange> {
+pub(crate) fn view_range(srv: bool, d: &[u32; 10], img: &Img) -> Result<(vk::ImageViewType, u32, u32, u32, u32), NoRange> {
     let (ty, mip, mips, layer, layers) = viewdesc::range(srv, d, img.mips + img.base, img.layers).ok_or(NoRange::Dimension)?;
     Ok((ty, mip.checked_sub(img.base).ok_or(NoRange::BelowBase)?, mips, layer, layers))
 }

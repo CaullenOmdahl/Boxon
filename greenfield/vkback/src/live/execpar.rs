@@ -267,7 +267,7 @@ pub(super) fn precheck_one_list_slots(snap: &SlotScanSnap<'_>, cl: &ClosedList) 
         if off < fbytes && (off & 31) == 0 {
             let sidx = (off >> 5) as u32;
             let e = unsafe { *fslice.get_unchecked(sidx as usize) };
-            if e.set && e.val == r.words {
+            if e.set && e.val == super::slots::cache_words_for(r.words) {
                 match be_idx_hit_for_stage1(snap.be, sidx) {
                     Some(Some(_)) => has_exact = true,
                     Some(None) => {}

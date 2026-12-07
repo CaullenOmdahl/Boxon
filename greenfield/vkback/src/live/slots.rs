@@ -22,6 +22,7 @@ pub(super) fn cache_words_for(words: [u32; 3]) -> [u32; 3] {
 pub(super) enum ChunkItem {
     HitHook { addr: u64, idx: u32 },
     Buf { addr: u64, fidx: u32, words: [u32; 3], index: u32, kind: u32, cbv: bool, twin: bool, buf_addr: u64, len: u64, entry: u32 },
+    Tex { addr: u64, fidx: u32, words: [u32; 3], resource: u64, image: ash::vk::Image, view: ash::vk::ImageView, known_placed: bool, clamped: bool },
     Null { addr: u64, fidx: Option<u32>, words: [u32; 3] },
     NullAlready { addr: u64, fidx: u32, words: [u32; 3] },
     AddrZero { addr: u64, fidx: Option<u32>, words: [u32; 3], len: u64 },
@@ -32,6 +33,8 @@ pub(super) struct ChunkOut {
     pub(super) items: Vec<ChunkItem>,
     pub(super) hits: u64,
     pub(super) buf_count: usize,
+    pub(super) tex_count: usize,
+    pub(super) fallback_count: usize,
     pub(super) sorted_unique: bool,
     pub(super) first_addr: u64,
     pub(super) last_addr: u64,
@@ -43,16 +46,23 @@ pub(super) struct SlotPrepSnap<'a> {
     pub(super) table: &'a ViewTable,
     pub(super) view_heaps: &'a [(u64, u64)],
     pub(super) buffers: &'a HashMap<u64, (u64, u64)>,
+    pub(super) placed_ids: &'a HashMap<(u64, [u32; 14]), u64>,
+    pub(super) targets_at: &'a std::collections::BTreeMap<u64, u64>,
+    pub(super) held_from: &'a HashMap<u64, u32>,
+    pub(super) images: &'a HashMap<u64, crate::Img>,
+    pub(super) views: &'a HashMap<crate::ViewKey, ash::vk::ImageView>,
+    pub(super) partial_min_lod: &'a std::collections::HashMap<ash::vk::Image, u32>,
     pub(super) read_hooks: &'a crate::slotcache::SlotBits,
     pub(super) image_slots: &'a crate::slotcache::SlotBits,
     pub(super) non_null_slots: &'a crate::slotcache::SlotBits,
     pub(super) buffer_slots: &'a crate::slotcache::SlotBits,
-    pub(super) slot_retry_empty: bool,
     pub(super) heap_slots: u32,
     pub(super) strides_cap: u64,
     pub(super) view_align: u64,
     pub(super) fast_aside: bool,
     pub(super) index_slots: bool,
+    pub(super) min_lod_supported: bool,
+    pub(super) watch_sh_tex_off: bool,
 }
 
 #[inline(always)]
@@ -83,6 +93,8 @@ fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: us
     let mut last_heap = (0u64, 0u64);
     let mut hits = 0u64;
     let mut buf_count = 0usize;
+    let mut tex_count = 0usize;
+    let mut fallback_count = 0usize;
     let mut sorted_unique = true;
     let mut prev_addr = 0u64;
     let mut items = Vec::new();
@@ -97,6 +109,7 @@ fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: us
         let r = unsafe { slots.get_unchecked(i) };
         if r.addr & DEDUPED != 0 {
             sorted_unique = false;
+            fallback_count += 1;
             items.push(ChunkItem::Fallback { slot_idx: (base_idx + i) as u32, hits_before: hits });
             continue;
         }
@@ -106,6 +119,7 @@ fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: us
         prev_addr = r.addr;
 
         if !snap.stale_words.is_empty() && snap.stale_words.contains_key(&r.addr) {
+            fallback_count += 1;
             items.push(ChunkItem::Fallback { slot_idx: (base_idx + i) as u32, hits_before: hits });
             continue;
         }
@@ -133,8 +147,7 @@ fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: us
         }
 
         if r.words[0] != frame::views::VIEW_TAG {
-            if snap.slot_retry_empty
-                && let Some(idx) = fidx
+            if let Some(idx) = fidx
                 && u64::from(idx) < snap.strides_cap
                 && !snap.image_slots.contains(idx)
                 && !snap.read_hooks.contains(idx)
@@ -170,6 +183,7 @@ fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: us
                     continue;
                 }
             }
+            fallback_count += 1;
             items.push(ChunkItem::Fallback { slot_idx: (base_idx + i) as u32, hits_before: hits });
             continue;
         }
@@ -209,6 +223,48 @@ fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: us
                         }
                     }
                 }
+                fallback_count += 1;
+                items.push(ChunkItem::Fallback { slot_idx: (base_idx + i) as u32, hits_before: hits });
+            }
+            frame::views::ResolvedRef::Placed { unordered: false, resource, rest, address }
+                if rest[1] != crate::viewdesc::SRV_STRUCTURE && address != 0 && snap.watch_sh_tex_off =>
+            {
+                if let Some(idx) = fidx
+                    && idx < snap.heap_slots
+                    && !snap.targets_at.contains_key(&address)
+                {
+                    let mut key_words = *resource;
+                    key_words[1] = 0;
+                    key_words[13] = 0;
+                    if let Some(&pid) = snap.placed_ids.get(&(address, key_words)) {
+                        let first = if rest[1] == 4 { rest[4].min(15) } else { 0 };
+                        let desc: &[u32; 10] = rest[..10].try_into().unwrap();
+                        if !snap.held_from.get(&pid).is_some_and(|&h| first < h)
+                            && let Some((image, view, clamped)) = crate::slotwrite::resolve_existing_srv_view(
+                                snap.images,
+                                snap.views,
+                                snap.partial_min_lod,
+                                snap.min_lod_supported,
+                                pid,
+                                desc,
+                            )
+                        {
+                            tex_count += 1;
+                            items.push(ChunkItem::Tex {
+                                addr: r.addr,
+                                fidx: idx,
+                                words: r.words,
+                                resource: pid,
+                                image,
+                                view,
+                                known_placed: true,
+                                clamped,
+                            });
+                            continue;
+                        }
+                    }
+                }
+                fallback_count += 1;
                 items.push(ChunkItem::Fallback { slot_idx: (base_idx + i) as u32, hits_before: hits });
             }
             frame::views::ResolvedRef::Borrowed(&frame::views::View::Constant { address, size }) => {
@@ -234,6 +290,7 @@ fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: us
                         continue;
                     }
                 }
+                fallback_count += 1;
                 items.push(ChunkItem::Fallback { slot_idx: (base_idx + i) as u32, hits_before: hits });
             }
             frame::views::ResolvedRef::Borrowed(frame::views::View::Shader { resource, desc: Some(d) })
@@ -274,8 +331,39 @@ fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: us
                 if zero_addr {
                     items.push(ChunkItem::AddrZero { addr: r.addr, fidx, words: r.words, len: 0 });
                 } else {
+                    fallback_count += 1;
                     items.push(ChunkItem::Fallback { slot_idx: (base_idx + i) as u32, hits_before: hits });
                 }
+            }
+            frame::views::ResolvedRef::Borrowed(frame::views::View::Shader { resource, desc: Some(d) })
+                if d[1] != crate::viewdesc::SRV_STRUCTURE && *resource != 0 && snap.watch_sh_tex_off =>
+            {
+                if let Some(idx) = fidx
+                    && idx < snap.heap_slots
+                    && let Some((image, view, clamped)) = crate::slotwrite::resolve_existing_srv_view(
+                        snap.images,
+                        snap.views,
+                        snap.partial_min_lod,
+                        snap.min_lod_supported,
+                        *resource,
+                        d,
+                    )
+                {
+                    tex_count += 1;
+                    items.push(ChunkItem::Tex {
+                        addr: r.addr,
+                        fidx: idx,
+                        words: r.words,
+                        resource: *resource,
+                        image,
+                        view,
+                        known_placed: false,
+                        clamped,
+                    });
+                    continue;
+                }
+                fallback_count += 1;
+                items.push(ChunkItem::Fallback { slot_idx: (base_idx + i) as u32, hits_before: hits });
             }
             frame::views::ResolvedRef::Borrowed(frame::views::View::Unordered { resource, desc: Some(d), .. })
                 if d[1] == 1 =>
@@ -315,6 +403,7 @@ fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: us
                 if zero_addr {
                     items.push(ChunkItem::AddrZero { addr: r.addr, fidx, words: r.words, len: 0 });
                 } else {
+                    fallback_count += 1;
                     items.push(ChunkItem::Fallback { slot_idx: (base_idx + i) as u32, hits_before: hits });
                 }
             }
@@ -322,12 +411,13 @@ fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: us
                 items.push(ChunkItem::Null { addr: r.addr, fidx, words: r.words });
             }
             _ => {
+                fallback_count += 1;
                 items.push(ChunkItem::Fallback { slot_idx: (base_idx + i) as u32, hits_before: hits });
             }
         }
     }
 
-    ChunkOut { items, hits, buf_count, sorted_unique, first_addr, last_addr }
+    ChunkOut { items, hits, buf_count, tex_count, fallback_count, sorted_unique, first_addr, last_addr }
 }
 
 struct SlotPrepJob {
@@ -572,6 +662,8 @@ impl Live {
                 let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, MAX_PREP_THREADS);
                 let fast_aside = self.be.can_fast_aside_buf();
                 self.be.stride_zeros_owed();
+                let tp = crate::tick::Tick::now();
+                let watch_sh_tex_off = crate::slotwrite::watch_sh_tex_off(self.be.watch.is_some());
                 let chunks = {
                     let snap = SlotPrepSnap {
                         slot_cache: self.slot_cache.snap(),
@@ -579,19 +671,27 @@ impl Live {
                         table: &self.table,
                         view_heaps: &self.be.view_heaps,
                         buffers: &self.be.buffers,
+                        placed_ids: &self.be.placed_ids,
+                        targets_at: &self.be.targets_at,
+                        held_from: &self.be.held_from,
+                        images: &self.be.images,
+                        views: &self.be.views,
+                        partial_min_lod: &self.be.life.partial_min_lod,
                         read_hooks: &self.be.read_hooks,
                         image_slots: &self.be.image_slots,
                         non_null_slots: &self.be.non_null_slots,
                         buffer_slots: &self.be.buffer_slots,
-                        slot_retry_empty: self.be.slot_retry.is_empty(),
                         heap_slots: self.be.cfg.heap_slots,
                         strides_cap: self.be.non_null_slots.bit_cap(),
                         view_align: self.be.view_align(),
                         fast_aside,
                         index_slots: self.be.index_slots,
+                        min_lod_supported: self.be.d.min_lod,
+                        watch_sh_tex_off,
                     };
                     prepare_slots_parallel(&snap, slots, threads)
                 };
+                self.be.pf("slots: parallel prep", tp);
                 let mut all_sorted_unique = chunks.iter().all(|c| c.sorted_unique);
                 if all_sorted_unique {
                     for w in chunks.windows(2) {
@@ -602,10 +702,14 @@ impl Live {
                     }
                 }
                 if all_sorted_unique || !has_duplicates_or_deduped(slots) {
+                    let tc = crate::tick::Tick::now();
                     self.commit_prepared_chunks(slots, &chunks, seq);
+                    self.be.pf("slots: parallel commit", tc);
                     return;
                 }
+                self.be.pf_count("slots: serial (had dups/deduped, count only)");
             }
+            let ts = crate::tick::Tick::now();
             let batch = slots.len() >= 256 && self.be.live;
             if batch {
                 self.be.begin_aside_batch();
@@ -614,6 +718,7 @@ impl Live {
             if batch {
                 self.be.flush_aside_batch();
             }
+            self.be.pf("slots: fast_serial", ts);
             return;
         }
         for r in slots {
@@ -624,6 +729,11 @@ impl Live {
     fn commit_prepared_chunks(&mut self, slots: &[SlotRead], chunks: &[ChunkOut], seq: u64) {
         self.be.begin_aside_batch();
         let total_bufs: usize = chunks.iter().map(|c| c.buf_count).sum();
+        let total_tex: usize = chunks.iter().map(|c| c.tex_count).sum();
+        let total_fb: usize = chunks.iter().map(|c| c.fallback_count).sum();
+        let now = crate::tick::Tick::now();
+        self.be.pf_batch("slots: items Tex (count only)", now, total_tex as u64);
+        self.be.pf_batch("slots: items Fallback (count only)", now, total_fb as u64);
         self.be.aside.get_mut().reserve_sharded(total_bufs.div_ceil(4));
         let base_rep0 = self.be.base_replaced;
         let mut hits = 0u64;
@@ -636,6 +746,7 @@ impl Live {
                 if ii + 8 < m {
                     let na = match items[ii + 8] {
                         ChunkItem::Buf { addr, .. }
+                        | ChunkItem::Tex { addr, .. }
                         | ChunkItem::Null { addr, .. }
                         | ChunkItem::NullAlready { addr, .. }
                         | ChunkItem::AddrZero { addr, .. }
@@ -680,12 +791,41 @@ impl Live {
                         self.be.hot_counts.inc_write_view();
                         self.slot_cache.insert_at(addr, Some(fidx), words);
                     }
+                    ChunkItem::Tex { addr, fidx, words, resource, image, view, known_placed, clamped } => {
+                        if !known_placed {
+                            self.obj(resource, seq);
+                        }
+                        if let Some(cache) = self.be.commit_resolved_texture_slot(
+                            addr,
+                            fidx,
+                            true,
+                            resource,
+                            image,
+                            view,
+                            clamped,
+                            known_placed,
+                        ) {
+                            if known_placed && !self.be.texw.paced_set.is_empty() {
+                                self.be.texw.paced_set.remove(&addr);
+                            }
+                            if cache {
+                                self.slot_cache.insert_at(addr, Some(fidx), words);
+                            } else {
+                                self.forget_slots();
+                            }
+                        } else {
+                            self.slot_read_one(&SlotRead { addr, words }, seq);
+                        }
+                    }
                     ChunkItem::Null { addr, fidx, words } => {
                         if self.be.write_not_a_view_slot(addr, fidx, words) {
                             self.slot_cache.insert_at(addr, fidx, NON_VIEW_WORDS);
                         }
                     }
                     ChunkItem::NullAlready { addr, fidx, words } => {
+                        if !self.be.slot_retry.is_empty() {
+                            let _ = self.be.slot_retry.done(addr);
+                        }
                         if self.be.stride_owed.is_none() {
                             if self.be.hot_counts.record_not_a_view() {
                                 self.be.note("slot is not a view", || format!("{addr:#x} {words:x?}"));
@@ -1194,22 +1334,35 @@ mod tests {
         let view_heaps = vec![(heap_start, heap_end)];
         let mut stale_words = HashMap::default();
         stale_words.insert(slots[15].addr, slots[15].words);
+        let placed_ids = HashMap::default();
+        let targets_at = std::collections::BTreeMap::new();
+        let held_from = HashMap::default();
+        let images = HashMap::default();
+        let views = HashMap::default();
+        let partial_min_lod = std::collections::HashMap::new();
         let snap = SlotPrepSnap {
             slot_cache: cache.snap(),
             stale_words: &stale_words,
             table: &table,
             view_heaps: &view_heaps,
             buffers: &buffers,
+            placed_ids: &placed_ids,
+            targets_at: &targets_at,
+            held_from: &held_from,
+            images: &images,
+            views: &views,
+            partial_min_lod: &partial_min_lod,
             read_hooks: &read_hooks,
             image_slots: &image_slots,
             non_null_slots: &image_slots,
             buffer_slots: &image_slots,
-            slot_retry_empty: true,
             heap_slots,
             strides_cap: u64::from(heap_slots),
             view_align: 4,
             fast_aside: true,
             index_slots: false,
+            min_lod_supported: false,
+            watch_sh_tex_off: true,
         };
 
         let serial = prepare_slots_chunk(&snap, &slots, 0);
@@ -1275,22 +1428,35 @@ mod tests {
         let read_hooks = crate::slotcache::SlotBits::new(u64::from(heap_slots));
         let image_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
         let view_heaps = vec![(heap_start, heap_end)];
+        let placed_ids = HashMap::default();
+        let targets_at = std::collections::BTreeMap::new();
+        let held_from = HashMap::default();
+        let images = HashMap::default();
+        let views = HashMap::default();
+        let partial_min_lod = std::collections::HashMap::new();
         let snap = SlotPrepSnap {
             slot_cache: cache.snap(),
             stale_words: &stale_words,
             table: &table,
             view_heaps: &view_heaps,
             buffers: &buffers,
+            placed_ids: &placed_ids,
+            targets_at: &targets_at,
+            held_from: &held_from,
+            images: &images,
+            views: &views,
+            partial_min_lod: &partial_min_lod,
             read_hooks: &read_hooks,
             image_slots: &image_slots,
             non_null_slots: &image_slots,
             buffer_slots: &image_slots,
-            slot_retry_empty: true,
             heap_slots,
             strides_cap: u64::from(heap_slots),
             view_align: 4,
             fast_aside: true,
             index_slots: true,
+            min_lod_supported: false,
+            watch_sh_tex_off: true,
         };
 
         let size = 64u32;
@@ -1326,22 +1492,35 @@ mod tests {
         non_null_slots.insert(2);
         let buffer_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
         let view_heaps = vec![(heap_start, heap_end)];
+        let placed_ids = HashMap::default();
+        let targets_at = std::collections::BTreeMap::new();
+        let held_from = HashMap::default();
+        let images = HashMap::default();
+        let views = HashMap::default();
+        let partial_min_lod = std::collections::HashMap::new();
         let snap = SlotPrepSnap {
             slot_cache: cache.snap(),
             stale_words: &stale_words,
             table: &table,
             view_heaps: &view_heaps,
             buffers: &buffers,
+            placed_ids: &placed_ids,
+            targets_at: &targets_at,
+            held_from: &held_from,
+            images: &images,
+            views: &views,
+            partial_min_lod: &partial_min_lod,
             read_hooks: &read_hooks,
             image_slots: &image_slots,
             non_null_slots: &non_null_slots,
             buffer_slots: &buffer_slots,
-            slot_retry_empty: true,
             heap_slots,
             strides_cap: u64::from(heap_slots),
             view_align: 4,
             fast_aside: true,
             index_slots: true,
+            min_lod_supported: false,
+            watch_sh_tex_off: true,
         };
 
         let bad_words = [0x3fb3_3333, 1, 2];
@@ -1370,5 +1549,119 @@ mod tests {
         let ded = SlotRead { addr: 0x1040 | DEDUPED, words: [0; 3] };
         assert!(has_duplicates_or_deduped(&[a, ded]));
         assert!(!has_duplicates_or_deduped(&[b, a]));
+    }
+
+    #[test]
+    fn existing_srv_texture_emits_tex_fast_path() {
+        use ash::vk::Handle;
+        let heap_start = 0x1_0000_0000u64;
+        let heap_slots = 64u32;
+        let heap_end = heap_start + u64::from(heap_slots) * 32;
+        let mut cache = crate::slotcache::SlotCache::default();
+        cache.set_fast_range(heap_start, heap_end);
+
+        let mut tex_desc = [0u32; 10];
+        tex_desc[0] = 28; // DXGI_FORMAT_R8G8B8A8_UNORM
+        tex_desc[1] = 4; // Texture2D SRV
+        tex_desc[2] = 0x0000_1688; // standard component mapping (0..3)
+        tex_desc[4] = 0; // MostDetailedMip
+        tex_desc[5] = 1; // MipLevels
+        let mut table = ViewTable::default();
+        let res_id = 0x5555u64;
+        table.entries.push((View::Shader { resource: res_id, desc: Some(tex_desc) }, 3));
+
+        let vk_img = ash::vk::Image::from_raw(0x7777);
+        let vk_view = ash::vk::ImageView::from_raw(0x8888);
+        let img = crate::Img {
+            image: vk_img,
+            mem: ash::vk::DeviceMemory::null(),
+            desc: frame::d3d::ResourceDesc {
+                dimension: 3,
+                alignment: 0,
+                width: 64,
+                height: 64,
+                depth_or_array: 1,
+                mips: 1,
+                format: 28,
+                samples: 1,
+                quality: 0,
+                layout: 0,
+                flags: 0,
+            },
+            fmt: ash::vk::Format::R8G8B8A8_UNORM,
+            bpp: 4,
+            layers: 1,
+            mips: 1,
+            depth: false,
+            base: 0,
+        };
+        let mut images = HashMap::default();
+        images.insert(res_id, img);
+        let mut views = HashMap::default();
+        let vkey = crate::ViewKey {
+            image: vk_img,
+            ty: ash::vk::ImageViewType::TYPE_2D,
+            fmt: ash::vk::Format::R8G8B8A8_UNORM,
+            mip: 0,
+            mips: 1,
+            layer: 0,
+            layers: 1,
+            min_lod: 0,
+            comps: crate::viewdesc::components(true, &tex_desc, false),
+        };
+        views.insert(vkey, vk_view);
+
+        let buffers = HashMap::default();
+        let stale_words = HashMap::default();
+        let placed_ids = HashMap::default();
+        let targets_at = std::collections::BTreeMap::new();
+        let held_from = HashMap::default();
+        let partial_min_lod = std::collections::HashMap::new();
+        let read_hooks = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let image_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let view_heaps = vec![(heap_start, heap_end)];
+        let snap = SlotPrepSnap {
+            slot_cache: cache.snap(),
+            stale_words: &stale_words,
+            table: &table,
+            view_heaps: &view_heaps,
+            buffers: &buffers,
+            placed_ids: &placed_ids,
+            targets_at: &targets_at,
+            held_from: &held_from,
+            images: &images,
+            views: &views,
+            partial_min_lod: &partial_min_lod,
+            read_hooks: &read_hooks,
+            image_slots: &image_slots,
+            non_null_slots: &image_slots,
+            buffer_slots: &image_slots,
+            heap_slots,
+            strides_cap: u64::from(heap_slots),
+            view_align: 4,
+            fast_aside: true,
+            index_slots: true,
+            min_lod_supported: false,
+            watch_sh_tex_off: true,
+        };
+
+        let addr = heap_start + 64;
+        let tex_words = [VIEW_TAG, 0, 3];
+        let out = prepare_slots_chunk(&snap, &[SlotRead { addr, words: tex_words }], 0);
+        assert_eq!(out.tex_count, 1);
+        assert_eq!(out.fallback_count, 0);
+        assert_eq!(
+            out.items,
+            vec![ChunkItem::Tex {
+                addr,
+                fidx: 2,
+                words: tex_words,
+                resource: res_id,
+                image: vk_img,
+                view: vk_view,
+                known_placed: false,
+                clamped: false,
+            }]
+        );
     }
 }
