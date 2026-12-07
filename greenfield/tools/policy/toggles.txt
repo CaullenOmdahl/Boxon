@@ -140,7 +140,6 @@ BOXON_DATA_DIR                   gpu
 BOXON_OVERLAY_SCHEMA             path      external overlay config schema (.overlay.toml / .overlay.json; config_overlay.rs)
 BOXON_RENDER_SCALE               gpu
 BOXON_TITLE_ID                   option    title identifier for external overlay schema discovery (config_overlay.rs)
-BOXON_UPSCALER                   gpu
 VICTORY_RENDER_SCALE             gpu
 VICTORY_UPSCALER                 gpu
 
