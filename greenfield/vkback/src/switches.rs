@@ -66,7 +66,7 @@ mod tests {
         // VKB_REC_THREADS: no other unit test reads it.
         let lines = super::apply("# arm B\nVKB_REC_THREADS=1\n\nVKB_NOPE=1\nVKB_REC_THREADS=6\n", 12.5, 7);
         assert_eq!(lines.len(), 3);
-        assert_eq!(lines[0], "vkback live: toggle t=12.500 present 7 VKB_REC_THREADS=1 (was 6)");
+        assert_eq!(lines[0], "vkback live: toggle t=12.500 present 7 VKB_REC_THREADS=1 (was 8)");
         assert!(lines[1].contains("refused: VKB_NOPE: not a runtime switch"), "{}", lines[1]);
         assert_eq!(lines[2], "vkback live: toggle t=12.500 present 7 VKB_REC_THREADS=6 (was 1)");
         assert_eq!(crate::tape::REC_THREADS.get(), 6);

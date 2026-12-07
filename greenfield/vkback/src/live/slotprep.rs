@@ -49,7 +49,10 @@ pub(super) struct ChunkOut {
     pub(super) null_count: usize,
     pub(super) null_already_count: usize,
     pub(super) fallback_count: usize,
-    pub(super) fb_uav_tex: usize,
+    pub(super) fb_uav_depth: usize,
+    pub(super) fb_uav_target: usize,
+    pub(super) fb_uav_no_view: usize,
+    pub(super) fb_uav_other: usize,
     pub(super) fb_tex_miss: usize,
     pub(super) fb_buf_no_idx: usize,
     pub(super) fb_buf_hook: usize,
@@ -181,6 +184,25 @@ pub(super) fn decode_buf_view(
 }
 
 #[inline(always)]
+fn record_uav_fb(
+    snap: &SlotPrepSnap<'_>,
+    res_id: Option<u64>,
+    is_target: bool,
+    depth: &mut usize,
+    target: &mut usize,
+    no_view: &mut usize,
+    other: &mut usize,
+) {
+    if is_target {
+        *target += 1;
+    } else if let Some(img) = res_id.and_then(|id| snap.images.get(&id)) {
+        if img.depth { *depth += 1; } else { *no_view += 1; }
+    } else {
+        *other += 1;
+    }
+}
+
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn try_push_null(
     snap: &SlotPrepSnap<'_>,
@@ -269,7 +291,10 @@ pub(super) fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], b
     let mut null_count = 0usize;
     let mut null_already_count = 0usize;
     let mut fallback_count = 0usize;
-    let mut fb_uav_tex = 0usize;
+    let mut fb_uav_depth = 0usize;
+    let mut fb_uav_target = 0usize;
+    let mut fb_uav_no_view = 0usize;
+    let mut fb_uav_other = 0usize;
     let mut fb_tex_miss = 0usize;
     let mut fb_buf_no_idx = 0usize;
     let mut fb_buf_hook = 0usize;
@@ -654,45 +679,51 @@ pub(super) fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], b
             frame::views::ResolvedRef::Placed { unordered: true, resource, rest, address }
                 if rest[1] != crate::viewdesc::SRV_STRUCTURE && resource[0] != 1 =>
             {
+                let mut is_target = false;
+                let mut res_id = None;
                 if address != 0
                     && snap.watch_sh_tex_off
                     && let Some(instance) = snap.instance
                     && let Some((idx, cache_fast)) = slot_idx_for(snap, &mut last_heap, fidx, r.addr)
                     && idx < snap.heap_slots
-                    && !snap.targets_at.contains_key(&address)
                 {
-                    let mut key_words = *resource;
-                    key_words[1] = 0;
-                    key_words[13] = 0;
-                    if let Some(&pid) = snap.placed_ids.get(&(address, key_words)) {
-                        let desc: &[u32; 10] = rest[..10].try_into().unwrap();
-                        if let Some((image, view)) = crate::slotwrite::resolve_existing_uav_view(
-                            instance,
-                            snap.phys,
-                            snap.images,
-                            snap.views,
-                            pid,
-                            desc,
-                        ) {
-                            tex_count += 1;
-                            items.push(ChunkItem::Tex {
-                                addr: r.addr,
-                                fidx: idx,
-                                cache_fast,
-                                words: r.words,
-                                resource: pid,
-                                image,
-                                view,
-                                srv: false,
-                                known_placed: true,
-                                clamped: false,
-                            });
-                            continue;
+                    if snap.targets_at.contains_key(&address) {
+                        is_target = true;
+                    } else {
+                        let mut key_words = *resource;
+                        key_words[1] = 0;
+                        key_words[13] = 0;
+                        res_id = snap.placed_ids.get(&(address, key_words)).copied();
+                        if let Some(pid) = res_id {
+                            let desc: &[u32; 10] = rest[..10].try_into().unwrap();
+                            if let Some((image, view)) = crate::slotwrite::resolve_existing_uav_view(
+                                instance,
+                                snap.phys,
+                                snap.images,
+                                snap.views,
+                                pid,
+                                desc,
+                            ) {
+                                tex_count += 1;
+                                items.push(ChunkItem::Tex {
+                                    addr: r.addr,
+                                    fidx: idx,
+                                    cache_fast,
+                                    words: r.words,
+                                    resource: pid,
+                                    image,
+                                    view,
+                                    srv: false,
+                                    known_placed: true,
+                                    clamped: false,
+                                });
+                                continue;
+                            }
                         }
                     }
                 }
                 fallback_count += 1;
-                fb_uav_tex += 1;
+                record_uav_fb(snap, res_id, is_target, &mut fb_uav_depth, &mut fb_uav_target, &mut fb_uav_no_view, &mut fb_uav_other);
                 items.push(ChunkItem::Fallback { slot_idx: (base_idx + i) as u32, hits_before: hits });
             }
             frame::views::ResolvedRef::Borrowed(frame::views::View::Unordered { resource, desc: Some(d), .. })
@@ -728,7 +759,7 @@ pub(super) fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], b
                     continue;
                 }
                 fallback_count += 1;
-                fb_uav_tex += 1;
+                record_uav_fb(snap, (*resource != 0).then_some(*resource), false, &mut fb_uav_depth, &mut fb_uav_target, &mut fb_uav_no_view, &mut fb_uav_other);
                 items.push(ChunkItem::Fallback { slot_idx: (base_idx + i) as u32, hits_before: hits });
             }
             frame::views::ResolvedRef::Stale => {
@@ -770,7 +801,10 @@ pub(super) fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], b
         null_count,
         null_already_count,
         fallback_count,
-        fb_uav_tex,
+        fb_uav_depth,
+        fb_uav_target,
+        fb_uav_no_view,
+        fb_uav_other,
         fb_tex_miss,
         fb_buf_no_idx,
         fb_buf_hook,
@@ -872,7 +906,7 @@ pub(super) fn prepare_slots_parallel(snap: &SlotPrepSnap<'_>, slots: &[SlotRead]
     let max_threads = std::thread::available_parallelism()
         .map_or(MAX_PREP_THREADS, |n| n.get())
         .clamp(2, MAX_PREP_THREADS);
-    let n_chunks = threads.clamp(1, max_threads).min(slots.len().div_ceil(256).max(1));
+    let n_chunks = threads.clamp(1, max_threads).min(slots.len().div_ceil(128).max(1));
     if n_chunks <= 1 {
         return vec![prepare_slots_chunk(snap, slots, 0)];
     }

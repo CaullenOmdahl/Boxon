@@ -38,8 +38,8 @@ use umem::switches::{Kind, Switch};
 /// ([`Tape::new_cb`]), so changing it mid-run is safe: a command buffer is virtual or real from its
 /// start to its end, and an Execute may mix both. Removal: once an ABBA shows a gain, the value 1
 /// stays as the fallback for debugging (per-op mode needs real command buffers anyway).
-pub static REC_THREADS: Switch = Switch::new("VKB_REC_THREADS", Kind::Num, 6);
-const MAX_THREADS: usize = 8;
+pub static REC_THREADS: Switch = Switch::new("VKB_REC_THREADS", Kind::Num, 8);
+const MAX_THREADS: usize = 12;
 
 /// Virtual command buffers: this tag in the top 16 bits (no user-space pointer has it), the tape id
 /// below. A virtual handle that reached Vulkan would fault at once rather than record silently.
@@ -278,7 +278,16 @@ impl Store {
         let n = ids.len();
         let mut order: Vec<(u64, usize)> = ids.iter().copied().zip(0..).collect();
         order.sort_unstable();
-        Some(Batch { order, tapes: data, out: (0..n).map(|_| AtomicU64::new(0)).collect(), next: AtomicUsize::new(0), left: Mutex::new(n), cv: Condvar::new(), serial })
+        Some(Batch {
+            order,
+            tapes: data,
+            out: (0..n).map(|_| AtomicU64::new(0)).collect(),
+            next: AtomicUsize::new(0),
+            rem: AtomicUsize::new(n),
+            left: Mutex::new(n),
+            cv: Condvar::new(),
+            serial,
+        })
     }
 
     pub fn clear(&self) {
@@ -409,6 +418,7 @@ pub struct Batch {
     tapes: Vec<Mutex<Option<TapeData>>>,
     out: Vec<AtomicU64>,
     next: AtomicUsize,
+    rem: AtomicUsize,
     left: Mutex<usize>,
     cv: Condvar,
     serial: u64,
@@ -417,6 +427,9 @@ pub struct Batch {
 impl Batch {
     /// Until every tape is in a real command buffer.
     pub fn wait(&self) {
+        if self.rem.load(Ordering::Acquire) == 0 {
+            return;
+        }
         let mut l = umem::lockwait::lock(&self.left).unwrap_or_else(|p| p.into_inner());
         while *l > 0 {
             l = self.cv.wait(l).unwrap_or_else(|p| p.into_inner());
@@ -486,9 +499,9 @@ impl WorkerState {
                 self.inflight.push_back((b.serial, cb));
             }
             b.out[i].store(cb.map_or(0, |c| c.as_raw()), Ordering::Release);
-            let mut l = umem::lockwait::lock(&b.left).unwrap_or_else(|p| p.into_inner());
-            *l -= 1;
-            if *l == 0 {
+            if b.rem.fetch_sub(1, Ordering::AcqRel) == 1 {
+                let mut l = umem::lockwait::lock(&b.left).unwrap_or_else(|p| p.into_inner());
+                *l = 0;
                 b.cv.notify_all();
             }
         }

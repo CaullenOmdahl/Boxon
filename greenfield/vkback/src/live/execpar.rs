@@ -638,7 +638,7 @@ impl Live {
             }
         }
         if !cl.slot_calls.is_empty() && self.be.exact.any_unordered_due() {
-            self.be.pf_count("execpar: fallback: slots (count only)");
+            self.be.pf_count("execpar: fb: slots (exact_due, count only)");
             return None;
         }
         if self.be.tm.as_ref().is_some_and(|t| t.pending_until(cl.max_seq)) {
@@ -703,7 +703,7 @@ impl Live {
         let mut miss_calls: Vec<u32> = Vec::new();
         match slot_pre {
             SlotPre::Impure => {
-                self.be.pf_count("execpar: fallback: slots (count only)");
+                self.be.pf_count("execpar: fb: slots (precheck, count only)");
                 return None;
             }
             SlotPre::AllHits(ex) => exact_slots = ex,
@@ -712,7 +712,7 @@ impl Live {
                 let texel_align = self.be.texel_align();
                 for &cidx in &cl.slot_calls {
                     let Some(miss) = self.slot_slice_pure(cidx, &calls[cidx as usize].slots, view_align, texel_align, &mut exact_slots) else {
-                        self.be.pf_count("execpar: fallback: slots (count only)");
+                        self.be.pf_count("execpar: fb: slots (slice, count only)");
                         return None;
                     };
                     if miss {
