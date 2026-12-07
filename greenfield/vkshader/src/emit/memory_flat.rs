@@ -167,23 +167,52 @@ impl<'a> Lower<'a> {
         }
         let mask = self.s.m.i32((1 << FLAT_SLICE_BITS) - 1);
         let within = self.s.m.bin(self.cur, Bin::And, lo0, mask);
-        for (k, &(off, n)) in parts.iter().enumerate().skip(1) {
-            let d = off - off0;
-            if d == 0 {
-                continue;
-            }
-            // Off the first part's slice: the byte in it is below 0 (wraps) or 2 GiB and up.
+        let min_d = parts.iter().skip(1).map(|&(off, _)| off - off0).min().unwrap_or(0);
+        let max_d = parts.iter().skip(1).map(|&(off, _)| off - off0).max().unwrap_or(0);
+        if parts.len() > 2 && min_d >= 0 && max_d > 0 && (max_d as u64) < (1u64 << FLAT_SLICE_BITS) {
+            // Single shared range check for wide SMEM (`s_load_dwordx8`/`x16`) and multi-part
+            // flat runs: if the furthest part stays within the 2 GiB slice (+64 KiB view tail),
+            // none of the parts cross, collapsing N separate fixup branches into one cold block.
             let c = self.cur;
-            let kd = self.s.m.i32(d as u32);
-            let at = self.s.m.bin(c, Bin::Add, within, kd);
-            let slice = self.s.m.i32(1 << FLAT_SLICE_BITS);
-            let off_page = self.s.m.cmp(c, pred::IUGE, at, slice);
-            let fix = self.begin_guarded(Some(off_page));
-            let (lo_k, hi_k) = self.address_plus(lo, hi, off);
-            let (h_k, byte_k) = self.memory(lo_k, hi_k, guard, false);
-            let own = load(self, h_k, byte_k, n);
-            let pairs: Vec<(V, V)> = own.into_iter().zip(words[k].iter().copied()).collect();
-            words[k] = self.end_guarded(fix, &pairs);
+            let limit = self.s.m.i32((1u32 << FLAT_SLICE_BITS) - max_d as u32);
+            let crosses = self.s.m.cmp(c, pred::IUGE, within, limit);
+            let fix = self.begin_guarded(Some(crosses));
+            let mut pairs = Vec::new();
+            let mut patched = Vec::new();
+            for (k, &(off, n)) in parts.iter().enumerate().skip(1) {
+                if off == off0 {
+                    continue;
+                }
+                let (lo_k, hi_k) = self.address_plus(lo, hi, off);
+                let (h_k, byte_k) = self.memory(lo_k, hi_k, guard, false);
+                let own = load(self, h_k, byte_k, n);
+                pairs.extend(own.into_iter().zip(words[k].iter().copied()));
+                patched.push((k, usize::from(n)));
+            }
+            let merged = self.end_guarded(fix, &pairs);
+            let mut it = merged.into_iter();
+            for (k, count) in patched {
+                words[k] = it.by_ref().take(count).collect();
+            }
+        } else {
+            for (k, &(off, n)) in parts.iter().enumerate().skip(1) {
+                let d = off - off0;
+                if d == 0 {
+                    continue;
+                }
+                // Off the first part's slice: the byte in it is below 0 (wraps) or 2 GiB and up.
+                let c = self.cur;
+                let kd = self.s.m.i32(d as u32);
+                let at = self.s.m.bin(c, Bin::Add, within, kd);
+                let slice = self.s.m.i32(1 << FLAT_SLICE_BITS);
+                let off_page = self.s.m.cmp(c, pred::IUGE, at, slice);
+                let fix = self.begin_guarded(Some(off_page));
+                let (lo_k, hi_k) = self.address_plus(lo, hi, off);
+                let (h_k, byte_k) = self.memory(lo_k, hi_k, guard, false);
+                let own = load(self, h_k, byte_k, n);
+                let pairs: Vec<(V, V)> = own.into_iter().zip(words[k].iter().copied()).collect();
+                words[k] = self.end_guarded(fix, &pairs);
+            }
         }
         words
     }

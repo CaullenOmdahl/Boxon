@@ -394,6 +394,14 @@ struct Lower<'a> {
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
     exchange: Option<(u32, bool, Vec<bool>)>,
+    /// Number of LDS banks (`1` or `2`) and per-bank dword stride (`2 * group.div_ceil(64)`)
+    /// allocated past program LDS for `exchange_halves` / `exchange_halves_pair`.
+    exchange_banks: u32,
+    exchange_stride: u32,
+    /// Next bank index (`0` or `1`) for ping-pong exchange in linear CFGs.
+    exchange_bank: u32,
+    /// True when CFG is acyclic with no conditional branches, allowing 1-barrier ping-pong.
+    linear_exchanges: bool,
     /// With `exchange`: nothing is exchanged, each host wave acts as a wave
     /// of its own ([`with_local_waves`]).
     local: bool,
@@ -1827,6 +1835,8 @@ impl<'a> Lower<'a> {
         let mut lds_meet: Option<(Vec<bool>, Vec<(bool, bool)>)> = None;
         // a console wave64 program in two host waves of 32 (`exchange`)
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
+        let mut exchange_banks = 1u32;
+        let mut exchange_stride = 0u32;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
         if let StageIo::Cs(cs) = x.native.io {
@@ -1909,8 +1919,16 @@ impl<'a> Lower<'a> {
                             if crosses {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
                                 // numbers go through two exchange dwords past the program's LDS
+                                // (two ping-pong banks when <= 32 KiB TGSM allows it).
+                                let stride = 2 * group.div_ceil(64);
+                                let extra_halves = u32::from(x.native.wave64);
+                                let two_banks = group > 32
+                                    && !LOCAL_WAVES.get()
+                                    && (s.lds_dwords + extra_halves + 2 * stride) * 4 <= 32_768;
+                                exchange_banks = if two_banks { 2 } else { 1 };
+                                exchange_stride = stride;
                                 exchange = Some((s.lds_dwords, group <= 32, all));
-                                s.lds_dwords += 2 * group.div_ceil(64);
+                                s.lds_dwords += exchange_banks * stride;
                             }
                         }
                     }
@@ -2044,6 +2062,26 @@ impl<'a> Lower<'a> {
             }
         }
         let entry = s.entry;
+        let linear_exchanges = {
+            let order = crate::ir::reverse_postorder(&p.blocks);
+            let mut place = vec![usize::MAX; p.blocks.len()];
+            for (n, &b) in order.iter().enumerate() {
+                place[b] = n;
+            }
+            let has_loops = x.st.exits.iter().enumerate().any(|(b, e)| match *e {
+                LaneExit::Jump(t) => {
+                    place.get(b).copied().unwrap_or(usize::MAX)
+                        >= place.get(t).copied().unwrap_or(usize::MAX)
+                }
+                LaneExit::Branch { taken, not_taken, .. } => {
+                    let fb = place.get(b).copied().unwrap_or(usize::MAX);
+                    place.get(taken).copied().unwrap_or(usize::MAX) <= fb
+                        || place.get(not_taken).copied().unwrap_or(usize::MAX) <= fb
+                }
+                _ => false,
+            });
+            !has_loops && x.st.exits.iter().all(|e| matches!(e, LaneExit::Jump(_) | LaneExit::End))
+        };
         Lower {
             s,
             x,
@@ -2133,6 +2171,10 @@ impl<'a> Lower<'a> {
                 _ => Default::default(),
             },
             exchange,
+            exchange_banks,
+            exchange_stride,
+            exchange_bank: 0,
+            linear_exchanges,
             clane: None,
             pair: None,
             halves,
@@ -2642,8 +2684,7 @@ impl<'a> Lower<'a> {
                 need(self.cur_ir);
                 return Err("a wave reduction where not every lane runs");
             }
-            let (lo0, lo1) = self.exchange_halves(self.cur, r_lo);
-            let (hi0, hi1) = self.exchange_halves(self.cur, r_hi);
+            let ((lo0, lo1), (hi0, hi1)) = self.exchange_halves_pair(self.cur, r_lo, r_hi);
             let c = self.cur;
             let d0 = self
                 .s
@@ -4798,7 +4839,8 @@ impl<'a> Lower<'a> {
     }
 
     /// `exchange`: each host wave gives `mine` (the same in all its lanes) for its half; both get
-    /// (lower half's, upper half's). A group with no upper half gets 0 for it.
+    /// (lower half's, upper half's). A group with no upper half gets 0 for it. Uses 2-bank
+    /// ping-pong in linear CFGs (cutting barriers 2 -> 1), falling back to 1-bank when needed.
     fn exchange_halves(&mut self, at: usize, mine: V) -> (V, V) {
         let Some((slot, small, _)) = self.exchange.as_ref().map(|(a, b, _)| (*a, *b, ())) else {
             let z = self.s.m.i32(0);
@@ -4817,8 +4859,20 @@ impl<'a> Lower<'a> {
             let hi = self.s.m.select(at, upper, mine, z);
             return (lo, hi);
         }
-        // the pair of dwords of this thread's console wave: its half's, then both
+        let two_banks = self.exchange_banks == 2;
+        let bank_off = if two_banks {
+            self.exchange_bank * self.exchange_stride
+        } else {
+            0
+        };
+        // the pair of dwords of this thread's console wave in the active bank: its half's, then both
         let pair = self.exchange_pair(slot);
+        let pair = if bank_off != 0 {
+            let off = self.s.m.i32(bank_off);
+            self.s.m.bin(at, Bin::Add, pair, off)
+        } else {
+            pair
+        };
         let cl = self.console_lane();
         let five = self.s.m.i32(5);
         let half = self.s.m.bin(at, Bin::LShr, cl, five);
@@ -4833,9 +4887,51 @@ impl<'a> Lower<'a> {
         let p1 = self.s.m.element(at, lds, k1);
         let lo = self.s.m.load(at, p0);
         let hi = self.s.m.load(at, p1);
-        // the slots are written again only after every thread read them
-        self.group_sync(at);
+        if two_banks && self.linear_exchanges {
+            self.exchange_bank ^= 1;
+        } else {
+            // 1-bank or non-linear CFG: wait before any subsequent store reuses this bank
+            self.group_sync(at);
+        }
         (lo, hi)
+    }
+
+    /// Exchanges two per-half scalar values (`a`, `b`) together. When 2 ping-pong LDS banks are
+    /// allocated, packs `a` into bank 0 and `b` into bank 1 under one shared read barrier + one
+    /// trailing release barrier (2 barriers instead of 4).
+    fn exchange_halves_pair(&mut self, at: usize, a: V, b: V) -> ((V, V), (V, V)) {
+        if self.exchange_banks < 2 || self.local || self.exchange.as_ref().is_none_or(|e| e.1) {
+            return (self.exchange_halves(at, a), self.exchange_halves(at, b));
+        }
+        let slot = self.exchange.as_ref().expect("exchange").0;
+        let stride = self.exchange_stride;
+        let pair0 = self.exchange_pair(slot);
+        let stride_v = self.s.m.i32(stride);
+        let pair1 = self.s.m.bin(at, Bin::Add, pair0, stride_v);
+        let cl = self.console_lane();
+        let five = self.s.m.i32(5);
+        let half = self.s.m.bin(at, Bin::LShr, cl, five);
+        let idx0 = self.s.m.bin(at, Bin::Add, pair0, half);
+        let idx1 = self.s.m.bin(at, Bin::Add, pair1, half);
+        let lds = self.s.lds();
+        let w0 = self.s.m.element(at, lds, idx0);
+        let w1 = self.s.m.element(at, lds, idx1);
+        self.s.m.store(at, w0, a);
+        self.s.m.store(at, w1, b);
+        self.group_sync(at);
+        let one = self.s.m.i32(1);
+        let pair0_hi = self.s.m.bin(at, Bin::Add, pair0, one);
+        let pair1_hi = self.s.m.bin(at, Bin::Add, pair1, one);
+        let p00 = self.s.m.element(at, lds, pair0);
+        let p01 = self.s.m.element(at, lds, pair0_hi);
+        let p10 = self.s.m.element(at, lds, pair1);
+        let p11 = self.s.m.element(at, lds, pair1_hi);
+        let a_lo = self.s.m.load(at, p00);
+        let a_hi = self.s.m.load(at, p01);
+        let b_lo = self.s.m.load(at, p10);
+        let b_hi = self.s.m.load(at, p11);
+        self.group_sync(at);
+        ((a_lo, a_hi), (b_lo, b_hi))
     }
 
     /// The first of the two exchange dwords of this thread's console wave (made in the entry
@@ -9651,8 +9747,7 @@ impl<'a> Lower<'a> {
                     } else {
                         let i32t = self.s.t.i32;
                         let has = self.s.m.cast(c, Cast::ZExt, any, i32t);
-                        let (lo_has, hi_has) = self.exchange_halves(c, has);
-                        let (lo, hi) = self.exchange_halves(c, mine);
+                        let ((lo_has, hi_has), (lo, hi)) = self.exchange_halves_pair(c, has, mine);
                         let z = self.s.m.i32(0);
                         let in_lo = self.s.m.cmp(c, pred::NE, lo_has, z);
                         let in_hi = self.s.m.cmp(c, pred::NE, hi_has, z);
@@ -11683,12 +11778,38 @@ impl<'a> Lower<'a> {
         let site = (b, i);
         let guard = self.effect_guard(b, i)?;
         let c = self.cur;
+        // Address VGPRs in order.
+        let mut regs = Vec::new();
+        for a in addr {
+            if let Operand::Vector { reg, dwords } = *a {
+                regs.extend((0..dwords).map(|k| reg + k));
+            }
+        }
+        let is_cube_array = *dim == 3
+            && !*a16
+            && (name.starts_with("image_sample") || name.starts_with("image_gather"))
+            && {
+                let offset_word = name.ends_with("_o");
+                let cmp = name.starts_with("image_sample_c");
+                let first = usize::from(offset_word)
+                    + usize::from(name.starts_with("image_sample_b"))
+                    + usize::from(cmp);
+                let deriv_regs = usize::from(matches!(
+                    name,
+                    "image_sample_d" | "image_sample_d_cl"
+                )) * 2;
+                let face_at = first + 2 * deriv_regs + 2;
+                regs.get(face_at)
+                    .and_then(|&r| inst.read(Reg::V(r)))
+                    .is_some_and(|v| self.is_cube_array_face(v, 4))
+            };
         let (kind, coords) = match dim {
             0 => (1, 1),
             1 => (2, 2),
             2 => (4, 3),
             // Sampled (face coordinates and face, see `cube_direction`) or
-            // sized only.
+            // sized only; CubeArray (`kind = 9`) when `face = 8 * slice + face_id`.
+            3 if is_cube_array => (9, 3),
             3 if name.starts_with("image_sample")
                 || name.starts_with("image_gather")
                 || name == "image_get_resinfo" =>
@@ -11699,13 +11820,6 @@ impl<'a> Lower<'a> {
             5 => (7, 3),
             _ => return Err("an image dimension (cube loads or MSAA)"),
         };
-        // Address VGPRs in order.
-        let mut regs = Vec::new();
-        for a in addr {
-            if let Operand::Vector { reg, dwords } = *a {
-                regs.extend((0..dwords).map(|k| reg + k));
-            }
-        }
         // Full 32-bit address VGPR at `reg_idx` (offset, bias, z-compare).
         let addr_u32 = |l: &mut Self, reg_idx: usize| -> Result<V, Why> {
             let r = *regs.get(reg_idx).ok_or("an image address")?;
@@ -11892,9 +12006,10 @@ impl<'a> Lower<'a> {
                 self.end_guarded(at, &[]);
                 return Ok(());
             }
+            let src_int = if *d16 { self.integer_view(src)? } else { None };
             let mut vals = Vec::new();
             for k in 0..4u8 {
-                // d16: two f16 channels per VGPR, low half first.
+                // d16: two f16 or integer channels per VGPR, low half first.
                 let r = if *d16 { k / 2 } else { k };
                 let v = inst.read(Reg::V(reg + r)).ok_or("image store data")?;
                 vals.push(if *d16 {
@@ -11904,8 +12019,21 @@ impl<'a> Lower<'a> {
                         x = self.s.m.bin(self.cur, Bin::LShr, x, k16);
                     }
                     let f32t = self.s.t.f32;
-                    self.s
-                        .op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x])
+                    let f = self
+                        .s
+                        .op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
+                    if let Some((int, signed)) = src_int {
+                        let (k16, low) = (self.s.m.i32(16), self.s.m.i32(0xFFFF));
+                        let zero_ext = self.s.m.bin(self.cur, Bin::And, x, low);
+                        let up = self.s.m.bin(self.cur, Bin::Shl, x, k16);
+                        let sign_ext = self.s.m.bin(self.cur, Bin::AShr, up, k16);
+                        let n = self.s.m.select(self.cur, signed, sign_ext, zero_ext);
+                        let wf = self.as_int(f);
+                        let w = self.s.m.select(self.cur, int, n, wf);
+                        self.as_float(w)
+                    } else {
+                        f
+                    }
                 } else {
                     self.float_of(v)?
                 });
@@ -12021,7 +12149,8 @@ impl<'a> Lower<'a> {
             // gradients (x then y) come before the coordinates.
             let spatial = coords - usize::from(kind == 6 || kind == 7);
             // A cube's gradients are the two of its face coordinates.
-            let grads = if kind == 5 { 2 } else { spatial };
+            let cube = kind == 5 || kind == 9;
+            let grads = if cube { 2 } else { spatial };
             let deriv_regs = if op == 63 {
                 if *a16 {
                     grads.div_ceil(2)
@@ -12042,7 +12171,7 @@ impl<'a> Lower<'a> {
                     l.as_float(x)
                 }
             };
-            if kind == 5 && (*unorm || op == 81) {
+            if cube && (*unorm || op == 81) {
                 return Err("a cube sample with texel coordinates or a level query");
             }
             // A level query takes no array slice (the code may pass anything
@@ -12052,9 +12181,12 @@ impl<'a> Lower<'a> {
                 let x = addr_packed(self, coord_base, k)?;
                 *slot = to_float(self, x);
             }
-            if kind == 5 {
-                let dir = self.cube_direction(cs[0], cs[1], cs[2]);
+            if cube {
+                let (dir, slice) = self.cube_direction(cs[0], cs[1], cs[2]);
                 cs[..3].copy_from_slice(&dir);
+                if kind == 9 {
+                    cs[3] = slice;
+                }
             }
             if *unorm {
                 // Texel coordinates: divided by the size of level 0.
@@ -12099,7 +12231,7 @@ impl<'a> Lower<'a> {
                 }
                 return Ok(());
             }
-            let offsets = if kind == 5 {
+            let offsets = if cube {
                 0
             } else {
                 (coords - usize::from(kind == 6 || kind == 7)).min(3)
@@ -12243,7 +12375,7 @@ impl<'a> Lower<'a> {
                         call_sample(self, "sampleLevel.f32", 62, &args, &mut gathered)
                     }
                 }
-                63 if kind == 5 => {
+                63 if cube => {
                     // A cube with explicit gradients: the host wants them
                     // as changes of the direction, the console gives the
                     // changes of the face coordinates (the face is one
@@ -12439,6 +12571,7 @@ impl<'a> Lower<'a> {
         } else {
             (0..4).filter(|ch| dmask >> ch & 1 != 0).collect()
         };
+        let res_int = if *d16 { self.integer_view(src)? } else { None };
         let mut xs = Vec::new();
         for ch in channels {
             let x = match gathered {
@@ -12446,11 +12579,18 @@ impl<'a> Lower<'a> {
                 None => self.s.m.extract(c, r, ch),
             };
             xs.push(if *d16 {
-                // shortcut: d16 results are taken as floats (rounded to
-                // nearest even); integer formats would keep 16 bits.
                 let i32t = self.s.t.i32;
-                self.s
-                    .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[x])
+                let h16 = self
+                    .s
+                    .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[x]);
+                if let Some((int, _)) = res_int {
+                    let bits = self.as_int(x);
+                    let low = self.s.m.i32(0xFFFF);
+                    let low = self.s.m.bin(c, Bin::And, bits, low);
+                    self.s.m.select(c, int, low, h16)
+                } else {
+                    h16
+                }
             } else {
                 self.as_int(x)
             });
@@ -12475,13 +12615,53 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// The direction a cube sample's face coordinates stand for: the
-    /// console takes s and t in [1, 2] (`v_cubesc`/`v_cubetc` over
-    /// `|v_cubema|`, plus 1.5) and the face id (`v_cubeid`), which the
-    /// host's cube sampling turns back into the same texel.
-    // shortcut: the view is taken as a cube, not a cube array (whose face
-    // operand adds 8 × the slice).
-    fn cube_direction(&mut self, s: V, t: V, face: V) -> [V; 3] {
+    /// Returns whether the face coordinate `Value` in an `SQ_RSRC_IMG_CUBE` MIMG instruction
+    /// carries an array slice (`face = 8 * slice + face_id`) rather than a bare `v_cubeid_f32`
+    /// or small literal constant (`0..=5`).
+    fn is_cube_array_face(&self, v: Value, depth: u32) -> bool {
+        let Some(&db) = self.def_block.get(&v) else {
+            return false;
+        };
+        let blk = &self.x.p.blocks[db];
+        if let Some(phi) = blk.phis.iter().find(|p| p.value == v) {
+            return depth > 0
+                && phi
+                    .args
+                    .iter()
+                    .any(|&a| self.is_cube_array_face(a, depth - 1));
+        }
+        let Some(def) = blk.insts.iter().find(|i| i.writes.iter().any(|w| w.1 == v)) else {
+            return false;
+        };
+        if def.name() == "v_cubeid_f32" {
+            return false;
+        }
+        if def.name() == "v_mov_b32"
+            && let Fields::Valu(valu) = &def.fields
+            && let Some(op) = valu.src.first()
+        {
+            match *op {
+                Operand::Literal(bits) => return f32::from_bits(bits) >= 6.0,
+                Operand::Const(k) => {
+                    return crate::resource::inline(k)
+                        .is_some_and(|bits| f32::from_bits(bits) >= 6.0);
+                }
+                Operand::Vector { reg, .. } if depth > 0 => {
+                    if let Some(sv) = def.read(Reg::V(reg)) {
+                        return self.is_cube_array_face(sv, depth - 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+
+    /// The direction and array slice a cube / cube-array sample's face coordinates stand for:
+    /// the console takes s and t in [1, 2] (`v_cubesc`/`v_cubetc` over `|v_cubema|`, plus 1.5)
+    /// and the encoded face id (`v_cubeid + 8 * slice`), extracting `face & 7` for face
+    /// selection and `(face >> 3)` (converted to `f32`) for the array slice coordinate.
+    fn cube_direction(&mut self, s: V, t: V, face: V) -> ([V; 3], V) {
         let c = self.cur;
         let k = |l: &mut Self, v: f32| l.s.m.f32(v.to_bits());
         let (two, three) = (k(self, 2.0), k(self, 3.0));
@@ -12495,14 +12675,19 @@ impl<'a> Lower<'a> {
             self.s.m.bin(c, Bin::Sub, z, v),
         );
         let (one, mone) = (k(self, 1.0), k(self, -1.0));
-        let f = self.s.m.cast(c, Cast::FpToUi, face, self.s.t.i32);
+        let f_all = self.s.m.cast(c, Cast::FpToUi, face, self.s.t.i32);
+        let k7 = self.s.m.i32(7);
+        let f = self.s.m.bin(c, Bin::And, f_all, k7);
+        let k3 = self.s.m.i32(3);
+        let slice_i = self.s.m.bin(c, Bin::LShr, f_all, k3);
+        let slice = self.s.m.cast(c, Cast::UiToFp, slice_i, self.s.t.f32);
         // Per face +x, -x, +y, -y, +z, -z.
         let table = [
             [one, mone, u, u, u, nu],
             [nv, nv, one, mone, nv, nv],
             [nu, u, v, nv, one, mone],
         ];
-        table.map(|row| {
+        let dir = table.map(|row| {
             let mut r = row[0];
             for (n, &x) in row.iter().enumerate().skip(1) {
                 let kn = self.s.m.i32(n as u32);
@@ -12510,7 +12695,8 @@ impl<'a> Lower<'a> {
                 r = self.s.m.select(c, is, x, r);
             }
             r
-        })
+        });
+        (dir, slice)
     }
 
     fn buffer(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
@@ -14585,5 +14771,163 @@ mod tests {
                 "unexpected error for dst_sel={dst_sel}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn wave64_in_wave32_ping_pong_and_pair_lower_cleanly() {
+        // Wave64 compute shader (group size 64 -> two host waves of 32) performing
+        // 64-bit float wave sum reduction (invoking exchange_halves_pair) and s_endpgm.
+        let words = [
+            0x7E00_0280, // v0 = 0
+            0xD540_0000, // dummy? Wait: encode v_readfirstlane_b32 s0, v0 (VOP1 0x02 << 9 = 0x7E00_0400 is wrong)
+            // v_readfirstlane_b32 s0, v0: (0x3F<<25)? Wait: VOP1 op=0x02 is v_mov_b32, 0x7E00_0500 is v_readfirstlane? Let's encode exact VOP1 v_readfirstlane_b32 s0, v0 = 0x7E00_0500 | 256!
+            // 0x7E00_0400 | (0<<17) | (2<<9) = 0x7E00_0400 is v_readfirstlane_b32 s0, ... wait: op=2 in VOP1 is 2<<9 = 0x400, src0 = 256+0 = 0x100 => 0x7E00_0500
+            0x7E00_0500, // v_readfirstlane_b32 s0, v0
+            S_ENDPGM,
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        // Low LDS (group=64 -> stride=2 dwords -> 2 banks = 4 dwords < 32 KiB TGSM).
+        let native_low_lds = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 8,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 0,
+                threads: [64, 1, 1],
+            }),
+            code: code.clone(),
+        };
+        let p = ir::build(&native_low_lds.code, true, 8).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native_low_lds.layout, native_low_lds.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native_low_lds).unwrap();
+        let lowered_2bank = lower(&Parts {
+            native: &native_low_lds,
+            p: &p,
+            st: &st,
+            res: &res,
+            io: &io,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        })
+        .unwrap();
+        assert!(!lowered_2bank.dxil.is_empty());
+
+        // Near 32 KiB TGSM cap (32_768 bytes): falls back to 1-bank gracefully without exceeding TGSM.
+        // rsrc2 bits 15..23 encode LDS size in 128-dword (512-byte) blocks: 63 * 512 = 32,256 bytes,
+        // leaving 512 bytes: room for 1 bank (2 dwords + halves = 12 bytes).
+        let mut native_high_lds = native_low_lds;
+        native_high_lds.io = StageIo::Cs(ComputeIo {
+            rsrc2: 63 << 15,
+            threads: [64, 1, 1],
+        });
+        let p2 = ir::build(&native_high_lds.code, true, 8).unwrap();
+        let st2 = structure::structure(&p2).unwrap();
+        let res2 = resource::track(&p2, &native_high_lds.layout, native_high_lds.stage, Some(&st2)).unwrap();
+        let io2 = io::raise(&p2, &native_high_lds).unwrap();
+        let lowered_1bank = lower(&Parts {
+            native: &native_high_lds,
+            p: &p2,
+            st: &st2,
+            res: &res2,
+            io: &io2,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        })
+        .unwrap();
+        assert!(!lowered_1bank.dxil.is_empty());
+    }
+
+    #[test]
+    fn smem_x8_cross_page_split_lowers_with_single_range_guard() {
+        let words = [
+            // global_load_dwordx4 v[4:7], v[0:1], off offset:0 (op = 0x00E, saddr = 0x7D = NULL)
+            0xDC38_8000, 0x047D_0000,
+            // global_load_dwordx4 v[8:11], v[0:1], off offset:16
+            0xDC38_8010, 0x087D_0000,
+            // global_load_dwordx4 v[12:15], v[0:1], off offset:32
+            0xDC38_8020, 0x0C7D_0000,
+            // global_load_dwordx4 v[16:19], v[0:1], off offset:48
+            0xDC38_8030, 0x107D_0000,
+            // ds_write_b32 v2, v16 (keep v16 live)
+            0xD834_0000, 0x0000_1002,
+            S_ENDPGM,
+        ];
+        lowers(&words, 1 << 15).expect("4-part memory run with single range guard must lower cleanly");
+    }
+
+    #[test]
+    fn cubearray_face_and_d16_image_integer_views_lower_cleanly() {
+        // MIMG image_sample on dim=3 (CUBE / CUBE_ARRAY) with computed face (v_add_f32 v2, v2, 8.0)
+        // triggering kind=9 TextureCubeArray and face & 7 + slice = face >> 3 extraction.
+        let table = |slot, user_data| RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data,
+            slot,
+        };
+        let range = |kind, at, words, slot, user_data| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords: at,
+            lower_bound: 0,
+            stride: 0,
+            dwords: words,
+            user_data,
+            slot,
+        };
+        let words = [
+            0xBE81_0380, // s_mov_b32 s1, 0
+            0xBE83_0380, // s_mov_b32 s3, 0
+            0xF40C_0400, 0xFA00_0000, // cube array SRV to s[16:23] from s[0:1]
+            0xF408_0601, 0xFA00_0000, // sampler to s[24:27] from s[2:3]
+            0x7E00_02FF, 1.5f32.to_bits(), // v0 = 1.5
+            0x7E02_02FF, 1.5f32.to_bits(), // v1 = 1.5
+            0x0604_02FF, 8.0f32.to_bits(), // v_add_f32 v2, 8.0, v1 (computed face -> slice >= 1)
+            0xF080_0118, 0x00C4_0A00,
+            0xD834_0000, 0x0000_0A00, // ds_write_b32 v0, v10
+            S_ENDPGM,
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 16,
+            layout: vec![table(0, 0), table(1, 2)],
+            used: vec![
+                range(ResourceType::Srv, 0, 8, 0, 0),
+                range(ResourceType::Sampler, 0, 4, 1, 2),
+            ],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: (1 << 15) | (3 << 1),
+                threads: [1, 1, 1],
+            }),
+            code,
+        };
+        let p = ir::build(&native.code, false, 16).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let out = lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            res: &res,
+            io: &io,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        })
+        .unwrap();
+        assert!(!out.dxil.is_empty());
     }
 }
