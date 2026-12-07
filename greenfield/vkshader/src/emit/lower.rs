@@ -3014,6 +3014,8 @@ impl<'a> Lower<'a> {
             let val = match kind {
                 LiftedOut::Status => Val::I32(rq.status),
                 LiftedOut::HitT => Val::I32(self.as_int(rq.t)),
+                LiftedOut::BaryU => Val::I32(self.as_int(rq.bary_u)),
+                LiftedOut::BaryV => Val::I32(self.as_int(rq.bary_v)),
                 LiftedOut::Zero => Val::I32(self.s.m.i32(0)),
                 LiftedOut::PassThrough(ext_v) => self.get(ext_v)?,
             };

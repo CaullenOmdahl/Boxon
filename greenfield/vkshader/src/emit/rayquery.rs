@@ -258,6 +258,10 @@ pub(crate) enum LiftedOut {
     Status,
     /// Committed ray hit distance (`t_max` when miss).
     HitT,
+    /// Committed triangle barycentric `u` (`0.0` when miss).
+    BaryU,
+    /// Committed triangle barycentric `v` (`0.0` when miss).
+    BaryV,
     /// Constant zero (loop iteration-limit abort flag / step count).
     Zero,
     /// Unmodified value forwarded from outside the loop (`header` preheader value).
@@ -624,13 +628,16 @@ fn user_tests_step_limit(ins: &Inst, v_val: Value) -> bool {
         _ => None,
     };
     match ins.name() {
-        // `limit < step` or `limit <= step` -> false when step == 0.
-        "v_cmp_lt_u32" | "v_cmp_le_u32" | "v_cmp_lt_i32" | "v_cmp_le_i32" => {
-            is_pos_const(&vf.src[0]).is_some() && operand_has_reg(&vf.src[1], r_of_v)
-        }
-        // `step > limit` or `step >= limit` -> false when step == 0.
-        "v_cmp_gt_u32" | "v_cmp_ge_u32" | "v_cmp_gt_i32" | "v_cmp_ge_i32" => {
-            operand_has_reg(&vf.src[0], r_of_v) && is_pos_const(&vf.src[1]).is_some()
+        "v_cmp_lt_u32"
+        | "v_cmp_le_u32"
+        | "v_cmp_gt_u32"
+        | "v_cmp_ge_u32"
+        | "v_cmp_lt_i32"
+        | "v_cmp_le_i32"
+        | "v_cmp_gt_i32"
+        | "v_cmp_ge_i32" => {
+            (is_pos_const(&vf.src[0]).is_some() && operand_has_reg(&vf.src[1], r_of_v))
+                || (operand_has_reg(&vf.src[0], r_of_v) && is_pos_const(&vf.src[1]).is_some())
         }
         _ => false,
     }
@@ -638,6 +645,24 @@ fn user_tests_step_limit(ins: &Inst, v_val: Value) -> bool {
 
 fn is_float_compare_user(ins: &Inst) -> bool {
     ins.name().ends_with("_f32") && ins.name().starts_with("v_cmp_")
+}
+
+fn is_float_result_user(ins: &Inst) -> bool {
+    is_float_compare_user(ins)
+        || matches!(
+            ins.name(),
+            "v_cndmask_b32"
+                | "v_mov_b32"
+                | "v_mul_f32"
+                | "v_mul_legacy_f32"
+                | "v_add_f32"
+                | "v_sub_f32"
+                | "v_subrev_f32"
+                | "v_fma_f32"
+                | "v_mad_f32"
+                | "v_min_f32"
+                | "v_max_f32"
+        )
 }
 
 fn is_status_user(ins: &Inst) -> bool {
@@ -719,6 +744,64 @@ fn trace_body_slice_ops(
     (ops, ext_seeds)
 }
 
+fn trace_bvh_output_lanes(
+    p: &Program,
+    def_block: &HashMap<Value, (usize, Option<usize>)>,
+    body: &HashSet<usize>,
+    start: Value,
+) -> BTreeSet<usize> {
+    let mut lanes = BTreeSet::new();
+    let mut q = VecDeque::from([start]);
+    let mut seen = HashSet::new();
+    while let Some(v) = q.pop_front() {
+        if !seen.insert(v) || seen.len() > 96 {
+            continue;
+        }
+        let Some(&(db, di)) = def_block.get(&v) else {
+            continue;
+        };
+        if !body.contains(&db) {
+            continue;
+        }
+        match di {
+            None => {
+                if let Some(phi) = p.blocks[db].phis.iter().find(|ph| ph.value == v) {
+                    for &av in &phi.args {
+                        q.push_back(av);
+                    }
+                }
+            }
+            Some(ii) => {
+                let ins = &p.blocks[db].insts[ii];
+                if ins.name().starts_with("image_bvh") {
+                    if let Some(lane) = ins.writes.iter().position(|&(_, w)| w == v) {
+                        lanes.insert(lane);
+                    }
+                    continue;
+                }
+                if ins.name() == "v_cndmask_b32"
+                    && let Fields::Valu(vf) = &ins.fields
+                {
+                    for op in vf.src.iter().take(2) {
+                        for &(r, rv) in &ins.reads {
+                            if !is_exec_reg(r) && is_real_read(ins, r) && operand_has_reg(op, r) {
+                                q.push_back(rv);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                for &(r, rv) in &ins.reads {
+                    if !is_exec_reg(r) && is_real_read(ins, r) {
+                        q.push_back(rv);
+                    }
+                }
+            }
+        }
+    }
+    lanes
+}
+
 fn classify_live_out(
     p: &Program,
     def_block: &HashMap<Value, (usize, Option<usize>)>,
@@ -774,16 +857,22 @@ fn classify_live_out(
         return Some(LiftedOut::Zero);
     }
 
-    // 3. Committed ray distance `HitT` (`v_rcp_f32` + `v_mul*_f32`/`v_min_f32` from `t_max`).
-    if has_bvh
-        && has_rcp
-        && has_fmul
-        && ext_seeds.iter().all(|&s| s == t_max || trace_mov_eq(p, def_block, s, t_max))
-        && users
-            .iter()
-            .all(|&(ub, ui)| is_float_compare_user(&p.blocks[ub].insts[ui]) || p.blocks[ub].insts[ui].name() == "v_cndmask_b32")
-    {
-        return Some(LiftedOut::HitT);
+    // 3. Committed ray distance `HitT` (`v_rcp_f32` + `v_mul*_f32`/`v_min_f32` from `t_max`)
+    //    or triangle barycentrics `BaryU` / `BaryV`.
+    if has_bvh && has_rcp && has_fmul && users.iter().all(|&(ub, ui)| is_float_result_user(&p.blocks[ub].insts[ui])) {
+        let lanes = trace_bvh_output_lanes(p, def_block, body, rv);
+        if !lanes.contains(&2)
+            && !lanes.contains(&3)
+            && ext_seeds.iter().all(|&s| s == t_max || trace_mov_eq(p, def_block, s, t_max))
+        {
+            return Some(LiftedOut::HitT);
+        }
+        if lanes.contains(&2) && !lanes.contains(&0) && !lanes.contains(&3) {
+            return Some(LiftedOut::BaryU);
+        }
+        if lanes.contains(&3) && !lanes.contains(&0) && !lanes.contains(&2) {
+            return Some(LiftedOut::BaryV);
+        }
     }
 
     // 4. Hit status / node type (`!= 0`, `== 0`, or `& 4`), without float distance math.
@@ -1316,7 +1405,9 @@ pub(crate) fn find_liftable_bvh_loops(
             continue;
         }
         let outputs = std::mem::take(&mut outputs_per_cand[idx]);
-        let need_closest = outputs.iter().any(|&(_, k)| matches!(k, LiftedOut::HitT));
+        let need_closest = outputs
+            .iter()
+            .any(|&(_, k)| matches!(k, LiftedOut::HitT | LiftedOut::BaryU | LiftedOut::BaryV));
         let ray_flags = if need_closest {
             RAY_FLAG_FORCE_OPAQUE
         } else {
@@ -1629,6 +1720,316 @@ mod tests {
         assert!(lifted_shaders > 0 && lifted_loops_total > 0);
         assert_eq!(probe_ok, bvh_shaders);
         assert_eq!(spirv_val_ok, bvh_shaders);
+    }
+
+    #[test]
+    #[ignore = "diagnostic histogram over BOXON_BVH_CORPUS_DIR"]
+    fn bvh_corpus_rejection_histogram() {
+        let Ok(dir) = std::env::var("BOXON_BVH_CORPUS_DIR") else {
+            return;
+        };
+        let mut entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "bin"))
+            .collect();
+        entries.sort();
+
+        let (mut total_bins, mut bvh_shaders, mut lifted_shaders, mut lifted_loops) =
+            (0usize, 0usize, 0usize, 0usize);
+        let mut stage_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+        let mut impure_ops: BTreeMap<String, usize> = BTreeMap::new();
+        let mut unclassified_patterns: BTreeMap<String, usize> = BTreeMap::new();
+        let mut non_cs_bvh = 0usize;
+
+        for path in &entries {
+            total_bins += 1;
+            let Ok(bytes) = std::fs::read(path) else { continue };
+            let Ok(c) = crate::Container::parse(&bytes) else { continue };
+            let Some(dxil) = c.part(crate::FourCC::DXIL).or_else(|| c.part(crate::FourCC::ACCC)) else { continue };
+            let Ok(nps) = crate::native_programs(dxil.data) else { continue };
+            let Some(native) = nps.into_iter().find(|p| p.stage == HwStage::Cs) else {
+                non_cs_bvh += 1;
+                continue;
+            };
+            let Ok(p) = crate::spill::build(&native) else { continue };
+            let Ok(res) = crate::resource::track(&p, &native.layout, native.stage, None) else { continue };
+            if res.bvh.is_empty() {
+                continue;
+            }
+            bvh_shaders += 1;
+            let st = crate::structure::structure(&p).expect("structure");
+            let lifted_actual = find_liftable_bvh_loops(&p, &native, &res, &st);
+            if !lifted_actual.is_empty() {
+                lifted_shaders += 1;
+                lifted_loops += lifted_actual.len();
+            }
+
+            let nb = p.blocks.len();
+            let (reach, dom) = reach_and_dom(&p);
+            let mut loops_by_hdr: BTreeMap<usize, HashSet<usize>> = BTreeMap::new();
+            for l in 0..nb {
+                if !reach[l] {
+                    continue;
+                }
+                for h in p.blocks[l].exit.successors() {
+                    if h < nb && reach[h] && dom_contains(&dom, h, l) {
+                        let body = loops_by_hdr.entry(h).or_default();
+                        body.insert(h);
+                        if body.insert(l) {
+                            let mut wl = vec![l];
+                            while let Some(cur) = wl.pop() {
+                                for &pr in &p.blocks[cur].preds {
+                                    if reach[pr] && body.insert(pr) {
+                                        wl.push(pr);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let mut bvh_loops: Vec<(usize, HashSet<usize>)> = loops_by_hdr
+                .into_iter()
+                .filter(|(_, body)| res.bvh.iter().any(|(s, _)| body.contains(&s.0)))
+                .collect();
+            let all_bodies: Vec<HashSet<usize>> = bvh_loops.iter().map(|(_, b)| b.clone()).collect();
+            bvh_loops.retain(|(h, body)| !all_bodies.iter().any(|ob| ob.len() > body.len() && ob.contains(h)));
+
+            let mut def_block: HashMap<Value, (usize, Option<usize>)> = HashMap::new();
+            for (b, blk) in p.blocks.iter().enumerate() {
+                for phi in &blk.phis {
+                    def_block.insert(phi.value, (b, None));
+                }
+                for (ii, inst) in blk.insts.iter().enumerate() {
+                    for &(_, w) in &inst.writes {
+                        def_block.insert(w, (b, Some(ii)));
+                    }
+                }
+            }
+            let scalar_map: HashMap<Site, Address> = res.scalar.iter().copied().collect();
+
+            if bvh_loops.is_empty() {
+                *stage_counts.entry("no_outer_bvh_loop").or_default() += 1;
+                continue;
+            }
+
+            for (header, body) in bvh_loops {
+                let mut reason: Option<&'static str> = None;
+                let mut first_impure: Option<&'static str> = None;
+                for &b in &body {
+                    for inst in &p.blocks[b].insts {
+                        let n = inst.name();
+                        if n.starts_with("image_") && !n.starts_with("image_bvh") {
+                            reason = Some("impure_image");
+                            first_impure = Some(n);
+                            break;
+                        } else if n.starts_with("buffer_") {
+                            reason = Some("impure_buffer");
+                            first_impure = Some(n);
+                            break;
+                        } else if n.starts_with("global_store") || n.starts_with("flat_store") {
+                            reason = Some("impure_store");
+                            first_impure = Some(n);
+                            break;
+                        }
+                    }
+                    if reason.is_some() {
+                        break;
+                    }
+                }
+                if let Some(r) = reason {
+                    *stage_counts.entry(r).or_default() += 1;
+                    if let Some(op) = first_impure {
+                        *impure_ops.entry(op.to_string()).or_default() += 1;
+                    }
+                    continue;
+                }
+
+                let entries_in: Vec<usize> = p.blocks[header]
+                    .preds
+                    .iter()
+                    .copied()
+                    .filter(|&pr| reach[pr] && !body.contains(&pr))
+                    .collect();
+                if entries_in.len() != 1 {
+                    *stage_counts.entry("multi_entry").or_default() += 1;
+                    continue;
+                }
+                let preheader = entries_in[0];
+                let Some((exit_pred, _next_ir, _rep_check, skipped_trampolines)) =
+                    find_loop_exit(&p, &reach, &body)
+                else {
+                    *stage_counts.entry("no_loop_exit").or_default() += 1;
+                    continue;
+                };
+                let Some(&(outer_site, _)) = res
+                    .bvh
+                    .iter()
+                    .filter(|(s, _)| body.contains(&s.0))
+                    .min_by_key(|(s, _)| (s.0 != header, s.0, s.1))
+                else {
+                    *stage_counts.entry("no_outer_site").or_default() += 1;
+                    continue;
+                };
+                if find_tlas_load_site(&p, &native, &scalar_map, &def_block, &dom, header, &body, outer_site).is_none() {
+                    *stage_counts.entry("no_tlas_site").or_default() += 1;
+                    continue;
+                }
+                let outer_inst = &p.blocks[outer_site.0].insts[outer_site.1];
+                let skip = if outer_inst.name() == "image_bvh64_intersect_ray" { 2 } else { 1 };
+                let mut ray_v = Vec::with_capacity(7);
+                for &(_, v) in outer_inst.reads.iter().skip(skip).take(7) {
+                    let Some(ext_v) = trace_preloop_ray_value(&p, &def_block, &reach, header, preheader, &body, v) else {
+                        ray_v.clear();
+                        break;
+                    };
+                    ray_v.push(ext_v);
+                }
+                if ray_v.len() != 7 {
+                    *stage_counts.entry("no_preloop_ray").or_default() += 1;
+                    continue;
+                }
+                if lifted_actual.contains_key(&header) {
+                    *stage_counts.entry("lifted").or_default() += 1;
+                    continue;
+                }
+
+                // Recompute live-outs for single-loop diagnosis (approximate without multi-loop fixed point).
+                let mut all_skipped = skipped_trampolines;
+                for &b in &body {
+                    if b != header {
+                        all_skipped.insert(b);
+                    }
+                }
+                let all_headers = HashSet::from([header]);
+                if uses_body_in_masks(&p, &st, &def_block, &reach, &all_skipped, &all_headers, &body) {
+                    *stage_counts.entry("uses_body_in_masks").or_default() += 1;
+                    continue;
+                }
+                let t_max = ray_v[0];
+                let mut def_in_body = HashSet::new();
+                for &b in &body {
+                    for phi in &p.blocks[b].phis { def_in_body.insert(phi.value); }
+                    for inst in &p.blocks[b].insts {
+                        for &(_, w) in &inst.writes { def_in_body.insert(w); }
+                    }
+                }
+                let mut passthrough = HashSet::new();
+                let mut fwd_ext = HashMap::new();
+                for phi in &p.blocks[header].phis {
+                    let ext_vs: Vec<Value> = p.blocks[header].preds.iter().zip(&phi.args)
+                        .filter_map(|(&pr, &v)| (reach[pr] && !body.contains(&pr)).then_some(v)).collect();
+                    if ext_vs.len() == 1 { fwd_ext.insert(phi.value, ext_vs[0]); }
+                }
+                let mut val_alias = fwd_ext.clone();
+                loop {
+                    let mut ch = false;
+                    for &b in &body {
+                        if b == header {
+                            for phi in &p.blocks[b].phis {
+                                let Some(&ext_v) = fwd_ext.get(&phi.value) else { continue };
+                                let all_same = p.blocks[b].preds.iter().zip(&phi.args).all(|(&pr, &av)| {
+                                    !reach[pr] || !body.contains(&pr) || av == ext_v
+                                        || val_alias.get(&av) == Some(&phi.value) || val_alias.get(&av) == Some(&ext_v)
+                                });
+                                if all_same && passthrough.insert(phi.value) { ch = true; }
+                            }
+                            continue;
+                        }
+                        for phi in &p.blocks[b].phis {
+                            let mut targets = phi.args.iter().filter_map(|av| val_alias.get(av).copied().or_else(|| (!def_in_body.contains(av)).then_some(*av)));
+                            if let Some(first) = targets.next() && !phi.args.is_empty()
+                                && targets.clone().count() + 1 == phi.args.len()
+                                && targets.all(|t| t == first)
+                                && val_alias.insert(phi.value, first).is_none()
+                            { ch = true; }
+                        }
+                    }
+                    if !ch { break; }
+                }
+                let non_skipped_post: Vec<usize> = (0..nb)
+                    .filter(|&b| reach[b] && !all_skipped.contains(&b) && !all_headers.contains(&b))
+                    .collect();
+                let mut ext_phi_roots: HashMap<Value, BTreeSet<Value>> = HashMap::new();
+                for _ in 0..8 {
+                    let mut grow = false;
+                    for &b in &non_skipped_post {
+                        if body.contains(&b) { continue; }
+                        for phi in &p.blocks[b].phis {
+                            if is_exec_reg(phi.reg) { continue; }
+                            let mut set = ext_phi_roots.get(&phi.value).cloned().unwrap_or_default();
+                            for (&pr, &av) in p.blocks[b].preds.iter().zip(&phi.args) {
+                                if !reach[pr] || all_skipped.contains(&pr) && pr != exit_pred { continue; }
+                                if def_in_body.contains(&av) { if set.insert(av) { grow = true; } }
+                                else if let Some(s) = ext_phi_roots.get(&av) {
+                                    let before = set.len();
+                                    set.extend(s.iter().copied());
+                                    if set.len() != before { grow = true; }
+                                }
+                            }
+                            if !set.is_empty() { ext_phi_roots.insert(phi.value, set); }
+                        }
+                    }
+                    if !grow { break; }
+                }
+                let mut real_uses: BTreeMap<Value, Vec<(usize, usize)>> = BTreeMap::new();
+                for &b in &non_skipped_post {
+                    if body.contains(&b) { continue; }
+                    for (ii, inst) in p.blocks[b].insts.iter().enumerate() {
+                        for &(r, v) in &inst.reads {
+                            if is_exec_reg(r) || !is_real_read(inst, r) { continue; }
+                            if def_in_body.contains(&v) {
+                                real_uses.entry(v).or_default().push((b, ii));
+                            } else if let Some(roots) = ext_phi_roots.get(&v) {
+                                for &rv in roots { real_uses.entry(rv).or_default().push((b, ii)); }
+                            }
+                        }
+                    }
+                }
+                let mut saw_unclassified = false;
+                for (&rv, users) in &real_uses {
+                    if classify_live_out(&p, &def_block, &body, &passthrough, &val_alias, t_max, rv, users).is_none() {
+                        saw_unclassified = true;
+                        let mut uops: BTreeSet<&str> = BTreeSet::new();
+                        for &(ub, ui) in users {
+                            uops.insert(p.blocks[ub].insts[ui].name());
+                        }
+                        let (sops, _) = trace_body_slice_ops(&p, &def_block, &body, rv);
+                        let mut sops_set: BTreeSet<&str> = BTreeSet::new();
+                        for op in sops { sops_set.insert(op); }
+                        let key = format!(
+                            "users=[{}] slice=[{}]",
+                            uops.into_iter().collect::<Vec<_>>().join(","),
+                            sops_set.into_iter().take(6).collect::<Vec<_>>().join(",")
+                        );
+                        *unclassified_patterns.entry(key).or_default() += 1;
+                    }
+                }
+                if saw_unclassified {
+                    *stage_counts.entry("unclassified_live_out").or_default() += 1;
+                } else {
+                    *stage_counts.entry("rejected_inter_loop").or_default() += 1;
+                }
+            }
+        }
+
+        eprintln!("=== BVH Corpus Rejection Histogram ===");
+        eprintln!("bins={total_bins} non_cs={non_cs_bvh} bvh_shaders={bvh_shaders} lifted_shaders={lifted_shaders} lifted_loops={lifted_loops}");
+        for (k, v) in &stage_counts {
+            eprintln!("  stage {k}: {v}");
+        }
+        eprintln!("Impure ops:");
+        for (k, v) in &impure_ops {
+            eprintln!("  {k}: {v}");
+        }
+        let mut pat_vec: Vec<_> = unclassified_patterns.into_iter().collect();
+        pat_vec.sort_by(|a, b| b.1.cmp(&a.1));
+        eprintln!("Top unclassified live-out patterns:");
+        for (k, v) in pat_vec.into_iter().take(20) {
+            eprintln!("  {v}x {k}");
+        }
     }
 }
 
