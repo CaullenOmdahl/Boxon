@@ -239,6 +239,10 @@ impl Live {
         let mut hits = 0u64;
         let mut batched_bufs = 0u64;
         let mut batched_null_already = 0u64;
+        let mut sample_nav = self.be.hot_counts.not_a_view_sampling();
+        let mut sample_az = self.be.hot_counts.addr_zero_sampling();
+        let mut batched_nav = 0u64;
+        let mut batched_az = 0u64;
         let mut bailed_at: Option<usize> = None;
 
         'outer: for chunk in chunks.iter_mut() {
@@ -324,13 +328,23 @@ impl Live {
                         job_counts[(fidx as usize) & (crate::descjob::DESC_SHARDS - 1)] += 1;
                         match kind {
                             NullKind::NotAView => {
-                                if self.be.hot_counts.record_not_a_view() {
-                                    self.be.note("slot is not a view", || format!("{addr:#x} {words:x?}"));
+                                if !sample_nav {
+                                    batched_nav += 1;
+                                } else {
+                                    if self.be.hot_counts.record_not_a_view() {
+                                        self.be.note("slot is not a view", || format!("{addr:#x} {words:x?}"));
+                                    }
+                                    sample_nav = self.be.hot_counts.not_a_view_sampling();
                                 }
                             }
                             NullKind::AddrZero(len) => {
-                                if self.be.hot_counts.record_addr_zero() {
-                                    self.be.note("buffer view of address 0 (null)", || format!("slot Some({fidx}) len {len}"));
+                                if !sample_az {
+                                    batched_az += 1;
+                                } else {
+                                    if self.be.hot_counts.record_addr_zero() {
+                                        self.be.note("buffer view of address 0 (null)", || format!("slot Some({fidx}) len {len}"));
+                                    }
+                                    sample_az = self.be.hot_counts.addr_zero_sampling();
                                 }
                             }
                             NullKind::GoneBuf => {}
@@ -362,8 +376,13 @@ impl Live {
                             if self.be.stride_owed.is_some() {
                                 self.be.stride_zeros_owed();
                             }
-                            if self.be.hot_counts.record_not_a_view() {
-                                self.be.note("slot is not a view", || format!("{addr:#x} {words:x?}"));
+                            if !sample_nav {
+                                batched_nav += 1;
+                            } else {
+                                if self.be.hot_counts.record_not_a_view() {
+                                    self.be.note("slot is not a view", || format!("{addr:#x} {words:x?}"));
+                                }
+                                sample_nav = self.be.hot_counts.not_a_view_sampling();
                             }
                             if !retry_empty {
                                 if let Some(tries) = self.be.slot_retry.done(addr) {
@@ -387,6 +406,7 @@ impl Live {
                                 self.slot_cache.insert_at(addr, fidx, NON_VIEW_WORDS);
                             }
                             retry_empty = self.be.slot_retry.is_empty();
+                            sample_nav = self.be.hot_counts.not_a_view_sampling();
                         }
                     }
                     ChunkItem::NullAlready { addr, fidx, cache_fast, words, kind } => {
@@ -403,13 +423,23 @@ impl Live {
                         if self.be.stride_owed.is_none() {
                             match kind {
                                 NullKind::NotAView => {
-                                    if self.be.hot_counts.record_not_a_view() {
-                                        self.be.note("slot is not a view", || format!("{addr:#x} {words:x?}"));
+                                    if !sample_nav {
+                                        batched_nav += 1;
+                                    } else {
+                                        if self.be.hot_counts.record_not_a_view() {
+                                            self.be.note("slot is not a view", || format!("{addr:#x} {words:x?}"));
+                                        }
+                                        sample_nav = self.be.hot_counts.not_a_view_sampling();
                                     }
                                 }
                                 NullKind::AddrZero(len) => {
-                                    if self.be.hot_counts.record_addr_zero() {
-                                        self.be.note("buffer view of address 0 (null)", || format!("slot Some({fidx}) len {len}"));
+                                    if !sample_az {
+                                        batched_az += 1;
+                                    } else {
+                                        if self.be.hot_counts.record_addr_zero() {
+                                            self.be.note("buffer view of address 0 (null)", || format!("slot Some({fidx}) len {len}"));
+                                        }
+                                        sample_az = self.be.hot_counts.addr_zero_sampling();
                                     }
                                 }
                                 NullKind::GoneBuf => {}
@@ -426,6 +456,8 @@ impl Live {
                                 }
                             };
                             retry_empty = self.be.slot_retry.is_empty();
+                            sample_nav = self.be.hot_counts.not_a_view_sampling();
+                            sample_az = self.be.hot_counts.addr_zero_sampling();
                             if ok {
                                 self.slot_cache.insert_at(addr, cache_idx, cw);
                             }
@@ -436,10 +468,13 @@ impl Live {
                             self.slot_cache.insert_at(addr, fidx, words);
                         }
                         retry_empty = self.be.slot_retry.is_empty();
+                        sample_az = self.be.hot_counts.addr_zero_sampling();
                     }
                     ChunkItem::Fallback { slot_idx, hits_before } => {
                         self.slot_read_one(&slots[slot_idx as usize], seq);
                         retry_empty = self.be.slot_retry.is_empty();
+                        sample_nav = self.be.hot_counts.not_a_view_sampling();
+                        sample_az = self.be.hot_counts.addr_zero_sampling();
                         if self.be.stride_owed.is_some() {
                             self.be.stride_zeros_owed();
                         }
@@ -460,6 +495,12 @@ impl Live {
         }
         self.be.slot_writes.0 += batched_bufs;
         self.be.hot_counts.add_write_view(batched_bufs + batched_null_already);
+        if batched_nav > 0 {
+            self.be.hot_counts.add_not_a_view_extra(batched_nav);
+        }
+        if batched_az > 0 {
+            self.be.hot_counts.add_addr_zero_extra(batched_az);
+        }
         self.be.flush_aside_batch();
         self.ev_counts[6] += hits;
         if let Some(next) = bailed_at {
@@ -473,6 +514,7 @@ impl Live {
         {
             let index_slots = self.be.index_slots;
             let view_align = self.be.view_align();
+            let texel_align = self.be.texel_align();
             let mut stale_empty = self.stale_words.is_empty();
             let mut fast_aside = self.be.can_fast_aside_buf();
             let n = slots.len();
@@ -565,15 +607,11 @@ impl Live {
                             };
                             match act {
                                 MissAct::PlacedBuf(unordered, address, rsize, desc) => {
-                                    if fast_aside && address != 0 && address % view_align == 0 {
+                                    if fast_aside && address != 0 {
                                         if let Some(idx) = fidx {
-                                            let (first, num, stride, raw0) = crate::viewdesc::buffer(!unordered, &desc);
-                                            let raw = raw0 || desc[0] == 39;
-                                            if first == 0 && (raw || (stride != 0 && desc[0] == 0)) {
-                                                let (esize, entry) = if raw { (4u64, 1u32) } else { (u64::from(stride), stride) };
-                                                let len = (num * esize).min(rsize);
+                                            if let Some((at, len, entry, None, false)) = slotprep::decode_buf_view(!unordered, &desc, address, rsize, view_align, texel_align) {
                                                 let kind = if unordered { 1 } else { 0 };
-                                                if self.be.write_aligned_buf_aside(r.addr, idx, kind, false, true, address, len, entry) {
+                                                if self.be.write_aligned_buf_aside(r.addr, idx, kind, false, true, at, len, entry) {
                                                     self.slot_cache.insert_at(r.addr, fidx, r.words);
                                                     continue;
                                                 }
@@ -611,6 +649,18 @@ impl Live {
                                     }
                                 }
                                 MissAct::ResBuf(srv, resource, desc) => {
+                                    if fast_aside && resource != 0 {
+                                        if let Some(idx) = fidx {
+                                            if let Some(&(base, rsize)) = self.be.buffers.get(&resource) {
+                                                if let Some((at, len, entry, None, false)) = slotprep::decode_buf_view(srv, &desc, base, rsize, view_align, texel_align) {
+                                                    if at != 0 && self.be.write_aligned_buf_aside(r.addr, idx, if srv { 0 } else { 1 }, false, true, at, len, entry) {
+                                                        self.slot_cache.insert_at(r.addr, fidx, r.words);
+                                                        continue;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                     if self.be.write_resource_buffer_slot(r.addr, fidx, srv, resource, &desc) {
                                         self.slot_cache.insert_at(r.addr, fidx, r.words);
                                         continue;
