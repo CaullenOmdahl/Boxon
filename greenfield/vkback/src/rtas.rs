@@ -355,6 +355,10 @@ impl RtasPool {
         self.structure_views.remove(&slot).is_some()
     }
 
+    pub(crate) fn structure_views_map(&self) -> &HashMap<u32, StructureViewBinding> {
+        &self.structure_views
+    }
+
     pub(crate) fn replace_tlas_address(&mut self, old_da: u64, new_da: u64) -> Vec<u32> {
         if old_da == 0 || old_da == new_da {
             return Vec::new();
@@ -731,6 +735,9 @@ mod tests {
         assert_eq!(pool.active_structure_views(), 2);
         pool.register_structure_view(42, 0, 13);
         assert_eq!(pool.active_structure_views(), 1);
+        assert!(pool.clear_structure_view(43));
+        assert!(!pool.clear_structure_view(43));
+        assert_eq!(pool.active_structure_views(), 0);
     }
 
     #[test]

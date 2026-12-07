@@ -176,6 +176,7 @@ impl Live {
                         desc_dsz: self.be.dsz[0],
                         desc_cnt: crate::desc_counts(self.be.cfg.heap_slots)[0],
                         paced_set_empty: self.be.texw.paced_set.is_empty(),
+                        structure_views: self.be.rtas.structure_views_map(),
                     };
                     let mut chunks = PREP_CHUNKS.with(|c| std::mem::take(&mut *c.borrow_mut()));
                     let n_chunks = prepare_slots_parallel_into(&snap, slots, threads, &mut chunks);
@@ -321,6 +322,7 @@ impl Live {
                     }
                     ChunkItem::Buf { addr, fidx, cache_fast, words, buf_addr, cbv, clear_img } => {
                         let cache_idx = cache_fast.then_some(fidx);
+                        self.be.clear_structure_view_slot(fidx);
                         if clear_img && self.be.image_slots.remove(fidx) {
                             self.be.slot_set(fidx, None);
                             self.be.show_image(fidx, None);
@@ -375,6 +377,7 @@ impl Live {
                     }
                     ChunkItem::TexPresharded { addr, fidx, cache_fast, words, resource, image, known_placed, clamped } => {
                         let tt = crate::tick::Tick::now();
+                        self.be.clear_structure_view_slot(fidx);
                         if !known_placed && resource != 0 {
                             self.obj(resource, seq);
                         }
@@ -405,6 +408,7 @@ impl Live {
                         tex_dur += tt.elapsed();
                     }
                     ChunkItem::NullPresharded { addr, fidx, cache_fast, words, kind, clear_img } => {
+                        self.be.clear_structure_view_slot(fidx);
                         match kind {
                             NullKind::NotAView => {
                                 if !sample_nav {
@@ -459,6 +463,7 @@ impl Live {
                             if self.be.stride_owed.is_some() {
                                 self.be.stride_zeros_owed();
                             }
+                            self.be.clear_structure_view_slot(idx);
                             if !sample_nav {
                                 batched_nav += 1;
                             } else {
@@ -494,6 +499,7 @@ impl Live {
                     }
                     ChunkItem::NullAlready { addr, fidx, cache_fast, words, kind } => {
                         let cache_idx = cache_fast.then_some(fidx);
+                        self.be.clear_structure_view_slot(fidx);
                         if !retry_empty {
                             let _ = self.be.slot_retry.done(addr);
                             retry_empty = self.be.slot_retry.is_empty();
@@ -1086,6 +1092,7 @@ mod tests {
     static EMPTY_NULLS: std::sync::LazyLock<HashMap<(u32, bool), (crate::Img, ash::vk::ImageView)>> = std::sync::LazyLock::new(HashMap::default);
     static EMPTY_FRESH: std::sync::LazyLock<std::collections::HashMap<ash::vk::Image, u64>> = std::sync::LazyLock::new(std::collections::HashMap::default);
     static EMPTY_BLOBS: std::sync::LazyLock<HashMap<(u32, u64), crate::Blob>> = std::sync::LazyLock::new(HashMap::default);
+    static EMPTY_STRUCT_VIEWS: std::sync::LazyLock<std::collections::HashMap<u32, crate::rtas::StructureViewBinding>> = std::sync::LazyLock::new(std::collections::HashMap::default);
 
     #[test]
     fn caches_views_notaview_and_stale_only() {
@@ -1232,6 +1239,7 @@ mod tests {
             desc_dsz: 64,
             desc_cnt: crate::desc_counts(1_245_184)[0],
             paced_set_empty: true,
+            structure_views: &EMPTY_STRUCT_VIEWS,
         };
 
         let serial = prepare_slots_chunk(&snap, &slots, 0);
@@ -1347,6 +1355,7 @@ mod tests {
             desc_dsz: 64,
             desc_cnt: crate::desc_counts(1_245_184)[0],
             paced_set_empty: true,
+            structure_views: &EMPTY_STRUCT_VIEWS,
         };
 
         let size = 64u32;
@@ -1433,6 +1442,7 @@ mod tests {
             desc_dsz: 64,
             desc_cnt: crate::desc_counts(1_245_184)[0],
             paced_set_empty: true,
+            structure_views: &EMPTY_STRUCT_VIEWS,
         };
 
         let bad_words = [0x3fb3_3333, 1, 2];
@@ -1576,6 +1586,7 @@ mod tests {
             desc_dsz: 64,
             desc_cnt: crate::desc_counts(1_245_184)[0],
             paced_set_empty: true,
+            structure_views: &EMPTY_STRUCT_VIEWS,
         };
 
         let addr = heap_start + 64;
@@ -1683,6 +1694,7 @@ mod tests {
             desc_dsz: 64,
             desc_cnt: crate::desc_counts(1_245_184)[0],
             paced_set_empty: true,
+            structure_views: &EMPTY_STRUCT_VIEWS,
         };
 
         // Slot 1 holds image_slots bit: overwriting with inline CBV emits Buf { clear_img: true }.
@@ -1789,6 +1801,7 @@ mod tests {
             desc_dsz: 64,
             desc_cnt: crate::desc_counts(1_245_184)[0],
             paced_set_empty: true,
+            structure_views: &EMPTY_STRUCT_VIEWS,
         };
         let bad = [0x3f80_0000, 0, 0];
         let out = prepare_slots_chunk(&snap, &[SlotRead { addr: heap_start + 5 * 32, words: bad }], 0);
@@ -1884,6 +1897,7 @@ mod tests {
             desc_dsz: 64,
             desc_cnt: crate::desc_counts(1_245_184)[0],
             paced_set_empty: true,
+            structure_views: &EMPTY_STRUCT_VIEWS,
         };
         let payload = (0x5000_0000u64 & ((1 << 47) - 1)) | (64u64 << 47);
         let cbv_words = [VIEW_TAG, payload as u32, ((payload >> 32) as u32) | (1 << 30)];
@@ -1970,6 +1984,7 @@ mod tests {
             desc_dsz: 64,
             desc_cnt: crate::desc_counts(1_245_184)[0],
             paced_set_empty: true,
+            structure_views: &EMPTY_STRUCT_VIEWS,
         };
         let w_srv = [VIEW_TAG, 0, 1];
         let w_uav = [VIEW_TAG, 1, 2];
@@ -2109,6 +2124,7 @@ mod tests {
             desc_dsz: 64,
             desc_cnt: crate::desc_counts(1_245_184)[0],
             paced_set_empty: true,
+            structure_views: &EMPTY_STRUCT_VIEWS,
         };
         let w_zero = [VIEW_TAG, 0, 1];
         let w_gone = [VIEW_TAG, 1, 2];
@@ -2217,6 +2233,7 @@ mod tests {
             desc_dsz: 64,
             desc_cnt: crate::desc_counts(1_245_184)[0],
             paced_set_empty: true,
+            structure_views: &EMPTY_STRUCT_VIEWS,
         };
         let mut reads1 = Vec::with_capacity(1024);
         for i in 0..1024u32 {
@@ -2366,6 +2383,7 @@ mod tests {
             desc_dsz: 64,
             desc_cnt: crate::desc_counts(1_245_184)[0],
             paced_set_empty: true,
+            structure_views: &EMPTY_STRUCT_VIEWS,
         };
         let mut chunks = Vec::new();
         let n_chunks = prepare_slots_parallel_into(&snap, &reads, 8, &mut chunks);
@@ -2529,6 +2547,7 @@ mod tests {
             desc_dsz: 32,
             desc_cnt: crate::desc_counts(1_245_184)[0],
             paced_set_empty: true,
+            structure_views: &EMPTY_STRUCT_VIEWS,
         };
 
         let w_srv = [VIEW_TAG, 0, 1];
@@ -2551,5 +2570,91 @@ mod tests {
             out.fast_commits[fast_commit_shard(2)].as_slice(),
             [FastCommit { fidx: 2, op: 4, .. }]
         ));
+    }
+
+    #[test]
+    fn active_structure_view_slot_bypasses_fast_commit_for_non_as_overwrite() {
+        let heap_start = 0x1_0000u64;
+        let heap_slots = 8u32;
+        let heap_end = heap_start + u64::from(heap_slots) * 32;
+        let mut slot_cache = crate::slotcache::SlotCache::default();
+        slot_cache.set_fast_ranges(&[(heap_start, heap_end)]);
+        let mut structure_views = std::collections::HashMap::default();
+        structure_views.insert(1, crate::rtas::StructureViewBinding {
+            slot: 1,
+            guest_va: 0xda10_0000,
+            last_seen_frame: 1,
+            tlas_device_address: 0x9000,
+        });
+
+        let table = ViewTable::default();
+        let read_hooks = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let image_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let non_null_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let buffer_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let view_heaps = vec![(heap_start, heap_end)];
+        let buffers = HashMap::default();
+        let stale_words = HashMap::default();
+        let placed_ids = HashMap::default();
+        let targets_at = std::collections::BTreeMap::new();
+        let held_from = HashMap::default();
+        let partial_min_lod = std::collections::HashMap::new();
+        let images = HashMap::default();
+        let views = HashMap::default();
+
+        let snap = SlotPrepSnap {
+            slot_cache: slot_cache.snap(),
+            stale_words: &stale_words,
+            table: &table,
+            view_heaps: &view_heaps,
+            buffers: &buffers,
+            gone_ids: &EMPTY_GONE,
+            placed_ids: &placed_ids,
+            targets_at: &targets_at,
+            held_from: &held_from,
+            images: &images,
+            views: &views,
+            nulls: &EMPTY_NULLS,
+            partial_min_lod: &partial_min_lod,
+            read_hooks: &read_hooks,
+            image_slots: &image_slots,
+            non_null_slots: &non_null_slots,
+            buffer_slots: &buffer_slots,
+            instance: None,
+            phys: ash::vk::PhysicalDevice::null(),
+            heap_slots,
+            strides_cap: u64::from(heap_slots),
+            slot_cache_fast_len: heap_slots as usize,
+            view_addr_fast_len: heap_slots as usize,
+            bits_words_len: 1,
+            retry_bloom: None,
+            sample_nav: false,
+            sample_az: false,
+            stride_owed_none: true,
+            view_align: 4,
+            texel_align: 4,
+            fast_aside: true,
+            has_strides: false,
+            index_slots: true,
+            min_lod_supported: false,
+            watch_sh_tex_off: true,
+            fresh_images: &EMPTY_FRESH,
+            img_blobs: &EMPTY_BLOBS,
+            slot_img: &[],
+            shown0: &[],
+            desc_boff: 0,
+            desc_dsz: 32,
+            desc_cnt: crate::desc_counts(1_245_184)[0],
+            paced_set_empty: true,
+            structure_views: &structure_views,
+        };
+
+        let out = prepare_slots_chunk(
+            &snap,
+            &[SlotRead { addr: heap_start + 32, words: [0x3f80_0000, 0, 0] }],
+            0,
+        );
+        assert!(out.fast_commits.iter().all(Vec::is_empty));
+        assert!(matches!(out.items.as_slice(), [ChunkItem::NullAlready { fidx: 1, .. }]));
     }
 }

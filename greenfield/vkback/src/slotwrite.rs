@@ -285,6 +285,7 @@ impl VulkanBackend {
             self.write_as_slot(index, 0);
         }
         let mut slot_inner = || -> Exit {
+        self.clear_structure_view_slot(index);
         self.slot_writes.0 += 1;
         // Replay statistics only: a set of every slot ever written was a cache miss per write live.
         if !self.live && !self.written.insert(index) {
@@ -689,6 +690,7 @@ impl VulkanBackend {
         if self.stride_owed.is_some() {
             self.stride_zeros_owed();
         }
+        self.clear_structure_view_slot(index);
         self.slot_writes.0 += 1;
         if !self.live && !self.written.insert(index) {
             self.slot_writes.1 += 1;
@@ -723,6 +725,7 @@ impl VulkanBackend {
             }
         }
         if let Some(index) = index {
+            self.clear_structure_view_slot(index);
             if !self.image_slots.contains(index)
                 && !self.read_hooks.contains(index)
                 && self.stride_owed.is_none()
@@ -824,6 +827,7 @@ impl VulkanBackend {
         {
             return false;
         }
+        self.clear_structure_view_slot(index);
         self.view_addr.insert_at(slot_addr, Some(index), addr);
         let entry_opt = if cbv {
             self.buffer_slots.remove(index).then_some(0)
@@ -842,6 +846,7 @@ impl VulkanBackend {
             texel: None,
             entry: entry_opt,
         });
+        self.clear_structure_view_slot(index);
         self.slot_writes.0 += 1;
         self.end_fast_slot(slot_addr);
         true

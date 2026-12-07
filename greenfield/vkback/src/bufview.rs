@@ -66,6 +66,15 @@ impl VulkanBackend {
             d.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&b));
         });
     }
+
+    /// Prunes a stale ray-tracing structure view binding on `index` when overwritten by a non-AS
+    /// view or explicit null, clearing `AS_BINDING` (binding 7) only when the slot was tracked.
+    #[inline]
+    pub(crate) fn clear_structure_view_slot(&mut self, index: u32) {
+        if self.rtas.active_structure_views() > 0 && self.rtas.clear_structure_view(index) {
+            self.write_as_slot(index, 0);
+        }
+    }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn write_buffer_view(&mut self, index: u32, slot_addr: u64, srv: bool, base: u64, rsize: u64, format: u32, first: u64, num: u64, stride: u32, raw: bool) {
         self.write_buffer_view_at(index, slot_addr, None, srv, base, rsize, format, first, num, stride, raw)

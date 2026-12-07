@@ -180,6 +180,7 @@ pub(super) struct SlotPrepSnap<'a> {
     pub(super) desc_dsz: u64,
     pub(super) desc_cnt: u32,
     pub(super) paced_set_empty: bool,
+    pub(super) structure_views: &'a std::collections::HashMap<u32, crate::rtas::StructureViewBinding>,
 }
 
 #[inline(always)]
@@ -299,6 +300,7 @@ fn can_fast_commit(snap: &SlotPrepSnap<'_>, addr: u64, idx: u32, cache_fast: boo
         && (idx as usize) < snap.slot_cache_fast_len
         && (!is_buf || (idx as usize) < snap.view_addr_fast_len)
         && ((idx >> 6) as usize) < snap.bits_words_len
+        && (snap.structure_views.is_empty() || !snap.structure_views.contains_key(&idx))
         && !snap
             .retry_bloom
             .is_some_and(|b| crate::backoff::Backoff::bloom_may_contain(&b, addr))
