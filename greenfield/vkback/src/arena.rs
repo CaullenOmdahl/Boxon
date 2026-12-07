@@ -42,7 +42,7 @@ pub(crate) fn streamed_block_bytes(vram_bytes: u64, active_blocks: usize, max_al
     if vram_bytes > 0 && vram_bytes < (12 << 30) {
         32 << 20
     } else {
-        64 << 20
+        128 << 20
     }
 }
 
@@ -190,7 +190,7 @@ fn spare_target(is_target: bool, burst: bool) -> usize {
         (true, false) => 1,
         (true, true) => 2,
         (false, false) => 2,
-        (false, true) => 4,
+        (false, true) => 3,
     }
 }
 
@@ -328,6 +328,21 @@ impl Arena {
         None
     }
 
+    fn queue_maker_spare(&mut self, dev: Option<&ash::Device>, ty: u32, is_target: bool, blk_size: u64) -> bool {
+        if self.maker.is_none() {
+            if let Some(d) = dev {
+                self.maker = Maker::start(d, std::sync::Arc::clone(&self.serial));
+            }
+        }
+        match &self.maker {
+            Some(mk) if mk.ask.send((ty, is_target, blk_size)).is_ok() => {
+                self.pending.push((ty, is_target));
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn alloc(&mut self, dev: &ash::Device, ty: u32, is_target: bool, req: vk::MemoryRequirements, done: u64, next: u64) -> Got {
         self.alloc_with(Some(dev), ty, is_target, req, done, next)
     }
@@ -341,6 +356,9 @@ impl Arena {
         let spare = self.blocks.iter().filter(|b| b.memory != vk::DeviceMemory::null() && b.ty == ty && b.is_target == is_target && b.ready > done).map(|b| b.ready).min();
         let Some((m, off, piece)) = got else {
             if let Some(r) = spare {
+                if !self.pending.contains(&(ty, is_target)) {
+                    let _ = self.queue_maker_spare(dev, ty, is_target, blk_size);
+                }
                 return Got::Wait(r);
             }
             // The block asked ahead is not made yet: wait for it rather than make a second one here.
@@ -355,7 +373,13 @@ impl Arena {
                     .map(|b| b.ready)
                     .min()
                     .unwrap_or(next);
+                if !self.pending.contains(&(ty, is_target)) {
+                    let _ = self.queue_maker_spare(dev, ty, is_target, blk_size);
+                }
                 return Got::Wait(r);
+            }
+            if !self.pending.contains(&(ty, is_target)) {
+                let _ = self.queue_maker_spare(dev, ty, is_target, blk_size);
             }
             return match dev {
                 Some(d) if self.new_block(d, ty, is_target, blk_size, next) => Got::Wait(next),
@@ -376,25 +400,15 @@ impl Arena {
         let mut pending_spares = self.pending.iter().filter(|&&k| k == (ty, is_target)).count();
         let mut have_spares = empty_ready + ready_spares + pending_spares;
         if have_spares < want_spares && (empty_ready == 0 || room < blk_size * 3 / 4 || burst) {
-            if self.maker.is_none() {
-                if let Some(d) = dev {
-                    self.maker = Maker::start(d, std::sync::Arc::clone(&self.serial));
-                }
-            }
             while have_spares < want_spares && pending_spares < 2 {
-                match &self.maker {
-                    Some(mk) if mk.ask.send((ty, is_target, blk_size)).is_ok() => {
-                        self.pending.push((ty, is_target));
-                        have_spares += 1;
-                        pending_spares += 1;
+                if self.queue_maker_spare(dev, ty, is_target, blk_size) {
+                    have_spares += 1;
+                    pending_spares += 1;
+                } else {
+                    if let Some(d) = dev {
+                        self.new_block(d, ty, is_target, blk_size, next);
                     }
-                    // No thread (spawn failed): made here, as before the maker.
-                    _ => {
-                        if let Some(d) = dev {
-                            self.new_block(d, ty, is_target, blk_size, next);
-                        }
-                        break;
-                    }
+                    break;
                 }
             }
         }
@@ -881,7 +895,7 @@ mod tests {
     fn streamed_block_bytes_scales_and_respects_max_alloc_ceiling() {
         const GIB: u64 = 1 << 30;
         const MIB: u64 = 1 << 20;
-        assert_eq!(super::streamed_block_bytes(16 * GIB, 0, 4096), 64 * MIB);
+        assert_eq!(super::streamed_block_bytes(16 * GIB, 0, 4096), 128 * MIB);
         assert_eq!(super::streamed_block_bytes(8 * GIB, 0, 4096), 32 * MIB);
         // Reaching 25% of maxMemoryAllocationCount falls back to target block size (256 MiB on 16 GiB).
         assert_eq!(super::streamed_block_bytes(16 * GIB, 1024, 4096), 256 * MIB);
