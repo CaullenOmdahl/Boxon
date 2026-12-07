@@ -154,6 +154,13 @@ impl Live {
                         phys: self.be.d.phys,
                         heap_slots: self.be.cfg.heap_slots,
                         strides_cap: self.be.non_null_slots.bit_cap(),
+                        slot_cache_fast_len: self.slot_cache.fast_len(),
+                        view_addr_fast_len: self.be.view_addr.fast_len(),
+                        bits_words_len: self.be.buffer_slots.words_len().min(self.be.non_null_slots.words_len()),
+                        retry_bloom: self.be.slot_retry.bloom_snapshot(),
+                        sample_nav: self.be.hot_counts.not_a_view_sampling(),
+                        sample_az: self.be.hot_counts.addr_zero_sampling(),
+                        stride_owed_none: self.be.stride_owed.is_none(),
                         view_align: self.be.view_align(),
                         texel_align: self.be.texel_align(),
                         fast_aside,
@@ -178,7 +185,7 @@ impl Live {
                 }
                 if all_sorted_unique || !has_duplicates_or_deduped(slots) {
                     let tc = crate::tick::Tick::now();
-                    self.commit_prepared_chunks(slots, &mut chunks[..n_chunks], seq);
+                    self.commit_prepared_chunks(slots, &mut chunks[..n_chunks], threads, seq);
                     self.be.pf("slots: parallel commit", tc);
                     PREP_CHUNKS.with(|c| {
                         let mut slot = c.borrow_mut();
@@ -213,7 +220,7 @@ impl Live {
         }
     }
 
-    fn commit_prepared_chunks(&mut self, slots: &[SlotRead], chunks: &mut [ChunkOut], seq: u64) {
+    fn commit_prepared_chunks(&mut self, slots: &[SlotRead], chunks: &mut [ChunkOut], threads: usize, seq: u64) {
         self.be.begin_aside_batch();
         let fast_aside = self.be.can_fast_aside_buf();
         let total_bufs: usize = chunks.iter().map(|c| c.buf_count).sum();
@@ -264,6 +271,7 @@ impl Live {
         let mut tex_dur = std::time::Duration::ZERO;
         let mut aside_dur = std::time::Duration::ZERO;
         let mut bailed_at: Option<usize> = None;
+        let mut committed_chunks = chunks.len();
         {
             let ta = crate::tick::Tick::now();
             let mut total_jobs = [0usize; crate::descjob::DESC_SHARDS];
@@ -276,8 +284,7 @@ impl Live {
             aside_dur += ta.elapsed();
         }
 
-        'outer: for chunk in chunks.iter_mut() {
-            let mut job_counts = [0usize; crate::descjob::DESC_SHARDS];
+        'outer: for (ci, chunk) in chunks.iter_mut().enumerate() {
             let mut retry_empty = self.be.slot_retry.is_empty();
             let items = &chunk.items;
             let m = items.len();
@@ -304,7 +311,6 @@ impl Live {
                     }
                     ChunkItem::Buf { addr, fidx, cache_fast, words, buf_addr, cbv, clear_img } => {
                         let cache_idx = cache_fast.then_some(fidx);
-                        job_counts[(fidx as usize) & (crate::descjob::DESC_SHARDS - 1)] += 1;
                         if clear_img && self.be.image_slots.remove(fidx) {
                             self.be.slot_set(fidx, None);
                             self.be.show_image(fidx, None);
@@ -358,7 +364,6 @@ impl Live {
                         tex_dur += tt.elapsed();
                     }
                     ChunkItem::NullPresharded { addr, fidx, cache_fast, words, kind } => {
-                        job_counts[(fidx as usize) & (crate::descjob::DESC_SHARDS - 1)] += 1;
                         match kind {
                             NullKind::NotAView => {
                                 if !sample_nav {
@@ -514,14 +519,18 @@ impl Live {
                         }
                         fb_dur += tf.elapsed();
                         if !self.stale_words.is_empty() || self.be.base_replaced != base_rep0 {
-                            hits += hits_before;
-                            for (s, cnt) in job_counts.iter().enumerate() {
-                                chunk.sharded[s].truncate(*cnt);
+                            for s in &mut chunk.sharded {
+                                s.clear();
                             }
-                            let ta = crate::tick::Tick::now();
-                            self.be.aside.get_mut().extend_sharded_reuse(&mut chunk.sharded);
-                            aside_dur += ta.elapsed();
-                            bailed_at = Some(slot_idx as usize + 1);
+                            if self.be.base_replaced != base_rep0 {
+                                committed_chunks = 0;
+                                bailed_at = Some(0);
+                                self.slot_cache.set_fast_ranges(&self.be.view_heaps);
+                            } else {
+                                hits += hits_before;
+                                committed_chunks = ci;
+                                bailed_at = Some(chunk.base_idx);
+                            }
                             break 'outer;
                         }
                     }
@@ -531,6 +540,42 @@ impl Live {
             self.be.aside.get_mut().extend_sharded_reuse(&mut chunk.sharded);
             aside_dur += ta.elapsed();
             hits += chunk.hits;
+        }
+        let mut fast_dur = std::time::Duration::ZERO;
+        if committed_chunks > 0 {
+            let committed = &chunks[..committed_chunks];
+            let (mut fast_bufs, mut fast_nulls, mut fast_nav, mut fast_az) = (0usize, 0usize, 0u64, 0u64);
+            for c in committed {
+                fast_bufs += c.fast_buf_count;
+                fast_nulls += c.fast_null_count;
+                fast_nav += c.fast_nav_count;
+                fast_az += c.fast_az_count;
+            }
+            if fast_bufs + fast_nulls > 0 {
+                let tfp = crate::tick::Tick::now();
+                let (slot_cache_ptr, slot_cache_len) = self.slot_cache.fast_mut_ptr();
+                let (view_addr_ptr, view_addr_len) = self.be.view_addr.fast_mut_ptr();
+                let (buf_words_ptr, buf_words_len, buf_summary_ptr) = self.be.buffer_slots.raw_mut_parts();
+                let (non_null_words_ptr, non_null_words_len, non_null_summary_ptr) = self.be.non_null_slots.raw_mut_parts();
+                let ctx = slotprep::FastCommitCtx {
+                    slot_cache_ptr,
+                    slot_cache_len,
+                    view_addr_ptr,
+                    view_addr_len,
+                    buf_words_ptr,
+                    buf_words_len,
+                    buf_summary_ptr,
+                    non_null_words_ptr,
+                    non_null_words_len,
+                    non_null_summary_ptr,
+                };
+                slotprep::commit_fast_parallel(&ctx, committed, threads);
+                fast_dur = tfp.elapsed();
+            }
+            batched_bufs += fast_bufs as u64;
+            batched_null_already += fast_nulls as u64;
+            batched_nav += fast_nav;
+            batched_az += fast_az;
         }
         self.be.slot_writes.0 += batched_bufs;
         self.be.hot_counts.add_write_view(batched_bufs + batched_null_already);
@@ -543,6 +588,9 @@ impl Live {
         let ta = crate::tick::Tick::now();
         self.be.flush_aside_batch();
         aside_dur += ta.elapsed();
+        if !fast_dur.is_zero() {
+            self.be.pf_add("slots:  commit: fast_parallel", fast_dur);
+        }
         if !fb_dur.is_zero() {
             self.be.pf_add("slots:  commit: fallback (slot_read_one)", fb_dur);
         }
@@ -1119,6 +1167,13 @@ mod tests {
             has_strides: false,
             index_slots: false,
             min_lod_supported: false,
+            slot_cache_fast_len: 0,
+            view_addr_fast_len: 0,
+            bits_words_len: 0,
+            retry_bloom: None,
+            sample_nav: false,
+            sample_az: false,
+            stride_owed_none: true,
             watch_sh_tex_off: true,
         };
 
@@ -1219,6 +1274,13 @@ mod tests {
             has_strides: false,
             index_slots: true,
             min_lod_supported: false,
+            slot_cache_fast_len: 0,
+            view_addr_fast_len: 0,
+            bits_words_len: 0,
+            retry_bloom: None,
+            sample_nav: false,
+            sample_az: false,
+            stride_owed_none: true,
             watch_sh_tex_off: true,
         };
 
@@ -1290,6 +1352,13 @@ mod tests {
             has_strides: false,
             index_slots: true,
             min_lod_supported: false,
+            slot_cache_fast_len: 0,
+            view_addr_fast_len: 0,
+            bits_words_len: 0,
+            retry_bloom: None,
+            sample_nav: false,
+            sample_az: false,
+            stride_owed_none: true,
             watch_sh_tex_off: true,
         };
 
@@ -1418,6 +1487,13 @@ mod tests {
             has_strides: false,
             index_slots: true,
             min_lod_supported: false,
+            slot_cache_fast_len: 0,
+            view_addr_fast_len: 0,
+            bits_words_len: 0,
+            retry_bloom: None,
+            sample_nav: false,
+            sample_az: false,
+            stride_owed_none: true,
             watch_sh_tex_off: true,
         };
 
@@ -1510,6 +1586,13 @@ mod tests {
             has_strides: false,
             index_slots: true,
             min_lod_supported: false,
+            slot_cache_fast_len: 0,
+            view_addr_fast_len: 0,
+            bits_words_len: 0,
+            retry_bloom: None,
+            sample_nav: false,
+            sample_az: false,
+            stride_owed_none: true,
             watch_sh_tex_off: true,
         };
 
@@ -1601,6 +1684,13 @@ mod tests {
             has_strides: true,
             index_slots: true,
             min_lod_supported: false,
+            slot_cache_fast_len: 0,
+            view_addr_fast_len: 0,
+            bits_words_len: 0,
+            retry_bloom: None,
+            sample_nav: false,
+            sample_az: false,
+            stride_owed_none: true,
             watch_sh_tex_off: true,
         };
         let bad = [0x3f80_0000, 0, 0];
@@ -1681,6 +1771,13 @@ mod tests {
             has_strides: false,
             index_slots: true,
             min_lod_supported: false,
+            slot_cache_fast_len: 0,
+            view_addr_fast_len: 0,
+            bits_words_len: 0,
+            retry_bloom: None,
+            sample_nav: false,
+            sample_az: false,
+            stride_owed_none: true,
             watch_sh_tex_off: true,
         };
         let payload = (0x5000_0000u64 & ((1 << 47) - 1)) | (64u64 << 47);
@@ -1752,6 +1849,13 @@ mod tests {
             has_strides: false,
             index_slots: true,
             min_lod_supported: false,
+            slot_cache_fast_len: 0,
+            view_addr_fast_len: 0,
+            bits_words_len: 0,
+            retry_bloom: None,
+            sample_nav: false,
+            sample_az: false,
+            stride_owed_none: true,
             watch_sh_tex_off: true,
         };
         let w_srv = [VIEW_TAG, 0, 1];
@@ -1875,6 +1979,13 @@ mod tests {
             has_strides: false,
             index_slots: true,
             min_lod_supported: false,
+            slot_cache_fast_len: 0,
+            view_addr_fast_len: 0,
+            bits_words_len: 0,
+            retry_bloom: None,
+            sample_nav: false,
+            sample_az: false,
+            stride_owed_none: true,
             watch_sh_tex_off: true,
         };
         let w_zero = [VIEW_TAG, 0, 1];
@@ -1968,6 +2079,13 @@ mod tests {
             has_strides: false,
             index_slots: true,
             min_lod_supported: false,
+            slot_cache_fast_len: 0,
+            view_addr_fast_len: 0,
+            bits_words_len: 0,
+            retry_bloom: None,
+            sample_nav: false,
+            sample_az: false,
+            stride_owed_none: true,
             watch_sh_tex_off: true,
         };
         let mut reads1 = Vec::with_capacity(1024);
@@ -1992,5 +2110,160 @@ mod tests {
         let total_bufs: usize = chunks[..n2].iter().map(|c| c.buf_count).sum();
         assert_eq!(total_bufs, 600);
         assert!(chunks[0].items.iter().all(|it| matches!(it, ChunkItem::Buf { buf_addr: 0x3000_0000, .. })));
+    }
+
+    #[test]
+    fn parallel_sharded_fast_commit_matches_serial_state() {
+        let mut table = ViewTable::default();
+        let heap_slots = 65536u32;
+        let heap_start = 0x6000_0000u64;
+        let view_heaps = vec![(heap_start, heap_start + u64::from(heap_slots) * 32)];
+        let mut slot_cache_par = crate::slotcache::SlotCache::default();
+        let mut slot_cache_ser = crate::slotcache::SlotCache::default();
+        slot_cache_par.set_fast_ranges(&view_heaps);
+        slot_cache_ser.set_fast_ranges(&view_heaps);
+        let mut view_addr_par: crate::slotcache::Paged<u64> = crate::slotcache::Paged::default();
+        let mut view_addr_ser: crate::slotcache::Paged<u64> = crate::slotcache::Paged::default();
+        view_addr_par.set_fast_ranges(&view_heaps);
+        view_addr_ser.set_fast_ranges(&view_heaps);
+
+        let mut buf_desc = [0u32; 10];
+        buf_desc[0] = 39; // R32_TYPELESS raw SRV
+        buf_desc[1] = 1; // Buffer
+        buf_desc[3] = 256; // NumElements
+        table.entries.push((View::Constant { address: 0x2000_0000, size: 256 }, 1));
+        table.entries.push((View::Shader { resource: 1, desc: Some(buf_desc) }, 1));
+
+        let stale_words = HashMap::default();
+        let mut buffers = HashMap::default();
+        buffers.insert(1u64, (0x1000_0000u64, 4096u64));
+        let gone_ids = crate::fx::HashSet::default();
+        let placed_ids = HashMap::default();
+        let targets_at = std::collections::BTreeMap::new();
+        let held_from = HashMap::default();
+        let images = HashMap::default();
+        let views = HashMap::default();
+        let nulls = HashMap::default();
+        let partial_min_lod = std::collections::HashMap::new();
+        let read_hooks = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let image_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let mut non_null_par = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let mut buf_par = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let mut non_null_ser = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let mut buf_ser = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+
+        let mut reads = Vec::with_capacity(4096);
+        let mut expected_entries = Vec::with_capacity(4096);
+        for k in 0..4096u32 {
+            // Stride across all 8 summary shards (`(fidx >> 12) & 7`) and test CBV, SRV, NullPresharded, NullAlready.
+            let fidx = (k * 16).min(heap_slots - 1);
+            let addr = heap_start + u64::from(fidx) * 32;
+            match k % 4 {
+                0 => {
+                    // CBV
+                    buf_par.insert(fidx);
+                    buf_ser.insert(fidx);
+                    let w = [VIEW_TAG, 0, 1];
+                    reads.push(SlotRead { addr, words: w });
+                    expected_entries.push((addr, fidx, w, Some(0x2000_0000u64), false, true));
+                }
+                1 => {
+                    // SRV Buffer
+                    let w = [VIEW_TAG, 1, 1];
+                    reads.push(SlotRead { addr, words: w });
+                    expected_entries.push((addr, fidx, w, Some(0x1000_0000u64), true, true));
+                }
+                2 => {
+                    // NullPresharded (previously non-null & buffer)
+                    non_null_par.insert(fidx);
+                    non_null_ser.insert(fidx);
+                    buf_par.insert(fidx);
+                    buf_ser.insert(fidx);
+                    let w = [0x3f80_0000, k, 0];
+                    reads.push(SlotRead { addr, words: w });
+                    expected_entries.push((addr, fidx, NON_VIEW_WORDS, None, false, false));
+                }
+                _ => {
+                    // NullAlready (neither non-null nor buffer)
+                    let w = [0x3f80_0000, k, 0];
+                    reads.push(SlotRead { addr, words: w });
+                    expected_entries.push((addr, fidx, NON_VIEW_WORDS, None, false, false));
+                }
+            }
+        }
+
+        let snap = SlotPrepSnap {
+            slot_cache: slot_cache_par.snap(),
+            stale_words: &stale_words,
+            table: &table,
+            view_heaps: &view_heaps,
+            buffers: &buffers,
+            gone_ids: &gone_ids,
+            placed_ids: &placed_ids,
+            targets_at: &targets_at,
+            held_from: &held_from,
+            images: &images,
+            views: &views,
+            nulls: &nulls,
+            partial_min_lod: &partial_min_lod,
+            read_hooks: &read_hooks,
+            image_slots: &image_slots,
+            non_null_slots: &non_null_par,
+            buffer_slots: &buf_par,
+            instance: None,
+            phys: ash::vk::PhysicalDevice::null(),
+            heap_slots,
+            strides_cap: u64::from(heap_slots),
+            slot_cache_fast_len: slot_cache_par.fast_len(),
+            view_addr_fast_len: view_addr_par.fast_len(),
+            bits_words_len: buf_par.words_len().min(non_null_par.words_len()),
+            retry_bloom: None,
+            sample_nav: false,
+            sample_az: false,
+            stride_owed_none: true,
+            view_align: 4,
+            texel_align: 4,
+            fast_aside: true,
+            has_strides: false,
+            index_slots: true,
+            min_lod_supported: false,
+            watch_sh_tex_off: true,
+        };
+        let mut chunks = Vec::new();
+        let n_chunks = prepare_slots_parallel_into(&snap, &reads, 8, &mut chunks);
+        assert_eq!(chunks[..n_chunks].iter().map(|c| c.items.len()).sum::<usize>(), 0);
+        assert_eq!(chunks[..n_chunks].iter().map(|c| c.fast_buf_count + c.fast_null_count).sum::<usize>(), 4096);
+
+        let (slot_cache_ptr, slot_cache_len) = slot_cache_par.fast_mut_ptr();
+        let (view_addr_ptr, view_addr_len) = view_addr_par.fast_mut_ptr();
+        let (buf_words_ptr, buf_words_len, buf_summary_ptr) = buf_par.raw_mut_parts();
+        let (non_null_words_ptr, non_null_words_len, non_null_summary_ptr) = non_null_par.raw_mut_parts();
+        let ctx = FastCommitCtx {
+            slot_cache_ptr,
+            slot_cache_len,
+            view_addr_ptr,
+            view_addr_len,
+            buf_words_ptr,
+            buf_words_len,
+            buf_summary_ptr,
+            non_null_words_ptr,
+            non_null_words_len,
+            non_null_summary_ptr,
+        };
+        commit_fast_parallel(&ctx, &chunks[..n_chunks], 8);
+
+        for (addr, fidx, words, buf_addr, is_buf, is_nn) in expected_entries {
+            if let Some(ba) = buf_addr {
+                view_addr_ser.insert_at(addr, Some(fidx), ba);
+                assert_eq!(view_addr_par.get_shared(addr), ba);
+            }
+            slot_cache_ser.insert_at(addr, Some(fidx), words);
+            if is_buf { buf_ser.insert(fidx); } else { buf_ser.remove(fidx); }
+            if is_nn { non_null_ser.insert(fidx); } else { non_null_ser.remove(fidx); }
+
+            assert_eq!(slot_cache_par.get_shared(addr), slot_cache_ser.get_shared(addr));
+            assert_eq!(buf_par.contains(fidx), buf_ser.contains(fidx));
+            assert_eq!(non_null_par.contains(fidx), non_null_ser.contains(fidx));
+        }
     }
 }

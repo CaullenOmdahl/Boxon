@@ -40,15 +40,32 @@ pub(super) enum ChunkItem {
     Fallback { slot_idx: u32, hits_before: u64 },
 }
 
+pub(super) const COMMIT_SHARDS: usize = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FastCommit {
+    pub(super) fidx: u32,
+    /// 0 = CBV Buf, 1 = SRV/UAV Buf, 2 = NullPresharded, 3 = NullAlready
+    pub(super) op: u8,
+    pub(super) words: [u32; 3],
+    pub(super) buf_addr: u64,
+}
+
 #[derive(Default)]
 pub(super) struct ChunkOut {
     pub(super) items: Vec<ChunkItem>,
     pub(super) sharded: [Vec<crate::descjob::Job>; crate::descjob::DESC_SHARDS],
+    pub(super) fast_commits: [Vec<FastCommit>; COMMIT_SHARDS],
+    pub(super) base_idx: usize,
     pub(super) hits: u64,
     pub(super) buf_count: usize,
+    pub(super) fast_buf_count: usize,
     pub(super) tex_count: usize,
     pub(super) null_count: usize,
+    pub(super) fast_null_count: usize,
     pub(super) null_already_count: usize,
+    pub(super) fast_nav_count: u64,
+    pub(super) fast_az_count: u64,
     pub(super) fallback_count: usize,
     pub(super) fb_uav_depth: usize,
     pub(super) fb_uav_target: usize,
@@ -74,11 +91,19 @@ impl ChunkOut {
         for s in &mut self.sharded {
             s.clear();
         }
+        for s in &mut self.fast_commits {
+            s.clear();
+        }
+        self.base_idx = 0;
         self.hits = 0;
         self.buf_count = 0;
+        self.fast_buf_count = 0;
         self.tex_count = 0;
         self.null_count = 0;
+        self.fast_null_count = 0;
         self.null_already_count = 0;
+        self.fast_nav_count = 0;
+        self.fast_az_count = 0;
         self.fallback_count = 0;
         self.fb_uav_depth = 0;
         self.fb_uav_target = 0;
@@ -121,6 +146,13 @@ pub(super) struct SlotPrepSnap<'a> {
     pub(super) phys: ash::vk::PhysicalDevice,
     pub(super) heap_slots: u32,
     pub(super) strides_cap: u64,
+    pub(super) slot_cache_fast_len: usize,
+    pub(super) view_addr_fast_len: usize,
+    pub(super) bits_words_len: usize,
+    pub(super) retry_bloom: Option<[u64; 16]>,
+    pub(super) sample_nav: bool,
+    pub(super) sample_az: bool,
+    pub(super) stride_owed_none: bool,
     pub(super) view_align: u64,
     pub(super) texel_align: u64,
     pub(super) fast_aside: bool,
@@ -242,12 +274,29 @@ fn record_uav_fb(
 }
 
 #[inline(always)]
+fn can_fast_commit(snap: &SlotPrepSnap<'_>, addr: u64, idx: u32, cache_fast: bool, is_buf: bool) -> bool {
+    cache_fast
+        && (idx as usize) < snap.slot_cache_fast_len
+        && (!is_buf || (idx as usize) < snap.view_addr_fast_len)
+        && ((idx >> 6) as usize) < snap.bits_words_len
+        && !snap
+            .retry_bloom
+            .is_some_and(|b| crate::backoff::Backoff::bloom_may_contain(&b, addr))
+}
+
+#[inline(always)]
+fn fast_commit_shard(idx: u32) -> usize {
+    ((idx >> 12) as usize) & (COMMIT_SHARDS - 1)
+}
+
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn try_push_null(
     snap: &SlotPrepSnap<'_>,
     last_heap: &mut (u64, u64),
     sharded: &mut [Vec<crate::descjob::Job>; crate::descjob::DESC_SHARDS],
     items: &mut Vec<ChunkItem>,
+    out: &mut ChunkOut,
     null_count: &mut usize,
     null_already_count: &mut usize,
     fidx: Option<u32>,
@@ -266,6 +315,26 @@ fn try_push_null(
         return false;
     }
     if !snap.non_null_slots.contains(idx) && !snap.buffer_slots.contains(idx) {
+        if snap.stride_owed_none && can_fast_commit(snap, addr, idx, cache_fast, false) {
+            let (sample_ok, cw, add_nav, add_az) = match kind {
+                NullKind::NotAView => (!snap.sample_nav, NON_VIEW_WORDS, 1, 0),
+                NullKind::AddrZero(_) => (!snap.sample_az, words, 0, 1),
+                NullKind::GoneBuf => (true, cache_words_for(words), 0, 0),
+            };
+            if sample_ok {
+                out.fast_commits[fast_commit_shard(idx)].push(FastCommit {
+                    fidx: idx,
+                    op: 3,
+                    words: cw,
+                    buf_addr: 0,
+                });
+                out.fast_null_count += 1;
+                out.fast_nav_count += add_nav;
+                out.fast_az_count += add_az;
+                *null_already_count += 1;
+                return true;
+            }
+        }
         *null_already_count += 1;
         items.push(ChunkItem::NullAlready { addr, fidx: idx, cache_fast, words, kind });
         true
@@ -273,6 +342,26 @@ fn try_push_null(
         let zero_stride = snap.buffer_slots.contains(idx) && snap.has_strides;
         sharded[(idx as usize) & (crate::descjob::DESC_SHARDS - 1)]
             .push(crate::descjob::Job::Null { index: idx, zero_stride });
+        if can_fast_commit(snap, addr, idx, cache_fast, false) {
+            let (sample_ok, cw, add_nav, add_az) = match kind {
+                NullKind::NotAView => (!snap.sample_nav, NON_VIEW_WORDS, 1, 0),
+                NullKind::AddrZero(_) => (!snap.sample_az, words, 0, 1),
+                NullKind::GoneBuf => (true, cache_words_for(words), 0, 0),
+            };
+            if sample_ok {
+                out.fast_commits[fast_commit_shard(idx)].push(FastCommit {
+                    fidx: idx,
+                    op: 2,
+                    words: cw,
+                    buf_addr: 0,
+                });
+                out.fast_null_count += 1;
+                out.fast_nav_count += add_nav;
+                out.fast_az_count += add_az;
+                *null_count += 1;
+                return true;
+            }
+        }
         *null_count += 1;
         items.push(ChunkItem::NullPresharded { addr, fidx: idx, cache_fast, words, kind });
         true
@@ -287,6 +376,7 @@ fn push_buf_job(
     snap: &SlotPrepSnap<'_>,
     sharded: &mut [Vec<crate::descjob::Job>; crate::descjob::DESC_SHARDS],
     items: &mut Vec<ChunkItem>,
+    out: &mut ChunkOut,
     buf_count: &mut usize,
     idx: u32,
     cache_fast: bool,
@@ -319,7 +409,17 @@ fn push_buf_job(
         },
     ));
     *buf_count += 1;
-    items.push(ChunkItem::Buf { addr, fidx: idx, cache_fast, words, buf_addr, cbv, clear_img });
+    if !clear_img && can_fast_commit(snap, addr, idx, cache_fast, true) {
+        out.fast_commits[fast_commit_shard(idx)].push(FastCommit {
+            fidx: idx,
+            op: if cbv { 0 } else { 1 },
+            words,
+            buf_addr,
+        });
+        out.fast_buf_count += 1;
+    } else {
+        items.push(ChunkItem::Buf { addr, fidx: idx, cache_fast, words, buf_addr, cbv, clear_img });
+    }
 }
 
 #[cfg(test)]
@@ -331,6 +431,7 @@ pub(super) fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], b
 
 pub(super) fn prepare_slots_chunk_into(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: usize, out: &mut ChunkOut) {
     out.clear_for_reuse();
+    out.base_idx = base_idx;
     let mut last_heap = (0u64, 0u64);
     let mut hits = 0u64;
     let mut buf_count = 0usize;
@@ -363,6 +464,12 @@ pub(super) fn prepare_slots_chunk_into(snap: &SlotPrepSnap<'_>, slots: &[SlotRea
         for s in &mut out.sharded {
             if s.capacity() < cap {
                 s.reserve(cap - s.capacity());
+            }
+        }
+        let fcap = (n / (COMMIT_SHARDS * 2)).clamp(8, 2048);
+        for s in &mut out.fast_commits {
+            if s.capacity() < fcap {
+                s.reserve(fcap - s.capacity());
             }
         }
     }
@@ -423,6 +530,7 @@ pub(super) fn prepare_slots_chunk_into(snap: &SlotPrepSnap<'_>, slots: &[SlotRea
                 &mut last_heap,
                 &mut sharded,
                 &mut items,
+                out,
                 &mut null_count,
                 &mut null_already_count,
                 fidx,
@@ -443,6 +551,7 @@ pub(super) fn prepare_slots_chunk_into(snap: &SlotPrepSnap<'_>, slots: &[SlotRea
                     &mut last_heap,
                     &mut sharded,
                     &mut items,
+                    out,
                     &mut null_count,
                     &mut null_already_count,
                     fidx,
@@ -456,7 +565,7 @@ pub(super) fn prepare_slots_chunk_into(snap: &SlotPrepSnap<'_>, slots: &[SlotRea
             }
             if snap.fast_aside && address % snap.view_align == 0 {
                 if let Some((idx, cache_fast, clear_img)) = pure_fast_idx(snap, &mut last_heap, fidx, r.addr) {
-                    push_buf_job(snap, &mut sharded, &mut items, &mut buf_count, idx, cache_fast, 0, true, false, clear_img, address, u64::from(size), 0, None, r.addr, r.words);
+                    push_buf_job(snap, &mut sharded, &mut items, out, &mut buf_count, idx, cache_fast, 0, true, false, clear_img, address, u64::from(size), 0, None, r.addr, r.words);
                     continue;
                 }
             }
@@ -476,6 +585,7 @@ pub(super) fn prepare_slots_chunk_into(snap: &SlotPrepSnap<'_>, slots: &[SlotRea
                         &mut last_heap,
                         &mut sharded,
                         &mut items,
+                        out,
                         &mut null_count,
                         &mut null_already_count,
                         fidx,
@@ -500,7 +610,7 @@ pub(super) fn prepare_slots_chunk_into(snap: &SlotPrepSnap<'_>, slots: &[SlotRea
                             snap.texel_align,
                         ) {
                             let kind = if unordered { 1 } else { 0 };
-                            push_buf_job(snap, &mut sharded, &mut items, &mut buf_count, idx, cache_fast, kind, false, true, clear_img, at, len, entry, texel, r.addr, r.words);
+                            push_buf_job(snap, &mut sharded, &mut items, out, &mut buf_count, idx, cache_fast, kind, false, true, clear_img, at, len, entry, texel, r.addr, r.words);
                             continue;
                         }
                     }
@@ -561,6 +671,7 @@ pub(super) fn prepare_slots_chunk_into(snap: &SlotPrepSnap<'_>, slots: &[SlotRea
                         &mut last_heap,
                         &mut sharded,
                         &mut items,
+                        out,
                         &mut null_count,
                         &mut null_already_count,
                         fidx,
@@ -574,7 +685,7 @@ pub(super) fn prepare_slots_chunk_into(snap: &SlotPrepSnap<'_>, slots: &[SlotRea
                 }
                 if snap.fast_aside && address % snap.view_align == 0 {
                     if let Some((idx, cache_fast, clear_img)) = pure_fast_idx(snap, &mut last_heap, fidx, r.addr) {
-                        push_buf_job(snap, &mut sharded, &mut items, &mut buf_count, idx, cache_fast, 0, true, false, clear_img, address, u64::from(size), 0, None, r.addr, r.words);
+                        push_buf_job(snap, &mut sharded, &mut items, out, &mut buf_count, idx, cache_fast, 0, true, false, clear_img, address, u64::from(size), 0, None, r.addr, r.words);
                         continue;
                     }
                 }
@@ -593,6 +704,7 @@ pub(super) fn prepare_slots_chunk_into(snap: &SlotPrepSnap<'_>, slots: &[SlotRea
                         &mut last_heap,
                         &mut sharded,
                         &mut items,
+                        out,
                         &mut null_count,
                         &mut null_already_count,
                         fidx,
@@ -609,7 +721,7 @@ pub(super) fn prepare_slots_chunk_into(snap: &SlotPrepSnap<'_>, slots: &[SlotRea
                             match decode_buf_view(true, d, base, rsize, snap.view_align, snap.texel_align) {
                                 Some((_, _, _, _, true)) => zero_addr = true,
                                 Some((at, len, entry, texel, false)) => {
-                                    push_buf_job(snap, &mut sharded, &mut items, &mut buf_count, idx, cache_fast, 0, false, true, clear_img, at, len, entry, texel, r.addr, r.words);
+                                    push_buf_job(snap, &mut sharded, &mut items, out, &mut buf_count, idx, cache_fast, 0, false, true, clear_img, at, len, entry, texel, r.addr, r.words);
                                     continue;
                                 }
                                 None => {}
@@ -625,6 +737,7 @@ pub(super) fn prepare_slots_chunk_into(snap: &SlotPrepSnap<'_>, slots: &[SlotRea
                         &mut last_heap,
                         &mut sharded,
                         &mut items,
+                        out,
                         &mut null_count,
                         &mut null_already_count,
                         fidx,
@@ -669,6 +782,7 @@ pub(super) fn prepare_slots_chunk_into(snap: &SlotPrepSnap<'_>, slots: &[SlotRea
                         &mut last_heap,
                         &mut sharded,
                         &mut items,
+                        out,
                         &mut null_count,
                         &mut null_already_count,
                         fidx,
@@ -719,6 +833,7 @@ pub(super) fn prepare_slots_chunk_into(snap: &SlotPrepSnap<'_>, slots: &[SlotRea
                         &mut last_heap,
                         &mut sharded,
                         &mut items,
+                        out,
                         &mut null_count,
                         &mut null_already_count,
                         fidx,
@@ -735,7 +850,7 @@ pub(super) fn prepare_slots_chunk_into(snap: &SlotPrepSnap<'_>, slots: &[SlotRea
                             match decode_buf_view(false, d, base, rsize, snap.view_align, snap.texel_align) {
                                 Some((_, _, _, _, true)) => zero_addr = true,
                                 Some((at, len, entry, texel, false)) => {
-                                    push_buf_job(snap, &mut sharded, &mut items, &mut buf_count, idx, cache_fast, 1, false, true, clear_img, at, len, entry, texel, r.addr, r.words);
+                                    push_buf_job(snap, &mut sharded, &mut items, out, &mut buf_count, idx, cache_fast, 1, false, true, clear_img, at, len, entry, texel, r.addr, r.words);
                                     continue;
                                 }
                                 None => {}
@@ -751,6 +866,7 @@ pub(super) fn prepare_slots_chunk_into(snap: &SlotPrepSnap<'_>, slots: &[SlotRea
                         &mut last_heap,
                         &mut sharded,
                         &mut items,
+                        out,
                         &mut null_count,
                         &mut null_already_count,
                         fidx,
@@ -846,6 +962,7 @@ pub(super) fn prepare_slots_chunk_into(snap: &SlotPrepSnap<'_>, slots: &[SlotRea
                         &mut last_heap,
                         &mut sharded,
                         &mut items,
+                        out,
                         &mut null_count,
                         &mut null_already_count,
                         fidx,
@@ -945,12 +1062,17 @@ pub(super) fn prepare_slots_chunk_into(snap: &SlotPrepSnap<'_>, slots: &[SlotRea
 
 struct SlotPrepJob {
     epoch: u64,
+    is_commit: bool,
     snap_ptr: usize,
     slots_ptr: usize,
     slots_len: usize,
     n_workers: usize,
     ranges: [(usize, usize); MAX_PREP_WORKERS],
     out_ptr: usize,
+    commit_ctx_ptr: usize,
+    commit_chunks_ptr: usize,
+    commit_chunks_len: usize,
+    commit_threads: usize,
 }
 
 struct SlotPrepPool {
@@ -961,30 +1083,37 @@ struct SlotPrepPool {
     done_count: std::sync::atomic::AtomicUsize,
     done_lock: std::sync::Mutex<()>,
     done_cv: std::sync::Condvar,
+    spawn_workers: usize,
 }
 
 impl SlotPrepPool {
     fn new() -> Arc<Self> {
+        let spawn_workers = std::thread::available_parallelism()
+            .map_or(MAX_PREP_WORKERS, |n| n.get().saturating_sub(1))
+            .clamp(1, MAX_PREP_WORKERS);
         let pool = Arc::new(Self {
             dispatch_lock: std::sync::Mutex::new(()),
             state: std::sync::Mutex::new(SlotPrepJob {
                 epoch: 0,
+                is_commit: false,
                 snap_ptr: 0,
                 slots_ptr: 0,
                 slots_len: 0,
                 n_workers: 0,
                 ranges: [(0, 0); MAX_PREP_WORKERS],
                 out_ptr: 0,
+                commit_ctx_ptr: 0,
+                commit_chunks_ptr: 0,
+                commit_chunks_len: 0,
+                commit_threads: 1,
             }),
             wake: std::sync::Condvar::new(),
             panicked: std::sync::atomic::AtomicBool::new(false),
             done_count: std::sync::atomic::AtomicUsize::new(0),
             done_lock: std::sync::Mutex::new(()),
             done_cv: std::sync::Condvar::new(),
+            spawn_workers,
         });
-        let spawn_workers = std::thread::available_parallelism()
-            .map_or(MAX_PREP_WORKERS, |n| n.get().saturating_sub(1))
-            .clamp(1, MAX_PREP_WORKERS);
         for worker_idx in 0..spawn_workers {
             let p = Arc::clone(&pool);
             let _ = std::thread::Builder::new()
@@ -1001,17 +1130,50 @@ impl SlotPrepPool {
                             if worker_idx >= st.n_workers {
                                 None
                             } else {
-                                Some((st.snap_ptr, st.slots_ptr, st.slots_len, st.ranges[worker_idx], st.out_ptr, st.n_workers))
+                                Some((
+                                    st.is_commit,
+                                    st.snap_ptr,
+                                    st.slots_ptr,
+                                    st.slots_len,
+                                    st.ranges[worker_idx],
+                                    st.out_ptr,
+                                    st.n_workers,
+                                    st.commit_ctx_ptr,
+                                    st.commit_chunks_ptr,
+                                    st.commit_chunks_len,
+                                    st.commit_threads,
+                                ))
                             }
                         };
-                        let Some((snap_ptr, slots_ptr, slots_len, (a, b), out_ptr, n_workers)) = job else {
+                        let Some((
+                            is_commit,
+                            snap_ptr,
+                            slots_ptr,
+                            slots_len,
+                            (a, b),
+                            out_ptr,
+                            n_workers,
+                            commit_ctx_ptr,
+                            commit_chunks_ptr,
+                            commit_chunks_len,
+                            commit_threads,
+                        )) = job
+                        else {
                             continue;
                         };
                         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-                            let snap = &*(snap_ptr as *const SlotPrepSnap<'_>);
-                            let slots = std::slice::from_raw_parts(slots_ptr as *const SlotRead, slots_len);
-                            let out = &mut *(out_ptr as *mut ChunkOut).add(worker_idx + 1);
-                            prepare_slots_chunk_into(snap, &slots[a..b], a, out);
+                            if is_commit {
+                                let ctx = &*(commit_ctx_ptr as *const FastCommitCtx);
+                                let chunks = std::slice::from_raw_parts(commit_chunks_ptr as *const ChunkOut, commit_chunks_len);
+                                for s in ((worker_idx + 1)..COMMIT_SHARDS).step_by(commit_threads) {
+                                    apply_fast_commit_shard(ctx, chunks, s);
+                                }
+                            } else {
+                                let snap = &*(snap_ptr as *const SlotPrepSnap<'_>);
+                                let slots = std::slice::from_raw_parts(slots_ptr as *const SlotRead, slots_len);
+                                let out = &mut *(out_ptr as *mut ChunkOut).add(worker_idx + 1);
+                                prepare_slots_chunk_into(snap, &slots[a..b], a, out);
+                            }
                         }));
                         if res.is_err() {
                             p.panicked.store(true, std::sync::atomic::Ordering::Release);
@@ -1025,6 +1187,11 @@ impl SlotPrepPool {
         }
         pool
     }
+}
+
+fn shared_pool() -> &'static Arc<SlotPrepPool> {
+    static POOL: std::sync::OnceLock<Arc<SlotPrepPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(SlotPrepPool::new)
 }
 
 #[cfg(test)]
@@ -1041,10 +1208,8 @@ pub(super) fn prepare_slots_parallel_into(
     threads: usize,
     chunks: &mut Vec<ChunkOut>,
 ) -> usize {
-    static POOL: std::sync::OnceLock<Arc<SlotPrepPool>> = std::sync::OnceLock::new();
-    let max_threads = std::thread::available_parallelism()
-        .map_or(MAX_PREP_THREADS, |n| n.get())
-        .clamp(2, MAX_PREP_THREADS);
+    let pool = shared_pool();
+    let max_threads = (pool.spawn_workers + 1).clamp(2, MAX_PREP_THREADS);
     let n_chunks = threads.clamp(1, max_threads).min(slots.len().div_ceil(256).max(1));
     if chunks.is_empty() {
         chunks.push(ChunkOut::default());
@@ -1057,7 +1222,7 @@ pub(super) fn prepare_slots_parallel_into(
     let mut ranges = [(0usize, 0usize); MAX_PREP_THREADS];
     let mut actual_chunks = 0usize;
     let mut start = 0usize;
-    while start < slots.len() && actual_chunks < MAX_PREP_THREADS {
+    while start < slots.len() && actual_chunks < max_threads {
         let end = (start + chunk_len).min(slots.len());
         ranges[actual_chunks] = (start, end);
         actual_chunks += 1;
@@ -1071,13 +1236,13 @@ pub(super) fn prepare_slots_parallel_into(
         chunks.push(ChunkOut::default());
     }
     let n_workers = actual_chunks - 1;
-    let pool = POOL.get_or_init(SlotPrepPool::new);
     let _dispatch = pool.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
     let out_ptr = chunks.as_mut_ptr() as usize;
     pool.panicked.store(false, std::sync::atomic::Ordering::Release);
     pool.done_count.store(0, std::sync::atomic::Ordering::Release);
     {
         let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.is_commit = false;
         st.snap_ptr = (snap as *const SlotPrepSnap<'_>) as usize;
         st.slots_ptr = slots.as_ptr() as usize;
         st.slots_len = slots.len();
@@ -1100,4 +1265,106 @@ pub(super) fn prepare_slots_parallel_into(
     }
     assert!(!pool.panicked.load(std::sync::atomic::Ordering::Acquire), "slot prep worker panicked");
     actual_chunks
+}
+
+pub(super) struct FastCommitCtx {
+    pub(super) slot_cache_ptr: *mut crate::slotcache::FastSlot<[u32; 3]>,
+    pub(super) slot_cache_len: usize,
+    pub(super) view_addr_ptr: *mut crate::slotcache::FastSlot<u64>,
+    pub(super) view_addr_len: usize,
+    pub(super) buf_words_ptr: *mut u64,
+    pub(super) buf_words_len: usize,
+    pub(super) buf_summary_ptr: *mut u64,
+    pub(super) non_null_words_ptr: *mut u64,
+    pub(super) non_null_words_len: usize,
+    pub(super) non_null_summary_ptr: *mut u64,
+}
+
+unsafe impl Sync for FastCommitCtx {}
+
+#[inline]
+fn apply_fast_commit_shard(ctx: &FastCommitCtx, chunks: &[ChunkOut], shard: usize) {
+    for chunk in chunks {
+        let fcs = &chunk.fast_commits[shard];
+        let m = fcs.len();
+        for (ii, fc) in fcs.iter().enumerate() {
+            if ii + 24 < m {
+                let ni = fcs[ii + 24].fidx as usize;
+                debug_assert!(ni < ctx.slot_cache_len);
+                unsafe { crate::slotcache::Paged::prefetch_fast_raw(ctx.slot_cache_ptr, ni) };
+                if fcs[ii + 24].op <= 1 {
+                    debug_assert!(ni < ctx.view_addr_len);
+                    unsafe { crate::slotcache::Paged::prefetch_fast_raw(ctx.view_addr_ptr, ni) };
+                }
+            }
+            let i = fc.fidx as usize;
+            debug_assert!(i < ctx.slot_cache_len);
+            debug_assert!(((fc.fidx >> 6) as usize) < ctx.buf_words_len.min(ctx.non_null_words_len));
+            unsafe {
+                match fc.op {
+                    0 => {
+                        debug_assert!(i < ctx.view_addr_len);
+                        crate::slotcache::Paged::write_fast_raw(ctx.view_addr_ptr, i, fc.buf_addr);
+                        crate::slotcache::SlotBits::remove_raw_disjoint(ctx.buf_words_ptr, ctx.buf_summary_ptr, fc.fidx);
+                        crate::slotcache::SlotBits::insert_raw_disjoint(ctx.non_null_words_ptr, ctx.non_null_summary_ptr, fc.fidx);
+                    }
+                    1 => {
+                        debug_assert!(i < ctx.view_addr_len);
+                        crate::slotcache::Paged::write_fast_raw(ctx.view_addr_ptr, i, fc.buf_addr);
+                        crate::slotcache::SlotBits::insert_raw_disjoint(ctx.buf_words_ptr, ctx.buf_summary_ptr, fc.fidx);
+                        crate::slotcache::SlotBits::insert_raw_disjoint(ctx.non_null_words_ptr, ctx.non_null_summary_ptr, fc.fidx);
+                    }
+                    2 => {
+                        crate::slotcache::SlotBits::remove_raw_disjoint(ctx.buf_words_ptr, ctx.buf_summary_ptr, fc.fidx);
+                        crate::slotcache::SlotBits::remove_raw_disjoint(ctx.non_null_words_ptr, ctx.non_null_summary_ptr, fc.fidx);
+                    }
+                    _ => {}
+                }
+                crate::slotcache::Paged::write_fast_raw(ctx.slot_cache_ptr, i, fc.words);
+            }
+        }
+    }
+}
+
+pub(super) fn commit_fast_parallel(ctx: &FastCommitCtx, chunks: &[ChunkOut], threads: usize) {
+    let total: usize = chunks.iter().map(|c| c.fast_buf_count + c.fast_null_count).sum();
+    if total == 0 {
+        return;
+    }
+    let pool = shared_pool();
+    let max_threads = (pool.spawn_workers + 1).min(COMMIT_SHARDS);
+    let n_threads = threads.clamp(1, max_threads);
+    if total < 256 || n_threads <= 1 {
+        for s in 0..COMMIT_SHARDS {
+            apply_fast_commit_shard(ctx, chunks, s);
+        }
+        return;
+    }
+    let n_workers = n_threads - 1;
+    let _dispatch = pool.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
+    pool.panicked.store(false, std::sync::atomic::Ordering::Release);
+    pool.done_count.store(0, std::sync::atomic::Ordering::Release);
+    {
+        let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.is_commit = true;
+        st.n_workers = n_workers;
+        st.commit_ctx_ptr = (ctx as *const FastCommitCtx) as usize;
+        st.commit_chunks_ptr = chunks.as_ptr() as usize;
+        st.commit_chunks_len = chunks.len();
+        st.commit_threads = n_threads;
+        st.epoch += 1;
+    }
+    pool.wake.notify_all();
+
+    for s in (0..COMMIT_SHARDS).step_by(n_threads) {
+        apply_fast_commit_shard(ctx, chunks, s);
+    }
+
+    {
+        let mut dg = pool.done_lock.lock().unwrap_or_else(|e| e.into_inner());
+        while pool.done_count.load(std::sync::atomic::Ordering::Acquire) < n_workers {
+            dg = pool.done_cv.wait(dg).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+    assert!(!pool.panicked.load(std::sync::atomic::Ordering::Acquire), "slot commit worker panicked");
 }

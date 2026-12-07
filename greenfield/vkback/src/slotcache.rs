@@ -424,6 +424,37 @@ impl<T: Copy + Default + PartialEq> Paged<T> {
         self.insert_slow(addr, words);
     }
 
+    #[inline(always)]
+    pub(crate) fn fast_len(&self) -> usize {
+        self.fast.len()
+    }
+
+    #[inline(always)]
+    pub(crate) fn fast_mut_ptr(&mut self) -> (*mut FastSlot<T>, usize) {
+        (self.fast.as_mut_ptr(), self.fast.len())
+    }
+
+    #[inline(always)]
+    pub(crate) unsafe fn write_fast_raw(ptr: *mut FastSlot<T>, idx: usize, val: T) {
+        unsafe {
+            let slot = &mut *ptr.add(idx);
+            if !slot.set || slot.val != val {
+                *slot = FastSlot { set: true, val };
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) unsafe fn prefetch_fast_raw(ptr: *const FastSlot<T>, idx: usize) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            let p = ptr.add(idx).cast::<i8>();
+            core::arch::x86_64::_mm_prefetch(p, core::arch::x86_64::_MM_HINT_T0);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = (ptr, idx);
+    }
+
     /// Shared read-only lookup (`&self`, safe across worker threads) without mutating `last`.
     #[inline]
     pub fn get_shared(&self, addr: u64) -> T {
@@ -516,6 +547,53 @@ impl SlotBits {
     #[inline(always)]
     pub(crate) fn bit_cap(&self) -> u64 {
         (self.words.len() as u64) * 64
+    }
+
+    #[inline(always)]
+    pub(crate) fn words_len(&self) -> usize {
+        self.words.len()
+    }
+
+    #[inline(always)]
+    pub(crate) fn raw_mut_parts(&mut self) -> (*mut u64, usize, *mut u64) {
+        (self.words.as_mut_ptr(), self.words.len(), self.summary.as_mut_ptr())
+    }
+
+    /// Sets bit `index` in a caller-exclusive `(index >> 12)` summary/word shard.
+    #[inline(always)]
+    pub(crate) unsafe fn insert_raw_disjoint(words: *mut u64, summary: *mut u64, index: u32) {
+        let w_idx = (index >> 6) as usize;
+        unsafe {
+            let w = &mut *words.add(w_idx);
+            let m = 1u64 << (index & 63);
+            if *w & m == 0 {
+                *w |= m;
+                *summary.add(w_idx >> 6) |= 1u64 << (w_idx & 63);
+            }
+        }
+    }
+
+    /// Clears bit `index` in a caller-exclusive `(index >> 12)` summary/word shard.
+    #[inline(always)]
+    pub(crate) unsafe fn remove_raw_disjoint(words: *mut u64, summary: *mut u64, index: u32) {
+        let w_idx = (index >> 6) as usize;
+        let s_idx = w_idx >> 6;
+        let s_bit = 1u64 << (w_idx & 63);
+        unsafe {
+            let s = &mut *summary.add(s_idx);
+            if *s & s_bit == 0 {
+                return;
+            }
+            let w = &mut *words.add(w_idx);
+            let m = 1u64 << (index & 63);
+            if *w & m == 0 {
+                return;
+            }
+            *w &= !m;
+            if *w == 0 {
+                *s &= !s_bit;
+            }
+        }
     }
 
     /// Sets bit `index`; indices past the count are ignored (callers check against it first).

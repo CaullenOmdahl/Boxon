@@ -49,9 +49,19 @@ impl Backoff {
     }
 
     #[inline(always)]
-    fn may_contain(&self, key: u64) -> bool {
+    pub(crate) fn bloom_may_contain(bloom: &[u64; 16], key: u64) -> bool {
         let (w1, m1, w2, m2) = Self::bits(key);
-        (self.bloom[w1] & m1) != 0 && (self.bloom[w2] & m2) != 0
+        (bloom[w1] & m1) != 0 && (bloom[w2] & m2) != 0
+    }
+
+    #[inline]
+    pub(crate) fn bloom_snapshot(&self) -> Option<[u64; 16]> {
+        (!self.of.is_empty()).then_some(self.bloom)
+    }
+
+    #[inline(always)]
+    fn may_contain(&self, key: u64) -> bool {
+        Self::bloom_may_contain(&self.bloom, key)
     }
 
     fn rebuild_bloom(&mut self) {
