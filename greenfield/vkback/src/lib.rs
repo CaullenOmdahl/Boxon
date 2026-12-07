@@ -342,7 +342,7 @@ pub struct VulkanBackend {
     /// (the scan per destroyed or let-go image was 2.5 % of the renderer in the world, p28).
     views_of: HashMap<vk::Image, Vec<ViewKey>>,
     /// `over_line`'s sum of target bytes and when it was taken.
-    target_bytes: std::cell::Cell<(Option<std::time::Instant>, u64)>,
+    target_bytes: std::cell::Cell<(Option<std::time::Instant>, u64, u64)>,
     pub(crate) nulls: HashMap<(u32, bool), (Img, vk::ImageView)>,
     pub(crate) pipelines: HashMap<u64, PipelineInfo>,
     pub(crate) built: HashMap<u64, Pipe>,

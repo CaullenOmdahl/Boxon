@@ -29,9 +29,10 @@ const ROOM_HYSTERESIS: i64 = 384 << 20;
 
 /// Computes `(over_vram, over_gtt)` in bytes (negative means under the line / headroom remains).
 ///
-/// Uses a single budget-relative VRAM headroom (`max(budget / 8, 1.5 GiB)`) and a scaled
-/// render-target reserve (`min(budget / 10, 1.5 GiB)` minus existing render-target bytes), crediting
-/// all usable free device-local arena bytes across allocated blocks.
+/// Uses a single budget-relative VRAM headroom (`max(budget / 8, 1.5 GiB)`, capped at `budget / 4`
+/// so low-VRAM GPUs never saturate `vram_line` to zero) and a scaled render-target reserve
+/// (`min(budget / 10, 1.5 GiB)` minus existing render-target bytes), crediting all usable free
+/// device-local arena bytes across allocated blocks.
 pub(crate) fn compute_over_line(
     vram_usage: u64,
     vram_budget: u64,
@@ -40,7 +41,7 @@ pub(crate) fn compute_over_line(
     targets: u64,
     arena_free: u64,
 ) -> (i64, i64) {
-    let vram_headroom = (vram_budget / 8).max(1536 << 20);
+    let vram_headroom = (vram_budget / 8).max(1536 << 20).min(vram_budget / 4);
     let vram_line = vram_budget.saturating_sub(vram_headroom);
     let rt_reserve = (vram_budget / 10).min(1536 << 20);
     let kept = rt_reserve.saturating_sub(targets);
@@ -53,6 +54,27 @@ pub(crate) fn compute_over_line(
         gtt_usage as i64 - gtt_line as i64
     };
     (ov, og)
+}
+
+/// Applies the user's `streaming_budget_mb` cap against streamed (non-target) texture bytes rather
+/// than total device-local VRAM, returning `(effective_over_vram, effective_budget)`.
+#[inline]
+pub(crate) fn apply_streaming_budget(
+    phys_ov: i64,
+    phys_budget: u64,
+    streamed_bytes: u64,
+    streaming_cap_bytes: u64,
+) -> (i64, u64) {
+    if streaming_cap_bytes == 0 {
+        return (phys_ov, phys_budget);
+    }
+    let cap = phys_budget.min(streaming_cap_bytes);
+    let streamed_ov = streamed_bytes as i64 - cap as i64;
+    if streamed_ov > phys_ov {
+        (streamed_ov, cap)
+    } else {
+        (phys_ov, phys_budget)
+    }
 }
 
 /// Evaluates whether there is room for new VRAM textures, requiring `hysteresis` extra headroom to
@@ -105,24 +127,29 @@ impl VulkanBackend {
         if v.heap_budget == 0 {
             return None;
         }
-        // The bytes of render targets, depth and UAV textures, summed over every image at most once
-        // a second (the sum per call was 1.4 % of the renderer in the world, p28).
-        let targets = match self.target_bytes.get() {
-            (Some(at), b) if at.elapsed() < std::time::Duration::from_secs(1) => b,
+        // The bytes of render targets/depth/UAVs (`flags & 7 != 0`) and streamed textures (`flags & 7 == 0`),
+        // summed over every image at most once a second (the sum per call was 1.4 % of the renderer, p28).
+        let (targets, streamed) = match self.target_bytes.get() {
+            (Some(at), t, s) if at.elapsed() < std::time::Duration::from_secs(1) => (t, s),
             _ => {
-                let b: u64 = self.images.iter().filter(|(_, i)| i.desc.flags & 7 != 0).map(|(_, i)| img_bytes(i)).sum();
-                self.target_bytes.set((Some(std::time::Instant::now()), b));
-                b
+                let (mut t, mut s) = (0u64, 0u64);
+                for i in self.images.values() {
+                    if i.desc.flags & 7 != 0 {
+                        t += img_bytes(i);
+                    } else {
+                        s += img_bytes(i);
+                    }
+                }
+                self.target_bytes.set((Some(std::time::Instant::now()), t, s));
+                (t, s)
             }
         };
         // Credit all usable free bytes in device-local arena blocks (GTT blocks hold spilled textures).
         let arena_free = self.arena.free_where(|ty| self.device_local(ty));
-        let eff_vram_budget = match crate::config_overlay::streaming_budget_mb() {
-            0 => v.heap_budget,
-            mb => v.heap_budget.min(u64::from(mb) << 20),
-        };
-        let (ov, og) = compute_over_line(v.heap_usage, eff_vram_budget, g.heap_usage, g.heap_budget, targets, arena_free);
-        Some((ov, og, eff_vram_budget))
+        let (phys_ov, og) = compute_over_line(v.heap_usage, v.heap_budget, g.heap_usage, g.heap_budget, targets, arena_free);
+        let streaming_cap = u64::from(crate::config_overlay::streaming_budget_mb()) << 20;
+        let (ov, eff_budget) = apply_streaming_budget(phys_ov, v.heap_budget, streamed, streaming_cap);
+        Some((ov, og, eff_budget))
     }
 
     /// Whether textures filled from title memory may be made now (under both lines). Asked at most
@@ -332,7 +359,7 @@ pub(crate) fn gtt_budget(tm: &crate::tmem::TitleMemory) -> umem::Budget {
 
 #[cfg(test)]
 mod tests {
-    use super::{compute_over_line, room_with_hysteresis, ROOM_HYSTERESIS};
+    use super::{apply_streaming_budget, compute_over_line, room_with_hysteresis, ROOM_HYSTERESIS};
 
     const MIB: u64 = 1 << 20;
 
@@ -365,5 +392,25 @@ mod tests {
         assert!(!room_with_hysteresis(false, -(100 * MIB as i64), -1_000_000_000, ROOM_HYSTERESIS));
         assert!(!room_with_hysteresis(false, -ROOM_HYSTERESIS, -1_000_000_000, ROOM_HYSTERESIS));
         assert!(room_with_hysteresis(false, -ROOM_HYSTERESIS - 1, -ROOM_HYSTERESIS - 1, ROOM_HYSTERESIS));
+    }
+
+    #[test]
+    fn small_vram_budget_does_not_saturate_line_to_zero() {
+        let (ov, _) = compute_over_line(512 * MIB, 1_024 * MIB, 0, 16_384 * MIB, 256 * MIB, 0);
+        assert!(ov < 0, "512 MiB used on 1024 MiB budget must remain under 768 MiB line (ov={ov})");
+    }
+
+    #[test]
+    fn streaming_budget_caps_streamed_textures_not_total_vram() {
+        let (phys_ov, _) = compute_over_line(6_900 * MIB, 14_256 * MIB, 0, 31_980 * MIB, 1_536 * MIB, 512 * MIB);
+        assert!(phys_ov < 0);
+        // 600 MiB of streamed textures under a 1024 MiB streaming budget must NOT trip eviction,
+        // even though total VRAM (targets + umem + buffers) is 6.9 GiB.
+        let (ov_under, _) = apply_streaming_budget(phys_ov, 14_256 * MIB, 600 * MIB, 1_024 * MIB);
+        assert!(ov_under < 0, "streamed textures under 1024 MiB cap must stay under line (ov={ov_under})");
+        // Exceeding 1024 MiB of streamed textures trips cleanly by the excess amount.
+        let (ov_over, eff_budget) = apply_streaming_budget(phys_ov, 14_256 * MIB, 1_200 * MIB, 1_024 * MIB);
+        assert_eq!(ov_over, (176 * MIB) as i64);
+        assert_eq!(eff_budget, 1_024 * MIB);
     }
 }
