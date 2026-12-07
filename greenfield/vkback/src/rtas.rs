@@ -1,0 +1,327 @@
+//! Host hardware ray-tracing acceleration structure (`VK_KHR_acceleration_structure`) manager:
+//! immutable BLAS deduplication/sharing, TLAS instance descriptor packing, scratch-buffer alignment,
+//! overlapping-build UAV barriers, and timeline-deferred destruction.
+
+use ash::vk;
+use std::collections::HashMap;
+
+/// Runtime gate for hardware ray-query / RTAS lifting (`BOXON_RT=0` or `VKB_HW_RT=0` /
+/// `BOXON_HW_RT=0` forces software BVH traversal fallback).
+pub fn hw_rt_enabled() -> bool {
+    if !crate::config_overlay::rt_enabled() {
+        return false;
+    }
+    for val in [crate::envc!("VKB_HW_RT"), crate::envc!("BOXON_HW_RT")] {
+        if let Ok(v) = val {
+            if matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off") {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Lookup key for immutable BLAS deduplication across draw/dispatch instances.
+///
+/// Static geometry with identical guest virtual address, byte span, and content hash shares a
+/// single host `VkAccelerationStructureKHR` BLAS rather than rebuilding per TLAS instance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BlasKey {
+    pub guest_va: u64,
+    pub byte_len: u64,
+    pub content_hash: u64,
+    pub allow_update: bool,
+}
+
+/// Host BLAS allocation record tracked by [`RtasPool`].
+#[derive(Clone, Copy, Debug)]
+pub struct BlasEntry {
+    pub accel: vk::AccelerationStructureKHR,
+    pub buffer: vk::Buffer,
+    pub memory: vk::DeviceMemory,
+    pub device_address: u64,
+    pub size_bytes: u64,
+    pub immutable: bool,
+    pub last_used_frame: u64,
+}
+
+/// Guest TLAS instance parameters lowered into `VkAccelerationStructureInstanceKHR`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TlasInstanceDesc {
+    pub transform: [f32; 12],
+    pub instance_custom_index: u32,
+    pub mask: u8,
+    pub sbt_record_offset: u32,
+    pub flags: vk::GeometryInstanceFlagsKHR,
+    pub blas_device_address: u64,
+}
+
+impl TlasInstanceDesc {
+    /// Packs into Vulkan's 64-byte `VkAccelerationStructureInstanceKHR` layout.
+    pub fn pack_vk_instance(&self) -> vk::AccelerationStructureInstanceKHR {
+        vk::AccelerationStructureInstanceKHR {
+            transform: vk::TransformMatrixKHR { matrix: self.transform },
+            instance_custom_index_and_mask: vk::Packed24_8::new(self.instance_custom_index & 0x00ff_ffff, self.mask),
+            instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(
+                self.sbt_record_offset & 0x00ff_ffff,
+                self.flags.as_raw() as u8,
+            ),
+            acceleration_structure_reference: vk::AccelerationStructureReferenceKHR {
+                device_handle: self.blas_device_address,
+            },
+        }
+    }
+}
+
+/// Returns a `VkMemoryBarrier2` synchronizing overlapping acceleration-structure scratch writes
+/// against subsequent builds and ray-query shader reads (`COMPUTE_SHADER` / `FRAGMENT_SHADER`).
+pub fn scratch_uav_barrier() -> vk::MemoryBarrier2<'static> {
+    vk::MemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR)
+        .src_access_mask(vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR)
+        .dst_stage_mask(
+            vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR
+                | vk::PipelineStageFlags2::COMPUTE_SHADER
+                | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+        )
+        .dst_access_mask(
+            vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR
+                | vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR
+                | vk::AccessFlags2::SHADER_READ,
+        )
+}
+
+/// Cumulative RTAS pool counters for telemetry and frame inspection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RtasStats {
+    pub blas_hits: u64,
+    pub blas_misses: u64,
+    pub blas_evictions: u64,
+    pub tlas_builds: u64,
+    pub scratch_barriers: u64,
+}
+
+/// Host pool managing immutable BLAS sharing and timeline-deferred acceleration structure cleanup.
+#[derive(Debug, Default)]
+pub struct RtasPool {
+    immutable_blas: HashMap<BlasKey, BlasEntry>,
+    retired: Vec<(u64, vk::AccelerationStructureKHR, vk::Buffer, vk::DeviceMemory)>,
+    pub scratch_min_alignment: u64,
+    pub stats: RtasStats,
+}
+
+impl RtasPool {
+    pub fn new(scratch_min_alignment: u64) -> Self {
+        Self {
+            scratch_min_alignment: scratch_min_alignment.max(128),
+            ..Self::default()
+        }
+    }
+
+    /// Whether the active device has `VK_KHR_acceleration_structure` + `VK_KHR_ray_query` enabled
+    /// and runtime config permits hardware ray tracing.
+    pub fn is_supported(dev: &crate::dev::Dev) -> bool {
+        hw_rt_enabled() && dev.ray_query.is_supported()
+    }
+
+    /// Aligns a scratch allocation `size` up to `alignment` (power of two, minimum 1).
+    pub fn align_scratch(size: u64, alignment: u64) -> u64 {
+        let align = alignment.max(1);
+        let mask = align - 1;
+        debug_assert!(align.is_power_of_two(), "scratch alignment must be a power of two");
+        (size + mask) & !mask
+    }
+
+    /// Looks up a cached immutable BLAS device address, refreshing `last_used_frame` on hit.
+    /// Updatable BLAS requests (`allow_update == true`) always miss the shared immutable cache.
+    pub fn lookup_immutable(&mut self, key: BlasKey, frame: u64) -> Option<u64> {
+        if key.allow_update {
+            self.stats.blas_misses += 1;
+            return None;
+        }
+        if let Some(entry) = self.immutable_blas.get_mut(&key) {
+            entry.last_used_frame = frame;
+            self.stats.blas_hits += 1;
+            Some(entry.device_address)
+        } else {
+            self.stats.blas_misses += 1;
+            None
+        }
+    }
+
+    /// Inserts an immutable BLAS entry into the deduplication table. Ignored for updatable BLAS.
+    pub fn insert_immutable(&mut self, key: BlasKey, entry: BlasEntry) {
+        if key.allow_update || !entry.immutable {
+            return;
+        }
+        self.immutable_blas.insert(key, entry);
+    }
+
+    /// Number of currently cached immutable BLAS entries.
+    pub fn cached_blas_count(&self) -> usize {
+        self.immutable_blas.len()
+    }
+
+    /// Evicts cached immutable BLAS entries unused for more than `max_age_frames` and queues their
+    /// handles for deferred timeline destruction at `retire_timeline`.
+    pub fn evict_stale(&mut self, current_frame: u64, max_age_frames: u64, retire_timeline: u64) -> Vec<BlasEntry> {
+        let mut stale_keys = Vec::new();
+        for (&k, v) in &self.immutable_blas {
+            if current_frame.saturating_sub(v.last_used_frame) > max_age_frames {
+                stale_keys.push(k);
+            }
+        }
+        let mut evicted = Vec::with_capacity(stale_keys.len());
+        for k in stale_keys {
+            if let Some(entry) = self.immutable_blas.remove(&k) {
+                self.retired.push((retire_timeline, entry.accel, entry.buffer, entry.memory));
+                self.stats.blas_evictions += 1;
+                evicted.push(entry);
+            }
+        }
+        evicted
+    }
+
+    /// Queues an ad-hoc/per-frame acceleration structure (e.g. superseded TLAS or dynamic BLAS)
+    /// for destruction once `completed_timeline >= retire_timeline`.
+    pub fn queue_retire(
+        &mut self,
+        retire_timeline: u64,
+        accel: vk::AccelerationStructureKHR,
+        buffer: vk::Buffer,
+        memory: vk::DeviceMemory,
+    ) {
+        self.retired.push((retire_timeline, accel, buffer, memory));
+    }
+
+    /// Destroys all retired acceleration structures whose timeline value has completed.
+    ///
+    /// # Safety
+    /// Caller must ensure `completed_timeline` has genuinely completed on the GPU queue owning `dev`.
+    pub unsafe fn destroy_retired(
+        &mut self,
+        dev: &ash::Device,
+        accel_fn: &ash::khr::acceleration_structure::Device,
+        completed_timeline: u64,
+    ) {
+        let mut remaining = Vec::new();
+        for item in self.retired.drain(..) {
+            if item.0 <= completed_timeline {
+                unsafe {
+                    if item.1 != vk::AccelerationStructureKHR::null() {
+                        accel_fn.destroy_acceleration_structure(item.1, None);
+                    }
+                    if item.2 != vk::Buffer::null() {
+                        dev.destroy_buffer(item.2, None);
+                    }
+                    if item.3 != vk::DeviceMemory::null() {
+                        dev.free_memory(item.3, None);
+                    }
+                }
+            } else {
+                remaining.push(item);
+            }
+        }
+        self.retired = remaining;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_entry(addr: u64, frame: u64, immutable: bool) -> BlasEntry {
+        BlasEntry {
+            accel: vk::AccelerationStructureKHR::null(),
+            buffer: vk::Buffer::null(),
+            memory: vk::DeviceMemory::null(),
+            device_address: addr,
+            size_bytes: 4096,
+            immutable,
+            last_used_frame: frame,
+        }
+    }
+
+    #[test]
+    fn immutable_blas_cache_shares_and_skips_updatable() {
+        let mut pool = RtasPool::new(256);
+        let static_key = BlasKey {
+            guest_va: 0x8000_1000,
+            byte_len: 16_384,
+            content_hash: 0xdead_beef_cafe_babe,
+            allow_update: false,
+        };
+        assert_eq!(pool.lookup_immutable(static_key, 1), None);
+        pool.insert_immutable(static_key, dummy_entry(0x1000_0000, 1, true));
+        assert_eq!(pool.lookup_immutable(static_key, 5), Some(0x1000_0000));
+        assert_eq!(pool.stats.blas_hits, 1);
+        assert_eq!(pool.stats.blas_misses, 1);
+
+        let dynamic_key = BlasKey { allow_update: true, ..static_key };
+        pool.insert_immutable(dynamic_key, dummy_entry(0x2000_0000, 5, true));
+        assert_eq!(pool.lookup_immutable(dynamic_key, 6), None);
+        assert_eq!(pool.cached_blas_count(), 1);
+    }
+
+    #[test]
+    fn evict_stale_retires_old_entries_only() {
+        let mut pool = RtasPool::new(256);
+        let k_old = BlasKey { guest_va: 0x1000, byte_len: 64, content_hash: 1, allow_update: false };
+        let k_fresh = BlasKey { guest_va: 0x2000, byte_len: 64, content_hash: 2, allow_update: false };
+        pool.insert_immutable(k_old, dummy_entry(0x1110, 10, true));
+        pool.insert_immutable(k_fresh, dummy_entry(0x2220, 95, true));
+
+        let evicted = pool.evict_stale(100, 30, 42);
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0].device_address, 0x1110);
+        assert_eq!(pool.cached_blas_count(), 1);
+        assert_eq!(pool.retired.len(), 1);
+        assert_eq!(pool.retired[0].0, 42);
+        assert_eq!(pool.stats.blas_evictions, 1);
+    }
+
+    #[test]
+    fn scratch_uav_barrier_synchronizes_overlapping_builds() {
+        let barrier = scratch_uav_barrier();
+        assert!(barrier.src_stage_mask.contains(vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR));
+        assert!(barrier.src_access_mask.contains(vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR));
+        assert!(barrier.dst_stage_mask.contains(vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR));
+        assert!(barrier.dst_stage_mask.contains(vk::PipelineStageFlags2::COMPUTE_SHADER));
+        assert!(barrier.dst_access_mask.contains(vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR));
+        assert!(barrier.dst_access_mask.contains(vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR));
+    }
+
+    #[test]
+    fn tlas_instance_packing_encodes_custom_index_and_mask() {
+        let desc = TlasInstanceDesc {
+            transform: [
+                1.0, 0.0, 0.0, 10.0,
+                0.0, 1.0, 0.0, 20.0,
+                0.0, 0.0, 1.0, 30.0,
+            ],
+            instance_custom_index: 0x12_3456,
+            mask: 0xFF,
+            sbt_record_offset: 3,
+            flags: vk::GeometryInstanceFlagsKHR::TRIANGLE_FACING_CULL_DISABLE,
+            blas_device_address: 0x4000_8000,
+        };
+        let packed = desc.pack_vk_instance();
+        assert_eq!(packed.transform.matrix[3], 10.0);
+        assert_eq!(unsafe { packed.acceleration_structure_reference.device_handle }, 0x4000_8000);
+        assert_eq!(packed.instance_custom_index_and_mask.low_24(), 0x12_3456);
+        assert_eq!(packed.instance_custom_index_and_mask.high_8(), 0xff);
+        assert_eq!(packed.instance_shader_binding_table_record_offset_and_flags.low_24(), 3);
+        assert_eq!(
+            packed.instance_shader_binding_table_record_offset_and_flags.high_8(),
+            vk::GeometryInstanceFlagsKHR::TRIANGLE_FACING_CULL_DISABLE.as_raw() as u8
+        );
+    }
+
+    #[test]
+    fn align_scratch_handles_power_of_two_and_zero() {
+        assert_eq!(RtasPool::align_scratch(0, 256), 0);
+        assert_eq!(RtasPool::align_scratch(1, 256), 256);
+        assert_eq!(RtasPool::align_scratch(256, 256), 256);
+        assert_eq!(RtasPool::align_scratch(257, 128), 384);
+    }
+}

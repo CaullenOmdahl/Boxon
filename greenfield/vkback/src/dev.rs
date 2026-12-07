@@ -115,12 +115,21 @@ impl Dev {
             let mut pexf = vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default();
             let has_pex = has_ext(&instance, phys, ash::khr::pipeline_executable_properties::NAME);
             let has_m5 = has_ext(&instance, phys, ash::khr::maintenance5::NAME);
+            let want_rt = crate::config_overlay::rt_enabled()
+                && has_ext(&instance, phys, ash::khr::deferred_host_operations::NAME)
+                && has_ext(&instance, phys, ash::khr::acceleration_structure::NAME)
+                && has_ext(&instance, phys, ash::khr::ray_query::NAME);
+            let mut accel_f = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
+            let mut rq_f = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
             let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f11).push_next(&mut f12).push_next(&mut f13).push_next(&mut dbf).push_next(&mut rob2).push_next(&mut mesh);
             if has_m5 {
                 f2 = f2.push_next(&mut m5f);
             }
             if has_pex {
                 f2 = f2.push_next(&mut pexf);
+            }
+            if want_rt {
+                f2 = f2.push_next(&mut accel_f).push_next(&mut rq_f);
             }
             instance.get_physical_device_features2(phys, &mut f2);
             // Kept on: robustBufferAccess2 requires it (as umem's full_features device, which notes why).
@@ -132,6 +141,11 @@ impl Dev {
             }
             if has_pex {
                 exts.push(ash::khr::pipeline_executable_properties::NAME.as_ptr());
+            }
+            if want_rt {
+                exts.push(ash::khr::deferred_host_operations::NAME.as_ptr());
+                exts.push(ash::khr::acceleration_structure::NAME.as_ptr());
+                exts.push(ash::khr::ray_query::NAME.as_ptr());
             }
             let ci = vk::DeviceCreateInfo::default().queue_create_infos(&q).enabled_extension_names(&exts).push_next(&mut f2);
             let dev = instance.create_device(phys, &ci, None).map_err(e)?;
@@ -148,7 +162,7 @@ impl Dev {
             let m5 = has_m5.then(|| ash::khr::maintenance5::Device::new(&instance, &dev));
             let depth_bounds = instance.get_physical_device_features(phys).depth_bounds == vk::TRUE;
             let mut ray_query = rtcaps::RayQueryCapabilities::probe(&instance, phys, |ext| has_ext(&instance, phys, ext));
-            if !crate::config_overlay::rt_enabled() {
+            if !want_rt || !crate::config_overlay::rt_enabled() {
                 ray_query = rtcaps::RayQueryCapabilities::default();
             }
             let vrs = vrs::VrsCaps::probe(&instance, phys, |ext| has_ext(&instance, phys, ext));
@@ -187,7 +201,7 @@ impl Dev {
             let compute_queue = m.compute_queue();
             let transfer_queue = m.transfer_queue();
             let mut ray_query = rtcaps::RayQueryCapabilities::probe(&instance, phys, |ext| has_ext(&instance, phys, ext));
-            if !crate::config_overlay::rt_enabled() {
+            if !m.has_ray_query() || !crate::config_overlay::rt_enabled() {
                 ray_query = rtcaps::RayQueryCapabilities::default();
             }
             let vrs = vrs::VrsCaps::probe(&instance, phys, |ext| has_ext(&instance, phys, ext));

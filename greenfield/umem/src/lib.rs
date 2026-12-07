@@ -559,6 +559,7 @@ pub struct Memory {
     capture_replay: bool,
     gpl_fast: bool,
     present_wait: bool,
+    ray_query: bool,
     sparse_queue: vk::Queue,
     present_queue: Option<(vk::Queue, u32)>,
     compute_queue: Option<(vk::Queue, u32)>,
@@ -724,7 +725,7 @@ impl Memory {
             }
             let feats = vk::PhysicalDeviceFeatures::default()
                 .sparse_binding(sparse_ok).sparse_residency_buffer(sparse_ok);
-            let (device, gpl_ok, present_wait) = if cfg.full_features {
+            let (device, gpl_ok, present_wait, ray_query) = if cfg.full_features {
                 let mut g11 = vk::PhysicalDeviceVulkan11Features::default();
                 let mut g12 = vk::PhysicalDeviceVulkan12Features::default();
                 let mut g13 = vk::PhysicalDeviceVulkan13Features::default();
@@ -786,6 +787,18 @@ impl Memory {
                     exts.push(ash::ext::graphics_pipeline_library::NAME.as_ptr());
                     g2 = g2.push_next(&mut gpl_feat);
                 }
+                // Hardware ray tracing (VK_KHR_ray_query + VK_KHR_acceleration_structure + VK_KHR_deferred_host_operations).
+                let want_rt = has(ash::khr::deferred_host_operations::NAME)
+                    && has(ash::khr::acceleration_structure::NAME)
+                    && has(ash::khr::ray_query::NAME);
+                let mut accel_feat = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
+                let mut rq_feat = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
+                if want_rt {
+                    exts.push(ash::khr::deferred_host_operations::NAME.as_ptr());
+                    exts.push(ash::khr::acceleration_structure::NAME.as_ptr());
+                    exts.push(ash::khr::ray_query::NAME.as_ptr());
+                    g2 = g2.push_next(&mut accel_feat).push_next(&mut rq_feat);
+                }
                 // Every queried feature stays on, robustBufferAccess included: robustBufferAccess2 requires it
                 // (VUID-VkPhysicalDeviceRobustness2FeaturesEXT-robustBufferAccess2-04000), and vkd3d-proton
                 // enables both (device.c:2625 requires robustness2; it never turns robustBufferAccess off).
@@ -807,12 +820,15 @@ impl Memory {
                 let pwait_ok = want_present_wait
                     && pid_feat.present_id == vk::TRUE
                     && pwait_feat.present_wait == vk::TRUE;
-                (dev, gpl_ok, pwait_ok)
+                let rt_ok = want_rt
+                    && accel_feat.acceleration_structure == vk::TRUE
+                    && rq_feat.ray_query == vk::TRUE;
+                (dev, gpl_ok, pwait_ok, rt_ok)
             } else {
                 let mut dci = vk::DeviceCreateInfo::default()
                     .enabled_features(&feats).queue_create_infos(&qci).enabled_extension_names(&exts).push_next(&mut f12);
                 if va_report { dci = dci.push_next(&mut vaf); }
-                (instance.create_device(pdev, &dci, None)?, false, false)
+                (instance.create_device(pdev, &dci, None)?, false, false, false)
             };
             let mut ext = os::create_ext_dev(&instance, &device);
 
@@ -869,7 +885,7 @@ impl Memory {
             }
             let max_bo = cfg.max_bo.min(p11.max_memory_allocation_size) / PAGE * PAGE;
             Ok(Memory {
-                cfg, _entry: entry, instance, pdev, device, ext, queue_family: qf, has_budget, capture_replay, gpl_fast, present_wait, sparse_queue, present_queue, compute_queue, transfer_queue, order, device_bias: 0.into(),
+                cfg, _entry: entry, instance, pdev, device, ext, queue_family: qf, has_budget, capture_replay, gpl_fast, present_wait, ray_query, sparse_queue, present_queue, compute_queue, transfer_queue, order, device_bias: 0.into(),
                 types, heaps, max_bo, lookup: Lookup::new(), state: Mutex::new(State::new()), idle: Condvar::new(),
                 held: Default::default(), used: Default::default(), host_cache: HostCache::new(),
                 map_gen: 1.into(),
@@ -896,6 +912,8 @@ impl Memory {
     pub fn has_gpl_fast(&self) -> bool { self.gpl_fast }
     /// `VK_KHR_present_id` + `VK_KHR_present_wait` enabled with device features active.
     pub fn has_present_wait(&self) -> bool { self.present_wait }
+    /// `VK_KHR_acceleration_structure` + `VK_KHR_ray_query` enabled with device features active.
+    pub fn has_ray_query(&self) -> bool { self.ray_query }
     /// Whether the Vulkan driver supports host-pointer aliasing (`MapViewOfFile3` / `dma-buf` `mmap`).
     pub fn supports_host_alias(&self) -> bool { os::supports_host_alias(self) }
     /// VK_EXT_conservative_rasterization enabled (full_features and offered: no feature struct).
