@@ -135,6 +135,7 @@ impl Live {
                         table: &self.table,
                         view_heaps: &self.be.view_heaps,
                         buffers: &self.be.buffers,
+                        gone_ids: &self.be.gone_ids,
                         placed_ids: &self.be.placed_ids,
                         targets_at: &self.be.targets_at,
                         held_from: &self.be.held_from,
@@ -305,13 +306,23 @@ impl Live {
                             self.slot_read_one(&SlotRead { addr, words }, seq);
                         }
                     }
-                    ChunkItem::NullPresharded { addr, fidx, cache_fast, words } => {
+                    ChunkItem::NullPresharded { addr, fidx, cache_fast, words, kind } => {
                         job_counts[(fidx as usize) & (crate::descjob::DESC_SHARDS - 1)] += 1;
                         if self.be.stride_owed.is_some() {
                             self.be.stride_zeros_owed();
                         }
-                        if self.be.hot_counts.record_not_a_view() {
-                            self.be.note("slot is not a view", || format!("{addr:#x} {words:x?}"));
+                        match kind {
+                            NullKind::NotAView => {
+                                if self.be.hot_counts.record_not_a_view() {
+                                    self.be.note("slot is not a view", || format!("{addr:#x} {words:x?}"));
+                                }
+                            }
+                            NullKind::AddrZero(len) => {
+                                if self.be.hot_counts.record_addr_zero() {
+                                    self.be.note("buffer view of address 0 (null)", || format!("slot Some({fidx}) len {len}"));
+                                }
+                            }
+                            NullKind::GoneBuf => {}
                         }
                         if !self.be.slot_retry.is_empty() {
                             if let Some(tries) = self.be.slot_retry.done(addr) {
@@ -321,7 +332,7 @@ impl Live {
                         self.be.buffer_slots.remove(fidx);
                         self.be.non_null_slots.remove(fidx);
                         batched_null_already += 1;
-                        self.slot_cache.insert_at(addr, cache_fast.then_some(fidx), NON_VIEW_WORDS);
+                        self.slot_cache.insert_at(addr, cache_fast.then_some(fidx), cache_words_for(words));
                     }
                     ChunkItem::Null { addr, fidx, words } => {
                         if fast_aside
@@ -357,19 +368,39 @@ impl Live {
                             self.slot_cache.insert_at(addr, fidx, NON_VIEW_WORDS);
                         }
                     }
-                    ChunkItem::NullAlready { addr, fidx, cache_fast, words } => {
+                    ChunkItem::NullAlready { addr, fidx, cache_fast, words, kind } => {
                         let cache_idx = cache_fast.then_some(fidx);
                         if !self.be.slot_retry.is_empty() {
                             let _ = self.be.slot_retry.done(addr);
                         }
                         if self.be.stride_owed.is_none() {
-                            if self.be.hot_counts.record_not_a_view() {
-                                self.be.note("slot is not a view", || format!("{addr:#x} {words:x?}"));
+                            match kind {
+                                NullKind::NotAView => {
+                                    if self.be.hot_counts.record_not_a_view() {
+                                        self.be.note("slot is not a view", || format!("{addr:#x} {words:x?}"));
+                                    }
+                                }
+                                NullKind::AddrZero(len) => {
+                                    if self.be.hot_counts.record_addr_zero() {
+                                        self.be.note("buffer view of address 0 (null)", || format!("slot Some({fidx}) len {len}"));
+                                    }
+                                }
+                                NullKind::GoneBuf => {}
                             }
                             batched_null_already += 1;
-                            self.slot_cache.insert_at(addr, cache_idx, NON_VIEW_WORDS);
-                        } else if self.be.write_not_a_view_slot(addr, cache_idx, words) {
-                            self.slot_cache.insert_at(addr, cache_idx, NON_VIEW_WORDS);
+                            self.slot_cache.insert_at(addr, cache_idx, cache_words_for(words));
+                        } else {
+                            let ok = match kind {
+                                NullKind::NotAView => self.be.write_not_a_view_slot(addr, cache_idx, words),
+                                NullKind::AddrZero(len) => self.be.write_addr_zero_slot(addr, cache_idx, len),
+                                NullKind::GoneBuf => {
+                                    self.slot_read_one(&SlotRead { addr, words }, seq);
+                                    false
+                                }
+                            };
+                            if ok {
+                                self.slot_cache.insert_at(addr, cache_idx, cache_words_for(words));
+                            }
                         }
                     }
                     ChunkItem::AddrZero { addr, fidx, words, len } => {
@@ -782,6 +813,8 @@ mod tests {
     use super::*;
     use frame::views::{VIEW_TAG, View};
 
+    static EMPTY_GONE: std::sync::LazyLock<crate::fx::HashSet<u64>> = std::sync::LazyLock::new(crate::fx::HashSet::default);
+
     #[test]
     fn caches_views_notaview_and_stale_only() {
         let mut table = ViewTable::default();
@@ -889,6 +922,7 @@ mod tests {
             table: &table,
             view_heaps: &view_heaps,
             buffers: &buffers,
+            gone_ids: &EMPTY_GONE,
             placed_ids: &placed_ids,
             targets_at: &targets_at,
             held_from: &held_from,
@@ -987,6 +1021,7 @@ mod tests {
             table: &table,
             view_heaps: &view_heaps,
             buffers: &buffers,
+            gone_ids: &EMPTY_GONE,
             placed_ids: &placed_ids,
             targets_at: &targets_at,
             held_from: &held_from,
@@ -1017,11 +1052,12 @@ mod tests {
         let out = prepare_slots_chunk(&snap, &[SlotRead { addr, words: zero_cbv_words }], 0);
         assert_eq!(
             out.items,
-            vec![ChunkItem::AddrZero {
+            vec![ChunkItem::NullAlready {
                 addr,
-                fidx: Some(1),
+                fidx: 1,
+                cache_fast: true,
                 words: zero_cbv_words,
-                len: u64::from(size),
+                kind: NullKind::AddrZero(u64::from(size)),
             }]
         );
     }
@@ -1055,6 +1091,7 @@ mod tests {
             table: &table,
             view_heaps: &view_heaps,
             buffers: &buffers,
+            gone_ids: &EMPTY_GONE,
             placed_ids: &placed_ids,
             targets_at: &targets_at,
             held_from: &held_from,
@@ -1089,8 +1126,8 @@ mod tests {
         assert_eq!(
             out.items,
             vec![
-                ChunkItem::NullAlready { addr: addr_clean, fidx: 1, cache_fast: true, words: bad_words },
-                ChunkItem::NullPresharded { addr: addr_dirty, fidx: 2, cache_fast: true, words: bad_words },
+                ChunkItem::NullAlready { addr: addr_clean, fidx: 1, cache_fast: true, words: bad_words, kind: NullKind::NotAView },
+                ChunkItem::NullPresharded { addr: addr_dirty, fidx: 2, cache_fast: true, words: bad_words, kind: NullKind::NotAView },
             ]
         );
     }
@@ -1181,6 +1218,7 @@ mod tests {
             table: &table,
             view_heaps: &view_heaps,
             buffers: &buffers,
+            gone_ids: &EMPTY_GONE,
             placed_ids: &placed_ids,
             targets_at: &targets_at,
             held_from: &held_from,
@@ -1271,6 +1309,7 @@ mod tests {
             table: &table,
             view_heaps: &view_heaps,
             buffers: &buffers,
+            gone_ids: &EMPTY_GONE,
             placed_ids: &placed_ids,
             targets_at: &targets_at,
             held_from: &held_from,
@@ -1360,6 +1399,7 @@ mod tests {
             table: &table,
             view_heaps: &view_heaps,
             buffers: &buffers,
+            gone_ids: &EMPTY_GONE,
             placed_ids: &placed_ids,
             targets_at: &targets_at,
             held_from: &held_from,
@@ -1386,7 +1426,7 @@ mod tests {
         let out = prepare_slots_chunk(&snap, &[SlotRead { addr: heap_start + 5 * 32, words: bad }], 0);
         assert_eq!(
             out.items,
-            vec![ChunkItem::NullPresharded { addr: heap_start + 5 * 32, fidx: 5, cache_fast: true, words: bad }]
+            vec![ChunkItem::NullPresharded { addr: heap_start + 5 * 32, fidx: 5, cache_fast: true, words: bad, kind: NullKind::NotAView }]
         );
         assert!(matches!(
             out.sharded[5 & (crate::descjob::DESC_SHARDS - 1)].as_slice(),
@@ -1438,6 +1478,7 @@ mod tests {
             table: &table,
             view_heaps: &view_heaps,
             buffers: &buffers,
+            gone_ids: &EMPTY_GONE,
             placed_ids: &placed_ids,
             targets_at: &targets_at,
             held_from: &held_from,
@@ -1469,5 +1510,100 @@ mod tests {
             out.items.as_slice(),
             [ChunkItem::Buf { fidx: 7, cache_fast: false, cbv: true, buf_addr: 0x5000_0000, .. }]
         ));
+    }
+
+    #[test]
+    fn zero_and_gone_buffer_views_resolve_null_without_fallback() {
+        let heap_start = 0x1_0000_0000u64;
+        let heap_slots = 64u32;
+        let heap_end = heap_start + u64::from(heap_slots) * 32;
+        let mut cache = crate::slotcache::SlotCache::default();
+        cache.set_fast_range(heap_start, heap_end);
+        let mut desc = [0u32; 10];
+        desc[1] = 1; // Buffer
+
+        let mut table = ViewTable::default();
+        table.entries.push((View::Shader { resource: 0, desc: Some(desc) }, 1));
+        table.entries.push((View::Unordered { resource: 0xDEAD, desc: Some(desc), counter: 0 }, 2));
+
+        let buffers = HashMap::default();
+        let mut gone_ids = crate::fx::HashSet::default();
+        gone_ids.insert(0xDEADu64);
+        let stale_words = HashMap::default();
+        let placed_ids = HashMap::default();
+        let targets_at = std::collections::BTreeMap::new();
+        let held_from = HashMap::default();
+        let images = HashMap::default();
+        let views = HashMap::default();
+        let partial_min_lod = std::collections::HashMap::new();
+        let read_hooks = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let image_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let mut non_null_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        non_null_slots.insert(2);
+        let buffer_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let view_heaps = vec![(heap_start, heap_end)];
+        let snap = SlotPrepSnap {
+            slot_cache: cache.snap(),
+            stale_words: &stale_words,
+            table: &table,
+            view_heaps: &view_heaps,
+            buffers: &buffers,
+            gone_ids: &gone_ids,
+            placed_ids: &placed_ids,
+            targets_at: &targets_at,
+            held_from: &held_from,
+            images: &images,
+            views: &views,
+            partial_min_lod: &partial_min_lod,
+            read_hooks: &read_hooks,
+            image_slots: &image_slots,
+            non_null_slots: &non_null_slots,
+            buffer_slots: &buffer_slots,
+            instance: None,
+            phys: ash::vk::PhysicalDevice::null(),
+            heap_slots,
+            strides_cap: u64::from(heap_slots),
+            view_align: 4,
+            texel_align: 4,
+            fast_aside: true,
+            has_strides: false,
+            index_slots: true,
+            min_lod_supported: false,
+            watch_sh_tex_off: true,
+        };
+        let w_srv = [VIEW_TAG, 0, 1];
+        let w_uav = [VIEW_TAG, 1, 2];
+        let out = prepare_slots_chunk(
+            &snap,
+            &[
+                SlotRead { addr: heap_start + 32, words: w_srv },
+                SlotRead { addr: heap_start + 64, words: w_uav },
+            ],
+            0,
+        );
+        assert_eq!(out.fallback_count, 0);
+        assert_eq!(out.fb_buf_no_res, 0);
+        assert_eq!(
+            out.items,
+            vec![
+                ChunkItem::NullAlready {
+                    addr: heap_start + 32,
+                    fidx: 1,
+                    cache_fast: true,
+                    words: w_srv,
+                    kind: NullKind::GoneBuf,
+                },
+                ChunkItem::NullPresharded {
+                    addr: heap_start + 64,
+                    fidx: 2,
+                    cache_fast: true,
+                    words: w_uav,
+                    kind: NullKind::GoneBuf,
+                },
+            ]
+        );
+        // `cache_words_for` preserves `VIEW_TAG` words for GoneBuf entries (never NON_VIEW_WORDS).
+        assert_eq!(cache_words_for(w_srv), w_srv);
+        assert_eq!(cache_words_for(w_uav), w_uav);
     }
 }

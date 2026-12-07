@@ -591,21 +591,17 @@ impl Live {
                         srv
                     } else if d[1] == 1 {
                         let (first, _, stride, raw) = viewdesc::buffer(srv, d);
-                        let esize = if raw {
-                            4u64
-                        } else if stride != 0 && d[0] == 0 {
-                            u64::from(stride)
-                        } else {
-                            u64::from(fmt::dxgi(d[0], false).map_or(4, |f| f.1))
-                        };
+                        let esize = if raw { 4u64 } else if stride != 0 && d[0] == 0 { u64::from(stride) } else { u64::from(fmt::dxgi(d[0], false).map_or(4, |f| f.1)) };
                         let typed = !raw && !(stride != 0 && d[0] == 0);
-                        (*resource == 0 || self.known.contains(resource))
-                            && self.be.buffers.get(resource).is_some_and(|&(base, _)| {
-                                let at = base + first * esize;
-                                at == 0 || (at % view_align == 0 && !(typed && at % texel_align != 0))
-                            })
+                        *resource == 0
+                            || self.be.gone_ids.contains(resource)
+                            || (self.known.contains(resource)
+                                && self.be.buffers.get(resource).is_some_and(|&(base, _)| {
+                                    let at = base + first * esize;
+                                    at == 0 || (at % view_align == 0 && !(typed && at % texel_align != 0))
+                                }))
                     } else {
-                        *resource == 0 || (self.known.contains(resource) && self.image_pure_for_stage1(*resource, srv))
+                        *resource == 0 || self.be.gone_ids.contains(resource) || (self.known.contains(resource) && self.image_pure_for_stage1(*resource, srv))
                     }
                 }
                 frame::views::ResolvedRef::NotAView(_) | frame::views::ResolvedRef::Stale => true,

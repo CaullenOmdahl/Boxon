@@ -3,6 +3,13 @@
 use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NullKind {
+    NotAView,
+    AddrZero(u64),
+    GoneBuf,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ChunkItem {
     HitHook { addr: u64, idx: u32 },
     Buf {
@@ -27,8 +34,8 @@ pub(super) enum ChunkItem {
         clamped: bool,
     },
     Null { addr: u64, fidx: Option<u32>, words: [u32; 3] },
-    NullPresharded { addr: u64, fidx: u32, cache_fast: bool, words: [u32; 3] },
-    NullAlready { addr: u64, fidx: u32, cache_fast: bool, words: [u32; 3] },
+    NullPresharded { addr: u64, fidx: u32, cache_fast: bool, words: [u32; 3], kind: NullKind },
+    NullAlready { addr: u64, fidx: u32, cache_fast: bool, words: [u32; 3], kind: NullKind },
     AddrZero { addr: u64, fidx: Option<u32>, words: [u32; 3], len: u64 },
     Fallback { slot_idx: u32, hits_before: u64 },
 }
@@ -62,6 +69,7 @@ pub(super) struct SlotPrepSnap<'a> {
     pub(super) table: &'a ViewTable,
     pub(super) view_heaps: &'a [(u64, u64)],
     pub(super) buffers: &'a HashMap<u64, (u64, u64)>,
+    pub(super) gone_ids: &'a crate::fx::HashSet<u64>,
     pub(super) placed_ids: &'a HashMap<(u64, [u32; 14]), u64>,
     pub(super) targets_at: &'a std::collections::BTreeMap<u64, u64>,
     pub(super) held_from: &'a HashMap<u64, u32>,
@@ -174,6 +182,46 @@ pub(super) fn decode_buf_view(
 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
+fn try_push_null(
+    snap: &SlotPrepSnap<'_>,
+    last_heap: &mut (u64, u64),
+    sharded: &mut [Vec<crate::descjob::Job>; crate::descjob::DESC_SHARDS],
+    items: &mut Vec<ChunkItem>,
+    null_count: &mut usize,
+    null_already_count: &mut usize,
+    fidx: Option<u32>,
+    addr: u64,
+    words: [u32; 3],
+    kind: NullKind,
+) -> bool {
+    let Some((idx, cache_fast)) = slot_idx_for(snap, last_heap, fidx, addr) else {
+        return false;
+    };
+    if idx >= snap.heap_slots
+        || u64::from(idx) >= snap.strides_cap
+        || snap.image_slots.contains(idx)
+        || snap.read_hooks.contains(idx)
+    {
+        return false;
+    }
+    if !snap.non_null_slots.contains(idx) && !snap.buffer_slots.contains(idx) {
+        *null_already_count += 1;
+        items.push(ChunkItem::NullAlready { addr, fidx: idx, cache_fast, words, kind });
+        true
+    } else if snap.fast_aside && snap.non_null_slots.contains(idx) {
+        let zero_stride = snap.buffer_slots.contains(idx) && snap.has_strides;
+        sharded[(idx as usize) & (crate::descjob::DESC_SHARDS - 1)]
+            .push(crate::descjob::Job::Null { index: idx, zero_stride });
+        *null_count += 1;
+        items.push(ChunkItem::NullPresharded { addr, fidx: idx, cache_fast, words, kind });
+        true
+    } else {
+        false
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn push_buf_job(
     snap: &SlotPrepSnap<'_>,
     sharded: &mut [Vec<crate::descjob::Job>; crate::descjob::DESC_SHARDS],
@@ -214,7 +262,6 @@ fn push_buf_job(
 }
 
 pub(super) fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: usize) -> ChunkOut {
-    const SHARD_MASK: usize = crate::descjob::DESC_SHARDS - 1;
     let mut last_heap = (0u64, 0u64);
     let mut hits = 0u64;
     let mut buf_count = 0usize;
@@ -291,28 +338,18 @@ pub(super) fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], b
         }
 
         if r.words[0] != frame::views::VIEW_TAG {
-            if let Some((idx, cache_fast)) = slot_idx_for(snap, &mut last_heap, fidx, r.addr)
-                && idx < snap.heap_slots
-                && u64::from(idx) < snap.strides_cap
-                && !snap.image_slots.contains(idx)
-                && !snap.read_hooks.contains(idx)
-            {
-                if !snap.non_null_slots.contains(idx) && !snap.buffer_slots.contains(idx) {
-                    null_already_count += 1;
-                    items.push(ChunkItem::NullAlready { addr: r.addr, fidx: idx, cache_fast, words: r.words });
-                } else if snap.fast_aside && snap.non_null_slots.contains(idx) {
-                    let zero_stride = snap.buffer_slots.contains(idx) && snap.has_strides;
-                    sharded[(idx as usize) & SHARD_MASK].push(crate::descjob::Job::Null {
-                        index: idx,
-                        zero_stride,
-                    });
-                    null_count += 1;
-                    items.push(ChunkItem::NullPresharded { addr: r.addr, fidx: idx, cache_fast, words: r.words });
-                } else {
-                    null_count += 1;
-                    items.push(ChunkItem::Null { addr: r.addr, fidx, words: r.words });
-                }
-            } else {
+            if !try_push_null(
+                snap,
+                &mut last_heap,
+                &mut sharded,
+                &mut items,
+                &mut null_count,
+                &mut null_already_count,
+                fidx,
+                r.addr,
+                r.words,
+                NullKind::NotAView,
+            ) {
                 null_count += 1;
                 items.push(ChunkItem::Null { addr: r.addr, fidx, words: r.words });
             }
@@ -320,7 +357,21 @@ pub(super) fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], b
         }
         if let Some((address, size)) = frame::views::decode_constant_words(r.words) {
             if address == 0 {
-                items.push(ChunkItem::AddrZero { addr: r.addr, fidx, words: r.words, len: u64::from(size) });
+                let len = u64::from(size);
+                if !try_push_null(
+                    snap,
+                    &mut last_heap,
+                    &mut sharded,
+                    &mut items,
+                    &mut null_count,
+                    &mut null_already_count,
+                    fidx,
+                    r.addr,
+                    r.words,
+                    NullKind::AddrZero(len),
+                ) {
+                    items.push(ChunkItem::AddrZero { addr: r.addr, fidx, words: r.words, len });
+                }
                 continue;
             }
             if snap.fast_aside && address % snap.view_align == 0 {
@@ -340,7 +391,20 @@ pub(super) fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], b
                 if rest[1] != crate::viewdesc::SRV_STRUCTURE && resource[0] == 1 =>
             {
                 if address == 0 {
-                    items.push(ChunkItem::AddrZero { addr: r.addr, fidx, words: r.words, len: 0 });
+                    if !try_push_null(
+                        snap,
+                        &mut last_heap,
+                        &mut sharded,
+                        &mut items,
+                        &mut null_count,
+                        &mut null_already_count,
+                        fidx,
+                        r.addr,
+                        r.words,
+                        NullKind::AddrZero(0),
+                    ) {
+                        items.push(ChunkItem::AddrZero { addr: r.addr, fidx, words: r.words, len: 0 });
+                    }
                     continue;
                 }
                 if snap.fast_aside {
@@ -411,7 +475,21 @@ pub(super) fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], b
             }
             frame::views::ResolvedRef::Borrowed(&frame::views::View::Constant { address, size }) => {
                 if address == 0 {
-                    items.push(ChunkItem::AddrZero { addr: r.addr, fidx, words: r.words, len: u64::from(size) });
+                    let len = u64::from(size);
+                    if !try_push_null(
+                        snap,
+                        &mut last_heap,
+                        &mut sharded,
+                        &mut items,
+                        &mut null_count,
+                        &mut null_already_count,
+                        fidx,
+                        r.addr,
+                        r.words,
+                        NullKind::AddrZero(len),
+                    ) {
+                        items.push(ChunkItem::AddrZero { addr: r.addr, fidx, words: r.words, len });
+                    }
                     continue;
                 }
                 if snap.fast_aside && address % snap.view_align == 0 {
@@ -429,7 +507,23 @@ pub(super) fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], b
             {
                 let mut zero_addr = false;
                 let mut missing_res = false;
-                if snap.fast_aside {
+                if *resource == 0 || snap.gone_ids.contains(resource) {
+                    if try_push_null(
+                        snap,
+                        &mut last_heap,
+                        &mut sharded,
+                        &mut items,
+                        &mut null_count,
+                        &mut null_already_count,
+                        fidx,
+                        r.addr,
+                        r.words,
+                        NullKind::GoneBuf,
+                    ) {
+                        continue;
+                    }
+                    missing_res = true;
+                } else if snap.fast_aside {
                     if let Some((idx, cache_fast, clear_img)) = pure_fast_idx(snap, &mut last_heap, fidx, r.addr) {
                         if let Some(&(base, rsize)) = snap.buffers.get(resource) {
                             match decode_buf_view(true, d, base, rsize, snap.view_align, snap.texel_align) {
@@ -446,7 +540,20 @@ pub(super) fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], b
                     }
                 }
                 if zero_addr {
-                    items.push(ChunkItem::AddrZero { addr: r.addr, fidx, words: r.words, len: 0 });
+                    if !try_push_null(
+                        snap,
+                        &mut last_heap,
+                        &mut sharded,
+                        &mut items,
+                        &mut null_count,
+                        &mut null_already_count,
+                        fidx,
+                        r.addr,
+                        r.words,
+                        NullKind::AddrZero(0),
+                    ) {
+                        items.push(ChunkItem::AddrZero { addr: r.addr, fidx, words: r.words, len: 0 });
+                    }
                 } else {
                     fallback_count += 1;
                     record_buf_fb(snap, &mut last_heap, fidx, r.addr, missing_res, &mut fb_buf_no_idx, &mut fb_buf_hook, &mut fb_buf_no_res, &mut fb_buf_align);
@@ -491,7 +598,23 @@ pub(super) fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], b
             {
                 let mut zero_addr = false;
                 let mut missing_res = false;
-                if snap.fast_aside {
+                if *resource == 0 || snap.gone_ids.contains(resource) {
+                    if try_push_null(
+                        snap,
+                        &mut last_heap,
+                        &mut sharded,
+                        &mut items,
+                        &mut null_count,
+                        &mut null_already_count,
+                        fidx,
+                        r.addr,
+                        r.words,
+                        NullKind::GoneBuf,
+                    ) {
+                        continue;
+                    }
+                    missing_res = true;
+                } else if snap.fast_aside {
                     if let Some((idx, cache_fast, clear_img)) = pure_fast_idx(snap, &mut last_heap, fidx, r.addr) {
                         if let Some(&(base, rsize)) = snap.buffers.get(resource) {
                             match decode_buf_view(false, d, base, rsize, snap.view_align, snap.texel_align) {
@@ -508,7 +631,20 @@ pub(super) fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], b
                     }
                 }
                 if zero_addr {
-                    items.push(ChunkItem::AddrZero { addr: r.addr, fidx, words: r.words, len: 0 });
+                    if !try_push_null(
+                        snap,
+                        &mut last_heap,
+                        &mut sharded,
+                        &mut items,
+                        &mut null_count,
+                        &mut null_already_count,
+                        fidx,
+                        r.addr,
+                        r.words,
+                        NullKind::AddrZero(0),
+                    ) {
+                        items.push(ChunkItem::AddrZero { addr: r.addr, fidx, words: r.words, len: 0 });
+                    }
                 } else {
                     fallback_count += 1;
                     record_buf_fb(snap, &mut last_heap, fidx, r.addr, missing_res, &mut fb_buf_no_idx, &mut fb_buf_hook, &mut fb_buf_no_res, &mut fb_buf_align);

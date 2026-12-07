@@ -456,6 +456,7 @@ pub struct VulkanBackend {
     /// `VKB_DBUF0_SENTINEL`: the old resource descriptor buffer, kept, and its canary (desccheck.rs).
     sentinel: Option<(Buf, Buf)>,
     pub(crate) buffers: HashMap<u64, (u64, u64)>,
+    pub(crate) gone_ids: HashSet<u64>,
     /// slot address -> title address of the buffer view there.
     pub(crate) view_addr: slotcache::Paged<u64>,
     /// View heap slot of the first view over title memory (`flatviews.rs`; user word 0x100).
@@ -861,6 +862,7 @@ impl VulkanBackend {
                 strides: None,
                 sentinel: None,
                 buffers: HashMap::new(),
+                gone_ids: HashSet::new(),
                 view_addr: Default::default(),
                 mem_base: n.min(RAW_TWIN - flatviews::SLOTS - 1),
                 rec: listrec::ListRec::new(),
@@ -2389,6 +2391,7 @@ impl Backend for VulkanBackend {
     }
 
     fn create_object(&mut self, obj: &Object) {
+        self.gone_ids.remove(&obj.id);
         let t0 = crate::tick::Tick::now();
         let mut body = || {
         match &obj.kind {
@@ -2528,6 +2531,10 @@ impl Backend for VulkanBackend {
         }
         self.naming.remove(&id);
         crate::slotwrite::destroyed(id, self.frame_no);
+        if self.gone_ids.len() >= (1 << 16) {
+            self.gone_ids.clear();
+        }
+        self.gone_ids.insert(id);
         self.unnamed.remove(&id);
         self.buffers.remove(&id);
         self.pipelines.remove(&id);
