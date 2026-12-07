@@ -207,9 +207,11 @@ impl VulkanBackend {
                             self.texw.refused(id);
                         }
                     }
-                    let t1 = crate::tick::Tick::now();
-                    self.record_fills(&mut work, &mut temps);
-                    self.pf("tex:  of which record (setup work, its flushes)", t1);
+                    if work.len() >= 64 || !temps.is_empty() {
+                        let t1 = crate::tick::Tick::now();
+                        self.record_fills(&mut work, &mut temps);
+                        self.pf("tex:  of which record (setup work, its flushes)", t1);
+                    }
                 }
                 Some((info, Some(data))) => {
                     // The key (the contents' hash) only once the upload is recorded: a failed
@@ -234,11 +236,10 @@ impl VulkanBackend {
             }
         }
         self.texw.in_refresh = false;
-        if let Err(e) = self.gpu_fill_submit(std::mem::take(&mut work)) {
-            self.note("texture refresh on the GPU failed", || e);
-        }
-        for t in temps {
-            self.release_temp(t);
+        if !work.is_empty() || !temps.is_empty() {
+            let t1 = crate::tick::Tick::now();
+            self.record_fills(&mut work, &mut temps);
+            self.pf("tex:  of which record (setup work, its flushes)", t1);
         }
         self.texw.refresh_us = self.texw.refresh_us.saturating_add(t0.elapsed().as_micros() as u64);
         self.texw.publish();
