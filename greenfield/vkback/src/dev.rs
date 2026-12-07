@@ -423,7 +423,9 @@ fn init_async_queue(
         .initial_value(0);
     let async_timeline = unsafe { dev.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut st), None) }
         .unwrap_or(vk::Semaphore::null());
-    let enabled = crate::envc!("VKB_ASYNC_QUEUES").map_or(true, |v| v != "0");
+    // Opt-in only (`VKB_ASYNC_QUEUES=1`) until queue-family ownership transfer (QFOT) barriers
+    // and `umem` sparse-bind flushes are wired for `VK_SHARING_MODE_EXCLUSIVE` images.
+    let enabled = crate::envc!("VKB_ASYNC_QUEUES").is_ok_and(|v| v == "1");
     // Require a compute-capable queue because `record_fill_phases` runs compute detile dispatches
     // before buffer-to-image copies; transfer-only queues cannot dispatch compute shaders.
     let pool = if enabled && async_timeline != vk::Semaphore::null() {
