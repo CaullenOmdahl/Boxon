@@ -75,6 +75,20 @@ struct Home {
     copied: u64,
 }
 
+/// A typed 16-bit buffer view candidate that can be rebound as its raw `R16*_UINT` twin
+/// when a bound shader reads it through `half_views`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HalfSlot {
+    pub index: u32,
+    pub srv: bool,
+    pub base: u64,
+    pub rsize: u64,
+    pub first: u64,
+    pub num: u64,
+    pub stride: u32,
+    pub format: u32,
+}
+
 /// The homes, the slots that show them, and the ones read since the last op.
 #[derive(Default)]
 pub(crate) struct Homes {
@@ -86,6 +100,8 @@ pub(crate) struct Homes {
     due: Vec<Key>,
     /// Homes let go: (serial the timeline must pass, offset, span).
     later: Vec<(u64, u64, u64)>,
+    /// Typed 16-bit buffer views keyed by descriptor virtual address (`slot_addr`).
+    pub(crate) half_candidates: HashMap<u64, HalfSlot>,
 }
 
 impl Homes {

@@ -75,6 +75,28 @@ impl VulkanBackend {
             self.write_as_slot(index, 0);
         }
     }
+
+    /// Rebinds any 16-bit float/norm/sint typed buffer views referenced by `half_views` in `trs` to
+    /// their unsigned 16-bit integer twins (`R16*_UINT`) before recording a draw or dispatch.
+    pub(crate) fn apply_half_views(&mut self, stage: crate::Stage, trs: &[crate::shader::Translated]) {
+        if self.exact.half_candidates.is_empty() || trs.iter().all(|tr| tr.half_views.is_empty()) {
+            return;
+        }
+        for tr in trs {
+            for &(slot, dword) in &tr.half_views {
+                let Some(t) = self.rec.root_table(stage, u32::from(slot)) else {
+                    continue;
+                };
+                let slot_addr = t + u64::from(dword) * 4;
+                if let Some(c) = self.exact.half_candidates.get(&slot_addr).copied()
+                    && let Some(twin_fmt) = fmt::raw_u16_twin(c.format)
+                    && twin_fmt != c.format
+                {
+                    self.write_buffer_view(c.index, slot_addr, c.srv, c.base, c.rsize, twin_fmt, c.first, c.num, c.stride, false);
+                }
+            }
+        }
+    }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn write_buffer_view(&mut self, index: u32, slot_addr: u64, srv: bool, base: u64, rsize: u64, format: u32, first: u64, num: u64, stride: u32, raw: bool) {
         self.write_buffer_view_at(index, slot_addr, None, srv, base, rsize, format, first, num, stride, raw)
@@ -103,6 +125,11 @@ impl VulkanBackend {
         // form read null with the slot).
         let at = base + off;
         let kind = if srv { 0 } else { 1 };
+        if typed && fmt::raw_u16_twin(format).is_some_and(|twin| twin != format) {
+            self.exact.half_candidates.insert(slot_addr, exact::HalfSlot { index, srv, base, rsize, first, num, stride, format });
+        } else if !self.exact.half_candidates.is_empty() {
+            self.exact.half_candidates.remove(&slot_addr);
+        }
         if typed && at % self.texel_align() != 0 && at % self.view_align() == 0 {
             // A texel form off its alignment gets an exact copy, only where the view itself is
             // located: found now, not aside.
@@ -203,6 +230,9 @@ impl VulkanBackend {
         // A view of address 0 (a null CBV, an unset buffer view) reads as null, as the D3D12 path's
         // "buffer None"; returning without a write left the slot's previous descriptor in place.
         if addr == 0 {
+            if !self.exact.half_candidates.is_empty() {
+                self.exact.half_candidates.remove(&slot_addr);
+            }
             if entry != 0 {
                 stride_now(self);
             } else if had_buf {

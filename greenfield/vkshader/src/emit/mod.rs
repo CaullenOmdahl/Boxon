@@ -84,6 +84,7 @@ mod alike;
 mod bitcode;
 mod container;
 mod counted;
+mod halves;
 pub mod rules;
 #[cfg(all(test, windows))]
 mod cube_lod_tests;
@@ -133,6 +134,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use bitcode::pairs::with_wave_pairs;
+pub use halves::HalfView;
 pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_rdna, set_vkback_host, VKBACK_RAW_VIEWS};
 pub use rect::rect_list_gs;
@@ -467,6 +469,8 @@ pub struct HostShader {
     pub root_uavs: Vec<u8>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
+    /// Root-table descriptors read via raw 16-bit integer typed views (`R16*_UINT` twins).
+    pub half_views: Vec<HalfView>,
     /// Why lane branches the console's wave runs for every lane (a scalar written in them that a
     /// join mixes, a lane write or read by number: [`lower::scalar_splits`]) stayed per lane:
     /// lanes that skipped such a region read their old scalars and lose its lane writes. `None`:
@@ -1222,6 +1226,7 @@ fn emit_program_plain(
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
+        half_views: l.half_views,
         kept_per_lane: None,
     };
     Ok((shader, wave_size))
@@ -2225,6 +2230,7 @@ mod tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
             kept_per_lane: None,
         };
         let file = |var: &str, stage| {
@@ -2238,6 +2244,7 @@ mod tests {
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
+                half_views: Vec::new(),
                 kept_per_lane: None,
             })
         };
@@ -2861,6 +2868,7 @@ mod tests {
             root_srvs: l.root_srvs,
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
             kept_per_lane: None,
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
@@ -3004,6 +3012,7 @@ mod tests {
             root_srvs: l.root_srvs,
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
             kept_per_lane: None,
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
@@ -3152,6 +3161,7 @@ mod tests {
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
+                half_views: Vec::new(),
                 kept_per_lane: None,
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
@@ -3605,6 +3615,7 @@ mod barycentric_tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
             kept_per_lane: None,
         };
         validate(&vs);

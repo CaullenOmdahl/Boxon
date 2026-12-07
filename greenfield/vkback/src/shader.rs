@@ -45,6 +45,8 @@ pub struct Translated {
     /// name, index, register, system value), for the pipeline's vertex input. Kept in the meta
     /// (`vs_inputs`) when the shader is translated, so the renderer needs no container.
     pub inputs: Option<Vec<(String, u32, u32, u32)>>,
+    /// Root-table descriptors read via raw 16-bit integer typed views (`R16*_UINT` twins): `(slot, dword)`.
+    pub half_views: Vec<(u8, u32)>,
     /// Why lane branches the console runs for every lane stayed per lane in this translation
     /// (translate-dir's meta `kept_per_lane`, boxon-vkshader `HostShader::kept_per_lane`): counted
     /// when a pipeline is made with it (lib.rs, rule 32).
@@ -241,7 +243,15 @@ fn parse(stage: &str, meta: &[u8]) -> Result<Translated, String> {
             })
             .collect()
     });
-    Ok(Translated { spirv: vec![], stage: stage.to_owned(), user_words, user_dwords, roots, static_samplers: samplers_len(&meta), samplers, push_base: push_base_of(stage), threads, waves: Waves::from_meta(&meta), inputs, kept_per_lane: meta["kept_per_lane"].as_str().map(str::to_owned) })
+    let half_views = meta["half_views"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|r| Some((u8::try_from(r[0].as_u64()?).ok()?, u32::try_from(r[1].as_u64()?).ok()?)))
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(Translated { spirv: vec![], stage: stage.to_owned(), user_words, user_dwords, roots, static_samplers: samplers_len(&meta), samplers, push_base: push_base_of(stage), threads, waves: Waves::from_meta(&meta), inputs, half_views, kept_per_lane: meta["kept_per_lane"].as_str().map(str::to_owned) })
 }
 
 /// The static samplers of a translation's meta (s0, s1, ... as translate-dir lists them).

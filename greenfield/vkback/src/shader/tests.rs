@@ -343,3 +343,11 @@ fn no_fingerprint_no_cache_folder() {
     assert!(cache_folder(&ok, &d.join("missing")).is_err());
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn half_views_meta_round_trip_parses_and_defaults_empty() {
+    assert!(parse("vertex", META.as_bytes()).unwrap().half_views.is_empty());
+    let with_halves = r#"{"stage":"CS","user_data":[[0,3,2,0]],"user_dwords":4,"root_cbvs":[],"root_srvs":[],"root_uavs":[],"root_indexed_views":[],"half_views":[[3,4],[5,12]],"static_samplers":0,"samplers":[]}"#;
+    let tr = parse("compute", with_halves.as_bytes()).unwrap();
+    assert_eq!(tr.half_views, vec![(3, 4), (5, 12)]);
+}

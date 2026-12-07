@@ -79,6 +79,8 @@ pub(crate) struct Lowered {
     pub root_uavs: Vec<u8>,
     pub user_data: Vec<UserData>,
     pub samplers: Vec<[u32; 4]>,
+    /// Root-table descriptors read via raw 16-bit integer typed views (`half_views`).
+    pub half_views: Vec<super::halves::HalfView>,
     /// The wave size the shader requires of the host, if any.
     pub wave_size: Option<u32>,
     /// Heap handles made with a non-uniform index.
@@ -417,6 +419,8 @@ struct Lower<'a> {
     /// With `exchange`: VGPR and mask values purely derived from wave-uniform scalars and
     /// constants ([`super::made`]), avoiding cross-half barriers when read via `v_readfirstlane`.
     made: super::made::Made,
+    /// Typed buffer format loads consumed strictly as raw 16-bit half/integer unpacks.
+    half_view_info: super::halves::Halves,
     /// With `exchange`: the wave ORs that only steer a loop over each lane's own bits, which
     /// a host wave takes over its own lanes wherever they stand ([`super::own_bits`]).
     own_bits: super::own_bits::OwnBits,
@@ -2020,6 +2024,7 @@ impl<'a> Lower<'a> {
             Some((_, false, all)) if !LOCAL_WAVES.get() => super::alike::find(p, x.st, all, &made),
             _ => HashSet::new(),
         };
+        let half_view_info = super::halves::find(p, x.native, x.res);
         Lower {
             s,
             x,
@@ -2100,6 +2105,7 @@ impl<'a> Lower<'a> {
             local_any: LOCAL_ANY.get(),
             uniform,
             made,
+            half_view_info,
             own_bits: match &exchange {
                 Some((_, false, _)) if !LOCAL_WAVES.get() && own_bits_on() => {
                     super::own_bits::find(p, x.st, crate::env_var_os("BOXON_WAVE_WHY").is_some())
@@ -2904,6 +2910,7 @@ impl<'a> Lower<'a> {
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
+            half_views: self.half_view_info.views,
         })
     }
 
@@ -13216,6 +13223,7 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
+        let half_view = typed && !store && self.half_view_info.sites.contains(&site);
         let r = if typed {
             if *offen || matches!(off, V::Inst(_)) || *offset != 0 {
                 return Err("a typed buffer load at an offset");
@@ -13223,16 +13231,28 @@ impl<'a> Lower<'a> {
             if uav {
                 self.s.flags |= flags::TYPED_UAV_LOADS;
             }
-            let h = self.handle(site, src, false, (10 | u, 0x409))?;
+            let comp_ty = if half_view { 0x405 } else { 0x409 };
+            let h = self.handle(site, src, false, (10 | u, comp_ty))?;
             let index = index.unwrap_or(self.s.m.i32(0));
-            self.s.op(
-                c,
-                "bufferLoad.f32",
-                Attr::ReadOnly,
-                self.s.t.res_ret,
-                68,
-                &[h, index, iu],
-            )
+            if half_view {
+                self.s.op(
+                    c,
+                    "bufferLoad.i32",
+                    Attr::ReadOnly,
+                    self.s.t.res_ret_i32,
+                    68,
+                    &[h, index, iu],
+                )
+            } else {
+                self.s.op(
+                    c,
+                    "bufferLoad.f32",
+                    Attr::ReadOnly,
+                    self.s.t.res_ret,
+                    68,
+                    &[h, index, iu],
+                )
+            }
         } else {
             let mask = self.s.m.i8((1u8 << count) - 1);
             let align = self.s.m.i32(4);
@@ -13284,16 +13304,20 @@ impl<'a> Lower<'a> {
         if d16 {
             // Two f16 channels per VGPR (an odd last high half 0); the low
             // 16 bits of an integer view's (see the stores above).
-            let integer = if typed { self.integer_view(src)? } else { None };
+            let integer = if typed && !half_view { self.integer_view(src)? } else { None };
             let k16 = self.s.m.i32(16);
             let i32t = self.s.t.i32;
             for k in 0..count.div_ceil(2) {
                 let mut x = None;
                 for ch in (2 * k..(2 * k + 2).min(count)).rev() {
                     let f = self.s.m.extract(c, r, ch);
-                    let mut h = self
-                        .s
-                        .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]);
+                    let mut h = if half_view {
+                        let low = self.s.m.i32(0xFFFF);
+                        self.s.m.bin(c, Bin::And, f, low)
+                    } else {
+                        self.s
+                            .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f])
+                    };
                     if let Some((int, _)) = integer {
                         let bits = self.as_int(f);
                         let low = self.s.m.i32(0xFFFF);
@@ -13314,7 +13338,7 @@ impl<'a> Lower<'a> {
         }
         for k in 0..count {
             let x = self.s.m.extract(c, r, k);
-            let x = self.as_int(x);
+            let x = if half_view { x } else { self.as_int(x) };
             self.write(inst, Reg::V(reg + k as u8), x, guard);
         }
         Ok(())

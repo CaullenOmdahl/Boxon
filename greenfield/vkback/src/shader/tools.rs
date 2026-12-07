@@ -257,6 +257,13 @@ fn format_meta_json(s: &boxon_vkshader::emit::HostShader, threads: Option<[u32; 
         })
         .collect::<Vec<_>>()
         .join(",");
+    write!(o, "],\"half_views\":[").unwrap();
+    o += &s
+        .half_views
+        .iter()
+        .map(|v| format!("[{},{}]", v.slot, v.dword))
+        .collect::<Vec<_>>()
+        .join(",");
     write!(o, "],\"static_samplers\":{},\"samplers\":[", s.static_samplers.len()).unwrap();
     o += &s
         .static_samplers

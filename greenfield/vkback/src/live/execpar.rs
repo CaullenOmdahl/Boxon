@@ -651,6 +651,9 @@ impl Live {
                 self.be.pf_count("execpar: fallback: res/pipe (count only)");
                 return None;
             }
+            if !self.be.exact.half_candidates.is_empty() && self.be.built.get(&p).is_some_and(|b| b.trs.iter().any(|t| !t.half_views.is_empty())) {
+                return None;
+            }
             if flags != 0 {
                 let Some(built) = self.be.built.get(&p) else {
                     self.be.pf_count("execpar: fallback: res/pipe (count only)");

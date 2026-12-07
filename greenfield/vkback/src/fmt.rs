@@ -262,6 +262,17 @@ pub fn view_kind(f: u32) -> u32 {
     }
 }
 
+/// Unsigned 16-bit integer DXGI twin format for typed buffer views bound as 16-bit float/norm/sint
+/// formats when shaders consume their channels as raw 16-bit bit patterns (`half_views`).
+pub fn raw_u16_twin(f: u32) -> Option<u32> {
+    match f {
+        10 | 11 | 12 | 13 | 14 => Some(12), // R16G16B16A16_{FLOAT,UNORM,UINT,SNORM,SINT} -> R16G16B16A16_UINT
+        34 | 35 | 36 | 37 | 38 => Some(36), // R16G16_{FLOAT,UNORM,UINT,SNORM,SINT} -> R16G16_UINT
+        54 | 56 | 57 | 58 | 59 => Some(57), // R16_{FLOAT,UNORM,UINT,SNORM,SINT} -> R16_UINT
+        _ => None,
+    }
+}
+
 /// Integer colour formats (UINT or SINT channels). Vulkan offers no COLOR_ATTACHMENT_BLEND for them,
 /// so a pipeline must not blend into one (VUID-VkGraphicsPipelineCreateInfo-renderPass-06041). Agrees
 /// with `is_integer` (boxon-gpu-vk pipeline/host.rs:132 `integer_format`) on every typed DXGI format
@@ -356,6 +367,25 @@ mod tests {
         assert_eq!(view_kind(64), VIEW_INTEGER | VIEW_SIGNED, "R8_SINT");
         assert_eq!(view_kind(10), 0, "R16G16B16A16_FLOAT");
         assert_eq!(view_kind(58), 0, "R16_SNORM");
+    }
+
+    #[test]
+    fn raw_u16_twin_maps_16bit_formats_to_unsigned_int_twins() {
+        for f in [10, 11, 12, 13, 14] {
+            assert_eq!(raw_u16_twin(f), Some(12));
+            assert_eq!(dxgi(raw_u16_twin(f).unwrap(), false).unwrap().0, F::R16G16B16A16_UINT);
+        }
+        for f in [34, 35, 36, 37, 38] {
+            assert_eq!(raw_u16_twin(f), Some(36));
+            assert_eq!(dxgi(raw_u16_twin(f).unwrap(), false).unwrap().0, F::R16G16_UINT);
+        }
+        for f in [54, 56, 57, 58, 59] {
+            assert_eq!(raw_u16_twin(f), Some(57));
+            assert_eq!(dxgi(raw_u16_twin(f).unwrap(), false).unwrap().0, F::R16_UINT);
+        }
+        for non16 in [0, 2, 28, 39, 41, 42, 61] {
+            assert_eq!(raw_u16_twin(non16), None);
+        }
     }
 
     #[test]
