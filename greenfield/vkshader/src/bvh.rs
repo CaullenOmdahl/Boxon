@@ -106,6 +106,64 @@ pub const RETURN_BARYCENTRICS: u32 = 1 << 24;
 /// structure.
 pub const DESCRIPTOR_TYPE: u32 = 8;
 
+/// Hard upper bound on `rayQueryProceedEXT` iterations before aborting traversal,
+/// preventing GPU TDR hangs on degenerate or cyclic acceleration structures.
+pub const RAY_PROCEED_LIMIT: u32 = 4096;
+
+/// Returns `true` only if `origin`, `direction`, and `[t_min, t_max]` are all finite,
+/// non-negative (`t_min >= 0.0`, `t_max >= t_min`), and have a non-zero direction vector.
+/// Hardware `VK_KHR_ray_query` callers skip initialization and return miss when `false`.
+pub fn is_finite_ray(origin: [f32; 3], direction: [f32; 3], t_min: f32, t_max: f32) -> bool {
+    let finite_vec = |v: [f32; 3]| v.iter().all(|x| x.is_finite());
+    let non_zero_dir = direction[0] != 0.0 || direction[1] != 0.0 || direction[2] != 0.0;
+    finite_vec(origin)
+        && finite_vec(direction)
+        && non_zero_dir
+        && t_min.is_finite()
+        && t_max.is_finite()
+        && t_min >= 0.0
+        && t_max >= t_min
+}
+
+/// CPU reference tracker for bounded `rayQueryProceedEXT` iteration (`RAY_PROCEED_LIMIT`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RayProceedGuard {
+    steps: u32,
+    limit: u32,
+    aborted: bool,
+}
+
+impl Default for RayProceedGuard {
+    fn default() -> Self {
+        Self::new(RAY_PROCEED_LIMIT)
+    }
+}
+
+impl RayProceedGuard {
+    pub fn new(limit: u32) -> Self {
+        Self { steps: 0, limit, aborted: false }
+    }
+
+    /// Advances one traversal iteration. Returns `false` and marks `aborted()` once `limit`
+    /// steps are reached so the caller terminates the ray query.
+    pub fn step(&mut self) -> bool {
+        if self.aborted || self.steps >= self.limit {
+            self.aborted = true;
+            return false;
+        }
+        self.steps += 1;
+        true
+    }
+
+    pub fn steps(&self) -> u32 {
+        self.steps
+    }
+
+    pub fn aborted(&self) -> bool {
+        self.aborted
+    }
+}
+
 /// The ray as the instruction takes it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Ray {
@@ -788,5 +846,29 @@ pub(crate) mod tests {
                 assert_eq!(h.3, base.3, "facing, axis {axis} flip {flip}");
             }
         }
+    }
+
+    #[test]
+    fn finite_ray_rejects_nan_inf_zero_dir_and_bad_bounds() {
+        assert!(is_finite_ray([0.0, 1.0, 2.0], [0.0, 0.0, 1.0], 0.0, 100.0));
+        assert!(!is_finite_ray([f32::NAN, 0.0, 0.0], [0.0, 0.0, 1.0], 0.0, 100.0));
+        assert!(!is_finite_ray([0.0, 0.0, 0.0], [f32::INFINITY, 0.0, 1.0], 0.0, 100.0));
+        assert!(!is_finite_ray([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 0.0, 100.0));
+        assert!(!is_finite_ray([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], -0.1, 100.0));
+        assert!(!is_finite_ray([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 10.0, 5.0));
+        assert!(!is_finite_ray([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 0.0, f32::NAN));
+    }
+
+    #[test]
+    fn ray_proceed_guard_aborts_at_limit() {
+        let mut guard = RayProceedGuard::default();
+        assert_eq!(RAY_PROCEED_LIMIT, 4096);
+        for _ in 0..RAY_PROCEED_LIMIT {
+            assert!(guard.step());
+            assert!(!guard.aborted());
+        }
+        assert_eq!(guard.steps(), RAY_PROCEED_LIMIT);
+        assert!(!guard.step());
+        assert!(guard.aborted());
     }
 }

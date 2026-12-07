@@ -20,6 +20,7 @@ pub mod tape;
 mod cbpool;
 mod desccheck;
 pub mod dev;
+pub mod rtas;
 pub mod tmem;
 pub mod fmt;
 pub mod shader;
