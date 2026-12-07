@@ -4,7 +4,56 @@
 
 use crate::*;
 
+/// Encodes one `VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR` descriptor (`tlas_addr == 0` -> null).
+pub(crate) fn as_blob(dbx: &ash::ext::descriptor_buffer::Device, dsz: u64, tlas_addr: u64) -> crate::Blob {
+    let mut out = crate::Blob::new(dsz);
+    let g = vk::DescriptorGetInfoEXT::default()
+        .ty(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
+        .data(vk::DescriptorDataEXT { acceleration_structure: tlas_addr });
+    unsafe { dbx.get_descriptor(&g, &mut out) };
+    out
+}
+
 impl VulkanBackend {
+    /// Initializes every slot of binding 7 (`AS_BINDING`) with the null AS descriptor.
+    pub(crate) fn null_fill_as(&mut self) -> Result<(), String> {
+        let Some((boff, dsz, cnt)) = self.rtas.desc_layout() else {
+            return Ok(());
+        };
+        let blob = as_blob(&self.dbx, dsz, 0);
+        let total = u64::from(cnt) * dsz;
+        let db = self.dbuf0.buf;
+        if blob.iter().all(|&b| b == 0) {
+            return self.one_shot_timed(|cb| unsafe { self.vk.cmd_fill_buffer(cb, db, boff, total, 0) });
+        }
+        let sz = blob.len() as u64;
+        let chunk = (STAGE_SIZE / sz) * sz;
+        let mut done = 0;
+        while done < total {
+            let n = chunk.min(total - done);
+            for i in 0..(n / sz) {
+                unsafe { std::ptr::copy_nonoverlapping(blob.as_ptr(), self.stage.ptr.add((i * sz) as usize), sz as usize) };
+            }
+            let sb = self.stage.buf;
+            self.one_shot_timed(|cb| unsafe {
+                self.vk.cmd_copy_buffer(cb, sb, db, &[vk::BufferCopy { src_offset: 0, dst_offset: boff + done, size: n }])
+            })?;
+            done += n;
+        }
+        Ok(())
+    }
+
+    /// Writes `tlas_addr` (0 = null) to binding 7 (`AS_BINDING`) at heap slot `index`.
+    pub(crate) fn write_as_slot(&mut self, index: u32, tlas_addr: u64) {
+        let Some((boff, dsz, cnt)) = self.rtas.desc_layout() else {
+            return;
+        };
+        if index >= cnt {
+            return;
+        }
+        let blob = as_blob(&self.dbx, dsz, tlas_addr);
+        self.queue_write(self.dbuf0.buf, boff + u64::from(index) * dsz, &blob);
+    }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn write_buffer_view(&mut self, index: u32, slot_addr: u64, srv: bool, base: u64, rsize: u64, format: u32, first: u64, num: u64, stride: u32, raw: bool) {
         self.write_buffer_view_at(index, slot_addr, None, srv, base, rsize, format, first, num, stride, raw)
@@ -58,16 +107,8 @@ impl VulkanBackend {
         let eff_at = if rt_on { at } else { 0 };
         self.view_addr.insert(slot_addr, eff_at);
         self.rtas.register_structure_view(index, eff_at, self.present_no);
-        if eff_at != 0 {
-            if let (Some(accel_fn), Some(tm)) = (self.accel_fn.as_ref(), self.tm.as_ref()) {
-                const LIFT_WINDOW_BYTES: usize = 4096;
-                if tm.is_committed(eff_at, LIFT_WINDOW_BYTES as u64) {
-                    // SAFETY: `tm.is_committed` guarantees `[eff_at, eff_at + LIFT_WINDOW_BYTES)` is mapped.
-                    let slice = unsafe { std::slice::from_raw_parts(eff_at as *const u8, LIFT_WINDOW_BYTES) };
-                    let _ = self.rtas.try_lift_guest_structure(&self.d, accel_fn, index, eff_at, slice, self.present_no, self.serial + 1);
-                }
-            }
-        }
+        let tlas_addr = if eff_at != 0 { self.rtas.tlas_address_for(eff_at).unwrap_or(0) } else { 0 };
+        self.write_as_slot(index, tlas_addr);
         let st = self.strides.as_ref().map(|b| b.buf).filter(|_| u64::from(index) < SLOT_STRIDES_COUNT);
         if let Some(st) = st {
             // The entries `slot_reset` owed are these.

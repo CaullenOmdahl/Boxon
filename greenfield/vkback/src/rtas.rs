@@ -190,6 +190,8 @@ pub struct StructureViewBinding {
 pub struct RtasPool {
     immutable_blas: HashMap<BlasKey, BlasEntry>,
     structure_views: HashMap<u32, StructureViewBinding>,
+    guest_tlas: HashMap<u64, u64>,
+    desc_layout: Option<(u64, u64, u32)>,
     slot_tlas: HashMap<u32, gpu_build::BuiltAs>,
     retired: Vec<(u64, vk::AccelerationStructureKHR, vk::Buffer, vk::DeviceMemory)>,
     pub scratch_min_alignment: u64,
@@ -268,6 +270,27 @@ impl RtasPool {
             binding.tlas_device_address = addr;
         }
         Some(addr)
+    }
+
+    pub(crate) fn set_desc_layout(&mut self, boff: u64, dsz: u64, count: u32) {
+        self.desc_layout = (dsz > 0 && count > 0).then_some((boff, dsz, count));
+    }
+
+    pub(crate) fn desc_layout(&self) -> Option<(u64, u64, u32)> {
+        self.desc_layout
+    }
+
+    #[allow(dead_code)] // Populated by XboxBvhBuilder TLAS builds in Phase 2 (#61).
+    pub(crate) fn register_guest_tlas(&mut self, guest_va: u64, tlas_device_address: u64) {
+        if guest_va == 0 || tlas_device_address == 0 {
+            self.guest_tlas.remove(&guest_va);
+        } else {
+            self.guest_tlas.insert(guest_va, tlas_device_address);
+        }
+    }
+
+    pub(crate) fn tlas_address_for(&self, guest_va: u64) -> Option<u64> {
+        self.guest_tlas.get(&guest_va).copied()
     }
 
     /// Number of currently tracked non-null guest structure SRV slots.
@@ -550,5 +573,19 @@ mod tests {
         assert_eq!(pool.active_structure_views(), 2);
         pool.register_structure_view(42, 0, 13);
         assert_eq!(pool.active_structure_views(), 1);
+    }
+
+    #[test]
+    fn guest_tlas_and_desc_layout_roundtrip() {
+        let mut pool = RtasPool::new(256);
+        assert_eq!(pool.desc_layout(), None);
+        pool.set_desc_layout(0x4000, 16, 4096);
+        assert_eq!(pool.desc_layout(), Some((0x4000, 16, 4096)));
+
+        assert_eq!(pool.tlas_address_for(0xdead_beef), None);
+        pool.register_guest_tlas(0xdead_beef, 0x1_0000_0000);
+        assert_eq!(pool.tlas_address_for(0xdead_beef), Some(0x1_0000_0000));
+        pool.register_guest_tlas(0xdead_beef, 0);
+        assert_eq!(pool.tlas_address_for(0xdead_beef), None);
     }
 }

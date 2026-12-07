@@ -9,6 +9,8 @@ use crate::shader::SamplerDesc;
 use crate::viewdesc;
 use ash::vk;
 
+pub(crate) const AS_BINDING: u32 = 7;
+
 pub struct Layout {
     pub sets: [vk::DescriptorSetLayout; 2],
     pub pipe: vk::PipelineLayout,
@@ -28,11 +30,20 @@ pub fn make(d: &Dev, heap_slots: u32) -> Result<Layout, String> {
         vk::DescriptorType::UNIFORM_BUFFER,
     ];
     let counts = crate::desc_counts(heap_slots);
-    let b0: Vec<_> = ty
+    let mut b0: Vec<_> = ty
         .iter()
         .enumerate()
         .map(|(i, t)| vk::DescriptorSetLayoutBinding::default().binding(i as u32).descriptor_type(*t).descriptor_count(counts[i]).stage_flags(all))
         .collect();
+    if crate::rtas::RtasPool::is_supported(d) {
+        b0.push(
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(AS_BINDING)
+                .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
+                .descriptor_count(heap_slots.max(crate::RAW_TWIN))
+                .stage_flags(all),
+        );
+    }
     // SAFETY: plain object creation on a live device; the create infos outlive the calls.
     unsafe {
         let l0 = d.dev.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(vk::DescriptorSetLayoutCreateFlags::DESCRIPTOR_BUFFER_EXT).bindings(&b0), None).map_err(e)?;
