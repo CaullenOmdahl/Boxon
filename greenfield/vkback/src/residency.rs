@@ -66,6 +66,32 @@ pub(crate) fn room_with_hysteresis(was_room: bool, ov: i64, og: i64, hysteresis:
     }
 }
 
+/// Computes `(idle_ms, to_free_bytes, max_evict)` for [`VulkanBackend::let_go_idle`], returning
+/// `None` when memory pressure is safely below both the buffered line and the 88% raw-VRAM
+/// threshold for gentle reclamation of long-idle unnamed textures.
+pub(crate) fn idle_evict_plan(
+    ov: i64,
+    og: i64,
+    raw_vram_usage: u64,
+    eff_vram_budget: u64,
+) -> Option<(u128, i64, usize)> {
+    let pct = (eff_vram_budget / 100) as i64;
+    let over = ov.max(og);
+    if over > 5 * pct {
+        return Some((1500, over + 5 * pct, 256));
+    }
+    if over >= -2 * pct && !(eff_vram_budget >= (20 << 30) && over < 0) {
+        return Some((5000, over + 5 * pct, if over > 0 { 256 } else { 64 }));
+    }
+    let high_water = eff_vram_budget.saturating_mul(88) / 100;
+    if eff_vram_budget > 0 && raw_vram_usage >= high_water {
+        let target = eff_vram_budget.saturating_mul(85) / 100;
+        let to_free = raw_vram_usage.saturating_sub(target).max(1) as i64;
+        return Some((5000, to_free, 128));
+    }
+    None
+}
+
 impl VulkanBackend {
     /// Makes the image of a texture let go or refused, if there is room (or `force`: a copy needs
     /// it). False if it has none.
@@ -159,7 +185,6 @@ impl VulkanBackend {
     /// They are retired once the GPU is past them and made again from title memory when a slot or
     /// a copy names them (`ensure_image`). `VKB_TEXTURE_SWEEP=0`: none go.
     pub(crate) fn let_go_idle(&mut self) {
-        const MAX_EVICT_PER_PRESENT: usize = 64;
         if self.arena.reclaim_empty(&self.d.dev, self.completed_serial()) > 0 {
             self.room_at.0 = std::time::Instant::now() - std::time::Duration::from_secs(1);
             self.life.gtt_room_at = None;
@@ -174,14 +199,9 @@ impl VulkanBackend {
         }
         self.life.sweep_at = Some(std::time::Instant::now());
         let Some((ov, og, budget)) = self.over_line() else { return };
-        let pct = (budget / 100) as i64;
-        let over = ov.max(og);
-        if over < -2 * pct || (budget >= (20 << 30) && over < 0) {
-            return;
-        }
+        let raw_vram_usage = self.tm.as_ref().map_or(0, |t| t.m.budget(umem::Kind::Vram).heap_usage);
+        let Some((ms, mut to_free, max_evict)) = idle_evict_plan(ov, og, raw_vram_usage, budget) else { return };
         let t0 = crate::tick::Tick::now();
-        let ms = if over <= 5 * pct { 5000 } else { 1500 };
-        let mut to_free = over + 5 * pct;
         let frame = self.frame_no;
         let mut idle: Vec<(std::time::Instant, u64)> = self
             .unnamed
@@ -189,9 +209,9 @@ impl VulkanBackend {
             .filter(|&(_, &(at, f))| frame.saturating_sub(f) >= 4 && at.elapsed().as_millis() >= ms)
             .map(|(&id, &(at, _))| (at, id))
             .collect();
-        if idle.len() > MAX_EVICT_PER_PRESENT {
-            idle.select_nth_unstable(MAX_EVICT_PER_PRESENT);
-            idle.truncate(MAX_EVICT_PER_PRESENT);
+        if idle.len() > max_evict {
+            idle.select_nth_unstable(max_evict);
+            idle.truncate(max_evict);
         }
         idle.sort_unstable();
         let mut evicted = false;
@@ -327,7 +347,7 @@ pub(crate) fn gtt_budget(tm: &crate::tmem::TitleMemory) -> umem::Budget {
 
 #[cfg(test)]
 mod tests {
-    use super::{compute_over_line, room_with_hysteresis, ROOM_HYSTERESIS};
+    use super::{compute_over_line, idle_evict_plan, room_with_hysteresis, ROOM_HYSTERESIS};
 
     const MIB: u64 = 1 << 20;
 
@@ -360,5 +380,22 @@ mod tests {
         assert!(!room_with_hysteresis(false, -(100 * MIB as i64), -1_000_000_000, ROOM_HYSTERESIS));
         assert!(!room_with_hysteresis(false, -ROOM_HYSTERESIS, -1_000_000_000, ROOM_HYSTERESIS));
         assert!(room_with_hysteresis(false, -ROOM_HYSTERESIS - 1, -ROOM_HYSTERESIS - 1, ROOM_HYSTERESIS));
+    }
+
+    #[test]
+    fn idle_evict_plan_reclaims_smoothly_above_88pct_and_scales_above_line() {
+        let budget = 14_000 * MIB;
+        let pct = (budget / 100) as i64;
+        // Under line and under 88% raw VRAM -> no eviction.
+        assert_eq!(idle_evict_plan(-5 * pct, -5 * pct, 11_000 * MIB, budget), None);
+        // Under buffered line due to arena_free, but raw VRAM >= 88% -> gentle 5s / 128-cap sweep.
+        assert_eq!(
+            idle_evict_plan(-5 * pct, -5 * pct, 13_000 * MIB, budget),
+            Some((5000, (13_000 * MIB - budget * 85 / 100) as i64, 128))
+        );
+        // Slightly over line -> 256 cap.
+        assert_eq!(idle_evict_plan(2 * pct, -pct, 13_500 * MIB, budget), Some((5000, 7 * pct, 256)));
+        // Well over line (> 5%) -> aggressive 1.5s / 256 cap.
+        assert_eq!(idle_evict_plan(6 * pct, -pct, 14_000 * MIB, budget), Some((1500, 11 * pct, 256)));
     }
 }
