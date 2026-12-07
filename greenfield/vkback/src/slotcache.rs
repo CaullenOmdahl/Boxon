@@ -36,6 +36,8 @@ pub struct Paged<T: Copy + Default + PartialEq> {
     fast_bytes: u64,
     fast: Box<[FastSlot<T>]>,
     extra_fast: Vec<FastRange<T>>,
+    last_ranges: Vec<(u64, u64)>,
+    last_ranges_set: bool,
 }
 
 /// Immutable `Send + Sync` snapshot of a [`Paged`] map (omits the `last` page cursor).
@@ -139,6 +141,8 @@ impl<T: Copy + Default + PartialEq> Default for Paged<T> {
             fast_bytes: 0,
             fast: Box::default(),
             extra_fast: Vec::new(),
+            last_ranges: Vec::new(),
+            last_ranges_set: false,
         }
     }
 }
@@ -159,6 +163,9 @@ impl<T: Copy + Default + PartialEq> Paged<T> {
     /// Installs flat O(1) arrays for the largest 32-byte view-heap range plus up to 3 secondary
     /// non-overlapping ranges, preserving any existing entries across transitions.
     pub fn set_fast_ranges(&mut self, ranges: &[(u64, u64)]) {
+        if self.last_ranges_set && self.last_ranges.as_slice() == ranges {
+            return;
+        }
         let mut valid: Vec<(u64, u64)> = ranges
             .iter()
             .copied()
@@ -170,6 +177,9 @@ impl<T: Copy + Default + PartialEq> Paged<T> {
             })
             .collect();
         if valid.is_empty() {
+            self.last_ranges.clear();
+            self.last_ranges.extend_from_slice(ranges);
+            self.last_ranges_set = true;
             return;
         }
         valid.sort_unstable_by(|a, b| (b.1 - b.0).cmp(&(a.1 - a.0)).then_with(|| a.0.cmp(&b.0)));
@@ -201,6 +211,9 @@ impl<T: Copy + Default + PartialEq> Paged<T> {
                 .zip(&selected[1..])
                 .all(|(cur, &(s, e))| cur.start == s && cur.bytes == e - s);
         if self.fast_start == p_start && self.fast_bytes == p_bytes && extra_matches {
+            self.last_ranges.clear();
+            self.last_ranges.extend_from_slice(ranges);
+            self.last_ranges_set = true;
             return;
         }
 
@@ -263,6 +276,9 @@ impl<T: Copy + Default + PartialEq> Paged<T> {
         self.fast_bytes = p_bytes;
         self.fast = flat;
         self.extra_fast = extra;
+        self.last_ranges.clear();
+        self.last_ranges.extend_from_slice(ranges);
+        self.last_ranges_set = true;
     }
 
     #[inline]
@@ -638,6 +654,10 @@ mod bits_tests {
 
         // Reconfiguring migrates secondary entries back to `pages`.
         c.set_fast_ranges(&[(h_big, h_big_end)]);
+        assert_eq!(c.get(h_sec + 32 * 5), [8, 8, 8]);
+        // Repeating the identical range slice hits the fast-path without dropping entries.
+        c.set_fast_ranges(&[(h_big, h_big_end)]);
+        assert_eq!(c.fast_holds(h_big + 32 * 3, [1, 1, 1]), (true, Some(3)));
         assert_eq!(c.get(h_sec + 32 * 5), [8, 8, 8]);
     }
 }

@@ -228,6 +228,11 @@ impl HotCounts {
     }
 
     #[inline]
+    pub fn add_write_view(&self, n: u64) {
+        self.write_view.set(self.write_view.get() + n);
+    }
+
+    #[inline]
     pub fn inc_pre_op(&self) {
         self.pre_op.set(self.pre_op.get() + 1);
     }
