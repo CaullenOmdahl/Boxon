@@ -394,36 +394,58 @@ impl Dev {
         let Some((_, queue, _)) = self.async_pool else {
             return Err(vk::Result::ERROR_FEATURE_NOT_PRESENT);
         };
-        let bind_w = self.keep.as_deref().and_then(|m| m.bind_wait());
-        let _aq = umem::lockwait::lock(&ASYNC_QUEUE).unwrap_or_else(|p| p.into_inner());
-        let (mut ws, mut wv, mut wst) = (Vec::new(), Vec::new(), Vec::new());
-        if let Some((s, v, st)) = wait {
-            ws.push(s);
-            wv.push(v);
-            wst.push(st);
-        }
-        if let Some((bs, bv)) = bind_w {
-            ws.push(bs);
-            wv.push(bv);
-            wst.push(vk::PipelineStageFlags::ALL_COMMANDS);
-        }
-        let ss = [self.async_timeline];
-        let sv = [signal_val];
-        let mut tsi = vk::TimelineSemaphoreSubmitInfo::default()
-            .wait_semaphore_values(&wv)
-            .signal_semaphore_values(&sv);
-        let si = vk::SubmitInfo::default()
-            .wait_semaphores(&ws)
-            .wait_dst_stage_mask(&wst)
-            .command_buffers(cbs)
-            .signal_semaphores(&ss)
-            .push_next(&mut tsi);
-        unsafe { self.dev.queue_submit(queue, &[si], vk::Fence::null()) }?;
-        if let Some(m) = self.keep.as_deref() {
-            m.async_reader_submitted(signal_val);
-        }
-        Ok(())
+        submit_async_timeline_on(
+            &self.dev,
+            queue,
+            self.async_timeline,
+            self.keep.as_deref(),
+            cbs,
+            wait,
+            signal_val,
+        )
     }
+}
+
+/// Submits `cbs` onto the dedicated async compute `queue` with `umem` sparse-bind and
+/// optional timeline wait ordering, signalling `(async_timeline, signal_val)`.
+pub(crate) fn submit_async_timeline_on(
+    dev: &Device,
+    queue: vk::Queue,
+    async_timeline: vk::Semaphore,
+    keep: Option<&umem::Memory>,
+    cbs: &[vk::CommandBuffer],
+    wait: Option<(vk::Semaphore, u64, vk::PipelineStageFlags)>,
+    signal_val: u64,
+) -> ash::prelude::VkResult<()> {
+    let bind_w = keep.and_then(|m| m.bind_wait());
+    let _aq = umem::lockwait::lock(&ASYNC_QUEUE).unwrap_or_else(|p| p.into_inner());
+    let (mut ws, mut wv, mut wst) = (Vec::new(), Vec::new(), Vec::new());
+    if let Some((s, v, st)) = wait {
+        ws.push(s);
+        wv.push(v);
+        wst.push(st);
+    }
+    if let Some((bs, bv)) = bind_w {
+        ws.push(bs);
+        wv.push(bv);
+        wst.push(vk::PipelineStageFlags::ALL_COMMANDS);
+    }
+    let ss = [async_timeline];
+    let sv = [signal_val];
+    let mut tsi = vk::TimelineSemaphoreSubmitInfo::default()
+        .wait_semaphore_values(&wv)
+        .signal_semaphore_values(&sv);
+    let si = vk::SubmitInfo::default()
+        .wait_semaphores(&ws)
+        .wait_dst_stage_mask(&wst)
+        .command_buffers(cbs)
+        .signal_semaphores(&ss)
+        .push_next(&mut tsi);
+    unsafe { dev.queue_submit(queue, &[si], vk::Fence::null()) }?;
+    if let Some(m) = keep {
+        m.async_reader_submitted(signal_val);
+    }
+    Ok(())
 }
 
 fn init_async_queue(
@@ -435,10 +457,10 @@ fn init_async_queue(
         .initial_value(0);
     let async_timeline = unsafe { dev.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut st), None) }
         .unwrap_or(vk::Semaphore::null());
-    // Hardened (`umem` sparse-bind/async-reader waits, dual-timeline `fill_ring` retirement, and
-    // `vkback-submit` batch-merge flush), but kept opt-in (`VKB_ASYNC_QUEUES=1`) until the guest
-    // world-entry crash (`boxon-image+0x23cf683`, issue #102) is root-caused.
-    let enabled = crate::envc!("VKB_ASYNC_QUEUES").is_ok_and(|v| v == "1");
+    // Async compute queue offload (`VKB_ASYNC_QUEUES=0` opts out): ordered behind prior
+    // main-queue submissions via `queue_call`, with `umem` sparse-bind/async-reader waits and
+    // dual-timeline `fill_ring` retirement (issue #102).
+    let enabled = !crate::envc!("VKB_ASYNC_QUEUES").is_ok_and(|v| v == "0");
     // Require a compute-capable queue because `record_fill_phases` runs compute detile dispatches
     // before buffer-to-image copies; transfer-only queues cannot dispatch compute shaders.
     let pool = if enabled && async_timeline != vk::Semaphore::null() {

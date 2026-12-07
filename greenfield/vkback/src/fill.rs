@@ -746,7 +746,7 @@ impl VulkanBackend {
     /// Offloads sampled-texture fills onto the dedicated async compute queue when no pending
     /// graphics setup barriers/clears remain for the batch, chaining via timeline semaphores.
     pub(crate) fn submit_async_fills(&mut self, work: &[FillWork]) -> Result<bool, String> {
-        let Some((apool, _, _)) = self.d.async_pool else {
+        let Some((apool, aqueue, _)) = self.d.async_pool else {
             return Ok(false);
         };
         if work.is_empty()
@@ -754,6 +754,7 @@ impl VulkanBackend {
             || self.submitter.is_none()
             || !self.batch
             || self.setup.is_some()
+            || !self.setup_fills.is_empty()
             || !self.setup_temps.is_empty()
             || self.texw.has_pending_img_setup()
             || !work.iter().all(|w| w.sampled)
@@ -775,6 +776,7 @@ impl VulkanBackend {
             record_async_copies(&self.d.dev, cb, work);
             self.d.dev.end_command_buffer(cb).map_err(|e| e.to_string())?;
         }
+        self.flush_held();
         self.async_serial += 1;
         let next = self.async_serial;
         let wait = (self.serial > 0).then_some((
@@ -782,11 +784,18 @@ impl VulkanBackend {
             self.serial,
             vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
         ));
-        if let Err(e) = self.d.submit_async_timeline(&[cb], wait, next) {
-            unsafe { self.d.dev.free_command_buffers(apool, &[cb]) };
-            self.async_serial -= 1;
-            return Err(e.to_string());
-        }
+        let (dev, async_timeline, keep) = (self.d.dev.clone(), self.d.async_timeline, self.d.keep.clone());
+        self.queue_call(Box::new(move || {
+            let _ = crate::dev::submit_async_timeline_on(
+                &dev,
+                aqueue,
+                async_timeline,
+                keep.as_deref(),
+                &[cb],
+                wait,
+                next,
+            );
+        }));
         self.async_wait_pending.set(next);
         self.async_inflight.push((next, cb));
         if let Some((_, r)) = self.fill_ring.as_mut() {
@@ -920,7 +929,7 @@ fn record_async_copies(dev: &ash::Device, cb: vk::CommandBuffer, work: &[FillWor
         dev.cmd_pipeline_barrier(
             cb,
             vk::PipelineStageFlags::TRANSFER,
-            vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
             vk::DependencyFlags::empty(),
             &b,
             &[],
