@@ -25,14 +25,47 @@
 
 ## Benchmarks
 
-> **Reference Rig:** `CachyOS Linux` · Custom Wine + Mesa RADV · `AMD Radeon RX 6800 16 GB (RDNA2)` · `Ryzen 9 5900X` · `62 GiB RAM`
-> **Profile:** Direct Vulkan (`vkback` + `umem`) · `series-x` · `3840×2160` @ `0.67×` render scale · software BVH **RT ON**
+> **Reference Rig:** `CachyOS Linux` · Custom Wine + Mesa RADV · `AMD Radeon RX 6800 16 GB (RDNA2)` · `Ryzen 9 5900X` · `62 GiB RAM` · Direct Vulkan (`vkback` + `umem`)
 
-| Mean | Median (p50) | p95 | p99 | 1% Low | VRAM |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **`21.3 FPS`** (`47.0 ms`) | **`24.8 FPS`** (`40.4 ms`) | `97.4 ms` | `175.4 ms` | **`4.43 FPS`** (`225.8 ms`) | `13.3 / 14.2 GB` |
+| Preset | Mean | Median (p50) | p95 | p99 | 1% Low | VRAM |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Bare** | `—` | `—` | `—` | `—` | `—` | `—` |
+| **Series S** | `—` | `—` | `—` | `—` | `—` | `—` |
+| **Series X** | **`21.3 FPS`** (`47.0 ms`) | **`24.8 FPS`** (`40.4 ms`) | `97.4 ms` | `175.4 ms` | **`4.43 FPS`** (`225.8 ms`) | `13.3 / 14.2 GB` |
+| **Max** | `—` | `—` | `—` | `—` | `—` | `—` |
 
 `<0.5 s` warm PSO cache · `0.0 s` shader stalls · `0` dropped lists
+
+### Frame Time Breakdown (Series X)
+
+```mermaid
+xychart-beta
+    title "Steady 60-Frame Budget (41.7 ms/f median)"
+    x-axis ["GPU / Sync", "Descriptor Slots", "List Recording", "Texture Refills", "Present / Signal"]
+    y-axis "ms per frame" 0 --> 20
+    bar [17.4, 9.2, 5.7, 4.7, 4.7]
+```
+
+| Stage | ms / frame | Share | Subsystem |
+| :--- | :--- | :--- | :--- |
+| **GPU / Sync / Title** | **`17.4 ms`** | `41.7%` | RADV GPU execution & frame pacing |
+| **Descriptor Slots** | **`9.2 ms`** | `22.1%` | `SlotPrepPool` prep, `commit`, `fast_serial` |
+| **List Recording** | **`5.7 ms`** | `13.7%` | `execpar` Stage 1–3 list translation |
+| **Texture Refills** | **`4.7 ms`** | `11.3%` | `TexWatch` write-watch + `refresh_dirty` |
+| **Present / Signal / Other** | **`4.7 ms`** | `11.3%` | Swapchain blit, `vkQueuePresent`, `Signal` |
+
+Overlapped off-thread work (outside `vkback-live` critical path): `liststage` `11.9 ms/f` · `descjob` `5.7 ms/f` · `tape` replay `4.3 ms/f`
+
+### Benchmark Preset Standards
+
+| Preset | Console | Output / `render_scale` | `rt_enabled` | `mip_drop` | `shadow_scale` | `streaming_budget_mb` |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Bare** | `series-s` | `1920×1080` @ `0.50×` | `false` | `2` | `half` | `1024` |
+| **Series S** | `series-s` | `1920×1080` @ `1.00×` | `false` | `0` | `native` | `auto` |
+| **Series X** | `series-x` | `3840×2160` @ `0.67×` | `true` | `0` | `native` | `auto` |
+| **Max** | `series-x` | `3840×2160` @ `1.00×` | `true` | `0` | `native` | `auto` |
+
+All presets run uncapped (`fps_limit = 0`) on Direct Vulkan (`vkback` + `umem`) with a warmed PSO cache.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="brand/readme/divider-dark.svg">
