@@ -120,6 +120,30 @@ struct PreClearCall {
     att: Option<ResolvedAtt>,
 }
 
+enum PreparedTexCopy {
+    BufToImg {
+        call_idx: u32,
+        src_buf: vk::Buffer,
+        dst_img: vk::Image,
+        region: vk::BufferImageCopy,
+    },
+    ImgToImg {
+        call_idx: u32,
+        src_img: vk::Image,
+        dst_img: vk::Image,
+        region: vk::ImageCopy,
+    },
+}
+
+impl PreparedTexCopy {
+    #[inline]
+    fn call_idx(&self) -> u32 {
+        match *self {
+            Self::BufToImg { call_idx, .. } | Self::ImgToImg { call_idx, .. } => call_idx,
+        }
+    }
+}
+
 struct TaskSpec<'a> {
     list_id: u64,
     calls: &'a [Rec],
@@ -128,6 +152,7 @@ struct TaskSpec<'a> {
     clamp_head_base: u64,
     targets: Vec<PreTargetCall>,
     clears: Vec<PreClearCall>,
+    tex_copies: Vec<PreparedTexCopy>,
     exact_reads: Vec<(u32, crate::exact::Key, u64)>,
 }
 
@@ -210,7 +235,7 @@ pub(super) fn precheck_one_list_slots(snap: &SlotScanSnap<'_>, cl: &ClosedList) 
         return SlotPre::Unchecked;
     }
     if cl.has_deduped_slot {
-        return SlotPre::Impure;
+        return SlotPre::HasMissOrSlow;
     }
     let slots = cl.dedup_slots.as_slice();
     if slots.is_empty() {
@@ -236,7 +261,7 @@ pub(super) fn precheck_one_list_slots(snap: &SlotScanSnap<'_>, cl: &ClosedList) 
         }
         let r = unsafe { slots.get_unchecked(i) };
         if !no_stale && snap.stale_words.contains_key(&r.addr) {
-            return SlotPre::Impure;
+            return SlotPre::HasMissOrSlow;
         }
         let off = r.addr.wrapping_sub(fstart);
         if off < fbytes && (off & 31) == 0 {
@@ -616,7 +641,7 @@ impl Live {
                 return None;
             }
         }
-        if self.be.exact.any_unordered_due() {
+        if !cl.slot_calls.is_empty() && self.be.exact.any_unordered_due() {
             self.be.pf_count("execpar: fallback: slots (count only)");
             return None;
         }
@@ -797,6 +822,65 @@ impl Live {
                         return None;
                     }
                 }
+                Entry::CopyTextureRegion => {
+                    let mut a = frame::rd::Rd::new(&c.args);
+                    let dst = a.bytes().and_then(TexLoc::parse);
+                    let (_x, _y, _z) = (a.u32(), a.u32(), a.u32());
+                    let src = a.bytes().and_then(TexLoc::parse);
+                    let src_box = a.bytes().and_then(frame::d3d::Box3::parse);
+                    let (Some(dst), Some(src)) = (dst, src) else {
+                        self.be.pf_count("execpar: fb: copy_tex_reg (count only)");
+                        return None;
+                    };
+                    if src_box.is_some_and(|bx| matches!(crate::copysub::box_extent(&bx), (0, _, _) | (_, 0, _) | (_, _, 0))) {
+                        self.be.pf_count("execpar: fb: copy_tex_reg (count only)");
+                        return None;
+                    }
+                    self.obj(dst.resource, c.seq);
+                    self.obj(src.resource, c.seq);
+                    match (dst.what, src.what) {
+                        (TexLocKind::Subresource(_), TexLocKind::Placed { offset, width, height, depth, row_pitch, format }) => {
+                            let dst_ok = self.be.images.contains_key(&dst.resource)
+                                && !self.be.twin_newer_any(dst.resource)
+                                && !self.be.texw.deferred.contains(&dst.resource);
+                            let src_buf = self.be.buffers.get(&src.resource).copied();
+                            let box_ok = src_box.is_none_or(|b| b.right <= width && b.bottom <= height && b.back <= depth.max(1));
+                            let foot_len = crate::copysub::footprint_len(format, width, height, depth, row_pitch);
+                            let span_ok = src_buf.is_some_and(|(base, _)| {
+                                self.be
+                                    .tm
+                                    .as_ref()
+                                    .and_then(|t| t.locate_span(base + offset, foot_len))
+                                    .is_some_and(|l| l.remaining >= foot_len)
+                            });
+                            if !dst_ok || row_pitch == 0 || !box_ok || !span_ok {
+                                self.be.pf_count("execpar: fb: copy_tex_reg (count only)");
+                                return None;
+                            }
+                        }
+                        (TexLocKind::Subresource(_), TexLocKind::Subresource(_)) => {
+                            let ok = match (self.be.images.get(&dst.resource), self.be.images.get(&src.resource)) {
+                                (Some(d), Some(s)) => {
+                                    d.depth == s.depth
+                                        && !d.depth
+                                        && !self.be.twin_newer_any(dst.resource)
+                                        && !self.be.twin_newer_any(src.resource)
+                                        && !self.be.texw.deferred.contains(&dst.resource)
+                                        && !self.be.texw.deferred.contains(&src.resource)
+                                }
+                                _ => false,
+                            };
+                            if !ok {
+                                self.be.pf_count("execpar: fb: copy_tex_reg (count only)");
+                                return None;
+                            }
+                        }
+                        _ => {
+                            self.be.pf_count("execpar: fb: copy_tex_reg (count only)");
+                            return None;
+                        }
+                    }
+                }
                 Entry::ResolveQueries => {
                     let mut a = frame::rd::Rd::new(&c.args);
                     let (_heap, kind, _first, count, buffer, offset) = (a.u64(), a.u32(), a.u32(), a.u32(), a.u64(), a.u64());
@@ -930,6 +1014,7 @@ impl Live {
 
         let mut pre_targets = Vec::new();
         let mut pre_clears = Vec::new();
+        let mut pre_tex_copies = Vec::new();
         for &cidx in &cl.special_calls {
             let c = &calls[cidx as usize];
             let seq = c.seq;
@@ -1079,6 +1164,74 @@ impl Live {
                         self.be.twin_copy_use(dst, src);
                     }
                 }
+                Entry::CopyTextureRegion => {
+                    let mut a = frame::rd::Rd::new(&c.args);
+                    let dst = a.bytes().and_then(TexLoc::parse).unwrap();
+                    let (x, y, z) = (a.u32(), a.u32(), a.u32());
+                    let src = a.bytes().and_then(TexLoc::parse).unwrap();
+                    let src_box = a.bytes().and_then(frame::d3d::Box3::parse);
+                    self.be.twin_copy_use(dst.resource, src.resource);
+                    self.be.used_now(src.resource);
+                    self.be.census_copy_dst(dst.resource);
+                    self.be.gpu_wrote(dst.resource);
+                    match (dst.what, src.what) {
+                        (TexLocKind::Subresource(n), TexLocKind::Placed { offset, width, height, depth, row_pitch, format }) => {
+                            let img = self.be.images[&dst.resource];
+                            let sub = crate::copysub::sub_layers(img.fmt, img.mips, img.layers, n);
+                            let bpp = crate::copysub::plane_texel_bytes(img.fmt, sub.aspect_mask)
+                                .or(fmt::dxgi(format, false).map(|f| f.1))
+                                .unwrap_or(img.bpp)
+                                .max(1);
+                            let (w, h, d) = src_box.map_or((width, height, depth), |b| crate::copysub::box_extent(&b));
+                            let mut corner = 0;
+                            if let Some(b) = src_box
+                                && (b.left, b.top, b.front) != (0, 0, 0)
+                            {
+                                let (fbc, fbytes) = fmt::dxgi(format, false).map_or((fmt::is_bc(img.fmt), bpp), |f| (fmt::is_bc(f.0), f.1));
+                                corner = crate::copysub::footprint_corner(fbc, fbytes, row_pitch, height, (b.left, b.top, b.front));
+                            }
+                            let base = self.be.buffers[&src.resource].0;
+                            let foot_len = crate::copysub::footprint_len(format, width, height, depth, row_pitch);
+                            let loc = self.be.tm.as_ref().unwrap().locate_span(base + offset, foot_len).unwrap();
+                            let region = vk::BufferImageCopy::default()
+                                .buffer_offset(loc.offset + corner)
+                                .buffer_row_length(if fmt::is_bc(img.fmt) { row_pitch / bpp * 4 } else { row_pitch / bpp })
+                                .buffer_image_height(height)
+                                .image_subresource(sub)
+                                .image_offset(vk::Offset3D { x: x as i32, y: y as i32, z: z as i32 })
+                                .image_extent(vk::Extent3D { width: w, height: h, depth: d.max(1) });
+                            pre_tex_copies.push(PreparedTexCopy::BufToImg {
+                                call_idx: cidx,
+                                src_buf: loc.buffer,
+                                dst_img: img.image,
+                                region,
+                            });
+                        }
+                        (TexLocKind::Subresource(dn), TexLocKind::Subresource(sn)) => {
+                            let (d, s) = (self.be.images[&dst.resource], self.be.images[&src.resource]);
+                            let e = |v: u32| (v >> (sn % s.mips)).max(1);
+                            let (w, h, dp) = match s.desc.dimension {
+                                4 => (e(s.desc.width as u32), e(s.desc.height), e(u32::from(s.desc.depth_or_array))),
+                                _ => (e(s.desc.width as u32), e(s.desc.height), 1),
+                            };
+                            let (bx, by, bz) = src_box.map_or((0, 0, 0), |b| (b.left, b.top, b.front));
+                            let (bw, bh, bd) = src_box.map_or((w, h, dp), |b| crate::copysub::box_extent(&b));
+                            let region = vk::ImageCopy::default()
+                                .src_subresource(crate::copysub::sub_layers(s.fmt, s.mips, s.layers, sn))
+                                .src_offset(vk::Offset3D { x: bx as i32, y: by as i32, z: bz as i32 })
+                                .dst_subresource(crate::copysub::sub_layers(d.fmt, d.mips, d.layers, dn))
+                                .dst_offset(vk::Offset3D { x: x as i32, y: y as i32, z: z as i32 })
+                                .extent(vk::Extent3D { width: bw, height: bh, depth: bd.max(1) });
+                            pre_tex_copies.push(PreparedTexCopy::ImgToImg {
+                                call_idx: cidx,
+                                src_img: s.image,
+                                dst_img: d.image,
+                                region,
+                            });
+                        }
+                        _ => unreachable!("validated in dry check"),
+                    }
+                }
                 Entry::ResolveQueries => {
                     let mut a = frame::rd::Rd::new(&c.args);
                     let (_heap, kind, _first, count, buffer, offset) = (a.u64(), a.u32(), a.u32(), a.u32(), a.u64(), a.u64());
@@ -1131,6 +1284,7 @@ impl Live {
             clamp_head_base,
             targets: pre_targets,
             clears: pre_clears,
+            tex_copies: pre_tex_copies,
             exact_reads,
         })
     }

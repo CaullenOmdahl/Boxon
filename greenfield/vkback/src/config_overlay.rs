@@ -109,6 +109,9 @@ static SAMPLER_EPOCH: AtomicU64 = AtomicU64::new(1);
 static SHARPEN_TENTHS: AtomicU8 = AtomicU8::new(0);
 static REFRESH_MB: AtomicU32 = AtomicU32::new(64);
 static MIP_DROP: AtomicU8 = AtomicU8::new(0);
+static SHADOW_SCALE_PCT: AtomicU8 = AtomicU8::new(100);
+static STREAMING_BUDGET_MB: AtomicU32 = AtomicU32::new(0);
+static RT_ENABLED: AtomicBool = AtomicBool::new(true);
 static RENDER_SCALE_BITS: AtomicU32 = AtomicU32::new((2.0_f32 / 3.0).to_bits());
 static RENDER_SCALE_OVERRIDDEN: AtomicBool = AtomicBool::new(false);
 static FPS_LIMIT: AtomicU32 = AtomicU32::new(u32::MAX);
@@ -217,6 +220,10 @@ fn ensure_init(s: &mut OverlayState) {
         RENDER_SCALE_BITS.store(sc.to_bits(), Ordering::Relaxed);
         RENDER_SCALE_OVERRIDDEN.store(true, Ordering::Relaxed);
     }
+    if let Ok(v) = std::env::var("BOXON_RT") {
+        let off = matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off");
+        RT_ENABLED.store(!off, Ordering::Relaxed);
+    }
 }
 
 fn apply_conf_text(s: &mut OverlayState, text: &str) {
@@ -245,6 +252,21 @@ fn apply_conf_text(s: &mut OverlayState, text: &str) {
             },
             "refresh_mb" => if let Ok(mb) = v.parse::<u32>() && REFRESH_MB_CHOICES.contains(&mb) { REFRESH_MB.store(mb, Ordering::Relaxed); },
             "mip_drop" => if let Ok(md) = v.parse::<u8>() { MIP_DROP.store(md.min(2), Ordering::Relaxed); },
+            "shadow_scale" => match v.to_ascii_lowercase().as_str() {
+                "half" | "50" => SHADOW_SCALE_PCT.store(50, Ordering::Relaxed),
+                "native" | "100" => SHADOW_SCALE_PCT.store(100, Ordering::Relaxed),
+                _ => {}
+            },
+            "streaming_budget_mb" => if v.eq_ignore_ascii_case("auto") {
+                STREAMING_BUDGET_MB.store(0, Ordering::Relaxed);
+            } else if let Ok(mb) = v.parse::<u32>() {
+                STREAMING_BUDGET_MB.store(mb.min(16384), Ordering::Relaxed);
+            },
+            "rt_enabled" => match v.to_ascii_lowercase().as_str() {
+                "0" | "false" | "off" => RT_ENABLED.store(false, Ordering::Relaxed),
+                "1" | "true" | "on" => RT_ENABLED.store(true, Ordering::Relaxed),
+                _ => {}
+            },
             "mini_hud" => if let Some(m) = MiniHudMode::parse(v) { MINI_HUD.store(m as u8, Ordering::Relaxed); },
             "render_scale" => if let Ok(sc) = v.parse::<f32>() && (0.5..=1.0).contains(&sc) {
                 RENDER_SCALE_BITS.store(sc.to_bits(), Ordering::Relaxed);
@@ -304,6 +326,17 @@ fn format_conf(s: &OverlayState) -> String {
     let drop = mip_drop();
     if drop > 0 {
         out.push_str(&format!("mip_drop = {drop}\n"));
+    }
+    let shadow = shadow_scale_pct();
+    if shadow != 100 {
+        out.push_str("shadow_scale = half\n");
+    }
+    let budget = streaming_budget_mb();
+    if budget > 0 {
+        out.push_str(&format!("streaming_budget_mb = {budget}\n"));
+    }
+    if !rt_enabled() {
+        out.push_str("rt_enabled = false\n");
     }
     out
 }
@@ -494,6 +527,38 @@ pub fn refresh_budget_bytes() -> u64 {
 #[inline]
 pub fn mip_drop() -> u32 {
     u32::from(MIP_DROP.load(Ordering::Relaxed).min(2))
+}
+
+#[inline]
+pub fn shadow_scale_pct() -> u8 {
+    match SHADOW_SCALE_PCT.load(Ordering::Relaxed) {
+        50 => 50,
+        _ => 100,
+    }
+}
+
+#[inline]
+pub fn streaming_budget_mb() -> u32 {
+    STREAMING_BUDGET_MB.load(Ordering::Relaxed).min(16384)
+}
+
+#[inline]
+pub fn rt_enabled() -> bool {
+    RT_ENABLED.load(Ordering::Relaxed)
+}
+
+pub fn apply_low_vram_preset() {
+    let mut g = state().lock().unwrap_or_else(|p| p.into_inner());
+    ensure_init(&mut g);
+    MIP_DROP.store(1, Ordering::Relaxed);
+    REFRESH_MB.store(32, Ordering::Relaxed);
+    STREAMING_BUDGET_MB.store(1024, Ordering::Relaxed);
+    SHADOW_SCALE_PCT.store(50, Ordering::Relaxed);
+    RENDER_SCALE_BITS.store(0.75_f32.to_bits(), Ordering::Relaxed);
+    RENDER_SCALE_OVERRIDDEN.store(true, Ordering::Relaxed);
+    RT_ENABLED.store(false, Ordering::Relaxed);
+    save_conf(&g);
+    UI_EPOCH.fetch_add(1, Ordering::Relaxed);
 }
 
 #[inline]
@@ -1001,18 +1066,53 @@ precision = 2
     #[test]
     fn mip_drop_defaults_zero_cycles_and_roundtrips() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        {
+            let mut st = state().lock().unwrap_or_else(|p| p.into_inner());
+            st.initialized = true;
+            st.conf_path_override = None;
+        }
         MIP_DROP.store(0, Ordering::Relaxed);
+        REFRESH_MB.store(64, Ordering::Relaxed);
+        SHADOW_SCALE_PCT.store(100, Ordering::Relaxed);
+        STREAMING_BUDGET_MB.store(0, Ordering::Relaxed);
+        RT_ENABLED.store(true, Ordering::Relaxed);
         assert_eq!(mip_drop(), 0);
+        assert_eq!(shadow_scale_pct(), 100);
+        assert_eq!(streaming_budget_mb(), 0);
+        assert!(rt_enabled());
         assert_eq!(FPS_CHOICES, [30, 40, 48, 60, 90, 120, 0]);
 
         let mut g = OverlayState { initialized: true, ..Default::default() };
-        apply_conf_text(&mut g, "mip_drop = 2\nfps_limit = 48\n");
+        apply_conf_text(
+            &mut g,
+            "mip_drop = 2\nfps_limit = 48\nshadow_scale = half\nstreaming_budget_mb = 1024\nrt_enabled = false\n",
+        );
         assert_eq!(mip_drop(), 2);
         assert_eq!(fps_limit(), 48);
+        assert_eq!(shadow_scale_pct(), 50);
+        assert_eq!(streaming_budget_mb(), 1024);
+        assert!(!rt_enabled());
         let text = format_conf(&g);
         assert!(text.contains("mip_drop = 2"));
         assert!(text.contains("fps_limit = 48"));
+        assert!(text.contains("shadow_scale = half"));
+        assert!(text.contains("streaming_budget_mb = 1024"));
+        assert!(text.contains("rt_enabled = false"));
+
+        apply_low_vram_preset();
+        assert_eq!(mip_drop(), 1);
+        assert_eq!(refresh_mb(), 32);
+        assert_eq!(streaming_budget_mb(), 1024);
+        assert_eq!(shadow_scale_pct(), 50);
+        assert!(!rt_enabled());
+        assert!((f32::from_bits(RENDER_SCALE_BITS.load(Ordering::Relaxed)) - 0.75).abs() < 0.001);
+
         MIP_DROP.store(0, Ordering::Relaxed);
+        REFRESH_MB.store(64, Ordering::Relaxed);
+        SHADOW_SCALE_PCT.store(100, Ordering::Relaxed);
+        STREAMING_BUDGET_MB.store(0, Ordering::Relaxed);
+        RT_ENABLED.store(true, Ordering::Relaxed);
+        RENDER_SCALE_OVERRIDDEN.store(false, Ordering::Relaxed);
         FPS_LIMIT.store(u32::MAX, Ordering::Relaxed);
     }
 }

@@ -2,6 +2,9 @@
 
 use super::*;
 
+#[path = "execworker_copy.rs"]
+mod copy;
+
 struct WorkerCtx<'a, 'b> {
     snap: &'a BackendSnap<'a>,
     rec: &'b mut ListRec,
@@ -35,6 +38,7 @@ struct WorkerCtx<'a, 'b> {
     threads_x: u32,
     target_cursor: usize,
     clear_cursor: usize,
+    tex_copy_cursor: usize,
     exact_cursor: usize,
     exact_due: Vec<(crate::exact::Key, u64)>,
     exact_copied: Vec<(crate::exact::Key, u64)>,
@@ -1037,29 +1041,6 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
         self.out.dirty = true;
     }
 
-    fn copy_memory_range(&mut self, mut dst: u64, mut src: u64, mut len: u64) {
-        self.pre_op("op: copy");
-        while len > 0 {
-            let (Some(d), Some(s)) = (
-                self.snap.tm.and_then(|t| t.locate(dst)),
-                self.snap.tm.and_then(|t| t.locate(src)),
-            ) else {
-                self.fail("memory copy over memory that is not committed", format!("{dst:#x} <- {src:#x}"));
-                return;
-            };
-            let n = len.min(d.remaining).min(s.remaining);
-            self.cur_tape().push(Op::CopyBuffer(
-                s.buffer,
-                d.buffer,
-                vec![vk::BufferCopy { src_offset: s.offset, dst_offset: d.offset, size: n }],
-            ));
-            dst += n;
-            src += n;
-            len -= n;
-        }
-        self.out.dirty = true;
-    }
-
     fn write_label(&mut self, address: u64, value: u64, bits: u8) {
         let n: u64 = if bits == 64 { 8 } else { 4 };
         let bytes = value.to_le_bytes();
@@ -1079,42 +1060,6 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
             at,
             len,
         });
-        self.out.dirty = true;
-    }
-
-    fn copy_resource(&mut self, dst: u64, src: u64) {
-        if let (Some(&(db, dsz)), Some(&(sb, ssz))) = (self.snap.buffers.get(&dst), self.snap.buffers.get(&src)) {
-            self.copy_memory_range(db, sb, dsz.min(ssz));
-            return;
-        }
-        let (Some(&d), Some(&s)) = (self.snap.images.get(&dst), self.snap.images.get(&src)) else {
-            return;
-        };
-        self.pre_op("op: copy");
-        let ext = |i: &crate::Img| match i.desc.dimension {
-            4 => vk::Extent3D { width: i.desc.width as u32, height: i.desc.height, depth: u32::from(i.desc.depth_or_array) },
-            _ => vk::Extent3D { width: i.desc.width as u32, height: i.desc.height.max(1), depth: 1 },
-        };
-        let regions: Vec<_> = (0..d.mips.min(s.mips))
-            .map(|m| {
-                let sub = |i: &crate::Img| {
-                    vk::ImageSubresourceLayers::default()
-                        .aspect_mask(aspect_of(i.fmt, true))
-                        .mip_level(m)
-                        .layer_count(i.layers.min(d.layers))
-                };
-                let e = ext(&s);
-                vk::ImageCopy::default()
-                    .src_subresource(sub(&s))
-                    .dst_subresource(sub(&d))
-                    .extent(vk::Extent3D {
-                        width: (e.width >> m).max(1),
-                        height: (e.height >> m).max(1),
-                        depth: (e.depth >> m).max(1),
-                    })
-            })
-            .collect();
-        self.cur_tape().push(Op::CopyImage(s.image, vk::ImageLayout::GENERAL, d.image, vk::ImageLayout::GENERAL, regions));
         self.out.dirty = true;
     }
 
@@ -1205,6 +1150,7 @@ pub(super) fn record_one_list(
         threads_x: 0,
         target_cursor: 0,
         clear_cursor: 0,
+        tex_copy_cursor: 0,
         exact_cursor: 0,
         exact_due: Vec::new(),
         exact_copied: Vec::new(),
@@ -1453,6 +1399,12 @@ pub(super) fn record_one_list(
                 let (dst, src) = (a.u64(), a.u64());
                 w.copy_resource(dst, src);
             }
+            Entry::CopyTextureRegion => {
+                let pc = &spec.tex_copies[w.tex_copy_cursor];
+                debug_assert_eq!(pc.call_idx(), call_idx);
+                w.tex_copy_cursor += 1;
+                w.copy_texture_region(pc);
+            }
             Entry::ResolveQueries => {
                 let (_heap, kind, _first, count, buffer, offset) = (a.u64(), a.u32(), a.u32(), a.u32(), a.u64(), a.u64());
                 w.resolve_query_data(kind, count, buffer, offset);
@@ -1598,6 +1550,7 @@ mod tests {
                 threads_x: 0,
                 target_cursor: 0,
                 clear_cursor: 0,
+                tex_copy_cursor: 0,
                 exact_cursor: 0,
                 exact_due: Vec::new(),
                 exact_copied: Vec::new(),
@@ -1691,6 +1644,7 @@ mod tests {
             threads_x: 0,
             target_cursor: 0,
             clear_cursor: 0,
+            tex_copy_cursor: 0,
             exact_cursor: 0,
             exact_due: Vec::new(),
             exact_copied: Vec::new(),

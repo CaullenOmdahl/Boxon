@@ -489,7 +489,11 @@ impl ClosedList {
                         last_op_idx = Some(cidx);
                     }
                 }
-                Entry::CopyTextureRegion => par_fb = 2,
+                Entry::CopyTextureRegion => {
+                    special_calls.push(cidx);
+                    push_sync(&mut sync_steps, SyncStep::Copy);
+                    last_op_idx = Some(cidx);
+                }
                 Entry::Resolve => par_fb = 3,
                 _ => par_fb = 1,
             }
@@ -1035,5 +1039,24 @@ mod tests {
         t.clear();
         assert_eq!(t.epoch, 1);
         assert!(t.insert(0x2000, [0, 0, 0]));
+    }
+
+    #[test]
+    fn copy_texture_region_stays_eligible_for_parallel_stage1() {
+        let a = 0xB0u64;
+        let mut s = vec![];
+        call(&mut s, 1, Entry::ListReset as u16, a, &[0; 16]);
+        call(&mut s, 2, Entry::CopyTextureRegion as u16, a, &[0; 32]);
+        call(&mut s, 3, Entry::ListClose as u16, a, &[]);
+        execute(&mut s, 4, 0x900, &[a]);
+
+        let mut dec = Decoder::default();
+        let d = dec.decode(s);
+        let Item::Execute { lists, .. } = &d.items[0] else { panic!("expected Execute") };
+        let cl = lists[0].as_ref().unwrap();
+        assert_eq!(cl.par_fb, 0);
+        assert_eq!(cl.special_calls, vec![1]);
+        assert_eq!(cl.last_op_idx, Some(1));
+        assert!(matches!(cl.sync_steps.as_slice(), [SyncStep::Copy]));
     }
 }

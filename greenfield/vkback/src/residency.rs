@@ -117,8 +117,12 @@ impl VulkanBackend {
         };
         // Credit all usable free bytes in device-local arena blocks (GTT blocks hold spilled textures).
         let arena_free = self.arena.free_where(|ty| self.device_local(ty));
-        let (ov, og) = compute_over_line(v.heap_usage, v.heap_budget, g.heap_usage, g.heap_budget, targets, arena_free);
-        Some((ov, og, v.heap_budget))
+        let eff_vram_budget = match crate::config_overlay::streaming_budget_mb() {
+            0 => v.heap_budget,
+            mb => v.heap_budget.min(u64::from(mb) << 20),
+        };
+        let (ov, og) = compute_over_line(v.heap_usage, eff_vram_budget, g.heap_usage, g.heap_budget, targets, arena_free);
+        Some((ov, og, eff_vram_budget))
     }
 
     /// Whether textures filled from title memory may be made now (under both lines). Asked at most
