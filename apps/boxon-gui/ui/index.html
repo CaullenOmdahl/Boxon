@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Boxon — Custom Software Runtime</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="window-frame">
+    <header id="titlebar" class="titlebar">
+      <div class="titlebar-drag" data-tauri-drag-region>
+        <svg class="titlebar-mark" viewBox="0 0 48 48" aria-hidden="true">
+          <polygon points="24,2 44,13 24,24 4,13" fill="#f59e0b"/>
+          <polygon points="4,17 24,28 24,46 4,35" fill="#94a3b8"/>
+          <polygon points="24,28 44,17 44,35 24,46" fill="#475569"/>
+        </svg>
+        <span class="titlebar-app">Boxon</span>
+        <span class="titlebar-sep">/</span>
+        <span id="titlebar-context" class="titlebar-context">Library</span>
+      </div>
+      <div class="titlebar-controls">
+        <button id="win-min" class="win-btn" type="button" aria-label="Minimize" title="Minimize">
+          <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3"><line x1="2" y1="6" x2="10" y2="6"/></svg>
+        </button>
+        <button id="win-max" class="win-btn" type="button" aria-label="Maximize" title="Maximize">
+          <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3"><rect x="2.2" y="2.2" width="7.6" height="7.6" rx="1"/></svg>
+        </button>
+        <button id="win-close" class="win-btn win-close" type="button" aria-label="Close" title="Close">
+          <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4"><line x1="2.5" y1="2.5" x2="9.5" y2="9.5"/><line x1="9.5" y1="2.5" x2="2.5" y2="9.5"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <div id="app" class="app-shell">
+    <aside id="sidebar" class="sidebar">
+      <div class="brand">
+        <svg class="brand-mark" viewBox="0 0 48 48" aria-hidden="true">
+          <polygon points="24,2 44,13 24,24 4,13" fill="#f59e0b"/>
+          <polygon points="4,17 24,28 24,46 4,35" fill="#94a3b8"/>
+          <polygon points="24,28 44,17 44,35 24,46" fill="#475569"/>
+        </svg>
+        <div class="brand-wordmark">
+          <span>BO</span><span class="brand-x">X</span><span>ON</span>
+        </div>
+      </div>
+
+      <button id="btn-palette" class="palette-trigger" type="button" title="Open quick actions (Ctrl+K)">
+        <span class="palette-trigger-left">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
+          <span>Quick actions</span>
+        </span>
+        <kbd class="kbd">Ctrl K</kbd>
+      </button>
+
+      <nav id="nav-list" class="nav-list" aria-label="Primary"></nav>
+
+      <div class="sidebar-footer">
+        <div id="sidebar-status-pill" class="status-pill status-ok">
+          <span class="status-dot"></span>
+          <span id="sidebar-status-text">Ready to play</span>
+        </div>
+        <div id="sidebar-gpu" class="sidebar-gpu">Detecting GPU...</div>
+        <div class="sidebar-links">
+          <button id="btn-theme" class="link-btn" type="button">Light</button>
+          <span class="sep">·</span>
+          <button id="btn-logs" class="link-btn" type="button">Logs</button>
+          <span class="sep">·</span>
+          <button id="btn-setup" class="link-btn" type="button">Setup</button>
+          <span class="sep">·</span>
+          <button id="btn-recheck" class="link-btn accent-link" type="button">Recheck</button>
+        </div>
+      </div>
+    </aside>
+
+    <main class="main-stage">
+      <div id="view-container" class="view-container"></div>
+      <div id="floating-warm-dock" class="floating-warm-dock hidden"></div>
+      <section id="log-drawer" class="log-drawer hidden" aria-label="Live session log">
+        <div class="log-drawer-head">
+          <span class="log-drawer-title">Live session log</span>
+          <div class="header-actions">
+            <button id="btn-log-copy" class="btn" type="button" style="height:26px;padding:0 10px;font-size:11.5px;">Copy</button>
+            <button id="btn-log-clear" class="btn" type="button" style="height:26px;padding:0 10px;font-size:11.5px;">Clear</button>
+            <button id="btn-log-close" class="btn" type="button" style="height:26px;padding:0 10px;font-size:11.5px;">Close</button>
+          </div>
+        </div>
+        <pre id="log-body" class="log-body"></pre>
+      </section>
+    </main>
+    </div>
+  </div>
+
+  <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
+
+  <div id="palette-backdrop" class="palette-backdrop hidden">
+    <div class="palette-modal" role="dialog" aria-modal="true" aria-label="Quick actions">
+      <div class="palette-input-row">
+        <svg class="icon muted" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
+        <input id="palette-input" type="text" placeholder="Type a game, setting, or command..." autocomplete="off" spellcheck="false">
+        <button id="palette-esc" class="kbd-btn" type="button">Esc</button>
+      </div>
+      <div id="palette-results" class="palette-results"></div>
+    </div>
+  </div>
+
+  <div id="launch-modal-backdrop" class="palette-backdrop hidden" style="align-items:center;padding-top:0;">
+    <div id="launch-modal" class="launch-modal" role="dialog" aria-modal="true" aria-label="Launch game"></div>
+  </div>
+
+  <div id="context-menu" class="context-menu hidden" role="menu"></div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

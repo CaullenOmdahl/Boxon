@@ -3,54 +3,6 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex};
-
-use eframe::egui;
-
-/// Identifies which text field a native picker dialog should populate upon completion.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PickerTarget {
-    LibraryRoot,
-    SaveRoot,
-    BackupDir,
-    ImportFile,
-    ProfileToml,
-    CacheDir,
-    RuntimeBin,
-    WineBin,
-}
-
-/// Completed selection produced by a background picker dialog thread.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PickerOutcome {
-    pub target: PickerTarget,
-    pub path: PathBuf,
-}
-
-/// Launches a native folder or file picker off the UI thread and wakes egui when done.
-pub fn spawn_picker(
-    target: PickerTarget,
-    is_dir: bool,
-    title: &str,
-    start_dir: Option<&Path>,
-    slot: Arc<Mutex<Option<PickerOutcome>>>,
-    ctx: egui::Context,
-) {
-    let title = title.to_owned();
-    let start = start_dir.filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf);
-    std::thread::spawn(move || {
-        let picked = if is_dir {
-            pick_folder(&title, start.as_deref())
-        } else {
-            pick_file(&title, start.as_deref())
-        };
-        if let Some(path) = picked {
-            *slot.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some(PickerOutcome { target, path });
-            ctx.request_repaint();
-        }
-    });
-}
 
 /// Opens a native OS folder selection dialog, returning `None` if cancelled or unavailable.
 pub fn pick_folder(title: &str, start_dir: Option<&Path>) -> Option<PathBuf> {

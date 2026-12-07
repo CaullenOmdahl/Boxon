@@ -23,6 +23,23 @@ pub struct GlobalConfig {
     pub setup_completed: bool,
     pub developer_mode: bool,
     pub extra_args: Vec<String>,
+    pub mini_hud: String,
+    pub shader_overlay: bool,
+    pub present_mode: String,
+    pub output_resolution: String,
+    pub aniso: String,
+    pub sharpen: f32,
+    pub refresh_mb: u32,
+    pub diagnostic_log: bool,
+    pub use_gamescope: bool,
+    pub window_mode: String,
+    pub launch_mode: String,
+    pub upscaler: String,
+    pub render_scale_auto: bool,
+    pub mip_drop: u8,
+    pub streaming_budget_mb: u32,
+    pub shadow_scale: String,
+    pub rt_enabled: bool,
 }
 
 impl Default for GlobalConfig {
@@ -42,6 +59,23 @@ impl Default for GlobalConfig {
             setup_completed: false,
             developer_mode: false,
             extra_args: Vec::new(),
+            mini_hud: "off".to_owned(),
+            shader_overlay: true,
+            present_mode: "immediate".to_owned(),
+            output_resolution: "1920x1080".to_owned(),
+            aniso: "off".to_owned(),
+            sharpen: 0.0,
+            refresh_mb: 64,
+            diagnostic_log: false,
+            use_gamescope: false,
+            window_mode: "borderless".to_owned(),
+            launch_mode: "normal".to_owned(),
+            upscaler: "auto".to_owned(),
+            render_scale_auto: true,
+            mip_drop: 0,
+            streaming_budget_mb: 0,
+            shadow_scale: "native".to_owned(),
+            rt_enabled: true,
         }
     }
 }
@@ -70,12 +104,32 @@ pub struct EffectiveConfig {
     pub cache_dir: String,
     pub data_dir: String,
     pub extra_args: Vec<String>,
+    pub mini_hud: String,
+    pub shader_overlay: bool,
+    pub present_mode: String,
+    pub output_resolution: String,
+    pub diagnostic_log: bool,
+    pub use_gamescope: bool,
+    pub window_mode: String,
+    pub launch_mode: String,
+    pub upscaler: String,
+    pub render_scale_auto: bool,
+    pub mip_drop: u8,
+    pub streaming_budget_mb: u32,
+    pub shadow_scale: String,
+    pub rt_enabled: bool,
+    pub monitor_size: Option<(u32, u32)>,
 }
 
 impl EffectiveConfig {
     /// Resolves effective runtime settings, letting non-empty per-title overrides win over global values.
     pub fn resolve(global: &GlobalConfig, per_title: Option<&TitleOverrideConfig>) -> Self {
         let ov = per_title.cloned().unwrap_or_default();
+        let render_scale_auto = if ov.render_scale.is_some() {
+            false
+        } else {
+            global.render_scale_auto
+        };
         Self {
             backend: ov.backend.unwrap_or_else(|| global.backend.clone()),
             console_profile: ov
@@ -87,8 +141,47 @@ impl EffectiveConfig {
             cache_dir: ov.cache_dir.unwrap_or_else(|| global.cache_dir.clone()),
             data_dir: ov.data_dir.unwrap_or_else(|| global.data_dir.clone()),
             extra_args: ov.extra_args.unwrap_or_else(|| global.extra_args.clone()),
+            mini_hud: global.mini_hud.clone(),
+            shader_overlay: global.shader_overlay,
+            present_mode: global.present_mode.clone(),
+            output_resolution: global.output_resolution.clone(),
+            diagnostic_log: global.diagnostic_log,
+            use_gamescope: global.use_gamescope,
+            window_mode: global.window_mode.clone(),
+            launch_mode: global.launch_mode.clone(),
+            upscaler: global.upscaler.clone(),
+            render_scale_auto,
+            mip_drop: global.mip_drop.min(2),
+            streaming_budget_mb: global.streaming_budget_mb.min(16384),
+            shadow_scale: global.shadow_scale.clone(),
+            rt_enabled: global.rt_enabled,
+            monitor_size: None,
         }
     }
+}
+
+/// Applies non-persistent per-launch overrides (Diagnostic / PortWatch modes) before writing `overlay.conf`.
+pub fn effective_overlay_config(global: &GlobalConfig, eff: &EffectiveConfig) -> GlobalConfig {
+    let mut out = global.clone();
+    if eff.launch_mode.eq_ignore_ascii_case("diagnostic") {
+        out.mini_hud = "detailed".to_owned();
+    } else if eff.launch_mode.eq_ignore_ascii_case("portwatch_rt_on")
+        || eff.launch_mode.eq_ignore_ascii_case("portwatch_rt_off")
+    {
+        out.console_profile = "series-x".to_owned();
+        out.output_resolution = "3840x2160".to_owned();
+        out.render_scale = 0.67;
+        out.sharpen = 0.0;
+        out.aniso = "off".to_owned();
+        out.mip_drop = 0;
+        out.streaming_budget_mb = 0;
+        out.shadow_scale = "native".to_owned();
+        out.fps_limit = if eff.fps_limit == 0 { 0 } else { 60 };
+        if out.mini_hud.trim().is_empty() || out.mini_hud.eq_ignore_ascii_case("off") {
+            out.mini_hud = "compact".to_owned();
+        }
+    }
+    out
 }
 
 /// Loads [`GlobalConfig`] from TOML, returning defaults if the file is absent.
@@ -134,16 +227,91 @@ pub fn reset_title_override(dir: &Path, title_id: &str) -> Result<()> {
 }
 
 fn write_toml_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let text = toml::to_string_pretty(value)?;
+    write_text_atomic(path, &text)
+}
+
+fn write_text_atomic(path: &Path, text: &str) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)?;
     }
-    let text = toml::to_string_pretty(value)?;
-    let tmp = path.with_extension(format!("toml.tmp.{}", std::process::id()));
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
     std::fs::write(&tmp, text)
         .and_then(|()| std::fs::rename(&tmp, path))
         .with_context(|| format!("writing {}", path.display()))
+}
+
+/// Atomically writes `<config_dir>/overlay.conf` in the `vkback` overlay format.
+pub fn write_overlay_conf(config_dir: &Path, cfg: &GlobalConfig) -> Result<()> {
+    let present_mode = match cfg.present_mode.trim().to_ascii_lowercase().as_str() {
+        "mailbox" => "mailbox",
+        "fifo" => "fifo",
+        _ => "immediate",
+    };
+    let aniso = match cfg.aniso.trim().to_ascii_lowercase().as_str() {
+        "4x" => "4x",
+        "8x" => "8x",
+        "16x" => "16x",
+        _ => "off",
+    };
+    let sharpen = if cfg.sharpen <= 0.05 {
+        "off".to_owned()
+    } else {
+        format!("{:.1}", cfg.sharpen.clamp(0.1, 1.0))
+    };
+    let refresh_mb = match cfg.refresh_mb {
+        32 | 64 | 128 | 256 => cfg.refresh_mb,
+        _ => 64,
+    };
+    let mini_hud = match cfg.mini_hud.trim().to_ascii_lowercase().as_str() {
+        "compact" => "compact",
+        "detailed" => "detailed",
+        _ => "off",
+    };
+    let output_res = if cfg.output_resolution.trim().is_empty() {
+        "1920x1080"
+    } else {
+        cfg.output_resolution.trim()
+    };
+    let console = if cfg.console_profile == "series-s" {
+        "series-s"
+    } else {
+        "series-x"
+    };
+    let fps_str = if cfg.fps_limit == 0 {
+        "uncapped".to_owned()
+    } else {
+        cfg.fps_limit.to_string()
+    };
+    let scale = cfg.render_scale.clamp(0.5, 1.0);
+    let mip_drop = cfg.mip_drop.min(2);
+    let streaming_budget_mb = cfg.streaming_budget_mb.min(16384);
+    let shadow_scale = if cfg.shadow_scale.trim().eq_ignore_ascii_case("half") {
+        "half"
+    } else {
+        "native"
+    };
+    let rt_enabled = if cfg.rt_enabled { "true" } else { "false" };
+    let body = format!(
+        "# Boxon in-game overlay configuration\n\
+         present_mode = {present_mode}\n\
+         aniso = {aniso}\n\
+         mip_lod_bias = 0.00\n\
+         sharpen = {sharpen}\n\
+         refresh_mb = {refresh_mb}\n\
+         mini_hud = {mini_hud}\n\
+         render_scale = {scale:.2}\n\
+         output_resolution = {output_res}\n\
+         console_profile = {console}\n\
+         fps_limit = {fps_str}\n\
+         mip_drop = {mip_drop}\n\
+         streaming_budget_mb = {streaming_budget_mb}\n\
+         shadow_scale = {shadow_scale}\n\
+         rt_enabled = {rt_enabled}\n"
+    );
+    write_text_atomic(&config_dir.join("overlay.conf"), &body)
 }
 
 #[cfg(test)]
@@ -188,5 +356,85 @@ mod tests {
         let eff_reset = EffectiveConfig::resolve(&loaded_global, Some(&after_reset));
         assert_eq!(eff_reset.fps_limit, 60);
         assert_eq!(eff_reset.console_profile, "series-x");
+    }
+
+    #[test]
+    fn write_overlay_conf_formats_keys_and_uncapped_fps() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = GlobalConfig {
+            mini_hud: "detailed".to_owned(),
+            present_mode: "mailbox".to_owned(),
+            output_resolution: "2560x1440".to_owned(),
+            aniso: "8x".to_owned(),
+            sharpen: 0.4,
+            refresh_mb: 128,
+            fps_limit: 0,
+            render_scale: 0.85,
+            console_profile: "series-s".to_owned(),
+            ..GlobalConfig::default()
+        };
+        write_overlay_conf(dir.path(), &cfg).unwrap();
+        let body = std::fs::read_to_string(dir.path().join("overlay.conf")).unwrap();
+        assert!(body.contains("present_mode = mailbox"));
+        assert!(body.contains("aniso = 8x"));
+        assert!(body.contains("sharpen = 0.4"));
+        assert!(body.contains("refresh_mb = 128"));
+        assert!(body.contains("mini_hud = detailed"));
+        assert!(body.contains("render_scale = 0.85"));
+        assert!(body.contains("output_resolution = 2560x1440"));
+        assert!(body.contains("console_profile = series-s"));
+        assert!(body.contains("fps_limit = uncapped"));
+
+        cfg.sharpen = 0.0;
+        cfg.fps_limit = 60;
+        write_overlay_conf(dir.path(), &cfg).unwrap();
+        let body_off = std::fs::read_to_string(dir.path().join("overlay.conf")).unwrap();
+        assert!(body_off.contains("sharpen = off"));
+        assert!(body_off.contains("fps_limit = 60"));
+    }
+
+    #[test]
+    fn portwatch_overlay_config_forces_aniso_off_and_preserves_non_off_hud() {
+        let global = GlobalConfig {
+            launch_mode: "portwatch_rt_on".to_owned(),
+            console_profile: "series-s".to_owned(),
+            output_resolution: "1280x720".to_owned(),
+            render_scale: 1.0,
+            aniso: "16x".to_owned(),
+            sharpen: 0.5,
+            mini_hud: "off".to_owned(),
+            ..GlobalConfig::default()
+        };
+        let eff = EffectiveConfig::resolve(&global, None);
+        let ov_compact = effective_overlay_config(&global, &eff);
+        assert_eq!(ov_compact.console_profile, "series-x");
+        assert_eq!(ov_compact.output_resolution, "3840x2160");
+        assert_eq!(ov_compact.render_scale, 0.67);
+        assert_eq!(ov_compact.aniso, "off");
+        assert_eq!(ov_compact.sharpen, 0.0);
+        assert_eq!(ov_compact.mini_hud, "compact");
+
+        let mut detailed_global = global.clone();
+        detailed_global.mini_hud = "detailed".to_owned();
+        let ov_detailed = effective_overlay_config(&detailed_global, &eff);
+        assert_eq!(ov_detailed.mini_hud, "detailed");
+    }
+
+    #[test]
+    fn overlay_conf_writes_low_vram_and_rt_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = GlobalConfig {
+            mip_drop: 1,
+            streaming_budget_mb: 1024,
+            shadow_scale: "half".to_owned(),
+            rt_enabled: false,
+            ..GlobalConfig::default()
+        };
+        write_overlay_conf(dir.path(), &cfg).unwrap();
+        let body = std::fs::read_to_string(dir.path().join("overlay.conf")).unwrap();
+        assert!(body.contains("mip_drop = 1"));
+        assert!(body.contains("streaming_budget_mb = 1024"));
+        assert!(body.contains("shadow_scale = half"));
+        assert!(body.contains("rt_enabled = false"));
     }
 }

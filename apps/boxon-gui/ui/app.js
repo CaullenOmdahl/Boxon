@@ -1,0 +1,2189 @@
+const { invoke } = window.__TAURI__.core;
+const { listen } = window.__TAURI__.event;
+const appWindow = window.__TAURI__.window?.getCurrentWindow?.();
+
+const state = {
+  view: "library",
+  config: null,
+  library: { entries: [], skipped: [] },
+  hardware: { gpus: [], selected_gpu: null, checks: [] },
+  launchStatus: { status: { kind: "Idle" }, label: "Ready", active: false },
+  warmProgress: { active: false, title_name: "", stage: "", files_done: 0, files_total: 0, shaders_done: 0, shaders_total: 0, current_file: "", detail: "", finished_ok: null, elapsed_secs: 0 },
+  resolvedCacheDir: "",
+  osArch: "",
+  selectedTitleId: null,
+  titleOverride: { fps_limit: null, render_scale: null },
+  artUrls: new Map(), // key: `${titleId}:${kind}` -> objectURL | ""
+  saves: { root: "", backupDir: "", importSrc: "", importSlot: "slot_01", containers: [] },
+  profile: { path: "", doc: null, feedback: "" },
+  confirmClearCache: false,
+  busy: { library: false, hardware: false },
+  palette: { open: false, query: "", activeIdx: 0 },
+  launchModal: { open: false, titleId: null, phase: "ask" },
+  logs: [],
+  logDrawerOpen: false,
+  autoTuneReport: null,
+  toasts: [],
+};
+
+let warmTimerInterval = null;
+let warmLocalTickStart = null;
+
+function esc(s) {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function hintTip(text) {
+  return `<span class="hint-tip" tabindex="0" data-tip="${esc(text)}" aria-label="${esc(text)}">?</span>`;
+}
+
+function fmtTime(secs) {
+  const s = Math.max(0, Math.round(secs || 0));
+  const m = String(Math.floor(s / 60)).padStart(2, "0");
+  const r = String(s % 60).padStart(2, "0");
+  return `${m}:${r}`;
+}
+
+function fmtBytes(bytes) {
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function selectedEntry() {
+  return state.library.entries.find((e) => e.title_id === state.selectedTitleId) || state.library.entries[0] || null;
+}
+
+function activeGpuName() {
+  const hw = state.hardware;
+  if (hw.selected_gpu) {
+    const found = hw.gpus.find((g) => g.selector === hw.selected_gpu || g.name === hw.selected_gpu);
+    if (found) return found.name;
+  }
+  const usable = hw.gpus.find((g) => g.usable);
+  if (usable) return usable.name;
+  return hw.gpus[0]?.name || "No graphics card detected";
+}
+
+function allChecksOk() {
+  return (state.hardware.checks || []).every((c) => c.ok);
+}
+
+function addToast(tone, prefix, body) {
+  const id = Date.now() + Math.random();
+  state.toasts.push({ id, tone, prefix, body });
+  if (state.toasts.length > 4) state.toasts.shift();
+  renderToasts();
+  if (tone === "ok" || tone === "info") {
+    setTimeout(() => {
+      state.toasts = state.toasts.filter((t) => t.id !== id);
+      renderToasts();
+    }, 5200);
+  }
+}
+
+function renderToasts() {
+  const stack = document.getElementById("toast-stack");
+  stack.innerHTML = state.toasts
+    .map(
+      (t) => `
+      <div class="toast ${esc(t.tone)}">
+        <div><strong>${esc(t.prefix)}</strong> ${esc(t.body)}</div>
+        <button class="toast-close" data-toast-id="${t.id}" aria-label="Dismiss">&times;</button>
+      </div>`
+    )
+    .join("");
+  stack.querySelectorAll(".toast-close").forEach((btn) => {
+    btn.onclick = () => {
+      const id = Number(btn.dataset.toastId);
+      state.toasts = state.toasts.filter((t) => t.id !== id);
+      renderToasts();
+    };
+  });
+}
+
+async function ensureArt(titleId, kind) {
+  const key = `${titleId}:${kind}`;
+  if (state.artUrls.has(key)) return state.artUrls.get(key);
+  state.artUrls.set(key, "");
+  try {
+    const buf = await invoke("get_title_art", { titleId, kind });
+    if (buf && buf.byteLength > 0) {
+      const url = URL.createObjectURL(new Blob([buf], { type: "image/png" }));
+      state.artUrls.set(key, url);
+      render();
+      return url;
+    }
+  } catch {
+    // ignore missing artwork
+  }
+  return "";
+}
+
+async function selectTitle(titleId) {
+  state.selectedTitleId = titleId;
+  try {
+    state.titleOverride = await invoke("get_title_override", { titleId });
+  } catch {
+    state.titleOverride = { fps_limit: null, render_scale: null };
+  }
+  ensureArt(titleId, "splash");
+  ensureArt(titleId, "cover");
+  render();
+}
+
+function applyTheme() {
+  const dark = state.config?.dark_theme ?? true;
+  document.documentElement.dataset.theme = dark ? "dark" : "light";
+}
+
+function syncWarmTimer() {
+  if (state.warmProgress.active) {
+    if (!warmLocalTickStart) {
+      warmLocalTickStart = performance.now() - (state.warmProgress.elapsed_secs || 0) * 1000;
+    }
+    if (!warmTimerInterval) {
+      warmTimerInterval = setInterval(() => {
+        if (!state.warmProgress.active) {
+          clearInterval(warmTimerInterval);
+          warmTimerInterval = null;
+          warmLocalTickStart = null;
+          return;
+        }
+        state.warmProgress.elapsed_secs = (performance.now() - warmLocalTickStart) / 1000;
+        renderWarmOnly();
+      }, 250);
+    }
+  } else {
+    if (warmTimerInterval) {
+      clearInterval(warmTimerInterval);
+      warmTimerInterval = null;
+    }
+    warmLocalTickStart = null;
+  }
+}
+
+function warmFraction(wp) {
+  if (wp.finished_ok === true) return 1;
+  if (wp.files_total === 1 && wp.shaders_total > 0) {
+    return Math.min(1, Math.max(0, wp.shaders_done / wp.shaders_total));
+  }
+  if (wp.files_total > 0) {
+    return Math.min(1, Math.max(0, wp.files_done / wp.files_total));
+  }
+  return null;
+}
+
+function buildWarmCardHtml(showStop = true) {
+  const wp = state.warmProgress;
+  const frac = warmFraction(wp);
+  const stageLower = (wp.stage || "").toLowerCase();
+  const isPipeline = stageLower.includes("pipeline") || stageLower.includes("compute");
+
+  let countLabel = "Scanning shaders & pipelines...";
+  let pct = 0;
+  let barClass = "progress-fill";
+  if (frac !== null) {
+    pct = Math.round(frac * 100);
+    if (wp.files_total > 0 && isPipeline) {
+      countLabel = `${pct}% · ${wp.files_done}/${wp.files_total} pipelines`;
+    } else if (wp.shaders_done > 0 && wp.files_total > 0) {
+      countLabel = `${pct}% · ${wp.files_done}/${wp.files_total} files · ${wp.shaders_done} shaders`;
+    } else if (wp.files_total > 0) {
+      countLabel = `${pct}% · ${wp.files_done}/${wp.files_total} files`;
+    } else {
+      countLabel = `${pct}%`;
+    }
+    if (wp.finished_ok === true) barClass += " ok";
+    if (wp.finished_ok === false) barClass += " fault";
+  } else {
+    barClass += " indeterminate";
+  }
+
+  const titleText = wp.title_name ? `${wp.stage} — ${wp.title_name}` : wp.stage;
+  const subRight = wp.active && wp.current_file ? `Current: ${wp.current_file}` : wp.detail || "";
+
+  return `
+    <div class="warm-card">
+      <div class="warm-top">
+        <div class="warm-stage">${esc(titleText)}</div>
+        <div class="warm-right">
+          <span class="warm-timer">${fmtTime(wp.elapsed_secs)}</span>
+          ${wp.active && showStop ? `<button class="btn btn-danger" data-action="stop" style="height:30px;padding:0 12px;font-size:12px;">Stop</button>` : ""}
+        </div>
+      </div>
+      <div class="progress-track">
+        <div class="${barClass}" style="width:${frac !== null ? pct : 38}%"></div>
+      </div>
+      <div class="warm-sub">
+        <span>${esc(countLabel)}</span>
+        <span class="mono">${esc(subRight)}</span>
+      </div>
+    </div>
+  `;
+}
+
+function renderWarmOnly() {
+  const prepSlot = document.getElementById("prep-warm-slot");
+  if (prepSlot && (state.warmProgress.active || state.warmProgress.finished_ok !== null)) {
+    prepSlot.innerHTML = buildWarmCardHtml(true);
+    bindActionButtons(prepSlot);
+  }
+  const modalSlot = document.getElementById("launch-modal-warm-slot");
+  if (modalSlot && state.launchModal.open && state.launchModal.phase === "warming") {
+    modalSlot.innerHTML = buildWarmCardHtml(false);
+  }
+  const dock = document.getElementById("floating-warm-dock");
+  const modalWarming = state.launchModal.open && state.launchModal.phase === "warming";
+  const showDock = state.view !== "preparation" && state.warmProgress.active && !modalWarming;
+  dock.classList.toggle("hidden", !showDock);
+  if (showDock) {
+    dock.innerHTML = buildWarmCardHtml(true);
+    bindActionButtons(dock);
+  }
+}
+
+function navIcon(id) {
+  const icons = {
+    library: `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>`,
+    preparation: `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg>`,
+    profiles: `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20v-6M6 20V10M18 20V4"/></svg>`,
+    saves: `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/></svg>`,
+    settings: `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>`,
+    problems: `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>`,
+  };
+  return icons[id] || "";
+}
+
+function renderSidebar() {
+  const inSetup = state.view.startsWith("setup-");
+  document.getElementById("app").classList.toggle("setup-mode", inSetup);
+  if (inSetup) return;
+
+  const problems = (state.hardware.checks || []).filter((c) => !c.ok).length;
+  const navItems = [
+    ["library", "Library", 0],
+    ["preparation", "Preparation", 0],
+    ["profiles", "Overlay & Profiles", 0],
+    ["saves", "Saves", 0],
+    ["settings", "Settings", 0],
+  ];
+  if (problems > 0) navItems.push(["problems", "Problems", problems]);
+
+  const nav = document.getElementById("nav-list");
+  nav.innerHTML = navItems
+    .map(
+      ([id, label, badge]) => `
+      <button class="nav-item ${state.view === id ? "active" : ""}" data-view="${id}" type="button">
+        <span class="nav-item-left">${navIcon(id)}<span>${esc(label)}</span></span>
+        ${badge > 0 ? `<span class="nav-badge">${badge}</span>` : ""}
+      </button>`
+    )
+    .join("");
+  nav.querySelectorAll(".nav-item").forEach((btn) => {
+    btn.onclick = () => {
+      state.view = btn.dataset.view;
+      render();
+    };
+  });
+
+  const pill = document.getElementById("sidebar-status-pill");
+  const pillText = document.getElementById("sidebar-status-text");
+  const kind = state.launchStatus?.status?.kind || "Idle";
+  pill.className = "status-pill";
+  if (!allChecksOk()) {
+    pill.classList.add("status-fault");
+    pillText.textContent = "Needs attention";
+    pill.style.cursor = "pointer";
+    pill.onclick = () => {
+      state.view = "problems";
+      render();
+    };
+  } else if (kind === "Warming") {
+    pill.classList.add("status-signal");
+    pillText.textContent = "Preloading...";
+    pill.onclick = null;
+  } else if (kind === "Running") {
+    pill.classList.add("status-signal");
+    pillText.textContent = "Game running";
+    pill.onclick = null;
+  } else {
+    pill.classList.add("status-ok");
+    pillText.textContent = "Ready to play";
+    pill.onclick = null;
+  }
+
+  document.getElementById("sidebar-gpu").textContent = activeGpuName();
+  document.getElementById("btn-theme").textContent = state.config?.dark_theme ? "Light" : "Dark";
+}
+
+function renderLibrary() {
+  const entries = state.library.entries || [];
+  const countChip = entries.length
+    ? `<span class="chip">${entries.length} title${entries.length === 1 ? "" : "s"}</span>`
+    : "";
+
+  const header = `
+    <div class="page-header">
+      <div class="page-title-group">
+        <h1 class="page-title">Library</h1>
+        ${countChip}
+      </div>
+      <div class="header-actions">
+        <button class="btn" id="btn-change-lib" type="button">Change folder</button>
+        <button class="btn" id="btn-open-lib" type="button">Open folder</button>
+        <button class="btn" id="btn-scan-lib" type="button" ${state.busy.library ? "disabled" : ""}>
+          ${state.busy.library ? "Scanning..." : "Scan"}
+        </button>
+      </div>
+    </div>
+  `;
+
+  if (entries.length === 0) {
+    return `${header}
+      <div class="panel empty-state">
+        <h2>No games found yet</h2>
+        <p>Choose the folder containing your unpacked title folders.</p>
+        <button class="btn btn-play" id="btn-empty-choose" type="button">Choose library folder</button>
+      </div>`;
+  }
+
+  const entry = selectedEntry();
+  const isActive = state.launchStatus.active;
+  const effBackend = (state.config?.backend || "vulkan").toLowerCase() === "vulkan" ? "Vulkan" : "D3D12";
+  const effProfile = (state.config?.console_profile || "series-x") === "series-s" ? "Series S" : "Series X";
+  const effFps = state.titleOverride?.fps_limit ?? state.config?.fps_limit ?? 60;
+  const fpsLabel = effFps === 0 ? "Uncapped FPS" : `${effFps} FPS`;
+
+  const splashUrl = state.artUrls.get(`${entry.title_id}:splash`) || "";
+  const coverUrl = state.artUrls.get(`${entry.title_id}:cover`) || "";
+  if (!state.artUrls.has(`${entry.title_id}:splash`)) ensureArt(entry.title_id, "splash");
+  if (!state.artUrls.has(`${entry.title_id}:cover`)) ensureArt(entry.title_id, "cover");
+
+  const statusBadge = isActive
+    ? `<span class="status-pill status-signal"><span class="status-dot"></span>${esc(state.launchStatus.label)}</span>`
+    : entry.executable
+      ? `<span class="status-pill status-ok"><span class="status-dot"></span>Ready</span>`
+      : `<span class="status-pill status-warn"><span class="status-dot"></span>Missing executable</span>`;
+
+  const hero = `
+    <section class="hero-banner">
+      ${splashUrl ? `<img class="hero-bg" src="${splashUrl}" alt="">` : ""}
+      <div class="hero-scrim"></div>
+      <div class="hero-content">
+        ${
+          coverUrl
+            ? `<img class="hero-cover" src="${coverUrl}" alt="${esc(entry.display_name)}">`
+            : `<div class="hero-cover-fallback">${esc(entry.display_name.slice(0, 2).toUpperCase())}</div>`
+        }
+        <div class="hero-meta">
+          <div class="hero-title-row">
+            <h2 class="hero-title">${esc(entry.display_name)}</h2>
+            ${statusBadge}
+          </div>
+          <div class="hero-chips">
+            <span class="chip chip-hero mono">ID ${esc(entry.title_id)}</span>
+            ${entry.version ? `<span class="chip chip-hero mono">v${esc(entry.version)}</span>` : ""}
+            <span class="chip chip-hero">${effBackend}</span>
+            <span class="chip chip-hero">${effProfile}</span>
+            <span class="chip chip-hero">${fpsLabel}</span>
+          </div>
+          <div class="hero-actions">
+            <button class="btn btn-play" id="btn-play" type="button" ${isActive ? "disabled" : ""}>
+              <svg class="icon" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+              Play
+            </button>
+            <button class="btn btn-glass" id="btn-hero-prepare" type="button" ${isActive ? "disabled" : ""}>Prepare</button>
+            <button class="btn btn-glass" id="btn-hero-folder" type="button">Open folder</button>
+            ${isActive ? `<button class="btn btn-danger" data-action="stop" type="button">Stop</button>` : ""}
+          </div>
+          <div class="hero-hints">
+            <span class="hint-pair"><kbd class="kbd">F10</kbd> Live overlay</span>
+            <span class="hint-pair"><kbd class="kbd">F9</kbd> Diagnostic frame</span>
+          </div>
+        </div>
+      </div>
+    </section>
+  `;
+
+  const cards = entries
+    .map((e) => {
+      const sel = e.title_id === entry.title_id;
+      const thumb = state.artUrls.get(`${e.title_id}:cover`) || "";
+      if (!state.artUrls.has(`${e.title_id}:cover`)) ensureArt(e.title_id, "cover");
+      return `
+        <button class="game-card ${sel ? "selected" : ""}" data-select-title="${esc(e.title_id)}" type="button">
+          ${
+            thumb
+              ? `<img class="card-thumb" src="${thumb}" alt="">`
+              : `<div class="card-thumb-fallback">${esc(e.display_name.slice(0, 2).toUpperCase())}</div>`
+          }
+          <div class="card-info">
+            <div class="card-title">${esc(e.display_name)}</div>
+            <div class="card-sub">${esc(e.title_id)}${e.version ? ` · v${esc(e.version)}` : ""}</div>
+          </div>
+          <span class="status-dot" style="background:${e.executable ? "var(--ok)" : "var(--warn)"}"></span>
+        </button>`;
+    })
+    .join("");
+
+  return `${header}${hero}
+    <p class="section-label">All games</p>
+    <div class="game-grid">${cards}</div>
+    ${state.config?.library_root ? `<div class="footer-path">Library folder: ${esc(state.config.library_root)}</div>` : ""}
+  `;
+}
+
+function renderPreparation() {
+  const entry = selectedEntry();
+  const active = state.launchStatus.active;
+  const cacheDir = state.resolvedCacheDir || "~/.cache/boxon";
+  const showWarm = state.warmProgress.active || state.warmProgress.finished_ok !== null;
+
+  return `
+    <div class="page-header">
+      <div>
+        <h1 class="page-title">Game preparation</h1>
+        <p class="page-subtitle">Pre-build graphics shaders and GPU pipelines once so games start faster and run smoothly.</p>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="form-row" style="justify-content:space-between;margin-bottom:14px;">
+        <div>
+          <div class="form-label">Shader cache folder</div>
+          <div class="mono" style="font-size:12.5px;margin-top:2px;">${esc(cacheDir)}</div>
+        </div>
+        <button class="btn" id="btn-open-cache" type="button">Open folder</button>
+      </div>
+
+      ${
+        entry
+          ? `<div style="margin-bottom:14px;">
+              <div style="font-weight:700;font-size:15px;">${esc(entry.display_name)} <span class="mono muted" style="font-size:12px;">(${esc(entry.title_id)})</span></div>
+              <div class="mono muted" style="font-size:12px;margin-top:2px;">Scan target: ${esc(entry.root_dir)}</div>
+            </div>
+            <button class="btn btn-play" id="btn-warm-now" type="button" ${active ? "disabled" : ""}>
+              Prepare shaders &amp; pipelines
+            </button>`
+          : `<p class="muted">Select a game in Library first.</p>`
+      }
+
+      <div id="prep-warm-slot">${showWarm ? buildWarmCardHtml() : ""}</div>
+    </div>
+
+    <div class="panel">
+      <h2 class="panel-title">Cache maintenance</h2>
+      ${
+        !state.confirmClearCache
+          ? `<button class="btn" id="btn-clear-ask" type="button">Clear cached shaders</button>`
+          : `<div class="form-row">
+              <span>Remove cached shader files inside <span class="mono">${esc(cacheDir)}</span>?</span>
+              <button class="btn btn-danger" id="btn-clear-confirm" type="button">Confirm</button>
+              <button class="btn" id="btn-clear-cancel" type="button">Cancel</button>
+            </div>`
+      }
+    </div>
+  `;
+}
+
+function renderProfiles() {
+  const doc = state.profile.doc;
+  const cfg = state.config;
+  const resModes = ["1280x720", "1664x936", "1920x1080", "2560x1440", "3840x2160"];
+  const launchMode = cfg.launch_mode || "normal";
+  const isPw = launchMode === "portwatch_rt_on" || launchMode === "portwatch_rt_off";
+  const isDiag = launchMode === "diagnostic";
+  const lockBadge = (tag) => `<span class="lock-pill">${esc(tag)}</span>`;
+  const upscaler = cfg.upscaler || "auto";
+  const scaleAuto = isPw ? false : (cfg.render_scale_auto ?? true);
+  const minScale = upscaler === "fsr" ? 0.67 : 0.5;
+  const effScale = isPw ? 0.67 : Math.max(minScale, Number(cfg.render_scale ?? 1.0));
+  const shownHud = isDiag
+    ? "detailed"
+    : isPw
+      ? (cfg.mini_hud === "detailed" ? "detailed" : "compact")
+      : cfg.mini_hud;
+  const shownShaderBanner = isDiag ? true : cfg.shader_overlay;
+  const shownDiagLog = isDiag ? true : cfg.diagnostic_log;
+  const shownWindow = isPw ? "fullscreen" : (cfg.window_mode || "borderless");
+  const shownRes = isPw ? "3840x2160" : cfg.output_resolution;
+  const shownUpscaler = upscaler;
+  const shownAniso = isPw ? "off" : cfg.aniso;
+  const shownSharpen = isPw ? 0 : Number(cfg.sharpen ?? 0);
+  const shownGamescope = isPw ? true : cfg.use_gamescope;
+  const shownMipDrop = isPw ? 0 : Number(cfg.mip_drop ?? 0);
+  const shownBudgetMb = isPw ? 0 : Number(cfg.streaming_budget_mb ?? 0);
+  const shownShadowScale = isPw ? "native" : (cfg.shadow_scale || "native");
+  const shownRtEnabled = launchMode === "portwatch_rt_on"
+    ? true
+    : launchMode === "portwatch_rt_off"
+      ? false
+      : (cfg.rt_enabled ?? true);
+  const modeLock = isPw ? lockBadge("PortWatch") : isDiag ? lockBadge("Diagnostic") : "";
+  const pwLock = isPw ? lockBadge("PortWatch") : "";
+  const diagLock = isDiag ? lockBadge("Diagnostic") : "";
+  return `
+    <div class="page-header">
+      <div>
+        <h1 class="page-title">Overlay &amp; profiles</h1>
+        <p class="page-subtitle">Diagnostic HUD, PortWatch benchmark mode, upscaling, and per-game overlay schemas.</p>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h2 class="panel-title">Diagnostic &amp; stream overlay</h2>
+      <div class="form-grid">
+        <div class="form-label">Launch mode ${hintTip("Normal: uses your configured settings. Diagnostic: forces Detailed HUD, live log, markers, GPU queue stats, and frame capture hooks. PortWatch: locks Series X, 3840x2160 @ 67%, Gamescope 4K scaling, Detailed HUD, and PresentMon CSV logging.")}</div>
+        <div class="segmented">
+          ${[
+            ["normal", "Normal"],
+            ["diagnostic", "Diagnostic"],
+            ["portwatch_rt_on", "PortWatch (RT On)"],
+            ["portwatch_rt_off", "PortWatch (RT Off)"],
+          ]
+            .map(([val, lbl]) => `<button class="seg-btn ${launchMode === val ? "active" : ""}" data-ov-mode="${val}" type="button">${lbl}</button>`)
+            .join("")}
+        </div>
+
+        <div class="form-label">Corner Mini-HUD ${modeLock} ${hintTip("Shows live FPS, frame time, and VRAM usage on top of the game. Toggle in-game anytime with F10.")}</div>
+        <div class="segmented">
+          <button class="seg-btn ${shownHud === "off" ? "active" : ""}" data-ov-hud="off" type="button" ${isPw || isDiag ? "disabled" : ""}>Off</button>
+          <button class="seg-btn ${shownHud === "compact" ? "active" : ""}" data-ov-hud="compact" type="button" ${isDiag ? "disabled" : ""}>Compact</button>
+          <button class="seg-btn ${shownHud === "detailed" ? "active" : ""}" data-ov-hud="detailed" type="button" ${isDiag ? "disabled" : ""}>Detailed</button>
+        </div>
+
+        <div class="form-label">Shader compile banner ${diagLock} ${hintTip("Displays a corner notice whenever Vulkan pauses to compile new shaders or pipelines.")}</div>
+        <label class="form-row" style="cursor:${isDiag ? "not-allowed" : "pointer"};">
+          <input id="chk-shader-overlay" type="checkbox" ${shownShaderBanner ? "checked" : ""} ${isDiag ? "disabled" : ""}>
+          <span>Show "Compiling shaders N/M" banner during pipeline waits</span>
+        </label>
+
+        <div class="form-label">Live diagnostic log ${diagLock} ${hintTip("Writes detailed vkback Vulkan telemetry to /tmp/vkback-live/vk.log for debugging stutters or crashes.")}</div>
+        <div class="form-row">
+          <label class="form-row" style="cursor:${isDiag ? "not-allowed" : "pointer"};">
+            <input id="chk-diag-log" type="checkbox" ${shownDiagLog ? "checked" : ""} ${isDiag ? "disabled" : ""}>
+            <span>Write vkback telemetry (<span class="mono">VKB_LIVE_LOG</span>)</span>
+          </label>
+          <button class="btn" id="btn-open-diag-log" type="button">Open log folder</button>
+        </div>
+
+        <div class="form-label">Present mode ${pwLock} ${hintTip("Immediate: lowest latency, may tear. Mailbox: low latency without tearing. Fifo (VSync): locked to monitor refresh.")}</div>
+        <div class="segmented">
+          <button class="seg-btn ${cfg.present_mode === "immediate" ? "active" : ""}" data-ov-present="immediate" type="button" ${isPw ? "disabled" : ""}>Immediate</button>
+          <button class="seg-btn ${cfg.present_mode === "mailbox" ? "active" : ""}" data-ov-present="mailbox" type="button" ${isPw ? "disabled" : ""}>Mailbox</button>
+          <button class="seg-btn ${cfg.present_mode === "fifo" ? "active" : ""}" data-ov-present="fifo" type="button" ${isPw ? "disabled" : ""}>Fifo (VSync)</button>
+        </div>
+
+        <div class="form-label">Display mode ${pwLock} ${hintTip("Fullscreen: dedicated full-screen display. Borderless: fills the screen without borders for fast Alt+Tab. Windowed: standard floating window. Alt+Enter / F11 also toggles in-game.")}</div>
+        <div class="segmented">
+          ${[
+            ["fullscreen", "Fullscreen"],
+            ["borderless", "Borderless"],
+            ["windowed", "Windowed"],
+          ]
+            .map(([val, lbl]) => `<button class="seg-btn ${shownWindow === val ? "active" : ""}" data-ov-window="${val}" type="button" ${isPw ? "disabled" : ""}>${lbl}</button>`)
+            .join("")}
+        </div>
+
+        <div class="form-label">Output resolution ${pwLock} ${hintTip("Target swapchain / window resolution passed to vkback and Gamescope.")}</div>
+        <select class="select" id="sel-output-res" style="width:180px;" ${isPw ? "disabled" : ""}>
+          ${resModes.map((m) => `<option value="${m}" ${shownRes === m ? "selected" : ""}>${m}</option>`).join("")}
+        </select>
+
+        <div class="form-label">Upscaler ${hintTip("Game default lets Series S/X choose its native upscaler. FSR (Quality >= 67%) sets BOXON_UPSCALER=7 and BOXON_FFX_SCALE without frame generation.")}</div>
+        <div class="segmented">
+          ${[
+            ["auto", "Game default"],
+            ["fsr", "FSR (Quality >= 67%)"],
+          ]
+            .map(([val, lbl]) => `<button class="seg-btn ${shownUpscaler === val ? "active" : ""}" data-ov-upscaler="${val}" type="button">${lbl}</button>`)
+            .join("")}
+        </div>
+
+        <div class="form-label">Internal render scale ${pwLock} ${hintTip("Leave checked to unset BOXON_RENDER_SCALE so Series S and Series X use their exact stock internal scaling, or uncheck to override manually.")}</div>
+        <div style="display:flex;flex-direction:column;gap:8px;">
+          <label class="form-row" style="cursor:${isPw ? "not-allowed" : "pointer"};">
+            <input id="chk-scale-auto" type="checkbox" ${scaleAuto ? "checked" : ""} ${isPw ? "disabled" : ""}>
+            <span>Use game's stock console scale (Series S/X default)</span>
+          </label>
+          <div class="range-wrap">
+            <input id="inp-ov-scale-global" type="range" min="${minScale}" max="1.0" step="0.01" value="${effScale.toFixed(2)}" ${isPw || (scaleAuto && upscaler === "auto") ? "disabled" : ""}>
+            <span id="lbl-ov-scale-global" class="mono">${isPw ? "67% (2560×1440 locked)" : scaleAuto && upscaler === "auto" ? "Stock (unset)" : `${Math.round(effScale * 100)}% (${effScale.toFixed(2)}x)`}</span>
+          </div>
+        </div>
+
+        <div class="form-label">Stream capture ${pwLock} ${hintTip("Launches the game inside a Gamescope virtual display so OBS and screen recorders capture cleanly.")}</div>
+        <label class="form-row" style="cursor:${isPw ? "not-allowed" : "pointer"};">
+          <input id="chk-gamescope" type="checkbox" ${shownGamescope ? "checked" : ""} ${isPw ? "disabled" : ""}>
+          <span>Wrap launch in Gamescope virtual display (for OBS / streaming)</span>
+        </label>
+
+        <div class="form-label">Anisotropic filtering ${pwLock} ${hintTip("Sharpens textures viewed at steep angles (roads, floors) with minimal GPU cost.")}</div>
+        <div class="segmented">
+          ${["off", "4x", "8x", "16x"]
+            .map((a) => `<button class="seg-btn ${shownAniso === a ? "active" : ""}" data-ov-aniso="${a}" type="button" ${isPw ? "disabled" : ""}>${a === "off" ? "Off" : a.toUpperCase()}</button>`)
+            .join("")}
+        </div>
+
+        <div class="form-label">Present sharpening ${pwLock} ${hintTip("Lightweight post-present CAS sharpening pass. Higher values make edges crisper.")}</div>
+        <div class="range-wrap">
+          <input id="inp-sharpen" type="range" min="0" max="1" step="0.1" value="${shownSharpen}" ${isPw ? "disabled" : ""}>
+          <span id="lbl-sharpen" class="mono">${shownSharpen <= 0.05 ? "Off" : shownSharpen.toFixed(1)}</span>
+        </div>
+
+        <div class="form-label">Streaming detile budget ${pwLock} ${hintTip("Max MB of streamed Xbox textures converted per frame. Lower (32 MB) smooths frame pacing; higher (128–256 MB) reduces texture pop-in.")}</div>
+        <div class="segmented">
+          ${[32, 64, 128, 256]
+            .map((mb) => `<button class="seg-btn ${Number(cfg.refresh_mb) === mb ? "active" : ""}" data-ov-refresh="${mb}" type="button" ${isPw ? "disabled" : ""}>${mb} MB</button>`)
+            .join("")}
+        </div>
+
+        <div class="form-label">Texture mip drop ${pwLock} ${hintTip("Drop highest texture mips on VRAM-constrained GPUs (0 = Native, 1 = Half, 2 = Quarter).")}</div>
+        <div class="segmented">
+          ${[
+            [0, "0 (Native)"],
+            [1, "1 (Half)"],
+            [2, "2 (Quarter)"],
+          ]
+            .map(([val, lbl]) => `<button class="seg-btn ${shownMipDrop === val ? "active" : ""}" data-ov-mip-drop="${val}" type="button" ${isPw ? "disabled" : ""}>${lbl}</button>`)
+            .join("")}
+        </div>
+
+        <div class="form-label">Streaming pool budget ${pwLock} ${hintTip("Soft VRAM budget ceiling for texture residency and eviction.")}</div>
+        <div class="segmented">
+          ${[
+            [0, "Auto"],
+            [512, "512 MB"],
+            [1024, "1024 MB"],
+            [2048, "2048 MB"],
+          ]
+            .map(([mb, lbl]) => `<button class="seg-btn ${shownBudgetMb === mb ? "active" : ""}" data-ov-budget="${mb}" type="button" ${isPw ? "disabled" : ""}>${lbl}</button>`)
+            .join("")}
+        </div>
+
+        <div class="form-label">Shadow / probe scale ${pwLock} ${hintTip("Scales shadow and lighting probe cost on lower-tier GPUs.")}</div>
+        <div class="segmented">
+          ${[
+            ["native", "Native (100%)"],
+            ["half", "Half (50%)"],
+          ]
+            .map(([val, lbl]) => `<button class="seg-btn ${shownShadowScale === val ? "active" : ""}" data-ov-shadow="${val}" type="button" ${isPw ? "disabled" : ""}>${lbl}</button>`)
+            .join("")}
+        </div>
+
+        <div class="form-label">Ray tracing ${pwLock} ${hintTip("Enable or disable ray-traced indirect lighting (BOXON_RT) in normal launch mode.")}</div>
+        <div class="segmented">
+          ${[
+            ["on", "On (Native)"],
+            ["off", "Off"],
+          ]
+            .map(([val, lbl]) => `<button class="seg-btn ${(shownRtEnabled ? "on" : "off") === val ? "active" : ""}" data-ov-rt="${val}" type="button" ${isPw ? "disabled" : ""}>${lbl}</button>`)
+            .join("")}
+        </div>
+      </div>
+
+      <div class="form-row" style="margin-top:18px;">
+        <button class="btn btn-primary" id="btn-save-overlay" type="button">Apply overlay settings</button>
+        <button class="btn" id="btn-auto-tune" type="button" ${isPw ? "disabled" : ""}>Auto-tune from hardware</button>
+        <button class="btn" id="btn-low-vram-preset" type="button" ${isPw ? "disabled" : ""}>Low-VRAM (&lt;=6 GB)</button>
+        <button class="btn" id="btn-toggle-logs-inline" type="button">${state.logDrawerOpen ? "Hide session log" : "View session log"}</button>
+      </div>
+      ${
+        launchMode === "diagnostic"
+          ? `<div class="warm-card" style="margin-top:14px;">
+              <div style="font-weight:700;margin-bottom:6px;">Diagnostic capture active on next launch</div>
+              <div class="muted" style="font-size:12.5px;margin-bottom:10px;">
+                Enables <span class="mono">VKB_LIVE_LOG</span> (<span class="mono">/tmp/vkback-live/vk.log</span>), <span class="mono">VKB_STATS=1</span>, <span class="mono">VKB_MARKS=1</span>, <span class="mono">VKB_LIVE_SHOT=/tmp/vkback-live/shot</span>, shader compile banner, and Detailed Corner Mini-HUD.
+              </div>
+              <div class="form-row">
+                <button class="btn" id="btn-diag-capture" type="button">Capture frame trace</button>
+                <button class="btn" id="btn-open-diag-callout" type="button">Open /tmp/vkback-live</button>
+              </div>
+            </div>`
+          : ""
+      }
+      ${
+        launchMode === "portwatch_rt_on" || launchMode === "portwatch_rt_off"
+          ? `<div class="warm-card" style="margin-top:14px;">
+              <div style="font-weight:700;margin-bottom:6px;">PortWatch Lab Benchmark Compliance (${launchMode === "portwatch_rt_on" ? "RT On" : "RT Off"})</div>
+              <div class="muted" style="font-size:12.5px;line-height:1.5;">
+                Series X · 3840×2160 output · 67% (1440p) internal · No Frame Gen · Aniso Off · ${shownHud === "detailed" ? "Detailed" : "Compact"} HUD · CSV: <span class="mono">/tmp/vkback-live/portwatch-frametimes.csv</span>${shownDiagLog ? "" : " · Enable Live diagnostic log for frame traces"} · <span class="mono">Super+S</span> in Gamescope for 4K #evidence
+              </div>
+              <div class="form-row" style="margin-top:10px;">
+                <button class="btn" id="btn-diag-capture" type="button">Capture frame trace</button>
+                <button class="btn" id="btn-open-diag-callout" type="button">Open /tmp/vkback-live</button>
+              </div>
+            </div>`
+          : ""
+      }
+      ${
+        state.autoTuneReport
+          ? `<div class="warm-card" style="margin-top:14px;">
+              <div style="font-weight:700;margin-bottom:6px;">Detected hardware &amp; applied preset</div>
+              <div class="muted" style="font-size:12.5px;margin-bottom:8px;">
+                ${esc(state.autoTuneReport.profile.gpu_name)}${state.autoTuneReport.profile.vram_mb ? ` (${Math.round(state.autoTuneReport.profile.vram_mb / 1024)} GB VRAM)` : ""}
+                · ${esc(state.autoTuneReport.profile.cpu_threads)} CPU threads${state.autoTuneReport.profile.ram_mb ? ` · ${Math.round(state.autoTuneReport.profile.ram_mb / 1024)} GB RAM` : ""}
+                · ${esc(state.autoTuneReport.profile.display_width)}x${esc(state.autoTuneReport.profile.display_height)}@${esc(state.autoTuneReport.profile.display_hz)}Hz${state.autoTuneReport.profile.vrr_capable ? " (VRR)" : ""}
+                · Gamescope: ${state.autoTuneReport.profile.gamescope_available ? "installed" : "missing"}
+              </div>
+              <ul style="margin:0;padding-left:18px;font-size:12.5px;line-height:1.5;color:var(--ink-muted);">
+                ${state.autoTuneReport.notes.map((n) => `<li>${esc(n)}</li>`).join("")}
+              </ul>
+            </div>`
+          : ""
+      }
+    </div>
+
+    <div class="panel">
+      <h2 class="panel-title">Per-game schema profile</h2>
+      <div class="form-row">
+        <span class="form-label">Profile file</span>
+        <input class="input grow" id="inp-profile-path" type="text" value="${esc(state.profile.path)}">
+        <button class="btn" id="btn-profile-browse" type="button">Browse...</button>
+        <button class="btn" id="btn-profile-load" type="button">Load</button>
+        <button class="btn btn-primary" id="btn-profile-save" type="button" ${doc ? "" : "disabled"}>Save</button>
+      </div>
+      ${state.profile.feedback ? `<p class="muted" style="margin:10px 0 0;color:var(--signal);">${esc(state.profile.feedback)}</p>` : ""}
+      ${
+        doc
+          ? `<hr style="border:none;border-top:1px solid var(--border);margin:16px 0;">
+            <div style="font-weight:700;margin-bottom:12px;">Title ID: ${esc(doc.title_id)} · ${esc(doc.label)}</div>
+            <div class="form-grid">
+              <div class="form-label">Default FPS target</div>
+              <input class="input" id="inp-profile-fps" type="number" min="0" max="240" value="${esc(doc.default_fps)}">
+              ${(doc.fields || [])
+                .map(
+                  (f, i) => `
+                  <div class="form-label">${esc(f.label)}</div>
+                  <input class="input profile-field" data-idx="${i}" type="text" value="${esc(f.value)}">`
+                )
+                .join("")}
+            </div>`
+          : ""
+      }
+    </div>
+  `;
+}
+
+function renderSaves() {
+  const s = state.saves;
+  const rows = (s.containers || [])
+    .map(
+      (c) => `
+      <div class="list-row">
+        <div>
+          <strong>${esc(c.name)}</strong>
+          <span class="muted"> · v${c.version} · ${(c.blobs || []).length} file(s)</span>
+        </div>
+        <button class="btn export-save-btn" data-save-name="${esc(c.name)}" type="button">Export</button>
+      </div>`
+    )
+    .join("");
+
+  return `
+    <div class="page-header">
+      <div>
+        <h1 class="page-title">Saves &amp; backups</h1>
+        <p class="page-subtitle">Back up, inspect, or import save slots stored by Boxon.</p>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="form-grid">
+        <div class="form-label">Saves folder</div>
+        <div class="form-row">
+          <input class="input grow" id="inp-save-root" type="text" value="${esc(s.root)}">
+          <button class="btn" id="btn-save-root-browse" type="button">Browse...</button>
+          <button class="btn" id="btn-save-root-open" type="button">Open folder</button>
+          <button class="btn" id="btn-save-refresh" type="button">Refresh</button>
+        </div>
+
+        <div class="form-label">Backup / Export folder</div>
+        <div class="form-row">
+          <input class="input grow" id="inp-backup-dir" type="text" value="${esc(s.backupDir)}">
+          <button class="btn" id="btn-backup-browse" type="button">Browse...</button>
+          <button class="btn" id="btn-backup-open" type="button">Open folder</button>
+          <button class="btn" id="btn-backup-all" type="button">Backup all</button>
+        </div>
+
+        <div class="form-label">Import save file</div>
+        <div class="form-row">
+          <input class="input grow" id="inp-import-src" type="text" value="${esc(s.importSrc)}">
+          <button class="btn" id="btn-import-browse" type="button">Browse...</button>
+          <input class="input" id="inp-import-slot" type="text" style="width:120px" value="${esc(s.importSlot)}" placeholder="slot_01">
+          <button class="btn btn-primary" id="btn-import-run" type="button">Import</button>
+        </div>
+      </div>
+      ${rows ? `<hr style="border:none;border-top:1px solid var(--border);margin:16px 0;">${rows}` : `<p class="muted" style="margin:14px 0 0;">Click Refresh to list save containers.</p>`}
+    </div>
+  `;
+}
+
+function renderSettings() {
+  const cfg = state.config;
+  const entry = selectedEntry();
+  const gpus = state.hardware.gpus || [];
+  const showGpuPicker = gpus.length > 1 || !!cfg.gpu_selector;
+  const isPw = cfg.launch_mode === "portwatch_rt_on" || cfg.launch_mode === "portwatch_rt_off";
+  const pwLock = isPw ? `<span class="lock-pill">PortWatch</span>` : "";
+  const shownBackend = isPw ? "vulkan" : cfg.backend;
+  const shownConsole = isPw ? "series-x" : cfg.console_profile;
+  const shownScale = isPw ? 0.67 : Number(cfg.render_scale);
+  const shownFps = isPw ? (cfg.fps_limit === 0 ? 0 : 60) : cfg.fps_limit;
+
+  return `
+    <div class="page-header">
+      <div>
+        <h1 class="page-title">Settings</h1>
+        <p class="page-subtitle">Runtime defaults, graphics backend, paths, and per-game overrides.</p>
+      </div>
+    </div>
+
+    ${
+      isPw
+        ? `<div class="warm-card" style="margin-top:0;margin-bottom:16px;">
+            <div style="font-weight:700;">PortWatch benchmark mode is active</div>
+            <div class="muted" style="font-size:12.5px;margin-top:4px;">Console, resolution scale, FPS, and per-game overrides are locked to Lab rules. Switch Launch mode back to Normal in Overlay &amp; Profiles to unlock.</div>
+          </div>`
+        : ""
+    }
+
+    <div class="panel">
+      <div class="form-grid">
+        <div class="form-label">Appearance</div>
+        <div class="segmented">
+          <button class="seg-btn ${cfg.dark_theme ? "active" : ""}" data-set-theme="dark" type="button">Pit wall (dark)</button>
+          <button class="seg-btn ${!cfg.dark_theme ? "active" : ""}" data-set-theme="light" type="button">Daylight (light)</button>
+        </div>
+
+        <div class="form-label">Graphics mode ${pwLock}</div>
+        <div class="segmented">
+          <button class="seg-btn ${shownBackend === "vulkan" ? "active" : ""}" data-set-backend="vulkan" type="button" ${isPw ? "disabled" : ""}>Boxon (Vulkan)</button>
+          <button class="seg-btn ${shownBackend === "d3d12" ? "active" : ""}" data-set-backend="d3d12" type="button" ${isPw ? "disabled" : ""}>Compatibility (D3D12)</button>
+        </div>
+
+        <div class="form-label">Console profile ${pwLock}</div>
+        <div class="segmented">
+          <button class="seg-btn ${shownConsole === "series-x" ? "active" : ""}" data-set-console="series-x" type="button" ${isPw ? "disabled" : ""}>Series X</button>
+          <button class="seg-btn ${shownConsole === "series-s" ? "active" : ""}" data-set-console="series-s" type="button" ${isPw ? "disabled" : ""}>Series S</button>
+        </div>
+
+        <div class="form-label">Resolution scale ${pwLock}</div>
+        <div class="range-wrap">
+          <input id="inp-scale" type="range" min="0.5" max="1.0" step="0.05" value="${shownScale}" ${isPw ? "disabled" : ""}>
+          <span id="lbl-scale" class="mono">${shownScale.toFixed(2)}×</span>
+        </div>
+
+        <div class="form-label">FPS limit (0 = uncapped) ${pwLock}</div>
+        <input class="input" id="inp-fps" type="number" min="0" max="240" value="${shownFps}" style="width:120px" ${isPw ? "disabled" : ""}>
+
+        ${
+          showGpuPicker
+            ? `<div class="form-label">Graphics card</div>
+               <select class="select" id="sel-gpu">
+                 <option value="" ${!cfg.gpu_selector ? "selected" : ""}>Automatic (Recommended)</option>
+                 ${gpus
+                   .map(
+                     (g) =>
+                       `<option value="${esc(g.selector)}" ${cfg.gpu_selector === g.selector ? "selected" : ""}>${esc(g.name)} (${esc(g.kind)})</option>`
+                   )
+                   .join("")}
+               </select>`
+            : ""
+        }
+
+        <div class="form-label">Saves folder</div>
+        <div class="form-row">
+          <input class="input grow" id="inp-data-dir" type="text" value="${esc(cfg.data_dir)}">
+          <button class="btn" id="btn-data-browse" type="button">Browse...</button>
+          <button class="btn" id="btn-data-open" type="button">Open folder</button>
+        </div>
+
+        <div class="form-label">Shader cache folder</div>
+        <div class="form-row">
+          <input class="input grow" id="inp-cache-dir" type="text" value="${esc(cfg.cache_dir)}" placeholder="Default (${esc(state.resolvedCacheDir)})">
+          <button class="btn" id="btn-cache-browse" type="button">Browse...</button>
+          <button class="btn" id="btn-cache-open" type="button">Open folder</button>
+        </div>
+      </div>
+
+      <div style="margin-top:16px;">
+        <label class="form-row" style="cursor:pointer;">
+          <input id="chk-dev" type="checkbox" ${cfg.developer_mode ? "checked" : ""}>
+          <span>Developer options</span>
+        </label>
+      </div>
+
+      ${
+        cfg.developer_mode
+          ? `<div class="form-grid" style="margin-top:14px;">
+              <div class="form-label">Raw GPU selector</div>
+              <input class="input" id="inp-gpu-raw" type="text" value="${esc(cfg.gpu_selector)}">
+              <div class="form-label">Boxon executable</div>
+              <div class="form-row">
+                <input class="input grow" id="inp-runtime-path" type="text" value="${esc(cfg.runtime_path)}" placeholder="Auto-detected">
+                <button class="btn" id="btn-runtime-browse" type="button">Browse...</button>
+              </div>
+              <div class="form-label">Wine / Proton runner</div>
+              <div class="form-row">
+                <input class="input grow" id="inp-wine-path" type="text" value="${esc(cfg.wine_path)}" placeholder="Auto-detected">
+                <button class="btn" id="btn-wine-browse" type="button">Browse...</button>
+              </div>
+            </div>`
+          : ""
+      }
+
+      <div class="form-row" style="margin-top:18px;">
+        <button class="btn btn-primary" id="btn-save-settings" type="button">Save settings</button>
+        <button class="btn" id="btn-copy-diag" type="button">Copy diagnostics</button>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h2 class="panel-title">Per-game overrides</h2>
+      ${
+        entry
+          ? `<p class="muted" style="margin-top:0;">Selected game: <strong>${esc(entry.display_name)}</strong> (${esc(entry.title_id)})</p>
+             <div class="form-grid">
+               <div class="form-label">FPS limit override ${pwLock}</div>
+               <input class="input" id="inp-ov-fps" type="text" placeholder="Use global default" value="${entry && state.titleOverride.fps_limit !== null ? esc(state.titleOverride.fps_limit) : ""}" ${isPw ? "disabled" : ""}>
+               <div class="form-label">Resolution scale override ${pwLock}</div>
+               <input class="input" id="inp-ov-scale" type="text" placeholder="Use global default (0.50 - 1.00)" value="${entry && state.titleOverride.render_scale !== null ? esc(state.titleOverride.render_scale) : ""}" ${isPw ? "disabled" : ""}>
+             </div>
+             <div class="form-row" style="margin-top:14px;">
+               <button class="btn btn-primary" id="btn-ov-save" type="button" ${isPw ? "disabled" : ""}>Save override</button>
+               <button class="btn" id="btn-ov-reset" type="button" ${isPw ? "disabled" : ""}>Reset to default</button>
+             </div>`
+          : `<p class="muted">Select a game in Library to edit per-game overrides.</p>`
+      }
+    </div>
+  `;
+}
+
+function renderProblems() {
+  const failing = (state.hardware.checks || []).filter((c) => !c.ok);
+  return `
+    <div class="page-header">
+      <div>
+        <h1 class="page-title">Problems</h1>
+        <p class="page-subtitle">Runtime, driver, and folder readiness checks.</p>
+      </div>
+    </div>
+    ${
+      failing.length === 0
+        ? `<div class="panel"><span class="status-pill status-ok"><span class="status-dot"></span>All clear</span><p class="muted" style="margin:10px 0 0;">No hardware or setup issues remain.</p></div>`
+        : failing
+            .map(
+              (c) => `
+              <div class="panel">
+                <h2 class="panel-title" style="color:var(--fault);">${esc(c.label)}</h2>
+                <p class="muted" style="margin:0 0 10px;">${esc(c.why)}</p>
+                ${(c.steps || []).map((s, i) => `<div style="margin:4px 0;">${i + 1}. ${esc(s)}</div>`).join("")}
+              </div>`
+            )
+            .join("")
+    }
+    <div class="form-row">
+      <button class="btn btn-primary" id="btn-prob-recheck" type="button" ${state.busy.hardware ? "disabled" : ""}>
+        ${state.busy.hardware ? "Checking..." : "Check again"}
+      </button>
+      <button class="btn" id="btn-prob-settings" type="button">Open Settings</button>
+      <button class="btn" id="btn-copy-diag" type="button">Copy diagnostics</button>
+    </div>
+  `;
+}
+
+function renderSetup() {
+  const stepIdx = state.view === "setup-graphics" ? 0 : state.view === "setup-folder" ? 1 : 2;
+  const stepper = `
+    <div class="stepper">
+      <div class="brand-wordmark" style="font-size:17px;margin-right:10px;"><span>BO</span><span class="brand-x">X</span><span>ON</span></div>
+      ${["1. Graphics", "2. Folder", "3. Ready"]
+        .map((lbl, i) => `<div class="step-item ${i === stepIdx ? "active" : ""}">${lbl}</div>`)
+        .join("")}
+    </div>
+  `;
+
+  if (state.view === "setup-graphics") {
+    const gpus = state.hardware.gpus || [];
+    return `${stepper}
+      <h1 class="page-title">Graphics adapter</h1>
+      <p class="page-subtitle" style="margin-bottom:16px;">Boxon inspects your machine and selects the best Vulkan 1.3 GPU.</p>
+      <div class="panel">
+        ${
+          gpus.length <= 1
+            ? `<p>Detected GPU: <strong>${esc(gpus[0]?.name || "System Vulkan Adapter")}</strong></p>`
+            : `<div class="form-grid">
+                <div class="form-label">Graphics card</div>
+                <select class="select" id="sel-setup-gpu">
+                  <option value="" ${!state.config.gpu_selector ? "selected" : ""}>Automatic (Recommended)</option>
+                  ${gpus.map((g) => `<option value="${esc(g.selector)}" ${state.config.gpu_selector === g.selector ? "selected" : ""}>${esc(g.name)} (${esc(g.kind)})</option>`).join("")}
+                </select>
+              </div>`
+        }
+        <div class="form-row" style="margin-top:16px;">
+          <button class="btn" id="btn-setup-detect" type="button">Detect graphics again</button>
+          <button class="btn btn-play" id="btn-setup-next1" type="button">Continue</button>
+          <button class="btn" id="btn-setup-skip" type="button">Skip setup</button>
+        </div>
+      </div>`;
+  }
+
+  if (state.view === "setup-folder") {
+    const entries = state.library.entries || [];
+    return `${stepper}
+      <h1 class="page-title">Choose library folder</h1>
+      <p class="page-subtitle" style="margin-bottom:16px;">Choose the main folder where your games are stored.</p>
+      <div class="panel">
+        <div class="form-row">
+          <span class="form-label">Games folder</span>
+          <input class="input grow" id="inp-setup-lib" type="text" value="${esc(state.config.library_root)}">
+          <button class="btn" id="btn-setup-browse" type="button">Browse...</button>
+          <button class="btn" id="btn-setup-scan" type="button">Scan folder</button>
+        </div>
+        <p class="muted" style="margin:12px 0 0;">
+          ${entries.length > 0 ? `${entries.length} playable game(s) ready.` : "Make sure each game subfolder contains MicrosoftGame.config."}
+        </p>
+        <div class="form-row" style="margin-top:16px;">
+          <button class="btn" id="btn-setup-back2" type="button">Back</button>
+          <button class="btn btn-play" id="btn-setup-next2" type="button">Continue</button>
+        </div>
+      </div>`;
+  }
+
+  return `${stepper}
+    <h1 class="page-title">Ready to play</h1>
+    <div class="panel" style="margin-top:14px;">
+      ${(state.hardware.checks || [])
+        .map(
+          (c) => `
+          <div class="list-row">
+            <div class="form-row">
+              <span class="status-pill ${c.ok ? "status-ok" : "status-fault"}"><span class="status-dot"></span>${c.ok ? "OK" : "Issue"}</span>
+              <strong>${esc(c.label)}</strong>
+            </div>
+            <span class="muted">${esc(c.why)}</span>
+          </div>`
+        )
+        .join("")}
+      <div class="form-row" style="margin-top:16px;">
+        <button class="btn btn-play" id="btn-setup-finish" type="button">Open Library</button>
+      </div>
+    </div>`;
+}
+
+function bindActionButtons(root) {
+  root.querySelectorAll('[data-action="stop"]').forEach((btn) => {
+    btn.onclick = () => invoke("stop_active");
+  });
+}
+
+function viewTitle(view) {
+  const names = {
+    library: "Library",
+    preparation: "Preparation",
+    profiles: "Overlay & Profiles",
+    saves: "Saves",
+    settings: "Settings",
+    problems: "Problems",
+    "setup-graphics": "Setup · Graphics",
+    "setup-folder": "Setup · Folder",
+    "setup-ready": "Setup · Ready",
+  };
+  return names[view] || "Launcher";
+}
+
+function renderLogDrawer() {
+  const drawer = document.getElementById("log-drawer");
+  const body = document.getElementById("log-body");
+  if (!drawer || !body) return;
+  drawer.classList.toggle("hidden", !state.logDrawerOpen);
+  const btn = document.getElementById("btn-logs");
+  if (btn) btn.classList.toggle("active", state.logDrawerOpen);
+  if (!state.logDrawerOpen) return;
+  const nearBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 36;
+  body.textContent = state.logs.length > 0 ? state.logs.join("\n") : "No session logs yet.";
+  if (nearBottom || body.scrollTop === 0) {
+    body.scrollTop = body.scrollHeight;
+  }
+}
+
+function render() {
+  applyTheme();
+  const ctxEl = document.getElementById("titlebar-context");
+  if (ctxEl) ctxEl.textContent = viewTitle(state.view);
+  renderSidebar();
+  const container = document.getElementById("view-container");
+  if (state.view === "library") container.innerHTML = renderLibrary();
+  else if (state.view === "preparation") container.innerHTML = renderPreparation();
+  else if (state.view === "profiles") container.innerHTML = renderProfiles();
+  else if (state.view === "saves") container.innerHTML = renderSaves();
+  else if (state.view === "settings") container.innerHTML = renderSettings();
+  else if (state.view === "problems") container.innerHTML = renderProblems();
+  else container.innerHTML = renderSetup();
+
+  bindViewHandlers(container);
+  bindActionButtons(container);
+  renderWarmOnly();
+  renderPalette();
+  renderLaunchModal();
+  renderLogDrawer();
+}
+
+function openLaunchPrompt(titleId) {
+  if (state.launchStatus.active) return;
+  state.launchModal = { open: true, titleId, phase: "ask" };
+  renderLaunchModal();
+}
+
+function renderLaunchModal() {
+  const backdrop = document.getElementById("launch-modal-backdrop");
+  const modal = document.getElementById("launch-modal");
+  if (!backdrop || !modal) return;
+  if (!state.launchModal.open) {
+    backdrop.classList.add("hidden");
+    return;
+  }
+  const entry = state.library.entries.find((e) => e.title_id === state.launchModal.titleId) || selectedEntry();
+  if (!entry) {
+    state.launchModal.open = false;
+    backdrop.classList.add("hidden");
+    return;
+  }
+  backdrop.classList.remove("hidden");
+
+  const coverUrl = state.artUrls.get(`${entry.title_id}:cover`) || "";
+  const thumbHtml = coverUrl
+    ? `<img class="card-thumb" src="${coverUrl}" alt="" style="width:48px;height:48px;">`
+    : `<div class="card-thumb-fallback" style="width:48px;height:48px;">${esc(entry.display_name.slice(0, 2).toUpperCase())}</div>`;
+
+  if (state.launchModal.phase === "ask") {
+    modal.innerHTML = `
+      <div class="launch-modal-head">
+        ${thumbHtml}
+        <div>
+          <h2 class="launch-modal-title">${esc(entry.display_name)}</h2>
+          <div class="launch-modal-sub">Pre-launch shader &amp; pipeline preparation</div>
+        </div>
+      </div>
+      <p class="launch-modal-body">
+        Would you like to prepare shaders and GPU pipelines before launching? Pre-building reduces in-game stutter and speeds up startup.
+      </p>
+      <div class="launch-modal-actions">
+        <button class="btn" id="btn-lm-cancel" type="button">Cancel</button>
+        <button class="btn" id="btn-lm-skip" type="button">Skip &amp; Play now</button>
+        <button class="btn btn-play" id="btn-lm-prepare" type="button">Prepare &amp; Play</button>
+      </div>
+    `;
+    modal.querySelector("#btn-lm-cancel").onclick = () => {
+      state.launchModal.open = false;
+      renderLaunchModal();
+    };
+    modal.querySelector("#btn-lm-skip").onclick = () => {
+      state.launchModal.open = false;
+      renderLaunchModal();
+      if (state.config?.launch_mode === "diagnostic") {
+        state.logDrawerOpen = true;
+        renderLogDrawer();
+      }
+      invoke("launch_title", { titleId: entry.title_id, warmFirst: false }).catch((err) => addToast("fault", "Launch failed:", err));
+    };
+    modal.querySelector("#btn-lm-prepare").onclick = () => {
+      state.launchModal.phase = "warming";
+      renderLaunchModal();
+      renderWarmOnly();
+      if (state.config?.launch_mode === "diagnostic") {
+        state.logDrawerOpen = true;
+        renderLogDrawer();
+      }
+      invoke("launch_title", { titleId: entry.title_id, warmFirst: true }).catch((err) => {
+        state.launchModal.open = false;
+        renderLaunchModal();
+        addToast("fault", "Launch failed:", err);
+      });
+    };
+  } else {
+    modal.innerHTML = `
+      <div class="launch-modal-head">
+        ${thumbHtml}
+        <div>
+          <h2 class="launch-modal-title">Launching ${esc(entry.display_name)}</h2>
+          <div class="launch-modal-sub">Processing shaders &amp; GPU pipelines...</div>
+        </div>
+      </div>
+      <div id="launch-modal-warm-slot">${buildWarmCardHtml(false)}</div>
+      <div class="launch-modal-actions">
+        <button class="btn btn-danger" id="btn-lm-abort" type="button">Cancel</button>
+        <button class="btn btn-primary" id="btn-lm-skip-now" type="button">Skip &amp; Launch</button>
+      </div>
+    `;
+    modal.querySelector("#btn-lm-skip-now").onclick = () => invoke("skip_warm_to_launch");
+    modal.querySelector("#btn-lm-abort").onclick = () => invoke("stop_active");
+  }
+}
+
+function bindViewHandlers(root) {
+  const on = (id, fn) => {
+    const el = root.querySelector(`#${id}`);
+    if (el) el.onclick = fn;
+  };
+
+  on("btn-scan-lib", async () => {
+    state.busy.library = true;
+    render();
+    try {
+      state.library = await invoke("rescan_library", { root: state.config.library_root });
+      state.hardware = await invoke("refresh_hardware");
+      if (!selectedEntry() && state.library.entries.length > 0) {
+        await selectTitle(state.library.entries[0].title_id);
+      }
+      addToast("ok", "Scan complete:", `${state.library.entries.length} game(s) found.`);
+    } catch (e) {
+      addToast("fault", "Scan failed:", e);
+    } finally {
+      state.busy.library = false;
+      render();
+    }
+  });
+
+  on("btn-change-lib", async () => {
+    const picked = await invoke("pick_directory", { title: "Choose Library Folder", startDir: state.config.library_root });
+    if (picked) {
+      state.config.library_root = picked;
+      state.library = await invoke("rescan_library", { root: picked });
+      state.hardware = await invoke("refresh_hardware");
+      if (state.library.entries.length > 0) await selectTitle(state.library.entries[0].title_id);
+      else render();
+    }
+  });
+
+  on("btn-open-lib", () => invoke("open_folder", { path: state.config.library_root }).catch((e) => addToast("fault", "Open folder failed:", e)));
+  on("btn-empty-choose", () => {
+    state.view = "setup-folder";
+    render();
+  });
+
+  on("btn-play", () => {
+    const e = selectedEntry();
+    if (e) openLaunchPrompt(e.title_id);
+  });
+  on("btn-hero-prepare", () => {
+    const e = selectedEntry();
+    if (!e) return;
+    state.view = "preparation";
+    render();
+    invoke("warm_title", { titleId: e.title_id }).catch((err) => addToast("fault", "Preparation failed:", err));
+  });
+  on("btn-hero-folder", () => {
+    const e = selectedEntry();
+    if (e) invoke("open_folder", { path: e.root_dir }).catch((err) => addToast("fault", "Open folder failed:", err));
+  });
+
+  root.querySelectorAll("[data-select-title]").forEach((btn) => {
+    btn.onclick = () => selectTitle(btn.dataset.selectTitle);
+  });
+
+  // Preparation
+  on("btn-open-cache", () => invoke("open_folder", { path: state.resolvedCacheDir }).catch((e) => addToast("fault", "Open folder failed:", e)));
+  on("btn-warm-now", () => {
+    const e = selectedEntry();
+    if (e) invoke("warm_title", { titleId: e.title_id }).catch((err) => addToast("fault", "Preparation failed:", err));
+  });
+  on("btn-clear-ask", () => { state.confirmClearCache = true; render(); });
+  on("btn-clear-cancel", () => { state.confirmClearCache = false; render(); });
+  on("btn-clear-confirm", async () => {
+    try {
+      const res = await invoke("clear_shader_cache");
+      addToast(res.files === 0 ? "info" : "ok", res.files === 0 ? "Already clear:" : "Cache cleared:", `Removed ${res.files} file(s) (${fmtBytes(res.bytes)}).`);
+    } catch (e) {
+      addToast("fault", "Clear failed:", e);
+    } finally {
+      state.confirmClearCache = false;
+      render();
+    }
+  });
+
+  // Overlay & Profiles
+  root.querySelectorAll("[data-ov-mode]").forEach((btn) => {
+    btn.onclick = () => { state.config.launch_mode = btn.dataset.ovMode; render(); };
+  });
+  root.querySelectorAll("[data-ov-upscaler]").forEach((btn) => {
+    btn.onclick = () => {
+      state.config.upscaler = btn.dataset.ovUpscaler;
+      if (state.config.upscaler === "fsr" && Number(state.config.render_scale ?? 1.0) < 0.67) {
+        state.config.render_scale = 0.67;
+      }
+      render();
+    };
+  });
+  const chkScaleAuto = root.querySelector("#chk-scale-auto");
+  if (chkScaleAuto) {
+    chkScaleAuto.onchange = () => {
+      state.config.render_scale_auto = chkScaleAuto.checked;
+      render();
+    };
+  }
+  const ovScaleInp = root.querySelector("#inp-ov-scale-global");
+  if (ovScaleInp) {
+    ovScaleInp.oninput = () => {
+      const val = Number(ovScaleInp.value);
+      state.config.render_scale = val;
+      const lbl = root.querySelector("#lbl-ov-scale-global");
+      if (lbl) lbl.textContent = `${Math.round(val * 100)}% (${val.toFixed(2)}x)`;
+    };
+  }
+  root.querySelectorAll("[data-ov-hud]").forEach((btn) => {
+    btn.onclick = () => { state.config.mini_hud = btn.dataset.ovHud; render(); };
+  });
+  root.querySelectorAll("[data-ov-present]").forEach((btn) => {
+    btn.onclick = () => { state.config.present_mode = btn.dataset.ovPresent; render(); };
+  });
+  root.querySelectorAll("[data-ov-window]").forEach((btn) => {
+    btn.onclick = () => { state.config.window_mode = btn.dataset.ovWindow; render(); };
+  });
+  root.querySelectorAll("[data-ov-aniso]").forEach((btn) => {
+    btn.onclick = () => { state.config.aniso = btn.dataset.ovAniso; render(); };
+  });
+  root.querySelectorAll("[data-ov-refresh]").forEach((btn) => {
+    btn.onclick = () => { state.config.refresh_mb = Number(btn.dataset.ovRefresh); render(); };
+  });
+  root.querySelectorAll("[data-ov-mip-drop]").forEach((btn) => {
+    btn.onclick = () => { state.config.mip_drop = Number(btn.dataset.ovMipDrop); render(); };
+  });
+  root.querySelectorAll("[data-ov-budget]").forEach((btn) => {
+    btn.onclick = () => { state.config.streaming_budget_mb = Number(btn.dataset.ovBudget); render(); };
+  });
+  root.querySelectorAll("[data-ov-shadow]").forEach((btn) => {
+    btn.onclick = () => { state.config.shadow_scale = btn.dataset.ovShadow; render(); };
+  });
+  root.querySelectorAll("[data-ov-rt]").forEach((btn) => {
+    btn.onclick = () => { state.config.rt_enabled = btn.dataset.ovRt === "on"; render(); };
+  });
+  const chkShaderOv = root.querySelector("#chk-shader-overlay");
+  if (chkShaderOv) chkShaderOv.onchange = () => { state.config.shader_overlay = chkShaderOv.checked; };
+  const chkDiagLog = root.querySelector("#chk-diag-log");
+  if (chkDiagLog) chkDiagLog.onchange = () => { state.config.diagnostic_log = chkDiagLog.checked; };
+  const chkGamescope = root.querySelector("#chk-gamescope");
+  if (chkGamescope) chkGamescope.onchange = () => { state.config.use_gamescope = chkGamescope.checked; };
+  const selRes = root.querySelector("#sel-output-res");
+  if (selRes) selRes.onchange = () => { state.config.output_resolution = selRes.value; };
+  const sharpenInp = root.querySelector("#inp-sharpen");
+  if (sharpenInp) {
+    sharpenInp.oninput = () => {
+      state.config.sharpen = Number(sharpenInp.value);
+      const lbl = root.querySelector("#lbl-sharpen");
+      if (lbl) lbl.textContent = state.config.sharpen <= 0.05 ? "Off" : state.config.sharpen.toFixed(1);
+    };
+  }
+  on("btn-open-diag-log", () => invoke("open_diagnostic_log").catch((e) => addToast("fault", "Open log failed:", e)));
+  on("btn-open-diag-callout", () => invoke("open_diagnostic_log").catch((e) => addToast("fault", "Open log failed:", e)));
+  on("btn-diag-capture", async () => {
+    try {
+      const msg = await invoke("trigger_diagnostic_capture");
+      addToast("ok", "Capture armed:", msg);
+    } catch (e) {
+      addToast("fault", "Capture failed:", e);
+    }
+  });
+  on("btn-toggle-logs-inline", () => {
+    state.logDrawerOpen = !state.logDrawerOpen;
+    renderLogDrawer();
+    render();
+  });
+  on("btn-save-overlay", async () => {
+    try {
+      state.hardware = await invoke("save_config", { cfg: state.config });
+      addToast("ok", "Overlay applied:", "Updated ~/.config/boxon/overlay.conf and launch settings.");
+      render();
+    } catch (e) {
+      addToast("fault", "Save failed:", e);
+    }
+  });
+  on("btn-auto-tune", async () => {
+    try {
+      const report = await invoke("auto_tune_system");
+      state.config = report.config;
+      state.autoTuneReport = report;
+      addToast("ok", "Auto-tuned:", `Applied recommended settings for ${report.profile.gpu_name}.`);
+      render();
+    } catch (e) {
+      addToast("fault", "Auto-tune failed:", e);
+    }
+  });
+  on("btn-low-vram-preset", () => {
+    state.config.mip_drop = 1;
+    state.config.refresh_mb = 32;
+    state.config.streaming_budget_mb = 1024;
+    state.config.shadow_scale = "half";
+    state.config.render_scale_auto = false;
+    state.config.render_scale = 0.75;
+    state.config.rt_enabled = false;
+    render();
+    addToast("ok", "Low-VRAM (<=6 GB):", "Applied preset (click Apply overlay settings to save).");
+  });
+
+  // Profiles
+  on("btn-profile-browse", async () => {
+    const p = await invoke("pick_file_dialog", { title: "Choose Profile File", startDir: state.profile.path });
+    if (p) { state.profile.path = p; render(); }
+  });
+  on("btn-profile-load", async () => {
+    const inp = root.querySelector("#inp-profile-path");
+    if (inp) state.profile.path = inp.value;
+    try {
+      state.profile.doc = await invoke("load_profile", { path: state.profile.path });
+      state.profile.feedback = "Loaded profile file.";
+    } catch (e) {
+      state.profile.feedback = `Load error: ${e}`;
+    }
+    render();
+  });
+  on("btn-profile-save", async () => {
+    if (!state.profile.doc) return;
+    const fpsEl = root.querySelector("#inp-profile-fps");
+    if (fpsEl) state.profile.doc.default_fps = Number(fpsEl.value || 0);
+    root.querySelectorAll(".profile-field").forEach((inp) => {
+      const idx = Number(inp.dataset.idx);
+      if (state.profile.doc.fields[idx]) state.profile.doc.fields[idx].value = inp.value;
+    });
+    try {
+      await invoke("save_profile", { path: state.profile.path, doc: state.profile.doc });
+      state.profile.feedback = "Saved profile file.";
+    } catch (e) {
+      state.profile.feedback = `Save error: ${e}`;
+    }
+    render();
+  });
+
+  // Saves
+  const syncSavesInputs = () => {
+    state.saves.root = root.querySelector("#inp-save-root")?.value ?? state.saves.root;
+    state.saves.backupDir = root.querySelector("#inp-backup-dir")?.value ?? state.saves.backupDir;
+    state.saves.importSrc = root.querySelector("#inp-import-src")?.value ?? state.saves.importSrc;
+    state.saves.importSlot = root.querySelector("#inp-import-slot")?.value ?? state.saves.importSlot;
+  };
+  on("btn-save-root-browse", async () => {
+    syncSavesInputs();
+    const p = await invoke("pick_directory", { title: "Choose Saves Folder", startDir: state.saves.root });
+    if (p) { state.saves.root = p; render(); }
+  });
+  on("btn-save-root-open", () => { syncSavesInputs(); invoke("open_folder", { path: state.saves.root }).catch((e) => addToast("fault", "Open folder failed:", e)); });
+  on("btn-save-refresh", async () => {
+    syncSavesInputs();
+    try {
+      state.saves.containers = await invoke("list_saves", { root: state.saves.root });
+      addToast("ok", "Saves:", `Found ${state.saves.containers.length} save slot(s).`);
+      render();
+    } catch (e) {
+      addToast("fault", "Save scan error:", e);
+    }
+  });
+  on("btn-backup-browse", async () => {
+    syncSavesInputs();
+    const p = await invoke("pick_directory", { title: "Choose Backup Folder", startDir: state.saves.backupDir });
+    if (p) { state.saves.backupDir = p; render(); }
+  });
+  on("btn-backup-open", () => { syncSavesInputs(); invoke("open_folder", { path: state.saves.backupDir }).catch((e) => addToast("fault", "Open folder failed:", e)); });
+  on("btn-backup-all", async () => {
+    syncSavesInputs();
+    try {
+      const n = await invoke("backup_saves", { root: state.saves.root, backupDir: state.saves.backupDir });
+      addToast("ok", "Backup:", `Backed up ${n} file(s).`);
+    } catch (e) {
+      addToast("fault", "Backup failed:", e);
+    }
+  });
+  on("btn-import-browse", async () => {
+    syncSavesInputs();
+    const p = await invoke("pick_file_dialog", { title: "Choose Save File to Import", startDir: state.saves.importSrc });
+    if (p) { state.saves.importSrc = p; render(); }
+  });
+  on("btn-import-run", async () => {
+    syncSavesInputs();
+    try {
+      const msg = await invoke("import_save", { root: state.saves.root, slot: state.saves.importSlot, src: state.saves.importSrc });
+      addToast("ok", "Imported:", msg);
+    } catch (e) {
+      addToast("fault", "Import failed:", e);
+    }
+  });
+  root.querySelectorAll(".export-save-btn").forEach((btn) => {
+    btn.onclick = async () => {
+      syncSavesInputs();
+      if (!state.saves.backupDir.trim()) {
+        addToast("warn", "Export folder needed:", "Choose a Backup / Export folder above first.");
+        return;
+      }
+      try {
+        const count = await invoke("export_save", { root: state.saves.root, name: btn.dataset.saveName, backupDir: state.saves.backupDir });
+        addToast("ok", "Exported:", `${btn.dataset.saveName} (${count} file(s)).`);
+      } catch (e) {
+        addToast("fault", "Export failed:", e);
+      }
+    };
+  });
+
+  // Settings
+  root.querySelectorAll("[data-set-theme]").forEach((btn) => {
+    btn.onclick = async () => {
+      state.config.dark_theme = btn.dataset.setTheme === "dark";
+      applyTheme();
+      state.hardware = await invoke("save_config", { cfg: state.config });
+      render();
+    };
+  });
+  root.querySelectorAll("[data-set-backend]").forEach((btn) => {
+    btn.onclick = () => { state.config.backend = btn.dataset.setBackend; render(); };
+  });
+  root.querySelectorAll("[data-set-console]").forEach((btn) => {
+    btn.onclick = () => { state.config.console_profile = btn.dataset.setConsole; render(); };
+  });
+  const scaleInp = root.querySelector("#inp-scale");
+  if (scaleInp) {
+    scaleInp.oninput = () => {
+      state.config.render_scale = Number(scaleInp.value);
+      const lbl = root.querySelector("#lbl-scale");
+      if (lbl) lbl.textContent = `${state.config.render_scale.toFixed(2)}×`;
+    };
+  }
+  const chkDev = root.querySelector("#chk-dev");
+  if (chkDev) {
+    chkDev.onchange = () => { state.config.developer_mode = chkDev.checked; render(); };
+  }
+  const syncSettingsFields = () => {
+    const fps = root.querySelector("#inp-fps");
+    if (fps) state.config.fps_limit = Math.max(0, Math.min(240, Number(fps.value || 0)));
+    const gpuSel = root.querySelector("#sel-gpu");
+    if (gpuSel) state.config.gpu_selector = gpuSel.value;
+    const gpuRaw = root.querySelector("#inp-gpu-raw");
+    if (gpuRaw) state.config.gpu_selector = gpuRaw.value;
+    const dd = root.querySelector("#inp-data-dir");
+    if (dd) state.config.data_dir = dd.value;
+    const cd = root.querySelector("#inp-cache-dir");
+    if (cd) state.config.cache_dir = cd.value;
+    const rt = root.querySelector("#inp-runtime-path");
+    if (rt) state.config.runtime_path = rt.value;
+    const wp = root.querySelector("#inp-wine-path");
+    if (wp) state.config.wine_path = wp.value;
+  };
+  on("btn-data-browse", async () => {
+    syncSettingsFields();
+    const p = await invoke("pick_directory", { title: "Choose Saves Folder", startDir: state.config.data_dir });
+    if (p) { state.config.data_dir = p; render(); }
+  });
+  on("btn-data-open", () => { syncSettingsFields(); invoke("open_folder", { path: state.config.data_dir }).catch((e) => addToast("fault", "Open folder failed:", e)); });
+  on("btn-cache-browse", async () => {
+    syncSettingsFields();
+    const p = await invoke("pick_directory", { title: "Choose Shader Cache Folder", startDir: state.config.cache_dir || state.resolvedCacheDir });
+    if (p) { state.config.cache_dir = p; render(); }
+  });
+  on("btn-cache-open", () => { syncSettingsFields(); invoke("open_folder", { path: state.config.cache_dir || state.resolvedCacheDir }).catch((e) => addToast("fault", "Open folder failed:", e)); });
+  on("btn-runtime-browse", async () => {
+    syncSettingsFields();
+    const p = await invoke("pick_file_dialog", { title: "Choose Boxon Executable", startDir: state.config.runtime_path });
+    if (p) { state.config.runtime_path = p; render(); }
+  });
+  on("btn-wine-browse", async () => {
+    syncSettingsFields();
+    const p = await invoke("pick_file_dialog", { title: "Choose Wine or Proton Runner", startDir: state.config.wine_path });
+    if (p) { state.config.wine_path = p; render(); }
+  });
+  on("btn-save-settings", async () => {
+    syncSettingsFields();
+    try {
+      state.hardware = await invoke("save_config", { cfg: state.config });
+      addToast("ok", "Saved:", "Global settings updated.");
+      render();
+    } catch (e) {
+      addToast("fault", "Save failed:", e);
+    }
+  });
+  on("btn-copy-diag", async () => {
+    const report = await invoke("build_diagnostics");
+    await navigator.clipboard.writeText(report);
+    addToast("ok", "Copied:", "Diagnostics copied to clipboard.");
+  });
+  on("btn-ov-save", async () => {
+    const entry = selectedEntry();
+    if (!entry) return;
+    const fps = root.querySelector("#inp-ov-fps")?.value ?? "";
+    const scale = root.querySelector("#inp-ov-scale")?.value ?? "";
+    try {
+      state.titleOverride = await invoke("save_title_override_cmd", { titleId: entry.title_id, fps, scale });
+      addToast("ok", "Saved:", `Updated overrides for ${entry.display_name}.`);
+      render();
+    } catch (e) {
+      addToast("fault", "Invalid override:", e);
+    }
+  });
+  on("btn-ov-reset", async () => {
+    const entry = selectedEntry();
+    if (!entry) return;
+    state.titleOverride = await invoke("reset_title_override_cmd", { titleId: entry.title_id });
+    addToast("info", "Reset:", `${entry.display_name} now uses default settings.`);
+    render();
+  });
+
+  // Problems
+  on("btn-prob-recheck", async () => {
+    state.busy.hardware = true;
+    render();
+    try {
+      state.hardware = await invoke("refresh_hardware");
+    } finally {
+      state.busy.hardware = false;
+      render();
+    }
+  });
+  on("btn-prob-settings", () => { state.view = "settings"; render(); });
+
+  // Setup wizard
+  on("btn-setup-detect", async () => {
+    state.hardware = await invoke("refresh_hardware");
+    render();
+  });
+  on("btn-setup-next1", async () => {
+    const sel = root.querySelector("#sel-setup-gpu");
+    if (sel) state.config.gpu_selector = sel.value;
+    state.hardware = await invoke("save_config", { cfg: state.config });
+    state.view = "setup-folder";
+    render();
+  });
+  on("btn-setup-skip", async () => {
+    state.config.setup_completed = true;
+    state.hardware = await invoke("save_config", { cfg: state.config });
+    state.view = "library";
+    render();
+  });
+  on("btn-setup-browse", async () => {
+    const p = await invoke("pick_directory", { title: "Choose Library Folder", startDir: state.config.library_root });
+    if (p) {
+      state.config.library_root = p;
+      state.library = await invoke("rescan_library", { root: p });
+      render();
+    }
+  });
+  on("btn-setup-scan", async () => {
+    const inp = root.querySelector("#inp-setup-lib");
+    if (inp) state.config.library_root = inp.value;
+    state.library = await invoke("rescan_library", { root: state.config.library_root });
+    render();
+  });
+  on("btn-setup-back2", () => { state.view = "setup-graphics"; render(); });
+  on("btn-setup-next2", async () => {
+    const inp = root.querySelector("#inp-setup-lib");
+    if (inp) state.config.library_root = inp.value;
+    state.hardware = await invoke("save_config", { cfg: state.config });
+    state.view = "setup-ready";
+    render();
+  });
+  on("btn-setup-finish", async () => {
+    state.config.setup_completed = true;
+    state.hardware = await invoke("save_config", { cfg: state.config });
+    state.view = "library";
+    if (!selectedEntry() && state.library.entries.length > 0) {
+      await selectTitle(state.library.entries[0].title_id);
+    } else {
+      render();
+    }
+  });
+}
+
+function getPaletteCommands() {
+  const cmds = [];
+  for (const e of state.library.entries || []) {
+    cmds.push({
+      label: `Play ${e.display_name}`,
+      cat: "Launch",
+      run: async () => {
+        await selectTitle(e.title_id);
+        state.view = "library";
+        render();
+        openLaunchPrompt(e.title_id);
+      },
+    });
+  }
+  const cur = selectedEntry();
+  if (cur) {
+    cmds.push({
+      label: "Prepare shaders & pipelines",
+      cat: "Preparation",
+      run: () => {
+        state.view = "preparation";
+        render();
+        invoke("warm_title", { titleId: cur.title_id }).catch((err) => addToast("fault", "Preparation failed:", err));
+      },
+    });
+  }
+  cmds.push(
+    {
+      label: "Scan library folder",
+      cat: "Library",
+      run: async () => {
+        state.library = await invoke("rescan_library", { root: state.config.library_root });
+        render();
+      },
+    },
+    {
+      label: "Open shader cache folder",
+      cat: "Folder",
+      run: () => invoke("open_folder", { path: state.resolvedCacheDir }).catch((e) => addToast("fault", "Open folder failed:", e)),
+    },
+    {
+      label: "Copy diagnostics report",
+      cat: "Support",
+      run: async () => {
+        const rep = await invoke("build_diagnostics");
+        await navigator.clipboard.writeText(rep);
+        addToast("ok", "Copied:", "Diagnostics copied to clipboard.");
+      },
+    },
+    {
+      label: state.config?.dark_theme ? "Switch to Daylight (light) theme" : "Switch to Pit wall (dark) theme",
+      cat: "Appearance",
+      run: async () => {
+        state.config.dark_theme = !state.config.dark_theme;
+        applyTheme();
+        state.hardware = await invoke("save_config", { cfg: state.config });
+        render();
+      },
+    },
+    {
+      label: "Toggle live session log",
+      cat: "Diagnostics",
+      run: () => {
+        state.logDrawerOpen = !state.logDrawerOpen;
+        renderLogDrawer();
+      },
+    },
+    {
+      label: "Auto-tune settings from hardware",
+      cat: "Overlay",
+      run: async () => {
+        try {
+          state.view = "profiles";
+          const report = await invoke("auto_tune_system");
+          state.config = report.config;
+          state.autoTuneReport = report;
+          addToast("ok", "Auto-tuned:", `Applied recommended settings for ${report.profile.gpu_name}.`);
+          render();
+        } catch (e) {
+          addToast("fault", "Auto-tune failed:", e);
+        }
+      },
+    },
+    { label: "Go to Library", cat: "View", run: () => { state.view = "library"; render(); } },
+    { label: "Go to Preparation", cat: "View", run: () => { state.view = "preparation"; render(); } },
+    { label: "Go to Overlay & Profiles", cat: "View", run: () => { state.view = "profiles"; render(); } },
+    { label: "Go to Saves", cat: "View", run: () => { state.view = "saves"; render(); } },
+    { label: "Go to Settings", cat: "View", run: () => { state.view = "settings"; render(); } },
+    { label: "Go to Problems", cat: "View", run: () => { state.view = "problems"; render(); } }
+  );
+  return cmds;
+}
+
+function filteredPaletteCommands() {
+  const q = state.palette.query.trim().toLowerCase();
+  return getPaletteCommands().filter(
+    (c) => !q || c.label.toLowerCase().includes(q) || c.cat.toLowerCase().includes(q)
+  );
+}
+
+function renderPalette() {
+  const backdrop = document.getElementById("palette-backdrop");
+  backdrop.classList.toggle("hidden", !state.palette.open);
+  if (!state.palette.open) return;
+
+  const list = filteredPaletteCommands();
+  if (state.palette.activeIdx >= list.length) state.palette.activeIdx = 0;
+
+  const results = document.getElementById("palette-results");
+  if (list.length === 0) {
+    results.innerHTML = `<div class="muted" style="padding:12px;">No matching commands.</div>`;
+    return;
+  }
+  results.innerHTML = list
+    .map(
+      (c, i) => `
+      <button class="palette-row ${i === state.palette.activeIdx ? "active" : ""}" data-pal-idx="${i}" type="button">
+        <span>${esc(c.label)}</span>
+        <span class="palette-cat">${esc(c.cat)}</span>
+      </button>`
+    )
+    .join("");
+  results.querySelectorAll(".palette-row").forEach((row) => {
+    row.onclick = () => {
+      const idx = Number(row.dataset.palIdx);
+      state.palette.open = false;
+      state.palette.query = "";
+      renderPalette();
+      list[idx]?.run();
+    };
+  });
+}
+
+function closeContextMenu() {
+  const menu = document.getElementById("context-menu");
+  if (menu) menu.classList.add("hidden");
+}
+
+function showContextMenu(x, y, items) {
+  const menu = document.getElementById("context-menu");
+  if (!menu) return;
+  menu.innerHTML = items
+    .map((item, idx) =>
+      item.sep
+        ? `<div class="ctx-sep"></div>`
+        : `<button class="ctx-item ${item.accent ? "accent" : ""}" data-ctx-idx="${idx}" type="button" ${item.disabled ? "disabled" : ""}>
+            <span>${esc(item.label)}</span>
+            ${item.shortcut ? `<span class="ctx-shortcut">${esc(item.shortcut)}</span>` : ""}
+          </button>`
+    )
+    .join("");
+  menu.classList.remove("hidden");
+  const rect = menu.getBoundingClientRect();
+  const clampedX = Math.min(x, window.innerWidth - rect.width - 10);
+  const clampedY = Math.min(y, window.innerHeight - rect.height - 10);
+  menu.style.left = `${Math.max(8, clampedX)}px`;
+  menu.style.top = `${Math.max(8, clampedY)}px`;
+
+  menu.querySelectorAll(".ctx-item").forEach((btn) => {
+    btn.onclick = () => {
+      const idx = Number(btn.dataset.ctxIdx);
+      closeContextMenu();
+      items[idx]?.run?.();
+    };
+  });
+}
+
+function setupGlobalEvents() {
+  document.getElementById("win-min")?.addEventListener("click", () => appWindow?.minimize());
+  document.getElementById("win-max")?.addEventListener("click", () => appWindow?.toggleMaximize());
+  document.getElementById("win-close")?.addEventListener("click", () => appWindow?.close());
+  document.querySelector(".titlebar-drag")?.addEventListener("dblclick", () => appWindow?.toggleMaximize());
+
+  window.addEventListener("contextmenu", (e) => {
+    if (e.target.closest("input, textarea")) return;
+    e.preventDefault();
+
+    const card = e.target.closest("[data-select-title]");
+    const hero = e.target.closest(".hero-banner");
+    const targetEntry = card
+      ? state.library.entries.find((g) => g.title_id === card.dataset.selectTitle)
+      : hero
+        ? selectedEntry()
+        : null;
+
+    if (targetEntry) {
+      const busy = state.launchStatus.active;
+      showContextMenu(e.clientX, e.clientY, [
+        {
+          label: `Play ${targetEntry.display_name}`,
+          accent: true,
+          disabled: busy,
+          run: async () => {
+            await selectTitle(targetEntry.title_id);
+            openLaunchPrompt(targetEntry.title_id);
+          },
+        },
+        {
+          label: "Launch immediately",
+          disabled: busy,
+          run: async () => {
+            await selectTitle(targetEntry.title_id);
+            invoke("launch_title", { titleId: targetEntry.title_id, warmFirst: false }).catch((err) =>
+              addToast("fault", "Launch failed:", err)
+            );
+          },
+        },
+        {
+          label: "Prepare shaders & pipelines",
+          disabled: busy,
+          run: async () => {
+            await selectTitle(targetEntry.title_id);
+            state.view = "preparation";
+            render();
+            invoke("warm_title", { titleId: targetEntry.title_id }).catch((err) =>
+              addToast("fault", "Preparation failed:", err)
+            );
+          },
+        },
+        { sep: true },
+        {
+          label: "Per-game overrides",
+          run: async () => {
+            await selectTitle(targetEntry.title_id);
+            state.view = "settings";
+            render();
+          },
+        },
+        {
+          label: "Open game folder",
+          run: () =>
+            invoke("open_folder", { path: targetEntry.root_dir }).catch((err) =>
+              addToast("fault", "Open folder failed:", err)
+            ),
+        },
+        {
+          label: "Copy Title ID",
+          shortcut: targetEntry.title_id,
+          run: async () => {
+            await navigator.clipboard.writeText(targetEntry.title_id);
+            addToast("ok", "Copied:", `Title ID ${targetEntry.title_id} copied.`);
+          },
+        },
+      ]);
+      return;
+    }
+
+    showContextMenu(e.clientX, e.clientY, [
+      {
+        label: "Quick actions",
+        shortcut: "Ctrl+K",
+        run: () => {
+          state.palette.open = true;
+          state.palette.query = "";
+          state.palette.activeIdx = 0;
+          renderPalette();
+          const inp = document.getElementById("palette-input");
+          inp.value = "";
+          inp.focus();
+        },
+      },
+      {
+        label: "Scan library folder",
+        run: async () => {
+          state.library = await invoke("rescan_library", { root: state.config.library_root });
+          state.hardware = await invoke("refresh_hardware");
+          addToast("ok", "Scan complete:", `${state.library.entries.length} game(s) found.`);
+          render();
+        },
+      },
+      {
+        label: state.config?.dark_theme ? "Switch to Daylight theme" : "Switch to Pit Wall theme",
+        run: async () => {
+          state.config.dark_theme = !state.config.dark_theme;
+          applyTheme();
+          state.hardware = await invoke("save_config", { cfg: state.config });
+          render();
+        },
+      },
+      { sep: true },
+      {
+        label: state.logDrawerOpen ? "Hide live session log" : "Show live session log",
+        run: () => {
+          state.logDrawerOpen = !state.logDrawerOpen;
+          renderLogDrawer();
+        },
+      },
+      {
+        label: "Copy diagnostics",
+        run: async () => {
+          const rep = await invoke("build_diagnostics");
+          await navigator.clipboard.writeText(rep);
+          addToast("ok", "Copied:", "Diagnostics copied to clipboard.");
+        },
+      },
+    ]);
+  });
+
+  window.addEventListener("click", (e) => {
+    if (!e.target.closest("#context-menu")) closeContextMenu();
+  });
+  window.addEventListener("blur", closeContextMenu);
+  window.addEventListener("scroll", closeContextMenu, true);
+
+  document.getElementById("btn-palette").onclick = () => {
+    state.palette.open = true;
+    state.palette.query = "";
+    state.palette.activeIdx = 0;
+    renderPalette();
+    const inp = document.getElementById("palette-input");
+    inp.value = "";
+    inp.focus();
+  };
+  document.getElementById("palette-esc").onclick = () => {
+    state.palette.open = false;
+    renderPalette();
+  };
+  document.getElementById("palette-backdrop").onclick = (e) => {
+    if (e.target.id === "palette-backdrop") {
+      state.palette.open = false;
+      renderPalette();
+    }
+  };
+  document.getElementById("launch-modal-backdrop").onclick = (e) => {
+    if (e.target.id === "launch-modal-backdrop" && state.launchModal.phase === "ask") {
+      state.launchModal.open = false;
+      renderLaunchModal();
+    }
+  };
+  document.getElementById("palette-input").oninput = (e) => {
+    state.palette.query = e.target.value;
+    state.palette.activeIdx = 0;
+    renderPalette();
+  };
+
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") closeContextMenu();
+    if (e.key === "Escape" && state.launchModal.open && state.launchModal.phase === "ask") {
+      state.launchModal.open = false;
+      renderLaunchModal();
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      state.palette.open = !state.palette.open;
+      state.palette.query = "";
+      state.palette.activeIdx = 0;
+      renderPalette();
+      if (state.palette.open) {
+        const inp = document.getElementById("palette-input");
+        inp.value = "";
+        inp.focus();
+      }
+      return;
+    }
+    if (!state.palette.open) return;
+    const list = filteredPaletteCommands();
+    if (e.key === "Escape") {
+      state.palette.open = false;
+      renderPalette();
+    } else if (e.key === "ArrowDown") {
+      e.preventDefault();
+      state.palette.activeIdx = list.length ? (state.palette.activeIdx + 1) % list.length : 0;
+      renderPalette();
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      state.palette.activeIdx = list.length ? (state.palette.activeIdx - 1 + list.length) % list.length : 0;
+      renderPalette();
+    } else if (e.key === "Enter" && list.length > 0) {
+      e.preventDefault();
+      const chosen = list[state.palette.activeIdx];
+      state.palette.open = false;
+      state.palette.query = "";
+      renderPalette();
+      chosen?.run();
+    }
+  });
+
+  document.getElementById("btn-theme").onclick = async () => {
+    state.config.dark_theme = !state.config.dark_theme;
+    applyTheme();
+    state.hardware = await invoke("save_config", { cfg: state.config });
+    render();
+  };
+  document.getElementById("btn-setup").onclick = () => {
+    state.view = "setup-graphics";
+    render();
+  };
+  document.getElementById("btn-recheck").onclick = async () => {
+    state.busy.hardware = true;
+    try {
+      state.hardware = await invoke("refresh_hardware");
+      render();
+    } finally {
+      state.busy.hardware = false;
+    }
+  };
+  document.getElementById("btn-logs").onclick = () => {
+    state.logDrawerOpen = !state.logDrawerOpen;
+    renderLogDrawer();
+  };
+  document.getElementById("btn-log-close").onclick = () => {
+    state.logDrawerOpen = false;
+    renderLogDrawer();
+  };
+  document.getElementById("btn-log-clear").onclick = async () => {
+    await invoke("clear_session_logs");
+    state.logs = [];
+    renderLogDrawer();
+  };
+  document.getElementById("btn-log-copy").onclick = async () => {
+    await navigator.clipboard.writeText(state.logs.join("\n"));
+    addToast("ok", "Copied:", "Session logs copied to clipboard.");
+  };
+}
+
+let lastPadAt = 0;
+function pollGamepad() {
+  const now = performance.now();
+  if (now - lastPadAt > 200 && state.view === "library" && !state.palette.open && !state.launchModal.open) {
+    const pads = navigator.getGamepads ? navigator.getGamepads() : [];
+    const pad = pads.find(Boolean);
+    if (pad) {
+      const entries = state.library.entries || [];
+      const idx = entries.findIndex((e) => e.title_id === selectedEntry()?.title_id);
+      if (pad.buttons[0]?.pressed && selectedEntry() && !state.launchStatus.active) {
+        lastPadAt = now + 400;
+        openLaunchPrompt(selectedEntry().title_id);
+      } else if ((pad.buttons[15]?.pressed || pad.axes[0] > 0.6) && entries.length > 1) {
+        lastPadAt = now;
+        selectTitle(entries[(idx + 1) % entries.length].title_id);
+      } else if ((pad.buttons[14]?.pressed || pad.axes[0] < -0.6) && entries.length > 1) {
+        lastPadAt = now;
+        selectTitle(entries[(idx - 1 + entries.length) % entries.length].title_id);
+      }
+    }
+  }
+  requestAnimationFrame(pollGamepad);
+}
+
+async function init() {
+  setupGlobalEvents();
+  await listen("warm-progress", (ev) => {
+    state.warmProgress = ev.payload;
+    syncWarmTimer();
+    renderWarmOnly();
+  });
+  await listen("launch-status", (ev) => {
+    state.launchStatus = ev.payload;
+    const kind = state.launchStatus?.status?.kind;
+    if (state.launchModal.open && kind && kind !== "Warming") {
+      state.launchModal.open = false;
+    }
+    render();
+  });
+  await listen("notice", (ev) => {
+    const { tone, prefix, body } = ev.payload;
+    addToast(tone, prefix, body);
+  });
+  await listen("session-log", (ev) => {
+    state.logs.push(ev.payload);
+    if (state.logs.length > 500) {
+      state.logs.splice(0, state.logs.length - 500);
+    }
+    if (state.logDrawerOpen) {
+      renderLogDrawer();
+    }
+  });
+
+  const boot = await invoke("get_bootstrap");
+  state.logs = await invoke("get_session_logs");
+  state.config = boot.config;
+  state.library = boot.library;
+  state.hardware = boot.hardware;
+  state.launchStatus = boot.launch_status;
+  state.warmProgress = boot.warm_progress;
+  state.resolvedCacheDir = boot.resolved_cache_dir;
+  state.osArch = boot.os_arch;
+  state.saves.root = boot.config.data_dir || "";
+
+  if (!boot.config.setup_completed && boot.library.entries.length === 0) {
+    state.view = "setup-graphics";
+  } else {
+    state.view = "library";
+  }
+
+  if (boot.library.entries.length > 0) {
+    await selectTitle(boot.library.entries[0].title_id);
+  } else {
+    render();
+  }
+  requestAnimationFrame(pollGamepad);
+}
+
+init();

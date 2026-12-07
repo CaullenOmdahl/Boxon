@@ -263,55 +263,98 @@ pub fn run(
     let kept = std::sync::Arc::new(Mutex::new(Vec::new()));
     let threads =
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
-    let seen = Mutex::new(HashSet::new());
-    let total = Mutex::new(Tally::default());
+    let emit_progress =
+        std::env::var_os("BOXON_PROGRESS").is_some_and(|v| v != "0" && !v.is_empty());
+    let mut files = Vec::new();
     for root in &paths {
         for entry in walkdir::WalkDir::new(root)
             .into_iter()
             .filter_map(Result::ok)
         {
-            if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
-                continue;
+            if entry.file_type().is_file() && entry.metadata().map_or(0, |m| m.len()) <= MAX_FILE {
+                files.push(entry.into_path());
             }
-            let Ok(data) = std::fs::read(entry.path()) else {
-                continue;
-            };
-            let jobs = sources(&data);
-            let next = AtomicUsize::new(0);
-            std::thread::scope(|s| {
-                for _ in 0..threads.min(jobs.len()) {
-                    s.spawn(|| {
-                        let mut t = Tally {
-                            list,
-                            ..Tally::default()
-                        };
-                        let mut checks = Checks {
-                            target,
-                            cache,
-                            keep: (!pairs.is_empty()).then(|| kept.clone()),
-                            #[cfg(windows)]
-                            validator: validate
-                                .then(|| Validator::load(dll.as_deref()).ok())
-                                .flatten(),
-                            #[cfg(windows)]
-                            host: pipelines
-                                .then(|| Host::new(false).ok().map(|h| (h, host::stub_ps())))
-                                .flatten(),
-                        };
-                        while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            if fast_cache {
-                                translate_cached(job, entry.path(), &seen, &mut t, checks.target);
-                            } else {
-                                translate(job, entry.path(), &seen, &mut t, &mut checks);
-                            }
+        }
+    }
+    let files_total = files.len();
+    if emit_progress {
+        println!("progress files 0/{files_total} shaders 0/0");
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+    }
+    let seen = Mutex::new(HashSet::new());
+    let total = Mutex::new(Tally::default());
+    let shaders_done = AtomicUsize::new(0);
+    let mut shaders_total = 0usize;
+    for (file_idx, path) in files.iter().enumerate() {
+        let Ok(data) = std::fs::read(path) else {
+            continue;
+        };
+        let jobs = sources(&data);
+        shaders_total += jobs.len();
+        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if emit_progress {
+            let done = shaders_done.load(Ordering::Relaxed);
+            println!(
+                "progress files {file_idx}/{files_total} shaders {done}/{shaders_total} file {file_name}"
+            );
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+        }
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..threads.min(jobs.len()) {
+                s.spawn(|| {
+                    let mut t = Tally {
+                        list,
+                        ..Tally::default()
+                    };
+                    let mut checks = Checks {
+                        target,
+                        cache,
+                        keep: (!pairs.is_empty()).then(|| kept.clone()),
+                        #[cfg(windows)]
+                        validator: validate
+                            .then(|| Validator::load(dll.as_deref()).ok())
+                            .flatten(),
+                        #[cfg(windows)]
+                        host: pipelines
+                            .then(|| Host::new(false).ok().map(|h| (h, host::stub_ps())))
+                            .flatten(),
+                    };
+                    while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        if fast_cache {
+                            translate_cached(job, path, &seen, &mut t, checks.target);
+                        } else {
+                            translate(job, path, &seen, &mut t, &mut checks);
                         }
-                        lock(&total).merge(t);
-                    });
-                }
-            });
+                        let done = shaders_done.fetch_add(1, Ordering::Relaxed) + 1;
+                        if emit_progress && done % 64 == 0 {
+                            println!(
+                                "progress files {file_idx}/{files_total} shaders {done}/{shaders_total} file {file_name}"
+                            );
+                            let _ = std::io::Write::flush(&mut std::io::stdout());
+                        }
+                    }
+                    lock(&total).merge(t);
+                });
+            }
+        });
+        if emit_progress {
+            let done = shaders_done.load(Ordering::Relaxed);
+            println!(
+                "progress files {}/{files_total} shaders {done}/{shaders_total} file {file_name}",
+                file_idx + 1
+            );
+            let _ = std::io::Write::flush(&mut std::io::stdout());
         }
     }
     let t = total.into_inner().unwrap_or_else(|e| e.into_inner());
+    if emit_progress {
+        println!(
+            "progress files {files_total}/{files_total} shaders {}/{} done",
+            t.translated, t.programs
+        );
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+    }
     println!(
         "containers   {} ({} duplicates skipped)",
         t.containers, t.duplicates

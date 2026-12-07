@@ -1,5 +1,8 @@
 //! Multi-title desktop launcher GUI for the Boxon Custom Software Runtime.
 
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod backend;
 mod config;
 mod desktop;
 mod gpu;
@@ -7,22 +10,42 @@ mod library;
 mod runner;
 mod saves;
 mod schema;
-mod theme;
-mod ui;
 
-use eframe::egui;
-use ui::BoxonApp;
+use backend::AppState;
 
-fn main() -> eframe::Result {
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1120.0, 760.0])
-            .with_min_inner_size([860.0, 580.0]),
-        ..Default::default()
-    };
-    eframe::run_native(
-        "Boxon — Custom Software Runtime",
-        options,
-        Box::new(|_cc| Ok(Box::new(BoxonApp::new()))),
-    )
+fn main() {
+    tauri::Builder::default()
+        .manage(AppState::new())
+        .invoke_handler(tauri::generate_handler![
+            backend::get_bootstrap,
+            backend::save_config,
+            backend::auto_tune_system,
+            backend::rescan_library,
+            backend::refresh_hardware,
+            backend::get_title_art,
+            backend::get_title_override,
+            backend::save_title_override_cmd,
+            backend::reset_title_override_cmd,
+            backend::launch_title,
+            backend::warm_title,
+            backend::stop_active,
+            backend::skip_warm_to_launch,
+            backend::get_session_logs,
+            backend::clear_session_logs,
+            backend::open_diagnostic_log,
+            backend::trigger_diagnostic_capture,
+            backend::clear_shader_cache,
+            backend::pick_directory,
+            backend::pick_file_dialog,
+            backend::open_folder,
+            backend::build_diagnostics,
+            backend::list_saves,
+            backend::backup_saves,
+            backend::export_save,
+            backend::import_save,
+            backend::load_profile,
+            backend::save_profile,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Boxon Launcher");
 }

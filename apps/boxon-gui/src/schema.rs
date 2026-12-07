@@ -46,6 +46,7 @@ pub struct TitleProfileDocument {
 
 impl TitleProfileDocument {
     /// Creates an empty declarative profile template for `title_id`.
+    #[cfg(test)]
     pub fn empty_for(title_id: &str, label: &str) -> Self {
         Self {
             schema_version: PROFILE_SCHEMA_VERSION,
@@ -60,6 +61,7 @@ impl TitleProfileDocument {
     }
 
     /// Validates and updates a Tier 3 field value by key.
+    #[cfg(test)]
     pub fn set_field_value(&mut self, key: &str, raw_value: &str) -> Result<()> {
         let Some(field) = self.fields.iter_mut().find(|f| f.key == key) else {
             bail!("unknown schema field key: {key}");
@@ -71,6 +73,7 @@ impl TitleProfileDocument {
 }
 
 /// Validates a string representation against `kind`.
+#[cfg(test)]
 pub fn validate_field_value(kind: &SchemaFieldKind, raw: &str) -> Result<()> {
     match kind {
         SchemaFieldKind::Bool => {

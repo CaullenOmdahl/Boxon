@@ -3,10 +3,11 @@
 use std::path::{Path, PathBuf};
 
 use boxon_formats::manifest::GameManifest;
+use serde::Serialize;
 use walkdir::WalkDir;
 
 /// One valid discovered title entry in a library directory.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TitleEntry {
     pub title_id: String,
     pub display_name: String,
@@ -14,11 +15,13 @@ pub struct TitleEntry {
     pub root_dir: PathBuf,
     pub manifest_path: PathBuf,
     pub executable: Option<PathBuf>,
+    pub splash_image: Option<PathBuf>,
+    pub cover_image: Option<PathBuf>,
     pub warnings: Vec<String>,
 }
 
 /// Result of scanning a library directory, isolating malformed manifests cleanly.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct DiscoveryReport {
     pub entries: Vec<TitleEntry>,
     pub skipped: Vec<(PathBuf, String)>,
@@ -115,6 +118,26 @@ pub fn discover_library(root: &Path) -> DiscoveryReport {
             format!("{:08X}", parsed.title_id)
         };
 
+        let splash_image = find_first_image(
+            &root_dir,
+            &[
+                parsed.visuals.splash_screen_image.as_str(),
+                "xbs_splash.png",
+                "SplashScreenImage.png",
+                "splash.png",
+            ],
+        );
+        let cover_image = find_first_image(
+            &root_dir,
+            &[
+                "xbs_logo_480.png",
+                parsed.visuals.square_150x150_logo.as_str(),
+                parsed.visuals.store_logo.as_str(),
+                "xbs_logo_150.png",
+                "xbs_logo_store.png",
+            ],
+        );
+
         report.entries.push(TitleEntry {
             title_id: format!("{:08X}", parsed.title_id),
             display_name,
@@ -122,6 +145,8 @@ pub fn discover_library(root: &Path) -> DiscoveryReport {
             root_dir,
             manifest_path,
             executable,
+            splash_image,
+            cover_image,
             warnings,
         });
     }
@@ -130,6 +155,20 @@ pub fn discover_library(root: &Path) -> DiscoveryReport {
         .entries
         .sort_by(|a, b| a.display_name.cmp(&b.display_name).then(a.title_id.cmp(&b.title_id)));
     report
+}
+
+fn find_first_image(root_dir: &Path, candidates: &[&str]) -> Option<PathBuf> {
+    for raw in candidates {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let candidate = root_dir.join(trimmed.replace('\\', "/"));
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 #[cfg(test)]

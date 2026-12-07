@@ -1,12 +1,14 @@
 //! Runtime binary probing, warm-and-launch command generation, and isolated child execution.
 
 use std::fmt;
-use std::io::Read;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
 
 use crate::config::EffectiveConfig;
 
@@ -39,14 +41,19 @@ impl std::error::Error for RuntimeError {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimePaths {
     pub boxon_bin: PathBuf,
+    pub host_boxon_bin: Option<PathBuf>,
+    pub vk_store_bin: Option<PathBuf>,
     pub runner_bin: Option<PathBuf>,
+    pub umem_so: Option<PathBuf>,
+    pub compat_data_path: Option<PathBuf>,
+    pub compat_client_path: Option<PathBuf>,
 }
 
-/// Probes sibling directories, standard Steam Proton locations, overrides, and `PATH`.
+/// Probes sibling directories, standard cache/Proton locations, overrides, and `PATH`.
 pub struct RuntimeProbe;
 
 impl RuntimeProbe {
-    /// Resolves Boxon (and Wine/Proton on non-Windows hosts) or returns an actionable [`RuntimeError`].
+    /// Resolves Boxon (and Wine/Proton + support paths on non-Windows hosts) or returns an actionable [`RuntimeError`].
     pub fn find_runtime(
         override_boxon: Option<&Path>,
         override_wine: Option<&Path>,
@@ -61,22 +68,34 @@ impl RuntimeProbe {
                 return Err(RuntimeError::MissingRuntime {
                     component: "boxon".to_owned(),
                     searched: searched_boxon,
-                    hint: "Select the Boxon runtime file in Settings -> Developer options, or place it in the same folder as Boxon Launcher.".to_owned(),
+                    hint: "Select `boxon.exe` in Settings -> Developer options, or build it with `tools/build-boxon-vulkan.sh`.".to_owned(),
                 });
             }
-        } else {
-            let names: &[&str] = if cfg!(windows) {
-                &["boxon.exe"]
-            } else {
-                &["boxon.exe", "boxon"]
-            };
+        } else if cfg!(windows) {
+            let names = &["boxon.exe", "boxon-release.exe"];
             find_sibling_boxon(names, &mut searched_boxon)
                 .or_else(|| find_in_path(names, &mut searched_boxon))
                 .ok_or_else(|| RuntimeError::MissingRuntime {
                     component: "boxon".to_owned(),
                     searched: searched_boxon,
-                    hint: "Make sure boxon sits next to Boxon Launcher, or choose it in Settings -> Developer options.".to_owned(),
+                    hint: "Make sure `boxon.exe` sits next to Boxon Launcher, or choose it in Settings -> Developer options.".to_owned(),
                 })?
+        } else {
+            find_windows_boxon_on_unix(&mut searched_boxon).ok_or_else(|| {
+                RuntimeError::MissingRuntime {
+                    component: "boxon.exe".to_owned(),
+                    searched: searched_boxon,
+                    hint: "Build `boxon.exe` with `tools/build-boxon-vulkan.sh` (places it in `~/.cache/boxon-vulkan/bin/boxon.exe`), or select `boxon.exe` in Settings -> Developer options.".to_owned(),
+                }
+            })?
+        };
+
+        let host_boxon_bin = if cfg!(windows) {
+            Some(boxon_bin.clone())
+        } else {
+            let mut searched_host = Vec::new();
+            find_sibling_boxon(&["boxon"], &mut searched_host)
+                .or_else(|| find_in_path(&["boxon"], &mut searched_host))
         };
 
         let runner_bin = if cfg!(windows) {
@@ -89,7 +108,7 @@ impl RuntimeProbe {
                 return Err(RuntimeError::MissingRuntime {
                     component: "Wine/Proton".to_owned(),
                     searched,
-                    hint: "Choose a working Wine or Proton runner in Settings -> Developer options, or install Steam Proton / Wine.".to_owned(),
+                    hint: "Choose a working Wine or Proton runner in Settings -> Developer options, or install Boxon Proton / Steam Proton / Wine.".to_owned(),
                 });
             }
         } else if boxon_bin
@@ -98,23 +117,307 @@ impl RuntimeProbe {
             .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
         {
             let mut searched_wine = Vec::new();
-            let wine = find_in_path(&["proton", "wine64", "wine"], &mut searched_wine)
+            let wine = find_env_proton(&mut searched_wine)
+                .or_else(|| find_boxon_proton(&mut searched_wine))
                 .or_else(|| find_steam_proton(&mut searched_wine))
+                .or_else(|| find_in_path(&["proton", "wine64", "wine"], &mut searched_wine))
                 .ok_or_else(|| RuntimeError::MissingRuntime {
                     component: "Wine/Proton".to_owned(),
                     searched: searched_wine,
-                    hint: "Install Steam Proton or Wine, or choose the runner executable in Settings -> Developer options.".to_owned(),
+                    hint: "Install Boxon Proton, Steam Proton, or Wine, or choose the runner executable in Settings -> Developer options.".to_owned(),
                 })?;
             Some(wine)
         } else {
             None
         };
 
+        let umem_so = if cfg!(windows) || runner_bin.is_none() {
+            None
+        } else {
+            find_umem_so(&boxon_bin)
+        };
+
+        let (compat_data_path, compat_client_path) = if cfg!(windows) {
+            (None, None)
+        } else if let Some(ref runner) = runner_bin
+            && is_proton_runner(runner)
+        {
+            (
+                Some(resolve_compat_data_path()),
+                resolve_compat_client_path(runner),
+            )
+        } else {
+            (None, None)
+        };
+
+        let vk_store_bin = find_vk_store(&boxon_bin);
+
         Ok(RuntimePaths {
             boxon_bin,
+            host_boxon_bin,
+            vk_store_bin,
             runner_bin,
+            umem_so,
+            compat_data_path,
+            compat_client_path,
         })
     }
+}
+
+/// Returns `true` when `path` points to a Proton entrypoint script.
+pub(crate) fn is_proton_runner(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("proton"))
+}
+
+/// Converts a Unix absolute path `/a/b` to a Wine `Z:\a\b` path, leaving Windows/relative paths intact.
+pub(crate) fn to_wine_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if raw.starts_with('/') {
+        format!("Z:{}", raw.replace('/', "\\"))
+    } else {
+        raw.into_owned()
+    }
+}
+
+fn find_windows_boxon_on_unix(searched: &mut Vec<PathBuf>) -> Option<PathBuf> {
+    let win_names = &["boxon-release.exe", "boxon.exe", "boxon-diag.exe"];
+    if let Some(found) = find_sibling_boxon(win_names, searched) {
+        return Some(found);
+    }
+
+    let mut dirs = Vec::new();
+    if let Some(bin_dir) = std::env::var_os("BOXON_BIN_DIR").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(bin_dir));
+    }
+    if let Some(xdg_cache) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(xdg_cache).join("boxon-vulkan/bin"));
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let home = PathBuf::from(home);
+        dirs.push(home.join(".cache/boxon-vulkan/bin"));
+    }
+
+    let mut target_roots = Vec::new();
+    if let Some(root) = std::env::var_os("CARGO_TARGET_ROOT").filter(|v| !v.is_empty()) {
+        target_roots.push(PathBuf::from(root));
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        target_roots.push(PathBuf::from(home).join(".cache/cargo-target"));
+    }
+    for root in target_roots {
+        for sub in ["boxon-vulkan", "boxon-pe"] {
+            dirs.push(root.join(sub).join("x86_64-pc-windows-msvc/release"));
+            dirs.push(root.join(sub).join("x86_64-pc-windows-msvc/diag"));
+        }
+    }
+
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+        && exe_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == "release" || n == "debug")
+        && let Some(target_dir) = exe_dir.parent()
+    {
+        dirs.push(target_dir.join("x86_64-pc-windows-msvc/release"));
+        dirs.push(target_dir.join("x86_64-pc-windows-msvc/diag"));
+    }
+
+    find_boxon_in_dirs(&dirs, win_names, searched)
+        .or_else(|| find_in_path(&["boxon-release.exe", "boxon.exe"], searched))
+}
+
+fn parse_env_defaults(contents: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for raw in contents.lines() {
+        let mut line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("export ") {
+            line = rest.trim_start();
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        if key.is_empty() || key == "ENABLE_VICTORY_PLACED" {
+            continue;
+        }
+        let key = if let Some(suffix) = key.strip_prefix("VICTORY_") {
+            format!("BOXON_{suffix}")
+        } else {
+            key.to_owned()
+        };
+        let mut val = v.trim();
+        if (val.starts_with('"') && val.ends_with('"') && val.len() >= 2)
+            || (val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2)
+        {
+            val = &val[1..val.len() - 1];
+        }
+        out.push((key, val.to_owned()));
+    }
+    out
+}
+
+fn find_baseline_flags_file() -> Option<PathBuf> {
+    if let Some(val) = std::env::var_os("BOXON_FLAGS_FILE").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(val);
+        return p.is_file().then_some(p);
+    }
+    let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
+    let home = PathBuf::from(home);
+    for rel in [
+        "Documents/Dev/GitHub/boxon-radv-runtime/scripts/baseline_flags.env",
+        "Documents/Dev/GitHub/victory-proton-runtime/scripts/baseline_flags.env",
+    ] {
+        let p = home.join(rel);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn find_env_proton(searched: &mut Vec<PathBuf>) -> Option<PathBuf> {
+    let val = std::env::var_os("BOXON_PROTON").filter(|v| !v.is_empty())?;
+    let p = PathBuf::from(val);
+    searched.push(p.clone());
+    p.is_file().then_some(p)
+}
+
+fn find_boxon_proton(searched: &mut Vec<PathBuf>) -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
+    let home = PathBuf::from(home);
+    let roots = [
+        home.join(".local/share/boxon-proton"),
+        home.join(".local/share/victory-proton"),
+    ];
+    for dir in &roots {
+        for rel in ["proton-custom/proton", "proton-patched/proton"] {
+            let cand = dir.join(rel);
+            searched.push(cand.clone());
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    find_proton_under_roots(&roots, searched)
+}
+
+fn find_umem_so(boxon_bin: &Path) -> Option<PathBuf> {
+    if let Some(env_so) = std::env::var_os("BOXON_UMEM_SO").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(env_so);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let mut dirs = Vec::new();
+    if let Some(parent) = boxon_bin.parent() {
+        dirs.push(parent.to_path_buf());
+    }
+    if let Some(bin_dir) = std::env::var_os("BOXON_BIN_DIR").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(bin_dir));
+    }
+    if let Some(xdg_cache) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(xdg_cache).join("boxon-vulkan/bin"));
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let home = PathBuf::from(home);
+        dirs.push(home.join(".cache/boxon-vulkan/bin"));
+        dirs.push(home.join(".cache/cargo-target/boxon-wine/release"));
+    }
+    for dir in dirs {
+        let cand = dir.join("libvkback_unix.so");
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn find_vk_store(boxon_bin: &Path) -> Option<PathBuf> {
+    let bin_name = if cfg!(windows) {
+        "vk-store.exe"
+    } else {
+        "vk-store"
+    };
+    let mut dirs = Vec::new();
+    if let Some(parent) = boxon_bin.parent() {
+        dirs.push(parent.to_path_buf());
+    }
+    if let Some(bin_dir) = std::env::var_os("BOXON_BIN_DIR").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(bin_dir));
+    }
+    if let Some(xdg_cache) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(xdg_cache).join("boxon-vulkan/bin"));
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let home = PathBuf::from(home);
+        dirs.push(home.join(".cache/boxon-vulkan/bin"));
+        dirs.push(home.join(".cache/cargo-target/boxon-greenfield/release"));
+    }
+    for dir in dirs {
+        let cand = dir.join(bin_name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    let mut searched = Vec::new();
+    find_in_path(&[bin_name], &mut searched)
+}
+
+fn resolve_compat_data_path() -> PathBuf {
+    if let Some(val) = std::env::var_os("STEAM_COMPAT_DATA_PATH").filter(|v| !v.is_empty()) {
+        return PathBuf::from(val);
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let home = PathBuf::from(&home);
+        for rel in [".local/share/boxon-proton-custom", ".local/share/victory-proton-custom"] {
+            let compat = home.join(rel);
+            if compat.is_dir() {
+                return compat;
+            }
+        }
+    }
+    if let Some(xdg_data) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(xdg_data).join("boxon/proton-compat");
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(home).join(".local/share/boxon/proton-compat");
+    }
+    PathBuf::from("/tmp/boxon-proton-compat")
+}
+
+fn resolve_compat_client_path(runner: &Path) -> Option<PathBuf> {
+    if let Some(val) =
+        std::env::var_os("STEAM_COMPAT_CLIENT_INSTALL_PATH").filter(|v| !v.is_empty())
+    {
+        return Some(PathBuf::from(val));
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let home = PathBuf::from(home);
+        for rel in [".local/share/boxon-proton", ".local/share/victory-proton"] {
+            let bp = home.join(rel);
+            if runner.starts_with(&bp) || bp.is_dir() {
+                return Some(bp);
+            }
+        }
+        let steam_local = home.join(".local/share/Steam");
+        if steam_local.is_dir() {
+            return Some(steam_local);
+        }
+        let steam_dot = home.join(".steam/steam");
+        if steam_dot.is_dir() {
+            return Some(steam_dot);
+        }
+    }
+    runner
+        .parent()
+        .and_then(|p| p.parent())
+        .map(Path::to_path_buf)
 }
 
 fn find_sibling_boxon(names: &[&str], searched: &mut Vec<PathBuf>) -> Option<PathBuf> {
@@ -205,7 +508,8 @@ fn find_in_path(names: &[&str], searched: &mut Vec<PathBuf>) -> Option<PathBuf> 
 }
 
 /// Explicit status of an isolated warm or launch subprocess.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", content = "value")]
 pub enum LaunchStatus {
     Idle,
     Warming,
@@ -264,10 +568,20 @@ impl LaunchController {
     }
 }
 
+/// One pipeline pre-compilation step executed after offline shader translation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PipelineWarmStep {
+    pub label: String,
+    pub cmd: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
 /// Pre-computed warm + launch invocation plan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchPlan {
     pub warm_cmd: Option<Vec<String>>,
+    pub warm_env: Vec<(String, String)>,
+    pub pipeline_steps: Vec<PipelineWarmStep>,
     pub run_cmd: Vec<String>,
     pub env: Vec<(String, String)>,
 }
@@ -280,61 +594,537 @@ impl LaunchPlan {
         shaders_dir: Option<&Path>,
         cfg: &EffectiveConfig,
     ) -> Self {
-        let mut prefix = Vec::new();
-        if let Some(ref runner) = runtime.runner_bin {
-            prefix.push(runner.display().to_string());
-        }
-        prefix.push(runtime.boxon_bin.display().to_string());
-
-        let warm_cmd = shaders_dir.map(|sdir| {
-            let mut cmd = prefix.clone();
-            cmd.push("translate".to_owned());
-            cmd.push(sdir.display().to_string());
-            cmd.push("--cache".to_owned());
-            if !cfg.cache_dir.is_empty() {
-                cmd.push("--cache-dir".to_owned());
-                cmd.push(cfg.cache_dir.clone());
+        let uses_wine = runtime.runner_bin.is_some();
+        let path_for = |p: &Path| -> String {
+            if uses_wine {
+                to_wine_path(p)
+            } else {
+                p.display().to_string()
             }
-            cmd
-        });
+        };
 
-        let mut run_cmd = prefix;
+        let mut wine_prefix = Vec::new();
+        if let Some(ref runner) = runtime.runner_bin {
+            wine_prefix.push(runner.display().to_string());
+            if is_proton_runner(runner) {
+                wine_prefix.push("runinprefix".to_owned());
+            }
+        }
+        wine_prefix.push(runtime.boxon_bin.display().to_string());
+
+        let is_diag = cfg.launch_mode.eq_ignore_ascii_case("diagnostic");
+        let is_pw_on = cfg.launch_mode.eq_ignore_ascii_case("portwatch_rt_on");
+        let is_pw_off = cfg.launch_mode.eq_ignore_ascii_case("portwatch_rt_off");
+        let is_pw = is_pw_on || is_pw_off;
+        let console = if is_pw {
+            "series-x"
+        } else {
+            cfg.console_profile.as_str()
+        };
+        let output_res = if is_pw {
+            "3840x2160"
+        } else {
+            cfg.output_resolution.as_str()
+        };
+        let fps_limit = if is_pw {
+            if cfg.fps_limit == 0 { 0 } else { 60 }
+        } else {
+            cfg.fps_limit
+        };
+
+        let mut run_cmd = Vec::new();
+        #[cfg(target_os = "linux")]
+        let (mon_w, mon_h) = cfg.monitor_size.unwrap_or((1920, 1080));
+        #[cfg(target_os = "linux")]
+        if is_pw
+            && (mon_w < 3840 || mon_h < 2160)
+            && find_in_path(&["gamescope"], &mut Vec::new()).is_some()
+        {
+            let gnome_wayland = std::env::var("XDG_CURRENT_DESKTOP")
+                .is_ok_and(|v| v.to_ascii_uppercase().contains("GNOME"))
+                && std::env::var_os("WAYLAND_DISPLAY").is_some();
+            if gnome_wayland {
+                run_cmd.extend([
+                    "env".to_owned(),
+                    "-u".to_owned(),
+                    "WAYLAND_DISPLAY".to_owned(),
+                    "SDL_VIDEO_DRIVER=x11".to_owned(),
+                    "SDL_VIDEODRIVER=x11".to_owned(),
+                    "gamescope".to_owned(),
+                    "--backend".to_owned(),
+                    "sdl".to_owned(),
+                    "--display-index".to_owned(),
+                    "0".to_owned(),
+                ]);
+            } else {
+                run_cmd.push("gamescope".to_owned());
+            }
+            run_cmd.extend([
+                "-w".to_owned(),
+                "3840".to_owned(),
+                "-h".to_owned(),
+                "2160".to_owned(),
+                "-W".to_owned(),
+                mon_w.max(640).to_string(),
+                "-H".to_owned(),
+                mon_h.max(480).to_string(),
+                "-f".to_owned(),
+                "--".to_owned(),
+            ]);
+        } else if !is_pw && cfg.use_gamescope && find_in_path(&["gamescope"], &mut Vec::new()).is_some() {
+            let (w, h) = output_res
+                .split_once(['x', 'X'])
+                .map(|(w, h)| (w.trim(), h.trim()))
+                .filter(|(w, h)| {
+                    !w.is_empty()
+                        && !h.is_empty()
+                        && w.chars().all(|c| c.is_ascii_digit())
+                        && h.chars().all(|c| c.is_ascii_digit())
+                })
+                .unwrap_or(("1920", "1080"));
+            let hz = if fps_limit == 0 {
+                "60".to_owned()
+            } else {
+                fps_limit.to_string()
+            };
+            run_cmd.extend([
+                "gamescope".to_owned(),
+                "-e".to_owned(),
+                "-W".to_owned(),
+                w.to_owned(),
+                "-H".to_owned(),
+                h.to_owned(),
+                "-r".to_owned(),
+                hz,
+            ]);
+            if cfg.window_mode.eq_ignore_ascii_case("fullscreen") {
+                run_cmd.push("-f".to_owned());
+            } else if cfg.window_mode.eq_ignore_ascii_case("borderless") {
+                run_cmd.push("-b".to_owned());
+            }
+            run_cmd.push("--".to_owned());
+        }
+        run_cmd.extend(wine_prefix.iter().cloned());
         run_cmd.push("run".to_owned());
-        run_cmd.push(exe_path.display().to_string());
+        run_cmd.push(path_for(exe_path));
         run_cmd.push("--execute".to_owned());
+        if !console.is_empty() {
+            run_cmd.push("--console".to_owned());
+            run_cmd.push(console.to_owned());
+        }
         if !cfg.extra_args.is_empty() {
             run_cmd.push("--".to_owned());
             run_cmd.extend(cfg.extra_args.iter().cloned());
         }
 
-        let mut env = vec![
+        let mut base_env = vec![
             ("BOXON_BACKEND".to_owned(), cfg.backend.clone()),
-            ("BOXON_CONSOLE".to_owned(), cfg.console_profile.clone()),
-            (
+            ("BOXON_CONSOLE".to_owned(), console.to_owned()),
+            ("BOXON_FPS_LIMIT".to_owned(), fps_limit.to_string()),
+        ];
+        if is_pw {
+            if cfg.upscaler.eq_ignore_ascii_case("fsr") {
+                base_env.push(("BOXON_UPSCALER".to_owned(), "7".to_owned()));
+                base_env.push(("BOXON_FFX_SCALE".to_owned(), "0.67".to_owned()));
+            }
+            base_env.push(("BOXON_RENDER_SCALE".to_owned(), "0.67".to_owned()));
+        } else if cfg.upscaler.eq_ignore_ascii_case("fsr") {
+            let scale = if cfg.render_scale_auto {
+                0.67
+            } else {
+                cfg.render_scale.clamp(0.67, 1.0)
+            };
+            base_env.push(("BOXON_UPSCALER".to_owned(), "7".to_owned()));
+            base_env.push(("BOXON_FFX_SCALE".to_owned(), format!("{scale:.2}")));
+            base_env.push(("BOXON_RENDER_SCALE".to_owned(), format!("{scale:.2}")));
+        } else if !cfg.render_scale_auto {
+            base_env.push((
                 "BOXON_RENDER_SCALE".to_owned(),
                 format!("{:.2}", cfg.render_scale),
-            ),
-            ("BOXON_FPS_LIMIT".to_owned(), cfg.fps_limit.to_string()),
-        ];
-        if !cfg.gpu_selector.is_empty() {
-            env.push(("BOXON_GPU".to_owned(), cfg.gpu_selector.clone()));
+            ));
         }
+        if !cfg.gpu_selector.is_empty() {
+            base_env.push(("BOXON_GPU".to_owned(), cfg.gpu_selector.clone()));
+        }
+
+        let mut env = base_env.clone();
+        if !cfg.present_mode.is_empty() {
+            env.push(("VKB_PRESENT_MODE".to_owned(), cfg.present_mode.clone()));
+        }
+        if !cfg.shader_overlay && !is_diag {
+            env.push(("VKB_SHADER_OVERLAY".to_owned(), "0".to_owned()));
+        }
+        if !output_res.is_empty() {
+            env.push(("BOXON_OUTPUT".to_owned(), output_res.to_owned()));
+        }
+        if fps_limit > 0 {
+            env.push((
+                "BOXON_FRAME_INTERVAL_MS".to_owned(),
+                format!("{:.3}", 1000.0 / f64::from(fps_limit)),
+            ));
+        }
+        if cfg.diagnostic_log || is_diag {
+            env.push(("VKB_LIVE_LOG".to_owned(), "/tmp/vkback-live/vk.log".to_owned()));
+        }
+        if is_diag || (is_pw && cfg.diagnostic_log) {
+            env.push(("VKB_STATS".to_owned(), "1".to_owned()));
+            env.push(("VKB_MARKS".to_owned(), "1".to_owned()));
+            env.push(("VKB_LIVE_SHOT".to_owned(), "/tmp/vkback-live/shot".to_owned()));
+        }
+        if is_pw {
+            env.push((
+                "BOXON_RT".to_owned(),
+                if is_pw_on { "1" } else { "0" }.to_owned(),
+            ));
+            env.push((
+                "VKB_PORTWATCH_CSV".to_owned(),
+                "/tmp/vkback-live/portwatch-frametimes.csv".to_owned(),
+            ));
+        } else if !cfg.rt_enabled {
+            env.push(("BOXON_RT".to_owned(), "0".to_owned()));
+        }
+        let window_mode = match cfg.window_mode.trim().to_ascii_lowercase().as_str() {
+            "fullscreen" => "fullscreen",
+            "windowed" => "windowed",
+            _ => "borderless",
+        };
+        env.push(("BOXON_WINDOW_MODE".to_owned(), window_mode.to_owned()));
         if !cfg.cache_dir.is_empty() {
-            env.push(("BOXON_CACHE_DIR".to_owned(), cfg.cache_dir.clone()));
+            env.push((
+                "BOXON_CACHE_DIR".to_owned(),
+                path_for(Path::new(&cfg.cache_dir)),
+            ));
         }
         if !cfg.data_dir.is_empty() {
-            env.push(("BOXON_DATA_DIR".to_owned(), cfg.data_dir.clone()));
+            env.push((
+                "BOXON_DATA_DIR".to_owned(),
+                path_for(Path::new(&cfg.data_dir)),
+            ));
+        }
+        if let Some(ref runner) = runtime.runner_bin {
+            if is_proton_runner(runner) {
+                if let Some(ref compat_data) = runtime.compat_data_path {
+                    env.push((
+                        "STEAM_COMPAT_DATA_PATH".to_owned(),
+                        compat_data.display().to_string(),
+                    ));
+                    if std::env::var_os("VKD3D_SHADER_CACHE_PATH").is_none() {
+                        env.push((
+                            "VKD3D_SHADER_CACHE_PATH".to_owned(),
+                            compat_data.join("vkd3d-cache").display().to_string(),
+                        ));
+                    }
+                }
+                if let Some(ref compat_client) = runtime.compat_client_path {
+                    env.push((
+                        "STEAM_COMPAT_CLIENT_INSTALL_PATH".to_owned(),
+                        compat_client.display().to_string(),
+                    ));
+                }
+                env.push(("SteamAppId".to_owned(), "0".to_owned()));
+            }
+            if cfg.backend.eq_ignore_ascii_case("vulkan") {
+                if std::env::var_os("BOXON_VKBACK").is_none()
+                    && std::env::var_os("VICTORY_VKBACK").is_none()
+                {
+                    env.push(("BOXON_VKBACK".to_owned(), "2".to_owned()));
+                }
+                if std::env::var_os("UMEM_LAZY_UNBIND").is_none() {
+                    env.push(("UMEM_LAZY_UNBIND".to_owned(), "0".to_owned()));
+                }
+                if let Some(ref umem_so) = runtime.umem_so {
+                    env.push(("BOXON_UMEM_SO".to_owned(), umem_so.display().to_string()));
+                }
+            }
+            if std::env::var_os("WINEDLLOVERRIDES").is_none() {
+                env.push((
+                    "WINEDLLOVERRIDES".to_owned(),
+                    "d3d12,d3d12core,dxgi,d3dcompiler_47=n".to_owned(),
+                ));
+            }
+        }
+
+        if let Some(flags_path) = find_baseline_flags_file()
+            && let Ok(text) = std::fs::read_to_string(&flags_path)
+        {
+            for (k, v) in parse_env_defaults(&text) {
+                if !env.iter().any(|(ek, _)| ek == &k) && std::env::var_os(&k).is_none() {
+                    env.push((k, v));
+                }
+            }
+        }
+
+        let use_vk_store =
+            cfg.backend.eq_ignore_ascii_case("vulkan") && runtime.vk_store_bin.is_some();
+
+        let (warm_cmd, warm_env) = if use_vk_store {
+            let mut w_env = base_env;
+            if !cfg.cache_dir.is_empty() {
+                w_env.push(("BOXON_CACHE_DIR".to_owned(), cfg.cache_dir.clone()));
+            }
+            if !cfg.data_dir.is_empty() {
+                w_env.push(("BOXON_DATA_DIR".to_owned(), cfg.data_dir.clone()));
+            }
+            (None, w_env)
+        } else if let Some(ref host_bin) = runtime.host_boxon_bin {
+            let mut w_env = base_env;
+            w_env.push(("BOXON_PROGRESS".to_owned(), "1".to_owned()));
+            if !cfg.cache_dir.is_empty() {
+                w_env.push(("BOXON_CACHE_DIR".to_owned(), cfg.cache_dir.clone()));
+            }
+            if !cfg.data_dir.is_empty() {
+                w_env.push(("BOXON_DATA_DIR".to_owned(), cfg.data_dir.clone()));
+            }
+            let w_cmd = shaders_dir.map(|sdir| {
+                let mut cmd = vec![
+                    host_bin.display().to_string(),
+                    "translate".to_owned(),
+                    sdir.display().to_string(),
+                    "--cache".to_owned(),
+                ];
+                if !cfg.cache_dir.is_empty() {
+                    cmd.push("--cache-dir".to_owned());
+                    cmd.push(cfg.cache_dir.clone());
+                }
+                cmd
+            });
+            (w_cmd, w_env)
+        } else {
+            env.push(("BOXON_PROGRESS".to_owned(), "1".to_owned()));
+            let w_cmd = shaders_dir.map(|sdir| {
+                let mut cmd = wine_prefix.clone();
+                cmd.push("translate".to_owned());
+                cmd.push(path_for(sdir));
+                cmd.push("--cache".to_owned());
+                if !cfg.cache_dir.is_empty() {
+                    cmd.push("--cache-dir".to_owned());
+                    cmd.push(path_for(Path::new(&cfg.cache_dir)));
+                }
+                cmd
+            });
+            (w_cmd, env.clone())
+        };
+
+        let mut pipeline_steps = Vec::new();
+        if let Some(sdir) = shaders_dir {
+            if cfg.backend.eq_ignore_ascii_case("vulkan") {
+                if let Some(ref vk_store) = runtime.vk_store_bin {
+                    let mut vk_env = vec![("BOXON_BACKEND".to_owned(), "vulkan".to_owned())];
+                    if !cfg.gpu_selector.is_empty() {
+                        vk_env.push(("BOXON_GPU".to_owned(), cfg.gpu_selector.clone()));
+                    }
+                    let vk_store_str = vk_store.display().to_string();
+                    let sdir_str = sdir.display().to_string();
+                    pipeline_steps.push(PipelineWarmStep {
+                        label: "Scanning game shaders".to_owned(),
+                        cmd: vec![vk_store_str.clone(), "seed-game".to_owned(), sdir_str],
+                        env: vk_env.clone(),
+                    });
+                    pipeline_steps.push(PipelineWarmStep {
+                        label: "Translating Vulkan shaders".to_owned(),
+                        cmd: vec![vk_store_str.clone(), "warm".to_owned()],
+                        env: vk_env.clone(),
+                    });
+                    pipeline_steps.push(PipelineWarmStep {
+                        label: "Baking Vulkan compute pipelines".to_owned(),
+                        cmd: vec![vk_store_str.clone(), "bake-compute".to_owned()],
+                        env: vk_env.clone(),
+                    });
+                    pipeline_steps.push(PipelineWarmStep {
+                        label: "Baking Vulkan graphics & compute pipelines".to_owned(),
+                        cmd: vec![vk_store_str, "bake-pipelines".to_owned()],
+                        env: vk_env,
+                    });
+                }
+            } else if cfg.backend.eq_ignore_ascii_case("d3d12") {
+                let mut d3d_cmd = wine_prefix;
+                d3d_cmd.push("warm".to_owned());
+                d3d_cmd.push("--used".to_owned());
+                d3d_cmd.push(path_for(sdir));
+                if !cfg.cache_dir.is_empty() {
+                    d3d_cmd.push("--shader-cache-dir".to_owned());
+                    d3d_cmd.push(path_for(Path::new(&cfg.cache_dir)));
+                }
+                pipeline_steps.push(PipelineWarmStep {
+                    label: "Preloading D3D12 pipelines".to_owned(),
+                    cmd: d3d_cmd,
+                    env: env.clone(),
+                });
+            }
         }
 
         Self {
             warm_cmd,
+            warm_env,
+            pipeline_steps,
             run_cmd,
             env,
         }
     }
 }
 
+/// Live shader/pipeline preloading progress state shared between the worker thread and UI.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct WarmProgress {
+    pub active: bool,
+    pub title_name: String,
+    pub stage: String,
+    pub files_done: usize,
+    pub files_total: usize,
+    pub shaders_done: usize,
+    pub shaders_total: usize,
+    pub current_file: String,
+    pub detail: String,
+    pub finished_ok: Option<bool>,
+    #[serde(skip)]
+    pub started_at: Option<Instant>,
+    pub elapsed_secs: f32,
+}
+
+impl WarmProgress {
+    /// Initializes a new active preloading progress state.
+    pub fn start(title_name: impl Into<String>, stage: impl Into<String>) -> Self {
+        Self {
+            active: true,
+            title_name: title_name.into(),
+            stage: stage.into(),
+            started_at: Some(Instant::now()),
+            ..Self::default()
+        }
+    }
+
+    /// Returns normalized completion fraction (`0.0..=1.0`), or `None` when still scanning.
+    #[cfg(test)]
+    pub fn fraction(&self) -> Option<f32> {
+        if self.finished_ok == Some(true) {
+            return Some(1.0);
+        }
+        if self.files_total == 1 && self.shaders_total > 0 {
+            return Some((self.shaders_done as f32 / self.shaders_total as f32).clamp(0.0, 1.0));
+        }
+        if self.files_total > 0 {
+            return Some((self.files_done as f32 / self.files_total as f32).clamp(0.0, 1.0));
+        }
+        None
+    }
+
+    /// Returns elapsed seconds for the active or completed preload pass.
+    pub fn elapsed(&self) -> f32 {
+        if self.active {
+            self.started_at
+                .map_or(self.elapsed_secs, |s| s.elapsed().as_secs_f32())
+        } else {
+            self.elapsed_secs
+        }
+    }
+
+    /// Returns a serializable snapshot with `elapsed_secs` synced to the live clock.
+    pub fn snapshot(&self) -> Self {
+        let mut copy = self.clone();
+        copy.elapsed_secs = self.elapsed();
+        copy
+    }
+}
+
+/// Parses one stdout/stderr line from `boxon translate`, `vk-store`, or `boxon warm` into `WarmProgress`.
+pub(crate) fn parse_progress_line(line: &str, prog: &mut WarmProgress) -> bool {
+    let trimmed = line.trim();
+    if let Some(rest) = trimmed.strip_prefix("progress ") {
+        if let Some(after_files) = rest.strip_prefix("files ")
+            && let Some((files_part, after_f)) = after_files.split_once(' ')
+            && let Some((fd, ft)) = files_part.split_once('/')
+            && let (Ok(fd), Ok(ft)) = (fd.parse::<usize>(), ft.parse::<usize>())
+        {
+            prog.files_done = fd;
+            prog.files_total = ft;
+            let after_f = after_f.trim_start();
+            if let Some(after_shaders) = after_f.strip_prefix("shaders ") {
+                let (shaders_part, tail) = after_shaders
+                    .split_once(' ')
+                    .unwrap_or((after_shaders, ""));
+                if let Some((sd, st)) = shaders_part.split_once('/')
+                    && let (Ok(sd), Ok(st)) = (sd.parse::<usize>(), st.parse::<usize>())
+                {
+                    prog.shaders_done = sd;
+                    prog.shaders_total = st;
+                }
+                let tail = tail.trim();
+                if let Some(fname) = tail.strip_prefix("file ") {
+                    prog.current_file = fname.trim().to_owned();
+                    prog.stage = "Preloading shaders & pipelines".to_owned();
+                } else if tail == "done" {
+                    prog.stage = "Finalizing shader cache".to_owned();
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+    for (prefix, stage_label) in [
+        ("vk-store seed-game:", "Scanning game shaders"),
+        ("vk-store warm:", "Translating Vulkan shaders"),
+        ("vk-store bake-compute:", "Baking Vulkan compute pipelines"),
+        (
+            "vk-store bake-pipelines:",
+            "Baking Vulkan graphics & compute pipelines",
+        ),
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let body = rest.trim();
+            if body.contains("->") {
+                prog.stage = stage_label.to_owned();
+                if prog.files_total > 0 {
+                    prog.files_done = prog.files_total;
+                    prog.shaders_done = prog.shaders_total;
+                }
+                if prog.detail.is_empty() {
+                    prog.detail = trimmed.to_owned();
+                } else if !prog.detail.contains(trimmed) {
+                    prog.detail.push_str(" | ");
+                    prog.detail.push_str(trimmed);
+                }
+                return true;
+            }
+            if let Some((done_s, total_s)) = body.split_once('/')
+                && let (Ok(done), Ok(total)) =
+                    (done_s.trim().parse::<usize>(), total_s.trim().parse::<usize>())
+            {
+                prog.stage = stage_label.to_owned();
+                prog.files_done = done;
+                prog.files_total = total;
+                prog.shaders_done = done;
+                prog.shaders_total = total;
+                prog.current_file.clear();
+                return true;
+            }
+            prog.stage = stage_label.to_owned();
+            return true;
+        }
+    }
+    if trimmed.starts_with("shader cache ") {
+        prog.stage = "Opening shader cache".to_owned();
+        return true;
+    }
+    if trimmed.starts_with("warm:") {
+        prog.stage = "Preloading pipelines".to_owned();
+        prog.detail = trimmed.to_owned();
+        return true;
+    }
+    if trimmed.starts_with("containers ") || trimmed.starts_with("programs ") {
+        let compact: String = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+        if prog.detail.is_empty() {
+            prog.detail = compact;
+        } else if !prog.detail.contains(&compact) {
+            prog.detail.push_str(" | ");
+            prog.detail.push_str(&compact);
+        }
+        return true;
+    }
+    false
+}
+
 /// Runs a child process in isolation; child crashes or non-zero exits surface as [`LaunchStatus::Failed`].
+#[cfg(test)]
 pub fn run_isolated_child(
     program: &Path,
     args: &[&str],
@@ -346,6 +1136,7 @@ pub fn run_isolated_child(
 }
 
 /// Runs a child process with cancellation support via [`LaunchController`].
+#[cfg(test)]
 pub fn run_isolated_child_cancellable(
     program: &Path,
     args: &[&str],
@@ -357,6 +1148,7 @@ pub fn run_isolated_child_cancellable(
 }
 
 /// Runs a cancellable child process and returns both its [`LaunchStatus`] and captured stdout.
+#[cfg(test)]
 pub fn run_isolated_child_with_output(
     program: &Path,
     args: &[&str],
@@ -364,6 +1156,21 @@ pub fn run_isolated_child_with_output(
     cwd: Option<&Path>,
     ctrl: &LaunchController,
 ) -> (LaunchStatus, String) {
+    run_isolated_child_streaming(program, args, env, cwd, ctrl, |_| {})
+}
+
+/// Runs a cancellable child process, invoking `on_line` for each stdout or stderr line as it arrives.
+pub fn run_isolated_child_streaming<F>(
+    program: &Path,
+    args: &[&str],
+    env: &[(String, String)],
+    cwd: Option<&Path>,
+    ctrl: &LaunchController,
+    on_line: F,
+) -> (LaunchStatus, String)
+where
+    F: FnMut(&str) + Send + 'static,
+{
     if ctrl.is_stop_requested() {
         return (LaunchStatus::Stopped, String::new());
     }
@@ -389,18 +1196,30 @@ pub fn run_isolated_child_with_output(
         }
     };
 
-    let stdout_handle = child.stdout.take().map(|mut pipe| {
+    let cb = Arc::new(Mutex::new(on_line));
+    let cb_out = Arc::clone(&cb);
+    let stdout_handle = child.stdout.take().map(|pipe| {
         std::thread::spawn(move || {
             let mut buf = String::new();
-            let _ = pipe.read_to_string(&mut buf);
+            let reader = BufReader::new(pipe);
+            for line in reader.lines().map_while(Result::ok) {
+                (cb_out.lock().unwrap_or_else(|e| e.into_inner()))(&line);
+                buf.push_str(&line);
+                buf.push('\n');
+            }
             buf
         })
     });
 
-    let stderr_handle = child.stderr.take().map(|mut pipe| {
+    let stderr_handle = child.stderr.take().map(|pipe| {
         std::thread::spawn(move || {
             let mut buf = String::new();
-            let _ = pipe.read_to_string(&mut buf);
+            let reader = BufReader::new(pipe);
+            for line in reader.lines().map_while(Result::ok) {
+                (cb.lock().unwrap_or_else(|e| e.into_inner()))(&line);
+                buf.push_str(&line);
+                buf.push('\n');
+            }
             buf
         })
     });
@@ -477,7 +1296,12 @@ mod tests {
     fn runner_warm_command_and_child_crash_isolation() {
         let rt = RuntimePaths {
             boxon_bin: PathBuf::from("boxon.exe"),
+            host_boxon_bin: None,
+            vk_store_bin: None,
             runner_bin: Some(PathBuf::from("wine")),
+            umem_so: None,
+            compat_data_path: None,
+            compat_client_path: None,
         };
         let cfg = EffectiveConfig::resolve(&crate::config::GlobalConfig::default(), None);
         let plan = LaunchPlan::build_warm_and_run_commands(
@@ -491,6 +1315,7 @@ mod tests {
         assert!(warm.contains(&"--cache".to_owned()));
         assert!(plan.run_cmd.contains(&"run".to_owned()));
         assert!(plan.run_cmd.contains(&"--execute".to_owned()));
+        assert!(plan.run_cmd.contains(&"--console".to_owned()));
 
         #[cfg(unix)]
         let status = run_isolated_child(Path::new("sh"), &["-c", "exit 42"], &[], None);
@@ -501,6 +1326,351 @@ mod tests {
             LaunchStatus::Failed(msg) => assert!(msg.contains("42"), "unexpected msg: {msg}"),
             other => panic!("expected LaunchStatus::Failed, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn proton_launch_plan_auto_configures_runinprefix_env_and_wine_paths() {
+        let rt = RuntimePaths {
+            boxon_bin: PathBuf::from("/home/user/.cache/boxon-vulkan/bin/boxon.exe"),
+            host_boxon_bin: Some(PathBuf::from("/usr/local/bin/boxon")),
+            vk_store_bin: Some(PathBuf::from("/home/user/.cache/boxon-vulkan/bin/vk-store")),
+            runner_bin: Some(PathBuf::from(
+                "/home/user/.local/share/boxon-proton/proton-custom/proton",
+            )),
+            umem_so: Some(PathBuf::from(
+                "/home/user/.cache/boxon-vulkan/bin/libvkback_unix.so",
+            )),
+            compat_data_path: Some(PathBuf::from(
+                "/home/user/.local/share/boxon-proton-custom",
+            )),
+            compat_client_path: Some(PathBuf::from("/home/user/.local/share/boxon-proton")),
+        };
+        let global = crate::config::GlobalConfig {
+            backend: "vulkan".to_owned(),
+            console_profile: "series-x".to_owned(),
+            cache_dir: "/home/user/.cache/boxon".to_owned(),
+            data_dir: "/home/user/.local/share/boxon/saves".to_owned(),
+            ..Default::default()
+        };
+        let cfg = EffectiveConfig::resolve(&global, None);
+
+        let plan = LaunchPlan::build_warm_and_run_commands(
+            &rt,
+            Path::new("/path/to/game.exe"),
+            Some(Path::new("/path/to/shaders")),
+            &cfg,
+        );
+
+        assert_eq!(
+            plan.run_cmd,
+            vec![
+                "/home/user/.local/share/boxon-proton/proton-custom/proton",
+                "runinprefix",
+                "/home/user/.cache/boxon-vulkan/bin/boxon.exe",
+                "run",
+                "Z:\\path\\to\\game.exe",
+                "--execute",
+                "--console",
+                "series-x",
+            ]
+        );
+        assert_eq!(plan.warm_cmd, None);
+        assert_eq!(plan.pipeline_steps.len(), 4);
+        assert_eq!(
+            plan.pipeline_steps[0].cmd,
+            vec![
+                "/home/user/.cache/boxon-vulkan/bin/vk-store",
+                "seed-game",
+                "/path/to/shaders",
+            ]
+        );
+        assert_eq!(
+            plan.pipeline_steps[1].cmd,
+            vec!["/home/user/.cache/boxon-vulkan/bin/vk-store", "warm"]
+        );
+        assert_eq!(
+            plan.pipeline_steps[2].cmd,
+            vec![
+                "/home/user/.cache/boxon-vulkan/bin/vk-store",
+                "bake-compute"
+            ]
+        );
+        assert_eq!(
+            plan.pipeline_steps[3].cmd,
+            vec![
+                "/home/user/.cache/boxon-vulkan/bin/vk-store",
+                "bake-pipelines"
+            ]
+        );
+
+        let d3d_global = crate::config::GlobalConfig {
+            backend: "d3d12".to_owned(),
+            ..global.clone()
+        };
+        let d3d_cfg = EffectiveConfig::resolve(&d3d_global, None);
+        let d3d_plan = LaunchPlan::build_warm_and_run_commands(
+            &rt,
+            Path::new("/path/to/game.exe"),
+            Some(Path::new("/path/to/shaders")),
+            &d3d_cfg,
+        );
+        assert_eq!(d3d_plan.pipeline_steps.len(), 1);
+        assert!(d3d_plan.pipeline_steps[0].cmd.contains(&"warm".to_owned()));
+        assert!(d3d_plan.pipeline_steps[0].cmd.contains(&"--used".to_owned()));
+
+        let env_get = |list: &[(String, String)], key: &str| -> Option<String> {
+            list.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+        };
+        assert_eq!(
+            env_get(&plan.env, "STEAM_COMPAT_DATA_PATH").as_deref(),
+            Some("/home/user/.local/share/boxon-proton-custom")
+        );
+        assert_eq!(
+            env_get(&plan.env, "STEAM_COMPAT_CLIENT_INSTALL_PATH").as_deref(),
+            Some("/home/user/.local/share/boxon-proton")
+        );
+        assert_eq!(env_get(&plan.env, "SteamAppId").as_deref(), Some("0"));
+        assert_eq!(
+            env_get(&plan.env, "BOXON_UMEM_SO").as_deref(),
+            Some("/home/user/.cache/boxon-vulkan/bin/libvkback_unix.so")
+        );
+        assert_eq!(
+            env_get(&plan.env, "BOXON_CACHE_DIR").as_deref(),
+            Some("Z:\\home\\user\\.cache\\boxon")
+        );
+        assert_eq!(
+            env_get(&plan.env, "BOXON_DATA_DIR").as_deref(),
+            Some("Z:\\home\\user\\.local\\share\\boxon\\saves")
+        );
+        assert_eq!(
+            env_get(&plan.warm_env, "BOXON_CACHE_DIR").as_deref(),
+            Some("/home/user/.cache/boxon")
+        );
+        assert_eq!(
+            env_get(&plan.warm_env, "BOXON_DATA_DIR").as_deref(),
+            Some("/home/user/.local/share/boxon/saves")
+        );
+        assert!(env_get(&plan.warm_env, "STEAM_COMPAT_DATA_PATH").is_none());
+        if std::env::var_os("BOXON_VKBACK").is_none() && std::env::var_os("VICTORY_VKBACK").is_none()
+        {
+            assert_eq!(env_get(&plan.env, "BOXON_VKBACK").as_deref(), Some("2"));
+        }
+        if std::env::var_os("WINEDLLOVERRIDES").is_none() {
+            assert_eq!(
+                env_get(&plan.env, "WINEDLLOVERRIDES").as_deref(),
+                Some("d3d12,d3d12core,dxgi,d3dcompiler_47=n")
+            );
+        }
+
+        let ov_global = crate::config::GlobalConfig {
+            present_mode: "mailbox".to_owned(),
+            shader_overlay: false,
+            output_resolution: "2560x1440".to_owned(),
+            diagnostic_log: true,
+            use_gamescope: false,
+            window_mode: "fullscreen".to_owned(),
+            ..global.clone()
+        };
+        let ov_cfg = EffectiveConfig::resolve(&ov_global, None);
+        let ov_plan = LaunchPlan::build_warm_and_run_commands(
+            &rt,
+            Path::new("/path/to/game.exe"),
+            None,
+            &ov_cfg,
+        );
+        assert_eq!(
+            env_get(&ov_plan.env, "VKB_PRESENT_MODE").as_deref(),
+            Some("mailbox")
+        );
+        assert_eq!(
+            env_get(&ov_plan.env, "VKB_SHADER_OVERLAY").as_deref(),
+            Some("0")
+        );
+        assert_eq!(
+            env_get(&ov_plan.env, "BOXON_OUTPUT").as_deref(),
+            Some("2560x1440")
+        );
+        assert_eq!(
+            env_get(&ov_plan.env, "VICTORY_OUTPUT"),
+            None
+        );
+        assert_eq!(
+            env_get(&ov_plan.env, "VKB_LIVE_LOG").as_deref(),
+            Some("/tmp/vkback-live/vk.log")
+        );
+        assert_eq!(
+            env_get(&ov_plan.env, "BOXON_WINDOW_MODE").as_deref(),
+            Some("fullscreen")
+        );
+        assert!(env_get(&ov_plan.env, "BOXON_RENDER_SCALE").is_none());
+        assert!(env_get(&ov_plan.env, "BOXON_UPSCALER").is_none());
+
+        let fsr_global = crate::config::GlobalConfig {
+            upscaler: "fsr".to_owned(),
+            render_scale_auto: false,
+            render_scale: 0.55,
+            ..global.clone()
+        };
+        let fsr_cfg = EffectiveConfig::resolve(&fsr_global, None);
+        let fsr_plan = LaunchPlan::build_warm_and_run_commands(
+            &rt,
+            Path::new("/path/to/game.exe"),
+            None,
+            &fsr_cfg,
+        );
+        assert_eq!(env_get(&fsr_plan.env, "BOXON_UPSCALER").as_deref(), Some("7"));
+        assert_eq!(
+            env_get(&fsr_plan.env, "BOXON_FFX_SCALE").as_deref(),
+            Some("0.67")
+        );
+        assert_eq!(
+            env_get(&fsr_plan.env, "BOXON_RENDER_SCALE").as_deref(),
+            Some("0.67")
+        );
+
+        let diag_global = crate::config::GlobalConfig {
+            launch_mode: "diagnostic".to_owned(),
+            shader_overlay: false,
+            ..global.clone()
+        };
+        let diag_cfg = EffectiveConfig::resolve(&diag_global, None);
+        let diag_plan = LaunchPlan::build_warm_and_run_commands(
+            &rt,
+            Path::new("/path/to/game.exe"),
+            None,
+            &diag_cfg,
+        );
+        assert_eq!(
+            env_get(&diag_plan.env, "VKB_LIVE_LOG").as_deref(),
+            Some("/tmp/vkback-live/vk.log")
+        );
+        assert_eq!(env_get(&diag_plan.env, "VKB_STATS").as_deref(), Some("1"));
+        assert_eq!(env_get(&diag_plan.env, "VKB_MARKS").as_deref(), Some("1"));
+        assert_eq!(
+            env_get(&diag_plan.env, "VKB_LIVE_SHOT").as_deref(),
+            Some("/tmp/vkback-live/shot")
+        );
+        assert!(env_get(&diag_plan.env, "VKB_SHADER_OVERLAY").is_none());
+
+        let pw_global = crate::config::GlobalConfig {
+            launch_mode: "portwatch_rt_on".to_owned(),
+            console_profile: "series-s".to_owned(),
+            output_resolution: "1280x720".to_owned(),
+            ..global.clone()
+        };
+        let pw_cfg = EffectiveConfig::resolve(&pw_global, None);
+        let pw_plan = LaunchPlan::build_warm_and_run_commands(
+            &rt,
+            Path::new("/path/to/game.exe"),
+            None,
+            &pw_cfg,
+        );
+        assert!(pw_plan.run_cmd.windows(2).any(|w| w == ["--console", "series-x"]));
+        assert_eq!(
+            env_get(&pw_plan.env, "BOXON_OUTPUT").as_deref(),
+            Some("3840x2160")
+        );
+        assert_eq!(
+            env_get(&pw_plan.env, "BOXON_RENDER_SCALE").as_deref(),
+            Some("0.67")
+        );
+        assert_eq!(env_get(&pw_plan.env, "BOXON_RT").as_deref(), Some("1"));
+        assert!(env_get(&pw_plan.env, "BOXON_UPSCALER").is_none());
+        assert!(env_get(&pw_plan.env, "VKB_LIVE_LOG").is_none());
+        assert!(env_get(&pw_plan.env, "VKB_STATS").is_none());
+        assert!(env_get(&pw_plan.env, "VKB_MARKS").is_none());
+        assert!(env_get(&pw_plan.env, "VKB_LIVE_SHOT").is_none());
+        assert_eq!(
+            env_get(&pw_plan.env, "VKB_PORTWATCH_CSV").as_deref(),
+            Some("/tmp/vkback-live/portwatch-frametimes.csv")
+        );
+
+        let pw_fsr_diag_global = crate::config::GlobalConfig {
+            launch_mode: "portwatch_rt_off".to_owned(),
+            upscaler: "fsr".to_owned(),
+            diagnostic_log: true,
+            use_gamescope: true,
+            ..global
+        };
+        let mut pw_fsr_diag_cfg = EffectiveConfig::resolve(&pw_fsr_diag_global, None);
+        pw_fsr_diag_cfg.monitor_size = Some((3840, 2160));
+        let pw_fsr_diag_plan = LaunchPlan::build_warm_and_run_commands(
+            &rt,
+            Path::new("/path/to/game.exe"),
+            None,
+            &pw_fsr_diag_cfg,
+        );
+        assert_eq!(
+            env_get(&pw_fsr_diag_plan.env, "BOXON_UPSCALER").as_deref(),
+            Some("7")
+        );
+        assert_eq!(
+            env_get(&pw_fsr_diag_plan.env, "BOXON_FFX_SCALE").as_deref(),
+            Some("0.67")
+        );
+        assert_eq!(
+            env_get(&pw_fsr_diag_plan.env, "BOXON_RENDER_SCALE").as_deref(),
+            Some("0.67")
+        );
+        assert_eq!(env_get(&pw_fsr_diag_plan.env, "BOXON_RT").as_deref(), Some("0"));
+        assert_eq!(
+            env_get(&pw_fsr_diag_plan.env, "VKB_LIVE_LOG").as_deref(),
+            Some("/tmp/vkback-live/vk.log")
+        );
+        assert_eq!(
+            env_get(&pw_fsr_diag_plan.env, "VKB_STATS").as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            env_get(&pw_fsr_diag_plan.env, "VKB_MARKS").as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            env_get(&pw_fsr_diag_plan.env, "VKB_LIVE_SHOT").as_deref(),
+            Some("/tmp/vkback-live/shot")
+        );
+        assert!(!pw_fsr_diag_plan.run_cmd.iter().any(|a| a == "gamescope"));
+
+        assert_eq!(env_get(&ov_plan.env, "BOXON_RT"), None);
+        let rt_off_global = crate::config::GlobalConfig {
+            rt_enabled: false,
+            ..ov_global
+        };
+        let rt_off_cfg = EffectiveConfig::resolve(&rt_off_global, None);
+        let rt_off_plan = LaunchPlan::build_warm_and_run_commands(
+            &rt,
+            Path::new("/path/to/game.exe"),
+            None,
+            &rt_off_cfg,
+        );
+        assert_eq!(env_get(&rt_off_plan.env, "BOXON_RT").as_deref(), Some("0"));
+    }
+
+    #[test]
+    fn wine_path_and_windows_exe_filter() {
+        assert_eq!(
+            to_wine_path(Path::new("/home/user/game.exe")),
+            "Z:\\home\\user\\game.exe"
+        );
+        assert_eq!(
+            to_wine_path(Path::new("Z:\\already\\win.exe")),
+            "Z:\\already\\win.exe"
+        );
+        assert_eq!(to_wine_path(Path::new("app.exe")), "app.exe");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::write(bin_dir.join("boxon"), b"elf").unwrap();
+        let mut searched = Vec::new();
+        assert_eq!(
+            find_boxon_in_dirs(
+                &[bin_dir],
+                &["boxon.exe", "boxon-release.exe", "boxon-diag.exe"],
+                &mut searched,
+            ),
+            None
+        );
     }
 
     #[test]
@@ -537,8 +1707,12 @@ mod tests {
         std::fs::write(&boxon_bin, b"stub").unwrap();
 
         let mut searched = Vec::new();
-        let found = find_boxon_in_dirs(&[app_dir.clone()], &["boxon.exe", "boxon"], &mut searched)
-            .expect("sibling boxon should resolve");
+        let found = find_boxon_in_dirs(
+            std::slice::from_ref(&app_dir),
+            &["boxon.exe", "boxon"],
+            &mut searched,
+        )
+        .expect("sibling boxon should resolve");
         assert_eq!(found, boxon_bin);
 
         let steam_common = tmp.path().join("steamapps/common");
@@ -575,5 +1749,176 @@ mod tests {
         );
         assert_eq!(st, LaunchStatus::Stopped);
         assert!(!LaunchStatus::Stopped.is_active());
+    }
+
+    #[test]
+    fn parse_progress_line_and_fraction_behave_as_expected() {
+        let mut p = WarmProgress::start("TestGame", "Scanning...");
+        assert_eq!(p.fraction(), None);
+
+        assert!(parse_progress_line("shader cache /tmp/cache (key 1)", &mut p));
+        assert_eq!(p.stage, "Opening shader cache");
+
+        assert!(parse_progress_line(
+            "progress files 2/4 shaders 128/256 file common_shaders.pak",
+            &mut p
+        ));
+        assert_eq!(p.files_done, 2);
+        assert_eq!(p.files_total, 4);
+        assert_eq!(p.shaders_done, 128);
+        assert_eq!(p.shaders_total, 256);
+        assert_eq!(p.current_file, "common_shaders.pak");
+        assert_eq!(p.stage, "Preloading shaders & pipelines");
+        assert_eq!(p.fraction(), Some(0.5));
+
+        p.files_total = 1;
+        p.files_done = 0;
+        p.shaders_done = 64;
+        p.shaders_total = 256;
+        assert_eq!(p.fraction(), Some(0.25));
+
+        assert!(parse_progress_line("containers   10 (2 duplicates skipped)", &mut p));
+        assert!(parse_progress_line("programs     90 translated of 100", &mut p));
+        assert!(p.detail.contains("containers 10"));
+        assert!(p.detail.contains("programs 90"));
+
+        assert!(parse_progress_line(
+            "progress files 4/4 shaders 90/100 done",
+            &mut p
+        ));
+        assert_eq!(p.stage, "Finalizing shader cache");
+
+        assert!(parse_progress_line("vk-store seed-game: 1/2", &mut p));
+        assert_eq!(p.stage, "Scanning game shaders");
+        assert_eq!(p.files_done, 1);
+        assert_eq!(p.files_total, 2);
+
+        assert!(parse_progress_line("vk-store warm: 50/100", &mut p));
+        assert_eq!(p.stage, "Translating Vulkan shaders");
+        assert_eq!(p.files_done, 50);
+        assert_eq!(p.files_total, 100);
+
+        assert!(parse_progress_line("vk-store bake-compute: 250/1000", &mut p));
+        assert_eq!(p.stage, "Baking Vulkan compute pipelines");
+        assert_eq!(p.files_done, 250);
+        assert_eq!(p.files_total, 1000);
+        assert_eq!(p.fraction(), Some(0.25));
+
+        assert!(parse_progress_line("vk-store bake-pipelines: 500/1000", &mut p));
+        assert_eq!(p.stage, "Baking Vulkan graphics & compute pipelines");
+        assert_eq!(p.fraction(), Some(0.5));
+
+        assert!(parse_progress_line(
+            "vk-store bake-pipelines: 1000 recorded pipelines -> 800 graphics + 200 compute compiled, 0 untranslated, 0 failed; cache /tmp/pcache: 1.0 -> 5.0 MB in 2.0 s",
+            &mut p
+        ));
+        assert_eq!(p.files_done, 1000);
+        assert_eq!(p.files_total, 1000);
+        assert!(p.detail.contains("800 graphics + 200 compute compiled"));
+
+        p.finished_ok = Some(true);
+        assert_eq!(p.fraction(), Some(1.0));
+        assert!(!parse_progress_line("unrelated log output", &mut p));
+    }
+
+    #[test]
+    fn streaming_child_emits_lines_in_order() {
+        let ctrl = LaunchController::default();
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&lines);
+
+        #[cfg(unix)]
+        let (st, stdout) = run_isolated_child_streaming(
+            Path::new("sh"),
+            &["-c", "printf 'first\\nsecond\\n'; printf 'err_line\\n' >&2"],
+            &[],
+            None,
+            &ctrl,
+            move |line| {
+                sink.lock().unwrap().push(line.to_owned());
+            },
+        );
+        #[cfg(windows)]
+        let (st, stdout) = run_isolated_child_streaming(
+            Path::new("cmd"),
+            &["/C", "echo first& echo second& echo err_line 1>&2"],
+            &[],
+            None,
+            &ctrl,
+            move |line| {
+                sink.lock().unwrap().push(line.trim().to_owned());
+            },
+        );
+
+        assert_eq!(st, LaunchStatus::Exited(0));
+        let recorded = lines.lock().unwrap();
+        assert!(recorded.contains(&"first".to_owned()));
+        assert!(recorded.contains(&"second".to_owned()));
+        assert!(recorded.contains(&"err_line".to_owned()));
+        assert!(stdout.contains("first") && stdout.contains("second"));
+    }
+
+    #[test]
+    fn baseline_flags_parse_and_do_not_clobber_gui_env() {
+        let parsed = parse_env_defaults(
+            r#"
+# comment
+export VICTORY_OUTPUT=1920x1080
+export BOXON_AMBIENT_SPECULAR="0.5,0.6"
+BOXON_THIN='1'
+export ENABLE_VICTORY_PLACED=1
+INVALID_LINE
+"#,
+        );
+        assert_eq!(
+            parsed,
+            vec![
+                ("BOXON_OUTPUT".to_owned(), "1920x1080".to_owned()),
+                ("BOXON_AMBIENT_SPECULAR".to_owned(), "0.5,0.6".to_owned()),
+                ("BOXON_THIN".to_owned(), "1".to_owned()),
+            ]
+        );
+
+        let rt = RuntimePaths {
+            boxon_bin: PathBuf::from("/home/user/.cache/boxon-vulkan/bin/boxon-release.exe"),
+            host_boxon_bin: None,
+            vk_store_bin: None,
+            runner_bin: Some(PathBuf::from("proton")),
+            umem_so: None,
+            compat_data_path: Some(PathBuf::from("/tmp/compat-data")),
+            compat_client_path: None,
+        };
+        let global = crate::config::GlobalConfig {
+            output_resolution: "2560x1440".to_owned(),
+            fps_limit: 60,
+            ..Default::default()
+        };
+        let cfg = EffectiveConfig::resolve(&global, None);
+        let plan = LaunchPlan::build_warm_and_run_commands(&rt, Path::new("app.exe"), None, &cfg);
+
+        let env_get = |key: &str| -> Option<String> {
+            plan.env
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(env_get("BOXON_OUTPUT").as_deref(), Some("2560x1440"));
+        assert_eq!(env_get("VICTORY_OUTPUT"), None);
+        assert_eq!(
+            env_get("BOXON_FRAME_INTERVAL_MS").as_deref(),
+            Some("16.667")
+        );
+        assert_eq!(env_get("VICTORY_FRAME_INTERVAL_MS"), None);
+        assert_eq!(
+            env_get("VKD3D_SHADER_CACHE_PATH").as_deref(),
+            Some("/tmp/compat-data/vkd3d-cache")
+        );
+        if find_baseline_flags_file().is_some() {
+            assert_eq!(
+                env_get("BOXON_AMBIENT_SPECULAR").as_deref(),
+                Some("0.5,0.6")
+            );
+            assert_eq!(env_get("BOXON_VRAM_TILES_MB").as_deref(), Some("768"));
+        }
     }
 }

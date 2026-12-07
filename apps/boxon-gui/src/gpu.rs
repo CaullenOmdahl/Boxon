@@ -3,10 +3,12 @@
 use std::path::Path;
 use std::process::Command;
 
+use serde::Serialize;
+
 use crate::runner::RuntimeProbe;
 
 /// One graphics adapter reported to the launcher UI.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DetectedGpu {
     pub name: String,
     pub kind: String,
@@ -16,7 +18,7 @@ pub struct DetectedGpu {
 }
 
 /// One setup health check powering the sidebar status pill and Problems view.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SetupHealthCheck {
     pub id: String,
     pub label: String,
@@ -26,7 +28,7 @@ pub struct SetupHealthCheck {
 }
 
 /// Aggregated hardware and runtime health snapshot.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HardwareReport {
     pub gpus: Vec<DetectedGpu>,
     pub selected_gpu: Option<String>,
@@ -34,6 +36,7 @@ pub struct HardwareReport {
 }
 
 impl HardwareReport {
+    #[allow(dead_code)]
     pub fn all_ok(&self) -> bool {
         self.checks.iter().all(|c| c.ok)
     }
@@ -65,7 +68,12 @@ pub fn detect_hardware(
     data_dir: &Path,
 ) -> HardwareReport {
     let runtime_res = RuntimeProbe::find_runtime(runtime_override, wine_override);
-    let gpus = query_gpus(runtime_res.as_ref().ok().map(|r| r.boxon_bin.as_path()));
+    let gpus = query_gpus(
+        runtime_res
+            .as_ref()
+            .ok()
+            .and_then(|r| r.host_boxon_bin.as_deref()),
+    );
     let usable_gpu = gpus.iter().any(|g| g.usable);
     let selected_gpu = gpus.iter().find(|g| g.usable).map(|g| g.selector.clone());
 
@@ -140,22 +148,34 @@ pub fn detect_hardware(
     });
 
     checks.push(match &runtime_res {
-        Ok(rt) => SetupHealthCheck {
-            id: "runtime".to_owned(),
-            label: "Boxon runtime & runner".to_owned(),
-            ok: true,
-            why: format!("Found runtime at {}.", rt.boxon_bin.display()),
-            steps: Vec::new(),
-        },
+        Ok(rt) => {
+            let mut parts = vec![format!("Found runtime at {}.", rt.boxon_bin.display())];
+            if let Some(ref runner) = rt.runner_bin {
+                parts.push(format!("Runner: {}.", runner.display()));
+            }
+            if let Some(ref umem) = rt.umem_so {
+                parts.push(format!("Vulkan bridge: {}.", umem.display()));
+            }
+            if let Some(ref vk_store) = rt.vk_store_bin {
+                parts.push(format!("Pipeline baker: {}.", vk_store.display()));
+            }
+            SetupHealthCheck {
+                id: "runtime".to_owned(),
+                label: "Boxon runtime & runner".to_owned(),
+                ok: true,
+                why: parts.join(" "),
+                steps: Vec::new(),
+            }
+        }
         Err(e) => SetupHealthCheck {
             id: "runtime".to_owned(),
             label: "Boxon runtime & runner".to_owned(),
             ok: false,
             why: e.to_string(),
             steps: vec![
-                "Ensure `boxon` (or `boxon.exe`) is in PATH or set its path in Settings."
+                "Build `boxon.exe` with `tools/build-boxon-vulkan.sh` or set its path in Settings -> Developer options."
                     .to_owned(),
-                "On Linux running Windows binaries, install Wine or Proton and configure its runner path."
+                "On Linux running Windows binaries, install Victory Proton, Steam Proton, or Wine and configure its runner path."
                     .to_owned(),
             ],
         },
@@ -298,6 +318,334 @@ fn probe_linux_drm_sysfs() -> Vec<DetectedGpu> {
     seen
 }
 
+/// Snapshot of host hardware and display capabilities used by auto-tuning.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SystemProfile {
+    pub gpu_name: String,
+    pub gpu_discrete: bool,
+    pub vram_mb: Option<u64>,
+    pub cpu_threads: usize,
+    pub ram_mb: Option<u64>,
+    pub display_width: u32,
+    pub display_height: u32,
+    pub display_hz: u32,
+    pub vrr_capable: bool,
+    pub mailbox_supported: bool,
+    pub gamescope_available: bool,
+}
+
+/// Recommended configuration paired with the detected system profile and rationales.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AutoTuneReport {
+    pub config: crate::config::GlobalConfig,
+    pub profile: SystemProfile,
+    pub notes: Vec<String>,
+}
+
+/// Probes host CPU, RAM, VRAM, VRR, Gamescope availability, and active GPU details.
+pub fn probe_system_profile(
+    hw: &HardwareReport,
+    display_hint: Option<(u32, u32, u32)>,
+) -> SystemProfile {
+    let active_gpu = hw
+        .selected_gpu
+        .as_ref()
+        .and_then(|sel| {
+            hw.gpus
+                .iter()
+                .find(|g| g.selector == *sel || g.name == *sel)
+        })
+        .or_else(|| hw.gpus.iter().find(|g| g.usable))
+        .or_else(|| hw.gpus.first());
+
+    let gpu_name = active_gpu
+        .map(|g| g.name.clone())
+        .unwrap_or_else(|| hw.active_gpu_name());
+    let gpu_kind_lower = active_gpu
+        .map(|g| g.kind.to_ascii_lowercase())
+        .unwrap_or_default();
+    let gpu_name_lower = gpu_name.to_ascii_lowercase();
+
+    let vram_mb = probe_linux_vram_mb();
+    let is_integrated = gpu_kind_lower.contains("integrated")
+        || gpu_name_lower.contains("integrated")
+        || gpu_name_lower.contains("uhd graphics")
+        || gpu_name_lower.contains("iris");
+    let gpu_discrete = gpu_kind_lower.contains("discrete")
+        || (!is_integrated
+            && (vram_mb.is_some_and(|mb| mb >= 4096)
+                || gpu_name_lower.contains("rx ")
+                || gpu_name_lower.contains("rtx ")
+                || gpu_name_lower.contains("gtx ")
+                || gpu_name_lower.contains("arc ")
+                || gpu_name_lower.contains("radeon pro")));
+
+    let cpu_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let ram_mb = probe_linux_ram_mb();
+    let (raw_w, raw_h, raw_hz) = display_hint.unwrap_or((1920, 1080, 60));
+    let display_width = if raw_w == 0 { 1920 } else { raw_w };
+    let display_height = if raw_h == 0 { 1080 } else { raw_h };
+    let display_hz = if raw_hz == 0 { 60 } else { raw_hz };
+
+    let vrr_capable = probe_linux_vrr_capable();
+    let mailbox_supported = gpu_discrete;
+    let gamescope_available = find_exe_in_path("gamescope");
+
+    SystemProfile {
+        gpu_name,
+        gpu_discrete,
+        vram_mb,
+        cpu_threads,
+        ram_mb,
+        display_width,
+        display_height,
+        display_hz,
+        vrr_capable,
+        mailbox_supported,
+        gamescope_available,
+    }
+}
+
+/// Computes recommended overlay and performance defaults while preserving user preferences.
+pub fn recommend_settings(
+    base: &crate::config::GlobalConfig,
+    p: &SystemProfile,
+) -> AutoTuneReport {
+    let mut cfg = base.clone();
+    let mut notes = Vec::new();
+
+    if p.gpu_discrete && p.vram_mb.is_none_or(|v| v >= 8192) {
+        cfg.console_profile = "series-x".to_owned();
+        cfg.render_scale = 1.0;
+        notes.push(format!(
+            "Console & scale: Series X @ 1.00x ({} handles full 4K target cleanly).",
+            p.gpu_name
+        ));
+    } else if !p.gpu_discrete || p.vram_mb.is_some_and(|v| v < 6144) {
+        cfg.console_profile = "series-s".to_owned();
+        cfg.render_scale = 0.85;
+        notes.push(
+            "Console & scale: Series S @ 0.85x to keep GPU memory and shader bandwidth comfortable."
+                .to_owned(),
+        );
+    } else {
+        cfg.console_profile = "series-x".to_owned();
+        cfg.render_scale = 0.90;
+        notes.push(
+            "Console & scale: Series X @ 0.90x for balanced visual fidelity and headroom."
+                .to_owned(),
+        );
+    }
+
+    let capped_1080p = !p.gpu_discrete || p.vram_mb.is_some_and(|v| v < 6144);
+    let preset = if capped_1080p {
+        if p.display_height >= 1080 {
+            "1920x1080"
+        } else if p.display_height >= 900 {
+            "1664x936"
+        } else {
+            "1280x720"
+        }
+    } else if p.display_height >= 2160 {
+        "3840x2160"
+    } else if p.display_height >= 1440 {
+        "2560x1440"
+    } else if p.display_height >= 1080 {
+        "1920x1080"
+    } else if p.display_height >= 900 {
+        "1664x936"
+    } else {
+        "1280x720"
+    };
+    cfg.output_resolution = preset.to_owned();
+    notes.push(format!(
+        "Output resolution: {preset} matched to {}x{}@{}Hz{}.",
+        p.display_width,
+        p.display_height,
+        p.display_hz,
+        if capped_1080p && p.display_height > 1080 {
+            " (capped at 1080p for GPU/VRAM budget)"
+        } else {
+            ""
+        }
+    ));
+
+    cfg.window_mode = "borderless".to_owned();
+    notes.push("Display mode: Borderless fullscreen for instant Alt+Tab and clean edge fill.".to_owned());
+
+    cfg.present_mode = if p.vrr_capable {
+        "immediate".to_owned()
+    } else if p.mailbox_supported {
+        "mailbox".to_owned()
+    } else {
+        "fifo".to_owned()
+    };
+    notes.push(format!(
+        "Present mode: {} ({}).",
+        cfg.present_mode,
+        if p.vrr_capable {
+            "VRR display detected — lowest latency"
+        } else if p.mailbox_supported {
+            "low-latency triple-buffered without tearing"
+        } else {
+            "synced to display refresh to prevent tearing"
+        }
+    ));
+
+    cfg.fps_limit = if p.vrr_capable || p.display_hz >= 120 {
+        0
+    } else {
+        60
+    };
+    notes.push(format!(
+        "FPS target: {} ({}Hz panel{}).",
+        if cfg.fps_limit == 0 {
+            "Uncapped".to_owned()
+        } else {
+            format!("{} FPS", cfg.fps_limit)
+        },
+        p.display_hz,
+        if p.vrr_capable { ", VRR active" } else { "" }
+    ));
+
+    cfg.aniso = if p.gpu_discrete {
+        "16x".to_owned()
+    } else {
+        "4x".to_owned()
+    };
+    notes.push(format!(
+        "Anisotropic filtering: {} ({}).",
+        cfg.aniso.to_uppercase(),
+        if p.gpu_discrete {
+            "virtually free on discrete GPU"
+        } else {
+            "moderate bandwidth for integrated graphics"
+        }
+    ));
+
+    cfg.sharpen = if cfg.render_scale < 0.99 { 0.2 } else { 0.0 };
+    notes.push(if cfg.sharpen > 0.05 {
+        format!(
+            "Present sharpening: {:.1} to restore crispness after {:.2}x scaling.",
+            cfg.sharpen, cfg.render_scale
+        )
+    } else {
+        "Present sharpening: Off at native 1.00x render scale.".to_owned()
+    });
+
+    cfg.refresh_mb = if p.cpu_threads >= 12
+        && p.ram_mb.unwrap_or(0) >= 24576
+        && p.vram_mb.unwrap_or(8192) >= 10240
+    {
+        128
+    } else if p.cpu_threads <= 4 || (!p.gpu_discrete && p.vram_mb.unwrap_or(0) < 6144) {
+        32
+    } else {
+        64
+    };
+    notes.push(format!(
+        "Streaming detile budget: {} MB/frame based on {} CPU threads and {} RAM.",
+        cfg.refresh_mb,
+        p.cpu_threads,
+        p.ram_mb
+            .map(|m| format!("{} GB", (m + 512) / 1024))
+            .unwrap_or_else(|| "unknown".to_owned())
+    ));
+
+    notes.push(if p.gamescope_available {
+        "Gamescope: detected on PATH (Stream capture toggle ready for OBS).".to_owned()
+    } else {
+        "Gamescope: not found on PATH (Stream capture toggle remains optional).".to_owned()
+    });
+
+    AutoTuneReport {
+        config: cfg,
+        profile: p.clone(),
+        notes,
+    }
+}
+
+fn find_exe_in_path(name: &str) -> bool {
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&paths).any(|dir| dir.join(name).is_file())
+}
+
+#[cfg(target_os = "linux")]
+fn probe_linux_ram_mb() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            let kb: u64 = rest
+                .split_whitespace()
+                .next()
+                .and_then(|n| n.parse().ok())?;
+            return Some(kb / 1024);
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn probe_linux_ram_mb() -> Option<u64> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn probe_linux_vram_mb() -> Option<u64> {
+    let entries = std::fs::read_dir("/sys/class/drm").ok()?;
+    let mut max_mb: Option<u64> = None;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !name_str.starts_with("card") || name_str.contains('-') {
+            continue;
+        }
+        let vram_path = entry.path().join("device").join("mem_info_vram_total");
+        if let Ok(raw) = std::fs::read_to_string(vram_path)
+            && let Ok(bytes) = raw.trim().parse::<u64>()
+        {
+            let mb = bytes >> 20;
+            max_mb = Some(max_mb.map_or(mb, |cur| cur.max(mb)));
+        }
+    }
+    max_mb
+}
+
+#[cfg(not(target_os = "linux"))]
+fn probe_linux_vram_mb() -> Option<u64> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn probe_linux_vrr_capable() -> bool {
+    let Ok(entries) = std::fs::read_dir("/sys/class/drm") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !name_str.starts_with("card") || !name_str.contains('-') {
+            continue;
+        }
+        let vrr_path = entry.path().join("vrr_capable");
+        if let Ok(raw) = std::fs::read_to_string(vrr_path)
+            && raw.trim() == "1"
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(target_os = "linux"))]
+fn probe_linux_vrr_capable() -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -327,5 +675,71 @@ mod tests {
         assert_eq!(parsed[0].name, "AMD Radeon RX 6800");
         assert_eq!(parsed[0].selector, "0000:0c:00.0");
         assert!(parsed[0].usable);
+    }
+
+    #[test]
+    fn auto_tune_recommends_scaled_profiles_and_preserves_user_prefs() {
+        let base = crate::config::GlobalConfig {
+            library_root: "/games".to_owned(),
+            mini_hud: "compact".to_owned(),
+            diagnostic_log: true,
+            use_gamescope: true,
+            dark_theme: false,
+            extra_args: vec!["--flag".to_owned()],
+            ..Default::default()
+        };
+
+        let desktop = SystemProfile {
+            gpu_name: "AMD Radeon RX 7900 XT".to_owned(),
+            gpu_discrete: true,
+            vram_mb: Some(16384),
+            cpu_threads: 16,
+            ram_mb: Some(32768),
+            display_width: 2560,
+            display_height: 1440,
+            display_hz: 144,
+            vrr_capable: true,
+            mailbox_supported: true,
+            gamescope_available: true,
+        };
+        let high = recommend_settings(&base, &desktop);
+        assert_eq!(high.config.output_resolution, "2560x1440");
+        assert_eq!(high.config.present_mode, "immediate");
+        assert_eq!(high.config.aniso, "16x");
+        assert_eq!(high.config.refresh_mb, 128);
+        assert_eq!(high.config.console_profile, "series-x");
+        assert_eq!(high.config.render_scale, 1.0);
+        assert_eq!(high.config.fps_limit, 0);
+        assert_eq!(high.config.sharpen, 0.0);
+        assert_eq!(high.config.window_mode, "borderless");
+        assert_eq!(high.config.mini_hud, "compact");
+        assert!(high.config.diagnostic_log);
+        assert!(high.config.use_gamescope);
+        assert!(!high.config.dark_theme);
+        assert_eq!(high.config.library_root, "/games");
+        assert_eq!(high.config.extra_args, vec!["--flag"]);
+
+        let laptop = SystemProfile {
+            gpu_name: "Intel UHD Graphics".to_owned(),
+            gpu_discrete: false,
+            vram_mb: Some(2048),
+            cpu_threads: 4,
+            ram_mb: Some(8192),
+            display_width: 1920,
+            display_height: 1080,
+            display_hz: 60,
+            vrr_capable: false,
+            mailbox_supported: false,
+            gamescope_available: false,
+        };
+        let low = recommend_settings(&base, &laptop);
+        assert_eq!(low.config.console_profile, "series-s");
+        assert!((low.config.render_scale - 0.85).abs() < 0.001);
+        assert!((low.config.sharpen - 0.2).abs() < 0.001);
+        assert_eq!(low.config.aniso, "4x");
+        assert_eq!(low.config.refresh_mb, 32);
+        assert_eq!(low.config.present_mode, "fifo");
+        assert_eq!(low.config.output_resolution, "1920x1080");
+        assert_eq!(low.config.fps_limit, 60);
     }
 }

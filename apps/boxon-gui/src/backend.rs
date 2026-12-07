@@ -1,0 +1,1351 @@
+//! Tauri v2 backend commands, background launch/warm orchestration, and persistent state.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+use tauri::{Emitter, State};
+
+use crate::config::{
+    EffectiveConfig, GlobalConfig, TitleOverrideConfig, effective_overlay_config,
+    load_global_config, load_title_override, reset_title_override, save_global_config,
+    save_title_override, write_overlay_conf,
+};
+use crate::desktop::{open_in_file_manager, pick_file, pick_folder, sanitize_home_in_text};
+use crate::gpu::{
+    AutoTuneReport, HardwareReport, detect_hardware, probe_system_profile, recommend_settings,
+};
+use crate::library::{DiscoveryReport, TitleEntry, discover_library};
+use crate::runner::{
+    LaunchController, LaunchPlan, LaunchStatus, RuntimeProbe, WarmProgress, parse_progress_line,
+    run_isolated_child_streaming,
+};
+use crate::saves::{
+    backup_save_root, export_container, import_container, inspect_blob_metadata, list_containers,
+};
+use crate::schema::{TitleProfileDocument, load_profile_doc, save_profile_doc};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LaunchStatusDto {
+    pub status: LaunchStatus,
+    pub label: String,
+    pub active: bool,
+}
+
+impl From<&LaunchStatus> for LaunchStatusDto {
+    fn from(s: &LaunchStatus) -> Self {
+        Self {
+            status: s.clone(),
+            label: s.display_label(),
+            active: s.is_active(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NoticeEvent {
+    pub tone: String,
+    pub prefix: String,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BootstrapPayload {
+    pub config: GlobalConfig,
+    pub library: DiscoveryReport,
+    pub hardware: HardwareReport,
+    pub launch_status: LaunchStatusDto,
+    pub warm_progress: WarmProgress,
+    pub resolved_cache_dir: String,
+    pub os_arch: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ClearCacheResult {
+    pub files: usize,
+    pub bytes: u64,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SaveBlobDto {
+    pub name: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SaveContainerDto {
+    pub name: String,
+    pub display: String,
+    pub version: u64,
+    pub dir: PathBuf,
+    pub blobs: Vec<SaveBlobDto>,
+}
+
+/// Shared application state managed by Tauri.
+pub struct AppState {
+    pub config_dir: PathBuf,
+    pub global_cfg: Mutex<GlobalConfig>,
+    pub report: Mutex<DiscoveryReport>,
+    pub hardware: Mutex<HardwareReport>,
+    pub launch_state: Arc<Mutex<LaunchStatus>>,
+    pub launch_ctrl: Arc<LaunchController>,
+    pub warm_progress: Arc<Mutex<WarmProgress>>,
+    pub skip_warm: Arc<AtomicBool>,
+    pub session_logs: Arc<Mutex<Vec<String>>>,
+}
+
+impl AppState {
+    /// Initializes configuration, runs initial library discovery, and probes hardware.
+    pub fn new() -> Self {
+        let config_dir = default_config_dir();
+        let mut global_cfg =
+            load_global_config(&config_dir.join("boxon-gui.toml")).unwrap_or_default();
+        if global_cfg.data_dir.is_empty() {
+            global_cfg.data_dir = default_data_dir().display().to_string();
+        }
+        let lib_root = PathBuf::from(&global_cfg.library_root);
+        let data_path = PathBuf::from(&global_cfg.data_dir);
+        let hardware = detect_hardware(
+            (!global_cfg.runtime_path.is_empty()).then(|| Path::new(&global_cfg.runtime_path)),
+            (!global_cfg.wine_path.is_empty()).then(|| Path::new(&global_cfg.wine_path)),
+            &lib_root,
+            &data_path,
+        );
+        let report = if global_cfg.library_root.is_empty() {
+            DiscoveryReport::default()
+        } else {
+            discover_library(&lib_root)
+        };
+        Self {
+            config_dir,
+            global_cfg: Mutex::new(global_cfg),
+            report: Mutex::new(report),
+            hardware: Mutex::new(hardware),
+            launch_state: Arc::new(Mutex::new(LaunchStatus::Idle)),
+            launch_ctrl: Arc::new(LaunchController::default()),
+            warm_progress: Arc::new(Mutex::new(WarmProgress::default())),
+            skip_warm: Arc::new(AtomicBool::new(false)),
+            session_logs: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn find_title(&self, title_id: &str) -> Option<TitleEntry> {
+        self.report
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .iter()
+            .find(|e| e.title_id == title_id)
+            .cloned()
+    }
+}
+
+fn emit_notice(app: &tauri::AppHandle, tone: &str, prefix: &str, body: impl Into<String>) {
+    let _ = app.emit(
+        "notice",
+        NoticeEvent {
+            tone: tone.to_owned(),
+            prefix: prefix.to_owned(),
+            body: body.into(),
+        },
+    );
+}
+
+fn emit_launch_status(app: &tauri::AppHandle, status: &LaunchStatus) {
+    let _ = app.emit("launch-status", LaunchStatusDto::from(status));
+}
+
+fn emit_warm_progress(app: &tauri::AppHandle, progress: &Arc<Mutex<WarmProgress>>) {
+    let snap = progress
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .snapshot();
+    let _ = app.emit("warm-progress", snap);
+}
+
+fn push_session_log(logs: &Arc<Mutex<Vec<String>>>, app: &tauri::AppHandle, line: &str) {
+    let trimmed = line.trim_end();
+    if trimmed.is_empty() {
+        return;
+    }
+    let entry = trimmed.to_owned();
+    {
+        let mut guard = logs.lock().unwrap_or_else(|e| e.into_inner());
+        guard.push(entry.clone());
+        if guard.len() > 500 {
+            let drain = guard.len() - 500;
+            guard.drain(..drain);
+        }
+    }
+    let _ = app.emit("session-log", entry);
+}
+
+#[tauri::command]
+pub fn get_bootstrap(state: State<'_, AppState>) -> BootstrapPayload {
+    let cfg = state.global_cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let library = state.report.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let hardware = state.hardware.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let launch = state.launch_state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let warm = state
+        .warm_progress
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .snapshot();
+    let resolved_cache_dir = resolve_cache_dir(&cfg.cache_dir).display().to_string();
+    BootstrapPayload {
+        config: cfg,
+        library,
+        hardware,
+        launch_status: LaunchStatusDto::from(&launch),
+        warm_progress: warm,
+        resolved_cache_dir,
+        os_arch: format!("{} / {}", std::env::consts::OS, std::env::consts::ARCH),
+    }
+}
+
+#[tauri::command]
+pub async fn save_config(
+    cfg: GlobalConfig,
+    state: State<'_, AppState>,
+) -> Result<HardwareReport, String> {
+    let config_path = state.config_dir.join("boxon-gui.toml");
+    save_global_config(&config_path, &cfg).map_err(|e| e.to_string())?;
+    let _ = write_overlay_conf(&state.config_dir, &cfg);
+    *state.global_cfg.lock().unwrap_or_else(|e| e.into_inner()) = cfg.clone();
+
+    let hw = tauri::async_runtime::spawn_blocking(move || {
+        detect_hardware(
+            (!cfg.runtime_path.is_empty()).then(|| Path::new(&cfg.runtime_path)),
+            (!cfg.wine_path.is_empty()).then(|| Path::new(&cfg.wine_path)),
+            Path::new(&cfg.library_root),
+            Path::new(&cfg.data_dir),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    *state.hardware.lock().unwrap_or_else(|e| e.into_inner()) = hw.clone();
+    Ok(hw)
+}
+
+#[tauri::command]
+pub fn auto_tune_system(
+    window: tauri::Window,
+    state: State<'_, AppState>,
+) -> Result<AutoTuneReport, String> {
+    let monitor = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| window.primary_monitor().ok().flatten());
+    let display_hint = monitor.map(|m| {
+        let size = m.size();
+        (size.width, size.height, 60)
+    });
+
+    let cfg = state.global_cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut hw = state.hardware.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if hw.gpus.is_empty() {
+        hw = detect_hardware(
+            (!cfg.runtime_path.is_empty()).then(|| Path::new(&cfg.runtime_path)),
+            (!cfg.wine_path.is_empty()).then(|| Path::new(&cfg.wine_path)),
+            Path::new(&cfg.library_root),
+            Path::new(&cfg.data_dir),
+        );
+        *state.hardware.lock().unwrap_or_else(|e| e.into_inner()) = hw.clone();
+    }
+
+    let profile = probe_system_profile(&hw, display_hint);
+    let report = recommend_settings(&cfg, &profile);
+
+    let config_path = state.config_dir.join("boxon-gui.toml");
+    save_global_config(&config_path, &report.config).map_err(|e| e.to_string())?;
+    let _ = write_overlay_conf(&state.config_dir, &report.config);
+    *state.global_cfg.lock().unwrap_or_else(|e| e.into_inner()) = report.config.clone();
+
+    Ok(report)
+}
+
+#[tauri::command]
+pub async fn rescan_library(
+    root: String,
+    state: State<'_, AppState>,
+) -> Result<DiscoveryReport, String> {
+    let mut cfg = state.global_cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    cfg.library_root = root.clone();
+    save_global_config(&state.config_dir.join("boxon-gui.toml"), &cfg)
+        .map_err(|e| e.to_string())?;
+    *state.global_cfg.lock().unwrap_or_else(|e| e.into_inner()) = cfg;
+
+    let report = tauri::async_runtime::spawn_blocking(move || discover_library(Path::new(&root)))
+        .await
+        .map_err(|e| e.to_string())?;
+    *state.report.lock().unwrap_or_else(|e| e.into_inner()) = report.clone();
+    Ok(report)
+}
+
+#[tauri::command]
+pub async fn refresh_hardware(state: State<'_, AppState>) -> Result<HardwareReport, String> {
+    let cfg = state.global_cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let hw = tauri::async_runtime::spawn_blocking(move || {
+        detect_hardware(
+            (!cfg.runtime_path.is_empty()).then(|| Path::new(&cfg.runtime_path)),
+            (!cfg.wine_path.is_empty()).then(|| Path::new(&cfg.wine_path)),
+            Path::new(&cfg.library_root),
+            Path::new(&cfg.data_dir),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    *state.hardware.lock().unwrap_or_else(|e| e.into_inner()) = hw.clone();
+    Ok(hw)
+}
+
+#[tauri::command]
+pub fn get_title_art(
+    title_id: String,
+    kind: String,
+    state: State<'_, AppState>,
+) -> Result<tauri::ipc::Response, String> {
+    let Some(entry) = state.find_title(&title_id) else {
+        return Ok(tauri::ipc::Response::new(Vec::<u8>::new()));
+    };
+    let path = match kind.as_str() {
+        "splash" => entry.splash_image.or(entry.cover_image),
+        _ => entry.cover_image.or(entry.splash_image),
+    };
+    let Some(img_path) = path else {
+        return Ok(tauri::ipc::Response::new(Vec::<u8>::new()));
+    };
+    let bytes = std::fs::read(&img_path).unwrap_or_default();
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
+pub fn get_title_override(
+    title_id: String,
+    state: State<'_, AppState>,
+) -> Result<TitleOverrideConfig, String> {
+    load_title_override(&state.config_dir.join("titles"), &title_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn save_title_override_cmd(
+    title_id: String,
+    fps: String,
+    scale: String,
+    state: State<'_, AppState>,
+) -> Result<TitleOverrideConfig, String> {
+    let fps_val = parse_optional_u32_range(&fps, 0, 240, "FPS limit")?;
+    let scale_val = parse_optional_f32_range(&scale, 0.5, 1.0, "Resolution scale")?;
+    let mut ov = load_title_override(&state.config_dir.join("titles"), &title_id)
+        .unwrap_or_default();
+    ov.fps_limit = fps_val;
+    ov.render_scale = scale_val;
+    save_title_override(&state.config_dir.join("titles"), &title_id, &ov)
+        .map_err(|e| e.to_string())?;
+    Ok(ov)
+}
+
+#[tauri::command]
+pub fn reset_title_override_cmd(
+    title_id: String,
+    state: State<'_, AppState>,
+) -> Result<TitleOverrideConfig, String> {
+    reset_title_override(&state.config_dir.join("titles"), &title_id).map_err(|e| e.to_string())?;
+    Ok(TitleOverrideConfig::default())
+}
+
+#[tauri::command]
+pub fn launch_title(
+    app: tauri::AppHandle,
+    window: tauri::Window,
+    title_id: String,
+    warm_first: bool,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    if state
+        .launch_state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_active()
+    {
+        return Err("Stop the current session before launching another.".to_owned());
+    }
+    let entry = state
+        .find_title(&title_id)
+        .ok_or_else(|| "Select a valid title before launching.".to_owned())?;
+    let exe = entry
+        .executable
+        .clone()
+        .ok_or_else(|| format!("No executable was found for {}.", entry.display_name))?;
+
+    let cfg = state.global_cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let rt_override = (!cfg.runtime_path.is_empty()).then(|| Path::new(cfg.runtime_path.as_str()));
+    let wine_override = (!cfg.wine_path.is_empty()).then(|| Path::new(cfg.wine_path.as_str()));
+    let runtime = RuntimeProbe::find_runtime(rt_override, wine_override).map_err(|e| e.to_string())?;
+
+    let ov = load_title_override(&state.config_dir.join("titles"), &entry.title_id).ok();
+    let mut eff = EffectiveConfig::resolve(&cfg, ov.as_ref());
+    eff.monitor_size = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| window.primary_monitor().ok().flatten())
+        .map(|m| (m.size().width, m.size().height));
+    let overlay_cfg = effective_overlay_config(&cfg, &eff);
+    let _ = write_overlay_conf(&state.config_dir, &overlay_cfg);
+    if eff.diagnostic_log || !eff.launch_mode.eq_ignore_ascii_case("normal") {
+        let dir = Path::new("/tmp/vkback-live");
+        let _ = std::fs::create_dir_all(dir);
+        let _ = std::fs::remove_file(dir.join("shot.req"));
+        let _ = std::fs::remove_file(dir.join("shot.trace"));
+    }
+    let scan_dir = resolve_shader_scan_dir(&entry.root_dir);
+    let shaders_opt = warm_first.then_some(scan_dir.as_path());
+    let mut plan = LaunchPlan::build_warm_and_run_commands(&runtime, &exe, shaders_opt, &eff);
+
+    let launch_state = Arc::clone(&state.launch_state);
+    let ctrl = Arc::clone(&state.launch_ctrl);
+    let warm_progress = Arc::clone(&state.warm_progress);
+    let skip_warm = Arc::clone(&state.skip_warm);
+    let session_logs = Arc::clone(&state.session_logs);
+    let compat_data_dir = runtime.compat_data_path.clone();
+    let config_dir = state.config_dir.clone();
+    let title_id_for_stamp = entry.title_id.clone();
+    let pending_stamp = warm_first.then(|| {
+        compute_warm_stamp(&scan_dir, runtime.vk_store_bin.as_deref(), &eff.backend, &cfg.aniso)
+    });
+    let already_seeded = pending_stamp
+        .as_ref()
+        .is_some_and(|st| is_warm_stamp_current(&config_dir, &title_id_for_stamp, st));
+    if already_seeded {
+        prune_already_seeded_plan(&mut plan);
+    }
+
+    skip_warm.store(false, Ordering::Release);
+    ctrl.reset();
+    session_logs.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    push_session_log(
+        &session_logs,
+        &app,
+        &format!("[boxon] cmd: {}", plan.run_cmd.join(" ")),
+    );
+    if already_seeded {
+        push_session_log(
+            &session_logs,
+            &app,
+            "[boxon] Game files unchanged since last scan; skipping full rescan and running incremental pipeline check.",
+        );
+    }
+
+    let has_warm = plan.warm_cmd.is_some() || !plan.pipeline_steps.is_empty();
+    let initial = if has_warm {
+        let initial_stage = if already_seeded {
+            "Checking for new pipelines..."
+        } else {
+            "Scanning game files..."
+        };
+        *warm_progress.lock().unwrap_or_else(|e| e.into_inner()) =
+            WarmProgress::start(&entry.display_name, initial_stage);
+        emit_warm_progress(&app, &warm_progress);
+        LaunchStatus::Warming
+    } else {
+        LaunchStatus::Running
+    };
+    *launch_state.lock().unwrap_or_else(|e| e.into_inner()) = initial.clone();
+    emit_launch_status(&app, &initial);
+    emit_notice(
+        &app,
+        "ok",
+        "Starting:",
+        format!("{} ({}) on {} backend.", entry.display_name, entry.title_id, eff.backend),
+    );
+
+    let title_name = entry.display_name.clone();
+    std::thread::spawn(move || {
+        if has_warm {
+            let (warm_res, _) = run_warm_pipeline(&plan, &ctrl, &warm_progress, &session_logs, &app);
+            if matches!(warm_res, LaunchStatus::Stopped) && skip_warm.swap(false, Ordering::AcqRel)
+            {
+                ctrl.reset();
+                emit_notice(
+                    &app,
+                    "info",
+                    "Skipped preparation:",
+                    format!("Launching {title_name} immediately..."),
+                );
+            } else if matches!(warm_res, LaunchStatus::Failed(_) | LaunchStatus::Stopped) {
+                *launch_state.lock().unwrap_or_else(|e| e.into_inner()) = warm_res.clone();
+                emit_launch_status(&app, &warm_res);
+                if let LaunchStatus::Failed(ref err) = warm_res {
+                    emit_notice(&app, "fault", "Preparation failed:", err.clone());
+                }
+                return;
+            } else if matches!(warm_res, LaunchStatus::Exited(0))
+                && let Some(ref stamp) = pending_stamp
+            {
+                let _ = save_warm_stamp(&config_dir, &title_id_for_stamp, stamp);
+            }
+        }
+        if let Some(ref dir) = compat_data_dir {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        *launch_state.lock().unwrap_or_else(|e| e.into_inner()) = LaunchStatus::Running;
+        emit_launch_status(&app, &LaunchStatus::Running);
+        if let Some((prog, args)) = plan.run_cmd.split_first() {
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let logs_cb = Arc::clone(&session_logs);
+            let app_cb = app.clone();
+            let (res, _) = run_isolated_child_streaming(
+                Path::new(prog),
+                &arg_refs,
+                &plan.env,
+                None,
+                &ctrl,
+                move |line| push_session_log(&logs_cb, &app_cb, line),
+            );
+            *launch_state.lock().unwrap_or_else(|e| e.into_inner()) = res.clone();
+            emit_launch_status(&app, &res);
+            match &res {
+                LaunchStatus::Failed(err) => {
+                    push_session_log(&session_logs, &app, &format!("[boxon] exited: {err}"));
+                    emit_notice(&app, "fault", "Launch failed:", err.clone());
+                }
+                LaunchStatus::Stopped => {
+                    push_session_log(&session_logs, &app, "[boxon] stopped by user");
+                    emit_notice(&app, "warn", "Stopped:", format!("Stopped {title_name}."));
+                }
+                other => {
+                    push_session_log(
+                        &session_logs,
+                        &app,
+                        &format!("[boxon] finished: {}", other.display_label()),
+                    );
+                }
+            }
+        }
+    });
+
+    Ok(())
+}
+
+#[tauri::command]
+pub fn warm_title(
+    app: tauri::AppHandle,
+    title_id: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    if state
+        .launch_state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_active()
+    {
+        return Err("Stop or wait for the active process before preparing shaders.".to_owned());
+    }
+    let entry = state
+        .find_title(&title_id)
+        .ok_or_else(|| "Select a game in Library first.".to_owned())?;
+    let scan_dir = resolve_shader_scan_dir(&entry.root_dir);
+    let exe = entry
+        .executable
+        .clone()
+        .unwrap_or_else(|| entry.root_dir.join("game.exe"));
+
+    let cfg = state.global_cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let rt_override = (!cfg.runtime_path.is_empty()).then(|| Path::new(cfg.runtime_path.as_str()));
+    let wine_override = (!cfg.wine_path.is_empty()).then(|| Path::new(cfg.wine_path.as_str()));
+    let runtime = RuntimeProbe::find_runtime(rt_override, wine_override).map_err(|e| e.to_string())?;
+
+    let ov = load_title_override(&state.config_dir.join("titles"), &entry.title_id).ok();
+    let eff = EffectiveConfig::resolve(&cfg, ov.as_ref());
+    let plan = LaunchPlan::build_warm_and_run_commands(&runtime, &exe, Some(&scan_dir), &eff);
+
+    let launch_state = Arc::clone(&state.launch_state);
+    let ctrl = Arc::clone(&state.launch_ctrl);
+    let warm_progress = Arc::clone(&state.warm_progress);
+    let session_logs = Arc::clone(&state.session_logs);
+    let title_name = entry.display_name.clone();
+    let config_dir = state.config_dir.clone();
+    let title_id_for_stamp = entry.title_id.clone();
+    let expected_stamp = compute_warm_stamp(&scan_dir, runtime.vk_store_bin.as_deref(), &eff.backend, &cfg.aniso);
+    state.skip_warm.store(false, Ordering::Release);
+    ctrl.reset();
+    *warm_progress.lock().unwrap_or_else(|e| e.into_inner()) =
+        WarmProgress::start(&title_name, "Scanning game files...");
+    *launch_state.lock().unwrap_or_else(|e| e.into_inner()) = LaunchStatus::Warming;
+    emit_warm_progress(&app, &warm_progress);
+    emit_launch_status(&app, &LaunchStatus::Warming);
+    emit_notice(
+        &app,
+        "info",
+        "Preparing:",
+        format!("Scanning {} for {}.", scan_dir.display(), title_name),
+    );
+
+    std::thread::spawn(move || {
+        let (res, summary) = if plan.warm_cmd.is_some() || !plan.pipeline_steps.is_empty() {
+            run_warm_pipeline(&plan, &ctrl, &warm_progress, &session_logs, &app)
+        } else {
+            let ok = LaunchStatus::Exited(0);
+            let msg = "No shaders or pipelines needed preparation.".to_owned();
+            finalize_warm_progress(&warm_progress, &ok, msg.clone());
+            emit_warm_progress(&app, &warm_progress);
+            (ok, msg)
+        };
+        if matches!(res, LaunchStatus::Exited(0)) {
+            let _ = save_warm_stamp(&config_dir, &title_id_for_stamp, &expected_stamp);
+        }
+        *launch_state.lock().unwrap_or_else(|e| e.into_inner()) = res.clone();
+        emit_launch_status(&app, &res);
+        match &res {
+            LaunchStatus::Exited(0) => {
+                emit_notice(
+                    &app,
+                    "ok",
+                    "Shaders & pipelines ready:",
+                    format!("{title_name}: {summary}"),
+                );
+            }
+            LaunchStatus::Stopped => {
+                emit_notice(
+                    &app,
+                    "warn",
+                    "Stopped:",
+                    format!("Stopped preparation for {title_name}."),
+                );
+            }
+            LaunchStatus::Failed(err) => {
+                emit_notice(&app, "fault", "Preparation failed:", err.clone());
+            }
+            other => {
+                emit_notice(&app, "info", "Finished:", other.display_label());
+            }
+        }
+    });
+
+    Ok(())
+}
+
+#[tauri::command]
+pub fn stop_active(app: tauri::AppHandle, state: State<'_, AppState>) {
+    state.skip_warm.store(false, Ordering::Release);
+    state.launch_ctrl.request_stop();
+    emit_notice(&app, "warn", "Stopping:", "Requested the active session to stop.");
+}
+
+#[tauri::command]
+pub fn skip_warm_to_launch(state: State<'_, AppState>) {
+    state.skip_warm.store(true, Ordering::Release);
+    state.launch_ctrl.request_stop();
+}
+
+#[tauri::command]
+pub fn get_session_logs(state: State<'_, AppState>) -> Vec<String> {
+    state
+        .session_logs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+#[tauri::command]
+pub fn clear_session_logs(state: State<'_, AppState>) {
+    state
+        .session_logs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
+#[tauri::command]
+pub fn open_diagnostic_log() -> Result<(), String> {
+    let dir = Path::new("/tmp/vkback-live");
+    if !dir.exists() {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
+    }
+    open_in_file_manager(dir)
+}
+
+#[tauri::command]
+pub fn trigger_diagnostic_capture() -> Result<String, String> {
+    let dir = Path::new("/tmp/vkback-live");
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
+    std::fs::write(dir.join("shot.req"), b"\n")
+        .map_err(|e| format!("Could not arm frame screenshot: {e}"))?;
+    std::fs::write(dir.join("shot.trace"), b"\n")
+        .map_err(|e| format!("Could not arm list trace: {e}"))?;
+    Ok("Armed next-frame screenshot & draw trace in /tmp/vkback-live/.".to_owned())
+}
+
+#[tauri::command]
+pub async fn clear_shader_cache(state: State<'_, AppState>) -> Result<ClearCacheResult, String> {
+    let cfg = state.global_cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let resolved = resolve_cache_dir(&cfg.cache_dir);
+    let path_str = resolved.display().to_string();
+    let config_dir = state.config_dir.clone();
+    let (files, bytes) = tauri::async_runtime::spawn_blocking(move || {
+        let res = clear_shader_cache_dir(&resolved)?;
+        clear_all_warm_stamps(&config_dir);
+        Ok::<_, String>(res)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    Ok(ClearCacheResult {
+        files,
+        bytes,
+        path: path_str,
+    })
+}
+
+#[tauri::command]
+pub async fn pick_directory(title: String, start_dir: String) -> Option<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let start = (!start_dir.trim().is_empty()).then(|| Path::new(start_dir.trim()));
+        pick_folder(&title, start).map(|p| p.display().to_string())
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+#[tauri::command]
+pub async fn pick_file_dialog(title: String, start_dir: String) -> Option<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let start = if start_dir.trim().is_empty() {
+            None
+        } else {
+            let p = Path::new(start_dir.trim());
+            if p.is_file() { p.parent() } else { Some(p) }
+        };
+        pick_file(&title, start).map(|p| p.display().to_string())
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+#[tauri::command]
+pub fn open_folder(path: String) -> Result<(), String> {
+    open_in_file_manager(Path::new(&path))
+}
+
+#[tauri::command]
+pub fn build_diagnostics(state: State<'_, AppState>) -> String {
+    let cfg = state.global_cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let hw = state.hardware.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let report = state.report.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let launch = state.launch_state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+
+    let mut lines = vec![
+        "Boxon Launcher Diagnostics".to_owned(),
+        format!("OS / Arch: {} / {}", std::env::consts::OS, std::env::consts::ARCH),
+        format!("Backend: {}", cfg.backend),
+        format!("Render Scale: {:.2} | FPS Limit: {}", cfg.render_scale, cfg.fps_limit),
+        format!("Active GPU: {}", hw.active_gpu_name()),
+        format!("Library Games: {}", report.entries.len()),
+        format!("Last Session State: {}", launch.display_label()),
+        String::new(),
+        "Detected Graphics Adapters:".to_owned(),
+    ];
+    for g in &hw.gpus {
+        lines.push(format!("- {} [{}] (usable={}): {}", g.name, g.kind, g.usable, g.detail));
+    }
+    lines.push(String::new());
+    lines.push("Readiness Checks:".to_owned());
+    for c in &hw.checks {
+        let tag = if c.ok { "OK" } else { "ISSUE" };
+        lines.push(format!("- [{tag}] {}: {}", c.label, c.why));
+    }
+    let home_env = std::env::var("HOME")
+        .ok()
+        .or_else(|| std::env::var("USERPROFILE").ok());
+    sanitize_home_in_text(&lines.join("\n"), home_env.as_deref())
+}
+
+#[tauri::command]
+pub fn list_saves(root: String) -> Result<Vec<SaveContainerDto>, String> {
+    let list = list_containers(Path::new(&root)).map_err(|e| e.to_string())?;
+    Ok(list
+        .into_iter()
+        .map(|c| SaveContainerDto {
+            name: c.name,
+            display: c.display,
+            version: c.version,
+            dir: c.dir,
+            blobs: c
+                .blobs
+                .into_iter()
+                .map(|(name, size)| SaveBlobDto { name, size })
+                .collect(),
+        })
+        .collect())
+}
+
+#[tauri::command]
+pub fn backup_saves(root: String, backup_dir: String) -> Result<usize, String> {
+    backup_save_root(Path::new(&root), Path::new(&backup_dir)).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn export_save(root: String, name: String, backup_dir: String) -> Result<usize, String> {
+    let dest = PathBuf::from(backup_dir.trim()).join(&name);
+    export_container(Path::new(&root), &name, &dest)
+        .map(|files| files.len())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn import_save(root: String, slot: String, src: String) -> Result<String, String> {
+    let ver = import_container(Path::new(&root), &slot, "save.dat", Path::new(&src), None)
+        .map_err(|e| e.to_string())?;
+    if let Ok(bytes) = std::fs::read(&src)
+        && let Ok(meta) = inspect_blob_metadata(None, &bytes)
+    {
+        Ok(format!("v{ver} (format {}, {} bytes)", meta.format, meta.payload_len))
+    } else {
+        Ok(format!("Saved slot updated to v{ver}"))
+    }
+}
+
+#[tauri::command]
+pub fn load_profile(path: String) -> Result<TitleProfileDocument, String> {
+    load_profile_doc(Path::new(&path)).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn save_profile(path: String, doc: TitleProfileDocument) -> Result<(), String> {
+    save_profile_doc(Path::new(&path), &doc).map_err(|e| e.to_string())
+}
+
+fn finalize_warm_progress(progress: &Arc<Mutex<WarmProgress>>, status: &LaunchStatus, detail: String) {
+    let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
+    p.active = false;
+    p.elapsed_secs = p
+        .started_at
+        .map_or(p.elapsed_secs, |s| s.elapsed().as_secs_f32());
+    p.finished_ok = Some(matches!(status, LaunchStatus::Exited(0)));
+    match status {
+        LaunchStatus::Exited(0) => {
+            p.stage = "Shaders & pipelines ready".to_owned();
+            p.detail = detail;
+        }
+        LaunchStatus::Stopped => {
+            p.stage = "Preloading stopped".to_owned();
+            p.detail = "Stopped by user.".to_owned();
+        }
+        LaunchStatus::Failed(err) => {
+            p.stage = "Preloading failed".to_owned();
+            p.detail = err.clone();
+        }
+        other => {
+            p.stage = other.display_label();
+            p.detail = detail;
+        }
+    }
+}
+
+fn run_warm_pipeline(
+    plan: &LaunchPlan,
+    ctrl: &LaunchController,
+    progress: &Arc<Mutex<WarmProgress>>,
+    logs: &Arc<Mutex<Vec<String>>>,
+    app: &tauri::AppHandle,
+) -> (LaunchStatus, String) {
+    let mut summaries = Vec::new();
+    if let Some(ref warm) = plan.warm_cmd
+        && let Some((prog, args)) = warm.split_first()
+    {
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let progress_cb = Arc::clone(progress);
+        let logs_cb = Arc::clone(logs);
+        let app_cb = app.clone();
+        let (res, stdout) = run_isolated_child_streaming(
+            Path::new(prog),
+            &arg_refs,
+            &plan.warm_env,
+            None,
+            ctrl,
+            move |line| {
+                let changed = {
+                    let mut p = progress_cb.lock().unwrap_or_else(|e| e.into_inner());
+                    parse_progress_line(line, &mut p)
+                };
+                if changed {
+                    emit_warm_progress(&app_cb, &progress_cb);
+                } else {
+                    push_session_log(&logs_cb, &app_cb, line);
+                }
+            },
+        );
+        if matches!(res, LaunchStatus::Failed(_) | LaunchStatus::Stopped) {
+            finalize_warm_progress(progress, &res, String::new());
+            emit_warm_progress(app, progress);
+            return (res, String::new());
+        }
+        summaries.push(summarize_translate_output(&stdout));
+    }
+
+    let mut noted_empty_store = false;
+    for step in &plan.pipeline_steps {
+        if ctrl.is_stop_requested() {
+            let st = LaunchStatus::Stopped;
+            finalize_warm_progress(progress, &st, String::new());
+            emit_warm_progress(app, progress);
+            return (st, String::new());
+        }
+        {
+            let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
+            p.stage = step.label.clone();
+            p.files_done = 0;
+            p.files_total = 0;
+            p.shaders_done = 0;
+            p.shaders_total = 0;
+            p.current_file.clear();
+        }
+        emit_warm_progress(app, progress);
+
+        let Some((prog, args)) = step.cmd.split_first() else {
+            continue;
+        };
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let progress_cb = Arc::clone(progress);
+        let logs_cb = Arc::clone(logs);
+        let app_cb = app.clone();
+        let (step_res, step_stdout) = run_isolated_child_streaming(
+            Path::new(prog),
+            &arg_refs,
+            &step.env,
+            None,
+            ctrl,
+            move |line| {
+                let changed = {
+                    let mut p = progress_cb.lock().unwrap_or_else(|e| e.into_inner());
+                    parse_progress_line(line, &mut p)
+                };
+                if changed {
+                    emit_warm_progress(&app_cb, &progress_cb);
+                }
+                push_session_log(&logs_cb, &app_cb, line);
+            },
+        );
+        match step_res {
+            LaunchStatus::Exited(0) => {
+                if let Some(sum) = summarize_pipeline_output(&step_stdout) {
+                    summaries.push(sum);
+                }
+            }
+            LaunchStatus::Stopped => {
+                finalize_warm_progress(progress, &LaunchStatus::Stopped, String::new());
+                emit_warm_progress(app, progress);
+                return (LaunchStatus::Stopped, String::new());
+            }
+            LaunchStatus::Failed(msg) => {
+                if is_benign_empty_pipeline_store(&msg) {
+                    if !noted_empty_store {
+                        summaries.push("no recorded pipelines to bake yet".to_owned());
+                        noted_empty_store = true;
+                    }
+                } else {
+                    let st = LaunchStatus::Failed(msg);
+                    finalize_warm_progress(progress, &st, String::new());
+                    emit_warm_progress(app, progress);
+                    return (st, String::new());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let detail = if summaries.is_empty() {
+        "Shader & pipeline pre-build finished cleanly.".to_owned()
+    } else {
+        summaries.join(" | ")
+    };
+    let ok = LaunchStatus::Exited(0);
+    finalize_warm_progress(progress, &ok, detail.clone());
+    emit_warm_progress(app, progress);
+    (ok, detail)
+}
+
+fn default_config_dir() -> PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(xdg).join("boxon");
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(home).join(".config").join("boxon");
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        return PathBuf::from(local).join("Boxon");
+    }
+    PathBuf::from(".boxon")
+}
+
+fn default_data_dir() -> PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(xdg).join("boxon").join("saves");
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("boxon")
+            .join("saves");
+    }
+    PathBuf::from(".boxon-saves")
+}
+
+fn default_cache_dir() -> PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(xdg).join("boxon");
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(home).join(".cache").join("boxon");
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        return PathBuf::from(local).join("Boxon").join("cache");
+    }
+    PathBuf::from(".boxon-cache")
+}
+
+pub(crate) fn resolve_cache_dir(custom: &str) -> PathBuf {
+    let trimmed = custom.trim();
+    if trimmed.is_empty() {
+        default_cache_dir()
+    } else {
+        PathBuf::from(trimmed)
+    }
+}
+
+pub(crate) fn clear_shader_cache_dir(dir: &Path) -> Result<(usize, u64), String> {
+    if dir.as_os_str().is_empty() || dir.parent().is_none() {
+        return Err("Refusing to clear an empty or root directory path.".to_owned());
+    }
+    if !dir.exists() {
+        return Ok((0, 0));
+    }
+    if !dir.is_dir() {
+        return Err(format!("Cache path is not a folder: {}", dir.display()));
+    }
+    remove_dir_contents(dir)
+}
+
+fn remove_dir_contents(dir: &Path) -> Result<(usize, u64), String> {
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    let rd = std::fs::read_dir(dir)
+        .map_err(|e| format!("Could not read cache folder {}: {e}", dir.display()))?;
+    for entry in rd {
+        let entry = entry.map_err(|e| format!("Cache folder error: {e}"))?;
+        let path = entry.path();
+        if path.is_dir() {
+            let (f, b) = remove_dir_contents(&path)?;
+            files += f;
+            bytes += b;
+            std::fs::remove_dir(&path)
+                .map_err(|e| format!("Could not remove folder {}: {e}", path.display()))?;
+        } else {
+            let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            std::fs::remove_file(&path)
+                .map_err(|e| format!("Could not remove {}: {e}", path.display()))?;
+            files += 1;
+            bytes += sz;
+        }
+    }
+    Ok((files, bytes))
+}
+
+pub(crate) fn parse_optional_u32_range(
+    raw: &str,
+    min: u32,
+    max: u32,
+    label: &str,
+) -> Result<Option<u32>, String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Ok(None);
+    }
+    let val = t
+        .parse::<u32>()
+        .map_err(|_| format!("{label} must be a whole number between {min} and {max}."))?;
+    if val < min || val > max {
+        return Err(format!("{label} must be between {min} and {max}."));
+    }
+    Ok(Some(val))
+}
+
+pub(crate) fn parse_optional_f32_range(
+    raw: &str,
+    min: f32,
+    max: f32,
+    label: &str,
+) -> Result<Option<f32>, String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Ok(None);
+    }
+    let val = t
+        .parse::<f32>()
+        .map_err(|_| format!("{label} must be a number between {min:.2} and {max:.2}."))?;
+    if !val.is_finite() || val < min || val > max {
+        return Err(format!("{label} must be between {min:.2} and {max:.2}."));
+    }
+    Ok(Some(val))
+}
+
+pub(crate) fn resolve_shader_scan_dir(title_root: &Path) -> PathBuf {
+    let sub = title_root.join("shaders");
+    if sub.is_dir() {
+        sub
+    } else {
+        title_root.to_path_buf()
+    }
+}
+
+pub(crate) fn summarize_translate_output(stdout: &str) -> String {
+    let mut parts = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("containers") || trimmed.starts_with("programs") {
+            let compact: String = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+            parts.push(compact);
+        }
+    }
+    if parts.is_empty() {
+        "Shader pre-build finished cleanly.".to_owned()
+    } else {
+        parts.join(" | ")
+    }
+}
+
+fn is_benign_empty_pipeline_store(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("no such file")
+        || lower.contains("not found")
+        || lower.contains("no tr-")
+        || lower.contains("no recorded")
+        || lower.contains("missing")
+        || lower.contains("empty")
+}
+
+fn summarize_pipeline_output(stdout: &str) -> Option<String> {
+    for line in stdout.lines().rev() {
+        let trimmed = line.trim();
+        if (trimmed.starts_with("vk-store bake-") && trimmed.contains("->"))
+            || trimmed.starts_with("warm:")
+        {
+            return Some(trimmed.to_owned());
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct WarmStamp {
+    scan_dir: String,
+    file_count: u64,
+    newest_mtime_secs: u64,
+    vk_store_mtime_secs: u64,
+    backend: String,
+    #[serde(default)]
+    aniso: String,
+}
+
+fn file_mtime_secs(path: &Path) -> u64 {
+    std::fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs())
+}
+
+fn walk_dir_stats(dir: &Path, depth: usize, count: &mut u64, max_mtime: &mut u64) {
+    if depth > 4 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_file() {
+            *count += 1;
+            if let Ok(modified) = meta.modified()
+                && let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH)
+            {
+                *max_mtime = (*max_mtime).max(dur.as_secs());
+            }
+        } else if meta.is_dir() {
+            walk_dir_stats(&entry.path(), depth + 1, count, max_mtime);
+        }
+    }
+}
+
+fn compute_warm_stamp(
+    scan_dir: &Path,
+    vk_store: Option<&Path>,
+    backend: &str,
+    aniso: &str,
+) -> WarmStamp {
+    let mut file_count = 0u64;
+    let mut newest_mtime_secs = 0u64;
+    walk_dir_stats(scan_dir, 0, &mut file_count, &mut newest_mtime_secs);
+    let vk_store_mtime_secs = vk_store.map_or(0, file_mtime_secs);
+    WarmStamp {
+        scan_dir: scan_dir.display().to_string(),
+        file_count,
+        newest_mtime_secs,
+        vk_store_mtime_secs,
+        backend: backend.to_owned(),
+        aniso: aniso.to_owned(),
+    }
+}
+
+fn warm_stamp_path(config_dir: &Path, title_id: &str) -> PathBuf {
+    config_dir
+        .join("warm-stamps")
+        .join(format!("{title_id}.toml"))
+}
+
+fn is_warm_stamp_current(config_dir: &Path, title_id: &str, expected: &WarmStamp) -> bool {
+    let path = warm_stamp_path(config_dir, title_id);
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| toml::from_str::<WarmStamp>(&raw).ok())
+        .is_some_and(|saved| saved == *expected)
+}
+
+fn save_warm_stamp(config_dir: &Path, title_id: &str, stamp: &WarmStamp) -> Result<(), String> {
+    let path = warm_stamp_path(config_dir, title_id);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let body = toml::to_string_pretty(stamp).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    std::fs::write(&tmp, body).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+}
+
+fn clear_all_warm_stamps(config_dir: &Path) {
+    let dir = config_dir.join("warm-stamps");
+    if dir.exists() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+fn prune_already_seeded_plan(plan: &mut LaunchPlan) {
+    plan.warm_cmd = None;
+    plan.pipeline_steps
+        .retain(|step| step.cmd.iter().any(|arg| arg == "bake-pipelines"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_shader_cache_deletes_nested_files_and_counts_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let nested = tmp.path().join("pipelines");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(tmp.path().join("a.bin"), vec![1u8; 64]).unwrap();
+        std::fs::write(nested.join("b.spv"), vec![2u8; 128]).unwrap();
+
+        let (count, bytes) = clear_shader_cache_dir(tmp.path()).expect("cache clear should succeed");
+        assert_eq!(count, 2);
+        assert_eq!(bytes, 192);
+        assert!(tmp.path().is_dir());
+        assert!(!tmp.path().join("a.bin").exists());
+        assert!(!nested.exists());
+    }
+
+    #[test]
+    fn override_input_validation_rejects_bad_values() {
+        assert_eq!(parse_optional_u32_range("", 0, 240, "FPS").unwrap(), None);
+        assert_eq!(parse_optional_u32_range("60", 0, 240, "FPS").unwrap(), Some(60));
+        assert!(parse_optional_u32_range("999", 0, 240, "FPS").is_err());
+        assert!(parse_optional_u32_range("abc", 0, 240, "FPS").is_err());
+
+        assert_eq!(parse_optional_f32_range("", 0.5, 1.0, "Scale").unwrap(), None);
+        assert!(parse_optional_f32_range("1.25", 0.5, 1.0, "Scale").is_err());
+        assert!(parse_optional_f32_range("0.75", 0.5, 1.0, "Scale").unwrap().is_some());
+    }
+
+    #[test]
+    fn shader_scan_dir_falls_back_to_game_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(resolve_shader_scan_dir(tmp.path()), tmp.path());
+
+        let sub = tmp.path().join("shaders");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert_eq!(resolve_shader_scan_dir(tmp.path()), sub);
+    }
+
+    #[test]
+    fn summarize_translate_output_extracts_counts() {
+        let out = "containers   14 (2 duplicates skipped)\nprograms     120 of 120 translated\n";
+        let summary = summarize_translate_output(out);
+        assert!(summary.contains("containers 14"));
+        assert!(summary.contains("programs 120"));
+        assert!(summarize_translate_output("").contains("finished cleanly"));
+    }
+
+    #[test]
+    fn warm_stamp_tracks_file_changes_and_prunes_redundant_steps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_dir = tmp.path().join("cfg");
+        let scan_dir = tmp.path().join("game");
+        std::fs::create_dir_all(&scan_dir).unwrap();
+        std::fs::write(scan_dir.join("shader.bin"), b"one").unwrap();
+        let vk_store = tmp.path().join("vk-store");
+        std::fs::write(&vk_store, b"bin").unwrap();
+
+        let stamp = compute_warm_stamp(&scan_dir, Some(&vk_store), "vulkan", "16x");
+        assert_eq!(stamp.file_count, 1);
+        assert!(!is_warm_stamp_current(&cfg_dir, "GTA6", &stamp));
+
+        save_warm_stamp(&cfg_dir, "GTA6", &stamp).unwrap();
+        assert!(is_warm_stamp_current(&cfg_dir, "GTA6", &stamp));
+
+        let changed_aniso = compute_warm_stamp(&scan_dir, Some(&vk_store), "vulkan", "off");
+        assert!(!is_warm_stamp_current(&cfg_dir, "GTA6", &changed_aniso));
+
+        std::fs::write(scan_dir.join("extra.bin"), b"two").unwrap();
+        let updated = compute_warm_stamp(&scan_dir, Some(&vk_store), "vulkan", "16x");
+        assert_eq!(updated.file_count, 2);
+        assert!(!is_warm_stamp_current(&cfg_dir, "GTA6", &updated));
+
+        let step = |sub: &str| crate::runner::PipelineWarmStep {
+            label: sub.to_owned(),
+            cmd: vec!["vk-store".to_owned(), sub.to_owned()],
+            env: Vec::new(),
+        };
+        let mut plan = LaunchPlan {
+            warm_cmd: Some(vec!["boxon".to_owned(), "translate".to_owned()]),
+            warm_env: Vec::new(),
+            pipeline_steps: vec![
+                step("seed-game"),
+                step("warm"),
+                step("bake-compute"),
+                step("bake-gpl"),
+                step("bake-pipelines"),
+            ],
+            run_cmd: vec!["boxon.exe".to_owned()],
+            env: Vec::new(),
+        };
+        prune_already_seeded_plan(&mut plan);
+        assert!(plan.warm_cmd.is_none());
+        assert_eq!(plan.pipeline_steps.len(), 1);
+        assert_eq!(plan.pipeline_steps[0].cmd, vec!["vk-store", "bake-pipelines"]);
+
+        clear_all_warm_stamps(&cfg_dir);
+        assert!(!is_warm_stamp_current(&cfg_dir, "GTA6", &stamp));
+    }
+}

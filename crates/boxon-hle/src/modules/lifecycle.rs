@@ -578,6 +578,11 @@ fn setup_top_level_chrome(hwnd: HWND) {
     apply_window_icon(hwnd);
     register_title_window(hwnd);
     boxon_core::live_config::register_fullscreen_hook(title_fullscreen_hook);
+    if let Ok(mode) = std::env::var("BOXON_WINDOW_MODE")
+        && (mode.eq_ignore_ascii_case("fullscreen") || mode.eq_ignore_ascii_case("borderless"))
+    {
+        let _ = toggle_title_borderless(hwnd);
+    }
 }
 
 pub extern "system" fn CreateWindowExW(
