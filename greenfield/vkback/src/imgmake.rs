@@ -96,7 +96,8 @@ impl VulkanBackend {
             // the Img and goes back to the arena with the image.
             let gtt = gtt_wanted.then(|| self.gtt_memory_type(req.memory_type_bits)).flatten();
             let ty = gtt.or_else(|| self.d.find_mem(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL));
-            let sub = if self.live { ty.and_then(|ty| self.arena_memory(image, ty, req)) } else { None };
+            let is_target = (desc.flags & 7) != 0;
+            let sub = if self.live { ty.and_then(|ty| self.arena_memory(image, ty, req, is_target)) } else { None };
             let mem = match sub {
                 Some((m, off, piece)) => {
                     let tb = crate::tick::Tick::now();

@@ -5,10 +5,22 @@ use ash::vk;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+static AUTO_VRAM: AtomicU64 = AtomicU64::new(0);
 static AUTO_BLOCK: AtomicU64 = AtomicU64::new(256 << 20);
+static MAX_ALLOC_COUNT: AtomicU64 = AtomicU64::new(4096);
 static ENV_BLOCK: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
 
-/// Computes the default arena block size in bytes from total device-local VRAM:
+fn env_block() -> Option<u64> {
+    *ENV_BLOCK.get_or_init(|| {
+        crate::envc!("VKB_ARENA_BLOCK_MB")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&m| m >= 4)
+            .map(|m| m << 20)
+    })
+}
+
+/// Computes the default target-pool arena block size in bytes from total device-local VRAM:
 /// 32 MiB for <= 8 GiB, 64 MiB for < 12 GiB, and 256 MiB for >= 12 GiB (or unknown 0).
 pub(crate) fn auto_block_bytes(vram_bytes: u64) -> u64 {
     if vram_bytes == 0 || vram_bytes >= (12 << 30) {
@@ -20,31 +32,63 @@ pub(crate) fn auto_block_bytes(vram_bytes: u64) -> u64 {
     }
 }
 
-/// Configures the automatic arena block size from detected physical-device VRAM when
-/// `VKB_ARENA_BLOCK_MB` is not overriding it.
-pub fn init_block_for_vram(vram_bytes: u64) {
-    AUTO_BLOCK.store(auto_block_bytes(vram_bytes), Ordering::Relaxed);
+/// Computes the streamed-texture arena block size (`is_target == false`) so short-lived textures
+/// drain cleanly to 0% for `reclaim_empty()`, while falling back to `auto_block_bytes` if active
+/// block count reaches 25% of `maxMemoryAllocationCount`.
+pub(crate) fn streamed_block_bytes(vram_bytes: u64, active_blocks: usize, max_alloc_count: u64) -> u64 {
+    if max_alloc_count > 0 && (active_blocks as u64) >= (max_alloc_count / 4).max(1) {
+        return auto_block_bytes(vram_bytes);
+    }
+    if vram_bytes > 0 && vram_bytes < (12 << 30) {
+        32 << 20
+    } else {
+        64 << 20
+    }
 }
 
-/// Size of one block; images larger than a quarter of it get memory of their own. Defaults to
-/// 32 MiB on <= 8 GiB VRAM GPUs, 64 MiB on < 12 GiB, 256 MiB on >= 12 GiB; `VKB_ARENA_BLOCK_MB`
-/// overrides it.
+/// Configures the automatic arena block sizes from detected physical-device VRAM and
+/// `VkPhysicalDeviceLimits::maxMemoryAllocationCount` when `VKB_ARENA_BLOCK_MB` is unset.
+pub fn init_device_limits(vram_bytes: u64, max_memory_allocation_count: u32) {
+    AUTO_VRAM.store(vram_bytes, Ordering::Relaxed);
+    AUTO_BLOCK.store(auto_block_bytes(vram_bytes), Ordering::Relaxed);
+    MAX_ALLOC_COUNT.store(u64::from(max_memory_allocation_count.max(1)), Ordering::Relaxed);
+}
+
+/// Configures the automatic arena block size from detected physical-device VRAM when
+/// `VKB_ARENA_BLOCK_MB` is not overriding it.
+#[allow(dead_code)]
+pub fn init_block_for_vram(vram_bytes: u64) {
+    init_device_limits(vram_bytes, 4096);
+}
+
+/// Size of one target-pool block; images larger than a quarter of it get memory of their own.
+/// Defaults to 32 MiB on <= 8 GiB VRAM GPUs, 64 MiB on < 12 GiB, 256 MiB on >= 12 GiB;
+/// `VKB_ARENA_BLOCK_MB` overrides it.
 pub fn block() -> u64 {
-    if let Some(b) = *ENV_BLOCK.get_or_init(|| {
-        crate::envc!("VKB_ARENA_BLOCK_MB")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .filter(|&m| m >= 4)
-            .map(|m| m << 20)
-    }) {
+    if let Some(b) = env_block() {
         return b;
     }
     AUTO_BLOCK.load(Ordering::Relaxed)
 }
 
+/// Size of one block for the streamed-texture pool (`32-64 MiB` unless `VKB_ARENA_BLOCK_MB`
+/// overrides it or active blocks reach 25% of `maxMemoryAllocationCount`).
+pub fn streamed_block(active_blocks: usize) -> u64 {
+    if let Some(b) = env_block() {
+        return b;
+    }
+    streamed_block_bytes(
+        AUTO_VRAM.load(Ordering::Relaxed),
+        active_blocks,
+        MAX_ALLOC_COUNT.load(Ordering::Relaxed),
+    )
+}
+
 struct Block {
     memory: vk::DeviceMemory,
     ty: u32,
+    is_target: bool,
+    size: u64,
     /// The timeline serial the GPU must have passed before the block's memory is handed out: the
     /// first submission after its allocation (`Got::Wait`).
     ready: u64,
@@ -96,10 +140,10 @@ pub struct Arena {
     later: Vec<(u64, u64)>,
     /// The thread that makes blocks ahead ([`Maker`]), started at the first block asked for ahead.
     maker: Option<Maker>,
-    /// Memory types of blocks asked of the maker and not taken yet.
-    pending: Vec<u32>,
-    /// Last time a block of each memory type was allocated or adopted (for burst 2-spare pre-warming).
-    last_new_block: std::collections::HashMap<u32, std::time::Instant>,
+    /// Memory pools `(ty, is_target)` asked of the maker and not taken yet.
+    pending: Vec<(u32, bool)>,
+    /// Last time a block of each `(ty, is_target)` pool was allocated or adopted (for burst 2-spare pre-warming).
+    last_new_block: std::collections::HashMap<(u32, bool), std::time::Instant>,
 }
 
 /// Blocks made ahead on thread `vkback-arena` (2026-11-29): a 256 MiB vkAllocateMemory took
@@ -113,23 +157,23 @@ pub struct Arena {
 /// them ahead off the renderer is the console-like order (the title's memory exists before a descriptor
 /// names it).
 struct Maker {
-    ask: std::sync::mpsc::Sender<u32>,
-    made: std::sync::mpsc::Receiver<(u32, Option<vk::DeviceMemory>)>,
+    ask: std::sync::mpsc::Sender<(u32, bool, u64)>,
+    made: std::sync::mpsc::Receiver<(u32, bool, u64, Option<vk::DeviceMemory>)>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Maker {
     fn start(dev: &ash::Device) -> Option<Maker> {
-        let (ask, asked) = std::sync::mpsc::channel::<u32>();
+        let (ask, asked) = std::sync::mpsc::channel::<(u32, bool, u64)>();
         let (done, made) = std::sync::mpsc::channel();
         let dev = dev.clone();
         let thread = std::thread::Builder::new()
             .name("vkback-arena".into())
             .spawn(move || {
-                for ty in asked {
+                for (ty, is_target, size) in asked {
                     let _tag = umem::memreport::tag("vkback arena block");
-                    let m = unsafe { dev.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(block()).memory_type_index(ty), None) }.ok();
-                    if done.send((ty, m)).is_err() {
+                    let m = unsafe { dev.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(ty), None) }.ok();
+                    if done.send((ty, is_target, size, m)).is_err() {
                         if let Some(m) = m {
                             unsafe { dev.free_memory(m, None) };
                         }
@@ -143,6 +187,11 @@ impl Maker {
 }
 
 impl Arena {
+    /// Block size used for the target (`true`) or streamed-texture (`false`) pool.
+    pub fn block_for(&self, is_target: bool) -> u64 {
+        if is_target { block() } else { streamed_block(self.blocks()) }
+    }
+
     /// Image `image` was made with the renderer at `serial`: batches up to it may still run.
     pub fn made(&mut self, image: vk::Image, serial: u64) {
         self.fresh.insert(image, serial);
@@ -166,7 +215,7 @@ impl Arena {
     /// Blocks with nothing in them, and the largest free range of any block (diagnostics: what
     /// freeing empty blocks would give back, and how fragmented the free bytes are).
     pub fn empty_and_largest(&self) -> (usize, u64) {
-        let empty = self.blocks.iter().filter(|b| b.memory != vk::DeviceMemory::null() && b.free.get(&0) == Some(&block())).count();
+        let empty = self.blocks.iter().filter(|b| b.memory != vk::DeviceMemory::null() && b.free.get(&0) == Some(&b.size)).count();
         let largest = self.blocks.iter().filter(|b| b.memory != vk::DeviceMemory::null()).flat_map(|b| b.free.values().copied()).max().unwrap_or(0);
         (empty, largest)
     }
@@ -248,14 +297,15 @@ impl Arena {
     /// the renderer rarely waits. vkd3d-proton has no counterpart: D3D12 makes the application
     /// keep a descriptor's resource alive and resident for the work that reads it, and there the
     /// heap memory exists before any descriptor names it.
-    pub fn alloc(&mut self, dev: &ash::Device, ty: u32, req: vk::MemoryRequirements, done: u64, next: u64) -> Got {
-        if req.size > block() / 4 {
+    pub fn alloc(&mut self, dev: &ash::Device, ty: u32, is_target: bool, req: vk::MemoryRequirements, done: u64, next: u64) -> Got {
+        let blk_size = self.block_for(is_target);
+        if req.size > blk_size / 4 {
             return Got::Own;
         }
         let mut got = None;
         // (A block whose largest free range is shorter than the image is passed: the first fit would
         // scan all its ranges for nothing.)
-        for (i, b) in self.blocks.iter_mut().enumerate().filter(|(_, b)| b.memory != vk::DeviceMemory::null() && b.ty == ty && b.ready <= done) {
+        for (i, b) in self.blocks.iter_mut().enumerate().filter(|(_, b)| b.memory != vk::DeviceMemory::null() && b.ty == ty && b.is_target == is_target && b.ready <= done) {
             if b.largest() < req.size {
                 continue;
             }
@@ -264,33 +314,33 @@ impl Arena {
                 break;
             }
         }
-        let spare = self.blocks.iter().filter(|b| b.memory != vk::DeviceMemory::null() && b.ty == ty && b.ready > done).map(|b| b.ready).min();
+        let spare = self.blocks.iter().filter(|b| b.memory != vk::DeviceMemory::null() && b.ty == ty && b.is_target == is_target && b.ready > done).map(|b| b.ready).min();
         let Some((m, off, piece)) = got else {
             if let Some(r) = spare {
                 return Got::Wait(r);
             }
             // The block asked ahead is not made yet: wait for it rather than make a second one here.
-            if self.pending.contains(&ty) && self.adopt(next, Some(ty)) {
+            if self.pending.contains(&(ty, is_target)) && self.adopt(next, Some((ty, is_target))) {
                 return Got::Wait(next);
             }
-            return if self.new_block(dev, ty, next) { Got::Wait(next) } else { Got::Own };
+            return if self.new_block(dev, ty, is_target, blk_size, next) { Got::Wait(next) } else { Got::Own };
         };
         // The next block(s), asked of the maker while this one still has room. During an active
-        // burst (a block allocated/adopted for `ty` within 2 s), allow up to 2 spares ahead.
-        let room: u64 = self.blocks.iter().filter(|b| b.memory != vk::DeviceMemory::null() && b.ty == ty && b.ready <= done).map(Block::largest).max().unwrap_or(0);
-        let burst = self.last_new_block.get(&ty).is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2));
+        // burst (a block allocated/adopted for `(ty, is_target)` within 2 s), allow up to 2 spares ahead.
+        let room: u64 = self.blocks.iter().filter(|b| b.memory != vk::DeviceMemory::null() && b.ty == ty && b.is_target == is_target && b.ready <= done).map(Block::largest).max().unwrap_or(0);
+        let burst = self.last_new_block.get(&(ty, is_target)).is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2));
         let max_spares = if burst { 2 } else { 1 };
-        let ready_spares = self.blocks.iter().filter(|b| b.memory != vk::DeviceMemory::null() && b.ty == ty && b.ready > done).count();
-        let pending_spares = self.pending.iter().filter(|&&t| t == ty).count();
-        if room < block() * 3 / 4 && ready_spares + pending_spares < max_spares {
+        let ready_spares = self.blocks.iter().filter(|b| b.memory != vk::DeviceMemory::null() && b.ty == ty && b.is_target == is_target && b.ready > done).count();
+        let pending_spares = self.pending.iter().filter(|&&k| k == (ty, is_target)).count();
+        if room < blk_size * 3 / 4 && ready_spares + pending_spares < max_spares {
             if self.maker.is_none() {
                 self.maker = Maker::start(dev);
             }
             match &self.maker {
-                Some(mk) if mk.ask.send(ty).is_ok() => self.pending.push(ty),
+                Some(mk) if mk.ask.send((ty, is_target, blk_size)).is_ok() => self.pending.push((ty, is_target)),
                 // No thread (spawn failed): made here, as before the maker.
                 _ => {
-                    self.new_block(dev, ty, next);
+                    self.new_block(dev, ty, is_target, blk_size, next);
                 }
             }
         }
@@ -298,15 +348,15 @@ impl Arena {
     }
 
     /// Takes the blocks the maker made (each `ready` at `next`, the next submission: allocated before it).
-    /// With `wait_for`: blocks until that memory type's block came. Whether a block of `wait_for` was taken.
-    fn adopt(&mut self, next: u64, wait_for: Option<u32>) -> bool {
+    /// With `wait_for`: blocks until that `(ty, is_target)` pool's block came. Whether a block of `wait_for` was taken.
+    fn adopt(&mut self, next: u64, wait_for: Option<(u32, bool)>) -> bool {
         let Some(mk) = &self.maker else { return false };
         let mut got = Vec::new();
         while let Ok(x) = mk.made.try_recv() {
             got.push(x);
         }
-        if let Some(ty) = wait_for {
-            while !got.iter().any(|g| g.0 == ty) {
+        if let Some((wty, wtgt)) = wait_for {
+            while !got.iter().any(|g| g.0 == wty && g.1 == wtgt) {
                 match mk.made.recv() {
                     Ok(x) => got.push(x),
                     Err(_) => break,
@@ -314,13 +364,13 @@ impl Arena {
             }
         }
         let mut found = false;
-        for (ty, m) in got {
-            if let Some(pos) = self.pending.iter().position(|&t| t == ty) {
+        for (ty, is_target, size, m) in got {
+            if let Some(pos) = self.pending.iter().position(|&k| k == (ty, is_target)) {
                 self.pending.swap_remove(pos);
             }
             if let Some(memory) = m {
-                found |= Some(ty) == wait_for;
-                self.push_block(memory, ty, next);
+                found |= Some((ty, is_target)) == wait_for;
+                self.push_block(memory, ty, is_target, size, next);
             }
         }
         found
@@ -333,11 +383,11 @@ impl Arena {
         }
     }
 
-    fn push_block(&mut self, memory: vk::DeviceMemory, ty: u32, ready: u64) {
-        self.last_new_block.insert(ty, std::time::Instant::now());
+    fn push_block(&mut self, memory: vk::DeviceMemory, ty: u32, is_target: bool, size: u64, ready: u64) {
+        self.last_new_block.insert((ty, is_target), std::time::Instant::now());
         let mut free = BTreeMap::new();
-        free.insert(0, block());
-        let b = Block { memory, ty, ready, free, sizes: BTreeMap::from([(block(), 1)]) };
+        free.insert(0, size);
+        let b = Block { memory, ty, is_target, size, ready, free, sizes: BTreeMap::from([(size, 1)]) };
         if let Some(slot) = self.blocks.iter_mut().find(|b| b.memory == vk::DeviceMemory::null()) {
             *slot = b;
         } else {
@@ -345,12 +395,12 @@ impl Arena {
         }
     }
 
-    fn new_block(&mut self, dev: &ash::Device, ty: u32, ready: u64) -> bool {
+    fn new_block(&mut self, dev: &ash::Device, ty: u32, is_target: bool, size: u64, ready: u64) -> bool {
         let _tag = umem::memreport::tag("vkback arena block");
-        let Ok(memory) = (unsafe { dev.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(block()).memory_type_index(ty), None) }) else {
+        let Ok(memory) = (unsafe { dev.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(ty), None) }) else {
             return false;
         };
-        self.push_block(memory, ty, ready);
+        self.push_block(memory, ty, is_target, size, ready);
         true
     }
 
@@ -360,27 +410,27 @@ impl Arena {
         }
     }
 
-    /// Frees excess empty blocks whose `ready <= done`, keeping at most 1 per memory type (or 2
-    /// if a block of that type was allocated within the last 2 s). Tombstones freed slots so
+    /// Frees excess empty blocks whose `ready <= done`, keeping at most 1 per `(ty, is_target)` pool
+    /// (or 2 if a block of that pool was allocated within the last 2 s). Tombstones freed slots so
     /// existing `Piece.0` indices remain stable. Returns how many blocks were freed.
     pub fn reclaim_empty(&mut self, dev: &ash::Device, done: u64) -> usize {
         self.reclaim_empty_with(done, |m| unsafe { dev.free_memory(m, None) })
     }
 
     fn reclaim_empty_with(&mut self, done: u64, mut free_mem: impl FnMut(vk::DeviceMemory)) -> usize {
-        let blk = block();
-        let mut kept: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+        let mut kept: std::collections::HashMap<(u32, bool), usize> = std::collections::HashMap::new();
         let mut freed = 0usize;
         for b in &mut self.blocks {
-            if b.memory == vk::DeviceMemory::null() || b.ready > done || b.free.get(&0) != Some(&blk) {
+            if b.memory == vk::DeviceMemory::null() || b.ready > done || b.free.get(&0) != Some(&b.size) {
                 continue;
             }
-            let max_keep = if self.last_new_block.get(&b.ty).is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2)) {
+            let key = (b.ty, b.is_target);
+            let max_keep = if self.last_new_block.get(&key).is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2)) {
                 2
             } else {
                 1
             };
-            let count = kept.entry(b.ty).or_insert(0);
+            let count = kept.entry(key).or_insert(0);
             if *count < max_keep {
                 *count += 1;
                 continue;
@@ -402,7 +452,7 @@ impl Arena {
             if let Some(t) = mk.thread.take() {
                 let _ = t.join();
             }
-            while let Ok((_, m)) = mk.made.try_recv() {
+            while let Ok((_, _, _, m)) = mk.made.try_recv() {
                 if let Some(m) = m {
                     unsafe { dev.free_memory(m, None) };
                 }
@@ -615,15 +665,15 @@ impl crate::VulkanBackend {
     /// Image memory from the arena (`arena::Arena::alloc`), waiting for a fresh block when only
     /// such a block has room: its serial is submitted first if it is not yet (an empty setup job).
     /// `None`: memory of its own.
-    pub(crate) fn arena_memory(&mut self, image: vk::Image, ty: u32, req: vk::MemoryRequirements) -> Option<(vk::DeviceMemory, u64, Piece)> {
+    pub(crate) fn arena_memory(&mut self, image: vk::Image, ty: u32, req: vk::MemoryRequirements, is_target: bool) -> Option<(vk::DeviceMemory, u64, Piece)> {
         loop {
             let done = self.refresh_done_serial();
-            // Split for the frame flight recorder (frec): a block made here is a 256 MiB vkAllocateMemory
+            // Split for the frame flight recorder (frec): a block made here is a vkAllocateMemory
             // (GTT blocks are cleared by the CPU in the kernel) or the wait for the maker's, the rest is the
             // first fit (and asking the maker ahead).
             self.arena.take_made(self.serial + 1);
             let (t0, n0) = (crate::tick::Tick::now(), self.arena.blocks());
-            let got = self.arena.alloc(&self.d.dev, ty, req, done, self.serial + 1);
+            let got = self.arena.alloc(&self.d.dev, ty, is_target, req, done, self.serial + 1);
             if self.arena.blocks() > n0 {
                 let vram = self.device_local(ty);
                 if vram {
@@ -727,15 +777,16 @@ mod tests {
     fn reclaim_empty_tombstones_preserve_piece_indices_and_keep_one_spare() {
         use ash::vk::Handle;
         let mut a = Arena::default();
+        let blk = block();
         let m1 = vk::DeviceMemory::from_raw(101);
         let m2 = vk::DeviceMemory::from_raw(102);
         let m3 = vk::DeviceMemory::from_raw(103);
         let m4 = vk::DeviceMemory::from_raw(104);
-        a.push_block(m1, 0, 1);
-        a.push_block(m2, 0, 1);
-        a.push_block(m3, 0, 1);
+        a.push_block(m1, 0, true, blk, 1);
+        a.push_block(m2, 0, true, blk, 1);
+        a.push_block(m3, 0, true, blk, 1);
         // Backdate last_new_block so burst (2 spares) is inactive -> keep 1 spare empty block.
-        a.last_new_block.insert(0, std::time::Instant::now() - std::time::Duration::from_secs(5));
+        a.last_new_block.insert((0, true), std::time::Instant::now() - std::time::Duration::from_secs(5));
         // Allocate a piece out of block 1 (index 1), leaving blocks 0 and 2 empty.
         let off = {
             let b1 = &mut a.blocks[1];
@@ -751,11 +802,11 @@ mod tests {
         assert_eq!(a.empty_and_largest().0, 1);
         assert_eq!(a.blocks[2].memory, vk::DeviceMemory::null());
         // New block reuses tombstone slot 2; piece index 1 remains valid.
-        a.push_block(m4, 0, 2);
+        a.push_block(m4, 0, true, blk, 2);
         assert_eq!(a.blocks.len(), 3);
         assert_eq!(a.blocks[2].memory, m4);
         a.free(piece);
-        assert_eq!(a.blocks[1].free.get(&0), Some(&block()));
+        assert_eq!(a.blocks[1].free.get(&0), Some(&blk));
         // Now all 3 blocks are empty; during active burst (<2s) 2 spares are kept, 1 is freed.
         let mut freed_burst = Vec::new();
         assert_eq!(a.reclaim_empty_with(10, |m| freed_burst.push(m)), 1);
@@ -773,5 +824,45 @@ mod tests {
         assert_eq!(super::auto_block_bytes(10 * GIB), 64 * MIB);
         assert_eq!(super::auto_block_bytes(12 * GIB), 256 * MIB);
         assert_eq!(super::auto_block_bytes(16 * GIB), 256 * MIB);
+    }
+
+    #[test]
+    fn streamed_block_bytes_scales_and_respects_max_alloc_ceiling() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        assert_eq!(super::streamed_block_bytes(16 * GIB, 0, 4096), 64 * MIB);
+        assert_eq!(super::streamed_block_bytes(8 * GIB, 0, 4096), 32 * MIB);
+        // Reaching 25% of maxMemoryAllocationCount falls back to target block size (256 MiB on 16 GiB).
+        assert_eq!(super::streamed_block_bytes(16 * GIB, 1024, 4096), 256 * MIB);
+    }
+
+    #[test]
+    fn reclaim_empty_frees_streamed_blocks_independently_of_target_blocks() {
+        use ash::vk::Handle;
+        const MIB: u64 = 1 << 20;
+        let mut a = Arena::default();
+        let m_tgt = vk::DeviceMemory::from_raw(201);
+        let m_str1 = vk::DeviceMemory::from_raw(202);
+        let m_str2 = vk::DeviceMemory::from_raw(203);
+        let m_str3 = vk::DeviceMemory::from_raw(204);
+        a.push_block(m_tgt, 0, true, 256 * MIB, 1);
+        a.push_block(m_str1, 0, false, 64 * MIB, 1);
+        a.push_block(m_str2, 0, false, 64 * MIB, 1);
+        a.push_block(m_str3, 0, false, 64 * MIB, 1);
+        a.last_new_block.insert((0, false), std::time::Instant::now() - std::time::Duration::from_secs(5));
+        // Hold one live target allocation in m_tgt and one temporary streamed allocation in m_str1.
+        let b_tgt = &mut a.blocks[0];
+        let _tgt_off = take_counted(&mut b_tgt.free, &mut Some(&mut b_tgt.sizes), 4096, 1).unwrap();
+        let str_off = {
+            let b_str = &mut a.blocks[1];
+            take_counted(&mut b_str.free, &mut Some(&mut b_str.sizes), 4096, 1).unwrap()
+        };
+        a.free((1usize, str_off, 4096u64));
+        // All 3 streamed blocks are now empty; outside burst, 1 spare is kept and 2 are reclaimed,
+        // while m_tgt (pinned by target allocation) stays untouched.
+        let mut freed = Vec::new();
+        assert_eq!(a.reclaim_empty_with(10, |m| freed.push(m)), 2);
+        assert_eq!(freed, vec![m_str2, m_str3]);
+        assert_ne!(a.blocks[0].memory, vk::DeviceMemory::null());
     }
 }

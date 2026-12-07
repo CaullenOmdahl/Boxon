@@ -122,7 +122,7 @@ impl VulkanBackend {
                 let sub = if self.live {
                     self.d
                         .find_mem(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
-                        .and_then(|ty| self.arena_memory(image, ty, req))
+                        .and_then(|ty| self.arena_memory(image, ty, req, true))
                 } else {
                     None
                 };

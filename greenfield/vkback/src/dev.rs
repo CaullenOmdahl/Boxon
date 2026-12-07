@@ -119,8 +119,8 @@ impl Dev {
                 )
                 .map_err(e)?;
             let mem = instance.get_physical_device_memory_properties(phys);
-            crate::arena::init_block_for_vram(device_local_vram_bytes(&mem));
             let limits = props.limits;
+            crate::arena::init_device_limits(device_local_vram_bytes(&mem), limits.max_memory_allocation_count);
             let m5 = has_m5.then(|| ash::khr::maintenance5::Device::new(&instance, &dev));
             let depth_bounds = instance.get_physical_device_features(phys).depth_bounds == vk::TRUE;
             let ray_query = rtcaps::RayQueryCapabilities::probe(&instance, phys, |ext| has_ext(&instance, phys, ext));
@@ -144,8 +144,8 @@ impl Dev {
                 .create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None)
                 .map_err(e)?;
             let mem = instance.get_physical_device_memory_properties(phys);
-            crate::arena::init_block_for_vram(device_local_vram_bytes(&mem));
             let limits = instance.get_physical_device_properties(phys).limits;
+            crate::arena::init_device_limits(device_local_vram_bytes(&mem), limits.max_memory_allocation_count);
             let m5 = m.has_maintenance5().then(|| ash::khr::maintenance5::Device::new(&instance, &dev));
             let min_lod = m.has_min_lod();
             let conservative = m.has_conservative();
