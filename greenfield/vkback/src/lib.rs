@@ -2466,6 +2466,7 @@ impl Backend for VulkanBackend {
         }
         self.tex_keys.remove(&id);
         self.fill_info.remove(&id);
+        self.runs.plan_cache.remove(&id);
         self.held_from.remove(&id);
         self.lazy.remove(&id);
         for p in PLANES {

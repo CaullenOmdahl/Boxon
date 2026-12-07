@@ -774,3 +774,18 @@ fn rising_single_views_cap_backward_run_updates_while_locate_span_stays_full() {
 
     h.mem.destroy_pool(pool).unwrap();
 }
+
+#[test]
+fn map_gen_increments_on_mapping_and_unview() {
+    let h = harness(cfg());
+    let w = window_low(16 * MIB);
+    let pool = h.mem.create_pool(Kind::GttCached, 2 * MIB, MIB).unwrap();
+    let g0 = h.mem.map_gen();
+    h.mem.pool_view_gpu_only(pool, 0, 64 * KIB, w, None).unwrap();
+    let g1 = h.mem.map_gen();
+    assert!(g1 > g0, "map_gen must advance on pool view ({g0} -> {g1})");
+    h.mem.unview(w, 64 * KIB).unwrap();
+    let g2 = h.mem.map_gen();
+    assert!(g2 > g1, "map_gen must advance on unview ({g1} -> {g2})");
+    h.mem.destroy_pool(pool).unwrap();
+}

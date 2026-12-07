@@ -132,7 +132,7 @@ impl VulkanBackend {
             // A partly filled texture due by time alone: read again only if more of its memory is mapped now.
             let timer = self.texw.by_timer(id);
             if !is_forced && !timer && self.life.last_refreshed_frame.get(&id) == Some(&self.frame_no) {
-                self.texw.dirty.insert(id);
+                self.texw.next_frame_dirty.insert(id);
                 continue;
             }
             if let (true, Some(info)) = (timer, kept.as_ref()) {

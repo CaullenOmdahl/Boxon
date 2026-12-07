@@ -164,6 +164,10 @@ impl TitleMemory {
     /// (`Memory::span_of`: the sparse window, or the mappings that follow in the same buffer object). Pool views are
     /// mapped 64 KiB at a time, so `locate`'s mapping ends long before the bytes behind it stop being the title's next bytes; a buffer view bound with that length
     /// read 0 past the first 64 KiB (vk36: 3.58M views cut, the culling's instance table among them).
+    pub fn map_gen(&self) -> u64 {
+        self.m.map_gen()
+    }
+
     pub fn locate_span(&self, addr: u64, len: u64) -> Option<umem::GpuLocation> {
         // Every caller sets up a read (or write) of these bytes for the work being recorded (map-order counter).
         crate::maporder::check(addr, len);

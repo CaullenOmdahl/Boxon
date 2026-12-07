@@ -575,6 +575,8 @@ pub struct Memory {
     used: [std::sync::atomic::AtomicU64; 3],
     /// Monotonic lock-free cache of registered `host_range` `(start, end)` intervals.
     host_cache: HostCache,
+    /// Monotonic generation incremented whenever title-to-GPU mappings are inserted or carved.
+    map_gen: std::sync::atomic::AtomicU64,
 }
 
 /// Fixed 16-slot monotonic atomic `(start, end)` cache for `Memory::host_range`.
@@ -887,6 +889,7 @@ impl Memory {
                 cfg, _entry: entry, instance, pdev, device, ext, queue_family: qf, has_budget, capture_replay, gpl_fast, sparse_queue, present_queue, order, device_bias: 0.into(),
                 types, heaps, max_bo, lookup: Lookup::new(), state: Mutex::new(State::new()), idle: Condvar::new(),
                 held: Default::default(), used: Default::default(), host_cache: HostCache::new(),
+                map_gen: 1.into(),
             })
         }
     }
@@ -898,6 +901,10 @@ impl Memory {
     /// `device address = title address + device_bias()` for every mapped byte (0 until the first window is made).
     pub fn device_bias(&self) -> u64 {
         self.device_bias.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    /// Monotonically increases whenever any title-to-GPU mapping is added, overwritten, or carved.
+    pub fn map_gen(&self) -> u64 {
+        self.map_gen.load(std::sync::atomic::Ordering::Acquire)
     }
     pub fn has_capture_replay(&self) -> bool { self.capture_replay }
     /// `VK_EXT_graphics_pipeline_library` enabled with `graphicsPipelineLibraryFastLinking`.
@@ -1166,6 +1173,7 @@ impl Memory {
         }
         st.maps.insert(start, Mapping { len, block, recs, chunk, chunk_off, run, cpu });
         st.stats.maps_entered += 1;
+        self.map_gen.fetch_add(1, std::sync::atomic::Ordering::Release);
         if update_runs {
             self.set_runs_before(st, start);
         }
@@ -1221,6 +1229,9 @@ impl Memory {
             if me > e {
                 self.insert_mapping_with(st, e, (me - e) as u64, m.block, m.chunk, m.chunk_off + (e - ms) as u64, false, m.cpu, false, update_runs)?;
             }
+        }
+        if !removed.is_empty() {
+            self.map_gen.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
         if update_runs {
             // The mappings before `s` ran into what is gone.

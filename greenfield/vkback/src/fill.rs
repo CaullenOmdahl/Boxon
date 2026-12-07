@@ -43,6 +43,16 @@ pub(crate) fn partial_fill_on() -> bool {
     *ON.get_or_init(|| crate::envc!("VKB_FILL_PARTIAL").map_or(true, |v| v.trim() != "0"))
 }
 
+/// GPU-written (render target / depth / UAV) XOR-swizzled images are rendered on the host
+/// without recorded title-memory contents (`TextureInfo::build` returns `Source::None`).
+pub(crate) fn is_host_rendered_xor(flags: u32, source: frame::texture::Source) -> bool {
+    flags & 7 != 0
+        && matches!(
+            source,
+            frame::texture::Source::None(w) if w.starts_with("render target or depth")
+        )
+}
+
 /// A texture's title address and console size (0, 0 when it is not filled from title memory).
 pub(crate) fn address_of(info: &frame::texture::TextureInfo) -> u64 {
     match info.source {
@@ -93,15 +103,28 @@ const ZERO_PIECE: u64 = u64::MAX;
 /// read from it in pieces of at most this length.
 const ZERO_BYTES: u64 = 16 << 20;
 
+/// Cached `umem` piece & backing ranges for a fully-mapped texture fill (`gaps == 0`),
+/// invalidated automatically whenever `umem::Memory::map_gen()` or image/address changes.
+#[derive(Clone)]
+pub(crate) struct CachedFillPlan {
+    image: vk::Image,
+    address: u64,
+    tiled_bytes: u64,
+    map_gen: u64,
+    pieces: Vec<(u64, u64, u64)>,
+    backing: Vec<(u64, u64)>,
+}
+
 /// Detile runs by texture shape: the flat list ([`RunSet`]: word runs in a GPU buffer, byte runs),
 /// the row-factored table (GPU buffer, runs; VKB_DETILE_ROWS) and the pass that reads it
-/// (`detile_rows.comp`).
+/// (`detile_rows.comp`), plus per-texture cached fill plans keyed by `umem` mapping generation.
 #[derive(Default)]
 pub(crate) struct RunCaches {
     pub(crate) flat: std::collections::HashMap<RunShape, Option<RunSet>>,
     /// Row tables: (device address, runs).
     pub(crate) rows: std::collections::HashMap<RunShape, Option<(u64, u32)>>,
     pub(crate) rows_pipe: vk::Pipeline,
+    pub(crate) plan_cache: std::collections::HashMap<u64, CachedFillPlan>,
     /// The host-visible memory the tables live in, kept for the session as the tables are
     /// (`table_bytes`): blocks the tables are cut from, and tables with a buffer of their own.
     tables: Vec<dev::Buf>,
@@ -264,6 +287,9 @@ impl VulkanBackend {
                     if self.live {
                         self.count_tiling(&info);
                     }
+                    if is_host_rendered_xor(img.desc.flags, info.source) {
+                        return Ok(());
+                    }
                     let why = match info.source {
                         frame::texture::Source::None(w) => w.split(':').next().unwrap_or(w).to_string(),
                         frame::texture::Source::TitleMemory { .. } => "title memory unreadable or unchanged".into(),
@@ -333,11 +359,22 @@ impl VulkanBackend {
         }
         // The umem pieces covering the texture (pool views are separate GPU ranges): (title offset, length, device address).
         // With `partial_fill_on`, the parts umem does not hold are pieces of the zero buffer (`zero_pieces`).
+        let map_gen = self.tm.as_ref().map_or(0, |t| t.map_gen());
+        let cached = tex_id
+            .filter(|_| map_gen != 0)
+            .and_then(|id| self.runs.plan_cache.get(&id))
+            .filter(|c| c.image == img.image && c.address == address && c.tiled_bytes == tiled_bytes && c.map_gen == map_gen)
+            .map(|c| (c.pieces.clone(), c.backing.clone()));
         let mut pieces = vec![];
         let partial = partial_fill_on();
         let mut gaps = 0u64;
         let tl = crate::tick::Tick::now();
-        {
+        let cached_backing = if let Some((cp, cb)) = cached {
+            crate::maporder::check(address, tiled_bytes);
+            pieces = cp;
+            self.life.partial_min_lod.remove(&img.image);
+            Some(cb)
+        } else {
             let Some(tm) = self.tm.as_ref() else { return Ok(Prepared::Never) };
             // The fill reads these bytes for the work being recorded (map-order counter).
             crate::maporder::check(address, tiled_bytes);
@@ -392,7 +429,9 @@ impl VulkanBackend {
                     return Ok(Prepared::NotNow(self.tm.as_ref().map_or(vec![], |t| t.backing_held(address, tiled_bytes))));
                 }
             }
-        }
+            None
+        };
+        let cache_miss_pieces = (cached_backing.is_none() && gaps == 0).then(|| pieces.clone());
         if gaps > 0 {
             // Row 5 question (user): which levels a partly mapped texture lacks (only its largest levels, as a title
             // streaming a chain in from its small levels; or a smaller level too) (`Life::partial_shape`).
@@ -510,7 +549,7 @@ impl VulkanBackend {
             pc[24..28].copy_from_slice(&count.to_le_bytes());
             dispatches.push((self.runs.rows_pipe, pc, count));
             // No byte runs: the row table only takes shapes with every run on 4 bytes.
-            return Ok(self.finish_fill(img, info, address, tiled_bytes, dispatches, vec![], lin_buf, lin_off, lin_len, rec, gaps > 0));
+            return Ok(self.finish_fill(img, info, tex_id, address, tiled_bytes, map_gen, cache_miss_pieces, cached_backing, dispatches, vec![], lin_buf, lin_off, lin_len, rec, gaps > 0));
         }
         // (A shape refused above, at this call or an earlier one: counted there.)
         let Some(Some(set)) = self.runs.flat.get(&shape) else { return Ok(Prepared::Never) };
@@ -587,12 +626,12 @@ impl VulkanBackend {
             dispatches.push((self.detile.0, pc, (words.len() / 3) as u32));
             }
         }
-        Ok(self.finish_fill(img, info, address, tiled_bytes, dispatches, byte_copies, lin_buf, lin_off, lin_len, rec, gaps > 0))
+        Ok(self.finish_fill(img, info, tex_id, address, tiled_bytes, map_gen, cache_miss_pieces, cached_backing, dispatches, byte_copies, lin_buf, lin_off, lin_len, rec, gaps > 0))
     }
 
     /// The fill's image copies and write-matching ranges, after its dispatches and byte copies.
     #[allow(clippy::too_many_arguments)]
-    fn finish_fill(&mut self, img: &Img, info: &frame::texture::TextureInfo, address: u64, tiled_bytes: u64, dispatches: Vec<(vk::Pipeline, [u8; 32], u32)>, byte_copies: Vec<(vk::Buffer, vk::BufferCopy)>, lin_buf: vk::Buffer, lin_off: u64, lin_len: u64, rec: &mut Vec<FillWork>, partial: bool) -> Prepared {
+    fn finish_fill(&mut self, img: &Img, info: &frame::texture::TextureInfo, tex_id: Option<u64>, address: u64, tiled_bytes: u64, map_gen: u64, cache_miss_pieces: Option<Vec<(u64, u64, u64)>>, cached_backing: Option<Vec<(u64, u64)>>, dispatches: Vec<(vk::Pipeline, [u8; 32], u32)>, byte_copies: Vec<(vk::Buffer, vk::BufferCopy)>, lin_buf: vk::Buffer, lin_off: u64, lin_len: u64, rec: &mut Vec<FillWork>, partial: bool) -> Prepared {
         let aspect = aspect_of(img.fmt, false);
         let regions: Vec<_> = info
             .subresources
@@ -609,7 +648,17 @@ impl VulkanBackend {
         // same pages shares; the dispatches' device addresses are one per view in sparse-window mode.
         let tb = crate::tick::Tick::now();
         // (A partial fill: the parts that are mapped.)
-        let pieces = if partial { self.tm.as_ref().map(|t| t.backing_held(address, tiled_bytes)) } else { self.tm.as_ref().and_then(|t| t.backing_ranges(address, tiled_bytes)) }.unwrap_or_default();
+        let pieces = cached_backing.unwrap_or_else(|| {
+            if partial {
+                self.tm.as_ref().map(|t| t.backing_held(address, tiled_bytes))
+            } else {
+                self.tm.as_ref().and_then(|t| t.backing_ranges(address, tiled_bytes))
+            }
+            .unwrap_or_default()
+        });
+        if let (Some(id), Some(cp)) = (tex_id.filter(|_| !partial && map_gen != 0), cache_miss_pieces) {
+            self.runs.plan_cache.insert(id, CachedFillPlan { image: img.image, address, tiled_bytes, map_gen, pieces: cp, backing: pieces.clone() });
+        }
         self.pf("fill:   of which backing ranges (umem)", tb);
         if !byte_copies.is_empty() {
             self.byte_run_fills.0 += 1;
@@ -959,6 +1008,22 @@ mod tests {
             let word_cover: std::collections::HashSet<u64> = words.iter().flat_map(|r| (r[1] / 4)..(r[1] + r[2]) / 4).collect();
             assert!(bytes.iter().all(|r| (r[1]..r[1] + r[2]).all(|b| !word_cover.contains(&(b / 4)))));
         }
+    }
+
+    #[test]
+    fn xor_gpu_written_rt_source_none_is_host_rendered() {
+        assert!(super::is_host_rendered_xor(
+            1,
+            frame::texture::Source::None("render target or depth in an XOR swizzle mode: host-rendered, no contents recorded"),
+        ));
+        assert!(!super::is_host_rendered_xor(
+            0,
+            frame::texture::Source::None("render target or depth in an XOR swizzle mode: host-rendered, no contents recorded"),
+        ));
+        assert!(!super::is_host_rendered_xor(
+            1,
+            frame::texture::Source::None("title memory outside the window"),
+        ));
     }
 
     /// GPU probe (seconds, not run by `cargo test`: `cargo test --release -p vkback gpu_detile -- --ignored`

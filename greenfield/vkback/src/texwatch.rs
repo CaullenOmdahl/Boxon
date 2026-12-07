@@ -53,6 +53,8 @@ pub struct TexWatch {
     of: HashMap<u64, Entry>,
     /// Textures to fill again, in id order.
     pub dirty: BTreeSet<u64>,
+    /// Coalesced dirty textures deferred until `frame_no` advances (already refreshed this frame).
+    pub next_frame_dirty: BTreeSet<u64>,
     /// Textures whose last refill was refused or failed, and when each is tried again.
     retry: crate::backoff::Backoff,
     /// Refills refused or failed, of those the ones put off although written again (at most one
@@ -445,12 +447,16 @@ impl TexWatch {
         self.placed_index_us = self.placed_index_us.saturating_add(us);
     }
 
-    /// Resets per-present refresh budget counters when `frame_no` advances.
+    /// Resets per-present refresh budget counters when `frame_no` advances and promotes any
+    /// per-frame coalesced refreshes queued in `next_frame_dirty`.
     pub fn refresh_begin_frame(&mut self, frame_no: u64) {
         if self.refresh_frame != frame_no {
             self.refresh_frame = frame_no;
             self.refresh_us = 0;
             self.refresh_bytes = 0;
+            if !self.next_frame_dirty.is_empty() {
+                self.dirty.extend(std::mem::take(&mut self.next_frame_dirty));
+            }
         }
     }
 
@@ -701,5 +707,20 @@ mod tests {
         w.forced.insert(10);
         assert!(w.forced.remove(&10));
         assert!(!w.forced.contains(&10));
+    }
+
+    #[test]
+    fn next_frame_dirty_coalesces_until_frame_advances() {
+        let mut w = TexWatch::default();
+        w.refresh_begin_frame(10);
+        w.next_frame_dirty.insert(42);
+        // Repeating refresh_begin_frame within frame 10 must keep 42 out of dirty.
+        w.refresh_begin_frame(10);
+        assert!(w.dirty.is_empty());
+        assert!(w.next_frame_dirty.contains(&42));
+        // Advancing to frame 11 promotes 42 back into dirty once.
+        w.refresh_begin_frame(11);
+        assert!(w.dirty.contains(&42));
+        assert!(w.next_frame_dirty.is_empty());
     }
 }
