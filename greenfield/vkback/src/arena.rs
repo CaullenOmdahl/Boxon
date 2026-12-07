@@ -185,6 +185,15 @@ impl Maker {
     }
 }
 
+fn spare_target(is_target: bool, burst: bool) -> usize {
+    match (is_target, burst) {
+        (true, false) => 1,
+        (true, true) => 2,
+        (false, false) => 2,
+        (false, true) => 4,
+    }
+}
+
 impl Arena {
     /// Updates the submission serial visible to `vkback-arena` for post-allocation readiness checks.
     pub fn set_serial(&self, s: u64) {
@@ -354,30 +363,37 @@ impl Arena {
             };
         };
         // The next block(s), asked of the maker while this one still has room. During an active
-        // burst (a block allocated/adopted for `(ty, is_target)` within 2 s), allow up to 2 spares ahead.
+        // burst (a block allocated/adopted for `(ty, is_target)` within 2 s), allow more spares ahead.
         let room: u64 = self.blocks.iter().filter(|b| b.memory != vk::DeviceMemory::null() && b.ty == ty && b.is_target == is_target && b.ready <= done).map(Block::largest).max().unwrap_or(0);
         let burst = self.last_new_block.get(&(ty, is_target)).is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2));
-        let want_spares = if burst { 2 } else { 1 };
+        let want_spares = spare_target(is_target, burst);
         let empty_ready = self
             .blocks
             .iter()
             .filter(|b| b.memory != vk::DeviceMemory::null() && b.ty == ty && b.is_target == is_target && b.ready <= done && b.free.get(&0) == Some(&b.size))
             .count();
         let ready_spares = self.blocks.iter().filter(|b| b.memory != vk::DeviceMemory::null() && b.ty == ty && b.is_target == is_target && b.ready > done).count();
-        let pending_spares = self.pending.iter().filter(|&&k| k == (ty, is_target)).count();
-        let have_spares = empty_ready + ready_spares + pending_spares;
+        let mut pending_spares = self.pending.iter().filter(|&&k| k == (ty, is_target)).count();
+        let mut have_spares = empty_ready + ready_spares + pending_spares;
         if have_spares < want_spares && (empty_ready == 0 || room < blk_size * 3 / 4 || burst) {
             if self.maker.is_none() {
                 if let Some(d) = dev {
                     self.maker = Maker::start(d, std::sync::Arc::clone(&self.serial));
                 }
             }
-            match &self.maker {
-                Some(mk) if mk.ask.send((ty, is_target, blk_size)).is_ok() => self.pending.push((ty, is_target)),
-                // No thread (spawn failed): made here, as before the maker.
-                _ => {
-                    if let Some(d) = dev {
-                        self.new_block(d, ty, is_target, blk_size, next);
+            while have_spares < want_spares && pending_spares < 2 {
+                match &self.maker {
+                    Some(mk) if mk.ask.send((ty, is_target, blk_size)).is_ok() => {
+                        self.pending.push((ty, is_target));
+                        have_spares += 1;
+                        pending_spares += 1;
+                    }
+                    // No thread (spawn failed): made here, as before the maker.
+                    _ => {
+                        if let Some(d) = dev {
+                            self.new_block(d, ty, is_target, blk_size, next);
+                        }
+                        break;
                     }
                 }
             }
@@ -463,11 +479,8 @@ impl Arena {
                 continue;
             }
             let key = (b.ty, b.is_target);
-            let max_keep = if self.last_new_block.get(&key).is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2)) {
-                2
-            } else {
-                1
-            };
+            let burst = self.last_new_block.get(&key).is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2));
+            let max_keep = spare_target(b.is_target, burst);
             let count = kept.entry(key).or_insert(0);
             if *count < max_keep {
                 *count += 1;
@@ -896,11 +909,11 @@ mod tests {
             take_counted(&mut b_str.free, &mut Some(&mut b_str.sizes), 4096, 1).unwrap()
         };
         a.free((1usize, str_off, 4096u64));
-        // All 3 streamed blocks are now empty; outside burst, 1 spare is kept and 2 are reclaimed,
+        // All 3 streamed blocks are now empty; outside burst, 2 spares (128 MiB) are kept and 1 is reclaimed,
         // while m_tgt (pinned by target allocation) stays untouched.
         let mut freed = Vec::new();
-        assert_eq!(a.reclaim_empty_with(10, |m| freed.push(m)), 2);
-        assert_eq!(freed, vec![m_str2, m_str3]);
+        assert_eq!(a.reclaim_empty_with(10, |m| freed.push(m)), 1);
+        assert_eq!(freed, vec![m_str3]);
         assert_ne!(a.blocks[0].memory, vk::DeviceMemory::null());
     }
 
