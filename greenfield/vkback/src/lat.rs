@@ -194,6 +194,17 @@ impl HotCounts {
         }
     }
 
+    #[inline(always)]
+    pub fn not_a_view_sampling(&self) -> bool {
+        self.not_a_view_window.get() < crate::notes::DENSE
+    }
+
+    #[inline]
+    pub fn add_not_a_view_extra(&self, n: u64) {
+        self.not_a_view_window.set(self.not_a_view_window.get() + n);
+        self.not_a_view_extra.set(self.not_a_view_extra.get() + n);
+    }
+
     /// Drains batched `NotAView` hits and resets the per-window sample counter.
     pub fn take_not_a_view_extra(&self) -> u64 {
         self.not_a_view_window.set(0);
@@ -210,6 +221,17 @@ impl HotCounts {
             self.addr_zero_extra.set(self.addr_zero_extra.get() + 1);
             false
         }
+    }
+
+    #[inline(always)]
+    pub fn addr_zero_sampling(&self) -> bool {
+        self.addr_zero_window.get() < crate::notes::DENSE
+    }
+
+    #[inline]
+    pub fn add_addr_zero_extra(&self, n: u64) {
+        self.addr_zero_window.set(self.addr_zero_window.get() + n);
+        self.addr_zero_extra.set(self.addr_zero_extra.get() + n);
     }
 
     pub fn take_addr_zero_extra(&self) -> u64 {

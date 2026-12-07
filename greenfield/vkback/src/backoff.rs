@@ -24,14 +24,43 @@ pub struct Backoff {
     of: HashMap<u64, (u64, u32)>,
     /// (the tick of the next try, key) of the keys whose try is not handed out yet ([`Backoff::due`]).
     queue: BTreeSet<(u64, u64)>,
-    bloom: u64,
+    bloom: [u64; 16],
     now: u64,
 }
 
 impl Backoff {
     #[inline(always)]
-    fn bit(key: u64) -> u64 {
-        1u64 << ((key.wrapping_shr(5) ^ key.wrapping_shr(17)) & 63)
+    fn bits(key: u64) -> (usize, u64, usize, u64) {
+        let mut x = key ^ (key >> 30);
+        x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x ^= x >> 27;
+        x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^= x >> 31;
+        let h1 = (x & 1023) as usize;
+        let h2 = ((x >> 10) & 1023) as usize;
+        (h1 >> 6, 1u64 << (h1 & 63), h2 >> 6, 1u64 << (h2 & 63))
+    }
+
+    #[inline(always)]
+    fn set_bloom(&mut self, key: u64) {
+        let (w1, m1, w2, m2) = Self::bits(key);
+        self.bloom[w1] |= m1;
+        self.bloom[w2] |= m2;
+    }
+
+    #[inline(always)]
+    fn may_contain(&self, key: u64) -> bool {
+        let (w1, m1, w2, m2) = Self::bits(key);
+        (self.bloom[w1] & m1) != 0 && (self.bloom[w2] & m2) != 0
+    }
+
+    fn rebuild_bloom(&mut self) {
+        self.bloom = [0; 16];
+        for &k in self.of.keys() {
+            let (w1, m1, w2, m2) = Self::bits(k);
+            self.bloom[w1] |= m1;
+            self.bloom[w2] |= m2;
+        }
     }
 
     /// The clock is at `now` (for a user that fails keys between its calls of [`Backoff::due`]).
@@ -41,7 +70,7 @@ impl Backoff {
 
     /// `key` failed (again): its next try is scheduled. The tries that failed so far.
     pub fn failed(&mut self, key: u64) -> u32 {
-        self.bloom |= Self::bit(key);
+        self.set_bloom(key);
         let e = self.of.entry(key).or_insert((0, 0));
         self.queue.remove(&(e.0, key));
         e.1 += 1;
@@ -53,7 +82,7 @@ impl Backoff {
     /// `key` is to be looked at again in `ticks` ticks, without counting a failure (a texture filled
     /// from the part of its memory that is mapped: read again later, `TexWatch::partial`).
     pub fn after(&mut self, key: u64, ticks: u64) {
-        self.bloom |= Self::bit(key);
+        self.set_bloom(key);
         let e = self.of.entry(key).or_insert((0, 0));
         self.queue.remove(&(e.0, key));
         e.0 = self.now + ticks.max(1);
@@ -63,13 +92,15 @@ impl Backoff {
     /// `key` went through, or is gone: forgotten. The tries that had failed, if any.
     #[inline]
     pub fn done(&mut self, key: u64) -> Option<u32> {
-        if (self.bloom & Self::bit(key)) == 0 {
+        if !self.may_contain(key) {
             return None;
         }
         let (due, tries) = self.of.remove(&key)?;
         self.queue.remove(&(due, key));
         if self.of.is_empty() {
-            self.bloom = 0;
+            self.bloom = [0; 16];
+        } else if self.of.len() <= 64 {
+            self.rebuild_bloom();
         }
         Some(tries)
     }
@@ -209,5 +240,37 @@ mod tests {
         assert_eq!(b.done(5), Some(1));
         assert_eq!(b.done(5), None);
         assert!(b.due(100).is_empty());
+    }
+
+    #[test]
+    fn bloom_filter_keeps_zero_false_negatives_and_low_false_positives() {
+        let mut b = Backoff::default();
+        for i in 0..50u64 {
+            let key = 0x1000_0000u64 + i * 32;
+            if i % 2 == 0 {
+                b.failed(key);
+            } else {
+                b.after(key, 3);
+            }
+        }
+        // Every active key must pass the filter and be returned by `done`.
+        let mut false_pos = 0usize;
+        for probe in 1000..2000u64 {
+            if b.may_contain(0x2000_0000u64 + probe * 32) {
+                false_pos += 1;
+            }
+        }
+        assert!(false_pos < 50, "expected <5% false positives across 1000 probes, got {false_pos}");
+        for i in 0..25u64 {
+            let key = 0x1000_0000u64 + i * 32;
+            assert!(b.done(key).is_some());
+        }
+        for i in 25..50u64 {
+            let key = 0x1000_0000u64 + i * 32;
+            assert!(b.may_contain(key));
+            assert!(b.done(key).is_some());
+        }
+        assert!(b.is_empty());
+        assert!(!b.may_contain(0x1000_0000u64));
     }
 }
