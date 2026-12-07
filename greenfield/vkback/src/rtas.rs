@@ -175,10 +175,19 @@ pub struct RtasStats {
     pub scratch_barriers: u64,
 }
 
-/// Host pool managing immutable BLAS sharing and timeline-deferred acceleration structure cleanup.
+/// Active guest ray-tracing structure SRV slot binding recorded via `write_structure_view`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StructureViewBinding {
+    pub slot: u32,
+    pub guest_va: u64,
+    pub last_seen_frame: u64,
+}
+
+/// Host pool managing immutable BLAS sharing, guest structure-view tracking, and timeline-deferred cleanup.
 #[derive(Debug, Default)]
 pub struct RtasPool {
     immutable_blas: HashMap<BlasKey, BlasEntry>,
+    structure_views: HashMap<u32, StructureViewBinding>,
     retired: Vec<(u64, vk::AccelerationStructureKHR, vk::Buffer, vk::DeviceMemory)>,
     pub scratch_min_alignment: u64,
     pub stats: RtasStats,
@@ -190,6 +199,28 @@ impl RtasPool {
             scratch_min_alignment: scratch_min_alignment.max(128),
             ..Self::default()
         }
+    }
+
+    /// Queries the physical device's minimum AS scratch offset alignment, clamped to at least 128 bytes.
+    pub fn query_min_scratch_alignment(instance: &ash::Instance, phys: vk::PhysicalDevice) -> u64 {
+        let mut as_props = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
+        let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut as_props);
+        unsafe { instance.get_physical_device_properties2(phys, &mut p2) };
+        u64::from(as_props.min_acceleration_structure_scratch_offset_alignment).max(128)
+    }
+
+    /// Records or clears an active guest ray-tracing structure SRV slot binding (`guest_va != 0`).
+    pub fn register_structure_view(&mut self, slot: u32, guest_va: u64, frame: u64) {
+        if guest_va == 0 {
+            self.structure_views.remove(&slot);
+        } else {
+            self.structure_views.insert(slot, StructureViewBinding { slot, guest_va, last_seen_frame: frame });
+        }
+    }
+
+    /// Number of currently tracked non-null guest structure SRV slots.
+    pub fn active_structure_views(&self) -> usize {
+        self.structure_views.len()
     }
 
     /// Whether the active device has `VK_KHR_acceleration_structure` + `VK_KHR_ray_query` enabled
@@ -297,6 +328,31 @@ impl RtasPool {
             }
         }
         self.retired = remaining;
+    }
+
+    /// Destroys all cached immutable BLAS entries and pending retired handles on backend shutdown.
+    ///
+    /// # Safety
+    /// Device must already be idle (`wait_gpu` completed) before calling.
+    pub unsafe fn destroy_all(
+        &mut self,
+        dev: &ash::Device,
+        accel_fn: &ash::khr::acceleration_structure::Device,
+    ) {
+        for (_, entry) in self.immutable_blas.drain() {
+            unsafe {
+                if entry.accel != vk::AccelerationStructureKHR::null() {
+                    accel_fn.destroy_acceleration_structure(entry.accel, None);
+                }
+                if entry.buffer != vk::Buffer::null() {
+                    dev.destroy_buffer(entry.buffer, None);
+                }
+                if entry.memory != vk::DeviceMemory::null() {
+                    dev.free_memory(entry.memory, None);
+                }
+            }
+        }
+        unsafe { self.destroy_retired(dev, accel_fn, u64::MAX) };
     }
 }
 
@@ -426,5 +482,18 @@ mod tests {
             assert_eq!(t_geom.geometry.instances.array_of_pointers, vk::FALSE);
             assert_eq!(t_geom.geometry.instances.data.device_address, 0x9000_0000);
         }
+    }
+
+    #[test]
+    fn structure_view_tracking_registers_updates_and_clears() {
+        let mut pool = RtasPool::new(256);
+        assert_eq!(pool.active_structure_views(), 0);
+        pool.register_structure_view(42, 0xd_605a_9300, 10);
+        pool.register_structure_view(43, 0xd_5f60_f700, 10);
+        assert_eq!(pool.active_structure_views(), 2);
+        pool.register_structure_view(42, 0xd_7000_0000, 12);
+        assert_eq!(pool.active_structure_views(), 2);
+        pool.register_structure_view(42, 0, 13);
+        assert_eq!(pool.active_structure_views(), 1);
     }
 }
