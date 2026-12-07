@@ -387,9 +387,9 @@ fn skip_rr_setting() -> bool {
 }
 
 impl Live {
-    fn can_parallel_lists(&self, count: usize) -> bool {
+    fn can_parallel_lists(&self, count: usize, allow_singleton: bool) -> bool {
         let want = (LIST_THREADS.get() as usize).clamp(1, MAX_LIST_THREADS);
-        count >= 2
+        (count >= 2 || allow_singleton)
             && want > 1
             && self.trace.is_none()
             && self.be.live
@@ -665,9 +665,7 @@ impl Live {
 
         let calls = cl.calls.as_slice();
         if !cl.slot_calls.is_empty() {
-            if let Some(&(s, e)) = self.be.view_heaps.iter().max_by_key(|&&(s, e)| e - s) {
-                self.slot_cache.set_fast_range(s, e);
-            }
+            self.slot_cache.set_fast_ranges(&self.be.view_heaps);
         }
         let slot_pre = {
             let (fast_start, fast_bytes, fast) = self.slot_cache.fast_view();
@@ -1299,7 +1297,8 @@ impl Live {
     /// sub-batches in parallel across `vkback-list*` workers and falling back serially for any
     /// copy/clear/hooked list at its exact submission index.
     pub(super) fn run_whole_lists<'a>(&mut self, items: &[(u64, &'a Arc<ClosedList>)]) {
-        if !self.can_parallel_lists(items.len()) {
+        let singleton_ok = items.len() == 1 && items[0].1.len() >= 64 && items[0].1.par_fb == 0;
+        if !self.can_parallel_lists(items.len(), singleton_ok) {
             if items.len() == 1 {
                 self.be.pf_count("execpar: fallback: singleton (count only)");
             }

@@ -496,9 +496,17 @@ impl Memory {
     /// read-write (`cpu`; a GPU-only view maps nothing), then enter the ones mapped (in order, up to the
     /// first failure) and drop the claim.
     fn map_pieces(&self, block: u64, pieces: &[(usize, u64, u32, u64, OsHandle)], claim: Claim, pool: bool, cpu: bool) -> Result<()> {
+        let mut owned;
+        let work_pieces: &[(usize, u64, u32, u64, OsHandle)] = if cpu && pieces.len() > 1 {
+            owned = pieces.to_vec();
+            coalesce_cpu_pieces(&mut owned);
+            &owned
+        } else {
+            pieces
+        };
         let mut res = Ok(());
-        let mut mapped = if cpu { 0 } else { pieces.len() };
-        for (dst, len, _, chunk_off, handle) in pieces.iter().take_while(|_| cpu) {
+        let mut mapped = if cpu { 0 } else { work_pieces.len() };
+        for (dst, len, _, chunk_off, handle) in work_pieces.iter().take_while(|_| cpu) {
             if let Err(e) = unsafe { os::map_view(handle, *chunk_off, *len, *dst, Prot::ReadWrite) } {
                 res = Err(e);
                 break;
@@ -508,15 +516,35 @@ impl Memory {
         let mut st = self.lock_state();
         let _held = if pool { crate::span!("held pool_view") } else { crate::span!("held view") };
         self.unclaim(&mut st, claim);
-        for (dst, len, chunk, chunk_off, _) in &pieces[..mapped] {
+        let mut run_fixups = Vec::new();
+        let mut book_res = Ok(());
+        for (dst, len, chunk, chunk_off, _) in &work_pieces[..mapped] {
             // A CPU view replaced by a GPU-only one leaves its old CPU mapping behind; the callers unview
             // first (boxon-hle xmem `hide`), so that is our own bookkeeping gone wrong (rule 32).
-            let old = self.carve(&mut st, *dst, *dst + *len as usize, false)?;
+            let (old, left_ms) = match self.carve_with(&mut st, *dst, *dst + *len as usize, false, false) {
+                Ok(v) => v,
+                Err(e) => {
+                    book_res = Err(e);
+                    break;
+                }
+            };
             if !cpu && old.iter().any(|r| r.2) {
                 crate::loud::fail("umem: GPU-only view over a CPU-mapped range (its CPU mapping stays)", || format!("{dst:#x}+{len:#x}"));
             }
-            self.insert_mapping(&mut st, *dst, *len, block, *chunk, *chunk_off, true, cpu, !old.is_empty())?;
+            if let Err(e) = self.insert_mapping_with(&mut st, *dst, *len, block, *chunk, *chunk_off, true, cpu, !old.is_empty(), false) {
+                if let Some(ms) = left_ms {
+                    run_fixups.push(ms);
+                }
+                book_res = Err(e);
+                break;
+            }
+            if let Some(ms) = left_ms {
+                run_fixups.push(ms);
+            }
+            run_fixups.push(*dst);
         }
+        self.flush_run_fixups_with(&mut st, &mut run_fixups, Some(Self::MAX_RUN_BACKWALK));
+        book_res?;
         res
     }
 
@@ -777,6 +805,7 @@ impl Memory {
             }
             if !cpu {
                 let mut res = Ok(());
+                let mut run_fixups = Vec::new();
                 let mut lo = offset;
                 while lo < offset + len {
                     let idx = (lo / cs) as usize;
@@ -785,15 +814,22 @@ impl Memory {
                     let plen = hi - lo;
                     let chunk = st.pools[&pool.0].backing[idx].expect("pool chunk backed above").0;
                     let chunk_off = lo - idx as u64 * cs;
-                    match self.carve(&mut st, dst, dst + plen as usize, false) {
-                        Ok(old) => {
+                    match self.carve_with(&mut st, dst, dst + plen as usize, false, false) {
+                        Ok((old, left_ms)) => {
                             if old.iter().any(|r| r.2) {
                                 crate::loud::fail("umem: GPU-only view over a CPU-mapped range (its CPU mapping stays)", || format!("{dst:#x}+{plen:#x}"));
                             }
-                            if let Err(e) = self.insert_mapping(&mut st, dst, plen, block, chunk, chunk_off, true, false, !old.is_empty()) {
+                            if let Err(e) = self.insert_mapping_with(&mut st, dst, plen, block, chunk, chunk_off, true, false, !old.is_empty(), false) {
+                                if let Some(ms) = left_ms {
+                                    run_fixups.push(ms);
+                                }
                                 res = Err(e);
                                 break;
                             }
+                            if let Some(ms) = left_ms {
+                                run_fixups.push(ms);
+                            }
+                            run_fixups.push(dst);
                         }
                         Err(e) => {
                             res = Err(e);
@@ -802,6 +838,7 @@ impl Memory {
                     }
                     lo = hi;
                 }
+                self.flush_run_fixups_with(&mut st, &mut run_fixups, Some(Self::MAX_RUN_BACKWALK));
                 break res;
             }
             let mut pieces = vec![];
@@ -1121,13 +1158,17 @@ impl Memory {
     /// Runs deferred `set_runs_before` updates in descending address order so rising multi-piece
     /// batches update each predecessor mapping at most once (O(K) instead of O(K^2)).
     fn flush_run_fixups(&self, st: &mut State, fixups: &mut Vec<usize>) {
+        self.flush_run_fixups_with(st, fixups, None);
+    }
+
+    fn flush_run_fixups_with(&self, st: &mut State, fixups: &mut Vec<usize>, max_steps: Option<usize>) {
         if fixups.is_empty() {
             return;
         }
         fixups.sort_unstable();
         fixups.dedup();
         for &at in fixups.iter().rev() {
-            self.set_runs_before_capped(st, at, None);
+            self.set_runs_before_capped(st, at, max_steps);
         }
     }
 

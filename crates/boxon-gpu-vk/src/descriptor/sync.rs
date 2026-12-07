@@ -132,8 +132,12 @@ pub(crate) fn sync_heaps() {
                 page = next;
             }
         }
-        // The marks' runs are short: more of them a job.
+        // The marks' runs are short: more of them a job. Split overly large coalesced spans so 4K
+        // descriptor bursts fan out across all `spread` workers cleanly.
+        const MAX_SYNC_RANGE_BYTES: usize = 128 * 1024;
         coalesce_parts(&mut parts);
+        split_large_parts(&mut parts, MAX_SYNC_RANGE_BYTES, step as usize);
+        split_large_parts(&mut fallback_parts, MAX_SYNC_RANGE_BYTES, step as usize);
         let pages_a_job = if port { pages_a_job.max(parts.len() / 48).max(1) } else { pages_a_job.max(1) };
         // A few pages a thread at a time: read, compared with what was last
         // seen there and sorted out, beside one another (14 ms a frame of one
@@ -477,14 +481,49 @@ fn coalesce_parts(parts: &mut Vec<(usize, usize, bool)>) {
     parts.truncate(write);
 }
 
+/// Splits any coalesced `(from, to, check)` span larger than `max_bytes` into `step`-aligned
+/// chunks so large contiguous dirty ranges parallelize evenly across worker threads.
+fn split_large_parts(parts: &mut Vec<(usize, usize, bool)>, max_bytes: usize, step: usize) {
+    let chunk = max_bytes.max(step).next_multiple_of(step.max(1));
+    if !parts.iter().any(|&(from, to, _)| to.saturating_sub(from) > chunk) {
+        return;
+    }
+    let mut out = Vec::with_capacity(parts.len() + 8);
+    for &(from, to, check) in parts.iter() {
+        let mut cur = from;
+        while cur < to {
+            let next = cur.saturating_add(chunk).min(to);
+            out.push((cur, next, check));
+            cur = next;
+        }
+    }
+    *parts = out;
+}
+
 #[cfg(test)]
 mod tests {
-    use super::coalesce_parts;
+    use super::{coalesce_parts, split_large_parts};
 
     #[test]
     fn coalesce_parts_merges_adjacent_and_overlapping_runs() {
         let mut p = vec![(200, 264, false), (100, 164, false), (132, 200, false), (300, 332, true)];
         coalesce_parts(&mut p);
         assert_eq!(p, vec![(100, 264, false), (300, 332, true)]);
+    }
+
+    #[test]
+    fn split_large_parts_partitions_large_dirty_span_evenly() {
+        const CHUNK: usize = 128 * 1024;
+        let base = 0x1_0000_0000usize;
+        let mut p = vec![(base, base + 1024 * 1024, false), (base + 2 * 1024 * 1024, base + 2 * 1024 * 1024 + 4096, true)];
+        split_large_parts(&mut p, CHUNK, 32);
+        assert_eq!(p.len(), 9);
+        for w in p[..8].windows(2) {
+            assert_eq!(w[0].1, w[1].0);
+            assert_eq!(w[0].1 - w[0].0, CHUNK);
+        }
+        assert_eq!(p[0], (base, base + CHUNK, false));
+        assert_eq!(p[7], (base + 7 * CHUNK, base + 1024 * 1024, false));
+        assert_eq!(p[8], (base + 2 * 1024 * 1024, base + 2 * 1024 * 1024 + 4096, true));
     }
 }

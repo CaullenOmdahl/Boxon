@@ -256,13 +256,27 @@ impl VulkanBackend {
                 };
                 // Lists and setup jobs alike: after umem's queued binds, publishing the serial (`dev::submit_on`).
                 let mut ticket: Option<crate::descjob::Ticket> = None;
-                let mut submit = |cbs: &mut Vec<vk::CommandBuffer>, serial: u64, ticket: &mut Option<crate::descjob::Ticket>| {
-                    if cbs.is_empty() {
+                type PendingBatch = (Vec<vk::CommandBuffer>, Vec<std::sync::Arc<crate::tape::Batch>>);
+                let mut pending_batches: Vec<PendingBatch> = Vec::new();
+                let mut submit = |cbs: &mut Vec<vk::CommandBuffer>, pending: &mut Vec<PendingBatch>, serial: u64, ticket: &mut Option<crate::descjob::Ticket>| {
+                    if pending.is_empty() && cbs.is_empty() {
                         return;
                     }
-                    // The descriptor bytes these read, made aside (`descjob`): the latest round is enough.
+                    // The descriptor bytes these read, made aside (`descjob`): wait before resolving
+                    // taped command buffers so worker recording/descriptor copies overlap.
                     if let Some(t) = ticket.take() {
                         t.wait();
+                    }
+                    for (mut c, tapes) in pending.drain(..) {
+                        if !tapes.is_empty() {
+                            let t0 = std::time::Instant::now();
+                            crate::tape::resolve(&mut c, &tapes);
+                            add(1, t0);
+                        }
+                        cbs.extend(c);
+                    }
+                    if cbs.is_empty() {
+                        return;
                     }
                     let t0 = std::time::Instant::now();
                     let r = dev::submit_on(&dev, queue, mem.as_deref(), cbs, Some((timeline, serial)), vk::Fence::null());
@@ -275,11 +289,8 @@ impl VulkanBackend {
                 };
                 for j in jobs {
                     match j {
-                        Job::Batch(mut c, s, t, tapes) => {
-                            let t0 = std::time::Instant::now();
-                            crate::tape::resolve(&mut c, &tapes);
-                            add(1, t0);
-                            cbs.extend(c);
+                        Job::Batch(c, s, t, tapes) => {
+                            pending_batches.push((c, tapes));
                             serial = serial.max(s);
                             if t.is_some() {
                                 ticket = t;
@@ -287,7 +298,7 @@ impl VulkanBackend {
                         }
                         // What came before it goes first (one submission), then the call.
                         Job::Call(f) => {
-                            submit(&mut cbs, serial, &mut ticket);
+                            submit(&mut cbs, &mut pending_batches, serial, &mut ticket);
                             let t0 = std::time::Instant::now();
                             f();
                             calls += 1;
@@ -295,7 +306,7 @@ impl VulkanBackend {
                         }
                     }
                 }
-                submit(&mut cbs, serial, &mut ticket);
+                submit(&mut cbs, &mut pending_batches, serial, &mut ticket);
                 let mut g = umem::lockwait::lock(&st.0).unwrap_or_else(|p| p.into_inner());
                 g.pending -= n;
                 g.submits += submits;
