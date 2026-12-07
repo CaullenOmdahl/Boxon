@@ -124,7 +124,7 @@ wave arrival counters with double-buffered slots and a bounded wait.
 
 The per-lane form is wrong for a program that reads or writes a named
 lane (`v_readlane`, `v_writelane`) where its lanes branch differently
-(#225). Those instructions ignore EXEC on the console and a wave runs a loop
+(upstream #225). Those instructions ignore EXEC on the console and a wave runs a loop
 while any lane does. Per lane, a lane that left a loop or skipped a branch
 is not there to be read or written, and never sees scalars set inside.
 Measured before the change: a loop lane t runs t times, reading lane L in

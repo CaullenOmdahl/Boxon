@@ -1,8 +1,7 @@
 # greenfield / umem: title memory that is GPU memory
 
 Standalone native Linux library (no Wine). Own Cargo workspace; not part of the
-main workspace. Build/test: `cargo +1.98.1 test --offline -j 6`; GPU tests go
-through `tools/lock.sh gpu` (see "Tests").
+main workspace. Build/test inside `greenfield/`: `cargo test` (see "Tests" below).
 
 ## Model
 
@@ -121,15 +120,13 @@ BO, exports a dma-buf, and mmaps it MAP_FIXED over ranges committed through `Vir
   mmapped over two `VirtualAlloc(MEM_COMMIT, RW)` ranges succeeds at exactly those addresses; writes via one range are seen via the
   other; `VirtualQuery` still says committed RW; `VirtualProtect` RO and back keeps data; `VirtualFree` of the first leaves
   the second intact. Raw syscalls (ioctl, mmap) from the .so are not trapped, because it is Linux code, not PE code.
-- Next step: link `umem` (the Rust library) into `umem-unix` and make the table entries commit/view/unview/decommit/protect/pool_*,
-  returning GPU addresses to the PE side. The Vulkan device inside the Wine process has to be the same one the D3D12
-  layer uses (or share dma-bufs with it).
+- **Live integration.** `umem` is linked into `greenfield/wine/vkback-unix` (`libvkback_unix.so`) and drives the default `BOXON_BACKEND=vulkan` Direct Vulkan backend, sharing the same Vulkan device with `vkback`.
 
-## The title's page pool on umem (`BOXON_UMEM_POOL=1`, branch greenfield/umem-pool)
+## The title's page pool on umem (`BOXON_UMEM_POOL`)
 
 No umem API change: it uses `create_pool` / `pool_view` / `unview` / `pool_release` (OP 11/12/8/13) as they are.
-Code: `crates/boxon-hle/src/modules/umem.rs` (pool part) and `xmem.rs` (`show_pool`, `hide`, `Section::pool`).
-- One umem pool of 64 GiB of offsets, GTT cached (chunks first shown write-combined go to VRAM since the merge of test-1129b), chunks of `BOXON_UMEM_POOL_CHUNK_MB`
+Code: `crates/boxon-hle/src/modules/vk_hle/umem.rs` and `crates/boxon-hle/src/modules/xmem.rs`.
+- One umem pool of 64 GiB of offsets, GTT cached (chunks first shown write-combined go to VRAM), chunks of `BOXON_UMEM_POOL_CHUNK_MB`
   (default 4) backed on the first view. Each `XMemAllocatePhysicalPages` allocation gets a chunk-aligned range of
   offsets of its own; the range is released (BOs freed, `pool_release`) when its section object drops, i.e. when every
   page is freed AND no view shows one. No page is handed out twice before that, so new pages read zeros.
@@ -144,11 +141,10 @@ Code: `crates/boxon-hle/src/modules/umem.rs` (pool part) and `xmem.rs` (`show_po
   `boxon_gpu_vk::title_memory_beside`) go through a window: a 64 GiB reservation where pool offset o is at window + o,
   pages `pool_view`ed there on first use.
 - GPU side: every pool view is bound into the windows at its title address (the pool window's own views too).
-- RAM: the title maps nearly all its physical pages into views at load (7.1 GB of chunks backed within 20 s), and a
-  GTT BO is resident from allocation, so lazy chunks save little. `BOXON_UMEM_POOL_MAX_MB` (default 4096) leaves
-  allocations past it on sections; in the title that takes the 712 + 188 MB allocations and leaves the 6236 MB one out.
-- Lifetime for a future live backend: `pool_release` frees at once; the backend must make release wait for the last
-  submission that used the range (not done; the D3D12 path does not read umem through the GPU).
+- RAM: titles map nearly all physical pages into views at load, and a GTT BO is resident from allocation, so lazy chunks
+  save little. `BOXON_UMEM_POOL_MAX_MB` (default 4096) bounds total pool backing and leaves larger allocations on sections.
+- Lifetime: `vkback` orders `pool_release` / decommit against in-flight submissions via timeline tracking so freed BOs wait
+  for the last GPU submission that referenced them.
 
 ## Design decisions
 
@@ -172,7 +168,7 @@ Code: `crates/boxon-hle/src/modules/umem.rs` (pool part) and `xmem.rs` (`show_po
   mapped there is replaced. commit refuses ranges overlapping our own mappings. decommit/pool_release/unview
   assume the GPU is done with the memory.
 
-## Tests (all native; GPU ones via `tools/lock.sh gpu ...`)
+## Tests (all native)
 
 `tests/gpu.rs` (9): round trips per kind (CPU write -> GPU copy -> read through same + other view, GPU fill ->
 CPU read), views/re-point/unview/decommit/recommit, `gpu_address_of` boundaries, multi-extent + chunk reuse,
@@ -191,24 +187,9 @@ Timings (release, RX 9070 XT, 64 KiB view, default 64 MiB chunks):
 | CPU read | 0.01 | 38-82 | 0.18 |
 (GTT commit cost is the kernel populating pages; it is paid at commit, not first touch.)
 
-## Open problems for running inside Wine
+## Remaining Architectural Constraints (Wine / RADV)
 
-- Wine's range must be committed (VirtualAlloc MEM_COMMIT RW) first; our MAP_FIXED over it makes Wine's view of
-  the pages inconsistent (its own protection bookkeeping, `VirtualQuery`, VirtualProtect, decommit by the title
-  all go through ntdll, not through `protect`/`unview`). Needs a ntdll-side hook or unix-lib calls on every
-  NtProtectVirtualMemory / NtFreeVirtualMemory for tracked ranges.
-- Wine's virtual-memory allocator and our mappings must agree on who owns an address; `commit` replaces mappings
-  blindly. Wine may also use address ranges reserved with PROT_NONE and its own `mmap` flags (placeholder tracking).
-- Fork/exec and `MAP_SHARED` dma-buf mappings across wineserver (it never maps title memory: fine) and
-  core-dump/ptrace behaviour of VRAM mappings (reads are 0.01 GB/s; debuggers/crash dumps will crawl).
-- Memory-type constraint: the amdgpu dma-buf mmap of VRAM BOs is only fast for write (22 GB/s). Title code
-  doing read-modify-write or memcpy-from on Vram kinds is catastrophically slow; the attribute mapping must
-  be right, and 0x801-style blocks must never be CPU-read.
-- Sparse mode: bind is synchronous and ~16 us; need batching or an async bind queue with timeline semaphores to
-  order against rendering; unmeasured shader-side speed; address limit < 2^40; PRT bit constant must be read at runtime.
-- GTT-cached commit cost (2.5 ms per 64 MiB) suggests committing pool chunks ahead in a background thread.
-- Freeing memory still referenced by in-flight GPU work is the caller's problem (needs fence/timeline tracking
-  from the backend); chunk free is immediate.
-- VRAM budget: `vram_headroom`/spill thresholds untuned against the real 10-11 GB working set; no eviction or
-  demotion of existing VRAM blocks to GTT (only new commits spill).
-- 4 KiB alignment of commits within shared chunks may fragment GPU TLB/page fragments; 64 KiB used for >= 64 KiB.
+- **Wine VM bookkeeping:** `MAP_FIXED` dma-buf mappings replace Wine's backing over `VirtualAlloc` ranges; `VirtualProtect` / `VirtualFree` / placeholder tracking must remain coordinated between `ntdll` and `umem` so title protection changes do not desynchronize.
+- **ptrace / core-dump VRAM reads:** amdgpu dma-buf CPU reads of ReBAR VRAM are ~0.01 GB/s, so debuggers or full core dumps reading tracked VRAM ranges will stall.
+- **Memory-type constraint:** amdgpu dma-buf mmaps of VRAM BOs are fast only for writes (~22 GB/s). Title code doing CPU read-modify-write or `memcpy` reads on `Vram` allocations is very slow, so `0x801`-style allocations must stay GPU-only or GTT-backed if CPU-read.
+- **Sparse address ceiling & eviction:** Title addresses must remain `< 2^40` (`VA + device_bias()`), and VRAM spill currently redirects new allocations to GTT-WC rather than evicting or demoting existing VRAM blocks.

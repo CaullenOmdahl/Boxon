@@ -28,36 +28,39 @@ flowchart TB
 ## Phased Roadmap
 
 ### Phase 1 — Clean Platform Separation & Metadata (`P2`)
-1. **External Runtime Configuration & Module Extension Hooks (`#43`):**
+1. **External Runtime Configuration & Module Extension Hooks (`#43` — *Implemented*):**
    - Isolate optional declarative `TitleProfile` metadata and `ConfigSchema` module extension tabs under `crates/boxon-game` keyed by `(title_id, pe_blake3)`.
    - Guarantee core `boxon-loader`, `vkback`, and `apps/boxon-gui` contain zero hardcoded target addresses or engine-specific schemas.
-2. **`MicrosoftGame.config` Discovery & Multi-Year GDK Coverage (`#44`):**
+2. **`MicrosoftGame.config` Discovery & Multi-Year GDK Coverage (`#44` — *In Progress*):**
    - Parse `MicrosoftGame.config` automatically from unpacked workload directories (Title ID, SCID, display name, splash/logo assets, executables, console tier hints).
    - Expand `xgameruntime` COM `IID` / vtable coverage across `2020–2026` GDK SDK generations, plus offline stubs and structured missing-`IID` diagnostics for `XSAPI` / `Xbl*`, `Party`, `GameChat2`, and `XAccessibility`.
-3. **Generic D3D12.X Benchmark Harness & Structured `XGameSave` Inspector (`#40`):**
-   - Scope `benchmarks.sqlite` tables (`workloads`, `runs`, `frames`) by `(title_id, workload_key)`, with a `boxon-bench sweep` matrix runner across D3D12.X and homebrew workloads.
-   - Standardize structured `XGameSave` container inspection (`inspect-saves`, `import-save`) with pluggable per-`title_id` metadata formatter traits.
+3. **Generic D3D12.X Benchmark Harness & Structured `XGameSave` Inspector (`#40` — *In Progress*):**
+   - Scope benchmark runners (`apps/boxon-bench`) and telemetry logs by `(title_id, workload_key)` across D3D12.X and homebrew workloads, following [release-benchmark-policy.md](release-benchmark-policy.md).
+   - Standardize structured `XGameSave` container inspection (`apps/boxon-save-tool`: `inspect-saves`, `import-save`) with pluggable per-`title_id` metadata formatter traits.
 
-### Phase 2 — Native Windows Parity (`P1` / `P2`)
-1. **Native Windows Vulkan Backend (`#30`):**
+### Phase 2 — Direct Vulkan & Native Windows Parity (`P1` / `P2`)
+1. **Direct Vulkan Linux Runtime (`BOXON_BACKEND=vulkan` — *Implemented*):**
+   - Execute `D3D12.X` workloads directly through `umem` (`dma-buf` zero-copy unified memory), `vkshader` (RDNA2/DXIL → SPIR-V), `libvkback_unix.so`, and parallel `vkback` command/descriptor recording (`execpar` + `tape` + `SlotPrepPool` + `descjob`).
+2. **D3D12 Parity & Heap Limits (`#31`, `#32`, `#33` — *Implemented*):**
+   - Handle `>1,000,000` direct-indexed `ResourceDescriptorHeap` views and `>2,048` sampler heaps ([view-heap-limit.md](view-heap-limit.md)), backport `vkback` UI/descriptor/readback fixes to `crates/boxon-gpu`, and validate with synthetic PE test fixtures.
+3. **Native Windows Vulkan Backend (`#30` — *Planned*):**
    - Support native `VirtualAlloc2` unified memory + `VK_EXT_external_memory_host` + in-process `vkback` bridge on Windows 10/11 (zero Wine/Proton required on Windows).
-2. **D3D12 Parity & Heap Limits (`#31`, `#32`, `#33`):**
-   - Handle `>1,000,000` direct-indexed `ResourceDescriptorHeap` views and `>2,048` sampler heaps, backport `vkback` UI/descriptor/readback fixes to `crates/boxon-gpu`, and use synthetic PE test fixtures.
 
-### Phase 3 — Developer Runtime & Workload Launcher GUI (`#42`, `P3`)
-1. **Launcher Shell (`apps/boxon-gui`):**
-   - Lightweight native Rust UI (`eframe`/`egui` over Vulkan/wgpu) running as a parent controller that spawns `boxon run` as an isolated child workload process for clean restarts, live log streaming, and GPU-fault recovery.
-2. **Core Launcher Capabilities:**
+### Phase 3 — Developer Runtime & Workload Launcher GUI (`#42` — *In Progress*, `P3`)
+1. **Launcher Shell (`apps/boxon-gui` — *In Progress*):**
+   - Multi-title desktop GUI built with **Tauri 2** (Rust backend + web frontend) acting as a parent controller that spawns `boxon run` as an isolated child workload process for clean restarts, live log streaming, and GPU-fault recovery.
+2. **Core Launcher Capabilities (*In Progress*):**
    - **Workload Library:** Scan user workload directories via `MicrosoftGame.config`, display Title ID / GDK generation / compatibility status / runtime stats, and trigger 1-click per-workload `boxon warm` shader pre-compilation.
    - **Global + Per-Workload Settings Inheritance (`boxon.toml` + `profiles/<title_id>.toml`):** Configure Backend (`Vulkan`/`D3D12`), Console Tier (`Series X`/`Series S`), Resolution, Render Scale, Upscaler, FPS Cap, Present Mode, AF/CAS, Streaming Budget, Display / Gamescope, `BOXON_XUID` (`#39`), and advanced developer overrides.
    - **Extensions & Hooks Tab:** Declarative toggle cards generated from optional external `TitleProfile` / `ConfigSchema` manifests.
    - **Universal `XGameSave` & Benchmark Tabs:** Container browser/backup/import/export and per-workload FPS / frame-time / VRAM / draw-count comparison charts.
-3. **Single-Artifact Distribution:**
+3. **Single-Artifact Distribution (*Planned*):**
    - **Windows:** Single standalone `boxon.exe` (post-`#30`).
-   - **Linux / SteamOS:** Self-contained AppImage / Flatpak bundling `boxon-release.exe` + `libvkback_unix.so` (`#34`) with automatic Proton/Wine runtime detection.
+   - **Linux / SteamOS:** Self-contained AppImage / Flatpak bundling `boxon.exe` + `libvkback_unix.so` with automatic Proton/Wine runtime detection.
 
 ### Phase 4 — D3D12.X Hardware Breadth (`#45`, `P3`)
-1. **Hardware Ray Tracing (`DXR 1.1`):** Translate Scarlett GPU BVH structures (`BuildRaytracingAccelerationStructure` / `image_bvh64_intersect_ray`) to `VK_KHR_acceleration_structure` + `VK_KHR_ray_query`.
-2. **Mesh Shaders, VRS & Sampler Feedback:** Complete `vkshader` + `vkback` support for `DispatchMesh`, Variable Rate Shading, and sampler feedback tiers.
-3. **Hardware Video & Audio Offload:** Implement `ID3D12VideoDecodeCommandList` (HEVC / VP9 / AV1) and hardware `XMA2` / Opus decoding paths.
-4. **Virtual Package & Host VFS I/O:** Read-only virtual package/content mounting and `XPackageMount` host VFS directory mapping without redundant asset duplication.
+1. **Ray Tracing (`DXR 1.1` — *Software Lowering Implemented / Hardware Acceleration Planned*):**
+   - Software RDNA2 BVH ray-tracing instruction lowering (`rt_enabled = true`) runs on Direct Vulkan (`vkback` + `vkshader`). Native hardware acceleration via `VK_KHR_acceleration_structure` + `VK_KHR_ray_query` for `BuildRaytracingAccelerationStructure` / `image_bvh64_intersect_ray` is planned.
+2. **Mesh Shaders, VRS & Sampler Feedback (*In Progress*):** Complete `vkshader` + `vkback` support for `DispatchMesh` (implemented), Variable Rate Shading, and sampler feedback tiers.
+3. **Hardware Video & Audio Offload (*Planned*):** Implement `ID3D12VideoDecodeCommandList` (HEVC / VP9 / AV1) and hardware `XMA2` / Opus decoding paths.
+4. **Virtual Package & Host VFS I/O (*Planned*):** Read-only virtual package/content mounting and `XPackageMount` host VFS directory mapping without redundant asset duplication.

@@ -9,16 +9,17 @@
                                                     ▼
                                          cache_dir: converted data
                                                     │
- D3D12.X binary ─► boxon-loader ───────► target code (native x86-64)
-                    prepare, map, bind      │ imports
-                                            ▼
-                                         boxon-hle ──── host Windows (shared APIs)
-                                            │ D3D12.X
-                                            ▼
-                                         boxon-gpu ───► host D3D12
-                                            │ shaders at pipeline creation
-                                            ▼
-                                         boxon-shader ◄─► cache_dir
+ apps/boxon-gui ──► apps/boxon ──► boxon-loader ──► target code (native x86-64)
+                    (CLI runner)    prepare, bind       │ imports
+                                                        ▼
+                                                     boxon-hle ──── host Windows / Wine
+                                                        │ D3D12.X + XMem*
+                        ┌───────────────────────────────┴───────────────────────────────┐
+                        ▼ Direct Vulkan (default)                                       ▼ D3D12 Oracle
+        boxon-gpu-vk + umem (sparse dma-buf)                                    boxon-gpu + boxon-shader
+                        │ Wine unixlib (libvkback_unix.so)                              │ Host D3D12 / SM 6.6
+                        ▼                                                               ▼
+        vkback + vkshader (SPIR-V) ──► Linux RADV                               vkd3d-proton ──► Linux RADV
 ```
 
 Shaders are translated when the title creates a pipeline, from the bytes it
@@ -33,12 +34,20 @@ Converting them ahead of time from files is only a warm-up.
 | `boxon-pe` | read-only PE32+ and import-library analysis |
 | `boxon-loader` | prepare, map, bind and start the title image |
 | `boxon-hle` | console API implementations, host pass-through policy |
-| `boxon-gpu` | D3D12.X objects, command lists and GPU memory → host D3D12 |
-| `boxon-shader` | Xbox shader containers → host shaders |
-| `boxon-formats` | the GPU's texture layouts (sizes, tiling, detiling), audio codecs; planned: BCPack |
+| `boxon-gpu` | D3D12.X objects, command lists and GPU memory → host D3D12 (reference oracle) |
+| `boxon-gpu-vk` | D3D12.X → Direct Vulkan bridge and live command stream integration |
+| `boxon-shader` | Xbox shader containers → host DXIL |
+| `boxon-formats` | GPU texture layouts (sizes, tiling, detiling), audio codecs, and BCPack decoding |
 | `boxon-pipeline` | converter trait, content-addressed cache |
-| `boxon-game` | Title-specific formats, build identities, and compatibility hooks |
+| `boxon-game` | optional external runtime configuration & fail-open profile hooks keyed by `(title_id, pe_blake3)` |
+| `greenfield/umem` | sparse `dma-buf` zero-copy unified memory manager |
+| `greenfield/vkback` | Direct Vulkan 1.3 renderer, parallel list/descriptor execution, and capture replay |
+| `greenfield/vkshader` | RDNA2 ISA & Xbox DXIL → SPIR-V compiler |
+| `greenfield/frame`, `vicrec` | frame capture/analysis and deterministic replay tooling |
+| `greenfield/wine/vkback-unix` | Wine unixlib transport (`libvkback_unix.so`) |
 | `apps/boxon` | command-line front end |
+| `apps/boxon-gui` | multi-title Tauri 2 desktop launcher GUI |
+| `apps/boxon-bench`, `boxon-save-tool` | benchmark sweep runner and `XGameSave` utility |
 | `xtask` | asset-policy check, git hooks |
 | `tests/fixtures/hle-probe` | a stand-in "title" (our own code) for loader tests |
 

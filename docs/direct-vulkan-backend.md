@@ -1,7 +1,7 @@
 # Direct Vulkan Host Backend (`BOXON_BACKEND=vulkan`)
 
-> **Status:** Active Implementation (`main` / `perf/vkback-sparse-refresh`)  
-> **Scope:** `crates/boxon-gpu`, `crates/boxon-hle`, `crates/boxon-shader`, `greenfield/` (`vkback`, `umem`, `frame`, `vicrec`, `wine/vkback-unix`)
+> **Status:** Active Default Backend (`main`)  
+> **Scope:** `crates/boxon-gpu-vk`, `crates/boxon-gpu`, `crates/boxon-hle`, `crates/boxon-shader`, `greenfield/` (`vkback`, `umem`, `vkshader`, `frame`, `vicrec`, `wine/vkback-unix`)
 
 ## 1. Objective
 
@@ -34,15 +34,18 @@ This architecture grafts the Linux-native Vulkan renderer (`greenfield/vkback`),
    - `d3d12` preserves Boxon's full `host.rs` + `thin.rs` + `shadow.rs` + `descriptor/host.rs` D3D12 pipeline with zero behavior change.
    - `vulkan` activates `umem` (in `boxon-hle`) and `vklive`/`record` (in `boxon-gpu`), routing title memory and GPU commands straight to `libvkback_unix.so`.
 2. **Boxon optimizations layered onto `vkback` + `umem`:**
-   - **Negative/non-view descriptor slot caching (`greenfield/vkback/src/live/slots.rs`):** Caches both valid resolved descriptors and non-view slots by slot write generation instead of re-decoding ~11.5k non-view slots every frame.
-   - **Sparse bind coalescing (`greenfield/umem/src/binds.rs`):** Merges contiguous VA + BO-offset sparse memory mappings into coalesced `VkSparseMemoryBind` ranges and batched `vkQueueBindSparse` flushes.
+   - **Parallel command-list & tape recording (`execpar` + `tape`):** Multi-threaded D3D12.X command-list translation and parallel Vulkan command-buffer emission off the renderer thread, with narrowed `SyncScopes` barriers and triple-buffered present rings.
+   - **Parallel bindless descriptor resolution (`SlotPrepPool` + `descjob`):** 12-thread descriptor preparation across `>1M` bindless slots with 4-way sharded descriptor writes, key-only diffing, zero-write null/stale-slot elision, and negative/non-view slot caching (`greenfield/vkback/src/live/slots.rs`).
+   - **Zero-copy unified memory (`umem`):** Sparse `dma-buf` VA allocation with outside-lock chunk creation, coalesced sparse bind ranges (`greenfield/umem/src/binds.rs`), lock-free host range caching, and ReBAR upload heaps.
+   - **RDNA2 / DXIL → SPIR-V compiler (`vkshader`):** Wave-wide `v_readlane_b32` lowering with zero `kept_per_lane` spills, 2-bank ping-pong LDS, vectorized SMEM, and a `2 GiB`-capped `VkPipelineCache`.
+   - **VRAM-aware residency & async streaming:** Lifetime-split arena pools with hysteresis, batched GPU detile dirty-texture refills, and optional async compute/transfer queue offload (`VKB_ASYNC_QUEUES`).
    - **Deterministic replay & UAV buffer capture (`boxon-hle/src/modules/gameinput.rs`, `boxon-gpu/src/capture.rs`):** Frame-paced replay clock (`BOXON_INPUT_FRAME_PACED`), in-engine auto-gate (`BOXON_INPUT_AUTO_GATE_DRAWS`), and `wantall` buffer capture (`BOXON_CAPTURE_BUFFERS`).
 
 ---
 
 ## 3. Code & Artifact Layout
 
-- All build artifacts live outside `~/Documents/` (e.g., `~/.cache/cargo-target/boxon-vulkan` and `~/.cache/boxon-vulkan/bin/`).
+- Build targets and runtime artifacts default to cache directories outside the repository tree (e.g., `~/.cache/cargo-target/boxon-vulkan` and `~/.cache/boxon-vulkan/bin/`).
 - Helper build scripts:
   - `tools/build-dxil-probe.sh` — compiles `dxil-spirv` + `dxil-probe` into `~/.cache/boxon-vulkan/bin/dxil-probe`.
   - `tools/build-boxon-vulkan.sh` — builds `boxon.exe` (diag & release), `libvkback_unix.so`, `vk-store`, `translate-dir`, and `rect-gs` into `~/.cache/boxon-vulkan/bin/`.
