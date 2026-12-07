@@ -4,7 +4,7 @@
 
 use super::*;
 
-const PARALLEL_SLOTS_MIN: usize = 128;
+const PARALLEL_SLOTS_MIN: usize = 512;
 const MAX_PREP_THREADS: usize = 12;
 const MAX_PREP_WORKERS: usize = MAX_PREP_THREADS - 1;
 
@@ -123,7 +123,7 @@ impl Live {
                 && self.be.slot_dbg.is_empty()
             {
                 let avail = std::thread::available_parallelism().map_or(MAX_PREP_THREADS, |n| n.get()).clamp(2, MAX_PREP_THREADS);
-                let threads = (slots.len() / 128).clamp(2, avail);
+                let threads = (slots.len() / 512).clamp(2, avail);
                 let fast_aside = self.be.can_fast_aside_buf();
                 self.be.stride_zeros_owed();
                 let tp = crate::tick::Tick::now();
@@ -141,6 +141,7 @@ impl Live {
                         held_from: &self.be.held_from,
                         images: &self.be.images,
                         views: &self.be.views,
+                        nulls: &self.be.nulls,
                         partial_min_lod: &self.be.life.partial_min_lod,
                         read_hooks: &self.be.read_hooks,
                         image_slots: &self.be.image_slots,
@@ -206,6 +207,7 @@ impl Live {
         let total_fb_uav_depth: usize = chunks.iter().map(|c| c.fb_uav_depth).sum();
         let total_fb_uav_target: usize = chunks.iter().map(|c| c.fb_uav_target).sum();
         let total_fb_uav_no_view: usize = chunks.iter().map(|c| c.fb_uav_no_view).sum();
+        let total_fb_uav_no_placed: usize = chunks.iter().map(|c| c.fb_uav_no_placed).sum();
         let total_fb_uav_other: usize = chunks.iter().map(|c| c.fb_uav_other).sum();
         let total_fb_tex_miss: usize = chunks.iter().map(|c| c.fb_tex_miss).sum();
         let total_fb_buf_no_idx: usize = chunks.iter().map(|c| c.fb_buf_no_idx).sum();
@@ -223,6 +225,7 @@ impl Live {
         self.be.pf_count_n("slots: fb_uav_depth (count only)", total_fb_uav_depth as u64);
         self.be.pf_count_n("slots: fb_uav_target (count only)", total_fb_uav_target as u64);
         self.be.pf_count_n("slots: fb_uav_no_view (count only)", total_fb_uav_no_view as u64);
+        self.be.pf_count_n("slots: fb_uav_no_placed (count only)", total_fb_uav_no_placed as u64);
         self.be.pf_count_n("slots: fb_uav_other (count only)", total_fb_uav_other as u64);
         self.be.pf_count_n("slots: fb_tex_miss (count only)", total_fb_tex_miss as u64);
         self.be.pf_count_n("slots: fb_buf_no_idx (count only)", total_fb_buf_no_idx as u64);
@@ -284,7 +287,7 @@ impl Live {
                         self.slot_cache.insert_at(addr, cache_idx, words);
                     }
                     ChunkItem::Tex { addr, fidx, cache_fast, words, resource, image, view, srv, known_placed, clamped } => {
-                        if !known_placed {
+                        if !known_placed && resource != 0 {
                             self.obj(resource, seq);
                         }
                         if let Some(cache) = self.be.commit_resolved_texture_slot(
@@ -820,6 +823,7 @@ mod tests {
     use frame::views::{VIEW_TAG, View};
 
     static EMPTY_GONE: std::sync::LazyLock<crate::fx::HashSet<u64>> = std::sync::LazyLock::new(crate::fx::HashSet::default);
+    static EMPTY_NULLS: std::sync::LazyLock<HashMap<(u32, bool), (crate::Img, ash::vk::ImageView)>> = std::sync::LazyLock::new(HashMap::default);
 
     #[test]
     fn caches_views_notaview_and_stale_only() {
@@ -934,6 +938,7 @@ mod tests {
             held_from: &held_from,
             images: &images,
             views: &views,
+            nulls: &EMPTY_NULLS,
             partial_min_lod: &partial_min_lod,
             read_hooks: &read_hooks,
             image_slots: &image_slots,
@@ -1033,6 +1038,7 @@ mod tests {
             held_from: &held_from,
             images: &images,
             views: &views,
+            nulls: &EMPTY_NULLS,
             partial_min_lod: &partial_min_lod,
             read_hooks: &read_hooks,
             image_slots: &image_slots,
@@ -1103,6 +1109,7 @@ mod tests {
             held_from: &held_from,
             images: &images,
             views: &views,
+            nulls: &EMPTY_NULLS,
             partial_min_lod: &partial_min_lod,
             read_hooks: &read_hooks,
             image_slots: &image_slots,
@@ -1230,6 +1237,7 @@ mod tests {
             held_from: &held_from,
             images: &images,
             views: &views,
+            nulls: &EMPTY_NULLS,
             partial_min_lod: &partial_min_lod,
             read_hooks: &read_hooks,
             image_slots: &image_slots,
@@ -1321,6 +1329,7 @@ mod tests {
             held_from: &held_from,
             images: &images,
             views: &views,
+            nulls: &EMPTY_NULLS,
             partial_min_lod: &partial_min_lod,
             read_hooks: &read_hooks,
             image_slots: &image_slots,
@@ -1411,6 +1420,7 @@ mod tests {
             held_from: &held_from,
             images: &images,
             views: &views,
+            nulls: &EMPTY_NULLS,
             partial_min_lod: &partial_min_lod,
             read_hooks: &read_hooks,
             image_slots: &image_slots,
@@ -1490,6 +1500,7 @@ mod tests {
             held_from: &held_from,
             images: &images,
             views: &views,
+            nulls: &EMPTY_NULLS,
             partial_min_lod: &partial_min_lod,
             read_hooks: &read_hooks,
             image_slots: &image_slots,
@@ -1560,6 +1571,7 @@ mod tests {
             held_from: &held_from,
             images: &images,
             views: &views,
+            nulls: &EMPTY_NULLS,
             partial_min_lod: &partial_min_lod,
             read_hooks: &read_hooks,
             image_slots: &image_slots,
@@ -1611,5 +1623,130 @@ mod tests {
         // `cache_words_for` preserves `VIEW_TAG` words for GoneBuf entries (never NON_VIEW_WORDS).
         assert_eq!(cache_words_for(w_srv), w_srv);
         assert_eq!(cache_words_for(w_uav), w_uav);
+    }
+
+    #[test]
+    fn zero_and_gone_texture_uav_views_resolve_in_workers() {
+        let heap_start = 0x1_0000_0000u64;
+        let heap_slots = 64u32;
+        let heap_end = heap_start + u64::from(heap_slots) * 32;
+        let mut cache = crate::slotcache::SlotCache::default();
+        cache.set_fast_range(heap_start, heap_end);
+        let mut desc = [0u32; 10];
+        desc[1] = 4; // Texture2D
+
+        let mut table = ViewTable::default();
+        table.entries.push((View::Unordered { resource: 0, desc: Some(desc), counter: 0 }, 1));
+        table.entries.push((View::Unordered { resource: 0xBEEF, desc: Some(desc), counter: 0 }, 2));
+
+        let buffers = HashMap::default();
+        let mut gone_ids = crate::fx::HashSet::default();
+        gone_ids.insert(0xBEEFu64);
+        let stale_words = HashMap::default();
+        let placed_ids = HashMap::default();
+        let targets_at = std::collections::BTreeMap::new();
+        let held_from = HashMap::default();
+        let images = HashMap::default();
+        let views = HashMap::default();
+        let partial_min_lod = std::collections::HashMap::new();
+        let null_vk_img: ash::vk::Image = ash::vk::Handle::from_raw(0x1111);
+        let null_vk_view: ash::vk::ImageView = ash::vk::Handle::from_raw(0x2222);
+        let null_img = crate::Img {
+            image: null_vk_img,
+            mem: ash::vk::DeviceMemory::null(),
+            desc: ResourceDesc {
+                dimension: 3,
+                alignment: 0,
+                width: 1,
+                height: 1,
+                depth_or_array: 1,
+                mips: 1,
+                format: 28,
+                samples: 1,
+                quality: 0,
+                layout: 0,
+                flags: 4,
+            },
+            fmt: ash::vk::Format::R8G8B8A8_UNORM,
+            bpp: 4,
+            layers: 1,
+            mips: 1,
+            depth: false,
+            base: 0,
+        };
+        let mut nulls = HashMap::default();
+        nulls.insert((4u32, true), (null_img, null_vk_view));
+
+        let read_hooks = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let image_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let non_null_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let buffer_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let view_heaps = vec![(heap_start, heap_end)];
+        let snap = SlotPrepSnap {
+            slot_cache: cache.snap(),
+            stale_words: &stale_words,
+            table: &table,
+            view_heaps: &view_heaps,
+            buffers: &buffers,
+            gone_ids: &gone_ids,
+            placed_ids: &placed_ids,
+            targets_at: &targets_at,
+            held_from: &held_from,
+            images: &images,
+            views: &views,
+            nulls: &nulls,
+            partial_min_lod: &partial_min_lod,
+            read_hooks: &read_hooks,
+            image_slots: &image_slots,
+            non_null_slots: &non_null_slots,
+            buffer_slots: &buffer_slots,
+            instance: None,
+            phys: ash::vk::PhysicalDevice::null(),
+            heap_slots,
+            strides_cap: u64::from(heap_slots),
+            view_align: 4,
+            texel_align: 4,
+            fast_aside: true,
+            has_strides: false,
+            index_slots: true,
+            min_lod_supported: false,
+            watch_sh_tex_off: true,
+        };
+        let w_zero = [VIEW_TAG, 0, 1];
+        let w_gone = [VIEW_TAG, 1, 2];
+        let out = prepare_slots_chunk(
+            &snap,
+            &[
+                SlotRead { addr: heap_start + 32, words: w_zero },
+                SlotRead { addr: heap_start + 64, words: w_gone },
+            ],
+            0,
+        );
+        assert_eq!(out.fallback_count, 0);
+        assert_eq!(out.tex_count, 1);
+        assert_eq!(
+            out.items,
+            vec![
+                ChunkItem::Tex {
+                    addr: heap_start + 32,
+                    fidx: 1,
+                    cache_fast: true,
+                    words: w_zero,
+                    resource: 0,
+                    image: null_vk_img,
+                    view: null_vk_view,
+                    srv: false,
+                    known_placed: false,
+                    clamped: false,
+                },
+                ChunkItem::NullAlready {
+                    addr: heap_start + 64,
+                    fidx: 2,
+                    cache_fast: true,
+                    words: w_gone,
+                    kind: NullKind::GoneBuf,
+                },
+            ]
+        );
     }
 }

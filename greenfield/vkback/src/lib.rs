@@ -343,7 +343,7 @@ pub struct VulkanBackend {
     views_of: HashMap<vk::Image, Vec<ViewKey>>,
     /// `over_line`'s sum of target bytes and when it was taken.
     target_bytes: std::cell::Cell<(Option<std::time::Instant>, u64)>,
-    nulls: HashMap<(u32, bool), (Img, vk::ImageView)>,
+    pub(crate) nulls: HashMap<(u32, bool), (Img, vk::ImageView)>,
     pub(crate) pipelines: HashMap<u64, PipelineInfo>,
     pub(crate) built: HashMap<u64, Pipe>,
     pub(crate) heaps: HashMap<u64, Heap>,
