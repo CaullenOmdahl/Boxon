@@ -404,6 +404,16 @@ impl Aside {
         }
     }
 
+    #[inline(always)]
+    pub(crate) fn push_null_sharded(&mut self, index: u32, zero_stride: bool) {
+        let j = Job::Null { index, zero_stride };
+        if self.sharding {
+            self.sharded[(index as usize) & (DESC_SHARDS - 1)].push(j);
+        } else {
+            self.jobs.push(j);
+        }
+    }
+
     #[inline]
     pub(crate) fn reserve_sharded(&mut self, per_shard: usize) {
         if per_shard == 0 || !self.sharding {
