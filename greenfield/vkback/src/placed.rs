@@ -289,8 +289,9 @@ pub(crate) fn pace_placed_slot(texw: &mut crate::texwatch::TexWatch, addr: u64) 
     }
 }
 
-/// Drains up to `256 - placed_index_made` live paced addresses in FIFO order into `uncache` and
-/// `retry_slots` at most once per `frame_no`, skipping entries removed early from `paced_set`.
+/// Drains up to `INDEX_PLACED_MAX_COUNT - placed_index_made` live paced addresses in FIFO order
+/// into `uncache` and `retry_slots` at most once per `frame_no`, skipping entries removed early from
+/// `paced_set`.
 pub(crate) fn drain_paced_slots(
     texw: &mut crate::texwatch::TexWatch,
     uncache: &mut Vec<u64>,
@@ -302,7 +303,7 @@ pub(crate) fn drain_paced_slots(
         return;
     }
     texw.paced_pop_frame = Some(frame_no);
-    let budget = 256usize.saturating_sub(texw.placed_index_made as usize);
+    let budget = (crate::texwatch::INDEX_PLACED_MAX_COUNT as usize).saturating_sub(texw.placed_index_made as usize);
     let mut popped = 0usize;
     while popped < budget {
         let Some(addr) = texw.paced_slots.pop_front() else { break };
@@ -347,7 +348,7 @@ mod tests {
     fn pace_deduplicates_and_defers_retry_to_next_present() {
         let mut texw = TexWatch::default();
         let (mut uncache, mut retry_slots) = (Vec::new(), Vec::new());
-        for _ in 0..256 {
+        for _ in 0..crate::texwatch::INDEX_PLACED_MAX_COUNT {
             texw.index_placed_record(1, 1);
         }
         assert!(texw.index_placed_over_budget(1));
@@ -370,9 +371,11 @@ mod tests {
 
     #[test]
     fn drain_honors_once_per_present_budget_and_place_gate() {
+        let cap = crate::texwatch::INDEX_PLACED_MAX_COUNT as u64;
+        let total = cap + 44;
         let mut texw = TexWatch::default();
         let (mut uncache, mut retry_slots) = (Vec::new(), Vec::new());
-        for i in 0..300u64 {
+        for i in 0..total {
             pace_placed_slot(&mut texw, 0x1000 + i * 32);
         }
 
@@ -382,45 +385,48 @@ mod tests {
         assert!(retry_slots.is_empty());
         assert_eq!(texw.paced_pop_frame, None);
 
-        // Frame 2 with 56 images already made: drains 256 - 56 = 200 in FIFO order.
+        // Frame 2 with 56 images already made: drains cap - 56 in FIFO order.
         for _ in 0..56 {
             texw.index_placed_record(2, 10);
         }
+        let first_take = cap - 56;
         drain_paced_slots(&mut texw, &mut uncache, &mut retry_slots, 2, true);
-        let expected_first_200: Vec<u64> = (0..200u64).map(|i| 0x1000 + i * 32).collect();
-        assert_eq!(uncache, expected_first_200);
-        assert_eq!(retry_slots, expected_first_200);
+        let expected_first: Vec<u64> = (0..first_take).map(|i| 0x1000 + i * 32).collect();
+        assert_eq!(uncache, expected_first);
+        assert_eq!(retry_slots, expected_first);
         assert_eq!(texw.paced_pop_frame, Some(2));
-        assert_eq!(texw.paced_slots.len(), 100);
+        assert_eq!(texw.paced_slots.len(), (total - first_take) as usize);
 
-        // Second Execute in the same frame 2: still under 256 made, but already drained this frame.
+        // Second Execute in the same frame 2: still under cap made, but already drained this frame.
         uncache.clear();
         retry_slots.clear();
         drain_paced_slots(&mut texw, &mut uncache, &mut retry_slots, 2, true);
         assert!(uncache.is_empty());
         assert!(retry_slots.is_empty());
-        assert_eq!(texw.paced_slots.len(), 100);
+        assert_eq!(texw.paced_slots.len(), (total - first_take) as usize);
 
-        // Frame 3 already over time budget (`>= 4_000 us`): skipped.
-        texw.index_placed_record(3, 4_000);
+        // Frame 3 already over time budget: skipped.
+        texw.index_placed_record(3, crate::texwatch::INDEX_PLACED_MAX_US);
         drain_paced_slots(&mut texw, &mut uncache, &mut retry_slots, 3, true);
         assert!(uncache.is_empty());
         assert!(retry_slots.is_empty());
 
-        // Frame 4: remaining 100 drain in FIFO order.
+        // Frame 4: remaining drain in FIFO order.
         drain_paced_slots(&mut texw, &mut uncache, &mut retry_slots, 4, true);
-        let expected_last_100: Vec<u64> = (200..300u64).map(|i| 0x1000 + i * 32).collect();
-        assert_eq!(uncache, expected_last_100);
-        assert_eq!(retry_slots, expected_last_100);
+        let expected_last: Vec<u64> = (first_take..total).map(|i| 0x1000 + i * 32).collect();
+        assert_eq!(uncache, expected_last);
+        assert_eq!(retry_slots, expected_last);
         assert!(texw.paced_slots.is_empty());
         assert!(texw.paced_set.is_empty());
     }
 
     #[test]
     fn early_removed_paced_set_entries_do_not_consume_budget() {
+        let cap = crate::texwatch::INDEX_PLACED_MAX_COUNT as u64;
+        let total = cap + 4;
         let mut texw = TexWatch::default();
         let (mut uncache, mut retry_slots) = (Vec::new(), Vec::new());
-        for i in 0..260u64 {
+        for i in 0..total {
             pace_placed_slot(&mut texw, 0x2000 + i * 32);
         }
         let skipped = [0u64, 2, 5, 10];
@@ -429,8 +435,8 @@ mod tests {
         }
 
         drain_paced_slots(&mut texw, &mut uncache, &mut retry_slots, 2, true);
-        let expected: Vec<u64> = (0..260u64).filter(|i| !skipped.contains(i)).map(|i| 0x2000 + i * 32).collect();
-        assert_eq!(expected.len(), 256);
+        let expected: Vec<u64> = (0..total).filter(|i| !skipped.contains(i)).map(|i| 0x2000 + i * 32).collect();
+        assert_eq!(expected.len(), cap as usize);
         assert_eq!(retry_slots, expected);
         assert_eq!(uncache, expected);
         assert!(texw.paced_slots.is_empty());

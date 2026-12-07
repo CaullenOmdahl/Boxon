@@ -197,7 +197,7 @@ fn spare_target(is_target: bool, burst: bool) -> usize {
         (true, false) => 1,
         (true, true) => 2,
         (false, false) => 2,
-        (false, true) => 3,
+        (false, true) => 4,
     }
 }
 
@@ -412,7 +412,7 @@ impl Arena {
         let mut pending_spares = self.pending.iter().filter(|&&k| k == (ty, is_target)).count();
         let mut have_spares = empty_ready + ready_spares + pending_spares;
         if have_spares < want_spares && (empty_ready == 0 || room < blk_size * 3 / 4 || burst) {
-            while have_spares < want_spares && pending_spares < 2 {
+            while have_spares < want_spares && pending_spares < 3 {
                 if self.queue_maker_spare(dev, ty, is_target, blk_size) {
                     have_spares += 1;
                     pending_spares += 1;
@@ -787,6 +787,13 @@ impl crate::VulkanBackend {
                 }
                 Got::Own => return None,
                 Got::Wait(s) => {
+                    if self.live && !is_target {
+                        self.note(
+                            "image memory bypassed fresh arena block wait (using own memory until spare ready)",
+                            || format!("serial {s}"),
+                        );
+                        return None;
+                    }
                     if !self.wait_fresh(s, "image memory waited for a fresh arena block (GPU past a submission made after its allocation)") {
                         // Safe fallback: memory of its own, which waits the same way (`own_memory`).
                         return None;

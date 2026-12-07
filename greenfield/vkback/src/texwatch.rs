@@ -140,6 +140,10 @@ pub enum Stale {
 /// boxon-gpu-vk's `PARTIAL_EVERY` (texture.rs: 30). A write report brings it to the next present
 /// (`Backoff::hurry`, boxon-gpu-vk's `BOXON_PARTIAL_WRITTEN=1`).
 pub const PARTIAL_EVERY: u64 = 30;
+/// Per-present speculative `index_slots` placed-image count budget.
+pub(crate) const INDEX_PLACED_MAX_COUNT: u32 = 128;
+/// Per-present speculative `index_slots` placed-image creation time budget (microseconds).
+pub(crate) const INDEX_PLACED_MAX_US: u64 = 2_500;
 
 fn pages(start: u64, len: u64) -> std::ops::Range<u64> {
     start / PAGE..(start + len.max(1)).div_ceil(PAGE)
@@ -425,14 +429,14 @@ impl TexWatch {
     }
 
     /// Whether speculative `index_slots` placed-image creation has reached its per-present budget
-    /// (`>= 256` images or `>= 4 ms` in `frame_no`).
+    /// (`>= INDEX_PLACED_MAX_COUNT` images or `>= INDEX_PLACED_MAX_US` us in `frame_no`).
     pub fn index_placed_over_budget(&mut self, frame_no: u64) -> bool {
         if self.placed_frame != frame_no {
             self.placed_frame = frame_no;
             self.placed_index_made = 0;
             self.placed_index_us = 0;
         }
-        self.placed_index_made >= 256 || self.placed_index_us >= 4_000
+        self.placed_index_made >= INDEX_PLACED_MAX_COUNT || self.placed_index_us >= INDEX_PLACED_MAX_US
     }
 
     /// Records one speculative `index_slots` placed-image creation taking `us` microseconds in
