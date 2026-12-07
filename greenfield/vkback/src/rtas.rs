@@ -3,6 +3,7 @@
 //! overlapping-build UAV barriers, timeline-deferred destruction, and console BVH lifting helpers.
 
 pub mod bvh_extract;
+pub mod gpu_build;
 
 use ash::vk;
 use std::collections::HashMap;
@@ -181,6 +182,7 @@ pub struct StructureViewBinding {
     pub slot: u32,
     pub guest_va: u64,
     pub last_seen_frame: u64,
+    pub tlas_device_address: u64,
 }
 
 /// Host pool managing immutable BLAS sharing, guest structure-view tracking, and timeline-deferred cleanup.
@@ -188,6 +190,7 @@ pub struct StructureViewBinding {
 pub struct RtasPool {
     immutable_blas: HashMap<BlasKey, BlasEntry>,
     structure_views: HashMap<u32, StructureViewBinding>,
+    slot_tlas: HashMap<u32, gpu_build::BuiltAs>,
     retired: Vec<(u64, vk::AccelerationStructureKHR, vk::Buffer, vk::DeviceMemory)>,
     pub scratch_min_alignment: u64,
     pub stats: RtasStats,
@@ -214,8 +217,57 @@ impl RtasPool {
         if guest_va == 0 {
             self.structure_views.remove(&slot);
         } else {
-            self.structure_views.insert(slot, StructureViewBinding { slot, guest_va, last_seen_frame: frame });
+            let prev_tlas = self.structure_views.get(&slot).map_or(0, |b| b.tlas_device_address);
+            self.structure_views.insert(
+                slot,
+                StructureViewBinding {
+                    slot,
+                    guest_va,
+                    last_seen_frame: frame,
+                    tlas_device_address: prev_tlas,
+                },
+            );
         }
+    }
+
+    /// Attempts to lift a committed guest BVH window (`mem_slice`) for `slot` into a live host
+    /// Vulkan `TLAS`, caching any immutable BLAS and retiring superseded slot TLAS handles on
+    /// `retire_timeline`.
+    pub fn try_lift_guest_structure(
+        &mut self,
+        d: &crate::dev::Dev,
+        accel_fn: &ash::khr::acceleration_structure::Device,
+        slot: u32,
+        guest_va: u64,
+        mem_slice: &[u8],
+        frame: u64,
+        retire_timeline: u64,
+    ) -> Option<u64> {
+        if !hw_rt_enabled() || !d.ray_query.is_supported() || mem_slice.len() < 64 {
+            return None;
+        }
+        let digest = blake3::hash(mem_slice);
+        let content_hash = u64::from_le_bytes(digest.as_bytes()[..8].try_into().ok()?);
+        let key = BlasKey {
+            guest_va,
+            byte_len: mem_slice.len() as u64,
+            content_hash,
+            allow_update: false,
+        };
+        let built = match unsafe {
+            gpu_build::lift_console_bvh_to_tlas(d, accel_fn, self, key, mem_slice, 5, frame, retire_timeline)
+        } {
+            Ok(Some(tlas)) => tlas,
+            _ => return None,
+        };
+        let addr = built.device_address;
+        if let Some(old) = self.slot_tlas.insert(slot, built) {
+            self.queue_retire(retire_timeline, old.accel, old.buffer, old.memory);
+        }
+        if let Some(binding) = self.structure_views.get_mut(&slot) {
+            binding.tlas_device_address = addr;
+        }
+        Some(addr)
     }
 
     /// Number of currently tracked non-null guest structure SRV slots.
@@ -339,6 +391,9 @@ impl RtasPool {
         dev: &ash::Device,
         accel_fn: &ash::khr::acceleration_structure::Device,
     ) {
+        for (_, tlas) in self.slot_tlas.drain() {
+            unsafe { tlas.destroy(dev, accel_fn) };
+        }
         for (_, entry) in self.immutable_blas.drain() {
             unsafe {
                 if entry.accel != vk::AccelerationStructureKHR::null() {

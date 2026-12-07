@@ -56,6 +56,16 @@ impl VulkanBackend {
     pub(crate) fn write_structure_view(&mut self, index: u32, slot_addr: u64, at: u64, words: &[u32]) {
         self.view_addr.insert(slot_addr, at);
         self.rtas.register_structure_view(index, at, self.present_no);
+        if at != 0 {
+            if let (Some(accel_fn), Some(tm)) = (self.accel_fn.as_ref(), self.tm.as_ref()) {
+                const LIFT_WINDOW_BYTES: usize = 4096;
+                if tm.is_committed(at, LIFT_WINDOW_BYTES as u64) {
+                    // SAFETY: `tm.is_committed` guarantees `[at, at + LIFT_WINDOW_BYTES)` is mapped.
+                    let slice = unsafe { std::slice::from_raw_parts(at as *const u8, LIFT_WINDOW_BYTES) };
+                    let _ = self.rtas.try_lift_guest_structure(&self.d, accel_fn, index, at, slice, self.present_no, self.serial + 1);
+                }
+            }
+        }
         let st = self.strides.as_ref().map(|b| b.buf).filter(|_| u64::from(index) < SLOT_STRIDES_COUNT);
         if let Some(st) = st {
             // The entries `slot_reset` owed are these.
