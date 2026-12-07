@@ -44,13 +44,7 @@ pub(crate) fn compute_over_line(
     let vram_line = vram_budget.saturating_sub(vram_headroom);
     let rt_reserve = (vram_budget / 10).min(1536 << 20);
     let kept = rt_reserve.saturating_sub(targets);
-    let mut ov = (vram_usage + kept).saturating_sub(arena_free) as i64 - vram_line as i64;
-    let phys_headroom = (vram_budget / 12).max(1024 << 20);
-    let phys_line = vram_budget.saturating_sub(phys_headroom);
-    let phys_ov = vram_usage as i64 - phys_line as i64;
-    if phys_ov > 0 {
-        ov = ov.max(phys_ov);
-    }
+    let ov = (vram_usage + kept).saturating_sub(arena_free) as i64 - vram_line as i64;
     let gtt_headroom = (gtt_budget / 10).max(2 << 30);
     let gtt_line = gtt_budget.saturating_sub(gtt_headroom);
     let og = if gtt_budget == 0 {
@@ -371,14 +365,5 @@ mod tests {
         assert!(!room_with_hysteresis(false, -(100 * MIB as i64), -1_000_000_000, ROOM_HYSTERESIS));
         assert!(!room_with_hysteresis(false, -ROOM_HYSTERESIS, -1_000_000_000, ROOM_HYSTERESIS));
         assert!(room_with_hysteresis(false, -ROOM_HYSTERESIS - 1, -ROOM_HYSTERESIS - 1, ROOM_HYSTERESIS));
-    }
-
-    #[test]
-    fn physical_vram_ceiling_overrides_fragmented_arena_free() {
-        let (ov_high, _) = compute_over_line(13_392 * MIB, 14_146 * MIB, 11_006 * MIB, 31_978 * MIB, 4_026 * MIB, 1_630 * MIB);
-        assert!(ov_high > 0, "94.7% physical VRAM must trip over_line despite arena_free (ov={ov_high})");
-
-        let (ov_ok, _) = compute_over_line(12_000 * MIB, 14_146 * MIB, 0, 31_978 * MIB, 4_026 * MIB, 1_630 * MIB);
-        assert!(ov_ok < 0, "healthy VRAM must keep crediting arena_free (ov={ov_ok})");
     }
 }

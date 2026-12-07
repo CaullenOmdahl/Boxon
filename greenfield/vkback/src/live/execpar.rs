@@ -858,7 +858,6 @@ impl Live {
                             let ok = match (self.be.images.get(&dst.resource), self.be.images.get(&src.resource)) {
                                 (Some(d), Some(s)) => {
                                     d.depth == s.depth
-                                        && !d.depth
                                         && !self.be.twin_newer_any(dst.resource)
                                         && !self.be.twin_newer_any(src.resource)
                                         && !self.be.texw.deferred.contains(&dst.resource)
@@ -1205,6 +1204,7 @@ impl Live {
                         }
                         (TexLocKind::Subresource(dn), TexLocKind::Subresource(sn)) => {
                             let (d, s) = (self.be.images[&dst.resource], self.be.images[&src.resource]);
+                            if d.depth { self.be.depth_written(dst.resource, [true, true]); }
                             let e = |v: u32| (v >> (sn % s.mips)).max(1);
                             let (w, h, dp) = match s.desc.dimension {
                                 4 => (e(s.desc.width as u32), e(s.desc.height), e(u32::from(s.desc.depth_or_array))),
