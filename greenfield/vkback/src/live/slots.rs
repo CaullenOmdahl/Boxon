@@ -21,7 +21,20 @@ pub(super) fn cache_words_for(words: [u32; 3]) -> [u32; 3] {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ChunkItem {
     HitHook { addr: u64, idx: u32 },
-    Buf { addr: u64, fidx: u32, words: [u32; 3], index: u32, kind: u32, cbv: bool, twin: bool, buf_addr: u64, len: u64, entry: u32 },
+    Buf {
+        addr: u64,
+        fidx: u32,
+        words: [u32; 3],
+        index: u32,
+        kind: u32,
+        cbv: bool,
+        twin: bool,
+        clear_img: bool,
+        buf_addr: u64,
+        len: u64,
+        entry: u32,
+        texel: Option<(bool, u32)>,
+    },
     Tex { addr: u64, fidx: u32, words: [u32; 3], resource: u64, image: ash::vk::Image, view: ash::vk::ImageView, known_placed: bool, clamped: bool },
     Null { addr: u64, fidx: Option<u32>, words: [u32; 3] },
     NullAlready { addr: u64, fidx: u32, words: [u32; 3] },
@@ -61,6 +74,7 @@ pub(super) struct SlotPrepSnap<'a> {
     pub(super) heap_slots: u32,
     pub(super) strides_cap: u64,
     pub(super) view_align: u64,
+    pub(super) texel_align: u64,
     pub(super) fast_aside: bool,
     pub(super) index_slots: bool,
     pub(super) min_lod_supported: bool,
@@ -78,17 +92,49 @@ fn slot_index_in(view_heaps: &[(u64, u64)], last_heap: &mut (u64, u64), addr: u6
 }
 
 #[inline(always)]
-fn pure_fast_idx(snap: &SlotPrepSnap<'_>, fidx: Option<u32>) -> Option<u32> {
+fn pure_fast_idx(snap: &SlotPrepSnap<'_>, fidx: Option<u32>) -> Option<(u32, bool)> {
     let idx = fidx?;
-    if idx < snap.heap_slots
-        && u64::from(idx) < snap.strides_cap
-        && !snap.image_slots.contains(idx)
-        && !snap.read_hooks.contains(idx)
-    {
-        Some(idx)
+    if idx < snap.heap_slots && u64::from(idx) < snap.strides_cap && !snap.read_hooks.contains(idx) {
+        Some((idx, snap.image_slots.contains(idx)))
     } else {
         None
     }
+}
+
+#[inline]
+fn decode_buf_view(
+    srv: bool,
+    desc: &[u32; 10],
+    base: u64,
+    rsize: u64,
+    placed: bool,
+    view_align: u64,
+    texel_align: u64,
+) -> Option<(u64, u64, u32, Option<(bool, u32)>, bool)> {
+    let (first, num, stride, raw0) = crate::viewdesc::buffer(srv, desc);
+    if placed && first != 0 {
+        return None;
+    }
+    let raw = raw0 || desc[0] == 39;
+    let (esize, entry, texel) = if raw {
+        (4u64, 1u32, None)
+    } else if stride != 0 && desc[0] == 0 {
+        (u64::from(stride), stride, None)
+    } else {
+        let b = crate::fmt::dxgi(desc[0], false).map_or(4, |f| f.1);
+        (u64::from(b), b | crate::fmt::view_kind(desc[0]), Some((srv, desc[0])))
+    };
+    let off = if placed { 0 } else { first.checked_mul(esize)? };
+    let at = base.checked_add(off)?;
+    if at == 0 {
+        return Some((0, 0, 0, None, true));
+    }
+    let align_ok = at % view_align == 0 && (texel.is_none() || at % texel_align == 0);
+    if !align_ok {
+        return None;
+    }
+    let len = num.saturating_mul(esize).min(rsize.saturating_sub(off));
+    Some((at, len, entry, texel, false))
 }
 
 fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: usize) -> ChunkOut {
@@ -172,7 +218,7 @@ fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: us
                 continue;
             }
             if snap.fast_aside && address % snap.view_align == 0 {
-                if let Some(idx) = pure_fast_idx(snap, fidx) {
+                if let Some((idx, clear_img)) = pure_fast_idx(snap, fidx) {
                     buf_count += 1;
                     items.push(ChunkItem::Buf {
                         addr: r.addr,
@@ -182,9 +228,11 @@ fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: us
                         kind: 0,
                         cbv: true,
                         twin: false,
+                        clear_img,
                         buf_addr: address,
                         len: u64::from(size),
                         entry: 0,
+                        texel: None,
                     });
                     continue;
                 }
@@ -202,15 +250,19 @@ fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: us
                     items.push(ChunkItem::AddrZero { addr: r.addr, fidx, words: r.words, len: 0 });
                     continue;
                 }
-                if snap.fast_aside && address % snap.view_align == 0 {
-                    if let Some(idx) = pure_fast_idx(snap, fidx) {
+                if snap.fast_aside {
+                    if let Some((idx, clear_img)) = pure_fast_idx(snap, fidx) {
                         let rsize = u64::from(resource[4]) | u64::from(resource[5]) << 32;
                         let desc: [u32; 10] = rest[..10].try_into().unwrap();
-                        let (first, num, stride, raw0) = crate::viewdesc::buffer(!unordered, &desc);
-                        let raw = raw0 || desc[0] == 39;
-                        if first == 0 && (raw || (stride != 0 && desc[0] == 0)) {
-                            let (esize, entry) = if raw { (4u64, 1u32) } else { (u64::from(stride), stride) };
-                            let len = num.saturating_mul(esize).min(rsize);
+                        if let Some((at, len, entry, texel, false)) = decode_buf_view(
+                            !unordered,
+                            &desc,
+                            address,
+                            rsize,
+                            true,
+                            snap.view_align,
+                            snap.texel_align,
+                        ) {
                             let kind = if unordered { 1 } else { 0 };
                             buf_count += 1;
                             items.push(ChunkItem::Buf {
@@ -221,9 +273,11 @@ fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: us
                                 kind,
                                 cbv: false,
                                 twin: true,
-                                buf_addr: address,
+                                clear_img,
+                                buf_addr: at,
                                 len,
                                 entry,
+                                texel,
                             });
                             continue;
                         }
@@ -279,7 +333,7 @@ fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: us
                     continue;
                 }
                 if snap.fast_aside && address % snap.view_align == 0 {
-                    if let Some(idx) = pure_fast_idx(snap, fidx) {
+                    if let Some((idx, clear_img)) = pure_fast_idx(snap, fidx) {
                         buf_count += 1;
                         items.push(ChunkItem::Buf {
                             addr: r.addr,
@@ -289,9 +343,11 @@ fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: us
                             kind: 0,
                             cbv: true,
                             twin: false,
+                            clear_img,
                             buf_addr: address,
                             len: u64::from(size),
                             entry: 0,
+                            texel: None,
                         });
                         continue;
                     }
@@ -304,33 +360,28 @@ fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: us
             {
                 let mut zero_addr = false;
                 if snap.fast_aside {
-                    if let (Some(idx), Some(&(base, rsize))) = (pure_fast_idx(snap, fidx), snap.buffers.get(resource)) {
-                        let (first, num, stride, raw) = crate::viewdesc::buffer(true, d);
-                        if raw || (stride != 0 && d[0] == 0) {
-                            let (esize, entry) = if raw { (4u64, 1u32) } else { (u64::from(stride), stride) };
-                            if let Some(off) = first.checked_mul(esize) {
-                                if let Some(at) = base.checked_add(off) {
-                                    if at == 0 {
-                                        zero_addr = true;
-                                    } else if at % snap.view_align == 0 {
-                                        let len = num.saturating_mul(esize).min(rsize.saturating_sub(off));
-                                        buf_count += 1;
-                                        items.push(ChunkItem::Buf {
-                                            addr: r.addr,
-                                            fidx: idx,
-                                            words: r.words,
-                                            index: idx,
-                                            kind: 0,
-                                            cbv: false,
-                                            twin: true,
-                                            buf_addr: at,
-                                            len,
-                                            entry,
-                                        });
-                                        continue;
-                                    }
-                                }
+                    if let (Some((idx, clear_img)), Some(&(base, rsize))) = (pure_fast_idx(snap, fidx), snap.buffers.get(resource)) {
+                        match decode_buf_view(true, d, base, rsize, false, snap.view_align, snap.texel_align) {
+                            Some((_, _, _, _, true)) => zero_addr = true,
+                            Some((at, len, entry, texel, false)) => {
+                                buf_count += 1;
+                                items.push(ChunkItem::Buf {
+                                    addr: r.addr,
+                                    fidx: idx,
+                                    words: r.words,
+                                    index: idx,
+                                    kind: 0,
+                                    cbv: false,
+                                    twin: true,
+                                    clear_img,
+                                    buf_addr: at,
+                                    len,
+                                    entry,
+                                    texel,
+                                });
+                                continue;
                             }
+                            None => {}
                         }
                     }
                 }
@@ -376,33 +427,28 @@ fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: us
             {
                 let mut zero_addr = false;
                 if snap.fast_aside {
-                    if let (Some(idx), Some(&(base, rsize))) = (pure_fast_idx(snap, fidx), snap.buffers.get(resource)) {
-                        let (first, num, stride, raw) = crate::viewdesc::buffer(false, d);
-                        if raw || (stride != 0 && d[0] == 0) {
-                            let (esize, entry) = if raw { (4u64, 1u32) } else { (u64::from(stride), stride) };
-                            if let Some(off) = first.checked_mul(esize) {
-                                if let Some(at) = base.checked_add(off) {
-                                    if at == 0 {
-                                        zero_addr = true;
-                                    } else if at % snap.view_align == 0 {
-                                        let len = num.saturating_mul(esize).min(rsize.saturating_sub(off));
-                                        buf_count += 1;
-                                        items.push(ChunkItem::Buf {
-                                            addr: r.addr,
-                                            fidx: idx,
-                                            words: r.words,
-                                            index: idx,
-                                            kind: 1,
-                                            cbv: false,
-                                            twin: true,
-                                            buf_addr: at,
-                                            len,
-                                            entry,
-                                        });
-                                        continue;
-                                    }
-                                }
+                    if let (Some((idx, clear_img)), Some(&(base, rsize))) = (pure_fast_idx(snap, fidx), snap.buffers.get(resource)) {
+                        match decode_buf_view(false, d, base, rsize, false, snap.view_align, snap.texel_align) {
+                            Some((_, _, _, _, true)) => zero_addr = true,
+                            Some((at, len, entry, texel, false)) => {
+                                buf_count += 1;
+                                items.push(ChunkItem::Buf {
+                                    addr: r.addr,
+                                    fidx: idx,
+                                    words: r.words,
+                                    index: idx,
+                                    kind: 1,
+                                    cbv: false,
+                                    twin: true,
+                                    clear_img,
+                                    buf_addr: at,
+                                    len,
+                                    entry,
+                                    texel,
+                                });
+                                continue;
                             }
+                            None => {}
                         }
                     }
                 }
@@ -703,6 +749,7 @@ impl Live {
                         heap_slots: self.be.cfg.heap_slots,
                         strides_cap: self.be.non_null_slots.bit_cap(),
                         view_align: self.be.view_align(),
+                        texel_align: self.be.texel_align(),
                         fast_aside,
                         index_slots: self.be.index_slots,
                         min_lod_supported: self.be.d.min_lod,
@@ -747,6 +794,7 @@ impl Live {
 
     fn commit_prepared_chunks(&mut self, slots: &[SlotRead], chunks: &[ChunkOut], seq: u64) {
         self.be.begin_aside_batch();
+        let fast_aside = self.be.can_fast_aside_buf();
         let total_bufs: usize = chunks.iter().map(|c| c.buf_count).sum();
         let total_tex: usize = chunks.iter().map(|c| c.tex_count).sum();
         let total_null: usize = chunks.iter().map(|c| c.null_count).sum();
@@ -757,7 +805,7 @@ impl Live {
         self.be.pf_count_n("slots: items Null (count only)", total_null as u64);
         self.be.pf_count_n("slots: items NullAlready (count only)", total_null_already as u64);
         self.be.pf_count_n("slots: items Fallback (count only)", total_fb as u64);
-        self.be.aside.get_mut().reserve_sharded(total_bufs.div_ceil(4));
+        self.be.aside.get_mut().reserve_sharded((total_bufs + total_null).div_ceil(4));
         let base_rep0 = self.be.base_replaced;
         let mut hits = 0u64;
         let mut batched_bufs = 0u64;
@@ -785,7 +833,11 @@ impl Live {
                     ChunkItem::HitHook { addr, idx } => {
                         self.be.slot_read_at_index(addr, idx);
                     }
-                    ChunkItem::Buf { addr, fidx, words, index, kind, cbv, twin, buf_addr, len, entry } => {
+                    ChunkItem::Buf { addr, fidx, words, index, kind, cbv, twin, clear_img, buf_addr, len, entry, texel } => {
+                        if clear_img && self.be.image_slots.remove(index) {
+                            self.be.slot_set(index, None);
+                            self.be.show_image(index, None);
+                        }
                         if self.be.stride_owed.is_some() {
                             self.be.stride_zeros_owed();
                         }
@@ -804,7 +856,7 @@ impl Live {
                             twin,
                             addr: buf_addr,
                             len,
-                            texel: None,
+                            texel,
                             entry: entry_opt,
                         });
                         batched_bufs += 1;
@@ -842,7 +894,36 @@ impl Live {
                         }
                     }
                     ChunkItem::Null { addr, fidx, words } => {
-                        if self.be.write_not_a_view_slot(addr, fidx, words) {
+                        if fast_aside
+                            && let Some(idx) = fidx
+                            && idx < self.be.cfg.heap_slots
+                            && u64::from(idx) < crate::SLOT_STRIDES_COUNT
+                            && !self.be.image_slots.contains(idx)
+                            && !self.be.read_hooks.contains(idx)
+                        {
+                            if self.be.stride_owed.is_some() {
+                                self.be.stride_zeros_owed();
+                            }
+                            if self.be.hot_counts.record_not_a_view() {
+                                self.be.note("slot is not a view", || format!("{addr:#x} {words:x?}"));
+                            }
+                            if !self.be.slot_retry.is_empty() {
+                                if let Some(tries) = self.be.slot_retry.done(addr) {
+                                    self.be.note("slot written at a retry (what it lacked is there now)", || format!("{addr:#x} after {tries} tries"));
+                                }
+                            }
+                            let had_buf = self.be.buffer_slots.remove(idx);
+                            if self.be.non_null_slots.remove(idx) {
+                                self.be.aside.get_mut().push_null_sharded(idx, had_buf && self.be.strides.is_some());
+                            } else if had_buf {
+                                if let Some(st) = self.be.strides.as_ref().map(|b| b.buf) {
+                                    self.be.queue_write(st, u64::from(idx) * 4, &0u32.to_le_bytes());
+                                    self.be.queue_write(st, crate::VIEW_ADDRESSES + u64::from(idx) * 8, &0u64.to_le_bytes());
+                                }
+                            }
+                            batched_null_already += 1;
+                            self.slot_cache.insert_at(addr, Some(idx), NON_VIEW_WORDS);
+                        } else if self.be.write_not_a_view_slot(addr, fidx, words) {
                             self.slot_cache.insert_at(addr, fidx, NON_VIEW_WORDS);
                         }
                     }
@@ -1385,6 +1466,7 @@ mod tests {
             heap_slots,
             strides_cap: u64::from(heap_slots),
             view_align: 4,
+            texel_align: 4,
             fast_aside: true,
             index_slots: false,
             min_lod_supported: false,
@@ -1479,6 +1561,7 @@ mod tests {
             heap_slots,
             strides_cap: u64::from(heap_slots),
             view_align: 4,
+            texel_align: 4,
             fast_aside: true,
             index_slots: true,
             min_lod_supported: false,
@@ -1543,6 +1626,7 @@ mod tests {
             heap_slots,
             strides_cap: u64::from(heap_slots),
             view_align: 4,
+            texel_align: 4,
             fast_aside: true,
             index_slots: true,
             min_lod_supported: false,
@@ -1665,6 +1749,7 @@ mod tests {
             heap_slots,
             strides_cap: u64::from(heap_slots),
             view_align: 4,
+            texel_align: 4,
             fast_aside: true,
             index_slots: true,
             min_lod_supported: false,
@@ -1689,5 +1774,99 @@ mod tests {
                 clamped: false,
             }]
         );
+    }
+
+    #[test]
+    fn buf_overwriting_image_slot_and_typed_offset_views_emit_buf() {
+        let heap_start = 0x1_0000_0000u64;
+        let heap_slots = 64u32;
+        let heap_end = heap_start + u64::from(heap_slots) * 32;
+        let mut cache = crate::slotcache::SlotCache::default();
+        cache.set_fast_range(heap_start, heap_end);
+
+        let mut typed_desc = [0u32; 10];
+        typed_desc[0] = 42; // DXGI_FORMAT_R32_UINT (4 bytes/elem)
+        typed_desc[1] = 1; // Buffer
+        typed_desc[4] = 4; // FirstElement = 4 -> off = 16
+        typed_desc[6] = 8; // NumElements = 8 -> len = 32
+        let mut placed_typed_res = [0u32; 14];
+        placed_typed_res[0] = 1; // buffer
+        placed_typed_res[4] = 256;
+        let mut placed_typed_rest = [0u32; 14];
+        placed_typed_rest[..10].copy_from_slice(&typed_desc);
+        placed_typed_rest[4] = 0; // FirstElement = 0 for placed
+
+        let mut table = ViewTable::default();
+        table.entries.push((View::Shader { resource: 0xBEEF, desc: Some(typed_desc) }, 1));
+        table.shapes.push((false, placed_typed_res, placed_typed_rest));
+
+        let mut buffers = HashMap::default();
+        buffers.insert(0xBEEFu64, (0x5000_0000u64, 512u64));
+        let stale_words = HashMap::default();
+        let placed_ids = HashMap::default();
+        let targets_at = std::collections::BTreeMap::new();
+        let held_from = HashMap::default();
+        let images = HashMap::default();
+        let views = HashMap::default();
+        let partial_min_lod = std::collections::HashMap::new();
+        let read_hooks = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let mut image_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        image_slots.insert(1);
+        let non_null_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let view_heaps = vec![(heap_start, heap_end)];
+
+        let snap = SlotPrepSnap {
+            slot_cache: cache.snap(),
+            stale_words: &stale_words,
+            table: &table,
+            view_heaps: &view_heaps,
+            buffers: &buffers,
+            placed_ids: &placed_ids,
+            targets_at: &targets_at,
+            held_from: &held_from,
+            images: &images,
+            views: &views,
+            partial_min_lod: &partial_min_lod,
+            read_hooks: &read_hooks,
+            image_slots: &image_slots,
+            non_null_slots: &non_null_slots,
+            buffer_slots: &non_null_slots,
+            heap_slots,
+            strides_cap: u64::from(heap_slots),
+            view_align: 4,
+            texel_align: 4,
+            fast_aside: true,
+            index_slots: true,
+            min_lod_supported: false,
+            watch_sh_tex_off: true,
+        };
+
+        // Slot 1 holds image_slots bit: overwriting with inline CBV emits Buf { clear_img: true }.
+        let payload = (0x6000_0000u64 & ((1 << 47) - 1)) | (128u64 << 47);
+        let cbv_words = [VIEW_TAG, payload as u32, ((payload >> 32) as u32) | (1 << 30)];
+        let res_buf_words = [VIEW_TAG, 0, 1];
+        let p_payload = (0x7000_0000u64 & ((1 << 40) - 1)) | (0u64 << 40);
+        let placed_typed_words = [VIEW_TAG, p_payload as u32, ((p_payload >> 32) as u32) | (2 << 30)];
+
+        let out = prepare_slots_chunk(
+            &snap,
+            &[
+                SlotRead { addr: heap_start + 32, words: cbv_words },
+                SlotRead { addr: heap_start + 64, words: res_buf_words },
+                SlotRead { addr: heap_start + 96, words: placed_typed_words },
+            ],
+            0,
+        );
+        assert_eq!(out.buf_count, 3);
+        assert_eq!(out.fallback_count, 0);
+        assert!(matches!(out.items[0], ChunkItem::Buf { clear_img: true, cbv: true, .. }));
+        assert!(matches!(
+            out.items[1],
+            ChunkItem::Buf { clear_img: false, buf_addr: 0x5000_0010, len: 32, texel: Some((true, 42)), .. }
+        ));
+        assert!(matches!(
+            out.items[2],
+            ChunkItem::Buf { clear_img: false, buf_addr: 0x7000_0000, texel: Some((true, 42)), .. }
+        ));
     }
 }
