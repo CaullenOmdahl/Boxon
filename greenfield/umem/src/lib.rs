@@ -325,7 +325,7 @@ pub(crate) unsafe fn content_hash(p: *const u8, len: usize) -> u64 {
 }
 
 #[derive(Clone, Copy)]
-struct Window { buffer: vk::Buffer, da: u64 }
+pub(crate) struct Window { pub(crate) buffer: vk::Buffer, da: u64 }
 
 /// One window is the title window ([`TITLE_ADDRESS_BITS`]); the HLE's pool window (`host_range`) is another.
 const WIN_SHIFT: u32 = TITLE_ADDRESS_BITS;
@@ -339,13 +339,6 @@ struct State {
     chunks: HashMap<u32, Chunk>,
     pools: HashMap<u64, PoolState>,
     windows: HashMap<u64, Window>,
-    pending: Vec<(vk::Buffer, vk::SparseMemoryBind)>,
-    /// True if `pending` contains any unbind (NULL) or overwrite requiring a reader timeline wait.
-    pub(crate) pending_needs_reader_wait: bool,
-    /// Title ranges of `pending` (start -> end): a range changed twice goes in a flush of its own.
-    pending_ranges: BTreeMap<u64, u64>,
-    /// Chunks freed once their unbinding flush ran (`binds::bury`).
-    graveyard: Vec<binds::Dead>,
     by_kind: [Vec<u32>; 3],
     stats: Stats,
     /// Title ranges (start -> end) and chunks (-> claims) of operations whose system calls run
@@ -397,7 +390,7 @@ impl State {
 
     pub(crate) fn new() -> State {
         State { next_block: 0, next_chunk: 0, blocks: HashMap::new(), maps: BTreeMap::new(), chunks: HashMap::new(),
-            pools: HashMap::new(), windows: HashMap::new(), pending: Vec::new(), pending_needs_reader_wait: false, pending_ranges: BTreeMap::new(), graveyard: Vec::new(),
+            pools: HashMap::new(), windows: HashMap::new(),
             by_kind: Default::default(), stats: Stats::default(),
             busy: BTreeMap::new(), busy_chunks: HashMap::new(), waiters: 0, stale: BTreeMap::new(), stale_age: std::collections::VecDeque::new(), stale_count: 0, lazy_now: false, host: BTreeMap::new() }
     }
@@ -968,8 +961,12 @@ impl Memory {
     pub fn memory_type(&self, k: Kind) -> Option<u32> { self.types[k.index()] }
     pub fn has_kind(&self, k: Kind) -> bool { self.types[k.index()].is_some() }
     pub fn stats(&self) -> Stats {
-        let st = crate::lockwait::lock(&self.state).unwrap();
-        Stats { lookup_busy: self.lookup.busy_answers(), ..st.stats }
+        let mut s = crate::lockwait::lock(&self.state).unwrap().stats;
+        let pb = crate::lockwait::lock(&self.order.pending).unwrap();
+        s.bind_flushes = pb.bind_flushes;
+        s.binds_queued = pb.binds_queued;
+        s.binds_sent = pb.binds_sent;
+        Stats { lookup_busy: self.lookup.busy_answers(), ..s }
     }
     pub fn lookup_table(&self) -> &Lookup { &self.lookup }
 
@@ -1034,7 +1031,7 @@ impl Memory {
         self.unbind_stale(st, id, 0, u64::MAX);
         if let Some(c) = st.chunks.remove(&id) {
             bindlog::line(format_args!("chunk dead {id} da={:#x} size={:#x}", c.device_address, c.size));
-            self.bury(st, c.handle, c.buffer, c.memory);
+            self.bury(c.handle, c.buffer, c.memory);
             st.by_kind[c.kind.index()].retain(|&x| x != id);
             self.held[c.kind.index()].fetch_sub(c.size, Relaxed);
             st.stats.chunks_freed += 1;
@@ -1478,12 +1475,17 @@ impl Drop for Memory {
             let mut st = crate::lockwait::lock(&self.state).unwrap();
             for (&s, m) in st.maps.iter() { os::map_none(s, m.len); }
             // Queued binds name the windows and chunks: they run (or are dropped) before those go.
-            st.pending.clear(); st.pending_ranges.clear(); self.drop_unsent(); self.set_reader_timeline(vk::Semaphore::null()); self.set_async_reader_timeline(vk::Semaphore::null());
+            {
+                let mut pb = crate::lockwait::lock(&self.order.pending).unwrap();
+                pb.pending.clear();
+                pb.pending_ranges.clear();
+            }
+            self.drop_unsent(); self.set_reader_timeline(vk::Semaphore::null()); self.set_async_reader_timeline(vk::Semaphore::null());
             self.device.device_wait_idle().ok();
             let ids: Vec<u32> = st.chunks.keys().copied().collect();
             for id in ids { self.destroy_chunk(&mut st, id); }
             self.device.device_wait_idle().ok();
-            self.reap_all(&mut st);
+            self.reap_all();
             for (_, w) in st.windows.drain() { self.device.destroy_buffer(w.buffer, None); }
             self.order.destroy(&self.device);
             drop(st);

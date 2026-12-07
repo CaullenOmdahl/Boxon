@@ -38,9 +38,9 @@
 //! only under the state lock with nothing pending, so a reader never takes a number without the
 //! lock while a batch it must wait for is unsent (umem-binds.md, "Flushes outside the state lock").
 
-use crate::{bindlog, Memory, Result, State, WIN_SHIFT};
+use crate::{bindlog, Memory, Result, State, Window, WIN_SHIFT};
 use ash::vk;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
@@ -99,19 +99,35 @@ pub(crate) fn merge_adjacent(binds: &mut Vec<vk::SparseMemoryBind>) {
     *binds = out;
 }
 
+#[derive(Default)]
+pub(crate) struct PendingBinds {
+    pub(crate) pending: Vec<(vk::Buffer, vk::SparseMemoryBind)>,
+    /// True if `pending` contains any unbind (NULL) or overwrite requiring a reader timeline wait.
+    pub(crate) pending_needs_reader_wait: bool,
+    /// Title ranges of `pending` (start -> end): a range changed twice triggers coalesce or flush.
+    pub(crate) pending_ranges: BTreeMap<u64, u64>,
+    pub(crate) bind_flushes: u64,
+    pub(crate) binds_queued: u64,
+    pub(crate) binds_sent: u64,
+}
+
 pub(crate) struct Order {
     /// Signalled by each flush with its number.
     tl: vk::Semaphore,
     /// Number of the last flush handed to the sparse queue (its vkQueueBindSparse returned).
     queued: AtomicU64,
-    /// Number of the last flush prepared (`prepare`, under the state lock); `queued <= taken`,
+    /// Number of the last flush prepared (`prepare`, under the pending lock); `queued <= taken`,
     /// the ones between wait in `outbox`.
     taken: AtomicU64,
-    /// Binds are queued, or a flush is prepared and not sent (read without the state lock by
-    /// `bind_wait`). Cleared only under the state lock, with nothing pending and `queued == taken`.
+    /// Binds are queued, or a flush is prepared and not sent (read without locks by
+    /// `bind_wait`). Cleared only under `pending`, with nothing pending and `queued == taken`.
     dirty: AtomicBool,
-    /// Flushes prepared under the state lock, in number order, sent by `send` without it.
+    /// Pending sparse binds and bind stats, decoupled from `Memory::state`.
+    pub(crate) pending: Mutex<PendingBinds>,
+    /// Flushes prepared under `pending`, in number order, sent by `send` without locks.
     outbox: Mutex<VecDeque<Batch>>,
+    /// Chunks freed once their unbinding flush and reader work completed (`bury` / `reap`).
+    pub(crate) graveyard: Mutex<Vec<Dead>>,
     /// Held while a flush's vkQueueBindSparse runs: the sparse queue's external synchronisation,
     /// and the number order of the calls.
     sending: Mutex<()>,
@@ -176,7 +192,22 @@ impl Order {
     pub(crate) fn new(device: &ash::Device) -> Result<Order> {
         let mut tl = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
         let tl = unsafe { device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut tl), None)? };
-        Ok(Order { tl, queued: 0.into(), taken: 0.into(), dirty: false.into(), outbox: Mutex::new(VecDeque::new()), sending: Mutex::new(()), reader: 0.into(), reader_submitted: 0.into(), async_reader: 0.into(), async_submitted: 0.into(), reader_reserved: 0.into(), sender: Default::default() })
+        Ok(Order {
+            tl,
+            queued: 0.into(),
+            taken: 0.into(),
+            dirty: false.into(),
+            pending: Mutex::new(PendingBinds::default()),
+            outbox: Mutex::new(VecDeque::new()),
+            graveyard: Mutex::new(Vec::new()),
+            sending: Mutex::new(()),
+            reader: 0.into(),
+            reader_submitted: 0.into(),
+            async_reader: 0.into(),
+            async_submitted: 0.into(),
+            reader_reserved: 0.into(),
+            sender: Default::default(),
+        })
     }
 
     pub(crate) unsafe fn destroy(&self, device: &ash::Device) { device.destroy_semaphore(self.tl, None); }
@@ -341,8 +372,7 @@ impl Memory {
                     let o = m.order();
                     if o.published().is_none() {
                         if o.queued.load(Ordering::Acquire) >= o.taken.load(Ordering::Acquire) {
-                            let mut st = crate::lockwait::lock(&m.state).unwrap();
-                            m.flush_binds(&mut st);
+                            m.flush_binds();
                         }
                         m.send(false);
                     }
@@ -398,8 +428,7 @@ impl Memory {
                 // once so `vkQueueSubmit` waits on `(o.tl, n)` via Vulkan 1.2 wait-before-signal
                 // instead of blocking on `vkQueueBindSparse`; without it, send synchronously here.
                 let n = {
-                    let mut st = crate::lockwait::lock(&self.state).unwrap();
-                    self.flush_binds(&mut st);
+                    self.flush_binds();
                     o.taken.load(Ordering::Acquire)
                 };
                 if o.sender.get().is_some() {
@@ -447,31 +476,45 @@ impl Memory {
         if memory != vk::DeviceMemory::null() && !st.stale.is_empty() {
             drop_stale(st, start, start + len as usize);
         }
-        let (mut s, e) = (start as u64, start as u64 + len);
+        let (s0, e) = (start as u64, start as u64 + len);
+        let has_stale = !st.stale.is_empty();
+        // Pre-resolve every touched window while holding `st`, before locking `order.pending`
+        // (lock order: `Memory::state -> Order::pending`).
+        let mut pieces: Vec<(vk::Buffer, vk::SparseMemoryBind, u64, u64)> = Vec::with_capacity(1);
+        let mut cur = s0;
+        while cur < e {
+            let idx = cur >> WIN_SHIFT;
+            let hi = e.min((idx + 1) << WIN_SHIFT);
+            let w = self.window(st, idx)?;
+            let bind = vk::SparseMemoryBind {
+                resource_offset: cur - (idx << WIN_SHIFT),
+                size: hi - cur,
+                memory,
+                memory_offset: if memory == vk::DeviceMemory::null() { 0 } else { moff + (cur - start as u64) },
+                flags: vk::SparseMemoryBindFlags::empty(),
+            };
+            pieces.push((w.buffer, bind, cur, hi));
+            cur = hi;
+        }
+        let mut pb = crate::lockwait::lock(&self.order().pending).unwrap();
         // A range bound twice in one batch is undefined (VUID-VkBindSparseInfo-pBufferBinds): if
         // coalescing is enabled and the batch still has headroom, trim/split any overlapping
         // pending binds in place so the GPU never sees intermediate state; otherwise flush first.
-        let has_overlap = st.pending_ranges.range(..e).next_back().is_some_and(|(_, &pe)| pe > s);
-        if has_overlap && COALESCE.on() && st.pending.len() < MAX_PENDING {
-            Self::clip_pending_overlap(st, s, e);
-            bindlog::coalesced(s, e - s);
-        } else if has_overlap || st.pending.len() >= MAX_PENDING {
+        let has_overlap = pb.pending_ranges.range(..e).next_back().is_some_and(|(_, &pe)| pe > s0);
+        if has_overlap && COALESCE.on() && pb.pending.len() < MAX_PENDING {
+            Self::clip_pending_overlap(&mut pb, &st.windows, s0, e);
+            bindlog::coalesced(s0, e - s0);
+        } else if has_overlap || pb.pending.len() >= MAX_PENDING {
             let _t = if has_overlap { crate::span!("bind flush: range changed twice") } else { crate::span!("bind flush: batch full") };
-            self.flush_binds(st);
+            self.prepare_locked(&mut pb, false);
         }
-        if overwrite || memory == vk::DeviceMemory::null() || !st.stale.is_empty() {
-            st.pending_needs_reader_wait = true;
+        if overwrite || memory == vk::DeviceMemory::null() || has_stale {
+            pb.pending_needs_reader_wait = true;
         }
-        st.pending_ranges.insert(s, e);
-        while s < e {
-            let idx = s >> WIN_SHIFT;
-            let hi = e.min((idx + 1) << WIN_SHIFT);
-            let w = self.window(st, idx)?;
-            bindlog::bind(s, hi - s, memory != vk::DeviceMemory::null());
-            st.pending.push((w.buffer, vk::SparseMemoryBind { resource_offset: s - (idx << WIN_SHIFT), size: hi - s,
-                memory, memory_offset: if memory == vk::DeviceMemory::null() { 0 } else { moff + (s - start as u64) },
-                flags: vk::SparseMemoryBindFlags::empty() }));
-            s = hi;
+        pb.pending_ranges.insert(s0, e);
+        for (buf, bind, ps, phi) in pieces {
+            bindlog::bind(ps, phi - ps, memory != vk::DeviceMemory::null());
+            pb.pending.push((buf, bind));
         }
         self.order().mark_dirty();
         Ok(())
@@ -479,37 +522,39 @@ impl Memory {
 
     /// Trims or splits every pending `[ps, pe)` range and per-window bind overlapping `[s, e)` so
     /// the replacement bind `[s, e)` can be queued in the same batch without overlapping any prior entry.
-    fn clip_pending_overlap(st: &mut State, s: u64, e: u64) {
-        clip_pending_ranges(&mut st.pending_ranges, s, e);
+    fn clip_pending_overlap(pb: &mut PendingBinds, windows: &HashMap<u64, Window>, s: u64, e: u64) {
+        clip_pending_ranges(&mut pb.pending_ranges, s, e);
         let mut idx = s >> WIN_SHIFT;
         while (idx << WIN_SHIFT) < e {
-            if let Some(buf) = st.windows.get(&idx).map(|w| w.buffer) {
+            if let Some(buf) = windows.get(&idx).map(|w| w.buffer) {
                 let win_base = idx << WIN_SHIFT;
                 let lo = s.max(win_base) - win_base;
                 let hi = e.min((idx + 1) << WIN_SHIFT) - win_base;
-                clip_window_binds(&mut st.pending, buf, lo, hi);
+                clip_window_binds(&mut pb.pending, buf, lo, hi);
             }
             idx += 1;
         }
     }
 
     /// Prepares a flush of the queued binds (`prepare`); `send` hands it to the sparse queue.
-    pub(crate) fn flush_binds(&self, st: &mut State) { self.prepare(st, false) }
+    pub(crate) fn flush_binds(&self) { self.prepare(false) }
 
-    /// Prepares the flush of the queued binds under the state lock: numbered after every earlier
-    /// flush, waiting for the one before it and for the reader's work submitted so far, into
-    /// `outbox`. `force`: a flush even with nothing queued (`bury`: its number then also covers
-    /// the reader's work submitted before the burial). No Vulkan call here: vkQueueBindSparse
-    /// takes ~40 us per bind on RADV and 2-7 ms a call, and it ran under the state lock that the
-    /// title's mapping threads wait for (100-545 ms of calls per 60 presents, the
-    /// threads' waits at pool_view's lock 0.3-3.4 s). `send` makes the calls, without the lock.
-    fn prepare(&self, st: &mut State, force: bool) {
-        let o = self.order();
+    /// Reaps finished graveyard chunks outside all locks, then prepares a flush under `Order::pending`.
+    fn prepare(&self, force: bool) {
         {
             let _t = crate::span!("bind flush: reap");
-            self.reap(st);
+            self.reap();
         }
-        if st.pending.is_empty() && !force {
+        let mut pb = crate::lockwait::lock(&self.order().pending).unwrap();
+        self.prepare_locked(&mut pb, force);
+    }
+
+    /// Prepares the flush of the queued binds under `Order::pending` (caller must hold `pb`):
+    /// numbered after every earlier flush, waiting for the one before it and for the reader's
+    /// work submitted so far, into `outbox`.
+    fn prepare_locked(&self, pb: &mut PendingBinds, force: bool) {
+        let o = self.order();
+        if pb.pending.is_empty() && !force {
             // Nothing queued: the flag may go once every prepared flush was sent (each publish
             // runs under this lock, after the check).
             let taken = o.taken.load(Ordering::Acquire);
@@ -518,9 +563,9 @@ impl Memory {
             }
             return;
         }
-        let pending = std::mem::take(&mut st.pending);
-        let needs_reader = force || std::mem::take(&mut st.pending_needs_reader_wait);
-        st.pending_ranges.clear();
+        let pending = std::mem::take(&mut pb.pending);
+        let needs_reader = force || std::mem::take(&mut pb.pending_needs_reader_wait);
+        pb.pending_ranges.clear();
         let mut groups: Vec<(vk::Buffer, Vec<vk::SparseMemoryBind>)> = Vec::new();
         let queued = pending.len();
         for (b, bind) in pending {
@@ -538,13 +583,13 @@ impl Memory {
         if n > 1 { waits.push(o.tl); wvals.push(n - 1); }
         if reader != 0 && after > 0 { waits.push(<vk::Semaphore as vk::Handle>::from_raw(reader)); wvals.push(after); }
         if async_reader != 0 && async_after > 0 { waits.push(<vk::Semaphore as vk::Handle>::from_raw(async_reader)); wvals.push(async_after); }
-        // Number and outbox change together under the state lock, so the outbox is in number order.
+        // Number and outbox change together under `pending`, so the outbox is in number order.
         o.taken.store(n, Ordering::Release);
         o.mark_dirty();
         crate::lockwait::lock(&o.outbox).unwrap().push_back(Batch { n, groups, waits, wvals, after, queued, sent });
-        st.stats.bind_flushes += 1;
-        st.stats.binds_queued += queued as u64;
-        st.stats.binds_sent += sent as u64;
+        pb.bind_flushes += 1;
+        pb.binds_queued += queued as u64;
+        pb.binds_sent += sent as u64;
     }
 
     /// Hands the prepared flushes to the sparse queue in number order, without the state lock (the
@@ -586,9 +631,9 @@ impl Memory {
             }
         }
         if o.published().is_none() {
-            let st = crate::lockwait::lock(&self.state).unwrap();
+            let pb = crate::lockwait::lock(&o.pending).unwrap();
             let taken = o.taken.load(Ordering::Acquire);
-            if st.pending.is_empty() && o.queued.load(Ordering::Acquire) == taken {
+            if pb.pending.is_empty() && o.queued.load(Ordering::Acquire) == taken {
                 o.publish(taken);
             }
         }
@@ -605,26 +650,31 @@ impl Memory {
 
     /// Frees a chunk's Vulkan objects once the GPU is past everything queued so far (its unbinds,
     /// and the reader's work submitted before them).
-    pub(crate) unsafe fn bury(&self, st: &mut State, handle: crate::os::OsHandle, buffer: vk::Buffer, memory: vk::DeviceMemory) {
+    pub(crate) unsafe fn bury(&self, handle: crate::os::OsHandle, buffer: vk::Buffer, memory: vk::DeviceMemory) {
         let o = self.order();
-        let (prepare_now, after) = bury_action(st.pending.is_empty(), o.sender.get().is_some(), o.taken.load(Ordering::Acquire));
-        if !st.pending.is_empty() {
-            // Coalesce pending unbinds with the active sender thread instead of forcing per-chunk
-            // micro-flushes; mark reader wait so the batch waits on submitted reader work.
-            st.pending_needs_reader_wait = true;
-        }
-        if prepare_now {
-            self.prepare(st, false);
-        }
+        let after = {
+            let mut pb = crate::lockwait::lock(&o.pending).unwrap();
+            let (prepare_now, after) = bury_action(pb.pending.is_empty(), o.sender.get().is_some(), o.taken.load(Ordering::Acquire));
+            if !pb.pending.is_empty() {
+                // Coalesce pending unbinds with the active sender thread instead of forcing per-chunk
+                // micro-flushes; mark reader wait so the batch waits on submitted reader work.
+                pb.pending_needs_reader_wait = true;
+            }
+            if prepare_now {
+                self.prepare_locked(&mut pb, false);
+            }
+            after
+        };
         let reader_after = o.reader_reserved.load(Ordering::Acquire);
         let async_after = o.async_submitted.load(Ordering::Acquire);
-        st.graveyard.push(Dead { after, reader_after, async_after, handle, buffer, memory });
+        crate::lockwait::lock(&o.graveyard).unwrap().push(Dead { after, reader_after, async_after, handle, buffer, memory });
     }
 
-    /// Frees the buried chunks whose flush ran and whose reader work is done (`reader_reserve` + async).
-    pub(crate) fn reap(&self, st: &mut State) {
+    /// Frees the buried chunks whose flush ran and whose reader work is done (`reader_reserve` + async)
+    /// without holding `Memory::state` or `Order::graveyard` across Vulkan/OS cleanup calls.
+    pub(crate) fn reap(&self) {
         let o = self.order();
-        if st.graveyard.is_empty() { return; }
+        if crate::lockwait::lock(&o.graveyard).unwrap().is_empty() { return; }
         let done = unsafe { self.device.get_semaphore_counter_value(o.tl) }.unwrap_or(0);
         // No reader registered: nothing records against umem's memory (tests, teardown).
         let reader = o.reader.load(Ordering::Acquire);
@@ -635,13 +685,19 @@ impl Memory {
         let async_read = if async_reader == 0 { u64::MAX } else {
             unsafe { self.device.get_semaphore_counter_value(<vk::Semaphore as vk::Handle>::from_raw(async_reader)) }.unwrap_or(0)
         };
-        let mut i = 0;
-        while i < st.graveyard.len() {
-            if st.graveyard[i].after > done || st.graveyard[i].reader_after > read || st.graveyard[i].async_after > async_read {
-                i += 1;
-                continue;
+        let mut ready = Vec::new();
+        {
+            let mut g = crate::lockwait::lock(&o.graveyard).unwrap();
+            let mut i = 0;
+            while i < g.len() {
+                if g[i].after > done || g[i].reader_after > read || g[i].async_after > async_read {
+                    i += 1;
+                    continue;
+                }
+                ready.push(g.remove(i));
             }
-            let d = st.graveyard.remove(i);
+        }
+        for d in ready {
             unsafe {
                 self.device.destroy_buffer(d.buffer, None);
                 self.device.free_memory(d.memory, None);
@@ -652,11 +708,12 @@ impl Memory {
     }
 
     /// Chunks whose memory is kept for the GPU (`bury`), not freed yet (tests, diagnostics).
-    pub fn buried(&self) -> usize { crate::lockwait::lock(&self.state).unwrap().graveyard.len() }
+    pub fn buried(&self) -> usize { crate::lockwait::lock(&self.order().graveyard).unwrap().len() }
 
     /// Teardown: everything buried is freed (the device is idle).
-    pub(crate) unsafe fn reap_all(&self, st: &mut State) {
-        for d in st.graveyard.drain(..) {
+    pub(crate) unsafe fn reap_all(&self) {
+        let drained: Vec<Dead> = std::mem::take(&mut *crate::lockwait::lock(&self.order().graveyard).unwrap());
+        for d in drained {
             self.device.destroy_buffer(d.buffer, None);
             self.device.free_memory(d.memory, None);
             crate::os::release_handle(d.handle);
@@ -743,7 +800,7 @@ mod tests {
     }
 
     fn order() -> Order {
-        Order { tl: vk::Semaphore::null(), queued: 0.into(), taken: 0.into(), dirty: false.into(), outbox: Mutex::new(VecDeque::new()), sending: Mutex::new(()), reader: 0.into(), reader_submitted: 0.into(), async_reader: 0.into(), async_submitted: 0.into(), reader_reserved: 0.into(), sender: Default::default() }
+        Order { tl: vk::Semaphore::null(), queued: 0.into(), taken: 0.into(), dirty: false.into(), pending: Mutex::new(PendingBinds::default()), outbox: Mutex::new(VecDeque::new()), graveyard: Mutex::new(Vec::new()), sending: Mutex::new(()), reader: 0.into(), reader_submitted: 0.into(), async_reader: 0.into(), async_submitted: 0.into(), reader_reserved: 0.into(), sender: Default::default() }
     }
 
     /// The interleaving of a flush on one thread (binds queued, the flush's call, its publish) with a
@@ -834,28 +891,28 @@ mod tests {
 
     #[test]
     fn pure_bind_leaves_reader_wait_false_until_unbind_or_force() {
-        let mut st = State::new();
-        assert!(!st.pending_needs_reader_wait);
+        let mut pb = PendingBinds::default();
+        assert!(!pb.pending_needs_reader_wait);
         let mem = vk::DeviceMemory::from_raw(1);
         if mem == vk::DeviceMemory::null() {
-            st.pending_needs_reader_wait = true;
+            pb.pending_needs_reader_wait = true;
         }
-        assert!(!st.pending_needs_reader_wait);
-        assert!(!std::mem::take(&mut st.pending_needs_reader_wait));
+        assert!(!pb.pending_needs_reader_wait);
+        assert!(!std::mem::take(&mut pb.pending_needs_reader_wait));
 
         let unbind = vk::DeviceMemory::null();
         if unbind == vk::DeviceMemory::null() {
-            st.pending_needs_reader_wait = true;
+            pb.pending_needs_reader_wait = true;
         }
-        assert!(st.pending_needs_reader_wait);
-        assert!(std::mem::take(&mut st.pending_needs_reader_wait));
-        assert!(!st.pending_needs_reader_wait);
+        assert!(pb.pending_needs_reader_wait);
+        assert!(std::mem::take(&mut pb.pending_needs_reader_wait));
+        assert!(!pb.pending_needs_reader_wait);
 
         let overwrite = true;
         if overwrite || mem == vk::DeviceMemory::null() {
-            st.pending_needs_reader_wait = true;
+            pb.pending_needs_reader_wait = true;
         }
-        assert!(st.pending_needs_reader_wait);
+        assert!(pb.pending_needs_reader_wait);
     }
 
     #[test]

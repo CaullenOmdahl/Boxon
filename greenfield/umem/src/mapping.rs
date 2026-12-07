@@ -390,8 +390,8 @@ impl Memory {
         let mut target_kind = kind;
         let mut spill_counted = false;
         let (kind_got, slices, id, claim) = loop {
-            let mut st = self.lock_state();
-            self.reap(&mut st);
+            self.reap();
+            let st = self.lock_state();
             let mut st = self.wait_for(st, |st| st.range_free(addr, end));
             if st.maps.range(..end).next_back().is_some_and(|(&s, m)| s + m.len as usize > addr) {
                 return Err(Error::Overlap);
@@ -707,9 +707,7 @@ impl Memory {
             // (`VirtualFree(..., MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)`) finish before
             // unclaiming the address range.
             self.wait_binds(u64::MAX);
-            let mut st = self.lock_state();
-            self.reap(&mut st);
-            drop(st);
+            self.reap();
         }
         self.finish_unmap(&removed, claim);
         Ok(())
