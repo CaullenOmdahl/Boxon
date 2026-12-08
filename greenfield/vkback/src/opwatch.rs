@@ -109,9 +109,9 @@ impl crate::VulkanBackend {
 
     pub(crate) fn watch_dump(&mut self, id: u64, words: &[u32]) {
         eprintln!("[watch] pipeline {id:#x} push words {words:x?}");
-        let start = self.rec.bound_heaps.iter().filter_map(|i| self.heaps.get(i)).find(|x| x.kind == 0).map_or(0, |x| x.start);
+        let origin = self.rec.bound_heaps.iter().filter_map(|i| self.heaps.get(i)).find(|x| x.kind == 0).map_or(0, |x| x.view_origin());
         for (k, t) in self.rec.iter_root_tables() {
-            let base = (t.wrapping_sub(start) / 32) as u32;
+            let base = (t.wrapping_sub(origin) / 32) as u32;
             eprintln!("[watch] table {k:?} handle {t:#x} slot {base}");
             for j in 0..10u32 {
                 let i = base + j;

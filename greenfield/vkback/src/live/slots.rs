@@ -95,10 +95,29 @@ fn commit_invalidated(stale_gen0: u64, stale_gen: u64, base_rep0: u64, base_repl
 }
 
 impl Live {
+    #[inline]
+    fn drain_unmapped_view_heaps(&mut self) {
+        if !self.be.unmapped_view_heaps.is_empty() {
+            for (s, e) in self.be.unmapped_view_heaps.drain(..) {
+                self.slot_cache.clear_range(s, e);
+                if !self.stale_words.is_empty() {
+                    self.stale_words.retain(|&a, _| a < s || a >= e);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn sync_fast_view_heaps(&mut self) {
+        self.drain_unmapped_view_heaps();
+        self.slot_cache.set_fast_heaps(&self.be.view_heaps);
+    }
+
     /// The slots the backend did not write as their words say leave the cache (`uncache`); those
     /// nulled by a supersede leave it too and their words are remembered (`stale_words`).
     #[inline]
     fn forget_slots(&mut self) {
+        self.drain_unmapped_view_heaps();
         record_superseded_slots(
             &mut self.slot_cache,
             &mut self.stale_words,
@@ -167,7 +186,7 @@ impl Live {
         }
         self.ev_counts[4] += slots.len() as u64;
         if self.trace.is_none() && self.be.direct {
-            self.slot_cache.set_fast_ranges(&self.be.view_heaps);
+            self.sync_fast_view_heaps();
             if slots.len() >= PARALLEL_SLOTS_MIN
                 && self.be.live
                 && self.be.watch.is_none()
@@ -208,7 +227,7 @@ impl Live {
                         buffer_slots: &me.be.buffer_slots,
                         instance: Some(&me.be.d.instance),
                         phys: me.be.d.phys,
-                        heap_slots: me.be.cfg.heap_slots,
+                        heap_slots: me.be.slot_cap(),
                         strides_cap: me.be.non_null_slots.bit_cap(),
                         slot_cache_fast_len: me.slot_cache.fast_len(),
                         view_addr_fast_len: me.be.view_addr.fast_len(),
@@ -472,7 +491,7 @@ impl Live {
                             if self.be.base_replaced != base_rep0 {
                                 committed_chunks = 0;
                                 bailed_at = Some(0);
-                                self.slot_cache.set_fast_ranges(&self.be.view_heaps);
+                                self.sync_fast_view_heaps();
                             } else {
                                 committed_chunks = ci;
                                 bailed_at = Some(chunk.base_idx);
@@ -583,7 +602,7 @@ impl Live {
                     ChunkItem::Null { addr, fidx, words } => {
                         if fast_aside
                             && let Some(idx) = fidx
-                            && idx < self.be.cfg.heap_slots
+                            && idx < self.be.slot_cap()
                             && u64::from(idx) < crate::SLOT_STRIDES_COUNT
                             && !self.be.image_slots.contains(idx)
                             && !self.be.read_hooks.contains(idx)
@@ -704,7 +723,7 @@ impl Live {
                             if self.be.base_replaced != base_rep0 {
                                 committed_chunks = 0;
                                 bailed_at = Some(0);
-                                self.slot_cache.set_fast_ranges(&self.be.view_heaps);
+                                self.sync_fast_view_heaps();
                             } else {
                                 hits += hits_before;
                                 committed_chunks = ci;
@@ -956,7 +975,7 @@ impl Live {
                                     if resource == 0 || self.be.gone_ids.contains(&resource) {
                                         if fast_aside
                                             && let Some(idx) = fidx
-                                            && idx < self.be.cfg.heap_slots
+                                            && idx < self.be.slot_cap()
                                             && u64::from(idx) < crate::SLOT_STRIDES_COUNT
                                             && !self.be.image_slots.contains(idx)
                                             && !self.be.read_hooks.contains(idx)
@@ -1001,7 +1020,7 @@ impl Live {
                                     }
                                     if (resource == 0 || self.be.gone_ids.contains(&resource))
                                         && let Some(idx) = fidx
-                                        && idx < self.be.cfg.heap_slots
+                                        && idx < self.be.slot_cap()
                                         && !self.be.read_hooks.contains(idx)
                                         && let Some(&(null_img, null_view)) = self.be.nulls.get(&(desc[1], !srv))
                                     {
@@ -1347,7 +1366,7 @@ mod tests {
             slots.push(SlotRead { addr, words });
         }
 
-        let view_heaps = vec![(heap_start, heap_end)];
+        let view_heaps = vec![(heap_start, heap_end, 0)];
         let mut stale_words = HashMap::default();
         stale_words.insert(slots[15].addr, slots[15].words);
         let placed_ids = HashMap::default();
@@ -1470,7 +1489,7 @@ mod tests {
         let stale_words = HashMap::default();
         let read_hooks = crate::slotcache::SlotBits::new(u64::from(heap_slots));
         let image_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
-        let view_heaps = vec![(heap_start, heap_end)];
+        let view_heaps = vec![(heap_start, heap_end, 0)];
         let placed_ids = HashMap::default();
         let targets_at = std::collections::BTreeMap::new();
         let held_from = HashMap::default();
@@ -1562,7 +1581,7 @@ mod tests {
         let mut non_null_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
         non_null_slots.insert(2);
         let buffer_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
-        let view_heaps = vec![(heap_start, heap_end)];
+        let view_heaps = vec![(heap_start, heap_end, 0)];
         let placed_ids = HashMap::default();
         let targets_at = std::collections::BTreeMap::new();
         let held_from = HashMap::default();
@@ -1719,7 +1738,7 @@ mod tests {
         let partial_min_lod = std::collections::HashMap::new();
         let read_hooks = crate::slotcache::SlotBits::new(u64::from(heap_slots));
         let image_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
-        let view_heaps = vec![(heap_start, heap_end)];
+        let view_heaps = vec![(heap_start, heap_end, 0)];
         let snap = SlotPrepSnap {
             slot_cache: cache.snap(),
             stale_words: &stale_words,
@@ -1833,7 +1852,7 @@ mod tests {
         let mut image_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
         image_slots.insert(1);
         let non_null_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
-        let view_heaps = vec![(heap_start, heap_end)];
+        let view_heaps = vec![(heap_start, heap_end, 0)];
 
         let snap = SlotPrepSnap {
             slot_cache: cache.snap(),
@@ -1946,7 +1965,7 @@ mod tests {
         non_null_slots.insert(5);
         let mut buffer_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
         buffer_slots.insert(5);
-        let view_heaps = vec![(heap_start, heap_end)];
+        let view_heaps = vec![(heap_start, heap_end, 0)];
         let snap = SlotPrepSnap {
             slot_cache: cache.snap(),
             stale_words: &stale_words,
@@ -2026,15 +2045,16 @@ mod tests {
 
     #[test]
     fn secondary_heap_slot_idx_uses_cache_fast_false() {
-        let heap_slots = 64u32;
+        let prim_slots = 64u32;
+        let sec_slots = 32u32;
+        let slot_cap = prim_slots + sec_slots;
         let prim_start = 0x1_0000_0000u64;
-        let prim_end = prim_start + u64::from(heap_slots) * 32;
+        let prim_end = prim_start + u64::from(prim_slots) * 32;
         let sec_start = 0x2_0000_0000u64;
-        let sec_end = sec_start + 32 * 32;
+        let sec_end = sec_start + u64::from(sec_slots) * 32;
+        let view_heaps = vec![(prim_start, prim_end, 0), (sec_start, sec_end, prim_slots)];
         let mut cache = crate::slotcache::SlotCache::default();
-        // Put only primary heap in `fast` so secondary heap yields `fidx = None`.
-        cache.set_fast_range(prim_start, prim_end);
-        let view_heaps = vec![(prim_start, prim_end), (sec_start, sec_end)];
+        cache.set_fast_heaps(&view_heaps);
         let table = ViewTable::default();
         let buffers = HashMap::default();
         let stale_words = HashMap::default();
@@ -2044,10 +2064,10 @@ mod tests {
         let images = HashMap::default();
         let views = HashMap::default();
         let partial_min_lod = std::collections::HashMap::new();
-        let read_hooks = crate::slotcache::SlotBits::new(u64::from(heap_slots));
-        let image_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
-        let non_null_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
-        let buffer_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let read_hooks = crate::slotcache::SlotBits::new(u64::from(slot_cap));
+        let image_slots = crate::slotcache::SlotBits::new(u64::from(slot_cap));
+        let non_null_slots = crate::slotcache::SlotBits::new(u64::from(slot_cap));
+        let buffer_slots = crate::slotcache::SlotBits::new(u64::from(slot_cap));
         let snap = SlotPrepSnap {
             slot_cache: cache.snap(),
             stale_words: &stale_words,
@@ -2069,16 +2089,16 @@ mod tests {
             buffer_slots: &buffer_slots,
             instance: None,
             phys: ash::vk::PhysicalDevice::null(),
-            heap_slots,
-            strides_cap: u64::from(heap_slots),
+            heap_slots: slot_cap,
+            strides_cap: u64::from(slot_cap),
             view_align: 4,
             texel_align: 4,
             fast_aside: true,
             has_strides: false,
             index_slots: true,
             min_lod_supported: false,
-            slot_cache_fast_len: 0,
-            view_addr_fast_len: 0,
+            slot_cache_fast_len: prim_slots as usize,
+            view_addr_fast_len: prim_slots as usize,
             bits_words_len: 0,
             retry_bloom: None,
             sample_nav: false,
@@ -2106,7 +2126,7 @@ mod tests {
         assert_eq!(out.buf_count, 1);
         assert!(matches!(
             out.items.as_slice(),
-            [ChunkItem::Buf { fidx: 7, cache_fast: false, cbv: true, buf_addr: 0x5000_0000, .. }]
+            [ChunkItem::Buf { fidx: 71, cache_fast: false, cbv: true, buf_addr: 0x5000_0000, .. }]
         ));
     }
 
@@ -2139,7 +2159,7 @@ mod tests {
         let mut non_null_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
         non_null_slots.insert(2);
         let buffer_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
-        let view_heaps = vec![(heap_start, heap_end)];
+        let view_heaps = vec![(heap_start, heap_end, 0)];
         let snap = SlotPrepSnap {
             slot_cache: cache.snap(),
             stale_words: &stale_words,
@@ -2284,7 +2304,7 @@ mod tests {
         let image_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
         let non_null_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
         let buffer_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
-        let view_heaps = vec![(heap_start, heap_end)];
+        let view_heaps = vec![(heap_start, heap_end, 0)];
         let snap = SlotPrepSnap {
             slot_cache: cache.snap(),
             stale_words: &stale_words,
@@ -2379,9 +2399,9 @@ mod tests {
         let mut table = ViewTable::default();
         let heap_slots = 4096u32;
         let heap_start = 0x5000_0000u64;
-        let view_heaps = vec![(heap_start, heap_start + u64::from(heap_slots) * 32)];
+        let view_heaps = vec![(heap_start, heap_start + u64::from(heap_slots) * 32, 0)];
         let mut slot_cache = crate::slotcache::SlotCache::default();
-        slot_cache.set_fast_ranges(&view_heaps);
+        slot_cache.set_fast_heaps(&view_heaps);
         let stale_words = HashMap::default();
         let mut buffers = HashMap::default();
         buffers.insert(1u64, (0x1000_0000u64, 4096u64));
@@ -2479,15 +2499,15 @@ mod tests {
         let mut table = ViewTable::default();
         let heap_slots = 65536u32;
         let heap_start = 0x6000_0000u64;
-        let view_heaps = vec![(heap_start, heap_start + u64::from(heap_slots) * 32)];
+        let view_heaps = vec![(heap_start, heap_start + u64::from(heap_slots) * 32, 0)];
         let mut slot_cache_par = crate::slotcache::SlotCache::default();
         let mut slot_cache_ser = crate::slotcache::SlotCache::default();
-        slot_cache_par.set_fast_ranges(&view_heaps);
-        slot_cache_ser.set_fast_ranges(&view_heaps);
+        slot_cache_par.set_fast_heaps(&view_heaps);
+        slot_cache_ser.set_fast_heaps(&view_heaps);
         let mut view_addr_par: crate::slotcache::Paged<u64> = crate::slotcache::Paged::default();
         let mut view_addr_ser: crate::slotcache::Paged<u64> = crate::slotcache::Paged::default();
-        view_addr_par.set_fast_ranges(&view_heaps);
-        view_addr_ser.set_fast_ranges(&view_heaps);
+        view_addr_par.set_fast_heaps(&view_heaps);
+        view_addr_ser.set_fast_heaps(&view_heaps);
 
         let mut buf_desc = [0u32; 10];
         buf_desc[0] = 39; // R32_TYPELESS raw SRV
@@ -2725,7 +2745,7 @@ mod tests {
         non_null_slots.insert(2);
         non_null_slots.insert(3);
         let buffer_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
-        let view_heaps = vec![(heap_start, heap_end)];
+        let view_heaps = vec![(heap_start, heap_end, 0)];
         let buffers = HashMap::default();
         let stale_words = HashMap::default();
         let placed_ids = HashMap::default();
@@ -2834,7 +2854,7 @@ mod tests {
         let image_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
         let non_null_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
         let buffer_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
-        let view_heaps = vec![(heap_start, heap_end)];
+        let view_heaps = vec![(heap_start, heap_end, 0)];
         let buffers = HashMap::default();
         let stale_words = HashMap::default();
         let placed_ids = HashMap::default();
@@ -3009,7 +3029,7 @@ mod tests {
         sblob.data[0] = 0x55;
         sampler_cache.insert(samp_words, (ash::vk::Sampler::from_raw(0x3333), sblob));
         let mut sampler_heaps = HashMap::default();
-        sampler_heaps.insert(1, crate::Heap { kind: 1, start: sampler_start, count: 64 });
+        sampler_heaps.insert(1, crate::Heap { kind: 1, start: sampler_start, count: 64, base: 0 });
 
         let mut table = ViewTable::default();
         table.shapes.push((false, res_words, rest_tex));
@@ -3022,7 +3042,7 @@ mod tests {
         let image_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
         let non_null_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
         let buffer_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
-        let view_heaps = vec![(heap_start, heap_end)];
+        let view_heaps = vec![(heap_start, heap_end, 0)];
         let buffers = HashMap::default();
         let stale_words = HashMap::default();
         let targets_at = std::collections::BTreeMap::new();
@@ -3183,7 +3203,7 @@ mod tests {
         let partial_min_lod = std::collections::HashMap::new();
         let read_hooks = crate::slotcache::SlotBits::new(u64::from(heap_slots));
         let image_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
-        let view_heaps = vec![(heap_start, heap_end)];
+        let view_heaps = vec![(heap_start, heap_end, 0)];
         let known_empty = crate::fx::HashSet::default();
         let mut known_both = crate::fx::HashSet::default();
         known_both.insert(buf_id);
@@ -3389,7 +3409,7 @@ mod tests {
         let mut paced_other = crate::fx::HashSet::default();
         paced_other.insert(heap_start + 64);
 
-        let view_heaps = vec![(heap_start, heap_end)];
+        let view_heaps = vec![(heap_start, heap_end, 0)];
         let buffers = HashMap::default();
         let stale_words = HashMap::default();
         let known = crate::fx::HashSet::default();
@@ -3584,7 +3604,7 @@ mod tests {
         let mut slot_img = vec![0u64, 0xAAAA, 0xBBBB, 0];
         let mut shown0 = vec![0u64, 0x1111, 0x2222, 0];
 
-        let view_heaps = vec![(heap_start, heap_end)];
+        let view_heaps = vec![(heap_start, heap_end, 0)];
         let read_hooks = crate::slotcache::SlotBits::new(u64::from(heap_slots));
         let stale_words = HashMap::default();
         let placed_ids = HashMap::default();
@@ -3699,5 +3719,63 @@ mod tests {
         assert_eq!(shown0[2], 0);
         assert_eq!(slot_img[1], 0);
         assert_eq!(slot_img[2], 0);
+    }
+
+    #[test]
+    fn multi_view_heaps_partition_slots_and_root_table_origins() {
+        let sec_floor = 1_245_184u32;
+        let cap = crate::RAW_TWIN - crate::flatviews::SLOTS - 1;
+
+        // Even if a secondary non-placed heap is created before the primary placed heap, it lands
+        // at `sec_floor` so `[0 .. sec_floor)` remains free for the primary heap (`base = 0`).
+        let (sec1_base, ov1) = crate::slotcache::alloc_view_heap_base([], 128, false, sec_floor, cap);
+        assert!(!ov1);
+        assert_eq!(sec1_base, sec_floor);
+
+        let (prim_base, ovp) = crate::slotcache::alloc_view_heap_base([(sec1_base, 128)], sec_floor, true, sec_floor, cap);
+        assert!(!ovp);
+        assert_eq!(prim_base, 0);
+
+        let (sec2_base, ov2) = crate::slotcache::alloc_view_heap_base(
+            [(prim_base, sec_floor), (sec1_base, 128)],
+            2048,
+            false,
+            sec_floor,
+            cap,
+        );
+        assert!(!ov2);
+        assert_eq!(sec2_base, sec_floor + 128);
+
+        // When only a `base != 0` secondary heap exists, `set_fast_heaps` must keep `fast` empty
+        // (`fast_holds -> (_, None)`) so slot indices are never treated as 0-based.
+        let sec_start = 0x76a4_9e80u64;
+        let sec_end = sec_start + 2048 * 32;
+        let mut cache = crate::slotcache::SlotCache::default();
+        cache.set_fast_heaps(&[(sec_start, sec_end, sec2_base)]);
+        assert_eq!(cache.fast_len(), 0);
+        cache.insert(sec_start + 17 * 32, [VIEW_TAG, 11, 22]);
+        assert_eq!(cache.fast_holds(sec_start + 17 * 32, [VIEW_TAG, 11, 22]), (true, None));
+
+        // Adding the primary `base == 0` heap populates `fast` while preserving secondary entries,
+        // and primary slot 17 (`fidx = Some(17)`) stays disjoint from secondary slot 17.
+        let prim_start = 0x1dac_0000u64;
+        let prim_end = prim_start + 64 * 32;
+        cache.set_fast_heaps(&[(prim_start, prim_end, 0), (sec_start, sec_end, sec2_base)]);
+        cache.insert(prim_start + 17 * 32, [VIEW_TAG, 33, 44]);
+        assert_eq!(cache.fast_holds(prim_start + 17 * 32, [VIEW_TAG, 33, 44]), (true, Some(17)));
+        assert_eq!(cache.fast_holds(sec_start + 17 * 32, [VIEW_TAG, 11, 22]), (true, None));
+
+        // Root descriptor-table origin (`u.root == 2`) shifts secondary handles by `base * 32`
+        // so shaders shifting right by 5 read `sec2_base + 17` instead of primary slot `17`.
+        let sec_heap = crate::Heap { kind: 0, start: sec_start, count: 2048, base: sec2_base };
+        let table_handle = sec_start + 17 * 32;
+        let root_word = table_handle.wrapping_sub(sec_heap.view_origin()) as u32;
+        assert_eq!(root_word >> 5, sec2_base + 17);
+        assert_eq!(root_word & 31, 0);
+
+        // Destroying a secondary heap purges its range from `Paged` while leaving primary intact.
+        cache.clear_range(sec_start, sec_end);
+        assert_eq!(cache.fast_holds(sec_start + 17 * 32, [VIEW_TAG, 11, 22]), (false, None));
+        assert_eq!(cache.fast_holds(prim_start + 17 * 32, [VIEW_TAG, 33, 44]), (true, Some(17)));
     }
 }

@@ -87,23 +87,112 @@ impl Exit {
     }
 }
 
+impl crate::Heap {
+    /// Virtual heap start shifted by `self.base * 32` so `table_handle.wrapping_sub(origin)`
+    /// yields the byte offset into `dbuf0`'s partitioned slot space (`(base + local_slot) * 32`).
+    #[inline(always)]
+    pub(crate) fn view_origin(&self) -> u64 {
+        self.start.wrapping_sub(u64::from(self.base) << 5)
+    }
+}
+
 impl VulkanBackend {
+    /// Total addressable view-heap slot capacity below `mem_base` (`flatviews` + null clamp slot).
+    #[inline(always)]
+    pub(crate) fn slot_cap(&self) -> u32 {
+        self.mem_base
+    }
+
+    pub(crate) fn register_descriptor_heap(
+        &mut self,
+        id: u64,
+        kind: u32,
+        count: u32,
+        start: Option<u64>,
+        flags: u32,
+        addresses: &[u64],
+    ) {
+        // Only shader-visible heaps own slots of the descriptor buffers (all of them share its
+        // index space). A CPU-only heap's slots, written there, landed on the bound heap's slots
+        // of the same index: heapsync/hs3-hs4, once every heap was made at its creation (dozens
+        // of the title's staging heaps), culled the world's near geometry.
+        if flags & 1 == 0 {
+            return;
+        }
+        // Placed in title memory (`start`, only when boxon-gpu-vk's test says so:
+        // `objects::placed_heap_start`), else boxon-gpu-vk's own memory, whose address it notes.
+        let Some(s) = start.or(addresses.first().copied()) else {
+            return;
+        };
+        let bytes = |k: u32, n: u32| u64::from(n) * if k == 0 { 32 } else { 16 };
+        let end = s + bytes(kind, count);
+        if let Some(o) = self.heaps.values().find(|h| h.start < end && s < h.start + bytes(h.kind, h.count)) {
+            let ex = format!("new kind {kind} {s:#x}+{:#x}, live kind {} {:#x}+{:#x}", end - s, o.kind, o.start, bytes(o.kind, o.count));
+            self.note("shader-visible descriptor heap made over a live one", || ex);
+        }
+        let base = if kind == 0 {
+            self.view_addr.clear_range(s, end);
+            self.unmapped_view_heaps.push((s, end));
+            let cap = self.slot_cap();
+            let (b, overflow) = crate::slotcache::alloc_view_heap_base(
+                self.heaps.values().filter(|h| h.kind == 0).map(|h| (h.base, h.count)),
+                count,
+                start.is_some(),
+                self.cfg.heap_slots,
+                cap,
+            );
+            if overflow {
+                self.note("shader-visible view heap exceeds slot partition capacity", || {
+                    format!("start {s:#x} count {count} base {b} cap {cap}")
+                });
+            }
+            b
+        } else {
+            0
+        };
+        self.heaps.insert(id, crate::Heap { kind, start: s, count, base });
+        if kind == 0 {
+            self.rebuild_view_heaps();
+        }
+    }
+
+    pub(crate) fn unregister_descriptor_heap(&mut self, id: u64) {
+        // A shader-visible heap the title released no longer resolves slot addresses: a heap made
+        // later over the same memory with another start or slot base must not find stale state.
+        if let Some(h) = self.heaps.remove(&id) {
+            if h.kind == 0 {
+                let end = h.start + u64::from(h.count) * 32;
+                self.view_addr.clear_range(h.start, end);
+                self.unmapped_view_heaps.push((h.start, end));
+                self.rebuild_view_heaps();
+            }
+            self.note("shader-visible descriptor heap released (its slots resolve no more)", || {
+                format!("kind {} start {:#x} count {} base {}", h.kind, h.start, h.count, h.base)
+            });
+        }
+    }
+
     /// Looks up the descriptor heap slot index for `addr`, caching the most recent heap span.
     #[inline(always)]
     pub(crate) fn slot_index(&self, addr: u64) -> Option<u32> {
-        let (s, e) = self.hot_counts.view_heap_cached();
+        let (s, e, base) = self.hot_counts.view_heap_cached();
         if addr >= s && addr < e {
-            return Some(((addr - s) >> 5) as u32);
+            return Some(base + (((addr - s) >> 5) as u32));
         }
-        let &(s, e) = self.view_heaps.iter().find(|&&(s, e)| addr >= s && addr < e)?;
-        self.hot_counts.set_view_heap((s, e));
-        Some(((addr - s) >> 5) as u32)
+        let &(s, e, base) = self.view_heaps.iter().find(|&&(s, e, _)| addr >= s && addr < e)?;
+        self.hot_counts.set_view_heap((s, e, base));
+        Some(base + (((addr - s) >> 5) as u32))
     }
 
     pub(crate) fn rebuild_view_heaps(&mut self) {
-        self.view_heaps = self.heaps.values().filter(|h| h.kind == 0).map(|h| (h.start, h.start + u64::from(h.count) * 32)).collect();
+        self.view_heaps = self
+            .heaps
+            .values()
+            .filter(|h| h.kind == 0)
+            .map(|h| (h.start, h.start + u64::from(h.count) * 32, h.base))
+            .collect();
         self.hot_counts.clear_view_heap();
-        self.view_addr.set_fast_ranges(&self.view_heaps);
+        self.view_addr.set_fast_heaps(&self.view_heaps);
     }
 
     /// Shared hook dispatch when a live in-list op actually reads slot `index` (`!index_slots`).
@@ -294,9 +383,9 @@ impl VulkanBackend {
         if self.watch.is_some() || crate::envc!("VKB_WATCH_SHADER").is_ok() {
             self.slot_dbg.insert(index, format!("{:?}", view).chars().take(400).collect());
         }
-        if index >= self.cfg.heap_slots {
+        if index >= self.slot_cap() {
             self.fail("slot beyond the descriptor array", || format!("{index}"));
-            return Exit::Final("the slot's index is past the backend's descriptor array (cfg.heap_slots), whatever its words");
+            return Exit::Final("the slot's index is past the backend's descriptor array (slot_cap), whatever its words");
         }
         match view {
             View::Constant { address, size } => {
@@ -675,7 +764,7 @@ impl VulkanBackend {
             Some(i) => i,
             None => self.slot_index(addr)?,
         };
-        if index >= self.cfg.heap_slots {
+        if index >= self.slot_cap() {
             return None;
         }
         if self.precise && !self.direct {
@@ -827,7 +916,7 @@ impl VulkanBackend {
         len: u64,
         entry: u32,
     ) -> bool {
-        if index >= self.cfg.heap_slots
+        if index >= self.slot_cap()
             || u64::from(index) >= SLOT_STRIDES_COUNT
             || self.image_slots.contains(index)
             || self.read_hooks.contains(index)
@@ -917,7 +1006,7 @@ impl VulkanBackend {
             return None;
         }
         let index = fast_idx.or_else(|| self.slot_index(addr))?;
-        if index >= self.cfg.heap_slots {
+        if index >= self.slot_cap() {
             return None;
         }
         let (image, view, clamped) = if srv {

@@ -212,7 +212,7 @@ unsafe impl Sync for SlotScanSnap<'_> {}
 
 #[inline]
 fn be_idx_hit_for_stage1(be: &crate::VulkanBackend, idx: u32) -> Option<(Option<(crate::exact::Key, u64)>, Option<u64>)> {
-    if idx >= be.cfg.heap_slots {
+    if idx >= be.slot_cap() {
         return None;
     }
     if !be.read_hooks.contains(idx) {
@@ -460,7 +460,7 @@ impl Live {
 
     #[inline]
     fn idx_pure_for_stage1(&self, idx: u32) -> bool {
-        idx < self.be.cfg.heap_slots
+        idx < self.be.slot_cap()
             && (!self.be.read_hooks.contains(idx) || self.be.slot_hook_is_clean_depth_srv(idx))
     }
 
@@ -1455,7 +1455,7 @@ impl Live {
             return;
         }
         let t0 = crate::tick::Tick::now();
-        self.slot_cache.set_fast_ranges(&self.be.view_heaps);
+        self.sync_fast_view_heaps();
         let mut specs: Vec<TaskSpec<'a>> = Vec::with_capacity(items.len());
         let mut carry = SyncCarry {
             since: self.be.since,
@@ -1476,7 +1476,7 @@ impl Live {
                 s1_n = 0;
                 self.flush_parallel_chunk(&mut specs);
                 self.run_list_inner(l, v, (0..v.len()).map(|i| (i, true)));
-                self.slot_cache.set_fast_ranges(&self.be.view_heaps);
+                self.sync_fast_view_heaps();
                 self.stats.lists_run += 1;
                 carry = SyncCarry {
                     since: self.be.since,

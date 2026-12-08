@@ -73,11 +73,16 @@ impl crate::VulkanBackend {
             }
         }
         let base = tr.push_base as usize + 2 * tr.roots.len();
-        let start = self.rec.bound_heaps.iter().filter_map(|i| self.heaps.get(i)).find(|x| x.kind == 0).map_or(0, |x| x.start);
+        let origin = self.rec.bound_heaps.iter().filter_map(|i| self.heaps.get(i)).find(|x| x.kind == 0).map(|x| x.view_origin());
         for u in &tr.user_words {
             let v = match u.root {
                 0 => self.rec.root_const(stage, u.slot, u.dword),
-                2 => self.rec.root_table(stage, u.slot).unwrap_or(0).wrapping_sub(start) as u32,
+                2 => match (self.rec.root_table(stage, u.slot), origin) {
+                    (Some(t), Some(o)) => t.wrapping_sub(o) as u32,
+                    (Some(t), None) => t as u32,
+                    (None, Some(_)) => (crate::RAW_TWIN - 1) << 5,
+                    (None, None) => 0,
+                },
                 r if r >= 6 => match r - 6 {
                     0x100 => {
                         if self.mem_base == 0 {

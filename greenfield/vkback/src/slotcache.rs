@@ -12,7 +12,7 @@ const STEP: u64 = 16;
 const PER_PAGE: usize = (PAGE / STEP) as usize;
 
 const MAX_FAST_SLOTS: usize = 4_194_304;
-const MAX_EXTRA_FAST: usize = 3;
+const MAX_EXTRA_FAST: usize = 8;
 
 #[derive(Clone, Copy)]
 pub(crate) struct FastSlot<T: Copy> {
@@ -36,7 +36,7 @@ pub struct Paged<T: Copy + Default + PartialEq> {
     fast_bytes: u64,
     fast: Box<[FastSlot<T>]>,
     extra_fast: Vec<FastRange<T>>,
-    last_ranges: Vec<(u64, u64)>,
+    last_ranges: Vec<(u64, u64, u32)>,
     last_ranges_set: bool,
 }
 
@@ -154,65 +154,85 @@ unsafe impl<T: Copy + Default + PartialEq + Send> Send for Paged<T> {}
 pub type SlotCache = Paged<[u32; 3]>;
 
 impl<T: Copy + Default + PartialEq> Paged<T> {
-    /// Installs a flat O(1) array for 32-byte view-heap slots in `[start, end)`, preserving any
-    /// existing entries across transitions.
+    /// Installs a flat O(1) array for 32-byte view-heap slots in `[start, end)` at slot base 0,
+    /// preserving any existing entries across transitions.
     pub fn set_fast_range(&mut self, start: u64, end: u64) {
-        self.set_fast_ranges(&[(start, end)]);
+        self.set_fast_heaps(&[(start, end, 0)]);
     }
 
-    /// Installs flat O(1) arrays for the largest 32-byte view-heap range plus up to 3 secondary
-    /// non-overlapping ranges, preserving any existing entries across transitions.
+    /// Installs flat O(1) arrays for the largest 32-byte view-heap range (treated as base 0) plus
+    /// secondary non-overlapping ranges, preserving any existing entries across transitions.
     pub fn set_fast_ranges(&mut self, ranges: &[(u64, u64)]) {
-        if self.last_ranges_set && self.last_ranges.as_slice() == ranges {
-            return;
-        }
-        let mut valid: Vec<(u64, u64)> = ranges
+        let mut sorted: Vec<(u64, u64)> = ranges
             .iter()
             .copied()
-            .filter(|&(start, end)| {
+            .filter(|&(start, end)| start != 0 && end > start && (start & 31) == 0 && (end & 31) == 0)
+            .collect();
+        sorted.sort_unstable_by(|a, b| (b.1 - b.0).cmp(&(a.1 - a.0)).then_with(|| a.0.cmp(&b.0)));
+        let primary = sorted.first().copied();
+        let heaps: Vec<(u64, u64, u32)> = ranges
+            .iter()
+            .copied()
+            .map(|(s, e)| (s, e, if Some((s, e)) == primary { 0 } else { 1 }))
+            .collect();
+        self.set_fast_heaps(&heaps);
+    }
+
+    /// Installs flat O(1) arrays for `(start, end, base)` view heaps. Only a heap with `base == 0`
+    /// may occupy `self.fast` (whose relative index is returned as `Some(slot_idx)` by
+    /// [`Paged::fast_holds`]); all `base != 0` heaps go into `extra_fast` (`fast_holds -> None`).
+    pub fn set_fast_heaps(&mut self, heaps: &[(u64, u64, u32)]) {
+        if self.last_ranges_set && self.last_ranges.as_slice() == heaps {
+            return;
+        }
+        let mut valid: Vec<(u64, u64, u32)> = heaps
+            .iter()
+            .copied()
+            .filter(|&(start, end, _)| {
                 start != 0 && end > start && (start & 31) == 0 && (end & 31) == 0 && {
                     let count = ((end - start) >> 5) as usize;
                     count > 0 && count <= MAX_FAST_SLOTS
                 }
             })
             .collect();
-        if valid.is_empty() {
-            self.last_ranges.clear();
-            self.last_ranges.extend_from_slice(ranges);
-            self.last_ranges_set = true;
-            return;
-        }
-        valid.sort_unstable_by(|a, b| (b.1 - b.0).cmp(&(a.1 - a.0)).then_with(|| a.0.cmp(&b.0)));
+        valid.sort_unstable_by(|a, b| {
+            (a.2 != 0)
+                .cmp(&(b.2 != 0))
+                .then_with(|| (b.1 - b.0).cmp(&(a.1 - a.0)))
+                .then_with(|| a.0.cmp(&b.0))
+        });
 
-        let mut selected: Vec<(u64, u64)> = Vec::with_capacity(1 + MAX_EXTRA_FAST);
+        let mut primary: Option<(u64, u64)> = None;
+        let mut selected_extra: Vec<(u64, u64)> = Vec::with_capacity(MAX_EXTRA_FAST);
         let mut extra_slots = 0usize;
-        for (start, end) in valid {
-            if selected.iter().any(|&(s, e)| start < e && end > s) {
+        for (start, end, base) in valid {
+            let overlaps_prim = primary.is_some_and(|(ps, pe)| start < pe && end > ps);
+            if overlaps_prim || selected_extra.iter().any(|&(s, e)| start < e && end > s) {
                 continue;
             }
-            if selected.is_empty() {
-                selected.push((start, end));
+            if primary.is_none() && base == 0 {
+                primary = Some((start, end));
             } else {
                 let count = ((end - start) >> 5) as usize;
-                if selected.len() - 1 >= MAX_EXTRA_FAST || extra_slots + count > MAX_FAST_SLOTS {
+                if selected_extra.len() >= MAX_EXTRA_FAST || extra_slots + count > MAX_FAST_SLOTS {
                     continue;
                 }
                 extra_slots += count;
-                selected.push((start, end));
+                selected_extra.push((start, end));
             }
         }
 
-        let (p_start, p_end) = selected[0];
+        let (p_start, p_end) = primary.unwrap_or((0, 0));
         let p_bytes = p_end - p_start;
-        let extra_matches = self.extra_fast.len() == selected.len() - 1
+        let extra_matches = self.extra_fast.len() == selected_extra.len()
             && self
                 .extra_fast
                 .iter()
-                .zip(&selected[1..])
+                .zip(&selected_extra)
                 .all(|(cur, &(s, e))| cur.start == s && cur.bytes == e - s);
         if self.fast_start == p_start && self.fast_bytes == p_bytes && extra_matches {
             self.last_ranges.clear();
-            self.last_ranges.extend_from_slice(ranges);
+            self.last_ranges.extend_from_slice(heaps);
             self.last_ranges_set = true;
             return;
         }
@@ -237,8 +257,12 @@ impl<T: Copy + Default + PartialEq> Paged<T> {
             }
         }
 
-        let mut flat = vec![FastSlot { set: false, val: def }; (p_bytes >> 5) as usize].into_boxed_slice();
-        let mut extra: Vec<FastRange<T>> = selected[1..]
+        let mut flat = if p_bytes > 0 {
+            vec![FastSlot { set: false, val: def }; (p_bytes >> 5) as usize].into_boxed_slice()
+        } else {
+            Box::default()
+        };
+        let mut extra: Vec<FastRange<T>> = selected_extra
             .iter()
             .map(|&(s, e)| {
                 let bytes = e - s;
@@ -250,23 +274,26 @@ impl<T: Copy + Default + PartialEq> Paged<T> {
             })
             .collect();
 
-        for (&page, arr) in &mut self.pages {
-            let base = page * PAGE;
-            let page_end = base + PAGE;
-            if !selected.iter().any(|&(s, e)| base < e && page_end > s) {
-                continue;
-            }
-            for (j, slot) in arr.iter_mut().enumerate() {
-                let addr = base + (j as u64) * STEP;
-                if (addr & 31) != 0 || *slot == def {
+        if p_bytes > 0 || !extra.is_empty() {
+            for (&page, arr) in &mut self.pages {
+                let base = page * PAGE;
+                let page_end = base + PAGE;
+                let hits_prim = p_bytes > 0 && base < p_end && page_end > p_start;
+                if !hits_prim && !selected_extra.iter().any(|&(s, e)| base < e && page_end > s) {
                     continue;
                 }
-                if addr >= p_start && addr < p_end {
-                    flat[((addr - p_start) >> 5) as usize] = FastSlot { set: true, val: *slot };
-                    *slot = def;
-                } else if let Some(r) = extra.iter_mut().find(|r| addr >= r.start && addr < r.start + r.bytes) {
-                    r.slots[((addr - r.start) >> 5) as usize] = FastSlot { set: true, val: *slot };
-                    *slot = def;
+                for (j, slot) in arr.iter_mut().enumerate() {
+                    let addr = base + (j as u64) * STEP;
+                    if (addr & 31) != 0 || *slot == def {
+                        continue;
+                    }
+                    if p_bytes > 0 && addr >= p_start && addr < p_end {
+                        flat[((addr - p_start) >> 5) as usize] = FastSlot { set: true, val: *slot };
+                        *slot = def;
+                    } else if let Some(r) = extra.iter_mut().find(|r| addr >= r.start && addr < r.start + r.bytes) {
+                        r.slots[((addr - r.start) >> 5) as usize] = FastSlot { set: true, val: *slot };
+                        *slot = def;
+                    }
                 }
             }
         }
@@ -277,8 +304,83 @@ impl<T: Copy + Default + PartialEq> Paged<T> {
         self.fast = flat;
         self.extra_fast = extra;
         self.last_ranges.clear();
-        self.last_ranges.extend_from_slice(ranges);
+        self.last_ranges.extend_from_slice(heaps);
         self.last_ranges_set = true;
+    }
+
+    /// Purges all cached entries in `[start, end)` when a descriptor heap is created or destroyed.
+    pub fn clear_range(&mut self, start: u64, end: u64) {
+        if end <= start {
+            return;
+        }
+        let def = T::default();
+        if self.fast_bytes > 0 {
+            let f_end = self.fast_start + self.fast_bytes;
+            let lo = start.max(self.fast_start);
+            let hi = end.min(f_end);
+            if lo < hi {
+                let i0 = ((lo - self.fast_start) >> 5) as usize;
+                let i1 = ((hi - self.fast_start).div_ceil(32)) as usize;
+                let end_i = i1.min(self.fast.len());
+                if i0 < end_i {
+                    self.fast[i0..end_i].fill(FastSlot { set: false, val: def });
+                }
+            }
+        }
+        for r in &mut self.extra_fast {
+            let r_end = r.start + r.bytes;
+            let lo = start.max(r.start);
+            let hi = end.min(r_end);
+            if lo < hi {
+                let i0 = ((lo - r.start) >> 5) as usize;
+                let i1 = ((hi - r.start).div_ceil(32)) as usize;
+                let end_i = i1.min(r.slots.len());
+                if i0 < end_i {
+                    r.slots[i0..end_i].fill(FastSlot { set: false, val: def });
+                }
+            }
+        }
+        if !self.odd.is_empty() {
+            self.odd.retain(|&a, _| a < start || a >= end);
+        }
+        if !self.pages.is_empty() {
+            self.last = None;
+            let p0 = start / PAGE;
+            let p1 = (end - 1) / PAGE;
+            let span_pages = p1.saturating_sub(p0).saturating_add(1);
+            if (self.pages.len() as u64) <= span_pages {
+                self.pages.retain(|&page, arr| {
+                    if page < p0 || page > p1 {
+                        return true;
+                    }
+                    let base = page * PAGE;
+                    if base >= start && base + PAGE <= end {
+                        return false;
+                    }
+                    for (j, slot) in arr.iter_mut().enumerate() {
+                        let a = base + (j as u64) * STEP;
+                        if a >= start && a < end {
+                            *slot = def;
+                        }
+                    }
+                    true
+                });
+            } else {
+                for page in p0..=p1 {
+                    let base = page * PAGE;
+                    if base >= start && base + PAGE <= end {
+                        self.pages.remove(&page);
+                    } else if let Some(arr) = self.pages.get_mut(&page) {
+                        for (j, slot) in arr.iter_mut().enumerate() {
+                            let a = base + (j as u64) * STEP;
+                            if a >= start && a < end {
+                                *slot = def;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[inline]
@@ -521,6 +623,56 @@ impl<T: Copy + Default + PartialEq> Paged<T> {
         let i = ((addr % PAGE) / STEP) as usize;
         self.page(addr / PAGE, false).map_or(T::default(), |p| p[i])
     }
+}
+
+/// Allocates a non-overlapping `[base .. base + count)` slot partition inside `[0 .. cap)` for a
+/// shader-visible `CBV_SRV_UAV` (`kind == 0`) descriptor heap. Placed or large primary heaps
+/// prefer `base = 0`; smaller non-placed secondary heaps are placed in `[sec_floor .. cap)` so
+/// they never collide with primary low slots (`0 .. sec_floor`), regardless of creation order.
+pub(crate) fn alloc_view_heap_base(
+    existing: impl IntoIterator<Item = (u32, u32)>,
+    count: u32,
+    placed: bool,
+    sec_floor: u32,
+    cap: u32,
+) -> (u32, bool) {
+    let mut spans: Vec<(u32, u32)> = existing
+        .into_iter()
+        .filter(|&(_, n)| n > 0)
+        .map(|(b, n)| (b, b.saturating_add(n)))
+        .collect();
+    spans.sort_unstable_by_key(|&(b, _)| b);
+
+    let floor = sec_floor.min(cap);
+    let sec_room = cap.saturating_sub(floor);
+    let prefer_zero = placed || count > sec_room;
+    let first_fit = |from: u32, limit: u32| -> Option<u32> {
+        let mut cand = from;
+        for &(s, e) in &spans {
+            if e <= cand {
+                continue;
+            }
+            if cand.checked_add(count).is_some_and(|end| end <= s) {
+                break;
+            }
+            cand = cand.max(e);
+        }
+        cand.checked_add(count).filter(|&end| end <= limit).map(|_| cand)
+    };
+
+    if prefer_zero {
+        if let Some(b) = first_fit(0, cap) {
+            return (b, false);
+        }
+    } else {
+        if let Some(b) = first_fit(floor, cap) {
+            return (b, false);
+        }
+        if let Some(b) = first_fit(0, cap) {
+            return (b, false);
+        }
+    }
+    (if prefer_zero { 0 } else { floor }, true)
 }
 
 /// One bit per view-heap slot index below a fixed count. A `HashSet<u32>` of up to 2^21 indices

@@ -157,7 +157,7 @@ pub struct HotCounts {
     not_a_view_extra: std::cell::Cell<u64>,
     addr_zero_window: std::cell::Cell<u64>,
     addr_zero_extra: std::cell::Cell<u64>,
-    last_view_heap: std::cell::Cell<(u64, u64)>,
+    last_view_heap: std::cell::Cell<(u64, u64, u32)>,
 }
 
 impl HotCounts {
@@ -167,18 +167,18 @@ impl HotCounts {
     pub const LISTS_PARALLEL: &'static str = "execpar: lists parallel (count only)";
 
     #[inline(always)]
-    pub fn view_heap_cached(&self) -> (u64, u64) {
+    pub fn view_heap_cached(&self) -> (u64, u64, u32) {
         self.last_view_heap.get()
     }
 
     #[inline]
-    pub fn set_view_heap(&self, h: (u64, u64)) {
+    pub fn set_view_heap(&self, h: (u64, u64, u32)) {
         self.last_view_heap.set(h);
     }
 
     #[inline]
     pub fn clear_view_heap(&self) {
-        self.last_view_heap.set((0, 0));
+        self.last_view_heap.set((0, 0, 0));
     }
 
     /// Samples the first `notes::DENSE` `NotAView` hits per window and batches the remaining count.

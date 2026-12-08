@@ -251,6 +251,7 @@ pub(crate) struct Heap {
     pub(crate) kind: u32,
     pub(crate) start: u64,
     pub(crate) count: u32,
+    pub(crate) base: u32,
 }
 
 pub(crate) enum DrawCall {
@@ -347,8 +348,9 @@ pub struct VulkanBackend {
     pub(crate) pipelines: HashMap<u64, PipelineInfo>,
     pub(crate) built: HashMap<u64, Pipe>,
     pub(crate) heaps: HashMap<u64, Heap>,
-    /// The view heaps' (start, end) addresses, for `slot_index` (a lookup per slot read).
-    pub(crate) view_heaps: Vec<(u64, u64)>,
+    /// The view heaps' `(start, end, slot_base)` ranges for `slot_index` (a lookup per slot read).
+    pub(crate) view_heaps: Vec<(u64, u64, u32)>,
+    pub(crate) unmapped_view_heaps: Vec<(u64, u64)>,
     // state
     pub tm: Option<tmem::TitleMemory>,
     tex: Option<TexProvider>,
@@ -812,6 +814,7 @@ impl VulkanBackend {
                 built: HashMap::new(),
                 heaps: HashMap::new(),
                 view_heaps: Vec::new(),
+                unmapped_view_heaps: Vec::new(),
                 tm,
                 tex: None,
                 placed_ids: HashMap::new(),
@@ -865,7 +868,7 @@ impl VulkanBackend {
                 buffers: HashMap::new(),
                 gone_ids: HashSet::new(),
                 view_addr: Default::default(),
-                mem_base: n.min(RAW_TWIN - flatviews::SLOTS - 1),
+                mem_base: RAW_TWIN - flatviews::SLOTS - 1,
                 rec: listrec::ListRec::new(),
                 pstate: Default::default(),
                 last_vb_slots: vec![],
@@ -2399,28 +2402,7 @@ impl Backend for VulkanBackend {
         let mut body = || {
         match &obj.kind {
             Kind::DescriptorHeap { kind, count, start, flags } => {
-                // Only shader-visible heaps own slots of the descriptor buffers (all of them share
-                // its index space). A CPU-only heap's slots, written there, landed on the bound
-                // heap's slots of the same index: heapsync/hs3-hs4, once every heap was made at its
-                // creation (dozens of the title's staging heaps), culled the world's near geometry.
-                if flags & 1 == 0 {
-                    return;
-                }
-                // Placed in title memory (`start`, only when boxon-gpu-vk's test says so:
-                // `objects::placed_heap_start`), else boxon-gpu-vk's own memory, whose address it
-                // notes with the creation.
-                if let Some(s) = start.or(obj.addresses.first().copied()) {
-                    // A live heap whose range the new one overlaps (rule 32: two live heaps never
-                    // share memory; a released one is gone from `heaps`, `destroy_object`).
-                    let bytes = |k: u32, n: u32| u64::from(n) * if k == 0 { 32 } else { 16 };
-                    let end = s + bytes(*kind, *count);
-                    if let Some(o) = self.heaps.values().find(|h| h.start < end && s < h.start + bytes(h.kind, h.count)) {
-                        let ex = format!("new kind {kind} {s:#x}+{:#x}, live kind {} {:#x}+{:#x}", end - s, o.kind, o.start, bytes(o.kind, o.count));
-                        self.note("shader-visible descriptor heap made over a live one", || ex);
-                    }
-                    self.heaps.insert(obj.id, Heap { kind: *kind, start: s, count: *count });
-                    self.rebuild_view_heaps();
-                }
+                self.register_descriptor_heap(obj.id, *kind, *count, *start, *flags, &obj.addresses);
             }
             Kind::Signature { args, .. } => {
                 if let Some(t) = args.first() {
@@ -2480,15 +2462,7 @@ impl Backend for VulkanBackend {
     }
 
     fn destroy_object(&mut self, id: Id) {
-        // A shader-visible heap the title released no longer resolves slot addresses: a heap made
-        // later over the same memory with another start must not find this one first
-        // (`slot_index`, the sampler lookup in slotwrite.rs). As boxon-gpu-vk's descriptor.rs
-        // `Heap::drop`, which takes the heap out of SHADER_HEAPS (and fork 53126284e /
-        // 47747d623, a released heap's state serving the next heap at its address). Counted.
-        if let Some(h) = self.heaps.remove(&id) {
-            self.rebuild_view_heaps();
-            self.note("shader-visible descriptor heap released (its slots resolve no more)", || format!("kind {} start {:#x} count {}", h.kind, h.start, h.count));
-        }
+        self.unregister_descriptor_heap(id);
         // An image goes with its views (a new image may get the same handle), once the GPU is past
         // the last batch that may use them. Descriptors written earlier may still name the views,
         // but the title no longer reads a destroyed resource through them (as on D3D12).

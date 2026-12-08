@@ -148,7 +148,7 @@ pub(super) struct SlotPrepSnap<'a> {
     pub(super) slot_cache: crate::slotcache::PagedSnap<'a, [u32; 3]>,
     pub(super) stale_words: &'a HashMap<u64, [u32; 3]>,
     pub(super) table: &'a ViewTable,
-    pub(super) view_heaps: &'a [(u64, u64)],
+    pub(super) view_heaps: &'a [(u64, u64, u32)],
     pub(super) buffers: &'a HashMap<u64, (u64, u64)>,
     pub(super) gone_ids: &'a crate::fx::HashSet<u64>,
     pub(super) known: &'a crate::fx::HashSet<u64>,
@@ -197,17 +197,17 @@ pub(super) struct SlotPrepSnap<'a> {
 }
 
 #[inline(always)]
-fn slot_index_in(view_heaps: &[(u64, u64)], last_heap: &mut (u64, u64), addr: u64) -> Option<u32> {
+fn slot_index_in(view_heaps: &[(u64, u64, u32)], last_heap: &mut (u64, u64, u32), addr: u64) -> Option<u32> {
     if addr >= last_heap.0 && addr < last_heap.1 {
-        return Some(((addr - last_heap.0) >> 5) as u32);
+        return Some(last_heap.2 + (((addr - last_heap.0) >> 5) as u32));
     }
-    let &(s, e) = view_heaps.iter().find(|&&(s, e)| addr >= s && addr < e)?;
-    *last_heap = (s, e);
-    Some(((addr - s) >> 5) as u32)
+    let &(s, e, base) = view_heaps.iter().find(|&&(s, e, _)| addr >= s && addr < e)?;
+    *last_heap = (s, e, base);
+    Some(base + (((addr - s) >> 5) as u32))
 }
 
 #[inline(always)]
-fn slot_idx_for(snap: &SlotPrepSnap<'_>, last_heap: &mut (u64, u64), fidx: Option<u32>, addr: u64) -> Option<(u32, bool)> {
+fn slot_idx_for(snap: &SlotPrepSnap<'_>, last_heap: &mut (u64, u64, u32), fidx: Option<u32>, addr: u64) -> Option<(u32, bool)> {
     match fidx {
         Some(idx) => Some((idx, true)),
         None => slot_index_in(snap.view_heaps, last_heap, addr).map(|idx| (idx, false)),
@@ -215,7 +215,7 @@ fn slot_idx_for(snap: &SlotPrepSnap<'_>, last_heap: &mut (u64, u64), fidx: Optio
 }
 
 #[inline(always)]
-fn pure_fast_idx(snap: &SlotPrepSnap<'_>, last_heap: &mut (u64, u64), fidx: Option<u32>, addr: u64) -> Option<(u32, bool, bool)> {
+fn pure_fast_idx(snap: &SlotPrepSnap<'_>, last_heap: &mut (u64, u64, u32), fidx: Option<u32>, addr: u64) -> Option<(u32, bool, bool)> {
     let (idx, cache_fast) = slot_idx_for(snap, last_heap, fidx, addr)?;
     if idx < snap.heap_slots && u64::from(idx) < snap.strides_cap && !snap.read_hooks.contains(idx) {
         Some((idx, cache_fast, snap.image_slots.contains(idx)))
@@ -228,7 +228,7 @@ fn pure_fast_idx(snap: &SlotPrepSnap<'_>, last_heap: &mut (u64, u64), fidx: Opti
 #[allow(clippy::too_many_arguments)]
 fn record_buf_fb(
     snap: &SlotPrepSnap<'_>,
-    last_heap: &mut (u64, u64),
+    last_heap: &mut (u64, u64, u32),
     fidx: Option<u32>,
     addr: u64,
     missing_res: bool,
@@ -340,7 +340,7 @@ pub(super) fn fast_commit_shard(idx: u32) -> usize {
 #[allow(clippy::too_many_arguments)]
 fn try_push_null(
     snap: &SlotPrepSnap<'_>,
-    last_heap: &mut (u64, u64),
+    last_heap: &mut (u64, u64, u32),
     sharded: &mut [Vec<crate::descjob::Job>; crate::descjob::DESC_SHARDS],
     items: &mut Vec<ChunkItem>,
     out: &mut ChunkOut,
@@ -600,7 +600,7 @@ pub(super) fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], b
 pub(super) fn prepare_slots_chunk_into(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: usize, out: &mut ChunkOut) {
     out.clear_for_reuse();
     out.base_idx = base_idx;
-    let mut last_heap = (0u64, 0u64);
+    let mut last_heap = (0u64, 0u64, 0u32);
     let mut hits = 0u64;
     let mut buf_count = 0usize;
     let mut tex_count = 0usize;

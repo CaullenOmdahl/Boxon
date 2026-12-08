@@ -20,7 +20,7 @@ struct WorkerCtx<'a, 'b> {
     cur_rt_fmts: [vk::Format; 8],
     cur_depth_att: Option<ResolvedAtt>,
     cur_depth_fmt: vk::Format,
-    cur_view_heap_start: u64,
+    cur_view_heap_origin: Option<u64>,
     cached_pipe: (u64, Option<&'a crate::Pipe>, Option<&'a frame::gfx::GraphicsState>),
     va_cache: [(u64, u64, u64); 4],
     va_hand: u8,
@@ -457,11 +457,16 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
             }
         }
         let base = tr.push_base as usize + 2 * tr.roots.len();
-        let start = self.cur_view_heap_start;
+        let origin = self.cur_view_heap_origin;
         for u in &tr.user_words {
             let v = match u.root {
                 0 => self.rec.root_const(stage, u.slot, u.dword),
-                2 => self.rec.root_table(stage, u.slot).unwrap_or(0).wrapping_sub(start) as u32,
+                2 => match (self.rec.root_table(stage, u.slot), origin) {
+                    (Some(t), Some(o)) => t.wrapping_sub(o) as u32,
+                    (Some(t), None) => t as u32,
+                    (None, Some(_)) => (crate::RAW_TWIN - 1) << 5,
+                    (None, None) => 0,
+                },
                 r if r >= 6 => match r - 6 {
                     0x100 => {
                         if self.snap.mem_base == 0 {
@@ -1132,7 +1137,7 @@ pub(super) fn record_one_list(
         cur_rt_fmts: [vk::Format::UNDEFINED; 8],
         cur_depth_att: None,
         cur_depth_fmt: vk::Format::UNDEFINED,
-        cur_view_heap_start: 0,
+        cur_view_heap_origin: None,
         cached_pipe: (u64::MAX, None, None),
         va_cache: [(0, 0, 0); 4],
         va_hand: 0,
@@ -1305,13 +1310,13 @@ pub(super) fn record_one_list(
                 for chunk in b.chunks_exact(8) {
                     w.rec.bound_heaps.push(u64::from_le_bytes(chunk.try_into().unwrap()));
                 }
-                w.cur_view_heap_start = w
+                w.cur_view_heap_origin = w
                     .rec
                     .bound_heaps
                     .iter()
                     .filter_map(|i| snap.heaps.get(i))
                     .find(|x| x.kind == 0)
-                    .map_or(0, |x| x.start);
+                    .map(|x| x.view_origin());
             }
             Entry::Targets => {
                 let pt = &spec.targets[w.target_cursor];
@@ -1532,7 +1537,7 @@ mod tests {
                 cur_rt_fmts: [vk::Format::UNDEFINED; 8],
                 cur_depth_att: None,
                 cur_depth_fmt: vk::Format::UNDEFINED,
-                cur_view_heap_start: 0,
+                cur_view_heap_origin: None,
                 cached_pipe: (u64::MAX, None, None),
                 va_cache: [(0, 0, 0); 4],
                 va_hand: 0,
@@ -1626,7 +1631,7 @@ mod tests {
             cur_rt_fmts: [vk::Format::UNDEFINED; 8],
             cur_depth_att: None,
             cur_depth_fmt: vk::Format::UNDEFINED,
-            cur_view_heap_start: 0,
+            cur_view_heap_origin: None,
             cached_pipe: (u64::MAX, None, None),
             va_cache: [(0, 0, 0); 4],
             va_hand: 0,
