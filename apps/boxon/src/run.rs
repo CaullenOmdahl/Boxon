@@ -182,16 +182,34 @@ pub fn run(
     }
     #[cfg(windows)]
     if execute && boxon_hle::port_descriptors::on() {
-        let sites = profile
+        use boxon_loader::descriptor_sites::{
+            Hooked, analyze_store_at, apply, cache_path_for, last_stub_range, load_cached_sites,
+            save_cached_sites,
+        };
+        let profile_sites = profile
             .as_ref()
             .map(|p| descriptor_sites_for(&p.descriptor_sites))
             .unwrap_or_default();
+        let cache_path = cache_path_for(&hash);
+        let (sites, source) = if !profile_sites.is_empty() {
+            (profile_sites, "profile")
+        } else if let Some(ref path) = cache_path {
+            let cached = load_cached_sites(path);
+            if !cached.is_empty() {
+                (cached, "cached")
+            } else {
+                (Vec::new(), "none")
+            }
+        } else {
+            (Vec::new(), "none")
+        };
+
         if sites.is_empty() {
             println!(
-                "renderer port 2: no descriptor sites in profile; leaving target stores untouched"
+                "renderer port 2: no descriptor sites in profile or cache; discovering at runtime"
             );
+            boxon_hle::port_descriptors::hooked(image.base(), image_size, 0);
         } else {
-            use boxon_loader::descriptor_sites::{Hooked, apply};
             // SAFETY: the image stays mapped and nothing of it has run yet.
             let done = unsafe {
                 apply(
@@ -203,13 +221,52 @@ pub fn run(
             };
             let patched = done.iter().filter(|d| **d == Hooked::Done).count();
             println!(
-                "renderer port 2: {patched} of {} descriptor record stores patched",
+                "renderer port 2: {patched} of {} descriptor record stores patched ({source})",
                 sites.len()
             );
             boxon_hle::port_descriptors::hooked(image.base(), image_size, patched);
-            if let Some((s, l)) = boxon_loader::descriptor_sites::last_stub_range() {
+            if let Some((s, l)) = last_stub_range() {
                 boxon_hle::port_descriptors::set_stub_range(s, l);
             }
+        }
+
+        if source != "profile"
+            && let Some(path) = cache_path
+        {
+            let base = image.base();
+            let initial_sites = sites;
+            boxon_hle::port_descriptors::set_discovery_handler(Box::new(move |rvas| {
+                // SAFETY: the mapped image `[base..base + image_size)` outlives title threads.
+                let image_bytes = unsafe { std::slice::from_raw_parts(base as *const u8, image_size) };
+                let mut merged = initial_sites.clone();
+                let mut analyzed = 0usize;
+                for &rva in rvas {
+                    if let Some(site) = analyze_store_at(image_bytes, rva) {
+                        analyzed += 1;
+                        merged.push(site);
+                    }
+                }
+                if analyzed > 0 {
+                    if let Err(err) = save_cached_sites(&path, &merged) {
+                        eprintln!(
+                            "renderer port 2: failed to save discovered descriptor sites to {}: {err:#}",
+                            path.display()
+                        );
+                    } else {
+                        println!(
+                            "renderer port 2: saved {analyzed} clean-room discovered descriptor site(s) ({} total, {} observed RVA(s)) to {}",
+                            merged.len(),
+                            rvas.len(),
+                            path.display()
+                        );
+                    }
+                } else if !rvas.is_empty() {
+                    println!(
+                        "renderer port 2: {} observed view writer RVA(s) did not match supported 256-bit VEX store forms",
+                        rvas.len()
+                    );
+                }
+            }));
         }
     }
     // Frame rate (`BOXON_FRAME_INTERVAL_MS`, off without it or overlay `fps_limit`):

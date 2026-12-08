@@ -225,36 +225,51 @@ impl TitleProfile {
 /// Resolves the default user profiles directory without falling back to any legacy paths.
 ///
 /// Order: `%LOCALAPPDATA%\Boxon\profiles`, else `$XDG_DATA_HOME/boxon/profiles`,
-/// else `$HOME/.local/share/boxon/profiles`.
+/// else `$HOME/.local/share/boxon/profiles`. If the primary directory does not exist on
+/// disk (for example, an unused Wine `LOCALAPPDATA`), returns the first subsequent candidate
+/// directory that does exist.
 pub fn default_profiles_dir() -> Option<PathBuf> {
     default_profiles_dir_with(|k| std::env::var_os(k).filter(|v| !v.is_empty()))
 }
 
 fn default_profiles_dir_with(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
-    let non_empty = |k: &str| env(k).filter(|v| !v.is_empty());
-    if let Some(local) = non_empty("LOCALAPPDATA") {
-        return Some(PathBuf::from(local).join("Boxon").join("profiles"));
+    let dirs = default_profiles_dirs_with(env);
+    let first = dirs.first()?.clone();
+    if !first.is_dir()
+        && let Some(existing) = dirs.iter().skip(1).find(|d| d.is_dir())
+    {
+        return Some(existing.clone());
     }
-    xdg_or_home_profiles_dir_with(non_empty)
+    Some(first)
 }
 
-fn xdg_or_home_profiles_dir_with(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
-    if let Some(xdg) = env("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-        return Some(
+fn default_profiles_dirs_with(env: impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
+    let non_empty = |k: &str| env(k).filter(|v| !v.is_empty());
+    let mut dirs = Vec::new();
+    let mut push_unique = |path: PathBuf| {
+        if !dirs.contains(&path) {
+            dirs.push(path);
+        }
+    };
+    if let Some(local) = non_empty("LOCALAPPDATA") {
+        push_unique(PathBuf::from(local).join("Boxon").join("profiles"));
+    }
+    if let Some(xdg) = non_empty("XDG_DATA_HOME") {
+        push_unique(
             boxon_core::live_config::resolve_host_path(&PathBuf::from(xdg))
                 .join("boxon")
                 .join("profiles"),
         );
     }
-    if let Some(home) = env("HOME").filter(|v| !v.is_empty()) {
+    if let Some(home) = non_empty("HOME") {
         let base = PathBuf::from(home).join(".local").join("share");
-        return Some(
+        push_unique(
             boxon_core::live_config::resolve_host_path(&base)
                 .join("boxon")
                 .join("profiles"),
         );
     }
-    None
+    dirs
 }
 
 /// Looks up a matching `TitleProfile` from external profile storage.
@@ -307,15 +322,7 @@ fn load_profile_with(
         return Ok(None);
     }
 
-    let mut dirs = Vec::new();
-    if let Some(primary) = default_profiles_dir_with(non_empty) {
-        dirs.push(primary);
-    }
-    if let Some(xdg_dir) = xdg_or_home_profiles_dir_with(non_empty)
-        && !dirs.contains(&xdg_dir)
-    {
-        dirs.push(xdg_dir);
-    }
+    let dirs = default_profiles_dirs_with(non_empty);
 
     for dir in dirs {
         if dir.is_dir()
@@ -1303,11 +1310,9 @@ slot_offset = 20
     #[test]
     fn load_profile_resolves_default_user_directories() {
         static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        const KEYS: [&str; 7] = [
+        const KEYS: [&str; 5] = [
             "BOXON_PROFILE_PATH",
-            "VICTORY_PROFILE_PATH",
             "BOXON_PROFILES_DIR",
-            "VICTORY_PROFILES_DIR",
             "LOCALAPPDATA",
             "XDG_DATA_HOME",
             "HOME",
@@ -1378,6 +1383,55 @@ slot_offset = 20
         }
         let from_local = load_profile(Some(0x1234), SYNTH_HASH).unwrap();
         assert_eq!(from_local.as_ref().map(|p| p.label.as_str()), Some("Homebrew Demo 0.1"));
+    }
+
+    #[test]
+    fn wine_empty_localappdata_does_not_shadow_host_home_profiles() {
+        let home_root = tempfile::tempdir().unwrap();
+        let home_profiles = home_root.path().join(".local").join("share").join("boxon").join("profiles");
+        std::fs::create_dir_all(&home_profiles).unwrap();
+        std::fs::write(home_profiles.join("00001234.toml"), synthetic_profile_toml()).unwrap();
+
+        // Case A: Wine LOCALAPPDATA exists as a root dir, but Boxon/profiles does not exist inside it.
+        let wine_local_missing = tempfile::tempdir().unwrap();
+        let env_missing = |k: &str| match k {
+            "LOCALAPPDATA" => Some(wine_local_missing.path().as_os_str().to_os_string()),
+            "HOME" => Some(home_root.path().as_os_str().to_os_string()),
+            _ => None,
+        };
+        assert_eq!(default_profiles_dir_with(env_missing).as_deref(), Some(home_profiles.as_path()));
+        let found_missing = load_profile_with(Some(0x1234), SYNTH_HASH, env_missing).unwrap();
+        assert_eq!(found_missing.as_ref().map(|p| p.label.as_str()), Some("Homebrew Demo 0.1"));
+
+        // Case B: Wine LOCALAPPDATA/Boxon/profiles exists as an empty dir; load_profile still falls through to HOME.
+        let wine_local_empty = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(wine_local_empty.path().join("Boxon").join("profiles")).unwrap();
+        let env_empty = |k: &str| match k {
+            "LOCALAPPDATA" => Some(wine_local_empty.path().as_os_str().to_os_string()),
+            "HOME" => Some(home_root.path().as_os_str().to_os_string()),
+            _ => None,
+        };
+        let found_empty = load_profile_with(Some(0x1234), SYNTH_HASH, env_empty).unwrap();
+        assert_eq!(found_empty.as_ref().map(|p| p.label.as_str()), Some("Homebrew Demo 0.1"));
+    }
+
+    #[test]
+    fn empty_xdg_data_home_falls_through_to_home_profiles() {
+        let home_root = tempfile::tempdir().unwrap();
+        let home_profiles = home_root.path().join(".local").join("share").join("boxon").join("profiles");
+        std::fs::create_dir_all(&home_profiles).unwrap();
+        std::fs::write(home_profiles.join("00001234.toml"), synthetic_profile_toml()).unwrap();
+
+        let xdg_root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(xdg_root.path().join("boxon").join("profiles")).unwrap();
+
+        let found = load_profile_with(Some(0x1234), SYNTH_HASH, |k| match k {
+            "XDG_DATA_HOME" => Some(xdg_root.path().as_os_str().to_os_string()),
+            "HOME" => Some(home_root.path().as_os_str().to_os_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(found.as_ref().map(|p| p.label.as_str()), Some("Homebrew Demo 0.1"));
     }
 
     #[test]

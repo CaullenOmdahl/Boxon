@@ -236,6 +236,8 @@ pub(crate) fn sync_heaps() {
                         if check {
                             // Renderer port #2's fallback: what no mark told of.
                             crate::port_descriptors::missed(index, start + u64::from(index) * step, !samplers && is_view, false);
+                        } else if !port && !samplers && is_view {
+                            crate::port_descriptors::observe_view_write(start + u64::from(index) * step);
                         }
                         // Pre-filter non-views that were never sent: only views or previously sent
                         // slots (to be nulled) need `SentSlots::send_batch` locking & LOOSE emission.

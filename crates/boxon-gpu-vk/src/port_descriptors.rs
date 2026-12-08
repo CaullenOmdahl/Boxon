@@ -109,10 +109,84 @@ struct Adopted {
 
 static ADOPTED: std::sync::RwLock<Option<Adopted>> = std::sync::RwLock::new(None);
 
+/// Passive observation state used when `port_descriptors` is enabled (`on()`) but no
+/// stores are patched yet (`!working()`), so fault RIPs on the view heap can still be
+/// collected to discover descriptor-copy store sites for future runs.
+struct Observed {
+    start: u64,
+    len: u64,
+    writers: &'static [AtomicUsize],
+}
+
+static OBSERVED: std::sync::RwLock<Option<Observed>> = std::sync::RwLock::new(None);
+static DISCOVERED_RVAS: std::sync::Mutex<std::collections::BTreeSet<usize>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+static FLUSHED_DISCOVERED: AtomicUsize = AtomicUsize::new(0);
+type DiscoveryHandler = Box<dyn Fn(&[usize]) + Send + Sync>;
+static DISCOVERY_HANDLER: std::sync::Mutex<Option<DiscoveryHandler>> = std::sync::Mutex::new(None);
+
+/// Registers a callback invoked periodically when new module RVAs writing descriptor
+/// view records are observed at runtime.
+pub fn set_discovery_handler(handler: DiscoveryHandler) {
+    *DISCOVERY_HANDLER.lock().unwrap_or_else(|e| e.into_inner()) = Some(handler);
+}
+
+fn record_module_rip(rip: usize) {
+    let (base, size) = (IMAGE[0].load(Relaxed), IMAGE[1].load(Relaxed));
+    if size == 0 || rip < base || rip >= base.saturating_add(size) {
+        return;
+    }
+    let (s, l) = (STUB_RANGE[0].load(Relaxed), STUB_RANGE[1].load(Relaxed));
+    if l != 0 && rip >= s && rip < s.saturating_add(l) {
+        return;
+    }
+    let rva = rip - base;
+    let mut set = DISCOVERED_RVAS.lock().unwrap_or_else(|e| e.into_inner());
+    set.insert(rva);
+}
+
+fn flush_discovered() {
+    let rvas: Option<Vec<usize>> = {
+        let set = DISCOVERED_RVAS.lock().unwrap_or_else(|e| e.into_inner());
+        let len = set.len();
+        (len > FLUSHED_DISCOVERED.load(Relaxed)).then(|| {
+            FLUSHED_DISCOVERED.store(len, Relaxed);
+            set.iter().copied().collect()
+        })
+    };
+    if let Some(rvas) = rvas
+        && let Some(handler) = DISCOVERY_HANDLER.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+    {
+        handler(&rvas);
+    }
+}
+
 /// A placed shader-visible view heap of `count` records at `start`: the
 /// first such is the one whose slots are marked. Whether it is.
 pub(crate) fn adopt(start: u64, count: u32) -> bool {
-    working() && adopt_now(start, count)
+    if working() {
+        return adopt_now(start, count);
+    }
+    if on() {
+        observe_now(start, count);
+    }
+    false
+}
+
+fn observe_now(start: u64, count: u32) {
+    let mut observed = OBSERVED.write().unwrap_or_else(|e| e.into_inner());
+    if observed.is_some() {
+        return;
+    }
+    let len = count as u64 * 32;
+    let writers: &'static [AtomicUsize] =
+        Box::leak((0..(count as usize * 32).div_ceil(1 << 16)).map(|_| AtomicUsize::new(0)).collect());
+    *observed = Some(Observed { start, len, writers });
+    tracing::info!(
+        start = format_args!("{start:#x}"),
+        count,
+        "renderer port 2: observing view heap fault RIPs for clean-room store discovery"
+    );
 }
 
 fn adopt_now(start: u64, count: u32) -> bool {
@@ -150,6 +224,11 @@ pub(crate) fn let_go(start: u64) {
         MARKS.len.store(0, Release);
         *adopted = None;
         tracing::info!(start = format_args!("{start:#x}"), "renderer port 2: the marked view heap went");
+    }
+    drop(adopted);
+    let mut observed = OBSERVED.write().unwrap_or_else(|e| e.into_inner());
+    if observed.as_ref().is_some_and(|o| o.start == start) {
+        *observed = None;
     }
 }
 
@@ -239,17 +318,49 @@ impl Drop for InPortCopyGuard {
 }
 
 /// A write fault of the title's at `at` (from its instruction at `rip`),
-/// if in the marked heap: who wrote its block last, for [`missed`].
+/// if in the marked or observed heap: who wrote its block last, for [`missed`]
+/// and runtime store discovery.
 pub(crate) fn faulted(at: usize, rip: usize) {
-    if IN_PORT_COPY.with(|c| c.get()) || MARKS.len.load(Relaxed) == 0 {
+    if IN_PORT_COPY.with(|c| c.get()) {
         return;
     }
-    let Ok(adopted) = ADOPTED.try_read() else { return };
-    if let Some(a) = adopted.as_ref() {
-        let off = (at as u64).wrapping_sub(a.start);
-        if let Some(w) = a.writers.get((off >> 16) as usize) {
+    if MARKS.len.load(Relaxed) != 0 {
+        let Ok(adopted) = ADOPTED.try_read() else { return };
+        if let Some(a) = adopted.as_ref() {
+            let off = (at as u64).wrapping_sub(a.start);
+            if let Some(w) = a.writers.get((off >> 16) as usize) {
+                w.store(rip, Relaxed);
+            }
+        }
+        return;
+    }
+    if !on() {
+        return;
+    }
+    let Ok(observed) = OBSERVED.try_read() else { return };
+    if let Some(o) = observed.as_ref() {
+        let off = (at as u64).wrapping_sub(o.start);
+        if off < o.len
+            && let Some(w) = o.writers.get((off >> 16) as usize)
+        {
             w.store(rip, Relaxed);
         }
+    }
+}
+
+/// Records the faulting instruction RVA when an unpatched view record write is
+/// discovered via page-watch sync on the observed view heap.
+pub(crate) fn observe_view_write(handle: u64) {
+    let Ok(observed) = OBSERVED.try_read() else { return };
+    let Some(o) = observed.as_ref() else { return };
+    let off = handle.wrapping_sub(o.start);
+    if off >= o.len {
+        return;
+    }
+    if let Some(rip) = o.writers.get((off >> 16) as usize).map(|w| w.load(Relaxed))
+        && rip != 0
+    {
+        record_module_rip(rip);
     }
 }
 
@@ -359,6 +470,7 @@ pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
     };
     MISSED_KINDS[kind_idx].fetch_add(1, Relaxed);
     let rip = a.writers.get(((handle - a.start) >> 16) as usize).map_or(0, |w| w.load(Relaxed));
+    record_module_rip(rip);
     let (base, size) = (IMAGE[0].load(Relaxed), IMAGE[1].load(Relaxed));
     let (s, l) = (STUB_RANGE[0].load(Relaxed), STUB_RANGE[1].load(Relaxed));
     let writer = if l != 0 && rip >= s && rip < s.saturating_add(l) {
@@ -491,6 +603,7 @@ pub(crate) fn line(frames: f64) {
     if !on() {
         return;
     }
+    flush_discovered();
     let [taken, takings, ns] = [0, 1, 2].map(|i| TAKEN[i].swap(0, Relaxed));
     let ours = MARKED_BY_US.swap(0, Relaxed);
     let [pages, missed, other, pending, check_ns, tabled] = [0, 1, 2, 3, 4, 5].map(|i| CHECKED[i].swap(0, Relaxed));
@@ -499,7 +612,15 @@ pub(crate) fn line(frames: f64) {
     ALL[1].fetch_add(ours, Relaxed);
     ALL[2].fetch_add(pages, Relaxed);
     if !working() {
-        tracing::info!("renderer port 2 (BOXON_PORT_DESCRIPTORS=1): not working, no store of the title's was patched");
+        let discovered = DISCOVERED_RVAS.lock().unwrap_or_else(|e| e.into_inner()).len();
+        if discovered > 0 {
+            tracing::info!(
+                discovered,
+                "renderer port 2 (BOXON_PORT_DESCRIPTORS=1): not working, no store of the title's was patched yet (observing view writers)"
+            );
+        } else {
+            tracing::info!("renderer port 2 (BOXON_PORT_DESCRIPTORS=1): not working, no store of the title's was patched");
+        }
         return;
     }
     let writers = {
@@ -553,6 +674,9 @@ mod tests {
             let_go(self.0);
             set_stub_range(0, 0);
             hooked(0, 0, 0);
+            *DISCOVERY_HANDLER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            DISCOVERED_RVAS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            FLUSHED_DISCOVERED.store(0, Relaxed);
         }
     }
 
@@ -568,6 +692,8 @@ mod tests {
             k.store(0, Relaxed);
         }
         WRITERS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        DISCOVERED_RVAS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        FLUSHED_DISCOVERED.store(0, Relaxed);
     }
 
     #[test]
@@ -746,5 +872,31 @@ mod tests {
             Some(before + 1)
         );
         assert!(WRITERS.lock().unwrap().keys().all(|k| !k.contains("0x6fff00001234")));
+    }
+
+    #[test]
+    fn observed_heap_collects_writer_rvas_and_flushes_handler() {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_counters();
+        let heap = vec![0u8; 32 * 64];
+        let start = heap.as_ptr() as u64;
+        let _guard = StateGuard(start);
+
+        let image_base = 0x7ff7_0000_0000usize;
+        let image_size = 0x0800_0000usize;
+        hooked(image_base, image_size, 0);
+        assert!(!adopt(start, 64));
+        assert!(!adopted(start));
+
+        let flushed = std::sync::Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+        let flushed_cb = flushed.clone();
+        set_discovery_handler(Box::new(move |rvas| {
+            *flushed_cb.lock().unwrap() = rvas.to_vec();
+        }));
+
+        faulted(start as usize, image_base + 0x4560);
+        observe_view_write(start + 32);
+        line(1.0);
+        assert_eq!(*flushed.lock().unwrap(), vec![0x4560]);
     }
 }
