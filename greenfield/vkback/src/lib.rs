@@ -912,7 +912,7 @@ impl VulkanBackend {
                 lost: false,
                 submits: 0,
                 qpool: vk::QueryPool::null(),
-                qstats: crate::envc!("VKB_STATS").is_ok(),
+                qstats: crate::envc!("VKB_STATS").is_ok_and(|v| v != "0" && !v.is_empty()),
                 snap: None,
                 written: Default::default(),
                 texback: Default::default(),

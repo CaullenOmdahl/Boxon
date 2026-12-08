@@ -446,8 +446,11 @@ impl VulkanBackend {
         self.hold.last_line = None;
         self.frame_no += 1;
         if self.live {
-            self.let_go_idle();
-            self.source_sweep();
+            self.rtas_maintain_at_present();
+            if self.device_local_pressure() || self.frame_no.is_multiple_of(4) {
+                self.let_go_idle();
+                self.source_sweep();
+            }
         }
         self.collect_made(Duration::ZERO);
         if self.live {

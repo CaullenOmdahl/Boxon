@@ -220,7 +220,9 @@ impl VulkanBackend {
         for id in go {
             self.free_gone(id);
         }
-        self.life.gone.retain(|id, _| self.images.contains_key(id));
+        if self.life.walk_from == 0 {
+            self.life.gone.retain(|id, _| self.images.contains_key(id));
+        }
         self.pf("tex: source sweep (copies whose memory went)", t0);
     }
 

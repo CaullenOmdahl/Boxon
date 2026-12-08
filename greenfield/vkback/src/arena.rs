@@ -251,11 +251,16 @@ pub type Piece = (usize, u64, u64);
 
 /// What `Arena::alloc` found.
 pub enum Got {
-    /// (memory, offset, piece).
+    /// (memory, offset, piece) from a block whose readiness serial already passed (`b.ready <= done`).
     Piece(vk::DeviceMemory, u64, Piece),
+    /// (memory, offset, piece, block_ready_serial) from a freshly allocated block (`b.ready > done`);
+    /// caller must gate descriptor publication on `block_ready_serial` via `arena.made` + `hold_new_keep_prev`
+    /// rather than blocking the renderer on `vkWaitSemaphores` (#192).
+    FreshPiece(vk::DeviceMemory, u64, Piece, u64),
     /// Too large for a block, or no block could be had: memory of its own.
     Own,
     /// Room only in a block the GPU may not see yet: once the timeline passed this serial.
+    #[allow(dead_code)]
     Wait(u64),
 }
 
@@ -355,49 +360,27 @@ impl Arena {
         }
     }
 
-    pub fn alloc(&mut self, dev: &ash::Device, ty: u32, is_target: bool, req: vk::MemoryRequirements, done: u64, next: u64) -> Got {
-        self.alloc_with(Some(dev), ty, is_target, req, done, next)
+    /// Fallback suballocation from a freshly allocated block whose `b.ready > done`, picking the
+    /// earliest-ready block that fits so descriptor gating clears as soon as possible (#192).
+    fn take_unready(blocks: &mut [Block], ty: u32, is_target: bool, req: vk::MemoryRequirements, done: u64) -> Option<(vk::DeviceMemory, u64, Piece, u64)> {
+        let idx = blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| {
+                b.memory != vk::DeviceMemory::null()
+                    && b.ty == ty
+                    && b.is_target == is_target
+                    && b.ready > done
+                    && b.largest() >= req.size
+            })
+            .min_by_key(|(_, b)| b.ready)
+            .map(|(i, _)| i)?;
+        let b = &mut blocks[idx];
+        let off = take_counted(&mut b.free, &mut Some(&mut b.sizes), req.size, req.alignment)?;
+        Some((b.memory, off, (idx, off, req.size), b.ready))
     }
 
-    fn alloc_with(&mut self, dev: Option<&ash::Device>, ty: u32, is_target: bool, req: vk::MemoryRequirements, done: u64, next: u64) -> Got {
-        let blk_size = self.block_for(is_target);
-        if req.size > blk_size / 4 {
-            return Got::Own;
-        }
-        let got = Self::take_ready(&mut self.blocks, ty, is_target, req, done);
-        let spare = self.blocks.iter().filter(|b| b.memory != vk::DeviceMemory::null() && b.ty == ty && b.is_target == is_target && b.ready > done).map(|b| b.ready).min();
-        let Some((m, off, piece)) = got else {
-            if let Some(r) = spare {
-                if !self.pending.contains(&(ty, is_target)) {
-                    let _ = self.queue_maker_spare(dev, ty, is_target, blk_size);
-                }
-                return Got::Wait(r);
-            }
-            // The block asked ahead is not made yet: wait for it rather than make a second one here.
-            if self.pending.contains(&(ty, is_target)) && self.adopt(next, Some((ty, is_target))) {
-                if let Some((m, off, piece)) = Self::take_ready(&mut self.blocks, ty, is_target, req, done) {
-                    return Got::Piece(m, off, piece);
-                }
-                let r = self
-                    .blocks
-                    .iter()
-                    .filter(|b| b.memory != vk::DeviceMemory::null() && b.ty == ty && b.is_target == is_target && b.ready > done)
-                    .map(|b| b.ready)
-                    .min()
-                    .unwrap_or(next);
-                if !self.pending.contains(&(ty, is_target)) {
-                    let _ = self.queue_maker_spare(dev, ty, is_target, blk_size);
-                }
-                return Got::Wait(r);
-            }
-            if !self.pending.contains(&(ty, is_target)) {
-                let _ = self.queue_maker_spare(dev, ty, is_target, blk_size);
-            }
-            return match dev {
-                Some(d) if self.new_block(d, ty, is_target, blk_size, next) => Got::Wait(next),
-                _ => Got::Own,
-            };
-        };
+    fn replenish_spares(&mut self, dev: Option<&ash::Device>, ty: u32, is_target: bool, blk_size: u64, done: u64, next: u64) {
         // The next block(s), asked of the maker while this one still has room. During an active
         // burst (a block allocated/adopted for `(ty, is_target)` within 2 s), allow more spares ahead.
         let room: u64 = self.blocks.iter().filter(|b| b.memory != vk::DeviceMemory::null() && b.ty == ty && b.is_target == is_target && b.ready <= done).map(Block::largest).max().unwrap_or(0);
@@ -424,7 +407,56 @@ impl Arena {
                 }
             }
         }
-        Got::Piece(m, off, piece)
+    }
+
+    pub fn alloc(&mut self, dev: &ash::Device, ty: u32, is_target: bool, req: vk::MemoryRequirements, done: u64, next: u64) -> Got {
+        self.alloc_with(Some(dev), ty, is_target, req, done, next)
+    }
+
+    fn alloc_with(&mut self, dev: Option<&ash::Device>, ty: u32, is_target: bool, req: vk::MemoryRequirements, done: u64, next: u64) -> Got {
+        let blk_size = self.block_for(is_target);
+        if req.size > blk_size / 4 {
+            return Got::Own;
+        }
+        if let Some((m, off, piece)) = Self::take_ready(&mut self.blocks, ty, is_target, req, done) {
+            self.replenish_spares(dev, ty, is_target, blk_size, done, next);
+            return Got::Piece(m, off, piece);
+        }
+        // Drain any background maker blocks that already finished before falling back to unready spares.
+        self.take_made(next);
+        if let Some((m, off, piece)) = Self::take_ready(&mut self.blocks, ty, is_target, req, done) {
+            self.replenish_spares(dev, ty, is_target, blk_size, done, next);
+            return Got::Piece(m, off, piece);
+        }
+        if let Some((m, off, piece, b_ready)) = Self::take_unready(&mut self.blocks, ty, is_target, req, done) {
+            self.replenish_spares(dev, ty, is_target, blk_size, done, next);
+            return Got::FreshPiece(m, off, piece, b_ready);
+        }
+        // Wait briefly for an already in-flight maker block rather than duplicating allocations on the main thread.
+        if self.pending.contains(&(ty, is_target)) && self.adopt(next, Some((ty, is_target))) {
+            if let Some((m, off, piece)) = Self::take_ready(&mut self.blocks, ty, is_target, req, done) {
+                self.replenish_spares(dev, ty, is_target, blk_size, done, next);
+                return Got::Piece(m, off, piece);
+            }
+            if let Some((m, off, piece, b_ready)) = Self::take_unready(&mut self.blocks, ty, is_target, req, done) {
+                self.replenish_spares(dev, ty, is_target, blk_size, done, next);
+                return Got::FreshPiece(m, off, piece, b_ready);
+            }
+        }
+        if !self.pending.contains(&(ty, is_target)) {
+            let _ = self.queue_maker_spare(dev, ty, is_target, blk_size);
+        }
+        match dev {
+            Some(d) if self.new_block(d, ty, is_target, blk_size, next) => {
+                if let Some((m, off, piece, b_ready)) = Self::take_unready(&mut self.blocks, ty, is_target, req, done) {
+                    self.replenish_spares(dev, ty, is_target, blk_size, done, next);
+                    Got::FreshPiece(m, off, piece, b_ready)
+                } else {
+                    Got::Wait(next)
+                }
+            }
+            _ => Got::Own,
+        }
     }
 
     /// Takes the blocks the maker made, keeping each block's post-allocation `ready` serial (`<= next`).
@@ -789,6 +821,24 @@ impl crate::VulkanBackend {
                     self.arena.made(image, self.last_draw_serial);
                     return Some((m, off, piece));
                 }
+                Got::FreshPiece(m, off, piece, b_ready) => {
+                    // INVARIANT (#101, #192): Suballocate from `b.ready > done` without calling `wait_fresh`:
+                    // in live mode, pair with `arena.made(image, last_draw_serial.max(b_ready))` + `hold_new_keep_prev`
+                    // (and ensure the setup timeline advances to `>= b_ready` via an empty setup op if needed),
+                    // preserving `b.ready` direct-descriptor safety with zero renderer `vkWaitSemaphores` stalls.
+                    if !self.live {
+                        if !self.wait_fresh(b_ready, "image memory waited for a fresh arena block (GPU past a submission made after its allocation)") {
+                            return None;
+                        }
+                        self.arena.made(image, self.last_draw_serial);
+                    } else {
+                        self.arena.made(image, self.last_draw_serial.max(b_ready));
+                        if b_ready > self.serial {
+                            let _ = self.record_setup(|_, _| {});
+                        }
+                    }
+                    return Some((m, off, piece));
+                }
                 Got::Own => return None,
                 Got::Wait(s) => {
                     // INVARIANT (#101, #192): Never bypass `Got::Wait` by returning `None` to fall back
@@ -991,14 +1041,20 @@ mod tests {
         a.pending.push((0, true));
         assert!(matches!(a.alloc_with(None, 0, true, req, 10, 20), Got::Piece(m, 0, _) if m == m_ready));
 
-        // Fill block 0 completely so the next alloc has to wait for the pending block stamped ready = 15 < next = 20.
+        // Fill block 0 completely so the next alloc falls back to the unready block stamped ready = 15 < next = 20,
+        // returning non-blocking FreshPiece(..., 15) instead of stalling on Wait(15).
         let b0 = &mut a.blocks[0];
         let rest = b0.largest();
         take_counted(&mut b0.free, &mut Some(&mut b0.sizes), rest, 1).unwrap();
         let m_wait = vk::DeviceMemory::from_raw(302);
         done_tx.send((0, true, blk, Some(m_wait), 15)).unwrap();
         a.pending.push((0, true));
-        assert!(matches!(a.alloc_with(None, 0, true, req, 10, 20), Got::Wait(15)));
+        assert!(matches!(a.alloc_with(None, 0, true, req, 10, 20), Got::FreshPiece(m, 0, _, 15) if m == m_wait));
+
+        // Ready block (b.ready <= done) must always take priority over unready blocks when both fit.
+        let m_ready2 = vk::DeviceMemory::from_raw(303);
+        a.push_block(m_ready2, 0, true, blk, 8);
+        assert!(matches!(a.alloc_with(None, 0, true, req, 10, 20), Got::Piece(m, 0, _) if m == m_ready2));
     }
 
     #[test]

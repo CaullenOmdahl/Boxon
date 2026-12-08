@@ -267,14 +267,15 @@ impl Ctx {
                     .and_then(|tf| fmt::dxgi(tf, false))
                     .map_or(vf, |(f, _)| f);
                 let (blob, twin_blob) = match self.view_range(notes, index, loc.device_address, len, &loc, RangeKind::Texel(bytes)) {
-                    Some(range) => (
-                        buf_blob(&self.dbx, &self.dsz, b, loc.device_address, range, vf),
-                        if twin_vf == vf {
-                            buf_blob(&self.dbx, &self.dsz, b, loc.device_address, range, vf)
+                    Some(range) => {
+                        let primary = buf_blob(&self.dbx, &self.dsz, b, loc.device_address, range, vf);
+                        let twin = if twin_vf == vf {
+                            primary
                         } else {
                             buf_blob(&self.dbx, &self.dsz, b, loc.device_address, range, twin_vf)
-                        },
-                    ),
+                        };
+                        (primary, twin)
+                    }
                     None => (self.null[b as usize], self.null[b as usize]),
                 };
                 self.desc(out, b, index, &blob);

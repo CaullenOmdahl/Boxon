@@ -246,7 +246,7 @@ impl VulkanBackend {
     /// - beyond: those idle 1.5 s, the same way.
     /// They are retired once the GPU is past them and made again from title memory when a slot or
     /// a copy names them (`ensure_image`). `VKB_TEXTURE_SWEEP=0`: none go.
-    fn device_local_pressure(&self) -> bool {
+    pub(crate) fn device_local_pressure(&self) -> bool {
         let Some(tm) = self.tm.as_ref() else { return false };
         let v = tm.m.budget(umem::Kind::Vram);
         vram_high_pressure(v.heap_usage, v.heap_budget)

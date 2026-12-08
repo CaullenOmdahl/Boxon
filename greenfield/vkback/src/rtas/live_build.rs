@@ -7,7 +7,8 @@ use ash::vk;
 use std::collections::HashMap;
 
 const SLAB_BYTES: u64 = 64 << 20;
-const MAX_SLABS: usize = 24;
+const SOFT_SLABS: usize = 20;
+const MAX_SLABS: usize = 32;
 const AS_ALIGN: u64 = 256;
 const DEFAULT_SCRATCH_BYTES: u64 = 64 << 20;
 const DEFAULT_INST_RING_BYTES: u64 = 32 << 20;
@@ -301,6 +302,14 @@ impl LiveRtasState {
         }
         merged.extend(pending);
         self.free_ranges = merged;
+    }
+
+    fn ready_free_bytes(&self, completed_serial: u64) -> u64 {
+        self.free_ranges
+            .iter()
+            .filter(|&&(ready, _, _, _)| ready <= completed_serial)
+            .map(|&(_, _, _, cap)| cap)
+            .sum()
     }
 
     fn take_free_range(&mut self, size: u64, completed_serial: u64) -> Option<(vk::Buffer, u64, u64)> {
@@ -1097,6 +1106,32 @@ impl VulkanBackend {
         self.rtas.live.stats.tlas_slots_updated += slots.len() as u64;
         self.pf("rtas:  tlas write_slots", t_slots);
     }
+
+    /// Proactive per-present RTAS BLAS slab maintenance: drains completed compactions, coalesces
+    /// completed free ranges, and evicts cold unpinned static BLAS entries before `MAX_SLABS` is
+    /// reached so freed slab intervals retire across `completed_serial()` prior to BLAS OOM (#208).
+    /// INVARIANT (#208, #131): Evicted ranges are retired at `self.serial + 2` only ahead of saturation;
+    /// `alloc_slab_range` must still gate reuse on `ready <= completed_serial`.
+    pub(crate) fn rtas_maintain_at_present(&mut self) {
+        if self.rtas.live.slabs.is_empty() {
+            return;
+        }
+        self.drain_blas_compactions();
+        let completed = self.completed_serial();
+        self.rtas.live.coalesce_free_ranges(completed);
+        if self.rtas.live.slabs.len() >= SOFT_SLABS && self.rtas.live.ready_free_bytes(completed) < SLAB_BYTES {
+            let retire = self.serial + 2;
+            let mut accels = Vec::new();
+            let mut evicted = self.rtas.live.evict_stale_blas(self.present_no, 120, retire, &mut accels);
+            if evicted == 0 && self.rtas.live.slabs.len() >= 24 {
+                evicted = self.rtas.live.evict_stale_blas(self.present_no, 60, retire, &mut accels);
+            }
+            let _ = evicted;
+            for a in accels {
+                self.rtas.queue_retire(retire, a, vk::Buffer::null(), vk::DeviceMemory::null());
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1350,5 +1385,44 @@ mod tests {
         // Next 300 bytes starts at 0x1200 + 512 = 0x1400? cursor = 812 -> aligned 1024 + 300 > 1024 -> wraps cleanly!
         assert_eq!(bump_ring_offset(&mut cursor, 0x1000, 1024, 256, 300), Some((0x1000, 0, true)));
         assert_eq!(bump_ring_offset(&mut cursor, 0x1000, 1024, 256, 2048), None);
+    }
+
+    #[test]
+    fn proactive_blas_eviction_and_coalesce_become_reusable_after_retire() {
+        use vk::Handle;
+        let mut st = LiveRtasState::default();
+        let slab = vk::Buffer::from_raw(77);
+        st.guest_blas.insert(0x1000, LiveAsHandle {
+            accel: vk::AccelerationStructureKHR::null(),
+            device_address: 0xA000,
+            slab_buf: slab,
+            offset: 0,
+            capacity: 512,
+            last_used_frame: 10,
+            geom_sig: (0, 0),
+            is_static: true,
+        });
+        st.guest_blas.insert(0x2000, LiveAsHandle {
+            accel: vk::AccelerationStructureKHR::null(),
+            device_address: 0xB000,
+            slab_buf: slab,
+            offset: 512,
+            capacity: 512,
+            last_used_frame: 10,
+            geom_sig: (0, 0),
+            is_static: true,
+        });
+
+        let retire = 50;
+        let mut accels = Vec::new();
+        assert_eq!(st.evict_stale_blas(200, 120, retire, &mut accels), 2);
+        // Before retire passes, neither ready_free_bytes nor take_free_range can consume the pending range.
+        assert_eq!(st.ready_free_bytes(retire - 1), 0);
+        assert_eq!(st.take_free_range(1024, retire - 1), None);
+
+        // Once completed >= retire, coalescing merges both 512B chunks into one 1024B reusable range.
+        st.coalesce_free_ranges(retire);
+        assert_eq!(st.ready_free_bytes(retire), 1024);
+        assert_eq!(st.take_free_range(1024, retire), Some((slab, 0, 1024)));
     }
 }

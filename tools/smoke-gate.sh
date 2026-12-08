@@ -422,7 +422,11 @@ else
   export BOXON_FRAME_INTERVAL_MS="$(python3 -c "print(f'{1000.0 / float($FPS_LIMIT):.3f}')")"
 fi
 export VKB_LIVE_LOG="$LIVE_DIR/vk.log"
-export VKB_STATS="1"
+if [[ "${VKB_STATS:-0}" == "1" ]]; then
+  export VKB_STATS="1"
+else
+  unset VKB_STATS
+fi
 export VKB_MARKS="${VKB_MARKS:-0}"
 export VKB_LIVE_SHOT="$LIVE_DIR/shot"
 export VKB_TEXCHECK_LIMIT="$TEXCHECK_LIMIT"
