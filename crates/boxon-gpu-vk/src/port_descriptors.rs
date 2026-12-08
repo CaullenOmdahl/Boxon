@@ -364,11 +364,31 @@ pub(crate) fn observe_view_write(handle: u64) {
     }
 }
 
-/// Frames between askings of the write watch for the fallback
-/// (`BOXON_PORT_DESCRIPTORS_EVERY=<frames>`, 8 if not given).
-fn check_every() -> u64 {
-    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *N.get_or_init(|| boxon_core::env::var("BOXON_PORT_DESCRIPTORS_EVERY").and_then(|v| v.trim().parse().ok()).unwrap_or(8u64).max(1))
+/// Optional explicit override (`BOXON_PORT_DESCRIPTORS_EVERY=<frames>`).
+fn check_every_override() -> Option<u64> {
+    static N: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        boxon_core::env::var("BOXON_PORT_DESCRIPTORS_EVERY")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|n| n.max(1))
+    })
+}
+
+/// Adaptive fallback write-watch cadence: starts at 8 frames, backs off to 32 then 64 frames
+/// when draw-table misses stay zero, and immediately reverts to 8 if any table miss occurs
+/// (unless overridden by `BOXON_PORT_DESCRIPTORS_EVERY`).
+#[inline]
+fn effective_check_every(override_val: Option<u64>, asks: u64, table_misses: u64) -> u64 {
+    if let Some(n) = override_val {
+        return n;
+    }
+    if table_misses > 0 || asks < 16 {
+        8
+    } else if asks < 32 {
+        32
+    } else {
+        64
+    }
 }
 
 /// Pages the fallback looks at a frame (`BOXON_PORT_DESCRIPTORS_CHECK=<pages>`,
@@ -379,24 +399,33 @@ fn check_budget() -> usize {
 }
 
 /// The fallback's pages: those the watch said were written, not looked at yet;
-/// the frame it last asked in, and the frame it last looked in.
+/// the frame it last asked in, the frame it last looked in, and ask count.
 struct Fallback {
     pages: std::collections::BTreeSet<usize>,
     asked: u64,
     looked: u64,
+    asks: u64,
     /// The page it goes on from (round the heap).
     next: usize,
 }
 
-static FALLBACK: std::sync::Mutex<Fallback> = std::sync::Mutex::new(Fallback { pages: std::collections::BTreeSet::new(), asked: 0, looked: 0, next: 0 });
+static FALLBACK: std::sync::Mutex<Fallback> = std::sync::Mutex::new(Fallback {
+    pages: std::collections::BTreeSet::new(),
+    asked: 0,
+    looked: 0,
+    asks: 0,
+    next: 0,
+});
 
 /// Whether to ask the write watch of the marked heap this frame.
 pub(crate) fn ask_due(frame: u64) -> bool {
     let mut f = FALLBACK.lock().unwrap_or_else(|e| e.into_inner());
-    if check_budget() == 0 || f.asked != 0 && frame < f.asked + check_every() {
+    let every = effective_check_every(check_every_override(), f.asks, MISSED_TABLED.load(Relaxed));
+    if check_budget() == 0 || f.asked != 0 && frame < f.asked + every {
         return false;
     }
     f.asked = frame.max(1);
+    f.asks = f.asks.saturating_add(1);
     true
 }
 
@@ -448,6 +477,7 @@ pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
     if tabled {
         // A draw read it through a table lately: the draw makes it anyway.
         CHECKED[5].fetch_add(1, Relaxed);
+        MISSED_TABLED.fetch_add(1, Relaxed);
     }
     let adopted = ADOPTED.read().unwrap_or_else(|e| e.into_inner());
     let Some(a) = adopted.as_ref() else { return };
@@ -591,6 +621,8 @@ static TAKEN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 pub(crate) static CHECKED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// Since the start: view records the fallback found that no mark told of.
 static MISSED_ALL: AtomicU64 = AtomicU64::new(0);
+/// Since the start: missed draw-table view records (`tabled == true`).
+static MISSED_TABLED: AtomicU64 = AtomicU64::new(0);
 /// Since the start: missed view records by view kind (`cbv`, `srv`, `uav`, `sampler`, `placed_srv`, `placed_uav`, `stale`).
 static MISSED_KINDS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 /// Since the start: the missed records by the place that last faulted on their block.
@@ -682,6 +714,7 @@ mod tests {
 
     fn reset_counters() {
         MISSED_ALL.store(0, Relaxed);
+        MISSED_TABLED.store(0, Relaxed);
         for c in &CHECKED {
             c.store(0, Relaxed);
         }
@@ -694,6 +727,12 @@ mod tests {
         WRITERS.lock().unwrap_or_else(|e| e.into_inner()).clear();
         DISCOVERED_RVAS.lock().unwrap_or_else(|e| e.into_inner()).clear();
         FLUSHED_DISCOVERED.store(0, Relaxed);
+        let mut f = FALLBACK.lock().unwrap_or_else(|e| e.into_inner());
+        f.pages.clear();
+        f.asked = 0;
+        f.looked = 0;
+        f.asks = 0;
+        f.next = 0;
     }
 
     #[test]
@@ -898,5 +937,30 @@ mod tests {
         observe_view_write(start + 32);
         line(1.0);
         assert_eq!(*flushed.lock().unwrap(), vec![0x4560]);
+    }
+
+    #[test]
+    fn adaptive_check_every_backs_off_and_honors_table_misses_and_override() {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_counters();
+
+        assert_eq!(effective_check_every(None, 0, 0), 8);
+        assert_eq!(effective_check_every(None, 15, 0), 8);
+        assert_eq!(effective_check_every(None, 16, 0), 32);
+        assert_eq!(effective_check_every(None, 31, 0), 32);
+        assert_eq!(effective_check_every(None, 32, 0), 64);
+        assert_eq!(effective_check_every(None, 100, 1), 8);
+        assert_eq!(effective_check_every(Some(5), 100, 0), 5);
+        assert_eq!(effective_check_every(Some(5), 100, 4), 5);
+
+        // Drive ask_due through warmup (16 asks * 8 = frame 121 -> frame 153)
+        let mut asked_frames = Vec::new();
+        for frame in 1..=300u64 {
+            if ask_due(frame) {
+                asked_frames.push(frame);
+            }
+        }
+        assert!(asked_frames.windows(2).take(15).all(|w| w[1] - w[0] == 8));
+        assert_eq!(asked_frames[16] - asked_frames[15], 32);
     }
 }
