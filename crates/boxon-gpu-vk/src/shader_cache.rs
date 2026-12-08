@@ -24,10 +24,10 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// The encoding of entries ([`encode`]), part of the key.
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 3;
 
 use boxon_pipeline::{Cache, Converter};
-use boxon_vkshader::emit::{HostShader, StaticSampler, UserData};
+use boxon_vkshader::emit::{HalfView, HostShader, StaticSampler, UserData};
 use boxon_vkshader::resource::RootIndexedView;
 use boxon_vkshader::{HwStage, RootType};
 
@@ -85,52 +85,19 @@ pub fn stale_counts() -> (u64, u64, u64) {
 /// shader again.
 fn build() -> [u8; 32] {
     // A translation cached with other host settings must not be served (`host_settings` below).
+    // INVARIANT (audit-A24, #143, #181): Key PE shader_cache on `translation_fingerprint()`
+    // so every vkshader switch (`BOXON_HALF_VIEWS`, `BOXON_WAVE_PAIRS`, `BOXON_RT`, etc.) and
+    // host setting stays synchronized with `translate-dir` without a stale allowlist.
     crate::pipeline::translator_settings();
     static FIXED: OnceLock<Vec<u8>> = OnceLock::new();
     let fixed = FIXED.get_or_init(|| {
-        let limit = boxon_vkshader::emit::loop_limit();
-        if limit != boxon_vkshader::emit::DEFAULT_LOOP_LIMIT {
-            tracing::warn!(
-                limit,
-                "BOXON_SHADER_LOOP_LIMIT: translated loops stop sooner"
-            );
-        }
         let mut bytes = if keyed_by_source() {
             SOURCE.as_bytes().to_vec()
         } else {
             format!("version {}", boxon_vkshader::TRANSLATOR_VERSION).into_bytes()
         };
         bytes.extend_from_slice(&FORMAT.to_le_bytes());
-        bytes.extend_from_slice(&limit.to_le_bytes());
-        // Which group barriers wait is part of the translation too.
-        bytes.push(boxon_vkshader::emit::group_sync());
-        // So are the switches that pick the form of a wave64 program:
-        // without them here a run with `BOXON_WAVE_WIDE=0` was
-        // served the translations an earlier run of the same
-        // executable had cached with the switch unset.
-        for name in [
-            "BOXON_WAVE_WIDE",
-            "BOXON_WAVE_DEEP_SKIPS",
-            "BOXON_WAVE_OWN_BITS",
-            "BOXON_WAVE_LOCAL",
-            "BOXON_F16_NEAREST",
-            "BOXON_HELPER_OWN",
-            "BOXON_FIRSTLANE_OWN",
-            "BOXON_FIRST_HALF",
-            "BOXON_STRICT_JOINS",
-            "BOXON_MESH_OUTPUT_STRICT",
-            "BOXON_BVH_FENCES",
-            "BOXON_BVH_BOUNDS",
-        ] {
-            bytes.extend_from_slice(name.as_bytes());
-            bytes.push(b'=');
-            if let Some(value) = boxon_core::env::var_os(name) {
-                bytes.extend_from_slice(value.as_encoded_bytes());
-            }
-            bytes.push(0);
-        }
-        // And which clean-up passes ran over the translated code.
-        bytes.extend_from_slice(&boxon_vkshader::emit::shader_opt().to_le_bytes());
+        bytes.extend_from_slice(&boxon_vkshader::emit::translation_fingerprint());
         bytes
     });
     let mut hash = blake3::Hasher::new();
@@ -356,6 +323,11 @@ fn encode(s: &HostShader, source: &str) -> Vec<u8> {
             word(&mut out, value);
         }
     }
+    word(&mut out, s.half_views.len() as u32);
+    for hv in &s.half_views {
+        word(&mut out, u32::from(hv.slot));
+        word(&mut out, hv.dword);
+    }
     out
 }
 
@@ -426,6 +398,14 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
             shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
         });
     }
+    let n = r.word()? as usize;
+    let mut half_views = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        half_views.push(HalfView {
+            slot: u8::try_from(r.word()?).ok()?,
+            dword: r.word()?,
+        });
+    }
     r.0.is_empty().then_some((
         HostShader {
         stage,
@@ -437,9 +417,8 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
         root_srvs,
         root_uavs,
         root_indexed_views,
-            // (the D3D12 path's cache keeps no such note: vkback reads translate-dir's meta)
-            half_views: Vec::new(),
-            kept_per_lane: None,
+        half_views,
+        kept_per_lane: None,
         },
         made_by,
     ))
@@ -476,7 +455,7 @@ mod tests {
                 byte_offset: 32,
                 shift: 5,
             }],
-            half_views: Vec::new(),
+            half_views: vec![HalfView { slot: 1, dword: 8 }],
             kept_per_lane: None,
         }
     }

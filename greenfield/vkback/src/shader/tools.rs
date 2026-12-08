@@ -307,6 +307,7 @@ fn cs_threads(container: &[u8]) -> Option<[u32; 3]> {
 
 fn translate_in_process(stage: &str, hash: &str, dir: &Path, container: &[u8]) -> Result<PathBuf, String> {
     init_inprocess_translator();
+    boxon_vkshader::emit::set_hw_rt_lift_override(Some(crate::shader::hw_rt_lift_wanted()));
     let res = std::panic::catch_unwind(|| boxon_vkshader::emit::translate(container));
     let hs = match res {
         Ok(Ok(hs)) => hs,

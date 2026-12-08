@@ -181,7 +181,7 @@ pub fn run(
         unsafe { boxon_loader::write_sites::apply_asked(&image_name, image.base(), image_size) };
     }
     #[cfg(windows)]
-    if execute && boxon_hle::port_descriptors::on() {
+    if execute && boxon_hle::is_vulkan_backend() && boxon_hle::port_descriptors::on() {
         use boxon_loader::descriptor_sites::{
             Hooked, analyze_store_at, apply, cache_path_for, last_stub_range, load_cached_sites,
             save_cached_sites,

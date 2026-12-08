@@ -374,3 +374,56 @@ fn op_code_scanner_handles_hex_and_whitespace() {
     assert_eq!(hand_copied_op_const("const OP_HELLO: u64 = 0x10;", &names), None);
     assert_eq!(hand_copied_op_const("const OP_OTHER: u32 = 0x10;", &names), None);
 }
+
+/// INVARIANT (audit-A24, #137): Every non-test `BOXON_*` switch read in `vkshader` must go
+/// through `crate::env_var`/`env_var_os` (never `std::env::var` or bogus `VKB_*` names),
+/// and `boxon-gpu-vk/src/shader_cache.rs` must key on `translation_fingerprint()` instead of
+/// a hand-maintained switch allowlist.
+#[test]
+fn vkshader_env_switches_and_shader_cache_fingerprint_are_tracked() {
+    fn walk_vkshader(dir: &Path, root: &Path, out: &mut Vec<(String, String)>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                walk_vkshader(&p, root, out);
+            } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                let rel = p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+                out.push((rel, std::fs::read_to_string(&p).unwrap_or_default()));
+            }
+        }
+    }
+    let root = repo_root();
+    let mut files = Vec::new();
+    walk_vkshader(&root.join("greenfield/vkshader/src"), &root, &mut files);
+    assert!(!files.is_empty());
+
+    let bx_pat = concat!("\"", "BOXON_");
+    let vkb_pat = concat!("env_var", "(\"", "VKB_");
+    let vkb_os_pat = concat!("env_var_os", "(\"", "VKB_");
+    let mut failures = Vec::new();
+    for (rel, text) in &files {
+        if rel == "greenfield/vkshader/src/lib.rs" {
+            continue;
+        }
+        let non_t = non_test(rel, text).join("\n");
+        for needle in ["std::env::var(", "std::env::var_os("] {
+            let mut rest = non_t.as_str();
+            while let Some(at) = rest.find(needle) {
+                let tail = &rest[at + needle.len()..];
+                if tail.trim_start().starts_with(bx_pat) {
+                    failures.push(format!("{rel}: reads {bx_pat}* via {needle} instead of crate::env_var"));
+                }
+                rest = tail;
+            }
+        }
+        if non_t.contains(vkb_pat) || non_t.contains(vkb_os_pat) {
+            failures.push(format!("{rel}: calls crate::env_var* with VKB_* (prefixes BOXON_)"));
+        }
+    }
+    let sc_text = std::fs::read_to_string(root.join("crates/boxon-gpu-vk/src/shader_cache.rs")).unwrap();
+    let sc_non_t = non_test("crates/boxon-gpu-vk/src/shader_cache.rs", &sc_text).join("\n");
+    if !sc_non_t.contains("translation_fingerprint(") {
+        failures.push("crates/boxon-gpu-vk/src/shader_cache.rs must key on translation_fingerprint()".to_owned());
+    }
+    assert!(failures.is_empty(), "shader switch/cache policy:\n  {}", failures.join("\n  "));
+}

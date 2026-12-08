@@ -180,7 +180,6 @@ impl crate::VulkanBackend {
                 _ => {}
             }
         }
-        self.apply_half_views(Stage::Graphics, &trs);
         let cb = self.pre_op(cb, "op: draw");
         if self.rec.topology == 17 && !rect_gs && !call_kind_mesh && self.precise && self.sync_stats.pending.any() {
             self.end_pass(cb);
@@ -485,7 +484,6 @@ impl crate::VulkanBackend {
             direct = Some((threads[0].div_ceil(size[0].max(1)), threads[1].div_ceil(size[1].max(1)), threads[2].div_ceil(size[2].max(1))));
             self.threads_x = threads[0];
         }
-        self.apply_half_views(Stage::Compute, &tr);
         let cb = self.pre_op(cb, "op: dispatch");
         let (words_buf, words_len) = self.push_block(Stage::Compute, &tr);
         let words = &words_buf[..words_len];

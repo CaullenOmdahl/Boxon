@@ -87,6 +87,8 @@ fn use_in_process_for(wine: bool, unix_disabled: bool) -> bool {
     !wine || unix_disabled
 }
 
+/// INVARIANT (legacy-gate): Routing switches in `use_in_process_for` between native Windows /
+/// `BOXON_VKBACK_UNIX_DISABLE` (`vkback-bridge`) and Wine `libvkback_unix.so`; never hardcode one path.
 /// Returns `true` when `vkback`/`umem` should route in-process via `vkback-bridge` instead of
 /// Wine `NtQueryVirtualMemory(1002)` + `libvkback_unix.so`.
 ///

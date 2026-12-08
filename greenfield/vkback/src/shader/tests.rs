@@ -351,3 +351,16 @@ fn half_views_meta_round_trip_parses_and_defaults_empty() {
     let tr = parse("compute", with_halves.as_bytes()).unwrap();
     assert_eq!(tr.half_views, vec![(3, 4), (5, 12)]);
 }
+
+#[test]
+fn apply_rt_env_normalizes_and_reflects_hw_rt_lift_switch() {
+    let mut cmd = std::process::Command::new("true");
+    super::apply_rt_env(&mut cmd);
+    let wanted = super::hw_rt_lift_wanted();
+    let lift = cmd.get_envs().find(|&(k, _)| k == "BOXON_HW_RT_LIFT").map(|(_, v)| v.map(|s| s.to_os_string()));
+    if crate::rtas::hw_rt_enabled() && wanted {
+        assert_eq!(lift, Some(None));
+    } else {
+        assert_eq!(lift.and_then(|v| v).as_deref(), Some(std::ffi::OsStr::new("0")));
+    }
+}

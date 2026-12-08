@@ -527,6 +527,8 @@ fn subobject(kind: u32) -> Option<(usize, Option<&'static str>)> {
     }
 }
 
+/// INVARIANT (legacy-pso): Subobject stream cursors use unpadded `data_size` when a 4-byte-aligned
+/// subobject (`D3D12_BLEND_DESC`, `DXGI_SAMPLE_DESC`) terminates the stream (`data_end == total`).
 /// Actual unpadded byte size of a stream subobject (type dword included).
 /// `D3D12_BLEND_DESC` (`kind == 8`, 328 B) and `DXGI_SAMPLE_DESC` (`kind == 17`, 8 B)
 /// are 4-byte aligned, so when final in a stream they may omit the trailing 4-byte pad.

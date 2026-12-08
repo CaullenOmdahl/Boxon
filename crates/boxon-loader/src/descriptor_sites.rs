@@ -82,6 +82,7 @@ fn rel_jump(at: usize, to: usize) -> Option<[u8; 5]> {
 /// Decoded 256-bit VEX memory store metadata for generic analysis.
 struct DecodedVec32 {
     len: usize,
+    x: bool,
     b: bool,
     modrm: u8,
     sib: Option<u8>,
@@ -153,6 +154,7 @@ fn decode_vec32(code: &[u8]) -> Option<DecodedVec32> {
     lea.extend_from_slice(&code[rest_at..len]);
     Some(DecodedVec32 {
         len,
+        x,
         b,
         modrm,
         sib,
@@ -174,9 +176,9 @@ fn base_disp_of_vec32(code: &[u8]) -> Option<(usize, u8, i32)> {
     let rm = d.modrm & 7;
     let base_reg = match d.sib {
         Some(sib) => {
-            // Only scale=1 with no index register (index bits == 4, wait: X must not select r12 as index).
-            // Since X is not exposed, reject SIB except exact [r12(+disp)] (`sib == 0x24` && `b`).
-            if sib != 0x24 || !d.b {
+            // Only scale=1 with no index register (index bits == 4 and REX.X == 0):
+            // `[r12 + r12 + disp]` has `sib == 0x24`, `b == true`, `x == true` and must be rejected.
+            if sib != 0x24 || !d.b || d.x {
                 return None;
             }
             12
@@ -1068,5 +1070,15 @@ mod tests {
             assert!(slots.iter().chain(&chunks).all(|&b| b == 0));
             drop(marks);
         }
+    }
+
+    #[test]
+    fn base_disp_of_vec32_rejects_r12_scaled_index_when_vex_x_is_set() {
+        // C4 A1 7C 11 44 24 20 = vmovups [r12 + r12 + 0x20], ymm0 (R=1, X=0 bit -> X=1, B=0 bit -> B=1).
+        let bytes = [0xc4, 0xa1, 0x7c, 0x11, 0x44, 0x24, 0x20];
+        assert!(base_disp_of_vec32(&bytes).is_none());
+        // C4 C1 7C 11 44 24 20 = vmovups [r12 + 0x20], ymm0 (R=0->1, X=1->0, B=0->1).
+        let valid = [0xc4, 0xc1, 0x7c, 0x11, 0x44, 0x24, 0x20];
+        assert_eq!(base_disp_of_vec32(&valid), Some((7, 12, 0x20)));
     }
 }

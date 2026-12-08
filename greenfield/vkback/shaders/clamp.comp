@@ -6,8 +6,14 @@
 // - a count buffer (`cnt`, 0: none) whose count is 0 makes the record empty;
 // - draws: MOST_DRAW (2^23) vertices or indices an instance or more run empty, instances capped
 //   so the record stays under 2^26;
-// - dispatches: up to WIDEST (2^20, AMD) groups in x as asked, else 65,535; y and z 65,535; over
-//   GROUPS (2^20) groups in all run empty;
+// - dispatches: clamped per axis to VkPhysicalDeviceLimits::maxComputeWorkGroupCount
+//   (MAX_WG_X/Y/Z specialization constants); total groups above MAX_TOTAL_GROUPS (2^26, checked
+//   in 64-bit) run empty to guard against uninitialized garbage records.
+//
+// INVARIANT (#172, #200): Per-axis dispatch caps come from VkPhysicalDeviceLimits::maxComputeWorkGroupCount
+// (monotonic min, never collapsing >WIDEST to 65535), and MAX_TOTAL_GROUPS (2^26) MUST be evaluated in
+// 64-bit uint64_t so valid >1M-group 2D dispatches (e.g. 6786x165) never zero out and garbage u32
+// products never wrap.
 // - mesh dispatches: the console's are one-dimensional and its records carry only x (the title leaves
 //   y and z 0 or garbage: [1593, 0, 0] is a filled record). x groups run as (x, 1, 1); over 65,535 groups
 //   (the all-ones of a slot the title has not filled) run empty. Before 2026-11-29 y and z were
@@ -27,9 +33,11 @@ layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint
 layout(push_constant) uniform P { Words src; Words dst; uint kind; uint tag; Words cnt; } p;
 layout(constant_id = 0) const uint REP_LO = 0u;
 layout(constant_id = 1) const uint REP_HI = 0u;
+layout(constant_id = 2) const uint MAX_WG_X = 1u << 20;
+layout(constant_id = 3) const uint MAX_WG_Y = 65535u;
+layout(constant_id = 4) const uint MAX_WG_Z = 65535u;
 layout(local_size_x = 64) in;
-const uint WIDEST = 1u << 20;
-const uint GROUPS = 1u << 20;
+const uint64_t MAX_TOTAL_GROUPS = 1ul << 26;
 const uint MOST_DRAW = 1u << 23;
 void main() {
     Words src = p.src;
@@ -62,9 +70,9 @@ void main() {
         uint cap = (1u << 26) / max(a, 1u);
         if (b > cap) { b = cap; why |= 8u; }
     } else if (kind == 2u) {            // Dispatch
-        a = min(a, a <= WIDEST ? WIDEST : 65535u); b = min(b, 65535u); c = min(c, 65535u);
+        a = min(a, MAX_WG_X); b = min(b, MAX_WG_Y); c = min(c, MAX_WG_Z);
         if (a != a0 || b != b0 || c != c0) why |= 16u;
-        bool over = (b != 0u && a > GROUPS / b) || (c != 0u && a * b > GROUPS / c);
+        bool over = uint64_t(a) * uint64_t(b) * uint64_t(c) > MAX_TOTAL_GROUPS;
         if (over && !counted_out) why |= 32u;
         if (over || counted_out) { a = 0u; b = 0u; c = 0u; }
     } else {                            // mesh dispatches: x only

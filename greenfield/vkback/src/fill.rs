@@ -84,6 +84,29 @@ fn partial_shape(info: &frame::texture::TextureInfo, pieces: &[(u64, u64, u64)])
     if held.iter().filter(|&&m| m <= smallest_missing).all(|m| missing.contains(m)) { 0 } else { 1 }
 }
 
+#[inline]
+fn queue_partial_lod_retries(
+    view_heaps: &[(u64, u64, u32)],
+    img_slots: &crate::HashMap<u64, Vec<u32>>,
+    slot_img: &[u64],
+    tex_id: Option<u64>,
+    uncache: &mut Vec<u64>,
+    retry_slots: &mut Vec<u64>,
+) {
+    if let Some(id) = tex_id
+        && let Some(slots) = img_slots.get(&id)
+    {
+        for &s in slots {
+            if slot_img.get(s as usize) == Some(&id)
+                && let Some(sa) = crate::slotwrite::slot_addr_of_heaps(view_heaps, s)
+            {
+                uncache.push(sa);
+                retry_slots.push(sa);
+            }
+        }
+    }
+}
+
 /// Returns the smallest held mip level whose byte range in `info` is completely free of
 /// `ZERO_PIECE` gaps in `pieces`. Returns `None` if `info` has no layout or all levels have gaps.
 pub(crate) fn first_mapped_mip(info: &frame::texture::TextureInfo, pieces: &[(u64, u64, u64)]) -> Option<u32> {
@@ -372,7 +395,11 @@ impl VulkanBackend {
         let cached_backing = if let Some((cp, cb)) = cached {
             crate::maporder::check(address, tiled_bytes);
             pieces = cp;
-            self.life.partial_min_lod.remove(&img.image);
+            // INVARIANT (#77, #78, #79): Whenever `partial_min_lod` changes (cached or uncached),
+            // uncache + retry live slots showing `tex_id` via multi-heap `slot_addr_of_heaps`.
+            if self.life.partial_min_lod.remove(&img.image).is_some() {
+                queue_partial_lod_retries(&self.view_heaps, &self.img_slots, &self.slot_img, tex_id, &mut self.uncache, &mut self.retry_slots);
+            }
             Some(cb)
         } else {
             let Some(tm) = self.tm.as_ref() else { return Ok(Prepared::Never) };
@@ -437,23 +464,17 @@ impl VulkanBackend {
             // streaming a chain in from its small levels; or a smaller level too) (`Life::partial_shape`).
             let shape = partial_shape(info, &pieces);
             self.life.partial_shape[shape] += 1;
-            if let Some(m) = first_mapped_mip(info, &pieces).filter(|&m| m > 0) {
-                self.life.partial_min_lod.insert(img.image, m);
+            let new_lod = first_mapped_mip(info, &pieces).filter(|&m| m > 0);
+            let old_lod = match new_lod {
+                Some(m) => self.life.partial_min_lod.insert(img.image, m),
+                None => self.life.partial_min_lod.remove(&img.image),
+            };
+            if old_lod != new_lod {
+                queue_partial_lod_retries(&self.view_heaps, &self.img_slots, &self.slot_img, tex_id, &mut self.uncache, &mut self.retry_slots);
             }
             pieces = self.zero_pieces(pieces)?;
         } else if self.life.partial_min_lod.remove(&img.image).is_some() {
-            if let Some(id) = tex_id {
-                if let Some(slots) = self.img_slots.get(&id) {
-                    let heap = self.life.heap;
-                    for &s in slots {
-                        if self.slot_img.get(s as usize) == Some(&id) {
-                            let sa = heap + u64::from(s) * 32;
-                            self.uncache.push(sa);
-                            self.retry_slots.push(sa);
-                        }
-                    }
-                }
-            }
+            queue_partial_lod_retries(&self.view_heaps, &self.img_slots, &self.slot_img, tex_id, &mut self.uncache, &mut self.retry_slots);
         }
         self.pf("fill:   of which umem pieces (locate per piece)", tl);
         // The runs depend only on the texture's shape: one GPU buffer of them per shape, kept, for
@@ -779,6 +800,11 @@ impl VulkanBackend {
         self.flush_held();
         self.async_serial += 1;
         let next = self.async_serial;
+        // INVARIANT (#102): Reserve the async timeline value on umem BEFORE queuing `queue_call` so
+        // `bury()`/`reap()` cannot reap title chunks while the async submission sits in the worker queue.
+        if let Some(m) = &self.d.keep {
+            m.async_reader_reserve(next);
+        }
         let wait = (self.serial > 0).then_some((
             self.timeline,
             self.serial,
@@ -786,7 +812,7 @@ impl VulkanBackend {
         ));
         let (dev, async_timeline, keep) = (self.d.dev.clone(), self.d.async_timeline, self.d.keep.clone());
         self.queue_call(Box::new(move || {
-            let _ = crate::dev::submit_async_timeline_on(
+            if let Err(e) = crate::dev::submit_async_timeline_on(
                 &dev,
                 aqueue,
                 async_timeline,
@@ -794,7 +820,9 @@ impl VulkanBackend {
                 &[cb],
                 wait,
                 next,
-            );
+            ) {
+                umem::loud::fail("async compute fill queue_submit failed", || format!("{e:?}"));
+            }
         }));
         self.async_wait_pending.set(next);
         self.async_inflight.push((next, cb));

@@ -33,7 +33,8 @@ pub fn is_vulkan_backend() -> bool {
                 v.trim().to_ascii_lowercase().as_str(),
                 "vulkan" | "vk" | "vkback"
             )
-        }) || boxon_core::env::var_os("BOXON_VKBACK").is_some()
+        }) || boxon_core::env::var("BOXON_VKBACK")
+            .is_some_and(|v| !matches!(v.trim(), "" | "0"))
     })
 }
 

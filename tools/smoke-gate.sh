@@ -12,6 +12,7 @@ SETTLE_SECS=3
 SETTLE_SECS_SET=0
 TEXCHECK_LIMIT=64
 NO_TEXCHECK=0
+GPUPROF=0
 MAX_TEXCHECK_DIFF=""
 GOLDEN_PNG=""
 MAX_DIFF="5.0"
@@ -77,6 +78,7 @@ Usage: $0 [options]
   --input-replay PATH      Custom BOXON_INPUT_REPLAY JSONL file (gated at settle-secs)
   --texcheck-limit N       Max textures for shot.texcheck (default: 64, 0 = all)
   --no-texcheck            Skip shot.texcheck (faster visual/bisect runs)
+  --gpuprof                Capture one serialized shot.gpuprof pass/pipeline report after settle
   --max-texcheck-diff N    Fail if non-dirty texcheck differ count exceeds N
   --golden PATH            Reference PNG for automated mean-abs-diff check
   --max-diff PCT           Max allowed mean-abs pixel diff % vs --golden (default: 5.0)
@@ -118,6 +120,7 @@ while [[ $# -gt 0 ]]; do
     --input-replay) INPUT_REPLAY_PATH="$2"; shift 2 ;;
     --texcheck-limit) TEXCHECK_LIMIT="$2"; shift 2 ;;
     --no-texcheck) NO_TEXCHECK=1; shift ;;
+    --gpuprof) GPUPROF=1; shift ;;
     --max-texcheck-diff) MAX_TEXCHECK_DIFF="$2"; shift 2 ;;
     --golden) GOLDEN_PNG="$2"; shift 2 ;;
     --max-diff) MAX_DIFF="$2"; shift 2 ;;
@@ -420,7 +423,7 @@ else
 fi
 export VKB_LIVE_LOG="$LIVE_DIR/vk.log"
 export VKB_STATS="1"
-export VKB_MARKS="1"
+export VKB_MARKS="${VKB_MARKS:-0}"
 export VKB_LIVE_SHOT="$LIVE_DIR/shot"
 export VKB_TEXCHECK_LIMIT="$TEXCHECK_LIMIT"
 export BOXON_RT="$RT_ENV"
@@ -547,6 +550,15 @@ while kill -0 "\$PID" 2>/dev/null; do
       fi
     fi
     if [[ "\$WORLD_ELAPSED" -ge "${WORLD_SECS}" && "\$SHOT_DONE" -eq 0 ]]; then
+      if [[ "${GPUPROF}" -eq 1 ]]; then
+        rm -f "$LIVE_DIR/shot.gpuprof"
+        touch "$LIVE_DIR/shot.gpuprof"
+        echo "[smoke-gate] Triggered shot.gpuprof at world+\${WORLD_ELAPSED}s"
+        for _ in \$(seq 1 40); do
+          [[ ! -f "$LIVE_DIR/shot.gpuprof" ]] && break
+          sleep 0.25
+        done
+      fi
       request_shot
       SHOT_DONE=1
       echo "[smoke-gate] Requested screenshot at world+\${WORLD_ELAPSED}s"

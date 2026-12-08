@@ -34,14 +34,8 @@ pub(super) enum ChunkItem {
         clamped: bool,
     },
     TexPresharded {
-        addr: u64,
-        fidx: u32,
-        cache_fast: bool,
-        words: [u32; 3],
-        resource: u64,
-        image: ash::vk::Image,
-        known_placed: bool,
-        clamped: bool,
+        addr: u64, fidx: u32, cache_fast: bool, words: [u32; 3],
+        resource: u64, image: ash::vk::Image, srv: bool, known_placed: bool, clamped: bool,
     },
     SamplerPresharded { addr: u64, words: [u32; 3] },
     StructView { addr: u64, fidx: u32, cache_fast: bool, words: [u32; 3], at: u64 },
@@ -275,9 +269,10 @@ pub(super) fn decode_buf_view(
     if at == 0 {
         return Some((0, 0, 0, None, true));
     }
-    let align_ok = at % view_align == 0
-        && (texel.is_none() || at % texel_align == 0)
-        && !texel.is_some_and(|(_, f)| crate::fmt::raw_u16_twin(f).is_some_and(|t| t != f));
+    // INVARIANT (#143, #162): 16-bit typed buffer views stay on the parallel fast path via
+    // immutable R16*_UINT companion descriptors at index + RAW_TWIN; never re-introduce serial bailouts
+    // or draw-time dbuf0 rewrites.
+    let align_ok = at % view_align == 0 && (texel.is_none() || at % texel_align == 0);
     if !align_ok {
         return None;
     }
@@ -310,10 +305,10 @@ fn record_uav_fb(
 }
 
 #[inline(always)]
-fn can_fast_commit(snap: &SlotPrepSnap<'_>, addr: u64, idx: u32, cache_fast: bool, is_buf: bool) -> bool {
+fn can_fast_commit(snap: &SlotPrepSnap<'_>, addr: u64, idx: u32, cache_fast: bool, _is_buf: bool) -> bool {
     cache_fast
         && (idx as usize) < snap.slot_cache_fast_len
-        && (!is_buf || (idx as usize) < snap.view_addr_fast_len)
+        && (idx as usize) < snap.view_addr_fast_len
         && ((idx >> 6) as usize) < snap.bits_words_len
         && (snap.structure_views.is_empty() || !snap.structure_views.contains_key(&idx))
         && !snap
@@ -481,7 +476,8 @@ fn push_tex_item(
             data: blob.data,
         });
         let raw_img = ash::vk::Handle::as_raw(image);
-        let fast_base = snap.index_slots
+        let fast_base = srv
+            && snap.index_slots
             && !clamped
             && (!known_placed || snap.paced_set.is_empty() || !snap.paced_set.contains(&addr))
             && can_fast_commit(snap, addr, idx, cache_fast, false);
@@ -515,16 +511,7 @@ fn push_tex_item(
             out.fast_tex_count += 1;
             return;
         }
-        items.push(ChunkItem::TexPresharded {
-            addr,
-            fidx: idx,
-            cache_fast,
-            words,
-            resource,
-            image,
-            known_placed,
-            clamped,
-        });
+        items.push(ChunkItem::TexPresharded { addr, fidx: idx, cache_fast, words, resource, image, srv, known_placed, clamped });
         return;
     }
     items.push(ChunkItem::Tex {
@@ -569,14 +556,7 @@ fn push_buf_job(
     };
     sharded[(idx as usize) & (crate::descjob::DESC_SHARDS - 1)].push(crate::descjob::Job::Buf(
         crate::descjob::BufJob {
-            index: idx,
-            kind,
-            cbv,
-            twin,
-            addr: buf_addr,
-            len,
-            texel,
-            entry: entry_opt,
+            index: idx, kind, cbv, twin, addr: buf_addr, len, texel, entry: entry_opt, clear_img,
         },
     ));
     *buf_count += 1;
@@ -1417,13 +1397,22 @@ fn apply_fast_commit_shard(ctx: &FastCommitCtx, chunks: &[ChunkOut], shard: usiz
                         crate::slotcache::SlotBits::insert_raw_disjoint(ctx.buf_words_ptr, ctx.buf_summary_ptr, fc.fidx);
                         crate::slotcache::SlotBits::insert_raw_disjoint(ctx.non_null_words_ptr, ctx.non_null_summary_ptr, fc.fidx);
                     }
-                    2 => {
-                        crate::slotcache::SlotBits::remove_raw_disjoint(ctx.buf_words_ptr, ctx.buf_summary_ptr, fc.fidx);
-                        crate::slotcache::SlotBits::remove_raw_disjoint(ctx.non_null_words_ptr, ctx.non_null_summary_ptr, fc.fidx);
+                    2 | 3 => {
+                        debug_assert!(i < ctx.view_addr_len);
+                        crate::slotcache::Paged::clear_fast_raw(ctx.view_addr_ptr, i);
+                        if fc.op == 2 {
+                            crate::slotcache::SlotBits::remove_raw_disjoint(ctx.buf_words_ptr, ctx.buf_summary_ptr, fc.fidx);
+                            crate::slotcache::SlotBits::remove_raw_disjoint(ctx.non_null_words_ptr, ctx.non_null_summary_ptr, fc.fidx);
+                        }
                     }
-                    4 => crate::slotcache::SlotBits::insert_raw_disjoint(ctx.non_null_words_ptr, ctx.non_null_summary_ptr, fc.fidx),
+                    4 => {
+                        debug_assert!(i < ctx.view_addr_len);
+                        crate::slotcache::Paged::clear_fast_raw(ctx.view_addr_ptr, i);
+                        crate::slotcache::SlotBits::insert_raw_disjoint(ctx.non_null_words_ptr, ctx.non_null_summary_ptr, fc.fidx);
+                    }
                     5 => {
-                        debug_assert!(i < ctx.shown0_len && i < ctx.slot_img_len && ((fc.fidx >> 6) as usize) < ctx.image_words_len);
+                        debug_assert!(i < ctx.view_addr_len && i < ctx.shown0_len && i < ctx.slot_img_len && ((fc.fidx >> 6) as usize) < ctx.image_words_len);
+                        crate::slotcache::Paged::clear_fast_raw(ctx.view_addr_ptr, i);
                         crate::slotcache::SlotBits::remove_raw_disjoint(ctx.buf_words_ptr, ctx.buf_summary_ptr, fc.fidx);
                         crate::slotcache::SlotBits::insert_raw_disjoint(ctx.non_null_words_ptr, ctx.non_null_summary_ptr, fc.fidx);
                         crate::slotcache::SlotBits::insert_raw_disjoint(ctx.image_words_ptr, ctx.image_summary_ptr, fc.fidx);

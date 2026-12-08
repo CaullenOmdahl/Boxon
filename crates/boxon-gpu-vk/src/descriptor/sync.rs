@@ -205,7 +205,7 @@ pub(crate) fn sync_heaps() {
                     let first = ((from - start as usize) as u64).div_ceil(step).max(slots.start);
                     let lead = (start + first * step) as usize;
                     let prev_changed = changed.len();
-                    if in_place {
+                    let count = if in_place {
                         // Read where they are, each record once, and compared
                         // as it is read (`host::Copied::changes_in_place`).
                         let count = (to.saturating_sub(lead) as u64 / step).min(slots.end.saturating_sub(first));
@@ -220,6 +220,7 @@ pub(crate) fn sync_heaps() {
                         out.bytes += (to - from) as u64;
                         out.looked += count;
                         out.short += u64::from(!whole);
+                        count
                     } else {
                         // The page's records are read through the kernel, into a
                         // copy: a page the title unmaps meanwhile fails the read
@@ -243,12 +244,22 @@ pub(crate) fn sync_heaps() {
                         // SAFETY: the parts are ranges of the heap apart from one
                         // another, and only records that lie whole in one are its.
                         unsafe { copied.changes(first as u32, &records[..(count * step) as usize], changed) };
+                        count
+                    };
+                    if port {
+                        sink.0.take_mirrored_in_range(first as u32, count as usize, changed, prev_changed);
                     }
                     if check || !port {
-                        let all_seen_now = unsafe { copied.seen(0, mirrored_count as usize) };
+                        // INVARIANT (#181): Workers mutate disjoint `[first, first + count)` ranges
+                        // of `Copied` concurrently; never slice `[0, mirrored_count)` across sibling
+                        // threads, and preserve `SentSlots` stripe locks in `send_batch`.
+                        let part_seen_now = unsafe { copied.seen(first as u32, count as usize) };
                         for &index in &changed[prev_changed..] {
-                            let off = index as usize * step as usize;
-                            let w0 = all_seen_now
+                            let Some(local) = index.checked_sub(first as u32) else {
+                                continue;
+                            };
+                            let off = local as usize * step as usize;
+                            let w0 = part_seen_now
                                 .get(off..off + 4)
                                 .and_then(|b| b.try_into().ok())
                                 .map_or(0, u32::from_le_bytes);

@@ -685,6 +685,24 @@ fn pid_alive(pid: u32) -> bool {
     }
 }
 
+/// Computes a 32-bit FNV-1a hash over post-translation SPIR-V passes in `vkback` (`coherent.rs`, `dualsrc.rs`)
+/// that run inside `pipejob` after `VkShaderModule` creation.
+const fn post_translation_pass_hash() -> u32 {
+    const fn feed(mut h: u32, bytes: &[u8]) -> u32 {
+        let mut i = 0;
+        while i < bytes.len() {
+            h ^= bytes[i] as u32;
+            h = h.wrapping_mul(0x0100_0193);
+            i += 1;
+        }
+        h
+    }
+    let h = feed(0x811c_9dc5, include_bytes!("coherent.rs"));
+    feed(h, include_bytes!("dualsrc.rs"))
+}
+
+/// INVARIANT (#171): Fold post-translation SPIR-V pass source hash into the `VkPipelineCache` filename
+/// so edits to `coherent.rs` or `dualsrc.rs` automatically start a clean pipeline cache.
 /// Where the pipeline cache of this device is kept.
 pub fn cache_path(props: &vk::PhysicalDeviceProperties) -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CACHE_HOME")
@@ -695,7 +713,8 @@ pub fn cache_path(props: &vk::PhysicalDeviceProperties) -> Option<PathBuf> {
     let base = base.or_else(|| std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(|l| PathBuf::from(l).join("Boxon")));
     let base = base?;
     let uuid: String = props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect();
-    Some(base.join("vkback").join(format!("pipelines-{:04x}-{:04x}-{uuid}.bin", props.vendor_id, props.device_id)))
+    let post = post_translation_pass_hash();
+    Some(base.join("vkback").join(format!("pipelines-{:04x}-{:04x}-{uuid}-{post:08x}.bin", props.vendor_id, props.device_id)))
 }
 
 /// Removes the temporary files `save_cache` left when its process was killed mid-save
@@ -939,5 +958,17 @@ mod wave_tests {
             assert_eq!(umem::lockwait::lock(&queue).unwrap().inflight.get(&42), Some(&(0, true)));
         }
         assert!(umem::lockwait::lock(&queue).unwrap().inflight.is_empty());
+    }
+
+    #[test]
+    fn pipeline_cache_path_includes_post_translation_pass_hash() {
+        let mut props = ash::vk::PhysicalDeviceProperties::default();
+        props.vendor_id = 0x1002;
+        props.device_id = 0x73bf;
+        let path = super::cache_path(&props).unwrap();
+        let name = path.file_name().unwrap().to_string_lossy();
+        let suffix = format!("-{:08x}.bin", super::post_translation_pass_hash());
+        assert!(name.starts_with("pipelines-1002-73bf-"), "{name}");
+        assert!(name.ends_with(&suffix), "expected {suffix} in {name}");
     }
 }

@@ -547,6 +547,16 @@ impl<T: Copy + Default + PartialEq> Paged<T> {
     }
 
     #[inline(always)]
+    pub(crate) unsafe fn clear_fast_raw(ptr: *mut FastSlot<T>, idx: usize) {
+        unsafe {
+            let slot = &mut *ptr.add(idx);
+            if slot.set {
+                *slot = FastSlot { set: false, val: T::default() };
+            }
+        }
+    }
+
+    #[inline(always)]
     pub(crate) unsafe fn prefetch_fast_raw(ptr: *const FastSlot<T>, idx: usize) {
         #[cfg(target_arch = "x86_64")]
         unsafe {

@@ -36,7 +36,7 @@ struct Client {
 /// failed-submit stall is fixed and no run stalls on a fence for two weeks.
 pub(crate) fn fence_log() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| boxon_core::env::var_os("BOXON_VKBACK_FENCE_LOG").is_some())
+    *ON.get_or_init(|| boxon_core::env::var("BOXON_VKBACK_FENCE_LOG").is_some_and(|v| !matches!(v.trim(), "" | "0")))
 }
 
 /// Standalone: a thread that takes the fences the GPU has reached from the unix side and sets

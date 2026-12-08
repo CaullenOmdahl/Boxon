@@ -509,6 +509,7 @@ impl Live {
                         }
                         self.objects.create(e.seq, &c);
                         self.known.remove(&c.made);
+                        // INVARIANT (#172): Clear `gone_ids` on live object creation before slot reads observe the recycled ID.
                         self.be.gone_ids.remove(&c.made);
                         // A descriptor heap goes to the backend when it is made, not at its first bind:
                         // boxon-gpu-vk sends the slots the title writes from its creation on
@@ -657,6 +658,9 @@ impl Live {
                 // Textures whose memory was written since: filled again ahead of these lists.
                 if !drop {
                     self.be.refresh_dirty();
+                    if !self.be.uncache.is_empty() {
+                        self.forget_slots();
+                    }
                 }
                 let t = crate::tick::Tick::now();
                 if !drop && (self.held.get(&this).is_some_and(|h| !h.is_empty()) || self.lists_wait(recs)) {

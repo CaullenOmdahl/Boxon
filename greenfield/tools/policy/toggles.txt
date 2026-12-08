@@ -69,7 +69,7 @@ VKB_PREAPPLY           debug  vk-replay
 VKB_PRESENT_CALL       ab     present target from Present, not from the barrier hint
 VKB_PRESENT_MODE       option swapchain present mode override (fifo, mailbox, immediate; default prefers immediate/mailbox, fifo uses 3 images for vsync/streaming, present.rs)
 VKB_PRESENT_WAIT       ab     0 = disable VK_KHR_present_id / VK_KHR_present_wait scanout pacing (default on when driver supports both, present.rs)
-VKB_ASYNC_QUEUES       ab     1 = opt-in dedicated async compute queue fill handoff (off by default pending QFOT + umem bind flush, dev.rs)
+VKB_ASYNC_QUEUES       ab     0 = disable dedicated async compute queue fill handoff (default on when a second compute queue exists, dev.rs)
 VKB_PROBE              debug  vk-replay
 VKB_PTRACE_ANY         debug  prctl(PR_SET_PTRACER_ANY) for eu-stack
 VKB_REFRESH_MB         tune
@@ -146,26 +146,19 @@ BOXON_TITLE_ID                   option    title identifier for external overlay
 # --- crates/boxon-gpu-vk
 BOXON_AB                               gpu
 BOXON_ASK_NORESET                      gpu
-BOXON_BVH_BOUNDS                       gpu
-BOXON_BVH_FENCES                       gpu
 BOXON_COPY_BESIDE                      gpu
 BOXON_DISPLAY_MODE                     gpu
-BOXON_F16_NEAREST                      gpu
 BOXON_FAST_CORES                       gpu
-BOXON_FIRSTLANE_OWN                    gpu
-BOXON_FIRST_HALF                       gpu
 BOXON_GUARDS_UNLOCKED_PROTECT          gpu
 BOXON_GUARD_ASK                        gpu
 BOXON_GUARD_HOLES                      gpu
 BOXON_GUARD_REST                       gpu
 BOXON_HEAP_SYNC                        gpu
-BOXON_HELPER_OWN                       gpu
 BOXON_HOLES_TOLD                       gpu
 BOXON_KNOWN_HOLES                      gpu
 BOXON_LANE_CORE                        gpu
 BOXON_LATE_WAITS                       gpu
 BOXON_LIGHT_REFRESH                    gpu
-BOXON_MESH_OUTPUT_STRICT               gpu
 BOXON_OPEN_ONE_VIEW                    gpu
 BOXON_PAGE_PARTS                       gpu
 BOXON_PAGE_WRITES                      gpu
@@ -180,7 +173,6 @@ BOXON_SHADER_KEY                       gpu
 BOXON_SHADER_SAVE                      gpu
 BOXON_DESERIALIZE_CENSUS               debug  <dir>: 0x1c8/0x218 descriptions vs pipelines made the normal way later (deserialize.rs, loosepipe)
 BOXON_STORE_BESIDE                     gpu
-BOXON_STRICT_JOINS                     gpu
 BOXON_SYNC_FINE                        gpu
 BOXON_TAKE_PARTS                       gpu
 BOXON_TIMELINE                         gpu
@@ -197,8 +189,4 @@ BOXON_VIEW_INLINE                      gpu
 BOXON_VIEW_THREADS                     gpu
 BOXON_VKBACK_DEDUPE                    gpu
 BOXON_VKBACK_FENCE_LOG                 gpu
-BOXON_WAVE_DEEP_SKIPS                  gpu
-BOXON_WAVE_LOCAL                       gpu
-BOXON_WAVE_OWN_BITS                    gpu
-BOXON_WAVE_WIDE                        gpu
 BOXON_WRITE_SITES                      gpu

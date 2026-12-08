@@ -79,7 +79,7 @@ impl VulkanBackend {
     /// every sync of its page (the ping-pong of t5 above). Until 2026-11-28 the words stayed
     /// cached and the slot null for as long as the title wrote the same words (audit A2: a
     /// texture streamed out and in again at its old place with its old description).
-    pub(crate) fn supersede_placed(&mut self, id: u64, address: u64, desc: [u32; 14], heap: u64) {
+    pub(crate) fn supersede_placed(&mut self, id: u64, address: u64, desc: [u32; 14]) {
         // Address 0 is no memory: textures "placed" there replace nothing (boxon-gpu-vk keeps one
         // resource per description at 0, `resource::texture_at`). By the start rule they all went
         // stale at each other's creation, targets included (t5: 31,175 images made at 0).
@@ -108,7 +108,9 @@ impl VulkanBackend {
             for s in slots {
                 self.slot_set(s, None);
                 self.write_null_slot(s);
-                self.superseded.push(heap + u64::from(s) * 32);
+                if let Some(at) = self.slot_addr_of(s) {
+                    self.superseded.push(at);
+                }
             }
             if let Some(key) = self.placed_keys.remove(&old) {
                 self.placed_ids.remove(&key);
@@ -257,6 +259,9 @@ impl VulkanBackend {
         let before = self.kept_shown.len();
         for slot in &stale {
             self.write_null_slot(*slot);
+            if let Some(at) = self.slot_addr_of(*slot) {
+                self.uncache.push(at);
+            }
         }
         let freed_imgs = before.saturating_sub(self.kept_shown.len());
         if freed_imgs > 0 {
@@ -273,7 +278,7 @@ impl VulkanBackend {
     /// (not one the GPU writes). As boxon-gpu-vk: a host copy with more levels replaces the one a
     /// view starting lower cannot use (resource.rs `REPLACED`, texture.rs:1877 `read_from`).
     /// `heap`, `index`: the start of the heap being written and the slot.
-    pub(crate) fn hold_lower(&mut self, id: u64, first: u32, filled: bool, heap: u64, index: u32) {
+    pub(crate) fn hold_lower(&mut self, id: u64, first: u32, filled: bool, index: u32) {
         if !filled || (first == 0 && self.held_from.is_empty()) {
             return;
         }
@@ -309,9 +314,10 @@ impl VulkanBackend {
                     for s in slots {
                         self.slot_set(s, None);
                         self.write_null_slot(s);
-                        let at = heap + u64::from(s) * 32;
-                        self.uncache.push(at);
-                        self.retry_slots.push(at);
+                        if let Some(at) = self.slot_addr_of(s) {
+                            self.uncache.push(at);
+                            self.retry_slots.push(at);
+                        }
                     }
                     self.images.remove(&id);
                     let views = self.take_views(img.image);

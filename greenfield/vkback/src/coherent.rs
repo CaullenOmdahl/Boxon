@@ -51,6 +51,10 @@ const MAKE_POINTER_VISIBLE: u32 = 0x10;
 /// Marks every load with `MakePointerVisible` and every store with `MakePointerAvailable`
 /// `Volatile` (leaving annotations intact so `OpDecorate NonWritable` and SPIR-V section layout are preserved).
 /// Returns how many instructions were updated. A module without one is not copied.
+///
+/// INVARIANT (#146, #171): `OpDecorate NonWritable` must never be stripped here; post-translation
+/// SPIR-V passes in `vkback` bypass `BOXON_SHADER_SOURCE_HASH` and `VkPipelineCache` keys, so
+/// changing them requires invalidating pipeline caches.
 pub(crate) fn device_scope(code: &mut std::borrow::Cow<'_, [u32]>) -> usize {
     let mut marks = vec![];
     let mut at = 5;

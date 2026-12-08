@@ -116,7 +116,7 @@ impl Live {
     /// The slots the backend did not write as their words say leave the cache (`uncache`); those
     /// nulled by a supersede leave it too and their words are remembered (`stale_words`).
     #[inline]
-    fn forget_slots(&mut self) {
+    pub(super) fn forget_slots(&mut self) {
         self.drain_unmapped_view_heaps();
         record_superseded_slots(
             &mut self.slot_cache,
@@ -336,6 +336,33 @@ impl Live {
         }
     }
 
+    // INVARIANT (audit-A2 / rule-24): On mid-chunk invalidation (`commit_invalidated`), completed
+    // earlier chunks keep their committed `sharded` jobs + `fast_commits` + `tex_*_deltas`, while
+    // only the bailing chunk discards `sharded` and un-caches preceding presharded items whose jobs
+    // lived in `sharded` before serial replay from `chunk.base_idx`.
+    fn bail_chunk_sharded(&mut self, chunk: &mut slotprep::ChunkOut, done_items: usize) {
+        for s in &mut chunk.sharded {
+            s.clear();
+        }
+        for item in &chunk.items[..done_items] {
+            match *item {
+                slotprep::ChunkItem::Buf { addr, .. } => {
+                    self.slot_cache.remove(addr);
+                    self.be.view_addr.remove(addr);
+                }
+                slotprep::ChunkItem::TexPresharded { addr, .. }
+                | slotprep::ChunkItem::SamplerPresharded { addr, .. } => {
+                    self.slot_cache.remove(addr);
+                }
+                slotprep::ChunkItem::NullPresharded { addr, fidx, .. } => {
+                    self.be.non_null_slots.insert(fidx);
+                    self.slot_cache.remove(addr);
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn commit_prepared_chunks(&mut self, slots: &[SlotRead], chunks: &mut [ChunkOut], threads: usize, seq: u64) {
         self.be.begin_aside_batch();
         let fast_aside = self.be.can_fast_aside_buf();
@@ -434,6 +461,7 @@ impl Live {
                         let cache_idx = cache_fast.then_some(fidx);
                         self.be.clear_structure_view_slot(fidx);
                         if clear_img && self.be.image_slots.remove(fidx) {
+                            self.be.null_cleared_image_binding(fidx);
                             self.be.slot_set(fidx, None);
                             self.be.show_image(fidx, None);
                         }
@@ -450,6 +478,9 @@ impl Live {
                                 self.be.note("slot written at a retry (what it lacked is there now)", || format!("{addr:#x} after {tries} tries"));
                                 retry_empty = self.be.slot_retry.is_empty();
                             }
+                        }
+                        if !self.be.texw.paced_set.is_empty() {
+                            self.be.texw.paced_set.remove(&addr);
                         }
                         self.slot_cache.insert_at(addr, cache_idx, words);
                     }
@@ -468,7 +499,7 @@ impl Live {
                             clamped,
                             known_placed,
                         ) {
-                            if known_placed && !self.be.texw.paced_set.is_empty() {
+                            if !self.be.texw.paced_set.is_empty() {
                                 self.be.texw.paced_set.remove(&addr);
                             }
                             if cache {
@@ -485,38 +516,36 @@ impl Live {
                         retry_empty = self.be.slot_retry.is_empty();
                         tex_dur += tt.elapsed();
                         if commit_invalidated(stale_gen0, self.stale_gen, base_rep0, self.be.base_replaced) {
-                            for s in &mut chunk.sharded {
-                                s.clear();
-                            }
+                            self.bail_chunk_sharded(chunk, ii);
+                            committed_chunks = ci;
+                            bailed_at = Some(chunk.base_idx);
                             if self.be.base_replaced != base_rep0 {
-                                committed_chunks = 0;
-                                bailed_at = Some(0);
                                 self.sync_fast_view_heaps();
-                            } else {
-                                committed_chunks = ci;
-                                bailed_at = Some(chunk.base_idx);
                             }
                             break 'outer;
                         }
                     }
-                    ChunkItem::TexPresharded { addr, fidx, cache_fast, words, resource, image, known_placed, clamped } => {
+                    ChunkItem::TexPresharded { addr, fidx, cache_fast, words, resource, image, srv, known_placed, clamped } => {
                         let tt = crate::tick::Tick::now();
                         self.be.clear_structure_view_slot(fidx);
+                        self.be.view_addr.remove(addr);
                         if !known_placed && resource != 0 {
                             self.obj(resource, seq);
                         }
                         if clamped {
                             self.be.min_lod_views += 1;
                         }
+                        let had_img = self.be.image_slots.contains(fidx);
+                        self.be.update_img_binding_bits(fidx, srv, had_img);
                         self.be.buffer_slots.remove(fidx);
                         self.be.non_null_slots.insert(fidx);
                         self.be.show_image(fidx, Some(image));
-                        if resource != 0 && (known_placed || self.be.placed_keys.contains_key(&resource) || self.be.evictable(resource)) {
+                        if resource != 0 && (known_placed || self.be.placed_keys.contains_key(&resource) || self.be.evictable(resource) || self.be.images.get(&resource).is_some_and(|i| i.depth)) {
                             self.be.slot_set(fidx, Some(resource));
                         } else if self.be.slot_img.get(fidx as usize).copied().unwrap_or(0) != 0 {
                             self.be.slot_set(fidx, None);
                         }
-                        if known_placed && !self.be.texw.paced_set.is_empty() {
+                        if !self.be.texw.paced_set.is_empty() {
                             self.be.texw.paced_set.remove(&addr);
                         }
                         if !self.be.index_slots {
@@ -533,11 +562,15 @@ impl Live {
                         tex_dur += tt.elapsed();
                     }
                     ChunkItem::SamplerPresharded { addr, words } => {
+                        self.be.view_addr.remove(addr);
                         if !retry_empty {
                             if let Some(tries) = self.be.slot_retry.done(addr) {
                                 self.be.note("slot written at a retry (what it lacked is there now)", || format!("{addr:#x} after {tries} tries"));
                                 retry_empty = self.be.slot_retry.is_empty();
                             }
+                        }
+                        if !self.be.texw.paced_set.is_empty() {
+                            self.be.texw.paced_set.remove(&addr);
                         }
                         batched_bufs += 1;
                         self.slot_cache.insert(addr, words);
@@ -586,11 +619,16 @@ impl Live {
                             }
                         }
                         if clear_img && self.be.image_slots.remove(fidx) {
+                            self.be.null_cleared_image_binding(fidx);
                             self.be.slot_set(fidx, None);
                             self.be.show_image(fidx, None);
                         }
                         self.be.buffer_slots.remove(fidx);
                         self.be.non_null_slots.remove(fidx);
+                        self.be.view_addr.remove(addr);
+                        if !self.be.texw.paced_set.is_empty() {
+                            self.be.texw.paced_set.remove(&addr);
+                        }
                         batched_null_already += 1;
                         let cw = match kind {
                             NullKind::NotAView => NON_VIEW_WORDS,
@@ -611,6 +649,7 @@ impl Live {
                                 self.be.stride_zeros_owed();
                             }
                             self.be.clear_structure_view_slot(idx);
+                            self.be.view_addr.remove(addr);
                             if !sample_nav {
                                 batched_nav += 1;
                             } else {
@@ -625,6 +664,9 @@ impl Live {
                                     retry_empty = self.be.slot_retry.is_empty();
                                 }
                             }
+                            if !self.be.texw.paced_set.is_empty() {
+                                self.be.texw.paced_set.remove(&addr);
+                            }
                             let had_buf = self.be.buffer_slots.remove(idx);
                             if self.be.non_null_slots.remove(idx) {
                                 self.be.aside.get_mut().push_null_sharded(idx, had_buf && self.be.strides.is_some());
@@ -635,10 +677,10 @@ impl Live {
                                 }
                             }
                             batched_null_already += 1;
-                            self.slot_cache.insert_at(addr, Some(idx), NON_VIEW_WORDS);
+                            self.slot_cache.insert_at(addr, Some(idx), cache_words_for(words));
                         } else {
                             if self.be.write_not_a_view_slot(addr, fidx, words) {
-                                self.slot_cache.insert_at(addr, fidx, NON_VIEW_WORDS);
+                                self.slot_cache.insert_at(addr, fidx, cache_words_for(words));
                             }
                             retry_empty = self.be.slot_retry.is_empty();
                             sample_nav = self.be.hot_counts.not_a_view_sampling();
@@ -647,6 +689,10 @@ impl Live {
                     ChunkItem::NullAlready { addr, fidx, cache_fast, words, kind } => {
                         let cache_idx = cache_fast.then_some(fidx);
                         self.be.clear_structure_view_slot(fidx);
+                        self.be.view_addr.remove(addr);
+                        if !self.be.texw.paced_set.is_empty() {
+                            self.be.texw.paced_set.remove(&addr);
+                        }
                         if !retry_empty {
                             let _ = self.be.slot_retry.done(addr);
                             retry_empty = self.be.slot_retry.is_empty();
@@ -717,17 +763,12 @@ impl Live {
                         }
                         fb_dur += tf.elapsed();
                         if commit_invalidated(stale_gen0, self.stale_gen, base_rep0, self.be.base_replaced) {
-                            for s in &mut chunk.sharded {
-                                s.clear();
-                            }
+                            self.bail_chunk_sharded(chunk, ii);
+                            hits += hits_before;
+                            committed_chunks = ci;
+                            bailed_at = Some(chunk.base_idx);
                             if self.be.base_replaced != base_rep0 {
-                                committed_chunks = 0;
-                                bailed_at = Some(0);
                                 self.sync_fast_view_heaps();
-                            } else {
-                                hits += hits_before;
-                                committed_chunks = ci;
-                                bailed_at = Some(chunk.base_idx);
                             }
                             break 'outer;
                         }
@@ -981,8 +1022,13 @@ impl Live {
                                             && !self.be.read_hooks.contains(idx)
                                             && self.be.stride_owed.is_none()
                                         {
+                                            self.be.clear_structure_view_slot(idx);
+                                            self.be.view_addr.remove(r.addr);
                                             if !self.be.slot_retry.is_empty() {
                                                 let _ = self.be.slot_retry.done(r.addr);
+                                            }
+                                            if !self.be.texw.paced_set.is_empty() {
+                                                self.be.texw.paced_set.remove(&r.addr);
                                             }
                                             let had_buf = self.be.buffer_slots.remove(idx);
                                             if self.be.non_null_slots.remove(idx) {
@@ -2044,20 +2090,20 @@ mod tests {
     }
 
     #[test]
-    fn decode_buf_view_defers_16bit_float_views_to_half_candidates_path() {
+    fn decode_buf_view_keeps_16bit_float_views_on_fast_path() {
         let mut desc = [0u32; 10];
         desc[1] = 1; // Buffer
         desc[6] = 16; // NumElements
 
-        // DXGI_FORMAT_R16G16B16A16_FLOAT (10) must bail to the serial half_candidates path.
-        desc[0] = 10;
-        assert!(decode_buf_view(true, &desc, 0x8000_0000, 128, 4, 4).is_none());
-
-        // DXGI_FORMAT_R16G16B16A16_UINT (12) has twin == format so fast path can handle it directly.
-        desc[0] = 12;
-        let (_at, _len, _entry, texel, zero) = decode_buf_view(true, &desc, 0x8000_0000, 128, 4, 4).unwrap();
-        assert!(!zero);
-        assert_eq!(texel, Some((true, 12)));
+        // DXGI_FORMAT_R16G16B16A16_FLOAT (10) and R16_FLOAT (54) stay on the parallel fast path
+        // because immutable R16*_UINT companions live at `index + RAW_TWIN` (#143, #162).
+        for fmt in [10u32, 54u32, 12u32] {
+            desc[0] = fmt;
+            let (_at, _len, _entry, texel, zero) =
+                decode_buf_view(true, &desc, 0x8000_0000, 128, 4, 4).unwrap();
+            assert!(!zero);
+            assert_eq!(texel, Some((true, fmt)));
+        }
     }
 
     #[test]
@@ -3794,5 +3840,69 @@ mod tests {
         cache.clear_range(sec_start, sec_end);
         assert_eq!(cache.fast_holds(sec_start + 17 * 32, [VIEW_TAG, 11, 22]), (false, None));
         assert_eq!(cache.fast_holds(prim_start + 17 * 32, [VIEW_TAG, 33, 44]), (true, Some(17)));
+    }
+
+    #[test]
+    fn slot_addr_of_heaps_resolves_primary_and_secondary_heaps() {
+        let heaps = vec![(0x1000_0000u64, 0x1000_0000 + 64 * 32, 0u32), (0x7000_0000u64, 0x7000_0000 + 32 * 32, 1024u32)];
+        assert_eq!(crate::slotwrite::slot_addr_of_heaps(&heaps, 5), Some(0x1000_0000 + 5 * 32));
+        assert_eq!(crate::slotwrite::slot_addr_of_heaps(&heaps, 1029), Some(0x7000_0000 + 5 * 32));
+        assert_eq!(crate::slotwrite::slot_addr_of_heaps(&heaps, 64), None);
+        assert_eq!(crate::slotwrite::slot_addr_of_heaps(&heaps, 1056), None);
+    }
+
+    #[test]
+    fn fast_commit_ops_2_to_5_clear_stale_view_addr() {
+        let heap_start = 0x1000_0000u64;
+        let heap_slots = 16usize;
+        let heaps = vec![(heap_start, heap_start + (heap_slots as u64) * 32, 0u32)];
+        let mut slot_cache = crate::slotcache::SlotCache::default();
+        let mut view_addr = crate::slotcache::Paged::<u64>::default();
+        slot_cache.set_fast_heaps(&heaps);
+        view_addr.set_fast_heaps(&heaps);
+        for slot in 1..=4u32 {
+            view_addr.insert_at(heap_start + u64::from(slot) * 32, Some(slot), 0xDEAD_0000 + u64::from(slot));
+        }
+        let mut buf_slots = crate::slotcache::SlotBits::new(heap_slots as u64);
+        let mut nn_slots = crate::slotcache::SlotBits::new(heap_slots as u64);
+        let mut img_slots = crate::slotcache::SlotBits::new(heap_slots as u64);
+        let mut shown0 = vec![0u64; heap_slots];
+        let mut slot_img = vec![0u64; heap_slots];
+        buf_slots.insert(1);
+        nn_slots.insert(1);
+        let mut chunk = ChunkOut::default();
+        chunk.fast_commits[0].push(FastCommit { fidx: 1, op: 2, words: NON_VIEW_WORDS, buf_addr: 0, resource: 0 });
+        chunk.fast_commits[0].push(FastCommit { fidx: 2, op: 3, words: NON_VIEW_WORDS, buf_addr: 0, resource: 0 });
+        chunk.fast_commits[0].push(FastCommit { fidx: 3, op: 4, words: [VIEW_TAG, 1, 2], buf_addr: 0, resource: 0 });
+        chunk.fast_commits[0].push(FastCommit { fidx: 4, op: 5, words: [VIEW_TAG, 3, 4], buf_addr: 0x999, resource: 0x888 });
+        chunk.fast_null_count = 2;
+        chunk.fast_tex_count = 2;
+
+        let (slot_cache_ptr, slot_cache_len) = slot_cache.fast_mut_ptr();
+        let (view_addr_ptr, view_addr_len) = view_addr.fast_mut_ptr();
+        let (buf_words_ptr, buf_words_len, buf_summary_ptr) = buf_slots.raw_mut_parts();
+        let (non_null_words_ptr, non_null_words_len, non_null_summary_ptr) = nn_slots.raw_mut_parts();
+        let (image_words_ptr, image_words_len, image_summary_ptr) = img_slots.raw_mut_parts();
+        let ctx = FastCommitCtx {
+            slot_cache_ptr, slot_cache_len, view_addr_ptr, view_addr_len,
+            buf_words_ptr, buf_words_len, buf_summary_ptr,
+            non_null_words_ptr, non_null_words_len, non_null_summary_ptr,
+            image_words_ptr, image_words_len, image_summary_ptr,
+            shown0_ptr: shown0.as_mut_ptr(), shown0_len: shown0.len(),
+            slot_img_ptr: slot_img.as_mut_ptr(), slot_img_len: slot_img.len(),
+        };
+        slotprep::commit_fast_parallel(&ctx, &[chunk], 1);
+        for slot in 1..=4u32 {
+            assert_eq!(view_addr.get_shared(heap_start + u64::from(slot) * 32), 0, "slot {slot} view_addr not cleared");
+        }
+        assert!(!buf_slots.contains(1) && !nn_slots.contains(1));
+        assert!(nn_slots.contains(3) && img_slots.contains(4) && shown0[4] == 0x999 && slot_img[4] == 0x888);
+    }
+
+    #[test]
+    fn cache_words_for_preserves_view_tag_over_non_view_words() {
+        let stale = [VIEW_TAG, 0x1234, 0x5678];
+        assert_eq!(cache_words_for(stale), stale);
+        assert_eq!(cache_words_for([0, 0x1234, 0x5678]), NON_VIEW_WORDS);
     }
 }

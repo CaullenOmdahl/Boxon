@@ -582,6 +582,8 @@ pub(super) fn args_of<'a>(buf: &'a [u8], c: &Rec) -> &'a [u8] {
 }
 
 impl ClosedList {
+    /// INVARIANT (#168, #190): Only skip a closed list when ALL side effects (GPU ops, fallback calls,
+    /// waits, label writes, special calls, sync steps, and slot reads) are empty; label writes alone make it non-skippable.
     /// True when this closed list recorded zero GPU work, waits, label writes, barriers,
     /// special ops, fallback calls, or descriptor slot reads and can be skipped at `Execute`.
     #[inline]
@@ -1314,5 +1316,19 @@ mod tests {
         assert_eq!(lists[1].as_ref().unwrap().calls.len(), 4);
         assert_eq!(lists[0].as_ref().unwrap().last_op_idx, Some(2));
         assert_eq!(lists[1].as_ref().unwrap().last_op_idx, Some(2));
+    }
+
+    #[test]
+    fn closed_list_is_skippable_requires_zero_gpu_or_slot_state() {
+        let mut c = ClosedList::default();
+        assert!(c.is_skippable());
+        c.label_writes.push((0x1000, 1));
+        assert!(!c.is_skippable());
+        c.label_writes.clear();
+        c.total_slots = 1;
+        assert!(!c.is_skippable());
+        c.total_slots = 0;
+        c.has_waits = true;
+        assert!(!c.is_skippable());
     }
 }

@@ -35,6 +35,9 @@ pub(crate) struct SentSlots {
     copied: Mutex<Vec<u8>>,
     /// A bit per slot: the words last sent for it held a view.
     sent: Vec<AtomicU64>,
+    /// A bit per slot: set under stripe lock when `send()` (`mirror`) emits outside `sync_heaps` so
+    /// A-B-A overwrites before the next `Execute` always force `sync_heaps` to emit the live value.
+    mirrored: Vec<AtomicU64>,
     /// Held while a slot's words are read and sent: the title's thread (`mirror`) and the sync
     /// may send one slot at once, and the words read last must be the ones sent last (vkback
     /// keeps the latest it is sent of each slot, `record::slot`'s loose map).
@@ -45,10 +48,12 @@ pub(crate) struct SentSlots {
 
 impl SentSlots {
     pub(crate) fn new(count: u32) -> Self {
+        let words = count.div_ceil(64) as usize;
         SentSlots {
             count,
             copied: Mutex::new(Vec::new()),
-            sent: (0..count.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+            sent: (0..words).map(|_| AtomicU64::new(0)).collect(),
+            mirrored: (0..words).map(|_| AtomicU64::new(0)).collect(),
             locks: std::array::from_fn(|_| Stripe(Mutex::new(()))),
             looked: AtomicBool::new(false),
         }
@@ -94,8 +99,56 @@ impl SentSlots {
         // SAFETY: the handle is a descriptor slot in title memory, at least 16 bytes.
         let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
         if let Some(nulled) = self.note(index, words[0] == super::VIEW_TAG) {
+            self.mirrored[index as usize / 64].fetch_or(1u64 << (index % 64), std::sync::atomic::Ordering::Release);
             SENT[if nulled { NULLED } else { VIEWS }].fetch_add(1, Relaxed);
             crate::record::slot(handle, words);
+        }
+    }
+
+    /// Consumes `mirrored` flags in `[first, first + count)` so any A-B-A overwrite since `mirror()`
+    /// is merged into `changed[prev_changed..]` in ascending slot order.
+    pub(crate) fn take_mirrored_in_range(
+        &self,
+        first: u32,
+        count: usize,
+        changed: &mut Vec<u32>,
+        prev_changed: usize,
+    ) {
+        if count == 0 || self.mirrored.is_empty() {
+            return;
+        }
+        let start = first as usize;
+        let end = start.saturating_add(count).min(self.count as usize);
+        if start >= end {
+            return;
+        }
+        let w0 = start / 64;
+        let w1 = (end - 1) / 64;
+        let mut added = false;
+        for w in w0..=w1 {
+            if self.mirrored[w].load(Relaxed) == 0 {
+                continue;
+            }
+            let lo = if w == w0 { start % 64 } else { 0 };
+            let hi = if w == w1 { ((end - 1) % 64) + 1 } else { 64 };
+            let span_mask = if lo == 0 && hi == 64 {
+                u64::MAX
+            } else {
+                (!0u64 << lo) & (u64::MAX >> (64 - hi))
+            };
+            let mut bits = self.mirrored[w].fetch_and(!span_mask, std::sync::atomic::Ordering::AcqRel) & span_mask;
+            while bits != 0 {
+                let tz = bits.trailing_zeros();
+                let idx = (w * 64) as u32 + tz;
+                if !changed[prev_changed..].contains(&idx) {
+                    changed.push(idx);
+                    added = true;
+                }
+                bits &= bits - 1;
+            }
+        }
+        if added {
+            changed[prev_changed..].sort_unstable();
         }
     }
 
@@ -286,5 +339,20 @@ mod tests {
         out.clear();
         s.send_batch(start, step as u64, &[63, 129], &mut out);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn mirrored_flags_force_resync_after_aba_overwrite() {
+        let s = SentSlots::new(130);
+        let mut heap = vec![0u8; 130 * 32];
+        let start = heap.as_ptr() as u64;
+        heap[5 * 32..5 * 32 + 4].copy_from_slice(&super::super::VIEW_TAG.to_le_bytes());
+        s.send(5, start + 5 * 32);
+        let mut changed = Vec::new();
+        s.take_mirrored_in_range(0, 10, &mut changed, 0);
+        assert_eq!(changed, vec![5]);
+        changed.clear();
+        s.take_mirrored_in_range(0, 10, &mut changed, 0);
+        assert!(changed.is_empty());
     }
 }

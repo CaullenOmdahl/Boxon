@@ -42,9 +42,8 @@ fn main() {
     let mut switches = std::collections::BTreeSet::new();
     for p in &list {
         let rel = p.strip_prefix(&src).unwrap_or(p).to_string_lossy().replace('\\', "/");
-        if rel == "emit/rules.rs" {
-            continue;
-        }
+        // INVARIANT (#145, #146, #171): Hash `emit/rules.rs` into `BOXON_SHADER_SOURCE_HASH`
+        // until per-digest `rules::cache_key_suffix` is wired into every host shader cache.
         let text = std::fs::read(p).unwrap_or_default();
         fnv(&mut state, rel.as_bytes());
         fnv(&mut state, &(text.len() as u64).to_le_bytes());

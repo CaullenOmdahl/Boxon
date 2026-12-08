@@ -26,7 +26,7 @@ pub mod structure;
 /// translated before is kept across the rebuild. `boxon shaders`
 /// translates again what an earlier build of the translator cached and says
 /// how many came out different: if any did, the bump was due.
-pub const TRANSLATOR_VERSION: u32 = 10;
+pub const TRANSLATOR_VERSION: u32 = 12;
 
 pub(crate) fn env_var(key: &str) -> Result<String, std::env::VarError> {
     let suffix = key.strip_prefix("BOXON_").unwrap_or(key);

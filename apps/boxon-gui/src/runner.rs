@@ -58,6 +58,16 @@ impl RuntimeProbe {
         override_boxon: Option<&Path>,
         override_wine: Option<&Path>,
     ) -> Result<RuntimePaths, RuntimeError> {
+        Self::find_runtime_for_mode(override_boxon, override_wine, false)
+    }
+
+    /// Like [`RuntimeProbe::find_runtime`], preferring `boxon-diag.exe` over `boxon-release.exe`
+    /// when `diagnostic` is `true` so `launch_mode = "diagnostic"` selects the diagnostics build.
+    pub fn find_runtime_for_mode(
+        override_boxon: Option<&Path>,
+        override_wine: Option<&Path>,
+        diagnostic: bool,
+    ) -> Result<RuntimePaths, RuntimeError> {
         let mut searched_boxon = Vec::new();
         let boxon_bin = if let Some(explicit) = override_boxon.filter(|p| !p.as_os_str().is_empty())
         {
@@ -68,11 +78,15 @@ impl RuntimeProbe {
                 return Err(RuntimeError::MissingRuntime {
                     component: "boxon".to_owned(),
                     searched: searched_boxon,
-                    hint: "Select `boxon.exe` in Settings -> Developer options, or build it with `tools/build-boxon-vulkan.sh`.".to_owned(),
+                    hint: "Select `boxon.exe` in Settings -> Developer options, or choose it or build it with `tools/build-boxon-vulkan.sh`.".to_owned(),
                 });
             }
         } else if cfg!(windows) {
-            let names = &["boxon.exe", "boxon-release.exe"];
+            let names = if diagnostic {
+                &["boxon-diag.exe", "boxon.exe", "boxon-release.exe"]
+            } else {
+                &["boxon-release.exe", "boxon.exe", "boxon-diag.exe"]
+            };
             find_sibling_boxon(names, &mut searched_boxon)
                 .or_else(|| find_in_path(names, &mut searched_boxon))
                 .ok_or_else(|| RuntimeError::MissingRuntime {
@@ -81,7 +95,7 @@ impl RuntimeProbe {
                     hint: "Make sure `boxon.exe` sits next to Boxon Launcher, or choose it in Settings -> Developer options.".to_owned(),
                 })?
         } else {
-            find_windows_boxon_on_unix(&mut searched_boxon).ok_or_else(|| {
+            find_windows_boxon_on_unix(&mut searched_boxon, diagnostic).ok_or_else(|| {
                 RuntimeError::MissingRuntime {
                     component: "boxon.exe".to_owned(),
                     searched: searched_boxon,
@@ -181,8 +195,16 @@ pub(crate) fn to_wine_path(path: &Path) -> String {
     }
 }
 
-fn find_windows_boxon_on_unix(searched: &mut Vec<PathBuf>) -> Option<PathBuf> {
-    let win_names = &["boxon-release.exe", "boxon.exe", "boxon-diag.exe"];
+fn preferred_win_names(diagnostic: bool) -> &'static [&'static str] {
+    if diagnostic {
+        &["boxon-diag.exe", "boxon.exe", "boxon-release.exe"]
+    } else {
+        &["boxon-release.exe", "boxon.exe", "boxon-diag.exe"]
+    }
+}
+
+fn find_windows_boxon_on_unix(searched: &mut Vec<PathBuf>, diagnostic: bool) -> Option<PathBuf> {
+    let win_names = preferred_win_names(diagnostic);
     if let Some(found) = find_sibling_boxon(win_names, searched) {
         return Some(found);
     }
@@ -225,8 +247,13 @@ fn find_windows_boxon_on_unix(searched: &mut Vec<PathBuf>) -> Option<PathBuf> {
         dirs.push(target_dir.join("x86_64-pc-windows-msvc/diag"));
     }
 
+    let path_names = if diagnostic {
+        &["boxon-diag.exe", "boxon.exe", "boxon-release.exe"][..]
+    } else {
+        &["boxon-release.exe", "boxon.exe"][..]
+    };
     find_boxon_in_dirs(&dirs, win_names, searched)
-        .or_else(|| find_in_path(&["boxon-release.exe", "boxon.exe"], searched))
+        .or_else(|| find_in_path(path_names, searched))
 }
 
 fn parse_env_defaults(contents: &str) -> Vec<(String, String)> {
@@ -257,23 +284,15 @@ fn parse_env_defaults(contents: &str) -> Vec<(String, String)> {
     out
 }
 
+// INVARIANT: Never auto-discover external home-directory `baseline_flags.env` files; GUI and CLI
+// runs must share identical default env flags unless `BOXON_FLAGS_FILE` is explicitly set.
+fn find_baseline_flags_file_from(val: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let p = PathBuf::from(val.filter(|v| !v.is_empty())?);
+    p.is_file().then_some(p)
+}
+
 fn find_baseline_flags_file() -> Option<PathBuf> {
-    if let Some(val) = std::env::var_os("BOXON_FLAGS_FILE").filter(|v| !v.is_empty()) {
-        let p = PathBuf::from(val);
-        return p.is_file().then_some(p);
-    }
-    let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
-    let home = PathBuf::from(home);
-    for rel in [
-        "Documents/Dev/GitHub/boxon-radv-runtime/scripts/baseline_flags.env",
-        "Documents/Dev/GitHub/victory-proton-runtime/scripts/baseline_flags.env",
-    ] {
-        let p = home.join(rel);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    None
+    find_baseline_flags_file_from(std::env::var_os("BOXON_FLAGS_FILE").as_deref())
 }
 
 fn find_env_proton(searched: &mut Vec<PathBuf>) -> Option<PathBuf> {
@@ -598,6 +617,28 @@ fn terminate_process_tree(pid: u32, program: &Path, args: &[&str], env: &[(Strin
             env.iter()
                 .find(|(k, _)| k == "STEAM_COMPAT_DATA_PATH")
                 .map(|(_, v)| Path::new(v).join("pfx").display().to_string())
+        })
+        .or_else(|| {
+            let uses_plain_wine = std::iter::once(program)
+                .chain(args.iter().copied().map(Path::new))
+                .any(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case("wine") || n.eq_ignore_ascii_case("wine64"))
+                });
+            if !uses_plain_wine {
+                return None;
+            }
+            std::env::var_os("WINEPREFIX")
+                .filter(|v| !v.is_empty())
+                .map(|v| PathBuf::from(v).display().to_string())
+                .or_else(|| {
+                    std::env::var_os("HOME")
+                        .filter(|v| !v.is_empty())
+                        .map(|h| PathBuf::from(h).join(".wine"))
+                        .filter(|p| p.is_dir())
+                        .map(|p| p.display().to_string())
+                })
         });
     if let Some(prefix) = wineprefix {
         let wineserver = std::iter::once(program)
@@ -963,9 +1004,14 @@ impl LaunchPlan {
                     if !cfg.gpu_selector.is_empty() {
                         vk_env.push(("BOXON_GPU".to_owned(), cfg.gpu_selector.clone()));
                     }
-                    for key in ["BOXON_RT", "VKB_OVERLAY_CONF"] {
-                        if let Some((_, val)) = env.iter().find(|(k, _)| k == key) {
-                            vk_env.push((key.to_owned(), val.clone()));
+                    for (key, val) in &env {
+                        let keep = key.starts_with("BOXON_")
+                            || matches!(
+                                key.as_str(),
+                                "VKB_HW_RT" | "VKB_SHADER_STORE" | "VKB_TRANSLATE_DIR" | "VKB_DXIL_PROBE"
+                            );
+                        if keep && key != "BOXON_BACKEND" && key != "BOXON_GPU" {
+                            vk_env.push((key.clone(), val.clone()));
                         }
                     }
                     let vk_store_str = vk_store.display().to_string();
@@ -1958,12 +2004,37 @@ INVALID_LINE
             Some("/tmp/compat-data/vkd3d-cache")
         );
         if find_baseline_flags_file().is_some() {
-            assert_eq!(
-                env_get("BOXON_AMBIENT_SPECULAR").as_deref(),
-                Some("0.5,0.6")
-            );
-            assert_eq!(env_get("BOXON_VRAM_TILES_MB").as_deref(), Some("768"));
+            assert_eq!(env_get("BOXON_OUTPUT").as_deref(), Some("2560x1440"));
+        } else {
+            assert_eq!(env_get("BOXON_VRAM_TILES_MB"), None);
+            assert_eq!(env_get("BOXON_AMBIENT_SPECULAR"), None);
         }
+    }
+
+    #[test]
+    fn launch_mode_selects_expected_windows_binary_and_explicit_flags_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path();
+        let diag = bin.join("boxon-diag.exe");
+        let rel = bin.join("boxon-release.exe");
+        std::fs::write(&diag, b"diag").unwrap();
+        std::fs::write(&rel, b"rel").unwrap();
+        let mut searched = Vec::new();
+        assert_eq!(
+            find_boxon_in_dirs(&[bin.to_path_buf()], preferred_win_names(false), &mut searched),
+            Some(rel)
+        );
+        assert_eq!(
+            find_boxon_in_dirs(&[bin.to_path_buf()], preferred_win_names(true), &mut searched),
+            Some(diag)
+        );
+        let flags = bin.join("custom.env");
+        std::fs::write(&flags, "BOXON_VRAM_TILES_MB=768\n").unwrap();
+        assert_eq!(find_baseline_flags_file_from(None), None);
+        assert_eq!(
+            find_baseline_flags_file_from(Some(flags.as_os_str())),
+            Some(flags)
+        );
     }
 
     #[cfg(unix)]

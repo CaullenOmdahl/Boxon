@@ -197,7 +197,7 @@ impl VulkanBackend {
 
     /// Shared hook dispatch when a live in-list op actually reads slot `index` (`!index_slots`).
     #[inline(always)]
-    fn slot_read_hooks(&mut self, addr: u64, index: u32) {
+    pub(crate) fn slot_read_hooks(&mut self, addr: u64, index: u32) {
         if self.index_slots {
             return;
         }
@@ -275,6 +275,7 @@ impl VulkanBackend {
         }
         let mut body = || -> Exit {
         let Resolved::View(view) = &v.resolved else {
+            self.view_addr.remove(v.addr);
             self.note("slot is not a view", || format!("{:#x} {:x?}", v.addr, v.words));
             // As D3D12: a slot that names no view (any more) reads as null, not as the view it
             // held before.
@@ -302,6 +303,7 @@ impl VulkanBackend {
             None => view,
         };
         if let View::Sampler(w) = view {
+            self.view_addr.remove(v.addr);
             let Some(h) = self.heaps.values().find(|h| h.kind == 1 && v.addr >= h.start && v.addr < h.start + u64::from(h.count) * 16) else {
                 self.fail("sampler slot outside the sampler heap", || format!("{:#x}", v.addr));
                 return Exit::Uncached;
@@ -357,6 +359,8 @@ impl VulkanBackend {
             View::Placed { unordered: false, resource: r, desc: d, .. } if r[0] != 1 && d[1] != 1
         );
         let prev_srv = self.pin_prev_srv(index, is_tex_srv);
+        self.view_addr.remove(v.addr);
+        let prev_img_binding = self.image_slots.contains(index).then(|| self.uav_image_slots.contains(index));
         // What the slot showed before this write (`supersede_placed`, the idle sweep, twins). A view
         // that cannot be made below reads as null, not as the slot's previous view, as boxon-gpu-vk's
         // `HostHeap::make_at` (descriptor/host.rs: `if kept.is_none() { null_for(view, ..) }`).
@@ -388,6 +392,23 @@ impl VulkanBackend {
             return Exit::Final("the slot's index is past the backend's descriptor array (slot_cap), whatever its words");
         }
         match view {
+            _ if {
+                let is_tex = matches!(
+                    view,
+                    View::Shader { desc: Some(d), .. } if d[1] != 1 && d[1] != viewdesc::SRV_STRUCTURE
+                ) || matches!(
+                    view,
+                    View::Unordered { desc: Some(d), .. } if d[1] != 1 && d[1] != viewdesc::SRV_STRUCTURE
+                ) || matches!(
+                    view,
+                    View::Placed { resource: r, desc: d, .. } if r[0] != 1 && d[1] != viewdesc::SRV_STRUCTURE
+                );
+                if !is_tex && let Some(was_uav) = prev_img_binding {
+                    let nb = self.null_blobs[usize::from(was_uav)];
+                    self.queue_desc(u32::from(was_uav), index, &nb);
+                }
+                false
+            } => unreachable!(),
             View::Constant { address, size } => {
                 let _ = self.write_buffer(index, v.addr, 0, *address, u64::from(*size), 0, true, false, None, false);
                 return Exit::Written;
@@ -467,7 +488,6 @@ impl VulkanBackend {
             View::Unordered { resource, desc, .. } => (false, *resource, desc),
             View::Placed { unordered, resource: r, desc: d } => {
                 let address = view.placed_address().unwrap_or(0);
-                self.life.heap = v.addr - u64::from(index) * 32;
                 // Without the filler of the layout (words 1 and 13: what the title's stack held),
                 // as boxon-gpu-vk's `without_filler`: two views of one texture that differ only
                 // there are one texture.
@@ -514,7 +534,7 @@ impl VulkanBackend {
                     let first = if !*unordered && d[1] == 4 { d[4].min(15) } else { 0 };
                     let filled = r[12] & 7 == 0;
                     let ta = lat.then(crate::tick::Tick::now);
-                    self.hold_lower(id, first, filled, v.addr - u64::from(index) * 32, index);
+                    self.hold_lower(id, first, filled, index);
                     if let Some(ta) = ta {
                         self.pf("be:   placed: hold_lower", ta);
                     }
@@ -562,7 +582,7 @@ impl VulkanBackend {
                             self.images.insert(id, i);
                             self.unnamed.insert(id, (std::time::Instant::now(), self.frame_no));
                             let ta = crate::tick::Tick::now();
-                            self.supersede_placed(id, address, *r, v.addr - u64::from(index) * 32);
+                            self.supersede_placed(id, address, *r);
                             self.pf("be:   placed: supersede_placed", ta);
                             if rd.flags & 7 != 0 {
                                 if address == 0 {
@@ -657,6 +677,7 @@ impl VulkanBackend {
             // view's minLod (VK_EXT_image_view_min_lod), else the first level rounds down to it. A streaming
             // title clamps sampling above the levels it has not loaded yet: their memory holds other bytes.
             let mut min_lod = 0;
+            let words_clamp = if srv { (viewdesc::srv_min_lod(desc) - img.base as f32).max(0.0) } else { 0.0 };
             let partial_lod = if srv { self.life.partial_min_lod.get(&img.image).copied().unwrap_or(0) as f32 } else { 0.0 };
             let clamp = if srv { (viewdesc::srv_min_lod(desc).max(partial_lod) - img.base as f32).max(0.0) } else { 0.0 };
             if clamp > 0.0 {
@@ -664,7 +685,10 @@ impl VulkanBackend {
                 if fixed(clamp) > fixed((mip + mips).saturating_sub(1) as f32) {
                     self.note("texture view clamped past its last level (null, as vkd3d-proton)", || format!("{resource:#x} clamp {clamp} levels {mip}+{mips}"));
                     self.write_null_slot(index);
-                    return Exit::Final("the clamp is the words' and past the view's last level (an image replaced by one with more levels has its slots written again, hold_lower)");
+                    if fixed(words_clamp) > fixed((mip + mips).saturating_sub(1) as f32) {
+                        return Exit::Final("the clamp is the words' and past the view's last level (an image replaced by one with more levels has its slots written again, hold_lower)");
+                    }
+                    return Exit::Retry;
                 }
                 if clamp > mip as f32 {
                     self.min_lod_views += 1;
@@ -721,10 +745,21 @@ impl VulkanBackend {
                     self.pf_count("be:   hold_new held a new image's slot (count only)");
                     return Exit::Own("hold_new: uncached there, written again once the GPU passed the batches sent before the image (arena.later)");
                 }
+                if let Some(was_uav) = prev_img_binding {
+                    let vacated = usize::from(was_uav);
+                    if (srv && was_uav) || (!srv && !was_uav) {
+                        let nb = self.null_blobs[vacated];
+                        self.queue_desc(vacated as u32, index, &nb);
+                    }
+                }
+                if !srv {
+                    self.uav_image_slots.insert(index);
+                    self.read_hooks.insert(index);
+                }
                 let blob = self.img_blob(binding, view);
                 self.queue_desc(binding, index, &blob);
                 self.show_image(index, im);
-                if self.placed_keys.contains_key(&resource) || self.evictable(resource) {
+                if self.placed_keys.contains_key(&resource) || self.evictable(resource) || self.images.get(&resource).is_some_and(|i| i.depth) {
                     self.slot_set(index, Some(resource));
                 }
                 self.slot_read_hooks(v.addr, index);
@@ -775,7 +810,8 @@ impl VulkanBackend {
                 self.conflict = true;
             }
         }
-        if reset_img && self.image_slots.contains(index) && self.image_slots.remove(index) {
+        if reset_img && self.image_slots.remove(index) {
+            self.null_cleared_image_binding(index);
             self.slot_set(index, None);
             self.show_image(index, None);
         }
@@ -802,7 +838,7 @@ impl VulkanBackend {
 
     /// Shared teardown for fast-path slot writes (retry cleanup, counter).
     #[inline]
-    fn end_fast_slot(&mut self, addr: u64) {
+    pub(crate) fn end_fast_slot(&mut self, addr: u64) {
         if !self.slot_retry.is_empty() {
             if let Some(tries) = self.slot_retry.done(addr) {
                 self.note("slot written at a retry (what it lacked is there now)", || format!("{addr:#x} after {tries} tries"));
@@ -813,6 +849,7 @@ impl VulkanBackend {
 
     #[inline]
     fn write_nullish_fast_body(&mut self, addr: u64, index: Option<u32>) {
+        self.view_addr.remove(addr);
         if self.precise && !self.direct {
             if !self.index_slots {
                 self.cur_reads.insert(addr);
@@ -942,6 +979,7 @@ impl VulkanBackend {
             len,
             texel: None,
             entry: entry_opt,
+            clear_img: false,
         });
         self.clear_structure_view_slot(index);
         self.slot_writes.0 += 1;
@@ -1048,8 +1086,10 @@ impl VulkanBackend {
         clamped: bool,
         known_placed: bool,
     ) -> Option<bool> {
+        let prev_had_img = self.image_slots.contains(index);
         if !self.arena.is_fresh(image) {
             let index = self.begin_fast_slot_with_reset(addr, Some(index), false)?;
+            self.view_addr.remove(addr);
             if self.buffer_slots.remove(index) {
                 self.stride_owed = Some(index);
                 self.stride_zeros_owed();
@@ -1057,25 +1097,16 @@ impl VulkanBackend {
             if clamped {
                 self.min_lod_views += 1;
             }
-            let binding = if srv { 0 } else { 1 };
             self.texback_slot(index, (!srv).then_some(resource));
-            let blob = self.img_blob(binding, view);
-            self.queue_desc(binding, index, &blob);
-            self.show_image(index, Some(image));
-            if known_placed || self.placed_keys.contains_key(&resource) || self.evictable(resource) {
-                self.slot_set(index, Some(resource));
-            } else if self.slot_img.get(index as usize).copied().unwrap_or(0) != 0 {
-                self.slot_set(index, None);
-            }
-            self.slot_read_hooks(addr, index);
-            self.end_fast_slot(addr);
+            self.finish_resolved_tex_write(addr, index, srv, prev_had_img, resource, image, view, known_placed);
             return Some(true);
         }
         let prev_srv = self.pin_prev_srv(index, srv);
-        let Some(index) = self.begin_fast_slot(addr, Some(index)) else {
+        let Some(index) = self.begin_fast_slot_with_reset(addr, Some(index), false) else {
             self.unpin_prev_srv(prev_srv);
             return None;
         };
+        self.view_addr.remove(addr);
         if self.buffer_slots.remove(index) {
             self.stride_owed = Some(index);
             self.stride_zeros_owed();
@@ -1083,23 +1114,18 @@ impl VulkanBackend {
         if clamped {
             self.min_lod_views += 1;
         }
-        let binding = if srv { 0 } else { 1 };
         self.texback_slot(index, (!srv).then_some(resource));
         if self.hold_new_keep_prev(addr, index, Some(image), prev_srv) {
             self.unpin_prev_srv(prev_srv);
+            if prev_srv.is_none() && prev_had_img && self.image_slots.remove(index) {
+                self.slot_set(index, None);
+            }
             self.pf_count("be:   hold_new held a new image's slot (count only)");
             self.end_fast_slot(addr);
             return Some(false);
         }
         self.unpin_prev_srv(prev_srv);
-        let blob = self.img_blob(binding, view);
-        self.queue_desc(binding, index, &blob);
-        self.show_image(index, Some(image));
-        if known_placed || self.placed_keys.contains_key(&resource) || self.evictable(resource) {
-            self.slot_set(index, Some(resource));
-        }
-        self.slot_read_hooks(addr, index);
-        self.end_fast_slot(addr);
+        self.finish_resolved_tex_write(addr, index, srv, prev_had_img, resource, image, view, known_placed);
         Some(true)
     }
 
@@ -1185,7 +1211,7 @@ impl VulkanBackend {
     /// can keep it alive instead of flashing null when a replacement image isn't ready yet.
     #[inline]
     fn pin_prev_srv(&mut self, index: u32, srv: bool) -> Option<vk::Image> {
-        if !srv || !self.image_slots.contains(index) {
+        if !srv || !self.image_slots.contains(index) || self.uav_image_slots.contains(index) {
             return None;
         }
         let raw = self.shown.0.get(index as usize).copied().unwrap_or(0);
@@ -1217,6 +1243,7 @@ impl VulkanBackend {
     /// unaligned view, stride table entries).
     pub(crate) fn slot_reset(&mut self, index: u32) {
         if self.image_slots.remove(index) {
+            self.uav_image_slots.remove(index);
             self.slot_set(index, None);
             self.show_image(index, None);
         }
@@ -1301,6 +1328,7 @@ impl VulkanBackend {
     /// Null descriptors at a shader-visible slot, in every binding it can be read through (and its
     /// raw twin).
     pub(crate) fn write_null_slot(&mut self, index: u32) {
+        self.uav_image_slots.remove(index);
         if self.image_slots.contains(index) {
             self.show_image(index, None);
         }
@@ -1322,6 +1350,15 @@ impl VulkanBackend {
             }
         }
     }
+}
+
+/// Maps a flat descriptor slot index back to its guest virtual slot address across `heaps`.
+#[inline]
+pub(crate) fn slot_addr_of_heaps(heaps: &[(u64, u64, u32)], index: u32) -> Option<u64> {
+    heaps.iter().find_map(|&(s, e, base)| {
+        (index >= base && u64::from(index - base) < ((e - s) >> 5))
+            .then(|| s + u64::from(index - base) * 32)
+    })
 }
 
 /// Returns `true` when texture shader-watch logging is disabled and parallel/fast texture slot
@@ -1507,8 +1544,9 @@ mod tests {
         // slot shows all such a view has to show (a null descriptor; its address is in the tables).
         // 32 with vram-3's: a copy let go because its source went, whose memory is not back (`Exit::Retry`).
         // 35 with the three destroyed-resource stale-descriptor exits (`was_destroyed`: `Exit::Final`).
-        assert_eq!(returns, 35, "write_slot's returns changed: name the new exit and update this count");
-        assert_eq!(body.matches("Exit::Retry").count(), 10, "the exits tried again");
+        // 36 with distinguishing partial_min_lod transient clamping (`Exit::Retry`) from words' clamp (`Exit::Final`).
+        assert_eq!(returns, 36, "write_slot's returns changed: name the new exit and update this count");
+        assert_eq!(body.matches("Exit::Retry").count(), 11, "the exits tried again");
     }
 
     fn test_img(base: u32, mips: u32) -> Img {

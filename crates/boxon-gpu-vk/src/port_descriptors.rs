@@ -503,7 +503,13 @@ pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
     record_module_rip(rip);
     let (base, size) = (IMAGE[0].load(Relaxed), IMAGE[1].load(Relaxed));
     let (s, l) = (STUB_RANGE[0].load(Relaxed), STUB_RANGE[1].load(Relaxed));
-    let writer = if l != 0 && rip >= s && rip < s.saturating_add(l) {
+    let in_stub_range = l != 0 && rip >= s && rip < s.saturating_add(l);
+    // INVARIANT (#173, #179): Any non-stub view miss proves an unpatched descriptor store is active;
+    // reset `asks` so fallback scanning reverts from 64/32 frames back to 8 frames immediately.
+    if !in_stub_range {
+        FALLBACK.lock().unwrap_or_else(|e| e.into_inner()).asks = 0;
+    }
+    let writer = if in_stub_range {
         "port2_stub (in-flight store->mark race)".into()
     } else if rip >= base && rip < base.saturating_add(size) {
         format!("module+{:#x}", rip - base)
@@ -563,27 +569,43 @@ unsafe extern "system-unwind" fn shift(to: *mut u8, from: *const u8, n: usize) -
 unsafe fn copied(to: *mut u8, from: *const u8, n: usize, overlap: bool) -> *mut u8 {
     let len = MARKS.len.load(Acquire);
     let non_empty = n > 0 && !to.is_null() && !from.is_null() && to.cast_const() != from;
+    let mut touched = Vec::new();
+    let mut inline_slots = [0usize; 8];
+    let mut inline_len = 0usize;
     if non_empty && len != 0 && n >= 4 {
         let start = MARKS.start.load(Relaxed);
         let to_addr = to as u64;
         let (lo, hi) = (to_addr.max(start), to_addr.saturating_add(n as u64).min(start.saturating_add(len)));
         if lo < hi {
             COPIES[0].fetch_add(1, Relaxed);
-            let mut slot = (lo - start).div_ceil(32);
-            let mut marked = 0;
-            while start + slot * 32 + 4 <= hi {
-                let at = start + slot * 32;
-                let src_at = (from as u64).wrapping_add(at - to_addr);
-                // Pre-mark before the copy (for both overlapping moves and non-overlapping copies)
-                // so concurrent `sync_heaps` cannot observe `VIEW_TAG` before the slot bit is set.
-                // SAFETY: `from[0..n]` is valid to read before the copy overwrites `to`.
-                if unsafe { (src_at as *const u32).read_unaligned() } == crate::descriptor::VIEW_TAG {
-                    mark_slot(slot as usize);
-                    marked += 1;
+            // Include the first slot even when `lo - start` is not 32-byte aligned, and mark
+            // both new VIEW_TAG writes AND null/non-view overwrites of previously active VIEW_TAG slots.
+            let mut slot = (lo - start) / 32;
+            while start + slot * 32 + 4 <= start + len && start + slot * 32 < hi {
+                let slot_off = start + slot * 32;
+                let dst_at = to_addr.max(slot_off);
+                let src_at = (from as u64).wrapping_add(slot_off - to_addr);
+                let src_in_bounds = slot_off >= to_addr && slot_off + 4 <= to_addr.saturating_add(n as u64);
+                let src_tag = src_in_bounds
+                    && unsafe { (src_at as *const u32).read_unaligned() } == crate::descriptor::VIEW_TAG;
+                let dst_tag = (slot_off == to_addr || (slot_off & 31) == 0)
+                    && dst_at + 4 <= start + len
+                    && unsafe { (slot_off as *const u32).read_unaligned() } == crate::descriptor::VIEW_TAG;
+                if src_tag || dst_tag {
+                    let s = slot as usize;
+                    if inline_len < inline_slots.len() && touched.is_empty() {
+                        inline_slots[inline_len] = s;
+                        inline_len += 1;
+                    } else {
+                        if touched.is_empty() {
+                            touched.extend_from_slice(&inline_slots[..inline_len]);
+                            inline_len = 0;
+                        }
+                        touched.push(s);
+                    }
                 }
                 slot += 1;
             }
-            COPIES[1].fetch_add(marked, Relaxed);
         }
     }
     if non_empty {
@@ -596,6 +618,21 @@ unsafe fn copied(to: *mut u8, from: *const u8, n: usize, overlap: bool) -> *mut 
             // SAFETY: caller guarantees valid non-overlapping `n`-byte regions.
             unsafe { std::ptr::copy_nonoverlapping(from, to, n) };
         }
+    }
+    // INVARIANT (#173, #179): Publish MARKS bits with Release AFTER bytes land in `to` so
+    // concurrent `sync_heaps` + `take()` cannot clear marks before the copy completes.
+    let marked = if touched.is_empty() { inline_len } else { touched.len() };
+    if marked > 0 {
+        if touched.is_empty() {
+            for &s in &inline_slots[..inline_len] {
+                mark_slot(s);
+            }
+        } else {
+            for &s in &touched {
+                mark_slot(s);
+            }
+        }
+        COPIES[1].fetch_add(marked as u64, Relaxed);
     }
     to
 }
@@ -837,6 +874,12 @@ mod tests {
         // Null / zero-length copies do not crash or mark anything.
         assert_eq!(unsafe { copy_fn(std::ptr::null_mut(), src.as_ptr(), 0) }, std::ptr::null_mut());
         assert_eq!(take(start).unwrap(), []);
+
+        // Overwriting an existing VIEW_TAG slot with zeros must still mark the cleared slot.
+        let zeros = [0u8; 32];
+        let ret = unsafe { copy_fn(heap.as_mut_ptr().add(10 * 32), zeros.as_ptr(), zeros.len()) };
+        assert_eq!(ret, unsafe { heap.as_mut_ptr().add(10 * 32) });
+        assert_eq!(take(start).unwrap(), [(10, 1)]);
     }
 
     #[test]
@@ -962,5 +1005,15 @@ mod tests {
         }
         assert!(asked_frames.windows(2).take(15).all(|w| w[1] - w[0] == 8));
         assert_eq!(asked_frames[16] - asked_frames[15], 32);
+
+        // Non-stub view miss resets `asks` so fallback scanning reverts to 8-frame cadence.
+        let heap = vec![0u8; 32 * 8];
+        let start = heap.as_ptr() as u64;
+        let _guard = StateGuard(start);
+        assert!(adopt_now(start, 8));
+        hooked(0x7ff7_0000_0000, 0x1000_0000, 1);
+        faulted(start as usize, 0x7ff7_0000_2000);
+        missed(0, start, true, false);
+        assert_eq!(FALLBACK.lock().unwrap().asks, 0);
     }
 }

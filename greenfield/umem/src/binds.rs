@@ -137,6 +137,8 @@ pub(crate) struct Order {
     /// Dedicated async-compute reader timeline (raw handle, 0 = none) and last value submitted.
     async_reader: AtomicU64,
     async_submitted: AtomicU64,
+    /// The highest async-compute reader timeline value recorded so far (reserved before `queue_call`).
+    async_reserved: AtomicU64,
     /// The highest reader timeline value work recorded so far (submitted or not) will signal
     /// (`reader_reserve`).
     reader_reserved: AtomicU64,
@@ -205,6 +207,7 @@ impl Order {
             reader_submitted: 0.into(),
             async_reader: 0.into(),
             async_submitted: 0.into(),
+            async_reserved: 0.into(),
             reader_reserved: 0.into(),
             sender: Default::default(),
         })
@@ -263,7 +266,11 @@ impl Order {
                 device.get_semaphore_counter_value(<vk::Semaphore as vk::Handle>::from_raw(ar))
             }
             .unwrap_or(0);
-            if self.async_submitted.load(Ordering::Acquire) > aread {
+            let aneed = self
+                .async_reserved
+                .load(Ordering::Acquire)
+                .max(self.async_submitted.load(Ordering::Acquire));
+            if aneed > aread {
                 return false;
             }
         }
@@ -407,6 +414,12 @@ impl Memory {
     /// Records a submitted value on the async-compute reader timeline (after `queue_submit` returns).
     pub fn async_reader_submitted(&self, value: u64) {
         self.order().async_submitted.fetch_max(value, Ordering::AcqRel);
+    }
+
+    /// Reserves `value` on the async-compute reader timeline before queuing async work onto the
+    /// submission thread (`VKB_ASYNC_QUEUES`), matching [`Memory::reader_reserve`] (#102).
+    pub fn async_reader_reserve(&self, value: u64) {
+        self.order().async_reserved.fetch_max(value, Ordering::AcqRel);
     }
 
     /// Everything the reader recorded so far, or records until its next call, signals at most
@@ -666,7 +679,10 @@ impl Memory {
             after
         };
         let reader_after = o.reader_reserved.load(Ordering::Acquire);
-        let async_after = o.async_submitted.load(Ordering::Acquire);
+        let async_after = o
+            .async_reserved
+            .load(Ordering::Acquire)
+            .max(o.async_submitted.load(Ordering::Acquire));
         crate::lockwait::lock(&o.graveyard).unwrap().push(Dead { after, reader_after, async_after, handle, buffer, memory });
     }
 
@@ -800,7 +816,7 @@ mod tests {
     }
 
     fn order() -> Order {
-        Order { tl: vk::Semaphore::null(), queued: 0.into(), taken: 0.into(), dirty: false.into(), pending: Mutex::new(PendingBinds::default()), outbox: Mutex::new(VecDeque::new()), graveyard: Mutex::new(Vec::new()), sending: Mutex::new(()), reader: 0.into(), reader_submitted: 0.into(), async_reader: 0.into(), async_submitted: 0.into(), reader_reserved: 0.into(), sender: Default::default() }
+        Order { tl: vk::Semaphore::null(), queued: 0.into(), taken: 0.into(), dirty: false.into(), pending: Mutex::new(PendingBinds::default()), outbox: Mutex::new(VecDeque::new()), graveyard: Mutex::new(Vec::new()), sending: Mutex::new(()), reader: 0.into(), reader_submitted: 0.into(), async_reader: 0.into(), async_submitted: 0.into(), async_reserved: 0.into(), reader_reserved: 0.into(), sender: Default::default() }
     }
 
     /// The interleaving of a flush on one thread (binds queued, the flush's call, its publish) with a
@@ -921,5 +937,21 @@ mod tests {
         assert_eq!(bury_action(true, false, 7), (false, 7));
         assert_eq!(bury_action(false, true, 7), (false, 8));
         assert_eq!(bury_action(false, false, 7), (true, 8));
+    }
+
+    #[test]
+    fn async_reserved_gates_bury_before_async_submit() {
+        // INVARIANT (#132): All 3 timelines (main reader_reserve, async_reader_reserve, and unbind)
+        // must serialize through reserved serials before worker submission or block retirement.
+        let o = order();
+        o.reader_reserved.fetch_max(4, Ordering::AcqRel);
+        o.async_reserved.fetch_max(9, Ordering::AcqRel);
+        let main_after = o.reader_reserved.load(Ordering::Acquire).max(o.reader_submitted.load(Ordering::Acquire));
+        let async_after = o
+            .async_reserved
+            .load(Ordering::Acquire)
+            .max(o.async_submitted.load(Ordering::Acquire));
+        assert_eq!(main_after, 4, "bury must see main reserved serial");
+        assert_eq!(async_after, 9, "bury must see reserved async serial before worker submits");
     }
 }

@@ -1,7 +1,7 @@
 //! Scoped per-shader lowering and optimization rule registry (#145).
 //!
-//! Deliberately excluded from `BOXON_SHADER_SOURCE_HASH` in `build.rs` so adding or toggling
-//! rules scoped to specific shader digests never invalidates the global translator cache.
+//! INVARIANT (#145, #171): Hashed into `BOXON_SHADER_SOURCE_HASH` in `build.rs` so rule changes
+//! invalidate shader caches cleanly until per-digest `cache_key_suffix` is wired into all caches.
 
 /// Per-shader lowering and optimization overrides.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

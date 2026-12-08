@@ -64,11 +64,18 @@ impl VulkanBackend {
         }
         let blob = as_blob(&self.dbx, dsz, tlas_addr);
         let dbuf = self.dbuf0.buf;
+        let st = self.strides.as_ref().map(|b| b.buf);
+        let stride_word = if tlas_addr != 0 { fmt::VIEW_AS } else { 0u32 };
         let _ = self.record_setup(|d, cb| unsafe {
             for &index in slots {
                 if index < cnt {
                     let off = boff + u64::from(index) * dsz;
                     d.dev.cmd_update_buffer(cb, dbuf, off, &blob);
+                }
+                if let Some(st_buf) = st
+                    && u64::from(index) < SLOT_STRIDES_COUNT
+                {
+                    d.dev.cmd_update_buffer(cb, st_buf, u64::from(index) * 4, &stride_word.to_le_bytes());
                 }
             }
             let b = [vk::MemoryBarrier2::default()
@@ -89,27 +96,65 @@ impl VulkanBackend {
         }
     }
 
-    /// Rebinds any 16-bit float/norm/sint typed buffer views referenced by `half_views` in `trs` to
-    /// their unsigned 16-bit integer twins (`R16*_UINT`) before recording a draw or dispatch.
-    pub(crate) fn apply_half_views(&mut self, stage: crate::Stage, trs: &[crate::shader::Translated]) {
-        if self.exact.half_candidates.is_empty() || trs.iter().all(|tr| tr.half_views.is_empty()) {
-            return;
-        }
-        for tr in trs {
-            for &(slot, dword) in &tr.half_views {
-                let Some(t) = self.rec.root_table(stage, u32::from(slot)) else {
-                    continue;
-                };
-                let slot_addr = t + u64::from(dword) * 4;
-                if let Some(c) = self.exact.half_candidates.get(&slot_addr).copied()
-                    && let Some(twin_fmt) = fmt::raw_u16_twin(c.format)
-                    && twin_fmt != c.format
-                {
-                    self.write_buffer_view(c.index, slot_addr, c.srv, c.base, c.rsize, twin_fmt, c.first, c.num, c.stride, false);
-                }
+    /// Maps a flat descriptor slot index back to its guest virtual slot address across all live heaps.
+    #[inline]
+    pub(crate) fn slot_addr_of(&self, index: u32) -> Option<u64> {
+        crate::slotwrite::slot_addr_of_heaps(&self.view_heaps, index)
+    }
+
+    /// Nulls whichever image descriptor binding (`0` SRV or `1` UAV) was active before a slot stopped showing an image.
+    #[inline]
+    pub(crate) fn null_cleared_image_binding(&mut self, index: u32) {
+        let was_uav = self.uav_image_slots.remove(index);
+        let nb = self.null_blobs[usize::from(was_uav)];
+        self.queue_desc(u32::from(was_uav), index, &nb);
+    }
+
+    /// Updates `uav_image_slots` / `read_hooks` when writing an image view and nulls the opposite binding on SRV <-> UAV swaps.
+    #[inline]
+    pub(crate) fn update_img_binding_bits(&mut self, index: u32, srv: bool, had_img: bool) {
+        if srv {
+            if self.uav_image_slots.remove(index) {
+                let nb = self.null_blobs[1];
+                self.queue_desc(1, index, &nb);
             }
+        } else {
+            if had_img && !self.uav_image_slots.contains(index) {
+                let nb = self.null_blobs[0];
+                self.queue_desc(0, index, &nb);
+            }
+            self.uav_image_slots.insert(index);
+            self.read_hooks.insert(index);
         }
     }
+
+    /// Finalizes a resolved image descriptor write across fresh/non-fresh paths.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finish_resolved_tex_write(
+        &mut self,
+        addr: u64,
+        index: u32,
+        srv: bool,
+        prev_had_img: bool,
+        resource: u64,
+        image: vk::Image,
+        view: vk::ImageView,
+        known_placed: bool,
+    ) {
+        let binding = if srv { 0 } else { 1 };
+        self.update_img_binding_bits(index, srv, prev_had_img);
+        let blob = self.img_blob(binding, view);
+        self.queue_desc(binding, index, &blob);
+        self.show_image(index, Some(image));
+        if known_placed || self.placed_keys.contains_key(&resource) || self.evictable(resource) || self.images.get(&resource).is_some_and(|i| i.depth) {
+            self.slot_set(index, Some(resource));
+        } else if self.slot_img.get(index as usize).copied().unwrap_or(0) != 0 {
+            self.slot_set(index, None);
+        }
+        self.slot_read_hooks(addr, index);
+        self.end_fast_slot(addr);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn write_buffer_view(&mut self, index: u32, slot_addr: u64, srv: bool, base: u64, rsize: u64, format: u32, first: u64, num: u64, stride: u32, raw: bool) {
         self.write_buffer_view_at(index, slot_addr, None, srv, base, rsize, format, first, num, stride, raw)
@@ -138,11 +183,6 @@ impl VulkanBackend {
         // form read null with the slot).
         let at = base + off;
         let kind = if srv { 0 } else { 1 };
-        if typed && fmt::raw_u16_twin(format).is_some_and(|twin| twin != format) {
-            self.exact.half_candidates.insert(slot_addr, exact::HalfSlot { index, srv, base, rsize, first, num, stride, format });
-        } else if !self.exact.half_candidates.is_empty() {
-            self.exact.half_candidates.remove(&slot_addr);
-        }
         if typed && at % self.texel_align() != 0 && at % self.view_align() == 0 {
             // A texel form off its alignment gets an exact copy, only where the view itself is
             // located: found now, not aside.
@@ -244,9 +284,6 @@ impl VulkanBackend {
         // A view of address 0 (a null CBV, an unset buffer view) reads as null, as the D3D12 path's
         // "buffer None"; returning without a write left the slot's previous descriptor in place.
         if addr == 0 {
-            if !self.exact.half_candidates.is_empty() {
-                self.exact.half_candidates.remove(&slot_addr);
-            }
             if entry != 0 {
                 stride_now(self);
             } else if had_buf {
@@ -288,7 +325,7 @@ impl VulkanBackend {
         }
         self.non_null_slots.insert(index);
         let entry_opt = st.and_then(|_| (va != 0 || entry != 0 || had_buf).then_some(entry));
-        let job = descjob::BufJob { index, kind, cbv, twin, addr, len, texel, entry: entry_opt };
+        let job = descjob::BufJob { index, kind, cbv, twin, addr, len, texel, entry: entry_opt, clear_img: false };
         let made = self.run_job(descjob::Job::Buf(job), now);
         if made == descjob::Located::Uncommitted {
             let c = self.tm.as_ref().is_some_and(|t| t.is_committed(addr, 1));

@@ -277,9 +277,16 @@ impl State {
                     fresh.push(u.slot);
                 }
             }
+            // INVARIANT (#143, #181): Emit per-draw SLOTS reads for `half_views` dwords that sit
+            // past `UsedResource` range starts so companion-slot texel reads stay in sync.
             for u in t.used.iter().filter(tables).filter(|u| !fresh.contains(&u.slot)) {
                 if let Some(table) = table_of(u.slot) {
                     out.push(table + u64::from(u.table_offset_dwords) * 4);
+                }
+            }
+            for hv in t.host.half_views.iter().filter(|hv| !fresh.contains(&hv.slot)) {
+                if let Some(table) = table_of(hv.slot) {
+                    out.push(table + u64::from(hv.dword) * 4);
                 }
             }
             for &slot in fresh.iter() {
@@ -299,6 +306,7 @@ impl State {
                     .iter()
                     .filter(|u| tables(u) && u.slot == slot)
                     .map(|u| u.table_offset_dwords / 8)
+                    .chain(t.host.half_views.iter().filter(|hv| hv.slot == slot).map(|hv| hv.dword / 8))
                     .chain(max_selected)
                     .max()
                     .unwrap_or(0)

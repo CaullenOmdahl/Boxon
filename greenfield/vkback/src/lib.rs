@@ -157,9 +157,13 @@ pub const RAW_TWIN: u32 = 1 << 21;
 
 /// Slots per resource-descriptor binding (set 0, bindings 0-6) for `heap_slots`: the layout, the null
 /// fill and the slot-range check (desccheck.rs) all read it.
+///
+/// INVARIANT (#143, #162): Bindings 2..=5 reserve `[RAW_TWIN, 2 * RAW_TWIN)` for immutable
+/// companion descriptors (R16*_UINT texel views on 2..=3, raw storage views on 4..=5). Never shrink
+/// bindings 2..=3 below `1 << 22` or re-introduce draw-time dbuf0 mutation.
 pub(crate) fn desc_counts(heap_slots: u32) -> [u32; 7] {
     let m = heap_slots.max(RAW_TWIN);
-    [m, m, m, m, 1 << 22, 1 << 22, 1 << 22]
+    [m, m, 1 << 22, 1 << 22, 1 << 22, 1 << 22, 1 << 22]
 }
 pub(crate) const SCRATCH_SLOTS: u64 = 1 << 16;
 /// Rect-list scratch: slots of four vertices of up to 64 words each.
@@ -408,6 +412,7 @@ pub struct VulkanBackend {
     /// (`slot_set`, `depth_twin`); cleared by `slot_reset`. A set bit only means "look".
     pub(crate) read_hooks: crate::slotcache::SlotBits,
     pub(crate) image_slots: crate::slotcache::SlotBits,
+    pub(crate) uav_image_slots: crate::slotcache::SlotBits,
     pub(crate) non_null_slots: crate::slotcache::SlotBits,
     /// A slot whose zero stride entries `slot_reset` owes until its write ends (`write_slot`).
     stride_owed: Option<u32>,
@@ -842,6 +847,7 @@ impl VulkanBackend {
                 buffer_slots: crate::slotcache::SlotBits::new(SLOT_STRIDES_COUNT),
                 read_hooks: crate::slotcache::SlotBits::new(SLOT_STRIDES_COUNT),
                 image_slots: crate::slotcache::SlotBits::new(SLOT_STRIDES_COUNT),
+                uav_image_slots: crate::slotcache::SlotBits::new(SLOT_STRIDES_COUNT),
                 non_null_slots: crate::slotcache::SlotBits::new(SLOT_STRIDES_COUNT),
                 stride_owed: None,
                 exact_back: Vec::new(),
@@ -1057,11 +1063,14 @@ impl VulkanBackend {
             let m = self.d.dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(|e| e.to_string())?;
             let pr = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(32)];
             let pl = self.d.dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&pr), None).map_err(|e| e.to_string())?;
-            // The report buffer's address as the shader's specialization constants 0 and 1 (clampreport.rs).
+            // Report buffer address (0..=1) and VkPhysicalDeviceLimits::maxComputeWorkGroupCount (2..=4).
             let rep = self.d.buffer_readback(clampreport::BYTES, vk::BufferUsageFlags::STORAGE_BUFFER)?;
             std::ptr::write_bytes(rep.ptr, 0, clampreport::BYTES as usize);
-            let words = [rep.addr as u32, (rep.addr >> 32) as u32];
-            let entries = [vk::SpecializationMapEntry::default().constant_id(0).offset(0).size(4), vk::SpecializationMapEntry::default().constant_id(1).offset(4).size(4)];
+            let wg = self.d.limits.max_compute_work_group_count;
+            let words = [rep.addr as u32, (rep.addr >> 32) as u32, wg[0], wg[1], wg[2]];
+            let entries: [vk::SpecializationMapEntry; 5] = std::array::from_fn(|i| {
+                vk::SpecializationMapEntry::default().constant_id(i as u32).offset((i * 4) as u32).size(4)
+            });
             let data: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
             let spec = vk::SpecializationInfo::default().map_entries(&entries).data(&data);
             self.clamp_rep = Some(rep);
@@ -2397,6 +2406,7 @@ impl Backend for VulkanBackend {
     }
 
     fn create_object(&mut self, obj: &Object) {
+        // INVARIANT (#172): Clear `gone_ids` on resource (re-)creation so recycled object IDs never hit stale fast-null shortcuts.
         self.gone_ids.remove(&obj.id);
         let t0 = crate::tick::Tick::now();
         let mut body = || {

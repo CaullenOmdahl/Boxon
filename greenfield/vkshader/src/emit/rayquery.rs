@@ -292,11 +292,28 @@ pub(crate) const RAY_FLAG_FORCE_OPAQUE: u32 = 0x01;
 /// DXR `RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH`.
 pub(crate) const RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH: u32 = 0x04;
 
+static HW_RT_LIFT_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Sets or clears an explicit in-process override for [`hw_rt_lift_enabled`] (e.g. `vkback`
+/// honoring `vkback.conf` `rt_enabled` / `VKB_HW_RT` identically to `translate-dir` subprocesses).
+pub fn set_hw_rt_lift_override(enabled: Option<bool>) {
+    let val = match enabled {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    HW_RT_LIFT_OVERRIDE.store(val, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Whether hardware ray-query BVH loop lifting is enabled (`BOXON_HW_RT_LIFT`, default on; also
-/// respects `BOXON_HW_RT`, `BOXON_RT`, and `VKB_HW_RT` so disabled-RT runs never emit or share
-/// `OpRayQueryKHR` caches).
+/// respects `BOXON_HW_RT` and `BOXON_RT` so disabled-RT runs never emit or share `OpRayQueryKHR` caches).
 pub(crate) fn hw_rt_lift_enabled() -> bool {
-    for name in ["BOXON_HW_RT_LIFT", "BOXON_HW_RT", "BOXON_RT", "VKB_HW_RT"] {
+    match HW_RT_LIFT_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    for name in ["BOXON_HW_RT_LIFT", "BOXON_HW_RT", "BOXON_RT"] {
         if let Ok(v) = crate::env_var(name) {
             let t = v.trim();
             let disabled = (name == "BOXON_HW_RT_LIFT" && t.is_empty())

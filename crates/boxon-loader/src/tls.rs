@@ -74,6 +74,8 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
     Ok(patched)
 }
 
+/// INVARIANT (legacy-tls): Pre-validate every `rel32` displacement (`±2 GiB`) across all sites BEFORE
+/// mutating `code` so an out-of-range thunk never leaves partially rewritten instructions.
 /// Rewrites each `mov r64, gs:[0x58]` in `code` (at address `at`) as
 /// `call thunks[r]; nop4`. Fails without modifying `code` if any thunk sits
 /// outside `rel32` reach (`±2 GiB`).

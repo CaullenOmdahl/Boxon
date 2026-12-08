@@ -93,8 +93,6 @@ impl GapTracker {
 pub(crate) struct Life {
     /// The next `make_image` takes GTT memory (`Place::Gtt`), taken by it.
     pub(crate) next_in_gtt: bool,
-    /// The start of the view heap a placed view was last written into (`write_slot`): slot addresses of nulled slots.
-    pub(crate) heap: u64,
     /// Images in GTT memory now, with their approximate bytes.
     gtt: HashMap<vk::Image, u64>,
     /// Cached GTT headroom decision (`over_line().1 < 0`), valid across a 100 ms burst window.
@@ -232,18 +230,15 @@ impl VulkanBackend {
         let Some(img) = self.images.remove(&id) else { return };
         let named = self.naming.contains_key(&id);
         if named {
-            // The slots that show it (`img_slots` keeps every slot that ever did; `slot_img` says which do now). Their
-            // addresses by the heap last written (one shader-visible view heap at a time: the assumption `hold_lower`
-            // makes, audit A6, not proven).
-            let heap = self.life.heap;
             let slots: Vec<u32> = self.img_slots.remove(&id).unwrap_or_default().into_iter().filter(|&s| self.slot_img.get(s as usize) == Some(&id)).collect();
             for s in slots {
                 self.slot_set(s, None);
                 self.write_null_slot(s);
-                let at = heap + u64::from(s) * 32;
-                // Rule 24: the words leave the slot cache when the retry comes (`take_retry_slots` uncaches them).
-                self.slot_retry.clock(self.frame_no);
-                self.slot_retry.failed(at);
+                if let Some(at) = self.slot_addr_of(s) {
+                    // Rule 24: the words leave the slot cache when the retry comes (`take_retry_slots` uncaches them).
+                    self.slot_retry.clock(self.frame_no);
+                    self.slot_retry.failed(at);
+                }
                 self.life.slots_nulled += 1;
             }
         }

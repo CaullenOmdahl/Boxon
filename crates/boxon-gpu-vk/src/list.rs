@@ -948,6 +948,8 @@ pub(crate) extern "system" fn write64(this: This, address: u64, value: u64, _flu
     let _ = (this, address, value, flags);
 }
 
+/// INVARIANT (legacy-vtable): Both the title's primary/secondary D3D12 command-list vtable
+/// layout and extended `ID3D12GraphicsCommandList6` slot table must remain consistent (`dispatch_mesh_and_dispatch_mesh_x_vtable_and_recording`).
 /// The list methods by their slot in older titles' lists (the 2020-era
 /// layout): IUnknown 3, object 4, device child 1, list 1, graphics list 96
 /// (59 as on PC, then console ones), then versions 1-6 (6 + 1 + 1 + 11 + 3

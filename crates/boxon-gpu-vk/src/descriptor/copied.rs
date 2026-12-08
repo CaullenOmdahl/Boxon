@@ -170,4 +170,36 @@ mod changed_records_tests {
         changed_records(&mut last, &now, 32, 10, &mut out);
         assert_eq!(out, vec![10, 11]);
     }
+
+    #[test]
+    fn disjoint_seen_ranges_read_exact_w0_without_aliasing() {
+        let records = std::sync::Mutex::new(Vec::new());
+        let copied = super::Copied::of(&records, 16, 32);
+        let tag = crate::descriptor::VIEW_TAG.to_le_bytes();
+        let mut part_a = vec![0u8; 4 * 32];
+        let mut part_b = vec![0u8; 4 * 32];
+        part_a[32..36].copy_from_slice(&tag); // slot 2 + 1 = 3
+        part_b[2 * 32..2 * 32 + 4].copy_from_slice(&0x1234_5678u32.to_le_bytes()); // slot 8 + 2 = 10
+
+        std::thread::scope(|s| {
+            let h1 = s.spawn(|| {
+                let mut changed = Vec::new();
+                unsafe { copied.changes(2, &part_a, &mut changed) };
+                let seen = unsafe { copied.seen(2, 4) };
+                (changed, seen[32..36].to_vec())
+            });
+            let h2 = s.spawn(|| {
+                let mut changed = Vec::new();
+                unsafe { copied.changes(8, &part_b, &mut changed) };
+                let seen = unsafe { copied.seen(8, 4) };
+                (changed, seen[2 * 32..2 * 32 + 4].to_vec())
+            });
+            let (c1, w1) = h1.join().unwrap();
+            let (c2, w2) = h2.join().unwrap();
+            assert_eq!(c1, vec![3]);
+            assert_eq!(w1, tag);
+            assert_eq!(c2, vec![10]);
+            assert_eq!(w2, 0x1234_5678u32.to_le_bytes());
+        });
+    }
 }

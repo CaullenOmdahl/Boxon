@@ -64,6 +64,8 @@ pub(crate) struct BufJob {
     /// The slot's t255 stride entry, written with its view address (`addr`, 0 for a CBV) into
     /// the stride table (`write_buffer`): one job, not two byte jobs beside this one.
     pub entry: Option<u32>,
+    /// True when overwriting an image slot so bindings `0..=1` are nulled in the same shard job.
+    pub clear_img: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -201,12 +203,12 @@ impl Ctx {
         Located::Yes
     }
 
-    /// `write_null_slot`'s bytes: null descriptors in every binding (and the raw twin's).
+    /// `write_null_slot`'s bytes: null descriptors in every binding (and companion twins on 2..=5).
     fn null_slot(&self, out: &mut Sink, index: u32) {
         for b in 0..7u32 {
             let blob = self.null[b as usize];
             self.desc(out, b, index, &blob);
-            if b == 4 || b == 5 {
+            if (2..=5).contains(&b) {
                 self.desc(out, b, index + RAW_TWIN, &blob);
             }
         }
@@ -227,6 +229,10 @@ impl Ctx {
             self.null_slot(out, index);
             return Located::Short;
         };
+        if j.clear_img {
+            self.desc(out, 0, index, &self.null[0]);
+            self.desc(out, 1, index, &self.null[1]);
+        }
         // The view's descriptors, each made once: an SRV is one storage-buffer descriptor (slot), a
         // UAV the same bytes in bindings 5 and 4 (and its raw twin's, `write_twin`), a CBV a
         // uniform-buffer descriptor plus the storage-buffer one of its raw twin. Bindings 4 and 5
@@ -252,13 +258,27 @@ impl Ctx {
         }
         if let Some((srv, format)) = j.texel {
             // `write_texel` (the view is on 4 bytes and committed).
+            // INVARIANT (#143, #162): Always write the immutable R16*_UINT companion texel view at
+            // `index + RAW_TWIN` whenever writing the primary texel descriptor so `half_views`
+            // shaders stay 100% on the parallel fast path without draw-time `dbuf0` mutation.
             if let Some((vf, bytes)) = fmt::dxgi(format, false) {
                 let b = if srv { 2 } else { 3 };
-                let blob = match self.view_range(notes, index, loc.device_address, len, &loc, RangeKind::Texel(bytes)) {
-                    Some(range) => buf_blob(&self.dbx, &self.dsz, b, loc.device_address, range, vf),
-                    None => self.null[b as usize],
+                let twin_vf = fmt::raw_u16_twin(format)
+                    .and_then(|tf| fmt::dxgi(tf, false))
+                    .map_or(vf, |(f, _)| f);
+                let (blob, twin_blob) = match self.view_range(notes, index, loc.device_address, len, &loc, RangeKind::Texel(bytes)) {
+                    Some(range) => (
+                        buf_blob(&self.dbx, &self.dsz, b, loc.device_address, range, vf),
+                        if twin_vf == vf {
+                            buf_blob(&self.dbx, &self.dsz, b, loc.device_address, range, vf)
+                        } else {
+                            buf_blob(&self.dbx, &self.dsz, b, loc.device_address, range, twin_vf)
+                        },
+                    ),
+                    None => (self.null[b as usize], self.null[b as usize]),
                 };
                 self.desc(out, b, index, &blob);
+                self.desc(out, b, index + RAW_TWIN, &twin_blob);
             }
         }
         Located::Yes
@@ -554,7 +574,7 @@ fn slot_key(boff: &[u64; 7], dsz: &[u64; 7], job: &Job) -> u32 {
                 for b in (0..7).rev() {
                     if dsz[b] > 0 && *off >= boff[b] {
                         let idx = ((*off - boff[b]) / dsz[b]) as u32;
-                        if (b == 4 || b == 5) && idx >= RAW_TWIN {
+                        if (2..=5).contains(&b) && idx >= RAW_TWIN {
                             return idx - RAW_TWIN;
                         }
                         return idx;
@@ -1104,11 +1124,13 @@ mod tests {
         let boff = [0, 0x800_0000, 0x1000_0000, 0x1800_0000, 0x2000_0000, 0x2800_0000, 0x3000_0000];
         let dsz = [32; 7];
         let slot = 42u32;
-        let buf = Job::Buf(BufJob { index: slot, kind: 0, cbv: false, twin: true, addr: 0x1000, len: 64, texel: None, entry: Some(1) });
+        let buf = Job::Buf(BufJob { index: slot, kind: 0, cbv: false, twin: true, addr: 0x1000, len: 64, texel: None, entry: Some(1), clear_img: false });
         assert_eq!(slot_key(&boff, &dsz, &buf), slot);
         assert_eq!(slot_key(&boff, &dsz, &Job::Null { index: slot, zero_stride: false }), slot);
-        // Primary resource bindings and RAW_TWIN offsets on bindings 4/5 map to the same slot.
+        // Primary resource bindings and RAW_TWIN offsets on bindings 2..=5 map to the same slot.
         assert_eq!(slot_key(&boff, &dsz, &bytes(boff[0] + u64::from(slot) * 32)), slot);
+        assert_eq!(slot_key(&boff, &dsz, &bytes(boff[2] + u64::from(slot + RAW_TWIN) * 32)), slot);
+        assert_eq!(slot_key(&boff, &dsz, &bytes(boff[3] + u64::from(slot + RAW_TWIN) * 32)), slot);
         assert_eq!(slot_key(&boff, &dsz, &bytes(boff[4] + u64::from(slot) * 32)), slot);
         assert_eq!(slot_key(&boff, &dsz, &bytes(boff[4] + u64::from(slot + RAW_TWIN) * 32)), slot);
         assert_eq!(slot_key(&boff, &dsz, &bytes(boff[5] + u64::from(slot + RAW_TWIN) * 32)), slot);
@@ -1130,8 +1152,8 @@ mod tests {
         a.enable_sharding(&boff, &dsz);
         assert!(a.jobs.is_empty());
         // Batched sharded pushes land behind earlier flat writes for the same slot.
-        a.push_buf(BufJob { index: 5, kind: 0, cbv: true, twin: false, addr: 0x1000, len: 64, texel: None, entry: None });
-        a.push_buf(BufJob { index: 7, kind: 0, cbv: false, twin: true, addr: 0x2000, len: 128, texel: None, entry: Some(1) });
+        a.push_buf(BufJob { index: 5, kind: 0, cbv: true, twin: false, addr: 0x1000, len: 64, texel: None, entry: None, clear_img: false });
+        a.push_buf(BufJob { index: 7, kind: 0, cbv: false, twin: true, addr: 0x2000, len: 128, texel: None, entry: Some(1), clear_img: false });
         assert!(a.has_pending());
         let batch = a.take_batch_jobs(Vec::new, Default::default).expect("sharded batch");
         assert!(a.sent);

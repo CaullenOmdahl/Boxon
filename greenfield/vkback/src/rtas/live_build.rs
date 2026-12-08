@@ -57,7 +57,15 @@ struct LiveAsHandle {
     is_static: bool,
 }
 
-fn compute_blas_geom_sig(guest_flags: u32, geoms: &[u8], resolved_addrs: &[(u64, u64, u64)]) -> (u64, u64) {
+/// Distinguishes dynamic BLAS/TLAS builds from static ones (`ALLOW_UPDATE=0x1 | PREFER_FAST_BUILD=0x8 | PERFORM_UPDATE=0x20`).
+#[inline]
+pub(crate) const fn is_dynamic_as_flags(guest_flags: u32) -> bool {
+    guest_flags & 0x29 != 0
+}
+
+// INVARIANT (#131, #174): Hash guest flags, raw geometry structs, AND physical `(vk::Buffer, offset, device_address)`
+// backings for vertices/indices/transforms so remapping a guest VA to new physical memory never hits a stale static BLAS.
+fn compute_blas_geom_sig(guest_flags: u32, geoms: &[u8], resolved_addrs: &[[u64; 9]]) -> (u64, u64) {
     #[inline(always)]
     fn mix64(mut h: u64, v: u64, prime: u64) -> u64 {
         h ^= v;
@@ -78,13 +86,11 @@ fn compute_blas_geom_sig(guest_flags: u32, geoms: &[u8], resolved_addrs: &[(u64,
         h0 = mix64(h0, u64::from(b), P0);
         h1 = mix64(h1, u64::from(b), P1);
     }
-    for &(v_da, i_da, t_da) in resolved_addrs {
-        h0 = mix64(h0, v_da, P0);
-        h0 = mix64(h0, i_da, P0);
-        h0 = mix64(h0, t_da, P0);
-        h1 = mix64(h1, v_da.rotate_left(13), P1);
-        h1 = mix64(h1, i_da.rotate_left(29), P1);
-        h1 = mix64(h1, t_da.rotate_left(7), P1);
+    for words in resolved_addrs {
+        for (idx, &w) in words.iter().enumerate() {
+            h0 = mix64(h0, w, P0);
+            h1 = mix64(h1, w.rotate_left(((idx as u32) * 7 + 5) & 63), P1);
+        }
     }
     (h0, h1)
 }
@@ -109,6 +115,7 @@ struct TlasSlot {
     accel: vk::AccelerationStructureKHR,
     device_address: u64,
     capacity: u64,
+    busy_serial: u64,
     used_blas: crate::fx::HashSet<u64>,
 }
 
@@ -155,6 +162,7 @@ pub(crate) struct LiveRtasState {
     blas_builds_pending_barrier: bool,
     inst_ring: Option<Buf>,
     inst_ring_cursor: u64,
+    inst_ring_busy_serial: u64,
     inst_scratch: Vec<u8>,
     compact_query_pool: vk::QueryPool,
     free_compact_queries: Vec<u32>,
@@ -379,12 +387,25 @@ impl LiveRtasState {
         Ok((addr, false))
     }
 
-    fn alloc_inst_slice(&mut self, d: &crate::dev::Dev, need_bytes: u64, retired_temps: &mut Vec<Buf>) -> Result<(*mut u8, u64), String> {
+    // INVARIANT (#131): Never wrap `inst_ring` over uncompleted GPU reads; rotate to a fresh buffer instead.
+    fn alloc_inst_slice(
+        &mut self,
+        d: &crate::dev::Dev,
+        need_bytes: u64,
+        submit_serial: u64,
+        completed_serial: u64,
+        retired_temps: &mut Vec<Buf>,
+    ) -> Result<(*mut u8, u64), String> {
         let need = need_bytes.max(64);
-        if let Some(b) = &self.inst_ring
-            && let Some((addr, off, _)) = bump_ring_offset(&mut self.inst_ring_cursor, b.addr, b.size, 16, need)
-        {
-            return Ok((unsafe { b.ptr.add(off as usize) }, addr));
+        if let Some(b) = &self.inst_ring {
+            let mut probe = self.inst_ring_cursor;
+            if let Some((addr, off, wrapped)) = bump_ring_offset(&mut probe, b.addr, b.size, 16, need)
+                && (!wrapped || self.inst_ring_busy_serial <= completed_serial)
+            {
+                self.inst_ring_cursor = probe;
+                self.inst_ring_busy_serial = if wrapped { submit_serial } else { self.inst_ring_busy_serial.max(submit_serial) };
+                return Ok((unsafe { b.ptr.add(off as usize) }, addr));
+            }
         }
         let aligned_need = need + 16;
         let cap = aligned_need.max(DEFAULT_INST_RING_BYTES).next_power_of_two();
@@ -396,6 +417,7 @@ impl LiveRtasState {
         let b = self.inst_ring.as_ref().expect("inst_ring set above");
         let (addr, off, _) = bump_ring_offset(&mut self.inst_ring_cursor, b.addr, b.size, 16, need)
             .ok_or_else(|| "instance ring allocation exceeded buffer size".to_string())?;
+        self.inst_ring_busy_serial = submit_serial;
         Ok((unsafe { b.ptr.add(off as usize) }, addr))
     }
 
@@ -462,6 +484,7 @@ impl LiveRtasState {
         self.slab_cursor = 0;
         self.scratch_cursor = 0;
         self.inst_ring_cursor = 0;
+        self.inst_ring_busy_serial = 0;
         self.blas_builds_pending_barrier = false;
     }
 }
@@ -546,7 +569,8 @@ impl VulkanBackend {
                 self.rtas.live.stats.host_blas_skipped_unmapped += 1;
                 return;
             };
-            let i_da = if itype != vk::IndexType::NONE_KHR {
+            use vk::Handle;
+            let (i_da, i_buf, i_off) = if itype != vk::IndexType::NONE_KHR {
                 let i_bytes = u64::from(index_count) * ibytes;
                 if index_va == 0 || i_bytes == 0 {
                     return;
@@ -555,18 +579,18 @@ impl VulkanBackend {
                     self.rtas.live.stats.host_blas_skipped_unmapped += 1;
                     return;
                 };
-                i_loc.device_address
+                (i_loc.device_address, i_loc.buffer.as_raw(), i_loc.offset)
             } else {
-                0
+                (0, 0, 0)
             };
-            let t_da = if transform_va != 0 {
+            let (t_da, t_buf, t_off) = if transform_va != 0 {
                 let Some(t_loc) = tm.locate_span(transform_va, 48).filter(|l| l.remaining >= 48) else {
                     self.rtas.live.stats.host_blas_skipped_unmapped += 1;
                     return;
                 };
-                t_loc.device_address
+                (t_loc.device_address, t_loc.buffer.as_raw(), t_loc.offset)
             } else {
-                0
+                (0, 0, 0)
             };
             let geom_flags = if g_flags & 1 != 0 { vk::GeometryFlagsKHR::OPAQUE } else { vk::GeometryFlagsKHR::empty() };
             let (g, r) = blas_triangle_geometry_raw(
@@ -583,13 +607,13 @@ impl VulkanBackend {
             vk_geoms.push(g);
             vk_ranges.push(r);
             prim_counts.push(prim_count);
-            resolved_addrs.push((v_loc.device_address, i_da, t_da));
+            resolved_addrs.push([v_loc.device_address, v_loc.buffer.as_raw(), v_loc.offset, i_da, i_buf, i_off, t_da, t_buf, t_off]);
         }
 
         if vk_geoms.is_empty() {
             return;
         }
-        let is_dynamic = guest_flags & 0x8 != 0;
+        let is_dynamic = is_dynamic_as_flags(guest_flags);
         let geom_sig = compute_blas_geom_sig(guest_flags, geoms, &resolved_addrs);
         if !is_dynamic
             && let Some(existing) = self.rtas.live.guest_blas.get_mut(&dst_va)
@@ -900,7 +924,9 @@ impl VulkanBackend {
         self.rtas.live.stats.tlas_inst_unmapped += unmapped;
         self.rtas.live.stats.tlas_inst_zero += zero;
 
-        let inst_alloc = self.rtas.live.alloc_inst_slice(&self.d, byte_len as u64, &mut self.setup_temps);
+        let completed = self.completed_serial();
+        let build_serial = self.serial + 1;
+        let inst_alloc = self.rtas.live.alloc_inst_slice(&self.d, byte_len as u64, build_serial, completed, &mut self.setup_temps);
         let Ok((inst_ptr, ibuf_addr)) = inst_alloc else {
             self.rtas.live.inst_scratch = raw;
             self.pf("rtas:  tlas map+copy_insts", t_map);
@@ -914,7 +940,7 @@ impl VulkanBackend {
         let (geom, range) = tlas_instance_geometry(ibuf_addr, count as u32);
         let geoms = [geom];
         let ranges = [range];
-        let build_flags = if guest_flags & 0x8 != 0 {
+        let build_flags = if is_dynamic_as_flags(guest_flags) {
             vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_BUILD
         } else {
             vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE
@@ -942,6 +968,7 @@ impl VulkanBackend {
 
         let retire_serial = self.serial + RETIRE_SERIAL_MARGIN;
         let mut retire_old: Option<TlasSlot> = None;
+        let mut reused_tlas_slot = false;
         let (tlas_accel, tlas_da) = {
             let ring = self.rtas.live.tlas_rings.entry(dst_va).or_default();
             let slot_idx = if ring.slots.len() < TLAS_RING_SLOTS {
@@ -965,13 +992,19 @@ impl VulkanBackend {
                     accel,
                     device_address,
                     capacity: alloc_bytes,
+                    busy_serial: build_serial,
                     used_blas: crate::fx::HashSet::default(),
                 });
                 ring.slots.len() - 1
             } else {
-                let idx = ring.cursor % ring.slots.len();
-                ring.cursor = idx + 1;
-                if ring.slots[idx].capacity < sizes.acceleration_structure_size.max(256) {
+                // INVARIANT (#131): Never overwrite a TLAS slot still in use by an uncompleted submission.
+                let free_idx = (0..ring.slots.len())
+                    .map(|k| (ring.cursor + k) % ring.slots.len())
+                    .find(|&i| ring.slots[i].busy_serial <= completed);
+                let idx = free_idx.unwrap_or_else(|| ring.cursor % ring.slots.len());
+                ring.cursor = (idx + 1) % ring.slots.len();
+                let need_new = free_idx.is_none() || ring.slots[idx].capacity < sizes.acceleration_structure_size.max(256);
+                if need_new {
                     let Ok(buf) = self.d.buffer(alloc_bytes, vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR, false) else {
                         self.pf("rtas:  tlas sizes+record", t_rec);
                         return;
@@ -994,12 +1027,16 @@ impl VulkanBackend {
                             accel,
                             device_address,
                             capacity: alloc_bytes,
+                            busy_serial: build_serial,
                             used_blas: crate::fx::HashSet::default(),
                         },
                     ));
+                } else {
+                    reused_tlas_slot = true;
                 }
                 idx
             };
+            ring.slots[slot_idx].busy_serial = build_serial;
             ring.slots[slot_idx].used_blas = used_blas;
             (ring.slots[slot_idx].accel, ring.slots[slot_idx].device_address)
         };
@@ -1013,11 +1050,24 @@ impl VulkanBackend {
             .dst_acceleration_structure(tlas_accel)
             .scratch_data(vk::DeviceOrHostAddressKHR { device_address: scratch_addr });
 
-        let need_pre_barrier = self.rtas.live.blas_builds_pending_barrier || scratch_wrapped;
+        let blas_or_scratch_barrier = self.rtas.live.blas_builds_pending_barrier || scratch_wrapped;
+        let need_pre_barrier = blas_or_scratch_barrier || reused_tlas_slot;
         if self.record_setup(|d, cb| unsafe {
             if need_pre_barrier {
-                let b = [crate::rtas::scratch_uav_barrier()];
-                d.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&b));
+                let mut barriers = Vec::with_capacity(2);
+                if blas_or_scratch_barrier {
+                    barriers.push(crate::rtas::scratch_uav_barrier());
+                }
+                if reused_tlas_slot {
+                    barriers.push(
+                        vk::MemoryBarrier2::default()
+                            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                            .src_access_mask(vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR | vk::AccessFlags2::SHADER_READ)
+                            .dst_stage_mask(vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR)
+                            .dst_access_mask(vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR),
+                    );
+                }
+                d.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&barriers));
             }
             record_as_build_with_barrier(&d.dev, &accel_fn, cb, &build_info, &ranges);
         }).is_err() {
@@ -1202,6 +1252,7 @@ mod tests {
             accel: vk::AccelerationStructureKHR::null(),
             device_address: 0,
             capacity: 0,
+            busy_serial: 0,
             used_blas,
         }
     }
@@ -1268,13 +1319,27 @@ mod tests {
         let g0 = [1u8; 56];
         let mut g1 = [1u8; 56];
         g1[4] = 2;
-        let a0 = [(0x1000_0000u64, 0x2000_0000u64, 0u64)];
-        let a1 = [(0x1000_0100u64, 0x2000_0000u64, 0u64)];
+        let a0 = [[0x1000_0000u64, 1, 0, 0x2000_0000u64, 2, 0, 0, 0, 0]];
+        let a1 = [[0x1000_0100u64, 1, 0, 0x2000_0000u64, 2, 0, 0, 0, 0]];
+        let a2 = [[0x1000_0000u64, 1, 0x100, 0x2000_0000u64, 2, 0, 0, 0, 0]];
+        let a3 = [[0x1000_0000u64, 99, 0, 0x2000_0000u64, 2, 0, 0, 0, 0]];
         let base = compute_blas_geom_sig(4, &g0, &a0);
         assert_eq!(base, compute_blas_geom_sig(4, &g0, &a0));
         assert_ne!(base, compute_blas_geom_sig(8, &g0, &a0));
         assert_ne!(base, compute_blas_geom_sig(4, &g1, &a0));
         assert_ne!(base, compute_blas_geom_sig(4, &g0, &a1));
+        assert_ne!(base, compute_blas_geom_sig(4, &g0, &a2));
+        assert_ne!(base, compute_blas_geom_sig(4, &g0, &a3));
+    }
+
+    #[test]
+    fn dynamic_as_flags_cover_allow_update_fast_build_and_perform_update() {
+        assert!(!is_dynamic_as_flags(0));
+        assert!(!is_dynamic_as_flags(0x4));
+        assert!(is_dynamic_as_flags(0x1));
+        assert!(is_dynamic_as_flags(0x8));
+        assert!(is_dynamic_as_flags(0x20));
+        assert!(is_dynamic_as_flags(0x29));
     }
 
     #[test]

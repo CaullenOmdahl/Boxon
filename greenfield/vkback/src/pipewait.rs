@@ -416,6 +416,10 @@ impl VulkanBackend {
     /// stall's numbers; finished pipelines taken; the store's and the title's warm-ups started;
     /// the workers back to the play count once neither waits nor warms; the pipeline cache saved
     /// now and then (on a thread) when new pipelines were made.
+    ///
+    /// INVARIANT (#144, #150, #193): Present-time warm-up must stay strictly bounded per frame and
+    /// share cached descriptor/pipeline layouts rather than creating/destroying samplers or running
+    /// unbounded teardown on `vkback-live`.
     pub fn pipelines_at_present(&mut self, log: &mut dyn FnMut(&str)) -> bool {
         let dropped = std::mem::take(&mut self.hold.dropped);
         if let Some(began) = self.hold.stall_began.take() {

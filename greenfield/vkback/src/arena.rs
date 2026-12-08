@@ -791,6 +791,10 @@ impl crate::VulkanBackend {
                 }
                 Got::Own => return None,
                 Got::Wait(s) => {
+                    // INVARIANT (#101, #192): Never bypass `Got::Wait` by returning `None` to fall back
+                    // to per-image `own_memory` (exhausts `maxMemoryAllocationCount` and drops `b.ready`
+                    // gating, #101 revert 54aab60); eliminate `wait_fresh` only by pairing fresh-block
+                    // suballocation with `arena.made(image, gate_serial)` + `hold_new_keep_prev`.
                     if !self.wait_fresh(s, "image memory waited for a fresh arena block (GPU past a submission made after its allocation)") {
                         // Safe fallback: memory of its own, which waits the same way (`own_memory`).
                         return None;

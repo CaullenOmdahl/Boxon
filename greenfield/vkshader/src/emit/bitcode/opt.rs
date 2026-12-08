@@ -62,6 +62,9 @@ pub const FIRST: u32 = 32;
 pub const WIDE: u32 = 64;
 /// Experimental extra passes (`guarded_facts`, `retype_float_phis`, `reuse` non-uniform clearing):
 /// opt-in via `BOXON_SHADER_OPT` bit 7 (`128`) until exposure/visual validation passes (#165).
+/// INVARIANT (#139, #165, #171): `guarded_facts`, `retype_float_phis`, `reuse` (nonUniform clearing),
+/// and `simplify_cfg` MUST remain gated behind `EXTRA` until live `VKB_LIVE_SHOT` visual/exposure
+/// parity passes across presets; RDNA lowers float `fabs`/`fneg`/`copysign` via bitwise ops.
 pub const EXTRA: u32 = 128;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS;
@@ -824,6 +827,9 @@ impl Module {
                 }
             }
         }
+        // INVARIANT (#155): Never collapse, join, simplify, or CSE uniform (`1`) and non-uniform (`2`)
+        // `createHandleFromHeap` index expressions together so RADV never merges divergent/uniform handles.
+        let hk = |m: &HashMap<V, u8>, v: V| m.get(&v).copied().unwrap_or(0);
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
         // Joins of one value: until none is left (one gone can leave
@@ -853,7 +859,9 @@ impl Module {
                                 Some(_) => same = false,
                             }
                         }
-                        if let (true, Some(v)) = (same, one) {
+                        if let (true, Some(v)) = (same, one)
+                            && (hk(&heap_idx_kinds, V::Inst(p)) == 0 || hk(&heap_idx_kinds, v) == hk(&heap_idx_kinds, V::Inst(p)))
+                        {
                             repl[p as usize] = Some(v);
                             again = true;
                             changed = true;
@@ -864,14 +872,14 @@ impl Module {
         }
         // The values every path to the block being walked has computed
         // (those of the blocks above it in the tree, and its own so far).
-        let mut known: HashMap<Key, V> = HashMap::new();
+        let mut known: HashMap<(Key, u8), V> = HashMap::new();
         // The reads of the block being walked since its last store.
         let mut read: HashMap<Key, V> = HashMap::new();
         let mut facts = Facts::default();
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
             Enter(usize),
-            Leave(Vec<Key>, Learned),
+            Leave(Vec<(Key, u8)>, Learned),
         }
         let mut steps = vec![Step::Enter(0)];
         while let Some(step) = steps.pop() {
@@ -923,9 +931,9 @@ impl Module {
                         .map(|&(v, from)| (from, resolve(&repl, v)))
                         .collect();
                     key.sort();
-                    // The type too: an undefined value of one type is not
-                    // that of another.
-                    key.push((ty.0 as usize, V::Global(u32::MAX)));
+                    // The type and heap-index uniformity kind: never deduplicate a uniform heap
+                    // index PHI with a non-uniform one (#155).
+                    key.push((((ty.0 as usize) << 8) | usize::from(hk(&heap_idx_kinds, V::Inst(p))), V::Global(u32::MAX)));
                     match joins.get(&key) {
                         Some(&first) => {
                             repl[p as usize] = Some(first);
@@ -955,6 +963,7 @@ impl Module {
                 }
                 if passes & FOLD != 0
                     && let Some(v) = self.simplify(i, &mut changed)
+                    && (hk(&heap_idx_kinds, V::Inst(i)) == 0 || hk(&heap_idx_kinds, v) == hk(&heap_idx_kinds, V::Inst(i)))
                 {
                     repl[i as usize] = Some(v);
                     changed = true;
@@ -965,16 +974,14 @@ impl Module {
                     && class == Effect::Pure
                     && let Some(key) = self.key(i)
                 {
-                    if let Some(&first) = known.get(&key)
-                        && heap_idx_kinds.get(&V::Inst(i)).copied().unwrap_or(0)
-                            == heap_idx_kinds.get(&first).copied().unwrap_or(0)
-                    {
+                    let k = (key, hk(&heap_idx_kinds, V::Inst(i)));
+                    if let Some(&first) = known.get(&k) {
                         repl[i as usize] = Some(first);
                         changed = true;
                         continue;
                     }
-                    known.insert(key.clone(), V::Inst(i));
-                    added.push(key);
+                    known.insert(k.clone(), V::Inst(i));
+                    added.push(k);
                 }
                 // Reads of memory, and wave operations (the same lanes run
                 // the whole block): the block's own earlier one.
@@ -2941,5 +2948,57 @@ mod tests {
             .count();
         assert_eq!(bitcasts, 0, "float PHI + select should leave zero bitcasts");
         let _ = m.write();
+    }
+
+    #[test]
+    fn uniform_and_nonuniform_create_handle_indices_are_never_merged_by_cse_or_phi_joins() {
+        let Diamond {
+            k: Kit { mut m, writes, .. },
+            x,
+            y,
+            then,
+            other,
+            join,
+            ..
+        } = diamond();
+        let i32t = m.int(32);
+        let bool_t = m.int(1);
+        let ch_ty = m.func_ty(i32t, vec![i32t, i32t, i32t, bool_t]);
+        m.ptr(ch_ty);
+        let ch = m.function("dx.op.createHandleFromHeap", ch_ty, Some(Attr::ReadOnly), false);
+        let k0 = m.i32(0);
+        let k7 = m.i32(7);
+        let bfalse = m.bool(false);
+        let btrue = m.bool(true);
+
+        let phi_u = m.phi(join, i32t);
+        m.set_phi(phi_u, vec![(x, then), (y, other)]);
+        let phi_nu = m.phi(join, i32t);
+        m.set_phi(phi_nu, vec![(y, other), (x, then)]);
+        let add_u = m.bin(join, Bin::Add, x, k7);
+        let add_nu = m.bin(join, Bin::Add, x, k7);
+
+        let h0 = m.call(join, ch, vec![k0, phi_u, k0, bfalse]);
+        let h1 = m.call(join, ch, vec![k0, phi_nu, k0, btrue]);
+        let h2 = m.call(join, ch, vec![k0, add_u, k0, bfalse]);
+        let h3 = m.call(join, ch, vec![k0, add_nu, k0, btrue]);
+        m.call(join, writes, vec![h0, h1]);
+        m.call(join, writes, vec![h2, h3]);
+
+        m.optimise(DEFAULT | EXTRA);
+
+        let mut handle_idxs = Vec::new();
+        for blk in &m.blocks {
+            for &id in &blk.body {
+                if let Op::Call(f, args) = &m.insts[id as usize].op
+                    && m.funcs[*f as usize].name == "dx.op.createHandleFromHeap"
+                {
+                    handle_idxs.push((args[1], args[3]));
+                }
+            }
+        }
+        assert_eq!(handle_idxs.len(), 4);
+        assert_ne!(handle_idxs[0].0, handle_idxs[1].0, "PHI join must not merge uniform & non-uniform heap index");
+        assert_ne!(handle_idxs[2].0, handle_idxs[3].0, "CSE must not merge uniform & non-uniform heap index");
     }
 }

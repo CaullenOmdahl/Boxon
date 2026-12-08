@@ -23,6 +23,8 @@ fn title_priority_max() -> i32 {
     })
 }
 
+/// INVARIANT (legacy-sched): Always clamp positive non-time-critical guest priority boosts while
+/// preserving idle/normal (`<= 0`) and `TIME_CRITICAL` (`>= 15`) so audio/timing threads never starve.
 /// Clamps guest worker thread priority boosts (`1..15`) to `max_boost` while preserving
 /// `<= 0` (idle/below-normal/normal) and `>= 15` (`TIME_CRITICAL`) audio/timing priorities.
 pub(crate) fn clamp_title_thread_priority(requested: i32, max_boost: i32) -> i32 {

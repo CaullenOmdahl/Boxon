@@ -39,7 +39,7 @@ impl Tags {
 fn why_text(kind: u32, why: u32) -> String {
     let kinds = ["Draw", "DrawIndexed", "Dispatch", "DispatchMesh"];
     let mut r = vec![];
-    for (bit, t) in [(1, "mesh x over 65,535: run empty"), (2, "mesh y or z neither 0 nor 1: run as (x, 1, 1)"), (4, "draw count 2^23 or more: run empty"), (8, "draw instances capped under 2^26"), (16, "dispatch dimensions capped"), (32, "dispatch over 2^20 groups: run empty"), (64, "arguments changed after the epoch prologue's clamp read them (VKB_CLAMP_VERIFY)")] {
+    for (bit, t) in [(1, "mesh x over 65,535: run empty"), (2, "mesh y or z neither 0 nor 1: run as (x, 1, 1)"), (4, "draw count 2^23 or more: run empty"), (8, "draw instances capped under 2^26"), (16, "dispatch dimensions capped"), (32, "dispatch over 2^26 groups: run empty"), (64, "arguments changed after the epoch prologue's clamp read them (VKB_CLAMP_VERIFY)")] {
         if why & bit != 0 {
             r.push(t);
         }
@@ -85,10 +85,40 @@ impl VulkanBackend {
 }
 
 #[cfg(test)]
+pub(crate) fn clamp_dispatch_bounds(a0: u32, b0: u32, c0: u32, max_wg: [u32; 3], counted_out: bool) -> ([u32; 3], u32) {
+    const MAX_TOTAL_GROUPS: u64 = 1 << 26;
+    let mut a = a0.min(max_wg[0]);
+    let mut b = b0.min(max_wg[1]);
+    let mut c = c0.min(max_wg[2]);
+    let mut why = if a != a0 || b != b0 || c != c0 { 16 } else { 0 };
+    let over = u64::from(a) * u64::from(b) * u64::from(c) > MAX_TOTAL_GROUPS;
+    if over && !counted_out {
+        why |= 32;
+    }
+    if over || counted_out {
+        a = 0;
+        b = 0;
+        c = 0;
+    }
+    ([a, b, c], why)
+}
+
+#[cfg(test)]
 mod tests {
     #[test]
     fn reasons_are_named() {
         assert!(super::why_text(3, 1).contains("mesh x over 65,535"));
         assert!(super::why_text(0, 12).contains("instances capped"));
+        assert!(super::why_text(2, 32).contains("over 2^26 groups"));
+    }
+
+    #[test]
+    fn dispatch_clamp_allows_large_2d_dispatches_and_blocks_garbage_without_u32_overflow() {
+        let radv = [u32::MAX, 65535, 65535];
+        assert_eq!(super::clamp_dispatch_bounds(6786, 165, 1, radv, false), ([6786, 165, 1], 0));
+        assert_eq!(super::clamp_dispatch_bounds(5810, 227, 1, radv, false), ([5810, 227, 1], 0));
+        assert_eq!(super::clamp_dispatch_bounds(65536, 1, 1, radv, false), ([65536, 1, 1], 0));
+        assert_eq!(super::clamp_dispatch_bounds(65535, 65535, 65535, radv, false), ([0, 0, 0], 32));
+        assert_eq!(super::clamp_dispatch_bounds(u32::MAX, u32::MAX, 1, radv, false), ([0, 0, 0], 16 | 32));
     }
 }

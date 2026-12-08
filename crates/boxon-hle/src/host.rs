@@ -104,10 +104,6 @@ impl HostPolicy {
                 }
                 return Some(boxon_gpu_vk::timeline::import(name, address));
             }
-            let ours = boxon_gpu_vk::port_descriptors::import(name, address);
-            if ours != address {
-                return Some(ours);
-            }
         }
         Some(address)
     }

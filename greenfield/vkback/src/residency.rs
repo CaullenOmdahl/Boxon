@@ -33,6 +33,10 @@ const ROOM_HYSTERESIS: i64 = 384 << 20;
 /// so low-VRAM GPUs never saturate `vram_line` to zero) and a scaled render-target reserve
 /// (`min(budget / 10, 1.5 GiB)` minus existing render-target bytes), crediting all usable free
 /// device-local arena bytes across allocated blocks.
+///
+/// INVARIANT (#108, #124, #194): Placement may credit usable `arena_free` below physical OOM so
+/// ready arena holes are reused (#124), whereas VRAM-pressure eviction must observe physical
+/// `heap_usage` and always skip `is_gtt` images (#108).
 pub(crate) fn compute_over_line(
     vram_usage: u64,
     vram_budget: u64,

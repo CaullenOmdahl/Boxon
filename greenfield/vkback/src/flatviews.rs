@@ -86,6 +86,10 @@ impl VulkanBackend {
     /// address, and per shader (the first 8 hex digits of its shader-store key) since the last report,
     /// the eight with the most. A rule-32 error (`umem::loud`: logged, counted, an abort under
     /// VKB_STRICT=1).
+    ///
+    /// INVARIANT (#202): `0xff00000000` is the guarded `root_memory` sentinel (suppressed by `guard`);
+    /// non-zero low bits with `hi >= 0x20` (e.g. `0xff00ffff38`) are active-lane out-of-window (>128 GiB)
+    /// dereferences whose shader `container_id` prefix is reported below.
     pub(crate) fn past_report(&mut self, present: u64) -> Option<String> {
         if present % PAST_EVERY != 0 {
             return None;

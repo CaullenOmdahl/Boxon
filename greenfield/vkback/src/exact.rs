@@ -75,20 +75,6 @@ struct Home {
     copied: u64,
 }
 
-/// A typed 16-bit buffer view candidate that can be rebound as its raw `R16*_UINT` twin
-/// when a bound shader reads it through `half_views`.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct HalfSlot {
-    pub index: u32,
-    pub srv: bool,
-    pub base: u64,
-    pub rsize: u64,
-    pub first: u64,
-    pub num: u64,
-    pub stride: u32,
-    pub format: u32,
-}
-
 /// The homes, the slots that show them, and the ones read since the last op.
 #[derive(Default)]
 pub(crate) struct Homes {
@@ -100,8 +86,6 @@ pub(crate) struct Homes {
     due: Vec<Key>,
     /// Homes let go: (serial the timeline must pass, offset, span).
     later: Vec<(u64, u64, u64)>,
-    /// Typed 16-bit buffer views keyed by descriptor virtual address (`slot_addr`).
-    pub(crate) half_candidates: HashMap<u64, HalfSlot>,
 }
 
 impl Homes {
@@ -382,15 +366,20 @@ impl VulkanBackend {
         self.exact.read(index);
     }
 
-    /// A typed view of slot `index` that shows a home (`exact_view`): its texel buffer descriptor,
-    /// on the home as well.
+    /// A typed view of slot `index` that shows a home (`exact_view`): its texel buffer descriptor
+    /// and immutable companion `R16*_UINT` twin (`index + RAW_TWIN`), on the home as well.
     pub(crate) fn exact_texel(&mut self, index: u32, srv: bool, format: u32) {
         let Some((key, off)) = self.exact.home_of(index) else { return };
         let Some((vf, _)) = crate::fmt::dxgi(format, false) else { return };
+        let twin_vf = crate::fmt::raw_u16_twin(format)
+            .and_then(|tf| crate::fmt::dxgi(tf, false))
+            .map_or(vf, |(f, _)| f);
         let at = self.exact_buf.as_ref().map_or(0, |b| b.addr) + off;
         let binding = if srv { 2 } else { 3 };
         let blob = self.buf_blob(binding, at, key.len, vf);
         self.queue_desc(binding, index, &blob);
+        let twin_blob = if twin_vf == vf { blob } else { self.buf_blob(binding, at, key.len, twin_vf) };
+        self.queue_desc(binding, index + crate::RAW_TWIN, &twin_blob);
     }
 
     /// Before an op (`pre_op`): the homes of the slots read for it are copied from title memory,

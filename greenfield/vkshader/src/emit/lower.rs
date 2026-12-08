@@ -86,6 +86,9 @@ pub(crate) struct Lowered {
     /// Heap handles made with a non-uniform index.
     #[cfg(test)]
     pub nonuniform_handles: u32,
+    /// Heap handles shifted into immutable companion slots (`VKBACK_RAW_VIEWS`).
+    #[cfg(test)]
+    pub bounded_handles: u32,
     /// Whether the program uses wave operations.
     #[cfg(test)]
     pub wave_ops: bool,
@@ -2963,6 +2966,8 @@ impl<'a> Lower<'a> {
             #[cfg(test)]
             nonuniform_handles: self.s.nonuniform_handles,
             #[cfg(test)]
+            bounded_handles: self.s.bounded_handles,
+            #[cfg(test)]
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
             #[cfg(test)]
             memory_lookups: self.memory_lookups,
@@ -3654,7 +3659,7 @@ impl<'a> Lower<'a> {
         // that perform typed image UAV read-after-write across `s_barrier` omit console
         // GLC/DLC bits. Narrow default scope to image UAVs (or all UAVs when
         // `BOXON_COHERENT_VIEWS=all`) so raw/structured RT/lighting passes keep RADV L0 caching.
-        let cv_mode = std::env::var("BOXON_COHERENT_VIEWS").unwrap_or_default();
+        let cv_mode = crate::env_var("BOXON_COHERENT_VIEWS").unwrap_or_default();
         let cv_off = cv_mode.trim() == "0";
         let cv_all = cv_mode.trim().eq_ignore_ascii_case("all");
         if !cv_off && self.s.threads.is_some() {
@@ -8393,14 +8398,28 @@ impl<'a> Lower<'a> {
         sampler: bool,
         props: (u32, u32),
     ) -> Result<V, Why> {
+        self.handle_with_twin(site, src, sampler, props, false)
+    }
+
+    /// [`Lower::handle`]; `force_twin` shifts typed `half_view` buffer loads onto their
+    /// immutable `R16*_UINT` companion slot (`index + VKBACK_RAW_VIEWS`) on bindings 2..=3.
+    fn handle_with_twin(
+        &mut self,
+        site: Site,
+        src: &Source,
+        sampler: bool,
+        props: (u32, u32),
+        force_twin: bool,
+    ) -> Result<V, Why> {
+        let cache_props = if force_twin { (props.0, props.1 | 0x8000_0000) } else { props };
         match src {
             Source::Loaded { load, first } => {
-                let key = (self.cur, *load, *first, sampler, props);
+                let key = (self.cur, *load, *first, sampler, cache_props);
                 if let Some(&h) = self.handles.get(&key) {
                     return Ok(h);
                 }
                 let index = self.heap_index(*load, *first, sampler)?;
-                let (index, bounded) = self.raw_twin(src, index, sampler, props);
+                let (index, bounded) = self.shift_twin(src, index, sampler, props, force_twin);
                 // A waterfall loop's load at the first lane's offset reads
                 // each lane's own entry (see `resource::Waterfall`).
                 let per_lane = self.x.res.waterfall.loads.contains(load);
@@ -8453,7 +8472,7 @@ impl<'a> Lower<'a> {
             Source::Phi { block, args } => {
                 let _ = site;
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
-                let (index, bounded) = self.raw_twin(src, phi, sampler, props);
+                let (index, bounded) = self.shift_twin(src, phi, sampler, props, force_twin);
                 Ok(self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded))
             }
             Source::Select { scc, args } => {
@@ -8472,7 +8491,7 @@ impl<'a> Lower<'a> {
                 let set = self.heap_index(a, fa, sampler)?;
                 let clear = self.heap_index(b, fb, sampler)?;
                 let index = self.s.m.select(self.cur, cond, set, clear);
-                let (index, bounded) = self.raw_twin(src, index, sampler, props);
+                let (index, bounded) = self.shift_twin(src, index, sampler, props, force_twin);
                 Ok(self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded))
             }
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
@@ -8480,41 +8499,50 @@ impl<'a> Lower<'a> {
                 // reads it from the first active lane): each lane's heap
                 // index, non-uniform.
                 let index = self.lane_heap_index(src, sampler)?;
-                let (index, bounded) = self.raw_twin(src, index, sampler, props);
+                let (index, bounded) = self.shift_twin(src, index, sampler, props, force_twin);
                 Ok(self.s.heap_handle_at(self.cur, index, sampler, true, props, bounded))
             }
         }
     }
 
     /// The heap index to read descriptor `src` at, `index` being the title's:
-    /// for a buffer read as raw bytes, through a table or picked from the
-    /// heap itself (or picked and read as a constant buffer), the host's raw
-    /// twin of that slot ([`super::shader::raw_views`]), whose reads end where
-    /// the view does. Everything else (textures, typed buffers, tables'
-    /// constant buffers) stays in place. And whether it is a twin's (inside
-    /// the host's heap).
+    /// for a buffer read as raw bytes (or `force_twin` `half_view` typed buffer
+    /// reads on bindings 2..=3), through a table or picked from the heap itself
+    /// (or picked and read as a constant buffer), the host's companion twin of
+    /// that slot ([`super::shader::raw_views`]).
     ///
     /// Tables too: a view that does not begin on 16 bytes cannot be raw, and
     /// a pixel program of the main pass (3711fdad456538a1, stopped at in the
     /// device losses of runs n03 and n04) reads a structured one of 8 byte
     /// elements at 8 as raw bytes per lane.
-    fn raw_twin(&mut self, src: &Source, index: V, sampler: bool, props: (u32, u32)) -> (V, bool) {
+    fn shift_twin(&mut self, src: &Source, index: V, sampler: bool, props: (u32, u32), force_twin: bool) -> (V, bool) {
         // Raw and constant buffers (DXIL resource kinds 11 and 13).
         const RAW: u32 = 11;
         const CONSTANT: u32 = 13;
         let first = super::shader::raw_views();
-        let picked = |leaf: &&Source| {
-            let (Source::Loaded { load, .. } | Source::Fetched { load, .. }) = leaf else {
-                return false;
-            };
-            self.scalar
-                .get(load)
-                .and_then(|a| self.x.native.layout.get(a.param))
-                .is_some_and(|p| {
-                    p.root == RootType::ResourceHeap || (p.root == RootType::Table && props.0 & 0xFF == RAW)
-                })
-        };
-        if first == 0 || sampler || !matches!(props.0 & 0xFF, RAW | CONSTANT) || !src.leaves().iter().all(picked) {
+        let is_raw = matches!(props.0 & 0xFF, RAW | CONSTANT);
+        let leaves = src.leaves();
+        let mut saw_heap_leaf = false;
+        let all_ok = leaves.iter().all(|leaf| match leaf {
+            Source::Loaded { load, .. } | Source::Fetched { load, .. } => {
+                let ok = self
+                    .scalar
+                    .get(load)
+                    .and_then(|a| self.x.native.layout.get(a.param))
+                    .is_some_and(|p| {
+                        p.root == RootType::ResourceHeap
+                            || (p.root == RootType::Table && (force_twin || props.0 & 0xFF == RAW))
+                    });
+                saw_heap_leaf |= ok;
+                ok
+            }
+            // Control-flow fallback arm (e.g. `Phi`/`Select` mixing a constant 0 null slot with a heap/table leaf):
+            // shifting `0 | first` lands on `first` (whose companion slot mirrors null) as long as at least one
+            // leaf is an eligible heap/table descriptor.
+            Source::Constant(_) | Source::Built { .. } => true,
+            _ => false,
+        });
+        if first == 0 || sampler || (!force_twin && !is_raw) || !saw_heap_leaf || !all_ok {
             return (index, false);
         }
         let c = self.cur;
@@ -13623,7 +13651,7 @@ impl<'a> Lower<'a> {
                 self.s.flags |= flags::TYPED_UAV_LOADS;
             }
             let comp_ty = if half_view { 0x405 } else { 0x409 };
-            let h = self.handle(site, src, false, (10 | u, comp_ty))?;
+            let h = self.handle_with_twin(site, src, false, (10 | u, comp_ty), half_view)?;
             let index = index.unwrap_or(self.s.m.i32(0));
             if half_view {
                 self.s.op(

@@ -41,6 +41,8 @@
 
 use crate::*;
 
+/// INVARIANT (#32): Heightfield/simulation UAV writeback kinds (`256x256f41`, `256x256f16`,
+/// `64x64f16`, `128x128f36`) remain unconditional — never gate CPU-read water/physics readbacks behind opt-in toggles.
 /// The kinds written back: (width, height, DXGI format). The D3D12 path's default
 /// (`"256x256f41,256x256f16,64x64f16,128x128f36"`, texback.rs `kinds`): those boxon-gpu-vk's read
 /// watch found the title's CPU code reading (R32_FLOAT, R32G32_FLOAT, R16G16_UINT).

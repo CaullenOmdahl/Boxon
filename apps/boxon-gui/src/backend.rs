@@ -385,10 +385,15 @@ pub fn launch_title(
     let cfg = state.global_cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let rt_override = (!cfg.runtime_path.is_empty()).then(|| Path::new(cfg.runtime_path.as_str()));
     let wine_override = (!cfg.wine_path.is_empty()).then(|| Path::new(cfg.wine_path.as_str()));
-    let runtime = RuntimeProbe::find_runtime(rt_override, wine_override).map_err(|e| e.to_string())?;
 
     let ov = load_title_override(&state.config_dir.join("titles"), &entry.title_id).ok();
     let mut eff = EffectiveConfig::resolve(&cfg, ov.as_ref());
+    let runtime = RuntimeProbe::find_runtime_for_mode(
+        rt_override,
+        wine_override,
+        eff.launch_mode.eq_ignore_ascii_case("diagnostic"),
+    )
+    .map_err(|e| e.to_string())?;
     eff.monitor_size = window
         .current_monitor()
         .ok()
@@ -423,6 +428,7 @@ pub fn launch_title(
             &eff.backend,
             &cfg.aniso,
             overlay_rt,
+            &cfg.gpu_selector,
         )
     });
     let already_seeded = pending_stamp
@@ -565,10 +571,15 @@ pub fn warm_title(
     let cfg = state.global_cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let rt_override = (!cfg.runtime_path.is_empty()).then(|| Path::new(cfg.runtime_path.as_str()));
     let wine_override = (!cfg.wine_path.is_empty()).then(|| Path::new(cfg.wine_path.as_str()));
-    let runtime = RuntimeProbe::find_runtime(rt_override, wine_override).map_err(|e| e.to_string())?;
 
     let ov = load_title_override(&state.config_dir.join("titles"), &entry.title_id).ok();
     let eff = EffectiveConfig::resolve(&cfg, ov.as_ref());
+    let runtime = RuntimeProbe::find_runtime_for_mode(
+        rt_override,
+        wine_override,
+        eff.launch_mode.eq_ignore_ascii_case("diagnostic"),
+    )
+    .map_err(|e| e.to_string())?;
     let plan = LaunchPlan::build_warm_and_run_commands(&runtime, &exe, Some(&scan_dir), &eff);
 
     let launch_state = Arc::clone(&state.launch_state);
@@ -584,6 +595,7 @@ pub fn warm_title(
         &eff.backend,
         &cfg.aniso,
         effective_overlay_config(&cfg, &eff).rt_enabled,
+        &cfg.gpu_selector,
     );
     state.skip_warm.store(false, Ordering::Release);
     ctrl.reset();
@@ -1164,11 +1176,17 @@ struct WarmStamp {
     file_count: u64,
     newest_mtime_secs: u64,
     vk_store_mtime_secs: u64,
+    #[serde(default)]
+    translate_dir_mtime_secs: u64,
+    #[serde(default)]
+    dxil_probe_mtime_secs: u64,
     backend: String,
     #[serde(default)]
     aniso: String,
     #[serde(default)]
     rt_enabled: bool,
+    #[serde(default)]
+    gpu_selector: String,
 }
 
 fn file_mtime_secs(path: &Path) -> u64 {
@@ -1177,6 +1195,18 @@ fn file_mtime_secs(path: &Path) -> u64 {
         .and_then(|m| m.modified().ok())
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_secs())
+}
+
+fn sibling_tool_mtime_secs(vk_store: Option<&Path>, stem: &str) -> u64 {
+    let Some(dir) = vk_store.and_then(|p| p.parent()) else {
+        return 0;
+    };
+    let bin = if cfg!(windows) {
+        dir.join(format!("{stem}.exe"))
+    } else {
+        dir.join(stem)
+    };
+    file_mtime_secs(&bin)
 }
 
 fn walk_dir_stats(dir: &Path, depth: usize, count: &mut u64, max_mtime: &mut u64) {
@@ -1209,19 +1239,25 @@ fn compute_warm_stamp(
     backend: &str,
     aniso: &str,
     rt_enabled: bool,
+    gpu_selector: &str,
 ) -> WarmStamp {
     let mut file_count = 0u64;
     let mut newest_mtime_secs = 0u64;
     walk_dir_stats(scan_dir, 0, &mut file_count, &mut newest_mtime_secs);
     let vk_store_mtime_secs = vk_store.map_or(0, file_mtime_secs);
+    let translate_dir_mtime_secs = sibling_tool_mtime_secs(vk_store, "translate-dir");
+    let dxil_probe_mtime_secs = sibling_tool_mtime_secs(vk_store, "dxil-probe");
     WarmStamp {
         scan_dir: scan_dir.display().to_string(),
         file_count,
         newest_mtime_secs,
         vk_store_mtime_secs,
+        translate_dir_mtime_secs,
+        dxil_probe_mtime_secs,
         backend: backend.to_owned(),
         aniso: aniso.to_owned(),
         rt_enabled,
+        gpu_selector: gpu_selector.to_owned(),
     }
 }
 
@@ -1324,23 +1360,26 @@ mod tests {
         let vk_store = tmp.path().join("vk-store");
         std::fs::write(&vk_store, b"bin").unwrap();
 
-        let stamp = compute_warm_stamp(&scan_dir, Some(&vk_store), "vulkan", "16x", true);
+        let stamp = compute_warm_stamp(&scan_dir, Some(&vk_store), "vulkan", "16x", true, "auto");
         assert_eq!(stamp.file_count, 1);
-        assert!(!is_warm_stamp_current(&cfg_dir, "GTA6", &stamp));
+        assert!(!is_warm_stamp_current(&cfg_dir, "test-title", &stamp));
 
-        save_warm_stamp(&cfg_dir, "GTA6", &stamp).unwrap();
-        assert!(is_warm_stamp_current(&cfg_dir, "GTA6", &stamp));
+        save_warm_stamp(&cfg_dir, "test-title", &stamp).unwrap();
+        assert!(is_warm_stamp_current(&cfg_dir, "test-title", &stamp));
 
-        let changed_aniso = compute_warm_stamp(&scan_dir, Some(&vk_store), "vulkan", "off", true);
-        assert!(!is_warm_stamp_current(&cfg_dir, "GTA6", &changed_aniso));
+        let changed_aniso = compute_warm_stamp(&scan_dir, Some(&vk_store), "vulkan", "off", true, "auto");
+        assert!(!is_warm_stamp_current(&cfg_dir, "test-title", &changed_aniso));
 
-        let changed_rt = compute_warm_stamp(&scan_dir, Some(&vk_store), "vulkan", "16x", false);
-        assert!(!is_warm_stamp_current(&cfg_dir, "GTA6", &changed_rt));
+        let changed_rt = compute_warm_stamp(&scan_dir, Some(&vk_store), "vulkan", "16x", false, "auto");
+        assert!(!is_warm_stamp_current(&cfg_dir, "test-title", &changed_rt));
+
+        let changed_gpu = compute_warm_stamp(&scan_dir, Some(&vk_store), "vulkan", "16x", true, "radv-1");
+        assert!(!is_warm_stamp_current(&cfg_dir, "test-title", &changed_gpu));
 
         std::fs::write(scan_dir.join("extra.bin"), b"two").unwrap();
-        let updated = compute_warm_stamp(&scan_dir, Some(&vk_store), "vulkan", "16x", true);
+        let updated = compute_warm_stamp(&scan_dir, Some(&vk_store), "vulkan", "16x", true, "auto");
         assert_eq!(updated.file_count, 2);
-        assert!(!is_warm_stamp_current(&cfg_dir, "GTA6", &updated));
+        assert!(!is_warm_stamp_current(&cfg_dir, "test-title", &updated));
 
         let step = |sub: &str| crate::runner::PipelineWarmStep {
             label: sub.to_owned(),
@@ -1367,5 +1406,37 @@ mod tests {
 
         clear_all_warm_stamps(&cfg_dir);
         assert!(!is_warm_stamp_current(&cfg_dir, "GTA6", &stamp));
+    }
+
+    #[test]
+    fn warm_stamp_invalidates_when_sibling_translate_dir_or_dxil_probe_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_dir = tmp.path().join("cfg");
+        let scan_dir = tmp.path().join("game");
+        std::fs::create_dir_all(&scan_dir).unwrap();
+        std::fs::write(scan_dir.join("shader.bin"), b"one").unwrap();
+        let vk_store = tmp.path().join("vk-store");
+        let translate_dir = tmp.path().join(if cfg!(windows) { "translate-dir.exe" } else { "translate-dir" });
+        let dxil_probe = tmp.path().join(if cfg!(windows) { "dxil-probe.exe" } else { "dxil-probe" });
+        std::fs::write(&vk_store, b"vk").unwrap();
+        std::fs::write(&translate_dir, b"td1").unwrap();
+        std::fs::write(&dxil_probe, b"dp1").unwrap();
+
+        let stamp = compute_warm_stamp(&scan_dir, Some(&vk_store), "vulkan", "16x", true, "");
+        assert_ne!(stamp.translate_dir_mtime_secs, 0);
+        assert_ne!(stamp.dxil_probe_mtime_secs, 0);
+        save_warm_stamp(&cfg_dir, "test-title", &stamp).unwrap();
+        assert!(is_warm_stamp_current(&cfg_dir, "test-title", &stamp));
+
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
+        std::fs::OpenOptions::new().write(true).open(&translate_dir).unwrap().set_modified(future).unwrap();
+        let updated_td = compute_warm_stamp(&scan_dir, Some(&vk_store), "vulkan", "16x", true, "");
+        assert!(!is_warm_stamp_current(&cfg_dir, "test-title", &updated_td));
+        save_warm_stamp(&cfg_dir, "test-title", &updated_td).unwrap();
+
+        let future2 = future + std::time::Duration::from_secs(10);
+        std::fs::OpenOptions::new().write(true).open(&dxil_probe).unwrap().set_modified(future2).unwrap();
+        let updated_dp = compute_warm_stamp(&scan_dir, Some(&vk_store), "vulkan", "16x", true, "");
+        assert!(!is_warm_stamp_current(&cfg_dir, "test-title", &updated_dp));
     }
 }

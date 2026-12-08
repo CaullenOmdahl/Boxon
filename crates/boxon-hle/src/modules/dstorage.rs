@@ -1263,6 +1263,7 @@ struct FileReadPermit<'a>(&'a FileReadGate);
 
 impl Drop for FileReadPermit<'_> {
     fn drop(&mut self) {
+        // INVARIANT (legacy-io): Release active count via RAII Drop and notify waiters on panic/early return.
         let mut active = self.0.active.lock().unwrap_or_else(|e| e.into_inner());
         *active = active.saturating_sub(1);
         self.0.ready.notify_one();

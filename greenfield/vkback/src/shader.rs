@@ -192,14 +192,35 @@ pub fn tools_fingerprint(translate_dir: &std::path::Path, probe: &std::path::Pat
 /// `Err`: a tool cannot be read or translate-dir does not answer `--fingerprint` (a build from
 /// before it). There is no key to fall back on that would not share a folder between translators,
 /// so the callers refuse to start.
-/// Propagates disabled hardware RT state (`BOXON_RT=0` / `VKB_HW_RT=0` / overlay config) to
-/// `translate-dir` so SPIR-V caches never mix `OpRayQueryKHR` and software-BVH translations.
+/// Returns whether inline HW ray-query lifting should be enabled for `vkshader` (`hw_rt_enabled()`
+/// and not disabled via `BOXON_HW_RT_LIFT=0`).
+pub(crate) fn hw_rt_lift_wanted() -> bool {
+    if !crate::rtas::hw_rt_enabled() {
+        return false;
+    }
+    if let Ok(v) = crate::envc!("BOXON_HW_RT_LIFT") {
+        let t = v.trim();
+        if t.is_empty() || matches!(t.to_ascii_lowercase().as_str(), "0" | "false" | "off") {
+            return false;
+        }
+    }
+    true
+}
+
+/// INVARIANT (#137, audit-A24): Propagates normalized hardware RT state (`BOXON_RT` / `BOXON_HW_RT` / `BOXON_HW_RT_LIFT`)
+/// to `translate-dir` while preserving explicit `BOXON_HW_RT_LIFT=0` opt-outs so SPIR-V caches never mix RT modes.
 pub(crate) fn apply_rt_env(cmd: &mut Command) {
     if crate::rtas::hw_rt_enabled() {
         cmd.env_remove("BOXON_RT");
-        cmd.env_remove("BOXON_HW_RT_LIFT");
+        cmd.env_remove("BOXON_HW_RT");
+        if hw_rt_lift_wanted() {
+            cmd.env_remove("BOXON_HW_RT_LIFT");
+        } else {
+            cmd.env("BOXON_HW_RT_LIFT", "0");
+        }
     } else {
         cmd.env("BOXON_RT", "0");
+        cmd.env("BOXON_HW_RT", "0");
         cmd.env("BOXON_HW_RT_LIFT", "0");
     }
 }
