@@ -28,8 +28,16 @@ pub(crate) struct Halves {
 }
 
 /// Analyzes `p` for typed `buffer_load_format_*` reads consumed strictly as
-/// raw 16-bit half/integer payloads.
+/// raw 16-bit half/integer payloads. Opt-in via `BOXON_HALF_VIEWS=1` until
+/// immutable companion descriptor slots replace in-place slot rebinding (#160, #162).
 pub(crate) fn find(p: &Program, native: &NativeProgram, res: &Resources) -> Halves {
+    if !std::env::var("BOXON_HALF_VIEWS").is_ok_and(|v| v.trim() == "1") {
+        return Halves::default();
+    }
+    find_unconditional(p, native, res)
+}
+
+pub(crate) fn find_unconditional(p: &Program, native: &NativeProgram, res: &Resources) -> Halves {
     // Map each SSA Value to all instructions / phis that read it.
     let mut inst_uses: HashMap<Value, Vec<Site>> = HashMap::new();
     let mut phi_uses: HashMap<Value, Vec<Value>> = HashMap::new();
@@ -329,7 +337,7 @@ mod tests {
         let p = ir::build(&native.code, false, 16).unwrap();
         let st = structure::structure(&p).unwrap();
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
-        let halves = super::find(&p, &native, &res);
+        let halves = super::find_unconditional(&p, &native, &res);
         assert_eq!(halves.sites.len(), 1, "half unpack site must be detected");
         assert_eq!(halves.views, vec![super::HalfView { slot: 3, dword: 0 }]);
 
@@ -400,7 +408,7 @@ mod tests {
         let p = ir::build(&native.code, false, 16).unwrap();
         let st = structure::structure(&p).unwrap();
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
-        let halves = super::find(&p, &native, &res);
+        let halves = super::find_unconditional(&p, &native, &res);
         assert!(halves.sites.is_empty(), "float format consumer must not become half_view");
         assert!(halves.views.is_empty());
     }

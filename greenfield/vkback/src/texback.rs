@@ -242,9 +242,20 @@ impl VulkanBackend {
         let runs = match info.detile_runs() {
             Ok(r) if !r.is_empty() && r.iter().all(|r| r[0] % 4 == 0 && r[1] % 4 == 0 && r[2] % 4 == 0 && r[0] + r[2] <= tiled_bytes && r[1] < 1 << 32) => r,
             r => {
-                let e = format!("{:?}", r.map(|r| r.len()));
-                self.note("texback: no 4-byte detile runs (not written back)", || format!("{} {e}", what()));
-                return false;
+                // #164: For 4-byte linear/unswizzled surfaces where `detile_runs` returns
+                // Unsupported (e.g. 512x512 fmt 28), fall back to direct linear copy runs
+                // when `contents_bytes <= tiled_bytes` and 4-byte aligned.
+                let fallback_ok = info.contents_bytes > 0
+                    && info.contents_bytes <= tiled_bytes
+                    && info.contents_bytes % 4 == 0
+                    && info.tiling == frame::texture::Tiling::Linear;
+                if fallback_ok {
+                    vec![[0, 0, info.contents_bytes]]
+                } else {
+                    let e = format!("{:?} tiling={:?} swizzle={:?}", r.map(|r| r.len()), info.tiling, info.swizzle);
+                    self.note("texback: no 4-byte detile runs (not written back)", || format!("{} {e}", what()));
+                    return false;
+                }
             }
         };
         // First use: what the console's tiling is (the question whether a linear image in place

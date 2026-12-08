@@ -77,11 +77,60 @@ pub(crate) fn apply_streaming_budget(
     }
 }
 
-/// Soft cap on idle streamed arena texture bytes (`clamp(budget / 6, 512 MiB, 2 GiB)`) so
-/// long sessions do not accumulate unbounded stale texture copies below the hard VRAM pressure line.
+/// Soft cap on idle streamed arena texture bytes (`clamp(budget / 6, 512 MiB, 2 GiB)`),
+/// tightened to `clamp(budget / 12, 256 MiB, 1 GiB)` under high VRAM pressure (#163).
 #[inline]
 pub(crate) fn arena_streamed_cap_bytes(vram_budget: u64) -> u64 {
-    (vram_budget / 6).clamp(512 << 20, 2048 << 20)
+    arena_streamed_cap_bytes_for(vram_budget, false)
+}
+
+#[inline]
+pub(crate) fn arena_streamed_cap_bytes_for(vram_budget: u64, high_pressure: bool) -> u64 {
+    if high_pressure {
+        (vram_budget / 12).clamp(256 << 20, 1024 << 20)
+    } else {
+        (vram_budget / 6).clamp(512 << 20, 2048 << 20)
+    }
+}
+
+/// Returns true when physical device-local VRAM usage exceeds 85% of budget or
+/// headroom drops below 1.5 GiB (#163).
+#[inline]
+pub(crate) fn vram_high_pressure(used: u64, budget: u64) -> bool {
+    budget > 0 && (used.saturating_mul(100) >= budget.saturating_mul(85) || budget.saturating_sub(used) < (1536 << 20))
+}
+
+/// #150: Cached host available RAM probe (250 ms TTL, zero per-draw syscalls).
+/// Returns `true` when available host RAM is below `floor_bytes` (`0` = disabled).
+pub(crate) fn host_ram_below_floor(floor_bytes: u64) -> bool {
+    if floor_bytes == 0 {
+        return false;
+    }
+    static CACHE: std::sync::Mutex<(Option<std::time::Instant>, u64)> = std::sync::Mutex::new((None, u64::MAX));
+    let mut g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let fresh = g.0.is_some_and(|t| t.elapsed().as_millis() < 250);
+    let avail = if fresh {
+        g.1
+    } else {
+        let a = read_host_avail_bytes().unwrap_or(u64::MAX);
+        *g = (Some(std::time::Instant::now()), a);
+        a
+    };
+    avail < floor_bytes
+}
+
+fn read_host_avail_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+                return Some(kb * 1024);
+            }
+        }
+    }
+    None
 }
 
 /// Evaluates whether there is room for new VRAM textures, requiring `hysteresis` extra headroom to
@@ -169,7 +218,8 @@ impl VulkanBackend {
         if self.room_at.0.elapsed().as_millis() < 100 {
             return self.room_at.1;
         }
-        self.arena.reclaim_empty(&self.d.dev, self.completed_serial());
+        let high_pressure = self.device_local_pressure();
+        self.arena.reclaim_empty_under_pressure(&self.d.dev, self.completed_serial(), high_pressure);
         self.life.gtt_room_at = None;
         let was_room = self.room_at.1;
         let room = self.over_line().is_none_or(|(v, g, _)| room_with_hysteresis(was_room, v, g, ROOM_HYSTERESIS));
@@ -192,10 +242,21 @@ impl VulkanBackend {
     /// - beyond: those idle 1.5 s, the same way.
     /// They are retired once the GPU is past them and made again from title memory when a slot or
     /// a copy names them (`ensure_image`). `VKB_TEXTURE_SWEEP=0`: none go.
+    fn device_local_pressure(&self) -> bool {
+        let Some(tm) = self.tm.as_ref() else { return false };
+        let v = tm.m.budget(umem::Kind::Vram);
+        vram_high_pressure(v.heap_usage, v.heap_budget)
+    }
+
     pub(crate) fn let_go_idle(&mut self) {
-        if self.arena.reclaim_empty(&self.d.dev, self.completed_serial()) > 0 {
+        let high_pressure = self.device_local_pressure();
+        if self.arena.reclaim_empty_under_pressure(&self.d.dev, self.completed_serial(), high_pressure) > 0 {
             self.room_at.0 = std::time::Instant::now() - std::time::Duration::from_secs(1);
             self.life.gtt_room_at = None;
+        }
+        // #149: Periodically null stale slots pinning destroyed images in `kept_shown`.
+        if !self.kept_shown.is_empty() && self.present_no.is_multiple_of(120) {
+            self.sweep_kept_shown();
         }
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *OFF.get_or_init(|| crate::envc!("VKB_TEXTURE_SWEEP").is_ok_and(|v| v == "0")) || self.unnamed.is_empty() {
@@ -210,7 +271,7 @@ impl VulkanBackend {
         let pct = (budget / 100) as i64;
         let over = ov.max(og);
         let streamed_bytes = self.target_bytes.get().2;
-        let streamed_cap = arena_streamed_cap_bytes(budget);
+        let streamed_cap = arena_streamed_cap_bytes_for(budget, high_pressure);
         let soft_cap = over < -2 * pct && (self.unnamed.len() > 2048 || streamed_bytes > streamed_cap);
         if (over < -2 * pct || (budget >= (20 << 30) && over < 0)) && !soft_cap {
             return;
@@ -447,5 +508,14 @@ mod tests {
         assert_eq!(arena_streamed_cap_bytes(14_256 * MIB), 2_048 * MIB);
         assert_eq!(arena_streamed_cap_bytes(6_144 * MIB), 1_024 * MIB);
         assert_eq!(arena_streamed_cap_bytes(2_048 * MIB), 512 * MIB);
+    }
+
+    #[test]
+    fn high_vram_pressure_tightens_streamed_cap_and_host_ram_floor_zero_never_blocks() {
+        assert!(!super::vram_high_pressure(10_000 * MIB, 14_400 * MIB));
+        assert!(super::vram_high_pressure(13_742 * MIB, 14_426 * MIB));
+        assert_eq!(super::arena_streamed_cap_bytes_for(14_426 * MIB, true), 1_024 * MIB);
+        assert_eq!(super::arena_streamed_cap_bytes_for(14_426 * MIB, false), 2_048 * MIB);
+        assert!(!super::host_ram_below_floor(0));
     }
 }

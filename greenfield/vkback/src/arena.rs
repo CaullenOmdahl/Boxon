@@ -491,13 +491,17 @@ impl Arena {
     }
 
     /// Frees excess empty blocks whose `ready <= done`, keeping at most 1 per `(ty, is_target)` pool
-    /// (or 2 if a block of that pool was allocated within the last 2 s). Tombstones freed slots so
-    /// existing `Piece.0` indices remain stable. Returns how many blocks were freed.
+    /// (or 2 if a block of that pool was allocated within the last 2 s), or `0` when `high_pressure`
+    /// is set (#163). Tombstones freed slots so existing `Piece.0` indices remain stable.
     pub fn reclaim_empty(&mut self, dev: &ash::Device, done: u64) -> usize {
-        self.reclaim_empty_with(done, |m| unsafe { dev.free_memory(m, None) })
+        self.reclaim_empty_under_pressure(dev, done, false)
     }
 
-    fn reclaim_empty_with(&mut self, done: u64, mut free_mem: impl FnMut(vk::DeviceMemory)) -> usize {
+    pub fn reclaim_empty_under_pressure(&mut self, dev: &ash::Device, done: u64, high_pressure: bool) -> usize {
+        self.reclaim_empty_with(done, high_pressure, |m| unsafe { dev.free_memory(m, None) })
+    }
+
+    fn reclaim_empty_with(&mut self, done: u64, high_pressure: bool, mut free_mem: impl FnMut(vk::DeviceMemory)) -> usize {
         let mut kept: std::collections::HashMap<(u32, bool), usize> = std::collections::HashMap::new();
         let mut freed = 0usize;
         for b in &mut self.blocks {
@@ -506,7 +510,7 @@ impl Arena {
             }
             let key = (b.ty, b.is_target);
             let burst = self.last_new_block.get(&key).is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2));
-            let max_keep = spare_target(b.is_target, burst);
+            let max_keep = if high_pressure { 0 } else { spare_target(b.is_target, burst) };
             let count = kept.entry(key).or_insert(0);
             if *count < max_keep {
                 *count += 1;
@@ -891,7 +895,7 @@ mod tests {
         };
         let piece = (1usize, off, 4096u64);
         let mut freed = Vec::new();
-        assert_eq!(a.reclaim_empty_with(10, |m| freed.push(m)), 1);
+        assert_eq!(a.reclaim_empty_with(10, false, |m| freed.push(m)), 1);
         // Keeps block 0 (1 spare), tombstones block 2.
         assert_eq!(freed, vec![m3]);
         assert_eq!(a.blocks(), 2);
@@ -906,9 +910,14 @@ mod tests {
         assert_eq!(a.blocks[1].free.get(&0), Some(&blk));
         // Now all 3 blocks are empty; during active burst (<2s) 2 spares are kept, 1 is freed.
         let mut freed_burst = Vec::new();
-        assert_eq!(a.reclaim_empty_with(10, |m| freed_burst.push(m)), 1);
+        assert_eq!(a.reclaim_empty_with(10, false, |m| freed_burst.push(m)), 1);
         assert_eq!(a.blocks(), 2);
         assert_eq!(freed_burst, vec![m4]);
+        // Under high VRAM pressure (#163), even the remaining spares are freed (max_keep = 0).
+        let mut freed_pressure = Vec::new();
+        assert_eq!(a.reclaim_empty_with(10, true, |m| freed_pressure.push(m)), 2);
+        assert_eq!(a.empty_and_largest().0, 0);
+        assert_eq!(a.blocks(), 0);
     }
 
     #[test]
@@ -958,7 +967,7 @@ mod tests {
         // All 3 streamed blocks are now empty; outside burst, 2 spares (128 MiB) are kept and 1 is reclaimed,
         // while m_tgt (pinned by target allocation) stays untouched.
         let mut freed = Vec::new();
-        assert_eq!(a.reclaim_empty_with(10, |m| freed.push(m)), 1);
+        assert_eq!(a.reclaim_empty_with(10, false, |m| freed.push(m)), 1);
         assert_eq!(freed, vec![m_str3]);
         assert_ne!(a.blocks[0].memory, vk::DeviceMemory::null());
     }

@@ -576,9 +576,33 @@ impl VulkanBackend {
     }
 }
 
+/// #150: Returns true when a recorded pipeline with `last_used_run` should be kept in
+/// the startup pre-warm queue for `current_run` given `keep_runs` (`0` = keep all).
+/// Legacy rows without a recorded run (`None`) are preserved until aged.
+pub(crate) fn pipeline_run_is_fresh(last_used_run: Option<u64>, current_run: u64, keep_runs: u64) -> bool {
+    if keep_runs == 0 {
+        return true;
+    }
+    match last_used_run {
+        None => true,
+        Some(last) => current_run.saturating_sub(last) < keep_runs,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pipeline_run_aging_preserves_legacy_and_prunes_stale_entries() {
+        // Legacy rows (None) are always kept; keep_runs == 0 disables pruning.
+        assert!(pipeline_run_is_fresh(None, 50, 10));
+        assert!(pipeline_run_is_fresh(Some(1), 50, 0));
+        // Fresh within window vs stale past window.
+        assert!(pipeline_run_is_fresh(Some(41), 50, 10));
+        assert!(!pipeline_run_is_fresh(Some(40), 50, 10));
+        assert!(!pipeline_run_is_fresh(Some(5), 50, 10));
+    }
 
     #[test]
     fn an_entry_survives_its_line() {

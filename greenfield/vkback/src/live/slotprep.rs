@@ -262,9 +262,7 @@ pub(super) fn decode_buf_view(
     if at == 0 {
         return Some((0, 0, 0, None, true));
     }
-    let align_ok = at % view_align == 0
-        && (texel.is_none() || at % texel_align == 0)
-        && !texel.is_some_and(|(_, f)| crate::fmt::raw_u16_twin(f).is_some_and(|t| t != f));
+    let align_ok = at % view_align == 0 && (texel.is_none() || at % texel_align == 0);
     if !align_ok {
         return None;
     }

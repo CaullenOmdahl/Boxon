@@ -165,6 +165,36 @@ impl VulkanBackend {
         self.retired.push((self.serial + 1, views, Some(img)));
     }
 
+    /// #149: Sweeps stale descriptor slots that still show destroyed images pinned in
+    /// `self.kept_shown`, rewriting each stale host slot to null so the image transitions
+    /// into `self.retired` (`self.serial + 1`) instead of leaking VRAM across resets.
+    pub(crate) fn sweep_kept_shown(&mut self) -> (usize, u64) {
+        if self.kept_shown.is_empty() {
+            return (0, 0);
+        }
+        let stale: Vec<u32> = self
+            .shown
+            .0
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, &raw)| (raw != 0 && self.kept_shown.contains_key(&raw)).then_some(slot as u32))
+            .collect();
+        if stale.is_empty() {
+            return (0, 0);
+        }
+        let before = self.kept_shown.len();
+        for slot in &stale {
+            self.write_null_slot(*slot);
+        }
+        let freed_imgs = before.saturating_sub(self.kept_shown.len());
+        if freed_imgs > 0 {
+            self.note("kept_shown swept (stale slots nulled)", || {
+                format!("{} slots, {} images retired", stale.len(), freed_imgs)
+            });
+        }
+        (stale.len(), freed_imgs as u64)
+    }
+
     /// A view of placed texture `id` starts at level `first`: the levels it is filled and watched
     /// from (`held_from`, `TextureInfo::hold_from`) go down to it if they started higher, and an
     /// image made already is filled again with them. `filled`: a texture filled from title memory

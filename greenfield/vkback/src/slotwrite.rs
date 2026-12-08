@@ -544,14 +544,27 @@ impl VulkanBackend {
                     self.write_null_slot(index);
                     return Exit::Final("the view's dimension is its words'");
                 }
-                // The image begins above the view's first level (`Img::base`: made from the levels
-                // the title held; `hold_lower` lowered `held_from` but could not fill or replace
-                // it yet). Until 2026-11-28 counted as "view dimension not supported".
+                // The image begins above the view's first level (`Img::base`).
+                // #161: Distinguish intentional `mip_drop` / `max_tex_dim` / `shadow_scale`
+                // truncation from transient streaming `hold_lower`: if `first >= held_from`,
+                // the top levels were permanently dropped by user preset settings and will
+                // never arrive, so clamp the view to `img.base` instead of returning null +
+                // `Exit::Retry` in an infinite per-frame loop.
                 Err(NoRange::BelowBase) => {
-                    let (base, first) = (img.base, viewdesc::range(srv, desc, img.mips + img.base, img.layers).map_or(0, |r| r.1));
-                    self.note("view starts below its image's first level (null until the image has that level)", || format!("{resource:#x} view from {first}, image from {base}"));
-                    self.write_null_slot(index);
-                    return Exit::Retry;
+                    let held = self.held_from.get(&resource).copied().unwrap_or(0);
+                    if let Some((vty, first, count, vlayer, vlayers)) = viewdesc::range(srv, desc, img.mips + img.base, img.layers)
+                        && first >= held
+                        && img.base > held
+                    {
+                        let end = first.saturating_add(count);
+                        let clamped_mips = end.saturating_sub(img.base).clamp(1, img.mips);
+                        (vty, 0, clamped_mips, vlayer, vlayers)
+                    } else {
+                        let (base, first) = (img.base, viewdesc::range(srv, desc, img.mips + img.base, img.layers).map_or(0, |r| r.1));
+                        self.note("view starts below its image's first level (null until the image has that level)", || format!("{resource:#x} view from {first}, image from {base}"));
+                        self.write_null_slot(index);
+                        return Exit::Retry;
+                    }
                 }
             };
             let vfmt = if desc[0] == 0 || img.depth { img.fmt } else { fmt::dxgi(desc[0], false).map_or(img.fmt, |f| f.0) };
