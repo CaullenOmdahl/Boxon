@@ -1,7 +1,7 @@
 //! Shared plumbing for every Boxon crate and tool.
 //!
 //! * [`config`]: where the user's files live (never inside the repository).
-//! * [`env`]: environment resolution (`BOXON_*` with `VICTORY_*` fallback).
+//! * [`env`]: environment resolution (`BOXON_*`).
 //! * [`policy`]: the runtime half of rule #1, refusing to write
 //!   target-derived data into the source tree.
 //! * [`logging`]: one tracing setup for all binaries.

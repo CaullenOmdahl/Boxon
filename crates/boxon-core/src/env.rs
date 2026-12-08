@@ -1,35 +1,26 @@
-//! Environment variable lookup with `BOXON_*` primary and `VICTORY_*` legacy fallback.
+//! Environment variable lookup (`BOXON_*`).
 
 use std::ffi::OsString;
 use std::str::FromStr;
 
-fn key_pair(key: &str) -> (String, String) {
-    let suffix = key
-        .strip_prefix("BOXON_")
-        .or_else(|| key.strip_prefix("VICTORY_"))
-        .unwrap_or(key);
-    (format!("BOXON_{suffix}"), format!("VICTORY_{suffix}"))
+fn key_name(key: &str) -> String {
+    let suffix = key.strip_prefix("BOXON_").unwrap_or(key);
+    format!("BOXON_{suffix}")
 }
 
-/// Reads `BOXON_<SUFFIX>`, falling back to `VICTORY_<SUFFIX>` when unset.
+/// Reads `BOXON_<SUFFIX>`.
 pub fn var_os(key: &str) -> Option<OsString> {
-    let (primary, legacy) = key_pair(key);
-    std::env::var_os(&primary).or_else(|| std::env::var_os(&legacy))
+    std::env::var_os(key_name(key))
 }
 
-/// Reads `BOXON_<SUFFIX>` as UTF-8, falling back to `VICTORY_<SUFFIX>`.
+/// Reads `BOXON_<SUFFIX>` as UTF-8.
 pub fn var(key: &str) -> Option<String> {
     var_result(key).ok()
 }
 
-/// Drop-in replacement for `std::env::var` checking `BOXON_*` then `VICTORY_*`.
+/// Drop-in replacement for `std::env::var` checking `BOXON_*`.
 pub fn var_result(key: &str) -> Result<String, std::env::VarError> {
-    let (primary, legacy) = key_pair(key);
-    match std::env::var(&primary) {
-        Ok(v) => Ok(v),
-        Err(std::env::VarError::NotPresent) => std::env::var(&legacy),
-        Err(e) => Err(e),
-    }
+    std::env::var(key_name(key))
 }
 
 /// Returns `true` when the resolved variable equals `"1"` (trimmed).
@@ -52,34 +43,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolves_boxon_then_victory_fallback() {
-        let _guard = std::sync::Mutex::new(());
-        // Verify key_pair normalization across prefix variants.
-        assert_eq!(
-            key_pair("BOXON_THIN"),
-            ("BOXON_THIN".to_owned(), "VICTORY_THIN".to_owned())
-        );
-        assert_eq!(
-            key_pair("VICTORY_THIN"),
-            ("BOXON_THIN".to_owned(), "VICTORY_THIN".to_owned())
-        );
-        assert_eq!(
-            key_pair("THIN"),
-            ("BOXON_THIN".to_owned(), "VICTORY_THIN".to_owned())
-        );
+    fn normalizes_boxon_key_name() {
+        assert_eq!(key_name("BOXON_THIN"), "BOXON_THIN");
+        assert_eq!(key_name("THIN"), "BOXON_THIN");
     }
 
     #[test]
-    fn reads_legacy_when_primary_absent() {
-        // Use unique test keys to avoid racing with parallel tests.
-        // SAFETY: unique test-only environment key not shared with other tests.
-        unsafe {
-            std::env::set_var("VICTORY_UNIT_TEST_ENV_ONLY", "legacy_val");
-        }
-        assert_eq!(
-            var("BOXON_UNIT_TEST_ENV_ONLY").as_deref(),
-            Some("legacy_val")
-        );
+    fn reads_boxon_env_var() {
         // SAFETY: unique test-only environment key not shared with other tests.
         unsafe {
             std::env::set_var("BOXON_UNIT_TEST_ENV_ONLY", "primary_val");
@@ -88,10 +58,10 @@ mod tests {
             var("BOXON_UNIT_TEST_ENV_ONLY").as_deref(),
             Some("primary_val")
         );
-        // SAFETY: cleaning up unique test-only environment keys.
+        assert_eq!(var("UNIT_TEST_ENV_ONLY").as_deref(), Some("primary_val"));
+        // SAFETY: cleaning up unique test-only environment key.
         unsafe {
             std::env::remove_var("BOXON_UNIT_TEST_ENV_ONLY");
-            std::env::remove_var("VICTORY_UNIT_TEST_ENV_ONLY");
         }
     }
 }

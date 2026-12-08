@@ -242,15 +242,10 @@ fn parse_env_defaults(contents: &str) -> Vec<(String, String)> {
         let Some((k, v)) = line.split_once('=') else {
             continue;
         };
-        let key = k.trim();
+        let key = k.trim().to_owned();
         if key.is_empty() || key == "ENABLE_VICTORY_PLACED" {
             continue;
         }
-        let key = if let Some(suffix) = key.strip_prefix("VICTORY_") {
-            format!("BOXON_{suffix}")
-        } else {
-            key.to_owned()
-        };
         let mut val = v.trim();
         if (val.starts_with('"') && val.ends_with('"') && val.len() >= 2)
             || (val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2)
@@ -824,9 +819,7 @@ impl LaunchPlan {
                 env.push(("SteamAppId".to_owned(), "0".to_owned()));
             }
             if cfg.backend.eq_ignore_ascii_case("vulkan") {
-                if std::env::var_os("BOXON_VKBACK").is_none()
-                    && std::env::var_os("VICTORY_VKBACK").is_none()
-                {
+                if std::env::var_os("BOXON_VKBACK").is_none() {
                     env.push(("BOXON_VKBACK".to_owned(), "2".to_owned()));
                 }
                 if std::env::var_os("UMEM_LAZY_UNBIND").is_none() {
@@ -1451,8 +1444,7 @@ mod tests {
             Some("/home/user/.local/share/boxon/saves")
         );
         assert!(env_get(&plan.warm_env, "STEAM_COMPAT_DATA_PATH").is_none());
-        if std::env::var_os("BOXON_VKBACK").is_none() && std::env::var_os("VICTORY_VKBACK").is_none()
-        {
+        if std::env::var_os("BOXON_VKBACK").is_none() {
             assert_eq!(env_get(&plan.env, "BOXON_VKBACK").as_deref(), Some("2"));
         }
         if std::env::var_os("WINEDLLOVERRIDES").is_none() {
@@ -1489,10 +1481,6 @@ mod tests {
         assert_eq!(
             env_get(&ov_plan.env, "BOXON_OUTPUT").as_deref(),
             Some("2560x1440")
-        );
-        assert_eq!(
-            env_get(&ov_plan.env, "VICTORY_OUTPUT"),
-            None
         );
         assert_eq!(
             env_get(&ov_plan.env, "VKB_LIVE_LOG").as_deref(),
@@ -1863,7 +1851,7 @@ mod tests {
         let parsed = parse_env_defaults(
             r#"
 # comment
-export VICTORY_OUTPUT=1920x1080
+export BOXON_OUTPUT=1920x1080
 export BOXON_AMBIENT_SPECULAR="0.5,0.6"
 BOXON_THIN='1'
 export ENABLE_VICTORY_PLACED=1
@@ -1903,12 +1891,10 @@ INVALID_LINE
                 .map(|(_, v)| v.clone())
         };
         assert_eq!(env_get("BOXON_OUTPUT").as_deref(), Some("2560x1440"));
-        assert_eq!(env_get("VICTORY_OUTPUT"), None);
         assert_eq!(
             env_get("BOXON_FRAME_INTERVAL_MS").as_deref(),
             Some("16.667")
         );
-        assert_eq!(env_get("VICTORY_FRAME_INTERVAL_MS"), None);
         assert_eq!(
             env_get("VKD3D_SHADER_CACHE_PATH").as_deref(),
             Some("/tmp/compat-data/vkd3d-cache")

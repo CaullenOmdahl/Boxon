@@ -209,13 +209,13 @@ fn ensure_init(s: &mut OverlayState) {
     {
         REFRESH_MB.store(mb.clamp(16, 1024), Ordering::Relaxed);
     }
-    if let Ok(v) = std::env::var("BOXON_UPSCALER").or_else(|_| std::env::var("VICTORY_UPSCALER"))
+    if let Ok(v) = std::env::var("BOXON_UPSCALER")
         && let Ok(k) = v.trim().parse::<u32>()
         && matches!(k, 6 | 7)
     {
         UPSCALER.store(k, Ordering::Relaxed);
     }
-    if let Ok(v) = std::env::var("BOXON_RENDER_SCALE").or_else(|_| std::env::var("VICTORY_RENDER_SCALE"))
+    if let Ok(v) = std::env::var("BOXON_RENDER_SCALE")
         && let Ok(sc) = v.trim().parse::<f32>()
         && (0.5..=1.0).contains(&sc)
     {

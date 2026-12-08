@@ -1,6 +1,6 @@
 //! One tracing setup for every binary.
 //!
-//! Filter with `BOXON_LOG` (falls back to `VICTORY_LOG`, then `RUST_LOG`),
+//! Filter with `BOXON_LOG` (falls back to `RUST_LOG`),
 //! e.g. `BOXON_LOG=boxon_loader=trace,info`. Debug and trace output exist
 //! only in builds with the `diagnostics` feature; a plain release build
 //! logs info and above whatever the filter asks for.

@@ -51,11 +51,11 @@ while (($#)); do
             export BOXON_BACKEND="vulkan"
             ;;
         --fps30)
-            export VICTORY_FRAME_INTERVAL_MS="33"
+            export BOXON_FRAME_INTERVAL_MS="33"
             FPS_HZ="30"
             ;;
         --fps60)
-            export VICTORY_FRAME_INTERVAL_MS="16"
+            export BOXON_FRAME_INTERVAL_MS="16"
             FPS_HZ="60"
             ;;
         --vsync)
@@ -68,9 +68,9 @@ while (($#)); do
             RES="${1#--res=}"
             RES="${RES,,}"
             if is_title_mode "$RES"; then
-                export VICTORY_OUTPUT="$RES"
+                export BOXON_OUTPUT="$RES"
             else
-                echo "[boxon-proxy] WARNING: --res=$RES is not one of the title's modes (1280x720, 1664x936, 1920x1080, 2560x1440, 3840x2160); leaving VICTORY_OUTPUT untouched" >&2
+                echo "[boxon-proxy] WARNING: --res=$RES is not one of the title's modes (1280x720, 1664x936, 1920x1080, 2560x1440, 3840x2160); leaving BOXON_OUTPUT untouched" >&2
             fi
             ;;
         --res)
@@ -81,9 +81,9 @@ while (($#)); do
             shift
             RES="${1,,}"
             if is_title_mode "$RES"; then
-                export VICTORY_OUTPUT="$RES"
+                export BOXON_OUTPUT="$RES"
             else
-                echo "[boxon-proxy] WARNING: --res $RES is not one of the title's modes (1280x720, 1664x936, 1920x1080, 2560x1440, 3840x2160); leaving VICTORY_OUTPUT untouched" >&2
+                echo "[boxon-proxy] WARNING: --res $RES is not one of the title's modes (1280x720, 1664x936, 1920x1080, 2560x1440, 3840x2160); leaving BOXON_OUTPUT untouched" >&2
             fi
             ;;
         --virtual)
@@ -203,16 +203,16 @@ export STEAM_COMPAT_CLIENT_INSTALL_PATH="${STEAM_COMPAT_CLIENT_INSTALL_PATH:-$HO
 export SteamAppId=0
 export BOXON_BACKEND="${BOXON_BACKEND:-vulkan}"
 if [[ "$BOXON_BACKEND" == "vulkan" ]]; then
-    export VICTORY_VKBACK="${VICTORY_VKBACK:-2}"
+    export BOXON_VKBACK="${BOXON_VKBACK:-2}"
     export BOXON_UMEM_SO="${BOXON_UMEM_SO:-$BIN_DIR/libvkback_unix.so}"
 else
-    unset VICTORY_VKBACK || true
+    unset BOXON_VKBACK || true
 fi
 export UMEM_LAZY_UNBIND="${UMEM_LAZY_UNBIND:-0}"
 export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-d3d12,d3d12core,dxgi,d3dcompiler_47=n}"
 export VKD3D_SHADER_CACHE_PATH="${VKD3D_SHADER_CACHE_PATH:-$HOME/.local/share/victory-proton-custom/vkd3d-cache}"
-if [[ -n "$UPSCALER_DEFAULT" && -z "${VICTORY_UPSCALER+x}" ]]; then
-    export VICTORY_UPSCALER="$UPSCALER_DEFAULT"
+if [[ -n "$UPSCALER_DEFAULT" && -z "${BOXON_UPSCALER+x}" ]]; then
+    export BOXON_UPSCALER="$UPSCALER_DEFAULT"
 fi
 export VKB_LIVE_LOG="${VKB_LIVE_LOG:-/tmp/vkback-live-steam/vk.log}"
 export VKB_LIVE_SHOT="${VKB_LIVE_SHOT:-/tmp/vkback-live-steam/shot}"
@@ -235,7 +235,7 @@ if [[ "$VIRTUAL" == "1" ]]; then
         exit 2
     fi
     if [[ -n "$VIRTUAL_RES" && -z "$RES" ]] && is_title_mode "${VW}x${VH}"; then
-        export VICTORY_OUTPUT="${VW}x${VH}"
+        export BOXON_OUTPUT="${VW}x${VH}"
     fi
     if command -v gamescope >/dev/null 2>&1; then
         VIRTUAL_DISPLAY="gamescope windowed ${VW}x${VH}@${VHZ}Hz"
@@ -251,11 +251,11 @@ if [[ "$DRY_RUN" == "1" ]]; then
     echo "EXE=$EXE"
     echo "CONSOLE=$CONSOLE"
     echo "BOXON_BACKEND=$BOXON_BACKEND"
-    echo "VICTORY_VKBACK=${VICTORY_VKBACK:-<unset>}"
+    echo "BOXON_VKBACK=${BOXON_VKBACK:-<unset>}"
     echo "UMEM_LAZY_UNBIND=$UMEM_LAZY_UNBIND"
-    echo "VICTORY_UPSCALER=${VICTORY_UPSCALER:-<unset>}"
-    echo "VICTORY_OUTPUT=${VICTORY_OUTPUT:-<unset>}"
-    echo "VICTORY_FRAME_INTERVAL_MS=${VICTORY_FRAME_INTERVAL_MS:-<unset>}"
+    echo "BOXON_UPSCALER=${BOXON_UPSCALER:-<unset>}"
+    echo "BOXON_OUTPUT=${BOXON_OUTPUT:-<unset>}"
+    echo "BOXON_FRAME_INTERVAL_MS=${BOXON_FRAME_INTERVAL_MS:-<unset>}"
     echo "VKB_PRESENT_MODE=${VKB_PRESENT_MODE:-<unset>}"
     echo "VIRTUAL_DISPLAY=$VIRTUAL_DISPLAY"
     echo "BOXON_UMEM_SO=${BOXON_UMEM_SO:-<unset>}"

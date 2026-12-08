@@ -13,10 +13,10 @@
 //! Both leave out tests (rule 4): files under a `tests/` directory, `tests.rs` files and inline
 //! `#[cfg(test)] mod … { … }` blocks. A variable only tests read is not a toggle.
 //!
-//! A toggle is seen as a string literal `"BOXON_…"`, `"VICTORY_…"`, `"VKB_…"` or `"UMEM_…"` anywhere,
+//! A toggle is seen as a string literal `"BOXON_…"`, `"VKB_…"` or `"UMEM_…"` anywhere,
 //! or the literal name in `env::var("…")`, `env::var_os("…")`, `envc!("…")` or `getenv("…")`. A
 //! variable with another prefix read through a helper (`env("BIG_CARD")`) is not seen: new
-//! toggles take one of the four prefixes.
+//! toggles take one of the three prefixes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 const ROOTS: &[&str] = &["greenfield", "crates/boxon-gpu-vk"];
 const WARN_LINES: usize = 800;
 const FAIL_LINES: usize = 1500;
-const PREFIXES: &[&str] = &["BOXON_", "VICTORY_", "VKB_", "UMEM_"];
+const PREFIXES: &[&str] = &["BOXON_", "VKB_", "UMEM_"];
 const READERS: &[&str] = &["env::var(\"", "env::var_os(\"", "envc!(\"", "getenv(\""];
 /// The kinds a registry entry may have (see the head of toggles.txt).
 const KINDS: &[&str] = &["mode", "debug", "ab", "tune", "path", "test", "external", "gpu", "option"];
@@ -236,15 +236,15 @@ fn line_count_leaves_out_tests() {
 fn toggle_scan_finds_reads() {
     // Built with format! so that this file's own source holds none of the names.
     let text = format!(
-        r#"let a = envc!("{k}A"); std::env::var_os("{h}"); x("{v}B"); y("{bx}C"); z("{v}"); w("{k}lower")"#,
+        r#"let a = envc!("{k}A"); std::env::var_os("{h}"); x("{u}B"); y("{bx}C"); z("{u}"); w("{k}lower")"#,
         k = "VKB_",
-        v = "VICTORY_",
+        u = "UMEM_",
         bx = "BOXON_",
         h = "HO\x4dE"
     );
     let mut m = BTreeMap::new();
     toggles_in(&text, &mut m, "f");
-    assert_eq!(m.keys().cloned().collect::<Vec<_>>(), ["BOXON_C", "HOME", "VICTORY_B", "VKB_A"]);
+    assert_eq!(m.keys().cloned().collect::<Vec<_>>(), ["BOXON_C", "HOME", "UMEM_B", "VKB_A"]);
 }
 
 /// Every vkCmd* on a command buffer that may be a list's goes through the tape (tape.rs): a direct

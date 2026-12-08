@@ -476,6 +476,7 @@ mod tests {
                 byte_offset: 32,
                 shift: 5,
             }],
+            half_views: Vec::new(),
             kept_per_lane: None,
         }
     }

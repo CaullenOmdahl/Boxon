@@ -2,7 +2,7 @@
 name: boxon-fast-loop
 description: >-
   Accelerated build, visual validation, bisect, and benchmarking workflow for
-  Boxon/Victory (`vkback`, `umem`, `boxon`, `vkshader`). Load whenever running
+  Boxon (`vkback`, `umem`, `boxon`, `vkshader`). Load whenever running
   iterative optimization loops, patchwork, visual/texture debugging, regression
   bisection, or benchmark sweeps.
 ---

@@ -1,4 +1,4 @@
-# Victory / Boxon Agent Instructions
+# Boxon Agent Instructions
 
 1. **Asset Policy (Rule #1):** Strictly follow [docs/asset-policy.md](docs/asset-policy.md). Never place third-party title names, proprietary binary names/paths, screenshots, captures, or raw assets in any tracked file, doc, or test.
 2. **Accelerated Loops & Visual Verification:** Whenever running iterative optimization loops, patchwork, visual/texture debugging, regression bisection, or benchmarks, read and follow [.agents/skills/boxon-fast-loop/SKILL.md](.agents/skills/boxon-fast-loop/SKILL.md).

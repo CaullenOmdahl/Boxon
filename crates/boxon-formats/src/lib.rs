@@ -16,23 +16,12 @@ pub mod xvc;
 
 #[cfg(test)]
 pub(crate) fn env_var(key: &str) -> Result<String, std::env::VarError> {
-    let suffix = key
-        .strip_prefix("BOXON_")
-        .or_else(|| key.strip_prefix("VICTORY_"))
-        .unwrap_or(key);
-    match std::env::var(format!("BOXON_{suffix}")) {
-        Ok(v) => Ok(v),
-        Err(std::env::VarError::NotPresent) => std::env::var(format!("VICTORY_{suffix}")),
-        Err(e) => Err(e),
-    }
+    let suffix = key.strip_prefix("BOXON_").unwrap_or(key);
+    std::env::var(format!("BOXON_{suffix}"))
 }
 
 #[cfg(test)]
 pub(crate) fn env_var_os(key: &str) -> Option<std::ffi::OsString> {
-    let suffix = key
-        .strip_prefix("BOXON_")
-        .or_else(|| key.strip_prefix("VICTORY_"))
-        .unwrap_or(key);
+    let suffix = key.strip_prefix("BOXON_").unwrap_or(key);
     std::env::var_os(format!("BOXON_{suffix}"))
-        .or_else(|| std::env::var_os(format!("VICTORY_{suffix}")))
 }

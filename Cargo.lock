@@ -4385,6 +4385,7 @@ dependencies = [
  "ash",
  "blake3",
  "boxon-formats",
+ "boxon-vkshader",
  "frame",
  "libc",
  "memchr",
