@@ -29,32 +29,32 @@
 
 | Preset | Mean | Median (p50) | p95 | p99 | 1% Low | VRAM |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Bare** | **`12.5 FPS`** (`80.3 ms`) | **`17.8 FPS`** (`56.2 ms`) | `234.0 ms` | `337.4 ms` | **`2.47 FPS`** (`404.9 ms`) | `7.3 / 14.4 GB` |
-| **Series S** | **`25.0 FPS`** (`40.1 ms`) | **`25.2 FPS`** (`39.6 ms`) | `47.5 ms` | `53.7 ms` | **`13.60 FPS`** (`73.5 ms`) | `8.4 / 14.2 GB` |
-| **Series X** | **`16.5 FPS`** (`60.6 ms`) | **`16.5 FPS`** (`60.5 ms`) | `78.9 ms` | `86.3 ms` | **`9.95 FPS`** (`100.5 ms`) | `13.4 / 14.1 GB` |
-| **Max** | **`15.8 FPS`** (`63.5 ms`) | **`15.8 FPS`** (`63.2 ms`) | `79.3 ms` | `93.5 ms` | **`10.19 FPS`** (`98.1 ms`) | `13.5 / 14.1 GB` |
+| **Bare** | **`22.0 FPS`** (`45.4 ms`) | **`22.6 FPS`** (`44.3 ms`) | `58.4 ms` | `69.0 ms` | **`11.47 FPS`** (`87.2 ms`) | `7.2 / 14.2 GB` |
+| **Series S** | **`23.3 FPS`** (`42.8 ms`) | **`23.7 FPS`** (`42.2 ms`) | `53.4 ms` | `61.3 ms` | **`13.24 FPS`** (`75.5 ms`) | `8.6 / 14.2 GB` |
+| **Series X** | **`11.7 FPS`** (`85.8 ms`) | **`12.0 FPS`** (`83.1 ms`) | `129.8 ms` | `165.9 ms` | **`5.29 FPS`** (`189.0 ms`) | `12.7 / 14.1 GB` |
+| **Max** | **`14.2 FPS`** (`70.3 ms`) | **`15.0 FPS`** (`66.7 ms`) | `105.4 ms` | `116.7 ms` | **`7.70 FPS`** (`129.9 ms`) | `12.7 / 14.1 GB` |
 
-`≤1.3 s` warm PSO cache · `≤0.1 s` shader stalls · `0` dropped lists
+`≤2.3 s` warm PSO cache · `≤0.1 s` shader stalls · `0` dropped lists
 
 ### Frame Time Breakdown (Series X)
 
 ```mermaid
 xychart-beta
-    title "Steady 60-Frame Budget (60.5 ms/f median)"
+    title "Steady 60-Frame Budget (83.1 ms/f median)"
     x-axis ["GPU / Sync", "Descriptor Slots", "List Recording", "Texture Refills", "Present / Signal"]
-    y-axis "ms per frame" 0 --> 30
-    bar [26.9, 18.1, 10.3, 1.2, 4.0]
+    y-axis "ms per frame" 0 --> 45
+    bar [41.2, 25.1, 10.5, 1.5, 4.8]
 ```
 
 | Stage | ms / frame | Share | Subsystem |
 | :--- | :--- | :--- | :--- |
-| **GPU / Sync / Title** | **`26.9 ms`** | `44.5%` | RADV GPU execution & frame pacing |
-| **Descriptor Slots** | **`18.1 ms`** | `29.9%` | `SlotPrepPool` prep, `commit`, `fast_serial` |
-| **List Recording** | **`10.3 ms`** | `17.0%` | `execpar` Stage 1–3 list translation |
-| **Texture Refills** | **`1.2 ms`** | `2.0%` | `TexWatch` write-watch + `refresh_dirty` |
-| **Present / Signal / Other** | **`4.0 ms`** | `6.6%` | Swapchain blit, `vkQueuePresent`, `Signal` |
+| **GPU / Sync / Title** | **`41.2 ms`** | `49.6%` | RADV GPU execution & frame pacing |
+| **Descriptor Slots** | **`25.1 ms`** | `30.2%` | `SlotPrepPool` prep, `commit`, `fast_serial` |
+| **List Recording** | **`10.5 ms`** | `12.6%` | `execpar` Stage 1–3 list translation |
+| **Texture Refills** | **`1.5 ms`** | `1.8%` | `TexWatch` write-watch + `refresh_dirty` |
+| **Present / Signal / Other** | **`4.8 ms`** | `5.8%` | Swapchain blit, `vkQueuePresent`, `Signal` |
 
-Overlapped off-thread work (outside `vkback-live` critical path): `liststage` `17.2 ms/f` · `descjob` `6.8 ms/f` · `tape` replay `3.2 ms/f`
+Overlapped off-thread work (outside `vkback-live` critical path): `liststage` `22.5 ms/f` · `descjob` `9.0 ms/f` · `tape` replay `4.1 ms/f`
 
 ### Benchmark Preset Standards
 
