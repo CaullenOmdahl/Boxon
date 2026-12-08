@@ -546,19 +546,14 @@ impl VulkanBackend {
                 }
                 // The image begins above the view's first level (`Img::base`).
                 // #161: Distinguish intentional `mip_drop` / `max_tex_dim` / `shadow_scale`
-                // truncation from transient streaming `hold_lower`: if `first >= held_from`,
+                // truncation from transient streaming `hold_lower`: if `first >= held`,
                 // the top levels were permanently dropped by user preset settings and will
                 // never arrive, so clamp the view to `img.base` instead of returning null and
                 // retrying in an infinite per-frame loop.
                 Err(NoRange::BelowBase) => {
                     let held = self.held_from.get(&resource).copied().unwrap_or(0);
-                    if let Some((vty, first, count, vlayer, vlayers)) = viewdesc::range(srv, desc, img.mips + img.base, img.layers)
-                        && first >= held
-                        && img.base > held
-                    {
-                        let end = first.saturating_add(count);
-                        let clamped_mips = end.saturating_sub(img.base).clamp(1, img.mips);
-                        (vty, 0, clamped_mips, vlayer, vlayers)
+                    if let Some(clamped) = clamp_below_base(srv, desc, img, held) {
+                        clamped
                     } else {
                         let (base, first) = (img.base, viewdesc::range(srv, desc, img.mips + img.base, img.layers).map_or(0, |r| r.1));
                         self.note("view starts below its image's first level (null until the image has that level)", || format!("{resource:#x} view from {first}, image from {base}"));
@@ -929,6 +924,7 @@ impl VulkanBackend {
             let (image, depth, key, clamped) = resolve_srv_key(
                 &self.images,
                 &self.life.partial_min_lod,
+                &self.held_from,
                 self.d.min_lod,
                 resource,
                 desc,
@@ -940,7 +936,8 @@ impl VulkanBackend {
             if img.depth {
                 return None;
             }
-            let (ty, mip, mips, layer, layers) = view_range(false, desc, &img).ok()?;
+            let held = self.held_from.get(&resource).copied().unwrap_or(0);
+            let (ty, mip, mips, layer, layers) = view_range_or_clamped(false, desc, &img, held)?;
             let key = ViewKey { image: img.image, ty, fmt: img.fmt, mip, mips, layer, layers, min_lod: 0, comps: viewdesc::components(false, desc, img.depth) };
             let key = self.uav_key(key, img.fmt, &img.desc)?;
             let view = self.view_for(key, img.depth, false).ok()?;
@@ -1246,17 +1243,54 @@ pub(crate) fn watch_sh_tex_off(watch_active: bool) -> bool {
     !watch_active && !*WATCH_SH_TEX.get_or_init(|| crate::envc!("VKB_WATCH_SHADER").is_ok())
 }
 
+/// Clamps a `NoRange::BelowBase` view range to `img.base` when top mip levels were dropped
+/// by preset configuration (`mip_drop`/`max_tex_dim`/`shadow_scale`, i.e. `first >= held && img.base > held`).
+#[inline]
+pub(crate) fn clamp_below_base(
+    srv: bool,
+    desc: &[u32; 10],
+    img: &Img,
+    held: u32,
+) -> Option<(vk::ImageViewType, u32, u32, u32, u32)> {
+    let (vty, first, count, vlayer, vlayers) = viewdesc::range(srv, desc, img.mips + img.base, img.layers)?;
+    if first >= held && img.base > held {
+        let end = first.saturating_add(count);
+        let clamped_mips = end.saturating_sub(img.base).clamp(1, img.mips);
+        Some((vty, 0, clamped_mips, vlayer, vlayers))
+    } else {
+        None
+    }
+}
+
+/// Resolves a view's mip/layer range relative to `img.base`, clamping `BelowBase` views when top
+/// mips were dropped by preset settings rather than transiently held back by streaming.
+#[inline]
+pub(crate) fn view_range_or_clamped(
+    srv: bool,
+    desc: &[u32; 10],
+    img: &Img,
+    held: u32,
+) -> Option<(vk::ImageViewType, u32, u32, u32, u32)> {
+    match view_range(srv, desc, img) {
+        Ok(r) => Some(r),
+        Err(NoRange::BelowBase) => clamp_below_base(srv, desc, img, held),
+        Err(NoRange::Dimension) => None,
+    }
+}
+
 /// Read-only SRV view key resolution used by both [`VulkanBackend::write_existing_texture_slot`]
 /// and parallel slot preparation (`live/slots.rs`).
 pub(crate) fn resolve_srv_key(
     images: &HashMap<u64, Img>,
     partial_min_lod: &std::collections::HashMap<vk::Image, u32>,
+    held_from: &HashMap<u64, u32>,
     min_lod_supported: bool,
     resource: u64,
     desc: &[u32; 10],
 ) -> Option<(vk::Image, bool, ViewKey, bool)> {
     let &img = images.get(&resource)?;
-    let (ty, mut mip, mut mips, layer, layers) = view_range(true, desc, &img).ok()?;
+    let held = held_from.get(&resource).copied().unwrap_or(0);
+    let (ty, mut mip, mut mips, layer, layers) = view_range_or_clamped(true, desc, &img, held)?;
     let orig_mip = mip;
     let vfmt = if desc[0] == 0 || img.depth { img.fmt } else { fmt::dxgi(desc[0], false).map_or(img.fmt, |f| f.0) };
     let mut min_lod = 0;
@@ -1287,11 +1321,12 @@ pub(crate) fn resolve_existing_srv_view(
     images: &HashMap<u64, Img>,
     views: &HashMap<ViewKey, vk::ImageView>,
     partial_min_lod: &std::collections::HashMap<vk::Image, u32>,
+    held_from: &HashMap<u64, u32>,
     min_lod_supported: bool,
     resource: u64,
     desc: &[u32; 10],
 ) -> Option<(vk::Image, vk::ImageView, bool)> {
-    let (image, _depth, key, clamped) = resolve_srv_key(images, partial_min_lod, min_lod_supported, resource, desc)?;
+    let (image, _depth, key, clamped) = resolve_srv_key(images, partial_min_lod, held_from, min_lod_supported, resource, desc)?;
     let &view = views.get(&key)?;
     Some((image, view, clamped))
 }
@@ -1303,6 +1338,7 @@ pub(crate) fn resolve_existing_uav_view(
     phys: vk::PhysicalDevice,
     images: &HashMap<u64, Img>,
     views: &HashMap<ViewKey, vk::ImageView>,
+    held_from: &HashMap<u64, u32>,
     resource: u64,
     desc: &[u32; 10],
 ) -> Option<(vk::Image, vk::ImageView)> {
@@ -1310,7 +1346,8 @@ pub(crate) fn resolve_existing_uav_view(
     if img.depth {
         return None;
     }
-    let (ty, mip, mips, layer, layers) = view_range(false, desc, &img).ok()?;
+    let held = held_from.get(&resource).copied().unwrap_or(0);
+    let (ty, mip, mips, layer, layers) = view_range_or_clamped(false, desc, &img, held)?;
     let key = ViewKey {
         image: img.image,
         ty,
@@ -1383,5 +1420,54 @@ mod tests {
         // 35 with the three destroyed-resource stale-descriptor exits (`was_destroyed`: `Exit::Final`).
         assert_eq!(returns, 35, "write_slot's returns changed: name the new exit and update this count");
         assert_eq!(body.matches("Exit::Retry").count(), 10, "the exits tried again");
+    }
+
+    fn test_img(base: u32, mips: u32) -> Img {
+        Img {
+            image: vk::Image::null(),
+            mem: vk::DeviceMemory::null(),
+            desc: ResourceDesc {
+                dimension: 3,
+                alignment: 0,
+                width: 256,
+                height: 256,
+                depth_or_array: 1,
+                mips: (mips + base) as u16,
+                format: 28,
+                samples: 1,
+                quality: 0,
+                layout: 0,
+                flags: 0,
+            },
+            fmt: vk::Format::R8G8B8A8_UNORM,
+            bpp: 4,
+            layers: 1,
+            mips,
+            depth: false,
+            base,
+        }
+    }
+
+    #[test]
+    fn view_range_or_clamped_clamps_preset_mip_drop_below_base() {
+        // Texture2D SRV: dim=4, most_detailed=0 (word 4), levels=u32::MAX (word 5).
+        let img = test_img(2, 6);
+        let desc = [28, 4, 0, 0, 0, u32::MAX, 0, 0, 0, 0];
+        assert_eq!(view_range_or_clamped(true, &desc, &img, 0), Some((vk::ImageViewType::TYPE_2D, 0, 6, 0, 1)));
+    }
+
+    #[test]
+    fn view_range_or_clamped_rejects_transient_held_below_base() {
+        // Streaming hold_lower: held=2, view wants first=0 (< held), so fast path must bail out to retry.
+        let img = test_img(2, 6);
+        let desc = [28, 4, 0, 0, 0, u32::MAX, 0, 0, 0, 0];
+        assert_eq!(view_range_or_clamped(true, &desc, &img, 2), None);
+    }
+
+    #[test]
+    fn view_range_or_clamped_preserves_normal_in_range_view() {
+        let img = test_img(2, 6);
+        let desc = [28, 4, 0, 0, 3, 2, 0, 0, 0, 0];
+        assert_eq!(view_range_or_clamped(true, &desc, &img, 0), Some((vk::ImageViewType::TYPE_2D, 1, 2, 0, 1)));
     }
 }

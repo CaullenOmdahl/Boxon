@@ -773,7 +773,7 @@ pub(super) fn prepare_slots_chunk_into(snap: &SlotPrepSnap<'_>, slots: &[SlotRea
                             && let Some((image, view, clamped)) = crate::slotwrite::resolve_existing_srv_view(
                                 snap.images,
                                 snap.views,
-                                snap.partial_min_lod,
+                                snap.partial_min_lod, snap.held_from,
                                 snap.min_lod_supported,
                                 pid,
                                 desc,
@@ -899,7 +899,7 @@ pub(super) fn prepare_slots_chunk_into(snap: &SlotPrepSnap<'_>, slots: &[SlotRea
                     && let Some((image, view, clamped)) = crate::slotwrite::resolve_existing_srv_view(
                         snap.images,
                         snap.views,
-                        snap.partial_min_lod,
+                        snap.partial_min_lod, snap.held_from,
                         snap.min_lod_supported,
                         *resource,
                         d,
@@ -992,7 +992,7 @@ pub(super) fn prepare_slots_chunk_into(snap: &SlotPrepSnap<'_>, slots: &[SlotRea
                             instance,
                             snap.phys,
                             snap.images,
-                            snap.views,
+                            snap.views, snap.held_from,
                             pid,
                             desc,
                         ) {
@@ -1042,7 +1042,7 @@ pub(super) fn prepare_slots_chunk_into(snap: &SlotPrepSnap<'_>, slots: &[SlotRea
                         instance,
                         snap.phys,
                         snap.images,
-                        snap.views,
+                        snap.views, snap.held_from,
                         *resource,
                         d,
                     )
