@@ -527,6 +527,33 @@ fn subobject(kind: u32) -> Option<(usize, Option<&'static str>)> {
     }
 }
 
+/// Actual unpadded byte size of a stream subobject (type dword included).
+/// `D3D12_BLEND_DESC` (`kind == 8`, 328 B) and `DXGI_SAMPLE_DESC` (`kind == 17`, 8 B)
+/// are 4-byte aligned, so when final in a stream they may omit the trailing 4-byte pad.
+fn subobject_data_size(kind: u32, padded_size: usize) -> usize {
+    match kind {
+        8 => 332,
+        17 => 12,
+        _ => padded_size,
+    }
+}
+
+/// Validates that a subobject at `at` fits within `total` bytes and returns the next offset.
+fn subobject_end(at: usize, padded_size: usize, data_size: usize, total: usize) -> Option<usize> {
+    let data_end = at.checked_add(data_size)?;
+    if data_end > total {
+        return None;
+    }
+    let padded_end = at.checked_add(padded_size)?;
+    if padded_end <= total {
+        Some(padded_end)
+    } else if data_end == total {
+        Some(total)
+    } else {
+        None
+    }
+}
+
 /// Device method: a pipeline from a stream; the shaders are kept, and the
 /// graphics state for the host pipeline.
 pub(crate) extern "system" fn create_stream(
@@ -557,8 +584,20 @@ pub(crate) extern "system" fn create_stream(
             );
             break;
         };
+        let data_size = subobject_data_size(kind, size);
+        let Some(next) = subobject_end(at, size, data_size, desc.size) else {
+            tracing::warn!(
+                kind,
+                at,
+                size,
+                data_size,
+                total = desc.size,
+                "pipeline subobject truncated past stream end; the rest is ignored"
+            );
+            break;
+        };
         if let Some(stage) = stage {
-            // SAFETY: a shader subobject has its bytecode at +8.
+            // SAFETY: a shader subobject has its bytecode at +8 and `next <= desc.size`.
             let code = unsafe { &*desc.stream.add(at + 8).cast::<Bytecode>() };
             shaders.extend(copy(stage, code));
         }
@@ -567,7 +606,7 @@ pub(crate) extern "system" fn create_stream(
         unsafe {
             graphics.read(kind, desc.stream.add(at))
         };
-        at += size;
+        at = next;
     }
     #[cfg(windows)]
     let graphics = (!shaders.iter().any(|s| s.stage == "compute")).then(|| Box::new(graphics));
@@ -736,5 +775,30 @@ mod tests {
         assert_eq!(shaders(p), [("compute", cs.to_vec())]);
         #[cfg(windows)]
         assert!(pipeline(p).host.graphics.is_none());
+    }
+
+    #[test]
+    fn subobject_bounds_rejects_truncation_and_accepts_unpadded_tail() {
+        // Truncated shader subobject (16 bytes left, needs 24): rejected cleanly.
+        assert_eq!(subobject_end(0, 24, subobject_data_size(1, 24), 16), None);
+        // Final unpadded BLEND_DESC (kind 8: 332 data vs 336 padded) and SAMPLE_DESC (kind 17: 12 vs 16).
+        assert_eq!(subobject_end(0, 336, subobject_data_size(8, 336), 332), Some(332));
+        assert_eq!(subobject_end(0, 16, subobject_data_size(17, 16), 12), Some(12));
+        // Partial tail padding (data_end < total < padded_end) is rejected.
+        assert_eq!(subobject_end(0, 16, subobject_data_size(17, 16), 14), None);
+        // Padded mid-stream subobject advances by padded_size.
+        assert_eq!(subobject_end(0, 16, subobject_data_size(17, 16), 32), Some(16));
+        assert_eq!(subobject_end(0, 336, subobject_data_size(8, 336), 360), Some(336));
+
+        // End-to-end: truncated shader subobject in create_stream yields 0 shaders without OOB.
+        let mut trunc = vec![0u8; 16];
+        trunc[0..4].copy_from_slice(&6u32.to_le_bytes()); // compute shader needs 24 bytes
+        let desc = StreamDesc {
+            size: trunc.len(),
+            stream: trunc.as_ptr(),
+        };
+        let mut p = std::ptr::null();
+        assert_eq!(create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p), S_OK);
+        assert!(shaders(p).is_empty());
     }
 }

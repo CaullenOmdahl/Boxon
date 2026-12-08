@@ -60,12 +60,13 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
         }
         // SAFETY: writable now, and no title code runs yet.
         let code = unsafe { std::slice::from_raw_parts_mut(start as *mut u8, len) };
-        patched += patch(code, start, thunks);
+        let res = patch(code, start, thunks);
         // SAFETY: restoring the protection we changed; flushing our own code.
         unsafe {
             VirtualProtect(start as _, len, old, &mut old);
             FlushInstructionCache(GetCurrentProcess(), start as _, len);
         }
+        patched += res?;
     }
     // SAFETY: see `index_at`; `.data` is writable.
     unsafe { index_at.write(0) };
@@ -74,9 +75,10 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
 }
 
 /// Rewrites each `mov r64, gs:[0x58]` in `code` (at address `at`) as
-/// `call thunks[r]; nop4`. `thunks` must be within 2 GiB of `code`.
-fn patch(code: &mut [u8], at: usize, thunks: usize) -> usize {
-    let mut count = 0;
+/// `call thunks[r]; nop4`. Fails without modifying `code` if any thunk sits
+/// outside `rel32` reach (`±2 GiB`).
+fn patch(code: &mut [u8], at: usize, thunks: usize) -> Result<usize> {
+    let mut sites: Vec<(usize, i32)> = Vec::new();
     let mut i = 0;
     // The scan jumps between offsets that start like a load instead of
     // testing the whole pattern at every byte.
@@ -95,17 +97,25 @@ fn patch(code: &mut [u8], at: usize, thunks: usize) -> usize {
             && c[4..] == [0x25, 0x58, 0, 0, 0]
             && reg != 4
         {
-            let rel = (thunks + reg * THUNK_SIZE) as i64 - (at + i + 5) as i64;
-            code[i] = 0xE8;
-            code[i + 1..i + 5].copy_from_slice(&(rel as i32).to_le_bytes());
-            code[i + 5..i + 9].copy_from_slice(&[0x0F, 0x1F, 0x40, 0x00]);
-            count += 1;
+            let target = thunks.wrapping_add(reg * THUNK_SIZE);
+            let next_ip = at.wrapping_add(i + 5);
+            let rel = (target as i128) - (next_ip as i128);
+            let Ok(rel32) = i32::try_from(rel) else {
+                bail!("static TLS thunk {target:#x} out of rel32 reach from {next_ip:#x}");
+            };
+            sites.push((i, rel32));
             i += LOAD_LEN;
         } else {
             i += 1;
         }
     }
-    count
+    for (i, rel32) in &sites {
+        let i = *i;
+        code[i] = 0xE8;
+        code[i + 1..i + 5].copy_from_slice(&rel32.to_le_bytes());
+        code[i + 5..i + 9].copy_from_slice(&[0x0F, 0x1F, 0x40, 0x00]);
+    }
+    Ok(sites.len())
 }
 
 /// The `gs` segment prefix that starts every TLS-array load.
@@ -311,7 +321,7 @@ mod tests {
                 // is covered.
                 let shift = round % 8;
                 let (mut fast, mut slow) = (code.clone(), code.clone());
-                let n = patch(&mut fast[shift.min(len)..], at, thunks);
+                let n = patch(&mut fast[shift.min(len)..], at, thunks).unwrap();
                 let m = patch_bytewise(&mut slow[shift.min(len)..], at, thunks);
                 assert_eq!((n, &fast), (m, &slow), "len {len} round {round}");
                 patched += n;
@@ -327,9 +337,22 @@ mod tests {
         code.extend([GS, GS]);
         code.extend(load);
         let (mut fast, mut slow) = (code.clone(), code);
-        assert_eq!(patch(&mut fast, at, thunks), 4);
+        assert_eq!(patch(&mut fast, at, thunks).unwrap(), 4);
         assert_eq!(patch_bytewise(&mut slow, at, thunks), 4);
         assert_eq!(fast, slow);
+    }
+
+    #[test]
+    fn out_of_reach_thunk_errors_without_modifying_code() {
+        let load = [GS, 0x48, 0x8B, 0x04, 0x25, 0x58, 0, 0, 0];
+        let mut code = load.to_vec();
+        let orig = code.clone();
+        // > i32::MAX away
+        assert!(patch(&mut code, 0x1_0000_0000, 0x2_0000_0000).is_err());
+        assert_eq!(code, orig);
+        // < i32::MIN away
+        assert!(patch(&mut code, 0x3_0000_0000, 0x1_0000_0000).is_err());
+        assert_eq!(code, orig);
     }
 
     /// `cargo test -p boxon-loader --release -- --ignored --nocapture
@@ -360,7 +383,7 @@ mod tests {
                 (times.into_iter().fold(f64::MAX, f64::min), out)
             };
             let (old, a) = best(patch_bytewise);
-            let (new, b) = best(patch);
+            let (new, b) = best(|c, a, t| patch(c, a, t).unwrap());
             assert_eq!(a, b);
             println!(
                 "{name:6} {mib:4} MiB, {:6} loads: bytewise {:8.3} ms, candidate search {:8.3} ms, {:5.1}x",
@@ -395,7 +418,7 @@ mod tests {
             // SAFETY: the page is ours and writable.
             let bytes = unsafe { std::slice::from_raw_parts_mut(page, code.len()) };
             bytes.copy_from_slice(&code);
-            assert_eq!(patch(bytes, page as usize, thunks), 1);
+            assert_eq!(patch(bytes, page as usize, thunks).unwrap(), 1);
             let mut old = 0;
             // SAFETY: our page, made executable to run the patched code.
             unsafe { VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut old) };

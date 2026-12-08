@@ -118,17 +118,33 @@ impl Port {
         port
     }
 
-    fn submit(&self, task: Task) {
+    fn submit(&self, terminated: &AtomicBool, task: Task) -> bool {
         match self.mode {
-            Mode::Immediate => task.run(false),
-            Mode::ThreadPool => POOL.submit(task),
+            Mode::Immediate => {
+                if terminated.load(Ordering::Acquire) {
+                    return false;
+                }
+                task.run(false);
+                true
+            }
+            Mode::ThreadPool => {
+                if terminated.load(Ordering::Acquire) {
+                    return false;
+                }
+                POOL.submit(task);
+                true
+            }
             Mode::Manual | Mode::Serialized => {
                 {
                     let mut tasks = lock(&self.tasks);
+                    if terminated.load(Ordering::Acquire) {
+                        return false;
+                    }
                     tasks.push_back(task);
                     self.pending.fetch_add(1, Ordering::Release);
                 }
                 self.ready.notify_one();
+                true
             }
         }
     }
@@ -237,21 +253,27 @@ impl Queue {
             return E_ABORT;
         }
         if delay_ms == 0 {
-            self.deliver(port, task);
+            if !self.deliver(port, task) {
+                return E_ABORT;
+            }
         } else {
             let queue = self.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(delay_ms.into()));
-                queue.deliver(port, task);
+                if !queue.deliver(port, task) {
+                    task.run(true);
+                }
             });
         }
         S_OK
     }
 
-    fn deliver(self: &Arc<Self>, port: u32, task: Task) {
-        self.ports[port as usize].submit(task);
+    fn deliver(self: &Arc<Self>, port: u32, task: Task) -> bool {
+        if !self.ports[port as usize].submit(&self.terminated, task) {
+            return false;
+        }
         if self.monitor_count.load(Ordering::Acquire) == 0 {
-            return;
+            return true;
         }
         // Copied out: a monitor may unregister itself.
         let mut inline = [(0usize, 0usize); 8];
@@ -281,6 +303,7 @@ impl Queue {
                 callback(context as *mut c_void, Arc::as_ptr(self), port);
             }
         }
+        true
     }
 }
 
@@ -829,17 +852,21 @@ pub fn pending_with(
 ) -> HRESULT {
     type Data = Mutex<(Option<Box<dyn FnOnce() -> Result<Vec<u8>, HRESULT> + Send>>, Vec<u8>)>;
     extern "system" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
-        // SAFETY: the runtime passes valid provider data; the context is the
-        // boxed state until cleanup frees it.
+        // SAFETY: the runtime passes valid provider data; the context is an
+        // `Arc<Data>` raw pointer until cleanup drops its reference.
         let data = unsafe { &*data };
         let state = data.context.cast::<Data>();
         match op {
-            // SAFETY: boxed in `pending_with`; nothing runs after cleanup.
-            OP_CLEANUP => drop(unsafe { Box::from_raw(state) }),
+            // SAFETY: created via `Arc::into_raw` in `pending_with`.
+            OP_CLEANUP => drop(unsafe { Arc::from_raw(state) }),
             OP_BEGIN => {
-                // SAFETY: as above; cleanup waits for completion.
-                let work = unsafe { &*state }.lock().unwrap_or_else(|e| e.into_inner()).0.take();
-                let (block, state) = (data.block as usize, state as usize);
+                // SAFETY: borrow `Arc` without dropping the provider's reference.
+                let arc = unsafe {
+                    Arc::increment_strong_count(state);
+                    Arc::from_raw(state)
+                };
+                let work = arc.lock().unwrap_or_else(|e| e.into_inner()).0.take();
+                let block = data.block as usize;
                 std::thread::spawn(move || {
                     let result = work.map_or(Err(E_ABORT), |work| work());
                     let (hr, len) = match &result {
@@ -847,10 +874,9 @@ pub fn pending_with(
                         Err(hr) => (*hr, 0),
                     };
                     if let Ok(bytes) = result {
-                        // SAFETY: the call is pending, so its state lives.
-                        let state = unsafe { &*(state as *const Data) };
-                        state.lock().unwrap_or_else(|e| e.into_inner()).1 = bytes;
+                        arc.lock().unwrap_or_else(|e| e.into_inner()).1 = bytes;
                     }
+                    drop(arc);
                     XAsyncComplete(block as *mut AsyncBlock, hr, len);
                 });
             }
@@ -865,12 +891,12 @@ pub fn pending_with(
         }
         S_OK
     }
-    let state: Box<Data> = Box::new(Mutex::new((Some(Box::new(work)), Vec::new())));
-    let context = Box::into_raw(state);
-    let hr = XAsyncBegin(block, context.cast(), identity, std::ptr::null(), Some(provider));
+    let state: Arc<Data> = Arc::new(Mutex::new((Some(Box::new(work)), Vec::new())));
+    let context = Arc::into_raw(state);
+    let hr = XAsyncBegin(block, context.cast_mut().cast(), identity, std::ptr::null(), Some(provider));
     if hr < 0 {
         // SAFETY: refused before the call existed; still ours.
-        drop(unsafe { Box::from_raw(context) });
+        drop(unsafe { Arc::from_raw(context) });
     }
     hr
 }
@@ -1333,5 +1359,47 @@ mod tests {
             E_ABORT
         );
         XTaskQueueCloseHandle(q);
+    }
+
+    #[test]
+    fn pending_with_and_terminate_race_free_across_dispatch_modes() {
+        for mode in [0u32, 1, 2, 3] {
+            let mut q = std::ptr::null();
+            assert_eq!(XTaskQueueCreate(mode, mode, &mut q), S_OK);
+            let mut blocks: Vec<Box<AsyncBlock>> = (0..8)
+                .map(|_| {
+                    Box::new(AsyncBlock {
+                        queue: q,
+                        context: std::ptr::null_mut(),
+                        callback: None,
+                        internal: [0; 4],
+                    })
+                })
+                .collect();
+            for block in &mut blocks {
+                let b_ptr: *mut AsyncBlock = &mut **block;
+                let _ = pending_with(b_ptr, std::ptr::null(), || {
+                    std::thread::sleep(Duration::from_millis(2));
+                    Ok(vec![1u8, 2, 3, 4])
+                });
+            }
+            assert_eq!(
+                XTaskQueueTerminate(q, true, std::ptr::null_mut(), None),
+                S_OK
+            );
+            // Allow spawned pending_with worker threads to finish cleanly without UAF.
+            std::thread::sleep(Duration::from_millis(15));
+            for block in &mut blocks {
+                let mut out = [0u8; 4];
+                let _ = XAsyncGetResult(
+                    &mut **block,
+                    std::ptr::null(),
+                    out.len(),
+                    out.as_mut_ptr().cast(),
+                    std::ptr::null_mut(),
+                );
+            }
+            XTaskQueueCloseHandle(q);
+        }
     }
 }

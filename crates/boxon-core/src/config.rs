@@ -1,8 +1,7 @@
 //! Where the user's files live.
 //!
 //! Resolution order for each value: `BOXON_*` environment variable,
-//! `VICTORY_*` legacy environment variable, then the config file
-//! (`BOXON_CONFIG`, `VICTORY_CONFIG`, `./boxon.toml`, else `./victory.toml`),
+//! then the config file (`BOXON_CONFIG`, `./boxon.toml`),
 //! then the default. See `boxon.example.toml` at the repository root.
 
 use std::path::{Path, PathBuf};
@@ -69,16 +68,8 @@ impl Config {
     pub fn load() -> Result<Self> {
         let explicit = std::env::var_os("BOXON_CONFIG")
             .filter(|v| !v.is_empty())
-            .or_else(|| std::env::var_os("VICTORY_CONFIG").filter(|v| !v.is_empty()))
             .map(PathBuf::from);
-        let path = explicit.clone().unwrap_or_else(|| {
-            let boxon = PathBuf::from("boxon.toml");
-            if boxon.is_file() {
-                boxon
-            } else {
-                PathBuf::from("victory.toml")
-            }
-        });
+        let path = explicit.clone().unwrap_or_else(|| PathBuf::from("boxon.toml"));
         let file = if path.is_file() {
             let text = std::fs::read_to_string(&path)
                 .with_context(|| format!("reading {}", path.display()))?;
@@ -100,13 +91,8 @@ impl Config {
             None => (None, FileConfig::default()),
         };
         let env = |k: &str| {
-            let suffix = k
-                .strip_prefix("BOXON_")
-                .or_else(|| k.strip_prefix("VICTORY_"))
-                .unwrap_or(k);
-            std::env::var_os(format!("BOXON_{suffix}"))
-                .filter(|v| !v.is_empty())
-                .or_else(|| std::env::var_os(format!("VICTORY_{suffix}")).filter(|v| !v.is_empty()))
+            let suffix = k.strip_prefix("BOXON_").unwrap_or(k);
+            std::env::var_os(format!("BOXON_{suffix}")).filter(|v| !v.is_empty())
         };
         let mut cfg = Self::resolve(parsed.paths, source, env)?;
         cfg.gpu = resolve_gpu(parsed.gpu.device, env);
@@ -118,12 +104,8 @@ impl Config {
         source: Option<PathBuf>,
         env: impl Fn(&str) -> Option<std::ffi::OsString>,
     ) -> Result<Self> {
-        let env_pair = |suffix: &str| {
-            env(&format!("BOXON_{suffix}"))
-                .filter(|v| !v.is_empty())
-                .or_else(|| env(&format!("VICTORY_{suffix}")).filter(|v| !v.is_empty()))
-        };
-        let env_path = |suffix: &str| env_pair(suffix).map(PathBuf::from);
+        let env_pair = |suffix: &str| env(&format!("BOXON_{suffix}")).filter(|v| !v.is_empty());
+        let env_path = |suffix: &str| env_pair(suffix).and_then(clean_env_path);
         let test_titles = match env_pair("TEST_TITLES") {
             Some(v) => std::env::split_paths(&v)
                 .filter(|p| !p.as_os_str().is_empty())
@@ -162,6 +144,29 @@ impl Config {
     /// Returns `<data>/<sub>`, creating it, after checking the asset policy.
     pub fn data_subdir(&self, sub: &str) -> Result<PathBuf> {
         subdir(&self.data_dir, sub)
+    }
+}
+
+/// Trims whitespace and strips matching surrounding `"..."` or `'...'` quotes
+/// from UTF-8 environment path values; empty/blank values become `None`.
+/// Non-UTF-8 `OsString` values pass through unchanged.
+fn clean_env_path(v: std::ffi::OsString) -> Option<PathBuf> {
+    if v.is_empty() {
+        return None;
+    }
+    let Some(raw) = v.to_str() else {
+        return Some(PathBuf::from(v));
+    };
+    let mut s = raw.trim();
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        s = s[1..s.len() - 1].trim();
+    }
+    if s.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(s))
     }
 }
 
@@ -276,17 +281,6 @@ mod tests {
         let cfg = Config::resolve(file, None, env).unwrap();
         assert_eq!(cfg.game_dir.unwrap(), PathBuf::from("from-env"));
         assert_eq!(cfg.cache_dir, PathBuf::from("cache-from-file"));
-    }
-
-    #[test]
-    fn legacy_victory_env_overrides_file() {
-        let file = FilePaths {
-            game_dir: Some("from-file".into()),
-            ..Default::default()
-        };
-        let env = |k: &str| (k == "VICTORY_GAME_DIR").then(|| OsString::from("legacy-env"));
-        let cfg = Config::resolve(file, None, env).unwrap();
-        assert_eq!(cfg.game_dir.unwrap(), PathBuf::from("legacy-env"));
     }
 
     #[test]
@@ -497,5 +491,25 @@ mod tests {
         // All empty or unset bails cleanly.
         assert!(default_dir_with("data", |_| Some(OsString::new())).is_err());
         assert!(default_dir_with("cache", |_| Some(OsString::new())).is_err());
+    }
+
+    #[test]
+    fn clean_env_path_unquotes_trims_and_preserves_non_utf8() {
+        assert_eq!(
+            clean_env_path(OsString::from("\"/path/with spaces\"")),
+            Some(PathBuf::from("/path/with spaces"))
+        );
+        assert_eq!(
+            clean_env_path(OsString::from("'/quoted'")),
+            Some(PathBuf::from("/quoted"))
+        );
+        assert_eq!(clean_env_path(OsString::from("  \"\"  ")), None);
+        assert_eq!(clean_env_path(OsString::from("   ")), None);
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let raw = OsString::from_vec(vec![b'/', b't', b'm', b'p', b'/', 0xff, b'a']);
+            assert_eq!(clean_env_path(raw.clone()), Some(PathBuf::from(raw)));
+        }
     }
 }

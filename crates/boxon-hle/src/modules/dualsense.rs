@@ -50,10 +50,177 @@ const RIGHT_SHOULDER: u32 = 0x800;
 const LEFT_STICK: u32 = 0x1000;
 const RIGHT_STICK: u32 = 0x2000;
 
-/// Sony's vendor id and the DualSense / DualSense Edge product ids.
+/// Sony's vendor id and the DualSense / DualSense Edge / DualShock 4 product ids.
 const SONY: u16 = 0x054c;
 const DUALSENSE: u16 = 0x0ce6;
 const DUALSENSE_EDGE: u16 = 0x0df2;
+const DUALSHOCK4_V1: u16 = 0x05c4;
+const DUALSHOCK4_V2: u16 = 0x09cc;
+
+/// Configurable adaptive-trigger resistance strength (`BOXON_DS_TRIGGER_STRENGTH`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TriggerStrength {
+    Strong,
+    Medium,
+    Weak,
+    Off,
+}
+
+impl TriggerStrength {
+    pub fn from_env_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "strong" => Self::Strong,
+            "medium" | "med" => Self::Medium,
+            "weak" | "low" => Self::Weak,
+            "off" | "0" | "none" | "false" => Self::Off,
+            _ => Self::Medium,
+        }
+    }
+
+    /// Scales a raw `0..=255` trigger force byte according to user strength preference.
+    #[inline]
+    pub fn scale_force(self, raw: u8) -> u8 {
+        match self {
+            Self::Strong => raw,
+            Self::Medium => ((u16::from(raw) * 2) / 3) as u8,
+            Self::Weak => raw / 3,
+            Self::Off => 0,
+        }
+    }
+}
+
+/// Lightbar override mode (`BOXON_DS_LIGHTBAR`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LightbarMode {
+    Dynamic,
+    Off,
+    Fixed([u8; 3]),
+}
+
+impl LightbarMode {
+    pub fn from_env_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "dynamic" | "auto" => Self::Dynamic,
+            "off" | "0" | "none" => Self::Off,
+            "blue" => Self::Fixed([0, 64, 255]),
+            "red" => Self::Fixed([255, 0, 0]),
+            "green" => Self::Fixed([0, 220, 48]),
+            "white" => Self::Fixed([220, 220, 220]),
+            "purple" => Self::Fixed([160, 32, 240]),
+            _ => Self::Dynamic,
+        }
+    }
+
+    /// Resolves the RGB color to send given a dynamic title/battery RGB color.
+    #[inline]
+    pub fn resolve(self, dynamic_rgb: [u8; 3]) -> [u8; 3] {
+        match self {
+            Self::Dynamic => dynamic_rgb,
+            Self::Off => [0, 0, 0],
+            Self::Fixed(rgb) => rgb,
+        }
+    }
+}
+
+/// Clamps `BOXON_HAPTICS_GAIN_DB` to `[-30.0, +6.0]` dB and converts to linear amplitude gain.
+#[inline]
+pub fn haptics_linear_gain(gain_db: f32) -> f32 {
+    if !gain_db.is_finite() {
+        return 1.0;
+    }
+    let clamped = gain_db.clamp(-30.0, 6.0);
+    10.0_f32.powf(clamped / 20.0)
+}
+
+/// Output state sent to an attached DualSense / DS4 controller.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OutputState {
+    pub low_motor: u8,
+    pub high_motor: u8,
+    pub left_trigger_force: u8,
+    pub right_trigger_force: u8,
+    pub lightbar: [u8; 3],
+}
+
+static OUTPUT_STATE: Mutex<OutputState> = Mutex::new(OutputState {
+    low_motor: 0,
+    high_motor: 0,
+    left_trigger_force: 0,
+    right_trigger_force: 0,
+    lightbar: [0, 64, 255],
+});
+static SHUTDOWN_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Updates target rumble/trigger output with configured strength and rumble fallback.
+pub fn set_rumble(low: f32, high: f32, left_trigger: f32, right_trigger: f32, strength: TriggerStrength) {
+    let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let lt = strength.scale_force(to_u8(left_trigger));
+    let rt = strength.scale_force(to_u8(right_trigger));
+    // When adaptive triggers are disabled, blend trigger cues into the high-frequency motor.
+    let fallback_high = if strength == TriggerStrength::Off {
+        to_u8(high.max(left_trigger * 0.5).max(right_trigger * 0.5))
+    } else {
+        to_u8(high)
+    };
+    let mut out = OUTPUT_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    out.low_motor = to_u8(low);
+    out.high_motor = fallback_high;
+    out.left_trigger_force = lt;
+    out.right_trigger_force = rt;
+    SHUTDOWN_DONE.store(false, std::sync::atomic::Ordering::Release);
+}
+
+/// Builds a 48-byte DualSense USB HID output report (Report ID `0x02`) from `state`.
+pub fn build_dualsense_usb_report(state: OutputState, mode: LightbarMode) -> [u8; 48] {
+    let mut r = [0u8; 48];
+    r[0] = 0x02; // USB output report ID
+    r[1] = 0xFF; // valid_flag0: rumble + triggers
+    r[2] = 0x04; // valid_flag1: lightbar color
+    r[3] = state.high_motor;
+    r[4] = state.low_motor;
+    // Right trigger (continuous resistance when force > 0, else off)
+    if state.right_trigger_force > 0 {
+        r[11] = 0x01;
+        r[12] = 0x00;
+        r[13] = state.right_trigger_force;
+    }
+    // Left trigger
+    if state.left_trigger_force > 0 {
+        r[22] = 0x01;
+        r[23] = 0x00;
+        r[24] = state.left_trigger_force;
+    }
+    let rgb = mode.resolve(state.lightbar);
+    r[45] = rgb[0];
+    r[46] = rgb[1];
+    r[47] = rgb[2];
+    r
+}
+
+/// Builds a 32-byte DualShock 4 USB HID output report (Report ID `0x05`) from `state`.
+pub fn build_ds4_usb_report(state: OutputState, mode: LightbarMode) -> [u8; 32] {
+    let mut r = [0u8; 32];
+    r[0] = 0x05;
+    r[1] = 0xFF; // rumble + lightbar + flash
+    r[4] = state.high_motor;
+    r[5] = state.low_motor;
+    let rgb = mode.resolve(state.lightbar);
+    r[6] = rgb[0];
+    r[7] = rgb[1];
+    r[8] = rgb[2];
+    r
+}
+
+/// Idempotently zeroes motors, adaptive triggers, and lightbar state on exit,
+/// crash, or GPU device loss so controllers never remain vibrating or locked.
+pub fn shutdown() -> bool {
+    if SHUTDOWN_DONE.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return false;
+    }
+    let mut out = OUTPUT_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    *out = OutputState::default();
+    true
+}
 
 const GENERIC_READ: u32 = 0x8000_0000;
 
@@ -506,5 +673,38 @@ mod tests {
             Some(pad) => println!("opened a DualSense: report length {}", pad.input_len),
             None => println!("no DualSense opened"),
         }
+    }
+
+    #[test]
+    fn trigger_strength_lightbar_gain_and_idempotent_shutdown() {
+        assert_eq!(TriggerStrength::from_env_str("strong").scale_force(240), 240);
+        assert_eq!(TriggerStrength::from_env_str("medium").scale_force(240), 160);
+        assert_eq!(TriggerStrength::from_env_str("weak").scale_force(240), 80);
+        assert_eq!(TriggerStrength::from_env_str("off").scale_force(240), 0);
+
+        assert_eq!(LightbarMode::from_env_str("off").resolve([10, 20, 30]), [0, 0, 0]);
+        assert_eq!(LightbarMode::from_env_str("blue").resolve([10, 20, 30]), [0, 64, 255]);
+        assert_eq!(LightbarMode::from_env_str("dynamic").resolve([10, 20, 30]), [10, 20, 30]);
+
+        assert!((haptics_linear_gain(0.0) - 1.0).abs() < 1e-4);
+        assert!((haptics_linear_gain(-100.0) - haptics_linear_gain(-30.0)).abs() < 1e-6);
+        assert!((haptics_linear_gain(100.0) - haptics_linear_gain(6.0)).abs() < 1e-6);
+        assert!((haptics_linear_gain(f32::NAN) - 1.0).abs() < 1e-6);
+
+        // Rumble fallback when triggers are off + USB report encoding for DS5 & DS4.
+        set_rumble(0.5, 0.0, 1.0, 0.0, TriggerStrength::Off);
+        let st = *OUTPUT_STATE.lock().unwrap();
+        assert_eq!(st.left_trigger_force, 0);
+        assert!(st.high_motor >= 127);
+        let ds5 = build_dualsense_usb_report(st, LightbarMode::Fixed([1, 2, 3]));
+        assert_eq!((ds5[0], ds5[45], ds5[46], ds5[47]), (0x02, 1, 2, 3));
+        let ds4 = build_ds4_usb_report(st, LightbarMode::Dynamic);
+        assert_eq!((ds4[0], ds4[4], ds4[5]), (0x05, st.high_motor, st.low_motor));
+
+        // Idempotent shutdown zeroes state on first call and no-ops on repeat calls.
+        assert!(shutdown());
+        assert_eq!(*OUTPUT_STATE.lock().unwrap(), OutputState::default());
+        assert!(!shutdown());
+        let _ = (DUALSHOCK4_V1, DUALSHOCK4_V2);
     }
 }

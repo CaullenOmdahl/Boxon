@@ -1229,6 +1229,57 @@ fn read_source<'a>(request: &Request, scratch: &'a mut Vec<u8>) -> Result<&'a [u
 /// Nanoseconds workers spent reading files, for the debug summary.
 static READING: AtomicU64 = AtomicU64::new(0);
 
+/// Opt-in semaphore capping concurrent OS file reads (`BOXON_DSTORAGE_FILE_READS=<N>`,
+/// default `0` = uncapped).
+struct FileReadGate {
+    limit: usize,
+    active: Mutex<usize>,
+    ready: Condvar,
+}
+
+impl FileReadGate {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            active: Mutex::new(0),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self) -> Option<FileReadPermit<'_>> {
+        if self.limit == 0 {
+            return None;
+        }
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        while *active >= self.limit {
+            active = self.ready.wait(active).unwrap_or_else(|e| e.into_inner());
+        }
+        *active += 1;
+        Some(FileReadPermit(self))
+    }
+}
+
+struct FileReadPermit<'a>(&'a FileReadGate);
+
+impl Drop for FileReadPermit<'_> {
+    fn drop(&mut self) {
+        let mut active = self.0.active.lock().unwrap_or_else(|e| e.into_inner());
+        *active = active.saturating_sub(1);
+        self.0.ready.notify_one();
+    }
+}
+
+fn file_read_gate() -> &'static FileReadGate {
+    static GATE: OnceLock<FileReadGate> = OnceLock::new();
+    GATE.get_or_init(|| {
+        let limit = boxon_core::env::var("BOXON_DSTORAGE_FILE_READS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        FileReadGate::new(limit)
+    })
+}
+
 /// Fills `out` (the source size) from the request's file or memory.
 fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     if request.source.is_null() {
@@ -1243,6 +1294,7 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let file = &unsafe { &*request.source.cast::<Instance<File>>() }
         .state
         .file;
+    let _permit = file_read_gate().acquire();
     let started = std::time::Instant::now();
     let mut done = 0;
     let result = loop {
@@ -2200,5 +2252,31 @@ mod tests {
         scratch.trim();
         assert_eq!(scratch.source.capacity(), 0);
         assert_eq!(scratch.intermediate.capacity(), 0);
+    }
+
+    #[test]
+    fn file_read_gate_caps_concurrent_readers_and_allows_uncapped_zero() {
+        let uncapped = FileReadGate::new(0);
+        assert!(uncapped.acquire().is_none());
+
+        let gate = std::sync::Arc::new(FileReadGate::new(2));
+        let in_flight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peak = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut threads = Vec::new();
+        for _ in 0..8 {
+            let (g, cur, pk) = (gate.clone(), in_flight.clone(), peak.clone());
+            threads.push(std::thread::spawn(move || {
+                let _p = g.acquire().expect("permit");
+                let now = cur.fetch_add(1, Ordering::SeqCst) + 1;
+                pk.fetch_max(now, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                cur.fetch_sub(1, Ordering::SeqCst);
+            }));
+        }
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert!(peak.load(Ordering::SeqCst) <= 2);
+        assert_eq!(in_flight.load(Ordering::SeqCst), 0);
     }
 }

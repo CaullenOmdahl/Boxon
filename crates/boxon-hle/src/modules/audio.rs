@@ -182,13 +182,18 @@ fn heap_unmap(apu: u32) -> Option<*mut u8> {
         .then(|| (host + (apu - start) as usize) as *mut u8)
 }
 
+#[inline]
+fn heap_range_fits(size: usize, offset: usize, len: usize) -> bool {
+    offset.checked_add(len).is_some_and(|end| end <= size)
+}
+
 /// `len` bytes of title memory at a device address, if one heap block holds
 /// them all.
 fn heap_bytes<'a>(apu: u32, len: usize) -> Option<&'a mut [u8]> {
     let heap = heap_read();
     let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
     let offset = (apu - start) as usize;
-    (offset + len <= heap.blocks[&host].size)
+    heap_range_fits(heap.blocks[&host].size, offset, len)
         // SAFETY: inside a live heap block, which the title and the audio
         // hardware share like on the console.
         .then(|| unsafe { std::slice::from_raw_parts_mut((host + offset) as *mut u8, len) })
@@ -285,6 +290,7 @@ pub extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
     match lock(&CONTEXTS).take() {
         Some(arrays) => {
             *XMA.write().unwrap_or_else(|e| e.into_inner()) = Xma::EMPTY;
+            clear_xma_carries();
             arrays.iter().for_each(|&p| heap_free(p as *mut u8));
             S_OK
         }
@@ -326,6 +332,53 @@ const BLOCK_BYTES: usize = 256;
 const SAMPLES_PER_BLOCK: usize = BLOCK_BYTES / 2;
 /// Error status: the input ran out.
 const INPUT_INVALID: u32 = 4;
+
+const CARRY_MAGIC: u64 = 0x584D_4143_4152_5259; // "XMACARRY"
+const CARRY_MARKER_BYTES: usize = 16;
+
+type XmaOverlap = [[f32; xma::FRAME_SAMPLES / 2]; 2];
+
+static CARRIES: OnceLock<Mutex<std::collections::HashMap<u64, XmaOverlap>>> = OnceLock::new();
+static NEXT_CARRY_ID: AtomicU64 = AtomicU64::new(1);
+
+fn carries() -> &'static Mutex<std::collections::HashMap<u64, XmaOverlap>> {
+    CARRIES.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn clear_xma_carries() {
+    lock(carries()).clear();
+}
+
+fn load_xma_carry(overlap_apu: u32) -> Option<XmaOverlap> {
+    if overlap_apu == 0 {
+        return None;
+    }
+    let buf = heap_bytes(overlap_apu, CARRY_MARKER_BYTES)?;
+    let magic = u64::from_le_bytes(buf[..8].try_into().ok()?);
+    if magic != CARRY_MAGIC {
+        return None;
+    }
+    let id = u64::from_le_bytes(buf[8..16].try_into().ok()?);
+    lock(carries()).get(&id).copied()
+}
+
+fn save_xma_carry(overlap_apu: u32, overlap: XmaOverlap) {
+    if overlap_apu == 0 {
+        return;
+    }
+    let Some(buf) = heap_bytes(overlap_apu, CARRY_MARKER_BYTES) else {
+        return;
+    };
+    let existing = u64::from_le_bytes(buf[..8].try_into().unwrap_or([0; 8]));
+    let id = if existing == CARRY_MAGIC {
+        u64::from_le_bytes(buf[8..16].try_into().unwrap_or([0; 8]))
+    } else {
+        NEXT_CARRY_ID.fetch_add(1, Ordering::Relaxed)
+    };
+    lock(carries()).insert(id, overlap);
+    buf[..8].copy_from_slice(&CARRY_MAGIC.to_le_bytes());
+    buf[8..16].copy_from_slice(&id.to_le_bytes());
+}
 
 struct Voice {
     decoder: Option<xma::Decoder>,
@@ -489,6 +542,9 @@ impl Xma {
         let Some(voice) = voice.take() else {
             return;
         };
+        if let Some(decoder) = &voice.decoder {
+            save_xma_carry(context.get(8), decoder.save_overlap());
+        }
         let takes = std::mem::take(&mut *lock(&slot.ring));
         let t = &voice.trace;
         tracing::debug!(
@@ -657,7 +713,11 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     };
     let decoder = voice.decoder.get_or_insert_with(|| {
         const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
-        xma::Decoder::new(channels, RATES[context.field(1, 27, 2) as usize])
+        let mut dec = xma::Decoder::new(channels, RATES[context.field(1, 27, 2) as usize]);
+        if let Some(ov) = load_xma_carry(context.get(8)) {
+            dec.load_overlap(&ov);
+        }
+        dec
     });
     voice.pcm_scratch.clear();
     voice.trace.frames += 1;
@@ -673,6 +733,7 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
             );
         }
     }
+    save_xma_carry(context.get(8), decoder.save_overlap());
     let mut next = frame.next.unwrap_or(0);
     let loops = context.field(0, 12, 8);
     let loop_end = context.field(4, 0, 26) as usize;
@@ -1401,5 +1462,45 @@ mod tests {
         ApuFree(input);
         ApuFree(output);
         assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
+    }
+
+    #[test]
+    fn heap_range_fits_guards_usize_overflow_and_boundaries() {
+        assert!(!heap_range_fits(16, usize::MAX - 7, 16));
+        assert!(heap_range_fits(16, 8, 8));
+        assert!(!heap_range_fits(16, 8, 9));
+        assert!(heap_range_fits(0, 0, 0));
+    }
+
+    #[test]
+    fn xma_host_carry_survives_pointer_reuse_and_byte_copy_and_clears_on_release() {
+        let mut overlap_a = std::ptr::null_mut();
+        let mut apu_a = 0u32;
+        let mut overlap_b = std::ptr::null_mut();
+        let mut apu_b = 0u32;
+        assert_eq!(ApuAlloc(&mut overlap_a, &mut apu_a, 32, 16, 0), S_OK);
+        assert_eq!(ApuAlloc(&mut overlap_b, &mut apu_b, 32, 16, 0), S_OK);
+
+        let mut expected = [[0.0f32; xma::FRAME_SAMPLES / 2]; 2];
+        expected[0][0] = 0.25;
+        expected[1][7] = -0.75;
+        save_xma_carry(apu_a, expected);
+
+        // Pointer reuse loads the exact overlap without touching past 16 bytes.
+        assert_eq!(load_xma_carry(apu_a), Some(expected));
+
+        // Copying the 16-byte hardware overlap buffer into a second context also carries state.
+        // SAFETY: both allocations are 32 bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(overlap_a.cast::<u8>(), overlap_b.cast::<u8>(), CARRY_MARKER_BYTES);
+        }
+        assert_eq!(load_xma_carry(apu_b), Some(expected));
+
+        clear_xma_carries();
+        assert_eq!(load_xma_carry(apu_a), None);
+        assert_eq!(load_xma_carry(apu_b), None);
+
+        ApuFree(overlap_a);
+        ApuFree(overlap_b);
     }
 }

@@ -47,7 +47,10 @@ impl ImportLibrary {
 
         for member in archive.members() {
             let member = member?;
-            let bytes = member.data(data)?;
+            let Ok(bytes) = member.data(data) else {
+                lib.other_members += 1;
+                continue;
+            };
             if let Ok(import) = ImportFile::parse(bytes) {
                 lib.imports.push(LibImport {
                     dll: String::from_utf8_lossy(import.dll()).into_owned(),
@@ -396,5 +399,52 @@ mod tests {
             }
         );
         assert_eq!(parsed.imports[0].kind, LibImportKind::Code);
+    }
+
+    #[test]
+    fn oversized_archive_member_is_counted_as_other_without_aborting_siblings() {
+        // Build a valid short COFF import member + a trailing member whose header declares
+        // a size larger than the remaining archive bytes.
+        let mut import_body = Vec::new();
+        import_body.extend_from_slice(&0u16.to_le_bytes()); // Sig1 = 0
+        import_body.extend_from_slice(&0xffffu16.to_le_bytes()); // Sig2 = 0xFFFF
+        import_body.extend_from_slice(&0u16.to_le_bytes()); // Version = 0
+        import_body.extend_from_slice(&0x8664u16.to_le_bytes()); // Machine = AMD64
+        import_body.extend_from_slice(&0u32.to_le_bytes()); // TimeDateStamp
+        let sym = b"ValidExport\0";
+        let dll = b"valid.dll\0";
+        import_body.extend_from_slice(&((sym.len() + dll.len()) as u32).to_le_bytes());
+        import_body.extend_from_slice(&0u16.to_le_bytes()); // Ordinal/Hint
+        import_body.extend_from_slice(&(0u16 | (1u16 << 2)).to_le_bytes()); // Code + Name
+        import_body.extend_from_slice(sym);
+        import_body.extend_from_slice(dll);
+
+        let mut ar = b"!<arch>\n".to_vec();
+        let hdr1 = format!(
+            "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+            "valid.dll/",
+            0,
+            0,
+            0,
+            "100644",
+            import_body.len()
+        );
+        ar.extend_from_slice(hdr1.as_bytes());
+        ar.extend_from_slice(&import_body);
+        if !import_body.len().is_multiple_of(2) {
+            ar.push(b'\n');
+        }
+        // Oversized member: declares 99999 bytes when only 4 bytes follow.
+        let hdr2 = format!(
+            "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+            "oversized.o/", 0, 0, 0, "100644", 99999
+        );
+        ar.extend_from_slice(hdr2.as_bytes());
+        ar.extend_from_slice(&[0u8; 4]);
+
+        let parsed = ImportLibrary::parse(&ar).unwrap();
+        assert_eq!(parsed.imports.len(), 1);
+        assert_eq!(parsed.imports[0].dll, "valid.dll");
+        assert_eq!(parsed.other_members, 1);
     }
 }

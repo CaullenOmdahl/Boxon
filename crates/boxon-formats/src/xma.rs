@@ -141,7 +141,7 @@ fn next_frame(data: &[u8], start: usize, end: usize) -> Option<usize> {
         // The same rule as `read_frame`: a length that does not cover its own
         // field is not a frame. A zero length would never move `at`, so a
         // damaged packet would loop here for good.
-        if bits <= LENGTH_BITS as usize {
+        if bits <= LENGTH_BITS as usize || bits == 0x7fff {
             return None;
         }
         at += bits;
@@ -512,6 +512,24 @@ impl Decoder {
             self.ch[c].out.copy_within(FRAME_SAMPLES.., 0);
         }
         result
+    }
+
+    /// Saves the half-frame IMDCT overlap tail (`FRAME_SAMPLES / 2` per channel)
+    /// so a chained voice context can resume seamlessly without cold-state clicks.
+    pub fn save_overlap(&self) -> [[f32; FRAME_SAMPLES / 2]; 2] {
+        let mut out = [[0.0f32; FRAME_SAMPLES / 2]; 2];
+        for c in 0..self.channels {
+            out[c].copy_from_slice(&self.ch[c].out[..FRAME_SAMPLES / 2]);
+        }
+        out
+    }
+
+    /// Restores a previously saved half-frame IMDCT overlap tail before decoding
+    /// the next chained context.
+    pub fn load_overlap(&mut self, overlap: &[[f32; FRAME_SAMPLES / 2]; 2]) {
+        for c in 0..self.channels {
+            self.ch[c].out[..FRAME_SAMPLES / 2].copy_from_slice(&overlap[c]);
+        }
     }
 
     /// The overlap left after the last frame, then silence: half a frame of
@@ -1275,5 +1293,19 @@ mod tests {
             let _ = dec.decode(&mixed, 256 * 8, &mut pcm);
             assert_eq!(pcm.len(), FRAME_SAMPLES * channels);
         }
+    }
+
+    #[test]
+    fn next_frame_treats_0x7fff_sentinel_as_end_of_packet() {
+        // Packet with frames=2, first_frame_bit=0, and a 0x7fff sentinel at bit 32
+        // preceding `start` (e.g. bit 64). `next_frame` must return None like `read_frame`.
+        let mut data = vec![0u8; PACKET_BYTES];
+        // Header: frames=2 (bits 0..6 = 2), first_frame_bit=0.
+        data[0] = 2 << 2;
+        // Write 15-bit 0x7fff at bit 32 (bytes 4..6: 0xFF, 0xFE).
+        data[4] = 0xFF;
+        data[5] = 0xFE;
+        assert!(read_frame(&data, 32).is_none());
+        assert_eq!(next_frame(&data, 64, 128), None);
     }
 }

@@ -921,6 +921,31 @@ fn subobject(kind: u32) -> Option<(usize, Option<&'static str>)> {
     }
 }
 
+/// Actual unpadded byte size of a stream subobject (type dword included).
+fn subobject_data_size(kind: u32, padded_size: usize) -> usize {
+    match kind {
+        8 => 332,
+        17 => 12,
+        _ => padded_size,
+    }
+}
+
+/// Validates that a subobject at `at` fits within `total` bytes and returns the next offset.
+fn subobject_end(at: usize, padded_size: usize, data_size: usize, total: usize) -> Option<usize> {
+    let data_end = at.checked_add(data_size)?;
+    if data_end > total {
+        return None;
+    }
+    let padded_end = at.checked_add(padded_size)?;
+    if padded_end <= total {
+        Some(padded_end)
+    } else if data_end == total {
+        Some(total)
+    } else {
+        None
+    }
+}
+
 /// Device method: a pipeline from a stream; the shaders are kept, and the
 /// graphics state for the host pipeline.
 pub(crate) extern "system" fn create_stream(
@@ -951,8 +976,20 @@ pub(crate) extern "system" fn create_stream(
             );
             break;
         };
+        let data_size = subobject_data_size(kind, size);
+        let Some(next) = subobject_end(at, size, data_size, desc.size) else {
+            tracing::warn!(
+                kind,
+                at,
+                size,
+                data_size,
+                total = desc.size,
+                "pipeline subobject truncated past stream end; the rest is ignored"
+            );
+            break;
+        };
         if let Some(stage) = stage {
-            // SAFETY: a shader subobject has its bytecode at +8.
+            // SAFETY: a shader subobject has its bytecode at +8 and `next <= desc.size`.
             let code = unsafe { &*desc.stream.add(at + 8).cast::<Bytecode>() };
             shaders.extend(copy(stage, code));
         }
@@ -961,7 +998,7 @@ pub(crate) extern "system" fn create_stream(
         unsafe {
             graphics.read(kind, desc.stream.add(at))
         };
-        at += size;
+        at = next;
     }
     if shaders.len() == 2
         && shaders[0].stage == "pixel"
@@ -1310,6 +1347,16 @@ mod tests {
             assert_eq!(shaders(reversed), shaders(forward));
             assert_eq!(pipeline(reversed).host.key(), pipeline(forward).host.key());
         }
+    }
+
+    #[test]
+    fn subobject_bounds_rejects_truncation_and_accepts_unpadded_tail() {
+        assert_eq!(subobject_end(0, 24, subobject_data_size(1, 24), 16), None);
+        assert_eq!(subobject_end(0, 336, subobject_data_size(8, 336), 332), Some(332));
+        assert_eq!(subobject_end(0, 16, subobject_data_size(17, 16), 12), Some(12));
+        assert_eq!(subobject_end(0, 16, subobject_data_size(17, 16), 14), None);
+        assert_eq!(subobject_end(0, 16, subobject_data_size(17, 16), 32), Some(16));
+        assert_eq!(subobject_end(0, 336, subobject_data_size(8, 336), 360), Some(336));
     }
 }
 

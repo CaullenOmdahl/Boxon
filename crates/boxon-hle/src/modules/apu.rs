@@ -338,7 +338,17 @@ fn process(
     result.input = input;
     result.input_length = input_length;
     result.output = output;
-    if input.is_null() || output.is_null() || input_length == 0 {
+    if output.is_null() {
+        result.error = E_INVALIDARG;
+        return;
+    }
+    if input_length == 0 {
+        // Flush/drain command with no input bytes: succeed with 0 decoded frames.
+        result.frames = 0;
+        result.output_length = 0;
+        return;
+    }
+    if input.is_null() {
         result.error = E_INVALIDARG;
         return;
     }
@@ -541,5 +551,31 @@ mod tests {
         let error = unsafe { result.assume_init() }.error;
         assert_eq!(error, INVALID_STREAM);
         assert_eq!(XApuDisconnect(handle), S_OK);
+    }
+
+    #[test]
+    fn opus_zero_length_drain_succeeds_with_null_input() {
+        let mut decoder = OpusDecoder::new(48_000, 2).unwrap();
+        let mut pcm_scratch = Vec::new();
+        let mut out_buf = [0.0f32; 64];
+        let cmd = Process {
+            id: Id {
+                stream: 0,
+                command: 1,
+                reserved: 0,
+            },
+            input: std::ptr::null(),
+            input_length: 0,
+            output: out_buf.as_mut_ptr().cast(),
+            output_length: std::mem::size_of_val(&out_buf) as u32,
+            first_frame: 0,
+            frame_count: 32,
+            reserved: 0,
+        };
+        let mut result = ApuResult::default();
+        process(&mut decoder, 0, &cmd, &mut pcm_scratch, &mut result);
+        assert_eq!(result.error, S_OK);
+        assert_eq!(result.frames, 0);
+        assert_eq!(result.output_length, 0);
     }
 }
