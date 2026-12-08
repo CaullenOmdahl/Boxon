@@ -42,27 +42,17 @@
 //! (known-wrong runs a1-a4).
 
 /// SPIR-V opcodes and memory-access bits (SPIR-V 1.5, 3.26 Memory Access).
-const OP_NOP: u32 = 0;
 const OP_LOAD: u32 = 61;
 const OP_STORE: u32 = 62;
-const OP_DECORATE: u32 = 71;
-const OP_IMAGE_WRITE: u32 = 99;
-const OP_CONTROL_BARRIER: u32 = 224;
-const DECORATION_NON_WRITABLE: u32 = 24;
 const VOLATILE: u32 = 0x1;
 const MAKE_POINTER_AVAILABLE: u32 = 0x8;
 const MAKE_POINTER_VISIBLE: u32 = 0x10;
 
 /// Marks every load with `MakePointerVisible` and every store with `MakePointerAvailable`
-/// `Volatile`; in cross-`OpControlBarrier` shaders with coherent/image writes, also strips
-/// `OpDecorate <id> NonWritable` (replacing with `OpNop`s) so RADV does not treat sibling-CU
-/// UAV loads as invariant across the workgroup barrier (#154).
+/// `Volatile` (leaving annotations intact so `OpDecorate NonWritable` and SPIR-V section layout are preserved).
 /// Returns how many instructions were updated. A module without one is not copied.
 pub(crate) fn device_scope(code: &mut std::borrow::Cow<'_, [u32]>) -> usize {
     let mut marks = vec![];
-    let mut non_writable_spans: Vec<(usize, usize)> = vec![];
-    let mut has_barrier = false;
-    let mut has_write = false;
     let mut at = 5;
     while at < code.len() {
         let (op, len) = (code[at] & 0xffff, (code[at] >> 16) as usize);
@@ -70,11 +60,6 @@ pub(crate) fn device_scope(code: &mut std::borrow::Cow<'_, [u32]>) -> usize {
             break;
         }
         match op {
-            OP_CONTROL_BARRIER => has_barrier = true,
-            OP_IMAGE_WRITE => has_write = true,
-            OP_DECORATE if len == 3 && code[at + 2] == DECORATION_NON_WRITABLE => {
-                non_writable_spans.push((at, len));
-            }
             OP_LOAD if len > 4 => {
                 let i = at + 4;
                 if code[i] & MAKE_POINTER_VISIBLE != 0 && code[i] & VOLATILE == 0 {
@@ -83,38 +68,29 @@ pub(crate) fn device_scope(code: &mut std::borrow::Cow<'_, [u32]>) -> usize {
             }
             OP_STORE if len > 3 => {
                 let i = at + 3;
-                if code[i] & MAKE_POINTER_AVAILABLE != 0 {
-                    has_write = true;
-                    if code[i] & VOLATILE == 0 {
-                        marks.push(i);
-                    }
+                if code[i] & MAKE_POINTER_AVAILABLE != 0 && code[i] & VOLATILE == 0 {
+                    marks.push(i);
                 }
             }
             _ => {}
         }
         at += len;
     }
-    let strip_nw = has_barrier && has_write && !non_writable_spans.is_empty();
-    let total = marks.len() + if strip_nw { non_writable_spans.len() } else { 0 };
-    if total > 0 {
+    if !marks.is_empty() {
         let words = code.to_mut();
         for &i in &marks {
             words[i] |= VOLATILE;
         }
-        if strip_nw {
-            for (pos, len) in non_writable_spans {
-                for w in &mut words[pos..pos + len] {
-                    *w = (1u32 << 16) | OP_NOP;
-                }
-            }
-        }
     }
-    total
+    marks.len()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const OP_DECORATE: u32 = 71;
+    const DECORATION_NON_WRITABLE: u32 = 24;
 
     fn inst(op: u32, operands: &[u32]) -> Vec<u32> {
         let mut v = vec![(operands.len() as u32 + 1) << 16 | op];
@@ -155,17 +131,18 @@ mod tests {
     }
 
     #[test]
-    fn cross_barrier_compute_strips_non_writable_decoration() {
+    fn cross_barrier_compute_preserves_non_writable_decoration_and_emits_no_nops() {
         let mut code: Vec<u32> = vec![0x0723_0203, 0x0001_0600, 0, 100, 0];
         let dec_nw = inst(OP_DECORATE, &[42, DECORATION_NON_WRITABLE]);
-        let barrier = inst(OP_CONTROL_BARRIER, &[2, 2, 0x108]);
-        let img_write = inst(OP_IMAGE_WRITE, &[42, 10, 11]);
+        let barrier = inst(224, &[2, 2, 0x108]);
+        let img_write = inst(99, &[42, 10, 11]);
         for i in [&dec_nw, &barrier, &img_write] {
             code.extend_from_slice(i);
         }
-        let mut cow = std::borrow::Cow::Owned(code);
-        assert_eq!(device_scope(&mut cow), 1);
-        assert_eq!(&cow[5..8], &[1 << 16, 1 << 16, 1 << 16]);
+        let expected = code.clone();
+        let mut cow = std::borrow::Cow::Borrowed(&expected[..]);
         assert_eq!(device_scope(&mut cow), 0);
+        assert!(matches!(cow, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(&*cow, &expected[..]);
     }
 }

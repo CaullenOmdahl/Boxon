@@ -232,7 +232,7 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        if passes & FOLD != 0 {
+        if passes & EXTRA != 0 && passes & FOLD != 0 {
             self.simplify_cfg();
         }
         if passes & (FOLD | REUSE | FACTS | LOADS) != 0 {
@@ -251,7 +251,11 @@ impl Module {
                 }
                 if passes & FOLD != 0 {
                     let pruned = self.prune();
-                    let cfg = self.simplify_cfg();
+                    let cfg = if passes & EXTRA != 0 {
+                        self.simplify_cfg()
+                    } else {
+                        false
+                    };
                     changed |= pruned | cfg;
                 }
                 if passes & EXTRA != 0 && passes & FOLD != 0 && !did_retype {
@@ -2241,7 +2245,7 @@ mod tests {
         let q = m.phi(join, i32t);
         m.set_phi(q, vec![(p, meet), (y, other)]);
         m.call(join, writes, vec![q, q]);
-        m.optimise(ALL);
+        m.optimise(ALL | EXTRA);
         assert!(matches!(m.blocks[b].term, Some(Term::CondBr(_, t, f)) if t == meet && f == join));
         assert!(matches!(m.blocks[meet].term, Some(Term::Br(t)) if t == join));
         assert_eq!(stores(&m, meet), [[x, x]]);
