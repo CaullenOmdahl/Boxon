@@ -231,9 +231,7 @@ impl Live {
                         desc_boff: [me.be.boff.first().copied().unwrap_or(0), me.be.boff.get(1).copied().unwrap_or(0)],
                         desc_dsz: [me.be.dsz[0], me.be.dsz[1]],
                         desc_cnt: [counts[0], counts[1]],
-                        paced_set_empty: me.be.texw.paced_set.is_empty(),
-                        twins_empty: me.be.twins.is_empty(),
-                        deferred_empty: me.be.texw.deferred.is_empty(),
+                        paced_set: &me.be.texw.paced_set,
                         structure_views: me.be.rtas.structure_views_map(),
                         sampler_cache: &me.be.sampler_cache,
                         sampler_heaps: &me.be.heaps,
@@ -426,6 +424,7 @@ impl Live {
                         } else {
                             self.be.buffer_slots.insert(fidx);
                         }
+                        self.be.buffer_slots.remove(fidx);
                         self.be.non_null_slots.insert(fidx);
                         batched_bufs += 1;
                         if !retry_empty {
@@ -491,6 +490,7 @@ impl Live {
                         if clamped {
                             self.be.min_lod_views += 1;
                         }
+                        self.be.buffer_slots.remove(fidx);
                         self.be.non_null_slots.insert(fidx);
                         self.be.show_image(fidx, Some(image));
                         if resource != 0 && (known_placed || self.be.placed_keys.contains_key(&resource) || self.be.evictable(resource)) {
@@ -1401,9 +1401,7 @@ mod tests {
             desc_boff: [0, 0],
             desc_dsz: [64, 64],
             desc_cnt: [crate::desc_counts(1_245_184)[0], crate::desc_counts(1_245_184)[1]],
-            paced_set_empty: true,
-            twins_empty: true,
-            deferred_empty: true,
+            paced_set: &EMPTY_GONE,
             structure_views: &EMPTY_STRUCT_VIEWS,
             sampler_cache: &EMPTY_SAMPLERS,
             sampler_heaps: &EMPTY_HEAPS,
@@ -1524,9 +1522,7 @@ mod tests {
             desc_boff: [0, 0],
             desc_dsz: [64, 64],
             desc_cnt: [crate::desc_counts(1_245_184)[0], crate::desc_counts(1_245_184)[1]],
-            paced_set_empty: true,
-            twins_empty: true,
-            deferred_empty: true,
+            paced_set: &EMPTY_GONE,
             structure_views: &EMPTY_STRUCT_VIEWS,
             sampler_cache: &EMPTY_SAMPLERS,
             sampler_heaps: &EMPTY_HEAPS,
@@ -1618,9 +1614,7 @@ mod tests {
             desc_boff: [0, 0],
             desc_dsz: [64, 64],
             desc_cnt: [crate::desc_counts(1_245_184)[0], crate::desc_counts(1_245_184)[1]],
-            paced_set_empty: true,
-            twins_empty: true,
-            deferred_empty: true,
+            paced_set: &EMPTY_GONE,
             structure_views: &EMPTY_STRUCT_VIEWS,
             sampler_cache: &EMPTY_SAMPLERS,
             sampler_heaps: &EMPTY_HEAPS,
@@ -1771,9 +1765,7 @@ mod tests {
             desc_boff: [0, 0],
             desc_dsz: [64, 64],
             desc_cnt: [crate::desc_counts(1_245_184)[0], crate::desc_counts(1_245_184)[1]],
-            paced_set_empty: true,
-            twins_empty: true,
-            deferred_empty: true,
+            paced_set: &EMPTY_GONE,
             structure_views: &EMPTY_STRUCT_VIEWS,
             sampler_cache: &EMPTY_SAMPLERS,
             sampler_heaps: &EMPTY_HEAPS,
@@ -1888,9 +1880,7 @@ mod tests {
             desc_boff: [0, 0],
             desc_dsz: [64, 64],
             desc_cnt: [crate::desc_counts(1_245_184)[0], crate::desc_counts(1_245_184)[1]],
-            paced_set_empty: true,
-            twins_empty: true,
-            deferred_empty: true,
+            paced_set: &EMPTY_GONE,
             structure_views: &EMPTY_STRUCT_VIEWS,
             sampler_cache: &EMPTY_SAMPLERS,
             sampler_heaps: &EMPTY_HEAPS,
@@ -2002,9 +1992,7 @@ mod tests {
             desc_boff: [0, 0],
             desc_dsz: [64, 64],
             desc_cnt: [crate::desc_counts(1_245_184)[0], crate::desc_counts(1_245_184)[1]],
-            paced_set_empty: true,
-            twins_empty: true,
-            deferred_empty: true,
+            paced_set: &EMPTY_GONE,
             structure_views: &EMPTY_STRUCT_VIEWS,
             sampler_cache: &EMPTY_SAMPLERS,
             sampler_heaps: &EMPTY_HEAPS,
@@ -2105,9 +2093,7 @@ mod tests {
             desc_boff: [0, 0],
             desc_dsz: [64, 64],
             desc_cnt: [crate::desc_counts(1_245_184)[0], crate::desc_counts(1_245_184)[1]],
-            paced_set_empty: true,
-            twins_empty: true,
-            deferred_empty: true,
+            paced_set: &EMPTY_GONE,
             structure_views: &EMPTY_STRUCT_VIEWS,
             sampler_cache: &EMPTY_SAMPLERS,
             sampler_heaps: &EMPTY_HEAPS,
@@ -2199,9 +2185,7 @@ mod tests {
             desc_boff: [0, 0],
             desc_dsz: [64, 64],
             desc_cnt: [crate::desc_counts(1_245_184)[0], crate::desc_counts(1_245_184)[1]],
-            paced_set_empty: true,
-            twins_empty: true,
-            deferred_empty: true,
+            paced_set: &EMPTY_GONE,
             structure_views: &EMPTY_STRUCT_VIEWS,
             sampler_cache: &EMPTY_SAMPLERS,
             sampler_heaps: &EMPTY_HEAPS,
@@ -2346,9 +2330,7 @@ mod tests {
             desc_boff: [0, 0],
             desc_dsz: [64, 64],
             desc_cnt: [crate::desc_counts(1_245_184)[0], crate::desc_counts(1_245_184)[1]],
-            paced_set_empty: true,
-            twins_empty: true,
-            deferred_empty: true,
+            paced_set: &EMPTY_GONE,
             structure_views: &EMPTY_STRUCT_VIEWS,
             sampler_cache: &EMPTY_SAMPLERS,
             sampler_heaps: &EMPTY_HEAPS,
@@ -2462,9 +2444,7 @@ mod tests {
             desc_boff: [0, 0],
             desc_dsz: [64, 64],
             desc_cnt: [crate::desc_counts(1_245_184)[0], crate::desc_counts(1_245_184)[1]],
-            paced_set_empty: true,
-            twins_empty: true,
-            deferred_empty: true,
+            paced_set: &EMPTY_GONE,
             structure_views: &EMPTY_STRUCT_VIEWS,
             sampler_cache: &EMPTY_SAMPLERS,
             sampler_heaps: &EMPTY_HEAPS,
@@ -2621,9 +2601,7 @@ mod tests {
             desc_boff: [0, 0],
             desc_dsz: [64, 64],
             desc_cnt: [crate::desc_counts(1_245_184)[0], crate::desc_counts(1_245_184)[1]],
-            paced_set_empty: true,
-            twins_empty: true,
-            deferred_empty: true,
+            paced_set: &EMPTY_GONE,
             structure_views: &EMPTY_STRUCT_VIEWS,
             sampler_cache: &EMPTY_SAMPLERS,
             sampler_heaps: &EMPTY_HEAPS,
@@ -2802,9 +2780,7 @@ mod tests {
             desc_boff: [0, 0],
             desc_dsz: [32, 32],
             desc_cnt: [crate::desc_counts(1_245_184)[0], crate::desc_counts(1_245_184)[1]],
-            paced_set_empty: true,
-            twins_empty: true,
-            deferred_empty: true,
+            paced_set: &EMPTY_GONE,
             structure_views: &EMPTY_STRUCT_VIEWS,
             sampler_cache: &EMPTY_SAMPLERS,
             sampler_heaps: &EMPTY_HEAPS,
@@ -2908,9 +2884,7 @@ mod tests {
             desc_boff: [0, 0],
             desc_dsz: [32, 32],
             desc_cnt: [crate::desc_counts(1_245_184)[0], crate::desc_counts(1_245_184)[1]],
-            paced_set_empty: true,
-            twins_empty: true,
-            deferred_empty: true,
+            paced_set: &EMPTY_GONE,
             structure_views: &structure_views,
             sampler_cache: &EMPTY_SAMPLERS,
             sampler_heaps: &EMPTY_HEAPS,
@@ -3097,9 +3071,7 @@ mod tests {
             desc_boff: [0, 0],
             desc_dsz: [32, 32],
             desc_cnt: [crate::desc_counts(1_245_184)[0], crate::desc_counts(1_245_184)[1]],
-            paced_set_empty: true,
-            twins_empty: true,
-            deferred_empty: true,
+            paced_set: &EMPTY_GONE,
             structure_views: &EMPTY_STRUCT_VIEWS,
             sampler_cache: &sampler_cache,
             sampler_heaps: &sampler_heaps,
@@ -3262,9 +3234,7 @@ mod tests {
             desc_boff: [0, 0],
             desc_dsz: [64, 64],
             desc_cnt: [crate::desc_counts(1_245_184)[0], crate::desc_counts(1_245_184)[1]],
-            paced_set_empty: true,
-            twins_empty: true,
-            deferred_empty: true,
+            paced_set: &EMPTY_GONE,
             structure_views: &EMPTY_STRUCT_VIEWS,
             sampler_cache: &EMPTY_SAMPLERS,
             sampler_heaps: &EMPTY_HEAPS,
@@ -3324,5 +3294,257 @@ mod tests {
         record_superseded_slots(&mut slot_cache, &mut stale_words, &mut stale_gen, &mut superseded, &mut uncache);
         assert!(commit_invalidated(stale_gen0, stale_gen, base_rep0, base_rep0));
         assert!(commit_invalidated(stale_gen0, stale_gen0, base_rep0, base_rep0 + 1));
+    }
+
+    #[test]
+    fn slotprep_buf_to_tex_and_per_slot_paced_set_use_op5_fast_commit() {
+        use ash::vk::Handle;
+        let heap_start = 0x1_0000_0000u64;
+        let heap_slots = 16u32;
+        let heap_end = heap_start + u64::from(heap_slots) * 32;
+        let res_id = 100u64;
+        let img_handle = ash::vk::Image::from_raw(0x2222);
+        let view_handle = ash::vk::ImageView::from_raw(0x3333);
+
+        let mut slot_cache = crate::slotcache::SlotCache::default();
+        slot_cache.set_fast_range(heap_start, heap_end);
+        let mut view_addr = crate::slotcache::Paged::<u64>::default();
+        view_addr.set_fast_ranges(&[(heap_start, heap_end)]);
+
+        let desc = [0u32; 10];
+        let mut images = HashMap::default();
+        let rdesc = crate::ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 64,
+            height: 64,
+            depth_or_array: 1,
+            mips: 1,
+            format: 87,
+            samples: 1,
+            quality: 0,
+            layout: 0,
+            flags: 0,
+        };
+        images.insert(res_id, crate::Img {
+            image: img_handle,
+            mem: ash::vk::DeviceMemory::null(),
+            desc: rdesc,
+            fmt: ash::vk::Format::B8G8R8A8_UNORM,
+            bpp: 4,
+            layers: 1,
+            mips: 1,
+            depth: false,
+            base: 0,
+        });
+        let mut views = HashMap::default();
+        views.insert(crate::ViewKey {
+            image: img_handle,
+            ty: ash::vk::ImageViewType::TYPE_2D,
+            fmt: ash::vk::Format::B8G8R8A8_UNORM,
+            mip: 0,
+            mips: 1,
+            layer: 0,
+            layers: 1,
+            min_lod: 0,
+            comps: crate::viewdesc::components(true, &desc, false),
+        }, view_handle);
+        let mut img_blobs = HashMap::default();
+        let mut blob = crate::Blob::new(32);
+        blob.data[0] = 0xAB;
+        img_blobs.insert((0u32, view_handle.as_raw()), blob);
+
+        let mut res_words = [0u32; 14];
+        res_words[0] = 3;
+        res_words[4] = 64;
+        res_words[6] = 64;
+        res_words[7] = 1 | (1 << 16);
+        res_words[8] = 87;
+        res_words[9] = 1;
+        let placed_addr = 0x9000_0000u64;
+        let mut placed_ids = HashMap::default();
+        placed_ids.insert((placed_addr, res_words), res_id);
+
+        let mut rest_tex = [0u32; 14];
+        rest_tex[1] = 4;
+        let mut table = ViewTable::default();
+        table.shapes.push((false, res_words, rest_tex));
+        let placed_payload = (placed_addr & ((1 << 40) - 1)) | (0u64 << 40);
+        let placed_w = [VIEW_TAG, placed_payload as u32, ((placed_payload >> 32) as u32) | (2 << 30)];
+
+        let read_hooks = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let mut image_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let mut non_null_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let mut buffer_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        buffer_slots.insert(1);
+        non_null_slots.insert(1);
+        let mut slot_img = vec![0u64; 16];
+        let mut shown0 = vec![0u64; 16];
+        // Test pre-existing paced address for a different slot: slot 1 must still take op=5,
+        // and transition cleanly from buffer_slots to image_slots with stride zeroing jobs.
+        let mut paced_other = crate::fx::HashSet::default();
+        paced_other.insert(heap_start + 64);
+
+        let view_heaps = vec![(heap_start, heap_end)];
+        let buffers = HashMap::default();
+        let stale_words = HashMap::default();
+        let known = crate::fx::HashSet::default();
+        let targets_at = std::collections::BTreeMap::new();
+        let held_from = HashMap::default();
+        let partial_min_lod = std::collections::HashMap::new();
+        let desc_cnt = [crate::desc_counts(1_245_184)[0], crate::desc_counts(1_245_184)[1]];
+        let out = {
+            let snap = SlotPrepSnap {
+                slot_cache: slot_cache.snap(),
+                stale_words: &stale_words,
+                table: &table,
+                view_heaps: &view_heaps,
+                buffers: &buffers,
+                gone_ids: &EMPTY_GONE,
+                known: &known,
+                placed_ids: &placed_ids,
+                targets_at: &targets_at,
+                held_from: &held_from,
+                images: &images,
+                views: &views,
+                nulls: &EMPTY_NULLS,
+                partial_min_lod: &partial_min_lod,
+                read_hooks: &read_hooks,
+                image_slots: &image_slots,
+                non_null_slots: &non_null_slots,
+                buffer_slots: &buffer_slots,
+                instance: None,
+                phys: ash::vk::PhysicalDevice::null(),
+                heap_slots,
+                strides_cap: u64::from(heap_slots),
+                slot_cache_fast_len: heap_slots as usize,
+                view_addr_fast_len: heap_slots as usize,
+                bits_words_len: 1,
+                retry_bloom: None,
+                sample_nav: false,
+                sample_az: false,
+                stride_owed_none: true,
+                view_align: 4,
+                texel_align: 4,
+                fast_aside: true,
+                has_strides: true,
+                index_slots: true,
+                min_lod_supported: false,
+                watch_sh_tex_off: true,
+                fresh_images: &EMPTY_FRESH,
+                img_blobs: &img_blobs,
+                slot_img: &slot_img,
+                shown0: &shown0,
+                desc_boff: [0, 0],
+                desc_dsz: [32, 32],
+                desc_cnt,
+                paced_set: &paced_other,
+                structure_views: &EMPTY_STRUCT_VIEWS,
+                sampler_cache: &EMPTY_SAMPLERS,
+                sampler_heaps: &EMPTY_HEAPS,
+                sampler_size: 32,
+                sampler_epoch_ok: true,
+            };
+            prepare_slots_chunk(&snap, &[SlotRead { addr: heap_start + 32, words: placed_w }], 0)
+        };
+        assert!(out.items.is_empty(), "Buf -> Tex transition with paced_other should stay on FastCommit op=5");
+        assert_eq!(out.fast_tex_count, 1);
+        assert!(matches!(out.fast_commits[fast_commit_shard(1)].as_slice(), [FastCommit { fidx: 1, op: 5, resource, .. }] if *resource == res_id));
+        let shard = 1usize & (crate::descjob::DESC_SHARDS - 1);
+        assert_eq!(out.sharded[shard].len(), 3, "expect 2 stride-zero jobs (sel: 2) + 1 texture descriptor write (sel: 0)");
+        assert!(matches!(out.sharded[shard][0], crate::descjob::Job::Bytes { sel: 2, len: 4, off: 4, .. }));
+        assert!(matches!(out.sharded[shard][1], crate::descjob::Job::Bytes { sel: 2, len: 8, off, .. } if off == crate::VIEW_ADDRESSES + 8));
+        assert!(matches!(out.sharded[shard][2], crate::descjob::Job::Bytes { sel: 0, .. }));
+
+        // Verify applying FastCommit op=5 clears buffer_slots and sets image_slots.
+        let (slot_cache_ptr, slot_cache_len) = slot_cache.fast_mut_ptr();
+        let (view_addr_ptr, view_addr_len) = view_addr.fast_mut_ptr();
+        let (buf_words_ptr, buf_words_len, buf_summary_ptr) = buffer_slots.raw_mut_parts();
+        let (non_null_words_ptr, non_null_words_len, non_null_summary_ptr) = non_null_slots.raw_mut_parts();
+        let (image_words_ptr, image_words_len, image_summary_ptr) = image_slots.raw_mut_parts();
+        let ctx = FastCommitCtx {
+            slot_cache_ptr,
+            slot_cache_len,
+            view_addr_ptr,
+            view_addr_len,
+            buf_words_ptr,
+            buf_words_len,
+            buf_summary_ptr,
+            non_null_words_ptr,
+            non_null_words_len,
+            non_null_summary_ptr,
+            image_words_ptr,
+            image_words_len,
+            image_summary_ptr,
+            shown0_ptr: shown0.as_mut_ptr(),
+            shown0_len: shown0.len(),
+            slot_img_ptr: slot_img.as_mut_ptr(),
+            slot_img_len: slot_img.len(),
+        };
+        slotprep::commit_fast_parallel(&ctx, &[out], 1);
+        assert!(!buffer_slots.contains(1));
+        assert!(image_slots.contains(1));
+        assert!(non_null_slots.contains(1));
+        assert_eq!(slot_img[1], res_id);
+
+        // When slot 1's own address IS in paced_set, it must fall back to ChunkItem::TexPresharded (so paced_set.remove runs).
+        let mut paced_self = crate::fx::HashSet::default();
+        paced_self.insert(heap_start + 32);
+        let mut fresh_cache = crate::slotcache::SlotCache::default();
+        fresh_cache.set_fast_range(heap_start, heap_end);
+        let snap_paced = SlotPrepSnap {
+            slot_cache: fresh_cache.snap(),
+            stale_words: &stale_words,
+            table: &table,
+            view_heaps: &view_heaps,
+            buffers: &buffers,
+            gone_ids: &EMPTY_GONE,
+            known: &known,
+            placed_ids: &placed_ids,
+            targets_at: &targets_at,
+            held_from: &held_from,
+            images: &images,
+            views: &views,
+            nulls: &EMPTY_NULLS,
+            partial_min_lod: &partial_min_lod,
+            read_hooks: &read_hooks,
+            image_slots: &image_slots,
+            non_null_slots: &non_null_slots,
+            buffer_slots: &buffer_slots,
+            instance: None,
+            phys: ash::vk::PhysicalDevice::null(),
+            heap_slots,
+            strides_cap: u64::from(heap_slots),
+            slot_cache_fast_len: heap_slots as usize,
+            view_addr_fast_len: heap_slots as usize,
+            bits_words_len: 1,
+            retry_bloom: None,
+            sample_nav: false,
+            sample_az: false,
+            stride_owed_none: true,
+            view_align: 4,
+            texel_align: 4,
+            fast_aside: true,
+            has_strides: true,
+            index_slots: true,
+            min_lod_supported: false,
+            watch_sh_tex_off: true,
+            fresh_images: &EMPTY_FRESH,
+            img_blobs: &img_blobs,
+            slot_img: &slot_img,
+            shown0: &shown0,
+            desc_boff: [0, 0],
+            desc_dsz: [32, 32],
+            desc_cnt,
+            paced_set: &paced_self,
+            structure_views: &EMPTY_STRUCT_VIEWS,
+            sampler_cache: &EMPTY_SAMPLERS,
+            sampler_heaps: &EMPTY_HEAPS,
+            sampler_size: 32,
+            sampler_epoch_ok: true,
+        };
+        let out_paced = prepare_slots_chunk(&snap_paced, &[SlotRead { addr: heap_start + 32, words: placed_w }], 0);
+        assert_eq!(out_paced.fast_tex_count, 0);
+        assert!(matches!(out_paced.items.as_slice(), [ChunkItem::TexPresharded { fidx: 1, .. }]));
     }
 }

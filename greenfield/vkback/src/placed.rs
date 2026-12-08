@@ -206,6 +206,10 @@ impl VulkanBackend {
                     slots.dedup();
                 }
                 self.unnamed.remove(&new_res);
+                if !self.twins.is_empty() && self.has_twin(new_res) {
+                    self.read_hooks.insert(index);
+                }
+                let _ = self.texw.wake_deferred(new_res);
             }
         }
     }

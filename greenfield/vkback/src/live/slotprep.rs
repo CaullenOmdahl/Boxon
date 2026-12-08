@@ -188,9 +188,7 @@ pub(super) struct SlotPrepSnap<'a> {
     pub(super) desc_boff: [u64; 2],
     pub(super) desc_dsz: [u64; 2],
     pub(super) desc_cnt: [u32; 2],
-    pub(super) paced_set_empty: bool,
-    pub(super) twins_empty: bool,
-    pub(super) deferred_empty: bool,
+    pub(super) paced_set: &'a crate::fx::HashSet<u64>,
     pub(super) structure_views: &'a std::collections::HashMap<u32, crate::rtas::StructureViewBinding>,
     pub(super) sampler_cache: &'a HashMap<[u32; 13], (ash::vk::Sampler, crate::Blob)>,
     pub(super) sampler_heaps: &'a HashMap<u64, crate::Heap>,
@@ -455,17 +453,22 @@ fn push_tex_item(
     let uav_needs_texback = !srv
         && resource != 0
         && snap.images.get(&resource).is_some_and(|i| crate::texback::wanted(&i.desc));
+    let had_buf = snap.buffer_slots.contains(idx);
     if !uav_needs_texback
         && snap.fast_aside
         && u64::from(idx) < snap.strides_cap
         && crate::desccheck::check_slot(binding as u32, idx, snap.desc_cnt[binding])
         && !snap.read_hooks.contains(idx)
-        && !snap.buffer_slots.contains(idx)
         && !snap.fresh_images.contains_key(&image)
         && let Some(blob) = snap.img_blobs.get(&(binding as u32, ash::vk::Handle::as_raw(view)))
     {
+        let shard = (idx as usize) & (crate::descjob::DESC_SHARDS - 1);
+        if had_buf && snap.has_strides {
+            sharded[shard].push(crate::descjob::Job::Bytes { sel: 2, len: 4, off: u64::from(idx) * 4, data: [0; crate::DESC_MAX] });
+            sharded[shard].push(crate::descjob::Job::Bytes { sel: 2, len: 8, off: crate::VIEW_ADDRESSES + u64::from(idx) * 8, data: [0; crate::DESC_MAX] });
+        }
         let off = snap.desc_boff[binding] + u64::from(idx) * snap.desc_dsz[binding];
-        sharded[(idx as usize) & (crate::descjob::DESC_SHARDS - 1)].push(crate::descjob::Job::Bytes {
+        sharded[shard].push(crate::descjob::Job::Bytes {
             sel: 0,
             len: blob.len as u8,
             off,
@@ -474,11 +477,12 @@ fn push_tex_item(
         let raw_img = ash::vk::Handle::as_raw(image);
         let fast_base = snap.index_slots
             && !clamped
-            && (!known_placed || snap.paced_set_empty)
+            && (!known_placed || snap.paced_set.is_empty() || !snap.paced_set.contains(&addr))
             && can_fast_commit(snap, addr, idx, cache_fast, false);
         let old_res = snap.slot_img.get(idx as usize).copied().unwrap_or(0);
         let old_raw = snap.shown0.get(idx as usize).copied().unwrap_or(0);
         if fast_base
+            && !had_buf
             && resource != 0
             && snap.image_slots.contains(idx)
             && snap.non_null_slots.contains(idx)
@@ -499,8 +503,6 @@ fn push_tex_item(
             && (known_placed || resource == 0)
             && (idx as usize) < snap.shown0.len()
             && (idx as usize) < snap.slot_img.len()
-            && snap.twins_empty
-            && snap.deferred_empty
         {
             let new_res = if known_placed { resource } else { 0 };
             out.fast_commits[fast_commit_shard(idx)].push(FastCommit {
@@ -1434,6 +1436,7 @@ fn apply_fast_commit_shard(ctx: &FastCommitCtx, chunks: &[ChunkOut], shard: usiz
                     5 => {
                         debug_assert!(i < ctx.shown0_len && i < ctx.slot_img_len);
                         debug_assert!(((fc.fidx >> 6) as usize) < ctx.image_words_len);
+                        crate::slotcache::SlotBits::remove_raw_disjoint(ctx.buf_words_ptr, ctx.buf_summary_ptr, fc.fidx);
                         crate::slotcache::SlotBits::insert_raw_disjoint(ctx.non_null_words_ptr, ctx.non_null_summary_ptr, fc.fidx);
                         crate::slotcache::SlotBits::insert_raw_disjoint(ctx.image_words_ptr, ctx.image_summary_ptr, fc.fidx);
                         *ctx.shown0_ptr.add(i) = fc.buf_addr;
