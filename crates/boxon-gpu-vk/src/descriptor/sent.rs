@@ -125,6 +125,9 @@ impl SentSlots {
             let run_start = out.len();
             {
                 let _held = self.locks[stripe].0.lock().unwrap_or_else(|e| e.into_inner());
+                let mut cur_word_idx: Option<usize> = None;
+                let mut cur_word: u64 = 0;
+                let mut dirty = false;
                 for &index in &indices[i..run_end] {
                     if index >= self.count {
                         if past == 0 && SENT[PAST_END].load(Relaxed) == 0 {
@@ -133,13 +136,36 @@ impl SentSlots {
                         past += 1;
                         continue;
                     }
+                    let word_idx = index as usize / 64;
+                    if cur_word_idx != Some(word_idx) {
+                        if dirty && let Some(prev) = cur_word_idx {
+                            self.sent[prev].store(cur_word, Relaxed);
+                        }
+                        cur_word = self.sent[word_idx].load(Relaxed);
+                        cur_word_idx = Some(word_idx);
+                        dirty = false;
+                    }
                     let handle = start + u64::from(index) * step;
                     // SAFETY: the handle is a descriptor slot in title memory, at least 16 bytes.
                     let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-                    if let Some(is_null) = self.note(index, words[0] == super::VIEW_TAG) {
-                        if is_null { nulled += 1; } else { views += 1; }
+                    let bit = 1u64 << (index % 64);
+                    let is_view = words[0] == super::VIEW_TAG;
+                    if is_view {
+                        if cur_word & bit == 0 {
+                            cur_word |= bit;
+                            dirty = true;
+                        }
+                        views += 1;
+                        out.push((handle, 0, words));
+                    } else if cur_word & bit != 0 {
+                        cur_word &= !bit;
+                        dirty = true;
+                        nulled += 1;
                         out.push((handle, 0, words));
                     }
+                }
+                if dirty && let Some(prev) = cur_word_idx {
+                    self.sent[prev].store(cur_word, Relaxed);
                 }
                 if out.len() > run_start {
                     let base = crate::record::reserve_loose_seqs((out.len() - run_start) as u64);
@@ -214,5 +240,51 @@ mod tests {
         let s = SentSlots::new(4);
         assert!(s.first_look());
         assert!(!s.first_look());
+    }
+
+    #[test]
+    fn send_batch_updates_sent_bits_across_words_and_stripes() {
+        let step = 32usize;
+        let count = 200u32;
+        let mut heap = vec![0u8; count as usize * step];
+        let start = heap.as_ptr() as u64;
+        let write_slot = |heap: &mut [u8], idx: u32, w0: u32, w1: u32| {
+            let off = idx as usize * step;
+            heap[off..off + 4].copy_from_slice(&w0.to_le_bytes());
+            heap[off + 4..off + 8].copy_from_slice(&w1.to_le_bytes());
+        };
+        // Pre-mark slot 63 (word 0), slot 64 (word 1), and slot 129 (stripe 1, word 2).
+        for idx in [2u32, 63, 64, 129] {
+            write_slot(&mut heap, idx, super::super::VIEW_TAG, idx);
+        }
+        let s = SentSlots::new(count);
+        let mut out = Vec::new();
+        s.send_batch(start, step as u64, &[2, 63, 64, 129], &mut out);
+        assert_eq!(out.len(), 4);
+        for idx in [2u32, 63, 64, 129] {
+            assert!(s.was_sent(idx));
+        }
+
+        // Overwrite slot 63 & 129 with non-views, keep slot 64 as view, add new view 130,
+        // and include never-sent non-view 5 (should not be emitted).
+        write_slot(&mut heap, 63, 0x1111_2222, 63);
+        write_slot(&mut heap, 129, 0x3333_4444, 129);
+        write_slot(&mut heap, 130, super::super::VIEW_TAG, 130);
+        out.clear();
+        s.send_batch(start, step as u64, &[5, 63, 64, 129, 130], &mut out);
+        let emitted: Vec<u64> = out.iter().map(|&(h, _, _)| (h - start) / step as u64).collect();
+        assert_eq!(emitted, vec![63, 64, 129, 130]);
+        assert!(out[0].1 < out[1].1);
+        assert!(!s.was_sent(5));
+        assert!(!s.was_sent(63));
+        assert!(s.was_sent(64));
+        assert!(!s.was_sent(129));
+        assert!(s.was_sent(130));
+        assert!(s.was_sent(2));
+
+        // Second pass on cleared non-views 63 and 129 emits nothing.
+        out.clear();
+        s.send_batch(start, step as u64, &[63, 129], &mut out);
+        assert!(out.is_empty());
     }
 }

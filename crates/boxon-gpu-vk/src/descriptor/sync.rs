@@ -158,15 +158,28 @@ pub(crate) fn sync_heaps() {
         // the copy and compare 7.4 ms of its threads against 13.3, the submitting
         // thread's wait for it 2.0 ms against 2.2-2.6; the picture the same.
         let in_place = step == 32 && crate::safecopy::on();
+        #[derive(Default)]
+        struct SyncScratch {
+            page_bytes: Vec<u8>,
+            changed: Vec<u32>,
+            bits: Vec<u64>,
+            make: Vec<u32>,
+        }
+        thread_local! {
+            static SYNC_SCRATCH: std::cell::RefCell<SyncScratch> = std::cell::RefCell::new(SyncScratch::default());
+        }
         let run_pass = |work: &[(usize, usize, bool)], chunk_size: usize| -> Vec<std::sync::Mutex<SyncPart>> {
             let chunk_size = chunk_size.max(1);
             let found: Vec<std::sync::Mutex<SyncPart>> = work.chunks(chunk_size).map(|_| Default::default()).collect();
             crate::spread::each_view(true, found.len(), &|n| {
+                SYNC_SCRATCH.with(|cell| {
+                let mut sc = cell.borrow_mut();
+                let SyncScratch { page_bytes, changed, bits, make } = &mut *sc;
+                make.clear();
+                if make.capacity() < 256 {
+                    make.reserve(256);
+                }
                 let mut out = SyncPart::default();
-                let mut page_bytes: Vec<u8> = Vec::new();
-                let mut changed: Vec<u32> = Vec::new();
-                let mut bits: Vec<u64> = Vec::new();
-                let mut make: Vec<u32> = Vec::new();
                 for &(from, to, check) in work.chunks(chunk_size).nth(n).unwrap_or_default() {
                     let checking = check.then(std::time::Instant::now);
                     let slots = changed_slots(from, to, start as usize, step, mirrored_count);
@@ -182,7 +195,7 @@ pub(crate) fn sync_heaps() {
                         changed.clear();
                         // SAFETY: as below; title memory is read by a copy that
                         // fails where a page is not there.
-                        let whole = unsafe { copied.changes_in_place(first as u32, lead as *const u8, count as usize, &mut bits, &mut changed) };
+                        let whole = unsafe { copied.changes_in_place(first as u32, lead as *const u8, count as usize, bits, changed) };
                         out.ns[1] += since(at);
                         // (A run of marked slots is no page; nor does it ask the guards.)
                         if !port || check {
@@ -203,7 +216,7 @@ pub(crate) fn sync_heaps() {
                         // where 2,048 reads in place would fault.
                         let at = std::time::Instant::now();
                         page_bytes.resize(to - from, 0);
-                        if !crate::safecopy::read_into(from as *const u8, &mut page_bytes) {
+                        if !crate::safecopy::read_into(from as *const u8, page_bytes) {
                             continue;
                         }
                         out.ns[0] += since(at);
@@ -221,12 +234,12 @@ pub(crate) fn sync_heaps() {
                         let at = std::time::Instant::now();
                         // SAFETY: the parts are ranges of the heap apart from one
                         // another, and only records that lie whole in one are its.
-                        unsafe { copied.changes(first as u32, &records[..(count * step) as usize], &mut changed) };
+                        unsafe { copied.changes(first as u32, &records[..(count * step) as usize], changed) };
                         out.ns[1] += since(at);
                         records
                     };
                     let at = std::time::Instant::now();
-                    for &index in &changed {
+                    for &index in changed.iter() {
                         let at = (u64::from(index) - first) as usize * step as usize;
                         let w0 = records
                             .get(at..at + 4)
@@ -253,10 +266,11 @@ pub(crate) fn sync_heaps() {
                 out.mirrored = make.len() as u64;
                 if !make.is_empty() {
                     let at = std::time::Instant::now();
-                    sink.take_batch(start, step, &make, &mut out.loose);
+                    sink.take_batch(start, step, make, &mut out.loose);
                     out.ns[2] += since(at);
                 }
                 *found[n].lock().unwrap_or_else(|e| e.into_inner()) = out;
+                });
             });
             found
         };

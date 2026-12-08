@@ -311,10 +311,20 @@ pub(crate) fn write_packed(packed: &[u8], count: usize, sequence: &AtomicU64) {
 /// before the batch can reach the unix side (the remap registration, `crate::maporder`).
 pub(crate) fn write_then(events: &[(u8, &[u8])], sequence: &AtomicU64, then: Option<&mut dyn FnMut(u64)>) {
     let mut b = lock_counted(&BUF, 0);
+    if !events.is_empty() {
+        let extra: usize = events.iter().map(|(_, p)| 13 + p.len()).sum();
+        b.reserve(extra);
+    }
     let mut queue_call = false;
     let mut last = 0;
+    let mut next_seq = if events.is_empty() {
+        0
+    } else {
+        sequence.fetch_add(events.len() as u64, Relaxed)
+    };
     for &(kind, payload) in events {
-        let seq = sequence.fetch_add(1, Relaxed);
+        let seq = next_seq;
+        next_seq += 1;
         last = seq;
         b.push(kind);
         b.extend_from_slice(&seq.to_le_bytes());
