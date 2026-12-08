@@ -47,17 +47,30 @@ impl VulkanBackend {
     /// command order so live descriptor buffers never swap in an unsubmitted TLAS address ahead of
     /// in-flight work.
     pub(crate) fn write_as_slot(&mut self, index: u32, tlas_addr: u64) {
+        self.write_as_slots(&[index], tlas_addr);
+    }
+
+    /// Writes `tlas_addr` (0 = null) to binding 7 (`AS_BINDING`) across all `slots` in one setup
+    /// command batch with a single trailing descriptor-buffer barrier.
+    pub(crate) fn write_as_slots(&mut self, slots: &[u32], tlas_addr: u64) {
+        if slots.is_empty() {
+            return;
+        }
         let Some((boff, dsz, cnt)) = self.rtas.desc_layout() else {
             return;
         };
-        if index >= cnt {
+        if slots.iter().all(|&s| s >= cnt) {
             return;
         }
         let blob = as_blob(&self.dbx, dsz, tlas_addr);
         let dbuf = self.dbuf0.buf;
-        let off = boff + u64::from(index) * dsz;
         let _ = self.record_setup(|d, cb| unsafe {
-            d.dev.cmd_update_buffer(cb, dbuf, off, &blob);
+            for &index in slots {
+                if index < cnt {
+                    let off = boff + u64::from(index) * dsz;
+                    d.dev.cmd_update_buffer(cb, dbuf, off, &blob);
+                }
+            }
             let b = [vk::MemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
                 .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)

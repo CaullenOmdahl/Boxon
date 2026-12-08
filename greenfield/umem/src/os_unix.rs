@@ -119,13 +119,55 @@ pub(crate) unsafe fn protect_range(at: usize, len: usize, prot: Prot) -> Result<
     Ok(())
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+unsafe fn copy_from_wc_sse41(src: *const u8, dst: *mut u8, len: usize) {
+    use core::arch::x86_64::{__m128i, _mm_storeu_si128, _mm_stream_load_si128};
+    let mut off = 0usize;
+    let lead = ((16 - (src as usize & 15)) & 15).min(len);
+    if lead > 0 {
+        unsafe { std::ptr::copy_nonoverlapping(src, dst, lead) };
+        off = lead;
+    }
+    while off + 64 <= len {
+        let s0 = unsafe { _mm_stream_load_si128(src.add(off) as *const __m128i as *mut __m128i) };
+        let s1 = unsafe { _mm_stream_load_si128(src.add(off + 16) as *const __m128i as *mut __m128i) };
+        let s2 = unsafe { _mm_stream_load_si128(src.add(off + 32) as *const __m128i as *mut __m128i) };
+        let s3 = unsafe { _mm_stream_load_si128(src.add(off + 48) as *const __m128i as *mut __m128i) };
+        unsafe {
+            _mm_storeu_si128(dst.add(off) as *mut __m128i, s0);
+            _mm_storeu_si128(dst.add(off + 16) as *mut __m128i, s1);
+            _mm_storeu_si128(dst.add(off + 32) as *mut __m128i, s2);
+            _mm_storeu_si128(dst.add(off + 48) as *mut __m128i, s3);
+        }
+        off += 64;
+    }
+    while off + 16 <= len {
+        let s = unsafe { _mm_stream_load_si128(src.add(off) as *const __m128i as *mut __m128i) };
+        unsafe { _mm_storeu_si128(dst.add(off) as *mut __m128i, s) };
+        off += 16;
+    }
+    if off < len {
+        unsafe { std::ptr::copy_nonoverlapping(src.add(off), dst.add(off), len - off) };
+    }
+}
+
+unsafe fn copy_from_wc(src: *const u8, dst: *mut u8, len: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if len >= 64 && std::arch::is_x86_feature_detected!("sse4.1") {
+        unsafe { copy_from_wc_sse41(src, dst, len) };
+        return;
+    }
+    unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
+}
+
 pub(crate) unsafe fn read_backing(handle: &OsHandle, off: u64, out: &mut [u8]) -> Result<()> {
     let (base, pre) = (off / PAGE * PAGE, (off % PAGE) as usize);
     let _t = crate::span!("sys read_backing");
     let p = libc::mmap(std::ptr::null_mut(), out.len() + pre, libc::PROT_READ,
         libc::MAP_SHARED, handle.0, base as libc::off_t);
     if p == libc::MAP_FAILED { return Err(os_err()); }
-    std::ptr::copy_nonoverlapping((p as *const u8).add(pre), out.as_mut_ptr(), out.len());
+    copy_from_wc((p as *const u8).add(pre), out.as_mut_ptr(), out.len());
     libc::munmap(p, out.len() + pre);
     Ok(())
 }
@@ -245,5 +287,33 @@ mod tests {
         const P: usize = 64 * 1024;
         let ranges = [(0x10_0000 + 2 * P, P as u64), (0x10_0000, P as u64), (0x10_0000 + P, P as u64), (0x10_0000 + 3 * P, P as u64)];
         assert_eq!(merge_none_ranges(&ranges), vec![(0x10_0000, 4 * P as u64)]);
+    }
+
+    #[test]
+    fn copy_from_wc_handles_unaligned_and_varied_lengths() {
+        let mut src_buf = vec![0u8; 2048];
+        for (i, b) in src_buf.iter_mut().enumerate() {
+            *b = ((i * 131 + 17) & 0xff) as u8;
+        }
+        let mut dst_buf = vec![0u8; 2048];
+        for src_off in [0usize, 1, 7, 13, 15] {
+            for dst_off in [0usize, 3, 9] {
+                for len in [0usize, 7, 15, 16, 17, 63, 64, 65, 1000] {
+                    dst_buf.fill(0);
+                    unsafe {
+                        copy_from_wc(
+                            src_buf.as_ptr().add(src_off),
+                            dst_buf.as_mut_ptr().add(dst_off),
+                            len,
+                        );
+                    }
+                    assert_eq!(
+                        &dst_buf[dst_off..dst_off + len],
+                        &src_buf[src_off..src_off + len],
+                        "src_off={src_off} dst_off={dst_off} len={len}"
+                    );
+                }
+            }
+        }
     }
 }

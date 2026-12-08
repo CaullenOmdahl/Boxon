@@ -594,10 +594,12 @@ impl Live {
         }
         if let Call::RtasBuild { kind, dst_va, flags, as_type, num_descs, instances_va, geoms, .. } = rec.call {
             self.be.handle_rtas_build(kind, dst_va, flags, as_type, num_descs, instances_va, &geoms);
+            self.be.pf(if as_type == 0 { "live: call RtasBuild (TLAS)" } else { "live: call RtasBuild (BLAS)" }, t0);
             return;
         }
         if let Call::RtasCopy { dst_va, src_va, mode, .. } = rec.call {
             self.be.handle_rtas_copy(dst_va, src_va, mode);
+            self.be.pf("live: call RtasCopy", t0);
             return;
         }
         if matches!(rec.call, Call::ViewEntry { .. } | Call::ViewShape { .. } | Call::ViewForget { .. }) {

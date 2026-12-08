@@ -338,17 +338,22 @@ impl RtasPool {
         self.desc_layout
     }
 
-    pub(crate) fn register_guest_tlas(&mut self, guest_va: u64, tlas_device_address: u64) {
+    /// Associates `guest_va` with `tlas_device_address` and returns the structure-view slots
+    /// bound to `guest_va` whose TLAS device address actually changed.
+    pub(crate) fn register_guest_tlas(&mut self, guest_va: u64, tlas_device_address: u64) -> Vec<u32> {
         if guest_va == 0 || tlas_device_address == 0 {
             self.guest_tlas.remove(&guest_va);
-        } else {
-            self.guest_tlas.insert(guest_va, tlas_device_address);
-            for b in self.structure_views.values_mut() {
-                if b.guest_va == guest_va {
-                    b.tlas_device_address = tlas_device_address;
-                }
+            return Vec::new();
+        }
+        self.guest_tlas.insert(guest_va, tlas_device_address);
+        let mut changed = Vec::new();
+        for b in self.structure_views.values_mut() {
+            if b.guest_va == guest_va && b.tlas_device_address != tlas_device_address {
+                b.tlas_device_address = tlas_device_address;
+                changed.push(b.slot);
             }
         }
+        changed
     }
 
     pub(crate) fn clear_structure_view(&mut self, slot: u32) -> bool {
@@ -378,6 +383,7 @@ impl RtasPool {
         slots
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn slots_for_guest_tlas(&self, guest_va: u64) -> Vec<u32> {
         self.structure_views
             .values()
@@ -748,9 +754,14 @@ mod tests {
         assert_eq!(pool.desc_layout(), Some((0x4000, 16, 4096)));
 
         assert_eq!(pool.tlas_address_for(0xdead_beef), None);
-        pool.register_guest_tlas(0xdead_beef, 0x1_0000_0000);
+        assert!(pool.register_guest_tlas(0xdead_beef, 0x1_0000_0000).is_empty());
         assert_eq!(pool.tlas_address_for(0xdead_beef), Some(0x1_0000_0000));
-        pool.register_guest_tlas(0xdead_beef, 0);
+        pool.register_structure_view(7, 0xdead_beef, 1);
+        assert_eq!(pool.slots_for_guest_tlas(0xdead_beef), vec![7]);
+        assert_eq!(pool.register_guest_tlas(0xdead_beef, 0x1_0000_0000), vec![7]);
+        assert_eq!(pool.register_guest_tlas(0xdead_beef, 0x1_0000_0000), Vec::<u32>::new());
+        assert_eq!(pool.register_guest_tlas(0xdead_beef, 0x2_0000_0000), vec![7]);
+        assert!(pool.register_guest_tlas(0xdead_beef, 0).is_empty());
         assert_eq!(pool.tlas_address_for(0xdead_beef), None);
     }
 

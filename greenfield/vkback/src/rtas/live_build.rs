@@ -7,8 +7,10 @@ use ash::vk;
 use std::collections::HashMap;
 
 const SLAB_BYTES: u64 = 64 << 20;
-const MAX_SLABS: usize = 14;
+const MAX_SLABS: usize = 24;
 const AS_ALIGN: u64 = 256;
+const DEFAULT_SCRATCH_BYTES: u64 = 64 << 20;
+const DEFAULT_INST_RING_BYTES: u64 = 32 << 20;
 const TLAS_RING_SLOTS: usize = 4;
 const MAX_TLAS_INSTANCES: usize = 65_536;
 const GEOM_STRIDE: usize = 56;
@@ -51,6 +53,55 @@ struct LiveAsHandle {
     offset: u64,
     capacity: u64,
     last_used_frame: u64,
+    geom_sig: (u64, u64),
+    is_static: bool,
+}
+
+fn compute_blas_geom_sig(guest_flags: u32, geoms: &[u8], resolved_addrs: &[(u64, u64, u64)]) -> (u64, u64) {
+    #[inline(always)]
+    fn mix64(mut h: u64, v: u64, prime: u64) -> u64 {
+        h ^= v;
+        h = h.wrapping_mul(prime);
+        h ^ (h >> 29)
+    }
+    let (mut h0, mut h1) = (0xcbf2_9ce4_8422_2325u64, 0x9e37_79b9_7f4a_7c15u64);
+    const P0: u64 = 0x1000_0000_01b3;
+    const P1: u64 = 0xbf58_476d_1ce4_e5b9;
+    h0 = mix64(h0, u64::from(guest_flags), P0);
+    h1 = mix64(h1, u64::from(guest_flags), P1);
+    for chunk in geoms.chunks_exact(8) {
+        let v = u64::from_le_bytes(chunk.try_into().unwrap());
+        h0 = mix64(h0, v, P0);
+        h1 = mix64(h1, v.rotate_left(17), P1);
+    }
+    for &b in geoms.chunks_exact(8).remainder() {
+        h0 = mix64(h0, u64::from(b), P0);
+        h1 = mix64(h1, u64::from(b), P1);
+    }
+    for &(v_da, i_da, t_da) in resolved_addrs {
+        h0 = mix64(h0, v_da, P0);
+        h0 = mix64(h0, i_da, P0);
+        h0 = mix64(h0, t_da, P0);
+        h1 = mix64(h1, v_da.rotate_left(13), P1);
+        h1 = mix64(h1, i_da.rotate_left(29), P1);
+        h1 = mix64(h1, t_da.rotate_left(7), P1);
+    }
+    (h0, h1)
+}
+
+fn bump_ring_offset(cursor: &mut u64, base_addr: u64, size: u64, align: u64, need: u64) -> Option<(u64, u64, bool)> {
+    let base_aligned = RtasPool::align_scratch(base_addr, align);
+    let limit = base_addr.checked_add(size)?;
+    let pos = RtasPool::align_scratch(base_addr.checked_add(*cursor)?, align);
+    if pos.checked_add(need).is_some_and(|e| e <= limit) {
+        *cursor = (pos + need) - base_addr;
+        return Some((pos, pos - base_addr, false));
+    }
+    if base_aligned.checked_add(need).is_some_and(|e| e <= limit) {
+        *cursor = (base_aligned + need) - base_addr;
+        return Some((base_aligned, base_aligned - base_addr, true));
+    }
+    None
 }
 
 struct TlasSlot {
@@ -100,6 +151,11 @@ pub(crate) struct LiveRtasState {
     guest_blas_alias: HashMap<u64, (u64, u64)>,
     tlas_rings: HashMap<u64, TlasRing>,
     scratch: Option<Buf>,
+    scratch_cursor: u64,
+    blas_builds_pending_barrier: bool,
+    inst_ring: Option<Buf>,
+    inst_ring_cursor: u64,
+    inst_scratch: Vec<u8>,
     compact_query_pool: vk::QueryPool,
     free_compact_queries: Vec<u32>,
     pending_compacts: Vec<PendingCompact>,
@@ -303,18 +359,44 @@ impl LiveRtasState {
         Some((buf, 0, size, false))
     }
 
-    fn ensure_scratch(&mut self, d: &crate::dev::Dev, align: u64, need: u64, retired_temps: &mut Vec<Buf>) -> Result<u64, String> {
-        let aligned_need = RtasPool::align_scratch(need.max(256), align) + align;
-        let enough = self.scratch.as_ref().is_some_and(|b| b.size >= aligned_need);
-        if !enough {
-            let cap = aligned_need.max(4 << 20).next_power_of_two();
-            let buf = d.buffer(cap, vk::BufferUsageFlags::STORAGE_BUFFER, false)?;
-            if let Some(old) = self.scratch.replace(buf) {
-                retired_temps.push(old);
-            }
+    fn alloc_scratch_slice(&mut self, d: &crate::dev::Dev, align: u64, need: u64, retired_temps: &mut Vec<Buf>) -> Result<(u64, bool), String> {
+        let need = need.max(256);
+        if let Some(b) = &self.scratch
+            && let Some((addr, _, wrapped)) = bump_ring_offset(&mut self.scratch_cursor, b.addr, b.size, align, need)
+        {
+            return Ok((addr, wrapped));
         }
-        let addr = self.scratch.as_ref().map_or(0, |b| b.addr);
-        Ok(RtasPool::align_scratch(addr, align))
+        let aligned_need = RtasPool::align_scratch(need, align) + align;
+        let cap = aligned_need.max(DEFAULT_SCRATCH_BYTES).next_power_of_two();
+        let buf = d.buffer(cap, vk::BufferUsageFlags::STORAGE_BUFFER, false)?;
+        if let Some(old) = self.scratch.replace(buf) {
+            retired_temps.push(old);
+        }
+        self.scratch_cursor = 0;
+        let b = self.scratch.as_ref().expect("scratch set above");
+        let (addr, _, _) = bump_ring_offset(&mut self.scratch_cursor, b.addr, b.size, align, need)
+            .ok_or_else(|| "scratch allocation exceeded buffer size".to_string())?;
+        Ok((addr, false))
+    }
+
+    fn alloc_inst_slice(&mut self, d: &crate::dev::Dev, need_bytes: u64, retired_temps: &mut Vec<Buf>) -> Result<(*mut u8, u64), String> {
+        let need = need_bytes.max(64);
+        if let Some(b) = &self.inst_ring
+            && let Some((addr, off, _)) = bump_ring_offset(&mut self.inst_ring_cursor, b.addr, b.size, 16, need)
+        {
+            return Ok((unsafe { b.ptr.add(off as usize) }, addr));
+        }
+        let aligned_need = need + 16;
+        let cap = aligned_need.max(DEFAULT_INST_RING_BYTES).next_power_of_two();
+        let buf = d.buffer(cap, vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR, true)?;
+        if let Some(old) = self.inst_ring.replace(buf) {
+            retired_temps.push(old);
+        }
+        self.inst_ring_cursor = 0;
+        let b = self.inst_ring.as_ref().expect("inst_ring set above");
+        let (addr, off, _) = bump_ring_offset(&mut self.inst_ring_cursor, b.addr, b.size, 16, need)
+            .ok_or_else(|| "instance ring allocation exceeded buffer size".to_string())?;
+        Ok((unsafe { b.ptr.add(off as usize) }, addr))
     }
 
     fn ensure_compact_query_pool(&mut self, d: &crate::dev::Dev) -> Option<(vk::QueryPool, u32)> {
@@ -363,6 +445,12 @@ impl LiveRtasState {
                 dev.free_memory(scratch.mem, None);
             }
         }
+        if let Some(inst_ring) = self.inst_ring.take() {
+            unsafe {
+                dev.destroy_buffer(inst_ring.buf, None);
+                dev.free_memory(inst_ring.mem, None);
+            }
+        }
         if self.compact_query_pool != vk::QueryPool::null() {
             unsafe { dev.destroy_query_pool(self.compact_query_pool, None) };
             self.compact_query_pool = vk::QueryPool::null();
@@ -372,6 +460,9 @@ impl LiveRtasState {
         self.free_ranges.clear();
         self.guest_blas_alias.clear();
         self.slab_cursor = 0;
+        self.scratch_cursor = 0;
+        self.inst_ring_cursor = 0;
+        self.blas_builds_pending_barrier = false;
     }
 }
 
@@ -404,12 +495,9 @@ impl VulkanBackend {
         self.rtas.note_copy(dst_va, src_va, mode);
         self.rtas.live.record_alias(dst_va, src_va);
         if let Some(tlas_da) = self.rtas.tlas_address_for(src_va) {
-            self.rtas.register_guest_tlas(dst_va, tlas_da);
-            let slots = self.rtas.slots_for_guest_tlas(dst_va);
-            for slot in slots {
-                self.write_as_slot(slot, tlas_da);
-                self.rtas.live.stats.tlas_slots_updated += 1;
-            }
+            let slots = self.rtas.register_guest_tlas(dst_va, tlas_da);
+            self.write_as_slots(&slots, tlas_da);
+            self.rtas.live.stats.tlas_slots_updated += slots.len() as u64;
         }
     }
 
@@ -423,6 +511,7 @@ impl VulkanBackend {
         let mut vk_geoms = Vec::with_capacity(geoms.len() / GEOM_STRIDE);
         let mut vk_ranges = Vec::with_capacity(geoms.len() / GEOM_STRIDE);
         let mut prim_counts = Vec::with_capacity(geoms.len() / GEOM_STRIDE);
+        let mut resolved_addrs = Vec::with_capacity(geoms.len() / GEOM_STRIDE);
 
         for chunk in geoms.chunks_exact(GEOM_STRIDE) {
             let geom_type = u32::from_le_bytes(chunk[0..4].try_into().unwrap());
@@ -494,12 +583,23 @@ impl VulkanBackend {
             vk_geoms.push(g);
             vk_ranges.push(r);
             prim_counts.push(prim_count);
+            resolved_addrs.push((v_loc.device_address, i_da, t_da));
         }
 
         if vk_geoms.is_empty() {
             return;
         }
         let is_dynamic = guest_flags & 0x8 != 0;
+        let geom_sig = compute_blas_geom_sig(guest_flags, geoms, &resolved_addrs);
+        if !is_dynamic
+            && let Some(existing) = self.rtas.live.guest_blas.get_mut(&dst_va)
+            && existing.is_static
+            && existing.geom_sig == geom_sig
+        {
+            existing.last_used_frame = self.present_no;
+            self.rtas.live.stats.host_blas_reused += 1;
+            return;
+        }
         let build_flags = if is_dynamic {
             vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_BUILD
         } else {
@@ -555,7 +655,7 @@ impl VulkanBackend {
             self.rtas.live.stats.host_blas_skipped_oom += 1;
             return;
         };
-        let Ok(scratch_addr) = self.rtas.live.ensure_scratch(&self.d, align, sizes.build_scratch_size, &mut self.setup_temps) else {
+        let Ok((scratch_addr, scratch_wrapped)) = self.rtas.live.alloc_scratch_slice(&self.d, align, sizes.build_scratch_size, &mut self.setup_temps) else {
             self.rtas.live.stats.host_blas_skipped_oom += 1;
             return;
         };
@@ -579,9 +679,16 @@ impl VulkanBackend {
         } else {
             None
         };
+        let has_compact = compact_query.is_some();
         if self.record_setup(|d, cb| unsafe {
-            record_as_build_with_barrier(&d.dev, &accel_fn, cb, &build_info, &vk_ranges);
+            if scratch_wrapped {
+                let b = [crate::rtas::scratch_uav_barrier()];
+                d.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&b));
+            }
+            accel_fn.cmd_build_acceleration_structures(cb, std::slice::from_ref(&build_info), &[&vk_ranges]);
             if let Some((qpool, q_idx)) = compact_query {
+                let b = [crate::rtas::scratch_uav_barrier()];
+                d.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&b));
                 d.dev.cmd_reset_query_pool(cb, qpool, q_idx, 1);
                 accel_fn.cmd_write_acceleration_structures_properties(
                     cb,
@@ -598,6 +705,7 @@ impl VulkanBackend {
             unsafe { accel_fn.destroy_acceleration_structure(accel, None) };
             return;
         }
+        self.rtas.live.blas_builds_pending_barrier = !has_compact;
         if let Some((_, q_idx)) = compact_query {
             self.rtas.live.pending_compacts.push(PendingCompact {
                 dst_va,
@@ -614,6 +722,8 @@ impl VulkanBackend {
             offset,
             capacity,
             last_used_frame: self.present_no,
+            geom_sig,
+            is_static: !is_dynamic,
         });
         if reused {
             self.rtas.live.stats.host_blas_reused += 1;
@@ -716,6 +826,8 @@ impl VulkanBackend {
                 continue;
             };
             let last_used_frame = old.last_used_frame;
+            let geom_sig = old.geom_sig;
+            let is_static = old.is_static;
             let old_entry = std::mem::replace(
                 old,
                 LiveAsHandle {
@@ -725,6 +837,8 @@ impl VulkanBackend {
                     offset,
                     capacity,
                     last_used_frame,
+                    geom_sig,
+                    is_static,
                 },
             );
             for (_, da) in self.rtas.live.guest_blas_alias.values_mut() {
@@ -741,7 +855,9 @@ impl VulkanBackend {
     }
 
     fn live_build_tlas(&mut self, dst_va: u64, guest_flags: u32, num_descs: u32, instances_va: u64) {
+        let t_drain = crate::tick::Tick::now();
         self.drain_blas_compactions();
+        self.pf("rtas:  tlas drain_compacts", t_drain);
         let count = (num_descs as usize).min(MAX_TLAS_INSTANCES);
         if count == 0 || instances_va == 0 {
             return;
@@ -750,12 +866,18 @@ impl VulkanBackend {
         let Some(accel_fn) = self.accel_fn.clone() else { return };
 
         let byte_len = count * 64;
-        let mut raw = vec![0u8; byte_len];
-        if tm.m.read_backing(instances_va as usize, &mut raw).is_err() {
+        let mut raw = std::mem::take(&mut self.rtas.live.inst_scratch);
+        raw.resize(byte_len, 0);
+        let t_read = crate::tick::Tick::now();
+        let read_res = tm.m.read_backing(instances_va as usize, &mut raw);
+        self.pf("rtas:  tlas read_backing", t_read);
+        if read_res.is_err() {
+            self.rtas.live.inst_scratch = raw;
             self.rtas.live.stats.host_tlas_skipped_unmapped += 1;
             return;
         }
 
+        let t_map = crate::tick::Tick::now();
         let (mut total, mut mapped, mut unmapped, mut zero) = (0u64, 0u64, 0u64, 0u64);
         let mut used_blas: crate::fx::HashSet<u64> = crate::fx::HashSet::default();
         let frame_no = self.present_no;
@@ -778,17 +900,17 @@ impl VulkanBackend {
         self.rtas.live.stats.tlas_inst_unmapped += unmapped;
         self.rtas.live.stats.tlas_inst_zero += zero;
 
-        let Ok(ibuf) = self.d.buffer(
-            byte_len as u64,
-            vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR,
-            true,
-        ) else {
+        let inst_alloc = self.rtas.live.alloc_inst_slice(&self.d, byte_len as u64, &mut self.setup_temps);
+        let Ok((inst_ptr, ibuf_addr)) = inst_alloc else {
+            self.rtas.live.inst_scratch = raw;
+            self.pf("rtas:  tlas map+copy_insts", t_map);
             return;
         };
-        unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), ibuf.ptr, byte_len) };
-        let ibuf_addr = ibuf.addr;
-        self.setup_temps.push(ibuf);
+        unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), inst_ptr, byte_len) };
+        self.rtas.live.inst_scratch = raw;
+        self.pf("rtas:  tlas map+copy_insts", t_map);
 
+        let t_rec = crate::tick::Tick::now();
         let (geom, range) = tlas_instance_geometry(ibuf_addr, count as u32);
         let geoms = [geom];
         let ranges = [range];
@@ -813,7 +935,8 @@ impl VulkanBackend {
         }
         let alloc_bytes = sizes.acceleration_structure_size.max(64 << 10).next_power_of_two();
         let align = self.rtas.scratch_min_alignment;
-        let Ok(scratch_addr) = self.rtas.live.ensure_scratch(&self.d, align, sizes.build_scratch_size, &mut self.setup_temps) else {
+        let Ok((scratch_addr, scratch_wrapped)) = self.rtas.live.alloc_scratch_slice(&self.d, align, sizes.build_scratch_size, &mut self.setup_temps) else {
+            self.pf("rtas:  tlas sizes+record", t_rec);
             return;
         };
 
@@ -823,6 +946,7 @@ impl VulkanBackend {
             let ring = self.rtas.live.tlas_rings.entry(dst_va).or_default();
             let slot_idx = if ring.slots.len() < TLAS_RING_SLOTS {
                 let Ok(buf) = self.d.buffer(alloc_bytes, vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR, false) else {
+                    self.pf("rtas:  tlas sizes+record", t_rec);
                     return;
                 };
                 let as_ci = vk::AccelerationStructureCreateInfoKHR::default()
@@ -831,6 +955,7 @@ impl VulkanBackend {
                     .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL);
                 let Ok(accel) = (unsafe { accel_fn.create_acceleration_structure(&as_ci, None) }) else {
                     self.d.free_buf(buf);
+                    self.pf("rtas:  tlas sizes+record", t_rec);
                     return;
                 };
                 let addr_info = vk::AccelerationStructureDeviceAddressInfoKHR::default().acceleration_structure(accel);
@@ -848,6 +973,7 @@ impl VulkanBackend {
                 ring.cursor = idx + 1;
                 if ring.slots[idx].capacity < sizes.acceleration_structure_size.max(256) {
                     let Ok(buf) = self.d.buffer(alloc_bytes, vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR, false) else {
+                        self.pf("rtas:  tlas sizes+record", t_rec);
                         return;
                     };
                     let as_ci = vk::AccelerationStructureCreateInfoKHR::default()
@@ -856,6 +982,7 @@ impl VulkanBackend {
                         .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL);
                     let Ok(accel) = (unsafe { accel_fn.create_acceleration_structure(&as_ci, None) }) else {
                         self.d.free_buf(buf);
+                        self.pf("rtas:  tlas sizes+record", t_rec);
                         return;
                     };
                     let addr_info = vk::AccelerationStructureDeviceAddressInfoKHR::default().acceleration_structure(accel);
@@ -886,12 +1013,21 @@ impl VulkanBackend {
             .dst_acceleration_structure(tlas_accel)
             .scratch_data(vk::DeviceOrHostAddressKHR { device_address: scratch_addr });
 
+        let need_pre_barrier = self.rtas.live.blas_builds_pending_barrier || scratch_wrapped;
         if self.record_setup(|d, cb| unsafe {
+            if need_pre_barrier {
+                let b = [crate::rtas::scratch_uav_barrier()];
+                d.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&b));
+            }
             record_as_build_with_barrier(&d.dev, &accel_fn, cb, &build_info, &ranges);
         }).is_err() {
+            self.pf("rtas:  tlas sizes+record", t_rec);
             return;
         }
+        self.rtas.live.blas_builds_pending_barrier = false;
+        self.pf("rtas:  tlas sizes+record", t_rec);
 
+        let t_slots = crate::tick::Tick::now();
         self.rtas.live.stats.host_tlas_built += 1;
         if self.rtas.live.stats.host_tlas_built % 10 == 0 && self.rtas.live.slabs.len() >= MAX_SLABS.saturating_sub(2) {
             let mut accels = Vec::new();
@@ -901,17 +1037,15 @@ impl VulkanBackend {
                 self.rtas.queue_retire(evict_retire, a, vk::Buffer::null(), vk::DeviceMemory::null());
             }
         }
-        self.rtas.register_guest_tlas(dst_va, tlas_da);
-        let mut slots = self.rtas.slots_for_guest_tlas(dst_va);
+        let mut slots = self.rtas.register_guest_tlas(dst_va, tlas_da);
         for s in extra_slots {
             if !slots.contains(&s) {
                 slots.push(s);
             }
         }
-        for slot in slots {
-            self.write_as_slot(slot, tlas_da);
-            self.rtas.live.stats.tlas_slots_updated += 1;
-        }
+        self.write_as_slots(&slots, tlas_da);
+        self.rtas.live.stats.tlas_slots_updated += slots.len() as u64;
+        self.pf("rtas:  tlas write_slots", t_slots);
     }
 }
 
@@ -944,6 +1078,8 @@ mod tests {
             offset: 0,
             capacity: 256,
             last_used_frame: 10,
+            geom_sig: (0, 0),
+            is_static: false,
         });
         assert_eq!(st.blas_address_for(0x8000_1000), Some(0xDEAD_BEEF_0000));
         st.record_alias(0x9000_2000, 0x8000_1000);
@@ -972,6 +1108,8 @@ mod tests {
             offset: 0,
             capacity: 512,
             last_used_frame: 10,
+            geom_sig: (0, 0),
+            is_static: false,
         });
         st.guest_blas.insert(0x2000, LiveAsHandle {
             accel: vk::AccelerationStructureKHR::null(),
@@ -980,6 +1118,8 @@ mod tests {
             offset: 512,
             capacity: 512,
             last_used_frame: 80,
+            geom_sig: (0, 0),
+            is_static: false,
         });
         st.record_alias(0x1001, 0x1000);
         st.record_alias(0x2001, 0x2000);
@@ -1025,6 +1165,8 @@ mod tests {
             offset: 0,
             capacity: 256,
             last_used_frame: 10,
+            geom_sig: (0, 0),
+            is_static: false,
         });
         st.guest_blas.insert(0x2000, LiveAsHandle {
             accel: vk::AccelerationStructureKHR::null(),
@@ -1033,6 +1175,8 @@ mod tests {
             offset: 256,
             capacity: 256,
             last_used_frame: 85,
+            geom_sig: (0, 0),
+            is_static: false,
         });
         st.record_alias(0x3000, 0x1000);
         // Chained alias hit bumps primary 0x1000 to frame 98 so age-60 and age-15 skip both? Wait: 0x2000 is age 15 at frame 100!
@@ -1072,6 +1216,8 @@ mod tests {
             offset: 0,
             capacity: 256,
             last_used_frame: 1,
+            geom_sig: (0, 0),
+            is_static: false,
         });
         st.guest_blas.insert(0x2000, LiveAsHandle {
             accel: vk::AccelerationStructureKHR::null(),
@@ -1080,6 +1226,8 @@ mod tests {
             offset: 256,
             capacity: 256,
             last_used_frame: 1,
+            geom_sig: (0, 0),
+            is_static: false,
         });
         let mut pinned = crate::fx::HashSet::default();
         pinned.insert(0xA000);
@@ -1104,6 +1252,8 @@ mod tests {
             offset: 0,
             capacity: 256,
             last_used_frame: 10,
+            geom_sig: (0, 0),
+            is_static: false,
         });
         st.record_alias(0x3000, 0x1000);
         assert_eq!(st.blas_address_for(0x3000), Some(0xA000));
@@ -1111,5 +1261,29 @@ mod tests {
         let old = st.guest_blas.remove(&0x1000).unwrap();
         st.guest_blas_alias.retain(|_, &mut (_, da)| da != old.device_address);
         assert_eq!(st.blas_address_for(0x3000), None);
+    }
+
+    #[test]
+    fn blas_geom_sig_tracks_flags_bytes_and_resolved_addrs() {
+        let g0 = [1u8; 56];
+        let mut g1 = [1u8; 56];
+        g1[4] = 2;
+        let a0 = [(0x1000_0000u64, 0x2000_0000u64, 0u64)];
+        let a1 = [(0x1000_0100u64, 0x2000_0000u64, 0u64)];
+        let base = compute_blas_geom_sig(4, &g0, &a0);
+        assert_eq!(base, compute_blas_geom_sig(4, &g0, &a0));
+        assert_ne!(base, compute_blas_geom_sig(8, &g0, &a0));
+        assert_ne!(base, compute_blas_geom_sig(4, &g1, &a0));
+        assert_ne!(base, compute_blas_geom_sig(4, &g0, &a1));
+    }
+
+    #[test]
+    fn ring_offset_bumps_aligns_and_wraps_without_overflow() {
+        let mut cursor = 0u64;
+        assert_eq!(bump_ring_offset(&mut cursor, 0x1000, 1024, 256, 300), Some((0x1000, 0, false)));
+        assert_eq!(bump_ring_offset(&mut cursor, 0x1000, 1024, 256, 300), Some((0x1200, 512, false)));
+        // Next 300 bytes starts at 0x1200 + 512 = 0x1400? cursor = 812 -> aligned 1024 + 300 > 1024 -> wraps cleanly!
+        assert_eq!(bump_ring_offset(&mut cursor, 0x1000, 1024, 256, 300), Some((0x1000, 0, true)));
+        assert_eq!(bump_ring_offset(&mut cursor, 0x1000, 1024, 256, 2048), None);
     }
 }
