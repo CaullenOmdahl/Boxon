@@ -372,6 +372,16 @@ fn dedupe_mode() -> u8 {
     *MODE.get_or_init(|| if boxon_core::env::var("BOXON_VKBACK_DEDUPE").as_deref() == Some("check") { 2 } else { 1 })
 }
 
+pub(crate) fn dedupe_check_mode() -> bool {
+    dedupe_mode() == 2
+}
+
+pub(crate) fn add_deduped_reads(n: u64) {
+    if n > 0 {
+        DEDUPED_READS.fetch_add(n, Relaxed);
+    }
+}
+
 /// A slot read the standalone binding leaves out itself (a repeated table, `draw::State::bind`):
 /// counted with the dedupe's, and in `BOXON_VKBACK_DEDUPE=check` sent marked for vkback to
 /// verify, as the dedupe's own.
@@ -700,61 +710,111 @@ pub(crate) fn take_noted() -> Vec<u64> {
 
 
 
-/// Records the words of a descriptor slot read while a command is being
-/// recorded (`draw::State::bind`, `descriptor` mirrors): with the list call open on this
-/// thread (before the window too), else at once inside the window.
-pub(crate) fn slot(handle: u64, words: [u32; 3]) {
+#[inline(always)]
+fn push_open_slot(
+    o: &mut Open,
+    sent: &mut (u64, FastMap<u64, [u32; 3]>),
+    check_mode: bool,
+    deduped: &mut u64,
+    handle: u64,
+    words: [u32; 3],
+) {
     let mut payload = [0u8; 20];
     payload[..8].copy_from_slice(&handle.to_le_bytes());
     for (k, w) in words.iter().enumerate() {
         payload[8 + 4 * k..12 + 4 * k].copy_from_slice(&w.to_le_bytes());
     }
+    let list = o.calls.first().map_or(0, |c| c.1);
+    const NON_VIEW_SENT: [u32; 3] = [1, 0, 0];
+    if sent.0 != list {
+        sent.0 = list;
+        sent.1.clear();
+    }
+    let is_view = words[0] == crate::descriptor::VIEW_TAG;
+    let key = if is_view { words } else { NON_VIEW_SENT };
+    if sent.1.get(&handle) == Some(&key) {
+        *deduped += 1;
+        if check_mode {
+            payload[..8].copy_from_slice(&(handle | DEDUPED).to_le_bytes());
+            o.slots.extend_from_slice(&payload);
+        }
+        return;
+    }
+    if !is_view || crate::descriptor::slot_dedupable(words) {
+        sent.1.insert(handle, key);
+    } else {
+        sent.1.remove(&handle);
+    }
+    if o.slots.len() >= 20
+        && !check_mode
+        && o.slots[o.slots.len() - 20..o.slots.len() - 12] == payload[..8]
+    {
+        let start = o.slots.len() - 12;
+        o.slots[start..].copy_from_slice(&payload[8..]);
+    } else {
+        o.slots.extend_from_slice(&payload);
+    }
+}
+
+/// Records the words of a batch of descriptor slot handles while a command is open, entering
+/// thread-local state (`OPEN`, `SENT`) and updating [`DEDUPED_READS`] once per batch.
+///
+/// # Safety
+/// Every handle in `handles` must point to at least 12 readable bytes of a title descriptor slot.
+pub(crate) unsafe fn slot_handles_batch(handles: &[u64]) {
+    if handles.is_empty() {
+        return;
+    }
+    let check_mode = dedupe_mode() == 2;
+    let mut deduped = 0u64;
     let held = OPEN.with(|o| {
         let mut o = o.borrow_mut();
         if o.depth == 0 {
             return false;
         }
-        {
-            let list = o.calls.first().map_or(0, |c| c.1);
-            let repeat = SENT.with(|m| {
-                let mut m = m.borrow_mut();
-                const NON_VIEW_SENT: [u32; 3] = [1, 0, 0];
-                if m.0 != list {
-                    m.0 = list;
-                    m.1.clear();
-                }
-                let is_view = words[0] == crate::descriptor::VIEW_TAG;
-                let key = if is_view { words } else { NON_VIEW_SENT };
-                if m.1.get(&handle) == Some(&key) {
-                    return true;
-                }
-                if !is_view || crate::descriptor::slot_dedupable(words) {
-                    m.1.insert(handle, key);
-                } else {
-                    m.1.remove(&handle);
-                }
-                false
-            });
-            if repeat {
-                DEDUPED_READS.fetch_add(1, Relaxed);
-                if dedupe_mode() == 2 {
-                    payload[..8].copy_from_slice(&(handle | DEDUPED).to_le_bytes());
-                    o.slots.extend_from_slice(&payload);
-                }
-                return true;
+        o.slots.reserve(handles.len() * 20);
+        SENT.with(|m| {
+            let mut m = m.borrow_mut();
+            for &handle in handles {
+                // SAFETY: caller guarantees `handle` is a readable descriptor slot.
+                let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+                push_open_slot(&mut o, &mut m, check_mode, &mut deduped, handle, words);
             }
-        }
-        if o.slots.len() >= 20
-            && dedupe_mode() != 2
-            && o.slots[o.slots.len() - 20..o.slots.len() - 12] == payload[..8]
-        {
-            let start = o.slots.len() - 12;
-            o.slots[start..].copy_from_slice(&payload[8..]);
-        } else {
-            o.slots.extend_from_slice(&payload);
-        }
+        });
         true
     });
+    if deduped > 0 {
+        DEDUPED_READS.fetch_add(deduped, Relaxed);
+    }
+    if !held {
+        for &handle in handles {
+            // SAFETY: caller guarantees `handle` is a readable descriptor slot.
+            let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+            slot(handle, words);
+        }
+    }
+}
+
+/// Records the words of a descriptor slot read while a command is being
+/// recorded (`draw::State::bind`, `descriptor` mirrors): with the list call open on this
+/// thread (before the window too), else at once inside the window.
+pub(crate) fn slot(handle: u64, words: [u32; 3]) {
+    let check_mode = dedupe_mode() == 2;
+    let mut deduped = 0u64;
+    let held = OPEN.with(|o| {
+        let mut o = o.borrow_mut();
+        if o.depth == 0 {
+            return false;
+        }
+        SENT.with(|m| {
+            let mut m = m.borrow_mut();
+            push_open_slot(&mut o, &mut m, check_mode, &mut deduped, handle, words);
+        });
+        true
+    });
+    if deduped > 0 {
+        DEDUPED_READS.fetch_add(deduped, Relaxed);
+    }
     if held {
         return;
     }
@@ -1004,5 +1064,53 @@ mod loose_tests {
         let packed = pack_loose(vec![(0x10, 1, [1, 0, 0]), (0x10, 2, [9, 0, 0]), (0x20, 3, [8, 0, 0])]);
         assert_eq!(packed.len(), 40);
         assert_eq!(u32::from_le_bytes(packed[8..12].try_into().unwrap()), 9);
+    }
+
+    #[test]
+    fn slot_handles_batch_matches_scalar_slot_bytes_and_dedupe_count() {
+        let backing: [[u32; 3]; 4] = [
+            [10, 0, 0],                                // non-view
+            [crate::descriptor::VIEW_TAG, 1, 2],       // view (unpacked twin check won't dedupe if non-dedupable or will dedupe)
+            [20, 0, 0],                                // non-view repeat (different words)
+            [crate::descriptor::VIEW_TAG, 3, 4],
+        ];
+        let handles: [u64; 5] = [
+            backing.as_ptr() as u64,
+            unsafe { backing.as_ptr().add(1) as u64 },
+            backing.as_ptr() as u64, // repeat non-view same handle
+            unsafe { backing.as_ptr().add(2) as u64 },
+            unsafe { backing.as_ptr().add(3) as u64 },
+        ];
+        let run_scalar = || {
+            let mut open = super::Open::default();
+            open.calls.push((super::Entry::Draw, 777, 0, 0));
+            let mut sent = (0u64, super::FastMap::default());
+            let mut deduped = 0u64;
+            for &h in &handles {
+                let w = unsafe { (h as *const [u32; 3]).read_unaligned() };
+                super::push_open_slot(&mut open, &mut sent, false, &mut deduped, h, w);
+            }
+            (open.slots, deduped)
+        };
+        let (scalar_bytes, scalar_deduped) = run_scalar();
+
+        super::OPEN.with(|o| {
+            let mut o = o.borrow_mut();
+            *o = super::Open::default();
+            o.depth = 1;
+            o.calls.push((super::Entry::Draw, 777, 0, 0));
+        });
+        let before = super::DEDUPED_READS.load(super::Relaxed);
+        unsafe { super::slot_handles_batch(&handles) };
+        let batch_deduped = super::DEDUPED_READS.load(super::Relaxed) - before;
+        let batch_bytes = super::OPEN.with(|o| {
+            let mut o = o.borrow_mut();
+            let bytes = std::mem::take(&mut o.slots);
+            *o = super::Open::default();
+            bytes
+        });
+        assert_eq!(batch_bytes, scalar_bytes);
+        assert_eq!(batch_deduped, scalar_deduped);
+        assert!(batch_deduped >= 1);
     }
 }

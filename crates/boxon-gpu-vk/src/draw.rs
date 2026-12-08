@@ -173,51 +173,12 @@ impl State {
         }
     }
 
-    fn roots_ref(&self, compute: bool) -> &Vec<Root> {
-        if compute {
-            &self.compute
-        } else {
-            &self.graphics
-        }
-    }
-
-    /// The bound heap holding `handle`.
-    fn heap_of(&self, handle: u64) -> Option<&'static crate::descriptor::Heap> {
-        self.heaps
-            .iter()
-            .filter(|&&h| h != 0)
-            .map(|&h| crate::descriptor::heap(h as This))
-            .find(|h| h.index(handle).is_some())
-    }
-
-    /// The user-data value of a root argument, as translated shaders read
-    /// it: a table's byte offset in its heap, a constant's value.
-    fn user_value(&self, compute: bool, slot: u8, root: RootType, dword: u32) -> u32 {
-        match (self.roots_ref(compute).get(usize::from(slot)), root) {
-            (Some(Root::Table(handle)), RootType::Table) => match self.heap_of(*handle) {
-                Some(heap) => (handle - heap.start) as u32,
-                None => {
-                    once!(
-                        handle = format_args!("{handle:#x}"),
-                        "descriptor table outside the bound heaps"
-                    );
-                    0
-                }
-            },
-            (Some(Root::Constants(c)), RootType::Constants) => {
-                c.get(dword as usize).copied().unwrap_or(0)
-            }
-            // A value the translation computes itself: no root argument.
-            (_, RootType::Other(_)) => 0,
-            _ => {
-                once!(
-                    slot,
-                    ?root,
-                    "a shader reads a root argument the title did not set"
-                );
-                0
-            }
-        }
+    /// Bound view and sampler heaps resolved once per draw/dispatch.
+    fn bound_heaps(&self) -> [Option<&'static crate::descriptor::Heap>; 2] {
+        [
+            (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This)),
+            (self.heaps[1] != 0).then(|| crate::descriptor::heap(self.heaps[1] as This)),
+        ]
     }
 
     /// Something a repeated table read depends on changed (a barrier, a copy, a sync).
@@ -228,17 +189,31 @@ impl State {
     /// The slot reads of the tables the shaders of `p` read go to vkback (`record::slot`), as
     /// the title's words now; repeated tables are left out (`record::slot_left_out`).
     fn bind(&mut self, p: &HostPipeline, compute: bool) {
-        let (reads, left_out) = self.reads(p, compute);
-        for handle in reads {
-            // SAFETY: a descriptor slot in a title heap (`reads` checks).
-            let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-            crate::record::slot(handle, words);
+        #[derive(Default)]
+        struct BindScratch {
+            out: Vec<u64>,
+            left_out: Vec<u64>,
         }
-        for handle in left_out {
-            // SAFETY: as above.
-            let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-            crate::record::slot_left_out(handle, words);
+        thread_local! {
+            static BIND_SCRATCH: std::cell::RefCell<BindScratch> =
+                const { std::cell::RefCell::new(BindScratch { out: Vec::new(), left_out: Vec::new() }) };
         }
+        BIND_SCRATCH.with(|cell| {
+            let mut sc = cell.borrow_mut();
+            let BindScratch { out, left_out } = &mut *sc;
+            out.clear();
+            left_out.clear();
+            let check_mode = crate::record::dedupe_check_mode();
+            let skipped = self.reads_into(p, compute, check_mode, out, left_out);
+            crate::record::add_deduped_reads(skipped);
+            // SAFETY: every handle in `out` lies within a bound shader-visible heap (`reads_into`).
+            unsafe { crate::record::slot_handles_batch(out) };
+            for &handle in left_out.iter() {
+                // SAFETY: a descriptor slot in a title heap (`reads_into` checks).
+                let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+                crate::record::slot_left_out(handle, words);
+            }
+        });
     }
 
     /// Standalone: the slot handles a draw's shaders read through tables, as `tables` reads them:
@@ -248,17 +223,51 @@ impl State {
     /// `seen`: the list's epoch; a constant-buffer table this list read before with the same
     /// contents since its last change is left out (as `tables` makes it once, `fresh_tables`).
     #[cfg(feature = "vklive")]
-    fn reads(&mut self, p: &HostPipeline, compute: bool) -> (Vec<u64>, Vec<u64>) {
+    fn reads_into(
+        &mut self,
+        p: &HostPipeline,
+        compute: bool,
+        check_mode: bool,
+        out: &mut Vec<u64>,
+        left_out: &mut Vec<u64>,
+    ) -> u64 {
         let seen = Some(self.epoch);
-        let mut out = Vec::new();
-        // The entries of repeated tables left out (`seen`): counted, and checked in the dedupe's
-        // check mode (`record::slot_left_out`).
-        let mut left_out = Vec::new();
-        let roots = self.roots_ref(compute).clone();
+        let heaps = self.bound_heaps();
+        let in_heaps = |h: u64| heaps.iter().flatten().any(|heap| heap.index(h).is_some());
+        let roots = if compute { &self.compute } else { &self.graphics };
+        let user_value = |slot: u8, root: RootType, dword: u32| -> u32 {
+            match (roots.get(usize::from(slot)), root) {
+                (Some(Root::Table(handle)), RootType::Table) => {
+                    match heaps.iter().flatten().find(|heap| heap.index(*handle).is_some()) {
+                        Some(heap) => (*handle - heap.start) as u32,
+                        None => {
+                            once!(
+                                handle = format_args!("{handle:#x}"),
+                                "descriptor table outside the bound heaps"
+                            );
+                            0
+                        }
+                    }
+                }
+                (Some(Root::Constants(c)), RootType::Constants) => {
+                    c.get(dword as usize).copied().unwrap_or(0)
+                }
+                (_, RootType::Other(_)) => 0,
+                _ => {
+                    once!(
+                        slot,
+                        ?root,
+                        "a shader reads a root argument the title did not set"
+                    );
+                    0
+                }
+            }
+        };
         let table_of = |slot: u8| match roots.get(usize::from(slot)) {
             Some(&Root::Table(table)) => Some(table),
             _ => None,
         };
+        let mut skipped = 0u64;
         for stage in &p.stages {
             let t = stage.translated();
             let tables = |u: &&UsedResource| u.root == RootType::Table;
@@ -275,23 +284,22 @@ impl State {
             }
             for &slot in fresh.iter() {
                 let Some(table) = table_of(slot) else { continue };
-                let mut selected: Vec<u32> = t
+                let max_selected = t
                     .host
                     .root_indexed_views
                     .iter()
                     .filter(|index| index.table_slot == slot)
                     .map(|index| {
-                        let constant = self.user_value(compute, index.constant_slot, RootType::Constants, index.constant_dword);
+                        let constant = user_value(index.constant_slot, RootType::Constants, index.constant_dword);
                         index.byte_offset.wrapping_add(constant << index.shift) / 32
                     })
-                    .collect();
-                selected.sort_unstable();
+                    .max();
                 let n = t
                     .used
                     .iter()
                     .filter(|u| tables(u) && u.slot == slot)
                     .map(|u| u.table_offset_dwords / 8)
-                    .chain(selected.last().copied())
+                    .chain(max_selected)
                     .max()
                     .unwrap_or(0)
                     + 1;
@@ -308,7 +316,13 @@ impl State {
                     // (`twin_free`: no entry acts on a depth twin, so a repeat may be left out, as
                     // the slot-read dedupe does, `record::slot`.)
                     if self.fresh_tables.get(&key).is_some_and(|f| f.epoch == epoch && f.twin_free) {
-                        left_out.extend((0..n).map(|k| table + u64::from(k) * 32));
+                        if check_mode {
+                            left_out.extend((0..n).map(|k| table + u64::from(k) * 32));
+                        } else {
+                            skipped += (0..n)
+                                .filter(|&k| in_heaps(table + u64::from(k) * 32))
+                                .count() as u64;
+                        }
                         continue;
                     }
                     let twin_free = (0..n).all(|k| {
@@ -330,9 +344,11 @@ impl State {
             }
         }
         // Only slots of the title's heaps.
-        out.retain(|&h| self.heap_of(h).is_some());
-        left_out.retain(|&h| self.heap_of(h).is_some());
-        (out, left_out)
+        out.retain(|&h| in_heaps(h));
+        if check_mode {
+            left_out.retain(|&h| in_heaps(h));
+        }
+        skipped
     }
 
     /// A draw (`mesh` false) or mesh dispatch: its slot reads, if the bound pipeline is one of
