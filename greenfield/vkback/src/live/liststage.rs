@@ -496,6 +496,7 @@ impl OpenList {
     #[inline]
     fn finish(mut self, seen_slots: &mut SlotDedupeTable) -> ClosedList {
         if !self.cl.slot_calls.is_empty() {
+            self.cl.dedup_slots.reserve(self.cl.total_slots as usize);
             seen_slots.clear();
             for &cidx in &self.cl.slot_calls {
                 for r in &self.cl.calls[cidx as usize].slots {
@@ -567,6 +568,7 @@ const BIG_SLOTS: usize = 512;
 pub struct Decoder {
     pending: Vec<SlotRead>,
     pending_targets: Vec<(u64, [u8; TargetRecord::SIZE])>,
+    active_open: Option<(u64, OpenList)>,
     open: HashMap<u64, OpenList>,
     /// Closed lists' recordings, shared with the Executes that name them (`Item::Execute`) and the
     /// parts of them a queue holds (`Held::Part`): a Reset records into another Vec while those
@@ -646,7 +648,7 @@ impl Decoder {
         match (Event { kind, seq, payload }).parse() {
             Parsed::Gone(id) => {
                 // (Its recordings go with it; the renderer does the rest.)
-                if let Some(open) = self.open.remove(&id) {
+                if let Some(open) = self.remove_open(id) {
                     self.spare_closed(open.cl);
                 }
                 if let Some(v) = self.closed.remove(&id) {
@@ -689,6 +691,36 @@ impl Decoder {
         }
     }
 
+    #[inline]
+    fn flush_active_open(&mut self) {
+        if let Some((lid, prev)) = self.active_open.take() {
+            if let Some(stale) = self.open.insert(lid, prev) {
+                self.spare_closed(stale.cl);
+            }
+        }
+    }
+
+    #[inline]
+    fn remove_open(&mut self, id: u64) -> Option<OpenList> {
+        if self.active_open.as_ref().is_some_and(|(lid, _)| *lid == id) {
+            return self.active_open.take().map(|(_, o)| o);
+        }
+        self.open.remove(&id)
+    }
+
+    #[inline]
+    fn ensure_active_open(&mut self, id: u64) -> bool {
+        if self.active_open.as_ref().is_some_and(|(lid, _)| *lid == id) {
+            return true;
+        }
+        let Some(next) = self.open.remove(&id) else {
+            return false;
+        };
+        self.flush_active_open();
+        self.active_open = Some((id, next));
+        true
+    }
+
     /// A list's call: into its open recording, with the slot and target records read before it.
     fn list_call(&mut self, seq: u64, entry: u16, this: u64, args: &[u8], counts: &mut [u64; 4]) {
         let Some(e) = Entry::from_u16(entry) else {
@@ -696,15 +728,25 @@ impl Decoder {
             self.pending_targets.clear();
             return;
         };
-        let slots = self.take_slots();
-        let targets = if self.pending_targets.is_empty() { Vec::new() } else { let v = self.pending_targets.clone(); self.pending_targets.clear(); v };
-        let rec = Rec { seq, entry, this, args: Args::new(args), slots, targets };
         match e {
+            // (Their work comes as the plain call they make, recorded after them. Not so DispatchX,
+            // which boxon-gpu-vk runs itself, with its flags.)
+            Entry::ListResetX | Entry::CopyResourceX | Entry::CopyTextureRegionX => {
+                self.pending.clear();
+                self.pending_targets.clear();
+            }
             Entry::ListReset => {
                 // The list's previous recording is gone with the reset (D3D12: a list is
                 // executed only closed, and Reset begins a new recording), so its buffers
                 // are reused rather than freed once the new one closes. One an Execute or a
                 // held part still reads comes back later (`reuse`); a spare one is taken then.
+                if let Some(stale) = self.remove_open(this) {
+                    self.spare_closed(stale.cl);
+                }
+                self.flush_active_open();
+                let slots = self.take_slots();
+                let targets = std::mem::take(&mut self.pending_targets);
+                let rec = Rec { seq, entry, this, args: Args::new(args), slots, targets };
                 let cl = self
                     .closed
                     .remove(&this)
@@ -716,12 +758,14 @@ impl Decoder {
                 let mut open = OpenList::new(cl);
                 open.push_call(e, 0, seq, args, slots_len);
                 open.cl.calls.push(rec);
-                if let Some(stale) = self.open.insert(this, open) {
-                    self.spare_closed(stale.cl);
-                }
+                self.active_open = Some((this, open));
             }
             Entry::ListClose => {
-                let built = if let Some(mut open) = self.open.remove(&this) {
+                let open_opt = self.remove_open(this);
+                let slots = self.take_slots();
+                let targets = std::mem::take(&mut self.pending_targets);
+                let rec = Rec { seq, entry, this, args: Args::new(args), slots, targets };
+                let built = if let Some(mut open) = open_opt {
                     let cidx = open.cl.calls.len() as u32;
                     if seq > open.cl.max_seq {
                         open.cl.max_seq = seq;
@@ -746,17 +790,20 @@ impl Decoder {
                 };
                 self.closed.insert(this, built);
             }
-            // (Their work comes as the plain call they make, recorded after them. Not so DispatchX,
-            // which boxon-gpu-vk runs itself, with its flags.)
-            Entry::ListResetX | Entry::CopyResourceX | Entry::CopyTextureRegionX => self.give_back(rec),
-            _ => match self.open.get_mut(&this) {
-                Some(open) => {
+            _ => {
+                if !self.ensure_active_open(this) {
+                    self.pending.clear();
+                    self.pending_targets.clear();
+                } else {
+                    let slots = self.take_slots();
+                    let targets = std::mem::take(&mut self.pending_targets);
+                    let rec = Rec { seq, entry, this, args: Args::new(args), slots, targets };
+                    let (_, open) = self.active_open.as_mut().unwrap();
                     let cidx = open.cl.calls.len() as u32;
                     open.push_call(e, cidx, seq, args, rec.slots.len());
                     open.cl.calls.push(rec);
                 }
-                None => self.give_back(rec),
-            },
+            }
         }
         counts[3] += 1;
     }
@@ -838,13 +885,6 @@ impl Decoder {
             }
         } else if v.capacity() > 0 && self.slot_pool.len() < SLOT_POOL {
             self.slot_pool.push(v);
-        }
-    }
-
-    /// A record that goes into no recording: its buffers stay.
-    fn give_back(&mut self, r: Rec) {
-        if r.slots.capacity() > 0 {
-            self.keep_slots(r.slots);
         }
     }
 
@@ -1149,5 +1189,29 @@ mod tests {
         assert_eq!(cl.special_calls, vec![3]);
         assert_eq!(cl.last_op_idx, Some(3));
         assert!(matches!(cl.sync_steps.as_slice(), [SyncStep::BarrierAlways, SyncStep::Copy]));
+    }
+
+    #[test]
+    fn active_open_cache_switches_cleanly_across_interleaved_lists_and_gone() {
+        let a = 0xE1u64;
+        let b = 0xE2u64;
+        let mut s = vec![];
+        call(&mut s, 1, Entry::ListReset as u16, a, &[0; 16]);
+        call(&mut s, 2, Entry::SetPipeline as u16, a, &0x100u64.to_le_bytes());
+        call(&mut s, 3, Entry::ListReset as u16, b, &[0; 16]);
+        call(&mut s, 4, Entry::SetPipeline as u16, b, &0x200u64.to_le_bytes());
+        call(&mut s, 5, Entry::Draw as u16, a, &[]); // switch back to `a` from `open` map
+        call(&mut s, 6, Entry::Draw as u16, b, &[]); // switch back to `b`
+        call(&mut s, 7, Entry::ListClose as u16, a, &[]);
+        call(&mut s, 8, Entry::ListClose as u16, b, &[]);
+        execute(&mut s, 9, 0x900, &[a, b]);
+
+        let mut dec = Decoder::default();
+        let d = dec.decode(s);
+        let Item::Execute { lists, .. } = &d.items[0] else { panic!("expected Execute") };
+        assert_eq!(lists[0].as_ref().unwrap().calls.len(), 4);
+        assert_eq!(lists[1].as_ref().unwrap().calls.len(), 4);
+        assert_eq!(lists[0].as_ref().unwrap().last_op_idx, Some(2));
+        assert_eq!(lists[1].as_ref().unwrap().last_op_idx, Some(2));
     }
 }
