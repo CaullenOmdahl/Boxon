@@ -171,6 +171,7 @@ impl Live {
                         view_heaps: &me.be.view_heaps,
                         buffers: &me.be.buffers,
                         gone_ids: &me.be.gone_ids,
+                        known: &me.known,
                         placed_ids: &me.be.placed_ids,
                         targets_at: &me.be.targets_at,
                         held_from: &me.be.held_from,
@@ -442,6 +443,20 @@ impl Live {
                         }
                         retry_empty = self.be.slot_retry.is_empty();
                         tex_dur += tt.elapsed();
+                        if !self.stale_words.is_empty() || self.be.base_replaced != base_rep0 {
+                            for s in &mut chunk.sharded {
+                                s.clear();
+                            }
+                            if self.be.base_replaced != base_rep0 {
+                                committed_chunks = 0;
+                                bailed_at = Some(0);
+                                self.slot_cache.set_fast_ranges(&self.be.view_heaps);
+                            } else {
+                                committed_chunks = ci;
+                                bailed_at = Some(chunk.base_idx);
+                            }
+                            break 'outer;
+                        }
                     }
                     ChunkItem::TexPresharded { addr, fidx, cache_fast, words, resource, image, known_placed, clamped } => {
                         let tt = crate::tick::Tick::now();
@@ -724,6 +739,11 @@ impl Live {
                     slot_img_len,
                 };
                 slotprep::commit_fast_parallel(&ctx, committed, threads);
+                if !self.stale_words.is_empty() {
+                    for &a in self.stale_words.keys() {
+                        self.slot_cache.remove(a);
+                    }
+                }
                 for c in committed {
                     if !c.tex_img_deltas.is_empty() || !c.tex_res_deltas.is_empty() {
                         self.be.apply_fast_tex_deltas(&c.tex_img_deltas, &c.tex_res_deltas);
@@ -907,6 +927,9 @@ impl Live {
                                     }
                                 }
                                 MissAct::ResBuf(srv, resource, desc) => {
+                                    if resource != 0 {
+                                        self.obj(resource, seq);
+                                    }
                                     if resource == 0 || self.be.gone_ids.contains(&resource) {
                                         if fast_aside
                                             && let Some(idx) = fidx
@@ -950,6 +973,9 @@ impl Live {
                                     }
                                 }
                                 MissAct::ResTex(srv, resource, desc) => {
+                                    if resource != 0 {
+                                        self.obj(resource, seq);
+                                    }
                                     if (resource == 0 || self.be.gone_ids.contains(&resource))
                                         && let Some(idx) = fidx
                                         && idx < self.be.cfg.heap_slots
@@ -1196,6 +1222,7 @@ mod tests {
     use frame::views::{VIEW_TAG, View};
 
     static EMPTY_GONE: std::sync::LazyLock<crate::fx::HashSet<u64>> = std::sync::LazyLock::new(crate::fx::HashSet::default);
+    static EMPTY_KNOWN: std::sync::LazyLock<crate::fx::HashSet<u64>> = std::sync::LazyLock::new(crate::fx::HashSet::default);
     static EMPTY_NULLS: std::sync::LazyLock<HashMap<(u32, bool), (crate::Img, ash::vk::ImageView)>> = std::sync::LazyLock::new(HashMap::default);
     static EMPTY_FRESH: std::sync::LazyLock<std::collections::HashMap<ash::vk::Image, u64>> = std::sync::LazyLock::new(std::collections::HashMap::default);
     static EMPTY_BLOBS: std::sync::LazyLock<HashMap<(u32, u64), crate::Blob>> = std::sync::LazyLock::new(HashMap::default);
@@ -1257,6 +1284,8 @@ mod tests {
 
         let mut buffers = HashMap::default();
         buffers.insert(0xABCDu64, (0x5000_0000u64, 4096u64));
+        let mut known = crate::fx::HashSet::default();
+        known.insert(0xABCDu64);
 
         let mut read_hooks = crate::slotcache::SlotBits::new(u64::from(heap_slots));
         read_hooks.insert(10);
@@ -1311,6 +1340,7 @@ mod tests {
             view_heaps: &view_heaps,
             buffers: &buffers,
             gone_ids: &EMPTY_GONE,
+            known: &known,
             placed_ids: &placed_ids,
             targets_at: &targets_at,
             held_from: &held_from,
@@ -1433,6 +1463,7 @@ mod tests {
             view_heaps: &view_heaps,
             buffers: &buffers,
             gone_ids: &EMPTY_GONE,
+            known: &EMPTY_KNOWN,
             placed_ids: &placed_ids,
             targets_at: &targets_at,
             held_from: &held_from,
@@ -1526,6 +1557,7 @@ mod tests {
             view_heaps: &view_heaps,
             buffers: &buffers,
             gone_ids: &EMPTY_GONE,
+            known: &EMPTY_KNOWN,
             placed_ids: &placed_ids,
             targets_at: &targets_at,
             held_from: &held_from,
@@ -1646,6 +1678,8 @@ mod tests {
         };
         let mut images = HashMap::default();
         images.insert(res_id, img);
+        let mut known = crate::fx::HashSet::default();
+        known.insert(res_id);
         let mut views = HashMap::default();
         let vkey = crate::ViewKey {
             image: vk_img,
@@ -1676,6 +1710,7 @@ mod tests {
             view_heaps: &view_heaps,
             buffers: &buffers,
             gone_ids: &EMPTY_GONE,
+            known: &known,
             placed_ids: &placed_ids,
             targets_at: &targets_at,
             held_from: &held_from,
@@ -1770,6 +1805,8 @@ mod tests {
 
         let mut buffers = HashMap::default();
         buffers.insert(0xBEEFu64, (0x5000_0000u64, 512u64));
+        let mut known = crate::fx::HashSet::default();
+        known.insert(0xBEEFu64);
         let stale_words = HashMap::default();
         let placed_ids = HashMap::default();
         let targets_at = std::collections::BTreeMap::new();
@@ -1790,6 +1827,7 @@ mod tests {
             view_heaps: &view_heaps,
             buffers: &buffers,
             gone_ids: &EMPTY_GONE,
+            known: &known,
             placed_ids: &placed_ids,
             targets_at: &targets_at,
             held_from: &held_from,
@@ -1903,6 +1941,7 @@ mod tests {
             view_heaps: &view_heaps,
             buffers: &buffers,
             gone_ids: &EMPTY_GONE,
+            known: &EMPTY_KNOWN,
             placed_ids: &placed_ids,
             targets_at: &targets_at,
             held_from: &held_from,
@@ -2005,6 +2044,7 @@ mod tests {
             view_heaps: &view_heaps,
             buffers: &buffers,
             gone_ids: &EMPTY_GONE,
+            known: &EMPTY_KNOWN,
             placed_ids: &placed_ids,
             targets_at: &targets_at,
             held_from: &held_from,
@@ -2098,6 +2138,7 @@ mod tests {
             view_heaps: &view_heaps,
             buffers: &buffers,
             gone_ids: &gone_ids,
+            known: &EMPTY_KNOWN,
             placed_ids: &placed_ids,
             targets_at: &targets_at,
             held_from: &held_from,
@@ -2244,6 +2285,7 @@ mod tests {
             view_heaps: &view_heaps,
             buffers: &buffers,
             gone_ids: &gone_ids,
+            known: &EMPTY_KNOWN,
             placed_ids: &placed_ids,
             targets_at: &targets_at,
             held_from: &held_from,
@@ -2359,6 +2401,7 @@ mod tests {
             view_heaps: &view_heaps,
             buffers: &buffers,
             gone_ids: &gone_ids,
+            known: &EMPTY_KNOWN,
             placed_ids: &placed_ids,
             targets_at: &targets_at,
             held_from: &held_from,
@@ -2453,6 +2496,8 @@ mod tests {
         let stale_words = HashMap::default();
         let mut buffers = HashMap::default();
         buffers.insert(1u64, (0x1000_0000u64, 4096u64));
+        let mut known = crate::fx::HashSet::default();
+        known.insert(1u64);
         let gone_ids = crate::fx::HashSet::default();
         let placed_ids = HashMap::default();
         let targets_at = std::collections::BTreeMap::new();
@@ -2515,6 +2560,7 @@ mod tests {
             view_heaps: &view_heaps,
             buffers: &buffers,
             gone_ids: &gone_ids,
+            known: &known,
             placed_ids: &placed_ids,
             targets_at: &targets_at,
             held_from: &held_from,
@@ -2645,6 +2691,8 @@ mod tests {
         };
         let mut images = HashMap::default();
         images.insert(res_id, img);
+        let mut known = crate::fx::HashSet::default();
+        known.insert(res_id);
         let mut desc = [0u32; 10];
         desc[1] = 4; // Texture2D
         let mut views = HashMap::default();
@@ -2693,6 +2741,7 @@ mod tests {
             view_heaps: &view_heaps,
             buffers: &buffers,
             gone_ids: &EMPTY_GONE,
+            known: &known,
             placed_ids: &placed_ids,
             targets_at: &targets_at,
             held_from: &held_from,
@@ -2798,6 +2847,7 @@ mod tests {
             view_heaps: &view_heaps,
             buffers: &buffers,
             gone_ids: &EMPTY_GONE,
+            known: &EMPTY_KNOWN,
             placed_ids: &placed_ids,
             targets_at: &targets_at,
             held_from: &held_from,
@@ -2910,6 +2960,8 @@ mod tests {
         };
         let mut images = HashMap::default();
         images.insert(res_id, img);
+        let mut known = crate::fx::HashSet::default();
+        known.insert(res_id);
         let mut desc = [0u32; 10];
         desc[1] = 4; // Texture2D
         let mut views = HashMap::default();
@@ -2984,6 +3036,7 @@ mod tests {
             view_heaps: &view_heaps,
             buffers: &buffers,
             gone_ids: &EMPTY_GONE,
+            known: &known,
             placed_ids: &placed_ids,
             targets_at: &targets_at,
             held_from: &held_from,
@@ -3049,5 +3102,161 @@ mod tests {
         assert_eq!(out.tex_res_deltas, vec![(0, res_id, 1)]);
         assert!(matches!(out.items[0], ChunkItem::StructView { fidx: 2, at: 0x1_1234_5600, .. }));
         assert!(matches!(out.items[1], ChunkItem::SamplerPresharded { .. }));
+        let _ = &known;
+    }
+
+    #[test]
+    fn non_known_resource_falls_back_in_slotprep_even_if_present_in_backend() {
+        use ash::vk::Handle;
+        let heap_start = 0x1_0000_0000u64;
+        let heap_slots = 64u32;
+        let heap_end = heap_start + u64::from(heap_slots) * 32;
+        let mut cache = crate::slotcache::SlotCache::default();
+        cache.set_fast_range(heap_start, heap_end);
+
+        let mut buf_desc = [0u32; 10];
+        buf_desc[0] = 39;
+        buf_desc[1] = 1;
+        buf_desc[3] = 64;
+        let mut tex_desc = [0u32; 10];
+        tex_desc[0] = 28;
+        tex_desc[1] = 4;
+        tex_desc[2] = 0x0000_1688;
+        tex_desc[4] = 0;
+        tex_desc[5] = 1;
+
+        let buf_id = 0x1111u64;
+        let tex_id = 0x2222u64;
+        let mut table = ViewTable::default();
+        table.entries.push((View::Shader { resource: buf_id, desc: Some(buf_desc) }, 1));
+        table.entries.push((View::Shader { resource: tex_id, desc: Some(tex_desc) }, 2));
+
+        let mut buffers = HashMap::default();
+        buffers.insert(buf_id, (0x5000_0000u64, 4096u64));
+        let vk_img = ash::vk::Image::from_raw(0x7777);
+        let vk_view = ash::vk::ImageView::from_raw(0x8888);
+        let img = crate::Img {
+            image: vk_img,
+            mem: ash::vk::DeviceMemory::null(),
+            desc: frame::d3d::ResourceDesc {
+                dimension: 3,
+                alignment: 0,
+                width: 64,
+                height: 64,
+                depth_or_array: 1,
+                mips: 1,
+                format: 28,
+                samples: 1,
+                quality: 0,
+                layout: 0,
+                flags: 0,
+            },
+            fmt: ash::vk::Format::R8G8B8A8_UNORM,
+            bpp: 4,
+            layers: 1,
+            mips: 1,
+            depth: false,
+            base: 0,
+        };
+        let mut images = HashMap::default();
+        images.insert(tex_id, img);
+        let mut views = HashMap::default();
+        views.insert(
+            crate::ViewKey {
+                image: vk_img,
+                ty: ash::vk::ImageViewType::TYPE_2D,
+                fmt: ash::vk::Format::R8G8B8A8_UNORM,
+                mip: 0,
+                mips: 1,
+                layer: 0,
+                layers: 1,
+                min_lod: 0,
+                comps: crate::viewdesc::components(true, &tex_desc, false),
+            },
+            vk_view,
+        );
+
+        let stale_words = HashMap::default();
+        let placed_ids = HashMap::default();
+        let targets_at = std::collections::BTreeMap::new();
+        let held_from = HashMap::default();
+        let partial_min_lod = std::collections::HashMap::new();
+        let read_hooks = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let image_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let view_heaps = vec![(heap_start, heap_end)];
+        let known_empty = crate::fx::HashSet::default();
+        let mut known_both = crate::fx::HashSet::default();
+        known_both.insert(buf_id);
+        known_both.insert(tex_id);
+
+        let reads = [
+            SlotRead { addr: heap_start + 32, words: [VIEW_TAG, 0, 1] },
+            SlotRead { addr: heap_start + 64, words: [VIEW_TAG, 1, 2] },
+        ];
+        // Neither resource is in `known`: both must fall back so `slot_read_one` runs `self.obj`.
+        let snap_unknown = SlotPrepSnap {
+            slot_cache: cache.snap(),
+            stale_words: &stale_words,
+            table: &table,
+            view_heaps: &view_heaps,
+            buffers: &buffers,
+            gone_ids: &EMPTY_GONE,
+            known: &known_empty,
+            placed_ids: &placed_ids,
+            targets_at: &targets_at,
+            held_from: &held_from,
+            images: &images,
+            views: &views,
+            nulls: &EMPTY_NULLS,
+            partial_min_lod: &partial_min_lod,
+            read_hooks: &read_hooks,
+            image_slots: &image_slots,
+            non_null_slots: &image_slots,
+            buffer_slots: &image_slots,
+            instance: None,
+            phys: ash::vk::PhysicalDevice::null(),
+            heap_slots,
+            strides_cap: u64::from(heap_slots),
+            view_align: 4,
+            texel_align: 4,
+            fast_aside: true,
+            has_strides: false,
+            index_slots: true,
+            min_lod_supported: false,
+            slot_cache_fast_len: 0,
+            view_addr_fast_len: 0,
+            bits_words_len: 0,
+            retry_bloom: None,
+            sample_nav: false,
+            sample_az: false,
+            stride_owed_none: true,
+            watch_sh_tex_off: true,
+            fresh_images: &EMPTY_FRESH,
+            img_blobs: &EMPTY_BLOBS,
+            slot_img: &[],
+            shown0: &[],
+            desc_boff: [0, 0],
+            desc_dsz: [64, 64],
+            desc_cnt: [crate::desc_counts(1_245_184)[0], crate::desc_counts(1_245_184)[1]],
+            paced_set_empty: true,
+            twins_empty: true,
+            deferred_empty: true,
+            structure_views: &EMPTY_STRUCT_VIEWS,
+            sampler_cache: &EMPTY_SAMPLERS,
+            sampler_heaps: &EMPTY_HEAPS,
+            sampler_size: 32,
+            sampler_epoch_ok: true,
+        };
+        let out_unknown = prepare_slots_chunk(&snap_unknown, &reads, 0);
+        assert_eq!(out_unknown.fallback_count, 2);
+        assert_eq!(out_unknown.buf_count, 0);
+        assert_eq!(out_unknown.tex_count, 0);
+
+        // Once both are `known`, both take the fast path.
+        let snap_known = SlotPrepSnap { known: &known_both, ..snap_unknown };
+        let out_known = prepare_slots_chunk(&snap_known, &reads, 0);
+        assert_eq!(out_known.fallback_count, 0);
+        assert_eq!(out_known.buf_count, 1);
+        assert_eq!(out_known.tex_count, 1);
     }
 }

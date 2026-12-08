@@ -526,6 +526,7 @@ impl Live {
                         }
                         self.objects.create(e.seq, &c);
                         self.known.remove(&c.made);
+                        self.be.gone_ids.remove(&c.made);
                         // A descriptor heap goes to the backend when it is made, not at its first bind:
                         // boxon-gpu-vk sends the slots the title writes from its creation on
                         // (`descriptor::sent`), and the backend refuses a slot of a heap it does not know

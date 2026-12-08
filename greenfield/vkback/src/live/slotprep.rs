@@ -151,6 +151,7 @@ pub(super) struct SlotPrepSnap<'a> {
     pub(super) view_heaps: &'a [(u64, u64)],
     pub(super) buffers: &'a HashMap<u64, (u64, u64)>,
     pub(super) gone_ids: &'a crate::fx::HashSet<u64>,
+    pub(super) known: &'a crate::fx::HashSet<u64>,
     pub(super) placed_ids: &'a HashMap<(u64, [u32; 14]), u64>,
     pub(super) targets_at: &'a std::collections::BTreeMap<u64, u64>,
     pub(super) held_from: &'a HashMap<u64, u32>,
@@ -827,7 +828,7 @@ pub(super) fn prepare_slots_chunk_into(snap: &SlotPrepSnap<'_>, slots: &[SlotRea
                         continue;
                     }
                     missing_res = true;
-                } else if snap.fast_aside {
+                } else if snap.fast_aside && snap.known.contains(resource) {
                     if let Some((idx, cache_fast, clear_img)) = pure_fast_idx(snap, &mut last_heap, fidx, r.addr) {
                         if let Some(&(base, rsize)) = snap.buffers.get(resource) {
                             match decode_buf_view(true, d, base, rsize, snap.view_align, snap.texel_align) {
@@ -892,7 +893,8 @@ pub(super) fn prepare_slots_chunk_into(snap: &SlotPrepSnap<'_>, slots: &[SlotRea
                     ) {
                         continue;
                     }
-                } else if let Some((idx, cache_fast)) = slot_idx_for(snap, &mut last_heap, fidx, r.addr)
+                } else if snap.known.contains(resource)
+                    && let Some((idx, cache_fast)) = slot_idx_for(snap, &mut last_heap, fidx, r.addr)
                     && idx < snap.heap_slots
                     && let Some((image, view, clamped)) = crate::slotwrite::resolve_existing_srv_view(
                         snap.images,
@@ -932,7 +934,7 @@ pub(super) fn prepare_slots_chunk_into(snap: &SlotPrepSnap<'_>, slots: &[SlotRea
                         continue;
                     }
                     missing_res = true;
-                } else if snap.fast_aside {
+                } else if snap.fast_aside && snap.known.contains(resource) {
                     if let Some((idx, cache_fast, clear_img)) = pure_fast_idx(snap, &mut last_heap, fidx, r.addr) {
                         if let Some(&(base, rsize)) = snap.buffers.get(resource) {
                             match decode_buf_view(false, d, base, rsize, snap.view_align, snap.texel_align) {
@@ -1032,6 +1034,7 @@ pub(super) fn prepare_slots_chunk_into(snap: &SlotPrepSnap<'_>, slots: &[SlotRea
                         continue;
                     }
                 } else if snap.watch_sh_tex_off
+                    && snap.known.contains(resource)
                     && let Some(instance) = snap.instance
                     && let Some((idx, cache_fast)) = slot_idx_for(snap, &mut last_heap, fidx, r.addr)
                     && idx < snap.heap_slots
