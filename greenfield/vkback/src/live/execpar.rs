@@ -284,7 +284,7 @@ pub(super) fn precheck_one_list_slots(snap: &SlotScanSnap<'_>, cl: &ClosedList) 
     let calls = cl.calls.as_slice();
     let mut exact = Vec::new();
     for &cidx in &cl.slot_calls {
-        for r in &calls[cidx as usize].slots {
+        for r in cl.slots(&calls[cidx as usize]) {
             let sidx = ((r.addr - fstart) >> 5) as u32;
             if let Some((Some((key, koff)), _)) = be_idx_hit_for_stage1(snap.be, sidx) {
                 exact.push((cidx, sidx, key, koff));
@@ -698,7 +698,7 @@ impl Live {
                 let view_align = self.be.view_align();
                 let texel_align = self.be.texel_align();
                 for &cidx in &cl.slot_calls {
-                    let Some(miss) = self.slot_slice_pure(cidx, &calls[cidx as usize].slots, view_align, texel_align, &mut exact_slots, &mut texback_ids) else {
+                    let Some(miss) = self.slot_slice_pure(cidx, cl.slots(&calls[cidx as usize]), view_align, texel_align, &mut exact_slots, &mut texback_ids) else {
                         self.be.pf_count("execpar: fb: slots (slice, count only)");
                         return None;
                     };
@@ -722,8 +722,9 @@ impl Live {
                     let depth_h = a.bytes().filter(|b| b.len() >= 8).map(|b| u64::from_le_bytes(b[..8].try_into().unwrap()));
                     let hn = hb.len() / 8;
                     let n = if single && hn == 0 { 0 } else if single { count as usize } else { (count as usize).min(hn) };
+                    let targets = cl.targets(c);
                     let ensure_res = |me: &mut Self, h: u64| -> bool {
-                        let Some(r) = c.targets.iter().find(|(th, _)| *th == h).and_then(|(_, rec)| TargetRecord::parse(rec)) else {
+                        let Some(r) = targets.iter().find(|(th, _)| *th == h).and_then(|(_, rec)| TargetRecord::parse(rec)) else {
                             return false;
                         };
                         if r.resource == 0 {
@@ -760,7 +761,7 @@ impl Live {
                 Entry::ClearRtv | Entry::ClearDsv => {
                     let mut a = frame::rd::Rd::new(cl.args(c));
                     let handle = a.u64();
-                    let Some(r) = c.targets.iter().find(|(th, _)| *th == handle).and_then(|(_, rec)| TargetRecord::parse(rec)) else {
+                    let Some(r) = cl.targets(c).iter().find(|(th, _)| *th == handle).and_then(|(_, rec)| TargetRecord::parse(rec)) else {
                         self.be.pf_count("execpar: fallback: res/pipe (count only)");
                         return None;
                     };
@@ -942,8 +943,9 @@ impl Live {
             let mut accounted = 0u64;
             for &cidx in &miss_calls {
                 let c = &calls[cidx as usize];
-                accounted += c.slots.len() as u64;
-                for r in &c.slots {
+                let slots = cl.slots(c);
+                accounted += slots.len() as u64;
+                for r in slots {
                     self.slot_read_one(r, c.seq);
                 }
             }
@@ -1049,11 +1051,12 @@ impl Live {
                     let mut rts = [TargetRef { handle: 0, resource: 0, desc: None, depth: false }; 8];
                     let mut rt_views = [None; 8];
                     let mut rt_fmts = [vk::Format::UNDEFINED; 8];
+                    let targets = cl.targets(c);
                     if n > 0 {
                         if single {
                             let base = u64::from_le_bytes(hb[..8].try_into().unwrap());
                             for i in 0..n {
-                                let tr = self.target(&c.targets, base + i as u64 * 128, false, seq);
+                                let tr = self.target(targets, base + i as u64 * 128, false, seq);
                                 let (view, ext, layers) = self.be.attach_view(&tr).ok()?;
                                 if !self.be.touched.contains(&tr.resource) {
                                     self.be.touched.push(tr.resource);
@@ -1065,7 +1068,7 @@ impl Live {
                         } else {
                             for (i, chunk) in hb.chunks_exact(8).take(n).enumerate() {
                                 let h = u64::from_le_bytes(chunk.try_into().unwrap());
-                                let tr = self.target(&c.targets, h, false, seq);
+                                let tr = self.target(targets, h, false, seq);
                                 let (view, ext, layers) = self.be.attach_view(&tr).ok()?;
                                 if !self.be.touched.contains(&tr.resource) {
                                     self.be.touched.push(tr.resource);
@@ -1079,7 +1082,7 @@ impl Live {
                     let mut depth_fmt = vk::Format::UNDEFINED;
                     let depth = match depth_h {
                         Some(dh) => {
-                            let tr = self.target(&c.targets, dh, true, seq);
+                            let tr = self.target(targets, dh, true, seq);
                             let (view, ext, layers) = self.be.attach_view(&tr).ok()?;
                             let has_stencil = self.be.images.get(&tr.resource).is_some_and(|im| fmt::has_stencil(im.fmt));
                             if !self.be.touched.contains(&tr.resource) {
@@ -1116,7 +1119,7 @@ impl Live {
                         let _n = a.u32();
                         !a.bytes().unwrap_or(&[]).is_empty()
                     };
-                    let tr = self.target(&c.targets, handle, is_dsv, seq);
+                    let tr = self.target(cl.targets(c), handle, is_dsv, seq);
                     if is_dsv {
                         self.be.depth_written(tr.resource, [dsv_flags & 1 != 0, dsv_flags & 2 != 0]);
                     }

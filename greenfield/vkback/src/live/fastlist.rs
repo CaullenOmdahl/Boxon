@@ -9,7 +9,13 @@ impl Live {
     /// Decodes and replays `c` without heap allocations when `c.entry` is a hot list call with
     /// stack-bounded slices. Returns `false` to fall back to `decode::decode_call`.
     #[inline]
-    pub(super) fn run_fast_call(&mut self, list: u64, c: &Rec, args: &[u8]) -> bool {
+    pub(super) fn run_fast_call(
+        &mut self,
+        list: u64,
+        c: &Rec,
+        args: &[u8],
+        targets: &[(u64, [u8; TargetRecord::SIZE])],
+    ) -> bool {
         let Some(e) = Entry::from_u16(c.entry) else {
             return false;
         };
@@ -165,16 +171,16 @@ impl Live {
                     if single {
                         let base = u64::from_le_bytes(hb[..8].try_into().unwrap());
                         for (i, dst) in rts[..n].iter_mut().enumerate() {
-                            *dst = self.target(&c.targets, base + i as u64 * 128, false, seq);
+                            *dst = self.target(targets, base + i as u64 * 128, false, seq);
                         }
                     } else {
                         for (dst, chunk) in rts[..n].iter_mut().zip(hb.chunks_exact(8)) {
                             let h = u64::from_le_bytes(chunk.try_into().unwrap());
-                            *dst = self.target(&c.targets, h, false, seq);
+                            *dst = self.target(targets, h, false, seq);
                         }
                     }
                 }
-                let d = depth.map(|h| self.target(&c.targets, h, true, seq));
+                let d = depth.map(|h| self.target(targets, h, true, seq));
                 self.be.set_targets(&rts[..n], d);
             }
             Entry::BarrierGroupsFull => {

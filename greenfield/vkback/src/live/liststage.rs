@@ -123,8 +123,11 @@ pub(super) enum SyncStep {
 /// Closed list recording plus Stage 1 / wait / label metadata precomputed incrementally.
 #[derive(Default)]
 pub(super) struct ClosedList {
+    pub(super) list_id: u64,
     pub(super) calls: Vec<Rec>,
     pub(super) args_buf: Vec<u8>,
+    pub(super) slots_buf: Vec<SlotRead>,
+    pub(super) targets_buf: Vec<(u64, [u8; TargetRecord::SIZE])>,
     pub(super) has_waits: bool,
     pub(super) wait_write_idxs: Vec<u32>,
     pub(super) label_writes: Vec<(u64, u64)>,
@@ -210,15 +213,53 @@ impl ClosedList {
     }
 
     #[inline(always)]
+    pub(super) fn slots(&self, c: &Rec) -> &[SlotRead] {
+        let start = c.slots_off as usize;
+        &self.slots_buf[start..start + c.slots_len as usize]
+    }
+
+    #[inline(always)]
+    pub(super) fn targets(&self, c: &Rec) -> &[(u64, [u8; TargetRecord::SIZE])] {
+        let start = c.targets_off as usize;
+        &self.targets_buf[start..start + c.targets_len as usize]
+    }
+
+    #[inline(always)]
     fn push_args(&mut self, args: &[u8]) -> (u32, u32) {
+        if args.is_empty() {
+            return (0, 0);
+        }
         let off = self.args_buf.len() as u32;
         self.args_buf.extend_from_slice(args);
         (off, args.len() as u32)
     }
 
+    #[inline(always)]
+    fn push_slots(&mut self, slots: &[SlotRead]) -> (u32, u32) {
+        if slots.is_empty() {
+            return (0, 0);
+        }
+        let off = self.slots_buf.len() as u32;
+        self.slots_buf.extend_from_slice(slots);
+        (off, slots.len() as u32)
+    }
+
+    #[inline(always)]
+    fn push_targets(&mut self, targets: &[(u64, [u8; TargetRecord::SIZE])]) -> (u32, u16) {
+        if targets.is_empty() {
+            return (0, 0);
+        }
+        let off = self.targets_buf.len() as u32;
+        self.targets_buf.extend_from_slice(targets);
+        (off, targets.len() as u16)
+    }
+
     fn clear_for_reuse(&mut self) {
+        self.list_id = 0;
         self.calls.clear();
         self.args_buf.clear();
+        self.slots_buf.clear();
+        self.targets_buf.clear();
         self.has_waits = false;
         self.wait_write_idxs.clear();
         self.label_writes.clear();
@@ -512,8 +553,12 @@ impl OpenList {
         if !self.cl.slot_calls.is_empty() {
             self.cl.dedup_slots.reserve(self.cl.total_slots as usize);
             seen_slots.clear();
-            for &cidx in &self.cl.slot_calls {
-                for r in &self.cl.calls[cidx as usize].slots {
+            for i in 0..self.cl.slot_calls.len() {
+                let cidx = self.cl.slot_calls[i] as usize;
+                let c = self.cl.calls[cidx];
+                let start = c.slots_off as usize;
+                let end = start + c.slots_len as usize;
+                for r in &self.cl.slots_buf[start..end] {
                     if r.addr & DEDUPED != 0 {
                         self.cl.has_deduped_slot = true;
                     } else {
@@ -666,6 +711,29 @@ impl Decoder {
             items.push(Item::Event { kind, seq, at });
             return;
         }
+        if kind == vicrec::event::CALL && payload.len() >= 10 {
+            let entry = u16::from_le_bytes([payload[0], payload[1]]);
+            let this = u64::from_le_bytes(payload[2..10].try_into().unwrap());
+            let args = &payload[10..];
+            counts[1] += 1;
+            if entry < 100 {
+                self.list_call(seq, entry, this, args, counts);
+                return;
+            }
+            self.pending_targets.clear();
+            if entry == Entry::Execute as u16 {
+                let lists = match decode::decode_call(entry, this, args) {
+                    Ok(decode::CallRec { call: Call::Execute { lists }, .. }) => lists.iter().map(|l| self.closed.get(l).cloned()).collect(),
+                    _ => Vec::new(),
+                };
+                let slots = self.take_execute_slots();
+                items.push(Item::Execute { seq, at, slots, lists });
+            } else {
+                self.pending.clear();
+                items.push(Item::Event { kind, seq, at });
+            }
+            return;
+        }
         match (Event { kind, seq, payload }).parse() {
             Parsed::Gone(id) => {
                 // (Its recordings go with it; the renderer does the rest.)
@@ -765,8 +833,6 @@ impl Decoder {
                     self.spare_closed(stale.cl);
                 }
                 self.flush_active_open();
-                let slots = self.take_slots();
-                let targets = std::mem::take(&mut self.pending_targets);
                 let mut cl = self
                     .closed
                     .remove(&this)
@@ -774,42 +840,53 @@ impl Decoder {
                     .map(|old| self.recycle_closed(old))
                     .or_else(|| self.closed_pool.pop())
                     .unwrap_or_default();
-                let slots_len = slots.len();
                 cl.clear_for_reuse();
+                cl.list_id = this;
                 let (args_off, args_len) = cl.push_args(args);
-                let rec = Rec { seq, entry, this, args_off, args_len, slots, targets };
+                let (slots_off, slots_len) = cl.push_slots(&self.pending);
+                self.pending.clear();
+                let (targets_off, targets_len) = cl.push_targets(&self.pending_targets);
+                self.pending_targets.clear();
+                let rec = Rec { seq, args_off, args_len, slots_off, slots_len, targets_off, entry, targets_len };
                 let mut open = OpenList::new(cl);
-                open.push_call(e, 0, seq, args, slots_len);
+                open.push_call(e, 0, seq, args, slots_len as usize);
                 open.cl.calls.push(rec);
                 self.active_open = Some((this, open));
             }
             Entry::ListClose => {
                 let open_opt = self.remove_open(this);
-                let slots = self.take_slots();
-                let targets = std::mem::take(&mut self.pending_targets);
                 let built = if let Some(mut open) = open_opt {
                     let cidx = open.cl.calls.len() as u32;
                     if seq > open.cl.max_seq {
                         open.cl.max_seq = seq;
                     }
-                    if !slots.is_empty() {
-                        open.cl.total_slots += slots.len() as u64;
+                    let (slots_off, slots_len) = open.cl.push_slots(&self.pending);
+                    self.pending.clear();
+                    if slots_len > 0 {
+                        open.cl.total_slots += u64::from(slots_len);
                         open.cl.slot_calls.push(cidx);
                     }
+                    let (targets_off, targets_len) = open.cl.push_targets(&self.pending_targets);
+                    self.pending_targets.clear();
                     let (args_off, args_len) = open.cl.push_args(args);
-                    open.cl.calls.push(Rec { seq, entry, this, args_off, args_len, slots, targets });
+                    open.cl.calls.push(Rec { seq, args_off, args_len, slots_off, slots_len, targets_off, entry, targets_len });
                     Arc::new(open.finish(&mut self.seen_slots))
                 } else {
                     let cl = self.closed_pool.pop().unwrap_or_default();
                     let mut open = OpenList::new(cl);
+                    open.cl.list_id = this;
                     open.cl.par_fb = 255;
                     open.cl.max_seq = seq;
-                    if !slots.is_empty() {
-                        open.cl.total_slots = slots.len() as u64;
+                    let (slots_off, slots_len) = open.cl.push_slots(&self.pending);
+                    self.pending.clear();
+                    if slots_len > 0 {
+                        open.cl.total_slots = u64::from(slots_len);
                         open.cl.slot_calls.push(0);
                     }
+                    let (targets_off, targets_len) = open.cl.push_targets(&self.pending_targets);
+                    self.pending_targets.clear();
                     let (args_off, args_len) = open.cl.push_args(args);
-                    open.cl.calls.push(Rec { seq, entry, this, args_off, args_len, slots, targets });
+                    open.cl.calls.push(Rec { seq, args_off, args_len, slots_off, slots_len, targets_off, entry, targets_len });
                     Arc::new(open.finish(&mut self.seen_slots))
                 };
                 self.closed.insert(this, built);
@@ -819,14 +896,15 @@ impl Decoder {
                     self.pending.clear();
                     self.pending_targets.clear();
                 } else {
-                    let slots = self.take_slots();
-                    let targets = std::mem::take(&mut self.pending_targets);
                     let (_, open) = self.active_open.as_mut().unwrap();
                     let cidx = open.cl.calls.len() as u32;
-                    let slots_len = slots.len();
+                    let (slots_off, slots_len) = open.cl.push_slots(&self.pending);
+                    self.pending.clear();
+                    let (targets_off, targets_len) = open.cl.push_targets(&self.pending_targets);
+                    self.pending_targets.clear();
                     let (args_off, args_len) = open.cl.push_args(args);
-                    let rec = Rec { seq, entry, this, args_off, args_len, slots, targets };
-                    open.push_call(e, cidx, seq, args, slots_len);
+                    let rec = Rec { seq, args_off, args_len, slots_off, slots_len, targets_off, entry, targets_len };
+                    open.push_call(e, cidx, seq, args, slots_len as usize);
                     open.cl.calls.push(rec);
                 }
             }
@@ -914,13 +992,9 @@ impl Decoder {
         }
     }
 
-    /// Empties a `ClosedList`'s calls and metadata while keeping heap capacities for reuse.
+    /// Empties a `ClosedList` in O(1) while retaining heap capacities (`!needs_drop::<Rec>()`).
+    #[inline]
     fn recycle_closed(&mut self, mut cl: ClosedList) -> ClosedList {
-        for r in cl.calls.drain(..) {
-            if r.slots.capacity() > 0 {
-                self.keep_slots(r.slots);
-            }
-        }
         cl.clear_for_reuse();
         cl
     }
@@ -1024,7 +1098,7 @@ mod tests {
         let Item::Execute { seq, slots, lists, at } = &d.items[0] else { panic!("the first item is the Execute") };
         assert_eq!((*seq, slots.len()), (11, 5));
         assert!(matches!(decode::decode_call(Entry::Execute as u16, 0x900, &d.bytes[at.clone()][10..]).unwrap().call, Call::Execute { lists } if lists == [a, never, b]));
-        let seqs = |i: usize| lists[i].as_ref().map(|l| l.iter().map(|r| (r.seq, r.slots.len())).collect::<Vec<_>>());
+        let seqs = |i: usize| lists[i].as_ref().map(|l| l.iter().map(|r| (r.seq, l.slots(r).len())).collect::<Vec<_>>());
         assert_eq!(seqs(0), Some(vec![(1, 0), (4, 2), (9, 0)]));
         assert_eq!(seqs(1), None);
         assert_eq!(seqs(2), Some(vec![(2, 0), (5, 0), (7, 3), (8, 0)]));
@@ -1115,7 +1189,8 @@ mod tests {
         let mut dec = Decoder::default();
         let d = dec.decode(s);
         let Item::Execute { slots, lists, .. } = &d.items[0] else { panic!("expected Execute") };
-        let list_pairs: Vec<(u64, [u32; 3])> = lists[0].as_ref().unwrap().calls[1].slots.iter().map(|r| (r.addr, r.words)).collect();
+        let cl0 = lists[0].as_ref().unwrap();
+        let list_pairs: Vec<(u64, [u32; 3])> = cl0.slots(&cl0.calls[1]).iter().map(|r| (r.addr, r.words)).collect();
         assert_eq!(list_pairs, vec![(s1, [1, 0, 0])]);
         let exec_pairs: Vec<(u64, [u32; 3])> = slots.iter().map(|r| (r.addr, r.words)).collect();
         assert_eq!(

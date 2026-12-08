@@ -74,7 +74,7 @@ impl Cut {
 /// part (without their slot reads, done already), the part's calls, the list's close. A wait
 /// before any work joins the waits of the part it starts. A list without a reset and a close is
 /// one part of all its calls.
-pub(super) fn cut_parts(calls: &[Rec], args_buf: &[u8]) -> Vec<(Vec<ValueWait>, Cut)> {
+pub(super) fn cut_parts(calls: &[Rec], args_buf: &[u8], list_id: u64) -> Vec<(Vec<ValueWait>, Cut)> {
     use vicrec::event::Entry;
     let has_wait = calls.iter().any(|c| matches!(Entry::from_u16(c.entry), Some(Entry::WaitValue | Entry::WaitValue64)));
     if !has_wait {
@@ -86,7 +86,7 @@ pub(super) fn cut_parts(calls: &[Rec], args_buf: &[u8]) -> Vec<(Vec<ValueWait>, 
             _ => {}
         }
     }
-    let decoded: Vec<Option<Call>> = calls.iter().map(|c| decode::decode_call(c.entry, c.this, super::liststage::args_of(args_buf, c)).ok().map(|r| r.call)).collect();
+    let decoded: Vec<Option<Call>> = calls.iter().map(|c| decode::decode_call(c.entry, list_id, super::liststage::args_of(args_buf, c)).ok().map(|r| r.call)).collect();
     let reset = calls.iter().zip(&decoded).position(|(_, d)| matches!(d, Some(Call::ListReset { .. })));
     let close = calls.iter().zip(&decoded).rposition(|(_, d)| matches!(d, Some(Call::ListClose)));
     let (Some(reset), Some(close)) = (reset, close) else {
@@ -104,7 +104,7 @@ pub(super) fn cut_parts(calls: &[Rec], args_buf: &[u8]) -> Vec<(Vec<ValueWait>, 
         match &decoded[i as usize] {
             Some(Call::WaitValue { address, op, value }) | Some(Call::WaitValue64 { address, op, value }) => {
                 let w = ValueWait { address: *address, op: *op, value: *value, wide: matches!(decoded[i as usize], Some(Call::WaitValue64 { .. })) };
-                if !calls[i as usize].slots.is_empty() {
+                if calls[i as usize].slots_len > 0 {
                     waits_slotless = false;
                 }
                 if body_works {
@@ -148,7 +148,7 @@ mod tests {
     fn rec(buf: &mut Vec<u8>, e: Entry, args: &[u8]) -> Rec {
         let off = buf.len() as u32;
         buf.extend_from_slice(args);
-        Rec { seq: 0, entry: e as u16, this: 0, args_off: off, args_len: args.len() as u32, slots: vec![], targets: vec![] }
+        Rec { seq: 0, args_off: off, args_len: args.len() as u32, slots_off: 0, slots_len: 0, targets_off: 0, entry: e as u16, targets_len: 0 }
     }
 
     /// A list cut at a value wait: each part runs the reset, the state before it (without its slot
@@ -170,7 +170,7 @@ mod tests {
             rec(&mut buf, Entry::Draw, &draw),
             rec(&mut buf, Entry::ListClose, &[]),
         ];
-        let parts = cut_parts(&calls, &buf);
+        let parts = cut_parts(&calls, &buf, 0);
         assert_eq!(parts.len(), 2);
         assert!(parts[0].0.is_empty());
         assert_eq!(parts[0].1.picks().collect::<Vec<_>>(), vec![(0, true), (1, true), (2, true), (6, true)]);
@@ -178,6 +178,6 @@ mod tests {
         assert_eq!((parts[1].0[0].address, parts[1].0[0].value), (0x1000, 7));
         assert_eq!(parts[1].1.picks().collect::<Vec<_>>(), vec![(0, true), (1, false), (4, true), (5, true), (6, true)]);
         // No reset and close: one part of every call.
-        assert_eq!(cut_parts(&calls[1..3], &buf)[0].1.picks().collect::<Vec<_>>(), vec![(0, true), (1, true)]);
+        assert_eq!(cut_parts(&calls[1..3], &buf, 0)[0].1.picks().collect::<Vec<_>>(), vec![(0, true), (1, true)]);
     }
 }

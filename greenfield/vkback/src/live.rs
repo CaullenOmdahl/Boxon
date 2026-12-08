@@ -58,17 +58,19 @@ fn container_queue(job: Box<dyn FnOnce() + Send>) {
 /// The mark on a slot read the PE side left out (boxon-gpu-vk `record::DEDUPED`).
 const DEDUPED: u64 = 1 << 63;
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct Rec {
     seq: u64,
-    entry: u16,
-    this: u64,
     args_off: u32,
     args_len: u32,
-    slots: Vec<SlotRead>,
-    /// Render target and depth records as the call read them (handle, 40 bytes).
-    targets: Vec<(u64, [u8; TargetRecord::SIZE])>,
+    slots_off: u32,
+    slots_len: u32,
+    targets_off: u32,
+    entry: u16,
+    targets_len: u16,
 }
+const _: () = assert!(std::mem::size_of::<Rec>() == 32);
+const _: () = assert!(!std::mem::needs_drop::<Rec>());
 
 /// A list's wait for a memory value (`WaitValue`, `WaitValue64`), as boxon-gpu-vk's `ValueWait`.
 #[derive(Clone, Copy, Debug)]
@@ -662,7 +664,7 @@ impl Live {
                             continue;
                         }
                         let Some(v) = closed(i).cloned() else { continue };
-                        let parts = cut_parts(&v, &v.args_buf);
+                        let parts = cut_parts(&v, &v.args_buf, l);
                         let q = self.held.entry(this).or_default();
                         for (gate, cut) in parts {
                             q.push_back(Held::Part { list: l, src: v.clone(), cut, gate });
@@ -866,7 +868,7 @@ impl Live {
         for v in lists.iter().flatten() {
             for &idx in &v.wait_write_idxs {
                 let c = &v.calls[idx as usize];
-                let Ok(rec) = decode::decode_call(c.entry, c.this, v.args(c)) else { continue };
+                let Ok(rec) = decode::decode_call(c.entry, v.list_id, v.args(c)) else { continue };
                 match rec.call {
                     Call::Write32 { address, value, .. } => {
                         local.insert(address, u64::from(value));
@@ -1008,7 +1010,7 @@ impl Live {
                                 self.stats.lists_run += 1;
                                 self.be.submit(q, &[list]);
                                 let serial = self.be.submitted_serial();
-                                for (a, v) in label_writes_of(cut.picks().map(|(i, _)| &src[i]), &src.args_buf) {
+                                for (a, v) in label_writes_of(list, cut.picks().map(|(i, _)| &src[i]), &src.args_buf) {
                                     self.label_writes.insert(a, (v, serial));
                                 }
                             }
@@ -1097,18 +1099,18 @@ impl Live {
             if self.trace.is_none() {
                 self.be.tick(seq);
                 if with_slots {
-                    self.slot_reads(&c.slots, seq);
+                    self.slot_reads(cl.slots(c), seq);
                 }
-                if self.run_fast_call(list, c, args) {
+                if self.run_fast_call(list, c, args, cl.targets(c)) {
                     self.ev_counts[5] += 1;
                     continue;
                 }
             }
-            let rec = match decode::decode_call(c.entry, c.this, args) {
+            let rec = match decode::decode_call(c.entry, list, args) {
                 Ok(r) => r,
                 Err(e) => {
                     // A list call that does not decode is left out (rule 32: logged and counted, not silent).
-                    self.be.fail("list call record does not decode (left out)", || format!("entry {:?} this {:#x} list {list:#x} seq {}: {e:?}; args ({} bytes) {:02x?}", c.entry, c.this, c.seq, args.len(), &args[..args.len().min(64)]));
+                    self.be.fail("list call record does not decode (left out)", || format!("entry {:?} this {list:#x} list {list:#x} seq {}: {e:?}; args ({} bytes) {:02x?}", c.entry, c.seq, args.len(), &args[..args.len().min(64)]));
                     continue;
                 }
             };
@@ -1134,7 +1136,7 @@ impl Live {
             if self.trace.is_some() {
                 self.be.tick(seq);
                 if with_slots {
-                    self.slot_reads(&c.slots, seq);
+                    self.slot_reads(cl.slots(c), seq);
                 }
             }
             let be = &mut self.be;
@@ -1256,34 +1258,35 @@ impl Live {
                 Call::IndexBuffer(v) => be.set_index_buffer(v),
                 Call::VertexBuffers { start, views, .. } => be.set_vertex_buffers(start, &views),
                 Call::Targets { count, handles, single, depth } => {
+                    let targets = cl.targets(c);
                     let n = if single && handles.is_empty() { 0 } else if single { count as usize } else { (count as usize).min(handles.len()) };
                     if n <= 8 {
                         let mut rts = [TargetRef { handle: 0, resource: 0, desc: None, depth: false }; 8];
                         if single {
                             let base = handles[0];
                             for (i, dst) in rts[..n].iter_mut().enumerate() {
-                                *dst = self.target(&c.targets, base + i as u64 * 128, false, seq);
+                                *dst = self.target(targets, base + i as u64 * 128, false, seq);
                             }
                         } else {
                             for (dst, &h) in rts[..n].iter_mut().zip(handles.iter()) {
-                                *dst = self.target(&c.targets, h, false, seq);
+                                *dst = self.target(targets, h, false, seq);
                             }
                         }
-                        let d = depth.map(|h| self.target(&c.targets, h, true, seq));
+                        let d = depth.map(|h| self.target(targets, h, true, seq));
                         self.be.set_targets(&rts[..n], d)
                     } else {
                         let hs: Vec<u64> = if single && !handles.is_empty() { (0..u64::from(count)).map(|i| handles[0] + i * 128).collect() } else { handles.iter().copied().take(count as usize).collect() };
-                        let rts: Vec<TargetRef> = hs.iter().map(|&h| self.target(&c.targets, h, false, seq)).collect();
-                        let d = depth.map(|h| self.target(&c.targets, h, true, seq));
+                        let rts: Vec<TargetRef> = hs.iter().map(|&h| self.target(targets, h, false, seq)).collect();
+                        let d = depth.map(|h| self.target(targets, h, true, seq));
                         self.be.set_targets(&rts, d)
                     }
                 }
                 Call::ClearRtv { handle, color, rects } => {
-                    let t = self.target(&c.targets, handle, false, seq);
+                    let t = self.target(cl.targets(c), handle, false, seq);
                     self.be.clear_rtv(t, color, &rects)
                 }
                 Call::ClearDsv { handle, flags, depth, stencil, rects } => {
-                    let t = self.target(&c.targets, handle, true, seq);
+                    let t = self.target(cl.targets(c), handle, true, seq);
                     self.be.clear_dsv(t, flags, depth, stencil, &rects)
                 }
                 Call::ExecuteIndirect { signature, max, args, offset, count, count_offset } => {
@@ -1440,13 +1443,13 @@ fn o_latest_alive(objects: &ObjectTable, id: u64, created: u64) -> bool {
     objects.latest(id).is_some_and(|o| o.gone.is_none() && o.created == created)
 }
 
-fn label_writes_of<'a>(calls: impl Iterator<Item = &'a Rec>, args_buf: &[u8]) -> Vec<(u64, u64)> {
+fn label_writes_of<'a>(list: u64, calls: impl Iterator<Item = &'a Rec>, args_buf: &[u8]) -> Vec<(u64, u64)> {
     let mut out: Vec<(u64, u64)> = vec![];
     for c in calls {
         if !matches!(Entry::from_u16(c.entry), Some(Entry::Write32 | Entry::Write64)) {
             continue;
         }
-        let Ok(rec) = decode::decode_call(c.entry, c.this, liststage::args_of(args_buf, c)) else { continue };
+        let Ok(rec) = decode::decode_call(c.entry, list, liststage::args_of(args_buf, c)) else { continue };
         let w = match rec.call {
             Call::Write32 { address, value, .. } => (address, u64::from(value)),
             Call::Write64 { address, value, b: 0, .. } => (address, value),
