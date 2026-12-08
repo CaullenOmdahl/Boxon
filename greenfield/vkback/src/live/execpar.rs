@@ -97,58 +97,6 @@ fn sim_op(carry: &mut SyncCarry, need_barrier: &mut bool, class: &'static str) {
 }
 
 #[derive(Clone, Copy)]
-struct ResolvedAtt {
-    view: vk::ImageView,
-    ext: vk::Extent2D,
-    layers: u32,
-    has_stencil: bool,
-}
-
-struct PreTargetCall {
-    call_idx: u32,
-    rts: [TargetRef; 8],
-    rt_views: [Option<ResolvedAtt>; 8],
-    rt_fmts: [vk::Format; 8],
-    n_rts: u8,
-    depth: Option<(TargetRef, ResolvedAtt)>,
-    depth_fmt: vk::Format,
-}
-
-struct PreClearCall {
-    call_idx: u32,
-    target: TargetRef,
-    att: Option<ResolvedAtt>,
-}
-
-enum PreparedTexCopy {
-    BufToImg { call_idx: u32, src_buf: vk::Buffer, dst_img: vk::Image, region: vk::BufferImageCopy },
-    ImgToImg { call_idx: u32, src_img: vk::Image, dst_img: vk::Image, region: vk::ImageCopy },
-    Resolve { call_idx: u32, src_img: vk::Image, dst_img: vk::Image, region: vk::ImageResolve },
-}
-
-impl PreparedTexCopy {
-    #[inline]
-    fn call_idx(&self) -> u32 {
-        match *self {
-            Self::BufToImg { call_idx, .. } | Self::ImgToImg { call_idx, .. } | Self::Resolve { call_idx, .. } => call_idx,
-        }
-    }
-}
-
-struct TaskSpec<'a> {
-    list_id: u64,
-    calls: &'a [Rec],
-    args_buf: &'a [u8],
-    entry_sync: SyncCarry,
-    scratch_base: u64,
-    clamp_head_base: u64,
-    targets: Vec<PreTargetCall>,
-    clears: Vec<PreClearCall>,
-    tex_copies: Vec<PreparedTexCopy>,
-    exact_reads: Vec<(u32, crate::exact::Key, u64)>,
-    texback_ids: Vec<u64>,
-}
-
 #[derive(Default)]
 struct SyncDelta {
     epochs: u64,
@@ -198,7 +146,7 @@ pub(super) enum SlotPre {
     Unchecked,
     Impure,
     HasMissOrSlow,
-    AllHits(Vec<(u32, u32, crate::exact::Key, u64)>, Vec<u64>),
+    AllHits,
 }
 
 pub(super) struct SlotScanSnap<'a> {
@@ -231,7 +179,13 @@ fn be_idx_hit_for_stage1(be: &crate::VulkanBackend, idx: u32) -> Option<(Option<
     Some((None, tb))
 }
 
-pub(super) fn precheck_one_list_slots(snap: &SlotScanSnap<'_>, cl: &ClosedList) -> SlotPre {
+pub(super) fn precheck_one_list_slots(
+    snap: &SlotScanSnap<'_>,
+    cl: &ClosedList,
+    exact_slots: &mut Vec<(u32, u32, crate::exact::Key, u64)>,
+    texback_ids: &mut Vec<u64>,
+    tb_base: usize,
+) -> SlotPre {
     if cl.par_fb != 0 {
         return SlotPre::Unchecked;
     }
@@ -240,12 +194,11 @@ pub(super) fn precheck_one_list_slots(snap: &SlotScanSnap<'_>, cl: &ClosedList) 
     }
     let slots = cl.dedup_slots.as_slice();
     if slots.is_empty() {
-        return SlotPre::AllHits(Vec::new(), Vec::new());
+        return SlotPre::AllHits;
     }
     let (fstart, fbytes, fslice) = (snap.fast_start, snap.fast_bytes, snap.fast);
     let sn = slots.len();
     let mut has_exact = false;
-    let mut tb_ids = Vec::new();
     for i in 0..sn {
         if i + 12 < sn {
             let na = unsafe { slots.get_unchecked(i + 12).addr };
@@ -269,29 +222,30 @@ pub(super) fn precheck_one_list_slots(snap: &SlotScanSnap<'_>, cl: &ClosedList) 
                 match be_idx_hit_for_stage1(snap.be, sidx) {
                     Some((ex, tb)) => {
                         if ex.is_some() { has_exact = true; }
-                        if let Some(id) = tb && !tb_ids.contains(&id) { tb_ids.push(id); }
+                        if let Some(id) = tb && !texback_ids[tb_base..].contains(&id) { texback_ids.push(id); }
                     }
                     None => return SlotPre::Impure,
                 }
                 continue;
             }
         }
+        exact_slots.clear();
+        texback_ids.truncate(tb_base);
         return SlotPre::HasMissOrSlow;
     }
     if !has_exact {
-        return SlotPre::AllHits(Vec::new(), tb_ids);
+        return SlotPre::AllHits;
     }
     let calls = cl.calls.as_slice();
-    let mut exact = Vec::new();
     for &cidx in &cl.slot_calls {
         for r in cl.slots(&calls[cidx as usize]) {
             let sidx = ((r.addr - fstart) >> 5) as u32;
             if let Some((Some((key, koff)), _)) = be_idx_hit_for_stage1(snap.be, sidx) {
-                exact.push((cidx, sidx, key, koff));
+                exact_slots.push((cidx, sidx, key, koff));
             }
         }
     }
-    SlotPre::AllHits(exact, tb_ids)
+    SlotPre::AllHits
 }
 
 impl Default for SyncCarry {
@@ -324,6 +278,10 @@ struct BackendSnap<'a> {
     merge_pass: bool,
     clear_convert: bool,
     skip_rr: bool,
+    slab_targets: &'a [PreTargetCall],
+    slab_clears: &'a [PreClearCall],
+    slab_tex_copies: &'a [PreparedTexCopy],
+    slab_exact_reads: &'a [(u32, crate::exact::Key, u64)],
 }
 
 pub(super) fn snap_target_sub(
@@ -481,6 +439,7 @@ impl Live {
         exact_slots: &mut Vec<(u32, u32, crate::exact::Key, u64)>,
         texback_ids: &mut Vec<u64>,
     ) -> Option<bool> {
+        let tb_start = texback_ids.len();
         let mut any_miss = false;
         for r in slots {
             if r.addr & DEDUPED != 0 {
@@ -494,7 +453,7 @@ impl Live {
                 if let Some(idx) = fidx.or_else(|| self.be.slot_index(r.addr)) {
                     let (ex, tb) = self.idx_hit_for_stage1(idx)?;
                     if let Some((key, off)) = ex { exact_slots.push((call_idx, idx, key, off)); }
-                    if let Some(id) = tb && !texback_ids.contains(&id) { texback_ids.push(id); }
+                    if let Some(id) = tb && !texback_ids[tb_start..].contains(&id) { texback_ids.push(id); }
                 }
                 continue;
             }
@@ -608,7 +567,7 @@ impl Live {
 
     /// Validates `cl` using decoder-precomputed metadata without scanning every `Rec` on
     /// `vkback-live`, preparing pipelines, targets, and `SyncCarry` for Stage 2 parallel recording.
-    fn prepare_list_spec<'a>(&mut self, list_id: u64, cl: &'a ClosedList, carry: &mut SyncCarry) -> Option<TaskSpec<'a>> {
+    fn prepare_list_spec<'a>(&mut self, list_id: u64, cl: &'a ClosedList, carry: &mut SyncCarry, slabs: &mut Stage1Slabs) -> Option<TaskSpec<'a>> {
         match cl.par_fb {
             0 => {}
             255 => return None,
@@ -677,33 +636,30 @@ impl Live {
         }
 
         let calls = cl.calls.as_slice();
+        slabs.exact_slots.clear();
+        slabs.miss_calls.clear();
+        let tb_base = slabs.texback_ids.len();
         let slot_pre = {
             let (fast_start, fast_bytes, fast) = self.slot_cache.fast_view();
             let snap = SlotScanSnap { fast_start, fast_bytes, fast, be: &self.be };
-            precheck_one_list_slots(&snap, cl)
+            precheck_one_list_slots(&snap, cl, &mut slabs.exact_slots, &mut slabs.texback_ids, tb_base)
         };
-        let mut exact_slots: Vec<(u32, u32, crate::exact::Key, u64)> = Vec::new();
-        let mut texback_ids: Vec<u64> = Vec::new();
-        let mut miss_calls: Vec<u32> = Vec::new();
         match slot_pre {
             SlotPre::Impure => {
                 self.be.pf_count("execpar: fb: slots (precheck, count only)");
                 return None;
             }
-            SlotPre::AllHits(ex, tb) => {
-                exact_slots = ex;
-                texback_ids = tb;
-            }
+            SlotPre::AllHits => {}
             SlotPre::Unchecked | SlotPre::HasMissOrSlow => {
                 let view_align = self.be.view_align();
                 let texel_align = self.be.texel_align();
                 for &cidx in &cl.slot_calls {
-                    let Some(miss) = self.slot_slice_pure(cidx, cl.slots(&calls[cidx as usize]), view_align, texel_align, &mut exact_slots, &mut texback_ids) else {
+                    let Some(miss) = self.slot_slice_pure(cidx, cl.slots(&calls[cidx as usize]), view_align, texel_align, &mut slabs.exact_slots, &mut slabs.texback_ids) else {
                         self.be.pf_count("execpar: fb: slots (slice, count only)");
                         return None;
                     };
                     if miss {
-                        miss_calls.push(cidx);
+                        slabs.miss_calls.push(cidx);
                     }
                 }
             }
@@ -922,17 +878,17 @@ impl Live {
         }
 
         // Passed all dry checks! Commit Stage 1 sequential state for `list_id` in exact stream order.
-        let mut exact_reads = Vec::new();
+        let er_base = slabs.exact_reads.len();
         if self.be.exact.any_due() && cl.last_op_idx.is_some() {
             self.be.exact.stale_all();
             for (k, off) in self.be.exact.take_due(0) {
-                exact_reads.push((0, k, off));
+                slabs.exact_reads.push((0, k, off));
             }
         }
         self.be.exact.stale_all();
         self.be.tick(cl.max_seq);
         let total_slots = cl.total_slots;
-        if miss_calls.is_empty() {
+        if slabs.miss_calls.is_empty() {
             if total_slots > 0 {
                 self.ev_counts[4] += total_slots;
                 self.ev_counts[6] += total_slots;
@@ -941,7 +897,7 @@ impl Live {
             let t_slots = crate::tick::Tick::now();
             self.ev_counts[4] += total_slots;
             let mut accounted = 0u64;
-            for &cidx in &miss_calls {
+            for &cidx in &slabs.miss_calls {
                 let c = &calls[cidx as usize];
                 let slots = cl.slots(c);
                 accounted += slots.len() as u64;
@@ -952,20 +908,20 @@ impl Live {
             self.ev_counts[6] += total_slots - accounted;
             self.be.exact.clear_due();
             for id in self.be.texback.take_written() {
-                if !texback_ids.contains(&id) { texback_ids.push(id); }
+                if !slabs.texback_ids[tb_base..].contains(&id) { slabs.texback_ids.push(id); }
             }
             self.be.pf("live: slot_reads in lists (resolve, cache, write_view)", t_slots);
         }
-        for (cidx, sidx, key, off) in exact_slots {
+        for &(cidx, sidx, key, off) in &slabs.exact_slots {
             if cl.last_op_idx.is_some_and(|lo| cidx <= lo) {
-                exact_reads.push((cidx, key, off));
+                slabs.exact_reads.push((cidx, key, off));
             } else {
                 self.be.exact.read(sidx);
             }
         }
 
         let skip_rr = skip_rr_setting();
-        let no_present_call = crate::envc!("VKB_PRESENT_CALL").is_err();
+        let no_present_call = no_present_call_setting();
         let entry_sync = *carry;
         let mut sim_carry = entry_sync;
         let mut sim_need_barrier = true;
@@ -1009,9 +965,9 @@ impl Live {
             }
         }
 
-        let mut pre_targets = Vec::new();
-        let mut pre_clears = Vec::new();
-        let mut pre_tex_copies = Vec::new();
+        let t_base = slabs.targets.len();
+        let c_base = slabs.clears.len();
+        let tc_base = slabs.tex_copies.len();
         for &cidx in &cl.special_calls {
             let c = &calls[cidx as usize];
             let seq = c.seq;
@@ -1095,7 +1051,7 @@ impl Live {
                         }
                         None => None,
                     };
-                    pre_targets.push(PreTargetCall {
+                    slabs.targets.push(PreTargetCall {
                         call_idx: cidx,
                         rts,
                         rt_views,
@@ -1133,7 +1089,7 @@ impl Live {
                     if !self.be.touched.contains(&tr.resource) {
                         self.be.touched.push(tr.resource);
                     }
-                    pre_clears.push(PreClearCall {
+                    slabs.clears.push(PreClearCall {
                         call_idx: cidx,
                         target: tr,
                         att,
@@ -1198,7 +1154,7 @@ impl Live {
                                 .image_subresource(sub)
                                 .image_offset(vk::Offset3D { x: x as i32, y: y as i32, z: z as i32 })
                                 .image_extent(vk::Extent3D { width: w, height: h, depth: d.max(1) });
-                            pre_tex_copies.push(PreparedTexCopy::BufToImg {
+                            slabs.tex_copies.push(PreparedTexCopy::BufToImg {
                                 call_idx: cidx,
                                 src_buf: loc.buffer,
                                 dst_img: img.image,
@@ -1221,7 +1177,7 @@ impl Live {
                                 .dst_subresource(crate::copysub::sub_layers(d.fmt, d.mips, d.layers, dn))
                                 .dst_offset(vk::Offset3D { x: x as i32, y: y as i32, z: z as i32 })
                                 .extent(vk::Extent3D { width: bw, height: bh, depth: bd.max(1) });
-                            pre_tex_copies.push(PreparedTexCopy::ImgToImg {
+                            slabs.tex_copies.push(PreparedTexCopy::ImgToImg {
                                 call_idx: cidx,
                                 src_img: s.image,
                                 dst_img: d.image,
@@ -1234,7 +1190,7 @@ impl Live {
                 Entry::Resolve => {
                     let mut a = frame::rd::Rd::new(cl.args(c));
                     let (dst, ds, src, ss, fmt) = (a.u64(), a.u32(), a.u64(), a.u32(), a.u32());
-                    pre_tex_copies.push(prepare_resolve_call(&mut self.be, cidx, dst, ds, src, ss, fmt)?);
+                    slabs.tex_copies.push(prepare_resolve_call(&mut self.be, cidx, dst, ds, src, ss, fmt)?);
                 }
                 Entry::ResolveQueries => {
                     let mut a = frame::rd::Rd::new(cl.args(c));
@@ -1287,16 +1243,17 @@ impl Live {
             entry_sync,
             scratch_base,
             clamp_head_base,
-            targets: pre_targets,
-            clears: pre_clears,
-            tex_copies: pre_tex_copies,
-            exact_reads,
-            texback_ids,
+            targets: t_base..slabs.targets.len(),
+            clears: c_base..slabs.clears.len(),
+            tex_copies: tc_base..slabs.tex_copies.len(),
+            exact_reads: er_base..slabs.exact_reads.len(),
+            texback_ids: tb_base..slabs.texback_ids.len(),
         })
     }
 
-    fn flush_parallel_chunk(&mut self, specs: &mut Vec<TaskSpec<'_>>) {
+    fn flush_parallel_chunk(&mut self, specs: &mut Vec<TaskSpec<'_>>, slabs: &mut Stage1Slabs) {
         if specs.is_empty() {
+            slabs.clear();
             return;
         }
         let t_s23 = crate::tick::Tick::now();
@@ -1333,10 +1290,15 @@ impl Live {
             merge_pass: self.be.merge_pass,
             clear_convert: self.be.clear_convert,
             skip_rr: skip_rr_setting(),
+            slab_targets: &slabs.targets,
+            slab_clears: &slabs.clears,
+            slab_tex_copies: &slabs.tex_copies,
+            slab_exact_reads: &slabs.exact_reads,
         };
 
         thread_local! {
-            static CALLER_TLS: std::cell::RefCell<(ListRec, HashSet<u64>)> = std::cell::RefCell::new((ListRec::new(), HashSet::default()));
+            static CALLER_TLS: std::cell::RefCell<(ListRec, HashSet<u64>, WorkerScratch)> =
+                std::cell::RefCell::new((ListRec::new(), HashSet::default(), WorkerScratch::default()));
         }
         let total_calls: usize = specs.iter().map(|s| s.calls.len()).sum();
         let max_helpers = want_total.saturating_sub(1);
@@ -1345,9 +1307,9 @@ impl Live {
         let helpers = if want_helpers == 0 { 0 } else { ensure_workers(pool, want_helpers) };
         if helpers == 0 {
             CALLER_TLS.with(|cell| {
-                let (rec, att) = &mut *cell.borrow_mut();
+                let (rec, att, ws) = &mut *cell.borrow_mut();
                 for (spec, out) in specs.iter().zip(outs.iter_mut().take(n)) {
-                    record_one_list(&snap, spec, rec, att, out);
+                    record_one_list(&snap, spec, rec, att, ws, out);
                 }
             });
         } else {
@@ -1382,8 +1344,8 @@ impl Live {
                     }
                 }
                 CALLER_TLS.with(|cell| {
-                    let (rec, att) = &mut *cell.borrow_mut();
-                    drain_job(&job, rec, att);
+                    let (rec, att, ws) = &mut *cell.borrow_mut();
+                    drain_job(&job, rec, att, ws);
                 });
         }
 
@@ -1403,7 +1365,7 @@ impl Live {
                 self.be.ended.push(vcb);
             }
             if !spec.texback_ids.is_empty() {
-                self.be.flush_texback_ids(&spec.texback_ids);
+                self.be.flush_texback_ids(&slabs.texback_ids[spec.texback_ids.clone()]);
             }
             self.be.draws += out.draws; self.be.dispatches += out.dispatches;
             self.be.indirects += out.indirects; self.be.exact_copies += out.exact_copies;
@@ -1439,6 +1401,7 @@ impl Live {
             }
         }
         CHUNK_POOL.with(|p| *p.borrow_mut() = (outs, order));
+        slabs.clear();
         self.be.pf("execpar: stage2+3 record+merge", t_s23);
     }
 
@@ -1459,6 +1422,11 @@ impl Live {
         }
         let t0 = crate::tick::Tick::now();
         self.sync_fast_view_heaps();
+        thread_local! {
+            static SLAB_POOL: std::cell::RefCell<Stage1Slabs> = std::cell::RefCell::new(Stage1Slabs::default());
+        }
+        let mut slabs = SLAB_POOL.with(|p| std::mem::take(&mut *p.borrow_mut()));
+        slabs.clear();
         let mut specs: Vec<TaskSpec<'a>> = Vec::with_capacity(items.len());
         let mut carry = SyncCarry {
             since: self.be.since,
@@ -1469,15 +1437,17 @@ impl Live {
         let mut t_s1 = crate::tick::Tick::now();
         let mut s1_n = 0u64;
         for &(l, v) in items {
-            let prep = self.prepare_list_spec(l, v, &mut carry);
+            let mark = slabs.marks();
+            let prep = self.prepare_list_spec(l, v, &mut carry, &mut slabs);
             s1_n += 1;
             if let Some(spec) = prep {
                 specs.push(spec);
                 self.stats.lists_run += 1;
             } else {
+                slabs.rollback(mark);
                 self.be.pf_batch("execpar: stage1 prepare", t_s1, s1_n);
                 s1_n = 0;
-                self.flush_parallel_chunk(&mut specs);
+                self.flush_parallel_chunk(&mut specs, &mut slabs);
                 self.run_list_inner(l, v, (0..v.len()).map(|i| (i, true)));
                 self.sync_fast_view_heaps();
                 self.stats.lists_run += 1;
@@ -1490,7 +1460,8 @@ impl Live {
             }
         }
         self.be.pf_batch("execpar: stage1 prepare", t_s1, s1_n);
-        self.flush_parallel_chunk(&mut specs);
+        self.flush_parallel_chunk(&mut specs, &mut slabs);
+        SLAB_POOL.with(|p| *p.borrow_mut() = slabs);
         self.be.pf("live: run_list (total)", t0);
     }
 }

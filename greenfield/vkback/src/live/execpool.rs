@@ -2,6 +2,103 @@
 
 use super::*;
 
+#[derive(Clone, Copy)]
+pub(super) struct ResolvedAtt {
+    pub(super) view: vk::ImageView,
+    pub(super) ext: vk::Extent2D,
+    pub(super) layers: u32,
+    pub(super) has_stencil: bool,
+}
+
+pub(super) struct PreTargetCall {
+    pub(super) call_idx: u32,
+    pub(super) rts: [TargetRef; 8],
+    pub(super) rt_views: [Option<ResolvedAtt>; 8],
+    pub(super) rt_fmts: [vk::Format; 8],
+    pub(super) n_rts: u8,
+    pub(super) depth: Option<(TargetRef, ResolvedAtt)>,
+    pub(super) depth_fmt: vk::Format,
+}
+
+pub(super) struct PreClearCall {
+    pub(super) call_idx: u32,
+    pub(super) target: TargetRef,
+    pub(super) att: Option<ResolvedAtt>,
+}
+
+pub(super) enum PreparedTexCopy {
+    BufToImg { call_idx: u32, src_buf: vk::Buffer, dst_img: vk::Image, region: vk::BufferImageCopy },
+    ImgToImg { call_idx: u32, src_img: vk::Image, dst_img: vk::Image, region: vk::ImageCopy },
+    Resolve { call_idx: u32, src_img: vk::Image, dst_img: vk::Image, region: vk::ImageResolve },
+}
+
+impl PreparedTexCopy {
+    #[inline]
+    pub(super) fn call_idx(&self) -> u32 {
+        match *self {
+            Self::BufToImg { call_idx, .. } | Self::ImgToImg { call_idx, .. } | Self::Resolve { call_idx, .. } => call_idx,
+        }
+    }
+}
+
+pub(super) struct TaskSpec<'a> {
+    pub(super) list_id: u64,
+    pub(super) calls: &'a [Rec],
+    pub(super) args_buf: &'a [u8],
+    pub(super) entry_sync: SyncCarry,
+    pub(super) scratch_base: u64,
+    pub(super) clamp_head_base: u64,
+    pub(super) targets: std::ops::Range<usize>,
+    pub(super) clears: std::ops::Range<usize>,
+    pub(super) tex_copies: std::ops::Range<usize>,
+    pub(super) exact_reads: std::ops::Range<usize>,
+    pub(super) texback_ids: std::ops::Range<usize>,
+}
+
+#[derive(Default)]
+pub(super) struct WorkerScratch {
+    pub(super) pro_root_uavs: Vec<u64>,
+    pub(super) epoch_clamps: Vec<[u8; 32]>,
+    pub(super) exact_due: Vec<(crate::exact::Key, u64)>,
+    pub(super) exact_copied: Vec<(crate::exact::Key, u64)>,
+}
+
+#[derive(Default)]
+pub(super) struct Stage1Slabs {
+    pub(super) targets: Vec<PreTargetCall>,
+    pub(super) clears: Vec<PreClearCall>,
+    pub(super) tex_copies: Vec<PreparedTexCopy>,
+    pub(super) exact_reads: Vec<(u32, crate::exact::Key, u64)>,
+    pub(super) texback_ids: Vec<u64>,
+    pub(super) exact_slots: Vec<(u32, u32, crate::exact::Key, u64)>,
+    pub(super) miss_calls: Vec<u32>,
+}
+
+impl Stage1Slabs {
+    #[inline]
+    pub(super) fn marks(&self) -> (usize, usize, usize, usize, usize) {
+        (self.targets.len(), self.clears.len(), self.tex_copies.len(), self.exact_reads.len(), self.texback_ids.len())
+    }
+
+    #[inline]
+    pub(super) fn rollback(&mut self, m: (usize, usize, usize, usize, usize)) {
+        self.targets.truncate(m.0);
+        self.clears.truncate(m.1);
+        self.tex_copies.truncate(m.2);
+        self.exact_reads.truncate(m.3);
+        self.texback_ids.truncate(m.4);
+    }
+
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        self.targets.clear();
+        self.clears.clear();
+        self.tex_copies.clear();
+        self.exact_reads.clear();
+        self.texback_ids.clear();
+    }
+}
+
 pub(super) struct ParJob {
     pub(super) kind: u8,
     pub(super) snap_ptr: usize,
@@ -65,6 +162,7 @@ pub(super) fn ensure_workers(pool: &Arc<ListPool>, want_helpers: usize) -> usize
 fn worker_main(pool: Arc<ListPool>, _worker_idx: usize) {
     let mut rec = ListRec::new();
     let mut att_written = HashSet::default();
+    let mut ws = WorkerScratch::default();
     let mut seen = 0u64;
     loop {
         for _ in 0..64 {
@@ -96,7 +194,7 @@ fn worker_main(pool: Arc<ListPool>, _worker_idx: usize) {
                 break j;
             }
         };
-        drain_job(&job, &mut rec, &mut att_written);
+        drain_job(&job, &mut rec, &mut att_written, &mut ws);
         let mut g = umem::lockwait::lock(&pool.mu).unwrap_or_else(|e| e.into_inner());
         g.running -= 1;
         pool.running_atom.store(g.running, Ordering::Release);
@@ -132,7 +230,7 @@ impl Drop for PoolWait<'_> {
     }
 }
 
-pub(super) fn drain_job(job: &ParJob, rec: &mut ListRec, att_written: &mut HashSet<u64>) {
+pub(super) fn drain_job(job: &ParJob, rec: &mut ListRec, att_written: &mut HashSet<u64>, ws: &mut WorkerScratch) {
     let _ = job.kind;
     let snap = unsafe { &*(job.snap_ptr as *const BackendSnap<'_>) };
     let specs = unsafe { std::slice::from_raw_parts(job.specs_ptr as *const TaskSpec<'_>, job.len) };
@@ -145,6 +243,6 @@ pub(super) fn drain_job(job: &ParJob, rec: &mut ListRec, att_written: &mut HashS
         }
         let idx = order[slot] as usize;
         let out = unsafe { &mut *outs_base.add(idx) };
-        record_one_list(snap, &specs[idx], rec, att_written, out);
+        record_one_list(snap, &specs[idx], rec, att_written, ws, out);
     }
 }

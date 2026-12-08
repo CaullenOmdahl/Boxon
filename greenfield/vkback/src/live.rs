@@ -55,6 +55,13 @@ fn container_queue(job: Box<dyn FnOnce() + Send>) {
     let _ = umem::lockwait::lock(&tx).unwrap_or_else(|p| p.into_inner()).send(job);
 }
 
+/// Cached `VKB_PRESENT_CALL` absence check to avoid env lookups inside hot per-list loops.
+#[inline]
+pub(super) fn no_present_call_setting() -> bool {
+    static NO_PRESENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *NO_PRESENT.get_or_init(|| crate::envc!("VKB_PRESENT_CALL").is_err())
+}
+
 /// The mark on a slot read the PE side left out (boxon-gpu-vk `record::DEDUPED`).
 const DEDUPED: u64 = 1 << 63;
 

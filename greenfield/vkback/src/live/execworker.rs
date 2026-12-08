@@ -15,7 +15,7 @@ struct WorkerCtx<'a, 'b> {
     next_local_id: u64,
     bound: (vk::CommandBuffer, [vk::Pipeline; 2], [vk::PipelineLayout; 2]),
     desc_bound: [bool; 2],
-    pass_open: Option<(Vec<TargetRef>, Option<TargetRef>, vk::Extent2D)>,
+    pass_open: Option<([TargetRef; 8], u8, Option<TargetRef>, vk::Extent2D)>,
     cur_rt_views: [Option<ResolvedAtt>; 8],
     cur_rt_fmts: [vk::Format; 8],
     cur_depth_att: Option<ResolvedAtt>,
@@ -32,8 +32,7 @@ struct WorkerCtx<'a, 'b> {
     need_barrier: bool,
     carry: SyncCarry,
     clamp_pro_idx: Option<usize>,
-    pro_root_uavs: Vec<u64>,
-    epoch_clamps: Vec<[u8; 32]>,
+    ws: &'b mut WorkerScratch,
     scratch_cur: u64,
     clamp_head_cur: u64,
     threads_x: u32,
@@ -41,8 +40,6 @@ struct WorkerCtx<'a, 'b> {
     clear_cursor: usize,
     tex_copy_cursor: usize,
     exact_cursor: usize,
-    exact_due: Vec<(crate::exact::Key, u64)>,
-    exact_copied: Vec<(crate::exact::Key, u64)>,
     clear_att: Option<u64>,
 }
 
@@ -103,12 +100,12 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
     }
 
     fn close_clamps(&mut self) {
-        self.pro_root_uavs.clear();
+        self.ws.pro_root_uavs.clear();
         let Some(pro_idx) = self.clamp_pro_idx.take() else { return };
-        let n = self.epoch_clamps.len();
+        let n = self.ws.epoch_clamps.len();
         let clamp = self.snap.clamp;
         if n == 1 {
-            let pc = self.epoch_clamps[0];
+            let pc = self.ws.epoch_clamps[0];
             let pro = &mut self.out.cbs[pro_idx];
             pro.push_bytes(&pc, |at, len| Op::Push {
                 layout: clamp.1,
@@ -123,7 +120,7 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
                 let (_, sptr, saddr) = self.snap.scratch.unwrap();
                 let byte_off = (SCRATCH_SLOTS + self.clamp_head_cur) * 32;
                 unsafe {
-                    std::ptr::copy_nonoverlapping(self.epoch_clamps.as_ptr().cast::<u8>(), sptr.add(byte_off as usize), n * 32);
+                    std::ptr::copy_nonoverlapping(self.ws.epoch_clamps.as_ptr().cast::<u8>(), sptr.add(byte_off as usize), n * 32);
                 }
                 self.clamp_head_cur += n as u64;
                 let mut pc = [0u8; 32];
@@ -141,7 +138,7 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
                 pro.push(Op::Dispatch((n as u32).div_ceil(64), 1, 1));
             } else {
                 let pro = &mut self.out.cbs[pro_idx];
-                for pc in &self.epoch_clamps {
+                for pc in &self.ws.epoch_clamps {
                     pro.push_bytes(pc, |at, len| Op::Push {
                         layout: clamp.1,
                         stages: vk::ShaderStageFlags::COMPUTE,
@@ -153,7 +150,7 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
                 }
             }
         }
-        self.epoch_clamps.clear();
+        self.ws.epoch_clamps.clear();
         let b = vk::MemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
             .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
@@ -189,7 +186,7 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
     fn same_pass(&self) -> bool {
         self.pass_open
             .as_ref()
-            .is_some_and(|(t, d, _)| *t == self.rec.targets && *d == self.rec.depth_target)
+            .is_some_and(|(t, n, d, _)| &t[..*n as usize] == self.rec.targets.as_slice() && *d == self.rec.depth_target)
     }
 
     fn pre_op(&mut self, class: &'static str) {
@@ -276,7 +273,7 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
         if is_copy {
             self.carry.after_barrier = true;
         }
-        if !self.exact_due.is_empty() {
+        if !self.ws.exact_due.is_empty() {
             self.exact_copy_due();
         }
     }
@@ -295,12 +292,12 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
         ));
     }
 
-    fn queue_exact_until(&mut self, spec: &TaskSpec<'_>, call_idx: u32) {
-        while self.exact_cursor < spec.exact_reads.len() && spec.exact_reads[self.exact_cursor].0 <= call_idx {
-            let (_, key, off) = spec.exact_reads[self.exact_cursor];
+    fn queue_exact_until(&mut self, exact_reads: &[(u32, crate::exact::Key, u64)], call_idx: u32) {
+        while self.exact_cursor < exact_reads.len() && exact_reads[self.exact_cursor].0 <= call_idx {
+            let (_, key, off) = exact_reads[self.exact_cursor];
             self.exact_cursor += 1;
-            if !self.exact_due.iter().any(|&(k, _)| k == key) {
-                self.exact_due.push((key, off));
+            if !self.ws.exact_due.iter().any(|&(k, _)| k == key) {
+                self.ws.exact_due.push((key, off));
             }
         }
     }
@@ -308,15 +305,15 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
     fn exact_copy_due(&mut self) {
         let epoch = self.out.sync.epochs;
         let mut todo: Vec<(crate::exact::Key, u64)> = Vec::new();
-        for (key, off) in self.exact_due.drain(..) {
-            match self.exact_copied.iter_mut().find(|(k, _)| *k == key) {
+        for (key, off) in self.ws.exact_due.drain(..) {
+            match self.ws.exact_copied.iter_mut().find(|(k, _)| *k == key) {
                 Some((_, ep)) if *ep == epoch => {}
                 Some((_, ep)) => {
                     *ep = epoch;
                     todo.push((key, off));
                 }
                 None => {
-                    self.exact_copied.push((key, epoch));
+                    self.ws.exact_copied.push((key, epoch));
                     todo.push((key, off));
                 }
             }
@@ -597,7 +594,7 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
         let can_reuse = keep && self.same_pass();
         let mut ext = vk::Extent2D { width: 0, height: 0 };
         if can_reuse {
-            ext = self.pass_open.as_ref().unwrap().2;
+            ext = self.pass_open.as_ref().unwrap().3;
         } else {
             let n_colors = self.rec.targets.len();
             let mut colors = [vk::RenderingAttachmentInfo::default(); 8];
@@ -645,7 +642,10 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
             }
             self.cur_tape().begin_rendering(&ri);
             if keep {
-                self.pass_open = Some((self.rec.targets.clone(), self.rec.depth_target, ext));
+                let mut rts = [TargetRef { handle: 0, resource: 0, desc: None, depth: false }; 8];
+                let n = self.rec.targets.len().min(8);
+                rts[..n].copy_from_slice(&self.rec.targets[..n]);
+                self.pass_open = Some((rts, n as u8, self.rec.depth_target, ext));
             }
         }
         let (vp_buf, sc_buf, n_vp) = viewport::rects(&self.rec.viewports, &self.rec.scissors, ext);
@@ -819,8 +819,8 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
             for (c, slot) in &tr.roots {
                 if *c == 'u' {
                     if let Some(a) = self.rec.root_view(stage, *slot).filter(|&a| a != 0) {
-                        if self.pro_root_uavs.last() != Some(&a) {
-                            self.pro_root_uavs.push(a);
+                        if self.ws.pro_root_uavs.last() != Some(&a) {
+                            self.ws.pro_root_uavs.push(a);
                         }
                     }
                 }
@@ -900,8 +900,8 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
         pc[16..20].copy_from_slice(&code.to_le_bytes());
         pc[20..24].copy_from_slice(&(tag_n as u32).to_le_bytes());
         pc[24..32].copy_from_slice(&count_address.to_le_bytes());
-        let overlaps_uav = !self.pro_root_uavs.is_empty()
-            && self.pro_root_uavs.iter().any(|&u| {
+        let overlaps_uav = !self.ws.pro_root_uavs.is_empty()
+            && self.ws.pro_root_uavs.iter().any(|&u| {
                 (u >= base && u < base.saturating_add(arg_size)) || count_range.is_some_and(|(cb, csz)| u >= cb && u < cb.saturating_add(csz))
             });
         if self.clamp_pro_idx.is_some() && overlaps_uav {
@@ -925,10 +925,10 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
             self.local_cb = body_cb;
             self.bound.0 = vk::CommandBuffer::null();
             self.clamp_pro_idx = Some(pro_idx);
-            self.pro_root_uavs.clear();
+            self.ws.pro_root_uavs.clear();
             self.out.sync.clamp_prologues += 1;
         }
-        self.epoch_clamps.push(pc);
+        self.ws.epoch_clamps.push(pc);
         self.out.sync.clamps += 1;
         self.out.dirty = true;
         match kind {
@@ -1114,10 +1114,19 @@ pub(super) fn record_one_list(
     spec: &TaskSpec<'_>,
     rec: &mut ListRec,
     att_written: &mut HashSet<u64>,
+    ws: &mut WorkerScratch,
     out: &mut ListOut,
 ) {
     out.clear_for_reuse();
     att_written.clear();
+    ws.pro_root_uavs.clear();
+    ws.epoch_clamps.clear();
+    ws.exact_due.clear();
+    ws.exact_copied.clear();
+    let targets = &snap.slab_targets[spec.targets.clone()];
+    let clears = &snap.slab_clears[spec.clears.clone()];
+    let tex_copies = &snap.slab_tex_copies[spec.tex_copies.clone()];
+    let exact_reads = &snap.slab_exact_reads[spec.exact_reads.clone()];
     let mut a0 = frame::rd::Rd::new(super::liststage::args_of(spec.args_buf, &spec.calls[0]));
     let _alloc = a0.u64();
     let init_pipe = a0.u64();
@@ -1149,8 +1158,7 @@ pub(super) fn record_one_list(
         need_barrier: true,
         carry: spec.entry_sync,
         clamp_pro_idx: None,
-        pro_root_uavs: Vec::new(),
-        epoch_clamps: Vec::new(),
+        ws,
         scratch_cur: spec.scratch_base,
         clamp_head_cur: spec.clamp_head_base,
         threads_x: 0,
@@ -1158,8 +1166,6 @@ pub(super) fn record_one_list(
         clear_cursor: 0,
         tex_copy_cursor: 0,
         exact_cursor: 0,
-        exact_due: Vec::new(),
-        exact_copied: Vec::new(),
         clear_att: None,
     };
     let ops_cap = spec.calls.len().min(512);
@@ -1167,15 +1173,15 @@ pub(super) fn record_one_list(
     w.cur_cb_idx = cb_idx;
     w.local_cb = cb_handle;
     w.out.ev_calls += 1; // ListReset
-    if !spec.exact_reads.is_empty() {
-        w.queue_exact_until(spec, 0);
+    if !exact_reads.is_empty() {
+        w.queue_exact_until(exact_reads, 0);
     }
 
     let end = spec.calls.len() - 1;
     for (idx, c) in spec.calls[1..end].iter().enumerate() {
         let call_idx = (idx + 1) as u32;
-        if w.exact_cursor < spec.exact_reads.len() {
-            w.queue_exact_until(spec, call_idx);
+        if w.exact_cursor < exact_reads.len() {
+            w.queue_exact_until(exact_reads, call_idx);
         }
         w.out.ev_calls += 1;
         let e = Entry::from_u16(c.entry).expect("validated in Stage 1");
@@ -1319,7 +1325,7 @@ pub(super) fn record_one_list(
                     .map(|x| x.view_origin());
             }
             Entry::Targets => {
-                let pt = &spec.targets[w.target_cursor];
+                let pt = &targets[w.target_cursor];
                 debug_assert_eq!(pt.call_idx, call_idx);
                 w.target_cursor += 1;
                 let n = pt.n_rts as usize;
@@ -1353,7 +1359,7 @@ pub(super) fn record_one_list(
                 w.out.sync.title_syncs += 1;
             }
             Entry::ClearRtv => {
-                let pc = &spec.clears[w.clear_cursor];
+                let pc = &clears[w.clear_cursor];
                 debug_assert_eq!(pc.call_idx, call_idx);
                 w.clear_cursor += 1;
                 let _handle = a.u64();
@@ -1379,7 +1385,7 @@ pub(super) fn record_one_list(
                 }
             }
             Entry::ClearDsv => {
-                let pc = &spec.clears[w.clear_cursor];
+                let pc = &clears[w.clear_cursor];
                 debug_assert_eq!(pc.call_idx, call_idx);
                 w.clear_cursor += 1;
                 let (_handle, flags, depth, stencil, _n) = (a.u64(), a.u32(), a.f32(), a.u8(), a.u32());
@@ -1406,7 +1412,7 @@ pub(super) fn record_one_list(
                 w.copy_resource(dst, src);
             }
             Entry::CopyTextureRegion | Entry::Resolve => {
-                let pc = &spec.tex_copies[w.tex_copy_cursor];
+                let pc = &tex_copies[w.tex_copy_cursor];
                 debug_assert_eq!(pc.call_idx(), call_idx);
                 w.tex_copy_cursor += 1;
                 w.copy_texture_region(pc);
@@ -1521,8 +1527,13 @@ mod tests {
                 merge_pass: true,
                 clear_convert: true,
                 skip_rr: true,
+                slab_targets: &[],
+                slab_clears: &[],
+                slab_tex_copies: &[],
+                slab_exact_reads: &[],
             };
             let mut att_set = HashSet::default();
+            let mut ws = WorkerScratch::default();
             let mut w = WorkerCtx {
                 snap: &snap,
                 rec: &mut rec,
@@ -1549,8 +1560,7 @@ mod tests {
                 need_barrier: true,
                 carry: worker_carry,
                 clamp_pro_idx: None,
-                pro_root_uavs: Vec::new(),
-                epoch_clamps: Vec::new(),
+                ws: &mut ws,
                 scratch_cur: 0,
                 clamp_head_cur: 0,
                 threads_x: 0,
@@ -1558,8 +1568,6 @@ mod tests {
                 clear_cursor: 0,
                 tex_copy_cursor: 0,
                 exact_cursor: 0,
-                exact_due: Vec::new(),
-                exact_copied: Vec::new(),
                 clear_att: None,
             };
             let (idx, cb) = w.open_local_cb();
@@ -1607,10 +1615,15 @@ mod tests {
             merge_pass: true,
             clear_convert: true,
             skip_rr: true,
+            slab_targets: &[],
+            slab_clears: &[],
+            slab_tex_copies: &[],
+            slab_exact_reads: &[],
         };
         let mut rec = ListRec::new();
         let mut out = ListOut::default();
         let mut att_set = HashSet::default();
+        let mut ws = WorkerScratch::default();
         let mut sim_carry = SyncCarry::default();
         let mut s_need = true;
         for class in ["op: draw", "op: dispatch", "op: draw"] {
@@ -1643,8 +1656,7 @@ mod tests {
             need_barrier: true,
             carry: SyncCarry::default(),
             clamp_pro_idx: None,
-            pro_root_uavs: Vec::new(),
-            epoch_clamps: Vec::new(),
+            ws: &mut ws,
             scratch_cur: 0,
             clamp_head_cur: 0,
             threads_x: 0,
@@ -1652,8 +1664,6 @@ mod tests {
             clear_cursor: 0,
             tex_copy_cursor: 0,
             exact_cursor: 0,
-            exact_due: Vec::new(),
-            exact_copied: Vec::new(),
             clear_att: None,
         };
         let (idx, cb) = w.open_local_cb();
@@ -1662,8 +1672,8 @@ mod tests {
 
         // Helper closure mirroring clamp_prologue open + selective overlap split check on indirect op.
         let open_or_split = |w: &mut WorkerCtx<'_, '_>, base: u64, arg_size: u64| {
-            let overlaps_uav = !w.pro_root_uavs.is_empty()
-                && w.pro_root_uavs.iter().any(|&u| u >= base && u < base.saturating_add(arg_size));
+            let overlaps_uav = !w.ws.pro_root_uavs.is_empty()
+                && w.ws.pro_root_uavs.iter().any(|&u| u >= base && u < base.saturating_add(arg_size));
             if w.clamp_pro_idx.is_some() && overlaps_uav {
                 w.close_clamps();
                 w.end_pass();
@@ -1682,10 +1692,10 @@ mod tests {
                 w.cur_cb_idx = body_idx;
                 w.local_cb = body_cb;
                 w.clamp_pro_idx = Some(pro_idx);
-                w.pro_root_uavs.clear();
+                w.ws.pro_root_uavs.clear();
                 w.out.sync.clamp_prologues += 1;
             }
-            w.epoch_clamps.push([0u8; 32]);
+            w.ws.epoch_clamps.push([0u8; 32]);
         };
 
         // 1) Attachment-only indirect draw #1 + #2 share one prologue.
@@ -1698,15 +1708,15 @@ mod tests {
 
         // 2) Dispatch writing an unrelated root UAV does NOT split the prologue (avoids empty-split spikes).
         w.pre_op("op: dispatch");
-        w.pro_root_uavs.push(0x9000_0000);
+        w.ws.pro_root_uavs.push(0x9000_0000);
         w.pre_op(INDIRECT_CLASS);
         open_or_split(&mut w, 0x1000, 0x100);
         assert_eq!(w.out.sync.clamp_prologues, 1);
-        assert_eq!(w.pro_root_uavs, vec![0x9000_0000]);
+        assert_eq!(w.ws.pro_root_uavs, vec![0x9000_0000]);
 
         // 3) Dispatch writing the indirect op's argument buffer splits cleanly to a 2nd prologue.
         w.pre_op("op: dispatch");
-        w.pro_root_uavs.push(0x1040);
+        w.ws.pro_root_uavs.push(0x1040);
         w.pre_op(INDIRECT_CLASS);
         open_or_split(&mut w, 0x1000, 0x100);
         w.pre_op("op: draw");

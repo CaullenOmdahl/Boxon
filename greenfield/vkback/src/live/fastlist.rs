@@ -187,7 +187,7 @@ impl Live {
                 let count = a.u32();
                 let groups = a.bytes().unwrap_or(&[]);
                 let n = (groups.len() / 16).min(count as usize);
-                let no_present_call = crate::envc!("VKB_PRESENT_CALL").is_err();
+                let no_present_call = no_present_call_setting();
                 for i in 0..n {
                     let kind = frame::rd::u32_at(groups, i * 16);
                     let b = a.bytes().unwrap_or(&[]);
