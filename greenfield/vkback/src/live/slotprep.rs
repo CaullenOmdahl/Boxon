@@ -663,13 +663,6 @@ pub(super) fn prepare_slots_chunk_into(snap: &SlotPrepSnap<'_>, slots: &[SlotRea
         }
         prev_addr = r.addr;
 
-        if !snap.stale_words.is_empty() && snap.stale_words.contains_key(&r.addr) {
-            fallback_count += 1;
-            fb_other += 1;
-            items.push(ChunkItem::Fallback { slot_idx: (base_idx + i) as u32, hits_before: hits });
-            continue;
-        }
-
         let (hit, fidx) = snap.slot_cache.fast_holds(r.addr, cache_words_for(r.words));
         if hit {
             hits += 1;
@@ -689,6 +682,12 @@ pub(super) fn prepare_slots_chunk_into(snap: &SlotPrepSnap<'_>, slots: &[SlotRea
                     }
                 }
             }
+            continue;
+        }
+        if !snap.stale_words.is_empty() && snap.stale_words.contains_key(&r.addr) {
+            fallback_count += 1;
+            fb_other += 1;
+            items.push(ChunkItem::Fallback { slot_idx: (base_idx + i) as u32, hits_before: hits });
             continue;
         }
 

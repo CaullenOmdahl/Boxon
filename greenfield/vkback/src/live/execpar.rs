@@ -182,6 +182,17 @@ struct ListOut {
     fails: Vec<(&'static str, String)>,
 }
 
+impl ListOut {
+    fn clear_for_reuse(&mut self) {
+        self.cbs.clear();
+        self.draws = 0; self.dispatches = 0; self.indirects = 0; self.exact_copies = 0;
+        self.ev_calls = 0; self.prev_pipe = 0; self.dirty = false;
+        self.exit_sync = SyncCarry::default(); self.sync = SyncDelta::default();
+        self.pstate = pipestate::Counts::default();
+        self.clamp_tags.clear(); self.note_agg.clear(); self.fails.clear();
+    }
+}
+
 pub(super) enum SlotPre {
     Unchecked,
     Impure,
@@ -193,7 +204,6 @@ pub(super) struct SlotScanSnap<'a> {
     fast_start: u64,
     fast_bytes: u64,
     fast: &'a [crate::slotcache::FastSlot<[u32; 3]>],
-    stale_words: &'a HashMap<u64, [u32; 3]>,
     be: &'a crate::VulkanBackend,
 }
 
@@ -231,7 +241,6 @@ pub(super) fn precheck_one_list_slots(snap: &SlotScanSnap<'_>, cl: &ClosedList) 
     if slots.is_empty() {
         return SlotPre::AllHits(Vec::new(), Vec::new());
     }
-    let no_stale = snap.stale_words.is_empty();
     let (fstart, fbytes, fslice) = (snap.fast_start, snap.fast_bytes, snap.fast);
     let sn = slots.len();
     let mut has_exact = false;
@@ -251,9 +260,6 @@ pub(super) fn precheck_one_list_slots(snap: &SlotScanSnap<'_>, cl: &ClosedList) 
             }
         }
         let r = unsafe { slots.get_unchecked(i) };
-        if !no_stale && snap.stale_words.contains_key(&r.addr) {
-            return SlotPre::HasMissOrSlow;
-        }
         let off = r.addr.wrapping_sub(fstart);
         if off < fbytes && (off & 31) == 0 {
             let sidx = (off >> 5) as u32;
@@ -670,18 +676,9 @@ impl Live {
         }
 
         let calls = cl.calls.as_slice();
-        if !cl.slot_calls.is_empty() {
-            self.slot_cache.set_fast_ranges(&self.be.view_heaps);
-        }
         let slot_pre = {
             let (fast_start, fast_bytes, fast) = self.slot_cache.fast_view();
-            let snap = SlotScanSnap {
-                fast_start,
-                fast_bytes,
-                fast,
-                stale_words: &self.stale_words,
-                be: &self.be,
-            };
+            let snap = SlotScanSnap { fast_start, fast_bytes, fast, be: &self.be };
             precheck_one_list_slots(&snap, cl)
         };
         let mut exact_slots: Vec<(u32, u32, crate::exact::Key, u64)> = Vec::new();
@@ -1299,7 +1296,17 @@ impl Live {
         }
         let t_s23 = crate::tick::Tick::now();
         let n = specs.len();
-        let mut outs: Vec<ListOut> = (0..n).map(|_| ListOut::default()).collect();
+        thread_local! {
+            static CHUNK_POOL: std::cell::RefCell<(Vec<ListOut>, Vec<u32>)> =
+                const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+        }
+        let (mut outs, mut order) = CHUNK_POOL.with(|p| std::mem::take(&mut *p.borrow_mut()));
+        for out in outs.iter_mut().take(n) {
+            out.clear_for_reuse();
+        }
+        if outs.len() < n {
+            outs.resize_with(n, ListOut::default);
+        }
         let want_total = (LIST_THREADS.get() as usize).clamp(1, MAX_LIST_THREADS).min(n);
         let snap = BackendSnap {
             built: &self.be.built,
@@ -1328,30 +1335,19 @@ impl Live {
         }
         let total_calls: usize = specs.iter().map(|s| s.calls.len()).sum();
         let max_helpers = want_total.saturating_sub(1);
-        let want_helpers = if total_calls < 128 {
-            0
-        } else {
-            (total_calls / 128).min(n.saturating_sub(1)).min(max_helpers)
-        };
-        if want_helpers == 0 {
+        let want_helpers = if total_calls < 128 { 0 } else { (total_calls / 128).min(n.saturating_sub(1)).min(max_helpers) };
+        let pool = list_pool();
+        let helpers = if want_helpers == 0 { 0 } else { ensure_workers(pool, want_helpers) };
+        if helpers == 0 {
             CALLER_TLS.with(|cell| {
                 let (rec, att) = &mut *cell.borrow_mut();
-                for (spec, out) in specs.iter().zip(outs.iter_mut()) {
+                for (spec, out) in specs.iter().zip(outs.iter_mut().take(n)) {
                     record_one_list(&snap, spec, rec, att, out);
                 }
             });
         } else {
-            let pool = list_pool();
-            let helpers = ensure_workers(pool, want_helpers);
-            if helpers == 0 {
-                CALLER_TLS.with(|cell| {
-                    let (rec, att) = &mut *cell.borrow_mut();
-                    for (spec, out) in specs.iter().zip(outs.iter_mut()) {
-                        record_one_list(&snap, spec, rec, att, out);
-                    }
-                });
-            } else {
-                let mut order: Vec<u32> = (0..n as u32).collect();
+                order.clear();
+                order.extend(0..n as u32);
                 order.sort_unstable_by(|&a, &b| specs[b as usize].calls.len().cmp(&specs[a as usize].calls.len()));
                 let job = Arc::new(ParJob {
                     kind: 0,
@@ -1384,12 +1380,11 @@ impl Live {
                     let (rec, att) = &mut *cell.borrow_mut();
                     drain_job(&job, rec, att);
                 });
-            }
         }
 
         // Stage 3: deterministic submission-order merge!
         let present_no = self.be.present_no;
-        for (spec, mut out) in specs.drain(..).zip(outs) {
+        for (spec, out) in specs.drain(..).zip(outs.iter_mut().take(n)) {
             self.be.status.push(crate::ListStatus {
                 list: spec.list_id,
                 dispatches: out.dispatches,
@@ -1397,7 +1392,7 @@ impl Live {
                 indirects: out.indirects,
                 issues: Default::default(),
             });
-            for td in out.cbs {
+            for td in out.cbs.drain(..) {
                 let vcb = self.be.vk.store.adopt(td);
                 self.be.cb_gen += 1;
                 self.be.ended.push(vcb);
@@ -1424,20 +1419,21 @@ impl Live {
             self.be.hot_counts.add_pre_op(out.sync.ops);
 
             self.be.pstate.merge(&mut out.pstate);
-            for (tag_n, pipe) in out.clamp_tags {
+            for &(tag_n, pipe) in &out.clamp_tags {
                 self.be.clamp_tags.tag(tag_n, pipe, present_no);
             }
-            for (what, count, example) in out.note_agg {
+            for (what, count, example) in out.note_agg.drain(..) {
                 if let Some(iss) = self.be.issues.get_mut(what) {
                     iss.add(count, example);
                 } else {
                     self.be.issues.entry(what.to_owned()).or_default().add(count, example);
                 }
             }
-            for (what, detail) in out.fails {
+            for (what, detail) in out.fails.drain(..) {
                 self.be.fail(what, move || detail);
             }
         }
+        CHUNK_POOL.with(|p| *p.borrow_mut() = (outs, order));
         self.be.pf("execpar: stage2+3 record+merge", t_s23);
     }
 
@@ -1457,6 +1453,7 @@ impl Live {
             return;
         }
         let t0 = crate::tick::Tick::now();
+        self.slot_cache.set_fast_ranges(&self.be.view_heaps);
         let mut specs: Vec<TaskSpec<'a>> = Vec::with_capacity(items.len());
         let mut carry = SyncCarry {
             since: self.be.since,
@@ -1477,6 +1474,7 @@ impl Live {
                 s1_n = 0;
                 self.flush_parallel_chunk(&mut specs);
                 self.run_list_inner(l, v, (0..v.len()).map(|i| (i, true)));
+                self.slot_cache.set_fast_ranges(&self.be.view_heaps);
                 self.stats.lists_run += 1;
                 carry = SyncCarry {
                     since: self.be.since,
