@@ -438,6 +438,7 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
         root_uavs,
         root_indexed_views,
             // (the D3D12 path's cache keeps no such note: vkback reads translate-dir's meta)
+            half_views: Vec::new(),
             kept_per_lane: None,
         },
         made_by,
