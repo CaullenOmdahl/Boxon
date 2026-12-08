@@ -58,7 +58,7 @@ pub struct Bools {
     /// (variable, low, high); nodes 0 and 1 are the constants.
     nodes: Vec<(u32, Bool, Bool)>,
     unique: Map<(u32, Bool, Bool), Bool>,
-    memo: Map<(Bool, Bool, Bool), Bool>,
+    memo: MemoCache,
     atoms: Vec<Atom>,
     /// Reverse-postorder index of the block that defines each atom.
     born: Vec<usize>,
@@ -112,6 +112,42 @@ pub struct Meets {
     none: Map<Box<[u32]>, usize>,
 }
 
+/// Direct-mapped open-addressed memo cache for `Bools::ite` (#155): avoids
+/// HashMap bucket/rehash churn during BDD construction.
+#[derive(Debug, Clone)]
+struct MemoCache {
+    slots: Vec<(u32, u32, u32, Bool)>,
+}
+
+impl MemoCache {
+    const CAP: usize = 1 << 14; // 16384 entries, power-of-two mask
+
+    fn new() -> Self {
+        Self {
+            slots: vec![(u32::MAX, u32::MAX, u32::MAX, Bool::FALSE); Self::CAP],
+        }
+    }
+
+    #[inline]
+    fn slot(f: Bool, g: Bool, h: Bool) -> usize {
+        let x = (u64::from(f.0).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+            ^ (u64::from(g.0).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+            ^ (u64::from(h.0).wrapping_mul(0x94D0_49BB_1331_11EB));
+        ((x ^ (x >> 32)) as usize) & (Self::CAP - 1)
+    }
+
+    #[inline]
+    fn get(&self, f: Bool, g: Bool, h: Bool) -> Option<Bool> {
+        let e = self.slots[Self::slot(f, g, h)];
+        (e.0 == f.0 && e.1 == g.0 && e.2 == h.0).then_some(e.3)
+    }
+
+    #[inline]
+    fn insert(&mut self, f: Bool, g: Bool, h: Bool, r: Bool) {
+        self.slots[Self::slot(f, g, h)] = (f.0, g.0, h.0, r);
+    }
+}
+
 impl Bools {
     fn new() -> Self {
         Bools {
@@ -120,7 +156,7 @@ impl Bools {
                 (TERMINAL, Bool::TRUE, Bool::TRUE),
             ],
             unique: Map::default(),
-            memo: Map::default(),
+            memo: MemoCache::new(),
             atoms: Vec::new(),
             born: Vec::new(),
             ids: Map::default(),
@@ -203,7 +239,7 @@ impl Bools {
         if (g, h) == (Bool::TRUE, Bool::FALSE) {
             return f;
         }
-        if let Some(&r) = self.memo.get(&(f, g, h)) {
+        if let Some(r) = self.memo.get(f, g, h) {
             return r;
         }
         let top = |b: Bool| self.nodes[b.0 as usize].0;
@@ -212,7 +248,7 @@ impl Bools {
         let lo = self.ite(f0, g0, h0);
         let hi = self.ite(f1, g1, h1);
         let r = self.mk(v, lo, hi);
-        self.memo.insert((f, g, h), r);
+        self.memo.insert(f, g, h, r);
         r
     }
 

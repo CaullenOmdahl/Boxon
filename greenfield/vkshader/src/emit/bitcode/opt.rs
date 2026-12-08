@@ -113,7 +113,7 @@ pub(super) struct Tree {
 
 /// The comparison that holds exactly when `p` does not (floats 0-15,
 /// integers 32-41).
-fn opposite(p: u8) -> u8 {
+pub(super) fn opposite(p: u8) -> u8 {
     match p {
         0..=15 => 15 - p,
         pred::EQ => pred::NE,
@@ -802,6 +802,21 @@ impl Module {
         }
         let effects = self.effects();
         let tree = self.dominator_tree();
+        // #155: Track whether an SSA value is used as the index of a uniform vs
+        // non-uniform `createHandleFromHeap` call so CSE never merges a non-uniform
+        // heap handle index with a uniform one.
+        let mut heap_idx_kinds: HashMap<V, u8> = HashMap::new();
+        for blk in &self.blocks {
+            for &id in &blk.body {
+                if let Op::Call(f, args) = &self.insts[id as usize].op
+                    && self.funcs[*f as usize].name == "dx.op.createHandleFromHeap"
+                    && let (Some(&idx), Some(&nu)) = (args.get(1), args.get(3))
+                {
+                    let bit = if self.int_k(nu).is_some_and(|(_, v)| v != 0) { 2 } else { 1 };
+                    *heap_idx_kinds.entry(idx).or_insert(0) |= bit;
+                }
+            }
+        }
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
         // Joins of one value: until none is left (one gone can leave
@@ -943,7 +958,10 @@ impl Module {
                     && class == Effect::Pure
                     && let Some(key) = self.key(i)
                 {
-                    if let Some(&first) = known.get(&key) {
+                    if let Some(&first) = known.get(&key)
+                        && heap_idx_kinds.get(&V::Inst(i)).copied().unwrap_or(0)
+                            == heap_idx_kinds.get(&first).copied().unwrap_or(0)
+                    {
                         repl[i as usize] = Some(first);
                         changed = true;
                         continue;

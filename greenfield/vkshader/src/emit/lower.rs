@@ -2915,8 +2915,11 @@ impl<'a> Lower<'a> {
     }
 
     fn lift_bvh_loop(&mut self, lifted: &super::rayquery::LiftedLoop) -> Result<(), Why> {
-        use super::rayquery::{LiftedOut, emit_heap_tlas_handle, emit_inline_ray_query};
+        use super::rayquery::{
+            LiftedOut, emit_heap_tlas_guard, emit_heap_tlas_handle, emit_inline_ray_query_guarded,
+        };
         let slot = self.heap_index(lifted.tlas_load_site, 0, false)?;
+        let tlas_guard = emit_heap_tlas_guard(&mut self.s, self.cur, slot);
         let tlas_handle = emit_heap_tlas_handle(&mut self.s, self.cur, slot);
         let orig_i = [
             self.i32_of(lifted.origin[0])?,
@@ -2943,10 +2946,11 @@ impl<'a> Lower<'a> {
         let t_max = self.as_float(tmax_i);
         let ray_flags = self.s.m.i32(lifted.ray_flags);
         let instance_mask = self.s.m.i32(0xff);
-        let (merge_bb, rq) = emit_inline_ray_query(
+        let (merge_bb, rq) = emit_inline_ray_query_guarded(
             &mut self.s,
             self.cur,
             tlas_handle,
+            Some(tlas_guard),
             ray_flags,
             instance_mask,
             origin,
@@ -3495,6 +3499,75 @@ impl<'a> Lower<'a> {
         Some((a.param, a.offset + 4 * u32::from(*first)))
     }
 
+    /// #146: Returns true when every consumer of `inst`'s loaded VGPR channels
+    /// treats them strictly as integer/bitwise values (never float ops/exports/samples),
+    /// allowing `image_load`/`image_load_mip` to emit `textureLoad.i32` + `ElementType::U32`.
+    fn image_load_is_integer(&self, inst: &Inst) -> bool {
+        let mut queue: Vec<Value> = inst
+            .writes
+            .iter()
+            .filter_map(|&(r, v)| matches!(r, Reg::V(_)).then_some(v))
+            .collect();
+        if queue.is_empty() {
+            return false;
+        }
+        let mut seen = HashSet::new();
+        let mut saw_int_consumer = false;
+        while let Some(v) = queue.pop() {
+            if !seen.insert(v) || seen.len() > 64 {
+                continue;
+            }
+            for blk in &self.x.p.blocks {
+                for phi in &blk.phis {
+                    if phi.args.contains(&v) {
+                        queue.push(phi.value);
+                    }
+                }
+                for consumer in &blk.insts {
+                    if !consumer.reads.iter().any(|&(_, rv)| rv == v) {
+                        continue;
+                    }
+                    let n = consumer.name();
+                    if matches!(n, "v_mov_b32" | "v_cndmask_b32") {
+                        for &(wr, wv) in &consumer.writes {
+                            if matches!(wr, Reg::V(_)) {
+                                queue.push(wv);
+                            }
+                        }
+                        continue;
+                    }
+                    // Strictly integer/bitwise ops (reject float ops, exports, samples, stores).
+                    let is_int_op = (n.contains("_u32")
+                        || n.contains("_i32")
+                        || n.contains("_u16")
+                        || n.contains("_i16")
+                        || n.contains("_b32")
+                        || n.contains("_b16")
+                        || n.starts_with("v_readfirstlane")
+                        || n.starts_with("v_readlane")
+                        || n.starts_with("v_lsh")
+                        || n.starts_with("v_ash")
+                        || n.starts_with("v_and_")
+                        || n.starts_with("v_or_")
+                        || n.starts_with("v_xor_")
+                        || n.starts_with("v_bfe_")
+                        || n.starts_with("v_bfi_"))
+                        && !n.contains("_f32")
+                        && !n.contains("_f16")
+                        && !n.contains("_f64")
+                        && !n.starts_with("exp")
+                        && !n.starts_with("image_")
+                        && !n.starts_with("buffer_store");
+                    if !is_int_op {
+                        return false;
+                    }
+                    saw_int_consumer = true;
+                }
+            }
+        }
+        saw_int_consumer
+    }
+
     /// See [`Lower::coherent`].
     fn find_coherent(&mut self) {
         let found: Vec<_> = self
@@ -3511,6 +3584,45 @@ impl<'a> Lower<'a> {
             .filter_map(|d| self.entry(&d.source))
             .collect();
         self.coherent.extend(found);
+
+        // #154: On PC RDNA WGPs (2 CUs with separate L0 caches), compute shaders that
+        // communicate through UAVs across `s_barrier` omit console GLC/DLC bits. When
+        // `BOXON_COHERENT_VIEWS` is enabled (default on), mark UAV descriptors coherent.
+        let coherent_views = std::env::var("BOXON_COHERENT_VIEWS")
+            .ok()
+            .is_none_or(|v| v.trim() != "0");
+        if coherent_views && self.s.threads.is_some() {
+            let mut has_barrier = false;
+            let mut has_uav_write = false;
+            let mut has_uav_read = false;
+            for blk in &self.x.p.blocks {
+                for inst in &blk.insts {
+                    let n = inst.name();
+                    if n == "s_barrier" {
+                        has_barrier = true;
+                    } else if n.starts_with("buffer_store_")
+                        || n.starts_with("buffer_atomic_")
+                        || n.starts_with("image_store")
+                        || n.starts_with("image_atomic_")
+                    {
+                        has_uav_write = true;
+                    } else if n.starts_with("buffer_load_") || n.starts_with("image_load") {
+                        has_uav_read = true;
+                    }
+                }
+            }
+            if has_barrier && has_uav_write && has_uav_read {
+                let uav_entries: Vec<_> = self
+                    .x
+                    .res
+                    .descriptors
+                    .iter()
+                    .filter(|d| self.used_kind(&d.source).is_some_and(|u| u.kind == ResourceType::Uav))
+                    .filter_map(|d| self.entry(&d.source))
+                    .collect();
+                self.coherent.extend(uav_entries);
+            }
+        }
     }
 
     /// The kind of a view no instruction uses (in this program, or through
@@ -8781,8 +8893,11 @@ impl<'a> Lower<'a> {
         }
         if let Some((rows, banks)) = masks {
             // Row (16 lanes) and bank (4 lanes of a row) write masks.
+            // Use the console 64-lane index for `row_mask` so Wave64-on-Wave32 upper
+            // half-waves (console lanes 32..63) select rows 2 and 3 rather than 0 and 1.
+            let cl = self.console_lane();
             let (four, two, three) = (k(self, 4), k(self, 2), k(self, 3));
-            let ri = self.s.m.bin(c, Bin::LShr, lane, four);
+            let ri = self.s.m.bin(c, Bin::LShr, cl, four);
             let ri = self.s.m.bin(c, Bin::And, ri, three);
             let bi = self.s.m.bin(c, Bin::LShr, lane, two);
             let bi = self.s.m.bin(c, Bin::And, bi, three);
@@ -12184,6 +12299,11 @@ impl<'a> Lower<'a> {
         if uav && op != 66 {
             return Err("sampling a UAV");
         }
+        // #146: For non-d16 `image_load` / `image_load_mip` whose consumers strictly
+        // treat the loaded dwords as integers (no float ops), declare ElementType::U32
+        // (0x405) and emit `textureLoad.i32` so Vulkan integer image views match OpTypeImage.
+        let int_tex_load = op == 66 && !*d16 && !uav && self.image_load_is_integer(inst);
+        let props = if int_tex_load { (props.0, 0x405) } else { props };
         let h = self.handle(site, src, false, props)?;
         let fu = self.s.m.undef(self.s.t.f32);
         let iu = self.s.m.undef(self.s.t.i32);
@@ -12629,14 +12749,25 @@ impl<'a> Lower<'a> {
             let mut args = vec![h, mip];
             args.extend(&cs);
             args.extend([iu, iu, iu]);
-            self.s.op(
-                c,
-                "textureLoad.f32",
-                Attr::ReadOnly,
-                self.s.t.res_ret,
-                66,
-                &args,
-            )
+            if int_tex_load {
+                self.s.op(
+                    c,
+                    "textureLoad.i32",
+                    Attr::ReadOnly,
+                    self.s.t.res_ret_i32,
+                    66,
+                    &args,
+                )
+            } else {
+                self.s.op(
+                    c,
+                    "textureLoad.f32",
+                    Attr::ReadOnly,
+                    self.s.t.res_ret,
+                    66,
+                    &args,
+                )
+            }
         };
         let Operand::Vector { reg, .. } = *data else {
             return Err("an image result");
@@ -12666,6 +12797,8 @@ impl<'a> Lower<'a> {
                 } else {
                     h16
                 }
+            } else if int_tex_load {
+                x
             } else {
                 self.as_int(x)
             });
@@ -13070,6 +13203,102 @@ impl<'a> Lower<'a> {
         if let Some(op) = atomic {
             let d = data.as_ref().ok_or("buffer atomic data")?;
             let vals = self.vgprs(inst, d, if op == u32::MAX { 2 } else { 1 })?;
+            let Operand::Vector { reg, .. } = *d else {
+                return Err("buffer atomic data");
+            };
+            let returns = matches!(inst.fields, Fields::Buffer { cache, .. } if cache.glc);
+            let old = match inst.read(Reg::V(reg)) {
+                Some(v) if returns => self.i32_of(v)?,
+                _ => self.s.m.i32(0),
+            };
+            let emit_atomic = |l: &mut Self, h: V, coords: [V; 3]| -> V {
+                let i32t = l.s.t.i32;
+                if op == u32::MAX {
+                    let mut args = vec![h];
+                    args.extend(coords);
+                    args.extend([vals[1], vals[0]]);
+                    l.s.op(
+                        l.cur,
+                        "atomicCompareExchange.i32",
+                        Attr::NoUnwind,
+                        i32t,
+                        79,
+                        &args,
+                    )
+                } else {
+                    let mut args = vec![h, l.s.m.i32(op)];
+                    args.extend(coords);
+                    args.push(vals[0]);
+                    l.s.op(l.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args)
+                }
+            };
+            // #147: Heap-picked `buffer_atomic_*` may target a typed R32_UINT / R32_SINT UAV
+            // (stride 4 with VIEW_INTEGER set in SLOT_STRIDES); route those through typed
+            // integer UAV handles at element index `off >> 2` while keeping raw/structured fast.
+            let heap_word = if index.is_none() && used.is_none() {
+                self.slot_word(src, false)?
+            } else {
+                None
+            };
+            if let Some(word) = heap_word {
+                let at = self.begin_guarded(guard);
+                let c = self.cur;
+                let zero = self.s.m.i32(0);
+                let int_bit = self.s.m.i32(super::shader::VIEW_INTEGER);
+                let sgn_bit = self.s.m.i32(super::shader::VIEW_SIGNED);
+                let mask_stride = self.s.m.i32(super::shader::VIEW_STRIDE_BITS);
+                let four = self.s.m.i32(4);
+                let two = self.s.m.i32(2);
+                let is_int = self.s.m.bin(c, Bin::And, word, int_bit);
+                let is_int = self.s.m.cmp(c, pred::NE, is_int, zero);
+                let stride = self.s.m.bin(c, Bin::And, word, mask_stride);
+                let stride4 = self.s.m.cmp(c, pred::EQ, stride, four);
+                let typed_int = self.s.m.bin(c, Bin::And, is_int, stride4);
+                let is_sgn = self.s.m.bin(c, Bin::And, word, sgn_bit);
+                let is_sgn = self.s.m.cmp(c, pred::NE, is_sgn, zero);
+                let elem = self.s.m.bin(c, Bin::LShr, off, two);
+
+                let bb_typed = self.s.m.new_block();
+                let bb_u32 = self.s.m.new_block();
+                let bb_i32 = self.s.m.new_block();
+                let bb_raw = self.s.m.new_block();
+                let bb_join = self.s.m.new_block();
+                self.s.m.terminate(c, Term::CondBr(typed_int, bb_typed, bb_raw));
+
+                self.cur = bb_typed;
+                self.s.m.terminate(bb_typed, Term::CondBr(is_sgn, bb_i32, bb_u32));
+
+                self.cur = bb_u32;
+                let hu = self.handle(site, src, false, (10 | u, 0x405))?;
+                let ru = emit_atomic(self, hu, [elem, iu, iu]);
+                let bb_u32_end = self.cur;
+                self.s.m.terminate(bb_u32_end, Term::Br(bb_join));
+
+                self.cur = bb_i32;
+                let hi = self.handle(site, src, false, (10 | u, 0x404))?;
+                let ri = emit_atomic(self, hi, [elem, iu, iu]);
+                let bb_i32_end = self.cur;
+                self.s.m.terminate(bb_i32_end, Term::Br(bb_join));
+
+                self.cur = bb_raw;
+                let hr = self.handle(site, src, false, (11 | u, 0))?;
+                let rr = emit_atomic(self, hr, [off, iu, iu]);
+                let bb_raw_end = self.cur;
+                self.s.m.terminate(bb_raw_end, Term::Br(bb_join));
+
+                self.cur = bb_join;
+                let i32t = self.s.t.i32;
+                let joined = self.s.m.phi(bb_join, i32t);
+                self.s.m.set_phi(
+                    joined,
+                    vec![(ru, bb_u32_end), (ri, bb_i32_end), (rr, bb_raw_end)],
+                );
+                let r = self.end_guarded(at, &[(joined, old)])[0];
+                if returns {
+                    self.write(inst, Reg::V(reg), r, None);
+                }
+                return Ok(());
+            }
             let (h, coords) = match index {
                 // A raw buffer (stride 1) read by index: the index is the byte.
                 Some(index) if used.is_some_and(|u| u.stride == 1) => {
@@ -13086,36 +13315,8 @@ impl<'a> Lower<'a> {
                 }
                 None => (self.handle(site, src, false, (11 | u, 0))?, [off, iu, iu]),
             };
-            let Operand::Vector { reg, .. } = *d else {
-                return Err("buffer atomic data");
-            };
-            let returns = matches!(inst.fields, Fields::Buffer { cache, .. } if cache.glc);
-            let old = match inst.read(Reg::V(reg)) {
-                Some(v) if returns => self.i32_of(v)?,
-                _ => self.s.m.i32(0),
-            };
             let at = self.begin_guarded(guard);
-            let i32t = self.s.t.i32;
-            let r = if op == u32::MAX {
-                // cmpswap: data is (new, compare).
-                let mut args = vec![h];
-                args.extend(coords);
-                args.extend([vals[1], vals[0]]);
-                self.s.op(
-                    self.cur,
-                    "atomicCompareExchange.i32",
-                    Attr::NoUnwind,
-                    i32t,
-                    79,
-                    &args,
-                )
-            } else {
-                let mut args = vec![h, self.s.m.i32(op)];
-                args.extend(coords);
-                args.push(vals[0]);
-                self.s
-                    .op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args)
-            };
+            let r = emit_atomic(self, h, coords);
             let r = self.end_guarded(at, &[(r, old)])[0];
             if returns {
                 self.write(inst, Reg::V(reg), r, None);

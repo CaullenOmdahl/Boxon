@@ -247,6 +247,7 @@ pub fn integer_signed(f: u32) -> Option<bool> {
 /// Stride table bits of a typed buffer view of an integer format, and of a signed one: copies of
 /// boxon-vkshader's `VIEW_INTEGER` and `VIEW_SIGNED` (vkback links boxon-vkshader only for tests;
 /// `view_kind_marks_integer_formats` fails when they drift).
+pub const VIEW_AS: u32 = 1 << 29;
 pub const VIEW_INTEGER: u32 = 1 << 31;
 pub const VIEW_SIGNED: u32 = 1 << 30;
 

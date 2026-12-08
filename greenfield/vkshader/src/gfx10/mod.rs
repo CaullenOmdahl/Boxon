@@ -217,7 +217,15 @@ fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
         // Literal constant, SDWA, DPP16, DPP8, DPP8 with fetch-inactive.
         let extra = usize::from(matches!(src0, 0xFF | 0xF9 | 0xFA | 0xE9 | 0xEA));
         match w >> 25 {
-            0x3F => (Encoding::Vop1, (w >> 9) & 0xFF, 1 + extra),
+            0x3F => {
+                let op = (w >> 9) & 0xFF;
+                let len = if matches!(op, 0x000 | 0x01B | 0x041) {
+                    1
+                } else {
+                    1 + extra
+                };
+                (Encoding::Vop1, op, len)
+            }
             0x3E => (Encoding::Vopc, (w >> 17) & 0xFF, 1 + extra),
             op => {
                 let mk_ak = name(Encoding::Vop2, op as u16).is_some_and(|n| {
@@ -518,5 +526,20 @@ mod tests {
         );
         // s_cbranch_scc0 into the literal of the s_mov_b32 at 4.
         assert!(decode(&bytes(&[sopp(0x04, 1), 0xBE80_03FF, S_ENDPGM, S_ENDPGM])).is_err());
+    }
+
+    #[test]
+    fn operandless_vop1_keeps_the_next_instruction() {
+        // #148: v_nop (0x00), v_pipeflush (0x1B), v_clrexcp (0x41) must always decode
+        // as 1 dword regardless of SRC0 metadata bits (including 0xFF/0xF9/0xFA/0xE9/0xEA).
+        for op in [0x00u32, 0x1Bu32, 0x41u32] {
+            for src0 in 0..512u32 {
+                let w = (0x3Fu32 << 25) | (op << 9) | src0;
+                let insns = decode(&bytes(&[w, S_ENDPGM])).unwrap();
+                assert_eq!(insns.len(), 2, "op={op:#x} src0={src0:#x}");
+                assert_eq!(insns[0].words.len(), 1, "op={op:#x} src0={src0:#x}");
+                assert_eq!(insns[1].name(), Some("s_endpgm"), "op={op:#x} src0={src0:#x}");
+            }
+        }
     }
 }

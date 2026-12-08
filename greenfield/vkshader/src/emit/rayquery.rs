@@ -78,6 +78,35 @@ pub(crate) fn emit_heap_tlas_handle(s: &mut Shader, block: usize, slot_index: V)
     s.heap_handle(block, slot_index, false, false, (RESOURCE_KIND_RTAS, 0))
 }
 
+/// Guards a heap-picked RTAS slot (`#157`): returns `i1 true` iff `slot_index` is in range of
+/// `SLOT_STRIDES` and its stride word carries `VIEW_AS` (confirming a live TLAS is bound).
+pub(crate) fn emit_heap_tlas_guard(s: &mut Shader, block: usize, slot_index: V) -> V {
+    let limit = s.m.i32(super::shader::SLOT_STRIDES_COUNT);
+    let in_bounds = s.m.cmp(block, pred::ULT, slot_index, limit);
+    let zero = s.m.i32(0);
+    let safe_idx = s.m.select(block, in_bounds, slot_index, zero);
+    let two = s.m.i32(2);
+    let byte_off = s.m.bin(block, Bin::Shl, safe_idx, two);
+    let h = s.root_srv_handle(super::shader::SLOT_STRIDES);
+    let iu = s.m.undef(s.t.i32);
+    let mask = s.m.i8(1);
+    let align = s.m.i32(4);
+    let r = s.op(
+        block,
+        "rawBufferLoad.f32",
+        Attr::ReadOnly,
+        s.t.res_ret,
+        139,
+        &[h, byte_off, iu, mask, align],
+    );
+    let f = s.m.extract(block, r, 0);
+    let word = s.m.cast(block, Cast::Bitcast, f, s.t.i32);
+    let bit = s.m.i32(super::shader::VIEW_AS);
+    let masked = s.m.bin(block, Bin::And, word, bit);
+    let is_as = s.m.cmp(block, pred::NE, masked, zero);
+    s.m.bin(block, Bin::And, in_bounds, is_as)
+}
+
 /// Emits a bounded, NaN-guarded DXIL 1.5 inline `RayQuery` sequence into `s`, returning the
 /// continuation basic block index and committed hit phis (`RayQueryResult`).
 #[allow(clippy::too_many_arguments)]
@@ -92,7 +121,38 @@ pub(crate) fn emit_inline_ray_query(
     direction: [V; 3],
     t_max: V,
 ) -> (usize, RayQueryResult) {
-    let entry_ok = emit_finite_ray_guard(s, block, origin, t_min, direction, t_max);
+    emit_inline_ray_query_guarded(
+        s,
+        block,
+        tlas_handle,
+        None,
+        ray_flags,
+        instance_mask,
+        origin,
+        t_min,
+        direction,
+        t_max,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_inline_ray_query_guarded(
+    s: &mut Shader,
+    block: usize,
+    tlas_handle: V,
+    extra_guard: Option<V>,
+    ray_flags: V,
+    instance_mask: V,
+    origin: [V; 3],
+    t_min: V,
+    direction: [V; 3],
+    t_max: V,
+) -> (usize, RayQueryResult) {
+    let finite_ok = emit_finite_ray_guard(s, block, origin, t_min, direction, t_max);
+    let entry_ok = match extra_guard {
+        Some(g) => s.m.bin(block, Bin::And, finite_ok, g),
+        None => finite_ok,
+    };
     let trace_bb = s.m.new_block();
     let loop_hdr = s.m.new_block();
     let loop_check = s.m.new_block();

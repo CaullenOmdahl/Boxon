@@ -133,26 +133,44 @@ fn inst_args_alike(
 ) -> bool {
     let name = inst.name();
     match &inst.fields {
-        Fields::Valu(v) => v.src.iter().all(|op| match *op {
-            Operand::Vector { reg, dwords } => {
-                let whole = name.starts_with("v_movrel") || name.starts_with("v_swap");
-                let end = reg.saturating_add(dwords);
-                let read: Vec<Value> = inst
-                    .reads
-                    .iter()
-                    .filter(|r| matches!(r.0, Reg::V(x) if x >= reg && (whole || x < end)))
-                    .map(|r| r.1)
-                    .collect();
-                !read.is_empty() && read.iter().all(|x| same.contains(x))
-            }
-            Operand::Scalar { code, dwords } if code != NULL => {
-                (code..code.saturating_add(dwords)).all(|c| {
-                    inst.read(Reg::S(c))
-                        .is_none_or(|x| !is_mask(x) || same.contains(&x))
-                })
-            }
-            _ => true,
-        }),
+        Fields::Valu(v) => {
+            // Implicit VGPR / VCC reads (e.g. v_fmac/v_mac/v_swap/v_dot/v_div_fmas)
+            // must also be wave-uniform, and special consts (VCCZ/EXECZ/SCC/LDS_DIRECT)
+            // or interpolated attributes are never assumed uniform here.
+            let operands_ok = v.src.iter().all(|op| match *op {
+                Operand::Vector { reg, dwords } => {
+                    let whole = name.starts_with("v_movrel") || name.starts_with("v_swap");
+                    let end = reg.saturating_add(dwords);
+                    let read: Vec<Value> = inst
+                        .reads
+                        .iter()
+                        .filter(|r| matches!(r.0, Reg::V(x) if x >= reg && (whole || x < end)))
+                        .map(|r| r.1)
+                        .collect();
+                    !read.is_empty() && read.iter().all(|x| same.contains(x))
+                }
+                Operand::Scalar { code, dwords } if code != NULL => {
+                    (code..code.saturating_add(dwords)).all(|c| {
+                        inst.read(Reg::S(c))
+                            .is_none_or(|x| !is_mask(x) || same.contains(&x))
+                    })
+                }
+                Operand::Const(251..=254) | Operand::Attr { .. } => false,
+                _ => true,
+            });
+            let implicit_dst_read = name.starts_with("v_fmac")
+                || name.starts_with("v_mac")
+                || name.starts_with("v_swap")
+                || name.starts_with("v_dot")
+                || name.starts_with("v_div_fmas");
+            operands_ok
+                && (!implicit_dst_read
+                    || inst.reads.iter().all(|&(r, val)| match r {
+                        Reg::V(_) => same.contains(&val),
+                        Reg::S(106 | 107) => !is_mask(val) || same.contains(&val),
+                        _ => true,
+                    }))
+        }
         Fields::Ds {
             addr: Some(Operand::Vector { reg, .. }),
             ..

@@ -166,7 +166,8 @@ impl VulkanBackend {
             if eff_at != 0 {
                 self.buffer_slots.insert(index);
             }
-            self.queue_write(st, u64::from(index) * 4, &0u32.to_le_bytes());
+            let stride_word = if tlas_addr != 0 { fmt::VIEW_AS } else { 0u32 };
+            self.queue_write(st, u64::from(index) * 4, &stride_word.to_le_bytes());
             self.queue_write(st, VIEW_ADDRESSES + u64::from(index) * 8, &eff_at.to_le_bytes());
         }
         if !rt_on && at != 0 {
