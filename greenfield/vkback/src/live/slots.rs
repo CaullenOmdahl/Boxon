@@ -2044,6 +2044,23 @@ mod tests {
     }
 
     #[test]
+    fn decode_buf_view_defers_16bit_float_views_to_half_candidates_path() {
+        let mut desc = [0u32; 10];
+        desc[1] = 1; // Buffer
+        desc[6] = 16; // NumElements
+
+        // DXGI_FORMAT_R16G16B16A16_FLOAT (10) must bail to the serial half_candidates path.
+        desc[0] = 10;
+        assert!(decode_buf_view(true, &desc, 0x8000_0000, 128, 4, 4).is_none());
+
+        // DXGI_FORMAT_R16G16B16A16_UINT (12) has twin == format so fast path can handle it directly.
+        desc[0] = 12;
+        let (_at, _len, _entry, texel, zero) = decode_buf_view(true, &desc, 0x8000_0000, 128, 4, 4).unwrap();
+        assert!(!zero);
+        assert_eq!(texel, Some((true, 12)));
+    }
+
+    #[test]
     fn secondary_heap_slot_idx_uses_cache_fast_false() {
         let prim_slots = 64u32;
         let sec_slots = 32u32;
