@@ -822,7 +822,7 @@ pub(crate) fn slot(handle: u64, words: [u32; 3]) {
     // submission) go with the next Execute, the latest words of each.
     // A thread that gathers its own (`loose_together`) keeps them until its work is done.
     // (Numbered here, so "the latest" is the last read whichever way it got into the list.)
-    let entry = (handle, LOOSE_READS.fetch_add(1, Relaxed), words);
+    let entry = (handle, LOOSE_READS.fetch_add(1, std::sync::atomic::Ordering::AcqRel), words);
     let gathered = GATHERED.with(|g| match g.borrow_mut().as_mut() {
         Some(v) => {
             if let Some(last) = v.last_mut().filter(|l| l.0 == handle) {
@@ -874,9 +874,11 @@ type Loose = (u64, u64, [u32; 3]);
 /// Loose slot reads so far: each one's number says which of two reads of a slot came last.
 static LOOSE_READS: AtomicU64 = AtomicU64::new(0);
 
-/// Reserves `n` contiguous sequence numbers for loose slot reads (`SentSlots::send_batch`).
+/// Reserves `n` contiguous sequence numbers for loose slot reads (`SentSlots::send_batch`)
+/// or a pass sequence number (`sync_heaps`) with acquire-release ordering so earlier `mirror`
+/// writes happen-before the pass's reads.
 pub(crate) fn reserve_loose_seqs(n: u64) -> u64 {
-    LOOSE_READS.fetch_add(n, Relaxed)
+    LOOSE_READS.fetch_add(n, std::sync::atomic::Ordering::AcqRel)
 }
 
 /// Appends pre-numbered loose-slot chunks in a single `LOOSE` lock acquisition.

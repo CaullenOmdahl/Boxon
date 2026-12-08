@@ -139,6 +139,7 @@ pub(crate) fn sync_heaps() {
         split_large_parts(&mut parts, MAX_SYNC_RANGE_BYTES, step as usize);
         split_large_parts(&mut fallback_parts, MAX_SYNC_RANGE_BYTES, step as usize);
         let pages_a_job = if port { pages_a_job.max(parts.len() / 48).max(1) } else { pages_a_job.max(1) };
+        static LOOSE_POOL: std::sync::Mutex<Vec<Vec<(u64, u64, [u32; 3])>>> = std::sync::Mutex::new(Vec::new());
         // A few pages a thread at a time: read, compared with what was last
         // seen there and sorted out, beside one another (14 ms a frame of one
         // thread at 160 pages, run faults-6).
@@ -169,17 +170,34 @@ pub(crate) fn sync_heaps() {
             static SYNC_SCRATCH: std::cell::RefCell<SyncScratch> = std::cell::RefCell::new(SyncScratch::default());
         }
         let run_pass = |work: &[(usize, usize, bool)], chunk_size: usize| -> Vec<std::sync::Mutex<SyncPart>> {
-            let chunk_size = chunk_size.max(1);
-            let found: Vec<std::sync::Mutex<SyncPart>> = work.chunks(chunk_size).map(|_| Default::default()).collect();
+            let pass_seq = crate::record::reserve_loose_seqs(1);
+            let total_bytes: usize = work.iter().map(|&(f, t, _)| t - f).sum();
+            let chunk_size = if total_bytes < 16 * 1024 { work.len().max(1) } else { chunk_size.max(1) };
+            let n_jobs = work.len().div_ceil(chunk_size);
+            let mut pooled = LOOSE_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            let found: Vec<std::sync::Mutex<SyncPart>> = (0..n_jobs)
+                .map(|_| {
+                    let mut p = SyncPart::default();
+                    if let Some(mut v) = pooled.pop() {
+                        v.clear();
+                        p.loose = v;
+                    }
+                    std::sync::Mutex::new(p)
+                })
+                .collect();
+            drop(pooled);
             crate::spread::each_view(true, found.len(), &|n| {
                 SYNC_SCRATCH.with(|cell| {
                 let mut sc = cell.borrow_mut();
                 let SyncScratch { page_bytes, changed, bits, make } = &mut *sc;
+                changed.clear();
                 make.clear();
                 if make.capacity() < 256 {
                     make.reserve(256);
                 }
-                let mut out = SyncPart::default();
+                let mut guard = found[n].lock().unwrap_or_else(|e| e.into_inner());
+                let out = &mut *guard;
+                let chunk_start = std::time::Instant::now();
                 for &(from, to, check) in work.chunks(chunk_size).nth(n).unwrap_or_default() {
                     let checking = check.then(std::time::Instant::now);
                     let slots = changed_slots(from, to, start as usize, step, mirrored_count);
@@ -187,16 +205,14 @@ pub(crate) fn sync_heaps() {
                     // to the range that holds its first byte.
                     let first = ((from - start as usize) as u64).div_ceil(step).max(slots.start);
                     let lead = (start + first * step) as usize;
-                    let records: &[u8] = if in_place {
+                    let prev_changed = changed.len();
+                    if in_place {
                         // Read where they are, each record once, and compared
                         // as it is read (`host::Copied::changes_in_place`).
-                        let at = std::time::Instant::now();
                         let count = (to.saturating_sub(lead) as u64 / step).min(slots.end.saturating_sub(first));
-                        changed.clear();
                         // SAFETY: as below; title memory is read by a copy that
                         // fails where a page is not there.
                         let whole = unsafe { copied.changes_in_place(first as u32, lead as *const u8, count as usize, bits, changed) };
-                        out.ns[1] += since(at);
                         // (A run of marked slots is no page; nor does it ask the guards.)
                         if !port || check {
                             out.pages += 1;
@@ -205,11 +221,6 @@ pub(crate) fn sync_heaps() {
                         out.bytes += (to - from) as u64;
                         out.looked += count;
                         out.short += u64::from(!whole);
-                        // What was read of the changed records is in the records
-                        // last seen now.
-                        // SAFETY: this part's records alone, which nothing else
-                        // writes meanwhile.
-                        unsafe { copied.seen(first as u32, count as usize) }
                     } else {
                         // The page's records are read through the kernel, into a
                         // copy: a page the title unmaps meanwhile fails the read
@@ -230,46 +241,48 @@ pub(crate) fn sync_heaps() {
                         out.looked += count;
                         // Only the records that are not the ones last seen
                         // there (`host::Copied::changes`).
-                        changed.clear();
-                        let at = std::time::Instant::now();
                         // SAFETY: the parts are ranges of the heap apart from one
                         // another, and only records that lie whole in one are its.
                         unsafe { copied.changes(first as u32, &records[..(count * step) as usize], changed) };
-                        out.ns[1] += since(at);
-                        records
-                    };
-                    let at = std::time::Instant::now();
-                    for &index in changed.iter() {
-                        let at = (u64::from(index) - first) as usize * step as usize;
-                        let w0 = records
-                            .get(at..at + 4)
-                            .and_then(|b| b.try_into().ok())
-                            .map_or(0, u32::from_le_bytes);
-                        let is_view = w0 == VIEW_TAG;
-                        if check {
-                            // Renderer port #2's fallback: what no mark told of.
-                            crate::port_descriptors::missed(index, start + u64::from(index) * step, !samplers && is_view, false);
-                        } else if !port && !samplers && is_view {
-                            crate::port_descriptors::observe_view_write(start + u64::from(index) * step);
-                        }
-                        // Pre-filter non-views that were never sent: only views or previously sent
-                        // slots (to be nulled) need `SentSlots::send_batch` locking & LOOSE emission.
-                        if is_view || sink.was_sent(index) {
-                            make.push(index);
+                    }
+                    if check || !port {
+                        let all_seen_now = unsafe { copied.seen(0, mirrored_count as usize) };
+                        for &index in &changed[prev_changed..] {
+                            let off = index as usize * step as usize;
+                            let w0 = all_seen_now
+                                .get(off..off + 4)
+                                .and_then(|b| b.try_into().ok())
+                                .map_or(0, u32::from_le_bytes);
+                            let is_view = w0 == VIEW_TAG;
+                            if check {
+                                crate::port_descriptors::missed(index, start + u64::from(index) * step, !samplers && is_view, false);
+                            } else if !samplers && is_view {
+                                crate::port_descriptors::observe_view_write(start + u64::from(index) * step);
+                            }
+                            if !port && (is_view || sink.was_sent(index)) {
+                                make.push(index);
+                            }
                         }
                     }
-                    out.ns[2] += since(at);
                     if let Some(began) = checking {
                         crate::port_descriptors::CHECKED[4].fetch_add(since(began), Relaxed);
                     }
                 }
-                out.mirrored = make.len() as u64;
-                if !make.is_empty() {
-                    let at = std::time::Instant::now();
-                    sink.take_batch(start, step, make, &mut out.loose);
-                    out.ns[2] += since(at);
+                let emit_at = std::time::Instant::now();
+                let before_emit = emit_at.duration_since(chunk_start).as_nanos() as u64;
+                if port {
+                    let all_seen = unsafe { copied.seen(0, mirrored_count as usize) };
+                    let (chunk_views, chunk_nulled) = sink.0.emit_from_seen(start, step, 0, pass_seq, all_seen, changed, &mut out.loose);
+                    sink.0.finish_chunk_loose(chunk_views, chunk_nulled);
+                    out.mirrored = out.loose.len() as u64;
+                } else {
+                    out.mirrored = make.len() as u64;
+                    if !make.is_empty() {
+                        sink.take_batch(start, step, make, &mut out.loose);
+                    }
                 }
-                *found[n].lock().unwrap_or_else(|e| e.into_inner()) = out;
+                out.ns[1] = before_emit.saturating_sub(out.ns[0]);
+                out.ns[2] = since(emit_at);
                 });
             });
             found
@@ -287,6 +300,7 @@ pub(crate) fn sync_heaps() {
         phase.end();
         drop(copied);
         let mut loose_chunks: Vec<Vec<(u64, u64, [u32; 3])>> = Vec::with_capacity(found.len());
+        let mut empty_vecs: Vec<Vec<(u64, u64, [u32; 3])>> = Vec::new();
         for part in found {
             let mut part = part.into_inner().unwrap_or_else(|e| e.into_inner());
             pages += part.pages;
@@ -301,6 +315,8 @@ pub(crate) fn sync_heaps() {
             wait.append(&mut part.wait);
             if !part.loose.is_empty() {
                 loose_chunks.push(part.loose);
+            } else if part.loose.capacity() > 0 {
+                empty_vecs.push(part.loose);
             }
             for (kind, n) in kinds.iter_mut().zip(part.kinds) {
                 *kind += n;
@@ -310,6 +326,15 @@ pub(crate) fn sync_heaps() {
             }
         }
         crate::record::extend_loose(&loose_chunks);
+        let mut pooled = LOOSE_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        for mut v in loose_chunks.into_iter().chain(empty_vecs) {
+            if pooled.len() >= 64 {
+                break;
+            }
+            v.clear();
+            pooled.push(v);
+        }
+        drop(pooled);
         spent[1] += since(began);
     }
     drop(heaps);
