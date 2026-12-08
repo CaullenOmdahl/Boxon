@@ -170,7 +170,6 @@ pub(crate) fn sync_heaps() {
             static SYNC_SCRATCH: std::cell::RefCell<SyncScratch> = std::cell::RefCell::new(SyncScratch::default());
         }
         let run_pass = |work: &[(usize, usize, bool)], chunk_size: usize| -> Vec<std::sync::Mutex<SyncPart>> {
-            let pass_seq = crate::record::reserve_loose_seqs(1);
             let total_bytes: usize = work.iter().map(|&(f, t, _)| t - f).sum();
             let chunk_size = if total_bytes < 16 * 1024 { work.len().max(1) } else { chunk_size.max(1) };
             let n_jobs = work.len().div_ceil(chunk_size);
@@ -271,9 +270,7 @@ pub(crate) fn sync_heaps() {
                 let emit_at = std::time::Instant::now();
                 let before_emit = emit_at.duration_since(chunk_start).as_nanos() as u64;
                 if port {
-                    let all_seen = unsafe { copied.seen(0, mirrored_count as usize) };
-                    let (chunk_views, chunk_nulled) = sink.0.emit_from_seen(start, step, 0, pass_seq, all_seen, changed, &mut out.loose);
-                    sink.0.finish_chunk_loose(chunk_views, chunk_nulled);
+                    sink.0.send_batch(start, step, changed, &mut out.loose);
                     out.mirrored = out.loose.len() as u64;
                 } else {
                     out.mirrored = make.len() as u64;
