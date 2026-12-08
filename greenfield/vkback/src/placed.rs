@@ -205,11 +205,15 @@ impl VulkanBackend {
                     slots.sort_unstable();
                     slots.dedup();
                 }
-                self.unnamed.remove(&new_res);
+                if *n == 1 && !self.unnamed.is_empty() {
+                    self.unnamed.remove(&new_res);
+                }
                 if !self.twins.is_empty() && self.has_twin(new_res) {
                     self.read_hooks.insert(index);
                 }
-                let _ = self.texw.wake_deferred(new_res);
+                if !self.texw.deferred.is_empty() {
+                    let _ = self.texw.wake_deferred(new_res);
+                }
             }
         }
     }
