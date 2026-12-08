@@ -195,7 +195,11 @@ pub fn tools_fingerprint(translate_dir: &std::path::Path, probe: &std::path::Pat
 /// Propagates disabled hardware RT state (`BOXON_RT=0` / `VKB_HW_RT=0` / overlay config) to
 /// `translate-dir` so SPIR-V caches never mix `OpRayQueryKHR` and software-BVH translations.
 pub(crate) fn apply_rt_env(cmd: &mut Command) {
-    if !crate::rtas::hw_rt_enabled() {
+    if crate::rtas::hw_rt_enabled() {
+        cmd.env_remove("BOXON_RT");
+        cmd.env_remove("BOXON_HW_RT_LIFT");
+    } else {
+        cmd.env("BOXON_RT", "0");
         cmd.env("BOXON_HW_RT_LIFT", "0");
     }
 }

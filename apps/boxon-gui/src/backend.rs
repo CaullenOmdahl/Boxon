@@ -415,8 +415,15 @@ pub fn launch_title(
     let compat_data_dir = runtime.compat_data_path.clone();
     let config_dir = state.config_dir.clone();
     let title_id_for_stamp = entry.title_id.clone();
+    let overlay_rt = overlay_cfg.rt_enabled;
     let pending_stamp = warm_first.then(|| {
-        compute_warm_stamp(&scan_dir, runtime.vk_store_bin.as_deref(), &eff.backend, &cfg.aniso)
+        compute_warm_stamp(
+            &scan_dir,
+            runtime.vk_store_bin.as_deref(),
+            &eff.backend,
+            &cfg.aniso,
+            overlay_rt,
+        )
     });
     let already_seeded = pending_stamp
         .as_ref()
@@ -571,7 +578,13 @@ pub fn warm_title(
     let title_name = entry.display_name.clone();
     let config_dir = state.config_dir.clone();
     let title_id_for_stamp = entry.title_id.clone();
-    let expected_stamp = compute_warm_stamp(&scan_dir, runtime.vk_store_bin.as_deref(), &eff.backend, &cfg.aniso);
+    let expected_stamp = compute_warm_stamp(
+        &scan_dir,
+        runtime.vk_store_bin.as_deref(),
+        &eff.backend,
+        &cfg.aniso,
+        effective_overlay_config(&cfg, &eff).rt_enabled,
+    );
     state.skip_warm.store(false, Ordering::Release);
     ctrl.reset();
     *warm_progress.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -1154,6 +1167,8 @@ struct WarmStamp {
     backend: String,
     #[serde(default)]
     aniso: String,
+    #[serde(default)]
+    rt_enabled: bool,
 }
 
 fn file_mtime_secs(path: &Path) -> u64 {
@@ -1193,6 +1208,7 @@ fn compute_warm_stamp(
     vk_store: Option<&Path>,
     backend: &str,
     aniso: &str,
+    rt_enabled: bool,
 ) -> WarmStamp {
     let mut file_count = 0u64;
     let mut newest_mtime_secs = 0u64;
@@ -1205,6 +1221,7 @@ fn compute_warm_stamp(
         vk_store_mtime_secs,
         backend: backend.to_owned(),
         aniso: aniso.to_owned(),
+        rt_enabled,
     }
 }
 
@@ -1307,18 +1324,21 @@ mod tests {
         let vk_store = tmp.path().join("vk-store");
         std::fs::write(&vk_store, b"bin").unwrap();
 
-        let stamp = compute_warm_stamp(&scan_dir, Some(&vk_store), "vulkan", "16x");
+        let stamp = compute_warm_stamp(&scan_dir, Some(&vk_store), "vulkan", "16x", true);
         assert_eq!(stamp.file_count, 1);
         assert!(!is_warm_stamp_current(&cfg_dir, "GTA6", &stamp));
 
         save_warm_stamp(&cfg_dir, "GTA6", &stamp).unwrap();
         assert!(is_warm_stamp_current(&cfg_dir, "GTA6", &stamp));
 
-        let changed_aniso = compute_warm_stamp(&scan_dir, Some(&vk_store), "vulkan", "off");
+        let changed_aniso = compute_warm_stamp(&scan_dir, Some(&vk_store), "vulkan", "off", true);
         assert!(!is_warm_stamp_current(&cfg_dir, "GTA6", &changed_aniso));
 
+        let changed_rt = compute_warm_stamp(&scan_dir, Some(&vk_store), "vulkan", "16x", false);
+        assert!(!is_warm_stamp_current(&cfg_dir, "GTA6", &changed_rt));
+
         std::fs::write(scan_dir.join("extra.bin"), b"two").unwrap();
-        let updated = compute_warm_stamp(&scan_dir, Some(&vk_store), "vulkan", "16x");
+        let updated = compute_warm_stamp(&scan_dir, Some(&vk_store), "vulkan", "16x", true);
         assert_eq!(updated.file_count, 2);
         assert!(!is_warm_stamp_current(&cfg_dir, "GTA6", &updated));
 

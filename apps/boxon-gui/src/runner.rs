@@ -963,6 +963,11 @@ impl LaunchPlan {
                     if !cfg.gpu_selector.is_empty() {
                         vk_env.push(("BOXON_GPU".to_owned(), cfg.gpu_selector.clone()));
                     }
+                    for key in ["BOXON_RT", "VKB_OVERLAY_CONF"] {
+                        if let Some((_, val)) = env.iter().find(|(k, _)| k == key) {
+                            vk_env.push((key.to_owned(), val.clone()));
+                        }
+                    }
                     let vk_store_str = vk_store.display().to_string();
                     let sdir_str = sdir.display().to_string();
                     pipeline_steps.push(PipelineWarmStep {
