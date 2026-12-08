@@ -44,7 +44,7 @@ pub(crate) fn streamed_block_bytes(vram_bytes: u64, active_blocks: usize, max_al
     } else if vram_bytes > 0 && vram_bytes < (12 << 30) {
         32 << 20
     } else {
-        128 << 20
+        64 << 20
     }
 }
 
@@ -232,6 +232,46 @@ impl Arena {
         (self.blocks(), self.blocks.iter().filter(|b| b.memory != vk::DeviceMemory::null()).map(|b| b.free.values().sum::<u64>()).sum())
     }
 
+    /// Blocks held and bytes free split by predicate (VRAM vs GTT diagnostics, #194).
+    pub fn usage_where(&self, keep: impl Fn(u32) -> bool) -> (usize, u64) {
+        let mut count = 0usize;
+        let mut free = 0u64;
+        for b in &self.blocks {
+            if b.memory != vk::DeviceMemory::null() && keep(b.ty) {
+                count += 1;
+                free += b.free.values().sum::<u64>();
+            }
+        }
+        (count, free)
+    }
+
+    /// Maximum suballocation size allowed in `is_target` arena blocks (#194: streamed 64 MiB blocks allow up to 32 MiB so 4K BC7 mips stay suballocated).
+    #[inline]
+    pub fn max_piece_for(&self, is_target: bool) -> u64 {
+        let blk = self.block_for(is_target);
+        if is_target { blk / 4 } else { blk / 2 }
+    }
+
+    /// True when an existing ready block (`b.ready <= done`) of pool `(ty, is_target)` already has a
+    /// fitting free hole for `req` without allocating a new block (0 new physical VRAM bytes, #194).
+    pub fn has_ready_fit(&self, ty: u32, is_target: bool, req: vk::MemoryRequirements, done: u64) -> bool {
+        if req.size > self.max_piece_for(is_target) {
+            return false;
+        }
+        let align = req.alignment.max(1);
+        self.blocks.iter().any(|b| {
+            b.memory != vk::DeviceMemory::null()
+                && b.ty == ty
+                && b.is_target == is_target
+                && b.ready <= done
+                && b.largest() >= req.size
+                && b.free.iter().any(|(&s, &l)| {
+                    let at = s.next_multiple_of(align);
+                    at + req.size <= s + l
+                })
+        })
+    }
+
     /// The free bytes of the blocks whose memory type `keep` takes.
     pub fn free_where(&self, keep: impl Fn(u32) -> bool) -> u64 {
         self.blocks.iter().filter(|b| b.memory != vk::DeviceMemory::null() && keep(b.ty)).map(|b| b.free.values().sum::<u64>()).sum()
@@ -380,12 +420,13 @@ impl Arena {
         Some((b.memory, off, (idx, off, req.size), b.ready))
     }
 
-    fn replenish_spares(&mut self, dev: Option<&ash::Device>, ty: u32, is_target: bool, blk_size: u64, done: u64, next: u64) {
+    fn replenish_spares(&mut self, dev: Option<&ash::Device>, ty: u32, is_target: bool, is_vram: bool, blk_size: u64, done: u64, next: u64) {
         // The next block(s), asked of the maker while this one still has room. During an active
-        // burst (a block allocated/adopted for `(ty, is_target)` within 2 s), allow more spares ahead.
+        // burst (a block allocated/adopted for `(ty, is_target)` within 2 s), allow more spares ahead
+        // for VRAM; GTT streamed blocks stay capped at 1 spare to avoid constant spare churn (#194).
         let room: u64 = self.blocks.iter().filter(|b| b.memory != vk::DeviceMemory::null() && b.ty == ty && b.is_target == is_target && b.ready <= done).map(Block::largest).max().unwrap_or(0);
         let burst = self.last_new_block.get(&(ty, is_target)).is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2));
-        let want_spares = spare_target(is_target, burst);
+        let want_spares = if !is_vram && !is_target { 1 } else { spare_target(is_target, burst) };
         let empty_ready = self
             .blocks
             .iter()
@@ -409,37 +450,37 @@ impl Arena {
         }
     }
 
-    pub fn alloc(&mut self, dev: &ash::Device, ty: u32, is_target: bool, req: vk::MemoryRequirements, done: u64, next: u64) -> Got {
-        self.alloc_with(Some(dev), ty, is_target, req, done, next)
+    pub fn alloc(&mut self, dev: &ash::Device, ty: u32, is_target: bool, is_vram: bool, req: vk::MemoryRequirements, done: u64, next: u64) -> Got {
+        self.alloc_with(Some(dev), ty, is_target, is_vram, req, done, next)
     }
 
-    fn alloc_with(&mut self, dev: Option<&ash::Device>, ty: u32, is_target: bool, req: vk::MemoryRequirements, done: u64, next: u64) -> Got {
+    fn alloc_with(&mut self, dev: Option<&ash::Device>, ty: u32, is_target: bool, is_vram: bool, req: vk::MemoryRequirements, done: u64, next: u64) -> Got {
         let blk_size = self.block_for(is_target);
-        if req.size > blk_size / 4 {
+        if req.size > self.max_piece_for(is_target) {
             return Got::Own;
         }
         if let Some((m, off, piece)) = Self::take_ready(&mut self.blocks, ty, is_target, req, done) {
-            self.replenish_spares(dev, ty, is_target, blk_size, done, next);
+            self.replenish_spares(dev, ty, is_target, is_vram, blk_size, done, next);
             return Got::Piece(m, off, piece);
         }
         // Drain any background maker blocks that already finished before falling back to unready spares.
         self.take_made(next);
         if let Some((m, off, piece)) = Self::take_ready(&mut self.blocks, ty, is_target, req, done) {
-            self.replenish_spares(dev, ty, is_target, blk_size, done, next);
+            self.replenish_spares(dev, ty, is_target, is_vram, blk_size, done, next);
             return Got::Piece(m, off, piece);
         }
         if let Some((m, off, piece, b_ready)) = Self::take_unready(&mut self.blocks, ty, is_target, req, done) {
-            self.replenish_spares(dev, ty, is_target, blk_size, done, next);
+            self.replenish_spares(dev, ty, is_target, is_vram, blk_size, done, next);
             return Got::FreshPiece(m, off, piece, b_ready);
         }
         // Wait briefly for an already in-flight maker block rather than duplicating allocations on the main thread.
         if self.pending.contains(&(ty, is_target)) && self.adopt(next, Some((ty, is_target))) {
             if let Some((m, off, piece)) = Self::take_ready(&mut self.blocks, ty, is_target, req, done) {
-                self.replenish_spares(dev, ty, is_target, blk_size, done, next);
+                self.replenish_spares(dev, ty, is_target, is_vram, blk_size, done, next);
                 return Got::Piece(m, off, piece);
             }
             if let Some((m, off, piece, b_ready)) = Self::take_unready(&mut self.blocks, ty, is_target, req, done) {
-                self.replenish_spares(dev, ty, is_target, blk_size, done, next);
+                self.replenish_spares(dev, ty, is_target, is_vram, blk_size, done, next);
                 return Got::FreshPiece(m, off, piece, b_ready);
             }
         }
@@ -449,7 +490,7 @@ impl Arena {
         match dev {
             Some(d) if self.new_block(d, ty, is_target, blk_size, next) => {
                 if let Some((m, off, piece, b_ready)) = Self::take_unready(&mut self.blocks, ty, is_target, req, done) {
-                    self.replenish_spares(dev, ty, is_target, blk_size, done, next);
+                    self.replenish_spares(dev, ty, is_target, is_vram, blk_size, done, next);
                     Got::FreshPiece(m, off, piece, b_ready)
                 } else {
                     Got::Wait(next)
@@ -523,17 +564,31 @@ impl Arena {
     }
 
     /// Frees excess empty blocks whose `ready <= done`, keeping at most 1 per `(ty, is_target)` pool
-    /// (or 2 if a block of that pool was allocated within the last 2 s), or `0` when `high_pressure`
-    /// is set (#163). Tombstones freed slots so existing `Piece.0` indices remain stable.
+    /// (or 2 if a block of that pool was allocated within the last 2 s), or `0` for VRAM blocks when
+    /// `high_pressure` is set (#163, #194: GTT blocks keep 1 spare to avoid page-zeroing oscillation).
+    /// Tombstones freed slots so existing `Piece.0` indices remain stable.
+    #[allow(dead_code)]
     pub fn reclaim_empty(&mut self, dev: &ash::Device, done: u64) -> usize {
-        self.reclaim_empty_under_pressure(dev, done, false)
+        self.reclaim_empty_under_pressure(dev, done, false, |_| true)
     }
 
-    pub fn reclaim_empty_under_pressure(&mut self, dev: &ash::Device, done: u64, high_pressure: bool) -> usize {
-        self.reclaim_empty_with(done, high_pressure, |m| unsafe { dev.free_memory(m, None) })
+    pub fn reclaim_empty_under_pressure(
+        &mut self,
+        dev: &ash::Device,
+        done: u64,
+        high_pressure: bool,
+        is_vram: impl Fn(u32) -> bool,
+    ) -> usize {
+        self.reclaim_empty_with(done, high_pressure, is_vram, |m| unsafe { dev.free_memory(m, None) })
     }
 
-    fn reclaim_empty_with(&mut self, done: u64, high_pressure: bool, mut free_mem: impl FnMut(vk::DeviceMemory)) -> usize {
+    fn reclaim_empty_with(
+        &mut self,
+        done: u64,
+        high_pressure: bool,
+        is_vram: impl Fn(u32) -> bool,
+        mut free_mem: impl FnMut(vk::DeviceMemory),
+    ) -> usize {
         let mut kept: std::collections::HashMap<(u32, bool), usize> = std::collections::HashMap::new();
         let mut freed = 0usize;
         for b in &mut self.blocks {
@@ -542,7 +597,14 @@ impl Arena {
             }
             let key = (b.ty, b.is_target);
             let burst = self.last_new_block.get(&key).is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2));
-            let max_keep = if high_pressure { 0 } else { spare_target(b.is_target, burst) };
+            let vram_blk = is_vram(b.ty);
+            let max_keep = if vram_blk && high_pressure {
+                0
+            } else if !vram_blk && !b.is_target {
+                1
+            } else {
+                spare_target(b.is_target, burst)
+            };
             let count = kept.entry(key).or_insert(0);
             if *count < max_keep {
                 *count += 1;
@@ -806,13 +868,13 @@ impl crate::VulkanBackend {
             // first fit (and asking the maker ahead).
             self.arena.take_made(self.serial + 1);
             let (t0, n0) = (crate::tick::Tick::now(), self.arena.blocks());
-            let got = self.arena.alloc(&self.d.dev, ty, is_target, req, done, self.serial + 1);
+            let is_vram = self.device_local(ty);
+            let got = self.arena.alloc(&self.d.dev, ty, is_target, is_vram, req, done, self.serial + 1);
             if self.arena.blocks() > n0 {
-                let vram = self.device_local(ty);
-                if vram {
+                if is_vram {
                     self.room_at.0 = std::time::Instant::now() - std::time::Duration::from_secs(1);
                 }
-                self.pf(if vram { "img:    of which a new arena block in VRAM (vkAllocateMemory)" } else { "img:    of which a new arena block in GTT (vkAllocateMemory)" }, t0);
+                self.pf(if is_vram { "img:    of which a new arena block in VRAM (vkAllocateMemory)" } else { "img:    of which a new arena block in GTT (vkAllocateMemory)" }, t0);
             } else {
                 self.pf("img:    of which the arena's first fit", t0);
             }
@@ -949,7 +1011,7 @@ mod tests {
         };
         let piece = (1usize, off, 4096u64);
         let mut freed = Vec::new();
-        assert_eq!(a.reclaim_empty_with(10, false, |m| freed.push(m)), 1);
+        assert_eq!(a.reclaim_empty_with(10, false, |_| true, |m| freed.push(m)), 1);
         // Keeps block 0 (1 spare), tombstones block 2.
         assert_eq!(freed, vec![m3]);
         assert_eq!(a.blocks(), 2);
@@ -964,12 +1026,12 @@ mod tests {
         assert_eq!(a.blocks[1].free.get(&0), Some(&blk));
         // Now all 3 blocks are empty; during active burst (<2s) 2 spares are kept, 1 is freed.
         let mut freed_burst = Vec::new();
-        assert_eq!(a.reclaim_empty_with(10, false, |m| freed_burst.push(m)), 1);
+        assert_eq!(a.reclaim_empty_with(10, false, |_| true, |m| freed_burst.push(m)), 1);
         assert_eq!(a.blocks(), 2);
         assert_eq!(freed_burst, vec![m4]);
         // Under high VRAM pressure (#163), even the remaining spares are freed (max_keep = 0).
         let mut freed_pressure = Vec::new();
-        assert_eq!(a.reclaim_empty_with(10, true, |m| freed_pressure.push(m)), 2);
+        assert_eq!(a.reclaim_empty_with(10, true, |_| true, |m| freed_pressure.push(m)), 2);
         assert_eq!(a.empty_and_largest().0, 0);
         assert_eq!(a.blocks(), 0);
     }
@@ -990,7 +1052,7 @@ mod tests {
     fn streamed_block_bytes_scales_and_respects_max_alloc_ceiling() {
         const GIB: u64 = 1 << 30;
         const MIB: u64 = 1 << 20;
-        assert_eq!(super::streamed_block_bytes(16 * GIB, 0, 4096), 128 * MIB);
+        assert_eq!(super::streamed_block_bytes(16 * GIB, 0, 4096), 64 * MIB);
         assert_eq!(super::streamed_block_bytes(8 * GIB, 0, 4096), 32 * MIB);
         // Reaching 25% of maxMemoryAllocationCount falls back to target block size (256 MiB on 16 GiB).
         assert_eq!(super::streamed_block_bytes(16 * GIB, 1024, 4096), 256 * MIB);
@@ -1021,7 +1083,7 @@ mod tests {
         // All 3 streamed blocks are now empty; outside burst, 2 spares (128 MiB) are kept and 1 is reclaimed,
         // while m_tgt (pinned by target allocation) stays untouched.
         let mut freed = Vec::new();
-        assert_eq!(a.reclaim_empty_with(10, false, |m| freed.push(m)), 1);
+        assert_eq!(a.reclaim_empty_with(10, false, |_| true, |m| freed.push(m)), 1);
         assert_eq!(freed, vec![m_str3]);
         assert_ne!(a.blocks[0].memory, vk::DeviceMemory::null());
     }
@@ -1039,7 +1101,7 @@ mod tests {
         let m_ready = vk::DeviceMemory::from_raw(301);
         done_tx.send((0, true, blk, Some(m_ready), 5)).unwrap();
         a.pending.push((0, true));
-        assert!(matches!(a.alloc_with(None, 0, true, req, 10, 20), Got::Piece(m, 0, _) if m == m_ready));
+        assert!(matches!(a.alloc_with(None, 0, true, true, req, 10, 20), Got::Piece(m, 0, _) if m == m_ready));
 
         // Fill block 0 completely so the next alloc falls back to the unready block stamped ready = 15 < next = 20,
         // returning non-blocking FreshPiece(..., 15) instead of stalling on Wait(15).
@@ -1049,12 +1111,12 @@ mod tests {
         let m_wait = vk::DeviceMemory::from_raw(302);
         done_tx.send((0, true, blk, Some(m_wait), 15)).unwrap();
         a.pending.push((0, true));
-        assert!(matches!(a.alloc_with(None, 0, true, req, 10, 20), Got::FreshPiece(m, 0, _, 15) if m == m_wait));
+        assert!(matches!(a.alloc_with(None, 0, true, true, req, 10, 20), Got::FreshPiece(m, 0, _, 15) if m == m_wait));
 
         // Ready block (b.ready <= done) must always take priority over unready blocks when both fit.
         let m_ready2 = vk::DeviceMemory::from_raw(303);
         a.push_block(m_ready2, 0, true, blk, 8);
-        assert!(matches!(a.alloc_with(None, 0, true, req, 10, 20), Got::Piece(m, 0, _) if m == m_ready2));
+        assert!(matches!(a.alloc_with(None, 0, true, true, req, 10, 20), Got::Piece(m, 0, _) if m == m_ready2));
     }
 
     #[test]
@@ -1080,6 +1142,26 @@ mod tests {
         assert_eq!(streamed_block_bytes(4 * GIB, 0, 4096), 16 * MIB);
         assert_eq!(streamed_block_bytes(6 * GIB, 0, 4096), 16 * MIB);
         assert_eq!(streamed_block_bytes(8 * GIB, 0, 4096), 32 * MIB);
-        assert_eq!(streamed_block_bytes(16 * GIB, 0, 4096), 128 * MIB);
+        assert_eq!(streamed_block_bytes(16 * GIB, 0, 4096), 64 * MIB);
+    }
+
+    #[test]
+    fn gtt_spares_stay_at_one_under_vram_pressure_and_ready_fit_detects_holes() {
+        use ash::vk::Handle;
+        const MIB: u64 = 1 << 20;
+        let mut a = Arena::default();
+        // ty 0 = VRAM, ty 1 = GTT
+        a.push_block(vk::DeviceMemory::from_raw(401), 0, false, 64 * MIB, 1);
+        a.push_block(vk::DeviceMemory::from_raw(402), 1, false, 64 * MIB, 1);
+        a.push_block(vk::DeviceMemory::from_raw(403), 1, false, 64 * MIB, 1);
+        let req = vk::MemoryRequirements { size: 4096, alignment: 256, memory_type_bits: u32::MAX };
+        assert!(a.has_ready_fit(0, false, req, 1));
+        assert!(!a.has_ready_fit(0, false, req, 0));
+
+        let mut freed = Vec::new();
+        assert_eq!(a.reclaim_empty_with(10, true, |ty| ty == 0, |m| freed.push(m)), 2);
+        // VRAM block (ty == 0) was freed under high_pressure; 1 GTT block (ty == 1) was kept.
+        assert_eq!(a.usage_where(|ty| ty == 0).0, 0);
+        assert_eq!(a.usage_where(|ty| ty == 1).0, 1);
     }
 }

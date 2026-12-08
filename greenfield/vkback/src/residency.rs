@@ -24,8 +24,9 @@ pub(crate) enum Ensured {
 }
 
 /// Hysteresis gap (bytes) between tripping the residency spill/refuse line (`ov >= 0` or `og >= 0`)
-/// and draining `refused_slots` once memory drops back under the line.
-const ROOM_HYSTERESIS: i64 = 384 << 20;
+/// and draining `refused_slots` once memory drops back under the line (#194: lowered from 384 MiB
+/// so transient RTAS bursts do not permanently lock VRAM placement off).
+const ROOM_HYSTERESIS: i64 = 96 << 20;
 
 /// Computes `(over_vram, over_gtt)` in bytes (negative means under the line / headroom remains).
 ///
@@ -223,7 +224,11 @@ impl VulkanBackend {
             return self.room_at.1;
         }
         let high_pressure = self.device_local_pressure();
-        self.arena.reclaim_empty_under_pressure(&self.d.dev, self.completed_serial(), high_pressure);
+        let completed = self.completed_serial();
+        let mem_types = &self.d.mem.memory_types[..self.d.mem.memory_type_count as usize];
+        self.arena.reclaim_empty_under_pressure(&self.d.dev, completed, high_pressure, |ty| {
+            mem_types.get(ty as usize).is_some_and(|t| t.property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL))
+        });
         self.life.gtt_room_at = None;
         let was_room = self.room_at.1;
         let room = self.over_line().is_none_or(|(v, g, _)| room_with_hysteresis(was_room, v, g, ROOM_HYSTERESIS));
@@ -252,9 +257,23 @@ impl VulkanBackend {
         vram_high_pressure(v.heap_usage, v.heap_budget)
     }
 
+    /// True when physical VRAM stays at least 512 MiB below budget so existing ready VRAM arena
+    /// holes can be reused before spilling streamed textures to GTT (#194).
+    pub(crate) fn vram_has_safety_floor(&self) -> bool {
+        self.tm.as_ref().is_none_or(|tm| {
+            let v = tm.m.budget(umem::Kind::Vram);
+            v.heap_budget == 0 || v.heap_usage.saturating_add(512 << 20) < v.heap_budget
+        })
+    }
+
     pub(crate) fn let_go_idle(&mut self) {
         let high_pressure = self.device_local_pressure();
-        if self.arena.reclaim_empty_under_pressure(&self.d.dev, self.completed_serial(), high_pressure) > 0 {
+        let completed = self.completed_serial();
+        let mem_types = &self.d.mem.memory_types[..self.d.mem.memory_type_count as usize];
+        let reclaimed = self.arena.reclaim_empty_under_pressure(&self.d.dev, completed, high_pressure, |ty| {
+            mem_types.get(ty as usize).is_some_and(|t| t.property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL))
+        });
+        if reclaimed > 0 {
             self.room_at.0 = std::time::Instant::now() - std::time::Duration::from_secs(1);
             self.life.gtt_room_at = None;
         }
@@ -372,6 +391,8 @@ impl VulkanBackend {
         let retired = self.retired.iter().filter(|r| r.2.is_some()).count();
         let retired_b: u64 = self.retired.iter().filter_map(|r| r.2.as_ref()).map(approx).sum();
         let (blocks, free) = self.arena.usage();
+        let (v_blk, v_free) = self.arena.usage_where(|ty| self.device_local(ty));
+        let (g_blk, g_free) = self.arena.usage_where(|ty| !self.device_local(ty));
         let (empty, largest) = self.arena.empty_and_largest();
         let heaps = self.tm.as_ref().map(|t| {
             let (v, g) = (t.m.budget(umem::Kind::Vram), residency::gtt_budget(t));
@@ -396,7 +417,7 @@ impl VulkanBackend {
             let parts: Vec<String> = by.iter().map(|(b, [w, r])| format!("{:#x}: written {} sampled {}", b << 28, w >> 20, r >> 20)).collect();
             format!("{report}; placed textures by address (MB): {}", parts.join(", "))
         };
-        format!("images own memory {own} (~{} MB), in the arena {ar} (~{} MB; GPU-written {ar_t} ~{} MB, texture copies {} ~{} MB); retired, not freed yet {retired} (~{} MB); kept for the slots showing them {} (~{} MB); depth twins {}; temporary buffers ~{} MB; arena blocks {blocks} ({} MB free, {empty} empty, largest free range {} MB){heaps}; CPU uploads {} ({} MB); copies of views not on 4 bytes: {} held ({} KB), {} made, {} written back{report}", own_b >> 20, ar_b >> 20, ar_t_b >> 20, ar - ar_t, (ar_b - ar_t_b) >> 20, retired_b >> 20, self.kept_shown.len(), kept_b >> 20, self.twins.len(), temps >> 20, free >> 20, largest >> 20, self.cpu_uploads.0, self.cpu_uploads.1 >> 20, self.exact.usage().0, self.exact.usage().1 >> 10, self.exact_copies, self.exact_backs)
+        format!("images own memory {own} (~{} MB), in the arena {ar} (~{} MB; GPU-written {ar_t} ~{} MB, texture copies {} ~{} MB); retired, not freed yet {retired} (~{} MB); kept for the slots showing them {} (~{} MB); depth twins {}; temporary buffers ~{} MB; arena blocks {blocks} ({} MB free; VRAM {v_blk} blks {} MB free, GTT {g_blk} blks {} MB free; {empty} empty, largest free range {} MB){heaps}; CPU uploads {} ({} MB); copies of views not on 4 bytes: {} held ({} KB), {} made, {} written back{report}", own_b >> 20, ar_b >> 20, ar_t_b >> 20, ar - ar_t, (ar_b - ar_t_b) >> 20, retired_b >> 20, self.kept_shown.len(), kept_b >> 20, self.twins.len(), temps >> 20, free >> 20, v_free >> 20, g_free >> 20, largest >> 20, self.cpu_uploads.0, self.cpu_uploads.1 >> 20, self.exact.usage().0, self.exact.usage().1 >> 10, self.exact_copies, self.exact_backs)
     }
 
     /// Gives the command pool's free list back once a second (`retire`).
@@ -479,7 +500,7 @@ mod tests {
     fn hysteresis_prevents_retry_oscillation() {
         assert!(room_with_hysteresis(true, -1, -1, ROOM_HYSTERESIS));
         assert!(!room_with_hysteresis(true, 0, -1_000_000, ROOM_HYSTERESIS));
-        assert!(!room_with_hysteresis(false, -(100 * MIB as i64), -1_000_000_000, ROOM_HYSTERESIS));
+        assert!(!room_with_hysteresis(false, -(50 * MIB as i64), -1_000_000_000, ROOM_HYSTERESIS));
         assert!(!room_with_hysteresis(false, -ROOM_HYSTERESIS, -1_000_000_000, ROOM_HYSTERESIS));
         assert!(room_with_hysteresis(false, -ROOM_HYSTERESIS - 1, -ROOM_HYSTERESIS - 1, ROOM_HYSTERESIS));
     }

@@ -189,14 +189,17 @@ impl VulkanBackend {
         }
         if self.narrow {
             let mut b = None;
+            // INVARIANT (#196): `INDIRECT_CLASS` runs the compute clamp prologue before issuing the
+            // draw/dispatch; route it to `step_to_cs` (just like `"op: dispatch"`) rather than
+            // falling into `_` (`ALL_COMMANDS` + `end_pass()`).
             match class {
-                "op: dispatch" if !self.sync_stats.pending.to_cs.0.is_empty() => {
+                "op: dispatch" | crate::INDIRECT_CLASS if !self.sync_stats.pending.to_cs.0.is_empty() => {
                     b = self.sync_stats.pending.step_to_cs(&mut self.since);
                 }
                 "op: draw" if !self.sync_stats.pending.to_gfx.0.is_empty() => {
                     b = self.sync_stats.pending.step_to_gfx(&mut self.since);
                 }
-                "op: dispatch" | "op: draw" => {}
+                "op: dispatch" | "op: draw" | crate::INDIRECT_CLASS => {}
                 _ if self.sync_stats.pending.any() => {
                     self.end_pass(cb);
                     self.barrier_since(cb);
@@ -290,7 +293,7 @@ impl VulkanBackend {
         self.sync_stats.epochs += 1;
         if self.narrow {
             match class {
-                "op: dispatch" => {
+                "op: dispatch" | crate::INDIRECT_CLASS => {
                     if let Some(b) = self.sync_stats.pending.step_to_cs(&mut self.since) {
                         self.emit_narrow_barrier(cb, b);
                     }

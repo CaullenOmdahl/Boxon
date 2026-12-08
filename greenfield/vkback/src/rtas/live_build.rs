@@ -312,6 +312,32 @@ impl LiveRtasState {
             .sum()
     }
 
+    /// Reclaims non-tail `SLAB_BYTES` slabs whose entire capacity is free and past `completed_serial`
+    /// back to Vulkan so peak RTAS bursts do not permanently strand 64 MiB slabs in VRAM (#194).
+    pub(crate) fn reclaim_empty_slabs(&mut self, completed_serial: u64) -> Vec<Buf> {
+        if self.slabs.len() <= 1 || !self.pending_compacts.is_empty() {
+            return Vec::new();
+        }
+        let mut reclaimed = Vec::new();
+        let mut i = 0;
+        // Preserve `self.slabs.last()` as the active tail bump slab (never `swap_remove` the tail into index `i`).
+        while i + 1 < self.slabs.len() {
+            let slab_buf = self.slabs[i].buf;
+            let slab_size = self.slabs[i].size;
+            let full_pos = self.free_ranges.iter().position(|&(ready, buf, off, cap)| {
+                ready <= completed_serial && buf == slab_buf && off == 0 && cap >= slab_size
+            });
+            let active_refs = self.guest_blas.values().any(|h| h.slab_buf == slab_buf);
+            if let Some(pos) = full_pos && !active_refs {
+                self.free_ranges.swap_remove(pos);
+                reclaimed.push(self.slabs.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        reclaimed
+    }
+
     fn take_free_range(&mut self, size: u64, completed_serial: u64) -> Option<(vk::Buffer, u64, u64)> {
         let pick_best = |ranges: &[(u64, vk::Buffer, u64, u64)]| {
             ranges
@@ -1119,12 +1145,17 @@ impl VulkanBackend {
         self.drain_blas_compactions();
         let completed = self.completed_serial();
         self.rtas.live.coalesce_free_ranges(completed);
-        if self.rtas.live.slabs.len() >= SOFT_SLABS && self.rtas.live.ready_free_bytes(completed) < SLAB_BYTES {
+        for buf in self.rtas.live.reclaim_empty_slabs(completed) {
+            self.d.free_buf(buf);
+        }
+        let pressure = self.device_local_pressure();
+        let soft = if pressure { 14 } else { SOFT_SLABS };
+        if self.rtas.live.slabs.len() >= soft && self.rtas.live.ready_free_bytes(completed) < SLAB_BYTES {
             let retire = self.serial + 2;
             let mut accels = Vec::new();
-            let mut evicted = self.rtas.live.evict_stale_blas(self.present_no, 120, retire, &mut accels);
-            if evicted == 0 && self.rtas.live.slabs.len() >= 24 {
-                evicted = self.rtas.live.evict_stale_blas(self.present_no, 60, retire, &mut accels);
+            let mut evicted = self.rtas.live.evict_stale_blas(self.present_no, if pressure { 60 } else { 120 }, retire, &mut accels);
+            if evicted == 0 && self.rtas.live.slabs.len() >= (soft + 4) {
+                evicted = self.rtas.live.evict_stale_blas(self.present_no, if pressure { 20 } else { 60 }, retire, &mut accels);
             }
             let _ = evicted;
             for a in accels {
@@ -1326,6 +1357,35 @@ mod tests {
         assert_eq!(st.evict_tiered_blas(100, 50, &mut accels), 1);
         assert_eq!(st.blas_address_for(0x1000), Some(0xA000));
         assert_eq!(st.blas_address_for(0x2000), None);
+    }
+
+    #[test]
+    fn reclaim_empty_slabs_frees_ready_non_tail_full_slab_only() {
+        use vk::Handle;
+        let mut st = LiveRtasState::default();
+        let mk_slab = |raw: u64| Buf {
+            buf: vk::Buffer::from_raw(raw),
+            mem: vk::DeviceMemory::null(),
+            ptr: std::ptr::null_mut(),
+            size: SLAB_BYTES,
+            addr: raw * 0x1000_0000,
+        };
+        let b1 = vk::Buffer::from_raw(10);
+        let b2 = vk::Buffer::from_raw(20);
+        let b3 = vk::Buffer::from_raw(30);
+        st.slabs.push(mk_slab(10));
+        st.slabs.push(mk_slab(20));
+        st.slabs.push(mk_slab(30)); // tail slab: never freed while active
+        st.free_ranges = vec![
+            (5, b1, 0, SLAB_BYTES),  // ready & completely empty
+            (50, b2, 0, SLAB_BYTES), // not ready at completed == 10
+            (5, b3, 0, SLAB_BYTES),  // tail slab
+        ];
+        let reclaimed = st.reclaim_empty_slabs(10);
+        assert_eq!(reclaimed.len(), 1);
+        assert_eq!(reclaimed[0].buf, b1);
+        assert_eq!(st.slabs.len(), 2);
+        assert_eq!(st.free_ranges.len(), 2);
     }
 
     #[test]

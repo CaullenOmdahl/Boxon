@@ -34,20 +34,18 @@ pub(crate) struct Key {
 }
 
 /// Default size of the buffer the homes live in on >= 12 GiB VRAM GPUs.
-pub(crate) const SIZE: u64 = 256 << 20;
+pub(crate) const SIZE: u64 = 32 << 20;
 /// Default largest view that gets a home on >= 12 GiB VRAM GPUs (the world's largest seen: 288 KB).
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const MOST: u64 = SIZE / 4;
 
-/// Scales the persistent unaligned-view copy buffer by detected device-local VRAM so low-VRAM GPUs
-/// do not reserve 256 MiB for small unaligned buffer views.
+/// Scales the persistent unaligned-view copy buffer by detected device-local VRAM so neither low-VRAM
+/// nor 16 GiB GPUs over-reserve 256 MiB for small unaligned buffer views (#194).
 pub(crate) fn exact_pool_bytes(vram_bytes: u64) -> u64 {
     if vram_bytes > 0 && vram_bytes <= (6 << 30) {
-        32 << 20
-    } else if vram_bytes > 0 && vram_bytes <= (8 << 30) {
-        64 << 20
+        16 << 20
     } else if vram_bytes > 0 && vram_bytes < (12 << 30) {
-        128 << 20
+        24 << 20
     } else {
         SIZE
     }
@@ -603,11 +601,11 @@ mod tests {
     fn exact_pool_bytes_scales_with_physical_vram() {
         const GIB: u64 = 1 << 30;
         const MIB: u64 = 1 << 20;
-        assert_eq!(exact_pool_bytes(4 * GIB), 32 * MIB);
-        assert_eq!(exact_pool_bytes(6 * GIB), 32 * MIB);
-        assert_eq!(exact_pool_bytes(8 * GIB), 64 * MIB);
-        assert_eq!(exact_pool_bytes(10 * GIB), 128 * MIB);
-        assert_eq!(exact_pool_bytes(16 * GIB), 256 * MIB);
-        assert_eq!(exact_pool_bytes(0), 256 * MIB);
+        assert_eq!(exact_pool_bytes(4 * GIB), 16 * MIB);
+        assert_eq!(exact_pool_bytes(6 * GIB), 16 * MIB);
+        assert_eq!(exact_pool_bytes(8 * GIB), 24 * MIB);
+        assert_eq!(exact_pool_bytes(10 * GIB), 24 * MIB);
+        assert_eq!(exact_pool_bytes(16 * GIB), 32 * MIB);
+        assert_eq!(exact_pool_bytes(0), 32 * MIB);
     }
 }

@@ -21,7 +21,8 @@ pub(crate) struct DepthTwin {
     pub(crate) desc: ResourceDesc,
     pub(crate) mem: vk::DeviceMemory,
     pub(crate) fmt: vk::Format,
-    pub(crate) buf: Buf,
+    /// Required staging capacity in `VulkanBackend::twin_buf` for copying this twin (#194).
+    pub(crate) byte_len: u64,
     /// Per subresource: depth plane -> buffer and buffer -> twin (the same offsets).
     pub(crate) regions: Vec<(vk::BufferImageCopy, vk::BufferImageCopy)>,
     /// The depth texture was written (target, clear) since the twin was given it.
@@ -149,7 +150,9 @@ impl VulkanBackend {
                         mem
                     }
                 };
-                let Ok(buf) = self.d.buffer(off.max(16), vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST, false) else {
+                // Returns the shared growable twin scratch buffer (`twin_buf`), retiring any smaller prior buffer
+                // onto `inflight_temps` at `self.serial + 1` (#194).
+                if self.ensure_twin_buf(off.max(16)).is_none() {
                     self.d.dev.destroy_image(image, None);
                     if mem != vk::DeviceMemory::null() {
                         self.d.dev.free_memory(mem, None);
@@ -157,7 +160,7 @@ impl VulkanBackend {
                         self.arena.free(piece);
                     }
                     return None;
-                };
+                }
                 let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(vk::REMAINING_MIP_LEVELS).layer_count(vk::REMAINING_ARRAY_LAYERS);
                 // To GENERAL; given the depth texture at the next list start.
                 let _ = self.record_setup(|dv, cb| {
@@ -166,7 +169,7 @@ impl VulkanBackend {
                 });
                 // Counted per plane (boxon-gpu-vk's `TWINS`), so a run shows which planes got one.
                 self.note(if plane == PLANE_STENCIL { "colour twin made: stencil plane" } else { "colour twin made: depth plane" }, || format!("{id:#x} {w}x{h} {:?} as {fmt:?}", img.fmt));
-                self.twins.insert((id, plane), DepthTwin { image, desc: d, mem, fmt, buf, regions, depth_newer: true, used: None, depth_at: 0, ever: false, twin_newer: false });
+                self.twins.insert((id, plane), DepthTwin { image, desc: d, mem, fmt, byte_len: off.max(16), regions, depth_newer: true, used: None, depth_at: 0, ever: false, twin_newer: false });
                 // Reads of the slots that show the texture act on its twin now (`slot_read_at`).
                 for &s in self.img_slots.get(&id).map_or(&[][..], |v| v.as_slice()) {
                     if self.slot_img.get(s as usize) == Some(&id) {
@@ -208,6 +211,23 @@ impl VulkanBackend {
         }
     }
 
+    /// Ensures `self.twin_buf` exists with at least `need` bytes, retiring any undersized prior buffer (#194).
+    pub(crate) fn ensure_twin_buf(&mut self, need: u64) -> Option<vk::Buffer> {
+        if let Some(b) = self.twin_buf.as_ref().filter(|b| b.size >= need) {
+            return Some(b.buf);
+        }
+        let cap = need.max(16 << 20).next_power_of_two();
+        let buf = self
+            .d
+            .buffer(cap, vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST, false)
+            .ok()?;
+        let handle = buf.buf;
+        if let Some(old) = self.twin_buf.replace(buf) {
+            self.inflight_temps.push((self.serial + 1, vec![old]));
+        }
+        Some(handle)
+    }
+
     /// Brings one side of depth texture `id` and its twin up to date (`twin`: the twin, from the
     /// depth texture; else the depth texture, from the twin) if the other side is newer, with a copy
     /// recorded now, before the op that uses it (boxon-gpu-vk `twin_copy` at `twin_use`).
@@ -218,23 +238,25 @@ impl VulkanBackend {
         if !behind {
             return;
         }
+        let byte_len = t.byte_len;
         let Some(cb) = self.cb else { return };
         let Some(depth) = self.images.get(&id).map(|i| i.image) else { return };
         self.end_pass(cb);
         self.barrier_all(cb);
+        let Some(buf) = self.ensure_twin_buf(byte_len) else { return };
         let t = self.twins.get_mut(&key).unwrap();
         let (a, b): (Vec<_>, Vec<_>) = t.regions.iter().copied().unzip();
         unsafe {
             let m = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ);
             if twin {
-                self.vk.cmd_copy_image_to_buffer(cb, depth, vk::ImageLayout::GENERAL, t.buf.buf, &a);
+                self.vk.cmd_copy_image_to_buffer(cb, depth, vk::ImageLayout::GENERAL, buf, &a);
                 self.vk.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[m], &[], &[]);
-                self.vk.cmd_copy_buffer_to_image(cb, t.buf.buf, t.image, vk::ImageLayout::GENERAL, &b);
+                self.vk.cmd_copy_buffer_to_image(cb, buf, t.image, vk::ImageLayout::GENERAL, &b);
                 t.depth_newer = false;
             } else {
-                self.vk.cmd_copy_image_to_buffer(cb, t.image, vk::ImageLayout::GENERAL, t.buf.buf, &b);
+                self.vk.cmd_copy_image_to_buffer(cb, t.image, vk::ImageLayout::GENERAL, buf, &b);
                 self.vk.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[m], &[], &[]);
-                self.vk.cmd_copy_buffer_to_image(cb, t.buf.buf, depth, vk::ImageLayout::GENERAL, &a);
+                self.vk.cmd_copy_buffer_to_image(cb, buf, depth, vk::ImageLayout::GENERAL, &a);
                 t.twin_newer = false;
             }
         }
@@ -291,8 +313,18 @@ impl VulkanBackend {
         if todo.is_empty() {
             return;
         }
+        let max_bytes = todo
+            .iter()
+            .filter_map(|(key, depth_after)| {
+                let t = self.twins.get(key)?;
+                (!depth_after && t.twin_newer).then_some(t.byte_len)
+            })
+            .max()
+            .unwrap_or(0);
+        let shared_buf = if max_bytes > 0 { self.ensure_twin_buf(max_bytes) } else { None };
         self.end_pass(cb);
         self.barrier_all(cb);
+        let mut emitted_copy = false;
         for (key, depth_after) in todo {
             let Some(depth) = self.images.get(&key.0).map(|i| i.image) else { continue };
             let t = self.twins.get_mut(&key).unwrap();
@@ -301,13 +333,20 @@ impl VulkanBackend {
                 t.depth_newer |= depth_after;
                 continue;
             }
+            let Some(buf) = shared_buf else { continue };
             t.twin_newer = false;
             let (a, b): (Vec<_>, Vec<_>) = t.regions.iter().copied().unzip();
             unsafe {
-                self.vk.cmd_copy_image_to_buffer(cb, t.image, vk::ImageLayout::GENERAL, t.buf.buf, &b);
+                if emitted_copy {
+                    // Sequential transfers share `twin_buf`: wait for prior buffer-to-image read before overwriting.
+                    let reuse = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_READ).dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
+                    self.vk.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[reuse], &[], &[]);
+                }
+                self.vk.cmd_copy_image_to_buffer(cb, t.image, vk::ImageLayout::GENERAL, buf, &b);
                 let m = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ);
                 self.vk.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[m], &[], &[]);
-                self.vk.cmd_copy_buffer_to_image(cb, t.buf.buf, depth, vk::ImageLayout::GENERAL, &a);
+                self.vk.cmd_copy_buffer_to_image(cb, buf, depth, vk::ImageLayout::GENERAL, &a);
+                emitted_copy = true;
             }
         }
         self.barrier_all(cb);

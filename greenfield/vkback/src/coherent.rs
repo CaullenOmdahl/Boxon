@@ -43,18 +43,20 @@
 
 /// SPIR-V opcodes and memory-access bits (SPIR-V 1.5, 3.26 Memory Access).
 const OP_LOAD: u32 = 61;
+#[cfg(test)]
 const OP_STORE: u32 = 62;
 const VOLATILE: u32 = 0x1;
-const MAKE_POINTER_AVAILABLE: u32 = 0x8;
 const MAKE_POINTER_VISIBLE: u32 = 0x10;
 
-/// Marks every load with `MakePointerVisible` and every store with `MakePointerAvailable`
-/// `Volatile` (leaving annotations intact so `OpDecorate NonWritable` and SPIR-V section layout are preserved).
+/// Marks every load with `MakePointerVisible` as `Volatile` (leaving stores and annotations intact so
+/// ACO can merge/vectorize coherent stores while `OpLoad` guarantees cross-CU device visibility,
+/// `OpDecorate NonWritable` and SPIR-V section layout are preserved).
 /// Returns how many instructions were updated. A module without one is not copied.
 ///
-/// INVARIANT (#146, #171): `OpDecorate NonWritable` must never be stripped here; post-translation
+/// INVARIANT (#146, #171, #196): `OpDecorate NonWritable` must never be stripped here; post-translation
 /// SPIR-V passes in `vkback` bypass `BOXON_SHADER_SOURCE_HASH` and `VkPipelineCache` keys, so
-/// changing them requires invalidating pipeline caches.
+/// changing them requires invalidating pipeline caches. Only `OpLoad` needs `Volatile` (vk-scopetest
+/// proved 0 errors in 32 rounds regardless of store scope).
 pub(crate) fn device_scope(code: &mut std::borrow::Cow<'_, [u32]>) -> usize {
     let mut marks = vec![];
     let mut at = 5;
@@ -63,20 +65,11 @@ pub(crate) fn device_scope(code: &mut std::borrow::Cow<'_, [u32]>) -> usize {
         if len == 0 || at + len > code.len() {
             break;
         }
-        match op {
-            OP_LOAD if len > 4 => {
-                let i = at + 4;
-                if code[i] & MAKE_POINTER_VISIBLE != 0 && code[i] & VOLATILE == 0 {
-                    marks.push(i);
-                }
+        if op == OP_LOAD && len > 4 {
+            let i = at + 4;
+            if code[i] & MAKE_POINTER_VISIBLE != 0 && code[i] & VOLATILE == 0 {
+                marks.push(i);
             }
-            OP_STORE if len > 3 => {
-                let i = at + 3;
-                if code[i] & MAKE_POINTER_AVAILABLE != 0 && code[i] & VOLATILE == 0 {
-                    marks.push(i);
-                }
-            }
-            _ => {}
         }
         at += len;
     }
@@ -107,7 +100,7 @@ mod tests {
     /// MakePointerAvailable|NonPrivatePointer %uint_5`, the directory's `OpLoad .. Aligned 4` and the
     /// fault note's `OpStore .. Aligned|NonPrivatePointer 4` (the t254/u253 accesses of the time, before flatimpl).
     #[test]
-    fn coherent_loads_and_stores_become_volatile_and_nothing_else_changes() {
+    fn coherent_loads_become_volatile_while_stores_and_annotations_stay_intact() {
         let mut code: Vec<u32> = vec![0x0723_0203, 0x0001_0600, 0, 100, 0];
         let coherent_load = inst(OP_LOAD, &[7, 20, 21, 0x30, 9]);
         let coherent_store = inst(OP_STORE, &[21, 20, 0x28, 9]);
@@ -121,11 +114,13 @@ mod tests {
         }
         let before = code.clone();
         let mut code = std::borrow::Cow::Borrowed(&before[..]);
-        assert_eq!(device_scope(&mut code), 2);
+        assert_eq!(device_scope(&mut code), 1);
         let changed: Vec<usize> = (0..code.len()).filter(|&i| code[i] != before[i]).collect();
-        assert_eq!(changed, vec![5 + 4, 5 + 6 + 6 + 4 + 7 + 3]);
+        assert_eq!(changed, vec![5 + 4]);
         assert_eq!(code[5 + 4], 0x31);
-        assert_eq!(code[changed[1]], 0x29);
+        // Coherent store keeps MakePointerAvailable|NonPrivatePointer without Volatile.
+        let store_mask_idx = 5 + 6 + 6 + 4 + 7 + 3;
+        assert_eq!(code[store_mask_idx], 0x28);
         // Marked once.
         assert_eq!(device_scope(&mut code), 0);
         // A cut module is left as far as it is whole.

@@ -109,9 +109,18 @@ impl VulkanBackend {
             let tq = crate::tick::Tick::now();
             // Live: from a block (one allocation per 256 MiB, not per image); its memory is null in
             // the Img and goes back to the arena with the image.
-            let gtt = gtt_wanted.then(|| self.gtt_memory_type(req.memory_type_bits)).flatten();
-            let ty = gtt.or_else(|| self.d.find_mem(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL));
             let is_target = (desc.flags & 7) != 0;
+            let vram_ty = self.d.find_mem(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL);
+            // INVARIANT (#108, #124, #194): Before spilling a streamed texture to GTT, reuse any
+            // existing ready device-local arena hole (`has_ready_fit`, 0 new physical VRAM bytes)
+            // when physical VRAM stays above its 512 MiB safety floor.
+            let reuse_vram_hole = gtt_wanted
+                && self.live
+                && !is_target
+                && self.vram_has_safety_floor()
+                && vram_ty.is_some_and(|vty| self.arena.has_ready_fit(vty, false, req, self.done_serial));
+            let gtt = (!reuse_vram_hole && gtt_wanted).then(|| self.gtt_memory_type(req.memory_type_bits)).flatten();
+            let ty = gtt.or(vram_ty);
             let sub = if self.live { ty.and_then(|ty| self.arena_memory(image, ty, req, is_target)) } else { None };
             let mem = match sub {
                 Some((m, off, piece)) => {

@@ -164,7 +164,7 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
         self.close_clamps();
         self.out.sync.epochs += 1;
         match class {
-            "op: dispatch" => {
+            "op: dispatch" | INDIRECT_CLASS => {
                 if let Some(b) = self.carry.pending.step_to_cs(&mut self.carry.since) {
                     self.emit_narrow_barrier(b);
                 }
@@ -208,13 +208,13 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
         }
         let mut pending_b = None;
         match class {
-            "op: dispatch" if !self.carry.pending.to_cs.0.is_empty() => {
+            "op: dispatch" | INDIRECT_CLASS if !self.carry.pending.to_cs.0.is_empty() => {
                 pending_b = self.carry.pending.step_to_cs(&mut self.carry.since);
             }
             "op: draw" if !self.carry.pending.to_gfx.0.is_empty() => {
                 pending_b = self.carry.pending.step_to_gfx(&mut self.carry.since);
             }
-            "op: dispatch" | "op: draw" => {}
+            "op: dispatch" | "op: draw" | INDIRECT_CLASS => {}
             _ if self.carry.pending.any() => {
                 self.end_pass();
                 self.barrier_since();
@@ -1725,5 +1725,99 @@ mod tests {
         assert_eq!(w.out.sync.clamp_prologues, 2);
         assert_eq!(w.carry, sim_carry);
         assert!(w.out.note_agg.is_empty());
+    }
+
+    #[test]
+    fn indirect_ops_use_narrow_cs_barriers_and_preserve_merged_pass() {
+        let built_empty = (
+            HashMap::default(),
+            HashMap::default(),
+            HashMap::default(),
+            HashMap::default(),
+            HashMap::default(),
+            HashMap::default(),
+        );
+        let va = crate::slotcache::Paged::default();
+        let snap = BackendSnap {
+            built: &built_empty.0,
+            pipelines: &built_empty.1,
+            heaps: &built_empty.2,
+            signatures: &built_empty.3,
+            buffers: &built_empty.4,
+            images: &built_empty.5,
+            tm: None,
+            view_addr: &va,
+            strides_addr: None,
+            zero_buf: None,
+            scratch: None,
+            exact_buf: None,
+            clamp: (vk::Pipeline::null(), vk::PipelineLayout::null()),
+            dbuf_addrs: [0, 0],
+            mem_base: 0,
+            has_m5: true,
+            merge_pass: true,
+            clear_convert: true,
+            skip_rr: true,
+            slab_targets: &[],
+            slab_clears: &[],
+            slab_tex_copies: &[],
+            slab_exact_reads: &[],
+        };
+        let mut rec = ListRec::new();
+        let mut out = ListOut::default();
+        let mut att_set = HashSet::default();
+        let mut ws = WorkerScratch::default();
+        let mut w = WorkerCtx {
+            snap: &snap,
+            rec: &mut rec,
+            out: &mut out,
+            cur_cb_idx: 0,
+            local_cb: vk::CommandBuffer::null(),
+            next_local_id: 1,
+            bound: (vk::CommandBuffer::null(), [vk::Pipeline::null(); 2], [vk::PipelineLayout::null(); 2]),
+            desc_bound: [false; 2],
+            pass_open: None,
+            cur_rt_views: [None; 8],
+            cur_rt_fmts: [vk::Format::UNDEFINED; 8],
+            cur_depth_att: None,
+            cur_depth_fmt: vk::Format::UNDEFINED,
+            cur_view_heap_origin: None,
+            cached_pipe: (u64::MAX, None, None),
+            va_cache: [(0, 0, 0); 4],
+            va_hand: 0,
+            span_cache: [(0, 0, vk::Buffer::null(), 0, 0); 2],
+            span_hand: 0,
+            cached_sig: (u64::MAX, None),
+            cached_buf: [(u64::MAX, None); 2],
+            att_written: &mut att_set,
+            need_barrier: true,
+            carry: SyncCarry::default(),
+            clamp_pro_idx: None,
+            ws: &mut ws,
+            scratch_cur: 0,
+            clamp_head_cur: 0,
+            threads_x: 0,
+            target_cursor: 0,
+            clear_cursor: 0,
+            tex_copy_cursor: 0,
+            exact_cursor: 0,
+            clear_att: None,
+        };
+        let (idx, cb) = w.open_local_cb();
+        w.cur_cb_idx = idx;
+        w.local_cb = cb;
+
+        // Dispatch -> barrier -> indirect draw #1 -> indirect draw #2
+        w.pre_op("op: dispatch");
+        w.need_barrier = true;
+        w.pre_op(INDIRECT_CLASS);
+        w.pre_op("op: draw");
+        // Simulate open render pass from draw #1; consecutive indirect draw #2 must NOT flush ALL_COMMANDS.
+        w.pass_open = Some(([TargetRef { handle: 0, resource: 0, desc: None, depth: false }; 8], 0, None, vk::Extent2D::default()));
+        w.pre_op(INDIRECT_CLASS);
+        assert!(w.pass_open.is_some(), "consecutive indirect draw must preserve open pass");
+        w.pre_op("op: draw");
+        assert_eq!(w.out.sync.barriers, 2);
+        assert_eq!(w.out.sync.narrow_barriers, 2);
     }
 }

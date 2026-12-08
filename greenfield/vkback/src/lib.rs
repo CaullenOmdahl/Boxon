@@ -401,6 +401,7 @@ pub struct VulkanBackend {
     /// and plane (`PLANE_DEPTH`, `PLANE_STENCIL`); the slots whose unordered view shows a twin.
     twins: HashMap<(u64, u8), DepthTwin>,
     twin_slots: HashMap<u32, (u64, u8)>,
+    pub(crate) twin_buf: Option<Buf>,
     /// Buffer views that do not start on 4 bytes (`exact`): their copies and the slots showing
     /// them; the buffer the copies live in.
     pub(crate) exact: exact::Homes,
@@ -842,6 +843,7 @@ impl VulkanBackend {
                 let_go: (0, 0),
                 twins: HashMap::new(),
                 twin_slots: HashMap::new(),
+                twin_buf: None,
                 exact: exact::Homes::default(),
                 exact_buf: None,
                 buffer_slots: crate::slotcache::SlotBits::new(SLOT_STRIDES_COUNT),
@@ -1461,7 +1463,16 @@ impl VulkanBackend {
         if self.pass_open.is_some() && (!keeps || !self.same_pass()) {
             self.end_pass(cb);
         }
-        self.mark(cb, "sync: barriers + descriptor copies");
+        if self.need_barrier
+            || self.after_barrier
+            || self.conflict
+            || !self.pending.is_empty()
+            || self.dirty
+            || self.sync_stats.pending.any()
+            || class == "op: copy"
+        {
+            self.mark(cb, "sync: barriers + descriptor copies");
+        }
         let cb = if self.precise { self.pre_op_precise(cb, class) } else { self.pre_op_inner(cb); cb };
         // Copies of unaligned views the op reads, after the descriptor writes and barriers above.
         self.exact_copy_due(cb);
@@ -2507,7 +2518,6 @@ impl Backend for VulkanBackend {
                 // The twin goes with its depth texture, once the GPU is past them.
                 let views = self.take_views(t.image);
                 self.retire_image(Img { image: t.image, mem: t.mem, desc: t.desc, fmt: t.fmt, bpp: 0, layers: 1, mips: 1, depth: false, base: 0 }, views, "depth twin destroyed while descriptors show it");
-                self.inflight_temps.push((self.serial + 1, vec![t.buf]));
             }
         }
         self.twin_slots.retain(|_, v| v.0 != id);
@@ -3205,7 +3215,7 @@ impl Drop for VulkanBackend {
                 self.d.dev.destroy_image(i.image, None);
                 self.d.dev.free_memory(i.mem, None);
             }
-            for b in [self.strides.take(), self.zero_buf.take(), self.fill_zeros.take()].into_iter().flatten() {
+            for b in [self.strides.take(), self.zero_buf.take(), self.fill_zeros.take(), self.twin_buf.take()].into_iter().flatten() {
                 self.d.free_buf(b);
             }
             self.arena_of.clear();

@@ -61,8 +61,10 @@ fn sim_op(carry: &mut SyncCarry, need_barrier: &mut bool, class: &'static str) {
         *need_barrier = true;
     }
     if *need_barrier {
+        // INVARIANT (#196): Must stay identical to `WorkerCtx::inline_epoch` and `pre_op_precise`:
+        // route `INDIRECT_CLASS` to `step_to_cs` (for `clamp_pro`) instead of `ALL_COMMANDS`.
         match class {
-            "op: dispatch" => {
+            "op: dispatch" | INDIRECT_CLASS => {
                 let _ = carry.pending.step_to_cs(&mut carry.since);
             }
             "op: draw" => {
@@ -76,13 +78,13 @@ fn sim_op(carry: &mut SyncCarry, need_barrier: &mut bool, class: &'static str) {
         *need_barrier = false;
     }
     match class {
-        "op: dispatch" if !carry.pending.to_cs.0.is_empty() => {
+        "op: dispatch" | INDIRECT_CLASS if !carry.pending.to_cs.0.is_empty() => {
             let _ = carry.pending.step_to_cs(&mut carry.since);
         }
         "op: draw" if !carry.pending.to_gfx.0.is_empty() => {
             let _ = carry.pending.step_to_gfx(&mut carry.since);
         }
-        "op: dispatch" | "op: draw" => {}
+        "op: dispatch" | "op: draw" | INDIRECT_CLASS => {}
         _ if carry.pending.any() => {
             let _ = carry.pending.take_all(&mut carry.since);
         }

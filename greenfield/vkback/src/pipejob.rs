@@ -107,9 +107,13 @@ pub(crate) fn stage_size(st: vk::ShaderStageFlags, waves: Option<crate::shader::
 /// as vkd3d-proton resolves a declared size; a range it leaves to the driver gets 64), else 64
 /// lanes, the console's default for programs without one. No heuristic: dxil-spirv's guess put
 /// console 64-lane programs on 32 lanes and darkened interior lighting (84ccf3e7, bisect3).
+/// INVARIANT (#196): Shaders requiring console 64-lane cross-lane semantics or >32-thread wave-shared
+/// LDS already carry an explicit `[WaveSize(64)]` (`w.min == 64`) from `vkshader`. When `w.min == 0`
+/// and `dxil-spirv` reports `w.heuristic_max == 32` (all <= 32-thread groups), run at native 32 lanes
+/// instead of half-empty Wave64 waves.
 pub fn console_size(w: crate::shader::Waves) -> u32 {
     if w.min == 0 {
-        return 64;
+        return if w.heuristic_max == 32 { 32 } else { 64 };
     }
     subgroup_size(crate::shader::Waves { heuristic_min: 0, heuristic_max: 0, ..w }, true).unwrap_or(64)
 }
@@ -927,8 +931,9 @@ mod wave_tests {
         // [WaveSize(32)]: 32, with or without a heuristic
         assert_eq!(console_size(w([32, 0, 0], [0, 0])), 32);
         assert_eq!(console_size(w([32, 0, 0], [0, 32])), 32);
-        // no [WaveSize]: 64 even where dxil-spirv's heuristic says 32 (interior wave64 case)
-        assert_eq!(console_size(w([0, 0, 0], [0, 32])), 64);
+        // no [WaveSize]: 32 when dxil-spirv's heuristic says 32 (<= 32-thread groups without [WaveSize(64)])
+        assert_eq!(console_size(w([0, 0, 0], [0, 32])), 32);
+        assert_eq!(console_size(w([64, 0, 0], [0, 32])), 64);
         assert_eq!(console_size(w([0, 0, 0], [0, 0])), 64);
         // ranges: as vkd3d resolves them, 64 where it leaves the choice to the driver
         assert_eq!(console_size(w([32, 64, 64], [0, 0])), 64);
