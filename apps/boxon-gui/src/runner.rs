@@ -3,8 +3,8 @@
 use std::fmt;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -534,17 +534,18 @@ impl LaunchStatus {
     }
 }
 
-/// Shared stop signal and active child handle for cancelling an in-flight launch or warm step.
+/// Shared stop signal and active process group leader PID for cancelling an in-flight launch or warm step.
 #[derive(Debug, Default)]
 pub struct LaunchController {
     stop_requested: AtomicBool,
-    active_child: Mutex<Option<Child>>,
+    active_pid: AtomicU32,
 }
 
 impl LaunchController {
     /// Clears any prior stop request before starting a new child process.
     pub fn reset(&self) {
         self.stop_requested.store(false, Ordering::Release);
+        self.active_pid.store(0, Ordering::Release);
     }
 
     /// Returns whether cancellation has been requested.
@@ -552,16 +553,72 @@ impl LaunchController {
         self.stop_requested.load(Ordering::Acquire)
     }
 
-    /// Requests cancellation and terminates the active child process if one is running.
+    /// Requests cancellation and signals the active process group without blocking the UI thread.
     pub fn request_stop(&self) {
         self.stop_requested.store(true, Ordering::Release);
-        if let Ok(mut guard) = self.active_child.lock()
-            && let Some(ref mut child) = *guard
+        #[cfg(unix)]
         {
-            let _ = child.kill();
+            let pid = self.active_pid.load(Ordering::Acquire);
+            if pid != 0 {
+                let _ = Command::new("kill")
+                    .args(["-TERM", "--", &format!("-{pid}")])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
+            }
         }
     }
 }
+
+#[cfg(unix)]
+fn terminate_process_tree(pid: u32, program: &Path, args: &[&str], env: &[(String, String)]) {
+    if pid != 0 {
+        let pgid = format!("-{pid}");
+        let _ = Command::new("kill")
+            .args(["-TERM", "--", &pgid])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        std::thread::sleep(Duration::from_millis(150));
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &pgid])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+
+    let wineprefix = env
+        .iter()
+        .find(|(k, _)| k == "WINEPREFIX")
+        .map(|(_, v)| v.clone())
+        .or_else(|| {
+            env.iter()
+                .find(|(k, _)| k == "STEAM_COMPAT_DATA_PATH")
+                .map(|(_, v)| Path::new(v).join("pfx").display().to_string())
+        });
+    if let Some(prefix) = wineprefix {
+        let wineserver = std::iter::once(program)
+            .chain(args.iter().copied().map(Path::new))
+            .find(|p| p.file_name().is_some_and(|n| n == "proton"))
+            .and_then(|p| p.parent())
+            .map(|dir| dir.join("files/bin/wineserver"))
+            .filter(|ws| ws.is_file())
+            .unwrap_or_else(|| PathBuf::from("wineserver"));
+        let _ = Command::new(wineserver)
+            .arg("-k")
+            .env("WINEPREFIX", prefix)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+#[cfg(not(unix))]
+fn terminate_process_tree(_pid: u32, _program: &Path, _args: &[&str], _env: &[(String, String)]) {}
 
 /// One pipeline pre-compilation step executed after offline shader translation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1172,6 +1229,11 @@ where
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -1188,6 +1250,8 @@ where
             );
         }
     };
+    let pid = child.id();
+    ctrl.active_pid.store(pid, Ordering::Release);
 
     let cb = Arc::new(Mutex::new(on_line));
     let cb_out = Arc::clone(&cb);
@@ -1217,37 +1281,26 @@ where
         })
     });
 
-    *ctrl.active_child.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
-
     let exit_status = loop {
-        let exited = {
-            let mut guard = ctrl.active_child.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(ref mut c) = *guard else {
-                break None;
-            };
-            if ctrl.is_stop_requested() {
-                let _ = c.kill();
-                let _ = c.wait();
-                *guard = None;
-                let stdout = stdout_handle
-                    .and_then(|h| h.join().ok())
-                    .unwrap_or_default();
-                return (LaunchStatus::Stopped, stdout);
+        if ctrl.is_stop_requested() {
+            ctrl.active_pid.store(0, Ordering::Release);
+            terminate_process_tree(pid, program, args, env);
+            let _ = child.kill();
+            let _ = child.wait();
+            drop(stdout_handle);
+            drop(stderr_handle);
+            return (LaunchStatus::Stopped, String::new());
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                ctrl.active_pid.store(0, Ordering::Release);
+                break Some(Ok(st));
             }
-            match c.try_wait() {
-                Ok(Some(st)) => {
-                    *guard = None;
-                    Some(Ok(st))
-                }
-                Ok(None) => None,
-                Err(e) => {
-                    *guard = None;
-                    Some(Err(e))
-                }
+            Ok(None) => {}
+            Err(e) => {
+                ctrl.active_pid.store(0, Ordering::Release);
+                break Some(Err(e));
             }
-        };
-        if let Some(res) = exited {
-            break Some(res);
         }
         std::thread::sleep(Duration::from_millis(50));
     };
@@ -1906,5 +1959,39 @@ INVALID_LINE
             );
             assert_eq!(env_get("BOXON_VRAM_TILES_MB").as_deref(), Some("768"));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_kills_process_group_without_hanging_on_inherited_stdout() {
+        let ctrl = Arc::new(LaunchController::default());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctrl_bg = Arc::clone(&ctrl);
+        std::thread::spawn(move || {
+            if rx.recv_timeout(Duration::from_secs(3)).is_ok() {
+                ctrl_bg.request_stop();
+            }
+        });
+
+        let started = Instant::now();
+        let args = ["-c", "sleep 30 & echo ready; sleep 30"];
+        let (status, _out) = run_isolated_child_streaming(
+            Path::new("sh"),
+            &args,
+            &[],
+            None,
+            &ctrl,
+            move |line| {
+                if line.trim() == "ready" {
+                    let _ = tx.send(());
+                }
+            },
+        );
+        assert_eq!(status, LaunchStatus::Stopped);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "stop took too long: {:?}",
+            started.elapsed()
+        );
     }
 }
