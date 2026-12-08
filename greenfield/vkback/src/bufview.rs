@@ -124,7 +124,9 @@ impl VulkanBackend {
                 self.queue_desc(0, index, &nb);
             }
             self.uav_image_slots.insert(index);
-            self.read_hooks.insert(index);
+            // INVARIANT (#117, #197): Do not insert `read_hooks` unconditionally for every UAV
+            // image; `texback_slot` / `twin` / `exact` manage `read_hooks`, while `FastCommit` +
+            // `SlotPrepSnap` maintain `uav_image_slots` directly so buffer overwrites stay parallel.
         }
     }
 
@@ -142,6 +144,8 @@ impl VulkanBackend {
         known_placed: bool,
     ) {
         let binding = if srv { 0 } else { 1 };
+        // INVARIANT (#201): Only arm texback_slot once hold_new_keep_prev commits a live UAV descriptor.
+        self.texback_slot(index, (!srv).then_some(resource));
         self.update_img_binding_bits(index, srv, prev_had_img);
         let blob = self.img_blob(binding, view);
         self.queue_desc(binding, index, &blob);
@@ -203,10 +207,21 @@ impl VulkanBackend {
     /// placed shader view of dimension 11 gives words 4-5, `None` (0) when they are 0; any other
     /// view its buffer range's start. Before, such a view fell to the texture path with resource 0:
     /// a null image view and address 0, so the programs walked title address 0.
+    // INVARIANT (#202): Sentinel in view_addr distinguishing BOXON_RT=0 nulled structure views
+    // from unset/corrupt 0 view addresses (user word 0x101).
+    pub(crate) const RT_NULLED_VIEW_ADDR: u64 = u64::MAX;
+
+    /// Maps a `view_addr` word to `(addr, from_rt_nulled)` (#202).
+    #[inline(always)]
+    pub(crate) fn decode_user_view_addr(raw: u64) -> (u64, bool) {
+        if raw == Self::RT_NULLED_VIEW_ADDR { (0, true) } else { (raw, false) }
+    }
+
     pub(crate) fn write_structure_view(&mut self, index: u32, slot_addr: u64, at: u64, words: &[u32]) {
         let rt_on = crate::config_overlay::rt_enabled();
         let eff_at = if rt_on { at } else { 0 };
-        self.view_addr.insert(slot_addr, eff_at);
+        let stored_at = if !rt_on && at != 0 { Self::RT_NULLED_VIEW_ADDR } else { eff_at };
+        self.view_addr.insert(slot_addr, stored_at);
         self.rtas.register_structure_view(index, eff_at, self.present_no);
         let tlas_addr = if eff_at != 0 { self.rtas.tlas_address_for(eff_at).unwrap_or(0) } else { 0 };
         self.write_as_slot(index, tlas_addr);

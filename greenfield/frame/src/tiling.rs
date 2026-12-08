@@ -193,10 +193,18 @@ pub fn xor_detile() -> bool {
     *ON.get_or_init(|| std::env::var("VKB_XOR_DETILE").map_or(true, |v| v != "0"))
 }
 
-/// Not proven: vkback assumes a Series X. The PE side picks the console (boxon-gpu-vk
-/// `console::current`), and the Series S tables differ; plumb it through when vkback runs a
-/// Series S.
-const SERIES_S: bool = false;
+static SERIES_S_TILING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Selects Xbox Series S (`8 pipes / 4 packers`) vs Series X (`32 pipes / 8 packers`)
+/// `SW_64KB_R_X` pipe/bank XOR swizzle equations (#201).
+pub fn set_series_s_tiling(series_s: bool) {
+    SERIES_S_TILING.store(series_s, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[inline]
+pub fn series_s_tiling() -> bool {
+    SERIES_S_TILING.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Micro tile (256 bytes) patterns by log2 of the element size: for each
 /// address bit, the element coordinate bit it takes (`x0`, `y1`, `z0`...),
@@ -520,7 +528,7 @@ impl Layout {
         // layout's, or the two disagree on the block shape (rule 3: refuse, not guess).
         let size = slice_size * u64::from(slices);
         let xor = (d.swizzle == Swizzle::SW_64KB_R_X && d.dimension == Dimension::Tex2d && d.depth == 1 && d.mips == 1 && d.samples == 1 && d.block == 1 && xor_detile())
-            .then(|| boxon_formats::xor::RenderXor::new(SERIES_S, d.element_bytes, d.width, d.height))
+            .then(|| boxon_formats::xor::RenderXor::new(series_s_tiling(), d.element_bytes, d.width, d.height))
             .flatten()
             .filter(|x| x.size() == size && [x.block[0], x.block[1]] == [block[0], block[1]] && mips.first().is_some_and(|m| m.pitch == x.pitch && m.offset == 0));
         Layout {

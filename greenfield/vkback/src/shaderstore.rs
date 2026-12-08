@@ -579,6 +579,7 @@ impl VulkanBackend {
 /// #150: Returns true when a recorded pipeline with `last_used_run` should be kept in
 /// the startup pre-warm queue for `current_run` given `keep_runs` (`0` = keep all).
 /// Legacy rows without a recorded run (`None`) are preserved until aged.
+#[cfg(test)]
 pub(crate) fn pipeline_run_is_fresh(last_used_run: Option<u64>, current_run: u64, keep_runs: u64) -> bool {
     if keep_runs == 0 {
         return true;

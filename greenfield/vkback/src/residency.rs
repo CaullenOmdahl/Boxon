@@ -84,6 +84,7 @@ pub(crate) fn apply_streaming_budget(
 
 /// Soft cap on idle streamed arena texture bytes (`clamp(budget / 6, 512 MiB, 2 GiB)`),
 /// tightened to `clamp(budget / 12, 256 MiB, 1 GiB)` under high VRAM pressure (#163).
+#[cfg(test)]
 #[inline]
 pub(crate) fn arena_streamed_cap_bytes(vram_budget: u64) -> u64 {
     arena_streamed_cap_bytes_for(vram_budget, false)
@@ -107,6 +108,7 @@ pub(crate) fn vram_high_pressure(used: u64, budget: u64) -> bool {
 
 /// #150: Cached host available RAM probe (250 ms TTL, zero per-draw syscalls).
 /// Returns `true` when available host RAM is below `floor_bytes` (`0` = disabled).
+#[cfg(test)]
 pub(crate) fn host_ram_below_floor(floor_bytes: u64) -> bool {
     if floor_bytes == 0 {
         return false;
@@ -124,6 +126,7 @@ pub(crate) fn host_ram_below_floor(floor_bytes: u64) -> bool {
     avail < floor_bytes
 }
 
+#[cfg(test)]
 fn read_host_avail_bytes() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {

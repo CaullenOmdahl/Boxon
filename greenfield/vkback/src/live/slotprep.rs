@@ -92,6 +92,7 @@ pub(super) struct ChunkOut {
     pub(super) fb_sampler: usize,
     pub(super) fb_other: usize,
     pub(super) sorted_unique: bool,
+    pub(super) has_deduped: bool,
     pub(super) first_addr: u64,
     pub(super) last_addr: u64,
 }
@@ -133,6 +134,7 @@ impl ChunkOut {
         self.fb_sampler = 0;
         self.fb_other = 0;
         self.sorted_unique = true;
+        self.has_deduped = false;
         self.first_addr = 0;
         self.last_addr = 0;
     }
@@ -155,6 +157,7 @@ pub(super) struct SlotPrepSnap<'a> {
     pub(super) partial_min_lod: &'a std::collections::HashMap<ash::vk::Image, u32>,
     pub(super) read_hooks: &'a crate::slotcache::SlotBits,
     pub(super) image_slots: &'a crate::slotcache::SlotBits,
+    pub(super) uav_image_slots: &'a crate::slotcache::SlotBits,
     pub(super) non_null_slots: &'a crate::slotcache::SlotBits,
     pub(super) buffer_slots: &'a crate::slotcache::SlotBits,
     pub(super) instance: Option<&'a ash::Instance>,
@@ -212,7 +215,7 @@ fn slot_idx_for(snap: &SlotPrepSnap<'_>, last_heap: &mut (u64, u64, u32), fidx: 
 fn pure_fast_idx(snap: &SlotPrepSnap<'_>, last_heap: &mut (u64, u64, u32), fidx: Option<u32>, addr: u64) -> Option<(u32, bool, bool)> {
     let (idx, cache_fast) = slot_idx_for(snap, last_heap, fidx, addr)?;
     if idx < snap.heap_slots && u64::from(idx) < snap.strides_cap && !snap.read_hooks.contains(idx) {
-        Some((idx, cache_fast, snap.image_slots.contains(idx)))
+        Some((idx, cache_fast, snap.image_slots.contains(idx) || snap.uav_image_slots.contains(idx)))
     } else {
         None
     }
@@ -358,7 +361,7 @@ fn try_push_null(
     {
         return false;
     }
-    let has_img = snap.image_slots.contains(idx);
+    let has_img = snap.image_slots.contains(idx) || snap.uav_image_slots.contains(idx);
     if !has_img && !snap.non_null_slots.contains(idx) && !snap.buffer_slots.contains(idx) {
         if snap.stride_owed_none && can_fast_commit(snap, addr, idx, cache_fast, false) {
             let (sample_ok, cw, add_nav, add_az) = match kind {
@@ -478,6 +481,7 @@ fn push_tex_item(
         });
         let raw_img = ash::vk::Handle::as_raw(image);
         let fast_base = srv
+            && !snap.uav_image_slots.contains(idx)
             && snap.index_slots
             && !clamped
             && (!known_placed || snap.paced_set.is_empty() || !snap.paced_set.contains(&addr))
@@ -604,6 +608,7 @@ pub(super) fn prepare_slots_chunk_into(snap: &SlotPrepSnap<'_>, slots: &[SlotRea
     let mut fb_sampler = 0usize;
     let mut fb_other = 0usize;
     let mut sorted_unique = true;
+    let mut has_deduped = false;
     let mut prev_addr = 0u64;
     let n = slots.len();
     let want_items = (n / 2).clamp(16, 8192);
@@ -636,6 +641,7 @@ pub(super) fn prepare_slots_chunk_into(snap: &SlotPrepSnap<'_>, slots: &[SlotRea
         let r = unsafe { slots.get_unchecked(i) };
         if r.addr & DEDUPED != 0 {
             sorted_unique = false;
+            has_deduped = true;
             fallback_count += 1;
             fb_other += 1;
             items.push(ChunkItem::Fallback { slot_idx: (base_idx + i) as u32, hits_before: hits });
@@ -1139,6 +1145,7 @@ pub(super) fn prepare_slots_chunk_into(snap: &SlotPrepSnap<'_>, slots: &[SlotRea
     out.fb_sampler = fb_sampler;
     out.fb_other = fb_other;
     out.sorted_unique = sorted_unique;
+    out.has_deduped = has_deduped;
     out.first_addr = first_addr;
     out.last_addr = last_addr;
 }
@@ -1364,6 +1371,9 @@ pub(super) struct FastCommitCtx {
     pub(super) image_words_ptr: *mut u64,
     pub(super) image_words_len: usize,
     pub(super) image_summary_ptr: *mut u64,
+    pub(super) uav_image_words_ptr: *mut u64,
+    pub(super) uav_image_words_len: usize,
+    pub(super) uav_image_summary_ptr: *mut u64,
     pub(super) shown0_ptr: *mut u64,
     pub(super) shown0_len: usize,
     pub(super) slot_img_ptr: *mut u64,
@@ -1429,8 +1439,9 @@ fn apply_fast_commit_shard(ctx: &FastCommitCtx, chunks: &[ChunkOut], shard: usiz
                     _ => {}
                 }
                 if fc.op <= 2 && fc.resource != 0 {
-                    debug_assert!(i < ctx.shown0_len && i < ctx.slot_img_len && ((fc.fidx >> 6) as usize) < ctx.image_words_len);
+                    debug_assert!(i < ctx.shown0_len && i < ctx.slot_img_len && ((fc.fidx >> 6) as usize) < ctx.image_words_len.min(ctx.uav_image_words_len));
                     crate::slotcache::SlotBits::remove_raw_disjoint(ctx.image_words_ptr, ctx.image_summary_ptr, fc.fidx);
+                    crate::slotcache::SlotBits::remove_raw_disjoint(ctx.uav_image_words_ptr, ctx.uav_image_summary_ptr, fc.fidx);
                     *ctx.shown0_ptr.add(i) = 0;
                     *ctx.slot_img_ptr.add(i) = 0;
                 }

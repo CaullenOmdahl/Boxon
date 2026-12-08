@@ -8,9 +8,9 @@
 //! address addrlib emits for 256x256 and 513x357 surfaces.
 //!
 //! Scope: 2D, one mip, one sample, one layer, uncompressed
-//! two-, four- or eight-byte elements. Other XOR modes (`_T`, `S_X`, `D_X`,
-//! `Z_X`), mip chains, MSAA and one- or sixteen-byte elements have no table
-//! here: [`RenderXor::new`] returns `None` for them.
+//! one-, two-, four-, eight- or sixteen-byte elements. Other XOR modes (`_T`,
+//! `S_X`, `D_X`, `Z_X`), mip chains and MSAA have no table here:
+//! [`RenderXor::new`] returns `None` for them.
 //!
 //! The coordinate bits above the 64 KiB block (x/y bits 7-8 for four-byte
 //! elements) also toggle in-block bits: that is the pipe XOR. The tables
@@ -23,6 +23,10 @@ pub const BLOCK_BYTES: u64 = 1 << 16;
 /// and element size. `None` without a table.
 fn basis(series_s: bool, element_bytes: u32) -> Option<(&'static [u16], &'static [u16])> {
     Some(match (series_s, element_bytes) {
+        (false, 1) => (
+            &[0x1, 0x2, 0x4, 0x8, 0x200, 0x800, 0x1400, 0x4100, 0x9000],
+            &[0x10, 0x20, 0x40, 0x80, 0x300, 0x400, 0x2800, 0x8100, 0x1000],
+        ),
         (false, 2) => (
             &[2, 4, 8, 0x80, 0x200, 0x800, 0x1400, 0x8100, 0x1000],
             &[0x10, 0x20, 0x40, 0x2000, 0x300, 0x400, 0x4800, 0x8100, 0x1000],
@@ -35,6 +39,14 @@ fn basis(series_s: bool, element_bytes: u32) -> Option<(&'static [u16], &'static
             &[8, 0x20, 0x40, 0x4000, 0x200, 0x800, 0x1400, 0x8100, 0x1000],
             &[0x10, 0x80, 0x2000, 0x8000, 0x300, 0x400, 0x800, 0x100, 0x1000],
         ),
+        (false, 16) => (
+            &[0x10, 0x40, 0x2000, 0x1000, 0x200, 0x800, 0x8400, 0x100, 0x1000],
+            &[0x20, 0x80, 0x4000, 0x8000, 0x300, 0x400, 0x800, 0x100, 0x1000],
+        ),
+        (true, 1) => (
+            &[0x1, 0x2, 0x4, 0x8, 0x200, 0xc00, 0x1100, 0x4000, 0x8000, 0x2000],
+            &[0x10, 0x20, 0x40, 0x80, 0x300, 0x400, 0x2100, 0x8000, 0x4000],
+        ),
         (true, 2) => (
             &[2, 4, 8, 0x80, 0x200, 0x1400, 0x2100, 0x8000, 0x4000],
             &[0x10, 0x20, 0x40, 0x800, 0x300, 0x400, 0x4100, 0x8000, 0x2000],
@@ -46,6 +58,10 @@ fn basis(series_s: bool, element_bytes: u32) -> Option<(&'static [u16], &'static
         (true, 8) => (
             &[8, 0x20, 0x40, 0x1000, 0x200, 0x4400, 0x8100, 0x2000],
             &[0x10, 0x80, 0x800, 0x2000, 0x300, 0x400, 0x8100, 0x4000],
+        ),
+        (true, 16) => (
+            &[0x10, 0x40, 0x800, 0x2000, 0x200, 0x8400, 0x4100],
+            &[0x20, 0x80, 0x1000, 0x4000, 0x300, 0x400, 0x8100, 0x2000],
         ),
         _ => return None,
     })
@@ -167,12 +183,16 @@ mod tests {
     #[test]
     fn matches_addrlib_offsets_and_round_trips_padded_rows() {
         for (series_s, n, hashes) in [
+            (false, 1, [0xf4ccfa98d321fd25, 0x4aee407dc6975c1c]),
             (false, 2, [0x10514417061b8725, 0x11a55308ad39a7b9]),
             (false, 4, [0xd4556429b544c925, 0x7a2302116719e58f]),
             (false, 8, [0x30aa25589f795b25, 0xb5f483c6ddf11404]),
-            (true, 8, [0xe107baa89506c525, 0x7b7f2a812bdc611b]),
+            (false, 16, [0xd5931d823f530725, 0x9b37de31831f5f0c]),
+            (true, 1, [0x78135f18e64d4325, 0x3bce6d00beeee83b]),
             (true, 2, [0x67cde4ff6e728f25, 0x2eb48d52f015da36]),
             (true, 4, [0xce798e86f5ab1d25, 0x6cddf048fc97e768]),
+            (true, 8, [0xe107baa89506c525, 0x7b7f2a812bdc611b]),
+            (true, 16, [0x93d25cc323890725, 0x3a3b58f3451694bb]),
         ] {
             for ((w, h), expected) in [(256u32, 256u32), (513, 357)].into_iter().zip(hashes) {
                 let l = RenderXor::new(series_s, n, w, h).unwrap();
@@ -187,7 +207,10 @@ mod tests {
                         for b in at.to_le_bytes() {
                             hash = (hash ^ u64::from(b)).wrapping_mul(0x100000001b3);
                         }
-                        let seed = u64::from(x + w * y).wrapping_mul(0x9e3779b97f4a7c15).to_le_bytes();
+                        let mut seed = [0u8; 16];
+                        let s0 = u64::from(x + w * y).wrapping_mul(0x9e3779b97f4a7c15);
+                        seed[..8].copy_from_slice(&s0.to_le_bytes());
+                        seed[8..].copy_from_slice(&s0.rotate_left(17).to_le_bytes());
                         let src = y as usize * pitch + x as usize * n as usize;
                         linear[src..][..n as usize].copy_from_slice(&seed[..n as usize]);
                         reference[at as usize..][..n as usize].copy_from_slice(&seed[..n as usize]);
@@ -208,7 +231,7 @@ mod tests {
     #[test]
     fn addresses_are_a_bijection() {
         for series_s in [false, true] {
-            for n in [2, 4, 8] {
+            for n in [1, 2, 4, 8, 16] {
                 let l = RenderXor::new(series_s, n, 512, 512).unwrap();
                 let mut seen = vec![false; (l.size() / u64::from(n)) as usize];
                 for y in 0..l.rows {
@@ -226,7 +249,7 @@ mod tests {
 
     #[test]
     fn no_table_for_other_element_sizes() {
-        for n in [1, 16] {
+        for n in [0, 3, 12, 32] {
             assert!(RenderXor::new(false, n, 64, 64).is_none());
         }
     }

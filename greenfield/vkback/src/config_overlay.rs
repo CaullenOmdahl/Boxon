@@ -226,6 +226,16 @@ fn ensure_init(s: &mut OverlayState) {
         let off = matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off");
         RT_ENABLED.store(!off, Ordering::Relaxed);
     }
+    if let Ok(v) = std::env::var("BOXON_CONSOLE") {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "series-s" | "s" | "seriess" => s.console_profile = 1,
+            "series-x" | "x" | "seriesx" => s.console_profile = 0,
+            _ => {}
+        }
+    }
+    if !cfg!(test) {
+        frame::tiling::set_series_s_tiling(s.console_profile == 1);
+    }
     INIT_DONE.store(true, Ordering::Release);
 }
 

@@ -165,13 +165,17 @@ impl Live {
     }
 
     pub(super) fn slot_reads(&mut self, slots: &[SlotRead], seq: u64) {
+        self.slot_reads_coalesced(slots, seq, false);
+    }
+
+    pub(super) fn slot_reads_coalesced(&mut self, slots: &[SlotRead], seq: u64, pre_coalesced: bool) {
         if slots.is_empty() {
             return;
         }
         let t0 = crate::tick::Tick::now();
         // Latency trace: the split of a slot read pass that made images (`imgbatch`, image-create).
         let before = (crate::lat::on() && self.be.index_slots).then(|| (self.be.prof_snap(), crate::lat::thread_usage()));
-        self.slot_reads_inner(slots, seq);
+        self.slot_reads_inner(slots, seq, pre_coalesced);
         if let Some((snap, use0)) = before {
             let wall = t0.elapsed();
             crate::lat::split_line("imgbatch", "be:  of which placed image creation (write_view)", 20, slots.len(), &snap, &self.be.prof_snap(), wall, use0);
@@ -180,7 +184,7 @@ impl Live {
         self.be.pf(if self.be.index_slots { "live: slot_reads at Execute (index slots)" } else { "live: slot_reads in lists (resolve, cache, write_view)" }, t0);
     }
 
-    fn slot_reads_inner(&mut self, slots: &[SlotRead], seq: u64) {
+    fn slot_reads_inner(&mut self, slots: &[SlotRead], seq: u64, pre_coalesced: bool) {
         thread_local! {
             static PREP_CHUNKS: std::cell::RefCell<Vec<slotprep::ChunkOut>> = const { std::cell::RefCell::new(Vec::new()) };
         }
@@ -223,6 +227,7 @@ impl Live {
                         partial_min_lod: &me.be.life.partial_min_lod,
                         read_hooks: &me.be.read_hooks,
                         image_slots: &me.be.image_slots,
+                        uav_image_slots: &me.be.uav_image_slots,
                         non_null_slots: &me.be.non_null_slots,
                         buffer_slots: &me.be.buffer_slots,
                         instance: Some(&me.be.d.instance),
@@ -231,7 +236,7 @@ impl Live {
                         strides_cap: me.be.non_null_slots.bit_cap(),
                         slot_cache_fast_len: me.slot_cache.fast_len(),
                         view_addr_fast_len: me.be.view_addr.fast_len(),
-                        bits_words_len: me.be.buffer_slots.words_len().min(me.be.non_null_slots.words_len()).min(me.be.image_slots.words_len()),
+                        bits_words_len: me.be.buffer_slots.words_len().min(me.be.non_null_slots.words_len()).min(me.be.image_slots.words_len()).min(me.be.uav_image_slots.words_len()),
                         retry_bloom: me.be.slot_retry.bloom_snapshot(),
                         sample_nav: me.be.hot_counts.not_a_view_sampling(),
                         sample_az: me.be.hot_counts.addr_zero_sampling(),
@@ -272,7 +277,8 @@ impl Live {
                         }
                     }
                 }
-                let mut can_commit = all_sorted_unique || !has_duplicates_or_deduped(active_slots);
+                let no_deduped = chunks[..n_chunks].iter().all(|c| !c.has_deduped);
+                let mut can_commit = (pre_coalesced && no_deduped) || all_sorted_unique || !has_duplicates_or_deduped(active_slots);
                 let mut coalesced_buf = Vec::new();
                 if !can_commit && self.be.index_slots {
                     coalesced_buf = COALESCED.with(|c| std::mem::take(&mut *c.borrow_mut()));
@@ -798,6 +804,7 @@ impl Live {
                 let (buf_words_ptr, buf_words_len, buf_summary_ptr) = self.be.buffer_slots.raw_mut_parts();
                 let (non_null_words_ptr, non_null_words_len, non_null_summary_ptr) = self.be.non_null_slots.raw_mut_parts();
                 let (image_words_ptr, image_words_len, image_summary_ptr) = self.be.image_slots.raw_mut_parts();
+                let (uav_image_words_ptr, uav_image_words_len, uav_image_summary_ptr) = self.be.uav_image_slots.raw_mut_parts();
                 let shown0_ptr = self.be.shown.0.as_mut_ptr();
                 let shown0_len = self.be.shown.0.len();
                 let slot_img_ptr = self.be.slot_img.as_mut_ptr();
@@ -816,6 +823,9 @@ impl Live {
                     image_words_ptr,
                     image_words_len,
                     image_summary_ptr,
+                    uav_image_words_ptr,
+                    uav_image_words_len,
+                    uav_image_summary_ptr,
                     shown0_ptr,
                     shown0_len,
                     slot_img_ptr,
@@ -1317,6 +1327,7 @@ mod tests {
     static EMPTY_STRUCT_VIEWS: std::sync::LazyLock<std::collections::HashMap<u32, crate::rtas::StructureViewBinding>> = std::sync::LazyLock::new(std::collections::HashMap::default);
     static EMPTY_SAMPLERS: std::sync::LazyLock<HashMap<[u32; 13], (ash::vk::Sampler, crate::Blob)>> = std::sync::LazyLock::new(HashMap::default);
     static EMPTY_HEAPS: std::sync::LazyLock<HashMap<u64, crate::Heap>> = std::sync::LazyLock::new(HashMap::default);
+    static EMPTY_BITS: std::sync::LazyLock<crate::slotcache::SlotBits> = std::sync::LazyLock::new(|| crate::slotcache::SlotBits::new(0));
 
     #[test]
     fn caches_views_notaview_and_stale_only() {
@@ -1438,6 +1449,7 @@ mod tests {
             partial_min_lod: &partial_min_lod,
             read_hooks: &read_hooks,
             image_slots: &image_slots,
+            uav_image_slots: &EMPTY_BITS,
             non_null_slots: &image_slots,
             buffer_slots: &image_slots,
             instance: None,
@@ -1559,6 +1571,7 @@ mod tests {
             partial_min_lod: &partial_min_lod,
             read_hooks: &read_hooks,
             image_slots: &image_slots,
+            uav_image_slots: &EMPTY_BITS,
             non_null_slots: &image_slots,
             buffer_slots: &image_slots,
             instance: None,
@@ -1651,6 +1664,7 @@ mod tests {
             partial_min_lod: &partial_min_lod,
             read_hooks: &read_hooks,
             image_slots: &image_slots,
+            uav_image_slots: &EMPTY_BITS,
             non_null_slots: &non_null_slots,
             buffer_slots: &buffer_slots,
             instance: None,
@@ -1802,6 +1816,7 @@ mod tests {
             partial_min_lod: &partial_min_lod,
             read_hooks: &read_hooks,
             image_slots: &image_slots,
+            uav_image_slots: &EMPTY_BITS,
             non_null_slots: &image_slots,
             buffer_slots: &image_slots,
             instance: None,
@@ -1917,6 +1932,7 @@ mod tests {
             partial_min_lod: &partial_min_lod,
             read_hooks: &read_hooks,
             image_slots: &image_slots,
+            uav_image_slots: &EMPTY_BITS,
             non_null_slots: &non_null_slots,
             buffer_slots: &non_null_slots,
             instance: None,
@@ -2029,6 +2045,7 @@ mod tests {
             partial_min_lod: &partial_min_lod,
             read_hooks: &read_hooks,
             image_slots: &image_slots,
+            uav_image_slots: &EMPTY_BITS,
             non_null_slots: &non_null_slots,
             buffer_slots: &buffer_slots,
             instance: None,
@@ -2148,6 +2165,7 @@ mod tests {
             partial_min_lod: &partial_min_lod,
             read_hooks: &read_hooks,
             image_slots: &image_slots,
+            uav_image_slots: &EMPTY_BITS,
             non_null_slots: &non_null_slots,
             buffer_slots: &buffer_slots,
             instance: None,
@@ -2240,6 +2258,7 @@ mod tests {
             partial_min_lod: &partial_min_lod,
             read_hooks: &read_hooks,
             image_slots: &image_slots,
+            uav_image_slots: &EMPTY_BITS,
             non_null_slots: &non_null_slots,
             buffer_slots: &buffer_slots,
             instance: None,
@@ -2385,6 +2404,7 @@ mod tests {
             partial_min_lod: &partial_min_lod,
             read_hooks: &read_hooks,
             image_slots: &image_slots,
+            uav_image_slots: &EMPTY_BITS,
             non_null_slots: &non_null_slots,
             buffer_slots: &buffer_slots,
             instance: None,
@@ -2499,6 +2519,7 @@ mod tests {
             partial_min_lod: &partial_min_lod,
             read_hooks: &read_hooks,
             image_slots: &image_slots,
+            uav_image_slots: &EMPTY_BITS,
             non_null_slots: &non_null_slots,
             buffer_slots: &buffer_slots,
             instance: None,
@@ -2656,6 +2677,7 @@ mod tests {
             partial_min_lod: &partial_min_lod,
             read_hooks: &read_hooks,
             image_slots: &image_slots,
+            uav_image_slots: &EMPTY_BITS,
             non_null_slots: &non_null_par,
             buffer_slots: &buf_par,
             instance: None,
@@ -2700,6 +2722,8 @@ mod tests {
         let (buf_words_ptr, buf_words_len, buf_summary_ptr) = buf_par.raw_mut_parts();
         let (non_null_words_ptr, non_null_words_len, non_null_summary_ptr) = non_null_par.raw_mut_parts();
         let (image_words_ptr, image_words_len, image_summary_ptr) = image_slots.raw_mut_parts();
+        let mut uav_img_par = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let (uav_image_words_ptr, uav_image_words_len, uav_image_summary_ptr) = uav_img_par.raw_mut_parts();
         let ctx = FastCommitCtx {
             slot_cache_ptr,
             slot_cache_len,
@@ -2714,6 +2738,9 @@ mod tests {
             image_words_ptr,
             image_words_len,
             image_summary_ptr,
+            uav_image_words_ptr,
+            uav_image_words_len,
+            uav_image_summary_ptr,
             shown0_ptr: std::ptr::null_mut(),
             shown0_len: 0,
             slot_img_ptr: std::ptr::null_mut(),
@@ -2835,6 +2862,7 @@ mod tests {
             partial_min_lod: &partial_min_lod,
             read_hooks: &read_hooks,
             image_slots: &image_slots,
+            uav_image_slots: &EMPTY_BITS,
             non_null_slots: &non_null_slots,
             buffer_slots: &buffer_slots,
             instance: None,
@@ -2944,6 +2972,7 @@ mod tests {
             partial_min_lod: &partial_min_lod,
             read_hooks: &read_hooks,
             image_slots: &image_slots,
+            uav_image_slots: &EMPTY_BITS,
             non_null_slots: &non_null_slots,
             buffer_slots: &buffer_slots,
             instance: None,
@@ -3131,6 +3160,7 @@ mod tests {
             partial_min_lod: &partial_min_lod,
             read_hooks: &read_hooks,
             image_slots: &image_slots,
+            uav_image_slots: &EMPTY_BITS,
             non_null_slots: &non_null_slots,
             buffer_slots: &buffer_slots,
             instance: None,
@@ -3294,6 +3324,7 @@ mod tests {
             partial_min_lod: &partial_min_lod,
             read_hooks: &read_hooks,
             image_slots: &image_slots,
+            uav_image_slots: &EMPTY_BITS,
             non_null_slots: &image_slots,
             buffer_slots: &image_slots,
             instance: None,
@@ -3498,6 +3529,7 @@ mod tests {
                 partial_min_lod: &partial_min_lod,
                 read_hooks: &read_hooks,
                 image_slots: &image_slots,
+                uav_image_slots: &EMPTY_BITS,
                 non_null_slots: &non_null_slots,
                 buffer_slots: &buffer_slots,
                 instance: None,
@@ -3549,6 +3581,8 @@ mod tests {
         let (buf_words_ptr, buf_words_len, buf_summary_ptr) = buffer_slots.raw_mut_parts();
         let (non_null_words_ptr, non_null_words_len, non_null_summary_ptr) = non_null_slots.raw_mut_parts();
         let (image_words_ptr, image_words_len, image_summary_ptr) = image_slots.raw_mut_parts();
+        let mut uav_image_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let (uav_image_words_ptr, uav_image_words_len, uav_image_summary_ptr) = uav_image_slots.raw_mut_parts();
         let ctx = FastCommitCtx {
             slot_cache_ptr,
             slot_cache_len,
@@ -3563,6 +3597,9 @@ mod tests {
             image_words_ptr,
             image_words_len,
             image_summary_ptr,
+            uav_image_words_ptr,
+            uav_image_words_len,
+            uav_image_summary_ptr,
             shown0_ptr: shown0.as_mut_ptr(),
             shown0_len: shown0.len(),
             slot_img_ptr: slot_img.as_mut_ptr(),
@@ -3596,6 +3633,7 @@ mod tests {
             partial_min_lod: &partial_min_lod,
             read_hooks: &read_hooks,
             image_slots: &image_slots,
+            uav_image_slots: &EMPTY_BITS,
             non_null_slots: &non_null_slots,
             buffer_slots: &buffer_slots,
             instance: None,
@@ -3694,6 +3732,7 @@ mod tests {
                 partial_min_lod: &partial_min_lod,
                 read_hooks: &read_hooks,
                 image_slots: &image_slots,
+                uav_image_slots: &EMPTY_BITS,
                 non_null_slots: &non_null_slots,
                 buffer_slots: &buffer_slots,
                 instance: None,
@@ -3755,6 +3794,8 @@ mod tests {
         let (buf_words_ptr, buf_words_len, buf_summary_ptr) = buffer_slots.raw_mut_parts();
         let (non_null_words_ptr, non_null_words_len, non_null_summary_ptr) = non_null_slots.raw_mut_parts();
         let (image_words_ptr, image_words_len, image_summary_ptr) = image_slots.raw_mut_parts();
+        let mut uav_image_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let (uav_image_words_ptr, uav_image_words_len, uav_image_summary_ptr) = uav_image_slots.raw_mut_parts();
         let ctx = FastCommitCtx {
             slot_cache_ptr,
             slot_cache_len,
@@ -3769,6 +3810,9 @@ mod tests {
             image_words_ptr,
             image_words_len,
             image_summary_ptr,
+            uav_image_words_ptr,
+            uav_image_words_len,
+            uav_image_summary_ptr,
             shown0_ptr: shown0.as_mut_ptr(),
             shown0_len: shown0.len(),
             slot_img_ptr: slot_img.as_mut_ptr(),
@@ -3883,11 +3927,14 @@ mod tests {
         let (buf_words_ptr, buf_words_len, buf_summary_ptr) = buf_slots.raw_mut_parts();
         let (non_null_words_ptr, non_null_words_len, non_null_summary_ptr) = nn_slots.raw_mut_parts();
         let (image_words_ptr, image_words_len, image_summary_ptr) = img_slots.raw_mut_parts();
+        let mut uav_img_slots = crate::slotcache::SlotBits::new(heap_slots as u64);
+        let (uav_image_words_ptr, uav_image_words_len, uav_image_summary_ptr) = uav_img_slots.raw_mut_parts();
         let ctx = FastCommitCtx {
             slot_cache_ptr, slot_cache_len, view_addr_ptr, view_addr_len,
             buf_words_ptr, buf_words_len, buf_summary_ptr,
             non_null_words_ptr, non_null_words_len, non_null_summary_ptr,
             image_words_ptr, image_words_len, image_summary_ptr,
+            uav_image_words_ptr, uav_image_words_len, uav_image_summary_ptr,
             shown0_ptr: shown0.as_mut_ptr(), shown0_len: shown0.len(),
             slot_img_ptr: slot_img.as_mut_ptr(), slot_img_len: slot_img.len(),
         };
@@ -3904,5 +3951,171 @@ mod tests {
         let stale = [VIEW_TAG, 0x1234, 0x5678];
         assert_eq!(cache_words_for(stale), stale);
         assert_eq!(cache_words_for([0, 0x1234, 0x5678]), NON_VIEW_WORDS);
+    }
+
+    #[test]
+    fn decode_user_view_addr_distinguishes_rt_nulled_from_zero() {
+        assert_eq!(crate::VulkanBackend::decode_user_view_addr(crate::VulkanBackend::RT_NULLED_VIEW_ADDR), (0, true));
+        assert_eq!(crate::VulkanBackend::decode_user_view_addr(0), (0, false));
+        assert_eq!(crate::VulkanBackend::decode_user_view_addr(0x1_0000_2000), (0x1_0000_2000, false));
+    }
+
+    #[test]
+    fn uav_image_slot_routes_srv_to_texpresharded_and_fast_commit_clears_uav_bit() {
+        use ash::vk::Handle;
+        let heap_start = 0x2_0000_0000u64;
+        let heap_slots = 16u32;
+        let heaps = vec![(heap_start, heap_start + u64::from(heap_slots) * 32, 0u32)];
+
+        let mut slot_cache = crate::slotcache::SlotCache::default();
+        slot_cache.set_fast_heaps(&heaps);
+        let mut view_addr = crate::slotcache::Paged::<u64>::default();
+        view_addr.set_fast_heaps(&heaps);
+        let mut buf_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let mut nn_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let mut img_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let mut uav_img_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let read_hooks = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        img_slots.insert(1);
+        nn_slots.insert(1);
+        uav_img_slots.insert(1);
+        img_slots.insert(2);
+        nn_slots.insert(2);
+        uav_img_slots.insert(2);
+
+        let mut shown0 = vec![0u64; heap_slots as usize];
+        let mut slot_img = vec![0u64; heap_slots as usize];
+        let img2 = ash::vk::Image::from_raw(0x7002);
+        let view2 = ash::vk::ImageView::from_raw(0x8002);
+        let res2 = 0x9002u64;
+        shown0[1] = 0x7001;
+        slot_img[1] = 0x9001;
+        shown0[2] = img2.as_raw();
+        slot_img[2] = res2;
+
+        let mut table = ViewTable::default();
+        table.entries.push((View::Constant { address: 0x4000_0000, size: 64 }, 1));
+        let mut tex_desc = [0u32; 10];
+        tex_desc[1] = 4; // Texture2D
+        tex_desc[4] = 0;
+        tex_desc[5] = 1;
+        table.entries.push((View::Shader { resource: res2, desc: Some(tex_desc) }, 2));
+
+        let mut images = HashMap::default();
+        images.insert(res2, crate::Img {
+            image: img2,
+            mem: ash::vk::DeviceMemory::null(),
+            desc: ResourceDesc { dimension: 3, alignment: 0, width: 64, height: 64, depth_or_array: 1, mips: 1, format: 28, samples: 1, quality: 0, layout: 0, flags: 0 },
+            fmt: ash::vk::Format::R8G8B8A8_UNORM,
+            bpp: 4,
+            layers: 1,
+            mips: 1,
+            depth: false,
+            base: 0,
+        });
+        let mut views = HashMap::default();
+        views.insert(crate::ViewKey {
+            image: img2,
+            ty: ash::vk::ImageViewType::TYPE_2D,
+            fmt: ash::vk::Format::R8G8B8A8_UNORM,
+            mip: 0,
+            mips: 1,
+            layer: 0,
+            layers: 1,
+            min_lod: 0,
+            comps: crate::viewdesc::components(true, &tex_desc, false),
+        }, view2);
+        let mut img_blobs = HashMap::default();
+        img_blobs.insert((0u32, view2.as_raw()), crate::Blob::new(64));
+        let mut known = crate::fx::HashSet::default();
+        known.insert(res2);
+
+        let snap = SlotPrepSnap {
+            slot_cache: slot_cache.snap(),
+            stale_words: &HashMap::default(),
+            table: &table,
+            view_heaps: &heaps,
+            buffers: &HashMap::default(),
+            gone_ids: &EMPTY_GONE,
+            known: &known,
+            placed_ids: &HashMap::default(),
+            targets_at: &std::collections::BTreeMap::new(),
+            held_from: &HashMap::default(),
+            images: &images,
+            views: &views,
+            nulls: &EMPTY_NULLS,
+            partial_min_lod: &std::collections::HashMap::default(),
+            read_hooks: &read_hooks,
+            image_slots: &img_slots,
+            uav_image_slots: &uav_img_slots,
+            non_null_slots: &nn_slots,
+            buffer_slots: &buf_slots,
+            instance: None,
+            phys: ash::vk::PhysicalDevice::null(),
+            heap_slots,
+            strides_cap: u64::from(heap_slots),
+            slot_cache_fast_len: slot_cache.fast_len(),
+            view_addr_fast_len: view_addr.fast_len(),
+            bits_words_len: buf_slots.words_len().min(nn_slots.words_len()).min(img_slots.words_len()).min(uav_img_slots.words_len()),
+            retry_bloom: None,
+            sample_nav: false,
+            sample_az: false,
+            stride_owed_none: true,
+            view_align: 4,
+            texel_align: 4,
+            fast_aside: true,
+            has_strides: false,
+            index_slots: true,
+            min_lod_supported: false,
+            watch_sh_tex_off: true,
+            fresh_images: &EMPTY_FRESH,
+            img_blobs: &img_blobs,
+            slot_img: &slot_img,
+            shown0: &shown0,
+            desc_boff: [0, 0],
+            desc_dsz: [64, 64],
+            desc_cnt: [crate::desc_counts(1_245_184)[0], crate::desc_counts(1_245_184)[1]],
+            paced_set: &EMPTY_GONE,
+            structure_views: &EMPTY_STRUCT_VIEWS,
+            sampler_cache: &EMPTY_SAMPLERS,
+            sampler_heaps: &EMPTY_HEAPS,
+            sampler_size: 32,
+            sampler_epoch_ok: true,
+        };
+
+        let reads = vec![
+            SlotRead { addr: heap_start + 32, words: [VIEW_TAG, 0, 1] },
+            SlotRead { addr: heap_start + 64, words: [VIEW_TAG, 1, 2] },
+        ];
+        let out = slotprep::prepare_slots_chunk(&snap, &reads, 0);
+        assert_eq!(out.fb_buf_hook, 0, "buffer overwrite of non-hooked UAV image slot must stay parallel");
+        assert!(!out.has_deduped);
+        assert_eq!(out.fast_buf_count, 1);
+        assert_eq!(out.fast_tex_count, 0, "SRV overwriting a UAV image slot must route through TexPresharded");
+        assert!(matches!(out.items.as_slice(), [ChunkItem::TexPresharded { fidx: 2, srv: true, .. }]));
+
+        let dedup_out = slotprep::prepare_slots_chunk(&snap, &[SlotRead { addr: heap_start | crate::live::DEDUPED, words: [0; 3] }], 0);
+        assert!(dedup_out.has_deduped);
+
+        let (slot_cache_ptr, slot_cache_len) = slot_cache.fast_mut_ptr();
+        let (view_addr_ptr, view_addr_len) = view_addr.fast_mut_ptr();
+        let (buf_words_ptr, buf_words_len, buf_summary_ptr) = buf_slots.raw_mut_parts();
+        let (non_null_words_ptr, non_null_words_len, non_null_summary_ptr) = nn_slots.raw_mut_parts();
+        let (image_words_ptr, image_words_len, image_summary_ptr) = img_slots.raw_mut_parts();
+        let (uav_image_words_ptr, uav_image_words_len, uav_image_summary_ptr) = uav_img_slots.raw_mut_parts();
+        let ctx = FastCommitCtx {
+            slot_cache_ptr, slot_cache_len, view_addr_ptr, view_addr_len,
+            buf_words_ptr, buf_words_len, buf_summary_ptr,
+            non_null_words_ptr, non_null_words_len, non_null_summary_ptr,
+            image_words_ptr, image_words_len, image_summary_ptr,
+            uav_image_words_ptr, uav_image_words_len, uav_image_summary_ptr,
+            shown0_ptr: shown0.as_mut_ptr(), shown0_len: shown0.len(),
+            slot_img_ptr: slot_img.as_mut_ptr(), slot_img_len: slot_img.len(),
+        };
+        slotprep::commit_fast_parallel(&ctx, &[out], 1);
+        assert!(!uav_img_slots.contains(1), "FastCommit clearing image must clear uav_image_slots");
+        assert!(!img_slots.contains(1));
+        assert!(nn_slots.contains(1));
+        assert!(uav_img_slots.contains(2), "slot 2 awaits TexPresharded main-thread update_img_binding_bits");
     }
 }

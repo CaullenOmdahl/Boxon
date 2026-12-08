@@ -742,14 +742,13 @@ impl VulkanBackend {
                     Some(&k) if k.0 == resource => self.twins.get(&k).map(|t| t.image),
                     _ => self.images.get(&resource).map(|i| i.image),
                 };
-                // Before `hold_new`: a slot held null now shows the image later without a write.
-                self.texback_slot(index, (!srv).then_some(resource));
                 // An image made while earlier batches may still run shows only once they ran
                 // (devlost-3, `hold_new`; boxon-gpu-vk show_new_later): keep prior SRV or null until then.
-                if self.hold_new_keep_prev(v.addr, index, im, prev_srv) {
+                if self.hold_new_keep_prev(v.addr, index, im, prev_srv, srv, resource) {
                     self.pf_count("be:   hold_new held a new image's slot (count only)");
                     return Exit::Own("hold_new: uncached there, written again once the GPU passed the batches sent before the image (arena.later)");
                 }
+                self.texback_slot(index, (!srv).then_some(resource));
                 if let Some(was_uav) = prev_img_binding {
                     let vacated = usize::from(was_uav);
                     if (srv && was_uav) || (!srv && !was_uav) {
@@ -759,7 +758,6 @@ impl VulkanBackend {
                 }
                 if !srv {
                     self.uav_image_slots.insert(index);
-                    self.read_hooks.insert(index);
                 }
                 let blob = self.img_blob(binding, view);
                 self.queue_desc(binding, index, &blob);
@@ -1102,7 +1100,6 @@ impl VulkanBackend {
             if clamped {
                 self.min_lod_views += 1;
             }
-            self.texback_slot(index, (!srv).then_some(resource));
             self.finish_resolved_tex_write(addr, index, srv, prev_had_img, resource, image, view, known_placed);
             return Some(true);
         }
@@ -1119,8 +1116,7 @@ impl VulkanBackend {
         if clamped {
             self.min_lod_views += 1;
         }
-        self.texback_slot(index, (!srv).then_some(resource));
-        if self.hold_new_keep_prev(addr, index, Some(image), prev_srv) {
+        if self.hold_new_keep_prev(addr, index, Some(image), prev_srv, srv, resource) {
             self.unpin_prev_srv(prev_srv);
             if prev_srv.is_none() && prev_had_img && self.image_slots.remove(index) {
                 self.slot_set(index, None);
@@ -1334,12 +1330,15 @@ impl VulkanBackend {
     /// raw twin).
     pub(crate) fn write_null_slot(&mut self, index: u32) {
         self.uav_image_slots.remove(index);
+        self.texback_slot(index, None);
         if self.image_slots.contains(index) {
             self.show_image(index, None);
         }
-        // Its copy of an unaligned view, if any, is no longer shown here.
-        if self.read_hooks.contains(index) && !self.exact.is_empty() {
-            self.exact.detach(index, self.serial + 1);
+        if self.read_hooks.remove(index) {
+            self.twin_slots.remove(&index);
+            if !self.exact.is_empty() {
+                self.exact.detach(index, self.serial + 1);
+            }
         }
         let zero_stride = self.stride_owed == Some(index) && self.strides.is_some();
         if zero_stride {

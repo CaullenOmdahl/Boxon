@@ -93,12 +93,16 @@ impl crate::VulkanBackend {
                     }
                     k @ (0x101 | 0x102) => {
                         let t = self.rec.root_table(stage, u.slot).unwrap_or(0);
-                        let a = self.view_addr.get(t + u64::from(u.dword) * 4);
+                        let (a, rt_nulled) = Self::decode_user_view_addr(self.view_addr.get(t + u64::from(u.dword) * 4));
                         // Address 0 handed to a shader: it reads title address 0 (boxon-gpu-vk
                         // `host_word` gives 0 too, and warns).
                         if a == 0 && k == 0x101 {
                             let pipe = self.rec.cur_pipeline;
-                            self.fail("address 0 handed to the GPU: view address (user word 0x101)", || format!("pipeline {pipe:#x} table {t:#x} dword {}", u.dword));
+                            if rt_nulled {
+                                self.note("view address 0 from nulled structure view (BOXON_RT=0)", || format!("pipeline {pipe:#x} table {t:#x} dword {}", u.dword));
+                            } else {
+                                self.fail("address 0 handed to the GPU: view address (user word 0x101)", || format!("pipeline {pipe:#x} table {t:#x} dword {}", u.dword));
+                            }
                         }
                         if k == 0x101 { a as u32 } else { (a >> 32) as u32 }
                     }

@@ -143,6 +143,9 @@ pub struct Arena {
     /// Images made while batches submitted before them may still run: image -> the renderer serial
     /// when made (`made`, `VulkanBackend::hold_new`).
     fresh: std::collections::HashMap<vk::Image, u64>,
+    /// Subset of `fresh` images whose backing VkDeviceMemory block itself is still unready
+    /// (`Got::FreshPiece` or `own_memory`): image -> block readiness serial (`#201`).
+    fresh_mem: std::collections::HashMap<vk::Image, u64>,
     /// Title slot addresses held back by `hold_new`, with the serial the GPU must pass first.
     later: Vec<(u64, u64)>,
     /// Deduplication set for `later` so repeated uncached writes do not push duplicate retry entries (#203).
@@ -217,6 +220,15 @@ impl Arena {
     /// Image `image` was made with the renderer at `serial`: batches up to it may still run.
     pub fn made(&mut self, image: vk::Image, serial: u64) {
         self.fresh.insert(image, serial);
+    }
+
+    /// Records an image whose backing memory block itself requires `done >= mem_ready` before
+    /// GPU access (`Got::FreshPiece` or `own_memory`), alongside draw-serial freshness (#201).
+    pub fn made_unready(&mut self, image: vk::Image, draw_serial: u64, mem_ready: u64) {
+        self.fresh.insert(image, draw_serial.max(mem_ready));
+        if mem_ready > 0 {
+            self.fresh_mem.insert(image, mem_ready);
+        }
     }
 
     /// Image `image` was made while batches up to its serial may still run (`made`).
@@ -764,7 +776,9 @@ impl crate::VulkanBackend {
         };
         self.pf("img:    of which memory of its own (vkAllocateMemory)", t0);
         if self.live {
-            self.arena.made(image, self.last_draw_serial);
+            let b_ready = self.serial + 1;
+            self.arena.made_unready(image, self.last_draw_serial, b_ready);
+            let _ = self.record_setup(|_, _| {});
         }
         Ok(mem)
     }
@@ -798,34 +812,59 @@ impl crate::VulkanBackend {
     /// Like [`Self::hold_new_keep_prev`], falling back to writing a null descriptor.
     #[allow(dead_code)]
     pub(crate) fn hold_new(&mut self, addr: u64, index: u32, image: Option<vk::Image>) -> bool {
-        self.hold_new_keep_prev(addr, index, image, None)
+        self.hold_new_keep_prev(addr, index, image, None, true, 0)
     }
 
     /// Holds back showing a freshly made image while earlier batches are still in flight. When
     /// `prev_img` is a valid previously-shown SRV image for the same slot, preserves the prior
     /// descriptor view and keeps `prev_img` alive instead of flashing null for 1+ frames.
+    ///
+    /// // INVARIANT (#201, #101, #192): Never overwrite `dbuf0` in place while `done_serial < gate`
+    /// // (an in-flight batch would read `VK_IMAGE_LAYOUT_UNDEFINED` or unmapped GPUVM pages), and
+    /// // never null stateful GPU-written targets/UAVs (`!srv` or `(desc.flags & 7) != 0`). Wait for
+    /// // `gate` once so `B_prev` finishes before binding, while keeping streamed asset SRVs
+    /// // (`srv && (desc.flags & 7) == 0`) 100% non-blocking.
     pub(crate) fn hold_new_keep_prev(
         &mut self,
         addr: u64,
         index: u32,
         image: Option<vk::Image>,
         prev_img: Option<vk::Image>,
+        srv: bool,
+        resource: u64,
     ) -> bool {
         let Some(&made) = image.and_then(|i| self.arena.fresh.get(&i)) else { return false };
-        if made == 0 || self.done_serial >= made {
+        let mem_ready = image.and_then(|i| self.arena.fresh_mem.get(&i).copied()).unwrap_or(0);
+        let gate = made.max(mem_ready);
+        if gate == 0 || self.done_serial >= gate {
             return false;
         }
         let done = self.refresh_done_serial();
-        if done >= made {
+        if done >= gate {
+            return false;
+        }
+        let is_gpu_target_or_uav = resource != 0
+            && self.images.get(&resource).is_some_and(|img| (img.desc.flags & 7) != 0);
+        if hold_new_needs_sync_bind(srv, is_gpu_target_or_uav)
+            && self.wait_fresh(gate, "stateful target/uav waited for in-flight batch before descriptor bind (#201)")
+        {
+            self.refresh_done_serial();
+            if let Some(i) = image {
+                self.arena.fresh.remove(&i);
+                self.arena.fresh_mem.remove(&i);
+            }
+            if self.arena.later_set.remove(&addr) {
+                self.arena.later.retain(|&(a, _)| a != addr);
+            }
             return false;
         }
         if let Some(prev) = prev_img.filter(|&p| Some(p) != image && !self.arena.fresh.contains_key(&p)) {
             self.show_image(index, Some(prev));
             if self.arena.later_set.insert(addr) {
                 self.note("slot of an image made while batches sent before it ran: kept previous image until they ran", || format!("{addr:#x}"));
-                self.arena.later.push((addr, made));
+                self.arena.later.push((addr, gate));
             } else if let Some((_, s)) = self.arena.later.iter_mut().find(|(a, _)| *a == addr) {
-                *s = (*s).max(made);
+                *s = (*s).max(gate);
             }
         } else {
             if self.non_null_slots.contains(index)
@@ -837,14 +876,25 @@ impl crate::VulkanBackend {
             }
             if self.arena.later_set.insert(addr) {
                 self.note("slot of an image made while batches sent before it ran: null until they ran (boxon-gpu-vk show_new_later)", || format!("{addr:#x}"));
-                self.arena.later.push((addr, made));
+                self.arena.later.push((addr, gate));
             } else if let Some((_, s)) = self.arena.later.iter_mut().find(|(a, _)| *a == addr) {
-                *s = (*s).max(made);
+                *s = (*s).max(gate);
             }
         }
         self.uncache.push(addr);
         true
     }
+}
+
+/// Returns `true` when an image descriptor write targets a stateful GPU-written binding
+/// (`!srv` or `(desc.flags & 7) != 0`) that must sync on `gate` and bind immediately rather than
+/// being held null across batches (#201).
+#[inline(always)]
+pub(crate) fn hold_new_needs_sync_bind(srv: bool, is_gpu_target_or_uav: bool) -> bool {
+    !srv || is_gpu_target_or_uav
+}
+
+impl crate::VulkanBackend {
 
     /// The slots to write again at this Execute: paced `index_slots` placed-image slots (at most
     /// once per present), `retry_slots`, those `hold_new` held whose batches have run (`hold_new`
@@ -866,6 +916,7 @@ impl crate::VulkanBackend {
         }
         self.retry_slots.extend(ripe.into_iter().map(|(addr, _)| addr));
         self.arena.fresh.retain(|_, s| *s > done);
+        self.arena.fresh_mem.retain(|_, s| *s > done);
         let retry = std::mem::take(&mut self.retry_slots);
         self.count_remade(crate::remade::Why::Retry, retry.len());
         retry
@@ -908,7 +959,7 @@ impl crate::VulkanBackend {
                         }
                         self.arena.made(image, self.last_draw_serial);
                     } else {
-                        self.arena.made(image, self.last_draw_serial.max(b_ready));
+                        self.arena.made_unready(image, self.last_draw_serial, b_ready);
                         if b_ready > self.serial {
                             let _ = self.record_setup(|_, _| {});
                         }
@@ -1177,5 +1228,26 @@ mod tests {
         // VRAM block (ty == 0) was freed under high_pressure; 1 GTT block (ty == 1) was kept.
         assert_eq!(a.usage_where(|ty| ty == 0).0, 0);
         assert_eq!(a.usage_where(|ty| ty == 1).0, 1);
+    }
+
+    #[test]
+    fn hold_new_needs_sync_bind_gates_only_non_target_srvs() {
+        use ash::vk::Handle;
+        assert!(hold_new_needs_sync_bind(false, false));
+        assert!(hold_new_needs_sync_bind(true, true));
+        assert!(!hold_new_needs_sync_bind(true, false));
+
+        let mut a = Arena::default();
+        let img_ready = vk::Image::from_raw(501);
+        let img_unready = vk::Image::from_raw(502);
+        a.made(img_ready, 10);
+        a.made_unready(img_unready, 10, 12);
+        assert_eq!(a.fresh.get(&img_ready), Some(&10));
+        assert_eq!(a.fresh_mem.get(&img_ready), None);
+        assert_eq!(a.fresh.get(&img_unready), Some(&12));
+        assert_eq!(a.fresh_mem.get(&img_unready), Some(&12));
+        a.fresh.retain(|_, s| *s > 12);
+        a.fresh_mem.retain(|_, s| *s > 12);
+        assert!(a.fresh.is_empty() && a.fresh_mem.is_empty());
     }
 }

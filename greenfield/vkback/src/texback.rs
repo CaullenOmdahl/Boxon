@@ -41,12 +41,21 @@
 
 use crate::*;
 
-/// INVARIANT (#32): Heightfield/simulation UAV writeback kinds (`256x256f41`, `256x256f16`,
-/// `64x64f16`, `128x128f36`) remain unconditional — never gate CPU-read water/physics readbacks behind opt-in toggles.
+/// INVARIANT (#32, #201): Heightfield/simulation UAV writeback kinds (`256x256f41`, `256x256f16`,
+/// `256x256f2`, `256x256f10`, `64x64f16`, `128x128f36`) remain unconditional — never gate CPU-read
+/// water/physics readbacks behind opt-in toggles, and keep Series S vs Series X XOR tiling matching
+/// the active console profile.
 /// The kinds written back: (width, height, DXGI format). The D3D12 path's default
-/// (`"256x256f41,256x256f16,64x64f16,128x128f36"`, texback.rs `kinds`): those boxon-gpu-vk's read
-/// watch found the title's CPU code reading (R32_FLOAT, R32G32_FLOAT, R16G16_UINT).
-const KINDS: [(u64, u32, u32); 4] = [(256, 256, 41), (256, 256, 16), (64, 64, 16), (128, 128, 36)];
+/// (`"256x256f41,256x256f16,64x64f16,128x128f36"`, texback.rs `kinds`) plus the 256x256
+/// `R32G32B32A32_FLOAT` (`2`) and `R16G16B16A16_FLOAT` (`10`) shallow-water simulation UAVs.
+const KINDS: [(u64, u32, u32); 6] = [
+    (256, 256, 41),
+    (256, 256, 16),
+    (256, 256, 2),
+    (256, 256, 10),
+    (64, 64, 16),
+    (128, 128, 36),
+];
 
 /// One texture's write-back, built on its first use and kept with the image.
 struct Job {
@@ -142,7 +151,7 @@ fn xor27_mip0_runs(
     if s0.row_bytes != want_row || info.contents_bytes < s0.size {
         return None;
     }
-    let rx = boxon_formats::xor::RenderXor::new(false, bpp, s0.width, s0.height)?;
+    let rx = boxon_formats::xor::RenderXor::new(frame::tiling::series_s_tiling(), bpp, s0.width, s0.height)?;
     let layout = frame::tiling::Layout::new(&frame::tiling::Desc {
         dimension: frame::tiling::Dimension::Tex2d,
         width: s0.width,
@@ -389,11 +398,35 @@ mod tests {
         let d = |width, height, format| ResourceDesc { dimension: 3, alignment: 0, width, height, depth_or_array: 1, mips: 1, format, samples: 1, quality: 0, layout: 0, flags: 4 };
         assert!(wanted(&d(256, 256, 41)));
         assert!(wanted(&d(256, 256, 16)));
+        assert!(wanted(&d(256, 256, 2)));
+        assert!(wanted(&d(256, 256, 10)));
         assert!(wanted(&d(1920, 1080, 87)));
         assert!(wanted(&d(512, 288, 28)));
         assert!(!wanted(&d(3840, 2160, 10)));
-        assert!(!wanted(&d(256, 256, 2)));
+        assert!(!wanted(&d(1024, 1024, 2)));
         assert!(!wanted(&ResourceDesc { samples: 4, ..d(256, 256, 41) }));
+    }
+
+    #[test]
+    fn rgba32f_uav_and_series_s_tiling_produce_distinct_xor_runs() {
+        let desc2 = ResourceDesc { dimension: 3, alignment: 0, width: 256, height: 256, depth_or_array: 1, mips: 1, format: 2, samples: 1, quality: 0, layout: 0x100 | 27, flags: 4 };
+        let info2 = TextureInfo::build(TexKey::Object(0x9001), desc2, Some(0x1_0000_0000), None, 1).expect("rgba32f info");
+        let (_, tiled2) = texback_destination(&info2).expect("destination");
+        let runs2 = info2.detile_runs().expect("256x256 fmt 2 Xor(27) detile runs");
+        assert_eq!(runs2.iter().map(|r| r[2]).sum::<u64>(), 256 * 256 * 16);
+        assert!(runs2.iter().all(|r| r[0] % 4 == 0 && r[1] % 4 == 0 && r[2] % 4 == 0 && r[0] + r[2] <= tiled2));
+
+        // INVARIANT (#201): toggling Series S vs Series X switches SW_64KB_R_X pipe/bank XOR offsets.
+        let desc4 = ResourceDesc { dimension: 3, alignment: 0, width: 256, height: 256, depth_or_array: 1, mips: 1, format: 41, samples: 1, quality: 0, layout: 0x100 | 27, flags: 4 };
+        frame::tiling::set_series_s_tiling(false);
+        let sx = TextureInfo::build(TexKey::Object(0x9002), desc4, Some(0x1_0000_0000), None, 1).unwrap().detile_runs().unwrap();
+        frame::tiling::set_series_s_tiling(true);
+        let ss = TextureInfo::build(TexKey::Object(0x9002), desc4, Some(0x1_0000_0000), None, 1).unwrap().detile_runs().unwrap();
+        frame::tiling::set_series_s_tiling(false);
+        // Element (8, 0) lands at y=0, x=8 -> offset 0x2000 (Series X) vs 0x800 (Series S).
+        let x8_sx = sx.iter().find(|r| r[1] == 8 * 4).map(|r| r[0]).unwrap();
+        let x8_ss = ss.iter().find(|r| r[1] == 8 * 4).map(|r| r[0]).unwrap();
+        assert_eq!((x8_sx, x8_ss), (0x2000, 0x800));
     }
 
     #[test]
@@ -439,5 +472,18 @@ mod tests {
         let total: u64 = runs.iter().map(|r| r[2]).sum();
         assert_eq!(total, 512 * 512 * 4);
         assert!(runs.iter().all(|r| r[0] % 4 == 0 && r[1] % 4 == 0 && r[2] % 4 == 0 && r[0] + r[2] <= tiled_bytes && r[1] < (1 << 32)));
+    }
+
+    #[test]
+    fn write_null_slot_disarms_texback_and_finish_arms_after_hold_new() {
+        let slotwrite = include_str!("slotwrite.rs");
+        let null_from = slotwrite.find("pub(crate) fn write_null_slot(").unwrap();
+        let null_to = slotwrite[null_from..].find("pub(crate) fn slot_addr_of_heaps(").unwrap() + null_from;
+        assert!(slotwrite[null_from..null_to].contains("self.texback_slot(index, None);"), "write_null_slot must disarm texback_slot (#201)");
+
+        let bufview = include_str!("bufview.rs");
+        let fin_from = bufview.find("pub(crate) fn finish_resolved_tex_write(").unwrap();
+        let fin_to = bufview[fin_from..].find("pub(crate) fn write_buffer_view(").unwrap() + fin_from;
+        assert!(bufview[fin_from..fin_to].contains("self.texback_slot(index, (!srv).then_some(resource));"));
     }
 }

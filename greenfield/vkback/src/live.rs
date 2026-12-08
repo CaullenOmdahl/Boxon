@@ -648,7 +648,7 @@ impl Live {
                 // submission (`resync_title_writes`, slots picked by index: no table read names
                 // them), as the D3D12 path's sync_heaps does.
                 self.be.index_slots_begin();
-                self.slot_reads(slots, seq);
+                self.slot_reads_coalesced(slots, seq, true);
                 // Slots written again from title memory (`Live::retry_slot_reads`).
                 let retry = self.retry_slot_reads();
                 self.stats.slots_retried += retry.len() as u64;
