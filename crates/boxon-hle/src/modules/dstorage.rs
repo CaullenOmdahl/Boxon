@@ -1273,7 +1273,6 @@ fn file_read_gate() -> &'static FileReadGate {
     static GATE: OnceLock<FileReadGate> = OnceLock::new();
     GATE.get_or_init(|| {
         let limit = boxon_core::env::var("BOXON_DSTORAGE_FILE_READS")
-            .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(0);
         FileReadGate::new(limit)
