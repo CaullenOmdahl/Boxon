@@ -320,6 +320,18 @@ fn can_fast_commit(snap: &SlotPrepSnap<'_>, addr: u64, idx: u32, cache_fast: boo
 }
 
 #[inline(always)]
+fn record_clear_img_deltas(snap: &SlotPrepSnap<'_>, out: &mut ChunkOut, idx: u32) {
+    let old_raw = snap.shown0[idx as usize];
+    if old_raw != 0 {
+        out.tex_img_deltas.push((old_raw, 0));
+    }
+    let old_res = snap.slot_img[idx as usize];
+    if old_res != 0 {
+        out.tex_res_deltas.push((old_res, 0, idx));
+    }
+}
+
+#[inline(always)]
 pub(super) fn fast_commit_shard(idx: u32) -> usize {
     ((idx >> 12) as usize) & (COMMIT_SHARDS - 1)
 }
@@ -357,13 +369,7 @@ fn try_push_null(
                 NullKind::GoneBuf => (true, cache_words_for(words), 0, 0),
             };
             if sample_ok {
-                out.fast_commits[fast_commit_shard(idx)].push(FastCommit {
-                    fidx: idx,
-                    op: 3,
-                    words: cw,
-                    buf_addr: 0,
-                    resource: 0,
-                });
+                out.fast_commits[fast_commit_shard(idx)].push(FastCommit { fidx: idx, op: 3, words: cw, buf_addr: 0, resource: 0 });
                 out.fast_null_count += 1;
                 out.fast_nav_count += add_nav;
                 out.fast_az_count += add_az;
@@ -378,20 +384,18 @@ fn try_push_null(
         let zero_stride = snap.buffer_slots.contains(idx) && snap.has_strides;
         sharded[(idx as usize) & (crate::descjob::DESC_SHARDS - 1)]
             .push(crate::descjob::Job::Null { index: idx, zero_stride });
-        if !has_img && can_fast_commit(snap, addr, idx, cache_fast, false) {
+        let img_bounds_ok = !has_img || ((idx as usize) < snap.shown0.len() && (idx as usize) < snap.slot_img.len());
+        if img_bounds_ok && can_fast_commit(snap, addr, idx, cache_fast, false) {
             let (sample_ok, cw, add_nav, add_az) = match kind {
                 NullKind::NotAView => (!snap.sample_nav, NON_VIEW_WORDS, 1, 0),
                 NullKind::AddrZero(_) => (!snap.sample_az, words, 0, 1),
                 NullKind::GoneBuf => (true, cache_words_for(words), 0, 0),
             };
             if sample_ok {
-                out.fast_commits[fast_commit_shard(idx)].push(FastCommit {
-                    fidx: idx,
-                    op: 2,
-                    words: cw,
-                    buf_addr: 0,
-                    resource: 0,
-                });
+                if has_img {
+                    record_clear_img_deltas(snap, out, idx);
+                }
+                out.fast_commits[fast_commit_shard(idx)].push(FastCommit { fidx: idx, op: 2, words: cw, buf_addr: 0, resource: u64::from(has_img) });
                 out.fast_null_count += 1;
                 out.fast_nav_count += add_nav;
                 out.fast_az_count += add_az;
@@ -489,13 +493,7 @@ fn push_tex_item(
             && old_res == resource
             && old_raw == raw_img
         {
-            out.fast_commits[fast_commit_shard(idx)].push(FastCommit {
-                fidx: idx,
-                op: 4,
-                words,
-                buf_addr: 0,
-                resource: 0,
-            });
+            out.fast_commits[fast_commit_shard(idx)].push(FastCommit { fidx: idx, op: 4, words, buf_addr: 0, resource: 0 });
             out.fast_tex_count += 1;
             return;
         }
@@ -505,13 +503,7 @@ fn push_tex_item(
             && (idx as usize) < snap.slot_img.len()
         {
             let new_res = if known_placed { resource } else { 0 };
-            out.fast_commits[fast_commit_shard(idx)].push(FastCommit {
-                fidx: idx,
-                op: 5,
-                words,
-                buf_addr: raw_img,
-                resource: new_res,
-            });
+            out.fast_commits[fast_commit_shard(idx)].push(FastCommit { fidx: idx, op: 5, words, buf_addr: raw_img, resource: new_res });
             if old_raw != raw_img {
                 out.tex_img_deltas.push((old_raw, raw_img));
             }
@@ -586,14 +578,12 @@ fn push_buf_job(
         },
     ));
     *buf_count += 1;
-    if !clear_img && can_fast_commit(snap, addr, idx, cache_fast, true) {
-        out.fast_commits[fast_commit_shard(idx)].push(FastCommit {
-            fidx: idx,
-            op: if cbv { 0 } else { 1 },
-            words,
-            buf_addr,
-            resource: 0,
-        });
+    let img_bounds_ok = !clear_img || ((idx as usize) < snap.shown0.len() && (idx as usize) < snap.slot_img.len());
+    if img_bounds_ok && can_fast_commit(snap, addr, idx, cache_fast, true) {
+        if clear_img {
+            record_clear_img_deltas(snap, out, idx);
+        }
+        out.fast_commits[fast_commit_shard(idx)].push(FastCommit { fidx: idx, op: if cbv { 0 } else { 1 }, words, buf_addr, resource: u64::from(clear_img) });
         out.fast_buf_count += 1;
     } else {
         items.push(ChunkItem::Buf { addr, fidx: idx, cache_fast, words, buf_addr, cbv, clear_img });
@@ -1430,12 +1420,9 @@ fn apply_fast_commit_shard(ctx: &FastCommitCtx, chunks: &[ChunkOut], shard: usiz
                         crate::slotcache::SlotBits::remove_raw_disjoint(ctx.buf_words_ptr, ctx.buf_summary_ptr, fc.fidx);
                         crate::slotcache::SlotBits::remove_raw_disjoint(ctx.non_null_words_ptr, ctx.non_null_summary_ptr, fc.fidx);
                     }
-                    4 => {
-                        crate::slotcache::SlotBits::insert_raw_disjoint(ctx.non_null_words_ptr, ctx.non_null_summary_ptr, fc.fidx);
-                    }
+                    4 => crate::slotcache::SlotBits::insert_raw_disjoint(ctx.non_null_words_ptr, ctx.non_null_summary_ptr, fc.fidx),
                     5 => {
-                        debug_assert!(i < ctx.shown0_len && i < ctx.slot_img_len);
-                        debug_assert!(((fc.fidx >> 6) as usize) < ctx.image_words_len);
+                        debug_assert!(i < ctx.shown0_len && i < ctx.slot_img_len && ((fc.fidx >> 6) as usize) < ctx.image_words_len);
                         crate::slotcache::SlotBits::remove_raw_disjoint(ctx.buf_words_ptr, ctx.buf_summary_ptr, fc.fidx);
                         crate::slotcache::SlotBits::insert_raw_disjoint(ctx.non_null_words_ptr, ctx.non_null_summary_ptr, fc.fidx);
                         crate::slotcache::SlotBits::insert_raw_disjoint(ctx.image_words_ptr, ctx.image_summary_ptr, fc.fidx);
@@ -1443,6 +1430,12 @@ fn apply_fast_commit_shard(ctx: &FastCommitCtx, chunks: &[ChunkOut], shard: usiz
                         *ctx.slot_img_ptr.add(i) = fc.resource;
                     }
                     _ => {}
+                }
+                if fc.op <= 2 && fc.resource != 0 {
+                    debug_assert!(i < ctx.shown0_len && i < ctx.slot_img_len && ((fc.fidx >> 6) as usize) < ctx.image_words_len);
+                    crate::slotcache::SlotBits::remove_raw_disjoint(ctx.image_words_ptr, ctx.image_summary_ptr, fc.fidx);
+                    *ctx.shown0_ptr.add(i) = 0;
+                    *ctx.slot_img_ptr.add(i) = 0;
                 }
                 crate::slotcache::Paged::write_fast_raw(ctx.slot_cache_ptr, i, fc.words);
             }

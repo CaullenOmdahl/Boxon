@@ -424,7 +424,6 @@ impl Live {
                         } else {
                             self.be.buffer_slots.insert(fidx);
                         }
-                        self.be.buffer_slots.remove(fidx);
                         self.be.non_null_slots.insert(fidx);
                         batched_bufs += 1;
                         if !retry_empty {
@@ -2795,19 +2794,24 @@ mod tests {
             &[
                 SlotRead { addr: heap_start + 32, words: w_srv }, // slot 1: new slot -> TexPresharded
                 SlotRead { addr: heap_start + 64, words: w_srv }, // slot 2: matching slot_img+shown0 -> FastCommit op=4
-                SlotRead { addr: heap_start + 96, words: w_bad }, // slot 3: image_slots set -> NullPresharded clear_img=true
+                SlotRead { addr: heap_start + 96, words: w_bad }, // slot 3: image_slots set -> FastCommit op=2 (resource=1)
             ],
             0,
         );
         assert_eq!(out.tex_count, 2);
         assert_eq!(out.fast_tex_count, 1);
-        assert_eq!(out.items.len(), 2);
+        assert_eq!(out.fast_null_count, 1);
+        assert_eq!(out.items.len(), 1);
         assert!(matches!(out.items[0], ChunkItem::TexPresharded { fidx: 1, .. }));
-        assert!(matches!(out.items[1], ChunkItem::NullPresharded { fidx: 3, clear_img: true, .. }));
         assert!(matches!(
             out.fast_commits[fast_commit_shard(2)].as_slice(),
-            [FastCommit { fidx: 2, op: 4, .. }]
+            [
+                FastCommit { fidx: 2, op: 4, .. },
+                FastCommit { fidx: 3, op: 2, resource: 1, .. }
+            ]
         ));
+        assert_eq!(out.tex_img_deltas, vec![(img_handle.as_raw(), 0)]);
+        assert_eq!(out.tex_res_deltas, vec![(res_id, 0, 3)]);
     }
 
     #[test]
@@ -3546,5 +3550,154 @@ mod tests {
         let out_paced = prepare_slots_chunk(&snap_paced, &[SlotRead { addr: heap_start + 32, words: placed_w }], 0);
         assert_eq!(out_paced.fast_tex_count, 0);
         assert!(matches!(out_paced.items.as_slice(), [ChunkItem::TexPresharded { fidx: 1, .. }]));
+    }
+
+    #[test]
+    fn slotprep_tex_to_buf_and_tex_to_null_fast_commit_clears_image_state() {
+        let heap_start = 0x1_0000_0000u64;
+        let heap_slots = 16u32;
+        let heap_end = heap_start + u64::from(heap_slots) * 32;
+        let mut slot_cache = crate::slotcache::SlotCache::default();
+        slot_cache.set_fast_range(heap_start, heap_end);
+        let mut view_addr = crate::slotcache::Paged::<u64>::default();
+        view_addr.set_fast_ranges(&[(heap_start, heap_end)]);
+
+        let mut typed_desc = [0u32; 10];
+        typed_desc[0] = 42;
+        typed_desc[1] = 1;
+        typed_desc[4] = 4;
+        typed_desc[6] = 8;
+        let mut table = ViewTable::default();
+        table.entries.push((View::Shader { resource: 0xBEEF, desc: Some(typed_desc) }, 1));
+        let mut buffers = HashMap::default();
+        buffers.insert(0xBEEFu64, (0x5000_0000u64, 512u64));
+        let mut known = crate::fx::HashSet::default();
+        known.insert(0xBEEFu64);
+
+        let mut image_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let mut non_null_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let mut buffer_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        image_slots.insert(1);
+        image_slots.insert(2);
+        non_null_slots.insert(1);
+        non_null_slots.insert(2);
+        let mut slot_img = vec![0u64, 0xAAAA, 0xBBBB, 0];
+        let mut shown0 = vec![0u64, 0x1111, 0x2222, 0];
+
+        let view_heaps = vec![(heap_start, heap_end)];
+        let read_hooks = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let stale_words = HashMap::default();
+        let placed_ids = HashMap::default();
+        let targets_at = std::collections::BTreeMap::new();
+        let held_from = HashMap::default();
+        let partial_min_lod = std::collections::HashMap::new();
+        let images = HashMap::default();
+        let views = HashMap::default();
+        let out = {
+            let snap = SlotPrepSnap {
+                slot_cache: slot_cache.snap(),
+                stale_words: &stale_words,
+                table: &table,
+                view_heaps: &view_heaps,
+                buffers: &buffers,
+                gone_ids: &EMPTY_GONE,
+                known: &known,
+                placed_ids: &placed_ids,
+                targets_at: &targets_at,
+                held_from: &held_from,
+                images: &images,
+                views: &views,
+                nulls: &EMPTY_NULLS,
+                partial_min_lod: &partial_min_lod,
+                read_hooks: &read_hooks,
+                image_slots: &image_slots,
+                non_null_slots: &non_null_slots,
+                buffer_slots: &buffer_slots,
+                instance: None,
+                phys: ash::vk::PhysicalDevice::null(),
+                heap_slots,
+                strides_cap: u64::from(heap_slots),
+                slot_cache_fast_len: heap_slots as usize,
+                view_addr_fast_len: heap_slots as usize,
+                bits_words_len: 1,
+                retry_bloom: None,
+                sample_nav: false,
+                sample_az: false,
+                stride_owed_none: true,
+                view_align: 4,
+                texel_align: 4,
+                fast_aside: true,
+                has_strides: false,
+                index_slots: true,
+                min_lod_supported: false,
+                watch_sh_tex_off: true,
+                fresh_images: &EMPTY_FRESH,
+                img_blobs: &EMPTY_BLOBS,
+                slot_img: &slot_img,
+                shown0: &shown0,
+                desc_boff: [0, 0],
+                desc_dsz: [32, 32],
+                desc_cnt: [crate::desc_counts(1_245_184)[0], crate::desc_counts(1_245_184)[1]],
+                paced_set: &EMPTY_GONE,
+                structure_views: &EMPTY_STRUCT_VIEWS,
+                sampler_cache: &EMPTY_SAMPLERS,
+                sampler_heaps: &EMPTY_HEAPS,
+                sampler_size: 32,
+                sampler_epoch_ok: true,
+            };
+            prepare_slots_chunk(
+                &snap,
+                &[
+                    SlotRead { addr: heap_start + 32, words: [VIEW_TAG, 0, 1] }, // slot 1: Tex -> Buf
+                    SlotRead { addr: heap_start + 64, words: [0x3f80_0000, 0, 0] }, // slot 2: Tex -> Null
+                ],
+                0,
+            )
+        };
+        assert!(out.items.is_empty(), "Tex -> Buf and Tex -> Null should fold into FastCommit");
+        assert_eq!(out.fast_buf_count, 1);
+        assert_eq!(out.fast_null_count, 1);
+        assert_eq!(out.tex_img_deltas, vec![(0x1111, 0), (0x2222, 0)]);
+        assert_eq!(out.tex_res_deltas, vec![(0xAAAA, 0, 1), (0xBBBB, 0, 2)]);
+        assert!(matches!(
+            out.fast_commits[fast_commit_shard(1)].as_slice(),
+            [
+                FastCommit { fidx: 1, op: 1, resource: 1, .. },
+                FastCommit { fidx: 2, op: 2, resource: 1, .. }
+            ]
+        ));
+
+        let (slot_cache_ptr, slot_cache_len) = slot_cache.fast_mut_ptr();
+        let (view_addr_ptr, view_addr_len) = view_addr.fast_mut_ptr();
+        let (buf_words_ptr, buf_words_len, buf_summary_ptr) = buffer_slots.raw_mut_parts();
+        let (non_null_words_ptr, non_null_words_len, non_null_summary_ptr) = non_null_slots.raw_mut_parts();
+        let (image_words_ptr, image_words_len, image_summary_ptr) = image_slots.raw_mut_parts();
+        let ctx = FastCommitCtx {
+            slot_cache_ptr,
+            slot_cache_len,
+            view_addr_ptr,
+            view_addr_len,
+            buf_words_ptr,
+            buf_words_len,
+            buf_summary_ptr,
+            non_null_words_ptr,
+            non_null_words_len,
+            non_null_summary_ptr,
+            image_words_ptr,
+            image_words_len,
+            image_summary_ptr,
+            shown0_ptr: shown0.as_mut_ptr(),
+            shown0_len: shown0.len(),
+            slot_img_ptr: slot_img.as_mut_ptr(),
+            slot_img_len: slot_img.len(),
+        };
+        slotprep::commit_fast_parallel(&ctx, &[out], 1);
+        assert!(!image_slots.contains(1) && !image_slots.contains(2));
+        assert!(buffer_slots.contains(1) && !buffer_slots.contains(2));
+        assert!(non_null_slots.contains(1) && !non_null_slots.contains(2));
+        assert_eq!(shown0[1], 0);
+        assert_eq!(shown0[2], 0);
+        assert_eq!(slot_img[1], 0);
+        assert_eq!(slot_img[2], 0);
     }
 }
