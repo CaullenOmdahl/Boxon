@@ -103,11 +103,14 @@ impl VulkanBackend {
             .map(|(&(_, other), _)| other)
             .collect();
         for old in gone {
+            let keep_until_rewritten = self.images.contains_key(&old);
             let slots: Vec<u32> = self.img_slots.remove(&old).unwrap_or_default().into_iter().filter(|&s| self.slot_img.get(s as usize) == Some(&old)).collect();
             self.count_remade(crate::remade::Why::Supersede, slots.len());
             for s in slots {
                 self.slot_set(s, None);
-                self.write_null_slot(s);
+                if !keep_until_rewritten {
+                    self.write_null_slot(s);
+                }
                 if let Some(at) = self.slot_addr_of(s) {
                     self.superseded.push(at);
                 }

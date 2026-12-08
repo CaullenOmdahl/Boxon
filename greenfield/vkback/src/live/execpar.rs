@@ -557,7 +557,7 @@ impl Live {
                         *resource == 0 || self.be.gone_ids.contains(resource) || (self.known.contains(resource) && self.image_pure_for_stage1(*resource, srv))
                     }
                 }
-                frame::views::ResolvedRef::NotAView(_) | frame::views::ResolvedRef::Stale => true,
+                frame::views::ResolvedRef::NotAView(_) | frame::views::ResolvedRef::Stale | frame::views::ResolvedRef::BeyondTable | frame::views::ResolvedRef::BadShape => true,
                 _ => false,
             };
             if !pure_miss {

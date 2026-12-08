@@ -963,7 +963,7 @@ impl Live {
                                 {
                                     if d[1] == 1 { MissAct::ResBuf(false, *resource, *d) } else { MissAct::ResTex(false, *resource, *d) }
                                 }
-                                frame::views::ResolvedRef::Stale => MissAct::Stale,
+                                frame::views::ResolvedRef::Stale | frame::views::ResolvedRef::BeyondTable | frame::views::ResolvedRef::BadShape => MissAct::Stale,
                                 _ => MissAct::Slow,
                             };
                             match act {
@@ -2575,7 +2575,7 @@ mod tests {
         let mut buf_desc = [0u32; 10];
         buf_desc[0] = 39; // R32_TYPELESS raw SRV
         buf_desc[1] = 1; // Buffer
-        buf_desc[3] = 256; // NumElements
+        buf_desc[6] = 256; // NumElements (`SRV_UNION + 2`)
         table.entries.push((View::Constant { address: 0x2000_0000, size: 256 }, 1));
         table.entries.push((View::Shader { resource: 1, desc: Some(buf_desc) }, 1));
 
@@ -3200,7 +3200,7 @@ mod tests {
         let mut buf_desc = [0u32; 10];
         buf_desc[0] = 39;
         buf_desc[1] = 1;
-        buf_desc[3] = 64;
+        buf_desc[6] = 64;
         let mut tex_desc = [0u32; 10];
         tex_desc[0] = 28;
         tex_desc[1] = 4;

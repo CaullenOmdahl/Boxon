@@ -276,10 +276,15 @@ impl VulkanBackend {
         let mut body = || -> Exit {
         let Resolved::View(view) = &v.resolved else {
             self.view_addr.remove(v.addr);
-            self.note("slot is not a view", || format!("{:#x} {:x?}", v.addr, v.words));
+            let what = if matches!(v.resolved, Resolved::NotAView(_)) {
+                "slot is not a view"
+            } else {
+                "slot view record is stale or corrupt (null)"
+            };
+            self.note(what, || format!("{:#x} {:x?}", v.addr, v.words));
             // As D3D12: a slot that names no view (any more) reads as null, not as the view it
-            // held before.
-            if matches!(v.resolved, Resolved::NotAView(_) | Resolved::Stale) {
+            // held before (#202: null BeyondTable/BadShape corrupt records too, not just NotAView/Stale).
+            if matches!(v.resolved, Resolved::NotAView(_) | Resolved::Stale | Resolved::BeyondTable | Resolved::BadShape) {
                 if let Some(index) = self.slot_index(v.addr) {
                     // What a view write resets first (below), so the slot is null in every part:
                     // as boxon-gpu-vk's `HostHeap::make_at` with no view kept (`null_for`, then

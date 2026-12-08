@@ -311,7 +311,8 @@ impl Ctx {
             range = limit - limit % unit;
         }
         if range < unit {
-            if !matches!(kind, RangeKind::Uniform) {
+            // INVARIANT (#203): Only log post-cut sub-element truncation when the pre-cut view had >= 1 element.
+            if !matches!(kind, RangeKind::Uniform) && len >= unit {
                 notes.note("buffer view shorter than one element after the cut (null)", || format!("slot {index} {addr:#x}+{len:#x} run {:#x} {kind:?}", loc.remaining));
             }
             return None;

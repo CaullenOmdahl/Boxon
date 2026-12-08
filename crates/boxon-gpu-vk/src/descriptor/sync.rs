@@ -259,11 +259,16 @@ pub(crate) fn sync_heaps() {
                                 continue;
                             };
                             let off = local as usize * step as usize;
-                            let w0 = part_seen_now
-                                .get(off..off + 4)
-                                .and_then(|b| b.try_into().ok())
-                                .map_or(0, u32::from_le_bytes);
-                            let is_view = w0 == VIEW_TAG;
+                            let words = part_seen_now
+                                .get(off..off + 12)
+                                .map_or([0u32; 3], |b| {
+                                    [
+                                        u32::from_le_bytes(b[0..4].try_into().unwrap()),
+                                        u32::from_le_bytes(b[4..8].try_into().unwrap()),
+                                        u32::from_le_bytes(b[8..12].try_into().unwrap()),
+                                    ]
+                                });
+                            let is_view = super::plausible_view_words(words);
                             if check {
                                 crate::port_descriptors::missed(index, start + u64::from(index) * step, !samplers && is_view, false);
                             } else if !samplers && is_view {

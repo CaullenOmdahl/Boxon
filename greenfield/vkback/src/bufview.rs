@@ -281,15 +281,23 @@ impl VulkanBackend {
                 be.queue_write(st, VIEW_ADDRESSES + u64::from(index) * 8, &va.to_le_bytes());
             }
         };
-        // A view of address 0 (a null CBV, an unset buffer view) reads as null, as the D3D12 path's
-        // "buffer None"; returning without a write left the slot's previous descriptor in place.
-        if addr == 0 {
+        // A view of address 0 (a null CBV, an unset buffer view) or a 0-element storage/texel view
+        // reads as null, as the D3D12 path's "buffer None"; returning without a write left the
+        // slot's previous descriptor in place (#203).
+        let min_unit = if cbv {
+            0
+        } else if let Some((_, format)) = texel {
+            u64::from(fmt::dxgi(format, false).map_or(4, |f| f.1))
+        } else {
+            4
+        };
+        if addr == 0 || len < min_unit {
             if entry != 0 {
                 stride_now(self);
             } else if had_buf {
                 self.stride_owed = Some(index);
             }
-            if self.hot_counts.record_addr_zero() {
+            if addr == 0 && self.hot_counts.record_addr_zero() {
                 self.note("buffer view of address 0 (null)", || format!("slot {index} len {len}"));
             }
             let already_null = u64::from(index) < SLOT_STRIDES_COUNT

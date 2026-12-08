@@ -98,7 +98,7 @@ impl SentSlots {
         let _held = self.locks[Self::stripe(index)].0.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: the handle is a descriptor slot in title memory, at least 16 bytes.
         let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-        if let Some(nulled) = self.note(index, words[0] == super::VIEW_TAG) {
+        if let Some(nulled) = self.note(index, super::plausible_view_words(words)) {
             self.mirrored[index as usize / 64].fetch_or(1u64 << (index % 64), std::sync::atomic::Ordering::Release);
             SENT[if nulled { NULLED } else { VIEWS }].fetch_add(1, Relaxed);
             crate::record::slot(handle, words);
@@ -202,7 +202,7 @@ impl SentSlots {
                     // SAFETY: the handle is a descriptor slot in title memory, at least 16 bytes.
                     let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
                     let bit = 1u64 << (index % 64);
-                    let is_view = words[0] == super::VIEW_TAG;
+                    let is_view = super::plausible_view_words(words);
                     if is_view {
                         if cur_word & bit == 0 {
                             cur_word |= bit;

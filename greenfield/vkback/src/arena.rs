@@ -145,6 +145,8 @@ pub struct Arena {
     fresh: std::collections::HashMap<vk::Image, u64>,
     /// Title slot addresses held back by `hold_new`, with the serial the GPU must pass first.
     later: Vec<(u64, u64)>,
+    /// Deduplication set for `later` so repeated uncached writes do not push duplicate retry entries (#203).
+    later_set: crate::fx::HashSet<u64>,
     /// The thread that makes blocks ahead ([`Maker`]), started at the first block asked for ahead.
     maker: Option<Maker>,
     /// Memory pools `(ty, is_target)` asked of the maker and not taken yet.
@@ -818,20 +820,29 @@ impl crate::VulkanBackend {
             return false;
         }
         if let Some(prev) = prev_img.filter(|&p| Some(p) != image && !self.arena.fresh.contains_key(&p)) {
-            self.note(
-                "slot of an image made while batches sent before it ran: kept previous image until they ran",
-                || format!("{addr:#x}"),
-            );
             self.show_image(index, Some(prev));
+            if self.arena.later_set.insert(addr) {
+                self.note("slot of an image made while batches sent before it ran: kept previous image until they ran", || format!("{addr:#x}"));
+                self.arena.later.push((addr, made));
+            } else if let Some((_, s)) = self.arena.later.iter_mut().find(|(a, _)| *a == addr) {
+                *s = (*s).max(made);
+            }
         } else {
-            self.note(
-                "slot of an image made while batches sent before it ran: null until they ran (boxon-gpu-vk show_new_later)",
-                || format!("{addr:#x}"),
-            );
-            self.write_null_slot(index);
+            if self.non_null_slots.contains(index)
+                || self.image_slots.contains(index)
+                || self.buffer_slots.contains(index)
+                || self.read_hooks.contains(index)
+            {
+                self.write_null_slot(index);
+            }
+            if self.arena.later_set.insert(addr) {
+                self.note("slot of an image made while batches sent before it ran: null until they ran (boxon-gpu-vk show_new_later)", || format!("{addr:#x}"));
+                self.arena.later.push((addr, made));
+            } else if let Some((_, s)) = self.arena.later.iter_mut().find(|(a, _)| *a == addr) {
+                *s = (*s).max(made);
+            }
         }
         self.uncache.push(addr);
-        self.arena.later.push((addr, made));
         true
     }
 
@@ -850,6 +861,9 @@ impl crate::VulkanBackend {
         let done = self.refresh_done_serial();
         let (ripe, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut self.arena.later).into_iter().partition(|&(_, s)| s <= done);
         self.arena.later = wait;
+        for &(addr, _) in &ripe {
+            self.arena.later_set.remove(&addr);
+        }
         self.retry_slots.extend(ripe.into_iter().map(|(addr, _)| addr));
         self.arena.fresh.retain(|_, s| *s > done);
         let retry = std::mem::take(&mut self.retry_slots);

@@ -308,6 +308,7 @@ pub struct VulkanBackend {
     pub(crate) serial: u64,
     /// Last submitted batch serial that recorded command lists / read `dbuf0` (excludes setup-only flushes).
     pub(crate) last_draw_serial: u64,
+    last_shader_ops: (u64, u64, u64),
     /// Highest observed completed value of `timeline` (`refresh_done_serial`).
     pub(crate) done_serial: u64,
     pub(crate) async_serial: u64,
@@ -791,6 +792,7 @@ impl VulkanBackend {
                 timeline,
                 serial: 0,
                 last_draw_serial: 0,
+                last_shader_ops: (0, 0, 0),
                 done_serial: 0,
                 async_serial: 0,
                 async_wait_pending: std::cell::Cell::new(0),
@@ -3094,7 +3096,13 @@ impl Backend for VulkanBackend {
             eprintln!("[submit] lists {:x?}", lists);
         }
         self.bump_serial();
-        self.last_draw_serial = self.serial;
+        // INVARIANT (#203, #192): Only advance `last_draw_serial` when submissions include shader ops
+        // (`draws`/`dispatches`/`indirects`); `FreshPiece` still gates on `last_draw_serial.max(b_ready)`.
+        let shader_ops = (self.draws, self.dispatches, self.indirects);
+        if shader_ops != self.last_shader_ops {
+            self.last_shader_ops = shader_ops;
+            self.last_draw_serial = self.serial;
+        }
         // Taped lists go to the recording threads now; the submission waits for them (tape.rs).
         let tapes = self.vk.take(&cbs, self.serial, self.timeline);
         let r = if self.submitter.is_some() && self.batch {

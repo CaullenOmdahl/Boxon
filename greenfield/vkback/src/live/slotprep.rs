@@ -266,7 +266,9 @@ pub(super) fn decode_buf_view(
     };
     let off = first.checked_mul(esize)?;
     let at = base.checked_add(off)?;
-    if at == 0 {
+    let len = num.saturating_mul(esize).min(rsize.saturating_sub(off));
+    let min_unit = if texel.is_some() { esize } else { 4 };
+    if at == 0 || len < min_unit {
         return Some((0, 0, 0, None, true));
     }
     // INVARIANT (#143, #162): 16-bit typed buffer views stay on the parallel fast path via
@@ -276,7 +278,6 @@ pub(super) fn decode_buf_view(
     if !align_ok {
         return None;
     }
-    let len = num.saturating_mul(esize).min(rsize.saturating_sub(off));
     Some((at, len, entry, texel, false))
 }
 
@@ -710,23 +711,27 @@ pub(super) fn prepare_slots_chunk_into(snap: &SlotPrepSnap<'_>, slots: &[SlotRea
                     }
                     continue;
                 }
+                let mut zero_len = false;
                 if snap.fast_aside {
                     if let Some((idx, cache_fast, clear_img)) = pure_fast_idx(snap, &mut last_heap, fidx, r.addr) {
                         let rsize = u64::from(resource[4]) | u64::from(resource[5]) << 32;
                         let desc: [u32; 10] = rest[..10].try_into().unwrap();
-                        if let Some((at, len, entry, texel, false)) = decode_buf_view(
-                            !unordered,
-                            &desc,
-                            address,
-                            rsize,
-                            snap.view_align,
-                            snap.texel_align,
-                        ) {
-                            let kind = if unordered { 1 } else { 0 };
-                            push_buf_job(snap, &mut sharded, &mut items, out, &mut buf_count, idx, cache_fast, kind, false, true, clear_img, at, len, entry, texel, r.addr, r.words);
-                            continue;
+                        match decode_buf_view(!unordered, &desc, address, rsize, snap.view_align, snap.texel_align) {
+                            Some((_, _, _, _, true)) => zero_len = true,
+                            Some((at, len, entry, texel, false)) => {
+                                let kind = if unordered { 1 } else { 0 };
+                                push_buf_job(snap, &mut sharded, &mut items, out, &mut buf_count, idx, cache_fast, kind, false, true, clear_img, at, len, entry, texel, r.addr, r.words);
+                                continue;
+                            }
+                            None => {}
                         }
                     }
+                }
+                if zero_len {
+                    if !try_push_null(snap, &mut last_heap, &mut sharded, &mut items, out, &mut null_count, &mut null_already_count, fidx, r.addr, r.words, NullKind::AddrZero(0)) {
+                        items.push(ChunkItem::AddrZero { addr: r.addr, fidx, words: r.words, len: 0 });
+                    }
+                    continue;
                 }
                 fallback_count += 1;
                 record_buf_fb(snap, &mut last_heap, fidx, r.addr, false, &mut fb_buf_no_idx, &mut fb_buf_hook, &mut fb_buf_no_res, &mut fb_buf_align);
@@ -1027,9 +1032,11 @@ pub(super) fn prepare_slots_chunk_into(snap: &SlotPrepSnap<'_>, slots: &[SlotRea
                 record_uav_fb(snap, (*resource != 0).then_some(*resource), false, false, &mut fb_uav_depth, &mut fb_uav_target, &mut fb_uav_no_view, &mut fb_uav_no_placed, &mut fb_uav_other);
                 items.push(ChunkItem::Fallback { slot_idx: (base_idx + i) as u32, hits_before: hits });
             }
-            frame::views::ResolvedRef::Stale => {
-                null_count += 1;
-                items.push(ChunkItem::Null { addr: r.addr, fidx, words: r.words });
+            frame::views::ResolvedRef::Stale | frame::views::ResolvedRef::BeyondTable | frame::views::ResolvedRef::BadShape => {
+                if !try_push_null(snap, &mut last_heap, &mut sharded, &mut items, out, &mut null_count, &mut null_already_count, fidx, r.addr, r.words, NullKind::GoneBuf) {
+                    null_count += 1;
+                    items.push(ChunkItem::Null { addr: r.addr, fidx, words: r.words });
+                }
             }
             frame::views::ResolvedRef::Placed { unordered: false, rest, .. } if rest[1] == crate::viewdesc::SRV_STRUCTURE => {
                 if let Some((idx, cache_fast)) = slot_idx_for(snap, &mut last_heap, fidx, r.addr)

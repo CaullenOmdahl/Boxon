@@ -57,6 +57,16 @@ pub(crate) fn view_tag() -> u32 {
     VIEW_TAG
 }
 
+/// INVARIANT (#202): Placed descriptor-heap memory reused by the title as scratch can leave
+/// `VIEW_TAG` in word 0 while overwriting words 1..=2 with `[VIEW_TAG, _, 0]` (table generation 0
+/// never exists) or kind bits `3` (`words[2] >> 30 == 3`, unused). Require non-zero word 2 and
+/// kind in `0..=PLACED`.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[inline]
+pub(crate) fn plausible_view_words(words: [u32; 3]) -> bool {
+    words[0] == VIEW_TAG && words[2] != 0 && (words[2] >> KIND_SHIFT) <= PLACED
+}
+
 /// A record is the tag and two words, `i` and `generation` (the host keeps
 /// them as one 64-bit key per slot). The top two bits of `generation` say
 /// what the other 62 bits are: 0, entry `i` of the table at that
@@ -256,5 +266,21 @@ pub(super) fn views_read() -> std::sync::RwLockReadGuard<'static, Views> {
 
 pub(super) fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
     VIEWS.write().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+mod plausible_tests {
+    use super::{CONSTANT, KIND_SHIFT, PLACED, VIEW_TAG, plausible_view_words};
+
+    #[test]
+    fn rejects_partial_scratch_overwrites_with_view_tag() {
+        assert!(!plausible_view_words([VIEW_TAG, 4, 0]));
+        assert!(!plausible_view_words([VIEW_TAG, 0x1234, 0xffff_ffe8]));
+        assert!(!plausible_view_words([VIEW_TAG, 0, 3 << KIND_SHIFT]));
+        assert!(!plausible_view_words([0, 1, 1]));
+        assert!(plausible_view_words([VIEW_TAG, 0, 1]));
+        assert!(plausible_view_words([VIEW_TAG, 0x1000, CONSTANT << KIND_SHIFT]));
+        assert!(plausible_view_words([VIEW_TAG, 0x1000, PLACED << KIND_SHIFT]));
+    }
 }
 
