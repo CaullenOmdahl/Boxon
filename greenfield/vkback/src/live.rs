@@ -183,6 +183,8 @@ pub struct Live {
     /// Slots nulled by a supersede, with the words they held then (`forget_slots`,
     /// `VulkanBackend::supersede_placed`): at most one entry per slot.
     stale_words: HashMap<u64, [u32; 3]>,
+    /// Monotonic generation incremented whenever `stale_words` records a new supersede.
+    stale_gen: u64,
     /// View-table events: (applied, did not parse).
     table_events: [u64; 2],
     created: crate::fx::FxSet<(u64, u64)>,
@@ -349,6 +351,7 @@ impl Live {
             decoder: Some(Decoder::default()),
             slot_cache: Default::default(),
             stale_words: Default::default(),
+            stale_gen: 0,
             table_events: [0; 2],
             created: Default::default(),
             known: Default::default(),

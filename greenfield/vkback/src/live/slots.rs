@@ -64,25 +64,48 @@ fn has_duplicates_or_deduped(slots: &[SlotRead]) -> bool {
     })
 }
 
+#[inline]
+fn record_superseded_slots(
+    slot_cache: &mut crate::slotcache::SlotCache,
+    stale_words: &mut HashMap<u64, [u32; 3]>,
+    stale_gen: &mut u64,
+    superseded: &mut Vec<u64>,
+    uncache: &mut Vec<u64>,
+) {
+    if superseded.is_empty() && uncache.is_empty() {
+        return;
+    }
+    // (Those first: their words are read from the cache.)
+    for a in superseded.drain(..) {
+        let words = slot_cache.get(a);
+        if words[0] == frame::views::VIEW_TAG {
+            stale_words.insert(a, words);
+            *stale_gen = stale_gen.wrapping_add(1);
+            slot_cache.remove(a);
+        }
+    }
+    for a in uncache.drain(..) {
+        slot_cache.remove(a);
+    }
+}
+
+#[inline]
+fn commit_invalidated(stale_gen0: u64, stale_gen: u64, base_rep0: u64, base_replaced: u64) -> bool {
+    stale_gen != stale_gen0 || base_replaced != base_rep0
+}
+
 impl Live {
     /// The slots the backend did not write as their words say leave the cache (`uncache`); those
     /// nulled by a supersede leave it too and their words are remembered (`stale_words`).
     #[inline]
     fn forget_slots(&mut self) {
-        if self.be.superseded.is_empty() && self.be.uncache.is_empty() {
-            return;
-        }
-        // (Those first: their words are read from the cache.)
-        for a in self.be.superseded.drain(..) {
-            let words = self.slot_cache.get(a);
-            if words[0] == frame::views::VIEW_TAG {
-                self.stale_words.insert(a, words);
-                self.slot_cache.remove(a);
-            }
-        }
-        for a in self.be.uncache.drain(..) {
-            self.slot_cache.remove(a);
-        }
+        record_superseded_slots(
+            &mut self.slot_cache,
+            &mut self.stale_words,
+            &mut self.stale_gen,
+            &mut self.be.superseded,
+            &mut self.be.uncache,
+        );
     }
 
     /// The slots to write again at this Execute, with the words title memory holds now: those
@@ -336,6 +359,7 @@ impl Live {
         self.be.pf_count_n("slots: fb_sampler (count only)", total_fb_sampler as u64);
         self.be.pf_count_n("slots: fb_other (count only)", total_fb_other as u64);
         let base_rep0 = self.be.base_replaced;
+        let stale_gen0 = self.stale_gen;
         let mut hits = 0u64;
         let mut batched_bufs = 0u64;
         let mut batched_texs = 0u64;
@@ -443,7 +467,7 @@ impl Live {
                         }
                         retry_empty = self.be.slot_retry.is_empty();
                         tex_dur += tt.elapsed();
-                        if !self.stale_words.is_empty() || self.be.base_replaced != base_rep0 {
+                        if commit_invalidated(stale_gen0, self.stale_gen, base_rep0, self.be.base_replaced) {
                             for s in &mut chunk.sharded {
                                 s.clear();
                             }
@@ -674,7 +698,7 @@ impl Live {
                             self.be.stride_zeros_owed();
                         }
                         fb_dur += tf.elapsed();
-                        if !self.stale_words.is_empty() || self.be.base_replaced != base_rep0 {
+                        if commit_invalidated(stale_gen0, self.stale_gen, base_rep0, self.be.base_replaced) {
                             for s in &mut chunk.sharded {
                                 s.clear();
                             }
@@ -3258,5 +3282,47 @@ mod tests {
         assert_eq!(out_known.fallback_count, 0);
         assert_eq!(out_known.buf_count, 1);
         assert_eq!(out_known.tex_count, 1);
+    }
+
+    #[test]
+    fn preexisting_stale_words_do_not_trigger_commit_invalidation() {
+        let mut slot_cache = crate::slotcache::SlotCache::default();
+        let mut stale_words = HashMap::default();
+        let mut stale_gen = 0u64;
+        let mut superseded = Vec::new();
+        let mut uncache = Vec::new();
+
+        // Empty drain must not bump stale_gen.
+        record_superseded_slots(&mut slot_cache, &mut stale_words, &mut stale_gen, &mut superseded, &mut uncache);
+        assert_eq!(stale_gen, 0);
+
+        // Pre-existing supersede before commit: stored in stale_words and bumps stale_gen once.
+        let stale_addr = 0x1000_0020u64;
+        let other_addr = 0x1000_0040u64;
+        let words = [frame::views::VIEW_TAG, 1, 2];
+        slot_cache.insert(stale_addr, words);
+        slot_cache.insert(other_addr, [frame::views::VIEW_TAG, 3, 4]);
+        superseded.push(stale_addr);
+        record_superseded_slots(&mut slot_cache, &mut stale_words, &mut stale_gen, &mut superseded, &mut uncache);
+        assert_eq!(stale_gen, 1);
+        assert_eq!(stale_words.get(&stale_addr), Some(&words));
+
+        // Entering commit with non-empty stale_words must NOT report mid-commit invalidation
+        // when no new supersede or base replacement occurred.
+        let stale_gen0 = stale_gen;
+        let base_rep0 = 7u64;
+        assert!(!commit_invalidated(stale_gen0, stale_gen, base_rep0, base_rep0));
+
+        // Even an `uncache`-only drain leaves stale_gen unchanged.
+        uncache.push(other_addr);
+        record_superseded_slots(&mut slot_cache, &mut stale_words, &mut stale_gen, &mut superseded, &mut uncache);
+        assert!(!commit_invalidated(stale_gen0, stale_gen, base_rep0, base_rep0));
+
+        // A new mid-commit supersede or a base replacement must invalidate and bail.
+        slot_cache.insert(other_addr, [frame::views::VIEW_TAG, 5, 6]);
+        superseded.push(other_addr);
+        record_superseded_slots(&mut slot_cache, &mut stale_words, &mut stale_gen, &mut superseded, &mut uncache);
+        assert!(commit_invalidated(stale_gen0, stale_gen, base_rep0, base_rep0));
+        assert!(commit_invalidated(stale_gen0, stale_gen0, base_rep0, base_rep0 + 1));
     }
 }
