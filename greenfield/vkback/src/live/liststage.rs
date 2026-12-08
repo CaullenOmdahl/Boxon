@@ -120,7 +120,8 @@ pub(super) enum SyncStep {
     CondResolve { call_idx: u32 },
 }
 
-/// Closed list recording plus Stage 1 / wait / label metadata precomputed on the decoder thread.
+/// Closed list recording plus Stage 1 / wait / label metadata precomputed incrementally.
+#[derive(Default)]
 pub(super) struct ClosedList {
     pub(super) calls: Vec<Rec>,
     pub(super) has_waits: bool,
@@ -149,376 +150,367 @@ impl std::ops::Deref for ClosedList {
     }
 }
 
+#[inline]
+fn add_pipe(pipes: &mut Vec<(u64, u64, u8)>, p: u64, seq: u64, flags: u8) {
+    if p == 0 {
+        return;
+    }
+    if let Some(last) = pipes.last_mut().filter(|x| x.0 == p) {
+        last.1 = last.1.max(seq);
+        last.2 |= flags;
+        return;
+    }
+    if let Some(last) = pipes.iter_mut().find(|x| x.0 == p) {
+        last.1 = last.1.max(seq);
+        last.2 |= flags;
+    } else {
+        pipes.push((p, seq, flags));
+    }
+}
+
+#[inline]
+fn add_obj(objs: &mut Vec<(u64, u64)>, id: u64, seq: u64) {
+    if id == 0 {
+        return;
+    }
+    if let Some(prev) = objs.iter_mut().rev().take(8).find(|x| x.0 == id) {
+        prev.1 = prev.1.max(seq);
+    } else {
+        objs.push((id, seq));
+    }
+}
+
+#[inline]
+fn push_sync(steps: &mut Vec<SyncStep>, s: SyncStep) {
+    match (steps.last(), s) {
+        (Some(SyncStep::Draw), SyncStep::Draw)
+        | (Some(SyncStep::Dispatch), SyncStep::Dispatch)
+        | (Some(SyncStep::BarrierAlways), SyncStep::BarrierAlways)
+        | (Some(SyncStep::BarrierAlways), SyncStep::BarrierRrOnly)
+        | (Some(SyncStep::BarrierRrOnly), SyncStep::BarrierRrOnly) => {}
+        (Some(SyncStep::Indirect { sig: a }), SyncStep::Indirect { sig: b }) if *a == b => {}
+        (Some(SyncStep::BarrierRrOnly), SyncStep::BarrierAlways) => {
+            *steps.last_mut().unwrap() = SyncStep::BarrierAlways;
+        }
+        _ => steps.push(s),
+    }
+}
+
+struct OpenList {
+    cl: ClosedList,
+    cur_pipe: u64,
+    cur_topo: u32,
+}
+
 impl ClosedList {
-    fn build(calls: Vec<Rec>, seen_slots: &mut SlotDedupeTable) -> Self {
+    fn clear_for_reuse(&mut self) {
+        self.calls.clear();
+        self.has_waits = false;
+        self.wait_write_idxs.clear();
+        self.label_writes.clear();
+        self.par_fb = 0;
+        self.max_seq = 0;
+        self.total_slots = 0;
+        self.n_indirects = 0;
+        self.has_deduped_slot = false;
+        self.last_op_idx = None;
+        self.slot_calls.clear();
+        self.dedup_slots.clear();
+        self.pipes.clear();
+        self.objs.clear();
+        self.ind_sigs.clear();
+        self.special_calls.clear();
+        self.sync_steps.clear();
+    }
+}
+
+impl OpenList {
+    fn new(mut cl: ClosedList) -> Self {
+        cl.clear_for_reuse();
+        Self { cl, cur_pipe: 0, cur_topo: 0 }
+    }
+
+    #[inline]
+    fn push_call(&mut self, e: Entry, cidx: u32, seq: u64, args: &[u8], slots_len: usize) {
         const WRITES: u32 = 0x4 | 0x8 | 0x10 | 0x100 | 0x400 | 0x1000;
         let read_only = |s: u32| s != 0 && s & WRITES == 0;
 
-        let mut has_waits = false;
-        let mut wait_write_idxs = Vec::new();
-        let mut label_writes = Vec::new();
-        let mut par_fb = 0u8;
-        let mut max_seq = 0u64;
-        let mut total_slots = 0u64;
-        let mut n_indirects = 0u32;
-        let mut has_deduped_slot = false;
-        let mut last_op_idx = None;
-        let n_calls = calls.len();
-        let mut slot_calls = Vec::new();
-        let mut dedup_slots = Vec::new();
-        seen_slots.clear();
-        let mut pipes: Vec<(u64, u64, u8)> = Vec::with_capacity((n_calls / 8).clamp(4, 64));
-        let mut objs: Vec<(u64, u64)> = Vec::with_capacity((n_calls / 4).clamp(4, 64));
-        let mut ind_sigs: Vec<(u64, u64, bool)> = Vec::new();
-        let mut special_calls = Vec::new();
-        let mut sync_steps: Vec<SyncStep> = Vec::with_capacity((n_calls / 4).clamp(8, 256));
-
-        let add_pipe = |pipes: &mut Vec<(u64, u64, u8)>, p: u64, seq: u64, flags: u8| {
-            if p == 0 {
-                return;
-            }
-            if let Some(last) = pipes.last_mut().filter(|x| x.0 == p) {
-                last.1 = last.1.max(seq);
-                last.2 |= flags;
-                return;
-            }
-            if let Some(last) = pipes.iter_mut().find(|x| x.0 == p) {
-                last.1 = last.1.max(seq);
-                last.2 |= flags;
-            } else {
-                pipes.push((p, seq, flags));
-            }
-        };
-        let add_obj = |objs: &mut Vec<(u64, u64)>, id: u64, seq: u64| {
-            if id == 0 {
-                return;
-            }
-            if let Some(prev) = objs.iter_mut().rev().take(8).find(|x| x.0 == id) {
-                prev.1 = prev.1.max(seq);
-            } else {
-                objs.push((id, seq));
-            }
-        };
-        let push_sync = |steps: &mut Vec<SyncStep>, s: SyncStep| {
-            match (steps.last(), s) {
-                (Some(SyncStep::Draw), SyncStep::Draw)
-                | (Some(SyncStep::Dispatch), SyncStep::Dispatch)
-                | (Some(SyncStep::BarrierAlways), SyncStep::BarrierAlways)
-                | (Some(SyncStep::BarrierAlways), SyncStep::BarrierRrOnly)
-                | (Some(SyncStep::BarrierRrOnly), SyncStep::BarrierRrOnly) => {}
-                (Some(SyncStep::Indirect { sig: a }), SyncStep::Indirect { sig: b }) if *a == b => {}
-                (Some(SyncStep::BarrierRrOnly), SyncStep::BarrierAlways) => {
-                    *steps.last_mut().unwrap() = SyncStep::BarrierAlways;
-                }
-                _ => steps.push(s),
-            }
-        };
-
-        let valid_edges = calls.len() >= 2
-            && calls.first().map(|c| c.entry) == Some(Entry::ListReset as u16)
-            && calls.last().map(|c| c.entry) == Some(Entry::ListClose as u16);
-        if !valid_edges {
-            par_fb = 255;
+        let cl = &mut self.cl;
+        if seq > cl.max_seq {
+            cl.max_seq = seq;
         }
-
-        let mut cur_pipe = 0u64;
-        let mut cur_topo = 0u32;
-        for (idx, c) in calls.iter().enumerate() {
-            let cidx = idx as u32;
-            if c.seq > max_seq {
-                max_seq = c.seq;
+        if slots_len > 0 {
+            cl.total_slots += slots_len as u64;
+            cl.slot_calls.push(cidx);
+        }
+        match e {
+            Entry::Write32 => {
+                cl.wait_write_idxs.push(cidx);
+                let mut a = frame::rd::Rd::new(args);
+                let (address, value) = (a.u64(), a.u32());
+                if address != 0 {
+                    cl.label_writes.push((address, u64::from(value)));
+                }
             }
-            if !c.slots.is_empty() {
-                total_slots += c.slots.len() as u64;
-                slot_calls.push(cidx);
-                for r in &c.slots {
+            Entry::Write64 => {
+                cl.wait_write_idxs.push(cidx);
+                let mut a = frame::rd::Rd::new(args);
+                let (address, value, _a, b) = (a.u64(), a.u64(), a.u32(), a.u32());
+                if b == 0 && address != 0 {
+                    cl.label_writes.push((address, value));
+                }
+            }
+            Entry::WaitValue | Entry::WaitValue64 => {
+                cl.has_waits = true;
+                cl.wait_write_idxs.push(cidx);
+            }
+            _ => {}
+        }
+        if cl.par_fb != 0 {
+            return;
+        }
+        if cidx == 0 {
+            let mut a0 = frame::rd::Rd::new(args);
+            let _ = a0.u64();
+            self.cur_pipe = a0.u64();
+            add_pipe(&mut cl.pipes, self.cur_pipe, seq, 0);
+            return;
+        }
+        match e {
+            Entry::GraphicsTable | Entry::ComputeTable | Entry::GraphicsConstant
+            | Entry::ComputeConstant | Entry::GraphicsView | Entry::ComputeView
+            | Entry::StencilRef | Entry::DepthBounds | Entry::BlendFactor | Entry::IndexBuffer
+            | Entry::VertexBuffers | Entry::Viewports | Entry::Scissors | Entry::ListResetX
+            | Entry::CopyResourceX | Entry::CopyTextureRegionX
+            | Entry::WaitValue | Entry::WaitValue64
+            | Entry::QueryMark | Entry::AllocateUpload => {}
+            Entry::Draw | Entry::DrawIndexed => {
+                if self.cur_pipe == 0 {
+                    cl.par_fb = 4;
+                } else {
+                    add_pipe(&mut cl.pipes, self.cur_pipe, seq, 1 | if self.cur_topo == 17 { 2 } else { 0 });
+                    push_sync(&mut cl.sync_steps, SyncStep::Draw);
+                    cl.last_op_idx = Some(cidx);
+                }
+            }
+            Entry::Dispatch => {
+                if self.cur_pipe == 0 {
+                    cl.par_fb = 4;
+                } else {
+                    add_pipe(&mut cl.pipes, self.cur_pipe, seq, 1);
+                    push_sync(&mut cl.sync_steps, SyncStep::Dispatch);
+                    cl.last_op_idx = Some(cidx);
+                }
+            }
+            Entry::DispatchMesh => {
+                if self.cur_pipe == 0 {
+                    cl.par_fb = 4;
+                } else {
+                    add_pipe(&mut cl.pipes, self.cur_pipe, seq, 1);
+                    push_sync(&mut cl.sync_steps, SyncStep::Draw);
+                    cl.last_op_idx = Some(cidx);
+                }
+            }
+            Entry::DispatchMeshX => {
+                let mut a = frame::rd::Rd::new(args);
+                let (_groups, _flags, indirect, _payload) = (a.u32(), a.u64(), a.u64(), a.u64());
+                if indirect != 0 {
+                    // Recorded in Stage 2 (`execworker.rs`) with the same dropped-indirect note as serial.
+                } else if self.cur_pipe == 0 {
+                    cl.par_fb = 4;
+                } else {
+                    add_pipe(&mut cl.pipes, self.cur_pipe, seq, 1);
+                    push_sync(&mut cl.sync_steps, SyncStep::Draw);
+                    cl.last_op_idx = Some(cidx);
+                }
+            }
+            Entry::DispatchX => {
+                let mut a = frame::rd::Rd::new(args);
+                let raw = a.bytes().unwrap_or(&[]);
+                if raw.len() < 16 || self.cur_pipe == 0 {
+                    cl.par_fb = 4;
+                } else {
+                    let flags = u32::from_le_bytes(raw[12..16].try_into().unwrap());
+                    add_pipe(&mut cl.pipes, self.cur_pipe, seq, 1 | if flags & 0x20 != 0 { 4 } else { 0 });
+                    push_sync(&mut cl.sync_steps, SyncStep::Dispatch);
+                    cl.last_op_idx = Some(cidx);
+                }
+            }
+            Entry::SetPipeline => {
+                let mut a = frame::rd::Rd::new(args);
+                self.cur_pipe = a.u64();
+                add_pipe(&mut cl.pipes, self.cur_pipe, seq, 0);
+            }
+            Entry::Topology => {
+                let mut a = frame::rd::Rd::new(args);
+                self.cur_topo = a.u32();
+            }
+            Entry::GraphicsConstants | Entry::ComputeConstants => {
+                let mut a = frame::rd::Rd::new(args);
+                let (_slot, count) = (a.u32(), a.u32());
+                let values = a.bytes().unwrap_or(&[]);
+                if (count as usize).min(values.len() / 4) > 128 {
+                    cl.par_fb = 1;
+                }
+            }
+            Entry::Heaps => {
+                let mut a = frame::rd::Rd::new(args);
+                let _ = a.u32();
+                let hb = a.bytes().unwrap_or(&[]);
+                if hb.len() / 8 > 4 {
+                    cl.par_fb = 1;
+                } else {
+                    for chunk in hb.chunks_exact(8) {
+                        add_obj(&mut cl.objs, u64::from_le_bytes(chunk.try_into().unwrap()), seq);
+                    }
+                }
+            }
+            Entry::Barrier => {
+                let mut a = frame::rd::Rd::new(args);
+                let _ = a.u32();
+                let b = a.bytes().unwrap_or(&[]);
+                let (mut non_rr, mut rr_any) = (false, false);
+                for chunk in b.chunks_exact(ResBarrier::SIZE) {
+                    let x = ResBarrier::parse_one(chunk);
+                    match x {
+                        ResBarrier::Transition { resource, flags, before, after, .. } => {
+                            add_obj(&mut cl.objs, resource, seq);
+                            rr_any = true;
+                            if !(flags & 1 != 0 || (read_only(before) && read_only(after))) {
+                                non_rr = true;
+                            }
+                        }
+                        ResBarrier::Uav { resource } => {
+                            add_obj(&mut cl.objs, resource, seq);
+                            non_rr = true;
+                        }
+                        ResBarrier::Aliasing { before, after } => {
+                            add_obj(&mut cl.objs, before, seq);
+                            add_obj(&mut cl.objs, after, seq);
+                            non_rr = true;
+                        }
+                        ResBarrier::Other(_) => non_rr = true,
+                    }
+                }
+                if non_rr {
+                    push_sync(&mut cl.sync_steps, SyncStep::BarrierAlways);
+                } else if rr_any {
+                    push_sync(&mut cl.sync_steps, SyncStep::BarrierRrOnly);
+                }
+            }
+            Entry::BarrierGroups => push_sync(&mut cl.sync_steps, SyncStep::BarrierAlways),
+            Entry::BarrierGroupsFull => {
+                let mut a = frame::rd::Rd::new(args);
+                let count = a.u32();
+                let groups = a.bytes().unwrap_or(&[]);
+                let n = (groups.len() / 16).min(count as usize);
+                let mut has_31 = false;
+                for gi in 0..n {
+                    let kind = frame::rd::u32_at(groups, gi * 16);
+                    let b = a.bytes().unwrap_or(&[]);
+                    match kind {
+                        1 => {
+                            for chunk in b.chunks_exact(64) {
+                                add_obj(&mut cl.objs, frame::rd::u64_at(chunk, 24), seq);
+                                if frame::rd::u32_at(chunk, 20) == 31 {
+                                    has_31 = true;
+                                }
+                            }
+                        }
+                        2 => {
+                            for chunk in b.chunks_exact(40) {
+                                add_obj(&mut cl.objs, frame::rd::u64_at(chunk, 16), seq);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if has_31 {
+                    cl.special_calls.push(cidx);
+                }
+                push_sync(&mut cl.sync_steps, SyncStep::BarrierAlways);
+            }
+            Entry::Sync => push_sync(&mut cl.sync_steps, SyncStep::BarrierAlways),
+            Entry::Targets => {
+                let mut a = frame::rd::Rd::new(args);
+                let count = a.u32();
+                let hb = a.bytes().unwrap_or(&[]);
+                let single = a.i32() != 0;
+                let hn = hb.len() / 8;
+                let n = if single && hn == 0 { 0 } else if single { count as usize } else { (count as usize).min(hn) };
+                if n > 8 || hn > 8 {
+                    cl.par_fb = 1;
+                } else {
+                    cl.special_calls.push(cidx);
+                }
+            }
+            Entry::ClearRtv | Entry::ClearDsv => {
+                let mut a = frame::rd::Rd::new(args);
+                let _ = a.u64();
+                if e == Entry::ClearRtv && a.bytes().unwrap_or(&[]).len() < 16 {
+                    cl.par_fb = 1;
+                } else {
+                    cl.special_calls.push(cidx);
+                    push_sync(&mut cl.sync_steps, SyncStep::Clear);
+                    cl.last_op_idx = Some(cidx);
+                }
+            }
+            Entry::CopyBufferRegion | Entry::CopyResource | Entry::CopyMemory | Entry::Write32 | Entry::Write64 => {
+                cl.special_calls.push(cidx);
+                push_sync(&mut cl.sync_steps, SyncStep::Copy);
+                cl.last_op_idx = Some(cidx);
+            }
+            Entry::ResolveQueries => {
+                cl.special_calls.push(cidx);
+                push_sync(&mut cl.sync_steps, SyncStep::CondResolve { call_idx: cidx });
+                cl.last_op_idx = Some(cidx);
+            }
+            Entry::ExecuteIndirect => {
+                if self.cur_pipe == 0 {
+                    cl.par_fb = 4;
+                } else {
+                    let mut a = frame::rd::Rd::new(args);
+                    let (sig, _max, args_addr, _off, cnt, _coff) = (a.u64(), a.u32(), a.u64(), a.u64(), a.u64(), a.u64());
+                    add_pipe(&mut cl.pipes, self.cur_pipe, seq, 1);
+                    add_obj(&mut cl.objs, sig, seq);
+                    add_obj(&mut cl.objs, args_addr, seq);
+                    add_obj(&mut cl.objs, cnt, seq);
+                    let item = (sig, self.cur_pipe, self.cur_topo == 17);
+                    if !cl.ind_sigs.contains(&item) {
+                        cl.ind_sigs.push(item);
+                    }
+                    cl.n_indirects += 1;
+                    push_sync(&mut cl.sync_steps, SyncStep::Indirect { sig });
+                    cl.last_op_idx = Some(cidx);
+                }
+            }
+            Entry::CopyTextureRegion | Entry::Resolve => {
+                cl.special_calls.push(cidx);
+                push_sync(&mut cl.sync_steps, SyncStep::Copy);
+                cl.last_op_idx = Some(cidx);
+            }
+            _ => cl.par_fb = 1,
+        }
+    }
+
+    #[inline]
+    fn finish(mut self, seen_slots: &mut SlotDedupeTable) -> ClosedList {
+        if !self.cl.slot_calls.is_empty() {
+            seen_slots.clear();
+            for &cidx in &self.cl.slot_calls {
+                for r in &self.cl.calls[cidx as usize].slots {
                     if r.addr & DEDUPED != 0 {
-                        has_deduped_slot = true;
+                        self.cl.has_deduped_slot = true;
                     } else {
                         let cw = if r.words[0] == frame::views::VIEW_TAG { r.words } else { [1, 0, 0] };
                         if seen_slots.insert(r.addr, cw) {
-                            dedup_slots.push(*r);
+                            self.cl.dedup_slots.push(*r);
                         }
                     }
                 }
-            }
-            let Some(e) = Entry::from_u16(c.entry) else {
-                if par_fb == 0 && idx > 0 && idx + 1 < calls.len() {
-                    par_fb = 1;
-                }
-                continue;
-            };
-            match e {
-                Entry::Write32 => {
-                    wait_write_idxs.push(cidx);
-                    let mut a = frame::rd::Rd::new(&c.args);
-                    let (address, value) = (a.u64(), a.u32());
-                    if address != 0 {
-                        label_writes.push((address, u64::from(value)));
-                    }
-                }
-                Entry::Write64 => {
-                    wait_write_idxs.push(cidx);
-                    let mut a = frame::rd::Rd::new(&c.args);
-                    let (address, value, _a, b) = (a.u64(), a.u64(), a.u32(), a.u32());
-                    if b == 0 && address != 0 {
-                        label_writes.push((address, value));
-                    }
-                }
-                Entry::WaitValue | Entry::WaitValue64 => {
-                    has_waits = true;
-                    wait_write_idxs.push(cidx);
-                }
-                _ => {}
-            }
-            if par_fb != 0 {
-                continue;
-            }
-            if idx == 0 {
-                let mut a0 = frame::rd::Rd::new(&c.args);
-                let _ = a0.u64();
-                cur_pipe = a0.u64();
-                add_pipe(&mut pipes, cur_pipe, c.seq, 0);
-                continue;
-            }
-            if idx + 1 == calls.len() {
-                continue;
-            }
-            match e {
-                Entry::GraphicsTable | Entry::ComputeTable | Entry::GraphicsConstant
-                | Entry::ComputeConstant | Entry::GraphicsView | Entry::ComputeView
-                | Entry::StencilRef | Entry::DepthBounds | Entry::BlendFactor | Entry::IndexBuffer
-                | Entry::VertexBuffers | Entry::Viewports | Entry::Scissors | Entry::ListResetX
-                | Entry::CopyResourceX | Entry::CopyTextureRegionX
-                | Entry::WaitValue | Entry::WaitValue64
-                | Entry::QueryMark | Entry::AllocateUpload => {}
-                Entry::Draw | Entry::DrawIndexed => {
-                    if cur_pipe == 0 {
-                        par_fb = 4;
-                    } else {
-                        add_pipe(&mut pipes, cur_pipe, c.seq, 1 | if cur_topo == 17 { 2 } else { 0 });
-                        push_sync(&mut sync_steps, SyncStep::Draw);
-                        last_op_idx = Some(cidx);
-                    }
-                }
-                Entry::Dispatch => {
-                    if cur_pipe == 0 {
-                        par_fb = 4;
-                    } else {
-                        add_pipe(&mut pipes, cur_pipe, c.seq, 1);
-                        push_sync(&mut sync_steps, SyncStep::Dispatch);
-                        last_op_idx = Some(cidx);
-                    }
-                }
-                Entry::DispatchMesh => {
-                    if cur_pipe == 0 {
-                        par_fb = 4;
-                    } else {
-                        add_pipe(&mut pipes, cur_pipe, c.seq, 1);
-                        push_sync(&mut sync_steps, SyncStep::Draw);
-                        last_op_idx = Some(cidx);
-                    }
-                }
-                Entry::DispatchMeshX => {
-                    let mut a = frame::rd::Rd::new(&c.args);
-                    let (_groups, _flags, indirect, _payload) = (a.u32(), a.u64(), a.u64(), a.u64());
-                    if indirect != 0 {
-                        // Recorded in Stage 2 (`execworker.rs`) with the same dropped-indirect note as serial.
-                    } else if cur_pipe == 0 {
-                        par_fb = 4;
-                    } else {
-                        add_pipe(&mut pipes, cur_pipe, c.seq, 1);
-                        push_sync(&mut sync_steps, SyncStep::Draw);
-                        last_op_idx = Some(cidx);
-                    }
-                }
-                Entry::DispatchX => {
-                    let mut a = frame::rd::Rd::new(&c.args);
-                    let raw = a.bytes().unwrap_or(&[]);
-                    if raw.len() < 16 || cur_pipe == 0 {
-                        par_fb = 4;
-                    } else {
-                        let flags = u32::from_le_bytes(raw[12..16].try_into().unwrap());
-                        add_pipe(&mut pipes, cur_pipe, c.seq, 1 | if flags & 0x20 != 0 { 4 } else { 0 });
-                        push_sync(&mut sync_steps, SyncStep::Dispatch);
-                        last_op_idx = Some(cidx);
-                    }
-                }
-                Entry::SetPipeline => {
-                    let mut a = frame::rd::Rd::new(&c.args);
-                    cur_pipe = a.u64();
-                    add_pipe(&mut pipes, cur_pipe, c.seq, 0);
-                }
-                Entry::Topology => {
-                    let mut a = frame::rd::Rd::new(&c.args);
-                    cur_topo = a.u32();
-                }
-                Entry::GraphicsConstants | Entry::ComputeConstants => {
-                    let mut a = frame::rd::Rd::new(&c.args);
-                    let (_slot, count) = (a.u32(), a.u32());
-                    let values = a.bytes().unwrap_or(&[]);
-                    if (count as usize).min(values.len() / 4) > 128 {
-                        par_fb = 1;
-                    }
-                }
-                Entry::Heaps => {
-                    let mut a = frame::rd::Rd::new(&c.args);
-                    let _ = a.u32();
-                    let hb = a.bytes().unwrap_or(&[]);
-                    if hb.len() / 8 > 4 {
-                        par_fb = 1;
-                    } else {
-                        for chunk in hb.chunks_exact(8) {
-                            add_obj(&mut objs, u64::from_le_bytes(chunk.try_into().unwrap()), c.seq);
-                        }
-                    }
-                }
-                Entry::Barrier => {
-                    let mut a = frame::rd::Rd::new(&c.args);
-                    let _ = a.u32();
-                    let b = a.bytes().unwrap_or(&[]);
-                    let (mut non_rr, mut rr_any) = (false, false);
-                    for chunk in b.chunks_exact(ResBarrier::SIZE) {
-                        let x = ResBarrier::parse_one(chunk);
-                        match x {
-                            ResBarrier::Transition { resource, flags, before, after, .. } => {
-                                add_obj(&mut objs, resource, c.seq);
-                                rr_any = true;
-                                if !(flags & 1 != 0 || (read_only(before) && read_only(after))) {
-                                    non_rr = true;
-                                }
-                            }
-                            ResBarrier::Uav { resource } => {
-                                add_obj(&mut objs, resource, c.seq);
-                                non_rr = true;
-                            }
-                            ResBarrier::Aliasing { before, after } => {
-                                add_obj(&mut objs, before, c.seq);
-                                add_obj(&mut objs, after, c.seq);
-                                non_rr = true;
-                            }
-                            ResBarrier::Other(_) => non_rr = true,
-                        }
-                    }
-                    if non_rr {
-                        push_sync(&mut sync_steps, SyncStep::BarrierAlways);
-                    } else if rr_any {
-                        push_sync(&mut sync_steps, SyncStep::BarrierRrOnly);
-                    }
-                }
-                Entry::BarrierGroups => push_sync(&mut sync_steps, SyncStep::BarrierAlways),
-                Entry::BarrierGroupsFull => {
-                    let mut a = frame::rd::Rd::new(&c.args);
-                    let count = a.u32();
-                    let groups = a.bytes().unwrap_or(&[]);
-                    let n = (groups.len() / 16).min(count as usize);
-                    let mut has_31 = false;
-                    for gi in 0..n {
-                        let kind = frame::rd::u32_at(groups, gi * 16);
-                        let b = a.bytes().unwrap_or(&[]);
-                        match kind {
-                            1 => {
-                                for chunk in b.chunks_exact(64) {
-                                    add_obj(&mut objs, frame::rd::u64_at(chunk, 24), c.seq);
-                                    if frame::rd::u32_at(chunk, 20) == 31 {
-                                        has_31 = true;
-                                    }
-                                }
-                            }
-                            2 => {
-                                for chunk in b.chunks_exact(40) {
-                                    add_obj(&mut objs, frame::rd::u64_at(chunk, 16), c.seq);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    if has_31 {
-                        special_calls.push(cidx);
-                    }
-                    push_sync(&mut sync_steps, SyncStep::BarrierAlways);
-                }
-                Entry::Sync => push_sync(&mut sync_steps, SyncStep::BarrierAlways),
-                Entry::Targets => {
-                    let mut a = frame::rd::Rd::new(&c.args);
-                    let count = a.u32();
-                    let hb = a.bytes().unwrap_or(&[]);
-                    let single = a.i32() != 0;
-                    let hn = hb.len() / 8;
-                    let n = if single && hn == 0 { 0 } else if single { count as usize } else { (count as usize).min(hn) };
-                    if n > 8 || hn > 8 {
-                        par_fb = 1;
-                    } else {
-                        special_calls.push(cidx);
-                    }
-                }
-                Entry::ClearRtv | Entry::ClearDsv => {
-                    let mut a = frame::rd::Rd::new(&c.args);
-                    let _ = a.u64();
-                    if e == Entry::ClearRtv && a.bytes().unwrap_or(&[]).len() < 16 {
-                        par_fb = 1;
-                    } else {
-                        special_calls.push(cidx);
-                        push_sync(&mut sync_steps, SyncStep::Clear);
-                        last_op_idx = Some(cidx);
-                    }
-                }
-                Entry::CopyBufferRegion | Entry::CopyResource | Entry::CopyMemory | Entry::Write32 | Entry::Write64 => {
-                    special_calls.push(cidx);
-                    push_sync(&mut sync_steps, SyncStep::Copy);
-                    last_op_idx = Some(cidx);
-                }
-                Entry::ResolveQueries => {
-                    special_calls.push(cidx);
-                    push_sync(&mut sync_steps, SyncStep::CondResolve { call_idx: cidx });
-                    last_op_idx = Some(cidx);
-                }
-                Entry::ExecuteIndirect => {
-                    if cur_pipe == 0 {
-                        par_fb = 4;
-                    } else {
-                        let mut a = frame::rd::Rd::new(&c.args);
-                        let (sig, _max, args, _off, cnt, _coff) = (a.u64(), a.u32(), a.u64(), a.u64(), a.u64(), a.u64());
-                        add_pipe(&mut pipes, cur_pipe, c.seq, 1);
-                        add_obj(&mut objs, sig, c.seq);
-                        add_obj(&mut objs, args, c.seq);
-                        add_obj(&mut objs, cnt, c.seq);
-                        let item = (sig, cur_pipe, cur_topo == 17);
-                        if !ind_sigs.contains(&item) {
-                            ind_sigs.push(item);
-                        }
-                        n_indirects += 1;
-                        push_sync(&mut sync_steps, SyncStep::Indirect { sig });
-                        last_op_idx = Some(cidx);
-                    }
-                }
-                Entry::CopyTextureRegion | Entry::Resolve => {
-                    special_calls.push(cidx);
-                    push_sync(&mut sync_steps, SyncStep::Copy);
-                    last_op_idx = Some(cidx);
-                }
-                _ => par_fb = 1,
             }
         }
-        Self {
-            calls,
-            has_waits,
-            wait_write_idxs,
-            label_writes,
-            par_fb,
-            max_seq,
-            total_slots,
-            n_indirects,
-            has_deduped_slot,
-            last_op_idx,
-            slot_calls,
-            dedup_slots,
-            pipes,
-            objs,
-            ind_sigs,
-            special_calls,
-            sync_steps,
-        }
+        self.cl
     }
 }
 
@@ -575,7 +567,7 @@ const BIG_SLOTS: usize = 512;
 pub struct Decoder {
     pending: Vec<SlotRead>,
     pending_targets: Vec<(u64, [u8; TargetRecord::SIZE])>,
-    open: HashMap<u64, Vec<Rec>>,
+    open: HashMap<u64, OpenList>,
     /// Closed lists' recordings, shared with the Executes that name them (`Item::Execute`) and the
     /// parts of them a queue holds (`Held::Part`): a Reset records into another Vec while those
     /// still read the old one.
@@ -588,8 +580,8 @@ pub struct Decoder {
     /// again: taken whole, so those reads are not copied. Kept apart from `slot_pool`, whose
     /// buffers stay with a call's record for a frame or longer and must stay small.
     big_pool: Vec<Vec<SlotRead>>,
-    /// Emptied recordings whose list was not the next to be reset.
-    list_pool: Vec<Vec<Rec>>,
+    /// Pooled `ClosedList` containers whose calls & metadata vectors retain heap capacity.
+    closed_pool: Vec<ClosedList>,
     /// Emptied item lists of handled batches.
     item_pool: Vec<Vec<Item>>,
     seen_slots: SlotDedupeTable,
@@ -654,8 +646,8 @@ impl Decoder {
         match (Event { kind, seq, payload }).parse() {
             Parsed::Gone(id) => {
                 // (Its recordings go with it; the renderer does the rest.)
-                if let Some(v) = self.open.remove(&id) {
-                    self.spare(v);
+                if let Some(open) = self.open.remove(&id) {
+                    self.spare_closed(open.cl);
                 }
                 if let Some(v) = self.closed.remove(&id) {
                     self.spent(v);
@@ -713,28 +705,56 @@ impl Decoder {
                 // executed only closed, and Reset begins a new recording), so its buffers
                 // are reused rather than freed once the new one closes. One an Execute or a
                 // held part still reads comes back later (`reuse`); a spare one is taken then.
-                let mut v = self
+                let cl = self
                     .closed
                     .remove(&this)
                     .and_then(|old| Arc::try_unwrap(old).ok())
-                    .map(|old| self.recycle(old.calls))
-                    .or_else(|| self.list_pool.pop())
+                    .map(|old| self.recycle_closed(old))
+                    .or_else(|| self.closed_pool.pop())
                     .unwrap_or_default();
-                v.push(rec);
-                if let Some(stale) = self.open.insert(this, v) {
-                    self.spare(stale);
+                let slots_len = rec.slots.len();
+                let mut open = OpenList::new(cl);
+                open.push_call(e, 0, seq, args, slots_len);
+                open.cl.calls.push(rec);
+                if let Some(stale) = self.open.insert(this, open) {
+                    self.spare_closed(stale.cl);
                 }
             }
             Entry::ListClose => {
-                let mut v = self.open.remove(&this).unwrap_or_default();
-                v.push(rec);
-                self.closed.insert(this, Arc::new(ClosedList::build(v, &mut self.seen_slots)));
+                let built = if let Some(mut open) = self.open.remove(&this) {
+                    let cidx = open.cl.calls.len() as u32;
+                    if seq > open.cl.max_seq {
+                        open.cl.max_seq = seq;
+                    }
+                    if !rec.slots.is_empty() {
+                        open.cl.total_slots += rec.slots.len() as u64;
+                        open.cl.slot_calls.push(cidx);
+                    }
+                    open.cl.calls.push(rec);
+                    Arc::new(open.finish(&mut self.seen_slots))
+                } else {
+                    let cl = self.closed_pool.pop().unwrap_or_default();
+                    let mut open = OpenList::new(cl);
+                    open.cl.par_fb = 255;
+                    open.cl.max_seq = seq;
+                    if !rec.slots.is_empty() {
+                        open.cl.total_slots = rec.slots.len() as u64;
+                        open.cl.slot_calls.push(0);
+                    }
+                    open.cl.calls.push(rec);
+                    Arc::new(open.finish(&mut self.seen_slots))
+                };
+                self.closed.insert(this, built);
             }
             // (Their work comes as the plain call they make, recorded after them. Not so DispatchX,
             // which boxon-gpu-vk runs itself, with its flags.)
             Entry::ListResetX | Entry::CopyResourceX | Entry::CopyTextureRegionX => self.give_back(rec),
             _ => match self.open.get_mut(&this) {
-                Some(v) => v.push(rec),
+                Some(open) => {
+                    let cidx = open.cl.calls.len() as u32;
+                    open.push_call(e, cidx, seq, args, rec.slots.len());
+                    open.cl.calls.push(rec);
+                }
                 None => self.give_back(rec),
             },
         }
@@ -823,30 +843,35 @@ impl Decoder {
 
     /// A record that goes into no recording: its buffers stay.
     fn give_back(&mut self, r: Rec) {
-        self.keep_slots(r.slots);
-    }
-
-    /// Empties a list's records, keeping their slot-read buffers; returns the empty list.
-    fn recycle(&mut self, mut old: Vec<Rec>) -> Vec<Rec> {
-        for r in old.drain(..) {
+        if r.slots.capacity() > 0 {
             self.keep_slots(r.slots);
         }
-        old
     }
 
-    /// A recording nothing records into any more: emptied and kept for a later list.
-    fn spare(&mut self, v: Vec<Rec>) {
+    /// Empties a `ClosedList`'s calls and metadata while keeping heap capacities for reuse.
+    fn recycle_closed(&mut self, mut cl: ClosedList) -> ClosedList {
+        for r in cl.calls.drain(..) {
+            if r.slots.capacity() > 0 {
+                self.keep_slots(r.slots);
+            }
+        }
+        cl.clear_for_reuse();
+        cl
+    }
+
+    /// A `ClosedList` nothing reads any more: emptied and kept for a later list.
+    fn spare_closed(&mut self, cl: ClosedList) {
         const LIST_POOL: usize = 1024;
-        let v = self.recycle(v);
-        if v.capacity() > 0 && self.list_pool.len() < LIST_POOL {
-            self.list_pool.push(v);
+        let cl = self.recycle_closed(cl);
+        if (cl.calls.capacity() > 0 || cl.sync_steps.capacity() > 0) && self.closed_pool.len() < LIST_POOL {
+            self.closed_pool.push(cl);
         }
     }
 
     /// A closed recording one holder is done with: reused if that was the last.
     fn spent(&mut self, v: Arc<ClosedList>) {
         if let Ok(cl) = Arc::try_unwrap(v) {
-            self.spare(cl.calls);
+            self.spare_closed(cl);
         }
     }
 
@@ -970,7 +995,7 @@ mod tests {
         assert!(Arc::ptr_eq(l0[0].as_ref().unwrap(), l1[0].as_ref().unwrap()));
         // The handled batch's buffers come back and are used again.
         dec.reuse(d);
-        assert_eq!(dec.list_pool.len(), 2);
+        assert_eq!(dec.closed_pool.len(), 2);
         assert_eq!(dec.item_pool.len(), 1);
     }
 
