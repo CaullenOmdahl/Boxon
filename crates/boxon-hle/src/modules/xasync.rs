@@ -548,12 +548,20 @@ const OP_GET_RESULT: u32 = 2;
 const OP_CANCEL: u32 = 3;
 const OP_CLEANUP: u32 = 4;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CallState {
+    Pending,
+    Completing,
+    Done,
+}
+
 /// One call in flight, until its result is taken or it fails.
 struct Call {
     provider: Provider,
     context: usize,
     identity: usize,
-    done: Mutex<bool>,
+    done: Mutex<CallState>,
+    cleaned: AtomicBool,
     finished: Condvar,
 }
 
@@ -598,7 +606,7 @@ fn status(block: *mut AsyncBlock) -> HRESULT {
 fn release(block: *mut AsyncBlock) {
     // Unlocked before the provider runs: it may call back into us.
     let removed = lock(&CALLS).remove(&(block as usize));
-    if let Some(call) = removed {
+    if let Some(call) = removed && !call.cleaned.swap(true, Ordering::AcqRel) {
         call.provider(OP_CLEANUP, block, 0, std::ptr::null_mut());
     }
 }
@@ -628,7 +636,8 @@ pub fn XAsyncBegin(
                     provider,
                     context: context as usize,
                     identity: identity as usize,
-                    done: Mutex::new(false),
+                    done: Mutex::new(CallState::Pending),
+                    cleaned: AtomicBool::new(false),
                     finished: Condvar::new(),
                 });
                 slot.insert(call.clone());
@@ -683,9 +692,15 @@ pub fn XAsyncComplete(block: *mut AsyncBlock, result: HRESULT, required_size: us
     if result == E_PENDING {
         return;
     }
-    let mut done = lock(&call.done);
-    if *done {
-        return;
+    // INVARIANT (#206): Transition `call.done` through `Pending -> Completing -> Done` and release
+    // the mutex before running `OP_CLEANUP` so re-entrant callbacks inside `OP_CLEANUP` cannot
+    // deadlock while concurrent completions are still serialized and waiters block until `Done`.
+    {
+        let mut state = lock(&call.done);
+        if *state != CallState::Pending {
+            return;
+        }
+        *state = CallState::Completing;
     }
     // Read before publishing: once the status is set, the title may free
     // the block.
@@ -693,13 +708,18 @@ pub fn XAsyncComplete(block: *mut AsyncBlock, result: HRESULT, required_size: us
     let (handle, routine) = unsafe { ((*block).queue, (*block).callback) };
     let (status, size) = words(block);
     if result < 0 || required_size == 0 {
-        release(block);
+        if !call.cleaned.swap(true, Ordering::AcqRel) {
+            call.provider(OP_CLEANUP, block, 0, std::ptr::null_mut());
+        }
+        lock(&CALLS).remove(&(block as usize));
     }
     size.store(required_size, Ordering::Release);
     status.store(result as u32 as usize, Ordering::Release);
-    *done = true;
-    call.finished.notify_all();
-    drop(done);
+    {
+        let mut state = lock(&call.done);
+        *state = CallState::Done;
+        call.finished.notify_all();
+    }
     if routine.is_some() {
         let task = Task::new(block.cast(), complete);
         match queue(handle) {
@@ -714,8 +734,8 @@ pub fn XAsyncGetStatus(block: *mut AsyncBlock, wait: bool) -> HRESULT {
         return E_INVALIDARG;
     }
     if wait && let Some(call) = call(block) {
-        let done = lock(&call.done);
-        drop(call.finished.wait_while(done, |d| !*d));
+        let state = lock(&call.done);
+        drop(call.finished.wait_while(state, |d| *d != CallState::Done));
     }
     status(block)
 }
@@ -1401,5 +1421,98 @@ mod tests {
             }
             XTaskQueueCloseHandle(q);
         }
+    }
+
+    #[test]
+    fn reentrant_complete_and_cancel_during_op_cleanup_do_not_deadlock_or_double_clean() {
+        use std::sync::atomic::AtomicUsize;
+
+        static CLEANUPS: AtomicUsize = AtomicUsize::new(0);
+        static REENTRANT_STATUS: AtomicUsize = AtomicUsize::new(0);
+        extern "system" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
+            let block = unsafe { (*data).block };
+            match op {
+                OP_BEGIN => S_OK,
+                OP_CLEANUP => {
+                    CLEANUPS.fetch_add(1, Ordering::SeqCst);
+                    // Re-enter XAsyncComplete, XAsyncCancel, and XAsyncGetStatus while cleanup runs.
+                    XAsyncComplete(block, S_OK, 16);
+                    XAsyncCancel(block);
+                    REENTRANT_STATUS.store(XAsyncGetStatus(block, false) as u32 as usize, Ordering::SeqCst);
+                    S_OK
+                }
+                _ => S_OK,
+            }
+        }
+
+        CLEANUPS.store(0, Ordering::SeqCst);
+        let mut block = AsyncBlock {
+            queue: std::ptr::null(),
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        };
+        assert_eq!(
+            XAsyncBegin(&mut block, std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), Some(provider)),
+            S_OK
+        );
+        XAsyncComplete(&mut block, E_ABORT, 0);
+        assert_eq!(CLEANUPS.load(Ordering::SeqCst), 1, "OP_CLEANUP must run exactly once");
+        assert_eq!(REENTRANT_STATUS.load(Ordering::SeqCst) as u32 as HRESULT, E_PENDING);
+        assert_eq!(XAsyncGetStatus(&mut block, true), E_ABORT);
+    }
+
+    #[test]
+    fn waiter_blocks_until_op_cleanup_finishes_and_observes_final_status() {
+        static IN_CLEANUP: AtomicBool = AtomicBool::new(false);
+        static ALLOW_EXIT: AtomicBool = AtomicBool::new(false);
+        extern "system" fn provider(op: u32, _data: *const ProviderData) -> HRESULT {
+            match op {
+                OP_BEGIN => S_OK,
+                OP_CLEANUP => {
+                    IN_CLEANUP.store(true, Ordering::SeqCst);
+                    while !ALLOW_EXIT.load(Ordering::SeqCst) {
+                        std::thread::yield_now();
+                    }
+                    S_OK
+                }
+                _ => S_OK,
+            }
+        }
+
+        IN_CLEANUP.store(false, Ordering::SeqCst);
+        ALLOW_EXIT.store(false, Ordering::SeqCst);
+        let mut block = Box::new(AsyncBlock {
+            queue: std::ptr::null(),
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        });
+        assert_eq!(
+            XAsyncBegin(&mut *block, std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), Some(provider)),
+            S_OK
+        );
+        let raw_ptr = (&mut *block as *mut AsyncBlock) as usize;
+        let t = std::thread::spawn(move || {
+            let ptr = raw_ptr as *mut AsyncBlock;
+            XAsyncComplete(ptr, E_ABORT, 0);
+        });
+        while !IN_CLEANUP.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        // Start waiter while OP_CLEANUP is in flight; verify it waits until ALLOW_EXIT flips.
+        let waiter_done = std::sync::Arc::new(AtomicBool::new(false));
+        let waiter_done_c = waiter_done.clone();
+        let w = std::thread::spawn(move || {
+            let ptr = raw_ptr as *mut AsyncBlock;
+            let hr = XAsyncGetStatus(ptr, true);
+            waiter_done_c.store(true, Ordering::SeqCst);
+            hr
+        });
+        std::thread::sleep(Duration::from_millis(10));
+        assert!(!waiter_done.load(Ordering::SeqCst), "waiter must not return while OP_CLEANUP is running");
+        ALLOW_EXIT.store(true, Ordering::SeqCst);
+        t.join().unwrap();
+        assert_eq!(w.join().unwrap(), E_ABORT);
     }
 }

@@ -529,7 +529,7 @@ pub fn launch_title(
                 }
                 LaunchStatus::Stopped => {
                     push_session_log(&session_logs, &app, "[boxon] stopped by user");
-                    emit_notice(&app, "warn", "Stopped:", format!("Stopped {title_name}."));
+                    emit_notice(&app, "info", "Stopped:", format!("Stopped {title_name}."));
                 }
                 other => {
                     push_session_log(
@@ -638,7 +638,7 @@ pub fn warm_title(
             LaunchStatus::Stopped => {
                 emit_notice(
                     &app,
-                    "warn",
+                    "info",
                     "Stopped:",
                     format!("Stopped preparation for {title_name}."),
                 );
@@ -659,7 +659,7 @@ pub fn warm_title(
 pub fn stop_active(app: tauri::AppHandle, state: State<'_, AppState>) {
     state.skip_warm.store(false, Ordering::Release);
     state.launch_ctrl.request_stop();
-    emit_notice(&app, "warn", "Stopping:", "Requested the active session to stop.");
+    emit_notice(&app, "info", "Stopping:", "Requested the active session to stop.");
 }
 
 #[tauri::command]

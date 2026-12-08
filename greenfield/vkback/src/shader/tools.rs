@@ -692,76 +692,90 @@ impl Tools {
     /// threads; written by this process, some shaders a transaction, so another process's writes
     /// get their turn and a kill loses little. How many were made.
     pub fn prepare(&self, wanted: &[(String, String)]) -> usize {
+        self.prepare_with_progress(wanted, &|_| {})
+    }
+
+    pub fn prepare_with_progress(
+        &self,
+        wanted: &[(String, String)],
+        on_progress: &(dyn Fn(usize) + Sync),
+    ) -> usize {
         // Not there, or there and unusable (made again, counted: `usable`).
         let todo: Vec<&(String, String)> = wanted.iter().filter(|(st, h)| !self.usable(st, h)).collect();
         if todo.is_empty() {
             return 0;
         }
-        let Ok(dir) = self.scratch_new("batch") else { return 0 };
-        let (tin, tout) = (dir.join("in"), dir.join("out"));
-        std::fs::create_dir_all(&tin).unwrap();
-        let mut stage_of: FxMap<&str, &str> = FxMap::default();
-        for (stage, hash) in &todo {
-            if let Ok(c) = self.container(stage, hash) {
-                if std::fs::write(tin.join(format!("{stage}-{hash}.bin")), &*c).is_ok() {
-                    stage_of.insert(hash, stage);
-                }
-            }
-        }
-        let mut cmd = Command::new(&self.translate_dir);
-        cmd.arg(&tin).arg(&tout);
-        super::apply_rt_env(&mut cmd);
-        let _ = cmd.output();
-        // (dir, hash) of every translated shader
-        let mut found = vec![];
-        for d in std::fs::read_dir(&tout).into_iter().flatten().flatten() {
-            for f in std::fs::read_dir(d.path()).into_iter().flatten().flatten() {
-                if let Some(h) = f.file_name().to_string_lossy().strip_suffix(".dxil") {
-                    found.push((d.path(), h.to_owned()));
-                }
-            }
-        }
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let ok = std::sync::atomic::AtomicUsize::new(0);
-        let waiting: Mutex<Vec<Write>> = Mutex::new(vec![]);
-        let write = |batch: Vec<Write>| match self.write_now(&batch) {
-            Ok(()) => {
-                ok.fetch_add(batch.len(), Relaxed);
-            }
-            Err(e) => db_error(&e),
-        };
-        std::thread::scope(|sc| {
-            for _ in 0..8 {
-                sc.spawn(|| loop {
-                    let i = next.fetch_add(1, Relaxed);
-                    let Some((d, hash)) = found.get(i) else { break };
-                    let Some(stage) = stage_of.get(hash.as_str()) else { continue };
-                    let Ok(raw) = std::fs::read(d.join(format!("{hash}.meta.json"))) else { continue };
-                    let Ok(meta) = serde_json::from_slice::<serde_json::Value>(&raw) else { continue };
-                    let Ok(container) = std::fs::read(tin.join(format!("{stage}-{hash}.bin"))) else { continue };
-                    // The base as translate-dir's folder names the stage (the batch always did).
-                    let base = push_base_of(&d.file_name().unwrap().to_string_lossy());
-                    let spv = dir.join(format!("{hash}.b{base}.spv"));
-                    let made = self.probe_one((stage, hash, base), d, meta, &container, &spv);
-                    let _ = std::fs::remove_file(&spv);
-                    let Ok(made) = made else { continue };
-                    let batch = {
-                        let mut w = lk(&waiting);
-                        w.push(Write::Shader { hash: hash.clone(), base, meta: made.meta, spirv: Arc::new(made.spirv), dxil: made.dxil });
-                        if w.len() >= 16 { std::mem::take(&mut *w) } else { vec![] }
-                    };
-                    if !batch.is_empty() {
-                        write(batch);
+        let mut total_ok = 0usize;
+        for chunk in todo.chunks(512) {
+            let Ok(dir) = self.scratch_new("batch") else { return total_ok };
+            let (tin, tout) = (dir.join("in"), dir.join("out"));
+            std::fs::create_dir_all(&tin).unwrap();
+            let mut stage_of: FxMap<&str, &str> = FxMap::default();
+            for (stage, hash) in chunk {
+                if let Ok(c) = self.container(stage, hash) {
+                    if std::fs::write(tin.join(format!("{stage}-{hash}.bin")), &*c).is_ok() {
+                        stage_of.insert(hash, stage);
                     }
-                });
+                }
             }
-        });
-        let rest = std::mem::take(&mut *lk(&waiting));
-        if !rest.is_empty() {
-            write(rest);
+            let mut cmd = Command::new(&self.translate_dir);
+            cmd.arg(&tin).arg(&tout);
+            super::apply_rt_env(&mut cmd);
+            let _ = cmd.output();
+            // (dir, hash) of every translated shader
+            let mut found = vec![];
+            for d in std::fs::read_dir(&tout).into_iter().flatten().flatten() {
+                for f in std::fs::read_dir(d.path()).into_iter().flatten().flatten() {
+                    if let Some(h) = f.file_name().to_string_lossy().strip_suffix(".dxil") {
+                        found.push((d.path(), h.to_owned()));
+                    }
+                }
+            }
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let ok = std::sync::atomic::AtomicUsize::new(0);
+            let waiting: Mutex<Vec<Write>> = Mutex::new(vec![]);
+            let write = |batch: Vec<Write>| match self.write_now(&batch) {
+                Ok(()) => {
+                    let n = batch.len();
+                    ok.fetch_add(n, Relaxed);
+                    on_progress(n);
+                }
+                Err(e) => db_error(&e),
+            };
+            std::thread::scope(|sc| {
+                for _ in 0..8 {
+                    sc.spawn(|| loop {
+                        let i = next.fetch_add(1, Relaxed);
+                        let Some((d, hash)) = found.get(i) else { break };
+                        let Some(stage) = stage_of.get(hash.as_str()) else { continue };
+                        let Ok(raw) = std::fs::read(d.join(format!("{hash}.meta.json"))) else { continue };
+                        let Ok(meta) = serde_json::from_slice::<serde_json::Value>(&raw) else { continue };
+                        let Ok(container) = std::fs::read(tin.join(format!("{stage}-{hash}.bin"))) else { continue };
+                        // The base as translate-dir's folder names the stage (the batch always did).
+                        let base = push_base_of(&d.file_name().unwrap().to_string_lossy());
+                        let spv = dir.join(format!("{hash}.b{base}.spv"));
+                        let made = self.probe_one((stage, hash, base), d, meta, &container, &spv);
+                        let _ = std::fs::remove_file(&spv);
+                        let Ok(made) = made else { continue };
+                        let batch = {
+                            let mut w = lk(&waiting);
+                            w.push(Write::Shader { hash: hash.clone(), base, meta: made.meta, spirv: Arc::new(made.spirv), dxil: made.dxil });
+                            if w.len() >= 16 { std::mem::take(&mut *w) } else { vec![] }
+                        };
+                        if !batch.is_empty() {
+                            write(batch);
+                        }
+                    });
+                }
+            });
+            let rest = std::mem::take(&mut *lk(&waiting));
+            if !rest.is_empty() {
+                write(rest);
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+            total_ok += ok.load(Relaxed);
         }
-        let _ = std::fs::remove_dir_all(&dir);
-        ok.load(Relaxed)
+        total_ok
     }
 
     /// Translates the shader: translate-dir, then dxil-probe, in a scratch folder of this call.

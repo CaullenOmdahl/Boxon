@@ -76,11 +76,12 @@ function addToast(tone, prefix, body) {
   state.toasts.push({ id, tone, prefix, body });
   if (state.toasts.length > 4) state.toasts.shift();
   renderToasts();
-  if (tone === "ok" || tone === "info") {
+  if (tone === "ok" || tone === "info" || tone === "warn") {
+    const ttlMs = tone === "warn" ? 8000 : 5200;
     setTimeout(() => {
       state.toasts = state.toasts.filter((t) => t.id !== id);
       renderToasts();
-    }, 5200);
+    }, ttlMs);
   }
 }
 

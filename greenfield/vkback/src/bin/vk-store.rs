@@ -348,7 +348,24 @@ fn warm(store: &Path) -> Result<(), String> {
     let no_container = all_wanted.len() - total;
     let cached = have.iter().filter(|(st, h)| tools.usable(st, h)).count();
     eprintln!("vk-store warm: {cached}/{total}");
-    let ok = tools.prepare(&have);
+    let done = std::sync::atomic::AtomicUsize::new(cached);
+    let last_reported = std::sync::atomic::AtomicUsize::new(cached);
+    let ok = tools.prepare_with_progress(&have, &|added| {
+        let cur = done.fetch_add(added, std::sync::atomic::Ordering::Relaxed) + added;
+        let prev = last_reported.load(std::sync::atomic::Ordering::Relaxed);
+        if (cur >= prev + 64 || cur >= total)
+            && last_reported
+                .compare_exchange(
+                    prev,
+                    cur,
+                    std::sync::atomic::Ordering::Relaxed,
+                    std::sync::atomic::Ordering::Relaxed,
+                )
+                .is_ok()
+        {
+            eprintln!("vk-store warm: {cur}/{total}");
+        }
+    });
     let t_translate = t0.elapsed();
     let failed = have.iter().filter(|(st, h)| !tools.usable(st, h)).count();
     if total > 0 {
@@ -1050,6 +1067,16 @@ mod tests {
         ]));
         assert_eq!(total_bytes, 3 * 16 + 32);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn warm_progress_line_format_matches_gui_parser() {
+        let line = format!("vk-store warm: {}/{}", 256, 1024);
+        assert!(line.starts_with("vk-store warm:"));
+        let body = line.strip_prefix("vk-store warm:").unwrap().trim();
+        let (done_s, total_s) = body.split_once('/').unwrap();
+        assert_eq!(done_s.trim().parse::<usize>().unwrap(), 256);
+        assert_eq!(total_s.trim().parse::<usize>().unwrap(), 1024);
     }
 }
 
