@@ -74,7 +74,7 @@ impl Cut {
 /// part (without their slot reads, done already), the part's calls, the list's close. A wait
 /// before any work joins the waits of the part it starts. A list without a reset and a close is
 /// one part of all its calls.
-pub(super) fn cut_parts(calls: &[Rec]) -> Vec<(Vec<ValueWait>, Cut)> {
+pub(super) fn cut_parts(calls: &[Rec], args_buf: &[u8]) -> Vec<(Vec<ValueWait>, Cut)> {
     use vicrec::event::Entry;
     let has_wait = calls.iter().any(|c| matches!(Entry::from_u16(c.entry), Some(Entry::WaitValue | Entry::WaitValue64)));
     if !has_wait {
@@ -86,7 +86,7 @@ pub(super) fn cut_parts(calls: &[Rec]) -> Vec<(Vec<ValueWait>, Cut)> {
             _ => {}
         }
     }
-    let decoded: Vec<Option<Call>> = calls.iter().map(|c| decode::decode_call(c.entry, c.this, &c.args).ok().map(|r| r.call)).collect();
+    let decoded: Vec<Option<Call>> = calls.iter().map(|c| decode::decode_call(c.entry, c.this, super::liststage::args_of(args_buf, c)).ok().map(|r| r.call)).collect();
     let reset = calls.iter().zip(&decoded).position(|(_, d)| matches!(d, Some(Call::ListReset { .. })));
     let close = calls.iter().zip(&decoded).rposition(|(_, d)| matches!(d, Some(Call::ListClose)));
     let (Some(reset), Some(close)) = (reset, close) else {
@@ -142,11 +142,13 @@ fn whole(n: usize) -> Vec<(Vec<ValueWait>, Cut)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::live::{Args, Rec};
+    use crate::live::Rec;
     use vicrec::event::Entry;
 
-    fn rec(e: Entry, args: &[u8]) -> Rec {
-        Rec { seq: 0, entry: e as u16, this: 0, args: Args::new(args), slots: vec![], targets: vec![] }
+    fn rec(buf: &mut Vec<u8>, e: Entry, args: &[u8]) -> Rec {
+        let off = buf.len() as u32;
+        buf.extend_from_slice(args);
+        Rec { seq: 0, entry: e as u16, this: 0, args_off: off, args_len: args.len() as u32, slots: vec![], targets: vec![] }
     }
 
     /// A list cut at a value wait: each part runs the reset, the state before it (without its slot
@@ -158,16 +160,17 @@ mod tests {
         wait.extend_from_slice(&0x1000u64.to_le_bytes());
         wait.extend_from_slice(&1u32.to_le_bytes());
         wait.extend_from_slice(&7u64.to_le_bytes());
+        let mut buf = vec![];
         let calls = vec![
-            rec(Entry::ListReset, &[0; 16]),
-            rec(Entry::SetPipeline, &5u64.to_le_bytes()),
-            rec(Entry::Draw, &draw),
-            rec(Entry::WaitValue, &wait),
-            rec(Entry::SetPipeline, &6u64.to_le_bytes()),
-            rec(Entry::Draw, &draw),
-            rec(Entry::ListClose, &[]),
+            rec(&mut buf, Entry::ListReset, &[0; 16]),
+            rec(&mut buf, Entry::SetPipeline, &5u64.to_le_bytes()),
+            rec(&mut buf, Entry::Draw, &draw),
+            rec(&mut buf, Entry::WaitValue, &wait),
+            rec(&mut buf, Entry::SetPipeline, &6u64.to_le_bytes()),
+            rec(&mut buf, Entry::Draw, &draw),
+            rec(&mut buf, Entry::ListClose, &[]),
         ];
-        let parts = cut_parts(&calls);
+        let parts = cut_parts(&calls, &buf);
         assert_eq!(parts.len(), 2);
         assert!(parts[0].0.is_empty());
         assert_eq!(parts[0].1.picks().collect::<Vec<_>>(), vec![(0, true), (1, true), (2, true), (6, true)]);
@@ -175,6 +178,6 @@ mod tests {
         assert_eq!((parts[1].0[0].address, parts[1].0[0].value), (0x1000, 7));
         assert_eq!(parts[1].1.picks().collect::<Vec<_>>(), vec![(0, true), (1, false), (4, true), (5, true), (6, true)]);
         // No reset and close: one part of every call.
-        assert_eq!(cut_parts(&calls[1..3])[0].1.picks().collect::<Vec<_>>(), vec![(0, true), (1, true)]);
+        assert_eq!(cut_parts(&calls[1..3], &buf)[0].1.picks().collect::<Vec<_>>(), vec![(0, true), (1, true)]);
     }
 }

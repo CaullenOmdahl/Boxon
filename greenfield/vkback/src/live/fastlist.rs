@@ -9,11 +9,11 @@ impl Live {
     /// Decodes and replays `c` without heap allocations when `c.entry` is a hot list call with
     /// stack-bounded slices. Returns `false` to fall back to `decode::decode_call`.
     #[inline]
-    pub(super) fn run_fast_call(&mut self, list: u64, c: &Rec) -> bool {
+    pub(super) fn run_fast_call(&mut self, list: u64, c: &Rec, args: &[u8]) -> bool {
         let Some(e) = Entry::from_u16(c.entry) else {
             return false;
         };
-        let mut a = frame::rd::Rd::new(&c.args);
+        let mut a = frame::rd::Rd::new(args);
         let seq = c.seq;
         match e {
             Entry::ListClose => self.be.end_list(list),

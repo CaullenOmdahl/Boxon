@@ -58,42 +58,13 @@ fn container_queue(job: Box<dyn FnOnce() + Send>) {
 /// The mark on a slot read the PE side left out (boxon-gpu-vk `record::DEDUPED`).
 const DEDUPED: u64 = 1 << 63;
 
-/// A list call's arguments: inline up to 40 bytes (most calls), so a stored call is no heap
-/// allocation and a list's calls sit together in memory when it is replayed.
-#[derive(Clone)]
-enum Args {
-    Inline(u8, [u8; 40]),
-    Heap(Box<[u8]>),
-}
-
-impl Args {
-    fn new(b: &[u8]) -> Args {
-        if b.len() <= 40 {
-            let mut a = [0u8; 40];
-            a[..b.len()].copy_from_slice(b);
-            Args::Inline(b.len() as u8, a)
-        } else {
-            Args::Heap(b.into())
-        }
-    }
-}
-
-impl std::ops::Deref for Args {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        match self {
-            Args::Inline(n, a) => &a[..*n as usize],
-            Args::Heap(b) => b,
-        }
-    }
-}
-
 #[derive(Clone)]
 struct Rec {
     seq: u64,
     entry: u16,
     this: u64,
-    args: Args,
+    args_off: u32,
+    args_len: u32,
     slots: Vec<SlotRead>,
     /// Render target and depth records as the call read them (handle, 40 bytes).
     targets: Vec<(u64, [u8; TargetRecord::SIZE])>,
@@ -691,7 +662,7 @@ impl Live {
                             continue;
                         }
                         let Some(v) = closed(i).cloned() else { continue };
-                        let parts = cut_parts(&v);
+                        let parts = cut_parts(&v, &v.args_buf);
                         let q = self.held.entry(this).or_default();
                         for (gate, cut) in parts {
                             q.push_back(Held::Part { list: l, src: v.clone(), cut, gate });
@@ -895,7 +866,7 @@ impl Live {
         for v in lists.iter().flatten() {
             for &idx in &v.wait_write_idxs {
                 let c = &v.calls[idx as usize];
-                let Ok(rec) = decode::decode_call(c.entry, c.this, &c.args) else { continue };
+                let Ok(rec) = decode::decode_call(c.entry, c.this, v.args(c)) else { continue };
                 match rec.call {
                     Call::Write32 { address, value, .. } => {
                         local.insert(address, u64::from(value));
@@ -1037,7 +1008,7 @@ impl Live {
                                 self.stats.lists_run += 1;
                                 self.be.submit(q, &[list]);
                                 let serial = self.be.submitted_serial();
-                                for (a, v) in label_writes_of(cut.picks().map(|(i, _)| &src[i])) {
+                                for (a, v) in label_writes_of(cut.picks().map(|(i, _)| &src[i]), &src.args_buf) {
                                     self.label_writes.insert(a, (v, serial));
                                 }
                             }
@@ -1108,34 +1079,36 @@ impl Live {
         }
     }
 
-    /// Runs `calls` in the order of `picks` (index, with its slot reads): a whole list, or a part
-    /// of a cut one (`Cut::picks`).
-    fn run_list(&mut self, list: u64, calls: &[Rec], picks: impl Iterator<Item = (usize, bool)>) {
+    /// Runs `cl`'s calls in the order of `picks` (index, with its slot reads): a whole list, or
+    /// a part of a cut one (`Cut::picks`).
+    fn run_list(&mut self, list: u64, cl: &ClosedList, picks: impl Iterator<Item = (usize, bool)>) {
         let t0 = crate::tick::Tick::now();
-        self.run_list_inner(list, calls, picks);
+        self.run_list_inner(list, cl, picks);
         self.be.pf("live: run_list (total)", t0);
     }
 
-    fn run_list_inner(&mut self, list: u64, calls: &[Rec], picks: impl Iterator<Item = (usize, bool)>) {
+    fn run_list_inner(&mut self, list: u64, cl: &ClosedList, picks: impl Iterator<Item = (usize, bool)>) {
         use Stage::*;
+        let calls = cl.calls.as_slice();
         for (i, with_slots) in picks {
             let c = &calls[i];
+            let args = cl.args(c);
             let seq = c.seq;
             if self.trace.is_none() {
                 self.be.tick(seq);
                 if with_slots {
                     self.slot_reads(&c.slots, seq);
                 }
-                if self.run_fast_call(list, c) {
+                if self.run_fast_call(list, c, args) {
                     self.ev_counts[5] += 1;
                     continue;
                 }
             }
-            let rec = match decode::decode_call(c.entry, c.this, &c.args) {
+            let rec = match decode::decode_call(c.entry, c.this, args) {
                 Ok(r) => r,
                 Err(e) => {
                     // A list call that does not decode is left out (rule 32: logged and counted, not silent).
-                    self.be.fail("list call record does not decode (left out)", || format!("entry {:?} this {:#x} list {list:#x} seq {}: {e:?}; args ({} bytes) {:02x?}", c.entry, c.this, c.seq, c.args.len(), &c.args[..c.args.len().min(64)]));
+                    self.be.fail("list call record does not decode (left out)", || format!("entry {:?} this {:#x} list {list:#x} seq {}: {e:?}; args ({} bytes) {:02x?}", c.entry, c.this, c.seq, args.len(), &args[..args.len().min(64)]));
                     continue;
                 }
             };
@@ -1467,13 +1440,13 @@ fn o_latest_alive(objects: &ObjectTable, id: u64, created: u64) -> bool {
     objects.latest(id).is_some_and(|o| o.gone.is_none() && o.created == created)
 }
 
-fn label_writes_of<'a>(calls: impl Iterator<Item = &'a Rec>) -> Vec<(u64, u64)> {
+fn label_writes_of<'a>(calls: impl Iterator<Item = &'a Rec>, args_buf: &[u8]) -> Vec<(u64, u64)> {
     let mut out: Vec<(u64, u64)> = vec![];
     for c in calls {
         if !matches!(Entry::from_u16(c.entry), Some(Entry::Write32 | Entry::Write64)) {
             continue;
         }
-        let Ok(rec) = decode::decode_call(c.entry, c.this, &c.args) else { continue };
+        let Ok(rec) = decode::decode_call(c.entry, c.this, liststage::args_of(args_buf, c)) else { continue };
         let w = match rec.call {
             Call::Write32 { address, value, .. } => (address, u64::from(value)),
             Call::Write64 { address, value, b: 0, .. } => (address, value),

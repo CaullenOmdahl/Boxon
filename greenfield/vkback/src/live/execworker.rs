@@ -1111,9 +1111,9 @@ pub(super) fn record_one_list(
     att_written: &mut HashSet<u64>,
     out: &mut ListOut,
 ) {
-    *out = ListOut::default();
+    out.clear_for_reuse();
     att_written.clear();
-    let mut a0 = frame::rd::Rd::new(&spec.calls[0].args);
+    let mut a0 = frame::rd::Rd::new(super::liststage::args_of(spec.args_buf, &spec.calls[0]));
     let _alloc = a0.u64();
     let init_pipe = a0.u64();
     rec.reset(init_pipe);
@@ -1174,7 +1174,7 @@ pub(super) fn record_one_list(
         }
         w.out.ev_calls += 1;
         let e = Entry::from_u16(c.entry).expect("validated in Stage 1");
-        let mut a = frame::rd::Rd::new(&c.args);
+        let mut a = frame::rd::Rd::new(super::liststage::args_of(spec.args_buf, c));
         match e {
             Entry::Draw => w.draw_call(DrawCall::Draw {
                 vertex_count: a.u32(),

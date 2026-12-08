@@ -124,6 +124,7 @@ pub(super) enum SyncStep {
 #[derive(Default)]
 pub(super) struct ClosedList {
     pub(super) calls: Vec<Rec>,
+    pub(super) args_buf: Vec<u8>,
     pub(super) has_waits: bool,
     pub(super) wait_write_idxs: Vec<u32>,
     pub(super) label_writes: Vec<(u64, u64)>,
@@ -203,8 +204,21 @@ struct OpenList {
 }
 
 impl ClosedList {
+    #[inline(always)]
+    pub(super) fn args(&self, c: &Rec) -> &[u8] {
+        args_of(&self.args_buf, c)
+    }
+
+    #[inline(always)]
+    fn push_args(&mut self, args: &[u8]) -> (u32, u32) {
+        let off = self.args_buf.len() as u32;
+        self.args_buf.extend_from_slice(args);
+        (off, args.len() as u32)
+    }
+
     fn clear_for_reuse(&mut self) {
         self.calls.clear();
+        self.args_buf.clear();
         self.has_waits = false;
         self.wait_write_idxs.clear();
         self.label_writes.clear();
@@ -515,6 +529,13 @@ impl OpenList {
     }
 }
 
+/// Returns the serialized argument byte slice for `c` stored in `buf`.
+#[inline(always)]
+pub(super) fn args_of<'a>(buf: &'a [u8], c: &Rec) -> &'a [u8] {
+    let start = c.args_off as usize;
+    &buf[start..start + c.args_len as usize]
+}
+
 impl ClosedList {
     /// True when this closed list recorded zero GPU work, waits, label writes, barriers,
     /// special ops, fallback calls, or descriptor slot reads and can be skipped at `Execute`.
@@ -746,15 +767,17 @@ impl Decoder {
                 self.flush_active_open();
                 let slots = self.take_slots();
                 let targets = std::mem::take(&mut self.pending_targets);
-                let rec = Rec { seq, entry, this, args: Args::new(args), slots, targets };
-                let cl = self
+                let mut cl = self
                     .closed
                     .remove(&this)
                     .and_then(|old| Arc::try_unwrap(old).ok())
                     .map(|old| self.recycle_closed(old))
                     .or_else(|| self.closed_pool.pop())
                     .unwrap_or_default();
-                let slots_len = rec.slots.len();
+                let slots_len = slots.len();
+                cl.clear_for_reuse();
+                let (args_off, args_len) = cl.push_args(args);
+                let rec = Rec { seq, entry, this, args_off, args_len, slots, targets };
                 let mut open = OpenList::new(cl);
                 open.push_call(e, 0, seq, args, slots_len);
                 open.cl.calls.push(rec);
@@ -764,28 +787,29 @@ impl Decoder {
                 let open_opt = self.remove_open(this);
                 let slots = self.take_slots();
                 let targets = std::mem::take(&mut self.pending_targets);
-                let rec = Rec { seq, entry, this, args: Args::new(args), slots, targets };
                 let built = if let Some(mut open) = open_opt {
                     let cidx = open.cl.calls.len() as u32;
                     if seq > open.cl.max_seq {
                         open.cl.max_seq = seq;
                     }
-                    if !rec.slots.is_empty() {
-                        open.cl.total_slots += rec.slots.len() as u64;
+                    if !slots.is_empty() {
+                        open.cl.total_slots += slots.len() as u64;
                         open.cl.slot_calls.push(cidx);
                     }
-                    open.cl.calls.push(rec);
+                    let (args_off, args_len) = open.cl.push_args(args);
+                    open.cl.calls.push(Rec { seq, entry, this, args_off, args_len, slots, targets });
                     Arc::new(open.finish(&mut self.seen_slots))
                 } else {
                     let cl = self.closed_pool.pop().unwrap_or_default();
                     let mut open = OpenList::new(cl);
                     open.cl.par_fb = 255;
                     open.cl.max_seq = seq;
-                    if !rec.slots.is_empty() {
-                        open.cl.total_slots = rec.slots.len() as u64;
+                    if !slots.is_empty() {
+                        open.cl.total_slots = slots.len() as u64;
                         open.cl.slot_calls.push(0);
                     }
-                    open.cl.calls.push(rec);
+                    let (args_off, args_len) = open.cl.push_args(args);
+                    open.cl.calls.push(Rec { seq, entry, this, args_off, args_len, slots, targets });
                     Arc::new(open.finish(&mut self.seen_slots))
                 };
                 self.closed.insert(this, built);
@@ -797,10 +821,12 @@ impl Decoder {
                 } else {
                     let slots = self.take_slots();
                     let targets = std::mem::take(&mut self.pending_targets);
-                    let rec = Rec { seq, entry, this, args: Args::new(args), slots, targets };
                     let (_, open) = self.active_open.as_mut().unwrap();
                     let cidx = open.cl.calls.len() as u32;
-                    open.push_call(e, cidx, seq, args, rec.slots.len());
+                    let slots_len = slots.len();
+                    let (args_off, args_len) = open.cl.push_args(args);
+                    let rec = Rec { seq, entry, this, args_off, args_len, slots, targets };
+                    open.push_call(e, cidx, seq, args, slots_len);
                     open.cl.calls.push(rec);
                 }
             }

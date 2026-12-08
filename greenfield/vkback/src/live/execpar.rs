@@ -138,6 +138,7 @@ impl PreparedTexCopy {
 struct TaskSpec<'a> {
     list_id: u64,
     calls: &'a [Rec],
+    args_buf: &'a [u8],
     entry_sync: SyncCarry,
     scratch_base: u64,
     clamp_head_base: u64,
@@ -714,7 +715,7 @@ impl Live {
             let e = Entry::from_u16(c.entry).unwrap();
             match e {
                 Entry::Targets => {
-                    let mut a = frame::rd::Rd::new(&c.args);
+                    let mut a = frame::rd::Rd::new(cl.args(c));
                     let count = a.u32();
                     let hb = a.bytes().unwrap_or(&[]);
                     let single = a.i32() != 0;
@@ -757,7 +758,7 @@ impl Live {
                     }
                 }
                 Entry::ClearRtv | Entry::ClearDsv => {
-                    let mut a = frame::rd::Rd::new(&c.args);
+                    let mut a = frame::rd::Rd::new(cl.args(c));
                     let handle = a.u64();
                     let Some(r) = c.targets.iter().find(|(th, _)| *th == handle).and_then(|(_, rec)| TargetRecord::parse(rec)) else {
                         self.be.pf_count("execpar: fallback: res/pipe (count only)");
@@ -774,7 +775,7 @@ impl Live {
                     }
                 }
                 Entry::CopyBufferRegion => {
-                    let mut a = frame::rd::Rd::new(&c.args);
+                    let mut a = frame::rd::Rd::new(cl.args(c));
                     let (dst, _doff, src, _soff, _len) = (a.u64(), a.u64(), a.u64(), a.u64(), a.u64());
                     self.obj(dst, c.seq);
                     self.obj(src, c.seq);
@@ -784,7 +785,7 @@ impl Live {
                     }
                 }
                 Entry::CopyResource => {
-                    let mut a = frame::rd::Rd::new(&c.args);
+                    let mut a = frame::rd::Rd::new(cl.args(c));
                     let (dst, src) = (a.u64(), a.u64());
                     self.obj(dst, c.seq);
                     self.obj(src, c.seq);
@@ -805,7 +806,7 @@ impl Live {
                     }
                 }
                 Entry::CopyTextureRegion => {
-                    let mut a = frame::rd::Rd::new(&c.args);
+                    let mut a = frame::rd::Rd::new(cl.args(c));
                     let dst = a.bytes().and_then(TexLoc::parse);
                     let (_x, _y, _z) = (a.u32(), a.u32(), a.u32());
                     let src = a.bytes().and_then(TexLoc::parse);
@@ -863,7 +864,7 @@ impl Live {
                     }
                 }
                 Entry::Resolve => {
-                    let mut a = frame::rd::Rd::new(&c.args);
+                    let mut a = frame::rd::Rd::new(cl.args(c));
                     let (dst, _ds, src, _ss, fmt) = (a.u64(), a.u32(), a.u64(), a.u32(), a.u32());
                     self.obj(dst, c.seq);
                     self.obj(src, c.seq);
@@ -873,7 +874,7 @@ impl Live {
                     }
                 }
                 Entry::ResolveQueries => {
-                    let mut a = frame::rd::Rd::new(&c.args);
+                    let mut a = frame::rd::Rd::new(cl.args(c));
                     let (_heap, kind, _first, count, buffer, offset) = (a.u64(), a.u32(), a.u32(), a.u32(), a.u64(), a.u64());
                     self.obj(buffer, c.seq);
                     let Some(&(base, size)) = self.be.buffers.get(&buffer) else {
@@ -901,7 +902,7 @@ impl Live {
                     }
                 }
                 Entry::Write32 | Entry::Write64 => {
-                    let mut a = frame::rd::Rd::new(&c.args);
+                    let mut a = frame::rd::Rd::new(cl.args(c));
                     let addr = a.u64();
                     let need = if e == Entry::Write64 { 8 } else { 4 };
                     let ok = self
@@ -991,7 +992,7 @@ impl Live {
                 }
                 SyncStep::CondResolve { call_idx } => {
                     let c = &calls[call_idx as usize];
-                    let mut a = frame::rd::Rd::new(&c.args);
+                    let mut a = frame::rd::Rd::new(cl.args(c));
                     let (_heap, kind, _first, count, buffer, offset) = (a.u64(), a.u32(), a.u32(), a.u32(), a.u64(), a.u64());
                     let size = self.be.buffers[&buffer].1;
                     let bytes = match kind {
@@ -1016,7 +1017,7 @@ impl Live {
             match e {
                 Entry::BarrierGroupsFull => {
                     if no_present_call {
-                        let mut a = frame::rd::Rd::new(&c.args);
+                        let mut a = frame::rd::Rd::new(cl.args(c));
                         let count = a.u32();
                         let groups = a.bytes().unwrap_or(&[]);
                         let n = (groups.len() / 16).min(count as usize);
@@ -1038,7 +1039,7 @@ impl Live {
                     }
                 }
                 Entry::Targets => {
-                    let mut a = frame::rd::Rd::new(&c.args);
+                    let mut a = frame::rd::Rd::new(cl.args(c));
                     let count = a.u32();
                     let hb = a.bytes().unwrap_or(&[]);
                     let single = a.i32() != 0;
@@ -1103,7 +1104,7 @@ impl Live {
                 }
                 Entry::ClearRtv | Entry::ClearDsv => {
                     let is_dsv = e == Entry::ClearDsv;
-                    let mut a = frame::rd::Rd::new(&c.args);
+                    let mut a = frame::rd::Rd::new(cl.args(c));
                     let handle = a.u64();
                     let mut dsv_flags = 0u32;
                     let has_rects = if is_dsv {
@@ -1136,7 +1137,7 @@ impl Live {
                     });
                 }
                 Entry::CopyBufferRegion => {
-                    let mut a = frame::rd::Rd::new(&c.args);
+                    let mut a = frame::rd::Rd::new(cl.args(c));
                     let (dst, doff, src, soff, len) = (a.u64(), a.u64(), a.u64(), a.u64(), a.u64());
                     let (db, sb) = (self.be.buffers[&dst].0, self.be.buffers[&src].0);
                     crate::rtcheck::copy(db + doff, sb + soff, len);
@@ -1144,7 +1145,7 @@ impl Live {
                     crate::maporder::check(db + doff, len);
                 }
                 Entry::CopyResource => {
-                    let mut a = frame::rd::Rd::new(&c.args);
+                    let mut a = frame::rd::Rd::new(cl.args(c));
                     let (dst, src) = (a.u64(), a.u64());
                     if let (Some(&(db, dsz)), Some(&(sb, ssz))) = (self.be.buffers.get(&dst), self.be.buffers.get(&src)) {
                         let n = dsz.min(ssz);
@@ -1159,7 +1160,7 @@ impl Live {
                     }
                 }
                 Entry::CopyTextureRegion => {
-                    let mut a = frame::rd::Rd::new(&c.args);
+                    let mut a = frame::rd::Rd::new(cl.args(c));
                     let dst = a.bytes().and_then(TexLoc::parse).unwrap();
                     let (x, y, z) = (a.u32(), a.u32(), a.u32());
                     let src = a.bytes().and_then(TexLoc::parse).unwrap();
@@ -1228,12 +1229,12 @@ impl Live {
                     }
                 }
                 Entry::Resolve => {
-                    let mut a = frame::rd::Rd::new(&c.args);
+                    let mut a = frame::rd::Rd::new(cl.args(c));
                     let (dst, ds, src, ss, fmt) = (a.u64(), a.u32(), a.u64(), a.u32(), a.u32());
                     pre_tex_copies.push(prepare_resolve_call(&mut self.be, cidx, dst, ds, src, ss, fmt)?);
                 }
                 Entry::ResolveQueries => {
-                    let mut a = frame::rd::Rd::new(&c.args);
+                    let mut a = frame::rd::Rd::new(cl.args(c));
                     let (_heap, kind, _first, count, buffer, offset) = (a.u64(), a.u32(), a.u32(), a.u32(), a.u64(), a.u64());
                     let (base, size) = self.be.buffers[&buffer];
                     let bytes = match kind {
@@ -1247,14 +1248,14 @@ impl Live {
                     }
                 }
                 Entry::CopyMemory => {
-                    let mut a = frame::rd::Rd::new(&c.args);
+                    let mut a = frame::rd::Rd::new(cl.args(c));
                     let (dst, src, len) = (a.u64(), a.u64(), a.u64());
                     crate::rtcheck::copy(dst, src, len);
                     crate::maporder::check(src, len);
                     crate::maporder::check(dst, len);
                 }
                 Entry::Write64 => {
-                    let mut a = frame::rd::Rd::new(&c.args);
+                    let mut a = frame::rd::Rd::new(cl.args(c));
                     let (addr, _val, _a, flags) = (a.u64(), a.u64(), a.u32(), a.u32());
                     if flags == 1 || flags == 2 {
                         self.be.stamps.push((addr, flags as u8, 1, 8));
@@ -1279,6 +1280,7 @@ impl Live {
         Some(TaskSpec {
             list_id,
             calls,
+            args_buf: &cl.args_buf,
             entry_sync,
             scratch_base,
             clamp_head_base,
