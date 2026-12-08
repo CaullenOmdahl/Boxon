@@ -4,6 +4,7 @@ use super::*;
 
 #[path = "execworker_copy.rs"]
 mod copy;
+pub(super) use copy::{prepare_resolve_call, resolve_dry_ok};
 
 struct WorkerCtx<'a, 'b> {
     snap: &'a BackendSnap<'a>,
@@ -1338,7 +1339,7 @@ pub(super) fn record_one_list(
                     w.out.sync.title_barriers_skipped += 1;
                 }
             }
-            Entry::BarrierGroupsFull => {
+            Entry::BarrierGroups | Entry::BarrierGroupsFull => {
                 w.need_barrier = true;
                 w.out.sync.title_barriers += 1;
             }
@@ -1399,7 +1400,7 @@ pub(super) fn record_one_list(
                 let (dst, src) = (a.u64(), a.u64());
                 w.copy_resource(dst, src);
             }
-            Entry::CopyTextureRegion => {
+            Entry::CopyTextureRegion | Entry::Resolve => {
                 let pc = &spec.tex_copies[w.tex_copy_cursor];
                 debug_assert_eq!(pc.call_idx(), call_idx);
                 w.tex_copy_cursor += 1;

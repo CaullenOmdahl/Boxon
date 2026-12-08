@@ -19,18 +19,35 @@ fn heads_meet(a: u64, a_end: u64, b: u64, b_end: u64) -> bool {
     high < low.saturating_add(HEAD.min(low_end.saturating_sub(low)))
 }
 
+/// Read-only `alias_at` check shared between `VulkanBackend::alias_at` and parallel slot prep (#168).
+#[inline]
+pub(crate) fn alias_at_ro(
+    targets_at: &std::collections::BTreeMap<u64, u64>,
+    images: &crate::HashMap<u64, crate::Img>,
+    address: u64,
+    rd: &ResourceDesc,
+) -> Option<u64> {
+    if rd.flags & 7 != 0 {
+        return None;
+    }
+    let &id = targets_at.get(&address)?;
+    let t = images.get(&id)?;
+    let bpp = fmt::dxgi(rd.format, false)?.1;
+    let same = t.desc.width == rd.width
+        && t.desc.height == rd.height
+        && t.desc.depth_or_array == rd.depth_or_array
+        && t.desc.mip_levels() == rd.mip_levels()
+        && t.desc.dimension == rd.dimension
+        && t.bpp == bpp
+        && !t.depth;
+    same.then_some(id)
+}
+
 impl VulkanBackend {
     /// The texture the GPU writes at `address` that a view placed there with description `rd`
     /// shows: same size, levels and layers, texels of the same width (boxon-gpu-vk `alias_of`).
     pub(crate) fn alias_at(&self, address: u64, rd: &ResourceDesc) -> Option<u64> {
-        if rd.flags & 7 != 0 {
-            return None;
-        }
-        let &id = self.targets_at.get(&address)?;
-        let t = self.images.get(&id)?;
-        let bpp = fmt::dxgi(rd.format, false)?.1;
-        let same = t.desc.width == rd.width && t.desc.height == rd.height && t.desc.depth_or_array == rd.depth_or_array && t.desc.mip_levels() == rd.mip_levels() && t.desc.dimension == rd.dimension && t.bpp == bpp && !t.depth;
-        same.then_some(id)
+        alias_at_ro(&self.targets_at, &self.images, address, rd)
     }
 
     /// The provider's key of texture `id`: its placed key, else its object.
@@ -143,6 +160,53 @@ impl VulkanBackend {
         if image.is_some() {
             self.image_slots.insert(index);
             *self.shown.1.entry(new_raw).or_insert(0) += 1;
+        }
+    }
+
+    /// Applies refcount/residency deltas produced by parallel `FastCommit` `op == 5` transient
+    /// texture commits whose `shown.0[idx]`, `slot_img[idx]`, `image_slots`, and `non_null_slots`
+    /// were already updated across worker shards (#168).
+    pub(crate) fn apply_fast_tex_deltas(&mut self, img_deltas: &[(u64, u64)], res_deltas: &[(u64, u64, u32)]) {
+        for &(old_raw, new_raw) in img_deltas {
+            if old_raw != 0 {
+                if let Some(n) = self.shown.1.get_mut(&old_raw) {
+                    *n -= 1;
+                    if *n == 0 {
+                        self.shown.1.remove(&old_raw);
+                        if let Some((views, img)) = self.kept_shown.remove(&old_raw) {
+                            self.retired.push((self.serial + 1, views, Some(img)));
+                        }
+                    }
+                }
+            }
+            if new_raw != 0 {
+                *self.shown.1.entry(new_raw).or_insert(0) += 1;
+            }
+        }
+        for &(old_res, new_res, index) in res_deltas {
+            if old_res != 0 {
+                if let Some(n) = self.naming.get_mut(&old_res) {
+                    *n = n.saturating_sub(1);
+                    if *n == 0 {
+                        self.naming.remove(&old_res);
+                        self.unnamed.insert(old_res, (std::time::Instant::now(), self.frame_no));
+                    }
+                }
+            }
+            if new_res != 0 {
+                let n = self.naming.entry(new_res).or_insert(0);
+                *n += 1;
+                let naming = *n as usize;
+                let slots = self.img_slots.entry(new_res).or_default();
+                slots.push(index);
+                if slots.len() > 2 * naming + 16 {
+                    let img = &self.slot_img;
+                    slots.retain(|&s| img.get(s as usize) == Some(&new_res));
+                    slots.sort_unstable();
+                    slots.dedup();
+                }
+                self.unnamed.remove(&new_res);
+            }
         }
     }
 

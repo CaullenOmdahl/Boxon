@@ -1,4 +1,3 @@
-#![cfg_attr(not(test), allow(dead_code))]
 //! Opt-in wave64-on-wave32 lane-pairing (`pairs`): packs two console lanes
 //! (`n` and `n + 32`) into each wave32 host thread (`g / 2` host threads per
 //! threadgroup) when a wave64 compute shader has uniform control flow, turning
@@ -40,23 +39,29 @@ pub(crate) struct PairsPlan {
     pub host_threads: u32,
 }
 
+/// Maximum console VGPR count eligible for lane pairing (doubling per-lane VGPRs
+/// above this threshold risks spilling or dropping RDNA wave occupancy below split-wave).
+pub(crate) const MAX_PAIR_VGPRS: u16 = 96;
+
 /// Checks whether a wave64 compute program can safely pair console lanes `n`
 /// and `n + 32` inside each host wave32 lane.
 ///
 /// Requires:
 /// - `p.wave64 == true` and flat group size non-zero and divisible by 64,
+/// - VGPR usage within occupancy guard (`vgprs <= MAX_PAIR_VGPRS`),
+/// - no shared LDS (`lds_bytes == 0`) or explicit `s_barrier` ordering between halves,
 /// - uniform branch control flow (every `LaneExit::Branch` condition relies
 ///   solely on uniform atoms, avoiding divergent half-wave CFG divergence),
-/// - no `dpp` / `sdwa` / `ds_permute` ops whose sub-wave hardware permutation
-///   cannot be mapped identically in paired threads,
-/// - LDS usage within limits (`lds_bytes <= 32_768`).
+/// - no `dpp` / `sdwa` / `ds_permute` / `ds_swizzle` / `v_permlane` / `v_mbcnt` /
+///   `v_readlane` / `v_writelane` sub-wave hardware permutation ops.
 pub(crate) fn check_eligible(
     p: &Program,
     st: &Structured,
     threads: [u32; 3],
     lds_bytes: u32,
+    vgprs: u16,
 ) -> Option<PairsPlan> {
-    if !p.wave64 || lds_bytes > 32_768 {
+    if !p.wave64 || lds_bytes > 0 || vgprs > MAX_PAIR_VGPRS {
         return None;
     }
     let total = threads[0]
@@ -87,7 +92,14 @@ pub(crate) fn check_eligible(
     for blk in &p.blocks {
         for inst in &blk.insts {
             let n = inst.name();
-            if n.starts_with("ds_permute") || n.starts_with("ds_bpermute") {
+            if n == "s_barrier"
+                || n.starts_with("ds_permute")
+                || n.starts_with("ds_bpermute")
+                || n.starts_with("ds_swizzle")
+                || n.starts_with("v_permlane")
+                || n.starts_with("v_mbcnt")
+                || matches!(n, "v_readlane_b32" | "v_writelane_b32")
+            {
                 return None;
             }
             if let Fields::Valu(v) = &inst.fields
@@ -156,6 +168,7 @@ pub(crate) fn pair_readfirstlane(
 /// Combines `(lo_val, hi_val)` per paired thread using `combine_bin` (e.g.
 /// `Bin::Or`, `Bin::And`, `Bin::Xor`, `Bin::Add`) and reduces across the 32 host
 /// lanes with a single `waveActiveOp` / `waveActiveBitOp` call (zero barriers).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn pair_wave_reduce(
     m: &mut Module,
     block: usize,
@@ -172,6 +185,7 @@ pub(crate) fn pair_wave_reduce(
 }
 
 /// Ensures paired `Op::Select` guards apply cleanly per half `(lo_guard, hi_guard)`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn pair_guarded_write(
     m: &mut Module,
     block: usize,
@@ -208,9 +222,10 @@ mod tests {
         let ucode: Vec<u8> = uniform_words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let up = ir::build(&ucode, true, 16).unwrap();
         let ust = structure::structure(&up).unwrap();
-        let plan = check_eligible(&up, &ust, [64, 1, 1], 0).expect("uniform wave64 group=64 must pair");
+        let plan = check_eligible(&up, &ust, [64, 1, 1], 0, 32).expect("uniform wave64 group=64 must pair");
         assert_eq!(plan.host_threads, 32);
-        assert!(check_eligible(&up, &ust, [32, 1, 1], 0).is_none());
+        assert!(check_eligible(&up, &ust, [64, 1, 1], 0, MAX_PAIR_VGPRS + 1).is_none());
+        assert!(check_eligible(&up, &ust, [32, 1, 1], 0, 32).is_none());
         assert!(!enabled());
         with_wave_pairs(true, || assert!(enabled()));
 
@@ -227,7 +242,7 @@ mod tests {
         let dp = ir::build(&dcode, true, 16).unwrap();
         let dst = structure::structure(&dp).unwrap();
         assert!(
-            check_eligible(&dp, &dst, [64, 1, 1], 0).is_none(),
+            check_eligible(&dp, &dst, [64, 1, 1], 0, 32).is_none(),
             "divergent lane branch must be rejected for pairing"
         );
     }

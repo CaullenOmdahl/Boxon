@@ -1393,3 +1393,38 @@ fn a_select_on_a_mask_held_as_a_number_keeps_the_consoles_lanes() {
     lower::TEST_HOST_WAVE.set(was);
     assert_eq!(lowered.expect("lower").wave_size, Some(32));
 }
+
+#[test]
+fn wave_pairs_lowers_wave64_readfirstlane_on_wave32_with_zero_barriers() {
+    let words: Vec<u32> = vec![
+        0x7E00_0200, // v_mov_b32 v0, v0
+        0x4A02_0081, // v_add_nc_u32 v1, 1, v0
+        0x7E08_0501, // v_readfirstlane_b32 s4, v1
+        0xBF81_0000, // s_endpgm
+    ];
+    let mut native = native_of(&words, false, 64);
+    native.wave64 = true;
+    let p = crate::spill::build(&native).expect("build");
+    let st = structure::structure_wide(&p, &HashSet::new()).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let lowered = super::with_wave_pairs(true, || {
+        lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+    });
+    lower::TEST_HOST_WAVE.set(was);
+    let lowered = lowered.expect("paired lower");
+    assert_eq!(lowered.wave_size, Some(32));
+    assert_eq!(lowered.shader.threads, Some([32, 1, 1]));
+    assert_eq!(lowered.shader.lds_dwords, 0);
+}

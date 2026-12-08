@@ -152,7 +152,7 @@ fn counted_in_threads(parts: &Parts) -> bool {
 pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     loop {
-        match Lower::new(parts, &bad).run(counted) {
+        match Lower::new(parts, &bad, counted).run(counted) {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
@@ -298,6 +298,15 @@ fn half_shift(width: u32) -> u32 {
     if width == 16 { 0 } else { 15 - width }
 }
 
+/// Per-shader lane-pairing state when `BOXON_WAVE_PAIRS=1` packs console lanes `n` and `n + 32`
+/// into each host Wave32 thread (`pairs.rs`, #169).
+struct PairsState {
+    console_threads: [u32; 3],
+    hi_vals: HashMap<Value, Val>,
+    hi_phis: Vec<(V, usize, usize)>,
+    active_half: u8,
+}
+
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
@@ -432,6 +441,8 @@ struct Lower<'a> {
     /// handed to host waves (`wave_base`), and the base made in the entry block.
     halves: Option<u32>,
     wave_base: Option<V>,
+    /// Wave64-on-Wave32 lane-pairing state (`pairs.rs`, #169).
+    pairs: Option<PairsState>,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword, and the row packed after it.
     half_outputs: HashMap<u8, (bool, Option<u8>)>,
@@ -1737,7 +1748,7 @@ fn unsupported(offset: usize, what: Why) -> Stop {
 }
 
 impl<'a> Lower<'a> {
-    fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>) -> Self {
+    fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>, counted: bool) -> Self {
         let p = x.p;
         let mut phi_at = HashMap::new();
         for (b, block) in p.blocks.iter().enumerate() {
@@ -1773,6 +1784,7 @@ impl<'a> Lower<'a> {
         let mut exchange_stride = 0u32;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
+        let mut pairs: Option<PairsState> = None;
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
@@ -1804,7 +1816,27 @@ impl<'a> Lower<'a> {
             // `v_readlane`, `v_writelane`, `ds_(b)permute`, masks as numbers or lane-constant
             // masks), nor when LDS may be shared within the console wave without barriers (a
             // group over 32 threads with LDS): those still need 64-lane waves.
-            if wave == 64 && host_max_wave() == 32 && (console_lanes || one_wave && s.lds_dwords > 0) {
+            if wave == 64
+                && host_max_wave() == 32
+                && !counted
+                && super::bitcode::pairs::enabled()
+                && let Some(plan) = super::bitcode::pairs::check_eligible(
+                    p,
+                    x.st,
+                    cs.threads,
+                    cs.lds_bytes(),
+                    x.native.vgprs,
+                )
+            {
+                s.threads = Some([plan.host_threads, 1, 1]);
+                wave = 32;
+                pairs = Some(PairsState {
+                    console_threads: cs.threads,
+                    hi_vals: HashMap::new(),
+                    hi_phis: Vec::new(),
+                    active_half: 0,
+                });
+            } else if wave == 64 && host_max_wave() == 32 && (console_lanes || one_wave && s.lds_dwords > 0) {
                 let crosses = insts().any(|i| {
                     let n = i.name();
                     n.starts_with("v_mbcnt")
@@ -1906,12 +1938,12 @@ impl<'a> Lower<'a> {
                     eprintln!("WAVE64-WHY group={group} lds={} [{}]", s.lds_dwords > 0, why.join(", "));
                 }
             }
-            if wave == 32 && x.native.wave64 {
+            if wave == 32 && x.native.wave64 && pairs.is_none() {
                 // console threads go to host waves in the order the waves take them (`wave_base`)
                 halves = Some(s.lds_dwords);
                 s.lds_dwords += 1;
             }
-            if console_lanes || one_wave && s.lds_dwords > 0 {
+            if console_lanes || pairs.is_some() || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
             }
         }
@@ -2121,6 +2153,7 @@ impl<'a> Lower<'a> {
             pair: None,
             halves,
             wave_base: None,
+            pairs,
             flat: None,
             no_barrier,
             fence_only,
@@ -2809,8 +2842,15 @@ impl<'a> Lower<'a> {
         }
         self.cur = self.s.entry;
         self.hoist_lds_inits();
-        self.find_sections();
+        if self.pairs.is_none() {
+            self.find_sections();
+        }
         self.inputs()?;
+        if self.pairs.is_some() {
+            self.swap_pair_half(1);
+            self.inputs()?;
+            self.swap_pair_half(0);
+        }
         if let Some(mesh) = self.s.mesh {
             self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
             self.block[order[0]] = Some(self.cur);
@@ -2854,12 +2894,41 @@ impl<'a> Lower<'a> {
                     }
                 };
                 self.vals.insert(phi.value, val);
+                if self.pairs.is_some() {
+                    let hval = match phi.reg {
+                        Reg::S(c) if c == EXEC || c == EXEC + 1 => Val::Missing("a lane mask"),
+                        _ if self.bad.contains_key(&phi.value) => Val::Missing(self.bad[&phi.value]),
+                        Reg::Scc => {
+                            let v = self.s.m.phi(self.cur, self.s.t.i1);
+                            self.pairs.as_mut().unwrap().hi_phis.push((v, b, i));
+                            Val::Bit(v)
+                        }
+                        _ => {
+                            let v = self.s.m.phi(self.cur, self.s.t.i32);
+                            self.pairs.as_mut().unwrap().hi_phis.push((v, b, i));
+                            Val::I32(v)
+                        }
+                    };
+                    self.pairs.as_mut().unwrap().hi_vals.insert(phi.value, hval);
+                }
             }
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].0) {
                 self.lds_meeting();
             }
             let mut i = 0;
             while i < p.blocks[b].insts.len() {
+                if self.pairs.is_some() {
+                    if p.blocks[b].insts[i].name() == "v_readfirstlane_b32" {
+                        self.pair_readfirstlane_inst(b, i)?;
+                    } else {
+                        self.inst(b, i)?;
+                        self.swap_pair_half(1);
+                        self.inst(b, i)?;
+                        self.swap_pair_half(0);
+                    }
+                    i += 1;
+                    continue;
+                }
                 self.inst(b, i)?;
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
                     for j in i + 1..end {
@@ -4297,11 +4366,37 @@ impl<'a> Lower<'a> {
                 }
                 let i32t = self.s.t.i32;
                 let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
-                let r = self
-                    .s
-                    .op(at, "waveActiveBallot", Attr::NoUnwind, four, 116, &[bit]);
-                self.s.flags |= flags::WAVE_OPS;
-                let mut xy = (self.s.m.extract(at, r, 0), self.s.m.extract(at, r, 1));
+                let mut xy = if self.pairs.is_some() {
+                    let prev_half = self.pairs.as_ref().unwrap().active_half;
+                    let lo_bit = if prev_half == 0 {
+                        bit
+                    } else {
+                        self.swap_pair_half(0);
+                        let b0 = self.boolean(m, at)?;
+                        self.swap_pair_half(1);
+                        b0
+                    };
+                    let hi_bit = if prev_half == 1 {
+                        bit
+                    } else {
+                        self.swap_pair_half(1);
+                        let b1 = self.boolean(m, at)?;
+                        self.swap_pair_half(0);
+                        b1
+                    };
+                    let ballot_ty = self.s.m.func_ty(four, vec![i32t, self.s.t.i1]);
+                    self.s.m.ptr(ballot_ty);
+                    let ballot_fn = self.s.m.function("dx.op.waveActiveBallot", ballot_ty, Some(Attr::NoUnwind), false);
+                    let op_code = self.s.m.i32(116);
+                    self.s.flags |= flags::WAVE_OPS;
+                    super::bitcode::pairs::pair_ballot(&mut self.s.m, at, lo_bit, hi_bit, ballot_fn, op_code)
+                } else {
+                    let r = self
+                        .s
+                        .op(at, "waveActiveBallot", Attr::NoUnwind, four, 116, &[bit]);
+                    self.s.flags |= flags::WAVE_OPS;
+                    (self.s.m.extract(at, r, 0), self.s.m.extract(at, r, 1))
+                };
                 if self.exchange.is_some() {
                     // a host wave's ballot is its half's 32 bits: the halves exchange them
                     let b = self.def_block.get(&lo).copied();
@@ -5455,7 +5550,104 @@ impl<'a> Lower<'a> {
     /// flat id is the wave's first lane's, rounded down to the wave size,
     /// plus the lane index. (A bijection while each host wave holds a
     /// wave-aligned run of flat ids, as the console's waves do.)
+    fn swap_pair_half(&mut self, half: u8) {
+        if let Some(ps) = self.pairs.as_mut() {
+            if ps.active_half != half {
+                std::mem::swap(&mut self.vals, &mut ps.hi_vals);
+                ps.active_half = half;
+            }
+        }
+    }
+
+    fn pair_readfirstlane_inst(&mut self, b: usize, i: usize) -> Result<(), Stop> {
+        let inst = &self.x.p.blocks[b].insts[i];
+        let Fields::Valu(v) = &inst.fields else {
+            return self.inst(b, i);
+        };
+        let Some(src_op) = v.src.first() else {
+            return self.inst(b, i);
+        };
+        let lo_val = self.operand(inst, src_op).map_err(|w| unsupported(inst.machine.offset, w))?;
+        self.swap_pair_half(1);
+        let hi_val = self.operand(inst, src_op).map_err(|w| unsupported(inst.machine.offset, w))?;
+        self.swap_pair_half(0);
+        let lo_act = match self.effect_guard(b, i).map_err(|w| unsupported(inst.machine.offset, w))? {
+            Some(g) => g,
+            None => self.s.m.bool(true),
+        };
+        self.swap_pair_half(1);
+        let hi_act = match self.effect_guard(b, i).map_err(|w| unsupported(inst.machine.offset, w))? {
+            Some(g) => g,
+            None => self.s.m.bool(true),
+        };
+        self.swap_pair_half(0);
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let ballot_ty = self.s.m.func_ty(four, vec![i32t, self.s.t.i1]);
+        self.s.m.ptr(ballot_ty);
+        let ballot_fn = self.s.m.function("dx.op.waveActiveBallot", ballot_ty, Some(Attr::NoUnwind), false);
+        let readat_ty = self.s.m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        self.s.m.ptr(readat_ty);
+        let readat_fn = self.s.m.function("dx.op.waveReadLaneAt.i32", readat_ty, Some(Attr::NoUnwind), false);
+        let fb_ty = self.s.m.func_ty(i32t, vec![i32t, i32t]);
+        self.s.m.ptr(fb_ty);
+        let fb_fn = self.s.m.function("dx.op.unaryBits.i32", fb_ty, Some(Attr::ReadNone), false);
+        let op_ballot = self.s.m.i32(116);
+        let op_readat = self.s.m.i32(117);
+        let op_fb = self.s.m.i32(32);
+        self.s.flags |= flags::WAVE_OPS;
+        let (mlo, mhi) = super::bitcode::pairs::pair_ballot(&mut self.s.m, c, lo_act, hi_act, ballot_fn, op_ballot);
+        let r = super::bitcode::pairs::pair_readfirstlane(
+            &mut self.s.m,
+            c,
+            mlo,
+            mhi,
+            lo_val,
+            hi_val,
+            readat_fn,
+            fb_fn,
+            op_readat,
+            op_fb,
+            i32t,
+        );
+        if let Some((_, val_id)) = inst.writes.first() {
+            self.vals.insert(*val_id, Val::I32(r));
+            self.pairs.as_mut().unwrap().hi_vals.insert(*val_id, Val::I32(r));
+        }
+        Ok(())
+    }
+
     fn thread_id(&mut self, c: u8) -> Val {
+        if let Some(ps) = &self.pairs {
+            let [x, y, _] = ps.console_threads;
+            let hi = ps.active_half != 0;
+            let e = self.s.entry;
+            let i32t = self.s.t.i32;
+            let host_flat = self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+            let k5 = self.s.m.i32(5);
+            let k6 = self.s.m.i32(6);
+            let k31 = self.s.m.i32(31);
+            let wave = self.s.m.bin(e, Bin::LShr, host_flat, k5);
+            let lane = self.s.m.bin(e, Bin::And, host_flat, k31);
+            let base = self.s.m.bin(e, Bin::Shl, wave, k6);
+            let lo_flat = self.s.m.bin(e, Bin::Or, base, lane);
+            let f = if hi {
+                let k32 = self.s.m.i32(32);
+                self.s.m.bin(e, Bin::Or, lo_flat, k32)
+            } else {
+                lo_flat
+            };
+            let (xk, yk, xy) = (self.s.m.i32(x), self.s.m.i32(y), self.s.m.i32(x * y));
+            return Val::I32(match c {
+                0 => self.s.m.bin(e, Bin::URem, f, xk),
+                1 => {
+                    let t = self.s.m.bin(e, Bin::UDiv, f, xk);
+                    self.s.m.bin(e, Bin::URem, t, yk)
+                }
+                _ => self.s.m.bin(e, Bin::UDiv, f, xy),
+            });
+        }
         if !self.console_lanes {
             return self.compute_id("threadIdInGroup.i32", 95, c);
         }
@@ -14238,6 +14430,15 @@ impl<'a> Lower<'a> {
         }
         for (phi, incoming) in std::mem::take(&mut self.counters).into_values() {
             self.s.m.set_phi(phi, incoming);
+        }
+        if let Some(hi_phis) = self.pairs.as_mut().map(|ps| std::mem::take(&mut ps.hi_phis))
+            && !hi_phis.is_empty()
+        {
+            self.swap_pair_half(1);
+            self.data_phis = hi_phis;
+            let res = self.fill_phis();
+            self.swap_pair_half(0);
+            res?;
         }
         Ok(())
     }

@@ -229,21 +229,21 @@ impl VulkanBackend {
             }
             let q = viewdesc::sampler(w);
             let made = match self.sampler_cache.get(w) {
-                Some(&s) => Ok(s),
+                Some(&(_, blob)) => Ok(blob),
                 None => {
                     let t1 = crate::tick::Tick::now();
                     let made = self.make_sampler(Some(&q), false);
                     self.pf("be:  of which vkCreateSampler (write_view)", t1);
-                    if let Ok(s) = made {
-                        self.sampler_cache.insert(*w, s);
+                    made.map(|s| {
+                        let blob = self.sampler_blob(s);
+                        self.sampler_cache.insert(*w, (s, blob));
                         self.heap_samplers.push(s);
-                    }
-                    made
+                        blob
+                    })
                 }
             };
             match made {
-                Ok(s) => {
-                    let blob = self.sampler_blob(s);
+                Ok(blob) => {
                     let buf = self.dbuf1.buf;
                     let off = u64::from(idx) * self.sampler_size;
                     self.queue_write(buf, off, &blob);
@@ -548,8 +548,8 @@ impl VulkanBackend {
                 // #161: Distinguish intentional `mip_drop` / `max_tex_dim` / `shadow_scale`
                 // truncation from transient streaming `hold_lower`: if `first >= held_from`,
                 // the top levels were permanently dropped by user preset settings and will
-                // never arrive, so clamp the view to `img.base` instead of returning null +
-                // `Exit::Retry` in an infinite per-frame loop.
+                // never arrive, so clamp the view to `img.base` instead of returning null and
+                // retrying in an infinite per-frame loop.
                 Err(NoRange::BelowBase) => {
                     let held = self.held_from.get(&resource).copied().unwrap_or(0);
                     if let Some((vty, first, count, vlayer, vlayers)) = viewdesc::range(srv, desc, img.mips + img.base, img.layers)

@@ -109,6 +109,16 @@ impl TexBack {
     pub(crate) fn has_slot(&self, index: u32) -> bool {
         self.slots.contains_key(&index)
     }
+
+    #[inline]
+    pub(crate) fn slot_image(&self, index: u32) -> Option<u64> {
+        self.slots.get(&index).copied()
+    }
+
+    #[inline]
+    pub(crate) fn take_written(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.written)
+    }
 }
 
 /// Generates 4-byte-aligned mip-0 scatter runs `[tiled_offset, linear_offset, len]` for
@@ -256,6 +266,30 @@ impl VulkanBackend {
         self.bound.0 = vk::CommandBuffer::null();
         self.need_barrier = true;
         self.pf_count("tex: shader-written textures into title memory (texback)");
+    }
+
+    /// Appends a taped `textures_back()` command buffer at a parallel command-list boundary (#170).
+    pub(crate) fn flush_texback_ids(&mut self, ids: &[u64]) {
+        if ids.is_empty() || self.detile.0 == vk::Pipeline::null() {
+            return;
+        }
+        for &id in ids {
+            if !self.texback.written.contains(&id) {
+                self.texback.written.push(id);
+            }
+        }
+        let prev_taping = self.vk.list_taping.get();
+        self.vk.list_taping.set(self.vk.taping(self.live && self.batch && !self.qstats && self.submitter.is_some()));
+        let cb = self.vk.new_cb();
+        let prev_cb = self.cb;
+        self.cb = Some(cb);
+        self.textures_back();
+        self.cb = prev_cb;
+        self.vk.end(cb);
+        self.vk.list_taping.set(prev_taping);
+        self.cb_gen += 1;
+        self.ended.push(cb);
+        self.dirty = true;
     }
 
     /// The job of texture `id`, made or brought up to date. False, noted, when it cannot be made.

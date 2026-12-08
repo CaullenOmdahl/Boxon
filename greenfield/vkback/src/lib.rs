@@ -334,7 +334,7 @@ pub struct VulkanBackend {
     /// Render-target views by subresource (one per target, not one per bind).
     pub(crate) attach_cache: HashMap<(ViewKey, u32), vk::ImageView>,
     /// Heap samplers by description (one per description, not one per slot write).
-    sampler_cache: HashMap<[u32; 13], vk::Sampler>,
+    sampler_cache: HashMap<[u32; 13], (vk::Sampler, Blob)>,
     sampler_epoch: u64,
     img_blobs: HashMap<(u32, u64), Blob>,
     views: HashMap<ViewKey, vk::ImageView>,

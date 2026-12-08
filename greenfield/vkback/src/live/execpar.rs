@@ -121,25 +121,16 @@ struct PreClearCall {
 }
 
 enum PreparedTexCopy {
-    BufToImg {
-        call_idx: u32,
-        src_buf: vk::Buffer,
-        dst_img: vk::Image,
-        region: vk::BufferImageCopy,
-    },
-    ImgToImg {
-        call_idx: u32,
-        src_img: vk::Image,
-        dst_img: vk::Image,
-        region: vk::ImageCopy,
-    },
+    BufToImg { call_idx: u32, src_buf: vk::Buffer, dst_img: vk::Image, region: vk::BufferImageCopy },
+    ImgToImg { call_idx: u32, src_img: vk::Image, dst_img: vk::Image, region: vk::ImageCopy },
+    Resolve { call_idx: u32, src_img: vk::Image, dst_img: vk::Image, region: vk::ImageResolve },
 }
 
 impl PreparedTexCopy {
     #[inline]
     fn call_idx(&self) -> u32 {
         match *self {
-            Self::BufToImg { call_idx, .. } | Self::ImgToImg { call_idx, .. } => call_idx,
+            Self::BufToImg { call_idx, .. } | Self::ImgToImg { call_idx, .. } | Self::Resolve { call_idx, .. } => call_idx,
         }
     }
 }
@@ -154,6 +145,7 @@ struct TaskSpec<'a> {
     clears: Vec<PreClearCall>,
     tex_copies: Vec<PreparedTexCopy>,
     exact_reads: Vec<(u32, crate::exact::Key, u64)>,
+    texback_ids: Vec<u64>,
 }
 
 #[derive(Default)]
@@ -194,7 +186,7 @@ pub(super) enum SlotPre {
     Unchecked,
     Impure,
     HasMissOrSlow,
-    AllHits(Vec<(u32, u32, crate::exact::Key, u64)>),
+    AllHits(Vec<(u32, u32, crate::exact::Key, u64)>, Vec<u64>),
 }
 
 pub(super) struct SlotScanSnap<'a> {
@@ -208,16 +200,14 @@ pub(super) struct SlotScanSnap<'a> {
 unsafe impl Sync for SlotScanSnap<'_> {}
 
 #[inline]
-fn be_idx_hit_for_stage1(be: &crate::VulkanBackend, idx: u32) -> Option<Option<(crate::exact::Key, u64)>> {
+fn be_idx_hit_for_stage1(be: &crate::VulkanBackend, idx: u32) -> Option<(Option<(crate::exact::Key, u64)>, Option<u64>)> {
     if idx >= be.cfg.heap_slots {
         return None;
     }
     if !be.read_hooks.contains(idx) {
-        return Some(None);
+        return Some((None, None));
     }
-    if be.texback.has_slot(idx) {
-        return None;
-    }
+    let tb = be.texback.slot_image(idx);
     if be.twin_slots.contains_key(&idx) && !be.slot_hook_is_clean_depth_srv(idx) {
         return None;
     }
@@ -225,9 +215,9 @@ fn be_idx_hit_for_stage1(be: &crate::VulkanBackend, idx: u32) -> Option<Option<(
         if key.kind == crate::exact::ExactKind::Unordered || be.exact_buf.is_none() {
             return None;
         }
-        return Some(Some((key, off)));
+        return Some((Some((key, off)), tb));
     }
-    Some(None)
+    Some((None, tb))
 }
 
 pub(super) fn precheck_one_list_slots(snap: &SlotScanSnap<'_>, cl: &ClosedList) -> SlotPre {
@@ -239,12 +229,13 @@ pub(super) fn precheck_one_list_slots(snap: &SlotScanSnap<'_>, cl: &ClosedList) 
     }
     let slots = cl.dedup_slots.as_slice();
     if slots.is_empty() {
-        return SlotPre::AllHits(Vec::new());
+        return SlotPre::AllHits(Vec::new(), Vec::new());
     }
     let no_stale = snap.stale_words.is_empty();
     let (fstart, fbytes, fslice) = (snap.fast_start, snap.fast_bytes, snap.fast);
     let sn = slots.len();
     let mut has_exact = false;
+    let mut tb_ids = Vec::new();
     for i in 0..sn {
         if i + 12 < sn {
             let na = unsafe { slots.get_unchecked(i + 12).addr };
@@ -269,8 +260,10 @@ pub(super) fn precheck_one_list_slots(snap: &SlotScanSnap<'_>, cl: &ClosedList) 
             let e = unsafe { *fslice.get_unchecked(sidx as usize) };
             if e.set && e.val == super::slots::cache_words_for(r.words) {
                 match be_idx_hit_for_stage1(snap.be, sidx) {
-                    Some(Some(_)) => has_exact = true,
-                    Some(None) => {}
+                    Some((ex, tb)) => {
+                        if ex.is_some() { has_exact = true; }
+                        if let Some(id) = tb && !tb_ids.contains(&id) { tb_ids.push(id); }
+                    }
                     None => return SlotPre::Impure,
                 }
                 continue;
@@ -279,19 +272,19 @@ pub(super) fn precheck_one_list_slots(snap: &SlotScanSnap<'_>, cl: &ClosedList) 
         return SlotPre::HasMissOrSlow;
     }
     if !has_exact {
-        return SlotPre::AllHits(Vec::new());
+        return SlotPre::AllHits(Vec::new(), tb_ids);
     }
     let calls = cl.calls.as_slice();
     let mut exact = Vec::new();
     for &cidx in &cl.slot_calls {
         for r in &calls[cidx as usize].slots {
             let sidx = ((r.addr - fstart) >> 5) as u32;
-            if let Some(Some((key, koff))) = be_idx_hit_for_stage1(snap.be, sidx) {
+            if let Some((Some((key, koff)), _)) = be_idx_hit_for_stage1(snap.be, sidx) {
                 exact.push((cidx, sidx, key, koff));
             }
         }
     }
-    SlotPre::AllHits(exact)
+    SlotPre::AllHits(exact, tb_ids)
 }
 
 impl Default for SyncCarry {
@@ -454,7 +447,7 @@ impl Live {
         if srv {
             !self.be.twin_newer_any(id)
         } else {
-            !img.depth && !self.be.has_twin(id) && !crate::texback::wanted(&img.desc)
+            !img.depth && !self.be.has_twin(id)
         }
     }
 
@@ -465,7 +458,7 @@ impl Live {
     }
 
     #[inline]
-    fn idx_hit_for_stage1(&self, idx: u32) -> Option<Option<(crate::exact::Key, u64)>> {
+    fn idx_hit_for_stage1(&self, idx: u32) -> Option<(Option<(crate::exact::Key, u64)>, Option<u64>)> {
         be_idx_hit_for_stage1(&self.be, idx)
     }
 
@@ -479,6 +472,7 @@ impl Live {
         view_align: u64,
         texel_align: u64,
         exact_slots: &mut Vec<(u32, u32, crate::exact::Key, u64)>,
+        texback_ids: &mut Vec<u64>,
     ) -> Option<bool> {
         let mut any_miss = false;
         for r in slots {
@@ -490,19 +484,10 @@ impl Live {
             }
             let (hit, fidx) = self.slot_cache.fast_holds(r.addr, super::slots::cache_words_for(r.words));
             if hit {
-                match fidx {
-                    Some(idx) => {
-                        if let Some((key, off)) = self.idx_hit_for_stage1(idx)? {
-                            exact_slots.push((call_idx, idx, key, off));
-                        }
-                    }
-                    None => {
-                        if let Some(idx) = self.be.slot_index(r.addr) {
-                            if let Some((key, off)) = self.idx_hit_for_stage1(idx)? {
-                                exact_slots.push((call_idx, idx, key, off));
-                            }
-                        }
-                    }
+                if let Some(idx) = fidx.or_else(|| self.be.slot_index(r.addr)) {
+                    let (ex, tb) = self.idx_hit_for_stage1(idx)?;
+                    if let Some((key, off)) = ex { exact_slots.push((call_idx, idx, key, off)); }
+                    if let Some(id) = tb && !texback_ids.contains(&id) { texback_ids.push(id); }
                 }
                 continue;
             }
@@ -700,18 +685,22 @@ impl Live {
             precheck_one_list_slots(&snap, cl)
         };
         let mut exact_slots: Vec<(u32, u32, crate::exact::Key, u64)> = Vec::new();
+        let mut texback_ids: Vec<u64> = Vec::new();
         let mut miss_calls: Vec<u32> = Vec::new();
         match slot_pre {
             SlotPre::Impure => {
                 self.be.pf_count("execpar: fb: slots (precheck, count only)");
                 return None;
             }
-            SlotPre::AllHits(ex) => exact_slots = ex,
+            SlotPre::AllHits(ex, tb) => {
+                exact_slots = ex;
+                texback_ids = tb;
+            }
             SlotPre::Unchecked | SlotPre::HasMissOrSlow => {
                 let view_align = self.be.view_align();
                 let texel_align = self.be.texel_align();
                 for &cidx in &cl.slot_calls {
-                    let Some(miss) = self.slot_slice_pure(cidx, &calls[cidx as usize].slots, view_align, texel_align, &mut exact_slots) else {
+                    let Some(miss) = self.slot_slice_pure(cidx, &calls[cidx as usize].slots, view_align, texel_align, &mut exact_slots, &mut texback_ids) else {
                         self.be.pf_count("execpar: fb: slots (slice, count only)");
                         return None;
                     };
@@ -876,6 +865,16 @@ impl Live {
                         }
                     }
                 }
+                Entry::Resolve => {
+                    let mut a = frame::rd::Rd::new(&c.args);
+                    let (dst, _ds, src, _ss, fmt) = (a.u64(), a.u32(), a.u64(), a.u32(), a.u32());
+                    self.obj(dst, c.seq);
+                    self.obj(src, c.seq);
+                    if !resolve_dry_ok(&self.be, dst, src, fmt) {
+                        self.be.pf_count("execpar: fb: resolve (count only)");
+                        return None;
+                    }
+                }
                 Entry::ResolveQueries => {
                     let mut a = frame::rd::Rd::new(&c.args);
                     let (_heap, kind, _first, count, buffer, offset) = (a.u64(), a.u32(), a.u32(), a.u32(), a.u64(), a.u64());
@@ -952,6 +951,9 @@ impl Live {
             }
             self.ev_counts[6] += total_slots - accounted;
             self.be.exact.clear_due();
+            for id in self.be.texback.take_written() {
+                if !texback_ids.contains(&id) { texback_ids.push(id); }
+            }
             self.be.pf("live: slot_reads in lists (resolve, cache, write_view)", t_slots);
         }
         for (cidx, sidx, key, off) in exact_slots {
@@ -1228,6 +1230,11 @@ impl Live {
                         _ => unreachable!("validated in dry check"),
                     }
                 }
+                Entry::Resolve => {
+                    let mut a = frame::rd::Rd::new(&c.args);
+                    let (dst, ds, src, ss, fmt) = (a.u64(), a.u32(), a.u64(), a.u32(), a.u32());
+                    pre_tex_copies.push(prepare_resolve_call(&mut self.be, cidx, dst, ds, src, ss, fmt)?);
+                }
                 Entry::ResolveQueries => {
                     let mut a = frame::rd::Rd::new(&c.args);
                     let (_heap, kind, _first, count, buffer, offset) = (a.u64(), a.u32(), a.u32(), a.u32(), a.u64(), a.u64());
@@ -1282,6 +1289,7 @@ impl Live {
             clears: pre_clears,
             tex_copies: pre_tex_copies,
             exact_reads,
+            texback_ids,
         })
     }
 
@@ -1394,35 +1402,25 @@ impl Live {
                 self.be.cb_gen += 1;
                 self.be.ended.push(vcb);
             }
-            self.be.draws += out.draws;
-            self.be.dispatches += out.dispatches;
-            self.be.indirects += out.indirects;
-            self.be.exact_copies += out.exact_copies;
-            self.ev_counts[5] += out.ev_calls;
-            if out.prev_pipe != 0 {
-                self.be.prev_pipe = out.prev_pipe;
+            if !spec.texback_ids.is_empty() {
+                self.be.flush_texback_ids(&spec.texback_ids);
             }
+            self.be.draws += out.draws; self.be.dispatches += out.dispatches;
+            self.be.indirects += out.indirects; self.be.exact_copies += out.exact_copies;
+            self.ev_counts[5] += out.ev_calls;
+            if out.prev_pipe != 0 { self.be.prev_pipe = out.prev_pipe; }
             self.be.dirty |= out.dirty;
-            self.be.since = out.exit_sync.since;
-            self.be.sync_stats.pending = out.exit_sync.pending;
-            self.be.after_barrier = out.exit_sync.after_barrier;
-            self.be.need_barrier = false;
-            self.be.att_written.clear();
-            self.be.bound.0 = vk::CommandBuffer::null();
+            self.be.since = out.exit_sync.since; self.be.sync_stats.pending = out.exit_sync.pending;
+            self.be.after_barrier = out.exit_sync.after_barrier; self.be.need_barrier = false;
+            self.be.att_written.clear(); self.be.bound.0 = vk::CommandBuffer::null();
 
             let s = &mut self.be.sync_stats;
-            s.epochs += out.sync.epochs;
-            s.barriers += out.sync.barriers;
-            s.title_barriers += out.sync.title_barriers;
-            s.title_barriers_skipped += out.sync.title_barriers_skipped;
-            s.title_syncs += out.sync.title_syncs;
-            s.copy_barriers += out.sync.copy_barriers;
-            s.merged_draws += out.sync.merged_draws;
-            s.attachment_barriers += out.sync.attachment_barriers;
-            s.narrow_barriers += out.sync.narrow_barriers;
-            s.ops += out.sync.ops;
-            s.clamp_prologues += out.sync.clamp_prologues;
-            s.clamps += out.sync.clamps;
+            s.epochs += out.sync.epochs; s.barriers += out.sync.barriers;
+            s.title_barriers += out.sync.title_barriers; s.title_barriers_skipped += out.sync.title_barriers_skipped;
+            s.title_syncs += out.sync.title_syncs; s.copy_barriers += out.sync.copy_barriers;
+            s.merged_draws += out.sync.merged_draws; s.attachment_barriers += out.sync.attachment_barriers;
+            s.narrow_barriers += out.sync.narrow_barriers; s.ops += out.sync.ops;
+            s.clamp_prologues += out.sync.clamp_prologues; s.clamps += out.sync.clamps;
             self.be.hot_counts.add_pre_op(out.sync.ops);
 
             self.be.pstate.merge(&mut out.pstate);

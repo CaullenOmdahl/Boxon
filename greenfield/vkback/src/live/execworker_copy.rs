@@ -82,7 +82,53 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
                     vec![*region],
                 ));
             }
+            PreparedTexCopy::Resolve { src_img, dst_img, region, .. } => {
+                self.cur_tape().push(Op::ResolveImage(
+                    *src_img,
+                    vk::ImageLayout::GENERAL,
+                    *dst_img,
+                    vk::ImageLayout::GENERAL,
+                    vec![*region],
+                ));
+            }
         }
         self.out.dirty = true;
     }
+}
+
+pub(in crate::live::execpar) fn resolve_dry_ok(be: &crate::VulkanBackend, dst: u64, src: u64, format: u32) -> bool {
+    let (Some(d), Some(s)) = (be.images.get(&dst), be.images.get(&src)) else {
+        return false;
+    };
+    !s.depth
+        && !d.depth
+        && s.fmt == d.fmt
+        && !(fmt::is_vk_integer(s.fmt) && !fmt::is_integer(format))
+        && !be.twin_newer_any(dst)
+        && !be.twin_newer_any(src)
+        && !be.texw.deferred.contains(&dst)
+        && !be.texw.deferred.contains(&src)
+}
+
+pub(in crate::live::execpar) fn prepare_resolve_call(
+    be: &mut crate::VulkanBackend,
+    call_idx: u32,
+    dst: u64,
+    dst_sub: u32,
+    src: u64,
+    src_sub: u32,
+    format: u32,
+) -> Option<PreparedTexCopy> {
+    let (Some(&d), Some(&s)) = (be.images.get(&dst), be.images.get(&src)) else {
+        return None;
+    };
+    if s.depth || d.depth || s.fmt != d.fmt || (fmt::is_vk_integer(s.fmt) && !fmt::is_integer(format)) {
+        return None;
+    }
+    be.gpu_wrote(dst);
+    be.twin_copy_use(dst, src);
+    let (ss, ds) = (crate::copysub::sub_layers(s.fmt, s.mips, s.layers, src_sub), crate::copysub::sub_layers(d.fmt, d.mips, d.layers, dst_sub));
+    let ext = crate::copysub::resolve_extent((s.desc.width as u32, s.desc.height), (d.desc.width as u32, d.desc.height), ss.mip_level, ds.mip_level);
+    let region = vk::ImageResolve::default().src_subresource(ss).dst_subresource(ds).extent(ext);
+    Some(PreparedTexCopy::Resolve { call_idx, src_img: s.image, dst_img: d.image, region })
 }
