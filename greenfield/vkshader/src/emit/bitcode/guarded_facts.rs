@@ -264,7 +264,7 @@ mod tests {
         let _ = m.call(b0, st, vec![k0, picked]);
         m.terminate(b0, Term::Ret);
 
-        m.optimise(DEFAULT);
+        m.optimise(DEFAULT | crate::emit::bitcode::opt::EXTRA);
         assert_eq!(
             m.blocks[b0].body.len(),
             7,

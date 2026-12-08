@@ -3536,25 +3536,21 @@ impl<'a> Lower<'a> {
                         }
                         continue;
                     }
-                    // Strictly integer/bitwise ops (reject float ops, exports, samples, stores).
+                    // #165: Strictly unambiguous integer arithmetic/compare/shift ops only
+                    // (exclude `_b32`/`_b16`/`v_and`/`v_or`/`v_xor`/`v_bfi` since GCN/RDNA
+                    // lowers float `fabs`/`fneg`/`copysign` through bitwise ops).
                     let is_int_op = (n.contains("_u32")
                         || n.contains("_i32")
                         || n.contains("_u16")
                         || n.contains("_i16")
-                        || n.contains("_b32")
-                        || n.contains("_b16")
-                        || n.starts_with("v_readfirstlane")
-                        || n.starts_with("v_readlane")
                         || n.starts_with("v_lsh")
                         || n.starts_with("v_ash")
-                        || n.starts_with("v_and_")
-                        || n.starts_with("v_or_")
-                        || n.starts_with("v_xor_")
-                        || n.starts_with("v_bfe_")
-                        || n.starts_with("v_bfi_"))
+                        || n.starts_with("v_bfe_"))
                         && !n.contains("_f32")
                         && !n.contains("_f16")
                         && !n.contains("_f64")
+                        && !n.contains("_b32")
+                        && !n.contains("_b16")
                         && !n.starts_with("exp")
                         && !n.starts_with("image_")
                         && !n.starts_with("buffer_store");
@@ -3585,13 +3581,14 @@ impl<'a> Lower<'a> {
             .collect();
         self.coherent.extend(found);
 
-        // #154: On PC RDNA WGPs (2 CUs with separate L0 caches), compute shaders that
-        // communicate through UAVs across `s_barrier` omit console GLC/DLC bits. When
-        // `BOXON_COHERENT_VIEWS` is enabled (default on), mark UAV descriptors coherent.
-        let coherent_views = std::env::var("BOXON_COHERENT_VIEWS")
-            .ok()
-            .is_none_or(|v| v.trim() != "0");
-        if coherent_views && self.s.threads.is_some() {
+        // #154 / #166: On PC RDNA WGPs (2 CUs with separate L0 caches), compute shaders
+        // that perform typed image UAV read-after-write across `s_barrier` omit console
+        // GLC/DLC bits. Narrow default scope to image UAVs (or all UAVs when
+        // `BOXON_COHERENT_VIEWS=all`) so raw/structured RT/lighting passes keep RADV L0 caching.
+        let cv_mode = std::env::var("BOXON_COHERENT_VIEWS").unwrap_or_default();
+        let cv_off = cv_mode.trim() == "0";
+        let cv_all = cv_mode.trim().eq_ignore_ascii_case("all");
+        if !cv_off && self.s.threads.is_some() {
             let mut has_barrier = false;
             let mut has_uav_write = false;
             let mut has_uav_read = false;
@@ -3600,13 +3597,14 @@ impl<'a> Lower<'a> {
                     let n = inst.name();
                     if n == "s_barrier" {
                         has_barrier = true;
-                    } else if n.starts_with("buffer_store_")
-                        || n.starts_with("buffer_atomic_")
-                        || n.starts_with("image_store")
+                    } else if n.starts_with("image_store")
                         || n.starts_with("image_atomic_")
+                        || (cv_all && (n.starts_with("buffer_store_") || n.starts_with("buffer_atomic_")))
                     {
                         has_uav_write = true;
-                    } else if n.starts_with("buffer_load_") || n.starts_with("image_load") {
+                    } else if n.starts_with("image_load")
+                        || (cv_all && n.starts_with("buffer_load_"))
+                    {
                         has_uav_read = true;
                     }
                 }

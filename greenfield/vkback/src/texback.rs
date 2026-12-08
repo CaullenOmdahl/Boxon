@@ -111,6 +111,61 @@ impl TexBack {
     }
 }
 
+/// Generates 4-byte-aligned mip-0 scatter runs `[tiled_offset, linear_offset, len]` for
+/// `SW_64KB_R_X` (`Xor(27)`) surfaces when `TextureInfo::detile_runs()` returns `Err(Unsupported)`
+/// (e.g. multi-mip or multi-layer 512x512 RGBA8 targets, #167).
+fn xor27_mip0_runs(
+    info: &frame::texture::TextureInfo,
+    bpp: u32,
+    tiled_bytes: u64,
+) -> Option<Vec<[u64; 3]>> {
+    if info.tiling != frame::texture::Tiling::Xor(27) || bpp == 0 {
+        return None;
+    }
+    let s0 = info.subresources.first()?;
+    if s0.mip != 0 || s0.layer != 0 || s0.offset != 0 || s0.depth != 1 {
+        return None;
+    }
+    let want_row = u32::try_from(u64::from(s0.width) * u64::from(bpp)).ok()?;
+    if s0.row_bytes != want_row || info.contents_bytes < s0.size {
+        return None;
+    }
+    let rx = boxon_formats::xor::RenderXor::new(false, bpp, s0.width, s0.height)?;
+    let layout = frame::tiling::Layout::new(&frame::tiling::Desc {
+        dimension: frame::tiling::Dimension::Tex2d,
+        width: s0.width,
+        height: s0.height,
+        depth: 1,
+        mips: info.mips.max(1),
+        element_bytes: bpp,
+        block: 1,
+        samples: 1,
+        swizzle: frame::tiling::Swizzle::SW_64KB_R_X,
+    })
+    .ok()?;
+    let base_tiled = layout.mips.first().map(|m| m.offset).unwrap_or(0);
+    if base_tiled.saturating_add(rx.size()) > tiled_bytes {
+        return None;
+    }
+    let mut out = Vec::new();
+    for y in 0..s0.height {
+        rx.runs(y, s0.width, |at, x, count| {
+            let tiled_off = base_tiled + at;
+            let lin_off = s0.offset + u64::from(y) * u64::from(s0.row_bytes) + u64::from(x) * u64::from(bpp);
+            let len = u64::from(count) * u64::from(bpp);
+            if tiled_off % 4 == 0
+                && lin_off % 4 == 0
+                && len % 4 == 0
+                && tiled_off + len <= tiled_bytes
+                && lin_off < (1u64 << 32)
+            {
+                out.push([tiled_off, lin_off, len]);
+            }
+        });
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 impl VulkanBackend {
     /// Slot `index` is written: from now on it shows image `uav` through an unordered view (`None`:
     /// anything else).
@@ -239,18 +294,19 @@ impl VulkanBackend {
         if let Some(old) = self.texback.jobs.remove(&id) {
             self.inflight_temps.push((self.serial + 1, vec![old.lin, old.runs]));
         }
-        let runs = match info.detile_runs() {
-            Ok(r) if !r.is_empty() && r.iter().all(|r| r[0] % 4 == 0 && r[1] % 4 == 0 && r[2] % 4 == 0 && r[0] + r[2] <= tiled_bytes && r[1] < 1 << 32) => r,
+        let (runs, mip0_only) = match info.detile_runs() {
+            Ok(r) if !r.is_empty() && r.iter().all(|r| r[0] % 4 == 0 && r[1] % 4 == 0 && r[2] % 4 == 0 && r[0] + r[2] <= tiled_bytes && r[1] < 1 << 32) => (r, false),
             r => {
-                // #164: For 4-byte linear/unswizzled surfaces where `detile_runs` returns
-                // Unsupported (e.g. 512x512 fmt 28), fall back to direct linear copy runs
-                // when `contents_bytes <= tiled_bytes` and 4-byte aligned.
-                let fallback_ok = info.contents_bytes > 0
+                // #164 / #167: Support 4-byte-aligned linear surfaces and `Xor(27)` (`SW_64KB_R_X`)
+                // mip-0 writeback when `detile_runs()` returns `Err(Unsupported)` (e.g. 512x512 fmt 28).
+                if let Some(xr) = xor27_mip0_runs(&info, img.bpp as u32, tiled_bytes) {
+                    (xr, true)
+                } else if info.contents_bytes > 0
                     && info.contents_bytes <= tiled_bytes
                     && info.contents_bytes % 4 == 0
-                    && info.tiling == frame::texture::Tiling::Linear;
-                if fallback_ok {
-                    vec![[0, 0, info.contents_bytes]]
+                    && info.tiling == frame::texture::Tiling::Linear
+                {
+                    (vec![[0, 0, info.contents_bytes]], false)
                 } else {
                     let e = format!("{:?} tiling={:?} swizzle={:?}", r.map(|r| r.len()), info.tiling, info.swizzle);
                     self.note("texback: no 4-byte detile runs (not written back)", || format!("{} {e}", what()));
@@ -273,7 +329,7 @@ impl VulkanBackend {
         let regions = info
             .subresources
             .iter()
-            .filter(|s| img.level(s.mip).is_some() && s.layer < img.layers)
+            .filter(|s| img.level(s.mip).is_some() && s.layer < img.layers && (!mip0_only || (s.mip == 0 && s.layer == 0)))
             .map(|s| {
                 vk::BufferImageCopy::default()
                     .buffer_offset(s.offset)
@@ -334,5 +390,18 @@ mod tests {
         let begin_fast = &src[begin_fast_from..begin_fast_to];
         assert!(!begin_fast.contains("texback_read("), "begin_fast_slot must not attribute an overwrite to the old slot occupant");
         assert!(!begin_fast.contains("twin_read("), "begin_fast_slot must not attribute an overwrite to the old slot occupant");
+    }
+
+    #[test]
+    fn xor27_mip0_runs_covers_512x512_rgba8_even_with_mip_chains() {
+        let desc = ResourceDesc { dimension: 3, alignment: 0, width: 512, height: 512, depth_or_array: 1, mips: 4, format: 28, samples: 1, quality: 0, layout: 0x100 | 27, flags: 4 };
+        let info = TextureInfo::build(TexKey::Object(0x75d4_f8b0), desc, Some(0x1_0000_0000), None, 1).expect("texture info");
+        assert!(info.detile_runs().is_err(), "multi-mip Xor(27) triggers the texback fallback");
+        let (_, tiled_bytes) = texback_destination(&info).expect("destination");
+        let runs = xor27_mip0_runs(&info, 4, tiled_bytes).expect("512x512 bpp=4 xor27 mip0 runs");
+        assert!(!runs.is_empty());
+        let total: u64 = runs.iter().map(|r| r[2]).sum();
+        assert_eq!(total, 512 * 512 * 4);
+        assert!(runs.iter().all(|r| r[0] % 4 == 0 && r[1] % 4 == 0 && r[2] % 4 == 0 && r[0] + r[2] <= tiled_bytes && r[1] < (1 << 32)));
     }
 }

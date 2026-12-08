@@ -87,7 +87,7 @@ pub(crate) fn arena_streamed_cap_bytes(vram_budget: u64) -> u64 {
 #[inline]
 pub(crate) fn arena_streamed_cap_bytes_for(vram_budget: u64, high_pressure: bool) -> u64 {
     if high_pressure {
-        (vram_budget / 12).clamp(256 << 20, 1024 << 20)
+        (vram_budget / 8).clamp(512 << 20, 1792 << 20)
     } else {
         (vram_budget / 6).clamp(512 << 20, 2048 << 20)
     }
@@ -514,7 +514,7 @@ mod tests {
     fn high_vram_pressure_tightens_streamed_cap_and_host_ram_floor_zero_never_blocks() {
         assert!(!super::vram_high_pressure(10_000 * MIB, 14_400 * MIB));
         assert!(super::vram_high_pressure(13_742 * MIB, 14_426 * MIB));
-        assert_eq!(super::arena_streamed_cap_bytes_for(14_426 * MIB, true), 1_024 * MIB);
+        assert_eq!(super::arena_streamed_cap_bytes_for(14_426 * MIB, true), 1_792 * MIB);
         assert_eq!(super::arena_streamed_cap_bytes_for(14_426 * MIB, false), 2_048 * MIB);
         assert!(!super::host_ram_below_floor(0));
     }

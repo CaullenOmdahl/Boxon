@@ -309,7 +309,7 @@ mod tests {
         m.terminate(b1, Term::Br(exit));
         m.terminate(exit, Term::Ret);
 
-        m.optimise(DEFAULT);
+        m.optimise(DEFAULT | crate::emit::bitcode::opt::EXTRA);
 
         let heap_calls: Vec<_> = m
             .blocks

@@ -60,6 +60,9 @@ pub const FIRST: u32 = 32;
 /// a full frame replayed turn by turn, dispatches and draws 18.47 -> 18.45
 /// ms (12 loops) and 18.23 -> 18.16 (5 loops): the driver joins the loads.
 pub const WIDE: u32 = 64;
+/// Experimental extra passes (`guarded_facts`, `retype_float_phis`, `reuse` non-uniform clearing):
+/// opt-in via `BOXON_SHADER_OPT` bit 7 (`128`) until exposure/visual validation passes (#165).
+pub const EXTRA: u32 = 128;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS;
 /// Every pass.
@@ -239,7 +242,7 @@ impl Module {
             // branch that goes one way leaves blocks with one way in.
             for _ in 0..4 {
                 let mut changed = self.merge(passes);
-                if passes & FACTS != 0 && !self.blocks.is_empty() {
+                if passes & EXTRA != 0 && passes & FACTS != 0 && !self.blocks.is_empty() {
                     let tree = self.dominator_tree();
                     if super::guarded_facts::run(self, &tree) {
                         changed = true;
@@ -251,7 +254,7 @@ impl Module {
                     let cfg = self.simplify_cfg();
                     changed |= pruned | cfg;
                 }
-                if passes & FOLD != 0 && !did_retype {
+                if passes & EXTRA != 0 && passes & FOLD != 0 && !did_retype {
                     if self.retype_float_phis() {
                         changed = true;
                     }
@@ -261,7 +264,7 @@ impl Module {
                     break;
                 }
             }
-            if passes & (REUSE | LOADS) != 0 && !self.blocks.is_empty() {
+            if passes & EXTRA != 0 && passes & (REUSE | LOADS) != 0 && !self.blocks.is_empty() {
                 let effects = self.effects();
                 let tree = self.dominator_tree();
                 if super::reuse::run(self, &tree, &effects) {
@@ -2924,7 +2927,7 @@ mod tests {
         let _ = m.call(join, st, vec![out_f]);
         m.terminate(join, Term::Ret);
 
-        m.optimise(DEFAULT);
+        m.optimise(DEFAULT | EXTRA);
 
         let bitcasts = m
             .blocks

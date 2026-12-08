@@ -82,10 +82,12 @@ pub(crate) fn device_scope(code: &mut std::borrow::Cow<'_, [u32]>) -> usize {
                 }
             }
             OP_STORE if len > 3 => {
-                has_write = true;
                 let i = at + 3;
-                if code[i] & MAKE_POINTER_AVAILABLE != 0 && code[i] & VOLATILE == 0 {
-                    marks.push(i);
+                if code[i] & MAKE_POINTER_AVAILABLE != 0 {
+                    has_write = true;
+                    if code[i] & VOLATILE == 0 {
+                        marks.push(i);
+                    }
                 }
             }
             _ => {}
