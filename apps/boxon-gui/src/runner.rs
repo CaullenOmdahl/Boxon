@@ -731,11 +731,8 @@ impl LaunchPlan {
         } else {
             cfg.output_resolution.as_str()
         };
-        let fps_limit = if is_pw {
-            if cfg.fps_limit == 0 { 0 } else { 60 }
-        } else {
-            cfg.fps_limit
-        };
+        let fps_native = !is_pw && cfg.fps_title_native;
+        let fps_limit = if is_pw { 0 } else { cfg.fps_limit };
 
         let mut run_cmd = Vec::new();
         #[cfg(target_os = "linux")]
@@ -787,7 +784,7 @@ impl LaunchPlan {
                         && h.chars().all(|c| c.is_ascii_digit())
                 })
                 .unwrap_or(("1920", "1080"));
-            let hz = if fps_limit == 0 {
+            let hz = if fps_native || fps_limit == 0 {
                 "60".to_owned()
             } else {
                 fps_limit.to_string()
@@ -822,10 +819,15 @@ impl LaunchPlan {
             run_cmd.extend(cfg.extra_args.iter().cloned());
         }
 
+        let fps_limit_env = if fps_native {
+            "native".to_owned()
+        } else {
+            fps_limit.to_string()
+        };
         let mut base_env = vec![
             ("BOXON_BACKEND".to_owned(), "vulkan".to_owned()),
             ("BOXON_CONSOLE".to_owned(), console.to_owned()),
-            ("BOXON_FPS_LIMIT".to_owned(), fps_limit.to_string()),
+            ("BOXON_FPS_LIMIT".to_owned(), fps_limit_env),
         ];
         if is_pw {
             if cfg.upscaler.eq_ignore_ascii_case("fsr") {
@@ -863,12 +865,17 @@ impl LaunchPlan {
             env.push(("BOXON_OUTPUT".to_owned(), output_res.to_owned()));
             env.push(("BOXON_DISPLAY_MODE".to_owned(), output_res.to_owned()));
         }
-        if fps_limit > 0 {
-            env.push((
-                "BOXON_FRAME_INTERVAL_MS".to_owned(),
-                format!("{:.3}", 1000.0 / f64::from(fps_limit)),
-            ));
-        }
+        // INVARIANT (#218): Always export explicit `BOXON_FRAME_INTERVAL_MS` (`"0"` for uncapped,
+        // `"native"` for title-controlled `SetFrameIntervalX`, or `1000.0 / fps` in ms) so GUI
+        // launches match `tools/smoke-gate.sh` identically (Rule 10) and seed frame-1 guest pacing.
+        let frame_interval_env = if fps_native {
+            "native".to_owned()
+        } else if fps_limit == 0 {
+            "0".to_owned()
+        } else {
+            format!("{:.3}", 1000.0 / f64::from(fps_limit))
+        };
+        env.push(("BOXON_FRAME_INTERVAL_MS".to_owned(), frame_interval_env));
         if cfg.diagnostic_log || is_diag {
             env.push(("VKB_LIVE_LOG".to_owned(), "/tmp/vkback-live/vk.log".to_owned()));
         }
@@ -1651,6 +1658,11 @@ mod tests {
             Some("0.67")
         );
         assert_eq!(env_get(&pw_plan.env, "BOXON_RT").as_deref(), Some("1"));
+        assert_eq!(env_get(&pw_plan.env, "BOXON_FPS_LIMIT").as_deref(), Some("0"));
+        assert_eq!(
+            env_get(&pw_plan.env, "BOXON_FRAME_INTERVAL_MS").as_deref(),
+            Some("0")
+        );
         assert!(env_get(&pw_plan.env, "BOXON_UPSCALER").is_none());
         assert!(env_get(&pw_plan.env, "VKB_LIVE_LOG").is_none());
         assert!(env_get(&pw_plan.env, "VKB_STATS").is_none());
@@ -1756,6 +1768,46 @@ mod tests {
         assert_eq!(
             env_get(&manual_scale_plan.env, "BOXON_RT").as_deref(),
             Some("0")
+        );
+
+        let uncapped_global = crate::config::GlobalConfig {
+            fps_limit: 0,
+            fps_title_native: false,
+            ..Default::default()
+        };
+        let uncapped_plan = LaunchPlan::build_warm_and_run_commands(
+            &rt,
+            Path::new("/path/to/game.exe"),
+            None,
+            &EffectiveConfig::resolve(&uncapped_global, None),
+        );
+        assert_eq!(
+            env_get(&uncapped_plan.env, "BOXON_FPS_LIMIT").as_deref(),
+            Some("0")
+        );
+        assert_eq!(
+            env_get(&uncapped_plan.env, "BOXON_FRAME_INTERVAL_MS").as_deref(),
+            Some("0")
+        );
+
+        let native_global = crate::config::GlobalConfig {
+            fps_limit: 60,
+            fps_title_native: true,
+            ..Default::default()
+        };
+        let native_plan = LaunchPlan::build_warm_and_run_commands(
+            &rt,
+            Path::new("/path/to/game.exe"),
+            None,
+            &EffectiveConfig::resolve(&native_global, None),
+        );
+        assert_eq!(
+            env_get(&native_plan.env, "BOXON_FPS_LIMIT").as_deref(),
+            Some("native")
+        );
+        assert_eq!(
+            env_get(&native_plan.env, "BOXON_FRAME_INTERVAL_MS").as_deref(),
+            Some("native")
         );
     }
 

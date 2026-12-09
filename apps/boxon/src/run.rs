@@ -269,6 +269,12 @@ pub fn run(
         .then(|| boxon_core::env::var_result("BOXON_TITLE_FPS").ok())
         .flatten();
     let title_fps_off = title_fps_disabled(title_fps.as_deref());
+    if execute {
+        // INVARIANT (#218): Seed `live_config::FRAME_INTERVAL_NS` from `BOXON_FPS_LIMIT` /
+        // `BOXON_FRAME_INTERVAL_MS` / `overlay.conf` before executing target code so frame-1
+        // `SetFrameIntervalX(33333)` honors uncapped (`0 ns`) or custom FPS caps immediately.
+        boxon_core::live_config::init_frame_interval_from_env_or_conf();
+    }
     #[cfg(windows)]
     if execute && let Some(ms) = boxon_loader::frame_rate::asked_interval_ms() {
         use boxon_loader::frame_rate::{Patched, apply, title_interval_us, title_rate};

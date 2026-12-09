@@ -24,6 +24,8 @@ pub struct GlobalConfig {
     pub gpu_selector: String,
     pub render_scale: f32,
     pub fps_limit: u32,
+    #[serde(default)]
+    pub fps_title_native: bool,
     pub cache_dir: String,
     pub data_dir: String,
     pub dark_theme: bool,
@@ -60,6 +62,7 @@ impl Default for GlobalConfig {
             gpu_selector: String::new(),
             render_scale: 1.0,
             fps_limit: 60,
+            fps_title_native: false,
             cache_dir: String::new(),
             data_dir: String::new(),
             dark_theme: true,
@@ -99,6 +102,8 @@ pub struct TitleOverrideConfig {
     pub console_profile: Option<String>,
     pub render_scale: Option<f32>,
     pub fps_limit: Option<u32>,
+    #[serde(default)]
+    pub fps_title_native: Option<bool>,
     pub cache_dir: Option<String>,
     pub data_dir: Option<String>,
     pub extra_args: Option<Vec<String>>,
@@ -112,6 +117,7 @@ pub struct EffectiveConfig {
     pub gpu_selector: String,
     pub render_scale: f32,
     pub fps_limit: u32,
+    pub fps_title_native: bool,
     pub cache_dir: String,
     pub data_dir: String,
     pub extra_args: Vec<String>,
@@ -143,6 +149,11 @@ impl EffectiveConfig {
         } else {
             global.render_scale_auto
         };
+        let fps_title_native = if ov.fps_limit.is_some() {
+            ov.fps_title_native.unwrap_or(false)
+        } else {
+            ov.fps_title_native.unwrap_or(global.fps_title_native)
+        };
         Self {
             backend: default_vulkan_backend(),
             console_profile: ov
@@ -151,6 +162,7 @@ impl EffectiveConfig {
             gpu_selector: global.gpu_selector.clone(),
             render_scale: ov.render_scale.unwrap_or(global.render_scale).clamp(0.5, 1.0),
             fps_limit: ov.fps_limit.unwrap_or(global.fps_limit),
+            fps_title_native,
             cache_dir: ov.cache_dir.unwrap_or_else(|| global.cache_dir.clone()),
             data_dir: ov.data_dir.unwrap_or_else(|| global.data_dir.clone()),
             extra_args: ov.extra_args.unwrap_or_else(|| global.extra_args.clone()),
@@ -191,7 +203,10 @@ pub fn effective_overlay_config(global: &GlobalConfig, eff: &EffectiveConfig) ->
         out.streaming_budget_mb = 0;
         out.shadow_scale = "native".to_owned();
         out.rt_enabled = eff.launch_mode.eq_ignore_ascii_case("portwatch_rt_on");
-        out.fps_limit = if eff.fps_limit == 0 { 0 } else { 60 };
+        // INVARIANT (#218): PortWatch benchmark runs execute uncapped (`fps_limit = 0`) so guest
+        // frame-token waits never throttle benchmark throughput.
+        out.fps_limit = 0;
+        out.fps_title_native = false;
         if out.mini_hud.trim().is_empty() || out.mini_hud.eq_ignore_ascii_case("off") {
             out.mini_hud = "compact".to_owned();
         }
@@ -317,7 +332,9 @@ pub fn write_overlay_conf(config_dir: &Path, cfg: &GlobalConfig) -> Result<()> {
     } else {
         "series-x"
     };
-    let fps_str = if cfg.fps_limit == 0 {
+    let fps_str = if cfg.fps_title_native {
+        "native".to_owned()
+    } else if cfg.fps_limit == 0 {
         "uncapped".to_owned()
     } else {
         cfg.fps_limit.to_string()
@@ -428,6 +445,11 @@ mod tests {
         let body_off = std::fs::read_to_string(dir.path().join("overlay.conf")).unwrap();
         assert!(body_off.contains("sharpen = off"));
         assert!(body_off.contains("fps_limit = 60"));
+
+        cfg.fps_title_native = true;
+        write_overlay_conf(dir.path(), &cfg).unwrap();
+        let body_native = std::fs::read_to_string(dir.path().join("overlay.conf")).unwrap();
+        assert!(body_native.contains("fps_limit = native"));
     }
 
     #[test]

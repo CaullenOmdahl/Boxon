@@ -11,7 +11,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
@@ -31,13 +31,36 @@ struct Clock {
     /// The tick number at `start` (ticks go on across interval changes).
     first: u64,
     epoch: u64,
+    overridden: bool,
 }
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
+static LAST_TITLE_US: AtomicU32 = AtomicU32::new(16_667);
 
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[inline]
+fn title_duration(length: u32) -> Duration {
+    match length {
+        0 => SIXTIETH,
+        us => Duration::from_micros(u64::from(us)),
+    }
+}
+
+/// Reads the live frame-interval override, lazily initializing startup env/`overlay.conf`
+/// overrides once in non-test builds if `SetFrameIntervalX` / `WaitFrameEventX` runs first (`#218`).
+fn frame_override() -> Option<(u64, u64)> {
+    #[cfg(not(test))]
+    {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            boxon_core::live_config::init_frame_interval_from_env_or_conf();
+        });
+    }
+    boxon_core::live_config::frame_interval_override()
 }
 
 /// Device method: a frame every `length` microseconds. The period is how
@@ -50,24 +73,22 @@ pub(crate) extern "system" fn set_interval(
     _period: u32,
     _flags: u32,
 ) -> HRESULT {
-    let live = if cfg!(test) {
-        None
-    } else {
-        boxon_core::live_config::frame_interval_override()
-    };
-    let (interval, epoch) = if let Some((ns, ep)) = live {
+    LAST_TITLE_US.store(length, Ordering::Relaxed);
+    let live = frame_override();
+    let (interval, epoch, overridden) = if let Some((ns, ep)) = live {
         (
             if ns == 0 { Duration::ZERO } else { Duration::from_nanos(ns) },
             ep,
+            true,
         )
     } else {
-        let d = match length {
-            0 => SIXTIETH,
-            us => Duration::from_micros(u64::from(us)),
-        };
-        (d, 0)
+        (title_duration(length), 0, false)
     };
-    tracing::info!(?interval, "frame interval");
+    tracing::info!(
+        title_us = length,
+        effective_interval = ?interval,
+        "frame interval"
+    );
     // A new interval starts from now, after the last tick handed out.
     let first = LAST
         .iter()
@@ -79,6 +100,7 @@ pub(crate) extern "system" fn set_interval(
         interval,
         first,
         epoch,
+        overridden,
     });
     S_OK
 }
@@ -113,33 +135,47 @@ fn last(kind: u32) -> &'static AtomicU64 {
 /// let the next one end on the same tick), and how long until it.
 fn next_tick(kind: u32) -> (u64, Duration) {
     let mut clock = clock();
-    let live = if cfg!(test) {
-        None
-    } else {
-        boxon_core::live_config::frame_interval_override()
-    };
+    let live = frame_override();
     let c = clock.get_or_insert_with(|| {
-        let (interval, epoch) = live.map_or((SIXTIETH, 0), |(ns, ep)| {
-            (if ns == 0 { Duration::ZERO } else { Duration::from_nanos(ns) }, ep)
+        let (interval, epoch, overridden) = live.map_or((SIXTIETH, 0, false), |(ns, ep)| {
+            (
+                if ns == 0 { Duration::ZERO } else { Duration::from_nanos(ns) },
+                ep,
+                true,
+            )
         });
         Clock {
             start: Instant::now(),
             interval,
             first: 0,
             epoch,
+            overridden,
         }
     });
-    if let Some((ns, epoch)) = live
-        && c.epoch != epoch
-    {
-        c.epoch = epoch;
-        c.interval = if ns == 0 { Duration::ZERO } else { Duration::from_nanos(ns) };
-        c.start = Instant::now();
-        c.first = LAST
-            .iter()
-            .map(|t| t.load(Ordering::Relaxed))
-            .max()
-            .unwrap_or(0);
+    match live {
+        Some((ns, epoch)) if !c.overridden || c.epoch != epoch => {
+            c.overridden = true;
+            c.epoch = epoch;
+            c.interval = if ns == 0 { Duration::ZERO } else { Duration::from_nanos(ns) };
+            c.start = Instant::now();
+            c.first = LAST
+                .iter()
+                .map(|t| t.load(Ordering::Relaxed))
+                .max()
+                .unwrap_or(0);
+        }
+        None if c.overridden => {
+            c.overridden = false;
+            c.epoch = 0;
+            c.interval = title_duration(LAST_TITLE_US.load(Ordering::Relaxed));
+            c.start = Instant::now();
+            c.first = LAST
+                .iter()
+                .map(|t| t.load(Ordering::Relaxed))
+                .max()
+                .unwrap_or(0);
+        }
+        _ => {}
     }
     if c.interval.is_zero() {
         let tick = last(kind).fetch_add(1, Ordering::Relaxed) + 1;
@@ -287,5 +323,28 @@ mod tests {
         // Even when a flip wait begins on the tick another just ended on.
         let (tick, _) = next_tick(FLIP);
         assert!(tick > flips[3]);
+
+        // #218: Startup/live overrides apply immediately on frame-1 `SetFrameIntervalX(33333)`
+        // without waiting for `OP_LIVE_OVERLAY`, and reverting to `None` restores title pacing.
+        boxon_core::live_config::set_live_frame_interval_ns(Some(0));
+        assert_eq!(set_interval(null, null, 33_333, 1, 0), S_OK);
+        assert_eq!(clock().as_ref().map(|c| c.interval), Some(Duration::ZERO));
+        let (_, wait_uncapped) = next_tick(FLIP);
+        assert_eq!(wait_uncapped, Duration::ZERO);
+
+        boxon_core::live_config::set_live_fps_limit(60);
+        assert_eq!(set_interval(null, null, 33_333, 1, 0), S_OK);
+        assert_eq!(
+            clock().as_ref().map(|c| c.interval),
+            Some(Duration::from_nanos(16_666_667))
+        );
+
+        // Hot-switching back to Title Native (`None`) restores `SetFrameIntervalX(33333)` on the next tick.
+        boxon_core::live_config::set_live_frame_interval_ns(None);
+        let _ = next_tick(FLIP);
+        assert_eq!(
+            clock().as_ref().map(|c| c.interval),
+            Some(Duration::from_micros(33_333))
+        );
     }
 }

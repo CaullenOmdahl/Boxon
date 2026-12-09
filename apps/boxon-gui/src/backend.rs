@@ -971,7 +971,17 @@ pub fn build_diagnostics(state: State<'_, AppState>) -> String {
         "Boxon Launcher Diagnostics".to_owned(),
         format!("OS / Arch: {} / {}", std::env::consts::OS, std::env::consts::ARCH),
         "Backend: vulkan".to_owned(),
-        format!("Render Scale: {:.2} | FPS Limit: {}", cfg.render_scale, cfg.fps_limit),
+        format!(
+            "Render Scale: {:.2} | FPS Limit: {}",
+            cfg.render_scale,
+            if cfg.fps_title_native {
+                "Title Native".to_owned()
+            } else if cfg.fps_limit == 0 {
+                "Uncapped (0)".to_owned()
+            } else {
+                cfg.fps_limit.to_string()
+            }
+        ),
         format!("Active GPU: {}", hw.active_gpu_name()),
         format!("Library Games: {}", report.entries.len()),
         format!("Last Session State: {}", launch.display_label()),

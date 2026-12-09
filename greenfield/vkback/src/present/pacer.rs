@@ -9,12 +9,17 @@ pub(crate) struct FramePacer {
 impl FramePacer {
     /// Hybrid sleep+spin frame limiter: sleeps until 1.5 ms before the target interval and
     /// spin-waits the tail for low-jitter frame pacing.
+    ///
+    /// // INVARIANT (#218): Round `1_000_000_000 / fps_limit` to the nearest nanosecond
+    /// // (`60 Hz -> 16_666_667 ns`) so host `FramePacer` and guest `boxon-gpu-vk::frame` stay
+    /// // phase-aligned without `16.667 ms` (`59.9988 Hz`) rounding drift.
     pub(crate) fn pace(&mut self, fps_limit: u32) {
         if fps_limit == 0 || fps_limit == u32::MAX {
             self.last = Some(std::time::Instant::now());
             return;
         }
-        let interval = std::time::Duration::from_secs_f64(1.0 / f64::from(fps_limit));
+        let f = u64::from(fps_limit);
+        let interval = std::time::Duration::from_nanos((1_000_000_000 + f / 2) / f);
         if let Some(prev) = self.last {
             let target = prev + interval;
             let now = std::time::Instant::now();
