@@ -18,8 +18,10 @@
 #![warn(missing_docs)]
 #![cfg_attr(not(windows), allow(dead_code))]
 
+use std::ffi::c_char;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::Ordering;
 
 #[cfg(windows)]
 use anyhow::bail;
@@ -33,10 +35,15 @@ use boxon_plugins::{
 };
 #[cfg(any(windows, test))]
 use boxon_plugins::PluginAbi;
+use tempfile::TempDir;
 
 pub use crate::plugin_abi::{
-    PinnedPluginContext, XmpConfigV1, XmpCosaveV1, XmpDisplayV1, XmpHostV1, XmpInputV1,
-    XmpVfsLooseFileV1, register_vfs_overlay_dir,
+    PinnedPluginContext, XMP_ABI_MAJOR, XMP_ABI_MINOR, XMP_ERR_ABI_MISMATCH,
+    XMP_ERR_BUFFER_TOO_SMALL, XMP_ERR_CONFLICT, XMP_ERR_INTERNAL, XMP_ERR_INVALID_ARG,
+    XMP_ERR_NOT_FOUND, XMP_ERR_NOT_SUPPORTED, XMP_ERR_OUT_OF_BOUNDS, XMP_ERR_PERMISSION_DENIED,
+    XMP_ERR_WRONG_THREAD, XMP_OK, XmpConfigV1, XmpCosaveV1, XmpDisplayInfo, XmpDisplayV1,
+    XmpHandle, XmpHdrConfig, XmpHostV1, XmpInputV1, XmpKeybind, XmpPadFilterCb, XmpPadState,
+    XmpStatus, XmpStr, XmpVfsLooseFileV1, register_vfs_overlay_dir,
 };
 
 /// C11 plugin shutdown callback signature (`void xmp_plugin_shutdown(void)`).
@@ -246,38 +253,18 @@ pub fn resolve_declarative_patches(
     let mut queued = Vec::new();
 
     for plugin in &lock.plugins {
-        for ep in &plugin.entrypoints {
-            if !is_patch_entrypoint(ep) {
-                continue;
-            }
+        for ep in plugin.entrypoints.iter().filter(|ep| is_patch_entrypoint(ep)) {
             let patch_path = resolve_readable_path(&ep.resolved_path);
-            let raw_toml = std::fs::read_to_string(&patch_path).with_context(|| {
-                format!(
-                    "reading declarative patch '{}' for plugin '{}'",
-                    patch_path.display(),
-                    plugin.id
-                )
-            })?;
-            let patch_file = PatchFile::from_toml_str(&raw_toml).with_context(|| {
-                format!(
-                    "parsing declarative patch '{}' for plugin '{}'",
-                    patch_path.display(),
-                    plugin.id
-                )
-            })?;
+            let raw_toml = std::fs::read_to_string(&patch_path)
+                .with_context(|| format!("reading declarative patch '{}' for '{}'", patch_path.display(), plugin.id))?;
+            let patch_file = PatchFile::from_toml_str(&raw_toml)
+                .with_context(|| format!("parsing declarative patch '{}' for '{}'", patch_path.display(), plugin.id))?;
             let resolved = patch_file
                 .resolve_against(&plugin.id, pristine_slice)
-                .with_context(|| {
-                    format!(
-                        "resolving declarative patch '{}' for plugin '{}'",
-                        patch_path.display(),
-                        plugin.id
-                    )
-                })?;
+                .with_context(|| format!("resolving declarative patch '{}' for '{}'", patch_path.display(), plugin.id))?;
             queued.extend(resolved);
         }
     }
-
     check_patch_intervals(&queued)?;
     ensure_patches_within_image(&queued, image_size)?;
     Ok(queued)
@@ -287,17 +274,13 @@ pub fn resolve_declarative_patches(
 /// preventing out-of-image writes from reaching `umem` write-watched title heaps.
 pub fn ensure_patches_within_image(patches: &[ResolvedPatch], image_size: usize) -> Result<()> {
     for p in patches {
-        let expected_end = p.start.checked_add(p.write.len());
         ensure!(
             !p.write.is_empty()
-                && expected_end == Some(p.end)
+                && p.start.checked_add(p.write.len()) == Some(p.end)
                 && p.start < image_size
                 && p.end <= image_size,
             "patch '{}::{}' interval [{:#x}..{:#x}) exceeds mapped image_size {image_size:#x}",
-            p.plugin_id,
-            p.patch_name,
-            p.start,
-            p.end
+            p.plugin_id, p.patch_name, p.start, p.end
         );
     }
     Ok(())
@@ -307,42 +290,20 @@ pub fn ensure_patches_within_image(patches: &[ResolvedPatch], image_size: usize)
 /// `boxon_loader::CodeWrite` and loads/initializes native guest PE64 plugin DLLs.
 #[cfg(windows)]
 pub fn apply_post_loader(
-    plan: &PluginPlan,
-    image: &boxon_loader::LoadedImage,
-    pristine_rva: Option<&[u8]>,
-    fallback_title_id: u32,
+    plan: &PluginPlan, image: &boxon_loader::LoadedImage, pristine_rva: Option<&[u8]>, fallback_title_id: u32,
 ) -> Result<()> {
-    if !plan.is_modded() {
-        return Ok(());
-    }
+    if !plan.is_modded() { return Ok(()); }
     let image_size = image.info().size_of_image as usize;
     if plan.has_patches() {
-        let pristine = pristine_rva
-            .context("missing pristine PE RVA snapshot required for declarative plugin patches")?;
+        let pristine = pristine_rva.context("missing pristine PE RVA snapshot required for declarative plugin patches")?;
         let patches = resolve_declarative_patches(plan, pristine, image_size)?;
         for patch in &patches {
-            // SAFETY: Called on the main loader thread before `spawn_main` starts any target code;
-            // `patch.start..patch.end` was verified `< image_size` and non-overlapping above.
-            let outcome = unsafe { image.write_code(patch.start, &patch.write) }?;
-            match outcome {
-                boxon_loader::CodeWrite::Done => {}
-                boxon_loader::CodeWrite::Refused(reason) => {
-                    bail!(
-                        "loader refused declarative patch '{}::{}' at RVA {:#x}..{:#x}: {reason}",
-                        patch.plugin_id,
-                        patch.patch_name,
-                        patch.start,
-                        patch.end
-                    );
-                }
+            // SAFETY: Single-threaded main loader prior to `spawn_main`; `patch.start..patch.end` is `< image_size`.
+            if let boxon_loader::CodeWrite::Refused(reason) = unsafe { image.write_code(patch.start, &patch.write) }? {
+                bail!("loader refused declarative patch '{}::{}' at RVA {:#x}..{:#x}: {reason}", patch.plugin_id, patch.patch_name, patch.start, patch.end);
             }
         }
-        if !patches.is_empty() {
-            println!(
-                "plugin patches {} declarative patch(es) applied",
-                patches.len()
-            );
-        }
+        if !patches.is_empty() { println!("plugin patches {} declarative patch(es) applied", patches.len()); }
     }
 
     let lock = plan.lockfile.as_ref().expect("checked modded");
@@ -548,6 +509,7 @@ pub fn shutdown_all() {
         }
         retired.push(record.context);
     }
+    crate::plugin_abi::clear_all_pad_filters();
     boxon_hle::modules::gameinput::set_input_captured(false);
     RETIRED_CONTEXTS
         .lock()
@@ -555,60 +517,203 @@ pub fn shutdown_all() {
         .extend(retired);
 }
 
-fn resolve_readable_path(path: &Path) -> PathBuf {
-    let visible = guest_visible_path(path);
-    if !visible.exists() && path.exists() {
-        path.to_path_buf()
-    } else {
-        visible
+struct VfsMountEntry { id: u64, seq: u64, priority: i32, root: PathBuf, _staging: Option<TempDir> }
+static VFS_MOUNTS: Mutex<Vec<VfsMountEntry>> = Mutex::new(Vec::new());
+
+fn sync_vfs_mounts_locked(mounts: &mut [VfsMountEntry]) {
+    mounts.sort_by_key(|m| (m.priority, m.seq));
+    #[cfg(windows)]
+    {
+        boxon_hle::modules::files::clear_overlay_roots();
+        for m in mounts.iter() {
+            boxon_hle::modules::files::add_overlay_root(&m.root);
+        }
     }
 }
 
+pub(crate) fn vfs_register_static_root(dir: &Path) {
+    let mut mounts = VFS_MOUNTS.lock().unwrap_or_else(|e| e.into_inner());
+    mounts.retain(|existing| existing.id != 0 || existing.root != dir);
+    let seq = crate::plugin_abi::NEXT_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
+    mounts.push(VfsMountEntry { id: 0, seq, priority: 0, root: dir.to_path_buf(), _staging: None });
+    sync_vfs_mounts_locked(&mut mounts);
+}
+
+fn parse_g_virtual_segments(raw: &str) -> Option<Vec<&str>> {
+    let rest = match raw.trim().split_once(':') {
+        Some((drive, tail)) if drive.eq_ignore_ascii_case("g") => tail,
+        Some(_) => return None,
+        None => raw.trim(),
+    };
+    let mut segs = Vec::new();
+    for part in rest.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => return None,
+            other => segs.push(other),
+        }
+    }
+    Some(segs)
+}
+
+fn stage_file_link(src: &Path, dst: &Path) -> bool {
+    if let Some(parent) = dst.parent() && std::fs::create_dir_all(parent).is_err() {
+        return false;
+    }
+    std::fs::hard_link(src, dst).or_else(|_| std::fs::copy(src, dst).map(|_| ())).is_ok()
+}
+
+pub(crate) fn vfs_mount_dynamic(
+    vpath_c: *const c_char, hpath_c: *const c_char, priority: i32, out_handle: *mut XmpHandle, single_file: bool,
+) -> XmpStatus {
+    let (Some(vpath), Some(hpath)) = (crate::plugin_abi::cstr_to_str(vpath_c), crate::plugin_abi::cstr_to_str(hpath_c).map(str::trim)) else {
+        return XMP_ERR_INVALID_ARG;
+    };
+    if out_handle.is_null() || hpath.is_empty() { return XMP_ERR_INVALID_ARG; }
+    let Some(segs) = parse_g_virtual_segments(vpath).filter(|s| !single_file || !s.is_empty()) else {
+        return XMP_ERR_INVALID_ARG;
+    };
+    let src = resolve_readable_path(Path::new(hpath));
+    if (single_file && !src.is_file()) || (!single_file && !src.is_dir()) { return XMP_ERR_NOT_FOUND; }
+    let (root, staging) = if !single_file && segs.is_empty() {
+        (src, None)
+    } else {
+        let Ok(tmp) = TempDir::new() else { return XMP_ERR_INTERNAL };
+        let dst = segs.into_iter().fold(tmp.path().to_path_buf(), |p, s| p.join(s));
+        if single_file {
+            if !stage_file_link(&src, &dst) { return XMP_ERR_INTERNAL; }
+        } else {
+            for entry in walkdir::WalkDir::new(&src).into_iter().flatten() {
+                if entry.file_type().is_file()
+                    && let Ok(rel) = entry.path().strip_prefix(&src)
+                    && !stage_file_link(entry.path(), &dst.join(rel))
+                {
+                    return XMP_ERR_INTERNAL;
+                }
+            }
+        }
+        (tmp.path().to_path_buf(), Some(tmp))
+    };
+    let id = crate::plugin_abi::NEXT_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
+    let mut mounts = VFS_MOUNTS.lock().unwrap_or_else(|e| e.into_inner());
+    mounts.push(VfsMountEntry { id, seq: id, priority, root, _staging: staging });
+    sync_vfs_mounts_locked(&mut mounts);
+    crate::plugin_abi::write_if_nonnull(out_handle, XmpHandle { id });
+    XMP_OK
+}
+
+pub(crate) fn vfs_unmount_dynamic(handle: XmpHandle) -> XmpStatus {
+    let mut mounts = VFS_MOUNTS.lock().unwrap_or_else(|e| e.into_inner());
+    let before = mounts.len();
+    mounts.retain(|m| m.id != handle.id);
+    if mounts.len() == before { return XMP_ERR_NOT_FOUND; }
+    sync_vfs_mounts_locked(&mut mounts);
+    XMP_OK
+}
+
+#[cfg(test)]
+pub(crate) fn mounted_overlay_roots() -> Vec<PathBuf> {
+    VFS_MOUNTS.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|m| m.root.clone()).collect()
+}
+
+#[cfg(test)]
+pub(crate) fn clear_recorded_overlay_roots() {
+    let mut mounts = VFS_MOUNTS.lock().unwrap_or_else(|e| e.into_inner());
+    mounts.clear();
+    sync_vfs_mounts_locked(&mut mounts);
+}
+
+const VK_TABLE: &[(&str, u32)] = &[
+    ("BACKSPACE", 0x08), ("BACK", 0x08), ("TAB", 0x09), ("ENTER", 0x0D), ("RETURN", 0x0D),
+    ("PAUSE", 0x13), ("CAPSLOCK", 0x14), ("CAPS", 0x14), ("ESC", 0x1B), ("ESCAPE", 0x1B),
+    ("SPACE", 0x20), ("SPACEBAR", 0x20), ("PAGEUP", 0x21), ("PGUP", 0x21), ("PAGEDOWN", 0x22),
+    ("PGDN", 0x22), ("END", 0x23), ("HOME", 0x24), ("LEFT", 0x25), ("ARROWLEFT", 0x25),
+    ("UP", 0x26), ("ARROWUP", 0x26), ("RIGHT", 0x27), ("ARROWRIGHT", 0x27), ("DOWN", 0x28),
+    ("ARROWDOWN", 0x28), ("PRINTSCREEN", 0x2C), ("PRTSC", 0x2C), ("INSERT", 0x2D), ("INS", 0x2D),
+    ("DELETE", 0x2E), ("DEL", 0x2E), ("SEMICOLON", 0xBA), (";", 0xBA), ("EQUALS", 0xBB),
+    ("PLUS", 0xBB), ("=", 0xBB), ("COMMA", 0xBC), (",", 0xBC), ("MINUS", 0xBD), ("-", 0xBD),
+    ("PERIOD", 0xBE), (".", 0xBE), ("SLASH", 0xBF), ("/", 0xBF), ("TILDE", 0xC0), ("GRAVE", 0xC0),
+    ("BACKQUOTE", 0xC0), ("`", 0xC0), ("~", 0xC0), ("LBRACKET", 0xDB), ("[", 0xDB),
+    ("BACKSLASH", 0xDC), ("\\", 0xDC), ("RBRACKET", 0xDD), ("]", 0xDD), ("QUOTE", 0xDE),
+    ("APOSTROPHE", 0xDE), ("'", 0xDE),
+];
+
+const PAD_TOKEN_TABLE: &[(&str, u32)] = &[
+    ("DPADUP", 1 << 0), ("UP", 1 << 0), ("DPADDOWN", 1 << 1), ("DOWN", 1 << 1),
+    ("DPADLEFT", 1 << 2), ("LEFT", 1 << 2), ("DPADRIGHT", 1 << 3), ("RIGHT", 1 << 3),
+    ("START", 1 << 4), ("MENU", 1 << 4), ("BACK", 1 << 5), ("VIEW", 1 << 5), ("SELECT", 1 << 5),
+    ("LTHUMB", 1 << 6), ("L3", 1 << 6), ("LS", 1 << 6), ("LEFTSTICK", 1 << 6), ("LEFTTHUMB", 1 << 6),
+    ("RTHUMB", 1 << 7), ("R3", 1 << 7), ("RS", 1 << 7), ("RIGHTSTICK", 1 << 7), ("RIGHTTHUMB", 1 << 7),
+    ("LB", 1 << 8), ("L1", 1 << 8), ("LEFTSHOULDER", 1 << 8), ("LEFTBUMPER", 1 << 8),
+    ("RB", 1 << 9), ("R1", 1 << 9), ("RIGHTSHOULDER", 1 << 9), ("RIGHTBUMPER", 1 << 9),
+    ("GUIDE", 1 << 10), ("HOME", 1 << 10),
+    ("A", 1 << 12), ("CROSS", 1 << 12), ("B", 1 << 13), ("CIRCLE", 1 << 13),
+    ("X", 1 << 14), ("SQUARE", 1 << 14), ("Y", 1 << 15), ("TRIANGLE", 1 << 15),
+];
+
+fn parse_win32_vk(upper: &str) -> Option<u32> {
+    if let [b] = upper.as_bytes() && (b.is_ascii_uppercase() || b.is_ascii_digit()) {
+        return Some(u32::from(*b));
+    }
+    if let Some(n) = upper.strip_prefix('F').and_then(|s| s.parse::<u32>().ok()) && (1..=24).contains(&n) {
+        return Some(0x70 + n - 1);
+    }
+    if let Some(hex) = upper.strip_prefix("0X") { return u32::from_str_radix(hex, 16).ok(); }
+    if let Some(d) = upper.strip_prefix("NUMPAD").or_else(|| upper.strip_prefix("NUM")).and_then(|s| s.parse::<u32>().ok()) && d <= 9 {
+        return Some(0x60 + d);
+    }
+    VK_TABLE.iter().find_map(|&(k, vk)| (k == upper).then_some(vk))
+}
+
+pub(crate) fn parse_xmp_keybind(key_chord: &str, gamepad_chord: Option<&str>) -> XmpKeybind {
+    let (mut modifiers, mut key_code, mut pad_chord_mask) = (0u32, 0u32, 0u32);
+    for tok in key_chord.split('+').map(str::trim).filter(|s| !s.is_empty()) {
+        let up = tok.to_ascii_uppercase();
+        match up.as_str() {
+            "SHIFT" | "LSHIFT" | "RSHIFT" => modifiers |= 1 << 0,
+            "CTRL" | "CONTROL" | "LCTRL" | "RCTRL" => modifiers |= 1 << 1,
+            "ALT" | "MENU" | "LALT" | "RALT" => modifiers |= 1 << 2,
+            "SUPER" | "WIN" | "META" | "CMD" | "LWIN" | "RWIN" => modifiers |= 1 << 3,
+            _ => if let Some(vk) = parse_win32_vk(&up) { key_code = vk; },
+        }
+    }
+    for tok in gamepad_chord.unwrap_or("").split('+').map(str::trim).filter(|s| !s.is_empty()) {
+        let norm: String = tok.chars().filter(|c| !matches!(c, '_' | '-' | ' ')).map(|c| c.to_ascii_uppercase()).collect();
+        if let Some(&bit) = PAD_TOKEN_TABLE.iter().find_map(|(k, b)| (*k == norm).then_some(b)) {
+            pad_chord_mask |= bit;
+        }
+    }
+    XmpKeybind { key_code, modifiers, pad_chord_mask, reserved: 0 }
+}
+
+fn resolve_readable_path(path: &Path) -> PathBuf {
+    let visible = guest_visible_path(path);
+    if !visible.exists() && path.exists() { path.to_path_buf() } else { visible }
+}
 #[cfg(windows)]
 fn normalize_win32_path(path: &Path) -> PathBuf {
     let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     PathBuf::from(abs.to_string_lossy().replace('/', "\\"))
 }
-
 #[cfg(windows)]
 fn encode_win32_wide(path: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     path.as_os_str().encode_wide().chain([0u16]).collect()
 }
-
 fn is_vfs_overlay_entrypoint(ep: &LockedEntrypoint) -> bool {
     matches!(&ep.kind, EntrypointKind::VfsLoose)
-        || matches!(
-            &ep.kind,
-            EntrypointKind::Custom(s)
-                if s.eq_ignore_ascii_case("vfs_overlay")
-                    || s.eq_ignore_ascii_case("vfs_loose_file")
-        )
+        || matches!(&ep.kind, EntrypointKind::Custom(s) if s.eq_ignore_ascii_case("vfs_overlay") || s.eq_ignore_ascii_case("vfs_loose_file"))
 }
-
 fn is_patch_entrypoint(ep: &LockedEntrypoint) -> bool {
     matches!(&ep.kind, EntrypointKind::Patch)
-        || matches!(
-            &ep.kind,
-            EntrypointKind::Custom(s)
-                if s.eq_ignore_ascii_case("patch_toml")
-                    || s.eq_ignore_ascii_case("toml_patch")
-                    || s.eq_ignore_ascii_case("declarative_patch")
-        )
+        || matches!(&ep.kind, EntrypointKind::Custom(s) if s.eq_ignore_ascii_case("patch_toml") || s.eq_ignore_ascii_case("toml_patch") || s.eq_ignore_ascii_case("declarative_patch"))
 }
-
 #[cfg(windows)]
 fn is_native_guest_entrypoint(ep: &LockedEntrypoint) -> bool {
     ep.plane == EntrypointPlane::Guest
         && (matches!(&ep.kind, EntrypointKind::Native)
             || !matches!(&ep.abi, PluginAbi::None)
-            || matches!(
-                &ep.kind,
-                EntrypointKind::Custom(s)
-                    if s.eq_ignore_ascii_case("native_guest")
-                        || s.eq_ignore_ascii_case("vise_asi")
-                        || s.eq_ignore_ascii_case("raw_pe_dll")
-            ))
+            || matches!(&ep.kind, EntrypointKind::Custom(s) if s.eq_ignore_ascii_case("native_guest") || s.eq_ignore_ascii_case("vise_asi") || s.eq_ignore_ascii_case("raw_pe_dll")))
 }
 
 #[cfg(test)]
@@ -619,9 +724,7 @@ mod tests {
     use std::ptr;
 
     use boxon_hle::modules::display::{HdrOverride, hdr_override, set_hdr_override};
-    use boxon_hle::modules::gameinput::{
-        PluginPadState, is_input_captured, set_input_captured, unregister_pad_filter,
-    };
+    use boxon_hle::modules::gameinput::{PluginPadState, is_input_captured, set_input_captured};
     use boxon_plugins::{
         CompatStatus, EffectiveKeybind, EntrypointPlane, LoadStage, LockedPlugin, Permissions,
     };
@@ -754,7 +857,7 @@ mod tests {
     #[test]
     fn pre_loader_mounts_vfs_overlays_from_dir_and_marker_file() {
         let _guard = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        crate::plugin_abi::clear_recorded_overlay_roots();
+        clear_recorded_overlay_roots();
 
         let tmp = tempfile::tempdir().unwrap();
         let vfs_a = tmp.path().join("mod_a/vfs");
@@ -812,10 +915,7 @@ mod tests {
             lockfile: Some(lock),
         };
         assert_eq!(apply_pre_loader(&plan).unwrap(), 2);
-        assert_eq!(
-            crate::plugin_abi::mounted_overlay_roots(),
-            vec![vfs_a, vfs_b]
-        );
+        assert_eq!(mounted_overlay_roots(), vec![vfs_a, vfs_b]);
     }
 
     #[test]
@@ -924,26 +1024,90 @@ write = "90 90"
         assert!(ensure_patches_within_image(&oob, 0x3000).is_err());
     }
 
-    extern "C" fn dummy_pad_filter(_user: *mut c_void, state: *mut PluginPadState) {
-        if !state.is_null() {
-            // SAFETY: Non-null `PluginPadState` pointer supplied by filter caller.
-            unsafe { (*state).buttons |= 0x4 };
+    extern "C" fn dummy_xmp_pad_filter(
+        controller_index: u32,
+        inout_state: *mut XmpPadState,
+        user_data: *mut c_void,
+    ) {
+        assert_eq!(controller_index, 0);
+        if !user_data.is_null() {
+            // SAFETY: Non-null `u32` counter supplied by test caller.
+            unsafe { *user_data.cast::<u32>() += 1 };
+        }
+        if !inout_state.is_null() {
+            // SAFETY: Non-null `XmpPadState` pointer supplied by filter dispatcher.
+            unsafe {
+                // Mask XMP_PAD_B (1 << 13) and synthesize XMP_PAD_A (1 << 12).
+                (*inout_state).buttons = ((*inout_state).buttons & !(1u32 << 13)) | (1u32 << 12);
+                (*inout_state).right_trigger = 0.75;
+            }
+        }
+    }
+
+    fn xmp_str_as_str<'a>(s: XmpStr) -> &'a str {
+        assert!(!s.data.is_null());
+        // SAFETY: Host-populated `XmpStr` guarantees `s.len` UTF-8 bytes and `data[len] == '\0'`.
+        unsafe {
+            assert_eq!(*s.data.add(s.len), 0);
+            let bytes = std::slice::from_raw_parts(s.data.cast::<u8>(), s.len);
+            let slice_str = std::str::from_utf8(bytes).unwrap();
+            assert_eq!(CStr::from_ptr(s.data).to_str().unwrap(), slice_str);
+            slice_str
         }
     }
 
     #[test]
     fn xmp_host_v1_exposes_all_five_services_and_enforces_permissions() {
         let _guard = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        crate::plugin_abi::clear_recorded_overlay_roots();
+        clear_recorded_overlay_roots();
+        crate::plugin_abi::clear_all_pad_filters();
         set_hdr_override(None);
         set_input_captured(false);
+
+        // Byte-exact layout & status parity verified against `x86_64-w64-mingw32-gcc` on
+        // `include/xmp_abi.h` and `include/xmp_services.h`.
+        assert_eq!(
+            (
+                XMP_OK,
+                XMP_ERR_INVALID_ARG,
+                XMP_ERR_ABI_MISMATCH,
+                XMP_ERR_NOT_SUPPORTED,
+                XMP_ERR_CONFLICT,
+                XMP_ERR_WRONG_THREAD,
+                XMP_ERR_OUT_OF_BOUNDS,
+                XMP_ERR_INTERNAL,
+                XMP_ERR_PERMISSION_DENIED,
+                XMP_ERR_NOT_FOUND,
+                XMP_ERR_BUFFER_TOO_SMALL,
+            ),
+            (0, -1, -2, -3, -4, -5, -6, -7, -8, -9, -10)
+        );
+        assert_eq!(size_of::<XmpStr>(), 16);
+        assert_eq!(size_of::<XmpHandle>(), 8);
+        assert_eq!(size_of::<XmpHostV1>(), 176);
+        assert_eq!(std::mem::offset_of!(XmpHostV1, ctx), 8);
+        assert_eq!(std::mem::offset_of!(XmpHostV1, runner_name), 16);
+        assert_eq!(std::mem::offset_of!(XmpHostV1, plugin_data_dir), 144);
+        assert_eq!(std::mem::offset_of!(XmpHostV1, log), 160);
+        assert_eq!(std::mem::offset_of!(XmpHostV1, query_service), 168);
+        assert_eq!(size_of::<XmpKeybind>(), 16);
+        assert_eq!(size_of::<XmpConfigV1>(), 56);
+        assert_eq!(size_of::<XmpPadState>(), 32);
+        assert_eq!(size_of::<XmpInputV1>(), 40);
+        assert_eq!(size_of::<XmpHdrConfig>(), 16);
+        assert_eq!(size_of::<XmpDisplayInfo>(), 20);
+        assert_eq!(size_of::<XmpDisplayV1>(), 32);
+        assert_eq!(size_of::<XmpVfsLooseFileV1>(), 40);
+        assert_eq!(size_of::<XmpCosaveV1>(), 32);
 
         let tmp = tempfile::tempdir().unwrap();
         let root_dir = tmp.path().join("store/acme.full@1.0.0");
         let data_dir = tmp.path().join("data/00000001/acme.full");
         let dynamic_vfs = tmp.path().join("dyn_vfs");
+        let replacement_file = tmp.path().join("replacement.cfg");
         std::fs::create_dir_all(&root_dir).unwrap();
         std::fs::create_dir_all(&dynamic_vfs).unwrap();
+        std::fs::write(&replacement_file, b"fov=105\n").unwrap();
 
         let all_perms = Permissions {
             input_capture: true,
@@ -952,148 +1116,239 @@ write = "90 90"
             save_mutation: true,
             ..Permissions::default()
         };
-        let plugin =
+        let mut plugin =
             sample_locked_plugin("acme.full", &root_dir, &data_dir, all_perms, Vec::new());
+        plugin.keybinds.push(EffectiveKeybind {
+            id: "free_cam".to_owned(),
+            label: "Free Camera".to_owned(),
+            key: "Ctrl+Shift+F6".to_owned(),
+            default_key: "Ctrl+Shift+F6".to_owned(),
+            chord_gamepad: Some("LB+RThumb".to_owned()),
+            default_chord_gamepad: Some("LB+RThumb".to_owned()),
+            description: None,
+        });
+
         let pinned = PinnedPluginContext::new(&plugin, "00000001", Some("1.4.2"));
         // SAFETY: `pinned.host_ptr()` is valid while `pinned` is alive.
         let host = unsafe { &*pinned.host_ptr() };
 
-        assert_eq!(host.size, size_of::<XmpHostV1>() as u32);
+        assert_eq!(host.size, 176);
         assert_eq!((host.abi_major, host.abi_minor), (1, 0));
-        // SAFETY: All string pointers in `XmpHostV1` are valid NUL-terminated UTF-8 strings.
-        unsafe {
-            assert_eq!(CStr::from_ptr(host.runner_name).to_str().unwrap(), "boxon");
-            assert_eq!(CStr::from_ptr(host.plane).to_str().unwrap(), "guest");
-            assert_eq!(
-                CStr::from_ptr(host.target_abi).to_str().unwrap(),
-                "pe-x86_64"
-            );
-            assert_eq!(
-                CStr::from_ptr(host.graphics_api).to_str().unwrap(),
-                "vulkan"
-            );
-            assert_eq!(CStr::from_ptr(host.title_id).to_str().unwrap(), "00000001");
-            assert_eq!(
-                CStr::from_ptr(host.title_version).to_str().unwrap(),
-                "1.4.2"
-            );
-        }
-        (host.log)(host.ctx, 2, c"synthetic plugin online".as_ptr());
+        assert_eq!(xmp_str_as_str(host.runner_name), "boxon");
+        assert!(!xmp_str_as_str(host.runner_version).is_empty());
+        assert_eq!(xmp_str_as_str(host.plane), "guest");
+        assert_eq!(xmp_str_as_str(host.target_abi), "pe-x86_64");
+        assert_eq!(xmp_str_as_str(host.graphics_api), "vulkan");
+        assert_eq!(xmp_str_as_str(host.title_id), "00000001");
+        assert_eq!(xmp_str_as_str(host.title_version), "1.4.2");
+        assert!(!xmp_str_as_str(host.plugin_root_dir).is_empty());
+        assert!(!xmp_str_as_str(host.plugin_data_dir).is_empty());
+        (host.log)(host.ctx, 2, XmpStr::from_static_cstr(c"synthetic plugin online"));
 
-        // 1. xmp.config.v1
-        let cfg_ptr = (host.query_service)(host.ctx, c"xmp.config.v1".as_ptr())
-            .cast::<XmpConfigV1>();
-        assert!(!cfg_ptr.is_null());
-        // SAFETY: Valid `XmpConfigV1` returned by `query_service`.
-        let cfg = unsafe { &*cfg_ptr };
-        let mut b = false;
-        assert!((cfg.get_bool)(cfg.ctx, c"enabled_hud".as_ptr(), &raw mut b));
-        assert!(b);
-        let mut dist = 0i64;
-        assert!((cfg.get_i64)(cfg.ctx, c"max_distance".as_ptr(), &raw mut dist));
-        assert_eq!(dist, 250);
-        let mut fov = 0.0f64;
-        assert!((cfg.get_f64)(cfg.ctx, c"fov".as_ptr(), &raw mut fov));
-        assert!((fov - 95.5).abs() < 1e-6);
-        let mut label_ptr: *const std::ffi::c_char = ptr::null();
-        assert!((cfg.get_string)(cfg.ctx, c"label".as_ptr(), &raw mut label_ptr));
-        // SAFETY: Non-null NUL-terminated string borrowed from pinned context.
-        let label_c = unsafe { CStr::from_ptr(label_ptr) };
-        assert_eq!(label_c.to_str().unwrap(), "synthetic-camera");
-        let (mut kb_ptr, mut gp_ptr) = (ptr::null(), ptr::null());
-        assert!((cfg.get_keybind)(
-            cfg.ctx,
-            c"toggle_overlay".as_ptr(),
-            &raw mut kb_ptr,
-            &raw mut gp_ptr
-        ));
-        // SAFETY: Non-null NUL-terminated chord strings borrowed from pinned context.
-        unsafe {
-            assert_eq!(CStr::from_ptr(kb_ptr).to_str().unwrap(), "F4");
-            assert_eq!(CStr::from_ptr(gp_ptr).to_str().unwrap(), "L3+R3");
-        }
-
-        // 2. xmp.input.v1
-        let in_ptr =
-            (host.query_service)(host.ctx, c"xmp.input.v1".as_ptr()).cast::<XmpInputV1>();
-        assert!(!in_ptr.is_null());
-        // SAFETY: Valid `XmpInputV1` table.
-        let input = unsafe { &*in_ptr };
-        assert!((input.register_pad_filter)(
-            77,
-            Some(dummy_pad_filter),
-            ptr::null_mut()
-        ));
-        (input.set_input_captured)(true);
-        assert!((input.is_input_captured)());
-        assert!(is_input_captured());
-        (input.set_input_captured)(false);
-        (input.unregister_pad_filter)(77);
-        unregister_pad_filter(77);
-
-        // 3. xmp.display.v1
-        let disp_ptr =
-            (host.query_service)(host.ctx, c"xmp.display.v1".as_ptr()).cast::<XmpDisplayV1>();
-        assert!(!disp_ptr.is_null());
-        // SAFETY: Valid `XmpDisplayV1` table.
-        let disp = unsafe { &*disp_ptr };
-        let desired = HdrOverride {
-            enabled: true,
-            min_tone_map_luminance: 0.01,
-            max_tone_map_luminance: 1000.0,
-            max_full_frame_tone_map_luminance: 600.0,
-        };
-        (disp.set_hdr_override)(&raw const desired);
-        assert_eq!(hdr_override(), Some(desired));
-        let mut queried = HdrOverride {
-            enabled: false,
-            min_tone_map_luminance: 0.0,
-            max_tone_map_luminance: 0.0,
-            max_full_frame_tone_map_luminance: 0.0,
-        };
-        assert!((disp.get_hdr_override)(&raw mut queried));
-        assert_eq!(queried, desired);
-        (disp.set_hdr_override)(ptr::null());
-        assert_eq!(hdr_override(), None);
-
-        // 4. xmp.vfs.loose_file.v1
-        let vfs_ptr = (host.query_service)(host.ctx, c"xmp.vfs.loose_file.v1".as_ptr())
-            .cast::<XmpVfsLooseFileV1>();
-        assert!(!vfs_ptr.is_null());
-        // SAFETY: Valid `XmpVfsLooseFileV1` table.
-        let vfs = unsafe { &*vfs_ptr };
-        let dyn_vfs_c = std::ffi::CString::new(dynamic_vfs.to_str().unwrap()).unwrap();
-        assert!((vfs.add_overlay_root)(dyn_vfs_c.as_ptr()));
+        let mut raw_svc: *const c_void = ptr::null();
         assert_eq!(
-            crate::plugin_abi::mounted_overlay_roots().last(),
-            Some(&guest_visible_path(&dynamic_vfs))
+            (host.query_service)(host.ctx, c"xmp.vfs.pack_entry.v1".as_ptr(), 1, 0, &raw mut raw_svc),
+            XMP_ERR_NOT_SUPPORTED
+        );
+        assert_eq!(
+            (host.query_service)(host.ctx, c"xmp.config.v1".as_ptr(), 2, 0, &raw mut raw_svc),
+            XMP_ERR_ABI_MISMATCH
+        );
+        assert_eq!(
+            (host.query_service)(host.ctx, c"xmp.config.v1".as_ptr(), 1, 1, &raw mut raw_svc),
+            XMP_ERR_ABI_MISMATCH
         );
 
+        // 1. xmp.config.v1
+        assert_eq!(
+            (host.query_service)(host.ctx, c"xmp.config.v1".as_ptr(), 1, 0, &raw mut raw_svc),
+            XMP_OK
+        );
+        assert!(!raw_svc.is_null());
+        // SAFETY: Valid `XmpConfigV1` table returned by `query_service`.
+        let cfg = unsafe { &*raw_svc.cast::<XmpConfigV1>() };
+        assert_eq!((cfg.size, cfg.version_major, cfg.version_minor), (56, 1, 0));
+        let mut b = false;
+        assert_eq!((cfg.get_bool)(cfg.ctx, c"enabled_hud".as_ptr(), &raw mut b), XMP_OK);
+        assert!(b);
+        assert_eq!((cfg.get_bool)(cfg.ctx, c"missing_key".as_ptr(), &raw mut b), XMP_ERR_NOT_FOUND);
+        let mut dist = 0i64;
+        assert_eq!((cfg.get_i64)(cfg.ctx, c"max_distance".as_ptr(), &raw mut dist), XMP_OK);
+        assert_eq!(dist, 250);
+        let mut fov = 0.0f64;
+        assert_eq!((cfg.get_f64)(cfg.ctx, c"fov".as_ptr(), &raw mut fov), XMP_OK);
+        assert!((fov - 95.5).abs() < 1e-6);
+
+        let mut str_len = 0usize;
+        assert_eq!(
+            (cfg.get_string)(cfg.ctx, c"label".as_ptr(), ptr::null_mut(), 0, &raw mut str_len),
+            XMP_OK
+        );
+        assert_eq!(str_len, "synthetic-camera".len());
+        let mut tiny = [0 as c_char; 8];
+        assert_eq!(
+            (cfg.get_string)(cfg.ctx, c"label".as_ptr(), tiny.as_mut_ptr(), tiny.len(), &raw mut str_len),
+            XMP_ERR_BUFFER_TOO_SMALL
+        );
+        let mut str_buf = vec![0 as c_char; str_len + 1];
+        assert_eq!(
+            (cfg.get_string)(cfg.ctx, c"label".as_ptr(), str_buf.as_mut_ptr(), str_buf.len(), &raw mut str_len),
+            XMP_OK
+        );
+        // SAFETY: `get_string` wrote a NUL-terminated UTF-8 string into `str_buf`.
+        assert_eq!(unsafe { CStr::from_ptr(str_buf.as_ptr()) }.to_str().unwrap(), "synthetic-camera");
+
+        let mut kb = XmpKeybind::default();
+        assert_eq!((cfg.get_keybind)(cfg.ctx, c"toggle_overlay".as_ptr(), &raw mut kb), XMP_OK);
+        assert_eq!(
+            kb,
+            XmpKeybind { key_code: 0x73, modifiers: 0, pad_chord_mask: (1 << 6) | (1 << 7), reserved: 0 }
+        );
+        assert_eq!((cfg.get_keybind)(cfg.ctx, c"free_cam".as_ptr(), &raw mut kb), XMP_OK);
+        assert_eq!(
+            kb,
+            XmpKeybind { key_code: 0x75, modifiers: (1 << 0) | (1 << 1), pad_chord_mask: (1 << 8) | (1 << 7), reserved: 0 }
+        );
+
+        // 2. xmp.input.v1
+        assert_eq!(
+            (host.query_service)(host.ctx, c"xmp.input.v1".as_ptr(), 1, 0, &raw mut raw_svc),
+            XMP_OK
+        );
+        // SAFETY: Valid `XmpInputV1` table.
+        let input = unsafe { &*raw_svc.cast::<XmpInputV1>() };
+        assert_eq!((input.size, input.version_major, input.version_minor), (40, 1, 0));
+        let mut filter_hits = 0u32;
+        let mut filter_handle = XmpHandle::default();
+        assert_eq!(
+            (input.register_pad_filter)(
+                input.ctx,
+                100,
+                Some(dummy_xmp_pad_filter),
+                (&raw mut filter_hits).cast::<c_void>(),
+                &raw mut filter_handle,
+            ),
+            XMP_OK
+        );
+        assert_ne!(filter_handle.id, 0);
+        // GDK B = 0x8, LB = 0x400 -> dummy_xmp_pad_filter masks B and synthesizes A (GDK A = 0x4).
+        let mut gdk_pad = PluginPadState {
+            buttons: 0x0008 | 0x0400,
+            ..PluginPadState::default()
+        };
+        crate::plugin_abi::bridge_gameinput_pad_filter(ptr::null_mut(), &raw mut gdk_pad);
+        assert_eq!(filter_hits, 1);
+        assert_eq!(gdk_pad.buttons, 0x0004 | 0x0400);
+        assert!((gdk_pad.right_trigger - 0.75).abs() < 1e-6);
+
+        assert_eq!((input.set_input_captured)(input.ctx, true), XMP_OK);
+        assert!(is_input_captured());
+        assert_eq!((input.set_input_captured)(input.ctx, false), XMP_OK);
+        assert!(!is_input_captured());
+        assert_eq!((input.unregister_pad_filter)(input.ctx, filter_handle), XMP_OK);
+        assert_eq!((input.unregister_pad_filter)(input.ctx, filter_handle), XMP_ERR_NOT_FOUND);
+
+        // 3. xmp.display.v1
+        assert_eq!(
+            (host.query_service)(host.ctx, c"xmp.display.v1".as_ptr(), 1, 0, &raw mut raw_svc),
+            XMP_OK
+        );
+        // SAFETY: Valid `XmpDisplayV1` table.
+        let disp = unsafe { &*raw_svc.cast::<XmpDisplayV1>() };
+        assert_eq!((disp.size, disp.version_major, disp.version_minor), (32, 1, 0));
+        let hdr_cfg = XmpHdrConfig {
+            enabled: true,
+            reserved: [0; 3],
+            max_luminance: 1000.0,
+            min_luminance: 0.01,
+            max_full_frame_luminance: 600.0,
+        };
+        assert_eq!((disp.set_hdr_override)(disp.ctx, &raw const hdr_cfg), XMP_OK);
+        assert_eq!(
+            hdr_override(),
+            Some(HdrOverride {
+                enabled: true,
+                min_tone_map_luminance: 0.01,
+                max_tone_map_luminance: 1000.0,
+                max_full_frame_tone_map_luminance: 600.0,
+            })
+        );
+        let mut disp_info = XmpDisplayInfo::default();
+        assert_eq!((disp.get_display_info)(disp.ctx, &raw mut disp_info), XMP_OK);
+        assert!(disp_info.width > 0 && disp_info.height > 0);
+        assert!(disp_info.hdr_supported && disp_info.hdr_active);
+        assert!((disp_info.native_max_luminance - 1000.0).abs() < 1e-4);
+        set_hdr_override(None);
+
+        // 4. xmp.vfs.loose_file.v1
+        assert_eq!(
+            (host.query_service)(host.ctx, c"xmp.vfs.loose_file.v1".as_ptr(), 1, 0, &raw mut raw_svc),
+            XMP_OK
+        );
+        // SAFETY: Valid `XmpVfsLooseFileV1` table.
+        let vfs = unsafe { &*raw_svc.cast::<XmpVfsLooseFileV1>() };
+        assert_eq!((vfs.size, vfs.version_major, vfs.version_minor), (40, 1, 0));
+        let dyn_vfs_c = std::ffi::CString::new(dynamic_vfs.to_str().unwrap()).unwrap();
+        let mut mount_h = XmpHandle::default();
+        assert_eq!(
+            (vfs.mount_overlay_dir)(vfs.ctx, c"G:\\".as_ptr(), dyn_vfs_c.as_ptr(), 50, &raw mut mount_h),
+            XMP_OK
+        );
+        assert_ne!(mount_h.id, 0);
+        assert_eq!(mounted_overlay_roots().last(), Some(&guest_visible_path(&dynamic_vfs)));
+
+        let repl_c = std::ffi::CString::new(replacement_file.to_str().unwrap()).unwrap();
+        let mut rule_h = XmpHandle::default();
+        assert_eq!(
+            (vfs.redirect_file)(vfs.ctx, c"G:\\config\\camera.cfg".as_ptr(), repl_c.as_ptr(), 80, &raw mut rule_h),
+            XMP_OK
+        );
+        assert_ne!(rule_h.id, 0);
+        let staged_root = mounted_overlay_roots().last().cloned().unwrap();
+        assert_eq!(std::fs::read(staged_root.join("config/camera.cfg")).unwrap(), b"fov=105\n");
+        assert_eq!((vfs.unmount)(vfs.ctx, rule_h), XMP_OK);
+        assert_eq!((vfs.unmount)(vfs.ctx, mount_h), XMP_OK);
+        assert_eq!((vfs.unmount)(vfs.ctx, mount_h), XMP_ERR_NOT_FOUND);
+
         // 5. xmp.cosave.v1
-        let cs_ptr =
-            (host.query_service)(host.ctx, c"xmp.cosave.v1".as_ptr()).cast::<XmpCosaveV1>();
-        assert!(!cs_ptr.is_null());
+        assert_eq!(
+            (host.query_service)(host.ctx, c"xmp.cosave.v1".as_ptr(), 1, 0, &raw mut raw_svc),
+            XMP_OK
+        );
         // SAFETY: Valid `XmpCosaveV1` table.
-        let cosave = unsafe { &*cs_ptr };
-        assert!(!(cosave.exists)(cosave.ctx));
+        let cosave = unsafe { &*raw_svc.cast::<XmpCosaveV1>() };
+        assert_eq!((cosave.size, cosave.version_major, cosave.version_minor), (32, 1, 0));
+        let mut blob_len = 99usize;
+        assert_eq!(
+            (cosave.read_blob)(cosave.ctx, c"slot_0".as_ptr(), c"rig_state".as_ptr(), ptr::null_mut(), 0, &raw mut blob_len),
+            XMP_ERR_NOT_FOUND
+        );
+        assert_eq!(blob_len, 0);
         let payload = b"synthetic-cosave-state-v1";
-        assert!((cosave.write)(cosave.ctx, payload.as_ptr(), payload.len()));
-        assert!((cosave.exists)(cosave.ctx));
-        let mut size_query = 0usize;
-        assert!((cosave.read)(
-            cosave.ctx,
-            ptr::null_mut(),
-            0,
-            &raw mut size_query
-        ));
-        assert_eq!(size_query, payload.len());
-        let mut out_buf = vec![0u8; size_query];
-        assert!((cosave.read)(
-            cosave.ctx,
-            out_buf.as_mut_ptr(),
-            out_buf.len(),
-            &raw mut size_query
-        ));
+        assert_eq!(
+            (cosave.write_blob)(cosave.ctx, c"../escape".as_ptr(), c"rig".as_ptr(), payload.as_ptr(), payload.len()),
+            XMP_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            (cosave.write_blob)(cosave.ctx, c"slot_0".as_ptr(), c"rig_state".as_ptr(), payload.as_ptr(), payload.len()),
+            XMP_OK
+        );
+        assert!(plugin.guest_data_dir().join("cosave/slot_0__rig_state.bin").is_file());
+        assert_eq!(
+            (cosave.read_blob)(cosave.ctx, c"slot_0".as_ptr(), c"rig_state".as_ptr(), ptr::null_mut(), 0, &raw mut blob_len),
+            XMP_OK
+        );
+        assert_eq!(blob_len, payload.len());
+        let mut short_buf = [0u8; 4];
+        assert_eq!(
+            (cosave.read_blob)(cosave.ctx, c"slot_0".as_ptr(), c"rig_state".as_ptr(), short_buf.as_mut_ptr(), short_buf.len(), &raw mut blob_len),
+            XMP_ERR_BUFFER_TOO_SMALL
+        );
+        let mut out_buf = vec![0u8; blob_len];
+        assert_eq!(
+            (cosave.read_blob)(cosave.ctx, c"slot_0".as_ptr(), c"rig_state".as_ptr(), out_buf.as_mut_ptr(), out_buf.len(), &raw mut blob_len),
+            XMP_OK
+        );
         assert_eq!(out_buf, payload);
 
         // Capability denial check when permissions are false:
@@ -1107,11 +1362,23 @@ write = "90 90"
         let restricted_ctx = PinnedPluginContext::new(&restricted, "00000001", None);
         // SAFETY: `restricted_ctx.host_ptr()` is valid.
         let rhost = unsafe { &*restricted_ctx.host_ptr() };
-        assert!(!(rhost.query_service)(rhost.ctx, c"xmp.config.v1".as_ptr()).is_null());
-        assert!((rhost.query_service)(rhost.ctx, c"xmp.input.v1".as_ptr()).is_null());
-        assert!((rhost.query_service)(rhost.ctx, c"xmp.display.v1".as_ptr()).is_null());
-        assert!((rhost.query_service)(rhost.ctx, c"xmp.vfs.loose_file.v1".as_ptr()).is_null());
-        assert!((rhost.query_service)(rhost.ctx, c"xmp.cosave.v1".as_ptr()).is_null());
+        assert_eq!(
+            (rhost.query_service)(rhost.ctx, c"xmp.config.v1".as_ptr(), 1, 0, &raw mut raw_svc),
+            XMP_OK
+        );
+        assert!(!raw_svc.is_null());
+        for denied in [
+            c"xmp.input.v1",
+            c"xmp.display.v1",
+            c"xmp.vfs.loose_file.v1",
+            c"xmp.cosave.v1",
+        ] {
+            assert_eq!(
+                (rhost.query_service)(rhost.ctx, denied.as_ptr(), 1, 0, &raw mut raw_svc),
+                XMP_ERR_PERMISSION_DENIED
+            );
+            assert!(raw_svc.is_null());
+        }
     }
 
     unsafe extern "C" fn shutdown_first() {
