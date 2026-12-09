@@ -17,7 +17,7 @@
 //! source as before (a separate set for each build).
 //!
 //! The entry is our own encoding of [`HostShader`]: a field added to it
-//! must be added to `encode` and `decode` too, and [`FORMAT`] bumped.
+//! must be added to `encode` and `decode` too, and `FORMAT` bumped.
 //!
 //! Thread-safety: `CACHE` is a process-wide [`OnceLock`], hit/miss/stale
 //! counters use relaxed [`AtomicU64`]s, and host translator settings are
@@ -123,7 +123,7 @@ fn build() -> [u8; 32] {
     *hash.finalize().as_bytes()
 }
 
-/// Lowercase 64-character hex digest of the current cache build key ([`build`]).
+/// Lowercase 64-character hex digest of the current cache build key (`build`).
 pub fn build_key() -> String {
     use std::fmt::Write;
     let digest = build();

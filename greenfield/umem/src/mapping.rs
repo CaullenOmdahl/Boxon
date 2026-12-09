@@ -27,16 +27,17 @@
 //! replaces). The D3D12 path's answer to the same contention was fewer calls (xmem.rs
 //! `Section::window`, one kept view instead of one per DirectStorage write).
 
+use crate::intervals::{coalesce_cpu_pieces, coalesce_unmap_ranges};
 use crate::lockwait;
 use crate::lookup::PAGE;
 use crate::os::{self, OsHandle};
-use crate::{Block, BlockState, Error, Extent, Kind, Memory, Pool, PoolState, Prot, Result, State};
+use crate::{Block, BlockState, Error, Extent, Kind, Memory, Prot, Result, State};
 use crate::{WIN_SHIFT, WIN_SIZE};
 use std::collections::BTreeSet;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::MutexGuard;
 
-type Guard<'a> = MutexGuard<'a, State>;
+pub(crate) type Guard<'a> = MutexGuard<'a, State>;
 
 /// What one operation claimed (`State::busy`, `State::busy_chunks`) until its system calls are done.
 #[derive(Default)]
@@ -46,20 +47,20 @@ pub(crate) struct Claim {
 }
 
 impl State {
-    fn range_free(&self, s: usize, e: usize) -> bool {
+    pub(crate) fn range_free(&self, s: usize, e: usize) -> bool {
         !self.busy.range(..e).next_back().is_some_and(|(_, &be)| be > s)
     }
 
     /// No claim on any of `chunks`, nor on a title range they are mapped at (looked up from the
     /// claims, a handful, not from every mapping).
-    fn chunks_free(&self, chunks: &[u32]) -> bool {
+    pub(crate) fn chunks_free(&self, chunks: &[u32]) -> bool {
         chunks.iter().all(|c| !self.busy_chunks.contains_key(c))
             && self.busy.iter().all(|(&s, &e)| {
                 !self.maps.range(..e).rev().take_while(|(&ms, m)| ms + m.len as usize > s).any(|(_, m)| chunks.contains(&m.chunk))
             })
     }
 
-    fn claim(&mut self, ranges: Vec<(usize, usize)>, chunks: Vec<u32>) -> Claim {
+    pub(crate) fn claim(&mut self, ranges: Vec<(usize, usize)>, chunks: Vec<u32>) -> Claim {
         for &(s, e) in &ranges {
             self.busy.insert(s, e);
         }
@@ -185,11 +186,11 @@ impl Memory {
 
     /// Waits (the lock released meanwhile) until `clear` holds; the wait is timed as a lock wait.
     #[track_caller]
-    fn wait_for<'a>(&'a self, st: Guard<'a>, clear: impl Fn(&State) -> bool) -> Guard<'a> {
+    pub(crate) fn wait_for<'a>(&'a self, st: Guard<'a>, clear: impl Fn(&State) -> bool) -> Guard<'a> {
         wait_for_cond(&self.idle, st, clear)
     }
 
-    fn unclaim(&self, st: &mut State, c: Claim) {
+    pub(crate) fn unclaim(&self, st: &mut State, c: Claim) {
         for (s, _) in c.ranges {
             st.busy.remove(&s);
         }
@@ -208,7 +209,7 @@ impl Memory {
 
     /// Step 3 of the unmapping operations: replace the removed pieces mapped for the CPU by reservations
     /// (a GPU-only piece has nothing mapped), then drop the claim.
-    fn finish_unmap(&self, removed: &[(usize, u64, bool)], c: Claim) {
+    pub(crate) fn finish_unmap(&self, removed: &[(usize, u64, bool)], c: Claim) {
         let merged = coalesce_unmap_ranges(removed);
         unsafe { os::map_none_coalesced(&merged) };
         let mut st = self.lock_state();
@@ -494,7 +495,7 @@ impl Memory {
     /// Step 2 and 3 of the mapping operations: map each piece `(dst, len, chunk, chunk_off, handle)`
     /// read-write (`cpu`; a GPU-only view maps nothing), then enter the ones mapped (in order, up to the
     /// first failure) and drop the claim.
-    fn map_pieces(&self, block: u64, pieces: &[(usize, u64, u32, u64, OsHandle)], claim: Claim, pool: bool, cpu: bool) -> Result<()> {
+    pub(crate) fn map_pieces(&self, block: u64, pieces: &[(usize, u64, u32, u64, OsHandle)], claim: Claim, pool: bool, cpu: bool) -> Result<()> {
         let mut owned;
         let work_pieces: &[(usize, u64, u32, u64, OsHandle)] = if cpu && pieces.len() > 1 {
             owned = pieces.to_vec();
@@ -664,7 +665,7 @@ impl Memory {
 
     /// Carves every mapping of `chunks` (queueing their unbinds) and claims the removed ranges; the
     /// caller frees the chunks next, still under the lock, and calls `finish_unmap` after it.
-    fn carve_chunks(&self, st: &mut State, chunks: &[u32]) -> Result<(Vec<(usize, u64, bool)>, Claim)> {
+    pub(crate) fn carve_chunks(&self, st: &mut State, chunks: &[u32]) -> Result<(Vec<(usize, u64, bool)>, Claim)> {
         let hits: Vec<(usize, u64)> = st.maps.iter().filter(|(_, m)| chunks.contains(&m.chunk)).map(|(&s, m)| (s, m.len)).collect();
         let mut removed = vec![];
         for (s, l) in hits {
@@ -761,456 +762,13 @@ impl Memory {
         Ok(())
     }
 
-    /// A physical page pool of `size` bytes of `kind`, backed on demand in
-    /// `chunk_size` buffer objects (e.g. 2-64 MiB) the first time a view
-    /// shows them. Nothing is allocated here.
-    pub fn create_pool(&self, kind: Kind, size: u64, chunk_size: u64) -> Result<Pool> {
-        if size == 0 || chunk_size == 0 || chunk_size % PAGE != 0 || chunk_size > self.max_bo || size % chunk_size != 0 {
-            return Err(Error::Invalid("pool size must be a multiple of a 4 KiB-aligned chunk size <= max_bo"));
-        }
-        let mut st = self.lock_state();
-        let block = st.next_block;
-        st.next_block += 1;
-        st.blocks.insert(block, BlockState { kind, extents: Vec::new(), mappings: BTreeSet::new() });
-        let id = block;
-        st.pools.insert(id, PoolState { block, kind, size, chunk_size, backing: vec![None; (size / chunk_size) as usize] });
-        Ok(Pool(id))
-    }
-
-    /// Show `[offset, offset+len)` of the pool at `at`. Chunks not yet backed
-    /// are allocated now, in the pool's kind (spilling VRAM to GTT write-combined
-    /// when full; the kind is recorded per chunk, see `pool_chunk_kind`).
-    ///
-    /// The allocation runs without the state lock: the missing chunks are made (`make_chunk`,
-    /// ~0.7 ms each), then the lock is taken again and they are entered where the backing is
-    /// still missing. A chunk another caller backed meanwhile is freed unused. *Why:* in the
-    /// streaming phase `vk new_chunk` was 1,177 of the 1,438 ms per 5 s the lock was held in
-    /// pool_view, and the title's mapping threads waited 934 ms at this lock (stream4 m1-old).
-    pub fn pool_view(&self, pool: Pool, offset: u64, len: u64, at: usize) -> Result<()> {
-        self.pool_view_as(pool, offset, len, at, None)
-    }
-
-    /// [`Self::pool_view_as`] for the GPU alone: the range is bound in the title window, nothing is
-    /// mapped for the CPU (whatever reservation the caller has there stays). For views in the title's
-    /// GPU-only view spaces (console protection 0x800: no CPU access on the console either, boxon-hle
-    /// viewspace.rs): each CPU view was an mmap now and a map_none at its unview, ~5-15k a second during
-    /// streaming. Our own writers reach such pages through the pool window; a CPU read
-    /// of one goes through [`Self::read_backing`].
-    pub fn pool_view_gpu_only(&self, pool: Pool, offset: u64, len: u64, at: usize, want: Option<Kind>) -> Result<()> {
-        self.pool_view_with(pool, offset, len, at, want, false)
-    }
-
-    /// [`Self::pool_view`], with the kind for the chunks this view backs (`None`: the pool's kind). The caller
-    /// knows how the title reaches the pages through this view (boxon-hle viewspace.rs: a GPU-only or
-    /// write-combined view space asks for VRAM, a cached CPU one for GTT cached); a chunk keeps the kind it
-    /// was first backed in. VRAM spills to GTT write-combined when full, as for the pool's own kind.
-    pub fn pool_view_as(&self, pool: Pool, offset: u64, len: u64, at: usize, want: Option<Kind>) -> Result<()> {
-        self.pool_view_with(pool, offset, len, at, want, true)
-    }
-
-    fn pool_view_with(&self, pool: Pool, offset: u64, len: u64, at: usize, want: Option<Kind>, cpu: bool) -> Result<()> {
-        let _send = self.send_after(); // binds this prepared go out after the lock (binds.rs `send`)
-        Self::check_range(at, len)?;
-        if cpu {
-            os::check_cpu_view_range(at, len, offset)?;
-            if !self.supports_host_alias() {
-                return Err(Error::Invalid("host CPU view aliasing unsupported by Vulkan driver"));
-            }
-        }
-        // Chunks made outside the lock for this view: (pool chunk index, objects, kind got).
-        let mut made: Vec<(usize, crate::RawChunk, Kind)> = Vec::new();
-        let result = loop {
-            let st = self.lock_state();
-            let mut st = self.wait_for(st, |st| st.range_free(at, at + len as usize));
-            let held = crate::span!("held pool_view");
-            let Some(p) = st.pools.get(&pool.0) else { break Err(Error::UnknownBlock) };
-            let (size, cs, block, kind) = (p.size, p.chunk_size, p.block, want.unwrap_or(p.kind));
-            if offset % PAGE != 0 || offset.checked_add(len).map_or(true, |e| e > size) {
-                break Err(Error::Invalid("pool view outside pool / unaligned offset"));
-            }
-            let (first, last) = ((offset / cs) as usize, ((offset + len - 1) / cs) as usize);
-            if (first..=last).any(|i| st.pools[&pool.0].backing[i].is_none() && !made.iter().any(|m| m.0 == i)) {
-                let missing: Vec<usize> = (first..=last)
-                    .filter(|&i| st.pools[&pool.0].backing[i].is_none() && !made.iter().any(|m| m.0 == i))
-                    .collect();
-                drop(held);
-                drop(st);
-                match unsafe { self.make_pool_chunks(&missing, kind, cs) } {
-                    Ok(mut m) => { made.append(&mut m); continue; }
-                    Err(e) => break Err(e),
-                }
-            }
-            for (idx, raw, got) in std::mem::take(&mut made) {
-                if st.pools[&pool.0].backing[idx].is_some() {
-                    // Backed by another caller while this one allocated: never named, freed as is.
-                    unsafe { self.free_raw_chunk(raw) };
-                    continue;
-                }
-                let c = self.enter_chunk(&mut st, got, cs, true, raw);
-                if got != kind {
-                    st.stats.spills += 1;
-                }
-                st.chunks.get_mut(&c).unwrap().free.alloc(cs, PAGE).unwrap();
-                self.used[got.index()].fetch_add(cs, Relaxed);
-                st.pools.get_mut(&pool.0).unwrap().backing[idx] = Some((c, got));
-            }
-            if !cpu {
-                let mut res = Ok(());
-                let mut run_fixups = Vec::new();
-                let mut lo = offset;
-                while lo < offset + len {
-                    let idx = (lo / cs) as usize;
-                    let hi = (offset + len).min((idx as u64 + 1) * cs);
-                    let dst = at + (lo - offset) as usize;
-                    let plen = hi - lo;
-                    let chunk = st.pools[&pool.0].backing[idx].expect("pool chunk backed above").0;
-                    let chunk_off = lo - idx as u64 * cs;
-                    match self.carve_with(&mut st, dst, dst + plen as usize, false, false) {
-                        Ok((old, left_ms)) => {
-                            if old.iter().any(|r| r.2) {
-                                crate::loud::fail("umem: GPU-only view over a CPU-mapped range (its CPU mapping stays)", || format!("{dst:#x}+{plen:#x}"));
-                            }
-                            if let Err(e) = self.insert_mapping_with(&mut st, dst, plen, block, chunk, chunk_off, true, false, !old.is_empty(), false) {
-                                if let Some(ms) = left_ms {
-                                    run_fixups.push(ms);
-                                }
-                                res = Err(e);
-                                break;
-                            }
-                            if let Some(ms) = left_ms {
-                                run_fixups.push(ms);
-                            }
-                            run_fixups.push(dst);
-                        }
-                        Err(e) => {
-                            res = Err(e);
-                            break;
-                        }
-                    }
-                    lo = hi;
-                }
-                self.flush_run_fixups_with(&mut st, &mut run_fixups, Some(Self::MAX_RUN_BACKWALK));
-                break res;
-            }
-            let mut pieces = vec![];
-            let mut lo = offset;
-            while lo < offset + len {
-                let idx = (lo / cs) as usize;
-                let hi = (offset + len).min((idx as u64 + 1) * cs);
-                let chunk = st.pools[&pool.0].backing[idx].expect("pool chunk backed above").0;
-                pieces.push((at + (lo - offset) as usize, hi - lo, chunk, lo - idx as u64 * cs, st.chunks[&chunk].handle.clone()));
-                lo = hi;
-            }
-            let claim = st.claim(vec![(at, at + len as usize)], pieces.iter().map(|p| p.2).collect());
-            drop(held);
-            drop(st);
-            break self.map_pieces(block, &pieces, claim, true, cpu);
-        };
-        // Chunks left over from a failed attempt: never booked.
-        for (_, raw, _) in made {
-            unsafe { self.free_raw_chunk(raw) };
-        }
-        result
-    }
-
-    /// Waits for `ranges` to be unclaimed, validates `ops` against `pool`, backs any missing
-    /// pool chunks outside `Memory::state`, and returns `(st, chunk_size, block)` with `st` held.
-    fn prepare_pool_batch<'a>(
-        &'a self,
-        pool: Pool,
-        ops: &[(u64, u64, usize, Option<Kind>)],
-        ranges: &[(usize, usize)],
-    ) -> Result<(Guard<'a>, u64, u64)> {
-        let mut made: Vec<(usize, crate::RawChunk, Kind)> = Vec::new();
-        let res = 'batch: loop {
-            let st = self.lock_state();
-            let mut st = self.wait_for(st, |st| ranges.iter().all(|&(s, e)| st.range_free(s, e)));
-            let held = crate::span!("held pool_view");
-            let Some(p) = st.pools.get(&pool.0) else { break 'batch Err(Error::UnknownBlock) };
-            let (size, cs, block, pool_kind) = (p.size, p.chunk_size, p.block, p.kind);
-            let mut missing: Vec<(usize, Kind)> = Vec::new();
-            for &(offset, len, _, want) in ops {
-                if offset == u64::MAX || len == 0 {
-                    continue;
-                }
-                if offset % PAGE != 0 || offset.checked_add(len).map_or(true, |e| e > size) {
-                    break 'batch Err(Error::Invalid("pool view outside pool / unaligned offset"));
-                }
-                let op_kind = want.unwrap_or(pool_kind);
-                let (first, last) = ((offset / cs) as usize, ((offset + len - 1) / cs) as usize);
-                for i in first..=last {
-                    if p.backing[i].is_none() && !made.iter().any(|m| m.0 == i) && !missing.iter().any(|&(m, _)| m == i) {
-                        missing.push((i, op_kind));
-                    }
-                }
-            }
-            if !missing.is_empty() {
-                drop(held);
-                drop(st);
-                for kind in [Kind::Vram, Kind::GttCached, Kind::GttWriteCombined] {
-                    let idxs: Vec<usize> = missing.iter().filter(|&&(_, k)| k == kind).map(|&(i, _)| i).collect();
-                    if idxs.is_empty() {
-                        continue;
-                    }
-                    match unsafe { self.make_pool_chunks(&idxs, kind, cs) } {
-                        Ok(mut m) => made.append(&mut m),
-                        Err(e) => break 'batch Err(e),
-                    }
-                }
-                continue;
-            }
-            for (idx, raw, got) in std::mem::take(&mut made) {
-                if st.pools[&pool.0].backing[idx].is_some() {
-                    unsafe { self.free_raw_chunk(raw) };
-                    continue;
-                }
-                let c = self.enter_chunk(&mut st, got, cs, true, raw);
-                if got != pool_kind {
-                    st.stats.spills += 1;
-                }
-                st.chunks.get_mut(&c).unwrap().free.alloc(cs, PAGE).unwrap();
-                self.used[got.index()].fetch_add(cs, Relaxed);
-                st.pools.get_mut(&pool.0).unwrap().backing[idx] = Some((c, got));
-            }
-            drop(held);
-            break Ok((st, cs, block));
-        };
-        for (_, raw, _) in made {
-            unsafe { self.free_raw_chunk(raw) };
-        }
-        res
-    }
-
-    /// Applies a batch of GPU-only pool ops (`offset == u64::MAX`: unview `[at, at + len)`;
-    /// otherwise map `[offset, offset + len)` at `at`) under a single `Memory::state` lock hold,
-    /// coalescing contiguous map pieces and updating predecessor runs in O(K).
-    pub fn pool_view_gpu_only_batch(&self, pool: Pool, ops: &[(u64, u64, usize, Option<Kind>)]) -> Result<()> {
-        if ops.is_empty() {
-            return Ok(());
-        }
-        let _send = self.send_after();
-        let mut ranges = Vec::with_capacity(ops.len());
-        for &(_, len, at, _) in ops {
-            Self::check_range(at, len)?;
-            ranges.push((at, at + len as usize));
-        }
-        merge_ranges(&mut ranges);
-        let rounds = split_cpu_batch_rounds(ops);
-        let (mut st, cs, block) = self.prepare_pool_batch(pool, ops, &ranges)?;
-        let _held = crate::span!("held pool_view");
-        for round in &rounds {
-            let mut removed = Vec::new();
-            let mut cpu_unviews = Vec::new();
-            if !round.unviews.is_empty() {
-                st.lazy_now = crate::binds::lazy_unbind_on();
-                for &(u_s, u_e) in &round.unviews {
-                    match self.carve(&mut st, u_s, u_e, true) {
-                        Ok(r) => {
-                            if r.iter().any(|x| x.2) {
-                                cpu_unviews.push((u_s, u_e - u_s));
-                            }
-                            removed.extend(r);
-                        }
-                        Err(e) => {
-                            st.lazy_now = false;
-                            return Err(e);
-                        }
-                    }
-                }
-                st.lazy_now = false;
-                for (u_s, u_len) in cpu_unviews {
-                    crate::loud::fail(
-                        "umem: GPU-only unview over a CPU-mapped range (its CPU mapping stays)",
-                        || format!("{u_s:#x}+{u_len:#x}"),
-                    );
-                }
-            }
-            let mut all_removed: Vec<(usize, u64)> = removed.iter().map(|&(a, l, _)| (a, l)).collect();
-            merge_u64_ranges(&mut all_removed);
-
-            let pieces = expand_and_coalesce_pieces(&st, pool, cs, &round.views, false);
-            let mut run_fixups = Vec::with_capacity(pieces.len() * 2);
-            let mut res = Ok(());
-            for &(dst, plen, chunk, chunk_off, _) in &pieces {
-                let (old, left_ms) = match self.carve_with(&mut st, dst, dst + plen as usize, false, false) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        res = Err(e);
-                        break;
-                    }
-                };
-                if old.iter().any(|r| r.2) {
-                    crate::loud::fail(
-                        "umem: GPU-only view over a CPU-mapped range (its CPU mapping stays)",
-                        || format!("{dst:#x}+{plen:#x}"),
-                    );
-                }
-                let was_unviewed = !intersect_intervals(&all_removed, (dst, dst + plen as usize)).is_empty();
-                if let Err(e) = self.insert_mapping_with(&mut st, dst, plen, block, chunk, chunk_off, true, false, !old.is_empty() || was_unviewed, false) {
-                    if let Some(ms) = left_ms {
-                        run_fixups.push(ms);
-                    }
-                    res = Err(e);
-                    break;
-                }
-                if let Some(ms) = left_ms {
-                    run_fixups.push(ms);
-                }
-                run_fixups.push(dst);
-            }
-            self.flush_run_fixups(&mut st, &mut run_fixups);
-            res?;
-        }
-        Ok(())
-    }
-
-    /// Applies a batch of CPU-mapped pool ops (`offset == u64::MAX`: unview `[at, at + len)`;
-    /// otherwise map `[offset, offset + len)` at `at`), coalescing adjacent unviews and
-    /// same-chunk views into minimal `mmap` calls and updating lookup/binds once per round.
-    pub fn pool_view_cpu_batch(&self, pool: Pool, ops: &[(u64, u64, usize, Option<Kind>)], is_host_range: bool) -> Result<()> {
-        if ops.is_empty() {
-            return Ok(());
-        }
-        if ops.iter().any(|&(off, ..)| off != u64::MAX) && !self.supports_host_alias() {
-            return Err(Error::Invalid("host CPU view aliasing unsupported by Vulkan driver"));
-        }
-        let _send = self.send_after();
-        let mut all_ranges = Vec::with_capacity(ops.len());
-        for &(offset, len, at, _) in ops {
-            Self::check_range(at, len)?;
-            os::check_cpu_view_range(at, len, if offset == u64::MAX { 0 } else { offset })?;
-            all_ranges.push((at, at + len as usize));
-        }
-        merge_ranges(&mut all_ranges);
-        let rounds = split_cpu_batch_rounds(ops);
-
-        let (mut st, cs, block) = self.prepare_pool_batch(pool, ops, &all_ranges)?;
-        if is_host_range {
-            for &(s, e) in &all_ranges {
-                self.add_host_locked(&mut st, s, (e - s) as u64);
-            }
-        }
-        let mut chunk_ids = Vec::new();
-        {
-            let p = &st.pools[&pool.0];
-            for &(offset, len, _, _) in ops {
-                if offset == u64::MAX {
-                    continue;
-                }
-                let (first, last) = ((offset / cs) as usize, ((offset + len - 1) / cs) as usize);
-                for i in first..=last {
-                    chunk_ids.push(p.backing[i].expect("pool chunk backed above").0);
-                }
-            }
-        }
-        chunk_ids.sort_unstable();
-        chunk_ids.dedup();
-        let claim = st.claim(all_ranges, chunk_ids);
-        let (mut st, res) = self.run_cpu_batch_rounds(st, pool, block, cs, &rounds);
-        self.unclaim(&mut st, claim);
-        res
-    }
-
-    fn run_cpu_batch_rounds<'a>(
-        &'a self,
-        mut st: Guard<'a>,
-        pool: Pool,
-        block: u64,
-        cs: u64,
-        rounds: &[CpuRound],
-    ) -> (Guard<'a>, Result<()>) {
-        for round in rounds {
-            let held = crate::span!("held pool_view");
-            let mut removed = Vec::new();
-            if !round.unviews.is_empty() {
-                st.lazy_now = crate::binds::lazy_unbind_on();
-                for &(u_s, u_e) in &round.unviews {
-                    match self.carve(&mut st, u_s, u_e, true) {
-                        Ok(r) => removed.extend(r),
-                        Err(e) => {
-                            st.lazy_now = false;
-                            return (st, Err(e));
-                        }
-                    }
-                }
-                st.lazy_now = false;
-            }
-            let cpu_removed = coalesce_unmap_ranges(&removed);
-            let mut all_removed: Vec<(usize, u64)> = removed.iter().map(|&(a, l, _)| (a, l)).collect();
-            merge_u64_ranges(&mut all_removed);
-
-            let pieces = expand_and_coalesce_pieces(&st, pool, cs, &round.views, true);
-
-            if cpu_removed.is_empty() && pieces.is_empty() {
-                continue;
-            }
-            drop(held);
-            drop(st);
-
-            let covered: Vec<(usize, usize)> = pieces.iter().map(|&(dst, len, ..)| (dst, dst + len as usize)).collect();
-            let to_unmap = subtract_intervals(&cpu_removed, &covered);
-            unsafe { os::map_none_coalesced(&to_unmap) };
-            let mut mapped = 0usize;
-            let mut map_res = Ok(());
-            for (dst, len, _, chunk_off, handle) in &pieces {
-                if let Err(e) = unsafe { os::map_view(handle, *chunk_off, *len, *dst, Prot::ReadWrite) } {
-                    map_res = Err(e);
-                    break;
-                }
-                mapped += 1;
-            }
-            if map_res.is_err() {
-                for (dst, len, ..) in &pieces[mapped..] {
-                    for (a, l) in intersect_intervals(&cpu_removed, (*dst, *dst + *len as usize)) {
-                        unsafe { os::map_none(a, l) };
-                    }
-                }
-            }
-
-            st = self.lock_state();
-            let _held = crate::span!("held pool_view");
-            let mut run_fixups = Vec::with_capacity(mapped * 2);
-            let mut book_res = Ok(());
-            for (dst, len, chunk, chunk_off, _) in &pieces[..mapped] {
-                let (dst, len, chunk, chunk_off) = (*dst, *len, *chunk, *chunk_off);
-                let (old, left_ms) = match self.carve_with(&mut st, dst, dst + len as usize, false, false) {
-                    Ok(o) => o,
-                    Err(e) => {
-                        book_res = Err(e);
-                        break;
-                    }
-                };
-                let was_unviewed = !intersect_intervals(&all_removed, (dst, dst + len as usize)).is_empty();
-                if let Err(e) = self.insert_mapping_with(&mut st, dst, len, block, chunk, chunk_off, true, true, !old.is_empty() || was_unviewed, false) {
-                    if let Some(ms) = left_ms {
-                        run_fixups.push(ms);
-                    }
-                    book_res = Err(e);
-                    break;
-                }
-                if let Some(ms) = left_ms {
-                    run_fixups.push(ms);
-                }
-                run_fixups.push(dst);
-            }
-            self.flush_run_fixups(&mut st, &mut run_fixups);
-            if let Err(e) = book_res {
-                return (st, Err(e));
-            }
-            if let Err(e) = map_res {
-                return (st, Err(e));
-            }
-        }
-        (st, Ok(()))
-    }
-
     /// Runs deferred `set_runs_before` updates in descending address order so rising multi-piece
     /// batches update each predecessor mapping at most once (O(K) instead of O(K^2)).
-    fn flush_run_fixups(&self, st: &mut State, fixups: &mut Vec<usize>) {
+    pub(crate) fn flush_run_fixups(&self, st: &mut State, fixups: &mut Vec<usize>) {
         self.flush_run_fixups_with(st, fixups, None);
     }
 
-    fn flush_run_fixups_with(&self, st: &mut State, fixups: &mut Vec<usize>, max_steps: Option<usize>) {
+    pub(crate) fn flush_run_fixups_with(&self, st: &mut State, fixups: &mut Vec<usize>, max_steps: Option<usize>) {
         if fixups.is_empty() {
             return;
         }
@@ -1220,273 +778,12 @@ impl Memory {
             self.set_runs_before_capped(st, at, max_steps);
         }
     }
-
-    /// Makes the pool chunks `missing` (indices) of `size` bytes in `kind`, without the state lock:
-    /// a VRAM pool spills to GTT write-combined when VRAM is full. On failure the ones made are freed.
-    unsafe fn make_pool_chunks(&self, missing: &[usize], kind: Kind, size: u64) -> Result<Vec<(usize, crate::RawChunk, Kind)>> {
-        let mut made = Vec::with_capacity(missing.len());
-        for &idx in missing {
-            // `can_grow` reads `held`, which counts a chunk once it is entered, so the chunks this call
-            // made already count here. (Callers allocating at the same time can still pass
-            // `vram_limit` by the chunks in flight, one view's worth each; the driver's heap budget,
-            // the other test, counts the memory at once.)
-            let pending = made.iter().filter(|m: &&(usize, crate::RawChunk, Kind)| m.2 == kind).count() as u64 * size;
-            let got = if self.can_grow(kind, size + pending) {
-                self.make_chunk(kind, size).map(|r| (r, kind))
-            } else {
-                Err(Error::OutOfMemory(kind))
-            };
-            let got = match got {
-                Err(Error::OutOfMemory(_)) if kind == Kind::Vram && self.has_kind(Kind::GttWriteCombined) => {
-                    self.log(&format!("VRAM full ({} MiB held), spilling pool chunk {idx} ({} MiB) to GTT write-combined",
-                        self.held[0].load(Relaxed) >> 20, size >> 20));
-                    self.make_chunk(Kind::GttWriteCombined, size).map(|r| (r, Kind::GttWriteCombined))
-                }
-                other => other,
-            };
-            match got {
-                Ok((raw, k)) => made.push((idx, raw, k)),
-                Err(e) => {
-                    for (_, raw, _) in made {
-                        self.free_raw_chunk(raw);
-                    }
-                    return Err(e);
-                }
-            }
-        }
-        Ok(made)
-    }
-
-    /// Kind of the physical chunk holding pool offset `offset`, if backed yet.
-    pub fn pool_chunk_kind(&self, pool: Pool, offset: u64) -> Option<Kind> {
-        let st = self.lock_state();
-        let p = st.pools.get(&pool.0)?;
-        p.backing.get((offset / p.chunk_size) as usize).copied().flatten().map(|b| b.1)
-    }
-
-    /// Give back the backing of pool chunks fully inside `[offset, offset+len)`
-    /// (their views everywhere are unmapped, ranges stay reserved).
-    /// The caller guarantees the GPU is done with them.
-    pub fn pool_release(&self, pool: Pool, offset: u64, len: u64) -> Result<()> {
-        let _send = self.send_after(); // binds this prepared go out after the lock (binds.rs `send`)
-        let st = self.lock_state();
-        let cs = st.pools.get(&pool.0).ok_or(Error::UnknownBlock)?.chunk_size;
-        let (first, last) = ((offset + cs - 1) / cs, (offset + len) / cs);
-        let backed = |st: &State| -> Vec<u32> {
-            st.pools.get(&pool.0).map_or(vec![], |p| (first..last).filter_map(|i| p.backing.get(i as usize).copied().flatten().map(|b| b.0)).collect())
-        };
-        let mut st = self.wait_for(st, |st| st.chunks_free(&backed(st)));
-        let held = crate::span!("held pool_release");
-        let p = st.pools.get_mut(&pool.0).ok_or(Error::UnknownBlock)?;
-        let taken: Vec<(u32, Kind)> = (first..last).filter_map(|i| p.backing.get_mut(i as usize).and_then(|b| b.take())).collect();
-        let (removed, claim) = self.carve_chunks(&mut st, &taken.iter().map(|t| t.0).collect::<Vec<_>>())?;
-        for (c, k) in taken {
-            self.used[k.index()].fetch_sub(cs, Relaxed);
-            unsafe { self.destroy_chunk(&mut st, c) };
-        }
-        drop(held);
-        drop(st);
-        self.finish_unmap(&removed, claim);
-        Ok(())
-    }
-
-    /// Destroy a pool: unmap all its views and free its backing.
-    pub fn destroy_pool(&self, pool: Pool) -> Result<()> {
-        let _send = self.send_after(); // binds this prepared go out after the lock (binds.rs `send`)
-        let st = self.lock_state();
-        let backed = |st: &State| -> Vec<u32> { st.pools.get(&pool.0).map_or(vec![], |p| p.backing.iter().flatten().map(|b| b.0).collect()) };
-        let mut st = self.wait_for(st, |st| st.chunks_free(&backed(st)));
-        let held = crate::span!("held destroy_pool");
-        let p = st.pools.remove(&pool.0).ok_or(Error::UnknownBlock)?;
-        let taken: Vec<(u32, Kind)> = p.backing.into_iter().flatten().collect();
-        let (removed, claim) = self.carve_chunks(&mut st, &taken.iter().map(|t| t.0).collect::<Vec<_>>())?;
-        for (c, k) in taken {
-            self.used[k.index()].fetch_sub(p.chunk_size, Relaxed);
-            unsafe { self.destroy_chunk(&mut st, c) };
-        }
-        st.blocks.remove(&p.block);
-        drop(held);
-        drop(st);
-        self.finish_unmap(&removed, claim);
-        Ok(())
-    }
-}
-
-#[derive(Default)]
-struct CpuRound {
-    unviews: Vec<(usize, usize)>,
-    views: Vec<(u64, u64, usize)>,
-    view_ranges: Vec<(usize, usize)>,
-}
-
-fn intervals_overlap(a: (usize, usize), b: (usize, usize)) -> bool {
-    a.0 < b.1 && b.0 < a.1
-}
-
-/// Splits `ops` into sequential rounds where each round runs disjoint `unviews` followed by
-/// disjoint `views`, starting a new round only when an op overlaps an earlier `view` in the
-/// current round.
-fn split_cpu_batch_rounds(ops: &[(u64, u64, usize, Option<Kind>)]) -> Vec<CpuRound> {
-    let mut rounds = Vec::new();
-    let mut cur = CpuRound::default();
-    for &(offset, len, at, _) in ops {
-        let range = (at, at + len as usize);
-        if cur.view_ranges.iter().any(|&vr| intervals_overlap(vr, range)) {
-            merge_ranges(&mut cur.unviews);
-            cur.views.sort_unstable_by_key(|v| v.2);
-            rounds.push(cur);
-            cur = CpuRound::default();
-        }
-        if offset == u64::MAX {
-            cur.unviews.push(range);
-        } else {
-            cur.views.push((offset, len, at));
-            cur.view_ranges.push(range);
-        }
-    }
-    if !cur.unviews.is_empty() || !cur.views.is_empty() {
-        merge_ranges(&mut cur.unviews);
-        cur.views.sort_unstable_by_key(|v| v.2);
-        rounds.push(cur);
-    }
-    rounds
-}
-
-fn merge_ranges(ranges: &mut Vec<(usize, usize)>) {
-    if ranges.len() <= 1 {
-        return;
-    }
-    ranges.sort_unstable();
-    let mut write = 0usize;
-    for i in 1..ranges.len() {
-        let next = ranges[i];
-        if next.0 <= ranges[write].1 {
-            ranges[write].1 = ranges[write].1.max(next.1);
-        } else {
-            write += 1;
-            ranges[write] = next;
-        }
-    }
-    ranges.truncate(write + 1);
-}
-
-fn merge_u64_ranges(ranges: &mut Vec<(usize, u64)>) {
-    if ranges.len() <= 1 {
-        return;
-    }
-    ranges.sort_unstable_by_key(|&(a, _)| a);
-    let mut write = 0usize;
-    for i in 1..ranges.len() {
-        let (na, nl) = ranges[i];
-        let end = ranges[write].0 + ranges[write].1 as usize;
-        if na <= end {
-            let new_end = end.max(na + nl as usize);
-            ranges[write].1 = (new_end - ranges[write].0) as u64;
-        } else {
-            write += 1;
-            ranges[write] = (na, nl);
-        }
-    }
-    ranges.truncate(write + 1);
-}
-
-fn coalesce_unmap_ranges(removed: &[(usize, u64, bool)]) -> Vec<(usize, u64)> {
-    let mut out: Vec<(usize, u64)> = removed.iter().filter(|r| r.2).map(|&(a, l, _)| (a, l)).collect();
-    merge_u64_ranges(&mut out);
-    out
-}
-
-/// Expands `views` across `cs`-sized pool chunks and coalesces adjacent pieces contiguous in
-/// `(dst, chunk, chunk_off)`.
-fn expand_and_coalesce_pieces(
-    st: &State,
-    pool: Pool,
-    cs: u64,
-    views: &[(u64, u64, usize)],
-    need_handle: bool,
-) -> Vec<(usize, u64, u32, u64, OsHandle)> {
-    let mut pieces = Vec::with_capacity(views.len());
-    let p = &st.pools[&pool.0];
-    for &(offset, len, at) in views {
-        let mut lo = offset;
-        while lo < offset + len {
-            let idx = (lo / cs) as usize;
-            let hi = (offset + len).min((idx as u64 + 1) * cs);
-            let chunk = p.backing[idx].expect("pool chunk backed above").0;
-            let handle = if need_handle { st.chunks[&chunk].handle.clone() } else { OsHandle::dummy() };
-            pieces.push((at + (lo - offset) as usize, hi - lo, chunk, lo - idx as u64 * cs, handle));
-            lo = hi;
-        }
-    }
-    coalesce_cpu_pieces(&mut pieces);
-    pieces
-}
-
-/// Coalesces adjacent same-chunk view pieces `(dst, len, chunk, chunk_off, handle)` sorted by `dst`.
-fn coalesce_cpu_pieces(pieces: &mut Vec<(usize, u64, u32, u64, OsHandle)>) {
-    if pieces.len() <= 1 {
-        return;
-    }
-    pieces.sort_unstable_by_key(|p| p.0);
-    let mut write = 0usize;
-    for i in 1..pieces.len() {
-        let (ndst, nlen, nchunk, noff) = (pieces[i].0, pieces[i].1, pieces[i].2, pieces[i].3);
-        let prev = &mut pieces[write];
-        if prev.0 + prev.1 as usize == ndst && prev.2 == nchunk && prev.3 + prev.1 == noff {
-            prev.1 += nlen;
-        } else {
-            write += 1;
-            pieces.swap(write, i);
-        }
-    }
-    pieces.truncate(write + 1);
-}
-
-fn subtract_intervals(base: &[(usize, u64)], sub: &[(usize, usize)]) -> Vec<(usize, u64)> {
-    if base.is_empty() || sub.is_empty() {
-        return base.to_vec();
-    }
-    let mut out = Vec::with_capacity(base.len());
-    let mut si = 0usize;
-    for &(ba, bl) in base {
-        let mut cur = ba;
-        let end = ba + bl as usize;
-        while si < sub.len() && sub[si].1 <= cur {
-            si += 1;
-        }
-        let mut j = si;
-        while j < sub.len() && sub[j].0 < end {
-            if sub[j].0 > cur {
-                out.push((cur, (sub[j].0 - cur) as u64));
-            }
-            cur = cur.max(sub[j].1);
-            if cur >= end {
-                break;
-            }
-            j += 1;
-        }
-        if cur < end {
-            out.push((cur, (end - cur) as u64));
-        }
-    }
-    out
-}
-
-fn intersect_intervals(base: &[(usize, u64)], target: (usize, usize)) -> Vec<(usize, u64)> {
-    let mut out = Vec::new();
-    for &(ba, bl) in base {
-        let lo = ba.max(target.0);
-        let hi = (ba + bl as usize).min(target.1);
-        if lo < hi {
-            out.push((lo, (hi - lo) as u64));
-        }
-    }
-    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::intervals::*;
 
     #[test]
     fn coalesces_adjacent_unviews_and_same_chunk_cpu_pieces() {

@@ -1,0 +1,434 @@
+//! Vulkan device initialization, capability queries, memory budgets, and teardown for [`Memory`].
+//!
+//! `Memory::new` selects a physical device via `gpusel`, enables sparse binding + external memory
+//! extensions (and renderer extensions when `Config::full_features` is set), discovers memory types
+//! and heaps, and constructs the queues and sparse-bind timeline (`binds::Order`).
+//!
+//! Capability accessors are lock-free after construction; `budget` reads atomics (`held`/`used`)
+//! plus `vkGetPhysicalDeviceMemoryProperties2`, while `stats` snapshots `Memory::state` and
+//! `Order::pending`. `Drop` unmaps live CPU views, discards unsent binds, drains `Order`, and
+//! destroys chunks, sparse windows, device, and instance.
+
+use crate::lockwait;
+use crate::lookup::{Lookup, PAGE};
+use crate::os;
+use crate::{binds, bindlog, gpusel, hostcache::HostCache, memreport, Budget, Config, Error, Kind, Memory, Result, State, Stats};
+use ash::vk;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Condvar, Mutex};
+
+impl Memory {
+    /// Initializes a Vulkan device, queues, sparse-bind ordering, and `umem` state for `cfg`.
+    pub fn new(cfg: Config) -> Result<Memory> {
+        unsafe {
+            let entry = os::load_entry()?;
+            let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
+            // full_features (a renderer on this device): the surface extensions too, so it can present.
+            let iexts_avail = entry.enumerate_instance_extension_properties(None).unwrap_or_default();
+            let ihas = |n: &std::ffi::CStr| iexts_avail.iter().any(|e| e.extension_name_as_c_str().map(|x| x == n).unwrap_or(false));
+            let mut iexts = vec![];
+            if cfg.full_features {
+                for n in os::instance_surface_exts() {
+                    if ihas(n) { iexts.push(n.as_ptr()); }
+                }
+            }
+            // The bind log names every VA range the device maps (bindlog.rs, VK_EXT_device_address_binding_report).
+            let surface = !iexts.is_empty();
+            let va_report = bindlog::on() && ihas(ash::ext::debug_utils::NAME);
+            if va_report { iexts.push(ash::ext::debug_utils::NAME.as_ptr()); }
+            let instance = entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(&iexts), None)?;
+            if va_report { bindlog::attach(&entry, &instance); }
+            let pdevs = instance.enumerate_physical_devices()?;
+            // The device (gpusel.rs, docs/gpu-selection.md): the list and the choice, logged once per Memory.
+            let needs = gpusel::Needs::umem(cfg.full_features);
+            let gpus: Vec<gpusel::GpuInfo> = pdevs.iter().map(|&p| gpusel::describe(&instance, p)).collect();
+            for g in &gpus { (cfg.log)(&format!("gpu: {}", g.line(needs))); }
+            let fail = |e: String| { (cfg.log)(&format!("gpu: ERROR {e}")); Error::Setup(e) };
+            let sel = gpusel::Selector::parse_setting(cfg.gpu.clone().or_else(gpusel::env_selector).as_deref()).map_err(fail)?;
+            let choice = gpusel::choose(&gpus, sel.as_ref(), needs).map_err(fail)?;
+            (cfg.log)(&format!("gpu: using {}", choice.explain(&gpus, sel.as_ref(), needs)));
+            let pdev = pdevs[choice.index];
+            let avail = instance.enumerate_device_extension_properties(pdev)?;
+            let has = |n: &std::ffi::CStr| avail.iter().any(|e| e.extension_name_as_c_str().map(|x| x == n).unwrap_or(false));
+            let mut exts = vec![];
+            #[cfg(unix)]
+            {
+                for need in [ash::khr::external_memory_fd::NAME, ash::ext::external_memory_dma_buf::NAME] {
+                    if !has(need) { return Err(Error::Setup(format!("missing device extension {need:?}"))); }
+                    exts.push(need.as_ptr());
+                }
+            }
+            #[cfg(windows)]
+            {
+                if !has(ash::ext::external_memory_host::NAME) {
+                    return Err(Error::Setup("missing device extension \"VK_EXT_external_memory_host\"".into()));
+                }
+                exts.push(ash::ext::external_memory_host::NAME.as_ptr());
+            }
+            let has_budget = has(ash::ext::memory_budget::NAME);
+            if has_budget { exts.push(ash::ext::memory_budget::NAME.as_ptr()); }
+            let va_report = va_report && has(ash::ext::device_address_binding_report::NAME);
+            if va_report { exts.push(ash::ext::device_address_binding_report::NAME.as_ptr()); }
+            let mut vaf = vk::PhysicalDeviceAddressBindingReportFeaturesEXT::default().report_address_binding(va_report);
+            let qf = instance.get_physical_device_queue_family_properties(pdev).iter()
+                .position(|q| q.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::TRANSFER)
+                    || q.queue_flags.contains(vk::QueueFlags::GRAPHICS))
+                .ok_or(Error::Setup("no graphics queue".into()))? as u32;
+            let mut sup12 = vk::PhysicalDeviceVulkan12Features::default();
+            let mut sup = vk::PhysicalDeviceFeatures2::default().push_next(&mut sup12);
+            instance.get_physical_device_features2(pdev, &mut sup);
+            let sparse_ok = {
+                let f = instance.get_physical_device_features(pdev);
+                f.sparse_binding == vk::TRUE && f.sparse_residency_buffer == vk::TRUE
+            };
+            let capture_replay = sup12.buffer_device_address_capture_replay == vk::TRUE;
+            // Timeline semaphores: sparse binds are ordered on the GPU (`binds`).
+            let mut f12 = vk::PhysicalDeviceVulkan12Features::default().buffer_device_address(true)
+                .buffer_device_address_capture_replay(capture_replay).timeline_semaphore(true);
+            let prio = [1.0f32];
+            let prio2 = [1.0f32, 1.0f32];
+            let prio3 = [1.0f32, 1.0f32, 1.0f32];
+            let qfs = instance.get_physical_device_queue_family_properties(pdev);
+            // Binds go through their own queue (a compute family if there is one),
+            // so they never need the caller's queue.
+            let bind_qf = qfs.iter().position(|q| q.queue_flags.contains(vk::QueueFlags::SPARSE_BINDING)
+                && !q.queue_flags.contains(vk::QueueFlags::GRAPHICS)).map(|i| i as u32);
+            let transfer_qf = qfs.iter().enumerate().position(|(i, q)| {
+                let idx = i as u32;
+                idx != qf
+                    && Some(idx) != bind_qf
+                    && q.queue_flags.contains(vk::QueueFlags::TRANSFER)
+                    && !q.queue_flags.contains(vk::QueueFlags::GRAPHICS)
+                    && !q.queue_flags.contains(vk::QueueFlags::COMPUTE)
+            }).map(|i| i as u32);
+            let mut qci = vec![vk::DeviceQueueCreateInfo::default().queue_family_index(qf).queue_priorities(&prio)];
+            if let Some(b) = bind_qf {
+                let n = qfs[b as usize].queue_count;
+                let p: &[f32] = if n >= 3 { &prio3 } else if n >= 2 { &prio2 } else { &prio };
+                qci.push(vk::DeviceQueueCreateInfo::default().queue_family_index(b).queue_priorities(p));
+            }
+            if let Some(t) = transfer_qf {
+                qci.push(vk::DeviceQueueCreateInfo::default().queue_family_index(t).queue_priorities(&prio));
+            }
+            let feats = vk::PhysicalDeviceFeatures::default()
+                .sparse_binding(sparse_ok).sparse_residency_buffer(sparse_ok);
+            let (device, gpl_ok, present_wait, ray_query) = if cfg.full_features {
+                let mut g11 = vk::PhysicalDeviceVulkan11Features::default();
+                let mut g12 = vk::PhysicalDeviceVulkan12Features::default();
+                let mut g13 = vk::PhysicalDeviceVulkan13Features::default();
+                let mut mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
+                let mut bary = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default();
+                let mut quad = vk::PhysicalDeviceShaderQuadControlFeaturesKHR::default();
+                let mut maxrec = vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR::default();
+                let mut rob2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
+                let mut descbuf = vk::PhysicalDeviceDescriptorBufferFeaturesEXT::default();
+                let mut m5 = vk::PhysicalDeviceMaintenance5FeaturesKHR::default();
+                let mut minlod = vk::PhysicalDeviceImageViewMinLodFeaturesEXT::default();
+                let mut interlock = vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT::default();
+                let mut depth_clip = vk::PhysicalDeviceDepthClipEnableFeaturesEXT::default();
+                let mut border = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default();
+                let mut gpl_feat = vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default();
+                let mut exts = exts.clone();
+                let mut g2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut g11).push_next(&mut g12).push_next(&mut g13);
+                if has(ash::ext::mesh_shader::NAME) { exts.push(ash::ext::mesh_shader::NAME.as_ptr()); g2 = g2.push_next(&mut mesh); }
+                if has(ash::khr::fragment_shader_barycentric::NAME) { exts.push(ash::khr::fragment_shader_barycentric::NAME.as_ptr()); g2 = g2.push_next(&mut bary); }
+                if has(ash::khr::shader_quad_control::NAME) { exts.push(ash::khr::shader_quad_control::NAME.as_ptr()); g2 = g2.push_next(&mut quad); }
+                if has(ash::khr::shader_maximal_reconvergence::NAME) { exts.push(ash::khr::shader_maximal_reconvergence::NAME.as_ptr()); g2 = g2.push_next(&mut maxrec); }
+                if has(ash::khr::swapchain::NAME) && surface { exts.push(ash::khr::swapchain::NAME.as_ptr()); }
+                if has(ash::ext::descriptor_buffer::NAME) { exts.push(ash::ext::descriptor_buffer::NAME.as_ptr()); g2 = g2.push_next(&mut descbuf); }
+                if has(ash::ext::robustness2::NAME) { exts.push(ash::ext::robustness2::NAME.as_ptr()); g2 = g2.push_next(&mut rob2); }
+                // Sized index buffer binds (vkCmdBindIndexBuffer2KHR), as vkd3d-proton requires it (device.c:2653):
+                // without a size an index view reads on to its buffer object's end (spans review #6).
+                if has(ash::khr::maintenance5::NAME) { exts.push(ash::khr::maintenance5::NAME.as_ptr()); g2 = g2.push_next(&mut m5); }
+                // ResourceMinLODClamp of texture SRVs (VkImageViewMinLodCreateInfoEXT), as vkd3d-proton maps it
+                // (resource.c vkd3d_setup_texture_view): streamed textures clamp sampling above levels not loaded yet.
+                if has(ash::ext::image_view_min_lod::NAME) { exts.push(ash::ext::image_view_min_lod::NAME.as_ptr()); g2 = g2.push_next(&mut minlod); }
+                // Fragment shader interlock: rasterizer ordered views (`boxon-vkshader` makes the console's
+                // ordered sections into them, the hair cards), as vkd3d-proton enables it (device.c:133, 1587) and
+                // reports ROVs with pixel and sample interlock (device.c:9306).
+                if has(ash::ext::fragment_shader_interlock::NAME) { exts.push(ash::ext::fragment_shader_interlock::NAME.as_ptr()); g2 = g2.push_next(&mut interlock); }
+                // Conservative rasterization (D3D12 ConservativeRaster), as vkd3d-proton enables it (device.c:112) and
+                // applies it per pipeline (state.c:3757-3770). No feature struct.
+                if has(ash::ext::conservative_rasterization::NAME) { exts.push(ash::ext::conservative_rasterization::NAME.as_ptr()); }
+                // Depth clip apart from depth clamp (D3D12 DepthClipEnable; D3D always clamps), as vkd3d-proton
+                // enables it (device.c) and applies it per pipeline (state.c:3772-3782).
+                if has(ash::ext::depth_clip_enable::NAME) { exts.push(ash::ext::depth_clip_enable::NAME.as_ptr()); g2 = g2.push_next(&mut depth_clip); }
+                // Border colours other than the three standard ones (heap samplers' BorderColor), as vkd3d-proton
+                // (resource.c:8505-8540, without format).
+                if has(ash::ext::custom_border_color::NAME) { exts.push(ash::ext::custom_border_color::NAME.as_ptr()); g2 = g2.push_next(&mut border); }
+                let want_present_wait = surface
+                    && has(ash::khr::swapchain::NAME)
+                    && has(ash::khr::present_id::NAME)
+                    && has(ash::khr::present_wait::NAME);
+                let mut pid_feat = vk::PhysicalDevicePresentIdFeaturesKHR::default();
+                let mut pwait_feat = vk::PhysicalDevicePresentWaitFeaturesKHR::default();
+                if want_present_wait {
+                    exts.push(ash::khr::present_id::NAME.as_ptr());
+                    exts.push(ash::khr::present_wait::NAME.as_ptr());
+                    g2 = g2.push_next(&mut pid_feat).push_next(&mut pwait_feat);
+                }
+                // Graphics pipeline library: fast-link unrecorded graphics PSOs from cached shader libraries.
+                let want_gpl = has(ash::khr::pipeline_library::NAME) && has(ash::ext::graphics_pipeline_library::NAME);
+                if want_gpl {
+                    exts.push(ash::khr::pipeline_library::NAME.as_ptr());
+                    exts.push(ash::ext::graphics_pipeline_library::NAME.as_ptr());
+                    g2 = g2.push_next(&mut gpl_feat);
+                }
+                // Hardware ray tracing (VK_KHR_ray_query + VK_KHR_acceleration_structure + VK_KHR_deferred_host_operations).
+                let want_rt = has(ash::khr::deferred_host_operations::NAME)
+                    && has(ash::khr::acceleration_structure::NAME)
+                    && has(ash::khr::ray_query::NAME);
+                let mut accel_feat = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
+                let mut rq_feat = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
+                if want_rt {
+                    exts.push(ash::khr::deferred_host_operations::NAME.as_ptr());
+                    exts.push(ash::khr::acceleration_structure::NAME.as_ptr());
+                    exts.push(ash::khr::ray_query::NAME.as_ptr());
+                    g2 = g2.push_next(&mut accel_feat).push_next(&mut rq_feat);
+                }
+                // Every queried feature stays on, robustBufferAccess included: robustBufferAccess2 requires it
+                // (VUID-VkPhysicalDeviceRobustness2FeaturesEXT-robustBufferAccess2-04000), and vkd3d-proton
+                // enables both (device.c:2625 requires robustness2; it never turns robustBufferAccess off).
+                // Device memory by owner (UMEM_MEMREPORT=1, diagnostics; memreport.rs): full_features devices only.
+                let report = memreport::enabled() && has(ash::ext::device_memory_report::NAME) && {
+                    let mut f = vk::PhysicalDeviceDeviceMemoryReportFeaturesEXT::default();
+                    instance.get_physical_device_features2(pdev, &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut f));
+                    f.device_memory_report == vk::TRUE
+                };
+                let mut report_f = vk::PhysicalDeviceDeviceMemoryReportFeaturesEXT::default();
+                if report { exts.push(ash::ext::device_memory_report::NAME.as_ptr()); g2 = g2.push_next(&mut report_f); }
+                instance.get_physical_device_features2(pdev, &mut g2);
+                let mut report_ci = vk::DeviceDeviceMemoryReportCreateInfoEXT::default().pfn_user_callback(Some(memreport::callback));
+                let mut dci = vk::DeviceCreateInfo::default().queue_create_infos(&qci).enabled_extension_names(&exts).push_next(&mut g2);
+                if va_report { dci = dci.push_next(&mut vaf); }
+                if report { dci = dci.push_next(&mut report_ci); }
+                let dev = instance.create_device(pdev, &dci, None)?;
+                let gpl_ok = want_gpl && gpl_feat.graphics_pipeline_library == vk::TRUE;
+                let pwait_ok = want_present_wait
+                    && pid_feat.present_id == vk::TRUE
+                    && pwait_feat.present_wait == vk::TRUE;
+                let rt_ok = want_rt
+                    && accel_feat.acceleration_structure == vk::TRUE
+                    && rq_feat.ray_query == vk::TRUE;
+                (dev, gpl_ok, pwait_ok, rt_ok)
+            } else {
+                let mut dci = vk::DeviceCreateInfo::default()
+                    .enabled_features(&feats).queue_create_infos(&qci).enabled_extension_names(&exts).push_next(&mut f12);
+                if va_report { dci = dci.push_next(&mut vaf); }
+                (instance.create_device(pdev, &dci, None)?, false, false, false)
+            };
+            let mut ext = os::create_ext_dev(&instance, &device);
+
+            if !(sparse_ok && capture_replay) {
+                return Err(Error::Setup("umem needs sparse binding + capture replay (the title windows)".into()));
+            }
+            let sparse_queue = match bind_qf {
+                Some(b) => device.get_device_queue(b, 0),
+                None => return Err(Error::Setup("no queue family for sparse binds".into())),
+            };
+            let present_queue = bind_qf
+                .filter(|&b| qfs[b as usize].queue_count >= 2)
+                .map(|b| (device.get_device_queue(b, 1), b));
+            let compute_queue = bind_qf
+                .filter(|&b| qfs[b as usize].queue_count >= 3 && qfs[b as usize].queue_flags.contains(vk::QueueFlags::COMPUTE))
+                .map(|b| (device.get_device_queue(b, 2), b));
+            let transfer_queue = transfer_qf.map(|t| (device.get_device_queue(t, 0), t));
+            let order = binds::Order::new(&device)?;
+            let mp = instance.get_physical_device_memory_properties(pdev);
+            type F = vk::MemoryPropertyFlags;
+            let find = |want: F, not: F| (0..mp.memory_type_count).find(|&i| {
+                let f = mp.memory_types[i as usize].property_flags;
+                f.contains(want) && !f.intersects(not)
+            });
+            let types = [
+                find(F::DEVICE_LOCAL | F::HOST_VISIBLE | F::HOST_COHERENT, F::HOST_CACHED),
+                find(F::HOST_VISIBLE | F::HOST_COHERENT | F::HOST_CACHED, F::DEVICE_LOCAL),
+                find(F::HOST_VISIBLE | F::HOST_COHERENT, F::DEVICE_LOCAL | F::HOST_CACHED),
+            ];
+            os::probe_device(&device, &mut ext, &types);
+            let heaps = types.map(|t| t.map(|t| mp.memory_types[t as usize].heap_index).unwrap_or(0));
+            #[cfg(windows)]
+            let mut host_props = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
+            let mut p11 = vk::PhysicalDeviceMaintenance3Properties::default();
+            let mut gpl_props = vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT::default();
+            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p11);
+            if gpl_ok {
+                p2 = p2.push_next(&mut gpl_props);
+            }
+            #[cfg(windows)]
+            {
+                p2 = p2.push_next(&mut host_props);
+            }
+            instance.get_physical_device_properties2(pdev, &mut p2);
+            let gpl_fast = gpl_ok && gpl_props.graphics_pipeline_library_fast_linking == vk::TRUE;
+            #[cfg(windows)]
+            if host_props.min_imported_host_pointer_alignment == 0
+                || host_props.min_imported_host_pointer_alignment > os::WIN_GRAN
+            {
+                return Err(Error::Setup(format!(
+                    "VK_EXT_external_memory_host min alignment {} exceeds 64 KiB",
+                    host_props.min_imported_host_pointer_alignment
+                )));
+            }
+            let max_bo = cfg.max_bo.min(p11.max_memory_allocation_size) / PAGE * PAGE;
+            let mut cfg = cfg;
+            gpusel::clamp_vram_limit_for_device(&mp, &mut cfg);
+            Ok(Memory {
+                cfg, _entry: entry, instance, pdev, device, ext, queue_family: qf, has_budget, capture_replay, gpl_fast, present_wait, ray_query, sparse_queue, present_queue, compute_queue, transfer_queue, order, device_bias: 0.into(),
+                types, heaps, max_bo, lookup: Lookup::new(), state: Mutex::new(State::new()), idle: Condvar::new(),
+                held: Default::default(), used: Default::default(), host_cache: HostCache::new(),
+                map_gen: 1.into(),
+            })
+        }
+    }
+
+    pub fn device(&self) -> &ash::Device { &self.device }
+    pub fn instance(&self) -> &ash::Instance { &self.instance }
+    pub fn queue_family(&self) -> u32 { self.queue_family }
+    pub fn present_queue(&self) -> Option<(vk::Queue, u32)> { self.present_queue }
+    pub fn compute_queue(&self) -> Option<(vk::Queue, u32)> { self.compute_queue }
+    pub fn transfer_queue(&self) -> Option<(vk::Queue, u32)> { self.transfer_queue }
+    /// `device address = title address + device_bias()` for every mapped byte (0 until the first window is made).
+    pub fn device_bias(&self) -> u64 {
+        self.device_bias.load(Relaxed)
+    }
+    /// Monotonically increases whenever any title-to-GPU mapping is added, overwritten, or carved.
+    pub fn map_gen(&self) -> u64 {
+        self.map_gen.load(std::sync::atomic::Ordering::Acquire)
+    }
+    pub fn has_capture_replay(&self) -> bool { self.capture_replay }
+    /// `VK_EXT_graphics_pipeline_library` enabled with `graphicsPipelineLibraryFastLinking`.
+    pub fn has_gpl_fast(&self) -> bool { self.gpl_fast }
+    /// `VK_KHR_present_id` + `VK_KHR_present_wait` enabled with device features active.
+    pub fn has_present_wait(&self) -> bool { self.present_wait }
+    /// `VK_KHR_acceleration_structure` + `VK_KHR_ray_query` enabled with device features active.
+    pub fn has_ray_query(&self) -> bool { self.ray_query }
+    /// Whether the Vulkan driver supports host-pointer aliasing (`MapViewOfFile3` / `dma-buf` `mmap`).
+    pub fn supports_host_alias(&self) -> bool { os::supports_host_alias(self) }
+    /// VK_EXT_conservative_rasterization enabled (full_features and offered: no feature struct).
+    pub fn has_conservative(&self) -> bool {
+        self.cfg.full_features && unsafe { self.instance.enumerate_device_extension_properties(self.pdev) }
+            .is_ok_and(|v| v.iter().any(|e| e.extension_name_as_c_str() == Ok(ash::ext::conservative_rasterization::NAME)))
+    }
+    /// VK_EXT_image_view_min_lod enabled with its `minLod` feature (full_features, offered and supported).
+    pub fn has_min_lod(&self) -> bool {
+        let offered = self.cfg.full_features && unsafe { self.instance.enumerate_device_extension_properties(self.pdev) }
+            .is_ok_and(|v| v.iter().any(|e| e.extension_name_as_c_str() == Ok(ash::ext::image_view_min_lod::NAME)));
+        offered && {
+            let mut f = vk::PhysicalDeviceImageViewMinLodFeaturesEXT::default();
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f);
+            unsafe { self.instance.get_physical_device_features2(self.pdev, &mut f2) };
+            f.min_lod == vk::TRUE
+        }
+    }
+
+    /// VK_EXT_depth_clip_enable enabled with its `depthClipEnable` feature (full_features, offered and supported).
+    pub fn has_depth_clip_enable(&self) -> bool {
+        let offered = self.cfg.full_features && unsafe { self.instance.enumerate_device_extension_properties(self.pdev) }
+            .is_ok_and(|v| v.iter().any(|e| e.extension_name_as_c_str() == Ok(ash::ext::depth_clip_enable::NAME)));
+        offered && {
+            let mut f = vk::PhysicalDeviceDepthClipEnableFeaturesEXT::default();
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f);
+            unsafe { self.instance.get_physical_device_features2(self.pdev, &mut f2) };
+            f.depth_clip_enable == vk::TRUE
+        }
+    }
+
+    /// VK_EXT_custom_border_color enabled with customBorderColors and customBorderColorWithoutFormat.
+    pub fn has_custom_border_color(&self) -> bool {
+        let offered = self.cfg.full_features && unsafe { self.instance.enumerate_device_extension_properties(self.pdev) }
+            .is_ok_and(|v| v.iter().any(|e| e.extension_name_as_c_str() == Ok(ash::ext::custom_border_color::NAME)));
+        offered && {
+            let mut f = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default();
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f);
+            unsafe { self.instance.get_physical_device_features2(self.pdev, &mut f2) };
+            f.custom_border_colors == vk::TRUE && f.custom_border_color_without_format == vk::TRUE
+        }
+    }
+
+    /// VK_KHR_maintenance5 enabled on the device (full_features and offered by it).
+    pub fn has_maintenance5(&self) -> bool {
+        self.cfg.full_features && unsafe { self.instance.enumerate_device_extension_properties(self.pdev) }
+            .is_ok_and(|v| v.iter().any(|e| e.extension_name_as_c_str() == Ok(ash::khr::maintenance5::NAME)))
+    }
+    pub fn physical_device(&self) -> vk::PhysicalDevice { self.pdev }
+    pub fn memory_type(&self, k: Kind) -> Option<u32> { self.types[k.index()] }
+    pub fn has_kind(&self, k: Kind) -> bool { self.types[k.index()].is_some() }
+    /// Returns a snapshot of allocation, lookup, and sparse-bind counters.
+    pub fn stats(&self) -> Stats {
+        let mut s = lockwait::lock(&self.state).unwrap().stats;
+        let pb = lockwait::lock(&self.order.pending).unwrap();
+        s.bind_flushes = pb.bind_flushes;
+        s.binds_queued = pb.binds_queued;
+        s.binds_sent = pb.binds_sent;
+        Stats { lookup_busy: self.lookup.busy_answers(), ..s }
+    }
+    pub fn lookup_table(&self) -> &Lookup { &self.lookup }
+
+    pub(crate) fn log(&self, s: &str) { (self.cfg.log)(s) }
+
+    /// Returns the heap budget and `held`/`used` byte counts for `kind`.
+    pub fn budget(&self, kind: Kind) -> Budget {
+        let mut b = self.heap_budget(kind);
+        b.held = self.held[kind.index()].load(Relaxed);
+        b.used = self.used[kind.index()].load(Relaxed);
+        b
+    }
+
+    fn heap_budget(&self, kind: Kind) -> Budget {
+        unsafe {
+            let h = self.heaps[kind.index()] as usize;
+            let mut bud = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+            let mut p2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut bud);
+            self.instance.get_physical_device_memory_properties2(self.pdev, &mut p2);
+            let size = p2.memory_properties.memory_heaps[h].size;
+            if self.has_budget {
+                Budget { heap_size: size, heap_budget: bud.heap_budget[h], heap_usage: bud.heap_usage[h], ..Default::default() }
+            } else {
+                Budget { heap_size: size, heap_budget: size, heap_usage: 0, ..Default::default() }
+            }
+        }
+    }
+
+    /// Would one more buffer object of `size` fit the policy for `kind` (accounting for
+    /// `pending` bytes already allocated outside `state` and not yet entered into `held`)?
+    pub(crate) fn can_grow_pending(&self, kind: Kind, size: u64, pending: u64) -> bool {
+        if kind != Kind::Vram { return true; }
+        if let Some(l) = self.cfg.vram_limit {
+            if self.held[0].load(Relaxed) + pending + size > l { return false; }
+        }
+        let b = self.heap_budget(kind);
+        b.heap_budget.saturating_sub(b.heap_usage) >= size + self.cfg.vram_headroom
+    }
+
+    pub(crate) fn can_grow(&self, kind: Kind, size: u64) -> bool {
+        self.can_grow_pending(kind, size, 0)
+    }
+}
+
+impl Drop for Memory {
+    fn drop(&mut self) {
+        unsafe {
+            let mut st = lockwait::lock(&self.state).unwrap();
+            for (&s, m) in st.maps.iter() { os::map_none(s, m.len); }
+            // Queued binds name the windows and chunks: they run (or are dropped) before those go.
+            {
+                let mut pb = lockwait::lock(&self.order.pending).unwrap();
+                pb.pending.clear();
+                pb.pending_ranges.clear();
+            }
+            self.drop_unsent(); self.set_reader_timeline(vk::Semaphore::null()); self.set_async_reader_timeline(vk::Semaphore::null());
+            self.device.device_wait_idle().ok();
+            let ids: Vec<u32> = st.chunks.keys().copied().collect();
+            for id in ids { self.destroy_chunk(&mut st, id); }
+            self.device.device_wait_idle().ok();
+            self.reap_all();
+            for (_, w) in st.windows.drain() { self.device.destroy_buffer(w.buffer, None); }
+            self.order.destroy(&self.device);
+            drop(st);
+            self.device.destroy_device(None);
+            bindlog::detach(&self.instance);
+            self.instance.destroy_instance(None);
+        }
+    }
+}

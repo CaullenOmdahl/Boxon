@@ -9,7 +9,7 @@
 //! What is recorded while it runs, by every thread:
 //! - spans of ours ([`span`]): the title's calls, the submitting thread's
 //!   stages, the relay's, the pools' jobs, texture and streaming work;
-//! - waits and the wake-ups that end them ([`hooks`]): the functions the
+//! - waits and the wake-ups that end them (`hooks`): the functions the
 //!   title's threads wait with (its imports are bound to wrappers) and those
 //!   our own code does (the entries of our own import table: every contended
 //!   lock, condition and park of the standard library is a `WaitOnAddress`),
