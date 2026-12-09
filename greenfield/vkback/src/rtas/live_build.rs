@@ -170,6 +170,7 @@ pub(crate) struct LiveRtasState {
     used_blas_scratch: crate::fx::HashSet<u64>,
     compact_query_pool: vk::QueryPool,
     free_compact_queries: Vec<u32>,
+    pending_prop_writes: Vec<(vk::AccelerationStructureKHR, u32)>,
     pending_compacts: Vec<PendingCompact>,
     pub(crate) stats: LiveBuildStats,
 }
@@ -205,6 +206,27 @@ fn take_ready_ring_buf<T>(
         }
     }
     None
+}
+
+/// Groups `(accel, query_idx)` pairs into sorted contiguous query-index runs `(first_q, accels)`
+/// so static BLAS compaction property writes can issue one barrier + batched `cmd_reset_query_pool`
+/// / `cmd_write_acceleration_structures_properties` calls (#196).
+fn coalesce_prop_write_runs(
+    items: &[(vk::AccelerationStructureKHR, u32)],
+) -> Vec<(u32, Vec<vk::AccelerationStructureKHR>)> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let mut sorted = items.to_vec();
+    sorted.sort_unstable_by_key(|&(_, q)| q);
+    let mut runs: Vec<(u32, Vec<vk::AccelerationStructureKHR>)> = Vec::new();
+    for (accel, q) in sorted {
+        match runs.last_mut() {
+            Some((first, v)) if *first + v.len() as u32 == q => v.push(accel),
+            _ => runs.push((q, vec![accel])),
+        }
+    }
+    runs
 }
 
 impl LiveRtasState {
@@ -563,6 +585,7 @@ impl LiveRtasState {
             self.compact_query_pool = vk::QueryPool::null();
         }
         self.free_compact_queries.clear();
+        self.pending_prop_writes.clear();
         self.pending_compacts.clear();
         self.free_ranges.clear();
         self.guest_blas_alias.clear();
@@ -790,30 +813,21 @@ impl VulkanBackend {
             .dst_acceleration_structure(accel)
             .scratch_data(vk::DeviceOrHostAddressKHR { device_address: scratch_addr });
 
+        // INVARIANT (#196): Static BLAS builds use disjoint scratch slices and defer their
+        // `cmd_write_acceleration_structures_properties` to `flush_blas_prop_writes()` (called
+        // before TLAS build and in `take_setup()`) so all BLAS builds in a setup batch run in
+        // parallel behind one shared `scratch_uav_barrier()`.
         let compact_query = if !is_dynamic {
             self.rtas.live.ensure_compact_query_pool(&self.d)
         } else {
             None
         };
-        let has_compact = compact_query.is_some();
         if self.record_setup(|d, cb| unsafe {
             if scratch_wrapped {
                 let b = [crate::rtas::scratch_uav_barrier()];
                 d.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&b));
             }
             accel_fn.cmd_build_acceleration_structures(cb, std::slice::from_ref(&build_info), &[&vk_ranges]);
-            if let Some((qpool, q_idx)) = compact_query {
-                let b = [crate::rtas::scratch_uav_barrier()];
-                d.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&b));
-                d.dev.cmd_reset_query_pool(cb, qpool, q_idx, 1);
-                accel_fn.cmd_write_acceleration_structures_properties(
-                    cb,
-                    &[accel],
-                    vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR,
-                    qpool,
-                    q_idx,
-                );
-            }
         }).is_err() {
             if let Some((_, q_idx)) = compact_query {
                 self.rtas.live.free_compact_queries.push(q_idx);
@@ -821,8 +835,9 @@ impl VulkanBackend {
             unsafe { accel_fn.destroy_acceleration_structure(accel, None) };
             return;
         }
-        self.rtas.live.blas_builds_pending_barrier = !has_compact;
+        self.rtas.live.blas_builds_pending_barrier = true;
         if let Some((_, q_idx)) = compact_query {
+            self.rtas.live.pending_prop_writes.push((accel, q_idx));
             self.rtas.live.pending_compacts.push(PendingCompact {
                 dst_va,
                 orig_accel: accel,
@@ -848,6 +863,39 @@ impl VulkanBackend {
         }
     }
 
+    /// Flushes deferred static BLAS compaction-size property queries behind one shared
+    /// `scratch_uav_barrier()` so queued BLAS builds execute in parallel rather than serially.
+    pub(crate) fn flush_blas_prop_writes(&mut self) {
+        if self.rtas.live.pending_prop_writes.is_empty() {
+            return;
+        }
+        let writes = std::mem::take(&mut self.rtas.live.pending_prop_writes);
+        let qpool = self.rtas.live.compact_query_pool;
+        let Some(accel_fn) = self.accel_fn.clone() else {
+            return;
+        };
+        if qpool == vk::QueryPool::null() {
+            return;
+        }
+        let runs = coalesce_prop_write_runs(&writes);
+        if self.record_setup(|d, cb| unsafe {
+            let b = [crate::rtas::scratch_uav_barrier()];
+            d.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&b));
+            for (first_q, accels) in &runs {
+                d.dev.cmd_reset_query_pool(cb, qpool, *first_q, accels.len() as u32);
+                accel_fn.cmd_write_acceleration_structures_properties(
+                    cb,
+                    accels,
+                    vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR,
+                    qpool,
+                    *first_q,
+                );
+            }
+        }).is_ok() {
+            self.rtas.live.blas_builds_pending_barrier = false;
+        }
+    }
+
     fn drain_blas_compactions_with(&mut self, completed: u64) {
         if self.rtas.live.pending_compacts.is_empty()
             || self.rtas.live.compact_query_pool == vk::QueryPool::null()
@@ -860,6 +908,7 @@ impl VulkanBackend {
         let pending = std::mem::take(&mut self.rtas.live.pending_compacts);
         let mut remaining = Vec::new();
         let mut drained = 0usize;
+        let mut batch = Vec::new();
 
         for p in pending {
             if p.ready_serial > completed || drained >= COMPACT_DRAIN_BUDGET {
@@ -921,50 +970,60 @@ impl VulkanBackend {
             let addr_info = vk::AccelerationStructureDeviceAddressInfoKHR::default()
                 .acceleration_structure(compact_accel);
             let compact_da = unsafe { accel_fn.get_acceleration_structure_device_address(&addr_info) };
+            batch.push((p, compact_accel, compact_da, slab_buf, offset, capacity));
+        }
+
+        if !batch.is_empty() {
             let copy_ok = self.record_setup(|d, cb| unsafe {
-                let copy_info = vk::CopyAccelerationStructureInfoKHR::default()
-                    .src(p.orig_accel)
-                    .dst(compact_accel)
-                    .mode(vk::CopyAccelerationStructureModeKHR::COMPACT);
+                for &(ref p, compact_accel, ..) in &batch {
+                    let copy_info = vk::CopyAccelerationStructureInfoKHR::default()
+                        .src(p.orig_accel)
+                        .dst(compact_accel)
+                        .mode(vk::CopyAccelerationStructureModeKHR::COMPACT);
+                    accel_fn.cmd_copy_acceleration_structure(cb, &copy_info);
+                }
                 let barrier = [crate::rtas::scratch_uav_barrier()];
                 let dep = vk::DependencyInfo::default().memory_barriers(&barrier);
-                accel_fn.cmd_copy_acceleration_structure(cb, &copy_info);
                 d.dev.cmd_pipeline_barrier2(cb, &dep);
             });
             if copy_ok.is_err() {
-                unsafe { accel_fn.destroy_acceleration_structure(compact_accel, None) };
-                self.rtas.live.free_ranges.push((completed, slab_buf, offset, capacity));
-                continue;
-            }
-            let Some(old) = self.rtas.live.guest_blas.get_mut(&p.dst_va) else {
-                unsafe { accel_fn.destroy_acceleration_structure(compact_accel, None) };
-                self.rtas.live.free_ranges.push((completed, slab_buf, offset, capacity));
-                continue;
-            };
-            let last_used_frame = old.last_used_frame;
-            let geom_sig = old.geom_sig;
-            let is_static = old.is_static;
-            let old_entry = std::mem::replace(
-                old,
-                LiveAsHandle {
-                    accel: compact_accel,
-                    device_address: compact_da,
-                    slab_buf,
-                    offset,
-                    capacity,
-                    last_used_frame,
-                    geom_sig,
-                    is_static,
-                },
-            );
-            for (_, da) in self.rtas.live.guest_blas_alias.values_mut() {
-                if *da == p.orig_da {
-                    *da = compact_da;
+                for (_, compact_accel, _, slab_buf, offset, capacity) in batch {
+                    unsafe { accel_fn.destroy_acceleration_structure(compact_accel, None) };
+                    self.rtas.live.free_ranges.push((completed, slab_buf, offset, capacity));
+                }
+            } else {
+                for (p, compact_accel, compact_da, slab_buf, offset, capacity) in batch {
+                    let Some(old) = self.rtas.live.guest_blas.get_mut(&p.dst_va) else {
+                        unsafe { accel_fn.destroy_acceleration_structure(compact_accel, None) };
+                        self.rtas.live.free_ranges.push((completed, slab_buf, offset, capacity));
+                        continue;
+                    };
+                    let last_used_frame = old.last_used_frame;
+                    let geom_sig = old.geom_sig;
+                    let is_static = old.is_static;
+                    let old_entry = std::mem::replace(
+                        old,
+                        LiveAsHandle {
+                            accel: compact_accel,
+                            device_address: compact_da,
+                            slab_buf,
+                            offset,
+                            capacity,
+                            last_used_frame,
+                            geom_sig,
+                            is_static,
+                        },
+                    );
+                    for (_, da) in self.rtas.live.guest_blas_alias.values_mut() {
+                        if *da == p.orig_da {
+                            *da = compact_da;
+                        }
+                    }
+                    let retire = self.serial + if self.rtas.live.is_blas_pinned(p.orig_da) { RETIRE_SERIAL_MARGIN } else { 2 };
+                    self.rtas.queue_retire(retire, old_entry.accel, vk::Buffer::null(), vk::DeviceMemory::null());
+                    self.rtas.live.free_ranges.push((retire, old_entry.slab_buf, old_entry.offset, old_entry.capacity));
                 }
             }
-            let retire = self.serial + if self.rtas.live.is_blas_pinned(p.orig_da) { RETIRE_SERIAL_MARGIN } else { 2 };
-            self.rtas.queue_retire(retire, old_entry.accel, vk::Buffer::null(), vk::DeviceMemory::null());
-            self.rtas.live.free_ranges.push((retire, old_entry.slab_buf, old_entry.offset, old_entry.capacity));
         }
 
         self.rtas.live.pending_compacts.extend(remaining);
@@ -1179,6 +1238,7 @@ impl VulkanBackend {
             .dst_acceleration_structure(tlas_accel)
             .scratch_data(vk::DeviceOrHostAddressKHR { device_address: scratch_addr });
 
+        self.flush_blas_prop_writes();
         let blas_or_scratch_barrier = self.rtas.live.blas_builds_pending_barrier || scratch_wrapped;
         let need_pre_barrier = blas_or_scratch_barrier || reused_tlas_slot;
         if self.record_setup(|d, cb| unsafe {
@@ -1603,5 +1663,17 @@ mod tests {
             take_ready_ring_buf(&mut pool, 15, 32, &mut retired, |x| x.1),
             Some((2, 64))
         );
+    }
+
+    #[test]
+    fn coalesce_prop_write_runs_groups_contiguous_and_splits_gaps() {
+        use ash::vk::Handle;
+        let a1 = vk::AccelerationStructureKHR::from_raw(1);
+        let a2 = vk::AccelerationStructureKHR::from_raw(2);
+        let a3 = vk::AccelerationStructureKHR::from_raw(3);
+        let a4 = vk::AccelerationStructureKHR::from_raw(4);
+        assert!(coalesce_prop_write_runs(&[]).is_empty());
+        let runs = coalesce_prop_write_runs(&[(a3, 5), (a1, 1), (a2, 2), (a4, 6)]);
+        assert_eq!(runs, vec![(1, vec![a1, a2]), (5, vec![a3, a4])]);
     }
 }

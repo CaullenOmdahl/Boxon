@@ -62,6 +62,7 @@ impl VulkanBackend {
     /// lists' commands (VKB_REC_THREADS), the same commands in the same order. It was the A/B switch
     /// `VKB_FILL_TAPE`, removed in the merge (rule 28; image-create ABBA: take_setup 15-16 against 423-460 ms).
     pub(crate) fn take_setup(&mut self) -> Option<(Vec<vk::CommandBuffer>, Vec<Buf>)> {
+        self.flush_blas_prop_writes();
         self.flush_pending_img_barriers().ok()?;
         if self.setup.is_none() && self.setup_fills.is_empty() {
             return None;
