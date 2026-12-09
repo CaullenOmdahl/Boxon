@@ -6,6 +6,7 @@ Living architecture reference, behavioral obligation ledger, and diagnosis playb
 
 ## Wiki Index
 
+- **[Target Abstractions & Refactor Blueprint](abstractions.md)** — Synthesized 8-domain architecture map, immediate lowering/bridge bugs surfaced during audit, combined refactor slices (`#185`–`#190`, `#194`–`#207`), and differential parity test plans.
 - **[Obligation & Invariant Ledger](obligations.md)** — Cross-crate wire contracts and numbered behavioral obligations (`O1`–`O12`) that must survive every optimization and refactor, each linked to its `// INVARIANT (<issue>):` anchor and mechanical test.
 - **[Active Unknowns Ledger](unknowns.md)** — Unresolved rendering/behavior defects (`#207`, `#201`), ruled-out hypotheses, and next falsifiable experiments so dead ends are never re-run.
 - **[Diagnosis & Visual Gates Playbook](diagnosis-and-visual-gates.md)** — Required workflow for isolating shader, descriptor, residency, and visual bugs using `smoke-gate.sh`, `shot.gpuprof`, `shot.texcheck`, and `vk-store`.
@@ -23,6 +24,8 @@ Living architecture reference, behavioral obligation ledger, and diagnosis playb
 
 ## Active Refactor Roadmap (`#185`–`#190`)
 
-1. **Slice 1 (`#189`, `#187`, `#190`):** Deduplicate forked shader/HLE code, prune settled/dead env toggles from `greenfield/tools/policy/toggles.txt`, unify workspace lockfiles, and eliminate dead-code warnings.
-2. **Slice 2 (`#185`, `#186`):** Consolidate the 4 descriptor-slot resolution paths onto a single `SlotResolvePlan` core and unify the 3 command-list decode/replay engines, verified with differential parity tests *before* deleting legacy paths.
+Detailed target designs, invariants, and differential parity suites for every domain live in [Target Abstractions & Refactor Blueprint](abstractions.md).
+
+1. **Slice 1 (`#189`, `#187`, `#190`):** Deduplicate forked shader/HLE code, prune settled/dead env toggles from `greenfield/tools/policy/toggles.txt`, unify lockfiles, and eliminate dead-code warnings.
+2. **Slice 2 (`#185`, `#186`):** Consolidate the 4 descriptor-slot resolution paths onto a single `SlotResolvePlan` core and unify the 3 command-list engines, verified with differential parity tests *before* deleting legacy paths.
 3. **Slice 3 (`#188`):** Decompose `greenfield/vkshader/src/emit/lower.rs` and `VulkanBackend` (`greenfield/vkback/src/lib.rs`) into cohesive modules with full `//!` / `///` rustdoc coverage.
