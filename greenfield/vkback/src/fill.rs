@@ -108,9 +108,9 @@ const ZERO_PIECE: u64 = u64::MAX;
 /// read from it in pieces of at most this length.
 const ZERO_BYTES: u64 = 16 << 20;
 
-/// Cached `umem` piece & backing ranges for a texture fill (`gaps == 0` or partial `0 < gaps < tiled_bytes`),
-/// invalidated automatically whenever `umem::Memory::map_gen()`, image, address, or `tiled_bytes` changes.
-#[derive(Clone)]
+/// Cached `umem` piece, backing, and relative byte-run copy ranges for a texture fill
+/// (`gaps == 0` or partial `0 < gaps < tiled_bytes`), invalidated automatically whenever
+/// `umem::Memory::map_gen()`, image, address, or `tiled_bytes` changes.
 pub(crate) struct CachedFillPlan {
     image: vk::Image,
     address: u64,
@@ -119,8 +119,20 @@ pub(crate) struct CachedFillPlan {
     gaps: u64,
     partial_shape: usize,
     partial_min_lod: Option<u32>,
-    pieces: Vec<(u64, u64, u64)>,
-    backing: Vec<(u64, u64)>,
+    pieces: std::sync::Arc<[(u64, u64, u64)]>,
+    backing: std::sync::Arc<[(u64, u64)]>,
+    byte_copies_rel: Option<std::sync::Arc<[(vk::Buffer, u64, u64, u64)]>>,
+}
+
+/// Materializes cached relative byte-run copies `(src_buf, src_off, rel_dst_off, size)` against
+/// `lin_off`, avoiding per-refill `umem::locate_span` lookups on cache hits.
+#[inline]
+fn materialize_byte_copies(rel: &[(vk::Buffer, u64, u64, u64)], lin_off: u64) -> Vec<(vk::Buffer, vk::BufferCopy)> {
+    rel.iter()
+        .map(|&(buf, src_offset, dst_rel, size)| {
+            (buf, vk::BufferCopy { src_offset, dst_offset: lin_off + dst_rel, size })
+        })
+        .collect()
 }
 
 impl CachedFillPlan {
@@ -167,11 +179,11 @@ fn reconcile_partial_min_lod_map(map: &mut std::collections::HashMap<vk::Image, 
 /// (`detile_rows.comp`), plus per-texture cached fill plans keyed by `umem` mapping generation.
 #[derive(Default)]
 pub(crate) struct RunCaches {
-    pub(crate) flat: std::collections::HashMap<RunShape, Option<RunSet>>,
+    pub(crate) flat: crate::fx::HashMap<RunShape, Option<RunSet>>,
     /// Row tables: (device address, runs).
-    pub(crate) rows: std::collections::HashMap<RunShape, Option<(u64, u32)>>,
+    pub(crate) rows: crate::fx::HashMap<RunShape, Option<(u64, u32)>>,
     pub(crate) rows_pipe: vk::Pipeline,
-    pub(crate) plan_cache: std::collections::HashMap<u64, CachedFillPlan>,
+    pub(crate) plan_cache: crate::fx::HashMap<u64, std::sync::Arc<CachedFillPlan>>,
     /// The host-visible memory the tables live in, kept for the session as the tables are
     /// (`table_bytes`): blocks the tables are cut from, and tables with a buffer of their own.
     tables: Vec<dev::Buf>,
@@ -182,8 +194,12 @@ pub(crate) struct RunCaches {
 impl RunCaches {
     /// Looks up a cached fill plan for `tex_id` matching `(image, address, tiled_bytes, map_gen)`.
     #[inline]
-    pub(crate) fn lookup_plan(&self, tex_id: Option<u64>, image: vk::Image, address: u64, tiled_bytes: u64, map_gen: u64) -> Option<&CachedFillPlan> {
-        tex_id.filter(|_| map_gen != 0).and_then(|id| self.plan_cache.get(&id)).filter(|c| c.matches(image, address, tiled_bytes, map_gen))
+    pub(crate) fn lookup_plan(&self, tex_id: Option<u64>, image: vk::Image, address: u64, tiled_bytes: u64, map_gen: u64) -> Option<std::sync::Arc<CachedFillPlan>> {
+        tex_id
+            .filter(|_| map_gen != 0)
+            .and_then(|id| self.plan_cache.get(&id))
+            .filter(|c| c.matches(image, address, tiled_bytes, map_gen))
+            .map(std::sync::Arc::clone)
     }
 }
 
@@ -328,7 +344,7 @@ impl VulkanBackend {
                         }
                         return Ok(());
                     }
-                    let pieces = rec[0].pieces.clone();
+                    let pieces = rec[0].pieces.to_vec();
                     let partial = rec[0].partial;
                     let ts = crate::tick::Tick::now();
                     let r = self.gpu_fill_submit(rec);
@@ -430,14 +446,13 @@ impl VulkanBackend {
         // The umem pieces covering the texture (pool views are separate GPU ranges): (title offset, length, device address).
         // Parts umem does not hold are pieces of the zero buffer (`zero_pieces`).
         let map_gen = self.tm.as_ref().map_or(0, |t| t.map_gen());
-        let cached = self.runs.lookup_plan(tex_id, img.image, address, tiled_bytes, map_gen).cloned();
-        let mut pieces = vec![];
+        let cached_plan = self.runs.lookup_plan(tex_id, img.image, address, tiled_bytes, map_gen);
+        let mut miss_pieces = vec![];
         let mut gaps = 0u64;
         let tl = crate::tick::Tick::now();
         let mut cache_miss_plan = None;
-        let cached_backing = if let Some(c) = cached {
+        let cached_backing = if let Some(c) = cached_plan.as_deref() {
             crate::maporder::check(address, tiled_bytes);
-            pieces = c.pieces;
             gaps = c.gaps;
             // INVARIANT (#199): On a cached hit (`gaps == 0` or `0 < gaps < tiled_bytes`), `c.pieces` is
             // already post-`zero_pieces`; `gaps > 0` must reconcile `partial_min_lod` (bumping `tex_epoch`
@@ -452,7 +467,7 @@ impl VulkanBackend {
             } else {
                 self.reconcile_partial_min_lod(img.image, tex_id, None);
             }
-            Some(c.backing)
+            Some(std::sync::Arc::clone(&c.backing))
         } else {
             let Some(tm) = self.tm.as_ref() else { return Ok(Prepared::Never) };
             // The fill reads these bytes for the work being recorded (map-order counter).
@@ -465,9 +480,9 @@ impl VulkanBackend {
                     let next = (((address + at) / crate::texwatch::PAGE + 1) * crate::texwatch::PAGE - address).min(tiled_bytes);
                     gap.get_or_insert(at);
                     gaps += next - at;
-                    match pieces.last_mut() {
+                    match miss_pieces.last_mut() {
                         Some((s, n, ZERO_PIECE)) if *s + *n == at => *n += next - at,
-                        _ => pieces.push((at, next - at, ZERO_PIECE)),
+                        _ => miss_pieces.push((at, next - at, ZERO_PIECE)),
                     }
                     at = next;
                     continue;
@@ -475,9 +490,9 @@ impl VulkanBackend {
                 let len = l.remaining.min(tiled_bytes - at);
                 // Pool views are 64 KiB mappings each, but usually continue on the device: one
                 // piece then (the runs cached by shape, no runs split and uploaded per piece).
-                match pieces.last_mut() {
+                match miss_pieces.last_mut() {
                     Some((s, n, d)) if *d != ZERO_PIECE && *s + *n == at && *d + *n == l.device_address => *n += len,
-                    _ => pieces.push((at, len, l.device_address)),
+                    _ => miss_pieces.push((at, len, l.device_address)),
                 }
                 at += len;
             }
@@ -507,24 +522,25 @@ impl VulkanBackend {
             let (partial_shape_idx, partial_min_lod) = if gaps > 0 {
                 // Row 5 question (user): which levels a partly mapped texture lacks (only its largest levels, as a title
                 // streaming a chain in from its small levels; or a smaller level too) (`Life::partial_shape`).
-                let shape = partial_shape(info, &pieces);
+                let shape = partial_shape(info, &miss_pieces);
                 self.life.partial_shape[shape] += 1;
-                let new_lod = first_mapped_mip(info, &pieces).filter(|&m| m > 0);
+                let new_lod = first_mapped_mip(info, &miss_pieces).filter(|&m| m > 0);
                 self.reconcile_partial_min_lod(img.image, tex_id, new_lod);
-                pieces = self.zero_pieces(pieces)?;
+                miss_pieces = self.zero_pieces(miss_pieces)?;
                 (shape, new_lod)
             } else {
                 self.reconcile_partial_min_lod(img.image, tex_id, None);
                 (0, None)
             };
             cache_miss_plan = should_cache_fill_plan(map_gen, gaps, tiled_bytes).then(|| MissPlan {
-                pieces: pieces.clone(),
+                pieces: miss_pieces.clone(),
                 gaps,
                 partial_shape: partial_shape_idx,
                 partial_min_lod,
             });
             None
         };
+        let pieces: &[(u64, u64, u64)] = cached_plan.as_deref().map_or(miss_pieces.as_slice(), |c| &c.pieces);
         self.pf("fill:   of which umem pieces (locate per piece)", tl);
         // The runs depend only on the texture's shape: one GPU buffer of them per shape, kept, for
         // textures in one umem piece (most); textures over several pieces split them each time.
@@ -535,7 +551,7 @@ impl VulkanBackend {
         // table of O(width + height) per shape instead of one entry per run (`detile_rows.comp`).
         // A shape it does not take (runs off 4 bytes: the small levels of 1- and 2-byte formats;
         // XOR modes; offsets past 32 bits) falls through to the flat runs and their byte runs.
-        let rows = if self.runs.rows_pipe != vk::Pipeline::null() && matches!(pieces[..], [(0, _, _)]) { self.row_table(shape, info, address)? } else { None };
+        let rows = if self.runs.rows_pipe != vk::Pipeline::null() && matches!(pieces, [(0, _, _)]) { self.row_table(shape, info, address)? } else { None };
         if rows.is_none() && !self.runs.flat.contains_key(&shape) {
             let runs = match info.detile_runs() {
                 Ok(r) if !r.is_empty() && !r.iter().any(|r| r[1] >= 1 << 32 || r[0] >= 1 << 32) => r,
@@ -615,7 +631,7 @@ impl VulkanBackend {
             }
         };
         let mut dispatches = vec![];
-        if let (Some((tb_addr, count)), [(0, _, dev_addr)]) = (rows, &pieces[..]) {
+        if let (Some((tb_addr, count)), [(0, _, dev_addr)]) = (rows, pieces) {
             let mut pc = [0u8; 32];
             pc[..8].copy_from_slice(&dev_addr.to_le_bytes());
             pc[8..16].copy_from_slice(&lin_addr.to_le_bytes());
@@ -623,14 +639,14 @@ impl VulkanBackend {
             pc[24..28].copy_from_slice(&count.to_le_bytes());
             dispatches.push((self.runs.rows_pipe, pc, count));
             // No byte runs: the row table only takes shapes with every run on 4 bytes.
-            return Ok(self.finish_fill(img, info, tex_id, address, tiled_bytes, map_gen, cache_miss_plan, cached_backing, dispatches, vec![], lin_buf, lin_off, lin_len, rec, gaps > 0));
+            return Ok(self.finish_fill(img, info, tex_id, address, tiled_bytes, map_gen, cache_miss_plan, cached_backing, None, dispatches, vec![], lin_buf, lin_off, lin_len, rec, gaps > 0));
         }
         // (A shape refused above, at this call or an earlier one: counted there.)
         let Some(Some(set)) = self.runs.flat.get(&shape) else { return Ok(Prepared::Never) };
         let (rb_addr, n_all, runs, bytes_runs) = (set.buf.unwrap_or(0), set.runs.len() as u32, &set.runs, std::sync::Arc::clone(&set.bytes));
         if n_all == 0 {
             // Byte runs only (a texture of the small levels alone).
-        } else if let [(0, _, dev_addr)] = pieces[..] {
+        } else if let [(0, _, dev_addr)] = *pieces {
             let mut pc = [0u8; 32];
             pc[..8].copy_from_slice(&dev_addr.to_le_bytes());
             pc[8..16].copy_from_slice(&lin_addr.to_le_bytes());
@@ -640,14 +656,22 @@ impl VulkanBackend {
         }
         let runs = if dispatches.is_empty() { Some(std::sync::Arc::clone(runs)) } else { None };
         // The byte runs as buffer copies from the umem buffer behind each (few: the small levels).
-        let mut byte_copies = Vec::with_capacity(bytes_runs.len());
-        if !bytes_runs.is_empty() {
+        let mut byte_copies = Vec::new();
+        let mut byte_copies_rel: Option<std::sync::Arc<[(vk::Buffer, u64, u64, u64)]>> = None;
+        if let Some(rel) = cached_plan.as_deref().and_then(|c| c.byte_copies_rel.as_deref()) {
+            // INVARIANT (#199): `byte_copies_rel` is invalidated alongside `pieces`/`backing` via
+            // `map_gen` in `CachedFillPlan`, and `fill_zeros` lives until `Drop`; only `lin_off` varies.
+            byte_copies = materialize_byte_copies(rel, lin_off);
+        } else if !bytes_runs.is_empty() {
             let Some(tm) = self.tm.as_ref() else { return Ok(Prepared::Never) };
+            byte_copies.reserve(bytes_runs.len());
+            let mut rel = Vec::with_capacity(bytes_runs.len());
             for [t, l, n] in bytes_runs.iter().copied() {
                 // A byte run in a part not mapped (a partial fill): zeros from the zero buffer.
                 if gaps > 0 && tm.locate(address + t).is_none() && tm.locate(address + t + n - 1).is_none() {
                     let Some(z) = self.fill_zeros.as_ref() else { return Ok(Prepared::Never) };
                     byte_copies.push((z.buf, vk::BufferCopy { src_offset: 0, dst_offset: lin_off + l, size: n }));
+                    rel.push((z.buf, 0, l, n));
                     continue;
                 }
                 let Some(g) = tm.locate_span(address + t, n).filter(|g| g.remaining >= n) else {
@@ -656,11 +680,15 @@ impl VulkanBackend {
                     return Ok(Prepared::NotNow(self.tm.as_ref().map_or(vec![], |t| t.backing_held(address, tiled_bytes))));
                 };
                 byte_copies.push((g.buffer, vk::BufferCopy { src_offset: g.offset, dst_offset: lin_off + l, size: n }));
+                rel.push((g.buffer, g.offset, l, n));
+            }
+            if !rel.is_empty() {
+                byte_copies_rel = Some(std::sync::Arc::from(rel));
             }
         }
         if let Some(runs) = runs.as_deref() {
             let mut words: Vec<u32> = Vec::new();
-            for &(start, len, dev_addr) in &pieces {
+            for &(start, len, dev_addr) in pieces {
                 // Runs inside this piece, split at its edges; offsets made relative to the piece.
                 let end = start + len;
                 words.clear();
@@ -700,12 +728,12 @@ impl VulkanBackend {
             dispatches.push((self.detile.0, pc, (words.len() / 3) as u32));
             }
         }
-        Ok(self.finish_fill(img, info, tex_id, address, tiled_bytes, map_gen, cache_miss_plan, cached_backing, dispatches, byte_copies, lin_buf, lin_off, lin_len, rec, gaps > 0))
+        Ok(self.finish_fill(img, info, tex_id, address, tiled_bytes, map_gen, cache_miss_plan, cached_backing, byte_copies_rel, dispatches, byte_copies, lin_buf, lin_off, lin_len, rec, gaps > 0))
     }
 
     /// The fill's image copies and write-matching ranges, after its dispatches and byte copies.
     #[allow(clippy::too_many_arguments)]
-    fn finish_fill(&mut self, img: &Img, info: &frame::texture::TextureInfo, tex_id: Option<u64>, address: u64, tiled_bytes: u64, map_gen: u64, cache_miss_plan: Option<MissPlan>, cached_backing: Option<Vec<(u64, u64)>>, dispatches: Vec<(vk::Pipeline, [u8; 32], u32)>, byte_copies: Vec<(vk::Buffer, vk::BufferCopy)>, lin_buf: vk::Buffer, lin_off: u64, lin_len: u64, rec: &mut Vec<FillWork>, partial: bool) -> Prepared {
+    fn finish_fill(&mut self, img: &Img, info: &frame::texture::TextureInfo, tex_id: Option<u64>, address: u64, tiled_bytes: u64, map_gen: u64, cache_miss_plan: Option<MissPlan>, cached_backing: Option<std::sync::Arc<[(u64, u64)]>>, byte_copies_rel: Option<std::sync::Arc<[(vk::Buffer, u64, u64, u64)]>>, dispatches: Vec<(vk::Pipeline, [u8; 32], u32)>, byte_copies: Vec<(vk::Buffer, vk::BufferCopy)>, lin_buf: vk::Buffer, lin_off: u64, lin_len: u64, rec: &mut Vec<FillWork>, partial: bool) -> Prepared {
         let aspect = aspect_of(img.fmt, false);
         let regions: Vec<_> = info
             .subresources
@@ -722,13 +750,14 @@ impl VulkanBackend {
         // same pages shares; the dispatches' device addresses are one per view in sparse-window mode.
         let tb = crate::tick::Tick::now();
         // (A partial fill: the parts that are mapped.)
-        let pieces = cached_backing.unwrap_or_else(|| {
-            if partial {
+        let pieces: std::sync::Arc<[(u64, u64)]> = cached_backing.unwrap_or_else(|| {
+            let v = if partial {
                 self.tm.as_ref().map(|t| t.backing_held(address, tiled_bytes))
             } else {
                 self.tm.as_ref().and_then(|t| t.backing_ranges(address, tiled_bytes))
             }
-            .unwrap_or_default()
+            .unwrap_or_default();
+            std::sync::Arc::from(v)
         });
         if let (Some(id), Some(plan)) = (tex_id.filter(|_| map_gen != 0), cache_miss_plan) {
             // INVARIANT (#199): `CachedFillPlan` caches both fully-mapped (`gaps == 0`) and partial
@@ -737,7 +766,7 @@ impl VulkanBackend {
             // until `Drop` so cached post-`zero_pieces` device addresses remain valid across hits.
             self.runs.plan_cache.insert(
                 id,
-                CachedFillPlan {
+                std::sync::Arc::new(CachedFillPlan {
                     image: img.image,
                     address,
                     tiled_bytes,
@@ -745,9 +774,10 @@ impl VulkanBackend {
                     gaps: plan.gaps,
                     partial_shape: plan.partial_shape,
                     partial_min_lod: plan.partial_min_lod,
-                    pieces: plan.pieces,
-                    backing: pieces.clone(),
-                },
+                    pieces: std::sync::Arc::from(plan.pieces),
+                    backing: std::sync::Arc::clone(&pieces),
+                    byte_copies_rel,
+                }),
             );
         }
         self.pf("fill:   of which backing ranges (umem)", tb);
@@ -1272,7 +1302,7 @@ mod tests {
                 lin: lin.buf,
                 image: vk::Image::null(),
                 regions: vec![],
-                pieces: vec![],
+                pieces: std::sync::Arc::from([]),
                 lin_off: 0,
                 bytes: want.len() as u64,
                 partial: false,
@@ -1299,7 +1329,7 @@ mod tests {
                 }
                 pc[16..24].copy_from_slice(&tb.addr.to_le_bytes());
                 pc[24..28].copy_from_slice(&count.to_le_bytes());
-                let work = [FillWork { dispatches: vec![(detile.2, pc, count)], byte_copies: vec![], lin: lin.buf, image: vk::Image::null(), regions: vec![], pieces: vec![], lin_off: 0, bytes: want.len() as u64, partial: false, sampled: false }];
+                let work = [FillWork { dispatches: vec![(detile.2, pc, count)], byte_copies: vec![], lin: lin.buf, image: vk::Image::null(), regions: vec![], pieces: std::sync::Arc::from([]), lin_off: 0, bytes: want.len() as u64, partial: false, sampled: false }];
                 d.one_shot(|cb| unsafe {
                     record_detile(&d, detile.1, cb, &work);
                     let b = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
@@ -1375,7 +1405,7 @@ mod tests {
         // Full fill (`gaps == 0`) caches and hits at matching `map_gen`.
         runs.plan_cache.insert(
             1,
-            CachedFillPlan {
+            std::sync::Arc::new(CachedFillPlan {
                 image: img,
                 address: addr,
                 tiled_bytes,
@@ -1383,15 +1413,16 @@ mod tests {
                 gaps: 0,
                 partial_shape: 0,
                 partial_min_lod: None,
-                pieces: vec![(0, tiled_bytes, 0x9000_0000)],
-                backing: vec![(0x10_0000, tiled_bytes)],
-            },
+                pieces: std::sync::Arc::from([(0, tiled_bytes, 0x9000_0000)]),
+                backing: std::sync::Arc::from([(0x10_0000, tiled_bytes)]),
+                byte_copies_rel: None,
+            }),
         );
         let hit_full = runs.lookup_plan(Some(1), img, addr, tiled_bytes, 5).expect("full plan hits");
         assert_eq!(hit_full.gaps, 0);
         assert_eq!(hit_full.partial_min_lod, None);
-        assert_eq!(hit_full.pieces, vec![(0, tiled_bytes, 0x9000_0000)]);
-        assert_eq!(hit_full.backing, vec![(0x10_0000, tiled_bytes)]);
+        assert_eq!(hit_full.pieces.as_ref(), &[(0, tiled_bytes, 0x9000_0000)]);
+        assert_eq!(hit_full.backing.as_ref(), &[(0x10_0000, tiled_bytes)]);
 
         // Invalidated by `map_gen` change, `map_gen == 0`, `image`, `address`, `tiled_bytes`, or `tex_id`.
         assert!(runs.lookup_plan(Some(1), img, addr, tiled_bytes, 6).is_none());
@@ -1405,7 +1436,7 @@ mod tests {
         let zero_buf_addr = 0xDEAD_0000;
         runs.plan_cache.insert(
             2,
-            CachedFillPlan {
+            std::sync::Arc::new(CachedFillPlan {
                 image: img,
                 address: addr,
                 tiled_bytes,
@@ -1413,17 +1444,33 @@ mod tests {
                 gaps: 0x10000,
                 partial_shape: 0,
                 partial_min_lod: Some(2),
-                pieces: vec![(0, 0x10000, zero_buf_addr), (0x10000, 0x30000, 0x9001_0000)],
-                backing: vec![(0x20_0000, 0x30000)],
-            },
+                pieces: std::sync::Arc::from([(0, 0x10000, zero_buf_addr), (0x10000, 0x30000, 0x9001_0000)]),
+                backing: std::sync::Arc::from([(0x20_0000, 0x30000)]),
+                byte_copies_rel: Some(std::sync::Arc::from([(vk::Buffer::from_raw(0x55), 0x400, 0x80, 64)])),
+            }),
         );
         let hit_partial = runs.lookup_plan(Some(2), img, addr, tiled_bytes, 9).expect("partial plan hits");
         assert_eq!(hit_partial.gaps, 0x10000);
         assert_eq!(hit_partial.partial_shape, 0);
         assert_eq!(hit_partial.partial_min_lod, Some(2));
-        assert_eq!(hit_partial.pieces, vec![(0, 0x10000, zero_buf_addr), (0x10000, 0x30000, 0x9001_0000)]);
-        assert_eq!(hit_partial.backing, vec![(0x20_0000, 0x30000)]);
+        assert_eq!(hit_partial.pieces.as_ref(), &[(0, 0x10000, zero_buf_addr), (0x10000, 0x30000, 0x9001_0000)]);
+        assert_eq!(hit_partial.backing.as_ref(), &[(0x20_0000, 0x30000)]);
+        assert!(hit_partial.byte_copies_rel.is_some());
         assert!(runs.lookup_plan(Some(2), img, addr, tiled_bytes, 10).is_none());
+    }
+
+    #[test]
+    fn materialize_byte_copies_adds_lin_off_without_umem_lookup() {
+        use vk::Handle;
+        let b1 = vk::Buffer::from_raw(0x111);
+        let b2 = vk::Buffer::from_raw(0x222);
+        let rel = [(b1, 0x100, 0x20, 64), (b2, 0x0, 0x80, 16)];
+        let got = materialize_byte_copies(&rel, 0x4000);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].0, b1);
+        assert_eq!((got[0].1.src_offset, got[0].1.dst_offset, got[0].1.size), (0x100, 0x4020, 64));
+        assert_eq!(got[1].0, b2);
+        assert_eq!((got[1].1.src_offset, got[1].1.dst_offset, got[1].1.size), (0x0, 0x4080, 16));
     }
 
     #[test]

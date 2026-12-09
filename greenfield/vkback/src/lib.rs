@@ -137,7 +137,7 @@ struct FillWork {
     image: vk::Image,
     regions: Vec<vk::BufferImageCopy>,
     /// The title memory read, as backing ranges (address, length), for the write matching (`texwatch`).
-    pieces: Vec<(u64, u64)>,
+    pieces: std::sync::Arc<[(u64, u64)]>,
     /// Where the texture's linear contents begin in `lin` (`texcheck`).
     lin_off: u64,
     /// Bytes the fill writes (the setup job's size).
