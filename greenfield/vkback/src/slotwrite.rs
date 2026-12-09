@@ -975,7 +975,7 @@ impl VulkanBackend {
         self.non_null_slots.insert(index);
         self.aside.get_mut().push_buf(descjob::BufJob {
             index,
-            kind,
+            kind: kind as u8,
             cbv,
             twin,
             addr,

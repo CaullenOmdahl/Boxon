@@ -162,9 +162,17 @@ impl VulkanBackend {
                             self.refreshed.1 += info.contents_bytes;
                             self.texw.refresh_bytes += info.contents_bytes;
                             let t1 = crate::tick::Tick::now();
-                            let (pieces, partial) = work.last().map(|w| (w.pieces.clone(), w.partial)).unwrap_or_default();
-                            let held: u64 = pieces.iter().map(|r| r.1).sum();
-                            self.texw.set_dev(id, pieces);
+                            let (held, partial) = match work.last() {
+                                Some(w) => {
+                                    let held: u64 = w.pieces.iter().map(|r| r.1).sum();
+                                    self.texw.set_dev_slice(id, &w.pieces);
+                                    (held, w.partial)
+                                }
+                                None => {
+                                    self.texw.set_dev(id, Vec::new());
+                                    (0, false)
+                                }
+                            };
                             self.pf("tex:  of which watch upkeep (set_dev)", t1);
                             if partial {
                                 let named = self.naming.contains_key(&id);

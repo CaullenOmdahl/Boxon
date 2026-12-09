@@ -1132,9 +1132,11 @@ impl VulkanBackend {
             // An Execute's slots made aside: behind the helper's jobs, in order (`descjob`).
             if self.collecting() {
                 if let Some(sel) = self.sel_of(buf) {
-                    let mut data = [0u8; DESC_MAX];
-                    data[..bytes.len()].copy_from_slice(bytes);
-                    self.desc_job(descjob::Job::Bytes { sel, len: bytes.len() as u8, off, data });
+                    for (i, chunk) in bytes.chunks(descjob::JOB_BYTES_MAX).enumerate() {
+                        let mut data = [0u8; descjob::JOB_BYTES_MAX];
+                        data[..chunk.len()].copy_from_slice(chunk);
+                        self.desc_job(descjob::Job::Bytes { sel, len: chunk.len() as u8, off: off + (i * descjob::JOB_BYTES_MAX) as u64, data });
+                    }
                     return;
                 }
             }

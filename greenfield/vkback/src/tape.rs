@@ -491,7 +491,7 @@ impl WorkerState {
                 return;
             }
             let t = b.tapes[i].lock().unwrap_or_else(|p| p.into_inner()).take();
-            let cb = t.and_then(|t| rec(&t, self));
+            let cb = t.as_ref().and_then(|t| rec(t, self));
             if cb.is_none() {
                 failed.fetch_add(1, Ordering::Relaxed);
             }
@@ -504,6 +504,8 @@ impl WorkerState {
                 *l = 0;
                 b.cv.notify_all();
             }
+            // INVARIANT (#199): Signal b.rem / b.cv before dropping TapeData so heap deallocation stays off vkback-submit's wake path.
+            drop(t);
         }
     }
 
@@ -530,6 +532,9 @@ impl WorkerState {
 
     /// Command buffers of submissions the GPU has finished go back to `free`.
     fn retire(&mut self, f: &Fns, timeline: vk::Semaphore) {
+        if !self.free.is_empty() && self.inflight.len() < 16 {
+            return;
+        }
         let done = unsafe { f.dev.get_semaphore_counter_value(timeline) }.unwrap_or(0);
         while self.inflight.front().is_some_and(|x| x.0 <= done) {
             let (_, cb) = self.inflight.pop_front().unwrap();

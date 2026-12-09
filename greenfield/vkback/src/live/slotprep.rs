@@ -334,7 +334,8 @@ fn record_clear_img_deltas(snap: &SlotPrepSnap<'_>, out: &mut ChunkOut, idx: u32
 
 #[inline(always)]
 pub(super) fn fast_commit_shard(idx: u32) -> usize {
-    ((idx >> 12) as usize) & (COMMIT_SHARDS - 1)
+    // INVARIANT (#197): 32k slots = 8 summary u64s (64B) so each shard owns disjoint SlotBits cache lines.
+    ((idx >> 15) as usize) & (COMMIT_SHARDS - 1)
 }
 
 #[inline(always)]
@@ -469,16 +470,10 @@ fn push_tex_item(
     {
         let shard = (idx as usize) & (crate::descjob::DESC_SHARDS - 1);
         if had_buf && snap.has_strides {
-            sharded[shard].push(crate::descjob::Job::Bytes { sel: 2, len: 4, off: u64::from(idx) * 4, data: [0; crate::DESC_MAX] });
-            sharded[shard].push(crate::descjob::Job::Bytes { sel: 2, len: 8, off: crate::VIEW_ADDRESSES + u64::from(idx) * 8, data: [0; crate::DESC_MAX] });
+            sharded[shard].push(crate::descjob::Job::ZeroStride { index: idx });
         }
         let off = snap.desc_boff[binding] + u64::from(idx) * snap.desc_dsz[binding];
-        sharded[shard].push(crate::descjob::Job::Bytes {
-            sel: 0,
-            len: blob.len as u8,
-            off,
-            data: blob.data,
-        });
+        crate::descjob::Job::push_bytes(&mut sharded[shard], 0, off, &blob.data[..blob.len]);
         let raw_img = ash::vk::Handle::as_raw(image);
         let fast_base = srv
             && !snap.uav_image_slots.contains(idx)
@@ -561,7 +556,7 @@ fn push_buf_job(
     };
     sharded[(idx as usize) & (crate::descjob::DESC_SHARDS - 1)].push(crate::descjob::Job::Buf(
         crate::descjob::BufJob {
-            index: idx, kind, cbv, twin, addr: buf_addr, len, texel, entry: entry_opt, clear_img,
+            index: idx, kind: kind as u8, cbv, twin, addr: buf_addr, len, texel, entry: entry_opt, clear_img,
         },
     ));
     *buf_count += 1;
@@ -1100,12 +1095,7 @@ pub(super) fn prepare_slots_chunk_into(snap: &SlotPrepSnap<'_>, slots: &[SlotRea
                     {
                         let sidx = ((r.addr - h.start) / 16) as u32;
                         if sidx < 2048 {
-                            sharded[(sidx as usize) & (crate::descjob::DESC_SHARDS - 1)].push(crate::descjob::Job::Bytes {
-                                sel: 1,
-                                len: blob.len as u8,
-                                off: u64::from(sidx) * snap.sampler_size,
-                                data: blob.data,
-                            });
+                            crate::descjob::Job::push_bytes(&mut sharded[(sidx as usize) & (crate::descjob::DESC_SHARDS - 1)], 1, u64::from(sidx) * snap.sampler_size, &blob.data[..blob.len]);
                             items.push(ChunkItem::SamplerPresharded { addr: r.addr, words: r.words });
                             continue;
                         }

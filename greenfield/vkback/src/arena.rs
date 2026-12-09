@@ -926,19 +926,24 @@ impl crate::VulkanBackend {
     /// such a block has room: its serial is submitted first if it is not yet (an empty setup job).
     /// `None`: memory of its own.
     pub(crate) fn arena_memory(&mut self, image: vk::Image, ty: u32, req: vk::MemoryRequirements, is_target: bool) -> Option<(vk::DeviceMemory, u64, Piece)> {
+        let is_vram = self.device_local(ty);
+        let mut checked_done = false;
         loop {
-            let done = self.refresh_done_serial();
+            // INVARIANT (#195): Skip vkGetSemaphoreCounterValue when cached done_serial already
+            // exposes a ready fit or cannot trail self.serial; wait_fresh below refreshes on retry.
+            let done = if !checked_done && (self.done_serial >= self.serial || self.arena.has_ready_fit(ty, is_target, req, self.done_serial)) {
+                self.done_serial
+            } else {
+                checked_done = true;
+                self.refresh_done_serial()
+            };
             // Split for the frame flight recorder (frec): a block made here is a vkAllocateMemory
             // (GTT blocks are cleared by the CPU in the kernel) or the wait for the maker's, the rest is the
             // first fit (and asking the maker ahead).
             self.arena.take_made(self.serial + 1);
             let (t0, n0) = (crate::tick::Tick::now(), self.arena.blocks());
-            let is_vram = self.device_local(ty);
             let got = self.arena.alloc(&self.d.dev, ty, is_target, is_vram, req, done, self.serial + 1);
             if self.arena.blocks() > n0 {
-                if is_vram {
-                    self.room_at.0 = std::time::Instant::now() - std::time::Duration::from_secs(1);
-                }
                 self.pf(if is_vram { "img:    of which a new arena block in VRAM (vkAllocateMemory)" } else { "img:    of which a new arena block in GTT (vkAllocateMemory)" }, t0);
             } else {
                 self.pf("img:    of which the arena's first fit", t0);

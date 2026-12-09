@@ -182,11 +182,30 @@ impl VulkanBackend {
         }
     }
 
+    /// Cached physical VRAM budget (50 ms TTL) so present sweeps and placed-image creation avoid
+    /// thousands of redundant `vkGetPhysicalDeviceMemoryProperties2` driver ioctls (#193, #195).
+    fn cached_vram_budget(&self) -> Option<umem::Budget> {
+        let tm = self.tm.as_ref()?;
+        let key = &*tm.m as *const umem::Memory as usize;
+        static CACHE: std::sync::Mutex<(Option<std::time::Instant>, usize, umem::Budget)> =
+            std::sync::Mutex::new((None, 0, umem::Budget { heap_size: 0, heap_budget: 0, heap_usage: 0, held: 0, used: 0 }));
+        {
+            let g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            if g.1 == key && g.0.is_some_and(|t| t.elapsed().as_millis() < 50) {
+                return Some(g.2);
+            }
+        }
+        let fresh = tm.m.budget(umem::Kind::Vram);
+        let mut g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        *g = (Some(std::time::Instant::now()), key, fresh);
+        Some(fresh)
+    }
+
     /// How far the card's memory and the PC's (GTT) stand from their lines, in bytes (negative:
     /// under), and the VRAM budget: the D3D12 path's `room`.
     pub(crate) fn over_line(&self) -> Option<(i64, i64, u64)> {
         let tm = self.tm.as_ref()?;
-        let v = tm.m.budget(umem::Kind::Vram);
+        let v = self.cached_vram_budget()?;
         let g = gtt_budget(tm);
         if v.heap_budget == 0 {
             return None;
@@ -255,21 +274,20 @@ impl VulkanBackend {
     /// They are retired once the GPU is past them and made again from title memory when a slot or
     /// a copy names them (`ensure_image`). `VKB_TEXTURE_SWEEP=0`: none go.
     pub(crate) fn device_local_pressure(&self) -> bool {
-        let Some(tm) = self.tm.as_ref() else { return false };
-        let v = tm.m.budget(umem::Kind::Vram);
+        let Some(v) = self.cached_vram_budget() else { return false };
         vram_high_pressure(v.heap_usage, v.heap_budget)
     }
 
     /// True when physical VRAM stays at least 512 MiB below budget so existing ready VRAM arena
     /// holes can be reused before spilling streamed textures to GTT (#194).
     pub(crate) fn vram_has_safety_floor(&self) -> bool {
-        self.tm.as_ref().is_none_or(|tm| {
-            let v = tm.m.budget(umem::Kind::Vram);
+        self.cached_vram_budget().is_none_or(|v| {
             v.heap_budget == 0 || v.heap_usage.saturating_add(512 << 20) < v.heap_budget
         })
     }
 
     pub(crate) fn let_go_idle(&mut self) {
+        let t0 = crate::tick::Tick::now();
         let high_pressure = self.device_local_pressure();
         let completed = self.completed_serial();
         let mem_types = &self.d.mem.memory_types[..self.d.mem.memory_type_count as usize];
@@ -300,9 +318,9 @@ impl VulkanBackend {
         let streamed_cap = arena_streamed_cap_bytes_for(budget, high_pressure);
         let soft_cap = over < -2 * pct && (self.unnamed.len() > 2048 || streamed_bytes > streamed_cap);
         if (over < -2 * pct || (budget >= (20 << 30) && over < 0)) && !soft_cap {
+            self.pf("tex: let go idle (sweep)", t0);
             return;
         }
-        let t0 = crate::tick::Tick::now();
         let ms = if !soft_cap {
             if over <= 5 * pct { 5000 } else { 1500 }
         } else {

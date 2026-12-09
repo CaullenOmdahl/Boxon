@@ -45,6 +45,8 @@ pub struct Dev {
     pub present_wait: bool,
     /// PCI vendor ID of the physical device (e.g. `0x1002` for AMD).
     pub vendor_id: u32,
+    /// Per-format Vulkan properties cache to avoid repeated driver ioctls during image creation (#195).
+    fmt_props: std::sync::RwLock<std::collections::HashMap<vk::Format, vk::FormatProperties>>,
     /// The memory layer that owns the device (keeps it alive).
     pub keep: Option<std::sync::Arc<umem::Memory>>,
 }
@@ -167,7 +169,7 @@ impl Dev {
             }
             let vrs = vrs::VrsCaps::probe(&instance, phys, |ext| has_ext(&instance, phys, ext));
             let (async_timeline, async_pool) = init_async_queue(&dev, None);
-            Ok(Dev { entry, instance, phys, dev, queue, family, present_queue: None, compute_queue: None, transfer_queue: None, async_timeline, async_pool, mem, pool, name, limits, m5, min_lod: false, depth_bounds, conservative: false, custom_border: false, ray_query, vrs, gpl_fast: false, present_wait: false, vendor_id, keep: None })
+            Ok(Dev { entry, instance, phys, dev, queue, family, present_queue: None, compute_queue: None, transfer_queue: None, async_timeline, async_pool, mem, pool, name, limits, m5, min_lod: false, depth_bounds, conservative: false, custom_border: false, ray_query, vrs, gpl_fast: false, present_wait: false, vendor_id, fmt_props: Default::default(), keep: None })
         }
     }
 
@@ -208,7 +210,7 @@ impl Dev {
             let gpl_fast = m.has_gpl_fast();
             let present_wait = m.has_present_wait();
             let (async_timeline, async_pool) = init_async_queue(&dev, compute_queue);
-            Ok(Dev { entry, instance, phys, dev, queue, family, present_queue, compute_queue, transfer_queue, async_timeline, async_pool, mem, pool, name, limits, m5, min_lod, depth_bounds, conservative, custom_border, ray_query, vrs, gpl_fast, present_wait, vendor_id, keep: Some(m) })
+            Ok(Dev { entry, instance, phys, dev, queue, family, present_queue, compute_queue, transfer_queue, async_timeline, async_pool, mem, pool, name, limits, m5, min_lod, depth_bounds, conservative, custom_border, ray_query, vrs, gpl_fast, present_wait, vendor_id, fmt_props: Default::default(), keep: Some(m) })
         }
     }
 
@@ -381,6 +383,26 @@ impl Dev {
     /// Distinct queue family indices allowed to access streamed images when async queues are active.
     pub fn async_families(&self) -> Vec<u32> {
         dedup_queue_families(self.family, self.async_pool.map(|(_, _, f)| f))
+    }
+
+    /// Stack-allocated distinct queue families for image creation (`imgmake`) without per-image heap allocation.
+    #[inline]
+    pub fn async_families_buf(&self) -> ([u32; 2], usize) {
+        match self.async_pool.map(|(_, _, f)| f) {
+            Some(f) if f != self.family => ([self.family, f], 2),
+            _ => ([self.family, 0], 1),
+        }
+    }
+
+    /// Cached physical device format properties (#195).
+    #[inline]
+    pub fn format_props(&self, fmt: vk::Format) -> vk::FormatProperties {
+        if let Some(&p) = self.fmt_props.read().unwrap_or_else(|e| e.into_inner()).get(&fmt) {
+            return p;
+        }
+        let p = unsafe { self.instance.get_physical_device_format_properties(self.phys, fmt) };
+        self.fmt_props.write().unwrap_or_else(|e| e.into_inner()).insert(fmt, p);
+        p
     }
 
     /// Submits `cbs` onto the dedicated async compute queue (under its own queue mutex,

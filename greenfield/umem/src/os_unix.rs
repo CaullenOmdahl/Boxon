@@ -3,6 +3,71 @@
 use crate::lookup::PAGE;
 use crate::{memreport, os_err, Error, Kind, Memory, Prot, RawChunk, Result};
 use ash::vk;
+use std::collections::HashMap;
+use std::sync::{OnceLock, RwLock};
+
+#[derive(Clone, Copy)]
+struct MappedChunk {
+    ptr: *mut libc::c_void,
+    len: usize,
+}
+unsafe impl Send for MappedChunk {}
+unsafe impl Sync for MappedChunk {}
+
+fn chunk_maps() -> &'static RwLock<HashMap<i32, MappedChunk>> {
+    static MAPS: OnceLock<RwLock<HashMap<i32, MappedChunk>>> = OnceLock::new();
+    MAPS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Ensures a persistent read-only `MAP_SHARED` mapping exists for dma-buf `fd` and runs `f` with
+/// a shared read guard held so `release_handle` cannot `munmap` concurrently (#198).
+unsafe fn with_cached_mapping<T>(
+    fd: i32,
+    off: u64,
+    len: usize,
+    f: impl FnOnce(*const u8) -> T,
+) -> Option<T> {
+    let end = usize::try_from(off).ok()?.checked_add(len)?;
+    {
+        let g = chunk_maps().read().unwrap_or_else(|e| e.into_inner());
+        if let Some(m) = g.get(&fd) {
+            if end <= m.len {
+                return Some(f((m.ptr as *const u8).add(off as usize)));
+            }
+            return None;
+        }
+    }
+    let sz = libc::lseek(fd, 0, libc::SEEK_END);
+    if sz <= 0 {
+        return None;
+    }
+    let map_len = usize::try_from(sz).ok()?;
+    if end > map_len {
+        return None;
+    }
+    let p = libc::mmap(
+        std::ptr::null_mut(),
+        map_len,
+        libc::PROT_READ,
+        libc::MAP_SHARED,
+        fd,
+        0,
+    );
+    if p == libc::MAP_FAILED {
+        return None;
+    }
+    {
+        let mut w = chunk_maps().write().unwrap_or_else(|e| e.into_inner());
+        if w.contains_key(&fd) {
+            libc::munmap(p, map_len);
+        } else {
+            w.insert(fd, MappedChunk { ptr: p, len: map_len });
+        }
+    }
+    let g = chunk_maps().read().unwrap_or_else(|e| e.into_inner());
+    let m = g.get(&fd)?;
+    (end <= m.len).then(|| f((m.ptr as *const u8).add(off as usize)))
+}
 
 pub(crate) type ExtDev = ash::khr::external_memory_fd::Device;
 
@@ -162,8 +227,17 @@ unsafe fn copy_from_wc(src: *const u8, dst: *mut u8, len: usize) {
 }
 
 pub(crate) unsafe fn read_backing(handle: &OsHandle, off: u64, out: &mut [u8]) -> Result<()> {
-    let (base, pre) = (off / PAGE * PAGE, (off % PAGE) as usize);
     let _t = crate::span!("sys read_backing");
+    if handle.0 >= 0 {
+        if with_cached_mapping(handle.0, off, out.len(), |src| {
+            copy_from_wc(src, out.as_mut_ptr(), out.len());
+        })
+        .is_some()
+        {
+            return Ok(());
+        }
+    }
+    let (base, pre) = (off / PAGE * PAGE, (off % PAGE) as usize);
     let p = libc::mmap(std::ptr::null_mut(), out.len() + pre, libc::PROT_READ,
         libc::MAP_SHARED, handle.0, base as libc::off_t);
     if p == libc::MAP_FAILED { return Err(os_err()); }
@@ -173,6 +247,11 @@ pub(crate) unsafe fn read_backing(handle: &OsHandle, off: u64, out: &mut [u8]) -
 }
 
 pub(crate) unsafe fn hash_sample(handle: &OsHandle, off: u64, len: usize) -> Option<u64> {
+    if handle.0 >= 0 {
+        if let Some(h) = with_cached_mapping(handle.0, off, len, |src| crate::content_hash(src, len)) {
+            return Some(h);
+        }
+    }
     let (base, pre) = (off / PAGE * PAGE, (off % PAGE) as usize);
     let p = libc::mmap(std::ptr::null_mut(), len + pre, libc::PROT_READ,
         libc::MAP_SHARED, handle.0, base as libc::off_t);
@@ -184,6 +263,13 @@ pub(crate) unsafe fn hash_sample(handle: &OsHandle, off: u64, len: usize) -> Opt
 
 pub(crate) unsafe fn release_handle(handle: OsHandle) {
     if handle.0 >= 0 {
+        let removed = {
+            let mut w = chunk_maps().write().unwrap_or_else(|e| e.into_inner());
+            w.remove(&handle.0)
+        };
+        if let Some(m) = removed {
+            libc::munmap(m.ptr, m.len);
+        }
         libc::close(handle.0);
     }
 }
@@ -315,5 +401,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn cached_read_backing_maps_once_and_unmaps_on_release() {
+        let fd = unsafe { libc::memfd_create(c"umem_read_test".as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(fd >= 0);
+        let mut data = vec![0u8; 8192];
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = ((i * 37 + 11) & 0xff) as u8;
+        }
+        unsafe {
+            assert_eq!(libc::ftruncate(fd, data.len() as libc::off_t), 0);
+            assert_eq!(libc::pwrite(fd, data.as_ptr().cast(), data.len(), 0), data.len() as isize);
+        }
+        let h = OsHandle(fd);
+        let mut out = vec![0u8; 512];
+        unsafe {
+            read_backing(&h, 4096 - 128, &mut out).unwrap();
+        }
+        assert_eq!(&out[..], &data[4096 - 128..4096 - 128 + 512]);
+        assert!(chunk_maps().read().unwrap().contains_key(&fd));
+        unsafe {
+            release_handle(h);
+        }
+        assert!(!chunk_maps().read().unwrap().contains_key(&fd));
     }
 }

@@ -165,6 +165,7 @@ pub(crate) struct LiveRtasState {
     inst_ring_cursor: u64,
     inst_ring_busy_serial: u64,
     inst_scratch: Vec<u8>,
+    used_blas_scratch: crate::fx::HashSet<u64>,
     compact_query_pool: vk::QueryPool,
     free_compact_queries: Vec<u32>,
     pending_compacts: Vec<PendingCompact>,
@@ -199,11 +200,13 @@ impl LiveRtasState {
             return None;
         }
         if let Some(h) = self.guest_blas.get_mut(&guest_va) {
-            h.last_used_frame = frame;
+            if h.last_used_frame != frame {
+                h.last_used_frame = frame;
+            }
             return Some(h.device_address);
         }
         let &(primary_va, da) = self.guest_blas_alias.get(&guest_va)?;
-        if let Some(h) = self.guest_blas.get_mut(&primary_va) {
+        if let Some(h) = self.guest_blas.get_mut(&primary_va) && h.last_used_frame != frame {
             h.last_used_frame = frame;
         }
         Some(da)
@@ -327,8 +330,9 @@ impl LiveRtasState {
             let full_pos = self.free_ranges.iter().position(|&(ready, buf, off, cap)| {
                 ready <= completed_serial && buf == slab_buf && off == 0 && cap >= slab_size
             });
-            let active_refs = self.guest_blas.values().any(|h| h.slab_buf == slab_buf);
-            if let Some(pos) = full_pos && !active_refs {
+            if let Some(pos) = full_pos
+                && !self.guest_blas.values().any(|h| h.slab_buf == slab_buf)
+            {
                 self.free_ranges.swap_remove(pos);
                 reclaimed.push(self.slabs.remove(i));
             } else {
@@ -690,7 +694,7 @@ impl VulkanBackend {
         let alloc = match self.rtas.live.alloc_slab_range(&self.d, sizes.acceleration_structure_size, completed) {
             Some(found) => Some(found),
             None => {
-                self.drain_blas_compactions();
+                self.drain_blas_compactions_with(completed);
                 self.rtas.live.coalesce_free_ranges(completed);
                 if let Some(found) = self.rtas.live.alloc_slab_range(&self.d, sizes.acceleration_structure_size, completed) {
                     Some(found)
@@ -791,15 +795,15 @@ impl VulkanBackend {
         }
     }
 
-    fn drain_blas_compactions(&mut self) {
+    fn drain_blas_compactions_with(&mut self, completed: u64) {
         if self.rtas.live.pending_compacts.is_empty()
             || self.rtas.live.compact_query_pool == vk::QueryPool::null()
+            || !self.rtas.live.pending_compacts.iter().any(|p| p.ready_serial <= completed)
         {
             return;
         }
         let Some(accel_fn) = self.accel_fn.clone() else { return };
         let qpool = self.rtas.live.compact_query_pool;
-        let completed = self.completed_serial();
         let pending = std::mem::take(&mut self.rtas.live.pending_compacts);
         let mut remaining = Vec::new();
         let mut drained = 0usize;
@@ -914,9 +918,12 @@ impl VulkanBackend {
     }
 
     fn live_build_tlas(&mut self, dst_va: u64, guest_flags: u32, num_descs: u32, instances_va: u64) {
-        let t_drain = crate::tick::Tick::now();
-        self.drain_blas_compactions();
-        self.pf("rtas:  tlas drain_compacts", t_drain);
+        if !self.rtas.live.pending_compacts.is_empty() {
+            let t_drain = crate::tick::Tick::now();
+            let c = self.completed_serial();
+            self.drain_blas_compactions_with(c);
+            self.pf("rtas:  tlas drain_compacts", t_drain);
+        }
         let count = (num_descs as usize).min(MAX_TLAS_INSTANCES);
         if count == 0 || instances_va == 0 {
             return;
@@ -938,15 +945,29 @@ impl VulkanBackend {
 
         let t_map = crate::tick::Tick::now();
         let (mut total, mut mapped, mut unmapped, mut zero) = (0u64, 0u64, 0u64, 0u64);
-        let mut used_blas: crate::fx::HashSet<u64> = crate::fx::HashSet::default();
+        let mut used_blas = std::mem::take(&mut self.rtas.live.used_blas_scratch);
+        used_blas.clear();
         let frame_no = self.present_no;
+        let (mut last_va, mut last_da, mut last_ins) = (0u64, 0u64, 0u64);
         for chunk in raw.chunks_exact_mut(64) {
             total += 1;
             let guest_blas_va = u64::from_le_bytes(chunk[56..64].try_into().unwrap());
             if guest_blas_va == 0 {
                 zero += 1;
-            } else if let Some(da) = self.rtas.live.blas_address_for_mut(guest_blas_va, frame_no) {
-                used_blas.insert(da);
+            } else if let Some(da) = if guest_blas_va == last_va {
+                Some(last_da)
+            } else {
+                let found = self.rtas.live.blas_address_for_mut(guest_blas_va, frame_no);
+                if let Some(d) = found {
+                    last_va = guest_blas_va;
+                    last_da = d;
+                }
+                found
+            } {
+                if da != last_ins {
+                    used_blas.insert(da);
+                    last_ins = da;
+                }
                 chunk[56..64].copy_from_slice(&da.to_le_bytes());
                 mapped += 1;
             } else {
@@ -959,10 +980,20 @@ impl VulkanBackend {
         self.rtas.live.stats.tlas_inst_unmapped += unmapped;
         self.rtas.live.stats.tlas_inst_zero += zero;
 
-        let completed = self.completed_serial();
         let build_serial = self.serial + 1;
+        let mut completed = self.done_serial;
+        let inst_needs_refresh = self
+            .rtas
+            .live
+            .inst_ring
+            .as_ref()
+            .is_some_and(|b| self.rtas.live.inst_ring_cursor + (byte_len as u64).max(64) + 16 > b.size && self.rtas.live.inst_ring_busy_serial > completed);
+        if inst_needs_refresh {
+            completed = self.completed_serial();
+        }
         let inst_alloc = self.rtas.live.alloc_inst_slice(&self.d, byte_len as u64, build_serial, completed, &mut self.setup_temps);
         let Ok((inst_ptr, ibuf_addr)) = inst_alloc else {
+            self.rtas.live.used_blas_scratch = used_blas;
             self.rtas.live.inst_scratch = raw;
             self.pf("rtas:  tlas map+copy_insts", t_map);
             return;
@@ -997,6 +1028,7 @@ impl VulkanBackend {
         let alloc_bytes = sizes.acceleration_structure_size.max(64 << 10).next_power_of_two();
         let align = self.rtas.scratch_min_alignment;
         let Ok((scratch_addr, scratch_wrapped)) = self.rtas.live.alloc_scratch_slice(&self.d, align, sizes.build_scratch_size, &mut self.setup_temps) else {
+            self.rtas.live.used_blas_scratch = used_blas;
             self.pf("rtas:  tlas sizes+record", t_rec);
             return;
         };
@@ -1005,9 +1037,14 @@ impl VulkanBackend {
         let mut retire_old: Option<TlasSlot> = None;
         let mut reused_tlas_slot = false;
         let (tlas_accel, tlas_da) = {
+            let ring_full = self.rtas.live.tlas_rings.get(&dst_va).is_some_and(|r| r.slots.len() >= TLAS_RING_SLOTS);
+            if ring_full && !self.rtas.live.tlas_rings[&dst_va].slots.iter().any(|s| s.busy_serial <= completed) {
+                completed = self.completed_serial();
+            }
             let ring = self.rtas.live.tlas_rings.entry(dst_va).or_default();
             let slot_idx = if ring.slots.len() < TLAS_RING_SLOTS {
                 let Ok(buf) = self.d.buffer(alloc_bytes, vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR, false) else {
+                    self.rtas.live.used_blas_scratch = used_blas;
                     self.pf("rtas:  tlas sizes+record", t_rec);
                     return;
                 };
@@ -1017,6 +1054,7 @@ impl VulkanBackend {
                     .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL);
                 let Ok(accel) = (unsafe { accel_fn.create_acceleration_structure(&as_ci, None) }) else {
                     self.d.free_buf(buf);
+                    self.rtas.live.used_blas_scratch = used_blas;
                     self.pf("rtas:  tlas sizes+record", t_rec);
                     return;
                 };
@@ -1041,6 +1079,7 @@ impl VulkanBackend {
                 let need_new = free_idx.is_none() || ring.slots[idx].capacity < sizes.acceleration_structure_size.max(256);
                 if need_new {
                     let Ok(buf) = self.d.buffer(alloc_bytes, vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR, false) else {
+                        self.rtas.live.used_blas_scratch = used_blas;
                         self.pf("rtas:  tlas sizes+record", t_rec);
                         return;
                     };
@@ -1050,6 +1089,7 @@ impl VulkanBackend {
                         .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL);
                     let Ok(accel) = (unsafe { accel_fn.create_acceleration_structure(&as_ci, None) }) else {
                         self.d.free_buf(buf);
+                        self.rtas.live.used_blas_scratch = used_blas;
                         self.pf("rtas:  tlas sizes+record", t_rec);
                         return;
                     };
@@ -1072,7 +1112,7 @@ impl VulkanBackend {
                 idx
             };
             ring.slots[slot_idx].busy_serial = build_serial;
-            ring.slots[slot_idx].used_blas = used_blas;
+            self.rtas.live.used_blas_scratch = std::mem::replace(&mut ring.slots[slot_idx].used_blas, used_blas);
             (ring.slots[slot_idx].accel, ring.slots[slot_idx].device_address)
         };
         let mut extra_slots = Vec::new();
@@ -1142,11 +1182,15 @@ impl VulkanBackend {
         if self.rtas.live.slabs.is_empty() {
             return;
         }
-        self.drain_blas_compactions();
         let completed = self.completed_serial();
-        self.rtas.live.coalesce_free_ranges(completed);
-        for buf in self.rtas.live.reclaim_empty_slabs(completed) {
-            self.d.free_buf(buf);
+        self.drain_blas_compactions_with(completed);
+        if self.rtas.live.free_ranges.len() > 16 {
+            self.rtas.live.coalesce_free_ranges(completed);
+        }
+        if self.rtas.live.slabs.len() > 1 {
+            for buf in self.rtas.live.reclaim_empty_slabs(completed) {
+                self.d.free_buf(buf);
+            }
         }
         let pressure = self.device_local_pressure();
         let soft = if pressure { 14 } else { SOFT_SLABS };

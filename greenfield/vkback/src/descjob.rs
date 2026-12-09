@@ -47,13 +47,15 @@
 use crate::*;
 use std::sync::{Arc, Condvar, Mutex};
 
+pub(crate) const JOB_BYTES_MAX: usize = 32;
+
 /// The located part of a buffer view (`write_buffer` after its stride table, address-0 and
 /// alignment checks).
 #[derive(Clone, Copy)]
 pub(crate) struct BufJob {
     pub index: u32,
     /// 0 SRV, 1 UAV (ignored for a CBV).
-    pub kind: u32,
+    pub kind: u8,
     pub cbv: bool,
     /// The raw twin (`write_twin`): buffer views, not CBVs.
     pub twin: bool,
@@ -71,11 +73,33 @@ pub(crate) struct BufJob {
 #[derive(Clone, Copy)]
 pub(crate) enum Job {
     /// Bytes at an offset of buffer `sel` (0 resources, 1 samplers, 2 stride table).
-    Bytes { sel: u8, len: u8, off: u64, data: [u8; crate::DESC_MAX] },
+    Bytes { sel: u8, len: u8, off: u64, data: [u8; JOB_BYTES_MAX] },
     /// Null descriptors in every binding of the slot and its raw twin (`write_null_slot`),
     /// optionally zeroing its t255 stride and view-address entries in the same job.
     Null { index: u32, zero_stride: bool },
+    /// Zeroes a slot's t255 stride and view-address entries in buffer `sel = 2` (Buf -> Tex transition).
+    ZeroStride { index: u32 },
     Buf(BufJob),
+}
+
+// INVARIANT (#197): Keep `Job` at 48 bytes (down from 80B) so 6.5M jobs/60f copy 40% less memory.
+const _: () = assert!(std::mem::size_of::<Job>() == 48);
+
+impl Job {
+    #[inline(always)]
+    pub(crate) fn push_bytes(dst: &mut Vec<Job>, sel: u8, off: u64, bytes: &[u8]) {
+        if bytes.len() <= JOB_BYTES_MAX {
+            let mut data = [0u8; JOB_BYTES_MAX];
+            data[..bytes.len()].copy_from_slice(bytes);
+            dst.push(Job::Bytes { sel, len: bytes.len() as u8, off, data });
+        } else {
+            for (i, chunk) in bytes.chunks(JOB_BYTES_MAX).enumerate() {
+                let mut data = [0u8; JOB_BYTES_MAX];
+                data[..chunk.len()].copy_from_slice(chunk);
+                dst.push(Job::Bytes { sel, len: chunk.len() as u8, off: off + (i * JOB_BYTES_MAX) as u64, data });
+            }
+        }
+    }
 }
 
 /// What a buffer job found.
@@ -190,6 +214,10 @@ impl Ctx {
                     out(2, VIEW_ADDRESSES + u64::from(index) * 8, &0u64.to_le_bytes());
                 }
                 self.null_slot(out, index);
+            }
+            &Job::ZeroStride { index } => {
+                out(2, u64::from(index) * 4, &0u32.to_le_bytes());
+                out(2, VIEW_ADDRESSES + u64::from(index) * 8, &0u64.to_le_bytes());
             }
             Job::Buf(b) => {
                 if let Some(e) = b.entry {
@@ -569,7 +597,7 @@ const PARALLEL_MIN: usize = 256;
 /// shard in FIFO order while distinct slots run in parallel with disjoint byte writes.
 fn slot_key(boff: &[u64; 7], dsz: &[u64; 7], job: &Job) -> u32 {
     match job {
-        Job::Null { index, .. } => *index,
+        Job::Null { index, .. } | Job::ZeroStride { index } => *index,
         Job::Buf(b) => b.index,
         Job::Bytes { sel, off, .. } => match sel {
             0 => {
@@ -842,6 +870,7 @@ impl VulkanBackend {
                 let what = match &job {
                     Job::Bytes { sel, off, .. } => format!("bytes buffer {sel} +{off:#x}"),
                     Job::Null { index, .. } => format!("null slot {index}"),
+                    Job::ZeroStride { index } => format!("zero stride slot {index}"),
                     Job::Buf(b) => format!("buffer view slot {}", b.index),
                 };
                 format!("{what}; index slots {index_slots}, in a list {in_list}")
@@ -1092,7 +1121,7 @@ mod tests {
     use super::*;
 
     fn bytes(off: u64) -> Job {
-        Job::Bytes { sel: 0, len: 1, off, data: [0; crate::DESC_MAX] }
+        Job::Bytes { sel: 0, len: 1, off, data: [0; JOB_BYTES_MAX] }
     }
 
     /// Audit A0: a batch sent in the middle of an Execute (a setup flush) must not send the
@@ -1136,11 +1165,19 @@ mod tests {
         assert_eq!(slot_key(&boff, &dsz, &bytes(boff[4] + u64::from(slot) * 32)), slot);
         assert_eq!(slot_key(&boff, &dsz, &bytes(boff[4] + u64::from(slot + RAW_TWIN) * 32)), slot);
         assert_eq!(slot_key(&boff, &dsz, &bytes(boff[5] + u64::from(slot + RAW_TWIN) * 32)), slot);
-        // Stride-table entry and view address both map to `slot`.
-        assert_eq!(slot_key(&boff, &dsz, &Job::Bytes { sel: 2, len: 4, off: u64::from(slot) * 4, data: [0; crate::DESC_MAX] }), slot);
-        assert_eq!(slot_key(&boff, &dsz, &Job::Bytes { sel: 2, len: 8, off: VIEW_ADDRESSES + u64::from(slot) * 8, data: [0; crate::DESC_MAX] }), slot);
+        // Stride-table entry, ZeroStride, and view address all map to `slot`.
+        assert_eq!(slot_key(&boff, &dsz, &Job::ZeroStride { index: slot }), slot);
+        assert_eq!(slot_key(&boff, &dsz, &Job::Bytes { sel: 2, len: 4, off: u64::from(slot) * 4, data: [0; JOB_BYTES_MAX] }), slot);
+        assert_eq!(slot_key(&boff, &dsz, &Job::Bytes { sel: 2, len: 8, off: VIEW_ADDRESSES + u64::from(slot) * 8, data: [0; JOB_BYTES_MAX] }), slot);
         // Sampler buffer writes always pin to shard 0.
-        assert_eq!(slot_key(&boff, &dsz, &Job::Bytes { sel: 1, len: 32, off: u64::from(slot) * 32, data: [0; crate::DESC_MAX] }), 0);
+        assert_eq!(slot_key(&boff, &dsz, &Job::Bytes { sel: 1, len: 32, off: u64::from(slot) * 32, data: [0; JOB_BYTES_MAX] }), 0);
+
+        let mut split = Vec::new();
+        let src: [u8; 64] = std::array::from_fn(|i| i as u8);
+        Job::push_bytes(&mut split, 0, 1024, &src);
+        assert_eq!(split.len(), 2);
+        assert!(matches!(split[0], Job::Bytes { sel: 0, len: 32, off: 1024, data } if data == src[..32]));
+        assert!(matches!(split[1], Job::Bytes { sel: 0, len: 32, off: 1056, data } if data == src[32..]));
     }
 
     #[test]

@@ -3570,10 +3570,9 @@ mod tests {
         assert_eq!(out.fast_tex_count, 1);
         assert!(matches!(out.fast_commits[fast_commit_shard(1)].as_slice(), [FastCommit { fidx: 1, op: 5, resource, .. }] if *resource == res_id));
         let shard = 1usize & (crate::descjob::DESC_SHARDS - 1);
-        assert_eq!(out.sharded[shard].len(), 3, "expect 2 stride-zero jobs (sel: 2) + 1 texture descriptor write (sel: 0)");
-        assert!(matches!(out.sharded[shard][0], crate::descjob::Job::Bytes { sel: 2, len: 4, off: 4, .. }));
-        assert!(matches!(out.sharded[shard][1], crate::descjob::Job::Bytes { sel: 2, len: 8, off, .. } if off == crate::VIEW_ADDRESSES + 8));
-        assert!(matches!(out.sharded[shard][2], crate::descjob::Job::Bytes { sel: 0, .. }));
+        assert_eq!(out.sharded[shard].len(), 2, "expect 1 ZeroStride job + 1 texture descriptor write (sel: 0)");
+        assert!(matches!(out.sharded[shard][0], crate::descjob::Job::ZeroStride { index: 1 }));
+        assert!(matches!(out.sharded[shard][1], crate::descjob::Job::Bytes { sel: 0, .. }));
 
         // Verify applying FastCommit op=5 clears buffer_slots and sets image_slots.
         let (slot_cache_ptr, slot_cache_len) = slot_cache.fast_mut_ptr();
@@ -4117,5 +4116,20 @@ mod tests {
         assert!(!img_slots.contains(1));
         assert!(nn_slots.contains(1));
         assert!(uav_img_slots.contains(2), "slot 2 awaits TexPresharded main-thread update_img_binding_bits");
+    }
+
+    #[test]
+    fn fast_commit_shard_maps_shards_to_disjoint_summary_cache_lines() {
+        let mut lines = [0usize; slotprep::COMMIT_SHARDS];
+        for s in 0..slotprep::COMMIT_SHARDS {
+            let idx = (s * 32_768) as u32;
+            assert_eq!(slotprep::fast_commit_shard(idx), s);
+            lines[s] = ((idx as usize) >> 12) / 8;
+        }
+        assert_ne!(slotprep::fast_commit_shard(0), slotprep::fast_commit_shard(32_768));
+        let mut sorted = lines.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), slotprep::COMMIT_SHARDS);
     }
 }

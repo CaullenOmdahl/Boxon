@@ -445,12 +445,12 @@ impl VulkanBackend {
         self.hold.batch.clear();
         self.hold.last_line = None;
         self.frame_no += 1;
-        if self.live {
+        if self.live && self.frame_no.is_multiple_of(4) {
+            let t0 = crate::tick::Tick::now();
             self.rtas_maintain_at_present();
-            if self.device_local_pressure() || self.frame_no.is_multiple_of(4) {
-                self.let_go_idle();
-                self.source_sweep();
-            }
+            self.pf("rtas: maintain at present", t0);
+            self.let_go_idle();
+            self.source_sweep();
         }
         self.collect_made(Duration::ZERO);
         if self.live {

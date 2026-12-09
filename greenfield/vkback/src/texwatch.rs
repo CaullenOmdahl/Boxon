@@ -189,6 +189,13 @@ impl TexWatch {
     }
 
     /// The backing ranges changed (the texture was filled again after a remapping).
+    pub fn set_dev_slice(&mut self, id: u64, dev: &[(u64, u64)]) {
+        if self.of.get(&id).is_some_and(|e| e.dev.as_slice() == dev) {
+            return;
+        }
+        self.set_dev(id, dev.to_vec());
+    }
+
     pub fn set_dev(&mut self, id: u64, dev: Vec<(u64, u64)>) {
         let Some(e) = self.of.get_mut(&id) else { return };
         if e.dev == dev {

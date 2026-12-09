@@ -59,7 +59,7 @@ impl VulkanBackend {
             }
         }
         let tp = crate::tick::Tick::now();
-        let props = unsafe { self.d.instance.get_physical_device_format_properties(self.d.phys, fmt) }.optimal_tiling_features;
+        let props = self.d.format_props(fmt).optimal_tiling_features;
         self.pf("img:   of which format properties (vkGetPhysicalDeviceFormatProperties)", tp);
         let mut usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
         let extended = self.storage_needs_extended_usage(desc, fmt, props);
@@ -82,7 +82,8 @@ impl VulkanBackend {
         if ty == vk::ImageType::TYPE_3D {
             flags |= vk::ImageCreateFlags::TYPE_2D_ARRAY_COMPATIBLE;
         }
-        let async_fams = self.d.async_families();
+        let (async_buf, async_len) = self.d.async_families_buf();
+        let async_fams = &async_buf[..async_len];
         let mut ci = vk::ImageCreateInfo::default()
             .flags(flags)
             .image_type(ty)
@@ -97,7 +98,7 @@ impl VulkanBackend {
         if (desc.flags & 7) == 0 && async_fams.len() > 1 {
             ci = ci
                 .sharing_mode(vk::SharingMode::CONCURRENT)
-                .queue_family_indices(&async_fams);
+                .queue_family_indices(async_fams);
         }
         unsafe {
             let t0 = crate::tick::Tick::now();
@@ -226,7 +227,7 @@ impl VulkanBackend {
             return Ok(None);
         }
         let Some((mem, off, remaining, ty)) = self.tm.as_ref().and_then(|t| t.m.memory_of(address as usize)) else { return Ok(None) };
-        let feats = unsafe { self.d.instance.get_physical_device_format_properties(self.d.phys, fmt) }.linear_tiling_features;
+        let feats = self.d.format_props(fmt).linear_tiling_features;
         if !feats.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE) || (uav && !feats.contains(vk::FormatFeatureFlags::STORAGE_IMAGE)) {
             return Ok(None);
         }
