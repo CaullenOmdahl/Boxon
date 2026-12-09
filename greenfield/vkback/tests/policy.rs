@@ -427,3 +427,34 @@ fn vkshader_env_switches_and_shader_cache_fingerprint_are_tracked() {
     }
     assert!(failures.is_empty(), "shader switch/cache policy:\n  {}", failures.join("\n  "));
 }
+
+/// Mechanical check of AGENTS.md Rules 11–13: the in-repo wiki ledgers and hard diagnosis/refactor
+/// rules must remain present, and key cross-crate `SLOT_STRIDES`/`RAW_TWIN` constants stay aligned.
+#[test]
+fn wiki_ledgers_and_hard_rules_present() {
+    let root = repo_root();
+    let agents = std::fs::read_to_string(root.join("AGENTS.md")).expect("AGENTS.md");
+    for needle in [
+        "Evidence-First Diagnosis & Unknowns Discipline",
+        "Obligation-Led Refactoring & Differential Parity",
+        "Inline Rustdoc & Wiki Sync on Every Touch",
+        "docs/wiki/unknowns.md",
+        "docs/wiki/obligations.md",
+    ] {
+        assert!(agents.contains(needle), "AGENTS.md missing required hard rule: {needle}");
+    }
+    for rel in [
+        "docs/wiki/Home.md",
+        "docs/wiki/obligations.md",
+        "docs/wiki/unknowns.md",
+        "docs/wiki/diagnosis-and-visual-gates.md",
+    ] {
+        let p = root.join(rel);
+        let text = std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("missing {rel}: {e}"));
+        assert!(text.len() > 200, "{rel} appears empty or truncated");
+    }
+    assert_eq!(vkback::RAW_TWIN, boxon_vkshader::emit::VKBACK_RAW_VIEWS);
+    assert_eq!(vkback::fmt::VIEW_INTEGER, boxon_vkshader::emit::VIEW_INTEGER);
+    assert_eq!(vkback::fmt::VIEW_SIGNED, boxon_vkshader::emit::VIEW_SIGNED);
+    assert_eq!(vkback::fmt::VIEW_RAW_TWIN, boxon_vkshader::emit::VIEW_RAW_TWIN);
+}

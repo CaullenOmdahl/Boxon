@@ -1,0 +1,32 @@
+# Diagnosis, Bisection & Visual Gate Playbook
+
+Standard operating procedure for diagnosing rendering, shader, residency, and frame-time defects (`AGENTS.md` Rules 2, 4, 5, 11).
+
+## 1. Before Editing Any Code
+1. Check [unknowns.md](unknowns.md) and [obligations.md](obligations.md) so you do not re-test ruled-out hypotheses or violate an existing invariant.
+2. Profile top-down first:
+   - **CPU / Sync / Residency:** inspect settled 60-frame windows in `vk.log` (`live: call Execute`, `slot_reads`, `RtasBuild`, `present: pipelines`, `VRAM`, `in GTT`, `refused (VRAM budget)`).
+   - **GPU Critical Path:** run `./tools/smoke-gate.sh --no-build --preset series-x --gpuprof ...` and rank passes in `shot.gpuprof`.
+   - **Texture Integrity:** run `shot.texcheck` (default enabled when `--no-texcheck` is omitted).
+
+## 2. Rebuild Only What Changed (`AGENTS.md` Rule 4)
+- `greenfield/vkback` or `greenfield/umem`: `./tools/build-boxon-vulkan.sh --vkback-only` (~15s).
+- `greenfield/vkshader`:
+  1. Bump `TRANSLATOR_VERSION` in `greenfield/vkshader/src/lib.rs` if emitted SPIR-V semantics change.
+  2. `./tools/build-boxon-vulkan.sh --shader-only && ./tools/build-boxon-vulkan.sh --vkback-only`.
+  3. `BOXON_RT=1 ~/.cache/boxon-vulkan/bin/vk-store warm && BOXON_RT=1 ~/.cache/boxon-vulkan/bin/vk-store bake-pipelines`.
+- PE / HLE (`crates/boxon-hle`, `crates/boxon-gpu-vk`): rebuild `boxon-release.exe`.
+
+## 3. Mandatory Verification Gates Before Committing
+1. **Unit & Policy Tests:**
+   - `cargo test --manifest-path greenfield/Cargo.toml -p boxon-vkshader --locked --lib` (includes `spirv-val` validation).
+   - `cargo test --manifest-path greenfield/Cargo.toml -p umem --locked --lib`
+   - `cargo test --manifest-path greenfield/Cargo.toml -p frame --locked --lib`
+   - `cargo test --manifest-path greenfield/Cargo.toml -p vkback --locked --lib`
+   - `cargo test --manifest-path greenfield/Cargo.toml -p vkback --locked --test policy`
+2. **Staged Asset Policy:**
+   - `git add -u` (plus any new tracked files), confirm `git status --short`, and run `cargo xtask policy --staged`.
+3. **Visual Gate:**
+   - Never close a visual bug on `vk.log` counters or shader DB counts alone.
+   - Capture live frames with `./tools/smoke-gate.sh` (or `--display-index 1` for live monitor validation) and inspect the exact affected region in `shot-1.png`.
+   - Confirm `dropped=0`, `unresolved=0`, `faults=0`, `ERROR rule32 = 0`, and check `VRAM` / `in GTT` / `refused (VRAM budget)`.
