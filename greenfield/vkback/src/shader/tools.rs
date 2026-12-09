@@ -192,6 +192,20 @@ fn init_inprocess_translator() {
     });
 }
 
+/// Returns the BLAKE3 digest of `boxon_vkshader::emit::translation_fingerprint()` after
+/// initializing the in-process translator host settings via [`init_inprocess_translator`] and
+/// applying [`crate::shader::hw_rt_lift_wanted`].
+///
+/// INVARIANT (#196): In-process translation applies the exact same host settings
+/// (`set_vkback_host`, `set_early_depth(true)`, and `set_hw_rt_lift_override`) as
+/// `translate-dir --fingerprint` before reading `boxon_vkshader::emit::translation_fingerprint()`,
+/// ensuring in-process translator keys match the subprocess `translate-dir` cache key.
+pub(crate) fn in_process_translation_fingerprint() -> [u8; 32] {
+    init_inprocess_translator();
+    boxon_vkshader::emit::set_hw_rt_lift_override(Some(crate::shader::hw_rt_lift_wanted()));
+    *blake3::hash(&boxon_vkshader::emit::translation_fingerprint()).as_bytes()
+}
+
 fn stage_name(s: boxon_vkshader::HwStage) -> &'static str {
     use boxon_vkshader::HwStage;
     match s {
@@ -372,6 +386,9 @@ impl Tools {
         let writer = shaderdb::Writer::start(Some(db.clone()), source.clone(), WRITER_LIMIT, Box::new(move |w| m2.written(w)));
         let scratch = db.with_file_name("tmp");
         let in_process = !is_script_binary(&translate_dir);
+        if in_process {
+            let _fp = in_process_translation_fingerprint();
+        }
         Tools(Arc::new(ToolSet { containers: Containers::Store(source), legacy_source: None, db, legacy_db: None, scratch, translate_dir, probe, mem, writer: Some(writer), in_process }))
     }
 
@@ -1043,5 +1060,13 @@ mod inprocess_tests {
             .expect_err("corrupt bytes must error cleanly");
         assert!(err.contains("boxon-vkshader failed"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn in_process_translation_fingerprint_is_deterministic() {
+        let a = in_process_translation_fingerprint();
+        let b = in_process_translation_fingerprint();
+        assert_ne!(a, [0u8; 32]);
+        assert_eq!(a, b);
     }
 }

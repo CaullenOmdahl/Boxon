@@ -77,9 +77,7 @@ pub(crate) mod viewport;
 mod dump;
 mod rtcheck;
 mod watch;
-mod coherent;
-mod dualsrc;
-mod valdump;
+pub(crate) mod spv_pass;
 mod clampreport;
 use twin::{DepthTwin, PLANE_DEPTH, PLANE_STENCIL, PLANES};
 pub(crate) mod listrec;
@@ -712,8 +710,8 @@ impl VulkanBackend {
     }
 
     pub fn with_dev(cfg: Config, d: Dev, tm: Option<tmem::TitleMemory>) -> Result<VulkanBackend, String> {
-        // VKB_VALDUMP: the intermediate-value buffer, before any pipeline is made (valdump.rs).
-        valdump::init(&d);
+        // VKB_VALDUMP: the intermediate-value buffer, before any pipeline is made (spv_pass/valdump.rs).
+        spv_pass::valdump::init(&d);
         let host_path = cfg.capture.join("host.bin");
         // Live (no capture): no host.bin, the index is empty.
         let host = if host_path.exists() { hostbin::index(&host_path).map_err(|e| format!("host.bin: {e}"))? } else { HostIndex { packed: false, textures: vec![] } };

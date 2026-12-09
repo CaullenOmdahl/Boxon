@@ -2,11 +2,6 @@
 # when listed: COUNT PATH. Checked by greenfield/vkback/tests/policy.rs: a listed file fails when
 # it grows past its count, any other file when it passes 1,500. Lower a count when a file
 # shrinks, drop the line when it is under the limit. Split by responsibility when touched.
- 3235 greenfield/vkback/src/lib.rs
+ 3233 greenfield/vkback/src/lib.rs
  2179 crates/boxon-gpu-vk/src/watch.rs
 14962 greenfield/vkshader/src/emit/lower.rs
- 2508 greenfield/vkshader/src/resource.rs
- 1960 greenfield/vkshader/src/ir.rs
- 1814 greenfield/vkshader/src/emit/bitcode/opt.rs
- 1600 greenfield/vkshader/src/structure.rs
- 1514 greenfield/vkshader/src/emit/rayquery.rs

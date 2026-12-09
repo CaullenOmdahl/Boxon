@@ -57,6 +57,29 @@ fn spec() -> Option<(&'static str, (u32, u32))> {
     (!h.is_empty()).then_some((h, size))
 }
 
+fn config_salt(prefix: &str, (w, h): (u32, u32)) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for b in prefix
+        .as_bytes()
+        .iter()
+        .copied()
+        .chain([0])
+        .chain(w.to_le_bytes())
+        .chain(h.to_le_bytes())
+    {
+        hash ^= b as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    if hash == 0 { 1 } else { hash }
+}
+
+/// Returns `0` when `VKB_VALDUMP` is inactive, or a deterministic non-zero 32-bit FNV-1a hash
+/// of the active `VKB_VALDUMP` configuration (`prefix` and render target size) so pipeline caches
+/// stay isolated from valdump-patched modules (#196).
+pub(crate) fn active_cache_salt() -> u32 {
+    spec().map_or(0, |(prefix, size)| config_salt(prefix, size))
+}
+
 /// At device creation: the buffer, when `VKB_VALDUMP` is set.
 pub fn init(d: &crate::dev::Dev) {
     DUMP.get_or_init(|| {
@@ -517,6 +540,19 @@ pub fn patch(code: &[u32], addr: u64) -> Result<(Vec<u32>, Vec<u32>), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn active_cache_salt_hashes_config_deterministically() {
+        let a = super::config_salt("b3756505", (2560, 1440));
+        let b = super::config_salt("b3756505", (2560, 1440));
+        let c = super::config_salt("b3756505", (3840, 2160));
+        assert_eq!(a, b);
+        assert_ne!(a, 0);
+        assert_ne!(a, c);
+        if std::env::var_os("VKB_VALDUMP").is_none() {
+            assert_eq!(super::active_cache_salt(), 0);
+        }
+    }
+
     /// `VALDUMP_SPV=<module.spv> cargo test -p vkback valdump -- --ignored`: patches a real module and
     /// writes `<module>.patched.spv` for spirv-val (the glass module: <scratch>/jar/valdump-*.spv).
     #[test]

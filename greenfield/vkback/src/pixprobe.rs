@@ -113,8 +113,8 @@ impl VulkanBackend {
             }
             log(&format!("vkback live: probe frame done, {} ops", p.ops));
             let _ = std::fs::remove_file(&req);
-            // After the request is gone: the dump may ask for the next probe frame itself (valdump.rs).
-            if let Some(l) = crate::valdump::take(base) {
+            // After the request is gone: the dump may ask for the next probe frame itself (spv_pass/valdump.rs).
+            if let Some(l) = crate::spv_pass::valdump::take(base) {
                 log(&l);
             }
             return Some(false);
@@ -134,7 +134,7 @@ impl VulkanBackend {
         let mut out = std::io::BufWriter::new(f);
         let _ = writeln!(out, "probe frame: points {points:?}");
         log(&format!("vkback live: probe frame armed, {} points -> {}", points.len(), path.display()));
-        if let Some(l) = crate::valdump::arm(points[0].0, points[0].1) {
+        if let Some(l) = crate::spv_pass::valdump::arm(points[0].0, points[0].1) {
             log(&l);
         }
         self.probe = Some(Probe { points, out, last: HashMap::default(), pipes_named: HashSet::default(), ops: 0, buf: None, buf_size: 0 });

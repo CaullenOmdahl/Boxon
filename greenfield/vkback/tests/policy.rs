@@ -594,3 +594,22 @@ fn module_doc_header_scanner_handles_headers_and_attrs() {
     assert!(!has_module_doc_header("#![cfg(unix)]\n#[no_mangle]\npub static X: u32 = 1;\n"));
     assert!(!has_module_doc_header("fn main() {}\n"));
 }
+
+/// Post-translation SPIR-V passes must live under `src/spv_pass/` and `pipejob.rs` must key
+/// `VkPipelineCache` filenames on build-time `VKB_POST_SPV_HASH` (#196).
+#[test]
+fn pipejob_spirv_passes_live_in_spv_pass() {
+    let root = repo_root();
+    let pipejob = std::fs::read_to_string(root.join("greenfield/vkback/src/pipejob.rs")).expect("pipejob.rs");
+    let non_t = non_test("greenfield/vkback/src/pipejob.rs", &pipejob).join("\n");
+    for legacy in ["crate::coherent::", "crate::dualsrc::", "crate::valdump::"] {
+        assert!(
+            !non_t.contains(legacy),
+            "pipejob.rs must reference post-translation passes via crate::spv_pass::*, found {legacy}"
+        );
+    }
+    assert!(
+        non_t.contains("env!(\"VKB_POST_SPV_HASH\")"),
+        "pipejob.rs must key post_translation_pass_hash() on env!(\"VKB_POST_SPV_HASH\")"
+    );
+}

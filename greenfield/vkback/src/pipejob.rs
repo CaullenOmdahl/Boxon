@@ -39,7 +39,7 @@ pub static INTERLOCK_PIPES: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 pub static A2C_OFF_PIPES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Graphics pipelines made with conservative rasterization (since the start).
 pub static CONSERVATIVE_PIPES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// Dual-source graphics pipelines made (dualsrc.rs), those whose pixel shader's second target was
+/// Dual-source graphics pipelines made (spv_pass/dualsrc.rs), those whose pixel shader's second target was
 /// moved to source 1, and those with outputs at Location 2 and up left in place (since the start).
 pub static DUAL_SOURCE_PIPES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
@@ -195,20 +195,20 @@ pub fn make_with_gpl(
                     return Err(e);
                 }
             };
-            // Globally coherent accesses run in the device scope, as on the console (coherent.rs).
-            crate::coherent::device_scope(&mut code);
-            // Dual-source blending: SV_Target1 is blend source 1 (dualsrc.rs, vkd3d-proton state.c:3154).
-            if *stage == vk::ShaderStageFlags::FRAGMENT && job.gfx.as_ref().is_some_and(|g| crate::dualsrc::is_dual_source(&g.g.blend[0])) {
-                let a = crate::dualsrc::apply(&mut code);
+            // Globally coherent accesses run in the device scope, as on the console (spv_pass/coherent.rs).
+            crate::spv_pass::coherent::device_scope(&mut code);
+            // Dual-source blending: SV_Target1 is blend source 1 (spv_pass/dualsrc.rs, vkd3d-proton state.c:3154).
+            if *stage == vk::ShaderStageFlags::FRAGMENT && job.gfx.as_ref().is_some_and(|g| crate::spv_pass::dualsrc::is_dual_source(&g.g.blend[0])) {
+                let a = crate::spv_pass::dualsrc::apply(&mut code);
                 use std::sync::atomic::Ordering::Relaxed;
                 DUAL_SOURCE_PIPES[0].fetch_add(1, Relaxed);
                 DUAL_SOURCE_PIPES[1].fetch_add(a.moved as u64, Relaxed);
                 DUAL_SOURCE_PIPES[2].fetch_add(u64::from(a.higher > 0), Relaxed);
             }
-            // VKB_VALDUMP: every intermediate value of one pixel shader (valdump.rs, debug).
+            // VKB_VALDUMP: every intermediate value of one pixel shader (spv_pass/valdump.rs, debug).
             if *stage == vk::ShaderStageFlags::FRAGMENT {
                 if let Code::Db(_, _, hash) = code_of {
-                    crate::valdump::maybe_patch(&mut code, hash);
+                    crate::spv_pass::valdump::maybe_patch(&mut code, hash);
                 }
             }
             let u = crate::pipestate::spirv_uses(&code);
@@ -391,8 +391,8 @@ fn make_gfx(dev: &ash::Device, cache: vk::PipelineCache, gx: &Gfx, sci: &[vk::Pi
     let mut cfmt = vec![];
     let mut att = vec![];
     // Dual-source blending writes render target 0 only: vkd3d-proton zeroes the other targets' blend
-    // state and keeps only RT 0 active (state.c:5670-5679), so they are not written (dualsrc.rs).
-    let dual = crate::dualsrc::is_dual_source(&g.blend[0]);
+    // state and keeps only RT 0 active (state.c:5670-5679), so they are not written (spv_pass/dualsrc.rs).
+    let dual = crate::spv_pass::dualsrc::is_dual_source(&g.blend[0]);
     for i in 0..g.rt_count as usize {
         let f = fmt::dxgi(g.rt_formats[i], false).map_or_else(
             || {
@@ -689,24 +689,25 @@ fn pid_alive(pid: u32) -> bool {
     }
 }
 
-/// Computes a 32-bit FNV-1a hash over post-translation SPIR-V passes in `vkback` (`coherent.rs`, `dualsrc.rs`)
-/// that run inside `pipejob` after `VkShaderModule` creation.
-const fn post_translation_pass_hash() -> u32 {
-    const fn feed(mut h: u32, bytes: &[u8]) -> u32 {
-        let mut i = 0;
-        while i < bytes.len() {
-            h ^= bytes[i] as u32;
-            h = h.wrapping_mul(0x0100_0193);
-            i += 1;
-        }
-        h
+/// Returns the 32-bit FNV-1a hash over all post-translation SPIR-V passes in `src/spv_pass/*.rs`
+/// (computed at build time in `VKB_POST_SPV_HASH`), folded with [`crate::spv_pass::valdump::active_cache_salt`]
+/// when `VKB_VALDUMP` is active.
+pub(crate) fn post_translation_pass_hash() -> u32 {
+    let base = u32::from_str_radix(env!("VKB_POST_SPV_HASH"), 16)
+        .expect("build.rs emits 8-hex-digit VKB_POST_SPV_HASH");
+    let salt = crate::spv_pass::valdump::active_cache_salt();
+    if salt == 0 {
+        base
+    } else {
+        let mut h = base ^ salt;
+        h = h.wrapping_mul(0x0100_0193);
+        h ^ (salt >> 16)
     }
-    let h = feed(0x811c_9dc5, include_bytes!("coherent.rs"));
-    feed(h, include_bytes!("dualsrc.rs"))
 }
 
-/// INVARIANT (#171): Fold post-translation SPIR-V pass source hash into the `VkPipelineCache` filename
-/// so edits to `coherent.rs` or `dualsrc.rs` automatically start a clean pipeline cache.
+/// INVARIANT (#171, #196): Fold the build-time `VKB_POST_SPV_HASH` (`src/spv_pass/*.rs`) and active
+/// `VKB_VALDUMP` cache salt into the `VkPipelineCache` filename so adding or editing any post-translation
+/// SPIR-V pass (or toggling `VKB_VALDUMP`) automatically starts a clean pipeline cache.
 /// Where the pipeline cache of this device is kept.
 pub fn cache_path(props: &vk::PhysicalDeviceProperties) -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CACHE_HOME")

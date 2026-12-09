@@ -239,7 +239,7 @@ pub fn try_make_gfx(
         return None;
     }
     let is_mesh = sci.iter().any(|x| x.stage == vk::ShaderStageFlags::MESH_EXT);
-    let dual = crate::dualsrc::is_dual_source(&g.blend[0]);
+    let dual = crate::spv_pass::dualsrc::is_dual_source(&g.blend[0]);
     let depth_clip_ext = DEPTH_CLIP_EXT.load(Relaxed);
 
     let pre_key = hash_pre_rast_key(job, gx, is_mesh, depth_clip_ext)?;

@@ -53,4 +53,35 @@ fn main() {
 ", words.join(", "));
     }
     std::fs::write(Path::new(&out).join("blend_spv.rs"), rs).unwrap();
+
+    // Post-translation SPIR-V passes (src/spv_pass/*.rs): hash sorted filename + NUL + bytes with
+    // 32-bit FNV-1a into `VKB_POST_SPV_HASH` (#196) so adding/editing any pass invalidates
+    // `VkPipelineCache` (`pipejob::cache_path`).
+    println!("cargo:rerun-if-changed=src/spv_pass");
+    let mut spv_passes: Vec<(String, std::path::PathBuf)> = std::fs::read_dir("src/spv_pass")
+        .expect("src/spv_pass")
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            (p.is_file() && p.extension().is_some_and(|x| x == "rs"))
+                .then(|| (e.file_name().to_string_lossy().into_owned(), p))
+        })
+        .collect();
+    spv_passes.sort_by(|a, b| a.0.cmp(&b.0));
+    assert!(!spv_passes.is_empty(), "src/spv_pass must contain at least one .rs file");
+    let mut hash: u32 = 0x811c_9dc5;
+    let mut fnv_feed = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= b as u32;
+            hash = hash.wrapping_mul(0x0100_0193);
+        }
+    };
+    for (name, path) in &spv_passes {
+        println!("cargo:rerun-if-changed={}", path.display());
+        fnv_feed(name.as_bytes());
+        fnv_feed(&[0]);
+        let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        fnv_feed(&bytes);
+    }
+    println!("cargo:rustc-env=VKB_POST_SPV_HASH={hash:08x}");
 }
