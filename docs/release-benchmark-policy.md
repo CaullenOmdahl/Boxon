@@ -14,7 +14,7 @@ Every tagged release (`v*`) must pass a full benchmark sweep across all four sta
 | Preset | Console | Output / `render_scale` | `rt_enabled` | `mip_drop` | `shadow_scale` | `streaming_budget_mb` |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Bare** | `series-s` | `1920×1080` @ `0.50×` | `false` | `2` | `half` | `1024` |
-| **Series S** | `series-s` | `1920×1080` @ `1.00×` | `false` | `0` | `native` | `auto` |
+| **Series S** | `series-s` | `1920×1080` @ `1.00×` | `true` | `0` | `native` | `auto` |
 | **Series X** | `series-x` | `3840×2160` @ `0.67×` | `true` | `0` | `native` | `auto` |
 | **Max** | `series-x` | `3840×2160` @ `1.00×` | `true` | `0` | `native` | `auto` |
 
