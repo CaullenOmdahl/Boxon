@@ -14,6 +14,13 @@ pub(crate) fn as_blob(dbx: &ash::ext::descriptor_buffer::Device, dsz: u64, tlas_
     out
 }
 
+/// Returns whether a buffer view starting at `at` satisfies `view_align` and (when `typed`)
+/// `texel_align`.
+#[inline]
+pub(crate) fn buffer_view_aligned(at: u64, typed: bool, view_align: u64, texel_align: u64) -> bool {
+    at % view_align == 0 && (!typed || at % texel_align == 0)
+}
+
 impl VulkanBackend {
     /// Initializes every slot of binding 7 (`AS_BINDING`) with the null AS descriptor.
     pub(crate) fn null_fill_as(&mut self) -> Result<(), String> {
@@ -164,6 +171,9 @@ impl VulkanBackend {
         self.write_buffer_view_at(index, slot_addr, None, srv, base, rsize, format, first, num, stride, raw)
     }
 
+    /// Decodes a buffer SRV/UAV view range and writes its buffer, raw twin, and (if typed) texel
+    /// descriptors; unaligned views (including typed views failing `texel_align` even when
+    /// `view_align` passes) route through [`Self::exact_view`] before [`Self::exact_texel`].
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn write_buffer_view_at(&mut self, index: u32, slot_addr: u64, fast_idx: Option<u32>, srv: bool, base: u64, rsize: u64, format: u32, first: u64, num: u64, stride: u32, raw: bool) {
         crate::watch::bind(index, slot_addr, srv, base, rsize, first, num, stride, self.rec.cur_pipeline);
@@ -183,17 +193,15 @@ impl VulkanBackend {
             }
         }
         // One `locate_span` for the view, its raw twin and its texel form (`write_buffer`; where
-        // it is not located, address 0, not on 4 bytes or not committed, the twin and the texel
-        // form read null with the slot).
+        // it is not located, address 0, not aligned or not committed, the twin and the texel form
+        // read null with the slot).
         let at = base + off;
         let kind = if srv { 0 } else { 1 };
-        if typed && at % self.texel_align() != 0 && at % self.view_align() == 0 {
-            // A texel form off its alignment gets an exact copy, only where the view itself is
-            // located: found now, not aside.
-            if self.write_buffer_at(index, slot_addr, fast_idx, kind, at, len, entry, false, true, None, true) {
-                self.exact_texel(index, srv, format);
-            }
-        } else if !self.write_buffer_at(index, slot_addr, fast_idx, kind, at, len, entry, false, true, typed.then_some((srv, format)), false) && typed && at % self.view_align() != 0 {
+        let texel = typed.then_some((srv, format));
+        // INVARIANT (#207): Any typed view failing `texel_align` (even when `texel_align >
+        // view_align` and `at % view_align == 0`) must attach an `exact_view` home in
+        // `write_buffer_at` before `exact_texel` runs, or `exact.home_of(index)` is `None`.
+        if !self.write_buffer_at(index, slot_addr, fast_idx, kind, at, len, entry, false, true, texel, false) && typed {
             self.exact_texel(index, srv, format);
         }
     }
@@ -326,13 +334,14 @@ impl VulkanBackend {
             }
             return false;
         }
-        // A view that does not start on 4 bytes is no storage buffer the GPU can take (bound in
-        // place, its writes landed on the dword below: over the title's objects at 0xd00000000 for
-        // the stale words 0xd00000007 ..., the w24/w27 crash). The console reads it from that very
-        // byte (a buffer descriptor's base is a byte address): it gets a copy of its bytes, copied
-        // before every op that reads it, an unordered one written back where changed
-        // (`exact_view`); over no title memory it is null.
-        if addr % self.view_align() != 0 {
+        // A view that does not meet its descriptor alignment (`view_align`, or `texel_align` when
+        // typed) is no buffer the GPU can take in place (bound in place, writes landed on the
+        // dword below: over the title's objects at 0xd00000000 for the stale words 0xd00000007 ...,
+        // the w24/w27 crash). The console reads it from that very byte (a buffer descriptor's base
+        // is a byte address): it gets a copy of its bytes, copied before every op that reads it,
+        // an unordered one written back where changed (`exact_view`); over no title memory it is
+        // null.
+        if !buffer_view_aligned(addr, texel.is_some(), self.view_align(), self.texel_align()) {
             if va != 0 || entry != 0 || had_buf {
                 stride_now(self);
             }
@@ -371,5 +380,26 @@ impl VulkanBackend {
     /// Offset alignment of a texel buffer view.
     pub(crate) fn texel_align(&self) -> u64 {
         self.d.limits.min_texel_buffer_offset_alignment.max(4)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exact::{ExactKind, Homes, Key};
+
+    #[test]
+    fn typed_view_misaligned_for_texel_align_routes_to_exact_home() {
+        let (view_align, texel_align) = (4, 16);
+        assert!(buffer_view_aligned(0x1004, false, view_align, texel_align));
+        assert!(!buffer_view_aligned(0x1004, true, view_align, texel_align));
+        assert!(buffer_view_aligned(0x1010, true, view_align, texel_align));
+        assert!(!buffer_view_aligned(0x1002, false, view_align, texel_align));
+        assert!(!buffer_view_aligned(0x1002, true, view_align, texel_align));
+
+        let mut homes = Homes::default();
+        let off = homes.attach(7, Key { addr: 0x1004, len: 64, kind: ExactKind::Shader }, 1).unwrap();
+        assert_eq!(off % texel_align, 0);
+        assert_eq!(homes.home_of(7).map(|(_, o)| o), Some(off));
     }
 }

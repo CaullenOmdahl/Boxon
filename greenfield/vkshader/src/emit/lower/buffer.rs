@@ -1,4 +1,5 @@
-//! Buffer load, store, atomic, and `RAW_TWIN` / `d16` format-branching lowering.
+//! Buffer load, store, atomic, and `RAW_TWIN` / `VIEW_INTEGER` format-branching lowering
+//! for both `d16` and 32-bit typed buffer accesses.
 
 use super::*;
 
@@ -432,74 +433,60 @@ impl<'a> Lower<'a> {
             let regs = if d16 { count.div_ceil(2) } else { count };
             let mut vals =
                 self.vgprs(inst, data.as_ref().ok_or("buffer store data")?, regs as u8)?;
-            if d16 {
-                // d16 data is taken as f16, widened for the 32-bit float
-                // store; through a view of an integer format it is a 16-bit
-                // integer, zero- or sign-extended (`integer_view`).
-                // INVARIANT (#207): Branch `d16` typed buffer stores to `bufferStore.i32` on
-                // integer views (`0x404` SINT / `0x405` UINT) vs `bufferStore.f32` (`0x409`) so
-                // `OpTypeImage` matches Vulkan integer `VkBufferView`s.
-                let integer = if typed { self.integer_view(src)? } else { None };
-                if let Some((int, signed)) = integer {
-                    if *offen || *offset != 0 || matches!(off, V::Inst(_)) {
-                        return Err("a typed buffer store at an offset");
-                    }
-                    let (mut vals_f32, mut vals_uint, mut vals_sint) =
-                        (Vec::new(), Vec::new(), Vec::new());
-                    let (f32t, k16, low) = (self.s.t.f32, self.s.m.i32(16), self.s.m.i32(0xFFFF));
-                    for k in 0..count {
-                        let mut x = vals[(k / 2) as usize];
-                        if k % 2 == 1 {
-                            x = self.s.m.bin(c, Bin::LShr, x, k16);
-                        }
-                        vals_f32.push(self.s.op(
-                            c,
-                            "legacyF16ToF32",
-                            Attr::ReadNone,
-                            f32t,
-                            131,
-                            &[x],
-                        ));
-                        vals_uint.push(self.s.m.bin(c, Bin::And, x, low));
-                        let up = self.s.m.bin(c, Bin::Shl, x, k16);
-                        vals_sint.push(self.s.m.bin(c, Bin::AShr, up, k16));
-                    }
-                    let elem = index.unwrap_or(self.s.m.i32(0));
-                    let at = self.begin_guarded(guard);
-                    let (blk_int, blk_sint, blk_uint, blk_f32, blk_done) = (
-                        self.s.m.new_block(),
-                        self.s.m.new_block(),
-                        self.s.m.new_block(),
-                        self.s.m.new_block(),
-                        self.s.m.new_block(),
-                    );
-                    self.s.m.terminate(self.cur, Term::CondBr(int, blk_int, blk_f32));
-                    self.s.m.terminate(blk_int, Term::CondBr(signed, blk_sint, blk_uint));
-                    let void = self.s.t.void;
-                    for (blk, component, is_int, branch_vals) in [
-                        (blk_sint, 0x404u32, true, &vals_sint),
-                        (blk_uint, 0x405u32, true, &vals_uint),
-                        (blk_f32, 0x409u32, false, &vals_f32),
-                    ] {
-                        self.cur = blk;
-                        let h = self.handle(site, src, false, (10 | u, component))?;
-                        let pad = if is_int { self.s.m.i32(0) } else { self.s.m.f32(0) };
-                        let mut branch_args = vec![h, elem, iu];
-                        branch_args.extend_from_slice(branch_vals);
-                        branch_args.resize(3 + 4, pad);
-                        branch_args.push(self.s.m.i8(0xF));
-                        let store_name = if is_int {
-                            "bufferStore.i32"
-                        } else {
-                            "bufferStore.f32"
-                        };
-                        self.s.op(self.cur, store_name, Attr::NoUnwind, void, 69, &branch_args);
-                        self.s.m.terminate(self.cur, Term::Br(blk_done));
-                    }
-                    self.cur = blk_done;
-                    self.end_guarded(at, &[]);
-                    return Ok(());
+            if typed {
+                if *offen || *offset != 0 || matches!(off, V::Inst(_)) {
+                    return Err("a typed buffer store at an offset");
                 }
+                if let Some((int, signed)) = self.integer_view(src)? {
+                    // INVARIANT (#207): Branch typed buffer stores (`d16` and `!d16`) to
+                    // `bufferStore.i32` on integer views (`0x404` SINT / `0x405` UINT) vs
+                    // `bufferStore.f32` (`0x409`) so `OpTypeImage` matches Vulkan integer
+                    // `VkBufferView`s.
+                    let (vals_sint, vals_uint, vals_f32) = if d16 {
+                        let (mut f32v, mut u32v, mut s32v) = (Vec::new(), Vec::new(), Vec::new());
+                        let (f32t, k16, low) =
+                            (self.s.t.f32, self.s.m.i32(16), self.s.m.i32(0xFFFF));
+                        for k in 0..count {
+                            let mut x = vals[(k / 2) as usize];
+                            if k % 2 == 1 {
+                                x = self.s.m.bin(c, Bin::LShr, x, k16);
+                            }
+                            f32v.push(self.s.op(
+                                c,
+                                "legacyF16ToF32",
+                                Attr::ReadNone,
+                                f32t,
+                                131,
+                                &[x],
+                            ));
+                            u32v.push(self.s.m.bin(c, Bin::And, x, low));
+                            let up = self.s.m.bin(c, Bin::Shl, x, k16);
+                            s32v.push(self.s.m.bin(c, Bin::AShr, up, k16));
+                        }
+                        (s32v, u32v, f32v)
+                    } else {
+                        let f32v = vals.iter().map(|&x| self.as_float(x)).collect();
+                        (vals.clone(), vals, f32v)
+                    };
+                    let elem = index.unwrap_or(self.s.m.i32(0));
+                    return self.emit_typed_store_int_branch(
+                        site,
+                        src,
+                        u,
+                        elem,
+                        iu,
+                        guard,
+                        int,
+                        signed,
+                        &vals_sint,
+                        &vals_uint,
+                        &vals_f32,
+                    );
+                }
+            }
+            if d16 {
+                // d16 data is taken as f16, widened for the 32-bit float store
+                // when no integer view metadata is available.
                 let mut wide = Vec::new();
                 for k in 0..count {
                     let mut x = vals[(k / 2) as usize];
@@ -517,11 +504,8 @@ impl<'a> Lower<'a> {
             }
             let mut args = Vec::new();
             let (op, name) = if typed {
-                // shortcut: typed stores are taken to write a float format;
-                // missing channels are zero-padded so partial typed stores lower.
-                if *offen || *offset != 0 || matches!(off, V::Inst(_)) {
-                    return Err("a typed buffer store at an offset");
-                }
+                // shortcut: typed stores without integer view metadata are taken to
+                // write a float format; missing channels are zero-padded.
                 args.push(self.handle(site, src, false, (10 | u, 0x409))?);
                 args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
                 for x in vals {
@@ -603,89 +587,69 @@ impl<'a> Lower<'a> {
                     (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
                 self.s.m.terminate(self.cur, Term::CondBr(has_twin, then_blk, else_blk));
 
+                let mut incoming: Vec<Vec<(V, usize)>> = vec![Vec::with_capacity(4); n_out];
+
                 self.cur = then_blk;
                 let h_twin = self.handle_with_twin(site, src, false, (10 | u, 0x405), true)?;
-                let tc = self.cur;
                 let r_i32 = self.s.op(
-                    tc,
+                    self.cur,
                     "bufferLoad.i32",
                     Attr::ReadOnly,
                     self.s.t.res_ret_i32,
                     68,
                     &[h_twin, index_v, iu],
                 );
-                let mut then_vals = Vec::with_capacity(n_out);
-                if d16 {
-                    let (k16, low) = (self.s.m.i32(16), self.s.m.i32(0xFFFF));
-                    for k in 0..count.div_ceil(2) {
-                        let mut x = None;
-                        for ch in (2 * k..(2 * k + 2).min(count)).rev() {
-                            let f = self.s.m.extract(tc, r_i32, ch);
-                            let h = self.s.m.bin(tc, Bin::And, f, low);
-                            x = Some(match x {
-                                Some(hi) => {
-                                    let hi = self.s.m.bin(tc, Bin::Shl, hi, k16);
-                                    self.s.m.bin(tc, Bin::Or, h, hi)
-                                }
-                                None => h,
-                            });
-                        }
-                        then_vals.push(x.expect("a channel"));
-                    }
-                } else {
-                    for k in 0..count {
-                        then_vals.push(self.s.m.extract(tc, r_i32, k));
-                    }
+                for (k, val) in self
+                    .unpack_typed_load(r_i32, count, d16, true, true)
+                    .into_iter()
+                    .enumerate()
+                {
+                    incoming[k].push((val, self.cur));
                 }
-                let then_end = self.cur;
-                self.s.m.terminate(then_end, Term::Br(join_blk));
+                self.s.m.terminate(self.cur, Term::Br(join_blk));
 
                 self.cur = else_blk;
-                let h_f32 = self.handle(site, src, false, (10 | u, 0x409))?;
-                let ec = self.cur;
-                let r_f32 = self.s.op(
-                    ec,
-                    "bufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    68,
-                    &[h_f32, index_v, iu],
-                );
-                let mut else_vals = Vec::with_capacity(n_out);
-                if d16 {
-                    let (k16, i32t) = (self.s.m.i32(16), self.s.t.i32);
-                    for k in 0..count.div_ceil(2) {
-                        let mut x = None;
-                        for ch in (2 * k..(2 * k + 2).min(count)).rev() {
-                            let f = self.s.m.extract(ec, r_f32, ch);
-                            let h = self
-                                .s
-                                .op(ec, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]);
-                            x = Some(match x {
-                                Some(hi) => {
-                                    let hi = self.s.m.bin(ec, Bin::Shl, hi, k16);
-                                    self.s.m.bin(ec, Bin::Or, h, hi)
-                                }
-                                None => h,
-                            });
-                        }
-                        else_vals.push(x.expect("a channel"));
-                    }
+                // INVARIANT (#207): preserve integer VkBufferView type match on R32_UINT/R32_SINT
+                // when VIEW_RAW_TWIN == 0 and convert float/norm via legacyF32ToF16 for UnpackHalf2x16.
+                if let Some((int, signed)) = self.integer_view(src)? {
+                    self.emit_typed_load_int_branch(
+                        site,
+                        src,
+                        u,
+                        index_v,
+                        iu,
+                        count,
+                        d16,
+                        true,
+                        int,
+                        signed,
+                        join_blk,
+                        &mut incoming,
+                    )?;
                 } else {
-                    for k in 0..count {
-                        let f = self.s.m.extract(ec, r_f32, k);
-                        else_vals.push(self.as_int(f));
+                    let h_f32 = self.handle(site, src, false, (10 | u, 0x409))?;
+                    let r_f32 = self.s.op(
+                        self.cur,
+                        "bufferLoad.f32",
+                        Attr::ReadOnly,
+                        self.s.t.res_ret,
+                        68,
+                        &[h_f32, index_v, iu],
+                    );
+                    for (k, val) in self
+                        .unpack_typed_load(r_f32, count, d16, false, true)
+                        .into_iter()
+                        .enumerate()
+                    {
+                        incoming[k].push((val, self.cur));
                     }
+                    self.s.m.terminate(self.cur, Term::Br(join_blk));
                 }
-                let else_end = self.cur;
-                self.s.m.terminate(else_end, Term::Br(join_blk));
 
                 self.cur = join_blk;
-                for k in 0..n_out {
+                for (k, inc) in incoming.into_iter().enumerate() {
                     let phi = self.s.m.phi(join_blk, self.s.t.i32);
-                    self.s
-                        .m
-                        .set_phi(phi, vec![(then_vals[k], then_end), (else_vals[k], else_end)]);
+                    self.s.m.set_phi(phi, inc);
                     self.write(inst, Reg::V(reg + k as u8), phi, guard);
                 }
                 return Ok(());
@@ -709,84 +673,33 @@ impl<'a> Lower<'a> {
                     68,
                     &[h, index, iu],
                 )
-            } else if d16 && let Some((int, signed)) = self.integer_view(src)? {
-                // INVARIANT (#207): Branch `d16` typed buffer loads to `bufferLoad.i32` on
-                // integer views (`0x404` SINT / `0x405` UINT) vs `bufferLoad.f32` (`0x409`) so
-                // `OpTypeImage` matches Vulkan integer `VkBufferView`s.
-                let regs = count.div_ceil(2) as usize;
-                let (blk_int, blk_sint, blk_uint, blk_f32, blk_done) = (
-                    self.s.m.new_block(),
-                    self.s.m.new_block(),
-                    self.s.m.new_block(),
-                    self.s.m.new_block(),
-                    self.s.m.new_block(),
-                );
-                self.s.m.terminate(self.cur, Term::CondBr(int, blk_int, blk_f32));
-                self.s.m.terminate(blk_int, Term::CondBr(signed, blk_sint, blk_uint));
-                let i32t = self.s.t.i32;
+            } else if let Some((int, signed)) = self.integer_view(src)? {
+                // INVARIANT (#207): Branch typed buffer loads (`d16` and `!d16`) to
+                // `bufferLoad.i32` on integer views (`0x404` SINT / `0x405` UINT) vs
+                // `bufferLoad.f32` (`0x409`) so `OpTypeImage` matches Vulkan integer `VkBufferView`s.
+                let regs = if d16 { count.div_ceil(2) } else { count } as usize;
+                let blk_done = self.s.m.new_block();
                 let mut incoming: Vec<Vec<(V, usize)>> = vec![Vec::with_capacity(3); regs];
-                for (blk, component, is_int) in [
-                    (blk_sint, 0x404u32, true),
-                    (blk_uint, 0x405u32, true),
-                    (blk_f32, 0x409u32, false),
-                ] {
-                    self.cur = blk;
-                    let h = self.handle(site, src, false, (10 | u, component))?;
-                    let r = if is_int {
-                        self.s.op(
-                            self.cur,
-                            "bufferLoad.i32",
-                            Attr::ReadOnly,
-                            self.s.t.res_ret_i32,
-                            68,
-                            &[h, index, iu],
-                        )
-                    } else {
-                        self.s.op(
-                            self.cur,
-                            "bufferLoad.f32",
-                            Attr::ReadOnly,
-                            self.s.t.res_ret,
-                            68,
-                            &[h, index, iu],
-                        )
-                    };
-                    let low = self.s.m.i32(0xFFFF);
-                    let k16 = self.s.m.i32(16);
-                    for k in 0..count.div_ceil(2) {
-                        let mut x = None;
-                        for ch in (2 * k..(2 * k + 2).min(count)).rev() {
-                            let f = self.s.m.extract(self.cur, r, ch);
-                            let h16 = if is_int {
-                                self.s.m.bin(self.cur, Bin::And, f, low)
-                            } else {
-                                self.s.op(
-                                    self.cur,
-                                    "legacyF32ToF16",
-                                    Attr::ReadNone,
-                                    i32t,
-                                    130,
-                                    &[f],
-                                )
-                            };
-                            x = Some(match x {
-                                Some(hi) => {
-                                    let hi = self.s.m.bin(self.cur, Bin::Shl, hi, k16);
-                                    self.s.m.bin(self.cur, Bin::Or, h16, hi)
-                                }
-                                None => h16,
-                            });
-                        }
-                        incoming[k as usize].push((x.expect("a channel"), self.cur));
-                    }
-                    self.s.m.terminate(self.cur, Term::Br(blk_done));
-                }
+                self.emit_typed_load_int_branch(
+                    site,
+                    src,
+                    u,
+                    index,
+                    iu,
+                    count,
+                    d16,
+                    false,
+                    int,
+                    signed,
+                    blk_done,
+                    &mut incoming,
+                )?;
                 self.cur = blk_done;
                 let Some(Operand::Vector { reg, .. }) = *data else {
                     return Err("a buffer result");
                 };
                 for (k, inc) in incoming.into_iter().enumerate() {
-                    let phi = self.s.m.phi(blk_done, i32t);
+                    let phi = self.s.m.phi(blk_done, self.s.t.i32);
                     self.s.m.set_phi(phi, inc);
                     self.write(inst, Reg::V(reg + k as u8), phi, guard);
                 }
@@ -850,47 +763,167 @@ impl<'a> Lower<'a> {
         let Some(Operand::Vector { reg, .. }) = *data else {
             return Err("a buffer result");
         };
-        if d16 {
-            // Two f16 channels per VGPR (an odd last high half 0); the low
-            // 16 bits of an integer view's (see the stores above).
-            let integer = if typed && !half_view { self.integer_view(src)? } else { None };
-            let k16 = self.s.m.i32(16);
-            let i32t = self.s.t.i32;
-            for k in 0..count.div_ceil(2) {
-                let mut x = None;
-                for ch in (2 * k..(2 * k + 2).min(count)).rev() {
-                    let f = self.s.m.extract(c, r, ch);
-                    let mut h = if half_view {
-                        let low = self.s.m.i32(0xFFFF);
-                        self.s.m.bin(c, Bin::And, f, low)
-                    } else {
-                        self.s
-                            .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f])
-                    };
-                    if let Some((int, _)) = integer {
-                        let bits = self.as_int(f);
-                        let low = self.s.m.i32(0xFFFF);
-                        let low = self.s.m.bin(c, Bin::And, bits, low);
-                        h = self.s.m.select(c, int, low, h);
-                    }
-                    x = Some(match x {
-                        Some(hi) => {
-                            let hi = self.s.m.bin(c, Bin::Shl, hi, k16);
-                            self.s.m.bin(c, Bin::Or, h, hi)
-                        }
-                        None => h,
-                    });
-                }
-                self.write(inst, Reg::V(reg + k as u8), x.expect("a channel"), guard);
-            }
-            return Ok(());
-        }
-        for k in 0..count {
-            let x = self.s.m.extract(c, r, k);
-            let x = if half_view { x } else { self.as_int(x) };
+        let vals = self.unpack_typed_load(r, count, d16, half_view, half_view);
+        for (k, x) in vals.into_iter().enumerate() {
             self.write(inst, Reg::V(reg + k as u8), x, guard);
         }
         Ok(())
     }
 
+    /// Branches a typed `buffer_store_format_*` across `blk_sint` (`0x404`, `bufferStore.i32`),
+    /// `blk_uint` (`0x405`, `bufferStore.i32`), and `blk_f32` (`0x409`, `bufferStore.f32`)
+    /// so `OpTypeImage` matches integer `VkBufferView`s for both `d16` and `!d16` stores.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_typed_store_int_branch(
+        &mut self,
+        site: Site,
+        src: &Source,
+        u: u32,
+        elem: V,
+        iu: V,
+        guard: Option<V>,
+        int: V,
+        signed: V,
+        vals_sint: &[V],
+        vals_uint: &[V],
+        vals_f32: &[V],
+    ) -> Result<(), Why> {
+        let at = self.begin_guarded(guard);
+        let (blk_int, blk_sint, blk_uint, blk_f32, blk_done) = (
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+        );
+        self.s.m.terminate(self.cur, Term::CondBr(int, blk_int, blk_f32));
+        self.s.m.terminate(blk_int, Term::CondBr(signed, blk_sint, blk_uint));
+        let void = self.s.t.void;
+        for (blk, component, is_int, branch_vals) in [
+            (blk_sint, 0x404u32, true, vals_sint),
+            (blk_uint, 0x405u32, true, vals_uint),
+            (blk_f32, 0x409u32, false, vals_f32),
+        ] {
+            self.cur = blk;
+            let h = self.handle(site, src, false, (10 | u, component))?;
+            let pad = if is_int { self.s.m.i32(0) } else { self.s.m.f32(0) };
+            let mut branch_args = vec![h, elem, iu];
+            branch_args.extend_from_slice(branch_vals);
+            branch_args.resize(3 + 4, pad);
+            branch_args.push(self.s.m.i8(0xF));
+            let store_name = if is_int {
+                "bufferStore.i32"
+            } else {
+                "bufferStore.f32"
+            };
+            self.s.op(self.cur, store_name, Attr::NoUnwind, void, 69, &branch_args);
+            self.s.m.terminate(self.cur, Term::Br(blk_done));
+        }
+        self.cur = blk_done;
+        self.end_guarded(at, &[]);
+        Ok(())
+    }
+
+    /// Emits a 3-way `(blk_sint, blk_uint, blk_f32)` typed buffer load branch for `(int, signed)`
+    /// starting from `self.cur`, appending `(val, pred_blk)` for each result channel into
+    /// `incoming`, and terminating each branch with `Br(join_blk)`.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_typed_load_int_branch(
+        &mut self,
+        site: Site,
+        src: &Source,
+        u: u32,
+        index: V,
+        iu: V,
+        count: u32,
+        d16: bool,
+        half_view: bool,
+        int: V,
+        signed: V,
+        join_blk: usize,
+        incoming: &mut [Vec<(V, usize)>],
+    ) -> Result<(), Why> {
+        let (blk_int, blk_sint, blk_uint, blk_f32) = (
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+        );
+        self.s.m.terminate(self.cur, Term::CondBr(int, blk_int, blk_f32));
+        self.s.m.terminate(blk_int, Term::CondBr(signed, blk_sint, blk_uint));
+        for (blk, component, is_int) in [
+            (blk_sint, 0x404u32, true),
+            (blk_uint, 0x405u32, true),
+            (blk_f32, 0x409u32, false),
+        ] {
+            self.cur = blk;
+            let h = self.handle(site, src, false, (10 | u, component))?;
+            let (name, ret_ty) = if is_int {
+                ("bufferLoad.i32", self.s.t.res_ret_i32)
+            } else {
+                ("bufferLoad.f32", self.s.t.res_ret)
+            };
+            let r = self.s.op(self.cur, name, Attr::ReadOnly, ret_ty, 68, &[h, index, iu]);
+            let vals = self.unpack_typed_load(r, count, d16, is_int, half_view);
+            for (k, val) in vals.into_iter().enumerate() {
+                incoming[k].push((val, self.cur));
+            }
+            self.s.m.terminate(self.cur, Term::Br(join_blk));
+        }
+        Ok(())
+    }
+
+    /// Extracts `count` typed-buffer load channels from `r` in `self.cur`, packing pairs
+    /// into 16-bit halves when `d16` and converting `f32` channels via `legacyF32ToF16`
+    /// (`d16` or `half_view`) or `as_int` (`!d16 && !half_view`).
+    fn unpack_typed_load(
+        &mut self,
+        r: V,
+        count: u32,
+        d16: bool,
+        is_int: bool,
+        half_view: bool,
+    ) -> Vec<V> {
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        if d16 {
+            let (k16, low) = (self.s.m.i32(16), self.s.m.i32(0xFFFF));
+            (0..count.div_ceil(2))
+                .map(|k| {
+                    let mut x = None;
+                    for ch in (2 * k..(2 * k + 2).min(count)).rev() {
+                        let f = self.s.m.extract(c, r, ch);
+                        let h = if is_int {
+                            self.s.m.bin(c, Bin::And, f, low)
+                        } else {
+                            self.s
+                                .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f])
+                        };
+                        x = Some(match x {
+                            Some(hi) => {
+                                let hi = self.s.m.bin(c, Bin::Shl, hi, k16);
+                                self.s.m.bin(c, Bin::Or, h, hi)
+                            }
+                            None => h,
+                        });
+                    }
+                    x.expect("a channel")
+                })
+                .collect()
+        } else {
+            (0..count)
+                .map(|k| {
+                    let f = self.s.m.extract(c, r, k);
+                    if is_int {
+                        f
+                    } else if half_view {
+                        self.s
+                            .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f])
+                    } else {
+                        self.as_int(f)
+                    }
+                })
+                .collect()
+        }
+    }
 }

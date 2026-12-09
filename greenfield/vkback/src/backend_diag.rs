@@ -310,7 +310,16 @@ impl VulkanBackend {
 
     /// Live debugging: every op submitted and waited for alone, with pipeline statistics per draw
     /// (needs VKB_STATS at start for the query pool).
+    ///
+    /// When `on` is `true`, joins any pending aside descriptor work and clears `Aside::collecting`
+    /// so subsequent per-op writes update descriptors and `strides` synchronously before inspection.
     pub fn debug_ops(&mut self, on: bool) {
+        if on {
+            // INVARIANT (#207): Flush any deferred `Job::Buf` SLOT_STRIDES writes before per-op
+            // inspection (`watch_dump` / `<shot>.trace`), because `Aside::collecting` stays true
+            // after batched `Execute` and would otherwise leave host `strides` stale/zeroed.
+            self.aside_join();
+        }
         self.batch = !on;
         self.qstats = on && self.qpool != vk::QueryPool::null();
     }

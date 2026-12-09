@@ -2641,4 +2641,206 @@ mod tests {
             "cross-barrier image UAV store+load must set both 0x1000 and 0x4000"
         );
     }
+
+    fn probe_and_validate_spirv(lowered: &Lowered, tag: &str) {
+        let Some(home) = std::env::var_os("HOME") else {
+            return;
+        };
+        let probe = std::path::PathBuf::from(home).join(".cache/boxon-vulkan/bin/dxil-probe");
+        if !probe.is_file() {
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!("boxon-lower-{tag}-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let in_dxil = tmp.join("test.dxil");
+        let out_spv = tmp.join("test.spv");
+        std::fs::write(&in_dxil, &lowered.dxil).unwrap();
+        let dwords = lowered
+            .user_data
+            .iter()
+            .map(|u| u.index + 1)
+            .max()
+            .unwrap_or(0)
+            .div_ceil(4)
+            * 4;
+        let mut cmd = std::process::Command::new(&probe);
+        cmd.args([&in_dxil, &out_spv])
+            .args(["--push-base", "0", "--user-dwords"])
+            .arg(dwords.to_string());
+        if !lowered.root_srvs.is_empty() {
+            let roots: Vec<String> = lowered.root_srvs.iter().map(|s| format!("s:{s}")).collect();
+            cmd.arg("--root").arg(roots.join(","));
+        }
+        let out = cmd.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && stdout.contains("\"status\":\"ok\""),
+            "dxil-probe failed on {tag}: stdout={stdout} stderr={stderr}"
+        );
+        if let Ok(val) = std::process::Command::new("spirv-val").arg(&out_spv).output() {
+            assert!(
+                val.status.success(),
+                "spirv-val failed on {tag}: {}",
+                String::from_utf8_lossy(&val.stderr)
+            );
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn non_d16_typed_buffer_load_and_store_branch_on_integer_view() {
+        super::set_vkback_host();
+        // `!d16 && !half_view`: `buffer_load_format_x` consumed as integer +
+        // `buffer_store_format_xyzw` must both branch on `integer_view` (`i32` vs `f32`).
+        let mubuf_load_x = (0x38 << 26) | (1 << 13);
+        let mubuf_load_w1 = (128 << 24) | (1 << 16) | (1 << 8); // v1, v0, s[4:7], 0 idxen
+        let mubuf_store_xyzw = (0x38 << 26) | (0x007 << 18) | (1 << 13);
+        let mubuf_store_w1 = (128 << 24) | (1 << 16) | (2 << 8); // v[2:5], v0, s[4:7], 0 idxen
+        let words = [
+            0xBE81_0380,              // s_mov_b32 s1, 0
+            0xF408_0100, 0xFA00_0000, // s_load_dwordx4 s[4:7], s[0:1], 0
+            0xBF8C_C07F,              // s_waitcnt lgkmcnt(0)
+            mubuf_load_x,
+            mubuf_load_w1,
+            0x4A04_0281, // v_add_nc_u32 v2, 1, v1 (non-half consume)
+            0x7E06_0302, // v_mov_b32 v3, v2
+            0x7E08_0302, // v_mov_b32 v4, v2
+            0x7E0A_0302, // v_mov_b32 v5, v2
+            mubuf_store_xyzw,
+            mubuf_store_w1,
+            S_ENDPGM,
+        ];
+        let uav = UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        };
+        let lowered = lower_with(&words, vec![root(RootType::Table, 0, 0)], vec![uav])
+            .expect("!d16 typed load + xyzw store must lower");
+        assert!(
+            lowered.op_names.iter().any(|n| n == "bufferLoad.i32"),
+            "non-d16 typed load must emit bufferLoad.i32 branch"
+        );
+        assert!(
+            lowered.op_names.iter().any(|n| n == "bufferLoad.f32"),
+            "non-d16 typed load must emit bufferLoad.f32 fallback"
+        );
+        assert!(
+            lowered.op_names.iter().any(|n| n == "bufferStore.i32"),
+            "non-d16 typed store must emit bufferStore.i32 branch"
+        );
+        assert!(
+            lowered.op_names.iter().any(|n| n == "bufferStore.f32"),
+            "non-d16 typed store must emit bufferStore.f32 fallback"
+        );
+        probe_and_validate_spirv(&lowered, "non-d16-load-store");
+    }
+
+    #[test]
+    fn half_view_non_d16_typed_buffer_load_checks_integer_view_when_not_raw_twin() {
+        super::set_vkback_host();
+        // `half_view && !d16`: `buffer_load_format_x` + `v_fma_mix_f32 v2, sel_lo(v1), 0.5, 0.0`
+        // must branch `VIEW_RAW_TWIN == 0` through `integer_view` (`bufferLoad.i32` on R32_*INT,
+        // `bufferLoad.f32` + `legacyF32ToF16` on float/norm formats).
+        let mubuf_load_x = (0x38 << 26) | (1 << 13);
+        let mubuf_load_w1 = (128 << 24) | (1 << 16) | (1 << 8); // v1, v0, s[4:7], 0 idxen
+        let fma_w0 = (0x33 << 26) | (0x20 << 16) | 2;
+        let fma_w1 = (128 << 18) | (240 << 9) | 257 | (1 << 27); // opsel_hi bit 0 -> sel_lo(v1)
+        let words = [
+            0xBE81_0380,              // s_mov_b32 s1, 0
+            0xF408_0100, 0xFA00_0000, // s_load_dwordx4 s[4:7], s[0:1], 0
+            0xBF8C_C07F,              // s_waitcnt lgkmcnt(0)
+            mubuf_load_x,
+            mubuf_load_w1,
+            fma_w0,
+            fma_w1,
+            0xD834_0000, 0x0000_0200, // ds_write_b32 v0, v2
+            S_ENDPGM,
+        ];
+        let srv = UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        };
+        let lowered = lower_with(&words, vec![root(RootType::Table, 0, 0)], vec![srv])
+            .expect("half_view non-d16 typed load must lower");
+        assert!(
+            lowered.bounded_handles > 0,
+            "half_view non-d16 load must emit RAW_TWIN companion path"
+        );
+        assert!(
+            lowered.op_names.iter().any(|n| n == "bufferLoad.i32"),
+            "half_view non-d16 load must emit bufferLoad.i32"
+        );
+        assert!(
+            lowered.op_names.iter().any(|n| n == "bufferLoad.f32"),
+            "half_view non-d16 load must emit bufferLoad.f32 fallback when VIEW_RAW_TWIN == 0"
+        );
+        assert!(
+            lowered.op_names.iter().any(|n| n == "legacyF32ToF16"),
+            "half_view non-d16 load must convert float/norm f32 via legacyF32ToF16"
+        );
+        probe_and_validate_spirv(&lowered, "half-view-non-d16");
+    }
+
+    #[test]
+    fn non_d16_typed_buffer_phi_view_load_and_partial_store_branch_on_integer_view() {
+        super::set_vkback_host();
+        // `Source::Phi` non-d16 `buffer_load_format_xy` + partial `buffer_store_format_xy`
+        // must branch on `integer_view` across both load and zero-padded store channels.
+        let mubuf_load_xy = (0x38 << 26) | (0x001 << 18) | (1 << 13);
+        let mubuf_load_w1 = (128 << 24) | (1 << 16) | (1 << 8); // v[1:2], v0, s[4:7], 0 idxen
+        let mubuf_store_xy = (0x38 << 26) | (0x005 << 18) | (1 << 13);
+        let mubuf_store_w1 = (128 << 24) | (1 << 16) | (3 << 8); // v[3:4], v0, s[4:7], 0 idxen
+        let words = [
+            0xBE83_0380,              // s_mov_b32 s3, 0
+            0xBF06_8000,              // s_cmp_eq_u32 s0, 0
+            0xBF84_0003,              // s_cbranch_scc0 +3 dwords -> else_blk
+            0xF408_0101, 0xFA00_0000, // s_load_dwordx4 s[4:7], s[2:3], 0
+            0xBF82_0002,              // s_branch +2 dwords -> join
+            // else_blk:
+            0xF408_0101, 0xFA00_0010, // s_load_dwordx4 s[4:7], s[2:3], 16
+            // join:
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            mubuf_load_xy,
+            mubuf_load_w1,
+            0x4A06_0281, // v_add_nc_u32 v3, 1, v1
+            0x4A08_0481, // v_add_nc_u32 v4, 1, v2
+            mubuf_store_xy,
+            mubuf_store_w1,
+            S_ENDPGM,
+        ];
+        let uav = |off, slot| UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: off,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 2,
+            slot,
+        };
+        let lowered = lower_with(
+            &words,
+            vec![root(RootType::Constants, 0, 0), root(RootType::Table, 2, 1)],
+            vec![uav(0, 1), uav(4, 2)],
+        )
+        .expect("Phi non-d16 typed load + partial xy store must lower");
+        assert!(lowered.op_names.iter().any(|n| n == "bufferLoad.i32"));
+        assert!(lowered.op_names.iter().any(|n| n == "bufferLoad.f32"));
+        assert!(lowered.op_names.iter().any(|n| n == "bufferStore.i32"));
+        assert!(lowered.op_names.iter().any(|n| n == "bufferStore.f32"));
+        probe_and_validate_spirv(&lowered, "non-d16-phi-xy");
+    }
 }
