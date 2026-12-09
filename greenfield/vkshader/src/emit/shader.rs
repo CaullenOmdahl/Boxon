@@ -272,6 +272,12 @@ pub(crate) struct Shader {
     pub nonuniform_handles: u32,
     /// Heap handles shifted into immutable companion slots (`[VKBACK_RAW_VIEWS, ...)`).
     pub bounded_handles: u32,
+    #[cfg(test)]
+    pub coherent_handles: u32,
+    #[cfg(test)]
+    pub uav_handles: u32,
+    #[cfg(test)]
+    pub op_names: Vec<String>,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
@@ -334,6 +340,12 @@ impl Shader {
             flags: 0,
             nonuniform_handles: 0,
             bounded_handles: 0,
+            #[cfg(test)]
+            coherent_handles: 0,
+            #[cfg(test)]
+            uav_handles: 0,
+            #[cfg(test)]
+            op_names: Vec::new(),
             threads: None,
             wave_size: None,
             lds_dwords: 0,
@@ -366,6 +378,8 @@ impl Shader {
         opcode: u32,
         args: &[V],
     ) -> V {
+        #[cfg(test)]
+        self.op_names.push(name.to_owned());
         let mut params = vec![self.t.i32];
         params.extend(args.iter().map(|&a| self.m.type_of(a)));
         let fty = self.m.func_ty(ret, params);
@@ -576,6 +590,11 @@ impl Shader {
         };
         self.nonuniform_handles += u32::from(nonuniform);
         self.bounded_handles += u32::from(bounded);
+        #[cfg(test)]
+        {
+            self.coherent_handles += u32::from(props.0 & 0x4000 != 0);
+            self.uav_handles += u32::from(props.0 & 0x1000 != 0);
+        }
         let (s, n) = (self.m.bool(sampler), self.m.bool(nonuniform));
         let h = self.op(
             block,

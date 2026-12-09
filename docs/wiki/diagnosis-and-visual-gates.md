@@ -4,7 +4,16 @@ Standard operating procedure for diagnosing rendering, shader, residency, and fr
 
 ## 1. Before Editing Any Code
 1. Check [unknowns.md](unknowns.md) and [obligations.md](obligations.md) so you do not re-test ruled-out hypotheses or violate an existing invariant.
-2. Profile top-down first:
+2. **Classify the action by Evidence Tier (T0–T3) — never edit production code at T0:**
+   - **T0 (Hypothesis):** Code looks suspicious, no runtime proof. Run a read-only discriminating probe (SQL query on shader DB, `vk.log` / `gpuprof`, `VKB_WATCH_SHADER`, unit test) and log it in [unknowns.md](unknowns.md).
+   - **T1 (Static-Proven Bug):** Proven by code + failing unit test or `spirv-val`. May fix as a standalone correctness bug with a regression test, without claiming it solves an unattributed live symptom.
+   - **T2 (Runtime-Attributed):** Direct runtime proof linking this exact shader/path to the broken draw call or active bottleneck. Land a single-variable fix and verify live.
+   - **T3 (Verified):** Before/after A/B metric or live frame of the exact affected region + unit/policy/`spirv-val` green. Allowed to close.
+3. **Mandatory 3-Line Pre-Edit Gate:** Before any non-trivial production edit, state:
+   - **Tier:** `T1` / `T2` / `Refactor`
+   - **Evidence:** exact `file:line` + query/profiler/test output (no "probably" / "might")
+   - **Kill Switch:** exact metric or visual check that must move; if it does not move on a single-variable run, revert immediately (unless keeping a standalone T1 fix with a unit test, in which case log in `unknowns.md` that it did not fix the live symptom).
+4. Profile top-down first:
    - **CPU / Sync / Residency:** inspect settled 60-frame windows in `vk.log` (`live: call Execute`, `slot_reads`, `RtasBuild`, `present: pipelines`, `VRAM`, `in GTT`, `refused (VRAM budget)`).
    - **GPU Critical Path:** run `./tools/smoke-gate.sh --no-build --preset series-x --gpuprof ...` and rank passes in `shot.gpuprof`.
    - **Texture Integrity:** run `shot.texcheck` (default enabled when `--no-texcheck` is omitted).

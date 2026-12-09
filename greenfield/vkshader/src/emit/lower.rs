@@ -89,6 +89,15 @@ pub(crate) struct Lowered {
     /// Heap handles shifted into immutable companion slots (`VKBACK_RAW_VIEWS`).
     #[cfg(test)]
     pub bounded_handles: u32,
+    /// Heap handles marked globally coherent (`0x4000`).
+    #[cfg(test)]
+    pub coherent_handles: u32,
+    /// Heap handles marked as UAVs (`0x1000`).
+    #[cfg(test)]
+    pub uav_handles: u32,
+    /// DXIL intrinsic names (`dx.op.<name>`) emitted during lowering.
+    #[cfg(test)]
+    pub op_names: Vec<String>,
     /// Whether the program uses wave operations.
     #[cfg(test)]
     pub wave_ops: bool,
@@ -343,6 +352,9 @@ struct Lower<'a> {
     /// they are globally coherent; a load in a loop that only waits would
     /// be made once otherwise.
     coherent: HashSet<(usize, u32)>,
+    /// Coherent UAV descriptor loads (`ResourceHeap` and dynamic-index `Table` accesses) tracked by
+    /// `(load_site, first_dword)` when [`Self::entry`] cannot resolve a static root-table slot.
+    coherent_loads: HashSet<(Site, u8)>,
     /// In the instruction being lowered: the view over title memory its root
     /// view's bytes are in ([`Lower::root_memory`]).
     root_copy: Option<V>,
@@ -2081,6 +2093,7 @@ impl<'a> Lower<'a> {
             read_phis: HashSet::new(),
             stale: HashSet::new(),
             coherent: HashSet::new(),
+            coherent_loads: HashSet::new(),
             root_copy: None,
             page_there: None,
             flat_done: HashSet::new(),
@@ -2968,6 +2981,12 @@ impl<'a> Lower<'a> {
             #[cfg(test)]
             bounded_handles: self.s.bounded_handles,
             #[cfg(test)]
+            coherent_handles: self.s.coherent_handles,
+            #[cfg(test)]
+            uav_handles: self.s.uav_handles,
+            #[cfg(test)]
+            op_names: std::mem::take(&mut self.s.op_names),
+            #[cfg(test)]
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
             #[cfg(test)]
             memory_lookups: self.memory_lookups,
@@ -3638,7 +3657,27 @@ impl<'a> Lower<'a> {
         saw_int_consumer
     }
 
-    /// See [`Lower::coherent`].
+    /// Returns whether `src` is a coherent UAV descriptor (either via a static root-table slot in
+    /// [`Self::coherent`] or via a `ResourceHeap`/dynamic descriptor load in [`Self::coherent_loads`]).
+    fn is_coherent(&self, src: &Source) -> bool {
+        self.entry(src).is_some_and(|e| self.coherent.contains(&e))
+            || matches!(
+                src,
+                Source::Loaded { load, first } if self.coherent_loads.contains(&(*load, *first))
+            )
+    }
+
+    fn has_resource_heap_load(&self, src: &Source) -> bool {
+        let Source::Loaded { load, .. } = src else {
+            return false;
+        };
+        self.scalar
+            .get(load)
+            .and_then(|a| self.x.native.layout.get(a.param))
+            .is_some_and(|p| p.root == RootType::ResourceHeap)
+    }
+
+    /// See [`Lower::coherent`] and [`Lower::coherent_loads`].
     fn find_coherent(&mut self) {
         let found: Vec<_> = self
             .x
@@ -3658,8 +3697,8 @@ impl<'a> Lower<'a> {
         // INVARIANT (#154, #166, #207): On PC RDNA WGPs (2 CUs with separate L0 caches), compute
         // shaders that read-after-write a UAV across `s_barrier` omit console GLC/DLC bits.
         // Mark image UAVs coherent on image read+write+s_barrier, and surgically mark any specific
-        // buffer UAV entry that is BOTH written and read in the same `s_barrier` compute shader
-        // (fixing WGP character skinning/morph passes without hurting RT/lighting SRV/write-only UAVs).
+        // buffer UAV (static table entry OR `ResourceHeap` load `(load, first)`) that is BOTH
+        // written and read in the same `s_barrier` compute shader.
         let cv_mode = crate::env_var("BOXON_COHERENT_VIEWS").unwrap_or_default();
         let cv_off = cv_mode.trim() == "0";
         let cv_all = cv_mode.trim().eq_ignore_ascii_case("all");
@@ -3685,33 +3724,84 @@ impl<'a> Lower<'a> {
                 }
             }
             if has_barrier && has_uav_write && has_uav_read {
-                let uav_entries: Vec<_> = self
-                    .x
-                    .res
-                    .descriptors
-                    .iter()
-                    .filter(|d| self.used_kind(&d.source).is_some_and(|u| u.kind == ResourceType::Uav))
-                    .filter_map(|d| self.entry(&d.source))
-                    .collect();
-                self.coherent.extend(uav_entries);
+                let mut img_heap_written = HashSet::new();
+                let mut img_heap_read = HashSet::new();
+                for d in &self.x.res.descriptors {
+                    if d.role != Role::Resource {
+                        continue;
+                    }
+                    let n = self.x.p.blocks[d.site.0].insts[d.site.1].name();
+                    if self.used_kind(&d.source).is_some_and(|u| u.kind == ResourceType::Uav) {
+                        if let Some(e) = self.entry(&d.source) {
+                            self.coherent.insert(e);
+                        } else if let Source::Loaded { load, first } = d.source {
+                            self.coherent_loads.insert((load, first));
+                        }
+                    } else if self.has_resource_heap_load(&d.source)
+                        && let Source::Loaded { load, first } = d.source
+                    {
+                        if n.starts_with("image_store") || n.starts_with("image_atomic_") {
+                            self.coherent_loads.insert((load, first));
+                            img_heap_written.insert((load, first));
+                        } else if n.starts_with("image_load") {
+                            img_heap_read.insert((load, first));
+                        } else if cv_all
+                            && (n.starts_with("buffer_store_")
+                                || n.starts_with("buffer_atomic_")
+                                || n.starts_with("buffer_load_"))
+                        {
+                            self.coherent_loads.insert((load, first));
+                        }
+                    }
+                }
+                for key in img_heap_written.intersection(&img_heap_read) {
+                    self.coherent_loads.insert(*key);
+                }
             }
             if has_barrier && !cv_all {
                 let mut buf_written = HashSet::new();
                 let mut buf_read = HashSet::new();
+                let mut heap_written = HashSet::new();
+                let mut heap_read = HashSet::new();
                 for d in &self.x.res.descriptors {
-                    if !self.used_kind(&d.source).is_some_and(|u| u.kind == ResourceType::Uav) {
+                    if d.role != Role::Resource {
                         continue;
                     }
-                    let Some(e) = self.entry(&d.source) else { continue };
                     let n = self.x.p.blocks[d.site.0].insts[d.site.1].name();
-                    if n.starts_with("buffer_store_") || n.starts_with("buffer_atomic_") {
-                        buf_written.insert(e);
-                    } else if n.starts_with("buffer_load_") {
-                        buf_read.insert(e);
+                    let is_write = n.starts_with("buffer_store_") || n.starts_with("buffer_atomic_");
+                    let is_read = n.starts_with("buffer_load_");
+                    if !is_write && !is_read {
+                        continue;
+                    }
+                    if self.used_kind(&d.source).is_some_and(|u| u.kind == ResourceType::Uav) {
+                        if let Some(e) = self.entry(&d.source) {
+                            if is_write {
+                                buf_written.insert(e);
+                            } else {
+                                buf_read.insert(e);
+                            }
+                        } else if let Source::Loaded { load, first } = d.source {
+                            if is_write {
+                                heap_written.insert((load, first));
+                            } else {
+                                heap_read.insert((load, first));
+                            }
+                        }
+                    } else if self.has_resource_heap_load(&d.source)
+                        && let Source::Loaded { load, first } = d.source
+                    {
+                        if is_write {
+                            heap_written.insert((load, first));
+                        } else {
+                            heap_read.insert((load, first));
+                        }
                     }
                 }
                 for e in buf_written.intersection(&buf_read) {
                     self.coherent.insert(*e);
+                }
+                for key in heap_written.intersection(&heap_read) {
+                    self.coherent_loads.insert(*key);
                 }
             }
         }
@@ -8787,28 +8877,98 @@ impl<'a> Lower<'a> {
         Ok(Some(self.s.m.cmp(c, pred::NE, x, zero)))
     }
 
+    /// The view-heap slot index of `src` when it comes from a descriptor table or
+    /// heap (`Loaded`, `Phi`, or per-lane `Select`/`Fetched`/`Lanes`/`LanePhi`).
+    fn heap_slot(&mut self, src: &Source, sampler: bool) -> Result<V, Why> {
+        match src {
+            Source::Loaded { load, first } => self.heap_index(*load, *first, sampler),
+            Source::Phi { block, args } => {
+                let mut incoming = Vec::new();
+                for (&q, arg) in self.x.p.blocks[*block].preds.iter().zip(args) {
+                    if self.block[q].is_none() {
+                        continue;
+                    }
+                    let Some(tail) = self.tail[q] else {
+                        return Err("a descriptor chosen by control flow");
+                    };
+                    let at = self.edges.get(&(q, *block)).copied().unwrap_or(tail);
+                    let here = std::mem::replace(&mut self.cur, at);
+                    let index = match arg {
+                        Source::Loaded { load, first } => self.heap_index(*load, *first, sampler),
+                        Source::Phi { .. } | Source::Select { .. } => self.heap_slot(arg, sampler),
+                        _ => Err("a descriptor chosen by control flow"),
+                    };
+                    self.cur = here;
+                    incoming.push((index?, at));
+                }
+                let join = self.block[*block].ok_or("a descriptor chosen by control flow")?;
+                let phi = self.s.m.phi(join, self.s.t.i32);
+                self.s.m.set_phi(phi, incoming);
+                Ok(phi)
+            }
+            _ => self.lane_heap_index(src, sampler),
+        }
+    }
+
     /// The host's word for the buffer view `src` names: its stride and
     /// format kind ([`super::shader::SLOT_STRIDES`]). For a view picked
     /// from the heap (`ResourceHeap`), and with `tables` for one in a
-    /// descriptor table too (its slot is the table's heap slot as well).
+    /// descriptor table too (including `Phi`/`Select`/`Fetched`/`Lanes`/`LanePhi`
+    /// heap/table views).
     fn slot_word(&mut self, src: &Source, tables: bool) -> Result<Option<V>, Why> {
-        let Source::Loaded { load, first } = src else {
-            return Ok(None);
+        let (key, slot) = match src {
+            Source::Loaded { load, first } => {
+                let heap = self
+                    .scalar
+                    .get(load)
+                    .and_then(|a| self.x.native.layout.get(a.param))
+                    .is_some_and(|p| p.root == RootType::ResourceHeap || tables && p.root == RootType::Table);
+                if !heap {
+                    return Ok(None);
+                }
+                let key = (self.cur, *load, *first);
+                if let Some(&v) = self.strides.get(&key) {
+                    return Ok(Some(v));
+                }
+                (Some(key), self.heap_index(*load, *first, false)?)
+            }
+            // INVARIANT (#207): Resolve control-flow/per-lane heap and table descriptors via
+            // `heap_slot` instead of returning `Ok(None)`, so `raw_twin_view` and
+            // `integer_view` do not bypass `VIEW_RAW_TWIN` / `VIEW_INTEGER`.
+            Source::Phi { .. }
+            | Source::Select { .. }
+            | Source::Fetched { .. }
+            | Source::Lanes { .. }
+            | Source::LanePhi { .. }
+                if tables =>
+            {
+                let leaves = src.leaves();
+                let mut saw_heap = false;
+                let all_heap = leaves.iter().all(|leaf| match leaf {
+                    Source::Loaded { load, .. } | Source::Fetched { load, .. } => {
+                        let ok = self
+                            .scalar
+                            .get(load)
+                            .and_then(|a| self.x.native.layout.get(a.param))
+                            .is_some_and(|p| {
+                                p.root == RootType::ResourceHeap || p.root == RootType::Table
+                            });
+                        saw_heap |= ok;
+                        ok
+                    }
+                    _ => false,
+                });
+                if !saw_heap || !all_heap {
+                    return Ok(None);
+                }
+                let Ok(slot) = self.heap_slot(src, false) else {
+                    return Ok(None);
+                };
+                (None, slot)
+            }
+            _ => return Ok(None),
         };
-        let heap = self
-            .scalar
-            .get(load)
-            .and_then(|a| self.x.native.layout.get(a.param))
-            .is_some_and(|p| p.root == RootType::ResourceHeap || tables && p.root == RootType::Table);
-        if !heap {
-            return Ok(None);
-        }
-        let key = (self.cur, *load, *first);
-        if let Some(&v) = self.strides.get(&key) {
-            return Ok(Some(v));
-        }
         let c = self.cur;
-        let slot = self.heap_index(*load, *first, false)?;
         // Inside the table whatever the index (lanes that do not run
         // compute one too): a root view has no bounds of its own.
         let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
@@ -8831,7 +8991,9 @@ impl<'a> Lower<'a> {
         );
         let f = self.s.m.extract(c, r, 0);
         let v = self.as_int(f);
-        self.strides.insert(key, v);
+        if let Some(key) = key {
+            self.strides.insert(key, v);
+        }
         Ok(Some(v))
     }
 
@@ -10745,8 +10907,18 @@ impl<'a> Lower<'a> {
                 };
                 let m = self.s.m.i32(0xFFFF);
                 let x = self.s.m.bin(c, Bin::And, x, m);
-                self.s
-                    .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x])
+                // INVARIANT (#207): VOP3 `v_fmac_f16` / `v_mac_f16` may carry `abs`/`neg` on
+                // the destination accumulator (`src2` bit 2).
+                let mut acc = self
+                    .s
+                    .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
+                if v.abs >> 2 & 1 != 0 {
+                    acc = self.unary(6, acc);
+                }
+                if v.neg >> 2 & 1 != 0 {
+                    acc = self.fneg(acc);
+                }
+                acc
             } else {
                 self.half_fsrc(inst, 2)?
             };
@@ -10999,11 +11171,16 @@ impl<'a> Lower<'a> {
         };
         let op = if k == 2 { v.dst } else { v.src.get(k).copied() };
         let op = op.ok_or("a missing operand")?;
-        if matches!(op, Operand::Const(_) | Operand::Literal(_)) {
-            // shortcut: no constant operand seen; its high half is not known.
-            return Err("a constant operand of v_pk_fmac_f16");
-        }
-        let x = self.operand(inst, &op)?;
+        // INVARIANT (#207): VOP2 `v_pk_fmac_f16` inline constants (`Const(240..=248)`) are
+        // 16-bit floats broadcast to both halves, and literals encode packed low|high 16-bit halves.
+        let x = match op {
+            Operand::Const(c @ 240..=248) => return Ok(self.s.m.i32(inline_f16(c))),
+            Operand::Literal(lit) => {
+                let half = if high { lit >> 16 } else { lit & 0xFFFF };
+                return Ok(self.s.m.i32(half));
+            }
+            _ => self.f16_operand(inst, &op)?,
+        };
         let c = self.cur;
         let x = if high {
             let k16 = self.s.m.i32(16);
@@ -12285,17 +12462,24 @@ impl<'a> Lower<'a> {
             .copied()
             .ok_or("an untracked image")?;
         let store = name.starts_with("image_store");
+        let is_coherent_load = matches!(
+            src,
+            Source::Loaded { load, first } if self.coherent_loads.contains(&(*load, *first))
+        );
         let uav = store
             || self
                 .used_kind(src)
-                .is_some_and(|u| u.kind == ResourceType::Uav);
+                .is_some_and(|u| u.kind == ResourceType::Uav)
+            || is_coherent_load;
         // A UAV inside an ordered section is a rasterizer ordered view.
         let ordered = uav && self.ordered.contains(&site);
         if ordered {
             self.s.flags |= flags::ROVS;
         }
         let rov = if ordered { 0x2000 } else { 0 };
-        let props = (kind | if uav { 0x1000 } else { 0 } | rov, 0x409);
+        // INVARIANT (#207): Propagate `find_coherent` `0x4000` flag to cross-barrier image UAVs.
+        let coh = if uav && self.is_coherent(src) { 0x4000 } else { 0 };
+        let props = (kind | if uav { 0x1000 } else { 0 } | rov | coh, 0x409);
         if let Some(op) = name.strip_prefix("image_atomic_") {
             // GLC returns the old value. DXIL implements subtraction by adding
             // the two's complement of the operand at the same width.
@@ -12353,7 +12537,7 @@ impl<'a> Lower<'a> {
             } else {
                 original
             };
-            let h = self.handle(site, src, false, (kind | 0x1000 | rov, component))?;
+            let h = self.handle(site, src, false, (kind | 0x1000 | rov | coh, component))?;
             let mut args = vec![h];
             let (intrinsic, opcode) = if compare {
                 let comparand = if wide {
@@ -12427,7 +12611,7 @@ impl<'a> Lower<'a> {
                 if *d16 && !self.s.m.int_k(x).is_some_and(|(_, k)| k < 0x8000) {
                     return Err("a 16-bit image store of one channel");
                 }
-                let h = self.handle(site, src, false, (kind | 0x1000 | rov, 0x105))?;
+                let h = self.handle(site, src, false, (kind | 0x1000 | rov | coh, 0x105))?;
                 let at = self.begin_guarded(guard);
                 // All four channels are written (the validator wants them
                 // all): the view has the first alone.
@@ -12550,10 +12734,10 @@ impl<'a> Lower<'a> {
         if uav && op != 66 {
             return Err("sampling a UAV");
         }
-        // #146: For non-d16 `image_load` / `image_load_mip` whose consumers strictly
+        // #146, #207: For `image_load` / `image_load_mip` whose consumers strictly
         // treat the loaded dwords as integers (no float ops), declare ElementType::U32
         // (0x405) and emit `textureLoad.i32` so Vulkan integer image views match OpTypeImage.
-        let int_tex_load = op == 66 && !*d16 && !uav && self.image_load_is_integer(inst);
+        let int_tex_load = op == 66 && !uav && self.image_load_is_integer(inst);
         let props = if int_tex_load { (props.0, 0x405) } else { props };
         let h = self.handle(site, src, false, props)?;
         let fu = self.s.m.undef(self.s.t.f32);
@@ -13036,17 +13220,22 @@ impl<'a> Lower<'a> {
                 None => self.s.m.extract(c, r, ch),
             };
             xs.push(if *d16 {
-                let i32t = self.s.t.i32;
-                let h16 = self
-                    .s
-                    .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[x]);
-                if let Some((int, _)) = res_int {
-                    let bits = self.as_int(x);
+                if int_tex_load {
                     let low = self.s.m.i32(0xFFFF);
-                    let low = self.s.m.bin(c, Bin::And, bits, low);
-                    self.s.m.select(c, int, low, h16)
+                    self.s.m.bin(c, Bin::And, x, low)
                 } else {
-                    h16
+                    let i32t = self.s.t.i32;
+                    let h16 = self
+                        .s
+                        .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[x]);
+                    if let Some((int, _)) = res_int {
+                        let bits = self.as_int(x);
+                        let low = self.s.m.i32(0xFFFF);
+                        let low = self.s.m.bin(c, Bin::And, bits, low);
+                        self.s.m.select(c, int, low, h16)
+                    } else {
+                        h16
+                    }
                 }
             } else if int_tex_load {
                 x
@@ -13356,9 +13545,18 @@ impl<'a> Lower<'a> {
             }
         }
         let c = self.cur;
-        let uav = store || atomic.is_some() || used.is_some_and(|u| u.kind == ResourceType::Uav);
+        let is_coherent_load = matches!(
+            src,
+            Source::Loaded { load, first } if self.coherent_loads.contains(&(*load, *first))
+        );
+        // INVARIANT (#154, #207): Propagate WGP coherency (`0x4000`) and UAV bit (`0x1000`)
+        // to `ResourceHeap` and dynamic-table buffer UAVs matched in `find_coherent`.
+        let uav = store
+            || atomic.is_some()
+            || used.is_some_and(|u| u.kind == ResourceType::Uav)
+            || is_coherent_load;
         let mut u = if uav { 0x1000 } else { 0 };
-        if uav && self.entry(src).is_some_and(|e| self.coherent.contains(&e)) {
+        if uav && self.is_coherent(src) {
             u |= 0x4000;
         }
         let iu = self.s.m.undef(self.s.t.i32);
@@ -13581,11 +13779,71 @@ impl<'a> Lower<'a> {
             if d16 {
                 // d16 data is taken as f16, widened for the 32-bit float
                 // store; through a view of an integer format it is a 16-bit
-                // integer, zero- or sign-extended (table-backed typed buffers
-                // network keeps its halves in UINT views; its output was
-                // noise; `integer_view`). shortcut: the handle stays a float
-                // one, whose bits the drivers pass.
+                // integer, zero- or sign-extended (`integer_view`).
+                // INVARIANT (#207): Branch `d16` typed buffer stores to `bufferStore.i32` on
+                // integer views (`0x404` SINT / `0x405` UINT) vs `bufferStore.f32` (`0x409`) so
+                // `OpTypeImage` matches Vulkan integer `VkBufferView`s.
                 let integer = if typed { self.integer_view(src)? } else { None };
+                if let Some((int, signed)) = integer {
+                    if *offen || *offset != 0 || matches!(off, V::Inst(_)) {
+                        return Err("a typed buffer store at an offset");
+                    }
+                    let (mut vals_f32, mut vals_uint, mut vals_sint) =
+                        (Vec::new(), Vec::new(), Vec::new());
+                    let (f32t, k16, low) = (self.s.t.f32, self.s.m.i32(16), self.s.m.i32(0xFFFF));
+                    for k in 0..count {
+                        let mut x = vals[(k / 2) as usize];
+                        if k % 2 == 1 {
+                            x = self.s.m.bin(c, Bin::LShr, x, k16);
+                        }
+                        vals_f32.push(self.s.op(
+                            c,
+                            "legacyF16ToF32",
+                            Attr::ReadNone,
+                            f32t,
+                            131,
+                            &[x],
+                        ));
+                        vals_uint.push(self.s.m.bin(c, Bin::And, x, low));
+                        let up = self.s.m.bin(c, Bin::Shl, x, k16);
+                        vals_sint.push(self.s.m.bin(c, Bin::AShr, up, k16));
+                    }
+                    let elem = index.unwrap_or(self.s.m.i32(0));
+                    let at = self.begin_guarded(guard);
+                    let (blk_int, blk_sint, blk_uint, blk_f32, blk_done) = (
+                        self.s.m.new_block(),
+                        self.s.m.new_block(),
+                        self.s.m.new_block(),
+                        self.s.m.new_block(),
+                        self.s.m.new_block(),
+                    );
+                    self.s.m.terminate(self.cur, Term::CondBr(int, blk_int, blk_f32));
+                    self.s.m.terminate(blk_int, Term::CondBr(signed, blk_sint, blk_uint));
+                    let void = self.s.t.void;
+                    for (blk, component, is_int, branch_vals) in [
+                        (blk_sint, 0x404u32, true, &vals_sint),
+                        (blk_uint, 0x405u32, true, &vals_uint),
+                        (blk_f32, 0x409u32, false, &vals_f32),
+                    ] {
+                        self.cur = blk;
+                        let h = self.handle(site, src, false, (10 | u, component))?;
+                        let pad = if is_int { self.s.m.i32(0) } else { self.s.m.f32(0) };
+                        let mut branch_args = vec![h, elem, iu];
+                        branch_args.extend_from_slice(branch_vals);
+                        branch_args.resize(3 + 4, pad);
+                        branch_args.push(self.s.m.i8(0xF));
+                        let store_name = if is_int {
+                            "bufferStore.i32"
+                        } else {
+                            "bufferStore.f32"
+                        };
+                        self.s.op(self.cur, store_name, Attr::NoUnwind, void, 69, &branch_args);
+                        self.s.m.terminate(self.cur, Term::Br(blk_done));
+                    }
+                    self.cur = blk_done;
+                    self.end_guarded(at, &[]);
+                    return Ok(());
+                }
                 let mut wide = Vec::new();
                 for k in 0..count {
                     let mut x = vals[(k / 2) as usize];
@@ -13597,31 +13855,23 @@ impl<'a> Lower<'a> {
                     let f = self
                         .s
                         .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
-                    let mut w = self.as_int(f);
-                    if let Some((int, signed)) = integer {
-                        let (k16, low) = (self.s.m.i32(16), self.s.m.i32(0xFFFF));
-                        let zero_ext = self.s.m.bin(c, Bin::And, x, low);
-                        let up = self.s.m.bin(c, Bin::Shl, x, k16);
-                        let sign_ext = self.s.m.bin(c, Bin::AShr, up, k16);
-                        let n = self.s.m.select(c, signed, sign_ext, zero_ext);
-                        w = self.s.m.select(c, int, n, w);
-                    }
-                    wide.push(w);
+                    wide.push(self.as_int(f));
                 }
                 vals = wide;
             }
             let mut args = Vec::new();
             let (op, name) = if typed {
-                // shortcut: typed stores are taken to write all four channels
-                // of a float format.
-                if count != 4 || *offen || *offset != 0 {
-                    return Err("a typed buffer store of some channels or at an offset");
+                // shortcut: typed stores are taken to write a float format;
+                // missing channels are zero-padded so partial typed stores lower.
+                if *offen || *offset != 0 || matches!(off, V::Inst(_)) {
+                    return Err("a typed buffer store at an offset");
                 }
                 args.push(self.handle(site, src, false, (10 | u, 0x409))?);
                 args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
                 for x in vals {
                     args.push(self.as_float(x));
                 }
+                args.resize(3 + 4, self.s.m.f32(0));
                 (69, "bufferStore.f32")
             } else {
                 match index {
@@ -13792,10 +14042,9 @@ impl<'a> Lower<'a> {
             if uav {
                 self.s.flags |= flags::TYPED_UAV_LOADS;
             }
-            let comp_ty = if half_view { 0x405 } else { 0x409 };
-            let h = self.handle_with_twin(site, src, false, (10 | u, comp_ty), half_view)?;
             let index = index.unwrap_or(self.s.m.i32(0));
             if half_view {
+                let h = self.handle_with_twin(site, src, false, (10 | u, 0x405), true)?;
                 self.s.op(
                     c,
                     "bufferLoad.i32",
@@ -13804,7 +14053,90 @@ impl<'a> Lower<'a> {
                     68,
                     &[h, index, iu],
                 )
+            } else if d16 && let Some((int, signed)) = self.integer_view(src)? {
+                // INVARIANT (#207): Branch `d16` typed buffer loads to `bufferLoad.i32` on
+                // integer views (`0x404` SINT / `0x405` UINT) vs `bufferLoad.f32` (`0x409`) so
+                // `OpTypeImage` matches Vulkan integer `VkBufferView`s.
+                let regs = count.div_ceil(2) as usize;
+                let (blk_int, blk_sint, blk_uint, blk_f32, blk_done) = (
+                    self.s.m.new_block(),
+                    self.s.m.new_block(),
+                    self.s.m.new_block(),
+                    self.s.m.new_block(),
+                    self.s.m.new_block(),
+                );
+                self.s.m.terminate(self.cur, Term::CondBr(int, blk_int, blk_f32));
+                self.s.m.terminate(blk_int, Term::CondBr(signed, blk_sint, blk_uint));
+                let i32t = self.s.t.i32;
+                let mut incoming: Vec<Vec<(V, usize)>> = vec![Vec::with_capacity(3); regs];
+                for (blk, component, is_int) in [
+                    (blk_sint, 0x404u32, true),
+                    (blk_uint, 0x405u32, true),
+                    (blk_f32, 0x409u32, false),
+                ] {
+                    self.cur = blk;
+                    let h = self.handle(site, src, false, (10 | u, component))?;
+                    let r = if is_int {
+                        self.s.op(
+                            self.cur,
+                            "bufferLoad.i32",
+                            Attr::ReadOnly,
+                            self.s.t.res_ret_i32,
+                            68,
+                            &[h, index, iu],
+                        )
+                    } else {
+                        self.s.op(
+                            self.cur,
+                            "bufferLoad.f32",
+                            Attr::ReadOnly,
+                            self.s.t.res_ret,
+                            68,
+                            &[h, index, iu],
+                        )
+                    };
+                    let low = self.s.m.i32(0xFFFF);
+                    let k16 = self.s.m.i32(16);
+                    for k in 0..count.div_ceil(2) {
+                        let mut x = None;
+                        for ch in (2 * k..(2 * k + 2).min(count)).rev() {
+                            let f = self.s.m.extract(self.cur, r, ch);
+                            let h16 = if is_int {
+                                self.s.m.bin(self.cur, Bin::And, f, low)
+                            } else {
+                                self.s.op(
+                                    self.cur,
+                                    "legacyF32ToF16",
+                                    Attr::ReadNone,
+                                    i32t,
+                                    130,
+                                    &[f],
+                                )
+                            };
+                            x = Some(match x {
+                                Some(hi) => {
+                                    let hi = self.s.m.bin(self.cur, Bin::Shl, hi, k16);
+                                    self.s.m.bin(self.cur, Bin::Or, h16, hi)
+                                }
+                                None => h16,
+                            });
+                        }
+                        incoming[k as usize].push((x.expect("a channel"), self.cur));
+                    }
+                    self.s.m.terminate(self.cur, Term::Br(blk_done));
+                }
+                self.cur = blk_done;
+                let Some(Operand::Vector { reg, .. }) = *data else {
+                    return Err("a buffer result");
+                };
+                for (k, inc) in incoming.into_iter().enumerate() {
+                    let phi = self.s.m.phi(blk_done, i32t);
+                    self.s.m.set_phi(phi, inc);
+                    self.write(inst, Reg::V(reg + k as u8), phi, guard);
+                }
+                return Ok(());
             } else {
+                let h = self.handle(site, src, false, (10 | u, 0x409))?;
                 self.s.op(
                     c,
                     "bufferLoad.f32",
@@ -15695,5 +16027,210 @@ mod tests {
         })
         .unwrap();
         assert!(!out.dxil.is_empty());
+    }
+
+    #[test]
+    fn v_pk_fmac_f16_lowers_inline_float_constant_and_literal() {
+        // Initialize v0 (accumulator) from v2, then `v_pk_fmac_f16 v0, 1.0 (Const 242), v1`.
+        let v_mov_v0_v2 = 0x7E00_0200 | 0x102;
+        let v_pk_fmac_const = (0x3C << 25) | (1 << 9) | 242;
+        lowers_valu(&[v_mov_v0_v2, v_pk_fmac_const])
+            .expect("v_pk_fmac_f16 with inline float constant 1.0 must lower cleanly");
+
+        // Also test packed literal source `v_pk_fmac_f16 v0, lit(0x3C00_3800), v1`.
+        let v_pk_fmac_lit = (0x3C << 25) | (1 << 9) | 0xFF;
+        lowers_valu(&[v_mov_v0_v2, v_pk_fmac_lit, 0x3C00_3800])
+            .expect("v_pk_fmac_f16 with packed literal constant must lower cleanly");
+    }
+
+    #[test]
+    fn v_fmac_f16_vop3_applies_src2_abs_and_neg_modifiers() {
+        let lower_case = |abs_mask: u32, neg_mask: u32| -> Vec<u8> {
+            let v_mov_v0_v3 = 0x7E00_0200 | 0x103;
+            // VOP3 v_fmac_f16 (0x136) v0, v1, v2 with src2 abs/neg modifier bits.
+            let w0 = (0x35 << 26) | (0x136 << 16) | ((abs_mask & 7) << 8);
+            let w1 = ((neg_mask & 7) << 29) | (0x102 << 9) | 0x101;
+            let words = [
+                0xBE85_0380, // s_mov_b32 s5, 0
+                0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0
+                0xFA00_0000,
+                0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+                0x7E00_0200 | (1 << 17) | 0,
+                0x7E00_0200 | (2 << 17) | 1,
+                0x7E00_0200 | (3 << 17) | 2,
+                v_mov_v0_v3,
+                w0,
+                w1,
+                0xE070_0000, // buffer_store_dword v0, off, s[8:11], 0
+                0x8002_0000,
+                S_ENDPGM,
+            ];
+            let constants = RootParam {
+                sgprs: 4,
+                ..root(RootType::Constants, 0, 0)
+            };
+            let buffer = UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            };
+            lower_with(&words, vec![constants, root(RootType::Table, 4, 1)], vec![buffer])
+                .unwrap()
+                .dxil
+        };
+        let plain = lower_case(0, 0);
+        let abs2 = lower_case(0b100, 0);
+        let neg2 = lower_case(0, 0b100);
+        assert_ne!(plain, abs2, "src2 abs must change lowered DXIL");
+        assert_ne!(plain, neg2, "src2 neg must change lowered DXIL");
+    }
+
+    #[test]
+    fn slot_word_and_d16_typed_integer_branching_lower_for_phi_and_table_views() {
+        super::set_vkback_host();
+        // Branch on s0 == 0 selecting between table descriptors at dword offset 0 vs 16,
+        // joining in `Source::Phi`, then reading via `buffer_load_format_d16_x` (consumed as f16)
+        // and storing 2 channels via `buffer_store_format_d16_xy`.
+        let mubuf_load_d16_x = (0x38 << 26) | (1 << 25) | (1 << 13);
+        let mubuf_load_d16_w1 = (128 << 24) | (1 << 16) | (1 << 8) | 0; // v1, v0, s[4:7], 0 idxen
+        let mubuf_store_d16_xy = (0x38 << 26) | (1 << 25) | (5 << 18) | (1 << 13);
+        let mubuf_store_d16_w1 = (128 << 24) | (1 << 16) | (2 << 8) | 0; // v2, v0, s[4:7], 0 idxen
+        let cvt_f32_f16 = 0x7E00_0000 | (2 << 17) | (0x0B << 9) | 257; // v_cvt_f32_f16 v2, v1
+        let words = [
+            0xBE83_0380,             // s_mov_b32 s3, 0
+            0xBF06_8000,             // s_cmp_eq_u32 s0, 0
+            0xBF84_0003,             // s_cbranch_scc0 +3 dwords -> else_blk
+            0xF408_0101, 0xFA00_0000, // s_load_dwordx4 s[4:7], s[2:3], 0
+            0xBF82_0002,             // s_branch +2 dwords -> join
+            // else_blk:
+            0xF408_0101, 0xFA00_0010, // s_load_dwordx4 s[4:7], s[2:3], 16
+            // join:
+            0xBF8C_C07F,             // s_waitcnt lgkmcnt(0)
+            mubuf_load_d16_x,
+            mubuf_load_d16_w1,
+            cvt_f32_f16,
+            0x0A04_0502,             // v_add_f32 v2, v2, v2 (triggers half_views)
+            mubuf_store_d16_xy,
+            mubuf_store_d16_w1,
+            S_ENDPGM,
+        ];
+        let uav = |off, slot| UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: off,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 2,
+            slot,
+        };
+        let lowered = lower_with(
+            &words,
+            vec![root(RootType::Constants, 0, 0), root(RootType::Table, 2, 1)],
+            vec![uav(0, 1), uav(4, 2)],
+        )
+        .expect("Phi d16 typed load + partial store must lower");
+        assert!(
+            lowered.bounded_handles > 0,
+            "raw_twin_view on Source::Phi must resolve slot_word and shift into RAW_TWIN"
+        );
+        assert!(
+            lowered.op_names.iter().any(|n| n == "bufferLoad.i32"),
+            "Phi/half_view d16 load must emit bufferLoad.i32 branch"
+        );
+        assert!(
+            lowered.op_names.iter().any(|n| n == "bufferStore.i32"),
+            "d16 typed store through integer_view(Phi) must emit bufferStore.i32 branch"
+        );
+    }
+
+    #[test]
+    fn non_half_d16_table_load_emits_integer_branch_and_coherency_for_heap_uavs() {
+        super::set_vkback_host();
+        // Test A: Non-half_view d16 typed load (raw bit consumption) emits `bufferLoad.i32` branch.
+        let mubuf_load_d16_x = (0x38 << 26) | (1 << 25) | (1 << 13);
+        let mubuf_load_d16_w1 = (128 << 24) | (1 << 16) | (1 << 8) | 0; // v1, v0, s[4:7], 0 idxen
+        let mubuf_store_d16_x = (0x38 << 26) | (1 << 25) | (4 << 18) | (1 << 13);
+        let d16_words = [
+            0xBE81_0380,              // s_mov_b32 s1, 0
+            0xF408_0100, 0xFA00_0000, // s_load_dwordx4 s[4:7], s[0:1], 0
+            0xBF8C_C07F,              // s_waitcnt lgkmcnt(0)
+            mubuf_load_d16_x,
+            mubuf_load_d16_w1,
+            0x4A02_0281,              // v_add_nc_u32 v1, 1, v1 (non-half integer consume)
+            mubuf_store_d16_x,
+            mubuf_load_d16_w1,
+            S_ENDPGM,
+        ];
+        let uav = UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        };
+        let d16_out = lower_with(&d16_words, vec![root(RootType::Table, 0, 0)], vec![uav]).unwrap();
+        assert!(d16_out.op_names.iter().any(|n| n == "bufferLoad.i32"));
+        assert!(d16_out.op_names.iter().any(|n| n == "bufferStore.i32"));
+
+        // Test B: `ResourceHeap` buffer_store_dword + s_barrier + buffer_load_dword (same load).
+        let buf_heap_words = [
+            0xBE81_0380,              // s_mov_b32 s1, 0
+            0xF408_0100, 0xFA00_0000, // s_load_dwordx4 s[4:7], s[0:1], 0 (ResourceHeap)
+            0xBF8C_C07F,              // s_waitcnt lgkmcnt(0)
+            0xE070_0000, 0x8001_0000, // buffer_store_dword v0, off, s[4:7], 0
+            0xBF8A_0000,              // s_barrier
+            0xE030_0000, 0x8001_0100, // buffer_load_dword v1, off, s[4:7], 0
+            0xD834_0000, 0x0000_0100, // ds_write_b32 v0, v1
+            S_ENDPGM,
+        ];
+        let buf_heap = lower_with(
+            &buf_heap_words,
+            vec![root(RootType::ResourceHeap, 0, 0)],
+            vec![],
+        )
+        .expect("ResourceHeap cross-barrier buffer UAV must lower");
+        assert!(
+            buf_heap.coherent_handles >= 1,
+            "ResourceHeap read-after-write buffer UAV must set 0x4000 coherent handles"
+        );
+        assert!(
+            buf_heap.uav_handles >= 2,
+            "both buffer_store and buffer_load on ResourceHeap coherent UAV must set 0x1000 UAV"
+        );
+
+        // Test C: `image_store` + `s_barrier` + `image_load` on `ResourceHeap` must set `0x4000`.
+        // MIMG image_store (0x008, dim=1 -> 2 coords v[0:1], dmask=0xF, s[8:15]) and image_load (0x000).
+        let mimg_store_w0 = (0x3C << 26) | (0x008 << 18) | (0xF << 8) | (1 << 3);
+        let mimg_load_w0 = (0x3C << 26) | (0x000 << 18) | (0xF << 8) | (1 << 3);
+        let mimg_w1 = (2 << 16) | (4 << 8) | 0; // rsrc=s[8:15] (2*4), data=v4, addr=v[0:1]
+        let img_heap_words = [
+            0xBE81_0380,              // s_mov_b32 s1, 0
+            0xF40C_0200, 0xFA00_0000, // s_load_dwordx8 s[8:15], s[0:1], 0 (ResourceHeap)
+            0xBF8C_C07F,              // s_waitcnt lgkmcnt(0)
+            mimg_store_w0, mimg_w1,
+            0xBF8A_0000,              // s_barrier
+            mimg_load_w0, mimg_w1,
+            0xD834_0000, 0x0000_0400, // ds_write_b32 v0, v4
+            S_ENDPGM,
+        ];
+        let img_heap = lower_with(
+            &img_heap_words,
+            vec![root(RootType::ResourceHeap, 0, 0)],
+            vec![],
+        )
+        .expect("ResourceHeap cross-barrier image UAV must lower");
+        assert!(
+            img_heap.coherent_handles >= 1 && img_heap.uav_handles >= 2,
+            "cross-barrier image UAV store+load must set both 0x1000 and 0x4000"
+        );
     }
 }

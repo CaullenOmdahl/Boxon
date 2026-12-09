@@ -973,7 +973,7 @@ impl Live {
                                 {
                                     if d[1] == 1 { MissAct::ResBuf(false, *resource, *d) } else { MissAct::ResTex(false, *resource, *d) }
                                 }
-                                frame::views::ResolvedRef::Stale | frame::views::ResolvedRef::BeyondTable | frame::views::ResolvedRef::BadShape => MissAct::Stale,
+                                frame::views::ResolvedRef::Stale => MissAct::Stale,
                                 _ => MissAct::Slow,
                             };
                             match act {

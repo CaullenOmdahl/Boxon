@@ -226,7 +226,13 @@ extern "C" fn view(args: *mut c_void) -> i32 {
 }
 
 extern "C" fn unview(args: *mut c_void) -> i32 {
-    entry(args, |c, m| m.unview(c.a[0] as usize, c.a[1]).map_or_else(fail, |_| 0))
+    entry(args, |c, m| {
+        if c.a[2] & 1 != 0 {
+            umem::timeline::left_by_failed_remap(c.a[0], c.a[1]);
+            return 0;
+        }
+        m.unview(c.a[0] as usize, c.a[1]).map_or_else(fail, |_| 0)
+    })
 }
 
 extern "C" fn decommit(args: *mut c_void) -> i32 {
