@@ -86,7 +86,9 @@ fn intervals_overlap(sorted_merged: &[(u64, u64)], start: u64, len: u64) -> bool
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Reject {
     HostRange,
-    Pinned,
+    DirectPin,
+    ViewAddr,
+    D3dBuf,
     Target,
     GpuWritten,
 }
@@ -97,13 +99,20 @@ fn mapping_reject_reason(
     pins: &DirectBufferPins,
     targets_at: &BTreeMap<u64, u64>,
     gpu_written_merged: &[(u64, u64)],
-    live_buf_merged: &[(u64, u64)],
+    view_addr_merged: &[(u64, u64)],
+    d3d_buf_merged: &[(u64, u64)],
 ) -> Option<Reject> {
     if len == 0 || start >= (1u64 << umem::TITLE_ADDRESS_BITS) {
         return Some(Reject::HostRange);
     }
-    if pins.is_range_pinned(start, len) || intervals_overlap(live_buf_merged, start, len) {
-        return Some(Reject::Pinned);
+    if pins.is_range_pinned(start, len) {
+        return Some(Reject::DirectPin);
+    }
+    if intervals_overlap(view_addr_merged, start, len) {
+        return Some(Reject::ViewAddr);
+    }
+    if intervals_overlap(d3d_buf_merged, start, len) {
+        return Some(Reject::D3dBuf);
     }
     let end = start.saturating_add(len);
     if targets_at.range(start..end).next().is_some() {
@@ -115,8 +124,8 @@ fn mapping_reject_reason(
     None
 }
 
-/// Returns `true` when `[start, start + len)` is safe to demote (`!pinned`, no `targets_at`,
-/// and no live `(flags & 7) != 0` GPU-written image overlaps its title range).
+/// Returns `true` when `[start, start + len)` is safe to demote (`!direct_pin`, `!view_addr`,
+/// `!d3d_buf`, no `targets_at`, and no live `(flags & 7) != 0` GPU-written image overlaps its title range).
 #[cfg(test)]
 pub(crate) fn range_eligible_for_demote(
     start: u64,
@@ -124,9 +133,19 @@ pub(crate) fn range_eligible_for_demote(
     pins: &DirectBufferPins,
     targets_at: &BTreeMap<u64, u64>,
     gpu_written_merged: &[(u64, u64)],
-    live_buf_merged: &[(u64, u64)],
+    view_addr_merged: &[(u64, u64)],
+    d3d_buf_merged: &[(u64, u64)],
 ) -> bool {
-    mapping_reject_reason(start, len, pins, targets_at, gpu_written_merged, live_buf_merged).is_none()
+    mapping_reject_reason(
+        start,
+        len,
+        pins,
+        targets_at,
+        gpu_written_merged,
+        view_addr_merged,
+        d3d_buf_merged,
+    )
+    .is_none()
 }
 
 /// Collects merged `(start, end)` title ranges for live images with `(desc.flags & 7) != 0`.
@@ -193,7 +212,9 @@ pub(crate) fn collect_clean_tex_ranges(
 
 pub(crate) struct DemoteScan {
     pub tex_overlap_bytes: u64,
-    pub pinned_bytes: u64,
+    pub direct_pin_bytes: u64,
+    pub view_addr_bytes: u64,
+    pub d3d_buf_bytes: u64,
     pub target_bytes: u64,
     pub gpu_written_bytes: u64,
     pub untouched_buf_bytes: u64,
@@ -211,12 +232,15 @@ pub(crate) fn select_eligible_chunks(
     targets_at: &BTreeMap<u64, u64>,
     gpu_written_merged: &[(u64, u64)],
     clean_tex_merged: &[(u64, u64)],
-    live_buf_merged: &[(u64, u64)],
+    view_addr_merged: &[(u64, u64)],
+    d3d_buf_merged: &[(u64, u64)],
     max_chunks: usize,
 ) -> DemoteScan {
     let mut scan = DemoteScan {
         tex_overlap_bytes: 0,
-        pinned_bytes: 0,
+        direct_pin_bytes: 0,
+        view_addr_bytes: 0,
+        d3d_buf_bytes: 0,
         target_bytes: 0,
         gpu_written_bytes: 0,
         untouched_buf_bytes: 0,
@@ -238,13 +262,23 @@ pub(crate) fn select_eligible_chunks(
         }
         let mut first_reject: Option<Reject> = None;
         for &(s, l, _) in &c.mappings {
-            if let Some(r) = mapping_reject_reason(s as u64, l, pins, targets_at, gpu_written_merged, live_buf_merged) {
+            if let Some(r) = mapping_reject_reason(
+                s as u64,
+                l,
+                pins,
+                targets_at,
+                gpu_written_merged,
+                view_addr_merged,
+                d3d_buf_merged,
+            ) {
                 first_reject = Some(r);
                 break;
             }
         }
         match first_reject {
-            Some(Reject::Pinned) => scan.pinned_bytes += c.used,
+            Some(Reject::DirectPin) => scan.direct_pin_bytes += c.used,
+            Some(Reject::ViewAddr) => scan.view_addr_bytes += c.used,
+            Some(Reject::D3dBuf) => scan.d3d_buf_bytes += c.used,
             Some(Reject::Target) => scan.target_bytes += c.used,
             Some(Reject::GpuWritten) => scan.gpu_written_bytes += c.used,
             Some(Reject::HostRange) => {}
@@ -281,21 +315,32 @@ impl VulkanBackend {
         let total_mb: u64 = cands.iter().map(|c| c.size).sum::<u64>() >> 20;
         let gpu_written = collect_gpu_written_ranges(&self.images, &self.placed_keys, &self.tex_keys);
         let clean_tex = collect_clean_tex_ranges(&self.images, &self.placed_keys, &self.tex_keys, &self.texw);
-        let mut live_buf_raw: Vec<(u64, u64)> = Vec::with_capacity(self.buffers.len() + 256);
+        let mut view_addr_raw: Vec<(u64, u64)> = Vec::with_capacity(256);
+        self.view_addr.for_each_non_default(|addr| {
+            view_addr_raw.push((addr, 64 << 10));
+        });
+        let view_addr = merge_intervals(view_addr_raw);
+        let mut d3d_buf_raw: Vec<(u64, u64)> = Vec::with_capacity(self.buffers.len());
         for &(base, size) in self.buffers.values() {
             if base != 0 && size != 0 {
-                live_buf_raw.push((base, size));
+                d3d_buf_raw.push((base, size));
             }
         }
-        self.view_addr.for_each_non_default(|addr| {
-            live_buf_raw.push((addr, 64 << 10));
-        });
-        let live_buf = merge_intervals(live_buf_raw);
+        let d3d_buf = merge_intervals(d3d_buf_raw);
         let budget = tm.m.budget(umem::Kind::Vram);
         let allow_enqueue = self.present_no >= 300
             && (budget.heap_budget == 0 || budget.heap_usage.saturating_mul(100) >= budget.heap_budget.saturating_mul(80));
         let max_chunks = if allow_enqueue { 2 } else { 0 };
-        let scan = select_eligible_chunks(&cands, &self.pins, &self.targets_at, &gpu_written, &clean_tex, &live_buf, max_chunks);
+        let scan = select_eligible_chunks(
+            &cands,
+            &self.pins,
+            &self.targets_at,
+            &gpu_written,
+            &clean_tex,
+            &view_addr,
+            &d3d_buf,
+            max_chunks,
+        );
 
         let mut added_bytes = 0u64;
         if !scan.queued.is_empty() {
@@ -308,10 +353,12 @@ impl VulkanBackend {
             }
         }
         log(&format!(
-            "vram demote: chunks total={total_chunks} ({total_mb} MB, umem_held={} MB) tex_overlap={} MB pinned={} MB target={} MB gpu_written={} MB untouched_buf={} MB eligible={} ({} MB) queued={} ({} MB)",
+            "vram demote: chunks total={total_chunks} ({total_mb} MB, umem_held={} MB) tex_overlap={} MB direct_pin={} MB view_addr={} MB d3d_buf={} MB target={} MB gpu_written={} MB untouched_buf={} MB eligible={} ({} MB) queued={} ({} MB)",
             budget.held >> 20,
             scan.tex_overlap_bytes >> 20,
-            scan.pinned_bytes >> 20,
+            scan.direct_pin_bytes >> 20,
+            scan.view_addr_bytes >> 20,
+            scan.d3d_buf_bytes >> 20,
             scan.target_bytes >> 20,
             scan.gpu_written_bytes >> 20,
             scan.untouched_buf_bytes >> 20,
@@ -378,7 +425,8 @@ mod tests {
         targets_at.insert(0x9002_0000, 1);
         let gpu_written = merge_intervals(vec![(0xA000_0000, 0x4_0000)]);
         let clean_tex = merge_intervals(vec![(0xB000_0000, 0x10_0000)]);
-        let live_buf = merge_intervals(vec![(0xD000_0000, 0x10_0000)]);
+        let view_addr = merge_intervals(vec![(0xD000_0000, 0x10_0000)]);
+        let d3d_buf = merge_intervals(vec![(0xE000_0000, 0x10_0000)]);
 
         let cands = vec![
             chunk(1, vec![(0x8000_0000, 0x10_0000, true), (0x8020_0000, 0x10_0000, true)]), // pinned via DirectBufferPins
@@ -386,16 +434,20 @@ mod tests {
             chunk(3, vec![(0xA000_0000, 0x10_0000, true)]),                                 // has flags&7 != 0
             chunk(4, vec![(0xB000_0000, 0x20_0000, false), (0xB040_0000, 0x20_0000, true)]), // clean duplicated tex!
             chunk(5, vec![(0xC000_0000, 0x30_0000, false)]),                                // untouched buffer chunk
-            chunk(6, vec![(0xD000_0000, 0x10_0000, true)]),                                 // live view_addr / D3D12 buffer
+            chunk(6, vec![(0xD000_0000, 0x10_0000, true)]),                                 // live view_addr
+            chunk(7, vec![(0xE000_0000, 0x10_0000, true)]),                                 // D3D12 buffer resource
         ];
 
-        assert!(!range_eligible_for_demote(0x8000_0000, 0x10_0000, &pins, &targets_at, &gpu_written, &live_buf));
-        assert!(!range_eligible_for_demote(0xD000_0000, 0x10_0000, &pins, &targets_at, &gpu_written, &live_buf));
-        assert!(range_eligible_for_demote(0xB000_0000, 0x20_0000, &pins, &targets_at, &gpu_written, &live_buf));
+        assert!(!range_eligible_for_demote(0x8000_0000, 0x10_0000, &pins, &targets_at, &gpu_written, &view_addr, &d3d_buf));
+        assert!(!range_eligible_for_demote(0xD000_0000, 0x10_0000, &pins, &targets_at, &gpu_written, &view_addr, &d3d_buf));
+        assert!(!range_eligible_for_demote(0xE000_0000, 0x10_0000, &pins, &targets_at, &gpu_written, &view_addr, &d3d_buf));
+        assert!(range_eligible_for_demote(0xB000_0000, 0x20_0000, &pins, &targets_at, &gpu_written, &view_addr, &d3d_buf));
 
-        let scan = select_eligible_chunks(&cands, &pins, &targets_at, &gpu_written, &clean_tex, &live_buf, 2);
+        let scan = select_eligible_chunks(&cands, &pins, &targets_at, &gpu_written, &clean_tex, &view_addr, &d3d_buf, 2);
         assert_eq!(scan.tex_overlap_bytes, 0x40_0000);
-        assert_eq!(scan.pinned_bytes, 0x30_0000);
+        assert_eq!(scan.direct_pin_bytes, 0x20_0000);
+        assert_eq!(scan.view_addr_bytes, 0x10_0000);
+        assert_eq!(scan.d3d_buf_bytes, 0x10_0000);
         assert_eq!(scan.target_bytes, 0x10_0000);
         assert_eq!(scan.gpu_written_bytes, 0x10_0000);
         assert_eq!(scan.untouched_buf_bytes, 0x30_0000);

@@ -928,18 +928,20 @@ mod tests {
         assert!(state.lock().unwrap().chunks[&p3.extents[0].chunk].dedicated);
         unclaim_test(&state, &idle, p3.claim);
 
-        // 3. Multi-extent (> max_bo): 1 MiB dedicated + 128 KiB suballocated from shared chunk.
+        // 3. Multi-extent (> chunk_size for VRAM): 2 x 512 KiB dedicated + 128 KiB suballocated from shared chunk.
         let p4 = prepare_commit_extents(
             &state, &idle, &held, &used, chunk_size, max_bo, true, Kind::Vram, 0x1100_0000, max_bo + 128 * KIB,
             can_grow, make, free, |_| {},
         ).unwrap();
         assert_eq!(p4.kind_got, Kind::Vram);
-        assert_eq!(p4.extents.len(), 2);
+        assert_eq!(p4.extents.len(), 3);
         assert_eq!(p4.extents[0].block_off, 0);
-        assert_eq!(p4.extents[0].len, max_bo);
-        assert_eq!(p4.extents[1].block_off, max_bo);
-        assert_eq!(p4.extents[1].len, 128 * KIB);
-        assert_eq!(p4.extents[1].chunk, p1.extents[0].chunk, "tail piece suballocated from existing shared chunk");
+        assert_eq!(p4.extents[0].len, chunk_size);
+        assert_eq!(p4.extents[1].block_off, chunk_size);
+        assert_eq!(p4.extents[1].len, chunk_size);
+        assert_eq!(p4.extents[2].block_off, max_bo);
+        assert_eq!(p4.extents[2].len, 128 * KIB);
+        assert_eq!(p4.extents[2].chunk, p1.extents[0].chunk, "tail piece suballocated from existing shared chunk");
         unclaim_test(&state, &idle, p4.claim);
         assert_eq!(held[Kind::Vram.index()].load(Relaxed), 512 * KIB + 384 * KIB + max_bo);
 

@@ -433,6 +433,10 @@ pub(crate) fn try_alloc_extents(
     made: &mut Vec<MadeChunk>,
 ) -> CommitAlloc {
     let chunk_size = cfg_chunk_size.min(max_bo);
+    // INVARIANT (#194): Cap Kind::Vram commit extents to `chunk_size` (64 MiB) so large
+    // monolithic title heaps split into independent `chunk_size` BOs whose clean-texture
+    // slices can be demoted to GTTWC without being pinned by unrelated buffers/targets.
+    let max_extent = if kind == Kind::Vram { chunk_size } else { max_bo };
     enum Source {
         Existing { chunk: u32, chunk_off: u64 },
         Made { idx: usize, chunk_off: u64 },
@@ -449,7 +453,7 @@ pub(crate) fn try_alloc_extents(
 
     let mut off = 0u64;
     while off < len {
-        let n = (len - off).min(max_bo);
+        let n = (len - off).min(max_extent);
         let align = if os::needs_64k_suballoc() || n >= 64 * KIB { 64 * KIB } else { PAGE };
         if n <= chunk_size / 2 {
             let mut found = None;
