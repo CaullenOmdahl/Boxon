@@ -145,6 +145,39 @@ pub(crate) fn room_with_hysteresis(was_room: bool, ov: i64, og: i64, hysteresis:
     }
 }
 
+#[derive(Clone, Copy)]
+struct BudgetCacheSlot {
+    at: Option<std::time::Instant>,
+    key: usize,
+    budget: umem::Budget,
+}
+
+const EMPTY_BUDGET: umem::Budget = umem::Budget {
+    heap_size: 0,
+    heap_budget: 0,
+    heap_usage: 0,
+    held: 0,
+    used: 0,
+};
+
+fn cached_budget_for(
+    tm: &crate::tmem::TitleMemory,
+    kind: umem::Kind,
+    slot: &std::sync::Mutex<BudgetCacheSlot>,
+) -> umem::Budget {
+    let key = &*tm.m as *const umem::Memory as usize;
+    {
+        let g = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if g.key == key && g.at.is_some_and(|t| t.elapsed().as_millis() < 50) {
+            return g.budget;
+        }
+    }
+    let fresh = tm.m.budget(kind);
+    let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
+    *g = BudgetCacheSlot { at: Some(std::time::Instant::now()), key, budget: fresh };
+    fresh
+}
+
 impl VulkanBackend {
     /// Makes the image of a texture let go or refused, if there is room (or `force`: a copy needs
     /// it). False if it has none.
@@ -180,19 +213,9 @@ impl VulkanBackend {
     /// thousands of redundant `vkGetPhysicalDeviceMemoryProperties2` driver ioctls (#193, #195).
     fn cached_vram_budget(&self) -> Option<umem::Budget> {
         let tm = self.tm.as_ref()?;
-        let key = &*tm.m as *const umem::Memory as usize;
-        static CACHE: std::sync::Mutex<(Option<std::time::Instant>, usize, umem::Budget)> =
-            std::sync::Mutex::new((None, 0, umem::Budget { heap_size: 0, heap_budget: 0, heap_usage: 0, held: 0, used: 0 }));
-        {
-            let g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-            if g.1 == key && g.0.is_some_and(|t| t.elapsed().as_millis() < 50) {
-                return Some(g.2);
-            }
-        }
-        let fresh = tm.m.budget(umem::Kind::Vram);
-        let mut g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        *g = (Some(std::time::Instant::now()), key, fresh);
-        Some(fresh)
+        static CACHE: std::sync::Mutex<BudgetCacheSlot> =
+            std::sync::Mutex::new(BudgetCacheSlot { at: None, key: 0, budget: EMPTY_BUDGET });
+        Some(cached_budget_for(tm, umem::Kind::Vram, &CACHE))
     }
 
     /// How far the card's memory and the PC's (GTT) stand from their lines, in bytes (negative:
@@ -504,15 +527,15 @@ impl VulkanBackend {
     }
 }
 
-/// umem's GTT budget, with `heap_budget` cut at `VKB_GTT_BUDGET_GB` when set. The driver's GTT budget follows the
-/// PC's free memory: it moved from 14.6 to 15.9 GB between runs on 2026-11-27 (streaming.md), which moved the GTT
-/// line and switched the let-go sweep off, so A/B arms measured different texture churn. Owner: the streaming
-/// work. Reason: A/B runs at one line. Remove when the GTT line no longer follows the driver's moving budget (a line
-/// of vkback's own) or no A/B needs it. A user-space cut only, never kernel tuning.
+/// Cached physical GTT budget (50 ms TTL) matching [`VulkanBackend::cached_vram_budget`] so
+/// high-frequency `texture_place` / `over_line` checks avoid uncached `vkGetPhysicalDeviceMemoryProperties2`
+/// ioctls (`#195`), with `heap_budget` capped by `VKB_GTT_BUDGET_GB` when set.
 pub(crate) fn gtt_budget(tm: &crate::tmem::TitleMemory) -> umem::Budget {
     static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    static CACHE: std::sync::Mutex<BudgetCacheSlot> =
+        std::sync::Mutex::new(BudgetCacheSlot { at: None, key: 0, budget: EMPTY_BUDGET });
     let cap = *CAP.get_or_init(|| crate::envc!("VKB_GTT_BUDGET_GB").ok().and_then(|v| v.parse::<f64>().ok()).map(|gb| (gb * (1u64 << 30) as f64) as u64));
-    let mut g = tm.m.budget(umem::Kind::GttCached);
+    let mut g = cached_budget_for(tm, umem::Kind::GttCached, &CACHE);
     if let Some(c) = cap {
         g.heap_budget = g.heap_budget.min(c);
     }
