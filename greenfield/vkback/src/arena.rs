@@ -21,14 +21,16 @@ fn env_block() -> Option<u64> {
 }
 
 /// Computes the default target-pool arena block size in bytes from total device-local VRAM:
-/// 32 MiB for <= 8 GiB, 64 MiB for < 12 GiB, and 256 MiB for >= 12 GiB (or unknown 0).
+/// 32 MiB for <= 8 GiB, 64 MiB for < 12 GiB, 128 MiB for 12–18 GiB (#194), and 256 MiB for > 18 GiB (or unknown 0).
 pub(crate) fn auto_block_bytes(vram_bytes: u64) -> u64 {
-    if vram_bytes == 0 || vram_bytes >= (12 << 30) {
+    if vram_bytes == 0 || vram_bytes > (18 << 30) {
         256 << 20
     } else if vram_bytes <= (8 << 30) {
         32 << 20
-    } else {
+    } else if vram_bytes < (12 << 30) {
         64 << 20
+    } else {
+        128 << 20
     }
 }
 
@@ -215,6 +217,22 @@ impl Arena {
     /// Block size used for the target (`true`) or streamed-texture (`false`) pool.
     pub fn block_for(&self, is_target: bool) -> u64 {
         if is_target { block() } else { streamed_block(self.blocks()) }
+    }
+
+    /// Snapshot of currently used bytes per arena block so `let_go_idle` can empty sparse blocks
+    /// to 0% for full BO reclamation back to RADV (#194).
+    pub fn block_used_bytes_snapshot(&self) -> Vec<u64> {
+        self.blocks
+            .iter()
+            .map(|b| {
+                if b.memory == vk::DeviceMemory::null() {
+                    u64::MAX
+                } else {
+                    let free: u64 = b.free.values().copied().sum();
+                    b.size.saturating_sub(free)
+                }
+            })
+            .collect()
     }
 
     /// Image `image` was made with the renderer at `serial`: batches up to it may still run.
@@ -1114,8 +1132,9 @@ mod tests {
         assert_eq!(super::auto_block_bytes(6 * GIB), 32 * MIB);
         assert_eq!(super::auto_block_bytes(8 * GIB), 32 * MIB);
         assert_eq!(super::auto_block_bytes(10 * GIB), 64 * MIB);
-        assert_eq!(super::auto_block_bytes(12 * GIB), 256 * MIB);
-        assert_eq!(super::auto_block_bytes(16 * GIB), 256 * MIB);
+        assert_eq!(super::auto_block_bytes(12 * GIB), 128 * MIB);
+        assert_eq!(super::auto_block_bytes(16 * GIB), 128 * MIB);
+        assert_eq!(super::auto_block_bytes(24 * GIB), 256 * MIB);
     }
 
     #[test]
@@ -1124,8 +1143,8 @@ mod tests {
         const MIB: u64 = 1 << 20;
         assert_eq!(super::streamed_block_bytes(16 * GIB, 0, 4096), 64 * MIB);
         assert_eq!(super::streamed_block_bytes(8 * GIB, 0, 4096), 32 * MIB);
-        // Reaching 25% of maxMemoryAllocationCount falls back to target block size (256 MiB on 16 GiB).
-        assert_eq!(super::streamed_block_bytes(16 * GIB, 1024, 4096), 256 * MIB);
+        // Reaching 25% of maxMemoryAllocationCount falls back to target block size (128 MiB on 16 GiB).
+        assert_eq!(super::streamed_block_bytes(16 * GIB, 1024, 4096), 128 * MIB);
     }
 
     #[test]

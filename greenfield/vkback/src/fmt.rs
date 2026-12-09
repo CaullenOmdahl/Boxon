@@ -250,26 +250,34 @@ pub fn integer_signed(f: u32) -> Option<bool> {
 pub const VIEW_AS: u32 = 1 << 29;
 pub const VIEW_INTEGER: u32 = 1 << 31;
 pub const VIEW_SIGNED: u32 = 1 << 30;
+/// Typed 16-bit view has a valid `R16*_UINT` companion at `index + RAW_TWIN` (`_FLOAT`/`_UINT`/`_SINT` only).
+pub const VIEW_RAW_TWIN: u32 = 1 << 28;
 
-/// The stride table's format-kind bits of a typed buffer view in DXGI format `f`
-/// (boxon-vkshader `VIEW_INTEGER`, `VIEW_SIGNED`; boxon-gpu-vk descriptor/host.rs `view_kind`): the
-/// translator's d16 typed accesses pass a UINT or SINT view's 16-bit integers as bits, zero- or
-/// sign-extending them on stores, instead of converting them as halves.
+/// Format-kind bits for the stride table (`SLOT_STRIDES`), matching `boxon_vkshader::emit`
+/// (`VIEW_INTEGER`, `VIEW_SIGNED`, `VIEW_RAW_TWIN`).
 pub fn view_kind(f: u32) -> u32 {
-    match integer_signed(f) {
+    let mut k = match integer_signed(f) {
         Some(false) => VIEW_INTEGER,
         Some(true) => VIEW_INTEGER | VIEW_SIGNED,
         None => 0,
+    };
+    if raw_u16_twin(f).is_some() {
+        k |= VIEW_RAW_TWIN;
     }
+    k
 }
 
-/// Unsigned 16-bit integer DXGI twin format for typed buffer views bound as 16-bit float/norm/sint
+/// Unsigned 16-bit integer DXGI twin format for typed buffer views bound as 16-bit float/int
 /// formats when shaders consume their channels as raw 16-bit bit patterns (`half_views`).
+///
+/// INVARIANT (#160, #207): Only twin `_FLOAT`, `_UINT`, and `_SINT` 16-bit formats to `R16*_UINT`.
+/// Never twin `_UNORM`/`_SNORM` (`11, 13, 35, 37, 56, 58`): hardware normalizes those to
+/// `[0, 1]` / `[-1, 1]` f16, so raw `UINT` reads turn negative `SNORM` morph deltas into `NaN`/`Inf`.
 pub fn raw_u16_twin(f: u32) -> Option<u32> {
     match f {
-        10 | 11 | 12 | 13 | 14 => Some(12), // R16G16B16A16_{FLOAT,UNORM,UINT,SNORM,SINT} -> R16G16B16A16_UINT
-        34 | 35 | 36 | 37 | 38 => Some(36), // R16G16_{FLOAT,UNORM,UINT,SNORM,SINT} -> R16G16_UINT
-        54 | 56 | 57 | 58 | 59 => Some(57), // R16_{FLOAT,UNORM,UINT,SNORM,SINT} -> R16_UINT
+        10 | 12 | 14 => Some(12), // R16G16B16A16_{FLOAT,UINT,SINT} -> R16G16B16A16_UINT
+        34 | 36 | 38 => Some(36), // R16G16_{FLOAT,UINT,SINT} -> R16G16_UINT
+        54 | 57 | 59 => Some(57), // R16_{FLOAT,UINT,SINT} -> R16_UINT
         _ => None,
     }
 }
@@ -362,30 +370,35 @@ mod tests {
     fn view_kind_marks_integer_formats() {
         assert_eq!(VIEW_INTEGER, boxon_vkshader::emit::VIEW_INTEGER);
         assert_eq!(VIEW_SIGNED, boxon_vkshader::emit::VIEW_SIGNED);
-        assert_eq!(view_kind(12), VIEW_INTEGER, "R16G16B16A16_UINT");
-        assert_eq!(view_kind(57), VIEW_INTEGER, "R16_UINT");
-        assert_eq!(view_kind(59), VIEW_INTEGER | VIEW_SIGNED, "R16_SINT");
+        assert_eq!(VIEW_RAW_TWIN, boxon_vkshader::emit::VIEW_RAW_TWIN);
+        assert_eq!(view_kind(12), VIEW_INTEGER | VIEW_RAW_TWIN, "R16G16B16A16_UINT");
+        assert_eq!(view_kind(57), VIEW_INTEGER | VIEW_RAW_TWIN, "R16_UINT");
+        assert_eq!(view_kind(59), VIEW_INTEGER | VIEW_SIGNED | VIEW_RAW_TWIN, "R16_SINT");
         assert_eq!(view_kind(64), VIEW_INTEGER | VIEW_SIGNED, "R8_SINT");
-        assert_eq!(view_kind(10), 0, "R16G16B16A16_FLOAT");
-        assert_eq!(view_kind(58), 0, "R16_SNORM");
+        assert_eq!(view_kind(10), VIEW_RAW_TWIN, "R16G16B16A16_FLOAT");
+        assert_eq!(view_kind(58), 0, "R16_SNORM must not set VIEW_RAW_TWIN");
+        for norm in [11, 13, 35, 37, 56, 58] {
+            assert_eq!(raw_u16_twin(norm), None, "DXGI norm format {norm} must not twin to UINT");
+            assert_eq!(view_kind(norm) & VIEW_RAW_TWIN, 0);
+        }
     }
 
     #[test]
     fn raw_u16_twin_maps_16bit_formats_to_unsigned_int_twins() {
-        for f in [10, 11, 12, 13, 14] {
+        for f in [10, 12, 14] {
             assert_eq!(raw_u16_twin(f), Some(12));
             assert_eq!(dxgi(raw_u16_twin(f).unwrap(), false).unwrap().0, F::R16G16B16A16_UINT);
         }
-        for f in [34, 35, 36, 37, 38] {
+        for f in [34, 36, 38] {
             assert_eq!(raw_u16_twin(f), Some(36));
             assert_eq!(dxgi(raw_u16_twin(f).unwrap(), false).unwrap().0, F::R16G16_UINT);
         }
-        for f in [54, 56, 57, 58, 59] {
+        for f in [54, 57, 59] {
             assert_eq!(raw_u16_twin(f), Some(57));
             assert_eq!(dxgi(raw_u16_twin(f).unwrap(), false).unwrap().0, F::R16_UINT);
         }
-        for non16 in [0, 2, 28, 39, 41, 42, 61] {
-            assert_eq!(raw_u16_twin(non16), None);
+        for norm_or_non16 in [0, 2, 11, 13, 28, 35, 37, 39, 41, 42, 56, 58, 61] {
+            assert_eq!(raw_u16_twin(norm_or_non16), None);
         }
     }
 

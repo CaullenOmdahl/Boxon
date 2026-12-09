@@ -161,40 +161,15 @@ enum ConsumerKind {
 
 fn classify_consumer(p: &Program, inst: &Inst, target: Value) -> ConsumerKind {
     let name = inst.name();
-    // Explicit 16-bit float / half unpack consumers.
-    if name == "v_cvt_f32_f16"
-        || name == "v_pack_b32_f16"
-        || name.starts_with("v_pk_")
-        || name.ends_with("_f16")
-        || name.ends_with("_u16")
-        || name.ends_with("_i16")
-    {
-        return ConsumerKind::HalfLeaf;
-    }
-
-    // Forwarding moves, conditionals, and wave-lane broadcasts/permutes.
-    if matches!(
-        name,
-        "v_mov_b32"
-            | "v_cndmask_b32"
-            | "v_permlane16_b32"
-            | "v_permlanex16_b32"
-            | "v_perm_b32"
-            | "v_bfi_b32"
-            | "v_xor_b32"
-    ) {
-        return ConsumerKind::Forward(false);
-    }
-    if matches!(name, "v_readfirstlane_b32" | "v_readlane_b32") {
-        return ConsumerKind::RawLeaf;
-    }
-    if let Fields::Valu(v) = &inst.fields {
-        let operands = crate::ir::operand_reads(p, inst);
-        let reads_target = |op: &Operand| -> bool {
-            matches!(*op, Operand::Vector { reg, .. }
-                if inst.reads.iter().any(|&(r, rv)| rv == target && r == Reg::V(reg) && operands.contains(&r)))
-        };
-        if matches!(name, "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16") {
+    // INVARIANT (#207): Check mixed-precision `v_fma_mix*` BEFORE `ends_with("_f16")`:
+    // `v_fma_mixlo_f16` / `v_fma_mixhi_f16` read whole `f32` when `(opsel_hi >> k) & 1 == 0`.
+    if matches!(name, "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16") {
+        if let Fields::Valu(v) = &inst.fields {
+            let operands = crate::ir::operand_reads(p, inst);
+            let reads_target = |op: &Operand| -> bool {
+                matches!(*op, Operand::Vector { reg, .. }
+                    if inst.reads.iter().any(|&(r, rv)| rv == target && r == Reg::V(reg) && operands.contains(&r)))
+            };
             let whole = v
                 .src
                 .iter()
@@ -206,6 +181,27 @@ fn classify_consumer(p: &Program, inst: &Inst, target: Value) -> ConsumerKind {
                 ConsumerKind::HalfLeaf
             };
         }
+    }
+    // Explicit 16-bit float / half unpack consumers.
+    if name == "v_cvt_f32_f16"
+        || name == "v_pack_b32_f16"
+        || name.starts_with("v_pk_")
+        || name.ends_with("_f16")
+        || name.ends_with("_u16")
+        || name.ends_with("_i16")
+    {
+        return ConsumerKind::HalfLeaf;
+    }
+
+    if matches!(name, "v_readfirstlane_b32" | "v_readlane_b32") {
+        return ConsumerKind::RawLeaf;
+    }
+    if let Fields::Valu(v) = &inst.fields {
+        let operands = crate::ir::operand_reads(p, inst);
+        let reads_target = |op: &Operand| -> bool {
+            matches!(*op, Operand::Vector { reg, .. }
+                if inst.reads.iter().any(|&(r, rv)| rv == target && r == Reg::V(reg) && operands.contains(&r)))
+        };
         let sdwa_subword = v.sdwa.is_some_and(|sdwa| {
             v.src
                 .iter()
@@ -237,6 +233,24 @@ fn classify_consumer(p: &Program, inst: &Inst, target: Value) -> ConsumerKind {
                 };
             }
         }
+    }
+    // Forwarding moves, conditionals, and wave-lane broadcasts/permutes (after SDWA check).
+    if matches!(
+        name,
+        "v_mov_b32"
+            | "v_cndmask_b32"
+            | "v_permlane16_b32"
+            | "v_permlanex16_b32"
+            | "v_perm_b32"
+            | "v_bfi_b32"
+            | "v_xor_b32"
+    ) {
+        if matches!(&inst.fields, Fields::Valu(v) if v.abs != 0 || v.neg != 0 || v.clamp || v.omod != 0) {
+            return ConsumerKind::Disqualify;
+        }
+        return ConsumerKind::Forward(false);
+    }
+    if let Fields::Valu(v) = &inst.fields {
         // Check literal/inline-constant 16-bit unpack patterns (`v_and_b32(_, 0xFFFF)`,
         // `v_lshrrev_b32(16, _)`, `v_bfe_u32(_, _, width<=16)`).
         if name == "v_and_b32" {
@@ -437,12 +451,15 @@ mod tests {
                     .unwrap_or(0)
                     .div_ceil(4)
                     * 4;
-                let out = std::process::Command::new(&probe)
-                    .args([&in_dxil, &out_spv])
+                let mut cmd = std::process::Command::new(&probe);
+                cmd.args([&in_dxil, &out_spv])
                     .args(["--push-base", "0", "--user-dwords"])
-                    .arg(dwords.to_string())
-                    .output()
-                    .unwrap();
+                    .arg(dwords.to_string());
+                if !lowered.root_srvs.is_empty() {
+                    let roots: Vec<String> = lowered.root_srvs.iter().map(|s| format!("s:{s}")).collect();
+                    cmd.arg("--root").arg(roots.join(","));
+                }
+                let out = cmd.output().unwrap();
                 let stdout = String::from_utf8_lossy(&out.stdout);
                 let stderr = String::from_utf8_lossy(&out.stderr);
                 assert!(
@@ -542,12 +559,15 @@ mod tests {
                 let out_spv = tmp.join("half.spv");
                 std::fs::write(&in_dxil, &lowered.dxil).unwrap();
                 let dwords = lowered.user_data.iter().map(|u| u.index + 1).max().unwrap_or(0).div_ceil(4) * 4;
-                let out = std::process::Command::new(&probe)
-                    .args([&in_dxil, &out_spv])
+                let mut cmd = std::process::Command::new(&probe);
+                cmd.args([&in_dxil, &out_spv])
                     .args(["--push-base", "0", "--user-dwords"])
-                    .arg(dwords.to_string())
-                    .output()
-                    .unwrap();
+                    .arg(dwords.to_string());
+                if !lowered.root_srvs.is_empty() {
+                    let roots: Vec<String> = lowered.root_srvs.iter().map(|s| format!("s:{s}")).collect();
+                    cmd.arg("--root").arg(roots.join(","));
+                }
+                let out = cmd.output().unwrap();
                 assert!(out.status.success(), "dxil-probe failed: {}", String::from_utf8_lossy(&out.stderr));
                 if let Ok(val) = std::process::Command::new("spirv-val").arg(&out_spv).output() {
                     assert!(

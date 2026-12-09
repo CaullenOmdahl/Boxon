@@ -2448,7 +2448,7 @@ impl Backend for VulkanBackend {
                     if self.images.contains_key(&obj.id) {
                         return;
                     }
-                    if self.live && d.flags & 7 == 0 && !self.room_for_textures() {
+                    if self.live && d.flags & 7 == 0 && self.texture_place() == crate::srclife::Place::None {
                         // Made when a slot or a copy needs it and there is room (`ensure_image`).
                         self.let_go.1 += 1;
                         self.lazy.insert(obj.id, (d, frame::texture::TexKey::Object(obj.id)));

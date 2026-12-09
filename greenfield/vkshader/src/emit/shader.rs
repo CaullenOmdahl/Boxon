@@ -25,7 +25,10 @@ pub const ROOT_CBV_SPACE: u32 = 1;
 /// must be ready when it runs, not only those its tables name.
 pub const SLOT_STRIDES: u8 = 255;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
-pub const VIEW_STRIDE_BITS: u32 = (1 << 29) - 1;
+pub const VIEW_STRIDE_BITS: u32 = (1 << 28) - 1;
+/// In a [`SLOT_STRIDES`] dword: typed 16-bit view has a valid `R16*_UINT` companion at
+/// `index + VKBACK_RAW_VIEWS` (`_FLOAT`, `_UINT`, `_SINT` only; never `_UNORM`/`_SNORM`, #160/#207).
+pub const VIEW_RAW_TWIN: u32 = 1 << 28;
 /// In a [`SLOT_STRIDES`] dword: a live RT acceleration structure (#157).
 pub const VIEW_AS: u32 = 1 << 29;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format

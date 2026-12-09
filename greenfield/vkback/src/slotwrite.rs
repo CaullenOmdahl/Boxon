@@ -563,7 +563,9 @@ impl VulkanBackend {
                     let refused = rd.flags & 7 == 0 && address != 0 && self.index_slots && (paced || self.texture_place() == crate::srclife::Place::None);
                     self.pf("be:   placed: texture_place (VRAM/GTT lines, budget queries)", tp);
                     if refused {
-                        self.let_go.1 += 1;
+                        if !paced {
+                            self.let_go.1 += 1;
+                        }
                         self.lazy.insert(id, (rd, frame::texture::TexKey::Placed { address, desc: *r }));
                         self.note(if paced { "texture paced (index_slots frame budget)" } else { "texture refused (VRAM budget)" }, || format!("placed {address:#x} {}x{}", rd.width, rd.height));
                         self.write_null_slot(index);

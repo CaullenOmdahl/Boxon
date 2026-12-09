@@ -253,11 +253,11 @@ impl VulkanBackend {
         });
         self.life.gtt_room_at = None;
         let was_room = self.room_at.1;
-        let room = self.over_line().is_none_or(|(v, g, _)| room_with_hysteresis(was_room, v, g, ROOM_HYSTERESIS));
-        // Room again: the refused slots are forgotten in Live's slot cache and written again from
-        // title memory at the next Execute (`retry_slots`; not before: each refusal is a write,
-        // tex-r25 refused 3 million).
-        if room && !was_room {
+        let over = self.over_line();
+        let room = over.is_none_or(|(v, g, _)| room_with_hysteresis(was_room, v, g, ROOM_HYSTERESIS));
+        let any_place = room || over.is_none_or(|(_, g, _)| g < 0);
+        // Room again (in VRAM or GTT): wake refused slots so they can spill or re-enter VRAM (#194).
+        if (room && !was_room) || (any_place && !self.refused_slots.is_empty()) {
             let refused: Vec<u64> = self.refused_slots.drain().collect();
             self.uncache.extend_from_slice(&refused);
             self.retry_slots.extend(refused);
@@ -340,7 +340,11 @@ impl VulkanBackend {
             over + 5 * pct
         };
         let frame = self.frame_no;
-        let mut idle: Vec<(std::time::Instant, u64)> = self
+        // INVARIANT (#194): Prefer evicting idle textures from the least-occupied arena blocks
+        // (bucketed to 8 MiB) so `reclaim_empty_under_pressure` empties whole 64 MiB BOs back to
+        // RADV instead of scattering holes across dozens of pinned blocks.
+        let blk_used = self.arena.block_used_bytes_snapshot();
+        let mut idle: Vec<(u64, std::time::Instant, u64)> = self
             .unnamed
             .iter()
             .filter(|&(id, &(at, f))| {
@@ -349,7 +353,15 @@ impl VulkanBackend {
                     && (!vram_pressure || !self.images.get(id).is_some_and(|img| self.life.is_gtt(img.image)))
                     && (!soft_cap || self.images.get(id).is_some_and(|img| self.arena_of.contains_key(&img.image)))
             })
-            .map(|(&id, &(at, _))| (at, id))
+            .map(|(&id, &(at, _))| {
+                let occ = self
+                    .images
+                    .get(&id)
+                    .and_then(|img| self.arena_of.get(&img.image))
+                    .and_then(|&(blk, _, _)| blk_used.get(blk).copied())
+                    .map_or(u64::MAX, |u| u >> 23);
+                (occ, at, id)
+            })
             .collect();
         if idle.len() > max_evict {
             idle.select_nth_unstable(max_evict);
@@ -357,7 +369,7 @@ impl VulkanBackend {
         }
         idle.sort_unstable();
         let mut evicted = false;
-        for (_, id) in idle {
+        for (_, _, id) in idle {
             if to_free <= 0 {
                 break;
             }

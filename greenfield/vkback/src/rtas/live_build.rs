@@ -1193,7 +1193,7 @@ impl VulkanBackend {
             }
         }
         let pressure = self.device_local_pressure();
-        let soft = if pressure { 14 } else { SOFT_SLABS };
+        let soft = if pressure { 10 } else { SOFT_SLABS };
         if self.rtas.live.slabs.len() >= soft && self.rtas.live.ready_free_bytes(completed) < SLAB_BYTES {
             let retire = self.serial + 2;
             let mut accels = Vec::new();

@@ -3655,10 +3655,11 @@ impl<'a> Lower<'a> {
             .collect();
         self.coherent.extend(found);
 
-        // #154 / #166: On PC RDNA WGPs (2 CUs with separate L0 caches), compute shaders
-        // that perform typed image UAV read-after-write across `s_barrier` omit console
-        // GLC/DLC bits. Narrow default scope to image UAVs (or all UAVs when
-        // `BOXON_COHERENT_VIEWS=all`) so raw/structured RT/lighting passes keep RADV L0 caching.
+        // INVARIANT (#154, #166, #207): On PC RDNA WGPs (2 CUs with separate L0 caches), compute
+        // shaders that read-after-write a UAV across `s_barrier` omit console GLC/DLC bits.
+        // Mark image UAVs coherent on image read+write+s_barrier, and surgically mark any specific
+        // buffer UAV entry that is BOTH written and read in the same `s_barrier` compute shader
+        // (fixing WGP character skinning/morph passes without hurting RT/lighting SRV/write-only UAVs).
         let cv_mode = crate::env_var("BOXON_COHERENT_VIEWS").unwrap_or_default();
         let cv_off = cv_mode.trim() == "0";
         let cv_all = cv_mode.trim().eq_ignore_ascii_case("all");
@@ -3693,6 +3694,25 @@ impl<'a> Lower<'a> {
                     .filter_map(|d| self.entry(&d.source))
                     .collect();
                 self.coherent.extend(uav_entries);
+            }
+            if has_barrier && !cv_all {
+                let mut buf_written = HashSet::new();
+                let mut buf_read = HashSet::new();
+                for d in &self.x.res.descriptors {
+                    if !self.used_kind(&d.source).is_some_and(|u| u.kind == ResourceType::Uav) {
+                        continue;
+                    }
+                    let Some(e) = self.entry(&d.source) else { continue };
+                    let n = self.x.p.blocks[d.site.0].insts[d.site.1].name();
+                    if n.starts_with("buffer_store_") || n.starts_with("buffer_atomic_") {
+                        buf_written.insert(e);
+                    } else if n.starts_with("buffer_load_") {
+                        buf_read.insert(e);
+                    }
+                }
+                for e in buf_written.intersection(&buf_read) {
+                    self.coherent.insert(*e);
+                }
             }
         }
     }
@@ -8754,6 +8774,19 @@ impl<'a> Lower<'a> {
         Ok(Some((int, signed)))
     }
 
+    /// Whether the typed buffer view `src` names has a valid `R16*_UINT` companion twin at
+    /// `index + VKBACK_RAW_VIEWS` (`_FLOAT`/`_UINT`/`_SINT` only; false for `_UNORM`/`_SNORM`).
+    fn raw_twin_view(&mut self, src: &Source) -> Result<Option<V>, Why> {
+        let Some(word) = self.slot_word(src, true)? else {
+            return Ok(None);
+        };
+        let c = self.cur;
+        let zero = self.s.m.i32(0);
+        let bit = self.s.m.i32(super::shader::VIEW_RAW_TWIN);
+        let x = self.s.m.bin(c, Bin::And, word, bit);
+        Ok(Some(self.s.m.cmp(c, pred::NE, x, zero)))
+    }
+
     /// The host's word for the buffer view `src` names: its stride and
     /// format kind ([`super::shader::SLOT_STRIDES`]). For a view picked
     /// from the heap (`ResourceHeap`), and with `tables` for one in a
@@ -13325,7 +13358,7 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let uav = store || atomic.is_some() || used.is_some_and(|u| u.kind == ResourceType::Uav);
         let mut u = if uav { 0x1000 } else { 0 };
-        if uav && !typed && self.entry(src).is_some_and(|e| self.coherent.contains(&e)) {
+        if uav && self.entry(src).is_some_and(|e| self.coherent.contains(&e)) {
             u |= 0x4000;
         }
         let iu = self.s.m.undef(self.s.t.i32);
@@ -13643,6 +13676,115 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         let half_view = typed && !store && self.half_view_info.sites.contains(&site);
+        if half_view {
+            if *offen || matches!(off, V::Inst(_)) || *offset != 0 {
+                return Err("a typed buffer load at an offset");
+            }
+            if uav {
+                self.s.flags |= flags::TYPED_UAV_LOADS;
+            }
+            let Some(Operand::Vector { reg, .. }) = *data else {
+                return Err("a buffer result");
+            };
+            let index_v = index.unwrap_or(self.s.m.i32(0));
+            // INVARIANT (#160, #207): Only fetch `index + VKBACK_RAW_VIEWS` as `bufferLoad.i32`
+            // when `VIEW_RAW_TWIN` is set in `SLOT_STRIDES` (`R16*_{FLOAT,UINT,SINT}`); for
+            // `R16*_{UNORM,SNORM}` and other normalized/float formats, branch to `bufferLoad.f32`
+            // (+ `legacyF32ToF16` for `d16`) so hardware normalization is preserved.
+            if let Some(has_twin) = self.raw_twin_view(src)? {
+                let n_out = if d16 { count.div_ceil(2) } else { count } as usize;
+                let (then_blk, else_blk, join_blk) =
+                    (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+                self.s.m.terminate(self.cur, Term::CondBr(has_twin, then_blk, else_blk));
+
+                self.cur = then_blk;
+                let h_twin = self.handle_with_twin(site, src, false, (10 | u, 0x405), true)?;
+                let tc = self.cur;
+                let r_i32 = self.s.op(
+                    tc,
+                    "bufferLoad.i32",
+                    Attr::ReadOnly,
+                    self.s.t.res_ret_i32,
+                    68,
+                    &[h_twin, index_v, iu],
+                );
+                let mut then_vals = Vec::with_capacity(n_out);
+                if d16 {
+                    let (k16, low) = (self.s.m.i32(16), self.s.m.i32(0xFFFF));
+                    for k in 0..count.div_ceil(2) {
+                        let mut x = None;
+                        for ch in (2 * k..(2 * k + 2).min(count)).rev() {
+                            let f = self.s.m.extract(tc, r_i32, ch);
+                            let h = self.s.m.bin(tc, Bin::And, f, low);
+                            x = Some(match x {
+                                Some(hi) => {
+                                    let hi = self.s.m.bin(tc, Bin::Shl, hi, k16);
+                                    self.s.m.bin(tc, Bin::Or, h, hi)
+                                }
+                                None => h,
+                            });
+                        }
+                        then_vals.push(x.expect("a channel"));
+                    }
+                } else {
+                    for k in 0..count {
+                        then_vals.push(self.s.m.extract(tc, r_i32, k));
+                    }
+                }
+                let then_end = self.cur;
+                self.s.m.terminate(then_end, Term::Br(join_blk));
+
+                self.cur = else_blk;
+                let h_f32 = self.handle(site, src, false, (10 | u, 0x409))?;
+                let ec = self.cur;
+                let r_f32 = self.s.op(
+                    ec,
+                    "bufferLoad.f32",
+                    Attr::ReadOnly,
+                    self.s.t.res_ret,
+                    68,
+                    &[h_f32, index_v, iu],
+                );
+                let mut else_vals = Vec::with_capacity(n_out);
+                if d16 {
+                    let (k16, i32t) = (self.s.m.i32(16), self.s.t.i32);
+                    for k in 0..count.div_ceil(2) {
+                        let mut x = None;
+                        for ch in (2 * k..(2 * k + 2).min(count)).rev() {
+                            let f = self.s.m.extract(ec, r_f32, ch);
+                            let h = self
+                                .s
+                                .op(ec, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]);
+                            x = Some(match x {
+                                Some(hi) => {
+                                    let hi = self.s.m.bin(ec, Bin::Shl, hi, k16);
+                                    self.s.m.bin(ec, Bin::Or, h, hi)
+                                }
+                                None => h,
+                            });
+                        }
+                        else_vals.push(x.expect("a channel"));
+                    }
+                } else {
+                    for k in 0..count {
+                        let f = self.s.m.extract(ec, r_f32, k);
+                        else_vals.push(self.as_int(f));
+                    }
+                }
+                let else_end = self.cur;
+                self.s.m.terminate(else_end, Term::Br(join_blk));
+
+                self.cur = join_blk;
+                for k in 0..n_out {
+                    let phi = self.s.m.phi(join_blk, self.s.t.i32);
+                    self.s
+                        .m
+                        .set_phi(phi, vec![(then_vals[k], then_end), (else_vals[k], else_end)]);
+                    self.write(inst, Reg::V(reg + k as u8), phi, guard);
+                }
+                return Ok(());
+            }
+        }
         let r = if typed {
             if *offen || matches!(off, V::Inst(_)) || *offset != 0 {
                 return Err("a typed buffer load at an offset");
