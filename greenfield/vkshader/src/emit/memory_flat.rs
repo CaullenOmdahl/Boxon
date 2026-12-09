@@ -4,21 +4,38 @@
 //! with each lane's own index). Console code reads a node's fields with a run of
 //! `global_load_dword* v, v[a:a+1], off offset:N` from one register pair; one handle per load gave
 //! each its own waterfall loop on RADV (f22a76fc, the frame's costliest ray walker: 376 loops,
-//! gpu-time.md "Title memory by address"). Here a run takes one view at its first load's address
-//! and reads every load at that byte plus its offset's difference. A lane whose load lies in
-//! another slice than the first's takes that load again through its own view, exactly as before,
-//! after all loads of the run: fix-ups between the loads would split them into one waterfall each
-//! again (probe `<scratch>/gpu3/probe/ba` modes 10 and 11). Every lane reads the same bytes as with
-//! one view per load: in the first load's slice, `(lo + off) & MASK` is `(lo + off0) & MASK + (off -
-//! off0)`. (Since flatimpl a view reaches 64 KiB past its slice, so the fix-up is all but never
-//! taken; it keeps the run exact at a slice's end.)
+//! gpu-time.md "Title memory by address"). Here a run anchors one view at its minimum-offset load
+//! (`min(off)`) and reads every load at that byte plus its non-negative offset difference `(off -
+//! base_off)`. Because every title-memory slice view in `vkback/src/flatviews.rs` extends
+//! `FLAT_VIEW_TAIL` (64 KiB) past its 2 GiB boundary (`FLAT_VIEW_BYTES = (1 << FLAT_SLICE_BITS) +
+//! 64 KiB`), any load whose `[off - base_off, off - base_off + dwords * 4]` range fits inside
+//! `FLAT_VIEW_TAIL` is guaranteed in-bounds of the anchor view and needs no cross-slice fixup
+//! branch or extra `memory()` lookup. Any outlier past `FLAT_VIEW_TAIL` falls back to its own
+//! guarded view load after all loads of the run, keeping the result identical per lane.
 
 use super::{Attr, Bin, Lower, V, Why, pred};
 use crate::gfx10::{Fields, NULL, Operand};
 use crate::ir::{Inst, Program, Reg};
 use crate::native::NativeProgram;
 use crate::resource::MEMORY;
-use super::super::shader::FLAT_SLICE_BITS;
+use super::super::shader::{FLAT_SLICE_BITS, FLAT_VIEW_BYTES};
+
+/// Overhang past each 2 GiB title-memory slice covered by its view (`64 KiB`).
+// INVARIANT (#196): `vkback/src/flatviews.rs` maps every slice view with length
+// `FLAT_VIEW_BYTES = (1 << FLAT_SLICE_BITS) + FLAT_VIEW_TAIL` (locked by `vkback/tests/policy.rs`),
+// so any non-negative offset delta whose load ends within `FLAT_VIEW_TAIL` is guaranteed in-bounds
+// of the anchor slice's view without a cross-slice fixup lookup.
+const FLAT_VIEW_TAIL: u64 = FLAT_VIEW_BYTES - (1u64 << FLAT_SLICE_BITS);
+
+/// Returns `true` when a load of `dwords` dwords at `off_delta` bytes from the run's anchor
+/// (`min(off)`) fits completely inside the anchor view's `FLAT_VIEW_TAIL` (`64 KiB`) overhang.
+fn fits_in_flat_view_tail(off_delta: i64, dwords: u8) -> bool {
+    if off_delta < 0 {
+        return false;
+    }
+    let end = (off_delta as u64).saturating_add(u64::from(dwords) * 4);
+    end <= FLAT_VIEW_TAIL
+}
 
 /// Whether loads by address in `p` may go through the read-only binding of the views over title
 /// memory (vkback writes both bindings of every view): the program never stores by address (no `global_store_*` or `global_atomic_*`; a program with a spilled user-data table,
@@ -131,11 +148,11 @@ impl<'a> Lower<'a> {
     }
 
     /// Loads of `n` dwords each at title address `lo`, `hi` plus `off`, for each `(off, n)` of
-    /// `parts`, through one view at the first part's address: every part at that byte plus its
-    /// offset's difference, all in one block; then, for each later part, the lanes whose address
-    /// lies in another slice than the first part's load it again through their own view (as
-    /// [`Self::memory`] per part does). `guard`: the lanes that run, for the past-the-window count.
-    /// Goes on in another block.
+    /// `parts`, through one view anchored at the minimum-offset part's address: every part reads at
+    /// that byte plus `(off - base_off)`, all in one block; only parts whose offset range exceeds
+    /// `FLAT_VIEW_TAIL` (64 KiB) emit a cross-slice fixup through their own view after all loads of
+    /// the run. `guard`: the lanes that run, for the past-the-window count. Goes on in another
+    /// block when any part requires a fixup.
     pub(super) fn memory_loads(&mut self, lo: V, hi: V, parts: &[(i32, u8)], guard: Option<V>) -> Vec<Vec<V>> {
         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
         let (iu, align) = (self.s.m.undef(i32t), self.s.m.i32(4));
@@ -150,70 +167,66 @@ impl<'a> Lower<'a> {
                 })
                 .collect()
         };
-        let off0 = parts[0].0;
-        let (lo0, hi0) = self.address_plus(lo, hi, off0);
+        let base_off = parts.iter().map(|&(off, _)| off).min().unwrap_or(0);
+        let (lo0, hi0) = self.address_plus(lo, hi, base_off);
         let (h, byte) = self.memory(lo0, hi0, guard, false);
         self.memory_shared += parts.len() as u32 - 1;
         let mut words = Vec::with_capacity(parts.len());
-        for &(off, n) in parts {
-            let byte = match off - off0 {
-                0 => byte,
-                d => {
-                    let k = self.s.m.i32(d as u32);
-                    self.s.m.bin(self.cur, Bin::Add, byte, k)
-                }
+        let mut need_fixup = Vec::new();
+        for (k, &(off, n)) in parts.iter().enumerate() {
+            let delta = i64::from(off) - i64::from(base_off);
+            let byte = if delta == 0 {
+                byte
+            } else {
+                let d = self.s.m.i32(delta as u32);
+                self.s.m.bin(self.cur, Bin::Add, byte, d)
             };
             words.push(load(self, h, byte, n));
+            if !fits_in_flat_view_tail(delta, n) {
+                need_fixup.push((k, off, n));
+            }
+        }
+        if need_fixup.is_empty() {
+            return words;
         }
         let mask = self.s.m.i32((1 << FLAT_SLICE_BITS) - 1);
         let within = self.s.m.bin(self.cur, Bin::And, lo0, mask);
-        let min_d = parts.iter().skip(1).map(|&(off, _)| off - off0).min().unwrap_or(0);
-        let max_d = parts.iter().skip(1).map(|&(off, _)| off - off0).max().unwrap_or(0);
-        if parts.len() > 2 && min_d >= 0 && max_d > 0 && (max_d as u64) < (1u64 << FLAT_SLICE_BITS) {
-            // Single shared range check for wide SMEM (`s_load_dwordx8`/`x16`) and multi-part
-            // flat runs: if the furthest part stays within the 2 GiB slice (+64 KiB view tail),
-            // none of the parts cross, collapsing N separate fixup branches into one cold block.
+        for (k, off, n) in need_fixup {
+            let delta = i64::from(off) - i64::from(base_off);
+            if delta >= (1i64 << FLAT_SLICE_BITS) {
+                let (lo_k, hi_k) = self.address_plus(lo, hi, off);
+                let (h_k, byte_k) = self.memory(lo_k, hi_k, guard, false);
+                words[k] = load(self, h_k, byte_k, n);
+                continue;
+            }
+            // Off the anchor part's slice: within + delta is 2 GiB or more.
             let c = self.cur;
-            let limit = self.s.m.i32((1u32 << FLAT_SLICE_BITS) - max_d as u32);
-            let crosses = self.s.m.cmp(c, pred::IUGE, within, limit);
-            let fix = self.begin_guarded(Some(crosses));
-            let mut pairs = Vec::new();
-            let mut patched = Vec::new();
-            for (k, &(off, n)) in parts.iter().enumerate().skip(1) {
-                if off == off0 {
-                    continue;
-                }
-                let (lo_k, hi_k) = self.address_plus(lo, hi, off);
-                let (h_k, byte_k) = self.memory(lo_k, hi_k, guard, false);
-                let own = load(self, h_k, byte_k, n);
-                pairs.extend(own.into_iter().zip(words[k].iter().copied()));
-                patched.push((k, usize::from(n)));
-            }
-            let merged = self.end_guarded(fix, &pairs);
-            let mut it = merged.into_iter();
-            for (k, count) in patched {
-                words[k] = it.by_ref().take(count).collect();
-            }
-        } else {
-            for (k, &(off, n)) in parts.iter().enumerate().skip(1) {
-                let d = off - off0;
-                if d == 0 {
-                    continue;
-                }
-                // Off the first part's slice: the byte in it is below 0 (wraps) or 2 GiB and up.
-                let c = self.cur;
-                let kd = self.s.m.i32(d as u32);
-                let at = self.s.m.bin(c, Bin::Add, within, kd);
-                let slice = self.s.m.i32(1 << FLAT_SLICE_BITS);
-                let off_page = self.s.m.cmp(c, pred::IUGE, at, slice);
-                let fix = self.begin_guarded(Some(off_page));
-                let (lo_k, hi_k) = self.address_plus(lo, hi, off);
-                let (h_k, byte_k) = self.memory(lo_k, hi_k, guard, false);
-                let own = load(self, h_k, byte_k, n);
-                let pairs: Vec<(V, V)> = own.into_iter().zip(words[k].iter().copied()).collect();
-                words[k] = self.end_guarded(fix, &pairs);
-            }
+            let kd = self.s.m.i32(delta as u32);
+            let at = self.s.m.bin(c, Bin::Add, within, kd);
+            let slice = self.s.m.i32(1 << FLAT_SLICE_BITS);
+            let off_page = self.s.m.cmp(c, pred::IUGE, at, slice);
+            let fix = self.begin_guarded(Some(off_page));
+            let (lo_k, hi_k) = self.address_plus(lo, hi, off);
+            let (h_k, byte_k) = self.memory(lo_k, hi_k, guard, false);
+            let own = load(self, h_k, byte_k, n);
+            let pairs: Vec<(V, V)> = own.into_iter().zip(words[k].iter().copied()).collect();
+            words[k] = self.end_guarded(fix, &pairs);
         }
         words
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fits_in_flat_view_tail;
+
+    #[test]
+    fn fits_in_flat_view_tail_checks_64k_overhang_bounds() {
+        assert!(fits_in_flat_view_tail(0, 4));
+        assert!(fits_in_flat_view_tail(65_532, 1));
+        assert!(!fits_in_flat_view_tail(65_536, 1));
+        assert!(fits_in_flat_view_tail(65_520, 4));
+        assert!(!fits_in_flat_view_tail(65_524, 4));
+        assert!(!fits_in_flat_view_tail(-4, 1));
     }
 }

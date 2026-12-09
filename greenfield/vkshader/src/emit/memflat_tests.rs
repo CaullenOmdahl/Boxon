@@ -130,11 +130,20 @@ fn encodings_are_what_they_say() {
 #[test]
 fn a_run_shares_its_first_loads_view() {
     let on = lowered(&node());
-    // One view for the run, and one for each later load's lanes off the first's slice.
+    // One anchor view covers the whole 16-byte run inside FLAT_VIEW_TAIL (64 KiB).
     assert_eq!(on.memory_shared, 2);
-    assert_eq!(on.memory_lookups, 3);
+    assert_eq!(on.memory_lookups, 1);
     // Every view through the read-only binding: the program does not store by address.
-    assert_eq!(on.memory_read_handles, 3);
+    assert_eq!(on.memory_read_handles, 1);
+}
+
+#[test]
+fn descending_offset_run_anchors_at_min_offset_with_single_lookup() {
+    let body = [load(2, 5, 1, 24), load(1, 4, 1, 20), load(1, 3, 1, 16)].concat();
+    let on = lowered(&body);
+    assert_eq!(on.memory_shared, 2);
+    assert_eq!(on.memory_lookups, 1);
+    assert_eq!(on.memory_read_handles, 1);
 }
 
 #[test]
@@ -171,5 +180,5 @@ fn a_wide_scalar_load_shares_one_view() {
         0x7E0C_0211, // v_mov_b32 v6, s17
     ];
     let on = lowered(&body);
-    assert_eq!((on.memory_lookups, on.memory_shared), (2, 1));
+    assert_eq!((on.memory_lookups, on.memory_shared), (1, 1));
 }
