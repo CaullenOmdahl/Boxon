@@ -4,7 +4,7 @@
 use crate::rtas::{RtasPool, blas_triangle_geometry_raw, record_as_build_with_barrier, tlas_instance_geometry};
 use crate::{VulkanBackend, dev::Buf};
 use ash::vk;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 const SLAB_BYTES: u64 = 64 << 20;
 const SOFT_SLABS: usize = 20;
@@ -12,6 +12,7 @@ const MAX_SLABS: usize = 32;
 const AS_ALIGN: u64 = 256;
 const DEFAULT_SCRATCH_BYTES: u64 = 64 << 20;
 const DEFAULT_INST_RING_BYTES: u64 = 32 << 20;
+const INST_RING_POOL_CAP: usize = 3;
 const TLAS_RING_SLOTS: usize = 4;
 const MAX_TLAS_INSTANCES: usize = 65_536;
 const GEOM_STRIDE: usize = 56;
@@ -164,6 +165,7 @@ pub(crate) struct LiveRtasState {
     inst_ring: Option<Buf>,
     inst_ring_cursor: u64,
     inst_ring_busy_serial: u64,
+    inst_ring_pool: VecDeque<(u64, Buf)>,
     inst_scratch: Vec<u8>,
     used_blas_scratch: crate::fx::HashSet<u64>,
     compact_query_pool: vk::QueryPool,
@@ -181,6 +183,28 @@ impl std::fmt::Debug for LiveRtasState {
             .field("stats", &self.stats)
             .finish()
     }
+}
+
+fn take_ready_ring_buf<T>(
+    pool: &mut VecDeque<(u64, T)>,
+    completed_serial: u64,
+    min_size: u64,
+    retired: &mut Vec<T>,
+    size_of: impl Fn(&T) -> u64,
+) -> Option<T> {
+    let mut i = 0;
+    while i < pool.len() {
+        if pool[i].0 <= completed_serial {
+            let (_, buf) = pool.remove(i).expect("index in bounds");
+            if size_of(&buf) >= min_size {
+                return Some(buf);
+            }
+            retired.push(buf);
+        } else {
+            i += 1;
+        }
+    }
+    None
 }
 
 impl LiveRtasState {
@@ -426,7 +450,8 @@ impl LiveRtasState {
         Ok((addr, false))
     }
 
-    // INVARIANT (#131): Never wrap `inst_ring` over uncompleted GPU reads; rotate to a fresh buffer instead.
+    // INVARIANT (#131): Never wrap `inst_ring` over uncompleted GPU reads; rotate to a pooled
+    // completed buffer (`busy_serial <= completed_serial`) or allocate a fresh buffer instead.
     fn alloc_inst_slice(
         &mut self,
         d: &crate::dev::Dev,
@@ -447,10 +472,25 @@ impl LiveRtasState {
             }
         }
         let aligned_need = need + 16;
-        let cap = aligned_need.max(DEFAULT_INST_RING_BYTES).next_power_of_two();
-        let buf = d.buffer(cap, vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR, true)?;
+        let buf = if let Some(reused) = take_ready_ring_buf(
+            &mut self.inst_ring_pool,
+            completed_serial,
+            aligned_need,
+            retired_temps,
+            |b| b.size,
+        ) {
+            reused
+        } else {
+            let cap = aligned_need.max(DEFAULT_INST_RING_BYTES).next_power_of_two();
+            d.buffer(cap, vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR, true)?
+        };
         if let Some(old) = self.inst_ring.replace(buf) {
-            retired_temps.push(old);
+            self.inst_ring_pool.push_back((self.inst_ring_busy_serial, old));
+            if self.inst_ring_pool.len() > INST_RING_POOL_CAP
+                && let Some((_, evicted)) = self.inst_ring_pool.pop_front()
+            {
+                retired_temps.push(evicted);
+            }
         }
         self.inst_ring_cursor = 0;
         let b = self.inst_ring.as_ref().expect("inst_ring set above");
@@ -510,6 +550,12 @@ impl LiveRtasState {
             unsafe {
                 dev.destroy_buffer(inst_ring.buf, None);
                 dev.free_memory(inst_ring.mem, None);
+            }
+        }
+        for (_, b) in self.inst_ring_pool.drain(..) {
+            unsafe {
+                dev.destroy_buffer(b.buf, None);
+                dev.free_memory(b.mem, None);
             }
         }
         if self.compact_query_pool != vk::QueryPool::null() {
@@ -1536,5 +1582,26 @@ mod tests {
         st.coalesce_free_ranges(retire);
         assert_eq!(st.ready_free_bytes(retire), 1024);
         assert_eq!(st.take_free_range(1024, retire), Some((slab, 0, 1024)));
+    }
+
+    #[test]
+    fn inst_ring_pool_recycles_only_completed_and_sized_buffers() {
+        let mut pool: VecDeque<(u64, (u32, u64))> = VecDeque::from([
+            (10, (1, 16)), // completed at serial 12, but undersized -> retired
+            (15, (2, 64)), // busy at serial 12 -> must stay untouched
+            (11, (3, 64)), // completed at serial 12 and >= min_size -> recycled!
+        ]);
+        let mut retired = Vec::new();
+        assert_eq!(
+            take_ready_ring_buf(&mut pool, 12, 32, &mut retired, |x| x.1),
+            Some((3, 64))
+        );
+        assert_eq!(retired, vec![(1, 16)]);
+        assert_eq!(pool, VecDeque::from([(15, (2, 64))]));
+        assert_eq!(take_ready_ring_buf(&mut pool, 12, 32, &mut retired, |x| x.1), None);
+        assert_eq!(
+            take_ready_ring_buf(&mut pool, 15, 32, &mut retired, |x| x.1),
+            Some((2, 64))
+        );
     }
 }
