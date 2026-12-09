@@ -92,6 +92,7 @@ impl VulkanBackend {
                 attach_cache: HashMap::new(),
                 arena: Default::default(),
                 arena_of: HashMap::new(),
+                img_pool: Default::default(),
                 fill_ring: None,
                 fill_zeros: None,
                 life: Default::default(),
@@ -565,7 +566,8 @@ impl VulkanBackend {
         self.retire();
     }
 
-    /// Frees command buffers of finished batches.
+    /// Frees command buffers of finished batches, drains expired [`ImgPool`] entries, and parks or
+    /// destroys retired images whose `retire_serial <= done`.
     pub(crate) fn retire(&mut self) {
         let done = unsafe { self.d.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
         let async_done = if self.d.async_pool.is_some() { unsafe { self.d.dev.get_semaphore_counter_value(self.d.async_timeline) }.unwrap_or(0) } else { 0 };
@@ -626,31 +628,60 @@ impl VulkanBackend {
         if let Some((_, r)) = self.upload_ring.as_mut() {
             r.retire(done);
         }
+        let mut freed_arena = false;
+        for (image, piece) in self.img_pool.drain_expired(std::time::Instant::now()) {
+            unsafe { self.d.dev.destroy_image(image, None); }
+            self.arena.free(piece);
+            freed_arena = true;
+        }
         if self.retired.iter().any(|r| r.0 <= done) {
             // In place, so the list keeps its capacity: a partition into two new Vecs was a fresh
             // allocation per retire, 10 % of the renderer's minor faults (streaming.md, hand-off 4).
-            let mut freed_arena = false;
             let passed: Vec<_> = self.retired.extract_if(.., |r| r.0 <= done).collect();
             for (_, views, img) in passed {
                 unsafe {
                     for v in views {
                         self.d.dev.destroy_image_view(v, None);
                     }
-                    if let Some(i) = img {
-                        self.d.dev.destroy_image(i.image, None);
-                        self.d.dev.free_memory(i.mem, None);
-                        if let Some(p) = self.arena_of.remove(&i.image) {
+                }
+                if let Some(i) = img {
+                    self.life.image_freed(i.image);
+                    self.bump_tex_epoch();
+                    let live_key = self.img_pool.take_live_key(i.image);
+                    let piece = self.arena_of.remove(&i.image);
+                    // INVARIANT (#195): Only park retired images whose retire_serial <= done and
+                    // whose backing arena block is ready (`b.ready <= done`, O5); non-live,
+                    // own-memory, linear-in-place, depth twins, or unready-block images fall
+                    // through to normal destruction.
+                    if self.live
+                        && i.mem == vk::DeviceMemory::null()
+                        && let Some(k) = live_key
+                        && let Some(p) = piece
+                        && self.arena.block_ready(p.0).is_some_and(|r| r <= done)
+                    {
+                        let is_vram = self.device_local(k.mem_ty);
+                        for (ev_img, ev_piece) in self.img_pool.park(k, i.image, p, is_vram, std::time::Instant::now()) {
+                            unsafe { self.d.dev.destroy_image(ev_img, None); }
+                            self.arena.free(ev_piece);
+                            freed_arena = true;
+                        }
+                    } else {
+                        unsafe {
+                            self.d.dev.destroy_image(i.image, None);
+                            if i.mem != vk::DeviceMemory::null() {
+                                self.d.dev.free_memory(i.mem, None);
+                            }
+                        }
+                        if let Some(p) = piece {
                             self.arena.free(p);
                             freed_arena = true;
                         }
-                        self.life.image_freed(i.image);
-                        self.bump_tex_epoch();
                     }
                 }
             }
-            if freed_arena && self.arena.reclaim_empty(&self.d.dev, done) > 0 {
-                self.room_at.0 = self.room_at.0.checked_sub(std::time::Duration::from_secs(1)).unwrap_or(self.room_at.0);
-            }
+        }
+        if freed_arena && self.reclaim_arena_with_pool(done, false) > 0 {
+            self.room_at.0 = self.room_at.0.checked_sub(std::time::Duration::from_secs(1)).unwrap_or(self.room_at.0);
         }
     }
 

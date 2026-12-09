@@ -1,5 +1,6 @@
-//! Making an image for a texture (`make_image`: a placed or object texture, its memory, its first fill) and the
-//! indexes `destroy_object` uses to let one go. Moved out of lib.rs unchanged (AGENTS.md rule 4, image-create).
+//! Making an image for a texture (`make_image`: a placed or object texture, its memory, its first
+//! fill, and [`ImgPool`] pre-bound reuse) and the indexes `destroy_object` uses to let one go.
+//! Moved out of `lib.rs` unchanged (AGENTS.md rule 4, image-create).
 
 use crate::*;
 
@@ -84,6 +85,89 @@ impl VulkanBackend {
         }
         let (async_buf, async_len) = self.d.async_families_buf();
         let async_fams = &async_buf[..async_len];
+        let is_target = (desc.flags & 7) != 0;
+        let poolable = self.live && !is_target && !is_depth;
+        let samples = vk::SampleCountFlags::from_raw(desc.samples.max(1));
+        let sharing_concurrent = !is_target && async_fams.len() > 1;
+        let range = vk::ImageSubresourceRange::default()
+            .aspect_mask(aspect_of(fmt, true))
+            .level_count(vk::REMAINING_MIP_LEVELS)
+            .layer_count(vk::REMAINING_ARRAY_LAYERS);
+        let mb_key = imgpool::MemBitsKey {
+            image_type: ty,
+            format: fmt,
+            usage,
+            flags,
+            samples,
+            sharing_concurrent,
+        };
+        let pool_key = |mem_ty: u32| imgpool::ImagePoolKey {
+            image_type: ty,
+            format: fmt,
+            extent: [extent.width, extent.height, extent.depth],
+            mip_levels: mips,
+            array_layers: layers,
+            samples,
+            tiling: vk::ImageTiling::OPTIMAL,
+            usage,
+            flags,
+            sharing_concurrent,
+            mem_ty,
+        };
+        if poolable && let Some(bits) = self.img_pool.cached_mem_bits(&mb_key) {
+            let vram_ty = self.d.find_mem(bits, vk::MemoryPropertyFlags::DEVICE_LOCAL);
+            let gtt_ty = self.gtt_memory_type(bits);
+            let mut hit = None;
+            if gtt_wanted {
+                if self.vram_has_safety_floor()
+                    && let Some(vty) = vram_ty
+                {
+                    let vk = pool_key(vty);
+                    hit = self.img_pool.take(&vk).map(|(img, piece)| (img, piece, vk));
+                }
+                if hit.is_none() && self.vram_has_safety_floor() && self.img_pool.vram_bytes() > 0 {
+                    for (p_img, p_piece) in self.img_pool.drain_vram() {
+                        unsafe { self.d.dev.destroy_image(p_img, None); }
+                        self.arena.free(p_piece);
+                    }
+                    self.reclaim_arena_with_pool(self.done_serial, true);
+                }
+                if hit.is_none()
+                    && let Some(gty) = gtt_ty
+                {
+                    let gk = pool_key(gty);
+                    hit = self.img_pool.take(&gk).map(|(img, piece)| (img, piece, gk));
+                }
+            } else if let Some(vty) = vram_ty {
+                let vk = pool_key(vty);
+                hit = self.img_pool.take(&vk).map(|(img, piece)| (img, piece, vk));
+            }
+            if let Some((image, piece, hit_key)) = hit {
+                let hit_mem_ty = hit_key.mem_ty;
+                self.arena_of.insert(image, piece);
+                if !self.device_local(hit_mem_ty) {
+                    self.life.restore_gtt(image, piece.2);
+                }
+                // INVARIANT (#195): preserve O5 timeline gating without vkWaitSemaphores.
+                self.arena.made(image, self.last_draw_serial);
+                self.texw.queue_img_barrier(image, range);
+                let img = Img { image, mem: vk::DeviceMemory::null(), desc: *desc, fmt, bpp, layers, mips, depth: false, base };
+                let t_up = crate::tick::Tick::now();
+                if let Err(e) = self.upload(id, &img, key) {
+                    unsafe { self.d.dev.destroy_image(image, None); }
+                    self.arena_of.remove(&image);
+                    self.arena.free(piece);
+                    self.life.image_freed(image);
+                    return Err(e);
+                }
+                self.pf("img:  upload (provider, fill prepare, record)", t_up);
+                if !self.tex_filled(id) {
+                    self.texw.queue_img_clear(image, range, false);
+                }
+                self.img_pool.track_live(image, hit_key);
+                return Ok(img);
+            }
+        }
         let mut ci = vk::ImageCreateInfo::default()
             .flags(flags)
             .image_type(ty)
@@ -91,11 +175,11 @@ impl VulkanBackend {
             .extent(extent)
             .mip_levels(mips)
             .array_layers(layers)
-            .samples(vk::SampleCountFlags::from_raw(desc.samples.max(1)))
+            .samples(samples)
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(usage)
             .initial_layout(vk::ImageLayout::UNDEFINED);
-        if (desc.flags & 7) == 0 && async_fams.len() > 1 {
+        if sharing_concurrent {
             ci = ci
                 .sharing_mode(vk::SharingMode::CONCURRENT)
                 .queue_family_indices(async_fams);
@@ -110,8 +194,23 @@ impl VulkanBackend {
             let tq = crate::tick::Tick::now();
             // Live: from a block (one allocation per 256 MiB, not per image); its memory is null in
             // the Img and goes back to the arena with the image.
-            let is_target = (desc.flags & 7) != 0;
+            if poolable {
+                self.img_pool.record_mem_bits(mb_key, req.memory_type_bits);
+            }
             let vram_ty = self.d.find_mem(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL);
+            // INVARIANT (#195): Drain pooled VRAM images before allocating a new VRAM block or
+            // spilling to GTT (`O7`) so freed pieces can satisfy ready fits or reclaim whole BOs.
+            if poolable
+                && ((!gtt_wanted && vram_ty.is_some_and(|vty| !self.arena.has_ready_fit(vty, false, req, self.done_serial)))
+                    || (gtt_wanted && self.vram_has_safety_floor()))
+                && self.img_pool.vram_bytes() > 0
+            {
+                for (p_img, p_piece) in self.img_pool.drain_vram() {
+                    self.d.dev.destroy_image(p_img, None);
+                    self.arena.free(p_piece);
+                }
+                self.reclaim_arena_with_pool(self.done_serial, true);
+            }
             // INVARIANT (#108, #124, #194): Before spilling a streamed texture to GTT, reuse any
             // existing ready device-local arena hole (`has_ready_fit`, 0 new physical VRAM bytes)
             // when physical VRAM stays above its 512 MiB safety floor.
@@ -121,8 +220,8 @@ impl VulkanBackend {
                 && self.vram_has_safety_floor()
                 && vram_ty.is_some_and(|vty| self.arena.has_ready_fit(vty, false, req, self.done_serial));
             let gtt = (!reuse_vram_hole && gtt_wanted).then(|| self.gtt_memory_type(req.memory_type_bits)).flatten();
-            let ty = gtt.or(vram_ty);
-            let sub = if self.live { ty.and_then(|ty| self.arena_memory(image, ty, req, is_target)) } else { None };
+            let mem_ty = gtt.or(vram_ty);
+            let sub = if self.live { mem_ty.and_then(|ty| self.arena_memory(image, ty, req, is_target)) } else { None };
             let mem = match sub {
                 Some((m, off, piece)) => {
                     let tb = crate::tick::Tick::now();
@@ -143,7 +242,6 @@ impl VulkanBackend {
             self.pf("img:   of which arena/own memory + vkBindImageMemory", tq);
             self.pf("img:  vkCreateImage + memory (arena or own)", t0);
             let aspect = aspect_of(fmt, false);
-            let range = vk::ImageSubresourceRange::default().aspect_mask(aspect_of(fmt, true)).level_count(vk::REMAINING_MIP_LEVELS).layer_count(vk::REMAINING_ARRAY_LAYERS);
             let clear_color = vk::ClearColorValue::default();
             let clear_depth = vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 };
             // Live: the clear only for images no fill covers (a filled texture is all overwritten).
@@ -169,6 +267,9 @@ impl VulkanBackend {
             self.pf("img:  upload (provider, fill prepare, record)", t0);
             if live && !self.tex_filled(id) {
                 self.texw.queue_img_clear(image, range, is_depth);
+            }
+            if poolable && let Some(chosen_ty) = mem_ty && sub.is_some() {
+                self.img_pool.track_live(image, pool_key(chosen_ty));
             }
             Ok(img)
         }

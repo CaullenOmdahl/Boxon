@@ -189,6 +189,25 @@ fn spare_target(is_target: bool, burst: bool) -> usize {
     }
 }
 
+fn spare_limit(
+    last_new_block: &std::collections::HashMap<(u32, bool), std::time::Instant>,
+    ty: u32,
+    is_target: bool,
+    high_pressure: bool,
+    vram_blk: bool,
+) -> usize {
+    if vram_blk && high_pressure {
+        0
+    } else if !vram_blk && !is_target {
+        1
+    } else {
+        let burst = last_new_block
+            .get(&(ty, is_target))
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2));
+        spare_target(is_target, burst)
+    }
+}
+
 impl Arena {
     /// Updates the submission serial visible to `vkback-arena` for post-allocation readiness checks.
     pub fn set_serial(&self, s: u64) {
@@ -216,9 +235,31 @@ impl Arena {
             .collect()
     }
 
-    /// Image `image` was made with the renderer at `serial`: batches up to it may still run.
-    pub fn made(&mut self, image: vk::Image, serial: u64) {
-        self.fresh.insert(image, serial);
+    /// Returns the GPU readiness serial of live block `blk`, or `None` if out of bounds or tombstoned.
+    #[allow(dead_code)]
+    pub(crate) fn block_ready(&self, blk: usize) -> Option<u64> {
+        self.blocks.get(blk).filter(|b| b.memory != vk::DeviceMemory::null()).map(|b| b.ready)
+    }
+
+    /// Returns the Vulkan memory type index of live block `blk`, or `None` if out of bounds or tombstoned.
+    #[allow(dead_code)]
+    pub(crate) fn block_ty(&self, blk: usize) -> Option<u32> {
+        self.blocks.get(blk).filter(|b| b.memory != vk::DeviceMemory::null()).map(|b| b.ty)
+    }
+
+    /// Returns whether live block `blk` belongs to the target-image pool, or `None` if out of bounds or tombstoned.
+    #[allow(dead_code)]
+    pub(crate) fn block_is_target(&self, blk: usize) -> Option<bool> {
+        self.blocks.get(blk).filter(|b| b.memory != vk::DeviceMemory::null()).map(|b| b.is_target)
+    }
+
+    /// Image `image` was made with the renderer at `draw_serial`: batches up to it may still run.
+    pub fn made(&mut self, image: vk::Image, draw_serial: u64) {
+        // INVARIANT (#195): Reusing a pre-bound pooled VkImage clears any stale `fresh_mem`
+        // entry from its previous backing block while gating descriptor publication behind
+        // `draw_serial` (`O5`).
+        self.fresh_mem.remove(&image);
+        self.fresh.insert(image, draw_serial);
     }
 
     /// Records an image whose backing memory block itself requires `done >= mem_ready` before
@@ -609,15 +650,7 @@ impl Arena {
                 continue;
             }
             let key = (b.ty, b.is_target);
-            let burst = self.last_new_block.get(&key).is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2));
-            let vram_blk = is_vram(b.ty);
-            let max_keep = if vram_blk && high_pressure {
-                0
-            } else if !vram_blk && !b.is_target {
-                1
-            } else {
-                spare_target(b.is_target, burst)
-            };
+            let max_keep = spare_limit(&self.last_new_block, b.ty, b.is_target, high_pressure, is_vram(b.ty));
             let count = kept.entry(key).or_insert(0);
             if *count < max_keep {
                 *count += 1;
@@ -631,6 +664,45 @@ impl Arena {
             freed += 1;
         }
         freed
+    }
+
+    /// Returns live block indices whose only remaining allocations are pooled images
+    /// (`live_used > 0 && live_used == pooled_in(blk)`) whenever the pool's combined count of
+    /// already-empty and emptyable-pooled blocks exceeds its spare limit (or `high_pressure`
+    /// requires freeing VRAM blocks), so `VulkanBackend::reclaim_arena_with_pool` can drain their
+    /// pooled images and free the BOs (`#195`, `O7`).
+    #[allow(dead_code)]
+    pub(crate) fn emptyable_pooled_blocks(
+        &self,
+        pooled_in: impl Fn(usize) -> u64,
+        high_pressure: bool,
+        is_vram: impl Fn(u32) -> bool,
+    ) -> Vec<usize> {
+        let mut already_empty: std::collections::HashMap<(u32, bool), usize> = std::collections::HashMap::new();
+        let mut emptyable: std::collections::HashMap<(u32, bool), Vec<usize>> = std::collections::HashMap::new();
+        for (blk, b) in self.blocks.iter().enumerate() {
+            if b.memory == vk::DeviceMemory::null() {
+                continue;
+            }
+            let free: u64 = b.free.values().copied().sum();
+            let live_used = b.size.saturating_sub(free);
+            let key = (b.ty, b.is_target);
+            if live_used == 0 {
+                *already_empty.entry(key).or_insert(0) += 1;
+            } else if live_used == pooled_in(blk) {
+                emptyable.entry(key).or_default().push(blk);
+            }
+        }
+        let mut out = Vec::new();
+        for (key, blks) in emptyable {
+            let empty = already_empty.get(&key).copied().unwrap_or(0);
+            let max_keep = spare_limit(&self.last_new_block, key.0, key.1, high_pressure, is_vram(key.0));
+            if empty + blks.len() > max_keep {
+                out.extend(blks);
+            }
+        }
+        out.sort_unstable();
+        out
     }
 
     /// Frees the blocks (every image in them must be gone).
@@ -1254,5 +1326,97 @@ mod tests {
         a.fresh.retain(|_, s| *s > 12);
         a.fresh_mem.retain(|_, s| *s > 12);
         assert!(a.fresh.is_empty() && a.fresh_mem.is_empty());
+    }
+
+    #[test]
+    fn made_clears_stale_fresh_mem_and_preserves_ready_gating() {
+        use ash::vk::Handle;
+        let mut a = Arena::default();
+        let img = vk::Image::from_raw(601);
+        a.made_unready(img, 10, 15);
+        assert_eq!(a.fresh.get(&img), Some(&15));
+        assert_eq!(a.fresh_mem.get(&img), Some(&15));
+
+        // Reusing the pre-bound pooled VkImage via `made` clears the stale `fresh_mem` entry
+        // while still gating descriptor publication behind `draw_serial` = 12.
+        a.made(img, 12);
+        assert_eq!(a.fresh_mem.get(&img), None);
+        assert_eq!(a.fresh.get(&img), Some(&12));
+        assert!(a.is_fresh(img));
+
+        a.fresh.retain(|_, s| *s > 12);
+        assert!(!a.is_fresh(img));
+    }
+
+    #[test]
+    fn block_used_minus_pooled_allows_reclaim_once_block_drained() {
+        use ash::vk::Handle;
+        const MIB: u64 = 1 << 20;
+        let mut a = Arena::default();
+        let m0 = vk::DeviceMemory::from_raw(701);
+        let m1 = vk::DeviceMemory::from_raw(702);
+        let m2 = vk::DeviceMemory::from_raw(703);
+        a.push_block(m0, 0, false, 64 * MIB, 3);
+        a.push_block(m1, 0, false, 64 * MIB, 4);
+        a.push_block(m2, 1, true, 128 * MIB, 5);
+        a.last_new_block.insert((0, false), std::time::Instant::now() - std::time::Duration::from_secs(5));
+        a.last_new_block.insert((1, true), std::time::Instant::now() - std::time::Duration::from_secs(5));
+
+        assert_eq!(a.block_ready(0), Some(3));
+        assert_eq!(a.block_ty(0), Some(0));
+        assert_eq!(a.block_is_target(0), Some(false));
+        assert_eq!(a.block_ready(2), Some(5));
+        assert_eq!(a.block_ty(2), Some(1));
+        assert_eq!(a.block_is_target(2), Some(true));
+        assert_eq!(a.block_ready(99), None);
+
+        // Block 0: 4096 pooled + 4096 live non-pooled (cannot reclaim).
+        // Block 1: 8192 pooled only (0 non-pooled).
+        // Block 2: 4096 pooled only (0 non-pooled), target pool (max_keep = 1).
+        let (off0_p, off1_p, off2_p) = {
+            let b0 = &mut a.blocks[0];
+            let p0 = take_counted(&mut b0.free, &mut Some(&mut b0.sizes), 4096, 1).unwrap();
+            let _live = take_counted(&mut b0.free, &mut Some(&mut b0.sizes), 4096, 1).unwrap();
+            let b1 = &mut a.blocks[1];
+            let p1 = take_counted(&mut b1.free, &mut Some(&mut b1.sizes), 8192, 1).unwrap();
+            let b2 = &mut a.blocks[2];
+            let p2 = take_counted(&mut b2.free, &mut Some(&mut b2.sizes), 4096, 1).unwrap();
+            (p0, p1, p2)
+        };
+
+        let pooled = |blk: usize| match blk {
+            0 => 4096,
+            1 => 8192,
+            2 => 4096,
+            _ => 0,
+        };
+        // Normal pressure: block 0 has live non-pooled bytes; block 1 <= 2 spares for non-burst
+        // VRAM streamed; block 2 <= 1 spare for non-burst target. None returned.
+        assert!(a.emptyable_pooled_blocks(pooled, false, |_| true).is_empty());
+
+        // Under high VRAM pressure, both pooled-only blocks (1 and 2) are returned while block 0 stays excluded.
+        assert_eq!(a.emptyable_pooled_blocks(pooled, true, |_| true), vec![1, 2]);
+
+        // Even under normal pressure, adding an empty block in pool (1, true) pushes empty + emptyable = 2 > 1
+        // once the 2 s burst window has elapsed.
+        a.push_block(vk::DeviceMemory::from_raw(704), 1, true, 128 * MIB, 6);
+        a.last_new_block.insert((1, true), std::time::Instant::now() - std::time::Duration::from_secs(5));
+        assert_eq!(a.emptyable_pooled_blocks(pooled, false, |_| true), vec![2]);
+
+        // Draining block 1 and block 2 returns their used bytes to 0 and lets `reclaim_empty_with` free them.
+        a.free((1, off1_p, 8192));
+        a.free((2, off2_p, 4096));
+        let snap = a.block_used_bytes_snapshot();
+        assert_eq!(snap[0], 8192);
+        assert_eq!(snap[1], 0);
+        assert_eq!(snap[2], 0);
+        assert_eq!(off0_p, 0);
+
+        let mut freed = Vec::new();
+        assert_eq!(a.reclaim_empty_with(10, true, |_| true, |m| freed.push(m)), 3);
+        assert_eq!(freed, vec![m1, m2, vk::DeviceMemory::from_raw(704)]);
+        assert_eq!(a.block_ready(1), None);
+        assert_eq!(a.block_ty(1), None);
+        assert_eq!(a.block_is_target(1), None);
     }
 }

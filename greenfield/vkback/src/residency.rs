@@ -229,6 +229,30 @@ impl VulkanBackend {
         Some((ov, og, eff_budget))
     }
 
+    /// Drains any pooled images pinning otherwise-empty arena blocks, then reclaims excess empty
+    /// blocks back to Vulkan under `high_pressure` (`#195`, `O7`).
+    pub(crate) fn reclaim_arena_with_pool(&mut self, done: u64, high_pressure: bool) -> usize {
+        let mem_types = &self.d.mem.memory_types[..self.d.mem.memory_type_count as usize];
+        let is_vram = |ty: u32| {
+            mem_types
+                .get(ty as usize)
+                .is_some_and(|t| t.property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL))
+        };
+        let blks = self.arena.emptyable_pooled_blocks(
+            |blk| self.img_pool.pooled_bytes_in(blk),
+            high_pressure,
+            is_vram,
+        );
+        for blk in blks {
+            for (image, piece) in self.img_pool.drain_block(blk) {
+                unsafe { self.d.dev.destroy_image(image, None); }
+                self.arena.free(piece);
+            }
+        }
+        self.arena
+            .reclaim_empty_under_pressure(&self.d.dev, done, high_pressure, is_vram)
+    }
+
     /// Whether textures filled from title memory may be made now (under both lines). Asked at most
     /// every 100 ms.
     pub(crate) fn room_for_textures(&mut self) -> bool {
@@ -237,10 +261,7 @@ impl VulkanBackend {
         }
         let high_pressure = self.device_local_pressure();
         let completed = self.completed_serial();
-        let mem_types = &self.d.mem.memory_types[..self.d.mem.memory_type_count as usize];
-        self.arena.reclaim_empty_under_pressure(&self.d.dev, completed, high_pressure, |ty| {
-            mem_types.get(ty as usize).is_some_and(|t| t.property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL))
-        });
+        self.reclaim_arena_with_pool(completed, high_pressure);
         self.life.gtt_room_at = None;
         let was_room = self.room_at.1;
         let over = self.over_line();
@@ -280,10 +301,7 @@ impl VulkanBackend {
         let t0 = crate::tick::Tick::now();
         let high_pressure = self.device_local_pressure();
         let completed = self.completed_serial();
-        let mem_types = &self.d.mem.memory_types[..self.d.mem.memory_type_count as usize];
-        let reclaimed = self.arena.reclaim_empty_under_pressure(&self.d.dev, completed, high_pressure, |ty| {
-            mem_types.get(ty as usize).is_some_and(|t| t.property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL))
-        });
+        let reclaimed = self.reclaim_arena_with_pool(completed, high_pressure);
         if reclaimed > 0 {
             self.room_at.0 = std::time::Instant::now() - std::time::Duration::from_secs(1);
             self.life.gtt_room_at = None;
@@ -332,7 +350,14 @@ impl VulkanBackend {
         // INVARIANT (#194): Prefer evicting idle textures from the least-occupied arena blocks
         // (bucketed to 8 MiB) so `reclaim_empty_under_pressure` empties whole 64 MiB BOs back to
         // RADV instead of scattering holes across dozens of pinned blocks.
-        let blk_used = self.arena.block_used_bytes_snapshot();
+        let mut blk_used = self.arena.block_used_bytes_snapshot();
+        // INVARIANT (#195): Subtract parked pooled bytes (O7) so emptyable pooled blocks are not
+        // treated as full (skipping `u64::MAX` tombstones).
+        for (blk, used) in blk_used.iter_mut().enumerate() {
+            if *used != u64::MAX {
+                *used = used.saturating_sub(self.img_pool.pooled_bytes_in(blk));
+            }
+        }
         let mut idle: Vec<(u64, std::time::Instant, u64)> = self
             .unnamed
             .iter()
@@ -440,7 +465,8 @@ impl VulkanBackend {
             let parts: Vec<String> = by.iter().map(|(b, [w, r])| format!("{:#x}: written {} sampled {}", b << 28, w >> 20, r >> 20)).collect();
             format!("{report}; placed textures by address (MB): {}", parts.join(", "))
         };
-        format!("images own memory {own} (~{} MB), in the arena {ar} (~{} MB; GPU-written {ar_t} ~{} MB, texture copies {} ~{} MB); retired, not freed yet {retired} (~{} MB); kept for the slots showing them {} (~{} MB); depth twins {}; temporary buffers ~{} MB; arena blocks {blocks} ({} MB free; VRAM {v_blk} blks {} MB free, GTT {g_blk} blks {} MB free; {empty} empty, largest free range {} MB){heaps}; CPU uploads {} ({} MB); copies of views not on 4 bytes: {} held ({} KB), {} made, {} written back{report}", own_b >> 20, ar_b >> 20, ar_t_b >> 20, ar - ar_t, (ar_b - ar_t_b) >> 20, retired_b >> 20, self.kept_shown.len(), kept_b >> 20, self.twins.len(), temps >> 20, free >> 20, v_free >> 20, g_free >> 20, largest >> 20, self.cpu_uploads.0, self.cpu_uploads.1 >> 20, self.exact.usage().0, self.exact.usage().1 >> 10, self.exact_copies, self.exact_backs)
+        let (pool_hits, pool_misses, pool_evicted, pool_expired) = self.img_pool.stats();
+        format!("images own memory {own} (~{} MB), in the arena {ar} (~{} MB; GPU-written {ar_t} ~{} MB, texture copies {} ~{} MB); retired, not freed yet {retired} (~{} MB); img_pool {} (~{} MB, hits {pool_hits} misses {pool_misses} evicted {pool_evicted} expired {pool_expired}); kept for the slots showing them {} (~{} MB); depth twins {}; temporary buffers ~{} MB; arena blocks {blocks} ({} MB free; VRAM {v_blk} blks {} MB free, GTT {g_blk} blks {} MB free; {empty} empty, largest free range {} MB){heaps}; CPU uploads {} ({} MB); copies of views not on 4 bytes: {} held ({} KB), {} made, {} written back{report}", own_b >> 20, ar_b >> 20, ar_t_b >> 20, ar - ar_t, (ar_b - ar_t_b) >> 20, retired_b >> 20, self.img_pool.len(), self.img_pool.total_bytes() >> 20, self.kept_shown.len(), kept_b >> 20, self.twins.len(), temps >> 20, free >> 20, v_free >> 20, g_free >> 20, largest >> 20, self.cpu_uploads.0, self.cpu_uploads.1 >> 20, self.exact.usage().0, self.exact.usage().1 >> 10, self.exact_copies, self.exact_backs)
     }
 
     /// Gives the command pool's free list back once a second (`retire`).

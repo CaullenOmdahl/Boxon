@@ -178,10 +178,18 @@ Currently, `0x2404` heaps and `WRITE_COMBINED` pools (`viewspace.rs:28-43`) mix 
 3. **Whole-BO Reclamation (`Memory::compact_sparse_vram_chunks()`):** Cadenced at `Present()` when `Vram` chunks have `>= 64 MiB` free holes and `< 50%` occupancy, migrate surviving non-texture slices out of sparse `Vram` chunks into denser `Vram` chunks so `free_bytes() == size` frees whole 64 MiB BOs back to RADV (`O7`). Tag heavily demoted pools with `demote_hint` so new allocations start in `GttWriteCombined`.
 4. **`vkback` Cache & `TexWatch` Sync:** `insert_mapping_with` bumps `map_gen` (invalidating `runs.plan_cache`), and `vkback` calls `texw.set_dev(tex_id, new_backing_ranges)` (`texwatch.rs:199-213`) so `by_dev` write-matching stays intact when `chunk.device_address` changes.
 
-### `#195`: Pre-Bound `VkImage` Pooling (`greenfield/vkback/src/imgpool.rs`)
-Because `vkBindImageMemory` is immutable (`VUID-vkBindImageMemory-image-01044`), pool **pre-bound `(VkImage, arena::Piece, mem_ty)`** entries for non-target sampled textures (`(desc.flags & 7) == 0 && !is_depth && !linear_inplace`), keyed by `(image_type, format, extent, mips, layers, samples, usage, flags, sharing_concurrent, mem_ty)`. Keep `imgpool.rs` outside `lib.rs` (which sits at the `3310`-line policy cap).
+#### Deferral & Verified Safety Preconditions (`#194`)
+Commit `6c81f57` already achieved `0` VRAM refusals (`-355 MB` VRAM), so implementing `#194` sparse `umem::Memory::migrate_range` + `DirectBufferPins` is **deferred** unless post-refactor live profiling shows VRAM pressure. Before implementing `#194`, all 5 audited safety preconditions must be satisfied:
+1. Defer `free_piece` suballocation reuse in `binds::Order` (`DeadPiece` in `graveyard` gated on `tl` + `reader` + `async_reader`).
+2. Handle aliased `Mapping`s (`view()`, `pool_view*`) and `PoolState::backing` chunk coherence atomically.
+3. Record `Prot` per `Mapping` + add `watch.rs` VEH fence while `Prot::Read` is held during DMA copy.
+4. Pin static `slot_cache` buffer descriptors persistently (not decaying frame TTLs).
+5. Pin `make_linear_in_place` (`umem::memory_of`) backing ranges for the image's retired lifetime.
 
-- **Preserve `O5`:** Only park in `ImgPool` from `VulkanBackend::retire()` once `done >= retire_serial` (after views/`attach_cache`/`life` are cleared and `arena_of.remove` yields `piece`). On `imgpool.take(key)` hit in `imgmake.rs`, call `arena.made(image, self.last_draw_serial)` so `hold_new_keep_prev` gates descriptor publication behind `self.last_draw_serial` (zero `vkWaitSemaphores`), queue `UNDEFINED -> GENERAL` in `texw`, re-insert `arena_of`, and restore `life.in_gtt` (without re-incrementing `spilled`).
+### `#195`: Pre-Bound `VkImage` Pooling (`greenfield/vkback/src/imgpool.rs`)
+Because `vkBindImageMemory` is immutable (`VUID-vkBindImageMemory-image-01044`), pool **pre-bound `(VkImage, arena::Piece, mem_ty)`** entries for non-target sampled textures (`(desc.flags & 7) == 0 && !is_depth && !linear_inplace`), keyed by `(image_type, format, extent, mips, layers, samples, usage, flags, sharing_concurrent, mem_ty)`. Keep `imgpool.rs` as its own module outside `lib.rs` (within the `1,500`-line policy cap).
+
+- **Preserve `O5`:** Only park in `ImgPool` from `VulkanBackend::retire()` once `done >= retire_serial` and `block_ready <= done` (after views/`attach_cache`/`life` are cleared and `arena_of.remove` yields `piece`). On `imgpool.take(key)` hit in `imgmake.rs`, call `arena.made(image, self.last_draw_serial)` + `fresh_mem.remove` so `hold_new_keep_prev` gates descriptor publication behind `self.last_draw_serial` (zero `vkWaitSemaphores`), queue `UNDEFINED -> GENERAL` in `texw`, re-insert `arena_of`, and restore `life.in_gtt` (without re-incrementing `spilled`).
 - **Preserve `O7`:** Track `pooled_bytes_by_block[blk]` in `ImgPool`, subtract it in `block_used_bytes_snapshot` so `let_go_idle` does not skip nearly-empty blocks, drain a block's pooled images before `reclaim_empty_under_pressure`, drain oldest VRAM pooled images before `make_image` spills to GTT or allocates a new `Arena` block, enforce hard caps (`<= 512` images, `<= 192 MiB`, 3s TTL), and drain all pooled images in `VulkanBackend::drop` before `arena.destroy`.
 
 ---

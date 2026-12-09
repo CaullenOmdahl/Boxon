@@ -141,6 +141,13 @@ impl Life {
         self.spilled += 1;
     }
 
+    /// Records a reused pooled `image` (`bytes`) in `gtt` without incrementing `spilled`,
+    /// because reusing an `ImgPool` entry from GTT memory is not a fresh VRAM spill (`#195`).
+    #[allow(dead_code)]
+    pub(crate) fn restore_gtt(&mut self, image: vk::Image, bytes: u64) {
+        self.gtt.insert(image, bytes);
+    }
+
     pub(crate) fn is_gtt(&self, image: vk::Image) -> bool {
         self.gtt.contains_key(&image)
     }
@@ -336,7 +343,24 @@ impl VulkanBackend {
 
 #[cfg(test)]
 mod tests {
-    use super::GapTracker;
+    use super::{GapTracker, Life};
+    use ash::vk::{self, Handle};
+
+    #[test]
+    fn restore_gtt_tracks_bytes_without_incrementing_spilled() {
+        let mut life = Life::default();
+        let img1 = vk::Image::from_raw(101);
+        let img2 = vk::Image::from_raw(102);
+        life.in_gtt(img1, 4096);
+        assert_eq!(life.spilled, 1);
+        assert_eq!(life.gtt.get(&img1), Some(&4096));
+
+        life.restore_gtt(img2, 8192);
+        assert!(life.is_gtt(img2));
+        assert_eq!(life.gtt.get(&img2), Some(&8192));
+        assert_eq!(life.gtt.values().sum::<u64>(), 12288);
+        assert_eq!(life.spilled, 1);
+    }
 
     #[test]
     fn gap_tracker_evicts_oldest_fifo_and_dedupes_waiters() {

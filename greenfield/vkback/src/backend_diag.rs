@@ -516,6 +516,10 @@ impl Drop for VulkanBackend {
             for b in [self.strides.take(), self.zero_buf.take(), self.fill_zeros.take(), self.twin_buf.take()].into_iter().flatten() {
                 self.d.free_buf(b);
             }
+            for (image, piece) in self.img_pool.drain_all() {
+                self.d.dev.destroy_image(image, None);
+                self.arena.free(piece);
+            }
             self.arena_of.clear();
             self.arena.destroy(&self.d.dev);
             for (b, _) in [self.fill_ring.take(), self.run_ring.take(), self.upload_ring.take()].into_iter().flatten() {

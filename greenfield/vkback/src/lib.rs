@@ -88,6 +88,7 @@ pub mod notes;
 pub mod landing;
 mod pipewait;
 mod imgmake;
+mod imgpool;
 mod xlate;
 pub mod shaderstore;
 pub mod shaderdb;
@@ -327,6 +328,8 @@ pub struct VulkanBackend {
     /// Live: image memory suballocated from large blocks (`arena`), by image.
     arena: arena::Arena,
     arena_of: HashMap<vk::Image, arena::Piece>,
+    /// Live: pre-bound `(VkImage, arena::Piece, mem_ty)` reuse pool (`#195`).
+    img_pool: imgpool::ImgPool,
     /// Live: the fills' linear staging, one persistent buffer handed out as a ring.
     fill_ring: Option<(Buf, arena::Ring)>,
     /// Zeros a partial fill reads where a texture's memory is not mapped (`fill::zero_pieces`), and the
