@@ -746,24 +746,37 @@ impl VulkanBackend {
                     _ => self.images.get(&resource).map(|i| i.image),
                 };
                 // An image made while earlier batches may still run shows only once they ran
-                // (devlost-3, `hold_new`; boxon-gpu-vk show_new_later): keep prior SRV or null until then.
-                if self.hold_new_keep_prev(v.addr, index, im, prev_srv, srv, resource) {
-                    self.pf_count("be:   hold_new held a new image's slot (count only)");
-                    return Exit::Own("hold_new: uncached there, written again once the GPU passed the batches sent before the image (arena.later)");
-                }
+                // (devlost-3, `hold_new`; boxon-gpu-vk show_new_later): keep prior SRV or null until then,
+                // or write via GPU-ordered setup copy when binding a fresh stateful target/UAV.
+                let gpu_ordered = match self.hold_new_keep_prev(v.addr, index, im, prev_srv, srv, resource) {
+                    crate::arena::HoldAction::Held => {
+                        self.pf_count("be:   hold_new held a new image's slot (count only)");
+                        return Exit::Own("hold_new: uncached there, written again once the GPU passed the batches sent before the image (arena.later)");
+                    }
+                    crate::arena::HoldAction::GpuOrdered => true,
+                    crate::arena::HoldAction::Immediate => false,
+                };
                 self.texback_slot(index, (!srv).then_some(resource));
                 if let Some(was_uav) = prev_img_binding {
                     let vacated = usize::from(was_uav);
                     if (srv && was_uav) || (!srv && !was_uav) {
                         let nb = self.null_blobs[vacated];
-                        self.queue_desc(vacated as u32, index, &nb);
+                        if gpu_ordered {
+                            self.queue_desc_gpu_ordered(vacated as u32, index, &nb);
+                        } else {
+                            self.queue_desc(vacated as u32, index, &nb);
+                        }
                     }
                 }
                 if !srv {
                     self.uav_image_slots.insert(index);
                 }
                 let blob = self.img_blob(binding, view);
-                self.queue_desc(binding, index, &blob);
+                if gpu_ordered {
+                    self.queue_desc_gpu_ordered(binding, index, &blob);
+                } else {
+                    self.queue_desc(binding, index, &blob);
+                }
                 self.show_image(index, im);
                 if self.placed_keys.contains_key(&resource) || self.evictable(resource) || self.images.get(&resource).is_some_and(|i| i.depth) {
                     self.slot_set(index, Some(resource));
@@ -1103,7 +1116,7 @@ impl VulkanBackend {
             if clamped {
                 self.min_lod_views += 1;
             }
-            self.finish_resolved_tex_write(addr, index, srv, prev_had_img, resource, image, view, known_placed);
+            self.finish_resolved_tex_write(addr, index, srv, prev_had_img, resource, image, view, known_placed, false);
             return Some(true);
         }
         let prev_srv = self.pin_prev_srv(index, srv);
@@ -1119,17 +1132,21 @@ impl VulkanBackend {
         if clamped {
             self.min_lod_views += 1;
         }
-        if self.hold_new_keep_prev(addr, index, Some(image), prev_srv, srv, resource) {
-            self.unpin_prev_srv(prev_srv);
-            if prev_srv.is_none() && prev_had_img && self.image_slots.remove(index) {
-                self.slot_set(index, None);
+        let gpu_ordered = match self.hold_new_keep_prev(addr, index, Some(image), prev_srv, srv, resource) {
+            crate::arena::HoldAction::Held => {
+                self.unpin_prev_srv(prev_srv);
+                if prev_srv.is_none() && prev_had_img && self.image_slots.remove(index) {
+                    self.slot_set(index, None);
+                }
+                self.pf_count("be:   hold_new held a new image's slot (count only)");
+                self.end_fast_slot(addr);
+                return Some(false);
             }
-            self.pf_count("be:   hold_new held a new image's slot (count only)");
-            self.end_fast_slot(addr);
-            return Some(false);
-        }
+            crate::arena::HoldAction::GpuOrdered => true,
+            crate::arena::HoldAction::Immediate => false,
+        };
         self.unpin_prev_srv(prev_srv);
-        self.finish_resolved_tex_write(addr, index, srv, prev_had_img, resource, image, view, known_placed);
+        self.finish_resolved_tex_write(addr, index, srv, prev_had_img, resource, image, view, known_placed, gpu_ordered);
         Some(true)
     }
 

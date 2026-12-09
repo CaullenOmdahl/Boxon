@@ -120,15 +120,29 @@ impl VulkanBackend {
     /// Updates `uav_image_slots` / `read_hooks` when writing an image view and nulls the opposite binding on SRV <-> UAV swaps.
     #[inline]
     pub(crate) fn update_img_binding_bits(&mut self, index: u32, srv: bool, had_img: bool) {
+        self.update_img_binding_bits_ordered(index, srv, had_img, false);
+    }
+
+    /// Updates `uav_image_slots` and nulls the vacated SRV/UAV binding when switching view kind,
+    /// routing through GPU-ordered `dbuf0` writes when `gpu_ordered` is set.
+    fn update_img_binding_bits_ordered(&mut self, index: u32, srv: bool, had_img: bool, gpu_ordered: bool) {
         if srv {
             if self.uav_image_slots.remove(index) {
                 let nb = self.null_blobs[1];
-                self.queue_desc(1, index, &nb);
+                if gpu_ordered {
+                    self.queue_desc_gpu_ordered(1, index, &nb);
+                } else {
+                    self.queue_desc(1, index, &nb);
+                }
             }
         } else {
             if had_img && !self.uav_image_slots.contains(index) {
                 let nb = self.null_blobs[0];
-                self.queue_desc(0, index, &nb);
+                if gpu_ordered {
+                    self.queue_desc_gpu_ordered(0, index, &nb);
+                } else {
+                    self.queue_desc(0, index, &nb);
+                }
             }
             self.uav_image_slots.insert(index);
             // INVARIANT (#117, #197): Do not insert `read_hooks` unconditionally for every UAV
@@ -149,13 +163,18 @@ impl VulkanBackend {
         image: vk::Image,
         view: vk::ImageView,
         known_placed: bool,
+        gpu_ordered: bool,
     ) {
         let binding = if srv { 0 } else { 1 };
         // INVARIANT (#201): Only arm texback_slot once hold_new_keep_prev commits a live UAV descriptor.
         self.texback_slot(index, (!srv).then_some(resource));
-        self.update_img_binding_bits(index, srv, prev_had_img);
+        self.update_img_binding_bits_ordered(index, srv, prev_had_img, gpu_ordered);
         let blob = self.img_blob(binding, view);
-        self.queue_desc(binding, index, &blob);
+        if gpu_ordered {
+            self.queue_desc_gpu_ordered(binding, index, &blob);
+        } else {
+            self.queue_desc(binding, index, &blob);
+        }
         self.show_image(index, Some(image));
         if known_placed || self.placed_keys.contains_key(&resource) || self.evictable(resource) || self.images.get(&resource).is_some_and(|i| i.depth) {
             self.slot_set(index, Some(resource));

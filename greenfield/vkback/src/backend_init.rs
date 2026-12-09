@@ -454,6 +454,36 @@ impl VulkanBackend {
         self.queue_write(buf, off, blob);
     }
 
+    /// Writes a resource descriptor into `dbuf0` via GPU-ordered staging copy on the setup stream
+    /// (`PendingWrite` -> `pre_op_inner`) instead of direct CPU memory writes.
+    ///
+    /// // INVARIANT (#197, #201): Used by `hold_new_keep_prev` when binding a fresh stateful target/UAV
+    /// // (`mem_ready <= done_serial`) so in-flight batch `B_prev` finishes before the `dbuf0` copy
+    /// // without stalling `vkback-live` on `vkWaitSemaphores` (`wait_fresh`).
+    pub(crate) fn queue_desc_gpu_ordered(&mut self, binding: u32, index: u32, blob: &[u8]) {
+        if !desccheck::check_slot(binding, index, desc_counts(self.cfg.heap_slots)[binding as usize]) {
+            return;
+        }
+        self.non_null_slots.insert(if index >= RAW_TWIN { index - RAW_TWIN } else { index });
+        let (buf, off) = (self.dbuf0.buf, self.desc_off(binding, index));
+        let mut data = [0u8; DESC_MAX];
+        data[..blob.len()].copy_from_slice(blob);
+        self.pending.push(PendingWrite { buf, off, data, len: blob.len() as u8 });
+        let cb = match self.setup {
+            Some(cb) => cb,
+            None => match self.vk.alloc_real() {
+                Ok(cb) => {
+                    self.setup = Some(cb);
+                    self.setup_ops = 0;
+                    cb
+                }
+                Err(_) => return,
+            },
+        };
+        self.pre_op_inner(cb);
+        self.setup_ops += 1;
+    }
+
     /// Fills a whole descriptor array with one blob (initial state), through staging, immediately.
     fn fill_array(&mut self, binding: u32, count: u32, blob: &[u8]) -> Result<(), String> {
         let sz = blob.len() as u64;

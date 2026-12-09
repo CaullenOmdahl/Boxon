@@ -883,18 +883,18 @@ impl crate::VulkanBackend {
     /// Like [`Self::hold_new_keep_prev`], falling back to writing a null descriptor.
     #[allow(dead_code)]
     pub(crate) fn hold_new(&mut self, addr: u64, index: u32, image: Option<vk::Image>) -> bool {
-        self.hold_new_keep_prev(addr, index, image, None, true, 0)
+        matches!(self.hold_new_keep_prev(addr, index, image, None, true, 0), HoldAction::Held)
     }
 
     /// Holds back showing a freshly made image while earlier batches are still in flight. When
     /// `prev_img` is a valid previously-shown SRV image for the same slot, preserves the prior
     /// descriptor view and keeps `prev_img` alive instead of flashing null for 1+ frames.
     ///
-    /// // INVARIANT (#201, #101, #192): Never overwrite `dbuf0` in place while `done_serial < gate`
+    /// // INVARIANT (#201, #101, #192, #197): Never overwrite `dbuf0` in place while `done_serial < gate`
     /// // (an in-flight batch would read `VK_IMAGE_LAYOUT_UNDEFINED` or unmapped GPUVM pages), and
-    /// // never null stateful GPU-written targets/UAVs (`!srv` or `(desc.flags & 7) != 0`). Wait for
-    /// // `gate` once so `B_prev` finishes before binding, while keeping streamed asset SRVs
-    /// // (`srv && (desc.flags & 7) == 0`) 100% non-blocking.
+    /// // never null stateful GPU-written targets/UAVs (`!srv` or `(desc.flags & 7) != 0`). When
+    /// // live/direct and the backing BO is already ready (`mem_ready <= done`), bind immediately via
+    /// // a GPU-ordered `dbuf0` staging copy (`HoldAction::GpuOrdered`) instead of blocking on `wait_fresh`.
     pub(crate) fn hold_new_keep_prev(
         &mut self,
         addr: u64,
@@ -903,31 +903,42 @@ impl crate::VulkanBackend {
         prev_img: Option<vk::Image>,
         srv: bool,
         resource: u64,
-    ) -> bool {
-        let Some(&made) = image.and_then(|i| self.arena.fresh.get(&i)) else { return false };
+    ) -> HoldAction {
+        let Some(&made) = image.and_then(|i| self.arena.fresh.get(&i)) else { return HoldAction::Immediate };
         let mem_ready = image.and_then(|i| self.arena.fresh_mem.get(&i).copied()).unwrap_or(0);
         let gate = made.max(mem_ready);
         if gate == 0 || self.done_serial >= gate {
-            return false;
+            return HoldAction::Immediate;
         }
         let done = self.refresh_done_serial();
         if done >= gate {
-            return false;
+            return HoldAction::Immediate;
         }
         let is_gpu_target_or_uav = resource != 0
             && self.images.get(&resource).is_some_and(|img| (img.desc.flags & 7) != 0);
-        if hold_new_needs_sync_bind(srv, is_gpu_target_or_uav)
-            && self.wait_fresh(gate, "stateful target/uav waited for in-flight batch before descriptor bind (#201)")
-        {
-            self.refresh_done_serial();
-            if let Some(i) = image {
-                self.arena.fresh.remove(&i);
-                self.arena.fresh_mem.remove(&i);
+        if hold_new_needs_sync_bind(srv, is_gpu_target_or_uav) {
+            if hold_new_can_gpu_order(self.live, self.direct, mem_ready, done) {
+                if let Some(i) = image {
+                    self.arena.fresh.remove(&i);
+                    self.arena.fresh_mem.remove(&i);
+                }
+                if self.arena.later_set.remove(&addr) {
+                    self.arena.later.retain(|&(a, _)| a != addr);
+                }
+                self.pf_count("be:   hold_new GPU-ordered stateful bind (count only)");
+                return HoldAction::GpuOrdered;
             }
-            if self.arena.later_set.remove(&addr) {
-                self.arena.later.retain(|&(a, _)| a != addr);
+            if self.wait_fresh(gate, "stateful target/uav waited for in-flight batch before descriptor bind (#201)") {
+                self.refresh_done_serial();
+                if let Some(i) = image {
+                    self.arena.fresh.remove(&i);
+                    self.arena.fresh_mem.remove(&i);
+                }
+                if self.arena.later_set.remove(&addr) {
+                    self.arena.later.retain(|&(a, _)| a != addr);
+                }
+                return HoldAction::Immediate;
             }
-            return false;
         }
         if let Some(prev) = prev_img.filter(|&p| Some(p) != image && !self.arena.fresh.contains_key(&p)) {
             self.show_image(index, Some(prev));
@@ -953,8 +964,19 @@ impl crate::VulkanBackend {
             }
         }
         self.uncache.push(addr);
-        true
+        HoldAction::Held
     }
+}
+
+/// How [`VulkanBackend::hold_new_keep_prev`] instructs its caller to publish a fresh image slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HoldAction {
+    /// Safe to write the descriptor directly now (not fresh, already completed, or synchronized).
+    Immediate,
+    /// Must publish via GPU-ordered `dbuf0` staging copy (`queue_desc_gpu_ordered`) after `B_prev`.
+    GpuOrdered,
+    /// Held back in `arena.later` until `gate` completes (caller must not write the descriptor).
+    Held,
 }
 
 /// Returns `true` when an image descriptor write targets a stateful GPU-written binding
@@ -963,6 +985,14 @@ impl crate::VulkanBackend {
 #[inline(always)]
 pub(crate) fn hold_new_needs_sync_bind(srv: bool, is_gpu_target_or_uav: bool) -> bool {
     !srv || is_gpu_target_or_uav
+}
+
+/// Returns `true` when a stateful fresh image can bind via a GPU-ordered `dbuf0` staging copy
+/// instead of blocking the renderer on `vkWaitSemaphores` (`live && direct` and the backing block's
+/// `b.ready` allocation serial `mem_ready` has already completed).
+#[inline(always)]
+pub(crate) fn hold_new_can_gpu_order(live: bool, direct: bool, mem_ready: u64, done: u64) -> bool {
+    live && direct && mem_ready <= done
 }
 
 impl crate::VulkanBackend {
@@ -1418,5 +1448,16 @@ mod tests {
         assert_eq!(a.block_ready(1), None);
         assert_eq!(a.block_ty(1), None);
         assert_eq!(a.block_is_target(1), None);
+    }
+
+    #[test]
+    fn hold_new_gpu_ordered_gating_matches_mem_ready_and_mode() {
+        // Live + direct with already-ready BO (`mem_ready <= done`): publish via GPU-ordered copy.
+        assert!(hold_new_can_gpu_order(true, true, 0, 100));
+        assert!(hold_new_can_gpu_order(true, true, 100, 100));
+        // Fresh unready BO (`mem_ready > done`), non-live, or non-direct: must retain wait_fresh path.
+        assert!(!hold_new_can_gpu_order(true, true, 101, 100));
+        assert!(!hold_new_can_gpu_order(false, true, 0, 100));
+        assert!(!hold_new_can_gpu_order(true, false, 0, 100));
     }
 }
