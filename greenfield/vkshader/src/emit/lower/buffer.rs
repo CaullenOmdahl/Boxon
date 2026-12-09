@@ -581,6 +581,14 @@ impl<'a> Lower<'a> {
             // when `VIEW_RAW_TWIN` is set in `SLOT_STRIDES` (`R16*_{FLOAT,UINT,SINT}`); for
             // `R16*_{UNORM,SNORM}` and other normalized/float formats, branch to `bufferLoad.f32`
             // (+ `legacyF32ToF16` for `d16`) so hardware normalization is preserved.
+            // INVARIANT (#207): Coherent `s_barrier` typed `R16*_{FLOAT,UINT,SINT}` UAV loads
+            // route through binding-5 `rawBufferLoad.f32` (`RWByteAddressBuffer`) instead of
+            // texel `bufferLoad.i32`, bypassing RADV's typed texel L0/L1 barrier hazard.
+            let coherent_word = if uav && self.is_coherent(src) {
+                self.slot_word(src, true)?
+            } else {
+                None
+            };
             if let Some(has_twin) = self.raw_twin_view(src)? {
                 let n_out = if d16 { count.div_ceil(2) } else { count } as usize;
                 let (then_blk, else_blk, join_blk) =
@@ -590,23 +598,38 @@ impl<'a> Lower<'a> {
                 let mut incoming: Vec<Vec<(V, usize)>> = vec![Vec::with_capacity(4); n_out];
 
                 self.cur = then_blk;
-                let h_twin = self.handle_with_twin(site, src, false, (10 | u, 0x405), true)?;
-                let r_i32 = self.s.op(
-                    self.cur,
-                    "bufferLoad.i32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret_i32,
-                    68,
-                    &[h_twin, index_v, iu],
-                );
-                for (k, val) in self
-                    .unpack_typed_load(r_i32, count, d16, true, true)
-                    .into_iter()
-                    .enumerate()
-                {
-                    incoming[k].push((val, self.cur));
+                if let Some(word) = coherent_word {
+                    self.emit_coherent_raw_half_load(
+                        site,
+                        src,
+                        u,
+                        word,
+                        index_v,
+                        iu,
+                        count,
+                        d16,
+                        join_blk,
+                        &mut incoming,
+                    )?;
+                } else {
+                    let h_twin = self.handle_with_twin(site, src, false, (10 | u, 0x405), true)?;
+                    let r_i32 = self.s.op(
+                        self.cur,
+                        "bufferLoad.i32",
+                        Attr::ReadOnly,
+                        self.s.t.res_ret_i32,
+                        68,
+                        &[h_twin, index_v, iu],
+                    );
+                    for (k, val) in self
+                        .unpack_typed_load(r_i32, count, d16, true, true)
+                        .into_iter()
+                        .enumerate()
+                    {
+                        incoming[k].push((val, self.cur));
+                    }
+                    self.s.m.terminate(self.cur, Term::Br(join_blk));
                 }
-                self.s.m.terminate(self.cur, Term::Br(join_blk));
 
                 self.cur = else_blk;
                 // INVARIANT (#207): preserve integer VkBufferView type match on R32_UINT/R32_SINT
@@ -925,5 +948,85 @@ impl<'a> Lower<'a> {
                 })
                 .collect()
         }
+    }
+
+    /// Reads a coherent `VIEW_RAW_TWIN` typed buffer UAV via `rawBufferLoad.f32` on binding 5
+    /// (`RWByteAddressBuffer`) instead of texel `bufferLoad.i32`, avoiding RADV's texel L0/L1
+    /// coherency hazard across `s_barrier` in compute shaders.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_coherent_raw_half_load(
+        &mut self,
+        site: Site,
+        src: &Source,
+        u: u32,
+        word: V,
+        index: V,
+        iu: V,
+        count: u32,
+        d16: bool,
+        join_blk: usize,
+        incoming: &mut [Vec<(V, usize)>],
+    ) -> Result<(), Why> {
+        let c = self.cur;
+        let stride_mask = self.s.m.i32(super::shader::VIEW_STRIDE_BITS);
+        let elem_bytes = self.s.m.bin(c, Bin::And, word, stride_mask);
+        let byte_off = self.s.m.bin(c, Bin::Mul, index, elem_bytes);
+        let k3 = self.s.m.i32(3);
+        let within = self.s.m.bin(c, Bin::And, byte_off, k3);
+        let aligned = self.s.m.bin(c, Bin::Sub, byte_off, within);
+        let h_raw = self.handle(site, src, false, (11 | u, 0))?;
+        let mask = self.s.m.i8(if count <= 2 { 1 } else { 3 });
+        let align = self.s.m.i32(4);
+        let r = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h_raw, aligned, iu, mask, align],
+        );
+        let raw0 = self.s.m.extract(c, r, 0);
+        let dw0 = self.as_int(raw0);
+        let (k16, low) = (self.s.m.i32(16), self.s.m.i32(0xFFFF));
+        if count == 1 {
+            // R16_* elements (stride 2) can land at byte_off = 4k + 2; extract the active half.
+            let shift = self.s.m.bin(c, Bin::Shl, within, k3);
+            let shifted = self.s.m.bin(c, Bin::LShr, dw0, shift);
+            let ch0 = self.s.m.bin(c, Bin::And, shifted, low);
+            incoming[0].push((ch0, c));
+        } else {
+            let dw1 = if count >= 3 {
+                let raw1 = self.s.m.extract(c, r, 1);
+                Some(self.as_int(raw1))
+            } else {
+                None
+            };
+            if d16 {
+                incoming[0].push((dw0, c));
+                if count == 3 {
+                    let ch2 = self.s.m.bin(c, Bin::And, dw1.expect("dw1"), low);
+                    incoming[1].push((ch2, c));
+                } else if count == 4 {
+                    incoming[1].push((dw1.expect("dw1"), c));
+                }
+            } else {
+                let lo0 = self.s.m.bin(c, Bin::And, dw0, low);
+                incoming[0].push((lo0, c));
+                if count >= 2 {
+                    let hi0 = self.s.m.bin(c, Bin::LShr, dw0, k16);
+                    incoming[1].push((hi0, c));
+                }
+                if let Some(dw1) = dw1 {
+                    let lo1 = self.s.m.bin(c, Bin::And, dw1, low);
+                    incoming[2].push((lo1, c));
+                    if count >= 4 {
+                        let hi1 = self.s.m.bin(c, Bin::LShr, dw1, k16);
+                        incoming[3].push((hi1, c));
+                    }
+                }
+            }
+        }
+        self.s.m.terminate(c, Term::Br(join_blk));
+        Ok(())
     }
 }

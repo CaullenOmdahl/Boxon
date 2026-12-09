@@ -2843,4 +2843,62 @@ mod tests {
         assert!(lowered.op_names.iter().any(|n| n == "bufferStore.f32"));
         probe_and_validate_spirv(&lowered, "non-d16-phi-xy");
     }
+
+    #[test]
+    fn aliased_s_barrier_half_view_uav_load_routes_through_coherent_raw_buffer() {
+        super::set_vkback_host();
+        // Store via `buffer_store_format_d16_xyzw` on table slot 1 (offset 0), synchronize with
+        // `s_barrier`, then load via `buffer_load_format_d16_x` on aliased table slot 2 (offset 16)
+        // consumed as half by `v_fma_mix_f32 sel_lo`. Both aliased UAVs must be marked coherent
+        // and the `VIEW_RAW_TWIN` branch must emit binding-5 `rawBufferLoad.f32` with
+        // `MakePointerVisible` in SPIR-V.
+        let mubuf_store_d16_xyzw = (0x38 << 26) | (1 << 25) | (7 << 18) | (1 << 13);
+        let mubuf_store_w1 = (128 << 24) | (1 << 16) | (2 << 8); // v[2:3], v0, s[4:7], 0 idxen
+        let mubuf_load_d16_x = (0x38 << 26) | (1 << 25) | (1 << 13);
+        let mubuf_load_w1 = (128 << 24) | (1 << 16) | (1 << 8); // v1, v0, s[8:11], 0 idxen
+        let fma_w0 = (0x33 << 26) | (0x20 << 16) | 4; // v4 = fma_mix(sel_lo(v1), 0.5, 0.0)
+        let fma_w1 = (128 << 18) | (240 << 9) | 257 | (1 << 27);
+        let words = [
+            0xBE81_0380,              // s_mov_b32 s1, 0
+            0xF408_0100, 0xFA00_0000, // s_load_dwordx4 s[4:7], s[0:1], 0
+            0xF408_0200, 0xFA00_0010, // s_load_dwordx4 s[8:11], s[0:1], 16
+            0xBF8C_C07F,              // s_waitcnt lgkmcnt(0)
+            0x7E04_0280,              // v_mov_b32 v2, 0
+            0x7E06_0280,              // v_mov_b32 v3, 0
+            mubuf_store_d16_xyzw,
+            mubuf_store_w1,
+            0xBF8A_0000,              // s_barrier
+            mubuf_load_d16_x,
+            mubuf_load_w1,
+            fma_w0,
+            fma_w1,
+            0xD834_0000, 0x0000_0400, // ds_write_b32 v0, v4
+            S_ENDPGM,
+        ];
+        let uav = |off, slot| UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: off,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot,
+        };
+        let lowered = lower_with(
+            &words,
+            vec![root(RootType::Table, 0, 0)],
+            vec![uav(0, 1), uav(4, 2)],
+        )
+        .expect("aliased s_barrier half_view UAV load must lower");
+        assert!(
+            lowered.op_names.iter().any(|n| n == "rawBufferLoad.f32"),
+            "coherent half_view RAW_TWIN branch must emit rawBufferLoad.f32"
+        );
+        assert!(
+            lowered.op_names.iter().any(|n| n == "bufferLoad.f32"),
+            "non-RAW_TWIN fallback branch must keep bufferLoad.f32"
+        );
+        probe_and_validate_spirv(&lowered, "aliased-s-barrier-half-uav");
+    }
 }

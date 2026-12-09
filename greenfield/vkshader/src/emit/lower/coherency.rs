@@ -289,11 +289,21 @@ impl<'a> Lower<'a> {
                         }
                     }
                 }
-                for e in buf_written.intersection(&buf_read) {
-                    self.coherent.insert(*e);
-                }
-                for key in heap_written.intersection(&heap_read) {
-                    self.coherent_loads.insert(*key);
+                // INVARIANT (#207): Aliased table buffer UAV slots (e.g. an R16G16B16A16_UINT
+                // store alias paired with an R16_UINT load alias over the same GPUVA) have
+                // distinct table entries, so intersection by entry alone misses cross-alias
+                // s_barrier hazards. Both buf_written and buf_read are already filtered to
+                // ResourceType::Uav above; mark every buffer UAV in both sets plus every
+                // written ResourceHeap load (and intersection reads) coherent.
+                if (!buf_written.is_empty() || !heap_written.is_empty())
+                    && (!buf_read.is_empty() || !heap_read.is_empty())
+                {
+                    for e in buf_written.iter().chain(buf_read.iter()) {
+                        self.coherent.insert(*e);
+                    }
+                    for key in heap_written.iter().chain(heap_written.intersection(&heap_read)) {
+                        self.coherent_loads.insert(*key);
+                    }
                 }
             }
         }
