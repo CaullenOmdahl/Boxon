@@ -4,14 +4,17 @@
 use crate::rtas::{RtasPool, blas_triangle_geometry_raw, record_as_build_with_barrier, tlas_instance_geometry};
 use crate::{VulkanBackend, dev::Buf};
 use ash::vk;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 
 const SLAB_BYTES: u64 = 64 << 20;
 const SOFT_SLABS: usize = 20;
 const MAX_SLABS: usize = 32;
 const AS_ALIGN: u64 = 256;
 const DEFAULT_SCRATCH_BYTES: u64 = 64 << 20;
-const DEFAULT_INST_RING_BYTES: u64 = 32 << 20;
+// INVARIANT (#194, #195): 4 MiB holds ~57 average TLAS builds (~11 frames) per ring buffer
+// (16 MiB total across active + 3 pooled vs 128 MiB), avoiding cold-start 32 MiB host-visible
+// allocation stalls while `inst_ring_alloc_cap` grows via `next_power_of_two()` for larger TLAS builds.
+const DEFAULT_INST_RING_BYTES: u64 = 4 << 20;
 const INST_RING_POOL_CAP: usize = 3;
 const TLAS_RING_SLOTS: usize = 4;
 const MAX_TLAS_INSTANCES: usize = 65_536;
@@ -97,6 +100,16 @@ fn compute_blas_geom_sig(guest_flags: u32, geoms: &[u8], resolved_addrs: &[[u64;
     (h0, h1)
 }
 
+#[inline]
+const fn inst_ring_alloc_cap(aligned_need: u64) -> u64 {
+    let base = if aligned_need > DEFAULT_INST_RING_BYTES {
+        aligned_need
+    } else {
+        DEFAULT_INST_RING_BYTES
+    };
+    base.next_power_of_two()
+}
+
 fn bump_ring_offset(cursor: &mut u64, base_addr: u64, size: u64, align: u64, need: u64) -> Option<(u64, u64, bool)> {
     let base_aligned = RtasPool::align_scratch(base_addr, align);
     let limit = base_addr.checked_add(size)?;
@@ -156,9 +169,9 @@ pub(crate) struct LiveRtasState {
     slabs: Vec<Buf>,
     slab_cursor: u64,
     free_ranges: Vec<(u64, vk::Buffer, u64, u64)>,
-    guest_blas: HashMap<u64, LiveAsHandle>,
-    guest_blas_alias: HashMap<u64, (u64, u64)>,
-    tlas_rings: HashMap<u64, TlasRing>,
+    guest_blas: crate::fx::HashMap<u64, LiveAsHandle>,
+    guest_blas_alias: crate::fx::HashMap<u64, (u64, u64)>,
+    tlas_rings: crate::fx::HashMap<u64, TlasRing>,
     scratch: Option<Buf>,
     scratch_cursor: u64,
     blas_builds_pending_barrier: bool,
@@ -503,7 +516,7 @@ impl LiveRtasState {
         ) {
             reused
         } else {
-            let cap = aligned_need.max(DEFAULT_INST_RING_BYTES).next_power_of_two();
+            let cap = inst_ring_alloc_cap(aligned_need);
             d.buffer(cap, vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR, true)?
         };
         if let Some(old) = self.inst_ring.replace(buf) {
@@ -1675,5 +1688,12 @@ mod tests {
         assert!(coalesce_prop_write_runs(&[]).is_empty());
         let runs = coalesce_prop_write_runs(&[(a3, 5), (a1, 1), (a2, 2), (a4, 6)]);
         assert_eq!(runs, vec![(1, vec![a1, a2]), (5, vec![a3, a4])]);
+    }
+
+    #[test]
+    fn inst_ring_alloc_cap_bounds_default_and_grows_dynamically() {
+        assert_eq!(inst_ring_alloc_cap(71 * 1024 + 16), 4 << 20);
+        assert_eq!(inst_ring_alloc_cap(4 << 20), 4 << 20);
+        assert_eq!(inst_ring_alloc_cap((4 << 20) + 16), 8 << 20);
     }
 }
