@@ -474,7 +474,7 @@ pub fn launch_title(
         &app,
         "ok",
         "Starting:",
-        format!("{} ({}) on {} backend.", entry.display_name, entry.title_id, eff.backend),
+        format!("{} ({}) on Vulkan backend.", entry.display_name, entry.title_id),
     );
 
     let title_name = entry.display_name.clone();
@@ -770,7 +770,7 @@ pub fn build_diagnostics(state: State<'_, AppState>) -> String {
     let mut lines = vec![
         "Boxon Launcher Diagnostics".to_owned(),
         format!("OS / Arch: {} / {}", std::env::consts::OS, std::env::consts::ARCH),
-        format!("Backend: {}", cfg.backend),
+        "Backend: vulkan".to_owned(),
         format!("Render Scale: {:.2} | FPS Limit: {}", cfg.render_scale, cfg.fps_limit),
         format!("Active GPU: {}", hw.active_gpu_name()),
         format!("Library Games: {}", report.entries.len()),

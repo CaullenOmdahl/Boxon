@@ -20,23 +20,9 @@ pub mod modules;
 mod registry;
 pub mod runtime;
 
-pub use boxon_gpu::console;
+pub use boxon_gpu_vk::console;
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
-
-/// Returns `true` when direct Vulkan (`vkback` + `umem`) is selected via `BOXON_BACKEND=vulkan`.
-pub fn is_vulkan_backend() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        boxon_core::env::var("BOXON_BACKEND").is_some_and(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "vulkan" | "vk" | "vkback"
-            )
-        }) || boxon_core::env::var("BOXON_VKBACK")
-            .is_some_and(|v| !matches!(v.trim(), "" | "0"))
-    })
-}
 
 /// The direct Vulkan engine's GPU list and the device it would run on for `selector` (boxon-core
 /// `Config::gpu`; None: `BOXON_GPU`), as text or JSON, for `boxon config` (docs/gpu-selection.md).
@@ -69,23 +55,14 @@ pub(crate) fn recorded_gpu_selector() -> Option<Option<String>> {
     GPU_SELECTOR.get().cloned()
 }
 
-/// Sets the active console profile on both D3D12 and Vulkan GPU crates.
+/// Sets the active console profile on the Vulkan GPU crate.
 pub fn set_console(c: console::Console) {
-    boxon_gpu::console::set(c);
-    let vk_c = match c {
-        console::Console::SeriesX => boxon_gpu_vk::console::Console::SeriesX,
-        console::Console::SeriesS => boxon_gpu_vk::console::Console::SeriesS,
-    };
-    boxon_gpu_vk::console::set(vk_c);
+    boxon_gpu_vk::console::set(c);
 }
 
-/// Frames the title has begun on whichever backend is active.
+/// Frames the title has begun on the Vulkan backend.
 pub fn frames_begun() -> u64 {
-    if is_vulkan_backend() {
-        boxon_gpu_vk::frames_begun()
-    } else {
-        boxon_gpu::frames_begun()
-    }
+    boxon_gpu_vk::frames_begun()
 }
 
 #[cfg(windows)]

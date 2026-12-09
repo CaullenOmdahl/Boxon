@@ -6,8 +6,8 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use boxon_game::sgd5;
-use boxon_shader::gfx10::{self, Instruction};
-use boxon_shader::{Container, DxilProgram, FourCC, HwStage, ShaderError, native_programs};
+use boxon_vkshader::gfx10::{self, Instruction};
+use boxon_vkshader::{Container, DxilProgram, FourCC, HwStage, ShaderError, native_programs};
 
 /// Files above this size are skipped (read whole into memory for now).
 pub(crate) const MAX_FILE: u64 = 2 << 30;

@@ -358,7 +358,7 @@ extern "system" fn report_unhandled(info: *const c_void) -> i32 {
             filter(info)
         }
     };
-    if r != -1 && crate::is_vulkan_backend() {
+    if r != -1 {
         boxon_gpu_vk::unixgate::close();
     }
     r
@@ -368,9 +368,7 @@ extern "system" fn report_unhandled(info: *const c_void) -> i32 {
 pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 {
     if process as isize == -1 {
         tracing::warn!(code, from = %host::callers(), "title terminates the process");
-        if crate::is_vulkan_backend() {
-            boxon_gpu_vk::unixgate::close();
-        }
+        boxon_gpu_vk::unixgate::close();
     }
     host::terminate_process(process, code)
 }
@@ -381,8 +379,7 @@ pub extern "system" fn VirtualFree(address: *mut c_void, size: usize, free_type:
     host::virtual_free(address, size, free_type)
 }
 
-/// Forwards `VirtualProtect` and notifies GPU tracking before title memory loses
-/// read/write accessibility.
+/// Forwards `VirtualProtect` to the host.
 pub extern "system" fn VirtualProtect(
     address: *const c_void,
     size: usize,
@@ -603,9 +600,7 @@ mod host {
     }
 
     pub(super) fn abort() -> ! {
-        if crate::is_vulkan_backend() {
-            boxon_gpu_vk::unixgate::close();
-        }
+        boxon_gpu_vk::unixgate::close();
         // SAFETY: see above.
         unsafe { crt_abort() }
     }
@@ -621,50 +616,7 @@ mod host {
     }
 
     pub(super) fn virtual_free(address: *mut c_void, size: usize, free_type: u32) -> i32 {
-        use windows_sys::Win32::System::Memory::{
-            MEM_DECOMMIT, MEM_RELEASE, MEMORY_BASIC_INFORMATION, VirtualFree, VirtualQuery,
-        };
-        if crate::is_vulkan_backend() {
-            return crate::modules::vk_hle::xmem::title_virtual_free(address, size, free_type);
-        }
-        if let Some(done) = crate::modules::xmem::try_virtual_slab_free(address, size, free_type) {
-            return done;
-        }
-        let addr = address as usize;
-        if addr != 0 && (addr >> 40) == 0 && (free_type & (MEM_DECOMMIT | MEM_RELEASE)) != 0 {
-            let mut span = size;
-            if span == 0 {
-                // SAFETY: querying our own virtual address space into a local struct.
-                let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-                // SAFETY: valid local buffer.
-                if unsafe { VirtualQuery(address, &mut info, size_of_val(&info)) }
-                    == size_of_val(&info)
-                {
-                    span = info.RegionSize;
-                }
-            }
-            if (free_type & MEM_DECOMMIT) != 0
-                && span != 0
-                && boxon_gpu::port_placed::placed_touches(addr as u64, span as u64)
-            {
-                let lo = addr & !0xfff;
-                let hi = addr.saturating_add(span).next_multiple_of(4096);
-                // SAFETY: `[lo, hi)` lies inside a live RW placed L0 mapping.
-                unsafe { std::ptr::write_bytes(lo as *mut u8, 0, hi - lo) };
-                boxon_gpu::title_memory_recycled(lo, hi - lo);
-                return 1;
-            }
-            if (free_type & MEM_RELEASE) != 0 {
-                if boxon_gpu::port_placed::on() {
-                    let _ = boxon_gpu::port_placed::release(addr, span);
-                }
-            }
-            if span != 0 {
-                boxon_gpu::title_memory_remapped(addr, span);
-            }
-        }
-        // SAFETY: see above.
-        unsafe { VirtualFree(address, size, free_type) }
+        crate::modules::vk_hle::xmem::title_virtual_free(address, size, free_type)
     }
 
     pub(super) fn virtual_protect(
@@ -673,25 +625,8 @@ mod host {
         new_protect: u32,
         old_protect: *mut u32,
     ) -> i32 {
-        use windows_sys::Win32::System::Memory::{
-            PAGE_GUARD, PAGE_NOACCESS, PAGE_READWRITE, VirtualProtect,
-        };
-        if crate::is_vulkan_backend() {
-            // SAFETY: forwarding the title's VirtualProtect arguments.
-            return unsafe { VirtualProtect(address, size, new_protect, old_protect) };
-        }
-        let addr = address as usize;
-        if (new_protect & 0xff) != PAGE_READWRITE || (new_protect & PAGE_GUARD) != 0 {
-            crate::modules::xmem::note_slab_protect(addr, size);
-        }
-        if addr != 0 && size != 0 && (addr >> 40) == 0 {
-            if (new_protect & 0xff) == PAGE_NOACCESS || (new_protect & PAGE_GUARD) != 0 {
-                boxon_gpu::title_memory_remapped(addr, size);
-            } else {
-                boxon_gpu::title_memory_committed(addr, size);
-            }
-        }
-        // SAFETY: see above.
+        use windows_sys::Win32::System::Memory::VirtualProtect;
+        // SAFETY: forwarding the title's VirtualProtect arguments.
         unsafe { VirtualProtect(address, size, new_protect, old_protect) }
     }
 

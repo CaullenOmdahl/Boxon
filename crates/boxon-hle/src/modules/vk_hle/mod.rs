@@ -1,4 +1,4 @@
-//! Vulkan (`vkback` + `umem`) console API modules, active when `BOXON_BACKEND=vulkan`.
+//! Vulkan (`vkback` + `umem`) console API modules.
 
 pub mod d3d12x;
 #[cfg(windows)]

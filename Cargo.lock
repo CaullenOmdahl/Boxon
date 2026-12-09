@@ -234,12 +234,11 @@ dependencies = [
  "blake3",
  "boxon-core",
  "boxon-game",
- "boxon-gpu",
  "boxon-gpu-vk",
  "boxon-hle",
  "boxon-loader",
  "boxon-pe",
- "boxon-shader",
+ "boxon-vkshader",
  "clap",
  "memchr",
  "walkdir",
@@ -292,23 +291,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "boxon-gpu"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "boxon-core",
- "boxon-formats",
- "boxon-pipeline",
- "boxon-shader",
- "miniz_oxide 0.9.1",
- "tempfile",
- "tracing",
- "windows 0.62.2",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "boxon-gpu-vk"
 version = "0.1.0"
 dependencies = [
@@ -351,7 +333,6 @@ version = "0.1.0"
 dependencies = [
  "boxon-core",
  "boxon-formats",
- "boxon-gpu",
  "boxon-gpu-vk",
  "boxon-loader",
  "boxon-pe",
@@ -410,22 +391,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "boxon-shader"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "miniz_oxide 0.9.1",
- "thiserror 2.0.21",
- "windows 0.62.2",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "boxon-vkshader"
 version = "0.1.0"
 dependencies = [
  "blake3",
  "thiserror 2.0.21",
+ "windows 0.62.2",
  "windows-sys 0.61.2",
  "zlib-rs",
 ]

@@ -18,6 +18,10 @@
 //!
 //! The entry is our own encoding of [`HostShader`]: a field added to it
 //! must be added to `encode` and `decode` too, and [`FORMAT`] bumped.
+//!
+//! Thread-safety: `CACHE` is a process-wide [`OnceLock`], hit/miss/stale
+//! counters use relaxed [`AtomicU64`]s, and host translator settings are
+//! initialized once before fingerprinting or translating.
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -57,7 +61,18 @@ fn refresh_in_runs() -> bool {
     *ON.get_or_init(|| boxon_core::env::var_os("BOXON_SHADER_FRESH").is_some_and(|v| v == "1"))
 }
 
-/// Keeps translated shaders in `dir` from now on.
+/// Applies host vkback translator settings once before fingerprinting or translating.
+fn ensure_translator_settings() {
+    #[cfg(windows)]
+    crate::pipeline::translator_settings();
+    #[cfg(not(windows))]
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(boxon_vkshader::emit::set_vkback_host);
+    }
+}
+
+/// Keeps translated shaders in `dir` from now on (first call wins).
 pub fn use_shader_cache(dir: PathBuf) {
     match Cache::open(dir) {
         Ok(cache) => {
@@ -67,8 +82,8 @@ pub fn use_shader_cache(dir: PathBuf) {
     }
 }
 
-/// Shaders found in the cache and translated since the start.
-pub(crate) fn counts() -> (u64, u64) {
+/// Shaders found in the cache and translated since the start: `(hits, misses)`.
+pub fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
@@ -88,7 +103,7 @@ fn build() -> [u8; 32] {
     // INVARIANT (audit-A24, #143, #181): Key PE shader_cache on `translation_fingerprint()`
     // so every vkshader switch (`BOXON_HALF_VIEWS`, `BOXON_WAVE_PAIRS`, `BOXON_RT`, etc.) and
     // host setting stays synchronized with `translate-dir` without a stale allowlist.
-    crate::pipeline::translator_settings();
+    ensure_translator_settings();
     static FIXED: OnceLock<Vec<u8>> = OnceLock::new();
     let fixed = FIXED.get_or_init(|| {
         let mut bytes = if keyed_by_source() {
@@ -108,12 +123,22 @@ fn build() -> [u8; 32] {
     *hash.finalize().as_bytes()
 }
 
+/// Lowercase 64-character hex digest of the current cache build key ([`build`]).
+pub fn build_key() -> String {
+    use std::fmt::Write;
+    let digest = build();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
 
 /// Puts the translation of `container` into the cache before any title asks
 /// for it (`boxon shaders`): whether it was there already, or why it does
 /// not translate.
 pub fn precompile(container: &[u8]) -> Result<bool, String> {
-    crate::pipeline::translator_settings();
+    ensure_translator_settings();
     let misses = MISSES.load(Ordering::Relaxed);
     let translate = |c: &[u8]| boxon_vkshader::emit::translate(c).map_err(|e| e.to_string());
     match CACHE.get() {
@@ -126,7 +151,11 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 
 /// The translation of a console shader container, from the cache when
 /// there is one.
-pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+///
+/// Ensures host translator settings are applied before checking the cache
+/// or translating.
+pub fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+    ensure_translator_settings();
     let translate = |c: &[u8]| boxon_vkshader::emit::translate(c).map_err(|e| e.to_string());
     match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate, refresh_in_runs()),
@@ -555,5 +584,14 @@ mod tests {
         // (Other tests count too; these at least.)
         let (s, r, c) = stale_counts();
         assert!(s >= stale + 2 && r > refreshed && c > changed, "{s} {r} {c}");
+    }
+
+    #[test]
+    fn build_key_is_deterministic_hex_digest() {
+        let k1 = build_key();
+        let k2 = build_key();
+        assert_eq!(k1, k2);
+        assert_eq!(k1.len(), 64);
+        assert!(k1.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
     }
 }

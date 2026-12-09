@@ -7,16 +7,16 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::Result;
-use boxon_shader::emit;
+use boxon_vkshader::emit;
 #[cfg(windows)]
-use boxon_shader::emit::host::{self, Host};
+use boxon_vkshader::emit::host::{self, Host};
 #[cfg(windows)]
-use boxon_shader::emit::validator::Validator;
-use boxon_shader::structure::{self, Atom, LaneExit};
-use boxon_shader::{
-    Container, FourCC, HwStage, NativeProgram, RootType, ShaderError, ir,
+use boxon_vkshader::emit::validator::Validator;
+use boxon_vkshader::structure::{self, Atom, LaneExit};
+use boxon_vkshader::{
+    Container, FourCC, HwStage, NativeProgram, RootType, ShaderError, ir, native_programs,
 };
-use boxon_shader::{io, resource};
+use boxon_vkshader::{io, resource};
 
 use crate::shader::{MAX_FILE, Source, sources};
 
@@ -148,8 +148,6 @@ type Kept = std::sync::Arc<Mutex<Vec<(String, emit::HostShader)>>>;
 
 /// The optional checks after emission, one set per thread.
 struct Checks {
-    /// The wave sizes to translate for.
-    target: emit::Target,
     /// Populate the on-disk DXIL shader cache (`--cache`).
     cache: bool,
     /// Shaders named in `BOXON_PAIRS` (`vs+ps,...`, label substrings),
@@ -186,47 +184,15 @@ pub fn run(
                 .map_or("dxil.dll".into(), |p| p.display().to_string())
         );
     }
-    let mut target = emit::Target::ANY;
     #[cfg(windows)]
     if pipelines {
-        target = Host::new(false).map_err(anyhow::Error::msg)?.target();
-    } else if cache {
-        target = emit::Target {
-            view_slots: if portable_views {
-                1_000_000
-            } else {
-                emit::VIEW_SLOTS
-            },
-            sampler_slots: emit::SAMPLER_SLOTS,
-            native16: !no_native16,
-            ..emit::Target::ANY
-        };
+        Host::new(false).map_err(anyhow::Error::msg)?;
     }
     #[cfg(not(windows))]
-    {
-        if validate || pipelines {
-            anyhow::bail!("--validate and --pipelines require Windows/Proton");
-        }
-        if cache {
-            target = emit::Target {
-                view_slots: if portable_views {
-                    1_000_000
-                } else {
-                    emit::VIEW_SLOTS
-                },
-                sampler_slots: emit::SAMPLER_SLOTS,
-                native16: !no_native16,
-                ..emit::Target::ANY
-            };
-        }
+    if validate || pipelines {
+        anyhow::bail!("--validate and --pipelines require Windows/Proton");
     }
-    if let Some((lanes_min, lanes_max)) = host_lanes {
-        target = emit::Target {
-            lanes_min,
-            lanes_max,
-            ..target
-        };
-    }
+    let _ = (no_native16, portable_views);
     if cache {
         let dir = match cache_dir {
             Some(d) => {
@@ -236,22 +202,20 @@ pub fn run(
             None => boxon_core::Config::load()?.cache_subdir("shaders")?,
         };
         let display_dir = dir.display().to_string();
-        boxon_gpu::shader_cache::use_shader_cache(dir);
+        boxon_gpu_vk::shader_cache::use_shader_cache(dir);
+        let _ = boxon_gpu_vk::shader_cache::build_key();
+        if let Some((lanes_min, lanes_max)) = host_lanes {
+            emit::set_host_max_wave(lanes_max);
+            println!("host waves   {lanes_min}-{lanes_max} lanes");
+        }
+        let [max_wave, view_limit, raw_views, rdna] = emit::host_settings();
         println!(
-            "shader cache {display_dir} (key {}, lanes {}-{}, views {}, samplers {}, native16={})",
-            boxon_gpu::shader_cache::build_key(),
-            target.lanes_min,
-            target.lanes_max,
-            target.view_slots,
-            target.sampler_slots,
-            target.native16
+            "shader cache {display_dir} (key {}, max_wave {max_wave}, view_limit {view_limit}, raw_views {raw_views}, rdna {rdna})",
+            boxon_gpu_vk::shader_cache::build_key(),
         );
-    }
-    if target != emit::Target::ANY {
-        println!(
-            "host waves   {}-{} lanes",
-            target.lanes_min, target.lanes_max
-        );
+    } else if let Some((lanes_min, lanes_max)) = host_lanes {
+        emit::set_host_max_wave(lanes_max);
+        println!("host waves   {lanes_min}-{lanes_max} lanes");
     }
     let pairs: Vec<(String, String)> = boxon_core::env::var_result("BOXON_PAIRS")
         .unwrap_or_default()
@@ -308,7 +272,6 @@ pub fn run(
                         ..Tally::default()
                     };
                     let mut checks = Checks {
-                        target,
                         cache,
                         keep: (!pairs.is_empty()).then(|| kept.clone()),
                         #[cfg(windows)]
@@ -322,7 +285,7 @@ pub fn run(
                     };
                     while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
                         if fast_cache {
-                            translate_cached(job, path, &seen, &mut t, checks.target);
+                            translate_cached(job, path, &seen, &mut t);
                         } else {
                             translate(job, path, &seen, &mut t, &mut checks);
                         }
@@ -433,20 +396,19 @@ pub fn run(
         println!("  {n:>7}  {reason}  (e.g. {example})");
     }
     if cache {
-        let (hits, misses) = boxon_gpu::shader_cache::counts();
+        let (hits, misses) = boxon_gpu_vk::shader_cache::counts();
         println!("shader cache {hits} hits, {misses} misses");
     }
     Ok(())
 }
 
 /// Fast path for `translate --cache`: translates and caches each unique
-/// container once through `boxon_gpu::shader_cache::host_shader`.
+/// container once through `boxon_gpu_vk::shader_cache::host_shader`.
 fn translate_cached(
     source: &Source,
     path: &Path,
     seen: &Mutex<HashSet<blake3::Hash>>,
     t: &mut Tally,
-    target: emit::Target,
 ) {
     let example = || format!("{}{}", path.display(), source.label());
     let Some(bytes) = source.bytes() else {
@@ -467,7 +429,7 @@ fn translate_cached(
         t.duplicates += 1;
         return;
     }
-    match boxon_gpu::shader_cache::host_shader(&bytes, target) {
+    match boxon_gpu_vk::shader_cache::host_shader(&bytes) {
         Ok(_) => t.translated += 1,
         Err(e) => t.fail(e, example),
     }
@@ -521,9 +483,9 @@ fn translate(
         return;
     }
     if checks.cache {
-        let _ = boxon_gpu::shader_cache::host_shader(&bytes, checks.target);
+        let _ = boxon_gpu_vk::shader_cache::host_shader(&bytes);
     }
-    let programs = match boxon_shader::container_programs(&container) {
+    let programs = match native_programs(dxil) {
         Ok(p) => p,
         Err(e) => return t.fail(e.to_string(), example),
     };
@@ -532,7 +494,7 @@ fn translate(
     for p in programs {
         t.programs += 1;
         match ir::build(&p.patched_code(), p.wave64, p.vgprs) {
-            Ok(mut program) => {
+            Ok(program) => {
                 if boxon_core::env::var_os("BOXON_DISASM").is_some() {
                     for (b, block) in program.blocks.iter().enumerate() {
                         for i in &block.insts {
@@ -540,19 +502,24 @@ fn translate(
                         }
                     }
                 }
-                boxon_shader::unspill::unspill(&mut program, &p.layout, p.stage);
-                boxon_shader::sgpr_spill::forward(&mut program);
                 t.translated += 1;
                 t.instructions += program.blocks.iter().map(|b| b.insts.len()).sum::<usize>();
-                // As `emit::translate_for`: by address where nothing else does.
-                let traces = resource::traces_rays(&program) && p.stage == HwStage::Cs;
-                let mut by_address = traces;
-                let mut tracked = resource::track_with(&program, &p.layout, p.stage, traces);
-                if tracked.is_err() && p.stage == HwStage::Cs {
-                    by_address = !traces;
-                    tracked = resource::track_with(&program, &p.layout, p.stage, by_address);
-                }
-                let res = match tracked {
+                let structured = match structure::structure(&program) {
+                    Ok(s) => {
+                        tally_structured(&program, &s, t);
+                        Some(s)
+                    }
+                    Err(e) => {
+                        let reason = match e {
+                            ShaderError::Unsupported { what, .. } => format!("structure: {what}"),
+                            ShaderError::Isa { reason, .. } => format!("structure: {reason}"),
+                            e => e.to_string(),
+                        };
+                        t.fail(reason, || format!("{} {:?}", example(), p.stage));
+                        None
+                    }
+                };
+                let res = match resource::track(&program, &p.layout, p.stage, structured.as_ref()) {
                     Ok(r) => {
                         tally_resources(&p, &r, t);
                         Some(r)
@@ -588,36 +555,10 @@ fn translate(
                         Err(e) => t.fail(e.to_string(), || format!("{} {:?}", example(), p.stage)),
                     }
                 }
-                let structured = match structure::structure(&program) {
-                    Ok(s) => {
-                        tally_structured(&program, &s, t);
-                        Some(s)
-                    }
-                    Err(e) => {
-                        let reason = match e {
-                            ShaderError::Unsupported { what, .. } => format!("structure: {what}"),
-                            ShaderError::Isa { reason, .. } => format!("structure: {reason}"),
-                            e => e.to_string(),
-                        };
-                        t.fail(reason, || format!("{} {:?}", example(), p.stage));
-                        None
-                    }
-                };
                 if let (Some(r), Some(i), Some(s)) = (res, raised, structured) {
                     let label = || format!("{} {:?}", example(), p.stage);
                     *counter(t, p.stage, 0) += 1;
-                    let mut made = emit::emit(&container, &p, &program, &s, &i, &r, checks.target);
-                    if matches!(made, Err(ShaderError::Unsupported { .. }))
-                        && p.stage == HwStage::Cs
-                        && let Ok(r) =
-                            resource::track_with(&program, &p.layout, p.stage, !by_address)
-                    {
-                        let other = emit::emit(&container, &p, &program, &s, &i, &r, checks.target);
-                        if other.is_ok() || !by_address {
-                            made = other;
-                        }
-                    }
-                    match made {
+                    match emit::emit(&container, &p, &program, &s, &i, &r) {
                         Ok(shader) => {
                             *counter(t, p.stage, 1) += 1;
                             check(shader, t, checks, label);
@@ -807,25 +748,22 @@ fn tally_resources(p: &NativeProgram, r: &resource::Resources, t: &mut Tally) {
                 t.dynamic += usize::from(address.dynamic.is_some());
                 Some(address)
             }
-            resource::Source::Address => None,
             resource::Source::Constant(_) => {
                 t.constant += 1;
                 None
             }
-            // The previous loop pass's value or an unwritten register:
-            // no source of their own.
-            resource::Source::Carried { .. } | resource::Source::Unset => None,
             resource::Source::Phi { .. }
             | resource::Source::Select { .. }
             | resource::Source::Lanes { .. }
-            | resource::Source::Paths { .. } => {
+            | resource::Source::LanePhi { .. } => {
                 unreachable!("leaves are no phis, selects or per-lane choices")
             }
         };
         // Heaps hold dynamic resources, which no used entry lists; code
-        // tables are no root parameter.
+        // tables and raw memory addresses are no root parameters.
         if let Some(a) = a
             && a.param != resource::CODE
+            && a.param != resource::MEMORY
             && !matches!(
                 p.layout[a.param].root,
                 RootType::ResourceHeap | RootType::SamplerHeap
@@ -873,7 +811,7 @@ fn tally_resources(p: &NativeProgram, r: &resource::Resources, t: &mut Tally) {
         .filter(|u| u.root == RootType::ImmediateSampler)
         .count();
     let samplers_match = !values.is_empty() && values.len() <= immediate;
-    let matched = |u: &&boxon_shader::UsedResource| {
+    let matched = |u: &&boxon_vkshader::UsedResource| {
         if u.root == RootType::ImmediateSampler {
             samplers_match
         } else {
@@ -907,7 +845,7 @@ fn tally_structured(program: &ir::Program, s: &structure::Structured, t: &mut Ta
             if s.bools
                 .support(when)
                 .iter()
-                .all(|a| matches!(a, Atom::Uniform(_) | Atom::Nonzero(..) | Atom::Any(_)))
+                .all(|a| matches!(a, Atom::Uniform(_)))
             {
                 t.uniform_branches += 1;
             } else {

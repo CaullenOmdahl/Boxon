@@ -99,7 +99,6 @@ pub mod sampler_feedback;
 mod spread;
 #[cfg(windows)]
 mod cores;
-#[cfg(windows)]
 pub mod shader_cache;
 pub mod signature;
 mod switch;

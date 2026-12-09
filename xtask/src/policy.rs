@@ -43,7 +43,6 @@ const EXCEPTIONS: &[(&str, &str)] = &[
 
 /// Text source files exempted only from the 512 KiB size limit (magic/NUL/encoded-run checks still run).
 const SIZE_EXCEPTIONS: &[&str] = &[
-    "crates/boxon-shader/src/emit/lower.rs",
     "greenfield/vkshader/src/emit/lower.rs",
 ];
 

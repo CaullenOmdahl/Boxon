@@ -353,7 +353,6 @@ function renderLibrary() {
 
   const entry = selectedEntry();
   const isActive = state.launchStatus.active;
-  const effBackend = (state.config?.backend || "vulkan").toLowerCase() === "vulkan" ? "Vulkan" : "D3D12";
   const effProfile = (state.config?.console_profile || "series-x") === "series-s" ? "Series S" : "Series X";
   const effFps = state.titleOverride?.fps_limit ?? state.config?.fps_limit ?? 60;
   const fpsLabel = effFps === 0 ? "Uncapped FPS" : `${effFps} FPS`;
@@ -387,7 +386,7 @@ function renderLibrary() {
           <div class="hero-chips">
             <span class="chip chip-hero mono">ID ${esc(entry.title_id)}</span>
             ${entry.version ? `<span class="chip chip-hero mono">v${esc(entry.version)}</span>` : ""}
-            <span class="chip chip-hero">${effBackend}</span>
+            <span class="chip chip-hero">Vulkan</span>
             <span class="chip chip-hero">${effProfile}</span>
             <span class="chip chip-hero">${fpsLabel}</span>
           </div>
@@ -830,7 +829,6 @@ function renderSettings() {
   const showGpuPicker = gpus.length > 1 || !!cfg.gpu_selector;
   const isPw = cfg.launch_mode === "portwatch_rt_on" || cfg.launch_mode === "portwatch_rt_off";
   const pwLock = isPw ? `<span class="lock-pill">PortWatch</span>` : "";
-  const shownBackend = isPw ? "vulkan" : cfg.backend;
   const shownConsole = isPw ? "series-x" : cfg.console_profile;
   const shownScale = isPw ? 0.67 : Number(cfg.render_scale);
   const shownFps = isPw ? (cfg.fps_limit === 0 ? 0 : 60) : cfg.fps_limit;
@@ -839,7 +837,7 @@ function renderSettings() {
     <div class="page-header">
       <div>
         <h1 class="page-title">Settings</h1>
-        <p class="page-subtitle">Runtime defaults, graphics backend, paths, and per-game overrides.</p>
+        <p class="page-subtitle">Runtime defaults, paths, and per-game overrides.</p>
       </div>
     </div>
 
@@ -858,12 +856,6 @@ function renderSettings() {
         <div class="segmented">
           <button class="seg-btn ${cfg.dark_theme ? "active" : ""}" data-set-theme="dark" type="button">Pit wall (dark)</button>
           <button class="seg-btn ${!cfg.dark_theme ? "active" : ""}" data-set-theme="light" type="button">Daylight (light)</button>
-        </div>
-
-        <div class="form-label">Graphics mode ${pwLock}</div>
-        <div class="segmented">
-          <button class="seg-btn ${shownBackend === "vulkan" ? "active" : ""}" data-set-backend="vulkan" type="button" ${isPw ? "disabled" : ""}>Boxon (Vulkan)</button>
-          <button class="seg-btn ${shownBackend === "d3d12" ? "active" : ""}" data-set-backend="d3d12" type="button" ${isPw ? "disabled" : ""}>Compatibility (D3D12)</button>
         </div>
 
         <div class="form-label">Console profile ${pwLock}</div>
@@ -1535,9 +1527,6 @@ function bindViewHandlers(root) {
       state.hardware = await invoke("save_config", { cfg: state.config });
       render();
     };
-  });
-  root.querySelectorAll("[data-set-backend]").forEach((btn) => {
-    btn.onclick = () => { state.config.backend = btn.dataset.setBackend; render(); };
   });
   root.querySelectorAll("[data-set-console]").forEach((btn) => {
     btn.onclick = () => { state.config.console_profile = btn.dataset.setConsole; render(); };

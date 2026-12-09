@@ -356,7 +356,7 @@ fn toggle_title_borderless(hwnd: HWND) -> bool {
                     let has_rect = state.placement.showCmd != wm::SW_SHOWMAXIMIZED as u32
                         && r.right > r.left
                         && r.bottom > r.top;
-                    if super::xmem::on_wine() {
+                    if super::vk_hle::xmem::on_wine() {
                         let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
                         let mut mi = MONITORINFO {
                             cbSize: size_of::<MONITORINFO>() as u32,
@@ -515,7 +515,7 @@ fn toggle_title_borderless(hwnd: HWND) -> bool {
                     | wm::SWP_NOACTIVATE,
             )
         };
-        if was_visible && super::xmem::on_wine() {
+        if was_visible && super::vk_hle::xmem::on_wine() {
             wm::SetWindowPos(
                 hwnd,
                 std::ptr::null_mut(),
@@ -627,9 +627,7 @@ pub extern "system" fn CreateWindowExW(
     hook(hwnd);
     if !hwnd.is_null() && top_level {
         setup_top_level_chrome(hwnd);
-        if crate::is_vulkan_backend() {
-            boxon_gpu_vk::title_window_made(hwnd as usize);
-        }
+        boxon_gpu_vk::title_window_made(hwnd as usize);
     }
     hwnd
 }
@@ -671,9 +669,7 @@ pub extern "system" fn CreateWindowExA(
         // SAFETY: `hwnd` was just created and `wide` is NUL-terminated UTF-16.
         unsafe { wm::SetWindowTextW(hwnd, wide.as_ptr()) };
         setup_top_level_chrome(hwnd);
-        if crate::is_vulkan_backend() {
-            boxon_gpu_vk::title_window_made(hwnd as usize);
-        }
+        boxon_gpu_vk::title_window_made(hwnd as usize);
     }
     hwnd
 }
@@ -815,16 +811,6 @@ extern "system" fn window_proc(
         toggle_title_borderless(hwnd);
         return 0;
     }
-    if !crate::is_vulkan_backend()
-        && is_top_level_hwnd(hwnd)
-        && (lparam & (1 << 30)) == 0
-        && matches!(message, wm::WM_KEYDOWN | wm::WM_SYSKEYDOWN)
-        && wparam == 0x79
-    {
-        boxon_core::live_config::note_d3d12_f10_wndproc();
-        boxon_core::live_config::overlay_d3d12_nav(1);
-        return 0;
-    }
     // Suppress the system beep when pressing Alt+Enter on a top-level title window.
     if is_top_level_hwnd(hwnd)
         && message == wm::WM_SYSCHAR
@@ -944,13 +930,7 @@ pub fn wait_for_previous() {
 }
 
 fn end() {
-    if crate::is_vulkan_backend() {
-        boxon_gpu_vk::unixgate::close();
-    } else {
-        // Compiled host pipelines kept for the next run.
-        #[cfg(windows)]
-        boxon_gpu::pipeline::save_pipeline_cache();
-    }
+    boxon_gpu_vk::unixgate::close();
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }

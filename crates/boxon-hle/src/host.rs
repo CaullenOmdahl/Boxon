@@ -96,14 +96,12 @@ impl HostPolicy {
         let address = imp::resolve(dll, symbol)?;
         #[cfg(windows)]
         if let ImportSymbol::Name { name, .. } = symbol {
-            if crate::is_vulkan_backend() {
-                let ours = boxon_gpu_vk::titlewrite::import(name, address);
-                let ours = boxon_gpu_vk::port_descriptors::import(name, ours);
-                if ours != address {
-                    return Some(ours);
-                }
-                return Some(boxon_gpu_vk::timeline::import(name, address));
+            let ours = boxon_gpu_vk::titlewrite::import(name, address);
+            let ours = boxon_gpu_vk::port_descriptors::import(name, ours);
+            if ours != address {
+                return Some(ours);
             }
+            return Some(boxon_gpu_vk::timeline::import(name, address));
         }
         Some(address)
     }
@@ -179,8 +177,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn port_descriptors_hooks_rtl_copy_and_move_memory_on_d3d12() {
-        assert!(!crate::is_vulkan_backend());
+    fn port_descriptors_hooks_rtl_copy_and_move_memory() {
         let policy = HostPolicy::default();
         for (dll, name) in [
             ("ntdll.dll", "RtlCopyMemory"),

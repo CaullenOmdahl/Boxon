@@ -3,7 +3,7 @@
 //!
 //! Every [`PERIOD`] a thread takes all access from [`PAGES`] random 64 KiB view pages of the cached CPU spaces
 //! (viewspace.rs) for [`WINDOW`]. The first access to such a page faults; the handler (registered ahead of the
-//! guards' in boxon-gpu watch.rs) notes read or write, gives the page its old protection back and lets the access
+//! guards' in boxon-gpu-vk watch.rs) notes read or write, gives the page its old protection back and lets the access
 //! run again (a write to a guarded block then faults into the guards as before). Per pool page: windows sampled,
 //! windows whose first access was a read, a write. A page touched every frame is hit in nearly every 100 ms window;
 //! one touched once per stream-in or at load almost never.

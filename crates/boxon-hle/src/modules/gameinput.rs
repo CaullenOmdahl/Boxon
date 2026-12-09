@@ -433,56 +433,35 @@ impl Hub {
             (pads, source.keys())
         };
         static TRACKER: Mutex<OverlayInputTracker> = Mutex::new(OverlayInputTracker::new());
-        if crate::is_vulkan_backend() {
-            static SENT_STORAGE: std::sync::atomic::AtomicBool =
-                std::sync::atomic::AtomicBool::new(false);
-            if !SENT_STORAGE.load(Ordering::Relaxed) {
-                let storage = crate::runtime::title().storage;
-                if !storage.as_os_str().is_empty()
-                    && boxon_gpu_vk::overlay_storage(&storage.to_string_lossy())
-                {
-                    SENT_STORAGE.store(true, Ordering::Relaxed);
-                }
+        static SENT_STORAGE: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if !SENT_STORAGE.load(Ordering::Relaxed) {
+            let storage = crate::runtime::title().storage;
+            if !storage.as_os_str().is_empty()
+                && boxon_gpu_vk::overlay_storage(&storage.to_string_lossy())
+            {
+                SENT_STORAGE.store(true, Ordering::Relaxed);
             }
-            static HOTKEYS_HELD: std::sync::atomic::AtomicU16 =
-                std::sync::atomic::AtomicU16::new(0);
-            let held = keys
-                .iter()
-                .filter(|k| (0x70..=0x7B).contains(&k.virtual_key))
-                .fold(0u16, |m, k| m | (1 << (k.virtual_key - 0x70)));
-            let new = held & !HOTKEYS_HELD.swap(held, Ordering::Relaxed);
-            for i in 0..12u8 {
-                if new & (1 << i) != 0 {
-                    boxon_gpu_vk::hotkey(0x70 + i);
-                }
+        }
+        static HOTKEYS_HELD: std::sync::atomic::AtomicU16 =
+            std::sync::atomic::AtomicU16::new(0);
+        let held = keys
+            .iter()
+            .filter(|k| (0x70..=0x7B).contains(&k.virtual_key))
+            .fold(0u16, |m, k| m | (1 << (k.virtual_key - 0x70)));
+        let new = held & !HOTKEYS_HELD.swap(held, Ordering::Relaxed);
+        for i in 0..12u8 {
+            if new & (1 << i) != 0 {
+                boxon_gpu_vk::hotkey(0x70 + i);
             }
-            let was_open = boxon_core::live_config::is_overlay_open();
-            let actions = lock(&TRACKER).step(&pads, &keys, was_open);
-            for act in actions {
-                boxon_gpu_vk::overlay_nav(act);
-            }
-            if was_open || boxon_core::live_config::is_overlay_open() {
-                mask_inputs_for_overlay(&mut pads, &mut keys);
-            }
-        } else {
-            static F10_HELD: std::sync::atomic::AtomicBool =
-                std::sync::atomic::AtomicBool::new(false);
-            let f10_down = keys.iter().any(|k| k.virtual_key == 0x79);
-            let f10_edge = f10_down && !F10_HELD.swap(f10_down, Ordering::Relaxed);
-            if f10_edge && !boxon_core::live_config::f10_handled_by_wndproc_recently() {
-                boxon_core::live_config::overlay_d3d12_nav(NAV_TOGGLE);
-            }
-            let was_open = boxon_core::live_config::is_overlay_open();
-            let actions = lock(&TRACKER).step(&pads, &keys, was_open);
-            for act in actions {
-                boxon_core::live_config::overlay_d3d12_nav(act);
-            }
-            if f10_down {
-                keys.retain(|k| k.virtual_key != 0x79);
-            }
-            if was_open || boxon_core::live_config::is_overlay_open() {
-                mask_inputs_for_overlay(&mut pads, &mut keys);
-            }
+        }
+        let was_open = boxon_core::live_config::is_overlay_open();
+        let actions = lock(&TRACKER).step(&pads, &keys, was_open);
+        for act in actions {
+            boxon_gpu_vk::overlay_nav(act);
+        }
+        if was_open || boxon_core::live_config::is_overlay_open() {
+            mask_inputs_for_overlay(&mut pads, &mut keys);
         }
         let events = self.state().poll(&self.devices, pads, keys);
         self.deliver(events);

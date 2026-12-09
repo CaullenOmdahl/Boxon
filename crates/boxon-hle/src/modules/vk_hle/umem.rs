@@ -85,12 +85,12 @@ fn enabled_for(vulkan_backend: bool, umem_enabled_unless_zero: bool) -> bool {
     vulkan_backend && umem_enabled_unless_zero
 }
 
-/// Whether title GPU memory is umem's: active when Vulkan backend is selected (`BOXON_UMEM=0` disables).
+/// Whether title GPU memory is umem's: active by default (`BOXON_UMEM=0` disables).
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         enabled_for(
-            crate::is_vulkan_backend(),
+            true,
             boxon_core::env::enabled_unless_zero("BOXON_UMEM"),
         )
     })

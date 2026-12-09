@@ -10,7 +10,6 @@ mod shader;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod title_patch;
 mod translate;
-mod warm;
 
 #[cfg(windows)]
 #[repr(transparent)]
@@ -123,19 +122,6 @@ enum Command {
         #[arg(long)]
         portable_views: bool,
     },
-    /// Compile host D3D12 pipelines ahead of time from saved usage recipes.
-    Warm {
-        paths: Vec<PathBuf>,
-        /// Warm only pipelines recorded in used-pipelines.bin by an earlier run.
-        #[arg(long)]
-        used: bool,
-        /// Override shader cache directory (defaults to configured shaders cache dir).
-        #[arg(long)]
-        shader_cache_dir: Option<PathBuf>,
-        /// Override pipeline cache directory (defaults to configured pipelines cache dir).
-        #[arg(long)]
-        pipeline_cache_dir: Option<PathBuf>,
-    },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
         exe: PathBuf,
@@ -225,12 +211,6 @@ fn main() -> Result<()> {
             no_native16,
             portable_views,
         ),
-        Command::Warm {
-            paths,
-            used,
-            shader_cache_dir,
-            pipeline_cache_dir,
-        } => warm::run(paths, used, shader_cache_dir, pipeline_cache_dir),
         Command::Run {
             exe,
             unimplemented,

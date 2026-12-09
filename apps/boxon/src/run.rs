@@ -1,3 +1,5 @@
+//! Title launch: PE preparation, HLE binding, patches, and Vulkan GPU runtime setup.
+
 use std::path::Path;
 
 use anyhow::Result;
@@ -20,16 +22,10 @@ pub fn run(
 
     // A target binary that relaunched itself: the old process must be gone first.
     boxon_hle::modules::lifecycle::wait_for_previous();
-    if boxon_hle::is_vulkan_backend() {
-        #[cfg(windows)]
-        boxon_loader::before_threads_end(boxon_gpu_vk::unixgate::close);
-    }
+    boxon_loader::before_threads_end(boxon_gpu_vk::unixgate::close);
     let cfg = boxon_core::Config::load()?;
     // Resolved now: umem starts at the title's first GPU allocation, possibly in another directory.
     boxon_hle::set_gpu_selector(cfg.gpu.as_ref().map(|g| g.selector.clone()));
-    if !boxon_hle::is_vulkan_backend() {
-        boxon_hle::modules::xmem::register_page_gen_oracle();
-    }
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = boxon_loader::prepare(&original)?;
     // Large PE images can be hundreds of MiB: drop the raw copy immediately.
@@ -59,11 +55,7 @@ pub fn run(
 
     let images = cfg.cache_subdir("images")?;
     let shader_dir = cfg.cache_subdir("shaders")?;
-    if boxon_hle::is_vulkan_backend() {
-        boxon_hle::modules::vk_hle::d3d12x::use_shader_cache(shader_dir);
-    } else {
-        boxon_hle::modules::d3d12x::use_shader_cache(shader_dir);
-    }
+    boxon_hle::modules::vk_hle::d3d12x::use_shader_cache(shader_dir);
     let image = boxon_loader::load(&prepared, &images)?;
     drop(prepared);
     let image_size = image.info().size_of_image as usize;
@@ -170,18 +162,14 @@ pub fn run(
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
     boxon_hle::runtime::set_command_line(&format!("G:\\{exe_name}"), title_args);
-    if boxon_hle::is_vulkan_backend() {
-        show(&exe_name, image.bind_imports(&BvhHookResolver(&with_dlls), policy)?);
-    } else {
-        show(&exe_name, image.bind_imports(&with_dlls, policy)?);
-    }
+    show(&exe_name, image.bind_imports(&BvhHookResolver(&with_dlls), policy)?);
     #[cfg(windows)]
-    if execute && boxon_hle::is_vulkan_backend() {
+    if execute {
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { boxon_loader::write_sites::apply_asked(&image_name, image.base(), image_size) };
     }
     #[cfg(windows)]
-    if execute && boxon_hle::is_vulkan_backend() && boxon_hle::port_descriptors::on() {
+    if execute && boxon_hle::port_descriptors::on() {
         use boxon_loader::descriptor_sites::{
             Hooked, analyze_store_at, apply, cache_path_for, last_stub_range, load_cached_sites,
             save_cached_sites,
@@ -270,7 +258,7 @@ pub fn run(
         }
     }
     // Frame rate (`BOXON_FRAME_INTERVAL_MS`, off without it or overlay `fps_limit`):
-    // our frame clock ticks at that interval (`boxon-gpu`/`boxon-gpu-vk`), and
+    // our frame clock ticks at that interval (`boxon-gpu-vk`), and
     // profile-supplied frame-rate reads receive the matching rate (`BOXON_TITLE_FPS`
     // overrides it; `off` leaves the target alone).
     let fr_spec = profile

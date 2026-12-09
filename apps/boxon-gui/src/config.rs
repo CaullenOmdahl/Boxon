@@ -6,12 +6,19 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 /// Default runtime configuration shared across all discovered titles.
+///
+/// Vulkan is the sole graphics backend; legacy `backend = "..."` keys in saved TOML
+/// files are accepted for backward compatibility and normalized to `"vulkan"`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GlobalConfig {
     pub library_root: String,
     pub runtime_path: String,
     pub wine_path: String,
+    #[serde(
+        default = "default_vulkan_backend",
+        deserialize_with = "deserialize_vulkan_backend"
+    )]
     pub backend: String,
     pub console_profile: String,
     pub gpu_selector: String,
@@ -81,9 +88,13 @@ impl Default for GlobalConfig {
 }
 
 /// Optional per-title overrides layered over [`GlobalConfig`].
+///
+/// Legacy `backend = "..."` keys in saved override TOML files are accepted on read and
+/// ignored so Vulkan remains the sole backend.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TitleOverrideConfig {
+    #[serde(default, deserialize_with = "deserialize_ignored_backend", skip_serializing)]
     pub backend: Option<String>,
     pub console_profile: Option<String>,
     pub render_scale: Option<f32>,
@@ -123,6 +134,8 @@ pub struct EffectiveConfig {
 
 impl EffectiveConfig {
     /// Resolves effective runtime settings, letting non-empty per-title overrides win over global values.
+    ///
+    /// Always normalizes `backend` to `"vulkan"`.
     pub fn resolve(global: &GlobalConfig, per_title: Option<&TitleOverrideConfig>) -> Self {
         let ov = per_title.cloned().unwrap_or_default();
         let render_scale_auto = if ov.render_scale.is_some() {
@@ -131,7 +144,7 @@ impl EffectiveConfig {
             global.render_scale_auto
         };
         Self {
-            backend: ov.backend.unwrap_or_else(|| global.backend.clone()),
+            backend: default_vulkan_backend(),
             console_profile: ov
                 .console_profile
                 .unwrap_or_else(|| global.console_profile.clone()),
@@ -163,6 +176,7 @@ impl EffectiveConfig {
 /// Applies non-persistent per-launch overrides (Diagnostic / PortWatch modes) before writing `overlay.conf`.
 pub fn effective_overlay_config(global: &GlobalConfig, eff: &EffectiveConfig) -> GlobalConfig {
     let mut out = global.clone();
+    out.backend = default_vulkan_backend();
     if eff.launch_mode.eq_ignore_ascii_case("diagnostic") {
         out.mini_hud = "detailed".to_owned();
     } else if eff.launch_mode.eq_ignore_ascii_case("portwatch_rt_on")
@@ -183,6 +197,28 @@ pub fn effective_overlay_config(global: &GlobalConfig, eff: &EffectiveConfig) ->
         }
     }
     out
+}
+
+fn default_vulkan_backend() -> String {
+    "vulkan".to_owned()
+}
+
+fn deserialize_vulkan_backend<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _ = Option::<String>::deserialize(deserializer)?;
+    Ok(default_vulkan_backend())
+}
+
+fn deserialize_ignored_backend<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _ = Option::<String>::deserialize(deserializer)?;
+    Ok(None)
 }
 
 /// Loads [`GlobalConfig`] from TOML, returning defaults if the file is absent.
@@ -458,5 +494,30 @@ mod tests {
         let eff_on = EffectiveConfig::resolve(&global_off, None);
         let ov_on = effective_overlay_config(&global_off, &eff_on);
         assert!(ov_on.rt_enabled);
+    }
+
+    #[test]
+    fn legacy_d3d12_backend_toml_normalizes_to_vulkan() {
+        let dir = tempfile::tempdir().unwrap();
+        let global_path = dir.path().join("boxon-gui.toml");
+        std::fs::write(&global_path, "backend = \"d3d12\"\nfps_limit = 90\n").unwrap();
+        let loaded = load_global_config(&global_path).unwrap();
+        assert_eq!(loaded.backend, "vulkan");
+        assert_eq!(loaded.fps_limit, 90);
+
+        let titles_dir = dir.path().join("titles");
+        std::fs::create_dir_all(&titles_dir).unwrap();
+        std::fs::write(
+            titles_dir.join("CAFE2222.toml"),
+            "backend = \"d3d12\"\nfps_limit = 120\n",
+        )
+        .unwrap();
+        let ov = load_title_override(&titles_dir, "CAFE2222").unwrap();
+        assert_eq!(ov.backend, None);
+        assert_eq!(ov.fps_limit, Some(120));
+
+        let eff = EffectiveConfig::resolve(&loaded, Some(&ov));
+        assert_eq!(eff.backend, "vulkan");
+        assert_eq!(eff.fps_limit, 120);
     }
 }

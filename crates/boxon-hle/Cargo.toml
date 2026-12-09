@@ -9,7 +9,6 @@ publish.workspace = true
 
 [dependencies]
 boxon-core.workspace = true
-boxon-gpu.workspace = true
 boxon-gpu-vk = { workspace = true, features = ["vklive"] }
 boxon-loader.workspace = true
 boxon-pe.workspace = true
@@ -59,7 +58,7 @@ tempfile.workspace = true
 
 [features]
 # Debugging switches (scripted keys and the like).
-diagnostics = ["boxon-gpu/diagnostics", "boxon-gpu-vk/diagnostics", "boxon-loader/diagnostics", "dep:windows", "dep:windows-core"]
+diagnostics = ["boxon-gpu-vk/diagnostics", "boxon-loader/diagnostics", "dep:windows", "dep:windows-core"]
 
 [lints]
 workspace = true

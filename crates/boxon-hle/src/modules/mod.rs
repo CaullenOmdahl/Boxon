@@ -11,11 +11,8 @@
 #[cfg(windows)]
 pub mod apu;
 pub mod audio;
-pub mod d3d12x;
 pub mod display;
 pub mod dsp;
-#[cfg(windows)]
-pub mod dstorage;
 #[cfg(windows)]
 pub mod dualsense;
 #[cfg(windows)]
@@ -31,7 +28,6 @@ pub mod net;
 pub mod party;
 pub mod speech;
 pub mod storage;
-pub mod video;
 pub mod vk_hle;
 pub mod xasync;
 pub mod xg;
@@ -39,8 +35,6 @@ pub mod xgame;
 pub mod xgameruntime;
 pub mod xgamesave;
 pub mod xgameui;
-#[cfg(windows)]
-pub mod xmem;
 pub mod xnetworking;
 pub mod xpackage;
 pub mod xsapi;
@@ -51,16 +45,11 @@ pub mod xuser;
 use crate::HleModule;
 
 pub(crate) fn all() -> Vec<HleModule> {
-    let vulkan = crate::is_vulkan_backend();
     let mut all = vec![
         kernel::module(),
         xgameruntime::module(),
         gameinput::module(),
-        if vulkan {
-            vk_hle::d3d12x::module()
-        } else {
-            d3d12x::module()
-        },
+        vk_hle::d3d12x::module(),
         audio::module(),
         dsp::module(),
         xg::module(),
@@ -72,11 +61,7 @@ pub(crate) fn all() -> Vec<HleModule> {
     #[cfg(windows)]
     all.push(media::module());
     #[cfg(windows)]
-    all.push(if vulkan {
-        vk_hle::dstorage::module()
-    } else {
-        dstorage::module()
-    });
+    all.push(vk_hle::dstorage::module());
     #[cfg(windows)]
     all.push(files::module());
     #[cfg(windows)]
@@ -84,11 +69,7 @@ pub(crate) fn all() -> Vec<HleModule> {
     #[cfg(windows)]
     all.push(net::module());
     #[cfg(windows)]
-    all.push(if vulkan {
-        vk_hle::xmem::module()
-    } else {
-        xmem::module()
-    });
+    all.push(vk_hle::xmem::module());
     #[cfg(windows)]
     all.push(xsystem::module());
     all

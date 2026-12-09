@@ -680,7 +680,7 @@ pub struct LaunchPlan {
 }
 
 impl LaunchPlan {
-    /// Builds one-click shader-cache warm and execution commands for `exe_path`.
+    /// Builds one-click Vulkan shader-cache warm (`vk-store` or `boxon translate` fallback) and execution commands for `exe_path`.
     pub fn build_warm_and_run_commands(
         runtime: &RuntimePaths,
         exe_path: &Path,
@@ -811,7 +811,7 @@ impl LaunchPlan {
         }
 
         let mut base_env = vec![
-            ("BOXON_BACKEND".to_owned(), cfg.backend.clone()),
+            ("BOXON_BACKEND".to_owned(), "vulkan".to_owned()),
             ("BOXON_CONSOLE".to_owned(), console.to_owned()),
             ("BOXON_FPS_LIMIT".to_owned(), fps_limit.to_string()),
         ];
@@ -916,16 +916,14 @@ impl LaunchPlan {
                 }
                 env.push(("SteamAppId".to_owned(), "0".to_owned()));
             }
-            if cfg.backend.eq_ignore_ascii_case("vulkan") {
-                if std::env::var_os("BOXON_VKBACK").is_none() {
-                    env.push(("BOXON_VKBACK".to_owned(), "2".to_owned()));
-                }
-                if std::env::var_os("UMEM_LAZY_UNBIND").is_none() {
-                    env.push(("UMEM_LAZY_UNBIND".to_owned(), "0".to_owned()));
-                }
-                if let Some(ref umem_so) = runtime.umem_so {
-                    env.push(("BOXON_UMEM_SO".to_owned(), umem_so.display().to_string()));
-                }
+            if std::env::var_os("BOXON_VKBACK").is_none() {
+                env.push(("BOXON_VKBACK".to_owned(), "2".to_owned()));
+            }
+            if std::env::var_os("UMEM_LAZY_UNBIND").is_none() {
+                env.push(("UMEM_LAZY_UNBIND".to_owned(), "0".to_owned()));
+            }
+            if let Some(ref umem_so) = runtime.umem_so {
+                env.push(("BOXON_UMEM_SO".to_owned(), umem_so.display().to_string()));
             }
             if std::env::var_os("WINEDLLOVERRIDES").is_none() {
                 env.push((
@@ -945,8 +943,7 @@ impl LaunchPlan {
             }
         }
 
-        let use_vk_store =
-            cfg.backend.eq_ignore_ascii_case("vulkan") && runtime.vk_store_bin.is_some();
+        let use_vk_store = runtime.vk_store_bin.is_some();
 
         let (warm_cmd, warm_env) = if use_vk_store {
             let mut w_env = base_env;
@@ -997,61 +994,45 @@ impl LaunchPlan {
         };
 
         let mut pipeline_steps = Vec::new();
-        if let Some(sdir) = shaders_dir {
-            if cfg.backend.eq_ignore_ascii_case("vulkan") {
-                if let Some(ref vk_store) = runtime.vk_store_bin {
-                    let mut vk_env = vec![("BOXON_BACKEND".to_owned(), "vulkan".to_owned())];
-                    if !cfg.gpu_selector.is_empty() {
-                        vk_env.push(("BOXON_GPU".to_owned(), cfg.gpu_selector.clone()));
-                    }
-                    for (key, val) in &env {
-                        let keep = key.starts_with("BOXON_")
-                            || matches!(
-                                key.as_str(),
-                                "VKB_HW_RT" | "VKB_SHADER_STORE" | "VKB_TRANSLATE_DIR" | "VKB_DXIL_PROBE"
-                            );
-                        if keep && key != "BOXON_BACKEND" && key != "BOXON_GPU" {
-                            vk_env.push((key.clone(), val.clone()));
-                        }
-                    }
-                    let vk_store_str = vk_store.display().to_string();
-                    let sdir_str = sdir.display().to_string();
-                    pipeline_steps.push(PipelineWarmStep {
-                        label: "Scanning game shaders".to_owned(),
-                        cmd: vec![vk_store_str.clone(), "seed-game".to_owned(), sdir_str],
-                        env: vk_env.clone(),
-                    });
-                    pipeline_steps.push(PipelineWarmStep {
-                        label: "Translating Vulkan shaders".to_owned(),
-                        cmd: vec![vk_store_str.clone(), "warm".to_owned()],
-                        env: vk_env.clone(),
-                    });
-                    pipeline_steps.push(PipelineWarmStep {
-                        label: "Baking Vulkan compute pipelines".to_owned(),
-                        cmd: vec![vk_store_str.clone(), "bake-compute".to_owned()],
-                        env: vk_env.clone(),
-                    });
-                    pipeline_steps.push(PipelineWarmStep {
-                        label: "Baking Vulkan graphics & compute pipelines".to_owned(),
-                        cmd: vec![vk_store_str, "bake-pipelines".to_owned()],
-                        env: vk_env,
-                    });
-                }
-            } else if cfg.backend.eq_ignore_ascii_case("d3d12") {
-                let mut d3d_cmd = wine_prefix;
-                d3d_cmd.push("warm".to_owned());
-                d3d_cmd.push("--used".to_owned());
-                d3d_cmd.push(path_for(sdir));
-                if !cfg.cache_dir.is_empty() {
-                    d3d_cmd.push("--shader-cache-dir".to_owned());
-                    d3d_cmd.push(path_for(Path::new(&cfg.cache_dir)));
-                }
-                pipeline_steps.push(PipelineWarmStep {
-                    label: "Preloading D3D12 pipelines".to_owned(),
-                    cmd: d3d_cmd,
-                    env: env.clone(),
-                });
+        if let Some(sdir) = shaders_dir
+            && let Some(ref vk_store) = runtime.vk_store_bin
+        {
+            let mut vk_env = vec![("BOXON_BACKEND".to_owned(), "vulkan".to_owned())];
+            if !cfg.gpu_selector.is_empty() {
+                vk_env.push(("BOXON_GPU".to_owned(), cfg.gpu_selector.clone()));
             }
+            for (key, val) in &env {
+                let keep = key.starts_with("BOXON_")
+                    || matches!(
+                        key.as_str(),
+                        "VKB_HW_RT" | "VKB_SHADER_STORE" | "VKB_TRANSLATE_DIR" | "VKB_DXIL_PROBE"
+                    );
+                if keep && key != "BOXON_BACKEND" && key != "BOXON_GPU" {
+                    vk_env.push((key.clone(), val.clone()));
+                }
+            }
+            let vk_store_str = vk_store.display().to_string();
+            let sdir_str = sdir.display().to_string();
+            pipeline_steps.push(PipelineWarmStep {
+                label: "Scanning game shaders".to_owned(),
+                cmd: vec![vk_store_str.clone(), "seed-game".to_owned(), sdir_str],
+                env: vk_env.clone(),
+            });
+            pipeline_steps.push(PipelineWarmStep {
+                label: "Translating Vulkan shaders".to_owned(),
+                cmd: vec![vk_store_str.clone(), "warm".to_owned()],
+                env: vk_env.clone(),
+            });
+            pipeline_steps.push(PipelineWarmStep {
+                label: "Baking Vulkan compute pipelines".to_owned(),
+                cmd: vec![vk_store_str.clone(), "bake-compute".to_owned()],
+                env: vk_env.clone(),
+            });
+            pipeline_steps.push(PipelineWarmStep {
+                label: "Baking Vulkan graphics & compute pipelines".to_owned(),
+                cmd: vec![vk_store_str, "bake-pipelines".to_owned()],
+                env: vk_env,
+            });
         }
 
         Self {
@@ -1499,21 +1480,6 @@ mod tests {
                 "bake-pipelines"
             ]
         );
-
-        let d3d_global = crate::config::GlobalConfig {
-            backend: "d3d12".to_owned(),
-            ..global.clone()
-        };
-        let d3d_cfg = EffectiveConfig::resolve(&d3d_global, None);
-        let d3d_plan = LaunchPlan::build_warm_and_run_commands(
-            &rt,
-            Path::new("/path/to/game.exe"),
-            Some(Path::new("/path/to/shaders")),
-            &d3d_cfg,
-        );
-        assert_eq!(d3d_plan.pipeline_steps.len(), 1);
-        assert!(d3d_plan.pipeline_steps[0].cmd.contains(&"warm".to_owned()));
-        assert!(d3d_plan.pipeline_steps[0].cmd.contains(&"--used".to_owned()));
 
         let env_get = |list: &[(String, String)], key: &str| -> Option<String> {
             list.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())

@@ -1,6 +1,6 @@
 [package]
 name = "boxon-gpu-vk"
-description = "D3D12.X command streams and GPU memory, translated onto host D3D12."
+description = "D3D12.X command streams and GPU memory, translated onto host Vulkan via vkback."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -27,7 +27,7 @@ tempfile.workspace = true
 umem = { path = "../../greenfield/umem" }
 
 [features]
-# Live vkback transport/plumbing needed by BOXON_BACKEND=vulkan in release builds.
+# Live vkback transport/plumbing in release builds.
 vklive = []
 # Debugging switches (frame capture, the host debug layer, per-draw data).
 diagnostics = ["vklive"]
