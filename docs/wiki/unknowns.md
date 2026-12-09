@@ -10,25 +10,17 @@ Tracks unresolved defects with verified observations, ruled-out hypotheses (do n
 
 ---
 
-## U1 — Persistent Character Mouth / Jaw Deformation (`#207`, `#154`)
+## U1 — Character Mouth / Jaw Deformation (`#207`, `#154`) — **RESOLVED (T3 Verified)**
 
-- **Observed Symptom:** Character mouth/jaw is stuck in a smooth, intact "O"-shaped open pose (no polygon tearing or NaN spikes — clean mesh, wrong facial rig/blendshape/jaw pose) on live `series-x` monitor validation (`eefd629`, `6c81f57`).
-- **Verified Fixes Already Landed (Keep):**
-  1. `halves::find` now uses `ir::operand_reads`, handles `v_fma_mix*` (`opsel_hi` checked before `ends_with("_f16")`), wave broadcasts/permutes, SDWA `src_sel <= 5`, and float-modifier disqualification (`b78f9a3`, `6c81f57`).
+- **Observed Symptom (Historical):** Character mouth/jaw was stuck in a smooth, intact "O"-shaped open pose on live `series-x` monitor validation (`eefd629`, `6c81f57`).
+- **Resolution (T3 Verified):**
+  1. `halves::find` uses `ir::operand_reads`, handles `v_fma_mix*` (`opsel_hi` checked before `ends_with("_f16")`), wave broadcasts/permutes, SDWA `src_sel <= 5`, and float-modifier disqualification (`b78f9a3`, `6c81f57`).
   2. `fmt::raw_u16_twin` excludes `_UNORM`/`_SNORM`; `SLOT_STRIDES` bit 28 (`VIEW_RAW_TWIN`) branches `half_views` loads to `bufferLoad.f32` + `legacyF32ToF16` for normalized formats (`6c81f57`).
-  3. Surgical same-entry buffer-UAV coherency across `s_barrier` restored in `lower.rs` (`6c81f57`).
-  4. **Pre-Slice T1 Lowering & Bridge Correctness Fixes:** `v_pk_fmac_f16` inline/literal constants (`fmac_half`), `v_fmac_f16`/`v_mac_f16` `src2` `abs`/`neg` modifiers, `slot_word`/`heap_slot` resolution for `Phi`/`Select`/`Fetched`/`Lanes`/`LanePhi`, `d16` typed buffer/image `.i32` branching (`count == 1..=4`), `ResourceHeap` + `image_with_sampler` `0x4000` coherency, `vkback-bridge` `OP_UNVIEW` `c.a[2] & 1` parity, and `slots.rs` `MissAct::Stale` guard (`boxon-vkshader` `282/282`, `vk-store warm` `0` failed, `0` live errors). Keep `f16_operand` low-half-only per upstream PR #637.
-- **Ruled-Out Hypotheses (Do Not Repeat):**
-  - *Disabling `BOXON_HALF_VIEWS=0` globally:* Tested (`BOXON_HALF_VIEWS=0 BOXON_GROUP_SYNC=0 BOXON_SHADER_OPT=0 BOXON_COHERENT_VIEWS=all`); blows out HDR exposure/tonemapping to solid white, proving `half_views` is required.
-  - *Loop 4 `Wave32` heuristic (`pipejob.rs`):* Audited all 398 CS shaders in DB matching `min == 0 && heuristic_max == 32`; all have `threads <= 32` and zero `SubgroupSize` reads.
-  - *Loop 7 `descjob` 48B / `ZeroStride` / `BufJob::kind: u8`:* Verified exact parity on `SLOT_STRIDES`, `VIEW_ADDRESSES`, and `RAW_TWIN`.
-  - *Splicing `OpDecorate NonWritable` in `vkback/src/coherent.rs` (`VKB_PCACHE_OFF=1`):* Tested live on monitor 1 (`shot-1.png` front-facing close-up); "O"-mouth pose persisted identically, ruling out `NonWritable` alone as the sole cause.
-  - *Pre-Slice T1 lowering batch (`v_pk_fmac_f16`, `v_fmac_f16` `src2`, `slot_word` `Phi`, `d16` `.i32`, `ResourceHeap`+image `0x4000`):* Rebuilt + re-warmed (`tr-fc2b8ef47490a8f1.sqlite`, `0` failed) and tested live on monitor 1 (`series-x`, `--rt-off`); mouth issue still persisted live. Do not re-suspect these lowered paths; focus `#207` diagnosis on end-to-end pipeline comparison once `#185`–`#190` shortens the pipeline.
-- **Active Hypotheses & Discriminating Probes:**
-
-| Hypothesis / Defect | Tier | Cheapest Discriminating Test | Status |
-| :--- | :--- | :--- | :--- |
-| **Isolate facial-rig / blendshape CS & MS hash** | **T0** | After `#185`–`#190` shortens the pipeline, compare desired vs current output end-to-end on the exact facial morph/skinning dispatch & bound descriptors. | **Next probe after refactor (upgrades T0 → T2)** |
+  3. Non-`d16` typed integer branching (`VIEW_INTEGER`/`VIEW_SIGNED`), `bufview::exact_texel` `texel_align`, and `debug_ops(true)` `aside_join` flush (`e0a7435`).
+  4. **Final Root Cause Fix (`2d5352d`):** In `coherency.rs`, `s_barrier` compute shaders with both buffer UAV writes and reads now mark all `buf_written` and `buf_read` buffer UAVs coherent across aliased table slots (plus `heap_written`), and in `buffer.rs`, coherent `VIEW_RAW_TWIN` `half_view` typed UAV loads route through binding-5 `rawBufferLoad.f32` (`RWByteAddressBuffer`, `emit_coherent_raw_half_load`), bypassing RADV's typed texel L0/L1 barrier coherency hazard (`0aa7934094794dbfa434f553d66c3037` validated with `spirv-val`, `spirv-dis` confirmed `OpLoad ... MakePointerVisible|NonPrivatePointer` on Binding 5, and live monitor-1 run confirmed mouth fixed).
+- **Ruled-Out Hypotheses (Historical Reference):**
+  - *Disabling `BOXON_HALF_VIEWS=0` globally:* Blows out HDR exposure/tonemapping to solid white, proving `half_views` is required.
+  - *Splicing `OpDecorate NonWritable` in `vkback/src/coherent.rs` alone:* Ruled out live because `find_coherent` missed aliased table UAVs and typed `OpImageRead` texel loads remained on RADV's texel cache across `s_barrier`.
 
 ---
 
