@@ -736,6 +736,17 @@ impl Memory {
             }
         }
         let mut st = self.lock_state();
+        if res.is_ok() {
+            for (&ms, m) in st.maps.range_mut(..e).rev() {
+                let me = ms + m.len as usize;
+                if me <= s {
+                    break;
+                }
+                if m.cpu && ms >= s && me <= e {
+                    m.prot = prot;
+                }
+            }
+        }
         self.unclaim(&mut st, claim);
         res
     }
@@ -850,7 +861,7 @@ mod tests {
     fn record_dummy_map(st: &mut State, addr: usize, len: u64, block: u64, chunk: u32, chunk_off: u64) {
         st.maps.insert(
             addr,
-            crate::Mapping { len, block, recs: Vec::new(), chunk, chunk_off, run: len, cpu: true },
+            crate::Mapping { len, block, recs: Vec::new(), chunk, chunk_off, run: len, cpu: true, prot: Prot::ReadWrite },
         );
     }
 

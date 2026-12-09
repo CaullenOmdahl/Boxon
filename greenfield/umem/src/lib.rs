@@ -306,7 +306,7 @@ struct PoolState { block: u64, kind: Kind, size: u64, chunk_size: u64, backing: 
 /// `cpu`: the range is mapped for the CPU too (`map_fd` at its title address); false: a GPU-only view
 /// ([`Memory::pool_view_gpu_only`]), bound on the GPU with nothing mapped for the CPU (the caller's
 /// reservation stays as it was).
-struct Mapping { len: u64, block: u64, recs: Vec<(u32, u64, u64)>, chunk: u32, chunk_off: u64, run: u64, cpu: bool }
+struct Mapping { len: u64, block: u64, recs: Vec<(u32, u64, u64)>, chunk: u32, chunk_off: u64, run: u64, cpu: bool, prot: Prot }
 
 /// `UMEM_LAZY_UNBIND`: a title range unviewed but still bound on the GPU (`State::stale`, by start).
 #[derive(Clone)]
@@ -724,6 +724,18 @@ impl Memory {
         }
     }
 
+    /// Returns retired [`DeadPiece`](binds::DeadPiece) slices to their chunks once all three
+    /// timelines have completed (`#194`, `O5`), freeing emptied chunks under `O7`.
+    #[allow(dead_code)]
+    pub(crate) fn reap_pieces(&self, st: &mut State) {
+        let ready = self.take_reaped_pieces();
+        for (id, off, len) in ready {
+            if st.chunks.contains_key(&id) {
+                unsafe { self.free_piece(st, id, off, len) };
+            }
+        }
+    }
+
     unsafe fn free_piece(&self, st: &mut State, id: u32, off: u64, len: u64) {
         self.unbind_stale(st, id, off, off + len);
         let c = st.chunks.get_mut(&id).unwrap();
@@ -799,7 +811,7 @@ impl Memory {
             let _q = crate::span!("book queue_bind");
             self.queue_bind(st, start, len, mem, chunk_off, overwrite)?;
         }
-        st.maps.insert(start, Mapping { len, block, recs, chunk, chunk_off, run, cpu });
+        st.maps.insert(start, Mapping { len, block, recs, chunk, chunk_off, run, cpu, prot: Prot::ReadWrite });
         st.stats.maps_entered += 1;
         self.map_gen.fetch_add(1, std::sync::atomic::Ordering::Release);
         if update_runs {
@@ -853,9 +865,15 @@ impl Memory {
             if ms < s {
                 left_ms = Some(ms);
                 self.insert_mapping_with(st, ms, (s - ms) as u64, m.block, m.chunk, m.chunk_off, false, m.cpu, false, update_runs)?;
+                if m.prot != Prot::ReadWrite {
+                    st.maps.get_mut(&ms).unwrap().prot = m.prot;
+                }
             }
             if me > e {
                 self.insert_mapping_with(st, e, (me - e) as u64, m.block, m.chunk, m.chunk_off + (e - ms) as u64, false, m.cpu, false, update_runs)?;
+                if m.prot != Prot::ReadWrite {
+                    st.maps.get_mut(&e).unwrap().prot = m.prot;
+                }
             }
         }
         if !removed.is_empty() {

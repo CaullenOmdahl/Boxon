@@ -88,6 +88,7 @@ pub mod notes;
 pub mod landing;
 mod pipewait;
 mod imgmake;
+mod pins;
 mod imgpool;
 mod xlate;
 pub mod shaderstore;
@@ -472,6 +473,7 @@ pub struct VulkanBackend {
     pub(crate) zero_buf: Option<Buf>,
     pub(crate) strides: Option<Buf>,
     pub(crate) buffers: HashMap<u64, (u64, u64)>,
+    pub(crate) pins: pins::DirectBufferPins,
     pub(crate) gone_ids: HashSet<u64>,
     /// slot address -> title address of the buffer view there.
     pub(crate) view_addr: slotcache::Paged<u64>,

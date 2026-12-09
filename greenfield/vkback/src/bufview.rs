@@ -375,6 +375,7 @@ impl VulkanBackend {
             return false;
         }
         self.non_null_slots.insert(index);
+        self.pins.set_slot_pin(index, Some((addr, len)));
         let entry_opt = st.and_then(|_| (va != 0 || entry != 0 || had_buf).then_some(entry));
         let job = descjob::BufJob { index, kind: kind as u8, cbv, twin, addr, len, texel, entry: entry_opt, clear_img: false };
         let made = self.run_job(descjob::Job::Buf(job), now);

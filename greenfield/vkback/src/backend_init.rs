@@ -165,6 +165,7 @@ impl VulkanBackend {
                 zero_buf: None,
                 strides: None,
                 buffers: HashMap::new(),
+                pins: crate::pins::DirectBufferPins::default(),
                 gone_ids: HashSet::new(),
                 view_addr: Default::default(),
                 mem_base: RAW_TWIN - flatviews::SLOTS - 1,
@@ -696,6 +697,7 @@ impl VulkanBackend {
                             freed_arena = true;
                         }
                     } else {
+                        self.pins.unpin_linear_image(i.image);
                         unsafe {
                             self.d.dev.destroy_image(i.image, None);
                             if i.mem != vk::DeviceMemory::null() {

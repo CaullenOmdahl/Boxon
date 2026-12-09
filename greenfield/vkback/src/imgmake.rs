@@ -367,6 +367,9 @@ impl VulkanBackend {
                 d.dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::HOST, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[], &[], &[b]);
             })?;
             self.count_tiling(&info);
+            // INVARIANT (#194): Linear-in-place textures bind raw `umem` `VkDeviceMemory` directly
+            // without sparse `Window` indirection; keep hard-pinned until `retire()`/`Drop` destroys `image`.
+            self.pins.pin_linear_image(image, address, req.size);
             // The memory is umem's: never freed with the image (a null memory frees nothing).
             Ok(Some(Img { image, mem: vk::DeviceMemory::null(), desc: *desc, fmt, bpp, layers: 1, mips: 1, depth: false, base: 0 }))
         }

@@ -104,6 +104,8 @@ pub(crate) struct Order {
     outbox: Mutex<VecDeque<Batch>>,
     /// Chunks freed once their unbinding flush and reader work completed (`bury` / `reap`).
     pub(crate) graveyard: Mutex<Vec<Dead>>,
+    /// Suballocation slices awaiting timeline + reader + async retirement before returning to `Chunk::free` (`O5`, `#194`).
+    pub(crate) piece_graveyard: Mutex<Vec<DeadPiece>>,
     /// Held while a flush's vkQueueBindSparse runs: the sparse queue's external synchronisation,
     /// and the number order of the calls.
     sending: Mutex<()>,
@@ -132,6 +134,24 @@ pub(crate) struct Dead {
     pub(crate) handle: crate::os::OsHandle,
     pub(crate) buffer: vk::Buffer,
     pub(crate) memory: vk::DeviceMemory,
+}
+
+/// A suballocated chunk slice awaiting sparse-bind + reader + async retirement before its byte
+/// range returns to [`Chunk::free`](crate::pool::Chunk) (`#194`, `O5`).
+pub(crate) struct DeadPiece {
+    pub(crate) after: u64,
+    pub(crate) reader_after: u64,
+    pub(crate) async_after: u64,
+    pub(crate) chunk: u32,
+    pub(crate) off: u64,
+    pub(crate) len: u64,
+}
+
+/// Returns `true` once a buried piece has cleared the sparse-bind, primary-reader, and
+/// async-compute timelines (`#194`, `O5`).
+#[inline(always)]
+pub(crate) fn piece_ready(p: &DeadPiece, tl_done: u64, reader_done: u64, async_done: u64) -> bool {
+    p.after <= tl_done && p.reader_after <= reader_done && p.async_after <= async_done
 }
 
 /// Sends the flushes a mapping operation prepared when it returns (`Memory::send_after`).
@@ -178,6 +198,7 @@ impl Order {
             pending: Mutex::new(PendingBinds::default()),
             outbox: Mutex::new(VecDeque::new()),
             graveyard: Mutex::new(Vec::new()),
+            piece_graveyard: Mutex::new(Vec::new()),
             sending: Mutex::new(()),
             reader: 0.into(),
             reader_submitted: 0.into(),
@@ -699,11 +720,86 @@ impl Memory {
         }
     }
 
+    /// Records a suballocated slice `(chunk, off, len)` so its bytes re-enter `Chunk::free` only
+    /// after pending unbinds/rebinds and all reserved reader + async submissions complete (`#194`, `O5`).
+    #[allow(dead_code)]
+    pub(crate) fn bury_piece(&self, chunk: u32, off: u64, len: u64) {
+        let o = self.order();
+        let after = {
+            let mut pb = crate::lockwait::lock(&o.pending).unwrap();
+            let (prepare_now, after) = bury_action(
+                pb.pending.is_empty(),
+                o.sender.get().is_some(),
+                o.taken.load(Ordering::Acquire),
+            );
+            if !pb.pending.is_empty() {
+                pb.pending_needs_reader_wait = true;
+            }
+            if prepare_now {
+                self.prepare_locked(&mut pb, false);
+            }
+            after
+        };
+        let reader_after = o.reader_reserved.load(Ordering::Acquire);
+        let async_after = o
+            .async_reserved
+            .load(Ordering::Acquire)
+            .max(o.async_submitted.load(Ordering::Acquire));
+        crate::lockwait::lock(&o.piece_graveyard).unwrap().push(DeadPiece {
+            after,
+            reader_after,
+            async_after,
+            chunk,
+            off,
+            len,
+        });
+    }
+
+    /// Drains all retired [`DeadPiece`] slices whose timelines have completed without holding
+    /// `Memory::state`, returning `(chunk, off, len)` for `reap_pieces`.
+    #[allow(dead_code)]
+    pub(crate) fn take_reaped_pieces(&self) -> Vec<(u32, u64, u64)> {
+        let o = self.order();
+        if crate::lockwait::lock(&o.piece_graveyard).unwrap().is_empty() {
+            return Vec::new();
+        }
+        let tl_done = unsafe { self.device.get_semaphore_counter_value(o.tl) }.unwrap_or(0);
+        let reader = o.reader.load(Ordering::Acquire);
+        let reader_done = if reader == 0 {
+            u64::MAX
+        } else {
+            unsafe { self.device.get_semaphore_counter_value(<vk::Semaphore as vk::Handle>::from_raw(reader)) }
+                .unwrap_or(0)
+        };
+        let async_reader = o.async_reader.load(Ordering::Acquire);
+        let async_done = if async_reader == 0 {
+            u64::MAX
+        } else {
+            unsafe {
+                self.device.get_semaphore_counter_value(<vk::Semaphore as vk::Handle>::from_raw(async_reader))
+            }
+            .unwrap_or(0)
+        };
+        let mut g = crate::lockwait::lock(&o.piece_graveyard).unwrap();
+        let mut ready = Vec::new();
+        let mut i = 0;
+        while i < g.len() {
+            if !piece_ready(&g[i], tl_done, reader_done, async_done) {
+                i += 1;
+                continue;
+            }
+            let p = g.swap_remove(i);
+            ready.push((p.chunk, p.off, p.len));
+        }
+        ready
+    }
+
     /// Chunks whose memory is kept for the GPU (`bury`), not freed yet (tests, diagnostics).
     pub fn buried(&self) -> usize { crate::lockwait::lock(&self.order().graveyard).unwrap().len() }
 
     /// Teardown: everything buried is freed (the device is idle).
     pub(crate) unsafe fn reap_all(&self) {
+        crate::lockwait::lock(&self.order().piece_graveyard).unwrap().clear();
         let drained: Vec<Dead> = std::mem::take(&mut *crate::lockwait::lock(&self.order().graveyard).unwrap());
         for d in drained {
             self.device.destroy_buffer(d.buffer, None);
@@ -792,7 +888,7 @@ mod tests {
     }
 
     fn order() -> Order {
-        Order { tl: vk::Semaphore::null(), queued: 0.into(), taken: 0.into(), dirty: false.into(), pending: Mutex::new(PendingBinds::default()), outbox: Mutex::new(VecDeque::new()), graveyard: Mutex::new(Vec::new()), sending: Mutex::new(()), reader: 0.into(), reader_submitted: 0.into(), async_reader: 0.into(), async_submitted: 0.into(), async_reserved: 0.into(), reader_reserved: 0.into(), sender: Default::default() }
+        Order { tl: vk::Semaphore::null(), queued: 0.into(), taken: 0.into(), dirty: false.into(), pending: Mutex::new(PendingBinds::default()), outbox: Mutex::new(VecDeque::new()), graveyard: Mutex::new(Vec::new()), piece_graveyard: Mutex::new(Vec::new()), sending: Mutex::new(()), reader: 0.into(), reader_submitted: 0.into(), async_reader: 0.into(), async_submitted: 0.into(), async_reserved: 0.into(), reader_reserved: 0.into(), sender: Default::default() }
     }
 
     /// The interleaving of a flush on one thread (binds queued, the flush's call, its publish) with a
@@ -929,5 +1025,17 @@ mod tests {
             .max(o.async_submitted.load(Ordering::Acquire));
         assert_eq!(main_after, 4, "bury must see main reserved serial");
         assert_eq!(async_after, 9, "bury must see reserved async serial before worker submits");
+    }
+
+    #[test]
+    fn dead_piece_waits_for_all_three_timelines() {
+        let piece = DeadPiece { after: 5, reader_after: 10, async_after: 3, chunk: 1, off: 0x1000, len: 0x1_0000 };
+        // Blocked if any one of tl_done, reader_done, or async_done lags behind.
+        assert!(!piece_ready(&piece, 4, 10, 3), "tl_done lagging must keep piece buried");
+        assert!(!piece_ready(&piece, 5, 9, 3), "reader_done lagging must keep piece buried");
+        assert!(!piece_ready(&piece, 5, 10, 2), "async_done lagging must keep piece buried");
+        // Ready only once all three timelines have reached or passed the piece's serials.
+        assert!(piece_ready(&piece, 5, 10, 3));
+        assert!(piece_ready(&piece, 9, 12, 7));
     }
 }

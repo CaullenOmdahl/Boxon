@@ -506,6 +506,7 @@ impl Drop for VulkanBackend {
                     self.d.dev.destroy_image_view(v, None);
                 }
                 if let Some(i) = img {
+                    self.pins.unpin_linear_image(i.image);
                     self.d.dev.destroy_image(i.image, None);
                     self.d.dev.free_memory(i.mem, None);
                 }
@@ -515,6 +516,7 @@ impl Drop for VulkanBackend {
                 self.d.dev.destroy_image_view(v, None);
             }
             for (_, i) in self.images.drain() {
+                self.pins.unpin_linear_image(i.image);
                 self.d.dev.destroy_image(i.image, None);
                 self.d.dev.free_memory(i.mem, None);
             }
