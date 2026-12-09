@@ -15,11 +15,21 @@ boxon-hle.workspace = true
 boxon-gpu-vk = { workspace = true, features = ["vklive"] }
 boxon-vkshader = { path = "../../greenfield/vkshader", features = ["host"] }
 boxon-game.workspace = true
+boxon-plugins.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
 memchr.workspace = true
 clap.workspace = true
+serde_json = "1"
+tempfile.workspace = true
+tracing.workspace = true
 walkdir.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+] }
 
 [features]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,

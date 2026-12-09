@@ -11,7 +11,9 @@ boxon-core.workspace = true
 boxon-formats.workspace = true
 boxon-game.workspace = true
 boxon-hle.workspace = true
+boxon-plugins.workspace = true
 anyhow.workspace = true
+semver = { version = "1.0.28", features = ["serde"] }
 serde.workspace = true
 serde_json = "1"
 tauri = { version = "2", features = [] }

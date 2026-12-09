@@ -1,4 +1,18 @@
 //! Tauri v2 backend commands, background launch/warm orchestration, and persistent state.
+//!
+//! # Ownership & Threading
+//! [`AppState`] holds persistent configuration, discovered library entries, and GPU hardware
+//! reports behind `Mutex` guards, alongside `Arc`-wrapped [`LaunchStatus`], [`LaunchController`],
+//! [`WarmProgress`], and bounded `session_logs` shared between Tauri IPC handlers and detached
+//! warm/launch worker threads.
+//!
+//! # Dataflow
+//! 1. [`get_bootstrap`] snapshots [`AppState`] for initial webview hydration.
+//! 2. [`launch_title`] resolves [`EffectiveConfig`], writes `overlay.conf`, resolves the per-title
+//!    XMP `plugins.lock.json` via [`crate::plugins::resolve_launch_plugin_plan`], builds a
+//!    [`LaunchPlan`], and spawns a background thread that runs offline shader/pipeline preparation
+//!    followed by `boxon run` while emitting `warm-progress`, `launch-status`, `session-log`, and
+//!    `notice` Tauri events.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -408,9 +422,23 @@ pub fn launch_title(
         let _ = std::fs::remove_file(dir.join("shot.req"));
         let _ = std::fs::remove_file(dir.join("shot.trace"));
     }
+    let plugin_store = crate::plugins::plugin_store_for_data_dir(&eff.data_dir)?;
+    let (plugin_plan_path, plugin_lockfile) = crate::plugins::resolve_launch_plugin_plan(
+        &plugin_store,
+        &entry.title_id,
+        (!entry.version.trim().is_empty()).then_some(entry.version.as_str()),
+    )
+    .map_err(|e| format!("Mod resolution failed for {}: {e}", entry.display_name))?;
+
     let scan_dir = resolve_shader_scan_dir(&entry.root_dir);
     let shaders_opt = warm_first.then_some(scan_dir.as_path());
-    let mut plan = LaunchPlan::build_warm_and_run_commands(&runtime, &exe, shaders_opt, &eff);
+    let mut plan = LaunchPlan::build_launch_plan(
+        &runtime,
+        &exe,
+        shaders_opt,
+        &eff,
+        plugin_plan_path.as_deref(),
+    );
 
     let launch_state = Arc::clone(&state.launch_state);
     let ctrl = Arc::clone(&state.launch_ctrl);
@@ -446,6 +474,19 @@ pub fn launch_title(
         &app,
         &format!("[boxon] cmd: {}", plan.run_cmd.join(" ")),
     );
+    if plugin_lockfile.plugins.is_empty() {
+        push_session_log(&session_logs, &app, "[boxon] plugins: VANILLA");
+    } else {
+        push_session_log(
+            &session_logs,
+            &app,
+            &format!(
+                "[boxon] plugins: MODDED ({} active, state={})",
+                plugin_lockfile.plugins.len(),
+                &plugin_lockfile.state_sha256[..12]
+            ),
+        );
+    }
     if already_seeded {
         push_session_log(
             &session_logs,
@@ -1022,7 +1063,19 @@ fn default_data_dir() -> PathBuf {
             .join("boxon")
             .join("saves");
     }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        return PathBuf::from(local).join("Boxon").join("data");
+    }
     PathBuf::from(".boxon-saves")
+}
+
+pub(crate) fn resolve_data_dir(custom: &str) -> PathBuf {
+    let trimmed = custom.trim();
+    if trimmed.is_empty() {
+        default_data_dir()
+    } else {
+        PathBuf::from(trimmed)
+    }
 }
 
 fn default_cache_dir() -> PathBuf {
@@ -1405,7 +1458,7 @@ mod tests {
         assert_eq!(plan.pipeline_steps[0].cmd, vec!["vk-store", "bake-pipelines"]);
 
         clear_all_warm_stamps(&cfg_dir);
-        assert!(!is_warm_stamp_current(&cfg_dir, "GTA6", &stamp));
+        assert!(!is_warm_stamp_current(&cfg_dir, "test-title", &stamp));
     }
 
     #[test]

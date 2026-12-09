@@ -40,6 +40,7 @@ boxon-gpu-vk = { path = "crates/boxon-gpu-vk" }
 boxon-formats = { path = "crates/boxon-formats" }
 boxon-pipeline = { path = "crates/boxon-pipeline" }
 boxon-game = { path = "crates/boxon-game" }
+boxon-plugins = { path = "crates/boxon-plugins" }
 
 # External crates
 anyhow = "1.0.104"

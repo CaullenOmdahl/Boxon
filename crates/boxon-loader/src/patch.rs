@@ -1,4 +1,11 @@
-//! Debugging aid: writing over a mapped image's code before it runs.
+//! Pre-execution code patching over a mapped PE image on Windows.
+//!
+//! ## Ownership, Threading, and Dataflow
+//! [`LoadedImage::write_code`] borrows an already-mapped [`LoadedImage`] on the loader setup
+//! thread before target code runs, verifies via `VirtualQuery` that the target RVA span lies
+//! inside a single committed executable region owned by the image, temporarily switches page
+//! protection to `PAGE_EXECUTE_READWRITE`, copies the replacement bytes, restores the original
+//! protection, and flushes the process instruction cache.
 
 use std::ffi::c_void;
 

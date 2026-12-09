@@ -5,9 +5,14 @@
 //!
 //! Each instrumented store becomes a jump to a generated stub that executes
 //! the store, checks whether the destination lies in the heap described by
-//! [`Marks`], marks the corresponding slot(s) and 4 KiB chunk(s), and jumps
+//! `Marks`, marks the corresponding slot(s) and 4 KiB chunk(s), and jumps
 //! back. Every general-purpose register is preserved; flags may be clobbered
 //! (callers supply windows whose trailing instructions reset flags before use).
+//!
+//! ## Ownership, Threading, and Dataflow
+//! Caller-owned site lists and cache files are analyzed on the loader thread into immutable machine
+//! code stubs before concurrent target threads execute instrumented descriptor stores against the
+//! shared `Marks` byte maps.
 //!
 //! Zero target binary RVAs or `.text` byte slices live here; site descriptors
 //! are supplied by the caller (for example from an external `TitleProfile`),

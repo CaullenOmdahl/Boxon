@@ -1,0 +1,26 @@
+[package]
+name = "boxon-plugins"
+description = "XMP v1.0 plugin manifest, archive reader/writer, binary linter, declarative patch engine, store, and lockfile resolver."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+crc32fast = "1.5.6"
+memchr.workspace = true
+miniz_oxide.workspace = true
+object = { workspace = true, features = ["elf"] }
+semver = { version = "1.0.28", features = ["serde"] }
+serde.workspace = true
+serde_json = "1"
+sha2 = "0.10.9"
+tempfile.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+walkdir.workspace = true
+
+[lints]
+workspace = true

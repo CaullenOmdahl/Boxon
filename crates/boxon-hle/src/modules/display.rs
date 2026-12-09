@@ -1,5 +1,13 @@
 //! The display and what the system shell does for a title: HDR mode, screen
 //! timeout deferrals, launching URIs, screenshots.
+//!
+//! ## Ownership, Threading, and Dataflow
+//! Static COM-style runtime singletons ([`HDR_OBJECT`], [`SHELL_OBJECT`], [`CAPTURE_OBJECT`])
+//! answer `QueryApiImpl` queries from any title thread without heap allocation. Process-wide HDR
+//! capability overrides (`HDR_OVERRIDE`) sit behind a poison-safe `Mutex` so plugins can configure
+//! [`set_hdr_override`] on startup or from host callbacks while concurrent title threads invoke
+//! `XDisplayTryEnableHdrMode` (`try_enable_hdr`, slot `0x20`), writing `XDisplayHdrModeInfo` into
+//! caller-owned buffers when enabled or falling back to default SDR mode when `None`.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{c_char, c_void};
@@ -10,13 +18,14 @@ use super::xgameruntime::{
     Guid, HRESULT, Interface, Methods, NOT_SUPPORTED, Object, add_ref, missing, text,
 };
 
-/// HDR mode; asked for with this interface id since 2020.
+/// HDR mode provider GUID; asked for with [`HDR_IID`] since 2020.
 pub const HDR_PROVIDER: Guid = Guid::new(
     0x03f0_fe74,
     0xfdd9,
     0x4e5c,
     [0xb6, 0x30, 0xf9, 0x33, 0x9c, 0x47, 0xac, 0xc5],
 );
+/// HDR mode interface GUID (`XDisplayTryEnableHdrMode`).
 pub const HDR_IID: Guid = Guid::new(
     0x35f0_7670,
     0x706e,
@@ -47,10 +56,14 @@ pub const CAPTURE_IID_2026: Guid = Guid::new(
     [0xbd, 0x50, 0x8f, 0x0d, 0x25, 0x23, 0x6f, 0x9e],
 );
 
+/// Static COM-style object backing `XDisplayTryEnableHdrMode`.
 pub static HDR_OBJECT: Object = Object::new("hdr", &HDR_VTABLE);
+/// Static COM-style object backing URI launch and display timeout deferrals.
 pub static SHELL_OBJECT: Object = Object::new("shell", &SHELL_VTABLE);
+/// Static COM-style object backing GDK screenshot and clip capture queries.
 pub static CAPTURE_OBJECT: Object = Object::new("capture", &CAPTURE_VTABLE);
 
+/// `(provider, iid, object)` table registered with `xgameruntime::QueryApiImpl`.
 pub const INTERFACES: &[Interface] = &[
     (HDR_PROVIDER, HDR_PROVIDER, &HDR_OBJECT),
     (HDR_PROVIDER, HDR_IID, &HDR_OBJECT),
@@ -61,13 +74,87 @@ pub const INTERFACES: &[Interface] = &[
 
 type This = *const Object;
 
-/// 2: disabled. We present in SDR, so the title must render SDR.
-// shortcut: HDR output is not done (see the presentation items in
-// `TODO.md`); report enabled, with the host display's luminance, once the
-// swap chain can present HDR.
-extern "system" fn try_enable_hdr(_: This, preference: u32, _info: *mut c_void) -> u32 {
-    tracing::info!(preference, "HDR mode: disabled (SDR presentation)");
-    2
+/// Plugin override for GDK `XDisplayTryEnableHdrMode` (`xmp.display.v1`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HdrOverride {
+    /// Whether `XDisplayTryEnableHdrMode` reports `Enabled` (`1`) or `Disabled` (`2`).
+    pub enabled: bool,
+    /// Minimum tone-map luminance in nits (`minToneMapLuminance`).
+    pub min_tone_map_luminance: f32,
+    /// Peak tone-map luminance in nits (`maxToneMapLuminance`).
+    pub max_tone_map_luminance: f32,
+    /// Maximum full-frame tone-map luminance in nits (`maxFullFrameToneMapLuminance`).
+    pub max_full_frame_tone_map_luminance: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct DisplayHdrModeInfo {
+    min_tone_map_luminance: f32,
+    max_tone_map_luminance: f32,
+    max_full_frame_tone_map_luminance: f32,
+}
+
+/// `XDisplayHdrModeResult::Enabled`.
+const HDR_MODE_ENABLED: u32 = 1;
+/// `XDisplayHdrModeResult::Disabled`.
+const HDR_MODE_DISABLED: u32 = 2;
+
+static HDR_OVERRIDE: std::sync::Mutex<Option<HdrOverride>> = std::sync::Mutex::new(None);
+
+/// Sets or clears the GDK HDR capability override (`xmp.display.v1`).
+///
+/// Passing `None` restores the default SDR behavior (`XDisplayHdrModeResult::Disabled`).
+pub fn set_hdr_override(ov: Option<HdrOverride>) {
+    *HDR_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()) = ov;
+}
+
+/// Returns the active GDK HDR capability override, or `None` when using default SDR behavior.
+pub fn hdr_override() -> Option<HdrOverride> {
+    *HDR_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Answers GDK `XDisplayTryEnableHdrMode` (slot `0x20`): honors [`hdr_override`] when set,
+/// otherwise reports `2` (`Disabled`) for default SDR presentation.
+extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -> u32 {
+    match hdr_override() {
+        Some(ov) if ov.enabled => {
+            if !info.is_null() {
+                // SAFETY: non-null `info` points to a caller-allocated `XDisplayHdrModeInfo`.
+                unsafe {
+                    info.cast::<DisplayHdrModeInfo>().write(DisplayHdrModeInfo {
+                        min_tone_map_luminance: ov.min_tone_map_luminance,
+                        max_tone_map_luminance: ov.max_tone_map_luminance,
+                        max_full_frame_tone_map_luminance: ov.max_full_frame_tone_map_luminance,
+                    });
+                }
+            }
+            tracing::info!(
+                preference,
+                min_nits = ov.min_tone_map_luminance,
+                max_nits = ov.max_tone_map_luminance,
+                max_full_frame_nits = ov.max_full_frame_tone_map_luminance,
+                "HDR mode: enabled (plugin override)"
+            );
+            HDR_MODE_ENABLED
+        }
+        Some(_) => {
+            if !info.is_null() {
+                // SAFETY: non-null `info` points to a caller-allocated `XDisplayHdrModeInfo`.
+                unsafe {
+                    info.cast::<DisplayHdrModeInfo>()
+                        .write(DisplayHdrModeInfo::default());
+                }
+            }
+            tracing::info!(preference, "HDR mode: disabled (plugin override)");
+            HDR_MODE_DISABLED
+        }
+        None => {
+            tracing::info!(preference, "HDR mode: disabled (SDR presentation)");
+            HDR_MODE_DISABLED
+        }
+    }
 }
 
 /// Nothing launches URIs for the title: no store, browser or console app
@@ -174,13 +261,19 @@ static CAPTURE_VTABLE: Methods<6> = Methods([
     take_screenshot as *const (), // 0x28
 ]);
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::modules::xgameruntime::{S_OK, method};
+    use crate::modules::xgameruntime::method;
 
+    static HDR_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(windows)]
     #[test]
     fn sdr_and_display_deferrals() {
+        use crate::modules::xgameruntime::S_OK;
+        let _guard = HDR_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_hdr_override(None);
         type Hdr = extern "system" fn(This, u32, *mut c_void) -> u32;
         assert_eq!(
             method::<Hdr>(&HDR_OBJECT, 0x20)(&HDR_OBJECT, 0, std::ptr::null_mut()),
@@ -195,5 +288,66 @@ mod tests {
         );
         assert!(!handle.is_null());
         method::<Close>(&SHELL_OBJECT, 0x28)(&SHELL_OBJECT, handle);
+    }
+
+    #[test]
+    fn hdr_override_enables_disables_and_falls_back_to_default() {
+        let _guard = HDR_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct ResetHdr;
+        impl Drop for ResetHdr {
+            fn drop(&mut self) {
+                set_hdr_override(None);
+            }
+        }
+        let _reset = ResetHdr;
+        set_hdr_override(None);
+
+        type Hdr = extern "system" fn(This, u32, *mut c_void) -> u32;
+        let query_hdr = method::<Hdr>(&HDR_OBJECT, 0x20);
+
+        assert_eq!(hdr_override(), None);
+        assert_eq!(query_hdr(&HDR_OBJECT, 0, std::ptr::null_mut()), 2);
+
+        let enabled = HdrOverride {
+            enabled: true,
+            min_tone_map_luminance: 0.01,
+            max_tone_map_luminance: 1000.0,
+            max_full_frame_tone_map_luminance: 600.0,
+        };
+        set_hdr_override(Some(enabled));
+        assert_eq!(hdr_override(), Some(enabled));
+
+        let mut info = DisplayHdrModeInfo::default();
+        assert_eq!(
+            query_hdr(&HDR_OBJECT, 0, (&raw mut info).cast::<c_void>()),
+            1
+        );
+        assert_eq!(
+            info,
+            DisplayHdrModeInfo {
+                min_tone_map_luminance: 0.01,
+                max_tone_map_luminance: 1000.0,
+                max_full_frame_tone_map_luminance: 600.0,
+            }
+        );
+        assert_eq!(query_hdr(&HDR_OBJECT, 1, std::ptr::null_mut()), 1);
+
+        let disabled = HdrOverride {
+            enabled: false,
+            min_tone_map_luminance: 0.05,
+            max_tone_map_luminance: 800.0,
+            max_full_frame_tone_map_luminance: 400.0,
+        };
+        set_hdr_override(Some(disabled));
+        assert_eq!(hdr_override(), Some(disabled));
+        assert_eq!(
+            query_hdr(&HDR_OBJECT, 0, (&raw mut info).cast::<c_void>()),
+            2
+        );
+        assert_eq!(info, DisplayHdrModeInfo::default());
+
+        set_hdr_override(None);
+        assert_eq!(hdr_override(), None);
+        assert_eq!(query_hdr(&HDR_OBJECT, 0, std::ptr::null_mut()), 2);
     }
 }

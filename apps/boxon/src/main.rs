@@ -1,28 +1,40 @@
-//! `boxon`: the command-line front end.
+//! `boxon`: command-line front end for PE inspection, import census, shader translation, and
+//! D3D12.X / RDNA2 workload execution.
 //!
-//! Every command reads the user's own files and writes only to stdout or to
-//! the user's cache directory (outside the repository).
+//! ## Ownership, Threading, and Dataflow
+//! `main` initializes process-wide `tracing` logging on the primary thread, parses owned [`Cli`]
+//! arguments via `clap`, and dispatches synchronously into the selected subcommand (`inspect`,
+//! `census`, `shader`, `translate`, `run`, or `show_config`). Every command reads user-supplied
+//! paths (including optional `--plugin-plan` lockfiles) and writes only to stdout or external
+//! user cache/data directories outside the repository.
 
 mod census;
 mod inspect;
+pub mod plugin_abi;
+pub mod plugin_host;
 mod run;
+mod run_support;
 mod shader;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod title_patch;
 mod translate;
 
+/// Null-terminated relative directory pointer exported for the D3D12 Agility SDK loader.
 #[cfg(windows)]
 #[repr(transparent)]
 pub struct AgilitySdkPath(*const core::ffi::c_char);
 
+// SAFETY: `AgilitySdkPath` wraps a static NUL-terminated C string literal address.
 #[cfg(windows)]
 unsafe impl Sync for AgilitySdkPath {}
 
+/// D3D12 Agility SDK version exported by the host executable.
 #[cfg(windows)]
 #[allow(non_upper_case_globals)]
 #[unsafe(no_mangle)]
 pub static D3D12SDKVersion: u32 = 614;
 
+/// Relative directory searched for `D3D12Core.dll` by the D3D12 Agility SDK loader.
 #[cfg(windows)]
 #[allow(non_upper_case_globals)]
 #[unsafe(no_mangle)]
@@ -137,6 +149,9 @@ enum Command {
         /// The hardware profile exposed to the target binary (device type, memory).
         #[arg(long, value_enum, default_value_t = Console::SeriesX)]
         console: Console,
+        /// Optional resolved `plugins.lock.json` launch plan produced by `boxon-plugins`.
+        #[arg(long, value_name = "LOCKFILE")]
+        plugin_plan: Option<PathBuf>,
         /// Arguments for the title, after `--` (it reads the whole command
         /// line; a title that relaunches itself passes some).
         #[arg(last = true)]
@@ -217,8 +232,17 @@ fn main() -> Result<()> {
             strict,
             execute,
             console,
+            plugin_plan,
             title_args,
-        } => run::run(&exe, unimplemented, strict, execute, console, &title_args),
+        } => run::run(
+            &exe,
+            unimplemented,
+            strict,
+            execute,
+            console,
+            plugin_plan.as_deref(),
+            &title_args,
+        ),
         Command::Config { gpu_json } => show_config(gpu_json),
     }
 }
@@ -303,4 +327,39 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
         "no paths given and none configured (see boxon.example.toml)"
     );
     Ok(all)
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    #[test]
+    fn parses_run_plugin_plan_flag() {
+        let parsed = Cli::try_parse_from([
+            "boxon",
+            "run",
+            "target.exe",
+            "--plugin-plan",
+            "/tmp/plugins.lock.json",
+            "--execute",
+            "--",
+            "-nosplash",
+        ])
+        .expect("valid run invocation");
+        match parsed.command {
+            Command::Run {
+                exe,
+                execute,
+                plugin_plan,
+                title_args,
+                ..
+            } => {
+                assert_eq!(exe, PathBuf::from("target.exe"));
+                assert!(execute);
+                assert_eq!(plugin_plan, Some(PathBuf::from("/tmp/plugins.lock.json")));
+                assert_eq!(title_args, vec!["-nosplash"]);
+            }
+            _ => panic!("expected Command::Run"),
+        }
+    }
 }

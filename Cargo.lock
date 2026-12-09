@@ -238,10 +238,15 @@ dependencies = [
  "boxon-hle",
  "boxon-loader",
  "boxon-pe",
+ "boxon-plugins",
  "boxon-vkshader",
  "clap",
  "memchr",
+ "serde_json",
+ "tempfile",
+ "tracing",
  "walkdir",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -318,6 +323,8 @@ dependencies = [
  "boxon-formats",
  "boxon-game",
  "boxon-hle",
+ "boxon-plugins",
+ "semver",
  "serde",
  "serde_json",
  "tauri",
@@ -378,6 +385,25 @@ dependencies = [
  "boxon-core",
  "tempfile",
  "tracing",
+]
+
+[[package]]
+name = "boxon-plugins"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "crc32fast",
+ "memchr",
+ "miniz_oxide 0.9.1",
+ "object",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "toml 1.2.2+spec-1.1.0",
+ "walkdir",
 ]
 
 [[package]]

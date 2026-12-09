@@ -1,5 +1,13 @@
-//! Virtual drives over host folders: on the console, title storage is a
-//! drive of its own, and titles build paths on that assumption.
+//! Virtual drives and loose-file VFS overlays over host folders: on the console, title storage is
+//! a drive of its own, and titles build paths on that assumption.
+//!
+//! ## Ownership, Threading, and Dataflow
+//! Process-wide virtual drive mounts (`DRIVES`, `MOUNTED_MASK`) and `G:` loose-file overlay roots
+//! (`OVERLAY_ROOTS`, `HAS_OVERLAYS`) are stored in poison-safe `RwLock`s paired with atomic
+//! fast-path flags. Concurrent title I/O threads pass narrow or wide virtual paths into Win32/CRT
+//! hooks here; `translate` rewrites virtual drive prefixes (checking `G:` overlay roots in
+//! reverse registration order before falling back to the base `G:` mount) into owned UTF-16 host
+//! buffers that live for the duration of the forwarded host syscall.
 //!
 //! Every title import that takes a path is bound here. A path on a virtual
 //! drive (`X:\..`, `X:/..`, `X:`, `\\?\X:\..`) is rewritten to the host
@@ -14,7 +22,7 @@
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
@@ -88,6 +96,43 @@ pub fn mount_at(letter: char, root: &Path) {
     MOUNTED_MASK.fetch_or(1 << index, Ordering::Release);
 }
 
+/// Loose-file overlay roots for the read-only package drive `G:` (UTF-16, no trailing separator,
+/// no NUL), searched in reverse registration order (last added = highest priority).
+static OVERLAY_ROOTS: RwLock<Vec<Vec<u16>>> = RwLock::new(Vec::new());
+static HAS_OVERLAYS: AtomicBool = AtomicBool::new(false);
+
+fn overlays() -> RwLockReadGuard<'static, Vec<Vec<u16>>> {
+    OVERLAY_ROOTS.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn overlays_mut() -> RwLockWriteGuard<'static, Vec<Vec<u16>>> {
+    OVERLAY_ROOTS.write().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Registers a loose-file VFS overlay root for the read-only title package drive `G:`
+/// (`xmp.vfs.loose_file.v1`).
+///
+/// When resolving a virtual path on drive `G:`, registered overlay roots are probed in **reverse
+/// registration order** (the last registered root has the highest priority). If the target
+/// relative path exists on disk inside an overlay root (with `..` traversal clamped at that root),
+/// resolution redirects to the overlay file; otherwise it falls back to the base `G:` mount.
+/// Re-registering an existing root moves it to the top (highest priority) of the overlay stack.
+pub fn add_overlay_root(root: &Path) {
+    let wide = root_wide(root);
+    tracing::info!(root = %root.display(), "virtual drive G: overlay root");
+    let mut overlays = overlays_mut();
+    overlays.retain(|r| *r != wide);
+    overlays.push(wide);
+    HAS_OVERLAYS.store(true, Ordering::Release);
+}
+
+/// Removes all registered loose-file VFS overlay roots for drive `G:`.
+pub fn clear_overlay_roots() {
+    let mut overlays = overlays_mut();
+    overlays.clear();
+    HAS_OVERLAYS.store(false, Ordering::Release);
+}
+
 /// `root` as UTF-16, absolute, without trailing separators (a drive root
 /// keeps its own). An empty root is the current directory, as it is to a
 /// path joined to it: it is the title's folder when the title is run by its
@@ -113,6 +158,21 @@ const VERBATIM: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u1
 /// host's MAX_PATH limit (248 characters for a directory, 260 for a file).
 const LONG: usize = 248;
 
+/// Splits `tail` on path separators, discarding `.` and clamping `..` at the virtual root.
+fn clean_tail_parts(tail: &[u16]) -> Vec<&[u16]> {
+    let dot = u16::from(b'.');
+    let mut parts: Vec<&[u16]> = Vec::new();
+    for part in tail.split(|c| SEPARATORS.contains(c)) {
+        match part {
+            [] => {}
+            [d] if *d == dot => {}
+            [d, e] if [*d, *e] == [dot; 2] => drop(parts.pop()),
+            _ => parts.push(part),
+        }
+    }
+    parts
+}
+
 /// `root` and the title's `tail` as a `\\?\` path. That form turns off the
 /// host's own clean-up, so `/` becomes `\` and `.` and `..` are resolved
 /// here (`..` stops at the root).
@@ -131,21 +191,55 @@ fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
     while out.last() == Some(&backslash) {
         out.pop();
     }
-    let dot = u16::from(b'.');
-    let mut parts: Vec<&[u16]> = Vec::new();
-    for part in tail.split(|c| SEPARATORS.contains(c)) {
-        match part {
-            [] => {}
-            [d] if *d == dot => {}
-            [d, e] if [*d, *e] == [dot; 2] => drop(parts.pop()),
-            _ => parts.push(part),
-        }
-    }
-    for part in parts {
+    for part in clean_tail_parts(tail) {
         out.push(backslash);
         out.extend_from_slice(part);
     }
     out
+}
+
+/// Probes registered `G:` loose-file overlay roots in reverse registration order.
+fn resolve_g_overlay(prefix: &[u16], tail: &[u16]) -> Option<Vec<u16>> {
+    if !HAS_OVERLAYS.load(Ordering::Acquire) {
+        return None;
+    }
+    let parts = clean_tail_parts(tail);
+    if parts.is_empty() {
+        return None;
+    }
+    const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
+    let host_attrs =
+        host!("kernel32.dll", "GetFileAttributesW": extern "system" fn(*const u16) -> u32);
+    // SAFETY: saves thread-local Win32 LastError so missed overlay probes have no side effect.
+    let saved_error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+    let overlays = overlays();
+    let mut matched = None;
+    for overlay_root in overlays.iter().rev() {
+        let mut probe = verbatim(overlay_root, tail);
+        probe.push(0);
+        if host_attrs(probe.as_ptr()) != INVALID_FILE_ATTRIBUTES {
+            let rel_len: usize = parts.iter().map(|p| 1 + p.len()).sum();
+            if !prefix.is_empty() || overlay_root.len() + rel_len >= LONG {
+                matched = Some(probe);
+            } else {
+                let backslash = u16::from(b'\\');
+                let mut out = Vec::with_capacity(overlay_root.len() + rel_len + 1);
+                out.extend_from_slice(overlay_root);
+                for (idx, part) in parts.iter().enumerate() {
+                    if idx > 0 || !overlay_root.last().is_some_and(|c| SEPARATORS.contains(c)) {
+                        out.push(backslash);
+                    }
+                    out.extend_from_slice(part);
+                }
+                out.push(0);
+                matched = Some(out);
+            }
+            break;
+        }
+    }
+    // SAFETY: restores the caller's thread-local Win32 LastError after GetFileAttributesW probes.
+    unsafe { windows_sys::Win32::Foundation::SetLastError(saved_error) };
+    matched
 }
 
 /// The host path, NUL-terminated, for `path` (without its NUL) if it is on
@@ -167,9 +261,14 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
         return None;
     }
     let letter = u16::from(upper);
+    let tail = &rest[2..];
+    if upper == b'G'
+        && let Some(overlaid) = resolve_g_overlay(prefix, tail)
+    {
+        return Some(overlaid);
+    }
     let drives = drives();
     let (_, root) = drives.iter().find(|(l, _)| *l == letter)?;
-    let tail = &rest[2..];
     if prefix.is_empty() && root.len() + tail.len() >= LONG {
         let mut out = verbatim(root, tail);
         out.push(0);
@@ -792,8 +891,13 @@ mod tests {
         String::from_utf16_lossy(&v[..v.len() - 1])
     }
 
+    /// Serializes tests that mutate the global `'G'` drive mount or overlay stack.
+    static G_DRIVE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn rewrites_only_paths_on_mounted_drives() {
+        let _g = G_DRIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_overlay_roots();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_string_lossy().into_owned();
         let letter = mount(dir.path()).unwrap();
@@ -936,5 +1040,83 @@ mod tests {
         assert!(!f.is_null());
         fclose(f);
         assert!(dir.path().join("plain.txt").is_file());
+    }
+
+    #[test]
+    fn g_drive_overlay_roots_resolve_in_reverse_order_clamp_traversal_and_fall_back() {
+        let _g = G_DRIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct ClearOnDrop;
+        impl Drop for ClearOnDrop {
+            fn drop(&mut self) {
+                clear_overlay_roots();
+            }
+        }
+        let _cleanup = ClearOnDrop;
+        clear_overlay_roots();
+
+        let base = tempfile::tempdir().unwrap();
+        let ov_low = tempfile::tempdir().unwrap();
+        let ov_outer = tempfile::tempdir().unwrap();
+        let ov_high = ov_outer.path().join("ov_high");
+        std::fs::create_dir_all(base.path().join("data")).unwrap();
+        std::fs::create_dir_all(ov_low.path().join("data")).unwrap();
+        std::fs::create_dir_all(ov_high.join("data")).unwrap();
+
+        std::fs::write(base.path().join("data/base_only.bin"), b"base").unwrap();
+        std::fs::write(base.path().join("data/shared.bin"), b"from-base").unwrap();
+        std::fs::write(ov_low.path().join("data/shared.bin"), b"from-low").unwrap();
+        std::fs::write(ov_low.path().join("data/low_only.bin"), b"low").unwrap();
+        std::fs::write(ov_high.join("data/shared.bin"), b"from-high").unwrap();
+        // Sibling outside `ov_high` that `..` traversal must never reach.
+        std::fs::write(ov_outer.path().join("escape.bin"), b"outside").unwrap();
+
+        mount_at('G', base.path());
+        add_overlay_root(ov_low.path());
+        add_overlay_root(&ov_high);
+
+        let tr = |s: &str| translate(&w(s)[..s.encode_utf16().count()]).map(|v| text(&v));
+
+        // Highest-priority (last-registered) overlay wins when multiple roots have the file.
+        assert_eq!(
+            tr(r"G:\data\shared.bin"),
+            Some(ov_high.join(r"data\shared.bin").display().to_string())
+        );
+        // Earlier overlay resolves files missing from higher-priority overlays.
+        assert_eq!(
+            tr("g:/data/low_only.bin"),
+            Some(
+                ov_low
+                    .path()
+                    .join(r"data\low_only.bin")
+                    .display()
+                    .to_string()
+            )
+        );
+        // Files missing from all overlays fall back to the real `G:` root.
+        assert_eq!(
+            tr(r"G:\data\base_only.bin"),
+            Some(
+                base.path()
+                    .join(r"data\base_only.bin")
+                    .display()
+                    .to_string()
+            )
+        );
+        // Relative `..` within an overlay path normalizes cleanly without escaping.
+        assert_eq!(
+            tr(r"G:\sub\..\data\shared.bin"),
+            Some(ov_high.join(r"data\shared.bin").display().to_string())
+        );
+        // `..` above the root is clamped at the overlay root and cannot escape to `ov_outer`.
+        let escaped = tr(r"G:\..\escape.bin").unwrap();
+        assert_ne!(escaped, ov_outer.path().join("escape.bin").display().to_string());
+        assert!(!escaped.starts_with(&ov_outer.path().display().to_string()));
+
+        // Clearing overlay roots restores direct resolution against base `G:`.
+        clear_overlay_roots();
+        assert_eq!(
+            tr(r"G:\data\shared.bin"),
+            Some(base.path().join(r"data\shared.bin").display().to_string())
+        );
     }
 }

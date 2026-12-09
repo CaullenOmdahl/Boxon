@@ -15,6 +15,7 @@ const state = {
   titleOverride: { fps_limit: null, render_scale: null },
   artUrls: new Map(), // key: `${titleId}:${kind}` -> objectURL | ""
   saves: { root: "", backupDir: "", importSrc: "", importSlot: "slot_01", containers: [] },
+  mods: { viewData: null, loading: false, lastDir: "", expanded: {} },
   profile: { path: "", doc: null, feedback: "" },
   confirmClearCache: false,
   busy: { library: false, hardware: false },
@@ -130,9 +131,66 @@ async function selectTitle(titleId) {
   } catch {
     state.titleOverride = { fps_limit: null, render_scale: null };
   }
+  try {
+    state.mods.viewData = await invoke("list_plugins", { titleId });
+  } catch {
+    // keep existing viewData if store not yet initialized
+  }
   ensureArt(titleId, "splash");
   ensureArt(titleId, "cover");
   render();
+}
+
+async function refreshMods(titleIdOverride = undefined, shouldRender = true) {
+  const entry =
+    titleIdOverride !== undefined
+      ? state.library.entries.find((e) => e.title_id === titleIdOverride) || null
+      : selectedEntry();
+  const titleId = titleIdOverride !== undefined ? titleIdOverride : entry?.title_id ?? null;
+  state.mods.loading = true;
+  try {
+    state.mods.viewData = await invoke("list_plugins", { titleId });
+  } catch (err) {
+    addToast("fault", "Mods error:", err);
+  } finally {
+    state.mods.loading = false;
+    if (shouldRender) render();
+  }
+}
+
+async function promptInstallXmpPackage() {
+  try {
+    const picked = await invoke("pick_file_dialog", {
+      title: "Install .xmp Mod Package",
+      startDir: state.mods.lastDir,
+    });
+    if (!picked) return;
+    state.mods.lastDir = picked;
+    const installed = await invoke("install_plugin_package", { path: picked });
+    const displayName = installed.manifest?.package?.name || installed.id;
+    const warnCount = (installed.lint_warnings || []).length;
+    if (warnCount > 0) {
+      addToast(
+        "warn",
+        "Installed with warnings:",
+        `${displayName} v${installed.version} installed (${warnCount} binary lint notice(s)).`
+      );
+    } else {
+      addToast("ok", "Mod installed:", `${displayName} v${installed.version} is ready.`);
+    }
+    await refreshMods(undefined, true);
+  } catch (err) {
+    addToast("fault", "Install failed:", err);
+  }
+}
+
+async function openPluginsFolder() {
+  try {
+    const dir = await invoke("get_plugins_dir");
+    await invoke("open_folder", { path: dir });
+  } catch (err) {
+    addToast("fault", "Open folder failed:", err);
+  }
 }
 
 function applyTheme() {
@@ -249,6 +307,7 @@ function renderWarmOnly() {
 function navIcon(id) {
   const icons = {
     library: `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>`,
+    mods: `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2 3 7l9 5 9-5-9-5z"/><path d="m3 12 9 5 9-5"/><path d="m3 17 9 5 9-5"/></svg>`,
     preparation: `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg>`,
     profiles: `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20v-6M6 20V10M18 20V4"/></svg>`,
     saves: `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/></svg>`,
@@ -266,6 +325,7 @@ function renderSidebar() {
   const problems = (state.hardware.checks || []).filter((c) => !c.ok).length;
   const navItems = [
     ["library", "Library", 0],
+    ["mods", "Mods", 0],
     ["preparation", "Preparation", 0],
     ["profiles", "Overlay & Profiles", 0],
     ["saves", "Saves", 0],
@@ -286,6 +346,9 @@ function renderSidebar() {
   nav.querySelectorAll(".nav-item").forEach((btn) => {
     btn.onclick = () => {
       state.view = btn.dataset.view;
+      if (state.view === "mods") {
+        refreshMods();
+      }
       render();
     };
   });
@@ -434,6 +497,327 @@ function renderLibrary() {
     <div class="game-grid">${cards}</div>
     ${state.config?.library_root ? `<div class="footer-path">Library folder: ${esc(state.config.library_root)}</div>` : ""}
   `;
+}
+
+function buildPermissionBadges(perms) {
+  const p = perms || {};
+  const badges = [];
+  if (p.memory_patch) badges.push({ label: "Memory Patch", warn: false });
+  if (p.native_invoker) badges.push({ label: "Natives", warn: false });
+  if (p.input_capture) badges.push({ label: "Input Filter", warn: false });
+  if (p.overlay_ui) badges.push({ label: "Overlay UI", warn: false });
+  if (p.display_hdr) badges.push({ label: "Display/HDR", warn: false });
+  if (p.vfs_loose_file || p.vfs_pack_entry) badges.push({ label: "VFS Overlay", warn: false });
+  if (p.save_mutation) badges.push({ label: "Save Mutation", warn: true });
+  if (p.network) badges.push({ label: "Network", warn: true });
+  if (p.host_fs) badges.push({ label: "Host FS", warn: true });
+  if (badges.length === 0) {
+    return `<span class="perm-badge">Sandboxed</span>`;
+  }
+  return badges
+    .map((b) => `<span class="perm-badge ${b.warn ? "perm-warn" : ""}">${esc(b.label)}</span>`)
+    .join("");
+}
+
+function extractPluginSchemaFields(plugin) {
+  const rawProps = plugin.config_schema?.properties;
+  if (rawProps && typeof rawProps === "object" && !Array.isArray(rawProps)) {
+    return Object.entries(rawProps);
+  }
+  const eff = plugin.effective_settings || {};
+  return Object.entries(eff).map(([k, v]) => {
+    const inferred = typeof v === "boolean" ? "boolean" : typeof v === "number" ? "number" : "string";
+    return [k, { type: inferred, title: k }];
+  });
+}
+
+function renderSettingControlHtml(propKey, propSpec, curVal, disabled) {
+  const spec = propSpec || {};
+  const rawType = Array.isArray(spec.type) ? spec.type.find((t) => t !== "null") : spec.type;
+  const disAttr = disabled ? "disabled" : "";
+
+  if (rawType === "boolean") {
+    const checked = Boolean(curVal);
+    return `
+      <label class="mod-switch ${disabled ? "disabled" : ""}">
+        <input type="checkbox" class="mod-setting-field" data-key="${esc(propKey)}" data-kind="boolean" ${checked ? "checked" : ""} ${disAttr}>
+        <span class="mod-switch-track"></span>
+        <span class="mod-bool-label">${checked ? "Enabled" : "Disabled"}</span>
+      </label>`;
+  }
+
+  if (rawType === "number" || rawType === "integer") {
+    const hasMin = spec.minimum !== undefined && spec.minimum !== null;
+    const hasMax = spec.maximum !== undefined && spec.maximum !== null;
+    const step = spec.multipleOf !== undefined ? spec.multipleOf : rawType === "integer" ? "1" : "any";
+    const rangeHint =
+      hasMin || hasMax
+        ? `<span class="muted mono" style="font-size:11.5px;">${hasMin ? `min ${esc(spec.minimum)}` : ""}${hasMin && hasMax ? " · " : ""}${hasMax ? `max ${esc(spec.maximum)}` : ""}</span>`
+        : "";
+    return `
+      <div class="form-row">
+        <input class="input mono mod-setting-field" type="number" data-key="${esc(propKey)}" data-kind="${esc(rawType)}"
+          ${hasMin ? `min="${esc(spec.minimum)}"` : ""}
+          ${hasMax ? `max="${esc(spec.maximum)}"` : ""}
+          step="${esc(step)}"
+          value="${esc(curVal ?? spec.default ?? 0)}" ${disAttr}>
+        ${rangeHint}
+      </div>`;
+  }
+
+  if (Array.isArray(spec.enum) && spec.enum.length > 0) {
+    const active = curVal ?? spec.default ?? spec.enum[0];
+    return `
+      <select class="select mod-setting-field" data-key="${esc(propKey)}" data-kind="string" ${disAttr}>
+        ${spec.enum
+          .map(
+            (opt) =>
+              `<option value="${esc(opt)}" ${String(active) === String(opt) ? "selected" : ""}>${esc(opt)}</option>`
+          )
+          .join("")}
+      </select>`;
+  }
+
+  return `<input class="input mod-setting-field" type="text" data-key="${esc(propKey)}" data-kind="string" value="${esc(curVal ?? spec.default ?? "")}" ${disAttr}>`;
+}
+
+function renderModsView() {
+  const entries = state.library.entries || [];
+  const entry = selectedEntry();
+  const view = state.mods.viewData;
+  const plugins = view?.plugins || [];
+  const activeCount = plugins.filter((p) => p.enabled).length;
+  const conflicts = view?.keybind_warnings || view?.keybind_conflicts || [];
+
+  const provenancePill =
+    activeCount > 0
+      ? `<span class="status-pill status-signal"><span class="status-dot"></span>MODDED (${activeCount} active)</span>`
+      : `<span class="status-pill status-ok"><span class="status-dot"></span>VANILLA</span>`;
+
+  const titleSelectorHtml =
+    entries.length > 1
+      ? `<select class="select" id="sel-mods-title" aria-label="Target game title">
+           ${entries
+             .map(
+               (e) =>
+                 `<option value="${esc(e.title_id)}" ${entry && e.title_id === entry.title_id ? "selected" : ""}>${esc(e.display_name)} (${esc(e.title_id)})</option>`
+             )
+             .join("")}
+         </select>`
+      : entry
+        ? `<span class="chip mono" title="Active title">${esc(entry.display_name)} · ${esc(entry.title_id)}</span>`
+        : "";
+
+  const header = `
+    <div class="page-header">
+      <div>
+        <div class="page-title-group">
+          <h1 class="page-title">Mods</h1>
+          ${provenancePill}
+        </div>
+        <p class="page-subtitle">Isolated XMP v1.0 mod packages with per-title profiles, SHA-256 verification, and zero game-folder mutation.</p>
+      </div>
+      <div class="header-actions">
+        ${titleSelectorHtml}
+        <button class="btn btn-primary" id="btn-mods-install" type="button">Install .xmp Package</button>
+        <button class="btn" id="btn-mods-folder" type="button">Open Plugins Folder</button>
+      </div>
+    </div>
+  `;
+
+  const nameById = new Map(plugins.map((p) => [p.id, p.name || p.id]));
+  const conflictBanner =
+    conflicts.length > 0
+      ? `<div class="mods-conflict-banner" role="alert">
+           <div class="mods-conflict-title">
+             <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+             <span>Keybind collision${conflicts.length === 1 ? "" : "s"} across enabled mods</span>
+           </div>
+           <ul class="mods-conflict-list">
+             ${conflicts
+               .map((c) => {
+                 const claimants = (c.claimants || [])
+                   .map((cl) => `<strong>${esc(nameById.get(cl.plugin_id) || cl.plugin_id)}</strong> (${esc(cl.label)})`)
+                   .join(" &amp; ");
+                 return `<li><kbd class="kbd">${esc(c.binding)}</kbd> <span class="muted">(${esc(c.input_kind || "keyboard")})</span> is claimed by ${claimants}. Rebind one action below to avoid double triggers.</li>`;
+               })
+               .join("")}
+           </ul>
+         </div>`
+      : "";
+
+  if (plugins.length === 0) {
+    return `${header}${conflictBanner}
+      <div class="panel empty-state">
+        <h2>No .xmp packages installed yet</h2>
+        <p>Install self-contained <span class="mono">.xmp</span> mod packages without touching or overwriting a single file in your game folder.</p>
+        <div class="mods-feature-grid">
+          <div class="mods-feature-item">
+            <strong>Zero Game-Folder Mutation</strong>
+            <span>Packages live inside Boxon's isolated plugin store. Disable all mods anytime for a guaranteed <span class="mono">VANILLA</span> run.</span>
+          </div>
+          <div class="mods-feature-item">
+            <strong>Versioned Compatibility</strong>
+            <span>Each manifest is checked against your title ID, game build, Vulkan backend, and 64-bit ABI requirements.</span>
+          </div>
+          <div class="mods-feature-item">
+            <strong>Keybind Arbitration</strong>
+            <span>Customize per-title shortcuts and JSON-schema settings directly in Boxon with automatic conflict warnings.</span>
+          </div>
+        </div>
+        <button class="btn btn-play" id="btn-mods-empty-install" type="button">Install .xmp</button>
+      </div>`;
+  }
+
+  const cardsHtml = plugins
+    .map((p) => {
+      const cardKey = `${p.id}@${p.version}`;
+      const pkg = p.manifest?.package || {};
+      const authors = (pkg.authors || []).filter(Boolean);
+      const license = pkg.license || "Custom";
+      const compatStatus = p.compatibility?.status || "untested";
+      const compatReasons = p.compatibility?.reasons || [];
+      const reasonTooltip = compatReasons.join(" · ");
+
+      let compatBadge = `<span class="status-pill status-ok"><span class="status-dot"></span>Compatible</span>`;
+      if (compatStatus === "untested") {
+        compatBadge = `<span class="status-pill status-warn" title="${esc(reasonTooltip || "Not explicitly verified on this title build")}"><span class="status-dot"></span>Untested</span>`;
+      } else if (compatStatus === "incompatible") {
+        compatBadge = `<span class="status-pill status-fault" title="${esc(reasonTooltip || "Incompatible with current title or runner")}"><span class="status-dot"></span>Incompatible</span>`;
+      }
+
+      const reasonSubtext =
+        compatReasons.length > 0 && (compatStatus === "untested" || compatStatus === "incompatible")
+          ? `<div class="mod-compat-reason ${esc(compatStatus)}">${esc(compatReasons.join(" · "))}</div>`
+          : "";
+
+      const keybinds = p.keybinds || [];
+      const schemaFields = extractPluginSchemaFields(p);
+      const isExpanded = Boolean(state.mods.expanded[cardKey]);
+      const noTitle = !entry;
+      const drawerCounts = [
+        keybinds.length > 0 ? `${keybinds.length} keybind${keybinds.length === 1 ? "" : "s"}` : "",
+        schemaFields.length > 0 ? `${schemaFields.length} setting${schemaFields.length === 1 ? "" : "s"}` : "",
+      ]
+        .filter(Boolean)
+        .join(" · ");
+
+      const keybindsHtml =
+        keybinds.length > 0
+          ? `<div>
+               <h4 class="mod-drawer-section-title">Keybinds</h4>
+               <div class="mod-kb-list">
+                 ${keybinds
+                   .map(
+                     (kb) => `
+                     <div class="mod-kb-row">
+                       <div class="mod-kb-meta">
+                         <div class="mod-kb-label">${esc(kb.label)}</div>
+                         ${kb.description ? `<div class="mod-kb-desc">${esc(kb.description)}</div>` : ""}
+                       </div>
+                       <div class="mod-kb-controls">
+                         <input class="input mono mod-kb-input" type="text"
+                           data-plugin-id="${esc(p.id)}"
+                           data-kb-id="${esc(kb.id)}"
+                           value="${esc(kb.key ?? "")}"
+                           placeholder="Unbound"
+                           ${noTitle ? "disabled" : ""}>
+                         <span class="mod-kb-default mono">Default: ${esc(kb.default_key || "None")}</span>
+                         <button class="btn btn-sm mod-kb-reset" type="button"
+                           data-plugin-id="${esc(p.id)}"
+                           data-kb-id="${esc(kb.id)}"
+                           ${noTitle ? "disabled" : ""}>Reset</button>
+                       </div>
+                     </div>`
+                   )
+                   .join("")}
+               </div>
+             </div>`
+          : "";
+
+      const settingsHtml =
+        schemaFields.length > 0
+          ? `<div data-mod-settings-form="${esc(p.id)}">
+               <h4 class="mod-drawer-section-title">Settings</h4>
+               <div class="mod-settings-grid">
+                 ${schemaFields
+                   .map(([propKey, propSpec]) => {
+                     const label = propSpec?.title || propKey;
+                     const desc = propSpec?.description || "";
+                     const curVal = p.effective_settings?.[propKey];
+                     return `
+                       <div class="mod-setting-label">
+                         <span class="mod-setting-title">${esc(label)}</span>
+                         ${desc ? `<span class="mod-setting-desc">${esc(desc)}</span>` : ""}
+                       </div>
+                       <div>${renderSettingControlHtml(propKey, propSpec, curVal, noTitle)}</div>`;
+                   })
+                   .join("")}
+               </div>
+               <div class="form-row" style="margin-top:14px;">
+                 <button class="btn btn-primary btn-sm mod-save-settings-btn" type="button"
+                   data-plugin-id="${esc(p.id)}" ${noTitle ? "disabled" : ""}>Save Settings</button>
+               </div>
+             </div>`
+          : "";
+
+      const emptyDrawerHtml =
+        keybinds.length === 0 && schemaFields.length === 0
+          ? `<div class="muted" style="font-size:12.5px;">This package does not declare configurable keybinds or settings.</div>`
+          : "";
+
+      return `
+        <article class="mod-card ${p.enabled ? "enabled" : ""}">
+          <div class="mod-card-head">
+            <div class="mod-title-block">
+              <div class="mod-title-row">
+                <h3 class="mod-name">${esc(p.name || pkg.name || p.id)}</h3>
+                <span class="chip mono">v${esc(p.version)}</span>
+                <span class="chip mono">${esc(license)}</span>
+              </div>
+              <div class="mod-byline">
+                <span class="mono">${esc(p.id)}</span>
+                ${authors.length > 0 ? `<span>· by ${esc(authors.join(", "))}</span>` : ""}
+              </div>
+            </div>
+            <div class="mod-controls">
+              ${compatBadge}
+              <label class="mod-switch ${noTitle ? "disabled" : ""}" title="${noTitle ? "Select or scan a game in Library to enable per-title mods" : "Enable or disable for this title"}">
+                <input type="checkbox" class="mod-enable-toggle" data-plugin-id="${esc(p.id)}" data-compat="${esc(compatStatus)}" ${p.enabled ? "checked" : ""} ${noTitle ? "disabled" : ""}>
+                <span class="mod-switch-track"></span>
+                <span>${p.enabled ? "Enabled" : "Disabled"}</span>
+              </label>
+              <button class="btn btn-sm mod-uninstall-btn" type="button"
+                data-plugin-id="${esc(p.id)}"
+                data-plugin-version="${esc(p.version)}"
+                data-plugin-name="${esc(p.name || pkg.name || p.id)}">Uninstall</button>
+            </div>
+          </div>
+          ${pkg.summary ? `<p class="mod-summary">${esc(pkg.summary)}</p>` : ""}
+          ${reasonSubtext}
+          <div class="perm-list">${buildPermissionBadges(p.permissions)}</div>
+          <div class="mod-drawer-bar">
+            <button class="mod-drawer-toggle" type="button" data-mod-drawer="${esc(cardKey)}" aria-expanded="${isExpanded ? "true" : "false"}">
+              <svg class="mod-drawer-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
+              <span>Configure &amp; Keybinds</span>
+              ${drawerCounts ? `<span class="muted" style="font-weight:500;">(${esc(drawerCounts)})</span>` : ""}
+            </button>
+          </div>
+          ${
+            isExpanded
+              ? `<div class="mod-drawer">
+                   ${noTitle ? `<div class="muted" style="font-size:12px;">Scan a game folder in Library to save per-title keybind and setting overrides.</div>` : ""}
+                   ${keybindsHtml}
+                   ${settingsHtml}
+                   ${emptyDrawerHtml}
+                 </div>`
+              : ""
+          }
+        </article>`;
+    })
+    .join("");
+
+  return `${header}${conflictBanner}<div class="mods-list">${cardsHtml}</div>`;
 }
 
 function renderPreparation() {
@@ -1077,6 +1461,7 @@ function bindActionButtons(root) {
 function viewTitle(view) {
   const names = {
     library: "Library",
+    mods: "Mods",
     preparation: "Preparation",
     profiles: "Overlay & Profiles",
     saves: "Saves",
@@ -1111,6 +1496,7 @@ function render() {
   renderSidebar();
   const container = document.getElementById("view-container");
   if (state.view === "library") container.innerHTML = renderLibrary();
+  else if (state.view === "mods") container.innerHTML = renderModsView();
   else if (state.view === "preparation") container.innerHTML = renderPreparation();
   else if (state.view === "profiles") container.innerHTML = renderProfiles();
   else if (state.view === "saves") container.innerHTML = renderSaves();
@@ -1277,6 +1663,179 @@ function bindViewHandlers(root) {
 
   root.querySelectorAll("[data-select-title]").forEach((btn) => {
     btn.onclick = () => selectTitle(btn.dataset.selectTitle);
+  });
+
+  // Mods & Plugins
+  on("btn-mods-install", () => promptInstallXmpPackage());
+  on("btn-mods-empty-install", () => promptInstallXmpPackage());
+  on("btn-mods-folder", () => openPluginsFolder());
+  const selModsTitle = root.querySelector("#sel-mods-title");
+  if (selModsTitle) {
+    selModsTitle.onchange = () => selectTitle(selModsTitle.value);
+  }
+  root.querySelectorAll("[data-mod-drawer]").forEach((btn) => {
+    btn.onclick = () => {
+      const key = btn.dataset.modDrawer;
+      state.mods.expanded[key] = !state.mods.expanded[key];
+      render();
+    };
+  });
+  root.querySelectorAll(".mod-enable-toggle").forEach((chk) => {
+    chk.onchange = async () => {
+      const entry = selectedEntry();
+      if (!entry) return;
+      const pluginId = chk.dataset.pluginId;
+      const enabled = chk.checked;
+      try {
+        state.mods.viewData = await invoke("set_plugin_enabled", {
+          titleId: entry.title_id,
+          pluginId,
+          enabled,
+        });
+        if (enabled && chk.dataset.compat === "incompatible") {
+          addToast(
+            "warn",
+            "Incompatible mod enabled:",
+            `${pluginId} is marked incompatible and will block launching ${entry.display_name} until disabled.`
+          );
+        } else {
+          addToast("ok", enabled ? "Mod enabled:" : "Mod disabled:", `${pluginId} updated for ${entry.display_name}.`);
+        }
+      } catch (err) {
+        addToast("fault", "Toggle failed:", err);
+      }
+      render();
+    };
+  });
+  root.querySelectorAll(".mod-uninstall-btn").forEach((btn) => {
+    btn.onclick = async () => {
+      const pluginId = btn.dataset.pluginId;
+      const version = btn.dataset.pluginVersion || null;
+      const name = btn.dataset.pluginName || pluginId;
+      try {
+        await invoke("uninstall_plugin_package", { pluginId, version });
+        addToast("info", "Uninstalled:", `Removed ${name}${version ? ` v${version}` : ""}.`);
+        await refreshMods(undefined, true);
+      } catch (err) {
+        addToast("fault", "Uninstall failed:", err);
+      }
+    };
+  });
+  root.querySelectorAll(".mod-kb-input").forEach((inp) => {
+    const commitKeybind = async () => {
+      const entry = selectedEntry();
+      if (!entry) return;
+      const pluginId = inp.dataset.pluginId;
+      const keybindId = inp.dataset.kbId;
+      const binding = inp.value.trim();
+      try {
+        state.mods.viewData = await invoke("save_plugin_keybind", {
+          titleId: entry.title_id,
+          pluginId,
+          keybindId,
+          binding,
+        });
+        addToast("ok", "Keybind saved:", `${pluginId} · ${keybindId} -> ${binding || "Unbound"}.`);
+        render();
+      } catch (err) {
+        addToast("fault", "Keybind error:", err);
+      }
+    };
+    inp.onchange = commitKeybind;
+    inp.onkeydown = (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        inp.blur();
+      }
+    };
+  });
+  root.querySelectorAll(".mod-kb-reset").forEach((btn) => {
+    btn.onclick = async () => {
+      const entry = selectedEntry();
+      if (!entry) return;
+      const pluginId = btn.dataset.pluginId;
+      const keybindId = btn.dataset.kbId;
+      try {
+        state.mods.viewData = await invoke("save_plugin_keybind", {
+          titleId: entry.title_id,
+          pluginId,
+          keybindId,
+          binding: null,
+        });
+        addToast("info", "Keybind reset:", `Restored default binding for ${keybindId}.`);
+        render();
+      } catch (err) {
+        addToast("fault", "Reset failed:", err);
+      }
+    };
+  });
+  root.querySelectorAll('.mod-setting-field[data-kind="boolean"]').forEach((chk) => {
+    chk.onchange = () => {
+      const lbl = chk.parentElement?.querySelector(".mod-bool-label");
+      if (lbl) lbl.textContent = chk.checked ? "Enabled" : "Disabled";
+    };
+  });
+  root.querySelectorAll(".mod-save-settings-btn").forEach((btn) => {
+    btn.onclick = async () => {
+      const entry = selectedEntry();
+      if (!entry) return;
+      const pluginId = btn.dataset.pluginId;
+      const formEl = Array.from(root.querySelectorAll("[data-mod-settings-form]")).find(
+        (el) => el.dataset.modSettingsForm === pluginId
+      );
+      if (!formEl) return;
+      const settings = {};
+      for (const field of formEl.querySelectorAll(".mod-setting-field")) {
+        const key = field.dataset.key;
+        const kind = field.dataset.kind;
+        if (kind === "boolean") {
+          settings[key] = Boolean(field.checked);
+        } else if (kind === "integer") {
+          const n = Number(field.value);
+          if (!Number.isFinite(n)) {
+            addToast("fault", "Invalid setting:", `${key} must be a whole number.`);
+            return;
+          }
+          if (field.min !== "" && n < Number(field.min)) {
+            addToast("fault", "Invalid setting:", `${key} must be >= ${field.min}.`);
+            return;
+          }
+          if (field.max !== "" && n > Number(field.max)) {
+            addToast("fault", "Invalid setting:", `${key} must be <= ${field.max}.`);
+            return;
+          }
+          settings[key] = Math.trunc(n);
+        } else if (kind === "number") {
+          const n = Number(field.value);
+          if (!Number.isFinite(n)) {
+            addToast("fault", "Invalid setting:", `${key} must be a valid number.`);
+            return;
+          }
+          if (field.min !== "" && n < Number(field.min)) {
+            addToast("fault", "Invalid setting:", `${key} must be >= ${field.min}.`);
+            return;
+          }
+          if (field.max !== "" && n > Number(field.max)) {
+            addToast("fault", "Invalid setting:", `${key} must be <= ${field.max}.`);
+            return;
+          }
+          settings[key] = n;
+        } else {
+          settings[key] = field.value;
+        }
+      }
+      try {
+        state.mods.viewData = await invoke("save_plugin_settings", {
+          titleId: entry.title_id,
+          pluginId,
+          settings,
+        });
+        addToast("ok", "Settings saved:", `Updated ${pluginId} settings for ${entry.display_name}.`);
+        render();
+      } catch (err) {
+        addToast("fault", "Save failed:", err);
+      }
+    };
   });
 
   // Preparation
@@ -1765,7 +2324,26 @@ function getPaletteCommands() {
         }
       },
     },
+    {
+      label: "Open Mods & Plugins",
+      cat: "Mods",
+      run: async () => {
+        state.view = "mods";
+        render();
+        await refreshMods(undefined, true);
+      },
+    },
+    {
+      label: "Install .xmp Mod Package",
+      cat: "Mods",
+      run: async () => {
+        state.view = "mods";
+        render();
+        await promptInstallXmpPackage();
+      },
+    },
     { label: "Go to Library", cat: "View", run: () => { state.view = "library"; render(); } },
+    { label: "Go to Mods", cat: "View", run: () => { state.view = "mods"; refreshMods(); render(); } },
     { label: "Go to Preparation", cat: "View", run: () => { state.view = "preparation"; render(); } },
     { label: "Go to Overlay & Profiles", cat: "View", run: () => { state.view = "profiles"; render(); } },
     { label: "Go to Saves", cat: "View", run: () => { state.view = "saves"; render(); } },
@@ -1902,6 +2480,14 @@ function setupGlobalEvents() {
           },
         },
         { sep: true },
+        {
+          label: "Mods & plugins",
+          run: async () => {
+            await selectTitle(targetEntry.title_id);
+            state.view = "mods";
+            render();
+          },
+        },
         {
           label: "Per-game overrides",
           run: async () => {
@@ -2171,6 +2757,7 @@ async function init() {
   if (boot.library.entries.length > 0) {
     await selectTitle(boot.library.entries[0].title_id);
   } else {
+    await refreshMods(null, false);
     render();
   }
   requestAnimationFrame(pollGamepad);

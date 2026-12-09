@@ -1,4 +1,11 @@
-//! Names the faulting code when title code crashes.
+//! Names the faulting code when title or plugin code crashes.
+//!
+//! ## Ownership, Threading, and Dataflow
+//! Process-wide vectored and unhandled exception filters read faulting thread `CONTEXT` records on
+//! whichever thread raised the exception. Registered `.xmp` plugin spans (`PLUGIN_MODULES`) and
+//! recent title debug lines (`SAID`) sit behind poison-safe `Mutex` guards; [`locate`] resolves
+//! addresses against registered plugin ranges first, then Win32 loaded modules, formatting crash
+//! frames to stderr and the optional append-only crash log file (`LOG`).
 //!
 //! A vectored handler sees every exception first, so it only prints the
 //! kinds that end a process (access violations and the like, and
@@ -701,9 +708,44 @@ fn frame_register_on_stack(
     register == 0 || (low..high).contains(&(registers[usize::from(register)] as usize))
 }
 
-/// `module+rva`, or the bare address.
+/// Registered `.xmp` plugin DLL ranges `(base, size, id)` for crash and stack attribution.
+static PLUGIN_MODULES: std::sync::Mutex<Vec<(usize, usize, String)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Registers a loaded `.xmp` plugin module spanning `[base, base + size)` so [`locate`]
+/// attributes addresses in that range as `plugin:<id>+<rva>`.
+///
+/// Re-registering an existing `base` replaces its previous entry. Passing `size == 0` removes any
+/// existing entry at `base` without inserting an empty range.
+pub fn register_plugin_module(id: &str, base: usize, size: usize) {
+    let mut modules = PLUGIN_MODULES.lock().unwrap_or_else(|e| e.into_inner());
+    modules.retain(|(b, _, _)| *b != base);
+    if size > 0 {
+        modules.push((base, size, id.to_owned()));
+    }
+}
+
+/// Unregisters any `.xmp` plugin module previously recorded at `base`.
+pub fn unregister_plugin_module(base: usize) {
+    let mut modules = PLUGIN_MODULES.lock().unwrap_or_else(|e| e.into_inner());
+    modules.retain(|(b, _, _)| *b != base);
+}
+
+fn plugin_of(address: usize) -> Option<String> {
+    let modules = PLUGIN_MODULES.lock().unwrap_or_else(|e| e.into_inner());
+    modules
+        .iter()
+        .rev()
+        .find(|&&(base, size, _)| address >= base && address - base < size)
+        .map(|&(base, _, ref id)| format!("plugin:{id}+{:#x}", address - base))
+}
+
+/// Formats `address` as `plugin:<id>+<rva>` for registered plugin modules, `<module>+<rva>` for
+/// loaded Win32 images, or the bare hex address.
 pub fn locate(address: usize) -> String {
-    module_of(address).unwrap_or_else(|| format!("{address:#x}"))
+    plugin_of(address)
+        .or_else(|| module_of(address))
+        .unwrap_or_else(|| format!("{address:#x}"))
 }
 
 fn module_of(address: usize) -> Option<String> {
@@ -763,7 +805,7 @@ fn memory_at(address: usize) -> String {
             _ => format!("protection {:#x}", info.Protect),
         },
     };
-    match module_of(address) {
+    match plugin_of(address).or_else(|| module_of(address)) {
         Some(module) if info.Type == MEM_IMAGE => format!("{protect}, in {module}"),
         _ => protect,
     }
@@ -796,6 +838,26 @@ mod tests {
             .collect();
         let system: Vec<_> = walked[1..].iter().map(|&f| f as usize).collect();
         assert_eq!(ours, system);
+    }
+
+    #[test]
+    fn locate_attributes_registered_plugin_modules_and_unregisters() {
+        let base = 0x7FFD_4000_0000usize;
+        let size = 0x4000usize;
+        register_plugin_module("acme.sample-plugin", base, size);
+        assert_eq!(locate(base), "plugin:acme.sample-plugin+0x0");
+        assert_eq!(locate(base + 0x12a4), "plugin:acme.sample-plugin+0x12a4");
+        assert_eq!(locate(base + size - 1), "plugin:acme.sample-plugin+0x3fff");
+        assert!(!locate(base + size).starts_with("plugin:acme.sample-plugin+"));
+        assert!(!locate(base - 1).starts_with("plugin:acme.sample-plugin+"));
+
+        // Re-registering the same base updates the id and span.
+        register_plugin_module("acme.updated-plugin", base, 0x1000);
+        assert_eq!(locate(base + 0x40), "plugin:acme.updated-plugin+0x40");
+        assert!(!locate(base + 0x1000).starts_with("plugin:acme.updated-plugin+"));
+
+        unregister_plugin_module(base);
+        assert!(!locate(base + 0x40).starts_with("plugin:"));
     }
 
     #[test]

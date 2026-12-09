@@ -1,4 +1,20 @@
 //! Runtime binary probing, warm-and-launch command generation, and isolated child execution.
+//!
+//! # Ownership & Threading
+//! [`RuntimePaths`] and [`LaunchPlan`] are immutable owned value structs (`Clone + Send + Sync`)
+//! constructed synchronously on the caller's thread before spawning any subprocesses.
+//! [`LaunchController`] holds atomic stop/PID flags (`Arc<LaunchController>`) shared lock-free
+//! between Tauri UI stop handlers and the detached worker thread inside
+//! [`run_isolated_child_streaming`], which spawns dedicated stdout/stderr reader threads per child.
+//!
+//! # Dataflow
+//! 1. [`RuntimeProbe::find_runtime_for_mode`] locates `boxon-release.exe`/`boxon-diag.exe`,
+//!    `vk-store`, `libvkback_unix.so`, and Wine/Proton runner paths.
+//! 2. [`LaunchPlan::build_launch_plan`] translates [`EffectiveConfig`] and optional XMP
+//!    `plugins.lock.json` paths into `vk-store` warm steps plus the `boxon run` command line
+//!    (mapping POSIX paths to Wine `Z:\...` paths when running under Wine/Proton).
+//! 3. [`run_isolated_child_streaming`] executes each command in its own process group, streaming
+//!    lines into [`parse_progress_line`] and live session logs.
 
 use std::fmt;
 use std::io::{BufRead, BufReader};
@@ -680,12 +696,25 @@ pub struct LaunchPlan {
 }
 
 impl LaunchPlan {
-    /// Builds one-click Vulkan shader-cache warm (`vk-store` or `boxon translate` fallback) and execution commands for `exe_path`.
+    /// Builds one-click Vulkan shader-cache warm (`vk-store` or `boxon translate` fallback) and
+    /// execution commands for `exe_path` without an active mod lockfile.
     pub fn build_warm_and_run_commands(
         runtime: &RuntimePaths,
         exe_path: &Path,
         shaders_dir: Option<&Path>,
         cfg: &EffectiveConfig,
+    ) -> Self {
+        Self::build_launch_plan(runtime, exe_path, shaders_dir, cfg, None)
+    }
+
+    /// Builds warm and execution commands for `exe_path`, appending `--plugin-plan <path>` before
+    /// any `--` guest `extra_args` when `plugin_plan` is `Some` (`MODDED` launch).
+    pub fn build_launch_plan(
+        runtime: &RuntimePaths,
+        exe_path: &Path,
+        shaders_dir: Option<&Path>,
+        cfg: &EffectiveConfig,
+        plugin_plan: Option<&Path>,
     ) -> Self {
         let uses_wine = runtime.runner_bin.is_some();
         let path_for = |p: &Path| -> String {
@@ -804,6 +833,10 @@ impl LaunchPlan {
         if !console.is_empty() {
             run_cmd.push("--console".to_owned());
             run_cmd.push(console.to_owned());
+        }
+        if let Some(plan_path) = plugin_plan {
+            run_cmd.push("--plugin-plan".to_owned());
+            run_cmd.push(path_for(plan_path));
         }
         if !cfg.extra_args.is_empty() {
             run_cmd.push("--".to_owned());
@@ -2034,6 +2067,134 @@ INVALID_LINE
             started.elapsed() < Duration::from_secs(3),
             "stop took too long: {:?}",
             started.elapsed()
+        );
+    }
+
+    #[test]
+    fn xmp_install_enable_lockfile_and_plugin_plan_cli_flag_generation() {
+        use crate::plugins::{
+            plugin_store_for, resolve_launch_plugin_plan, test_support::write_sample_xmp,
+        };
+        use boxon_plugins::PluginState;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let global = crate::config::GlobalConfig {
+            data_dir: data_dir.display().to_string(),
+            extra_args: vec!["--guest-flag".to_owned()],
+            ..Default::default()
+        };
+        let cfg = EffectiveConfig::resolve(&global, None);
+        let store = plugin_store_for(&global).expect("plugin store");
+
+        let proton_rt = RuntimePaths {
+            boxon_bin: PathBuf::from("/opt/boxon/bin/boxon-release.exe"),
+            host_boxon_bin: None,
+            vk_store_bin: None,
+            runner_bin: Some(PathBuf::from("/opt/boxon-proton/proton")),
+            umem_so: None,
+            compat_data_path: None,
+            compat_client_path: None,
+        };
+        let native_rt = RuntimePaths {
+            boxon_bin: PathBuf::from("C:\\Boxon\\boxon-release.exe"),
+            host_boxon_bin: None,
+            vk_store_bin: None,
+            runner_bin: None,
+            umem_so: None,
+            compat_data_path: None,
+            compat_client_path: None,
+        };
+
+        // 1. VANILLA launch omits --plugin-plan even after installing (while still disabled).
+        let xmp_path = write_sample_xmp(tmp.path(), "acme.sample-mod", "00000001");
+        store.install_xmp(&xmp_path).expect("install .xmp");
+
+        let (vanilla_opt, vanilla_lock) =
+            resolve_launch_plugin_plan(&store, "00000001", Some("1.0.0")).unwrap();
+        assert_eq!(vanilla_lock.plugin_state, PluginState::Vanilla);
+        assert!(vanilla_opt.is_none());
+
+        let vanilla_plan = LaunchPlan::build_launch_plan(
+            &proton_rt,
+            Path::new("/srv/library/00000001/target.exe"),
+            None,
+            &cfg,
+            vanilla_opt.as_deref(),
+        );
+        assert!(
+            !vanilla_plan.run_cmd.iter().any(|a| a == "--plugin-plan"),
+            "VANILLA run_cmd must omit --plugin-plan: {:?}",
+            vanilla_plan.run_cmd
+        );
+
+        // 2. Enabling the mod emits MODDED lockfile and passes --plugin-plan (Z:\ under Proton/Wine, before `--`).
+        store
+            .set_plugin_enabled("00000001", "acme.sample-mod", true)
+            .expect("enable mod");
+        let (modded_opt, modded_lock) =
+            resolve_launch_plugin_plan(&store, "00000001", Some("1.0.0")).unwrap();
+        assert_eq!(modded_lock.plugin_state, PluginState::Modded);
+        let lock_path = modded_opt.expect("modded lockfile path");
+        assert!(lock_path.is_file());
+
+        let modded_proton_plan = LaunchPlan::build_launch_plan(
+            &proton_rt,
+            Path::new("/srv/library/00000001/target.exe"),
+            None,
+            &cfg,
+            Some(&lock_path),
+        );
+        let flag_idx = modded_proton_plan
+            .run_cmd
+            .iter()
+            .position(|a| a == "--plugin-plan")
+            .expect("--plugin-plan flag present");
+        let sep_idx = modded_proton_plan
+            .run_cmd
+            .iter()
+            .position(|a| a == "--")
+            .expect("extra_args separator `--` present");
+        assert!(
+            flag_idx + 1 < sep_idx,
+            "--plugin-plan <path> must appear before `--` extra_args: {:?}",
+            modded_proton_plan.run_cmd
+        );
+        assert_eq!(
+            modded_proton_plan.run_cmd[flag_idx + 1],
+            to_wine_path(&lock_path)
+        );
+        if lock_path.to_string_lossy().starts_with('/') {
+            assert!(
+                modded_proton_plan.run_cmd[flag_idx + 1].starts_with("Z:\\"),
+                "Proton/Wine launch must convert POSIX lockfile path to Z:\\: {}",
+                modded_proton_plan.run_cmd[flag_idx + 1]
+            );
+        }
+        assert!(
+            !modded_proton_plan
+                .env
+                .iter()
+                .any(|(k, _)| k.contains("PLUGIN")),
+            "plugin plan must pass via CLI only, never env vars"
+        );
+
+        // 3. Native Windows runtime (no Wine runner) preserves native host path verbatim.
+        let modded_native_plan = LaunchPlan::build_launch_plan(
+            &native_rt,
+            Path::new("C:\\Games\\00000001\\target.exe"),
+            None,
+            &cfg,
+            Some(&lock_path),
+        );
+        let native_idx = modded_native_plan
+            .run_cmd
+            .iter()
+            .position(|a| a == "--plugin-plan")
+            .expect("--plugin-plan flag on native plan");
+        assert_eq!(
+            modded_native_plan.run_cmd[native_idx + 1],
+            lock_path.display().to_string()
         );
     }
 }

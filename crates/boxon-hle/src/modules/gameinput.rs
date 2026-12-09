@@ -3,6 +3,14 @@
 //! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
 //! too. A poll thread turns host state into readings (a new one per change)
 //! and runs device callbacks on connect and disconnect.
+//!
+//! ## Ownership, Threading, and Dataflow
+//! `HUB` owns a process-lifetime [`Hub`] whose background polling thread samples the active
+//! `Source` under `Hub::source` (`Mutex`), appends immutable reference-counted [`Reading`]s into
+//! `Hub::state` (`Mutex<State>`), and dispatches device status callbacks after releasing the lock.
+//! Title threads query readings concurrently; when retrieving gamepad state, atomic capture/filter
+//! guards (`INPUT_CAPTURED`, `HAS_PAD_FILTERS`) and a cloned snapshot of `PAD_FILTERS` zero or
+//! filter controller state via registered C-ABI [`PadFilterCallback`]s outside any runtime lock.
 #![allow(non_snake_case)]
 // Title code calls these through the objects, passing pointers the real API
 // would trust.
@@ -12,7 +20,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -21,10 +29,13 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
-/// The documented errors.
+/// `GAMEINPUT_E_DEVICE_DISCONNECTED`.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
+/// `GAMEINPUT_E_DEVICE_NOT_FOUND`.
 pub const DEVICE_NOT_FOUND: HRESULT = 0x838A_0002_u32 as i32;
+/// `GAMEINPUT_E_READING_NOT_FOUND`.
 pub const READING_NOT_FOUND: HRESULT = 0x838A_0003_u32 as i32;
+/// `GAMEINPUT_E_REFERENCE_TOO_OLD`.
 pub const REFERENCE_TOO_OLD: HRESULT = 0x838A_0004_u32 as i32;
 const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
 
@@ -118,6 +129,113 @@ struct KeyState {
 
 const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28);
 
+/// Mutable controller snapshot passed to registered plugin input filters before the title sees it.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PluginPadState {
+    /// Bitmask of held `GameInputGamepadButtons` flags.
+    pub buttons: u32,
+    /// Left analog trigger normalized to `[0.0, 1.0]`.
+    pub left_trigger: f32,
+    /// Right analog trigger normalized to `[0.0, 1.0]`.
+    pub right_trigger: f32,
+    /// Left thumbstick horizontal axis normalized to `[-1.0, 1.0]`.
+    pub left_thumb_x: f32,
+    /// Left thumbstick vertical axis normalized to `[-1.0, 1.0]` (up positive).
+    pub left_thumb_y: f32,
+    /// Right thumbstick horizontal axis normalized to `[-1.0, 1.0]`.
+    pub right_thumb_x: f32,
+    /// Right thumbstick vertical axis normalized to `[-1.0, 1.0]` (up positive).
+    pub right_thumb_y: f32,
+}
+
+const _: () = assert!(size_of::<PluginPadState>() == size_of::<PadState>());
+
+/// C-ABI callback invoked before returning a gamepad reading to the title (`xmp.input.v1`).
+pub type PadFilterCallback =
+    extern "C" fn(user: *mut core::ffi::c_void, state: *mut PluginPadState);
+
+#[derive(Clone, Copy)]
+struct PadFilterEntry {
+    id: u64,
+    cb: PadFilterCallback,
+    user: usize,
+}
+
+static INPUT_CAPTURED: AtomicBool = AtomicBool::new(false);
+static HAS_PAD_FILTERS: AtomicBool = AtomicBool::new(false);
+static PAD_FILTERS: Mutex<Vec<PadFilterEntry>> = Mutex::new(Vec::new());
+
+/// Registers (or updates in place if `id` already exists) a pre-title gamepad filter callback
+/// (`xmp.input.v1`).
+///
+/// Registered callbacks execute in registration order whenever the title reads gamepad state while
+/// [`is_input_captured`] is `false`.
+pub fn register_pad_filter(id: u64, cb: PadFilterCallback, user: usize) {
+    let mut filters = lock(&PAD_FILTERS);
+    if let Some(existing) = filters.iter_mut().find(|entry| entry.id == id) {
+        existing.cb = cb;
+        existing.user = user;
+    } else {
+        filters.push(PadFilterEntry { id, cb, user });
+    }
+    HAS_PAD_FILTERS.store(true, Ordering::Release);
+}
+
+/// Unregisters the pre-title gamepad filter callback identified by `id`, if present.
+pub fn unregister_pad_filter(id: u64) {
+    let mut filters = lock(&PAD_FILTERS);
+    filters.retain(|entry| entry.id != id);
+    HAS_PAD_FILTERS.store(!filters.is_empty(), Ordering::Release);
+}
+
+/// Sets whether a plugin overlay has captured controller input (`xmp.input.v1`).
+///
+/// When `captured` is `true`, gamepad state returned to the title has all buttons, triggers, and
+/// thumbsticks zeroed out.
+pub fn set_input_captured(captured: bool) {
+    INPUT_CAPTURED.store(captured, Ordering::Release);
+}
+
+/// Returns whether controller input is currently captured by a plugin overlay.
+pub fn is_input_captured() -> bool {
+    INPUT_CAPTURED.load(Ordering::Acquire)
+}
+
+fn filter_pad_state(state: PadState) -> PadState {
+    if is_input_captured() {
+        return PadState::default();
+    }
+    if !HAS_PAD_FILTERS.load(Ordering::Acquire) {
+        return state;
+    }
+    let snapshot = lock(&PAD_FILTERS).clone();
+    if snapshot.is_empty() {
+        return state;
+    }
+    let mut plugin_state = PluginPadState {
+        buttons: state.buttons,
+        left_trigger: state.left_trigger,
+        right_trigger: state.right_trigger,
+        left_thumb_x: state.left_x,
+        left_thumb_y: state.left_y,
+        right_thumb_x: state.right_x,
+        right_thumb_y: state.right_y,
+    };
+    for entry in snapshot {
+        (entry.cb)(entry.user as *mut c_void, &mut plugin_state);
+    }
+    PadState {
+        buttons: plugin_state.buttons,
+        left_trigger: plugin_state.left_trigger,
+        right_trigger: plugin_state.right_trigger,
+        left_x: plugin_state.left_thumb_x,
+        left_y: plugin_state.left_thumb_y,
+        right_x: plugin_state.right_thumb_x,
+        right_y: plugin_state.right_thumb_y,
+    }
+}
+
 /// Host input, or a fake in tests.
 trait Source: Send {
     /// The pad in host slot `slot`, `None` when the slot is empty.
@@ -175,6 +293,7 @@ pub struct Object {
     hub: *const Hub,
 }
 
+/// One COM `IGameInputDevice` instance exposed by [`Hub`].
 #[repr(C)]
 pub struct Device {
     vtable: &'static Table<21>,
@@ -251,6 +370,7 @@ enum Value {
     Keys(Vec<KeyState>),
 }
 
+/// Reference-counted COM `IGameInputReading` snapshot.
 #[repr(C)]
 pub struct Reading {
     vtable: &'static Table<25>,
@@ -353,6 +473,7 @@ struct State {
     running: Vec<(u64, ThreadId)>,
 }
 
+/// Input polling hub owning the `IGameInput` object, device slots, reading history, and callbacks.
 pub struct Hub {
     object: Object,
     devices: [Device; DEVICES],
@@ -433,8 +554,7 @@ impl Hub {
             (pads, source.keys())
         };
         static TRACKER: Mutex<OverlayInputTracker> = Mutex::new(OverlayInputTracker::new());
-        static SENT_STORAGE: std::sync::atomic::AtomicBool =
-            std::sync::atomic::AtomicBool::new(false);
+        static SENT_STORAGE: AtomicBool = AtomicBool::new(false);
         if !SENT_STORAGE.load(Ordering::Relaxed) {
             let storage = crate::runtime::title().storage;
             if !storage.as_os_str().is_empty()
@@ -1265,8 +1385,9 @@ extern "system" fn key_state(this: *const Reading, count: u32, out: *mut KeyStat
 extern "system" fn gamepad_state(this: *const Reading, out: *mut PadState) -> bool {
     match &reading(this).value {
         Value::Pad(state) if !out.is_null() => {
+            let filtered = filter_pad_state(*state);
             // SAFETY: checked non-null.
-            unsafe { out.write(*state) };
+            unsafe { out.write(filtered) };
             true
         }
         _ => false,
@@ -2608,8 +2729,12 @@ mod tests {
         assert_eq!(r.classify("GameInput.dll", &ImportSymbol::Ordinal(2)), None);
     }
 
+    /// Serializes tests that read `gamepad_state` while process-wide plugin filters/capture toggle.
+    static PAD_FILTER_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn pads_connect_report_and_disconnect() {
+        let _guard = lock(&PAD_FILTER_TEST_LOCK);
         let (hub, host) = fake();
         let log = Log::default();
         register(hub, GAMEPAD_KIND, 2, &log);
@@ -2671,6 +2796,7 @@ mod tests {
 
     #[test]
     fn keys_feed_the_keyboard_and_the_stand_in_pad() {
+        let _guard = lock(&PAD_FILTER_TEST_LOCK);
         let (hub, host) = fake();
         let log = Log::default();
         register(hub, KEYBOARD_KIND, 2, &log);
@@ -3162,5 +3288,90 @@ mod tests {
             tracker.step_at(&held, &[], true, t2 + Duration::from_millis(250)),
             vec![NAV_TOGGLE]
         );
+    }
+
+    #[test]
+    fn plugin_pad_filters_mask_buttons_and_input_capture_zeroes_state() {
+        let _guard = lock(&PAD_FILTER_TEST_LOCK);
+        struct ResetInputHooks;
+        impl Drop for ResetInputHooks {
+            fn drop(&mut self) {
+                set_input_captured(false);
+                unregister_pad_filter(101);
+                unregister_pad_filter(102);
+            }
+        }
+        let _reset = ResetInputHooks;
+        set_input_captured(false);
+        unregister_pad_filter(101);
+        unregister_pad_filter(102);
+
+        struct FilterCtx {
+            clear_buttons: u32,
+            calls: AtomicU32,
+        }
+
+        extern "C" fn mask_and_cut_throttle(user: *mut c_void, state: *mut PluginPadState) {
+            // SAFETY: test passes a valid `FilterCtx` pointer and `filter_pad_state` passes a valid `PluginPadState`.
+            let (ctx, state) = unsafe { (&*(user as *const FilterCtx), &mut *state) };
+            ctx.calls.fetch_add(1, Ordering::Relaxed);
+            state.buttons &= !ctx.clear_buttons;
+            state.right_trigger = 0.0;
+        }
+
+        extern "C" fn inject_shoulder(_user: *mut c_void, state: *mut PluginPadState) {
+            // SAFETY: `filter_pad_state` passes a valid `PluginPadState`.
+            let state = unsafe { &mut *state };
+            state.buttons |= RIGHT_SHOULDER;
+        }
+
+        let (hub, host) = fake();
+        let raw = PadState {
+            buttons: A | B | X,
+            left_trigger: 0.4,
+            right_trigger: 0.9,
+            left_x: -0.75,
+            left_y: 0.5,
+            right_x: 0.25,
+            right_y: -0.5,
+        };
+        host.lock().unwrap().pads[0] = Some(raw);
+        hub.poll();
+
+        let r = current(hub, GAMEPAD_KIND, 0).unwrap();
+        assert_eq!(pad(r), raw);
+
+        let ctx = FilterCtx {
+            clear_buttons: A | X,
+            calls: AtomicU32::new(0),
+        };
+        register_pad_filter(101, mask_and_cut_throttle, (&raw const ctx) as usize);
+        let filtered = pad(r);
+        assert_eq!(filtered.buttons, B);
+        assert_eq!(filtered.right_trigger, 0.0);
+        assert_eq!(filtered.left_trigger, 0.4);
+        assert_eq!((filtered.left_x, filtered.left_y), (-0.75, 0.5));
+        assert_eq!(ctx.calls.load(Ordering::Relaxed), 1);
+
+        // Chained filters run in registration order.
+        register_pad_filter(102, inject_shoulder, 0);
+        assert_eq!(pad(r).buttons, B | RIGHT_SHOULDER);
+        assert_eq!(ctx.calls.load(Ordering::Relaxed), 2);
+
+        // Input capture zeroes buttons, triggers, and sticks without running gameplay filters.
+        set_input_captured(true);
+        assert!(is_input_captured());
+        assert_eq!(pad(r), PadState::default());
+        assert_eq!(ctx.calls.load(Ordering::Relaxed), 2);
+
+        // Releasing capture restores active filters; unregistering restores raw state.
+        set_input_captured(false);
+        assert!(!is_input_captured());
+        assert_eq!(pad(r).buttons, B | RIGHT_SHOULDER);
+
+        unregister_pad_filter(101);
+        unregister_pad_filter(102);
+        assert_eq!(pad(r), raw);
+        release(r);
     }
 }

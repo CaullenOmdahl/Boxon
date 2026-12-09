@@ -1,5 +1,13 @@
 //! Runs a target binary's original x86-64 code natively, inside our process.
 //!
+//! ## Ownership, Threading, and Dataflow
+//! - [`PreparedImage`] owns a portable, lightly patched PE byte buffer built on any host.
+//! - On Windows, `LoadedImage` owns the mapped Win32 `HMODULE` lifetime, applies pre-execution
+//!   import bindings and declarative `CodeWrite` patches while single-threaded, and then
+//!   dispatches TLS callbacks and the entry point on target threads.
+//! - Crash attribution (`register_plugin_module`, `locate`) and thread hooks share poison-safe
+//!   process-wide synchronization so concurrent target and plugin threads can fault or exit safely.
+//!
 //! D3D12.X / GDK target executables are x86-64 PE32+ images built for a Zen 2
 //! CPU, so the machine code needs no translation. What differs is the
 //! platform underneath, so the loader's job is to:
@@ -28,7 +36,7 @@ pub mod descriptor_sites;
 mod console_insn;
 #[cfg(windows)]
 pub mod hooks;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 mod patch;
 pub mod frame_rate;
 pub mod pattern;
@@ -50,11 +58,12 @@ pub mod write_sites;
 
 #[cfg(windows)]
 pub use crash::{
-    locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
+    locate, log_crash, log_crashes_to, note_title_output, register_plugin_module, report_crashes,
+    report_unhandled, unregister_plugin_module,
 };
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use crash::save_on_crash;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 pub use patch::CodeWrite;
 pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use resolve::{ImportResolver, Provenance, Resolution};
