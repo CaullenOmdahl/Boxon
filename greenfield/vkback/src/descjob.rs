@@ -352,6 +352,7 @@ impl Ctx {
 enum BatchJobs {
     Flat(Vec<Job>),
     Sharded([Vec<Job>; DESC_SHARDS]),
+    Chunked(Vec<[Vec<Job>; DESC_SHARDS]>),
 }
 
 impl BatchJobs {
@@ -359,6 +360,7 @@ impl BatchJobs {
         match self {
             BatchJobs::Flat(v) => v.len(),
             BatchJobs::Sharded(s) => s.iter().map(Vec::len).sum(),
+            BatchJobs::Chunked(chunks) => chunks.iter().flat_map(|s| s.iter()).map(Vec::len).sum(),
         }
     }
 }
@@ -416,6 +418,8 @@ pub(crate) struct Aside {
     jobs: Vec<Job>,
     /// Pre-sharded queues populated directly during batched slot preparation.
     sharded: [Vec<Job>; DESC_SHARDS],
+    /// Completed pre-sharded chunks transferred zero-copy from parallel slot prep workers.
+    sharded_chunks: Vec<[Vec<Job>; DESC_SHARDS]>,
     /// Route incoming collected jobs directly into `sharded`.
     sharding: bool,
     /// Active caller-local batch nesting depth (`begin_aside_batch` / `flush_aside_batch`).
@@ -455,20 +459,27 @@ impl Aside {
         }
     }
 
-    /// Reserves capacity in each shard before extending from prepared slot chunks.
+    /// Transfers a pre-sharded chunk from `SlotPrepPool` into `sharded_chunks` without copying
+    /// `Job` elements, flushing any prior `self.sharded` jobs ahead of it to preserve FIFO order.
     #[inline]
-    pub(crate) fn reserve_sharded(&mut self, add: &[usize; DESC_SHARDS]) {
+    pub(crate) fn take_sharded_chunk(
+        &mut self,
+        src: &mut [Vec<Job>; DESC_SHARDS],
+        spare: Option<[Vec<Job>; DESC_SHARDS]>,
+    ) {
+        if src.iter().all(Vec::is_empty) {
+            return;
+        }
         if self.sharding {
-            for (dst, &n) in self.sharded.iter_mut().zip(add.iter()) {
-                if n > 0 {
-                    dst.reserve(n);
-                }
+            if self.sharded.iter().any(|v| !v.is_empty()) {
+                let prior = std::mem::take(&mut self.sharded);
+                self.sharded_chunks.push(prior);
             }
+            let mut empty = spare.unwrap_or_default();
+            std::mem::swap(src, &mut empty);
+            self.sharded_chunks.push(empty);
         } else {
-            let n: usize = add.iter().sum();
-            if n > 0 {
-                self.jobs.reserve(n);
-            }
+            self.extend_sharded_reuse(src);
         }
     }
 
@@ -536,7 +547,8 @@ impl Aside {
     }
 
     fn has_pending(&self) -> bool {
-        !self.jobs.is_empty() || (self.sharding && self.sharded.iter().any(|v| !v.is_empty()))
+        !self.jobs.is_empty()
+            || (self.sharding && (!self.sharded_chunks.is_empty() || self.sharded.iter().any(|v| !v.is_empty())))
     }
 
     /// `job` is collected (true) or the caller runs it now.
@@ -546,6 +558,10 @@ impl Aside {
                 if let Some(ctx) = &self.ctx {
                     let s = (slot_key(&ctx.boff, &ctx.dsz, &job) as usize) & (DESC_SHARDS - 1);
                     self.sharded[s].push(job);
+                    return true;
+                }
+                if let Job::Null { index, .. } | Job::ZeroStride { index } | Job::Buf(BufJob { index, .. }) = &job {
+                    self.sharded[(*index as usize) & (DESC_SHARDS - 1)].push(job);
                     return true;
                 }
             }
@@ -574,6 +590,14 @@ impl Aside {
             return None;
         }
         if self.sharding {
+            if !self.sharded_chunks.is_empty() {
+                if self.sharded.iter().any(|v| !v.is_empty()) {
+                    let tail = std::mem::replace(&mut self.sharded, into_sharded());
+                    self.sharded_chunks.push(tail);
+                }
+                self.sent = true;
+                return Some(BatchJobs::Chunked(std::mem::take(&mut self.sharded_chunks)));
+            }
             if self.sharded.iter().all(Vec::is_empty) {
                 return None;
             }
@@ -630,6 +654,7 @@ struct ShardPool {
     ctx: Option<Arc<Ctx>>,
     mem: Option<Arc<umem::Memory>>,
     shards: [Vec<Job>; DESC_SHARDS - 1],
+    chunk_shards: [Vec<Vec<Job>>; DESC_SHARDS - 1],
     notes: [Notes; DESC_SHARDS - 1],
     panicked: [bool; DESC_SHARDS - 1],
     done: usize,
@@ -660,7 +685,7 @@ fn start_helper() -> Option<Helper> {
                     .spawn(move || {
                         let mut seen = 0u64;
                         loop {
-                            let (ctx, mem, mut jobs) = {
+                            let (ctx, mem, mut jobs, mut chunk_jobs) = {
                                 let mut p = umem::lockwait::lock(&pool_w.0).unwrap_or_else(|e| e.into_inner());
                                 while p.epoch == seen {
                                     p = pool_w.1.wait(p).unwrap_or_else(|e| e.into_inner());
@@ -670,13 +695,24 @@ fn start_helper() -> Option<Helper> {
                                     p.ctx.clone().expect("shard ctx"),
                                     p.mem.clone(),
                                     std::mem::take(&mut p.shards[worker]),
+                                    std::mem::take(&mut p.chunk_shards[worker]),
                                 )
                             };
                             let mut notes = Notes::default();
-                            let panicked = run_jobs_slice(&jobs, &ctx, mem.as_deref(), &mut notes);
-                            jobs.clear();
+                            let mut panicked = false;
+                            if !jobs.is_empty() {
+                                panicked |= run_jobs_slice(&jobs, &ctx, mem.as_deref(), &mut notes);
+                                jobs.clear();
+                            }
+                            for cj in &mut chunk_jobs {
+                                if !cj.is_empty() {
+                                    panicked |= run_jobs_slice(cj, &ctx, mem.as_deref(), &mut notes);
+                                    cj.clear();
+                                }
+                            }
                             let mut p = umem::lockwait::lock(&pool_w.0).unwrap_or_else(|e| e.into_inner());
                             p.shards[worker] = jobs;
+                            p.chunk_shards[worker] = chunk_jobs;
                             p.notes[worker] = notes;
                             p.panicked[worker] = panicked;
                             p.done += 1;
@@ -706,6 +742,7 @@ fn start_helper() -> Option<Helper> {
                 let mut panicked = false;
                 let mut spare_flat: Option<Vec<Job>> = None;
                 let mut spare_sharded: Option<[Vec<Job>; DESC_SHARDS]> = None;
+                let mut spare_chunks: Vec<[Vec<Job>; DESC_SHARDS]> = Vec::new();
 
                 let run_sharded = |local: &mut [Vec<Job>; DESC_SHARDS - 1], shard0: &[Job], notes: &mut Notes| -> bool {
                     let mut pan = false;
@@ -774,6 +811,55 @@ fn start_helper() -> Option<Helper> {
                         }
                         spare_sharded = Some(shards);
                     }
+                    BatchJobs::Chunked(mut chunks) => {
+                        if (n as usize) < PARALLEL_MIN {
+                            for c in &mut chunks {
+                                for s in c.iter_mut() {
+                                    if !s.is_empty() {
+                                        panicked |= run_jobs_slice(s, ctx, mem, &mut notes);
+                                        s.clear();
+                                    }
+                                }
+                            }
+                        } else {
+                            {
+                                let mut p = umem::lockwait::lock(&pool.0).unwrap_or_else(|e| e.into_inner());
+                                p.ctx = Some(ctx.clone());
+                                p.mem = batch.mem.clone();
+                                for w in 0..(DESC_SHARDS - 1) {
+                                    p.chunk_shards[w].clear();
+                                    p.chunk_shards[w].reserve(chunks.len());
+                                    for c in &mut chunks {
+                                        p.chunk_shards[w].push(std::mem::take(&mut c[w + 1]));
+                                    }
+                                }
+                                p.panicked = [false; DESC_SHARDS - 1];
+                                p.done = 0;
+                                p.epoch += 1;
+                                pool.1.notify_all();
+                            }
+                            for c in &mut chunks {
+                                if !c[0].is_empty() {
+                                    panicked |= run_jobs_slice(&c[0], ctx, mem, &mut notes);
+                                    c[0].clear();
+                                }
+                            }
+                            let mut p = umem::lockwait::lock(&pool.0).unwrap_or_else(|e| e.into_inner());
+                            while p.done < DESC_SHARDS - 1 {
+                                p = pool.1.wait(p).unwrap_or_else(|e| e.into_inner());
+                            }
+                            for w in 0..(DESC_SHARDS - 1) {
+                                panicked |= p.panicked[w];
+                                notes.add(std::mem::take(&mut p.notes[w]));
+                                for (c, back) in chunks.iter_mut().zip(p.chunk_shards[w].drain(..)) {
+                                    c[w + 1] = back;
+                                }
+                            }
+                            p.ctx = None;
+                            p.mem = None;
+                        }
+                        spare_chunks = chunks;
+                    }
                 }
                 if panicked {
                     notes.note("descriptor bytes aside: the helper panicked (batch cut short)", String::new);
@@ -787,6 +873,11 @@ fn start_helper() -> Option<Helper> {
                 }
                 if let Some(shards) = spare_sharded {
                     s.spare_sharded.push(shards);
+                }
+                let room = 64usize.saturating_sub(s.spare_sharded.len());
+                if room > 0 && !spare_chunks.is_empty() {
+                    let take = spare_chunks.len().min(room);
+                    s.spare_sharded.extend(spare_chunks.drain(..take));
                 }
                 s.done += 1;
                 h2.1.notify_all();
@@ -1019,6 +1110,22 @@ impl VulkanBackend {
         self.aside_join();
     }
 
+    /// Pops up to `max` recycled sharded job buffers from the async helper for zero-copy chunks.
+    pub(crate) fn take_aside_spares(&self, max: usize) -> Vec<[Vec<Job>; DESC_SHARDS]> {
+        let Some(h) = self.aside.borrow().helper.clone() else {
+            return Vec::new();
+        };
+        let mut s = lock(&h);
+        let n = s.spare_sharded.len().min(max);
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            if let Some(sp) = s.spare_sharded.pop() {
+                out.push(sp);
+            }
+        }
+        out
+    }
+
     /// What is collected goes to the helper as a batch; later writes are collected behind it
     /// (the order rule). The ticket: the submission that reads them waits for it (`flush_held`,
     /// on the submission thread).
@@ -1073,11 +1180,12 @@ impl VulkanBackend {
         a.collecting = false;
         a.sharding = false;
         a.batch_depth = 0;
-        let has_sharded = a.sharded.iter().any(|v| !v.is_empty());
+        let has_sharded = !a.sharded_chunks.is_empty() || a.sharded.iter().any(|v| !v.is_empty());
         if a.jobs.is_empty() && !has_sharded {
             return;
         }
         let jobs = std::mem::take(&mut a.jobs);
+        let chunks = std::mem::take(&mut a.sharded_chunks);
         let sharded = std::mem::take(&mut a.sharded);
         let ctx = a.ctx.clone();
         drop(a);
@@ -1088,6 +1196,15 @@ impl VulkanBackend {
         for j in &jobs {
             if ctx.run(j, mem.as_deref(), &mut |s, o, b| ctx.write(s, o, b), &mut notes) == Located::Uncommitted {
                 note_uncommitted(&mut notes, j, "collected");
+            }
+        }
+        for chunk in &chunks {
+            for shard in chunk {
+                for j in shard {
+                    if ctx.run(j, mem.as_deref(), &mut |s, o, b| ctx.write(s, o, b), &mut notes) == Located::Uncommitted {
+                        note_uncommitted(&mut notes, j, "collected");
+                    }
+                }
             }
         }
         for shard in &sharded {
@@ -1220,6 +1337,32 @@ mod tests {
         assert!(matches!(shards[6 & 3][..], [Job::Null { index: 6, .. }]));
         assert!(matches!(shards[7 & 3][..], [Job::Buf(BufJob { index: 7, addr: 0x2000, .. })]));
         assert!(shards[0].is_empty());
+        assert!(a.take_batch_jobs(Vec::new, Default::default).is_none());
+    }
+
+    #[test]
+    fn chunked_sharded_handoff_preserves_per_slot_fifo_order() {
+        let mut a = Aside { collecting: true, sharding: true, ..Default::default() };
+        assert!(a.collect(Job::Null { index: 5, zero_stride: true }));
+        let mut chunk1: [Vec<Job>; DESC_SHARDS] = Default::default();
+        chunk1[5 & 3].push(Job::Buf(BufJob { index: 5, kind: 0, cbv: true, twin: false, addr: 0x1000, len: 64, texel: None, entry: None, clear_img: false }));
+        a.take_sharded_chunk(&mut chunk1, None);
+        // Interleaved direct push after chunk 1 stays behind chunk 1 and before chunk 2.
+        a.push_null_sharded(5, false);
+        let mut chunk2: [Vec<Job>; DESC_SHARDS] = Default::default();
+        chunk2[5 & 3].push(Job::Buf(BufJob { index: 5, kind: 0, cbv: false, twin: true, addr: 0x2000, len: 128, texel: None, entry: Some(1), clear_img: false }));
+        a.take_sharded_chunk(&mut chunk2, None);
+        // Trailing direct push stays after chunk 2.
+        a.push_null_sharded(7, true);
+        let batch = a.take_batch_jobs(Vec::new, Default::default).expect("chunked batch");
+        assert_eq!(batch.len(), 5);
+        let BatchJobs::Chunked(chunks) = batch else { panic!("expected chunked batch") };
+        assert_eq!(chunks.len(), 5);
+        assert!(matches!(chunks[0][5 & 3][..], [Job::Null { index: 5, zero_stride: true }]));
+        assert!(matches!(chunks[1][5 & 3][..], [Job::Buf(BufJob { index: 5, addr: 0x1000, .. })]));
+        assert!(matches!(chunks[2][5 & 3][..], [Job::Null { index: 5, zero_stride: false }]));
+        assert!(matches!(chunks[3][5 & 3][..], [Job::Buf(BufJob { index: 5, addr: 0x2000, .. })]));
+        assert!(matches!(chunks[4][7 & 3][..], [Job::Null { index: 7, zero_stride: true }]));
         assert!(a.take_batch_jobs(Vec::new, Default::default).is_none());
     }
 }

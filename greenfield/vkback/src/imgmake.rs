@@ -125,14 +125,8 @@ impl VulkanBackend {
                     let vk = pool_key(vty);
                     hit = self.img_pool.take(&vk).map(|(img, piece)| (img, piece, vk));
                 }
-                if hit.is_none() && self.vram_has_safety_floor() && self.img_pool.vram_bytes() > 0 {
-                    for (p_img, p_piece) in self.img_pool.drain_vram() {
-                        unsafe { self.d.dev.destroy_image(p_img, None); }
-                        self.arena.free(p_piece);
-                    }
-                    self.reclaim_arena_with_pool(self.done_serial, true);
-                }
                 if hit.is_none()
+                    && self.img_pool.total_bytes() > self.img_pool.vram_bytes()
                     && let Some(gty) = gtt_ty
                 {
                     let gk = pool_key(gty);
@@ -199,10 +193,12 @@ impl VulkanBackend {
             }
             let vram_ty = self.d.find_mem(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL);
             // INVARIANT (#195): Drain pooled VRAM images before allocating a new VRAM block or
-            // spilling to GTT (`O7`) so freed pieces can satisfy ready fits or reclaim whole BOs.
+            // spilling to GTT (`O7`), ONLY when the VRAM arena lacks a ready fit (`!has_ready_fit`).
+            // Keeping pooled VRAM images alive when a ready hole exists (`reuse_vram_hole`) preserves
+            // high `ImgPool` reuse in the `gtt_wanted && vram_has_safety_floor()` operating band.
             if poolable
-                && ((!gtt_wanted && vram_ty.is_some_and(|vty| !self.arena.has_ready_fit(vty, false, req, self.done_serial)))
-                    || (gtt_wanted && self.vram_has_safety_floor()))
+                && vram_ty.is_some_and(|vty| !self.arena.has_ready_fit(vty, false, req, self.done_serial))
+                && (!gtt_wanted || self.vram_has_safety_floor())
                 && self.img_pool.vram_bytes() > 0
             {
                 for (p_img, p_piece) in self.img_pool.drain_vram() {

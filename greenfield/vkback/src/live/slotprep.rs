@@ -54,7 +54,7 @@ pub(super) enum ChunkItem {
         addr: u64, fidx: u32, cache_fast: bool, words: [u32; 3],
         resource: u64, image: ash::vk::Image, srv: bool, known_placed: bool, clamped: bool,
     },
-    SamplerPresharded { addr: u64, words: [u32; 3] },
+    SamplerPresharded { addr: u64, words: [u32; 3], from_cache: bool },
     StructView { addr: u64, fidx: u32, cache_fast: bool, words: [u32; 3], at: u64 },
     Null { addr: u64, fidx: Option<u32>, words: [u32; 3] },
     NullPresharded { addr: u64, fidx: u32, cache_fast: bool, words: [u32; 3], kind: NullKind, clear_img: bool },
@@ -427,7 +427,7 @@ impl<'a, 'b> ChunkState<'a, 'b> {
     }
 
     #[inline(always)]
-    fn push_sampler(&mut self, addr: u64, words: [u32; 3], blob: &[u8]) -> bool {
+    fn push_sampler(&mut self, addr: u64, words: [u32; 3], blob: &[u8], from_cache: bool) -> bool {
         let Some(h) = self.snap.sampler_heaps.values().find(|h| h.kind == 1 && addr >= h.start && addr < h.start + u64::from(h.count) * 16) else {
             return false;
         };
@@ -436,7 +436,7 @@ impl<'a, 'b> ChunkState<'a, 'b> {
             return false;
         }
         crate::descjob::Job::push_bytes(&mut self.sharded[(sidx as usize) & (crate::descjob::DESC_SHARDS - 1)], 1, u64::from(sidx) * self.snap.sampler_size, blob);
-        self.items.push(ChunkItem::SamplerPresharded { addr, words });
+        self.items.push(ChunkItem::SamplerPresharded { addr, words, from_cache });
         true
     }
 
@@ -638,30 +638,9 @@ pub(super) fn prepare_slots_chunk_into(snap: &SlotPrepSnap<'_>, slots: &[SlotRea
             continue;
         }
 
-        // Stage C: view-identity ViewBlobCache hit on ViewTable/Placed slots (kind 0/2).
-        let slot_idx = if r.words[0] == frame::views::VIEW_TAG && frame::views::decode_constant_words(r.words).is_none() {
-            let slot_idx = st.slot_idx_for(fidx, r.addr);
-            if let Some(cached) = try_cached_blob(&cached_input, r.addr, slot_idx.map(|(idx, _)| idx), r.words) {
-                match cached {
-                    CachedKind::Tex { srv, resource, image, blob, known_placed } => {
-                        let (idx, cache_fast) = slot_idx.expect("try_cached_blob requires Some(idx) for Tex");
-                        st.out.tex_count += 1;
-                        st.emit_presharded_tex(r.addr, idx, cache_fast, r.words, *resource, *image, &blob.data[..blob.len], *srv, *known_placed, false);
-                    }
-                    CachedKind::Sampler { blob, .. } => {
-                        if !st.push_sampler(r.addr, r.words, &blob.data[..blob.len]) {
-                            st.push_fb(fb_slot, |o| &mut o.fb_sampler);
-                        }
-                    }
-                }
-                continue;
-            }
-            slot_idx
-        } else {
-            None
-        };
-
-        // Stage D: unified ViewTable classification via slotplan::classify_view.
+        // INVARIANT (#197): Classify ViewTable kind before consulting ViewBlobCache (Stage C) so
+        // rotating Constant / PlacedBuf / ResourceBuf / Struct slots skip guaranteed-miss
+        // placed_blobs/table_blobs lookups and go straight to Buffer/Null lowering.
         match classify_view(snap.table, r.words) {
             ResolvedPlan::NotAView => st.push_null(fidx, r.addr, r.words, NullKind::NotAView),
             ResolvedPlan::AddrZero { len } => st.push_null(fidx, r.addr, r.words, NullKind::AddrZero(len)),
@@ -698,10 +677,28 @@ pub(super) fn prepare_slots_chunk_into(snap: &SlotPrepSnap<'_>, slots: &[SlotRea
                     st.items.push(ChunkItem::Fallback { slot_idx: fb_slot, hits_before: st.out.hits });
                 }
             }
-            ResolvedPlan::PlacedTex { srv, address, resource, desc } => st.resolve_placed_tex(slot_idx, r.addr, r.words, fb_slot, srv, address, resource, desc),
-            ResolvedPlan::ResourceTex { srv, resource, desc } => st.resolve_res_tex(slot_idx, fidx, r.addr, r.words, fb_slot, srv, resource, desc),
+            ResolvedPlan::PlacedTex { srv, address, resource, desc } => {
+                let slot_idx = st.slot_idx_for(fidx, r.addr);
+                if let Some(CachedKind::Tex { srv: csrv, resource: res, image, blob, known_placed }) = try_cached_blob(&cached_input, r.addr, slot_idx.map(|(idx, _)| idx), r.words) {
+                    let (idx, cache_fast) = slot_idx.expect("try_cached_blob requires Some(idx) for Tex");
+                    st.out.tex_count += 1;
+                    st.emit_presharded_tex(r.addr, idx, cache_fast, r.words, *res, *image, &blob.data[..blob.len], *csrv, *known_placed, false);
+                } else {
+                    st.resolve_placed_tex(slot_idx, r.addr, r.words, fb_slot, srv, address, resource, desc);
+                }
+            }
+            ResolvedPlan::ResourceTex { srv, resource, desc } => {
+                let slot_idx = st.slot_idx_for(fidx, r.addr);
+                if let Some(CachedKind::Tex { srv: csrv, resource: res, image, blob, known_placed }) = try_cached_blob(&cached_input, r.addr, slot_idx.map(|(idx, _)| idx), r.words) {
+                    let (idx, cache_fast) = slot_idx.expect("try_cached_blob requires Some(idx) for Tex");
+                    st.out.tex_count += 1;
+                    st.emit_presharded_tex(r.addr, idx, cache_fast, r.words, *res, *image, &blob.data[..blob.len], *csrv, *known_placed, false);
+                } else {
+                    st.resolve_res_tex(slot_idx, fidx, r.addr, r.words, fb_slot, srv, resource, desc);
+                }
+            }
             ResolvedPlan::PlacedStruct { srv: true, at, .. } | ResolvedPlan::ResourceStruct { srv: true, at, .. } => {
-                if let Some((idx, cache_fast)) = slot_idx && idx < snap.heap_slots {
+                if let Some((idx, cache_fast)) = st.slot_idx_for(fidx, r.addr) && idx < snap.heap_slots {
                     st.items.push(ChunkItem::StructView { addr: r.addr, fidx: idx, cache_fast, words: r.words, at });
                 } else {
                     st.push_fb(fb_slot, |o| &mut o.fb_struct);
@@ -709,10 +706,14 @@ pub(super) fn prepare_slots_chunk_into(snap: &SlotPrepSnap<'_>, slots: &[SlotRea
             }
             ResolvedPlan::PlacedStruct { srv: false, .. } | ResolvedPlan::ResourceStruct { srv: false, .. } => st.push_fb(fb_slot, |o| &mut o.fb_struct),
             ResolvedPlan::Sampler { words } => {
-                if !(snap.fast_aside
+                if let Some(CachedKind::Sampler { blob, .. }) = try_cached_blob(&cached_input, r.addr, None, r.words) {
+                    if !st.push_sampler(r.addr, r.words, &blob.data[..blob.len], true) {
+                        st.push_fb(fb_slot, |o| &mut o.fb_sampler);
+                    }
+                } else if !(snap.fast_aside
                     && snap.sampler_epoch_ok
                     && snap.sampler_size > 0
-                    && snap.sampler_cache.get(&words).is_some_and(|&(_, blob)| st.push_sampler(r.addr, r.words, &blob.data[..blob.len])))
+                    && snap.sampler_cache.get(&words).is_some_and(|&(_, blob)| st.push_sampler(r.addr, r.words, &blob.data[..blob.len], false)))
                 {
                     st.push_fb(fb_slot, |o| &mut o.fb_sampler);
                 }

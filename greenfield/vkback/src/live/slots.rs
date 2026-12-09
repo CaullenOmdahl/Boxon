@@ -201,7 +201,12 @@ impl Live {
                 }
                 let mut use_coalesced = false;
                 let mut active_slots = slots;
-                let avail = std::thread::available_parallelism().map_or(MAX_PREP_THREADS, |n| n.get()).clamp(2, MAX_PREP_THREADS);
+                static AVAIL_THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+                let avail = *AVAIL_THREADS.get_or_init(|| {
+                    std::thread::available_parallelism()
+                        .map_or(MAX_PREP_THREADS, |n| n.get())
+                        .clamp(2, MAX_PREP_THREADS)
+                });
                 let fast_aside = self.be.can_fast_aside_buf();
                 self.be.stride_zeros_owed();
                 let watch_sh_tex_off = crate::slotplan::watch_sh_tex_off(self.be.watch.is_some());
@@ -427,17 +432,7 @@ impl Live {
         let mut aside_dur = std::time::Duration::ZERO;
         let mut bailed_at: Option<usize> = None;
         let mut committed_chunks = chunks.len();
-        {
-            let ta = crate::tick::Tick::now();
-            let mut total_jobs = [0usize; crate::descjob::DESC_SHARDS];
-            for c in chunks.iter() {
-                for (dst, src) in total_jobs.iter_mut().zip(c.sharded.iter()) {
-                    *dst += src.len();
-                }
-            }
-            self.be.aside.get_mut().reserve_sharded(&total_jobs);
-            aside_dur += ta.elapsed();
-        }
+        let mut spares = self.be.take_aside_spares(chunks.len());
 
         'outer: for (ci, chunk) in chunks.iter_mut().enumerate() {
             let mut retry_empty = self.be.slot_retry.is_empty();
@@ -574,7 +569,7 @@ impl Live {
                         self.slot_cache.insert_at(addr, cache_fast.then_some(fidx), words);
                         tex_dur += tt.elapsed();
                     }
-                    ChunkItem::SamplerPresharded { addr, words } => {
+                    ChunkItem::SamplerPresharded { addr, words, from_cache } => {
                         self.be.view_addr.remove(addr);
                         if !retry_empty {
                             if let Some(tries) = self.be.slot_retry.done(addr) {
@@ -587,7 +582,7 @@ impl Live {
                         }
                         batched_bufs += 1;
                         self.slot_cache.insert(addr, words);
-                        if self.be.view_cache.lookup(words, self.be.tex_epoch, self.be.sampler_epoch, &self.be.gone_ids).is_none()
+                        if !from_cache
                             && let crate::slotplan::ResolvedPlan::Sampler { words: w } = crate::slotplan::classify_view(&self.table, words)
                             && let Some(&(_s, blob)) = self.be.sampler_cache.get(&w)
                         {
@@ -795,7 +790,7 @@ impl Live {
                 }
             }
             let ta = crate::tick::Tick::now();
-            self.be.aside.get_mut().extend_sharded_reuse(&mut chunk.sharded);
+            self.be.aside.get_mut().take_sharded_chunk(&mut chunk.sharded, spares.pop());
             aside_dur += ta.elapsed();
             hits += chunk.hits;
         }
@@ -4415,9 +4410,20 @@ mod tests {
         let mut sampler_heaps = HashMap::default();
         sampler_heaps.insert(1, crate::Heap { kind: 1, start: sampler_start, count: 64, base: 0 });
 
-        // Leave `ViewTable`, `views`, `img_blobs`, and `sampler_cache` completely EMPTY so ONLY Stage C
+        // Populate `ViewTable` metadata for view-kind classification while leaving `views`,
+        // `img_blobs`, `placed_ids`, and `sampler_cache` completely EMPTY so ONLY Stage C
         // (`ViewBlobCache`) can resolve these rotated ring-buffer addresses.
-        let table = ViewTable::default();
+        let mut table = ViewTable::default();
+        let mut placed_res_words = [0u32; 14];
+        placed_res_words[0] = 3; // Texture2D (non-buffer)
+        let mut placed_rest = [0u32; 14];
+        placed_rest[1] = 4;
+        table.shapes.push((false, placed_res_words, placed_rest));
+        let mut tex_desc = [0u32; 10];
+        tex_desc[1] = 4;
+        table.entries.resize(6, (View::Constant { address: 0, size: 0 }, u32::MAX));
+        table.entries[4] = (View::Shader { resource: res_table, desc: Some(tex_desc) }, 1);
+        table.entries[5] = (View::Sampler([1u32; 13]), 1);
         let views = HashMap::default();
         let mut view_cache = crate::viewcache::ViewBlobCache::new();
         let tex_epoch = 7u64;
