@@ -37,10 +37,14 @@ function inferOverlayProfileMode(cfg) {
   const shadow = cfg.shadow_scale || "native";
   const mip = Number(cfg.mip_drop ?? 0);
   const budget = Number(cfg.streaming_budget_mb ?? 0);
+  const fpsNative = Boolean(cfg.fps_title_native ?? false);
+  const fps = Number(cfg.fps_limit ?? 60);
   if (
     console === "series-s" &&
     rt &&
     !autoScale &&
+    !fpsNative &&
+    fps === 60 &&
     present === "mailbox" &&
     Math.abs(scale - 1.0) < 0.015 &&
     shadow === "native" &&
@@ -53,6 +57,8 @@ function inferOverlayProfileMode(cfg) {
     console !== "series-s" &&
     rt &&
     !autoScale &&
+    !fpsNative &&
+    fps === 60 &&
     present === "mailbox" &&
     Math.abs(scale - 0.67) < 0.015 &&
     shadow === "native" &&
@@ -392,8 +398,9 @@ function renderLibrary() {
   const entry = selectedEntry();
   const isActive = state.launchStatus.active;
   const effProfile = (state.config?.console_profile || "series-x") === "series-s" ? "Series S" : "Series X";
+  const effNativeFps = state.titleOverride?.fps_limit == null && Boolean(state.config?.fps_title_native);
   const effFps = state.titleOverride?.fps_limit ?? state.config?.fps_limit ?? 60;
-  const fpsLabel = effFps === 0 ? "Uncapped FPS" : `${effFps} FPS`;
+  const fpsLabel = effNativeFps ? "Title Native FPS" : effFps === 0 ? "Uncapped FPS" : `${effFps} FPS`;
 
   const splashUrl = state.artUrls.get(`${entry.title_id}:splash`) || "";
   const coverUrl = state.artUrls.get(`${entry.title_id}:cover`) || "";
@@ -558,7 +565,8 @@ function renderProfiles() {
     : launchMode === "portwatch_rt_off"
       ? false
       : (cfg.rt_enabled ?? true);
-  const shownFps = isPw ? (cfg.fps_limit === 0 ? 0 : 60) : Number(cfg.fps_limit ?? 0);
+  const shownFpsNative = isPw ? false : Boolean(cfg.fps_title_native ?? false);
+  const shownFps = isPw ? 0 : Number(cfg.fps_limit ?? 60);
   const modeLock = isPw ? lockBadge("PortWatch") : isDiag ? lockBadge("Diagnostic") : "";
   const pwLock = isPw ? lockBadge("PortWatch") : "";
   const diagLock = isDiag ? lockBadge("Diagnostic") : "";
@@ -630,8 +638,8 @@ function renderProfiles() {
                <div class="muted" style="font-size:12.5px;margin-top:4px;">
                  ${
                    profileMode === "series-s"
-                     ? "1920x1080 Base Target · Render Scale 1.00× · Ray Tracing Off · Mailbox Present · Native Shadows · Mip Drop 0 · Auto Pool Budget"
-                     : "3840x2160 Base Target · Render Scale 0.67× · Ray Tracing On · Mailbox Present · Native Shadows · Mip Drop 0 · Auto Pool Budget"
+                     ? "1920x1080 Base Target · Render Scale 1.00× · Ray Tracing On · 60 FPS · Mailbox Present · Native Shadows · Mip Drop 0 · Auto Pool Budget"
+                     : "3840x2160 Base Target · Render Scale 0.67× · Ray Tracing On · 60 FPS · Mailbox Present · Native Shadows · Mip Drop 0 · Auto Pool Budget"
                  }
                </div>
              </div>`
@@ -696,8 +704,25 @@ function renderProfiles() {
                    .join("")}
                </div>
 
-               <div class="form-label">FPS limit (0 = uncapped)</div>
-               <input class="input" id="inp-ov-fps-limit" type="number" min="0" max="240" value="${shownFps}" style="width:120px">
+               <div class="form-label">FPS limit / frame pacing ${hintTip("Controls both the guest D3D12.X SetFrameIntervalX frame-token clock and the host Vulkan presenter pacer. Uncapped (0) removes all guest and host frame-interval sleeps; Title Native leaves SetFrameIntervalX under title control.")}</div>
+               <div class="form-row" style="flex-wrap:wrap;gap:8px;">
+                 <div class="segmented">
+                   ${[
+                     ["0", "Uncapped (0)"],
+                     ["30", "30"],
+                     ["45", "45"],
+                     ["60", "60"],
+                     ["120", "120"],
+                     ["native", "Title Native"],
+                   ]
+                     .map(([val, lbl]) => {
+                       const active = val === "native" ? shownFpsNative : (!shownFpsNative && shownFps === Number(val));
+                       return `<button class="seg-btn ${active ? "active" : ""}" data-ov-fps-preset="${val}" type="button">${lbl}</button>`;
+                     })
+                     .join("")}
+                 </div>
+                 <input class="input" id="inp-ov-fps-limit" type="number" min="0" max="240" value="${shownFps}" style="width:96px" ${shownFpsNative ? "disabled" : ""} title="Custom FPS cap (0 = uncapped, 1–240 Hz)">
+               </div>
 
                <div class="form-label">Display mode ${hintTip("Fullscreen or Borderless fills your physical monitor; Windowed sizes a centered floating window to Window Size.")}</div>
                <div class="segmented">
@@ -1332,8 +1357,8 @@ function bindViewHandlers(root) {
 
   // Overlay & Profiles
   const LOCKED_PROFILES = {
-    "series-s": { label: "Series S", console_profile: "series-s", output_resolution: "1920x1080", render_scale: 1.0, rt_enabled: true, present_mode: "mailbox", shadow_scale: "native", mip_drop: 0, streaming_budget_mb: 0 },
-    "series-x": { label: "Series X", console_profile: "series-x", output_resolution: "3840x2160", render_scale: 0.67, rt_enabled: true, present_mode: "mailbox", shadow_scale: "native", mip_drop: 0, streaming_budget_mb: 0 },
+    "series-s": { label: "Series S", console_profile: "series-s", output_resolution: "1920x1080", render_scale: 1.0, rt_enabled: true, fps_limit: 60, fps_title_native: false, present_mode: "mailbox", shadow_scale: "native", mip_drop: 0, streaming_budget_mb: 0 },
+    "series-x": { label: "Series X", console_profile: "series-x", output_resolution: "3840x2160", render_scale: 0.67, rt_enabled: true, fps_limit: 60, fps_title_native: false, present_mode: "mailbox", shadow_scale: "native", mip_drop: 0, streaming_budget_mb: 0 },
   };
   root.querySelectorAll("[data-ov-profile-mode]").forEach((btn) => {
     btn.onclick = async () => {
@@ -1352,6 +1377,8 @@ function bindViewHandlers(root) {
       state.config.render_scale_auto = false;
       state.config.render_scale = p.render_scale;
       state.config.rt_enabled = p.rt_enabled;
+      state.config.fps_limit = p.fps_limit;
+      state.config.fps_title_native = p.fps_title_native;
       state.config.present_mode = p.present_mode;
       state.config.shadow_scale = p.shadow_scale;
       state.config.mip_drop = p.mip_drop;
@@ -1398,9 +1425,27 @@ function bindViewHandlers(root) {
       if (lbl) lbl.textContent = `${Math.round(val * 100)}% (${val.toFixed(2)}x)`;
     };
   }
+  root.querySelectorAll("[data-ov-fps-preset]").forEach((btn) => {
+    btn.onclick = () => {
+      const preset = btn.dataset.ovFpsPreset;
+      if (preset === "native") {
+        state.config.fps_title_native = true;
+      } else {
+        state.config.fps_title_native = false;
+        state.config.fps_limit = Math.max(0, Math.min(240, Number(preset)));
+      }
+      render();
+    };
+  });
   const ovFpsInp = root.querySelector("#inp-ov-fps-limit");
   if (ovFpsInp) {
+    ovFpsInp.onchange = () => {
+      state.config.fps_title_native = false;
+      state.config.fps_limit = Math.max(0, Math.min(240, Number(ovFpsInp.value || 0)));
+      render();
+    };
     ovFpsInp.oninput = () => {
+      state.config.fps_title_native = false;
       state.config.fps_limit = Math.max(0, Math.min(240, Number(ovFpsInp.value || 0)));
     };
   }

@@ -3,8 +3,9 @@
 //! Tier 1 (`vkback` live): PresentMode, Forced Anisotropic Filtering, Mip LOD Bias, Present
 //! Sharpening, Streaming Detile Budget (`VKB_REFRESH_MB`), and Mini-HUD (`Off`/`Compact`/`Detailed`).
 //! Tier 2 (`boxon-loader` / `boxon-gpu-vk` live + `[Restart]`): live Render Scale (`0.50..=1.00`,
-//! clamped `>= 0.67` on FSR Upscaler 7), live FPS Limit (`30`/`40`/`60`/`90`/`120`/`Uncapped`),
-//! plus `[Restart]` Output Resolution and Console Profile persisted to `~/.config/boxon/overlay.conf`.
+//! clamped `>= 0.67` on FSR Upscaler 7), live FPS Limit (`30`/`40`/`45`/`48`/`60`/`90`/`120`/
+//! `Uncapped`/`Title Native`), plus `[Restart]` Output Resolution and Console Profile persisted
+//! to `~/.config/boxon/overlay.conf`.
 //! Tier 3 (`ExternalConfig`): optional, schema-driven atomic config editor for D3D12.X custom
 //! software and homebrew test workloads, loaded dynamically from `BOXON_OVERLAY_SCHEMA` or
 //! `~/.local/share/boxon/profiles/<title_id>.overlay.{toml,json}`.
@@ -28,7 +29,7 @@ pub const NAV_PREV_TAB: u64 = 8;
 pub const NAV_NEXT_TAB: u64 = 9;
 
 pub const OUTPUT_MODES: [(u32, u32); 5] = [(1280, 720), (1664, 936), (1920, 1080), (2560, 1440), (3840, 2160)];
-pub const FPS_CHOICES: [u32; 7] = [30, 40, 48, 60, 90, 120, 0];
+pub const FPS_CHOICES: [u32; 9] = [30, 40, 45, 48, 60, 90, 120, 0, u32::MAX];
 pub const ANISO_CHOICES: [u8; 4] = [0, 4, 8, 16];
 pub const REFRESH_MB_CHOICES: [u32; 4] = [32, 64, 128, 256];
 pub const RENDER_SCALE_STEPS: [u32; 12] = [50, 55, 60, 65, 67, 70, 75, 80, 85, 90, 95, 100];
@@ -116,6 +117,7 @@ static RT_ENABLED: AtomicBool = AtomicBool::new(true);
 static RENDER_SCALE_BITS: AtomicU32 = AtomicU32::new((2.0_f32 / 3.0).to_bits());
 static RENDER_SCALE_OVERRIDDEN: AtomicBool = AtomicBool::new(false);
 static FPS_LIMIT: AtomicU32 = AtomicU32::new(u32::MAX);
+static FPS_NATIVE_EXPLICIT: AtomicBool = AtomicBool::new(false);
 static UPSCALER: AtomicU32 = AtomicU32::new(6);
 static UI_EPOCH: AtomicU64 = AtomicU64::new(1);
 static INIT_DONE: AtomicBool = AtomicBool::new(false);
@@ -226,6 +228,15 @@ fn ensure_init(s: &mut OverlayState) {
         let off = matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off");
         RT_ENABLED.store(!off, Ordering::Relaxed);
     }
+    // INVARIANT (#218): Honor CLI/launcher `BOXON_FRAME_INTERVAL_MS` and `BOXON_FPS_LIMIT`
+    // overrides over `overlay.conf` in `vkback` so `OP_LIVE_FRAME` / `OP_LIVE_OVERLAY` never
+    // clobber `boxon_core::live_config` back to a stale `overlay.conf` `fps_limit` on frame 1.
+    if let Ok(v) = std::env::var("BOXON_FRAME_INTERVAL_MS") {
+        apply_env_frame_interval_ms(&v);
+    }
+    if let Ok(v) = std::env::var("BOXON_FPS_LIMIT") {
+        apply_env_fps_limit(&v);
+    }
     if let Ok(v) = std::env::var("BOXON_CONSOLE") {
         match v.trim().to_ascii_lowercase().as_str() {
             "series-s" | "s" | "seriess" => s.console_profile = 1,
@@ -291,11 +302,7 @@ fn apply_conf_text(s: &mut OverlayState, text: &str) {
                 RENDER_SCALE_BITS.store(sc.to_bits(), Ordering::Relaxed);
                 RENDER_SCALE_OVERRIDDEN.store(true, Ordering::Relaxed);
             },
-            "fps_limit" => if v.eq_ignore_ascii_case("uncapped") || v == "0" {
-                FPS_LIMIT.store(0, Ordering::Relaxed);
-            } else if let Ok(fps) = v.parse::<u32>() && (1..=1000).contains(&fps) {
-                FPS_LIMIT.store(fps, Ordering::Relaxed);
-            },
+            "fps_limit" => apply_env_fps_limit(v),
             "output_resolution" => if let Some((w, h)) = v.split_once(['x', 'X'])
                 && let (Ok(w), Ok(h)) = (w.trim().parse::<u32>(), h.trim().parse::<u32>())
                 && let Some(idx) = OUTPUT_MODES.iter().position(|&m| m == (w, h))
@@ -341,6 +348,8 @@ fn format_conf(s: &OverlayState) -> String {
     if fps != u32::MAX {
         let fps_str = if fps == 0 { "uncapped".to_owned() } else { fps.to_string() };
         out.push_str(&format!("fps_limit = {fps_str}\n"));
+    } else if FPS_NATIVE_EXPLICIT.load(Ordering::Relaxed) {
+        out.push_str("fps_limit = native\n");
     }
     let drop = mip_drop();
     if drop > 0 {
@@ -364,6 +373,44 @@ fn format_conf(s: &OverlayState) -> String {
         out.push_str("rt_enabled = false\n");
     }
     out
+}
+
+fn apply_env_fps_limit(raw: &str) {
+    let t = raw.trim();
+    if t.eq_ignore_ascii_case("native") || t.eq_ignore_ascii_case("title") {
+        FPS_LIMIT.store(u32::MAX, Ordering::Relaxed);
+        FPS_NATIVE_EXPLICIT.store(true, Ordering::Relaxed);
+    } else if t.eq_ignore_ascii_case("uncapped") || t == "0" {
+        FPS_LIMIT.store(0, Ordering::Relaxed);
+        FPS_NATIVE_EXPLICIT.store(false, Ordering::Relaxed);
+    } else if let Ok(fps) = t.parse::<u32>()
+        && (1..=1000).contains(&fps)
+    {
+        FPS_LIMIT.store(fps, Ordering::Relaxed);
+        FPS_NATIVE_EXPLICIT.store(false, Ordering::Relaxed);
+    }
+}
+
+fn apply_env_frame_interval_ms(raw: &str) {
+    let t = raw.trim();
+    if t.eq_ignore_ascii_case("native") || t.eq_ignore_ascii_case("title") {
+        FPS_LIMIT.store(u32::MAX, Ordering::Relaxed);
+        FPS_NATIVE_EXPLICIT.store(true, Ordering::Relaxed);
+    } else if t.eq_ignore_ascii_case("uncapped") || t == "0" {
+        FPS_LIMIT.store(0, Ordering::Relaxed);
+        FPS_NATIVE_EXPLICIT.store(false, Ordering::Relaxed);
+    } else if let Ok(ms) = t.parse::<f64>()
+        && ms.is_finite()
+        && ms >= 0.0
+    {
+        if ms == 0.0 {
+            FPS_LIMIT.store(0, Ordering::Relaxed);
+        } else {
+            let fps = (1000.0 / ms).round().clamp(1.0, 1000.0) as u32;
+            FPS_LIMIT.store(fps, Ordering::Relaxed);
+        }
+        FPS_NATIVE_EXPLICIT.store(false, Ordering::Relaxed);
+    }
 }
 
 fn resolve_host_path(p: PathBuf) -> PathBuf {
@@ -790,6 +837,7 @@ fn adjust_row(g: &mut OverlayState, dir: i32, confirm: bool) {
                     let idx = FPS_CHOICES.iter().position(|&f| f == cur).unwrap_or(0);
                     let next = FPS_CHOICES[cycle_index(FPS_CHOICES.len(), idx, dir)];
                     FPS_LIMIT.store(next, Ordering::Relaxed);
+                    FPS_NATIVE_EXPLICIT.store(next == u32::MAX, Ordering::Relaxed);
                 }
                 2 => {
                     g.output_idx = cycle_index(OUTPUT_MODES.len(), g.output_idx, dir);
@@ -866,7 +914,7 @@ pub fn snapshot() -> MenuSnapshot {
             let scale = f32::from_bits(RENDER_SCALE_BITS.load(Ordering::Relaxed));
             let fps = FPS_LIMIT.load(Ordering::Relaxed);
             let fps_val = match fps {
-                u32::MAX => "30 (Default)".into(),
+                u32::MAX => "Title Native".into(),
                 0 => "Uncapped".into(),
                 f => format!("{f} FPS"),
             };
@@ -1118,7 +1166,7 @@ precision = 2
         assert_eq!(shadow_scale_pct(), 100);
         assert_eq!(streaming_budget_mb(), 0);
         assert!(rt_enabled());
-        assert_eq!(FPS_CHOICES, [30, 40, 48, 60, 90, 120, 0]);
+        assert_eq!(FPS_CHOICES, [30, 40, 45, 48, 60, 90, 120, 0, u32::MAX]);
 
         let mut g = OverlayState { initialized: true, ..Default::default() };
         apply_conf_text(
@@ -1155,5 +1203,6 @@ precision = 2
         RT_ENABLED.store(true, Ordering::Relaxed);
         RENDER_SCALE_OVERRIDDEN.store(false, Ordering::Relaxed);
         FPS_LIMIT.store(u32::MAX, Ordering::Relaxed);
+        FPS_NATIVE_EXPLICIT.store(false, Ordering::Relaxed);
     }
 }

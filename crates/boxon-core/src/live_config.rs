@@ -87,16 +87,61 @@ pub fn live_render_scale() -> Option<f32> {
     (bits != 0).then(|| f32::from_bits(bits))
 }
 
-/// Sets the live FPS cap (`0` = uncapped, `> 0` = capped FPS) and notifies hooks + frame pacer.
-pub fn set_live_fps_limit(fps: u32) {
-    let prev = FPS_LIMIT.swap(fps, Ordering::Relaxed);
-    let ns = if fps == 0 {
+/// Sentinel FPS limit indicating un-overridden title-native `SetFrameIntervalX` pacing (`#218`).
+pub const FPS_LIMIT_TITLE_NATIVE: u32 = u32::MAX;
+
+/// Converts an FPS cap (`0` = uncapped, `> 0` = target Hz) to an exact rounded nanosecond frame
+/// interval (`60 -> 16_666_667` ns, `0 -> 0` ns).
+#[inline]
+pub fn fps_to_interval_ns(fps: u32) -> u64 {
+    if fps == 0 {
         0
     } else {
-        1_000_000_000 / u64::from(fps)
-    };
-    FRAME_INTERVAL_NS.store(ns, Ordering::Relaxed);
-    if prev != fps {
+        (1_000_000_000 + u64::from(fps) / 2) / u64::from(fps)
+    }
+}
+
+/// Directly sets or clears (`None` = title-native `SetFrameIntervalX`) the live frame-interval
+/// override in nanoseconds (`Some(0)` = uncapped `Duration::ZERO`), bumping the clock epoch on
+/// change (`#218`).
+pub fn set_live_frame_interval_ns(ns: Option<u64>) {
+    // INVARIANT (#218): `FRAME_INTERVAL_NS == u64::MAX` encodes `None` (title-native
+    // `SetFrameIntervalX`); `0` encodes uncapped (`Duration::ZERO`); positive values encode exact
+    // nanosecond frame intervals.
+    match ns.filter(|&v| v != u64::MAX) {
+        Some(val) => {
+            let approx_fps = if val == 0 {
+                0
+            } else {
+                ((1_000_000_000 + val / 2) / val).clamp(1, 1000) as u32
+            };
+            let prev_fps = FPS_LIMIT.swap(approx_fps, Ordering::Relaxed);
+            let prev_ns = FRAME_INTERVAL_NS.swap(val, Ordering::Relaxed);
+            if prev_ns != val || prev_fps != approx_fps {
+                FRAME_INTERVAL_EPOCH.fetch_add(1, Ordering::Release);
+            }
+        }
+        None => {
+            let prev_fps = FPS_LIMIT.swap(FPS_LIMIT_TITLE_NATIVE, Ordering::Relaxed);
+            let prev_ns = FRAME_INTERVAL_NS.swap(u64::MAX, Ordering::Relaxed);
+            if prev_ns != u64::MAX || prev_fps != FPS_LIMIT_TITLE_NATIVE {
+                FRAME_INTERVAL_EPOCH.fetch_add(1, Ordering::Release);
+            }
+        }
+    }
+}
+
+/// Sets the live FPS cap (`0` = uncapped, `u32::MAX` = title-native, `> 0` = capped FPS) and
+/// notifies hooks + frame pacer (`#218`).
+pub fn set_live_fps_limit(fps: u32) {
+    if fps == FPS_LIMIT_TITLE_NATIVE {
+        set_live_frame_interval_ns(None);
+        return;
+    }
+    let prev = FPS_LIMIT.swap(fps, Ordering::Relaxed);
+    let ns = fps_to_interval_ns(fps);
+    let prev_ns = FRAME_INTERVAL_NS.swap(ns, Ordering::Relaxed);
+    if prev != fps || prev_ns != ns {
         FRAME_INTERVAL_EPOCH.fetch_add(1, Ordering::Release);
         let addr = FPS_HOOK.load(Ordering::Acquire);
         if addr != 0 {
@@ -123,6 +168,7 @@ pub struct OverlayDefaults {
     pub console_profile: Option<String>,
     pub render_scale: Option<f32>,
     pub fps_limit: Option<u32>,
+    pub fps_limit_native: bool,
 }
 
 /// Converts a host Unix path (`/home/...`) to Wine `Z:\...` under `cfg(windows)`.
@@ -194,12 +240,17 @@ pub fn parse_overlay_conf(text: &str) -> OverlayDefaults {
                 }
             }
             "fps_limit" => {
-                if v.eq_ignore_ascii_case("uncapped") || v == "0" {
+                if matches!(v.to_ascii_lowercase().as_str(), "native" | "title") {
+                    out.fps_limit = None;
+                    out.fps_limit_native = true;
+                } else if v.eq_ignore_ascii_case("uncapped") || v == "0" {
                     out.fps_limit = Some(0);
+                    out.fps_limit_native = false;
                 } else if let Ok(fps) = v.parse::<u32>()
                     && (1..=1000).contains(&fps)
                 {
                     out.fps_limit = Some(fps);
+                    out.fps_limit_native = false;
                 }
             }
             _ => {}
@@ -220,6 +271,73 @@ pub fn load_overlay_defaults() -> OverlayDefaults {
         return OverlayDefaults::default();
     };
     parse_overlay_conf(&text)
+}
+
+/// Resolves the startup frame-interval override in nanoseconds from environment variables and
+/// `overlay.conf` defaults (`#218`).
+///
+/// Precedence:
+/// 1. `BOXON_FPS_LIMIT` (`"0"`/`"uncapped"` -> `Some(0)`, `"1..=1000"` -> `Some(fps_to_interval_ns)`, `"native"`/`"title"` -> `None`)
+/// 2. `BOXON_FRAME_INTERVAL_MS` (`"0"` -> `Some(0)`, `ms > 0` -> `Some((ms * 1_000_000.0).round())`, `"native"`/`"title"` -> `None`)
+/// 3. `overlay.conf` `fps_limit` (`fps_limit_native` -> `None`, `Some(fps)` -> `Some(fps_to_interval_ns)`)
+/// 4. `None` (title-native `SetFrameIntervalX`).
+pub fn resolve_startup_frame_interval_ns(
+    fps_limit_env: Option<&str>,
+    frame_interval_ms_env: Option<&str>,
+    defaults: &OverlayDefaults,
+) -> Option<u64> {
+    if let Some(raw) = fps_limit_env.map(str::trim).filter(|s| !s.is_empty()) {
+        if matches!(raw.to_ascii_lowercase().as_str(), "native" | "title") {
+            return None;
+        }
+        if raw.eq_ignore_ascii_case("uncapped") || raw == "0" {
+            return Some(0);
+        }
+        if let Ok(fps) = raw.parse::<u32>()
+            && (1..=1000).contains(&fps)
+        {
+            return Some(fps_to_interval_ns(fps));
+        }
+    }
+    if let Some(raw) = frame_interval_ms_env.map(str::trim).filter(|s| !s.is_empty()) {
+        if matches!(raw.to_ascii_lowercase().as_str(), "native" | "title") {
+            return None;
+        }
+        if raw.eq_ignore_ascii_case("uncapped") {
+            return Some(0);
+        }
+        if let Ok(ms) = raw.parse::<f64>()
+            && ms.is_finite()
+            && ms >= 0.0
+        {
+            return Some(if ms == 0.0 {
+                0
+            } else {
+                (ms * 1_000_000.0).round() as u64
+            });
+        }
+    }
+    if defaults.fps_limit_native {
+        return None;
+    }
+    defaults.fps_limit.map(fps_to_interval_ns)
+}
+
+/// Seeds [`FRAME_INTERVAL_NS`] once at startup from `BOXON_FPS_LIMIT`, `BOXON_FRAME_INTERVAL_MS`,
+/// or `overlay.conf` before title code executes `SetFrameIntervalX` (`#218`).
+pub fn init_frame_interval_from_env_or_conf() -> Option<u64> {
+    static INIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *INIT.get_or_init(|| {
+        let fps_env = crate::env::var("BOXON_FPS_LIMIT");
+        let ms_env = crate::env::var("BOXON_FRAME_INTERVAL_MS");
+        let conf = load_overlay_defaults();
+        let resolved =
+            resolve_startup_frame_interval_ns(fps_env.as_deref(), ms_env.as_deref(), &conf);
+        // INVARIANT (#218): Seed `FRAME_INTERVAL_NS` before the guest's first `SetFrameIntervalX`
+        // so `FPS Limit = 0` (`Uncapped`) or `60` applies on frame 1 instead of locking to 30 Hz.
+        set_live_frame_interval_ns(resolved);
+        resolved
+    })
 }
 
 const NAV_TOGGLE: u64 = 1;
@@ -745,6 +863,71 @@ console_profile = series-x
         assert_eq!(parsed.fps_limit, Some(45));
         assert_eq!(parsed.console_profile.as_deref(), Some("series-s"));
         assert!(persisted.contains("present_mode = immediate\n"));
+
+        reset_d3d12_state_for_test();
+    }
+
+    #[test]
+    fn startup_frame_interval_precedence_and_live_override_wiring() {
+        let _guard = test_guard();
+        reset_d3d12_state_for_test();
+
+        let conf_60 = parse_overlay_conf("fps_limit = 60\n");
+        let conf_uncapped = parse_overlay_conf("fps_limit = uncapped\n");
+        let conf_native = parse_overlay_conf("fps_limit = native\n");
+        assert_eq!(conf_60.fps_limit, Some(60));
+        assert_eq!(conf_uncapped.fps_limit, Some(0));
+        assert!(conf_native.fps_limit_native);
+
+        // 1. BOXON_FPS_LIMIT wins over BOXON_FRAME_INTERVAL_MS and overlay.conf.
+        assert_eq!(
+            resolve_startup_frame_interval_ns(Some("0"), Some("33.333"), &conf_60),
+            Some(0)
+        );
+        assert_eq!(
+            resolve_startup_frame_interval_ns(Some("60"), Some("33.333"), &conf_uncapped),
+            Some(16_666_667)
+        );
+        assert_eq!(
+            resolve_startup_frame_interval_ns(Some("native"), Some("16.667"), &conf_60),
+            None
+        );
+
+        // 2. BOXON_FRAME_INTERVAL_MS wins over overlay.conf.
+        assert_eq!(
+            resolve_startup_frame_interval_ns(None, Some("0"), &conf_60),
+            Some(0)
+        );
+        assert_eq!(
+            resolve_startup_frame_interval_ns(None, Some("16.667"), &conf_uncapped),
+            Some(16_667_000)
+        );
+
+        // 3. overlay.conf fallback -> None when unconfigured or native.
+        assert_eq!(
+            resolve_startup_frame_interval_ns(None, None, &conf_60),
+            Some(16_666_667)
+        );
+        assert_eq!(
+            resolve_startup_frame_interval_ns(None, None, &conf_uncapped),
+            Some(0)
+        );
+        assert_eq!(
+            resolve_startup_frame_interval_ns(None, None, &conf_native),
+            None
+        );
+        assert_eq!(
+            resolve_startup_frame_interval_ns(None, None, &OverlayDefaults::default()),
+            None
+        );
+
+        // Live atomic round-trip: Some(0), Some(16_666_667), and None (title-native).
+        set_live_frame_interval_ns(Some(0));
+        assert_eq!(frame_interval_override().map(|(ns, _)| ns), Some(0));
+        set_live_fps_limit(60);
+        assert_eq!(frame_interval_override().map(|(ns, _)| ns), Some(16_666_667));
+        set_live_fps_limit(FPS_LIMIT_TITLE_NATIVE);
+        assert_eq!(frame_interval_override(), None);
 
         reset_d3d12_state_for_test();
     }

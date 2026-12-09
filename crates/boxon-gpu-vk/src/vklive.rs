@@ -177,7 +177,10 @@ pub(crate) fn frame_note(frame: u64) {
     let fresh = misses.saturating_sub(MISSES.swap(misses, Relaxed));
     let mut call = Call { a: [frame, wall, crate::FRAME_SYNC_US.swap(0, Relaxed), io[0], io[1] >> 10, fresh], ..Default::default() };
     // SAFETY: as in `send`.
-    unsafe { crate::unixgate::dispatch(c.dispatch, c.funcs, codes::OP_LIVE_FRAME, (&raw mut call).cast()) };
+    let st = unsafe { crate::unixgate::dispatch(c.dispatch, c.funcs, codes::OP_LIVE_FRAME, (&raw mut call).cast()) };
+    if st == 0 {
+        sync_overlay_outputs(&call);
+    }
 }
 
 /// Standalone: at each present, once a second, the frame line in the host's format.
@@ -475,7 +478,9 @@ fn sync_overlay_outputs(call: &Call) {
     if call.o[1] != 0 {
         boxon_core::live_config::set_live_render_scale(f32::from_bits(call.o[1] as u32));
     }
-    if call.o[2] != u64::from(u32::MAX) {
+    if call.o[2] == u64::from(u32::MAX) {
+        boxon_core::live_config::set_live_frame_interval_ns(None);
+    } else {
         boxon_core::live_config::set_live_fps_limit(call.o[2] as u32);
     }
     if call.o[3] != 0 {
