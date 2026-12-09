@@ -42,9 +42,7 @@ const EXCEPTIONS: &[(&str, &str)] = &[
 ];
 
 /// Text source files exempted only from the 512 KiB size limit (magic/NUL/encoded-run checks still run).
-const SIZE_EXCEPTIONS: &[&str] = &[
-    "greenfield/vkshader/src/emit/lower.rs",
-];
+const SIZE_EXCEPTIONS: &[&str] = &[];
 
 /// Signatures of formats that must never be committed.
 const FORBIDDEN_MAGIC: &[(&[u8], &str)] = &[
