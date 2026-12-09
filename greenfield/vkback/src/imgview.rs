@@ -50,7 +50,11 @@ impl VulkanBackend {
         Ok(v)
     }
 
-    /// Takes the views made of `image` out of the view cache (to retire them with it).
+    /// Takes the views made of `image` out of the view cache (to retire them with it), and bumps
+    /// `tex_epoch` (`#197`) so [`viewcache::ViewBlobCache`] drops stale entries referencing those views.
+    ///
+    /// Note: [`Self::img_blob`], [`Self::view_for`], and [`Self::null_view`] are additive read-through
+    /// caches that do not invalidate existing view/image mappings and therefore do not bump `tex_epoch`.
     pub(crate) fn take_views(&mut self, image: vk::Image) -> Vec<vk::ImageView> {
         let taken: Vec<vk::ImageView> = self.views_of.remove(&image).unwrap_or_default().iter().filter_map(|k| self.views.remove(k)).collect();
         for &v in &taken {
@@ -58,6 +62,7 @@ impl VulkanBackend {
             self.img_blobs.remove(&(0, raw));
             self.img_blobs.remove(&(1, raw));
         }
+        self.bump_tex_epoch();
         taken
     }
 

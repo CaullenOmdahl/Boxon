@@ -129,7 +129,8 @@ pub(crate) struct Life {
 }
 
 impl Life {
-    /// `image` was freed (its memory goes back).
+    /// `image` was freed (its memory goes back). Callers on `VulkanBackend` must also bump
+    /// `tex_epoch` when retiring/freeing live images so `view_cache` invalidates (`#197`).
     pub(crate) fn image_freed(&mut self, image: vk::Image) {
         self.gtt.remove(&image);
         self.partial_min_lod.remove(&image);
@@ -250,6 +251,7 @@ impl VulkanBackend {
         self.unnamed.remove(&id);
         let views = self.take_views(img.image);
         self.retire_image(img, views, "image let go (source gone) while descriptors show it");
+        self.bump_tex_epoch();
         self.texw.remove(id);
         self.texw.publish();
         self.tex_keys.remove(&id);

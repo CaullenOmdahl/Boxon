@@ -164,6 +164,7 @@ impl VulkanBackend {
         match self.make_image(&d, id, Some(k)) {
             Ok(i) => {
                 self.images.insert(id, i);
+                self.bump_tex_epoch();
                 self.lazy.remove(&id);
                 self.unnamed.insert(id, (std::time::Instant::now(), self.frame_no));
                 Ensured::Made
@@ -371,6 +372,7 @@ impl VulkanBackend {
             self.lazy.insert(id, (img.desc, key));
             let views = self.take_views(img.image);
             self.retire_image(img, views, "image let go idle while descriptors show it");
+            self.bump_tex_epoch();
             if self.texw.watched(id) {
                 self.texw.remove(id);
             }

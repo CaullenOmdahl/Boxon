@@ -63,6 +63,8 @@ mod slotwrite;
 mod skiplist;
 mod pixprobe;
 mod imgview;
+mod slotplan;
+mod viewcache;
 mod residency;
 mod srclife;
 mod fill;
@@ -341,6 +343,10 @@ pub struct VulkanBackend {
     /// Heap samplers by description (one per description, not one per slot write).
     sampler_cache: HashMap<[u32; 13], (vk::Sampler, Blob)>,
     sampler_epoch: u64,
+    /// View-identity descriptor blob cache (`#197`), owned single-threaded by live descriptor prep.
+    pub(crate) view_cache: viewcache::ViewBlobCache,
+    /// Monotonic invalidation epoch bumped on image/view/target/`held_from`/`partial_min_lod` changes (`#197`).
+    pub(crate) tex_epoch: u64,
     img_blobs: HashMap<(u32, u64), Blob>,
     views: HashMap<ViewKey, vk::ImageView>,
     /// The keys of `views` by image: an image's views go with it without a scan of every view
@@ -793,6 +799,8 @@ impl VulkanBackend {
                 cpu_uploads: (0, 0),
                 sampler_cache: HashMap::new(),
                 sampler_epoch: 0,
+                view_cache: viewcache::ViewBlobCache::new(),
+                tex_epoch: 0,
                 img_blobs: HashMap::new(),
                 views: HashMap::new(),
                 views_of: HashMap::new(),
@@ -1417,6 +1425,7 @@ impl VulkanBackend {
                             freed_arena = true;
                         }
                         self.life.image_freed(i.image);
+                        self.bump_tex_epoch();
                     }
                 }
             }
@@ -2290,37 +2299,15 @@ impl VulkanBackend {
         let b = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
         unsafe { self.vk.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[b], &[], &[]) };
     }
-}
 
-/// Largest descriptor any binding writes (RDNA2 RADV: sampled image 64 bytes; RDNA4: 32).
-pub(crate) const DESC_MAX: usize = 64;
-
-/// A descriptor blob (at most [`DESC_MAX`] bytes), without a heap allocation per descriptor.
-#[derive(Clone, Copy)]
-pub(crate) struct Blob {
-    pub(crate) data: [u8; DESC_MAX],
-    pub(crate) len: usize,
-}
-
-impl Blob {
-    pub(crate) fn new(len: u64) -> Blob {
-        assert!(len <= DESC_MAX as u64, "descriptor of {len} bytes");
-        Blob { data: [0; DESC_MAX], len: len as usize }
+    /// Bumps the texture/view invalidation epoch so [`viewcache::ViewBlobCache`] drops stale texture entries (`#197`).
+    #[inline]
+    pub(crate) fn bump_tex_epoch(&mut self) {
+        self.tex_epoch = self.tex_epoch.wrapping_add(1);
     }
 }
 
-impl std::ops::Deref for Blob {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        &self.data[..self.len]
-    }
-}
-
-impl std::ops::DerefMut for Blob {
-    fn deref_mut(&mut self) -> &mut [u8] {
-        &mut self.data[..self.len]
-    }
-}
+pub(crate) use viewcache::{Blob, DESC_MAX};
 
 pub(crate) fn hash_bytes(b: &[u8]) -> u64 {
     // FNV-1a over 8-byte words: cheap, enough to see a texture change.
@@ -2412,6 +2399,7 @@ impl Backend for VulkanBackend {
                     match self.make_image(&d, obj.id, Some(frame::texture::TexKey::Object(obj.id))) {
                         Ok(i) => {
                             self.images.insert(obj.id, i);
+                            self.bump_tex_epoch();
                             // Written by the GPU: what views placed at its address show (`alias_at`).
                             if d.flags & 7 != 0 {
                                 if let Some(a) = r.address.or(obj.addresses.first().copied()).or_else(|| r.heap.and_then(|(h, off)| self.cfg.heap_addrs.get(&h).map(|b| b + off))) {
@@ -2446,6 +2434,7 @@ impl Backend for VulkanBackend {
         // An image goes with its views (a new image may get the same handle), once the GPU is past
         // the last batch that may use them. Descriptors written earlier may still name the views,
         // but the title no longer reads a destroyed resource through them (as on D3D12).
+        let mut tex_changed = false;
         if let Some(img) = self.images.remove(&id) {
             let mut views = self.take_views(img.image);
             let indexed = self.attach_of.remove(&img.image);
@@ -2455,6 +2444,7 @@ impl Backend for VulkanBackend {
             };
             views.extend(akeys.iter().filter_map(|k| self.attach_cache.remove(k)));
             self.retire_image(img, views, "image destroyed or superseded while descriptors show it");
+            tex_changed = true;
         }
         if self.texw.watched(id) {
             self.texw.remove(id);
@@ -2463,13 +2453,14 @@ impl Backend for VulkanBackend {
         self.tex_keys.remove(&id);
         self.fill_info.remove(&id);
         self.runs.plan_cache.remove(&id);
-        self.held_from.remove(&id);
+        tex_changed |= self.held_from.remove(&id).is_some();
         self.lazy.remove(&id);
         for p in PLANES {
             if let Some(t) = self.twins.remove(&(id, p)) {
                 // The twin goes with its depth texture, once the GPU is past them.
                 let views = self.take_views(t.image);
                 self.retire_image(Img { image: t.image, mem: t.mem, desc: t.desc, fmt: t.fmt, bpp: 0, layers: 1, mips: 1, depth: false, base: 0 }, views, "depth twin destroyed while descriptors show it");
+                tex_changed = true;
             }
         }
         self.twin_slots.retain(|_, v| v.0 != id);
@@ -2477,11 +2468,16 @@ impl Backend for VulkanBackend {
         // (Scanned only for an id it holds, `target_ids`; every insert goes through `target_at`.)
         if self.target_ids.remove(&id).is_some() {
             self.targets_at.retain(|_, v| *v != id);
+            tex_changed = true;
+        }
+        if tex_changed {
+            self.bump_tex_epoch();
         }
         self.naming.remove(&id);
         crate::slotwrite::destroyed(id, self.frame_no);
         if self.gone_ids.len() >= (1 << 16) {
             self.gone_ids.clear();
+            self.view_cache.clear();
         }
         self.gone_ids.insert(id);
         self.unnamed.remove(&id);

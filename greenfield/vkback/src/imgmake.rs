@@ -286,6 +286,7 @@ impl VulkanBackend {
                 }
             }
         }
+        self.bump_tex_epoch();
     }
 }
 

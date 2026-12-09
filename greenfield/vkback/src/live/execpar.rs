@@ -440,6 +440,19 @@ impl Live {
     ) -> Option<bool> {
         let tb_start = texback_ids.len();
         let mut any_miss = false;
+        let plan_input = crate::slotplan::PurePlanInput {
+            table: &self.table,
+            buffers: &self.be.buffers,
+            gone_ids: &self.be.gone_ids,
+            known: &self.known,
+            placed_ids: &self.be.placed_ids,
+            targets_at: &self.be.targets_at,
+            held_from: &self.be.held_from,
+            images: &self.be.images,
+            sampler_heaps: &self.be.heaps,
+            view_align,
+            texel_align,
+        };
         for r in slots {
             if r.addr & DEDUPED != 0 {
                 return None;
@@ -457,107 +470,16 @@ impl Live {
                 continue;
             }
             any_miss = true;
-            let resolved = self.table.resolve_ref(r.words);
-            if matches!(
-                resolved,
-                frame::views::ResolvedRef::Borrowed(frame::views::View::Sampler(_) | frame::views::View::ConsoleSampler(_))
-            ) {
-                let ok = self.be.heaps.values().any(|h| {
-                    h.kind == 1
-                        && r.addr >= h.start
-                        && r.addr < h.start + u64::from(h.count) * 16
-                        && (r.addr - h.start) / 16 < 2048
-                });
-                if !ok {
-                    return None;
-                }
-                continue;
-            }
-            let Some(idx) = fidx.or_else(|| self.be.slot_index(r.addr)) else {
-                return None;
-            };
-            if !self.idx_pure_for_stage1(idx) {
-                return None;
-            }
-            let pure_miss = match resolved {
-                frame::views::ResolvedRef::Constant { address, .. }
-                | frame::views::ResolvedRef::Borrowed(&frame::views::View::Constant { address, .. }) => {
-                    address == 0 || address % view_align == 0
-                }
-                frame::views::ResolvedRef::Placed { unordered, resource, rest, address }
-                    if resource[0] == 1 =>
-                {
-                    if rest[1] == viewdesc::SRV_STRUCTURE {
-                        !unordered
-                    } else {
-                        let desc: [u32; 10] = rest[..10].try_into().unwrap();
-                        let (first, _, stride, raw_d) = viewdesc::buffer(!unordered, &desc);
-                        let raw = raw_d || desc[0] == 39;
-                        let esize = if raw {
-                            4u64
-                        } else if stride != 0 && desc[0] == 0 {
-                            u64::from(stride)
-                        } else {
-                            u64::from(fmt::dxgi(desc[0], false).map_or(4, |f| f.1))
-                        };
-                        let typed = !raw && !(stride != 0 && desc[0] == 0);
-                        let at = address.wrapping_add(first.saturating_mul(esize));
-                        at == 0 || (at % view_align == 0 && !(typed && at % texel_align != 0))
-                    }
-                }
-                frame::views::ResolvedRef::Placed { unordered, resource, rest, address } => {
-                    if rest[1] == viewdesc::SRV_STRUCTURE {
-                        !unordered
-                    } else {
-                        let mut key_words = *resource;
-                        key_words[1] = 0;
-                        key_words[13] = 0;
-                        let alias = if self.be.targets_at.contains_key(&address) {
-                            let mut b = [0u8; 56];
-                            for (i, w) in key_words.iter().enumerate() {
-                                b[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
-                            }
-                            ResourceDesc::parse(&b).and_then(|rd| self.be.alias_at(address, &rd))
-                        } else {
-                            None
-                        };
-                        match alias {
-                            Some(aid) => self.image_pure_for_stage1(aid, !unordered),
-                            None => match self.be.placed_ids.get(&(address, key_words)).copied() {
-                                Some(pid) => {
-                                    let first = if !unordered && rest[1] == 4 { rest[4].min(15) } else { 0 };
-                                    !self.be.held_from.get(&pid).is_some_and(|&h| first < h)
-                                        && self.image_pure_for_stage1(pid, !unordered)
-                                }
-                                None => false,
-                            },
-                        }
-                    }
-                }
-                frame::views::ResolvedRef::Borrowed(frame::views::View::Shader { resource, desc: Some(d) })
-                | frame::views::ResolvedRef::Borrowed(frame::views::View::Unordered { resource, desc: Some(d), .. }) => {
-                    let srv = matches!(resolved, frame::views::ResolvedRef::Borrowed(frame::views::View::Shader { .. }));
-                    if d[1] == viewdesc::SRV_STRUCTURE {
-                        srv
-                    } else if d[1] == 1 {
-                        let (first, _, stride, raw) = viewdesc::buffer(srv, d);
-                        let esize = if raw { 4u64 } else if stride != 0 && d[0] == 0 { u64::from(stride) } else { u64::from(fmt::dxgi(d[0], false).map_or(4, |f| f.1)) };
-                        let typed = !raw && !(stride != 0 && d[0] == 0);
-                        *resource == 0
-                            || self.be.gone_ids.contains(resource)
-                            || (self.known.contains(resource)
-                                && self.be.buffers.get(resource).is_some_and(|&(base, _)| {
-                                    let at = base + first * esize;
-                                    at == 0 || (at % view_align == 0 && !(typed && at % texel_align != 0))
-                                }))
-                    } else {
-                        *resource == 0 || self.be.gone_ids.contains(resource) || (self.known.contains(resource) && self.image_pure_for_stage1(*resource, srv))
-                    }
-                }
-                frame::views::ResolvedRef::NotAView(_) | frame::views::ResolvedRef::Stale | frame::views::ResolvedRef::BeyondTable | frame::views::ResolvedRef::BadShape => true,
-                _ => false,
-            };
-            if !pure_miss {
+            if !crate::slotplan::classify_pure(
+                &plan_input,
+                r.addr,
+                fidx.or_else(|| self.be.slot_index(r.addr)),
+                r.words,
+                |idx| self.idx_pure_for_stage1(idx),
+                |id, srv| self.image_pure_for_stage1(id, srv),
+            )
+            .unwrap_or(false)
+            {
                 return None;
             }
         }

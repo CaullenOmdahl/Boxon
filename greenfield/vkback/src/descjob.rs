@@ -1181,6 +1181,23 @@ mod tests {
     }
 
     #[test]
+    fn slot_key_maps_both_halves_of_64b_rdna2_descriptor_to_same_slot() {
+        let boff = [0, 0x800_0000, 0x1000_0000, 0x1800_0000, 0x2000_0000, 0x2800_0000, 0x3000_0000];
+        let mut dsz = [32; 7];
+        dsz[0] = 64;
+        let slot = 42u32;
+        let off = boff[0] + u64::from(slot) * 64;
+        let src: [u8; 64] = std::array::from_fn(|i| i as u8);
+        let mut jobs = Vec::new();
+        Job::push_bytes(&mut jobs, 0, off, &src);
+        assert_eq!(jobs.len(), 2);
+        assert!(matches!(jobs[0], Job::Bytes { sel: 0, len: 32, off: o, .. } if o == off));
+        assert!(matches!(jobs[1], Job::Bytes { sel: 0, len: 32, off: o, .. } if o == off + 32));
+        assert_eq!(slot_key(&boff, &dsz, &jobs[0]), slot);
+        assert_eq!(slot_key(&boff, &dsz, &jobs[1]), slot);
+    }
+
+    #[test]
     fn batched_sharded_flushing_preserves_per_slot_fifo_order() {
         let boff = [0, 0x800_0000, 0x1000_0000, 0x1800_0000, 0x2000_0000, 0x2800_0000, 0x3000_0000];
         let dsz = [32; 7];

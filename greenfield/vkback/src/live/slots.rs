@@ -204,8 +204,9 @@ impl Live {
                 let avail = std::thread::available_parallelism().map_or(MAX_PREP_THREADS, |n| n.get()).clamp(2, MAX_PREP_THREADS);
                 let fast_aside = self.be.can_fast_aside_buf();
                 self.be.stride_zeros_owed();
-                let watch_sh_tex_off = crate::slotwrite::watch_sh_tex_off(self.be.watch.is_some());
-                let sampler_epoch_ok = self.be.sampler_epoch == crate::config_overlay::sampler_epoch();
+                let watch_sh_tex_off = crate::slotplan::watch_sh_tex_off(self.be.watch.is_some());
+                let sampler_epoch = crate::config_overlay::sampler_epoch();
+                let sampler_epoch_ok = self.be.sampler_epoch == sampler_epoch;
                 let counts = crate::desc_counts(self.be.cfg.heap_slots);
                 let run_prep = |me: &Self, s: &[SlotRead], chunks: &mut Vec<slotprep::ChunkOut>| -> (usize, usize) {
                     let threads = (s.len() / 512).clamp(2, avail);
@@ -260,6 +261,9 @@ impl Live {
                         sampler_cache: &me.be.sampler_cache,
                         sampler_heaps: &me.be.heaps,
                         sampler_size: me.be.sampler_size,
+                        view_cache: &me.be.view_cache,
+                        tex_epoch: me.be.tex_epoch,
+                        sampler_epoch,
                         sampler_epoch_ok,
                     };
                     let n_chunks = prepare_slots_parallel_into(&snap, s, threads, chunks);
@@ -510,6 +514,9 @@ impl Live {
                             }
                             if cache {
                                 self.slot_cache.insert_at(addr, cache_fast.then_some(fidx), words);
+                                if let Some(&blob) = self.be.img_blobs.get(&(u32::from(!srv), ash::vk::Handle::as_raw(view))) {
+                                    self.be.view_cache.insert_tex(words, self.be.tex_epoch, srv, resource, image, blob, known_placed);
+                                }
                             } else {
                                 self.forget_slots();
                             }
@@ -580,6 +587,12 @@ impl Live {
                         }
                         batched_bufs += 1;
                         self.slot_cache.insert(addr, words);
+                        if self.be.view_cache.lookup(words, self.be.tex_epoch, self.be.sampler_epoch, &self.be.gone_ids).is_none()
+                            && let crate::slotplan::ResolvedPlan::Sampler { words: w } = crate::slotplan::classify_view(&self.table, words)
+                            && let Some(&(_s, blob)) = self.be.sampler_cache.get(&w)
+                        {
+                            self.be.view_cache.insert_sampler(words, self.be.sampler_epoch, blob);
+                        }
                     }
                     ChunkItem::StructView { addr, fidx, cache_fast, words, at } => {
                         self.be.slot_reset(fidx);
@@ -881,246 +894,465 @@ impl Live {
         }
     }
 
-    fn slot_reads_fast_serial(&mut self, slots: &[SlotRead], seq: u64) {
+    /// Populates `self.be.view_cache` for a texture view resolved and committed on a cold miss.
+    fn cache_committed_tex(&mut self, words: [u32; 3], srv: bool, resource: u64, desc: &[u32; 10], known_placed: bool) {
+        if resource == 0 {
+            if let Some(&(img, view)) = self.be.nulls.get(&(desc[1], !srv))
+                && let Some(&blob) = self.be.img_blobs.get(&(u32::from(!srv), ash::vk::Handle::as_raw(view)))
+            {
+                self.be.view_cache.insert_tex(words, self.be.tex_epoch, srv, 0, img.image, blob, false);
+            }
+            return;
+        }
+        if srv {
+            if let Some((image, _depth, key, _)) = crate::slotplan::resolve_srv_key(
+                &self.be.images,
+                &self.be.life.partial_min_lod,
+                &self.be.held_from,
+                self.be.d.min_lod,
+                resource,
+                desc,
+            ) && let Some(&view) = self.be.views.get(&key)
+                && let Some(&blob) = self.be.img_blobs.get(&(0, ash::vk::Handle::as_raw(view)))
+            {
+                self.be.view_cache.insert_tex(words, self.be.tex_epoch, true, resource, image, blob, known_placed);
+            }
+        } else if let Some(&img) = self.be.images.get(&resource)
+            && !img.depth
         {
-            let index_slots = self.be.index_slots;
-            let view_align = self.be.view_align();
-            let texel_align = self.be.texel_align();
-            let mut stale_empty = self.stale_words.is_empty();
-            let mut fast_aside = self.be.can_fast_aside_buf();
-            let n = slots.len();
-            let mut hits = 0u64;
-            for i in 0..n {
-                if i + 12 < n {
-                    let next_addr = unsafe { slots.get_unchecked(i + 12).addr };
-                    self.slot_cache.prefetch(next_addr);
-                    if index_slots {
-                        self.be.view_addr.prefetch(next_addr);
+            let held = self.be.held_from.get(&resource).copied().unwrap_or(0);
+            if let Some((ty, mip, mips, layer, layers)) = crate::slotplan::view_range_or_clamped(false, desc, &img, held) {
+                let key = crate::ViewKey {
+                    image: img.image,
+                    ty,
+                    fmt: img.fmt,
+                    mip,
+                    mips,
+                    layer,
+                    layers,
+                    min_lod: 0,
+                    comps: crate::viewdesc::components(false, desc, img.depth),
+                };
+                if let Some(key) = crate::VulkanBackend::uav_key_ro(&self.be.d.instance, self.be.d.phys, key, img.fmt, &img.desc)
+                    && let Some(&view) = self.be.views.get(&key)
+                    && let Some(&blob) = self.be.img_blobs.get(&(1, ash::vk::Handle::as_raw(view)))
+                {
+                    self.be.view_cache.insert_tex(words, self.be.tex_epoch, false, resource, img.image, blob, known_placed);
+                }
+            }
+        }
+    }
+
+    /// Populates `self.be.view_cache` for a placed texture view committed on a cold miss.
+    fn cache_committed_placed_tex(&mut self, words: [u32; 3], srv: bool, address: u64, resource: &[u32; 14], desc: &[u32; 10]) {
+        let (id, known_placed, _) = crate::slotplan::resolve_placed_tex_id(
+            &self.be.targets_at,
+            &self.be.images,
+            &self.be.placed_ids,
+            address,
+            resource,
+        );
+        if let Some(pid) = id {
+            self.cache_committed_tex(words, srv, pid, desc, known_placed);
+        }
+    }
+
+    /// Populates `self.be.view_cache` after `write_view` + `forget_slots` succeeds for a texture or sampler slot.
+    fn cache_committed_view(&mut self, addr: u64, fast_idx: Option<u32>, words: [u32; 3]) {
+        enum CommittedKind {
+            Sampler([u32; 13]),
+            PlacedTex(bool, u64, [u32; 14], [u32; 10]),
+            ResTex(bool, u64, [u32; 10]),
+            Other,
+        }
+        let kind = match crate::slotplan::classify_view(&self.table, words) {
+            crate::slotplan::ResolvedPlan::Sampler { words: w } => CommittedKind::Sampler(w),
+            crate::slotplan::ResolvedPlan::PlacedTex { srv, address, resource, desc } => {
+                CommittedKind::PlacedTex(srv, address, *resource, *desc)
+            }
+            crate::slotplan::ResolvedPlan::ResourceTex { srv, resource, desc } => {
+                CommittedKind::ResTex(srv, resource, *desc)
+            }
+            _ => CommittedKind::Other,
+        };
+        match kind {
+            CommittedKind::Sampler(w) => {
+                if let Some(&(_s, blob)) = self.be.sampler_cache.get(&w) {
+                    self.be.view_cache.insert_sampler(words, self.be.sampler_epoch, blob);
+                }
+            }
+            CommittedKind::PlacedTex(srv, address, resource, desc) => {
+                if fast_idx.or_else(|| self.be.slot_index(addr)).is_some_and(|idx| self.be.image_slots.contains(idx)) {
+                    self.cache_committed_placed_tex(words, srv, address, &resource, &desc);
+                }
+            }
+            CommittedKind::ResTex(srv, resource, desc) => {
+                if fast_idx.or_else(|| self.be.slot_index(addr)).is_some_and(|idx| self.be.image_slots.contains(idx)) {
+                    self.cache_committed_tex(words, srv, resource, &desc, false);
+                }
+            }
+            CommittedKind::Other => {}
+        }
+    }
+
+    /// Attempts Stage C `ViewBlobCache` commit and Stage D `classify_view` fast commit on serial
+    /// paths (`allow_aside_samplers == true` in `slot_reads_fast_serial`, `false` in `slot_read_miss`).
+    #[allow(clippy::too_many_arguments)]
+    fn try_write_serial_classified(
+        &mut self,
+        r: &SlotRead,
+        fidx: Option<u32>,
+        seq: u64,
+        fast_aside: bool,
+        index_slots: bool,
+        view_align: u64,
+        texel_align: u64,
+        sampler_epoch: u64,
+        counts: [u32; 7],
+        watch_sh_tex_off: bool,
+        stale_empty: &mut bool,
+        allow_aside_samplers: bool,
+    ) -> bool {
+        if allow_aside_samplers && fast_aside {
+            let slot_idx = fidx.or_else(|| self.be.slot_index(r.addr));
+            let cinput = crate::slotplan::CachedPlanInput {
+                view_cache: &self.be.view_cache,
+                tex_epoch: self.be.tex_epoch,
+                sampler_epoch,
+                gone_ids: &self.be.gone_ids,
+                images: &self.be.images,
+                read_hooks: &self.be.read_hooks,
+                uav_image_slots: &self.be.uav_image_slots,
+                structure_views: self.be.rtas.structure_views_map(),
+                fresh_images: self.be.arena.fresh_images(),
+                paced_set: &self.be.texw.paced_set,
+                retry_bloom: self.be.slot_retry.bloom_snapshot(),
+                heap_slots: self.be.slot_cap(),
+                strides_cap: self.be.non_null_slots.bit_cap(),
+                desc_cnt: [counts[0], counts[1]],
+                fast_aside,
+                watch_sh_tex_off,
+                sampler_size: self.be.sampler_size,
+            };
+            if let Some(cached) = crate::slotplan::try_cached_blob(&cinput, r.addr, slot_idx, r.words).cloned() {
+                match cached {
+                    crate::viewcache::CachedKind::Tex { srv, resource, image, blob, known_placed } => {
+                        let idx = slot_idx.expect("try_cached_blob requires Some(idx) for Tex");
+                        if !known_placed && resource != 0 {
+                            self.obj(resource, seq);
+                        }
+                        self.be.clear_structure_view_slot(idx);
+                        self.be.view_addr.remove(r.addr);
+                        if self.be.buffer_slots.remove(idx) && self.be.strides.is_some() {
+                            self.be.stride_owed = Some(idx);
+                            self.be.stride_zeros_owed();
+                        }
+                        let had_img = self.be.image_slots.contains(idx);
+                        self.be.update_img_binding_bits(idx, srv, had_img);
+                        self.be.queue_desc(u32::from(!srv), idx, &blob);
+                        self.be.show_image(idx, Some(image));
+                        if resource != 0 && (known_placed || self.be.placed_keys.contains_key(&resource) || self.be.evictable(resource) || self.be.images.get(&resource).is_some_and(|i| i.depth)) {
+                            self.be.slot_set(idx, Some(resource));
+                        } else if self.be.slot_img.get(idx as usize).copied().unwrap_or(0) != 0 {
+                            self.be.slot_set(idx, None);
+                        }
+                        if !index_slots {
+                            self.be.slot_read_at_index(r.addr, idx);
+                        }
+                        if !self.be.slot_retry.is_empty()
+                            && let Some(tries) = self.be.slot_retry.done(r.addr)
+                        {
+                            self.be.note("slot written at a retry (what it lacked is there now)", || format!("{:#x} after {tries} tries", r.addr));
+                        }
+                        self.be.slot_writes.0 += 1;
+                        self.be.hot_counts.inc_write_view();
+                        self.slot_cache.insert_at(r.addr, fidx, r.words);
+                        return true;
+                    }
+                    crate::viewcache::CachedKind::Sampler { blob } => {
+                        if let Some(h) = self.be.heaps.values().find(|h| h.kind == 1 && r.addr >= h.start && r.addr < h.start + u64::from(h.count) * 16) {
+                            let sidx = ((r.addr - h.start) / 16) as u32;
+                            if sidx < 2048 {
+                                self.be.view_addr.remove(r.addr);
+                                let off = u64::from(sidx) * self.be.sampler_size;
+                                self.be.queue_write(self.be.dbuf1.buf, off, &blob);
+                                if !self.be.slot_retry.is_empty() {
+                                    let _ = self.be.slot_retry.done(r.addr);
+                                }
+                                if !self.be.texw.paced_set.is_empty() {
+                                    self.be.texw.paced_set.remove(&r.addr);
+                                }
+                                self.be.slot_writes.0 += 1;
+                                self.be.hot_counts.inc_write_view();
+                                self.slot_cache.insert(r.addr, r.words);
+                                return true;
+                            }
+                        }
                     }
                 }
-                let r = unsafe { slots.get_unchecked(i) };
-                if r.addr & DEDUPED == 0 {
-                    let cw = cache_words_for(r.words);
-                    let (hit, fidx) = self.slot_cache.fast_holds(r.addr, cw);
-                    if hit {
-                        hits += 1;
-                        match fidx {
-                            Some(idx) => {
-                                if self.be.read_hooks.contains(idx) {
-                                    self.be.slot_read_at_index(r.addr, idx);
-                                }
-                            }
-                            None => self.be.slot_read_at(r.addr),
-                        }
-                        continue;
+            }
+        }
+
+        enum SerialPlan {
+            AddrZero(u64),
+            Const(u64, u32),
+            PlacedBuf(bool, u64, u64, [u32; 10]),
+            PlacedTex(bool, u64, [u32; 14], [u32; 10]),
+            ResBuf(bool, u64, [u32; 10]),
+            ResTex(bool, u64, [u32; 10]),
+            Sampler([u32; 13]),
+            Stale,
+            Slow,
+        }
+        let plan = match crate::slotplan::classify_view(&self.table, r.words) {
+            crate::slotplan::ResolvedPlan::AddrZero { len } => SerialPlan::AddrZero(len),
+            crate::slotplan::ResolvedPlan::Constant { address, size } => SerialPlan::Const(address, size),
+            crate::slotplan::ResolvedPlan::PlacedBuf { srv, base, rsize, desc } => SerialPlan::PlacedBuf(!srv, base, rsize, *desc),
+            crate::slotplan::ResolvedPlan::PlacedTex { srv, address, resource, desc } => SerialPlan::PlacedTex(!srv, address, *resource, *desc),
+            crate::slotplan::ResolvedPlan::ResourceBuf { srv, resource, desc } => SerialPlan::ResBuf(srv, resource, *desc),
+            crate::slotplan::ResolvedPlan::ResourceTex { srv, resource, desc } => SerialPlan::ResTex(srv, resource, *desc),
+            crate::slotplan::ResolvedPlan::Sampler { words } => SerialPlan::Sampler(words),
+            crate::slotplan::ResolvedPlan::Stale => SerialPlan::Stale,
+            _ => SerialPlan::Slow,
+        };
+        match plan {
+            SerialPlan::AddrZero(len) => {
+                if self.be.write_addr_zero_slot(r.addr, fidx, len) {
+                    self.slot_cache.insert_at(r.addr, fidx, r.words);
+                    return true;
+                }
+            }
+            SerialPlan::PlacedBuf(unordered, address, rsize, desc) => {
+                if allow_aside_samplers && fast_aside && address != 0
+                    && let Some(idx) = fidx
+                    && let Some((at, len, entry, None, false)) = slotprep::decode_buf_view(!unordered, &desc, address, rsize, view_align, texel_align)
+                {
+                    let kind = u32::from(unordered);
+                    if self.be.write_aligned_buf_aside(r.addr, idx, kind, false, true, at, len, entry) {
+                        self.slot_cache.insert_at(r.addr, fidx, r.words);
+                        return true;
                     }
-                    if stale_empty {
-                        if r.words[0] != frame::views::VIEW_TAG {
-                            if self.be.write_not_a_view_slot(r.addr, fidx, r.words) {
-                                self.slot_cache.insert_at(r.addr, fidx, NON_VIEW_WORDS);
-                                continue;
-                            }
-                        } else if let Some((address, size)) = frame::views::decode_constant_words(r.words) {
-                            if address == 0 {
-                                if self.be.write_addr_zero_slot(r.addr, fidx, u64::from(size)) {
-                                    self.slot_cache.insert_at(r.addr, fidx, r.words);
-                                    continue;
-                                }
-                            } else if fast_aside && address % view_align == 0 {
-                                if let Some(idx) = fidx {
-                                    if self.be.write_aligned_buf_aside(r.addr, idx, 0, true, false, address, u64::from(size), 0) {
-                                        self.slot_cache.insert_at(r.addr, fidx, r.words);
-                                        continue;
-                                    }
-                                }
-                            }
-                            if self.be.write_constant_slot(r.addr, fidx, address, size) {
-                                self.slot_cache.insert_at(r.addr, fidx, r.words);
-                                continue;
-                            }
-                        } else {
-                            enum MissAct {
-                                Const(u64, u32),
-                                PlacedBuf(bool, u64, u64, [u32; 10]),
-                                PlacedTex(bool, [u32; 14], [u32; 14], u64),
-                                ResBuf(bool, u64, [u32; 10]),
-                                ResTex(bool, u64, [u32; 10]),
-                                Stale,
-                                Slow,
-                            }
-                            let act = match self.table.resolve_ref(r.words) {
-                                frame::views::ResolvedRef::Placed { unordered, resource, rest, address }
-                                    if rest[1] != crate::viewdesc::SRV_STRUCTURE =>
-                                {
-                                    if resource[0] == 1 {
-                                        let rsize = u64::from(resource[4]) | u64::from(resource[5]) << 32;
-                                        let desc: [u32; 10] = rest[..10].try_into().unwrap();
-                                        MissAct::PlacedBuf(unordered, address, rsize, desc)
-                                    } else {
-                                        MissAct::PlacedTex(unordered, *resource, *rest, address)
-                                    }
-                                }
-                                frame::views::ResolvedRef::Borrowed(&frame::views::View::Constant { address, size }) => {
-                                    MissAct::Const(address, size)
-                                }
-                                frame::views::ResolvedRef::Borrowed(frame::views::View::Shader { resource, desc: Some(d) })
-                                    if d[1] != crate::viewdesc::SRV_STRUCTURE =>
-                                {
-                                    if d[1] == 1 { MissAct::ResBuf(true, *resource, *d) } else { MissAct::ResTex(true, *resource, *d) }
-                                }
-                                frame::views::ResolvedRef::Borrowed(frame::views::View::Unordered { resource, desc: Some(d), .. })
-                                    if d[1] != crate::viewdesc::SRV_STRUCTURE =>
-                                {
-                                    if d[1] == 1 { MissAct::ResBuf(false, *resource, *d) } else { MissAct::ResTex(false, *resource, *d) }
-                                }
-                                frame::views::ResolvedRef::Stale => MissAct::Stale,
-                                _ => MissAct::Slow,
-                            };
-                            match act {
-                                MissAct::PlacedBuf(unordered, address, rsize, desc) => {
-                                    if fast_aside && address != 0 {
-                                        if let Some(idx) = fidx {
-                                            if let Some((at, len, entry, None, false)) = slotprep::decode_buf_view(!unordered, &desc, address, rsize, view_align, texel_align) {
-                                                let kind = if unordered { 1 } else { 0 };
-                                                if self.be.write_aligned_buf_aside(r.addr, idx, kind, false, true, at, len, entry) {
-                                                    self.slot_cache.insert_at(r.addr, fidx, r.words);
-                                                    continue;
-                                                }
-                                            }
-                                        }
-                                    }
-                                    if self.be.write_placed_buffer_slot(r.addr, fidx, unordered, address, rsize, &desc) {
-                                        self.slot_cache.insert_at(r.addr, fidx, r.words);
-                                        continue;
-                                    }
-                                }
-                                MissAct::PlacedTex(unordered, resource, rest, address) => {
-                                    if let Some(cache) = self.be.write_placed_texture_slot(r.addr, fidx, unordered, &resource, &rest, address) {
-                                        if cache {
-                                            self.slot_cache.insert_at(r.addr, fidx, r.words);
-                                        } else {
-                                            self.forget_slots();
-                                            stale_empty = self.stale_words.is_empty();
-                                        }
-                                        continue;
-                                    }
-                                }
-                                MissAct::Const(address, size) => {
-                                    if fast_aside && address != 0 && address % view_align == 0 {
-                                        if let Some(idx) = fidx {
-                                            if self.be.write_aligned_buf_aside(r.addr, idx, 0, true, false, address, u64::from(size), 0) {
-                                                self.slot_cache.insert_at(r.addr, fidx, r.words);
-                                                continue;
-                                            }
-                                        }
-                                    }
-                                    if self.be.write_constant_slot(r.addr, fidx, address, size) {
-                                        self.slot_cache.insert_at(r.addr, fidx, r.words);
-                                        continue;
-                                    }
-                                }
-                                MissAct::ResBuf(srv, resource, desc) => {
-                                    if resource != 0 {
-                                        self.obj(resource, seq);
-                                    }
-                                    if resource == 0 || self.be.gone_ids.contains(&resource) {
-                                        if fast_aside
-                                            && let Some(idx) = fidx
-                                            && idx < self.be.slot_cap()
-                                            && u64::from(idx) < crate::SLOT_STRIDES_COUNT
-                                            && !self.be.image_slots.contains(idx)
-                                            && !self.be.read_hooks.contains(idx)
-                                            && self.be.stride_owed.is_none()
-                                        {
-                                            self.be.clear_structure_view_slot(idx);
-                                            self.be.view_addr.remove(r.addr);
-                                            if !self.be.slot_retry.is_empty() {
-                                                let _ = self.be.slot_retry.done(r.addr);
-                                            }
-                                            if !self.be.texw.paced_set.is_empty() {
-                                                self.be.texw.paced_set.remove(&r.addr);
-                                            }
-                                            let had_buf = self.be.buffer_slots.remove(idx);
-                                            if self.be.non_null_slots.remove(idx) {
-                                                self.be.aside.get_mut().push_null_sharded(idx, had_buf && self.be.strides.is_some());
-                                            } else if had_buf {
-                                                if let Some(st) = self.be.strides.as_ref().map(|b| b.buf) {
-                                                    self.be.queue_write(st, u64::from(idx) * 4, &0u32.to_le_bytes());
-                                                    self.be.queue_write(st, crate::VIEW_ADDRESSES + u64::from(idx) * 8, &0u64.to_le_bytes());
-                                                }
-                                            }
-                                            self.be.hot_counts.add_write_view(1);
-                                            self.slot_cache.insert_at(r.addr, fidx, r.words);
-                                            continue;
-                                        }
-                                    } else if fast_aside {
-                                        if let Some(idx) = fidx {
-                                            if let Some(&(base, rsize)) = self.be.buffers.get(&resource) {
-                                                if let Some((at, len, entry, None, false)) = slotprep::decode_buf_view(srv, &desc, base, rsize, view_align, texel_align) {
-                                                    if at != 0 && self.be.write_aligned_buf_aside(r.addr, idx, if srv { 0 } else { 1 }, false, true, at, len, entry) {
-                                                        self.slot_cache.insert_at(r.addr, fidx, r.words);
-                                                        continue;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    if self.be.write_resource_buffer_slot(r.addr, fidx, srv, resource, &desc) {
-                                        self.slot_cache.insert_at(r.addr, fidx, r.words);
-                                        continue;
-                                    }
-                                }
-                                MissAct::ResTex(srv, resource, desc) => {
-                                    if resource != 0 {
-                                        self.obj(resource, seq);
-                                    }
-                                    if (resource == 0 || self.be.gone_ids.contains(&resource))
-                                        && let Some(idx) = fidx
-                                        && idx < self.be.slot_cap()
-                                        && !self.be.read_hooks.contains(idx)
-                                        && let Some(&(null_img, null_view)) = self.be.nulls.get(&(desc[1], !srv))
-                                    {
-                                        if let Some(cache) = self.be.commit_resolved_texture_slot(r.addr, idx, srv, 0, null_img.image, null_view, false, false) {
-                                            if cache {
-                                                self.slot_cache.insert_at(r.addr, fidx, r.words);
-                                            } else {
-                                                self.forget_slots();
-                                                stale_empty = self.stale_words.is_empty();
-                                            }
-                                            continue;
-                                        }
-                                    }
-                                    if let Some(cache) = self.be.write_existing_texture_slot(r.addr, fidx, srv, resource, &desc, false) {
-                                        if cache {
-                                            self.slot_cache.insert_at(r.addr, fidx, r.words);
-                                        } else {
-                                            self.forget_slots();
-                                            stale_empty = self.stale_words.is_empty();
-                                        }
-                                        continue;
-                                    }
-                                }
-                                MissAct::Stale => {
-                                    if self.be.write_not_a_view_slot(r.addr, fidx, r.words) {
-                                        self.slot_cache.insert_at(r.addr, fidx, r.words);
-                                        continue;
-                                    }
-                                }
-                                MissAct::Slow => {}
-                            }
-                        }
+                }
+                if self.be.write_placed_buffer_slot(r.addr, fidx, unordered, address, rsize, &desc) {
+                    self.slot_cache.insert_at(r.addr, fidx, r.words);
+                    return true;
+                }
+            }
+            SerialPlan::PlacedTex(unordered, address, resource, desc) => {
+                let mut rest = [0u32; 14];
+                rest[..10].copy_from_slice(&desc);
+                if let Some(cache) = self.be.write_placed_texture_slot(r.addr, fidx, unordered, &resource, &rest, address) {
+                    if cache {
+                        self.slot_cache.insert_at(r.addr, fidx, r.words);
+                        self.cache_committed_placed_tex(r.words, !unordered, address, &resource, &desc);
+                    } else {
+                        self.forget_slots();
+                        *stale_empty = self.stale_words.is_empty();
                     }
-                    self.slot_read_miss(r, fidx, seq);
-                    stale_empty = self.stale_words.is_empty();
-                    fast_aside = self.be.can_fast_aside_buf();
+                    return true;
+                }
+            }
+            SerialPlan::Const(address, size) => {
+                if allow_aside_samplers && fast_aside && address != 0 && address % view_align == 0
+                    && let Some(idx) = fidx
+                    && self.be.write_aligned_buf_aside(r.addr, idx, 0, true, false, address, u64::from(size), 0)
+                {
+                    self.slot_cache.insert_at(r.addr, fidx, r.words);
+                    return true;
+                }
+                if self.be.write_constant_slot(r.addr, fidx, address, size) {
+                    self.slot_cache.insert_at(r.addr, fidx, r.words);
+                    return true;
+                }
+            }
+            SerialPlan::ResBuf(srv, resource, desc) => {
+                if resource != 0 {
+                    self.obj(resource, seq);
+                }
+                if allow_aside_samplers && (resource == 0 || self.be.gone_ids.contains(&resource)) {
+                    if fast_aside
+                        && let Some(idx) = fidx
+                        && idx < self.be.slot_cap()
+                        && u64::from(idx) < crate::SLOT_STRIDES_COUNT
+                        && !self.be.image_slots.contains(idx)
+                        && !self.be.read_hooks.contains(idx)
+                        && self.be.stride_owed.is_none()
+                    {
+                        self.be.clear_structure_view_slot(idx);
+                        self.be.view_addr.remove(r.addr);
+                        if !self.be.slot_retry.is_empty() {
+                            let _ = self.be.slot_retry.done(r.addr);
+                        }
+                        if !self.be.texw.paced_set.is_empty() {
+                            self.be.texw.paced_set.remove(&r.addr);
+                        }
+                        let had_buf = self.be.buffer_slots.remove(idx);
+                        if self.be.non_null_slots.remove(idx) {
+                            self.be.aside.get_mut().push_null_sharded(idx, had_buf && self.be.strides.is_some());
+                        } else if had_buf
+                            && let Some(st) = self.be.strides.as_ref().map(|b| b.buf)
+                        {
+                            self.be.queue_write(st, u64::from(idx) * 4, &0u32.to_le_bytes());
+                            self.be.queue_write(st, crate::VIEW_ADDRESSES + u64::from(idx) * 8, &0u64.to_le_bytes());
+                        }
+                        self.be.hot_counts.add_write_view(1);
+                        self.slot_cache.insert_at(r.addr, fidx, r.words);
+                        return true;
+                    }
+                } else if allow_aside_samplers && fast_aside
+                    && let Some(idx) = fidx
+                    && let Some(&(base, rsize)) = self.be.buffers.get(&resource)
+                    && let Some((at, len, entry, None, false)) = slotprep::decode_buf_view(srv, &desc, base, rsize, view_align, texel_align)
+                    && at != 0
+                    && self.be.write_aligned_buf_aside(r.addr, idx, u32::from(!srv), false, true, at, len, entry)
+                {
+                    self.slot_cache.insert_at(r.addr, fidx, r.words);
+                    return true;
+                }
+                if self.be.write_resource_buffer_slot(r.addr, fidx, srv, resource, &desc) {
+                    self.slot_cache.insert_at(r.addr, fidx, r.words);
+                    return true;
+                }
+            }
+            SerialPlan::ResTex(srv, resource, desc) => {
+                if resource != 0 {
+                    self.obj(resource, seq);
+                }
+                if allow_aside_samplers
+                    && (resource == 0 || self.be.gone_ids.contains(&resource))
+                    && let Some(idx) = fidx
+                    && idx < self.be.slot_cap()
+                    && !self.be.read_hooks.contains(idx)
+                    && let Some(&(null_img, null_view)) = self.be.nulls.get(&(desc[1], !srv))
+                    && let Some(cache) = self.be.commit_resolved_texture_slot(r.addr, idx, srv, 0, null_img.image, null_view, false, false)
+                {
+                    if cache {
+                        self.slot_cache.insert_at(r.addr, fidx, r.words);
+                        if let Some(&blob) = self.be.img_blobs.get(&(u32::from(!srv), ash::vk::Handle::as_raw(null_view))) {
+                            self.be.view_cache.insert_tex(r.words, self.be.tex_epoch, srv, 0, null_img.image, blob, false);
+                        }
+                    } else {
+                        self.forget_slots();
+                        *stale_empty = self.stale_words.is_empty();
+                    }
+                    return true;
+                }
+                if let Some(cache) = self.be.write_existing_texture_slot(r.addr, fidx, srv, resource, &desc, false) {
+                    if cache {
+                        self.slot_cache.insert_at(r.addr, fidx, r.words);
+                        self.cache_committed_tex(r.words, srv, resource, &desc, false);
+                    } else {
+                        self.forget_slots();
+                        *stale_empty = self.stale_words.is_empty();
+                    }
+                    return true;
+                }
+            }
+            SerialPlan::Sampler(w) if allow_aside_samplers && fast_aside => {
+                if self.be.sampler_epoch == sampler_epoch
+                    && self.be.sampler_size > 0
+                    && let Some(&(_s, blob)) = self.be.sampler_cache.get(&w)
+                    && let Some(h) = self.be.heaps.values().find(|h| h.kind == 1 && r.addr >= h.start && r.addr < h.start + u64::from(h.count) * 16)
+                {
+                    let sidx = ((r.addr - h.start) / 16) as u32;
+                    if sidx < 2048 {
+                        self.be.view_addr.remove(r.addr);
+                        let off = u64::from(sidx) * self.be.sampler_size;
+                        self.be.queue_write(self.be.dbuf1.buf, off, &blob);
+                        if !self.be.slot_retry.is_empty() {
+                            let _ = self.be.slot_retry.done(r.addr);
+                        }
+                        if !self.be.texw.paced_set.is_empty() {
+                            self.be.texw.paced_set.remove(&r.addr);
+                        }
+                        self.be.slot_writes.0 += 1;
+                        self.be.hot_counts.inc_write_view();
+                        self.slot_cache.insert(r.addr, r.words);
+                        self.be.view_cache.insert_sampler(r.words, sampler_epoch, blob);
+                        return true;
+                    }
+                }
+            }
+            SerialPlan::Sampler(_) => {}
+            SerialPlan::Stale => {
+                if self.be.write_not_a_view_slot(r.addr, fidx, r.words) {
+                    self.slot_cache.insert_at(r.addr, fidx, r.words);
+                    return true;
+                }
+            }
+            SerialPlan::Slow => {}
+        }
+        false
+    }
+
+    fn slot_reads_fast_serial(&mut self, slots: &[SlotRead], seq: u64) {
+        let index_slots = self.be.index_slots;
+        let view_align = self.be.view_align();
+        let texel_align = self.be.texel_align();
+        let sampler_epoch = crate::config_overlay::sampler_epoch();
+        let watch_sh_tex_off = crate::slotplan::watch_sh_tex_off(self.be.watch.is_some());
+        let counts = crate::desc_counts(self.be.cfg.heap_slots);
+        let mut stale_empty = self.stale_words.is_empty();
+        let mut fast_aside = self.be.can_fast_aside_buf();
+        let n = slots.len();
+        let mut hits = 0u64;
+        for i in 0..n {
+            if i + 12 < n {
+                let next_addr = unsafe { slots.get_unchecked(i + 12).addr };
+                self.slot_cache.prefetch(next_addr);
+                if index_slots {
+                    self.be.view_addr.prefetch(next_addr);
+                }
+            }
+            let r = unsafe { slots.get_unchecked(i) };
+            if r.addr & DEDUPED == 0 {
+                let cw = cache_words_for(r.words);
+                let (hit, fidx) = self.slot_cache.fast_holds(r.addr, cw);
+                if hit {
+                    hits += 1;
+                    match fidx {
+                        Some(idx) if self.be.read_hooks.contains(idx) => self.be.slot_read_at_index(r.addr, idx),
+                        Some(_) => {}
+                        None => self.be.slot_read_at(r.addr),
+                    }
                     continue;
                 }
-                self.slot_read_one(r, seq);
+                if stale_empty {
+                    let handled = if r.words[0] != frame::views::VIEW_TAG {
+                        self.be.write_not_a_view_slot(r.addr, fidx, r.words).then(|| self.slot_cache.insert_at(r.addr, fidx, NON_VIEW_WORDS)).is_some()
+                    } else if let Some((address, size)) = frame::views::decode_constant_words(r.words) {
+                        if address == 0 && self.be.write_addr_zero_slot(r.addr, fidx, u64::from(size)) {
+                            self.slot_cache.insert_at(r.addr, fidx, r.words);
+                            true
+                        } else if fast_aside && address != 0 && address % view_align == 0
+                            && let Some(idx) = fidx
+                            && self.be.write_aligned_buf_aside(r.addr, idx, 0, true, false, address, u64::from(size), 0)
+                        {
+                            self.slot_cache.insert_at(r.addr, fidx, r.words);
+                            true
+                        } else if self.be.write_constant_slot(r.addr, fidx, address, size) {
+                            self.slot_cache.insert_at(r.addr, fidx, r.words);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        self.try_write_serial_classified(r, fidx, seq, fast_aside, index_slots, view_align, texel_align, sampler_epoch, counts, watch_sh_tex_off, &mut stale_empty, true)
+                    };
+                    if handled {
+                        continue;
+                    }
+                }
+                self.slot_read_miss(r, fidx, seq);
                 stale_empty = self.stale_words.is_empty();
                 fast_aside = self.be.can_fast_aside_buf();
+                continue;
             }
-            self.ev_counts[6] += hits;
+            self.slot_read_one(r, seq);
+            stale_empty = self.stale_words.is_empty();
+            fast_aside = self.be.can_fast_aside_buf();
         }
+        self.ev_counts[6] += hits;
     }
 
     #[inline]
@@ -1188,90 +1420,9 @@ impl Live {
                     return;
                 }
             } else {
-                enum TableFast {
-                    Const(u64, u32),
-                    ResBuf(bool, u64, [u32; 10]),
-                    ResTex(bool, u64, [u32; 10]),
-                    Stale,
-                    None,
-                }
-                let tfast = match self.table.resolve_ref(r.words) {
-                    frame::views::ResolvedRef::Placed { unordered, resource, rest, address }
-                        if rest[1] != crate::viewdesc::SRV_STRUCTURE =>
-                    {
-                        if resource[0] == 1 {
-                            let rsize = u64::from(resource[4]) | u64::from(resource[5]) << 32;
-                            let desc: &[u32; 10] = rest[..10].try_into().unwrap();
-                            if self.be.write_placed_buffer_slot(r.addr, fast_idx, unordered, address, rsize, desc) {
-                                self.slot_cache.insert_at(r.addr, fast_idx, r.words);
-                                return;
-                            }
-                        } else if let Some(cache) = self.be.write_placed_texture_slot(r.addr, fast_idx, unordered, resource, rest, address) {
-                            if cache {
-                                self.slot_cache.insert_at(r.addr, fast_idx, r.words);
-                            } else {
-                                self.forget_slots();
-                            }
-                            return;
-                        }
-                        TableFast::None
-                    }
-                    frame::views::ResolvedRef::Borrowed(&frame::views::View::Constant { address, size }) => {
-                        TableFast::Const(address, size)
-                    }
-                    frame::views::ResolvedRef::Borrowed(frame::views::View::Shader { resource, desc: Some(d) })
-                        if d[1] != crate::viewdesc::SRV_STRUCTURE =>
-                    {
-                        if d[1] == 1 {
-                            TableFast::ResBuf(true, *resource, *d)
-                        } else {
-                            TableFast::ResTex(true, *resource, *d)
-                        }
-                    }
-                    frame::views::ResolvedRef::Borrowed(frame::views::View::Unordered { resource, desc: Some(d), .. })
-                        if d[1] != crate::viewdesc::SRV_STRUCTURE =>
-                    {
-                        if d[1] == 1 {
-                            TableFast::ResBuf(false, *resource, *d)
-                        } else {
-                            TableFast::ResTex(false, *resource, *d)
-                        }
-                    }
-                    frame::views::ResolvedRef::Stale => TableFast::Stale,
-                    _ => TableFast::None,
-                };
-                match tfast {
-                    TableFast::Const(address, size) if self.be.write_constant_slot(r.addr, fast_idx, address, size) => {
-                        self.slot_cache.insert_at(r.addr, fast_idx, r.words);
-                        return;
-                    }
-                    TableFast::ResBuf(srv, resource, desc) => {
-                        if resource != 0 {
-                            self.obj(resource, seq);
-                        }
-                        if self.be.write_resource_buffer_slot(r.addr, fast_idx, srv, resource, &desc) {
-                            self.slot_cache.insert_at(r.addr, fast_idx, r.words);
-                            return;
-                        }
-                    }
-                    TableFast::ResTex(srv, resource, desc) => {
-                        if resource != 0 {
-                            self.obj(resource, seq);
-                        }
-                        if let Some(cache) = self.be.write_existing_texture_slot(r.addr, fast_idx, srv, resource, &desc, false) {
-                            if cache {
-                                self.slot_cache.insert_at(r.addr, fast_idx, r.words);
-                            } else {
-                                self.forget_slots();
-                            }
-                            return;
-                        }
-                    }
-                    TableFast::Stale if self.be.write_not_a_view_slot(r.addr, fast_idx, r.words) => {
-                        self.slot_cache.insert_at(r.addr, fast_idx, r.words);
-                        return;
-                    }
-                    _ => {}
+                let mut dummy_stale = false;
+                if self.try_write_serial_classified(r, fast_idx, seq, false, false, 0, 0, 0, [0; 7], false, &mut dummy_stale, false) {
+                    return;
                 }
             }
         }
@@ -1306,6 +1457,9 @@ impl Live {
         }
         self.be.write_view(&sv);
         self.forget_slots();
+        if self.trace.is_none() && self.slot_cache.holds(r.addr, cache_words_for(r.words)) {
+            self.cache_committed_view(r.addr, fast_idx, r.words);
+        }
     }
 }
 
@@ -1327,6 +1481,7 @@ mod tests {
     static EMPTY_SAMPLERS: std::sync::LazyLock<HashMap<[u32; 13], (ash::vk::Sampler, crate::Blob)>> = std::sync::LazyLock::new(HashMap::default);
     static EMPTY_HEAPS: std::sync::LazyLock<HashMap<u64, crate::Heap>> = std::sync::LazyLock::new(HashMap::default);
     static EMPTY_BITS: std::sync::LazyLock<crate::slotcache::SlotBits> = std::sync::LazyLock::new(|| crate::slotcache::SlotBits::new(0));
+    static EMPTY_VIEW_CACHE: std::sync::LazyLock<crate::viewcache::ViewBlobCache> = std::sync::LazyLock::new(crate::viewcache::ViewBlobCache::new);
 
     #[test]
     fn caches_views_notaview_and_stale_only() {
@@ -1481,6 +1636,9 @@ mod tests {
             sampler_cache: &EMPTY_SAMPLERS,
             sampler_heaps: &EMPTY_HEAPS,
             sampler_size: 32,
+            view_cache: &EMPTY_VIEW_CACHE,
+            tex_epoch: 0,
+            sampler_epoch: 0,
             sampler_epoch_ok: true,
         };
 
@@ -1603,6 +1761,9 @@ mod tests {
             sampler_cache: &EMPTY_SAMPLERS,
             sampler_heaps: &EMPTY_HEAPS,
             sampler_size: 32,
+            view_cache: &EMPTY_VIEW_CACHE,
+            tex_epoch: 0,
+            sampler_epoch: 0,
             sampler_epoch_ok: true,
         };
 
@@ -1696,6 +1857,9 @@ mod tests {
             sampler_cache: &EMPTY_SAMPLERS,
             sampler_heaps: &EMPTY_HEAPS,
             sampler_size: 32,
+            view_cache: &EMPTY_VIEW_CACHE,
+            tex_epoch: 0,
+            sampler_epoch: 0,
             sampler_epoch_ok: true,
         };
 
@@ -1848,6 +2012,9 @@ mod tests {
             sampler_cache: &EMPTY_SAMPLERS,
             sampler_heaps: &EMPTY_HEAPS,
             sampler_size: 32,
+            view_cache: &EMPTY_VIEW_CACHE,
+            tex_epoch: 0,
+            sampler_epoch: 0,
             sampler_epoch_ok: true,
         };
 
@@ -1964,6 +2131,9 @@ mod tests {
             sampler_cache: &EMPTY_SAMPLERS,
             sampler_heaps: &EMPTY_HEAPS,
             sampler_size: 32,
+            view_cache: &EMPTY_VIEW_CACHE,
+            tex_epoch: 0,
+            sampler_epoch: 0,
             sampler_epoch_ok: true,
         };
 
@@ -2077,6 +2247,9 @@ mod tests {
             sampler_cache: &EMPTY_SAMPLERS,
             sampler_heaps: &EMPTY_HEAPS,
             sampler_size: 32,
+            view_cache: &EMPTY_VIEW_CACHE,
+            tex_epoch: 0,
+            sampler_epoch: 0,
             sampler_epoch_ok: true,
         };
         let bad = [0x3f80_0000, 0, 0];
@@ -2197,6 +2370,9 @@ mod tests {
             sampler_cache: &EMPTY_SAMPLERS,
             sampler_heaps: &EMPTY_HEAPS,
             sampler_size: 32,
+            view_cache: &EMPTY_VIEW_CACHE,
+            tex_epoch: 0,
+            sampler_epoch: 0,
             sampler_epoch_ok: true,
         };
         let payload = (0x5000_0000u64 & ((1 << 47) - 1)) | (64u64 << 47);
@@ -2290,6 +2466,9 @@ mod tests {
             sampler_cache: &EMPTY_SAMPLERS,
             sampler_heaps: &EMPTY_HEAPS,
             sampler_size: 32,
+            view_cache: &EMPTY_VIEW_CACHE,
+            tex_epoch: 0,
+            sampler_epoch: 0,
             sampler_epoch_ok: true,
         };
         let w_srv = [VIEW_TAG, 0, 1];
@@ -2436,6 +2615,9 @@ mod tests {
             sampler_cache: &EMPTY_SAMPLERS,
             sampler_heaps: &EMPTY_HEAPS,
             sampler_size: 32,
+            view_cache: &EMPTY_VIEW_CACHE,
+            tex_epoch: 0,
+            sampler_epoch: 0,
             sampler_epoch_ok: true,
         };
         let w_zero = [VIEW_TAG, 0, 1];
@@ -2551,6 +2733,9 @@ mod tests {
             sampler_cache: &EMPTY_SAMPLERS,
             sampler_heaps: &EMPTY_HEAPS,
             sampler_size: 32,
+            view_cache: &EMPTY_VIEW_CACHE,
+            tex_epoch: 0,
+            sampler_epoch: 0,
             sampler_epoch_ok: true,
         };
         let mut reads1 = Vec::with_capacity(1024);
@@ -2709,6 +2894,9 @@ mod tests {
             sampler_cache: &EMPTY_SAMPLERS,
             sampler_heaps: &EMPTY_HEAPS,
             sampler_size: 32,
+            view_cache: &EMPTY_VIEW_CACHE,
+            tex_epoch: 0,
+            sampler_epoch: 0,
             sampler_epoch_ok: true,
         };
         let mut chunks = Vec::new();
@@ -2894,6 +3082,9 @@ mod tests {
             sampler_cache: &EMPTY_SAMPLERS,
             sampler_heaps: &EMPTY_HEAPS,
             sampler_size: 32,
+            view_cache: &EMPTY_VIEW_CACHE,
+            tex_epoch: 0,
+            sampler_epoch: 0,
             sampler_epoch_ok: true,
         };
 
@@ -3004,6 +3195,9 @@ mod tests {
             sampler_cache: &EMPTY_SAMPLERS,
             sampler_heaps: &EMPTY_HEAPS,
             sampler_size: 32,
+            view_cache: &EMPTY_VIEW_CACHE,
+            tex_epoch: 0,
+            sampler_epoch: 0,
             sampler_epoch_ok: true,
         };
 
@@ -3192,6 +3386,9 @@ mod tests {
             sampler_cache: &sampler_cache,
             sampler_heaps: &sampler_heaps,
             sampler_size: 32,
+            view_cache: &EMPTY_VIEW_CACHE,
+            tex_epoch: 0,
+            sampler_epoch: 0,
             sampler_epoch_ok: true,
         };
 
@@ -3356,6 +3553,9 @@ mod tests {
             sampler_cache: &EMPTY_SAMPLERS,
             sampler_heaps: &EMPTY_HEAPS,
             sampler_size: 32,
+            view_cache: &EMPTY_VIEW_CACHE,
+            tex_epoch: 0,
+            sampler_epoch: 0,
             sampler_epoch_ok: true,
         };
         let out_unknown = prepare_slots_chunk(&snap_unknown, &reads, 0);
@@ -3561,6 +3761,9 @@ mod tests {
                 sampler_cache: &EMPTY_SAMPLERS,
                 sampler_heaps: &EMPTY_HEAPS,
                 sampler_size: 32,
+                view_cache: &EMPTY_VIEW_CACHE,
+                tex_epoch: 0,
+                sampler_epoch: 0,
                 sampler_epoch_ok: true,
             };
             prepare_slots_chunk(&snap, &[SlotRead { addr: heap_start + 32, words: placed_w }], 0)
@@ -3664,6 +3867,9 @@ mod tests {
             sampler_cache: &EMPTY_SAMPLERS,
             sampler_heaps: &EMPTY_HEAPS,
             sampler_size: 32,
+            view_cache: &EMPTY_VIEW_CACHE,
+            tex_epoch: 0,
+            sampler_epoch: 0,
             sampler_epoch_ok: true,
         };
         let out_paced = prepare_slots_chunk(&snap_paced, &[SlotRead { addr: heap_start + 32, words: placed_w }], 0);
@@ -3763,6 +3969,9 @@ mod tests {
                 sampler_cache: &EMPTY_SAMPLERS,
                 sampler_heaps: &EMPTY_HEAPS,
                 sampler_size: 32,
+                view_cache: &EMPTY_VIEW_CACHE,
+                tex_epoch: 0,
+                sampler_epoch: 0,
                 sampler_epoch_ok: true,
             };
             prepare_slots_chunk(
@@ -4078,6 +4287,9 @@ mod tests {
             sampler_cache: &EMPTY_SAMPLERS,
             sampler_heaps: &EMPTY_HEAPS,
             sampler_size: 32,
+            view_cache: &EMPTY_VIEW_CACHE,
+            tex_epoch: 0,
+            sampler_epoch: 0,
             sampler_epoch_ok: true,
         };
 
@@ -4130,5 +4342,204 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(sorted.len(), slotprep::COMMIT_SHARDS);
+    }
+
+    #[test]
+    fn stage_c_view_cache_hits_rotated_ring_buffer_slots() {
+        use ash::vk::Handle;
+
+        let heap_start = 0x3_0000_0000u64;
+        let heap_slots = 16u32;
+        let heap_end = heap_start + u64::from(heap_slots) * 32;
+        let sampler_start = 0x4_0000_0000u64;
+        let heaps = vec![(heap_start, heap_end, 0u32)];
+
+        let mut slot_cache = crate::slotcache::SlotCache::default();
+        slot_cache.set_fast_heaps(&heaps);
+        let mut view_addr = crate::slotcache::Paged::<u64>::default();
+        view_addr.set_fast_heaps(&heaps);
+        let buffer_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let mut non_null_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let mut image_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let read_hooks = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+
+        let res_placed = 0x8000_0000_0000_0010u64;
+        let res_table = 0x5555u64;
+        let img_placed = ash::vk::Image::from_raw(0x6001);
+        let img_table = ash::vk::Image::from_raw(0x6002);
+        let mut images = HashMap::default();
+        let rdesc = ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 64,
+            height: 64,
+            depth_or_array: 1,
+            mips: 1,
+            format: 28,
+            samples: 1,
+            quality: 0,
+            layout: 0,
+            flags: 0,
+        };
+        images.insert(res_placed, crate::Img {
+            image: img_placed,
+            mem: ash::vk::DeviceMemory::null(),
+            desc: rdesc,
+            fmt: ash::vk::Format::R8G8B8A8_UNORM,
+            bpp: 4,
+            layers: 1,
+            mips: 1,
+            depth: false,
+            base: 0,
+        });
+        images.insert(res_table, crate::Img {
+            image: img_table,
+            mem: ash::vk::DeviceMemory::null(),
+            desc: rdesc,
+            fmt: ash::vk::Format::R8G8B8A8_UNORM,
+            bpp: 4,
+            layers: 1,
+            mips: 1,
+            depth: false,
+            base: 0,
+        });
+
+        // Slot 1 already shows `res_placed` / `img_placed` -> Stage C hits FastCommit op=4.
+        image_slots.insert(1);
+        non_null_slots.insert(1);
+        let mut slot_img = vec![0u64; heap_slots as usize];
+        let mut shown0 = vec![0u64; heap_slots as usize];
+        slot_img[1] = res_placed;
+        shown0[1] = img_placed.as_raw();
+
+        let mut sampler_heaps = HashMap::default();
+        sampler_heaps.insert(1, crate::Heap { kind: 1, start: sampler_start, count: 64, base: 0 });
+
+        // Leave `ViewTable`, `views`, `img_blobs`, and `sampler_cache` completely EMPTY so ONLY Stage C
+        // (`ViewBlobCache`) can resolve these rotated ring-buffer addresses.
+        let table = ViewTable::default();
+        let views = HashMap::default();
+        let mut view_cache = crate::viewcache::ViewBlobCache::new();
+        let tex_epoch = 7u64;
+        let sampler_epoch = 11u64;
+
+        let placed_payload = (0x9000_0000u64 & ((1 << 40) - 1)) | (0u64 << 40);
+        let placed_words = [VIEW_TAG, placed_payload as u32, ((placed_payload >> 32) as u32) | (2 << 30)];
+        let table_tex_words = [VIEW_TAG, 4, 1];
+        let samp_words = [VIEW_TAG, 5, 1];
+
+        let mut blob_placed = crate::Blob::new(32);
+        blob_placed.data[0] = 0xAA;
+        let mut blob_table = crate::Blob::new(32);
+        blob_table.data[0] = 0xBB;
+        let mut blob_samp = crate::Blob::new(32);
+        blob_samp.data[0] = 0xCC;
+
+        view_cache.insert_tex(placed_words, tex_epoch, true, res_placed, img_placed, blob_placed, true);
+        view_cache.insert_tex(table_tex_words, tex_epoch, true, res_table, img_table, blob_table, false);
+        view_cache.insert_sampler(samp_words, sampler_epoch, blob_samp);
+
+        let snap = SlotPrepSnap {
+            slot_cache: slot_cache.snap(),
+            stale_words: &HashMap::default(),
+            table: &table,
+            view_heaps: &heaps,
+            buffers: &HashMap::default(),
+            gone_ids: &EMPTY_GONE,
+            known: &EMPTY_KNOWN,
+            placed_ids: &HashMap::default(),
+            targets_at: &std::collections::BTreeMap::new(),
+            held_from: &HashMap::default(),
+            images: &images,
+            views: &views,
+            nulls: &EMPTY_NULLS,
+            partial_min_lod: &std::collections::HashMap::default(),
+            read_hooks: &read_hooks,
+            image_slots: &image_slots,
+            uav_image_slots: &EMPTY_BITS,
+            non_null_slots: &non_null_slots,
+            buffer_slots: &buffer_slots,
+            instance: None,
+            phys: ash::vk::PhysicalDevice::null(),
+            heap_slots,
+            strides_cap: u64::from(heap_slots),
+            slot_cache_fast_len: slot_cache.fast_len(),
+            view_addr_fast_len: view_addr.fast_len(),
+            bits_words_len: buffer_slots.words_len(),
+            retry_bloom: None,
+            sample_nav: false,
+            sample_az: false,
+            stride_owed_none: true,
+            view_align: 4,
+            texel_align: 4,
+            fast_aside: true,
+            has_strides: false,
+            index_slots: true,
+            min_lod_supported: false,
+            watch_sh_tex_off: true,
+            fresh_images: &EMPTY_FRESH,
+            img_blobs: &EMPTY_BLOBS,
+            slot_img: &slot_img,
+            shown0: &shown0,
+            desc_boff: [0, 0],
+            desc_dsz: [32, 32],
+            desc_cnt: [crate::desc_counts(1_245_184)[0], crate::desc_counts(1_245_184)[1]],
+            paced_set: &EMPTY_GONE,
+            structure_views: &EMPTY_STRUCT_VIEWS,
+            sampler_cache: &EMPTY_SAMPLERS,
+            sampler_heaps: &sampler_heaps,
+            sampler_size: 32,
+            view_cache: &view_cache,
+            tex_epoch,
+            sampler_epoch,
+            sampler_epoch_ok: true,
+        };
+
+        let reads = vec![
+            SlotRead { addr: heap_start + 32, words: placed_words },        // slot 1: same image -> FastCommit op=4
+            SlotRead { addr: heap_start + 64, words: placed_words },        // slot 2: empty -> FastCommit op=5
+            SlotRead { addr: heap_start + 96, words: table_tex_words },     // slot 3: !known_placed -> TexPresharded
+            SlotRead { addr: sampler_start + 16, words: samp_words },       // sampler slot 1 -> SamplerPresharded
+            SlotRead { addr: sampler_start + 48, words: samp_words },       // sampler slot 3 (rotated) -> SamplerPresharded
+        ];
+        let out = prepare_slots_chunk(&snap, &reads, 0);
+        assert_eq!(out.fallback_count, 0, "all rotated ring-buffer Stage C hits must bypass Stage D");
+        assert_eq!(out.tex_count, 3);
+        assert_eq!(out.fast_tex_count, 2);
+        assert!(matches!(
+            out.fast_commits[fast_commit_shard(1)].as_slice(),
+            [
+                FastCommit { fidx: 1, op: 4, .. },
+                FastCommit { fidx: 2, op: 5, resource, .. }
+            ] if *resource == res_placed
+        ));
+        assert_eq!(out.tex_img_deltas, vec![(0, img_placed.as_raw())]);
+        assert_eq!(out.tex_res_deltas, vec![(0, res_placed, 2)]);
+        assert!(matches!(
+            out.items.as_slice(),
+            [
+                ChunkItem::TexPresharded { fidx: 3, resource, known_placed: false, .. },
+                ChunkItem::SamplerPresharded { addr: a1, .. },
+                ChunkItem::SamplerPresharded { addr: a2, .. },
+            ] if *resource == res_table && *a1 == sampler_start + 16 && *a2 == sampler_start + 48
+        ));
+        assert!(matches!(
+            out.sharded[1].as_slice(),
+            [
+                crate::descjob::Job::Bytes { sel: 0, off: 32, data, .. },
+                crate::descjob::Job::Bytes { sel: 1, off: 32, data: sdata, .. },
+            ] if data[0] == 0xAA && sdata[0] == 0xCC
+        ));
+        assert!(matches!(
+            out.sharded[2].as_slice(),
+            [crate::descjob::Job::Bytes { sel: 0, off: 64, data, .. }] if data[0] == 0xAA
+        ));
+        assert!(matches!(
+            out.sharded[3].as_slice(),
+            [
+                crate::descjob::Job::Bytes { sel: 0, off: 96, data, .. },
+                crate::descjob::Job::Bytes { sel: 1, off: 96, data: sdata, .. },
+            ] if data[0] == 0xBB && sdata[0] == 0xCC
+        ));
     }
 }

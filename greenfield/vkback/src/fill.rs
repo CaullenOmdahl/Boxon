@@ -379,6 +379,7 @@ impl VulkanBackend {
             // INVARIANT (#77, #78, #79): Whenever `partial_min_lod` changes (cached or uncached),
             // uncache + retry live slots showing `tex_id` via multi-heap `slot_addr_of_heaps`.
             if self.life.partial_min_lod.remove(&img.image).is_some() {
+                self.bump_tex_epoch();
                 queue_partial_lod_retries(&self.view_heaps, &self.img_slots, &self.slot_img, tex_id, &mut self.uncache, &mut self.retry_slots);
             }
             Some(cb)
@@ -447,10 +448,12 @@ impl VulkanBackend {
                 None => self.life.partial_min_lod.remove(&img.image),
             };
             if old_lod != new_lod {
+                self.bump_tex_epoch();
                 queue_partial_lod_retries(&self.view_heaps, &self.img_slots, &self.slot_img, tex_id, &mut self.uncache, &mut self.retry_slots);
             }
             pieces = self.zero_pieces(pieces)?;
         } else if self.life.partial_min_lod.remove(&img.image).is_some() {
+            self.bump_tex_epoch();
             queue_partial_lod_retries(&self.view_heaps, &self.img_slots, &self.slot_img, tex_id, &mut self.uncache, &mut self.retry_slots);
         }
         self.pf("fill:   of which umem pieces (locate per piece)", tl);

@@ -85,6 +85,7 @@ impl VulkanBackend {
         // stale at each other's creation, targets included (t5: 31,175 images made at 0).
         if address == 0 {
             self.placed_keys.insert(id, (address, desc));
+            self.bump_tex_epoch();
             return;
         }
         let Some(len) = self
@@ -124,6 +125,7 @@ impl VulkanBackend {
         }
         self.placed_at.insert((address, id), end);
         self.placed_keys.insert(id, (address, desc));
+        self.bump_tex_epoch();
     }
 
     /// Slot `index`'s descriptor shows `image` now (None: no image).
@@ -290,6 +292,7 @@ impl VulkanBackend {
             None if !exists && !self.lazy.contains_key(&id) => {
                 if first > 0 {
                     self.held_from.insert(id, first);
+                    self.bump_tex_epoch();
                 }
             }
             Some(h) if first < h => {
@@ -298,6 +301,7 @@ impl VulkanBackend {
                 } else {
                     self.held_from.insert(id, first);
                 }
+                self.bump_tex_epoch();
                 let (Some(img), Some(&(k, state))) = (self.images.get(&id).copied(), self.tex_keys.get(&id)) else { return };
                 if state != GPU_FILLED && state != GPU_UNFILLED {
                     return;
@@ -325,6 +329,7 @@ impl VulkanBackend {
                     self.images.remove(&id);
                     let views = self.take_views(img.image);
                     self.retire_image(img, views, "image replaced by one with more levels while descriptors show it");
+                    self.bump_tex_epoch();
                     self.texw.remove(id);
                     self.texw.publish();
                     self.tex_keys.remove(&id);
@@ -350,6 +355,7 @@ impl VulkanBackend {
                     // then filled only when a view that starts lower is written anew: open.)
                     self.note("texture fill of more levels refused (kept the levels it holds)", || format!("{id:#x} from {first} (held from {h})"));
                     self.held_from.insert(id, h);
+                    self.bump_tex_epoch();
                     self.texw.remove(id);
                     self.tex_keys.remove(&id);
                     if let Err(e) = self.upload(id, &img, Some(k)) {

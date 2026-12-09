@@ -1,6 +1,6 @@
 //! Writing one descriptor slot (`Backend::write_view`): what the slot shows (its image, twin,
 //! copy of an unaligned view, stride table entries) and its descriptors, made on the renderer or
-//! as jobs (`descjob`). Moved out of lib.rs (AGENTS.md rule 4) unchanged.
+//! as jobs (`descjob`). Shared read-only view/slot helpers live in [`crate::slotplan`].
 
 use crate::*;
 
@@ -587,6 +587,7 @@ impl VulkanBackend {
                         Ok(i) => {
                             self.texw.paced_set.remove(&v.addr);
                             self.images.insert(id, i);
+                            self.bump_tex_epoch();
                             self.unnamed.insert(id, (std::time::Instant::now(), self.frame_no));
                             let ta = crate::tick::Tick::now();
                             self.supersede_placed(id, address, *r);
@@ -1358,143 +1359,9 @@ impl VulkanBackend {
     }
 }
 
-/// Maps a flat descriptor slot index back to its guest virtual slot address across `heaps`.
-#[inline]
-pub(crate) fn slot_addr_of_heaps(heaps: &[(u64, u64, u32)], index: u32) -> Option<u64> {
-    heaps.iter().find_map(|&(s, e, base)| {
-        (index >= base && u64::from(index - base) < ((e - s) >> 5))
-            .then(|| s + u64::from(index - base) * 32)
-    })
-}
-
-/// Returns `true` when texture shader-watch logging is disabled and parallel/fast texture slot
-/// resolution is allowed.
-#[inline]
-pub(crate) fn watch_sh_tex_off(watch_active: bool) -> bool {
-    static WATCH_SH_TEX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    !watch_active && !*WATCH_SH_TEX.get_or_init(|| crate::envc!("VKB_WATCH_SHADER").is_ok())
-}
-
-/// Clamps a `NoRange::BelowBase` view range to `img.base` when top mip levels were dropped
-/// by preset configuration (`mip_drop`/`max_tex_dim`/`shadow_scale`, i.e. `first >= held && img.base > held`).
-#[inline]
-pub(crate) fn clamp_below_base(
-    srv: bool,
-    desc: &[u32; 10],
-    img: &Img,
-    held: u32,
-) -> Option<(vk::ImageViewType, u32, u32, u32, u32)> {
-    let (vty, first, count, vlayer, vlayers) = viewdesc::range(srv, desc, img.mips + img.base, img.layers)?;
-    if first >= held && img.base > held {
-        let end = first.saturating_add(count);
-        let clamped_mips = end.saturating_sub(img.base).clamp(1, img.mips);
-        Some((vty, 0, clamped_mips, vlayer, vlayers))
-    } else {
-        None
-    }
-}
-
-/// Resolves a view's mip/layer range relative to `img.base`, clamping `BelowBase` views when top
-/// mips were dropped by preset settings rather than transiently held back by streaming.
-#[inline]
-pub(crate) fn view_range_or_clamped(
-    srv: bool,
-    desc: &[u32; 10],
-    img: &Img,
-    held: u32,
-) -> Option<(vk::ImageViewType, u32, u32, u32, u32)> {
-    match view_range(srv, desc, img) {
-        Ok(r) => Some(r),
-        Err(NoRange::BelowBase) => clamp_below_base(srv, desc, img, held),
-        Err(NoRange::Dimension) => None,
-    }
-}
-
-/// Read-only SRV view key resolution used by both [`VulkanBackend::write_existing_texture_slot`]
-/// and parallel slot preparation (`live/slots.rs`).
-pub(crate) fn resolve_srv_key(
-    images: &HashMap<u64, Img>,
-    partial_min_lod: &std::collections::HashMap<vk::Image, u32>,
-    held_from: &HashMap<u64, u32>,
-    min_lod_supported: bool,
-    resource: u64,
-    desc: &[u32; 10],
-) -> Option<(vk::Image, bool, ViewKey, bool)> {
-    let &img = images.get(&resource)?;
-    let held = held_from.get(&resource).copied().unwrap_or(0);
-    let (ty, mut mip, mut mips, layer, layers) = view_range_or_clamped(true, desc, &img, held)?;
-    let orig_mip = mip;
-    let vfmt = if desc[0] == 0 || img.depth { img.fmt } else { fmt::dxgi(desc[0], false).map_or(img.fmt, |f| f.0) };
-    let mut min_lod = 0;
-    let partial_lod = partial_min_lod.get(&img.image).copied().unwrap_or(0) as f32;
-    let clamp = (viewdesc::srv_min_lod(desc).max(partial_lod) - img.base as f32).max(0.0);
-    if clamp > 0.0 {
-        let fixed = |v: f32| (v * 256.0) as i64;
-        if fixed(clamp) > fixed((mip + mips).saturating_sub(1) as f32) {
-            return None;
-        }
-        if clamp > mip as f32 {
-            if min_lod_supported {
-                min_lod = (fixed(clamp) as f32 / 256.0).to_bits();
-            } else {
-                let first = clamp as u32;
-                mips -= first - mip;
-                mip = first;
-            }
-        }
-    }
-    let key = ViewKey { image: img.image, ty, fmt: vfmt, mip, mips, layer, layers, min_lod, comps: viewdesc::components(true, desc, img.depth) };
-    Some((img.image, img.depth, key, clamp > orig_mip as f32))
-}
-
-/// Read-only lookup of an already-created SRV `vk::ImageView` for parallel slot preparation.
-#[inline]
-pub(crate) fn resolve_existing_srv_view(
-    images: &HashMap<u64, Img>,
-    views: &HashMap<ViewKey, vk::ImageView>,
-    partial_min_lod: &std::collections::HashMap<vk::Image, u32>,
-    held_from: &HashMap<u64, u32>,
-    min_lod_supported: bool,
-    resource: u64,
-    desc: &[u32; 10],
-) -> Option<(vk::Image, vk::ImageView, bool)> {
-    let (image, _depth, key, clamped) = resolve_srv_key(images, partial_min_lod, held_from, min_lod_supported, resource, desc)?;
-    let &view = views.get(&key)?;
-    Some((image, view, clamped))
-}
-
-/// Read-only lookup of an already-created UAV `vk::ImageView` for parallel slot preparation.
-#[inline]
-pub(crate) fn resolve_existing_uav_view(
-    instance: &ash::Instance,
-    phys: vk::PhysicalDevice,
-    images: &HashMap<u64, Img>,
-    views: &HashMap<ViewKey, vk::ImageView>,
-    held_from: &HashMap<u64, u32>,
-    resource: u64,
-    desc: &[u32; 10],
-) -> Option<(vk::Image, vk::ImageView)> {
-    let &img = images.get(&resource)?;
-    if img.depth {
-        return None;
-    }
-    let held = held_from.get(&resource).copied().unwrap_or(0);
-    let (ty, mip, mips, layer, layers) = view_range_or_clamped(false, desc, &img, held)?;
-    let key = ViewKey {
-        image: img.image,
-        ty,
-        fmt: img.fmt,
-        mip,
-        mips,
-        layer,
-        layers,
-        min_lod: 0,
-        comps: viewdesc::components(false, desc, img.depth),
-    };
-    let key = VulkanBackend::uav_key_ro(instance, phys, key, img.fmt, &img.desc)?;
-    let &view = views.get(&key)?;
-    Some((img.image, view))
-}
+pub(crate) use crate::slotplan::{
+    clamp_below_base, resolve_srv_key, slot_addr_of_heaps, view_range_or_clamped, watch_sh_tex_off,
+};
 
 #[cfg(test)]
 mod tests {

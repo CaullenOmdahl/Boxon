@@ -478,7 +478,7 @@ mod tests {
     fn write_null_slot_disarms_texback_and_finish_arms_after_hold_new() {
         let slotwrite = include_str!("slotwrite.rs");
         let null_from = slotwrite.find("pub(crate) fn write_null_slot(").unwrap();
-        let null_to = slotwrite[null_from..].find("pub(crate) fn slot_addr_of_heaps(").unwrap() + null_from;
+        let null_to = slotwrite[null_from..].find("\npub(crate) use crate::slotplan::").unwrap() + null_from;
         assert!(slotwrite[null_from..null_to].contains("self.texback_slot(index, None);"), "write_null_slot must disarm texback_slot (#201)");
 
         let bufview = include_str!("bufview.rs");
