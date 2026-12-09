@@ -90,6 +90,8 @@ fn lock() -> std::sync::MutexGuard<'static, Shared> {
 
 /// Pages in `ahead` (the fast path of `check`: 0 almost always once mappings are in order).
 static AHEAD_PAGES: AtomicUsize = AtomicUsize::new(0);
+/// Highest sequence number reported done by the remapper (`done_seq`, lock-free fast poll for `Live`).
+static DONE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Counters since the run began: [remaps applied ahead, their pages, reads into ahead pages, pages
 /// those reads touched, deferred remaps released, renderer waits for the remapper (us, total),
@@ -192,6 +194,12 @@ pub fn release(seq: u64) {
     }
 }
 
+/// Lock-free read of the highest remap sequence number reported completed by the remapper (#210).
+#[inline]
+pub fn done_seq() -> u64 {
+    DONE_SEQ.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Whether released remap `seq` is mapped (or the renderer stopped).
 pub fn is_done(seq: u64) -> bool {
     let s = lock();
@@ -250,6 +258,7 @@ pub fn take_released(out: &mut [u64], wait: std::time::Duration, done: u64) -> u
     if done > s.done {
         crate::lat::ev("rmdone", done, 0);
         s.done = done;
+        DONE_SEQ.store(done, std::sync::atomic::Ordering::Release);
         let gone: Vec<u64> = s.taken.range(..=done).copied().collect();
         for g in gone {
             s.taken.remove(&g);

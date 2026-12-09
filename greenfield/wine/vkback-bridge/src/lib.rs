@@ -17,6 +17,9 @@ use umem_ops::{
 
 pub use umem_ops::{Call, Entry, LIVE_OP_COUNT, UMEM_OP_COUNT};
 
+/// Sender to wake `vkback-live` immediately when `vkback-remaps` completes a deferred remap (#210).
+static WAKE_TX: OnceLock<std::sync::mpsc::Sender<vkback::live::Decoded>> = OnceLock::new();
+
 extern "C" fn hello(args: *mut c_void) -> i32 {
     umem_ops::hello_with(args, LIVE_OP_COUNT)
 }
@@ -310,6 +313,7 @@ fn renderer(rx: std::sync::mpsc::Receiver<Vec<u8>>) {
     // The list stage on a thread of its own (vkback live/liststage.rs): the title's batches go through
     // it in order, the renderer gets them as `Decoded` and hands each back when it is done with it.
     let (dtx, drx) = std::sync::mpsc::channel::<vkback::live::Decoded>();
+    let _ = WAKE_TX.set(dtx.clone());
     let (btx, brx) = std::sync::mpsc::channel::<vkback::live::Decoded>();
     let Some(dec) = live.take_decoder() else { return };
     if let Err(e) = std::thread::Builder::new().name("vkback-decode".into()).spawn(move || decoder(dec, rx, dtx, brx)) {
@@ -336,6 +340,18 @@ fn renderer(rx: std::sync::mpsc::Receiver<Vec<u8>>) {
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         };
+        if d.is_empty() {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| live.poll_held())).is_err() {
+                log_line("vkback live: renderer panicked on remap wakeup; it stops (the title goes on)");
+                STOPPED.store(true, Relaxed);
+                vkback::maporder::stop();
+                while let Ok(d) = drx.recv() {
+                    QUEUED.fetch_sub(d.len() as u64, Relaxed);
+                }
+                return;
+            }
+            continue;
+        }
         let n = d.len() as u64;
         live.lag = QUEUED.load(Relaxed).saturating_sub(n);
         vkback::lat::ev("bstart", n, live.lag);
@@ -449,8 +465,14 @@ extern "C" fn live_remaps(args: *mut c_void) -> i32 {
     if STOPPED.load(Relaxed) {
         vkback::maporder::stop();
     }
+    let prev_done = vkback::maporder::done_seq();
     let out = unsafe { std::slice::from_raw_parts_mut(c.a[0] as *mut u64, c.a[1] as usize) };
     c.ret = vkback::maporder::take_released(out, std::time::Duration::from_millis(c.a[2]), c.a[3]) as i64;
+    if c.a[3] > prev_done {
+        if let Some(wtx) = WAKE_TX.get() {
+            let _ = wtx.send(vkback::live::Decoded::empty());
+        }
+    }
     0
 }
 

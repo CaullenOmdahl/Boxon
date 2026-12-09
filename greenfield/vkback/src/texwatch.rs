@@ -104,6 +104,15 @@ pub struct TexWatch {
     pub placed_frame: u64,
     pub placed_index_made: u32,
     pub placed_index_us: u64,
+    /// Per-present count of `<= 64 KiB` tail-mip fallback images created during `index_slots` pacing (#210).
+    pub tail_fallbacks_made: u32,
+    /// Per-present pre-`Execute` `ViewEntry` placed-texture prewarm budget counters (#210).
+    pub prewarm_frame: u64,
+    pub prewarm_made: u32,
+    pub prewarm_us: u64,
+    /// Sorted, merged `[start, end)` virtual descriptor-heap windows bound by the current `Execute`'s
+    /// root descriptor tables so active-draw slots get priority headroom and drain first (#210).
+    pub active_root_ranges: Vec<(u64, u64)>,
     /// Paced speculative `index_slots` placed-image slot addresses queued for a future present.
     pub paced_slots: std::collections::VecDeque<u64>,
     pub paced_set: HashSet<u64>,
@@ -144,6 +153,16 @@ pub const PARTIAL_EVERY: u64 = 30;
 pub(crate) const INDEX_PLACED_MAX_COUNT: u32 = 256;
 /// Per-present speculative `index_slots` placed-image creation time budget (microseconds).
 pub(crate) const INDEX_PLACED_MAX_US: u64 = 4_000;
+/// Extra priority budget reserved for slots inside the current `Execute`'s bound root tables (#210).
+pub(crate) const ACTIVE_DRAW_PLACED_BONUS_COUNT: u32 = 128;
+pub(crate) const ACTIVE_DRAW_PLACED_BONUS_US: u64 = 2_000;
+/// Safety ceiling on `<= 64 KiB` tail-mip fallbacks created in a single present (#210).
+pub(crate) const INDEX_TAIL_FALLBACK_MAX: u32 = 2_048;
+/// Per-present pre-`Execute` `ViewEntry` placed-image prewarm budget (#210).
+pub(crate) const PREWARM_PLACED_MAX_COUNT: u32 = 64;
+pub(crate) const PREWARM_PLACED_MAX_US: u64 = 1_500;
+/// Root-table priority window size in bytes (`128` 32-byte descriptor slots from table base).
+pub(crate) const ROOT_TABLE_PRIORITY_WINDOW: u64 = 128 * 32;
 
 fn pages(start: u64, len: u64) -> std::ops::Range<u64> {
     start / PAGE..(start + len.max(1)).div_ceil(PAGE)
@@ -443,27 +462,82 @@ impl TexWatch {
         }
     }
 
-    /// Whether speculative `index_slots` placed-image creation has reached its per-present budget
-    /// (`>= INDEX_PLACED_MAX_COUNT` images or `>= INDEX_PLACED_MAX_US` us in `frame_no`).
-    pub fn index_placed_over_budget(&mut self, frame_no: u64) -> bool {
+    fn sync_placed_frame(&mut self, frame_no: u64) {
         if self.placed_frame != frame_no {
             self.placed_frame = frame_no;
             self.placed_index_made = 0;
             self.placed_index_us = 0;
+            self.tail_fallbacks_made = 0;
         }
+    }
+
+    /// Returns `true` when `addr` falls within one of the current `Execute`'s bound root-table windows.
+    #[inline]
+    pub fn is_active_root_addr(&self, addr: u64) -> bool {
+        let idx = self.active_root_ranges.partition_point(|&(s, _)| s <= addr);
+        idx > 0 && addr < self.active_root_ranges[idx - 1].1
+    }
+
+    /// Whether speculative `index_slots` placed-image creation has reached its per-present budget
+    /// (`>= INDEX_PLACED_MAX_COUNT` images or `>= INDEX_PLACED_MAX_US` us in `frame_no`).
+    pub fn index_placed_over_budget(&mut self, frame_no: u64) -> bool {
+        self.sync_placed_frame(frame_no);
         self.placed_index_made >= INDEX_PLACED_MAX_COUNT || self.placed_index_us >= INDEX_PLACED_MAX_US
+    }
+
+    /// Budget check accounting for extra priority headroom when `addr` belongs to a root descriptor
+    /// table bound by the current `Execute`'s active draws/dispatches (#210).
+    pub fn index_placed_over_budget_for(&mut self, frame_no: u64, addr: u64) -> bool {
+        self.sync_placed_frame(frame_no);
+        if self.placed_index_made < INDEX_PLACED_MAX_COUNT && self.placed_index_us < INDEX_PLACED_MAX_US {
+            return false;
+        }
+        if self.is_active_root_addr(addr) {
+            return self.placed_index_made >= INDEX_PLACED_MAX_COUNT + ACTIVE_DRAW_PLACED_BONUS_COUNT
+                || self.placed_index_us >= INDEX_PLACED_MAX_US + ACTIVE_DRAW_PLACED_BONUS_US;
+        }
+        true
     }
 
     /// Records one speculative `index_slots` placed-image creation taking `us` microseconds in
     /// `frame_no`.
     pub fn index_placed_record(&mut self, frame_no: u64, us: u64) {
-        if self.placed_frame != frame_no {
-            self.placed_frame = frame_no;
-            self.placed_index_made = 0;
-            self.placed_index_us = 0;
-        }
+        self.sync_placed_frame(frame_no);
         self.placed_index_made += 1;
         self.placed_index_us = self.placed_index_us.saturating_add(us);
+    }
+
+    /// Whether another `<= 64 KiB` tail-mip fallback image may be created in `frame_no` (#210).
+    pub fn can_make_tail_fallback(&mut self, frame_no: u64) -> bool {
+        self.sync_placed_frame(frame_no);
+        self.tail_fallbacks_made < INDEX_TAIL_FALLBACK_MAX
+    }
+
+    /// Records creation of one `<= 64 KiB` tail-mip fallback image in `frame_no` (#210).
+    pub fn record_tail_fallback(&mut self, frame_no: u64) {
+        self.sync_placed_frame(frame_no);
+        self.tail_fallbacks_made += 1;
+    }
+
+    /// Whether pre-`Execute` `ViewEntry` prewarm still has budget in `frame_no` (#210).
+    pub fn prewarm_under_budget(&mut self, frame_no: u64) -> bool {
+        if self.prewarm_frame != frame_no {
+            self.prewarm_frame = frame_no;
+            self.prewarm_made = 0;
+            self.prewarm_us = 0;
+        }
+        self.prewarm_made < PREWARM_PLACED_MAX_COUNT && self.prewarm_us < PREWARM_PLACED_MAX_US
+    }
+
+    /// Charges `us` microseconds against the pre-`Execute` `ViewEntry` prewarm budget (#210).
+    pub fn prewarm_record(&mut self, frame_no: u64, us: u64) {
+        if self.prewarm_frame != frame_no {
+            self.prewarm_frame = frame_no;
+            self.prewarm_made = 0;
+            self.prewarm_us = 0;
+        }
+        self.prewarm_made += 1;
+        self.prewarm_us = self.prewarm_us.saturating_add(us);
     }
 
     /// Resets per-present refresh budget counters when `frame_no` advances and promotes any

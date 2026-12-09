@@ -18,12 +18,17 @@
 //! - `pooled_bytes_by_block` tracks exact parked byte occupancy per arena block (`piece.0` block
 //!   index, `piece.2` byte size) so block reclamation can account for parked bytes and call
 //!   `drain_block(blk)` before freeing an empty block.
-//! - Pool residency is bounded by [`ImgPool::MAX_IMAGES`] (`512`), [`ImgPool::MAX_BYTES`]
-//!   (`192 MiB`), and [`ImgPool::TTL`] (`3s`), with oldest-first eviction/expiration and LIFO
+//! - Pool residency is bounded by [`ImgPool::MAX_IMAGES`] (`2048`), [`ImgPool::MAX_BYTES`]
+//!   (`192 MiB`), and [`ImgPool::TTL`] (`5s`), with oldest-first eviction/expiration and LIFO
 //!   per-key reuse on `take()`.
+//! - Background [`ImgPrecreator`] (`vkback-imgmake` thread) pre-creates unbound
+//!   `(vk::Image, vk::MemoryRequirements)` handles (`0` bytes of `VkDeviceMemory` until bound) off
+//!   `vkback-live` so cold working-set growth and burst misses skip `vkCreateImage` and
+//!   `vkGetImageMemoryRequirements` on the renderer thread.
 
 use ash::vk;
 use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 /// Lookup key for caching `vkGetImageMemoryRequirements` `memoryTypeBits` across identical
@@ -36,6 +41,40 @@ pub(crate) struct MemBitsKey {
     pub(crate) flags: vk::ImageCreateFlags,
     pub(crate) samples: vk::SampleCountFlags,
     pub(crate) sharing_concurrent: bool,
+}
+
+/// Exact structural key for pre-creating an unbound `vk::Image` (`0` bytes of `VkDeviceMemory`)
+/// off `vkback-live` before arena memory selection and binding (#195).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) struct UnboundImageKey {
+    pub(crate) image_type: vk::ImageType,
+    pub(crate) format: vk::Format,
+    pub(crate) extent: [u32; 3],
+    pub(crate) mip_levels: u32,
+    pub(crate) array_layers: u32,
+    pub(crate) samples: vk::SampleCountFlags,
+    pub(crate) tiling: vk::ImageTiling,
+    pub(crate) usage: vk::ImageUsageFlags,
+    pub(crate) flags: vk::ImageCreateFlags,
+    pub(crate) sharing_concurrent: bool,
+}
+
+impl UnboundImageKey {
+    pub(crate) fn with_mem_ty(self, mem_ty: u32) -> ImagePoolKey {
+        ImagePoolKey {
+            image_type: self.image_type,
+            format: self.format,
+            extent: self.extent,
+            mip_levels: self.mip_levels,
+            array_layers: self.array_layers,
+            samples: self.samples,
+            tiling: self.tiling,
+            usage: self.usage,
+            flags: self.flags,
+            sharing_concurrent: self.sharing_concurrent,
+            mem_ty,
+        }
+    }
 }
 
 /// Exact structural and memory-type key required to reuse a pre-bound `vk::Image` without
@@ -64,8 +103,141 @@ struct ParkedEntry {
     parked_at: Instant,
 }
 
+#[derive(Default)]
+struct PrecreatedStore {
+    by_key: HashMap<UnboundImageKey, Vec<(vk::Image, vk::MemoryRequirements)>>,
+    pending: HashMap<UnboundImageKey, usize>,
+    total: usize,
+    hits: u64,
+    created: u64,
+    shutting_down: bool,
+}
+
+impl PrecreatedStore {
+    const PER_KEY_CAP: usize = 8;
+    const MAX_TOTAL: usize = 1024;
+
+    /// Reclaims one spare unbound image from the deepest idle bucket (`len > 2`) other than `keep`
+    /// so active scene shapes can keep pre-creating once `MAX_TOTAL` is reached (#195).
+    fn evict_one_excess(&mut self, keep: &UnboundImageKey) -> Option<vk::Image> {
+        let victim_key = self
+            .by_key
+            .iter()
+            .filter(|(k, v)| *k != keep && v.len() > 2)
+            .max_by_key(|(_, v)| v.len())
+            .map(|(k, _)| *k)?;
+        let list = self.by_key.get_mut(&victim_key)?;
+        let (img, _) = list.pop()?;
+        if list.is_empty() {
+            self.by_key.remove(&victim_key);
+        }
+        self.total = self.total.saturating_sub(1);
+        Some(img)
+    }
+
+    fn pop(&mut self, key: &UnboundImageKey) -> (Option<(vk::Image, vk::MemoryRequirements)>, usize, Vec<vk::Image>) {
+        let mut got = None;
+        let mut rem = 0;
+        let mut evicted = Vec::new();
+        if let Some(list) = self.by_key.get_mut(key) {
+            got = list.pop();
+            rem = list.len();
+            if list.is_empty() {
+                self.by_key.remove(key);
+            }
+        }
+        if got.is_some() {
+            self.total = self.total.saturating_sub(1);
+            self.hits += 1;
+        }
+        let inflight = self.pending.get(key).copied().unwrap_or(0);
+        let have = rem + inflight;
+        let want = Self::PER_KEY_CAP.saturating_sub(have);
+        while !self.shutting_down && self.total + inflight >= Self::MAX_TOTAL && evicted.len() < want {
+            let Some(victim) = self.evict_one_excess(key) else { break };
+            evicted.push(victim);
+        }
+        let need = if self.shutting_down || self.total + inflight >= Self::MAX_TOTAL {
+            0
+        } else {
+            want.min(Self::MAX_TOTAL.saturating_sub(self.total + inflight))
+        };
+        if need > 0 {
+            *self.pending.entry(*key).or_insert(0) += need;
+        }
+        (got, need, evicted)
+    }
+
+    fn reserve_need(&mut self, key: UnboundImageKey, target: usize) -> (usize, Vec<vk::Image>) {
+        if self.shutting_down {
+            return (0, Vec::new());
+        }
+        let target = target.min(Self::PER_KEY_CAP);
+        let ready = self.by_key.get(&key).map_or(0, Vec::len);
+        let inflight = self.pending.get(&key).copied().unwrap_or(0);
+        let want = target.saturating_sub(ready + inflight);
+        let mut evicted = Vec::new();
+        while self.total + inflight >= Self::MAX_TOTAL && evicted.len() < want {
+            let Some(victim) = self.evict_one_excess(&key) else { break };
+            evicted.push(victim);
+        }
+        let need = want.min(Self::MAX_TOTAL.saturating_sub(self.total + inflight));
+        if need > 0 {
+            *self.pending.entry(key).or_insert(0) += need;
+        }
+        (need, evicted)
+    }
+
+    fn finish_one(
+        &mut self,
+        key: UnboundImageKey,
+        made: Option<(vk::Image, vk::MemoryRequirements)>,
+    ) -> Option<vk::Image> {
+        if let Some(p) = self.pending.get_mut(&key) {
+            *p = p.saturating_sub(1);
+            if *p == 0 {
+                self.pending.remove(&key);
+            }
+        }
+        let (image, req) = made?;
+        if self.shutting_down
+            || self.total >= Self::MAX_TOTAL
+            || self.by_key.get(&key).map_or(0, Vec::len) >= Self::PER_KEY_CAP
+        {
+            return Some(image);
+        }
+        self.by_key.entry(key).or_default().push((image, req));
+        self.total += 1;
+        self.created += 1;
+        None
+    }
+
+    fn drain_all_for_shutdown(&mut self) -> Vec<vk::Image> {
+        self.shutting_down = true;
+        self.pending.clear();
+        self.total = 0;
+        let mut out = Vec::new();
+        for (_, list) in self.by_key.drain() {
+            out.extend(list.into_iter().map(|(img, _)| img));
+        }
+        out
+    }
+}
+
+enum PrecreateCmd {
+    Make(UnboundImageKey, usize),
+    Destroy(Vec<vk::Image>),
+    Stop,
+}
+
+struct ImgPrecreator {
+    store: Arc<Mutex<PrecreatedStore>>,
+    tx: Option<mpsc::Sender<PrecreateCmd>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
 /// Pre-bound `(vk::Image, arena::Piece, mem_ty)` pool with per-block byte accounting,
-/// `memoryTypeBits` caching, and live-image key tracking.
+/// `memoryTypeBits` caching, live-image key tracking, and background unbound `VkImage` pre-creation.
 #[derive(Default)]
 pub(crate) struct ImgPool {
     mem_bits: HashMap<MemBitsKey, u32>,
@@ -82,15 +254,170 @@ pub(crate) struct ImgPool {
     misses: u64,
     evicted: u64,
     expired: u64,
+    precreator: Option<ImgPrecreator>,
 }
 
 impl ImgPool {
     /// Maximum number of parked images retained across all keys.
-    pub(crate) const MAX_IMAGES: usize = 512;
+    pub(crate) const MAX_IMAGES: usize = 2048;
     /// Maximum total parked memory (`192 MiB`) across VRAM and GTT entries.
     pub(crate) const MAX_BYTES: u64 = 192 << 20;
     /// Maximum idle duration before a parked entry is eligible for expiration.
-    pub(crate) const TTL: Duration = Duration::from_secs(3);
+    pub(crate) const TTL: Duration = Duration::from_secs(5);
+
+    /// Starts the background `"vkback-imgmake"` worker thread that pre-creates unbound
+    /// `(vk::Image, vk::MemoryRequirements)` handles off `vkback-live` (#195).
+    pub(crate) fn start_precreator(&mut self, dev: ash::Device, async_fams: [u32; 2], async_len: usize) {
+        if self.precreator.is_some() {
+            return;
+        }
+        let store = Arc::new(Mutex::new(PrecreatedStore::default()));
+        let store_bg = Arc::clone(&store);
+        let (tx, rx) = mpsc::channel::<PrecreateCmd>();
+        let worker = std::thread::Builder::new()
+            .name("vkback-imgmake".into())
+            .spawn(move || {
+                let fams = &async_fams[..async_len];
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        PrecreateCmd::Stop => break,
+                        PrecreateCmd::Destroy(imgs) => {
+                            for img in imgs {
+                                unsafe { dev.destroy_image(img, None); }
+                            }
+                        }
+                        PrecreateCmd::Make(key, count) => {
+                            let mut ci = vk::ImageCreateInfo::default()
+                                .flags(key.flags)
+                                .image_type(key.image_type)
+                                .format(key.format)
+                                .extent(vk::Extent3D {
+                                    width: key.extent[0],
+                                    height: key.extent[1],
+                                    depth: key.extent[2],
+                                })
+                                .mip_levels(key.mip_levels)
+                                .array_layers(key.array_layers)
+                                .samples(key.samples)
+                                .tiling(key.tiling)
+                                .usage(key.usage)
+                                .initial_layout(vk::ImageLayout::UNDEFINED);
+                            if key.sharing_concurrent {
+                                ci = ci
+                                    .sharing_mode(vk::SharingMode::CONCURRENT)
+                                    .queue_family_indices(fams);
+                            }
+                            for _ in 0..count {
+                                let made = unsafe {
+                                    dev.create_image(&ci, None).ok().map(|img| {
+                                        let req = dev.get_image_memory_requirements(img);
+                                        (img, req)
+                                    })
+                                };
+                                let excess = {
+                                    let mut g = store_bg.lock().unwrap_or_else(|e| e.into_inner());
+                                    g.finish_one(key, made)
+                                };
+                                if let Some(extra) = excess {
+                                    unsafe { dev.destroy_image(extra, None); }
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+            .ok();
+        if worker.is_some() {
+            self.precreator = Some(ImgPrecreator {
+                store,
+                tx: Some(tx),
+                worker,
+            });
+        }
+    }
+
+    /// Pops a pre-created unbound `(vk::Image, vk::MemoryRequirements)` matching `key` if available,
+    /// scheduling asynchronous background replenishment up to `PER_KEY_CAP`.
+    pub(crate) fn take_precreated(
+        &mut self,
+        key: &UnboundImageKey,
+    ) -> Option<(vk::Image, vk::MemoryRequirements)> {
+        let pre = self.precreator.as_ref()?;
+        let (got, need, evicted) = {
+            let mut g = pre.store.lock().unwrap_or_else(|e| e.into_inner());
+            g.pop(key)
+        };
+        if !evicted.is_empty()
+            && let Some(tx) = pre.tx.as_ref()
+        {
+            let _ = tx.send(PrecreateCmd::Destroy(evicted));
+        }
+        if need > 0
+            && let Some(tx) = pre.tx.as_ref()
+            && tx.send(PrecreateCmd::Make(*key, need)).is_err()
+        {
+            let mut g = pre.store.lock().unwrap_or_else(|e| e.into_inner());
+            for _ in 0..need {
+                let _ = g.finish_one(*key, None);
+            }
+        }
+        got
+    }
+
+    /// Requests background pre-creation of up to `target` spare unbound `vk::Image` handles for `key`.
+    pub(crate) fn request_precreate(&self, key: UnboundImageKey, target: usize) {
+        let Some(pre) = self.precreator.as_ref() else { return };
+        let (need, evicted) = {
+            let mut g = pre.store.lock().unwrap_or_else(|e| e.into_inner());
+            g.reserve_need(key, target)
+        };
+        if !evicted.is_empty()
+            && let Some(tx) = pre.tx.as_ref()
+        {
+            let _ = tx.send(PrecreateCmd::Destroy(evicted));
+        }
+        if need > 0
+            && let Some(tx) = pre.tx.as_ref()
+            && tx.send(PrecreateCmd::Make(key, need)).is_err()
+        {
+            let mut g = pre.store.lock().unwrap_or_else(|e| e.into_inner());
+            for _ in 0..need {
+                let _ = g.finish_one(key, None);
+            }
+        }
+    }
+
+    /// Returns `(precreated_hits, precreated_created, precreated_ready_now)`.
+    pub(crate) fn precreator_stats(&self) -> (u64, u64, usize) {
+        let Some(pre) = self.precreator.as_ref() else {
+            return (0, 0, 0);
+        };
+        let g = pre.store.lock().unwrap_or_else(|e| e.into_inner());
+        (g.hits, g.created, g.total)
+    }
+
+    /// Stops `"vkback-imgmake"` and destroys all remaining unbound `vk::Image` handles so shutdown
+    /// leaves zero leaked Vulkan handles.
+    pub(crate) fn shutdown_precreator(&mut self, dev: &ash::Device) {
+        let Some(mut pre) = self.precreator.take() else { return };
+        {
+            let mut g = pre.store.lock().unwrap_or_else(|e| e.into_inner());
+            g.shutting_down = true;
+        }
+        if let Some(tx) = pre.tx.take() {
+            let _ = tx.send(PrecreateCmd::Stop);
+        }
+        if let Some(w) = pre.worker.take() {
+            let _ = w.join();
+        }
+        let remaining = {
+            let mut g = pre.store.lock().unwrap_or_else(|e| e.into_inner());
+            g.drain_all_for_shutdown()
+        };
+        for img in remaining {
+            unsafe { dev.destroy_image(img, None); }
+        }
+    }
 
     /// Returns cached `memoryTypeBits` for `key`, if previously recorded.
     pub(crate) fn cached_mem_bits(&self, key: &MemBitsKey) -> Option<u32> {
@@ -470,8 +797,8 @@ mod tests {
         let mut pool = ImgPool::default();
         let t0 = Instant::now();
         let t1 = t0 + Duration::from_secs(1);
-        let t2 = t0 + Duration::from_secs(2);
-        let t3 = t0 + Duration::from_secs(3);
+        let t2 = t0 + Duration::from_secs(4);
+        let t5 = t0 + ImgPool::TTL;
 
         let k_vram = test_key([32, 32, 1], 0);
         let k_gtt = test_key([32, 32, 1], 1);
@@ -498,10 +825,10 @@ mod tests {
                 .is_empty()
         );
 
-        // Nothing expired yet at +2s.
+        // Nothing expired yet before TTL.
         assert!(pool.drain_expired(t2).is_empty());
-        // At +3s, only t0 entry (i1) has reached the 3s TTL.
-        assert_eq!(pool.drain_expired(t3), vec![(i1, (0usize, 0, 1024))]);
+        // At +TTL (5s), only t0 entry (i1) has reached the TTL.
+        assert_eq!(pool.drain_expired(t5), vec![(i1, (0usize, 0, 1024))]);
         assert_eq!(pool.pooled_bytes_in(0), 0);
         assert_eq!(pool.stats(), (0, 0, 0, 1));
         assert_eq!(pool.len(), 3);
@@ -555,5 +882,49 @@ mod tests {
         pool.track_live(img, key);
         assert_eq!(pool.take_live_key(img), Some(key));
         assert_eq!(pool.take_live_key(img), None);
+    }
+
+    #[test]
+    fn precreated_store_pops_lifo_and_enforces_per_key_and_global_caps() {
+        let mut st = PrecreatedStore::default();
+        let uk = UnboundImageKey {
+            image_type: vk::ImageType::TYPE_2D,
+            format: vk::Format::BC7_UNORM_BLOCK,
+            extent: [1024, 1024, 1],
+            mip_levels: 11,
+            array_layers: 1,
+            samples: vk::SampleCountFlags::TYPE_1,
+            tiling: vk::ImageTiling::OPTIMAL,
+            usage: vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+            flags: vk::ImageCreateFlags::MUTABLE_FORMAT,
+            sharing_concurrent: true,
+        };
+        let req = vk::MemoryRequirements {
+            size: 1 << 20,
+            alignment: 65536,
+            memory_type_bits: 0b11,
+        };
+        assert_eq!(st.reserve_need(uk, 4), (4, Vec::new()));
+        assert_eq!(st.reserve_need(uk, 4), (0, Vec::new()));
+        for i in 1..=4u64 {
+            assert_eq!(st.finish_one(uk, Some((vk::Image::from_raw(i), req))), None);
+        }
+        assert_eq!(st.total, 4);
+        assert_eq!(st.created, 4);
+
+        let (got, need, evicted) = st.pop(&uk);
+        assert!(evicted.is_empty());
+        assert_eq!(got.map(|x| x.0), Some(vk::Image::from_raw(4)));
+        assert_eq!(need, PrecreatedStore::PER_KEY_CAP - 3);
+        assert_eq!(st.hits, 1);
+
+        let drained = st.drain_all_for_shutdown();
+        assert_eq!(drained.len(), 3);
+        assert_eq!(st.total, 0);
+        // Any late worker completion after shutdown returns the image for immediate destruction.
+        assert_eq!(
+            st.finish_one(uk, Some((vk::Image::from_raw(99), req))),
+            Some(vk::Image::from_raw(99))
+        );
     }
 }

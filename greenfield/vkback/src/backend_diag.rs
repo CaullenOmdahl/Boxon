@@ -426,6 +426,7 @@ impl VulkanBackend {
     /// After a lost device: frees what recording holds (ended and in-flight command buffers,
     /// setup work and its buffers); nothing runs on this device any more.
     pub fn release_after_loss(&mut self) {
+        self.img_pool.shutdown_precreator(&self.d.dev);
         // An open clamp prologue is in `ended` already.
         self.clamp_pro = None;
         self.pro_root_uavs.clear();
@@ -527,6 +528,7 @@ impl Drop for VulkanBackend {
             for b in [self.strides.take(), self.zero_buf.take(), self.fill_zeros.take(), self.twin_buf.take()].into_iter().flatten() {
                 self.d.free_buf(b);
             }
+            self.img_pool.shutdown_precreator(&self.d.dev);
             for (image, piece) in self.img_pool.drain_all() {
                 self.d.dev.destroy_image(image, None);
                 self.arena.free(piece);

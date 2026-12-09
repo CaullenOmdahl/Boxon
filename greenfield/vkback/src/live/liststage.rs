@@ -144,6 +144,7 @@ pub(super) struct ClosedList {
     pub(super) ind_sigs: Vec<(u64, u64, bool)>,
     pub(super) special_calls: Vec<u32>,
     pub(super) sync_steps: Vec<SyncStep>,
+    pub(super) root_tables: Vec<u64>,
 }
 
 impl std::ops::Deref for ClosedList {
@@ -276,6 +277,7 @@ impl ClosedList {
         self.ind_sigs.clear();
         self.special_calls.clear();
         self.sync_steps.clear();
+        self.root_tables.clear();
     }
 }
 
@@ -332,7 +334,15 @@ impl OpenList {
             return;
         }
         match e {
-            Entry::GraphicsTable | Entry::ComputeTable | Entry::GraphicsConstant
+            Entry::GraphicsTable | Entry::ComputeTable => {
+                if args.len() >= 12 && cl.root_tables.len() < 256 {
+                    let h = u64::from_le_bytes(args[4..12].try_into().unwrap());
+                    if h != 0 && !cl.root_tables.iter().rev().take(8).any(|&x| x == h) {
+                        cl.root_tables.push(h);
+                    }
+                }
+            }
+            Entry::GraphicsConstant
             | Entry::ComputeConstant | Entry::GraphicsView | Entry::ComputeView
             | Entry::StencilRef | Entry::DepthBounds | Entry::BlendFactor | Entry::IndexBuffer
             | Entry::VertexBuffers | Entry::Viewports | Entry::Scissors | Entry::ListResetX
@@ -619,6 +629,16 @@ pub struct Decoded {
 }
 
 impl Decoded {
+    /// Sentinel empty wakeup batch pushed when an async remap completes while `drx` is idle (#210).
+    pub fn empty() -> Self {
+        Self {
+            bytes: Vec::new(),
+            items: Vec::new(),
+            counts: [0; 4],
+            took: std::time::Duration::ZERO,
+        }
+    }
+
     /// The batch's size as the title sent it.
     pub fn len(&self) -> usize {
         self.bytes.len()

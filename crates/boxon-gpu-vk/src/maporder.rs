@@ -57,7 +57,7 @@ fn start_remapper() {
                     tracing::warn!("vkback live: the remapper has no unix side; it stops");
                     return;
                 };
-                for &seq in &out[..n] {
+                for (i, &seq) in out[..n].iter().enumerate() {
                     let job = PENDING.lock().unwrap_or_else(|p| p.into_inner()).remove(&seq);
                     match job {
                         Some((pool, ops)) => {
@@ -68,6 +68,11 @@ fn start_remapper() {
                         None => tracing::error!(seq, "vkback live: a released page-mapping copy is not pending (map-order bookkeeping)"),
                     }
                     done = done.max(seq);
+                    // INVARIANT (#210): Report each completed remap immediately when multiple remaps
+                    // drained in one batch so an earlier held queue never waits behind later remaps.
+                    if i + 1 < n {
+                        let _ = crate::vklive::remaps_released(&mut [], 0, done);
+                    }
                 }
             }
         });

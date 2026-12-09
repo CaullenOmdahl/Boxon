@@ -185,6 +185,8 @@ pub struct Live {
     pub busy_us: u64,
     /// The last timeline serial handed to `on_submit`.
     reported_serial: u64,
+    /// Last `maporder::done_seq()` observed by `Live::run` so completed remaps release held queues promptly (#210).
+    last_remap_done: u64,
     /// The lost device was logged and its work freed.
     lost_handled: bool,
     /// Value waits whose memory could not be read (counted as met).
@@ -316,6 +318,7 @@ impl Live {
         be.lat_init();
         crate::submit::boost_thread_priority();
         be.start_submitter();
+        be.start_img_precreator();
         be.warm_init();
         let mut live = Live {
             be,
@@ -343,6 +346,7 @@ impl Live {
             on_stamps: None,
             busy_us: 0,
             reported_serial: 0,
+            last_remap_done: 0,
             lost_handled: false,
             value_unreadable: std::cell::Cell::new(0),
             held: HashMap::new(),
@@ -415,6 +419,7 @@ impl Live {
         for i in &d.items {
             self.item(&d.bytes, i);
         }
+        self.poll_completed_remaps();
         self.be.pf("live: all events (total, includes the rest)", t0);
         if let Some(before) = before {
             let took = started.elapsed();
@@ -455,6 +460,21 @@ impl Live {
                 if let Parsed::Call { entry, this, args } = (Event { kind: vicrec::event::CALL, seq: *seq, payload: &bytes[at.clone()] }).parse() {
                     self.call(*seq, entry, this, args, slots, lists);
                 }
+            }
+        }
+        self.poll_completed_remaps();
+    }
+
+    /// Releases any queue held behind a completed deferred `CopyPageMappingsBatchX` as soon as
+    /// `maporder::done_seq()` advances, even mid-batch (#210).
+    #[inline]
+    fn poll_completed_remaps(&mut self) {
+        if !self.held.is_empty() {
+            let done = crate::maporder::done_seq();
+            if done != self.last_remap_done {
+                self.last_remap_done = done;
+                self.release(None);
+                self.report_submitted();
             }
         }
     }
@@ -584,7 +604,32 @@ impl Live {
             return;
         }
         if matches!(rec.call, Call::ViewEntry { .. } | Call::ViewShape { .. } | Call::ViewForget { .. }) {
+            let entry_idx = match &rec.call {
+                Call::ViewEntry { i, .. } => Some(*i),
+                _ => None,
+            };
+            let shape_idx = match &rec.call {
+                Call::ViewShape { number, .. } => Some(*number),
+                _ => None,
+            };
             let ok = self.table.apply(&rec.call);
+            if ok {
+                if let Some(n) = shape_idx
+                    && let Some(&(u, ref r, _)) = self.table.shapes.get(n as usize)
+                {
+                    self.be.prewarm_placed_resource_words(u, r);
+                }
+                if let Some(i) = entry_idx
+                    && let Some((frame::views::View::Placed { unordered, resource, desc }, _)) =
+                        self.table.entries.get(i as usize)
+                {
+                    let (u, r, d) = (*unordered, *resource, *desc);
+                    self.be.prewarm_placed_resource_words(u, &r);
+                    if !u {
+                        self.be.prewarm_placed_entry(&r, &d, self.lag <= self.lag_limit);
+                    }
+                }
+            }
             self.table_events[usize::from(!ok)] += 1;
             self.ev_counts[2] += 1;
             self.be.pf("live: ev view table (decode+apply)", t0);
@@ -616,6 +661,12 @@ impl Live {
         // signal waits for the last serial; one the watcher never heard of was reached only
         // once a later Execute's serial was (2026-11-26: the boot stalled for good when the
         // title waited for that signal before submitting more).
+        self.report_submitted();
+    }
+
+    /// Publishes any newly submitted GPU serial and queued timestamps to the fence watcher (#210).
+    #[inline]
+    fn report_submitted(&mut self) {
         let serial = self.be.submitted_serial();
         // The timestamps of what this call submitted go first: the watcher writes them before it
         // moves any fence behind `serial`.
@@ -644,6 +695,12 @@ impl Live {
                 // The slots boxon-gpu-vk brought its host heaps up to date with before the
                 // submission (`resync_title_writes`, slots picked by index: no table read names
                 // them), as the D3D12 path's sync_heaps does.
+                let mut active_tables = Vec::new();
+                for r in recs.iter().flatten() {
+                    active_tables.extend_from_slice(&r.root_tables);
+                }
+                self.be.set_active_root_tables(&active_tables);
+                self.be.take_paced_slots();
                 self.be.index_slots_begin();
                 self.slot_reads_coalesced(slots, seq, true);
                 // Slots written again from title memory (`Live::retry_slot_reads`).
@@ -651,6 +708,7 @@ impl Live {
                 self.stats.slots_retried += retry.len() as u64;
                 self.slot_reads(&retry, seq);
                 self.be.index_slots_end();
+                self.be.set_active_root_tables(&[]);
                 let drop = self.lag > self.lag_limit;
                 // Textures whose memory was written since: filled again ahead of these lists.
                 if !drop {
@@ -825,7 +883,9 @@ impl Live {
     /// event comes, e.g. the title waits for a fence behind it).
     pub fn poll_held(&mut self) {
         if !self.held.is_empty() {
+            self.last_remap_done = crate::maporder::done_seq();
             self.release(None);
+            self.report_submitted();
         }
     }
 
