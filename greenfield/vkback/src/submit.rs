@@ -42,6 +42,16 @@ pub(crate) struct SubState {
     pub(crate) own: [(u64, std::time::Duration); 2],
 }
 
+/// Maximum texture fills recorded into a single taped setup command buffer so large
+/// setup flushes shard across parallel tape replay workers instead of serializing on one CB.
+pub(crate) const SETUP_FILL_CHUNK: usize = 32;
+
+/// Splits setup fills into ordered slices of at most [`SETUP_FILL_CHUNK`] entries so each
+/// taped fill chunk can replay on its own worker while preserving queue submission order.
+pub(crate) fn setup_fill_chunks<T>(fills: &[T]) -> std::slice::Chunks<'_, T> {
+    fills.chunks(SETUP_FILL_CHUNK)
+}
+
 impl VulkanBackend {
     /// Ends the setup command buffer for a submission: (command buffers in submission order, their temporary
     /// buffers). The fills go into the setup buffer, or into a taped command buffer after it, which the
@@ -76,20 +86,28 @@ impl VulkanBackend {
             out.push(cb);
         }
         if !fills.is_empty() && taped {
-            let fcb = self.vk.store.open();
-            let q = self.fill_clock_start(fcb);
-            self.record_fill_phases(fcb, &fills);
-            if let Some(q) = q {
-                self.fill_clock_end(fcb, q, fills.len() as u32);
+            // INVARIANT (#199): Each chunk CB is self-contained: `record_fill_phases` emits
+            // `record_detile` (detile dispatches + byte copies and their detile-to-copy barriers)
+            // followed by `cmd_copy_buffer_to_image` for that chunk's fills, and the trailing
+            // `cmd_pipeline_barrier2` publishes `TRANSFER_WRITE` to `ALL_COMMANDS` before any
+            // subsequent chunk CB or list executes, while allowing tape workers to replay chunks
+            // in parallel in submission order.
+            for chunk in setup_fill_chunks(&fills) {
+                let fcb = self.vk.store.open();
+                let q = self.fill_clock_start(fcb);
+                self.record_fill_phases(fcb, chunk);
+                if let Some(q) = q {
+                    self.fill_clock_end(fcb, q, chunk.len() as u32);
+                }
+                let b = [vk::MemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+                unsafe { self.vk.cmd_pipeline_barrier2(fcb, &vk::DependencyInfo::default().memory_barriers(&b)) };
+                self.vk.end(fcb);
+                out.push(fcb);
             }
-            let b = [vk::MemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
-                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
-            unsafe { self.vk.cmd_pipeline_barrier2(fcb, &vk::DependencyInfo::default().memory_barriers(&b)) };
-            self.vk.end(fcb);
-            out.push(fcb);
             self.pf_count("rec:  setup flush: fills taped (count only)");
         }
         Some((out, std::mem::take(&mut self.setup_temps)))
@@ -266,11 +284,6 @@ impl VulkanBackend {
                     if pending.is_empty() && cbs.is_empty() {
                         return;
                     }
-                    // The descriptor bytes these read, made aside (`descjob`): wait before resolving
-                    // taped command buffers so worker recording/descriptor copies overlap.
-                    if let Some(t) = ticket.take() {
-                        t.wait();
-                    }
                     for (mut c, tapes) in pending.drain(..) {
                         if !tapes.is_empty() {
                             let t0 = std::time::Instant::now();
@@ -278,6 +291,14 @@ impl VulkanBackend {
                             add(1, t0);
                         }
                         cbs.extend(c);
+                    }
+                    // INVARIANT (#199): `tape::resolve` only waits for worker CB replay, which
+                    // binds the fixed descriptor buffer addresses (`[dbuf0.addr, dbuf1.addr]`) and
+                    // never reads descriptor payload bytes; waiting on `descjob::Ticket` here
+                    // overlaps descriptor copies with tape replay while still completing before
+                    // `cbs.is_empty()` (never dropping a `Ticket` unawaited) and `vkQueueSubmit`.
+                    if let Some(t) = ticket.take() {
+                        t.wait();
                     }
                     if cbs.is_empty() {
                         return;
@@ -438,5 +459,33 @@ pub(crate) fn enable_pro_audio_mmcss() -> bool {
     #[cfg(not(windows))]
     {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{setup_fill_chunks, SETUP_FILL_CHUNK};
+
+    #[test]
+    fn setup_fill_chunks_preserves_order_and_bounds() {
+        assert_eq!(SETUP_FILL_CHUNK, 32);
+        let empty: Vec<u32> = Vec::new();
+        assert_eq!(setup_fill_chunks(&empty).count(), 0);
+
+        for n in [1usize, 17, 32, 33, 64, 65, 100] {
+            let fills: Vec<usize> = (0..n).collect();
+            let chunks: Vec<&[usize]> = setup_fill_chunks(&fills).collect();
+            let expected_chunks = n.div_ceil(SETUP_FILL_CHUNK);
+            assert_eq!(chunks.len(), expected_chunks, "n={n}");
+            for (idx, chunk) in chunks.iter().enumerate() {
+                if idx + 1 < chunks.len() {
+                    assert_eq!(chunk.len(), SETUP_FILL_CHUNK);
+                } else {
+                    assert!(!chunk.is_empty() && chunk.len() <= SETUP_FILL_CHUNK);
+                }
+            }
+            let flattened: Vec<usize> = chunks.into_iter().flatten().copied().collect();
+            assert_eq!(flattened, fills);
+        }
     }
 }

@@ -1,0 +1,1045 @@
+//! Command-stream replay (`Live::run_list_inner`): unifies the zero-allocation fast-path
+//! decoder (`frame::rd::Rd`) and the `frame::decode::decode_call` trace/fallback path for
+//! closed command lists.
+//!
+//! ## Ownership & Threading
+//! Runs on the live replay thread (`Live` holds `&mut self` access to [`VulkanBackend`] and
+//! `self.trace`, or per-worker `Live` instances during parallel execution in `execpar`). Every
+//! GPU command emitted here goes through [`frame::backend::Backend`] (`self.be`, i.e. the tape in
+//! `VulkanBackend`) — never directly through `dev.cmd_*`.
+//!
+//! ## Dataflow & Invariants
+//! - When `self.trace.is_none()`, hot list calls decode directly from `&args` via
+//!   [`frame::rd::Rd`] into stack-allocated buffers ([`run_fast_call`]), avoiding per-call `Vec`
+//!   allocations and `Call` enum construction.
+//! - Calls whose slice counts exceed stack caps (`GraphicsConstants`/`ComputeConstants` `n > 64`,
+//!   `VertexBuffers` `n > 16`, `Viewports` `n > 16`, `Scissors` `n > 16`, `Barrier` `n > 16`,
+//!   `Heaps` `n > 4`, `Targets` `n > 8 || hn > 8`) or unhandled entries return `false` from
+//!   [`run_fast_call`] and fall back to [`frame::decode::decode_call`] + [`replay_decoded_call`].
+//! - `BarrierGroupsFull` scans texture barriers for `layout[1] == 31` (PRESENT) to update
+//!   `present_hint` and `present_planes`, and `Targets` guards `n > 0` before indexing `handles[0]`
+//!   when `single` is set.
+//! - `ev_counts[5]` counts every replayed list call (fast path or decoded fallback), excluding
+//!   records that fail `decode_call`.
+
+use super::*;
+
+/// Sink abstraction shared by [`run_fast_call`] and [`replay_decoded_call`] so production replay
+/// (`Live`) and differential unit tests execute the exact same decoding and dispatch paths.
+pub(super) trait CmdSink {
+    type Be: Backend;
+
+    /// Returns the underlying [`Backend`] for issuing taped GPU commands.
+    fn be_mut(&mut self) -> &mut Self::Be;
+    /// Ensures object `id` is created/alive in the backend at stream sequence `seq`.
+    fn obj(&mut self, id: u64, seq: u64);
+    /// Resolves a render-target or depth-stencil handle against the call's captured `records`.
+    fn target(
+        &mut self,
+        records: &[(u64, [u8; TargetRecord::SIZE])],
+        handle: u64,
+        depth: bool,
+        seq: u64,
+    ) -> TargetRef;
+    /// Records a texture transitioned to layout 31 (`PRESENT`) for presentation tracking.
+    fn record_present_hint(&mut self, resource: u64);
+    /// Appends a CPU-updated GPU/system timestamp stamp for `Write64` (`flags` 1 or 2).
+    fn push_stamp(&mut self, address: u64, kind: u8);
+    /// Updates the backend's cached GPU clock before `ResolveQueries`.
+    fn set_gpu_clock(&mut self, clock: u64);
+    /// Dispatches console extended compute (`DispatchX` four-word payload).
+    fn dispatch_x(&mut self, a: u32, b: u32, c: u32, d: u32);
+    /// Reports a `DispatchX` record shorter than 16 bytes.
+    fn note_short_dispatch_x(&mut self, len: usize);
+    /// Reports a pointer-only `BarrierGroups` record reaching the live path without groups.
+    fn fail_barrier_groups_without_groups(&mut self, list: u64, seq: u64, count: u32);
+    /// Reports a decoded `Call` variant not handled on the live replay path.
+    fn fail_unhandled_call(&mut self, list: u64, seq: u64, call: &Call<'_>);
+}
+
+impl CmdSink for Live {
+    type Be = VulkanBackend;
+
+    #[inline]
+    fn be_mut(&mut self) -> &mut Self::Be {
+        &mut self.be
+    }
+
+    #[inline]
+    fn obj(&mut self, id: u64, seq: u64) {
+        Live::obj(self, id, seq);
+    }
+
+    #[inline]
+    fn target(
+        &mut self,
+        records: &[(u64, [u8; TargetRecord::SIZE])],
+        handle: u64,
+        depth: bool,
+        seq: u64,
+    ) -> TargetRef {
+        Live::target(self, records, handle, depth, seq)
+    }
+
+    #[inline]
+    fn record_present_hint(&mut self, resource: u64) {
+        self.present_hint = Some(resource);
+        if !self.present_planes.contains(&resource) {
+            self.present_planes.push(resource);
+        }
+    }
+
+    #[inline]
+    fn push_stamp(&mut self, address: u64, kind: u8) {
+        self.be.stamps.push((address, kind, 1, 8));
+    }
+
+    #[inline]
+    fn set_gpu_clock(&mut self, clock: u64) {
+        self.be.gpu_clock = clock;
+    }
+
+    fn dispatch_x(&mut self, a: u32, b: u32, c: u32, d: u32) {
+        self.be.dispatch_x(a, b, c, d);
+    }
+
+    fn note_short_dispatch_x(&mut self, len: usize) {
+        self.be.note("DispatchX shorter than its four words (dropped)", || format!("{len} bytes"));
+    }
+
+    fn fail_barrier_groups_without_groups(&mut self, list: u64, seq: u64, count: u32) {
+        self.be.fail("BarrierGroups record without its groups (barriers not run)", || {
+            format!("list {list:#x} seq {seq} count {count}")
+        });
+    }
+
+    fn fail_unhandled_call(&mut self, list: u64, seq: u64, call: &Call<'_>) {
+        // A list call this match does not run (rule 32: was a silent `_ => {}`).
+        self.be.fail("list call not handled by the live path (left out)", || {
+            let mut d = format!("list {list:#x} seq {seq}: {call:?}");
+            d.truncate(400);
+            d
+        });
+    }
+}
+
+impl Live {
+    /// Replays `cl`'s calls in `picks` order (`(call_index, replay_slot_reads)`) onto `self.be`.
+    ///
+    /// Uses [`run_fast_call`] when `self.trace` is `None` and falls back to
+    /// [`frame::decode::decode_call`] + [`replay_decoded_call`] for trace mode, unhandled
+    /// entries, or slice counts exceeding stack buffer caps.
+    pub(super) fn run_list_inner(
+        &mut self,
+        list: u64,
+        cl: &ClosedList,
+        picks: impl Iterator<Item = (usize, bool)>,
+    ) {
+        let calls = cl.calls.as_slice();
+        for (i, with_slots) in picks {
+            let c = &calls[i];
+            let args = cl.args(c);
+            let seq = c.seq;
+            if self.trace.is_none() {
+                self.be.tick(seq);
+                if with_slots {
+                    self.slot_reads(cl.slots(c), seq);
+                }
+                if run_fast_call(self, list, seq, c.entry, args, cl.targets(c)) {
+                    self.ev_counts[5] += 1;
+                    continue;
+                }
+            }
+            let rec = match decode::decode_call(c.entry, list, args) {
+                Ok(r) => r,
+                Err(e) => {
+                    // A list call that does not decode is left out (rule 32: logged and counted, not silent).
+                    self.be.fail("list call record does not decode (left out)", || {
+                        format!(
+                            "entry {:?} this {list:#x} list {list:#x} seq {}: {e:?}; args ({} bytes) {:02x?}",
+                            c.entry,
+                            c.seq,
+                            args.len(),
+                            &args[..args.len().min(64)]
+                        )
+                    });
+                    continue;
+                }
+            };
+            self.ev_counts[5] += 1;
+            if let Some(t) = self.trace.as_mut() {
+                use std::io::Write;
+                let mut line = format!("{list:#x} {:?}", rec.call);
+                line.truncate(400);
+                if let Call::SetPipeline(p) = rec.call {
+                    line.push_str(&format!(" = {}", self.be.pipeline_desc(p)));
+                }
+                if let Call::VertexBuffers { views, .. } = &rec.call {
+                    for v in views.iter().take(1) {
+                        let mut b = [0u8; 96];
+                        if read_self(v.address, &mut b) {
+                            let f: Vec<String> = b
+                                .chunks_exact(4)
+                                .map(|c| {
+                                    let x = f32::from_le_bytes(c.try_into().unwrap());
+                                    format!("{x:.3}")
+                                })
+                                .collect();
+                            line.push_str(&format!(" data {}", f.join(" ")));
+                        }
+                    }
+                }
+                let _ = writeln!(t, "{line}");
+            }
+            if self.trace.is_some() {
+                self.be.tick(seq);
+                if with_slots {
+                    self.slot_reads(cl.slots(c), seq);
+                }
+            }
+            replay_decoded_call(self, list, seq, cl.targets(c), rec.call);
+        }
+    }
+}
+
+#[inline]
+fn record_res_barrier<S: CmdSink>(sink: &mut S, b: ResBarrier, seq: u64) {
+    match b {
+        ResBarrier::Transition { resource, .. } | ResBarrier::Uav { resource } => {
+            sink.obj(resource, seq);
+        }
+        ResBarrier::Aliasing { before, after } => {
+            sink.obj(before, seq);
+            sink.obj(after, seq);
+        }
+        ResBarrier::Other(_) => {}
+    }
+}
+
+#[inline]
+fn root_constants_stack<S: CmdSink>(
+    sink: &mut S,
+    stage: Stage,
+    slot: u32,
+    offset: u32,
+    values: &[u8],
+    n: usize,
+) {
+    let mut buf = [0u32; 64];
+    for (dst, chunk) in buf[..n].iter_mut().zip(values.chunks_exact(4)) {
+        *dst = u32::from_le_bytes(chunk.try_into().unwrap());
+    }
+    sink.be_mut().set_root_constants(stage, slot, offset, &buf[..n]);
+}
+
+#[inline]
+fn resolve_targets_stack<S: CmdSink>(
+    sink: &mut S,
+    targets: &[(u64, [u8; TargetRecord::SIZE])],
+    seq: u64,
+    n: usize,
+    single: bool,
+    depth: Option<u64>,
+    mut handle_at: impl FnMut(usize) -> u64,
+) {
+    let mut rts = [TargetRef { handle: 0, resource: 0, desc: None, depth: false }; 8];
+    // INVARIANT: guard `n > 0` before reading handle 0 when `single` is set (empty descriptor array).
+    if n > 0 {
+        if single {
+            let base = handle_at(0);
+            for (i, dst) in rts[..n].iter_mut().enumerate() {
+                *dst = sink.target(targets, base + i as u64 * 128, false, seq);
+            }
+        } else {
+            for (i, dst) in rts[..n].iter_mut().enumerate() {
+                *dst = sink.target(targets, handle_at(i), false, seq);
+            }
+        }
+    }
+    let d = depth.map(|h| sink.target(targets, h, true, seq));
+    sink.be_mut().set_targets(&rts[..n], d);
+}
+
+#[inline]
+fn write64<S: CmdSink>(sink: &mut S, address: u64, value: u64, flags: u32) {
+    // Flag 1: the GPU timestamp (100 MHz), 2: the system timestamp (the title's
+    // QPC, 10 MHz). Written now, and again by the CPU once the GPU has run the list
+    // (`stamps`), as the D3D12 path writes them when the list has run.
+    let v = match flags {
+        1 => gpu_clock(),
+        2 => system_clock(),
+        _ => value,
+    };
+    sink.be_mut().write_value(address, v, 64);
+    if flags == 1 || flags == 2 {
+        sink.push_stamp(address, flags as u8);
+    }
+}
+
+fn u32s_n(b: &[u8], n: u32) -> Vec<u32> {
+    b.chunks_exact(4).take(n as usize).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+}
+
+/// Decodes and replays one call without heap allocations when `entry` is a hot list call with
+/// stack-bounded slices. Returns `false` to fall back to [`frame::decode::decode_call`].
+#[inline]
+pub(super) fn run_fast_call<S: CmdSink>(
+    sink: &mut S,
+    list: u64,
+    seq: u64,
+    entry: u16,
+    args: &[u8],
+    targets: &[(u64, [u8; TargetRecord::SIZE])],
+) -> bool {
+    let Some(e) = Entry::from_u16(entry) else {
+        return false;
+    };
+    let mut a = frame::rd::Rd::new(args);
+    match e {
+        Entry::ListClose => sink.be_mut().end_list(list),
+        Entry::ListReset => {
+            let allocator = a.u64();
+            let pipeline = a.u64();
+            if pipeline != 0 {
+                sink.obj(pipeline, seq);
+            }
+            sink.be_mut().begin_list(list, allocator, pipeline);
+        }
+        Entry::Draw => sink.be_mut().draw(a.u32(), a.u32(), a.u32(), a.u32()),
+        Entry::DrawIndexed => {
+            sink.be_mut().draw_indexed(a.u32(), a.u32(), a.u32(), a.i32(), a.u32());
+        }
+        Entry::Dispatch => sink.be_mut().dispatch(a.u32(), a.u32(), a.u32()),
+        Entry::DispatchMesh => sink.be_mut().dispatch_mesh(a.u32(), a.u32(), a.u32()),
+        Entry::DispatchMeshX => sink.be_mut().dispatch_mesh_x(a.u32(), a.u64(), a.u64(), a.u64()),
+        Entry::ExecuteIndirect => {
+            let (sig, max, args_id, off, cnt, coff) = (a.u64(), a.u32(), a.u64(), a.u64(), a.u64(), a.u64());
+            sink.obj(sig, seq);
+            sink.obj(args_id, seq);
+            sink.obj(cnt, seq);
+            sink.be_mut().execute_indirect(sig, max, args_id, off, cnt, coff);
+        }
+        Entry::SetPipeline => {
+            let p = a.u64();
+            sink.obj(p, seq);
+            sink.be_mut().set_pipeline(p);
+        }
+        Entry::GraphicsTable => sink.be_mut().set_root_table(Stage::Graphics, a.u32(), a.u64()),
+        Entry::ComputeTable => sink.be_mut().set_root_table(Stage::Compute, a.u32(), a.u64()),
+        Entry::GraphicsConstant => {
+            let (slot, value, offset) = (a.u32(), a.u32(), a.u32());
+            sink.be_mut().set_root_constants(Stage::Graphics, slot, offset, &[value]);
+        }
+        Entry::ComputeConstant => {
+            let (slot, value, offset) = (a.u32(), a.u32(), a.u32());
+            sink.be_mut().set_root_constants(Stage::Compute, slot, offset, &[value]);
+        }
+        Entry::GraphicsConstants | Entry::ComputeConstants => {
+            let stage = if e == Entry::ComputeConstants { Stage::Compute } else { Stage::Graphics };
+            let (slot, count) = (a.u32(), a.u32());
+            let values = a.bytes().unwrap_or(&[]);
+            let offset = a.u32();
+            let n = (count as usize).min(values.len() / 4);
+            if n > 64 {
+                return false;
+            }
+            root_constants_stack(sink, stage, slot, offset, values, n);
+        }
+        Entry::GraphicsView => sink.be_mut().set_root_view(Stage::Graphics, a.u32(), a.u64()),
+        Entry::ComputeView => sink.be_mut().set_root_view(Stage::Compute, a.u32(), a.u64()),
+        Entry::Topology => sink.be_mut().set_topology(a.u32()),
+        Entry::StencilRef => sink.be_mut().set_stencil_ref(a.u32()),
+        Entry::IndexBuffer => sink.be_mut().set_index_buffer(a.bytes().and_then(IndexView::parse)),
+        Entry::VertexBuffers => {
+            let (start, _count) = (a.u32(), a.u32());
+            let b = a.bytes().unwrap_or(&[]);
+            let n = b.len() / VertexView::SIZE;
+            if n > 16 {
+                return false;
+            }
+            let mut buf = [VertexView { address: 0, size: 0, stride: 0 }; 16];
+            for (dst, chunk) in buf[..n].iter_mut().zip(b.chunks_exact(VertexView::SIZE)) {
+                *dst = VertexView::parse_one(chunk);
+            }
+            sink.be_mut().set_vertex_buffers(start, &buf[..n]);
+        }
+        Entry::Viewports => {
+            let _n = a.u32();
+            let b = a.bytes().unwrap_or(&[]);
+            let n = b.len() / Viewport::SIZE;
+            if n > 16 {
+                return false;
+            }
+            let mut buf = [Viewport { x: 0.0, y: 0.0, w: 0.0, h: 0.0, min_depth: 0.0, max_depth: 0.0 }; 16];
+            for (dst, chunk) in buf[..n].iter_mut().zip(b.chunks_exact(Viewport::SIZE)) {
+                *dst = Viewport::parse_one(chunk);
+            }
+            sink.be_mut().set_viewports(&buf[..n]);
+        }
+        Entry::Scissors => {
+            let _n = a.u32();
+            let b = a.bytes().unwrap_or(&[]);
+            let n = b.len() / Rect::SIZE;
+            if n > 16 {
+                return false;
+            }
+            let mut buf = [Rect { left: 0, top: 0, right: 0, bottom: 0 }; 16];
+            for (dst, chunk) in buf[..n].iter_mut().zip(b.chunks_exact(Rect::SIZE)) {
+                *dst = Rect::parse_one(chunk);
+            }
+            sink.be_mut().set_scissors(&buf[..n]);
+        }
+        Entry::Barrier => {
+            let _n = a.u32();
+            let b = a.bytes().unwrap_or(&[]);
+            let n = b.len() / ResBarrier::SIZE;
+            if n > 16 {
+                return false;
+            }
+            let mut buf = [ResBarrier::Other(0); 16];
+            for (dst, chunk) in buf[..n].iter_mut().zip(b.chunks_exact(ResBarrier::SIZE)) {
+                let x = ResBarrier::parse_one(chunk);
+                record_res_barrier(sink, x, seq);
+                *dst = x;
+            }
+            sink.be_mut().barrier(&buf[..n]);
+        }
+        Entry::Heaps => {
+            let _n = a.u32();
+            let b = a.bytes().unwrap_or(&[]);
+            let n = b.len() / 8;
+            if n > 4 {
+                return false;
+            }
+            let mut buf = [0u64; 4];
+            for (dst, chunk) in buf[..n].iter_mut().zip(b.chunks_exact(8)) {
+                let x = u64::from_le_bytes(chunk.try_into().unwrap());
+                sink.obj(x, seq);
+                *dst = x;
+            }
+            sink.be_mut().set_heaps(&buf[..n]);
+        }
+        Entry::Targets => {
+            let count = a.u32();
+            let hb = a.bytes().unwrap_or(&[]);
+            let single = a.i32() != 0;
+            let depth = a.bytes().filter(|b| b.len() >= 8).map(|b| u64::from_le_bytes(b[..8].try_into().unwrap()));
+            let hn = hb.len() / 8;
+            let n = if single && hn == 0 {
+                0
+            } else if single {
+                count as usize
+            } else {
+                (count as usize).min(hn)
+            };
+            if n > 8 || hn > 8 {
+                return false;
+            }
+            resolve_targets_stack(sink, targets, seq, n, single, depth, |i| {
+                u64::from_le_bytes(hb[i * 8..i * 8 + 8].try_into().unwrap())
+            });
+        }
+        Entry::BarrierGroupsFull => {
+            let count = a.u32();
+            let groups = a.bytes().unwrap_or(&[]);
+            let n = (groups.len() / 16).min(count as usize);
+            for i in 0..n {
+                let kind = frame::rd::u32_at(groups, i * 16);
+                let b = a.bytes().unwrap_or(&[]);
+                match kind {
+                    1 => {
+                        for chunk in b.chunks_exact(64) {
+                            let resource = frame::rd::u64_at(chunk, 24);
+                            sink.obj(resource, seq);
+                            if frame::rd::u32_at(chunk, 20) == 31 {
+                                sink.record_present_hint(resource);
+                            }
+                        }
+                    }
+                    2 => {
+                        for chunk in b.chunks_exact(40) {
+                            sink.obj(frame::rd::u64_at(chunk, 16), seq);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            sink.be_mut().barrier_groups(&[]);
+        }
+        Entry::ListResetX | Entry::CopyResourceX | Entry::CopyTextureRegionX => {}
+        Entry::Sync => sink.be_mut().sync(a.u32(), a.u32(), a.u64(), a.u64()),
+        Entry::DepthBounds => sink.be_mut().set_depth_bounds(a.f32(), a.f32()),
+        Entry::BlendFactor => {
+            let f = a.bytes().filter(|b| b.len() >= 16).map(|b| {
+                [
+                    frame::rd::f32_at(b, 0),
+                    frame::rd::f32_at(b, 4),
+                    frame::rd::f32_at(b, 8),
+                    frame::rd::f32_at(b, 12),
+                ]
+            });
+            sink.be_mut().set_blend_factor(f);
+        }
+        Entry::CopyBufferRegion => {
+            let (dst, dst_offset, src, src_offset, len) = (a.u64(), a.u64(), a.u64(), a.u64(), a.u64());
+            sink.obj(dst, seq);
+            sink.obj(src, seq);
+            sink.be_mut().copy_buffer_region(dst, dst_offset, src, src_offset, len);
+        }
+        Entry::CopyResource => {
+            let (dst, src) = (a.u64(), a.u64());
+            sink.obj(dst, seq);
+            sink.obj(src, seq);
+            sink.be_mut().copy_resource(dst, src);
+        }
+        Entry::CopyMemory => sink.be_mut().copy_memory(a.u64(), a.u64(), a.u64(), a.u32()),
+        Entry::Write32 => {
+            let (address, value, _a, _b) = (a.u64(), a.u32(), a.u32(), a.u32());
+            sink.be_mut().write_value(address, u64::from(value), 32);
+        }
+        Entry::Write64 => {
+            let (address, value, _a, flags) = (a.u64(), a.u64(), a.u32(), a.u32());
+            write64(sink, address, value, flags);
+        }
+        Entry::WaitValue => sink.be_mut().wait_value(a.u64(), a.u32(), a.u64(), 32),
+        Entry::WaitValue64 => sink.be_mut().wait_value(a.u64(), a.u32(), a.u64(), 64),
+        Entry::QueryMark => sink.be_mut().query_mark(a.u64(), a.u32(), a.u32()),
+        Entry::AllocateUpload => sink.be_mut().allocate_upload(a.u64(), a.u64(), a.u64()),
+        _ => return false,
+    }
+    true
+}
+
+/// Replays a decoded [`Call`] onto `sink` when trace mode is enabled, when [`run_fast_call`]
+/// returned `false` (oversized slice or unhandled entry), or in differential parity tests.
+pub(super) fn replay_decoded_call<S: CmdSink>(
+    sink: &mut S,
+    list: u64,
+    seq: u64,
+    targets: &[(u64, [u8; TargetRecord::SIZE])],
+    call: Call<'_>,
+) {
+    use Stage::*;
+    match call {
+        Call::ListReset { allocator, pipeline } => {
+            if pipeline != 0 {
+                sink.obj(pipeline, seq);
+            }
+            sink.be_mut().begin_list(list, allocator, pipeline);
+        }
+        Call::ListClose => sink.be_mut().end_list(list),
+        // Companions of the plain record next to them, which carries what a replay runs (frame
+        // decode.rs `Call::DispatchX`); their extra words are not decoded yet.
+        Call::ListResetX(_) | Call::CopyResourceX(_) | Call::CopyTextureRegionX(_) => {}
+        Call::DispatchX(raw) => {
+            let w = |i: usize| raw.get(4 * i..4 * i + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
+            if raw.len() >= 16 {
+                sink.dispatch_x(w(0), w(1), w(2), w(3));
+            } else {
+                sink.note_short_dispatch_x(raw.len());
+            }
+        }
+        Call::Draw { vertex_count, instance_count, start_vertex, start_instance } => {
+            sink.be_mut().draw(vertex_count, instance_count, start_vertex, start_instance);
+        }
+        Call::DrawIndexed { index_count, instance_count, start_index, base_vertex, start_instance } => {
+            sink.be_mut().draw_indexed(index_count, instance_count, start_index, base_vertex, start_instance);
+        }
+        Call::Dispatch { x, y, z } => sink.be_mut().dispatch(x, y, z),
+        Call::DispatchMesh { x, y, z } => sink.be_mut().dispatch_mesh(x, y, z),
+        Call::DispatchMeshX { groups, a, b, c } => sink.be_mut().dispatch_mesh_x(groups, a, b, c),
+        Call::CopyBufferRegion { dst, dst_offset, src, src_offset, len } => {
+            sink.obj(dst, seq);
+            sink.obj(src, seq);
+            sink.be_mut().copy_buffer_region(dst, dst_offset, src, src_offset, len);
+        }
+        Call::CopyTextureRegion { dst, x, y, z, src, src_box } => {
+            for l in [dst, src].into_iter().flatten() {
+                sink.obj(l.resource, seq);
+            }
+            sink.be_mut().copy_texture_region(dst, x, y, z, src, src_box);
+        }
+        Call::CopyResource { dst, src } => {
+            sink.obj(dst, seq);
+            sink.obj(src, seq);
+            sink.be_mut().copy_resource(dst, src);
+        }
+        Call::Resolve { dst, dst_sub, src, src_sub, format } => {
+            sink.obj(dst, seq);
+            sink.obj(src, seq);
+            sink.be_mut().resolve(dst, dst_sub, src, src_sub, format);
+        }
+        Call::Topology(t) => sink.be_mut().set_topology(t),
+        Call::Viewports(v) => sink.be_mut().set_viewports(&v),
+        Call::Scissors(r) => sink.be_mut().set_scissors(&r),
+        Call::BlendFactor(f) => sink.be_mut().set_blend_factor(f),
+        Call::StencilRef(r) => sink.be_mut().set_stencil_ref(r),
+        Call::SetPipeline(p) => {
+            sink.obj(p, seq);
+            sink.be_mut().set_pipeline(p);
+        }
+        Call::Barrier(b) => {
+            for &x in &b {
+                record_res_barrier(sink, x, seq);
+            }
+            sink.be_mut().barrier(&b);
+        }
+        Call::BarrierGroupsFull { groups } => {
+            for g in &groups {
+                for b in &g.barriers {
+                    if let GroupBarrier::Texture { resource, .. } | GroupBarrier::Buffer { resource, .. } = *b {
+                        sink.obj(resource, seq);
+                    }
+                    if let GroupBarrier::Texture { resource, layout, .. } = *b {
+                        if layout[1] == 31 {
+                            sink.record_present_hint(resource);
+                        }
+                    }
+                }
+            }
+            sink.be_mut().barrier_groups(&groups);
+        }
+        // boxon-gpu-vk record.rs records every BarrierGroups call as BarrierGroupsFull; a pointer-only
+        // record reaching the live path means its barriers are lost (rule 32).
+        Call::BarrierGroups { count } => sink.fail_barrier_groups_without_groups(list, seq, count),
+        Call::Heaps(h) => {
+            for &x in &h {
+                sink.obj(x, seq);
+            }
+            sink.be_mut().set_heaps(&h);
+        }
+        Call::ComputeTable { slot, handle } => sink.be_mut().set_root_table(Compute, slot, handle),
+        Call::GraphicsTable { slot, handle } => sink.be_mut().set_root_table(Graphics, slot, handle),
+        Call::ComputeConstant { slot, value, offset } => {
+            sink.be_mut().set_root_constants(Compute, slot, offset, &[value]);
+        }
+        Call::GraphicsConstant { slot, value, offset } => {
+            sink.be_mut().set_root_constants(Graphics, slot, offset, &[value]);
+        }
+        ref call @ (Call::ComputeConstants { slot, count, values, offset }
+        | Call::GraphicsConstants { slot, count, values, offset }) => {
+            let stage = if matches!(call, Call::ComputeConstants { .. }) { Compute } else { Graphics };
+            let n = (count as usize).min(values.len() / 4);
+            if n <= 64 {
+                root_constants_stack(sink, stage, slot, offset, values, n);
+            } else {
+                sink.be_mut().set_root_constants(stage, slot, offset, &u32s_n(values, count));
+            }
+        }
+        Call::ComputeView { slot, address } => sink.be_mut().set_root_view(Compute, slot, address),
+        Call::GraphicsView { slot, address } => sink.be_mut().set_root_view(Graphics, slot, address),
+        Call::IndexBuffer(v) => sink.be_mut().set_index_buffer(v),
+        Call::VertexBuffers { start, views, .. } => sink.be_mut().set_vertex_buffers(start, &views),
+        Call::Targets { count, handles, single, depth } => {
+            let n = if single && handles.is_empty() {
+                0
+            } else if single {
+                count as usize
+            } else {
+                (count as usize).min(handles.len())
+            };
+            if n <= 8 {
+                resolve_targets_stack(sink, targets, seq, n, single, depth, |i| handles[i]);
+            } else {
+                let hs: Vec<u64> = if single && !handles.is_empty() {
+                    (0..u64::from(count)).map(|i| handles[0] + i * 128).collect()
+                } else {
+                    handles.iter().copied().take(count as usize).collect()
+                };
+                let rts: Vec<TargetRef> = hs.iter().map(|&h| sink.target(targets, h, false, seq)).collect();
+                let d = depth.map(|h| sink.target(targets, h, true, seq));
+                sink.be_mut().set_targets(&rts, d);
+            }
+        }
+        Call::ClearRtv { handle, color, rects } => {
+            let t = sink.target(targets, handle, false, seq);
+            sink.be_mut().clear_rtv(t, color, &rects);
+        }
+        Call::ClearDsv { handle, flags, depth, stencil, rects } => {
+            let t = sink.target(targets, handle, true, seq);
+            sink.be_mut().clear_dsv(t, flags, depth, stencil, &rects);
+        }
+        Call::ExecuteIndirect { signature, max, args, offset, count, count_offset } => {
+            sink.obj(signature, seq);
+            sink.obj(args, seq);
+            sink.obj(count, seq);
+            sink.be_mut().execute_indirect(signature, max, args, offset, count, count_offset);
+        }
+        Call::CopyMemory { dst, src, len, flags } => sink.be_mut().copy_memory(dst, src, len, flags),
+        Call::DepthBounds { min, max } => sink.be_mut().set_depth_bounds(min, max),
+        Call::Write32 { address, value, .. } => sink.be_mut().write_value(address, u64::from(value), 32),
+        Call::Write64 { address, value, b: flags, .. } => write64(sink, address, value, flags),
+        Call::WaitValue { address, op, value } => sink.be_mut().wait_value(address, op, value, 32),
+        Call::WaitValue64 { address, op, value } => sink.be_mut().wait_value(address, op, value, 64),
+        Call::QueryMark { heap, a, b } => sink.be_mut().query_mark(heap, a, b),
+        Call::ResolveQueries { heap, kind, first, count, buffer, offset } => {
+            sink.obj(buffer, seq);
+            sink.set_gpu_clock(gpu_clock());
+            sink.be_mut().resolve_queries(heap, kind, first, count, buffer, offset);
+        }
+        Call::Sync { a, b, c, d } => sink.be_mut().sync(a, b, c, d),
+        Call::AllocateUpload { size, alignment, address } => sink.be_mut().allocate_upload(size, alignment, address),
+        other => sink.fail_unhandled_call(list, seq, &other),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug, PartialEq)]
+    enum Op {
+        Obj(u64, u64),
+        PresentHint(u64),
+        RootConstants(Stage, u32, u32, Vec<u32>),
+        VertexBuffers(u32, Vec<VertexView>),
+        Viewports(Vec<Viewport>),
+        Scissors(Vec<Rect>),
+        Barrier(Vec<ResBarrier>),
+        BarrierGroupsCalled,
+        Heaps(Vec<u64>),
+        Targets(Vec<TargetRef>, Option<TargetRef>),
+    }
+
+    #[derive(Default)]
+    struct MockBe {
+        ops: Vec<Op>,
+    }
+
+    impl Backend for MockBe {
+        fn set_root_constants(&mut self, stage: Stage, slot: u32, offset: u32, values: &[u32]) {
+            self.ops.push(Op::RootConstants(stage, slot, offset, values.to_vec()));
+        }
+        fn set_vertex_buffers(&mut self, first: u32, views: &[VertexView]) {
+            self.ops.push(Op::VertexBuffers(first, views.to_vec()));
+        }
+        fn set_viewports(&mut self, v: &[Viewport]) {
+            self.ops.push(Op::Viewports(v.to_vec()));
+        }
+        fn set_scissors(&mut self, r: &[Rect]) {
+            self.ops.push(Op::Scissors(r.to_vec()));
+        }
+        fn barrier(&mut self, b: &[ResBarrier]) {
+            self.ops.push(Op::Barrier(b.to_vec()));
+        }
+        fn barrier_groups(&mut self, _g: &[BarrierGroup]) {
+            self.ops.push(Op::BarrierGroupsCalled);
+        }
+        fn set_heaps(&mut self, heaps: &[Id]) {
+            self.ops.push(Op::Heaps(heaps.to_vec()));
+        }
+        fn set_targets(&mut self, targets: &[TargetRef], depth: Option<TargetRef>) {
+            self.ops.push(Op::Targets(targets.to_vec(), depth));
+        }
+    }
+
+    #[derive(Default)]
+    struct MockSink {
+        be: MockBe,
+        present_hint: Option<u64>,
+        present_planes: Vec<u64>,
+    }
+
+    impl CmdSink for MockSink {
+        type Be = MockBe;
+
+        fn be_mut(&mut self) -> &mut Self::Be {
+            &mut self.be
+        }
+        fn obj(&mut self, id: u64, seq: u64) {
+            self.be.ops.push(Op::Obj(id, seq));
+        }
+        fn target(
+            &mut self,
+            records: &[(u64, [u8; TargetRecord::SIZE])],
+            handle: u64,
+            depth: bool,
+            seq: u64,
+        ) -> TargetRef {
+            let parsed = records.iter().find(|(h, _)| *h == handle).and_then(|(_, rec)| TargetRecord::parse(rec));
+            match parsed {
+                Some(r) => {
+                    self.obj(r.resource, seq);
+                    TargetRef { handle, resource: r.resource, desc: r.described.then_some(r.desc), depth }
+                }
+                None => TargetRef { handle, resource: 0, desc: None, depth },
+            }
+        }
+        fn record_present_hint(&mut self, resource: u64) {
+            self.present_hint = Some(resource);
+            if !self.present_planes.contains(&resource) {
+                self.present_planes.push(resource);
+            }
+            self.be.ops.push(Op::PresentHint(resource));
+        }
+        fn push_stamp(&mut self, _address: u64, _kind: u8) {}
+        fn set_gpu_clock(&mut self, _clock: u64) {}
+        fn dispatch_x(&mut self, _a: u32, _b: u32, _c: u32, _d: u32) {}
+        fn note_short_dispatch_x(&mut self, _len: usize) {}
+        fn fail_barrier_groups_without_groups(&mut self, _list: u64, _seq: u64, _count: u32) {}
+        fn fail_unhandled_call(&mut self, _list: u64, _seq: u64, call: &Call<'_>) {
+            panic!("unexpected unhandled call in test: {call:?}");
+        }
+    }
+
+    fn push_bytes(out: &mut Vec<u8>, bytes: Option<&[u8]>) {
+        match bytes {
+            Some(b) => {
+                out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+                out.extend_from_slice(b);
+            }
+            None => out.extend_from_slice(&u32::MAX.to_le_bytes()),
+        }
+    }
+
+    fn target_rec(tag: u32, resource: u64) -> [u8; TargetRecord::SIZE] {
+        let mut b = [0u8; TargetRecord::SIZE];
+        b[0..4].copy_from_slice(&tag.to_le_bytes());
+        b[4..8].copy_from_slice(&1u32.to_le_bytes());
+        b[8..16].copy_from_slice(&resource.to_le_bytes());
+        b
+    }
+
+    fn assert_fast_matches_decode(
+        entry: Entry,
+        args: &[u8],
+        targets: &[(u64, [u8; TargetRecord::SIZE])],
+        expect_fast: bool,
+    ) -> MockSink {
+        let list = 0x1000;
+        let seq = 42;
+        let mut fast = MockSink::default();
+        let handled = run_fast_call(&mut fast, list, seq, entry as u16, args, targets);
+        assert_eq!(handled, expect_fast, "fast-path eligibility mismatch for {entry:?}");
+
+        let rec = decode::decode_call(entry as u16, list, args).expect("decode_call");
+        let mut decoded = MockSink::default();
+        replay_decoded_call(&mut decoded, list, seq, targets, rec.call);
+
+        if expect_fast {
+            assert_eq!(fast.be.ops, decoded.be.ops, "ops mismatch for {entry:?}");
+            assert_eq!(fast.present_hint, decoded.present_hint, "present_hint mismatch for {entry:?}");
+            assert_eq!(fast.present_planes, decoded.present_planes, "present_planes mismatch for {entry:?}");
+        } else {
+            assert!(fast.be.ops.is_empty(), "oversized/fallback {entry:?} must not emit ops before falling back");
+        }
+        decoded
+    }
+
+    #[test]
+    fn root_constants_parity_and_stack_cap_fallback() {
+        for (entry, stage) in [
+            (Entry::GraphicsConstants, Stage::Graphics),
+            (Entry::ComputeConstants, Stage::Compute),
+        ] {
+            for (count, expect_fast) in [(4u32, true), (64u32, true), (65u32, false)] {
+                let mut payload = Vec::new();
+                for i in 0..count {
+                    payload.extend_from_slice(&(0x100 + i).to_le_bytes());
+                }
+                let mut args = Vec::new();
+                args.extend_from_slice(&3u32.to_le_bytes()); // slot
+                args.extend_from_slice(&count.to_le_bytes());
+                push_bytes(&mut args, Some(&payload));
+                args.extend_from_slice(&7u32.to_le_bytes()); // offset
+
+                let sink = assert_fast_matches_decode(entry, &args, &[], expect_fast);
+                let expected_vals: Vec<u32> = (0..count).map(|i| 0x100 + i).collect();
+                assert_eq!(sink.be.ops, vec![Op::RootConstants(stage, 3, 7, expected_vals)]);
+            }
+        }
+    }
+
+    #[test]
+    fn vertex_buffers_parity_and_stack_cap_fallback() {
+        for (n, expect_fast) in [(2usize, true), (16, true), (17, false)] {
+            let mut vb = Vec::new();
+            for i in 0..n {
+                vb.extend_from_slice(&(0x2000u64 + i as u64 * 64).to_le_bytes());
+                vb.extend_from_slice(&256u32.to_le_bytes());
+                vb.extend_from_slice(&32u32.to_le_bytes());
+            }
+            let mut args = Vec::new();
+            args.extend_from_slice(&1u32.to_le_bytes()); // start
+            args.extend_from_slice(&(n as u32).to_le_bytes());
+            push_bytes(&mut args, Some(&vb));
+
+            let sink = assert_fast_matches_decode(Entry::VertexBuffers, &args, &[], expect_fast);
+            assert!(matches!(&sink.be.ops[0], Op::VertexBuffers(1, v) if v.len() == n));
+        }
+    }
+
+    #[test]
+    fn viewports_and_scissors_parity_and_stack_cap_fallback() {
+        for (n, expect_fast) in [(2usize, true), (16, true), (17, false)] {
+            let mut vp = Vec::new();
+            for i in 0..n {
+                for f in [i as f32, 1.0, 1280.0, 720.0, 0.0, 1.0] {
+                    vp.extend_from_slice(&f.to_le_bytes());
+                }
+            }
+            let mut vp_args = Vec::new();
+            vp_args.extend_from_slice(&(n as u32).to_le_bytes());
+            push_bytes(&mut vp_args, Some(&vp));
+            let sink = assert_fast_matches_decode(Entry::Viewports, &vp_args, &[], expect_fast);
+            assert!(matches!(&sink.be.ops[0], Op::Viewports(v) if v.len() == n));
+
+            let mut sc = Vec::new();
+            for i in 0..n {
+                for v in [i as i32, 0, 1280, 720] {
+                    sc.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            let mut sc_args = Vec::new();
+            sc_args.extend_from_slice(&(n as u32).to_le_bytes());
+            push_bytes(&mut sc_args, Some(&sc));
+            let sink = assert_fast_matches_decode(Entry::Scissors, &sc_args, &[], expect_fast);
+            assert!(matches!(&sink.be.ops[0], Op::Scissors(r) if r.len() == n));
+        }
+    }
+
+    #[test]
+    fn barrier_parity_and_stack_cap_fallback() {
+        for (n, expect_fast) in [(3usize, true), (16, true), (17, false)] {
+            let mut b = Vec::new();
+            for i in 0..n {
+                let mut rec = [0u8; ResBarrier::SIZE];
+                match i % 3 {
+                    0 => {
+                        rec[0..4].copy_from_slice(&0u32.to_le_bytes()); // Transition
+                        rec[8..16].copy_from_slice(&(0xA000u64 + i as u64).to_le_bytes());
+                    }
+                    1 => {
+                        rec[0..4].copy_from_slice(&1u32.to_le_bytes()); // Aliasing
+                        rec[8..16].copy_from_slice(&(0xB000u64 + i as u64).to_le_bytes());
+                        rec[16..24].copy_from_slice(&(0xC000u64 + i as u64).to_le_bytes());
+                    }
+                    _ => {
+                        rec[0..4].copy_from_slice(&2u32.to_le_bytes()); // Uav
+                        rec[8..16].copy_from_slice(&(0xD000u64 + i as u64).to_le_bytes());
+                    }
+                }
+                b.extend_from_slice(&rec);
+            }
+            let mut args = Vec::new();
+            args.extend_from_slice(&(n as u32).to_le_bytes());
+            push_bytes(&mut args, Some(&b));
+
+            let sink = assert_fast_matches_decode(Entry::Barrier, &args, &[], expect_fast);
+            assert!(matches!(sink.be.ops.last(), Some(Op::Barrier(v)) if v.len() == n));
+        }
+    }
+
+    #[test]
+    fn barrier_groups_full_present_hint_layout_31_parity() {
+        let mut groups_meta = Vec::new();
+        // Group 0: kind 1 (texture), Group 1: kind 2 (buffer)
+        groups_meta.extend_from_slice(&1u32.to_le_bytes());
+        groups_meta.extend_from_slice(&[0u8; 12]);
+        groups_meta.extend_from_slice(&2u32.to_le_bytes());
+        groups_meta.extend_from_slice(&[0u8; 12]);
+
+        let mut tex_barriers = Vec::new();
+        let mut tb0 = [0u8; 64];
+        tb0[20..24].copy_from_slice(&31u32.to_le_bytes()); // layout[1] == 31 (PRESENT)
+        tb0[24..32].copy_from_slice(&0x5555u64.to_le_bytes());
+        let mut tb1 = [0u8; 64];
+        tb1[20..24].copy_from_slice(&4u32.to_le_bytes());
+        tb1[24..32].copy_from_slice(&0x6666u64.to_le_bytes());
+        tex_barriers.extend_from_slice(&tb0);
+        tex_barriers.extend_from_slice(&tb1);
+
+        let mut buf_barrier = [0u8; 40];
+        buf_barrier[16..24].copy_from_slice(&0x7777u64.to_le_bytes());
+
+        let mut args = Vec::new();
+        args.extend_from_slice(&2u32.to_le_bytes()); // count
+        push_bytes(&mut args, Some(&groups_meta));
+        push_bytes(&mut args, Some(&tex_barriers));
+        push_bytes(&mut args, Some(&buf_barrier));
+
+        let sink = assert_fast_matches_decode(Entry::BarrierGroupsFull, &args, &[], true);
+        assert_eq!(sink.present_hint, Some(0x5555));
+        assert_eq!(sink.present_planes, vec![0x5555]);
+        assert!(sink.be.ops.contains(&Op::Obj(0x5555, 42)));
+        assert!(sink.be.ops.contains(&Op::Obj(0x6666, 42)));
+        assert!(sink.be.ops.contains(&Op::Obj(0x7777, 42)));
+    }
+
+    #[test]
+    fn heaps_parity_and_stack_cap_fallback() {
+        for (n, expect_fast) in [(2usize, true), (4, true), (5, false)] {
+            let mut h = Vec::new();
+            for i in 0..n {
+                h.extend_from_slice(&(0x9000u64 + i as u64).to_le_bytes());
+            }
+            let mut args = Vec::new();
+            args.extend_from_slice(&(n as u32).to_le_bytes());
+            push_bytes(&mut args, Some(&h));
+
+            let sink = assert_fast_matches_decode(Entry::Heaps, &args, &[], expect_fast);
+            assert!(matches!(sink.be.ops.last(), Some(Op::Heaps(v)) if v.len() == n));
+        }
+    }
+
+    #[test]
+    fn targets_parity_single_empty_and_oversized_fallback() {
+        let rtv_tag = frame::views::RTV_TAG;
+        let dsv_tag = frame::views::DSV_TAG;
+        let mut records = Vec::new();
+        for i in 0..10u64 {
+            records.push((0x1000 + i * 128, target_rec(rtv_tag, 0xA00 + i)));
+        }
+        records.push((0x8000, target_rec(dsv_tag, 0xD00)));
+
+        let build_args = |count: u32, handles: &[u64], single: bool, depth: Option<u64>| {
+            let mut hb = Vec::new();
+            for &h in handles {
+                hb.extend_from_slice(&h.to_le_bytes());
+            }
+            let mut args = Vec::new();
+            args.extend_from_slice(&count.to_le_bytes());
+            push_bytes(&mut args, Some(&hb));
+            args.extend_from_slice(&(i32::from(single)).to_le_bytes());
+            let db = depth.map(|d| d.to_le_bytes());
+            push_bytes(&mut args, db.as_ref().map(|b| &b[..]));
+            args
+        };
+
+        // 1. single && n == 0 (both empty handle slice with non-zero count, and count == 0)
+        let args_single_empty = build_args(3, &[], true, Some(0x8000));
+        let sink = assert_fast_matches_decode(Entry::Targets, &args_single_empty, &records, true);
+        assert!(matches!(
+            sink.be.ops.last(),
+            Some(Op::Targets(rts, Some(d))) if rts.is_empty() && d.resource == 0xD00
+        ));
+
+        let args_single_zero_count = build_args(0, &[0x1000], true, None);
+        let sink = assert_fast_matches_decode(Entry::Targets, &args_single_zero_count, &records, true);
+        assert!(matches!(sink.be.ops.last(), Some(Op::Targets(rts, None)) if rts.is_empty()));
+
+        // 2. single contiguous descriptor range within stack cap (n = 3)
+        let args_single_3 = build_args(3, &[0x1000], true, Some(0x8000));
+        let sink = assert_fast_matches_decode(Entry::Targets, &args_single_3, &records, true);
+        assert!(matches!(
+            sink.be.ops.last(),
+            Some(Op::Targets(rts, Some(d))) if rts.len() == 3 && rts[2].resource == 0xA02 && d.resource == 0xD00
+        ));
+
+        // 3. discrete handles within stack cap (n = 8)
+        let h8: Vec<u64> = (0..8).map(|i| 0x1000 + i * 128).collect();
+        let args_8 = build_args(8, &h8, false, None);
+        let sink = assert_fast_matches_decode(Entry::Targets, &args_8, &records, true);
+        assert!(matches!(sink.be.ops.last(), Some(Op::Targets(rts, None)) if rts.len() == 8));
+
+        // 4. oversized fallback (n = 9 > 8, and hn = 9 > 8 with count = 2)
+        let args_single_9 = build_args(9, &[0x1000], true, None);
+        let sink = assert_fast_matches_decode(Entry::Targets, &args_single_9, &records, false);
+        assert!(matches!(sink.be.ops.last(), Some(Op::Targets(rts, None)) if rts.len() == 9));
+
+        let h9: Vec<u64> = (0..9).map(|i| 0x1000 + i * 128).collect();
+        let args_hn9 = build_args(2, &h9, false, None);
+        let sink = assert_fast_matches_decode(Entry::Targets, &args_hn9, &records, false);
+        assert!(matches!(sink.be.ops.last(), Some(Op::Targets(rts, None)) if rts.len() == 2));
+    }
+}
