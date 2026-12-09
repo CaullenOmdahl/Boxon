@@ -3,6 +3,11 @@ use super::*;
 
 impl Live {
     pub(super) fn present(&mut self, resources: &[u64]) {
+        self.be.pins.advance_frame();
+        let demoted = crate::demote::take_demoted();
+        if !demoted.is_empty() {
+            self.be.refresh_demoted_texwatch(&demoted);
+        }
         let arm = self.frec.at_present(self.stats.presents, self.busy_us, self.be.prof_snap());
         self.store_poll();
         let mark_rdc = self.mark();
@@ -80,6 +85,7 @@ impl Live {
             (self.log)(&format!("  shaders so far: cache entries unusable and made again {}; {}", crate::shader::cache_remade_report(), crate::xlate::report()));
             (self.log)(&format!("  {}", self.be.cfg.tools.report()));
             (self.log)(&format!("  memory: {}; {}; {}", self.be.mem_report(), self.be.hold_report(), self.be.store_report()));
+            self.be.plan_vram_demotion(&mut *self.log);
             (self.log)(&format!("  pipeline state since the last line: {}", self.be.pstate.report()));
             if let Some(line) = self.be.rtas.telemetry_summary() {
                 (self.log)(&format!("  {line}"));

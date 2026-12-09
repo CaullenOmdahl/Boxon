@@ -195,6 +195,9 @@ impl Backend for VulkanBackend {
                 eprintln!("[cover] root view {stage:?}{slot} = {address:#x} (<=16MiB before {c:#x}) pipeline {:#x}", self.rec.cur_pipeline);
             }
         }
+        if address != 0 {
+            self.pins.pin_transient(address, 65536);
+        }
         self.rec.set_root_view(stage, slot, address);
     }
 
@@ -285,10 +288,15 @@ impl Backend for VulkanBackend {
         // The count buffer, as boxon-gpu-vk's clamp reads it: a count of 0 runs the record empty.
         let count_range = (count != 0).then(|| self.buffers.get(&count).copied()).flatten();
         let count_address = if count != 0 {
-            count_range.and_then(|(b, _)| self.tm.as_ref().and_then(|t| t.locate(b + count_offset))).map_or_else(|| {
+            if let Some((ca, l)) = count_range.and_then(|(b, _)| {
+                self.tm.as_ref().and_then(|t| t.locate(b + count_offset)).map(|l| (b + count_offset, l))
+            }) {
+                self.pins.pin_transient(ca, 4);
+                l.device_address
+            } else {
                 self.fail("ExecuteIndirect count buffer over memory that is not committed (record runs as written)", || format!("{count:#x}+{count_offset:#x}"));
                 0
-            }, |l| l.device_address)
+            }
         } else {
             0
         };
@@ -306,6 +314,7 @@ impl Backend for VulkanBackend {
             self.fail("indirect arguments over memory that is not committed", || format!("{:#x}", base + args_offset));
             return;
         };
+        self.pins.pin_transient(base + args_offset, need);
         // The clamp reads the record by raw device address: a record cut by its run would be read from another
         // object's bytes, so the op is not run (counted by `span` above; spans review #9).
         if loc.remaining < need {

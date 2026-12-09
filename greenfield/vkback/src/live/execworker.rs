@@ -354,7 +354,15 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
     }
 
     #[inline]
+    fn pin_va(&mut self, addr: u64, len: u64) {
+        if addr != 0 && len != 0 && self.out.pinned.last().copied() != Some((addr, len)) {
+            self.out.pinned.push((addr, len));
+        }
+    }
+
+    #[inline]
     fn device_addr_cached(&mut self, addr: u64) -> Option<u64> {
+        self.pin_va(addr, 65536);
         for &(s, e, base_va) in &self.va_cache {
             if addr >= s && addr < e {
                 return Some(base_va + (addr - s));
@@ -368,6 +376,7 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
     }
 
     fn span(&mut self, addr: u64, len: u64, what: &'static str) -> Option<umem::GpuLocation> {
+        self.pin_va(addr, len);
         let end = addr.saturating_add(len);
         for &(s, e, buf, off, va) in &self.span_cache {
             if addr >= s && end <= e && s < e {
@@ -515,6 +524,7 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
             self.fail("label write unaligned or past its buffer object run", format!("{address:#x}"));
             return;
         }
+        self.pin_va(address, n);
         self.pre_op("op: copy");
         self.cur_tape().push_bytes(&bytes[..n as usize], |at, len| Op::UpdateBuffer {
             buf: d.buffer,
@@ -543,6 +553,7 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
         if d.remaining < total || d.offset % 4 != 0 || total % 4 != 0 {
             return;
         }
+        self.pin_va(address, total);
         self.pre_op("op: copy");
         let mut stack = [0u8; 512];
         if (total as usize) <= stack.len() {

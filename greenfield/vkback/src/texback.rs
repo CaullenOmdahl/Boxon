@@ -62,6 +62,8 @@ struct Job {
     image: vk::Image,
     /// The title range's GPU address and length the job writes (rebuilt when it moves).
     dst: (u64, u64),
+    /// Title virtual range `(address, tiled_bytes)` pinned in `DirectBufferPins`.
+    title_range: (u64, u64),
     /// Linear copy of the image (device local) and the swapped runs (host visible).
     lin: Buf,
     runs: Buf,
@@ -222,6 +224,8 @@ impl VulkanBackend {
         self.texback.slots.retain(|_, v| *v != id);
         self.texback.written.retain(|v| *v != id);
         if let Some(j) = self.texback.jobs.remove(&id) {
+            self.pins.unpin_range(j.title_range.0, j.title_range.1);
+            self.pins.pin_transient(j.title_range.0, j.title_range.1);
             self.inflight_temps.push((self.serial + 1, vec![j.lin, j.runs]));
         }
     }
@@ -337,6 +341,8 @@ impl VulkanBackend {
             return true;
         }
         if let Some(old) = self.texback.jobs.remove(&id) {
+            self.pins.unpin_range(old.title_range.0, old.title_range.1);
+            self.pins.pin_transient(old.title_range.0, old.title_range.1);
             self.inflight_temps.push((self.serial + 1, vec![old.lin, old.runs]));
         }
         let (runs, mip0_only) = match info.detile_runs() {
@@ -383,7 +389,8 @@ impl VulkanBackend {
             })
             .collect();
         let count = runs.len() as u32;
-        self.texback.jobs.insert(id, Job { image: img.image, dst, lin, runs: rb, count, regions });
+        self.pins.pin_range(address, tiled_bytes);
+        self.texback.jobs.insert(id, Job { image: img.image, dst, title_range: (address, tiled_bytes), lin, runs: rb, count, regions });
         true
     }
 }

@@ -523,3 +523,59 @@ fn gpu_only_pool_view_has_no_cpu_mapping_and_reads_through_backing() {
     }
     h.mem.destroy_pool(pool).unwrap();
 }
+
+#[test]
+fn migrate_range_demotes_vram_preserves_bytes_prot_and_aliases_and_reclaims_chunk() {
+    let h = harness(small_cfg());
+    if !h.mem.has_kind(Kind::Vram) || !h.mem.has_kind(Kind::GttWriteCombined) || !h.mem.supports_host_alias() {
+        return;
+    }
+    let w = window(128 * MIB);
+    // 9 MiB > 16 MiB / 2 triggers a dedicated VRAM chunk so emptying it via DeadPiece destroys
+    // the Vulkan BO completely (`held[Vram] == 0`) under O7.
+    let blk_a = h.mem.commit_prot(Kind::Vram, w, 9 * MIB, Prot::ReadWrite).expect("commit a");
+    let alias_va = w + 32 * MIB as usize;
+    h.mem.view(&blk_a, 0, 9 * MIB, alias_va).expect("alias view");
+
+    // Seed GPU & CPU bytes and apply Prot::Read on the alias before migrating.
+    h.fill(w, 64 * KIB, 0xCAFE_1234);
+    unsafe {
+        for i in 0..1024usize {
+            wr(w + 64 * KIB as usize + i * 4, 0xDEAD_0000 + i as u32);
+        }
+    }
+    h.mem.protect(alias_va, 64 * KIB, Prot::Read).expect("protect alias");
+
+    let held_vram_before = h.mem.budget(Kind::Vram).held;
+    assert_eq!(held_vram_before, 9 * MIB);
+    let cands = h.mem.vram_chunk_candidates();
+    assert!(!cands.is_empty(), "expected at least one VRAM chunk candidate");
+
+    let stats = h.mem.migrate_range(w, 9 * MIB, Kind::GttWriteCombined).expect("migrate_range");
+    assert_eq!(stats.bytes_migrated, 9 * MIB);
+    assert_eq!(stats.mappings_updated, 2, "primary + alias mappings should both update");
+    assert_eq!(stats.cpu_remapped, 2);
+
+    // Lookup records & read_backing reflect GTT-WC while sparse device address stays unchanged.
+    assert_eq!(h.mem.kinds_in(w, 9 * MIB), vec![Kind::GttWriteCombined]);
+    assert_eq!(h.mem.kinds_in(alias_va, 9 * MIB), vec![Kind::GttWriteCombined]);
+    let mut back = [0u8; 8];
+    h.mem.read_backing(alias_va, &mut back).unwrap();
+    assert_eq!(u32::from_le_bytes(back[..4].try_into().unwrap()), 0xCAFE_1234);
+    unsafe {
+        assert_eq!(rd(w), 0xCAFE_1234);
+        assert_eq!(rd(alias_va + 64 * KIB as usize + 12), 0xDEAD_0003);
+        wr(w + 4, 0x5566_7788);
+        assert_eq!(rd(alias_va + 4), 0x5566_7788);
+        assert!(readable(alias_va));
+    }
+
+    // Flush binds + wait + reap reclaims DeadPiece and destroys the emptied VRAM BO (O7).
+    assert!(h.mem.wait_binds(u64::MAX));
+    let held_vram_after = h.mem.budget(Kind::Vram).held;
+    assert_eq!(
+        held_vram_after, 0,
+        "emptied dedicated VRAM chunk should be destroyed via DeadPiece reap: before={held_vram_before} after={held_vram_after}"
+    );
+    h.mem.decommit(&blk_a).unwrap();
+}

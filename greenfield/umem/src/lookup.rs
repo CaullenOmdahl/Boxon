@@ -216,6 +216,24 @@ impl Lookup {
         self.rec(i).run.store(run, Release);
     }
 
+    /// Atomically updates a live record's backing chunk fields (`backing`, `memory`, `memory_off`,
+    /// `memory_size`, `kind`, `mem_type`, `run`) under the writer seqlock during page migration (`#194`).
+    pub fn update_backing(&self, i: u32, d: &RecordData) {
+        let _w = crate::lockwait::lock(&self.writer).unwrap();
+        let r = self.rec(i);
+        let s = r.seq.load(Relaxed);
+        r.seq.store(s.wrapping_add(1) | 1, Relaxed);
+        fence(Release);
+        r.run.store(d.run, Relaxed);
+        r.backing.store(d.backing, Relaxed);
+        r.memory.store(d.memory, Relaxed);
+        r.memory_off.store(d.memory_off, Relaxed);
+        r.memory_size.store(d.memory_size, Relaxed);
+        r.kind.store(d.kind, Relaxed);
+        r.mem_type.store(d.mem_type, Relaxed);
+        r.seq.store((s.wrapping_add(1) | 1).wrapping_add(1), Release);
+    }
+
     /// Remove a mapping entered with `insert` (same range as given there).
     pub fn remove(&self, i: u32, start: u64, len: u64) {
         let mut w = crate::lockwait::lock(&self.writer).unwrap();

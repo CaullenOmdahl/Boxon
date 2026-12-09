@@ -188,6 +188,14 @@ impl TexWatch {
         self.of.is_empty()
     }
 
+    pub fn ids(&self) -> Vec<u64> {
+        self.of.keys().copied().collect()
+    }
+
+    pub fn title_of(&self, id: u64) -> Option<(u64, u64)> {
+        self.of.get(&id).map(|e| e.title)
+    }
+
     /// The backing ranges changed (the texture was filled again after a remapping).
     pub fn set_dev_slice(&mut self, id: u64, dev: &[(u64, u64)]) {
         if self.of.get(&id).is_some_and(|e| e.dev.as_slice() == dev) {

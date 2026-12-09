@@ -1263,7 +1263,6 @@ impl VulkanBackend {
     /// Before a slot is written (`write_view`): what it showed goes (its image, twin, copy of an
     /// unaligned view, stride table entries).
     pub(crate) fn slot_reset(&mut self, index: u32) {
-        self.pins.set_slot_pin(index, None);
         if self.image_slots.remove(index) {
             self.uav_image_slots.remove(index);
             self.slot_set(index, None);
@@ -1350,7 +1349,6 @@ impl VulkanBackend {
     /// Null descriptors at a shader-visible slot, in every binding it can be read through (and its
     /// raw twin).
     pub(crate) fn write_null_slot(&mut self, index: u32) {
-        self.pins.set_slot_pin(index, None);
         self.uav_image_slots.remove(index);
         self.texback_slot(index, None);
         if self.image_slots.contains(index) {

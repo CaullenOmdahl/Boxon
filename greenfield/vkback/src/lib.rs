@@ -16,6 +16,7 @@ macro_rules! envc {
 }
 
 pub mod collect;
+pub mod demote;
 pub mod tape;
 mod cbpool;
 mod desccheck;

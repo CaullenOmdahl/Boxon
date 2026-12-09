@@ -12,7 +12,10 @@ use std::sync::{Mutex, OnceLock};
 
 /// The unix/bridge library's call codes and argument block: one definition for both sides.
 pub(crate) use crate::unixgate::codes;
-use codes::{Call, DONE_STAMP_GPU, DONE_STAMP_SYSTEM, OP_LIVE_DONE, OP_LIVE_EVENTS, OP_LIVE_GUARDS, OP_LIVE_OVERLAY, OP_LIVE_STATS, OP_LIVE_WINDOW};
+use codes::{
+    Call, DONE_STAMP_GPU, DONE_STAMP_SYSTEM, OP_LIVE_DEMOTE_TAKE, OP_LIVE_DONE, OP_LIVE_EVENTS,
+    OP_LIVE_GUARDS, OP_LIVE_OVERLAY, OP_LIVE_STATS, OP_LIVE_WINDOW, OP_UMEM_MIGRATE,
+};
 /// Event kind (`vicrec::event::WRITTEN`): title memory written, (address, length) u64 pairs.
 const WRITTEN: u8 = 9;
 /// Buffered events go to the unix side at each queue call and whenever this much has gathered.
@@ -396,6 +399,33 @@ fn written_first(c: &Client, b: &mut Vec<u8>, take_written: bool) {
         if n < CAP {
             break;
         }
+    }
+    // Drain any clean placed-texture VRAM demotion batches (#194) inside an active VEH freeze.
+    const DEMOTE_CAP: usize = 8;
+    let mut demote_pairs = [0u64; 2 * DEMOTE_CAP];
+    let mut dcall = Call::default();
+    dcall.a[0] = demote_pairs.as_mut_ptr() as u64;
+    dcall.a[1] = DEMOTE_CAP as u64;
+    let dst = unsafe {
+        crate::unixgate::dispatch(c.dispatch, c.funcs, OP_LIVE_DEMOTE_TAKE, (&raw mut dcall).cast())
+    };
+    if dst == 0 && dcall.ret > 0 {
+        let count = (dcall.ret as usize).min(DEMOTE_CAP);
+        let _changing = crate::watch::title_memory_remapping();
+        let mut saved_blocks = Vec::new();
+        for i in 0..count {
+            let (s, l) = (demote_pairs[2 * i], demote_pairs[2 * i + 1]);
+            saved_blocks.extend(crate::watch::migrate_freeze(s as usize, l as usize));
+        }
+        for i in 0..count {
+            let mut mcall = Call::default();
+            mcall.a[0] = demote_pairs[2 * i];
+            mcall.a[1] = demote_pairs[2 * i + 1];
+            let _ = unsafe {
+                crate::unixgate::dispatch(c.dispatch, c.funcs, OP_UMEM_MIGRATE, (&raw mut mcall).cast())
+            };
+        }
+        crate::watch::migrate_unfreeze(&saved_blocks);
     }
     if !take_written {
         return;

@@ -399,6 +399,7 @@ impl VulkanBackend {
         self.end_pass(cb);
         self.barrier_all(cb);
         for (key, off) in due {
+            self.pins.pin_transient(key.addr, key.len);
             let spans = self.tm.as_ref().map(|t| exact_copy_spans(t, key.addr, key.len)).unwrap_or_default();
             if spans.is_empty() {
                 let tl = umem::timeline::hole("buffer view not on 4 bytes: title memory gone before its copy", key.addr);

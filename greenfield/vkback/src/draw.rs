@@ -47,13 +47,16 @@ impl crate::VulkanBackend {
             let va = match (*c, *slot) {
                 ('s', 255) => self.strides.as_ref().map(|b| b.addr),
                 _ => match self.rec.root_view(stage, *slot) {
-                    Some(a) => match self.tm.as_ref().and_then(|t| t.device_address(a)) {
-                        Some(d) => Some(d),
-                        None => {
+                    Some(a) => {
+                        let d = self.tm.as_ref().and_then(|t| t.device_address(a));
+                        if d.is_some() {
+                            self.pins.pin_transient(a, 65536);
+                            d
+                        } else {
                             self.fail("root view over memory that is not committed", || format!("{c}{slot} = {a:#x}"));
                             None
                         }
-                    },
+                    }
                     None => {
                         self.fail("root view not set", || format!("{c}{slot}"));
                         None
@@ -275,6 +278,7 @@ impl crate::VulkanBackend {
                     // fallback below), since it would read another object's bytes (spans review #8).
                     let located = v.and_then(|v| self.span(v.address, need, "rect vertices past their buffer object run").map(|l| (l, v)));
                     if let Some((l, v)) = located.filter(|(l, v)| l.remaining >= need && need <= u64::from(v.size)) {
+                        self.pins.pin_transient(v.address, need);
                         let words = v.stride / 4;
                         if words > 0 && words <= 64 && v.stride % 4 == 0 {
                             let rb = self.rect_buf.as_ref().unwrap().addr;
@@ -347,7 +351,11 @@ impl crate::VulkanBackend {
                     // Bound with at most its run (reads 0 past it, robustness2); a cut one is counted (spans review #7).
                     let vv = self.rec.vertex_views[s as usize];
                     let (buf, off, size, stride) = match vv.and_then(|v| self.span(v.address, u64::from(v.size), "vertex buffer past its buffer object run").map(|l| (l, v))) {
-                        Some((l, v)) => (l.buffer, l.offset, u64::from(v.size).min(l.remaining), u64::from(v.stride)),
+                        Some((l, v)) => {
+                            let sz = u64::from(v.size).min(l.remaining);
+                            self.pins.pin_transient(v.address, sz);
+                            (l.buffer, l.offset, sz, u64::from(v.stride))
+                        }
                         None => {
                             let (a, tl) = (vv.map(|v| v.address), vv.map_or(String::new(), |v| umem::timeline::hole("vertex buffer over no title memory", v.address))); self.fail("vertex buffer over memory that is not committed", || format!("slot {s} {a:x?} {tl}"));
                             match self.zero_buf.as_ref() {
@@ -369,6 +377,7 @@ impl crate::VulkanBackend {
                 let iv = self.rec.index_view.and_then(|v| self.span(v.address, u64::from(v.size), "index buffer past its buffer object run").map(|l| (l, v)));
                 match iv {
                     Some((l, v)) => {
+                        self.pins.pin_transient(v.address, u64::from(v.size).min(l.remaining));
                         let (ty, isz) = if v.format == 57 { (vk::IndexType::UINT16, 2) } else { (vk::IndexType::UINT32, 4) };
                         let size = u64::from(v.size).min(l.remaining) / isz * isz;
                         match (self.d.m5.clone(), self.zero_buf.as_ref().map(|z| z.buf)) {

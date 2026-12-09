@@ -475,6 +475,10 @@ impl Live {
     }
 
     fn event_inner(&mut self, e: Event<'_>) {
+        let demoted = crate::demote::take_demoted();
+        if !demoted.is_empty() {
+            self.be.refresh_demoted_texwatch(&demoted);
+        }
         if e.kind == vicrec::event::WRITTEN {
             self.be.title_written(&crate::texwatch::parse_written(e.payload));
             return;

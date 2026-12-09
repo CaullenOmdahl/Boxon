@@ -273,6 +273,23 @@ impl Order {
         }
         true
     }
+
+    pub(crate) fn sync_values(&self) -> (vk::Semaphore, u64, u64, u64, u64, u64) {
+        let tl_val = self.taken.load(Ordering::Acquire);
+        let reader_raw = self.reader.load(Ordering::Acquire);
+        let reader_val = if reader_raw != 0 {
+            self.reader_submitted.load(Ordering::Acquire)
+        } else {
+            0
+        };
+        let async_raw = self.async_reader.load(Ordering::Acquire);
+        let async_val = if async_raw != 0 {
+            self.async_submitted.load(Ordering::Acquire)
+        } else {
+            0
+        };
+        (self.tl, tl_val, reader_raw, reader_val, async_raw, async_val)
+    }
 }
 
 /// `UMEM_LAZY_UNBIND=1` (kept user option, default off; `UMEM_STRICT=1` forces it off; read once).
@@ -326,7 +343,7 @@ fn drop_stale(st: &mut State, s: usize, e: usize) {
 
 
 impl Memory {
-    fn order(&self) -> &Order { &self.order }
+    pub(crate) fn order(&self) -> &Order { &self.order }
 
     /// Starts umem's bind sender thread (`umem-binds`, once). Why: during heavy
     /// streaming the binds the title queues between two submissions were sent by the next submission's
@@ -476,9 +493,16 @@ impl Memory {
 
     /// Waits on the CPU until every queued bind ran (tests, teardown). False on timeout.
     pub fn wait_binds(&self, timeout_ns: u64) -> bool {
-        let Some((tl, n)) = self.bind_wait() else { return true };
+        let Some((tl, n)) = self.bind_wait() else {
+            self.reap();
+            return true;
+        };
         let (s, v) = ([tl], [n]);
-        unsafe { self.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&s).values(&v), timeout_ns) }.is_ok()
+        let ok = unsafe { self.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&s).values(&v), timeout_ns) }.is_ok();
+        if ok {
+            self.reap();
+        }
+        ok
     }
 
     /// Queue a sparse bind (or unbind, `memory == NULL`) of a title range, split at window borders.
@@ -687,42 +711,49 @@ impl Memory {
     /// without holding `Memory::state` or `Order::graveyard` across Vulkan/OS cleanup calls.
     pub(crate) fn reap(&self) {
         let o = self.order();
-        if crate::lockwait::lock(&o.graveyard).unwrap().is_empty() { return; }
-        let done = unsafe { self.device.get_semaphore_counter_value(o.tl) }.unwrap_or(0);
-        // No reader registered: nothing records against umem's memory (tests, teardown).
-        let reader = o.reader.load(Ordering::Acquire);
-        let read = if reader == 0 { u64::MAX } else {
-            unsafe { self.device.get_semaphore_counter_value(<vk::Semaphore as vk::Handle>::from_raw(reader)) }.unwrap_or(0)
-        };
-        let async_reader = o.async_reader.load(Ordering::Acquire);
-        let async_read = if async_reader == 0 { u64::MAX } else {
-            unsafe { self.device.get_semaphore_counter_value(<vk::Semaphore as vk::Handle>::from_raw(async_reader)) }.unwrap_or(0)
-        };
-        let mut ready = Vec::new();
-        {
-            let mut g = crate::lockwait::lock(&o.graveyard).unwrap();
-            let mut i = 0;
-            while i < g.len() {
-                if g[i].after > done || g[i].reader_after > read || g[i].async_after > async_read {
-                    i += 1;
-                    continue;
+        if !crate::lockwait::lock(&o.graveyard).unwrap().is_empty() {
+            let done = unsafe { self.device.get_semaphore_counter_value(o.tl) }.unwrap_or(0);
+            // No reader registered: nothing records against umem's memory (tests, teardown).
+            let reader = o.reader.load(Ordering::Acquire);
+            let read = if reader == 0 { u64::MAX } else {
+                unsafe { self.device.get_semaphore_counter_value(<vk::Semaphore as vk::Handle>::from_raw(reader)) }.unwrap_or(0)
+            };
+            let async_reader = o.async_reader.load(Ordering::Acquire);
+            let async_read = if async_reader == 0 { u64::MAX } else {
+                unsafe { self.device.get_semaphore_counter_value(<vk::Semaphore as vk::Handle>::from_raw(async_reader)) }.unwrap_or(0)
+            };
+            let mut ready = Vec::new();
+            {
+                let mut g = crate::lockwait::lock(&o.graveyard).unwrap();
+                let mut i = 0;
+                while i < g.len() {
+                    if g[i].after > done || g[i].reader_after > read || g[i].async_after > async_read {
+                        i += 1;
+                        continue;
+                    }
+                    ready.push(g.remove(i));
                 }
-                ready.push(g.remove(i));
+            }
+            for d in ready {
+                unsafe {
+                    self.device.destroy_buffer(d.buffer, None);
+                    self.device.free_memory(d.memory, None);
+                    crate::os::release_handle(d.handle);
+                }
+                bindlog::line(format_args!("chunk freed mem={:#x}", vk::Handle::as_raw(d.memory)));
             }
         }
-        for d in ready {
-            unsafe {
-                self.device.destroy_buffer(d.buffer, None);
-                self.device.free_memory(d.memory, None);
-                crate::os::release_handle(d.handle);
-            }
-            bindlog::line(format_args!("chunk freed mem={:#x}", vk::Handle::as_raw(d.memory)));
+        // INVARIANT (#194): Drain ready DeadPiece slices outside `Memory::state` first, then lock
+        // `Memory::state` only when non-empty to return slices to `Chunk::free` and destroy empty chunks (`O5`/`O7`).
+        let pieces = self.take_reaped_pieces();
+        if !pieces.is_empty() {
+            let mut st = self.lock_state();
+            self.free_ready_pieces(&mut st, pieces);
         }
     }
 
     /// Records a suballocated slice `(chunk, off, len)` so its bytes re-enter `Chunk::free` only
     /// after pending unbinds/rebinds and all reserved reader + async submissions complete (`#194`, `O5`).
-    #[allow(dead_code)]
     pub(crate) fn bury_piece(&self, chunk: u32, off: u64, len: u64) {
         let o = self.order();
         let after = {
@@ -756,8 +787,7 @@ impl Memory {
     }
 
     /// Drains all retired [`DeadPiece`] slices whose timelines have completed without holding
-    /// `Memory::state`, returning `(chunk, off, len)` for `reap_pieces`.
-    #[allow(dead_code)]
+    /// `Memory::state`, returning `(chunk, off, len)` for `free_ready_pieces`.
     pub(crate) fn take_reaped_pieces(&self) -> Vec<(u32, u64, u64)> {
         let o = self.order();
         if crate::lockwait::lock(&o.piece_graveyard).unwrap().is_empty() {

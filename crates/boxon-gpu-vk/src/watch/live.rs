@@ -81,6 +81,12 @@ pub(super) fn live_reopen(at: usize) -> bool {
     if !LIVE_ON.load(std::sync::atomic::Ordering::Relaxed) {
         return false;
     }
+    // INVARIANT (#194): While `title_memory_remapping` is active (`changes()` is odd), do not
+    // reopen `live`-guarded pages mid-DMA; fall through to `came_back` so guest writers wait
+    // until `migrate_unfreeze` restores `PAGE_READONLY` and drops `Remapping`.
+    if super::guards::changes() & 1 == 1 {
+        return false;
+    }
     let block = at / BLOCK;
     let l = live();
     if !l.blocks.contains_key(&block) {

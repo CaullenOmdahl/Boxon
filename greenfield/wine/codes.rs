@@ -136,8 +136,15 @@ pub const OP_LIVE_OVERLAY: u32 = 32;
 /// negative = error (OP_LAST_ERROR). Removes `DRI_PRIME` and `MESA_VK_DEVICE_SELECT*` from the process
 /// environment first so the list is complete: call it only in a process that runs no title.
 pub const OP_GPU_REPORT: u32 = 33;
+/// vkback live (vkback-unix only, #194): a0 = pointer to `u64[2 * a1]` `(start, len)` clean-texture
+/// VRAM demotion requests queued by `vkback::demote::plan_vram_demotion`; ret = pairs written.
+pub const OP_LIVE_DEMOTE_TAKE: u32 = 34;
+/// vkback live (vkback-unix only, #194): migrates `[a0, a0 + a1)` from `Kind::Vram` to
+/// `Kind::GttWriteCombined` inside an active `title_memory_remapping()` / `migrate_freeze` fence;
+/// ret = bytes migrated (`>= 0`), or negative on error.
+pub const OP_UMEM_MIGRATE: u32 = 35;
 /// Entries of vkback-unix's call table (every call above).
-pub const LIVE_OP_COUNT: usize = OP_GPU_REPORT as usize + 1;
+pub const LIVE_OP_COUNT: usize = OP_UMEM_MIGRATE as usize + 1;
 /// Entries of umem-unix's call table: OP_HELLO..=OP_LAST_ERROR; the OP_LIVE_* calls are vkback-unix's
 /// only. Both counts derive from the last call of their table, and each table's array type
 /// (`[Entry; N]`) makes a missing or extra entry a build error. (OP_COUNT 27 was hand-kept,

@@ -277,7 +277,7 @@ impl Memory {
                 cfg, _entry: entry, instance, pdev, device, ext, queue_family: qf, has_budget, capture_replay, gpl_fast, present_wait, ray_query, sparse_queue, present_queue, compute_queue, transfer_queue, order, device_bias: 0.into(),
                 types, heaps, max_bo, lookup: Lookup::new(), state: Mutex::new(State::new()), idle: Condvar::new(),
                 held: Default::default(), used: Default::default(), host_cache: HostCache::new(),
-                map_gen: 1.into(),
+                map_gen: 1.into(), migrate_dma: Mutex::new(None),
             })
         }
     }
@@ -424,6 +424,9 @@ impl Drop for Memory {
             self.device.device_wait_idle().ok();
             self.reap_all();
             for (_, w) in st.windows.drain() { self.device.destroy_buffer(w.buffer, None); }
+            if let Some(dma) = self.migrate_dma.get_mut().unwrap().take() {
+                dma.destroy(&self.device);
+            }
             self.order.destroy(&self.device);
             drop(st);
             self.device.destroy_device(None);

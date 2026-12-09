@@ -797,8 +797,9 @@ fn tally(what: usize, n: u64) {
 // ---- vkback live: title writes pushed to the renderer (watch/live.rs) --------------------------
 mod guards;
 pub use guards::{
-    kernel_writing, lock_waits, title_memory_freed, title_memory_reading, title_memory_remapped,
-    title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_written, writing,
+    kernel_writing, lock_waits, migrate_freeze, migrate_unfreeze, title_memory_freed, title_memory_reading,
+    title_memory_remapped, title_memory_remapping, title_memory_splitting, title_memory_unmapping,
+    title_memory_written, writing,
 };
 pub(crate) use guards::{MANY_VIEWS, views_mapped};
 use guards::{
@@ -2181,5 +2182,34 @@ mod many_askers_tests {
         BITS.clear(511);
         assert!(!BITS.all(300, 700) && BITS.all(300, 511) && BITS.all(512, 700));
         assert!(!BITS.all(1 << 40, (1 << 40) + 1), "outside the address space");
+    }
+
+    #[test]
+    fn migrate_freeze_and_unfreeze_preserves_protected_without_live_dirty() {
+        let at = unsafe {
+            let section =
+                CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, PAGE as u32, std::ptr::null());
+            assert!(!section.is_null());
+            MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, PAGE).Value as usize
+        };
+        assert_ne!(at, 0);
+        assert!(super::guard(at, at + PAGE).is_some());
+        let block = at / PAGE;
+        assert!(super::guards().protected.contains(block));
+        let _ = super::live::live_take_written();
+
+        {
+            let _changing = super::title_memory_remapping();
+            let saved = super::migrate_freeze(at, PAGE);
+            assert_eq!(saved, vec![block]);
+            assert!(!super::guards().protected.contains(block));
+            super::migrate_unfreeze(&saved);
+            assert!(super::guards().protected.contains(block));
+        }
+        assert!(
+            super::live::live_take_written().is_empty(),
+            "migrate_freeze/unfreeze must not emit spurious live dirty notifications"
+        );
+        super::title_memory_unmapping(at, PAGE);
     }
 }

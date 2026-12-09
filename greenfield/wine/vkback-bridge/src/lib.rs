@@ -89,6 +89,8 @@ const FUNCS: [Entry; LIVE_OP_COUNT] = live_table(
         live_frame,
         live_overlay,
         gpu_report,
+        live_demote_take,
+        umem_migrate,
     ],
 );
 
@@ -532,6 +534,37 @@ extern "C" fn live_guards(args: *mut c_void) -> i32 {
     }
     c.ret = v.len() as i64;
     0
+}
+
+/// `OP_LIVE_DEMOTE_TAKE`: drains pending clean-texture `(start, len)` demotion ranges (#194).
+extern "C" fn live_demote_take(args: *mut c_void) -> i32 {
+    let c = unsafe { &mut *(args as *mut Call) };
+    let out = c.a[0] as *mut u64;
+    let v = vkback::demote::take_demote_requests(c.a[1] as usize);
+    for (i, &(a, n)) in v.iter().enumerate() {
+        unsafe {
+            *out.add(2 * i) = a;
+            *out.add(2 * i + 1) = n;
+        }
+    }
+    c.ret = v.len() as i64;
+    0
+}
+
+/// `OP_UMEM_MIGRATE`: migrates `[a0, a0 + a1)` from VRAM to `Kind::GttWriteCombined` (#194).
+extern "C" fn umem_migrate(args: *mut c_void) -> i32 {
+    entry(args, |c, m| match m.migrate_range(c.a[0] as usize, c.a[1], Kind::GttWriteCombined) {
+        Ok(stats) => {
+            if stats.bytes_migrated > 0 {
+                vkback::demote::record_demoted(c.a[0], c.a[1]);
+            }
+            stats.bytes_migrated as i64
+        }
+        Err(e) => {
+            set_last_error(e.to_string());
+            -1
+        }
+    })
 }
 
 extern "C" fn live_stats(args: *mut c_void) -> i32 {

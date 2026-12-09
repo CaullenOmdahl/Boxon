@@ -4,6 +4,8 @@ use super::*;
 
 impl<'a, 'b> WorkerCtx<'a, 'b> {
     pub(super) fn copy_memory_range(&mut self, mut dst: u64, mut src: u64, mut len: u64) {
+        self.pin_va(dst, len);
+        self.pin_va(src, len);
         self.pre_op("op: copy");
         while len > 0 {
             let (Some(d), Some(s)) = (

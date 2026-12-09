@@ -131,6 +131,7 @@ struct ListOut {
     clamp_tags: Vec<(u64, u64)>,
     note_agg: Vec<(&'static str, u64, String)>,
     fails: Vec<(&'static str, String)>,
+    pinned: Vec<(u64, u64)>,
 }
 
 impl ListOut {
@@ -140,7 +141,7 @@ impl ListOut {
         self.ev_calls = 0; self.prev_pipe = 0; self.dirty = false;
         self.exit_sync = SyncCarry::default(); self.sync = SyncDelta::default();
         self.pstate = pipestate::Counts::default();
-        self.clamp_tags.clear(); self.note_agg.clear(); self.fails.clear();
+        self.clamp_tags.clear(); self.note_agg.clear(); self.fails.clear(); self.pinned.clear();
     }
 }
 
@@ -1017,6 +1018,8 @@ impl Live {
                     let mut a = frame::rd::Rd::new(cl.args(c));
                     let (dst, doff, src, soff, len) = (a.u64(), a.u64(), a.u64(), a.u64(), a.u64());
                     let (db, sb) = (self.be.buffers[&dst].0, self.be.buffers[&src].0);
+                    self.be.pins.pin_transient(db + doff, len);
+                    self.be.pins.pin_transient(sb + soff, len);
                     crate::rtcheck::copy(db + doff, sb + soff, len);
                     crate::maporder::check(sb + soff, len);
                     crate::maporder::check(db + doff, len);
@@ -1026,6 +1029,8 @@ impl Live {
                     let (dst, src) = (a.u64(), a.u64());
                     if let (Some(&(db, dsz)), Some(&(sb, ssz))) = (self.be.buffers.get(&dst), self.be.buffers.get(&src)) {
                         let n = dsz.min(ssz);
+                        self.be.pins.pin_transient(db, n);
+                        self.be.pins.pin_transient(sb, n);
                         crate::rtcheck::copy(db, sb, n);
                         crate::maporder::check(sb, n);
                         crate::maporder::check(db, n);
@@ -1064,6 +1069,7 @@ impl Live {
                             }
                             let base = self.be.buffers[&src.resource].0;
                             let foot_len = crate::copysub::footprint_len(format, width, height, depth, row_pitch);
+                            self.be.pins.pin_transient(base + offset, foot_len);
                             let loc = self.be.tm.as_ref().unwrap().locate_span(base + offset, foot_len).unwrap();
                             let region = vk::BufferImageCopy::default()
                                 .buffer_offset(loc.offset + corner)
@@ -1128,12 +1134,15 @@ impl Live {
                     let mut a = frame::rd::Rd::new(cl.args(c));
                     let (dst, src, len) = (a.u64(), a.u64(), a.u64());
                     crate::rtcheck::copy(dst, src, len);
+                    self.be.pins.pin_transient(dst, len);
+                    self.be.pins.pin_transient(src, len);
                     crate::maporder::check(src, len);
                     crate::maporder::check(dst, len);
                 }
                 Entry::Write64 => {
                     let mut a = frame::rd::Rd::new(cl.args(c));
                     let (addr, _val, _a, flags) = (a.u64(), a.u64(), a.u32(), a.u32());
+                    self.be.pins.pin_transient(addr, 8);
                     if flags == 1 || flags == 2 {
                         self.be.stamps.push((addr, flags as u8, 1, 8));
                     }
@@ -1314,6 +1323,9 @@ impl Live {
             }
             for (what, detail) in out.fails.drain(..) {
                 self.be.fail(what, move || detail);
+            }
+            for (va, sz) in out.pinned.drain(..) {
+                self.be.pins.pin_transient(va, sz);
             }
         }
         CHUNK_POOL.with(|p| *p.borrow_mut() = (outs, order));

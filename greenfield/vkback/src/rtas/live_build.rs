@@ -574,6 +574,7 @@ impl VulkanBackend {
         let mut vk_ranges = Vec::with_capacity(geoms.len() / GEOM_STRIDE);
         let mut prim_counts = Vec::with_capacity(geoms.len() / GEOM_STRIDE);
         let mut resolved_addrs = Vec::with_capacity(geoms.len() / GEOM_STRIDE);
+        let mut blas_pins: Vec<(u64, u64)> = Vec::with_capacity((geoms.len() / GEOM_STRIDE) * 3);
 
         for chunk in geoms.chunks_exact(GEOM_STRIDE) {
             let geom_type = u32::from_le_bytes(chunk[0..4].try_into().unwrap());
@@ -608,6 +609,7 @@ impl VulkanBackend {
                 self.rtas.live.stats.host_blas_skipped_unmapped += 1;
                 return;
             };
+            blas_pins.push((vertex_va, v_bytes));
             use vk::Handle;
             let (i_da, i_buf, i_off) = if itype != vk::IndexType::NONE_KHR {
                 let i_bytes = u64::from(index_count) * ibytes;
@@ -618,6 +620,7 @@ impl VulkanBackend {
                     self.rtas.live.stats.host_blas_skipped_unmapped += 1;
                     return;
                 };
+                blas_pins.push((index_va, i_bytes));
                 (i_loc.device_address, i_loc.buffer.as_raw(), i_loc.offset)
             } else {
                 (0, 0, 0)
@@ -627,6 +630,7 @@ impl VulkanBackend {
                     self.rtas.live.stats.host_blas_skipped_unmapped += 1;
                     return;
                 };
+                blas_pins.push((transform_va, 48));
                 (t_loc.device_address, t_loc.buffer.as_raw(), t_loc.offset)
             } else {
                 (0, 0, 0)
@@ -651,6 +655,9 @@ impl VulkanBackend {
 
         if vk_geoms.is_empty() {
             return;
+        }
+        for (va, sz) in blas_pins {
+            self.pins.pin_transient(va, sz);
         }
         let is_dynamic = is_dynamic_as_flags(guest_flags);
         let geom_sig = compute_blas_geom_sig(guest_flags, geoms, &resolved_addrs);
@@ -942,6 +949,7 @@ impl VulkanBackend {
             self.rtas.live.stats.host_tlas_skipped_unmapped += 1;
             return;
         }
+        self.pins.pin_transient(instances_va, byte_len as u64);
 
         let t_map = crate::tick::Tick::now();
         let (mut total, mut mapped, mut unmapped, mut zero) = (0u64, 0u64, 0u64, 0u64);

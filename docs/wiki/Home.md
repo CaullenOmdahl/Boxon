@@ -15,10 +15,10 @@ Living architecture reference, behavioral obligation ledger, and diagnosis playb
 
 | Area | Path | Responsibility | Thread / Ownership Model |
 | :--- | :--- | :--- | :--- |
-| Unified Memory | `greenfield/umem/` | Guest VA reservations (`device.rs`, `query.rs`), sparse Vulkan BO pools (`pool.rs`, `intervals.rs`, `Vram`/`GttCached`/`GttWriteCombined`), persistent `PROT_READ` chunk maps (`os_unix.rs`, `os_win.rs`) | `Memory::lock_state()` mutex; reader/async timeline reservations |
+| Unified Memory | `greenfield/umem/` | Guest VA reservations (`device.rs`, `query.rs`), sparse Vulkan BO pools (`pool.rs`, `intervals.rs`, `Vram`/`GttCached`/`GttWriteCombined`), persistent `PROT_READ` chunk maps (`os_unix.rs`, `os_win.rs`), DMA chunk migration & `DeadPiece` reclaim (`migrate.rs`, `binds.rs`) | `Memory::lock_state()` mutex; reader/async timeline reservations |
 | Shader Translator | `greenfield/vkshader/` | Console ISA -> IR -> DXIL -> SPIR-V (via `dxil-probe`), `emit/lower/` (15 child modules split from `lower.rs`), `halves.rs` 16-bit views, `rayquery/` BVH lifting, WGP coherency (`crates/boxon-shader` removed) | Stateless per-shader translation (`translate-dir` / `vk-store warm`) |
 | Frame & Formats | `greenfield/frame/`, `crates/boxon-formats/` | Command stream decode, `SW_64KB_R_X` Series X / Series S XOR tiling tables, texture metadata | Pure CPU data structures & decoders |
-| Direct Vulkan Backend | `greenfield/vkback/` | `VulkanBackend` (`lib.rs`, `backend_init.rs`, `backend_ops.rs`, `backend_diag.rs`), descriptor heap (`slotplan.rs`, `viewcache.rs`, `SlotBits`, `descjob`, `slotprep`), unified `live/cmdstream.rs` + `tape.rs`, `spv_pass/`, `Arena` + `imgpool.rs` (`#195`), `residency`, `rtas` | `vkback-live` (renderer), `vkback-desc*` (4 descriptor shards), `vkback-submit` + 8 tape workers |
+| Direct Vulkan Backend | `greenfield/vkback/` | `VulkanBackend` (`lib.rs`, `backend_init.rs`, `backend_ops.rs`, `backend_diag.rs`), descriptor heap (`slotplan.rs`, `viewcache.rs`, `SlotBits`, `descjob`, `slotprep`), unified `live/cmdstream.rs` + `tape.rs`, `spv_pass/`, `Arena` + `imgpool.rs` (`#195`), `DirectBufferPins` + clean-texture demotion (`pins.rs`, `demote.rs`), `residency`, `rtas` | `vkback-live` (renderer), `vkback-desc*` (4 descriptor shards), `vkback-submit` + 8 tape workers |
 | Wine / Unix Bridge | `greenfield/wine/vkback-bridge/`, `vkback-unix/`, `umem-ops/` | PE <-> Unix IPC call codes (`codes.rs`), shared `umem-ops` dispatch helpers, and live session bootstrap | Cross-boundary IPC |
 | PE Runtime & GUI | `crates/boxon-hle/`, `crates/boxon-gpu-vk/`, `apps/boxon-gui/` | Single `vk_hle/*` Vulkan HLE path (legacy D3D12 `crates/boxon-gpu`/`boxon-shader` removed), DirectStorage, launcher UI | Guest process + launcher |
 
@@ -36,5 +36,6 @@ Detailed target designs, invariants, and differential parity suites for every do
 | **3A-1** | `#196` + `#188` | `spv_pass/` + `VKB_POST_SPV_HASH` + 5 `vkshader` splits | Completed (`b1e1c2a`) |
 | **3A-2** | `#188` | `emit/lower.rs` split into 15 child modules (`emit/lower/*`) | Completed (`2b2fe5f`) |
 | **3B-1** | `#188` | Remaining oversize & near-cap splits (`backend_init.rs`/`backend_ops.rs`/`backend_diag.rs`, `umem`, `slotwrite`, `live`, `present`); `oversize.txt` cleared to zero | Completed (`9f89a04`) |
-| **3B-2** | `#195` | Pre-bound `ImgPool` (`greenfield/vkback/src/imgpool.rs`, preserving `O5`/`O7`) | **Current slice** |
-| **Deferred** | `#194` | Sparse `umem::Memory::migrate_range` + `DirectBufferPins` (`6c81f57` achieved `0` VRAM refusals; see Domain 6 preconditions in [abstractions.md](abstractions.md)) | Deferred |
+| **3B-2** | `#195` | Pre-bound `ImgPool` (`greenfield/vkback/src/imgpool.rs`, preserving `O5`/`O7`) | Completed (`main` `f4dff24`) |
+| **4B–4C** | `#197`, `#199` | `ResourceTex` `FastCommit`, eviction smoothing, `HoldAction::GpuOrdered` eliminating `wait: fresh memory` (`p95 161.7 ms`) | Completed (`perf/slice-4b-slots-and-sweeps`) |
+| **5A–5B** | `#194` | `umem::Memory::migrate_range` + `DeadPiece` + `DirectBufferPins` + PE `migrate_freeze` VEH fence + clean placed-texture `Vram -> GttWriteCombined` demotion | **Current slice** |

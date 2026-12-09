@@ -1194,6 +1194,60 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
     }
 }
 
+/// Temporarily suspends active read-only guards in `[at, at + len)` while holding
+/// [`title_memory_remapping`], returning suspended 64 KiB block indices without firing `live_note`
+/// or `views_gone` (`#194`). Any concurrent guest write faults past `PROTECTED` into `came_back`,
+/// blocking on `change_done()` until `migrate_unfreeze` + `Drop for Remapping` finishes.
+pub fn migrate_freeze(at: usize, len: usize) -> Vec<usize> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    let mut g = guards();
+    g.land(first, last);
+    if CHANGING.get().0 {
+        CHANGING.set((true, true));
+        match g.changing.last_mut() {
+            Some(before) if before.1 == first => before.1 = last,
+            _ => g.changing.push((first, last)),
+        }
+    }
+    let blocks: Vec<usize> = g.protected.range(first..last).collect();
+    for &block in &blocks {
+        g.protected.remove(block);
+        PROTECTED.clear(block);
+    }
+    blocks
+}
+
+/// Restores `PAGE_READONLY` guards suspended by [`migrate_freeze`] after `umem::migrate_range`
+/// completes, without emitting spurious dirty notes (`#194`).
+pub fn migrate_unfreeze(protected_blocks: &[usize]) {
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    if protected_blocks.is_empty() {
+        return;
+    }
+    let mut g = guards();
+    for &block in protected_blocks {
+        PROTECTED.set(block);
+        if gpu_only_blocks(block, block + 1) {
+            g.protected.insert(block);
+            continue;
+        }
+        let mut old = 0;
+        // SAFETY: title view memory frozen during migration; restoring its read-only guard.
+        let ok = unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READONLY, &mut old) } != 0;
+        if ok {
+            g.protected.insert(block);
+        } else {
+            PROTECTED.clear(block);
+            g.clean.remove(block);
+            PUBLISHED.clear(block);
+            unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) };
+        }
+    }
+}
+
 /// The title is about to free or decommit memory of its own,
 /// `[at, at + len)`, or with no length the whole allocation at `at`: what
 /// was noted of its blocks (guarded, clean, absent) would be taken for true

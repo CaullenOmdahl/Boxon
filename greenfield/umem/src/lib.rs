@@ -21,8 +21,10 @@ mod device;
 mod intervals;
 pub mod switches;
 mod mapping;
+mod migrate;
 mod pool;
 mod query;
+pub use migrate::{MigrateStats, VramChunkInfo};
 pub mod loud;
 #[cfg_attr(unix, path = "os_unix.rs")]
 #[cfg_attr(windows, path = "os_win.rs")]
@@ -580,6 +582,8 @@ pub struct Memory {
     host_cache: HostCache,
     /// Monotonic generation incremented whenever title-to-GPU mappings are inserted or carved.
     map_gen: std::sync::atomic::AtomicU64,
+    /// Dedicated Vulkan command pool + fence for synchronous DMA chunk migrations (`#194`).
+    migrate_dma: Mutex<Option<migrate::DmaState>>,
 }
 
 /// CPU reads of VRAM or write-combined GTT by our own code, per caller: bytes since the last
@@ -729,6 +733,13 @@ impl Memory {
     #[allow(dead_code)]
     pub(crate) fn reap_pieces(&self, st: &mut State) {
         let ready = self.take_reaped_pieces();
+        self.free_ready_pieces(st, ready);
+    }
+
+    // INVARIANT (#194): `ready` must come from `take_reaped_pieces()` (called outside
+    // `Memory::state`) so expired slice retirement returns bytes to `Chunk::free` and frees
+    // emptied BOs under `O7`.
+    pub(crate) fn free_ready_pieces(&self, st: &mut State, ready: Vec<(u32, u64, u64)>) {
         for (id, off, len) in ready {
             if st.chunks.contains_key(&id) {
                 unsafe { self.free_piece(st, id, off, len) };

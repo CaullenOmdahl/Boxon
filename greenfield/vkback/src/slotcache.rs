@@ -383,6 +383,35 @@ impl<T: Copy + Default + PartialEq> Paged<T> {
         }
     }
 
+    /// Visits every set/non-default value stored in fast ranges, paged blocks, and odd addresses (`#194`).
+    pub(crate) fn for_each_non_default(&self, mut f: impl FnMut(T)) {
+        let def = T::default();
+        for e in self.fast.iter() {
+            if e.set && e.val != def {
+                f(e.val);
+            }
+        }
+        for r in &self.extra_fast {
+            for e in r.slots.iter() {
+                if e.set && e.val != def {
+                    f(e.val);
+                }
+            }
+        }
+        for arr in self.pages.values() {
+            for &v in arr.iter() {
+                if v != def {
+                    f(v);
+                }
+            }
+        }
+        for &v in self.odd.values() {
+            if v != def {
+                f(v);
+            }
+        }
+    }
+
     #[inline]
     fn page(&mut self, page: u64, make: bool) -> Option<&mut [T; PER_PAGE]> {
         if let Some((p, ptr)) = self.last {
