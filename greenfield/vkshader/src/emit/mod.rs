@@ -523,25 +523,7 @@ pub struct UserData {
 /// a program: with that on for every program, 69 compute programs that
 /// already translated came out changed (`CS_RaytracingResolve`, ...).
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
-    let h = blake3::hash(container);
-    let id = u32::from_le_bytes(h.as_bytes()[..4].try_into().unwrap());
-    CONTAINER_ID.with(|c| c.set(id));
-    let r = translate_any(container);
-    CONTAINER_ID.with(|c| c.set(0));
-    r
-}
-
-thread_local! {
-    /// The container being translated on this thread (`translate`): the first four bytes of its
-    /// BLAKE3, little-endian, i.e. the first 8 hex digits of the shader store's key. Lowered code
-    /// stores it with a past-the-title-window sample (`lower` `memory`) so the host can name the
-    /// shader. 0 outside `translate` (tools that run the stages themselves, tests).
-    static CONTAINER_ID: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-}
-
-/// See [`CONTAINER_ID`].
-pub(crate) fn container_id() -> u32 {
-    CONTAINER_ID.with(|c| c.get())
+    translate_any(container)
 }
 
 fn translate_any(container: &[u8]) -> Result<HostShader, ShaderError> {

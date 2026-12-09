@@ -329,8 +329,8 @@ impl<'a> Lower<'a> {
     /// writable binding; no page is closed to stores (flatimpl dropped the t254
     /// directory, its u253 notes and the bounded-stores guard, user decision
     /// 2026-11-29). Goes on in another block.
-    pub(super) fn memory(&mut self, lo: V, hi: V, guard: Option<V>, store: bool) -> (V, V) {
-        use super::shader::{FLAT_PAST, FLAT_SLICE_BITS, FLAT_VIEWS, TITLE_ADDRESS_BITS, USER_MEMORY_BASE};
+    pub(super) fn memory(&mut self, lo: V, hi: V, _guard: Option<V>, store: bool) -> (V, V) {
+        use super::shader::{FLAT_SLICE_BITS, FLAT_VIEWS, TITLE_ADDRESS_BITS, USER_MEMORY_BASE};
         let c = self.cur;
         let i32t = self.s.t.i32;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
@@ -361,27 +361,9 @@ impl<'a> Lower<'a> {
         let h = self.s.heap_handle(c, slot, false, true, (11 | uav, 0));
         let within = k(self, (1 << FLAT_SLICE_BITS) - 1);
         let byte = self.s.m.bin(c, Bin::And, lo, within);
-        // Past the window: counted, with the address, in a branch (rule 5/32; the count is the host's
-        // stats line, no lane waits on it).
-        let mut past = self.s.m.cmp(c, pred::IUGE, slice, views);
-        if let Some(g) = guard {
-            past = self.s.m.bin(c, Bin::And, past, g);
-        }
-        let noting = self.begin_guarded(Some(past));
-        let c = self.cur;
-        let past_slot = k(self, FLAT_PAST);
-        let at = self.s.m.bin(c, Bin::Add, base, past_slot);
-        let counter = self.s.heap_handle(c, at, false, false, (11 | 0x1000, 0));
-        let (iu, zero, one, four, mask, void) = (self.s.m.undef(i32t), k(self, 0), k(self, 1), k(self, 4), self.s.m.i8(3), self.s.t.void);
-        self.s.op(c, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[counter, zero, zero, iu, iu, one]);
-        self.s.op(c, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[counter, four, iu, lo, hi, iu, iu, mask, four]);
-        // This shader's entry (by container id) in the per-shader table: count, id, address.
-        let id = super::container_id();
-        let entry = super::shader::FLAT_PAST_TABLE + (id % super::shader::FLAT_PAST_ENTRIES) * 16;
-        let (at_count, at_rest, idv, mask3) = (k(self, entry), k(self, entry + 4), k(self, id), self.s.m.i8(7));
-        self.s.op(c, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[counter, zero, at_count, iu, iu, one]);
-        self.s.op(c, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[counter, at_rest, iu, idv, lo, hi, iu, mask3, four]);
-        self.end_guarded(noting, &[]);
+        // INVARIANT (#196): Out-of-bounds addresses clamp to `FLAT_VIEWS` (null view) above; do not
+        // emit per-access inline `FLAT_PAST` atomic/store diamonds here, which bloat RADV ISA by
+        // 2-3x and halve wave occupancy.
         (h, byte)
     }
 

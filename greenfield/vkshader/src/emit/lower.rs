@@ -528,7 +528,7 @@ pub use wave_analysis::{
 pub(super) use wave_analysis::*;
 use io::*;
 pub(super) use super::{
-    bitcode, builder_bounds, container, container_id, group_sync, helper_own, loop_limit, rdna,
+    bitcode, builder_bounds, container, group_sync, helper_own, loop_limit, rdna,
     rdna_float, shader, shader_opt, wave,
 };
 pub(super) fn unsupported(offset: usize, what: Why) -> Stop {
