@@ -37,3 +37,10 @@ Tracks unresolved defects with verified observations, ruled-out hypotheses (do n
 | Hypothesis / Defect | Tier | Cheapest Discriminating Test | Status |
 | :--- | :--- | :--- | :--- |
 | **Guest-side timing / HLE async race** (`vk_hle/dstorage` `page_list` 1500 ms spin, 50 ms `OP_LIVE_DONE` / `GpuTimestamp` latency, or `XTaskQueue` / 50 ms `OP_LIVE_REMAPS` polling) or weather/tide RNG seed | **T0** | Diff HLE timeline/timestamp/dstorage completion logs between a wet boot and a dry boot on `water` once `#185`–`#190` cleanup stabilizes the replay harness. | Deferred (T0 probe only) |
+
+---
+
+## Ruled-Out Performance Experiments (Do Not Repeat)
+
+- **`SlotPrepPool` Dekker Spin-Then-Park (`Slice 6B`, `#197`):** Busy-spinning worker threads (`8192` loops across `11` workers) before parking regressed `slots: parallel prep` (`253–268 ms -> 255–330 ms`), `fast_parallel` (`95–113 ms -> 112–148 ms`), and `live: slot_reads` (`535–616 ms -> 528–770 ms`) due to CPU/SMT contention. Reverted cleanly.
+- **`spv_pass::flatbda` `PhysicalStorageBuffer` Rewrite for `USER_MEMORY_BASE` Flat Views (`Slice 7C`, `#196`):** Replacing `ResourceHeap[USER_MEMORY_BASE + clamp(slice, 64)]` with BDA loads/stores cut offline `vk-xlcost` waterfalls (`114–339 -> 0–87`) and shaved `-1.18 ms/f` across 7 `mem=True` shaders in `gpuprof`, but per-access 64-bit address + OOB-select arithmetic increased VGPRs (`56->64`, `96->112`) and sacrificed read-only SRV cacheability on binding 4. Live 60s verification regressed on both cold (`p50 19.58 fps`, `p99 407.2 ms`) and warm (`p50 19.54 fps`, `p99 429.3 ms`) caches vs `21.05 fps` / `372.9 ms`. Reverted cleanly.
