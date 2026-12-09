@@ -22,48 +22,6 @@ pub(super) fn cache_words_for(words: [u32; 3]) -> [u32; 3] {
 mod slotprep;
 use slotprep::*;
 
-fn coalesce_unique_slots(slots: &[SlotRead], out: &mut Vec<SlotRead>) -> bool {
-    thread_local! {
-        static LAST_POS: std::cell::RefCell<crate::fx::FxMap<u64, usize>> =
-            std::cell::RefCell::new(crate::fx::FxMap::with_capacity_and_hasher(2048, Default::default()));
-    }
-    LAST_POS.with(|cell| {
-        let mut last = cell.borrow_mut();
-        last.clear();
-        for (i, r) in slots.iter().enumerate() {
-            if r.addr & DEDUPED != 0 {
-                return false;
-            }
-            last.insert(r.addr, i);
-        }
-        out.clear();
-        out.reserve(last.len());
-        for (i, r) in slots.iter().enumerate() {
-            if last.get(&r.addr).copied() == Some(i) {
-                out.push(*r);
-            }
-        }
-        true
-    })
-}
-
-fn has_duplicates_or_deduped(slots: &[SlotRead]) -> bool {
-    thread_local! {
-        static SEEN: std::cell::RefCell<crate::fx::HashSet<u64>> =
-            std::cell::RefCell::new(crate::fx::HashSet::with_capacity_and_hasher(2048, Default::default()));
-    }
-    SEEN.with(|cell| {
-        let mut seen = cell.borrow_mut();
-        seen.clear();
-        for r in slots {
-            if r.addr & DEDUPED != 0 || !seen.insert(r.addr) {
-                return true;
-            }
-        }
-        false
-    })
-}
-
 #[inline]
 fn record_superseded_slots(
     slot_cache: &mut crate::slotcache::SlotCache,
@@ -301,9 +259,42 @@ impl Live {
                     }
                 }
                 if can_commit {
-                    let tc = crate::tick::Tick::now();
-                    self.commit_prepared_chunks(active_slots, &mut chunks[..n_chunks], threads, seq);
-                    self.be.pf("slots: parallel commit", tc);
+                    // INVARIANT (#197): `active_slots` is already duplicate/dedup-free, so on
+                    // mid-chunk `commit_invalidated` any remaining sub-slice `&rem[next..]` is
+                    // safe to re-prepare in parallel with a refreshed `SlotPrepSnap`, bounded by
+                    // `MAX_COMMIT_BAIL_RETRIES` before serial fallback.
+                    let mut rem = active_slots;
+                    let mut retries = 0usize;
+                    loop {
+                        let tc = crate::tick::Tick::now();
+                        let bailed_at = self.commit_prepared_chunks(rem, &mut chunks[..n_chunks], threads, seq);
+                        self.be.pf("slots: parallel commit", tc);
+                        let Some(next) = bailed_at.filter(|&n| n < rem.len()) else {
+                            break;
+                        };
+                        rem = &rem[next..];
+                        match next_bail_action(rem.len(), retries) {
+                            BailAction::ReParallel => {
+                                retries += 1;
+                                self.be.pf_count("slots: commit: bail_reparallel (count only)");
+                                (n_chunks, threads) = run_prep(self, rem, &mut chunks);
+                            }
+                            BailAction::Serial => {
+                                self.be.pf_count("slots: commit: bail_serial (count only)");
+                                let ts = crate::tick::Tick::now();
+                                let batch = rem.len() >= 16 && self.be.live;
+                                if batch {
+                                    self.be.begin_aside_batch();
+                                }
+                                self.slot_reads_fast_serial(rem, seq);
+                                if batch {
+                                    self.be.flush_aside_batch();
+                                }
+                                self.be.pf("slots: fast_serial", ts);
+                                break;
+                            }
+                        }
+                    }
                     PREP_CHUNKS.with(|c| {
                         let mut slot = c.borrow_mut();
                         if chunks.capacity() > slot.capacity() {
@@ -380,7 +371,10 @@ impl Live {
         }
     }
 
-    fn commit_prepared_chunks(&mut self, slots: &[SlotRead], chunks: &mut [ChunkOut], threads: usize, seq: u64) {
+    /// Commits prepared chunks into backend descriptor tables and `aside` batches. Returns
+    /// `Some(next_slot_idx)` if mid-chunk invalidation (`commit_invalidated`) interrupted commit so
+    /// the caller can re-prepare `&slots[next..]` in parallel or finish serially.
+    fn commit_prepared_chunks(&mut self, slots: &[SlotRead], chunks: &mut [ChunkOut], threads: usize, seq: u64) -> Option<usize> {
         self.be.begin_aside_batch();
         let fast_aside = self.be.can_fast_aside_buf();
         let total_bufs: usize = chunks.iter().map(|c| c.buf_count).sum();
@@ -884,11 +878,7 @@ impl Live {
             self.be.pf_add("slots:  commit: aside extend+flush", aside_dur);
         }
         self.ev_counts[6] += hits;
-        if let Some(next) = bailed_at {
-            if next < slots.len() {
-                self.slot_reads_fast_serial(&slots[next..], seq);
-            }
-        }
+        bailed_at
     }
 
     /// Populates `self.be.view_cache` for a texture view resolved and committed on a cold miss.
@@ -4716,5 +4706,13 @@ mod tests {
         ));
         assert_eq!(out.tex_img_deltas, vec![(0, img.as_raw())]);
         assert_eq!(out.tex_res_deltas, vec![(0, res_id, 2)]);
+    }
+
+    #[test]
+    fn mid_chunk_bailout_reenters_parallel_until_tail_or_retry_cap() {
+        assert_eq!(next_bail_action(PARALLEL_SLOTS_MIN, 0), BailAction::ReParallel);
+        assert_eq!(next_bail_action(2048, MAX_COMMIT_BAIL_RETRIES - 1), BailAction::ReParallel);
+        assert_eq!(next_bail_action(PARALLEL_SLOTS_MIN - 1, 0), BailAction::Serial);
+        assert_eq!(next_bail_action(2048, MAX_COMMIT_BAIL_RETRIES), BailAction::Serial);
     }
 }

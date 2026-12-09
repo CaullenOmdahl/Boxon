@@ -12,6 +12,67 @@
 
 use super::*;
 
+/// Maximum parallel re-prep attempts after mid-chunk `commit_invalidated` before falling back to
+/// bounded serial replay (bounds worst-case live commit retries under pathological churn).
+pub(super) const MAX_COMMIT_BAIL_RETRIES: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BailAction {
+    ReParallel,
+    Serial,
+}
+
+#[inline]
+pub(super) fn next_bail_action(rem_len: usize, retries: usize) -> BailAction {
+    if rem_len >= PARALLEL_SLOTS_MIN && retries < MAX_COMMIT_BAIL_RETRIES {
+        BailAction::ReParallel
+    } else {
+        BailAction::Serial
+    }
+}
+
+pub(super) fn coalesce_unique_slots(slots: &[SlotRead], out: &mut Vec<SlotRead>) -> bool {
+    thread_local! {
+        static LAST_POS: std::cell::RefCell<crate::fx::FxMap<u64, usize>> =
+            std::cell::RefCell::new(crate::fx::FxMap::with_capacity_and_hasher(2048, Default::default()));
+    }
+    LAST_POS.with(|cell| {
+        let mut last = cell.borrow_mut();
+        last.clear();
+        for (i, r) in slots.iter().enumerate() {
+            if r.addr & DEDUPED != 0 {
+                return false;
+            }
+            last.insert(r.addr, i);
+        }
+        out.clear();
+        out.reserve(last.len());
+        for (i, r) in slots.iter().enumerate() {
+            if last.get(&r.addr).copied() == Some(i) {
+                out.push(*r);
+            }
+        }
+        true
+    })
+}
+
+pub(super) fn has_duplicates_or_deduped(slots: &[SlotRead]) -> bool {
+    thread_local! {
+        static SEEN: std::cell::RefCell<crate::fx::HashSet<u64>> =
+            std::cell::RefCell::new(crate::fx::HashSet::with_capacity_and_hasher(2048, Default::default()));
+    }
+    SEEN.with(|cell| {
+        let mut seen = cell.borrow_mut();
+        seen.clear();
+        for r in slots {
+            if r.addr & DEDUPED != 0 || !seen.insert(r.addr) {
+                return true;
+            }
+        }
+        false
+    })
+}
+
 pub(super) use crate::slotplan::{decode_buf_view, resolve_placed_tex_id};
 use crate::slotplan::{
     classify_view, resolve_existing_srv_view, resolve_existing_uav_view, try_cached_blob,
