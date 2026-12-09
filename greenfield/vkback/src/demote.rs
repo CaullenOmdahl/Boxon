@@ -301,12 +301,65 @@ pub(crate) fn select_eligible_chunks(
     scan
 }
 
+static DEMOTE_COOLDOWN: Mutex<DemoteCooldown> = Mutex::new(DemoteCooldown {
+    last_present: 0,
+    next_present: 0,
+    last_refused: 0,
+});
+
+#[derive(Clone, Copy, Default)]
+struct DemoteCooldown {
+    last_present: u64,
+    next_present: u64,
+    last_refused: u64,
+}
+
+impl DemoteCooldown {
+    fn should_scan(&mut self, present_no: u64, refused: u64) -> bool {
+        if present_no < 300 {
+            return false;
+        }
+        if present_no < self.last_present || refused > self.last_refused || present_no >= self.next_present {
+            self.last_refused = refused;
+            return true;
+        }
+        false
+    }
+
+    fn record_result(&mut self, present_no: u64, refused: u64, elig_chunks: usize) {
+        self.last_present = present_no;
+        self.last_refused = refused;
+        self.next_present = if elig_chunks == 0 {
+            present_no.saturating_add(1800)
+        } else {
+            present_no.saturating_add(60)
+        };
+    }
+}
+
 impl VulkanBackend {
     /// Scans `umem::Memory::vram_chunk_candidates()`, filters out chunks with pinned buffers or
     /// render targets or zero duplicated placed textures, enqueues up to 2 eligible whole chunks
-    /// once past boot (`present_no >= 300`) and above 80% VRAM usage, and logs per-reason telemetry.
+    /// once past boot (`present_no >= 300`), above 80% VRAM usage, and outside empty-scan cooldown,
+    /// and logs per-reason telemetry.
     pub(crate) fn plan_vram_demotion(&mut self, log: &mut dyn FnMut(&str)) {
+        if self.present_no < 300 {
+            return;
+        }
         let Some(tm) = self.tm.as_ref() else { return };
+        let budget = tm.m.budget(umem::Kind::Vram);
+        if budget.heap_budget != 0
+            && budget.heap_usage.saturating_mul(100) < budget.heap_budget.saturating_mul(80)
+        {
+            return;
+        }
+        let refused = self.let_go.1;
+        {
+            let mut cd = DEMOTE_COOLDOWN.lock().unwrap_or_else(|e| e.into_inner());
+            if !cd.should_scan(self.present_no, refused) {
+                return;
+            }
+        }
         let cands = tm.m.vram_chunk_candidates();
         if cands.is_empty() {
             return;
@@ -327,10 +380,6 @@ impl VulkanBackend {
             }
         }
         let d3d_buf = merge_intervals(d3d_buf_raw);
-        let budget = tm.m.budget(umem::Kind::Vram);
-        let allow_enqueue = self.present_no >= 300
-            && (budget.heap_budget == 0 || budget.heap_usage.saturating_mul(100) >= budget.heap_budget.saturating_mul(80));
-        let max_chunks = if allow_enqueue { 2 } else { 0 };
         let scan = select_eligible_chunks(
             &cands,
             &self.pins,
@@ -339,8 +388,12 @@ impl VulkanBackend {
             &clean_tex,
             &view_addr,
             &d3d_buf,
-            max_chunks,
+            2,
         );
+        {
+            let mut cd = DEMOTE_COOLDOWN.lock().unwrap_or_else(|e| e.into_inner());
+            cd.record_result(self.present_no, refused, scan.elig_chunks);
+        }
 
         let mut added_bytes = 0u64;
         if !scan.queued.is_empty() {
@@ -455,5 +508,22 @@ mod tests {
         assert_eq!(scan.chosen, 1);
         assert_eq!(scan.elig_bytes, 0x40_0000);
         assert_eq!(scan.queued, vec![(0xB000_0000, 0x20_0000), (0xB040_0000, 0x20_0000)]);
+    }
+
+    #[test]
+    fn empty_scan_cooldown_skips_redundant_scans_until_expiry_or_new_refusal() {
+        let mut cd = DemoteCooldown::default();
+        assert!(!cd.should_scan(240, 0));
+        assert!(cd.should_scan(300, 0));
+        cd.record_result(300, 0, 0);
+        assert!(!cd.should_scan(360, 0));
+        assert!(!cd.should_scan(2099, 0));
+        // New VRAM refusal wakes scan early even inside cooldown.
+        assert!(cd.should_scan(420, 1));
+        cd.record_result(420, 1, 0);
+        assert!(!cd.should_scan(480, 1));
+        assert!(cd.should_scan(2220, 1));
+        // Restarted session (`present_no < last_present`) resets cooldown.
+        assert!(cd.should_scan(300, 0));
     }
 }
