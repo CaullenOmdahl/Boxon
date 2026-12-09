@@ -151,6 +151,8 @@ pub(super) struct SlotPrepSnap<'a> {
     pub(super) gone_ids: &'a crate::fx::HashSet<u64>,
     pub(super) known: &'a crate::fx::HashSet<u64>,
     pub(super) placed_ids: &'a HashMap<(u64, [u32; 14]), u64>,
+    pub(super) placed_keys: &'a HashMap<u64, (u64, [u32; 14])>,
+    pub(super) tex_keys: &'a std::collections::BTreeMap<u64, (frame::texture::TexKey, u64)>,
     pub(super) targets_at: &'a std::collections::BTreeMap<u64, u64>,
     pub(super) held_from: &'a HashMap<u64, u32>,
     pub(super) images: &'a HashMap<u64, crate::Img>,
@@ -391,8 +393,23 @@ impl<'a, 'b> ChunkState<'a, 'b> {
             self.out.fast_tex_count += 1;
             return;
         }
-        if fast_base && (known_placed || resource == 0) && (idx as usize) < self.snap.shown0.len() && (idx as usize) < self.snap.slot_img.len() {
-            let new_res = if known_placed { resource } else { 0 };
+        // INVARIANT (#197): Known ResourceTex SRVs and aliased placed SRVs share the exact same
+        // FastCommit { op: 5 } delta tracking as `slots.rs:551` (`slot_set`), eliminating serial
+        // `ChunkItem::TexPresharded` commits on the main thread.
+        if fast_base
+            && (known_placed || resource == 0 || self.snap.known.contains(&resource))
+            && (idx as usize) < self.snap.shown0.len()
+            && (idx as usize) < self.snap.slot_img.len()
+        {
+            let track_res = resource != 0
+                && (known_placed
+                    || self.snap.placed_keys.contains_key(&resource)
+                    || self.snap.images.get(&resource).is_some_and(|i| {
+                        i.depth
+                            || (i.desc.flags & 7 == 0
+                                && self.snap.tex_keys.get(&resource).is_some_and(|&(_, h)| h != crate::GPU_UNFILLED))
+                    }));
+            let new_res = if track_res { resource } else { 0 };
             self.out.fast_commits[fast_commit_shard(idx)].push(FastCommit { fidx: idx, op: 5, words, buf_addr: raw_img, resource: new_res });
             if old_raw != raw_img {
                 self.out.tex_img_deltas.push((old_raw, raw_img));
@@ -895,14 +912,25 @@ pub(super) fn prepare_slots_parallel_into(
     // SAFETY: `out_ptr` has `chunks.len() >= actual_chunks >= 1` slots and workers only touch indices `1..=n_workers`.
     unsafe { prepare_slots_chunk_into(snap, &slots[a0..b0], a0, &mut *(out_ptr as *mut ChunkOut)) };
 
-    {
-        let mut dg = pool.done_lock.lock().unwrap_or_else(|e| e.into_inner());
-        while pool.done_count.load(std::sync::atomic::Ordering::Acquire) < n_workers {
-            dg = pool.done_cv.wait(dg).unwrap_or_else(|e| e.into_inner());
-        }
-    }
+    wait_pool_done(pool, n_workers);
     assert!(!pool.panicked.load(std::sync::atomic::Ordering::Acquire), "slot prep worker panicked");
     actual_chunks
+}
+
+/// Spins briefly on `pool.done_count` before blocking on `done_lock`/`done_cv` so short parallel
+/// slot prep/commit batches complete without kernel futex wake/wait syscalls.
+#[inline]
+fn wait_pool_done(pool: &SlotPrepPool, n_workers: usize) {
+    for _ in 0..2048 {
+        if pool.done_count.load(std::sync::atomic::Ordering::Acquire) >= n_workers {
+            return;
+        }
+        std::hint::spin_loop();
+    }
+    let mut dg = pool.done_lock.lock().unwrap_or_else(|e| e.into_inner());
+    while pool.done_count.load(std::sync::atomic::Ordering::Acquire) < n_workers {
+        dg = pool.done_cv.wait(dg).unwrap_or_else(|e| e.into_inner());
+    }
 }
 
 pub(super) struct FastCommitCtx {
@@ -938,11 +966,10 @@ fn apply_fast_commit_shard(ctx: &FastCommitCtx, chunks: &[ChunkOut], shard: usiz
         for (ii, fc) in fcs.iter().enumerate() {
             if ii + 24 < m {
                 let ni = fcs[ii + 24].fidx as usize;
-                debug_assert!(ni < ctx.slot_cache_len);
-                unsafe { crate::slotcache::Paged::prefetch_fast_raw(ctx.slot_cache_ptr, ni) };
-                if fcs[ii + 24].op <= 1 {
-                    debug_assert!(ni < ctx.view_addr_len);
-                    unsafe { crate::slotcache::Paged::prefetch_fast_raw(ctx.view_addr_ptr, ni) };
+                debug_assert!(ni < ctx.slot_cache_len && ni < ctx.view_addr_len);
+                unsafe {
+                    crate::slotcache::Paged::prefetch_fast_raw(ctx.slot_cache_ptr, ni);
+                    crate::slotcache::Paged::prefetch_fast_raw(ctx.view_addr_ptr, ni);
                 }
             }
             let i = fc.fidx as usize;
@@ -1007,7 +1034,7 @@ pub(super) fn commit_fast_parallel(ctx: &FastCommitCtx, chunks: &[ChunkOut], thr
     let pool = shared_pool();
     let max_threads = (pool.spawn_workers + 1).min(COMMIT_SHARDS);
     let n_threads = threads.clamp(1, max_threads);
-    if total < 256 || n_threads <= 1 {
+    if total < 2048 || n_threads <= 1 {
         for s in 0..COMMIT_SHARDS {
             apply_fast_commit_shard(ctx, chunks, s);
         }
@@ -1033,11 +1060,6 @@ pub(super) fn commit_fast_parallel(ctx: &FastCommitCtx, chunks: &[ChunkOut], thr
         apply_fast_commit_shard(ctx, chunks, s);
     }
 
-    {
-        let mut dg = pool.done_lock.lock().unwrap_or_else(|e| e.into_inner());
-        while pool.done_count.load(std::sync::atomic::Ordering::Acquire) < n_workers {
-            dg = pool.done_cv.wait(dg).unwrap_or_else(|e| e.into_inner());
-        }
-    }
+    wait_pool_done(pool, n_workers);
     assert!(!pool.panicked.load(std::sync::atomic::Ordering::Acquire), "slot commit worker panicked");
 }

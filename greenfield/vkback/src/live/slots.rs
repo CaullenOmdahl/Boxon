@@ -225,6 +225,8 @@ impl Live {
                         gone_ids: &me.be.gone_ids,
                         known: &me.known,
                         placed_ids: &me.be.placed_ids,
+                        placed_keys: &me.be.placed_keys,
+                        tex_keys: &me.be.tex_keys,
                         targets_at: &me.be.targets_at,
                         held_from: &me.be.held_from,
                         images: &me.be.images,
@@ -1477,6 +1479,8 @@ mod tests {
     static EMPTY_HEAPS: std::sync::LazyLock<HashMap<u64, crate::Heap>> = std::sync::LazyLock::new(HashMap::default);
     static EMPTY_BITS: std::sync::LazyLock<crate::slotcache::SlotBits> = std::sync::LazyLock::new(|| crate::slotcache::SlotBits::new(0));
     static EMPTY_VIEW_CACHE: std::sync::LazyLock<crate::viewcache::ViewBlobCache> = std::sync::LazyLock::new(crate::viewcache::ViewBlobCache::new);
+    static EMPTY_PLACED_KEYS: std::sync::LazyLock<HashMap<u64, (u64, [u32; 14])>> = std::sync::LazyLock::new(HashMap::default);
+    static EMPTY_TEX_KEYS: std::sync::LazyLock<std::collections::BTreeMap<u64, (frame::texture::TexKey, u64)>> = std::sync::LazyLock::new(std::collections::BTreeMap::new);
 
     #[test]
     fn caches_views_notaview_and_stale_only() {
@@ -1634,6 +1638,8 @@ mod tests {
             view_cache: &EMPTY_VIEW_CACHE,
             tex_epoch: 0,
             sampler_epoch: 0,
+            placed_keys: &EMPTY_PLACED_KEYS,
+            tex_keys: &EMPTY_TEX_KEYS,
             sampler_epoch_ok: true,
         };
 
@@ -1759,6 +1765,8 @@ mod tests {
             view_cache: &EMPTY_VIEW_CACHE,
             tex_epoch: 0,
             sampler_epoch: 0,
+            placed_keys: &EMPTY_PLACED_KEYS,
+            tex_keys: &EMPTY_TEX_KEYS,
             sampler_epoch_ok: true,
         };
 
@@ -1855,6 +1863,8 @@ mod tests {
             view_cache: &EMPTY_VIEW_CACHE,
             tex_epoch: 0,
             sampler_epoch: 0,
+            placed_keys: &EMPTY_PLACED_KEYS,
+            tex_keys: &EMPTY_TEX_KEYS,
             sampler_epoch_ok: true,
         };
 
@@ -2010,6 +2020,8 @@ mod tests {
             view_cache: &EMPTY_VIEW_CACHE,
             tex_epoch: 0,
             sampler_epoch: 0,
+            placed_keys: &EMPTY_PLACED_KEYS,
+            tex_keys: &EMPTY_TEX_KEYS,
             sampler_epoch_ok: true,
         };
 
@@ -2129,6 +2141,8 @@ mod tests {
             view_cache: &EMPTY_VIEW_CACHE,
             tex_epoch: 0,
             sampler_epoch: 0,
+            placed_keys: &EMPTY_PLACED_KEYS,
+            tex_keys: &EMPTY_TEX_KEYS,
             sampler_epoch_ok: true,
         };
 
@@ -2245,6 +2259,8 @@ mod tests {
             view_cache: &EMPTY_VIEW_CACHE,
             tex_epoch: 0,
             sampler_epoch: 0,
+            placed_keys: &EMPTY_PLACED_KEYS,
+            tex_keys: &EMPTY_TEX_KEYS,
             sampler_epoch_ok: true,
         };
         let bad = [0x3f80_0000, 0, 0];
@@ -2368,6 +2384,8 @@ mod tests {
             view_cache: &EMPTY_VIEW_CACHE,
             tex_epoch: 0,
             sampler_epoch: 0,
+            placed_keys: &EMPTY_PLACED_KEYS,
+            tex_keys: &EMPTY_TEX_KEYS,
             sampler_epoch_ok: true,
         };
         let payload = (0x5000_0000u64 & ((1 << 47) - 1)) | (64u64 << 47);
@@ -2464,6 +2482,8 @@ mod tests {
             view_cache: &EMPTY_VIEW_CACHE,
             tex_epoch: 0,
             sampler_epoch: 0,
+            placed_keys: &EMPTY_PLACED_KEYS,
+            tex_keys: &EMPTY_TEX_KEYS,
             sampler_epoch_ok: true,
         };
         let w_srv = [VIEW_TAG, 0, 1];
@@ -2613,6 +2633,8 @@ mod tests {
             view_cache: &EMPTY_VIEW_CACHE,
             tex_epoch: 0,
             sampler_epoch: 0,
+            placed_keys: &EMPTY_PLACED_KEYS,
+            tex_keys: &EMPTY_TEX_KEYS,
             sampler_epoch_ok: true,
         };
         let w_zero = [VIEW_TAG, 0, 1];
@@ -2731,6 +2753,8 @@ mod tests {
             view_cache: &EMPTY_VIEW_CACHE,
             tex_epoch: 0,
             sampler_epoch: 0,
+            placed_keys: &EMPTY_PLACED_KEYS,
+            tex_keys: &EMPTY_TEX_KEYS,
             sampler_epoch_ok: true,
         };
         let mut reads1 = Vec::with_capacity(1024);
@@ -2892,6 +2916,8 @@ mod tests {
             view_cache: &EMPTY_VIEW_CACHE,
             tex_epoch: 0,
             sampler_epoch: 0,
+            placed_keys: &EMPTY_PLACED_KEYS,
+            tex_keys: &EMPTY_TEX_KEYS,
             sampler_epoch_ok: true,
         };
         let mut chunks = Vec::new();
@@ -3080,6 +3106,8 @@ mod tests {
             view_cache: &EMPTY_VIEW_CACHE,
             tex_epoch: 0,
             sampler_epoch: 0,
+            placed_keys: &EMPTY_PLACED_KEYS,
+            tex_keys: &EMPTY_TEX_KEYS,
             sampler_epoch_ok: true,
         };
 
@@ -3088,25 +3116,25 @@ mod tests {
         let out = prepare_slots_chunk(
             &snap,
             &[
-                SlotRead { addr: heap_start + 32, words: w_srv }, // slot 1: new slot -> TexPresharded
+                SlotRead { addr: heap_start + 32, words: w_srv }, // slot 1: new slot -> FastCommit op=5
                 SlotRead { addr: heap_start + 64, words: w_srv }, // slot 2: matching slot_img+shown0 -> FastCommit op=4
                 SlotRead { addr: heap_start + 96, words: w_bad }, // slot 3: image_slots set -> FastCommit op=2 (resource=1)
             ],
             0,
         );
         assert_eq!(out.tex_count, 2);
-        assert_eq!(out.fast_tex_count, 1);
+        assert_eq!(out.fast_tex_count, 2);
         assert_eq!(out.fast_null_count, 1);
-        assert_eq!(out.items.len(), 1);
-        assert!(matches!(out.items[0], ChunkItem::TexPresharded { fidx: 1, .. }));
+        assert!(out.items.is_empty());
         assert!(matches!(
             out.fast_commits[fast_commit_shard(2)].as_slice(),
             [
+                FastCommit { fidx: 1, op: 5, resource: 0, .. },
                 FastCommit { fidx: 2, op: 4, .. },
                 FastCommit { fidx: 3, op: 2, resource: 1, .. }
             ]
         ));
-        assert_eq!(out.tex_img_deltas, vec![(img_handle.as_raw(), 0)]);
+        assert_eq!(out.tex_img_deltas, vec![(0, img_handle.as_raw()), (img_handle.as_raw(), 0)]);
         assert_eq!(out.tex_res_deltas, vec![(res_id, 0, 3)]);
     }
 
@@ -3193,6 +3221,8 @@ mod tests {
             view_cache: &EMPTY_VIEW_CACHE,
             tex_epoch: 0,
             sampler_epoch: 0,
+            placed_keys: &EMPTY_PLACED_KEYS,
+            tex_keys: &EMPTY_TEX_KEYS,
             sampler_epoch_ok: true,
         };
 
@@ -3384,6 +3414,8 @@ mod tests {
             view_cache: &EMPTY_VIEW_CACHE,
             tex_epoch: 0,
             sampler_epoch: 0,
+            placed_keys: &EMPTY_PLACED_KEYS,
+            tex_keys: &EMPTY_TEX_KEYS,
             sampler_epoch_ok: true,
         };
 
@@ -3551,6 +3583,8 @@ mod tests {
             view_cache: &EMPTY_VIEW_CACHE,
             tex_epoch: 0,
             sampler_epoch: 0,
+            placed_keys: &EMPTY_PLACED_KEYS,
+            tex_keys: &EMPTY_TEX_KEYS,
             sampler_epoch_ok: true,
         };
         let out_unknown = prepare_slots_chunk(&snap_unknown, &reads, 0);
@@ -3759,6 +3793,8 @@ mod tests {
                 view_cache: &EMPTY_VIEW_CACHE,
                 tex_epoch: 0,
                 sampler_epoch: 0,
+                placed_keys: &EMPTY_PLACED_KEYS,
+                tex_keys: &EMPTY_TEX_KEYS,
                 sampler_epoch_ok: true,
             };
             prepare_slots_chunk(&snap, &[SlotRead { addr: heap_start + 32, words: placed_w }], 0)
@@ -3865,6 +3901,8 @@ mod tests {
             view_cache: &EMPTY_VIEW_CACHE,
             tex_epoch: 0,
             sampler_epoch: 0,
+            placed_keys: &EMPTY_PLACED_KEYS,
+            tex_keys: &EMPTY_TEX_KEYS,
             sampler_epoch_ok: true,
         };
         let out_paced = prepare_slots_chunk(&snap_paced, &[SlotRead { addr: heap_start + 32, words: placed_w }], 0);
@@ -3967,6 +4005,8 @@ mod tests {
                 view_cache: &EMPTY_VIEW_CACHE,
                 tex_epoch: 0,
                 sampler_epoch: 0,
+                placed_keys: &EMPTY_PLACED_KEYS,
+                tex_keys: &EMPTY_TEX_KEYS,
                 sampler_epoch_ok: true,
             };
             prepare_slots_chunk(
@@ -4285,6 +4325,8 @@ mod tests {
             view_cache: &EMPTY_VIEW_CACHE,
             tex_epoch: 0,
             sampler_epoch: 0,
+            placed_keys: &EMPTY_PLACED_KEYS,
+            tex_keys: &EMPTY_TEX_KEYS,
             sampler_epoch_ok: true,
         };
 
@@ -4498,6 +4540,8 @@ mod tests {
             view_cache: &view_cache,
             tex_epoch,
             sampler_epoch,
+            placed_keys: &EMPTY_PLACED_KEYS,
+            tex_keys: &EMPTY_TEX_KEYS,
             sampler_epoch_ok: true,
         };
 
@@ -4547,5 +4591,130 @@ mod tests {
                 crate::descjob::Job::Bytes { sel: 1, off: 96, data: sdata, .. },
             ] if data[0] == 0xBB && sdata[0] == 0xCC
         ));
+    }
+
+    #[test]
+    fn known_resource_tex_srv_promotes_to_fast_commit_op5() {
+        use ash::vk::Handle;
+        let heap_slots = 16u32;
+        let heap_start = 0x5000_0000u64;
+        let heaps = vec![(heap_start, heap_start + u64::from(heap_slots) * 32, 0u32)];
+        let mut slot_cache = crate::slotcache::SlotCache::default();
+        slot_cache.set_fast_heaps(&heaps);
+        let mut view_addr = crate::slotcache::Paged::<u64>::default();
+        view_addr.set_fast_heaps(&heaps);
+        let mut buffer_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        buffer_slots.insert(2);
+        let image_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let non_null_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let read_hooks = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+
+        let res_id = 0x7777u64;
+        let img = ash::vk::Image::from_raw(0x6100);
+        let view = ash::vk::ImageView::from_raw(0x6200);
+        let mut tex_desc = [0u32; 10];
+        tex_desc[1] = 4; // Texture2D SRV
+        let mut table = ViewTable::default();
+        table.entries.push((View::Shader { resource: res_id, desc: Some(tex_desc) }, 1));
+
+        let mut images = HashMap::default();
+        images.insert(res_id, crate::Img {
+            image: img,
+            mem: ash::vk::DeviceMemory::null(),
+            desc: ResourceDesc {
+                dimension: 3, alignment: 0, width: 64, height: 64,
+                depth_or_array: 1, mips: 1, format: 28, samples: 1, quality: 0, layout: 0, flags: 0,
+            },
+            fmt: ash::vk::Format::R8G8B8A8_UNORM,
+            bpp: 4, layers: 1, mips: 1, depth: false, base: 0,
+        });
+        let mut views = HashMap::default();
+        views.insert(crate::ViewKey {
+            image: img,
+            ty: ash::vk::ImageViewType::TYPE_2D,
+            fmt: ash::vk::Format::R8G8B8A8_UNORM,
+            mip: 0, mips: 1, layer: 0, layers: 1, min_lod: 0,
+            comps: crate::viewdesc::components(true, &tex_desc, false),
+        }, view);
+        let mut img_blobs = HashMap::default();
+        let mut blob = crate::Blob::new(32);
+        blob.data[0] = 0xEF;
+        img_blobs.insert((0u32, view.as_raw()), blob);
+
+        let mut known = crate::fx::HashSet::default();
+        known.insert(res_id);
+        let mut tex_keys = std::collections::BTreeMap::new();
+        tex_keys.insert(res_id, (frame::texture::TexKey::Object(res_id), 0x1234));
+
+        let slot_img = vec![0u64; heap_slots as usize];
+        let shown0 = vec![0u64; heap_slots as usize];
+        let snap = SlotPrepSnap {
+            slot_cache: slot_cache.snap(),
+            stale_words: &HashMap::default(),
+            table: &table,
+            view_heaps: &heaps,
+            buffers: &HashMap::default(),
+            gone_ids: &EMPTY_GONE,
+            known: &known,
+            placed_ids: &HashMap::default(),
+            targets_at: &std::collections::BTreeMap::new(),
+            held_from: &HashMap::default(),
+            images: &images,
+            views: &views,
+            nulls: &EMPTY_NULLS,
+            partial_min_lod: &std::collections::HashMap::default(),
+            read_hooks: &read_hooks,
+            image_slots: &image_slots,
+            uav_image_slots: &EMPTY_BITS,
+            non_null_slots: &non_null_slots,
+            buffer_slots: &buffer_slots,
+            instance: None,
+            phys: ash::vk::PhysicalDevice::null(),
+            heap_slots,
+            strides_cap: u64::from(heap_slots),
+            slot_cache_fast_len: slot_cache.fast_len(),
+            view_addr_fast_len: view_addr.fast_len(),
+            bits_words_len: buffer_slots.words_len(),
+            retry_bloom: None,
+            sample_nav: false,
+            sample_az: false,
+            stride_owed_none: true,
+            view_align: 4,
+            texel_align: 4,
+            fast_aside: true,
+            has_strides: false,
+            index_slots: true,
+            min_lod_supported: false,
+            watch_sh_tex_off: true,
+            fresh_images: &EMPTY_FRESH,
+            img_blobs: &img_blobs,
+            slot_img: &slot_img,
+            shown0: &shown0,
+            desc_boff: [0, 0],
+            desc_dsz: [32, 32],
+            desc_cnt: [crate::desc_counts(1_245_184)[0], crate::desc_counts(1_245_184)[1]],
+            paced_set: &EMPTY_GONE,
+            structure_views: &EMPTY_STRUCT_VIEWS,
+            sampler_cache: &EMPTY_SAMPLERS,
+            sampler_heaps: &EMPTY_HEAPS,
+            sampler_size: 32,
+            view_cache: &EMPTY_VIEW_CACHE,
+            tex_epoch: 0,
+            sampler_epoch: 0,
+            placed_keys: &EMPTY_PLACED_KEYS,
+            tex_keys: &tex_keys,
+            sampler_epoch_ok: true,
+        };
+
+        let out = prepare_slots_chunk(&snap, &[SlotRead { addr: heap_start + 64, words: [VIEW_TAG, 0, 1] }], 0);
+        assert!(out.items.is_empty(), "known ResourceTex SRV must not fall through to serial TexPresharded");
+        assert_eq!(out.fast_tex_count, 1);
+        assert!(matches!(
+            out.fast_commits[fast_commit_shard(2)].as_slice(),
+            [FastCommit { fidx: 2, op: 5, buf_addr, resource, .. }]
+                if *buf_addr == img.as_raw() && *resource == res_id
+        ));
+        assert_eq!(out.tex_img_deltas, vec![(0, img.as_raw())]);
+        assert_eq!(out.tex_res_deltas, vec![(0, res_id, 2)]);
     }
 }

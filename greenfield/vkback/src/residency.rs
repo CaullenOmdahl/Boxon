@@ -333,12 +333,14 @@ impl VulkanBackend {
         } else {
             10_000
         };
+        // INVARIANT (#195): Smooth per-sweep eviction caps (64 / 128 / 64) and hoist `now` +
+        // `bump_tex_epoch` outside the loop so idle reclaim never spikes a single Present >100 ms.
         let max_evict = if soft_cap {
-            128
+            64
         } else if over > 0 {
-            512
+            128
         } else {
-            256
+            64
         };
         let vram_pressure = !soft_cap && ov >= og;
         let mut to_free = if soft_cap {
@@ -347,6 +349,7 @@ impl VulkanBackend {
             over + 5 * pct
         };
         let frame = self.frame_no;
+        let now = std::time::Instant::now();
         // INVARIANT (#194): Prefer evicting idle textures from the least-occupied arena blocks
         // (bucketed to 8 MiB) so `reclaim_empty_under_pressure` empties whole 64 MiB BOs back to
         // RADV instead of scattering holes across dozens of pinned blocks.
@@ -363,7 +366,7 @@ impl VulkanBackend {
             .iter()
             .filter(|&(id, &(at, f))| {
                 frame.saturating_sub(f) >= 4
-                    && at.elapsed().as_millis() >= ms
+                    && now.saturating_duration_since(at).as_millis() >= ms
                     && (!vram_pressure || !self.images.get(id).is_some_and(|img| self.life.is_gtt(img.image)))
                     && (!soft_cap || self.images.get(id).is_some_and(|img| self.arena_of.contains_key(&img.image)))
             })
@@ -397,7 +400,6 @@ impl VulkanBackend {
             self.lazy.insert(id, (img.desc, key));
             let views = self.take_views(img.image);
             self.retire_image(img, views, "image let go idle while descriptors show it");
-            self.bump_tex_epoch();
             if self.texw.watched(id) {
                 self.texw.remove(id);
             }
@@ -408,6 +410,7 @@ impl VulkanBackend {
             evicted = true;
         }
         if evicted {
+            self.bump_tex_epoch();
             self.texw.publish();
             self.room_at.0 = std::time::Instant::now() - std::time::Duration::from_secs(1);
             self.life.gtt_room_at = None;

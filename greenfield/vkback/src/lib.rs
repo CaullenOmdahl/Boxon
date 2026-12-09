@@ -153,7 +153,7 @@ const GPU_FILLED: u64 = u64::MAX;
 /// its fill tried again (`refresh_dirty`); until one works it counts as not filled
 /// (`tex_filled`): cleared, not evictable. Before 2026-11-28 such a texture had no key and no
 /// watch, and stayed without contents for good (audit A1; 93 in run n3).
-const GPU_UNFILLED: u64 = u64::MAX - 1;
+pub(crate) const GPU_UNFILLED: u64 = u64::MAX - 1;
 
 /// Raw twins sit this many slots above the title's slot (`emit::set_vkback_host`; checked
 /// against `emit::VKBACK_RAW_VIEWS` by `t255_tests`).
