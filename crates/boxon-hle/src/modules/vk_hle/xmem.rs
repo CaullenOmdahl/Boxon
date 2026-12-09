@@ -1744,13 +1744,21 @@ pub fn refused_counts() -> [u64; 2] {
 }
 
 /// [`map_alias`] of many ranges, in order.
+///
+/// // INVARIANT (#210): Always route page-aligned pool batches through `change()` (even when
+/// // `side_by_side() <= 1`) and cap only non-pool host ops at `GROUP` (`64`), while still breaking
+/// // groups on self-overlapping `(to, from)` pages so in-order copy semantics remain exact.
 pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     let _costed = Costed::begin(None);
     lift_thread();
     for &(to, from, len) in ranges {
         super::viewspace::copy_destination(to as usize, len.div_ceil(PAGE as u64), from == 0);
     }
-    if side_by_side() <= 1 {
+    if ranges.iter().any(|&(to, from, len)| {
+        to as usize % PAGE != 0
+            || len as usize % PAGE != 0
+            || (from != 0 && from as usize % PAGE != 0)
+    }) {
         return ranges.iter().all(|&(to, from, len)| map_alias(to, from, len));
     }
     // By the page: the address, and the one whose page it is to show.
@@ -1760,9 +1768,6 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
             (0..len as usize).step_by(PAGE).map(move |k| (to as usize + k, (from != 0).then_some(from as usize + k)))
         })
         .collect();
-    if pages.iter().any(|p| p.0 % PAGE != 0 || p.1.is_some_and(|from| from % PAGE != 0)) {
-        return ranges.iter().all(|&(to, from, len)| map_alias(to, from, len));
-    }
     let mut ok = true;
     let mut at = 0;
     while at < pages.len() {
@@ -1770,13 +1775,27 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
         let mut physical = physical();
         let mut ops: Vec<Op> = Vec::new();
         let mut touched = std::collections::HashSet::new();
+        let mut non_pool = 0usize;
         for &(to, from) in &pages[at..] {
             // A page the group changes already, or one it would be mapped
             // from: after it.
-            if ops.len() == GROUP || touched.contains(&to) || from.is_some_and(|from| touched.contains(&from)) {
+            if touched.contains(&to) || from.is_some_and(|from| touched.contains(&from)) {
                 break;
             }
             let slice = from.map(|from| physical.slice_at(from));
+            let is_pool = match &slice {
+                Some(Some(s)) => s.section.pool.is_some(),
+                Some(None) => true,
+                None => physical
+                    .views
+                    .range(..=to)
+                    .next_back()
+                    .filter(|(b, (sz, _))| to < *b + *sz)
+                    .is_none_or(|(_, (_, s))| s.section.pool.is_some()),
+            };
+            if !is_pool && non_pool == GROUP {
+                break;
+            }
             touched.insert(to);
             at += 1;
             // A source that shows no physical page leaves its destination as it was (whereas an
@@ -1788,6 +1807,9 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
                     format!("page-mapping copy (batched) to {to:#x} from {:#x}: source shows no physical page; destination left as it was", from.unwrap_or(0))
                 });
                 continue;
+            }
+            if !is_pool {
+                non_pool += 1;
             }
             ops.push(Op::new(to, slice.flatten()));
         }

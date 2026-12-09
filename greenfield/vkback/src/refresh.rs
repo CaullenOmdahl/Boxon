@@ -239,17 +239,39 @@ impl VulkanBackend {
         }
         // Forced IDs (woken by `used_now` before a copy reads them) always go first and ignore
         // the remaining per-present budget so copy sources are never stale.
-        let (mut active, mut normal) = (Vec::new(), Vec::new());
+        // INVARIANT (#210): Among normal dirty textures, prioritize actively shown on-screen
+        // textures (`self.shown.1`, smaller/tail textures first) ahead of `naming`-only off-screen
+        // textures so camera-cut detile budget sharpens visible surfaces first.
+        let (mut active, mut shown_small, mut shown_large, mut unshown) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for id in self.texw.take_dirty() {
             if self.texw.forced.remove(&id) {
                 active.push((id, true));
             } else if self.naming.contains_key(&id) {
-                normal.push((id, false));
+                let is_shown = self
+                    .images
+                    .get(&id)
+                    .is_some_and(|img| self.shown.1.contains_key(&vk::Handle::as_raw(img.image)));
+                if is_shown {
+                    let small = self
+                        .fill_info
+                        .get(&id)
+                        .is_some_and(|info| info.contents_bytes <= (256 << 10));
+                    if small {
+                        shown_small.push((id, false));
+                    } else {
+                        shown_large.push((id, false));
+                    }
+                } else {
+                    unshown.push((id, false));
+                }
             } else {
                 self.texw.deferred.insert(id);
             }
         }
-        active.extend(normal);
+        active.extend(shown_small);
+        active.extend(shown_large);
+        active.extend(unshown);
         if active.is_empty() {
             return;
         }

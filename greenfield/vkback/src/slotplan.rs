@@ -82,6 +82,25 @@ pub(crate) fn clamp_below_base(
     }
 }
 
+/// Clamps a `NoRange::BelowBase` SRV range to `img.base` even when `first < held` (`#210`), used
+/// by `slotwrite` so a resident lower-mip or `64 KiB` tail-mip image stays visible on screen while
+/// full-mip creation is paced or waiting for top-mip pages to map.
+#[inline]
+pub(crate) fn clamp_below_base_any_srv(
+    srv: bool,
+    desc: &[u32; 10],
+    img: &Img,
+) -> Option<(vk::ImageViewType, u32, u32, u32, u32)> {
+    if !srv {
+        return None;
+    }
+    let (vty, first, count, vlayer, vlayers) =
+        viewdesc::range(true, desc, img.mips + img.base, img.layers)?;
+    let end = first.saturating_add(count);
+    let clamped_mips = end.saturating_sub(img.base).clamp(1, img.mips);
+    Some((vty, 0, clamped_mips, vlayer, vlayers))
+}
+
 /// Resolves a view's mip/layer range relative to `img.base`, clamping `BelowBase` views when top
 /// mips were dropped by preset settings rather than transiently held back by streaming.
 #[inline]

@@ -444,18 +444,57 @@ unsafe fn read_batches(count: u32, batches: *const PageBatch, pool: u64, pool_pa
     ops
 }
 
+/// Coalesces an ordered slice of [`PageOp`]s into `(to, from, len)` spans for `xmem::map_aliases`,
+/// returning `(spans, all_valid)`.
+fn coalesce_page_ops(ops: &[PageOp]) -> (Vec<(u64, u64, u64)>, bool) {
+    let mut gathered: Vec<(u64, u64, u64)> = Vec::new();
+    let mut push = |to: u64, from: u64, len: u64| {
+        if len == 0 {
+            return;
+        }
+        if let Some((last_to, last_from, last_len)) = gathered.last_mut()
+            && *last_to + *last_len == to
+            && ((*last_from == 0 && from == 0)
+                || (*last_from != 0 && from != 0 && *last_from + *last_len == from))
+        {
+            *last_len += len;
+        } else {
+            gathered.push((to, from, len));
+        }
+    };
+    let mut ok = true;
+    for &op in ops {
+        match op {
+            PageOp::Copy { at, source, len } => push(at, source, len),
+            PageOp::Fill { at, source, count } => {
+                for k in 0..count {
+                    push(at + k * PAGE, source, PAGE);
+                }
+            }
+            PageOp::Unmap { at, len } => push(at, 0, len),
+            PageOp::Invalid => ok = false,
+        }
+    }
+    (gathered, ok)
+}
+
 /// Maps the operations (boxon-hle xmem `map_alias` / `map_aliases`), in order.
+///
+/// // INVARIANT (#210): Coalesce adjacent `PageOp::Copy` and `PageOp::Unmap` runs in `gathered`
+/// // before invoking `many` (`xmem::map_aliases`) while preserving exact operation order.
 pub(crate) fn apply_page_mappings(pool: u64, ops: &[PageOp]) {
     let Some(map) = crate::resource::page_mapper() else { return };
-    let many = crate::resource::many_page_mapper();
-    let mut gathered: Vec<(u64, u64, u64)> = Vec::new();
-    let mut map = |to: u64, from: u64, len: u64| match many {
-        Some(_) => {
-            gathered.push((to, from, len));
-            true
+    if let Some(many) = crate::resource::many_page_mapper() {
+        let (gathered, mut ok) = coalesce_page_ops(ops);
+        if !gathered.is_empty() {
+            ok &= many(&gathered);
         }
-        None => map(to, from, len),
-    };
+        if !ok {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed"));
+        }
+        return;
+    }
     let mut ok = true;
     for &op in ops {
         ok &= match op {
@@ -464,9 +503,6 @@ pub(crate) fn apply_page_mappings(pool: u64, ops: &[PageOp]) {
             PageOp::Unmap { at, len } => map(at, 0, len),
             PageOp::Invalid => false,
         };
-    }
-    if let Some(many) = many {
-        ok &= many(&gathered);
     }
     if !ok {
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -694,6 +730,29 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(2));
         Written::GpuTimestamp.write(at[1..].as_mut_ptr().cast(), 8);
         assert!(at[1] > first);
+    }
+
+    #[test]
+    fn coalesce_page_ops_merges_contiguous_copies_and_unmaps_preserving_order() {
+        let (pool, dst) = (0x1000_0000_u64, 0x2000_0000_u64);
+        let ops = [
+            PageOp::Copy { at: dst, source: pool + PAGE, len: 2 * PAGE },
+            PageOp::Copy { at: dst + 2 * PAGE, source: pool + 3 * PAGE, len: 3 * PAGE },
+            PageOp::Unmap { at: dst + 5 * PAGE, len: 2 * PAGE },
+            PageOp::Unmap { at: dst + 7 * PAGE, len: 4 * PAGE },
+            PageOp::Fill { at: dst + 11 * PAGE, source: pool, count: 2 },
+        ];
+        let (spans, ok) = coalesce_page_ops(&ops);
+        assert!(ok);
+        assert_eq!(
+            spans,
+            vec![
+                (dst, pool + PAGE, 5 * PAGE),
+                (dst + 5 * PAGE, 0, 6 * PAGE),
+                (dst + 11 * PAGE, pool, PAGE),
+                (dst + 12 * PAGE, pool, PAGE),
+            ]
+        );
     }
 }
 

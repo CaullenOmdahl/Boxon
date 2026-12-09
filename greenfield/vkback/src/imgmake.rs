@@ -101,7 +101,7 @@ impl VulkanBackend {
             samples,
             sharing_concurrent,
         };
-        let pool_key = |mem_ty: u32| imgpool::ImagePoolKey {
+        let unbound_key = imgpool::UnboundImageKey {
             image_type: ty,
             format: fmt,
             extent: [extent.width, extent.height, extent.depth],
@@ -112,8 +112,8 @@ impl VulkanBackend {
             usage,
             flags,
             sharing_concurrent,
-            mem_ty,
         };
+        let pool_key = |mem_ty: u32| unbound_key.with_mem_ty(mem_ty);
         if poolable && let Some(bits) = self.img_pool.cached_mem_bits(&mb_key) {
             let vram_ty = self.d.find_mem(bits, vk::MemoryPropertyFlags::DEVICE_LOCAL);
             let gtt_ty = self.gtt_memory_type(bits);
@@ -180,11 +180,20 @@ impl VulkanBackend {
         }
         unsafe {
             let t0 = crate::tick::Tick::now();
-            let image = self.d.dev.create_image(&ci, None).map_err(|e| format!("create_image {desc:?}: {e}"))?;
-            self.pf("img:   of which vkCreateImage", t0);
-            let tq = crate::tick::Tick::now();
-            let req = self.d.dev.get_image_memory_requirements(image);
-            self.pf("img:   of which vkGetImageMemoryRequirements", tq);
+            let (image, req) = if poolable && let Some(pre) = self.img_pool.take_precreated(&unbound_key) {
+                pre
+            } else {
+                if poolable {
+                    self.img_pool.request_precreate(unbound_key, 4);
+                }
+                let tc = crate::tick::Tick::now();
+                let image = self.d.dev.create_image(&ci, None).map_err(|e| format!("create_image {desc:?}: {e}"))?;
+                self.pf("img:   of which vkCreateImage", tc);
+                let tq = crate::tick::Tick::now();
+                let req = self.d.dev.get_image_memory_requirements(image);
+                self.pf("img:   of which vkGetImageMemoryRequirements", tq);
+                (image, req)
+            };
             let tq = crate::tick::Tick::now();
             // Live: from a block (one allocation per 256 MiB, not per image); its memory is null in
             // the Img and goes back to the arena with the image.
@@ -192,20 +201,24 @@ impl VulkanBackend {
                 self.img_pool.record_mem_bits(mb_key, req.memory_type_bits);
             }
             let vram_ty = self.d.find_mem(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL);
-            // INVARIANT (#195): Drain pooled VRAM images before allocating a new VRAM block or
-            // spilling to GTT (`O7`), ONLY when the VRAM arena lacks a ready fit (`!has_ready_fit`).
-            // Keeping pooled VRAM images alive when a ready hole exists (`reuse_vram_hole`) preserves
-            // high `ImgPool` reuse in the `gtt_wanted && vram_has_safety_floor()` operating band.
+            // INVARIANT (#195): Only mass-drain all pooled VRAM images when physical VRAM drops
+            // below its safety floor (`!self.vram_has_safety_floor()`, `O7`); when physical VRAM
+            // still has headroom and `!has_ready_fit` merely needs a new arena block for a large
+            // texture, reclaim only completely emptyable pooled blocks so active pooled shapes stay
+            // warm across streaming bursts.
             if poolable
                 && vram_ty.is_some_and(|vty| !self.arena.has_ready_fit(vty, false, req, self.done_serial))
-                && (!gtt_wanted || self.vram_has_safety_floor())
                 && self.img_pool.vram_bytes() > 0
             {
-                for (p_img, p_piece) in self.img_pool.drain_vram() {
-                    self.d.dev.destroy_image(p_img, None);
-                    self.arena.free(p_piece);
+                if !self.vram_has_safety_floor() {
+                    for (p_img, p_piece) in self.img_pool.drain_vram() {
+                        self.d.dev.destroy_image(p_img, None);
+                        self.arena.free(p_piece);
+                    }
+                    self.reclaim_arena_with_pool(self.done_serial, true);
+                } else {
+                    self.reclaim_arena_with_pool(self.done_serial, false);
                 }
-                self.reclaim_arena_with_pool(self.done_serial, true);
             }
             // INVARIANT (#108, #124, #194): Before spilling a streamed texture to GTT, reuse any
             // existing ready device-local arena hole (`has_ready_fit`, 0 new physical VRAM bytes)
@@ -268,6 +281,99 @@ impl VulkanBackend {
                 self.img_pool.track_live(image, pool_key(chosen_ty));
             }
             Ok(img)
+        }
+    }
+
+    /// Starts the background `"vkback-imgmake"` worker so demand-driven `ViewShape`, `ViewEntry`,
+    /// and `make_image` requests pre-create unbound `VkImage` handles off `vkback-live` (#195).
+    pub(crate) fn start_img_precreator(&mut self) {
+        let (async_fams, async_len) = self.d.async_families_buf();
+        self.img_pool
+            .start_precreator(self.d.dev.clone(), async_fams, async_len);
+    }
+
+    /// Pre-queues unbound `VkImage` creation on `"vkback-imgmake"` whenever `ViewShape` or
+    /// `ViewEntry` registers a new placed non-target texture shape ahead of `ExecuteCommandLists`
+    /// (#195, #210).
+    pub(crate) fn prewarm_placed_resource_words(&mut self, unordered: bool, r: &[u32; 14]) {
+        if unordered || !self.live || (r[12] & 7) != 0 {
+            return;
+        }
+        let mut b = [0u8; 56];
+        for (i, w) in r.iter().enumerate() {
+            b[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        let Some(desc) = ResourceDesc::parse(&b) else { return };
+        if desc.is_buffer() || (desc.flags & 7) != 0 {
+            return;
+        }
+        let Some((fmt, _)) = fmt::dxgi(desc.format, false) else { return };
+        if fmt::is_depth(fmt) {
+            return;
+        }
+        let (ty, extent, layers) = match desc.dimension {
+            2 => (vk::ImageType::TYPE_1D, [desc.width as u32, 1, 1], u32::from(desc.depth_or_array)),
+            3 => (vk::ImageType::TYPE_2D, [desc.width as u32, desc.height, 1], u32::from(desc.depth_or_array)),
+            4 => (vk::ImageType::TYPE_3D, [desc.width as u32, desc.height, u32::from(desc.depth_or_array)], 1),
+            _ => return,
+        };
+        let mips = desc.mip_levels();
+        let props = self.d.format_props(fmt).optimal_tiling_features;
+        let mut usage = vk::ImageUsageFlags::SAMPLED
+            | vk::ImageUsageFlags::TRANSFER_SRC
+            | vk::ImageUsageFlags::TRANSFER_DST;
+        let extended = self.storage_needs_extended_usage(&desc, fmt, props);
+        if props.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) || extended {
+            usage |= vk::ImageUsageFlags::STORAGE;
+        }
+        if props.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) {
+            usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
+        }
+        let mut flags = vk::ImageCreateFlags::MUTABLE_FORMAT;
+        if extended {
+            flags |= vk::ImageCreateFlags::EXTENDED_USAGE;
+        }
+        if ty == vk::ImageType::TYPE_2D && layers % 6 == 0 && extent[0] == extent[1] {
+            flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
+        }
+        if ty == vk::ImageType::TYPE_3D {
+            flags |= vk::ImageCreateFlags::TYPE_2D_ARRAY_COMPATIBLE;
+        }
+        let (_, async_len) = self.d.async_families_buf();
+        let key = imgpool::UnboundImageKey {
+            image_type: ty,
+            format: fmt,
+            extent,
+            mip_levels: mips,
+            array_layers: layers,
+            samples: vk::SampleCountFlags::from_raw(desc.samples.max(1)),
+            tiling: vk::ImageTiling::OPTIMAL,
+            usage,
+            flags,
+            sharing_concurrent: async_len > 1,
+        };
+        self.img_pool.request_precreate(key, 4);
+        // Also pre-warm the <=128x128 packed tail-mip shape for fast camera-cut fallback (#210).
+        if ty == vk::ImageType::TYPE_2D && layers == 1 && mips > 1 && (extent[0] > 128 || extent[1] > 128) {
+            let mut base = 0u32;
+            while base + 1 < mips && ((extent[0] >> base) > 128 || (extent[1] >> base) > 128) {
+                base += 1;
+            }
+            if base > 0 {
+                let mut tail_flags = flags;
+                if (extent[0] >> base).max(1) != (extent[1] >> base).max(1) {
+                    tail_flags &= !vk::ImageCreateFlags::CUBE_COMPATIBLE;
+                }
+                self.img_pool.request_precreate(
+                    imgpool::UnboundImageKey {
+                        extent: [(extent[0] >> base).max(1), (extent[1] >> base).max(1), 1],
+                        mip_levels: mips - base,
+                        flags: tail_flags,
+                        ..key
+                    },
+                    4,
+                );
+            }
         }
     }
 

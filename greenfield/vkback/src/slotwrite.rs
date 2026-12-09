@@ -533,10 +533,10 @@ impl VulkanBackend {
                     }
                 }
                 let id = alias.unwrap_or(id);
+                let first = if !*unordered && d[1] == 4 { d[4].min(15) } else { 0 };
                 if alias.is_none() {
                     // The level the view starts at, as boxon-gpu-vk's `resource::first_mip`
                     // (resource.rs:1312): shader views of 2D textures (dimension 4) only.
-                    let first = if !*unordered && d[1] == 4 { d[4].min(15) } else { 0 };
                     let filled = r[12] & 7 == 0;
                     let ta = lat.then(crate::tick::Tick::now);
                     self.hold_lower(id, first, filled, index, v.addr);
@@ -556,12 +556,24 @@ impl VulkanBackend {
                         return Exit::Retry;
                     }
                     // Past the card's line: GTT memory (`texture_place`); past GTT's line too, or when
-                    // speculative `index_slots` placed-image creation hits its per-present budget, the
-                    // slot reads nothing until room/next Execute (`retry_slots`).
+                    // speculative `index_slots` placed-image creation hits its per-present budget:
+                    // keep `prev_srv` when available, or bind a `<= 64 KiB` packed tail-mip fallback
+                    // for brand-new SRVs (`#210`) instead of flashing null.
                     let tp = crate::tick::Tick::now();
-                    let paced = rd.flags & 7 == 0 && address != 0 && self.index_slots && self.live && self.index_placed_over_budget();
-                    let refused = rd.flags & 7 == 0 && address != 0 && self.index_slots && (paced || self.texture_place() == crate::srclife::Place::None);
+                    let no_room = rd.flags & 7 == 0 && address != 0 && self.index_slots && self.texture_place() == crate::srclife::Place::None;
+                    let over_budget = rd.flags & 7 == 0
+                        && address != 0
+                        && self.index_slots
+                        && self.live
+                        && !crate::placed::is_packed_tail_sized(&rd)
+                        && self.index_placed_over_budget_for(v.addr);
                     self.pf("be:   placed: texture_place (VRAM/GTT lines, budget queries)", tp);
+                    let has_valid_prev = !*unordered && prev_srv.is_some_and(|p| !self.arena.is_fresh(p));
+                    let tail_fb = (!no_room && over_budget && !*unordered && !has_valid_prev && self.texw.can_make_tail_fallback(self.frame_no))
+                        .then(|| crate::placed::tail_mip_first(&rd, first))
+                        .flatten();
+                    let paced = over_budget && tail_fb.is_none();
+                    let refused = no_room || paced;
                     if refused {
                         if !paced {
                             self.let_go.1 += 1;
@@ -578,15 +590,26 @@ impl VulkanBackend {
                         return Exit::Own("refused_slots: uncached and written again when there is room (room_for_textures)");
                     }
                     self.lazy.remove(&id);
+                    if let Some(tf) = tail_fb {
+                        // INVARIANT (#210): Bind a `<= 128x128` (`<= 64 KiB` packed tail) fallback
+                        // SRV immediately for brand-new paced placed textures and keep `v.addr`
+                        // queued in `paced_slots` for full-mip upgrade.
+                        self.held_from.insert(id, tf);
+                        self.bump_tex_epoch();
+                        self.index_placed_pace(v.addr);
+                        self.texw.record_tail_fallback(self.frame_no);
+                    }
                     let t1 = crate::tick::Tick::now();
                     let made = self.make_image(&rd, id, Some(frame::texture::TexKey::Placed { address, desc: *r }));
                     self.pf("be:  of which placed image creation (write_view)", t1);
-                    if self.index_slots && self.live && made.is_ok() {
+                    if self.index_slots && self.live && tail_fb.is_none() && made.is_ok() {
                         self.index_placed_record(t1.elapsed().as_micros() as u64);
                     }
                     match made {
                         Ok(i) => {
-                            self.texw.paced_set.remove(&v.addr);
+                            if tail_fb.is_none() {
+                                self.texw.paced_set.remove(&v.addr);
+                            }
                             self.images.insert(id, i);
                             self.bump_tex_epoch();
                             self.unnamed.insert(id, (std::time::Instant::now(), self.frame_no));
@@ -641,6 +664,7 @@ impl VulkanBackend {
                 }
             }
         }
+        let mut clamped_transient_below_base = false;
         let r = if resource == 0 {
             self.null_view(desc[1], !srv)
         } else {
@@ -664,14 +688,16 @@ impl VulkanBackend {
                     return Exit::Final("the view's dimension is its words'");
                 }
                 // The image begins above the view's first level (`Img::base`).
-                // #161: Distinguish intentional `mip_drop` / `max_tex_dim` / `shadow_scale`
-                // truncation from transient streaming `hold_lower`: if `first >= held`,
-                // the top levels were permanently dropped by user preset settings and will
-                // never arrive, so clamp the view to `img.base` instead of returning null and
-                // retrying in an infinite per-frame loop.
+                // #161 / #210: If `first >= held`, top levels were permanently dropped by preset
+                // settings (`Exit::Written`). If `first < held` on an SRV (`#210`), bind a clamped
+                // lower-mip/tail-mip SRV instead of flashing null while `paced_slots` or `Retry`
+                // schedules the full-mip upgrade.
                 Err(NoRange::BelowBase) => {
                     let held = self.held_from.get(&resource).copied().unwrap_or(0);
                     if let Some(clamped) = clamp_below_base(srv, desc, img, held) {
+                        clamped
+                    } else if let Some(clamped) = crate::slotplan::clamp_below_base_any_srv(srv, desc, img) {
+                        clamped_transient_below_base = true;
                         clamped
                     } else {
                         let (base, first) = (img.base, viewdesc::range(srv, desc, img.mips + img.base, img.layers).map_or(0, |r| r.1));
@@ -784,6 +810,12 @@ impl VulkanBackend {
                     self.slot_set(index, Some(resource));
                 }
                 self.slot_read_hooks(v.addr, index);
+                if clamped_transient_below_base {
+                    if self.texw.paced_set.contains(&v.addr) {
+                        return Exit::Own("paced_slots: showing clamped lower-mip SRV until drain_paced_slots upgrades");
+                    }
+                    return Exit::Retry;
+                }
                 Exit::Written
             }
             Err(e) => {
@@ -1452,8 +1484,9 @@ mod tests {
         // 32 with vram-3's: a copy let go because its source went, whose memory is not back (`Exit::Retry`).
         // 35 with the three destroyed-resource stale-descriptor exits (`was_destroyed`: `Exit::Final`).
         // 36 with distinguishing partial_min_lod transient clamping (`Exit::Retry`) from words' clamp (`Exit::Final`).
-        assert_eq!(returns, 36, "write_slot's returns changed: name the new exit and update this count");
-        assert_eq!(body.matches("Exit::Retry").count(), 11, "the exits tried again");
+        // 38 with #210 transient BelowBase SRV clamping (`Exit::Own` when paced, `Exit::Retry` when top mips unmapped).
+        assert_eq!(returns, 38, "write_slot's returns changed: name the new exit and update this count");
+        assert_eq!(body.matches("Exit::Retry").count(), 12, "the exits tried again");
     }
 
     fn test_img(base: u32, mips: u32) -> Img {

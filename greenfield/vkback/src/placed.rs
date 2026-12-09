@@ -19,6 +19,37 @@ fn heads_meet(a: u64, a_end: u64, b: u64, b_end: u64) -> bool {
     high < low.saturating_add(HEAD.min(low_end.saturating_sub(low)))
 }
 
+/// Computes the starting mip level `tf > req_first` of a `<= 128x128` (`<= 64 KiB` packed tail)
+/// fallback chain for a non-target 2D single-layer placed texture when full-chain creation is
+/// budget-paced (#210). Returns `None` when `rd` is already `<= 128x128` or has no lower mip tail.
+#[inline]
+pub(crate) fn tail_mip_first(rd: &ResourceDesc, req_first: u32) -> Option<u32> {
+    if rd.dimension != 3 || (rd.flags & 7) != 0 || rd.depth_or_array > 1 || rd.samples > 1 {
+        return None;
+    }
+    let mips = rd.mip_levels();
+    if mips <= 1 || (rd.width <= 128 && rd.height <= 128) {
+        return None;
+    }
+    let mut tf = req_first;
+    while tf + 1 < mips && ((rd.width >> tf) > 128 || (rd.height >> tf) > 128) {
+        tf += 1;
+    }
+    (tf > req_first && tf < mips).then_some(tf)
+}
+
+/// Returns `true` when `rd` fits inside a single `64 KiB` packed tail (`<= 128x128`, 1 layer) and
+/// should never be deferred to null/pacing by `index_slots` (#210).
+#[inline]
+pub(crate) fn is_packed_tail_sized(rd: &ResourceDesc) -> bool {
+    rd.dimension == 3
+        && (rd.flags & 7) == 0
+        && rd.depth_or_array <= 1
+        && rd.samples <= 1
+        && rd.width <= 128
+        && rd.height <= 128
+}
+
 /// Read-only `alias_at` check shared between `VulkanBackend::alias_at` and parallel slot prep (#168).
 #[inline]
 pub(crate) fn alias_at_ro(
@@ -297,10 +328,11 @@ impl VulkanBackend {
             }
             Some(h) if first < h => {
                 // INVARIANT (#210): When speculative `index_slots` placed-image creation is over
-                // its per-present budget and a lower-mip placed image is already resident, preserve
-                // `held_from`, keep `self.images[&id]` alive, and leave its existing slots bound;
-                // queue `v_addr` into `paced_slots` and `uncache` so it upgrades once budget allows.
-                if self.index_slots && self.live && self.index_placed_over_budget() && exists {
+                // its per-present budget (including active-root bonus headroom) and a lower-mip
+                // placed image is already resident, preserve `held_from`, keep `self.images[&id]`
+                // alive, and leave its existing slots bound; queue `v_addr` into `paced_slots` and
+                // `uncache` so it upgrades once budget allows.
+                if self.index_slots && self.live && self.index_placed_over_budget_for(v_addr) && exists {
                     self.index_placed_pace(v_addr);
                     self.uncache.push(v_addr);
                     return;
@@ -383,6 +415,98 @@ impl VulkanBackend {
         self.texw.index_placed_over_budget(self.frame_no)
     }
 
+    /// Address-aware budget check granting active-draw root-table slots priority headroom (#210).
+    pub(crate) fn index_placed_over_budget_for(&mut self, addr: u64) -> bool {
+        self.texw.index_placed_over_budget_for(self.frame_no, addr)
+    }
+
+    /// Updates sorted, merged `[table, table + ROOT_TABLE_PRIORITY_WINDOW)` ranges for the current
+    /// `Execute` so active-draw placed textures take priority over speculative heap writes (#210).
+    pub(crate) fn set_active_root_tables(&mut self, tables: &[u64]) {
+        self.texw.active_root_ranges.clear();
+        if tables.is_empty() {
+            return;
+        }
+        let win = crate::texwatch::ROOT_TABLE_PRIORITY_WINDOW;
+        self.texw.active_root_ranges.reserve(tables.len());
+        for &t in tables {
+            if t != 0 {
+                self.texw.active_root_ranges.push((t, t.saturating_add(win)));
+            }
+        }
+        self.texw.active_root_ranges.sort_unstable_by_key(|r| r.0);
+        let mut out = 0usize;
+        for i in 0..self.texw.active_root_ranges.len() {
+            let cur = self.texw.active_root_ranges[i];
+            if out > 0 && cur.0 <= self.texw.active_root_ranges[out - 1].1 {
+                self.texw.active_root_ranges[out - 1].1 =
+                    self.texw.active_root_ranges[out - 1].1.max(cur.1);
+            } else {
+                self.texw.active_root_ranges[out] = cur;
+                out += 1;
+            }
+        }
+        self.texw.active_root_ranges.truncate(out);
+    }
+
+    /// Pre-creates and queues GPU detile for a newly registered placed texture SRV on `ViewEntry`
+    /// arrival ahead of `ExecuteCommandLists`, bounded to `64` images / `1.5 ms` per present (#210).
+    pub(crate) fn prewarm_placed_entry(&mut self, r: &[u32; 14], d: &[u32; 16], allow: bool) {
+        if !allow || !self.live || (r[12] & 7) != 0 || !self.texw.prewarm_under_budget(self.frame_no) {
+            return;
+        }
+        let address = u64::from(d[10]) | (u64::from(d[11]) << 32);
+        if address == 0 || self.targets_at.contains_key(&address) {
+            return;
+        }
+        let mut key_words = *r;
+        key_words[1] = 0;
+        key_words[13] = 0;
+        if let Some(&existing_id) = self.placed_ids.get(&(address, key_words))
+            && (self.images.contains_key(&existing_id) || self.lazy.contains_key(&existing_id))
+        {
+            return;
+        }
+        let mut b = [0u8; 56];
+        for (i, w) in key_words.iter().enumerate() {
+            b[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        let Some(rd) = ResourceDesc::parse(&b) else { return };
+        if rd.is_buffer() || (rd.flags & 7) != 0 || !matches!(rd.dimension, 2..=4) {
+            return;
+        }
+        let prev_gtt = self.life.next_in_gtt;
+        let place = self.texture_place();
+        if place == crate::srclife::Place::None {
+            self.life.next_in_gtt = prev_gtt;
+            return;
+        }
+        let next = 0x8000_0000_0000_0000u64 | self.placed_next;
+        let id = *self.placed_ids.entry((address, key_words)).or_insert(next);
+        if id == next {
+            self.placed_next += 1;
+        }
+        if self.lazy_source_gone(id) {
+            self.life.next_in_gtt = prev_gtt;
+            return;
+        }
+        let first = if d[1] == 4 { d[4].min(15) } else { 0 };
+        if first > 0 && !self.held_from.contains_key(&id) {
+            self.held_from.insert(id, first);
+            self.bump_tex_epoch();
+        }
+        let t0 = crate::tick::Tick::now();
+        if let Ok(img) = self.make_image(&rd, id, Some(frame::texture::TexKey::Placed { address, desc: key_words })) {
+            let us = t0.elapsed().as_micros() as u64;
+            self.texw.prewarm_record(self.frame_no, us);
+            self.pf("be:  prewarm placed image on ViewEntry", t0);
+            self.images.insert(id, img);
+            self.bump_tex_epoch();
+            self.unnamed.insert(id, (std::time::Instant::now(), self.frame_no));
+            self.supersede_placed(id, address, key_words);
+        }
+    }
+
     /// Records one speculative `index_slots` placed-image creation taking `us` microseconds in the
     /// current `self.frame_no`.
     pub(crate) fn index_placed_record(&mut self, us: u64) {
@@ -415,9 +539,9 @@ pub(crate) fn pace_placed_slot(texw: &mut crate::texwatch::TexWatch, addr: u64) 
     }
 }
 
-/// Drains up to `INDEX_PLACED_MAX_COUNT - placed_index_made` live paced addresses in FIFO order
-/// into `uncache` and `retry_slots` at most once per `frame_no`, skipping entries removed early from
-/// `paced_set`.
+/// Drains up to `INDEX_PLACED_MAX_COUNT - placed_index_made` live paced addresses into `uncache`
+/// and `retry_slots` at most once per `frame_no`, draining slots inside `texw.active_root_ranges`
+/// first before falling back to FIFO order (#210).
 pub(crate) fn drain_paced_slots(
     texw: &mut crate::texwatch::TexWatch,
     uncache: &mut Vec<u64>,
@@ -431,6 +555,23 @@ pub(crate) fn drain_paced_slots(
     texw.paced_pop_frame = Some(frame_no);
     let budget = (crate::texwatch::INDEX_PLACED_MAX_COUNT as usize).saturating_sub(texw.placed_index_made as usize);
     let mut popped = 0usize;
+    if !texw.active_root_ranges.is_empty() && budget > 0 {
+        let mut deferred = std::collections::VecDeque::with_capacity(texw.paced_slots.len());
+        while let Some(addr) = texw.paced_slots.pop_front() {
+            if !texw.paced_set.contains(&addr) {
+                continue;
+            }
+            if popped < budget && texw.is_active_root_addr(addr) {
+                texw.paced_set.remove(&addr);
+                uncache.push(addr);
+                retry_slots.push(addr);
+                popped += 1;
+            } else {
+                deferred.push_back(addr);
+            }
+        }
+        texw.paced_slots = deferred;
+    }
     while popped < budget {
         let Some(addr) = texw.paced_slots.pop_front() else { break };
         if texw.paced_set.remove(&addr) {
@@ -644,5 +785,49 @@ mod tests {
 
         be.images.clear();
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn tail_mip_first_selects_packed_128_tail_and_drain_prioritizes_active_root_tables() {
+        let rd_2k = crate::ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 2048,
+            height: 1024,
+            depth_or_array: 1,
+            mips: 12,
+            format: 98,
+            samples: 1,
+            quality: 0,
+            layout: 0,
+            flags: 0,
+        };
+        // 2048 >> 4 == 128, 1024 >> 4 == 64 -> packed <=128x128 tail starts at mip 4.
+        assert_eq!(super::tail_mip_first(&rd_2k, 0), Some(4));
+        assert_eq!(super::tail_mip_first(&rd_2k, 4), None);
+
+        let mut rd_small = rd_2k;
+        rd_small.width = 128;
+        rd_small.height = 64;
+        rd_small.mips = 8;
+        assert!(super::is_packed_tail_sized(&rd_small));
+        assert_eq!(super::tail_mip_first(&rd_small, 0), None);
+
+        // Verify drain_paced_slots drains active_root_ranges ahead of earlier FIFO slots.
+        let mut texw = TexWatch::default();
+        for _ in 0..(crate::texwatch::INDEX_PLACED_MAX_COUNT - 2) {
+            texw.index_placed_record(5, 1);
+        }
+        pace_placed_slot(&mut texw, 0x1000);
+        pace_placed_slot(&mut texw, 0x2000);
+        pace_placed_slot(&mut texw, 0x8020); // inside active root table [0x8000, 0x9000)
+        texw.active_root_ranges.push((0x8000, 0x9000));
+
+        let (mut uncache, mut retry_slots) = (Vec::new(), Vec::new());
+        drain_paced_slots(&mut texw, &mut uncache, &mut retry_slots, 5, true);
+        // Budget was 2: active root slot 0x8020 drains FIRST, followed by FIFO head 0x1000; 0x2000 remains.
+        assert_eq!(retry_slots, vec![0x8020, 0x1000]);
+        assert_eq!(uncache, vec![0x8020, 0x1000]);
+        assert_eq!(texw.paced_slots.iter().copied().collect::<Vec<_>>(), vec![0x2000]);
     }
 }
