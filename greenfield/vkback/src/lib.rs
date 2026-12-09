@@ -136,7 +136,7 @@ struct FillWork {
     lin_off: u64,
     /// Bytes the fill writes (the setup job's size).
     bytes: u64,
-    /// Read from the mapped part of the texture's memory, zeros for the rest (`fill::partial_fill_on`).
+    /// Read from the mapped part of the texture's memory, zeros for the rest.
     partial: bool,
     /// True for sampled textures (`desc.flags & 7 == 0`) created with async queue sharing.
     sampled: bool,
@@ -318,7 +318,6 @@ pub struct VulkanBackend {
     samplers: Vec<vk::Sampler>,
     // objects
     pub(crate) images: HashMap<u64, Img>,
-    graveyard: Vec<Img>,
     /// Objects destroyed once the timeline passes the serial (the last batch that may use them):
     /// images of destroyed resources and their views.
     retired: Vec<(u64, Vec<vk::ImageView>, Option<Img>)>,
@@ -462,8 +461,6 @@ pub struct VulkanBackend {
     /// Our root buffers: the stride table (t255) and a zeroed buffer.
     pub(crate) zero_buf: Option<Buf>,
     pub(crate) strides: Option<Buf>,
-    /// `VKB_DBUF0_SENTINEL`: the old resource descriptor buffer, kept, and its canary (desccheck.rs).
-    sentinel: Option<(Buf, Buf)>,
     pub(crate) buffers: HashMap<u64, (u64, u64)>,
     pub(crate) gone_ids: HashSet<u64>,
     /// slot address -> title address of the buffer view there.
@@ -475,7 +472,6 @@ pub struct VulkanBackend {
     last_vb_floats: u32,
     pub(crate) cb: Option<vk::CommandBuffer>,
     pub(crate) ended: Vec<vk::CommandBuffer>,
-    attach_views: Vec<vk::ImageView>,
     buffer_views: Vec<vk::BufferView>,
     /// Every vkCmd* of the backend's own command buffers: straight to Vulkan, or taped for the recording threads (tape.rs).
     pub(crate) vk: tape::Tape,
@@ -540,8 +536,6 @@ pub struct VulkanBackend {
     pub(crate) probe: Option<pixprobe::Probe>,
     /// Pipelines of the ray-tracing structure builder (boxon-gpu-vk's decision, `Call::PipelineBuilder`).
     pub(crate) builders: HashSet<u64>,
-    /// Compute shader hashes whose pipelines are dropped (VKB_NO_RTBUILD: the structure builder).
-    pub skip_hashes: HashSet<String>,
     cur_seq: u64,
     pub draws: u64,
     /// Live: the GPU clock (100 MHz) for timestamp query results, set before each resolve.
@@ -558,12 +552,10 @@ pub struct VulkanBackend {
     tex_keys: BTreeMap<u64, (frame::texture::TexKey, u64)>,
     /// Live: the description of each GPU-filled texture, kept for its refills.
     fill_info: HashMap<u64, std::sync::Arc<frame::texture::TextureInfo>>,
-    refresh_at: u64,
     pub refreshed: (u64, u64),
     /// Live: the textures filled from title memory that the PE side's write reports mark dirty
-    /// (`texwatch`); only those are filled again (`VKB_TEX_POLL=1`: the old turns at presents).
+    /// (`texwatch`); only those are filled again.
     pub texw: texwatch::TexWatch,
-    tex_poll: bool,
     /// Live: image clears, uploads and GPU fills, recorded here instead of a submit and an idle
     /// wait each; submitted ahead of the next batch (`flush_setup`, `submit`).
     setup: Option<vk::CommandBuffer>,
@@ -576,8 +568,6 @@ pub struct VulkanBackend {
     inflight_temps: Vec<(u64, Vec<Buf>)>,
     /// Live: textures by console tiling (linear, swizzled, XOR host-rendered, other, XOR from title memory) at creation.
     pub tex_tiling: [u64; 5],
-    /// Live: linear textures bound in place over title memory (`VKB_LINEAR_INPLACE=0`: filled).
-    linear_inplace: bool,
     pub tex_in_place: u64,
     /// The pipeline cache (saved under ~/.cache/boxon/vkback, `pipejob`), and when it was last
     /// saved with how many pipelines built then.
@@ -667,14 +657,10 @@ pub struct VulkanBackend {
     pub(crate) clamp_pro: Option<vk::CommandBuffer>,
     /// Direct mode: root UAV VAs bound after `clamp_pro` opened, for selective indirect overlap splitting.
     pub(crate) pro_root_uavs: Vec<u64>,
-    /// Precise: narrow barrier source scopes to the stages that ran since the last barrier (VKB_NARROW=0 off).
-    pub(crate) narrow: bool,
     /// Stages and write accesses of work recorded since the last barrier.
     pub(crate) since: (vk::PipelineStageFlags2, vk::AccessFlags2),
     /// Ops recorded in the current epoch body.
     pub(crate) body_ops: u32,
-    /// Precise: keep one dynamic-rendering pass across consecutive draws to the same targets (VKB_MERGE_PASS=0 off).
-    pub(crate) merge_pass: bool,
     pub(crate) pass_open: Option<(Vec<TargetRef>, Option<TargetRef>, vk::Extent2D)>,
     pub(crate) bound: (vk::CommandBuffer, [vk::Pipeline; 2], [vk::PipelineLayout; 2]),
     pub(crate) marks_on: bool,
@@ -685,11 +671,6 @@ pub struct VulkanBackend {
     /// gpuprof.rs: the profiled frame's indirect ops (pipeline, scratch slot offset, kind code), so
     /// the report can give the clamped argument sizes per pipeline.
     prof_indirect: Vec<(u64, u64, u32)>,
-    /// The per-format clear value conversion (clear.rs `color_value`) on; `VKB_CLEAR_CONVERT=0` turns it
-    /// off (A/B; s1 switched it within one run through a `<shot>.convert` trigger since removed).
-    /// Owner: correctness/sentinel agent. Removed once a run on main with it on has shown nothing
-    /// that needs the float bits back (the c5/c5b losses were a build confound, correctness.md).
-    pub clear_convert: bool,
     pub sync_stats: SyncStats,
     pub(crate) rtas: rtas::RtasPool,
     accel_fn: Option<ash::khr::acceleration_structure::Device>,
@@ -800,7 +781,6 @@ impl VulkanBackend {
                 inflight: vec![],
                 samplers,
                 images: HashMap::new(),
-                graveyard: vec![],
                 retired: vec![],
                 attach_cache: HashMap::new(),
                 arena: Default::default(),
@@ -874,7 +854,6 @@ impl VulkanBackend {
                 min_lod_views: 0,
                 zero_buf: None,
                 strides: None,
-                sentinel: None,
                 buffers: HashMap::new(),
                 gone_ids: HashSet::new(),
                 view_addr: Default::default(),
@@ -885,7 +864,6 @@ impl VulkanBackend {
                 last_vb_floats: 0,
                 cb: None,
                 ended: vec![],
-                attach_views: vec![],
                 buffer_views: vec![],
                 vk,
                 signatures: HashMap::new(),
@@ -942,9 +920,7 @@ impl VulkanBackend {
                 live: false,
                 tex_keys: BTreeMap::new(),
                 fill_info: HashMap::new(),
-                refresh_at: 0,
                 texw: Default::default(),
-                tex_poll: crate::envc!("VKB_TEX_POLL").is_ok_and(|v| v == "1"),
                 setup: None,
                 setup_ops: 0,
                 setup_temps: vec![],
@@ -952,7 +928,6 @@ impl VulkanBackend {
                 setup_bytes: 0,
                 inflight_temps: vec![],
                 tex_tiling: [0; 5],
-                linear_inplace: crate::envc!("VKB_LINEAR_INPLACE").map_or(true, |v| v != "0"),
                 tex_in_place: 0,
                 pcache: vk::PipelineCache::null(),
                 pcache_path: None,
@@ -968,7 +943,6 @@ impl VulkanBackend {
                 sstore: Default::default(),
                 pipe_stats: (0, 0),
                 refreshed: (0, 0),
-                skip_hashes: HashSet::new(),
                 builders: HashSet::default(),
                 prof: Default::default(),
                 hot_counts: Default::default(),
@@ -1003,17 +977,14 @@ impl VulkanBackend {
                 epoch_clamps: vec![],
                 clamp_pro: None,
                 pro_root_uavs: Vec::new(),
-                narrow: crate::envc!("VKB_NARROW").map_or(true, |v| v != "0"),
                 since: (vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE),
                 body_ops: 0,
-                merge_pass: crate::envc!("VKB_MERGE_PASS").map_or(true, |v| v != "0"),
                 pass_open: None,
                 bound: (vk::CommandBuffer::null(), [vk::Pipeline::null(); 2], [vk::PipelineLayout::null(); 2]),
                 marks_on: crate::envc!("VKB_MARKS").map_or(true, |v| v != "0"),
                 mark_tags: vec![],
                 prof_tags: gpuprof::ProfTags::default(),
                 prof_indirect: vec![],
-                clear_convert: crate::envc!("VKB_CLEAR_CONVERT").map_or(true, |v| v != "0"),
                 sync_stats: SyncStats::default(),
                 rtas,
                 accel_fn,
@@ -1059,8 +1030,7 @@ impl VulkanBackend {
         // Device-local: entries are written in command order through the staging copies (a CPU write would race recorded ops).
         let st = self.d.buffer(SLOT_STRIDES_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST, false)?;
         self.one_shot_timed(|cb| unsafe { self.vk.cmd_fill_buffer(cb, st.buf, 0, vk::WHOLE_SIZE, 0) })?;
-        let bar = crate::envc!("VKB_ROOT_VRAM").map_or(true, |v| v != "0");
-        let scratch = (bar.then(|| self.d.buffer_bar(SCRATCH_SLOTS * 64, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER).ok()).flatten()).map_or_else(|| self.d.buffer(SCRATCH_SLOTS * 64, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER, true), Ok)?;
+        let scratch = self.d.buffer_bar(SCRATCH_SLOTS * 64, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER).or_else(|_| self.d.buffer(SCRATCH_SLOTS * 64, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER, true))?;
         self.scratch = Some(scratch);
         unsafe {
             let code: Vec<u32> = include_bytes!(concat!(env!("OUT_DIR"), "/clamp.spv")).chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
@@ -1296,7 +1266,6 @@ impl VulkanBackend {
     /// `d` under label `k`; `end` (profile clock, `tick::Tick::ns`) when it is one span of this thread
     /// that just ended; its own time is `lat::own_time`.
     fn pf_span_n(&self, k: &'static str, d: std::time::Duration, end: Option<u64>, count: u64) {
-        crate::selfread::attribute(k);
         let own = end.map_or(std::time::Duration::ZERO, |end| crate::lat::own_time(&mut self.prof_open.borrow_mut(), end, d));
         let mut p = self.prof.borrow_mut();
         // Few labels (about 80): a linear scan by address beats hashing the text; a hit moves one
@@ -1831,11 +1800,6 @@ impl VulkanBackend {
             }
             return;
         }
-        let canary = if desccheck::sentinel_on() {
-            self.sentinel_prepare().map_err(|e| self.note("dbuf0 sentinel not made", || e)).ok()
-        } else {
-            None
-        };
         let old0 = std::mem::replace(&mut self.dbuf0, b0);
         let old1 = std::mem::replace(&mut self.dbuf1, b1);
         let olds = self.strides.replace(bs).unwrap();
@@ -1862,17 +1826,8 @@ impl VulkanBackend {
             // (`wait_gpu` above) and no command names them yet.
             unsafe { std::ptr::copy_nonoverlapping(w.data.as_ptr(), ptr.add(w.off as usize), w.len as usize) };
         }
-        match canary {
-            Some(c) => {
-                self.sentinel = Some((old0, c));
-                self.d.free_buf(old1);
-                self.d.free_buf(olds);
-            }
-            None => {
-                for b in [old0, old1, olds] {
-                    self.d.free_buf(b);
-                }
-            }
+        for b in [old0, old1, olds] {
+            self.d.free_buf(b);
         }
         self.direct = true;
         self.desc_ctx_reset();
@@ -2491,7 +2446,6 @@ impl Backend for VulkanBackend {
         // An image goes with its views (a new image may get the same handle), once the GPU is past
         // the last batch that may use them. Descriptors written earlier may still name the views,
         // but the title no longer reads a destroyed resource through them (as on D3D12).
-        // `VKB_KEEP_DESTROYED=1`: keep them all, as before.
         if let Some(img) = self.images.remove(&id) {
             let mut views = self.take_views(img.image);
             let indexed = self.attach_of.remove(&img.image);
@@ -2500,13 +2454,7 @@ impl Backend for VulkanBackend {
                 _ => self.attach_cache.keys().filter(|k| k.0.image == img.image).copied().collect(),
             };
             views.extend(akeys.iter().filter_map(|k| self.attach_cache.remove(k)));
-            static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            if *KEEP.get_or_init(|| crate::envc!("VKB_KEEP_DESTROYED").is_ok_and(|v| v == "1")) {
-                self.attach_views.extend(views);
-                self.graveyard.push(img);
-            } else {
-                self.retire_image(img, views, "image destroyed or superseded while descriptors show it");
-            }
+            self.retire_image(img, views, "image destroyed or superseded while descriptors show it");
         }
         if self.texw.watched(id) {
             self.texw.remove(id);
@@ -3193,9 +3141,6 @@ impl Drop for VulkanBackend {
             for v in self.buffer_views.drain(..) {
                 self.d.dev.destroy_buffer_view(v, None);
             }
-            for v in self.attach_views.drain(..) {
-                self.d.dev.destroy_image_view(v, None);
-            }
             self.attach_of.clear();
             for (_, v) in self.attach_cache.drain() {
                 self.d.dev.destroy_image_view(v, None);
@@ -3208,10 +3153,6 @@ impl Drop for VulkanBackend {
                     self.d.dev.destroy_image(i.image, None);
                     self.d.dev.free_memory(i.mem, None);
                 }
-            }
-            for i in self.graveyard.drain(..) {
-                self.d.dev.destroy_image(i.image, None);
-                self.d.dev.free_memory(i.mem, None);
             }
             self.views_of.clear();
             for (_, v) in self.views.drain() {
@@ -3242,10 +3183,6 @@ impl Drop for VulkanBackend {
                 self.d.free_buf(b);
             }
             self.d.free_buf(std::mem::replace(&mut self.dbuf0, Buf { buf: vk::Buffer::null(), mem: vk::DeviceMemory::null(), ptr: std::ptr::null_mut(), size: 0, addr: 0 }));
-            if let Some((old0, canary)) = self.sentinel.take() {
-                self.d.free_buf(old0);
-                self.d.free_buf(canary);
-            }
             if let Some(m) = &self.d.keep {
                 m.set_reader_timeline(vk::Semaphore::null()); m.set_async_reader_timeline(vk::Semaphore::null());
             }

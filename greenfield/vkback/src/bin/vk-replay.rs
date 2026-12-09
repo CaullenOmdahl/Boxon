@@ -96,29 +96,6 @@ fn main() {
     );
     let heap_slots = std::env::var("VKB_HEAP_SLOTS").ok().and_then(|v| v.parse().ok()).unwrap_or(1_245_184);
     let cfg = Config { tools, capture: folder.clone(), shaders, skip_upload: refs.iter().copied().collect(), heap_slots, heap_addrs: scan.objects.iter().filter(|o| matches!(o.kind, frame::objects::Kind::Heap { .. })).filter_map(|o| o.addresses.first().map(|a| (o.id, *a))).collect() };
-    if let Ok(h) = std::env::var("VKB_TEST_SHADER") {
-        let idx = scan.objects.shaders.iter().position(|s| s.hash.iter().map(|b| format!("{b:02x}")).collect::<String>() == h).expect("shader hash") as u32;
-        let tools = &cfg.tools;
-        let st = &cfg.shaders[idx as usize];
-        tools.prepare(&[st.clone()]);
-        let mut be = VulkanBackend::new(cfg).unwrap();
-        for g in [(1, 1, 1), (1, 1, 1)] {
-            println!("test dispatch {g:?}: {:?} ms", be.test_dispatch(idx, g));
-        }
-        for (k, v) in &be.issues { println!("  issue {} {k}", v.n); }
-        return;
-    }
-    // Event decoding alone (a backend that does nothing): the replay-only floor of record+submit.
-    if std::env::var("VKB_NOP_TIMING").is_ok() {
-        struct Nop;
-        impl frame::backend::Backend for Nop {}
-        let mut r2 = Replayer::new(scan).unwrap();
-        let t = std::time::Instant::now();
-        for p in (if first > 0 { first } else { present })..=present {
-            r2.run(p - 1, &mut Nop);
-        }
-        println!("timing: decode only (no-op backend) {:.2} s", t.elapsed().as_secs_f64());
-    }
     // Dry run: which title memory do the lists use?
     let t_col = std::time::Instant::now();
     let addr = frame::addr::AddrIndex::new(scan, rep.snapshot_ranges.clone(), present - 1);
@@ -131,10 +108,6 @@ fn main() {
     let ranges = vkback::tmem::merge(&col.ranges);
     let total: u64 = ranges.iter().map(|r| r.1 - r.0).sum();
     println!("memory: {} ranges, {} MiB ({} addresses without a resource), first submit seq {:?}", ranges.len(), total >> 20, col.unsized_addresses, col.first_submit_seq);
-    if let Ok(v) = std::env::var("VKB_PROBE") {
-        let a = u64::from_str_radix(v.trim_start_matches("0x"), 16).unwrap();
-        println!("probe {a:#x}: in merged ranges {:?}; in raw {:?}", ranges.iter().find(|r| r.0 <= a && a < r.1), col_ranges.iter().find(|r| r.0 <= a && a < r.0 + r.1.max(1)));
-    }
     {
         let wanted: Vec<(String, String)> = col.pipelines.iter().flat_map(|p| p.shaders.iter().map(|(_, i)| cfg.shaders[*i as usize].clone())).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
         let t = std::time::Instant::now();
@@ -162,27 +135,18 @@ fn main() {
     let t = std::time::Instant::now();
     let (wb, wn) = tm.collect_writes(scan, seq, to_seq).unwrap();
     println!("CPU writes after the restore: {wn} events, {} MiB, collected in {:.1} s", wb >> 20, t.elapsed().as_secs_f64());
-    if std::env::var("VKB_PREAPPLY").is_ok() {
-        println!("pre-applied {} MiB of CPU writes (end-of-present state)", tm.apply_until(u64::MAX) >> 20);
-    }
     eprintln!("[stage] restored");
     let mut be = VulkanBackend::with_dev(cfg, dev, Some(tm)).unwrap();
-    if std::env::var("VKB_NO_RTBUILD").is_ok() {
-        // As the D3D12 path with the structure builder off: its dispatches are dropped.
-        let o = std::process::Command::new(concat!(env!("CARGO_MANIFEST_DIR"), "/translate/target/release/translate-dir")).arg("--spilled").arg(&containers).output().unwrap();
-        be.skip_hashes = String::from_utf8_lossy(&o.stdout).lines().map(|l| l.trim().to_string()).collect();
-        println!("structure builder off: {} compute shaders", be.skip_hashes.len());
-    }
     // Title-memory textures: one restore pass over the capture for all of them (the lazy path walks
     // memory.bin and events.bin once per texture, about 140 ms each). Same pages, same sequence number,
-    // so the same bytes. VKB_TEX_LAZY=1 keeps the per-texture path.
+    // so the same bytes.
     let tex_ranges: Vec<(u64, u64)> = prov
         .textures
         .values()
         .filter_map(|i| match i.source { frame::texture::Source::TitleMemory { address, tiled_bytes } => Some((address, tiled_bytes)), _ => None })
         .collect();
     let tex_bytes: u64 = tex_ranges.iter().map(|r| r.1).sum();
-    let pre = if std::env::var("VKB_TEX_LAZY").is_err() && tex_bytes < (1 << 30) {
+    let pre = if tex_bytes < (1 << 30) {
         let t = std::time::Instant::now();
         let m = frame::memrestore::restore_ranges(scan, &tex_ranges, prov.contents_seq).ok();
         println!("timing: texture memory prefetch {} textures, {} MiB tiled, {:.2} s", tex_ranges.len(), tex_bytes >> 20, t.elapsed().as_secs_f64());

@@ -8,7 +8,7 @@ impl VulkanBackend {
         // Past the VRAM line, a texture filled from title memory goes to GTT (`texture_place`, srclife.rs); taken here
         // so no other image takes it.
         let gtt_wanted = std::mem::take(&mut self.life.next_in_gtt);
-        if let Some(k) = key.filter(|_| self.live && self.linear_inplace) {
+        if let Some(k) = key.filter(|_| self.live) {
             let t0 = crate::tick::Tick::now();
             let made = self.make_linear_in_place(desc, k)?;
             self.pf("img:  linear in place (try)", t0);

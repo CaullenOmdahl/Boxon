@@ -1079,27 +1079,16 @@ pub(crate) extern "system" fn create_at_address(
 
 
 
-/// Whether words 1 and 13 of a placed view's resource description, the
-/// filler of its layout, are kept in what tells textures and view shapes
-/// apart (`BOXON_PLACED_FILLER=1`, as before; off by default). See
-/// [`without_filler`].
-pub(crate) fn placed_filler_kept() -> bool {
-    static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *KEPT.get_or_init(|| boxon_core::env::var_os("BOXON_PLACED_FILLER").is_some_and(|v| v == "1"))
-}
-
 /// A resource description `desc` (as words) without the filler of its
-/// layout, unless [`placed_filler_kept`]. Words 1 and 13 are the padding
-/// after the dimension and at the end: the title leaves there what its
-/// stack held, and two views of one texture that differed only in them
-/// each got a resource and a host copy of their own, on a card that fills
-/// at world entry. They are not part of what a texture is.
+/// layout. Words 1 and 13 are the padding after the dimension and at the
+/// end: the title leaves there what its stack held, and two views of one
+/// texture that differed only in them each got a resource and a host copy
+/// of their own, on a card that fills at world entry. They are not part
+/// of what a texture is.
 pub(crate) fn without_filler(desc: &[u32; 14]) -> [u32; 14] {
     let mut key = *desc;
-    if !placed_filler_kept() {
-        key[1] = 0;
-        key[13] = 0;
-    }
+    key[1] = 0;
+    key[13] = 0;
     key
 }
 

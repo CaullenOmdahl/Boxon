@@ -187,7 +187,6 @@ impl Live {
                 let count = a.u32();
                 let groups = a.bytes().unwrap_or(&[]);
                 let n = (groups.len() / 16).min(count as usize);
-                let no_present_call = no_present_call_setting();
                 for i in 0..n {
                     let kind = frame::rd::u32_at(groups, i * 16);
                     let b = a.bytes().unwrap_or(&[]);
@@ -196,7 +195,7 @@ impl Live {
                             for chunk in b.chunks_exact(64) {
                                 let resource = frame::rd::u64_at(chunk, 24);
                                 self.obj(resource, seq);
-                                if frame::rd::u32_at(chunk, 20) == 31 && no_present_call {
+                                if frame::rd::u32_at(chunk, 20) == 31 {
                                     self.present_hint = Some(resource);
                                     if !self.present_planes.contains(&resource) {
                                         self.present_planes.push(resource);

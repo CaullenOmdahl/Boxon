@@ -43,8 +43,6 @@ pub static FRAME_IO: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::ato
 pub(crate) static FRAME_SYNC_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[cfg(all(windows, feature = "vklive"))]
 mod maporder;
-#[cfg(all(windows, feature = "vklive"))]
-mod deserialize;
 
 /// boxon-hle (its input poll thread): hotkey `vk` (a Windows virtual-key code, F1-F12) went down; vkback
 /// maps it to an action (greenfield/vkback hotkey.rs). Nothing without vkback live.
@@ -105,8 +103,6 @@ mod cores;
 pub mod shader_cache;
 pub mod signature;
 mod switch;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod ab;
 pub mod timeline;
 #[cfg(windows)]
 pub mod titlewrite;
@@ -139,12 +135,6 @@ pub(crate) fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
-/// Whether `switch` is on now, if it is one of those `BOXON_AB` turns on and
-/// off while the title runs (`ab`).
-#[cfg(all(windows, feature = "diagnostics"))]
-pub fn switched(switch: &str) -> Option<bool> {
-    ab::pick(switch)
-}
 
 /// boxon-hle (xmem's page remaps): `n` more of counter `which` on the vkback stats line
 /// (0 page ops asked, 1 of them the page already there and skipped, 2 CopyPageMappings calls,

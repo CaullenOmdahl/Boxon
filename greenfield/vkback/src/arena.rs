@@ -8,17 +8,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static AUTO_VRAM: AtomicU64 = AtomicU64::new(0);
 static AUTO_BLOCK: AtomicU64 = AtomicU64::new(256 << 20);
 static MAX_ALLOC_COUNT: AtomicU64 = AtomicU64::new(4096);
-static ENV_BLOCK: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-
-fn env_block() -> Option<u64> {
-    *ENV_BLOCK.get_or_init(|| {
-        crate::envc!("VKB_ARENA_BLOCK_MB")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .filter(|&m| m >= 4)
-            .map(|m| m << 20)
-    })
-}
 
 /// Computes the default target-pool arena block size in bytes from total device-local VRAM:
 /// 32 MiB for <= 8 GiB, 64 MiB for < 12 GiB, 128 MiB for 12–18 GiB (#194), and 256 MiB for > 18 GiB (or unknown 0).
@@ -56,36 +45,28 @@ pub(crate) fn detected_vram_bytes() -> u64 {
 }
 
 /// Configures the automatic arena block sizes from detected physical-device VRAM and
-/// `VkPhysicalDeviceLimits::maxMemoryAllocationCount` when `VKB_ARENA_BLOCK_MB` is unset.
+/// `VkPhysicalDeviceLimits::maxMemoryAllocationCount`.
 pub fn init_device_limits(vram_bytes: u64, max_memory_allocation_count: u32) {
     AUTO_VRAM.store(vram_bytes, Ordering::Relaxed);
     AUTO_BLOCK.store(auto_block_bytes(vram_bytes), Ordering::Relaxed);
     MAX_ALLOC_COUNT.store(u64::from(max_memory_allocation_count.max(1)), Ordering::Relaxed);
 }
 
-/// Configures the automatic arena block size from detected physical-device VRAM when
-/// `VKB_ARENA_BLOCK_MB` is not overriding it.
+/// Configures the automatic arena block size from detected physical-device VRAM.
 #[allow(dead_code)]
 pub fn init_block_for_vram(vram_bytes: u64) {
     init_device_limits(vram_bytes, 4096);
 }
 
 /// Size of one target-pool block; images larger than a quarter of it get memory of their own.
-/// Defaults to 32 MiB on <= 8 GiB VRAM GPUs, 64 MiB on < 12 GiB, 256 MiB on >= 12 GiB;
-/// `VKB_ARENA_BLOCK_MB` overrides it.
+/// Defaults to 32 MiB on <= 8 GiB VRAM GPUs, 64 MiB on < 12 GiB, 128 MiB on 12-18 GiB, and 256 MiB on > 18 GiB.
 pub fn block() -> u64 {
-    if let Some(b) = env_block() {
-        return b;
-    }
     AUTO_BLOCK.load(Ordering::Relaxed)
 }
 
-/// Size of one block for the streamed-texture pool (`32-64 MiB` unless `VKB_ARENA_BLOCK_MB`
-/// overrides it or active blocks reach 25% of `maxMemoryAllocationCount`).
+/// Size of one block for the streamed-texture pool (`16-64 MiB` unless active blocks reach 25% of
+/// `maxMemoryAllocationCount`).
 pub fn streamed_block(active_blocks: usize) -> u64 {
-    if let Some(b) = env_block() {
-        return b;
-    }
     streamed_block_bytes(
         AUTO_VRAM.load(Ordering::Relaxed),
         active_blocks,

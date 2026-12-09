@@ -547,12 +547,12 @@ fn adjacent_binds_merge_into_one() {
     let (queued, sent) = (s1.binds_queued - s0.binds_queued, s1.binds_sent - s0.binds_sent);
     println!("  128 pool views: {queued} binds queued, {sent} sent");
     assert_eq!(queued, 128);
-    if std::env::var_os("UMEM_BIND_MERGE").is_none_or(|v| v != "0") { assert_eq!(sent, 1 + 64, "a merged into one, b not at all"); }
+    assert_eq!(sent, 1 + 64, "a merged into one, b not at all");
     for i in 0..64usize { h.mem.unview(a + i * 64 * KIB as usize, 64 * KIB).unwrap(); }
     h.fill(scratch, 4096, 0);
     let s2 = h.mem.stats();
     println!("  64 unviews: {} queued, {} sent", s2.binds_queued - s1.binds_queued, s2.binds_sent - s1.binds_sent);
-    if std::env::var_os("UMEM_BIND_MERGE").is_none_or(|v| v != "0") { assert_eq!(s2.binds_sent - s1.binds_sent, 1); }
+    assert_eq!(s2.binds_sent - s1.binds_sent, 1);
     assert!(h.mem.gpu_address_of(a).is_none());
     h.copy(b + 5 * 64 * KIB as usize, scratch, 4096);
     unsafe { assert_eq!(rd(scratch + 4), 0xB005) };

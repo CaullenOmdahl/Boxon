@@ -102,59 +102,6 @@ impl Bound {
     }
 }
 
-/// `VKB_DBUF0_SENTINEL` (debug, default off; `1` = on). Owner: cmdpool-2. Reason: the m2 read landed
-/// in the old `dbuf0` range, which `use_direct_descriptors` frees at startup (after the move to BAR,
-/// RADV hands the range to command-buffer upload buffers, and with the pool trim it has holes). On:
-/// the old buffer is kept at its address for the whole run, and its storage bindings (3 storage
-/// texel, 4/5 storage buffer: every slot) point at one 64 KiB host-visible canary buffer. A shader
-/// that runs with the old base (or base 0, the same address) then reads the old null descriptors
-/// instead of faulting, and any write it makes through a storage binding lands in the canary;
-/// `sentinel_check` (once a second, renderer) notes the first changed word and counts hits. Read-only
-/// bindings cannot show a read. Costs the old buffer's VRAM (384 MiB on RADV gfx12). Removal: once
-/// the m2 loss is explained.
-pub(crate) fn sentinel_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::envc!("VKB_DBUF0_SENTINEL").is_ok_and(|v| v.trim() == "1"))
-}
-
-/// Bytes of the canary buffer.
-const CANARY: u64 = 64 << 10;
-
-impl crate::VulkanBackend {
-    /// `use_direct_descriptors`, before the swap (`self.dbuf0` is still the old buffer, its contents
-    /// already copied to the new one): points the old buffer's storage bindings at a fresh canary.
-    /// Then the caller keeps the old buffer in `sentinel` instead of freeing it.
-    pub(crate) fn sentinel_prepare(&mut self) -> Result<crate::dev::Buf, String> {
-        let canary = self.d.buffer(CANARY, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER, true)?;
-        unsafe { std::ptr::write_bytes(canary.ptr, 0, CANARY as usize) };
-        let counts = crate::desc_counts(self.cfg.heap_slots);
-        for b in [3u32, 4, 5] {
-            let fmt = if b == 3 { vk::Format::R32_UINT } else { vk::Format::UNDEFINED };
-            let range = if b == 3 { CANARY / 4 } else { CANARY };
-            let blob = self.buf_blob(b, canary.addr, range, fmt);
-            if let Err(e) = self.fill_array(b, counts[b as usize], &blob) {
-                self.d.free_buf(canary);
-                return Err(e);
-            }
-        }
-        eprintln!("vkback: dbuf0 sentinel: old resource descriptor buffer kept at {:#x} (+{:#x}), storage bindings -> canary {:#x}", self.dbuf0.addr, self.dbuf0.size, canary.addr);
-        Ok(canary)
-    }
-
-    /// Once a second (renderer): whether the GPU wrote the canary since the last look. A hit is
-    /// noted with its first changed word, then the canary is cleared to count the next one.
-    pub(crate) fn sentinel_check(&mut self) {
-        let Some((_, canary)) = &self.sentinel else { return };
-        let words = unsafe { std::slice::from_raw_parts(canary.ptr as *const u32, (CANARY / 4) as usize) };
-        let Some(i) = words.iter().position(|w| *w != 0) else { return };
-        let (w, n) = (words[i], words.iter().filter(|w| **w != 0).count());
-        unsafe { std::ptr::write_bytes(canary.ptr, 0, CANARY as usize) };
-        let serial = self.serial;
-        umem::loud::invariant("GPU wrote through the old descriptor base (dbuf0 sentinel canary)", || format!("vkback: first changed word {i} = {w:#x}, {n} words changed, serial {serial}"));
-        self.note("GPU wrote through the old descriptor base (dbuf0 sentinel canary)", || format!("first changed word {i} = {w:#x}, {n} words changed, serial {serial}"));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

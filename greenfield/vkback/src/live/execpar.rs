@@ -277,8 +277,6 @@ struct BackendSnap<'a> {
     dbuf_addrs: [vk::DeviceAddress; 2],
     mem_base: u32,
     has_m5: bool,
-    merge_pass: bool,
-    clear_convert: bool,
     skip_rr: bool,
     slab_targets: &'a [PreTargetCall],
     slab_clears: &'a [PreClearCall],
@@ -380,7 +378,6 @@ impl Live {
             && self.be.live
             && self.be.direct
             && self.be.precise
-            && self.be.narrow
             && self.be.batch
             && !self.be.qstats
             && self.be.submitter.is_some()
@@ -923,7 +920,6 @@ impl Live {
         }
 
         let skip_rr = skip_rr_setting();
-        let no_present_call = no_present_call_setting();
         let entry_sync = *carry;
         let mut sim_carry = entry_sync;
         let mut sim_need_barrier = true;
@@ -976,22 +972,20 @@ impl Live {
             let e = Entry::from_u16(c.entry).unwrap();
             match e {
                 Entry::BarrierGroupsFull => {
-                    if no_present_call {
-                        let mut a = frame::rd::Rd::new(cl.args(c));
-                        let count = a.u32();
-                        let groups = a.bytes().unwrap_or(&[]);
-                        let n = (groups.len() / 16).min(count as usize);
-                        for i in 0..n {
-                            let kind = frame::rd::u32_at(groups, i * 16);
-                            let b = a.bytes().unwrap_or(&[]);
-                            if kind == 1 {
-                                for chunk in b.chunks_exact(64) {
-                                    if frame::rd::u32_at(chunk, 20) == 31 {
-                                        let resource = frame::rd::u64_at(chunk, 24);
-                                        self.present_hint = Some(resource);
-                                        if !self.present_planes.contains(&resource) {
-                                            self.present_planes.push(resource);
-                                        }
+                    let mut a = frame::rd::Rd::new(cl.args(c));
+                    let count = a.u32();
+                    let groups = a.bytes().unwrap_or(&[]);
+                    let n = (groups.len() / 16).min(count as usize);
+                    for i in 0..n {
+                        let kind = frame::rd::u32_at(groups, i * 16);
+                        let b = a.bytes().unwrap_or(&[]);
+                        if kind == 1 {
+                            for chunk in b.chunks_exact(64) {
+                                if frame::rd::u32_at(chunk, 20) == 31 {
+                                    let resource = frame::rd::u64_at(chunk, 24);
+                                    self.present_hint = Some(resource);
+                                    if !self.present_planes.contains(&resource) {
+                                        self.present_planes.push(resource);
                                     }
                                 }
                             }
@@ -1289,8 +1283,6 @@ impl Live {
             dbuf_addrs: [self.be.dbuf0.addr, self.be.dbuf1.addr],
             mem_base: self.be.mem_base,
             has_m5: self.be.d.m5.is_some(),
-            merge_pass: self.be.merge_pass,
-            clear_convert: self.be.clear_convert,
             skip_rr: skip_rr_setting(),
             slab_targets: &slabs.targets,
             slab_clears: &slabs.clears,

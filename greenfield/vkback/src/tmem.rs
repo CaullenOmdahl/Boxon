@@ -61,8 +61,7 @@ impl TitleMemory {
             let g: Vec<(u64, u64)> = group.iter().map(|&(s, e)| (s, e - s)).collect();
             let sparse = frame::memrestore::restore_ranges(scan, &g, upto_seq).map_err(|e| e.to_string())?;
             for &(s, e) in &group {
-                let kind = match std::env::var("VKB_TITLE_KIND").as_deref() { Ok("gttwc") => Kind::GttWriteCombined, Ok("gttc") => Kind::GttCached, _ => Kind::Vram };
-                let b = self.m.commit(kind, s as usize, e - s).map_err(|er| format!("commit {s:#x}+{:#x}: {er:?}", e - s))?;
+                let b = self.m.commit(Kind::Vram, s as usize, e - s).map_err(|er| format!("commit {s:#x}+{:#x}: {er:?}", e - s))?;
                 // Vram is write-combined: write forward in 1 MiB chunks.
                 let mut buf = vec![0u8; 1 << 20];
                 let mut a = s;

@@ -87,29 +87,23 @@ impl SyncScopes {
     }
 
     /// Flushes accumulated scopes targeting `dst_stage`, narrowing destination access masks when
-    /// `narrow` is active and `dst_stage` is narrower than `ALL_COMMANDS`.
+    /// `dst_stage` is narrower than `ALL_COMMANDS`.
     #[inline]
     pub fn step_for(
         &mut self,
         since: &mut StageScope,
-        narrow: bool,
         dst_stage: vk::PipelineStageFlags2,
     ) -> (vk::MemoryBarrier2<'static>, bool) {
-        let raw = self.take_all(since);
-        let (src, acc) = if narrow {
-            raw
-        } else {
-            (vk::PipelineStageFlags2::ALL_COMMANDS, vk::AccessFlags2::MEMORY_WRITE | vk::AccessFlags2::MEMORY_READ)
-        };
-        let is_narrow = narrow && !src.intersects(vk::PipelineStageFlags2::ALL_GRAPHICS | vk::PipelineStageFlags2::ALL_COMMANDS);
-        let mut dst_acc = if narrow && dst_stage == vk::PipelineStageFlags2::COMPUTE_SHADER {
+        let (src, acc) = self.take_all(since);
+        let is_narrow = !src.intersects(vk::PipelineStageFlags2::ALL_GRAPHICS | vk::PipelineStageFlags2::ALL_COMMANDS);
+        let mut dst_acc = if dst_stage == vk::PipelineStageFlags2::COMPUTE_SHADER {
             vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE | vk::AccessFlags2::UNIFORM_READ
-        } else if narrow && dst_stage == vk::PipelineStageFlags2::ALL_TRANSFER {
+        } else if dst_stage == vk::PipelineStageFlags2::ALL_TRANSFER {
             vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE
         } else {
             vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE | vk::AccessFlags2::INDIRECT_COMMAND_READ
         };
-        if !narrow || acc.contains(vk::AccessFlags2::TRANSFER_WRITE) {
+        if acc.contains(vk::AccessFlags2::TRANSFER_WRITE) {
             dst_acc |= vk::AccessFlags2::DESCRIPTOR_BUFFER_READ_EXT;
         }
         let b = vk::MemoryBarrier2::default()
@@ -121,8 +115,8 @@ impl SyncScopes {
     }
 
     #[inline]
-    pub fn step_all(&mut self, since: &mut StageScope, narrow: bool) -> (vk::MemoryBarrier2<'static>, bool) {
-        self.step_for(since, narrow, vk::PipelineStageFlags2::ALL_COMMANDS)
+    pub fn step_all(&mut self, since: &mut StageScope) -> (vk::MemoryBarrier2<'static>, bool) {
+        self.step_for(since, vk::PipelineStageFlags2::ALL_COMMANDS)
     }
 }
 
@@ -148,7 +142,7 @@ impl VulkanBackend {
 
     /// A barrier from everything recorded since the last one to every later command.
     pub(crate) fn barrier_since(&mut self, cb: vk::CommandBuffer) {
-        let (b, is_narrow) = self.sync_stats.pending.step_all(&mut self.since, self.narrow);
+        let (b, is_narrow) = self.sync_stats.pending.step_all(&mut self.since);
         if is_narrow {
             self.sync_stats.narrow_barriers += 1;
         }
@@ -187,32 +181,27 @@ impl VulkanBackend {
                 cb = self.flush_epoch(cb);
             }
         }
-        if self.narrow {
-            let mut b = None;
-            // INVARIANT (#196): `INDIRECT_CLASS` runs the compute clamp prologue before issuing the
-            // draw/dispatch; route it to `step_to_cs` (just like `"op: dispatch"`) rather than
-            // falling into `_` (`ALL_COMMANDS` + `end_pass()`).
-            match class {
-                "op: dispatch" | crate::INDIRECT_CLASS if !self.sync_stats.pending.to_cs.0.is_empty() => {
-                    b = self.sync_stats.pending.step_to_cs(&mut self.since);
-                }
-                "op: draw" if !self.sync_stats.pending.to_gfx.0.is_empty() => {
-                    b = self.sync_stats.pending.step_to_gfx(&mut self.since);
-                }
-                "op: dispatch" | "op: draw" | crate::INDIRECT_CLASS => {}
-                _ if self.sync_stats.pending.any() => {
-                    self.end_pass(cb);
-                    self.barrier_since(cb);
-                }
-                _ => {}
+        let mut b = None;
+        // INVARIANT (#196): `INDIRECT_CLASS` runs the compute clamp prologue before issuing the
+        // draw/dispatch; route it to `step_to_cs` (just like `"op: dispatch"`) rather than
+        // falling into `_` (`ALL_COMMANDS` + `end_pass()`).
+        match class {
+            "op: dispatch" | crate::INDIRECT_CLASS if !self.sync_stats.pending.to_cs.0.is_empty() => {
+                b = self.sync_stats.pending.step_to_cs(&mut self.since);
             }
-            if let Some(bar) = b {
+            "op: draw" if !self.sync_stats.pending.to_gfx.0.is_empty() => {
+                b = self.sync_stats.pending.step_to_gfx(&mut self.since);
+            }
+            "op: dispatch" | "op: draw" | crate::INDIRECT_CLASS => {}
+            _ if self.sync_stats.pending.any() => {
                 self.end_pass(cb);
-                self.emit_narrow_barrier(cb, bar);
+                self.barrier_since(cb);
             }
-        } else if self.sync_stats.pending.any() {
+            _ => {}
+        }
+        if let Some(bar) = b {
             self.end_pass(cb);
-            self.barrier_since(cb);
+            self.emit_narrow_barrier(cb, bar);
         }
         if !self.pending.is_empty() {
             let total: u64 = self.pending.iter().map(|w| u64::from(w.len)).sum();
@@ -250,7 +239,7 @@ impl VulkanBackend {
             _ => {}
         }
         let atts = &atts[..n_atts];
-        let continuing = class == "op: draw" && self.merge_pass && self.same_pass();
+        let continuing = class == "op: draw" && self.same_pass();
         if continuing {
             // Same pass: Vulkan keeps primitive order for attachment writes, as D3D12 does.
             self.sync_stats.merged_draws += 1;
@@ -258,20 +247,15 @@ impl VulkanBackend {
             self.sync_stats.attachment_barriers += 1;
             self.att_written.clear();
             self.end_pass(cb);
-            if self.narrow {
-                // Attachment to attachment (draws, clears): only the graphics/transfer stages.
-                let st = vk::PipelineStageFlags2::ALL_GRAPHICS | vk::PipelineStageFlags2::ALL_TRANSFER;
-                let b = [vk::MemoryBarrier2::default()
-                    .src_stage_mask(st)
-                    .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE | vk::AccessFlags2::TRANSFER_WRITE | vk::AccessFlags2::SHADER_WRITE)
-                    .dst_stage_mask(st)
-                    .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
-                unsafe { self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&b)) };
-                self.sync_stats.barriers += 1;
-            } else {
-                self.sync_stats.barriers += 1;
-                self.barrier_all(cb);
-            }
+            // Attachment to attachment (draws, clears): only the graphics/transfer stages.
+            let st = vk::PipelineStageFlags2::ALL_GRAPHICS | vk::PipelineStageFlags2::ALL_TRANSFER;
+            let b = [vk::MemoryBarrier2::default()
+                .src_stage_mask(st)
+                .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE | vk::AccessFlags2::TRANSFER_WRITE | vk::AccessFlags2::SHADER_WRITE)
+                .dst_stage_mask(st)
+                .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+            unsafe { self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&b)) };
+            self.sync_stats.barriers += 1;
         }
         self.att_written.extend(atts.iter().copied());
         let (st, acc) = Self::class_scope(class);
@@ -291,25 +275,21 @@ impl VulkanBackend {
     pub(crate) fn inline_epoch(&mut self, cb: vk::CommandBuffer, class: &str) {
         self.close_clamps();
         self.sync_stats.epochs += 1;
-        if self.narrow {
-            match class {
-                "op: dispatch" | crate::INDIRECT_CLASS => {
-                    if let Some(b) = self.sync_stats.pending.step_to_cs(&mut self.since) {
-                        self.emit_narrow_barrier(cb, b);
-                    }
+        match class {
+            "op: dispatch" | crate::INDIRECT_CLASS => {
+                if let Some(b) = self.sync_stats.pending.step_to_cs(&mut self.since) {
+                    self.emit_narrow_barrier(cb, b);
                 }
-                "op: draw" => {
-                    if let Some(b) = self.sync_stats.pending.step_to_gfx(&mut self.since) {
-                        self.emit_narrow_barrier(cb, b);
-                    }
-                }
-                _ if !self.since.0.is_empty() || self.sync_stats.pending.any() => {
-                    self.barrier_since(cb);
-                }
-                _ => {}
             }
-        } else {
-            self.barrier_since(cb);
+            "op: draw" => {
+                if let Some(b) = self.sync_stats.pending.step_to_gfx(&mut self.since) {
+                    self.emit_narrow_barrier(cb, b);
+                }
+            }
+            _ if !self.since.0.is_empty() || self.sync_stats.pending.any() => {
+                self.barrier_since(cb);
+            }
+            _ => {}
         }
         self.epoch_reads.clear();
         self.att_written.clear();
@@ -343,7 +323,7 @@ impl VulkanBackend {
             self.vk.end(body);
             // An empty epoch with nothing to copy or clamp needs no prologue: the next one's barrier
             // covers everything recorded since the last barrier (`since`).
-            if body_ops == 0 && copies.is_empty() && clamps.is_empty() && self.narrow {
+            if body_ops == 0 && copies.is_empty() && clamps.is_empty() {
                 self.sync_stats.skipped_prologues += 1;
                 self.ended.push(body);
             } else {
@@ -352,7 +332,7 @@ impl VulkanBackend {
                 self.cb_gen += 1;
                 self.mark(pro, "sync: epoch prologue (barriers, descriptor copies, clamps)");
                 // Prologue k runs after body k-1: order it (and earlier unsynchronised work) first.
-                let ran = !self.since.0.is_empty() || self.sync_stats.pending.any() || !self.narrow;
+                let ran = !self.since.0.is_empty() || self.sync_stats.pending.any();
                 if ran {
                     self.barrier_since(pro);
                 }
@@ -603,7 +583,7 @@ mod tests {
         assert_eq!(pending.to_cs.0, vk::PipelineStageFlags2::NONE);
 
         // Subsequent copy / ALL_COMMANDS flush synchronizes BOTH `to_gfx` and `to_other`.
-        let (b3, is_narrow) = pending.step_all(&mut since, true);
+        let (b3, is_narrow) = pending.step_all(&mut since);
         assert!(!is_narrow);
         assert_eq!(b3.dst_stage_mask, vk::PipelineStageFlags2::ALL_COMMANDS);
         assert!(b3.src_stage_mask.contains(vk::PipelineStageFlags2::ALL_GRAPHICS));
@@ -635,7 +615,7 @@ mod tests {
     fn step_for_narrows_destination_stage_and_access_masks() {
         let mut since = VulkanBackend::class_scope("op: dispatch");
         let mut pending = SyncScopes::default();
-        let (b_cs, is_narrow) = pending.step_for(&mut since, true, vk::PipelineStageFlags2::COMPUTE_SHADER);
+        let (b_cs, is_narrow) = pending.step_for(&mut since, vk::PipelineStageFlags2::COMPUTE_SHADER);
         assert!(is_narrow);
         assert_eq!(b_cs.dst_stage_mask, vk::PipelineStageFlags2::COMPUTE_SHADER);
         assert_eq!(
@@ -644,7 +624,7 @@ mod tests {
         );
 
         let mut since_tr = VulkanBackend::class_scope("op: copy");
-        let (b_tr, _) = pending.step_for(&mut since_tr, true, vk::PipelineStageFlags2::ALL_TRANSFER);
+        let (b_tr, _) = pending.step_for(&mut since_tr, vk::PipelineStageFlags2::ALL_TRANSFER);
         assert_eq!(b_tr.dst_stage_mask, vk::PipelineStageFlags2::ALL_TRANSFER);
         assert!(b_tr.dst_access_mask.contains(vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE));
     }

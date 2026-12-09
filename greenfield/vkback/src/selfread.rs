@@ -1,140 +1,8 @@
 //! The renderer's reads of this process's own memory (title memory): `read_self` and `peek_small`
-//! (moved from live.rs), and per-site costs of them under `VKB_FAULT_SITES=1`.
-//!
-//! `VKB_FAULT_SITES` (debug). Owner: streaming-3. Reason: the renderer takes 100-340 major and
-//! 13-26k minor page faults per 5 s in the streaming dip (getrusage), and perf records none of the
-//! major ones: they are taken in the kernel (process_vm_readv's get_user_pages, the pipe write's
-//! copy from user), which perf_event_paranoid 2 does not show. Here each read's time, slow calls
-//! (over 100 µs) and getrusage fault deltas are counted per site; the profile prints them. Remove
-//! when the dip's faults are placed and dealt with.
+//! (moved from live.rs).
 
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
-
-struct Site {
-    name: &'static str,
-    calls: AtomicU64,
-    ns: AtomicU64,
-    slow: AtomicU64,
-    slow_ns: AtomicU64,
-    minflt: AtomicU64,
-    majflt: AtomicU64,
-}
-
-impl Site {
-    const fn new(name: &'static str) -> Site {
-        const Z: AtomicU64 = AtomicU64::new(0);
-        Site { name, calls: Z, ns: Z, slow: Z, slow_ns: Z, minflt: Z, majflt: Z }
-    }
-}
-
-static READ_SELF: Site = Site::new("read_self (process_vm_readv)");
-static PEEK_SMALL: Site = Site::new("peek_small (pipe)");
-
-fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VKB_FAULT_SITES").is_some_and(|v| v == "1"))
-}
-
-fn faults() -> (u64, u64) {
-    #[cfg(unix)]
-    {
-        let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
-        unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut ru) };
-        (ru.ru_minflt as u64, ru.ru_majflt as u64)
-    }
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-        use windows_sys::Win32::System::Threading::GetCurrentProcess;
-        let mut pmc: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
-        pmc.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
-        if unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) } != 0 {
-            (pmc.PageFaultCount as u64, 0)
-        } else {
-            (0, 0)
-        }
-    }
-}
-
-fn measured<R>(s: &Site, f: impl FnOnce() -> R) -> R {
-    if !on() {
-        return f();
-    }
-    let f0 = faults();
-    let t0 = std::time::Instant::now();
-    let r = f();
-    let ns = t0.elapsed().as_nanos() as u64;
-    let f1 = faults();
-    s.calls.fetch_add(1, Relaxed);
-    s.ns.fetch_add(ns, Relaxed);
-    if ns > 100_000 {
-        s.slow.fetch_add(1, Relaxed);
-        s.slow_ns.fetch_add(ns, Relaxed);
-    }
-    s.minflt.fetch_add(f1.0 - f0.0, Relaxed);
-    s.majflt.fetch_add(f1.1 - f0.1, Relaxed);
-    r
-}
-
-thread_local! {
-    /// This thread's fault counts at its last `attribute`, and the faults per profile label since the line.
-    static LAST: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
-    static BY_LABEL: std::cell::RefCell<Vec<(&'static str, u64, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// With `VKB_FAULT_SITES=1`, at each profile label's end (`pf_add`): the faults this thread took since its
-/// previous label ended go to `label`. Labels nest, so a fault is given to the first label that ends after
-/// it (the innermost one around it, or the next one after an outer label's own code): a placement, not a
-/// split. Expensive: a getrusage per label took the settled cell from 16.8 to 8.8 fps (t1); for placing
-/// faults only, never for frame times.
-pub fn attribute(label: &'static str) {
-    if !on() {
-        return;
-    }
-    let now = faults();
-    let was = LAST.with(|l| l.replace(now));
-    let (mi, ma) = (now.0.saturating_sub(was.0), now.1.saturating_sub(was.1));
-    if mi + ma == 0 {
-        return;
-    }
-    BY_LABEL.with(|b| {
-        let mut b = b.borrow_mut();
-        match b.iter_mut().find(|e| std::ptr::eq(e.0, label)) {
-            Some(e) => {
-                e.1 += mi;
-                e.2 += ma;
-            }
-            None => b.push((label, mi, ma)),
-        }
-    });
-}
-
-/// The profile line (with `VKB_FAULT_SITES=1`): per site since the last call, all threads.
-pub fn line() -> Option<String> {
-    if !on() {
-        return None;
-    }
-    let parts: Vec<String> = [&READ_SELF, &PEEK_SMALL]
-        .iter()
-        .map(|s| {
-            format!(
-                "{} {} calls {:.1} ms, over 100 us {} ({:.1} ms), faults {} minor {} major",
-                s.name,
-                s.calls.swap(0, Relaxed),
-                s.ns.swap(0, Relaxed) as f64 / 1e6,
-                s.slow.swap(0, Relaxed),
-                s.slow_ns.swap(0, Relaxed) as f64 / 1e6,
-                s.minflt.swap(0, Relaxed),
-                s.majflt.swap(0, Relaxed)
-            )
-        })
-        .collect();
-    let mut by = BY_LABEL.with(|b| std::mem::take(&mut *b.borrow_mut()));
-    by.sort_by(|a, b| (b.2, b.1).cmp(&(a.2, a.1)));
-    let labels: Vec<String> = by.iter().take(8).map(|(l, mi, ma)| format!("{l} {ma} major {mi} minor")).collect();
-    Some(format!("  reads of own memory since the last line: {}\n  renderer faults by the profile label ending next: {}", parts.join("; "), labels.join(", ")))
-}
 
 /// umem, for the reads' placement check ([`read_self`]).
 pub(crate) static UMEM: std::sync::OnceLock<Arc<umem::Memory>> = std::sync::OnceLock::new();
@@ -142,10 +10,6 @@ pub(crate) static UMEM: std::sync::OnceLock<Arc<umem::Memory>> = std::sync::Once
 /// Reads `out.len()` bytes at `addr` of this process; false when any of it is not mapped, or is
 /// VRAM / write-combined GTT (umem's checked entry point: counted and warned, never read).
 pub fn read_self(addr: u64, out: &mut [u8]) -> bool {
-    measured(&READ_SELF, || read_self_inner(addr, out))
-}
-
-fn read_self_inner(addr: u64, out: &mut [u8]) -> bool {
     if addr == 0 || out.is_empty() {
         return out.is_empty();
     }
@@ -176,7 +40,7 @@ fn read_self_inner(addr: u64, out: &mut [u8]) -> bool {
 /// copy (EFAULT, never a signal) and, unlike `process_vm_readv`, works on umem's PFN mappings. For
 /// small reads only: from VRAM it is slow per byte, which does not matter for 8.
 pub fn peek_small(addr: u64, out: &mut [u8]) -> bool {
-    measured(&PEEK_SMALL, || peek_small_inner(addr, out) || peek_backing(addr, out))
+    peek_small_inner(addr, out) || peek_backing(addr, out)
 }
 
 /// Reads through umem's backing ([`peek_small`] after the plain read failed): a GPU-only view (umem

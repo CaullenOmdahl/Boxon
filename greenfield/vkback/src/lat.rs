@@ -395,7 +395,6 @@ pub fn thread_lines() -> Vec<String> {
         format!("  lock waits of all threads since the last line: {}", umem::lockwait::report(umem::lockwait::take_all().into_iter(), 10)),
         format!("  umem ops and system calls since the last line (all threads): {}", umem::lockwait::take_spans()),
     ];
-    v.extend(crate::selfread::line());
     v.push(stall_line());
     v
 }

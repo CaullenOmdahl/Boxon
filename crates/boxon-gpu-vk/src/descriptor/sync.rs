@@ -5,12 +5,6 @@
 
 use super::*;
 
-/// Whether [`sync_heaps`] is done (`BOXON_HEAP_SYNC=0`: not).
-fn sync_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| boxon_core::env::enabled_unless_zero("BOXON_HEAP_SYNC"))
-}
-
 /// Where [`sync_heaps`] sends what it finds of a heap: vkback, through the heap's
 /// [`sent::SentSlots`].
 #[derive(Clone, Copy)]
@@ -49,13 +43,9 @@ impl<'a> Sink<'a> {
 ///
 /// Upstream counts 1,300 to 14,400 such slots a frame in complex workloads,
 /// against a few hundred views made by calls; without it those slots stayed
-/// null in vkback, or went on showing what they showed before.
-/// `BOXON_HEAP_SYNC=0`: not done, as before. [`SYNCED`] counts.
+/// null in vkback, or went on showing what they showed before. [`SYNCED`] counts.
 pub(crate) fn sync_heaps() {
     use std::sync::atomic::Ordering::Relaxed;
-    if !sync_on() {
-        return;
-    }
     let started = std::time::Instant::now();
     let (mut pages, mut looked, mut mirrored, mut tabled, mut later) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let (mut views, mut bytes) = (0u64, 0u64);
@@ -77,7 +67,7 @@ pub(crate) fn sync_heaps() {
         // Capped host heaps have no counterparts for the title slots reserved
         // for per-draw tables; raw writes there must not be mirrored.
         let mirrored_count = heap.desc.count.min(sink.count());
-        let (pages_a_job, _records_a_job) = sync_jobs();
+        let pages_a_job = SYNC_PAGES;
         // Ranges of the heap to look at, and whether a range is one the
         // fallback of renderer port #2 looks at whole. Fallback pages run in a
         // separate pass after marked runs so `copied.seen` is updated first and
@@ -378,27 +368,6 @@ static SYNC_SHORT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 /// sorting out the records that changed.
 static SYNC_JOBS_NS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
-/// Pages and records [`sync_heaps`] gives a thread at a time
-/// (`BOXON_SYNC_FINE=1`: [`SYNC_PAGES_FINE`] and [`SYNC_AT_A_TIME_FINE`];
-/// otherwise [`SYNC_PAGES`] and [`SYNC_AT_A_TIME`], as before).
-///
-/// A round for a submission finds a dozen pages or so: by eight a job that
-/// was two jobs, on two of the six threads, while the submission waited
-/// for the round (2 to 3.4 ms at a time, run city4).
-fn sync_jobs() -> (usize, usize) {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    #[cfg(feature = "diagnostics")]
-    let picked = crate::ab::pick("BOXON_SYNC_FINE");
-    #[cfg(not(feature = "diagnostics"))]
-    let picked = None;
-    let fine = picked.unwrap_or_else(|| *ON.get_or_init(|| boxon_core::env::var_os("BOXON_SYNC_FINE").is_some_and(|v| v != "0")));
-    if fine { (SYNC_PAGES_FINE, SYNC_AT_A_TIME_FINE) } else { (SYNC_PAGES, SYNC_AT_A_TIME) }
-}
-
-const SYNC_PAGES_FINE: usize = 2;
-
-const SYNC_AT_A_TIME_FINE: usize = 64;
-
 /// Of those mirrored, since the last frame line: no view, a view of an object,
 /// another, a sampler; waited and no draw came.
 static SYNCED_KINDS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
@@ -425,9 +394,6 @@ struct SyncPart {
 
 /// Pages [`sync_heaps`] gives a thread at a time.
 const SYNC_PAGES: usize = 4;
-
-/// Records [`sync_heaps`] gives a thread at a time.
-const SYNC_AT_A_TIME: usize = 256;
 
 /// Since the last frame line, of [`sync_heaps`]: changed pages of placed
 /// shader-visible heaps looked at, slots on them, slots whose record was
@@ -457,16 +423,15 @@ pub(crate) fn sync_line(frames: f64) {
         return;
     }
     tracing::info!(
-        "the heaps' records' jobs per frame (BOXON_SYNC_FINE={}): on all threads {:.2} ms reading pages, \
+        "the heaps' records' jobs per frame: on all threads {:.2} ms reading pages, \
          {:.2} comparing (in place: reading too), {:.2} sorting out; {} pages read in place not all there",
-        u8::from(sync_jobs().0 == SYNC_PAGES_FINE),
         jobs[0],
         jobs[1],
         jobs[2],
         short
     );
     tracing::info!(
-        "descriptor records the title copied into its heap as bytes (BOXON_HEAP_SYNC=0: not looked for): per frame \
+        "descriptor records the title copied into its heap as bytes: per frame \
          {:.1} changed heap pages, {:.0} slots looked at, {:.1} whose record was new and was mirrored, {:.1} new ones of \
          draws' tables left to the draws, {:.1} that waited for a draw first, {:.2} ms ({:.2} ms waited for); of the mirrored \
          {:.0} no views (with those of slots that show none), {:.0} of objects, {:.0} others, {:.0} samplers, {:.0} that waited and no draw came; \

@@ -197,7 +197,7 @@ impl crate::VulkanBackend {
         if self.watched(id) {
             self.watch_dump(id, words);
         }
-        let keep = self.precise && self.merge_pass && !self.qstats;
+        let keep = self.precise && !self.qstats;
         let can_reuse = keep && self.same_pass() && !(self.rec.topology == 17 && !rect_gs);
         let (mut colors, mut ext, mut att_layers, mut depth_att, mut has_stencil) =
             (Vec::new(), vk::Extent2D { width: 0, height: 0 }, u32::MAX, None, false);

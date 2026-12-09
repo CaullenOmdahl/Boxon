@@ -354,7 +354,7 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
 ///
 /// Refused on purpose (rule 5): on failure the title makes the same pipeline the normal way, from
 /// containers of the same shaders (0x1f0 for compute, streams for graphics), and those carry the
-/// stage data our translator reads (FSSM). Proven 2026-11-29 (`crate::deserialize`
+/// stage data our translator reads (FSSM). Proven 2026-11-29 (deserialize
 /// census): all 2,680 distinct compute and 13,728
 /// of 13,754 graphics descriptions were made in one normal pipeline in the same benchmark run; the 26
 /// left were not yet created when the run ended (25 of them were in other runs), and no draw went
@@ -372,8 +372,6 @@ extern "system" fn refused_deserialize<const SLOT: usize>(
     use std::sync::atomic::{AtomicU32, Ordering};
     static CALLS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
     let calls = CALLS[usize::from(SLOT == 0x218)].fetch_add(1, Ordering::Relaxed) + 1;
-    #[cfg(all(windows, feature = "vklive"))]
-    crate::deserialize::described(SLOT, desc);
     if !out.is_null() {
         // SAFETY: the title's out pointer (a local of its own).
         unsafe { *out = std::ptr::null() };

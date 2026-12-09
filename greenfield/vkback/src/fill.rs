@@ -25,24 +25,6 @@ pub(crate) enum Prepared {
     Busy,
 }
 
-/// `VKB_FILL_PARTIAL` (ab, default on; `0` = off). Owner: vram-3 (row 5). Reason: a texture fill was refused whole
-/// when any byte of the texture's memory was not mapped (470-590k "refill refused for now" per stream-in run, 8-10k
-/// first fills without contents): the texture showed an older fill, or for a first fill the arena memory's last
-/// tenant, until every page was there, while the title streams a texture's small levels first and clamps its views
-/// to them (ResourceMinLODClamp). On: the pages that are mapped are read and the others read as zeros, as
-/// boxon-gpu-vk fills a partly mapped texture (texture.rs `Staging::fill`: "the pages that are there, zeros for the
-/// others", zeros from one shared buffer in card memory, a36df7d2a), and read again when its memory is reported
-/// written or after `texwatch::PARTIAL_EVERY` presents. A refill none of whose memory is mapped (streamed out)
-/// keeps its last contents. Off: refused whole, as before. Kept as a switch at the merge into greenfield/main
-/// (merge-1129, rule 28) although on is measured better (vram-3: texture-seconds with no contents 6,032 -> 0): the
-/// user's parity question (do the zeros match what the console reads from unmapped pages? vram-3.md "Parity
-/// question") is open until a counter says whether partly filled textures are sampled where zeros stand.
-/// Removal: when that counter answers it (on becomes plain code, or zeros give way to what the console reads).
-pub(crate) fn partial_fill_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::envc!("VKB_FILL_PARTIAL").map_or(true, |v| v.trim() != "0"))
-}
-
 /// GPU-written (render target / depth / UAV) XOR-swizzled images are rendered on the host
 /// without recorded title-memory contents (`TextureInfo::build` returns `Source::None`).
 pub(crate) fn is_host_rendered_xor(flags: u32, source: frame::texture::Source) -> bool {
@@ -238,7 +220,7 @@ impl VulkanBackend {
                     });
                     let from = info.hold_from(min_from);
                     let forced = self.texw.forced.remove(&id);
-                    let speculative = self.live && self.index_slots && !forced && !self.images.contains_key(&id) && img.desc.flags & 7 == 0 && !self.tex_poll;
+                    let speculative = self.live && self.index_slots && !forced && !self.images.contains_key(&id) && img.desc.flags & 7 == 0;
                     if speculative && (again || self.texw.refresh_over_budget(self.frame_no, 0)) {
                         self.defer_first_fill(id, img, k, &info);
                         return Ok(());
@@ -381,7 +363,7 @@ impl VulkanBackend {
             return Ok(Prepared::Never);
         }
         // The umem pieces covering the texture (pool views are separate GPU ranges): (title offset, length, device address).
-        // With `partial_fill_on`, the parts umem does not hold are pieces of the zero buffer (`zero_pieces`).
+        // Parts umem does not hold are pieces of the zero buffer (`zero_pieces`).
         let map_gen = self.tm.as_ref().map_or(0, |t| t.map_gen());
         let cached = tex_id
             .filter(|_| map_gen != 0)
@@ -389,7 +371,6 @@ impl VulkanBackend {
             .filter(|c| c.image == img.image && c.address == address && c.tiled_bytes == tiled_bytes && c.map_gen == map_gen)
             .map(|c| (c.pieces.clone(), c.backing.clone()));
         let mut pieces = vec![];
-        let partial = partial_fill_on();
         let mut gaps = 0u64;
         let tl = crate::tick::Tick::now();
         let cached_backing = if let Some((cp, cb)) = cached {
@@ -409,10 +390,6 @@ impl VulkanBackend {
             let mut gap = None;
             while at < tiled_bytes {
                 let Some(l) = tm.locate_span(address + at, tiled_bytes - at).filter(|l| l.remaining != 0 && l.device_address % 4 == 0) else {
-                    if !partial {
-                        gap = Some(at);
-                        break;
-                    }
                     // Not mapped: up to the next page (the console's and the guards' 64 KiB), read as zeros.
                     let next = (((address + at) / crate::texwatch::PAGE + 1) * crate::texwatch::PAGE - address).min(tiled_bytes);
                     gap.get_or_insert(at);
@@ -438,7 +415,7 @@ impl VulkanBackend {
             if let Some(at) = gap {
                 // A hole: `locate` found no mapping (a page inside the title range with nothing mapped), not an
                 // address outside umem's range (flatva 2026-11-29: the old name said "outside umem").
-                let what = if partial { "texture title memory partly unmapped (hole: zeros there, or the last fill kept)" } else { "texture title memory partly unmapped (hole: no GPU fill)" };
+                let what = "texture title memory partly unmapped (hole: zeros there, or the last fill kept)";
                 self.note(what, || {
                     let tl = umem::timeline::hole(if refill { "texture hole (refill)" } else { "texture hole (first fill)" }, address + at);
                     format!("{address:#x}+{at:#x} of {tiled_bytes:#x} fmt {} {}x{} {tl}", info.format, info.width, info.height)
@@ -452,7 +429,7 @@ impl VulkanBackend {
                 // by their source's lifetime, srclife.rs). One with any page mapped is read (b1: 399k refills whose
                 // first page was not mapped kept the older fill, many while the rest was being written).
                 let nothing = gaps >= tiled_bytes;
-                if !partial || (refill && nothing) {
+                if refill && nothing {
                     return Ok(Prepared::NotNow(self.tm.as_ref().map_or(vec![], |t| t.backing_held(address, tiled_bytes))));
                 }
             }

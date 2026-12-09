@@ -91,7 +91,7 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
     }
 
     fn barrier_since(&mut self) {
-        let (b, is_narrow) = self.carry.pending.step_all(&mut self.carry.since, true);
+        let (b, is_narrow) = self.carry.pending.step_all(&mut self.carry.since);
         if is_narrow {
             self.out.sync.narrow_barriers += 1;
         }
@@ -245,7 +245,7 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
             _ => {}
         }
         let atts = &atts[..n_atts];
-        let continuing = class == "op: draw" && self.snap.merge_pass && self.same_pass();
+        let continuing = class == "op: draw" && self.same_pass();
         if continuing {
             self.out.sync.merged_draws += 1;
         } else if atts.iter().any(|a| self.att_written.contains(a)) {
@@ -600,8 +600,7 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
         self.pre_op("op: draw");
         let (words_buf, words_len) = self.push_block(Stage::Graphics, trs);
         let words = &words_buf[..words_len];
-        let keep = self.snap.merge_pass;
-        let can_reuse = keep && self.same_pass();
+        let can_reuse = self.same_pass();
         let mut ext = vk::Extent2D { width: 0, height: 0 };
         if can_reuse {
             ext = self.pass_open.as_ref().unwrap().3;
@@ -651,12 +650,10 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
                 }
             }
             self.cur_tape().begin_rendering(&ri);
-            if keep {
-                let mut rts = [TargetRef { handle: 0, resource: 0, desc: None, depth: false }; 8];
-                let n = self.rec.targets.len().min(8);
-                rts[..n].copy_from_slice(&self.rec.targets[..n]);
-                self.pass_open = Some((rts, n as u8, self.rec.depth_target, ext));
-            }
+            let mut rts = [TargetRef { handle: 0, resource: 0, desc: None, depth: false }; 8];
+            let n = self.rec.targets.len().min(8);
+            rts[..n].copy_from_slice(&self.rec.targets[..n]);
+            self.pass_open = Some((rts, n as u8, self.rec.depth_target, ext));
         }
         let (vp_buf, sc_buf, n_vp) = viewport::rects(&self.rec.viewports, &self.rec.scissors, ext);
         let (vp, sc) = (&vp_buf[..n_vp], &sc_buf[..n_vp]);
@@ -744,11 +741,7 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
                     let a = self.rec.index_view.map(|v| v.address);
                     let tl = a.map_or(String::new(), |a| umem::timeline::hole("index buffer over no title memory", a));
                     self.fail("index buffer over memory that is not committed", format!("{a:x?} {tl}"));
-                    if keep {
-                        self.end_pass();
-                    } else {
-                        self.cur_tape().push(Op::EndRendering);
-                    }
+                    self.end_pass();
                     return;
                 }
             }
@@ -766,9 +759,6 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
             DrawCall::Indirect { buffer, offset, .. } => Op::DrawMeshIndirect(buffer, offset, 1, 12),
         };
         self.cur_tape().push(op);
-        if !keep {
-            self.cur_tape().push(Op::EndRendering);
-        }
         self.out.dirty = true;
         if has_root_uav {
             self.record_pro_root_uavs(Stage::Graphics, trs);
@@ -1001,11 +991,7 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
             None => (0, 0, 1),
         };
         let view_fmt = sub.map_or(vk::Format::UNDEFINED, |s| s.1);
-        let c = if self.snap.clear_convert {
-            crate::clear::color_value(view_fmt, color)
-        } else {
-            vk::ClearColorValue { float32: color }
-        };
+        let c = crate::clear::color_value(view_fmt, color);
         if let (Some(s), Some(att)) = (sub, pc.att) {
             if let Some(r) = crate::clear::clip(rects, s.5) {
                 self.clear_rects_pass(t.resource, att, vk::ImageAspectFlags::COLOR, vk::ClearValue { color: c }, &r, false);
@@ -1534,8 +1520,6 @@ mod tests {
                 dbuf_addrs: [0, 0],
                 mem_base: 0,
                 has_m5: true,
-                merge_pass: true,
-                clear_convert: true,
                 skip_rr: true,
                 slab_targets: &[],
                 slab_clears: &[],
@@ -1622,8 +1606,6 @@ mod tests {
             dbuf_addrs: [0, 0],
             mem_base: 0,
             has_m5: true,
-            merge_pass: true,
-            clear_convert: true,
             skip_rr: true,
             slab_targets: &[],
             slab_clears: &[],
@@ -1765,8 +1747,6 @@ mod tests {
             dbuf_addrs: [0, 0],
             mem_base: 0,
             has_m5: true,
-            merge_pass: true,
-            clear_convert: true,
             skip_rr: true,
             slab_targets: &[],
             slab_clears: &[],

@@ -160,6 +160,10 @@ fn toggles_in(text: &str, out: &mut BTreeMap<String, BTreeSet<String>>, rel: &st
         out.entry(name.to_owned()).or_default().insert(rel.to_owned());
     };
     for (at, _) in text.match_indices('"') {
+        let before = text[..at].trim_end();
+        if before.ends_with("env!(") || before.ends_with("option_env!(") {
+            continue;
+        }
         let rest = &text[at + 1..];
         let len = rest.find(|c: char| !name_char(c)).unwrap_or(rest.len());
         let name = &rest[..len];

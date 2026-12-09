@@ -9,7 +9,7 @@
 //! [`copy`] is one `rep movsb`. A fault in it is taken by the handler of
 //! [`crate::watch`] (`on_write`, the first in the process), which opens a
 //! block we guard ourselves and lets the copy go on, and otherwise sends it
-//! to its failing exit. `BOXON_SAFE_COPY=0`: through the kernel, as before.
+//! to its failing exit.
 
 use std::sync::OnceLock;
 
@@ -219,32 +219,20 @@ pub(crate) unsafe fn changed(title: *const u8, seen: *mut u8, records: usize, bi
 
 
 
-/// Whether copies are made here and not by the kernel.
 /// Reads title memory at `src` into `dst`; false if a page of it is not readable.
 pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
-    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let len = dst.len();
-    if on() {
-        // SAFETY: the destination is mapped writable memory of `len` bytes; a source page that
-        // is not there fails the copy.
-        return unsafe { copy(dst.as_mut_ptr(), src, len) };
-    }
-    let mut done = 0;
-    // SAFETY: the destination is mapped writable memory of `len` bytes; the kernel checks the
-    // source.
-    unsafe { ReadProcessMemory(GetCurrentProcess(), src.cast(), dst.as_mut_ptr().cast(), len, &mut done) != 0 }
+    let _ = on();
+    // SAFETY: the destination is mapped writable memory of `dst.len()` bytes; a source page that
+    // is not there fails the copy.
+    unsafe { copy(dst.as_mut_ptr(), src, dst.len()) }
 }
 
+/// Installs the fault handler (once) and returns `true` (safe copies are
+/// always enabled).
 pub(crate) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = boxon_core::env::enabled_unless_zero("BOXON_SAFE_COPY");
-        if on {
-            crate::watch::install();
-        }
-        on
-    })
+    static INSTALLED: OnceLock<()> = OnceLock::new();
+    INSTALLED.get_or_init(crate::watch::install);
+    true
 }
 
 /// Copies `len` bytes. False if a page of the source cannot be read or one

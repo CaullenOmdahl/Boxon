@@ -20,7 +20,7 @@ struct LiveGuards {
     /// Written blocks not guarded again yet (a remapping was under way).
     rearm: BTreeSet<usize>,
     /// Blocks of other views made read-only for a vkback block ([`live_cover`]), with that block.
-    /// A write through one opens only it ([`open`] with `BOXON_OPEN_ONE_VIEW`, the default), and
+    /// A write through one opens only it ([`open`]), and
     /// is noted at its own address, which is no block of vkback's: this says which block to guard
     /// again (and so cover again) and tell as written. Stale entries (the block no longer
     /// vkback's) are skipped.

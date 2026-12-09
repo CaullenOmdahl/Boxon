@@ -394,8 +394,6 @@ fn hand_out(
 ) -> HRESULT {
     tracing::trace!(?shaders, "pipeline state");
     #[cfg(all(windows, feature = "vklive"))]
-    crate::deserialize::created(&shaders);
-    #[cfg(all(windows, feature = "vklive"))]
     let _creation = crate::record::creation!(
         crate::record::Entry::CreatePipeline,
         std::ptr::null::<()>(),

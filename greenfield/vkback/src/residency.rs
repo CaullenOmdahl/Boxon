@@ -4,13 +4,6 @@
 
 use crate::{img_bytes, residency, VulkanBackend};
 use ash::vk;
-use umem::switches::{Kind, Switch};
-
-/// `VKB_POOL_TRIM_MS` (debug, cmdpool-fault 2026-11-29): how often `trim_pool` gives the command pool's
-/// free list back; 0 = at every `retire`, the stress mode for the device loss of dstor/runs/m2 (a GPU
-/// read of command-buffer memory the trim had destroyed). Safe to change mid-run: the trim only drops
-/// buffers already freed. Removal: once that loss is explained and fixed, back to the plain 1 s.
-pub static TRIM_MS: Switch = Switch::new("VKB_POOL_TRIM_MS", Kind::Num, 1000);
 
 /// How `ensure_image_or` ended: a slot refused for want of room waits for room
 /// (`refused_slots`), one whose image could not be made is tried again (`slotwrite::Exit::Retry`).
@@ -236,12 +229,8 @@ impl VulkanBackend {
     }
 
     /// Whether textures filled from title memory may be made now (under both lines). Asked at most
-    /// every 100 ms. `VKB_TEXTURE_ROOM=0`: always.
+    /// every 100 ms.
     pub(crate) fn room_for_textures(&mut self) -> bool {
-        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *OFF.get_or_init(|| crate::envc!("VKB_TEXTURE_ROOM").is_ok_and(|v| v == "0")) {
-            return true;
-        }
         if self.room_at.0.elapsed().as_millis() < 100 {
             return self.room_at.1;
         }
@@ -272,7 +261,7 @@ impl VulkanBackend {
     /// - up to the line plus 5 %: those idle 5 s, oldest first, until 5 % under the line;
     /// - beyond: those idle 1.5 s, the same way.
     /// They are retired once the GPU is past them and made again from title memory when a slot or
-    /// a copy names them (`ensure_image`). `VKB_TEXTURE_SWEEP=0`: none go.
+    /// a copy names them (`ensure_image`).
     pub(crate) fn device_local_pressure(&self) -> bool {
         let Some(v) = self.cached_vram_budget() else { return false };
         vram_high_pressure(v.heap_usage, v.heap_budget)
@@ -302,8 +291,7 @@ impl VulkanBackend {
         if !self.kept_shown.is_empty() && self.present_no.is_multiple_of(120) {
             self.sweep_kept_shown();
         }
-        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *OFF.get_or_init(|| crate::envc!("VKB_TEXTURE_SWEEP").is_ok_and(|v| v == "0")) || self.unnamed.is_empty() {
+        if self.unnamed.is_empty() {
             return;
         }
         let sweep_ms = if self.room_at.1 { 250u128 } else { 100u128 };
@@ -463,9 +451,8 @@ impl VulkanBackend {
         // without the trim proves it (vram.md). Once a second: a buffer made fresh costs ~30 us against
         // 0.4 us recycled (cbcost.c), so only the buffers of the next second are made fresh. Every pool
         // call is on the renderer thread (the submission thread only submits), as the trim needs.
-        if self.pool_trimmed.elapsed() >= std::time::Duration::from_millis(TRIM_MS.get()) {
+        if self.pool_trimmed.elapsed() >= std::time::Duration::from_millis(1000) {
             self.pool_trimmed = std::time::Instant::now();
-            self.sentinel_check();
             // Once a second in the latency trace: the pool's command buffers (made fresh, reused,
             // freed into the pool since the last line; recording, pending, kept, on the free list).
             let st = self.vk.ledger.take_stats();

@@ -11,7 +11,6 @@
 //! copies ([`crate::shadow`]) and lives as long as the process: the directory
 //! of memory by address ([`crate::memory`]) keeps the copy it found at an
 //! address for good, so the same addresses must stay the same copy.
-//! `BOXON_UPLOAD_LOW=0`: from the process heap, as before.
 
 use std::sync::{Mutex, OnceLock};
 
@@ -86,17 +85,9 @@ pub(crate) fn reached(fence: usize, value: u64) {
 }
 
 /// Upload memory of one request, zeroed, given back when dropped.
-pub(crate) struct Upload(Kind);
-
-enum Kind {
-    /// Address, bytes.
-    Low(usize, usize),
-    Heap(Vec<u8>),
-}
-
-fn low() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| boxon_core::env::enabled_unless_zero("BOXON_UPLOAD_LOW"))
+pub(crate) struct Upload {
+    at: usize,
+    len: usize,
 }
 
 /// The first place of `n` free blocks side by side.
@@ -146,9 +137,6 @@ pub(crate) fn reserve(len: usize) -> Option<usize> {
 
 impl Upload {
     pub(crate) fn new(len: usize) -> Option<Upload> {
-        if !low() {
-            return Some(Upload(Kind::Heap(vec![0; len])));
-        }
         let n = len.max(1).div_ceil(BLOCK);
         let mut arenas = ARENAS.lock().unwrap_or_else(|e| e.into_inner());
         let found = arenas.iter().enumerate().find_map(|(a, arena)| Some((a, gap(&arena.taken, n)?)));
@@ -168,24 +156,20 @@ impl Upload {
         let at = arena.at + first * BLOCK;
         // SAFETY: the blocks are the arena's and nobody else's now.
         unsafe { std::ptr::write_bytes(at as *mut u8, 0, len) };
-        Some(Upload(Kind::Low(at, len)))
+        Some(Upload { at, len })
     }
 
     pub(crate) fn start(&mut self) -> *mut u8 {
-        match &mut self.0 {
-            Kind::Low(at, _) => *at as *mut u8,
-            Kind::Heap(block) => block.as_mut_ptr(),
-        }
+        self.at as *mut u8
     }
 }
 
 impl Drop for Upload {
     fn drop(&mut self) {
-        let Kind::Low(at, len) = self.0 else { return };
         let mut arenas = ARENAS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(arena) = arenas.iter_mut().find(|a| (a.at..a.at + a.taken.len() * BLOCK).contains(&at)) {
-            let first = (at - arena.at) / BLOCK;
-            arena.taken[first..first + len.max(1).div_ceil(BLOCK)].fill(false);
+        if let Some(arena) = arenas.iter_mut().find(|a| (a.at..a.at + a.taken.len() * BLOCK).contains(&self.at)) {
+            let first = (self.at - arena.at) / BLOCK;
+            arena.taken[first..first + self.len.max(1).div_ceil(BLOCK)].fill(false);
         }
     }
 }

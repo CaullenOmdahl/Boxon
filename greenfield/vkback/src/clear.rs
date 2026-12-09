@@ -119,9 +119,8 @@ impl crate::VulkanBackend {
             Err(_) => (0, 0, 1),
         };
         let view_fmt = sub.as_ref().map_or(vk::Format::UNDEFINED, |s| s.1);
-        // The value as vkd3d-proton converts it for the view's format. `clear_convert` off
-        // (VKB_CLEAR_CONVERT=0) passes the float bits as before, for A/B runs.
-        let c = if self.clear_convert { color_value(view_fmt, color) } else { vk::ClearColorValue { float32: color } };
+        // The value as vkd3d-proton converts it for the view's format.
+        let c = color_value(view_fmt, color);
         if let Some(r) = sub.as_ref().ok().and_then(|s| clip(rects, s.5)) {
             if self.clear_rects(cb, &t, vk::ImageAspectFlags::COLOR, vk::ClearValue { color: c }, &r, false) {
                 self.dirty = true;

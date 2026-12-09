@@ -8,8 +8,10 @@ Blueprint synthesized from the 8-domain codebase audit covering `greenfield/` an
 
 Overlapping structural refactors (`#185`–`#190`) and performance/correctness items (`#194`–`#207`, `#70`, `#71`) share single architectural boundaries and should land together in ordered slices rather than via piecemeal patches:
 
-1. **Pre-Slice / Immediate Bug Fixes (`#207`, IPC drift, Path 2 cache):** Fix the concrete lowering, bridge, and slot-cache bugs surfaced during the audit before structural code moves.
-2. **Slice 1 — Workspace, Hygiene, Policy & Fork Unification (`#187`, `#189`, `#190`):** Prune settled/dead toggles (`toggles.txt`), merge the 4 `greenfield` Cargo workspaces into root `Cargo.toml`, eliminate compiler/doc warnings, port missing `crates/boxon-shader` fixes into `greenfield/vkshader`, unify onto one shared shader crate (`HostAbi`), deduplicate `boxon-hle` (`xmem`/`dstorage`/`d3d12x` vs `vk_hle/*`) and `vkback-bridge`/`umem-unix`, and expand `policy.rs` gates (`vkshader` caps, full wire contracts, `spirv-val`, `//!` headers).
+1. **Pre-Slice — Attribution Probes & Immediate Bug Fixes (`#207`, IPC drift, Path 2 cache):** Run read-only T0→T2 attribution probes for `#207`, then fix the concrete lowering (`T1`/`T2`), `vkback-bridge` `OP_UNVIEW`, and Path 2 `MissAct::Stale` bugs before structural code moves.
+2. **Slice 1 — Vulkan-Only Cut, Workspace Unification, Hygiene & Policy (`#187`, `#189`, `#190`):**
+   - **Vulkan-only architecture (drop legacy D3D12 `#71`):** Port missing `d16`/16-bit fixes from `crates/boxon-shader` into `greenfield/vkshader`, then **delete `crates/boxon-shader`**, **delete `crates/boxon-gpu`**, and **delete legacy D3D12 HLE modules** (`xmem`/`dstorage`/`d3d12x`/dead `video` + `is_vulkan_backend()` branching) in `crates/boxon-hle` — promoting `vk_hle/*` as the sole HLE path while keeping native Windows Vulkan parity (`#70` via `umem::os_win.rs` + `vkback-bridge`).
+   - Prune 51 settled/dead toggles (`toggles.txt`), merge the 4 `greenfield` Cargo workspaces into root `Cargo.toml`, eliminate remaining compiler/doc warnings, deduplicate `vkback-bridge`/`umem-unix`, and expand `policy.rs` gates (`vkshader` caps, full wire contracts, `spirv-val`, `//!` headers).
 3. **Slice 2 — Consolidated Descriptor & Command Execution (`#185` + `#197`, `#186` + `#199`):**
    - Replace the 4+1 slot resolution paths with a single pure `plan_slot` (`SlotResolvePlan`) + `ViewBlobCache` (`#197`) and thin parallel/serial drivers.
    - Replace the 3 command-list engines (`live`, `fastlist`, `execworker`) + per-op heap `TapeData` with `CmdStream -> ListTranslator<R: RecordEnv> -> flat CmdTape -> eager Replay`, plus sharded fill setup tapes and partial `CachedFillPlan` caching (`#199`).
@@ -46,10 +48,9 @@ Overlapping structural refactors (`#185`–`#190`) and performance/correctness i
   - Untyped subword `_d16` / `_d16_hi` buffer ops (`13167-13172, 13342-13380`), 16-bit integer/packed VALU (`v_mad_i16`/`u16`, `{min,max,med}3_{i,u}16`, `{add,sub}_nc_i16`, `v_cvt_pk_*`, `v_sat_pk_u8_i16`, `v_mad_{i32_i16,u32_u16}`, `v_dot*`, `v_lerp_u8`), scalar `s_pack_*`/`s_sext_*`/`s_cmov*`, `scratch_load_*`/`scratch_store_*` (`saddr == 0x7F`), `f64.rs`, and `HwStage::As`.
 - **Present in `vkshader` only:** `#143`/`#160`/`#207` `halves.rs` (658 lines), full DXR 1.1 `bvh.rs`/`rayquery.rs`/`intersect.rs`, `buffer_atomic_*` & non-`d16` `image_load` integer-view detection (`#146`/`#147`), `ds_swizzle_b32`/`ds_bpermute_b32` wave64-on-32 emulation, `coherent` WGP UAV marking, `spill.rs`, `memory_flat.rs`, and `bitcode/opt.rs` (`EXTRA`/`simplify_cfg`).
 
-### Target Abstraction (`HostAbi` Parameterization)
+### Target Abstraction (Vulkan-Only — Delete Forked D3D12 Crates)
 1. Port the missing instruction handlers and `d16`/integer/half fixes from `crates/boxon-shader` into `greenfield/vkshader` first (verified with unit tests + `spirv-val` per Rule 12).
-2. Parameterize `emit::Target` with `HostAbi::{Vkback, D3d12}` (isolating `SLOT_STRIDES`/`FLAT_VIEWS`/`USER_MEMORY_BASE`/`VIEW_RAW_TWIN` vs `STRIDE_SPACE`/`WRITE_MARKS_SPACE`/`native16`), unify onto a single shared `boxon-shader` crate, and delete the forked translator + `crates/boxon-gpu-vk/build.rs`'s redundant source hash walk.
-3. For `crates/boxon-gpu` vs `crates/boxon-gpu-vk`: either deprecate the legacy D3D12 backend if no longer maintained, or extract pure COM/DXBC/console metadata (`dxgi.rs`, `object.rs`, `root.rs`, `signature.rs`, `console.rs`, `pipeline.rs` stream subobject parsing) into a shared `crates/boxon-d3d12x` crate so D3D12 fixes do not diverge across both crates.
+2. **Delete `crates/boxon-shader` and `crates/boxon-gpu`** outright (closing `#71` as superseded by Vulkan-only; no `HostAbi::{Vkback, D3d12}` shim or `boxon-d3d12x` split needed). Rewire `apps/boxon` CLI tools (`shader-info`, `translate`) directly onto `boxon-vkshader`, and delete `crates/boxon-gpu-vk/build.rs`'s redundant source hash walk.
 
 ---
 
@@ -185,17 +186,16 @@ Because `vkBindImageMemory` is immutable (`VUID-vkBindImageMemory-image-01044`),
 
 ---
 
-## 8. Domain 7: HLE Deduplication, IPC Contract & Platform Parity (`#189`, `#201`, `#70`, `#71`)
+## 8. Domain 7: Vulkan-Only HLE Cut, IPC Contract & Windows Vulkan Parity (`#189`, `#201`, `#70`)
 
-### HLE & Bridge Deduplication (`#189`)
-- **`crates/boxon-hle` (~13.2k duplicated LOC):** `modules/mod.rs:53-95` switches on `is_vulkan_backend()` between `xmem`/`dstorage`/`d3d12x` and `vk_hle/*` (plus dead undeclared `modules/video`). COM tables, `Lanes`/`Lane` scheduler, BCPack/zlib execution, and physical page state can share common cores parameterized by small backend traits, while keeping D3D12-only paths intact.
+### HLE & Bridge Simplification (`#189`)
+- **`crates/boxon-hle` (~13.2k LOC deleted):** Delete the legacy D3D12 `xmem`, `dstorage`, `d3d12x`, and dead undeclared `modules/video` modules along with `is_vulkan_backend()` runtime branching (`modules/mod.rs:53-95`, `host.rs:97-107`). Promote `vk_hle/*` to be the single HLE implementation.
 - **`greenfield/wine/vkback-bridge` vs `umem-unix`:** `vkback-bridge` duplicates all 22 `umem` ops (`OP_HELLO..=OP_LAST_ERROR`) and carries an active bug in `OP_UNVIEW` (`vkback-bridge/src/lib.rs:228-230` ignores `c.a[2] & 1` `left_by_failed_remap`); route `umem` ops through shared dispatch helpers and fix `OP_UNVIEW`.
-- **`texback` split (`vkback/src/texback.rs` vs `crates/boxon-gpu/src/texback.rs`):** Both remain needed (GPU `detile.comp` into `umem` vs D3D12 CPU-tiling); share only `(w, h, fmt)` classification metadata.
+- **`texback`:** Deleting `crates/boxon-gpu` removes the legacy D3D12 CPU-tiling `texback.rs`, leaving `vkback/src/texback.rs` (GPU `detile.comp` into `umem`) as the single implementation.
 
-### Preserved Contracts (`codes.rs`, `#70`, `#71`, `#201`)
+### Preserved Contracts (`codes.rs`, `#70`, `#201`)
 - **PE <-> Unix IPC (`greenfield/wine/codes.rs`):** `Call { a: [u64; 6], o: [u64; 6], ret: i64 }` across `__wine_unix_call_dispatcher` (Wine) and `bridge_dispatch` (in-process Windows / `BOXON_VKBACK_UNIX_DISABLE=1`), with ops `0..=21` (`UMEM_OP_COUNT`) and `22..=33` (`LIVE_OP_COUNT`) and `INSIDE`/`CLOSED` 2s shutdown drain in `unixgate.rs`.
-- **Windows `umem::os_win.rs` (`#70`):** Preserve `Mutex<VmTracker>` (`VirtualAlloc2` `MEM_RESERVE_PLACEHOLDER` / `MEM_COALESCE_PLACEHOLDERS` + `MapViewOfFile3` vs `vk_hle/xmem.rs` `in_proc` flag), `WIN_GRAN = 64 KiB`, `vk_owned` deferred `VirtualFree` until `release_handle()` (preventing `amdgpu` HMM userptr races), and `VK_EXT_external_memory_host` private imports.
-- **Windows D3D12 `boxon-gpu` (`#71`):** Any HLE dedup must preserve `xmem`'s `SLABS_64`/`SLABS_32`, `port_placed`, `va_generation_digest`, `dstorage`'s `lane.held`/`staging_reservation`, and `HostPolicy::resolve`'s `is_vulkan_backend()` guard (`host.rs:97-107`).
+- **Windows Vulkan `umem::os_win.rs` (`#70`):** Preserve `Mutex<VmTracker>` (`VirtualAlloc2` `MEM_RESERVE_PLACEHOLDER` / `MEM_COALESCE_PLACEHOLDERS` + `MapViewOfFile3` vs `vk_hle/xmem.rs` `in_proc` flag), `WIN_GRAN = 64 KiB`, `vk_owned` deferred `VirtualFree` until `release_handle()` (preventing `amdgpu` HMM userptr races), and `VK_EXT_external_memory_host` private imports.
 - **`#201` Guest Timing Boundaries:** Audited three async/timing boundaries for future `water` session variance investigation: `vk_hle/dstorage` `page_list` 1500 ms spin & priority scheduling, 50 ms `OP_LIVE_DONE` / CPU-clock `GpuTimestamp` write latency, and `XTaskQueue` `ThreadPool` + 50 ms `OP_LIVE_REMAPS` polling.
 
 ---
@@ -208,7 +208,7 @@ Because `vkBindImageMemory` is immutable (`VUID-vkBindImageMemory-image-01044`),
 
 ### Workspace Consolidation & Warning Zeroing (`#190`)
 1. **Unify 5 non-fixture Cargo workspaces into root `Cargo.toml`:** Remove `greenfield` from `exclude`, add all 11 `greenfield/*` packages (including `wine/*`, `translate`, `isa-disasm`) to `members` with `default-members = ["crates/*", "apps/*", "xtask"]` so `translate-dir`'s `boxon-vkshader/diagnostics` feature never bleeds into release/live builds. Delete `greenfield/{Cargo,wine/Cargo,vkback/translate,tools/isa-disasm}/Cargo.{toml,lock}` (resolving 47 drifted crates and fixing broken `isa-disasm/Cargo.lock`), align `edition = "2024"`, centralize shared `[workspace.dependencies]`, keep `tests/fixtures/hle-probe` isolated, and drop `--manifest-path` from build scripts/docs.
-2. **Eliminate compiler & doc warnings:** Fix the **9** `greenfield` warnings, **23** `greenfield` `cargo doc` warnings, **149** root-workspace unique warnings (`boxon-gpu` 63, `boxon-gpu-vk` 28, `boxon-hle` 28 [25 in `vk_hle/viewspace.rs`], `boxon-shader` 1 lib / 18 test, `boxon-loader` 2), and ~62 `allow(dead_code)` annotations (removing module-wide `#![allow(dead_code)]` in `rayquery.rs`, `bitcode.rs`, `console_insn_decode.rs`), then enable `dead_code = "deny"` / `unused_imports = "deny"`.
+2. **Eliminate compiler & doc warnings:** Deleting `crates/boxon-gpu` and `crates/boxon-shader` immediately eliminates 82+ root warnings; fix the remaining **9** `greenfield` warnings, **23** `greenfield` `cargo doc` warnings, `boxon-gpu-vk` (28), `boxon-hle` (`vk_hle/viewspace.rs` 25 + 3), `boxon-loader` (2), and ~62 `allow(dead_code)` annotations (removing module-wide `#![allow(dead_code)]` in `rayquery.rs`, `bitcode.rs`, `console_insn_decode.rs`), then enable `dead_code = "deny"` / `unused_imports = "deny"`.
 
 ### 4 New Mechanical `policy.rs` Gates (`greenfield/vkback/tests/policy.rs`)
 1. **Include `vkshader` in size ratchets:** Stop skipping `vkshader` at `policy.rs:63`, exclude `*_tests.rs` from non-test line counting, and ratchet `lower.rs`, `resource.rs`, `ir.rs`, `opt.rs`, `structure.rs`, and `rayquery.rs` downward via `oversize.txt` as modules split; skip `env!("...")` literals in `toggles_in()`.

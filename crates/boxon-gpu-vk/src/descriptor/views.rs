@@ -25,7 +25,6 @@ use super::*;
 /// are sampler states), and the shapes of placed views (their descriptions
 /// without the address: as many as the title has kinds of textures and
 /// buffers, however often it moves them).
-/// `BOXON_VIEW_INLINE=0`: every view is an entry, as before.
 pub(super) struct Views {
     /// Each entry's view and generation.
     pub(super) list: Vec<(View, u32)>,
@@ -91,11 +90,10 @@ pub(super) const SHAPES: usize = 1 << (62 - PLACED_ADDRESS_BITS);
 pub(super) type Shape = (bool, [u32; 14], [u32; 14]);
 
 /// Whether constant buffer views and views of placed memory are named whole
-/// in their records ([`Views`]). On by default; `BOXON_VIEW_INLINE=0`
-/// makes every view a table entry, as before.
+/// in their records ([`Views`]). Always enabled; retained for `descriptor` tests.
+#[cfg(test)]
 pub(super) fn inline() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| boxon_core::env::enabled_unless_zero("BOXON_VIEW_INLINE"))
+    true
 }
 
 /// Views named whole in their records since the start: constant buffer
@@ -230,28 +228,26 @@ impl Views {
 /// kind allows ([`Views`]), else its table entry.
 pub(super) fn words_for(view: View) -> [u32; 2] {
     use std::sync::atomic::Ordering::Relaxed;
-    if inline() {
-        match &view {
-            View::Constant(address, size) => {
-                if let Some(words) = constant_words(*address, *size) {
-                    NAMED_WHOLE[0].fetch_add(1, Relaxed);
-                    return words;
-                }
+    match &view {
+        View::Constant(address, size) => {
+            if let Some(words) = constant_words(*address, *size) {
+                NAMED_WHOLE[0].fetch_add(1, Relaxed);
+                return words;
             }
-            View::Placed(unordered, resource, desc) => {
-                let (shape, address) = shape_of(*unordered, resource, desc);
-                if address >> PLACED_ADDRESS_BITS == 0 {
-                    // Nearly every placed view has a shape seen before.
-                    let known = views_read().shape_index.get(&shape).copied();
-                    let shape = known.or_else(|| views_write().shape(shape));
-                    if let Some(shape) = shape {
-                        NAMED_WHOLE[1].fetch_add(1, Relaxed);
-                        return placed_words(shape, address);
-                    }
-                }
-            }
-            _ => {}
         }
+        View::Placed(unordered, resource, desc) => {
+            let (shape, address) = shape_of(*unordered, resource, desc);
+            if address >> PLACED_ADDRESS_BITS == 0 {
+                // Nearly every placed view has a shape seen before.
+                let known = views_read().shape_index.get(&shape).copied();
+                let shape = known.or_else(|| views_write().shape(shape));
+                if let Some(shape) = shape {
+                    NAMED_WHOLE[1].fetch_add(1, Relaxed);
+                    return placed_words(shape, address);
+                }
+            }
+        }
+        _ => {}
     }
     // A view written before keeps its entry and generation.
     if let Some(words) = views_read().entry_of(&view) {

@@ -47,30 +47,6 @@ use std::sync::Mutex;
 /// Binds queued before a flush is forced (one vkQueueBindSparse carries them all).
 const MAX_PENDING: usize = 4096;
 
-/// `UMEM_BIND_COALESCE` (ab, default on; `0` = off). Owner: streaming-3. Reason: the title unviews an
-/// address and views it again before the next flush, and "a range changed twice in one batch" then
-/// forced a flush of its own: one vkQueueBindSparse per ~75 binds, under the state lock, 744 ms per
-/// 5 s of the lock's hold in the streaming dip (streaming.md, hand-off 3). With it, a pending bind or
-/// unbind of exactly the same range is replaced instead: the GPU never sees the state in between,
-/// since the flush still comes before the next reader submission (`bind_wait`), after the reader work
-/// before it. Off: the earlier flush rule, for the device-loss hunt (devlost-3) should a loss ever
-/// point at binds. Removal: once a loss study no longer needs the old rule, the switch goes and
-/// coalescing stays. Runtime switch (`crate::switches`): read per queued bind, and both rules leave
-/// the queue in a state either rule handles (a flush or a replaced pending bind).
-pub(crate) static COALESCE: crate::switches::Switch = crate::switches::Switch::new("UMEM_BIND_COALESCE", crate::switches::Kind::Flag, 1);
-
-/// `UMEM_BIND_MERGE` (ab, default on; `0` = off). Owner: streaming-4. Reason: RADV's
-/// vkQueueBindSparse costs ~40 us per SparseMemoryBind in the streaming dip, and an unbind that
-/// splits a range costs O(ranges bound in the buffer): 64 x 64 KiB unbinds 73 ms per call against
-/// 0.05 ms for one 4 MiB unbind with 131k ranges bound (tests/sparse_cost_probe.rs). With it, a
-/// flush sends each window's binds sorted by offset, adjacent ones merged into one bind (same
-/// memory, contiguous offsets, or both unbinds). The ranges of one batch never overlap
-/// (`queue_bind`), so neither the sort nor the merge changes what the batch does, and batches keep
-/// their order. Off: one SparseMemoryBind per queued piece, as before. Removal: once an ABBA has
-/// shown it in the game (streaming.md, hand-off 4), the switch goes and merging stays. Runtime
-/// switch (`crate::switches`): read once per flush, and a merged and an unmerged flush bind the same.
-pub(crate) static MERGE: crate::switches::Switch = crate::switches::Switch::new("UMEM_BIND_MERGE", crate::switches::Kind::Flag, 1);
-
 /// Sorts one window's binds by offset and merges adjacent ones (`merge`): the next starts where
 /// the last ends, with the same memory at the next memory offset, or both are unbinds. The
 /// caller guarantees the binds don't overlap (a batch's ranges never do).
@@ -510,14 +486,14 @@ impl Memory {
             cur = hi;
         }
         let mut pb = crate::lockwait::lock(&self.order().pending).unwrap();
-        // A range bound twice in one batch is undefined (VUID-VkBindSparseInfo-pBufferBinds): if
-        // coalescing is enabled and the batch still has headroom, trim/split any overlapping
-        // pending binds in place so the GPU never sees intermediate state; otherwise flush first.
+        // A range bound twice in one batch is undefined (VUID-VkBindSparseInfo-pBufferBinds): while
+        // the batch still has headroom, trim/split any overlapping pending binds in place so the
+        // GPU never sees intermediate state; otherwise flush first.
         let has_overlap = pb.pending_ranges.range(..e).next_back().is_some_and(|(_, &pe)| pe > s0);
-        if has_overlap && COALESCE.on() && pb.pending.len() < MAX_PENDING {
+        if has_overlap && pb.pending.len() < MAX_PENDING {
             Self::clip_pending_overlap(&mut pb, &st.windows, s0, e);
             bindlog::coalesced(s0, e - s0);
-        } else if has_overlap || pb.pending.len() >= MAX_PENDING {
+        } else if pb.pending.len() >= MAX_PENDING {
             let _t = if has_overlap { crate::span!("bind flush: range changed twice") } else { crate::span!("bind flush: batch full") };
             self.prepare_locked(&mut pb, false);
         }
@@ -584,7 +560,7 @@ impl Memory {
         for (b, bind) in pending {
             match groups.iter_mut().find(|g| g.0 == b) { Some(g) => g.1.push(bind), None => groups.push((b, vec![bind])) }
         }
-        if MERGE.on() { for g in &mut groups { merge_adjacent(&mut g.1); } }
+        for g in &mut groups { merge_adjacent(&mut g.1); }
         let sent: usize = groups.iter().map(|g| g.1.len()).sum();
         let n = o.taken.load(Ordering::Acquire) + 1;
         let reader = o.reader.load(Ordering::Acquire);

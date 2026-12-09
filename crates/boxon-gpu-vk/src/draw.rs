@@ -187,32 +187,19 @@ impl State {
     }
 
     /// The slot reads of the tables the shaders of `p` read go to vkback (`record::slot`), as
-    /// the title's words now; repeated tables are left out (`record::slot_left_out`).
+    /// the title's words now; repeated tables are left out and counted (`record::add_deduped_reads`).
     fn bind(&mut self, p: &HostPipeline, compute: bool) {
-        #[derive(Default)]
-        struct BindScratch {
-            out: Vec<u64>,
-            left_out: Vec<u64>,
-        }
         thread_local! {
-            static BIND_SCRATCH: std::cell::RefCell<BindScratch> =
-                const { std::cell::RefCell::new(BindScratch { out: Vec::new(), left_out: Vec::new() }) };
+            static BIND_SCRATCH: std::cell::RefCell<Vec<u64>> =
+                const { std::cell::RefCell::new(Vec::new()) };
         }
         BIND_SCRATCH.with(|cell| {
-            let mut sc = cell.borrow_mut();
-            let BindScratch { out, left_out } = &mut *sc;
+            let mut out = cell.borrow_mut();
             out.clear();
-            left_out.clear();
-            let check_mode = crate::record::dedupe_check_mode();
-            let skipped = self.reads_into(p, compute, check_mode, out, left_out);
+            let skipped = self.reads_into(p, compute, &mut out);
             crate::record::add_deduped_reads(skipped);
             // SAFETY: every handle in `out` lies within a bound shader-visible heap (`reads_into`).
-            unsafe { crate::record::slot_handles_batch(out) };
-            for &handle in left_out.iter() {
-                // SAFETY: a descriptor slot in a title heap (`reads_into` checks).
-                let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-                crate::record::slot_left_out(handle, words);
-            }
+            unsafe { crate::record::slot_handles_batch(&out) };
         });
     }
 
@@ -223,14 +210,7 @@ impl State {
     /// `seen`: the list's epoch; a constant-buffer table this list read before with the same
     /// contents since its last change is left out (as `tables` makes it once, `fresh_tables`).
     #[cfg(feature = "vklive")]
-    fn reads_into(
-        &mut self,
-        p: &HostPipeline,
-        compute: bool,
-        check_mode: bool,
-        out: &mut Vec<u64>,
-        left_out: &mut Vec<u64>,
-    ) -> u64 {
+    fn reads_into(&mut self, p: &HostPipeline, compute: bool, out: &mut Vec<u64>) -> u64 {
         let seen = Some(self.epoch);
         let heaps = self.bound_heaps();
         let in_heaps = |h: u64| heaps.iter().flatten().any(|heap| heap.index(h).is_some());
@@ -324,13 +304,9 @@ impl State {
                     // (`twin_free`: no entry acts on a depth twin, so a repeat may be left out, as
                     // the slot-read dedupe does, `record::slot`.)
                     if self.fresh_tables.get(&key).is_some_and(|f| f.epoch == epoch && f.twin_free) {
-                        if check_mode {
-                            left_out.extend((0..n).map(|k| table + u64::from(k) * 32));
-                        } else {
-                            skipped += (0..n)
-                                .filter(|&k| in_heaps(table + u64::from(k) * 32))
-                                .count() as u64;
-                        }
+                        skipped += (0..n)
+                            .filter(|&k| in_heaps(table + u64::from(k) * 32))
+                            .count() as u64;
                         continue;
                     }
                     let twin_free = (0..n).all(|k| {
@@ -353,9 +329,6 @@ impl State {
         }
         // Only slots of the title's heaps.
         out.retain(|&h| in_heaps(h));
-        if check_mode {
-            left_out.retain(|&h| in_heaps(h));
-        }
         skipped
     }
 

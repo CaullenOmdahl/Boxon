@@ -77,7 +77,7 @@ impl Switch {
 }
 
 /// umem's runtime switches (see the head of this file for adding one).
-pub static ALL: &[&Switch] = &[&crate::binds::MERGE, &crate::binds::COALESCE];
+pub static ALL: &[&Switch] = &[];
 
 /// One `NAME=VALUE` line applied to the first switch of `all` with that name. Ok: (name, old, new);
 /// Err: why the line was refused (unknown name, not runtime, unparsable value, no `=`).

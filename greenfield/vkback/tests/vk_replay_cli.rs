@@ -134,8 +134,6 @@ fn an_explicit_shader_directory_allows_a_dry_run() {
         .args(["--present", "1", "--out"])
         .arg(&out)
         .env("VKB_DRY", "1")
-        .env_remove("VKB_TEST_SHADER")
-        .env_remove("VKB_PROBE")
         .output()
         .unwrap();
     assert!(

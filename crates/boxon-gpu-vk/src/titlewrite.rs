@@ -12,12 +12,12 @@
 //! into objects that lie in memory some buffer's copy covers: a flag, a
 //! reference count, the link of a free list.
 //!
-//! - [`import`]: the title's `memcpy`, `memmove` and `memset` are ours
-//!   (`BOXON_COPY_BESIDE=1`; off unless asked for). They look at the bits
-//!   of the blocks they write and go to the runtime's own, but for the parts
-//!   that lie in guarded blocks.
-//! - [`store`]: a store that faults is done here, and the thread goes on
-//!   behind it (`BOXON_STORE_BESIDE=1`; off unless asked for). Nothing of
+//! - [`import`]: leaves `memcpy`, `memmove` and `memset` on the runtime's own
+//!   by default (test-only `ON_IN_TEST` enables the guarded-block path). When
+//!   enabled, they look at the bits of the blocks they write and go to the
+//!   runtime's own, but for the parts that lie in guarded blocks.
+//! - [`store`]: returns `false` by default (test-only `ON_IN_TEST` enables
+//!   doing faulting stores beside the guards). Nothing of
 //!   the title's code is known ahead: the instruction is read where it
 //!   faulted, and one that is not understood opens the block as before. So
 //!   does a block's fifth store since it was taken, and one at a place in the
@@ -40,34 +40,12 @@ fn add(what: usize) {
     DONE[what].fetch_add(1, Relaxed);
 }
 
-/// A switch that is off unless its variable is `1` (or `BOXON_AB` names it:
-/// on and off while the title runs).
-macro_rules! asked_for {
-    ($name:literal) => {{
-        static ASKED: std::sync::OnceLock<Result<bool, u32>> = std::sync::OnceLock::new();
-        let asked = ASKED.get_or_init(|| {
-            #[cfg(feature = "diagnostics")]
-            if let Some(bit) = crate::ab::bit($name) {
-                return Err(bit);
-            }
-            Ok(boxon_core::env::var_os($name).is_some_and(|v| v == "1"))
-        });
-        match *asked {
-            Ok(on) => on,
-            #[cfg(feature = "diagnostics")]
-            Err(bit) => crate::ab::on(bit),
-            #[cfg(not(feature = "diagnostics"))]
-            Err(_) => false,
-        }
-    }};
-}
-
 fn copies_on() -> bool {
     #[cfg(test)]
     if ON_IN_TEST.get() {
         return true;
     }
-    asked_for!("BOXON_COPY_BESIDE")
+    false
 }
 
 fn stores_on() -> bool {
@@ -75,7 +53,7 @@ fn stores_on() -> bool {
     if ON_IN_TEST.get() {
         return true;
     }
-    asked_for!("BOXON_STORE_BESIDE")
+    false
 }
 
 #[cfg(test)]
@@ -99,11 +77,7 @@ pub fn import(name: &str, address: usize) -> usize {
         "memset" => (2, set as *const () as usize),
         _ => return address,
     };
-    #[cfg(feature = "diagnostics")]
-    let on = crate::ab::bit("BOXON_COPY_BESIDE").is_some() || copies_on();
-    #[cfg(not(feature = "diagnostics"))]
-    let on = copies_on();
-    if !on {
+    if !copies_on() {
         return address;
     }
     REAL[which].store(address, Relaxed);
@@ -174,15 +148,14 @@ unsafe extern "system-unwind" fn set(to: *mut u8, byte: i32, n: usize) -> *mut u
 
 /// Bytes of the title's that we put into its memory for it (a descriptor it
 /// has copied): as a copy of its own, but what is there already is never
-/// written (`BOXON_SAME_RECORDS=0`: always).
+/// written.
 ///
 /// # Safety
 /// `[from, from + n)` and `[to, to + n)` are the title's.
 pub(crate) unsafe fn put(to: *mut u8, from: *const u8, n: usize) {
     // SAFETY: by the caller.
     unsafe {
-        let there = || std::slice::from_raw_parts(to.cast_const(), n) == std::slice::from_raw_parts(from, n);
-        if crate::toggled!("BOXON_SAME_RECORDS") && there() {
+        if std::slice::from_raw_parts(to.cast_const(), n) == std::slice::from_raw_parts(from, n) {
             add(8);
             return;
         }
