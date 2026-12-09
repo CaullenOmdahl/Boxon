@@ -230,22 +230,34 @@ struct Mode {
 }
 const _: () = assert!(size_of::<Mode>() == 32);
 
-/// The size of the display the console reports: `BOXON_DISPLAY_MODE=WxH`
-/// if set (as a console reports the television it is plugged into: a
-/// Series X on a 1080p set lists a 1080p mode), else 3840x2160.
-/// shortcut: not yet the host display's own size by default; make it so
-/// once a title is seen to render for the mode it is given.
+/// Parses a `WxH` display mode string inside Boxon's supported output range (`640×360`–`7680×4320`).
+fn parse_display_mode(spec: &str) -> Option<(u32, u32)> {
+    let (w, h) = spec.trim().split_once(['x', 'X'])?;
+    let (w, h) = (w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?);
+    ((640..=7680).contains(&w) && (360..=4320).contains(&h)).then_some((w, h))
+}
+
+/// The size of the display the console reports: `BOXON_DISPLAY_MODE=WxH`,
+/// `BOXON_OUTPUT=WxH`, or `overlay.conf`'s `output_resolution` if set (as a
+/// console reports the television it is plugged into: a Series X on a 1080p
+/// set lists a 1080p mode), else `3840x2160`.
 fn display_size() -> (u32, u32) {
     static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {
-        let asked = boxon_core::env::var("BOXON_DISPLAY_MODE").and_then(|v| {
-            let (w, h) = v.trim().split_once(['x', 'X'])?;
-            Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?))
-        });
-        let size = match asked {
-            Some((w, h)) if (640..=7680).contains(&w) && (360..=4320).contains(&h) => (w, h),
-            _ => (3840, 2160),
-        };
+        let size = boxon_core::env::var("BOXON_DISPLAY_MODE")
+            .as_deref()
+            .and_then(parse_display_mode)
+            .or_else(|| {
+                boxon_core::env::var("BOXON_OUTPUT")
+                    .as_deref()
+                    .and_then(parse_display_mode)
+            })
+            .or_else(|| {
+                boxon_core::live_config::load_overlay_defaults()
+                    .output_resolution
+                    .filter(|&(w, h)| (640..=7680).contains(&w) && (360..=4320).contains(&h))
+            })
+            .unwrap_or((3840, 2160));
         tracing::info!(width = size.0, height = size.1, "display mode reported to the title");
         size
     })
@@ -367,5 +379,17 @@ mod tests {
             assert_eq!(enumerate(object, 1, &mut out), NOT_FOUND, "{method}");
             assert!(out.is_null(), "{method} left a stale output pointer");
         }
+    }
+
+    #[test]
+    fn parse_display_mode_validates_format_and_bounds() {
+        assert_eq!(parse_display_mode("1920x1080"), Some((1920, 1080)));
+        assert_eq!(parse_display_mode(" 3840 X 2160 "), Some((3840, 2160)));
+        assert_eq!(parse_display_mode("640x360"), Some((640, 360)));
+        assert_eq!(parse_display_mode("7680x4320"), Some((7680, 4320)));
+        assert_eq!(parse_display_mode("639x360"), None);
+        assert_eq!(parse_display_mode("1920x359"), None);
+        assert_eq!(parse_display_mode("8000x4320"), None);
+        assert_eq!(parse_display_mode("invalid"), None);
     }
 }

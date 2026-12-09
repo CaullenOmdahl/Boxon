@@ -444,7 +444,7 @@ fn vkshader_env_switches_and_shader_cache_fingerprint_are_tracked() {
     assert!(failures.is_empty(), "shader switch/cache policy:\n  {}", failures.join("\n  "));
 }
 
-/// Mechanical check of AGENTS.md Rules 11–13: the in-repo wiki ledgers and hard diagnosis/refactor
+/// Mechanical check of AGENTS.md Rules 11–16: the in-repo wiki ledgers and hard diagnosis/refactor/execution
 /// rules must remain present, and key cross-crate `SLOT_STRIDES`/`RAW_TWIN` constants stay aligned.
 #[test]
 fn wiki_ledgers_and_hard_rules_present() {
@@ -454,6 +454,9 @@ fn wiki_ledgers_and_hard_rules_present() {
         "Evidence-First Diagnosis & Unknowns Discipline",
         "Obligation-Led Refactoring & Differential Parity",
         "Inline Rustdoc & Wiki Sync on Every Touch",
+        "Full-Scope Completion & Issue-Closure Gate",
+        "End-to-End Wiring (No No-Op Flags, Stubs, or Dead Controls)",
+        "Artifact Freshness & Process Hygiene Before Hand-Off",
         "docs/wiki/unknowns.md",
         "docs/wiki/obligations.md",
     ] {

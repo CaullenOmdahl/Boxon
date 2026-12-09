@@ -23,8 +23,46 @@ const state = {
   logs: [],
   logDrawerOpen: false,
   autoTuneReport: null,
+  overlayProfileMode: null,
   toasts: [],
 };
+
+function inferOverlayProfileMode(cfg) {
+  if (!cfg) return "custom";
+  const console = cfg.console_profile || "series-x";
+  const rt = cfg.rt_enabled ?? true;
+  const scale = Number(cfg.render_scale ?? 1.0);
+  const autoScale = cfg.render_scale_auto ?? false;
+  const present = cfg.present_mode || "mailbox";
+  const shadow = cfg.shadow_scale || "native";
+  const mip = Number(cfg.mip_drop ?? 0);
+  const budget = Number(cfg.streaming_budget_mb ?? 0);
+  if (
+    console === "series-s" &&
+    rt &&
+    !autoScale &&
+    present === "mailbox" &&
+    Math.abs(scale - 1.0) < 0.015 &&
+    shadow === "native" &&
+    mip === 0 &&
+    budget === 0
+  ) {
+    return "series-s";
+  }
+  if (
+    console !== "series-s" &&
+    rt &&
+    !autoScale &&
+    present === "mailbox" &&
+    Math.abs(scale - 0.67) < 0.015 &&
+    shadow === "native" &&
+    mip === 0 &&
+    budget === 0
+  ) {
+    return "series-x";
+  }
+  return "custom";
+}
 
 let warmTimerInterval = null;
 let warmLocalTickStart = null;
@@ -497,10 +535,9 @@ function renderProfiles() {
   const isPw = launchMode === "portwatch_rt_on" || launchMode === "portwatch_rt_off";
   const isDiag = launchMode === "diagnostic";
   const lockBadge = (tag) => `<span class="lock-pill">${esc(tag)}</span>`;
-  const upscaler = cfg.upscaler || "auto";
-  const scaleAuto = isPw ? false : (cfg.render_scale_auto ?? true);
-  const minScale = upscaler === "fsr" ? 0.67 : 0.5;
-  const effScale = isPw ? 0.67 : Math.max(minScale, Number(cfg.render_scale ?? 1.0));
+  const hasFfxProfile = !!(state.profile?.doc && state.profile.doc.schema_version);
+  const upscaler = hasFfxProfile ? (cfg.upscaler || "auto") : "auto";
+  const effScale = isPw ? 0.67 : Math.min(1.0, Math.max(0.67, Number(cfg.render_scale ?? 1.0)));
   const shownHud = isDiag
     ? "detailed"
     : isPw
@@ -510,7 +547,6 @@ function renderProfiles() {
   const shownDiagLog = isDiag ? true : cfg.diagnostic_log;
   const shownWindow = isPw ? "fullscreen" : (cfg.window_mode || "borderless");
   const shownRes = isPw ? "3840x2160" : cfg.output_resolution;
-  const shownUpscaler = upscaler;
   const shownAniso = isPw ? "off" : cfg.aniso;
   const shownSharpen = isPw ? 0 : Number(cfg.sharpen ?? 0);
   const shownGamescope = isPw ? true : cfg.use_gamescope;
@@ -522,20 +558,37 @@ function renderProfiles() {
     : launchMode === "portwatch_rt_off"
       ? false
       : (cfg.rt_enabled ?? true);
+  const shownFps = isPw ? (cfg.fps_limit === 0 ? 0 : 60) : Number(cfg.fps_limit ?? 0);
   const modeLock = isPw ? lockBadge("PortWatch") : isDiag ? lockBadge("Diagnostic") : "";
   const pwLock = isPw ? lockBadge("PortWatch") : "";
   const diagLock = isDiag ? lockBadge("Diagnostic") : "";
+  const shownConsole = isPw ? "series-x" : (cfg.console_profile || "series-x");
+  if (!state.overlayProfileMode) {
+    state.overlayProfileMode = inferOverlayProfileMode(cfg);
+  }
+  const profileMode = isPw ? "series-x" : state.overlayProfileMode;
   return `
     <div class="page-header">
       <div>
         <h1 class="page-title">Overlay &amp; profiles</h1>
-        <p class="page-subtitle">Diagnostic HUD, PortWatch benchmark mode, upscaling, and per-game overlay schemas.</p>
+        <p class="page-subtitle">Profile mode, graphics scaling, display options, and per-game schemas.</p>
       </div>
     </div>
 
     <div class="panel">
-      <h2 class="panel-title">Diagnostic &amp; stream overlay</h2>
+      <h2 class="panel-title">Profile &amp; display settings</h2>
       <div class="form-grid">
+        <div class="form-label">Profile mode ${pwLock} ${hintTip("Series S and Series X apply locked verified profiles immediately. Choose Custom to tune Base Target, Render Scale, Ray Tracing, Shadow Scale, Mip Drop, Streaming Budget, FPS Limit, Display Mode, and Present options.")}</div>
+        <div class="segmented">
+          ${[
+            ["series-s", "Series S"],
+            ["series-x", "Series X"],
+            ["custom", "Custom"],
+          ]
+            .map(([val, lbl]) => `<button class="seg-btn ${profileMode === val ? "active" : ""}" data-ov-profile-mode="${val}" type="button" ${isPw ? "disabled" : ""}>${lbl}</button>`)
+            .join("")}
+        </div>
+
         <div class="form-label">Launch mode ${hintTip("Normal: uses your configured settings. Diagnostic: forces Detailed HUD, live log, markers, GPU queue stats, and frame capture hooks. PortWatch: locks Series X, 3840x2160 @ 67%, Gamescope 4K scaling, Detailed HUD, and PresentMon CSV logging.")}</div>
         <div class="segmented">
           ${[
@@ -546,13 +599,6 @@ function renderProfiles() {
           ]
             .map(([val, lbl]) => `<button class="seg-btn ${launchMode === val ? "active" : ""}" data-ov-mode="${val}" type="button">${lbl}</button>`)
             .join("")}
-        </div>
-
-        <div class="form-label">Corner Mini-HUD ${modeLock} ${hintTip("Shows live FPS, frame time, and VRAM usage on top of the game. Toggle in-game anytime with F10.")}</div>
-        <div class="segmented">
-          <button class="seg-btn ${shownHud === "off" ? "active" : ""}" data-ov-hud="off" type="button" ${isPw || isDiag ? "disabled" : ""}>Off</button>
-          <button class="seg-btn ${shownHud === "compact" ? "active" : ""}" data-ov-hud="compact" type="button" ${isDiag ? "disabled" : ""}>Compact</button>
-          <button class="seg-btn ${shownHud === "detailed" ? "active" : ""}" data-ov-hud="detailed" type="button" ${isDiag ? "disabled" : ""}>Detailed</button>
         </div>
 
         <div class="form-label">Shader compile banner ${diagLock} ${hintTip("Displays a corner notice whenever Vulkan pauses to compile new shaders or pipelines.")}</div>
@@ -570,125 +616,137 @@ function renderProfiles() {
           <button class="btn" id="btn-open-diag-log" type="button">Open log folder</button>
         </div>
 
-        <div class="form-label">Present mode ${pwLock} ${hintTip("Immediate: lowest latency, may tear. Mailbox: low latency without tearing. Fifo (VSync): locked to monitor refresh.")}</div>
-        <div class="segmented">
-          <button class="seg-btn ${cfg.present_mode === "immediate" ? "active" : ""}" data-ov-present="immediate" type="button" ${isPw ? "disabled" : ""}>Immediate</button>
-          <button class="seg-btn ${cfg.present_mode === "mailbox" ? "active" : ""}" data-ov-present="mailbox" type="button" ${isPw ? "disabled" : ""}>Mailbox</button>
-          <button class="seg-btn ${cfg.present_mode === "fifo" ? "active" : ""}" data-ov-present="fifo" type="button" ${isPw ? "disabled" : ""}>Fifo (VSync)</button>
-        </div>
-
-        <div class="form-label">Display mode ${pwLock} ${hintTip("Fullscreen: dedicated full-screen display. Borderless: fills the screen without borders for fast Alt+Tab. Windowed: standard floating window. Alt+Enter / F11 also toggles in-game.")}</div>
-        <div class="segmented">
-          ${[
-            ["fullscreen", "Fullscreen"],
-            ["borderless", "Borderless"],
-            ["windowed", "Windowed"],
-          ]
-            .map(([val, lbl]) => `<button class="seg-btn ${shownWindow === val ? "active" : ""}" data-ov-window="${val}" type="button" ${isPw ? "disabled" : ""}>${lbl}</button>`)
-            .join("")}
-        </div>
-
-        <div class="form-label">Output resolution ${pwLock} ${hintTip("Target swapchain / window resolution passed to vkback and Gamescope.")}</div>
-        <select class="select" id="sel-output-res" style="width:180px;" ${isPw ? "disabled" : ""}>
-          ${resModes.map((m) => `<option value="${m}" ${shownRes === m ? "selected" : ""}>${m}</option>`).join("")}
-        </select>
-
-        <div class="form-label">Upscaler ${hintTip("Game default lets Series S/X choose its native upscaler. FSR (Quality >= 67%) sets BOXON_UPSCALER=7 and BOXON_FFX_SCALE without frame generation.")}</div>
-        <div class="segmented">
-          ${[
-            ["auto", "Game default"],
-            ["fsr", "FSR (Quality >= 67%)"],
-          ]
-            .map(([val, lbl]) => `<button class="seg-btn ${shownUpscaler === val ? "active" : ""}" data-ov-upscaler="${val}" type="button">${lbl}</button>`)
-            .join("")}
-        </div>
-
-        <div class="form-label">Internal render scale ${pwLock} ${hintTip("Leave checked to unset BOXON_RENDER_SCALE so Series S and Series X use their exact stock internal scaling, or uncheck to override manually.")}</div>
-        <div style="display:flex;flex-direction:column;gap:8px;">
-          <label class="form-row" style="cursor:${isPw ? "not-allowed" : "pointer"};">
-            <input id="chk-scale-auto" type="checkbox" ${scaleAuto ? "checked" : ""} ${isPw ? "disabled" : ""}>
-            <span>Use game's stock console scale (Series S/X default)</span>
-          </label>
-          <div class="range-wrap">
-            <input id="inp-ov-scale-global" type="range" min="${minScale}" max="1.0" step="0.01" value="${effScale.toFixed(2)}" ${isPw || (scaleAuto && upscaler === "auto") ? "disabled" : ""}>
-            <span id="lbl-ov-scale-global" class="mono">${isPw ? "67% (2560×1440 locked)" : scaleAuto && upscaler === "auto" ? "Stock (unset)" : `${Math.round(effScale * 100)}% (${effScale.toFixed(2)}x)`}</span>
-          </div>
-        </div>
-
         <div class="form-label">Stream capture ${pwLock} ${hintTip("Launches the game inside a Gamescope virtual display so OBS and screen recorders capture cleanly.")}</div>
         <label class="form-row" style="cursor:${isPw ? "not-allowed" : "pointer"};">
           <input id="chk-gamescope" type="checkbox" ${shownGamescope ? "checked" : ""} ${isPw ? "disabled" : ""}>
           <span>Wrap launch in Gamescope virtual display (for OBS / streaming)</span>
         </label>
-
-        <div class="form-label">Anisotropic filtering ${pwLock} ${hintTip("Sharpens textures viewed at steep angles (roads, floors) with minimal GPU cost.")}</div>
-        <div class="segmented">
-          ${["off", "4x", "8x", "16x"]
-            .map((a) => `<button class="seg-btn ${shownAniso === a ? "active" : ""}" data-ov-aniso="${a}" type="button" ${isPw ? "disabled" : ""}>${a === "off" ? "Off" : a.toUpperCase()}</button>`)
-            .join("")}
-        </div>
-
-        <div class="form-label">Present sharpening ${pwLock} ${hintTip("Lightweight post-present CAS sharpening pass. Higher values make edges crisper.")}</div>
-        <div class="range-wrap">
-          <input id="inp-sharpen" type="range" min="0" max="1" step="0.1" value="${shownSharpen}" ${isPw ? "disabled" : ""}>
-          <span id="lbl-sharpen" class="mono">${shownSharpen <= 0.05 ? "Off" : shownSharpen.toFixed(1)}</span>
-        </div>
-
-        <div class="form-label">Streaming detile budget ${pwLock} ${hintTip("Max MB of streamed Xbox textures converted per frame. Lower (32 MB) smooths frame pacing; higher (128–256 MB) reduces texture pop-in.")}</div>
-        <div class="segmented">
-          ${[32, 64, 128, 256]
-            .map((mb) => `<button class="seg-btn ${Number(cfg.refresh_mb) === mb ? "active" : ""}" data-ov-refresh="${mb}" type="button" ${isPw ? "disabled" : ""}>${mb} MB</button>`)
-            .join("")}
-        </div>
-
-        <div class="form-label">Texture mip drop ${pwLock} ${hintTip("Drop highest texture mips on VRAM-constrained GPUs (0 = Native, 1 = Half, 2 = Quarter).")}</div>
-        <div class="segmented">
-          ${[
-            [0, "0 (Native)"],
-            [1, "1 (Half)"],
-            [2, "2 (Quarter)"],
-          ]
-            .map(([val, lbl]) => `<button class="seg-btn ${shownMipDrop === val ? "active" : ""}" data-ov-mip-drop="${val}" type="button" ${isPw ? "disabled" : ""}>${lbl}</button>`)
-            .join("")}
-        </div>
-
-        <div class="form-label">Streaming pool budget ${pwLock} ${hintTip("Soft VRAM budget ceiling for texture residency and eviction.")}</div>
-        <div class="segmented">
-          ${[
-            [0, "Auto"],
-            [512, "512 MB"],
-            [1024, "1024 MB"],
-            [2048, "2048 MB"],
-          ]
-            .map(([mb, lbl]) => `<button class="seg-btn ${shownBudgetMb === mb ? "active" : ""}" data-ov-budget="${mb}" type="button" ${isPw ? "disabled" : ""}>${lbl}</button>`)
-            .join("")}
-        </div>
-
-        <div class="form-label">Shadow / probe scale ${pwLock} ${hintTip("Scales shadow and lighting probe cost on lower-tier GPUs.")}</div>
-        <div class="segmented">
-          ${[
-            ["native", "Native (100%)"],
-            ["half", "Half (50%)"],
-          ]
-            .map(([val, lbl]) => `<button class="seg-btn ${shownShadowScale === val ? "active" : ""}" data-ov-shadow="${val}" type="button" ${isPw ? "disabled" : ""}>${lbl}</button>`)
-            .join("")}
-        </div>
-
-        <div class="form-label">Ray tracing ${pwLock} ${hintTip("Enable or disable ray-traced indirect lighting (BOXON_RT) in normal launch mode.")}</div>
-        <div class="segmented">
-          ${[
-            ["on", "On (Native)"],
-            ["off", "Off"],
-          ]
-            .map(([val, lbl]) => `<button class="seg-btn ${(shownRtEnabled ? "on" : "off") === val ? "active" : ""}" data-ov-rt="${val}" type="button" ${isPw ? "disabled" : ""}>${lbl}</button>`)
-            .join("")}
-        </div>
       </div>
+
+      ${
+        profileMode !== "custom"
+          ? `<div class="warm-card" style="margin-top:16px;">
+               <div style="font-weight:700;">${profileMode === "series-s" ? "Series S (Locked Profile)" : "Series X (Locked Profile)"}</div>
+               <div class="muted" style="font-size:12.5px;margin-top:4px;">
+                 ${
+                   profileMode === "series-s"
+                     ? "1920x1080 Base Target · Render Scale 1.00× · Ray Tracing Off · Mailbox Present · Native Shadows · Mip Drop 0 · Auto Pool Budget"
+                     : "3840x2160 Base Target · Render Scale 0.67× · Ray Tracing On · Mailbox Present · Native Shadows · Mip Drop 0 · Auto Pool Budget"
+                 }
+               </div>
+             </div>`
+          : `<div class="form-grid" style="margin-top:16px;padding-top:16px;border-top:1px solid var(--border);">
+               <div class="form-label">Base target ${hintTip("Hardware target reported to the game: Series S (1920x1080) or Series X (3840x2160).")}</div>
+               <div class="segmented">
+                 <button class="seg-btn ${shownConsole === "series-s" ? "active" : ""}" data-ov-console="series-s" type="button">Series S (1920x1080)</button>
+                 <button class="seg-btn ${shownConsole !== "series-s" ? "active" : ""}" data-ov-console="series-x" type="button">Series X (3840x2160)</button>
+               </div>
+
+               <div class="form-label">Render scale ${hintTip("Internal upscaler minimum scale (0.67–1.00), wired automatically via runtime own_scale discovery.")}</div>
+               <div class="range-wrap">
+                 <input id="inp-ov-scale-global" type="range" min="0.67" max="1.0" step="0.01" value="${effScale.toFixed(2)}">
+                 <span id="lbl-ov-scale-global" class="mono">${Math.round(effScale * 100)}% (${effScale.toFixed(2)}x)</span>
+               </div>
+
+               <div class="form-label">Upscaler ${hasFfxProfile ? "" : lockBadge("No profile picker")} ${hintTip("FidelityFX FSR requires a loaded title profile with picker/ffx_scale support; disabled otherwise (picker: None).")}</div>
+               <div class="segmented">
+                 <button class="seg-btn ${upscaler === "auto" ? "active" : ""}" data-ov-upscaler="auto" type="button">Game default</button>
+                 <button class="seg-btn ${upscaler === "fsr" ? "active" : ""}" data-ov-upscaler="fsr" type="button" ${hasFfxProfile ? "" : "disabled"}>FSR (Quality >= 67%)</button>
+               </div>
+
+               <div class="form-label">Ray tracing ${hintTip("Hardware ray-query acceleration (RTGI & reflections). Turning Off forces zero-ray fallback (BOXON_RT=0), which removes indirect lighting and glass reflections in titles without a raster GI fallback.")}</div>
+               <div class="segmented">
+                 <button class="seg-btn ${shownRtEnabled ? "active" : ""}" data-ov-rt="on" type="button">On (Native)</button>
+                 <button class="seg-btn ${!shownRtEnabled ? "active" : ""}" data-ov-rt="off" type="button">Off</button>
+               </div>
+
+               <div class="form-label">Shadow / probe scale ${hintTip("Scales shadow and lighting probe cost on lower-tier GPUs.")}</div>
+               <div class="segmented">
+                 <button class="seg-btn ${shownShadowScale === "native" ? "active" : ""}" data-ov-shadow="native" type="button">Native (100%)</button>
+                 <button class="seg-btn ${shownShadowScale === "half" ? "active" : ""}" data-ov-shadow="half" type="button">Half (50%)</button>
+               </div>
+
+               <div class="form-label">Texture mip drop ${hintTip("Drop highest texture mips on VRAM-constrained GPUs (0 = Native, 1 = Half, 2 = Quarter).")}</div>
+               <div class="segmented">
+                 ${[
+                   [0, "0 (Native)"],
+                   [1, "1 (Half)"],
+                   [2, "2 (Quarter)"],
+                 ]
+                   .map(([val, lbl]) => `<button class="seg-btn ${shownMipDrop === val ? "active" : ""}" data-ov-mip-drop="${val}" type="button">${lbl}</button>`)
+                   .join("")}
+               </div>
+
+               <div class="form-label">Streaming pool budget ${hintTip("Soft VRAM budget ceiling for texture residency and eviction.")}</div>
+               <div class="segmented">
+                 ${[
+                   [0, "Auto"],
+                   [512, "512 MB"],
+                   [1024, "1024 MB"],
+                   [2048, "2048 MB"],
+                 ]
+                   .map(([mb, lbl]) => `<button class="seg-btn ${shownBudgetMb === mb ? "active" : ""}" data-ov-budget="${mb}" type="button">${lbl}</button>`)
+                   .join("")}
+               </div>
+
+               <div class="form-label">Streaming detile budget ${hintTip("Max MB of streamed Xbox textures converted per frame.")}</div>
+               <div class="segmented">
+                 ${[32, 64, 128, 256]
+                   .map((mb) => `<button class="seg-btn ${Number(cfg.refresh_mb) === mb ? "active" : ""}" data-ov-refresh="${mb}" type="button">${mb} MB</button>`)
+                   .join("")}
+               </div>
+
+               <div class="form-label">FPS limit (0 = uncapped)</div>
+               <input class="input" id="inp-ov-fps-limit" type="number" min="0" max="240" value="${shownFps}" style="width:120px">
+
+               <div class="form-label">Display mode ${hintTip("Fullscreen or Borderless fills your physical monitor; Windowed sizes a centered floating window to Window Size.")}</div>
+               <div class="segmented">
+                 ${[
+                   ["fullscreen", "Fullscreen"],
+                   ["borderless", "Borderless"],
+                   ["windowed", "Windowed"],
+                 ]
+                   .map(([val, lbl]) => `<button class="seg-btn ${shownWindow === val ? "active" : ""}" data-ov-window="${val}" type="button">${lbl}</button>`)
+                   .join("")}
+               </div>
+
+               <div class="form-label">Window resolution ${shownWindow === "windowed" ? "" : lockBadge("Windowed mode only")} ${hintTip("Floating window dimensions passed to Win32 CreateWindowEx when Display mode is Windowed. Disabled in Fullscreen/Borderless because output resolution follows your display.")}</div>
+               <select class="select" id="sel-output-res" style="width:180px;" ${shownWindow === "windowed" ? "" : "disabled"}>
+                 ${resModes.map((m) => `<option value="${m}" ${shownRes === m ? "selected" : ""}>${m}</option>`).join("")}
+               </select>
+
+               <div class="form-label">Present mode ${hintTip("Immediate: lowest latency, may tear. Mailbox: low latency without tearing. Fifo (VSync): locked to monitor refresh.")}</div>
+               <div class="segmented">
+                 <button class="seg-btn ${cfg.present_mode === "immediate" ? "active" : ""}" data-ov-present="immediate" type="button">Immediate</button>
+                 <button class="seg-btn ${cfg.present_mode === "mailbox" ? "active" : ""}" data-ov-present="mailbox" type="button">Mailbox</button>
+                 <button class="seg-btn ${cfg.present_mode === "fifo" ? "active" : ""}" data-ov-present="fifo" type="button">Fifo (VSync)</button>
+               </div>
+
+               <div class="form-label">Anisotropic filtering</div>
+               <div class="segmented">
+                 ${["off", "4x", "8x", "16x"]
+                   .map((a) => `<button class="seg-btn ${shownAniso === a ? "active" : ""}" data-ov-aniso="${a}" type="button">${a === "off" ? "Off" : a.toUpperCase()}</button>`)
+                   .join("")}
+               </div>
+
+               <div class="form-label">Present sharpening</div>
+               <div class="range-wrap">
+                 <input id="inp-sharpen" type="range" min="0" max="1" step="0.1" value="${shownSharpen}">
+                 <span id="lbl-sharpen" class="mono">${shownSharpen <= 0.05 ? "Off" : shownSharpen.toFixed(1)}</span>
+               </div>
+
+               <div class="form-label">Corner Mini-HUD ${modeLock} ${hintTip("Shows live FPS, frame time, and VRAM usage on top of the game. Toggle in-game anytime with F10.")}</div>
+               <div class="segmented">
+                 <button class="seg-btn ${shownHud === "off" ? "active" : ""}" data-ov-hud="off" type="button" ${isDiag ? "disabled" : ""}>Off</button>
+                 <button class="seg-btn ${shownHud === "compact" ? "active" : ""}" data-ov-hud="compact" type="button" ${isDiag ? "disabled" : ""}>Compact</button>
+                 <button class="seg-btn ${shownHud === "detailed" ? "active" : ""}" data-ov-hud="detailed" type="button" ${isDiag ? "disabled" : ""}>Detailed</button>
+               </div>
+             </div>`
+      }
 
       <div class="form-row" style="margin-top:18px;">
         <button class="btn btn-primary" id="btn-save-overlay" type="button">Apply overlay settings</button>
-        <button class="btn" id="btn-auto-tune" type="button" ${isPw ? "disabled" : ""}>Auto-tune from hardware</button>
-        <button class="btn" id="btn-low-vram-preset" type="button" ${isPw ? "disabled" : ""}>Low-VRAM (&lt;=6 GB)</button>
+        ${profileMode === "custom" ? `<button class="btn" id="btn-auto-tune" type="button" ${isPw ? "disabled" : ""}>Auto-tune from hardware</button>` : ""}
         <button class="btn" id="btn-toggle-logs-inline" type="button">${state.logDrawerOpen ? "Hide session log" : "View session log"}</button>
       </div>
       ${
@@ -824,20 +882,15 @@ function renderSaves() {
 
 function renderSettings() {
   const cfg = state.config;
-  const entry = selectedEntry();
   const gpus = state.hardware.gpus || [];
   const showGpuPicker = gpus.length > 1 || !!cfg.gpu_selector;
   const isPw = cfg.launch_mode === "portwatch_rt_on" || cfg.launch_mode === "portwatch_rt_off";
-  const pwLock = isPw ? `<span class="lock-pill">PortWatch</span>` : "";
-  const shownConsole = isPw ? "series-x" : cfg.console_profile;
-  const shownScale = isPw ? 0.67 : Number(cfg.render_scale);
-  const shownFps = isPw ? (cfg.fps_limit === 0 ? 0 : 60) : cfg.fps_limit;
 
   return `
     <div class="page-header">
       <div>
         <h1 class="page-title">Settings</h1>
-        <p class="page-subtitle">Runtime defaults, paths, and per-game overrides.</p>
+        <p class="page-subtitle">Appearance, graphics card, folders, and diagnostic tools.</p>
       </div>
     </div>
 
@@ -845,7 +898,7 @@ function renderSettings() {
       isPw
         ? `<div class="warm-card" style="margin-top:0;margin-bottom:16px;">
             <div style="font-weight:700;">PortWatch benchmark mode is active</div>
-            <div class="muted" style="font-size:12.5px;margin-top:4px;">Console, resolution scale, FPS, and per-game overrides are locked to Lab rules. Switch Launch mode back to Normal in Overlay &amp; Profiles to unlock.</div>
+            <div class="muted" style="font-size:12.5px;margin-top:4px;">Graphics profile options are locked to Lab rules. Switch Launch mode back to Normal in Overlay &amp; Profiles to unlock.</div>
           </div>`
         : ""
     }
@@ -857,21 +910,6 @@ function renderSettings() {
           <button class="seg-btn ${cfg.dark_theme ? "active" : ""}" data-set-theme="dark" type="button">Pit wall (dark)</button>
           <button class="seg-btn ${!cfg.dark_theme ? "active" : ""}" data-set-theme="light" type="button">Daylight (light)</button>
         </div>
-
-        <div class="form-label">Console profile ${pwLock}</div>
-        <div class="segmented">
-          <button class="seg-btn ${shownConsole === "series-x" ? "active" : ""}" data-set-console="series-x" type="button" ${isPw ? "disabled" : ""}>Series X</button>
-          <button class="seg-btn ${shownConsole === "series-s" ? "active" : ""}" data-set-console="series-s" type="button" ${isPw ? "disabled" : ""}>Series S</button>
-        </div>
-
-        <div class="form-label">Resolution scale ${pwLock}</div>
-        <div class="range-wrap">
-          <input id="inp-scale" type="range" min="0.5" max="1.0" step="0.05" value="${shownScale}" ${isPw ? "disabled" : ""}>
-          <span id="lbl-scale" class="mono">${shownScale.toFixed(2)}×</span>
-        </div>
-
-        <div class="form-label">FPS limit (0 = uncapped) ${pwLock}</div>
-        <input class="input" id="inp-fps" type="number" min="0" max="240" value="${shownFps}" style="width:120px" ${isPw ? "disabled" : ""}>
 
         ${
           showGpuPicker
@@ -933,25 +971,6 @@ function renderSettings() {
         <button class="btn btn-primary" id="btn-save-settings" type="button">Save settings</button>
         <button class="btn" id="btn-copy-diag" type="button">Copy diagnostics</button>
       </div>
-    </div>
-
-    <div class="panel">
-      <h2 class="panel-title">Per-game overrides</h2>
-      ${
-        entry
-          ? `<p class="muted" style="margin-top:0;">Selected game: <strong>${esc(entry.display_name)}</strong> (${esc(entry.title_id)})</p>
-             <div class="form-grid">
-               <div class="form-label">FPS limit override ${pwLock}</div>
-               <input class="input" id="inp-ov-fps" type="text" placeholder="Use global default" value="${entry && state.titleOverride.fps_limit !== null ? esc(state.titleOverride.fps_limit) : ""}" ${isPw ? "disabled" : ""}>
-               <div class="form-label">Resolution scale override ${pwLock}</div>
-               <input class="input" id="inp-ov-scale" type="text" placeholder="Use global default (0.50 - 1.00)" value="${entry && state.titleOverride.render_scale !== null ? esc(state.titleOverride.render_scale) : ""}" ${isPw ? "disabled" : ""}>
-             </div>
-             <div class="form-row" style="margin-top:14px;">
-               <button class="btn btn-primary" id="btn-ov-save" type="button" ${isPw ? "disabled" : ""}>Save override</button>
-               <button class="btn" id="btn-ov-reset" type="button" ${isPw ? "disabled" : ""}>Reset to default</button>
-             </div>`
-          : `<p class="muted">Select a game in Library to edit per-game overrides.</p>`
-      }
     </div>
   `;
 }
@@ -1175,16 +1194,23 @@ function renderLaunchModal() {
       state.launchModal.open = false;
       renderLaunchModal();
     };
-    modal.querySelector("#btn-lm-skip").onclick = () => {
+    modal.querySelector("#btn-lm-skip").onclick = async () => {
       state.launchModal.open = false;
       renderLaunchModal();
       if (state.config?.launch_mode === "diagnostic") {
         state.logDrawerOpen = true;
         renderLogDrawer();
       }
-      invoke("launch_title", { titleId: entry.title_id, warmFirst: false }).catch((err) => addToast("fault", "Launch failed:", err));
+      try {
+        if (state.config) {
+          state.hardware = await invoke("save_config", { cfg: state.config });
+        }
+        await invoke("launch_title", { titleId: entry.title_id, warmFirst: false });
+      } catch (err) {
+        addToast("fault", "Launch failed:", err);
+      }
     };
-    modal.querySelector("#btn-lm-prepare").onclick = () => {
+    modal.querySelector("#btn-lm-prepare").onclick = async () => {
       state.launchModal.phase = "warming";
       renderLaunchModal();
       renderWarmOnly();
@@ -1192,11 +1218,16 @@ function renderLaunchModal() {
         state.logDrawerOpen = true;
         renderLogDrawer();
       }
-      invoke("launch_title", { titleId: entry.title_id, warmFirst: true }).catch((err) => {
+      try {
+        if (state.config) {
+          state.hardware = await invoke("save_config", { cfg: state.config });
+        }
+        await invoke("launch_title", { titleId: entry.title_id, warmFirst: true });
+      } catch (err) {
         state.launchModal.open = false;
         renderLaunchModal();
         addToast("fault", "Launch failed:", err);
-      });
+      }
     };
   } else {
     modal.innerHTML = `
@@ -1300,11 +1331,56 @@ function bindViewHandlers(root) {
   });
 
   // Overlay & Profiles
+  const LOCKED_PROFILES = {
+    "series-s": { label: "Series S", console_profile: "series-s", output_resolution: "1920x1080", render_scale: 1.0, rt_enabled: true, present_mode: "mailbox", shadow_scale: "native", mip_drop: 0, streaming_budget_mb: 0 },
+    "series-x": { label: "Series X", console_profile: "series-x", output_resolution: "3840x2160", render_scale: 0.67, rt_enabled: true, present_mode: "mailbox", shadow_scale: "native", mip_drop: 0, streaming_budget_mb: 0 },
+  };
+  root.querySelectorAll("[data-ov-profile-mode]").forEach((btn) => {
+    btn.onclick = async () => {
+      const mode = btn.dataset.ovProfileMode;
+      state.overlayProfileMode = mode;
+      const p = LOCKED_PROFILES[mode];
+      if (!p) {
+        if (!(state.profile?.doc && state.profile.doc.schema_version)) {
+          state.config.upscaler = "auto";
+        }
+        render();
+        return;
+      }
+      state.config.console_profile = p.console_profile;
+      state.config.output_resolution = p.output_resolution;
+      state.config.render_scale_auto = false;
+      state.config.render_scale = p.render_scale;
+      state.config.rt_enabled = p.rt_enabled;
+      state.config.present_mode = p.present_mode;
+      state.config.shadow_scale = p.shadow_scale;
+      state.config.mip_drop = p.mip_drop;
+      state.config.streaming_budget_mb = p.streaming_budget_mb;
+      state.config.upscaler = "auto";
+      try {
+        state.hardware = await invoke("save_config", { cfg: state.config });
+        render();
+        addToast("ok", `${p.label} profile:`, "Locked and saved to overlay.conf and launch settings.");
+      } catch (e) {
+        render();
+        addToast("fault", "Profile save failed:", e);
+      }
+    };
+  });
+  root.querySelectorAll("[data-ov-console]").forEach((btn) => {
+    btn.onclick = () => {
+      state.config.console_profile = btn.dataset.ovConsole;
+      state.config.output_resolution = btn.dataset.ovConsole === "series-s" ? "1920x1080" : "3840x2160";
+      render();
+    };
+  });
   root.querySelectorAll("[data-ov-mode]").forEach((btn) => {
     btn.onclick = () => { state.config.launch_mode = btn.dataset.ovMode; render(); };
   });
   root.querySelectorAll("[data-ov-upscaler]").forEach((btn) => {
     btn.onclick = () => {
+      const hasProfile = !!(state.profile?.doc && state.profile.doc.schema_version);
+      if (btn.dataset.ovUpscaler === "fsr" && !hasProfile) return;
       state.config.upscaler = btn.dataset.ovUpscaler;
       if (state.config.upscaler === "fsr" && Number(state.config.render_scale ?? 1.0) < 0.67) {
         state.config.render_scale = 0.67;
@@ -1312,20 +1388,20 @@ function bindViewHandlers(root) {
       render();
     };
   });
-  const chkScaleAuto = root.querySelector("#chk-scale-auto");
-  if (chkScaleAuto) {
-    chkScaleAuto.onchange = () => {
-      state.config.render_scale_auto = chkScaleAuto.checked;
-      render();
-    };
-  }
   const ovScaleInp = root.querySelector("#inp-ov-scale-global");
   if (ovScaleInp) {
     ovScaleInp.oninput = () => {
       const val = Number(ovScaleInp.value);
+      state.config.render_scale_auto = false;
       state.config.render_scale = val;
       const lbl = root.querySelector("#lbl-ov-scale-global");
       if (lbl) lbl.textContent = `${Math.round(val * 100)}% (${val.toFixed(2)}x)`;
+    };
+  }
+  const ovFpsInp = root.querySelector("#inp-ov-fps-limit");
+  if (ovFpsInp) {
+    ovFpsInp.oninput = () => {
+      state.config.fps_limit = Math.max(0, Math.min(240, Number(ovFpsInp.value || 0)));
     };
   }
   root.querySelectorAll("[data-ov-hud]").forEach((btn) => {
@@ -1388,6 +1464,9 @@ function bindViewHandlers(root) {
   });
   on("btn-save-overlay", async () => {
     try {
+      if (!(state.profile?.doc && state.profile.doc.schema_version)) {
+        state.config.upscaler = "auto";
+      }
       state.hardware = await invoke("save_config", { cfg: state.config });
       addToast("ok", "Overlay applied:", "Updated ~/.config/boxon/overlay.conf and launch settings.");
       render();
@@ -1400,22 +1479,12 @@ function bindViewHandlers(root) {
       const report = await invoke("auto_tune_system");
       state.config = report.config;
       state.autoTuneReport = report;
+      state.overlayProfileMode = inferOverlayProfileMode(state.config);
       addToast("ok", "Auto-tuned:", `Applied recommended settings for ${report.profile.gpu_name}.`);
       render();
     } catch (e) {
       addToast("fault", "Auto-tune failed:", e);
     }
-  });
-  on("btn-low-vram-preset", () => {
-    state.config.mip_drop = 1;
-    state.config.refresh_mb = 32;
-    state.config.streaming_budget_mb = 1024;
-    state.config.shadow_scale = "half";
-    state.config.render_scale_auto = false;
-    state.config.render_scale = 0.75;
-    state.config.rt_enabled = false;
-    render();
-    addToast("ok", "Low-VRAM (<=6 GB):", "Applied preset (click Apply overlay settings to save).");
   });
 
   // Profiles
@@ -1528,24 +1597,11 @@ function bindViewHandlers(root) {
       render();
     };
   });
-  root.querySelectorAll("[data-set-console]").forEach((btn) => {
-    btn.onclick = () => { state.config.console_profile = btn.dataset.setConsole; render(); };
-  });
-  const scaleInp = root.querySelector("#inp-scale");
-  if (scaleInp) {
-    scaleInp.oninput = () => {
-      state.config.render_scale = Number(scaleInp.value);
-      const lbl = root.querySelector("#lbl-scale");
-      if (lbl) lbl.textContent = `${state.config.render_scale.toFixed(2)}×`;
-    };
-  }
   const chkDev = root.querySelector("#chk-dev");
   if (chkDev) {
     chkDev.onchange = () => { state.config.developer_mode = chkDev.checked; render(); };
   }
   const syncSettingsFields = () => {
-    const fps = root.querySelector("#inp-fps");
-    if (fps) state.config.fps_limit = Math.max(0, Math.min(240, Number(fps.value || 0)));
     const gpuSel = root.querySelector("#sel-gpu");
     if (gpuSel) state.config.gpu_selector = gpuSel.value;
     const gpuRaw = root.querySelector("#inp-gpu-raw");
@@ -1595,26 +1651,6 @@ function bindViewHandlers(root) {
     const report = await invoke("build_diagnostics");
     await navigator.clipboard.writeText(report);
     addToast("ok", "Copied:", "Diagnostics copied to clipboard.");
-  });
-  on("btn-ov-save", async () => {
-    const entry = selectedEntry();
-    if (!entry) return;
-    const fps = root.querySelector("#inp-ov-fps")?.value ?? "";
-    const scale = root.querySelector("#inp-ov-scale")?.value ?? "";
-    try {
-      state.titleOverride = await invoke("save_title_override_cmd", { titleId: entry.title_id, fps, scale });
-      addToast("ok", "Saved:", `Updated overrides for ${entry.display_name}.`);
-      render();
-    } catch (e) {
-      addToast("fault", "Invalid override:", e);
-    }
-  });
-  on("btn-ov-reset", async () => {
-    const entry = selectedEntry();
-    if (!entry) return;
-    state.titleOverride = await invoke("reset_title_override_cmd", { titleId: entry.title_id });
-    addToast("info", "Reset:", `${entry.display_name} now uses default settings.`);
-    render();
   });
 
   // Problems
@@ -2141,8 +2177,10 @@ async function init() {
     const { tone, prefix, body } = ev.payload;
     addToast(tone, prefix, body);
   });
-  await listen("session-log", (ev) => {
-    state.logs.push(ev.payload);
+  await listen("session-log-batch", (ev) => {
+    const batch = Array.isArray(ev.payload) ? ev.payload : [];
+    if (batch.length === 0) return;
+    state.logs.push(...batch);
     if (state.logs.length > 500) {
       state.logs.splice(0, state.logs.length - 500);
     }

@@ -367,3 +367,42 @@ fn apply_rt_env_normalizes_and_reflects_hw_rt_lift_switch() {
         assert_eq!(lift.and_then(|v| v).as_deref(), Some(std::ffi::OsStr::new("0")));
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn preload_skips_missing_db_and_usable_hits_memory_without_rw_open() {
+    let (d, tools) = offline("preload_ro");
+    assert!(!tools.db.exists());
+    assert_eq!(tools.preload().unwrap(), 0);
+    assert!(!tools.db.exists(), "preload must not create an empty db when self.db does not exist");
+
+    {
+        let t2 = tools.clone();
+        std::thread::spawn(move || settled(|| t2.translate("vertex", HASH)).unwrap()).join().unwrap();
+    }
+    assert!(tools.db.is_file());
+
+    let ro_dir = d.join("ro_db");
+    std::fs::create_dir_all(&ro_dir).unwrap();
+    let ro_db = ro_dir.join("tr-readonly.sqlite");
+    // Checkpoint WAL and switch `tools.db` to DELETE journal mode after the worker thread dropped
+    // its thread-local connection, then copy into a strictly read-only directory/file (0555/0444).
+    {
+        let c = rusqlite::Connection::open(&tools.db).unwrap();
+        let _: String = c.query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0)).unwrap();
+    }
+    std::fs::copy(&tools.db, &ro_db).unwrap();
+    std::fs::set_permissions(&ro_db, std::fs::Permissions::from_mode(0o444)).unwrap();
+    std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    let ro_tools = Tools::offline(tools.containers.clone(), ro_db.clone(), tools.translate_dir.clone(), tools.probe.clone());
+    let errs_before = DB_ERRORS.load(Relaxed);
+    assert_eq!(ro_tools.preload().unwrap(), 1);
+    assert!(ro_tools.usable("vertex", HASH));
+    assert_eq!(ro_tools.mem.looked_up.load(Relaxed), 0);
+    assert_eq!(DB_ERRORS.load(Relaxed), errs_before);
+
+    std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&ro_db, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}

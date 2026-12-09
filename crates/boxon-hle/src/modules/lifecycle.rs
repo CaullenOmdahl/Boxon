@@ -704,21 +704,63 @@ pub extern "system" fn SetWindowTextA(hwnd: HWND, text: PCSTR) -> i32 {
     unsafe { wm::SetWindowTextA(hwnd, text) }
 }
 
+/// Parses an explicit `WxH` window output size when running in `windowed` mode.
+fn parse_windowed_output(spec: &str) -> Option<(u32, u32)> {
+    let (w, h) = spec.trim().split_once(['x', 'X'])?;
+    let (w, h) = (w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?);
+    ((640..=7680).contains(&w) && (360..=4320).contains(&h)).then_some((w, h))
+}
+
+/// Resolves the requested windowed output size from `BOXON_WINDOW_MODE`, `BOXON_OUTPUT`,
+/// and `overlay.conf` defaults. Only applies when `window_mode == "windowed"`.
+fn requested_windowed_output_from(
+    window_mode: Option<&str>,
+    env_output: Option<&str>,
+    overlay_output: Option<(u32, u32)>,
+) -> Option<(i32, i32)> {
+    if !window_mode.is_some_and(|m| m.trim().eq_ignore_ascii_case("windowed")) {
+        return None;
+    }
+    let (w, h) = env_output
+        .and_then(parse_windowed_output)
+        .or_else(|| {
+            overlay_output.filter(|&(w, h)| (640..=7680).contains(&w) && (360..=4320).contains(&h))
+        })?;
+    Some((w as i32, h as i32))
+}
+
 /// A console title sizes its window to its render target (e.g. 3840x2160 on
 /// high-resolution consoles), which can exceed the host's screen.
-/// A top-level window larger than the work area is shrunk to fit, keeping
-/// its proportions, and centred; what it shows is scaled to it (the swap
-/// chain stretches).
+/// In `windowed` mode, honors `BOXON_OUTPUT` (or `overlay.conf` `output_resolution`)
+/// and fits + centers top-level windows inside the monitor's work area.
 fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32, i32) {
     let mut area = RECT::default();
     // SAFETY: `area` receives the primary monitor's work area.
     let known =
         unsafe { wm::SystemParametersInfoW(wm::SPI_GETWORKAREA, 0, (&raw mut area).cast(), 0) };
-    let fitted = fit_into(&area, width, height);
-    if !parent.is_null() || known == 0 || fitted == (width, height) {
+    if !parent.is_null() || known == 0 {
         return (x, y, width, height);
     }
-    tracing::info!(width, height, to = ?fitted, "title window fitted to the screen");
+    let window_mode = boxon_core::env::var("BOXON_WINDOW_MODE");
+    let env_output = boxon_core::env::var("BOXON_OUTPUT");
+    let overlay_output = boxon_core::live_config::load_overlay_defaults().output_resolution;
+    let override_size = (width >= 320 && height >= 200)
+        .then(|| {
+            requested_windowed_output_from(
+                window_mode.as_deref(),
+                env_output.as_deref(),
+                overlay_output,
+            )
+        })
+        .flatten();
+    let (target_w, target_h) = override_size.unwrap_or((width, height));
+    let fitted = fit_into(&area, target_w, target_h);
+    if override_size.is_none() && fitted == (width, height) {
+        return (x, y, width, height);
+    }
+    if fitted != (width, height) {
+        tracing::info!(width, height, to = ?fitted, "title window fitted to the screen");
+    }
     let (w, h) = fitted;
     let left = area.left + (area.right - area.left - w) / 2;
     let top = area.top + (area.bottom - area.top - h) / 2;
@@ -988,6 +1030,22 @@ mod tests {
         assert_eq!(
             fit_into(&area, wm::CW_USEDEFAULT, 0),
             (wm::CW_USEDEFAULT, 0)
+        );
+        assert_eq!(
+            requested_windowed_output_from(Some("windowed"), Some("1920x1080"), None),
+            Some((1920, 1080))
+        );
+        assert_eq!(
+            requested_windowed_output_from(Some("windowed"), None, Some((1280, 720))),
+            Some((1280, 720))
+        );
+        assert_eq!(
+            requested_windowed_output_from(Some("fullscreen"), Some("1920x1080"), None),
+            None
+        );
+        assert_eq!(
+            requested_windowed_output_from(Some("windowed"), Some("bad"), None),
+            None
         );
     }
 

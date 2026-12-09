@@ -529,9 +529,14 @@ impl Tools {
     }
 
     /// Reads every translation's interface row and every rectangle geometry stage into memory, so
-    /// `ready` and `rect_ready` answer for all of them without a job each (live, once at the
-    /// start, on a translation thread): how many interfaces. Preloads legacy `db` before primary
-    /// `db` so primary entries override legacy.
+    /// `ready` and `rect_ready` answer for all of them without a job each (live and `vk-store warm`,
+    /// once at the start): how many interfaces. Preloads legacy `db` before primary `db` so primary
+    /// entries override legacy.
+    ///
+    /// // INVARIANT: Preload opens an existing primary DB strictly read-only (`with_readonly`) so
+    /// // `vk-store warm` and live startup never acquire `READ_WRITE | CREATE` / WAL write locks,
+    /// // propagate `Err` if an existing DB cannot be read (never silently reporting `0` cached),
+    /// // and skip opening `!self.db.is_file()` so preload never creates an empty DB file.
     pub fn preload(&self) -> Result<usize, String> {
         let mut rows: FxMap<String, Vec<u8>> = FxMap::default();
         let mut rect_map: FxMap<String, Arc<Vec<u32>>> = FxMap::default();
@@ -541,8 +546,8 @@ impl Tools {
                 db_error(&e);
             }
         }
-        if self.db.is_file() || self.legacy_db.is_none() {
-            shaderdb::with(&self.db, Kind::Translations, |d| preload_db(d, tool, &mut rows, &mut rect_map))?;
+        if self.db.is_file() {
+            shaderdb::with_readonly(&self.db, Kind::Translations, |d| preload_db(d, tool, &mut rows, &mut rect_map))?;
         }
         lk(&self.mem.rect).extend(rect_map);
         let n = rows.len();
@@ -697,11 +702,17 @@ impl Tools {
         Ok(t)
     }
 
-    /// Whether the database's entry of the shader can be used: there, the meta of the shape
-    /// `parse` reads, the SPIR-V whole by its length. An entry that is there and
-    /// cannot be used is removed and counted (`CACHE_REMADE`), so the caller makes it again. For
-    /// the warm step (`prepare`).
+    /// Whether the shader's cached entry can be used: checks preloaded in-memory interfaces first
+    /// (`ready`), falling back to the database (`lookup_cached`, where an unusable entry is removed
+    /// and counted via `CACHE_REMADE` so the caller makes it again). Used by `vk-store warm` /
+    /// `prepare`.
     pub fn usable(&self, stage: &str, hash: &str) -> bool {
+        // INVARIANT: Consult preloaded `ready()` before `lookup_cached()` so `vk-store warm`
+        // resolves cached shaders in memory after a single read-only `preload()` scan instead of
+        // issuing per-shader `READ_WRITE` SQLite queries.
+        if self.ready(stage, hash).is_some() {
+            return true;
+        }
         self.lookup_cached(stage, hash).0.is_some()
     }
 

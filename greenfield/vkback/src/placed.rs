@@ -282,8 +282,8 @@ impl VulkanBackend {
     /// image made already is filled again with them. `filled`: a texture filled from title memory
     /// (not one the GPU writes). As boxon-gpu-vk: a host copy with more levels replaces the one a
     /// view starting lower cannot use (resource.rs `REPLACED`, texture.rs:1877 `read_from`).
-    /// `heap`, `index`: the start of the heap being written and the slot.
-    pub(crate) fn hold_lower(&mut self, id: u64, first: u32, filled: bool, index: u32) {
+    /// `index`, `v_addr`: the slot index and virtual slot address being written.
+    pub(crate) fn hold_lower(&mut self, id: u64, first: u32, filled: bool, index: u32, v_addr: u64) {
         if !filled || (first == 0 && self.held_from.is_empty()) {
             return;
         }
@@ -296,6 +296,15 @@ impl VulkanBackend {
                 }
             }
             Some(h) if first < h => {
+                // INVARIANT (#210): When speculative `index_slots` placed-image creation is over
+                // its per-present budget and a lower-mip placed image is already resident, preserve
+                // `held_from`, keep `self.images[&id]` alive, and leave its existing slots bound;
+                // queue `v_addr` into `paced_slots` and `uncache` so it upgrades once budget allows.
+                if self.index_slots && self.live && self.index_placed_over_budget() && exists {
+                    self.index_placed_pace(v_addr);
+                    self.uncache.push(v_addr);
+                    return;
+                }
                 if first == 0 {
                     self.held_from.remove(&id);
                 } else {
@@ -558,5 +567,82 @@ mod tests {
         assert_eq!(uncache, expected);
         assert!(texw.paced_slots.is_empty());
         assert!(texw.paced_set.is_empty());
+    }
+
+    #[test]
+    fn hold_lower_preserves_resident_lower_mip_when_index_placed_over_budget() {
+        let tmp = std::env::temp_dir().join(format!("vkback-placed-hold-lower-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let tools = crate::Tools::offline(
+            crate::shader::Containers::Store(None),
+            tmp.join("tr.sqlite"),
+            tmp.join("translate-dir"),
+            tmp.join("dxil-probe"),
+        );
+        let cfg = crate::Config {
+            tools,
+            capture: tmp.clone(),
+            shaders: Vec::new(),
+            skip_upload: Default::default(),
+            heap_slots: 64,
+            heap_addrs: Default::default(),
+        };
+        let mut be = crate::VulkanBackend::new(cfg).expect("VulkanBackend::new for hold_lower test");
+
+        let id = 0x4242u64;
+        let v_addr = 0x9000_0120u64;
+        let img = crate::Img {
+            image: ash::vk::Image::null(),
+            mem: ash::vk::DeviceMemory::null(),
+            desc: crate::ResourceDesc {
+                dimension: 3,
+                alignment: 0,
+                width: 256,
+                height: 256,
+                depth_or_array: 1,
+                mips: 8,
+                format: 28,
+                samples: 1,
+                quality: 0,
+                layout: 0,
+                flags: 0,
+            },
+            fmt: ash::vk::Format::R8G8B8A8_UNORM,
+            bpp: 4,
+            layers: 1,
+            mips: 6,
+            depth: false,
+            base: 2,
+        };
+        be.images.insert(id, img);
+        be.held_from.insert(id, 2);
+        be.tex_keys.insert(
+            id,
+            (frame::texture::TexKey::Placed { address: 0x4000, desc: [0; 14] }, crate::GPU_FILLED),
+        );
+        be.slot_set(5, Some(id));
+        be.frame_no = 7;
+        be.live = true;
+        be.index_slots = true;
+        for _ in 0..crate::texwatch::INDEX_PLACED_MAX_COUNT {
+            be.index_placed_record(1);
+        }
+        assert!(be.index_placed_over_budget());
+
+        be.hold_lower(id, 0, true, 9, v_addr);
+
+        assert_eq!(be.held_from.get(&id), Some(&2));
+        assert!(be.images.contains_key(&id));
+        assert!(be.retired.is_empty());
+        assert!(be.kept_shown.is_empty());
+        assert_eq!(be.base_replaced, 0);
+        assert_eq!(be.slot_img.get(5), Some(&id));
+        assert_eq!(be.texw.paced_slots.iter().copied().collect::<Vec<_>>(), vec![v_addr]);
+        assert!(be.texw.paced_set.contains(&v_addr));
+        assert_eq!(be.uncache, vec![v_addr]);
+
+        be.images.clear();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

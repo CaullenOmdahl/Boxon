@@ -34,6 +34,7 @@ pub mod frame_rate;
 pub mod pattern;
 pub mod prepare;
 pub mod resolution;
+pub mod resolution_discover;
 pub mod resolve;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod stacks;

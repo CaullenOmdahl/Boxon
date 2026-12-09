@@ -141,9 +141,9 @@ pub enum Stale {
 /// (`Backoff::hurry`, boxon-gpu-vk's `BOXON_PARTIAL_WRITTEN=1`).
 pub const PARTIAL_EVERY: u64 = 30;
 /// Per-present speculative `index_slots` placed-image count budget.
-pub(crate) const INDEX_PLACED_MAX_COUNT: u32 = 128;
+pub(crate) const INDEX_PLACED_MAX_COUNT: u32 = 256;
 /// Per-present speculative `index_slots` placed-image creation time budget (microseconds).
-pub(crate) const INDEX_PLACED_MAX_US: u64 = 2_500;
+pub(crate) const INDEX_PLACED_MAX_US: u64 = 4_000;
 
 fn pages(start: u64, len: u64) -> std::ops::Range<u64> {
     start / PAGE..(start + len.max(1)).div_ceil(PAGE)

@@ -619,19 +619,14 @@ fn terminate_process_tree(pid: u32, program: &Path, args: &[&str], env: &[(Strin
                 .map(|(_, v)| Path::new(v).join("pfx").display().to_string())
         })
         .or_else(|| {
-            let uses_plain_wine = std::iter::once(program)
-                .chain(args.iter().copied().map(Path::new))
-                .any(|p| {
-                    p.file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.eq_ignore_ascii_case("wine") || n.eq_ignore_ascii_case("wine64"))
-                });
-            if !uses_plain_wine {
-                return None;
-            }
             std::env::var_os("WINEPREFIX")
                 .filter(|v| !v.is_empty())
                 .map(|v| PathBuf::from(v).display().to_string())
+                .or_else(|| {
+                    std::env::var_os("STEAM_COMPAT_DATA_PATH")
+                        .filter(|v| !v.is_empty())
+                        .map(|v| PathBuf::from(v).join("pfx").display().to_string())
+                })
                 .or_else(|| {
                     std::env::var_os("HOME")
                         .filter(|v| !v.is_empty())
@@ -648,13 +643,30 @@ fn terminate_process_tree(pid: u32, program: &Path, args: &[&str], env: &[(Strin
             .map(|dir| dir.join("files/bin/wineserver"))
             .filter(|ws| ws.is_file())
             .unwrap_or_else(|| PathBuf::from("wineserver"));
-        let _ = Command::new(wineserver)
-            .arg("-k")
+        // INVARIANT: Invoke `wineserver -k9` so wedged `ntsync_schedule` Wine client threads
+        // (`boxon-release.exe`, `winedevice.exe`, `xalia.exe`) receive `SIGKILL` immediately, and
+        // cap the wait at 1500 ms so Stop never blocks indefinitely.
+        if let Ok(mut child) = Command::new(wineserver)
+            .arg("-k9")
             .env("WINEPREFIX", prefix)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
+            .spawn()
+        {
+            let deadline = Instant::now() + Duration::from_millis(1500);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) | Err(_) => break,
+                    Ok(None) if Instant::now() >= deadline => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                }
+            }
+        }
     }
 }
 
@@ -849,6 +861,7 @@ impl LaunchPlan {
         }
         if !output_res.is_empty() {
             env.push(("BOXON_OUTPUT".to_owned(), output_res.to_owned()));
+            env.push(("BOXON_DISPLAY_MODE".to_owned(), output_res.to_owned()));
         }
         if fps_limit > 0 {
             env.push((
@@ -864,6 +877,8 @@ impl LaunchPlan {
             env.push(("VKB_MARKS".to_owned(), "1".to_owned()));
             env.push(("VKB_LIVE_SHOT".to_owned(), "/tmp/vkback-live/shot".to_owned()));
         }
+        // INVARIANT: Always push explicit `BOXON_RT` (`"1"` or `"0"`) so `plan.env` and
+        // `pipeline_steps` (`vk-store`) never depend implicitly on prior `overlay.conf` state.
         if is_pw {
             env.push((
                 "BOXON_RT".to_owned(),
@@ -873,8 +888,11 @@ impl LaunchPlan {
                 "VKB_PORTWATCH_CSV".to_owned(),
                 "/tmp/vkback-live/portwatch-frametimes.csv".to_owned(),
             ));
-        } else if !cfg.rt_enabled {
-            env.push(("BOXON_RT".to_owned(), "0".to_owned()));
+        } else {
+            env.push((
+                "BOXON_RT".to_owned(),
+                if cfg.rt_enabled { "1" } else { "0" }.to_owned(),
+            ));
         }
         let window_mode = match cfg.window_mode.trim().to_ascii_lowercase().as_str() {
             "fullscreen" => "fullscreen",
@@ -1689,7 +1707,7 @@ mod tests {
         );
         assert!(!pw_fsr_diag_plan.run_cmd.iter().any(|a| a == "gamescope"));
 
-        assert_eq!(env_get(&ov_plan.env, "BOXON_RT"), None);
+        assert_eq!(env_get(&ov_plan.env, "BOXON_RT").as_deref(), Some("1"));
         let rt_off_global = crate::config::GlobalConfig {
             rt_enabled: false,
             ..ov_global
@@ -1702,6 +1720,43 @@ mod tests {
             &rt_off_cfg,
         );
         assert_eq!(env_get(&rt_off_plan.env, "BOXON_RT").as_deref(), Some("0"));
+
+        let manual_scale_global = crate::config::GlobalConfig {
+            upscaler: "auto".to_owned(),
+            render_scale_auto: false,
+            render_scale: 0.75,
+            output_resolution: "1920x1080".to_owned(),
+            window_mode: "fullscreen".to_owned(),
+            rt_enabled: false,
+            ..rt_off_global
+        };
+        let manual_scale_cfg = EffectiveConfig::resolve(&manual_scale_global, None);
+        let manual_scale_plan = LaunchPlan::build_warm_and_run_commands(
+            &rt,
+            Path::new("/path/to/game.exe"),
+            None,
+            &manual_scale_cfg,
+        );
+        assert_eq!(
+            env_get(&manual_scale_plan.env, "BOXON_RENDER_SCALE").as_deref(),
+            Some("0.75")
+        );
+        assert_eq!(
+            env_get(&manual_scale_plan.env, "BOXON_OUTPUT").as_deref(),
+            Some("1920x1080")
+        );
+        assert_eq!(
+            env_get(&manual_scale_plan.env, "BOXON_DISPLAY_MODE").as_deref(),
+            Some("1920x1080")
+        );
+        assert_eq!(
+            env_get(&manual_scale_plan.env, "BOXON_WINDOW_MODE").as_deref(),
+            Some("fullscreen")
+        );
+        assert_eq!(
+            env_get(&manual_scale_plan.env, "BOXON_RT").as_deref(),
+            Some("0")
+        );
     }
 
     #[test]

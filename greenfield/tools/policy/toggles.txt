@@ -123,6 +123,7 @@ BOXON_TITLE_ID                   option    title identifier for external overlay
 BOXON_DISPLAY_MODE                     gpu
 BOXON_FAST_CORES                       gpu
 BOXON_GUARD_REST                       tune
+BOXON_OUTPUT                           gpu
 BOXON_PAGE_WRITES                      gpu
 BOXON_PORT_DESCRIPTORS                 gpu
 BOXON_PORT_DESCRIPTORS_CHECK           gpu

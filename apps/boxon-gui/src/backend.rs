@@ -83,6 +83,20 @@ pub struct SaveContainerDto {
     pub blobs: Vec<SaveBlobDto>,
 }
 
+/// Coalesces outgoing `"session-log-batch"` Tauri IPC events to at most one emission per `100 ms`
+/// (plus an explicit flush on child exit) so high-volume child stdout/stderr never floods the
+/// GTK/WebKit main thread, while `AppState::session_logs` stays synchronously updated.
+#[derive(Default)]
+pub struct SessionLogBatcher {
+    inner: Mutex<LogBatchQueue>,
+}
+
+#[derive(Default)]
+struct LogBatchQueue {
+    pending: Vec<String>,
+    worker_active: bool,
+}
+
 /// Shared application state managed by Tauri.
 pub struct AppState {
     pub config_dir: PathBuf,
@@ -94,6 +108,7 @@ pub struct AppState {
     pub warm_progress: Arc<Mutex<WarmProgress>>,
     pub skip_warm: Arc<AtomicBool>,
     pub session_logs: Arc<Mutex<Vec<String>>>,
+    pub log_batcher: Arc<SessionLogBatcher>,
 }
 
 impl AppState {
@@ -128,6 +143,7 @@ impl AppState {
             warm_progress: Arc::new(Mutex::new(WarmProgress::default())),
             skip_warm: Arc::new(AtomicBool::new(false)),
             session_logs: Arc::new(Mutex::new(Vec::new())),
+            log_batcher: Arc::new(SessionLogBatcher::default()),
         }
     }
 
@@ -165,7 +181,17 @@ fn emit_warm_progress(app: &tauri::AppHandle, progress: &Arc<Mutex<WarmProgress>
     let _ = app.emit("warm-progress", snap);
 }
 
-fn push_session_log(logs: &Arc<Mutex<Vec<String>>>, app: &tauri::AppHandle, line: &str) {
+/// Appends `line` to `logs` (capped at 500 lines) and queues it for 100 ms batched IPC delivery
+/// (`"session-log-batch"`).
+///
+/// // INVARIANT: Never call `app.emit` synchronously per stdout/stderr line; batch emissions to
+/// // at most 10 Hz (`100 ms`) with an explicit [`flush_session_logs`] when child processes exit.
+fn push_session_log(
+    logs: &Arc<Mutex<Vec<String>>>,
+    batcher: &Arc<SessionLogBatcher>,
+    app: &tauri::AppHandle,
+    line: &str,
+) {
     let trimmed = line.trim_end();
     if trimmed.is_empty() {
         return;
@@ -179,7 +205,48 @@ fn push_session_log(logs: &Arc<Mutex<Vec<String>>>, app: &tauri::AppHandle, line
             guard.drain(..drain);
         }
     }
-    let _ = app.emit("session-log", entry);
+    let spawn_worker = {
+        let mut q = batcher.inner.lock().unwrap_or_else(|e| e.into_inner());
+        q.pending.push(entry);
+        if q.pending.len() > 500 {
+            let drain = q.pending.len() - 500;
+            q.pending.drain(..drain);
+        }
+        if q.worker_active {
+            false
+        } else {
+            q.worker_active = true;
+            true
+        }
+    };
+    if spawn_worker {
+        let batcher_bg = Arc::clone(batcher);
+        let app_bg = app.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let batch = {
+                let mut q = batcher_bg.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if q.pending.is_empty() {
+                    q.worker_active = false;
+                    break;
+                }
+                std::mem::take(&mut q.pending)
+            };
+            let _ = app_bg.emit("session-log-batch", batch);
+        });
+    }
+}
+
+/// Immediately emits any buffered session log lines (`"session-log-batch"`) when a child process
+/// finishes so final diagnostic lines appear without waiting for the next 100 ms tick.
+fn flush_session_logs(batcher: &Arc<SessionLogBatcher>, app: &tauri::AppHandle) {
+    let batch = {
+        let mut q = batcher.inner.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut q.pending)
+    };
+    if !batch.is_empty() {
+        let _ = app.emit("session-log-batch", batch);
+    }
 }
 
 #[tauri::command]
@@ -230,8 +297,9 @@ pub async fn save_config(
     Ok(hw)
 }
 
+/// Probes host hardware/display off the GTK main thread and persists recommended settings.
 #[tauri::command]
-pub fn auto_tune_system(
+pub async fn auto_tune_system(
     window: tauri::Window,
     state: State<'_, AppState>,
 ) -> Result<AutoTuneReport, String> {
@@ -246,23 +314,38 @@ pub fn auto_tune_system(
     });
 
     let cfg = state.global_cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let mut hw = state.hardware.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    if hw.gpus.is_empty() {
-        hw = detect_hardware(
-            (!cfg.runtime_path.is_empty()).then(|| Path::new(&cfg.runtime_path)),
-            (!cfg.wine_path.is_empty()).then(|| Path::new(&cfg.wine_path)),
-            Path::new(&cfg.library_root),
-            Path::new(&cfg.data_dir),
-        );
-        *state.hardware.lock().unwrap_or_else(|e| e.into_inner()) = hw.clone();
+    let hw = state.hardware.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let config_dir = state.config_dir.clone();
+
+    // INVARIANT: Run blocking GPU/runtime probes and config disk writes inside `spawn_blocking`
+    // so the GTK UI thread never triggers `"boxon-gui" Is Not Responding`.
+    let (resolved_hw, hw_refreshed, report) = tauri::async_runtime::spawn_blocking(move || {
+        let (hw, refreshed) = if hw.gpus.is_empty() {
+            (
+                detect_hardware(
+                    (!cfg.runtime_path.is_empty()).then(|| Path::new(&cfg.runtime_path)),
+                    (!cfg.wine_path.is_empty()).then(|| Path::new(&cfg.wine_path)),
+                    Path::new(&cfg.library_root),
+                    Path::new(&cfg.data_dir),
+                ),
+                true,
+            )
+        } else {
+            (hw, false)
+        };
+        let profile = probe_system_profile(&hw, display_hint);
+        let report = recommend_settings(&cfg, &profile);
+        let config_path = config_dir.join("boxon-gui.toml");
+        save_global_config(&config_path, &report.config).map_err(|e| e.to_string())?;
+        let _ = write_overlay_conf(&config_dir, &report.config);
+        Ok::<_, String>((hw, refreshed, report))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    if hw_refreshed {
+        *state.hardware.lock().unwrap_or_else(|e| e.into_inner()) = resolved_hw;
     }
-
-    let profile = probe_system_profile(&hw, display_hint);
-    let report = recommend_settings(&cfg, &profile);
-
-    let config_path = state.config_dir.join("boxon-gui.toml");
-    save_global_config(&config_path, &report.config).map_err(|e| e.to_string())?;
-    let _ = write_overlay_conf(&state.config_dir, &report.config);
     *state.global_cfg.lock().unwrap_or_else(|e| e.into_inner()) = report.config.clone();
 
     Ok(report)
@@ -358,8 +441,10 @@ pub fn reset_title_override_cmd(
     Ok(TitleOverrideConfig::default())
 }
 
+/// Prepares shaders/pipelines (when `warm_first` is set) and launches `title_id` without blocking
+/// the GTK UI thread on disk walks or runtime binary probes.
 #[tauri::command]
-pub fn launch_title(
+pub async fn launch_title(
     app: tauri::AppHandle,
     window: tauri::Window,
     title_id: String,
@@ -381,81 +466,121 @@ pub fn launch_title(
         .executable
         .clone()
         .ok_or_else(|| format!("No executable was found for {}.", entry.display_name))?;
-
-    let cfg = state.global_cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let rt_override = (!cfg.runtime_path.is_empty()).then(|| Path::new(cfg.runtime_path.as_str()));
-    let wine_override = (!cfg.wine_path.is_empty()).then(|| Path::new(cfg.wine_path.as_str()));
-
-    let ov = load_title_override(&state.config_dir.join("titles"), &entry.title_id).ok();
-    let mut eff = EffectiveConfig::resolve(&cfg, ov.as_ref());
-    let runtime = RuntimeProbe::find_runtime_for_mode(
-        rt_override,
-        wine_override,
-        eff.launch_mode.eq_ignore_ascii_case("diagnostic"),
-    )
-    .map_err(|e| e.to_string())?;
-    eff.monitor_size = window
+    let monitor_size = window
         .current_monitor()
         .ok()
         .flatten()
         .or_else(|| window.primary_monitor().ok().flatten())
         .map(|m| (m.size().width, m.size().height));
-    let overlay_cfg = effective_overlay_config(&cfg, &eff);
-    let _ = write_overlay_conf(&state.config_dir, &overlay_cfg);
-    if eff.diagnostic_log || !eff.launch_mode.eq_ignore_ascii_case("normal") {
-        let dir = Path::new("/tmp/vkback-live");
-        let _ = std::fs::create_dir_all(dir);
-        let _ = std::fs::remove_file(dir.join("shot.req"));
-        let _ = std::fs::remove_file(dir.join("shot.trace"));
-    }
-    let scan_dir = resolve_shader_scan_dir(&entry.root_dir);
-    let shaders_opt = warm_first.then_some(scan_dir.as_path());
-    let mut plan = LaunchPlan::build_warm_and_run_commands(&runtime, &exe, shaders_opt, &eff);
 
+    let cfg = state.global_cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let launch_state = Arc::clone(&state.launch_state);
     let ctrl = Arc::clone(&state.launch_ctrl);
     let warm_progress = Arc::clone(&state.warm_progress);
     let skip_warm = Arc::clone(&state.skip_warm);
     let session_logs = Arc::clone(&state.session_logs);
-    let compat_data_dir = runtime.compat_data_path.clone();
+    let log_batcher = Arc::clone(&state.log_batcher);
     let config_dir = state.config_dir.clone();
+    let config_dir_probe = config_dir.clone();
+    let entry_root = entry.root_dir.clone();
+    let entry_tid = entry.title_id.clone();
+
+    // INVARIANT: Offload `RuntimeProbe`, `write_overlay_conf`, and `compute_warm_stamp`
+    // (`walk_dir_stats`) onto `spawn_blocking` so Play/Launch never freezes the GTK main loop.
+    let (compat_data_dir, plan, pending_stamp, already_seeded) =
+        tauri::async_runtime::spawn_blocking(move || {
+            let rt_override =
+                (!cfg.runtime_path.is_empty()).then(|| Path::new(cfg.runtime_path.as_str()));
+            let wine_override =
+                (!cfg.wine_path.is_empty()).then(|| Path::new(cfg.wine_path.as_str()));
+            let ov = load_title_override(&config_dir_probe.join("titles"), &entry_tid).ok();
+            let mut eff = EffectiveConfig::resolve(&cfg, ov.as_ref());
+            let runtime = RuntimeProbe::find_runtime_for_mode(
+                rt_override,
+                wine_override,
+                eff.launch_mode.eq_ignore_ascii_case("diagnostic"),
+            )
+            .map_err(|e| e.to_string())?;
+            eff.monitor_size = monitor_size;
+            let overlay_cfg = effective_overlay_config(&cfg, &eff);
+            let _ = write_overlay_conf(&config_dir_probe, &overlay_cfg);
+            if eff.diagnostic_log || !eff.launch_mode.eq_ignore_ascii_case("normal") {
+                let dir = Path::new("/tmp/vkback-live");
+                let _ = std::fs::create_dir_all(dir);
+                let _ = std::fs::remove_file(dir.join("shot.req"));
+                let _ = std::fs::remove_file(dir.join("shot.trace"));
+            }
+            let scan_dir = resolve_shader_scan_dir(&entry_root);
+            let shaders_opt = warm_first.then_some(scan_dir.as_path());
+            let mut plan =
+                LaunchPlan::build_warm_and_run_commands(&runtime, &exe, shaders_opt, &eff);
+            let overlay_rt = overlay_cfg.rt_enabled;
+            let pending_stamp = warm_first.then(|| {
+                compute_warm_stamp(
+                    &scan_dir,
+                    runtime.vk_store_bin.as_deref(),
+                    &eff.backend,
+                    &cfg.aniso,
+                    overlay_rt,
+                    &cfg.gpu_selector,
+                )
+            });
+            let already_seeded = pending_stamp
+                .as_ref()
+                .is_some_and(|st| is_warm_stamp_current(&config_dir_probe, &entry_tid, st));
+            if already_seeded {
+                prune_already_seeded_plan(&mut plan);
+            }
+            Ok::<_, String>((
+                runtime.compat_data_path.clone(),
+                plan,
+                pending_stamp,
+                already_seeded,
+            ))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+
     let title_id_for_stamp = entry.title_id.clone();
-    let overlay_rt = overlay_cfg.rt_enabled;
-    let pending_stamp = warm_first.then(|| {
-        compute_warm_stamp(
-            &scan_dir,
-            runtime.vk_store_bin.as_deref(),
-            &eff.backend,
-            &cfg.aniso,
-            overlay_rt,
-            &cfg.gpu_selector,
-        )
-    });
-    let already_seeded = pending_stamp
-        .as_ref()
-        .is_some_and(|st| is_warm_stamp_current(&config_dir, &title_id_for_stamp, st));
-    if already_seeded {
-        prune_already_seeded_plan(&mut plan);
+    let has_warm = plan.warm_cmd.is_some() || !plan.pipeline_steps.is_empty();
+    let initial = if has_warm {
+        LaunchStatus::Warming
+    } else {
+        LaunchStatus::Running
+    };
+    {
+        let mut lg = launch_state.lock().unwrap_or_else(|e| e.into_inner());
+        if lg.is_active() {
+            return Err("Stop the current session before launching another.".to_owned());
+        }
+        *lg = initial.clone();
     }
 
     skip_warm.store(false, Ordering::Release);
     ctrl.reset();
     session_logs.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    log_batcher
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pending
+        .clear();
     push_session_log(
         &session_logs,
+        &log_batcher,
         &app,
         &format!("[boxon] cmd: {}", plan.run_cmd.join(" ")),
     );
     if already_seeded {
         push_session_log(
             &session_logs,
+            &log_batcher,
             &app,
             "[boxon] Game files unchanged since last scan; skipping full rescan and running incremental pipeline check.",
         );
     }
 
-    let has_warm = plan.warm_cmd.is_some() || !plan.pipeline_steps.is_empty();
-    let initial = if has_warm {
+    if has_warm {
         let initial_stage = if already_seeded {
             "Checking for new pipelines..."
         } else {
@@ -464,11 +589,7 @@ pub fn launch_title(
         *warm_progress.lock().unwrap_or_else(|e| e.into_inner()) =
             WarmProgress::start(&entry.display_name, initial_stage);
         emit_warm_progress(&app, &warm_progress);
-        LaunchStatus::Warming
-    } else {
-        LaunchStatus::Running
-    };
-    *launch_state.lock().unwrap_or_else(|e| e.into_inner()) = initial.clone();
+    }
     emit_launch_status(&app, &initial);
     emit_notice(
         &app,
@@ -480,7 +601,14 @@ pub fn launch_title(
     let title_name = entry.display_name.clone();
     std::thread::spawn(move || {
         if has_warm {
-            let (warm_res, _) = run_warm_pipeline(&plan, &ctrl, &warm_progress, &session_logs, &app);
+            let (warm_res, _) = run_warm_pipeline(
+                &plan,
+                &ctrl,
+                &warm_progress,
+                &session_logs,
+                &log_batcher,
+                &app,
+            );
             if matches!(warm_res, LaunchStatus::Stopped) && skip_warm.swap(false, Ordering::AcqRel)
             {
                 ctrl.reset();
@@ -511,6 +639,7 @@ pub fn launch_title(
         if let Some((prog, args)) = plan.run_cmd.split_first() {
             let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
             let logs_cb = Arc::clone(&session_logs);
+            let batcher_cb = Arc::clone(&log_batcher);
             let app_cb = app.clone();
             let (res, _) = run_isolated_child_streaming(
                 Path::new(prog),
@@ -518,35 +647,49 @@ pub fn launch_title(
                 &plan.env,
                 None,
                 &ctrl,
-                move |line| push_session_log(&logs_cb, &app_cb, line),
+                move |line| push_session_log(&logs_cb, &batcher_cb, &app_cb, line),
             );
             *launch_state.lock().unwrap_or_else(|e| e.into_inner()) = res.clone();
             emit_launch_status(&app, &res);
             match &res {
                 LaunchStatus::Failed(err) => {
-                    push_session_log(&session_logs, &app, &format!("[boxon] exited: {err}"));
+                    push_session_log(
+                        &session_logs,
+                        &log_batcher,
+                        &app,
+                        &format!("[boxon] exited: {err}"),
+                    );
                     emit_notice(&app, "fault", "Launch failed:", err.clone());
                 }
                 LaunchStatus::Stopped => {
-                    push_session_log(&session_logs, &app, "[boxon] stopped by user");
+                    push_session_log(
+                        &session_logs,
+                        &log_batcher,
+                        &app,
+                        "[boxon] stopped by user",
+                    );
                     emit_notice(&app, "info", "Stopped:", format!("Stopped {title_name}."));
                 }
                 other => {
                     push_session_log(
                         &session_logs,
+                        &log_batcher,
                         &app,
                         &format!("[boxon] finished: {}", other.display_label()),
                     );
                 }
             }
+            flush_session_logs(&log_batcher, &app);
         }
     });
 
     Ok(())
 }
 
+/// Synchronizes `overlay.conf`, checks the per-RT `WarmStamp` off the GTK main thread, and runs
+/// offline shader/pipeline preparation for `title_id`.
 #[tauri::command]
-pub fn warm_title(
+pub async fn warm_title(
     app: tauri::AppHandle,
     title_id: String,
     state: State<'_, AppState>,
@@ -562,46 +705,89 @@ pub fn warm_title(
     let entry = state
         .find_title(&title_id)
         .ok_or_else(|| "Select a game in Library first.".to_owned())?;
-    let scan_dir = resolve_shader_scan_dir(&entry.root_dir);
     let exe = entry
         .executable
         .clone()
         .unwrap_or_else(|| entry.root_dir.join("game.exe"));
 
     let cfg = state.global_cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let rt_override = (!cfg.runtime_path.is_empty()).then(|| Path::new(cfg.runtime_path.as_str()));
-    let wine_override = (!cfg.wine_path.is_empty()).then(|| Path::new(cfg.wine_path.as_str()));
-
-    let ov = load_title_override(&state.config_dir.join("titles"), &entry.title_id).ok();
-    let eff = EffectiveConfig::resolve(&cfg, ov.as_ref());
-    let runtime = RuntimeProbe::find_runtime_for_mode(
-        rt_override,
-        wine_override,
-        eff.launch_mode.eq_ignore_ascii_case("diagnostic"),
-    )
-    .map_err(|e| e.to_string())?;
-    let plan = LaunchPlan::build_warm_and_run_commands(&runtime, &exe, Some(&scan_dir), &eff);
-
     let launch_state = Arc::clone(&state.launch_state);
     let ctrl = Arc::clone(&state.launch_ctrl);
     let warm_progress = Arc::clone(&state.warm_progress);
     let session_logs = Arc::clone(&state.session_logs);
+    let log_batcher = Arc::clone(&state.log_batcher);
+    let skip_warm = Arc::clone(&state.skip_warm);
     let title_name = entry.display_name.clone();
     let config_dir = state.config_dir.clone();
+    let config_dir_probe = config_dir.clone();
     let title_id_for_stamp = entry.title_id.clone();
-    let expected_stamp = compute_warm_stamp(
-        &scan_dir,
-        runtime.vk_store_bin.as_deref(),
-        &eff.backend,
-        &cfg.aniso,
-        effective_overlay_config(&cfg, &eff).rt_enabled,
-        &cfg.gpu_selector,
-    );
-    state.skip_warm.store(false, Ordering::Release);
+    let entry_tid = entry.title_id.clone();
+    let entry_root = entry.root_dir.clone();
+
+    // INVARIANT: Keep `warm_title` in strict parity with `launch_title` (`write_overlay_conf`,
+    // per-RT `is_warm_stamp_current`, and `prune_already_seeded_plan`) inside `spawn_blocking`.
+    let (scan_dir, plan, expected_stamp, already_seeded) =
+        tauri::async_runtime::spawn_blocking(move || {
+            let scan_dir = resolve_shader_scan_dir(&entry_root);
+            let rt_override =
+                (!cfg.runtime_path.is_empty()).then(|| Path::new(cfg.runtime_path.as_str()));
+            let wine_override =
+                (!cfg.wine_path.is_empty()).then(|| Path::new(cfg.wine_path.as_str()));
+            let ov = load_title_override(&config_dir_probe.join("titles"), &entry_tid).ok();
+            let eff = EffectiveConfig::resolve(&cfg, ov.as_ref());
+            let runtime = RuntimeProbe::find_runtime_for_mode(
+                rt_override,
+                wine_override,
+                eff.launch_mode.eq_ignore_ascii_case("diagnostic"),
+            )
+            .map_err(|e| e.to_string())?;
+            let overlay_cfg = effective_overlay_config(&cfg, &eff);
+            let _ = write_overlay_conf(&config_dir_probe, &overlay_cfg);
+            let mut plan =
+                LaunchPlan::build_warm_and_run_commands(&runtime, &exe, Some(&scan_dir), &eff);
+            let expected_stamp = compute_warm_stamp(
+                &scan_dir,
+                runtime.vk_store_bin.as_deref(),
+                &eff.backend,
+                &cfg.aniso,
+                overlay_cfg.rt_enabled,
+                &cfg.gpu_selector,
+            );
+            let already_seeded =
+                is_warm_stamp_current(&config_dir_probe, &entry_tid, &expected_stamp);
+            if already_seeded {
+                prune_already_seeded_plan(&mut plan);
+            }
+            Ok::<_, String>((scan_dir, plan, expected_stamp, already_seeded))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+
+    {
+        let mut lg = launch_state.lock().unwrap_or_else(|e| e.into_inner());
+        if lg.is_active() {
+            return Err("Stop or wait for the active process before preparing shaders.".to_owned());
+        }
+        *lg = LaunchStatus::Warming;
+    }
+
+    skip_warm.store(false, Ordering::Release);
     ctrl.reset();
+    if already_seeded {
+        push_session_log(
+            &session_logs,
+            &log_batcher,
+            &app,
+            "[boxon] Game files unchanged since last scan; skipping full rescan and running incremental pipeline check.",
+        );
+    }
+    let initial_stage = if already_seeded {
+        "Checking for new pipelines..."
+    } else {
+        "Scanning game files..."
+    };
     *warm_progress.lock().unwrap_or_else(|e| e.into_inner()) =
-        WarmProgress::start(&title_name, "Scanning game files...");
-    *launch_state.lock().unwrap_or_else(|e| e.into_inner()) = LaunchStatus::Warming;
+        WarmProgress::start(&title_name, initial_stage);
     emit_warm_progress(&app, &warm_progress);
     emit_launch_status(&app, &LaunchStatus::Warming);
     emit_notice(
@@ -613,7 +799,14 @@ pub fn warm_title(
 
     std::thread::spawn(move || {
         let (res, summary) = if plan.warm_cmd.is_some() || !plan.pipeline_steps.is_empty() {
-            run_warm_pipeline(&plan, &ctrl, &warm_progress, &session_logs, &app)
+            run_warm_pipeline(
+                &plan,
+                &ctrl,
+                &warm_progress,
+                &session_logs,
+                &log_batcher,
+                &app,
+            )
         } else {
             let ok = LaunchStatus::Exited(0);
             let msg = "No shaders or pipelines needed preparation.".to_owned();
@@ -683,6 +876,13 @@ pub fn clear_session_logs(state: State<'_, AppState>) {
         .session_logs
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    state
+        .log_batcher
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pending
         .clear();
 }
 
@@ -880,6 +1080,7 @@ fn run_warm_pipeline(
     ctrl: &LaunchController,
     progress: &Arc<Mutex<WarmProgress>>,
     logs: &Arc<Mutex<Vec<String>>>,
+    batcher: &Arc<SessionLogBatcher>,
     app: &tauri::AppHandle,
 ) -> (LaunchStatus, String) {
     let mut summaries = Vec::new();
@@ -889,6 +1090,7 @@ fn run_warm_pipeline(
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let progress_cb = Arc::clone(progress);
         let logs_cb = Arc::clone(logs);
+        let batcher_cb = Arc::clone(batcher);
         let app_cb = app.clone();
         let (res, stdout) = run_isolated_child_streaming(
             Path::new(prog),
@@ -904,10 +1106,11 @@ fn run_warm_pipeline(
                 if changed {
                     emit_warm_progress(&app_cb, &progress_cb);
                 } else {
-                    push_session_log(&logs_cb, &app_cb, line);
+                    push_session_log(&logs_cb, &batcher_cb, &app_cb, line);
                 }
             },
         );
+        flush_session_logs(batcher, app);
         if matches!(res, LaunchStatus::Failed(_) | LaunchStatus::Stopped) {
             finalize_warm_progress(progress, &res, String::new());
             emit_warm_progress(app, progress);
@@ -941,6 +1144,7 @@ fn run_warm_pipeline(
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let progress_cb = Arc::clone(progress);
         let logs_cb = Arc::clone(logs);
+        let batcher_cb = Arc::clone(batcher);
         let app_cb = app.clone();
         let (step_res, step_stdout) = run_isolated_child_streaming(
             Path::new(prog),
@@ -956,9 +1160,10 @@ fn run_warm_pipeline(
                 if changed {
                     emit_warm_progress(&app_cb, &progress_cb);
                 }
-                push_session_log(&logs_cb, &app_cb, line);
+                push_session_log(&logs_cb, &batcher_cb, &app_cb, line);
             },
         );
+        flush_session_logs(batcher, app);
         match step_res {
             LaunchStatus::Exited(0) => {
                 if let Some(sum) = summarize_pipeline_output(&step_stdout) {
@@ -1261,14 +1466,18 @@ fn compute_warm_stamp(
     }
 }
 
-fn warm_stamp_path(config_dir: &Path, title_id: &str) -> PathBuf {
+/// Resolves the per-title, per-RT warm-stamp path (`<title_id>-rt1.toml` / `<title_id>-rt0.toml`).
+///
+/// // INVARIANT: Key warm stamps by `(title_id, rt_enabled)` so `RT=1` and `RT=0` warm stamps
+/// // coexist without invalidating each other when toggling ray tracing.
+fn warm_stamp_path(config_dir: &Path, title_id: &str, rt_enabled: bool) -> PathBuf {
     config_dir
         .join("warm-stamps")
-        .join(format!("{title_id}.toml"))
+        .join(format!("{title_id}-rt{}.toml", u8::from(rt_enabled)))
 }
 
 fn is_warm_stamp_current(config_dir: &Path, title_id: &str, expected: &WarmStamp) -> bool {
-    let path = warm_stamp_path(config_dir, title_id);
+    let path = warm_stamp_path(config_dir, title_id, expected.rt_enabled);
     std::fs::read_to_string(path)
         .ok()
         .and_then(|raw| toml::from_str::<WarmStamp>(&raw).ok())
@@ -1276,7 +1485,7 @@ fn is_warm_stamp_current(config_dir: &Path, title_id: &str, expected: &WarmStamp
 }
 
 fn save_warm_stamp(config_dir: &Path, title_id: &str, stamp: &WarmStamp) -> Result<(), String> {
-    let path = warm_stamp_path(config_dir, title_id);
+    let path = warm_stamp_path(config_dir, title_id, stamp.rt_enabled);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -1362,6 +1571,14 @@ mod tests {
 
         let stamp = compute_warm_stamp(&scan_dir, Some(&vk_store), "vulkan", "16x", true, "auto");
         assert_eq!(stamp.file_count, 1);
+        assert_eq!(
+            warm_stamp_path(&cfg_dir, "test-title", true),
+            cfg_dir.join("warm-stamps").join("test-title-rt1.toml")
+        );
+        assert_eq!(
+            warm_stamp_path(&cfg_dir, "test-title", false),
+            cfg_dir.join("warm-stamps").join("test-title-rt0.toml")
+        );
         assert!(!is_warm_stamp_current(&cfg_dir, "test-title", &stamp));
 
         save_warm_stamp(&cfg_dir, "test-title", &stamp).unwrap();
@@ -1372,6 +1589,12 @@ mod tests {
 
         let changed_rt = compute_warm_stamp(&scan_dir, Some(&vk_store), "vulkan", "16x", false, "auto");
         assert!(!is_warm_stamp_current(&cfg_dir, "test-title", &changed_rt));
+        save_warm_stamp(&cfg_dir, "test-title", &changed_rt).unwrap();
+        assert!(is_warm_stamp_current(&cfg_dir, "test-title", &changed_rt));
+        assert!(
+            is_warm_stamp_current(&cfg_dir, "test-title", &stamp),
+            "RT=0 warm stamp must coexist without invalidating RT=1 warm stamp"
+        );
 
         let changed_gpu = compute_warm_stamp(&scan_dir, Some(&vk_store), "vulkan", "16x", true, "radv-1");
         assert!(!is_warm_stamp_current(&cfg_dir, "test-title", &changed_gpu));
@@ -1405,7 +1628,8 @@ mod tests {
         assert_eq!(plan.pipeline_steps[0].cmd, vec!["vk-store", "bake-pipelines"]);
 
         clear_all_warm_stamps(&cfg_dir);
-        assert!(!is_warm_stamp_current(&cfg_dir, "GTA6", &stamp));
+        assert!(!is_warm_stamp_current(&cfg_dir, "test-title", &stamp));
+        assert!(!is_warm_stamp_current(&cfg_dir, "test-title", &changed_rt));
     }
 
     #[test]

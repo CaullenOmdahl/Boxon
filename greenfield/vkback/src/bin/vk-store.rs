@@ -323,8 +323,15 @@ fn merged_states(source: &Path, legacy_source: Option<&Path>) -> Result<HashMap<
     Ok(out)
 }
 
+/// Preloads and translates every shader in `store` into the active translator fingerprint's
+/// `tr-*.sqlite` database.
 fn warm(store: &Path) -> Result<(), String> {
     let t0 = std::time::Instant::now();
+    // INVARIANT: Initialize `config_overlay` (`overlay.conf` / `BOXON_RT`) before `resolve_tr_db`
+    // so `apply_rt_env` selects the exact same `RT=1` / `RT=0` translation DB as `BakeDevice::open`
+    // and live runs, then read-only `preload()` once before `usable()` so locked/unreadable DBs
+    // return `Err` instead of silently reporting `0/<total>` and re-querying read-write per shader.
+    vkback::config_overlay::init_once();
     let (db, translate_dir, probe) = resolve_tr_db(store, None)?;
     let source = shaderstore::source_path(store);
     let (legacy_source, legacy_db) = legacy_fallbacks(&source, &db, true);
@@ -346,6 +353,7 @@ fn warm(store: &Path) -> Result<(), String> {
     let have: Vec<(String, String)> = all_wanted.iter().filter(|(st, h)| tools.container_written(st, h)).cloned().collect();
     let total = have.len();
     let no_container = all_wanted.len() - total;
+    tools.preload()?;
     let cached = have.iter().filter(|(st, h)| tools.usable(st, h)).count();
     eprintln!("vk-store warm: {cached}/{total}");
     let done = std::sync::atomic::AtomicUsize::new(cached);

@@ -11,10 +11,10 @@ const SOFT_SLABS: usize = 20;
 const MAX_SLABS: usize = 32;
 const AS_ALIGN: u64 = 256;
 const DEFAULT_SCRATCH_BYTES: u64 = 64 << 20;
-// INVARIANT (#194, #195): 4 MiB holds ~57 average TLAS builds (~11 frames) per ring buffer
-// (16 MiB total across active + 3 pooled vs 128 MiB), avoiding cold-start 32 MiB host-visible
-// allocation stalls while `inst_ring_alloc_cap` grows via `next_power_of_two()` for larger TLAS builds.
-const DEFAULT_INST_RING_BYTES: u64 = 4 << 20;
+// INVARIANT (#194, #195, #198): 32 MiB avoids a 1,300 ms `rtas: tlas map+copy_insts`
+// cutscene-entry freeze observed at 4 MiB, while `inst_ring_alloc_cap` still grows via
+// `next_power_of_two()` if an instance buffer exceeds 32 MiB.
+const DEFAULT_INST_RING_BYTES: u64 = 32 << 20;
 const INST_RING_POOL_CAP: usize = 3;
 const TLAS_RING_SLOTS: usize = 4;
 const MAX_TLAS_INSTANCES: usize = 65_536;
@@ -1692,8 +1692,8 @@ mod tests {
 
     #[test]
     fn inst_ring_alloc_cap_bounds_default_and_grows_dynamically() {
-        assert_eq!(inst_ring_alloc_cap(71 * 1024 + 16), 4 << 20);
-        assert_eq!(inst_ring_alloc_cap(4 << 20), 4 << 20);
-        assert_eq!(inst_ring_alloc_cap((4 << 20) + 16), 8 << 20);
+        assert_eq!(inst_ring_alloc_cap(71 * 1024 + 16), 32 << 20);
+        assert_eq!(inst_ring_alloc_cap(32 << 20), 32 << 20);
+        assert_eq!(inst_ring_alloc_cap((32 << 20) + 16), 64 << 20);
     }
 }

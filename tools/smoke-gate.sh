@@ -135,6 +135,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ -n "$PRESET" ]]; then
+  # Preset defaults: bare (1080p@0.50, BOXON_RT=0), series-s (1080p@1.00, BOXON_RT=1),
+  # series-x (4K@0.67, BOXON_RT=1), max (4K@1.00, BOXON_RT=1).
   case "$PRESET" in
     bare)
       [[ "$CONSOLE_PROFILE_SET" -eq 0 ]] && CONSOLE_PROFILE="series-s"
@@ -150,7 +152,7 @@ if [[ -n "$PRESET" ]]; then
       [[ "$CONSOLE_PROFILE_SET" -eq 0 ]] && CONSOLE_PROFILE="series-s"
       [[ "$OUTPUT_RES_SET" -eq 0 ]] && OUTPUT_RES="1920x1080"
       [[ "$RENDER_SCALE_SET" -eq 0 ]] && RENDER_SCALE="1.00"
-      [[ "$RT_OFF_SET" -eq 0 ]] && RT_OFF=1
+      [[ "$RT_OFF_SET" -eq 0 ]] && RT_OFF=0
       [[ "$MIP_DROP_SET" -eq 0 ]] && MIP_DROP="0"
       [[ "$SHADOW_SCALE_SET" -eq 0 ]] && SHADOW_SCALE="native"
       [[ "$STREAMING_BUDGET_SET" -eq 0 ]] && STREAMING_BUDGET="0"
@@ -375,6 +377,8 @@ if [[ -f "$OVERLAY_CONF" ]]; then
   cp -f "$OVERLAY_CONF" "$OVERLAY_BAK"
 fi
 restore_overlay() {
+  local run_prefix="${WINEPREFIX:-${STEAM_COMPAT_DATA_PATH:-$HOME/.local/share/victory-proton-custom}/pfx}"
+  WINEPREFIX="$run_prefix" "$HOME/.local/share/victory-proton/proton-custom/files/bin/wineserver" -k 2>/dev/null || true
   if [[ -n "$OVERLAY_BAK" && -f "$OVERLAY_BAK" ]]; then
     mv -f "$OVERLAY_BAK" "$OVERLAY_CONF"
   fi
@@ -488,7 +492,7 @@ cleanup() {
     sleep 2
     kill -KILL "\$PID" 2>/dev/null || true
   fi
-  "$HOME/.local/share/victory-proton/proton-custom/files/bin/wineserver" -k 2>/dev/null || true
+  WINEPREFIX="\${WINEPREFIX:-\${STEAM_COMPAT_DATA_PATH}/pfx}" "$HOME/.local/share/victory-proton/proton-custom/files/bin/wineserver" -k 2>/dev/null || true
   cp -f "$LIVE_DIR/vk.log" "$OUT_DIR/vk.log" 2>/dev/null || true
   cp -f "$LIVE_DIR/portwatch-frametimes.csv" "$OUT_DIR/portwatch-frametimes.csv" 2>/dev/null || true
   cp -f "$LIVE_DIR"/shot*.ppm "$OUT_DIR/" 2>/dev/null || true

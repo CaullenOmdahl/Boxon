@@ -18,6 +18,10 @@ static LIVE_FFX_SCALE: AtomicU32 = AtomicU32::new((2.0_f32 / 3.0).to_bits());
 static OWN_SCALE_FIELD_OFFSET: AtomicU32 = AtomicU32::new(0x90);
 /// Configured minimum FFX scale (`f32` bits) applied in [`set_live_render_scale`].
 static FFX_MIN_SCALE_BITS: AtomicU32 = AtomicU32::new(0.67_f32.to_bits());
+/// Configured maximum safe `own_scale` (`f32` bits) applied in [`set_live_render_scale`].
+/// Defaults to `1.0`; capped to [`discovered_pool_safe_max_scale`] when `own_scale` was
+/// structurally discovered without a `pool_check` expansion patch.
+static MAX_RENDER_SCALE_BITS: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
 /// Captured `rcx` pointer of the target binary's upscaler object.
 #[cfg_attr(not(windows), allow(dead_code))]
 static OWN_UPSCALER_PTR: AtomicUsize = AtomicUsize::new(0);
@@ -55,6 +59,36 @@ pub fn parse_output(spec: &str, modes: &[(u32, u32)]) -> Option<(u32, u32)> {
     let (w, h) = spec.trim().split_once(['x', 'X'])?;
     let size = (w.trim().parse().ok()?, h.trim().parse().ok()?);
     modes.contains(&size).then_some(size)
+}
+
+/// Parses an arbitrary `WxH` display mode inside Boxon's supported output range (`640×360`–`7680×4320`),
+/// matching `boxon-gpu-vk`'s DXGI `display_size()` parser.
+fn parse_display_mode_any(spec: &str) -> Option<(u32, u32)> {
+    let (w, h) = spec.trim().split_once(['x', 'X'])?;
+    let (w, h) = (w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?);
+    ((640..=7680).contains(&w) && (360..=4320).contains(&h)).then_some((w, h))
+}
+
+/// Resolves the active display output size (`BOXON_DISPLAY_MODE`, `BOXON_OUTPUT`,
+/// `overlay.conf` `output_resolution`, else `3840×2160`), matching DXGI `display_size()`.
+pub fn active_output_size(valid_modes: Option<&[(u32, u32)]>) -> (u32, u32) {
+    boxon_core::env::var("BOXON_DISPLAY_MODE")
+        .as_deref()
+        .and_then(parse_display_mode_any)
+        .or_else(|| asked_output(valid_modes))
+        .unwrap_or((3840, 2160))
+}
+
+/// Maximum safe internal render-scale factor (`[2/3, 1.0]`) for an `own_scale` site without a
+/// `pool_check` override (`spec.pool_check.is_none()`), keeping internal render targets within the
+/// console `2560×1440` (`3840 × 2/3`) render-target pool ceiling so `3840×2160 @ 1.00` does not
+/// overflow the title's fixed render-target heap at `Game Init`.
+pub fn discovered_pool_safe_max_scale(output: (u32, u32)) -> f32 {
+    // INVARIANT: Console titles without a `pool_check` expansion size their fixed render-target
+    // pool for at most `2560×1440` (`3840 × 2/3`); forcing `[rcx + 0x90] > 2/3` at `3840×2160`
+    // overflows the render-target allocator via `vmaxss xmm0, xmm0, [rsi + 0x90]`.
+    let (w, h) = (output.0.max(1) as f32, output.1.max(1) as f32);
+    (2560.0 / w).min(1440.0 / h).clamp(2.0_f32 / 3.0, 1.0)
 }
 
 /// `BOXON_RENDER_SCALE=<s>`, 0.5 to 1.0: target upscaler's render scale.
@@ -347,20 +381,32 @@ pub fn ffx_scale_live_code_at(spec: &FfxScaleSpec, scale_addr: usize) -> Option<
     Some(c)
 }
 
-/// Updates the live render scale mid-scene (`0.5..=1.0`, clamped for FFX to
-/// the configured minimum so phase-count divisors stay non-zero).
-pub fn set_live_render_scale(scale: f32) {
-    if !scale.is_finite() {
-        return;
-    }
-    let clamped = scale.clamp(0.5, 1.0);
-    let raw_min = f32::from_bits(FFX_MIN_SCALE_BITS.load(Ordering::Relaxed));
+/// Clamps a requested `scale` into `(own_scale, ffx_scale)` honoring `max_own` and `min_ffx`.
+fn clamp_live_scales(scale: f32, raw_max: f32, raw_min: f32) -> (f32, f32) {
+    let max_own = if raw_max.is_finite() {
+        raw_max.clamp(2.0_f32 / 3.0, 1.0)
+    } else {
+        1.0
+    };
+    let clamped = scale.clamp(0.5, max_own);
     let min_ffx = if raw_min.is_finite() {
         raw_min.clamp(0.5, 1.0)
     } else {
         0.67
     };
-    let ffx = clamped.max(min_ffx);
+    (clamped, clamped.max(min_ffx).min(max_own))
+}
+
+/// Updates the live render scale mid-scene (`0.5..=1.0`, clamped for FFX to
+/// the configured minimum so phase-count divisors stay non-zero, and capped by
+/// [`MAX_RENDER_SCALE_BITS`] when no `pool_check` expansion is installed).
+pub fn set_live_render_scale(scale: f32) {
+    if !scale.is_finite() {
+        return;
+    }
+    let raw_max = f32::from_bits(MAX_RENDER_SCALE_BITS.load(Ordering::Relaxed));
+    let raw_min = f32::from_bits(FFX_MIN_SCALE_BITS.load(Ordering::Relaxed));
+    let (clamped, ffx) = clamp_live_scales(scale, raw_max, raw_min);
     LIVE_RENDER_SCALE.store(clamped.to_bits(), Ordering::Relaxed);
     LIVE_FFX_SCALE.store(ffx.to_bits(), Ordering::Relaxed);
     #[cfg(windows)]
@@ -461,7 +507,8 @@ pub unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patch
 }
 
 /// Applies resolution, render-scale, and upscaler overrides from environment /
-/// overlay defaults using `spec` (no-op on title code when `spec` is `None`).
+/// overlay defaults using `spec` (falling back to clean-room structural runtime
+/// discovery when `spec` is `None`).
 ///
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and no thread runs its
@@ -476,6 +523,25 @@ pub unsafe fn apply_asked(
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
+    let discovered_spec = if spec.is_none() && base != 0 && size > 0 {
+        // SAFETY: caller guarantees `base..base+size` stays mapped and idle.
+        let image = unsafe { std::slice::from_raw_parts(base as *const u8, size) };
+        let found = crate::resolution_discover::discover_resolution_spec(image);
+        if let Some(ref s) = found
+            && let Some(ref own) = s.own_scale
+        {
+            tracing::info!(
+                site = format_args!("{:#x}", own.site.at),
+                scale_field_offset = format_args!("{:#x}", own.scale_field_offset),
+                "resolution: discovered runtime own_scale site"
+            );
+        }
+        found
+    } else {
+        None
+    };
+    let spec = spec.or(discovered_spec.as_ref());
+
     let min_ffx = spec.map_or(0.67, |s| {
         if s.ffx_min_scale.is_finite() {
             s.ffx_min_scale.clamp(0.5, 1.0)
@@ -484,13 +550,21 @@ pub unsafe fn apply_asked(
         }
     });
     let scale_field_off = spec.map_or(0x90, |s| s.upscaler_scale_field_offset);
+    let max_own = if spec.is_some_and(|s| s.own_scale.is_some() && s.pool_check.is_none()) {
+        discovered_pool_safe_max_scale(active_output_size(spec.map(|s| s.modes.as_slice())))
+    } else {
+        1.0
+    };
     FFX_MIN_SCALE_BITS.store(min_ffx.to_bits(), Ordering::Release);
+    MAX_RENDER_SCALE_BITS.store(max_own.to_bits(), Ordering::Release);
     OWN_SCALE_FIELD_OFFSET.store(scale_field_off, Ordering::Release);
 
     let init_render = asked_render_scale();
     let init_ffx = asked_ffx_scale();
-    let initial_own = init_render.unwrap_or(2.0_f32 / 3.0);
-    let initial_ffx = init_ffx.unwrap_or_else(|| initial_own.max(min_ffx));
+    let initial_own = init_render.unwrap_or(2.0_f32 / 3.0).clamp(0.5, max_own);
+    let initial_ffx = init_ffx
+        .unwrap_or_else(|| initial_own.max(min_ffx))
+        .min(max_own);
     LIVE_RENDER_SCALE.store(initial_own.to_bits(), Ordering::Relaxed);
     LIVE_FFX_SCALE.store(initial_ffx.to_bits(), Ordering::Relaxed);
     boxon_core::live_config::register_scale_hook(set_live_render_scale);
@@ -965,5 +1039,19 @@ mod tests {
             assert_eq!(live_render_scale(), 0.75);
             assert_eq!(live_ffx_scale(), 0.75);
         }
+    }
+
+    #[test]
+    fn discovered_pool_safe_max_scale_caps_4k_and_allows_native_up_to_1440p() {
+        assert_eq!(discovered_pool_safe_max_scale((1280, 720)), 1.0);
+        assert_eq!(discovered_pool_safe_max_scale((1920, 1080)), 1.0);
+        assert_eq!(discovered_pool_safe_max_scale((2560, 1440)), 1.0);
+        assert!((discovered_pool_safe_max_scale((3840, 2160)) - (2.0_f32 / 3.0)).abs() < 1e-6);
+
+        let (own, ffx) = clamp_live_scales(1.0, 2.0_f32 / 3.0, 0.67);
+        assert!((own - (2.0_f32 / 3.0)).abs() < 1e-6);
+        assert!((ffx - (2.0_f32 / 3.0)).abs() < 1e-6);
+        assert_eq!(clamp_live_scales(1.0, 1.0, 0.67), (1.0, 1.0));
+        assert_eq!(clamp_live_scales(0.5, 2.0_f32 / 3.0, 0.67), (0.5, 2.0_f32 / 3.0));
     }
 }

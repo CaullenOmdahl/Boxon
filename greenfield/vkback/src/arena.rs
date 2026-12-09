@@ -914,20 +914,25 @@ impl crate::VulkanBackend {
         if done >= gate {
             return HoldAction::Immediate;
         }
+        // INVARIANT (#210): Check `hold_new_can_gpu_order` BEFORE `hold_new_needs_sync_bind` so all
+        // freshly created/refilled SRV textures on already-ready arena blocks (`mem_ready <= done`)
+        // publish on frame 1 via `queue_desc_gpu_ordered` instead of flashing null (`show_new_later`).
+        // `wait_fresh` stays strictly inside `hold_new_needs_sync_bind` when `mem_ready > done` so
+        // unready-BO SRVs never block the renderer (O5 / O12).
+        if hold_new_can_gpu_order(self.live, self.direct, mem_ready, done) {
+            if let Some(i) = image {
+                self.arena.fresh.remove(&i);
+                self.arena.fresh_mem.remove(&i);
+            }
+            if self.arena.later_set.remove(&addr) {
+                self.arena.later.retain(|&(a, _)| a != addr);
+            }
+            self.pf_count("be:   hold_new GPU-ordered bind (count only)");
+            return HoldAction::GpuOrdered;
+        }
         let is_gpu_target_or_uav = resource != 0
             && self.images.get(&resource).is_some_and(|img| (img.desc.flags & 7) != 0);
         if hold_new_needs_sync_bind(srv, is_gpu_target_or_uav) {
-            if hold_new_can_gpu_order(self.live, self.direct, mem_ready, done) {
-                if let Some(i) = image {
-                    self.arena.fresh.remove(&i);
-                    self.arena.fresh_mem.remove(&i);
-                }
-                if self.arena.later_set.remove(&addr) {
-                    self.arena.later.retain(|&(a, _)| a != addr);
-                }
-                self.pf_count("be:   hold_new GPU-ordered stateful bind (count only)");
-                return HoldAction::GpuOrdered;
-            }
             if self.wait_fresh(gate, "stateful target/uav waited for in-flight batch before descriptor bind (#201)") {
                 self.refresh_done_serial();
                 if let Some(i) = image {
@@ -1452,11 +1457,18 @@ mod tests {
 
     #[test]
     fn hold_new_gpu_ordered_gating_matches_mem_ready_and_mode() {
-        // Live + direct with already-ready BO (`mem_ready <= done`): publish via GPU-ordered copy.
+        // Ready-BO SRVs (srv=true, is_gpu_target_or_uav=false, mem_ready <= done) satisfy
+        // `hold_new_can_gpu_order` and publish frame-1 via `HoldAction::GpuOrdered` (#210).
         assert!(hold_new_can_gpu_order(true, true, 0, 100));
         assert!(hold_new_can_gpu_order(true, true, 100, 100));
-        // Fresh unready BO (`mem_ready > done`), non-live, or non-direct: must retain wait_fresh path.
+        assert!(!hold_new_needs_sync_bind(true, false));
+        // Unready-BO SRVs (mem_ready > done) fail BOTH `hold_new_can_gpu_order` and
+        // `hold_new_needs_sync_bind`, so they hold without calling `wait_fresh` (O5 / O12).
         assert!(!hold_new_can_gpu_order(true, true, 101, 100));
+        // Unready stateful target/UAVs still gate into `wait_fresh`.
+        assert!(hold_new_needs_sync_bind(true, true));
+        assert!(hold_new_needs_sync_bind(false, false));
+        // Non-live or non-direct paths never GPU-order.
         assert!(!hold_new_can_gpu_order(false, true, 0, 100));
         assert!(!hold_new_can_gpu_order(true, false, 0, 100));
     }

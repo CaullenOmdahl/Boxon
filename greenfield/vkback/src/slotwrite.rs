@@ -539,7 +539,7 @@ impl VulkanBackend {
                     let first = if !*unordered && d[1] == 4 { d[4].min(15) } else { 0 };
                     let filled = r[12] & 7 == 0;
                     let ta = lat.then(crate::tick::Tick::now);
-                    self.hold_lower(id, first, filled, index);
+                    self.hold_lower(id, first, filled, index, v.addr);
                     if let Some(ta) = ta {
                         self.pf("be:   placed: hold_lower", ta);
                     }
@@ -568,7 +568,8 @@ impl VulkanBackend {
                         }
                         self.lazy.insert(id, (rd, frame::texture::TexKey::Placed { address, desc: *r }));
                         self.note(if paced { "texture paced (index_slots frame budget)" } else { "texture refused (VRAM budget)" }, || format!("placed {address:#x} {}x{}", rd.width, rd.height));
-                        self.write_null_slot(index);
+                        // INVARIANT (#210): Keep previous valid SRV bound across pacing/refusal.
+                        self.keep_prev_srv_or_null(v.addr, index, !*unordered, prev_srv);
                         if paced {
                             self.index_placed_pace(v.addr);
                         } else {
@@ -627,7 +628,8 @@ impl VulkanBackend {
             match self.ensure_image_or(resource, !self.index_slots) {
                 residency::Ensured::Made => {}
                 residency::Ensured::NoRoom => {
-                    self.write_null_slot(index);
+                    // INVARIANT (#210): Keep previous valid SRV bound across VRAM refusal.
+                    self.keep_prev_srv_or_null(v.addr, index, srv, prev_srv);
                     self.refused_slots.insert(v.addr);
                     return Exit::Own("refused_slots: uncached and written again when there is room (room_for_textures)");
                 }
@@ -1257,6 +1259,21 @@ impl VulkanBackend {
                     self.retired.push((self.serial + 1, views, Some(kept_img)));
                 }
             }
+        }
+    }
+
+    /// Keeps `prev_srv` bound on `index` and uncaches `addr` when a placed or lazy SRV write is
+    /// paced or refused (`#210`), falling back to [`Self::write_null_slot`] only when no valid
+    /// non-fresh `prev_srv` exists. Mirrors [`Self::hold_new_keep_prev`] (`arena.rs:948-950`).
+    #[inline]
+    fn keep_prev_srv_or_null(&mut self, addr: u64, index: u32, srv: bool, prev_srv: Option<vk::Image>) {
+        // INVARIANT (#210): Preserve the previous non-fresh SRV descriptor across pacing or VRAM
+        // refusal instead of flashing a transient null descriptor.
+        if srv && let Some(prev) = prev_srv.filter(|&p| !self.arena.is_fresh(p)) {
+            self.show_image(index, Some(prev));
+            self.uncache.push(addr);
+        } else {
+            self.write_null_slot(index);
         }
     }
 
