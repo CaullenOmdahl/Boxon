@@ -144,4 +144,79 @@ mod tests {
         assert!(!is_dual_source(&b(2, 6, 15)));
         assert!(!is_dual_source(&b(2, 16, 0)));
     }
+
+    fn validate_spirv(words: &[u32]) {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let strict = std::env::var("VKB_STRICT").is_ok_and(|v| v == "1");
+        let mut child = match Command::new("spirv-val")
+            .args(["--target-env", "vulkan1.3", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !strict => {
+                eprintln!("spirv-val not found; skipping (set VKB_STRICT=1 to fail)");
+                return;
+            }
+            Err(e) => panic!("failed to spawn spirv-val: {e}"),
+        };
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        child.stdin.take().unwrap().write_all(&bytes).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "spirv-val --target-env vulkan1.3 rejected module:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn pack_str(s: &str) -> Vec<u32> {
+        let mut bytes = s.as_bytes().to_vec();
+        bytes.push(0);
+        while bytes.len() % 4 != 0 {
+            bytes.push(0);
+        }
+        bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+    }
+
+    #[test]
+    fn apply_fragment_module_passes_spirv_val() {
+        // Minimal valid SPIR-V 1.6 / Vulkan 1.3 fragment shader with two color outputs.
+        let mut m = vec![0x0723_0203, 0x0001_0600, 0, 20, 0];
+        m.extend(inst(17, &[1])); // OpCapability Shader
+        m.extend(inst(14, &[0, 1])); // OpMemoryModel Logical GLSL450
+        let mut ep = vec![4, 1]; // Fragment, %main
+        ep.extend(pack_str("main"));
+        ep.extend([8, 9, 10]); // %in_color, %out0, %out1
+        m.extend(inst(15, &ep)); // OpEntryPoint
+        m.extend(inst(16, &[1, 7])); // OpExecutionMode %main OriginUpperLeft
+        m.extend(inst(OP_DECORATE, &[8, DEC_LOCATION, 1]));
+        m.extend(inst(OP_DECORATE, &[9, DEC_LOCATION, 0]));
+        m.extend(inst(OP_DECORATE, &[10, DEC_LOCATION, 1]));
+        m.extend(inst(19, &[2])); // OpTypeVoid %2
+        m.extend(inst(33, &[3, 2])); // OpTypeFunction %3 %2
+        m.extend(inst(22, &[4, 32])); // OpTypeFloat %4 32
+        m.extend(inst(23, &[5, 4, 4])); // OpTypeVector %5 %4 4
+        m.extend(inst(32, &[6, 1, 5])); // OpTypePointer %6 Input %5
+        m.extend(inst(32, &[7, STORAGE_OUTPUT, 5])); // OpTypePointer %7 Output %5
+        m.extend(inst(OP_VARIABLE, &[6, 8, 1])); // %in_color
+        m.extend(inst(OP_VARIABLE, &[7, 9, STORAGE_OUTPUT])); // %out0
+        m.extend(inst(OP_VARIABLE, &[7, 10, STORAGE_OUTPUT])); // %out1
+        m.extend(inst(54, &[2, 1, 0, 3])); // OpFunction %2 %1 None %3
+        m.extend(inst(248, &[11])); // OpLabel %11
+        m.extend(inst(61, &[5, 12, 8])); // OpLoad %5 %12 %8
+        m.extend(inst(62, &[9, 12])); // OpStore %9 %12
+        m.extend(inst(62, &[10, 12])); // OpStore %10 %12
+        m.extend(inst(253, &[])); // OpReturn
+        m.extend(inst(56, &[])); // OpFunctionEnd
+
+        validate_spirv(&m);
+        let mut code = std::borrow::Cow::Borrowed(&m[..]);
+        assert_eq!(apply(&mut code), Applied { moved: 1, higher: 0 });
+        validate_spirv(&code);
+    }
 }

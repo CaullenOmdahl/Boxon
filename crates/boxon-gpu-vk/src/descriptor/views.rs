@@ -52,6 +52,7 @@ pub(super) static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views
 pub(crate) const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
 /// The tag word of a view record (`VIEW_TAG`), for the standalone binding.
+#[cfg(windows)]
 pub(crate) fn view_tag() -> u32 {
     VIEW_TAG
 }
@@ -106,6 +107,7 @@ pub(super) fn kind_words(kind: u32, payload: u64) -> [u32; 2] {
 }
 
 /// The 62 bits two record words carry beside their kind.
+#[cfg(any(windows, test))]
 pub(super) fn payload(i: u32, generation: u32) -> u64 {
     u64::from(generation & GENERATIONS) << 32 | u64::from(i)
 }
@@ -130,6 +132,7 @@ pub(super) fn constant_words(address: u64, size: u32) -> Option<[u32; 2]> {
 }
 
 /// The constant buffer view [`constant_words`] named.
+#[cfg(any(windows, test))]
 pub(super) fn constant_of(i: u32, generation: u32) -> View {
     let payload = payload(i, generation);
     let code = (payload >> CONSTANT_ADDRESS_BITS) as u32;
@@ -178,6 +181,7 @@ impl Views {
     }
 
     /// The view of placed memory [`placed_words`] named.
+    #[cfg(any(windows, test))]
     pub(super) fn placed_of(&self, i: u32, generation: u32) -> Option<View> {
         let payload = payload(i, generation);
         let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);

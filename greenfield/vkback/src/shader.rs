@@ -129,7 +129,7 @@ pub struct SamplerDesc {
 pub static CACHE_REMADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FIRST_REMADE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-/// "N (first: <hash>: <why>)" for the periodic line and `vk-store warm`.
+/// `"N (first: <hash>: <why>)"` for the periodic line and `vk-store warm`.
 pub fn cache_remade_report() -> String {
     let n = CACHE_REMADE.load(std::sync::atomic::Ordering::Relaxed);
     match FIRST_REMADE.get() {

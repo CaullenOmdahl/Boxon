@@ -773,24 +773,9 @@ pub(crate) fn slot(handle: u64, words: [u32; 3]) {
     }
     // Slots read outside a list call (made by index: creations, the heaps' resync before a
     // submission) go with the next Execute, the latest words of each.
-    // A thread that gathers its own (`loose_together`) keeps them until its work is done.
     // (Numbered here, so "the latest" is the last read whichever way it got into the list.)
     let entry = (handle, LOOSE_READS.fetch_add(1, std::sync::atomic::Ordering::AcqRel), words);
-    let gathered = GATHERED.with(|g| match g.borrow_mut().as_mut() {
-        Some(v) => {
-            if let Some(last) = v.last_mut().filter(|l| l.0 == handle) {
-                last.1 = entry.1;
-                last.2 = entry.2;
-            } else {
-                v.push(entry);
-            }
-            true
-        }
-        None => false,
-    });
-    if !gathered {
-        LOOSE.lock().unwrap_or_else(|e| e.into_inner()).push(entry);
-    }
+    LOOSE.lock().unwrap_or_else(|e| e.into_inner()).push(entry);
 }
 
 /// Live: the render target or depth record at `handle` (40 bytes, `descriptor::RtvRecord`) as
@@ -847,40 +832,6 @@ pub(crate) fn extend_loose(chunks: &[Vec<Loose>]) {
             g.extend_from_slice(chunk);
         }
     }
-}
-
-thread_local! {
-    /// This thread's loose slots while it gathers them ([`loose_together`]).
-    static GATHERED: std::cell::RefCell<Option<Vec<Loose>>> = const { std::cell::RefCell::new(None) };
-}
-
-/// Runs `f` with the loose slots this thread reads kept in a buffer of its own and appended to
-/// [`LOOSE`] together when `f` is done (also when it panics): one lock for a job's slots, not one
-/// each. Which read of a slot is the latest does not depend on when a buffer lands (each read has
-/// its number). Nested, the outer call's buffer is used.
-pub(crate) fn loose_together<R>(f: impl FnOnce() -> R) -> R {
-    struct Done(bool);
-    impl Drop for Done {
-        fn drop(&mut self) {
-            if !self.0 {
-                return;
-            }
-            if let Some(mine) = GATHERED.with(|g| g.borrow_mut().take())
-                && !mine.is_empty()
-            {
-                LOOSE.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&mine);
-            }
-        }
-    }
-    let began = GATHERED.with(|g| {
-        let mut g = g.borrow_mut();
-        g.is_none() && {
-            *g = Some(Vec::new());
-            true
-        }
-    });
-    let _done = Done(began);
-    f()
 }
 
 /// The loose slots in the order they are sent: by handle, the latest words of each.

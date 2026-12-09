@@ -2,7 +2,7 @@
 //! at the recorded addresses in this process and reports.
 //! `--upto N`: apply events up to the N-th present (0 = window start; the
 //! default is the start of the last present's window). `--hold` keeps the
-//! process alive (for inspecting /proc/<pid>/maps).
+//! process alive (for inspecting `/proc/<pid>/maps`).
 use std::path::PathBuf;
 use vicrec::restore::{AnonMmap, Clip, Counting, MemoryBackend, restore};
 

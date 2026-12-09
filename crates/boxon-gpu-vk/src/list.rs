@@ -448,7 +448,7 @@ pub(crate) extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, fla
     #[cfg(all(windows, feature = "vklive"))]
     crate::record::call!(crate::record::Entry::DispatchX, this, x, y, z, flags);
     count_dispatch();
-    let _ = (x, y, z, flags);
+    let _ = (this, x, y, z, flags);
     #[cfg(windows)]
     with_state(this, |s| s.dispatch());
 }
@@ -862,16 +862,24 @@ pub(crate) extern "system" fn execute_indirect(
     };
     let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
     let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
-    let mut ran = false;
     #[cfg(windows)]
-    if let ([[kind, ..]], Some(_)) = (args, address)
-        && (count.is_null() || counter.is_some())
-    {
-        const DISPATCH: u32 = 2;
-        const DISPATCH_SINGLE: u32 = 105;
-        let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
-        with_state(this, |s| ran = s.execute_indirect(kind));
-    }
+    let ran = {
+        let mut ran = false;
+        if let ([[kind, ..]], Some(_)) = (args, address)
+            && (count.is_null() || counter.is_some())
+        {
+            const DISPATCH: u32 = 2;
+            const DISPATCH_SINGLE: u32 = 105;
+            let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
+            with_state(this, |s| ran = s.execute_indirect(kind));
+        }
+        ran
+    };
+    #[cfg(not(windows))]
+    let ran = {
+        let _ = (this, counter);
+        false
+    };
     if ran {
         return;
     }

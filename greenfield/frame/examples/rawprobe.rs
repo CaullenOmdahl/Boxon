@@ -19,7 +19,7 @@ fn main() {
     }
     println!("{tagcls:#?}");
     let mut img = 0u64; let mut buf = 0u64; let mut both = 0u64; let mut by_entry: BTreeMap<u16,(u64,u64,u64)> = BTreeMap::new();
-    let entry_of = |k: usize| { 0u16 };
+    let entry_of = |_k: usize| { 0u16 };
     let _ = entry_of;
     // map slot index -> call entry
     let mut owner = vec![0u16; s.log.slots.len()];

@@ -144,4 +144,81 @@ mod tests {
         assert!(matches!(cow, std::borrow::Cow::Borrowed(_)));
         assert_eq!(&*cow, &expected[..]);
     }
+
+    fn validate_spirv(words: &[u32]) {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let strict = std::env::var("VKB_STRICT").is_ok_and(|v| v == "1");
+        let mut child = match Command::new("spirv-val")
+            .args(["--target-env", "vulkan1.3", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !strict => {
+                eprintln!("spirv-val not found; skipping (set VKB_STRICT=1 to fail)");
+                return;
+            }
+            Err(e) => panic!("failed to spawn spirv-val: {e}"),
+        };
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        child.stdin.take().unwrap().write_all(&bytes).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "spirv-val --target-env vulkan1.3 rejected module:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn pack_str(s: &str) -> Vec<u32> {
+        let mut bytes = s.as_bytes().to_vec();
+        bytes.push(0);
+        while bytes.len() % 4 != 0 {
+            bytes.push(0);
+        }
+        bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+    }
+
+    #[test]
+    fn device_scope_compute_module_passes_spirv_val() {
+        // Minimal valid SPIR-V 1.6 / Vulkan 1.3 compute shader using Vulkan memory model.
+        let mut m = vec![0x0723_0203, 0x0001_0600, 0, 20, 0];
+        m.extend(inst(17, &[1])); // OpCapability Shader
+        m.extend(inst(17, &[5345])); // OpCapability VulkanMemoryModel
+        m.extend(inst(14, &[0, 3])); // OpMemoryModel Logical Vulkan
+        let mut ep = vec![5, 1]; // GLCompute, %main
+        ep.extend(pack_str("main"));
+        ep.push(10); // %buf
+        m.extend(inst(15, &ep)); // OpEntryPoint
+        m.extend(inst(16, &[1, 17, 1, 1, 1])); // OpExecutionMode %main LocalSize 1 1 1
+        m.extend(inst(OP_DECORATE, &[5, 2])); // OpDecorate %struct Block
+        m.extend(inst(72, &[5, 0, 35, 0])); // OpMemberDecorate %struct 0 Offset 0
+        m.extend(inst(OP_DECORATE, &[10, 34, 0])); // OpDecorate %buf DescriptorSet 0
+        m.extend(inst(OP_DECORATE, &[10, 33, 0])); // OpDecorate %buf Binding 0
+        m.extend(inst(19, &[2])); // OpTypeVoid %2
+        m.extend(inst(33, &[3, 2])); // OpTypeFunction %3 %2
+        m.extend(inst(21, &[4, 32, 0])); // OpTypeInt %4 32 0
+        m.extend(inst(30, &[5, 4])); // OpTypeStruct %5 %4
+        m.extend(inst(32, &[6, 12, 5])); // OpTypePointer %6 StorageBuffer %5
+        m.extend(inst(32, &[7, 12, 4])); // OpTypePointer %7 StorageBuffer %4
+        m.extend(inst(43, &[4, 8, 0])); // OpConstant %4 %8 = 0
+        m.extend(inst(43, &[4, 9, 5])); // OpConstant %4 %9 = 5 (QueueFamily)
+        m.extend(inst(59, &[6, 10, 12])); // OpVariable %6 %10 StorageBuffer
+        m.extend(inst(54, &[2, 1, 0, 3])); // OpFunction %2 %1 None %3
+        m.extend(inst(248, &[11])); // OpLabel %11
+        m.extend(inst(65, &[7, 12, 10, 8])); // OpAccessChain %7 %12 %10 %8
+        m.extend(inst(OP_LOAD, &[4, 13, 12, 0x30, 9])); // OpLoad %4 %13 %12 MakePointerVisible|NonPrivatePointer %9
+        m.extend(inst(OP_STORE, &[12, 13, 0x28, 9])); // OpStore %12 %13 MakePointerAvailable|NonPrivatePointer %9
+        m.extend(inst(253, &[])); // OpReturn
+        m.extend(inst(56, &[])); // OpFunctionEnd
+
+        validate_spirv(&m);
+        let mut code = std::borrow::Cow::Borrowed(&m[..]);
+        assert_eq!(device_scope(&mut code), 1);
+        validate_spirv(&code);
+    }
 }

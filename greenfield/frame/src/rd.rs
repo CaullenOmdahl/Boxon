@@ -83,7 +83,7 @@ fn short(b: &[u8], at: usize, want: usize) {
     }
 }
 
-/// Little-endian field readers over a byte slice (0 when out of range: a rule-32 error, [`short`]).
+/// Little-endian field readers over a byte slice (0 when out of range: a rule-32 error, `short`).
 #[track_caller]
 pub fn u32_at(b: &[u8], at: usize) -> u32 {
     b.get(at..at + 4).map_or_else(|| { short(b, at, 4); 0 }, |s| u32::from_le_bytes(s.try_into().unwrap()))

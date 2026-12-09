@@ -89,8 +89,8 @@ Outline concrete, testable changes before writing code:
 
 ### D. Acceptance Criteria & Verification
 List objective checks required before closing:
-- Relevant unit tests (`cargo test --manifest-path greenfield/Cargo.toml -p vkback --locked --lib`, `-p boxon-vkshader --lib`, etc.)
-- Policy gates (`cargo test --manifest-path greenfield/Cargo.toml -p vkback --locked --test policy` and `cargo xtask policy --staged`)
+- Relevant unit tests (`cargo test -p vkback --locked --lib`, `-p boxon-vkshader --lib`, etc.)
+- Policy gates (`cargo test -p vkback --locked --test policy` and `cargo xtask policy --staged`)
 - For rendering/slot/residency/shader changes: live run metrics (`vk.log` zero regressions/clamps) AND visual confirmation via `VKB_LIVE_SHOT` (`shot.req` / `shot-1.png` inspection), never `vk.log` counters alone.
 - For performance changes: before/after re-profile on the target preset(s) showing the critical-path win.
 
@@ -119,7 +119,7 @@ List objective checks required before closing:
 
 ## Acceptance Criteria
 - [ ] Unit test reproducing the bug and verifying the fix
-- [ ] `cargo test --manifest-path greenfield/Cargo.toml -p vkback --locked --test policy` and `cargo xtask policy --staged` pass
+- [ ] `cargo test -p vkback --locked --test policy` and `cargo xtask policy --staged` pass
 - [ ] Live run (`VKB_LIVE_SHOT`) visually inspected with `0` regressions / error counters
 ```
 

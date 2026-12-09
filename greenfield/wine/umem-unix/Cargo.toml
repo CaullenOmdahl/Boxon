@@ -8,6 +8,4 @@ name = "umem_unix"
 crate-type = ["cdylib"]
 
 [dependencies]
-libc = "=0.2.191"
-ash = "=0.38.0"
-umem = { path = "../../umem" }
+umem-ops = { path = "../umem-ops" }

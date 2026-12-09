@@ -10,12 +10,13 @@ W=$(realpath "$1"); OUT=$(realpath -m "$2"); mkdir -p "$OUT"
 B="$(cd "$(dirname "$0")/../../.." && pwd)/tools/lock.sh build"
 ALL=${ALL:?ALL=<folder of the shader containers>}
 N=$(basename "$OUT")
-( cd "$W/greenfield/vkback/translate" && $B xlcost-td-$N cargo build --release --bins -j 6 ) > "$OUT/build-td.log" 2>&1 || { tail -20 "$OUT/build-td.log"; exit 1; }
-( cd "$W/greenfield/vkback" && $B xlcost-vk-$N cargo build --release --bin vk-xlcost -j 6 ) > "$OUT/build-vk.log" 2>&1 || { tail -20 "$OUT/build-vk.log"; exit 1; }
+TARGET="${CARGO_TARGET_DIR:-$W/target}"
+( cd "$W" && $B xlcost-td-$N cargo build --release -p translate-dir --bins -j 6 ) > "$OUT/build-td.log" 2>&1 || { tail -20 "$OUT/build-td.log"; exit 1; }
+( cd "$W" && $B xlcost-vk-$N cargo build --release -p vkback --bin vk-xlcost -j 6 ) > "$OUT/build-vk.log" 2>&1 || { tail -20 "$OUT/build-vk.log"; exit 1; }
 if [ -z "${SKIP_TR:-}" ]; then
   rm -rf "$OUT/tr"
-  $B xlcost-xl-$N env RAYON_NUM_THREADS=6 BOXON_SHADER_LOOP_LIMIT=4096 "$W/greenfield/vkback/translate/target/release/translate-dir" "$ALL" "$OUT/tr" > "$OUT/translate.log" 2>&1
+  $B xlcost-xl-$N env RAYON_NUM_THREADS=6 BOXON_SHADER_LOOP_LIMIT=4096 "$TARGET/release/translate-dir" "$ALL" "$OUT/tr" > "$OUT/translate.log" 2>&1
   echo "translate: $(tail -n 1 "$OUT/translate.log"); failures $(wc -l < "$OUT/tr/failures.tsv")"
 fi
-$B xlcost-xc-$N nice -n 10 "$W/greenfield/target/release/vk-xlcost" "$OUT/tr" "$OUT/host.tsv" --jobs ${JOBS:-6} ${ISA:+--isa "$OUT/isa"} 2> "$OUT/xlcost.log"
+$B xlcost-xc-$N nice -n 10 "$TARGET/release/vk-xlcost" "$OUT/tr" "$OUT/host.tsv" --jobs ${JOBS:-6} ${ISA:+--isa "$OUT/isa"} 2> "$OUT/xlcost.log"
 tail -n 1 "$OUT/xlcost.log"

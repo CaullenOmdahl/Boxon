@@ -41,7 +41,7 @@ struct Fence {
 }
 
 /// Live fences by the address of their value, which titles also write through a list's
-/// bottom-of-pipe writes ([`written`]). Port of fork 85c425a97 (origin, 0xkn0wh3r3).
+/// bottom-of-pipe writes ([`written`], Windows/tests). Port of fork 85c425a97 (origin, 0xkn0wh3r3).
 static LIVE: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
 
 impl Drop for Fence {
@@ -51,6 +51,7 @@ impl Drop for Fence {
 }
 
 /// Bottom-of-pipe writes that landed in a fence's value ([`written`]), since start.
+#[cfg(any(windows, test))]
 pub(crate) static WRITTEN: AtomicU64 = AtomicU64::new(0);
 
 /// A list's bottom-of-pipe write of `bytes` at `at` has landed (`crate::queue::Written::write`,
@@ -59,6 +60,7 @@ pub(crate) static WRITTEN: AtomicU64 = AtomicU64::new(0);
 /// a signal sets them. Before, such a write moved the number for pollers only, and an event
 /// registered with `SetEventOnCompletion` stayed unset until a later signal reached it.
 /// Port of fork 85c425a97 (origin, 0xkn0wh3r3); counted and the first ones logged.
+#[cfg(any(windows, test))]
 pub(crate) fn written(at: usize, bytes: usize) {
     let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
     let Some((&start, &fence)) = live.range(..at + bytes).next_back() else {

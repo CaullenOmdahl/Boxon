@@ -12,7 +12,7 @@
 //! `BIAS_REQUEST`), so a fault at 0x8xxx_xxxx_xxxx is not a title page (devlost-3, 2026-11-27).
 //!
 //! Owner: the gpu-perf agent (device losses 2026-11-27: TCP read permission faults at title
-//! addresses in the sparse windows, <scratch>/devlost). Reason: match a fault address and its
+//! addresses in the sparse windows, `<scratch>/devlost`). Reason: match a fault address and its
 //! kernel timestamp (`journalctl -k -o short-monotonic`) to the last binds of that page. Remove
 //! when the fault is explained.
 

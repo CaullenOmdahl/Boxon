@@ -6,10 +6,8 @@ edition = "2021"
 [lib]
 name = "umem"
 crate-type = ["cdylib"]
+doc = false
 
 [[bin]]
 name = "umem-test"
 path = "src/bin/umem-test.rs"
-
-[profile.release]
-debug = false

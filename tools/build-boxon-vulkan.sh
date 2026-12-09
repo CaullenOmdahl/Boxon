@@ -57,35 +57,32 @@ if [ "$MODE" = "all" ] || [ "$MODE" = "boxon" ]; then
 fi
 
 if [ "$MODE" = "all" ] || [ "$MODE" = "vkback" ]; then
+    WINE_PROFILE="release"
     if [ "$FAST" -eq 1 ]; then
-        echo "==> Building libvkback_unix.so (fast profile) -> $BIN_DIR"
-        (
-            cd "$REPO_ROOT/greenfield/wine"
-            CARGO_TARGET_DIR="$TARGET_WINE" cargo build --profile fast -p vkback-unix
-            install_bin "$TARGET_WINE/fast/libvkback_unix.so" "$BIN_DIR/libvkback_unix.so"
-        )
-    else
-        echo "==> Building libvkback_unix.so -> $BIN_DIR"
-        (
-            cd "$REPO_ROOT/greenfield/wine"
-            CARGO_TARGET_DIR="$TARGET_WINE" cargo build --release -p vkback-unix
-            install_bin "$TARGET_WINE/release/libvkback_unix.so" "$BIN_DIR/libvkback_unix.so"
-        )
+        WINE_PROFILE="fast"
     fi
+    echo "==> Building libvkback_unix.so ($WINE_PROFILE profile) -> $BIN_DIR"
+    (
+        cd "$REPO_ROOT"
+        CARGO_TARGET_DIR="$TARGET_WINE" cargo build --profile "$WINE_PROFILE" -p vkback-unix
+        install_bin "$TARGET_WINE/$WINE_PROFILE/libvkback_unix.so" "$BIN_DIR/libvkback_unix.so"
+    )
 fi
 
 if [ "$MODE" = "all" ] || [ "$MODE" = "shader" ]; then
     echo "==> Building vk-store -> $BIN_DIR"
     (
-        cd "$REPO_ROOT/greenfield"
+        cd "$REPO_ROOT"
         CARGO_TARGET_DIR="$TARGET_GREENFIELD" cargo build --release -p vkback --bin vk-store
         install_bin "$TARGET_GREENFIELD/release/vk-store" "$BIN_DIR/vk-store"
     )
 
+    # Keep translate-dir in its own cargo invocation so boxon-vkshader/diagnostics
+    # does not unify into vkback.
     echo "==> Building translate-dir & rect-gs -> $BIN_DIR"
     (
-        cd "$REPO_ROOT/greenfield/vkback/translate"
-        CARGO_TARGET_DIR="$TARGET_GREENFIELD" cargo build --release --bins
+        cd "$REPO_ROOT"
+        CARGO_TARGET_DIR="$TARGET_GREENFIELD" cargo build --release -p translate-dir --bins
         install_bin "$TARGET_GREENFIELD/release/translate-dir" "$BIN_DIR/translate-dir"
         install_bin "$TARGET_GREENFIELD/release/rect-gs" "$BIN_DIR/rect-gs"
     )

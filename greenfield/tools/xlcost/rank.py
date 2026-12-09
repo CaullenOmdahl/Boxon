@@ -32,7 +32,8 @@ def opt(name, default):
 PP = os.environ.get('XLCOST_RUNS', 'runs')   # folder with runs/p1, runs/b1 and names.tsv
 runs = opt('--runs', f'{PP}/runs/p1,{PP}/runs/b1').split(',')
 names_path = opt('--names', f'{PP}/names.tsv')
-disasm = opt('--isa-disasm', os.path.join(HERE, '..', 'isa-disasm', 'target', 'release', 'isa-disasm'))
+target_dir = os.environ.get('CARGO_TARGET_DIR') or os.path.join(HERE, '..', '..', '..', 'target')
+disasm = opt('--isa-disasm', os.path.join(target_dir, 'release', 'isa-disasm'))
 top = int(opt('--top', '60'))
 OUT = args[0]
 console_path = opt('--console', os.path.join(os.path.dirname(os.path.abspath(OUT)), 'console.tsv'))

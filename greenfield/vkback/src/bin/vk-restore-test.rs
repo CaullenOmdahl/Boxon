@@ -1,3 +1,6 @@
+//! Standalone CLI helper (`vk-restore-test <scan_dir> <hex_addr> <len>`) that
+//! benchmarks restoring one title memory range via `frame::memrestore::restore_ranges`.
+
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let scan = frame::scan::Scan::open(std::path::Path::new(&a[1])).unwrap();

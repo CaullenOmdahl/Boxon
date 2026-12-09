@@ -15,7 +15,7 @@ thread_local! {
     static WAVE_PAIRS_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Enables or disables wave64 lane-pairing for calls to [`translate`] / [`emit`]
+/// Enables or disables wave64 lane-pairing for calls to `translate` / `emit`
 /// on the current thread (opt-in companion to `BOXON_WAVE_PAIRS=1`).
 pub fn with_wave_pairs<R>(on: bool, f: impl FnOnce() -> R) -> R {
     let prev = WAVE_PAIRS_HERE.replace(on);

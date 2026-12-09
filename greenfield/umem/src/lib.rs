@@ -590,7 +590,7 @@ pub fn set_warn_sink(f: Box<dyn Fn(&str) + Send + Sync>) {
 }
 
 /// Counts `len` bytes of a CPU read of VRAM/GTT-WC by `caller`; warns once per caller per 5 s:
-/// "CPU read of VRAM: X MB by <caller>". Returns the warning when one is due (tests).
+/// `"CPU read of VRAM: X MB by <caller>"`. Returns the warning when one is due (tests).
 pub fn slow_read(caller: &'static str, len: u64) -> Option<String> {
     let mut v = crate::lockwait::lock(&SLOW_READS).unwrap_or_else(|e| e.into_inner());
     let i = match v.iter().position(|e| e.0 == caller) {

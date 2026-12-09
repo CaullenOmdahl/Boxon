@@ -10,6 +10,7 @@ crate-type = ["rlib"]
 [dependencies]
 ash = "=0.38.0"
 umem = { path = "../../umem" }
+umem-ops = { path = "../umem-ops" }
 vkback = { path = "../../vkback" }
 
 [target.'cfg(unix)'.dependencies]

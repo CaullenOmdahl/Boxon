@@ -1,3 +1,4 @@
+//! Wine Unix library entrypoint exporting `__wine_unix_call_funcs` for `vkback-bridge`.
 #![cfg(unix)]
 
 #[no_mangle]

@@ -1,8 +1,27 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "apps/*", "xtask"]
+members = [
+    "crates/*",
+    "apps/*",
+    "xtask",
+    "greenfield/vicrec",
+    "greenfield/frame",
+    "greenfield/umem",
+    "greenfield/vkshader",
+    "greenfield/vkback",
+    "greenfield/vkback/translate",
+    "greenfield/tools/isa-disasm",
+    "greenfield/wine/umem-ops",
+    "greenfield/wine/umem-unix",
+    "greenfield/wine/umem-pe",
+    "greenfield/wine/vkback-bridge",
+    "greenfield/wine/vkback-unix",
+]
+# Keep default builds on the main app/runtime crates so `translate-dir`'s
+# unconditional `boxon-vkshader/diagnostics` feature never unifies into release/live builds.
+default-members = ["crates/*", "apps/*", "xtask"]
 # Fixtures are standalone crates built on demand by integration tests.
-exclude = ["tests/fixtures", "greenfield"]
+exclude = ["tests/fixtures"]
 
 [workspace.package]
 version = "0.1.0"
@@ -71,3 +90,13 @@ codegen-units = 1
 inherits = "release"
 lto = false
 codegen-units = 16
+
+# Fast Wine unixlib profile (`--profile fast -p vkback-unix`): opt-level 2 + incremental,
+# disabling LTO explicitly because `[profile.release]` uses thin LTO.
+[profile.fast]
+inherits = "release"
+opt-level = 2
+debug = false
+lto = false
+codegen-units = 16
+incremental = true

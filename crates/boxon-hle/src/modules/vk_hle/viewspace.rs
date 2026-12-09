@@ -7,24 +7,36 @@
 //! A page shown through a cached CPU space may be read by the title's CPU code, so it must stay GTT cached.
 //! This module keeps, per 64 KiB pool page, the set of space classes it has been shown in, and sums them up for the
 //! umem summary line. Cost: one map lookup and one hash insert per view, on the mapping threads.
+#[cfg(windows)]
 use std::collections::{BTreeMap, HashMap};
+#[cfg(windows)]
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
+#[cfg(windows)]
 const PAGE: u64 = 64 << 10;
 
 /// Class bits of a view space (by its console protection).
+#[cfg(any(windows, test))]
 pub(crate) const CPU_CACHED: u8 = 1;
+#[cfg(any(windows, test))]
 pub(crate) const GPU_ONLY: u8 = 2;
+#[cfg(any(windows, test))]
 pub(crate) const WRITE_COMBINED: u8 = 4;
+#[cfg(any(windows, test))]
 pub(crate) const BOTH_CACHED: u8 = 8;
+#[cfg(any(windows, test))]
 pub(crate) const UNKNOWN: u8 = 16;
 
 /// Console protection bits: GPU access without CPU access, write-combined, GPU access (cached).
+#[cfg(any(windows, test))]
 const P_GPU_NO_CPU: u32 = 0x800;
+#[cfg(any(windows, test))]
 const P_WRITE_COMBINE: u32 = 0x400;
+#[cfg(any(windows, test))]
 const P_GPU: u32 = 0x2000;
 
 /// The class of a view space asked for with console protection `protect`.
+#[cfg(any(windows, test))]
 pub(crate) fn class(protect: u32) -> u8 {
     if protect & P_GPU_NO_CPU != 0 {
         GPU_ONLY
@@ -42,6 +54,7 @@ pub(crate) fn class(protect: u32) -> u8 {
     }
 }
 
+#[cfg(windows)]
 #[derive(Default)]
 struct State {
     /// Reservations of the title's: start -> (bytes, class).
@@ -58,16 +71,19 @@ struct State {
     now: HashMap<u64, [u16; 5]>,
 }
 
+#[cfg(windows)]
 fn state() -> MutexGuard<'static, State> {
     static S: LazyLock<Mutex<State>> = LazyLock::new(Default::default);
     S.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The title reserved `[at, at + len)` with console protection `protect`.
+#[cfg(windows)]
 pub(crate) fn reserved(at: usize, len: usize, protect: u32) {
     state().spaces.insert(at, (len, class(protect)));
 }
 
+#[cfg(windows)]
 fn class_in(spaces: &BTreeMap<usize, (usize, u8)>, at: usize) -> u8 {
     match spaces.range(..=at).next_back() {
         Some((&b, &(l, c))) if at < b + l => c,
@@ -78,25 +94,30 @@ fn class_in(spaces: &BTreeMap<usize, (usize, u8)>, at: usize) -> u8 {
 /// Destination pages of page-mapping copies (xmem `map_aliases`) per class bit of the space they land in
 /// (CPU_CACHED, GPU_ONLY, WRITE_COMBINED, BOTH_CACHED, UNKNOWN), and unmapped ones (index 5). Diagnostic
 /// (lazy CPU views): a copy destination in a space the console's CPU cannot reach needs no CPU view.
+#[cfg(windows)]
 static COPY_DEST: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// A page-mapping copy changes `pages` 64 KiB pages from `at` on (`unmap`: to no page).
+#[cfg(windows)]
 pub(crate) fn copy_destination(at: usize, pages: u64, unmap: bool) {
     let i = if unmap { 5 } else { class_at(at).trailing_zeros() as usize };
     COPY_DEST[i].fetch_add(pages, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The class of the view space holding `at` (UNKNOWN: none of the title's reservations).
+#[cfg(windows)]
 pub(crate) fn class_at(at: usize) -> u8 {
     class_in(&state().spaces, at)
 }
 
 /// A pool allocation of `len` bytes at pool offset `start`.
+#[cfg(windows)]
 pub(crate) fn allocated(start: u64, len: u64) {
     state().allocations.insert(start, len);
 }
 
 /// Pool bytes `[offset, offset + len)` were shown at `at`.
+#[cfg(windows)]
 pub(crate) fn shown(at: usize, len: usize, offset: u64) {
     let mut s = state();
     let c = class_in(&s.spaces, at);
@@ -113,6 +134,7 @@ pub(crate) fn shown(at: usize, len: usize, offset: u64) {
     }
 }
 
+#[cfg(windows)]
 fn drop_view(s: &mut State, page: u64, class: u8) {
     if let Some(n) = s.now.get_mut(&page) {
         let i = class.trailing_zeros() as usize;
@@ -124,6 +146,7 @@ fn drop_view(s: &mut State, page: u64, class: u8) {
 }
 
 /// Pool pages `first..first + n` get written by our HLE code through the pool window (umem.rs `pool_window`).
+#[cfg(windows)]
 pub(crate) fn windowed(first: u64, n: u64) {
     let mut s = state();
     for p in first..first + n {
@@ -132,6 +155,7 @@ pub(crate) fn windowed(first: u64, n: u64) {
 }
 
 /// The view `[at, at + len)` of pool pages is gone.
+#[cfg(windows)]
 pub(crate) fn hidden(at: usize, len: usize) {
     let mut s = state();
     let (first, end) = (at / PAGE as usize, (at + len).div_ceil(PAGE as usize));
@@ -144,6 +168,7 @@ pub(crate) fn hidden(at: usize, len: usize) {
 
 /// Up to `n` random view pages shown now through a cached CPU space: (view page address, pool page), for the
 /// CPU probe (cpuprobe.rs).
+#[cfg(windows)]
 pub(crate) fn cpu_view_pages(n: usize, seed: &mut u64) -> Vec<(usize, u64)> {
     let s = state();
     let all: Vec<(usize, u64)> = s
@@ -197,6 +222,7 @@ fn probe_line(s: &State) -> String {
         .join(" | ")
 }
 
+#[cfg(windows)]
 fn class_name(bits: u8) -> String {
     let n: Vec<&str> = [(CPU_CACHED, "cpu"), (GPU_ONLY, "gpu"), (WRITE_COMBINED, "wc"), (BOTH_CACHED, "both"), (UNKNOWN, "?")]
         .iter()
@@ -207,6 +233,7 @@ fn class_name(bits: u8) -> String {
 }
 
 /// "alloc <MB>: <classes> <MB>, ..." per pool allocation, over pages shown at least once.
+#[cfg(windows)]
 pub(crate) fn line() -> String {
     let s = state();
     let mut per: BTreeMap<u64, BTreeMap<u8, u64>> = BTreeMap::new();

@@ -135,7 +135,7 @@ if [[ "$REBUILD" == "1" ]]; then
         CARGO_TARGET_DIR="$HOME/.cache/cargo-target/boxon-pe" \
             cargo xwin build --manifest-path "$BOXON_REPO/Cargo.toml" --release --target x86_64-pc-windows-msvc -p boxon
         CARGO_TARGET_DIR="$HOME/.cache/cargo-target/boxon-wine" \
-            cargo build --manifest-path "$BOXON_REPO/greenfield/wine/Cargo.toml" -p vkback-unix --release
+            cargo build --manifest-path "$BOXON_REPO/Cargo.toml" -p vkback-unix --release
     fi
 fi
 

@@ -73,6 +73,7 @@ pub fn lea_of(store: &[u8]) -> Option<[u8; 4]> {
 }
 
 /// `jmp rel32` at `at` to `to`, if it reaches.
+#[cfg(any(windows, test))]
 fn rel_jump(at: usize, to: usize) -> Option<[u8; 5]> {
     let rel = i32::try_from(to as i64 - (at as i64 + 5)).ok()?;
     let [a, b, c, d] = rel.to_le_bytes();
@@ -427,6 +428,7 @@ pub fn save_cached_sites(path: &Path, sites: &[Site]) -> std::io::Result<()> {
 
 /// Generates the stub at `to` for `store` at `at`, marking slots in `marks`
 /// and jumping back to `at + store.len()`, preserving all GPRs and RFLAGS.
+#[cfg(any(windows, test))]
 fn stub(store: &[u8], kind: StoreKind, at: usize, to: usize, marks: usize) -> Option<Vec<u8>> {
     match kind {
         StoreKind::FourUnrolled { base_reg } => {

@@ -7,387 +7,90 @@
 //! `__wine_unix_call_dispatcher(handle, code, args)`. An entry is `NTSTATUS (*)(void *args)`.
 //! All entries are thread safe and do not care which thread calls them.
 use ash::vk;
-use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
-use umem::{Block, Config, Error, Kind, Memory, Pool, Prot};
+use umem::Kind;
+use umem_ops::{
+    DONE_STAMP_GPU, DONE_STAMP_SYSTEM, REMAP_APPLYING, REMAP_DEFERRED, entry, mem_arc, pe_text,
+    set_last_error, umem_table,
+};
 
-include!("../../codes.rs");
-
-pub type Entry = extern "C" fn(*mut c_void) -> i32;
-
-struct Gpu { queue: vk::Queue, pool: vk::CommandPool }
-
-static MEM: OnceLock<std::sync::Arc<Memory>> = OnceLock::new();
-static BLOCKS: Mutex<Option<HashMap<u64, Block>>> = Mutex::new(None);
-static GPU: Mutex<Option<Gpu>> = Mutex::new(None);
-static LAST_ERROR: Mutex<String> = Mutex::new(String::new());
-static INIT: Mutex<()> = Mutex::new(());
-
-fn kind_of(v: u64) -> Option<Kind> {
-    Some(match v { 0 => Kind::Vram, 1 => Kind::GttCached, 2 => Kind::GttWriteCombined, _ => return None })
-}
-fn kind_code(k: Kind) -> u64 { match k { Kind::Vram => 0, Kind::GttCached => 1, Kind::GttWriteCombined => 2 } }
-fn prot_of(v: u64) -> Prot { match v { 0 => Prot::None, 1 => Prot::Read, _ => Prot::ReadWrite } }
-
-fn fail(e: Error) -> i64 {
-    *LAST_ERROR.lock().unwrap_or_else(|p| p.into_inner()) = format!("{e}");
-    match e {
-        Error::Invalid(_) => -22,
-        Error::Overlap => -17,
-        Error::UnknownBlock => -2,
-        Error::NoMemoryType(_) => -19,
-        Error::OutOfMemory(_) => -12,
-        Error::Vulkan(r) => -1000 - r.as_raw() as i64 * -1,
-        Error::Os(e) => -(e.raw_os_error().unwrap_or(5) as i64),
-        Error::Setup(_) => -5,
-    }
-}
-
-fn mem() -> Option<&'static Memory> { MEM.get().map(|a| &**a) }
-
-/// Run `f` with the call block; unwinding must not cross into Wine.
-fn entry(args: *mut c_void, f: impl FnOnce(&mut Call, &'static Memory) -> i64) -> i32 {
-    let c = unsafe { &mut *(args as *mut Call) };
-    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match mem() {
-        Some(m) => f(c, m),
-        None => { *LAST_ERROR.lock().unwrap_or_else(|p| p.into_inner()) = "not initialised".into(); -1001 }
-    }));
-    c.ret = r.unwrap_or(-999);
-    0
-}
-
-fn blocks() -> std::sync::MutexGuard<'static, Option<HashMap<u64, Block>>> {
-    let mut g = BLOCKS.lock().unwrap_or_else(|p| p.into_inner());
-    if g.is_none() { *g = Some(HashMap::new()); }
-    g
-}
+pub use umem_ops::{Call, Entry, LIVE_OP_COUNT, UMEM_OP_COUNT};
 
 extern "C" fn hello(args: *mut c_void) -> i32 {
-    let c = unsafe { &mut *(args as *mut Call) };
-    #[cfg(unix)]
-    {
-        c.o[0] = unsafe { libc::getpid() } as u64;
-        c.o[1] = unsafe { libc::syscall(libc::SYS_gettid) } as u64;
-    }
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
-        c.o[0] = unsafe { GetCurrentProcessId() } as u64;
-        c.o[1] = unsafe { GetCurrentThreadId() } as u64;
-    }
-    c.o[2] = LIVE_OP_COUNT as u64;
-    c.ret = 0;
-    0
-}
-
-/// `len` bytes of UTF-8 at `at` in this process (a string the PE side passed), None for a null pointer.
-fn pe_text(at: u64, len: u64) -> Option<String> {
-    if at == 0 {
-        return None;
-    }
-    // SAFETY: the PE side passes a pointer to `len` bytes it keeps alive for the call.
-    let b = unsafe { std::slice::from_raw_parts(at as *const u8, len as usize) };
-    Some(String::from_utf8_lossy(b).into_owned())
-}
-
-extern "C" fn create_bo(args: *mut c_void) -> i32 {
-    let c = unsafe { &mut *(args as *mut Call) };
-    #[cfg(unix)]
-    unsafe {
-        static DRI: OnceLock<i32> = OnceLock::new();
-        let dri = *DRI.get_or_init(|| libc::open(c"/dev/dri/renderD128".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC));
-        if dri < 0 { c.ret = -(*libc::__errno_location() as i64); return 0; }
-        let mut create: [u64; 4] = [c.a[1], 4096, c.a[0], if c.a[0] == 4 { 1 } else { 0 }];
-        let mut r = libc::ioctl(dri, 0xC020_6440u32 as libc::c_ulong as _, create.as_mut_ptr()) as i64;
-        if r == 0 {
-            let mut prime: [u32; 3] = [create[0] as u32, 0x80002, 0xffff_ffff];
-            r = libc::ioctl(dri, 0xC00C_642Du32 as libc::c_ulong as _, prime.as_mut_ptr()) as i64;
-            if r == 0 { r = prime[2] as i32 as i64; }
-        }
-        c.ret = r;
-    }
-    #[cfg(windows)]
-    {
-        c.ret = -38;
-    }
-    0
-}
-
-extern "C" fn map_fd(args: *mut c_void) -> i32 {
-    let c = unsafe { &mut *(args as *mut Call) };
-    #[cfg(unix)]
-    unsafe {
-        let p = libc::mmap(c.a[3] as *mut c_void, c.a[2] as usize, libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_SHARED | libc::MAP_FIXED, c.a[0] as i32, c.a[1] as libc::off_t);
-        c.ret = if p == libc::MAP_FAILED { -(*libc::__errno_location() as i64) } else { p as i64 };
-    }
-    #[cfg(windows)]
-    {
-        c.ret = -38;
-    }
-    0
-}
-
-extern "C" fn close_fd(args: *mut c_void) -> i32 {
-    let c = unsafe { &mut *(args as *mut Call) };
-    #[cfg(unix)]
-    {
-        c.ret = unsafe { libc::close(c.a[0] as i32) } as i64;
-    }
-    #[cfg(windows)]
-    {
-        c.ret = -38;
-    }
-    0
+    umem_ops::hello_with(args, LIVE_OP_COUNT)
 }
 
 extern "C" fn init(args: *mut c_void) -> i32 {
-    let c = unsafe { &mut *(args as *mut Call) };
-    let _g = INIT.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(m) = MEM.get() {
-        c.o[0] = m.device_bias();
-        c.ret = 0;
-        return 0;
-    }
     // VKB_PTRACE_ANY=1: any process of this user may attach (yama ptrace_scope 1 allows only
     // ancestors), so eu-stack/gdb can sample native stacks and read memory of a running title.
     #[cfg(unix)]
-    if std::env::var_os("VKB_PTRACE_ANY").is_some() {
+    if mem_arc().is_none() && std::env::var_os("VKB_PTRACE_ANY").is_some() {
         unsafe { libc::prctl(libc::PR_SET_PTRACER, libc::PR_SET_PTRACER_ANY, 0, 0, 0) };
         // perf (`perf record -t <tid>`) needs the process dumpable: ptrace's read check.
         unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0) };
     }
-    let mut cfg = Config::default();
     // vkback renders on this device: every feature, and the surface extensions.
-    cfg.full_features = true;
-    cfg.gpu = pe_text(c.a[4], c.a[5]); // None: umem reads BOXON_GPU
-    if c.a[1] != 0 { cfg.vram_limit = Some(c.a[1]); }
-    if c.a[2] != 0 { cfg.chunk_size = c.a[2]; }
-    cfg.log = std::sync::Arc::new(|s| eprintln!("umem: {s}"));
-    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Memory::new(cfg)));
-    c.ret = match r {
-        Ok(Ok(m)) => {
-            unsafe {
-                let d = m.device();
-                let pool = d.create_command_pool(&vk::CommandPoolCreateInfo::default()
-                    .queue_family_index(m.queue_family()).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None);
-                let pool = match pool { Ok(p) => p, Err(e) => { c.ret = fail(e.into()); return 0; } };
-                let queue = d.get_device_queue(m.queue_family(), 0);
-                *GPU.lock().unwrap() = Some(Gpu { queue, pool });
-            }
-            c.o[1] = m.has_capture_replay() as u64;
-            c.o[0] = m.device_bias();
-            let _ = MEM.set(std::sync::Arc::new(m));
-            // umem's bind sender (binds.rs `start_bind_sender`): sparse binds go out beside the renderer, not inside a submission.
-            if let Some(m) = MEM.get() { m.start_bind_sender(); }
-            0
-        }
-        Ok(Err(e)) => fail(e),
-        Err(_) => -999,
-    };
-    0
-}
-
-fn out_block(c: &mut Call, b: &Block) {
-    c.o[0] = b.id;
-    c.o[1] = kind_code(b.kind);
-    c.o[2] = b.device_address();
-    c.o[3] = vk::Handle::as_raw(b.buffer());
-    c.o[4] = vk::Handle::as_raw(b.memory());
-    c.o[5] = b.extents[0].buffer_offset;
-}
-
-extern "C" fn commit(args: *mut c_void) -> i32 {
-    entry(args, |c, m| {
-        let Some(k) = kind_of(c.a[0]) else { return -22 };
-        match m.commit_prot(k, c.a[1] as usize, c.a[2], prot_of(c.a[3])) {
-            Ok(b) => { out_block(c, &b); blocks().as_mut().unwrap().insert(b.id, b); 0 }
-            Err(e) => fail(e),
-        }
+    umem_ops::init_with(args, true, |m| {
+        // umem's bind sender (binds.rs `start_bind_sender`): sparse binds go out beside the renderer, not inside a submission.
+        m.start_bind_sender();
     })
 }
 
-extern "C" fn commit_attr(args: *mut c_void) -> i32 {
-    entry(args, |c, m| {
-        let Some(k) = Kind::from_xbox_attributes(c.a[0] as u32) else { return 1 };
-        match m.commit_prot(k, c.a[1] as usize, c.a[2], prot_of(c.a[3])) {
-            Ok(b) => { out_block(c, &b); blocks().as_mut().unwrap().insert(b.id, b); 0 }
-            Err(e) => fail(e),
-        }
-    })
-}
-
-extern "C" fn view(args: *mut c_void) -> i32 {
-    entry(args, |c, m| {
-        let b = match blocks().as_ref().unwrap().get(&c.a[0]) { Some(b) => b.clone(), None => return fail(Error::UnknownBlock) };
-        m.view(&b, c.a[1], c.a[2], c.a[3] as usize).map_or_else(fail, |_| 0)
-    })
-}
-
-extern "C" fn unview(args: *mut c_void) -> i32 {
-    entry(args, |c, m| {
-        if c.a[2] & 1 != 0 {
-            umem::timeline::left_by_failed_remap(c.a[0], c.a[1]);
-            return 0;
-        }
-        m.unview(c.a[0] as usize, c.a[1]).map_or_else(fail, |_| 0)
-    })
-}
-
-extern "C" fn decommit(args: *mut c_void) -> i32 {
-    entry(args, |c, m| {
-        let b = match blocks().as_mut().unwrap().remove(&c.a[0]) { Some(b) => b, None => return fail(Error::UnknownBlock) };
-        m.decommit(&b).map_or_else(fail, |_| 0)
-    })
-}
-
-extern "C" fn protect(args: *mut c_void) -> i32 {
-    entry(args, |c, m| m.protect(c.a[0] as usize, c.a[1], prot_of(c.a[2])).map_or_else(fail, |_| 0))
-}
-
-extern "C" fn pool_create(args: *mut c_void) -> i32 {
-    entry(args, |c, m| {
-        let Some(k) = kind_of(c.a[0]) else { return -22 };
-        match m.create_pool(k, c.a[1], c.a[2]) { Ok(p) => { c.o[0] = p.0; 0 } Err(e) => fail(e) }
-    })
-}
-extern "C" fn pool_view(args: *mut c_void) -> i32 {
-    // a[4]: 0 = the pool's kind for chunks this view backs, else kind code + 1 (`pool_view_as`).
-    // a[5] bits: `POOL_VIEW_HOST_RANGE`, `POOL_VIEW_GPU_ONLY`, `POOL_VIEW_GPU_ONLY_BATCH`,
-    // `POOL_VIEW_CPU_BATCH` (`a[1] = *const GpuPoolOp`, `a[2] = count`).
-    entry(args, |c, m| {
-        let gpu_batch = c.a[5] & POOL_VIEW_GPU_ONLY_BATCH != 0;
-        let cpu_batch = c.a[5] & POOL_VIEW_CPU_BATCH != 0;
-        if gpu_batch && cpu_batch {
-            return -22;
-        }
-        if gpu_batch || cpu_batch {
-            let n = c.a[2] as usize;
-            if n == 0 {
-                return 0;
-            }
-            let ptr = c.a[1] as *const GpuPoolOp;
-            if ptr.is_null() {
-                return -22;
-            }
-            let raw = unsafe { std::slice::from_raw_parts(ptr, n) };
-            let ops: Vec<(u64, u64, usize, Option<Kind>)> = raw
-                .iter()
-                .map(|op| (op.offset, op.len, op.at as usize, op.want.checked_sub(1).and_then(kind_of)))
-                .collect();
-            let r = if gpu_batch {
-                m.pool_view_gpu_only_batch(Pool(c.a[0]), &ops)
-            } else {
-                m.pool_view_cpu_batch(Pool(c.a[0]), &ops, c.a[5] & POOL_VIEW_HOST_RANGE != 0)
-            };
-            return r.map_or_else(fail, |_| 0);
-        }
-        if c.a[5] & POOL_VIEW_HOST_RANGE != 0 {
-            m.host_range(c.a[3] as usize, c.a[2]);
-        }
-        let want = c.a[4].checked_sub(1).and_then(kind_of);
-        let r = if c.a[5] & POOL_VIEW_GPU_ONLY != 0 {
-            m.pool_view_gpu_only(Pool(c.a[0]), c.a[1], c.a[2], c.a[3] as usize, want)
-        } else {
-            m.pool_view_as(Pool(c.a[0]), c.a[1], c.a[2], c.a[3] as usize, want)
-        };
-        r.map_or_else(fail, |_| 0)
-    })
-}
-extern "C" fn pool_release(args: *mut c_void) -> i32 {
-    entry(args, |c, m| m.pool_release(Pool(c.a[0]), c.a[1], c.a[2]).map_or_else(fail, |_| 0))
-}
-extern "C" fn pool_destroy(args: *mut c_void) -> i32 {
-    entry(args, |c, m| m.destroy_pool(Pool(c.a[0])).map_or_else(fail, |_| 0))
-}
-extern "C" fn pool_kind(args: *mut c_void) -> i32 {
-    entry(args, |c, m| m.pool_chunk_kind(Pool(c.a[0]), c.a[1]).map_or(-1, |k| kind_code(k) as i64))
-}
-
-extern "C" fn locate(args: *mut c_void) -> i32 {
-    entry(args, |c, m| match m.locate(c.a[0] as usize) {
-        Some(l) => {
-            c.o[0] = vk::Handle::as_raw(l.buffer);
-            c.o[1] = l.offset;
-            c.o[2] = l.device_address;
-            c.o[3] = l.remaining;
-            0
-        }
-        None => 1,
-    })
-}
-
-extern "C" fn stats(args: *mut c_void) -> i32 {
-    entry(args, |c, m| { let s = m.stats(); c.o[0] = s.spills; c.o[1] = s.chunks_created; c.o[2] = s.chunks_freed; c.o[3] = m.device_bias(); 0 })
-}
-extern "C" fn budget(args: *mut c_void) -> i32 {
-    entry(args, |c, m| {
-        let Some(k) = kind_of(c.a[0]) else { return -22 };
-        let b = m.budget(k);
-        c.o[0] = b.heap_budget; c.o[1] = b.heap_usage; c.o[2] = b.held; c.o[3] = b.used;
-        0
-    })
-}
-
-/// Record and run one command buffer on the shared queue (serialised: queues need external sync).
-fn gpu_run(m: &Memory, f: impl FnOnce(&ash::Device, vk::CommandBuffer)) -> std::result::Result<(), Error> {
-    let g = GPU.lock().unwrap_or_else(|p| p.into_inner());
-    let g = g.as_ref().ok_or(Error::Setup("no gpu context".into()))?;
-    let d = m.device();
-    unsafe {
-        let cb = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(g.pool).command_buffer_count(1))?[0];
-        d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
-        f(d, cb);
-        let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-            .dst_access_mask(vk::AccessFlags::HOST_READ | vk::AccessFlags::TRANSFER_READ);
-        d.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST | vk::PipelineStageFlags::TRANSFER,
-            vk::DependencyFlags::empty(), &[mb], &[], &[]);
-        d.end_command_buffer(cb)?;
-        let fence = d.create_fence(&vk::FenceCreateInfo::default(), None)?;
-        // The renderer and its submission thread use the same queue; after umem's queued binds.
-        let r = vkback::dev::submit_on(d, g.queue, Some(m), &[cb], None, fence);
-        let r = r.and_then(|_| d.wait_for_fences(&[fence], true, u64::MAX));
-        d.destroy_fence(fence, None);
-        d.free_command_buffers(g.pool, &[cb]);
-        r?;
-    }
-    Ok(())
+fn vkback_submit(
+    dev: &ash::Device,
+    queue: vk::Queue,
+    mem: &umem::Memory,
+    cbs: &[vk::CommandBuffer],
+    fence: vk::Fence,
+) -> ash::prelude::VkResult<()> {
+    // The renderer and its submission thread use the same queue; after umem's queued binds.
+    vkback::dev::submit_on(dev, queue, Some(mem), cbs, None, fence)
 }
 
 extern "C" fn gpu_copy(args: *mut c_void) -> i32 {
-    entry(args, |c, m| {
-        let (Some(s), Some(d)) = (m.locate(c.a[0] as usize), m.locate(c.a[1] as usize)) else { return fail(Error::Invalid("address not mapped")) };
-        if s.remaining < c.a[2] || d.remaining < c.a[2] { return fail(Error::Invalid("range crosses mapping")); }
-        gpu_run(m, |dev, cb| unsafe {
-            dev.cmd_copy_buffer(cb, s.buffer, d.buffer, &[vk::BufferCopy { src_offset: s.offset, dst_offset: d.offset, size: c.a[2] }]);
-        }).map_or_else(fail, |_| 0)
-    })
+    umem_ops::gpu_copy_with(args, vkback_submit)
 }
 
 extern "C" fn gpu_fill(args: *mut c_void) -> i32 {
-    entry(args, |c, m| {
-        let Some(d) = m.locate(c.a[0] as usize) else { return fail(Error::Invalid("address not mapped")) };
-        if d.remaining < c.a[1] { return fail(Error::Invalid("range crosses mapping")); }
-        gpu_run(m, |dev, cb| unsafe { dev.cmd_fill_buffer(cb, d.buffer, d.offset, c.a[1], c.a[2] as u32) }).map_or_else(fail, |_| 0)
-    })
+    umem_ops::gpu_fill_with(args, vkback_submit)
 }
 
-extern "C" fn last_error(args: *mut c_void) -> i32 {
-    let c = unsafe { &mut *(args as *mut Call) };
-    let s = LAST_ERROR.lock().unwrap_or_else(|p| p.into_inner()).clone();
-    let n = s.len().min((c.a[1] as usize).saturating_sub(1));
-    unsafe { std::ptr::copy_nonoverlapping(s.as_ptr(), c.a[0] as *mut u8, n); *(c.a[0] as *mut u8).add(n) = 0; }
-    c.ret = n as i64;
-    0
+const fn live_table(
+    base: [Entry; UMEM_OP_COUNT],
+    tail: [Entry; LIVE_OP_COUNT - UMEM_OP_COUNT],
+) -> [Entry; LIVE_OP_COUNT] {
+    let mut out = [base[0]; LIVE_OP_COUNT];
+    let mut i = 0;
+    while i < UMEM_OP_COUNT {
+        out[i] = base[i];
+        i += 1;
+    }
+    let mut j = 0;
+    while j < LIVE_OP_COUNT - UMEM_OP_COUNT {
+        out[UMEM_OP_COUNT + j] = tail[j];
+        j += 1;
+    }
+    out
 }
 
-const FUNCS: [Entry; LIVE_OP_COUNT] = [
-    hello, create_bo, map_fd, close_fd, init, commit, commit_attr, view, unview, decommit, protect,
-    pool_create, pool_view, pool_release, pool_destroy, pool_kind, locate, stats,
-    budget, gpu_copy, gpu_fill, last_error, live_events, live_stats, live_done, live_guards, cpu_read_slow, live_window, live_remap, live_remaps, live_hotkey, live_frame, live_overlay,
-    gpu_report,
-];
+const FUNCS: [Entry; LIVE_OP_COUNT] = live_table(
+    umem_table(hello, init, gpu_copy, gpu_fill),
+    [
+        live_events,
+        live_stats,
+        live_done,
+        live_guards,
+        cpu_read_slow,
+        live_window,
+        live_remap,
+        live_remaps,
+        live_hotkey,
+        live_frame,
+        live_overlay,
+        gpu_report,
+    ],
+);
 
 /// `OP_GPU_REPORT`: the device list and the choice `init` would make (same needs: umem with vkback on it).
 extern "C" fn gpu_report(args: *mut c_void) -> i32 {
@@ -398,7 +101,7 @@ extern "C" fn gpu_report(args: *mut c_void) -> i32 {
         let devs = match umem::gpusel::list() {
             Ok(d) => d,
             Err(e) => {
-                *LAST_ERROR.lock().unwrap_or_else(|p| p.into_inner()) = e;
+                set_last_error(e);
                 return -5;
             }
         };
@@ -431,10 +134,13 @@ fn forget_device_select() -> Vec<String> {
     notes.clone()
 }
 
+/// Returns a static reference to the `vkback-bridge` unix-call dispatch table (`LIVE_OP_COUNT`).
 pub const fn funcs_ptr() -> &'static [Entry; LIVE_OP_COUNT] {
     &FUNCS
 }
 
+/// Dispatches unix-call opcode `op` against `call`, returning `-1073741811` (`STATUS_INVALID_PARAMETER`)
+/// if `call` is null or `op` is out of range.
 pub fn dispatch(op: u32, call: *mut Call) -> i32 {
     if call.is_null() {
         return -1073741811;
@@ -483,7 +189,7 @@ fn log_line(s: &str) {
 fn renderer(rx: std::sync::mpsc::Receiver<Vec<u8>>) {
     // umem comes up with the title's first GPU allocation, usually before any GPU call.
     let m = loop {
-        if let Some(m) = MEM.get() {
+        if let Some(m) = mem_arc() {
             break m.clone();
         }
         std::thread::sleep(std::time::Duration::from_millis(20));

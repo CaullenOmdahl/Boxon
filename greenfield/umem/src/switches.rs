@@ -1,5 +1,5 @@
 //! Runtime switches: A/B switches that may change while the game runs, so one session can
-//! alternate the arms of an A/B (<scratch>/coord/gpu-docs/ROADMAP.md R7/R8, toggle-ab.sh) with no load
+//! alternate the arms of an A/B (`<scratch>/coord/gpu-docs/ROADMAP.md` R7/R8, toggle-ab.sh) with no load
 //! in between and the same streaming state.
 //!
 //! A switch starts from its environment variable (read on first use) and can be set later through

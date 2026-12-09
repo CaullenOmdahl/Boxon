@@ -1,0 +1,18 @@
+[package]
+name = "umem-ops"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "umem_ops"
+crate-type = ["rlib"]
+
+[dependencies]
+ash = "=0.38.0"
+umem = { path = "../../umem" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.191"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_System_Threading"] }

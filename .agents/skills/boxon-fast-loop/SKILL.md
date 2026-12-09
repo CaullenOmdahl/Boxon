@@ -43,12 +43,12 @@ Rebuild only the crate you changed:
 
 ### Fast Pre-Build Checks
 
-`vkback` and `umem` live under `greenfield/Cargo.toml` (not root `Cargo.toml`):
+`vkback`, `umem`, `frame`, `boxon-vkshader`, `vkback-unix`, and `translate-dir` are all members of the root `Cargo.toml` workspace:
 
 ```bash
-cargo check --manifest-path greenfield/Cargo.toml -p vkback -p umem --locked
-cargo test --manifest-path greenfield/Cargo.toml -p vkback --locked --test policy
-cargo test --manifest-path greenfield/Cargo.toml -p vkback --locked --lib <filter>
+cargo check -p vkback -p umem --locked
+cargo test -p vkback --locked --test policy
+cargo test -p vkback --locked --lib <filter>
 ```
 
 Watch the non-test line caps enforced by `--test policy` (`lib.rs` <= 3310,

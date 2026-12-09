@@ -21,7 +21,9 @@ pub(super) enum Kind {
     /// A call of the kernel's that took long; `a` its bytes.
     Kernel,
     /// Lists went to the card: `a` the value signalled behind them, `b` the
-    /// place of their timestamps plus one.
+    /// place of their timestamps plus one (still matched in `timeline::report`
+    /// and constructed in its tests; live GPU timestamps moved to `VKB_LAT`).
+    #[cfg_attr(not(test), allow(dead_code))]
     Sent,
     /// A present came back: a frame ends.
     Frame,

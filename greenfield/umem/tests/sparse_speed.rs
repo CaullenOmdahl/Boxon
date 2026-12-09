@@ -83,19 +83,19 @@ fn scenario(kind: Kind, layout: Layout) {
     let v = window_low(LEN);
     let outb = h.mem.commit(Kind::GttCached, window_low(MIB), MIB).unwrap();
     let t = Instant::now();
-    let src;
-    match layout {
-        Layout::SparseContiguous => { src = h.mem.commit(kind, v, LEN).unwrap(); }
+    let _src = match layout {
+        Layout::SparseContiguous => h.mem.commit(kind, v, LEN).unwrap(),
         Layout::Sparse64K | Layout::Sparse4K => {
             let piece = if layout == Layout::Sparse64K { 64 * KIB } else { 4 * KIB };
             let n = LEN / piece;
             let s = window_low(LEN);
-            src = h.mem.commit(kind, s, LEN).unwrap();
+            let src = h.mem.commit(kind, s, LEN).unwrap();
             // scrambled: window page i shows block page (i * odd) mod n
             let mul = 40503u64 | 1;
             for i in 0..n { h.mem.view(&src, ((i * mul) % n) * piece, piece, v + (i * piece) as usize).unwrap(); }
+            src
         }
-    }
+    };
     let setup = t.elapsed().as_secs_f64();
     // chain: one random cycle through all 64-byte lines, written through the CPU view at v
     let lines = (LEN / 64) as usize;

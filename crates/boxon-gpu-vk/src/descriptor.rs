@@ -78,13 +78,13 @@ pub(crate) fn heap<'a>(this: This) -> &'a Heap {
 
 impl Heap {
     /// Whether this is a sampler heap.
+    #[cfg(windows)]
     pub(crate) fn samplers(&self) -> bool {
         self.desc.kind == SAMPLERS
     }
 
-
-
     /// The descriptor index of `handle` in this heap, if it lies in it.
+    #[cfg(windows)]
     pub(crate) fn index(&self, handle: u64) -> Option<u32> {
         let step = u64::from(increment(self.desc.kind)?);
         let at = handle.checked_sub(self.start)?;
@@ -251,6 +251,7 @@ impl View {
 
 
 /// The view recorded at `handle`, if one is (and its resource is alive).
+#[cfg(any(windows, test))]
 fn view(handle: u64) -> Option<View> {
     if handle == 0 {
         return None;
@@ -264,6 +265,7 @@ fn view(handle: u64) -> Option<View> {
 }
 
 /// Short label for the view currently encoded at `handle`, for diagnostics.
+#[cfg(windows)]
 pub(crate) fn view_kind(handle: u64) -> &'static str {
     match view(handle) {
         Some(View::Constant(..)) => "cbv",
@@ -313,6 +315,7 @@ pub(crate) fn forget(resource: usize) {
 
 /// The view the record words `i` and `generation` name: the one they hold
 /// whole, or the view of entry `i` if `generation` is still its own.
+#[cfg(any(windows, test))]
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {

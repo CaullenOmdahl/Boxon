@@ -50,12 +50,10 @@ const RIGHT_SHOULDER: u32 = 0x800;
 const LEFT_STICK: u32 = 0x1000;
 const RIGHT_STICK: u32 = 0x2000;
 
-/// Sony's vendor id and the DualSense / DualSense Edge / DualShock 4 product ids.
+/// Sony's vendor id and the DualSense / DualSense Edge product ids.
 const SONY: u16 = 0x054c;
 const DUALSENSE: u16 = 0x0ce6;
 const DUALSENSE_EDGE: u16 = 0x0df2;
-const DUALSHOCK4_V1: u16 = 0x05c4;
-const DUALSHOCK4_V2: u16 = 0x09cc;
 
 /// Configurable adaptive-trigger resistance strength (`BOXON_DS_TRIGGER_STRENGTH`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -705,6 +703,5 @@ mod tests {
         assert!(shutdown());
         assert_eq!(*OUTPUT_STATE.lock().unwrap(), OutputState::default());
         assert!(!shutdown());
-        let _ = (DUALSHOCK4_V1, DUALSHOCK4_V2);
     }
 }

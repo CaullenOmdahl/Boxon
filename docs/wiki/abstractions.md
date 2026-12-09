@@ -162,7 +162,7 @@ Keep `struct VulkanBackend` wiring, `new`/`with_dev`, `Backend` trait impl, and 
 | **`greenfield/umem/src/mapping.rs`** | **1,486 / 1,803** | Extract `create_pool`/`pool_view*`/batch ops (`767-1315`) -> `umem/src/pool.rs` (~550 LOC); extract pure interval math & coalescing (`1316-1487`) -> `umem/src/intervals.rs` (~170 LOC). |
 | **`greenfield/vkback/src/live/slotprep.rs`** | **1,485 / 1,485** | Extract `SlotPrepPool` + `FastCommitCtx` parallel dispatch/commit (`1143-1485`) -> `live/slotpool.rs` (~345 LOC). |
 | **`greenfield/vkback/src/live.rs`** | **1,473 / 1,473** | Extract queue hold/wait/remap scheduler (`82-123, 792-1039`) -> `live/queue.rs` (~290 LOC); extract serial `run_list_inner` -> `live/execserial.rs` (~250 LOC); move `rdc_*` -> `present.rs`. |
-| **`greenfield/vkback/src/present.rs`** | **1,473 / 1,675** | Extract held-image/FSR/swapchain lifecycle into `present/swapchain.rs`. |
+| **`greenfield/vkback/src/present.rs`** | **1,473 / 1,675** | Extract held-image/FSR/swapchain lifecycle into `present/swapchain.rs`, keeping the swapchain/present boundary clean for future Vulkan upscaler/FG middleware (FSR 3.1/FG, NVIDIA Streamline Vulkan / `VK_NV_low_latency2`). |
 | **`greenfield/vkback/src/live/execpar.rs`** | **1,470 / 1,470** | Extract Stage-1 `SyncCarry`/`sim_op`/slot precheck + `BackendSnap` (`35-350`) -> `live/execprep.rs` (~315 LOC). |
 | **`greenfield/vkback/src/live/execworker.rs`** | **1,469 / 1,833** | Mirror `execworker_copy.rs`: extract draw/dispatch/push-constant/clear recording (`414-1121`) -> `live/execworker_draw.rs` (~705 LOC). |
 
@@ -195,7 +195,7 @@ Because `vkBindImageMemory` is immutable (`VUID-vkBindImageMemory-image-01044`),
 
 ### Preserved Contracts (`codes.rs`, `#70`, `#201`)
 - **PE <-> Unix IPC (`greenfield/wine/codes.rs`):** `Call { a: [u64; 6], o: [u64; 6], ret: i64 }` across `__wine_unix_call_dispatcher` (Wine) and `bridge_dispatch` (in-process Windows / `BOXON_VKBACK_UNIX_DISABLE=1`), with ops `0..=21` (`UMEM_OP_COUNT`) and `22..=33` (`LIVE_OP_COUNT`) and `INSIDE`/`CLOSED` 2s shutdown drain in `unixgate.rs`.
-- **Windows Vulkan `umem::os_win.rs` (`#70`):** Preserve `Mutex<VmTracker>` (`VirtualAlloc2` `MEM_RESERVE_PLACEHOLDER` / `MEM_COALESCE_PLACEHOLDERS` + `MapViewOfFile3` vs `vk_hle/xmem.rs` `in_proc` flag), `WIN_GRAN = 64 KiB`, `vk_owned` deferred `VirtualFree` until `release_handle()` (preventing `amdgpu` HMM userptr races), and `VK_EXT_external_memory_host` private imports.
+- **Windows Vulkan `umem::os_win.rs` (`#70`):** Preserve `Mutex<VmTracker>` (`VirtualAlloc2` `MEM_RESERVE_PLACEHOLDER` / `MEM_COALESCE_PLACEHOLDERS` + `MapViewOfFile3` vs `vk_hle/xmem.rs` `in_proc` flag), `WIN_GRAN = 64 KiB`, `vk_owned` deferred `VirtualFree` until `release_handle()` (preventing `amdgpu` HMM userptr races), and `VK_EXT_external_memory_host` private imports. When hardening Windows NVIDIA/AMD drivers (`#70`), account for emulator-specific quirks in `VK_EXT_descriptor_buffer` (per-vendor `32B`/`64B` payload alignment) and `VK_EXT_external_memory_host` WDDM host-import limits (with explicit staging fallback when required).
 - **`#201` Guest Timing Boundaries:** Audited three async/timing boundaries for future `water` session variance investigation: `vk_hle/dstorage` `page_list` 1500 ms spin & priority scheduling, 50 ms `OP_LIVE_DONE` / CPU-clock `GpuTimestamp` write latency, and `XTaskQueue` `ThreadPool` + 50 ms `OP_LIVE_REMAPS` polling.
 
 ---

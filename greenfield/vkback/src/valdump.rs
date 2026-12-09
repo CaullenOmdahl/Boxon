@@ -8,7 +8,7 @@
 //! The square is the first point of the frame's `<shot>.probe` (pixprobe.rs), armed with the probe
 //! frame; at its end the buffer goes to `<shot>.valdump.bin`. The module before patching and the slot
 //! table (`slot -> SPIR-V id`) are written once next to the shot as `valdump-<hash>.spv/.slots`, so a
-//! script reads each value with the instruction that made it (<scratch>/jar/valdump.py).
+//! script reads each value with the instruction that made it (`<scratch>/jar/valdump.py`).
 //!
 //! This replaces a bisect over output swaps with one frame: the first value that goes out of range is
 //! found offline, with its inputs.

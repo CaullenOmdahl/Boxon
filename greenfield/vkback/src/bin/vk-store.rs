@@ -572,12 +572,20 @@ fn parse_bake_args(args: &[String], allow_merge: bool) -> Result<BakeArgs, Strin
 }
 
 fn resolve_tr_db(store: &Path, explicit_db: Option<&Path>) -> Result<(PathBuf, PathBuf, PathBuf), String> {
-    let gf = concat!(env!("CARGO_MANIFEST_DIR"));
     let translate_dir: PathBuf = std::env::var_os("VKB_TRANSLATE_DIR")
         .filter(|v| !v.is_empty())
         .map(Into::into)
         .or_else(|| vkback::shader::installed_tool("translate-dir"))
-        .unwrap_or_else(|| PathBuf::from(format!("{gf}/translate/target/release/translate-dir{}", std::env::consts::EXE_SUFFIX)));
+        .unwrap_or_else(|| {
+            let bin = format!("translate-dir{}", std::env::consts::EXE_SUFFIX);
+            let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+            let root = manifest.join("../../target/release").join(&bin);
+            if root.is_file() {
+                return root;
+            }
+            let legacy = manifest.join("translate/target/release").join(&bin);
+            if legacy.is_file() { legacy } else { root }
+        });
     let probe: PathBuf = std::env::var_os("VKB_DXIL_PROBE")
         .filter(|v| !v.is_empty())
         .map(Into::into)

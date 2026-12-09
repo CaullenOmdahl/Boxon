@@ -126,7 +126,7 @@ pub fn console_size(w: crate::shader::Waves) -> u32 {
 /// preferred size if the device has it; a range the device exceeds clamped to its top on AMD).
 /// Left out: the wave64-only and Intel branches and the app quirks (no such device or app here).
 /// Where vkd3d-proton requires nothing, RADV chooses (64 lanes for this title's 64-thread groups,
-/// <scratch>/gpu3/sh/stats-w0).
+/// `<scratch>/gpu3/sh/stats-w0`).
 pub fn subgroup_size(w: crate::shader::Waves, subgroups: bool) -> Option<u32> {
     const LANES_MIN: u32 = 32;
     const LANES_MAX: u32 = 64;

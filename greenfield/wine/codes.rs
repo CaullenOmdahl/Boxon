@@ -114,7 +114,7 @@ pub const OP_LIVE_REMAP: u32 = 28;
 pub const REMAP_DEFERRED: u64 = 0;
 pub const REMAP_APPLYING: u64 = 2;
 /// The PE remapper's wait (vkback maporder.rs `take_released`): a3 = every number up to it is mapped
-/// (0: none yet); a0 = pointer to u64[a1] for released numbers, waits up to a2 ms for one. ret = numbers
+/// (0: none yet); a0 = pointer to `u64[a1]` for released numbers, waits up to a2 ms for one. ret = numbers
 /// written.
 pub const OP_LIVE_REMAPS: u32 = 29;
 /// vkback live (vkback-unix only): a hotkey went down. a0 = its Windows virtual-key code (the PE

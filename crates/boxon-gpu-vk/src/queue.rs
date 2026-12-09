@@ -135,7 +135,7 @@ pub(crate) extern "system" fn execute(this: This, count: u32, lists: *const This
         #[cfg(feature = "vklive")]
         crate::list::uploads_run_by(this, lists);
     }
-    let _ = this;
+    let _ = (this, count);
 }
 
 /// The start of a present plane: frame token, then the plane's resources.
@@ -213,26 +213,32 @@ extern "system" fn timestamp_frequency(_: This, out: *mut u64) -> HRESULT {
 const TIMESTAMP_FREQUENCY: u64 = 100_000_000;
 
 /// What a list's bottom-of-pipe write stores when the list has run.
+#[cfg(any(windows, test))]
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Written {
+    #[cfg(test)]
     Value(u64),
     /// The GPU clock: [`TIMESTAMP_FREQUENCY`] ticks per second since the
     /// process started (our GPU work is done on the CPU's timeline).
     GpuTimestamp,
     /// The CPU's performance counter.
+    #[cfg(all(windows, feature = "vklive"))]
     SystemTimestamp,
 }
 
+#[cfg(any(windows, test))]
 impl Written {
     /// Stores the low `bytes` (4 or 8) of the value at `at`.
     pub(crate) fn write(self, at: *mut u8, bytes: usize) {
         let value = match self {
+            #[cfg(test)]
             Written::Value(v) => v,
             Written::GpuTimestamp => {
                 static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
                 let elapsed = START.get_or_init(std::time::Instant::now).elapsed();
                 (elapsed.as_nanos() / (1_000_000_000 / u128::from(TIMESTAMP_FREQUENCY))) as u64
             }
+            #[cfg(all(windows, feature = "vklive"))]
             Written::SystemTimestamp => system_timestamp(),
         };
         #[cfg(all(windows, feature = "diagnostics"))]
@@ -258,18 +264,12 @@ impl Written {
     }
 }
 
-
-
+#[cfg(all(windows, feature = "vklive"))]
 fn system_timestamp() -> u64 {
-    #[cfg(windows)]
-    {
-        let mut count = 0;
-        // SAFETY: a valid out pointer.
-        unsafe { windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut count) };
-        count as u64
-    }
-    #[cfg(not(windows))]
-    0
+    let mut count = 0;
+    // SAFETY: a valid out pointer.
+    unsafe { windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut count) };
+    count as u64
 }
 
 /// Frames presented so far.
@@ -385,6 +385,7 @@ pub(crate) enum PageOp {
 
 impl PageOp {
     /// The destination range it changes.
+    #[cfg(any(all(windows, feature = "vklive"), test))]
     fn destination(self) -> Option<(u64, u64)> {
         match self {
             PageOp::Copy { at, len, .. } | PageOp::Unmap { at, len } => Some((at, len)),

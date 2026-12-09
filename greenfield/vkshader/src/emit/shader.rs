@@ -198,12 +198,12 @@ pub(crate) struct Geometry {
 /// RDNA3 took a page fault and removed the device.
 static VIEW_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// See [`VIEW_LIMIT`]: `null_slot` is the last slot of the host's view heap, kept null.
+/// See `VIEW_LIMIT`: `null_slot` is the last slot of the host's view heap, kept null.
 pub fn set_view_heap_limit(null_slot: u32) {
     VIEW_LIMIT.store(null_slot, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// See [`VIEW_LIMIT`]: the null slot shaders translated now clamp view indices to (0: none).
+/// See `VIEW_LIMIT`: the null slot shaders translated now clamp view indices to (0: none).
 pub fn view_heap_limit() -> u32 {
     VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -228,13 +228,13 @@ thread_local! {
     pub(crate) static RAW_VIEWS_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
-/// See [`RAW_VIEWS`].
+/// See `RAW_VIEWS`.
 pub fn set_raw_views(first: u32) {
     debug_assert!(first == 0 || first.is_power_of_two());
     RAW_VIEWS.store(first, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// See [`RAW_VIEWS`]: where shaders translated now read the buffers they pick (0: in place).
+/// See `RAW_VIEWS`: where shaders translated now read the buffers they pick (0: in place).
 pub fn raw_views() -> u32 {
     #[cfg(test)]
     if let Some(first) = RAW_VIEWS_HERE.get() {

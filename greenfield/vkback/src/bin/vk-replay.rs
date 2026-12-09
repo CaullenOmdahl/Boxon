@@ -88,10 +88,21 @@ fn main() {
     let shaders = scan.objects.shaders.iter().map(|s| (s.stage.clone(), s.hash.iter().map(|b| format!("{b:02x}")).collect())).collect();
     std::fs::create_dir_all(&out).unwrap();
     // The capture's containers as files; the translations in one database in the output folder.
+    let translate_dir = {
+        let bin = format!("translate-dir{}", std::env::consts::EXE_SUFFIX);
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let root = manifest.join("../../target/release").join(&bin);
+        if root.is_file() {
+            root
+        } else {
+            let legacy = manifest.join("translate/target/release").join(&bin);
+            if legacy.is_file() { legacy } else { root }
+        }
+    };
     let tools = Tools::offline(
         vkback::shader::Containers::Dir(containers.clone()),
         out.join("shader-cache").join("replay.sqlite"),
-        concat!(env!("CARGO_MANIFEST_DIR"), "/translate/target/release/translate-dir").into(),
+        translate_dir,
         concat!(env!("CARGO_MANIFEST_DIR"), "/tools/dxil-probe").into(),
     );
     let heap_slots = std::env::var("VKB_HEAP_SLOTS").ok().and_then(|v| v.parse().ok()).unwrap_or(1_245_184);

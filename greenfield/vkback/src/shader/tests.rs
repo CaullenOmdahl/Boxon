@@ -1,3 +1,6 @@
+//! Unit tests for `crate::shader` cache fingerprinting, `translate-dir` worker
+//! discovery, and `shaderdb` row handling.
+
 use super::*;
 #[cfg(unix)]
 use crate::shaderdb::{self, Db, Kind, Write};

@@ -26,6 +26,6 @@ Living architecture reference, behavioral obligation ledger, and diagnosis playb
 
 Detailed target designs, invariants, and differential parity suites for every domain live in [Target Abstractions & Refactor Blueprint](abstractions.md).
 
-1. **Slice 1 (`#189`, `#187`, `#190`):** Deduplicate forked shader/HLE code, prune settled/dead env toggles from `greenfield/tools/policy/toggles.txt`, unify lockfiles, and eliminate dead-code warnings.
+1. **Slice 1 (`#187`, `#189`, `#190`):** Toggle pruning complete (`#187`, `390efc0`); next execute the Vulkan-only cut (`#189`: delete legacy D3D12 crates/HLE after porting missing 16-bit/`d16` fixes) and workspace unification / warning zeroing / expanded mechanical gates (`#190`).
 2. **Slice 2 (`#185`, `#186`):** Consolidate the 4 descriptor-slot resolution paths onto a single `SlotResolvePlan` core and unify the 3 command-list engines, verified with differential parity tests *before* deleting legacy paths.
 3. **Slice 3 (`#188`):** Decompose `greenfield/vkshader/src/emit/lower.rs` and `VulkanBackend` (`greenfield/vkback/src/lib.rs`) into cohesive modules with full `//!` / `///` rustdoc coverage.

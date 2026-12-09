@@ -4,7 +4,7 @@
 //! The file holds `NAME=VALUE` lines (blank lines and `#` comments skipped). Each line is applied
 //! and logged as `vkback live: toggle t=<unix s> present <n> NAME=VALUE (was OLD)`, or refused with
 //! the reason; then the file is deleted. From the first toggle on, a `vkback live: toggle mark
-//! t=<unix s> present <n>` line follows once a second, so a parser (<scratch>/coord/toggle-seg.py)
+//! t=<unix s> present <n>` line follows once a second, so a parser (`<scratch>/coord/toggle-seg.py`)
 //! can cut each arm into segments with exact present counts and drop the first seconds after a
 //! switch.
 use umem::switches::Switch;

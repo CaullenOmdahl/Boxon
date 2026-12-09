@@ -115,7 +115,7 @@ pub enum Call<'a> {
     UnregisterPagePool { handle: u64 },
     /// Live only: the view table's changes as boxon-gpu-vk makes them, under its lock
     /// (`descriptor.rs` `Views`). A new or reused entry: its number, generation and view
-    /// (`views.bin` encoding of one view, [`crate::views::view_from_bytes`]).
+    /// (`views.bin` encoding of one view, [`crate::views`]).
     ViewEntry { i: u32, generation: u32, view: Option<&'a [u8]> },
     /// A new placed-view shape and its number (unordered u8, then 28 words).
     ViewShape { number: u32, shape: Option<&'a [u8]> },

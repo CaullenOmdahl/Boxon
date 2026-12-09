@@ -278,9 +278,8 @@ impl GraphicsState {
                 };
                 next[slot] = offset.saturating_add(bytes);
                 Input {
-                    slot: slot as u32,
+                    #[cfg(test)]
                     offset,
-                    format,
                     per_instance: e.InputSlotClass == D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA,
                 }
             })
@@ -288,12 +287,11 @@ impl GraphicsState {
     }
 }
 
-/// One input element: vertex buffer slot, byte offset, format.
+/// One input element: whether it steps per instance (and, in tests, its aligned byte offset).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Input {
-    pub(crate) slot: u32,
+    #[cfg(test)]
     pub(crate) offset: u32,
-    pub(crate) format: u32,
     pub(crate) per_instance: bool,
 }
 
@@ -329,8 +327,6 @@ pub(crate) struct HostPipeline {
     /// (`boxon_vkshader::emit::rect_list_gs`): its rectangle draws go out
     /// as the title gives them, three vertices a rectangle.
     pub(crate) rects: bool,
-    /// Its shaders, for reports.
-    pub(crate) name: String,
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -373,9 +369,8 @@ impl HostPipeline {
             s.translated()?;
         }
         let bound: Vec<Stage> = stages.iter().map(|&s| Stage { shader: s.clone() }).collect();
-        let name = format!("{shaders:?}");
         if compute.is_some() || mesh.is_some() {
-            return Some(HostPipeline { compute: compute.is_some(), mesh: mesh.is_some(), stages: bound, inputs: Vec::new(), rects: false, name });
+            return Some(HostPipeline { compute: compute.is_some(), mesh: mesh.is_some(), stages: bound, inputs: Vec::new(), rects: false });
         }
         let Some(g) = g else {
             return refuse("graphics state not kept (plain description)", shaders);
@@ -392,7 +387,7 @@ impl HostPipeline {
                 Err(e) => tracing::warn!(error = %e, ?shaders, "no rectangle geometry stage"),
             }
         }
-        Some(HostPipeline { compute: false, mesh: false, stages: bound, inputs: g.elements(), rects, name })
+        Some(HostPipeline { compute: false, mesh: false, stages: bound, inputs: g.elements(), rects })
     }
 }
 

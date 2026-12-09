@@ -294,7 +294,7 @@ pub(crate) const RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH: u32 = 0x04;
 
 static HW_RT_LIFT_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-/// Sets or clears an explicit in-process override for [`hw_rt_lift_enabled`] (e.g. `vkback`
+/// Sets or clears an explicit in-process override for `hw_rt_lift_enabled` (e.g. `vkback`
 /// honoring `vkback.conf` `rt_enabled` / `VKB_HW_RT` identically to `translate-dir` subprocesses).
 pub fn set_hw_rt_lift_override(enabled: Option<bool>) {
     let val = match enabled {

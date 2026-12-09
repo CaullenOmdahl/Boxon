@@ -13,8 +13,6 @@
 
 mod host;
 #[cfg(windows)]
-mod image_watch;
-#[cfg(windows)]
 pub mod loud;
 pub mod modules;
 mod registry;

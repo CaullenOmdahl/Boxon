@@ -28,11 +28,11 @@ Standard operating procedure for diagnosing rendering, shader, residency, and fr
 
 ## 3. Mandatory Verification Gates Before Committing
 1. **Unit & Policy Tests:**
-   - `cargo test --manifest-path greenfield/Cargo.toml -p boxon-vkshader --locked --lib` (includes `spirv-val` validation).
-   - `cargo test --manifest-path greenfield/Cargo.toml -p umem --locked --lib`
-   - `cargo test --manifest-path greenfield/Cargo.toml -p frame --locked --lib`
-   - `cargo test --manifest-path greenfield/Cargo.toml -p vkback --locked --lib`
-   - `cargo test --manifest-path greenfield/Cargo.toml -p vkback --locked --test policy`
+   - `cargo test -p boxon-vkshader --locked --lib` (includes `spirv-val` validation).
+   - `cargo test -p umem --locked --lib`
+   - `cargo test -p frame --locked --lib`
+   - `cargo test -p vkback --locked --lib`
+   - `cargo test -p vkback --locked --test policy`
 2. **Staged Asset Policy:**
    - `git add -u` (plus any new tracked files), confirm `git status --short`, and run `cargo xtask policy --staged`.
 3. **Visual Gate:**

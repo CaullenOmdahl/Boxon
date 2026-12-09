@@ -40,6 +40,7 @@ pub(crate) mod vklive;
 /// `enqueue_request`), for the frame flight recorder (vklive.rs `frame_note`, vkback frec.rs).
 pub static FRAME_IO: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 /// Heap-sync microseconds since the last title present (`descriptor::sync_heaps`, all threads), the same.
+#[cfg(windows)]
 pub(crate) static FRAME_SYNC_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[cfg(all(windows, feature = "vklive"))]
 mod maporder;
@@ -107,6 +108,7 @@ pub mod timeline;
 pub mod titlewrite;
 #[cfg(windows)]
 mod upload;
+#[cfg(any(windows, test))]
 mod upload_wait;
 #[cfg(windows)]
 mod watch;
@@ -124,6 +126,7 @@ pub fn frames_begun() -> u64 {
 
 /// What a caught panic carried, as text (for the log of a helper thread
 /// that catches one).
+#[cfg(windows)]
 pub(crate) fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
     if let Some(s) = panic.downcast_ref::<&str>() {
         (*s).to_owned()

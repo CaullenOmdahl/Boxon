@@ -141,7 +141,7 @@ pub use lower::{host_settings, set_host_max_wave, set_host_rdna, set_vkback_host
 pub use rect::rect_list_gs;
 pub use shader::{
     FLAT_PAST, FLAT_PAST_ENTRIES, FLAT_PAST_TABLE, FLAT_SLICE_BITS, FLAT_VIEW_BYTES, FLAT_VIEWS, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_STRIDES, SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT,
-    TITLE_ADDRESS_BITS, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_RAW_TWIN, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    TITLE_ADDRESS_BITS, VIEW_ADDRESSES, VIEW_AS, USER_DATA_SPACE, VIEW_INTEGER, VIEW_RAW_TWIN, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
@@ -210,12 +210,12 @@ thread_local! {
 /// as memflat's switches are, so the crate reads no environment).
 static EARLY_DEPTH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// See [`EARLY_DEPTH`].
+/// See `EARLY_DEPTH`.
 pub fn set_early_depth(on: bool) {
     EARLY_DEPTH.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// See [`EARLY_DEPTH`].
+/// See `EARLY_DEPTH`.
 pub fn early_depth() -> bool {
     #[cfg(test)]
     if let Some(on) = EARLY_DEPTH_FOR_TESTS.with(std::cell::Cell::get) {
@@ -474,7 +474,7 @@ pub struct HostShader {
     /// Root-table descriptors read via raw 16-bit integer typed views (`R16*_UINT` twins).
     pub half_views: Vec<HalfView>,
     /// Why lane branches the console's wave runs for every lane (a scalar written in them that a
-    /// join mixes, a lane write or read by number: [`lower::scalar_splits`]) stayed per lane:
+    /// join mixes, a lane write or read by number: `lower::scalar_splits`) stayed per lane:
     /// lanes that skipped such a region read their old scalars and lose its lane writes. `None`:
     /// no such branch, or all taken wave-wide.
     pub kept_per_lane: Option<&'static str>,
@@ -1389,6 +1389,7 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
     use super::bitcode::Attr;
     use super::lower::LOOP_LIMIT;
     use super::parse_loop_limit;
@@ -1553,6 +1554,7 @@ mod tests {
         }
     }
     use super::container::SigElement;
+    #[cfg(windows)]
     use super::shader::Shader;
     use super::*;
     use crate::native::{ComputeIo, StageIo};
@@ -1698,12 +1700,12 @@ mod tests {
         let st = structure::structure(&p).unwrap();
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
         let io = io::raise(&p, &native).unwrap();
-        let out = emit(&c, &native, &p, &st, &io, &res).unwrap();
+        let _out = emit(&c, &native, &p, &st, &io, &res).unwrap();
         #[cfg(windows)]
         if let Ok(mut v) = super::validator::Validator::load(
             super::validator::Validator::default_path().as_deref(),
         ) {
-            v.validate(&mut out.dxil.clone()).expect("the level query validates");
+            v.validate(&mut _out.dxil.clone()).expect("the level query validates");
         }
     }
 
@@ -2302,6 +2304,7 @@ mod tests {
     }
 
     /// A pixel program of `words` with no user data.
+    #[cfg(windows)]
     fn emit_native(words: &[u32], input_addr: u32) -> NativeProgram {
         NativeProgram {
             stage: HwStage::Ps,
@@ -2536,10 +2539,10 @@ mod tests {
             TRIANGLE | EDGE_FLAGS,
             TRIANGLE | EDGE_FLAGS | CULL,
         ] {
-            let ms = triangle_mesh(prim).unwrap_or_else(|e| panic!("{prim:#x}: {e}"));
+            let _ms = triangle_mesh(prim).unwrap_or_else(|e| panic!("{prim:#x}: {e}"));
             #[cfg(windows)]
             if let Some(v) = validator.as_mut() {
-                v.validate(&mut ms.dxil.clone())
+                v.validate(&mut _ms.dxil.clone())
                     .unwrap_or_else(|e| panic!("{prim:#x}: {e}"));
             }
         }
@@ -2849,6 +2852,7 @@ mod tests {
         .unwrap();
         // The calls that read the SRV: 28 a dword, 7 with four a call.
         let wide = shader_opt() & super::bitcode::opt::WIDE != 0;
+        #[cfg(windows)]
         let mut dxil = l.dxil;
         if let Ok(mut v) = super::validator::Validator::load(
             super::validator::Validator::default_path().as_deref(),
@@ -3144,6 +3148,9 @@ mod tests {
             mesh_stride: 0,
         })
         .unwrap();
+        #[cfg(not(windows))]
+        let _ = l;
+        #[cfg(windows)]
         let mut dxil = l.dxil;
         #[cfg(windows)]
         if let Ok(mut v) = super::validator::Validator::load(

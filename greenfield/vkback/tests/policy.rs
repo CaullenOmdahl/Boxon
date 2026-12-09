@@ -1,8 +1,12 @@
 //! Mechanical checks of AGENTS.md (greenfield/AGENTS.md in the Custom Software Runtime until the
-//! branch root has it): rule 4 (file size), rule 2 (every env toggle is registered), rule 25 (the
-//! tape) and rule 3 for the unix call codes (`unix_call_codes_come_from_codes_rs`).
+//! branch root has it): rule 4 (file size, including `greenfield/vkshader/src`), rule 2 (every env
+//! toggle is registered), rule 25 (the tape), rule 3 for the unix call codes
+//! (`unix_call_codes_come_from_codes_rs`), cross-crate wire contracts (`wire_contracts_lockstep`),
+//! and module-doc headers (`module_doc_headers_present`).
 //!
-//! Both run over the Rust sources of `ROOTS`. Their data lives in `greenfield/tools/policy/`:
+//! Both `file_size` and `toggles_registered` run over the Rust sources of `ROOTS` (`file_size` also
+//! walks `greenfield/vkshader/src`; `toggles_registered` skips `vkshader` because its switches live
+//! in `BOXON_SHADER_SWITCHES` via `vkshader/build.rs`). Their data lives in `greenfield/tools/policy/`:
 //! - `oversize.txt`: files over the 1,500-line limit, each with the count it had when listed.
 //!   A listed file fails when it grows past that count, an unlisted one when it passes 1,500.
 //!   Files over 800 lines are printed as a warning (`cargo test --test policy -- --nocapture`).
@@ -54,6 +58,10 @@ fn entries(text: &str) -> impl Iterator<Item = &str> {
 }
 
 fn sources() -> Vec<(String, String)> {
+    sources_with(false)
+}
+
+fn sources_with(include_vkshader: bool) -> Vec<(String, String)> {
     fn walk(dir: &Path, root: &Path, out: &mut Vec<(String, String)>) {
         let Ok(rd) = std::fs::read_dir(dir) else { return };
         for e in rd.flatten() {
@@ -74,13 +82,16 @@ fn sources() -> Vec<(String, String)> {
     for r in ROOTS {
         walk(&root.join(r), &root, &mut out);
     }
+    if include_vkshader {
+        walk(&root.join("greenfield/vkshader/src"), &root, &mut out);
+    }
     out.sort();
     out
 }
 
 /// The lines of `text` that are not tests.
 fn non_test<'a>(rel: &str, text: &'a str) -> Vec<&'a str> {
-    if rel.contains("/tests/") || rel.ends_with("/tests.rs") {
+    if rel.contains("/tests/") || rel.ends_with("/tests.rs") || rel.ends_with("_tests.rs") {
         return vec![];
     }
     let lines: Vec<&str> = text.lines().collect();
@@ -128,7 +139,7 @@ fn file_size() {
         .collect();
     let mut failures = vec![];
     let mut seen = BTreeSet::new();
-    let mut sizes: Vec<(usize, String)> = sources().iter().map(|(rel, t)| (code_lines(rel, t), rel.clone())).collect();
+    let mut sizes: Vec<(usize, String)> = sources_with(true).iter().map(|(rel, t)| (code_lines(rel, t), rel.clone())).collect();
     sizes.sort_by(|a, b| b.cmp(a));
     for (n, rel) in &sizes {
         if let Some(&max) = listed.get(rel) {
@@ -232,6 +243,7 @@ fn line_count_leaves_out_tests() {
     let text = "fn a() {}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() { let _ = format!(\"{}\", 1); }\n}\nfn b() {}\n";
     assert_eq!(code_lines("greenfield/x/src/a.rs", text), 2);
     assert_eq!(code_lines("greenfield/x/tests/a.rs", text), 0);
+    assert_eq!(code_lines("greenfield/vkshader/src/emit/valu_tests.rs", text), 0);
     let text = "#[cfg(test)]\nmod tests;\nfn a() {}\n";
     assert_eq!(code_lines("greenfield/x/src/a.rs", text), 3);
 }
@@ -461,4 +473,124 @@ fn wiki_ledgers_and_hard_rules_present() {
     assert_eq!(vkback::fmt::VIEW_INTEGER, boxon_vkshader::emit::VIEW_INTEGER);
     assert_eq!(vkback::fmt::VIEW_SIGNED, boxon_vkshader::emit::VIEW_SIGNED);
     assert_eq!(vkback::fmt::VIEW_RAW_TWIN, boxon_vkshader::emit::VIEW_RAW_TWIN);
+}
+
+/// Cross-crate wire contracts (#190): `umem`, `vkback`, and `boxon-vkshader` must agree on
+/// title address bits, `SLOT_STRIDES` bitflags/layout, `RAW_TWIN`, and `flatviews` constants.
+#[test]
+fn wire_contracts_lockstep() {
+    use boxon_vkshader::emit as e;
+    assert_eq!(umem::TITLE_ADDRESS_BITS, e::TITLE_ADDRESS_BITS);
+    assert_eq!(vkback::fmt::VIEW_AS, e::VIEW_AS);
+    assert_eq!(vkback::fmt::VIEW_INTEGER, e::VIEW_INTEGER);
+    assert_eq!(vkback::fmt::VIEW_SIGNED, e::VIEW_SIGNED);
+    assert_eq!(vkback::fmt::VIEW_RAW_TWIN, e::VIEW_RAW_TWIN);
+    assert_eq!(vkback::RAW_TWIN, e::VKBACK_RAW_VIEWS);
+
+    assert_eq!(e::FLAT_SLICE_BITS, 31);
+    assert_eq!(e::FLAT_VIEWS, 1 << (umem::TITLE_ADDRESS_BITS - e::FLAT_SLICE_BITS));
+    assert_eq!(e::FLAT_PAST, e::FLAT_VIEWS + 1);
+    assert_eq!(e::FLAT_PAST_TABLE, 64);
+    assert_eq!(e::FLAT_PAST_ENTRIES, 1024);
+    assert_eq!(e::FLAT_VIEW_BYTES, (1 << e::FLAT_SLICE_BITS) + (1 << 16));
+    assert_eq!(e::SLOT_STRIDES_COUNT, vkback::RAW_TWIN);
+    assert_eq!(e::VIEW_ADDRESSES, e::SLOT_STRIDES_COUNT * 4);
+    assert_eq!(e::SLOT_STRIDES_BYTES, e::VIEW_ADDRESSES + e::SLOT_STRIDES_COUNT * 8);
+}
+
+fn has_module_doc_header(text: &str) -> bool {
+    let mut in_block_comment = false;
+    let mut inner_attr_depth: i64 = 0;
+    for line in text.lines() {
+        let mut s = line.trim();
+        if in_block_comment {
+            if let Some((_, after)) = s.split_once("*/") {
+                in_block_comment = false;
+                s = after.trim();
+                if s.is_empty() {
+                    continue;
+                }
+            } else {
+                continue;
+            }
+        }
+        if inner_attr_depth > 0 {
+            inner_attr_depth += s.matches('[').count() as i64 - s.matches(']').count() as i64;
+            continue;
+        }
+        if s.is_empty() {
+            continue;
+        }
+        if s.starts_with("//!") || s.starts_with("/*!") {
+            return true;
+        }
+        if s.starts_with("//") {
+            continue;
+        }
+        if s.starts_with("/*") {
+            if !s.contains("*/") {
+                in_block_comment = true;
+            }
+            continue;
+        }
+        if s.starts_with("#![") {
+            inner_attr_depth = s.matches('[').count() as i64 - s.matches(']').count() as i64;
+            continue;
+        }
+        return false;
+    }
+    false
+}
+
+/// Every non-test `.rs` file under `greenfield/*/src` (including `vkshader` and `greenfield/wine/*`)
+/// and `crates/boxon-gpu-vk/src` must carry a leading `//!` module doc comment before the first
+/// Rust item (AGENTS.md Rule 13).
+#[test]
+fn module_doc_headers_present() {
+    fn walk_rs(dir: &Path, root: &Path, out: &mut Vec<(String, String)>) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().into_owned();
+            if p.is_dir() {
+                if name != "target" && !name.starts_with('.') {
+                    walk_rs(&p, root, out);
+                }
+            } else if name.ends_with(".rs") {
+                let rel = p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+                if rel.contains("/src/")
+                    && !rel.ends_with("_tests.rs")
+                    && !rel.ends_with("/tests.rs")
+                    && !rel.contains("/tests/")
+                {
+                    out.push((rel, std::fs::read_to_string(&p).unwrap_or_default()));
+                }
+            }
+        }
+    }
+    let root = repo_root();
+    let mut files = Vec::new();
+    for r in ROOTS {
+        walk_rs(&root.join(r), &root, &mut files);
+    }
+    files.sort();
+    assert!(!files.is_empty());
+
+    let mut failures = Vec::new();
+    for (rel, text) in &files {
+        if !has_module_doc_header(text) {
+            failures.push(format!("{rel}: missing leading `//!` module doc comment before first item"));
+        }
+    }
+    assert!(failures.is_empty(), "missing module doc headers:\n  {}", failures.join("\n  "));
+}
+
+#[test]
+fn module_doc_header_scanner_handles_headers_and_attrs() {
+    assert!(has_module_doc_header("//! Doc.\nfn f() {}\n"));
+    assert!(has_module_doc_header("\n// Copyright\n\n#![cfg(unix)]\n//! Doc.\nfn f() {}\n"));
+    assert!(has_module_doc_header("#![allow(\n    dead_code,\n)]\n//! Doc.\n"));
+    assert!(!has_module_doc_header("// Just a normal comment\npub const X: u32 = 1;\n"));
+    assert!(!has_module_doc_header("#![cfg(unix)]\n#[no_mangle]\npub static X: u32 = 1;\n"));
+    assert!(!has_module_doc_header("fn main() {}\n"));
 }

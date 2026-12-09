@@ -232,6 +232,7 @@ fn footprint(desc: &ResourceDesc) -> Option<AllocationInfo> {
 
 /// A format as the host has it. The console's 16-bit depth with stencil
 /// (and its typeless views) has no PC format: the 24-bit ones stand in.
+#[cfg(windows)]
 pub(crate) fn pc_format(format: u32) -> u32 {
     match format {
         118 => 45,
@@ -673,6 +674,7 @@ pub fn use_title_writer(writer: TitleWriter) {
     let _ = TITLE_WRITER.set(writer);
 }
 
+#[cfg(any(windows, test))]
 pub(crate) fn title_writer() -> Option<TitleWriter> {
     TITLE_WRITER.get().copied()
 }

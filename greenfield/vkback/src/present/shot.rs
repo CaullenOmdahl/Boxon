@@ -7,7 +7,7 @@
 //!   for it to go finds every file there (picture-gate/gate-shots.sh, run2.sh SHOTS/LOAD_SHOT/MANUAL_SHOTS).
 //! - `<base>.src`: the next title frame's source image (the title's present source, before the window
 //!   scale) raw to `<base>-K.src.bin` plus `<base>-K.src.txt` (size, format, non-zero texels); removed when
-//!   written. Reader: <scratch>/pscale/offline.py (offline downscale filters). Until fastshot (2026-11-29)
+//!   written. Reader: `<scratch>/pscale/offline.py` (offline downscale filters). Until fastshot (2026-11-29)
 //!   every single shot and the last of every burst took it, 33 MB at 3840x2160, though nothing else read it.
 //! - F9 marks come from hotkey.rs through `Window::mark_next` and go to `<base>-markN.png`.
 //!
