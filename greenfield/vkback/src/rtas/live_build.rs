@@ -1,7 +1,12 @@
 //! Live Phase 3 host Vulkan BLAS/TLAS construction driven by the `XboxBvhBuilder.dll`
 //! passthrough stream (`Call::RtasBuild` and `Call::RtasCopy`).
 
-use crate::rtas::{RtasPool, blas_triangle_geometry_raw, record_as_build_with_barrier, tlas_instance_geometry};
+use super::live_util::{
+    bump_ring_offset, coalesce_prop_write_runs, compute_blas_geom_sig, compute_blas_topo_sig,
+    dxgi_index_type, dxgi_vertex_format, inst_ring_alloc_cap, is_dynamic_as_flags,
+    take_ready_ring_buf, wants_allow_update,
+};
+use crate::rtas::{RtasPool, blas_triangle_geometry_raw, tlas_instance_geometry};
 use crate::{VulkanBackend, dev::Buf};
 use ash::vk;
 use std::collections::VecDeque;
@@ -11,10 +16,6 @@ const SOFT_SLABS: usize = 10;
 const MAX_SLABS: usize = 32;
 const AS_ALIGN: u64 = 256;
 const DEFAULT_SCRATCH_BYTES: u64 = 64 << 20;
-// INVARIANT (#194, #195, #198): 32 MiB avoids a 1,300 ms `rtas: tlas map+copy_insts`
-// cutscene-entry freeze observed at 4 MiB, while `inst_ring_alloc_cap` still grows via
-// `next_power_of_two()` if an instance buffer exceeds 32 MiB.
-const DEFAULT_INST_RING_BYTES: u64 = 32 << 20;
 const INST_RING_POOL_CAP: usize = 3;
 const TLAS_RING_SLOTS: usize = 4;
 const MAX_TLAS_INSTANCES: usize = 65_536;
@@ -22,33 +23,6 @@ const GEOM_STRIDE: usize = 56;
 const RETIRE_SERIAL_MARGIN: u64 = 64;
 const COMPACT_QUERY_CAP: u32 = 4096;
 const COMPACT_DRAIN_BUDGET: usize = 256;
-
-/// Maps a DXGI vertex format code to `(VkFormat, min_bytes_per_vertex)` supported by
-/// `VK_KHR_acceleration_structure` triangle builds.
-pub(crate) fn dxgi_vertex_format(fmt: u32) -> Option<(vk::Format, u64)> {
-    match fmt {
-        2 => Some((vk::Format::R32G32B32A32_SFLOAT, 16)),
-        6 => Some((vk::Format::R32G32B32_SFLOAT, 12)),
-        10 => Some((vk::Format::R16G16B16A16_SFLOAT, 8)),
-        11 => Some((vk::Format::R16G16B16A16_UNORM, 8)),
-        13 => Some((vk::Format::R16G16B16A16_SNORM, 8)),
-        16 => Some((vk::Format::R32G32_SFLOAT, 8)),
-        34 => Some((vk::Format::R16G16_SFLOAT, 4)),
-        35 => Some((vk::Format::R16G16_UNORM, 4)),
-        37 => Some((vk::Format::R16G16_SNORM, 4)),
-        _ => None,
-    }
-}
-
-/// Maps a DXGI index format code to `(VkIndexType, bytes_per_index)`.
-pub(crate) fn dxgi_index_type(fmt: u32) -> Option<(vk::IndexType, u64)> {
-    match fmt {
-        0 => Some((vk::IndexType::NONE_KHR, 0)),
-        53 | 57 => Some((vk::IndexType::UINT16, 2)),
-        39 | 42 => Some((vk::IndexType::UINT32, 4)),
-        _ => None,
-    }
-}
 
 #[derive(Clone, Copy, Debug)]
 struct LiveAsHandle {
@@ -59,70 +33,10 @@ struct LiveAsHandle {
     capacity: u64,
     last_used_frame: u64,
     geom_sig: (u64, u64),
+    topo_sig: (u64, u64),
+    last_setup_epoch: u64,
     is_static: bool,
-}
-
-/// Distinguishes dynamic BLAS/TLAS builds from static ones (`ALLOW_UPDATE=0x1 | PREFER_FAST_BUILD=0x8 | PERFORM_UPDATE=0x20`).
-#[inline]
-pub(crate) const fn is_dynamic_as_flags(guest_flags: u32) -> bool {
-    guest_flags & 0x29 != 0
-}
-
-// INVARIANT (#131, #174): Hash guest flags, raw geometry structs, AND physical `(vk::Buffer, offset, device_address)`
-// backings for vertices/indices/transforms so remapping a guest VA to new physical memory never hits a stale static BLAS.
-fn compute_blas_geom_sig(guest_flags: u32, geoms: &[u8], resolved_addrs: &[[u64; 9]]) -> (u64, u64) {
-    #[inline(always)]
-    fn mix64(mut h: u64, v: u64, prime: u64) -> u64 {
-        h ^= v;
-        h = h.wrapping_mul(prime);
-        h ^ (h >> 29)
-    }
-    let (mut h0, mut h1) = (0xcbf2_9ce4_8422_2325u64, 0x9e37_79b9_7f4a_7c15u64);
-    const P0: u64 = 0x1000_0000_01b3;
-    const P1: u64 = 0xbf58_476d_1ce4_e5b9;
-    h0 = mix64(h0, u64::from(guest_flags), P0);
-    h1 = mix64(h1, u64::from(guest_flags), P1);
-    for chunk in geoms.chunks_exact(8) {
-        let v = u64::from_le_bytes(chunk.try_into().unwrap());
-        h0 = mix64(h0, v, P0);
-        h1 = mix64(h1, v.rotate_left(17), P1);
-    }
-    for &b in geoms.chunks_exact(8).remainder() {
-        h0 = mix64(h0, u64::from(b), P0);
-        h1 = mix64(h1, u64::from(b), P1);
-    }
-    for words in resolved_addrs {
-        for (idx, &w) in words.iter().enumerate() {
-            h0 = mix64(h0, w, P0);
-            h1 = mix64(h1, w.rotate_left(((idx as u32) * 7 + 5) & 63), P1);
-        }
-    }
-    (h0, h1)
-}
-
-#[inline]
-const fn inst_ring_alloc_cap(aligned_need: u64) -> u64 {
-    let base = if aligned_need > DEFAULT_INST_RING_BYTES {
-        aligned_need
-    } else {
-        DEFAULT_INST_RING_BYTES
-    };
-    base.next_power_of_two()
-}
-
-fn bump_ring_offset(cursor: &mut u64, base_addr: u64, size: u64, align: u64, need: u64) -> Option<(u64, u64, bool)> {
-    let base_aligned = RtasPool::align_scratch(base_addr, align);
-    let limit = base_addr.checked_add(size)?;
-    let pos = RtasPool::align_scratch(base_addr.checked_add(*cursor)?, align);
-    if pos.checked_add(need).is_some_and(|e| e <= limit) {
-        *cursor = (pos + need) - base_addr;
-        return Some((pos, pos - base_addr, false));
-    }
-    if base_aligned.checked_add(need).is_some_and(|e| e <= limit) {
-        *cursor = (base_aligned + need) - base_addr;
-        return Some((base_aligned, base_aligned - base_addr, true));
-    }
-    None
+    allow_update: bool,
 }
 
 struct TlasSlot {
@@ -153,6 +67,7 @@ struct PendingCompact {
 pub(crate) struct LiveBuildStats {
     pub host_blas_built: u64,
     pub host_blas_reused: u64,
+    pub host_blas_updated: u64,
     pub host_blas_skipped_fmt: u64,
     pub host_blas_skipped_unmapped: u64,
     pub host_blas_skipped_oom: u64,
@@ -165,7 +80,6 @@ pub(crate) struct LiveBuildStats {
     pub tlas_slots_updated: u64,
 }
 
-#[derive(Default)]
 pub(crate) struct LiveRtasState {
     slabs: Vec<Buf>,
     slab_cursor: u64,
@@ -175,7 +89,9 @@ pub(crate) struct LiveRtasState {
     tlas_rings: crate::fx::HashMap<u64, TlasRing>,
     scratch: Option<Buf>,
     scratch_cursor: u64,
+    setup_epoch: u64,
     blas_builds_pending_barrier: bool,
+    blas_update_war_guarded: bool,
     inst_ring: Option<Buf>,
     inst_ring_cursor: u64,
     inst_ring_busy_serial: u64,
@@ -189,6 +105,36 @@ pub(crate) struct LiveRtasState {
     pub(crate) stats: LiveBuildStats,
 }
 
+impl Default for LiveRtasState {
+    fn default() -> Self {
+        Self {
+            slabs: Vec::new(),
+            slab_cursor: 0,
+            free_ranges: Vec::new(),
+            guest_blas: crate::fx::HashMap::default(),
+            guest_blas_alias: crate::fx::HashMap::default(),
+            tlas_rings: crate::fx::HashMap::default(),
+            scratch: None,
+            scratch_cursor: 0,
+            // Start at epoch 1 so `last_setup_epoch == 0` in tests/initial handles is never equal.
+            setup_epoch: 1,
+            blas_builds_pending_barrier: false,
+            blas_update_war_guarded: false,
+            inst_ring: None,
+            inst_ring_cursor: 0,
+            inst_ring_busy_serial: 0,
+            inst_ring_pool: VecDeque::new(),
+            inst_scratch: Vec::new(),
+            used_blas_scratch: crate::fx::HashSet::default(),
+            compact_query_pool: vk::QueryPool::null(),
+            free_compact_queries: Vec::new(),
+            pending_prop_writes: Vec::new(),
+            pending_compacts: Vec::new(),
+            stats: LiveBuildStats::default(),
+        }
+    }
+}
+
 impl std::fmt::Debug for LiveRtasState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LiveRtasState")
@@ -198,49 +144,6 @@ impl std::fmt::Debug for LiveRtasState {
             .field("stats", &self.stats)
             .finish()
     }
-}
-
-fn take_ready_ring_buf<T>(
-    pool: &mut VecDeque<(u64, T)>,
-    completed_serial: u64,
-    min_size: u64,
-    retired: &mut Vec<T>,
-    size_of: impl Fn(&T) -> u64,
-) -> Option<T> {
-    let mut i = 0;
-    while i < pool.len() {
-        if pool[i].0 <= completed_serial {
-            let (_, buf) = pool.remove(i).expect("index in bounds");
-            if size_of(&buf) >= min_size {
-                return Some(buf);
-            }
-            retired.push(buf);
-        } else {
-            i += 1;
-        }
-    }
-    None
-}
-
-/// Groups `(accel, query_idx)` pairs into sorted contiguous query-index runs `(first_q, accels)`
-/// so static BLAS compaction property writes can issue one barrier + batched `cmd_reset_query_pool`
-/// / `cmd_write_acceleration_structures_properties` calls (#196).
-fn coalesce_prop_write_runs(
-    items: &[(vk::AccelerationStructureKHR, u32)],
-) -> Vec<(u32, Vec<vk::AccelerationStructureKHR>)> {
-    if items.is_empty() {
-        return Vec::new();
-    }
-    let mut sorted = items.to_vec();
-    sorted.sort_unstable_by_key(|&(_, q)| q);
-    let mut runs: Vec<(u32, Vec<vk::AccelerationStructureKHR>)> = Vec::new();
-    for (accel, q) in sorted {
-        match runs.last_mut() {
-            Some((first, v)) if *first + v.len() as u32 == q => v.push(accel),
-            _ => runs.push((q, vec![accel])),
-        }
-    }
-    runs
 }
 
 impl LiveRtasState {
@@ -640,7 +543,18 @@ impl LiveRtasState {
         self.scratch_cursor = 0;
         self.inst_ring_cursor = 0;
         self.inst_ring_busy_serial = 0;
+        self.setup_epoch = self.setup_epoch.wrapping_add(1).max(1);
         self.blas_builds_pending_barrier = false;
+        self.blas_update_war_guarded = false;
+    }
+
+    /// Resets per-`setup`-command-buffer barrier tracking after `take_setup()` emits `barrier_all`
+    /// and closes `self.setup` (#196).
+    #[inline]
+    pub(crate) fn on_setup_flushed(&mut self) {
+        self.setup_epoch = self.setup_epoch.wrapping_add(1).max(1);
+        self.blas_builds_pending_barrier = false;
+        self.blas_update_war_guarded = false;
     }
 }
 
@@ -651,6 +565,7 @@ impl VulkanBackend {
         &mut self,
         kind: u8,
         dst_va: u64,
+        src_va: u64,
         flags: u32,
         as_type: u32,
         num_descs: u32,
@@ -662,7 +577,7 @@ impl VulkanBackend {
             return;
         }
         match as_type {
-            1 => self.live_build_blas(dst_va, flags, geoms),
+            1 => self.live_build_blas(dst_va, src_va, flags, geoms),
             0 => self.live_build_tlas(dst_va, flags, num_descs, instances_va),
             _ => {}
         }
@@ -679,18 +594,20 @@ impl VulkanBackend {
         }
     }
 
-    fn live_build_blas(&mut self, dst_va: u64, guest_flags: u32, geoms: &[u8]) {
+    fn live_build_blas(&mut self, dst_va: u64, src_va: u64, guest_flags: u32, geoms: &[u8]) {
         if geoms.is_empty() {
             return;
         }
         let Some(tm) = self.tm.as_ref() else { return };
         let Some(accel_fn) = self.accel_fn.clone() else { return };
 
-        let mut vk_geoms = Vec::with_capacity(geoms.len() / GEOM_STRIDE);
-        let mut vk_ranges = Vec::with_capacity(geoms.len() / GEOM_STRIDE);
-        let mut prim_counts = Vec::with_capacity(geoms.len() / GEOM_STRIDE);
-        let mut resolved_addrs = Vec::with_capacity(geoms.len() / GEOM_STRIDE);
-        let mut blas_pins: Vec<(u64, u64)> = Vec::with_capacity((geoms.len() / GEOM_STRIDE) * 3);
+        let cap = geoms.len() / GEOM_STRIDE;
+        let mut vk_geoms = Vec::with_capacity(cap);
+        let mut vk_ranges = Vec::with_capacity(cap);
+        let mut prim_counts = Vec::with_capacity(cap);
+        let mut resolved_addrs = Vec::with_capacity(cap);
+        let mut topo_words = Vec::with_capacity(cap);
+        let mut blas_pins: Vec<(u64, u64)> = Vec::with_capacity(cap * 3);
 
         for chunk in geoms.chunks_exact(GEOM_STRIDE) {
             let geom_type = u32::from_le_bytes(chunk[0..4].try_into().unwrap());
@@ -767,6 +684,14 @@ impl VulkanBackend {
             vk_ranges.push(r);
             prim_counts.push(prim_count);
             resolved_addrs.push([v_loc.device_address, v_loc.buffer.as_raw(), v_loc.offset, i_da, i_buf, i_off, t_da, t_buf, t_off]);
+            topo_words.push([
+                u64::from(geom_flags.as_raw()),
+                vfmt.as_raw() as u64,
+                u64::from(vertex_count),
+                itype.as_raw() as u64,
+                u64::from(t_da != 0),
+                u64::from(prim_count),
+            ]);
         }
 
         if vk_geoms.is_empty() {
@@ -776,6 +701,7 @@ impl VulkanBackend {
             self.pins.pin_transient(va, sz);
         }
         let is_dynamic = is_dynamic_as_flags(guest_flags);
+        let allow_update = is_dynamic && wants_allow_update(guest_flags);
         let geom_sig = compute_blas_geom_sig(guest_flags, geoms, &resolved_addrs);
         if !is_dynamic
             && let Some(existing) = self.rtas.live.guest_blas.get_mut(&dst_va)
@@ -787,11 +713,99 @@ impl VulkanBackend {
             return;
         }
         let build_flags = if is_dynamic {
-            vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_BUILD
+            if allow_update {
+                vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_BUILD
+                    | vk::BuildAccelerationStructureFlagsKHR::ALLOW_UPDATE
+            } else {
+                vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_BUILD
+            }
         } else {
             vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE
                 | vk::BuildAccelerationStructureFlagsKHR::ALLOW_COMPACTION
         };
+        let topo_sig = compute_blas_topo_sig(build_flags, &topo_words);
+        let setup_epoch = self.rtas.live.setup_epoch;
+        let align = self.rtas.scratch_min_alignment;
+
+        // INVARIANT (#196): When the guest requests `PERFORM_UPDATE` (`guest_flags & 0x20 != 0`)
+        // on a dynamic BLAS whose `topo_sig` matches an existing `ALLOW_UPDATE` handle (and which
+        // has not already been mutated in the current `setup_epoch`), refit in-place via
+        // `vk::BuildAccelerationStructureModeKHR::UPDATE` (`sizes.update_scratch_size`) behind a
+        // single per-setup-CB WAR barrier against prior queue submissions' ray-query/TLAS reads,
+        // avoiding 62/frame full BVH rebuilds and slab/handle churn.
+        let src_lookup_va = if src_va != 0 { src_va } else { dst_va };
+        let can_refit_existing = (guest_flags & 0x20 != 0)
+            && allow_update
+            && self.rtas.live.guest_blas.get(&src_lookup_va).is_some_and(|s| s.allow_update && s.topo_sig == topo_sig)
+            && self.rtas.live.guest_blas.get(&dst_va).is_some_and(|d| {
+                d.allow_update && d.topo_sig == topo_sig && d.last_setup_epoch != setup_epoch
+            });
+        if can_refit_existing {
+            let src_accel = self.rtas.live.guest_blas[&src_lookup_va].accel;
+            let dst_accel = self.rtas.live.guest_blas[&dst_va].accel;
+            let mut update_info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
+                .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
+                .flags(build_flags)
+                .mode(vk::BuildAccelerationStructureModeKHR::UPDATE)
+                .src_acceleration_structure(src_accel)
+                .dst_acceleration_structure(dst_accel)
+                .geometries(&vk_geoms);
+            let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
+            unsafe {
+                accel_fn.get_acceleration_structure_build_sizes(
+                    vk::AccelerationStructureBuildTypeKHR::DEVICE,
+                    &update_info,
+                    &prim_counts,
+                    &mut sizes,
+                );
+            }
+            if let Ok((scratch_addr, scratch_wrapped)) =
+                self.rtas.live.alloc_scratch_slice(&self.d, align, sizes.update_scratch_size, &mut self.setup_temps)
+            {
+                update_info = update_info.scratch_data(vk::DeviceOrHostAddressKHR { device_address: scratch_addr });
+                let need_war = !self.rtas.live.blas_update_war_guarded;
+                if self.record_setup(|d, cb| unsafe {
+                    if need_war || scratch_wrapped {
+                        let mut barriers = Vec::with_capacity(2);
+                        if need_war {
+                            barriers.push(
+                                vk::MemoryBarrier2::default()
+                                    .src_stage_mask(
+                                        vk::PipelineStageFlags2::COMPUTE_SHADER
+                                            | vk::PipelineStageFlags2::FRAGMENT_SHADER
+                                            | vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR,
+                                    )
+                                    .src_access_mask(
+                                        vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR
+                                            | vk::AccessFlags2::SHADER_READ,
+                                    )
+                                    .dst_stage_mask(vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR)
+                                    .dst_access_mask(
+                                        vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR
+                                            | vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR,
+                                    ),
+                            );
+                        }
+                        if scratch_wrapped {
+                            barriers.push(crate::rtas::scratch_uav_barrier());
+                        }
+                        d.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&barriers));
+                    }
+                    accel_fn.cmd_build_acceleration_structures(cb, std::slice::from_ref(&update_info), &[&vk_ranges]);
+                }).is_ok() {
+                    self.rtas.live.blas_update_war_guarded = true;
+                    self.rtas.live.blas_builds_pending_barrier = true;
+                    if let Some(dst_h) = self.rtas.live.guest_blas.get_mut(&dst_va) {
+                        dst_h.last_used_frame = self.present_no;
+                        dst_h.geom_sig = geom_sig;
+                        dst_h.last_setup_epoch = setup_epoch;
+                    }
+                    self.rtas.live.stats.host_blas_updated += 1;
+                    return;
+                }
+            }
+        }
+
         let mut build_info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
             .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
             .flags(build_flags)
@@ -807,7 +821,6 @@ impl VulkanBackend {
             );
         }
         let completed = self.completed_serial();
-        let align = self.rtas.scratch_min_alignment;
         if let Some(old) = self.rtas.live.guest_blas.remove(&dst_va) {
             let retire = self.serial + if self.rtas.live.is_blas_pinned(old.device_address) { RETIRE_SERIAL_MARGIN } else { 2 };
             self.rtas.queue_retire(retire, old.accel, vk::Buffer::null(), vk::DeviceMemory::null());
@@ -901,7 +914,10 @@ impl VulkanBackend {
             capacity,
             last_used_frame: self.present_no,
             geom_sig,
+            topo_sig,
+            last_setup_epoch: setup_epoch,
             is_static: !is_dynamic,
+            allow_update,
         });
         if reused {
             self.rtas.live.stats.host_blas_reused += 1;
@@ -1047,7 +1063,10 @@ impl VulkanBackend {
                     };
                     let last_used_frame = old.last_used_frame;
                     let geom_sig = old.geom_sig;
+                    let topo_sig = old.topo_sig;
+                    let last_setup_epoch = old.last_setup_epoch;
                     let is_static = old.is_static;
+                    let allow_update = old.allow_update;
                     let old_entry = std::mem::replace(
                         old,
                         LiveAsHandle {
@@ -1058,7 +1077,10 @@ impl VulkanBackend {
                             capacity,
                             last_used_frame,
                             geom_sig,
+                            topo_sig,
+                            last_setup_epoch,
                             is_static,
+                            allow_update,
                         },
                     );
                     for (_, da) in self.rtas.live.guest_blas_alias.values_mut() {
@@ -1286,6 +1308,13 @@ impl VulkanBackend {
             .dst_acceleration_structure(tlas_accel)
             .scratch_data(vk::DeviceOrHostAddressKHR { device_address: scratch_addr });
 
+        // INVARIANT (#196): Multiple distinct TLAS builds in the same `setup` CB write disjoint
+        // `TlasSlot` buffers and disjoint scratch slices, and `take_setup()` closes `self.setup`
+        // with `barrier_all(cb)` ahead of `ExecuteCommandLists`. Emit pre-build barriers only for
+        // pending BLAS builds, scratch wraparound, or `TlasSlot` ring reuse so all 5 per-frame TLAS
+        // builds run concurrently on the GPU rather than draining sequentially behind per-TLAS barriers,
+        // and reset `blas_update_war_guarded` so any subsequent BLAS `UPDATE` in the same `setup` CB
+        // orders after this TLAS build's `ACCELERATION_STRUCTURE_READ_KHR`.
         self.flush_blas_prop_writes();
         let blas_or_scratch_barrier = self.rtas.live.blas_builds_pending_barrier || scratch_wrapped;
         let need_pre_barrier = blas_or_scratch_barrier || reused_tlas_slot;
@@ -1306,12 +1335,13 @@ impl VulkanBackend {
                 }
                 d.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&barriers));
             }
-            record_as_build_with_barrier(&d.dev, &accel_fn, cb, &build_info, &ranges);
+            accel_fn.cmd_build_acceleration_structures(cb, std::slice::from_ref(&build_info), &[&ranges]);
         }).is_err() {
             self.pf("rtas:  tlas sizes+record", t_rec);
             return;
         }
         self.rtas.live.blas_builds_pending_barrier = false;
+        self.rtas.live.blas_update_war_guarded = false;
         self.pf("rtas:  tlas sizes+record", t_rec);
 
         let t_slots = crate::tick::Tick::now();
@@ -1399,7 +1429,10 @@ mod tests {
             capacity: 256,
             last_used_frame: 10,
             geom_sig: (0, 0),
+            topo_sig: (0, 0),
+            last_setup_epoch: 0,
             is_static: false,
+            allow_update: false,
         });
         assert_eq!(st.blas_address_for(0x8000_1000), Some(0xDEAD_BEEF_0000));
         st.record_alias(0x9000_2000, 0x8000_1000);
@@ -1429,7 +1462,10 @@ mod tests {
             capacity: 512,
             last_used_frame: 10,
             geom_sig: (0, 0),
+            topo_sig: (0, 0),
+            last_setup_epoch: 0,
             is_static: false,
+            allow_update: false,
         });
         st.guest_blas.insert(0x2000, LiveAsHandle {
             accel: vk::AccelerationStructureKHR::null(),
@@ -1439,7 +1475,10 @@ mod tests {
             capacity: 512,
             last_used_frame: 80,
             geom_sig: (0, 0),
+            topo_sig: (0, 0),
+            last_setup_epoch: 0,
             is_static: false,
+            allow_update: false,
         });
         st.record_alias(0x1001, 0x1000);
         st.record_alias(0x2001, 0x2000);
@@ -1486,7 +1525,10 @@ mod tests {
             capacity: 256,
             last_used_frame: 10,
             geom_sig: (0, 0),
+            topo_sig: (0, 0),
+            last_setup_epoch: 0,
             is_static: false,
+            allow_update: false,
         });
         st.guest_blas.insert(0x2000, LiveAsHandle {
             accel: vk::AccelerationStructureKHR::null(),
@@ -1496,7 +1538,10 @@ mod tests {
             capacity: 256,
             last_used_frame: 85,
             geom_sig: (0, 0),
+            topo_sig: (0, 0),
+            last_setup_epoch: 0,
             is_static: false,
+            allow_update: false,
         });
         st.record_alias(0x3000, 0x1000);
         // Chained alias hit bumps primary 0x1000 to frame 98 so age-60 and age-15 skip both? Wait: 0x2000 is age 15 at frame 100!
@@ -1538,7 +1583,10 @@ mod tests {
             capacity: 256,
             last_used_frame: 1,
             geom_sig: (0, 0),
+            topo_sig: (0, 0),
+            last_setup_epoch: 0,
             is_static: false,
+            allow_update: false,
         });
         st.guest_blas.insert(0x2000, LiveAsHandle {
             accel: vk::AccelerationStructureKHR::null(),
@@ -1548,7 +1596,10 @@ mod tests {
             capacity: 256,
             last_used_frame: 1,
             geom_sig: (0, 0),
+            topo_sig: (0, 0),
+            last_setup_epoch: 0,
             is_static: false,
+            allow_update: false,
         });
         let mut pinned = crate::fx::HashSet::default();
         pinned.insert(0xA000);
@@ -1603,7 +1654,10 @@ mod tests {
             capacity: 256,
             last_used_frame: 10,
             geom_sig: (0, 0),
+            topo_sig: (0, 0),
+            last_setup_epoch: 0,
             is_static: false,
+            allow_update: false,
         });
         st.record_alias(0x3000, 0x1000);
         assert_eq!(st.blas_address_for(0x3000), Some(0xA000));
@@ -1664,7 +1718,10 @@ mod tests {
             capacity: 512,
             last_used_frame: 10,
             geom_sig: (0, 0),
+            topo_sig: (0, 0),
+            last_setup_epoch: 0,
             is_static: true,
+            allow_update: false,
         });
         st.guest_blas.insert(0x2000, LiveAsHandle {
             accel: vk::AccelerationStructureKHR::null(),
@@ -1674,7 +1731,10 @@ mod tests {
             capacity: 512,
             last_used_frame: 10,
             geom_sig: (0, 0),
+            topo_sig: (0, 0),
+            last_setup_epoch: 0,
             is_static: true,
+            allow_update: false,
         });
 
         let retire = 50;
@@ -1771,7 +1831,10 @@ mod tests {
                 capacity: 1024,
                 last_used_frame: 1,
                 geom_sig: (0, 0),
+                topo_sig: (0, 0),
+                last_setup_epoch: 0,
                 is_static: true,
+                allow_update: false,
             },
         );
         let reclaimed = st.reclaim_empty_slabs(10);
@@ -1806,5 +1869,38 @@ mod tests {
         st.release_completed_tlas_pins(10);
         assert!(!st.is_blas_pinned(0xAAAA));
         assert!(st.is_blas_pinned(0xBBBB));
+    }
+
+    #[test]
+    fn blas_topo_sig_allows_buffer_address_changes_and_rejects_topology_drift() {
+        let flags_upd = vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_BUILD
+            | vk::BuildAccelerationStructureFlagsKHR::ALLOW_UPDATE;
+        let flags_fast = vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_BUILD;
+        let t0 = [[1u64, vk::Format::R32G32B32_SFLOAT.as_raw() as u64, 1024, vk::IndexType::UINT16.as_raw() as u64, 0, 512]];
+        let sig0 = compute_blas_topo_sig(flags_upd, &t0);
+        assert_eq!(sig0, compute_blas_topo_sig(flags_upd, &t0));
+        // Different build flags, geom flags, format, vertex count, index type, transform presence, or prim count must all diverge.
+        assert_ne!(sig0, compute_blas_topo_sig(flags_fast, &t0));
+        for field in 0..6 {
+            let mut mutated = t0;
+            mutated[0][field] ^= 1;
+            assert_ne!(sig0, compute_blas_topo_sig(flags_upd, &mutated));
+        }
+        assert!(wants_allow_update(0x1));
+        assert!(wants_allow_update(0x20));
+        assert!(wants_allow_update(0x29));
+        assert!(!wants_allow_update(0x8));
+    }
+
+    #[test]
+    fn setup_flush_advances_epoch_and_clears_war_guard() {
+        let mut st = LiveRtasState::default();
+        assert_eq!(st.setup_epoch, 1);
+        st.blas_builds_pending_barrier = true;
+        st.blas_update_war_guarded = true;
+        st.on_setup_flushed();
+        assert_eq!(st.setup_epoch, 2);
+        assert!(!st.blas_builds_pending_barrier);
+        assert!(!st.blas_update_war_guarded);
     }
 }

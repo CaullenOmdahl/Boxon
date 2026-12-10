@@ -84,6 +84,7 @@ impl VulkanBackend {
             }
             self.barrier_all(cb);
             unsafe { self.d.dev.end_command_buffer(cb) }.ok()?;
+            self.rtas.live.on_setup_flushed();
             out.push(cb);
         }
         if !fills.is_empty() && taped {

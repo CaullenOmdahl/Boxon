@@ -63,8 +63,15 @@ pub(crate) fn alias_at_ro(
     }
     let &id = targets_at.get(&address)?;
     let t = images.get(&id)?;
-    let bpp = fmt::dxgi(rd.format, false)?.1;
-    let same = t.desc.width == rd.width
+    let (rd_fmt, bpp) = fmt::dxgi(rd.format, false)?;
+    // Non-typeless non-UAV color render targets carry a DCC-compatible `VkImageFormatListCreateInfo`
+    // (`[t.fmt, srgb_or_linear_twin]`), so cross-family format reinterpretations must not alias onto them (#196).
+    let fmt_ok = (t.desc.flags & 4 != 0)
+        || (t.desc.flags & 1 == 0)
+        || fmt::is_typeless_dxgi(t.desc.format)
+        || (!fmt::is_typeless_dxgi(rd.format) && fmt::dcc_view_compatible(t.fmt, rd_fmt));
+    let same = fmt_ok
+        && t.desc.width == rd.width
         && t.desc.height == rd.height
         && t.desc.depth_or_array == rd.depth_or_array
         && t.desc.mip_levels() == rd.mip_levels()

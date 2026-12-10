@@ -62,27 +62,19 @@ impl VulkanBackend {
         let tp = crate::tick::Tick::now();
         let props = self.d.format_props(fmt).optimal_tiling_features;
         self.pf("img:   of which format properties (vkGetPhysicalDeviceFormatProperties)", tp);
-        let mut usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
         let extended = self.storage_needs_extended_usage(desc, fmt, props);
-        if props.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) || extended {
-            usage |= vk::ImageUsageFlags::STORAGE;
-        }
         self.census_target(desc, fmt, is_depth || props.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT));
-        if is_depth {
-            usage |= vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
-        } else if props.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) {
-            usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
-        }
-        let mut flags = vk::ImageCreateFlags::MUTABLE_FORMAT;
-        if extended {
-            flags |= vk::ImageCreateFlags::EXTENDED_USAGE;
-        }
-        if ty == vk::ImageType::TYPE_2D && layers % 6 == 0 && extent.width == extent.height {
-            flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
-        }
-        if ty == vk::ImageType::TYPE_3D {
-            flags |= vk::ImageCreateFlags::TYPE_2D_ARRAY_COMPATIBLE;
-        }
+        let (usage, flags, fmt_pair) = image_usage_and_flags(
+            desc,
+            fmt,
+            is_depth,
+            ty,
+            extent.width,
+            extent.height,
+            layers,
+            props,
+            extended,
+        );
         let (async_buf, async_len) = self.d.async_families_buf();
         let async_fams = &async_buf[..async_len];
         let is_target = (desc.flags & 7) != 0;
@@ -183,6 +175,11 @@ impl VulkanBackend {
             ci = ci
                 .sharing_mode(vk::SharingMode::CONCURRENT)
                 .queue_family_indices(async_fams);
+        }
+        let fmt_list_arr = fmt_pair.unwrap_or([fmt, fmt]);
+        let mut fmt_list_ci = vk::ImageFormatListCreateInfo::default().view_formats(&fmt_list_arr);
+        if fmt_pair.is_some() {
+            ci = ci.push_next(&mut fmt_list_ci);
         }
         unsafe {
             let t0 = crate::tick::Tick::now();
@@ -329,26 +326,18 @@ impl VulkanBackend {
         };
         let mips = desc.mip_levels();
         let props = self.d.format_props(fmt).optimal_tiling_features;
-        let mut usage = vk::ImageUsageFlags::SAMPLED
-            | vk::ImageUsageFlags::TRANSFER_SRC
-            | vk::ImageUsageFlags::TRANSFER_DST;
         let extended = self.storage_needs_extended_usage(&desc, fmt, props);
-        if props.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) || extended {
-            usage |= vk::ImageUsageFlags::STORAGE;
-        }
-        if props.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) {
-            usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
-        }
-        let mut flags = vk::ImageCreateFlags::MUTABLE_FORMAT;
-        if extended {
-            flags |= vk::ImageCreateFlags::EXTENDED_USAGE;
-        }
-        if ty == vk::ImageType::TYPE_2D && layers % 6 == 0 && extent[0] == extent[1] {
-            flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
-        }
-        if ty == vk::ImageType::TYPE_3D {
-            flags |= vk::ImageCreateFlags::TYPE_2D_ARRAY_COMPATIBLE;
-        }
+        let (usage, flags, _) = image_usage_and_flags(
+            &desc,
+            fmt,
+            false,
+            ty,
+            extent[0],
+            extent[1],
+            layers,
+            props,
+            extended,
+        );
         let (_, async_len) = self.d.async_families_buf();
         let key = imgpool::UnboundImageKey {
             image_type: ty,
@@ -729,6 +718,65 @@ impl VulkanBackend {
     }
 }
 
+/// Derives D3D12-accurate `VkImageUsageFlags`, `VkImageCreateFlags`, and optional
+/// `_UNORM <-> _SRGB` `VkImageFormatListCreateInfo` pair (#196).
+///
+/// INVARIANT (#196): Gate `VK_IMAGE_USAGE_STORAGE_BIT` on `D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS`
+/// (`desc.flags & 4 != 0`) and `VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT` on
+/// `D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET` (`desc.flags & 1 != 0`), omit `MUTABLE_FORMAT` on
+/// depth targets (`is_depth`) and single-format non-typeless non-UAV color render targets, and supply
+/// a 2-format `[fmt, twin]` format list on `_UNORM`/`_SRGB` non-typeless non-UAV color render targets
+/// so Mesa RADV does not disable DCC (`radv_disable_dcc_stores` / unrestricted mutable format).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn image_usage_and_flags(
+    desc: &ResourceDesc,
+    fmt: vk::Format,
+    is_depth: bool,
+    ty: vk::ImageType,
+    width: u32,
+    height: u32,
+    layers: u32,
+    props: vk::FormatFeatureFlags,
+    extended: bool,
+) -> (vk::ImageUsageFlags, vk::ImageCreateFlags, Option<[vk::Format; 2]>) {
+    let mut usage = vk::ImageUsageFlags::SAMPLED
+        | vk::ImageUsageFlags::TRANSFER_SRC
+        | vk::ImageUsageFlags::TRANSFER_DST;
+    let allow_rt = (desc.flags & 1) != 0;
+    let allow_uav = (desc.flags & 4) != 0;
+    if allow_uav && (props.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) || extended) {
+        usage |= vk::ImageUsageFlags::STORAGE;
+    }
+    if is_depth {
+        usage |= vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
+    } else if allow_rt && props.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) {
+        usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
+    }
+    let mut fmt_pair = None;
+    let mut flags = if is_depth {
+        vk::ImageCreateFlags::empty()
+    } else if allow_rt && !allow_uav && !fmt::is_typeless_dxgi(desc.format) {
+        if let Some(twin) = fmt::linear_of(fmt).or_else(|| fmt::srgb_of(fmt)) {
+            fmt_pair = Some([fmt, twin]);
+            vk::ImageCreateFlags::MUTABLE_FORMAT
+        } else {
+            vk::ImageCreateFlags::empty()
+        }
+    } else {
+        vk::ImageCreateFlags::MUTABLE_FORMAT
+    };
+    if extended {
+        flags |= vk::ImageCreateFlags::EXTENDED_USAGE;
+    }
+    if ty == vk::ImageType::TYPE_2D && layers % 6 == 0 && width == height {
+        flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
+    }
+    if ty == vk::ImageType::TYPE_3D {
+        flags |= vk::ImageCreateFlags::TYPE_2D_ARRAY_COMPATIBLE;
+    }
+    (usage, flags, fmt_pair)
+}
+
 fn img_init_barrier(image: vk::Image, range: vk::ImageSubresourceRange) -> vk::ImageMemoryBarrier2<'static> {
     vk::ImageMemoryBarrier2::default()
         .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
@@ -791,5 +839,91 @@ mod tests {
         assert_eq!(super::effective_opt_mip_drop(0, 512, 100, false, false, 512, 512), 0);
         assert_eq!(super::effective_opt_mip_drop(0, 512, 100, false, false, 256, 256), 0);
         assert_eq!(super::effective_opt_mip_drop(1, 512, 100, false, false, 4096, 4096), 3);
+    }
+
+    #[test]
+    fn image_usage_and_flags_gates_storage_rt_and_dcc_format_list() {
+        use ash::vk;
+        use frame::d3d::ResourceDesc;
+        let all_feats = vk::FormatFeatureFlags::STORAGE_IMAGE | vk::FormatFeatureFlags::COLOR_ATTACHMENT;
+        let mk_desc = |format: u32, flags: u32| ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 1920,
+            height: 1080,
+            depth_or_array: 1,
+            mips: 1,
+            format,
+            samples: 1,
+            quality: 0,
+            layout: 0,
+            flags,
+        };
+        // Streamed texture (flags == 0): neither STORAGE nor COLOR_ATTACHMENT.
+        let (u_tex, f_tex, p_tex) = super::image_usage_and_flags(
+            &mk_desc(28, 0),
+            vk::Format::R8G8B8A8_UNORM,
+            false,
+            vk::ImageType::TYPE_2D,
+            1920,
+            1080,
+            1,
+            all_feats,
+            false,
+        );
+        assert!(!u_tex.contains(vk::ImageUsageFlags::STORAGE));
+        assert!(!u_tex.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT));
+        assert!(f_tex.contains(vk::ImageCreateFlags::MUTABLE_FORMAT));
+        assert!(p_tex.is_none());
+
+        // Typed HDR color RT without UAV (format 10 = R16G16B16A16_FLOAT, flags == 1): COLOR_ATTACHMENT only, no MUTABLE_FORMAT.
+        let (u_hdr, f_hdr, p_hdr) = super::image_usage_and_flags(
+            &mk_desc(10, 1),
+            vk::Format::R16G16B16A16_SFLOAT,
+            false,
+            vk::ImageType::TYPE_2D,
+            1920,
+            1080,
+            1,
+            all_feats,
+            false,
+        );
+        assert!(u_hdr.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT));
+        assert!(!u_hdr.contains(vk::ImageUsageFlags::STORAGE));
+        assert!(!f_hdr.contains(vk::ImageCreateFlags::MUTABLE_FORMAT));
+        assert!(p_hdr.is_none());
+
+        // Typed UNORM color RT without UAV (format 28 = R8G8B8A8_UNORM, flags == 1): 2-format DCC list.
+        let (u_rt8, f_rt8, p_rt8) = super::image_usage_and_flags(
+            &mk_desc(28, 1),
+            vk::Format::R8G8B8A8_UNORM,
+            false,
+            vk::ImageType::TYPE_2D,
+            1920,
+            1080,
+            1,
+            all_feats,
+            false,
+        );
+        assert!(u_rt8.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT));
+        assert!(!u_rt8.contains(vk::ImageUsageFlags::STORAGE));
+        assert!(f_rt8.contains(vk::ImageCreateFlags::MUTABLE_FORMAT));
+        assert_eq!(p_rt8, Some([vk::Format::R8G8B8A8_UNORM, vk::Format::R8G8B8A8_SRGB]));
+
+        // Depth target (flags == 2): DEPTH_STENCIL_ATTACHMENT, no MUTABLE_FORMAT.
+        let (u_ds, f_ds, p_ds) = super::image_usage_and_flags(
+            &mk_desc(55, 2),
+            vk::Format::D16_UNORM,
+            true,
+            vk::ImageType::TYPE_2D,
+            512,
+            512,
+            1,
+            vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT,
+            false,
+        );
+        assert!(u_ds.contains(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT));
+        assert!(!f_ds.contains(vk::ImageCreateFlags::MUTABLE_FORMAT));
+        assert!(p_ds.is_none());
     }
 }

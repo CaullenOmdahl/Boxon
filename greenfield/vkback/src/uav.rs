@@ -36,8 +36,9 @@ impl VulkanBackend {
             return None;
         }
         let own = unsafe { instance.get_physical_device_format_properties(phys, image_fmt) }.optimal_tiling_features;
-        let image_storage = own.contains(vk::FormatFeatureFlags::STORAGE_IMAGE)
-            || Self::storage_needs_extended_usage_ro(instance, phys, desc, image_fmt, own);
+        let image_storage = (desc.flags & 4 != 0)
+            && (own.contains(vk::FormatFeatureFlags::STORAGE_IMAGE)
+                || Self::storage_needs_extended_usage_ro(instance, phys, desc, image_fmt, own));
         image_storage.then_some(key)
     }
 
@@ -66,7 +67,9 @@ impl VulkanBackend {
             return None;
         }
         let own = feats(self, image_fmt);
-        let image_storage = own.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) || self.storage_needs_extended_usage(desc, image_fmt, own);
+        let image_storage = (desc.flags & 4 != 0)
+            && (own.contains(vk::FormatFeatureFlags::STORAGE_IMAGE)
+                || self.storage_needs_extended_usage(desc, image_fmt, own));
         if !image_storage {
             let f = key.fmt;
             self.note("unordered view of an image made without storage usage (null)", || format!("{f:?} of {image_fmt:?}"));
