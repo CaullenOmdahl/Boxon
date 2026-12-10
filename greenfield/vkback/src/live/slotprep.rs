@@ -353,7 +353,7 @@ impl<'a, 'b> ChunkState<'a, 'b> {
         } else if self.snap.fast_aside && (has_img || self.snap.non_null_slots.contains(idx)) {
             let zero_stride = self.snap.buffer_slots.contains(idx) && self.snap.has_strides;
             self.sharded[(idx as usize) & (crate::descjob::DESC_SHARDS - 1)]
-                .push(crate::descjob::Job::Null { index: idx, zero_stride });
+                .push(crate::descjob::Job::Null { index: idx, zero_stride, clear_img: has_img });
             let img_bounds_ok = !has_img || ((idx as usize) < self.snap.shown0.len() && (idx as usize) < self.snap.slot_img.len());
             if img_bounds_ok && can_fast_commit(self.snap, addr, idx, cache_fast, false) {
                 let (sample_ok, cw, add_nav, add_az) = match kind {
@@ -748,7 +748,7 @@ pub(super) fn prepare_slots_chunk_into(snap: &SlotPrepSnap<'_>, slots: &[SlotRea
                     }
                     continue;
                 }
-                let buf_range = snap.known.contains(&resource).then(|| snap.buffers.get(&resource).copied()).flatten();
+                let buf_range = snap.buffers.get(&resource).copied().filter(|_| snap.known.contains(&resource));
                 if let Err(missing_res) = st.resolve_buf(fidx, r.addr, r.words, srv, desc, buf_range) {
                     st.record_buf_fb(fidx, r.addr, missing_res && snap.known.contains(&resource));
                     st.out.fallback_count += 1;
@@ -820,10 +820,30 @@ struct SlotPrepJob {
     commit_threads: usize,
 }
 
+#[repr(align(64))]
+struct WorkerWake {
+    epoch: std::sync::atomic::AtomicU64,
+    parked: std::sync::atomic::AtomicBool,
+    mu: std::sync::Mutex<()>,
+    cv: std::sync::Condvar,
+}
+
+impl Default for WorkerWake {
+    fn default() -> Self {
+        Self {
+            epoch: std::sync::atomic::AtomicU64::new(0),
+            parked: std::sync::atomic::AtomicBool::new(false),
+            mu: std::sync::Mutex::new(()),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+}
+
 struct SlotPrepPool {
     dispatch_lock: std::sync::Mutex<()>,
-    state: std::sync::Mutex<SlotPrepJob>,
-    wake: std::sync::Condvar,
+    job: std::cell::UnsafeCell<SlotPrepJob>,
+    dispatch_epoch: std::sync::atomic::AtomicU64,
+    workers: Vec<WorkerWake>,
     panicked: std::sync::atomic::AtomicBool,
     done_count: std::sync::atomic::AtomicUsize,
     done_lock: std::sync::Mutex<()>,
@@ -831,28 +851,35 @@ struct SlotPrepPool {
     spawn_workers: usize,
 }
 
+// SAFETY: Access to `job` is synchronized by `dispatch_lock` + Release/Acquire per-worker `epoch`
+// stores and `done_count` completion before returning from dispatch.
+unsafe impl Sync for SlotPrepPool {}
+
 impl SlotPrepPool {
     fn new() -> Arc<Self> {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release, SeqCst};
         let spawn_workers = std::thread::available_parallelism()
             .map_or(MAX_PREP_WORKERS, |n| n.get().saturating_sub(1))
             .clamp(1, MAX_PREP_WORKERS);
+        let initial_job = SlotPrepJob {
+            epoch: 0,
+            is_commit: false,
+            snap_ptr: 0,
+            slots_ptr: 0,
+            slots_len: 0,
+            n_workers: 0,
+            ranges: [(0, 0); MAX_PREP_WORKERS],
+            out_ptr: 0,
+            commit_ctx_ptr: 0,
+            commit_chunks_ptr: 0,
+            commit_chunks_len: 0,
+            commit_threads: 1,
+        };
         let pool = Arc::new(Self {
             dispatch_lock: std::sync::Mutex::new(()),
-            state: std::sync::Mutex::new(SlotPrepJob {
-                epoch: 0,
-                is_commit: false,
-                snap_ptr: 0,
-                slots_ptr: 0,
-                slots_len: 0,
-                n_workers: 0,
-                ranges: [(0, 0); MAX_PREP_WORKERS],
-                out_ptr: 0,
-                commit_ctx_ptr: 0,
-                commit_chunks_ptr: 0,
-                commit_chunks_len: 0,
-                commit_threads: 1,
-            }),
-            wake: std::sync::Condvar::new(),
+            job: std::cell::UnsafeCell::new(initial_job),
+            dispatch_epoch: std::sync::atomic::AtomicU64::new(0),
+            workers: (0..spawn_workers).map(|_| WorkerWake::default()).collect(),
             panicked: std::sync::atomic::AtomicBool::new(false),
             done_count: std::sync::atomic::AtomicUsize::new(0),
             done_lock: std::sync::Mutex::new(()),
@@ -864,18 +891,49 @@ impl SlotPrepPool {
             let _ = std::thread::Builder::new()
                 .name(format!("vkback-slot{worker_idx}"))
                 .spawn(move || {
+                    let wake = &p.workers[worker_idx];
                     let mut seen_epoch = 0u64;
+                    let mut last_was_commit = true;
                     loop {
-                        let Some(job) = ({
-                            let mut st = p.state.lock().unwrap_or_else(|e| e.into_inner());
-                            while st.epoch == seen_epoch {
-                                st = p.wake.wait(st).unwrap_or_else(|e| e.into_inner());
+                        let mut next_epoch = wake.epoch.load(Acquire);
+                        // INVARIANT (#197): Spin briefly only right after `prepare_slots_parallel_into`
+                        // (`!last_was_commit`) so `commit_fast_parallel` wakes without a futex syscall;
+                        // after commit (`last_was_commit == true`), park immediately to free CPU cores
+                        // for `vkback-desc`, `execpar`, `liststage`, and title threads.
+                        if next_epoch == seen_epoch && !last_was_commit {
+                            for _ in 0..2048 {
+                                std::hint::spin_loop();
+                                next_epoch = wake.epoch.load(Acquire);
+                                if next_epoch != seen_epoch {
+                                    break;
+                                }
                             }
-                            seen_epoch = st.epoch;
-                            (worker_idx < st.n_workers).then_some(*st)
-                        }) else {
+                        }
+                        if next_epoch == seen_epoch {
+                            let mut g = wake.mu.lock().unwrap_or_else(|e| e.into_inner());
+                            wake.parked.store(true, Release);
+                            // INVARIANT (#197): Pairs with coordinator `fence(SeqCst)` between
+                            // `epoch.store(next_epoch, Release)` and `parked.load(Acquire)` so no
+                            // worker can park after a wakeup check missed it.
+                            std::sync::atomic::fence(SeqCst);
+                            loop {
+                                next_epoch = wake.epoch.load(Acquire);
+                                if next_epoch != seen_epoch {
+                                    break;
+                                }
+                                g = wake.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                            }
+                            wake.parked.store(false, Relaxed);
+                        }
+                        seen_epoch = next_epoch;
+                        // SAFETY: Coordinator wrote `*p.job.get()` prior to the Release store on `wake.epoch`
+                        // and does not overwrite it until all dispatched workers finish.
+                        let job = unsafe { *p.job.get() };
+                        last_was_commit = job.is_commit;
+                        if worker_idx >= job.n_workers {
+                            last_was_commit = true;
                             continue;
-                        };
+                        }
                         let (a, b) = job.ranges[worker_idx];
                         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
                             if job.is_commit {
@@ -892,7 +950,7 @@ impl SlotPrepPool {
                             }
                         }));
                         if res.is_err() {
-                            p.panicked.store(true, std::sync::atomic::Ordering::Release);
+                            p.panicked.store(true, Release);
                         }
                         if p.done_count.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1 == job.n_workers {
                             let _g = p.done_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -902,6 +960,29 @@ impl SlotPrepPool {
                 });
         }
         pool
+    }
+
+    #[inline]
+    fn wake_workers(&self, job: SlotPrepJob) {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release, SeqCst};
+        let next_epoch = self.dispatch_epoch.fetch_add(1, Relaxed) + 1;
+        // SAFETY: Caller holds `dispatch_lock` and previous batch has finished.
+        unsafe {
+            let slot = &mut *self.job.get();
+            *slot = job;
+            slot.epoch = next_epoch;
+        }
+        for w in 0..job.n_workers {
+            let wake = &self.workers[w];
+            wake.epoch.store(next_epoch, Release);
+            // INVARIANT (#197): Pairs with worker `fence(SeqCst)` between `parked.store(true)` and
+            // `epoch.load(Acquire)`, guaranteeing zero lost wakeups without a shared job mutex.
+            std::sync::atomic::fence(SeqCst);
+            if wake.parked.load(Acquire) {
+                let _g = wake.mu.lock().unwrap_or_else(|e| e.into_inner());
+                wake.cv.notify_one();
+            }
+        }
     }
 }
 
@@ -956,18 +1037,22 @@ pub(super) fn prepare_slots_parallel_into(
     let out_ptr = chunks.as_mut_ptr() as usize;
     pool.panicked.store(false, std::sync::atomic::Ordering::Release);
     pool.done_count.store(0, std::sync::atomic::Ordering::Release);
-    {
-        let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.is_commit = false;
-        st.snap_ptr = (snap as *const SlotPrepSnap<'_>) as usize;
-        st.slots_ptr = slots.as_ptr() as usize;
-        st.slots_len = slots.len();
-        st.n_workers = n_workers;
-        st.ranges.copy_from_slice(&ranges[1..MAX_PREP_THREADS]);
-        st.out_ptr = out_ptr;
-        st.epoch += 1;
-    }
-    pool.wake.notify_all();
+    let mut worker_ranges = [(0, 0); MAX_PREP_WORKERS];
+    worker_ranges.copy_from_slice(&ranges[1..MAX_PREP_THREADS]);
+    pool.wake_workers(SlotPrepJob {
+        epoch: 0,
+        is_commit: false,
+        snap_ptr: (snap as *const SlotPrepSnap<'_>) as usize,
+        slots_ptr: slots.as_ptr() as usize,
+        slots_len: slots.len(),
+        n_workers,
+        ranges: worker_ranges,
+        out_ptr,
+        commit_ctx_ptr: 0,
+        commit_chunks_ptr: 0,
+        commit_chunks_len: 0,
+        commit_threads: 1,
+    });
 
     let (a0, b0) = ranges[0];
     // SAFETY: `out_ptr` has `chunks.len() >= actual_chunks >= 1` slots and workers only touch indices `1..=n_workers`.
@@ -1105,17 +1190,20 @@ pub(super) fn commit_fast_parallel(ctx: &FastCommitCtx, chunks: &[ChunkOut], thr
     let _dispatch = pool.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
     pool.panicked.store(false, std::sync::atomic::Ordering::Release);
     pool.done_count.store(0, std::sync::atomic::Ordering::Release);
-    {
-        let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.is_commit = true;
-        st.n_workers = n_workers;
-        st.commit_ctx_ptr = (ctx as *const FastCommitCtx) as usize;
-        st.commit_chunks_ptr = chunks.as_ptr() as usize;
-        st.commit_chunks_len = chunks.len();
-        st.commit_threads = n_threads;
-        st.epoch += 1;
-    }
-    pool.wake.notify_all();
+    pool.wake_workers(SlotPrepJob {
+        epoch: 0,
+        is_commit: true,
+        snap_ptr: 0,
+        slots_ptr: 0,
+        slots_len: 0,
+        n_workers,
+        ranges: [(0, 0); MAX_PREP_WORKERS],
+        out_ptr: 0,
+        commit_ctx_ptr: (ctx as *const FastCommitCtx) as usize,
+        commit_chunks_ptr: chunks.as_ptr() as usize,
+        commit_chunks_len: chunks.len(),
+        commit_threads: n_threads,
+    });
 
     for s in (0..COMMIT_SHARDS).step_by(n_threads) {
         apply_fast_commit_shard(ctx, chunks, s);

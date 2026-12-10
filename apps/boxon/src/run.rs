@@ -250,7 +250,7 @@ pub fn run(
                     }
                 } else if !rvas.is_empty() {
                     println!(
-                        "renderer port 2: {} observed view writer RVA(s) did not match supported 256-bit VEX store forms",
+                        "renderer port 2: {} observed view writer RVA(s) did not match supported vector store forms",
                         rvas.len()
                     );
                 }

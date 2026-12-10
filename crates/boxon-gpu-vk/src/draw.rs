@@ -198,8 +198,13 @@ impl State {
             out.clear();
             let skipped = self.reads_into(p, compute, &mut out);
             crate::record::add_deduped_reads(skipped);
+            let heaps = self.bound_heaps();
             // SAFETY: every handle in `out` lies within a bound shader-visible heap (`reads_into`).
-            unsafe { crate::record::slot_handles_batch(&out) };
+            unsafe {
+                crate::record::slot_handles_batch_filtered(&out, |h| {
+                    heaps.iter().flatten().any(|heap| heap.was_sent(h))
+                });
+            }
         });
     }
 

@@ -45,6 +45,7 @@
 //! before.
 
 use crate::*;
+use std::sync::atomic::{AtomicUsize, Ordering::{Acquire, Release}};
 use std::sync::{Arc, Condvar, Mutex};
 
 pub(crate) const JOB_BYTES_MAX: usize = 32;
@@ -75,8 +76,9 @@ pub(crate) enum Job {
     /// Bytes at an offset of buffer `sel` (0 resources, 1 samplers, 2 stride table).
     Bytes { sel: u8, len: u8, off: u64, data: [u8; JOB_BYTES_MAX] },
     /// Null descriptors in every binding of the slot and its raw twin (`write_null_slot`),
-    /// optionally zeroing its t255 stride and view-address entries in the same job.
-    Null { index: u32, zero_stride: bool },
+    /// optionally zeroing its t255 stride and view-address entries and clearing image bindings
+    /// `0..=1` (`clear_img`) in the same job.
+    Null { index: u32, zero_stride: bool, clear_img: bool },
     /// Zeroes a slot's t255 stride and view-address entries in buffer `sel = 2` (Buf -> Tex transition).
     ZeroStride { index: u32 },
     Buf(BufJob),
@@ -187,13 +189,38 @@ pub(crate) fn buf_blob(dbx: &ash::ext::descriptor_buffer::Device, dsz: &[u64; 7]
 
 type Sink<'a> = dyn FnMut(u8, u64, &[u8]) + 'a;
 
+fn write_desc(boff: &[u64; 7], dsz: &[u64; 7], cnt: &[u32; 7], out: &mut Sink, binding: u32, index: u32, blob: &[u8]) {
+    // As `queue_desc`: not past the binding's slots (counted, desccheck.rs).
+    if !crate::desccheck::check_slot(binding, index, cnt[binding as usize]) {
+        return;
+    }
+    out(0, boff[binding as usize] + u64::from(index) * dsz[binding as usize], blob);
+}
+
+fn write_null_slot_desc(
+    boff: &[u64; 7],
+    dsz: &[u64; 7],
+    cnt: &[u32; 7],
+    null: &[Blob; 7],
+    out: &mut Sink,
+    index: u32,
+    clear_img: bool,
+) {
+    // INVARIANT (#197): Callers may pass `clear_img = false` only when both `image_slots` and
+    // `uav_image_slots` are clear for `index`, guaranteeing bindings `0..=1` are already null.
+    let first = if clear_img { 0 } else { 2 };
+    for b in first..7u32 {
+        let blob = null[b as usize];
+        write_desc(boff, dsz, cnt, out, b, index, &blob);
+        if (2..=5).contains(&b) {
+            write_desc(boff, dsz, cnt, out, b, index + RAW_TWIN, &blob);
+        }
+    }
+}
+
 impl Ctx {
     fn desc(&self, out: &mut Sink, binding: u32, index: u32, blob: &[u8]) {
-        // As `queue_desc`: not past the binding's slots (counted, desccheck.rs).
-        if !crate::desccheck::check_slot(binding, index, self.cnt[binding as usize]) {
-            return;
-        }
-        out(0, self.boff[binding as usize] + u64::from(index) * self.dsz[binding as usize], blob);
+        write_desc(&self.boff, &self.dsz, &self.cnt, out, binding, index, blob);
     }
 
     /// Into the mapped buffers (direct descriptors only).
@@ -208,12 +235,12 @@ impl Ctx {
     pub(crate) fn run(&self, job: &Job, mem: Option<&umem::Memory>, out: &mut Sink, notes: &mut Notes) -> Located {
         match job {
             Job::Bytes { sel, len, off, data } => out(*sel, *off, &data[..*len as usize]),
-            &Job::Null { index, zero_stride } => {
+            &Job::Null { index, zero_stride, clear_img } => {
                 if zero_stride {
                     out(2, u64::from(index) * 4, &0u32.to_le_bytes());
                     out(2, VIEW_ADDRESSES + u64::from(index) * 8, &0u64.to_le_bytes());
                 }
-                self.null_slot(out, index);
+                self.null_slot(out, index, clear_img);
             }
             &Job::ZeroStride { index } => {
                 out(2, u64::from(index) * 4, &0u32.to_le_bytes());
@@ -231,15 +258,10 @@ impl Ctx {
         Located::Yes
     }
 
-    /// `write_null_slot`'s bytes: null descriptors in every binding (and companion twins on 2..=5).
-    fn null_slot(&self, out: &mut Sink, index: u32) {
-        for b in 0..7u32 {
-            let blob = self.null[b as usize];
-            self.desc(out, b, index, &blob);
-            if (2..=5).contains(&b) {
-                self.desc(out, b, index + RAW_TWIN, &blob);
-            }
-        }
+    /// `write_null_slot`'s bytes: null descriptors in bindings `first..7` (and companion twins on
+    /// `2..=5`). When `clear_img == false`, image bindings `0..=1` are skipped cleanly.
+    fn null_slot(&self, out: &mut Sink, index: u32, clear_img: bool) {
+        write_null_slot_desc(&self.boff, &self.dsz, &self.cnt, &self.null, out, index, clear_img);
     }
 
     /// `write_buffer` from `locate_span` on, then `write_twin` and `write_texel` (moved here from
@@ -249,12 +271,12 @@ impl Ctx {
         crate::maporder::check(addr, len);
         let Some(loc) = mem.and_then(|m| m.locate_span(addr as usize, len)) else {
             // Null, not the slot's previous view.
-            self.null_slot(out, index);
+            self.null_slot(out, index, true);
             return Located::Uncommitted;
         };
         // Cut at the run and the device's limit, counted (`view_range`); nothing left: null.
         let Some(range) = self.view_range(notes, index, addr, len, &loc, RangeKind::Storage) else {
-            self.null_slot(out, index);
+            self.null_slot(out, index, true);
             return Located::Short;
         };
         if j.clear_img {
@@ -450,8 +472,8 @@ impl Aside {
     }
 
     #[inline(always)]
-    pub(crate) fn push_null_sharded(&mut self, index: u32, zero_stride: bool) {
-        let j = Job::Null { index, zero_stride };
+    pub(crate) fn push_null_sharded(&mut self, index: u32, zero_stride: bool, clear_img: bool) {
+        let j = Job::Null { index, zero_stride, clear_img };
         if self.sharding {
             self.sharded[(index as usize) & (DESC_SHARDS - 1)].push(j);
         } else {
@@ -660,6 +682,27 @@ struct ShardPool {
     done: usize,
 }
 
+#[derive(Default)]
+struct ShardPoolHub {
+    mu: Mutex<ShardPool>,
+    cv: Condvar,
+    done_atomic: AtomicUsize,
+}
+
+fn wait_shard_pool<'a>(hub: &'a ShardPoolHub) -> std::sync::MutexGuard<'a, ShardPool> {
+    for _ in 0..256 {
+        if hub.done_atomic.load(Acquire) >= DESC_SHARDS - 1 {
+            break;
+        }
+        std::hint::spin_loop();
+    }
+    let mut p = umem::lockwait::lock(&hub.mu).unwrap_or_else(|e| e.into_inner());
+    while p.done < DESC_SHARDS - 1 {
+        p = hub.cv.wait(p).unwrap_or_else(|e| e.into_inner());
+    }
+    p
+}
+
 fn run_jobs_slice(jobs: &[Job], ctx: &Ctx, mem: Option<&umem::Memory>, notes: &mut Notes) -> bool {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         for j in jobs {
@@ -677,7 +720,7 @@ fn start_helper() -> Option<Helper> {
     std::thread::Builder::new()
         .name("vkback-desc".into())
         .spawn(move || {
-            let pool: Arc<(Mutex<ShardPool>, Condvar)> = Arc::new((Mutex::new(ShardPool::default()), Condvar::new()));
+            let pool: Arc<ShardPoolHub> = Arc::new(ShardPoolHub::default());
             for worker in 0..(DESC_SHARDS - 1) {
                 let pool_w = pool.clone();
                 let _ = std::thread::Builder::new()
@@ -686,9 +729,9 @@ fn start_helper() -> Option<Helper> {
                         let mut seen = 0u64;
                         loop {
                             let (ctx, mem, mut jobs, mut chunk_jobs) = {
-                                let mut p = umem::lockwait::lock(&pool_w.0).unwrap_or_else(|e| e.into_inner());
+                                let mut p = umem::lockwait::lock(&pool_w.mu).unwrap_or_else(|e| e.into_inner());
                                 while p.epoch == seen {
-                                    p = pool_w.1.wait(p).unwrap_or_else(|e| e.into_inner());
+                                    p = pool_w.cv.wait(p).unwrap_or_else(|e| e.into_inner());
                                 }
                                 seen = p.epoch;
                                 (
@@ -710,15 +753,18 @@ fn start_helper() -> Option<Helper> {
                                     cj.clear();
                                 }
                             }
-                            let mut p = umem::lockwait::lock(&pool_w.0).unwrap_or_else(|e| e.into_inner());
-                            p.shards[worker] = jobs;
-                            p.chunk_shards[worker] = chunk_jobs;
-                            p.notes[worker] = notes;
-                            p.panicked[worker] = panicked;
-                            p.done += 1;
-                            if p.done == DESC_SHARDS - 1 {
-                                pool_w.1.notify_all();
+                            {
+                                let mut p = umem::lockwait::lock(&pool_w.mu).unwrap_or_else(|e| e.into_inner());
+                                p.shards[worker] = jobs;
+                                p.chunk_shards[worker] = chunk_jobs;
+                                p.notes[worker] = notes;
+                                p.panicked[worker] = panicked;
+                                p.done += 1;
+                                if p.done == DESC_SHARDS - 1 {
+                                    pool_w.cv.notify_all();
+                                }
                             }
+                            pool_w.done_atomic.fetch_add(1, Release);
                         }
                     });
             }
@@ -747,7 +793,7 @@ fn start_helper() -> Option<Helper> {
                 let run_sharded = |local: &mut [Vec<Job>; DESC_SHARDS - 1], shard0: &[Job], notes: &mut Notes| -> bool {
                     let mut pan = false;
                     {
-                        let mut p = umem::lockwait::lock(&pool.0).unwrap_or_else(|e| e.into_inner());
+                        let mut p = umem::lockwait::lock(&pool.mu).unwrap_or_else(|e| e.into_inner());
                         p.ctx = Some(ctx.clone());
                         p.mem = batch.mem.clone();
                         for (dst, src) in p.shards.iter_mut().zip(local.iter_mut()) {
@@ -755,14 +801,12 @@ fn start_helper() -> Option<Helper> {
                         }
                         p.panicked = [false; DESC_SHARDS - 1];
                         p.done = 0;
+                        pool.done_atomic.store(0, Release);
                         p.epoch += 1;
-                        pool.1.notify_all();
+                        pool.cv.notify_all();
                     }
                     pan |= run_jobs_slice(shard0, ctx, mem, notes);
-                    let mut p = umem::lockwait::lock(&pool.0).unwrap_or_else(|e| e.into_inner());
-                    while p.done < DESC_SHARDS - 1 {
-                        p = pool.1.wait(p).unwrap_or_else(|e| e.into_inner());
-                    }
+                    let mut p = wait_shard_pool(&pool);
                     for w in 0..(DESC_SHARDS - 1) {
                         pan |= p.panicked[w];
                         notes.add(std::mem::take(&mut p.notes[w]));
@@ -823,7 +867,7 @@ fn start_helper() -> Option<Helper> {
                             }
                         } else {
                             {
-                                let mut p = umem::lockwait::lock(&pool.0).unwrap_or_else(|e| e.into_inner());
+                                let mut p = umem::lockwait::lock(&pool.mu).unwrap_or_else(|e| e.into_inner());
                                 p.ctx = Some(ctx.clone());
                                 p.mem = batch.mem.clone();
                                 for w in 0..(DESC_SHARDS - 1) {
@@ -835,8 +879,9 @@ fn start_helper() -> Option<Helper> {
                                 }
                                 p.panicked = [false; DESC_SHARDS - 1];
                                 p.done = 0;
+                                pool.done_atomic.store(0, Release);
                                 p.epoch += 1;
-                                pool.1.notify_all();
+                                pool.cv.notify_all();
                             }
                             for c in &mut chunks {
                                 if !c[0].is_empty() {
@@ -844,10 +889,7 @@ fn start_helper() -> Option<Helper> {
                                     c[0].clear();
                                 }
                             }
-                            let mut p = umem::lockwait::lock(&pool.0).unwrap_or_else(|e| e.into_inner());
-                            while p.done < DESC_SHARDS - 1 {
-                                p = pool.1.wait(p).unwrap_or_else(|e| e.into_inner());
-                            }
+                            let mut p = wait_shard_pool(&pool);
                             for w in 0..(DESC_SHARDS - 1) {
                                 panicked |= p.panicked[w];
                                 notes.add(std::mem::take(&mut p.notes[w]));
@@ -1274,7 +1316,7 @@ mod tests {
         let slot = 42u32;
         let buf = Job::Buf(BufJob { index: slot, kind: 0, cbv: false, twin: true, addr: 0x1000, len: 64, texel: None, entry: Some(1), clear_img: false });
         assert_eq!(slot_key(&boff, &dsz, &buf), slot);
-        assert_eq!(slot_key(&boff, &dsz, &Job::Null { index: slot, zero_stride: false }), slot);
+        assert_eq!(slot_key(&boff, &dsz, &Job::Null { index: slot, zero_stride: false, clear_img: true }), slot);
         // Primary resource bindings and RAW_TWIN offsets on bindings 2..=5 map to the same slot.
         assert_eq!(slot_key(&boff, &dsz, &bytes(boff[0] + u64::from(slot) * 32)), slot);
         assert_eq!(slot_key(&boff, &dsz, &bytes(boff[2] + u64::from(slot + RAW_TWIN) * 32)), slot);
@@ -1320,8 +1362,8 @@ mod tests {
         let dsz = [32; 7];
         let mut a = Aside { collecting: true, ..Default::default() };
         // Pre-existing flat jobs before batching starts.
-        assert!(a.collect(Job::Null { index: 5, zero_stride: true }));
-        assert!(a.collect(Job::Null { index: 6, zero_stride: false }));
+        assert!(a.collect(Job::Null { index: 5, zero_stride: true, clear_img: false }));
+        assert!(a.collect(Job::Null { index: 6, zero_stride: false, clear_img: true }));
         a.enable_sharding(&boff, &dsz);
         assert!(a.jobs.is_empty());
         // Batched sharded pushes land behind earlier flat writes for the same slot.
@@ -1343,26 +1385,48 @@ mod tests {
     #[test]
     fn chunked_sharded_handoff_preserves_per_slot_fifo_order() {
         let mut a = Aside { collecting: true, sharding: true, ..Default::default() };
-        assert!(a.collect(Job::Null { index: 5, zero_stride: true }));
+        assert!(a.collect(Job::Null { index: 5, zero_stride: true, clear_img: true }));
         let mut chunk1: [Vec<Job>; DESC_SHARDS] = Default::default();
         chunk1[5 & 3].push(Job::Buf(BufJob { index: 5, kind: 0, cbv: true, twin: false, addr: 0x1000, len: 64, texel: None, entry: None, clear_img: false }));
         a.take_sharded_chunk(&mut chunk1, None);
         // Interleaved direct push after chunk 1 stays behind chunk 1 and before chunk 2.
-        a.push_null_sharded(5, false);
+        a.push_null_sharded(5, false, false);
         let mut chunk2: [Vec<Job>; DESC_SHARDS] = Default::default();
         chunk2[5 & 3].push(Job::Buf(BufJob { index: 5, kind: 0, cbv: false, twin: true, addr: 0x2000, len: 128, texel: None, entry: Some(1), clear_img: false }));
         a.take_sharded_chunk(&mut chunk2, None);
         // Trailing direct push stays after chunk 2.
-        a.push_null_sharded(7, true);
+        a.push_null_sharded(7, true, true);
         let batch = a.take_batch_jobs(Vec::new, Default::default).expect("chunked batch");
         assert_eq!(batch.len(), 5);
         let BatchJobs::Chunked(chunks) = batch else { panic!("expected chunked batch") };
         assert_eq!(chunks.len(), 5);
-        assert!(matches!(chunks[0][5 & 3][..], [Job::Null { index: 5, zero_stride: true }]));
+        assert!(matches!(chunks[0][5 & 3][..], [Job::Null { index: 5, zero_stride: true, clear_img: true }]));
         assert!(matches!(chunks[1][5 & 3][..], [Job::Buf(BufJob { index: 5, addr: 0x1000, .. })]));
-        assert!(matches!(chunks[2][5 & 3][..], [Job::Null { index: 5, zero_stride: false }]));
+        assert!(matches!(chunks[2][5 & 3][..], [Job::Null { index: 5, zero_stride: false, clear_img: false }]));
         assert!(matches!(chunks[3][5 & 3][..], [Job::Buf(BufJob { index: 5, addr: 0x2000, .. })]));
-        assert!(matches!(chunks[4][7 & 3][..], [Job::Null { index: 7, zero_stride: true }]));
+        assert!(matches!(chunks[4][7 & 3][..], [Job::Null { index: 7, zero_stride: true, clear_img: true }]));
         assert!(a.take_batch_jobs(Vec::new, Default::default).is_none());
+    }
+
+    #[test]
+    fn null_slot_clear_img_false_skips_image_bindings_and_true_clears_all() {
+        const EMPTY_BLOB: Blob = Blob { data: [0; DESC_MAX], len: 0 };
+        let mut null = [EMPTY_BLOB; 7];
+        for (b, slot) in null.iter_mut().enumerate() {
+            *slot = Blob { data: [b as u8; DESC_MAX], len: 32 };
+        }
+        let boff = [0, 0x10_0000, 0x20_0000, 0x30_0000, 0x40_0000, 0x50_0000, 0x60_0000];
+        let dsz = [32; 7];
+        let cnt = crate::desc_counts(100);
+        let mut writes = Vec::new();
+        write_null_slot_desc(&boff, &dsz, &cnt, &null, &mut |sel, off, _| writes.push((sel, off / 0x10_0000)), 5, false);
+        assert_eq!(writes.iter().filter(|&&(sel, _)| sel == 0).count(), 9);
+        assert!(!writes.iter().any(|&(_, b)| b == 0 || b == 1));
+
+        writes.clear();
+        write_null_slot_desc(&boff, &dsz, &cnt, &null, &mut |sel, off, _| writes.push((sel, off / 0x10_0000)), 5, true);
+        assert_eq!(writes.iter().filter(|&&(sel, _)| sel == 0).count(), 11);
+        assert!(writes.iter().any(|&(_, b)| b == 0));
+        assert!(writes.iter().any(|&(_, b)| b == 1));
     }
 }

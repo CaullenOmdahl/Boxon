@@ -91,6 +91,16 @@ impl Heap {
         let index = at / step;
         (index < u64::from(self.desc.count)).then_some(index as u32)
     }
+
+    /// Whether `handle` lies in this heap and its slot was previously sent holding a live view
+    /// (`SentSlots::was_sent`). Returns `false` if outside this heap, `true` if sent or if the
+    /// heap has no view tracker (e.g., sampler heap).
+    #[cfg(all(windows, feature = "vklive"))]
+    #[inline]
+    pub(crate) fn was_sent(&self, handle: u64) -> bool {
+        self.index(handle)
+            .is_some_and(|i| self.sent.as_ref().is_none_or(|s| s.was_sent(i)))
+    }
 }
 
 const VIEWS_KIND: u32 = 0;

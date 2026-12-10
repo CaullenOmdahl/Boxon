@@ -678,28 +678,45 @@ fn push_open_slot(
     deduped: &mut u64,
     handle: u64,
     words: [u32; 3],
+    was_sent: bool,
 ) {
-    let mut payload = [0u8; 20];
-    payload[..8].copy_from_slice(&handle.to_le_bytes());
-    for (k, w) in words.iter().enumerate() {
-        payload[8 + 4 * k..12 + 4 * k].copy_from_slice(&w.to_le_bytes());
-    }
     let list = o.calls.first().map_or(0, |c| c.1);
     const NON_VIEW_SENT: [u32; 3] = [1, 0, 0];
+    // Sentinel for non-dedupable views so subsequent `!is_view` writes in the same list know
+    // this slot previously emitted a view while never suppressing repeated live-view reads.
+    const NON_DEDUP_VIEW_SENT: [u32; 3] = [0, 0, 0];
     if sent.0 != list {
         sent.0 = list;
         sent.1.clear();
     }
-    let is_view = words[0] == crate::descriptor::VIEW_TAG;
-    let key = if is_view { words } else { NON_VIEW_SENT };
-    if sent.1.get(&handle) == Some(&key) {
+    let is_view = crate::descriptor::plausible_view_words(words);
+    if !is_view {
+        let prev = sent.1.get(&handle);
+        // INVARIANT (#197): Elide non-view scratch slots only when neither the open command list
+        // nor `SentSlots` ever emitted a live view for `handle`, preserving view -> non-view clears.
+        if prev == Some(&NON_VIEW_SENT) || (prev.is_none() && !was_sent) {
+            if prev.is_none() {
+                sent.1.insert(handle, NON_VIEW_SENT);
+            }
+            *deduped += 1;
+            return;
+        }
+    } else if sent.1.get(&handle) == Some(&words) {
         *deduped += 1;
         return;
     }
-    if !is_view || crate::descriptor::slot_dedupable(words) {
-        sent.1.insert(handle, key);
+    let key = if !is_view {
+        NON_VIEW_SENT
+    } else if crate::descriptor::slot_dedupable(words) {
+        words
     } else {
-        sent.1.remove(&handle);
+        NON_DEDUP_VIEW_SENT
+    };
+    sent.1.insert(handle, key);
+    let mut payload = [0u8; 20];
+    payload[..8].copy_from_slice(&handle.to_le_bytes());
+    for (k, w) in words.iter().enumerate() {
+        payload[8 + 4 * k..12 + 4 * k].copy_from_slice(&w.to_le_bytes());
     }
     if o.slots.len() >= 20
         && o.slots[o.slots.len() - 20..o.slots.len() - 12] == payload[..8]
@@ -711,12 +728,15 @@ fn push_open_slot(
     }
 }
 
-/// Records the words of a batch of descriptor slot handles while a command is open, entering
-/// thread-local state (`OPEN`, `SENT`) and updating [`DEDUPED_READS`] once per batch.
+/// Records the words of a batch of descriptor slot handles while a command is open, skipping
+/// never-sent non-view slots via `was_sent` while always emitting view-to-non-view clears.
 ///
 /// # Safety
 /// Every handle in `handles` must point to at least 12 readable bytes of a title descriptor slot.
-pub(crate) unsafe fn slot_handles_batch(handles: &[u64]) {
+pub(crate) unsafe fn slot_handles_batch_filtered(
+    handles: &[u64],
+    was_sent: impl Fn(u64) -> bool,
+) {
     if handles.is_empty() {
         return;
     }
@@ -732,7 +752,8 @@ pub(crate) unsafe fn slot_handles_batch(handles: &[u64]) {
             for &handle in handles {
                 // SAFETY: caller guarantees `handle` is a readable descriptor slot.
                 let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-                push_open_slot(&mut o, &mut m, &mut deduped, handle, words);
+                let sent_before = crate::descriptor::plausible_view_words(words) || was_sent(handle);
+                push_open_slot(&mut o, &mut m, &mut deduped, handle, words, sent_before);
             }
         });
         true
@@ -749,6 +770,17 @@ pub(crate) unsafe fn slot_handles_batch(handles: &[u64]) {
     }
 }
 
+/// Records the words of a batch of descriptor slot handles while a command is open, entering
+/// thread-local state (`OPEN`, `SENT`) and updating [`DEDUPED_READS`] once per batch.
+///
+/// # Safety
+/// Every handle in `handles` must point to at least 12 readable bytes of a title descriptor slot.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) unsafe fn slot_handles_batch(handles: &[u64]) {
+    // SAFETY: caller guarantees every handle is a readable descriptor slot.
+    unsafe { slot_handles_batch_filtered(handles, |_| true) };
+}
+
 /// Records the words of a descriptor slot read while a command is being
 /// recorded (`draw::State::bind`, `descriptor` mirrors): with the list call open on this
 /// thread (before the window too), else at once inside the window.
@@ -761,7 +793,7 @@ pub(crate) fn slot(handle: u64, words: [u32; 3]) {
         }
         SENT.with(|m| {
             let mut m = m.borrow_mut();
-            push_open_slot(&mut o, &mut m, &mut deduped, handle, words);
+            push_open_slot(&mut o, &mut m, &mut deduped, handle, words, true);
         });
         true
     });
@@ -994,7 +1026,7 @@ mod loose_tests {
             let mut deduped = 0u64;
             for &h in &handles {
                 let w = unsafe { (h as *const [u32; 3]).read_unaligned() };
-                super::push_open_slot(&mut open, &mut sent, &mut deduped, h, w);
+                super::push_open_slot(&mut open, &mut sent, &mut deduped, h, w, true);
             }
             (open.slots, deduped)
         };
@@ -1018,5 +1050,49 @@ mod loose_tests {
         assert_eq!(batch_bytes, scalar_bytes);
         assert_eq!(batch_deduped, scalar_deduped);
         assert!(batch_deduped >= 1);
+    }
+
+    #[test]
+    fn filtered_batch_elides_never_sent_non_views_while_preserving_clears() {
+        let mut backing = Box::new([
+            [0x3f80_0000, 0, 0], // slot 0: non-view never sent
+            [0x4040_0000, 1, 2], // slot 1: non-view previously sent in SentSlots
+            [crate::descriptor::VIEW_TAG, 0x1000, 1 << 30], // slot 2: constant view -> cleared to non-view
+        ]);
+        let ptr = backing.as_mut_ptr();
+        let handles: [u64; 3] = [
+            ptr as u64,
+            unsafe { ptr.add(1) as u64 },
+            unsafe { ptr.add(2) as u64 },
+        ];
+        super::OPEN.with(|o| {
+            let mut o = o.borrow_mut();
+            *o = super::Open::default();
+            o.depth = 1;
+            o.calls.push((super::Entry::Draw, 888, 0, 0));
+        });
+        let before = super::DEDUPED_READS.load(super::Relaxed);
+        unsafe {
+            super::slot_handles_batch_filtered(&handles, |h| h == handles[1]);
+        }
+        // Slot 2 now transitions from view -> non-view within the same open list.
+        unsafe { ptr.add(2).write([0x1111_2222, 0, 0]) };
+        unsafe {
+            super::slot_handles_batch_filtered(&[handles[2]], |_| false);
+        }
+        let deduped = super::DEDUPED_READS.load(super::Relaxed) - before;
+        let bytes = super::OPEN.with(|o| {
+            let mut o = o.borrow_mut();
+            let bytes = std::mem::take(&mut o.slots);
+            *o = super::Open::default();
+            bytes
+        });
+        let emitted_handles: Vec<u64> = bytes
+            .chunks_exact(20)
+            .map(|c| u64::from_le_bytes(c[..8].try_into().unwrap()))
+            .collect();
+        // Slot 0 was elided; slot 1 (was_sent), slot 2 (view), and slot 2 (non-view clear) were emitted.
+        assert_eq!(deduped, 1);
+        assert_eq!(emitted_handles, vec![handles[1], handles[2], handles[2]]);
     }
 }

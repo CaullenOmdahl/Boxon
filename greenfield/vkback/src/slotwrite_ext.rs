@@ -287,7 +287,7 @@ impl VulkanBackend {
         }
         let need_null = u64::from(index) >= SLOT_STRIDES_COUNT || self.desc.non_null_slots.remove(index);
         if need_null {
-            self.desc_job(descjob::Job::Null { index, zero_stride });
+            self.desc_job(descjob::Job::Null { index, zero_stride, clear_img: true });
         } else if zero_stride
             && let Some(st) = self.desc.strides.as_ref().map(|b| b.buf)
         {

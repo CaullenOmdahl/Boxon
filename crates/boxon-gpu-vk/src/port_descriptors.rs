@@ -486,9 +486,24 @@ pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
         CHECKED[3].fetch_add(1, Relaxed);
         return;
     }
+    // INVARIANT (#197): Spin briefly on `marked(a, index)` because patched stubs execute their
+    // store instruction before publishing `MARKS.slots`/`MARKS.chunks`; catches in-flight windows.
+    for _ in 0..64 {
+        std::hint::spin_loop();
+        if marked(a, index) {
+            CHECKED[3].fetch_add(1, Relaxed);
+            return;
+        }
+    }
+    let kind = crate::descriptor::view_kind(handle);
+    if kind == "stale" {
+        // Stale/recycled table entries are not live views; do not count as a missed writer or reset
+        // adaptive fallback cadence.
+        CHECKED[2].fetch_add(1, Relaxed);
+        return;
+    }
     let _ = CHECKED[1].fetch_add(1, Relaxed);
     let all = MISSED_ALL.fetch_add(1, Relaxed);
-    let kind = crate::descriptor::view_kind(handle);
     let kind_idx = match kind {
         "cbv" => 0,
         "srv" => 1,
@@ -882,12 +897,23 @@ mod tests {
         assert_eq!(take(start).unwrap(), [(10, 1)]);
     }
 
+    #[cfg(test)]
+    fn write_cbv_slot(heap: &mut [u8], slot: usize) {
+        let off = slot * 32;
+        heap[off..off + 4].copy_from_slice(&crate::descriptor::VIEW_TAG.to_le_bytes());
+        heap[off + 4..off + 8].copy_from_slice(&0x10000u32.to_le_bytes());
+        heap[off + 8..off + 12].copy_from_slice(&0x4008_0000u32.to_le_bytes());
+    }
+
     #[test]
     fn missed_uses_missed_all_across_line_resets_and_classifies_stub_range() {
         let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_counters();
 
-        let heap = vec![0u8; 32 * 64];
+        let mut heap = vec![0u8; 32 * 64];
+        for i in 0..64 {
+            write_cbv_slot(&mut heap, i);
+        }
         let start = heap.as_ptr() as u64;
         let _guard = StateGuard(start);
         assert!(adopt_now(start, 64));
@@ -1007,7 +1033,8 @@ mod tests {
         assert_eq!(asked_frames[16] - asked_frames[15], 32);
 
         // Non-stub view miss resets `asks` so fallback scanning reverts to 8-frame cadence.
-        let heap = vec![0u8; 32 * 8];
+        let mut heap = vec![0u8; 32 * 8];
+        write_cbv_slot(&mut heap, 0);
         let start = heap.as_ptr() as u64;
         let _guard = StateGuard(start);
         assert!(adopt_now(start, 8));
@@ -1015,5 +1042,43 @@ mod tests {
         faulted(start as usize, 0x7ff7_0000_2000);
         missed(0, start, true, false);
         assert_eq!(FALLBACK.lock().unwrap().asks, 0);
+    }
+
+    #[test]
+    fn missed_ignores_stale_views_and_catches_inflight_concurrent_mark() {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_counters();
+
+        let mut heap = vec![0u8; 32 * 8];
+        write_cbv_slot(&mut heap, 1);
+        let start = heap.as_ptr() as u64;
+        let _guard = StateGuard(start);
+        assert!(adopt_now(start, 8));
+        hooked(0x7ff7_0000_0000, 0x1000_0000, 1);
+        FALLBACK.lock().unwrap().asks = 20;
+
+        // Slot 0 holds zeroes ("stale"): ignored without counting or resetting `asks`.
+        missed(0, start, true, false);
+        assert_eq!(MISSED_ALL.load(Relaxed), 0);
+        assert_eq!(CHECKED[1].load(Relaxed), 0);
+        assert_eq!(CHECKED[2].load(Relaxed), 1);
+        assert_eq!(FALLBACK.lock().unwrap().asks, 20);
+
+        // Concurrent thread marks slot 1 while `missed` is inside its in-flight spin window.
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let h1 = start + 32;
+        let t = std::thread::spawn(move || {
+            while !stop_bg.load(Relaxed) {
+                mark(h1);
+                std::thread::yield_now();
+            }
+        });
+        std::thread::yield_now();
+        missed(1, h1, true, false);
+        stop.store(true, Relaxed);
+        t.join().unwrap();
+        assert_eq!(MISSED_ALL.load(Relaxed), 0);
+        assert_eq!(CHECKED[3].load(Relaxed), 1);
     }
 }

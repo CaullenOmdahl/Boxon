@@ -920,6 +920,7 @@ impl VulkanBackend {
         if let Some(index) = index {
             self.clear_structure_view_slot(index);
             if !self.desc.image_slots.contains(index)
+                && !self.desc.uav_image_slots.contains(index)
                 && !self.desc.read_hooks.contains(index)
                 && self.desc.stride_owed.is_none()
             {
@@ -929,6 +930,7 @@ impl VulkanBackend {
                     self.desc_job(descjob::Job::Null {
                         index,
                         zero_stride: had_buf && self.desc.strides.is_some(),
+                        clear_img: false,
                     });
                 } else if had_buf {
                     if let Some(st) = self.desc.strides.as_ref().map(|b| b.buf) {

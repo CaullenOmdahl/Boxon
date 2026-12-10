@@ -189,6 +189,7 @@ impl Live {
                         && idx < self.be.slot_cap()
                         && u64::from(idx) < crate::SLOT_STRIDES_COUNT
                         && !self.be.desc.image_slots.contains(idx)
+                        && !self.be.desc.uav_image_slots.contains(idx)
                         && !self.be.desc.read_hooks.contains(idx)
                         && self.be.desc.stride_owed.is_none()
                     {
@@ -202,7 +203,7 @@ impl Live {
                         }
                         let had_buf = self.be.desc.buffer_slots.remove(idx);
                         if self.be.desc.non_null_slots.remove(idx) {
-                            self.be.desc.aside.get_mut().push_null_sharded(idx, had_buf && self.be.desc.strides.is_some());
+                            self.be.desc.aside.get_mut().push_null_sharded(idx, had_buf && self.be.desc.strides.is_some(), false);
                         } else if had_buf
                             && let Some(st) = self.be.desc.strides.as_ref().map(|b| b.buf)
                         {

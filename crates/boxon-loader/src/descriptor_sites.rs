@@ -27,6 +27,8 @@ pub enum StoreKind {
     SingleSib,
     /// Any 256-bit VEX vector memory store decoded via [`lea_of_vec32`].
     GenericVec32,
+    /// Any 128-bit VEX or legacy SSE vector memory store decoded via [`lea_of_vec16`].
+    GenericVec16,
     /// Four consecutive unrolled 32-byte `vmovups [base_reg+0x60..0], ymm*` stores.
     FourUnrolled { base_reg: u8 },
 }
@@ -91,44 +93,14 @@ struct DecodedVec32 {
     lea: Vec<u8>,
 }
 
-fn decode_vec32(code: &[u8]) -> Option<DecodedVec32> {
-    let (x, b, vvvv, l, pp, op_at) = match *code.first()? {
-        0xc5 => {
-            let b1 = *code.get(1)?;
-            (false, false, (b1 >> 3) & 0x0f, (b1 >> 2) & 1, b1 & 3, 2)
-        }
-        0xc4 => {
-            let b1 = *code.get(1)?;
-            if b1 & 0x1f != 1 {
-                return None;
-            }
-            let b2 = *code.get(2)?;
-            (
-                b1 & 0x40 == 0,
-                b1 & 0x20 == 0,
-                (b2 >> 3) & 0x0f,
-                (b2 >> 2) & 1,
-                b2 & 3,
-                3,
-            )
-        }
-        _ => return None,
-    };
-    if l != 1 || vvvv != 0x0f {
-        return None;
-    }
-    let op = *code.get(op_at)?;
-    let supported = matches!((op, pp), (0x11 | 0x29, 0 | 1) | (0x7f, 1 | 2));
-    if !supported {
-        return None;
-    }
-    let modrm = *code.get(op_at + 1)?;
+fn decode_mem_lea(code: &[u8], x: bool, b: bool, modrm_at: usize) -> Option<(usize, u8, Option<u8>, i32, Vec<u8>)> {
+    let modrm = *code.get(modrm_at)?;
     let mode = modrm >> 6;
     let rm = modrm & 7;
     if mode == 3 || (mode == 0 && rm == 5) {
         return None;
     }
-    let rest_at = op_at + 2;
+    let rest_at = modrm_at + 1;
     let sib = if rm == 4 {
         let s = *code.get(rest_at)?;
         if (s & 7 == 4 && !b) || (mode == 0 && s & 7 == 5) {
@@ -153,6 +125,41 @@ fn decode_vec32(code: &[u8]) -> Option<DecodedVec32> {
     lea.push(0x8d);
     lea.push(modrm & 0xc7);
     lea.extend_from_slice(&code[rest_at..len]);
+    Some((len, modrm, sib, disp, lea))
+}
+
+fn decode_vex_store(code: &[u8], want_l: u8) -> Option<DecodedVec32> {
+    let (x, b, vvvv, l, pp, op_at) = match *code.first()? {
+        0xc5 => {
+            let b1 = *code.get(1)?;
+            (false, false, (b1 >> 3) & 0x0f, (b1 >> 2) & 1, b1 & 3, 2)
+        }
+        0xc4 => {
+            let b1 = *code.get(1)?;
+            if b1 & 0x1f != 1 {
+                return None;
+            }
+            let b2 = *code.get(2)?;
+            (
+                b1 & 0x40 == 0,
+                b1 & 0x20 == 0,
+                (b2 >> 3) & 0x0f,
+                (b2 >> 2) & 1,
+                b2 & 3,
+                3,
+            )
+        }
+        _ => return None,
+    };
+    if l != want_l || vvvv != 0x0f {
+        return None;
+    }
+    let op = *code.get(op_at)?;
+    let supported = matches!((op, pp), (0x11 | 0x29, 0 | 1) | (0x7f, 1 | 2));
+    if !supported {
+        return None;
+    }
+    let (len, modrm, sib, disp, lea) = decode_mem_lea(code, x, b, op_at + 1)?;
     Some(DecodedVec32 {
         len,
         x,
@@ -164,11 +171,52 @@ fn decode_vec32(code: &[u8]) -> Option<DecodedVec32> {
     })
 }
 
+fn decode_vec32(code: &[u8]) -> Option<DecodedVec32> {
+    decode_vex_store(code, 1)
+}
+
 /// Decodes any 256-bit VEX memory store (`vmovups`/`vmovupd`/`vmovaps`/`vmovapd`/`vmovdqa`/`vmovdqu`)
 /// that is at least 5 bytes long and produces `(len, lea_rax_mem)`.
 pub fn lea_of_vec32(code: &[u8]) -> Option<(usize, Vec<u8>)> {
     let decoded = decode_vec32(code)?;
     (decoded.len >= 5).then_some((decoded.len, decoded.lea))
+}
+
+/// Decodes any 128-bit VEX or legacy SSE vector memory store
+/// (`vmovup*`/`vmovap*`/`vmovdq*` and `movup*`/`movap*`/`movdq*`)
+/// that is at least 5 bytes long and produces `(len, lea_rax_mem)`.
+pub fn lea_of_vec16(code: &[u8]) -> Option<(usize, Vec<u8>)> {
+    if let Some(decoded) = decode_vex_store(code, 0) {
+        return (decoded.len >= 5).then_some((decoded.len, decoded.lea));
+    }
+    let mut pos = 0usize;
+    let prefix = match *code.get(pos)? {
+        0x66 | 0xf3 => {
+            pos += 1;
+            Some(code[0])
+        }
+        _ => None,
+    };
+    let (x, b) = match *code.get(pos)? {
+        rex @ 0x40..=0x4f => {
+            pos += 1;
+            (rex & 0x02 != 0, rex & 0x01 != 0)
+        }
+        _ => (false, false),
+    };
+    if *code.get(pos)? != 0x0f {
+        return None;
+    }
+    let op = *code.get(pos + 1)?;
+    let supported = matches!(
+        (prefix, op),
+        (None | Some(0x66), 0x11 | 0x29) | (Some(0x66) | Some(0xf3), 0x7f)
+    );
+    if !supported {
+        return None;
+    }
+    let (len, _, _, _, lea) = decode_mem_lea(code, x, b, pos + 2)?;
+    (len >= 5).then_some((len, lea))
 }
 
 fn base_disp_of_vec32(code: &[u8]) -> Option<(usize, u8, i32)> {
@@ -255,18 +303,28 @@ pub fn analyze_store_at(image: &[u8], rva: usize) -> Option<Site> {
             }
         }
     }
-    let (len, _) = lea_of_vec32(image.get(rva..)?)?;
+    if let Some((len, _)) = lea_of_vec32(image.get(rva..)?) {
+        let bytes = image.get(rva..rva + len)?.to_vec();
+        let kind = if lea_of(&bytes).is_some() {
+            StoreKind::SingleSib
+        } else {
+            StoreKind::GenericVec32
+        };
+        return Some(Site {
+            window: rva,
+            store: 0,
+            len,
+            kind,
+            bytes,
+        });
+    }
+    let (len, _) = lea_of_vec16(image.get(rva..)?)?;
     let bytes = image.get(rva..rva + len)?.to_vec();
-    let kind = if lea_of(&bytes).is_some() {
-        StoreKind::SingleSib
-    } else {
-        StoreKind::GenericVec32
-    };
     Some(Site {
         window: rva,
         store: 0,
         len,
-        kind,
+        kind: StoreKind::GenericVec16,
         bytes,
     })
 }
@@ -367,6 +425,8 @@ pub fn load_cached_sites(path: &Path) -> Vec<Site> {
             StoreKind::SingleSib
         } else if kind_s == "generic_vec32" {
             StoreKind::GenericVec32
+        } else if kind_s == "generic_vec16" {
+            StoreKind::GenericVec16
         } else if let Some(reg_s) = kind_s.strip_prefix("four_unrolled:") {
             let Ok(base_reg) = reg_s.parse::<u8>() else {
                 continue;
@@ -413,6 +473,7 @@ pub fn save_cached_sites(path: &Path, sites: &[Site]) -> std::io::Result<()> {
         let kind = match site.kind {
             StoreKind::SingleSib => "single_sib".to_string(),
             StoreKind::GenericVec32 => "generic_vec32".to_string(),
+            StoreKind::GenericVec16 => "generic_vec16".to_string(),
             StoreKind::FourUnrolled { base_reg } => format!("four_unrolled:{base_reg}"),
         };
         let _ = writeln!(&mut text, "{rva:x} {kind} {} {hex}", site.len);
@@ -465,13 +526,14 @@ fn stub(store: &[u8], kind: StoreKind, at: usize, to: usize, marks: usize) -> Op
             out.extend(back);
             Some(out)
         }
-        StoreKind::SingleSib | StoreKind::GenericVec32 => {
+        StoreKind::SingleSib | StoreKind::GenericVec32 | StoreKind::GenericVec16 => {
             if store.len() < 5 {
                 return None;
             }
             let lea = match kind {
                 StoreKind::SingleSib => lea_of(store)?.to_vec(),
                 StoreKind::GenericVec32 => lea_of_vec32(store)?.1,
+                StoreKind::GenericVec16 => lea_of_vec16(store)?.1,
                 StoreKind::FourUnrolled { .. } => unreachable!(),
             };
             let mut out = store.to_vec();
@@ -1082,5 +1144,39 @@ mod tests {
         // C4 C1 7C 11 44 24 20 = vmovups [r12 + 0x20], ymm0 (R=0->1, X=1->0, B=0->1).
         let valid = [0xc4, 0xc1, 0x7c, 0x11, 0x44, 0x24, 0x20];
         assert_eq!(base_disp_of_vec32(&valid), Some((7, 12, 0x20)));
+    }
+
+    #[test]
+    fn generic_vec16_decodes_vex_and_sse_saves_and_builds_stub() {
+        let mut image = vec![0x90u8; 128];
+        // vmovups [rdx+0x10], xmm0 (5 bytes)
+        let vex16 = [0xc5, 0xf8, 0x11, 0x42, 0x10];
+        // movups [r8+0x10], xmm0 (5 bytes)
+        let sse_r8 = [0x41, 0x0f, 0x11, 0x40, 0x10];
+        // movdqu [rcx+rax], xmm1 (5 bytes)
+        let sse_dqu = [0xf3, 0x0f, 0x7f, 0x0c, 0x01];
+
+        image[0x10..0x15].copy_from_slice(&vex16);
+        image[0x30..0x35].copy_from_slice(&sse_r8);
+        image[0x50..0x55].copy_from_slice(&sse_dqu);
+
+        let s1 = analyze_store_at(&image, 0x10).expect("vex16");
+        let s2 = analyze_store_at(&image, 0x30).expect("sse r8");
+        let s3 = analyze_store_at(&image, 0x50).expect("sse movdqu");
+        assert_eq!(s1.kind, StoreKind::GenericVec16);
+        assert_eq!(s2.kind, StoreKind::GenericVec16);
+        assert_eq!(s3.kind, StoreKind::GenericVec16);
+        assert_eq!(lea_of_vec16(&vex16).unwrap().1, vec![0x48, 0x8d, 0x42, 0x10]);
+        assert_eq!(lea_of_vec16(&sse_r8).unwrap().1, vec![0x49, 0x8d, 0x40, 0x10]);
+        assert_eq!(lea_of_vec16(&sse_dqu).unwrap().1, vec![0x48, 0x8d, 0x04, 0x01]);
+
+        let code = stub(&sse_dqu, StoreKind::GenericVec16, 0x1000, 0x2000, 0x3000).expect("stub");
+        let jae_pos = code.windows(2).position(|w| w == [0x73, 0x18]).unwrap();
+        assert_eq!(code[jae_pos + 2 + 0x18], 0x9d);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vec16.sites");
+        save_cached_sites(&path, &[s1.clone(), s2.clone(), s3.clone()]).unwrap();
+        assert_eq!(load_cached_sites(&path), vec![s1, s2, s3]);
     }
 }
