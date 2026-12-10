@@ -214,12 +214,14 @@ mod tests {
         const PAGE: usize = 4096;
         #[cfg(unix)]
         {
-            // SAFETY: an anonymous mapping of our own, its second half unmapped again.
+            // SAFETY: an anonymous mapping of our own, its second half made unreadable.
             let at = unsafe { libc::mmap(std::ptr::null_mut(), 16 * PAGE, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
             assert_ne!(at, libc::MAP_FAILED);
             unsafe {
                 std::ptr::write_bytes(at.cast::<u8>(), 0x5a, 8 * PAGE);
-                assert_eq!(libc::munmap(at.cast::<u8>().add(8 * PAGE).cast(), 8 * PAGE), 0);
+                // INVARIANT (#237): PROT_NONE, not munmap. An unmapped hole can be mapped again by
+                // another test thread, so the second half turns readable and the first peek passes.
+                assert_eq!(libc::mprotect(at.cast::<u8>().add(8 * PAGE).cast(), 8 * PAGE, libc::PROT_NONE), 0);
             }
             let mut out = vec![0u8; 8 * PAGE];
             // 7 readable pages, then nothing: more than a pipe holds over the 40 tries if they stayed in it.
@@ -228,7 +230,7 @@ mod tests {
             }
             assert!(peek_small(at as u64, &mut out));
             assert!(out.iter().all(|b| *b == 0x5a));
-            unsafe { libc::munmap(at, 8 * PAGE) };
+            unsafe { libc::munmap(at, 16 * PAGE) };
         }
         #[cfg(windows)]
         {
