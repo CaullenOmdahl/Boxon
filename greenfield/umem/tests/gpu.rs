@@ -551,7 +551,9 @@ fn migrate_range_demotes_vram_preserves_bytes_prot_and_aliases_and_reclaims_chun
     let cands = h.mem.vram_chunk_candidates();
     assert!(!cands.is_empty(), "expected at least one VRAM chunk candidate");
 
-    let stats = h.mem.migrate_range(w, 9 * MIB, Kind::GttWriteCombined).expect("migrate_range");
+    let batch = h.mem.migrate_ranges(&[(w, 9 * MIB, Kind::GttWriteCombined)]).expect("migrate_ranges");
+    let stats = batch.stats;
+    assert_eq!(batch.migrated, vec![(w, 9 * MIB)]);
     assert_eq!(stats.bytes_migrated, 9 * MIB);
     assert_eq!(stats.mappings_updated, 2, "primary + alias mappings should both update");
     assert_eq!(stats.cpu_remapped, 2);
@@ -599,10 +601,16 @@ fn subrange_split_demote_and_vram_chunk_compaction_reclaim_bo() {
 
     // 1. Demote interior 64 KiB-aligned sub-range [w + 2 MiB, w + 6 MiB) of coarse 8 MiB `blk1` to GTT-WC,
     //    and demote `blk2` (8 MiB) to GTT-WC -> frees 12 MiB inside chunk 1!
-    let st1 = h.mem.migrate_range(w + 2 * MIB as usize, 4 * MIB, Kind::GttWriteCombined).expect("split demote");
-    assert_eq!(st1.bytes_migrated, 4 * MIB);
-    let st2 = h.mem.migrate_range(w + 16 * MIB as usize, 8 * MIB, Kind::GttWriteCombined).expect("demote blk2");
-    assert_eq!(st2.bytes_migrated, 8 * MIB);
+    let demote = h
+        .mem
+        .migrate_ranges(&[
+            (w + 2 * MIB as usize, 4 * MIB, Kind::GttWriteCombined),
+            (w + 16 * MIB as usize, 8 * MIB, Kind::GttWriteCombined),
+        ])
+        .expect("split demote + demote blk2 in one batch");
+    assert_eq!(demote.stats.bytes_migrated, 12 * MIB);
+    assert_eq!(demote.migrated.len(), 2);
+    assert_eq!(h.mem.migrate_submits(), 1, "two ranges, one DMA submit (#235)");
     assert!(h.mem.wait_binds(u64::MAX));
 
     assert_eq!(h.mem.kinds_in(w, 2 * MIB), vec![Kind::Vram]);
@@ -610,7 +618,7 @@ fn subrange_split_demote_and_vram_chunk_compaction_reclaim_bo() {
     assert_eq!(h.mem.kinds_in(w + 6 * MIB as usize, 2 * MIB), vec![Kind::Vram]);
 
     // 2. Compact `blk3` (4 MiB in chunk 2) into chunk 1's 12 MiB free space -> empties chunk 2 to 0% and destroys its 16 MiB BO!
-    let st3 = h.mem.compact_vram_range(w + 32 * MIB as usize, 4 * MIB).expect("compact vram");
+    let st3 = h.mem.migrate_ranges(&[(w + 32 * MIB as usize, 4 * MIB, Kind::Vram)]).expect("compact vram").stats;
     assert_eq!(st3.bytes_migrated, 4 * MIB);
     assert!(h.mem.wait_binds(u64::MAX));
     assert_eq!(h.mem.budget(Kind::Vram).held, 16 * MIB, "compacted chunk 2 BO must be freed back to Vulkan");
@@ -625,6 +633,121 @@ fn subrange_split_demote_and_vram_chunk_compaction_reclaim_bo() {
     h.mem.decommit(&blk1).unwrap();
     h.mem.decommit(&blk2).unwrap();
     h.mem.decommit(&blk3).unwrap();
+}
+
+/// `#235`: many ranges, one DMA submit and one wait. Ranges that are aliases of the same slice copy it
+/// once; a range with nothing in VRAM is not reported as migrated; a range refused on its own does not
+/// fail the batch; and the bytes and CPU protections survive.
+#[test]
+fn migrate_ranges_batches_many_ranges_into_one_submit_and_shares_aliased_slices_235() {
+    let h = harness(small_cfg());
+    if !h.mem.has_kind(Kind::Vram) || !h.mem.has_kind(Kind::GttWriteCombined) || !h.mem.supports_host_alias() {
+        return;
+    }
+    let w = window(256 * MIB);
+    let blk = h.mem.commit_prot(Kind::Vram, w, 9 * MIB, Prot::ReadWrite).expect("commit");
+    let gtt = h.mem.commit_prot(Kind::GttWriteCombined, w + 16 * MIB as usize, 2 * MIB, Prot::ReadWrite).expect("gtt");
+    let alias_va = w + 64 * MIB as usize;
+    h.mem.view(&blk, 0, 9 * MIB, alias_va).expect("alias view");
+    unsafe {
+        for i in 0..9usize {
+            wr(w + i * MIB as usize, 0xA000_0000 + i as u32);
+        }
+    }
+    let before = h.mem.migrate_submits();
+    // Nine 1 MiB ranges of the coarse block, one range of the alias (same slices), one already in GTT,
+    // and one past anything mapped: only the VRAM ones are migrated, all in one submit.
+    let mut reqs: Vec<MigrateRequest> =
+        (0..9usize).map(|i| (w + i * MIB as usize, MIB, Kind::GttWriteCombined)).collect();
+    reqs.push((alias_va, MIB, Kind::GttWriteCombined));
+    reqs.push((w + 16 * MIB as usize, 2 * MIB, Kind::GttWriteCombined));
+    reqs.push((w + 128 * MIB as usize, MIB, Kind::GttWriteCombined));
+    let batch = h.mem.migrate_ranges(&reqs).expect("batch");
+    assert_eq!(h.mem.migrate_submits() - before, 1, "eleven ranges, one DMA submit");
+    assert_eq!(batch.stats.bytes_migrated, 9 * MIB, "the alias shares the slices: copied once");
+    assert_eq!(batch.stats.mappings_updated, 18, "nine pieces and their nine alias pieces repointed");
+    assert_eq!(batch.migrated.len(), 10, "nine primary ranges and the alias range; the GTT and unmapped ones are not");
+    assert!(!batch.migrated.contains(&(w + 16 * MIB as usize, 2 * MIB)));
+    assert_eq!(h.mem.kinds_in(w, 9 * MIB), vec![Kind::GttWriteCombined]);
+    assert_eq!(h.mem.kinds_in(alias_va, 9 * MIB), vec![Kind::GttWriteCombined]);
+    unsafe {
+        for i in 0..9usize {
+            assert_eq!(rd(w + i * MIB as usize), 0xA000_0000 + i as u32, "range {i} bytes survive the batch");
+            assert_eq!(rd(alias_va + i * MIB as usize), 0xA000_0000 + i as u32);
+        }
+    }
+    assert!(h.mem.wait_binds(u64::MAX));
+    assert_eq!(h.mem.budget(Kind::Vram).held, 0, "the emptied VRAM chunk is retired");
+    // A batch of one destination only, and no overlapping ranges.
+    assert!(h.mem.migrate_ranges(&[(w, MIB, Kind::GttWriteCombined), (w + 4 * MIB as usize, MIB, Kind::Vram)]).is_err());
+    assert!(h.mem.migrate_ranges(&[(w, 2 * MIB, Kind::GttWriteCombined), (w + MIB as usize, MIB, Kind::GttWriteCombined)]).is_err());
+    h.mem.decommit(&blk).unwrap();
+    h.mem.decommit(&gtt).unwrap();
+}
+
+/// `#235`, O5/O7 ordering: between `migrate_submit` and `migrate_complete` nothing is rebound or
+/// retired (old slices still mapped, still VRAM, not freed even after every bind ran), the range stays
+/// claimed (a decommit of it waits), and `migrate_complete` rebinds first and only then retires.
+#[test]
+fn migrate_submit_defers_rebind_and_retire_to_complete_and_holds_the_claim_235() {
+    let h = harness(small_cfg());
+    if !h.mem.has_kind(Kind::Vram) || !h.mem.has_kind(Kind::GttWriteCombined) || !h.mem.supports_host_alias() {
+        return;
+    }
+    let w = window(64 * MIB);
+    let blk = h.mem.commit_prot(Kind::Vram, w, 9 * MIB, Prot::ReadWrite).expect("commit");
+    unsafe { wr(w, 0x2350_0001) };
+    let held = h.mem.budget(Kind::Vram).held;
+    assert_eq!(held, 9 * MIB);
+
+    let ticket = h.mem.migrate_submit(&[(w, 9 * MIB, Kind::GttWriteCombined)]).expect("submit");
+    assert!(!ticket.is_empty());
+    assert_eq!(ticket.bytes(), 9 * MIB);
+    // Not rebound: the title still sees VRAM at the old backing, and its bytes are readable (frozen Read).
+    assert_eq!(h.mem.kinds_in(w, 9 * MIB), vec![Kind::Vram]);
+    unsafe { assert_eq!(rd(w), 0x2350_0001) };
+    // Not retired: every queued bind may run and the VRAM chunk is still held.
+    assert!(h.mem.wait_binds(u64::MAX));
+    assert_eq!(h.mem.budget(Kind::Vram).held, held, "no old slice is buried before migrate_complete");
+
+    // The range is claimed: another operation on it waits until the batch completes.
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (mem, flag) = (&h.mem, done.clone());
+    let batch = std::thread::scope(|sc| {
+        let waiter = sc.spawn(|| {
+            mem.decommit(&blk).unwrap();
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert!(!done.load(std::sync::atomic::Ordering::SeqCst), "a decommit of a claimed range waits for migrate_complete");
+        let batch = h.mem.migrate_complete(ticket).expect("complete");
+        waiter.join().unwrap();
+        batch
+    });
+    assert!(done.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(batch.stats.bytes_migrated, 9 * MIB);
+    assert_eq!(batch.migrated, vec![(w, 9 * MIB)]);
+    assert!(h.mem.wait_binds(u64::MAX));
+    assert_eq!(h.mem.budget(Kind::Vram).held, 0);
+}
+
+/// `#235`: a batch with nothing to move completes at once and an empty batch is a no-op.
+#[test]
+fn migrate_ranges_with_nothing_in_vram_copies_nothing_235() {
+    let h = harness(small_cfg());
+    if !h.mem.has_kind(Kind::Vram) || !h.mem.has_kind(Kind::GttWriteCombined) {
+        return;
+    }
+    let w = window(64 * MIB);
+    let before = h.mem.migrate_submits();
+    assert_eq!(h.mem.migrate_ranges(&[]).unwrap(), BatchStats::default());
+    let blk = h.mem.commit_prot(Kind::GttWriteCombined, w, 2 * MIB, Prot::ReadWrite).expect("gtt");
+    let t = h.mem.migrate_submit(&[(w, 2 * MIB, Kind::GttWriteCombined), (w + 8 * MIB as usize, MIB, Kind::GttWriteCombined)]).unwrap();
+    assert!(t.is_empty());
+    let batch = h.mem.migrate_complete(t).unwrap();
+    assert!(batch.migrated.is_empty() && batch.stats.bytes_migrated == 0);
+    assert_eq!(h.mem.migrate_submits(), before, "nothing copied, nothing submitted");
+    h.mem.decommit(&blk).unwrap();
 }
 
 /// `#234`: `read_backing` copies with the state lock released, under a claim on the range and its

@@ -1,28 +1,46 @@
-//! Physical backing migration between [`Kind`] memory types (`#194`).
+//! Physical backing migration between [`Kind`] memory types (`#194`), batched (`#235`).
 //!
-//! [`Memory::migrate_range`] moves live `Kind::Vram` mappings (such as clean placed-texture
+//! [`Memory::migrate_ranges`] moves live `Kind::Vram` mappings (such as clean placed-texture
 //! source pages already duplicated into GPU-local `Arena` images) down to `Kind::GttWriteCombined`
-//! (or `Kind::GttCached`), preserving title virtual addresses, sparse window bindings, CPU map
-//! protections (`Mapping::prot`), and GPU device addresses (`w.da + offset`).
+//! (or `Kind::GttCached`), or compacts them into denser VRAM chunks (`to == Kind::Vram`),
+//! preserving title virtual addresses, sparse window bindings, CPU map protections
+//! (`Mapping::prot`), and GPU device addresses (`w.da + offset`).
+//!
+//! ## Batch protocol (`#235`)
+//! One batch = many `(start, len, to)` ranges with one destination. [`Memory::migrate_submit`]
+//! does steps 1-4, [`Memory::migrate_complete`] steps 5-6; [`Memory::migrate_ranges`] runs both.
+//! The caller (the unix bridge) parks the renderer only across the submit when no GPU work writes
+//! the ranges (placed-texture sources, dead target backings), so a title or renderer pause no
+//! longer spans the copy's wait for the frame in flight: the old per-range path paid that wait
+//! (27-74 ms) plus a submit, fence wait, rebind and retire per range (1.4-4.7 ms x 15-22 ranges).
 //!
 //! ## Locking & Safety Protocol
-//! 1. Acquire `Memory::state`, wait until `[start, end)` and all touched source/aliased chunks
-//!    have no active `Claim`, and take a `Claim` covering all affected virtual ranges and chunks.
+//! 1. Acquire `Memory::state`, wait until every `[start, end)` and all touched source/aliased chunks
+//!    have no active `Claim`, seed each range (a range refused on its own is skipped, not the
+//!    batch), expand to physical aliases, and take **one** `Claim` covering the union.
 //! 2. Allocate destination slice(s) in `to` outside `Memory::state` via `make_chunk` when existing
 //!    `to` chunks cannot fit them cleanly (`PoolState` chunks always migrate as a whole `cs` chunk).
 //! 3. Outside `Memory::state`: freeze any `cpu == true` mappings (`os::protect_range(..., Prot::Read)`)
 //!    so concurrent guest writes trap into the PE VEH remapping fence instead of mutating old
 //!    pages mid-DMA.
-//! 4. Record & wait for a GPU `vkCmdCopyBuffer` DMA transfer (`old_chunk -> new_chunk`) ordered
-//!    after all submitted sparse binds and reader/async-reader timeline semaphores.
-//! 5. Re-acquire `Memory::state`, atomically update `BlockState::extents`, `PoolState::backing`,
+//! 4. Record **one** GPU `vkCmdCopyBuffer` command buffer (`old_chunk -> new_chunk`, every slice)
+//!    and submit it once, ordered after all submitted sparse binds and reader/async-reader timeline
+//!    semaphores. No CPU wait here.
+//! 5. [`Memory::migrate_complete`] waits the batch's single fence (no umem lock held).
+//! 6. Re-acquire `Memory::state`, atomically update `BlockState::extents`, `PoolState::backing`,
 //!    `Mapping` (`chunk`, `chunk_off`, `run`), `Lookup` seqlock records (`update_backing`),
 //!    `State::stale`, and queue `overwrite = true` sparse binds (`queue_bind`); swap `cpu == true`
 //!    views atomically with `os::map_view(..., MAP_FIXED | MAP_SHARED)` restoring `m.prot`; bury
-//!    each old slice via [`Memory::bury_piece`] (`O5`/`O7`); bump `map_gen`; and release `Claim`.
+//!    each old slice via [`Memory::bury_piece`] (`O5`/`O7`) only *after* those are queued; bump
+//!    `map_gen`; and release the `Claim`.
+//!
+//! // INVARIANT (#235): the old slices stay bound and intact from submit to step 6. A GPU write to
+//! them in that window would be lost by the rebind, so a caller that cannot rule out GPU writers
+//! (compaction of live buffers) keeps the renderer parked across both halves.
 
 use crate::lookup::{RecordData, PAGE};
 use crate::os;
+use crate::mapping::Claim;
 use crate::{Error, ExtentState, Kind, Mapping, Memory, Prot, Result, State, WIN_SHIFT};
 use ash::vk;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -49,7 +67,7 @@ pub struct VramChunkInfo {
     pub dedicated: bool,
 }
 
-/// Summary returned by [`Memory::migrate_range`].
+/// Summary of the bytes moved by a migration batch ([`BatchStats::stats`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MigrateStats {
     /// Physical bytes copied from VRAM to `to`.
@@ -60,8 +78,10 @@ pub struct MigrateStats {
     pub cpu_remapped: usize,
 }
 
+/// The command pool, buffer and fence one migration batch's copy is recorded and submitted with
+/// (`#235`). Taken out of `Memory::migrate_dma` by `submit_migrate_dma`, owned by the
+/// [`MigrationTicket`] while the copy runs, and parked again once its fence is waited.
 pub(crate) struct DmaState {
-    qf: u32,
     queue: vk::Queue,
     pool: vk::CommandPool,
     cmd: vk::CommandBuffer,
@@ -71,10 +91,7 @@ pub(crate) struct DmaState {
 unsafe impl Send for DmaState {}
 
 impl DmaState {
-    fn ensure<'a>(slot: &'a mut Option<DmaState>, mem: &Memory) -> Result<&'a mut DmaState> {
-        if let Some(ref mut d) = *slot {
-            return Ok(d);
-        }
+    fn create(mem: &Memory) -> Result<DmaState> {
         let (queue, qf) = mem
             .transfer_queue
             .unwrap_or_else(|| (unsafe { mem.device.get_device_queue(mem.queue_family, 0) }, mem.queue_family));
@@ -108,7 +125,7 @@ impl DmaState {
                 return Err(e.into());
             }
         };
-        Ok(slot.insert(DmaState { qf, queue, pool, cmd, fence }))
+        Ok(DmaState { queue, pool, cmd, fence })
     }
 
     pub(crate) unsafe fn destroy(self, device: &ash::Device) {
@@ -127,6 +144,7 @@ struct SliceKey {
     len: u64,
 }
 
+#[derive(Clone, Copy)]
 enum DestAlloc {
     Existing { chunk: u32, off: u64 },
     New { made_idx: usize, off: u64 },
@@ -144,7 +162,7 @@ struct PlannedMap {
 
 impl Memory {
     /// Returns snapshots of all non-busy `Kind::Vram` chunks and their live virtual mappings,
-    /// letting the backend exclude pinned/target ranges before calling [`Self::migrate_range`].
+    /// letting the backend exclude pinned/target ranges before calling [`Self::migrate_ranges`].
     pub fn vram_chunk_candidates(&self) -> Vec<VramChunkInfo> {
         self.reap();
         let st = self.lock_state();
@@ -322,250 +340,543 @@ impl Memory {
         self.map_gen.fetch_add(1, Release);
         Ok(())
     }
+}
 
-    /// Migrates every `Kind::Vram` mapping (splitting coarse non-pool mappings at 64 KiB boundaries
-    /// when needed) inside `[start, start + len)` (and any physical aliases sharing the same chunk
-    /// slices) into `to` (`GttWriteCombined` or `GttCached`), copying live bytes via GPU DMA and
-    /// retiring old VRAM slices through `DeadPiece` (`#194`, `O5`/`O7`).
-    pub fn migrate_range(&self, start: usize, len: u64, to: Kind) -> Result<MigrateStats> {
-        if to == Kind::Vram {
-            return Err(Error::Invalid("migrate_range destination must be a non-VRAM kind"));
-        }
-        self.migrate_range_inner(start, len, to, false)
+/// One range of a migration batch: `(start, len, to)`, page aligned, inside the title's address
+/// space. `to` is `GttWriteCombined` / `GttCached` for a demotion, or `Kind::Vram` for a
+/// compaction into denser existing VRAM chunks (`#194`, `#235`).
+pub type MigrateRequest = (usize, u64, Kind);
+
+/// Result of [`Memory::migrate_ranges`] / [`Memory::migrate_complete`] (`#235`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BatchStats {
+    /// Totals over every slice the batch copied (a slice shared by aliases counts once).
+    pub stats: MigrateStats,
+    /// The requested `(start, len)` ranges that had at least one mapping moved.
+    pub migrated: Vec<(usize, u64)>,
+    /// Requested ranges refused on their own (a pool chunk straddling the range, a split that is
+    /// not 64 KiB aligned, a mapping that crosses the range's edge); the batch went on without them.
+    pub skipped: usize,
+    /// Microseconds the caller waited on the copy's fence in [`Memory::migrate_complete`]
+    /// (0 when the copy was already done, or nothing was copied).
+    pub wait_us: u64,
+}
+
+/// A batch whose DMA copy is submitted and whose claim, frozen CPU views and destination slices
+/// are held; [`Memory::migrate_complete`] waits for the copy, rebinds and retires (`#235`).
+///
+/// Must be completed (dropping it leaks the claim, so title ranges stay busy). One ticket may be
+/// outstanding per batch; several tickets in flight need disjoint ranges and chunks.
+#[must_use = "a submitted migration holds claims until `Memory::migrate_complete`"]
+pub struct MigrationTicket {
+    inner: Option<Box<Inflight>>,
+    skipped: usize,
+}
+
+impl MigrationTicket {
+    fn nothing(skipped: usize) -> Self {
+        Self { inner: None, skipped }
     }
 
-    /// Compacts `Kind::Vram` mappings inside `[start, start + len)` out of their current VRAM
-    /// chunk(s) into already-existing free holes in denser `Kind::Vram` chunks (`existing_only = true`,
-    /// never allocating new VRAM BOs), allowing sparse 64 MiB VRAM chunks to empty to 0% and free
-    /// back to Vulkan (`#194`, `O5`/`O7`).
-    pub fn compact_vram_range(&self, start: usize, len: u64) -> Result<MigrateStats> {
-        self.migrate_range_inner(start, len, Kind::Vram, true)
+    /// Whether the batch copies nothing (no VRAM mapping in range, or no room to compact into):
+    /// [`Memory::migrate_complete`] then returns at once.
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_none()
     }
 
-    fn migrate_range_inner(&self, start: usize, len: u64, to: Kind, existing_only: bool) -> Result<MigrateStats> {
-        Self::check_range(start, len)?;
-        if !self.has_kind(to) {
-            return Err(Error::NoMemoryType(to));
-        }
-        let end = start + len as usize;
-        let _send = self.send_after();
+    /// Bytes the batch copies (`0` for an empty ticket).
+    pub fn bytes(&self) -> u64 {
+        self.inner.as_ref().map_or(0, |f| f.slices.iter().map(|s| s.len).sum())
+    }
+}
 
-        // Step 1: Collect matching mappings (splitting straddling non-pool 64 KiB mappings) & claim all affected virtual ranges and chunks.
-        let mut plan: Vec<PlannedMap> = Vec::new();
-        let mut slices: Vec<SliceKey> = Vec::new();
-        let mut pool_targets: HashMap<u32, (u64, usize, u64)> = HashMap::new();
-        let mut seed_chunks: HashSet<u32> = HashSet::new();
-        let (claim, old_buffers, copy_regions_plan) = {
-            let st = self.lock_state();
-            let mut st = self.wait_for(st, |st| {
-                if !st.range_free(start, end) {
-                    return false;
-                }
-                let mut touched: Vec<u32> = Vec::new();
-                for (_, m) in st.maps.range(..end).rev().take_while(|(&ms, m)| ms + m.len as usize > start) {
-                    if st.chunks.get(&m.chunk).is_some_and(|c| c.kind == Kind::Vram) && !touched.contains(&m.chunk) {
-                        touched.push(m.chunk);
-                    }
-                }
-                touched.is_empty() || st.chunks_free(&touched)
-            });
+/// A validated batch: one destination, sorted disjoint `[start, end)` ranges.
+struct Batch {
+    to: Kind,
+    /// `to == Kind::Vram`: compact into existing denser VRAM chunks (never a new BO).
+    existing_only: bool,
+    ranges: Vec<(usize, usize)>,
+}
 
-            let all_pool_chunks: HashSet<u32> = st
-                .pools
-                .values()
-                .flat_map(|p| p.backing.iter().flatten().map(|&(c, _)| c))
-                .collect();
-
-            // Split any straddling non-pool VRAM mappings at 64 KiB boundaries `start` / `end`.
-            let straddling: Vec<(usize, usize, u32)> = st
-                .maps
-                .range(..end)
-                .rev()
-                .take_while(|(&ms, m)| ms + m.len as usize > start)
-                .filter_map(|(&ms, m)| {
-                    let me = ms + m.len as usize;
-                    let is_vram = st.chunks.get(&m.chunk).is_some_and(|c| c.kind == Kind::Vram);
-                    (is_vram && (ms < start || me > end)).then_some((ms, me, m.chunk))
-                })
-                .collect();
-            for (ms, me, cid) in straddling {
-                if all_pool_chunks.contains(&cid) {
-                    return Err(Error::Invalid("migrate_range cannot split pool chunk mapping"));
-                }
-                if !(start as u64).is_multiple_of(SPARSE_SPLIT_ALIGN) || !len.is_multiple_of(SPARSE_SPLIT_ALIGN) {
-                    return Err(Error::Invalid("migrate_range requires 64 KiB alignment to split mappings"));
-                }
-                let mut cuts = Vec::with_capacity(2);
-                if ms < start {
-                    cuts.push(start);
-                }
-                if end < me {
-                    cuts.push(end);
-                }
-                self.split_mapping_locked(&mut st, ms, &cuts)?;
-            }
-
-            // Collect initial mappings in `[start, end)` backed by `Kind::Vram`.
-            let mut seed_slices: HashSet<SliceKey> = HashSet::new();
-            for (&ms, m) in st.maps.range(..end).rev().take_while(|(&ms, m)| ms + m.len as usize > start) {
-                let me = ms + m.len as usize;
-                let Some(c) = st.chunks.get(&m.chunk) else { continue };
-                if c.kind != Kind::Vram {
-                    continue;
-                }
-                if ms < start || me > end {
-                    return Err(Error::Invalid("migrate_range requires whole mapping alignment"));
-                }
-                seed_chunks.insert(m.chunk);
-                seed_slices.insert(SliceKey { chunk: m.chunk, off: m.chunk_off, len: m.len });
-            }
-            if seed_slices.is_empty() {
-                return Ok(MigrateStats::default());
-            }
-            if existing_only && to == Kind::Vram && seed_chunks.iter().any(|cid| all_pool_chunks.contains(cid)) {
-                return Ok(MigrateStats::default());
-            }
-
-            // Detect any PoolState slots owning touched chunks (pool chunks migrate wholly at chunk granularity).
-            for (&pid, p) in &st.pools {
-                for (slot_idx, slot) in p.backing.iter().enumerate() {
-                    if let Some((cid, Kind::Vram)) = *slot {
-                        if seed_chunks.contains(&cid) {
-                            pool_targets.insert(cid, (pid, slot_idx, p.chunk_size));
-                        }
-                    }
-                }
-            }
-
-            // Split any partially overlapping non-pool alias mappings at matching 64 KiB physical offsets.
-            let mut alias_splits: Vec<(usize, Vec<usize>)> = Vec::new();
-            for (&ms, m) in &st.maps {
-                if pool_targets.contains_key(&m.chunk) || !seed_chunks.contains(&m.chunk) {
-                    continue;
-                }
-                let mut cuts = Vec::new();
-                for s in &seed_slices {
-                    if s.chunk != m.chunk {
-                        continue;
-                    }
-                    let m_end = m.chunk_off + m.len;
-                    let s_end = s.off + s.len;
-                    if m.chunk_off < s_end && m_end > s.off {
-                        if m.chunk_off < s.off {
-                            let cut = ms + (s.off - m.chunk_off) as usize;
-                            if !(cut as u64).is_multiple_of(SPARSE_SPLIT_ALIGN) || !st.range_free(ms, ms + m.len as usize) {
-                                return Err(Error::Invalid("migrate_range encountered unaligned or busy alias slice"));
-                            }
-                            cuts.push(cut);
-                        }
-                        if m_end > s_end {
-                            let cut = ms + (s_end - m.chunk_off) as usize;
-                            if !(cut as u64).is_multiple_of(SPARSE_SPLIT_ALIGN) || !st.range_free(ms, ms + m.len as usize) {
-                                return Err(Error::Invalid("migrate_range encountered unaligned or busy alias slice"));
-                            }
-                            cuts.push(cut);
-                        }
-                    }
-                }
-                if !cuts.is_empty() {
-                    alias_splits.push((ms, cuts));
-                }
-            }
-            for (ams, acuts) in alias_splits {
-                self.split_mapping_locked(&mut st, ams, &acuts)?;
-            }
-
-            // Expand to every live mapping aliased to those physical slices or pool chunks.
-            let mut claim_ranges: BTreeMap<usize, usize> = BTreeMap::new();
-            claim_ranges.insert(start, end);
-            let mut claim_chunks: HashSet<u32> = seed_chunks.clone();
-            for (&ms, m) in &st.maps {
-                let is_pool_hit = pool_targets.contains_key(&m.chunk);
-                let sk = SliceKey { chunk: m.chunk, off: m.chunk_off, len: m.len };
-                let covering_slice = if is_pool_hit {
-                    Some(SliceKey { chunk: m.chunk, off: 0, len: st.chunks[&m.chunk].size })
-                } else {
-                    seed_slices
-                        .iter()
-                        .find(|s| s.chunk == sk.chunk && sk.off < s.off + s.len && sk.off + sk.len > s.off)
-                        .copied()
-                };
-                if let Some(parent_sk) = covering_slice {
-                    // Reject if an alias extends strictly outside the covered physical slice.
-                    if !is_pool_hit && (sk.off < parent_sk.off || sk.off + sk.len > parent_sk.off + parent_sk.len) {
-                        return Err(Error::Invalid("migrate_range encountered partially overlapping alias slice"));
-                    }
-                    claim_chunks.insert(m.chunk);
-                    claim_ranges.entry(ms).and_modify(|e| *e = (*e).max(ms + m.len as usize)).or_insert(ms + m.len as usize);
-                    plan.push(PlannedMap {
-                        start: ms,
-                        len: m.len,
-                        cpu: m.cpu,
-                        prot: m.prot,
-                        old_chunk: m.chunk,
-                        old_off: m.chunk_off,
-                        slice: parent_sk,
-                    });
-                    slices.push(parent_sk);
-                }
-            }
-            slices.sort_unstable();
-            slices.dedup();
-            for &sk in &slices {
-                self.unbind_stale(&mut st, sk.chunk, sk.off, sk.off + sk.len);
-            }
-
-            // Wait one more check if alias expansion pulled additional ranges not yet free.
-            let ranges_vec: Vec<(usize, usize)> = claim_ranges.into_iter().collect();
-            let chunks_vec: Vec<u32> = claim_chunks.iter().copied().collect();
-            if !ranges_vec.iter().all(|&(rs, re)| st.range_free(rs, re)) || !st.chunks_free(&chunks_vec) {
-                return Err(Error::Invalid("migrate_range alias range busy; retry"));
-            }
-
-            let old_bufs: HashMap<u32, vk::Buffer> = claim_chunks
-                .iter()
-                .map(|&cid| (cid, st.chunks[&cid].buffer))
-                .collect();
-            let copy_items: Vec<(SliceKey, vk::Buffer)> = slices
-                .iter()
-                .map(|&sk| (sk, st.chunks[&sk.chunk].buffer))
-                .collect();
-            let claim = st.claim(ranges_vec, chunks_vec);
-            (claim, old_bufs, copy_items)
+impl Batch {
+    /// Pure validation (`#235`): every range page aligned and inside the address space, one
+    /// destination for the whole batch, no two ranges overlapping. Sorted by start.
+    fn check(reqs: &[MigrateRequest]) -> Result<Batch> {
+        let Some(&(_, _, to)) = reqs.first() else {
+            return Ok(Batch { to: Kind::Vram, existing_only: false, ranges: Vec::new() });
         };
-        let _ = &old_buffers;
+        let mut ranges = Vec::with_capacity(reqs.len());
+        for &(start, len, k) in reqs {
+            Memory::check_range(start, len)?;
+            if k != to {
+                return Err(Error::Invalid("a migration batch has one destination kind (split demotions and compactions)"));
+            }
+            ranges.push((start, start + len as usize));
+        }
+        ranges.sort_unstable();
+        if ranges.windows(2).any(|w| w[0].1 > w[1].0) {
+            return Err(Error::Invalid("migration batch ranges must not overlap"));
+        }
+        Ok(Batch { to, existing_only: to == Kind::Vram, ranges })
+    }
 
-        // Helper to always release claim on error.
-        let res = self.migrate_inner(to, existing_only, &seed_chunks, &mut plan, &slices, &pool_targets, &copy_regions_plan);
+    /// No claim on any range or on any VRAM chunk mapped inside one.
+    fn free_in(&self, st: &State) -> bool {
+        if !self.ranges.iter().all(|&(s, e)| st.range_free(s, e)) {
+            return false;
+        }
+        let mut touched: Vec<u32> = Vec::new();
+        for &(s, e) in &self.ranges {
+            for (_, m) in st.maps.range(..e).rev().take_while(|(&ms, m)| ms + m.len as usize > s) {
+                if st.chunks.get(&m.chunk).is_some_and(|c| c.kind == Kind::Vram) && !touched.contains(&m.chunk) {
+                    touched.push(m.chunk);
+                }
+            }
+        }
+        touched.is_empty() || st.chunks_free(&touched)
+    }
+}
+
+/// What planning produced, with the claim covering it.
+struct Planned {
+    claim: Option<Claim>,
+    plan: Vec<PlannedMap>,
+    slices: Vec<SliceKey>,
+    pool_targets: HashMap<u32, (u64, usize, u64)>,
+    seed_chunks: HashSet<u32>,
+    copy_items: Vec<(SliceKey, vk::Buffer)>,
+    /// The requested ranges that had a VRAM mapping.
+    active: Vec<(usize, usize)>,
+    skipped: usize,
+}
+
+/// A submitted batch (`MigrationTicket`'s payload).
+struct Inflight {
+    to: Kind,
+    claim: Claim,
+    plan: Vec<PlannedMap>,
+    slices: Vec<SliceKey>,
+    pool_targets: HashMap<u32, (u64, usize, u64)>,
+    dest_plan: HashMap<SliceKey, DestAlloc>,
+    active: Vec<(usize, usize)>,
+    skipped: usize,
+    /// The command pool, buffer and fence the copy was submitted with (back to the slot once waited).
+    dma: DmaState,
+}
+
+impl Memory {
+    /// Migrates every mapping inside the batch's ranges in one go (`#235`): plans and claims all of
+    /// them together, records **one** DMA command buffer for every slice, submits it **once**,
+    /// waits **once**, then rebinds and retires per range. Equivalent to
+    /// [`Self::migrate_submit`] followed by [`Self::migrate_complete`]; use the two halves when the
+    /// caller can do something else during the copy.
+    ///
+    /// `to` is `GttWriteCombined` / `GttCached` (demote), or `Kind::Vram` (compact into denser
+    /// existing VRAM chunks); one batch has one `to`. Coarse non-pool mappings straddling a range
+    /// edge are split at 64 KiB boundaries first. Ranges are processed as one union: aliases
+    /// of a chunk slice shared by several ranges are copied once.
+    pub fn migrate_ranges(&self, reqs: &[MigrateRequest]) -> Result<BatchStats> {
+        let ticket = self.migrate_submit(reqs)?;
+        self.migrate_complete(ticket)
+    }
+
+    /// First half of [`Self::migrate_ranges`] (`#235`): plan, claim, allocate the destinations,
+    /// freeze the CPU views (`Prot::Read`) and submit the single DMA copy that waits (on the GPU)
+    /// for the bind timeline and the reader timelines current *now*. Returns without waiting for
+    /// the copy.
+    ///
+    /// INVARIANT (#235): the caller keeps the renderer quiescent (`MigratePauseGuard`) across this
+    /// call so those timeline values include every submitted GPU write, and `vkQueueSubmit` on the
+    /// DMA queue (the renderer's own queue when the device has no transfer-only family) is
+    /// externally synchronised. Nothing in the batch is rebound or retired until
+    /// [`Self::migrate_complete`]: the old slices stay bound, intact and readable meanwhile.
+    pub fn migrate_submit(&self, reqs: &[MigrateRequest]) -> Result<MigrationTicket> {
+        let batch = Batch::check(reqs)?;
+        if batch.ranges.is_empty() {
+            return Ok(MigrationTicket::nothing(0));
+        }
+        if !self.has_kind(batch.to) {
+            return Err(Error::NoMemoryType(batch.to));
+        }
+        // INVARIANT (#235): everything is planned and claimed *before* anything is allocated, frozen or
+        // submitted, so one batch is one claim, one command buffer and one fence however many ranges it has.
+        let _send = self.send_after();
+        let mut planned = self.plan_batch(&batch)?;
+        let Some(claim) = planned.claim.take() else {
+            return Ok(MigrationTicket::nothing(planned.skipped));
+        };
+        let submitted = self.submit_batch(batch.to, batch.existing_only, &planned);
+        match submitted {
+            Ok(Some((dest_plan, dma))) => Ok(MigrationTicket {
+                inner: Some(Box::new(Inflight {
+                    to: batch.to,
+                    claim,
+                    plan: planned.plan,
+                    slices: planned.slices,
+                    pool_targets: planned.pool_targets,
+                    dest_plan,
+                    active: planned.active,
+                    skipped: planned.skipped,
+                    dma,
+                })),
+                skipped: 0,
+            }),
+            other => {
+                // Restore readable/writable protections on frozen CPU mappings before dropping the claim.
+                for pm in &planned.plan {
+                    if pm.cpu {
+                        unsafe { let _ = os::protect_range(pm.start, pm.len as usize, pm.prot); }
+                    }
+                }
+                let mut st = self.lock_state();
+                self.unclaim(&mut st, claim);
+                drop(st);
+                other.map(|_| MigrationTicket::nothing(planned.skipped))
+            }
+        }
+    }
+
+    /// Second half of [`Self::migrate_ranges`] (`#235`): waits for the submitted copy, then
+    /// rebinds every moved mapping (overwrite binds, `Lookup` records, CPU views) and only after
+    /// those are queued retires the old slices through `DeadPiece` (`O5`/`O7`), and releases the
+    /// claim. The wait is the only blocking step and holds no umem lock.
+    ///
+    /// INVARIANT (#235): between [`Self::migrate_submit`] and this call the GPU may still read the
+    /// old slices (they are retired only here, behind the three timelines) but must not write them:
+    /// a write submitted after the copy ran would be lost by the rebind. Callers keep the renderer
+    /// quiescent across both halves for ranges the GPU writes (compaction), and defer only ranges
+    /// no GPU work writes (demotion of placed-texture sources and dead target backings).
+    pub fn migrate_complete(&self, ticket: MigrationTicket) -> Result<BatchStats> {
+        let Some(inflight) = ticket.inner else {
+            return Ok(BatchStats { skipped: ticket.skipped, ..BatchStats::default() });
+        };
+        let _send = self.send_after();
+        let Inflight { to, claim, plan, slices, pool_targets, dest_plan, active, skipped, dma } = *inflight;
+        // INVARIANT (#235): the one blocking step of a batch; no umem lock is held across it, and the
+        // rebind (`commit_batch`) comes only after it, so a rebound range never shows a half-copied slice.
+        let t_wait = std::time::Instant::now();
+        let waited = unsafe { self.device.wait_for_fences(&[dma.fence], true, u64::MAX) };
+        let wait_us = t_wait.elapsed().as_micros() as u64;
+        let res = match waited {
+            Ok(()) => {
+                self.park_dma(dma);
+                self.commit_batch(to, &plan, &slices, &pool_targets, &dest_plan)
+            }
+            Err(e) => {
+                // The copy may still be running: its command pool and fence are leaked, not reset.
+                std::mem::forget(dma);
+                self.rollback_dest(&slices, &dest_plan);
+                Err(e.into())
+            }
+        };
         if res.is_err() {
-            // Restore readable/writable protections on frozen CPU mappings before dropping claim.
             for pm in &plan {
                 if pm.cpu {
                     unsafe { let _ = os::protect_range(pm.start, pm.len as usize, pm.prot); }
                 }
             }
-            let mut st = self.lock_state();
-            self.unclaim(&mut st, claim);
-        } else if let Ok((stats, _)) = res {
-            let mut st = self.lock_state();
-            self.unclaim(&mut st, claim);
-            return Ok(stats);
         }
-        res.map(|(s, _)| s)
+        let mut st = self.lock_state();
+        self.unclaim(&mut st, claim);
+        drop(st);
+        let stats = res?;
+        let migrated = active
+            .iter()
+            .filter(|&&(s, e)| plan.iter().any(|pm| pm.start >= s && pm.start < e))
+            .map(|&(s, e)| (s, (e - s) as u64))
+            .collect();
+        Ok(BatchStats { stats, migrated, skipped, wait_us })
     }
 
-    // reason: internal planner entry point; the arguments are the distinct phases' precomputed inputs.
-    #[allow(clippy::too_many_arguments)]
-    fn migrate_inner(
+    /// Step 1 (`#235`): under the state lock, waits for every range and chunk to be unclaimed,
+    /// seeds the batch from each range (splitting straddling mappings), expands to physical
+    /// aliases and pool chunks, and claims the union.
+    fn plan_batch(&self, batch: &Batch) -> Result<Planned> {
+        let (to, existing_only) = (batch.to, batch.existing_only);
+        let mut plan: Vec<PlannedMap> = Vec::new();
+        let mut slices: Vec<SliceKey> = Vec::new();
+        let mut pool_targets: HashMap<u32, (u64, usize, u64)> = HashMap::new();
+        let mut seed_chunks: HashSet<u32> = HashSet::new();
+        let mut active: Vec<(usize, usize)> = Vec::new();
+        let mut skipped = 0usize;
+        let st = self.lock_state();
+        let mut st = self.wait_for(st, |st| batch.free_in(st));
+
+        let all_pool_chunks: HashSet<u32> = st
+            .pools
+            .values()
+            .flat_map(|p| p.backing.iter().flatten().map(|&(c, _)| c))
+            .collect();
+        let mut seed_slices: HashSet<SliceKey> = HashSet::new();
+        for &(start, end) in &batch.ranges {
+            match self.seed_range(&mut st, start, end, &all_pool_chunks, to, existing_only) {
+                Ok(Some((chunks, slices))) => {
+                    seed_chunks.extend(chunks);
+                    seed_slices.extend(slices);
+                    active.push((start, end));
+                }
+                Ok(None) => {}
+                // A range refused on its own is skipped; the rest of the batch goes on.
+                Err(_) => skipped += 1,
+            }
+        }
+        if seed_slices.is_empty() {
+            return Ok(Planned {
+                claim: None,
+                plan,
+                slices,
+                pool_targets,
+                seed_chunks,
+                copy_items: Vec::new(),
+                active,
+                skipped,
+            });
+        }
+
+        // Detect any PoolState slots owning touched chunks (pool chunks migrate wholly at chunk granularity).
+        for (&pid, p) in &st.pools {
+            for (slot_idx, slot) in p.backing.iter().enumerate() {
+                if let Some((cid, Kind::Vram)) = *slot {
+                    if seed_chunks.contains(&cid) {
+                        pool_targets.insert(cid, (pid, slot_idx, p.chunk_size));
+                    }
+                }
+            }
+        }
+
+        // Split any partially overlapping non-pool alias mappings at matching 64 KiB physical offsets.
+        let mut alias_splits: Vec<(usize, Vec<usize>)> = Vec::new();
+        for (&ms, m) in &st.maps {
+            if pool_targets.contains_key(&m.chunk) || !seed_chunks.contains(&m.chunk) {
+                continue;
+            }
+            let mut cuts = Vec::new();
+            for s in &seed_slices {
+                if s.chunk != m.chunk {
+                    continue;
+                }
+                let m_end = m.chunk_off + m.len;
+                let s_end = s.off + s.len;
+                if m.chunk_off < s_end && m_end > s.off {
+                    if m.chunk_off < s.off {
+                        let cut = ms + (s.off - m.chunk_off) as usize;
+                        if !(cut as u64).is_multiple_of(SPARSE_SPLIT_ALIGN) || !st.range_free(ms, ms + m.len as usize) {
+                            return Err(Error::Invalid("migrate_ranges encountered unaligned or busy alias slice"));
+                        }
+                        cuts.push(cut);
+                    }
+                    if m_end > s_end {
+                        let cut = ms + (s_end - m.chunk_off) as usize;
+                        if !(cut as u64).is_multiple_of(SPARSE_SPLIT_ALIGN) || !st.range_free(ms, ms + m.len as usize) {
+                            return Err(Error::Invalid("migrate_ranges encountered unaligned or busy alias slice"));
+                        }
+                        cuts.push(cut);
+                    }
+                }
+            }
+            if !cuts.is_empty() {
+                alias_splits.push((ms, cuts));
+            }
+        }
+        for (ams, acuts) in alias_splits {
+            self.split_mapping_locked(&mut st, ams, &acuts)?;
+        }
+
+        // Expand to every live mapping aliased to those physical slices or pool chunks.
+        let mut claim_ranges: BTreeMap<usize, usize> = BTreeMap::new();
+        for &(start, end) in &active {
+            claim_ranges.insert(start, end);
+        }
+        let mut claim_chunks: HashSet<u32> = seed_chunks.clone();
+        for (&ms, m) in &st.maps {
+            let is_pool_hit = pool_targets.contains_key(&m.chunk);
+            let sk = SliceKey { chunk: m.chunk, off: m.chunk_off, len: m.len };
+            let covering_slice = if is_pool_hit {
+                Some(SliceKey { chunk: m.chunk, off: 0, len: st.chunks[&m.chunk].size })
+            } else {
+                seed_slices
+                    .iter()
+                    .find(|s| s.chunk == sk.chunk && sk.off < s.off + s.len && sk.off + sk.len > s.off)
+                    .copied()
+            };
+            if let Some(parent_sk) = covering_slice {
+                // Reject if an alias extends strictly outside the covered physical slice.
+                if !is_pool_hit && (sk.off < parent_sk.off || sk.off + sk.len > parent_sk.off + parent_sk.len) {
+                    return Err(Error::Invalid("migrate_ranges encountered partially overlapping alias slice"));
+                }
+                claim_chunks.insert(m.chunk);
+                claim_ranges.entry(ms).and_modify(|e| *e = (*e).max(ms + m.len as usize)).or_insert(ms + m.len as usize);
+                plan.push(PlannedMap {
+                    start: ms,
+                    len: m.len,
+                    cpu: m.cpu,
+                    prot: m.prot,
+                    old_chunk: m.chunk,
+                    old_off: m.chunk_off,
+                    slice: parent_sk,
+                });
+                slices.push(parent_sk);
+            }
+        }
+        slices.sort_unstable();
+        slices.dedup();
+        for &sk in &slices {
+            self.unbind_stale(&mut st, sk.chunk, sk.off, sk.off + sk.len);
+        }
+
+        // Wait one more check if alias expansion pulled additional ranges not yet free.
+        let ranges_vec: Vec<(usize, usize)> = claim_ranges.into_iter().collect();
+        let chunks_vec: Vec<u32> = claim_chunks.iter().copied().collect();
+        if !ranges_vec.iter().all(|&(rs, re)| st.range_free(rs, re)) || !st.chunks_free(&chunks_vec) {
+            return Err(Error::Invalid("migrate_ranges alias range busy; retry"));
+        }
+        let copy_items: Vec<(SliceKey, vk::Buffer)> =
+            slices.iter().map(|&sk| (sk, st.chunks[&sk.chunk].buffer)).collect();
+        let claim = Some(st.claim(ranges_vec, chunks_vec));
+        Ok(Planned { claim, plan, slices, pool_targets, seed_chunks, copy_items, active, skipped })
+    }
+
+    /// Seeds one requested range (`#235`): splits non-pool mappings straddling its edges at 64 KiB
+    /// boundaries and returns the chunks and physical slices of its `Kind::Vram` mappings, or
+    /// `None` when there is nothing to move (no VRAM mapping, or a compaction touching a pool
+    /// chunk). An `Err` refuses this range only.
+    fn seed_range(
+        &self,
+        st: &mut State,
+        start: usize,
+        end: usize,
+        all_pool_chunks: &HashSet<u32>,
+        to: Kind,
+        existing_only: bool,
+    ) -> Result<Option<(Vec<u32>, Vec<SliceKey>)>> {
+        let len = (end - start) as u64;
+        // Split any straddling non-pool VRAM mappings at 64 KiB boundaries `start` / `end`.
+        let straddling: Vec<(usize, usize, u32)> = st
+            .maps
+            .range(..end)
+            .rev()
+            .take_while(|(&ms, m)| ms + m.len as usize > start)
+            .filter_map(|(&ms, m)| {
+                let me = ms + m.len as usize;
+                let is_vram = st.chunks.get(&m.chunk).is_some_and(|c| c.kind == Kind::Vram);
+                (is_vram && (ms < start || me > end)).then_some((ms, me, m.chunk))
+            })
+            .collect();
+        for (ms, me, cid) in straddling {
+            if all_pool_chunks.contains(&cid) {
+                return Err(Error::Invalid("migrate_ranges cannot split pool chunk mapping"));
+            }
+            if !(start as u64).is_multiple_of(SPARSE_SPLIT_ALIGN) || !len.is_multiple_of(SPARSE_SPLIT_ALIGN) {
+                return Err(Error::Invalid("migrate_ranges requires 64 KiB alignment to split mappings"));
+            }
+            let mut cuts = Vec::with_capacity(2);
+            if ms < start {
+                cuts.push(start);
+            }
+            if end < me {
+                cuts.push(end);
+            }
+            self.split_mapping_locked(st, ms, &cuts)?;
+        }
+
+        // Collect initial mappings in `[start, end)` backed by `Kind::Vram`.
+        let mut chunks: Vec<u32> = Vec::new();
+        let mut slices: Vec<SliceKey> = Vec::new();
+        for (&ms, m) in st.maps.range(..end).rev().take_while(|(&ms, m)| ms + m.len as usize > start) {
+            let me = ms + m.len as usize;
+            let Some(c) = st.chunks.get(&m.chunk) else { continue };
+            if c.kind != Kind::Vram {
+                continue;
+            }
+            if ms < start || me > end {
+                return Err(Error::Invalid("migrate_ranges requires whole mapping alignment"));
+            }
+            chunks.push(m.chunk);
+            slices.push(SliceKey { chunk: m.chunk, off: m.chunk_off, len: m.len });
+        }
+        if slices.is_empty() {
+            return Ok(None);
+        }
+        if existing_only && to == Kind::Vram && chunks.iter().any(|cid| all_pool_chunks.contains(cid)) {
+            return Ok(None);
+        }
+        Ok(Some((chunks, slices)))
+    }
+
+    /// Steps 2-4 (`#235`): allocates the destination slices, freezes CPU views, and submits the one
+    /// DMA command buffer. `None`: nothing to copy (a compaction with no room in existing chunks).
+    fn submit_batch(
+        &self,
+        to: Kind,
+        existing_only: bool,
+        planned: &Planned,
+    ) -> Result<Option<(HashMap<SliceKey, DestAlloc>, DmaState)>> {
+        let Some(dest_plan) = self.alloc_dest(to, existing_only, &planned.seed_chunks, &planned.slices, &planned.pool_targets)?
+        else {
+            return Ok(None);
+        };
+
+        // Step 3: Freeze any CPU-visible views (`Prot::Read`) before the copy is submitted.
+        for pm in &planned.plan {
+            if pm.cpu {
+                if let Err(e) = unsafe { os::protect_range(pm.start, pm.len as usize, Prot::Read) } {
+                    self.rollback_dest(&planned.slices, &dest_plan);
+                    return Err(e);
+                }
+            }
+        }
+
+        // Step 4: one command buffer for every slice, submitted once waiting on binds & readers (GPU side).
+        let copy_jobs: Vec<(vk::Buffer, u64, vk::Buffer, u64, u64)> = {
+            let st = self.lock_state();
+            planned
+                .copy_items
+                .iter()
+                .map(|&(sk, src_buf)| {
+                    let DestAlloc::Existing { chunk: dst_c, off: dst_off } = dest_plan[&sk] else {
+                        unreachable!("dest_plan finalized above");
+                    };
+                    (src_buf, sk.off, st.chunks[&dst_c].buffer, dst_off, sk.len)
+                })
+                .collect()
+        };
+        match self.submit_migrate_dma(&copy_jobs) {
+            Ok(dma) => Ok(Some((dest_plan, dma))),
+            Err(e) => {
+                self.rollback_dest(&planned.slices, &dest_plan);
+                Err(e)
+            }
+        }
+    }
+
+    /// DMA command buffers submitted for migration batches so far: one per batch that copied
+    /// anything, however many ranges it had (`#235`; tests and `VKB_LAT` diagnostics).
+    pub fn migrate_submits(&self) -> u64 {
+        self.migrate_submits.load(Relaxed)
+    }
+
+    /// Returns the destination slices carved for a batch that did not run (`rollback`).
+    fn rollback_dest(&self, slices: &[SliceKey], dest_plan: &HashMap<SliceKey, DestAlloc>) {
+        let mut st = self.lock_state();
+        for sk in slices {
+            if let Some(&DestAlloc::Existing { chunk: cid, off }) = dest_plan.get(sk) {
+                if st.chunks.contains_key(&cid) {
+                    unsafe { self.free_piece(&mut st, cid, off, sk.len) };
+                }
+            }
+        }
+    }
+
+    /// Step 2: plans destination slices in `to`, creating chunks outside `Memory::state` as needed.
+    /// `None`: `existing_only` and the slices do not fit existing chunks.
+    fn alloc_dest(
         &self,
         to: Kind,
         existing_only: bool,
         exclude_chunks: &HashSet<u32>,
-        plan: &mut [PlannedMap],
         slices: &[SliceKey],
         pool_targets: &HashMap<u32, (u64, usize, u64)>,
-        copy_items: &[(SliceKey, vk::Buffer)],
-    ) -> Result<(MigrateStats, ())> {
+    ) -> Result<Option<HashMap<SliceKey, DestAlloc>>> {
         let cfg_chunk_size = self.cfg.chunk_size.min(self.max_bo);
         let align_for = |sz: u64| if os::needs_64k_suballoc() || sz >= 64 * crate::KIB { 64 * crate::KIB } else { PAGE };
 
@@ -703,7 +1014,7 @@ impl Memory {
                     st.chunks.get_mut(&cid).unwrap().free.free(off, l);
                 }
                 if existing_only {
-                    return Ok((MigrateStats::default(), ()));
+                    return Ok(None);
                 }
                 drop(st);
                 for (sz, dedicated) in missing {
@@ -746,47 +1057,23 @@ impl Memory {
             }
             return Err(e);
         }
+        Ok(Some(dest_plan))
+    }
 
-        let rollback_dest = |dest_plan: &HashMap<SliceKey, DestAlloc>| {
-            let mut st = self.lock_state();
-            for (sk, dst) in dest_plan {
-                if let DestAlloc::Existing { chunk: cid, off } = *dst {
-                    if st.chunks.contains_key(&cid) {
-                        unsafe { self.free_piece(&mut st, cid, off, sk.len) };
-                    }
-                }
-            }
-        };
-
-        // Step 3: Freeze any CPU-visible views (`Prot::Read`) before DMA copy.
-        for pm in plan.iter() {
-            if pm.cpu {
-                if let Err(e) = unsafe { os::protect_range(pm.start, pm.len as usize, Prot::Read) } {
-                    rollback_dest(&dest_plan);
-                    return Err(e);
-                }
-            }
-        }
-
-        // Step 4: Execute GPU DMA copies (`old_chunk -> new_chunk`) waiting on submitted binds & readers.
-        let copy_jobs: Vec<(vk::Buffer, u64, vk::Buffer, u64, u64)> = {
-            let st = self.lock_state();
-            copy_items
-                .iter()
-                .map(|&(sk, src_buf)| {
-                    let DestAlloc::Existing { chunk: dst_c, off: dst_off } = dest_plan[&sk] else {
-                        unreachable!("dest_plan finalized above");
-                    };
-                    (src_buf, sk.off, st.chunks[&dst_c].buffer, dst_off, sk.len)
-                })
-                .collect()
-        };
-        if let Err(e) = self.run_migrate_dma(&copy_jobs) {
-            rollback_dest(&dest_plan);
-            return Err(e);
-        }
-
-        // Step 5: Atomically swap metadata, sparse bindings, CPU views, and bury old slices (`O5`/`O7`).
+    /// Step 5 (`#235`): atomically swaps metadata, sparse bindings and CPU views for every moved
+    /// mapping, then buries the old slices (`O5`/`O7`).
+    ///
+    /// INVARIANT (#235): the old slices are buried *after* every overwrite bind is queued and every
+    /// CPU view is remapped, never before, and never while the copy may still run: the caller waited
+    /// the copy's fence first.
+    fn commit_batch(
+        &self,
+        to: Kind,
+        plan: &[PlannedMap],
+        slices: &[SliceKey],
+        pool_targets: &HashMap<u32, (u64, usize, u64)>,
+        dest_plan: &HashMap<SliceKey, DestAlloc>,
+    ) -> Result<MigrateStats> {
         let mut stats = MigrateStats { bytes_migrated: 0, mappings_updated: plan.len(), cpu_remapped: 0 };
         let mut st = self.lock_state();
         for &sk in slices {
@@ -895,21 +1182,36 @@ impl Memory {
         }
         drop(st);
 
-        // Retire old slices only after overwrite binds + CPU remaps are queued/complete (`O5`).
+        // INVARIANT (#235): retire old slices only after overwrite binds + CPU remaps are queued (`O5`),
+        // and only here, after `migrate_complete` waited the copy's fence: never at submit.
         for &sk in slices {
             self.bury_piece(sk.chunk, sk.off, sk.len);
         }
 
-        Ok((stats, ()))
+        Ok(stats)
     }
 
-    fn run_migrate_dma(&self, jobs: &[(vk::Buffer, u64, vk::Buffer, u64, u64)]) -> Result<()> {
-        if jobs.is_empty() {
-            return Ok(());
+    /// Puts a waited-for DMA state back in the slot for the next batch (or frees it if the slot is
+    /// taken by one created meanwhile).
+    fn park_dma(&self, dma: DmaState) {
+        let mut slot = crate::lockwait::lock(&self.migrate_dma).unwrap();
+        if slot.is_none() {
+            *slot = Some(dma);
+        } else {
+            drop(slot);
+            unsafe { dma.destroy(&self.device) };
         }
-        let mut guard = crate::lockwait::lock(&self.migrate_dma).unwrap();
-        let dma = DmaState::ensure(&mut guard, self)?;
-        let _ = dma.qf;
+    }
+
+    /// Records the copies of `jobs` into one command buffer and submits it once, waiting on the
+    /// GPU for the bind timeline and both reader timelines (`sync_values`). Does not wait for the
+    /// fence: the returned [`DmaState`] owns it until [`Self::migrate_complete`] (`#235`).
+    fn submit_migrate_dma(&self, jobs: &[(vk::Buffer, u64, vk::Buffer, u64, u64)]) -> Result<DmaState> {
+        let taken = crate::lockwait::lock(&self.migrate_dma).unwrap().take();
+        let dma = match taken {
+            Some(d) => d,
+            None => DmaState::create(self)?,
+        };
 
         let (tl_sem, tl_val, reader_raw, reader_val, async_raw, async_val) = self.order().sync_values();
         let mut waits = Vec::with_capacity(3);
@@ -931,42 +1233,84 @@ impl Memory {
             wstages.push(vk::PipelineStageFlags::TRANSFER);
         }
 
-        unsafe {
-            self.device.reset_fences(&[dma.fence])?;
-            self.device.reset_command_buffer(dma.cmd, vk::CommandBufferResetFlags::empty())?;
-            self.device.begin_command_buffer(
-                dma.cmd,
-                &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-            )?;
-            for &(src, src_off, dst, dst_off, size) in jobs {
-                let region = vk::BufferCopy::default().src_offset(src_off).dst_offset(dst_off).size(size);
-                self.device.cmd_copy_buffer(dma.cmd, src, dst, &[region]);
-            }
-            self.device.end_command_buffer(dma.cmd)?;
+        let recorded = unsafe {
+            (|| -> Result<()> {
+                self.device.reset_fences(&[dma.fence])?;
+                self.device.reset_command_buffer(dma.cmd, vk::CommandBufferResetFlags::empty())?;
+                self.device.begin_command_buffer(
+                    dma.cmd,
+                    &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )?;
+                for &(src, src_off, dst, dst_off, size) in jobs {
+                    let region = vk::BufferCopy::default().src_offset(src_off).dst_offset(dst_off).size(size);
+                    self.device.cmd_copy_buffer(dma.cmd, src, dst, &[region]);
+                }
+                self.device.end_command_buffer(dma.cmd)?;
 
-            let mut tsi = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wvals);
-            let cmd_bufs = [dma.cmd];
-            let si = vk::SubmitInfo::default()
-                .wait_semaphores(&waits)
-                .wait_dst_stage_mask(&wstages)
-                .command_buffers(&cmd_bufs)
-                .push_next(&mut tsi);
-            self.device.queue_submit(dma.queue, &[si], dma.fence)?;
-            self.device.wait_for_fences(&[dma.fence], true, u64::MAX)?;
+                let mut tsi = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wvals);
+                let cmd_bufs = [dma.cmd];
+                let si = vk::SubmitInfo::default()
+                    .wait_semaphores(&waits)
+                    .wait_dst_stage_mask(&wstages)
+                    .command_buffers(&cmd_bufs)
+                    .push_next(&mut tsi);
+                self.device.queue_submit(dma.queue, &[si], dma.fence)?;
+                self.migrate_submits.fetch_add(1, Relaxed);
+                Ok(())
+            })()
+        };
+        match recorded {
+            Ok(()) => Ok(dma),
+            Err(e) => {
+                // Nothing was submitted (the failing call is before or is the submit): reusable.
+                self.park_dma(dma);
+                Err(e)
+            }
         }
-        Ok(())
     }
 }
+
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const MIB: u64 = 1 << 20;
+
+    /// `#235`: batch validation is pure, sorted, and refuses what a union plan cannot take.
     #[test]
-    fn migrate_rejects_vram_target_or_unaligned() {
-        assert_eq!(
-            SliceKey { chunk: 1, off: 0, len: 4096 },
-            SliceKey { chunk: 1, off: 0, len: 4096 }
-        );
+    fn batch_check_sorts_ranges_and_refuses_mixed_destinations_overlaps_and_misalignment_235() {
+        let b = Batch::check(&[
+            (0x4000_0000, MIB, Kind::GttWriteCombined),
+            (0x1000_0000, 2 * MIB, Kind::GttWriteCombined),
+        ])
+        .unwrap();
+        assert_eq!(b.to, Kind::GttWriteCombined);
+        assert!(!b.existing_only);
+        assert_eq!(b.ranges, vec![(0x1000_0000, 0x1000_0000 + 2 * MIB as usize), (0x4000_0000, 0x4000_0000 + MIB as usize)]);
+
+        // Touching ranges are disjoint; one byte of overlap is not.
+        assert!(Batch::check(&[(0x1000_0000, MIB, Kind::GttWriteCombined), (0x1000_0000 + MIB as usize, MIB, Kind::GttWriteCombined)]).is_ok());
+        assert!(Batch::check(&[(0x1000_0000, MIB, Kind::GttWriteCombined), (0x1000_0000 + MIB as usize - 4096, MIB, Kind::GttWriteCombined)]).is_err());
+        // One destination per batch: a compaction (`Vram`) cannot ride with a demotion.
+        assert!(Batch::check(&[(0x1000_0000, MIB, Kind::GttWriteCombined), (0x2000_0000, MIB, Kind::Vram)]).is_err());
+        // Page aligned, non-empty.
+        assert!(Batch::check(&[(0x1000_0001, MIB, Kind::GttWriteCombined)]).is_err());
+        assert!(Batch::check(&[(0x1000_0000, 0, Kind::GttWriteCombined)]).is_err());
+    }
+
+    #[test]
+    fn batch_check_marks_vram_destination_as_compaction_and_empty_batch_as_nothing_235() {
+        let c = Batch::check(&[(0x1000_0000, 4 * MIB, Kind::Vram)]).unwrap();
+        assert!(c.existing_only, "`Kind::Vram` compacts into existing VRAM chunks, never a new BO");
+        assert!(Batch::check(&[]).unwrap().ranges.is_empty());
+    }
+
+    #[test]
+    fn migration_ticket_without_a_copy_reports_empty_and_zero_bytes_235() {
+        let t = MigrationTicket::nothing(3);
+        assert!(t.is_empty());
+        assert_eq!(t.bytes(), 0);
+        assert_eq!(t.skipped, 3);
     }
 }

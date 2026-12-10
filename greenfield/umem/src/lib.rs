@@ -24,7 +24,7 @@ mod mapping;
 mod migrate;
 mod pool;
 mod query;
-pub use migrate::{MigrateStats, VramChunkInfo};
+pub use migrate::{BatchStats, MigrateRequest, MigrateStats, MigrationTicket, VramChunkInfo};
 pub mod loud;
 #[cfg_attr(unix, path = "os_unix.rs")]
 #[cfg_attr(windows, path = "os_win.rs")]
@@ -589,8 +589,11 @@ pub struct Memory {
     host_cache: HostCache,
     /// Monotonic generation incremented whenever title-to-GPU mappings are inserted or carved.
     map_gen: std::sync::atomic::AtomicU64,
-    /// Dedicated Vulkan command pool + fence for synchronous DMA chunk migrations (`#194`).
+    /// The Vulkan command pool + fence of the last finished migration batch, reused by the next one
+    /// (`#194`, `#235`); a batch in flight owns its own (`MigrationTicket`).
     migrate_dma: Mutex<Option<migrate::DmaState>>,
+    /// DMA command buffers submitted for migration batches since creation (one per batch, `#235`).
+    migrate_submits: std::sync::atomic::AtomicU64,
 }
 
 /// CPU reads of VRAM or write-combined GTT by our own code, per caller: bytes since the last
