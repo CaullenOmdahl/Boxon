@@ -430,35 +430,53 @@ impl<'a> Lower<'a> {
     }
 
     /// `0 × anything = 0`, as in D3D9.
+    ///
+    /// The guard is elided where the product cannot differ from it: of a
+    /// value with itself, of two finite factors, or where a known non-zero
+    /// finite factor is the one that would have to be zero. Those are
+    /// IEEE-754 identities, so they hold on every host; only the shape of
+    /// the fallback that asks which factor is zero is
+    /// [`super::rdna::LEGACY`]'s (a minimum of magnitudes there, two
+    /// comparisons elsewhere).
     pub(super) fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
-        if host_rdna() & super::rdna::LEGACY != 0 {
-            let m = self.s.m.bin(c, Bin::Mul, a, b);
-            let zero = self.s.m.f32(0);
-            // A product is not 0 only where one factor is 0 and the other an
-            // infinity or no number: never of a value with itself, nor of two
-            // finite ones, and only where the finite one of two is 0.
-            let (fa, fb) = (self.s.m.bounded(a, 12).is_some(), self.s.m.bounded(b, 12).is_some());
-            let not_zero = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
-            if a == b || fa && fb || not_zero(self, a) || not_zero(self, b) {
-                return m;
-            }
-            let asked = match (fa, fb) {
-                (true, _) => a,
-                (_, true) => b,
-                _ => {
-                    let (a, b) = (self.unary(6, a), self.unary(6, b));
-                    self.binary(36, a, b)
-                }
-            };
-            let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
-            return self.s.m.select(c, z, zero, m);
-        }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         let zero = self.s.m.f32(0);
-        let az = self.s.m.cmp(c, pred::OEQ, a, zero);
-        let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
-        let z = self.s.m.bin(c, Bin::Or, az, bz);
+        // A product is not 0 only where one factor is 0 and the other an
+        // infinity or no number: never of a value with itself, nor of two
+        // finite ones, and only where the finite one of two is 0.
+        let (fa, fb) = (
+            self.s.m.bounded(a, 12).is_some(),
+            self.s.m.bounded(b, 12).is_some(),
+        );
+        let not_zero = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
+        // INVARIANT (#228): the guard may be elided only where the product
+        // cannot differ from it. Any other case moved to the plain product
+        // brings back NaN where D3D9 says 0.
+        if self.s.m.bit_value(a) == self.s.m.bit_value(b)
+            || fa && fb
+            || not_zero(self, a)
+            || not_zero(self, b)
+        {
+            return m;
+        }
+        let z = match (fa, fb) {
+            // One factor is finite: only it can be the zero that makes an
+            // infinity or no number of the other the product's zero, so one
+            // comparison asks it.
+            (true, _) => self.s.m.cmp(c, pred::OEQ, a, zero),
+            (_, true) => self.s.m.cmp(c, pred::OEQ, b, zero),
+            _ if host_rdna() & super::rdna::LEGACY != 0 => {
+                let (a, b) = (self.unary(6, a), self.unary(6, b));
+                let asked = self.binary(36, a, b);
+                self.s.m.cmp(c, pred::OEQ, asked, zero)
+            }
+            _ => {
+                let az = self.s.m.cmp(c, pred::OEQ, a, zero);
+                let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
+                self.s.m.bin(c, Bin::Or, az, bz)
+            }
+        };
         self.s.m.select(c, z, zero, m)
     }
 

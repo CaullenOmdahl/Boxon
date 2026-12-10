@@ -487,6 +487,19 @@ impl Module {
         }
     }
 
+    /// `v` without the bitcasts between its integer and float readings: two
+    /// readings of the same register are the same value.
+    pub(crate) fn bit_value(&self, v: V) -> V {
+        let mut v = v;
+        while let V::Inst(i) = v {
+            match self.insts[i as usize].op {
+                Op::Cast(Cast::Bitcast, x) => v = x,
+                _ => break,
+            }
+        }
+        v
+    }
+
     /// For a float that is a number and not an infinity whatever the program
     /// reads: a power of two its magnitude does not pass.
     pub(crate) fn bounded(&self, v: V, depth: u32) -> Option<f32> {
@@ -500,10 +513,11 @@ impl Module {
         let held = |b: f32| (b < 126.0).then_some(b);
         match &self.insts[i as usize].op {
             Op::Cast(Cast::UiToFp | Cast::SiToFp, _) => Some(32.0),
-            Op::Cast(Cast::Bitcast, V::Inst(j)) => match self.insts[*j as usize].op {
-                Op::Cast(Cast::Bitcast, y) if self.type_of(y) == self.type_of(v) => of(y),
-                _ => None,
-            },
+            // A bitcast of a value of the same type is the same number: a
+            // float reading of a float result (the conversions a VGPR's
+            // integer and float views put between them), or a no-op int
+            // reading. An int reading of a float is not a bound of it.
+            Op::Cast(Cast::Bitcast, x) if self.type_of(*x) == self.type_of(v) => of(*x),
             Op::Bin(Bin::Mul, a, b) => held(of(*a)? + of(*b)?),
             Op::Bin(Bin::Add | Bin::Sub, a, b) => held(of(*a)?.max(of(*b)?) + 1.0),
             Op::Select(_, a, b) => Some(of(*a)?.max(of(*b)?)),

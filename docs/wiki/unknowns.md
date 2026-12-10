@@ -46,6 +46,12 @@ Tracks unresolved defects with verified observations, ruled-out hypotheses (do n
 
 ---
 
+## Verified Translation Facts (Keep)
+
+- **`v_mul_legacy_f32` zero-guard elision is host-independent (`#228`):** The D3D9 rule (`0 × anything = 0`) only differs from a plain product where one factor is 0 and the other an infinity or NaN. A product of a value with itself, of two finite factors, or with a known non-zero finite factor is the same on every host, so `legacy_mul` elides the guard there (`greenfield/vkshader/src/emit/lower/valu.rs`); only the shape of the remaining fallback is RDNA's (`fmin(|a|,|b|)` against 0) or two comparisons. The same-register case is detected through the integer/float bitcasts (`Module::bit_value`); the old `a == b` check missed it because each operand read makes its own bitcast. Regression tests: `legacy_multiplies_*` in `emit/lower.rs`.
+
+---
+
 ## Ruled-Out Performance Experiments (Do Not Repeat)
 
 - **`SlotPrepPool` Dekker Spin-Then-Park (`Slice 6B`, `#197`):** Busy-spinning worker threads (`8192` loops across `11` workers) before parking regressed `slots: parallel prep` (`253–268 ms -> 255–330 ms`), `fast_parallel` (`95–113 ms -> 112–148 ms`), and `live: slot_reads` (`535–616 ms -> 528–770 ms`) due to CPU/SMT contention. Reverted cleanly.
