@@ -116,6 +116,9 @@ static STREAMING_BUDGET_MB: AtomicU32 = AtomicU32::new(0);
 static RT_ENABLED: AtomicBool = AtomicBool::new(true);
 static RENDER_SCALE_BITS: AtomicU32 = AtomicU32::new((2.0_f32 / 3.0).to_bits());
 static RENDER_SCALE_OVERRIDDEN: AtomicBool = AtomicBool::new(false);
+/// A launcher-written locked Series S/X profile: the title keeps its own scale and
+/// the tuning rows do not change it (the launcher's Custom mode does).
+static PROFILE_LOCKED: AtomicBool = AtomicBool::new(false);
 static FPS_LIMIT: AtomicU32 = AtomicU32::new(u32::MAX);
 static FPS_NATIVE_EXPLICIT: AtomicBool = AtomicBool::new(false);
 static UPSCALER: AtomicU32 = AtomicU32::new(6);
@@ -224,6 +227,13 @@ fn ensure_init(s: &mut OverlayState) {
         RENDER_SCALE_BITS.store(sc.to_bits(), Ordering::Relaxed);
         RENDER_SCALE_OVERRIDDEN.store(true, Ordering::Relaxed);
     }
+    if let Ok(v) = std::env::var("BOXON_PROFILE_MODE") {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "series-s" | "series-x" => PROFILE_LOCKED.store(true, Ordering::Relaxed),
+            "custom" => PROFILE_LOCKED.store(false, Ordering::Relaxed),
+            _ => {}
+        }
+    }
     if let Ok(v) = std::env::var("BOXON_RT") {
         let off = matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off");
         RT_ENABLED.store(!off, Ordering::Relaxed);
@@ -298,9 +308,16 @@ fn apply_conf_text(s: &mut OverlayState, text: &str) {
                 _ => {}
             },
             "mini_hud" => if let Some(m) = MiniHudMode::parse(v) { MINI_HUD.store(m as u8, Ordering::Relaxed); },
-            "render_scale" => if let Ok(sc) = v.parse::<f32>() && (0.5..=1.0).contains(&sc) {
+            "render_scale" => if v.eq_ignore_ascii_case("auto") {
+                RENDER_SCALE_OVERRIDDEN.store(false, Ordering::Relaxed);
+            } else if let Ok(sc) = v.parse::<f32>() && (0.5..=1.0).contains(&sc) {
                 RENDER_SCALE_BITS.store(sc.to_bits(), Ordering::Relaxed);
                 RENDER_SCALE_OVERRIDDEN.store(true, Ordering::Relaxed);
+            },
+            "profile_mode" => match v.to_ascii_lowercase().as_str() {
+                "series-s" | "series-x" => PROFILE_LOCKED.store(true, Ordering::Relaxed),
+                "custom" => PROFILE_LOCKED.store(false, Ordering::Relaxed),
+                _ => {}
             },
             "fps_limit" => apply_env_fps_limit(v),
             "output_resolution" => if let Some((w, h)) = v.split_once(['x', 'X'])
@@ -329,6 +346,16 @@ fn format_conf(s: &OverlayState) -> String {
     let (ow, oh) = OUTPUT_MODES[s.output_idx];
     let console = if s.console_profile == 1 { "series-s" } else { "series-x" };
     let scale = f32::from_bits(RENDER_SCALE_BITS.load(Ordering::Relaxed));
+    let scale = if RENDER_SCALE_OVERRIDDEN.load(Ordering::Relaxed) {
+        format!("{scale:.2}")
+    } else {
+        "auto".to_owned()
+    };
+    let profile_mode = if PROFILE_LOCKED.load(Ordering::Relaxed) {
+        console
+    } else {
+        "custom"
+    };
     let mut out = format!(
         "# Boxon in-game overlay configuration\n\
          present_mode = {}\n\
@@ -337,9 +364,10 @@ fn format_conf(s: &OverlayState) -> String {
          sharpen = {sharpen}\n\
          refresh_mb = {}\n\
          mini_hud = {}\n\
-         render_scale = {scale:.2}\n\
+         render_scale = {scale}\n\
          output_resolution = {ow}x{oh}\n\
-         console_profile = {console}\n",
+         console_profile = {console}\n\
+         profile_mode = {profile_mode}\n",
         present_mode().as_str(),
         refresh_mb(),
         mini_hud_mode().as_str(),
@@ -760,6 +788,19 @@ fn cycle_index(len: usize, cur: usize, dir: i32) -> usize {
 }
 
 fn adjust_row(g: &mut OverlayState, dir: i32, confirm: bool) {
+    if PROFILE_LOCKED.load(Ordering::Relaxed) {
+        // The locked Series S/X profiles are the hardware spec: aniso, mip bias,
+        // sharpen, mip drop, and every Display row stay native. Host-only rows
+        // (present mode, detile budget, mini-HUD) remain adjustable.
+        let locked = match g.tab {
+            Tab::Renderer => matches!(g.selected, 1 | 2 | 3 | 6),
+            Tab::Display => true,
+            Tab::ExternalConfig => false,
+        };
+        if locked {
+            return;
+        }
+    }
     match g.tab {
         Tab::Renderer => {
             match g.selected {
@@ -816,6 +857,7 @@ fn adjust_row(g: &mut OverlayState, dir: i32, confirm: bool) {
         Tab::Display => {
             match g.selected {
                 0 => {
+                    RENDER_SCALE_OVERRIDDEN.store(true, Ordering::Relaxed);
                     let cur_pct = (f32::from_bits(RENDER_SCALE_BITS.load(Ordering::Relaxed)) * 100.0).round() as u32;
                     let min_pct = if UPSCALER.load(Ordering::Relaxed) == 7 { 67 } else { 50 };
                     let valid: Vec<u32> = RENDER_SCALE_STEPS.iter().copied().filter(|&p| p >= min_pct).collect();
@@ -921,8 +963,18 @@ pub fn snapshot() -> MenuSnapshot {
             let (ow, oh) = OUTPUT_MODES[g.output_idx];
             let console = if g.console_profile == 1 { "series-s" } else { "series-x" };
             let fsr_tag = if UPSCALER.load(Ordering::Relaxed) == 7 { " (FSR>=.67)" } else { "" };
+            let lock_tag = if PROFILE_LOCKED.load(Ordering::Relaxed) {
+                " (locked)"
+            } else {
+                ""
+            };
+            let scale = if RENDER_SCALE_OVERRIDDEN.load(Ordering::Relaxed) {
+                format!("{scale:.2}")
+            } else {
+                "Native".to_owned()
+            };
             vec![
-                MenuRow { label: format!("Render Scale{fsr_tag}"), value: format!("{scale:.2}"), restart_required: false },
+                MenuRow { label: format!("Render Scale{fsr_tag}{lock_tag}"), value: scale, restart_required: false },
                 MenuRow { label: "FPS Limit".into(), value: fps_val, restart_required: false },
                 MenuRow { label: "Output Res".into(), value: format!("{ow}x{oh}"), restart_required: true },
                 MenuRow { label: "Console Profile".into(), value: console.into(), restart_required: true },

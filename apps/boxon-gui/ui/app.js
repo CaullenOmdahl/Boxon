@@ -31,41 +31,37 @@ function inferOverlayProfileMode(cfg) {
   if (!cfg) return "custom";
   const console = cfg.console_profile || "series-x";
   const rt = cfg.rt_enabled ?? true;
-  const scale = Number(cfg.render_scale ?? 1.0);
   const autoScale = cfg.render_scale_auto ?? false;
+  const scale = Number(cfg.render_scale ?? 1.0);
   const present = cfg.present_mode || "mailbox";
   const shadow = cfg.shadow_scale || "native";
   const mip = Number(cfg.mip_drop ?? 0);
   const budget = Number(cfg.streaming_budget_mb ?? 0);
   const fpsNative = Boolean(cfg.fps_title_native ?? false);
-  const fps = Number(cfg.fps_limit ?? 60);
-  if (
-    console === "series-s" &&
+  const sharpen = Number(cfg.sharpen ?? 0);
+  const aniso = cfg.aniso || "off";
+  const upscaler = cfg.upscaler || "auto";
+  const output = cfg.output_resolution || "";
+  // The locked profiles are the console's base hardware spec and nothing else:
+  // the title's own render scale, upscaler, frame pacing, sharpening, anisotropy,
+  // mips, and shadows. Any tuning knob changed from native means Custom.
+  const native =
     rt &&
-    !autoScale &&
-    !fpsNative &&
-    fps === 60 &&
+    fpsNative &&
     present === "mailbox" &&
-    Math.abs(scale - 1.0) < 0.015 &&
     shadow === "native" &&
     mip === 0 &&
-    budget === 0
-  ) {
-    return "series-s";
-  }
-  if (
-    console !== "series-s" &&
-    rt &&
-    !autoScale &&
-    !fpsNative &&
-    fps === 60 &&
-    present === "mailbox" &&
-    Math.abs(scale - 0.67) < 0.015 &&
-    shadow === "native" &&
-    mip === 0 &&
-    budget === 0
-  ) {
-    return "series-x";
+    budget === 0 &&
+    sharpen <= 0.05 &&
+    aniso === "off" &&
+    upscaler === "auto";
+  // Internal render scale and external display output are separate. The game's
+  // FSR DLL measures Quality as a 1.5x upscale (0.67 internal): 1280x720 ->
+  // 1920x1080 on Series S, 2560x1440 -> 3840x2160 on Series X. `max` (4K
+  // internal) is a benchmark preset, not the console's native mode.
+  if (native && !autoScale && Math.abs(scale - 0.67) < 0.015) {
+    if (console === "series-s" && output === "1920x1080") return "series-s";
+    if (console === "series-x" && output === "3840x2160") return "series-x";
   }
   return "custom";
 }
@@ -1366,8 +1362,8 @@ function bindViewHandlers(root) {
 
   // Overlay & Profiles
   const LOCKED_PROFILES = {
-    "series-s": { label: "Series S", console_profile: "series-s", output_resolution: "1920x1080", render_scale: 1.0, rt_enabled: true, fps_limit: 60, fps_title_native: false, present_mode: "mailbox", shadow_scale: "native", mip_drop: 0, streaming_budget_mb: 0 },
-    "series-x": { label: "Series X", console_profile: "series-x", output_resolution: "3840x2160", render_scale: 0.67, rt_enabled: true, fps_limit: 60, fps_title_native: false, present_mode: "mailbox", shadow_scale: "native", mip_drop: 0, streaming_budget_mb: 0 },
+    "series-s": { label: "Series S", console_profile: "series-s", output_resolution: "1920x1080", render_scale_auto: false, render_scale: 0.67, rt_enabled: true, present_mode: "mailbox", shadow_scale: "native", mip_drop: 0, streaming_budget_mb: 0, sharpen: 0, aniso: "off", upscaler: "auto" },
+    "series-x": { label: "Series X", console_profile: "series-x", output_resolution: "3840x2160", render_scale_auto: false, render_scale: 0.67, rt_enabled: true, present_mode: "mailbox", shadow_scale: "native", mip_drop: 0, streaming_budget_mb: 0, sharpen: 0, aniso: "off", upscaler: "auto" },
   };
   root.querySelectorAll("[data-ov-profile-mode]").forEach((btn) => {
     btn.onclick = async () => {
@@ -1385,14 +1381,15 @@ function bindViewHandlers(root) {
       state.config.output_resolution = p.output_resolution;
       state.config.render_scale_auto = false;
       state.config.render_scale = p.render_scale;
+      state.config.fps_title_native = true;
       state.config.rt_enabled = p.rt_enabled;
-      state.config.fps_limit = p.fps_limit;
-      state.config.fps_title_native = p.fps_title_native;
       state.config.present_mode = p.present_mode;
       state.config.shadow_scale = p.shadow_scale;
       state.config.mip_drop = p.mip_drop;
       state.config.streaming_budget_mb = p.streaming_budget_mb;
-      state.config.upscaler = "auto";
+      state.config.sharpen = p.sharpen;
+      state.config.aniso = p.aniso;
+      state.config.upscaler = p.upscaler;
       try {
         state.hardware = await invoke("save_config", { cfg: state.config });
         render();

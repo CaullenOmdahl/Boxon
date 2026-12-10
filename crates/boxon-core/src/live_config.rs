@@ -162,6 +162,9 @@ pub fn frame_interval_override() -> Option<(u64, u64)> {
 pub struct OverlayDefaults {
     pub output_resolution: Option<(u32, u32)>,
     pub console_profile: Option<String>,
+    /// `series-s` / `series-x` when the launcher wrote a locked native profile,
+    /// `custom` otherwise. `None` for an older or hand-written file.
+    pub profile_mode: Option<String>,
     pub render_scale: Option<f32>,
     pub fps_limit: Option<u32>,
     pub fps_limit_native: bool,
@@ -226,6 +229,12 @@ pub fn parse_overlay_conf(text: &str) -> OverlayDefaults {
                 let lower = v.to_ascii_lowercase();
                 if matches!(lower.as_str(), "series-s" | "series-x") {
                     out.console_profile = Some(lower);
+                }
+            }
+            "profile_mode" => {
+                let lower = v.to_ascii_lowercase();
+                if matches!(lower.as_str(), "series-s" | "series-x" | "custom") {
+                    out.profile_mode = Some(lower);
                 }
             }
             "render_scale" => {
@@ -683,6 +692,22 @@ fps_limit = 60
         assert_eq!(d.render_scale, Some(0.75));
         assert_eq!(d.fps_limit, Some(60));
         assert_eq!(parse_overlay_conf("fps_limit = uncapped").fps_limit, Some(0));
+    }
+
+    #[test]
+    fn parses_locked_profile_mode_and_auto_render_scale() {
+        let d = parse_overlay_conf(
+            "console_profile = series-s\nprofile_mode = series-s\nrender_scale = auto\nfps_limit = native\n",
+        );
+        assert_eq!(d.console_profile.as_deref(), Some("series-s"));
+        assert_eq!(d.profile_mode.as_deref(), Some("series-s"));
+        assert_eq!(d.render_scale, None);
+        assert!(d.fps_limit_native);
+        assert_eq!(
+            parse_overlay_conf("profile_mode = CUSTOM").profile_mode.as_deref(),
+            Some("custom")
+        );
+        assert_eq!(parse_overlay_conf("profile_mode = nonsense").profile_mode, None);
     }
 
     #[test]

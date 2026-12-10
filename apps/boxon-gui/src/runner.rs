@@ -959,6 +959,9 @@ impl LaunchPlan {
             ("BOXON_CONSOLE".to_owned(), console.to_owned()),
             ("BOXON_FPS_LIMIT".to_owned(), fps_limit_env),
         ];
+        if let Some(profile) = cfg.locked_profile() {
+            base_env.push(("BOXON_PROFILE_MODE".to_owned(), profile.to_owned()));
+        }
         if is_pw {
             if cfg.upscaler.eq_ignore_ascii_case("fsr") {
                 base_env.push(("BOXON_UPSCALER".to_owned(), "7".to_owned()));
@@ -2277,6 +2280,73 @@ INVALID_LINE
             assert_eq!(env_get("BOXON_VRAM_TILES_MB"), None);
             assert_eq!(env_get("BOXON_AMBIENT_SPECULAR"), None);
         }
+    }
+
+    #[test]
+    fn locked_series_profiles_export_native_pacing_and_safe_scale() {
+        let rt = RuntimePaths {
+            boxon_bin: PathBuf::from("/home/user/.cache/boxon-vulkan/bin/boxon-release.exe"),
+            host_boxon_bin: None,
+            vk_store_bin: None,
+            runner_bin: Some(PathBuf::from("proton")),
+            umem_so: None,
+            compat_data_path: Some(PathBuf::from("/tmp/compat-data")),
+            compat_client_path: None,
+        };
+        for (console, output) in [("series-s", "1920x1080"), ("series-x", "3840x2160")] {
+            let global = crate::config::GlobalConfig {
+                console_profile: console.to_owned(),
+                output_resolution: output.to_owned(),
+                present_mode: "mailbox".to_owned(),
+                render_scale_auto: false,
+                render_scale: 0.67,
+                fps_title_native: true,
+                sharpen: 0.0,
+                aniso: "off".to_owned(),
+                upscaler: "auto".to_owned(),
+                ..Default::default()
+            };
+            let cfg = EffectiveConfig::resolve(&global, None);
+            assert_eq!(cfg.locked_profile(), Some(console));
+            let plan =
+                LaunchPlan::build_warm_and_run_commands(&rt, Path::new("app.exe"), None, &cfg);
+            let env_get = |key: &str| -> Option<String> {
+                plan.env
+                    .iter()
+                    .find(|(k, _)| k == key)
+                    .map(|(_, v)| v.clone())
+            };
+            assert_eq!(env_get("BOXON_PROFILE_MODE").as_deref(), Some(console));
+            assert_eq!(env_get("BOXON_FPS_LIMIT").as_deref(), Some("native"));
+            assert_eq!(
+                env_get("BOXON_FRAME_INTERVAL_MS").as_deref(),
+                Some("native")
+            );
+            assert_eq!(env_get("BOXON_RENDER_SCALE").as_deref(), Some("0.67"));
+            assert_eq!(env_get("VKB_UPSCALER"), None);
+        }
+
+        // Custom still exports an explicit render scale and frame cap.
+        let custom = crate::config::GlobalConfig {
+            present_mode: "mailbox".to_owned(),
+            render_scale_auto: false,
+            render_scale: 0.75,
+            fps_title_native: false,
+            fps_limit: 30,
+            ..Default::default()
+        };
+        let cfg = EffectiveConfig::resolve(&custom, None);
+        assert_eq!(cfg.locked_profile(), None);
+        let plan = LaunchPlan::build_warm_and_run_commands(&rt, Path::new("app.exe"), None, &cfg);
+        let env_get = |key: &str| -> Option<String> {
+            plan.env
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(env_get("BOXON_PROFILE_MODE"), None);
+        assert_eq!(env_get("BOXON_RENDER_SCALE").as_deref(), Some("0.75"));
+        assert_eq!(env_get("BOXON_FPS_LIMIT").as_deref(), Some("30"));
     }
 
     #[test]

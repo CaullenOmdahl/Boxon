@@ -113,16 +113,17 @@ pub(crate) fn find_fsr_library(path: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Applies subtle default RCAS sharpening (`0.25`) when enlarging unless the user set sharpening.
+/// RCAS sharpening for the present pass: only what the user asked for.
+///
+/// An enlargement used to add a default `0.25` RCAS pass. Scarlett's display
+/// scaler adds no sharpening of its own, and on a 1080p Series S frame shown
+/// on a 1440p/4K display that pass exaggerated stair-stepping and thin-edge
+/// shimmer, so an unset (`0.0`) sharpen now stays off (#246). `enlarge` is
+/// kept in the signature for the call site's clarity; it no longer implies a
+/// default.
 #[inline]
-pub(crate) fn default_rcas_sharpness(enlarge: bool, user_sharpen: f32) -> f32 {
-    if user_sharpen > 0.0 {
-        user_sharpen
-    } else if enlarge {
-        0.25
-    } else {
-        0.0
-    }
+pub(crate) fn default_rcas_sharpness(_enlarge: bool, user_sharpen: f32) -> f32 {
+    user_sharpen.clamp(0.0, 1.0)
 }
 
 #[cfg(test)]
@@ -163,8 +164,8 @@ mod tests {
         assert_eq!(find_fsr_library(&dir), Some(lib));
         let _ = std::fs::remove_dir_all(&dir);
 
-        assert_eq!(default_rcas_sharpness(true, 0.0), 0.25);
-        assert_eq!(default_rcas_sharpness(true, 0.7), 0.7);
+        assert_eq!(default_rcas_sharpness(true, 0.0), 0.0);
         assert_eq!(default_rcas_sharpness(false, 0.0), 0.0);
+        assert_eq!(default_rcas_sharpness(true, 0.7), 0.7);
     }
 }
