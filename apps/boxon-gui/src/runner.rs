@@ -203,6 +203,15 @@ fn preferred_win_names(diagnostic: bool) -> &'static [&'static str] {
     }
 }
 
+// INVARIANT: System package directories (`/usr/lib/boxon`, `/usr/local/lib/boxon`) are always
+// appended AFTER `BOXON_BIN_DIR`, `$XDG_CACHE_HOME/boxon-vulkan/bin`, `$HOME/.cache/boxon-vulkan/bin`,
+// and local cargo target directories so developer builds always override system-installed packages.
+#[cfg(unix)]
+fn push_unix_system_lib_dirs(dirs: &mut Vec<PathBuf>) {
+    dirs.push(PathBuf::from("/usr/lib/boxon"));
+    dirs.push(PathBuf::from("/usr/local/lib/boxon"));
+}
+
 fn find_windows_boxon_on_unix(searched: &mut Vec<PathBuf>, diagnostic: bool) -> Option<PathBuf> {
     let win_names = preferred_win_names(diagnostic);
     if let Some(found) = find_sibling_boxon(win_names, searched) {
@@ -246,6 +255,9 @@ fn find_windows_boxon_on_unix(searched: &mut Vec<PathBuf>, diagnostic: bool) -> 
         dirs.push(target_dir.join("x86_64-pc-windows-msvc/release"));
         dirs.push(target_dir.join("x86_64-pc-windows-msvc/diag"));
     }
+
+    #[cfg(unix)]
+    push_unix_system_lib_dirs(&mut dirs);
 
     let path_names = if diagnostic {
         &["boxon-diag.exe", "boxon.exe", "boxon-release.exe"][..]
@@ -343,6 +355,8 @@ fn find_umem_so(boxon_bin: &Path) -> Option<PathBuf> {
         dirs.push(home.join(".cache/boxon-vulkan/bin"));
         dirs.push(home.join(".cache/cargo-target/boxon-wine/release"));
     }
+    #[cfg(unix)]
+    push_unix_system_lib_dirs(&mut dirs);
     for dir in dirs {
         let cand = dir.join("libvkback_unix.so");
         if cand.is_file() {
@@ -373,6 +387,8 @@ fn find_vk_store(boxon_bin: &Path) -> Option<PathBuf> {
         dirs.push(home.join(".cache/boxon-vulkan/bin"));
         dirs.push(home.join(".cache/cargo-target/boxon-greenfield/release"));
     }
+    #[cfg(unix)]
+    push_unix_system_lib_dirs(&mut dirs);
     for dir in dirs {
         let cand = dir.join(bin_name);
         if cand.is_file() {
@@ -2177,6 +2193,21 @@ INVALID_LINE
             started.elapsed() < Duration::from_secs(3),
             "stop took too long: {:?}",
             started.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_system_lib_dirs_fall_back_after_dev_dirs() {
+        let mut dirs = vec![PathBuf::from("/tmp/dev-bin")];
+        push_unix_system_lib_dirs(&mut dirs);
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from("/tmp/dev-bin"),
+                PathBuf::from("/usr/lib/boxon"),
+                PathBuf::from("/usr/local/lib/boxon"),
+            ]
         );
     }
 }

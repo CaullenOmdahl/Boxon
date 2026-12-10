@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Boxon
+Comment=Custom Xbox Series X|S Software Runtime
+Exec=/usr/bin/boxon-gui
+Icon=boxon
+Terminal=false
+Categories=Game;Emulator;

@@ -406,3 +406,18 @@ fn preload_skips_missing_db_and_usable_hits_memory_without_rw_open() {
     std::fs::set_permissions(&ro_db, std::fs::Permissions::from_mode(0o644)).unwrap();
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[cfg(unix)]
+#[test]
+fn tool_candidates_checks_user_dirs_before_system_lib_dirs() {
+    let xdg = Path::new("/tmp/xdg-data");
+    let home = Path::new("/tmp/home");
+    let dirs = super::tool_candidates(Some(xdg), Some(home));
+    let cache_idx = dirs.iter().position(|p| p == &home.join(".cache/boxon-vulkan/bin")).unwrap();
+    let xdg_idx = dirs.iter().position(|p| p == &xdg.join("boxon/vkback")).unwrap();
+    let sys_idx = dirs.iter().position(|p| p == Path::new("/usr/lib/boxon")).unwrap();
+    let local_sys_idx = dirs.iter().position(|p| p == Path::new("/usr/local/lib/boxon")).unwrap();
+    assert!(cache_idx < xdg_idx);
+    assert!(xdg_idx < sys_idx);
+    assert!(sys_idx < local_sys_idx);
+}
