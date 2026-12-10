@@ -540,6 +540,66 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
         self.out.indirects += 1;
     }
 
+    /// Clamps an indirect `DispatchMeshX` record in the existing clamp prologue and draws the
+    /// clamped copy from scratch (`#170`). The title's record is never read on the CPU.
+    fn record_mesh_indirect(&mut self, loc: umem::GpuLocation, at: u64) {
+        let Some((sbuf, _, saddr)) = self.snap.scratch else {
+            self.fail("indirect DispatchMeshX without a clamp scratch buffer (dropped)", format!("{at:#x}"));
+            return;
+        };
+        let off = (self.scratch_cur % SCRATCH_SLOTS) * 32;
+        self.scratch_cur += 1;
+        let tag_n = self.scratch_cur;
+        self.out.clamp_tags.push((tag_n, self.rec.cur_pipeline));
+        let mut pc = [0u8; 32];
+        pc[..8].copy_from_slice(&loc.device_address.to_le_bytes());
+        pc[8..16].copy_from_slice(&(saddr + off).to_le_bytes());
+        pc[16..20].copy_from_slice(&3u32.to_le_bytes());
+        pc[20..24].copy_from_slice(&(tag_n as u32).to_le_bytes());
+        let overlaps_uav = self.ws.pro_root_uavs.iter().any(|&u| u >= at && u < at.saturating_add(12));
+        if self.clamp_pro_idx.is_some() && overlaps_uav {
+            self.close_clamps();
+            self.end_pass();
+            let b = vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::ALL_GRAPHICS)
+                .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .dst_access_mask(vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE);
+            self.cur_tape().mem_barrier2(b);
+            self.out.sync.barriers += 1;
+        }
+        if self.clamp_pro_idx.is_none() {
+            self.end_pass();
+            let (pro_idx, _) = self.open_local_cb();
+            if self.snap.debug_labels {
+                self.out.cbs[pro_idx].push_bytes(c"sync: clamp_prologue".to_bytes_with_nul(), |at, len| Op::BeginLabel {
+                    at,
+                    len,
+                    color: [0.95, 0.55, 0.15, 1.0],
+                });
+            }
+            let clamp_pipe = self.snap.clamp.0;
+            self.out.cbs[pro_idx].push(Op::BindPipeline(vk::PipelineBindPoint::COMPUTE, clamp_pipe));
+            let (body_idx, body_cb) = self.open_local_cb();
+            self.cur_cb_idx = body_idx;
+            self.local_cb = body_cb;
+            self.bound.0 = vk::CommandBuffer::null();
+            self.clamp_pro_idx = Some(pro_idx);
+            self.ws.pro_root_uavs.clear();
+            self.out.sync.clamp_prologues += 1;
+        }
+        self.ws.epoch_clamps.push(pc);
+        self.out.sync.clamps += 1;
+        self.out.dirty = true;
+        self.draw_call(crate::mesh_x_indirect(umem::GpuLocation {
+            buffer: sbuf,
+            offset: off,
+            device_address: 0,
+            remaining: 12,
+        }));
+        self.out.indirects += 1;
+    }
+
     fn write_label(&mut self, address: u64, value: u64, bits: u8) {
         let n: u64 = if bits == 64 { 8 } else { 4 };
         let bytes = value.to_le_bytes();
@@ -691,7 +751,7 @@ impl super::super::cmdstream::FastCmdVisitor for WorkerVisitor<'_, '_, '_> {
         if loc.remaining < 12 {
             return;
         }
-        self.w.draw_call(crate::mesh_x_indirect(loc));
+        self.w.record_mesh_indirect(loc, indirect);
     }
     #[inline]
     fn execute_indirect(&mut self, sig: u64, max: u32, args: u64, off: u64, cnt: u64, coff: u64) {

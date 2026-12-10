@@ -274,7 +274,7 @@ impl Backend for VulkanBackend {
             return;
         }
         self.res.pins.pin_transient(indirect, 12);
-        self.draw_call(crate::mesh_x_indirect(loc));
+        self.record_mesh_indirect(loc, indirect);
     }
 
     /// `DispatchMesh(x, y, z)`: the title's mesh programs are one-dimensional and take `x` groups only,
@@ -808,4 +808,65 @@ impl VulkanBackend {
             }
         }
     }
+}
+
+impl VulkanBackend {
+    /// Clamps an indirect `DispatchMeshX` record in the existing clamp prologue and draws the
+    /// clamped copy from scratch (`#170`). The title's record is never read on the CPU.
+    fn record_mesh_indirect(&mut self, loc: umem::GpuLocation, at: u64) {
+        let Some(cb) = self.sync.cb else { return };
+        let Some((sbuf, saddr)) = self.pipes.scratch.as_ref().map(|s| (s.buf, s.addr)) else {
+            self.fail("indirect DispatchMeshX without a clamp scratch buffer (dropped)", || format!("{at:#x}"));
+            return;
+        };
+        let off = (self.pipes.scratch_next % SCRATCH_SLOTS) * 32;
+        self.pipes.scratch_next += 1;
+        let mut pc = [0u8; 32];
+        pc[..8].copy_from_slice(&loc.device_address.to_le_bytes());
+        pc[8..16].copy_from_slice(&(saddr + off).to_le_bytes());
+        pc[16..20].copy_from_slice(&3u32.to_le_bytes());
+        let tag = self.pipes.clamp_tags.tag(self.pipes.scratch_next, self.rec.cur_pipeline, self.present_no);
+        pc[20..24].copy_from_slice(&tag.to_le_bytes());
+        if self.marks_on {
+            self.prof_tags.record_indirect(3, false);
+        }
+        if self.marks_on && self.prof_indirect.len() < MK_CAP as usize {
+            self.prof_indirect.push((self.rec.cur_pipeline, off, 3));
+        }
+        if self.sync.precise && !self.sync.direct {
+            self.sync.epoch_clamps.push(pc);
+        } else if self.sync.direct {
+            let overlaps_uav = self.sync.clamp_pro.is_some() && self.pro_uav_overlaps(at, 12, None);
+            let at_risk = overlaps_uav && !self.sync.epoch_copies.is_empty();
+            if at_risk {
+                let p = self.rec.cur_pipeline;
+                self.note("indirect DispatchMeshX clamped in its epoch's prologue after shader writes", || format!("pipeline {p:#x}"));
+            }
+            let (pro, inline) = self.split_clamp_prologue(cb, overlaps_uav);
+            self.record_clamp(pro, inline, &pc);
+            self.sync.sync_stats.clamps += 1;
+        } else {
+            unsafe {
+                self.vk.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipes.clamp.0);
+                self.vk.cmd_push_constants(cb, self.pipes.clamp.1, vk::ShaderStageFlags::COMPUTE, 0, &pc);
+                self.vk.cmd_dispatch(cb, 1, 1, 1);
+            }
+            self.sync.bound.0 = vk::CommandBuffer::null();
+        }
+        self.sync.dirty = true;
+        if !self.sync.batch {
+            self.sync_op(|| "clamp".to_string());
+            if self.sync.cb.is_none() {
+                return;
+            }
+        }
+        self.draw_call(crate::mesh_x_indirect(umem::GpuLocation {
+            buffer: sbuf,
+            offset: off,
+            device_address: 0,
+            remaining: 12,
+        }));
+        self.indirects += 1;
+    }
+
 }
