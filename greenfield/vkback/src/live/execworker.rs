@@ -603,6 +603,279 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
     }
 }
 
+struct WorkerVisitor<'a, 'b, 'c> {
+    w: &'c mut WorkerCtx<'a, 'b>,
+    targets: &'c [PreTargetCall],
+    clears: &'c [PreClearCall],
+    tex_copies: &'c [PreparedTexCopy],
+    call_idx: u32,
+}
+
+impl super::super::cmdstream::FastCmdVisitor for WorkerVisitor<'_, '_, '_> {
+    const ROOT_CONST_CAP: usize = 128;
+    const ALLOW_OVERSIZED_SLICES: bool = true;
+
+    fn list_reset(&mut self, _allocator: u64, _pipeline: u64) {
+        unreachable!("filtered in Stage 1");
+    }
+    fn list_close(&mut self) {
+        unreachable!("filtered in Stage 1");
+    }
+    #[inline]
+    fn draw(&mut self, vertex_count: u32, instance_count: u32, start_vertex: u32, start_instance: u32) {
+        self.w.draw_call(DrawCall::Draw {
+            vertex_count,
+            instance_count,
+            start_vertex,
+            start_instance,
+        });
+    }
+    #[inline]
+    fn draw_indexed(
+        &mut self,
+        index_count: u32,
+        instance_count: u32,
+        start_index: u32,
+        base_vertex: i32,
+        start_instance: u32,
+    ) {
+        self.w.draw_call(DrawCall::Indexed {
+            index_count,
+            instance_count,
+            start_index,
+            base_vertex,
+            start_instance,
+        });
+    }
+    #[inline]
+    fn dispatch(&mut self, x: u32, y: u32, z: u32) {
+        self.w.dispatch_call(Some((x, y, z)), None);
+    }
+    #[inline]
+    fn dispatch_x(&mut self, x: u32, y: u32, z: u32, flags: u32) {
+        if flags & 0x20 != 0 {
+            self.w.rec.counted_threads = Some([x, y, z]);
+        }
+        self.w.dispatch_call(Some((x, y, z)), None);
+        self.w.rec.counted_threads = None;
+    }
+    fn dispatch_x_short(&mut self, _len: usize) {
+        unreachable!("filtered in Stage 1");
+    }
+    #[inline]
+    fn dispatch_mesh(&mut self, x: u32, y: u32, z: u32) {
+        if y != 1 || z != 1 {
+            self.w.fail("mesh dispatch with y or z groups not 1 (run as x, 1, 1)", format!("{x} {y} {z}"));
+        }
+        self.w.draw_call(DrawCall::Mesh { x, y: 1, z: 1 });
+    }
+    #[inline]
+    fn dispatch_mesh_x(&mut self, groups: u32, _flags: u64, indirect: u64, _payload: u64) {
+        if indirect != 0 {
+            self.w.fail("indirect DispatchMeshX dropped (as on the D3D12 path)", format!("{indirect:#x}"));
+        } else {
+            self.w.draw_call(DrawCall::Mesh { x: groups, y: 1, z: 1 });
+        }
+    }
+    #[inline]
+    fn execute_indirect(&mut self, sig: u64, max: u32, args: u64, off: u64, cnt: u64, coff: u64) {
+        self.w.execute_indirect(sig, max, args, off, cnt, coff);
+    }
+    #[inline]
+    fn set_pipeline(&mut self, p: u64) {
+        self.w.rec.cur_pipeline = p;
+    }
+    #[inline]
+    fn set_root_table(&mut self, stage: Stage, slot: u32, handle: u64) {
+        self.w.rec.set_root_table(stage, slot, handle);
+    }
+    #[inline]
+    fn set_root_constants(&mut self, stage: Stage, slot: u32, offset: u32, values: &[u32]) {
+        self.w.rec.set_root_constants(stage, slot, offset, values);
+    }
+    #[inline]
+    fn set_root_view(&mut self, stage: Stage, slot: u32, address: u64) {
+        self.w.rec.set_root_view(stage, slot, address);
+    }
+    #[inline]
+    fn set_topology(&mut self, topology: u32) {
+        self.w.rec.topology = topology;
+    }
+    #[inline]
+    fn set_stencil_ref(&mut self, value: u32) {
+        self.w.rec.list_state.stencil_ref = value;
+    }
+    #[inline]
+    fn set_depth_bounds(&mut self, min: f32, max: f32) {
+        self.w.out.pstate.set_bounds(min, max);
+        self.w.rec.list_state.depth_bounds = [min, max];
+    }
+    #[inline]
+    fn set_blend_factor(&mut self, factor: Option<[f32; 4]>) {
+        self.w.rec.list_state.blend_constants = factor.unwrap_or([1.0; 4]);
+    }
+    #[inline]
+    fn set_index_buffer(&mut self, view: Option<IndexView>) {
+        self.w.rec.index_view = view;
+    }
+    #[inline]
+    fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
+        for (i, &v) in views.iter().enumerate() {
+            if let Some(s) = self.w.rec.vertex_views.get_mut(start as usize + i) {
+                *s = Some(v);
+            }
+        }
+    }
+    #[inline]
+    fn set_viewports(&mut self, viewports: &[Viewport]) {
+        self.w.rec.viewports.clear();
+        self.w.rec.viewports.extend_from_slice(viewports);
+    }
+    #[inline]
+    fn set_scissors(&mut self, scissors: &[Rect]) {
+        self.w.rec.scissors.clear();
+        self.w.rec.scissors.extend_from_slice(scissors);
+    }
+    #[inline]
+    fn set_heaps(&mut self, heaps: &[u64]) {
+        self.w.rec.bound_heaps.clear();
+        self.w.rec.bound_heaps.extend_from_slice(heaps);
+        self.w.cur_view_heap_origin = self
+            .w
+            .rec
+            .bound_heaps
+            .iter()
+            .filter_map(|i| self.w.snap.heaps.get(i))
+            .find(|x| x.kind == 0)
+            .map(|x| x.view_origin());
+    }
+    #[inline]
+    fn set_targets(&mut self, _wt: super::super::cmdstream::WireTargets<'_>) {
+        let pt = &self.targets[self.w.target_cursor];
+        debug_assert_eq!(pt.call_idx, self.call_idx);
+        self.w.target_cursor += 1;
+        let n = pt.n_rts as usize;
+        self.w.rec.targets.clear();
+        self.w.rec.targets.extend_from_slice(&pt.rts[..n]);
+        self.w.cur_rt_views = pt.rt_views;
+        self.w.cur_rt_fmts = pt.rt_fmts;
+        let depth = pt.depth.map(|(d, _)| d);
+        let ro = depth.as_ref().and_then(|d| d.desc).map_or((false, false), |dw| viewdesc::dsv_read_only(&dw));
+        self.w.rec.list_state.dsv_read_only = ro;
+        self.w.rec.depth_target = depth;
+        self.w.cur_depth_att = pt.depth.map(|(_, att)| att);
+        self.w.cur_depth_fmt = pt.depth_fmt;
+    }
+    #[inline]
+    fn barrier(&mut self, barriers: &[ResBarrier]) {
+        self.w.out.sync.title_barriers += 1;
+        if barriers.iter().any(|&x| crate::sync::res_barrier_needed(x, self.w.snap.skip_rr)) {
+            self.w.need_barrier = true;
+            self.w.war_barrier = None;
+        } else {
+            self.w.out.sync.title_barriers_skipped += 1;
+        }
+    }
+    #[inline]
+    fn barrier_groups_ptr(&mut self, _count: u32) -> bool {
+        self.w.need_barrier = true;
+        self.w.war_barrier = None;
+        self.w.out.sync.title_barriers += 1;
+        true
+    }
+    #[inline]
+    fn barrier_groups_full(&mut self, args: &[u8]) {
+        // INVARIANT (#227): Classify raw wire groups with zero heap allocation identically
+        // to `cmdstream.rs::barrier_groups_full` + `liststage.rs`.
+        self.w.out.sync.title_barriers += 1;
+        if !self.w.snap.skip_rr {
+            self.w.need_barrier = true;
+            self.w.war_barrier = None;
+        } else {
+            match crate::sync::classify_ebarrier_groups_raw(args) {
+                crate::sync::EBarrierNeed::None => {
+                    self.w.out.sync.title_barriers_skipped += 1;
+                }
+                crate::sync::EBarrierNeed::WarOnly { src, dst } => {
+                    if !self.w.need_barrier {
+                        crate::sync::merge_war(&mut self.w.war_barrier, src, dst);
+                    }
+                }
+                crate::sync::EBarrierNeed::Memory => {
+                    self.w.need_barrier = true;
+                    self.w.war_barrier = None;
+                }
+            }
+        }
+    }
+    #[inline]
+    fn sync(&mut self, _a: u32, _b: u32, _c: u64, _d: u64) {
+        self.w.need_barrier = true;
+        self.w.war_barrier = None;
+        self.w.out.sync.title_syncs += 1;
+    }
+    #[inline]
+    fn clear_rtv(&mut self, _handle: u64, color: [f32; 4], rects: &[Rect]) {
+        let pc = &self.clears[self.w.clear_cursor];
+        debug_assert_eq!(pc.call_idx, self.call_idx);
+        self.w.clear_cursor += 1;
+        self.w.clear_color(pc, color, rects);
+    }
+    #[inline]
+    fn clear_dsv(&mut self, _handle: u64, flags: u32, depth: f32, stencil: u8, rects: &[Rect]) {
+        let pc = &self.clears[self.w.clear_cursor];
+        debug_assert_eq!(pc.call_idx, self.call_idx);
+        self.w.clear_cursor += 1;
+        self.w.clear_depth(pc, flags, depth, stencil, rects);
+    }
+    #[inline]
+    fn copy_buffer_region(&mut self, dst: u64, dst_offset: u64, src: u64, src_offset: u64, len: u64) {
+        let (db, sb) = (self.w.snap.buffers[&dst].0, self.w.snap.buffers[&src].0);
+        self.w.copy_memory_range(db + dst_offset, sb + src_offset, len);
+    }
+    #[inline]
+    fn copy_resource(&mut self, dst: u64, src: u64) {
+        self.w.copy_resource(dst, src);
+    }
+    #[inline]
+    fn copy_texture_region(&mut self, _args: &[u8]) -> bool {
+        let pc = &self.tex_copies[self.w.tex_copy_cursor];
+        debug_assert_eq!(pc.call_idx(), self.call_idx);
+        self.w.tex_copy_cursor += 1;
+        self.w.copy_texture_region(pc);
+        true
+    }
+    #[inline]
+    fn resolve(&mut self, _dst: u64, _dst_sub: u32, _src: u64, _src_sub: u32, _format: u32) {
+        let pc = &self.tex_copies[self.w.tex_copy_cursor];
+        debug_assert_eq!(pc.call_idx(), self.call_idx);
+        self.w.tex_copy_cursor += 1;
+        self.w.copy_texture_region(pc);
+    }
+    #[inline]
+    fn resolve_queries(&mut self, _heap: u64, kind: u32, _first: u32, count: u32, buffer: u64, offset: u64) {
+        self.w.resolve_query_data(kind, count, buffer, offset);
+    }
+    #[inline]
+    fn copy_memory(&mut self, dst: u64, src: u64, len: u64, _flags: u32) {
+        self.w.copy_memory_range(dst, src, len);
+    }
+    #[inline]
+    fn write32(&mut self, address: u64, value: u32, _a: u32, _b: u32) {
+        self.w.write_label(address, u64::from(value), 32);
+    }
+    #[inline]
+    fn write64(&mut self, address: u64, value: u64, _a: u32, flags: u32) {
+        self.w.write_label(address, super::super::cmdstream::write64_value(value, flags), 64);
+    }
+    #[inline]
+    fn wait_value(&mut self, _address: u64, _op: u32, _value: u64, _bits: u8) {}
+    #[inline]
+    fn query_mark(&mut self, _heap: u64, _a: u32, _b: u32) {}
+    #[inline]
+    fn allocate_upload(&mut self, _size: u64, _alignment: u64, _address: u64) {}
+}
+
 pub(super) fn record_one_list(
     snap: &BackendSnap<'_>,
     spec: &TaskSpec<'_>,
@@ -673,302 +946,24 @@ pub(super) fn record_one_list(
     }
 
     let end = spec.calls.len() - 1;
+    let mut visitor = WorkerVisitor {
+        w: &mut w,
+        targets,
+        clears,
+        tex_copies,
+        call_idx: 0,
+    };
     for (idx, c) in spec.calls[1..end].iter().enumerate() {
         let call_idx = (idx + 1) as u32;
-        if w.exact_cursor < exact_reads.len() {
-            w.queue_exact_until(exact_reads, call_idx);
+        if visitor.w.exact_cursor < exact_reads.len() {
+            visitor.w.queue_exact_until(exact_reads, call_idx);
         }
-        w.out.ev_calls += 1;
+        visitor.w.out.ev_calls += 1;
+        visitor.call_idx = call_idx;
         let e = Entry::from_u16(c.entry).expect("validated in Stage 1");
-        let mut a = frame::rd::Rd::new(super::liststage::args_of(spec.args_buf, c));
-        match e {
-            Entry::Draw => w.draw_call(DrawCall::Draw {
-                vertex_count: a.u32(),
-                instance_count: a.u32(),
-                start_vertex: a.u32(),
-                start_instance: a.u32(),
-            }),
-            Entry::DrawIndexed => w.draw_call(DrawCall::Indexed {
-                index_count: a.u32(),
-                instance_count: a.u32(),
-                start_index: a.u32(),
-                base_vertex: a.i32(),
-                start_instance: a.u32(),
-            }),
-            Entry::Dispatch => {
-                let (x, y, z) = (a.u32(), a.u32(), a.u32());
-                w.dispatch_call(Some((x, y, z)), None);
-            }
-            Entry::DispatchX => {
-                let raw = a.bytes().unwrap_or(&[]);
-                let word = |i: usize| u32::from_le_bytes(raw[4 * i..4 * i + 4].try_into().unwrap());
-                let (x, y, z, flags) = (word(0), word(1), word(2), word(3));
-                if flags & 0x20 != 0 {
-                    w.rec.counted_threads = Some([x, y, z]);
-                }
-                w.dispatch_call(Some((x, y, z)), None);
-                w.rec.counted_threads = None;
-            }
-            Entry::DispatchMesh => {
-                let (x, y, z) = (a.u32(), a.u32(), a.u32());
-                if y != 1 || z != 1 {
-                    w.fail("mesh dispatch with y or z groups not 1 (run as x, 1, 1)", format!("{x} {y} {z}"));
-                }
-                w.draw_call(DrawCall::Mesh { x, y: 1, z: 1 });
-            }
-            Entry::DispatchMeshX => {
-                let (groups, _flags, indirect, _payload) = (a.u32(), a.u64(), a.u64(), a.u64());
-                if indirect != 0 {
-                    w.fail("indirect DispatchMeshX dropped (as on the D3D12 path)", format!("{indirect:#x}"));
-                } else {
-                    w.draw_call(DrawCall::Mesh { x: groups, y: 1, z: 1 });
-                }
-            }
-            Entry::ExecuteIndirect => {
-                let (sig, max, args, off, cnt, coff) = (a.u64(), a.u32(), a.u64(), a.u64(), a.u64(), a.u64());
-                w.execute_indirect(sig, max, args, off, cnt, coff);
-            }
-            Entry::SetPipeline => {
-                w.rec.cur_pipeline = a.u64();
-            }
-            Entry::GraphicsTable => w.rec.set_root_table(Stage::Graphics, a.u32(), a.u64()),
-            Entry::ComputeTable => w.rec.set_root_table(Stage::Compute, a.u32(), a.u64()),
-            Entry::GraphicsConstant => {
-                let (slot, value, offset) = (a.u32(), a.u32(), a.u32());
-                w.rec.set_root_constants(Stage::Graphics, slot, offset, &[value]);
-            }
-            Entry::ComputeConstant => {
-                let (slot, value, offset) = (a.u32(), a.u32(), a.u32());
-                w.rec.set_root_constants(Stage::Compute, slot, offset, &[value]);
-            }
-            Entry::GraphicsConstants | Entry::ComputeConstants => {
-                let stage = if e == Entry::ComputeConstants { Stage::Compute } else { Stage::Graphics };
-                let (slot, count) = (a.u32(), a.u32());
-                let values = a.bytes().unwrap_or(&[]);
-                let offset = a.u32();
-                let n = (count as usize).min(values.len() / 4);
-                let mut buf = [0u32; 128];
-                for (dst, chunk) in buf[..n].iter_mut().zip(values.chunks_exact(4)) {
-                    *dst = u32::from_le_bytes(chunk.try_into().unwrap());
-                }
-                w.rec.set_root_constants(stage, slot, offset, &buf[..n]);
-            }
-            Entry::GraphicsView => w.rec.set_root_view(Stage::Graphics, a.u32(), a.u64()),
-            Entry::ComputeView => w.rec.set_root_view(Stage::Compute, a.u32(), a.u64()),
-            Entry::Topology => {
-                w.rec.topology = a.u32();
-            }
-            Entry::StencilRef => {
-                w.rec.list_state.stencil_ref = a.u32();
-            }
-            Entry::DepthBounds => {
-                let (min, max) = (a.f32(), a.f32());
-                w.out.pstate.set_bounds(min, max);
-                w.rec.list_state.depth_bounds = [min, max];
-            }
-            Entry::BlendFactor => {
-                let f = a.bytes().filter(|b| b.len() >= 16).map(|b| [
-                    frame::rd::f32_at(b, 0),
-                    frame::rd::f32_at(b, 4),
-                    frame::rd::f32_at(b, 8),
-                    frame::rd::f32_at(b, 12),
-                ]);
-                w.rec.list_state.blend_constants = f.unwrap_or([1.0; 4]);
-            }
-            Entry::IndexBuffer => {
-                w.rec.index_view = a.bytes().and_then(IndexView::parse);
-            }
-            Entry::VertexBuffers => {
-                let (start, _count) = (a.u32(), a.u32());
-                let b = a.bytes().unwrap_or(&[]);
-                let n = b.len() / VertexView::SIZE;
-                for (i, chunk) in b.chunks_exact(VertexView::SIZE).take(n).enumerate() {
-                    if let Some(s) = w.rec.vertex_views.get_mut(start as usize + i) {
-                        *s = Some(VertexView::parse_one(chunk));
-                    }
-                }
-            }
-            Entry::Viewports => {
-                let _n = a.u32();
-                let b = a.bytes().unwrap_or(&[]);
-                w.rec.viewports.clear();
-                for chunk in b.chunks_exact(Viewport::SIZE) {
-                    w.rec.viewports.push(Viewport::parse_one(chunk));
-                }
-            }
-            Entry::Scissors => {
-                let _n = a.u32();
-                let b = a.bytes().unwrap_or(&[]);
-                w.rec.scissors.clear();
-                for chunk in b.chunks_exact(Rect::SIZE) {
-                    w.rec.scissors.push(Rect::parse_one(chunk));
-                }
-            }
-            Entry::Heaps => {
-                let _n = a.u32();
-                let b = a.bytes().unwrap_or(&[]);
-                w.rec.bound_heaps.clear();
-                for chunk in b.chunks_exact(8) {
-                    w.rec.bound_heaps.push(u64::from_le_bytes(chunk.try_into().unwrap()));
-                }
-                w.cur_view_heap_origin = w
-                    .rec
-                    .bound_heaps
-                    .iter()
-                    .filter_map(|i| snap.heaps.get(i))
-                    .find(|x| x.kind == 0)
-                    .map(|x| x.view_origin());
-            }
-            Entry::Targets => {
-                let pt = &targets[w.target_cursor];
-                debug_assert_eq!(pt.call_idx, call_idx);
-                w.target_cursor += 1;
-                let n = pt.n_rts as usize;
-                w.rec.targets.clear();
-                w.rec.targets.extend_from_slice(&pt.rts[..n]);
-                w.cur_rt_views = pt.rt_views;
-                w.cur_rt_fmts = pt.rt_fmts;
-                let depth = pt.depth.map(|(d, _)| d);
-                let ro = depth.as_ref().and_then(|d| d.desc).map_or((false, false), |dw| viewdesc::dsv_read_only(&dw));
-                w.rec.list_state.dsv_read_only = ro;
-                w.rec.depth_target = depth;
-                w.cur_depth_att = pt.depth.map(|(_, att)| att);
-                w.cur_depth_fmt = pt.depth_fmt;
-            }
-            Entry::Barrier => {
-                let _n = a.u32();
-                let b = a.bytes().unwrap_or(&[]);
-                w.out.sync.title_barriers += 1;
-                if b.chunks_exact(ResBarrier::SIZE).any(|chunk| barrier_needed_one(ResBarrier::parse_one(chunk), snap.skip_rr)) {
-                    w.need_barrier = true;
-                    w.war_barrier = None;
-                } else {
-                    w.out.sync.title_barriers_skipped += 1;
-                }
-            }
-            Entry::BarrierGroups => {
-                w.need_barrier = true;
-                w.war_barrier = None;
-                w.out.sync.title_barriers += 1;
-            }
-            Entry::BarrierGroupsFull => {
-                // INVARIANT (#227): Classify raw wire groups with zero heap allocation identically
-                // to `cmdstream.rs::Entry::BarrierGroupsFull` + `liststage.rs`.
-                w.out.sync.title_barriers += 1;
-                if !snap.skip_rr {
-                    w.need_barrier = true;
-                    w.war_barrier = None;
-                } else {
-                    match crate::sync::classify_ebarrier_groups_raw(super::liststage::args_of(spec.args_buf, c)) {
-                        crate::sync::EBarrierNeed::None => {
-                            w.out.sync.title_barriers_skipped += 1;
-                        }
-                        crate::sync::EBarrierNeed::WarOnly { src, dst } => {
-                            if !w.need_barrier {
-                                crate::sync::merge_war(&mut w.war_barrier, src, dst);
-                            }
-                        }
-                        crate::sync::EBarrierNeed::Memory => {
-                            w.need_barrier = true;
-                            w.war_barrier = None;
-                        }
-                    }
-                }
-            }
-            Entry::Sync => {
-                w.need_barrier = true;
-                w.war_barrier = None;
-                w.out.sync.title_syncs += 1;
-            }
-            Entry::ClearRtv => {
-                let pc = &clears[w.clear_cursor];
-                debug_assert_eq!(pc.call_idx, call_idx);
-                w.clear_cursor += 1;
-                let _handle = a.u64();
-                let cb = a.bytes().unwrap_or(&[]);
-                let color = [
-                    frame::rd::f32_at(cb, 0),
-                    frame::rd::f32_at(cb, 4),
-                    frame::rd::f32_at(cb, 8),
-                    frame::rd::f32_at(cb, 12),
-                ];
-                let _n = a.u32();
-                let rb = a.bytes().unwrap_or(&[]);
-                let mut rects_buf = [Rect { left: 0, top: 0, right: 0, bottom: 0 }; 16];
-                let rn = (rb.len() / Rect::SIZE).min(rects_buf.len());
-                if rb.len() / Rect::SIZE <= rects_buf.len() {
-                    for (dst, chunk) in rects_buf[..rn].iter_mut().zip(rb.chunks_exact(Rect::SIZE)) {
-                        *dst = Rect::parse_one(chunk);
-                    }
-                    w.clear_color(pc, color, &rects_buf[..rn]);
-                } else {
-                    let rects_vec: Vec<Rect> = rb.chunks_exact(Rect::SIZE).map(Rect::parse_one).collect();
-                    w.clear_color(pc, color, &rects_vec);
-                }
-            }
-            Entry::ClearDsv => {
-                let pc = &clears[w.clear_cursor];
-                debug_assert_eq!(pc.call_idx, call_idx);
-                w.clear_cursor += 1;
-                let (_handle, flags, depth, stencil, _n) = (a.u64(), a.u32(), a.f32(), a.u8(), a.u32());
-                let rb = a.bytes().unwrap_or(&[]);
-                let mut rects_buf = [Rect { left: 0, top: 0, right: 0, bottom: 0 }; 16];
-                let rn = (rb.len() / Rect::SIZE).min(rects_buf.len());
-                if rb.len() / Rect::SIZE <= rects_buf.len() {
-                    for (dst, chunk) in rects_buf[..rn].iter_mut().zip(rb.chunks_exact(Rect::SIZE)) {
-                        *dst = Rect::parse_one(chunk);
-                    }
-                    w.clear_depth(pc, flags, depth, stencil, &rects_buf[..rn]);
-                } else {
-                    let rects_vec: Vec<Rect> = rb.chunks_exact(Rect::SIZE).map(Rect::parse_one).collect();
-                    w.clear_depth(pc, flags, depth, stencil, &rects_vec);
-                }
-            }
-            Entry::CopyBufferRegion => {
-                let (dst, dst_off, src, src_off, len) = (a.u64(), a.u64(), a.u64(), a.u64(), a.u64());
-                let (db, sb) = (snap.buffers[&dst].0, snap.buffers[&src].0);
-                w.copy_memory_range(db + dst_off, sb + src_off, len);
-            }
-            Entry::CopyResource => {
-                let (dst, src) = (a.u64(), a.u64());
-                w.copy_resource(dst, src);
-            }
-            Entry::CopyTextureRegion | Entry::Resolve => {
-                let pc = &tex_copies[w.tex_copy_cursor];
-                debug_assert_eq!(pc.call_idx(), call_idx);
-                w.tex_copy_cursor += 1;
-                w.copy_texture_region(pc);
-            }
-            Entry::ResolveQueries => {
-                let (_heap, kind, _first, count, buffer, offset) = (a.u64(), a.u32(), a.u32(), a.u32(), a.u64(), a.u64());
-                w.resolve_query_data(kind, count, buffer, offset);
-            }
-            Entry::CopyMemory => {
-                let (dst, src, len, _flags) = (a.u64(), a.u64(), a.u64(), a.u32());
-                w.copy_memory_range(dst, src, len);
-            }
-            Entry::Write32 => {
-                let (address, value, _a, _b) = (a.u64(), a.u32(), a.u32(), a.u32());
-                w.write_label(address, u64::from(value), 32);
-            }
-            Entry::Write64 => {
-                let (address, value, _a, flags) = (a.u64(), a.u64(), a.u32(), a.u32());
-                let v = match flags {
-                    1 => gpu_clock(),
-                    2 => system_clock(),
-                    _ => value,
-                };
-                w.write_label(address, v, 64);
-            }
-            Entry::ListResetX
-            | Entry::CopyResourceX
-            | Entry::CopyTextureRegionX
-            | Entry::WaitValue
-            | Entry::WaitValue64
-            | Entry::QueryMark
-            | Entry::AllocateUpload => {}
-            _ => unreachable!("filtered in Stage 1"),
-        }
+        let args = super::liststage::args_of(spec.args_buf, c);
+        let handled = super::super::cmdstream::dispatch_wire_entry(&mut visitor, e, args);
+        debug_assert!(handled, "filtered in Stage 1: {e:?}");
     }
 
     // ListClose

@@ -44,17 +44,6 @@ fn class_scope(class: &str) -> (vk::PipelineStageFlags2, vk::AccessFlags2) {
 }
 
 #[inline]
-fn barrier_needed_one(x: ResBarrier, skip_rr: bool) -> bool {
-    const WRITES: u32 = 0x4 | 0x8 | 0x10 | 0x100 | 0x400 | 0x1000;
-    let read_only = |s: u32| s != 0 && s & WRITES == 0;
-    match x {
-        ResBarrier::Transition { flags, .. } if flags & 1 != 0 && skip_rr => false,
-        ResBarrier::Transition { before, after, .. } if skip_rr && read_only(before) && read_only(after) => false,
-        _ => true,
-    }
-}
-
-#[inline]
 fn sim_op(carry: &mut SyncCarry, need_barrier: &mut bool, class: &'static str) {
     let is_copy = class == "op: copy";
     if is_copy || std::mem::take(&mut carry.after_barrier) {
@@ -596,13 +585,7 @@ impl Live {
             let e = Entry::from_u16(c.entry).unwrap();
             match e {
                 Entry::Targets => {
-                    let mut a = frame::rd::Rd::new(cl.args(c));
-                    let count = a.u32();
-                    let hb = a.bytes().unwrap_or(&[]);
-                    let single = a.i32() != 0;
-                    let depth_h = a.bytes().filter(|b| b.len() >= 8).map(|b| u64::from_le_bytes(b[..8].try_into().unwrap()));
-                    let hn = hb.len() / 8;
-                    let n = if single && hn == 0 { 0 } else if single { count as usize } else { (count as usize).min(hn) };
+                    let wt = super::cmdstream::parse_targets_wire(cl.args(c));
                     let targets = cl.targets(c);
                     let ensure_res = |me: &mut Self, h: u64| -> bool {
                         let Some(r) = targets.iter().find(|(th, _)| *th == h).and_then(|(_, rec)| TargetRecord::parse(rec)) else {
@@ -614,25 +597,13 @@ impl Live {
                         me.obj(r.resource, c.seq);
                         me.be.res.images.contains_key(&r.resource) && !me.be.twin_newer_any(r.resource)
                     };
-                    if n > 0 {
-                        if single {
-                            let base = u64::from_le_bytes(hb[..8].try_into().unwrap());
-                            for k in 0..n {
-                                if !ensure_res(self, base + k as u64 * 128) {
-                                    self.be.pf_count("execpar: fallback: res/pipe (count only)");
-                                    return None;
-                                }
-                            }
-                        } else {
-                            for chunk in hb.chunks_exact(8).take(n) {
-                                if !ensure_res(self, u64::from_le_bytes(chunk.try_into().unwrap())) {
-                                    self.be.pf_count("execpar: fallback: res/pipe (count only)");
-                                    return None;
-                                }
-                            }
+                    for i in 0..wt.n {
+                        if !ensure_res(self, wt.rt_handle(i)) {
+                            self.be.pf_count("execpar: fallback: res/pipe (count only)");
+                            return None;
                         }
                     }
-                    if let Some(dh) = depth_h {
+                    if let Some(dh) = wt.depth {
                         if !ensure_res(self, dh) {
                             self.be.pf_count("execpar: fallback: res/pipe (count only)");
                             return None;
@@ -688,11 +659,7 @@ impl Live {
                     }
                 }
                 Entry::CopyTextureRegion => {
-                    let mut a = frame::rd::Rd::new(cl.args(c));
-                    let dst = a.bytes().and_then(TexLoc::parse);
-                    let (_x, _y, _z) = (a.u32(), a.u32(), a.u32());
-                    let src = a.bytes().and_then(TexLoc::parse);
-                    let src_box = a.bytes().and_then(frame::d3d::Box3::parse);
+                    let (dst, _x, _y, _z, src, src_box) = super::cmdstream::parse_copy_texture_region_wire(cl.args(c));
                     let (Some(dst), Some(src)) = (dst, src) else {
                         self.be.pf_count("execpar: fb: copy_tex_reg (count only)");
                         return None;
@@ -763,11 +730,7 @@ impl Live {
                         self.be.pf_count("execpar: fallback: res/pipe (count only)");
                         return None;
                     };
-                    let bytes = match kind {
-                        0 | 1 | 2 => 8u64,
-                        3 => 88,
-                        _ => 16,
-                    };
+                    let bytes = super::cmdstream::query_result_bytes(kind);
                     let total = u64::from(count) * bytes;
                     if count > 0 && offset + total <= size {
                         let address = base + offset;
@@ -877,11 +840,7 @@ impl Live {
                     let mut a = frame::rd::Rd::new(cl.args(c));
                     let (_heap, kind, _first, count, buffer, offset) = (a.u64(), a.u32(), a.u32(), a.u32(), a.u64(), a.u64());
                     let size = self.be.res.buffers[&buffer].1;
-                    let bytes = match kind {
-                        0 | 1 | 2 => 8u64,
-                        3 => 88,
-                        _ => 16,
-                    };
+                    let bytes = super::cmdstream::query_result_bytes(kind);
                     if count > 0 && offset + u64::from(count) * bytes <= size {
                         sim_op(&mut sim_carry, &mut sim_need_barrier, "op: copy");
                     }
@@ -898,67 +857,33 @@ impl Live {
             let e = Entry::from_u16(c.entry).unwrap();
             match e {
                 Entry::BarrierGroupsFull => {
-                    let mut a = frame::rd::Rd::new(cl.args(c));
-                    let count = a.u32();
-                    let groups = a.bytes().unwrap_or(&[]);
-                    let n = (groups.len() / 16).min(count as usize);
-                    for i in 0..n {
-                        let kind = frame::rd::u32_at(groups, i * 16);
-                        let b = a.bytes().unwrap_or(&[]);
-                        if kind == 1 {
-                            for chunk in b.chunks_exact(64) {
-                                if frame::rd::u32_at(chunk, 20) == 31 {
-                                    let resource = frame::rd::u64_at(chunk, 24);
-                                    self.present_hint = Some(resource);
-                                    if !self.present_planes.contains(&resource) {
-                                        self.present_planes.push(resource);
-                                    }
-                                }
+                    let _ = crate::sync::scan_ebarrier_groups_raw(cl.args(c), |resource, is_present| {
+                        if is_present {
+                            self.present_hint = Some(resource);
+                            if !self.present_planes.contains(&resource) {
+                                self.present_planes.push(resource);
                             }
                         }
-                    }
+                    });
                 }
                 Entry::Targets => {
-                    let mut a = frame::rd::Rd::new(cl.args(c));
-                    let count = a.u32();
-                    let hb = a.bytes().unwrap_or(&[]);
-                    let single = a.i32() != 0;
-                    let depth_h = a.bytes().filter(|b| b.len() >= 8).map(|b| u64::from_le_bytes(b[..8].try_into().unwrap()));
-                    let hn = hb.len() / 8;
-                    let n = if single && hn == 0 { 0 } else if single { count as usize } else { (count as usize).min(hn) };
+                    let wt = super::cmdstream::parse_targets_wire(cl.args(c));
                     let mut rts = [TargetRef { handle: 0, resource: 0, desc: None, depth: false }; 8];
                     let mut rt_views = [None; 8];
                     let mut rt_fmts = [vk::Format::UNDEFINED; 8];
                     let targets = cl.targets(c);
-                    if n > 0 {
-                        if single {
-                            let base = u64::from_le_bytes(hb[..8].try_into().unwrap());
-                            for i in 0..n {
-                                let tr = self.target(targets, base + i as u64 * 128, false, seq);
-                                let (view, ext, layers) = self.be.attach_view(&tr).ok()?;
-                                if !self.be.touched.contains(&tr.resource) {
-                                    self.be.touched.push(tr.resource);
-                                }
-                                rt_fmts[i] = target_fmt(&self.be.res.images, &tr);
-                                rts[i] = tr;
-                                rt_views[i] = Some(ResolvedAtt { view, ext, layers, has_stencil: false });
-                            }
-                        } else {
-                            for (i, chunk) in hb.chunks_exact(8).take(n).enumerate() {
-                                let h = u64::from_le_bytes(chunk.try_into().unwrap());
-                                let tr = self.target(targets, h, false, seq);
-                                let (view, ext, layers) = self.be.attach_view(&tr).ok()?;
-                                if !self.be.touched.contains(&tr.resource) {
-                                    self.be.touched.push(tr.resource);
-                                }
-                                rt_fmts[i] = target_fmt(&self.be.res.images, &tr);
-                                rts[i] = tr;
-                                rt_views[i] = Some(ResolvedAtt { view, ext, layers, has_stencil: false });
-                            }
+                    for i in 0..wt.n {
+                        let tr = self.target(targets, wt.rt_handle(i), false, seq);
+                        let (view, ext, layers) = self.be.attach_view(&tr).ok()?;
+                        if !self.be.touched.contains(&tr.resource) {
+                            self.be.touched.push(tr.resource);
                         }
+                        rt_fmts[i] = target_fmt(&self.be.res.images, &tr);
+                        rts[i] = tr;
+                        rt_views[i] = Some(ResolvedAtt { view, ext, layers, has_stencil: false });
                     }
                     let mut depth_fmt = vk::Format::UNDEFINED;
-                    let depth = match depth_h {
+                    let depth = match wt.depth {
                         Some(dh) => {
                             let tr = self.target(targets, dh, true, seq);
                             let (view, ext, layers) = self.be.attach_view(&tr).ok()?;
@@ -978,7 +903,7 @@ impl Live {
                         rts,
                         rt_views,
                         rt_fmts,
-                        n_rts: n as u8,
+                        n_rts: wt.n as u8,
                         depth,
                         depth_fmt,
                     });
@@ -1045,11 +970,8 @@ impl Live {
                     }
                 }
                 Entry::CopyTextureRegion => {
-                    let mut a = frame::rd::Rd::new(cl.args(c));
-                    let dst = a.bytes().and_then(TexLoc::parse).unwrap();
-                    let (x, y, z) = (a.u32(), a.u32(), a.u32());
-                    let src = a.bytes().and_then(TexLoc::parse).unwrap();
-                    let src_box = a.bytes().and_then(frame::d3d::Box3::parse);
+                    let (dst, x, y, z, src, src_box) = super::cmdstream::parse_copy_texture_region_wire(cl.args(c));
+                    let (dst, src) = (dst.unwrap(), src.unwrap());
                     self.be.twin_copy_use(dst.resource, src.resource);
                     self.be.used_now(src.resource);
                     self.be.census_copy_dst(dst.resource);
@@ -1123,11 +1045,7 @@ impl Live {
                     let mut a = frame::rd::Rd::new(cl.args(c));
                     let (_heap, kind, _first, count, buffer, offset) = (a.u64(), a.u32(), a.u32(), a.u32(), a.u64(), a.u64());
                     let (base, size) = self.be.res.buffers[&buffer];
-                    let bytes = match kind {
-                        0 | 1 | 2 => 8u64,
-                        3 => 88,
-                        _ => 16,
-                    };
+                    let bytes = super::cmdstream::query_result_bytes(kind);
                     let total = u64::from(count) * bytes;
                     if count > 0 && offset + total <= size && kind == 2 {
                         self.be.stamps.push((base + offset, 1, count, bytes));

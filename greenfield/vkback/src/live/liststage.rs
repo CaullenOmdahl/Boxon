@@ -289,9 +289,6 @@ impl OpenList {
 
     #[inline]
     fn push_call(&mut self, e: Entry, cidx: u32, seq: u64, args: &[u8], slots_len: usize) {
-        const WRITES: u32 = 0x4 | 0x8 | 0x10 | 0x100 | 0x400 | 0x1000;
-        let read_only = |s: u32| s != 0 && s & WRITES == 0;
-
         let cl = &mut self.cl;
         if seq > cl.max_seq {
             cl.max_seq = seq;
@@ -390,12 +387,13 @@ impl OpenList {
                 }
             }
             Entry::DispatchX => {
-                let mut a = frame::rd::Rd::new(args);
-                let raw = a.bytes().unwrap_or(&[]);
-                if raw.len() < 16 || self.cur_pipe == 0 {
+                let Some((_x, _y, _z, flags)) = super::cmdstream::parse_dispatch_x_wire(args) else {
+                    cl.par_fb = 4;
+                    return;
+                };
+                if self.cur_pipe == 0 {
                     cl.par_fb = 4;
                 } else {
-                    let flags = u32::from_le_bytes(raw[12..16].try_into().unwrap());
                     add_pipe(&mut cl.pipes, self.cur_pipe, seq, 1 | if flags & 0x20 != 0 { 4 } else { 0 });
                     push_sync(&mut cl.sync_steps, SyncStep::Dispatch);
                     cl.last_op_idx = Some(cidx);
@@ -438,10 +436,10 @@ impl OpenList {
                 for chunk in b.chunks_exact(ResBarrier::SIZE) {
                     let x = ResBarrier::parse_one(chunk);
                     match x {
-                        ResBarrier::Transition { resource, flags, before, after, .. } => {
+                        ResBarrier::Transition { resource, .. } => {
                             add_obj(&mut cl.objs, resource, seq);
                             rr_any = true;
-                            if !(flags & 1 != 0 || (read_only(before) && read_only(after))) {
+                            if crate::sync::res_barrier_needed(x, true) {
                                 non_rr = true;
                             }
                         }
@@ -465,51 +463,13 @@ impl OpenList {
             }
             Entry::BarrierGroups => push_sync(&mut cl.sync_steps, SyncStep::BarrierAlways),
             Entry::BarrierGroupsFull => {
-                let mut a = frame::rd::Rd::new(args);
-                let count = a.u32();
-                let groups = a.bytes().unwrap_or(&[]);
-                let n = (groups.len() / 16).min(count as usize);
                 let mut has_31 = false;
-                let mut need = if n < count as usize {
-                    crate::sync::EBarrierNeed::Memory
-                } else {
-                    crate::sync::EBarrierNeed::None
-                };
-                for gi in 0..n {
-                    let kind = frame::rd::u32_at(groups, gi * 16);
-                    let b = a.bytes().unwrap_or(&[]);
-                    match kind {
-                        1 => {
-                            for chunk in b.chunks_exact(64) {
-                                add_obj(&mut cl.objs, frame::rd::u64_at(chunk, 24), seq);
-                                if frame::rd::u32_at(chunk, 20) == 31 {
-                                    has_31 = true;
-                                }
-                                let sync = [frame::rd::u32_at(chunk, 0), frame::rd::u32_at(chunk, 4)];
-                                let access = [frame::rd::u32_at(chunk, 8), frame::rd::u32_at(chunk, 12)];
-                                need = crate::sync::merge_ebarrier_need(need, sync, access);
-                            }
-                        }
-                        2 => {
-                            for chunk in b.chunks_exact(40) {
-                                add_obj(&mut cl.objs, frame::rd::u64_at(chunk, 16), seq);
-                                let sync = [frame::rd::u32_at(chunk, 0), frame::rd::u32_at(chunk, 4)];
-                                let access = [frame::rd::u32_at(chunk, 8), frame::rd::u32_at(chunk, 12)];
-                                need = crate::sync::merge_ebarrier_need(need, sync, access);
-                            }
-                        }
-                        0 => {
-                            for chunk in b.chunks_exact(16) {
-                                let sync = [frame::rd::u32_at(chunk, 0), frame::rd::u32_at(chunk, 4)];
-                                let access = [frame::rd::u32_at(chunk, 8), frame::rd::u32_at(chunk, 12)];
-                                need = crate::sync::merge_ebarrier_need(need, sync, access);
-                            }
-                        }
-                        _ => {
-                            need = crate::sync::EBarrierNeed::Memory;
-                        }
+                let (n, need) = crate::sync::scan_ebarrier_groups_raw(args, |id, is_present| {
+                    add_obj(&mut cl.objs, id, seq);
+                    if is_present {
+                        has_31 = true;
                     }
-                }
+                });
                 if has_31 {
                     cl.special_calls.push(cidx);
                 }
@@ -527,13 +487,8 @@ impl OpenList {
             }
             Entry::Sync => push_sync(&mut cl.sync_steps, SyncStep::BarrierAlways),
             Entry::Targets => {
-                let mut a = frame::rd::Rd::new(args);
-                let count = a.u32();
-                let hb = a.bytes().unwrap_or(&[]);
-                let single = a.i32() != 0;
-                let hn = hb.len() / 8;
-                let n = if single && hn == 0 { 0 } else if single { count as usize } else { (count as usize).min(hn) };
-                if n > 8 || hn > 8 {
+                let wt = super::cmdstream::parse_targets_wire(args);
+                if wt.n > 8 || wt.hn > 8 {
                     cl.par_fb = 1;
                 } else {
                     cl.special_calls.push(cidx);
@@ -1380,5 +1335,42 @@ mod tests {
         c.total_slots = 0;
         c.has_waits = true;
         assert!(!c.is_skippable());
+    }
+
+    #[test]
+    fn raw_dispatch_x_stays_parallel_eligible_and_short_falls_back() {
+        let mut s = vec![];
+        let a = 0xF1u64;
+        call(&mut s, 1, Entry::ListReset as u16, a, &[0; 16]);
+        call(&mut s, 2, Entry::SetPipeline as u16, a, &0x100u64.to_le_bytes());
+        let mut dx = Vec::new();
+        dx.extend_from_slice(&64u32.to_le_bytes());
+        dx.extend_from_slice(&1u32.to_le_bytes());
+        dx.extend_from_slice(&1u32.to_le_bytes());
+        dx.extend_from_slice(&0x20u32.to_le_bytes()); // THREAD_DIMENSIONS
+        call(&mut s, 3, Entry::DispatchX as u16, a, &dx);
+        call(&mut s, 4, Entry::ListClose as u16, a, &[]);
+        execute(&mut s, 5, 0x900, &[a]);
+
+        let mut dec = Decoder::default();
+        let d = dec.decode(s);
+        let Item::Execute { lists, .. } = &d.items[0] else { panic!("expected Execute") };
+        let cl = lists[0].as_ref().unwrap();
+        assert_eq!(cl.par_fb, 0);
+        assert_eq!(cl.pipes, vec![(0x100, 3, 1 | 4)]);
+        assert!(matches!(cl.sync_steps.as_slice(), [SyncStep::Dispatch]));
+
+        // Short (< 16 bytes) DispatchX must fall back with par_fb == 4.
+        let mut s2 = vec![];
+        let b = 0xF2u64;
+        call(&mut s2, 1, Entry::ListReset as u16, b, &[0; 16]);
+        call(&mut s2, 2, Entry::SetPipeline as u16, b, &0x100u64.to_le_bytes());
+        call(&mut s2, 3, Entry::DispatchX as u16, b, &[1, 2, 3, 4, 5, 6, 7, 8]);
+        call(&mut s2, 4, Entry::ListClose as u16, b, &[]);
+        execute(&mut s2, 5, 0x900, &[b]);
+
+        let d2 = dec.decode(s2);
+        let Item::Execute { lists: lists2, .. } = &d2.items[0] else { panic!("expected Execute") };
+        assert_eq!(lists2[0].as_ref().unwrap().par_fb, 4);
     }
 }

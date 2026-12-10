@@ -10,6 +10,233 @@ use ash::vk;
 use frame::backend::Stage;
 use frame::indirect::IndirectKind;
 
+/// Read/diagnostic environment shared by [`build_push_block`] across `VulkanBackend`
+/// (serial) and `WorkerCtx` (parallel Stage 2).
+pub(crate) trait PushEnv {
+    /// Returns the active command-list binding state.
+    fn list_rec(&self) -> &crate::listrec::ListRec;
+    /// Device address of `SLOT_STRIDES` (`('s', 255)`).
+    fn strides_addr(&self) -> Option<u64>;
+    /// Fallback zero-buffer device address when a root VA is unbound/uncommitted.
+    fn zero_buf_addr(&self) -> Option<u64>;
+    /// Translates and transiently pins guest root-view address `guest_addr`.
+    fn resolve_root_va(&mut self, guest_addr: u64) -> Option<u64>;
+    /// Origin VA of the currently bound descriptor heap (`kind == 0`).
+    fn view_heap_origin(&self) -> Option<u64>;
+    /// Title memory GPU base (user word `0x100`).
+    fn mem_base(&self) -> u32;
+    /// Reads the raw tracked descriptor-view address word at table byte address `addr`.
+    fn view_addr_raw(&mut self, addr: u64) -> u64;
+    /// Counted thread X dimension for `DispatchX` (user word `0x106`).
+    fn threads_x(&self) -> u32;
+    /// Emits a non-fatal diagnostic note without formatting unless recorded.
+    fn push_note(&mut self, what: &'static str, detail: impl FnOnce() -> String);
+    /// Emits a failure diagnostic when a shader input falls back to 0 or unknown user word.
+    fn push_fail(&mut self, what: &'static str, detail: impl FnOnce() -> String);
+}
+
+impl PushEnv for crate::VulkanBackend {
+    #[inline]
+    fn list_rec(&self) -> &crate::listrec::ListRec {
+        &self.rec
+    }
+
+    #[inline]
+    fn strides_addr(&self) -> Option<u64> {
+        self.desc.strides.as_ref().map(|b| b.addr)
+    }
+
+    #[inline]
+    fn zero_buf_addr(&self) -> Option<u64> {
+        self.desc.zero_buf.as_ref().map(|z| z.addr)
+    }
+
+    #[inline]
+    fn resolve_root_va(&mut self, guest_addr: u64) -> Option<u64> {
+        let d = self.tm.as_ref().and_then(|t| t.device_address(guest_addr))?;
+        self.res.pins.pin_transient(guest_addr, 65536);
+        Some(d)
+    }
+
+    #[inline]
+    fn view_heap_origin(&self) -> Option<u64> {
+        self.rec
+            .bound_heaps
+            .iter()
+            .filter_map(|i| self.desc.heaps.get(i))
+            .find(|x| x.kind == 0)
+            .map(|x| x.view_origin())
+    }
+
+    #[inline]
+    fn mem_base(&self) -> u32 {
+        self.desc.mem_base
+    }
+
+    #[inline]
+    fn view_addr_raw(&mut self, addr: u64) -> u64 {
+        self.desc.view_addr.get(addr)
+    }
+
+    #[inline]
+    fn threads_x(&self) -> u32 {
+        self.pipes.threads_x
+    }
+
+    #[inline]
+    fn push_note(&mut self, what: &'static str, detail: impl FnOnce() -> String) {
+        self.note(what, detail);
+    }
+
+    #[inline]
+    fn push_fail(&mut self, what: &'static str, detail: impl FnOnce() -> String) {
+        self.fail(what, detail);
+    }
+}
+
+/// Builds the 256-byte push-constant word block for `trs` at `stage`.
+// INVARIANT (#186): Single push-constant/root-VA/Heap::view_origin/user-word builder
+// shared by VulkanBackend (serial) and WorkerCtx (parallel).
+pub(crate) fn build_push_block<E: PushEnv>(
+    env: &mut E,
+    stage: Stage,
+    trs: &[Translated],
+) -> ([u32; 64], usize) {
+    let mut w = [0u32; 64];
+    let mut len = 0;
+    for tr in trs {
+        build_push_one(env, stage, tr, &mut w);
+        len = len.max(tr.push_base as usize + 2 * tr.roots.len() + tr.user_dwords as usize);
+    }
+    if len > 64 {
+        env.push_note("push block does not fit 256 bytes", || format!("{len} words"));
+    }
+    (w, len.min(64))
+}
+
+/// Populates push-constant words for one translated shader stage `tr` into `w`.
+pub(crate) fn build_push_one<E: PushEnv>(
+    env: &mut E,
+    stage: Stage,
+    tr: &Translated,
+    w: &mut [u32],
+) {
+    let pipe = env.list_rec().cur_pipeline;
+    for (i, (c, slot)) in tr.roots.iter().enumerate() {
+        let va = match (*c, *slot) {
+            ('s', 255) => env.strides_addr(),
+            _ => match env.list_rec().root_view(stage, *slot) {
+                Some(a) => match env.resolve_root_va(a) {
+                    Some(d) => Some(d),
+                    None => {
+                        let (c, slot) = (*c, *slot);
+                        env.push_fail("root view over memory that is not committed", || {
+                            format!("{c}{slot} = {a:#x}")
+                        });
+                        None
+                    }
+                },
+                None => {
+                    let (c, slot) = (*c, *slot);
+                    env.push_fail("root view not set", || format!("{c}{slot}"));
+                    None
+                }
+            },
+        };
+        // A root view with nothing behind it reads/writes a zeroed scratch buffer instead of address 0 (a GPU fault).
+        let va = va.or_else(|| env.zero_buf_addr()).unwrap_or(0);
+        if va == 0 {
+            let (c, slot) = (*c, *slot);
+            env.push_fail("address 0 handed to the GPU: root view (no zero buffer)", || {
+                format!("pipeline {pipe:#x} {c}{slot}")
+            });
+        }
+        let at = tr.push_base as usize + 2 * i;
+        if at + 1 < w.len() {
+            w[at] = va as u32;
+            w[at + 1] = (va >> 32) as u32;
+        }
+    }
+    let base = tr.push_base as usize + 2 * tr.roots.len();
+    let origin = env.view_heap_origin();
+    for u in &tr.user_words {
+        let v = match u.root {
+            0 => env.list_rec().root_const(stage, u.slot, u.dword),
+            2 => match (env.list_rec().root_table(stage, u.slot), origin) {
+                (Some(t), Some(o)) => t.wrapping_sub(o) as u32,
+                (Some(t), None) => t as u32,
+                (None, Some(_)) => (crate::RAW_TWIN - 1) << 5,
+                (None, None) => 0,
+            },
+            r if r >= 6 => match r - 6 {
+                0x100 => {
+                    let mb = env.mem_base();
+                    if mb == 0 {
+                        env.push_fail(
+                            "address 0 handed to the GPU: memory base (user word 0x100)",
+                            || format!("pipeline {pipe:#x}"),
+                        );
+                    }
+                    mb
+                }
+                k @ (0x101 | 0x102) => {
+                    let t = env.list_rec().root_table(stage, u.slot).unwrap_or(0);
+                    let (a, rt_nulled) = crate::VulkanBackend::decode_user_view_addr(
+                        env.view_addr_raw(t + u64::from(u.dword) * 4),
+                    );
+                    if a == 0 && k == 0x101 {
+                        let dword = u.dword;
+                        if rt_nulled {
+                            env.push_note(
+                                "view address 0 from nulled structure view (BOXON_RT=0)",
+                                || format!("pipeline {pipe:#x} table {t:#x} dword {dword}"),
+                            );
+                        } else {
+                            env.push_fail(
+                                "address 0 handed to the GPU: view address (user word 0x101)",
+                                || format!("pipeline {pipe:#x} table {t:#x} dword {dword}"),
+                            );
+                        }
+                    }
+                    if k == 0x101 { a as u32 } else { (a >> 32) as u32 }
+                }
+                0x103 => 0,
+                0x106 => env.threads_x(),
+                k @ (0x104 | 0x105) => {
+                    let set = env.list_rec().root_view(stage, u.slot);
+                    let a = set.unwrap_or(0);
+                    if a == 0 && k == 0x104 {
+                        let slot = u.slot;
+                        if set.is_some() {
+                            env.push_note(
+                                "root view address 0 bound by the title (user word 0x104)",
+                                || format!("pipeline {pipe:#x} slot {slot}"),
+                            );
+                        } else {
+                            env.push_fail(
+                                "address 0 handed to the GPU: root address never set (user word 0x104)",
+                                || format!("pipeline {pipe:#x} slot {slot}"),
+                            );
+                        }
+                    }
+                    if k == 0x104 { a as u32 } else { (a >> 32) as u32 }
+                }
+                k => {
+                    env.push_fail("host user word unknown", || format!("{k:#x}"));
+                    0
+                }
+            },
+            r => {
+                env.push_fail("user word kind not filled", || format!("root code {r}"));
+                0
+            }
+        };
+        if base + (u.index as usize) < w.len() {
+            w[base + u.index as usize] = v;
+        }
+    }
+}
+
 impl crate::VulkanBackend {
     fn record_pro_root_uavs(&mut self, stage: Stage, trs: &[Translated]) {
         if self.sync.clamp_pro.is_none() {
@@ -30,118 +257,7 @@ impl crate::VulkanBackend {
 
     /// The push block the shader expects: root descriptor VAs, then user data.
     pub(crate) fn push_block(&mut self, stage: Stage, trs: &[Translated]) -> ([u32; 64], usize) {
-        let mut w = [0u32; 64];
-        let mut len = 0;
-        for tr in trs {
-            self.push_one(stage, tr, &mut w);
-            len = len.max(tr.push_base as usize + 2 * tr.roots.len() + tr.user_dwords as usize);
-        }
-        if len > 64 {
-            self.note("push block does not fit 256 bytes", || format!("{len} words"));
-        }
-        (w, len.min(64))
-    }
-
-    pub(crate) fn push_one(&mut self, stage: Stage, tr: &Translated, w: &mut [u32]) {
-        for (i, (c, slot)) in tr.roots.iter().enumerate() {
-            let va = match (*c, *slot) {
-                ('s', 255) => self.desc.strides.as_ref().map(|b| b.addr),
-                _ => match self.rec.root_view(stage, *slot) {
-                    Some(a) => {
-                        let d = self.tm.as_ref().and_then(|t| t.device_address(a));
-                        if d.is_some() {
-                            self.res.pins.pin_transient(a, 65536);
-                            d
-                        } else {
-                            self.fail("root view over memory that is not committed", || format!("{c}{slot} = {a:#x}"));
-                            None
-                        }
-                    }
-                    None => {
-                        self.fail("root view not set", || format!("{c}{slot}"));
-                        None
-                    }
-                },
-            };
-            // A root view with nothing behind it reads/writes a zeroed scratch buffer instead of address 0 (a GPU fault).
-            let va = va.or_else(|| self.desc.zero_buf.as_ref().map(|z| z.addr)).unwrap_or(0);
-            if va == 0 {
-                let pipe = self.rec.cur_pipeline;
-                self.fail("address 0 handed to the GPU: root view (no zero buffer)", || format!("pipeline {pipe:#x} {c}{slot}"));
-            }
-            let at = tr.push_base as usize + 2 * i;
-            if at + 1 < w.len() {
-                w[at] = va as u32;
-                w[at + 1] = (va >> 32) as u32;
-            }
-        }
-        let base = tr.push_base as usize + 2 * tr.roots.len();
-        let origin = self.rec.bound_heaps.iter().filter_map(|i| self.desc.heaps.get(i)).find(|x| x.kind == 0).map(|x| x.view_origin());
-        for u in &tr.user_words {
-            let v = match u.root {
-                0 => self.rec.root_const(stage, u.slot, u.dword),
-                2 => match (self.rec.root_table(stage, u.slot), origin) {
-                    (Some(t), Some(o)) => t.wrapping_sub(o) as u32,
-                    (Some(t), None) => t as u32,
-                    (None, Some(_)) => (crate::RAW_TWIN - 1) << 5,
-                    (None, None) => 0,
-                },
-                r if r >= 6 => match r - 6 {
-                    0x100 => {
-                        if self.desc.mem_base == 0 {
-                            let pipe = self.rec.cur_pipeline;
-                            self.fail("address 0 handed to the GPU: memory base (user word 0x100)", || format!("pipeline {pipe:#x}"));
-                        }
-                        self.desc.mem_base
-                    }
-                    k @ (0x101 | 0x102) => {
-                        let t = self.rec.root_table(stage, u.slot).unwrap_or(0);
-                        let (a, rt_nulled) = Self::decode_user_view_addr(self.desc.view_addr.get(t + u64::from(u.dword) * 4));
-                        // Address 0 handed to a shader: it reads title address 0 (boxon-gpu-vk
-                        // `host_word` gives 0 too, and warns).
-                        if a == 0 && k == 0x101 {
-                            let pipe = self.rec.cur_pipeline;
-                            if rt_nulled {
-                                self.note("view address 0 from nulled structure view (BOXON_RT=0)", || format!("pipeline {pipe:#x} table {t:#x} dword {}", u.dword));
-                            } else {
-                                self.fail("address 0 handed to the GPU: view address (user word 0x101)", || format!("pipeline {pipe:#x} table {t:#x} dword {}", u.dword));
-                            }
-                        }
-                        if k == 0x101 { a as u32 } else { (a >> 32) as u32 }
-                    }
-                    0x103 => 0,
-                    0x106 => self.pipes.threads_x,
-                    k @ (0x104 | 0x105) => {
-                        let set = self.rec.root_view(stage, u.slot);
-                        let a = set.unwrap_or(0);
-                        if a == 0 && k == 0x104 {
-                            let pipe = self.rec.cur_pipeline;
-                            if set.is_some() {
-                                // The title bound root view 0 itself: the console's program gets the same 0 (no
-                                // guess of ours; the D3D12 path passes it as is, boxon-gpu-vk draw.rs), so a note (rule 5), not a rule-32
-                                // error. In streamed test runs every hit was this (loud-fail n2, 2026-11-29).
-                                self.note("root view address 0 bound by the title (user word 0x104)", || format!("pipeline {pipe:#x} slot {}", u.slot));
-                            } else {
-                                // Never set in this list: a view we did not record, the program reads title address 0.
-                                self.fail("address 0 handed to the GPU: root address never set (user word 0x104)", || format!("pipeline {pipe:#x} slot {}", u.slot));
-                            }
-                        }
-                        if k == 0x104 { a as u32 } else { (a >> 32) as u32 }
-                    }
-                    k => {
-                        self.fail("host user word unknown", || format!("{k:#x}"));
-                        0
-                    }
-                },
-                r => {
-                    self.fail("user word kind not filled", || format!("root code {r}"));
-                    0
-                }
-            };
-            if base + (u.index as usize) < w.len() {
-                w[base + u.index as usize] = v;
-            }
-        }
+        build_push_block(self, stage, trs)
     }
 
     pub(crate) fn draw_call(&mut self, call: DrawCall) {
@@ -550,5 +666,153 @@ impl crate::VulkanBackend {
         }
         self.dispatch_call(Some((x, y, z)), None);
         self.rec.counted_threads = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    struct MockPushEnv {
+        rec: crate::listrec::ListRec,
+        strides: Option<u64>,
+        zero_buf: Option<u64>,
+        root_vas: HashMap<u64, u64>,
+        origin: Option<u64>,
+        mem_base: u32,
+        view_addrs: HashMap<u64, u64>,
+        threads_x: u32,
+        notes: Vec<&'static str>,
+        fails: Vec<&'static str>,
+    }
+
+    impl Default for MockPushEnv {
+        fn default() -> Self {
+            Self {
+                rec: crate::listrec::ListRec::new(),
+                strides: Some(0xDEAD_0000_0000_1000),
+                zero_buf: Some(0xDEAD_0000_0000_2000),
+                root_vas: HashMap::new(),
+                origin: None,
+                mem_base: 0x1234_5678,
+                view_addrs: HashMap::new(),
+                threads_x: 192,
+                notes: Vec::new(),
+                fails: Vec::new(),
+            }
+        }
+    }
+
+    impl PushEnv for MockPushEnv {
+        fn list_rec(&self) -> &crate::listrec::ListRec {
+            &self.rec
+        }
+        fn strides_addr(&self) -> Option<u64> {
+            self.strides
+        }
+        fn zero_buf_addr(&self) -> Option<u64> {
+            self.zero_buf
+        }
+        fn resolve_root_va(&mut self, guest_addr: u64) -> Option<u64> {
+            self.root_vas.get(&guest_addr).copied()
+        }
+        fn view_heap_origin(&self) -> Option<u64> {
+            self.origin
+        }
+        fn mem_base(&self) -> u32 {
+            self.mem_base
+        }
+        fn view_addr_raw(&mut self, addr: u64) -> u64 {
+            self.view_addrs.get(&addr).copied().unwrap_or(0)
+        }
+        fn threads_x(&self) -> u32 {
+            self.threads_x
+        }
+        fn push_note(&mut self, what: &'static str, detail: impl FnOnce() -> String) {
+            let _ = detail();
+            self.notes.push(what);
+        }
+        fn push_fail(&mut self, what: &'static str, detail: impl FnOnce() -> String) {
+            let _ = detail();
+            self.fails.push(what);
+        }
+    }
+
+    #[test]
+    fn build_push_block_populates_roots_origin_offsets_and_host_words() {
+        let mut env = MockPushEnv::default();
+        env.rec.cur_pipeline = 0x5555;
+        env.rec.set_root_view(Stage::Graphics, 1, 0x1000_0000);
+        env.root_vas.insert(0x1000_0000, 0xABCD_0001_0000_0040);
+        env.rec.set_root_constants(Stage::Graphics, 0, 2, &[0xCAFE_BABE]);
+        env.origin = Some(0x8000_0000);
+        env.rec.set_root_table(Stage::Graphics, 2, 0x8000_0400);
+        env.view_addrs.insert(0x8000_0400 + 8, 0x1122_3344_5566_7788);
+        // RT_NULLED_VIEW_ADDR on slot 3: triggers note, not fail.
+        env.rec.set_root_table(Stage::Graphics, 3, 0x8000_0800);
+        env.view_addrs.insert(0x8000_0800, crate::VulkanBackend::RT_NULLED_VIEW_ADDR);
+        // Explicitly set root view 0: triggers note, not fail.
+        env.rec.set_root_view(Stage::Graphics, 4, 0);
+
+        let uw = |index: u32, root: u32, slot: u32, dword: u32| crate::shader::UserWord {
+            index,
+            root,
+            slot,
+            dword,
+        };
+        let tr = Translated {
+            stage: "vs".to_owned(),
+            spirv: Vec::new(),
+            roots: vec![('b', 1), ('s', 255), ('b', 9)], // root 9 unset -> zero_buf fallback + fail
+            static_samplers: 0,
+            samplers: Vec::new(),
+            push_base: 0,
+            user_dwords: 12,
+            user_words: vec![
+                uw(0, 0, 0, 2),       // root const -> 0xCAFE_BABE
+                uw(1, 2, 2, 0),       // root table relative to origin -> 0x400
+                uw(2, 2, 7, 0),       // unset table with origin -> (RAW_TWIN - 1) << 5
+                uw(3, 6 + 0x100, 0, 0), // mem_base
+                uw(4, 6 + 0x101, 2, 2), // view_addr lo
+                uw(5, 6 + 0x102, 2, 2), // view_addr hi
+                uw(6, 6 + 0x101, 3, 0), // nulled view_addr -> note + 0
+                uw(7, 6 + 0x103, 0, 0), // 0
+                uw(8, 6 + 0x104, 4, 0), // title bound root view 0 -> note + 0
+                uw(9, 6 + 0x105, 1, 0), // root view 1 guest hi -> 0x0000_0000
+                uw(10, 6 + 0x106, 0, 0), // threads_x -> 192
+            ],
+            threads: None,
+            waves: None,
+            inputs: None,
+            half_views: Vec::new(),
+            kept_per_lane: None,
+        };
+
+        let (w, len) = build_push_block(&mut env, Stage::Graphics, &[tr]);
+        assert_eq!(len, 18);
+        assert_eq!(u64::from(w[0]) | (u64::from(w[1]) << 32), 0xABCD_0001_0000_0040);
+        assert_eq!(u64::from(w[2]) | (u64::from(w[3]) << 32), 0xDEAD_0000_0000_1000);
+        assert_eq!(u64::from(w[4]) | (u64::from(w[5]) << 32), 0xDEAD_0000_0000_2000);
+        let u = &w[6..];
+        assert_eq!(u[0], 0xCAFE_BABE);
+        assert_eq!(u[1], 0x400);
+        assert_eq!(u[2], ((crate::RAW_TWIN - 1) << 5) as u32);
+        assert_eq!(u[3], 0x1234_5678);
+        assert_eq!(u[4], 0x5566_7788);
+        assert_eq!(u[5], 0x1122_3344);
+        assert_eq!(u[6], 0);
+        assert_eq!(u[7], 0);
+        assert_eq!(u[8], 0);
+        assert_eq!(u[9], 0);
+        assert_eq!(u[10], 192);
+        assert_eq!(env.fails, vec!["root view not set"]);
+        assert_eq!(
+            env.notes,
+            vec![
+                "view address 0 from nulled structure view (BOXON_RT=0)",
+                "root view address 0 bound by the title (user word 0x104)",
+            ]
+        );
     }
 }

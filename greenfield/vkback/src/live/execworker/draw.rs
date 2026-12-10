@@ -3,6 +3,58 @@
 
 use super::*;
 
+impl<'a, 'b> crate::draw::PushEnv for WorkerCtx<'a, 'b> {
+    #[inline]
+    fn list_rec(&self) -> &crate::listrec::ListRec {
+        self.rec
+    }
+
+    #[inline]
+    fn strides_addr(&self) -> Option<u64> {
+        self.snap.strides_addr
+    }
+
+    #[inline]
+    fn zero_buf_addr(&self) -> Option<u64> {
+        self.snap.zero_buf.map(|z| z.1)
+    }
+
+    #[inline]
+    fn resolve_root_va(&mut self, guest_addr: u64) -> Option<u64> {
+        self.device_addr_cached(guest_addr)
+    }
+
+    #[inline]
+    fn view_heap_origin(&self) -> Option<u64> {
+        self.cur_view_heap_origin
+    }
+
+    #[inline]
+    fn mem_base(&self) -> u32 {
+        self.snap.mem_base
+    }
+
+    #[inline]
+    fn view_addr_raw(&mut self, addr: u64) -> u64 {
+        self.snap.view_addr.get_shared(addr)
+    }
+
+    #[inline]
+    fn threads_x(&self) -> u32 {
+        self.threads_x
+    }
+
+    #[inline]
+    fn push_note(&mut self, what: &'static str, detail: impl FnOnce() -> String) {
+        self.note(what, detail);
+    }
+
+    #[inline]
+    fn push_fail(&mut self, what: &'static str, detail: impl FnOnce() -> String) {
+        self.fail(what, detail());
+    }
+}
+
 impl<'a, 'b> WorkerCtx<'a, 'b> {
     fn bind_cached(&mut self, bp: vk::PipelineBindPoint, pipeline: vk::Pipeline, layout: vk::PipelineLayout) {
         let i = usize::from(bp == vk::PipelineBindPoint::COMPUTE);
@@ -24,125 +76,9 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
         }
     }
 
+    #[inline]
     fn push_block(&mut self, stage: Stage, trs: &[crate::shader::Translated]) -> ([u32; 64], usize) {
-        let mut w = [0u32; 64];
-        let mut len = 0;
-        for tr in trs {
-            self.push_one(stage, tr, &mut w);
-            len = len.max(tr.push_base as usize + 2 * tr.roots.len() + tr.user_dwords as usize);
-        }
-        if len > 64 {
-            self.note("push block does not fit 256 bytes", || format!("{len} words"));
-        }
-        (w, len.min(64))
-    }
-
-    fn push_one(&mut self, stage: Stage, tr: &crate::shader::Translated, w: &mut [u32]) {
-        for (i, (c, slot)) in tr.roots.iter().enumerate() {
-            let va = match (*c, *slot) {
-                ('s', 255) => self.snap.strides_addr,
-                _ => match self.rec.root_view(stage, *slot) {
-                    Some(a) => match self.device_addr_cached(a) {
-                        Some(d) => Some(d),
-                        None => {
-                            self.fail("root view over memory that is not committed", format!("{c}{slot} = {a:#x}"));
-                            None
-                        }
-                    },
-                    None => {
-                        self.fail("root view not set", format!("{c}{slot}"));
-                        None
-                    }
-                },
-            };
-            let va = va.or_else(|| self.snap.zero_buf.map(|z| z.1)).unwrap_or(0);
-            if va == 0 {
-                let pipe = self.rec.cur_pipeline;
-                self.fail("address 0 handed to the GPU: root view (no zero buffer)", format!("pipeline {pipe:#x} {c}{slot}"));
-            }
-            let at = tr.push_base as usize + 2 * i;
-            if at + 1 < w.len() {
-                w[at] = va as u32;
-                w[at + 1] = (va >> 32) as u32;
-            }
-        }
-        let base = tr.push_base as usize + 2 * tr.roots.len();
-        let origin = self.cur_view_heap_origin;
-        for u in &tr.user_words {
-            let v = match u.root {
-                0 => self.rec.root_const(stage, u.slot, u.dword),
-                2 => match (self.rec.root_table(stage, u.slot), origin) {
-                    (Some(t), Some(o)) => t.wrapping_sub(o) as u32,
-                    (Some(t), None) => t as u32,
-                    (None, Some(_)) => (crate::RAW_TWIN - 1) << 5,
-                    (None, None) => 0,
-                },
-                r if r >= 6 => match r - 6 {
-                    0x100 => {
-                        if self.snap.mem_base == 0 {
-                            let pipe = self.rec.cur_pipeline;
-                            self.fail("address 0 handed to the GPU: memory base (user word 0x100)", format!("pipeline {pipe:#x}"));
-                        }
-                        self.snap.mem_base
-                    }
-                    k @ (0x101 | 0x102) => {
-                        let t = self.rec.root_table(stage, u.slot).unwrap_or(0);
-                        let (a, rt_nulled) = crate::VulkanBackend::decode_user_view_addr(
-                            self.snap.view_addr.get_shared(t + u64::from(u.dword) * 4),
-                        );
-                        if a == 0 && k == 0x101 {
-                            let pipe = self.rec.cur_pipeline;
-                            let dword = u.dword;
-                            if rt_nulled {
-                                self.note(
-                                    "view address 0 from nulled structure view (BOXON_RT=0)",
-                                    || format!("pipeline {pipe:#x} table {t:#x} dword {dword}"),
-                                );
-                            } else {
-                                self.fail(
-                                    "address 0 handed to the GPU: view address (user word 0x101)",
-                                    format!("pipeline {pipe:#x} table {t:#x} dword {dword}"),
-                                );
-                            }
-                        }
-                        if k == 0x101 { a as u32 } else { (a >> 32) as u32 }
-                    }
-                    0x103 => 0,
-                    0x106 => self.threads_x,
-                    k @ (0x104 | 0x105) => {
-                        let set = self.rec.root_view(stage, u.slot);
-                        let a = set.unwrap_or(0);
-                        if a == 0 && k == 0x104 {
-                            let pipe = self.rec.cur_pipeline;
-                            if set.is_some() {
-                                let slot = u.slot;
-                                self.note(
-                                    "root view address 0 bound by the title (user word 0x104)",
-                                    || format!("pipeline {pipe:#x} slot {slot}"),
-                                );
-                            } else {
-                                self.fail(
-                                    "address 0 handed to the GPU: root address never set (user word 0x104)",
-                                    format!("pipeline {pipe:#x} slot {}", u.slot),
-                                );
-                            }
-                        }
-                        if k == 0x104 { a as u32 } else { (a >> 32) as u32 }
-                    }
-                    k => {
-                        self.fail("host user word unknown", format!("{k:#x}"));
-                        0
-                    }
-                },
-                r => {
-                    self.fail("user word kind not filled", format!("root code {r}"));
-                    0
-                }
-            };
-            if base + (u.index as usize) < w.len() {
-                w[base + u.index as usize] = v;
-            }
-        }
+        crate::draw::build_push_block(self, stage, trs)
     }
 
     #[inline]

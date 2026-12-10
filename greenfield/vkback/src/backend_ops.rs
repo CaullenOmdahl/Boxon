@@ -144,18 +144,8 @@ impl Backend for VulkanBackend {
         self.slot_read_at(v.addr);
     }
     fn barrier(&mut self, b: &[frame::d3d::ResBarrier]) {
-        use frame::d3d::ResBarrier as B;
-        // D3D12 states: these bits are write states; any other non-zero state only reads.
-        const WRITES: u32 = 0x4 | 0x8 | 0x10 | 0x100 | 0x400 | 0x1000;
-        let read_only = |s: u32| s != 0 && s & WRITES == 0;
         let skip_rr = crate::sync::skip_rr_enabled();
-        let needed = b.iter().any(|x| match *x {
-            // A split barrier's BEGIN_ONLY half needs no synchronisation; its END_ONLY half does.
-            B::Transition { flags, .. } if flags & 1 != 0 && skip_rr => false,
-            // Read state to read state: no memory hazard and no write to order against.
-            B::Transition { before, after, .. } if skip_rr && read_only(before) && read_only(after) => false,
-            _ => true,
-        });
+        let needed = b.iter().any(|&x| crate::sync::res_barrier_needed(x, skip_rr));
         self.sync.sync_stats.title_barriers += 1;
         if self.marks_on {
             self.prof_tags.record_barriers(b);

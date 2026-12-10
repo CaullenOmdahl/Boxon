@@ -205,6 +205,76 @@ pub(crate) fn classify_ebarrier_groups(groups: &[frame::d3d::BarrierGroup]) -> E
     need
 }
 
+/// Single D3D12 legacy `ResBarrier` read-only / `BEGIN_ONLY` elision rule.
+// INVARIANT (#186): Single D3D12 ResBarrier read-only/BEGIN_ONLY elision rule shared by
+// `backend_ops`, `liststage`, and `execworker`.
+#[inline]
+pub(crate) fn res_barrier_needed(x: frame::d3d::ResBarrier, skip_rr: bool) -> bool {
+    // D3D12 states: these bits are write states; any other non-zero state only reads.
+    const WRITES: u32 = 0x4 | 0x8 | 0x10 | 0x100 | 0x400 | 0x1000;
+    let read_only = |s: u32| s != 0 && s & WRITES == 0;
+    match x {
+        // A split barrier's BEGIN_ONLY half needs no synchronisation; its END_ONLY half does.
+        frame::d3d::ResBarrier::Transition { flags, .. } if flags & 1 != 0 && skip_rr => false,
+        // Read state to read state: no memory hazard and no write to order against.
+        frame::d3d::ResBarrier::Transition { before, after, .. }
+            if skip_rr && read_only(before) && read_only(after) =>
+        {
+            false
+        }
+        _ => true,
+    }
+}
+
+/// Zero-allocation scanner over raw `Entry::BarrierGroupsFull` wire bytes (#186, #227).
+/// Walks all `n` groups so `on_resource(id, is_present_layout_31)` observes every texture/buffer
+/// resource even after [`EBarrierNeed::Memory`] is reached, returning `(n, need)`.
+pub(crate) fn scan_ebarrier_groups_raw(
+    args: &[u8],
+    mut on_resource: impl FnMut(u64, bool),
+) -> (usize, EBarrierNeed) {
+    let mut a = frame::rd::Rd::new(args);
+    let count = a.u32();
+    let groups = a.bytes().unwrap_or(&[]);
+    let n = (groups.len() / 16).min(count as usize);
+    let mut need = if n < count as usize { EBarrierNeed::Memory } else { EBarrierNeed::None };
+    for gi in 0..n {
+        let kind = frame::rd::u32_at(groups, gi * 16);
+        let b = a.bytes().unwrap_or(&[]);
+        match kind {
+            1 => {
+                for chunk in b.chunks_exact(64) {
+                    let resource = frame::rd::u64_at(chunk, 24);
+                    let is_present = frame::rd::u32_at(chunk, 20) == 31;
+                    on_resource(resource, is_present);
+                    let sync = [frame::rd::u32_at(chunk, 0), frame::rd::u32_at(chunk, 4)];
+                    let access = [frame::rd::u32_at(chunk, 8), frame::rd::u32_at(chunk, 12)];
+                    need = merge_ebarrier_need(need, sync, access);
+                }
+            }
+            2 => {
+                for chunk in b.chunks_exact(40) {
+                    on_resource(frame::rd::u64_at(chunk, 16), false);
+                    let sync = [frame::rd::u32_at(chunk, 0), frame::rd::u32_at(chunk, 4)];
+                    let access = [frame::rd::u32_at(chunk, 8), frame::rd::u32_at(chunk, 12)];
+                    need = merge_ebarrier_need(need, sync, access);
+                }
+            }
+            0 => {
+                for chunk in b.chunks_exact(16) {
+                    let sync = [frame::rd::u32_at(chunk, 0), frame::rd::u32_at(chunk, 4)];
+                    let access = [frame::rd::u32_at(chunk, 8), frame::rd::u32_at(chunk, 12)];
+                    need = merge_ebarrier_need(need, sync, access);
+                }
+            }
+            _ => {
+                need = EBarrierNeed::Memory;
+            }
+        }
+    }
+    (n, need)
+}
+
 /// Zero-allocation classifier over raw `Entry::BarrierGroupsFull` wire bytes (#227).
 pub(crate) fn classify_ebarrier_groups_raw(args: &[u8]) -> EBarrierNeed {
     let mut a = frame::rd::Rd::new(args);
@@ -1056,5 +1126,67 @@ mod tests {
         assert_eq!(d3d12_sync_to_vk(0x200), vk::PipelineStageFlags2::ALL_TRANSFER);
         assert!(d3d12_sync_to_vk(0x8000_0000).contains(vk::PipelineStageFlags2::ALL_COMMANDS));
         assert!(d3d12_sync_to_vk(0x0010_0000).contains(vk::PipelineStageFlags2::ALL_COMMANDS));
+    }
+
+    #[test]
+    fn res_barrier_needed_elides_begin_only_and_read_to_read_only_when_skip_rr() {
+        use frame::d3d::ResBarrier;
+
+        let begin_only = ResBarrier::Transition { resource: 1, subresource: 0, before: 0x8, after: 0x80, flags: 1 };
+        let rr = ResBarrier::Transition { resource: 1, subresource: 0, before: 0x40, after: 0x80, flags: 0 };
+        let write_to_read = ResBarrier::Transition { resource: 1, subresource: 0, before: 0x8, after: 0x80, flags: 0 };
+        let uav = ResBarrier::Uav { resource: 2 };
+        let alias = ResBarrier::Aliasing { before: 3, after: 4 };
+
+        assert!(!res_barrier_needed(begin_only, true));
+        assert!(!res_barrier_needed(rr, true));
+        assert!(res_barrier_needed(write_to_read, true));
+        assert!(res_barrier_needed(uav, true));
+        assert!(res_barrier_needed(alias, true));
+
+        assert!(res_barrier_needed(begin_only, false));
+        assert!(res_barrier_needed(rr, false));
+    }
+
+    #[test]
+    fn scan_ebarrier_groups_raw_collects_objects_and_present_after_memory_need() {
+        use frame::d3d::{BarrierGroup, GroupBarrier};
+
+        let groups = vec![
+            BarrierGroup {
+                kind: 2,
+                barriers: vec![GroupBarrier::Buffer {
+                    resource: 0x100,
+                    sync: [0x80, 0x1000],
+                    access: [0x10, 0x80], // WriteBefore -> Memory
+                    offset: 0,
+                    size: 64,
+                }],
+            },
+            BarrierGroup {
+                kind: 1,
+                barriers: vec![GroupBarrier::Texture {
+                    resource: 0x200,
+                    sync: [0x1000, 0x200],
+                    access: [0x80, 0x80],
+                    layout: [4, 31], // PRESENT layout=31 AFTER Memory was already set
+                    subresources: [0; 6],
+                }],
+            },
+        ];
+        let wire = encode_barrier_groups_wire(&groups);
+        let mut objs = Vec::new();
+        let mut presents = Vec::new();
+        let (n, need) = scan_ebarrier_groups_raw(&wire, |o, p| {
+            objs.push(o);
+            if p {
+                presents.push(o);
+            }
+        });
+        assert_eq!(n, 2);
+        assert_eq!(need, classify_ebarrier_groups_raw(&wire));
+        assert_eq!(need, EBarrierNeed::Memory);
+        assert_eq!(objs, vec![0x100, 0x200]);
+        assert_eq!(presents, vec![0x200]);
     }
 }
