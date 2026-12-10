@@ -1474,6 +1474,9 @@ mod tests {
 
     #[test]
     fn xma_host_carry_survives_pointer_reuse_and_byte_copy_and_clears_on_release() {
+        // INVARIANT (#251): the APU heap is process-wide: without this lock a concurrent test can
+        // take the range `heap_reuses_freed_addresses` just freed, and that test then fails at random.
+        let _serial = lock(&CONTEXT_TESTS);
         let mut overlap_a = std::ptr::null_mut();
         let mut apu_a = 0u32;
         let mut overlap_b = std::ptr::null_mut();
