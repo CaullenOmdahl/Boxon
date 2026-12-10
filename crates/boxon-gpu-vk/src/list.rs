@@ -595,6 +595,8 @@ extern "system" fn shading_rate(this: This, rate: u32, combiners: *const u32) {
     vrs_census::rate(rate, (c0, c1));
     #[cfg(all(windows, feature = "vklive"))]
     crate::record::call!(crate::record::Entry::SetShadingRate, this, rate, c0, c1);
+    // Read only by the recording and census paths above, which not every build compiles.
+    let _ = (this, c0, c1);
 }
 
 /// `RSSetShadingRateImage(resource)` (slot 125 / `0x3e8`, newer `0x3f8`):
@@ -614,8 +616,11 @@ mod vrs_census {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    /// `(rate, combiner 0, combiner 1)` and how many calls set it.
+    type RateCount = ((u32, u32, u32), u64);
+
     static RATE_CALLS: AtomicU64 = AtomicU64::new(0);
-    static RATES: Mutex<Vec<((u32, u32, u32), u64)>> = Mutex::new(Vec::new());
+    static RATES: Mutex<Vec<RateCount>> = Mutex::new(Vec::new());
     static IMAGE_CALLS: AtomicU64 = AtomicU64::new(0);
     static IMAGES: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 

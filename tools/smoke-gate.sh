@@ -135,7 +135,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ -n "$PRESET" ]]; then
-  # Preset defaults: bare (1080p@0.50, BOXON_RT=0), series-s (1080p@1.00, BOXON_RT=1),
+  # Preset defaults: bare (1080p@0.50, BOXON_RT=0), series-s (1080p@0.67, BOXON_RT=1),
   # series-x (4K@0.67, BOXON_RT=1), max (4K@1.00, BOXON_RT=1).
   case "$PRESET" in
     bare)
@@ -151,7 +151,7 @@ if [[ -n "$PRESET" ]]; then
     series-s)
       [[ "$CONSOLE_PROFILE_SET" -eq 0 ]] && CONSOLE_PROFILE="series-s"
       [[ "$OUTPUT_RES_SET" -eq 0 ]] && OUTPUT_RES="1920x1080"
-      [[ "$RENDER_SCALE_SET" -eq 0 ]] && RENDER_SCALE="1.00"
+      [[ "$RENDER_SCALE_SET" -eq 0 ]] && RENDER_SCALE="0.67"
       [[ "$RT_OFF_SET" -eq 0 ]] && RT_OFF=0
       [[ "$MIP_DROP_SET" -eq 0 ]] && MIP_DROP="0"
       [[ "$SHADOW_SCALE_SET" -eq 0 ]] && SHADOW_SCALE="native"
