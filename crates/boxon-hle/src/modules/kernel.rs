@@ -757,6 +757,10 @@ mod host {
 mod tests {
     use super::*;
 
+    // Windows path semantics: `set_image_path` normalizes with `std::path::absolute`, which on a Unix
+    // host prepends the current directory to `C:\title\game.exe`, so this runs on Windows only (the
+    // Wine step of tools/ci-local.sh covers it there). See #241.
+    #[cfg(windows)]
     #[test]
     fn title_images_report_their_original_path() {
         let base = 0x7000_0000_0000;
@@ -776,6 +780,9 @@ mod tests {
         assert_eq!(&small, &[b'C', b':', b'\\', 0]);
     }
 
+    // Used by the Windows-only tests below (`host_lookups_by_name_get_our_overrides`,
+    // `title_dlls_and_pseudo_modules_are_found_by_name`).
+    #[cfg(windows)]
     fn w(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(Some(0)).collect()
     }
@@ -815,6 +822,10 @@ mod tests {
         );
     }
 
+    // Windows path semantics: the image is found by the file name of a `C:\...` path, which a Unix
+    // host does not split on `\`, so this runs on Windows only (the Wine step of
+    // tools/ci-local.sh covers it there). See #241.
+    #[cfg(windows)]
     #[test]
     fn title_dlls_and_pseudo_modules_are_found_by_name() {
         let base = 0x7100_0000_0000usize;

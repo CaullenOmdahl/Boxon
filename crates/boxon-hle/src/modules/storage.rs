@@ -178,9 +178,16 @@ static VTABLE: Methods<8> = Methods([
 
 #[cfg(test)]
 mod tests {
+    // The only test here is Windows-only (see below), so these imports are too.
+    #[cfg(windows)]
     use super::*;
+    #[cfg(windows)]
     use crate::modules::xgameruntime::method;
 
+    // The storage drive exists on Windows only (`folder()` maps the title's folder to a drive letter
+    // there and answers NOT_SUPPORTED elsewhere), so this runs on Windows only (the Wine step of
+    // tools/ci-local.sh covers it there). See #241.
+    #[cfg(windows)]
     #[test]
     fn serves_a_drive_over_the_title_folder_and_its_quota() {
         type Size = extern "system" fn(This, *mut usize) -> HRESULT;
