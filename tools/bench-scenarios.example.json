@@ -1,0 +1,23 @@
+{
+  "data_dir": "~/.local/share/boxon/bench-saves",
+  "scenarios": {
+    "scene-a": {
+      "save_slot": "SLOT0001",
+      "input_action": "none",
+      "settle_secs": 24,
+      "world_secs": 80
+    },
+    "scene-b": {
+      "save_slot": "SLOT0002",
+      "input_action": "none",
+      "settle_secs": 24,
+      "world_secs": 80
+    },
+    "scene-c": {
+      "save_slot": "SLOT0003",
+      "input_action": "enter-and-drive",
+      "settle_secs": 24,
+      "world_secs": 84
+    }
+  }
+}
