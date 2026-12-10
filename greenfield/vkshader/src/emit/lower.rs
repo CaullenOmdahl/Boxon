@@ -1517,6 +1517,11 @@ mod tests {
     /// (s0..s3) into v1..v4, runs `body`, and stores v0 to a raw buffer from a
     /// descriptor table, so the vector instructions in `body` have an effect.
     fn lowers_valu(body: &[u32]) -> Result<(), crate::ShaderError> {
+        lowers_valu_lowered(body).map(|_| ())
+    }
+
+    /// [`lowers_valu`], keeping the lowered module for instruction counts.
+    fn lowers_valu_lowered(body: &[u32]) -> Result<Lowered, crate::ShaderError> {
         let mut words = vec![
             0xBE85_0380, // s_mov_b32 s5, 0
             0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0
@@ -1549,7 +1554,6 @@ mod tests {
             vec![constants, root(RootType::Table, 4, 1)],
             vec![buffer],
         )
-        .map(|_| ())
     }
 
     #[test]
@@ -1560,6 +1564,63 @@ mod tests {
             let word = op << 25 | 2 << 9 | 0x101;
             lowers_valu(&[word]).unwrap_or_else(|e| panic!("VOP2 {op:#x}: {e}"));
         }
+    }
+
+    /// Lowers `body` with every [`super::wave_analysis::host_rdna`] bit off,
+    /// so the non-RDNA lowering is measured whatever machine runs the test.
+    fn lowers_valu_off_rdna(body: &[u32]) -> Lowered {
+        super::wave_analysis::TEST_RDNA.with(|bits| {
+            bits.set(Some(0));
+            let lowered = lowers_valu_lowered(body).expect("lower");
+            bits.set(None);
+            lowered
+        })
+    }
+
+    #[test]
+    fn legacy_multiplies_of_a_value_skip_the_zero_guard_on_every_host() {
+        // v_mul_f32 v0, v1, v1 (src0 257 is v1; vsrc1 1 is v1)
+        let plain = lowers_valu_off_rdna(&[0x08 << 25 | 1 << 9 | 257]);
+        // v_mul_legacy_f32 v0, v1, v1: no factor of a value with itself can
+        // be zero with the other an infinity or no number, so the guard is
+        // not asked for (#228).
+        let legacy = lowers_valu_off_rdna(&[0x07 << 25 | 1 << 9 | 257]);
+        assert_eq!(legacy.selects, plain.selects);
+        assert_eq!(legacy.cmp_preds.len(), plain.cmp_preds.len());
+    }
+
+    #[test]
+    fn legacy_multiplies_with_one_finite_factor_ask_one_comparison() {
+        // v_cvt_f32_u32 v2, v1: v2 is finite whatever v1 holds.
+        let cvt = 0x7E00_0000 | 2 << 17 | 0x006 << 9 | 257;
+        // v_mul_f32 v0, v2, v1
+        let plain = lowers_valu_off_rdna(&[cvt, 0x08 << 25 | 1 << 9 | 258]);
+        // v_mul_legacy_f32 v0, v2, v1: only v2 can be the zero an infinity
+        // or no number of v1 turns into a zero, so one comparison asks it.
+        let legacy = lowers_valu_off_rdna(&[cvt, 0x07 << 25 | 1 << 9 | 258]);
+        assert_eq!(legacy.selects, plain.selects + 1);
+        assert_eq!(legacy.cmp_preds.len(), plain.cmp_preds.len() + 1);
+    }
+
+    #[test]
+    fn legacy_multiplies_with_a_non_zero_constant_skip_the_guard() {
+        // v_mul_f32 v0, 1.0, v1 (src0 242 is the inline constant 1.0f)
+        let plain = lowers_valu_off_rdna(&[0x08 << 25 | 1 << 9 | 242]);
+        // v_mul_legacy_f32 v0, 1.0, v1: the constant cannot be the zero.
+        let legacy = lowers_valu_off_rdna(&[0x07 << 25 | 1 << 9 | 242]);
+        assert_eq!(legacy.selects, plain.selects);
+        assert_eq!(legacy.cmp_preds.len(), plain.cmp_preds.len());
+    }
+
+    #[test]
+    fn legacy_multiplies_of_two_unknowns_keep_both_comparisons() {
+        // v_mul_f32 v0, v1, v3: v1 holds s0, v3 holds s2.
+        let plain = lowers_valu_off_rdna(&[0x08 << 25 | 3 << 9 | 257]);
+        // v_mul_legacy_f32 v0, v1, v3: either may be the zero, so both are
+        // asked.
+        let legacy = lowers_valu_off_rdna(&[0x07 << 25 | 3 << 9 | 257]);
+        assert_eq!(legacy.selects, plain.selects + 1);
+        assert_eq!(legacy.cmp_preds.len(), plain.cmp_preds.len() + 2);
     }
 
     #[test]

@@ -343,9 +343,12 @@ pub mod rdna {
     /// `v_max_f32` and the like: the host's FMax and FMin, without the code
     /// that orders -0 below +0.
     pub const MAX_MIN: u32 = 1;
-    /// `v_mul_legacy_f32` and the like (0 times anything is 0): a plain product
-    /// where no factor can be an infinity or no number where the other is 0,
-    /// and one comparison where it can. A zero may have the other sign.
+    /// `v_mul_legacy_f32` and the like (0 times anything is 0): the
+    /// comparisons that ask which factor is zero, as a minimum of the
+    /// factors' magnitudes (one comparison against 0 where a factor is
+    /// finite or a non-zero constant; the plain product where no factor can
+    /// be an infinity or no number). The elisions apply on every host; only
+    /// the `min` shape is RDNA's. A zero may have the other sign.
     pub const LEGACY: u32 = 2;
     /// `v_med3_f32` of a value between two ordered constants: a minimum of a
     /// maximum.
