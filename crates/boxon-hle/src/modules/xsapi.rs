@@ -289,6 +289,7 @@ mod tests {
 
     #[test]
     fn xsapi_offline_stubs_cover_lifecycle_scid_context_and_async() {
+        let _title = runtime::TITLE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(XblInitialize(std::ptr::null()), S_OK);
         runtime::set_title(runtime::Title {
             id: 0x4444_0001,

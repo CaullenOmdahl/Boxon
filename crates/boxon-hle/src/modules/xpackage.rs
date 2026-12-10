@@ -478,6 +478,7 @@ mod tests {
 
     #[test]
     fn the_installation_is_complete_and_alone() {
+        let _title = runtime::TITLE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let this: This = &OBJECT;
         type Id = extern "system" fn(This, usize, *mut u8) -> HRESULT;
         let mut id = [0u8; 33];

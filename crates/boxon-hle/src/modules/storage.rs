@@ -195,6 +195,7 @@ mod tests {
         type Space = extern "system" fn(This, *mut SpaceInfo) -> HRESULT;
         type Prompt = extern "system" fn(This, u64, *mut AsyncBlock) -> HRESULT;
         type Result = extern "system" fn(This, *mut AsyncBlock) -> HRESULT;
+        let _title = runtime::TITLE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let this: This = &OBJECT;
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("save.dat"), [0u8; 100]).unwrap();

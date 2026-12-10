@@ -202,6 +202,11 @@ impl Title {
 
 static TITLE: Mutex<Option<Title>> = Mutex::new(None);
 
+/// Held by every test that sets or reads the process-wide title, so parallel tests do not see
+/// each other's title between their calls.
+#[cfg(test)]
+pub static TITLE_TESTS: Mutex<()> = Mutex::new(());
+
 pub fn set_title(title: Title) {
     *TITLE.lock().unwrap_or_else(|e| e.into_inner()) = Some(title);
 }
