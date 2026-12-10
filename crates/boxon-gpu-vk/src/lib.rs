@@ -93,6 +93,7 @@ pub mod query;
 pub mod queue;
 pub mod resource;
 pub mod root;
+mod root_blob;
 #[cfg(windows)]
 mod safecopy;
 pub mod sampler_feedback;

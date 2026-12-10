@@ -82,18 +82,12 @@
 
 mod alike;
 mod bitcode;
-mod container;
+pub(crate) mod container;
 mod counted;
 mod halves;
 pub mod rules;
-#[cfg(all(test, windows))]
-mod cube_lod_tests;
-#[cfg(all(test, windows))]
-mod diff_tests;
 #[cfg(test)]
 mod firstlane_tests;
-#[cfg(all(test, windows))]
-mod intersect_tests;
 #[cfg(test)]
 mod lds_bounds_tests;
 #[cfg(test)]
@@ -102,13 +96,9 @@ mod lds_init_tests;
 mod loopwave_tests;
 #[cfg(test)]
 mod memflat_tests;
-#[cfg(all(windows, any(test, feature = "host")))]
-pub mod host;
 mod lower;
 mod made;
 mod own_bits;
-#[cfg(all(test, windows))]
-mod permlane_tests;
 pub(crate) mod rayquery;
 mod rect;
 mod sampler;
@@ -117,16 +107,6 @@ mod sig_parse;
 mod threading;
 #[cfg(windows)]
 pub mod validator;
-#[cfg(all(test, windows))]
-mod probe_tests;
-#[cfg(all(test, windows))]
-mod size_tests;
-#[cfg(all(test, windows))]
-mod valu_tests;
-#[cfg(all(test, windows))]
-mod waterfall_tests;
-#[cfg(all(test, windows))]
-mod wave64_tests;
 mod wave;
 
 use crate::dxbc::{Container, FourCC};
@@ -2048,81 +2028,6 @@ mod tests {
 
     #[test]
     #[cfg(windows)]
-    fn stub_pipeline_is_created() {
-        let host = match super::host::Host::new(false) {
-            Ok(host) => host,
-            Err(e) => {
-                eprintln!("no SM 6.6 device ({e}); skipped");
-                return;
-            }
-        };
-        let ps = super::HostShader {
-            stage: crate::HwStage::Ps,
-            dxil: constant_color(),
-            user_data: Vec::new(),
-            samplers: Vec::new(),
-            static_samplers: Vec::new(),
-            root_cbvs: Vec::new(),
-            root_srvs: Vec::new(),
-            root_uavs: Vec::new(),
-            root_indexed_views: Vec::new(),
-            half_views: Vec::new(),
-            kept_per_lane: None,
-        };
-        let file = |var: &str, stage| {
-            std::env::var(var).ok().map(|p| super::HostShader {
-                stage,
-                dxil: std::fs::read(p).unwrap(),
-                user_data: Vec::new(),
-                samplers: Vec::new(),
-                static_samplers: Vec::new(),
-                root_cbvs: Vec::new(),
-                root_srvs: Vec::new(),
-                root_uavs: Vec::new(),
-                root_indexed_views: Vec::new(),
-                half_views: Vec::new(),
-                kept_per_lane: None,
-            })
-        };
-        let ps = file("BOXON_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
-        let vs = file("BOXON_REF_VS", crate::HwStage::Vs)
-            .unwrap_or_else(|| super::host::stub_vs(&ps).unwrap());
-        if let Ok(mut v) = super::validator::Validator::load(
-            super::validator::Validator::default_path().as_deref(),
-        ) {
-            v.validate(&mut vs.dxil.clone()).unwrap();
-        }
-        host.pipeline(&vs, &ps).unwrap();
-        // The hash check is Windows' D3D12 runtime's. Under wine the runtime is
-        // vkd3d-proton, which checks no hash (a zero digest is accepted), so the
-        // refusals are not asked there (found 2026-11-29, tests-shwin.sh).
-        // SAFETY: plain lookups of a loaded module and an export by name.
-        let under_wine = unsafe {
-            use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
-            !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
-        };
-        if under_wine {
-            eprintln!("under wine (vkd3d-proton checks no container hash): refusals not asked");
-            return;
-        }
-        // The runtime checks the container hash: no hash or a wrong one is
-        // refused. (Recent runtimes also take sixteen 0x01 bytes, a bypass
-        // value; ours works with older ones too.)
-        let mut wrong = ps.dxil[4..20].to_vec();
-        wrong[0] ^= 1;
-        for digest in [&[0u8; 16][..], &wrong] {
-            let mut other = ps.clone();
-            other.dxil[4..20].copy_from_slice(digest);
-            assert!(
-                host.pipeline(&vs, &other).is_err(),
-                "digest {digest:02x?} accepted"
-            );
-        }
-    }
-
-    #[test]
-    #[cfg(windows)]
     fn constant_color_validates() {
         let mut c = constant_color();
         let path = super::validator::Validator::default_path();
@@ -2133,143 +2038,6 @@ mod tests {
         let ours = c[4..20].to_vec();
         v.validate(&mut c).unwrap();
         assert_eq!(c[4..20], ours[..], "our hash differs from the validator's");
-    }
-
-    /// A pixel program of `words` with no user data.
-    #[cfg(windows)]
-    fn emit_native(words: &[u32], input_addr: u32) -> NativeProgram {
-        NativeProgram {
-            stage: HwStage::Ps,
-            wave64: false,
-            vgprs: 4,
-            layout: vec![],
-            used: vec![],
-            io: StageIo::Ps {
-                inputs: vec![],
-                input_addr,
-                db_shader_control: 0,
-                patches: vec![],
-            },
-            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
-        }
-    }
-
-    /// A pixel program that takes its neighbour's position across its quad
-    /// (`ds_swizzle_b32`, as the console's compiler makes derivatives) and
-    /// exports the differences in x and y: 1 and -1 in every pixel of a
-    /// triangle, those at its edges too, whose neighbours are helpers.
-    #[test]
-    #[cfg(windows)]
-    fn quad_neighbours_at_a_triangles_edge_are_read() {
-        use super::host::{Draw, Host, Root};
-        use windows::Win32::Graphics::Direct3D12::{
-            D3D12_SHADER_VISIBILITY_MESH, D3D12_SHADER_VISIBILITY_PIXEL,
-        };
-        let _one = super::valu_tests::ONE_AT_A_TIME
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        // v2, v3: position x, y (input address: POS_X and POS_Y after the
-        // two perspective barycentrics).
-        let swizzle = |dst: u32, src: u32, pattern: u32| {
-            [
-                0xD800_0000 | 0x35 << 18 | 0x8000 | pattern,
-                dst << 24 | src,
-            ]
-        };
-        let mut words = vec![0xBEFC_0380u32]; // s_mov_b32 m0, 0
-        words.extend(swizzle(4, 2, 0xB1)); // lanes 1 0 3 2
-        words.extend(swizzle(5, 3, 0x4E)); // lanes 2 3 0 1
-        words.extend(swizzle(6, 2, 0xA0)); // lanes 0 0 2 2
-        words.extend([
-            0x0808_0504,  // v_sub_f32 v4, v4, v2
-            0x080A_0705,  // v_sub_f32 v5, v5, v3
-            0x080C_0506,  // v_sub_f32 v6, v6, v2
-            0xF800_180F,
-            0x0302_0504, // exp mrt0 v4, v5, v2, v3 done vm
-            0xBF81_0000,
-        ]);
-        let _ = 6;
-        let mut native = emit_native(&words, 1 << 1 | 1 << 8 | 1 << 9);
-        native.vgprs = 8;
-        let out = SigElement {
-            name: "SV_Target".into(),
-            index: 0,
-            kind: 16,
-            comp: 9,
-            interp: 0,
-            row: Some(0),
-            col: 0,
-            cols: 4,
-            usage: 15,
-            half: false,
-        };
-        let position = SigElement {
-            name: "SV_Position".into(),
-            index: 0,
-            kind: 3,
-            comp: 9,
-            interp: 4,
-            row: Some(0),
-            col: 0,
-            cols: 4,
-            usage: 3,
-            half: false,
-        };
-        let isg1 = container::signature(&[position], true);
-        let osg1 = container::signature(&[out], false);
-        let bytes = crate::dxbc::build(&[(FourCC::ISG1, &isg1), (FourCC::OSG1, &osg1)]);
-        let c = Container::parse(&bytes).unwrap();
-        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
-        let st = structure::structure(&p).unwrap();
-        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
-        let io = io::raise(&p, &native).unwrap();
-        let ps = emit(&c, &native, &p, &st, &io, &res).unwrap();
-        if let Some(path) = super::validator::Validator::default_path() {
-            let mut v = super::validator::Validator::load(Some(&path)).unwrap();
-            v.validate(&mut ps.dxil.clone()).unwrap();
-        }
-        let ms = triangle_mesh_to(TRIANGLE, 1.3).unwrap();
-        for (label, warp) in [("hardware", false), ("warp", true)] {
-            let Ok(host) = Host::new(warp) else {
-                continue;
-            };
-            let Ok(root) = host.root_signature_for(&[
-                (&ms, D3D12_SHADER_VISIBILITY_MESH),
-                (&ps, D3D12_SHADER_VISIBILITY_PIXEL),
-            ]) else {
-                continue;
-            };
-            let Ok(pso) = host.mesh_pipeline_with(&root, &ms.dxil, &ps.dxil) else {
-                eprintln!("no mesh pipeline on {label}; skipped");
-                continue;
-            };
-            let texels = host
-                .draw(
-                    &root,
-                    &pso,
-                    &Draw {
-                        roots: vec![(0, Root::Constants(vec![0])), (1, Root::Constants(vec![0]))],
-                        textures: &[],
-                        samplers: &[],
-                        vertices: &[],
-                        stride: 0,
-                        size: (16, 16),
-                        mesh_groups: 1,
-                    },
-                )
-                .unwrap_or_else(|e| panic!("{label}: draw: {e}"));
-            let lit: Vec<(usize, &[f32; 4])> = texels.iter().enumerate().filter(|t| t.1[2] != 0.0).collect();
-            assert!((20..240).contains(&lit.len()), "{label}: {} texels lit", lit.len());
-            let bad: Vec<_> = lit
-                .iter()
-                .filter(|(n, t)| {
-                    let x = if n % 2 == 0 { 1.0 } else { -1.0 };
-                    let y = if n / 16 % 2 == 0 { 1.0 } else { -1.0 };
-                    (t[0], t[1]) != (x, y)
-                })
-                .collect();
-            assert!(bad.is_empty(), "{label}: {} of {} texels: {:?}", bad.len(), lit.len(), bad[0]);
-        }
     }
 
     /// Triangle (0, 1, 2), each corner's 9-bit index in its 10-bit field.
@@ -2284,13 +2052,7 @@ mod tests {
     /// (lane & 1 ? 3 : -1, lane & 2 ? 3 : -1, 0.5, 1): triangle (0, 1, 2)
     /// covers the whole target.
     fn triangle_mesh(prim: u32) -> Result<HostShader, ShaderError> {
-        triangle_mesh_to(prim, 4.0)
-    }
-
-    /// The triangle with its far corners at `reach` - 1.
-    fn triangle_mesh_to(prim: u32, reach: f32) -> Result<HostShader, ShaderError> {
-        // (the second corner's y comes out as 2 x its lane bit: half of it)
-        let [x, y] = [reach.to_bits(), (reach / 2.0).to_bits()];
+        let [x, y] = [4.0f32.to_bits(), 2.0f32.to_bits()];
         let words = [
             0xD765_0001u32, // v_mbcnt_lo_u32_b32 v1, -1, 0
             0x0001_00C1,
@@ -2377,85 +2139,6 @@ mod tests {
                 v.validate(&mut _ms.dxil.clone())
                     .unwrap_or_else(|e| panic!("{prim:#x}: {e}"));
             }
-        }
-    }
-
-    /// A triangle mesh program on the host GPU and on WARP (where they have
-    /// mesh shaders): triangle (0, 1, 2) covers the target with its corners'
-    /// edge flags set as without them; with the culling bit, nothing is lit.
-    #[test]
-    #[cfg(windows)]
-    fn edge_flagged_triangles_draw_as_unflagged_ones() {
-        use super::host::{Draw, Host, Root};
-        use windows::Win32::Graphics::Direct3D12::{
-            D3D12_FEATURE_D3D12_OPTIONS7, D3D12_FEATURE_DATA_D3D12_OPTIONS7,
-            D3D12_MESH_SHADER_TIER_NOT_SUPPORTED, D3D12_SHADER_VISIBILITY_MESH,
-        };
-        let _one = super::valu_tests::ONE_AT_A_TIME
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let ps = constant_color();
-        let mut ran = 0;
-        for (label, warp) in [("hardware", false), ("warp", true)] {
-            let Ok(host) = Host::new(warp) else {
-                eprintln!("no SM 6.6 {label} device; skipped");
-                continue;
-            };
-            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
-            // SAFETY: the query writes the structure of the given size.
-            let queried = unsafe {
-                host.device.CheckFeatureSupport(
-                    D3D12_FEATURE_D3D12_OPTIONS7,
-                    (&raw mut options).cast(),
-                    size_of_val(&options) as u32,
-                )
-            };
-            if queried.is_err() || options.MeshShaderTier == D3D12_MESH_SHADER_TIER_NOT_SUPPORTED {
-                eprintln!("no mesh shaders on the {label} device; skipped");
-                continue;
-            }
-            for (prim, culled) in [
-                (TRIANGLE, false),
-                (TRIANGLE | EDGE_FLAGS, false),
-                (TRIANGLE | EDGE_FLAGS | CULL, true),
-            ] {
-                let ms = triangle_mesh(prim).unwrap();
-                let root = host
-                    .root_signature_for(&[(&ms, D3D12_SHADER_VISIBILITY_MESH)])
-                    .unwrap();
-                let pso = host
-                    .mesh_pipeline_with(&root, &ms.dxil, &ps)
-                    .unwrap_or_else(|e| panic!("{label}: mesh pipeline: {e}"));
-                let texels = host
-                    .draw(
-                        &root,
-                        &pso,
-                        &Draw {
-                            roots: vec![(0, Root::Constants(vec![0]))],
-                            textures: &[],
-                            samplers: &[],
-                            vertices: &[],
-                            stride: 0,
-                            size: (16, 16),
-                            mesh_groups: 1,
-                        },
-                    )
-                    .unwrap_or_else(|e| panic!("{label}: draw: {e}"));
-                let lit = texels.iter().filter(|t| t[3] != 0.0).count();
-                if culled {
-                    assert_eq!(lit, 0, "{label}, {prim:#x}: a culled triangle lit texels");
-                    continue;
-                }
-                assert!(
-                    texels.iter().all(|t| *t == [1.0, 0.5, 0.25, 1.0]),
-                    "{label}, {prim:#x}: {lit} of 256 texels lit"
-                );
-            }
-            eprintln!("{label}: edge-flagged triangles drew");
-            ran += 1;
-        }
-        if ran == 0 {
-            eprintln!("no device with mesh shaders; skipped");
         }
     }
 
@@ -2591,159 +2274,6 @@ mod tests {
         let _ = super::emit(&c, &native, &p, &st, &io, &res);
     }
 
-    /// `s_buffer_load_dwordx4`, `x8` and `x16` from a raw SRV read the dwords
-    /// the console's range-checked load reads, a call a dword or
-    /// (`BOXON_SHADER_OPT` with 64) a call for every four: also where a
-    /// call's four dwords lie across the view's end (the dwords out of it
-    /// are 0, the others are read). On the software adapter only: run the
-    /// test once plain and once with `BOXON_SHADER_OPT=127`.
-    #[test]
-    #[cfg(windows)]
-    fn scalar_buffer_loads_read_the_same_dwords_one_call_or_four() {
-        // (first register, dwords) of the three loads, in order.
-        const LOADS: [(u32, u32); 3] = [(16, 8), (24, 4), (32, 16)];
-        let mut words: Vec<u32> = vec![
-            0xBE85_0380, // s_mov_b32 s5, 0
-            0xF408_0202,
-            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0 (the SRV)
-            0xF408_0302,
-            0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20 (the UAV)
-            0xF42C_0404,
-            0x0000_0000, // s_buffer_load_dwordx8 s[16:23], s[8:11], s0
-            0xF428_0604,
-            0xFA00_0008, // s_buffer_load_dwordx4 s[24:27], s[8:11], 0x8
-            0xF430_0804,
-            0x0200_0004, // s_buffer_load_dwordx16 s[32:47], s[8:11], s1, 0x4
-        ];
-        let mut out_dword = 0u32;
-        for (first, n) in LOADS {
-            for k in 0..n {
-                // v_mov_b32 v1, s<first + k>
-                words.push(0x7E00_0000 | 1 << 17 | 0x001 << 9 | (first + k));
-                // buffer_store_dword v1, s[12:15], offset 4 * out_dword
-                words.push(0x38 << 26 | 0x1C << 18 | (4 * out_dword));
-                words.push(0x80 << 24 | (12 >> 2) << 16 | 1 << 8);
-                out_dword += 1;
-            }
-        }
-        words.push(0xBF81_0000); // s_endpgm
-        let table = |kind, at| crate::UsedResource {
-            kind,
-            root: crate::RootType::Table,
-            table_offset_dwords: at,
-            lower_bound: 0,
-            stride: 4,
-            dwords: 4,
-            user_data: 4,
-            slot: 1,
-        };
-        let native = super::NativeProgram {
-            stage: super::HwStage::Cs,
-            wave64: false,
-            vgprs: 4,
-            layout: vec![
-                crate::RootParam {
-                    root: crate::RootType::Constants,
-                    table_offset_dwords: 0,
-                    sgprs: 4,
-                    base_register: 0,
-                    user_data: 0,
-                    slot: 0,
-                },
-                crate::RootParam {
-                    root: crate::RootType::Table,
-                    table_offset_dwords: 0,
-                    sgprs: 1,
-                    base_register: 0,
-                    user_data: 4,
-                    slot: 1,
-                },
-            ],
-            used: vec![table(crate::ResourceType::Srv, 0), table(crate::ResourceType::Uav, 8)],
-            io: crate::native::StageIo::Cs(crate::native::ComputeIo {
-                rsrc2: 5 << 1,
-                threads: [1, 1, 1],
-            }),
-            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
-        };
-        let p = crate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
-        let res = crate::resource::track(&p, &native.layout, native.stage, None).unwrap();
-        let io = crate::io::raise(&p, &native).unwrap();
-        let st = crate::structure::structure(&p).unwrap();
-        let l = super::lower::lower(&super::lower::Parts {
-            native: &native,
-            p: &p,
-            st: &st,
-            io: &io,
-            res: &res,
-            inputs: Vec::new(),
-            outputs: Vec::new(),
-            prims: Vec::new(),
-            mesh_stride: 0,
-        })
-        .unwrap();
-        // The calls that read the SRV: 28 a dword, 7 with four a call.
-        let wide = shader_opt() & super::bitcode::opt::WIDE != 0;
-        #[cfg(windows)]
-        let mut dxil = l.dxil;
-        if let Ok(mut v) = super::validator::Validator::load(
-            super::validator::Validator::default_path().as_deref(),
-        ) {
-            v.validate(&mut dxil).unwrap();
-        }
-        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-        let Ok(host) = super::host::Host::new(true) else {
-            eprintln!("no software adapter; the dispatch is skipped");
-            return;
-        };
-        let cs = super::HostShader {
-            stage: super::HwStage::Cs,
-            dxil,
-            user_data: l.user_data,
-            samplers: Vec::new(),
-            static_samplers: Vec::new(),
-            root_cbvs: l.root_cbvs,
-            root_srvs: l.root_srvs,
-            root_uavs: l.root_uavs,
-            root_indexed_views: Vec::new(),
-            half_views: Vec::new(),
-            kept_per_lane: None,
-        };
-        let (root, pso) = host.compute_pipeline(&cs).unwrap();
-        // Twelve dwords: the loads below run across the view's end.
-        let data: Vec<u32> = (0..12u32).map(|i| 0x1111_1111u32.wrapping_mul(i + 1) ^ 0x8000_0000).collect();
-        let dword = |byte: u64| -> u32 {
-            if byte.is_multiple_of(4) && byte + 4 <= 4 * data.len() as u64 { data[(byte / 4) as usize] } else { 0 }
-        };
-        for (s0, s1) in [(0u32, 0u32), (16, 0), (24, 4), (40, 28), (48, 44), (8, 12)] {
-            let out = host
-                .dispatch(
-                    &root,
-                    &pso,
-                    &super::host::Dispatch {
-                        roots: vec![(0, super::host::Root::Constants(vec![s0, s1, 0, 0, 0]))],
-                        views: &[
-                            super::host::View::Buffer {
-                                data: &data,
-                                stride: super::host::Stride::Raw,
-                            },
-                            super::host::View::RawUav(32),
-                        ],
-                        samplers: &[],
-                        groups: [1, 1, 1],
-                    },
-                )
-                .unwrap();
-            let starts = [u64::from(s0), 8, u64::from(s1) + 4];
-            let mut want = Vec::new();
-            for (&(_, n), start) in LOADS.iter().zip(starts) {
-                want.extend((0..u64::from(n)).map(|k| dword(start + 4 * k)));
-            }
-            eprintln!("offsets {s0} and {s1}, four dwords a call: {wide}: {:x?}", &out[0][..28]);
-            assert_eq!(out[0][..28], want[..], "offsets {s0} and {s1}, four dwords a call: {wide}");
-        }
-    }
-
     // Exercise the fixup with independent q/den/num, not only a complete
     // division sequence: the important q=NaN corner cannot be assumed away.
     fn div_fixup_corner_fixture() -> super::lower::Lowered {
@@ -2812,7 +2342,7 @@ mod tests {
         let res = crate::resource::track(&p, &native.layout, native.stage, None).unwrap();
         let io = crate::io::raise(&p, &native).unwrap();
         let st = crate::structure::structure(&p).unwrap();
-        let l = super::lower::lower(&super::lower::Parts {
+        super::lower::lower(&super::lower::Parts {
             native: &native,
             p: &p,
             st: &st,
@@ -2823,8 +2353,7 @@ mod tests {
             prims: Vec::new(),
             mesh_stride: 0,
         })
-        .unwrap();
-        l
+        .unwrap()
     }
 
     #[test]
@@ -2833,57 +2362,8 @@ mod tests {
         assert!(!l.dxil.is_empty());
     }
 
-    #[cfg(windows)]
     #[test]
-    #[ignore = "requires an explicitly available D3D12 adapter"]
-    fn div_fixup_corner_program_executes_on_gpu() {
-        let l = div_fixup_corner_fixture();
-        let dxil = l.dxil;
-        let host = super::host::Host::new(false).expect("D3D12 adapter required for this test");
-        let cs = super::HostShader {
-            stage: super::HwStage::Cs,
-            dxil,
-            user_data: l.user_data,
-            samplers: Vec::new(),
-            static_samplers: Vec::new(),
-            root_cbvs: l.root_cbvs,
-            root_srvs: l.root_srvs,
-            root_uavs: l.root_uavs,
-            root_indexed_views: Vec::new(),
-            half_views: Vec::new(),
-            kept_per_lane: None,
-        };
-        let (root, pso) = host.compute_pipeline(&cs).unwrap();
-        let cases: [(u32, u32, u32, u32); 12] = [
-            (0x7fc00000, 0x3f800000, 0x00000000, 0x00000000),
-            (0x7fc00000, 0xbf800000, 0x00000000, 0x80000000),
-            (0x7fc00000, 0xbf800000, 0x80000000, 0x00000000),
-            (0x7fc00000, 0x7f800000, 0x3f800000, 0x00000000),
-            (0x7fc00000, 0xff800000, 0x40400000, 0x80000000),
-            (0x7fc00000, 0x00000000, 0x3f800000, 0x7f800000),
-            (0x7fc00000, 0x3f800000, 0x7f800000, 0x7f800000),
-            (0x7fc00000, 0x3f800000, 0x3f800000, 0x7f800000),
-            (0x7fc00000, 0x00000000, 0x00000000, 0xffc00000),
-            (0x7fc00000, 0x7f800000, 0x7f800000, 0xffc00000),
-            (0x40000000, 0x3f800000, 0x7fa00000, 0x7fe00000),
-            (0x40000000, 0xffa00000, 0x3f800000, 0xffe00000),
-        ];
-        let inputs: Vec<u32> = cases.iter().flat_map(|&(q, d, n, _)| [q, d, n, 0]).collect();
-        let out = host.dispatch(&root, &pso, &super::host::Dispatch {
-            roots: vec![(0, super::host::Root::Constants(vec![0, 0, 0, 0, 0]))],
-            views: &[
-                super::host::View::Buffer { data: &inputs, stride: super::host::Stride::Raw },
-                super::host::View::RawUav(64),
-            ],
-            samplers: &[], groups: [1, 1, 1],
-        }).unwrap();
-        for (i, case) in cases.iter().enumerate() {
-            assert_eq!(out[0][i], case.3, "q={:#010x} den={:#010x} num={:#010x}", case.0, case.1, case.2);
-        }
-    }
-
-    #[test]
-    fn valu_div_f32_sequence_executes_on_gpu() {
+    fn valu_div_f32_sequence_lowers_and_validates() {
         let words: &[u32] = &[
             0xBE85_0380, // s_mov_b32 s5, 0
             0xF408_0202,
@@ -2983,76 +2463,13 @@ mod tests {
         #[cfg(not(windows))]
         let _ = l;
         #[cfg(windows)]
-        let mut dxil = l.dxil;
-        #[cfg(windows)]
-        if let Ok(mut v) = super::validator::Validator::load(
-            super::validator::Validator::default_path().as_deref(),
-        ) {
-            v.validate(&mut dxil).unwrap();
-        }
-        #[cfg(windows)]
-        if let Ok(host) = super::host::Host::new(false) {
-            let cs = super::HostShader {
-                stage: super::HwStage::Cs,
-                dxil,
-                user_data: l.user_data,
-                samplers: Vec::new(),
-                static_samplers: Vec::new(),
-                root_cbvs: l.root_cbvs,
-                root_srvs: l.root_srvs,
-                root_uavs: l.root_uavs,
-                root_indexed_views: Vec::new(),
-                half_views: Vec::new(),
-                kept_per_lane: None,
-            };
-            let (root, pso) = host.compute_pipeline(&cs).unwrap();
-            let inputs: Vec<u32> = [
-                7.0f32, 3.0, -1.0, 1e-40, 1.0, 1e35, 1e-35, 1e-36, 0.0, 0.0, -1.0, 0.0, -1e35, 1e35,
-            ]
-            .into_iter()
-            .map(f32::to_bits)
-            .collect();
-            let out = host
-                .dispatch(
-                    &root,
-                    &pso,
-                    &super::host::Dispatch {
-                        roots: vec![(0, super::host::Root::Constants(vec![0, 0, 0, 0, 0]))],
-                        views: &[
-                            super::host::View::Buffer {
-                                data: &inputs,
-                                stride: super::host::Stride::Raw,
-                            },
-                            super::host::View::RawUav(64),
-                        ],
-                        samplers: &[],
-                        groups: [1, 1, 1],
-                    },
-                )
-                .unwrap();
-            let got: Vec<f32> = out[0][..7].iter().copied().map(f32::from_bits).collect();
-            assert!((got[0] - (7.0f32 / 3.0)).abs() < 1e-6, "got {:?}", got);
-            assert_eq!(out[0][1], (-1.0f32 / 1e-40).to_bits());
-            assert!(
-                (got[2] - 1e-35).abs() <= 1e-40,
-                "lane 2 got {:?} ({:#x})",
-                got[2],
-                out[0][2]
-            );
-            assert!(
-                (got[3] - 10.0).abs() < 1e-5,
-                "lane 3 got {:?} ({:#x})",
-                got[3],
-                out[0][3]
-            );
-            assert_eq!(out[0][4], 0xFFC0_0000);
-            assert_eq!(out[0][5], (-1.0f32 / 0.0).to_bits());
-            assert!(
-                (got[6] - (-1.0)).abs() < 1e-6,
-                "lane 6 got {:?} ({:#x})",
-                got[6],
-                out[0][6]
-            );
+        {
+            let mut dxil = l.dxil;
+            if let Ok(mut v) = super::validator::Validator::load(
+                super::validator::Validator::default_path().as_deref(),
+            ) {
+                v.validate(&mut dxil).unwrap();
+            }
         }
     }
 }
@@ -3407,125 +2824,6 @@ mod barycentric_tests {
         }
         words.extend([e0, e1, 0xBF81_0000]);
         pixel(&words, PERSP_CENTER).unwrap()
-    }
-
-    #[test]
-    #[cfg(windows)]
-    fn first_half_values_render_on_hardware_and_warp() {
-        use super::bitcode::{Attr, Term};
-        use super::host::{Draw, Host};
-        use super::shader::Shader;
-        let _one = super::valu_tests::ONE_AT_A_TIME
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        // Pass POSITION and TEXCOORD through, with TEXCOORD in the same
-        // output row as the translated pixel shader's input signature.
-        let mut s = Shader::new(false);
-        s.inputs = vec![element("POSITION", 0, 0), element("TEXCOORD", 0, 1)];
-        for e in &mut s.inputs {
-            e.usage = 15;
-        }
-        s.outputs = vec![element("TEXCOORD", 0, 0), element("SV_Position", 3, 1)];
-        for (i, e) in s.outputs.iter_mut().enumerate() {
-            e.usage = 15;
-            e.interp = if i == 1 { 4 } else { 2 };
-        }
-        for row in 0..2 {
-            for col in 0..4 {
-                let args = [s.m.i32(row), s.m.i32(0), s.m.i8(col), s.m.undef(s.t.i32)];
-                let v = s.op(s.entry, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &args);
-                let args = [s.m.i32(1 - row), s.m.i32(0), s.m.i8(col), v];
-                s.op(
-                    s.entry,
-                    "storeOutput.f32",
-                    Attr::NoUnwind,
-                    s.t.void,
-                    5,
-                    &args,
-                );
-            }
-        }
-        s.m.terminate(s.entry, Term::Ret);
-        let vs = HostShader {
-            stage: HwStage::Vs,
-            dxil: s.finish(),
-            user_data: Vec::new(),
-            samplers: Vec::new(),
-            static_samplers: Vec::new(),
-            root_cbvs: Vec::new(),
-            root_srvs: Vec::new(),
-            root_uavs: Vec::new(),
-            root_indexed_views: Vec::new(),
-            half_views: Vec::new(),
-            kept_per_lane: None,
-        };
-        validate(&vs);
-        // One triangle covers an 8x8 target, with attribute values 2, 6, 10.
-        let vertices = [
-            -1.0, 1.0, 0.5, 1.0, 2.0, 0.0, 0.0, 0.0, -1.0, -3.0, 0.5, 1.0, 6.0, 0.0, 0.0, 0.0, 3.0,
-            1.0, 0.5, 1.0, 10.0, 0.0, 0.0, 0.0,
-        ];
-        let mut ran = 0;
-        for (backend, warp) in [("hardware", false), ("WARP", true)] {
-            let Ok(host) = Host::new(warp) else { continue };
-            let mut options =
-                windows::Win32::Graphics::Direct3D12::D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
-            // SAFETY: a correctly sized output for the feature query.
-            unsafe {
-                host.device
-                    .CheckFeatureSupport(
-                        windows::Win32::Graphics::Direct3D12::D3D12_FEATURE_D3D12_OPTIONS3,
-                        (&raw mut options).cast(),
-                        size_of_val(&options) as u32,
-                    )
-                    .unwrap();
-            }
-            if !options.BarycentricsSupported.as_bool() {
-                eprintln!("no barycentrics on {backend}; skipped");
-                continue;
-            }
-            for paired in [false, true] {
-                let ps = first_half_pixel(paired);
-                validate(&ps);
-                let (root, pso) = host.pipeline(&vs, &ps).expect("interpolation pipeline");
-                let out = host
-                    .draw(
-                        &root,
-                        &pso,
-                        &Draw {
-                            roots: Vec::new(),
-                            textures: &[],
-                            samplers: &[],
-                            vertices: &vertices,
-                            stride: 32,
-                            size: (8, 8),
-                            mesh_groups: 0,
-                        },
-                    )
-                    .expect("draw partial interpolation");
-                for (n, texel) in out.iter().enumerate() {
-                    let i = (n / 8) as f32 / 16.0 + 0.5 / 16.0;
-                    let j = (n % 8) as f32 / 16.0 + 0.5 / 16.0;
-                    let partial = 2.0 + i * 4.0;
-                    let want = if paired {
-                        partial + 2.0 + i * 4.0 + j * 8.0
-                    } else {
-                        partial
-                    };
-                    for &got in texel {
-                        assert!(
-                            (got - want).abs() < 1e-5,
-                            "{backend} paired={paired} pixel={n}: got {got}, want {want}"
-                        );
-                    }
-                }
-            }
-            ran += 1;
-            eprintln!("partial interpolation renders correctly on {backend}");
-        }
-        if ran == 0 {
-            eprintln!("no SM 6.6 host with barycentrics; GPU checks skipped");
-        }
     }
 
     /// Both: the attribute is interpolated and J is used as a value.

@@ -9,8 +9,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use anyhow::Result;
 use boxon_vkshader::emit;
 #[cfg(windows)]
-use boxon_vkshader::emit::host::{self, Host};
-#[cfg(windows)]
 use boxon_vkshader::emit::validator::Validator;
 use boxon_vkshader::structure::{self, Atom, LaneExit};
 use boxon_vkshader::{
@@ -61,17 +59,14 @@ struct Tally {
     emit_programs: usize,
     emitted: usize,
     validated: usize,
-    pipelines: usize,
     /// The same for compute programs.
     cs_programs: usize,
     cs_emitted: usize,
     cs_validated: usize,
-    cs_pipelines: usize,
     /// The same for mesh programs.
     ms_programs: usize,
     ms_emitted: usize,
     ms_validated: usize,
-    ms_pipelines: usize,
     /// Reason → programs stopped by it, and the first one.
     failed: BTreeMap<String, (usize, String)>,
     /// With `--list`: one line per program and outcome.
@@ -124,15 +119,12 @@ impl Tally {
         self.emit_programs += other.emit_programs;
         self.emitted += other.emitted;
         self.validated += other.validated;
-        self.pipelines += other.pipelines;
         self.cs_programs += other.cs_programs;
         self.cs_emitted += other.cs_emitted;
         self.cs_validated += other.cs_validated;
-        self.cs_pipelines += other.cs_pipelines;
         self.ms_programs += other.ms_programs;
         self.ms_emitted += other.ms_emitted;
         self.ms_validated += other.ms_validated;
-        self.ms_pipelines += other.ms_pipelines;
         for (k, n) in other.exports {
             *self.exports.entry(k).or_default() += n;
         }
@@ -151,19 +143,16 @@ struct Checks {
     /// Populate the on-disk DXIL shader cache (`--cache`).
     cache: bool,
     /// Shaders named in `BOXON_PAIRS` (`vs+ps,...`, label substrings),
-    /// kept to build those pipelines after the walk.
+    /// kept during the walk when requested.
     keep: Option<Kept>,
     #[cfg(windows)]
     validator: Option<Validator>,
-    #[cfg(windows)]
-    host: Option<(Host, emit::HostShader)>,
 }
 
 #[expect(clippy::too_many_arguments, reason = "CLI options map directly here")]
 pub fn run(
     paths: Vec<PathBuf>,
     validate: bool,
-    pipelines: bool,
     list: bool,
     jobs: Option<usize>,
     host_lanes: Option<(u32, u32)>,
@@ -184,13 +173,9 @@ pub fn run(
                 .map_or("dxil.dll".into(), |p| p.display().to_string())
         );
     }
-    #[cfg(windows)]
-    if pipelines {
-        Host::new(false).map_err(anyhow::Error::msg)?;
-    }
     #[cfg(not(windows))]
-    if validate || pipelines {
-        anyhow::bail!("--validate and --pipelines require Windows/Proton");
+    if validate {
+        anyhow::bail!("--validate requires Windows/Proton");
     }
     let _ = (no_native16, portable_views);
     if cache {
@@ -223,7 +208,7 @@ pub fn run(
         .filter_map(|p| p.split_once('+'))
         .map(|(v, p)| (v.trim().to_owned(), p.trim().to_owned()))
         .collect();
-    let fast_cache = cache && !validate && !pipelines && !list && pairs.is_empty();
+    let fast_cache = cache && !validate && !list && pairs.is_empty();
     let kept = std::sync::Arc::new(Mutex::new(Vec::new()));
     let threads =
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
@@ -277,10 +262,6 @@ pub fn run(
                         #[cfg(windows)]
                         validator: validate
                             .then(|| Validator::load(dll.as_deref()).ok())
-                            .flatten(),
-                        #[cfg(windows)]
-                        host: pipelines
-                            .then(|| Host::new(false).ok().map(|h| (h, host::stub_ps())))
                             .flatten(),
                     };
                     while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
@@ -355,36 +336,18 @@ pub fn run(
         t.io_raised, t.io_programs, t.interpolated, t.vertex_values, t.exports, t.compressed
     );
     println!(
-        "DXIL         {} emitted of {} vertex and pixel programs; {} validated, {} pipelines",
-        t.emitted, t.emit_programs, t.validated, t.pipelines
+        "DXIL         {} emitted of {} vertex and pixel programs; {} validated",
+        t.emitted, t.emit_programs, t.validated
     );
     println!(
-        "             {} emitted of {} compute programs; {} validated, {} pipelines",
-        t.cs_emitted, t.cs_programs, t.cs_validated, t.cs_pipelines
+        "             {} emitted of {} compute programs; {} validated",
+        t.cs_emitted, t.cs_programs, t.cs_validated
     );
     println!(
-        "             {} emitted of {} mesh programs; {} validated, {} pipelines",
-        t.ms_emitted, t.ms_programs, t.ms_validated, t.ms_pipelines
+        "             {} emitted of {} mesh programs; {} validated",
+        t.ms_emitted, t.ms_programs, t.ms_validated
     );
-    #[cfg(windows)]
-    if !pairs.is_empty() {
-        let host = Host::new(false).map_err(anyhow::Error::msg)?;
-        let kept = lock(&kept);
-        let find = |name: &str| kept.iter().find(|(l, _)| l.contains(name));
-        for (v, p) in &pairs {
-            let made = match (find(v), find(p)) {
-                (Some((_, vs)), Some((_, ps))) => if vs.stage == HwStage::Ms {
-                    host.mesh_pipeline(vs, ps)
-                } else {
-                    host.pipeline(vs, ps)
-                }
-                .map(|_| "pipeline created".to_owned())
-                .unwrap_or_else(|e| e),
-                _ => "not emitted".to_owned(),
-            };
-            println!("pair {v} + {p}: {made}");
-        }
-    }
+    let _ = &kept;
     let mut lines = t.lines;
     lines.sort();
     for l in lines {
@@ -621,24 +584,6 @@ fn check(
         );
     }
     #[cfg(windows)]
-    if let Some((h, stub_ps)) = &checks.host {
-        let made = match shader.stage {
-            HwStage::Vs => h.pipeline(&shader, stub_ps).map(drop),
-            HwStage::Cs => h.compute_pipeline(&shader).map(drop),
-            HwStage::Ms => h.mesh_pipeline(&shader, stub_ps).map(drop),
-            _ => host::stub_vs(&shader).and_then(|vs| h.pipeline(&vs, &shader).map(drop)),
-        };
-        match made {
-            Ok(()) => {
-                *counter(t, shader.stage, 3) += 1;
-                if t.list {
-                    t.lines.push(format!("{}  pipeline created", label()));
-                }
-            }
-            Err(e) => t.fail(format!("pipeline: {e}"), &label),
-        }
-    }
-    #[cfg(windows)]
     {
         let Some(v) = checks.validator.as_mut() else {
             return;
@@ -680,30 +625,14 @@ fn check(
     }
 }
 
-/// Emission counts of `stage`'s kind: 0 programs, 1 emitted, 2 validated,
-/// 3 pipelines.
+/// Emission counts of `stage`'s kind: 0 programs, 1 emitted, 2 validated.
 fn counter(t: &mut Tally, stage: HwStage, k: usize) -> &mut usize {
-    let [a, b, c, d] = match stage {
-        HwStage::Cs => [
-            &mut t.cs_programs,
-            &mut t.cs_emitted,
-            &mut t.cs_validated,
-            &mut t.cs_pipelines,
-        ],
-        HwStage::Ms => [
-            &mut t.ms_programs,
-            &mut t.ms_emitted,
-            &mut t.ms_validated,
-            &mut t.ms_pipelines,
-        ],
-        _ => [
-            &mut t.emit_programs,
-            &mut t.emitted,
-            &mut t.validated,
-            &mut t.pipelines,
-        ],
+    let [a, b, c] = match stage {
+        HwStage::Cs => [&mut t.cs_programs, &mut t.cs_emitted, &mut t.cs_validated],
+        HwStage::Ms => [&mut t.ms_programs, &mut t.ms_emitted, &mut t.ms_validated],
+        _ => [&mut t.emit_programs, &mut t.emitted, &mut t.validated],
     };
-    [a, b, c, d].into_iter().nth(k).expect("0 to 3")
+    [a, b, c].into_iter().nth(k).expect("0 to 2")
 }
 
 fn tally_io(r: &io::Io, t: &mut Tally) {

@@ -693,9 +693,9 @@ mod tests {
         #[cfg(windows)]
         {
             let g = pipeline(p).host.graphics.as_deref().unwrap();
-            assert_eq!(g.topology.0, 3);
+            assert_eq!(g.topology, 3);
             assert_eq!(
-                (g.targets.NumRenderTargets, g.targets.RTFormats[0].0),
+                (g.targets.num_render_targets, g.targets.rt_formats[0]),
                 (1, 28)
             );
         }

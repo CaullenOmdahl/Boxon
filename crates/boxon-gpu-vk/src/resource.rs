@@ -1520,23 +1520,14 @@ mod tests {
         assert_eq!(info.size, u64::MAX);
     }
 
-    /// The newer description has the host's C layout: the mip region right
-    /// after the flags, 64 bytes in all, so an array of them is read at the
-    /// stride the caller wrote it with.
-    #[cfg(windows)]
+    /// The newer description matches D3D12_RESOURCE_DESC1's 64-byte C layout:
+    /// `Flags` at offset 48 and `SamplerFeedbackMipRegion` right after at 52.
     #[test]
     fn newer_descriptions_have_the_host_layout() {
         use std::mem::offset_of;
-        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1;
-        assert_eq!(size_of::<ResourceDesc1>(), size_of::<D3D12_RESOURCE_DESC1>());
-        assert_eq!(
-            offset_of!(ResourceDesc1, flags),
-            offset_of!(D3D12_RESOURCE_DESC1, Flags)
-        );
-        assert_eq!(
-            offset_of!(ResourceDesc1, mip_region),
-            offset_of!(D3D12_RESOURCE_DESC1, SamplerFeedbackMipRegion)
-        );
+        assert_eq!(size_of::<ResourceDesc1>(), 64);
+        assert_eq!(offset_of!(ResourceDesc1, flags), 48);
+        assert_eq!(offset_of!(ResourceDesc1, mip_region), 52);
     }
 
     /// Two newer descriptions, laid out one after another as a C array:

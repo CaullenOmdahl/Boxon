@@ -11,23 +11,6 @@ mod shader;
 mod title_patch;
 mod translate;
 
-#[cfg(windows)]
-#[repr(transparent)]
-pub struct AgilitySdkPath(*const core::ffi::c_char);
-
-#[cfg(windows)]
-unsafe impl Sync for AgilitySdkPath {}
-
-#[cfg(windows)]
-#[allow(non_upper_case_globals)]
-#[unsafe(no_mangle)]
-pub static D3D12SDKVersion: u32 = 614;
-
-#[cfg(windows)]
-#[allow(non_upper_case_globals)]
-#[unsafe(no_mangle)]
-pub static D3D12SDKPath: AgilitySdkPath = AgilitySdkPath(c".\\D3D12\\".as_ptr());
-
 use std::path::PathBuf;
 
 use anyhow::Result;
@@ -94,10 +77,6 @@ enum Command {
         /// else the newest Windows SDK's).
         #[arg(long)]
         validate: bool,
-        /// Also create a host D3D12 pipeline for each emitted shader
-        /// (translated for this host's wave sizes unless --host-lanes says).
-        #[arg(long)]
-        pipelines: bool,
         /// Translate for a host whose waves are MIN-MAX lanes (32-32 for
         /// NVIDIA, 32-64 for AMD RDNA): shaders that need another wave size
         /// are listed as failures. Default: any wave size.
@@ -191,7 +170,6 @@ fn main() -> Result<()> {
         Command::Translate {
             paths,
             validate,
-            pipelines,
             list,
             jobs,
             host_lanes,
@@ -202,7 +180,6 @@ fn main() -> Result<()> {
         } => translate::run(
             paths,
             validate,
-            pipelines,
             list,
             jobs,
             host_lanes,

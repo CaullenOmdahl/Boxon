@@ -131,9 +131,8 @@ pub(crate) fn u64_at(data: &[u8], at: usize) -> Result<u64, ShaderError> {
         .ok_or(ShaderError::Malformed("truncated"))
 }
 
-/// Builds a container from parts (test helper).
-#[cfg(test)]
-pub fn build(parts: &[(FourCC, &[u8])]) -> Vec<u8> {
+/// Builds a DXBC container with a zero digest.
+fn build_raw(parts: &[(FourCC, &[u8])]) -> Vec<u8> {
     let table = HEADER_SIZE + 4 * parts.len();
     let total = table + parts.iter().map(|(_, d)| 8 + d.len()).sum::<usize>();
     let mut out = Vec::with_capacity(total);
@@ -154,6 +153,20 @@ pub fn build(parts: &[(FourCC, &[u8])]) -> Vec<u8> {
         out.extend_from_slice(d);
     }
     out
+}
+
+/// Builds a container from parts and fills the D3D12 MD5 container digest at `0x04..0x14`.
+pub fn build_hashed(parts: &[(FourCC, &[u8])]) -> Vec<u8> {
+    let mut out = build_raw(parts);
+    let digest = crate::emit::container::hash(&out[20..]);
+    out[4..20].copy_from_slice(&digest);
+    out
+}
+
+/// Builds a container from parts (test helper).
+#[cfg(test)]
+pub fn build(parts: &[(FourCC, &[u8])]) -> Vec<u8> {
+    build_raw(parts)
 }
 
 #[cfg(test)]

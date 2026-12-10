@@ -926,18 +926,26 @@ impl LaunchPlan {
                         "STEAM_COMPAT_DATA_PATH".to_owned(),
                         compat_data.display().to_string(),
                     ));
-                    if std::env::var_os("VKD3D_SHADER_CACHE_PATH").is_none() {
-                        env.push((
-                            "VKD3D_SHADER_CACHE_PATH".to_owned(),
-                            compat_data.join("vkd3d-cache").display().to_string(),
-                        ));
-                    }
                 }
                 if let Some(ref compat_client) = runtime.compat_client_path {
                     env.push((
                         "STEAM_COMPAT_CLIENT_INSTALL_PATH".to_owned(),
                         compat_client.display().to_string(),
                     ));
+                }
+                // INVARIANT (#212): Disable ProtonFixes hooks and Proton upscaler DLL replacement
+                // by default so Boxon boots standalone without host D3D12 / vkd3d-proton interception.
+                if std::env::var_os("PROTON_NO_PROTONFIXES").is_none() {
+                    env.push(("PROTON_NO_PROTONFIXES".to_owned(), "1".to_owned()));
+                }
+                if std::env::var_os("PROTONFIXES_DISABLE").is_none() {
+                    env.push(("PROTONFIXES_DISABLE".to_owned(), "1".to_owned()));
+                }
+                if std::env::var_os("PROTON_FSR4_UPGRADE").is_none() {
+                    env.push(("PROTON_FSR4_UPGRADE".to_owned(), "0".to_owned()));
+                }
+                if std::env::var_os("WINE_UPSCALER_REPLACE").is_none() {
+                    env.push(("WINE_UPSCALER_REPLACE".to_owned(), "0".to_owned()));
                 }
                 env.push(("SteamAppId".to_owned(), "0".to_owned()));
             }
@@ -949,12 +957,6 @@ impl LaunchPlan {
             }
             if let Some(ref umem_so) = runtime.umem_so {
                 env.push(("BOXON_UMEM_SO".to_owned(), umem_so.display().to_string()));
-            }
-            if std::env::var_os("WINEDLLOVERRIDES").is_none() {
-                env.push((
-                    "WINEDLLOVERRIDES".to_owned(),
-                    "d3d12,d3d12core,dxgi,d3dcompiler_47=n".to_owned(),
-                ));
             }
         }
 
@@ -1543,9 +1545,32 @@ mod tests {
             assert_eq!(env_get(&plan.env, "BOXON_VKBACK").as_deref(), Some("2"));
         }
         if std::env::var_os("WINEDLLOVERRIDES").is_none() {
+            assert!(env_get(&plan.env, "WINEDLLOVERRIDES").is_none());
+        }
+        let legacy_vkd3d_cache = concat!("VKD3D_", "SHADER_CACHE_PATH");
+        assert!(env_get(&plan.env, legacy_vkd3d_cache).is_none());
+        if std::env::var_os("PROTON_NO_PROTONFIXES").is_none() {
             assert_eq!(
-                env_get(&plan.env, "WINEDLLOVERRIDES").as_deref(),
-                Some("d3d12,d3d12core,dxgi,d3dcompiler_47=n")
+                env_get(&plan.env, "PROTON_NO_PROTONFIXES").as_deref(),
+                Some("1")
+            );
+        }
+        if std::env::var_os("PROTONFIXES_DISABLE").is_none() {
+            assert_eq!(
+                env_get(&plan.env, "PROTONFIXES_DISABLE").as_deref(),
+                Some("1")
+            );
+        }
+        if std::env::var_os("PROTON_FSR4_UPGRADE").is_none() {
+            assert_eq!(
+                env_get(&plan.env, "PROTON_FSR4_UPGRADE").as_deref(),
+                Some("0")
+            );
+        }
+        if std::env::var_os("WINE_UPSCALER_REPLACE").is_none() {
+            assert_eq!(
+                env_get(&plan.env, "WINE_UPSCALER_REPLACE").as_deref(),
+                Some("0")
             );
         }
 
@@ -2072,10 +2097,21 @@ INVALID_LINE
             env_get("BOXON_FRAME_INTERVAL_MS").as_deref(),
             Some("16.667")
         );
-        assert_eq!(
-            env_get("VKD3D_SHADER_CACHE_PATH").as_deref(),
-            Some("/tmp/compat-data/vkd3d-cache")
-        );
+        let legacy_vkd3d_cache = concat!("VKD3D_", "SHADER_CACHE_PATH");
+        assert_eq!(env_get(legacy_vkd3d_cache), None);
+        assert_eq!(env_get("WINEDLLOVERRIDES"), None);
+        if std::env::var_os("PROTON_NO_PROTONFIXES").is_none() {
+            assert_eq!(env_get("PROTON_NO_PROTONFIXES").as_deref(), Some("1"));
+        }
+        if std::env::var_os("PROTONFIXES_DISABLE").is_none() {
+            assert_eq!(env_get("PROTONFIXES_DISABLE").as_deref(), Some("1"));
+        }
+        if std::env::var_os("PROTON_FSR4_UPGRADE").is_none() {
+            assert_eq!(env_get("PROTON_FSR4_UPGRADE").as_deref(), Some("0"));
+        }
+        if std::env::var_os("WINE_UPSCALER_REPLACE").is_none() {
+            assert_eq!(env_get("WINE_UPSCALER_REPLACE").as_deref(), Some("0"));
+        }
         if find_baseline_flags_file().is_some() {
             assert_eq!(env_get("BOXON_OUTPUT").as_deref(), Some("2560x1440"));
         } else {

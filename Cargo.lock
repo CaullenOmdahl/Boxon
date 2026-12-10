@@ -396,7 +396,6 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "thiserror 2.0.21",
- "windows 0.62.2",
  "windows-sys 0.61.2",
  "zlib-rs",
 ]

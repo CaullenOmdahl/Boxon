@@ -13,7 +13,7 @@ boxon-pe.workspace = true
 boxon-loader.workspace = true
 boxon-hle.workspace = true
 boxon-gpu-vk = { workspace = true, features = ["vklive"] }
-boxon-vkshader = { path = "../../greenfield/vkshader", features = ["host"] }
+boxon-vkshader = { path = "../../greenfield/vkshader" }
 boxon-game.workspace = true
 anyhow.workspace = true
 blake3.workspace = true

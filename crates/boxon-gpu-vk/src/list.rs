@@ -564,7 +564,19 @@ extern "system" fn slot_470(_: This, value: u64) {
 pub(crate) mod state {
     use super::{This, with_state};
     use windows::Win32::Foundation::RECT;
-    use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
+
+    /// ABI-compatible `D3D12_VIEWPORT` (24 bytes).
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(crate) struct Viewport {
+        top_left_x: f32,
+        top_left_y: f32,
+        width: f32,
+        height: f32,
+        min_depth: f32,
+        max_depth: f32,
+    }
+    const _: () = assert!(size_of::<Viewport>() == 24);
 
     /// The console's index buffer view (address, size, format), as recorded.
     #[repr(C)]
@@ -601,7 +613,7 @@ pub(crate) mod state {
     pub(crate) extern "system" fn viewports(
         this: This,
         count: u32,
-        viewports: *const D3D12_VIEWPORT,
+        viewports: *const Viewport,
     ) {
     #[cfg(all(windows, feature = "vklive"))]
     crate::record::call!(crate::record::Entry::Viewports, this, count, crate::record::Bytes::of(viewports, count as usize));
