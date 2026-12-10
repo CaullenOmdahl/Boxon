@@ -210,8 +210,8 @@ impl VulkanBackend {
         }
     }
 
-    /// Applies refcount/residency deltas produced by parallel `FastCommit` `op == 5` transient
-    /// texture commits whose `shown.0[idx]`, `slot_img[idx]`, `image_slots`, and `non_null_slots`
+    /// Applies refcount/residency deltas produced by parallel `FastCommit` `FastOp::TexTransition`
+    /// transient texture commits whose `shown.0[idx]`, `slot_img[idx]`, `image_slots`, and `non_null_slots`
     /// were already updated across worker shards (#168).
     pub(crate) fn apply_fast_tex_deltas(&mut self, img_deltas: &[(u64, u64)], res_deltas: &[(u64, u64, u32)]) {
         for &(old_raw, new_raw) in img_deltas {

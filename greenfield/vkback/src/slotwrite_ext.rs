@@ -78,15 +78,9 @@ impl VulkanBackend {
         if address == 0 {
             return None;
         }
-        let mut key_words = *resource;
-        key_words[1] = 0;
-        key_words[13] = 0;
+        let key_words = crate::slotplan::normalize_placed_key(resource);
         let alias = if self.res.targets_at.contains_key(&address) {
-            let mut b = [0u8; 56];
-            for (i, w) in key_words.iter().enumerate() {
-                b[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
-            }
-            ResourceDesc::parse(&b).and_then(|rd| self.alias_at(address, &rd))
+            crate::slotplan::parse_placed_desc(&key_words).and_then(|rd| self.alias_at(address, &rd))
         } else {
             None
         };
@@ -94,7 +88,7 @@ impl VulkanBackend {
             Some(aid) => aid,
             None => {
                 let &pid = self.res.placed_ids.get(&(address, key_words))?;
-                let first = if !unordered && rest[1] == 4 { rest[4].min(15) } else { 0 };
+                let first = crate::slotplan::placed_first_mip(!unordered, rest[..10].try_into().unwrap());
                 if self.res.held_from.get(&pid).is_some_and(|&h| first < h) {
                     return None;
                 }

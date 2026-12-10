@@ -301,14 +301,9 @@ impl VulkanBackend {
             }
             return Exit::Final("the words resolve to no view; live caches only resolved words (live/slots.rs), so the next read resolves them again");
         };
-        // The console's sampler description, as boxon-gpu-vk's sampler::console turns it into the
-        // D3D12 form (filter, address x3, bias, anisotropy, comparison, border x4, min/max LOD).
-        let console_sampler = if let View::ConsoleSampler(c) = view { Some(crate::viewdesc::console_sampler(c)) } else { None };
-        let view = match &console_sampler {
-            Some(w) => &View::Sampler(*w),
-            None => view,
-        };
-        if let View::Sampler(w) = view {
+        // Classify once via shared `slotplan::classify_owned_view` (#185).
+        let plan = crate::slotplan::classify_owned_view(view);
+        if let crate::slotplan::ResolvedPlan::Sampler { words: w } = plan {
             self.desc.view_addr.remove(v.addr);
             let Some(h) = self.desc.heaps.values().find(|h| h.kind == 1 && v.addr >= h.start && v.addr < h.start + u64::from(h.count) * 16) else {
                 self.fail("sampler slot outside the sampler heap", || format!("{:#x}", v.addr));
@@ -324,8 +319,8 @@ impl VulkanBackend {
                 self.desc.sampler_cache.clear();
                 self.desc.sampler_epoch = epoch;
             }
-            let q = viewdesc::sampler(w);
-            let made = match self.desc.sampler_cache.get(w) {
+            let q = viewdesc::sampler(&w);
+            let made = match self.desc.sampler_cache.get(&w) {
                 Some(&(_, blob)) => Ok(blob),
                 None => {
                     let t1 = crate::tick::Tick::now();
@@ -333,7 +328,7 @@ impl VulkanBackend {
                     self.pf("be:  of which vkCreateSampler (write_view)", t1);
                     made.map(|s| {
                         let blob = self.sampler_blob(s);
-                        self.desc.sampler_cache.insert(*w, (s, blob));
+                        self.desc.sampler_cache.insert(w, (s, blob));
                         self.desc.heap_samplers.push(s);
                         blob
                     })
@@ -358,11 +353,19 @@ impl VulkanBackend {
             return Exit::Uncached;
         };
         let is_tex_srv = matches!(
-            view,
-            View::Shader { desc: Some(d), .. } if d[1] != 1
-        ) || matches!(
-            view,
-            View::Placed { unordered: false, resource: r, desc: d, .. } if r[0] != 1 && d[1] != 1
+            plan,
+            crate::slotplan::ResolvedPlan::ResourceTex { srv: true, .. }
+                | crate::slotplan::ResolvedPlan::PlacedTex { srv: true, .. }
+        );
+        let is_tex = matches!(
+            plan,
+            crate::slotplan::ResolvedPlan::ResourceTex { .. }
+                | crate::slotplan::ResolvedPlan::PlacedTex { .. }
+        );
+        let is_srv_struct = matches!(
+            plan,
+            crate::slotplan::ResolvedPlan::ResourceStruct { srv: true, .. }
+                | crate::slotplan::ResolvedPlan::PlacedStruct { srv: true, .. }
         );
         let prev_srv = self.pin_prev_srv(index, is_tex_srv);
         self.desc.view_addr.remove(v.addr);
@@ -371,16 +374,7 @@ impl VulkanBackend {
         // that cannot be made below reads as null, not as the slot's previous view, as boxon-gpu-vk's
         // `HostHeap::make_at` (descriptor/host.rs: `if kept.is_none() { null_for(view, ..) }`).
         self.slot_reset(index);
-        if self.rtas.clear_structure_view(index)
-            && !matches!(
-                view,
-                View::Shader { desc: Some(d), .. } if d[1] == viewdesc::SRV_STRUCTURE
-            )
-            && !matches!(
-                view,
-                View::Placed { unordered: false, desc: d, .. } if d[1] == viewdesc::SRV_STRUCTURE
-            )
-        {
+        if self.rtas.clear_structure_view(index) && !is_srv_struct {
             self.write_as_slot(index, 0);
         }
         let mut slot_inner = || -> Exit {
@@ -397,150 +391,90 @@ impl VulkanBackend {
             self.fail("slot beyond the descriptor array", || format!("{index}"));
             return Exit::Final("the slot's index is past the backend's descriptor array (slot_cap), whatever its words");
         }
-        match view {
-            _ if {
-                let is_tex = matches!(
-                    view,
-                    View::Shader { desc: Some(d), .. } if d[1] != 1 && d[1] != viewdesc::SRV_STRUCTURE
-                ) || matches!(
-                    view,
-                    View::Unordered { desc: Some(d), .. } if d[1] != 1 && d[1] != viewdesc::SRV_STRUCTURE
-                ) || matches!(
-                    view,
-                    View::Placed { resource: r, desc: d, .. } if r[0] != 1 && d[1] != viewdesc::SRV_STRUCTURE
-                );
-                if !is_tex && let Some(was_uav) = prev_img_binding {
-                    let nb = self.desc.null_blobs[usize::from(was_uav)];
-                    self.queue_desc(u32::from(was_uav), index, &nb);
-                }
-                false
-            } => unreachable!(),
-            View::Constant { address, size } => {
-                let _ = self.write_buffer(index, v.addr, 0, *address, u64::from(*size), 0, true, false, None, false);
+        if !is_tex && let Some(was_uav) = prev_img_binding {
+            let nb = self.desc.null_blobs[usize::from(was_uav)];
+            self.queue_desc(u32::from(was_uav), index, &nb);
+        }
+        let (srv, resource, desc) = match plan {
+            crate::slotplan::ResolvedPlan::Constant { address, size } => {
+                let _ = self.write_buffer(index, v.addr, 0, address, u64::from(size), 0, true, false, None, false);
                 return Exit::Written;
             }
-            View::Shader { resource, desc: Some(d) } if d[1] == 1 => {
-                let (first, num, stride, raw) = viewdesc::buffer(true, d);
-                let Some(&(base, rsize)) = self.res.buffers.get(resource) else {
-                    self.write_null_slot(index);
-                    if *resource == 0 {
-                        return Exit::Final("the words name no buffer (resource 0)");
-                    }
-                    let (r, f) = (*resource, self.res.frame_no);
-                    if was_destroyed(r) {
-                        self.note("buffer view of a destroyed resource (null, stale descriptor)", || format!("{r:#x} {}", gone_text(r, f)));
-                        return Exit::Final("the resource was destroyed; only new words at this slot can show a live view");
-                    }
-                    // Its creation may not have been seen yet.
-                    self.fail("buffer view of an unknown buffer", || format!("{r:#x} {}", gone_text(r, f)));
-                    return Exit::Retry;
-                };
-                self.write_buffer_view(index, v.addr, true, base, rsize, d[0], first, num, stride, raw);
+            crate::slotplan::ResolvedPlan::AddrZero { len } => {
+                let _ = self.write_buffer(index, v.addr, 0, 0, len, 0, true, false, None, false);
                 return Exit::Written;
             }
-            View::Unordered { resource, desc: Some(d), .. } if d[1] == 1 => {
-                let (first, num, stride, raw) = viewdesc::buffer(false, d);
-                let Some(&(base, rsize)) = self.res.buffers.get(resource) else {
+            crate::slotplan::ResolvedPlan::ResourceBuf { srv, resource, desc } => {
+                let (first, num, stride, raw) = viewdesc::buffer(srv, desc);
+                let Some(&(base, rsize)) = self.res.buffers.get(&resource) else {
                     self.write_null_slot(index);
-                    if *resource == 0 {
+                    if resource == 0 {
                         return Exit::Final("the words name no buffer (resource 0)");
                     }
-                    let (r, f) = (*resource, self.res.frame_no);
-                    if was_destroyed(r) {
-                        self.note("buffer view of a destroyed resource (null, stale descriptor)", || format!("{r:#x} {}", gone_text(r, f)));
+                    let f = self.res.frame_no;
+                    if was_destroyed(resource) {
+                        self.note("buffer view of a destroyed resource (null, stale descriptor)", || format!("{resource:#x} {}", gone_text(resource, f)));
                         return Exit::Final("the resource was destroyed; only new words at this slot can show a live view");
                     }
-                    // Its creation may not have been seen yet.
-                    self.fail("buffer view of an unknown buffer", || format!("{r:#x} {}", gone_text(r, f)));
+                    self.fail("buffer view of an unknown buffer", || format!("{resource:#x} {}", gone_text(resource, f)));
                     return Exit::Retry;
                 };
-                self.write_buffer_view(index, v.addr, false, base, rsize, d[0], first, num, stride, raw);
+                self.write_buffer_view(index, v.addr, srv, base, rsize, desc[0], first, num, stride, raw);
                 return Exit::Written;
             }
             // A ray-tracing structure's view has no resource and names its structure by address.
-            View::Shader { desc: Some(d), .. } if d[1] == viewdesc::SRV_STRUCTURE => {
-                self.write_structure_view(index, v.addr, viewdesc::structure(d), d);
+            crate::slotplan::ResolvedPlan::ResourceStruct { srv: true, desc, at }
+            | crate::slotplan::ResolvedPlan::PlacedStruct { srv: true, desc, at } => {
+                self.write_structure_view(index, v.addr, at, desc);
                 return Exit::Written;
             }
-            View::Placed { unordered: false, desc: d, .. } if d[1] == viewdesc::SRV_STRUCTURE => {
-                let words: &[u32; 10] = d[..10].try_into().expect("a placed description has 16 words");
-                self.write_structure_view(index, v.addr, viewdesc::structure(words), words);
-                return Exit::Written;
+            crate::slotplan::ResolvedPlan::ResourceStruct { srv: false, .. }
+            | crate::slotplan::ResolvedPlan::PlacedStruct { srv: false, .. } => {
+                self.fail("view dimension not supported", || format!("{}", viewdesc::SRV_STRUCTURE));
+                self.write_null_slot(index);
+                return Exit::Final("the view's dimension is its words'");
             }
-            View::Placed { unordered, resource, desc: d } if resource[0] == 1 => {
-                let base = u64::from(d[10]) | u64::from(d[11]) << 32;
-                let rsize = u64::from(resource[4]) | u64::from(resource[5]) << 32;
-                // Words 0-9 are a plain D3D12 SRV/UAV description (words 10/11 the address), decoded
-                // through the same layout as a resource's buffer view, FirstElement included: as
-                // boxon-gpu-vk `buffer_range` / `unordered_range` (descriptor/host.rs:3500-3630), which
-                // read `srv_desc(desc[..10])` / `uav_desc(..)` and start at base + FirstElement * element.
-                // The old "first-element field holds other bits" note was about word 3, the SRV
-                // padding word, read before the union offset was fixed (title-crash.md round 5).
-                let words: &[u32; 10] = d[..10].try_into().expect("a placed description has 16 words");
-                let (first, num, stride, raw) = viewdesc::buffer(!*unordered, words);
-                // Format 39 (R32_TYPELESS) reads raw as before, flag or not (the stride table says untyped).
-                let raw = raw || d[0] == 39;
+            crate::slotplan::ResolvedPlan::PlacedBuf { srv, base, rsize, desc } => {
+                let (first, num, stride, raw) = viewdesc::buffer(srv, desc);
+                let raw = raw || desc[0] == 39;
                 if first != 0 {
-                    self.note("placed buffer view with a first element", || format!("slot {index} first {first} num {num} stride {stride} fmt {}", d[0]));
+                    self.note("placed buffer view with a first element", || format!("slot {index} first {first} num {num} stride {stride} fmt {}", desc[0]));
                 }
-                self.write_buffer_view(index, v.addr, !*unordered, base, rsize, d[0], first, num, stride, raw);
+                self.write_buffer_view(index, v.addr, srv, base, rsize, desc[0], first, num, stride, raw);
                 return Exit::Written;
             }
-            _ => {}
-        }
-        let placed_desc;
-        let (srv, resource, desc) = match view {
-            View::Shader { resource, desc } => (true, *resource, desc),
-            View::Unordered { resource, desc, .. } => (false, *resource, desc),
-            View::Placed { unordered, resource: r, desc: d } => {
-                let address = view.placed_address().unwrap_or(0);
-                // Without the filler of the layout (words 1 and 13: what the title's stack held),
-                // as boxon-gpu-vk's `without_filler`: two views of one texture that differ only
-                // there are one texture.
-                let mut key_words = *r;
-                key_words[1] = 0;
-                key_words[13] = 0;
-                let r = &key_words;
-                // (A counter, not the map's length: superseded keys leave the map.)
+            crate::slotplan::ResolvedPlan::ResourceTex { srv, resource, desc } => (srv, resource, desc),
+            crate::slotplan::ResolvedPlan::PlacedTex { srv, address, resource, desc } => {
+                let key_words = crate::slotplan::normalize_placed_key(resource);
                 let next = 0x8000_0000_0000_0000u64 | self.res.placed_next;
-                let id = *self.res.placed_ids.entry((address, *r)).or_insert(next);
+                let id = *self.res.placed_ids.entry((address, key_words)).or_insert(next);
                 if id == next {
                     self.res.placed_next += 1;
                 }
-                let parse_rd = || {
-                    let mut b = [0u8; 56];
-                    for (i, w) in r.iter().enumerate() {
-                        b[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
-                    }
-                    ResourceDesc::parse(&b)
-                };
-                // A view placed over a texture the GPU writes (an R9G9B9E5 view of an R32_UINT
-                // texture compute writes: the sky, the light probes) shows that texture, through
-                // a view of the other format, as boxon-gpu-vk's `alias_of` does; a texture filled
-                // from title memory, which nothing writes, read black.
+                // A view placed over a texture the GPU writes shows that texture through an alias when present.
                 let lat = crate::lat::on();
                 let ta = lat.then(crate::tick::Tick::now);
-                let rd = if self.res.targets_at.contains_key(&address) { parse_rd() } else { None };
+                let rd = if self.res.targets_at.contains_key(&address) {
+                    crate::slotplan::parse_placed_desc(&key_words)
+                } else {
+                    None
+                };
                 let alias = rd.as_ref().and_then(|rd| self.alias_at(address, rd)).filter(|&aid| {
-                    !*unordered || self.res.images.get(&aid).is_some_and(|t| t.desc.flags & 4 != 0)
+                    srv || self.res.images.get(&aid).is_some_and(|t| t.desc.flags & 4 != 0)
                 });
                 if let Some(ta) = ta {
                     self.pf("be:   placed: key, alias_at", ta);
                 }
                 if address == 0 {
-                    // Diagnostic: views at address 0, and those a target registered at 0 answers
-                    // (`targets_at` holds one id per address: a shared key, not an identity).
                     self.res.at_zero.0 += 1;
                     if alias.is_some() {
                         self.res.at_zero.1 += 1;
                     }
                 }
                 let id = alias.unwrap_or(id);
-                let first = if !*unordered && d[1] == 4 { d[4].min(15) } else { 0 };
+                let first = crate::slotplan::placed_first_mip(srv, desc);
                 if alias.is_none() {
-                    // The level the view starts at, as boxon-gpu-vk's `resource::first_mip`
-                    // (resource.rs:1312): shader views of 2D textures (dimension 4) only.
-                    let filled = r[12] & 7 == 0;
+                    let filled = key_words[12] & 7 == 0;
                     let ta = lat.then(crate::tick::Tick::now);
                     self.hold_lower(id, first, filled, index, v.addr);
                     if let Some(ta) = ta {
@@ -548,12 +482,12 @@ impl VulkanBackend {
                     }
                 }
                 if alias.is_none() && !self.res.images.contains_key(&id) {
-                    let Some(mut rd) = rd.or_else(parse_rd) else {
-                        self.fail("placed view with a bad resource description", || format!("{r:x?}"));
+                    let Some(mut rd) = rd.or_else(|| crate::slotplan::parse_placed_desc(&key_words)) else {
+                        self.fail("placed view with a bad resource description", || format!("{key_words:x?}"));
                         self.write_null_slot(index);
                         return Exit::Final("the resource description is part of the slot's words");
                     };
-                    if *unordered {
+                    if !srv {
                         rd.flags |= 4;
                     }
                     // A copy let go because its source went (srclife.rs), whose memory is not back: null, tried again.
@@ -561,10 +495,8 @@ impl VulkanBackend {
                         self.write_null_slot(index);
                         return Exit::Retry;
                     }
-                    // Past the card's line: GTT memory (`texture_place`); past GTT's line too, or when
-                    // speculative `index_slots` placed-image creation hits its per-present budget:
-                    // keep `prev_srv` when available, or bind a `<= 64 KiB` packed tail-mip fallback
-                    // for brand-new SRVs (`#210`) instead of flashing null.
+                    // Past the card's line or speculative `index_slots` placed-image budget:
+                    // keep `prev_srv` when available, or bind a `<= 64 KiB` packed tail-mip fallback (#210).
                     let tp = crate::tick::Tick::now();
                     let no_room = rd.flags & 7 == 0 && address != 0 && self.desc.index_slots && self.texture_place() == crate::srclife::Place::None;
                     let over_budget = rd.flags & 7 == 0
@@ -574,8 +506,8 @@ impl VulkanBackend {
                         && !crate::placed::is_packed_tail_sized(&rd)
                         && self.index_placed_over_budget_for(v.addr);
                     self.pf("be:   placed: texture_place (VRAM/GTT lines, budget queries)", tp);
-                    let has_valid_prev = !*unordered && prev_srv.is_some_and(|p| !self.res.arena.is_fresh(p));
-                    let tail_fb = (!no_room && over_budget && !*unordered && !has_valid_prev && self.res.texw.can_make_tail_fallback(self.res.frame_no))
+                    let has_valid_prev = srv && prev_srv.is_some_and(|p| !self.res.arena.is_fresh(p));
+                    let tail_fb = (!no_room && over_budget && srv && !has_valid_prev && self.res.texw.can_make_tail_fallback(self.res.frame_no))
                         .then(|| crate::placed::tail_mip_first(&rd, first))
                         .flatten();
                     let paced = over_budget && tail_fb.is_none();
@@ -584,10 +516,10 @@ impl VulkanBackend {
                         if !paced {
                             self.res.let_go.1 += 1;
                         }
-                        self.res.lazy.insert(id, (rd, frame::texture::TexKey::Placed { address, desc: *r }));
+                        self.res.lazy.insert(id, (rd, frame::texture::TexKey::Placed { address, desc: key_words }));
                         self.note(if paced { "texture paced (index_slots frame budget)" } else { "texture refused (VRAM budget)" }, || format!("placed {address:#x} {}x{}", rd.width, rd.height));
                         // INVARIANT (#210): Keep previous valid SRV bound across pacing/refusal.
-                        self.keep_prev_srv_or_null(v.addr, index, !*unordered, prev_srv);
+                        self.keep_prev_srv_or_null(v.addr, index, srv, prev_srv);
                         if paced {
                             self.index_placed_pace(v.addr);
                         } else {
@@ -606,7 +538,7 @@ impl VulkanBackend {
                         self.res.texw.record_tail_fallback(self.res.frame_no);
                     }
                     let t1 = crate::tick::Tick::now();
-                    let made = self.make_image(&rd, id, Some(frame::texture::TexKey::Placed { address, desc: *r }));
+                    let made = self.make_image(&rd, id, Some(frame::texture::TexKey::Placed { address, desc: key_words }));
                     self.pf("be:  of which placed image creation (write_view)", t1);
                     if self.desc.index_slots && self.live && tail_fb.is_none() && made.is_ok() {
                         self.index_placed_record(t1.elapsed().as_micros() as u64);
@@ -620,7 +552,7 @@ impl VulkanBackend {
                             self.bump_tex_epoch();
                             self.res.unnamed.insert(id, (std::time::Instant::now(), self.res.frame_no));
                             let ta = crate::tick::Tick::now();
-                            self.supersede_placed(id, address, *r);
+                            self.supersede_placed(id, address, key_words);
                             self.pf("be:   placed: supersede_placed", ta);
                             if rd.flags & 7 != 0 {
                                 if address == 0 {
@@ -636,21 +568,18 @@ impl VulkanBackend {
                         }
                     }
                 }
-                let mut w = [0u32; 10];
-                w.copy_from_slice(&d[..10]);
-                placed_desc = Some(w);
-                (!*unordered, id, &placed_desc)
+                (srv, id, desc)
             }
-            other => {
-                self.fail("view kind not supported yet", || format!("{other:?}").chars().take(100).collect());
+            crate::slotplan::ResolvedPlan::NoDesc => {
+                self.fail("view without description", || format!("{:#x}", v.addr));
                 self.write_null_slot(index);
-                return Exit::Final("the view's kind is its words'");
+                return Exit::Final("the words name a view record without a description");
             }
-        };
-        let Some(desc) = desc else {
-            self.fail("view without description", || format!("{:#x}", v.addr));
-            self.write_null_slot(index);
-            return Exit::Final("the words name a view record without a description");
+            crate::slotplan::ResolvedPlan::NotAView
+            | crate::slotplan::ResolvedPlan::BeyondTable
+            | crate::slotplan::ResolvedPlan::BadShape
+            | crate::slotplan::ResolvedPlan::Stale
+            | crate::slotplan::ResolvedPlan::Sampler { .. } => unreachable!(),
         };
         let binding = if srv { 0 } else { 1 };
         if resource != 0 && !self.res.images.contains_key(&resource) && self.res.lazy.contains_key(&resource) {
@@ -685,67 +614,47 @@ impl VulkanBackend {
                 self.write_null_slot(index);
                 return Exit::Retry;
             };
-            let (ty, mut mip, mut mips, layer, layers) = match view_range(srv, desc, img) {
-                Ok(r) => r,
-                Err(NoRange::Dimension) => {
+            let held = self.res.held_from.get(&resource).copied().unwrap_or(0);
+            let key_plan = crate::slotplan::resolve_tex_view_key(
+                img,
+                srv,
+                desc,
+                held,
+                &self.res.life.partial_min_lod,
+                self.d.min_lod,
+                true,
+            );
+            let key = match key_plan {
+                crate::slotplan::TexKeyPlan::Ready { key, clamped_lod, transient_below_base, .. } => {
+                    clamped_transient_below_base = transient_below_base;
+                    if clamped_lod {
+                        self.res.min_lod_views += 1;
+                    }
+                    key
+                }
+                crate::slotplan::TexKeyPlan::BadDimension => {
                     let dim = desc[1];
                     self.fail("view dimension not supported", || format!("{dim}"));
                     self.write_null_slot(index);
                     return Exit::Final("the view's dimension is its words'");
                 }
-                // The image begins above the view's first level (`Img::base`).
-                // #161 / #210: If `first >= held`, top levels were permanently dropped by preset
-                // settings (`Exit::Written`). If `first < held` on an SRV (`#210`), bind a clamped
-                // lower-mip/tail-mip SRV instead of flashing null while `paced_slots` or `Retry`
-                // schedules the full-mip upgrade.
-                Err(NoRange::BelowBase) => {
-                    let held = self.res.held_from.get(&resource).copied().unwrap_or(0);
-                    if let Some(clamped) = clamp_below_base(srv, desc, img, held) {
-                        clamped
-                    } else if let Some(clamped) = crate::slotplan::clamp_below_base_any_srv(srv, desc, img) {
-                        clamped_transient_below_base = true;
-                        clamped
-                    } else {
-                        let (base, first) = (img.base, viewdesc::range(srv, desc, img.mips + img.base, img.layers).map_or(0, |r| r.1));
-                        self.note("view starts below its image's first level (null until the image has that level)", || format!("{resource:#x} view from {first}, image from {base}"));
-                        self.write_null_slot(index);
-                        return Exit::Retry;
-                    }
+                crate::slotplan::TexKeyPlan::BelowBase { base, first } => {
+                    self.note("view starts below its image's first level (null until the image has that level)", || format!("{resource:#x} view from {first}, image from {base}"));
+                    self.write_null_slot(index);
+                    return Exit::Retry;
                 }
-            };
-            let vfmt = if desc[0] == 0 || img.depth { img.fmt } else { fmt::dxgi(desc[0], false).map_or(img.fmt, |f| f.0) };
-            // ResourceMinLODClamp, as vkd3d-proton's vkd3d_setup_texture_view (resource.c:5806-5830): the clamp
-            // is absolute; past the view's last level the view is null; above its first level it becomes the
-            // view's minLod (VK_EXT_image_view_min_lod), else the first level rounds down to it. A streaming
-            // title clamps sampling above the levels it has not loaded yet: their memory holds other bytes.
-            let mut min_lod = 0;
-            let words_clamp = if srv { (viewdesc::srv_min_lod(desc) - img.base as f32).max(0.0) } else { 0.0 };
-            let partial_lod = if srv { self.res.life.partial_min_lod.get(&img.image).copied().unwrap_or(0) as f32 } else { 0.0 };
-            let clamp = if srv { (viewdesc::srv_min_lod(desc).max(partial_lod) - img.base as f32).max(0.0) } else { 0.0 };
-            if clamp > 0.0 {
-                let fixed = |v: f32| (v * 256.0) as i64;
-                if fixed(clamp) > fixed((mip + mips).saturating_sub(1) as f32) {
+                crate::slotplan::TexKeyPlan::ClampedPastLast { clamp_bits, mip, mips, words_past } => {
+                    let clamp = f32::from_bits(clamp_bits);
                     self.note("texture view clamped past its last level (null, as vkd3d-proton)", || format!("{resource:#x} clamp {clamp} levels {mip}+{mips}"));
                     self.write_null_slot(index);
-                    if fixed(words_clamp) > fixed((mip + mips).saturating_sub(1) as f32) {
+                    if words_past {
                         return Exit::Final("the clamp is the words' and past the view's last level (an image replaced by one with more levels has its slots written again, hold_lower)");
                     }
                     return Exit::Retry;
                 }
-                if clamp > mip as f32 {
-                    self.res.min_lod_views += 1;
-                    if self.d.min_lod {
-                        min_lod = (fixed(clamp) as f32 / 256.0).to_bits();
-                    } else {
-                        let first = clamp as u32;
-                        mips -= first - mip;
-                        mip = first;
-                    }
-                }
-            }
-            let key = ViewKey { image: img.image, ty, fmt: vfmt, mip, mips, layer, layers, min_lod, comps: viewdesc::components(srv, desc, img.depth) };
+            };
             if let Some(d) = self.desc.slot_dbg.get_mut(&index) {
-                d.push_str(&format!(" => {ty:?} {vfmt:?} mips {mip}+{mips} layers {layer}+{layers} of {}x{} ({} mips)", img.desc.width, img.desc.height, img.mips));
+                d.push_str(&format!(" => {:?} {:?} mips {}+{} layers {}+{} of {}x{} ({} mips)", key.ty, key.fmt, key.mip, key.mips, key.layer, key.layers, img.desc.width, img.desc.height, img.mips));
             }
             let depth = img.depth;
             if depth && !srv {
@@ -759,7 +668,7 @@ impl VulkanBackend {
                         r
                     }
                     None => {
-                        self.fail("unordered view of a depth texture without a twin", || format!("{resource:#x} {vfmt:?} plane {plane}"));
+                        self.fail("unordered view of a depth texture without a twin", || format!("{resource:#x} {:?} plane {plane}", key.fmt));
                         self.write_null_slot(index);
                         return Exit::Retry;
                     }
@@ -1121,12 +1030,8 @@ impl VulkanBackend {
             (image, view, clamped)
         } else {
             let &img = self.res.images.get(&resource)?;
-            if img.depth {
-                return None;
-            }
             let held = self.res.held_from.get(&resource).copied().unwrap_or(0);
-            let (ty, mip, mips, layer, layers) = view_range_or_clamped(false, desc, &img, held)?;
-            let key = ViewKey { image: img.image, ty, fmt: img.fmt, mip, mips, layer, layers, min_lod: 0, comps: viewdesc::components(false, desc, img.depth) };
+            let key = crate::slotplan::uav_base_key(&img, desc, held)?;
             let key = self.uav_key(key, img.fmt, &img.desc)?;
             let view = self.view_for(key, img.depth, false).ok()?;
             (img.image, view, false)
@@ -1138,13 +1043,12 @@ impl VulkanBackend {
 #[path = "slotwrite_ext.rs"]
 mod slotwrite_ext;
 
-pub(crate) use crate::slotplan::{
-    clamp_below_base, resolve_srv_key, slot_addr_of_heaps, view_range_or_clamped, watch_sh_tex_off,
-};
+pub(crate) use crate::slotplan::{resolve_srv_key, slot_addr_of_heaps, watch_sh_tex_off};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::slotplan::view_range_or_clamped;
 
     /// Rule 24 for each kind of exit: the words stay in live's cache only where the slot shows
     /// what they name or can show nothing else.
@@ -1198,8 +1102,9 @@ mod tests {
         // 35 with the three destroyed-resource stale-descriptor exits (`was_destroyed`: `Exit::Final`).
         // 36 with distinguishing partial_min_lod transient clamping (`Exit::Retry`) from words' clamp (`Exit::Final`).
         // 38 with #210 transient BelowBase SRV clamping (`Exit::Own` when paced, `Exit::Retry` when top mips unmapped).
-        assert_eq!(returns, 38, "write_slot's returns changed: name the new exit and update this count");
-        assert_eq!(body.matches("Exit::Retry").count(), 12, "the exits tried again");
+        // 35 with #185 collapsing duplicate SRV/UAV buffer and shader/placed structure arms onto `slotplan::ResolvedPlan`.
+        assert_eq!(returns, 34, "write_slot's returns changed: name the new exit and update this count");
+        assert_eq!(body.matches("Exit::Retry").count(), 11, "the exits tried again");
     }
 
     fn test_img(base: u32, mips: u32) -> Img {

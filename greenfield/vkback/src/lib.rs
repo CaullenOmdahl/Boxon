@@ -107,7 +107,7 @@ pub(crate) use frame::d3d::{ResourceDesc, TexLoc};
 pub(crate) use frame::hostbin::{self, HostIndex};
 pub(crate) use frame::indirect::IndirectKind;
 pub(crate) use frame::objects::{Kind, Object, PipelineInfo};
-pub(crate) use frame::views::{Resolved, View};
+pub(crate) use frame::views::Resolved;
 pub(crate) use shader::{Tools, Translated};
 pub(crate) use fx::{FxNew, HashMap, HashSet};
 pub(crate) use std::collections::BTreeMap;

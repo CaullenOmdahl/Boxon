@@ -126,12 +126,28 @@ pub(super) enum ChunkItem {
 
 pub(super) const COMMIT_SHARDS: usize = 8;
 
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FastOp {
+    /// Constant buffer view (CBV): clears `buffer_slots`, sets `non_null_slots`, writes `view_addr`.
+    CbvBuf = 0,
+    /// SRV/UAV buffer view: sets `buffer_slots` + `non_null_slots`, writes `view_addr`.
+    StorageBuf = 1,
+    /// Pre-sharded null write: clears `view_addr`, `buffer_slots`, `non_null_slots`.
+    NullPresharded = 2,
+    /// Slot already null in descriptors: clears stale `view_addr`, updates `slot_cache`.
+    NullAlready = 3,
+    /// Pre-sharded texture write keeping the same image/resource: clears `view_addr`, sets `non_null_slots`.
+    TexSame = 4,
+    /// Pre-sharded texture write changing image/resource: clears `view_addr`/`buffer_slots`, updates `image_slots`/`shown0`/`slot_img`.
+    TexTransition = 5,
+}
+const _: () = assert!(std::mem::size_of::<FastOp>() == 1);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct FastCommit {
     pub(super) fidx: u32,
-    /// 0 = CBV Buf, 1 = SRV/UAV Buf, 2 = NullPresharded, 3 = NullAlready,
-    /// 4 = TexPresharded (same image/resource), 5 = TexPresharded (transient image/resource change)
-    pub(super) op: u8,
+    pub(super) op: FastOp,
     pub(super) words: [u32; 3],
     pub(super) buf_addr: u64,
     pub(super) resource: u64,
@@ -339,7 +355,7 @@ impl<'a, 'b> ChunkState<'a, 'b> {
                     NullKind::GoneBuf => (true, cache_words_for(words), 0, 0),
                 };
                 if sample_ok {
-                    self.out.fast_commits[fast_commit_shard(idx)].push(FastCommit { fidx: idx, op: 3, words: cw, buf_addr: 0, resource: 0 });
+                    self.out.fast_commits[fast_commit_shard(idx)].push(FastCommit { fidx: idx, op: FastOp::NullAlready, words: cw, buf_addr: 0, resource: 0 });
                     self.out.fast_null_count += 1;
                     self.out.fast_nav_count += add_nav;
                     self.out.fast_az_count += add_az;
@@ -365,7 +381,7 @@ impl<'a, 'b> ChunkState<'a, 'b> {
                     if has_img {
                         record_clear_img_deltas(self.snap, self.out, idx);
                     }
-                    self.out.fast_commits[fast_commit_shard(idx)].push(FastCommit { fidx: idx, op: 2, words: cw, buf_addr: 0, resource: u64::from(has_img) });
+                    self.out.fast_commits[fast_commit_shard(idx)].push(FastCommit { fidx: idx, op: FastOp::NullPresharded, words: cw, buf_addr: 0, resource: u64::from(has_img) });
                     self.out.fast_null_count += 1;
                     self.out.fast_nav_count += add_nav;
                     self.out.fast_az_count += add_az;
@@ -422,7 +438,7 @@ impl<'a, 'b> ChunkState<'a, 'b> {
             if clear_img {
                 record_clear_img_deltas(self.snap, self.out, idx);
             }
-            self.out.fast_commits[fast_commit_shard(idx)].push(FastCommit { fidx: idx, op: if cbv { 0 } else { 1 }, words, buf_addr, resource: u64::from(clear_img) });
+            self.out.fast_commits[fast_commit_shard(idx)].push(FastCommit { fidx: idx, op: if cbv { FastOp::CbvBuf } else { FastOp::StorageBuf }, words, buf_addr, resource: u64::from(clear_img) });
             self.out.fast_buf_count += 1;
         } else {
             self.items.push(ChunkItem::Buf { addr, fidx: idx, cache_fast, words, buf_addr, cbv, clear_img });
@@ -450,13 +466,13 @@ impl<'a, 'b> ChunkState<'a, 'b> {
         let old_res = self.snap.slot_img.get(idx as usize).copied().unwrap_or(0);
         let old_raw = self.snap.shown0.get(idx as usize).copied().unwrap_or(0);
         if fast_base && !had_buf && resource != 0 && self.snap.image_slots.contains(idx) && self.snap.non_null_slots.contains(idx) && old_res == resource && old_raw == raw_img {
-            self.out.fast_commits[fast_commit_shard(idx)].push(FastCommit { fidx: idx, op: 4, words, buf_addr: 0, resource: 0 });
+            self.out.fast_commits[fast_commit_shard(idx)].push(FastCommit { fidx: idx, op: FastOp::TexSame, words, buf_addr: 0, resource: 0 });
             self.out.fast_tex_count += 1;
             return;
         }
         // INVARIANT (#197): Known ResourceTex SRVs and aliased placed SRVs share the exact same
-        // FastCommit { op: 5 } delta tracking as `slots.rs:551` (`slot_set`), eliminating serial
-        // `ChunkItem::TexPresharded` commits on the main thread.
+        // FastCommit { op: FastOp::TexTransition } delta tracking as `slots.rs` (`slot_set`),
+        // eliminating serial `ChunkItem::TexPresharded` commits on the main thread.
         if fast_base
             && (known_placed || resource == 0 || self.snap.known.contains(&resource))
             && (idx as usize) < self.snap.shown0.len()
@@ -471,7 +487,7 @@ impl<'a, 'b> ChunkState<'a, 'b> {
                                 && self.snap.tex_keys.get(&resource).is_some_and(|&(_, h)| h != crate::GPU_UNFILLED))
                     }));
             let new_res = if track_res { resource } else { 0 };
-            self.out.fast_commits[fast_commit_shard(idx)].push(FastCommit { fidx: idx, op: 5, words, buf_addr: raw_img, resource: new_res });
+            self.out.fast_commits[fast_commit_shard(idx)].push(FastCommit { fidx: idx, op: FastOp::TexTransition, words, buf_addr: raw_img, resource: new_res });
             if old_raw != raw_img {
                 self.out.tex_img_deltas.push((old_raw, raw_img));
             }
@@ -796,7 +812,7 @@ pub(super) fn prepare_slots_chunk_into(snap: &SlotPrepSnap<'_>, slots: &[SlotRea
                     st.push_fb(fb_slot, |o| &mut o.fb_sampler);
                 }
             }
-            ResolvedPlan::Unsupported => st.push_fb(fb_slot, |o| &mut o.fb_other),
+            ResolvedPlan::NoDesc => st.push_fb(fb_slot, |o| &mut o.fb_other),
         }
     }
 
@@ -1123,32 +1139,34 @@ fn apply_fast_commit_shard(ctx: &FastCommitCtx, chunks: &[ChunkOut], shard: usiz
             debug_assert!(((fc.fidx >> 6) as usize) < ctx.buf_words_len.min(ctx.non_null_words_len));
             unsafe {
                 match fc.op {
-                    0 => {
+                    FastOp::CbvBuf => {
                         debug_assert!(i < ctx.view_addr_len);
                         crate::slotcache::Paged::write_fast_raw(ctx.view_addr_ptr, i, fc.buf_addr);
                         crate::slotcache::SlotBits::remove_raw_disjoint(ctx.buf_words_ptr, ctx.buf_summary_ptr, fc.fidx);
                         crate::slotcache::SlotBits::insert_raw_disjoint(ctx.non_null_words_ptr, ctx.non_null_summary_ptr, fc.fidx);
                     }
-                    1 => {
+                    FastOp::StorageBuf => {
                         debug_assert!(i < ctx.view_addr_len);
                         crate::slotcache::Paged::write_fast_raw(ctx.view_addr_ptr, i, fc.buf_addr);
                         crate::slotcache::SlotBits::insert_raw_disjoint(ctx.buf_words_ptr, ctx.buf_summary_ptr, fc.fidx);
                         crate::slotcache::SlotBits::insert_raw_disjoint(ctx.non_null_words_ptr, ctx.non_null_summary_ptr, fc.fidx);
                     }
-                    2 | 3 => {
+                    FastOp::NullPresharded => {
                         debug_assert!(i < ctx.view_addr_len);
                         crate::slotcache::Paged::clear_fast_raw(ctx.view_addr_ptr, i);
-                        if fc.op == 2 {
-                            crate::slotcache::SlotBits::remove_raw_disjoint(ctx.buf_words_ptr, ctx.buf_summary_ptr, fc.fidx);
-                            crate::slotcache::SlotBits::remove_raw_disjoint(ctx.non_null_words_ptr, ctx.non_null_summary_ptr, fc.fidx);
-                        }
+                        crate::slotcache::SlotBits::remove_raw_disjoint(ctx.buf_words_ptr, ctx.buf_summary_ptr, fc.fidx);
+                        crate::slotcache::SlotBits::remove_raw_disjoint(ctx.non_null_words_ptr, ctx.non_null_summary_ptr, fc.fidx);
                     }
-                    4 => {
+                    FastOp::NullAlready => {
+                        debug_assert!(i < ctx.view_addr_len);
+                        crate::slotcache::Paged::clear_fast_raw(ctx.view_addr_ptr, i);
+                    }
+                    FastOp::TexSame => {
                         debug_assert!(i < ctx.view_addr_len);
                         crate::slotcache::Paged::clear_fast_raw(ctx.view_addr_ptr, i);
                         crate::slotcache::SlotBits::insert_raw_disjoint(ctx.non_null_words_ptr, ctx.non_null_summary_ptr, fc.fidx);
                     }
-                    5 => {
+                    FastOp::TexTransition => {
                         debug_assert!(i < ctx.view_addr_len && i < ctx.shown0_len && i < ctx.slot_img_len && ((fc.fidx >> 6) as usize) < ctx.image_words_len);
                         crate::slotcache::Paged::clear_fast_raw(ctx.view_addr_ptr, i);
                         crate::slotcache::SlotBits::remove_raw_disjoint(ctx.buf_words_ptr, ctx.buf_summary_ptr, fc.fidx);
@@ -1157,9 +1175,8 @@ fn apply_fast_commit_shard(ctx: &FastCommitCtx, chunks: &[ChunkOut], shard: usiz
                         *ctx.shown0_ptr.add(i) = fc.buf_addr;
                         *ctx.slot_img_ptr.add(i) = fc.resource;
                     }
-                    _ => {}
                 }
-                if fc.op <= 2 && fc.resource != 0 {
+                if matches!(fc.op, FastOp::CbvBuf | FastOp::StorageBuf | FastOp::NullPresharded) && fc.resource != 0 {
                     debug_assert!(i < ctx.shown0_len && i < ctx.slot_img_len && ((fc.fidx >> 6) as usize) < ctx.image_words_len.min(ctx.uav_image_words_len));
                     crate::slotcache::SlotBits::remove_raw_disjoint(ctx.image_words_ptr, ctx.image_summary_ptr, fc.fidx);
                     crate::slotcache::SlotBits::remove_raw_disjoint(ctx.uav_image_words_ptr, ctx.uav_image_summary_ptr, fc.fidx);

@@ -196,27 +196,21 @@ impl VulkanBackend {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn write_buffer_view_at(&mut self, index: u32, slot_addr: u64, fast_idx: Option<u32>, srv: bool, base: u64, rsize: u64, format: u32, first: u64, num: u64, stride: u32, raw: bool) {
         crate::watch::bind(index, slot_addr, srv, base, rsize, first, num, stride, self.rec.cur_pipeline);
-        let (esize, entry, typed) = if raw {
-            (4u64, 1u32, false)
-        } else if stride != 0 && format == 0 {
-            (u64::from(stride), stride, false)
-        } else {
-            let b = fmt::dxgi(format, false).map_or(4, |f| f.1);
-            (u64::from(b), b | fmt::view_kind(format), true)
-        };
-        let (off, len) = (first * esize, (num * esize).min(rsize.saturating_sub(first * esize)));
-        // VKB_WATCH_SHADER: the decoded view next to its description (`watch_dump`).
-        if !self.desc.slot_dbg.is_empty() {
-            if let Some(d) = self.desc.slot_dbg.get_mut(&index) {
-                d.push_str(&format!(" => buffer {:#x}+{len:#x} entry {entry:#x}", base + off));
-            }
-        }
         // One `locate_span` for the view, its raw twin and its texel form (`write_buffer`; where
         // it is not located, address 0, not aligned or not committed, the twin and the texel form
         // read null with the slot).
-        let at = base + off;
+        let decoded = crate::slotplan::decode_buf_desc(srv, format, first, num, stride, raw, base, rsize);
+        let (at, len, entry, texel, typed) = match decoded {
+            Some(d) => (d.at, d.len, d.entry, d.texel, d.texel.is_some()),
+            None => (0, 0, 0, None, false),
+        };
+        // VKB_WATCH_SHADER: the decoded view next to its description (`watch_dump`).
+        if !self.desc.slot_dbg.is_empty() {
+            if let Some(d) = self.desc.slot_dbg.get_mut(&index) {
+                d.push_str(&format!(" => buffer {at:#x}+{len:#x} entry {entry:#x}"));
+            }
+        }
         let kind = if srv { 0 } else { 1 };
-        let texel = typed.then_some((srv, format));
         // INVARIANT (#207): Any typed view failing `texel_align` (even when `texel_align >
         // view_align` and `at % view_align == 0`) must attach an `exact_view` home in
         // `write_buffer_at` before `exact_texel` runs, or `exact.home_of(index)` is `None`.

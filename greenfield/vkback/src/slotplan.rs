@@ -117,39 +117,76 @@ pub(crate) fn view_range_or_clamped(
     }
 }
 
-/// Read-only SRV view key resolution used by both `slotwrite` and parallel slot preparation.
-pub(crate) fn resolve_srv_key(
-    images: &HashMap<u64, Img>,
-    partial_min_lod: &std::collections::HashMap<vk::Image, u32>,
-    held_from: &HashMap<u64, u32>,
-    min_lod_supported: bool,
-    resource: u64,
+/// Normalized result of resolving a D3D12.X texture view's `ViewKey` and LOD clamp state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TexKeyPlan {
+    Ready {
+        image: vk::Image,
+        depth: bool,
+        key: ViewKey,
+        clamped_lod: bool,
+        transient_below_base: bool,
+    },
+    BadDimension,
+    BelowBase { base: u32, first: u32 },
+    ClampedPastLast { clamp_bits: u32, mip: u32, mips: u32, words_past: bool },
+}
+
+/// Resolves an image's `ViewKey`, optional preset/transient `BelowBase` clamp, and `min_lod`
+/// clamping for both `slotwrite` (`allow_transient_below_base = true`) and parallel workers.
+pub(crate) fn resolve_tex_view_key(
+    img: &Img,
+    srv: bool,
     desc: &[u32; 10],
-) -> Option<(vk::Image, bool, ViewKey, bool)> {
-    let &img = images.get(&resource)?;
-    let held = held_from.get(&resource).copied().unwrap_or(0);
-    let (ty, mut mip, mut mips, layer, layers) = view_range_or_clamped(true, desc, &img, held)?;
-    let orig_mip = mip;
+    held: u32,
+    partial_min_lod: &std::collections::HashMap<vk::Image, u32>,
+    min_lod_supported: bool,
+    allow_transient_below_base: bool,
+) -> TexKeyPlan {
+    let mut transient_below_base = false;
+    let (ty, mut mip, mut mips, layer, layers) = match view_range(srv, desc, img) {
+        Ok(r) => r,
+        Err(NoRange::Dimension) => return TexKeyPlan::BadDimension,
+        Err(NoRange::BelowBase) => {
+            if let Some(clamped) = clamp_below_base(srv, desc, img, held) {
+                clamped
+            } else if allow_transient_below_base
+                && let Some(clamped) = clamp_below_base_any_srv(srv, desc, img)
+            {
+                transient_below_base = true;
+                clamped
+            } else {
+                let first = viewdesc::range(srv, desc, img.mips + img.base, img.layers).map_or(0, |r| r.1);
+                return TexKeyPlan::BelowBase { base: img.base, first };
+            }
+        }
+    };
     let vfmt = if desc[0] == 0 || img.depth {
         img.fmt
     } else {
         fmt::dxgi(desc[0], false).map_or(img.fmt, |f| f.0)
     };
     let mut min_lod = 0;
-    let partial_lod = partial_min_lod.get(&img.image).copied().unwrap_or(0) as f32;
-    let clamp = (viewdesc::srv_min_lod(desc).max(partial_lod) - img.base as f32).max(0.0);
-    if clamp > 0.0 {
-        let fixed = |v: f32| (v * 256.0) as i64;
-        if fixed(clamp) > fixed((mip + mips).saturating_sub(1) as f32) {
-            return None;
-        }
-        if clamp > mip as f32 {
-            if min_lod_supported {
-                min_lod = (fixed(clamp) as f32 / 256.0).to_bits();
-            } else {
-                let first = clamp as u32;
-                mips -= first - mip;
-                mip = first;
+    let mut clamped_lod = false;
+    if srv {
+        let words_clamp = (viewdesc::srv_min_lod(desc) - img.base as f32).max(0.0);
+        let partial_lod = partial_min_lod.get(&img.image).copied().unwrap_or(0) as f32;
+        let clamp = (viewdesc::srv_min_lod(desc).max(partial_lod) - img.base as f32).max(0.0);
+        if clamp > 0.0 {
+            let fixed = |v: f32| (v * 256.0) as i64;
+            if fixed(clamp) > fixed((mip + mips).saturating_sub(1) as f32) {
+                let words_past = fixed(words_clamp) > fixed((mip + mips).saturating_sub(1) as f32);
+                return TexKeyPlan::ClampedPastLast { clamp_bits: clamp.to_bits(), mip, mips, words_past };
+            }
+            if clamp > mip as f32 {
+                clamped_lod = true;
+                if min_lod_supported {
+                    min_lod = (fixed(clamp) as f32 / 256.0).to_bits();
+                } else {
+                    let first = clamp as u32;
+                    mips -= first - mip;
+                    mip = first;
+                }
             }
         }
     }
@@ -162,9 +199,46 @@ pub(crate) fn resolve_srv_key(
         layer,
         layers,
         min_lod,
-        comps: viewdesc::components(true, desc, img.depth),
+        comps: viewdesc::components(srv, desc, img.depth),
     };
-    Some((img.image, img.depth, key, clamp > orig_mip as f32))
+    TexKeyPlan::Ready { image: img.image, depth: img.depth, key, clamped_lod, transient_below_base }
+}
+
+/// Read-only SRV view key resolution used by both `slotwrite` and parallel slot preparation.
+pub(crate) fn resolve_srv_key(
+    images: &HashMap<u64, Img>,
+    partial_min_lod: &std::collections::HashMap<vk::Image, u32>,
+    held_from: &HashMap<u64, u32>,
+    min_lod_supported: bool,
+    resource: u64,
+    desc: &[u32; 10],
+) -> Option<(vk::Image, bool, ViewKey, bool)> {
+    let &img = images.get(&resource)?;
+    let held = held_from.get(&resource).copied().unwrap_or(0);
+    match resolve_tex_view_key(&img, true, desc, held, partial_min_lod, min_lod_supported, false) {
+        TexKeyPlan::Ready { image, depth, key, clamped_lod, .. } => Some((image, depth, key, clamped_lod)),
+        TexKeyPlan::BadDimension | TexKeyPlan::BelowBase { .. } | TexKeyPlan::ClampedPastLast { .. } => None,
+    }
+}
+
+/// Builds the base [`ViewKey`] for a non-depth UAV image view prior to `uav_key` format promotion.
+#[inline]
+pub(crate) fn uav_base_key(img: &Img, desc: &[u32; 10], held: u32) -> Option<ViewKey> {
+    if img.depth {
+        return None;
+    }
+    let (ty, mip, mips, layer, layers) = view_range_or_clamped(false, desc, img, held)?;
+    Some(ViewKey {
+        image: img.image,
+        ty,
+        fmt: img.fmt,
+        mip,
+        mips,
+        layer,
+        layers,
+        min_lod: 0,
+        comps: viewdesc::components(false, desc, img.depth),
+    })
 }
 
 /// Read-only lookup of an already-created SRV `vk::ImageView` for parallel slot preparation.
@@ -202,25 +276,61 @@ pub(crate) fn resolve_existing_uav_view(
     desc: &[u32; 10],
 ) -> Option<(vk::Image, vk::ImageView)> {
     let &img = images.get(&resource)?;
-    if img.depth {
-        return None;
-    }
     let held = held_from.get(&resource).copied().unwrap_or(0);
-    let (ty, mip, mips, layer, layers) = view_range_or_clamped(false, desc, &img, held)?;
-    let key = ViewKey {
-        image: img.image,
-        ty,
-        fmt: img.fmt,
-        mip,
-        mips,
-        layer,
-        layers,
-        min_lod: 0,
-        comps: viewdesc::components(false, desc, img.depth),
-    };
+    let key = uav_base_key(&img, desc, held)?;
     let key = VulkanBackend::uav_key_ro(instance, phys, key, img.fmt, &img.desc)?;
     let &view = views.get(&key)?;
     Some((img.image, view))
+}
+
+/// Decoded buffer view address, clamped byte range, stride-table entry, and null/empty status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DecodedBufView {
+    pub(crate) at: u64,
+    pub(crate) off: u64,
+    pub(crate) len: u64,
+    pub(crate) entry: u32,
+    pub(crate) texel: Option<(bool, u32)>,
+    pub(crate) is_null: bool,
+}
+
+/// Decodes explicit buffer view parameters relative to `[base, base + rsize)` without alignment
+/// filtering (shared by `bufview::write_buffer_view_at` and [`decode_buf_range`]).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decode_buf_desc(
+    srv: bool,
+    format: u32,
+    first: u64,
+    num: u64,
+    stride: u32,
+    raw0: bool,
+    base: u64,
+    rsize: u64,
+) -> Option<DecodedBufView> {
+    // Format 39 (`R32_TYPELESS`) always reads raw bytes even when the raw flag is clear.
+    let raw = raw0 || format == 39;
+    let (esize, entry, texel) = if raw {
+        (4u64, 1u32, None)
+    } else if stride != 0 && format == 0 {
+        (u64::from(stride), stride, None)
+    } else {
+        let b = fmt::dxgi(format, false).map_or(4, |f| f.1);
+        (u64::from(b), b | fmt::view_kind(format), Some((srv, format)))
+    };
+    let off = first.checked_mul(esize)?;
+    let at = base.checked_add(off)?;
+    let len = num.saturating_mul(esize).min(rsize.saturating_sub(off));
+    let min_unit = if texel.is_some() { esize } else { 4 };
+    let is_null = at == 0 || len < min_unit;
+    Some(DecodedBufView { at, off, len, entry, texel, is_null })
+}
+
+/// Decodes a D3D12 buffer SRV/UAV 10-word description relative to `[base, base + rsize)`.
+#[inline]
+pub(crate) fn decode_buf_range(srv: bool, desc: &[u32; 10], base: u64, rsize: u64) -> Option<DecodedBufView> {
+    let (first, num, stride, raw0) = viewdesc::buffer(srv, desc);
+    decode_buf_desc(srv, desc[0], first, num, stride, raw0, base, rsize)
 }
 
 /// Decodes a D3D12 buffer SRV/UAV description relative to `[base, base + rsize)` and checks
@@ -237,31 +347,43 @@ pub(crate) fn decode_buf_view(
     view_align: u64,
     texel_align: u64,
 ) -> Option<(u64, u64, u32, Option<(bool, u32)>, bool)> {
-    let (first, num, stride, raw0) = viewdesc::buffer(srv, desc);
-    let raw = raw0 || desc[0] == 39;
-    let (esize, entry, texel) = if raw {
-        (4u64, 1u32, None)
-    } else if stride != 0 && desc[0] == 0 {
-        (u64::from(stride), stride, None)
-    } else {
-        let b = fmt::dxgi(desc[0], false).map_or(4, |f| f.1);
-        (u64::from(b), b | fmt::view_kind(desc[0]), Some((srv, desc[0])))
-    };
-    let off = first.checked_mul(esize)?;
-    let at = base.checked_add(off)?;
-    let len = num.saturating_mul(esize).min(rsize.saturating_sub(off));
-    let min_unit = if texel.is_some() { esize } else { 4 };
-    if at == 0 || len < min_unit {
+    let d = decode_buf_range(srv, desc, base, rsize)?;
+    if d.is_null {
         return Some((0, 0, 0, None, true));
     }
     // INVARIANT (#143, #162): 16-bit typed buffer views stay on the parallel fast path via
     // immutable R16*_UINT companion descriptors at index + RAW_TWIN; never re-introduce serial bailouts
     // or draw-time dbuf0 rewrites.
-    let align_ok = at % view_align == 0 && (texel.is_none() || at % texel_align == 0);
-    if !align_ok {
+    if !crate::bufview::buffer_view_aligned(d.at, d.texel.is_some(), view_align, texel_align) {
         return None;
     }
-    Some((at, len, entry, texel, false))
+    Some((d.at, d.len, d.entry, d.texel, false))
+}
+
+/// Zeroes stack filler words (`1` and `13`) in a placed-resource description so distinct views over
+/// the same placed texture share one identity key (`#185`).
+#[inline]
+pub(crate) fn normalize_placed_key(resource: &[u32; 14]) -> [u32; 14] {
+    let mut key_words = *resource;
+    key_words[1] = 0;
+    key_words[13] = 0;
+    key_words
+}
+
+/// Parses a 14-word normalized placed-resource header into a [`ResourceDesc`].
+#[inline]
+pub(crate) fn parse_placed_desc(key_words: &[u32; 14]) -> Option<ResourceDesc> {
+    let mut b = [0u8; 56];
+    for (k, w) in key_words.iter().enumerate() {
+        b[k * 4..k * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    ResourceDesc::parse(&b)
+}
+
+/// Returns the first mip requested by a 2D placed SRV (`0` for non-2D or UAV views).
+#[inline]
+pub(crate) fn placed_first_mip(srv: bool, desc: &[u32; 10]) -> u32 {
+    if srv && desc[1] == 4 { desc[4].min(15) } else { 0 }
 }
 
 /// Resolves a placed texture view `(address, resource)` to `(id, known_placed, is_target)`.
@@ -276,19 +398,13 @@ pub(crate) fn resolve_placed_tex_id(
     address: u64,
     resource: &[u32; 14],
 ) -> (Option<u64>, bool, bool) {
-    let mut key_words = *resource;
-    key_words[1] = 0;
-    key_words[13] = 0;
-    let has_target = targets_at.contains_key(&address);
-    let alias = if has_target {
-        let mut b = [0u8; 56];
-        for (k, w) in key_words.iter().enumerate() {
-            b[k * 4..k * 4 + 4].copy_from_slice(&w.to_le_bytes());
-        }
-        ResourceDesc::parse(&b).and_then(|rd| placed::alias_at_ro(targets_at, images, address, &rd))
+    let key_words = normalize_placed_key(resource);
+    let alias = if targets_at.contains_key(&address) {
+        parse_placed_desc(&key_words).and_then(|rd| placed::alias_at_ro(targets_at, images, address, &rd))
     } else {
         None
     };
+    let has_target = targets_at.contains_key(&address);
     let is_target = has_target && alias.is_none();
     let known_placed = alias.is_none();
     let id = alias.or_else(|| placed_ids.get(&(address, key_words)).copied());
@@ -393,7 +509,7 @@ pub(crate) fn try_cached_blob<'a>(
     }
 }
 
-/// Unified Stage D classification of a descriptor slot's 3-word view token.
+/// Unified Stage D classification of a descriptor slot's 3-word view token or owned [`View`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ResolvedPlan<'a> {
     NotAView,
@@ -409,7 +525,54 @@ pub(crate) enum ResolvedPlan<'a> {
     ResourceStruct { srv: bool, desc: &'a [u32; 10], at: u64 },
     ResourceTex { srv: bool, resource: u64, desc: &'a [u32; 10] },
     Sampler { words: [u32; 13] },
-    Unsupported,
+    NoDesc,
+}
+
+#[inline(always)]
+fn classify_placed_view<'a>(
+    srv: bool,
+    resource: &'a [u32; 14],
+    desc: &'a [u32; 10],
+    address: u64,
+) -> ResolvedPlan<'a> {
+    if desc[1] == viewdesc::SRV_STRUCTURE {
+        ResolvedPlan::PlacedStruct { srv, desc, at: viewdesc::structure(desc) }
+    } else if resource[0] == 1 {
+        if address == 0 {
+            ResolvedPlan::AddrZero { len: 0 }
+        } else {
+            let rsize = u64::from(resource[4]) | (u64::from(resource[5]) << 32);
+            ResolvedPlan::PlacedBuf { srv, base: address, rsize, desc }
+        }
+    } else {
+        ResolvedPlan::PlacedTex { srv, address, resource, desc }
+    }
+}
+
+/// INVARIANT (#185): `classify_view` and `classify_owned_view` share identical variant rules across
+/// parallel `slotprep`, serial `slotwrite`, and Stage 1 `execpar` so fast/fallback classification
+/// never diverges.
+#[inline]
+pub(crate) fn classify_owned_view<'a>(view: &'a View) -> ResolvedPlan<'a> {
+    match view {
+        View::Constant { address, size } => {
+            if *address == 0 {
+                ResolvedPlan::AddrZero { len: u64::from(*size) }
+            } else {
+                ResolvedPlan::Constant { address: *address, size: *size }
+            }
+        }
+        View::Placed { unordered, resource, desc } => {
+            let d10: &'a [u32; 10] = desc[..10].try_into().expect("placed desc has 16 words");
+            let address = view.placed_address().unwrap_or(0);
+            classify_placed_view(!*unordered, resource, d10, address)
+        }
+        View::Shader { resource, desc: Some(d) } => classify_resource_view(true, *resource, d),
+        View::Unordered { resource, desc: Some(d), .. } => classify_resource_view(false, *resource, d),
+        View::Shader { desc: None, .. } | View::Unordered { desc: None, .. } => ResolvedPlan::NoDesc,
+        View::Sampler(w) => ResolvedPlan::Sampler { words: *w },
+        View::ConsoleSampler(c) => ResolvedPlan::Sampler { words: viewdesc::console_sampler(c) },
+    }
 }
 
 /// Stage D: resolves `words` against `table` into a canonical [`ResolvedPlan`].
@@ -423,8 +586,7 @@ pub(crate) fn classify_view<'a>(table: &'a ViewTable, words: [u32; 3]) -> Resolv
         ResolvedRef::BeyondTable => ResolvedPlan::BeyondTable,
         ResolvedRef::BadShape => ResolvedPlan::BadShape,
         ResolvedRef::Stale => ResolvedPlan::Stale,
-        ResolvedRef::Constant { address, size }
-        | ResolvedRef::Borrowed(&View::Constant { address, size }) => {
+        ResolvedRef::Constant { address, size } => {
             if address == 0 {
                 ResolvedPlan::AddrZero { len: u64::from(size) }
             } else {
@@ -433,27 +595,9 @@ pub(crate) fn classify_view<'a>(table: &'a ViewTable, words: [u32; 3]) -> Resolv
         }
         ResolvedRef::Placed { unordered, resource, rest, address } => {
             let desc: &'a [u32; 10] = rest[..10].try_into().expect("placed rest has 14 words");
-            let srv = !unordered;
-            if rest[1] == viewdesc::SRV_STRUCTURE {
-                ResolvedPlan::PlacedStruct { srv, desc, at: viewdesc::structure(desc) }
-            } else if resource[0] == 1 {
-                if address == 0 {
-                    ResolvedPlan::AddrZero { len: 0 }
-                } else {
-                    let rsize = u64::from(resource[4]) | (u64::from(resource[5]) << 32);
-                    ResolvedPlan::PlacedBuf { srv, base: address, rsize, desc }
-                }
-            } else {
-                ResolvedPlan::PlacedTex { srv, address, resource, desc }
-            }
+            classify_placed_view(!unordered, resource, desc, address)
         }
-        ResolvedRef::Borrowed(View::Shader { resource, desc: Some(d) }) => classify_resource_view(true, *resource, d),
-        ResolvedRef::Borrowed(View::Unordered { resource, desc: Some(d), .. }) => classify_resource_view(false, *resource, d),
-        ResolvedRef::Borrowed(View::Sampler(w)) => ResolvedPlan::Sampler { words: *w },
-        ResolvedRef::Borrowed(View::ConsoleSampler(c)) => {
-            ResolvedPlan::Sampler { words: viewdesc::console_sampler(c) }
-        }
-        ResolvedRef::Borrowed(_) => ResolvedPlan::Unsupported,
+        ResolvedRef::Borrowed(view) => classify_owned_view(view),
     }
 }
 
@@ -542,7 +686,7 @@ pub(crate) fn classify_pure(
             );
             match id {
                 Some(pid) => {
-                    let first = if srv && desc[1] == 4 { desc[4].min(15) } else { 0 };
+                    let first = placed_first_mip(srv, desc);
                     (!known_placed || !input.held_from.get(&pid).is_some_and(|&h| first < h))
                         && image_pure(pid, srv)
                 }
@@ -555,7 +699,7 @@ pub(crate) fn classify_pure(
                 || (input.known.contains(&resource) && image_pure(resource, srv))
         }
         ResolvedPlan::Sampler { .. } => unreachable!(),
-        ResolvedPlan::Unsupported => false,
+        ResolvedPlan::NoDesc => false,
     };
     Some(pure)
 }
@@ -677,7 +821,7 @@ mod tests {
         assert!(matches!(classify_view(&table, [VIEW_TAG, 7, 7]), ResolvedPlan::ResourceTex { srv: false, resource: 13, .. }));
         assert_eq!(classify_view(&table, [VIEW_TAG, 8, 8]), ResolvedPlan::Sampler { words: [1; 13] });
         assert!(matches!(classify_view(&table, [VIEW_TAG, 9, 9]), ResolvedPlan::Sampler { .. }));
-        assert_eq!(classify_view(&table, [VIEW_TAG, 10, 10]), ResolvedPlan::Unsupported);
+        assert_eq!(classify_view(&table, [VIEW_TAG, 10, 10]), ResolvedPlan::NoDesc);
     }
 
     #[test]
@@ -899,5 +1043,86 @@ mod tests {
         let desc = [28, 4, 0, 0, 0, u32::MAX, 0, 0, 0, 0];
         assert_eq!(view_range_or_clamped(true, &desc, &img, 0), Some((vk::ImageViewType::TYPE_2D, 0, 6, 0, 1)));
         assert_eq!(view_range_or_clamped(true, &desc, &img, 2), None);
+    }
+
+    #[test]
+    fn classify_owned_view_matches_classify_view_across_variants() {
+        let mut table = ViewTable::default();
+        let mut raw_desc = [0u32; 10];
+        raw_desc[1] = 1;
+        raw_desc[4] = 0;
+        raw_desc[5] = 8;
+        let placed_res = placed_tex_resource(64, 64, 28, 0);
+        let mut placed_tex_desc = [0u32; 16];
+        placed_tex_desc[1] = 4;
+        placed_tex_desc[10] = 0x9000;
+
+        let owned = [
+            View::Constant { address: 0, size: 64 },
+            View::Constant { address: 0x3000, size: 128 },
+            View::Shader { resource: 7, desc: Some(raw_desc) },
+            View::Shader { resource: 7, desc: None },
+            View::Unordered { resource: 9, counter: 0, desc: Some(raw_desc) },
+            View::Sampler([1; 13]),
+        ];
+        table.entries = owned.iter().cloned().map(|v| (v, 1u32)).collect();
+        for (i, v) in owned.iter().enumerate() {
+            assert_eq!(
+                classify_owned_view(v),
+                classify_view(&table, [VIEW_TAG, i as u32, 1]),
+                "variant {i} diverged between classify_owned_view and classify_view",
+            );
+        }
+
+        // Placed views resolve via `table.shapes` in `classify_view` and directly in `classify_owned_view`.
+        table.shapes.push((false, placed_res, placed_tex_desc[..14].try_into().unwrap()));
+        let owned_placed = View::Placed { unordered: false, resource: placed_res, desc: placed_tex_desc };
+        let pw = placed_words(0, 0x9000);
+        assert_eq!(classify_owned_view(&owned_placed), classify_view(&table, pw));
+    }
+
+    #[test]
+    fn decode_buf_desc_handles_typeless_raw_and_overflow() {
+        // R32_TYPELESS (fmt 39) upgrades to raw 4-byte stride even when raw0=false.
+        let typeless = decode_buf_desc(true, 39, 2, 4, 0, false, 0x2000, 64).unwrap();
+        assert_eq!((typeless.at, typeless.off, typeless.len, typeless.entry, typeless.texel, typeless.is_null), (0x2008, 8, 16, 1, None, false));
+
+        // 16-bit typed format preserves texel tuple and RAW_TWIN stride bits.
+        let f16 = decode_buf_desc(true, 10, 1, 2, 0, false, 0x2000, 64).unwrap();
+        assert_eq!((f16.at, f16.len, f16.texel, f16.is_null), (0x2008, 16, Some((true, 10)), false));
+        assert_ne!(f16.entry & fmt::VIEW_RAW_TWIN, 0);
+
+        // Zero address or below-min-unit range marks null; offset overflow returns None.
+        assert!(decode_buf_desc(true, 39, 0, 1, 0, true, 0, 64).unwrap().is_null);
+        assert!(decode_buf_desc(true, 10, 0, 0, 0, false, 0x2000, 4).unwrap().is_null);
+        assert!(decode_buf_desc(true, 0, u64::MAX, 1, 8, false, 0x1000, 64).is_none());
+    }
+
+    #[test]
+    fn resolve_tex_view_key_covers_preset_transient_and_lod_clamps() {
+        let img = test_img(1, 256, 256, 28, 0, 2, 6);
+        let desc = [28, 4, 0, 0, 0, u32::MAX, 0, 0, 0, 0];
+        let mut pml = std::collections::HashMap::new();
+
+        // Preset mip drop (`held=0, img.base=2`) resolves Ready cleanly on both paths.
+        assert!(matches!(
+            resolve_tex_view_key(&img, true, &desc, 0, &pml, true, false),
+            TexKeyPlan::Ready { transient_below_base: false, clamped_lod: false, .. }
+        ));
+        // Transient `held_from=2`: rejected when !allow_transient_below_base, clamped when allowed.
+        assert_eq!(
+            resolve_tex_view_key(&img, true, &desc, 2, &pml, true, false),
+            TexKeyPlan::BelowBase { base: 2, first: 0 },
+        );
+        assert!(matches!(
+            resolve_tex_view_key(&img, true, &desc, 2, &pml, true, true),
+            TexKeyPlan::Ready { transient_below_base: true, .. }
+        ));
+        // `partial_min_lod` past last mip returns ClampedPastLast with words_past=false -> Exit::Retry.
+        pml.insert(img.image, 12);
+        assert!(matches!(
+            resolve_tex_view_key(&img, true, &desc, 0, &pml, true, false),
+            TexKeyPlan::ClampedPastLast { words_past: false, .. }
+        ));
     }
 }

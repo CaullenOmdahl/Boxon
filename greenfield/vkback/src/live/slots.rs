@@ -2656,9 +2656,9 @@ mod tests {
         assert!(matches!(
             out.fast_commits[fast_commit_shard(2)].as_slice(),
             [
-                FastCommit { fidx: 1, op: 5, resource: 0, .. },
-                FastCommit { fidx: 2, op: 4, .. },
-                FastCommit { fidx: 3, op: 2, resource: 1, .. }
+                FastCommit { fidx: 1, op: FastOp::TexTransition, resource: 0, .. },
+                FastCommit { fidx: 2, op: FastOp::TexSame, .. },
+                FastCommit { fidx: 3, op: FastOp::NullPresharded, resource: 1, .. }
             ]
         ));
         assert_eq!(out.tex_img_deltas, vec![(0, img_handle.as_raw()), (img_handle.as_raw(), 0)]);
@@ -2960,7 +2960,7 @@ mod tests {
         assert_eq!(out.fast_tex_count, 1);
         assert!(matches!(
             out.fast_commits[fast_commit_shard(1)].as_slice(),
-            [FastCommit { fidx: 1, op: 5, resource, .. }] if *resource == res_id
+            [FastCommit { fidx: 1, op: FastOp::TexTransition, resource, .. }] if *resource == res_id
         ));
         assert_eq!(out.tex_img_deltas, vec![(0, img_handle.as_raw())]);
         assert_eq!(out.tex_res_deltas, vec![(0, res_id, 1)]);
@@ -3329,9 +3329,9 @@ mod tests {
             };
             prepare_slots_chunk(&snap, &[SlotRead { addr: heap_start + 32, words: placed_w }], 0)
         };
-        assert!(out.items.is_empty(), "Buf -> Tex transition with paced_other should stay on FastCommit op=5");
+        assert!(out.items.is_empty(), "Buf -> Tex transition with paced_other should stay on FastCommit TexTransition");
         assert_eq!(out.fast_tex_count, 1);
-        assert!(matches!(out.fast_commits[fast_commit_shard(1)].as_slice(), [FastCommit { fidx: 1, op: 5, resource, .. }] if *resource == res_id));
+        assert!(matches!(out.fast_commits[fast_commit_shard(1)].as_slice(), [FastCommit { fidx: 1, op: FastOp::TexTransition, resource, .. }] if *resource == res_id));
         let shard = 1usize & (crate::descjob::DESC_SHARDS - 1);
         assert_eq!(out.sharded[shard].len(), 2, "expect 1 ZeroStride job + 1 texture descriptor write (sel: 0)");
         assert!(matches!(out.sharded[shard][0], crate::descjob::Job::ZeroStride { index: 1 }));
@@ -3556,8 +3556,8 @@ mod tests {
         assert!(matches!(
             out.fast_commits[fast_commit_shard(1)].as_slice(),
             [
-                FastCommit { fidx: 1, op: 1, resource: 1, .. },
-                FastCommit { fidx: 2, op: 2, resource: 1, .. }
+                FastCommit { fidx: 1, op: FastOp::StorageBuf, resource: 1, .. },
+                FastCommit { fidx: 2, op: FastOp::NullPresharded, resource: 1, .. }
             ]
         ));
 
@@ -3687,10 +3687,10 @@ mod tests {
         buf_slots.insert(1);
         nn_slots.insert(1);
         let mut chunk = ChunkOut::default();
-        chunk.fast_commits[0].push(FastCommit { fidx: 1, op: 2, words: NON_VIEW_WORDS, buf_addr: 0, resource: 0 });
-        chunk.fast_commits[0].push(FastCommit { fidx: 2, op: 3, words: NON_VIEW_WORDS, buf_addr: 0, resource: 0 });
-        chunk.fast_commits[0].push(FastCommit { fidx: 3, op: 4, words: [VIEW_TAG, 1, 2], buf_addr: 0, resource: 0 });
-        chunk.fast_commits[0].push(FastCommit { fidx: 4, op: 5, words: [VIEW_TAG, 3, 4], buf_addr: 0x999, resource: 0x888 });
+        chunk.fast_commits[0].push(FastCommit { fidx: 1, op: FastOp::NullPresharded, words: NON_VIEW_WORDS, buf_addr: 0, resource: 0 });
+        chunk.fast_commits[0].push(FastCommit { fidx: 2, op: FastOp::NullAlready, words: NON_VIEW_WORDS, buf_addr: 0, resource: 0 });
+        chunk.fast_commits[0].push(FastCommit { fidx: 3, op: FastOp::TexSame, words: [VIEW_TAG, 1, 2], buf_addr: 0, resource: 0 });
+        chunk.fast_commits[0].push(FastCommit { fidx: 4, op: FastOp::TexTransition, words: [VIEW_TAG, 3, 4], buf_addr: 0x999, resource: 0x888 });
         chunk.fast_null_count = 2;
         chunk.fast_tex_count = 2;
 
@@ -4092,8 +4092,8 @@ mod tests {
         assert!(matches!(
             out.fast_commits[fast_commit_shard(1)].as_slice(),
             [
-                FastCommit { fidx: 1, op: 4, .. },
-                FastCommit { fidx: 2, op: 5, resource, .. }
+                FastCommit { fidx: 1, op: FastOp::TexSame, .. },
+                FastCommit { fidx: 2, op: FastOp::TexTransition, resource, .. }
             ] if *resource == res_placed
         ));
         assert_eq!(out.tex_img_deltas, vec![(0, img_placed.as_raw())]);
@@ -4244,7 +4244,7 @@ mod tests {
         assert_eq!(out.fast_tex_count, 1);
         assert!(matches!(
             out.fast_commits[fast_commit_shard(2)].as_slice(),
-            [FastCommit { fidx: 2, op: 5, buf_addr, resource, .. }]
+            [FastCommit { fidx: 2, op: FastOp::TexTransition, buf_addr, resource, .. }]
                 if *buf_addr == img.as_raw() && *resource == res_id
         ));
         assert_eq!(out.tex_img_deltas, vec![(0, img.as_raw())]);
@@ -4391,7 +4391,7 @@ mod tests {
                 for i in 0..2560u32 {
                     synth.fast_commits[fast_commit_shard(i)].push(FastCommit {
                         fidx: i,
-                        op: 3,
+                        op: FastOp::NullAlready,
                         words: NON_VIEW_WORDS,
                         buf_addr: 0,
                         resource: 0,
