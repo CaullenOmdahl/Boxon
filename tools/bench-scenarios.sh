@@ -35,6 +35,7 @@ FAST=0
 SKIP_WARM=0
 BAKE_PIPELINES=0
 NO_TEXCHECK=1
+GPUPROF=0
 DISPLAY_INDEX=""
 GAMESCOPE_BACKEND=""
 OUT_DIR="/tmp/boxon-bench-scenarios"
@@ -67,6 +68,7 @@ Usage: $0 [options]
   --bake-pipelines     After warming, pre-compile recorded pipelines into the device pipeline cache
   --texcheck           Enable shot.texcheck during sweep (off by default)
   --no-texcheck        Disable shot.texcheck (default)
+  --gpuprof            Capture one serialized shot.gpuprof pass/pipeline report per run (smoke-gate --gpuprof)
   --display-index N    Run visibly on monitor index N via SDL fullscreen
   --gamescope-backend M Gamescope backend: headless (default), sdl, wayland
   --out-dir DIR        Output directory (default: /tmp/boxon-bench-scenarios)
@@ -105,6 +107,7 @@ while [[ $# -gt 0 ]]; do
     --bake-pipelines) BAKE_PIPELINES=1; shift ;;
     --texcheck) NO_TEXCHECK=0; shift ;;
     --no-texcheck) NO_TEXCHECK=1; shift ;;
+    --gpuprof) GPUPROF=1; shift ;;
     --display-index) DISPLAY_INDEX="$2"; shift 2 ;;
     --gamescope-backend) GAMESCOPE_BACKEND="$2"; shift 2 ;;
     --out-dir) OUT_DIR="$2"; shift 2 ;;
@@ -248,6 +251,7 @@ while IFS='|' read -r S_NAME P_NAME S_DATA_DIR S_SLOT S_INPUT S_WORLD S_SETTLE; 
   [[ -n "$CONSOLE_PROFILE" ]] && CMD+=(--console "$CONSOLE_PROFILE")
   [[ "$RT_OFF" -eq 1 ]] && CMD+=(--rt-off)
   [[ "$NO_TEXCHECK" -eq 1 ]] && CMD+=(--no-texcheck)
+  [[ "$GPUPROF" -eq 1 ]] && CMD+=(--gpuprof)
   [[ -n "$DISPLAY_INDEX" ]] && CMD+=(--display-index "$DISPLAY_INDEX")
   [[ -n "$GAMESCOPE_BACKEND" ]] && CMD+=(--gamescope-backend "$GAMESCOPE_BACKEND")
 
