@@ -12,7 +12,8 @@
 //! measured GPU time into the ranking (docs/tools.md, "Translation cost ranking").
 //!
 //! Usage: `vk-xlcost <translate-dir out> <out.tsv> [--probe <dxil-probe>] [--jobs N]
-//! [--only <file of hashes>] [--isa <dir>]` (`--isa`: keep each shader's assembly as `<dir>/<hash>.s`).
+//! [--only <file of hashes>] [--isa <dir>] [--wave 32|64]` (`--isa`: keep each shader's assembly as `<dir>/<hash>.s`;
+//! `--wave`: force one required subgroup size on every shader, the what-if of the #228 Wave32/Wave64 audit).
 //! The probe defaults to `~/.cache/boxon-vulkan/bin/dxil-probe` / `~/.local/share/boxon/vkback/dxil-probe` (with legacy fallback).
 //!
 //! Why home-made (rule 19): RGP and Fossilize need a run or a capture; this needs neither and covers
@@ -34,16 +35,23 @@ struct Args {
     jobs: usize,
     only: Option<std::collections::HashSet<String>>,
     isa: Option<PathBuf>,
+    /// `--wave 32|64`: compile every shader at this required subgroup size instead of the console's
+    /// (a what-if for the Wave32/Wave64 audit of #228: a program whose lane code is only right at
+    /// its own console wave size is measured, not made correct).
+    wave: Option<u32>,
 }
 
 fn args() -> Result<Args, String> {
-    let a: Vec<String> = std::env::args().skip(1).collect();
+    parse_args(std::env::args().skip(1).collect())
+}
+
+fn parse_args(a: Vec<String>) -> Result<Args, String> {
     let usage = "usage: vk-xlcost <translate-dir out> <out.tsv> [--probe <dxil-probe>] [--jobs N] [--only <hash file>] [--isa <dir>]";
     if a.len() < 2 {
         return Err(usage.into());
     }
     let probe = vkback::shader::installed_tool("dxil-probe").unwrap_or_else(|| vkback::shader::default_tool_path("dxil-probe"));
-    let mut r = Args { dir: a[0].clone().into(), out: a[1].clone().into(), probe, jobs: 6, only: None, isa: None };
+    let mut r = Args { dir: a[0].clone().into(), out: a[1].clone().into(), probe, jobs: 6, only: None, isa: None, wave: None };
     let mut i = 2;
     while i < a.len() {
         let v = a.get(i + 1).ok_or(usage)?;
@@ -52,6 +60,7 @@ fn args() -> Result<Args, String> {
             "--jobs" => r.jobs = v.parse().map_err(|_| usage)?,
             "--only" => r.only = Some(std::fs::read_to_string(v).map_err(|e| format!("{v}: {e}"))?.split_whitespace().map(|h| h.to_ascii_lowercase()).collect()),
             "--isa" => r.isa = Some(v.into()),
+            "--wave" => r.wave = Some(v.parse().ok().filter(|w| matches!(w, 32 | 64)).ok_or(usage)?),
             _ => return Err(usage.into()),
         }
         i += 2;
@@ -103,7 +112,10 @@ fn one(d: &Dev, sets: [vk::DescriptorSetLayout; 2], a: &Args, hash: &str, tmp: &
     if !said.contains("\"status\":\"ok\"") {
         return Err(format!("dxil-spirv: {}", said.lines().last().unwrap_or("").chars().take(200).collect::<String>()));
     }
-    let waves = Waves::from_probe(&said);
+    let waves = Waves::from_probe(&said).map(|w| match a.wave {
+        Some(n) => Waves { min: n, max: n, preferred: n, heuristic_min: 0, heuristic_max: 0 },
+        None => w,
+    });
     let bytes = std::fs::read(&spv).map_err(|e| format!("spv: {e}"))?;
     let _ = std::fs::remove_file(&spv);
     let words = shader::spirv_words(&bytes)?;
@@ -232,4 +244,23 @@ fn main() -> Result<(), String> {
     let _ = std::fs::remove_dir_all(&tmp);
     eprintln!("vk-xlcost: done, {} failed", failed.load(Relaxed));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_args;
+
+    fn args(extra: &[&str]) -> Result<super::Args, String> {
+        parse_args(["tr", "out.tsv"].iter().chain(extra).map(|s| (*s).to_owned()).collect())
+    }
+
+    #[test]
+    fn wave_asks_for_one_required_subgroup_size() {
+        assert_eq!(args(&[]).unwrap().wave, None);
+        assert_eq!(args(&["--wave", "32"]).unwrap().wave, Some(32));
+        assert_eq!(args(&["--wave", "64", "--jobs", "2"]).unwrap().wave, Some(64));
+        // a size no RDNA wave has, or none at all, is the usage line
+        assert!(args(&["--wave", "16"]).is_err());
+        assert!(args(&["--wave"]).is_err());
+    }
 }
