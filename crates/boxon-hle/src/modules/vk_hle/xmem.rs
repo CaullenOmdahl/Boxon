@@ -2,6 +2,11 @@
 //! from CPU addresses (unified memory), so memory types and bandwidth
 //! classes change nothing here; what constrains addresses (alignment,
 //! 2 MiB pages, address-bit limits) is honoured.
+//!
+//! Use is accounted for the title alone ([`super::budget`], #223): every guest
+//! allocation, commit, decommit, release and free below keeps the two
+//! bandwidth-class counters `XMemGetWorkingSetStatistics` reports, and the
+//! host process's own memory never enters them.
 #![allow(non_snake_case)]
 // Title code calls these through its import table, passing pointers the real
 // API would trust.
@@ -23,13 +28,11 @@ use windows_sys::Win32::System::Memory::{
     MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
     SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualProtect, VirtualQueryEx,
 };
-use windows_sys::Win32::System::ProcessStatus::{
-    K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
-    PROCESS_MEMORY_COUNTERS,
-};
+use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::core::BOOL;
 
+use super::budget::{self, Class};
 use crate::{HleModule, hle_export};
 
 const MIB: usize = 1 << 20;
@@ -69,6 +72,8 @@ const ADDRESS_32BIT: u64 = 4;
 const ALIGN_2M: u64 = 0x40;
 /// The host's write watching (not in windows-sys' memory module).
 const MEM_WRITE_WATCH: u32 = 0x20_0000;
+/// The console's GPU access bits of a protection (0x800 to 0x40000): memory the GPU reaches.
+const GPU_ACCESS_BITS: u32 = 0x7_f800;
 /// Title addresses the GPU reaches lie below `1 << TITLE_TOP_BITS`: umem's title window, which
 /// shaders read by address (`boxon_vkshader::emit::TITLE_ADDRESS_BITS`, the one definition).
 /// Title memory above it is read as 0 by shaders that reach it by address; placed there it lost
@@ -100,6 +105,9 @@ pub extern "system" fn XMemVirtualAlloc(
     flags: u64,
     protect: u32,
 ) -> *mut c_void {
+    // What the title asked, before the host-side changes below: only a commit the title
+    // asked for is use (#223; `commit_whole` commits more on the host).
+    let guest_kind = kind;
     let (lowest, highest) = address_range(flags);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
@@ -228,6 +236,19 @@ pub extern "system" fn XMemVirtualAlloc(
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
     }
     note_protection(asked, kind, flags, at as usize, size);
+    if !at.is_null() {
+        let ledger = budget::global();
+        if guest_kind & MEM_RESERVE != 0 {
+            ledger.reserve(at as usize, size);
+        }
+        // INVARIANT (#223): a placeholder reservation commits nothing (its pages come
+        // from `XMemAllocatePhysicalPages`, counted there); GPU-reachable memory is the
+        // fast class on Series X (`budget::class_for`).
+        if guest_kind & MEM_COMMIT != 0 && !placeholder {
+            let class = budget::class_for(boxon_gpu_vk::console::current(), asked & GPU_ACCESS_BITS != 0);
+            ledger.commit(at as usize, size, class);
+        }
+    }
     if !at.is_null() && constrained && kind & MEM_COMMIT == 0 {
         super::viewspace::reserved(at as usize, size, asked);
     }
@@ -344,11 +365,21 @@ pub extern "system" fn XMemVirtualQuery(
 // from 2), then the memory type, then bit 33: a 32-bit address.
 const ALIGNMENT_SHIFT: u64 = 24;
 const ALLOC_32BIT: u64 = 1 << 33;
-/// Our block header: the block's size and the pointer's offset in it,
-/// just below the pointer handed out.
+/// Our block header, just below the pointer handed out: the size the title asked for, and the
+/// pointer's offset in the host block with the alignment's log2 above bit [`ALIGN_LOG2_AT`]
+/// (the host block is `size + alignment` bytes: [`block_size`]). INVARIANT (#223): the title's
+/// size, not the host block's, is in the header so a free uncounts exactly what the
+/// allocation counted (`budget::Budget::sub`).
 const HEADER: usize = 2 * size_of::<usize>();
 /// The alignment the host heap gives without padding of its own.
 const HEAP_ALIGN: usize = 16;
+/// Where the alignment's log2 sits in the header's second word.
+const ALIGN_LOG2_AT: u32 = 56;
+
+/// The host block's size for a title's `size` at `align` (see [`layout`]).
+fn block_size(size: usize, align: usize) -> usize {
+    size + align
+}
 
 /// The alignment `attributes` ask for (at least 16, which leaves room for
 /// the header), and the host block for `size` bytes at it: room for the
@@ -361,6 +392,7 @@ fn layout(size: usize, attributes: u64) -> Option<(usize, Layout)> {
     // From a 16-aligned block, the header and the step up to `align` take
     // at most `align` bytes (`HEADER` is 16).
     let layout = Layout::from_size_align(size.checked_add(align)?, HEAP_ALIGN).ok()?;
+    debug_assert_eq!(layout.size(), block_size(size, align));
     Some((align, layout))
 }
 
@@ -560,7 +592,9 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
         let user = block.add(offset);
         user.sub(HEADER)
             .cast::<[usize; 2]>()
-            .write([layout.size(), offset]);
+            .write([size, offset | (align.trailing_zeros() as usize) << ALIGN_LOG2_AT]);
+        // The heap path is CPU memory: the standard class on every console.
+        budget::global().add(Class::Standard, size);
         user.cast()
     }
 }
@@ -581,10 +615,12 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, _attributes: u64) {
     // header-prefixed block.
     unsafe {
         let user = address.cast::<u8>();
-        let [size, offset] = user.sub(HEADER).cast::<[usize; 2]>().read();
+        let [size, packed] = user.sub(HEADER).cast::<[usize; 2]>().read();
+        let (offset, align) = (packed & ((1 << ALIGN_LOG2_AT) - 1), 1usize << (packed >> ALIGN_LOG2_AT));
+        budget::global().sub(Class::Standard, size);
         dealloc(
             user.sub(offset),
-            Layout::from_size_align_unchecked(size, HEAP_ALIGN),
+            Layout::from_size_align_unchecked(block_size(size, align), HEAP_ALIGN),
         );
     }
 }
@@ -604,6 +640,8 @@ const PAGE: usize = 64 << 10;
 struct Section {
     handle: HANDLE,
     pages: usize,
+    /// The bandwidth class its pages are counted in (`budget`, #223), fixed at allocation.
+    class: Class,
     /// A view of the whole section, kept ([`Section::window`]); 0 if the
     /// host gave none.
     window: std::sync::OnceLock<usize>,
@@ -984,6 +1022,8 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let section = Arc::new(Section {
         handle,
         pages: n,
+        // Physical pages back the GPU's pools: fast memory on Series X (not decoded from `flags`).
+        class: budget::class_for(boxon_gpu_vk::console::current(), true),
         window: std::sync::OnceLock::new(),
         committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
         pool: if super::umem::pool_enabled() { super::umem::pool_alloc(size) } else { None },
@@ -1013,6 +1053,9 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // Title memory is touched without our locks: a fault there may wait for
     // a mapping call, which takes them.
     drop(table);
+    // INVARIANT (#223): physical pages are counted here, once, and uncounted by
+    // `XMemFreePhysicalPages`; mapping them (`XMemMapPhysicalPages`, scatter) counts nothing.
+    budget::global().add(section.class, size);
     for index in 0..n {
         // SAFETY: the title passes room for `n` page numbers.
         unsafe { pages.add(index).write(first + index * FRAMES) };
@@ -1036,6 +1079,10 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     // Dropped without the lock: the last page of a section unmaps its window.
     let gone: Vec<Slice> = numbers.iter().filter_map(|number| table.pages.remove(number)).collect();
     drop(table);
+    // Only pages the table still held are uncounted (a repeated or unknown number is not).
+    for slice in &gone {
+        budget::global().sub(slice.section.class, PAGE);
+    }
     drop(gone);
     1
 }
@@ -2986,44 +3033,44 @@ pub struct WorkingSet {
     pub kernel_pool_limit: u32,
 }
 
-/// The title's budget and our process's commit as what it uses. No tools
+/// The working-set figures for the title's memory (#223): its budget
+/// ([`boxon_gpu_vk::console::Console::title_memory`], less what it handed to the
+/// system with [`XMemTransferMemory`]) and what *it* uses of it, counted by
+/// [`super::budget`] at its own allocations: `gpu_optimal_used` the fast class,
+/// `title_used` both classes together (the limit covers both). The host
+/// process's memory (our heaps, the driver's, caches) is not in them. No tools
 /// memory: production console memory profile.
-// shortcut: all fields are filled whatever the flags ask for, and use is
-// not split by bandwidth class (GPU-optimal use reads 0); track
-// allocations per class if a title budgets from that field.
-pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut WorkingSet) -> BOOL {
+///
+/// `which` does not change what is filled: the values titles pass (the
+/// original 0, newer ones such as `0x2000_0001`) select no other layout than
+/// the leading fields of [`WorkingSet`], and tools and kernel-pool fields stay 0.
+///
+/// INVARIANT (#223): the figures come from `budget` alone, never from
+/// `K32GetProcessMemoryInfo`; the limit from `Console::title_memory`, the one
+/// source `IDXGIAdapter::GetDesc` reads too.
+pub extern "system" fn XMemGetWorkingSetStatistics(which: u32, out: *mut WorkingSet) -> BOOL {
     if out.is_null() {
         return 0;
     }
-    let mut counters = PROCESS_MEMORY_COUNTERS {
-        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: our own process and a sized structure.
-    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     let (gpu_optimal, standard) = boxon_gpu_vk::console::current().title_memory();
+    let (gpu_optimal_used, standard_used) = budget::global().used();
     let stats = WorkingSet {
-        title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
-        title_used: counters.PagefileUsage,
+        title_limit: (gpu_optimal + standard).saturating_sub(TRANSFERRED.load(Ordering::Relaxed)),
+        title_used: gpu_optimal_used.saturating_add(standard_used),
         gpu_optimal_limit: gpu_optimal,
+        gpu_optimal_used,
         ..Default::default()
     };
-    // What the title is told, logged at the first asking and at every
-    // 1,024th: "used" is all the process has committed, the layer's own
-    // memory and the card's included (which can exceed the nominal title
-    // memory budget). A title that budgets its streaming from these two
-    // figures may assume it is over budget.
-    // shortcut: the figure is not yet the title's own memory alone (its
-    // heaps and the pages it mapped); count those if this line shows the
-    // title asking.
+    // What the title is told, logged at the first asking and at every 1,024th.
     static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let asked = ASKED.fetch_add(1, Ordering::Relaxed);
     if asked.is_multiple_of(1024) {
         tracing::info!(
             asked = asked + 1,
-            which = _which,
+            which,
             limit_mb = stats.title_limit >> 20,
             used_mb = stats.title_used >> 20,
+            gpu_optimal_used_mb = stats.gpu_optimal_used >> 20,
             "the title asks how much memory it uses"
         );
     }
@@ -3032,7 +3079,9 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     1
 }
 
-/// Hands title memory (standard, in 2 MiB pages) to the system. The other
+/// Hands title memory (standard, in 2 MiB pages) to the system: it lowers the
+/// limit [`XMemGetWorkingSetStatistics`] reports and leaves use alone (the title frees what
+/// it hands over through the calls `budget` counts). The other
 /// transfers involve tools memory, which a standard console profile has none of.
 pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
     const TITLE_TO_SYSTEM: u32 = 0;
@@ -3075,6 +3124,8 @@ pub(crate) extern "system" fn title_virtual_free(address: *mut c_void, size: usi
                 // SAFETY: committed read-write memory of the title's, which
                 // it gives up.
                 unsafe { std::ptr::write_bytes(at as *mut u8, 0, end - at) };
+                // It is no longer the title's use, though the host keeps the pages (#223).
+                let _ = budget::global().decommit(at, end - at);
                 return 1;
             }
         }
@@ -3088,8 +3139,25 @@ pub(crate) extern "system" fn title_virtual_free(address: *mut c_void, size: usi
         }
         boxon_gpu_vk::title_memory_freed(address as usize, size);
     }
+    // INVARIANT (#223): uncounted before the host frees, as the GPU side's notes are:
+    // the address may be another allocation's the moment it is free, and its counting
+    // must not be undone by ours. A refused free gives the bytes back.
+    let removed = if kind & MEM_COALESCE_PLACEHOLDERS != 0 {
+        None // placeholders hold no commit
+    } else if kind & MEM_RELEASE != 0 && kind & MEM_PRESERVE_PLACEHOLDER == 0 && size == 0 {
+        Some(budget::global().release(address as usize))
+    } else if kind & (MEM_DECOMMIT | MEM_RELEASE) != 0 {
+        // A decommit, or a release that keeps its placeholder: the range stops being committed.
+        Some(budget::global().decommit(address as usize, size))
+    } else {
+        None
+    };
     // SAFETY: the title's own arguments.
-    unsafe { VirtualFree(address, size, kind) }
+    let freed = unsafe { VirtualFree(address, size, kind) };
+    if let Some(removed) = removed.filter(|_| freed == 0) {
+        budget::global().restore(removed);
+    }
+    freed
 }
 
 pub(crate) fn module() -> HleModule {
@@ -3221,8 +3289,10 @@ mod tests {
             let p = XMemAllocDefault(1000, attributes);
             assert_eq!(p as usize % align, 0);
             // SAFETY: (both) the header below the block we just made.
-            let [size, offset] = unsafe { p.cast::<u8>().sub(HEADER).cast::<[usize; 2]>().read() };
-            assert_eq!(size, 1000 + align);
+            let [size, packed] = unsafe { p.cast::<u8>().sub(HEADER).cast::<[usize; 2]>().read() };
+            let offset = packed & ((1 << ALIGN_LOG2_AT) - 1);
+            assert_eq!(size, 1000, "the header keeps the title's size (#223)");
+            assert_eq!(1usize << (packed >> ALIGN_LOG2_AT), align);
             assert!(HEADER <= offset && offset <= align, "{offset}");
             // SAFETY: the host block, a block of the process heap.
             let heap = unsafe { HeapSize(GetProcessHeap(), 0, p.cast::<u8>().sub(offset).cast()) };
@@ -3365,7 +3435,6 @@ mod tests {
     fn transfers_shrink_the_title_budget() {
         let mut before = WorkingSet::default();
         assert_eq!(XMemGetWorkingSetStatistics(0x2000_0001, &mut before), 1);
-        assert!(before.title_used > 0);
         assert_eq!(XMemTransferMemory(0, 128 * MIB - 1), 1);
         assert_eq!(XMemTransferMemory(2, MIB), 0, "no tools memory");
         let standard = boxon_gpu_vk::console::current().title_memory().1;
@@ -3373,6 +3442,144 @@ mod tests {
         let mut after = WorkingSet::default();
         XMemGetWorkingSetStatistics(0x2000_0001, &mut after);
         assert_eq!(before.title_limit - after.title_limit, 128 * MIB);
+    }
+
+    fn stats() -> WorkingSet {
+        let mut w = WorkingSet::default();
+        assert_eq!(XMemGetWorkingSetStatistics(0x2000_0001, &mut w), 1);
+        w
+    }
+
+    /// The class the current console puts GPU-reachable memory in.
+    fn gpu_class_is_fast() -> bool {
+        boxon_gpu_vk::console::current().title_memory().0 > 0
+    }
+
+    /// #223: the limit and the use come from the console budget and the title's own
+    /// allocations; the host process (here: a large touched `Vec`) does not move them.
+    #[test]
+    fn working_set_ignores_host_allocations_and_reports_the_console_limit() {
+        let before = stats();
+        let (fast, standard) = boxon_gpu_vk::console::current().title_memory();
+        // (`transfers_shrink_the_title_budget` may have handed some to the system.)
+        assert!(before.title_limit <= fast + standard);
+        assert_eq!(before.gpu_optimal_limit, fast);
+        assert_eq!((before.title_used, before.gpu_optimal_used), (0, 0));
+        let host = vec![0xa5u8; 64 * MIB];
+        std::hint::black_box(&host);
+        let during = stats();
+        assert_eq!((during.title_used, during.gpu_optimal_used), (0, 0));
+        drop(host);
+        // Series S: 8,000 MiB through the same figure the adapter reports.
+        assert_eq!(
+            boxon_gpu_vk::console::Console::SeriesS.title_memory(),
+            (0, 8_000 * MIB)
+        );
+    }
+
+    /// #223: heap blocks count their requested size and uncount it when freed, whatever the
+    /// alignment padding the host block carries.
+    #[test]
+    fn heap_blocks_count_the_requested_size() {
+        let mut blocks = Vec::new();
+        for (field, size) in [(0u64, 1000usize), (0xc, 5000), (0x10, 70_000)] {
+            let attributes = field << ALIGNMENT_SHIFT;
+            blocks.push((XMemAlloc(size, attributes), attributes));
+        }
+        assert_eq!((stats().title_used, stats().gpu_optimal_used), (76_000, 0), "heap is standard memory");
+        for (p, attributes) in blocks {
+            XMemFree(p, attributes);
+        }
+        assert_eq!(stats().title_used, 0);
+    }
+
+    /// #223: graphics memory types come from `XMemVirtualAlloc`: counted in whole pages in the
+    /// console's class for GPU memory, uncounted by `XMemFreeDefault`.
+    #[test]
+    fn default_virtual_blocks_count_and_free() {
+        let attributes = 2u64 << MEMORY_TYPE_SHIFT; // graphics, cacheable
+        let p = XMemAllocDefault(100_000, attributes);
+        assert!(!p.is_null());
+        // GPU memory rounds to whole 64 KiB pages.
+        let used = 128 * 1024;
+        let w = stats();
+        assert_eq!(w.title_used, used);
+        assert_eq!(w.gpu_optimal_used, if gpu_class_is_fast() { used } else { 0 });
+        XMemFreeDefault(p, attributes);
+        let w = stats();
+        assert_eq!((w.title_used, w.gpu_optimal_used), (0, 0));
+    }
+
+    /// #223: `XMemVirtualAlloc` commits and the title's `VirtualFree`: a reservation counts
+    /// nothing, commits count their bytes once (recommitting is free), a partial decommit
+    /// uncounts exactly its range, a release uncounts the rest.
+    #[test]
+    fn virtual_commits_and_partial_decommits_are_exact() {
+        const MEM_DECOMMIT: u32 = 0x4000;
+        let fast = gpu_class_is_fast();
+        let p = XMemVirtualAlloc(std::ptr::null_mut(), 8 * MIB, MEM_RESERVE, GRAPHICS, PAGE_READWRITE);
+        assert!(!p.is_null());
+        assert_eq!(stats().title_used, 0, "a reservation is not use");
+        // Commit 2 MiB (GPU-reachable protection 0x2000), then 1 MiB overlapping its last half.
+        let gpu = PAGE_READWRITE | 0x2000;
+        assert_eq!(XMemVirtualAlloc(p, 2 * MIB, MEM_COMMIT, GRAPHICS, gpu), p);
+        let again = (p as usize + MIB) as *mut c_void;
+        assert!(!XMemVirtualAlloc(again, 2 * MIB, MEM_COMMIT, GRAPHICS, gpu).is_null());
+        let w = stats();
+        assert_eq!(w.title_used, 3 * MIB);
+        assert_eq!(w.gpu_optimal_used, if fast { 3 * MIB } else { 0 });
+        // A CPU-only commit is standard memory.
+        let cpu = (p as usize + 4 * MIB) as *mut c_void;
+        assert_eq!(XMemVirtualAlloc(cpu, MIB, MEM_COMMIT, GRAPHICS, PAGE_READWRITE), cpu);
+        let w = stats();
+        assert_eq!(w.title_used, 4 * MIB);
+        assert_eq!(w.gpu_optimal_used, if fast { 3 * MIB } else { 0 });
+        // Decommit the middle megabyte of the GPU commits, then everything under a range
+        // that reaches past what was committed.
+        let middle = (p as usize + MIB) as *mut c_void;
+        assert_eq!(title_virtual_free(middle, MIB, MEM_DECOMMIT), 1);
+        let w = stats();
+        assert_eq!(w.title_used, 3 * MIB);
+        assert_eq!(w.gpu_optimal_used, if fast { 2 * MIB } else { 0 });
+        assert_eq!(title_virtual_free(p, 8 * MIB, MEM_DECOMMIT), 1);
+        assert_eq!(stats().title_used, 0, "nothing underflows past the committed bytes");
+        assert_eq!(XMemVirtualAlloc(p, MIB, MEM_COMMIT, GRAPHICS, gpu), p);
+        assert_eq!(stats().title_used, MIB);
+        assert_eq!(title_virtual_free(p, 0, MEM_RELEASE), 1);
+        let w = stats();
+        assert_eq!((w.title_used, w.gpu_optimal_used), (0, 0), "released memory returns to zero");
+        // A refused free changes nothing: the title's bad address.
+        assert_eq!(title_virtual_free(p, 0, MEM_RELEASE), 0);
+        assert_eq!(stats().title_used, 0);
+    }
+
+    /// #223: physical pages count once, at allocation (mapping them into a reservation does not
+    /// count again) and uncount at free, per page actually freed.
+    #[test]
+    fn physical_pages_count_at_allocation_not_at_mapping() {
+        let fast = gpu_class_is_fast();
+        let mut pages = [0usize; 4];
+        let mut n = 4;
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+        let w = stats();
+        assert_eq!(w.title_used, 4 * PAGE);
+        assert_eq!(w.gpu_optimal_used, if fast { 4 * PAGE } else { 0 });
+        // A reservation of 64 KiB pages, the pages mapped into it and unmapped again.
+        let at = XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert!(!at.is_null());
+        assert_eq!(XMemMapPhysicalPages(at, 4, pages.as_ptr()), at);
+        assert_eq!(stats().title_used, 4 * PAGE, "mapping counts nothing");
+        XMemMapPhysicalPages(at, 4, std::ptr::null());
+        // Two pages freed, a page number the title never had, and one freed twice.
+        let bogus = pages[0] + 1;
+        assert_eq!(XMemFreePhysicalPages(3, [pages[0], pages[1], bogus].as_ptr()), 1);
+        assert_eq!(stats().title_used, 2 * PAGE);
+        assert_eq!(XMemFreePhysicalPages(2, [pages[0], pages[2]].as_ptr()), 1);
+        assert_eq!(stats().title_used, PAGE);
+        assert_eq!(XMemFreePhysicalPages(1, pages[3..].as_ptr()), 1);
+        let w = stats();
+        assert_eq!((w.title_used, w.gpu_optimal_used), (0, 0));
+        assert_eq!(title_virtual_free(at, 0, MEM_RELEASE), 1);
     }
 
     #[test]
