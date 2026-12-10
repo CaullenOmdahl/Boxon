@@ -9,8 +9,8 @@ fn main() {
     let (mut n, mut bytes) = (0u64, 0u64);
     r.for_each(|e| {
         match e.parse() {
-            Parsed::Memory { addr, data } => if addr < hi && addr + data.len() as u64 > lo { n += 1; bytes += data.len() as u64; if n <= 12 { println!("MEMORY seq {} addr {addr:#x} len {}", e.seq, data.len()); } },
-            Parsed::Same { addr, len, .. } => if addr < hi && addr + u64::from(len) > lo { n += 1; bytes += u64::from(len); if n <= 12 { println!("SAME seq {} addr {addr:#x} len {len}", e.seq); } },
+            Parsed::Memory { addr, data } if addr < hi && addr + data.len() as u64 > lo => { n += 1; bytes += data.len() as u64; if n <= 12 { println!("MEMORY seq {} addr {addr:#x} len {}", e.seq, data.len()); } },
+            Parsed::Same { addr, len, .. } if addr < hi && addr + u64::from(len) > lo => { n += 1; bytes += u64::from(len); if n <= 12 { println!("SAME seq {} addr {addr:#x} len {len}", e.seq); } },
             _ => {}
         }
         true

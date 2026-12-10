@@ -68,6 +68,8 @@ impl Switch {
     }
 
     /// Sets the switch from text; returns the old value, or Err when the text doesn't parse.
+    // reason: `Err(())` is the established "text did not parse" signal for callers.
+    #[allow(clippy::result_unit_err)]
     pub fn set(&self, text: &str) -> Result<u64, ()> {
         let new = self.parse(text).ok_or(())?;
         let old = self.get();

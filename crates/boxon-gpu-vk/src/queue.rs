@@ -283,6 +283,7 @@ extern "system" fn present(
     plane_parameters: *const Plane,
     _parameters: *const u8,
 ) -> HRESULT {
+    // SAFETY: the title passes a valid `plane_parameters` for `planes > 0`; the pointer is checked non-null here.
     #[cfg(all(windows, feature = "vklive"))]
     crate::record::call!(crate::record::Entry::Present, this, planes, crate::record::Bytes::of(plane_parameters, planes as usize), crate::record::Bytes::of(if planes > 0 && !plane_parameters.is_null() { unsafe { (*plane_parameters).resources } } else { std::ptr::null() }, if planes > 0 && !plane_parameters.is_null() { unsafe { (*plane_parameters).count as usize } } else { 0 }));
     let called = crate::timeline::span("the title's Present");

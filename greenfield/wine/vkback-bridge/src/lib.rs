@@ -577,7 +577,7 @@ extern "C" fn live_remap(args: *mut c_void) -> i32 {
                 vec![]
             } else {
                 let p = unsafe { std::slice::from_raw_parts(c.a[1] as *const u64, 2 * n) };
-                p.chunks_exact(2).map(|r| (r[0], r[1])).collect()
+                p.as_chunks::<2>().0.iter().map(|r| (r[0], r[1])).collect()
             };
             // Deferred only while a renderer runs to release it.
             let deferred = what == REMAP_DEFERRED && LIVE_TX.lock().unwrap_or_else(|p| p.into_inner()).is_some() && !STOPPED.load(Relaxed);

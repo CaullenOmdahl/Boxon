@@ -190,6 +190,26 @@ impl Rec {
     }
 }
 
+fn thread_cpu_us() -> u64 {
+    #[cfg(unix)]
+    {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+        ts.tv_sec as u64 * 1_000_000 + ts.tv_nsec as u64 / 1000
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+        let (mut cr, mut ex, mut k, mut u): (FILETIME, FILETIME, FILETIME, FILETIME) = unsafe { std::mem::zeroed() };
+        if unsafe { GetThreadTimes(GetCurrentThread(), &mut cr, &mut ex, &mut k, &mut u) } == 0 {
+            return 0;
+        }
+        let ft = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+        (ft(k) + ft(u)) / 10
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,25 +233,5 @@ mod tests {
         let mut r = Rec { arm: Some((0.0, 1000.0, 0.0)), ..Default::default() };
         r.at_present(1, 0, vec![]);
         assert!(r.at_present(2, 0, vec![]).keep_report);
-    }
-}
-
-fn thread_cpu_us() -> u64 {
-    #[cfg(unix)]
-    {
-        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
-        ts.tv_sec as u64 * 1_000_000 + ts.tv_nsec as u64 / 1000
-    }
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::Foundation::FILETIME;
-        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
-        let (mut cr, mut ex, mut k, mut u): (FILETIME, FILETIME, FILETIME, FILETIME) = unsafe { std::mem::zeroed() };
-        if unsafe { GetThreadTimes(GetCurrentThread(), &mut cr, &mut ex, &mut k, &mut u) } == 0 {
-            return 0;
-        }
-        let ft = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
-        (ft(k) + ft(u)) / 10
     }
 }

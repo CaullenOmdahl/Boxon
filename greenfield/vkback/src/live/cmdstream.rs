@@ -208,9 +208,9 @@ impl Live {
                         let mut b = [0u8; 96];
                         if read_self(v.address, &mut b) {
                             let f: Vec<String> = b
-                                .chunks_exact(4)
+                                .as_chunks::<4>().0.iter()
                                 .map(|c| {
-                                    let x = f32::from_le_bytes(c.try_into().unwrap());
+                                    let x = f32::from_le_bytes(*c);
                                     format!("{x:.3}")
                                 })
                                 .collect();
@@ -255,8 +255,8 @@ fn root_constants_stack<S: CmdSink>(
     n: usize,
 ) {
     let mut buf = [0u32; 64];
-    for (dst, chunk) in buf[..n].iter_mut().zip(values.chunks_exact(4)) {
-        *dst = u32::from_le_bytes(chunk.try_into().unwrap());
+    for (dst, chunk) in buf[..n].iter_mut().zip(values.as_chunks::<4>().0.iter()) {
+        *dst = u32::from_le_bytes(*chunk);
     }
     sink.be_mut().set_root_constants(stage, slot, offset, &buf[..n]);
 }
@@ -302,7 +302,7 @@ fn write64<S: CmdSink>(sink: &mut S, address: u64, value: u64, flags: u32) {
 }
 
 fn u32s_n(b: &[u8], n: u32) -> Vec<u32> {
-    b.chunks_exact(4).take(n as usize).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+    b.as_chunks::<4>().0.iter().take(n as usize).map(|c| u32::from_le_bytes(*c)).collect()
 }
 
 /// Zero-allocation parsed view of `Entry::Targets` wire arguments (#186).
@@ -374,7 +374,7 @@ pub(super) fn parse_copy_texture_region_wire(
 #[inline]
 pub(super) fn query_result_bytes(kind: u32) -> u64 {
     match kind {
-        0 | 1 | 2 => 8,
+        0..=2 => 8,
         3 => 88,
         _ => 16,
     }
@@ -455,11 +455,11 @@ fn with_rects_wire(rb: &[u8], allow_oversized: bool, f: impl FnOnce(&[Rect])) ->
         if !allow_oversized {
             return false;
         }
-        let vec: Vec<Rect> = rb.chunks_exact(Rect::SIZE).map(Rect::parse_one).collect();
+        let vec: Vec<Rect> = rb.as_chunks::<{ Rect::SIZE }>().0.iter().map(|c| Rect::parse_one(c)).collect();
         f(&vec);
     } else {
         let mut buf = [Rect { left: 0, top: 0, right: 0, bottom: 0 }; 16];
-        for (dst, chunk) in buf[..rn].iter_mut().zip(rb.chunks_exact(Rect::SIZE)) {
+        for (dst, chunk) in buf[..rn].iter_mut().zip(rb.as_chunks::<{ Rect::SIZE }>().0.iter()) {
             *dst = Rect::parse_one(chunk);
         }
         f(&buf[..rn]);
@@ -539,8 +539,8 @@ pub(super) fn dispatch_wire_entry<V: FastCmdVisitor>(v: &mut V, e: Entry, args: 
                 return false;
             }
             let mut buf = [0u32; 128];
-            for (dst, chunk) in buf[..n].iter_mut().zip(values.chunks_exact(4)) {
-                *dst = u32::from_le_bytes(chunk.try_into().unwrap());
+            for (dst, chunk) in buf[..n].iter_mut().zip(values.as_chunks::<4>().0.iter()) {
+                *dst = u32::from_le_bytes(*chunk);
             }
             v.set_root_constants(stage, slot, offset, &buf[..n]);
         }
@@ -569,11 +569,11 @@ pub(super) fn dispatch_wire_entry<V: FastCmdVisitor>(v: &mut V, e: Entry, args: 
                 if !V::ALLOW_OVERSIZED_SLICES {
                     return false;
                 }
-                let vec: Vec<VertexView> = b.chunks_exact(VertexView::SIZE).map(VertexView::parse_one).collect();
+                let vec: Vec<VertexView> = b.as_chunks::<{ VertexView::SIZE }>().0.iter().map(|c| VertexView::parse_one(c)).collect();
                 v.set_vertex_buffers(start, &vec);
             } else {
                 let mut buf = [VertexView { address: 0, size: 0, stride: 0 }; 16];
-                for (dst, chunk) in buf[..n].iter_mut().zip(b.chunks_exact(VertexView::SIZE)) {
+                for (dst, chunk) in buf[..n].iter_mut().zip(b.as_chunks::<{ VertexView::SIZE }>().0.iter()) {
                     *dst = VertexView::parse_one(chunk);
                 }
                 v.set_vertex_buffers(start, &buf[..n]);
@@ -587,11 +587,11 @@ pub(super) fn dispatch_wire_entry<V: FastCmdVisitor>(v: &mut V, e: Entry, args: 
                 if !V::ALLOW_OVERSIZED_SLICES {
                     return false;
                 }
-                let vec: Vec<Viewport> = b.chunks_exact(Viewport::SIZE).map(Viewport::parse_one).collect();
+                let vec: Vec<Viewport> = b.as_chunks::<{ Viewport::SIZE }>().0.iter().map(|c| Viewport::parse_one(c)).collect();
                 v.set_viewports(&vec);
             } else {
                 let mut buf = [Viewport { x: 0.0, y: 0.0, w: 0.0, h: 0.0, min_depth: 0.0, max_depth: 0.0 }; 16];
-                for (dst, chunk) in buf[..n].iter_mut().zip(b.chunks_exact(Viewport::SIZE)) {
+                for (dst, chunk) in buf[..n].iter_mut().zip(b.as_chunks::<{ Viewport::SIZE }>().0.iter()) {
                     *dst = Viewport::parse_one(chunk);
                 }
                 v.set_viewports(&buf[..n]);
@@ -610,12 +610,12 @@ pub(super) fn dispatch_wire_entry<V: FastCmdVisitor>(v: &mut V, e: Entry, args: 
                 if !V::ALLOW_OVERSIZED_SLICES {
                     return false;
                 }
-                let vec: Vec<u64> = b.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+                let vec: Vec<u64> = b.as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c)).collect();
                 v.set_heaps(&vec);
             } else {
                 let mut buf = [0u64; 4];
-                for (dst, chunk) in buf[..n].iter_mut().zip(b.chunks_exact(8)) {
-                    *dst = u64::from_le_bytes(chunk.try_into().unwrap());
+                for (dst, chunk) in buf[..n].iter_mut().zip(b.as_chunks::<8>().0.iter()) {
+                    *dst = u64::from_le_bytes(*chunk);
                 }
                 v.set_heaps(&buf[..n]);
             }
@@ -635,11 +635,11 @@ pub(super) fn dispatch_wire_entry<V: FastCmdVisitor>(v: &mut V, e: Entry, args: 
                 if !V::ALLOW_OVERSIZED_SLICES {
                     return false;
                 }
-                let vec: Vec<ResBarrier> = b.chunks_exact(ResBarrier::SIZE).map(ResBarrier::parse_one).collect();
+                let vec: Vec<ResBarrier> = b.as_chunks::<{ ResBarrier::SIZE }>().0.iter().map(|c| ResBarrier::parse_one(c)).collect();
                 v.barrier(&vec);
             } else {
                 let mut buf = [ResBarrier::Other(0); 16];
-                for (dst, chunk) in buf[..n].iter_mut().zip(b.chunks_exact(ResBarrier::SIZE)) {
+                for (dst, chunk) in buf[..n].iter_mut().zip(b.as_chunks::<{ ResBarrier::SIZE }>().0.iter()) {
                     *dst = ResBarrier::parse_one(chunk);
                 }
                 v.barrier(&buf[..n]);
@@ -1037,11 +1037,10 @@ pub(super) fn replay_decoded_call<S: CmdSink>(
                     if let GroupBarrier::Texture { resource, .. } | GroupBarrier::Buffer { resource, .. } = *b {
                         sink.obj(resource, seq);
                     }
-                    if let GroupBarrier::Texture { resource, layout, .. } = *b {
-                        if layout[1] == 31 {
+                    if let GroupBarrier::Texture { resource, layout, .. } = *b
+                        && layout[1] == 31 {
                             sink.record_present_hint(resource);
                         }
-                    }
                 }
             }
             sink.be_mut().barrier_groups(&groups);

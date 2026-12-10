@@ -510,14 +510,13 @@ impl VulkanBackend {
     /// `targets_at[address] = id`, with the ids' counts (`target_ids`) kept.
     pub(crate) fn target_at(&mut self, address: u64, id: u64) {
         *self.res.target_ids.entry(id).or_insert(0) += 1;
-        if let Some(old) = self.res.targets_at.insert(address, id) {
-            if let Some(n) = self.res.target_ids.get_mut(&old) {
+        if let Some(old) = self.res.targets_at.insert(address, id)
+            && let Some(n) = self.res.target_ids.get_mut(&old) {
                 *n -= 1;
                 if *n == 0 {
                     self.res.target_ids.remove(&old);
                 }
             }
-        }
         self.bump_tex_epoch();
     }
 
@@ -800,7 +799,7 @@ pub(crate) fn image_usage_and_flags(
     if extended {
         flags |= vk::ImageCreateFlags::EXTENDED_USAGE;
     }
-    if ty == vk::ImageType::TYPE_2D && layers % 6 == 0 && width == height {
+    if ty == vk::ImageType::TYPE_2D && layers.is_multiple_of(6) && width == height {
         flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
     }
     if ty == vk::ImageType::TYPE_3D {

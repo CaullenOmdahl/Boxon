@@ -46,8 +46,10 @@ fn main() {
         assert!(o.status.success(), "{glslc} {}: {}", p.display(), String::from_utf8_lossy(&o.stderr));
         let words: Vec<String> = std::fs::read(&spv)
             .unwrap()
-            .chunks_exact(4)
-            .map(|c| format!("{:#010x}", u32::from_le_bytes(c.try_into().unwrap())))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| format!("{:#010x}", u32::from_le_bytes(*c)))
             .collect();
         rs += &format!("pub const {name}: &[u32] = &[{}];
 ", words.join(", "));

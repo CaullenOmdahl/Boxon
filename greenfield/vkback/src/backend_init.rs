@@ -355,7 +355,7 @@ impl VulkanBackend {
         let scratch = self.d.buffer_bar(SCRATCH_SLOTS * 64, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER).or_else(|_| self.d.buffer(SCRATCH_SLOTS * 64, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER, true))?;
         self.pipes.scratch = Some(scratch);
         unsafe {
-            let code: Vec<u32> = include_bytes!(concat!(env!("OUT_DIR"), "/clamp.spv")).chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+            let code: Vec<u32> = include_bytes!(concat!(env!("OUT_DIR"), "/clamp.spv")).as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
             let m = self.d.dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(|e| e.to_string())?;
             let pr = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(32)];
             let pl = self.d.dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&pr), None).map_err(|e| e.to_string())?;
@@ -374,19 +374,19 @@ impl VulkanBackend {
             let p = self.d.dev.create_compute_pipelines(vk::PipelineCache::null(), &[ci], None).map_err(|(_, e)| e.to_string())?[0];
             self.d.dev.destroy_shader_module(m, None);
             self.pipes.clamp = (p, pl);
-            let code: Vec<u32> = include_bytes!(concat!(env!("OUT_DIR"), "/rect.spv")).chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+            let code: Vec<u32> = include_bytes!(concat!(env!("OUT_DIR"), "/rect.spv")).as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
             let m = self.d.dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(|e| e.to_string())?;
             let ci = vk::ComputePipelineCreateInfo::default().stage(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(m).name(c"main")).layout(pl);
             let p = self.d.dev.create_compute_pipelines(vk::PipelineCache::null(), &[ci], None).map_err(|(_, e)| e.to_string())?[0];
             self.d.dev.destroy_shader_module(m, None);
             self.pipes.rect = (p, pl);
-            let code: Vec<u32> = include_bytes!(concat!(env!("OUT_DIR"), "/writeback.spv")).chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+            let code: Vec<u32> = include_bytes!(concat!(env!("OUT_DIR"), "/writeback.spv")).as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
             let m = self.d.dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(|e| e.to_string())?;
             let ci = vk::ComputePipelineCreateInfo::default().stage(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(m).name(c"main")).layout(pl);
             let p = self.d.dev.create_compute_pipelines(vk::PipelineCache::null(), &[ci], None).map_err(|(_, e)| e.to_string())?[0];
             self.d.dev.destroy_shader_module(m, None);
             self.pipes.writeback = (p, pl);
-            let code: Vec<u32> = include_bytes!(concat!(env!("OUT_DIR"), "/detile.spv")).chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+            let code: Vec<u32> = include_bytes!(concat!(env!("OUT_DIR"), "/detile.spv")).as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
             let m = self.d.dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(|e| e.to_string())?;
             let pr = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(32)];
             let pl2 = self.d.dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&pr), None).map_err(|e| e.to_string())?;
@@ -423,8 +423,8 @@ impl VulkanBackend {
     pub(crate) fn queue_write(&mut self, buf: vk::Buffer, off: u64, bytes: &[u8]) {
         if self.sync.direct {
             // An Execute's slots made aside: behind the helper's jobs, in order (`descjob`).
-            if self.collecting() {
-                if let Some(sel) = self.sel_of(buf) {
+            if self.collecting()
+                && let Some(sel) = self.sel_of(buf) {
                     for (i, chunk) in bytes.chunks(descjob::JOB_BYTES_MAX).enumerate() {
                         let mut data = [0u8; descjob::JOB_BYTES_MAX];
                         data[..chunk.len()].copy_from_slice(chunk);
@@ -432,7 +432,6 @@ impl VulkanBackend {
                     }
                     return;
                 }
-            }
             // (As `run_job`'s check, for the bytes written without a job: image and sampler
             // descriptors, audit A0.)
             if self.aside_in_flight() {
@@ -913,17 +912,15 @@ impl VulkanBackend {
         let Some(t) = self.host.textures.iter().find(|t| t.resource == id && t.which == 0) else { return Ok(()) };
         let mut data = hostbin::read_data(&self.host_path, self.host.packed, t).map_err(|e| e.to_string())?;
         // Test hook: VKB_FILL=0xRES=value replaces an R32_FLOAT texture's contents with a constant ramp.
-        if let Ok(f) = crate::envc!("VKB_FILL") {
-            if let Some((r, v)) = f.split_once('=') {
-                if u64::from_str_radix(r.trim_start_matches("0x"), 16) == Ok(id) && img.bpp == 4 {
+        if let Ok(f) = crate::envc!("VKB_FILL")
+            && let Some((r, v)) = f.split_once('=')
+                && u64::from_str_radix(r.trim_start_matches("0x"), 16) == Ok(id) && img.bpp == 4 {
                     let v: f32 = v.parse().unwrap_or(0.5);
                     let w = img.desc.width as usize;
-                    for (i, c) in data.chunks_exact_mut(4).enumerate() {
+                    for (i, c) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                         c.copy_from_slice(&(v * (1.0 + (i % w) as f32 / w as f32) / 2.0).to_le_bytes());
                     }
                 }
-            }
-        }
         let st = self.d.buffer(data.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC, true)?;
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), st.ptr, data.len()) };
         let mut regions = vec![];
@@ -1211,13 +1208,11 @@ impl VulkanBackend {
             (mip, layer, layers) = viewdesc::target(t.depth, &d);
             // The view's format where it is the image's size class (MUTABLE_FORMAT images);
             // depth images keep their own (the D3D12 path's DSV formats map to the same).
-            if d[0] != 0 && !img.depth {
-                if let Some((f, bpp)) = fmt::dxgi(pc_format(d[0]), false) {
-                    if bpp == img.bpp {
+            if d[0] != 0 && !img.depth
+                && let Some((f, bpp)) = fmt::dxgi(pc_format(d[0]), false)
+                    && bpp == img.bpp {
                         fmt = f;
                     }
-                }
-            }
         }
         let mip = mip.min(img.mips.saturating_sub(1));
         let total = if img.desc.dimension == 4 { u32::from(img.desc.depth_or_array).max(1) >> mip } else { img.layers }.max(1);

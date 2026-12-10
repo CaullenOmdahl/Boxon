@@ -491,14 +491,9 @@ impl ImgPool {
         // pooled_bytes_by_block, vram_bytes/gtt_bytes, and count exact (O7); caller must call
         // arena.made(image, last_draw_serial) (O5).
         let mut found = None;
-        loop {
-            let (id, empty) = match self.by_key.get_mut(key) {
-                Some(ids) => {
-                    let popped = ids.pop();
-                    (popped, ids.is_empty())
-                }
-                None => break,
-            };
+        while let Some(ids) = self.by_key.get_mut(key) {
+            let id = ids.pop();
+            let empty = ids.is_empty();
             if empty {
                 self.by_key.remove(key);
             }

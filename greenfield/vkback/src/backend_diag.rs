@@ -99,7 +99,7 @@ impl VulkanBackend {
         let mut r = vec![0u64; n];
         unsafe { self.d.dev.get_query_pool_results(self.ts_pool, 0, &mut r, vk::QueryResultFlags::TYPE_64) }.ok()?;
         let period = unsafe { self.d.instance.get_physical_device_properties(self.d.phys) }.limits.timestamp_period as f64;
-        Some(r.chunks_exact(2).map(|p| p[1].saturating_sub(p[0]) as f64).sum::<f64>() * period * 1e-9)
+        Some(r.as_chunks::<2>().0.iter().map(|p| p[1].saturating_sub(p[0]) as f64).sum::<f64>() * period * 1e-9)
     }
 
     /// Reads a texture's mip 0 (all layers/slices), tightly packed.
@@ -389,13 +389,13 @@ impl VulkanBackend {
                         nz += 1;
                     }
                     if single {
-                        for c in px.chunks_exact(4) {
+                        for c in px.as_chunks::<4>().0.iter() {
                             let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
                             if v.is_finite() { minf = minf.min(v); maxs = maxs.max(v); } else { bad += 1; }
                         }
                     }
                     if half {
-                        for c in px.chunks_exact(2) {
+                        for c in px.as_chunks::<2>().0.iter() {
                             let v = half_to_f32(u16::from_le_bytes([c[0], c[1]]));
                             if v.is_finite() { maxf = maxf.max(v.abs()); } else { bad += 1; }
                         }

@@ -645,7 +645,7 @@ fn read_backing_claims_and_releases_the_range_across_pieces_and_concurrent_remap
     let read_both = |mem: &umem::Memory| {
         let mut v = vec![0u8; 8 * KIB as usize];
         mem.read_backing(a + 60 * KIB as usize, &mut v).unwrap();
-        let words: Vec<u32> = v.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let words: Vec<u32> = v.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
         assert!(words[..1024].iter().all(|&x| x == 0x2340_0001), "first piece");
         assert!(words[1024..].iter().all(|&x| x == 0x2340_0002), "second piece");
     };

@@ -157,6 +157,8 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
             let n_colors = self.rec.targets.len();
             let mut colors = [vk::RenderingAttachmentInfo::default(); 8];
             let mut att_layers = u32::MAX;
+            // reason: `i` also indexes `cur_rt_views` and `rec.targets`, and names the attachment in the failure.
+            #[allow(clippy::needless_range_loop)]
             for i in 0..n_colors {
                 let Some(att) = self.cur_rt_views[i] else {
                     self.fail("color target unavailable", format!("{:#x}", self.rec.targets[i].resource));
@@ -373,13 +375,11 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
         }
         for tr in trs {
             for (c, slot) in &tr.roots {
-                if *c == 'u' {
-                    if let Some(a) = self.rec.root_view(stage, *slot).filter(|&a| a != 0) {
-                        if self.ws.pro_root_uavs.last() != Some(&a) {
+                if *c == 'u'
+                    && let Some(a) = self.rec.root_view(stage, *slot).filter(|&a| a != 0)
+                        && self.ws.pro_root_uavs.last() != Some(&a) {
                             self.ws.pro_root_uavs.push(a);
                         }
-                    }
-                }
             }
         }
     }
@@ -438,12 +438,11 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
         };
         let view_fmt = sub.map_or(vk::Format::UNDEFINED, |s| s.1);
         let c = crate::clear::color_value(view_fmt, color);
-        if let (Some(s), Some(att)) = (sub, pc.att) {
-            if let Some(r) = crate::clear::clip(rects, s.5) {
+        if let (Some(s), Some(att)) = (sub, pc.att)
+            && let Some(r) = crate::clear::clip(rects, s.5) {
                 self.clear_rects_pass(t.resource, att, vk::ImageAspectFlags::COLOR, vk::ClearValue { color: c }, &r, false);
                 return;
             }
-        }
         let range = vk::ImageSubresourceRange::default()
             .aspect_mask(vk::ImageAspectFlags::COLOR)
             .base_mip_level(mip)
@@ -520,12 +519,11 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
         let sub = snap_target_sub(self.snap.images, &t);
         let (mip, layer, layers) = sub.map_or((0, 0, 1), |(_, _, m, l, n, ..)| (m, l, n));
         let c = vk::ClearDepthStencilValue { depth, stencil: u32::from(stencil) };
-        if let (Some(s), Some(att)) = (sub, pc.att) {
-            if let Some(r) = crate::clear::clip(rects, s.5) {
+        if let (Some(s), Some(att)) = (sub, pc.att)
+            && let Some(r) = crate::clear::clip(rects, s.5) {
                 self.clear_rects_pass(t.resource, att, aspect, vk::ClearValue { depth_stencil: c }, &r, stencil_fmt);
                 return;
             }
-        }
         let range = vk::ImageSubresourceRange::default()
             .aspect_mask(aspect)
             .base_mip_level(mip)

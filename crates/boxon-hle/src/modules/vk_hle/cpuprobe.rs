@@ -105,6 +105,7 @@ fn run() {
 /// Whether the page at `at` allows a read (or a write) now.
 fn allowed(at: usize, write: bool) -> bool {
     use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    // SAFETY: an all-zero `MEMORY_BASIC_INFORMATION` is a valid value (plain integers and pointers).
     let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a query into a local.
     if unsafe { VirtualQuery(at as *const _, &mut m, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {

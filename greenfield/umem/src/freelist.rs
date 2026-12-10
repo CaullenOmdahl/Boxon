@@ -11,7 +11,7 @@ impl FreeList {
     pub fn alloc(&mut self, len: u64, align: u64) -> Option<u64> {
         for i in 0..self.ranges.len() {
             let (off, l) = self.ranges[i];
-            let start = (off + align - 1) / align * align;
+            let start = off.div_ceil(align) * align;
             if start + len > off + l { continue; }
             let mut repl = Vec::new();
             if start > off { repl.push((off, start - off)); }

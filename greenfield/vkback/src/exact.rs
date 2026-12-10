@@ -133,12 +133,11 @@ impl Homes {
     /// Slot `index` is read by the op being recorded: its home is copied before that op.
     pub(crate) fn read(&mut self, index: u32) {
         let Some(key) = self.slots.get(&index) else { return };
-        if let Some(h) = self.homes.get_mut(key) {
-            if !h.due {
+        if let Some(h) = self.homes.get_mut(key)
+            && !h.due {
                 h.due = true;
                 self.due.push(*key);
             }
-        }
     }
 
     /// The view slot `index` shows a home of, and the home's offset.

@@ -79,15 +79,11 @@ impl Resolver {
                     View::Unordered { resource: *resource, counter: *counter, desc: desc.filter(|d| d.len() >= 40).map(words::<10>) },
                 );
             }
-            Call::CreateSampler { desc, handle } => {
-                if let Some(d) = desc {
-                    self.direct.insert(*handle, View::Sampler(words::<13>(d)));
-                }
+            Call::CreateSampler { desc: Some(d), handle } => {
+                self.direct.insert(*handle, View::Sampler(words::<13>(d)));
             }
-            Call::CreateSamplerX { desc, handle } => {
-                if let Some(d) = desc {
-                    self.direct.insert(*handle, View::ConsoleSampler(words::<27>(d)));
-                }
+            Call::CreateSamplerX { desc: Some(d), handle } => {
+                self.direct.insert(*handle, View::ConsoleSampler(words::<27>(d)));
             }
             Call::CreatePlacedSrv { resource: Some(r), desc: Some(d), handle } => self.placed(false, r, d, *handle),
             Call::CreatePlacedUav { resource: Some(r), desc: Some(d), handle } => self.placed(true, r, d, *handle),
@@ -354,11 +350,9 @@ impl<'a> Replayer<'a> {
         match v {
             View::Shader { resource, .. } if *resource != 0 => self.note_tex(TexKey::Object(*resource), texture::usage::SRV, seq),
             View::Unordered { resource, .. } if *resource != 0 => self.note_tex(TexKey::Object(*resource), texture::usage::UAV, seq),
-            View::Placed { unordered, resource, .. } => {
-                if resource[0] != 1 {
-                    let address = v.placed_address().unwrap_or(0);
-                    self.note_tex(TexKey::Placed { address, desc: *resource }, if *unordered { texture::usage::UAV } else { texture::usage::SRV }, seq);
-                }
+            View::Placed { unordered, resource, .. } if resource[0] != 1 => {
+                let address = v.placed_address().unwrap_or(0);
+                self.note_tex(TexKey::Placed { address, desc: *resource }, if *unordered { texture::usage::UAV } else { texture::usage::SRV }, seq);
             }
             _ => {}
         }
@@ -384,7 +378,7 @@ impl<'a> Replayer<'a> {
             self.stats.slot_reads += 1;
             let resolved = self.resolver.resolve(r.addr, r.words);
             let class = match &resolved {
-                Resolved::View(v) => format!("{}", view_class(v)),
+                Resolved::View(v) => view_class(v).to_string(),
                 Resolved::NotAView(0) => "empty slot (tag 0)".into(),
                 Resolved::NotAView(t) if *t == crate::views::RTV_TAG || *t == crate::views::DSV_TAG => "target record".into(),
                 Resolved::NotAView(_) => "other content (not a descriptor, see raw slots)".into(),
@@ -409,16 +403,18 @@ impl<'a> Replayer<'a> {
                     }
                 }
             }
-            if let Resolved::NotAView(t) = &resolved {
-                if *t != 0 && *t != crate::views::RTV_TAG && *t != crate::views::DSV_TAG {
-                    let class = self.raw_class(c, r.addr);
-                    *self.stats.raw_by_class.entry(format!("{class:?}").split(' ').next().unwrap().split('{').next().unwrap().trim().to_owned()).or_default() += 1;
-                    let full = self.full32.get(&(c.slots.0 as usize + j)).copied();
-                    if full.is_some() {
-                        self.stats.raw_with_full += 1;
-                    }
-                    be.write_raw_slot(&RawSlot { addr: r.addr, words: r.words, full, class });
+            if let Resolved::NotAView(t) = &resolved
+                && *t != 0
+                && *t != crate::views::RTV_TAG
+                && *t != crate::views::DSV_TAG
+            {
+                let class = self.raw_class(c, r.addr);
+                *self.stats.raw_by_class.entry(format!("{class:?}").split(' ').next().unwrap().split('{').next().unwrap().trim().to_owned()).or_default() += 1;
+                let full = self.full32.get(&(c.slots.0 as usize + j)).copied();
+                if full.is_some() {
+                    self.stats.raw_with_full += 1;
                 }
+                be.write_raw_slot(&RawSlot { addr: r.addr, words: r.words, full, class });
             }
             if let Resolved::View(v) = &resolved {
                 self.note_view_textures(v, c.seq);
@@ -764,7 +760,7 @@ impl<'a> Replayer<'a> {
 }
 
 fn u32s_n(b: &[u8], n: u32) -> Vec<u32> {
-    b.chunks_exact(4).take(n as usize).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+    b.as_chunks::<4>().0.iter().take(n as usize).map(|c| u32::from_le_bytes(*c)).collect()
 }
 
 fn view_class(v: &View) -> &'static str {

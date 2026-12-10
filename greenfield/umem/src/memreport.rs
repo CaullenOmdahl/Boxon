@@ -111,7 +111,7 @@ pub fn summary() -> String {
     let mut out = String::new();
     for h in heaps {
         let mut rows: Vec<(&str, u64, u64)> = by.iter().filter(|(k, _)| k.0 == h).map(|(k, v)| (k.1, v.0, v.1)).collect();
-        rows.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        rows.sort_unstable_by_key(|r| std::cmp::Reverse(r.1));
         let total: u64 = rows.iter().map(|r| r.1).sum();
         let parts: Vec<String> = rows.iter().map(|r| format!("{} {}/{}", r.0, r.1 >> 20, r.2)).collect();
         out += &format!("heap {h}: {} MB ({}); ", total >> 20, parts.join(", "));

@@ -100,7 +100,7 @@ fn holds_paged<T: Copy + Default + PartialEq>(
     addr: u64,
     words: T,
 ) -> bool {
-    if addr % STEP != 0 {
+    if !addr.is_multiple_of(STEP) {
         return odd.get(&addr) == Some(&words);
     }
     let i = ((addr % PAGE) / STEP) as usize;
@@ -414,12 +414,11 @@ impl<T: Copy + Default + PartialEq> Paged<T> {
 
     #[inline]
     fn page(&mut self, page: u64, make: bool) -> Option<&mut [T; PER_PAGE]> {
-        if let Some((p, ptr)) = self.last {
-            if p == page {
+        if let Some((p, ptr)) = self.last
+            && p == page {
                 // SAFETY: boxes in `pages` are not moved or freed while `last` names them.
                 return Some(unsafe { &mut *ptr });
             }
-        }
         let b = if make { self.pages.entry(page).or_insert_with(|| Box::new([T::default(); PER_PAGE])) } else { self.pages.get_mut(&page)? };
         let ptr: *mut [T; PER_PAGE] = &mut **b;
         self.last = Some((page, ptr));
@@ -428,7 +427,7 @@ impl<T: Copy + Default + PartialEq> Paged<T> {
     }
 
     fn insert_slow(&mut self, addr: u64, words: T) {
-        if addr % STEP != 0 {
+        if !addr.is_multiple_of(STEP) {
             self.odd.insert(addr, words);
             return;
         }
@@ -498,7 +497,7 @@ impl<T: Copy + Default + PartialEq> Paged<T> {
 
     #[inline]
     fn holds_slow(&mut self, addr: u64, words: T) -> bool {
-        if addr % STEP != 0 {
+        if !addr.is_multiple_of(STEP) {
             return self.odd.get(&addr) == Some(&words);
         }
         let i = ((addr % PAGE) / STEP) as usize;
@@ -611,7 +610,7 @@ impl<T: Copy + Default + PartialEq> Paged<T> {
                 return if e.set { e.val } else { T::default() };
             }
         }
-        if addr % STEP != 0 {
+        if !addr.is_multiple_of(STEP) {
             return self.odd.get(&addr).copied().unwrap_or_default();
         }
         let i = ((addr % PAGE) / STEP) as usize;
@@ -631,7 +630,7 @@ impl<T: Copy + Default + PartialEq> Paged<T> {
             *slot = FastSlot { set: false, val: T::default() };
             return;
         }
-        if addr % STEP != 0 {
+        if !addr.is_multiple_of(STEP) {
             self.odd.remove(&addr);
             return;
         }
@@ -656,7 +655,7 @@ impl<T: Copy + Default + PartialEq> Paged<T> {
                 return if e.set { e.val } else { T::default() };
             }
         }
-        if addr % STEP != 0 {
+        if !addr.is_multiple_of(STEP) {
             return self.odd.get(&addr).copied().unwrap_or_default();
         }
         let i = ((addr % PAGE) / STEP) as usize;

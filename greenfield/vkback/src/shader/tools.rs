@@ -59,11 +59,10 @@ impl Mem {
                 }
             }
             Write::Container { stage, hash, code } => {
-                if let Some(slot) = lk(&self.containers).get_mut(&format!("{stage}-{hash}")) {
-                    if slot.as_ref().is_some_and(|c| Arc::ptr_eq(c, code)) {
+                if let Some(slot) = lk(&self.containers).get_mut(&format!("{stage}-{hash}"))
+                    && slot.as_ref().is_some_and(|c| Arc::ptr_eq(c, code)) {
                         *slot = None;
                     }
-                }
             }
             _ => {}
         }
@@ -165,7 +164,7 @@ struct Made {
 /// `spirv_words`' check on a row without reading its SPIR-V: the length
 /// (`shaderdb::Interface` says why no more). The words are checked by whoever reads them.
 fn looks_whole(len: u64) -> Result<(), String> {
-    if len < 20 || len % 4 != 0 {
+    if len < 20 || !len.is_multiple_of(4) {
         return Err(format!("SPIR-V of {len} bytes (cut?)"));
     }
     Ok(())
@@ -486,11 +485,10 @@ impl Tools {
                     return Ok(c);
                 }
                 let source = source.as_ref().ok_or_else(|| format!("container {name} not in memory and the run has no store"))?;
-                if source.is_file() || self.legacy_source.is_none() {
-                    if let Some(code) = shaderdb::with(source, Kind::Source, |d| d.container(stage, hash))? {
+                if (source.is_file() || self.legacy_source.is_none())
+                    && let Some(code) = shaderdb::with(source, Kind::Source, |d| d.container(stage, hash))? {
                         return Ok(Arc::new(code));
                     }
-                }
                 if let Some(Some(code)) = read_legacy(self.legacy_source.as_ref(), Kind::Source, |d| d.container(stage, hash)) {
                     return Ok(Arc::new(code));
                 }
@@ -541,11 +539,10 @@ impl Tools {
         let mut rows: FxMap<String, Vec<u8>> = FxMap::default();
         let mut rect_map: FxMap<String, Arc<Vec<u32>>> = FxMap::default();
         let tool = self.rect_tool();
-        if let Some(legacy) = self.legacy_db.as_ref().filter(|p| p.is_file()) {
-            if let Err(e) = shaderdb::with_readonly(legacy, Kind::Translations, |d| preload_db(d, tool, &mut rows, &mut rect_map)) {
+        if let Some(legacy) = self.legacy_db.as_ref().filter(|p| p.is_file())
+            && let Err(e) = shaderdb::with_readonly(legacy, Kind::Translations, |d| preload_db(d, tool, &mut rows, &mut rect_map)) {
                 db_error(&e);
             }
-        }
         if self.db.is_file() {
             shaderdb::with_readonly(&self.db, Kind::Translations, |d| preload_db(d, tool, &mut rows, &mut rect_map))?;
         }
@@ -557,6 +554,8 @@ impl Tools {
     }
 
     /// A database row as an interface. `Err`: it is not what `make` writes.
+    // reason: reads a database row through the shader tools `self`; it is not a `From`-style constructor.
+    #[allow(clippy::wrong_self_convention)]
     fn from_row(&self, stage: &str, hash: &str, row: &shaderdb::Interface) -> Result<Translated, String> {
         looks_whole(row.spirv_len)?;
         let mut t = parse(stage, &row.meta)?;
@@ -595,8 +594,8 @@ impl Tools {
             }
         }
         let key = stem(stage, hash);
-        if !lk(&self.mem.bad_legacy).contains(&key) {
-            if let Some(Some(row)) = read_legacy(self.legacy_db.as_ref(), Kind::Translations, |d| d.interface(hash, base)) {
+        if !lk(&self.mem.bad_legacy).contains(&key)
+            && let Some(Some(row)) = read_legacy(self.legacy_db.as_ref(), Kind::Translations, |d| d.interface(hash, base)) {
                 match self.from_row(stage, hash, &row) {
                     Ok(t) => return (Some(t), None),
                     Err(why) => {
@@ -606,7 +605,6 @@ impl Tools {
                     }
                 }
             }
-        }
         (None, None)
     }
 
@@ -654,8 +652,8 @@ impl Tools {
             return spirv_words(&c);
         }
         let base = push_base_of(stage);
-        if self.db.is_file() || self.legacy_db.is_none() {
-            if let Some(b) = shaderdb::with(&self.db, Kind::Translations, |d| d.spirv(hash, base))? {
+        if (self.db.is_file() || self.legacy_db.is_none())
+            && let Some(b) = shaderdb::with(&self.db, Kind::Translations, |d| d.spirv(hash, base))? {
                 return match spirv_words(&b) {
                     Ok(w) => {
                         self.mem.code_db.fetch_add(1, Relaxed);
@@ -667,9 +665,8 @@ impl Tools {
                     }
                 };
             }
-        }
-        if !lk(&self.mem.bad_legacy).contains(&key) {
-            if let Some(Some(b)) = read_legacy(self.legacy_db.as_ref(), Kind::Translations, |d| d.spirv(hash, base)) {
+        if !lk(&self.mem.bad_legacy).contains(&key)
+            && let Some(Some(b)) = read_legacy(self.legacy_db.as_ref(), Kind::Translations, |d| d.spirv(hash, base)) {
                 return match spirv_words(&b) {
                     Ok(w) => {
                         self.mem.code_db.fetch_add(1, Relaxed);
@@ -683,7 +680,6 @@ impl Tools {
                     }
                 };
             }
-        }
         lk(&self.mem.shaders).remove(&key);
         Err(format!("{hash}: not in the shader database {}", self.db.display()))
     }
@@ -740,11 +736,10 @@ impl Tools {
             std::fs::create_dir_all(&tin).unwrap();
             let mut stage_of: FxMap<&str, &str> = FxMap::default();
             for (stage, hash) in chunk {
-                if let Ok(c) = self.container(stage, hash) {
-                    if std::fs::write(tin.join(format!("{stage}-{hash}.bin")), &*c).is_ok() {
+                if let Ok(c) = self.container(stage, hash)
+                    && std::fs::write(tin.join(format!("{stage}-{hash}.bin")), &*c).is_ok() {
                         stage_of.insert(hash, stage);
                     }
-                }
             }
             let mut cmd = Command::new(&self.translate_dir);
             cmd.arg(&tin).arg(&tout);
@@ -975,8 +970,8 @@ impl Tools {
             }
         }
         let legacy_key = format!("rectgs:{key}");
-        if !primary_unusable && !lk(&self.mem.bad_legacy).contains(&legacy_key) {
-            if let Some(Some(b)) = read_legacy(self.legacy_db.as_ref(), Kind::Translations, |d| d.rect_gs(tool, vs.1, psn)) {
+        if !primary_unusable && !lk(&self.mem.bad_legacy).contains(&legacy_key)
+            && let Some(Some(b)) = read_legacy(self.legacy_db.as_ref(), Kind::Translations, |d| d.rect_gs(tool, vs.1, psn)) {
                 match spirv_words(&b) {
                     Ok(w) => return Ok(keep(w)),
                     Err(why) => {
@@ -985,7 +980,6 @@ impl Tools {
                     }
                 }
             }
-        }
         let dir = self.scratch_new(&format!("rectgs-{key}"))?;
         let r = self.rect_make(vs, ps, &dir);
         let _ = std::fs::remove_dir_all(&dir);

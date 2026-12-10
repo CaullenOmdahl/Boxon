@@ -53,11 +53,11 @@ fn views_graphics_state_and_host_index() {
     let mut r = Reader::open(&f.join("events.bin")).unwrap();
     let (mut with, mut ok) = (0, 0);
     r.for_each(|e| {
-        if let Parsed::Create { entry: 216, args, .. } = e.parse() {
-            if let Some(g) = vicrec::pipeline::parse(args).unwrap().graphics {
-                with += 1;
-                ok += usize::from(frame::gfx::GraphicsState::parse(g).is_some());
-            }
+        if let Parsed::Create { entry: 216, args, .. } = e.parse()
+            && let Some(g) = vicrec::pipeline::parse(args).unwrap().graphics
+        {
+            with += 1;
+            ok += usize::from(frame::gfx::GraphicsState::parse(g).is_some());
         }
         true
     })

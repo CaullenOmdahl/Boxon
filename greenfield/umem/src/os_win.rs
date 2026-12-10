@@ -272,7 +272,7 @@ fn resolve_create_file_mapping2() -> Option<CreateFileMapping2Fn> {
             return None;
         }
         let p = GetProcAddress(kb, c"CreateFileMapping2".as_ptr().cast())?;
-        Some(std::mem::transmute::<_, CreateFileMapping2Fn>(p))
+        Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, CreateFileMapping2Fn>(p))
     })
 }
 
@@ -340,7 +340,7 @@ fn tracker() -> &'static Mutex<VmTracker> {
 }
 
 fn check_64k_aligned(at: usize, len: u64, off: u64) -> Result<()> {
-    if len == 0 || (at as u64) % WIN_GRAN != 0 || len % WIN_GRAN != 0 || off % WIN_GRAN != 0 {
+    if len == 0 || !(at as u64).is_multiple_of(WIN_GRAN) || !len.is_multiple_of(WIN_GRAN) || !off.is_multiple_of(WIN_GRAN) {
         return Err(Error::Invalid(
             "Windows placeholder operations require 64 KiB alignment",
         ));
@@ -406,10 +406,10 @@ impl VmTracker {
             }
         };
 
-        if ps < dst || end < p.end {
-            if VirtualFree(dst as *mut c_void, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) == 0 {
-                return Err(os_err());
-            }
+        if (ps < dst || end < p.end)
+            && VirtualFree(dst as *mut c_void, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) == 0
+        {
+            return Err(os_err());
         }
         self.placeholders.remove(&ps);
         if ps < dst {
@@ -441,14 +441,14 @@ impl VmTracker {
                 break;
             }
         }
-        if lo < start || hi > end {
-            if VirtualFree(lo as *mut c_void, hi - lo, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS) != 0 {
-                let keys: Vec<usize> = self.placeholders.range(lo..hi).map(|(&k, _)| k).collect();
-                for k in keys {
-                    self.placeholders.remove(&k);
-                }
-                self.placeholders.insert(lo, Placeholder { end: hi, alloc_base });
+        if (lo < start || hi > end)
+            && VirtualFree(lo as *mut c_void, hi - lo, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS) != 0
+        {
+            let keys: Vec<usize> = self.placeholders.range(lo..hi).map(|(&k, _)| k).collect();
+            for k in keys {
+                self.placeholders.remove(&k);
             }
+            self.placeholders.insert(lo, Placeholder { end: hi, alloc_base });
         }
     }
 
@@ -673,11 +673,11 @@ pub(crate) unsafe fn release_handle(handle: OsHandle) {
 
 /// Reserve address space (`MEM_RESERVE | MEM_RESERVE_PLACEHOLDER`). With `at`, exactly there or fail.
 pub fn reserve(at: Option<usize>, len: u64) -> Result<usize> {
-    if len == 0 || len % WIN_GRAN != 0 {
+    if len == 0 || !len.is_multiple_of(WIN_GRAN) {
         return Err(Error::Invalid("Windows reserve length must be 64 KiB aligned and > 0"));
     }
     if let Some(a) = at {
-        if (a as u64) % WIN_GRAN != 0 {
+        if !(a as u64).is_multiple_of(WIN_GRAN) {
             return Err(Error::Invalid("Windows reserve address must be 64 KiB aligned"));
         }
     }

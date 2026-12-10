@@ -554,7 +554,7 @@ impl Memory {
     pub fn view(&self, block: &Block, offset: u64, len: u64, at: usize) -> Result<()> {
         let _send = self.send_after(); // binds this prepared go out after the lock (binds.rs `send`)
         Self::check_range(at, len)?;
-        if offset % PAGE != 0 || offset.checked_add(len).map_or(true, |e| e > block.len) {
+        if !offset.is_multiple_of(PAGE) || offset.checked_add(len).is_none_or(|e| e > block.len) {
             return Err(Error::Invalid("view outside block / unaligned offset"));
         }
         os::check_cpu_view_range(at, len, offset)?;
@@ -665,7 +665,7 @@ impl Memory {
 
     /// Carves every mapping of `chunks` (queueing their unbinds) and claims the removed ranges; the
     /// caller frees the chunks next, still under the lock, and calls `finish_unmap` after it.
-    pub(crate) fn carve_chunks(&self, st: &mut State, chunks: &[u32]) -> Result<(Vec<(usize, u64, bool)>, Claim)> {
+    pub(crate) fn carve_chunks(&self, st: &mut State, chunks: &[u32]) -> Result<(crate::BindRuns, Claim)> {
         let hits: Vec<(usize, u64)> = st.maps.iter().filter(|(_, m)| chunks.contains(&m.chunk)).map(|(&s, m)| (s, m.len)).collect();
         let mut removed = vec![];
         for (s, l) in hits {

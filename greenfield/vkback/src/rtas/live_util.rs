@@ -101,12 +101,12 @@ pub(super) fn compute_blas_geom_sig(
     const P1: u64 = 0xbf58_476d_1ce4_e5b9;
     h0 = mix64(h0, u64::from(guest_flags), P0);
     h1 = mix64(h1, u64::from(guest_flags), P1);
-    for chunk in geoms.chunks_exact(8) {
-        let v = u64::from_le_bytes(chunk.try_into().unwrap());
+    for chunk in geoms.as_chunks::<8>().0.iter() {
+        let v = u64::from_le_bytes(*chunk);
         h0 = mix64(h0, v, P0);
         h1 = mix64(h1, v.rotate_left(17), P1);
     }
-    for &b in geoms.chunks_exact(8).remainder() {
+    for &b in geoms.as_chunks::<8>().1 {
         h0 = mix64(h0, u64::from(b), P0);
         h1 = mix64(h1, u64::from(b), P1);
     }

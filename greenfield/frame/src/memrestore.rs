@@ -50,13 +50,11 @@ pub fn restore_ranges(scan: &Scan, ranges: &[(u64, u64)], upto_seq: u64) -> io::
                     mem.write(addr, data);
                 }
             }
-            Parsed::Same { addr, len, offset, .. } => {
-                if mem.wants(addr, u64::from(len)) {
-                    if let Some(f) = &same {
-                        buf.resize(len as usize, 0);
-                        if read_exact_at(f, &mut buf, offset).is_ok() {
-                            mem.write(addr, &buf);
-                        }
+            Parsed::Same { addr, len, offset, .. } if mem.wants(addr, u64::from(len)) => {
+                if let Some(f) = &same {
+                    buf.resize(len as usize, 0);
+                    if read_exact_at(f, &mut buf, offset).is_ok() {
+                        mem.write(addr, &buf);
                     }
                 }
             }
@@ -110,13 +108,11 @@ pub fn restore_probes(scan: &Scan, probes: &[Probe]) -> io::Result<Vec<Option<Ve
                     mem.write(addr, data);
                 }
             }
-            Parsed::Same { addr, len, offset, .. } => {
-                if mem.wants(addr, u64::from(len)) {
-                    if let Some(f) = &same {
-                        buf.resize(len as usize, 0);
-                        if read_exact_at(f, &mut buf, offset).is_ok() {
-                            mem.write(addr, &buf);
-                        }
+            Parsed::Same { addr, len, offset, .. } if mem.wants(addr, u64::from(len)) => {
+                if let Some(f) = &same {
+                    buf.resize(len as usize, 0);
+                    if read_exact_at(f, &mut buf, offset).is_ok() {
+                        mem.write(addr, &buf);
                     }
                 }
             }

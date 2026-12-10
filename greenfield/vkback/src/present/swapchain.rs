@@ -101,8 +101,8 @@ impl Presenter {
             if !p.surface_fn.get_physical_device_surface_support(d.phys, d.family, p.surface).unwrap_or(false) {
                 return Err("queue family cannot present to the surface".into());
             }
-            if let Some((pq, pf)) = d.present_queue {
-                if pf != d.family && p.surface_fn.get_physical_device_surface_support(d.phys, pf, p.surface).unwrap_or(false) {
+            if let Some((pq, pf)) = d.present_queue
+                && pf != d.family && p.surface_fn.get_physical_device_surface_support(d.phys, pf, p.surface).unwrap_or(false) {
                     let (tx, rx) = std::sync::mpsc::channel::<PresentCall>();
                     if std::thread::Builder::new()
                         .name("vkback-present".into())
@@ -117,7 +117,6 @@ impl Presenter {
                         p.present_tx = Some((tx, pq));
                     }
                 }
-            }
             p.pool = d
                 .dev
                 .create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(d.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None)
@@ -126,7 +125,7 @@ impl Presenter {
                 .dev
                 .allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(p.pool).command_buffer_count(PRESENT_SLOTS as u32))
                 .map_err(|e| e.to_string())?;
-            for (cb, sc) in cbs.into_iter().zip(scales.into_iter()) {
+            for (cb, sc) in cbs.into_iter().zip(scales) {
                 let acquire = d.dev.create_semaphore(&vk::SemaphoreCreateInfo::default(), None).map_err(|e| e.to_string())?;
                 let fence = match d.dev.create_fence(&vk::FenceCreateInfo::default(), None) {
                     Ok(f) => f,

@@ -61,7 +61,7 @@ impl FsrHook {
         let mode_str = crate::envc!("VKB_UPSCALER")
             .ok()
             .or_else(|| crate::envc!("BOXON_UPSCALER").ok());
-        let mode = mode_str.as_deref().map_or(UpscalerMode::Auto, UpscalerMode::parse);
+        let mode = mode_str.map_or(UpscalerMode::Auto, UpscalerMode::parse);
         let dir = crate::envc!("VKB_FSR_PATH")
             .ok()
             .or_else(|| crate::envc!("BOXON_FSR_PATH").ok())

@@ -51,14 +51,13 @@ impl Backend for VulkanBackend {
                             self.res.images.insert(obj.id, i);
                             self.bump_tex_epoch();
                             // Written by the GPU: what views placed at its address show (`alias_at`).
-                            if d.flags & 7 != 0 {
-                                if let Some(a) = r.address.or(obj.addresses.first().copied()).or_else(|| r.heap.and_then(|(h, off)| self.cfg.heap_addrs.get(&h).map(|b| b + off))) {
+                            if d.flags & 7 != 0
+                                && let Some(a) = r.address.or(obj.addresses.first().copied()).or_else(|| r.heap.and_then(|(h, off)| self.cfg.heap_addrs.get(&h).map(|b| b + off))) {
                                     if a == 0 {
                                         self.res.at_zero.2 += 1;
                                     }
                                     self.target_at(a, obj.id);
                                 }
-                            }
                             if self.live {
                                 self.res.unnamed.insert(obj.id, (std::time::Instant::now(), self.res.frame_no));
                             }
@@ -191,11 +190,10 @@ impl Backend for VulkanBackend {
     }
     fn set_root_view(&mut self, stage: Stage, slot: u32, address: u64) {
         static COVER: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-        if let Some(c) = *COVER.get_or_init(|| crate::envc!("VKB_COVER").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok())) {
-            if address <= c && c < address + (1 << 24) {
+        if let Some(c) = *COVER.get_or_init(|| crate::envc!("VKB_COVER").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()))
+            && address <= c && c < address + (1 << 24) {
                 eprintln!("[cover] root view {stage:?}{slot} = {address:#x} (<=16MiB before {c:#x}) pipeline {:#x}", self.rec.cur_pipeline);
             }
-        }
         if address != 0 {
             self.res.pins.pin_transient(address, 65536);
         }
@@ -392,7 +390,7 @@ impl Backend for VulkanBackend {
                 // it having run (the clamp itself runs in the epoch's prologue, later).
                 let mut raw = [0u8; 20];
                 let ok = crate::live::peek_small(base + args_offset, &mut raw);
-                let r: Vec<u32> = raw.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+                let r: Vec<u32> = raw.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
                 let _ = &w;
                 eprintln!("[indirect-src] {kind:?} {} {:x?} pipeline {:#x} at {base:#x}+{args_offset:#x} buffer {args:#x}", if ok { "read" } else { "unreadable" }, r, self.rec.cur_pipeline);
             }
@@ -567,7 +565,7 @@ impl Backend for VulkanBackend {
                     .extent(vk::Extent3D { width: bw, height: bh, depth: bd.max(1) });
                 self.copy_image_region(cb, &s, &d, region);
             }
-            _ => self.fail("texture copy kind not supported", || String::new()),
+            _ => self.fail("texture copy kind not supported", String::new),
         }
         self.sync.dirty = true;
         self.sync_op(|| format!("texture copy {:#x} <- {:#x}", dst.resource, src.resource));
@@ -630,19 +628,16 @@ impl Backend for VulkanBackend {
         // pass no barrier the sync epochs count); covers present too, the next frame's reads come
         // in new lists.
         self.desc.exact.stale_all();
-        if self.snap.is_none() {
-            if let Some((a, n)) = crate::envc!("VKB_DIFFBUF").ok().and_then(|v| v.split_once(',').map(|(a, n)| (a.to_owned(), n.to_owned()))) {
-                if let (Ok(a), Ok(n)) = (u64::from_str_radix(a.trim_start_matches("0x"), 16), n.parse::<usize>()) {
-                    if self.tm.as_ref().is_some_and(|t| t.is_committed(a, n as u64)) {
+        if self.snap.is_none()
+            && let Some((a, n)) = crate::envc!("VKB_DIFFBUF").ok().and_then(|v| v.split_once(',').map(|(a, n)| (a.to_owned(), n.to_owned())))
+                && let (Ok(a), Ok(n)) = (u64::from_str_radix(a.trim_start_matches("0x"), 16), n.parse::<usize>())
+                    && self.tm.as_ref().is_some_and(|t| t.is_committed(a, n as u64)) {
                         let mut v = vec![0u8; n];
                         for i in 0..n / 4096 {
                             unsafe { std::ptr::copy_nonoverlapping((a as usize + i * 4096) as *const u8, v.as_mut_ptr().add(i * 4096), 4096) };
                         }
                         self.snap = Some((a, v));
                     }
-                }
-            }
-        }
         // The issues per list are for vk-replay's report (`status`); live never reads them, and the
         // copy of every issue name per list was ~200 map copies a present (coordinator, perf-9).
         let issues = if self.live { BTreeMap::new() } else { self.issues.iter().map(|(k, v)| (k.clone(), v.n)).collect() };

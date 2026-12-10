@@ -602,9 +602,11 @@ unsafe fn copied(to: *mut u8, from: *const u8, n: usize, overlap: bool) -> *mut 
                 let src_at = (from as u64).wrapping_add(slot_off - to_addr);
                 let src_in_bounds = slot_off >= to_addr && slot_off + 4 <= to_addr.saturating_add(n as u64);
                 let src_tag = src_in_bounds
+                    // SAFETY: `src_at` is inside the copy's source (`src_in_bounds`); a 4-byte unaligned read.
                     && unsafe { (src_at as *const u32).read_unaligned() } == crate::descriptor::VIEW_TAG;
                 let dst_tag = (slot_off == to_addr || (slot_off & 31) == 0)
                     && dst_at + 4 <= start + len
+                    // SAFETY: `slot_off` is inside the destination range (`dst_at + 4 <= start + len`); a 4-byte unaligned read.
                     && unsafe { (slot_off as *const u32).read_unaligned() } == crate::descriptor::VIEW_TAG;
                 if src_tag || dst_tag {
                     let s = slot as usize;
@@ -862,7 +864,9 @@ mod tests {
 
         // SAFETY: `src` and `heap[10*32..12*32]` are valid non-overlapping regions.
         let copy_fn: CopyFn = unsafe { std::mem::transmute(rtl_copy_ptr) };
+        // SAFETY: the offset is inside `heap`.
         let dst_ptr = unsafe { heap.as_mut_ptr().add(10 * 32) };
+        // SAFETY: `copy_fn` is the hooked memory copy; `dst_ptr` and `src` are valid, disjoint regions of the sizes passed.
         let ret = unsafe { copy_fn(dst_ptr, src.as_ptr(), src.len()) };
         assert_eq!(ret, dst_ptr);
         assert_eq!(&heap[10 * 32..12 * 32], &src);
@@ -876,8 +880,11 @@ mod tests {
         }
         // SAFETY: overlapping slices within `heap`, handled by `std::ptr::copy`.
         let move_fn: CopyFn = unsafe { std::mem::transmute(rtl_move_ptr) };
+        // SAFETY: the offset is inside `heap`.
         let from_ptr = unsafe { heap.as_ptr().add(130 * 32) };
+        // SAFETY: the offset is inside `heap`.
         let to_ptr = unsafe { heap.as_mut_ptr().add(131 * 32) };
+        // SAFETY: `move_fn` handles overlap; both pointers are inside `heap` for 64 bytes.
         let ret = unsafe { move_fn(to_ptr, from_ptr, 64) };
         assert_eq!(ret, to_ptr);
         assert_eq!(&heap[131 * 32..131 * 32 + 4], &crate::descriptor::VIEW_TAG.to_le_bytes());
@@ -887,12 +894,15 @@ mod tests {
         assert_eq!(take(start).unwrap(), [(131, 2)]);
 
         // Null / zero-length copies do not crash or mark anything.
+        // SAFETY: a zero-length copy dereferences nothing.
         assert_eq!(unsafe { copy_fn(std::ptr::null_mut(), src.as_ptr(), 0) }, std::ptr::null_mut());
         assert_eq!(take(start).unwrap(), []);
 
         // Overwriting an existing VIEW_TAG slot with zeros must still mark the cleared slot.
         let zeros = [0u8; 32];
+        // SAFETY: slot 10 of `heap` has 32 bytes, as long as `zeros`.
         let ret = unsafe { copy_fn(heap.as_mut_ptr().add(10 * 32), zeros.as_ptr(), zeros.len()) };
+        // SAFETY: the offset is inside `heap`.
         assert_eq!(ret, unsafe { heap.as_mut_ptr().add(10 * 32) });
         assert_eq!(take(start).unwrap(), [(10, 1)]);
     }

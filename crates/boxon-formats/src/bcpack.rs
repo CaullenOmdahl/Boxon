@@ -604,9 +604,7 @@ unsafe fn lanes_avx2<const N: usize, const PER: usize>(
     let mut soa = LaneSoa::new();
     let mut phase = [0u8; 16];
     let mut width = [0u8; 16];
-    for j in 0..N {
-        width[j] = widths[j];
-    }
+    width[..N].copy_from_slice(&widths[..N]);
     let full = (1u32 << N) - 1;
     let mut need_mask = full;
     let mut latch_mask = 0u32;
@@ -650,8 +648,12 @@ unsafe fn lanes_avx2<const N: usize, const PER: usize>(
                     lane_bits,
                 );
 
+                // SAFETY: `shift` is 0 or 8 and the `LaneSoa` arrays are 32-byte aligned with >= 16 lanes,
+                // so each aligned 8-lane load stays in bounds.
                 let mut vx = unsafe { _mm256_load_si256(soa.x.as_ptr().add(shift).cast()) };
+                // SAFETY: as above.
                 let mut vleft = unsafe { _mm256_load_si256(soa.left.as_ptr().add(shift).cast()) };
+                // SAFETY: as above.
                 let vlatch = unsafe { _mm256_load_si256(soa.latch.as_ptr().add(shift).cast()) };
 
                 let vx_s = _mm256_xor_si256(vx, sign);
@@ -676,6 +678,7 @@ unsafe fn lanes_avx2<const N: usize, const PER: usize>(
                 let dec_mask = _mm256_and_si256(not_stalled, gt_low);
                 let dec_u8 = _mm256_movemask_ps(_mm256_castsi256_ps(dec_mask)) as u8;
 
+                // SAFETY: same aligned in-bounds lane window as the loads above.
                 unsafe {
                     _mm256_store_si256(soa.x.as_mut_ptr().add(shift).cast(), vx);
                     _mm256_store_si256(soa.left.as_mut_ptr().add(shift).cast(), vleft);
@@ -1243,19 +1246,23 @@ unsafe fn add_index_16_avx2(
 ) {
     use std::arch::x86_64::*;
     if bits == 0 || bits > 16 {
+        // SAFETY: `out` is exactly 16 x i16 = 32 bytes; unaligned store.
         unsafe { _mm256_storeu_si256(out.as_mut_ptr().cast(), _mm256_setzero_si256()) };
         return;
     }
     let sh_cur = _mm_cvtsi32_si128(i32::from(16 - bits));
+    // SAFETY: `cur` is exactly 32 bytes; unaligned load.
     let v_cur = _mm256_sll_epi16(unsafe { _mm256_loadu_si256(cur.as_ptr().cast()) }, sh_cur);
     let sum = if ref_bits == 0 || ref_bits > 16 {
         v_cur
     } else {
         let sh_ref = _mm_cvtsi32_si128(i32::from(16 - ref_bits));
+        // SAFETY: `rx` is exactly 32 bytes; unaligned load.
         let v_ref = _mm256_sll_epi16(unsafe { _mm256_loadu_si256(rx.as_ptr().cast()) }, sh_ref);
         _mm256_add_epi16(v_cur, v_ref)
     };
     let res = _mm256_sra_epi16(sum, sh_cur);
+    // SAFETY: `out` is exactly 32 bytes; unaligned store.
     unsafe { _mm256_storeu_si256(out.as_mut_ptr().cast(), res) };
 }
 

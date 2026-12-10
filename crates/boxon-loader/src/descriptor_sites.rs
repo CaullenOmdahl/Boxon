@@ -93,7 +93,10 @@ struct DecodedVec32 {
     lea: Vec<u8>,
 }
 
-fn decode_mem_lea(code: &[u8], x: bool, b: bool, modrm_at: usize) -> Option<(usize, u8, Option<u8>, i32, Vec<u8>)> {
+/// Decoded memory operand: encoded length, `modrm`, `sib`, displacement, and the `lea` bytes.
+type MemLea = (usize, u8, Option<u8>, i32, Vec<u8>);
+
+fn decode_mem_lea(code: &[u8], x: bool, b: bool, modrm_at: usize) -> Option<MemLea> {
     let modrm = *code.get(modrm_at)?;
     let mode = modrm >> 6;
     let rm = modrm & 7;
@@ -364,13 +367,12 @@ fn cache_path_with(
         boxon_core::live_config::resolve_host_path(&base)
             .join("boxon")
             .join("descriptor-sites")
-    } else if let Some(local) = non_empty("LOCALAPPDATA") {
+    } else {
+        let local = non_empty("LOCALAPPDATA")?;
         PathBuf::from(local)
             .join("Boxon")
             .join("cache")
             .join("descriptor-sites")
-    } else {
-        return None;
     };
     Some(dir.join(format!("{prefix}.sites")))
 }
@@ -380,7 +382,7 @@ fn parse_hex_bytes(hex: &str) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = Vec::with_capacity(hex.len() / 2);
-    for pair in hex.as_bytes().chunks_exact(2) {
+    for pair in hex.as_bytes().as_chunks::<2>().0 {
         let s = std::str::from_utf8(pair).ok()?;
         out.push(u8::from_str_radix(s, 16).ok()?);
     }

@@ -496,9 +496,11 @@ pub(crate) fn select_eligible_chunks(
     let _ = total_non_pool_free;
 
     // (fully_empties, kept_bytes, demote_bytes, sub_ranges)
-    let mut demote_cands: Vec<(bool, u64, u64, Vec<(u64, u64)>)> = Vec::new();
+    type DemoteCand = (bool, u64, u64, Vec<(u64, u64)>);
+    let mut demote_cands: Vec<DemoteCand> = Vec::new();
     // (chunk_id, used_bytes, sub_sliced_mappings)
-    let mut compact_cands: Vec<(u32, u64, Vec<(u64, u64)>)> = Vec::new();
+    type CompactCand = (u32, u64, Vec<(u64, u64)>);
+    let mut compact_cands: Vec<CompactCand> = Vec::new();
 
     for c in cands {
         if c.mappings.is_empty() {
@@ -1006,7 +1008,7 @@ mod tests {
             for _ in 0..(round * 37 + 1) {
                 let r = xorshift(&mut st);
                 // Clustered addresses (shared pages, page-crossing views) plus some past the title window.
-                let addr = if r % 17 == 0 {
+                let addr = if r.is_multiple_of(17) {
                     (1u64 << umem::TITLE_ADDRESS_BITS) - 0x8000 + (r >> 40) % 0x40000
                 } else {
                     0x1_0000_0000 + (r >> 20) % (64 << 20)

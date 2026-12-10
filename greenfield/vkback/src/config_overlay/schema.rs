@@ -394,7 +394,7 @@ pub fn translate_storage_hint(raw: &str) -> Option<PathBuf> {
         if (raw.len() >= 3 && raw.as_bytes()[1] == b':') || raw.starts_with('/') {
             return Some(resolve_host_path(PathBuf::from(raw)));
         }
-        return None;
+        None
     }
     #[cfg(not(windows))]
     if raw.len() >= 3 && raw.as_bytes()[1] == b':' {

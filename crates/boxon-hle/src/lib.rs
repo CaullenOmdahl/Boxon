@@ -108,6 +108,51 @@ impl ImportResolver for HleResolver {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn format_boxon_caption(raw: &str) -> String {
+    const DEFAULT_CAPTION: &str = "Boxon — Custom Software Runtime";
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("boxon") {
+        return DEFAULT_CAPTION.to_owned();
+    }
+    for prefix in ["boxon \u{2014}", "boxon -"] {
+        if trimmed.len() >= prefix.len() && trimmed.is_char_boundary(prefix.len()) {
+            let (head, tail) = trimmed.split_at(prefix.len());
+            if head.eq_ignore_ascii_case(prefix)
+                && (tail.is_empty() || tail.starts_with(char::is_whitespace))
+            {
+                let rest = tail.trim();
+                return if rest.is_empty() {
+                    DEFAULT_CAPTION.to_owned()
+                } else {
+                    format!("Boxon — {rest}")
+                };
+            }
+        }
+    }
+    format!("Boxon — {trimmed}")
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn is_fullscreen_hotkey(message: u32, wparam: usize, lparam: isize) -> bool {
+    const WM_KEYDOWN: u32 = 0x0100;
+    const WM_SYSKEYDOWN: u32 = 0x0104;
+    const VK_RETURN: usize = 0x0D;
+    const VK_F11: usize = 0x7A;
+    let was_down = (lparam & (1 << 30)) != 0;
+    if was_down {
+        return false;
+    }
+    match message {
+        WM_SYSKEYDOWN => {
+            let alt_down = (lparam & (1 << 29)) != 0;
+            wparam == VK_RETURN && alt_down
+        }
+        WM_KEYDOWN => wparam == VK_F11,
+        _ => false,
+    }
+}
+
 // The registry is code-only, so the "Missing" outcome can be checked on any
 // host; host pass-through itself needs Windows.
 #[cfg(test)]
@@ -215,50 +260,5 @@ mod tests {
         assert!(!is_fullscreen_hotkey(WM_SYSKEYDOWN, VK_RETURN, 0));
         assert!(is_fullscreen_hotkey(WM_KEYDOWN, VK_F11, 0));
         assert!(!is_fullscreen_hotkey(WM_KEYDOWN, VK_F11, 1 << 30));
-    }
-}
-
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn format_boxon_caption(raw: &str) -> String {
-    const DEFAULT_CAPTION: &str = "Boxon — Custom Software Runtime";
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("boxon") {
-        return DEFAULT_CAPTION.to_owned();
-    }
-    for prefix in ["boxon \u{2014}", "boxon -"] {
-        if trimmed.len() >= prefix.len() && trimmed.is_char_boundary(prefix.len()) {
-            let (head, tail) = trimmed.split_at(prefix.len());
-            if head.eq_ignore_ascii_case(prefix)
-                && (tail.is_empty() || tail.starts_with(char::is_whitespace))
-            {
-                let rest = tail.trim();
-                return if rest.is_empty() {
-                    DEFAULT_CAPTION.to_owned()
-                } else {
-                    format!("Boxon — {rest}")
-                };
-            }
-        }
-    }
-    format!("Boxon — {trimmed}")
-}
-
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn is_fullscreen_hotkey(message: u32, wparam: usize, lparam: isize) -> bool {
-    const WM_KEYDOWN: u32 = 0x0100;
-    const WM_SYSKEYDOWN: u32 = 0x0104;
-    const VK_RETURN: usize = 0x0D;
-    const VK_F11: usize = 0x7A;
-    let was_down = (lparam & (1 << 30)) != 0;
-    if was_down {
-        return false;
-    }
-    match message {
-        WM_SYSKEYDOWN => {
-            let alt_down = (lparam & (1 << 29)) != 0;
-            wparam == VK_RETURN && alt_down
-        }
-        WM_KEYDOWN => wparam == VK_F11,
-        _ => false,
     }
 }

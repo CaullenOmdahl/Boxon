@@ -86,9 +86,11 @@ unsafe fn probe_host_image_copy(
     }
     let identical_memory_types = hic_props.identical_memory_type_requirements == vk::TRUE;
     let mut dst_layouts = vec![vk::ImageLayout::UNDEFINED; count as usize];
-    let mut hic_props2 = vk::PhysicalDeviceHostImageCopyPropertiesEXT::default();
-    hic_props2.copy_dst_layout_count = count;
-    hic_props2.p_copy_dst_layouts = dst_layouts.as_mut_ptr();
+    let mut hic_props2 = vk::PhysicalDeviceHostImageCopyPropertiesEXT {
+        copy_dst_layout_count: count,
+        p_copy_dst_layouts: dst_layouts.as_mut_ptr(),
+        ..Default::default()
+    };
     let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut hic_props2);
     unsafe { instance.get_physical_device_properties2(phys, &mut p2) };
     let len = (hic_props2.copy_dst_layout_count as usize).min(dst_layouts.len());

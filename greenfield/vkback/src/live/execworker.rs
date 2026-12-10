@@ -122,8 +122,9 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
             });
             pro.push(Op::Dispatch(1, 1, 1));
         } else if n > 1 {
-            if n as u64 <= SCRATCH_SLOTS && self.snap.scratch.is_some() {
-                let (_, sptr, saddr) = self.snap.scratch.unwrap();
+            if n as u64 <= SCRATCH_SLOTS
+                && let Some((_, sptr, saddr)) = self.snap.scratch
+            {
                 let byte_off = (SCRATCH_SLOTS + self.clamp_head_cur) * 32;
                 unsafe {
                     std::ptr::copy_nonoverlapping(self.ws.epoch_clamps.as_ptr().cast::<u8>(), sptr.add(byte_off as usize), n * 32);

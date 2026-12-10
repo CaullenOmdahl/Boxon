@@ -744,7 +744,7 @@ mod tests {
     #[test]
     fn compute_streams_drop_graphics_state() {
         let cs = [7u8; 9];
-        let mut stream = vec![0u8; 0x28];
+        let mut stream = [0u8; 0x28];
         let mut put = |at: usize, v: u64| stream[at..at + 8].copy_from_slice(&v.to_le_bytes());
         put(0x00, 0); // root signature (16 bytes)
         put(0x10, 6); // compute shader subobject (24 bytes)
@@ -776,7 +776,7 @@ mod tests {
         assert_eq!(subobject_end(0, 336, subobject_data_size(8, 336), 360), Some(336));
 
         // End-to-end: truncated shader subobject in create_stream yields 0 shaders without OOB.
-        let mut trunc = vec![0u8; 16];
+        let mut trunc = [0u8; 16];
         trunc[0..4].copy_from_slice(&6u32.to_le_bytes()); // compute shader needs 24 bytes
         let desc = StreamDesc {
             size: trunc.len(),

@@ -110,11 +110,7 @@ pub fn set_live_frame_interval_ns(ns: Option<u64>) {
     // nanosecond frame intervals.
     match ns.filter(|&v| v != u64::MAX) {
         Some(val) => {
-            let approx_fps = if val == 0 {
-                0
-            } else {
-                ((1_000_000_000 + val / 2) / val).clamp(1, 1000) as u32
-            };
+            let approx_fps = (1_000_000_000 + val / 2).checked_div(val).map_or(0, |fps| fps.clamp(1, 1000) as u32);
             let prev_fps = FPS_LIMIT.swap(approx_fps, Ordering::Relaxed);
             let prev_ns = FRAME_INTERVAL_NS.swap(val, Ordering::Relaxed);
             if prev_ns != val || prev_fps != approx_fps {

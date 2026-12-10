@@ -8,6 +8,8 @@ use ash::vk;
 impl Presenter {
     /// Records the line "`text`" with its bar at `done`/`total` over `dst` (TRANSFER_DST_OPTIMAL,
     /// left so). Nothing when the window is too small for the panel or the blend draw is missing.
+    // reason: records one overlay line; the arguments are the independent pieces of it.
+    #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn draw_line(&mut self, d: &Dev, cb: vk::CommandBuffer, idx: usize, dst: vk::Image, text: &str, done: usize, total: usize) -> Result<(), String> {
         let (ew, eh) = (self.extent.width, self.extent.height);
         let (pw, ph, px) = overlay::panel(text, done, total, eh);

@@ -11,6 +11,7 @@ use std::sync::Arc;
 use super::{Shader, Translated};
 
 const D3D12_APPEND_ALIGNED_ELEMENT: u32 = 0xffff_ffff;
+#[cfg(test)]
 const D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA: i32 = 0;
 const D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA: i32 = 1;
 
@@ -126,6 +127,7 @@ pub(super) struct InputElementDesc {
 
 // SAFETY: `semantic_name` points into `GraphicsState::names` (immutable CStrings) or is null.
 unsafe impl Send for InputElementDesc {}
+// SAFETY: as for `Send` above: the pointee is immutable.
 unsafe impl Sync for InputElementDesc {}
 
 /// `D3D12_INPUT_LAYOUT_DESC` (16 bytes on 64-bit).

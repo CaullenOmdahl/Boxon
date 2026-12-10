@@ -45,7 +45,7 @@ fn call(op: u32, a: &[u64]) -> Call {
 
 fn alloc(len: usize) -> usize {
     let p = unsafe { VirtualAlloc(std::ptr::null_mut(), len, 0x3000, 4) };
-    assert!(!p.is_null() && p as usize % 65536 == 0);
+    assert!(!p.is_null() && (p as usize).is_multiple_of(65536));
     p as usize
 }
 fn free(a: usize) { unsafe { VirtualFree(a as *mut c_void, 0, 0x8000) }; }
@@ -92,11 +92,11 @@ extern "system" fn worker(p: *mut c_void) -> u32 {
 
 fn main() {
     unsafe {
-        let dll = LoadLibraryA(b"umem.dll\0".as_ptr());
+        let dll = LoadLibraryA(c"umem.dll".as_ptr().cast());
         ok("LoadLibrary(umem.dll)", !dll.is_null());
         if dll.is_null() { return; }
-        let init_so: unsafe extern "C" fn(*const u8) -> i32 = std::mem::transmute(GetProcAddress(dll, b"umem_init\0".as_ptr()));
-        CALL.store(GetProcAddress(dll, b"umem_call\0".as_ptr()) as u64, Ordering::Relaxed);
+        let init_so: unsafe extern "C" fn(*const u8) -> i32 = std::mem::transmute(GetProcAddress(dll, c"umem_init".as_ptr().cast()));
+        CALL.store(GetProcAddress(dll, c"umem_call".as_ptr().cast()) as u64, Ordering::Relaxed);
         let so = std::env::var("UMEM_UNIX_SO").unwrap_or("/tmp/libumem_unix.so".into());
         let st = init_so(format!("{so}\0").as_ptr());
         ok(&format!("unix library loaded ({st:#x})"), st == 0);

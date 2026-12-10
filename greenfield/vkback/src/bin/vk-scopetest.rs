@@ -54,7 +54,7 @@ fn main() -> Result<(), String> {
         // must still build vkback's binaries and tests.
         let spv = concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/scopetest.spv");
         let bytes = std::fs::read(spv).map_err(|e| format!("{spv}: {e} (glslc --target-env=vulkan1.2 shaders/scopetest.comp -o shaders/scopetest.spv)"))?;
-        let code: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let code: Vec<u32> = bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
         let module = d.dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(e)?;
         let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
         let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);

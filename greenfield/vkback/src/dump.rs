@@ -52,7 +52,7 @@ impl VulkanBackend {
                     unreadable += chunk.len() as u64;
                 }
             }
-            let nonzero = bytes.chunks_exact(4).filter(|w| *w != [0, 0, 0, 0]).count();
+            let nonzero = bytes.as_chunks::<4>().0.iter().filter(|w| **w != [0, 0, 0, 0]).count();
             let path = format!("{}.dump-{id:x}-buffer.raw", base.display());
             let _ = std::fs::write(&path, &bytes);
             out.push(format!("  dump buffer {id:#x} at {addr:#x}: {size} B, {nonzero} non-zero words, {unreadable} B unreadable -> {path}"));
@@ -190,13 +190,13 @@ impl VulkanBackend {
     /// hair draws.
     pub(crate) fn watch_save(&mut self, words: &[u32]) {
         let Ok(dir) = crate::envc!("VKB_WATCH_SAVE") else { return };
-        self.watch_roots(&dir, false);
+        self.watch_roots(dir, false);
         if self.watch_saved >= 2 {
             return;
         }
         let n = self.watch_saved;
         self.watch_saved += 1;
-        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::create_dir_all(dir);
         let mut seen = std::collections::BTreeSet::new();
         for (wi, w) in words.iter().copied().enumerate().filter(|&(_, w)| w != 0 && w < (1 << 26)) {
             for k in w / 32..w / 32 + 64 {
@@ -219,7 +219,7 @@ impl VulkanBackend {
                             bad += c.len();
                         }
                     }
-                    let nz = bytes.chunks_exact(4).filter(|x| *x != [0, 0, 0, 0]).count();
+                    let nz = bytes.as_chunks::<4>().0.iter().filter(|x| **x != [0, 0, 0, 0]).count();
                     let path = format!("{dir}/op{n}-slot{k}.raw");
                     let _ = std::fs::write(&path, &bytes);
                     eprintln!("[save]   buffer {a:#x}+{len:#x}: {nz} non-zero words, {bad} B unreadable -> {path}");

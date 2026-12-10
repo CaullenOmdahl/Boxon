@@ -17,7 +17,7 @@ impl Live {
         self.store_poll();
         let mark_rdc = self.mark();
         let now = std::time::Instant::now();
-        if matches!(self.stats.presents, 1 | 2 | 3) {
+        if matches!(self.stats.presents, 1..=3) {
             let gap = now.duration_since(self.frame_started).as_secs_f64() * 1e3;
             (self.log)(&format!("vkback live: present {} after {gap:.0} ms; profile: {}", self.stats.presents, self.be.prof_report()));
             self.frec.prof_cleared();

@@ -73,7 +73,7 @@ struct Asm {
 fn count_asm(text: &str) -> Asm {
     let mut a = Asm::default();
     for l in text.lines() {
-        let op = l.trim_start().split_whitespace().next().unwrap_or("");
+        let op = l.split_whitespace().next().unwrap_or("");
         match op {
             o if o.starts_with("s_and_not1_wrexec") || o.starts_with("s_andn2_wrexec") => a.waterfalls += 1,
             o if o.starts_with("buffer_load") => a.buffer_loads += 1,
@@ -222,7 +222,7 @@ fn main() -> Result<(), String> {
                         format!("error\t\t\t\t\t\t\t\t{}", e.replace(['\t', '\n'], " "))
                     });
                     let _ = writeln!(out.lock().unwrap(), "{h}\t{row}");
-                    if (i + 1) % 250 == 0 {
+                    if (i + 1).is_multiple_of(250) {
                         eprintln!("vk-xlcost: {}/{}", i + 1, hashes.len());
                     }
                 }

@@ -68,7 +68,8 @@ fn main() {
     {
         use frame::texture::usage::{COPY_DST, DSV, RESOLVE, RTV, UAV};
         const HOST_WRITES: u32 = UAV | RTV | DSV | COPY_DST | RESOLVE;
-        let mut xor: BTreeMap<(u32, u32, u32, bool, u32, bool), (usize, String)> = BTreeMap::new();
+        type XorKey = (u32, u32, u32, bool, u32, bool);
+        let mut xor: BTreeMap<XorKey, (usize, String)> = BTreeMap::new();
         for i in t.values() {
             let Tiling::Xor(s) = i.tiling else { continue };
             let written = i.desc.flags & 7 != 0 || i.usage & HOST_WRITES != 0;

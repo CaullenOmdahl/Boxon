@@ -559,23 +559,23 @@ mod tests {
         let mut pcm_scratch = Vec::new();
         let mut out_buf = [0.0f32; 64];
         let cmd = Process {
-            id: Id {
-                stream: 0,
-                command: 1,
-                reserved: 0,
-            },
-            input: std::ptr::null(),
-            input_length: 0,
-            output: out_buf.as_mut_ptr().cast(),
-            output_length: std::mem::size_of_val(&out_buf) as u32,
+            id: CommandId { kind: 1, stream: 0, sequence: 1, options: 0, context: 0 },
+            pitch_ramp: 0.0,
+            target_pitch: 1.0,
             first_frame: 0,
             frame_count: 32,
-            reserved: 0,
+            input_length: 0,
+            input: std::ptr::null(),
+            output_length: std::mem::size_of_val(&out_buf) as u32,
+            output: out_buf.as_mut_ptr().cast(),
         };
-        let mut result = ApuResult::default();
+        // SAFETY: plain integers, floats and raw pointers: all-zero is a valid `ApuResult`.
+        let mut result: ApuResult = unsafe { std::mem::zeroed() };
         process(&mut decoder, 0, &cmd, &mut pcm_scratch, &mut result);
-        assert_eq!(result.error, S_OK);
-        assert_eq!(result.frames, 0);
-        assert_eq!(result.output_length, 0);
+        // Copies: the fields of a packed struct cannot be borrowed by `assert_eq!`.
+        let (error, frames, output_length) = (result.error, result.frames, result.output_length);
+        assert_eq!(error, S_OK);
+        assert_eq!(frames, 0);
+        assert_eq!(output_length, 0);
     }
 }

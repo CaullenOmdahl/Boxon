@@ -91,7 +91,7 @@ impl VulkanBackend {
     /// non-zero low bits with `hi >= 0x20` (e.g. `0xff00ffff38`) are active-lane out-of-window (>128 GiB)
     /// dereferences whose shader `container_id` prefix is reported below.
     pub(crate) fn past_report(&mut self, present: u64) -> Option<String> {
-        if present % PAST_EVERY != 0 {
+        if !present.is_multiple_of(PAST_EVERY) {
             return None;
         }
         let p = self.pipes.flat_past.as_ref().map(|b| b.ptr as *const u32)?;
@@ -115,7 +115,7 @@ impl VulkanBackend {
                 per.push((d, rd(w + 1), u64::from(rd(w + 3)) << 32 | u64::from(rd(w + 2))));
             }
         }
-        per.sort_by(|a, b| b.0.cmp(&a.0));
+        per.sort_by_key(|e| std::cmp::Reverse(e.0));
         let shaders: Vec<String> = per
             .iter()
             .take(8)

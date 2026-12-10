@@ -576,6 +576,7 @@ pub extern "system" fn ReadFile(
     // SAFETY: plain GetLastError/SetLastError preserve host status across drop(writing).
     let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
     drop(writing);
+    // SAFETY: restores the status saved above; `SetLastError` has no preconditions.
     unsafe { windows_sys::Win32::Foundation::SetLastError(error) };
     done
 }

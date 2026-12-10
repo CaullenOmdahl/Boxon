@@ -622,11 +622,10 @@ impl WorkerState {
         }
         if let Ok(cbs) = unsafe { dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(count)) } {
             self.free.extend(cbs);
-        } else if count > 1 {
-            if let Ok(cbs) = unsafe { dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(1)) } {
+        } else if count > 1
+            && let Ok(cbs) = unsafe { dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(1)) } {
                 self.free.extend(cbs);
             }
-        }
     }
 
     /// Replays one exclusively claimed tape `i` of `b` and signals completion before dropping `TapeData`.
@@ -795,12 +794,11 @@ pub unsafe fn replay(f: &Fns, cb: vk::CommandBuffer, op: &Op, bytes: &[u8]) {
             Op::PrimitiveTopology(t) => d.cmd_set_primitive_topology(cb, *t),
             Op::PrimitiveRestartEnable(e) => d.cmd_set_primitive_restart_enable(cb, *e),
             Op::BeginLabel { at, len, color } => {
-                if let Some(du) = &f.debug_utils {
-                    if let Ok(name) = std::ffi::CStr::from_bytes_with_nul(&bytes[*at as usize..(*at + *len) as usize]) {
+                if let Some(du) = &f.debug_utils
+                    && let Ok(name) = std::ffi::CStr::from_bytes_with_nul(&bytes[*at as usize..(*at + *len) as usize]) {
                         let info = vk::DebugUtilsLabelEXT::default().label_name(name).color(*color);
                         du.cmd_begin_debug_utils_label(cb, &info);
                     }
-                }
             }
             Op::EndLabel => {
                 if let Some(du) = &f.debug_utils {
@@ -1145,7 +1143,7 @@ mod tests {
                 let mut st = WorkerState { pool: vk::CommandPool::null(), free: vec![], inflight: Default::default() };
                 while let Some((b, i)) = q.pop() {
                     st.run_one(&b, i, &failed, |t, _| match t.ops[0] {
-                        Op::Dispatch(x, ..) if x == 999 => {
+                        Op::Dispatch(999, ..) => {
                             let _ = wid;
                             slow_enter.wait();
                             slow_release.wait();

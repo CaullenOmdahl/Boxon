@@ -111,6 +111,8 @@ mod d3d12 {
     /// What the host copy holds after boxon-gpu-vk texture.rs `staging` + `Staging::detile`, per
     /// (mip, layer): tightly packed rows, `None` for levels below the host copy's first level.
     /// Err: the D3D12 path uploads nothing (its reason).
+    // reason: one-off diagnostic tool; the nested result/tuple types are local and read once.
+    #[allow(clippy::type_complexity)]
     pub fn contents(desc: &ResourceDesc, placed: bool, first: u32, tiled: &[u8]) -> Result<(u32, BTreeMap<(u32, u32), Vec<u8>>), &'static str> {
         if !fills(desc) {
             return Err("host-written (render target, depth or UAV)");
@@ -158,10 +160,10 @@ mod d3d12 {
         use ash::vk::Format as F;
         if depth {
             let d = match f {
-                19 | 20 | 21 | 22 => Some(F::D32_SFLOAT_S8_UINT),
+                19..=22 => Some(F::D32_SFLOAT_S8_UINT),
                 39 | 41 => Some(F::D32_SFLOAT),
                 40 => Some(F::D32_SFLOAT),
-                44 | 45 | 46 | 47 => Some(F::D24_UNORM_S8_UINT),
+                44..=47 => Some(F::D24_UNORM_S8_UINT),
                 53 | 55 | 56 => Some(F::D16_UNORM),
                 _ => None,
             };
@@ -239,8 +241,8 @@ mod d3d12 {
                 97 | 98 => F::BC7_UNORM_BLOCK,
                 99 => F::BC7_SRGB_BLOCK,
                 115 => F::A4R4G4B4_UNORM_PACK16,
-                44 | 45 | 46 | 47 => F::D24_UNORM_S8_UINT,
-                19 | 20 | 21 | 22 => F::D32_SFLOAT_S8_UINT,
+                44..=47 => F::D24_UNORM_S8_UINT,
+                19..=22 => F::D32_SFLOAT_S8_UINT,
                 _ => return None,
             }
             .as_raw(),
@@ -352,6 +354,8 @@ fn first_mip(srv: bool, d: &[u32; 10]) -> u32 {
 /// vkback's contents per (mip, layer) for `first`: (image first level, levels; `None` = cleared).
 /// `gpu`: the umem path (hold_from + detile.comp runs); else the CPU path of memory outside umem
 /// (live.rs `provide`: whole texture detiled, uploaded to the image's levels).
+// reason: one-off diagnostic tool; the nested result/tuple types are local and read once.
+#[allow(clippy::type_complexity)]
 fn vk_contents(live: &TextureInfo, placed: bool, first: u32, tiled: &[u8], gpu: bool) -> Result<(u32, BTreeMap<(u32, u32), Option<Vec<u8>>>), String> {
     let base = if placed && live.desc.flags & 7 == 0 { live.base_level(first).min(live.mips - 1) } else { 0 };
     let mut info = live.clone();
@@ -457,6 +461,8 @@ fn main() {
     let mem = frame::memrestore::restore_ranges(&scan, &ranges, scan.window_start_seq).unwrap();
     println!("{} title-filled textures, {} MiB of title memory", ranges.len(), ranges.iter().map(|r| r.1).sum::<u64>() >> 20);
 
+    // reason: one-off diagnostic tool; the nested result/tuple types are local and read once.
+    #[allow(clippy::type_complexity)]
     let mut dumps: Vec<(String, TexKey, TextureInfo, u32, Vec<u8>, Vec<u8>)> = vec![];
     let mut per_class: HashMap<String, usize> = HashMap::new();
     let (mut compared, mut same) = (0usize, 0usize);

@@ -478,12 +478,11 @@ impl Live {
                         }
                         self.be.desc.non_null_slots.insert(fidx);
                         batched_bufs += 1;
-                        if !retry_empty {
-                            if let Some(tries) = self.be.desc.slot_retry.done(addr) {
+                        if !retry_empty
+                            && let Some(tries) = self.be.desc.slot_retry.done(addr) {
                                 self.be.note("slot written at a retry (what it lacked is there now)", || format!("{addr:#x} after {tries} tries"));
                                 retry_empty = self.be.desc.slot_retry.is_empty();
                             }
-                        }
                         if !self.be.res.texw.paced_set.is_empty() {
                             self.be.res.texw.paced_set.remove(&addr);
                         }
@@ -559,24 +558,22 @@ impl Live {
                         if !self.be.desc.index_slots {
                             self.be.slot_read_at_index(addr, fidx);
                         }
-                        if !retry_empty {
-                            if let Some(tries) = self.be.desc.slot_retry.done(addr) {
+                        if !retry_empty
+                            && let Some(tries) = self.be.desc.slot_retry.done(addr) {
                                 self.be.note("slot written at a retry (what it lacked is there now)", || format!("{addr:#x} after {tries} tries"));
                                 retry_empty = self.be.desc.slot_retry.is_empty();
                             }
-                        }
                         batched_texs += 1;
                         self.slot_cache.insert_at(addr, cache_fast.then_some(fidx), words);
                         tex_dur += tt.elapsed();
                     }
                     ChunkItem::SamplerPresharded { addr, words, from_cache } => {
                         self.be.desc.view_addr.remove(addr);
-                        if !retry_empty {
-                            if let Some(tries) = self.be.desc.slot_retry.done(addr) {
+                        if !retry_empty
+                            && let Some(tries) = self.be.desc.slot_retry.done(addr) {
                                 self.be.note("slot written at a retry (what it lacked is there now)", || format!("{addr:#x} after {tries} tries"));
                                 retry_empty = self.be.desc.slot_retry.is_empty();
                             }
-                        }
                         if !self.be.res.texw.paced_set.is_empty() {
                             self.be.res.texw.paced_set.remove(&addr);
                         }
@@ -592,12 +589,11 @@ impl Live {
                     ChunkItem::StructView { addr, fidx, cache_fast, words, at } => {
                         self.be.slot_reset(fidx);
                         self.be.write_structure_view(fidx, addr, at, &words);
-                        if !retry_empty {
-                            if let Some(tries) = self.be.desc.slot_retry.done(addr) {
+                        if !retry_empty
+                            && let Some(tries) = self.be.desc.slot_retry.done(addr) {
                                 self.be.note("slot written at a retry (what it lacked is there now)", || format!("{addr:#x} after {tries} tries"));
                                 retry_empty = self.be.desc.slot_retry.is_empty();
                             }
-                        }
                         batched_bufs += 1;
                         self.slot_cache.insert_at(addr, cache_fast.then_some(fidx), words);
                     }
@@ -626,12 +622,11 @@ impl Live {
                             }
                             NullKind::GoneBuf => {}
                         }
-                        if !retry_empty {
-                            if let Some(tries) = self.be.desc.slot_retry.done(addr) {
+                        if !retry_empty
+                            && let Some(tries) = self.be.desc.slot_retry.done(addr) {
                                 self.be.note("slot written at a retry (what it lacked is there now)", || format!("{addr:#x} after {tries} tries"));
                                 retry_empty = self.be.desc.slot_retry.is_empty();
                             }
-                        }
                         if clear_img && self.be.desc.image_slots.remove(fidx) {
                             self.be.null_cleared_image_binding(fidx);
                             self.be.slot_set(fidx, None);
@@ -673,24 +668,22 @@ impl Live {
                                 }
                                 sample_nav = self.be.hot_counts.not_a_view_sampling();
                             }
-                            if !retry_empty {
-                                if let Some(tries) = self.be.desc.slot_retry.done(addr) {
+                            if !retry_empty
+                                && let Some(tries) = self.be.desc.slot_retry.done(addr) {
                                     self.be.note("slot written at a retry (what it lacked is there now)", || format!("{addr:#x} after {tries} tries"));
                                     retry_empty = self.be.desc.slot_retry.is_empty();
                                 }
-                            }
                             if !self.be.res.texw.paced_set.is_empty() {
                                 self.be.res.texw.paced_set.remove(&addr);
                             }
                             let had_buf = self.be.desc.buffer_slots.remove(idx);
                             if self.be.desc.non_null_slots.remove(idx) {
                                 self.be.desc.aside.get_mut().push_null_sharded(idx, had_buf && self.be.desc.strides.is_some(), false);
-                            } else if had_buf {
-                                if let Some(st) = self.be.desc.strides.as_ref().map(|b| b.buf) {
+                            } else if had_buf
+                                && let Some(st) = self.be.desc.strides.as_ref().map(|b| b.buf) {
                                     self.be.queue_write(st, u64::from(idx) * 4, &0u32.to_le_bytes());
                                     self.be.queue_write(st, crate::VIEW_ADDRESSES + u64::from(idx) * 8, &0u64.to_le_bytes());
                                 }
-                            }
                             batched_null_already += 1;
                             self.slot_cache.insert_at(addr, Some(idx), cache_words_for(words));
                         } else {
@@ -1675,7 +1668,7 @@ mod tests {
         let payload = (0x6000_0000u64 & ((1 << 47) - 1)) | (128u64 << 47);
         let cbv_words = [VIEW_TAG, payload as u32, ((payload >> 32) as u32) | (1 << 30)];
         let res_buf_words = [VIEW_TAG, 0, 1];
-        let p_payload = (0x7000_0000u64 & ((1 << 40) - 1)) | (0u64 << 40);
+        let p_payload = 0x7000_0000u64 & ((1 << 40) - 1);
         let placed_typed_words = [VIEW_TAG, p_payload as u32, ((p_payload >> 32) as u32) | (2 << 30)];
 
         let out = prepare_slots_chunk(
@@ -2873,7 +2866,7 @@ mod tests {
         table.shapes.push((false, res_words, rest_tex));
         table.entries.push((View::Shader { resource: 0, desc: Some(struct_desc) }, 1));
         table.entries.push((View::Sampler(samp_words), 2));
-        let placed_payload = (placed_addr & ((1 << 40) - 1)) | (0u64 << 40);
+        let placed_payload = placed_addr & ((1 << 40) - 1);
         let placed_w = [VIEW_TAG, placed_payload as u32, ((placed_payload >> 32) as u32) | (2 << 30)];
 
         let read_hooks = crate::slotcache::SlotBits::new(u64::from(heap_slots));
@@ -3245,7 +3238,7 @@ mod tests {
         rest_tex[1] = 4;
         let mut table = ViewTable::default();
         table.shapes.push((false, res_words, rest_tex));
-        let placed_payload = (placed_addr & ((1 << 40) - 1)) | (0u64 << 40);
+        let placed_payload = placed_addr & ((1 << 40) - 1);
         let placed_w = [VIEW_TAG, placed_payload as u32, ((placed_payload >> 32) as u32) | (2 << 30)];
 
         let read_hooks = crate::slotcache::SlotBits::new(u64::from(heap_slots));
@@ -3900,6 +3893,8 @@ mod tests {
     #[test]
     fn fast_commit_shard_maps_shards_to_disjoint_summary_cache_lines() {
         let mut lines = [0usize; slotprep::COMMIT_SHARDS];
+        // reason: `s` is the shard number checked against `fast_commit_shard`, not only an index into `lines`.
+        #[allow(clippy::needless_range_loop)]
         for s in 0..slotprep::COMMIT_SHARDS {
             let idx = (s * 32_768) as u32;
             assert_eq!(slotprep::fast_commit_shard(idx), s);
@@ -4004,7 +3999,7 @@ mod tests {
         let tex_epoch = 7u64;
         let sampler_epoch = 11u64;
 
-        let placed_payload = (0x9000_0000u64 & ((1 << 40) - 1)) | (0u64 << 40);
+        let placed_payload = 0x9000_0000u64 & ((1 << 40) - 1);
         let placed_words = [VIEW_TAG, placed_payload as u32, ((placed_payload >> 32) as u32) | (2 << 30)];
         let table_tex_words = [VIEW_TAG, 4, 1];
         let samp_words = [VIEW_TAG, 5, 1];

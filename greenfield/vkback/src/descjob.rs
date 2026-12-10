@@ -561,11 +561,10 @@ impl Aside {
 
     fn begin_batch(&mut self) {
         self.batch_depth += 1;
-        if self.collecting {
-            if let Some(ctx) = self.ctx.clone() {
+        if self.collecting
+            && let Some(ctx) = self.ctx.clone() {
                 self.enable_sharding(&ctx.boff, &ctx.dsz);
             }
-        }
     }
 
     fn has_pending(&self) -> bool {

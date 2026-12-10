@@ -117,7 +117,7 @@ impl Block {
 /// placement is the same first fit by address (boxon-gpu-vk pool.rs `Ranges::take`). It was the A/B switch
 /// `VKB_ARENA_SIZES`, removed in the merge (rule 28; image-create ABBA: arena + bind 180-222 against
 /// 927-970 ms per 45 s of stream-in, learnings image-create.md).
-
+///
 /// Free ranges by offset and their lengths counted (`Block::sizes`), kept together.
 fn size_add(sizes: &mut Option<&mut BTreeMap<u64, u32>>, len: u64) {
     if let Some(sizes) = sizes {
@@ -405,13 +405,12 @@ pub fn give(free: &mut BTreeMap<u64, u64>, off: u64, size: u64) {
 /// `give`, with the lengths counted in `sizes` when given.
 pub fn give_counted(free: &mut BTreeMap<u64, u64>, sizes: &mut Option<&mut BTreeMap<u64, u32>>, off: u64, size: u64) {
     let (mut s, mut l) = (off, size);
-    if let Some((&ps, &pl)) = free.range(..s).next_back() {
-        if ps + pl == s {
+    if let Some((&ps, &pl)) = free.range(..s).next_back()
+        && ps + pl == s {
             free.remove(&ps);
             size_sub(sizes, pl);
             (s, l) = (ps, pl + l);
         }
-    }
     if let Some(nl) = free.remove(&(off + size)) {
         size_sub(sizes, nl);
         l += nl;
@@ -520,11 +519,10 @@ impl Arena {
     }
 
     fn queue_maker_spare(&mut self, dev: Option<&ash::Device>, ty: u32, is_target: bool, blk_size: u64) -> bool {
-        if self.maker.is_none() {
-            if let Some(d) = dev {
+        if self.maker.is_none()
+            && let Some(d) = dev {
                 self.maker = Maker::start(d, std::sync::Arc::clone(&self.serial));
             }
-        }
         match &self.maker {
             Some(mk) if mk.ask.send((ty, is_target, blk_size)).is_ok() => {
                 self.pending.push((ty, is_target));
@@ -1063,8 +1061,8 @@ impl crate::VulkanBackend {
         }
         let is_gpu_target_or_uav = resource != 0
             && self.res.images.get(&resource).is_some_and(|img| (img.desc.flags & 7) != 0);
-        if hold_new_needs_sync_bind(srv, is_gpu_target_or_uav) {
-            if self.wait_fresh(gate, "stateful target/uav waited for in-flight batch before descriptor bind (#201)") {
+        if hold_new_needs_sync_bind(srv, is_gpu_target_or_uav)
+            && self.wait_fresh(gate, "stateful target/uav waited for in-flight batch before descriptor bind (#201)") {
                 self.refresh_done_serial();
                 if let Some(i) = image {
                     self.res.arena.fresh.remove(&i);
@@ -1075,7 +1073,6 @@ impl crate::VulkanBackend {
                 }
                 return HoldAction::Immediate;
             }
-        }
         if let Some(prev) = prev_img.filter(|&p| Some(p) != image && !self.res.arena.fresh.contains_key(&p)) {
             self.show_image(index, Some(prev));
             if self.res.arena.later_set.insert(addr) {

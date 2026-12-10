@@ -202,11 +202,11 @@ pub struct CallRec<'a> {
 }
 
 fn u64s(b: Option<&[u8]>) -> Vec<u64> {
-    b.map(|b| b.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect()).unwrap_or_default()
+    b.map(|b| b.as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c)).collect()).unwrap_or_default()
 }
 
 fn u32s(b: Option<&[u8]>) -> Vec<u32> {
-    b.map(|b| b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()).unwrap_or_default()
+    b.map(|b| b.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect()).unwrap_or_default()
 }
 
 fn rects(b: Option<&[u8]>) -> Vec<Rect> {
@@ -577,7 +577,7 @@ pub fn decode_create<'a>(
     if a.over {
         return Err(DecodeError::Truncated(e));
     }
-    let addresses = addresses.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+    let addresses = addresses.as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c)).collect();
     Ok(CreateRec { entry: e, this, made, addresses, create, leftover: a.rest() })
 }
 

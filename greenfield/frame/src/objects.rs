@@ -198,13 +198,13 @@ impl ObjectTable {
             Create::List { kind, .. } => Kind::List { kind: *kind, extended: false },
             Create::ListX { .. } => Kind::List { kind: 0, extended: true },
             Create::Fence { initial, .. } => Kind::Fence { initial: *initial },
-            Create::QueryHeap { desc } => Kind::QueryHeap { desc: desc.map(|d| d.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()).unwrap_or_default() },
+            Create::QueryHeap { desc } => Kind::QueryHeap { desc: desc.map(|d| d.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect()).unwrap_or_default() },
             Create::Signature { desc, args, root } => {
                 let d = desc.unwrap_or(&[]);
                 let stride = crate::rd::u32_at(d, 0);
                 let n = crate::rd::u32_at(d, 4) as usize;
                 let a = args.unwrap_or(&[]);
-                let each = if n == 0 { 16 } else { a.len() / n };
+                let each = a.len().checked_div(n).unwrap_or(16);
                 let types = (0..n).map(|i| crate::rd::u32_at(a, i * each.max(4))).collect();
                 Kind::Signature { stride, args: types, root: *root }
             }

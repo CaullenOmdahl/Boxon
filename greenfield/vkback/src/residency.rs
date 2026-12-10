@@ -305,6 +305,7 @@ impl VulkanBackend {
     /// - under the line less 2 % of the budget: none go;
     /// - up to the line plus 5 %: those idle 5 s, oldest first, until 5 % under the line;
     /// - beyond: those idle 1.5 s, the same way.
+    ///
     /// They are retired once the GPU is past them and made again from title memory when a slot or
     /// a copy names them (`ensure_image`).
     pub(crate) fn device_local_pressure(&self) -> bool {

@@ -882,6 +882,8 @@ fn resource<'a>(this: This) -> &'a Resource {
     unsafe { &*this.cast::<Resource>() }
 }
 
+// reason: mirrors the D3D12 `CreateXxxResource` argument list one-to-one.
+#[allow(clippy::too_many_arguments)]
 fn hand_out_resource(
     desc: ResourceDesc,
     heap: HeapProperties,

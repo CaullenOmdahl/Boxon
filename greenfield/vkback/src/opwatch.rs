@@ -127,7 +127,7 @@ impl crate::VulkanBackend {
                     let n = self.desc.slot_dbg.get(&i).and_then(|d| watch_view_len(d)).unwrap_or(32).clamp(32, 1024) as usize;
                     let mut b = vec![0u8; n.next_multiple_of(4)];
                     if crate::live::peek_small(a, &mut b) {
-                        let w: Vec<u32> = b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+                        let w: Vec<u32> = b.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
                         eprintln!("[watch]     at {a:#x}: {w:x?}");
                         if n > 32 {
                             let f: Vec<String> = w.iter().map(|x| format!("{:.5}", f32::from_bits(*x))).collect();
@@ -237,7 +237,7 @@ impl crate::VulkanBackend {
 /// The bytes of a `watch_view_address` view: a constant view's size, a placed buffer's size (resource word 4).
 fn watch_view_len(d: &str) -> Option<u64> {
     if let Some(rest) = d.strip_prefix("Constant { address: ") {
-        return rest.split("size: ").nth(1)?.trim_end_matches(|c| c == '}' || c == ' ').parse().ok();
+        return rest.split("size: ").nth(1)?.trim_end_matches(['}', ' ']).parse().ok();
     }
     let res = d.split("resource: [").nth(1)?;
     res.split(", ").nth(4)?.parse().ok()
@@ -251,7 +251,7 @@ fn watch_view_address(d: &str) -> Option<u64> {
     }
     let rest = d.strip_prefix("Placed { unordered: ")?;
     let desc = rest.split("desc: [").nth(1)?;
-    let w: Vec<u64> = desc.trim_end_matches(|c| c == ']' || c == '}' || c == ' ').split(", ").filter_map(|x| x.parse().ok()).collect();
+    let w: Vec<u64> = desc.trim_end_matches([']', '}', ' ']).split(", ").filter_map(|x| x.parse().ok()).collect();
     let res = rest.split("resource: [").nth(1)?;
     let dim: u64 = res.split(", ").next()?.parse().ok()?;
     (dim == 1 && w.len() > 11).then(|| w[10] | w[11] << 32 & 0xff_0000_0000)

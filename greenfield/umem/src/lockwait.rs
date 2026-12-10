@@ -71,14 +71,14 @@ fn note(site: &'static Location<'static>, d: Duration) {
 /// The calling thread's waits since the last call, longest first.
 pub fn take_thread() -> Waits {
     let mut v = MINE.with(|w| std::mem::take(&mut *w.borrow_mut()));
-    v.sort_by(|a, b| b.1.cmp(&a.1));
+    v.sort_by_key(|e| std::cmp::Reverse(e.1));
     v
 }
 
 /// All threads' waits since the last call, longest first: (thread, site, waited, waits).
 pub fn take_all() -> Vec<(String, &'static Location<'static>, Duration, u64)> {
     let mut v = std::mem::take(&mut *ALL.lock().unwrap_or_else(|p| p.into_inner()));
-    v.sort_by(|a, b| b.2.cmp(&a.2));
+    v.sort_by_key(|e| std::cmp::Reverse(e.2));
     v
 }
 
@@ -171,6 +171,6 @@ pub fn take_spans() -> String {
         }
     }
     v.retain(|e| e.2 > 0);
-    v.sort_by(|a, b| b.1.cmp(&a.1));
+    v.sort_by_key(|e| std::cmp::Reverse(e.1));
     v.iter().map(|(w, ns, n)| format!("{w} {:.1} ms ({n})", *ns as f64 / 1e6)).collect::<Vec<_>>().join(", ")
 }

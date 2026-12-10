@@ -184,13 +184,17 @@ mod changed_records_tests {
         std::thread::scope(|s| {
             let h1 = s.spawn(|| {
                 let mut changed = Vec::new();
+                // SAFETY: the two threads touch disjoint slot ranges of `copied` (2.. and 8..), as `changes`/`seen` require.
                 unsafe { copied.changes(2, &part_a, &mut changed) };
+                // SAFETY: as above: this thread's own range only.
                 let seen = unsafe { copied.seen(2, 4) };
                 (changed, seen[32..36].to_vec())
             });
             let h2 = s.spawn(|| {
                 let mut changed = Vec::new();
+                // SAFETY: as above: slots 8.. belong to this thread only.
                 unsafe { copied.changes(8, &part_b, &mut changed) };
+                // SAFETY: as above: this thread's own range only.
                 let seen = unsafe { copied.seen(8, 4) };
                 (changed, seen[2 * 32..2 * 32 + 4].to_vec())
             });

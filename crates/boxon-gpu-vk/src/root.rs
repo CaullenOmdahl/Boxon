@@ -599,6 +599,7 @@ mod tests {
             S_OK
         );
         let des = out.cast_const().cast::<Object>();
+        // SAFETY: `des` is the live deserialized root-signature object created above; the pointers and counts it reports describe memory it owns for the rest of this test.
         let read_desc = unsafe { &*slot::<extern "system" fn(This) -> *const Desc>(des, 0x18)(des) };
         assert_eq!((read_desc.parameter_count, read_desc.flags), (1, 1));
         assert_eq!(slot::<extern "system" fn(This) -> u32>(des, 0x10)(des), 0);
@@ -704,11 +705,13 @@ mod tests {
             S_OK
         );
         let des = out.cast_const().cast::<Object>();
+        // SAFETY: `des` is the live deserialized root-signature object created above; the pointers and counts it reports describe memory it owns for the rest of this test.
         let read_desc = unsafe { &*slot::<extern "system" fn(This) -> *const Desc>(des, 0x18)(des) };
         assert_eq!(
             (read_desc.parameter_count, read_desc.sampler_count, read_desc.flags),
             (3, 1, 0x41)
         );
+        // SAFETY: `des` is the live deserialized root-signature object created above; the pointers and counts it reports describe memory it owns for the rest of this test.
         let read_params = unsafe {
             std::slice::from_raw_parts(
                 read_desc.parameters.cast::<root_blob::RootParameter>(),
@@ -716,8 +719,10 @@ mod tests {
             )
         };
         assert_eq!((read_params[0].parameter_type, read_params[0].shader_visibility), (0, 5));
+        // SAFETY: `des` is the live deserialized root-signature object created above; the pointers and counts it reports describe memory it owns for the rest of this test.
         let table = unsafe { read_params[0].body.table };
         assert_eq!(table.num_ranges, 1);
+        // SAFETY: `des` is the live deserialized root-signature object created above; the pointers and counts it reports describe memory it owns for the rest of this test.
         let read_ranges = unsafe {
             std::slice::from_raw_parts(table.ranges.cast::<root_blob::DescriptorRange>(), 1)
         };
@@ -731,12 +736,15 @@ mod tests {
                 offset_in_descriptors_from_table_start: 8,
             }
         );
+        // SAFETY: `des` is the live deserialized root-signature object created above; the pointers and counts it reports describe memory it owns for the rest of this test.
         let read_consts = unsafe { read_params[1].body.constants };
         assert_eq!(read_consts.shader_register, 3);
         assert_eq!(read_consts.register_space, 2);
         assert_eq!(read_consts.num_32bit_values, 4);
+        // SAFETY: `des` is the live deserialized root-signature object created above; the pointers and counts it reports describe memory it owns for the rest of this test.
         let read_srv = unsafe { read_params[2].body.descriptor };
         assert_eq!((read_srv.shader_register, read_srv.register_space), (7, 4));
+        // SAFETY: `des` is the live deserialized root-signature object created above; the pointers and counts it reports describe memory it owns for the rest of this test.
         let read_samplers = unsafe {
             std::slice::from_raw_parts(
                 read_desc.samplers.cast::<root_blob::StaticSamplerDesc>(),

@@ -625,7 +625,7 @@ impl OverlayInputTracker {
             } else if idx < 4 && held {
                 self.repeat_ticks[idx] = self.repeat_ticks[idx].saturating_add(1);
                 let t = self.repeat_ticks[idx];
-                if t >= 40 && (t - 40) % 8 == 0 {
+                if t >= 40 && (t - 40).is_multiple_of(8) {
                     actions.push(*act);
                 }
             } else if idx < 4 {
@@ -2443,10 +2443,8 @@ mod replay {
             ReplayKind::Bookmark(bm)
         } else if let (Some(slot), Some(pad)) = (slot, pad) {
             ReplayKind::Pad(slot, pad)
-        } else if let Some(keys) = keys {
-            ReplayKind::Keys(keys)
         } else {
-            return None;
+            ReplayKind::Keys(keys?)
         };
         Some(ReplayRecord { t_ms, kind })
     }

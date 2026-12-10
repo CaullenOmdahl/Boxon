@@ -148,10 +148,10 @@ const SPIRV_MAGIC: u32 = 0x0723_0203;
 /// A SPIR-V file's words. A file that is not whole words, shorter than a header or without the
 /// magic number is an error (it was read with `chunks_exact(4)`: a cut word dropped silently).
 pub fn spirv_words(bytes: &[u8]) -> Result<Vec<u32>, String> {
-    if bytes.len() < 20 || bytes.len() % 4 != 0 {
+    if bytes.len() < 20 || !bytes.len().is_multiple_of(4) {
         return Err(format!("SPIR-V of {} bytes (cut?)", bytes.len()));
     }
-    let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    let words: Vec<u32> = bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
     if words[0] != SPIRV_MAGIC {
         return Err(format!("SPIR-V starts with {:#010x}", words[0]));
     }

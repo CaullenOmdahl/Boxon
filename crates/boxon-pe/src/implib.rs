@@ -415,7 +415,7 @@ mod tests {
         let dll = b"valid.dll\0";
         import_body.extend_from_slice(&((sym.len() + dll.len()) as u32).to_le_bytes());
         import_body.extend_from_slice(&0u16.to_le_bytes()); // Ordinal/Hint
-        import_body.extend_from_slice(&(0u16 | (1u16 << 2)).to_le_bytes()); // Code + Name
+        import_body.extend_from_slice(&(1u16 << 2).to_le_bytes()); // Code + Name
         import_body.extend_from_slice(sym);
         import_body.extend_from_slice(dll);
 

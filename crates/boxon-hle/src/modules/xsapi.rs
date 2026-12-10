@@ -299,10 +299,8 @@ mod tests {
         assert_eq!(XblGetScid(&mut scid), S_OK);
         assert!(!scid.is_null());
         // SAFETY: `scid_cstr` returns a static NUL-terminated C string.
-        assert_eq!(
-            unsafe { CStr::from_ptr(scid) }.to_str().unwrap(),
-            "00000000-0000-0000-0000-000044440001"
-        );
+        let scid_text = unsafe { CStr::from_ptr(scid) }.to_str().unwrap();
+        assert_eq!(scid_text, "00000000-0000-0000-0000-000044440001");
 
         let mut ctx = std::ptr::null();
         assert_eq!(XblContextCreateHandle(std::ptr::null(), &mut ctx), S_OK);

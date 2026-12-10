@@ -32,7 +32,8 @@ pub(super) fn packed_layout(elements: &[SigElement], packs: &[(u8, Option<u8>)])
     packs.sort_unstable();
     packs.dedup_by_key(|p| p.0);
     // Per parameter: its first row, the dwords used, the elements.
-    let mut layout: Vec<(u8, u8, Vec<(u8, u8, u8, u8)>)> = Vec::new();
+    type ParamLayout = (u8, u8, Vec<(u8, u8, u8, u8)>);
+    let mut layout: Vec<ParamLayout> = Vec::new();
     let mut behind = Vec::new();
     for &(a, b) in &packs {
         let mut placed = Vec::new();

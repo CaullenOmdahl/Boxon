@@ -151,8 +151,11 @@ pub(super) struct SlotScanSnap<'a> {
 
 unsafe impl Sync for SlotScanSnap<'_> {}
 
+/// A Stage 1 hit: the exact-cache key and value (if any) and the pooled twin (if any).
+type Stage1Hit = Option<(Option<(crate::exact::Key, u64)>, Option<u64>)>;
+
 #[inline]
-fn be_idx_hit_for_stage1(be: &crate::VulkanBackend, idx: u32) -> Option<(Option<(crate::exact::Key, u64)>, Option<u64>)> {
+fn be_idx_hit_for_stage1(be: &crate::VulkanBackend, idx: u32) -> Stage1Hit {
     if idx >= be.slot_cap() {
         return None;
     }
@@ -292,11 +295,10 @@ pub(super) fn snap_target_sub(
                 120 => 47,
                 other => other,
             };
-            if let Some((f, bpp)) = fmt::dxgi(pcf, false) {
-                if bpp == img.bpp {
+            if let Some((f, bpp)) = fmt::dxgi(pcf, false)
+                && bpp == img.bpp {
                     fmt = f;
                 }
-            }
         }
     }
     let mip = mip.min(img.mips.saturating_sub(1));
@@ -312,21 +314,19 @@ pub(super) fn target_fmt(images: &HashMap<u64, crate::Img>, t: &TargetRef) -> vk
         return vk::Format::UNDEFINED;
     };
     let mut fmt = img.fmt;
-    if let Some(d) = t.desc {
-        if d[0] != 0 && !img.depth {
+    if let Some(d) = t.desc
+        && d[0] != 0 && !img.depth {
             let pcf = match d[0] {
                 118 => 45,
                 119 => 46,
                 120 => 47,
                 other => other,
             };
-            if let Some((f, bpp)) = fmt::dxgi(pcf, false) {
-                if bpp == img.bpp {
+            if let Some((f, bpp)) = fmt::dxgi(pcf, false)
+                && bpp == img.bpp {
                     fmt = f;
                 }
-            }
         }
-    }
     fmt
 }
 
@@ -415,7 +415,7 @@ impl Live {
     }
 
     #[inline]
-    fn idx_hit_for_stage1(&self, idx: u32) -> Option<(Option<(crate::exact::Key, u64)>, Option<u64>)> {
+    fn idx_hit_for_stage1(&self, idx: u32) -> Stage1Hit {
         be_idx_hit_for_stage1(&self.be, idx)
     }
 
@@ -603,12 +603,11 @@ impl Live {
                             return None;
                         }
                     }
-                    if let Some(dh) = wt.depth {
-                        if !ensure_res(self, dh) {
+                    if let Some(dh) = wt.depth
+                        && !ensure_res(self, dh) {
                             self.be.pf_count("execpar: fallback: res/pipe (count only)");
                             return None;
                         }
-                    }
                 }
                 Entry::ClearRtv | Entry::ClearDsv => {
                     let mut a = frame::rd::Rd::new(cl.args(c));
@@ -739,7 +738,7 @@ impl Live {
                             .tm
                             .as_ref()
                             .and_then(|t| t.locate_span(address, total))
-                            .is_some_and(|d| d.remaining >= total && d.offset % 4 == 0 && total % 4 == 0);
+                            .is_some_and(|d| d.remaining >= total && d.offset % 4 == 0 && total.is_multiple_of(4));
                         if !ok {
                             self.be.pf_count("execpar: fallback: res/pipe (count only)");
                             return None;

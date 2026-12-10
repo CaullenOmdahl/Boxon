@@ -218,8 +218,6 @@ pub extern "system" fn XMemVirtualAlloc(
     if whole && !at.is_null() {
         committed_whole().insert(at as usize, size);
     }
-    if !at.is_null() {
-    }
     if !at.is_null() && !placeholder {
         boxon_gpu_vk::title_memory_allocated(at as usize, size);
     } else if !at.is_null() {
@@ -460,7 +458,8 @@ pub extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
 /// byte total. Field positions as fork 2c3d96931 decodes `XALLOC_ATTRIBUTES` (memory type 4 bits
 /// at 29, page size 2 bits at 14), alignment as [`layout`] reads it (5 bits at 24).
 fn count_default_alloc(size: usize, attributes: u64) {
-    static SEEN: LazyLock<Mutex<std::collections::HashMap<(u64, u64, u64, bool), (u64, u64)>>> = LazyLock::new(Default::default);
+    type SeenKey = (u64, u64, u64, bool);
+    static SEEN: LazyLock<Mutex<std::collections::HashMap<SeenKey, (u64, u64)>>> = LazyLock::new(Default::default);
     let key = (attributes >> 29 & 0xf, attributes >> 14 & 3, attributes >> ALIGNMENT_SHIFT & 0x1f, attributes & ALLOC_32BIT != 0);
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     let e = seen.entry(key).or_default();
@@ -1802,9 +1801,9 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
         super::viewspace::copy_destination(to as usize, len.div_ceil(PAGE as u64), from == 0);
     }
     if ranges.iter().any(|&(to, from, len)| {
-        to as usize % PAGE != 0
-            || len as usize % PAGE != 0
-            || (from != 0 && from as usize % PAGE != 0)
+        !(to as usize).is_multiple_of(PAGE)
+            || !(len as usize).is_multiple_of(PAGE)
+            || (from != 0 && !(from as usize).is_multiple_of(PAGE))
     }) {
         return ranges.iter().all(|&(to, from, len)| map_alias(to, from, len));
     }
@@ -2775,6 +2774,7 @@ fn hide(at: usize, len: usize, pool: bool) -> bool {
 /// - our CPU reads of GPU wait values (vkback `peek_small`): from umem's backing (`read_backing`);
 /// - kernel writes the title asks for (ReadFile into such a page): refused by the kernel, as on the
 ///   console; files.rs names them (rule 32).
+///
 /// A range across two spaces is not GPU-only (title reservations do not overlap).
 pub(crate) fn gpu_only_space(base: usize, len: usize) -> bool {
     use super::viewspace::{GPU_ONLY, class_at};
@@ -3879,7 +3879,7 @@ mod tests {
             std::thread::scope(|s| {
                 let title = s.spawn(|| {
                     let mut n = 0u64;
-                    // SAFETY (the block): the first page is the title's all
+                    // SAFETY: the first page is the title's all
                     // the time; a fault would end the process.
                     unsafe {
                         while !stop.load(Ordering::Relaxed) {

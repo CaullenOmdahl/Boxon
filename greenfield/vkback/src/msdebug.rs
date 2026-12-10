@@ -132,7 +132,7 @@ impl crate::VulkanBackend {
             return Err(format!("spirv-as: {}", String::from_utf8_lossy(&o.stderr)));
         }
         let b = std::fs::read(&out).map_err(|e| e.to_string())?;
-        Ok(b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect())
+        Ok(b.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect())
     }
 
     /// Prints what the mesh shader wrote to SV_Position during the last mesh draw, and resets the buffer.

@@ -197,7 +197,7 @@ impl crate::VulkanBackend {
         if stage && self.rt_hash(self.rec.cur_pipeline) == *TREE {
             let a = self.rec.root_view(frame::backend::Stage::Compute, 0).unwrap_or(0);
             let Some(tm) = self.tm.as_ref() else { return };
-            if a % 64 == 0 && tm.locate(a).is_some() && tm.locate(a + 60).is_some() {
+            if a.is_multiple_of(64) && tm.locate(a).is_some() && tm.locate(a + 60).is_some() {
                 // SAFETY: both ends of the 64 bytes are mapped title memory.
                 let w: Words = std::array::from_fn(|i| unsafe { std::ptr::read_volatile((a as *const u32).add(i)) });
                 eprintln!("[rtcheck] frame {} tree written: {a:#x} {} {} after {label}", shared().map_or(0, |s| s.frame.load(Relaxed)), classify(&w).letter(), hex(&w));
@@ -367,7 +367,7 @@ impl Checker {
     }
 
     fn candidate(&mut self, a: u64) {
-        if a >= 1 << 32 && a % 64 == 0 {
+        if a >= 1 << 32 && a.is_multiple_of(64) {
             self.known.entry(a).or_insert(Known { class: Class::Unreadable, key: (0, 0), ever: false, looks: 8, bad_since: 0, asked: false, tree: 0 });
         }
     }
@@ -388,21 +388,18 @@ impl Checker {
             }
         }
         let _ = writeln!(self.out, "{line}");
-        if hash == ENCODE {
-            if let Some(w) = consts.iter().find(|(slot, w)| *slot == 3 && w.len() >= 9).map(|(_, w)| w) {
-                if let (Some(structure), Some(descs)) = (address(w[0], w[1]), address(w[2], w[3])) {
+        if hash == ENCODE
+            && let Some(w) = consts.iter().find(|(slot, w)| *slot == 3 && w.len() >= 9).map(|(_, w)| w)
+                && let (Some(structure), Some(descs)) = (address(w[0], w[1]), address(w[2], w[3])) {
                     self.tlas.insert(structure, Tlas { descs, count: w[6], flags: w[8], frame });
                 }
-            }
-        }
-        if hash == TREE {
-            if let Some(&(_, a)) = views.iter().find(|v| v.0 == 0) {
+        if hash == TREE
+            && let Some(&(_, a)) = views.iter().find(|v| v.0 == 0) {
                 self.candidate(a);
                 if let Some(k) = self.known.get_mut(&a) {
                     k.tree = frame;
                 }
             }
-        }
         if hash == SIZE {
             let w = consts.iter().find(|(slot, w)| *slot == 3 && w.len() >= 3).map(|(_, w)| w);
             let at = views.iter().find(|v| v.0 == 0).map(|v| v.1);
@@ -440,7 +437,7 @@ impl Checker {
         self.sizes(frame);
         self.instances(frame);
         self.headers(frame);
-        if frame % 16 == 0 {
+        if frame.is_multiple_of(16) {
             let _ = self.out.flush();
         }
     }
@@ -478,7 +475,7 @@ impl Checker {
             let (mut masked, mut null) = (0u32, 0u32);
             // By structure address: instances naming it.
             let mut named: BTreeMap<u64, u32> = BTreeMap::new();
-            for d in bytes.chunks_exact(64) {
+            for d in bytes.as_chunks::<64>().0.iter() {
                 let a = u64::from_le_bytes(d[56..64].try_into().unwrap());
                 if d[51] == 0 {
                     masked += 1;
@@ -503,10 +500,10 @@ impl Checker {
                 }
                 self.candidate(a);
             }
-            bad.sort_unstable_by(|x, y| y.0.cmp(&x.0));
+            bad.sort_unstable_by_key(|e| std::cmp::Reverse(e.0));
             let regions: Vec<String> = by.iter().map(|(r, c)| format!("r{r:x}=H{}/W{}/O{}/Z{}/U{}", c[2], c[3], c[4], c[1], c[0])).collect();
             let worst: Vec<String> = bad.iter().take(12).map(|(k, a, w)| format!("{a:x}x{k}:{}", w.map_or("unreadable".into(), |w| hex(&w[..13])))).collect();
-            if frame % 64 == 0 {
+            if frame.is_multiple_of(64) {
                 for (k, a, w) in &bad {
                     let _ = writeln!(self.out, "t {frame} tlas={structure:x} {a:x} x{k} {}", w.map_or("unreadable".into(), |w| hex(&w)));
                 }

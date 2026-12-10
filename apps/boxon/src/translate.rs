@@ -271,7 +271,7 @@ pub fn run(
                             translate(job, path, &seen, &mut t, &mut checks);
                         }
                         let done = shaders_done.fetch_add(1, Ordering::Relaxed) + 1;
-                        if emit_progress && done % 64 == 0 {
+                        if emit_progress && done.is_multiple_of(64) {
                             println!(
                                 "progress files {file_idx}/{files_total} shaders {done}/{shaders_total} file {file_name}"
                             );

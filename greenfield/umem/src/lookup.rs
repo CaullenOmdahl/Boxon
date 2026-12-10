@@ -112,13 +112,19 @@ fn pieces(mut s: u64, e: u64) -> Vec<(u64, u32)> {
         let mut l = 3;
         loop {
             let size = 1u64 << shift(l);
-            if s % size == 0 && s + size <= e { break; }
+            if s.is_multiple_of(size) && s + size <= e { break; }
             l -= 1; // level 0 always fits for 4 KiB aligned input
         }
         v.push((s, l));
         s += 1u64 << shift(l);
     }
     v
+}
+
+impl Default for Lookup {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Lookup {
@@ -237,7 +243,7 @@ impl Lookup {
         new_datas: &[RecordData],
     ) -> Result<Vec<(u32, u64, u64)>, &'static str> {
         for d in new_datas {
-            if d.start % PAGE != 0 || d.len % PAGE != 0 || d.len == 0 {
+            if !d.start.is_multiple_of(PAGE) || !d.len.is_multiple_of(PAGE) || d.len == 0 {
                 return Err("unaligned");
             }
             if d.start + d.len > ADDR_LIMIT {
@@ -277,7 +283,7 @@ impl Lookup {
     /// Enter a mapping. Returns the record index. The range must not overlap
     /// an entry that is still present (carve first).
     pub fn insert(&self, d: RecordData) -> Result<u32, &'static str> {
-        if d.start % PAGE != 0 || d.len % PAGE != 0 || d.len == 0 { return Err("unaligned"); }
+        if !d.start.is_multiple_of(PAGE) || !d.len.is_multiple_of(PAGE) || d.len == 0 { return Err("unaligned"); }
         if d.start + d.len > ADDR_LIMIT { return Err("address too high"); }
         let mut w = crate::lockwait::lock(&self.writer).unwrap();
         let i = match w.free.pop() {
@@ -431,7 +437,7 @@ mod tests {
     fn insert_get_remove_boundaries() {
         let l = Lookup::new();
         let s = 0x7f00_0020_1000u64; // unaligned to 2 MiB on purpose
-        let len = 0x1234_000u64;
+        let len = 0x0123_4000_u64;
         let i = l.insert(rd(s, len, 64)).unwrap();
         assert!(l.get(s - 1).is_none());
         assert_eq!(l.get(s).unwrap().start, s);

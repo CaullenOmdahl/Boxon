@@ -163,24 +163,24 @@ fn classify_consumer(p: &Program, inst: &Inst, target: Value) -> ConsumerKind {
     let name = inst.name();
     // INVARIANT (#207): Check mixed-precision `v_fma_mix*` BEFORE `ends_with("_f16")`:
     // `v_fma_mixlo_f16` / `v_fma_mixhi_f16` read whole `f32` when `(opsel_hi >> k) & 1 == 0`.
-    if matches!(name, "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16") {
-        if let Fields::Valu(v) = &inst.fields {
-            let operands = crate::ir::operand_reads(p, inst);
-            let reads_target = |op: &Operand| -> bool {
-                matches!(*op, Operand::Vector { reg, .. }
-                    if inst.reads.iter().any(|&(r, rv)| rv == target && r == Reg::V(reg) && operands.contains(&r)))
-            };
-            let whole = v
-                .src
-                .iter()
-                .enumerate()
-                .any(|(k, op)| reads_target(op) && (v.opsel_hi >> k) & 1 == 0);
-            return if whole {
-                ConsumerKind::Disqualify
-            } else {
-                ConsumerKind::HalfLeaf
-            };
-        }
+    if matches!(name, "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16")
+        && let Fields::Valu(v) = &inst.fields
+    {
+        let operands = crate::ir::operand_reads(p, inst);
+        let reads_target = |op: &Operand| -> bool {
+            matches!(*op, Operand::Vector { reg, .. }
+                if inst.reads.iter().any(|&(r, rv)| rv == target && r == Reg::V(reg) && operands.contains(&r)))
+        };
+        let whole = v
+            .src
+            .iter()
+            .enumerate()
+            .any(|(k, op)| reads_target(op) && (v.opsel_hi >> k) & 1 == 0);
+        return if whole {
+            ConsumerKind::Disqualify
+        } else {
+            ConsumerKind::HalfLeaf
+        };
     }
     // Explicit 16-bit float / half unpack consumers.
     if name == "v_cvt_f32_f16"
@@ -346,6 +346,8 @@ fn collect_table_views(
 
 #[cfg(test)]
 mod tests {
+    // reason: the test words spell every hardware instruction field (including zero ones) as `value << shift`.
+    #![allow(clippy::identity_op)]
     use super::super::lower::{Parts, lower};
     use crate::native::{
         ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
@@ -579,8 +581,10 @@ mod tests {
                 let spv_bytes = std::fs::read(&out_spv).unwrap();
                 assert!(
                     spv_bytes
-                        .chunks_exact(4)
-                        .any(|c| u32::from_le_bytes(c.try_into().unwrap()) == crate::emit::VKBACK_RAW_VIEWS),
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .any(|c| u32::from_le_bytes(*c) == crate::emit::VKBACK_RAW_VIEWS),
                     "compiled SPIR-V must reference VKBACK_RAW_VIEWS ({})",
                     crate::emit::VKBACK_RAW_VIEWS
                 );

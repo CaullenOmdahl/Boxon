@@ -148,6 +148,8 @@ pub(super) fn unspill(
         read.push(from);
     }
     let leader = |i: usize| leaders.binary_search(&list[i].offset).is_ok();
+    // reason: `reg` is the register number compared in the closure, not only an index.
+    #[allow(clippy::needless_range_loop)]
     for reg in 0..256 {
         let Some(last) = other[reg] else { continue };
         let of = |p: &Option<(bool, u8, u8, u32)>| p.filter(|p| usize::from(p.1) == reg);
@@ -274,6 +276,8 @@ pub(super) fn unspill(
             }
         } else {
             let mut of: HashMap<(u8, u32), usize> = HashMap::new();
+            // reason: `i` indexes `first` and is the instruction id passed to `slot`.
+            #[allow(clippy::needless_range_loop)]
             for i in 0..list.len() {
                 if let Some(s) = slot(i) {
                     first[i] = *of.entry(s).or_insert(i);
@@ -293,7 +297,8 @@ pub(super) fn unspill(
     };
     // The stores that move as pairs (lower, upper) and every store's code;
     // none if the spare codes do not suffice.
-    let plan = |split: bool| -> Option<(Vec<usize>, Vec<(usize, usize)>, Vec<u8>)> {
+    type Plan = (Vec<usize>, Vec<(usize, usize)>, Vec<u8>);
+    let plan = |split: bool| -> Option<Plan> {
         let (mut of, stores) = stores_of(split);
         let mut pairs: Vec<(usize, usize)> = Vec::new();
         for (n, &(reg, lane)) in stores.iter().enumerate() {
@@ -388,7 +393,8 @@ pub(super) fn unspill(
     let field = |code: u8| if code < PARKED { u32::from(code) } else { 0 };
     let mov = |wide: bool, dst: u8, src: u8| 0xBE80_0000 | field(dst) << 16 | (3 + u32::from(wide)) << 8 | field(src);
     const NOP: u32 = 0xBF80_0000;
-    let mut edits: Vec<(usize, Option<(bool, u8, u8)>)> = Vec::new();
+    type Edit = (usize, Option<(bool, u8, u8)>);
+    let mut edits: Vec<Edit> = Vec::new();
     for i in 0..list.len() {
         let Some((save, _, code, _)) = parks[i] else {
             continue;

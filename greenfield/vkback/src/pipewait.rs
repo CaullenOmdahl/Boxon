@@ -479,11 +479,10 @@ impl VulkanBackend {
 impl VulkanBackend {
     /// The workers were just made: all at work if the renderer is waiting or warming.
     pub(crate) fn hold_workers_made(&mut self) {
-        if self.pipes.hold.busy {
-            if let Some(w) = self.pipes.workers.as_ref() {
+        if self.pipes.hold.busy
+            && let Some(w) = self.pipes.workers.as_ref() {
                 w.set_active(w.all);
             }
-        }
     }
 
     /// Finalizes a `build_pipeline` attempt: skips `gave_up` when an async

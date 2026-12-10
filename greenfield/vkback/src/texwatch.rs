@@ -46,6 +46,9 @@ struct Entry {
     dev: Vec<(u64, u64)>,
 }
 
+/// Queued setup image layout transitions and clears, as taken by `take_pending_img_setup`.
+type ImgSetup = (Vec<(vk::Image, vk::ImageSubresourceRange)>, Vec<(vk::Image, vk::ImageSubresourceRange, bool)>);
+
 #[derive(Default)]
 pub struct TexWatch {
     by_title: HashMap<u64, Vec<u64>>,
@@ -598,7 +601,7 @@ impl TexWatch {
     }
 
     /// Takes all queued setup image layout transitions and clears.
-    pub fn take_pending_img_setup(&mut self) -> (Vec<(vk::Image, vk::ImageSubresourceRange)>, Vec<(vk::Image, vk::ImageSubresourceRange, bool)>) {
+    pub fn take_pending_img_setup(&mut self) -> ImgSetup {
         (std::mem::take(&mut self.pending_img_barriers), std::mem::take(&mut self.pending_img_clears))
     }
 
@@ -613,7 +616,7 @@ impl TexWatch {
 
 /// Parses a `WRITTEN` event's payload: (address u64, length u64) pairs.
 pub fn parse_written(p: &[u8]) -> Vec<(u64, u64)> {
-    p.chunks_exact(16).map(|c| (u64::from_le_bytes(c[..8].try_into().unwrap()), u64::from_le_bytes(c[8..].try_into().unwrap()))).collect()
+    p.as_chunks::<16>().0.iter().map(|c| (u64::from_le_bytes(c[..8].try_into().unwrap()), u64::from_le_bytes(c[8..].try_into().unwrap()))).collect()
 }
 
 #[cfg(test)]

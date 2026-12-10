@@ -105,8 +105,11 @@ pub(crate) fn guarded(what: &str, job: impl FnOnce()) {
     }
 }
 
+/// A queued translation job: its name and the closure to run.
+type Task = (String, Box<dyn FnOnce() + Send>);
+
 struct Pool {
-    q: Mutex<std::collections::VecDeque<(String, Box<dyn FnOnce() + Send>)>>,
+    q: Mutex<std::collections::VecDeque<Task>>,
     queued: Condvar,
     done: (Mutex<u64>, Condvar),
 }
@@ -198,12 +201,11 @@ fn run(jobs: &Jobs, key: &str, work: impl FnOnce() -> Result<(), String>) {
 pub(crate) fn promote(key: &str) {
     let p = pool();
     let mut q = umem::lockwait::lock(&p.q).unwrap_or_else(|e| e.into_inner());
-    if let Some(i) = q.iter().position(|(k, _)| k == key) {
-        if i > 0 {
+    if let Some(i) = q.iter().position(|(k, _)| k == key)
+        && i > 0 {
             let j = q.remove(i).unwrap();
             q.push_front(j);
         }
-    }
 }
 
 /// Sleeps until a job ends or `timeout` passes.

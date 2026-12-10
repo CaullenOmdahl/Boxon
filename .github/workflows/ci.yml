@@ -24,6 +24,26 @@ jobs:
       # The version and components pinned in rust-toolchain.toml.
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
+      # vkback's build script compiles its GLSL shaders with glslc (shaderc), from the Vulkan SDK.
+      - name: Cache Vulkan SDK
+        id: vulkan-sdk
+        uses: actions/cache@v4
+        with:
+          path: C:\VulkanSDK
+          key: vulkan-sdk-1.4.309.0-windows
+      - name: Install Vulkan SDK (glslc)
+        if: steps.vulkan-sdk.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $installer = "$env:RUNNER_TEMP\vulkan_sdk.exe"
+          Invoke-WebRequest -Uri https://sdk.lunarg.com/sdk/download/1.4.309.0/windows/vulkan_sdk.exe -OutFile $installer
+          & $installer --root C:\VulkanSDK --accept-licenses --default-answer --confirm-command install | Out-Host
+          if (-not (Test-Path C:\VulkanSDK\Bin\glslc.exe)) { throw "glslc.exe missing after the Vulkan SDK install" }
+      - name: Put glslc on PATH
+        shell: pwsh
+        run: |
+          "C:\VulkanSDK\Bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          "VULKAN_SDK=C:\VulkanSDK" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Clippy, diagnostics build

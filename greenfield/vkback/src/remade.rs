@@ -9,6 +9,7 @@
 //! - level: slots of an image replaced by one with more levels nulled (placed.rs `hold_lower`);
 //! - retry: slots written again at an Execute (`take_retry_slots`: texture-room refusals, level
 //!   growth, `hold_new` holds).
+//!
 //! Measurement only, as 4679615a's default (its BOXON_VIEWS_REMADE_QUIET switch, which defers the
 //! pass, is not ported): whether these rewrites are behind a device loss is not known. In flight:
 //! a batch handed to submission (`serial`) the timeline has not reached yet.
