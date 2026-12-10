@@ -81,7 +81,10 @@ pub(crate) fn emit_heap_tlas_handle(s: &mut Shader, block: usize, slot_index: V)
 /// `SLOT_STRIDES` and its stride word carries `VIEW_AS` (confirming a live TLAS is bound).
 pub(crate) fn emit_heap_tlas_guard(s: &mut Shader, block: usize, slot_index: V) -> V {
     let limit = s.m.i32(super::shader::SLOT_STRIDES_COUNT);
-    let in_bounds = s.m.cmp(block, pred::ULT, slot_index, limit);
+    // INVARIANT (#228): an integer compare (`IULT`). `pred::ULT` is the float "unordered or less"
+    // predicate: dxil-spirv made `OpFUnordLessThan` of the two integers (spirv-val rejects it), and
+    // RADV ran it as a float compare in which every slot below 2^23 is a denormal.
+    let in_bounds = s.m.cmp(block, pred::IULT, slot_index, limit);
     let zero = s.m.i32(0);
     let safe_idx = s.m.select(block, in_bounds, slot_index, zero);
     let two = s.m.i32(2);
@@ -468,6 +471,24 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The bounds test of a heap-picked RTAS slot compares integers with an integer predicate.
+    #[test]
+    fn heap_tlas_guard_bounds_slot_with_an_integer_compare() {
+        let mut s = Shader::new(false);
+        s.threads = Some([8, 8, 1]);
+        let entry = s.entry;
+        let (zero, i32t) = (s.m.i32(0), s.t.i32);
+        let slot = s.op(entry, "threadId.i32", Attr::ReadNone, i32t, 93, &[zero]);
+        let before = s.m.cmp_preds().len();
+        emit_heap_tlas_guard(&mut s, entry, slot);
+        let preds = s.m.cmp_preds();
+        assert_eq!(preds[before], pred::IULT, "slot < SLOT_STRIDES_COUNT is an unsigned integer compare");
+        assert!(
+            preds.iter().all(|&p| !(pred::OEQ..=pred::TRUE).contains(&p)),
+            "no float predicate on integer operands: {preds:?}"
+        );
     }
 
     #[test]

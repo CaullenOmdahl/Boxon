@@ -8,7 +8,7 @@ Every refactor or performance pass MUST preserve all obligations below. Each obl
 | :--- | :--- | :--- | :--- |
 | `RAW_TWIN == VKBACK_RAW_VIEWS` (`1 << 21`) | `greenfield/vkback/src/lib.rs` | `greenfield/vkshader/src/emit/lower/` (`handles.rs`, `buffer.rs`) | `vkback::t255_tests`, `policy.rs` |
 | `SLOT_STRIDES` flags (`VIEW_INTEGER` bit 31, `VIEW_SIGNED` bit 30, `VIEW_AS` bit 29, `VIEW_RAW_TWIN` bit 28) | `greenfield/vkback/src/fmt.rs` (`view_kind`) | `greenfield/vkshader/src/emit/shader.rs`, `emit/lower/` | `fmt::tests::view_kind_marks_integer_formats`, `policy.rs` |
-| `TRANSLATOR_VERSION` (`15`) & env fingerprint | `greenfield/vkshader/src/lib.rs` | `vk-store`, `vkback/src/shader.rs`, `boxon-gui` | `policy::vkshader_env_switches_and_shader_cache_fingerprint_are_tracked` |
+| `TRANSLATOR_VERSION` (`16`) & env fingerprint | `greenfield/vkshader/src/lib.rs` | `vk-store`, `vkback/src/shader.rs`, `boxon-gui` | `policy::vkshader_env_switches_and_shader_cache_fingerprint_are_tracked` |
 | `FLAT_VIEW_BYTES` (`(1 << FLAT_SLICE_BITS) + 64 KiB`) | `greenfield/vkshader/src/emit/shader.rs` | `greenfield/vkback/src/flatviews.rs`, `vkshader/src/emit/memory_flat.rs` (`FLAT_VIEW_TAIL`) | `policy::wire_contracts_lockstep`, `memory_flat::tests::fits_in_flat_view_tail_checks_64k_overhang_bounds` |
 | `size_of::<descjob::Job>() == 48` | `greenfield/vkback/src/descjob.rs` | `slotprep.rs`, `ShardPool` | Compile-time `const _: () = assert!(...)` |
 | Non-test file size caps (`oversize.txt` empty, `<= 1,500` LOC) & toggle registry | `greenfield/tools/policy/{oversize,toggles}.txt` | All `greenfield/` & `crates/boxon-gpu-vk/` | `cargo test -p vkback --test policy` |

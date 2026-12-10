@@ -432,6 +432,16 @@ impl Module {
         self.push(block, to, Op::Cast(op, v))
     }
     pub fn cmp(&mut self, block: usize, pred: u8, a: V, b: V) -> V {
+        // INVARIANT (#228): a float predicate (`pred::OEQ..=TRUE`, below `EQ`) compares floats and an
+        // integer one (`EQ..`) integers. A float predicate on integers is `OpFUnordLessThan` of two
+        // integers in dxil-spirv's SPIR-V (spirv-val rejects it) and a float compare of bit patterns
+        // on the host (`emit_heap_tlas_guard` made one).
+        debug_assert_eq!(
+            pred < pred::EQ,
+            matches!(self.types[self.type_of(a).0 as usize], TypeDef::Float | TypeDef::Double),
+            "compare predicate {pred} does not suit the operand type {:?}",
+            self.types[self.type_of(a).0 as usize]
+        );
         let t = self.int(1);
         self.push(block, t, Op::Cmp(pred, a, b))
     }
