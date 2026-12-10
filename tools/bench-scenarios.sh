@@ -1,4 +1,12 @@
 #!/usr/bin/env bash
+# Release benchmark sweep driver: runs one smoke-gate.sh measurement per (scenario, preset) in
+# the manifest's plan and writes results.json / results.md.
+#
+# Before the first timed run it builds once (unless --no-build) and warms every shader-cache key
+# the plan needs. The translator's database is keyed by the translator build plus the switches it
+# reads (vkback::shader::cache_folder), so a rebuild starts with an empty database and a run would
+# measure shader translation instead of the game. Ray tracing is the only switch that differs
+# between presets, so each distinct BOXON_RT value in the plan gets its own `vk-store warm`.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -24,10 +32,13 @@ STRICT_PSO_SET=0
 PORTWATCH=1
 NO_BUILD=0
 FAST=0
+SKIP_WARM=0
+BAKE_PIPELINES=0
 NO_TEXCHECK=1
 DISPLAY_INDEX=""
 GAMESCOPE_BACKEND=""
 OUT_DIR="/tmp/boxon-bench-scenarios"
+BIN_DIR="${BOXON_BIN_DIR:-$HOME/.cache/boxon-vulkan/bin}"
 
 usage() {
   cat <<EOF
@@ -52,6 +63,8 @@ Usage: $0 [options]
   --quick              Disable Portwatch defaults (40s world, all frames, allow cold PSO)
   --no-build           Skip rebuilding libvkback_unix.so
   --fast               Use [profile.fast] when rebuilding
+  --skip-warm          Skip the pre-sweep shader-cache warm (manual debugging)
+  --bake-pipelines     After warming, pre-compile recorded pipelines into the device pipeline cache
   --texcheck           Enable shot.texcheck during sweep (off by default)
   --no-texcheck        Disable shot.texcheck (default)
   --display-index N    Run visibly on monitor index N via SDL fullscreen
@@ -88,6 +101,8 @@ while [[ $# -gt 0 ]]; do
       ;;
     --no-build) NO_BUILD=1; shift ;;
     --fast) FAST=1; shift ;;
+    --skip-warm) SKIP_WARM=1; shift ;;
+    --bake-pipelines) BAKE_PIPELINES=1; shift ;;
     --texcheck) NO_TEXCHECK=0; shift ;;
     --no-texcheck) NO_TEXCHECK=1; shift ;;
     --display-index) DISPLAY_INDEX="$2"; shift 2 ;;
@@ -151,8 +166,58 @@ with open(plan_tsv, "w") as out:
             out.write("|".join([s_name, p_name, data_dir, slot, inp, str(w_secs), str(st_secs)]) + "\n")
 PY
 
+# Build once, before the warm step, so the sweep measures the binaries it just built.
+if [[ "$NO_BUILD" -eq 0 ]]; then
+  BUILD_ARGS=(--vkback-only)
+  [[ "$FAST" -eq 1 ]] && BUILD_ARGS+=(--fast)
+  echo "[bench-scenarios] === Building (${BUILD_ARGS[*]}) ==="
+  "$SCRIPT_DIR/build-boxon-vulkan.sh" "${BUILD_ARGS[@]}"
+fi
+
+# Distinct shader-cache keys the plan needs: ray tracing off for the `bare` preset and for
+# --rt-off, on otherwise (smoke-gate.sh maps the preset and --rt-off to BOXON_RT the same way).
+declare -A WARM_RT=()
+while IFS='|' read -r S_NAME P_NAME _REST; do
+  RT_KEY="1"
+  if [[ "$RT_OFF" -eq 1 || "$P_NAME" == "bare" ]]; then
+    RT_KEY="0"
+  fi
+  WARM_RT["$RT_KEY"]=1
+done < "$PLAN_TSV"
+
+if [[ "$SKIP_WARM" -eq 1 ]]; then
+  echo "[bench-scenarios] === Skipping shader-cache warm (--skip-warm) ==="
+elif [[ "$STRICT_PSO" -eq 0 ]]; then
+  echo "[bench-scenarios] === Skipping shader-cache warm: a cold shader cache is allowed (--allow-cold-pso / --quick) ==="
+else
+  VK_STORE="$BIN_DIR/vk-store"
+  if [[ ! -x "$VK_STORE" ]]; then
+    echo "[bench-scenarios] ERROR: vk-store not found at $VK_STORE (build it with tools/build-boxon-vulkan.sh --shader-only) or pass --skip-warm" >&2
+    exit 2
+  fi
+  for RT_KEY in $(printf '%s\n' "${!WARM_RT[@]}" | sort); do
+    echo "[bench-scenarios] === Warming shader cache (BOXON_RT=$RT_KEY) ==="
+    # BOXON_BIN_DIR pins translate-dir / dxil-probe to the same directory smoke-gate.sh runs from.
+    if ! WARM_OUT="$(BOXON_BIN_DIR="$BIN_DIR" BOXON_RT="$RT_KEY" "$VK_STORE" warm 2>&1)"; then
+      echo "$WARM_OUT" >&2
+      echo "[bench-scenarios] ERROR: vk-store warm failed for BOXON_RT=$RT_KEY; the sweep would measure shader translation. Fix the warm step or pass --skip-warm." >&2
+      exit 2
+    fi
+    echo "$WARM_OUT"
+    if grep -q '^vk-store warm: 0 shaders' <<<"$WARM_OUT"; then
+      echo "[bench-scenarios] WARNING: the shader store names no shaders (seed it with 'vk-store seed <dir>' or 'vk-store seed-game <path>'); runs will translate shaders and fail --strict-pso." >&2
+    fi
+    if [[ "$BAKE_PIPELINES" -eq 1 ]]; then
+      echo "[bench-scenarios] === Baking recorded pipelines (BOXON_RT=$RT_KEY) ==="
+      if ! BOXON_BIN_DIR="$BIN_DIR" BOXON_RT="$RT_KEY" "$VK_STORE" bake-pipelines; then
+        echo "[bench-scenarios] ERROR: vk-store bake-pipelines failed for BOXON_RT=$RT_KEY" >&2
+        exit 2
+      fi
+    fi
+  done
+fi
+
 ANY_FAIL=0
-RUN_INDEX=0
 RUNS_TSV="$OUT_DIR/.runs.tsv"
 : > "$RUNS_TSV"
 
@@ -186,18 +251,14 @@ while IFS='|' read -r S_NAME P_NAME S_DATA_DIR S_SLOT S_INPUT S_WORLD S_SETTLE; 
   [[ -n "$DISPLAY_INDEX" ]] && CMD+=(--display-index "$DISPLAY_INDEX")
   [[ -n "$GAMESCOPE_BACKEND" ]] && CMD+=(--gamescope-backend "$GAMESCOPE_BACKEND")
 
-  if [[ "$NO_BUILD" -eq 1 || "$RUN_INDEX" -gt 0 ]]; then
-    CMD+=(--no-build)
-  elif [[ "$FAST" -eq 1 ]]; then
-    CMD+=(--fast)
-  fi
+  # The sweep builds once, before the warm step, so no run rebuilds.
+  CMD+=(--no-build)
 
   echo "[bench-scenarios] === Running scenario='$S_NAME' preset='$TAG' slot='${S_SLOT:-default}' input='${S_INPUT}' ==="
   if ! "${CMD[@]}"; then
     echo "[bench-scenarios] WARNING: run failed for scenario='$S_NAME' preset='$TAG'" >&2
     ANY_FAIL=1
   fi
-  RUN_INDEX=$((RUN_INDEX + 1))
 done < "$PLAN_TSV"
 
 python3 - "$OUT_DIR" "$RUNS_TSV" <<'PY'
