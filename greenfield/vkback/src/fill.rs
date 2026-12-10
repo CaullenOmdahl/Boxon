@@ -177,13 +177,69 @@ fn reconcile_partial_min_lod_map(map: &mut std::collections::HashMap<vk::Image, 
 /// Detile runs by texture shape: the flat list ([`RunSet`]: word runs in a GPU buffer, byte runs),
 /// the row-factored table (GPU buffer, runs; VKB_DETILE_ROWS) and the pass that reads it
 /// (`detile_rows.comp`), plus per-texture cached fill plans keyed by `umem` mapping generation.
+/// Returns `true` when `pieces` form a contiguous 4-byte-aligned `[0, total)` partition within `u32` range.
+pub(crate) fn pieces_fit_u32_words(pieces: &[(u64, u64, u64)]) -> bool {
+    let mut expect = 0u64;
+    !pieces.is_empty()
+        && pieces.iter().all(|&(s, n, _)| {
+            let ok = s == expect && s % 4 == 0 && s.checked_add(n).is_some_and(|e| e <= u32::MAX as u64);
+            expect = s.saturating_add(n);
+            ok
+        })
+}
+
+/// Encodes `(start, len, dev_addr)` pieces as `[count, 0, (start, end, lo, hi)...]` for `detile_rows_multi.comp`.
+pub(crate) fn encode_piece_table(pieces: &[(u64, u64, u64)], out: &mut Vec<u32>) {
+    out.clear();
+    out.reserve(2 + pieces.len() * 4);
+    out.push(pieces.len() as u32);
+    out.push(0);
+    for &(s, n, d) in pieces {
+        out.extend_from_slice(&[s as u32, (s + n) as u32, d as u32, (d >> 32) as u32]);
+    }
+}
+
+/// For sorted disjoint word runs, clips edge runs straddling `[start, end)` into `clipped` (relative
+/// to `start`) and returns `(i0, i1)` interior unclipped runs that can be dispatched directly from `set.buf`.
+pub(crate) fn split_disjoint_piece_runs(runs: &[[u64; 3]], start: u64, end: u64, clipped: &mut Vec<u32>) -> (usize, usize) {
+    clipped.clear();
+    let mut i0 = runs.partition_point(|r| r[0] + r[2] <= start);
+    let mut i1 = runs.partition_point(|r| r[0] < end);
+    if i0 >= i1 {
+        return (0, 0);
+    }
+    let mut push_clipped = |r: [u64; 3]| {
+        let (t0, t1) = (r[0].max(start), (r[0] + r[2]).min(end));
+        if t0 < t1 {
+            clipped.extend([(t0 - start) as u32, (r[1] + (t0 - r[0])) as u32, (t1 - t0) as u32]);
+        }
+    };
+    let first = runs[i0];
+    if first[0] < start || first[0] + first[2] > end {
+        push_clipped(first);
+        i0 += 1;
+    }
+    if i0 < i1 {
+        let last = runs[i1 - 1];
+        if last[0] + last[2] > end {
+            push_clipped(last);
+            i1 -= 1;
+        }
+    }
+    (i0, i1)
+}
+
 #[derive(Default)]
 pub(crate) struct RunCaches {
     pub(crate) flat: crate::fx::HashMap<RunShape, Option<RunSet>>,
     /// Row tables: (device address, runs).
     pub(crate) rows: crate::fx::HashMap<RunShape, Option<(u64, u32)>>,
     pub(crate) rows_pipe: vk::Pipeline,
+    /// Multi-piece row-factored detile pipeline (`detile_rows_multi.comp`, #199).
+    pub(crate) rows_multi_pipe: vk::Pipeline,
     pub(crate) plan_cache: crate::fx::HashMap<u64, std::sync::Arc<CachedFillPlan>>,
+    /// Reusable host staging scratch for per-piece run words or multi-piece tables (#199).
+    words_scratch: Vec<u32>,
     /// The host-visible memory the tables live in, kept for the session as the tables are
     /// (`table_bytes`): blocks the tables are cut from, and tables with a buffer of their own.
     tables: Vec<dev::Buf>,
@@ -410,15 +466,50 @@ impl VulkanBackend {
         self.res.tex_tiling[i] += 1;
     }
 
-    /// The row-factored detile pipeline, with the flat pass's layout (32 bytes of push constants).
-    pub(crate) fn make_detile_rows(&self, layout: vk::PipelineLayout) -> Result<vk::Pipeline, String> {
-        let code: Vec<u32> = include_bytes!(concat!(env!("OUT_DIR"), "/detile_rows.spv")).chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    /// Compiles a prebuilt compute SPIR-V blob with `layout`.
+    fn make_compute_spv(&self, spv: &[u8], layout: vk::PipelineLayout) -> Result<vk::Pipeline, String> {
+        let code: Vec<u32> = spv.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
         unsafe {
             let m = self.d.dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(|e| e.to_string())?;
             let ci = vk::ComputePipelineCreateInfo::default().stage(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(m).name(c"main")).layout(layout);
             let p = self.d.dev.create_compute_pipelines(vk::PipelineCache::null(), &[ci], None).map_err(|(_, e)| e.to_string());
             self.d.dev.destroy_shader_module(m, None);
             Ok(p?[0])
+        }
+    }
+
+    /// The row-factored detile pipeline, with the flat pass's layout (32 bytes of push constants).
+    pub(crate) fn make_detile_rows(&self, layout: vk::PipelineLayout) -> Result<vk::Pipeline, String> {
+        self.make_compute_spv(include_bytes!(concat!(env!("OUT_DIR"), "/detile_rows.spv")), layout)
+    }
+
+    /// Multi-piece row-factored detile pipeline sharing `layout` and `RowRuns` tables (`detile_rows_multi.comp`, #199).
+    pub(crate) fn make_detile_rows_multi(&self, layout: vk::PipelineLayout) -> Result<vk::Pipeline, String> {
+        self.make_compute_spv(include_bytes!(concat!(env!("OUT_DIR"), "/detile_rows_multi.spv")), layout)
+    }
+
+    /// Uploads `self.res.runs.words_scratch` into `run_ring` (or `temps` when full), returning its device address.
+    fn upload_run_words(&mut self, temps: &mut Vec<dev::Buf>) -> Result<u64, String> {
+        let words = &self.res.runs.words_scratch;
+        let bytes = words.len() as u64 * 4;
+        if self.live && self.res.run_ring.is_none() {
+            if let Ok(b) = self.d.buffer_bar(64 << 20, vk::BufferUsageFlags::STORAGE_BUFFER).or_else(|_| self.d.buffer(64 << 20, vk::BufferUsageFlags::STORAGE_BUFFER, true)) {
+                self.res.run_ring = Some((b, arena::Ring::new(64 << 20)));
+            }
+        }
+        let tag = self.sync.serial + 1;
+        match self.res.run_ring.as_mut().and_then(|(b, r)| r.alloc(bytes, tag).map(|off| (b.ptr, b.addr, off))) {
+            Some((ptr, addr, off)) => {
+                unsafe { std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), ptr.add(off as usize), bytes as usize) };
+                Ok(addr + off)
+            }
+            None => {
+                let rb = self.d.buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER, true)?;
+                unsafe { std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), rb.ptr, bytes as usize) };
+                let a = rb.addr;
+                temps.push(rb);
+                Ok(a)
+            }
         }
     }
 
@@ -551,7 +642,16 @@ impl VulkanBackend {
         // table of O(width + height) per shape instead of one entry per run (`detile_rows.comp`).
         // A shape it does not take (runs off 4 bytes: the small levels of 1- and 2-byte formats;
         // XOR modes; offsets past 32 bits) falls through to the flat runs and their byte runs.
-        let rows = if self.res.runs.rows_pipe != vk::Pipeline::null() && matches!(pieces, [(0, _, _)]) { self.row_table(shape, info, address)? } else { None };
+        // INVARIANT (#199): Multi-piece/partial textures whose shape fits RowRuns dispatch
+        // detile_rows_multi.comp with a compact piece table in run_ring, avoiding O(pixels) flat
+        // detile_runs() table builds on the renderer.
+        let single_piece = matches!(pieces, [(0, _, _)]);
+        let multi_rows_ok = !single_piece && self.res.runs.rows_multi_pipe != vk::Pipeline::null() && pieces_fit_u32_words(pieces);
+        let rows = if (self.res.runs.rows_pipe != vk::Pipeline::null() && single_piece) || multi_rows_ok {
+            self.row_table(shape, info, address)?
+        } else {
+            None
+        };
         if rows.is_none() && !self.res.runs.flat.contains_key(&shape) {
             let runs = match info.detile_runs() {
                 Ok(r) if !r.is_empty() && !r.iter().any(|r| r[1] >= 1 << 32 || r[0] >= 1 << 32) => r,
@@ -570,13 +670,14 @@ impl VulkanBackend {
             // 2-byte formats, so every such texture with a full chain) that buffer copies take (`byte_runs`).
             let (mut words_runs, bytes_runs) = split_runs(runs);
             words_runs.sort_unstable_by_key(|r| r[0]);
+            let disjoint = words_runs.windows(2).all(|w| w[0][0] + w[0][2] <= w[1][0]);
             let rb = if words_runs.is_empty() {
                 None
             } else {
                 let words: Vec<u32> = words_runs.iter().flat_map(|r| [r[0] as u32, r[1] as u32, r[2] as u32]).collect();
                 Some(self.table_bytes(&words)?)
             };
-            self.res.runs.flat.insert(shape, Some(RunSet { buf: rb, runs: std::sync::Arc::from(words_runs), bytes: std::sync::Arc::from(bytes_runs) }));
+            self.res.runs.flat.insert(shape, Some(RunSet { buf: rb, runs: std::sync::Arc::from(words_runs), bytes: std::sync::Arc::from(bytes_runs), disjoint }));
         }
         self.pf("tex: detile runs (cached by shape)", t0);
         // A shape refused before (noted then): no staging for it. (The check sat after the staging, so
@@ -631,19 +732,26 @@ impl VulkanBackend {
             }
         };
         let mut dispatches = vec![];
-        if let (Some((tb_addr, count)), [(0, _, dev_addr)]) = (rows, pieces) {
+        if let Some((tb_addr, count)) = rows {
+            let (pipe, first_arg) = match *pieces {
+                [(0, _, dev_addr)] => (self.res.runs.rows_pipe, dev_addr),
+                _ => {
+                    encode_piece_table(pieces, &mut self.res.runs.words_scratch);
+                    (self.res.runs.rows_multi_pipe, self.upload_run_words(temps)?)
+                }
+            };
             let mut pc = [0u8; 32];
-            pc[..8].copy_from_slice(&dev_addr.to_le_bytes());
+            pc[..8].copy_from_slice(&first_arg.to_le_bytes());
             pc[8..16].copy_from_slice(&lin_addr.to_le_bytes());
             pc[16..24].copy_from_slice(&tb_addr.to_le_bytes());
             pc[24..28].copy_from_slice(&count.to_le_bytes());
-            dispatches.push((self.res.runs.rows_pipe, pc, count));
+            dispatches.push((pipe, pc, count));
             // No byte runs: the row table only takes shapes with every run on 4 bytes.
             return Ok(self.finish_fill(img, info, tex_id, address, tiled_bytes, map_gen, cache_miss_plan, cached_backing, None, dispatches, vec![], lin_buf, lin_off, lin_len, rec, gaps > 0));
         }
         // (A shape refused above, at this call or an earlier one: counted there.)
         let Some(Some(set)) = self.res.runs.flat.get(&shape) else { return Ok(Prepared::Never) };
-        let (rb_addr, n_all, runs, bytes_runs) = (set.buf.unwrap_or(0), set.runs.len() as u32, &set.runs, std::sync::Arc::clone(&set.bytes));
+        let (rb_addr, n_all, disjoint, runs, bytes_runs) = (set.buf.unwrap_or(0), set.runs.len() as u32, set.disjoint, &set.runs, std::sync::Arc::clone(&set.bytes));
         if n_all == 0 {
             // Byte runs only (a texture of the small levels alone).
         } else if let [(0, _, dev_addr)] = *pieces {
@@ -687,45 +795,40 @@ impl VulkanBackend {
             }
         }
         if let Some(runs) = runs.as_deref() {
-            let mut words: Vec<u32> = Vec::new();
+            let detile_pipe = self.pipes.detile.0;
+            let mut push_detile = |src_addr: u64, table_addr: u64, cnt: u32| {
+                let mut pc = [0u8; 32];
+                pc[..8].copy_from_slice(&src_addr.to_le_bytes());
+                pc[8..16].copy_from_slice(&lin_addr.to_le_bytes());
+                pc[16..24].copy_from_slice(&table_addr.to_le_bytes());
+                pc[24..28].copy_from_slice(&cnt.to_le_bytes());
+                dispatches.push((detile_pipe, pc, cnt));
+            };
             for &(start, len, dev_addr) in pieces {
-                // Runs inside this piece, split at its edges; offsets made relative to the piece.
                 let end = start + len;
-                words.clear();
+                if disjoint && rb_addr != 0 && dev_addr >= start && start % 4 == 0 {
+                    let (i0, i1) = split_disjoint_piece_runs(runs, start, end, &mut self.res.runs.words_scratch);
+                    if i0 < i1 {
+                        push_detile(dev_addr - start, rb_addr + (i0 as u64) * 12, (i1 - i0) as u32);
+                    }
+                    if !self.res.runs.words_scratch.is_empty() {
+                        let cnt = (self.res.runs.words_scratch.len() / 3) as u32;
+                        let rb_clip = self.upload_run_words(temps)?;
+                        push_detile(dev_addr, rb_clip, cnt);
+                    }
+                    continue;
+                }
+                self.res.runs.words_scratch.clear();
                 let first = runs.partition_point(|r| r[0] + r[2] <= start);
                 for r in &runs[first..] {
                     if r[0] >= end { break; }
                     let (t0, t1) = (r[0].max(start), (r[0] + r[2]).min(end));
-                    if t0 < t1 { words.extend([(t0 - start) as u32, (r[1] + (t0 - r[0])) as u32, (t1 - t0) as u32]); }
+                    if t0 < t1 { self.res.runs.words_scratch.extend([(t0 - start) as u32, (r[1] + (t0 - r[0])) as u32, (t1 - t0) as u32]); }
                 }
-                if words.is_empty() { continue; }
-            // The piece's runs: in the host-visible run ring (live), else a buffer of their own.
-            let bytes = words.len() as u64 * 4;
-            if self.live && self.res.run_ring.is_none() {
-                if let Ok(b) = self.d.buffer_bar(64 << 20, vk::BufferUsageFlags::STORAGE_BUFFER).or_else(|_| self.d.buffer(64 << 20, vk::BufferUsageFlags::STORAGE_BUFFER, true)) {
-                    self.res.run_ring = Some((b, arena::Ring::new(64 << 20)));
-                }
-            }
-            let tag = self.sync.serial + 1;
-            let rb_addr = match self.res.run_ring.as_mut().and_then(|(b, r)| r.alloc(bytes, tag).map(|off| (b.ptr, b.addr, off))) {
-                Some((ptr, addr, off)) => {
-                    unsafe { std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), ptr.add(off as usize), words.len() * 4) };
-                    addr + off
-                }
-                None => {
-                    let rb = self.d.buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER, true)?;
-                    unsafe { std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), rb.ptr, words.len() * 4) };
-                    let a = rb.addr;
-                    temps.push(rb);
-                    a
-                }
-            };
-            let mut pc = [0u8; 32];
-            pc[..8].copy_from_slice(&dev_addr.to_le_bytes());
-            pc[8..16].copy_from_slice(&lin_addr.to_le_bytes());
-            pc[16..24].copy_from_slice(&rb_addr.to_le_bytes());
-            pc[24..28].copy_from_slice(&((words.len() / 3) as u32).to_le_bytes());
-            dispatches.push((self.pipes.detile.0, pc, (words.len() / 3) as u32));
+                if self.res.runs.words_scratch.is_empty() { continue; }
+                let cnt = (self.res.runs.words_scratch.len() / 3) as u32;
+                let rb_piece = self.upload_run_words(temps)?;
+                push_detile(dev_addr, rb_piece, cnt);
             }
         }
         Ok(self.finish_fill(img, info, tex_id, address, tiled_bytes, map_gen, cache_miss_plan, cached_backing, byte_copies_rel, dispatches, byte_copies, lin_buf, lin_off, lin_len, rec, gaps > 0))
@@ -1245,6 +1348,8 @@ pub(crate) struct RunSet {
     buf: Option<u64>,
     runs: std::sync::Arc<[[u64; 3]]>,
     bytes: std::sync::Arc<[[u64; 3]]>,
+    /// True when `runs` have pairwise-disjoint tiled ranges `[r[0], r[0] + r[2])` (allows zero-copy slice dispatches).
+    disjoint: bool,
 }
 fn split_runs(runs: Vec<[u64; 3]>) -> (Vec<[u64; 3]>, Vec<[u64; 3]>) {
     runs.into_iter().partition(|r| r[0] % 4 == 0 && r[1] % 4 == 0 && r[2] % 4 == 0)
@@ -1780,6 +1885,212 @@ mod tests {
             if img.mem != vk::DeviceMemory::null() {
                 be.d.dev.free_memory(img.mem, None);
             }
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn multi_piece_row_and_flat_split_helpers() {
+        assert!(!pieces_fit_u32_words(&[]));
+        assert!(!pieces_fit_u32_words(&[(4, 16, 0x1000)]));
+        assert!(!pieces_fit_u32_words(&[(0, 16, 0x1000), (20, 16, 0x2000)]));
+        assert!(!pieces_fit_u32_words(&[(0, 14, 0x1000), (14, 18, 0x2000)]));
+        assert!(!pieces_fit_u32_words(&[(0, u64::from(u32::MAX) + 1, 0x1000)]));
+
+        let pieces = [(0u64, 64u64, 0x1_0000_0040u64), (64, 32, 0x2_0000_0080)];
+        assert!(pieces_fit_u32_words(&pieces));
+        let mut table = Vec::new();
+        encode_piece_table(&pieces, &mut table);
+        assert_eq!(
+            table,
+            vec![
+                2, 0,
+                0, 64, 0x0000_0040, 1,
+                64, 96, 0x0000_0080, 2,
+            ]
+        );
+
+        let runs = [[10u64, 100, 12], [24, 200, 8], [32, 300, 16], [52, 400, 12]];
+        let mut clipped = Vec::new();
+        // Straddles start of run 0 and end of run 2; run 1 is wholly interior.
+        assert_eq!(split_disjoint_piece_runs(&runs, 14, 40, &mut clipped), (1, 2));
+        assert_eq!(clipped, vec![0, 104, 8, 18, 300, 8]);
+        // Single run straddling both start and end boundaries -> no double-counted interior range.
+        assert_eq!(split_disjoint_piece_runs(&runs, 14, 18, &mut clipped), (1, 1));
+        assert_eq!(clipped, vec![0, 104, 4]);
+        // Empty overlap.
+        assert_eq!(split_disjoint_piece_runs(&runs, 48, 52, &mut clipped), (0, 0));
+        assert!(clipped.is_empty());
+    }
+
+    #[test]
+    fn gpu_detile_multi_piece_matches_cpu_detile() {
+        let tmp = std::env::temp_dir().join(format!("vkback-detile-multi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let tools = crate::Tools::offline(
+            crate::shader::Containers::Store(None),
+            tmp.join("tr.sqlite"),
+            tmp.join("translate-dir"),
+            tmp.join("dxil-probe"),
+        );
+        let cfg = crate::Config {
+            tools,
+            capture: tmp.clone(),
+            shaders: Vec::new(),
+            skip_upload: Default::default(),
+            heap_slots: 64,
+            heap_addrs: Default::default(),
+        };
+        let be = crate::VulkanBackend::new(cfg).expect("VulkanBackend::new for multi-piece detile test");
+        assert_ne!(be.res.runs.rows_multi_pipe, vk::Pipeline::null());
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+
+        // 1. Multi-piece RowRuns (`detile_rows_multi.comp`) on both swizzled (0x105) and linear (1) RGBA8.
+        for layout in [0x105u32, 1u32] {
+            let desc = ResourceDesc { dimension: 3, alignment: 0, width: 256, height: 256, depth_or_array: 1, mips: 0, format: 28, samples: 1, quality: 0, layout, flags: 0 };
+            let info = TextureInfo::build(TexKey::Object(1), desc, Some(0x10000), None, 0).unwrap();
+            let frame::texture::Source::TitleMemory { tiled_bytes, .. } = info.source else { panic!() };
+            let tiled: Vec<u8> = (0..tiled_bytes).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+            let want = info.detile(&tiled).unwrap();
+            let (tw, count) = row_words(&info).expect("RGBA8 fits row_words");
+            let tb = be.d.buffer(tw.len() as u64 * 4, usage, true).unwrap();
+            unsafe { std::ptr::copy_nonoverlapping(tw.as_ptr().cast::<u8>(), tb.ptr, tw.len() * 4) };
+
+            // Split with odd 4-byte-aligned cuts to exercise both fast-path single-piece and mid-run straddles.
+            let cuts = [0u64, 4100, 16384, tiled_bytes / 2 + 12, (tiled_bytes * 3 / 4) & !3, tiled_bytes];
+            let mut piece_bufs = Vec::new();
+            let mut pieces = Vec::new();
+            for win in cuts.windows(2) {
+                let (s, e) = (win[0], win[1]);
+                if e <= s {
+                    continue;
+                }
+                let pad = 64u64;
+                let buf = be.d.buffer(pad + (e - s), usage, true).unwrap();
+                unsafe { std::ptr::copy_nonoverlapping(tiled.as_ptr().add(s as usize), buf.ptr.add(pad as usize), (e - s) as usize) };
+                pieces.push((s, e - s, buf.addr + pad));
+                piece_bufs.push(buf);
+            }
+            assert!(pieces_fit_u32_words(&pieces));
+            let mut pt_words = Vec::new();
+            encode_piece_table(&pieces, &mut pt_words);
+            let pb = be.d.buffer(pt_words.len() as u64 * 4, usage, true).unwrap();
+            unsafe { std::ptr::copy_nonoverlapping(pt_words.as_ptr().cast::<u8>(), pb.ptr, pt_words.len() * 4) };
+            let lin = be.d.buffer(want.len() as u64 + 4, usage, true).unwrap();
+            unsafe { std::ptr::write_bytes(lin.ptr, 0xCC, want.len()) };
+
+            let mut pc = [0u8; 32];
+            pc[..8].copy_from_slice(&pb.addr.to_le_bytes());
+            pc[8..16].copy_from_slice(&lin.addr.to_le_bytes());
+            pc[16..24].copy_from_slice(&tb.addr.to_le_bytes());
+            pc[24..28].copy_from_slice(&count.to_le_bytes());
+            let work = [FillWork {
+                dispatches: vec![(be.res.runs.rows_multi_pipe, pc, count)],
+                byte_copies: vec![],
+                lin: lin.buf,
+                image: vk::Image::null(),
+                regions: vec![],
+                pieces: std::sync::Arc::from([]),
+                lin_off: 0,
+                bytes: want.len() as u64,
+                partial: false,
+                sampled: true,
+            }];
+            be.d.one_shot(|cb| unsafe {
+                record_detile(&be.d, be.pipes.detile.1, cb, &work);
+                let b = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
+                be.d.dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[b], &[], &[]);
+            }).unwrap();
+            let got = unsafe { std::slice::from_raw_parts(lin.ptr, want.len()) };
+            assert_eq!(got, &want[..], "detile_rows_multi mismatch layout={layout:#x}");
+            for b in piece_bufs {
+                be.d.free_buf(b);
+            }
+            for b in [tb, pb, lin] {
+                be.d.free_buf(b);
+            }
+        }
+
+        // 2. Zero-copy flat-run slice dispatch (`rb_addr + i0 * 12`) + clipped boundary dispatch.
+        let desc = ResourceDesc { dimension: 3, alignment: 0, width: 256, height: 256, depth_or_array: 1, mips: 0, format: 61, samples: 1, quality: 0, layout: 0x105, flags: 0 };
+        let info = TextureInfo::build(TexKey::Object(2), desc, Some(0x10000), None, 0).unwrap();
+        let frame::texture::Source::TitleMemory { tiled_bytes, .. } = info.source else { panic!() };
+        let tiled: Vec<u8> = (0..tiled_bytes).map(|i| (i.wrapping_mul(1103515245) >> 9) as u8).collect();
+        let want = info.detile(&tiled).unwrap();
+        let (mut word_runs, byte_runs) = split_runs(info.detile_runs().unwrap());
+        word_runs.sort_unstable_by_key(|r| r[0]);
+        assert!(word_runs.windows(2).all(|w| w[0][0] + w[0][2] <= w[1][0]));
+        let wv: Vec<u32> = word_runs.iter().flat_map(|r| [r[0] as u32, r[1] as u32, r[2] as u32]).collect();
+        let rb = be.d.buffer(wv.len() as u64 * 4, usage, true).unwrap();
+        unsafe { std::ptr::copy_nonoverlapping(wv.as_ptr().cast::<u8>(), rb.ptr, wv.len() * 4) };
+        let lin = be.d.buffer(want.len() as u64 + 4, usage, true).unwrap();
+        unsafe { std::ptr::write_bytes(lin.ptr, 0xAA, want.len()) };
+
+        let cuts = [0u64, 4100, 16384, (tiled_bytes * 3 / 4) & !3, tiled_bytes];
+        let mut piece_bufs = Vec::new();
+        let mut dispatches = Vec::new();
+        let mut clipped_bufs = Vec::new();
+        let mut clipped = Vec::new();
+        let mut pieces = Vec::new();
+        for win in cuts.windows(2) {
+            let (s, e) = (win[0], win[1]);
+            let pad = 64u64;
+            let buf = be.d.buffer(pad + (e - s), usage, true).unwrap();
+            unsafe { std::ptr::copy_nonoverlapping(tiled.as_ptr().add(s as usize), buf.ptr.add(pad as usize), (e - s) as usize) };
+            let dev_addr = buf.addr + pad;
+            pieces.push((s, e - s, buf.buf));
+            piece_bufs.push(buf);
+            let (i0, i1) = split_disjoint_piece_runs(&word_runs, s, e, &mut clipped);
+            if i0 < i1 {
+                let mut pc = [0u8; 32];
+                pc[..8].copy_from_slice(&(dev_addr - s).to_le_bytes());
+                pc[8..16].copy_from_slice(&lin.addr.to_le_bytes());
+                pc[16..24].copy_from_slice(&(rb.addr + (i0 as u64) * 12).to_le_bytes());
+                pc[24..28].copy_from_slice(&((i1 - i0) as u32).to_le_bytes());
+                dispatches.push((be.pipes.detile.0, pc, (i1 - i0) as u32));
+            }
+            if !clipped.is_empty() {
+                let cb = be.d.buffer(clipped.len() as u64 * 4, usage, true).unwrap();
+                unsafe { std::ptr::copy_nonoverlapping(clipped.as_ptr().cast::<u8>(), cb.ptr, clipped.len() * 4) };
+                let mut pc = [0u8; 32];
+                pc[..8].copy_from_slice(&dev_addr.to_le_bytes());
+                pc[8..16].copy_from_slice(&lin.addr.to_le_bytes());
+                pc[16..24].copy_from_slice(&cb.addr.to_le_bytes());
+                pc[24..28].copy_from_slice(&((clipped.len() / 3) as u32).to_le_bytes());
+                dispatches.push((be.pipes.detile.0, pc, (clipped.len() / 3) as u32));
+                clipped_bufs.push(cb);
+            }
+        }
+        let mut byte_copies = Vec::new();
+        for [t, l, n] in byte_runs {
+            let &(s, _, buf) = pieces.iter().find(|&&(s, plen, _)| t >= s && t + n <= s + plen).expect("byte run in one piece");
+            byte_copies.push((buf, vk::BufferCopy { src_offset: 64 + (t - s), dst_offset: l, size: n }));
+        }
+        let work = [FillWork {
+            dispatches,
+            byte_copies,
+            lin: lin.buf,
+            image: vk::Image::null(),
+            regions: vec![],
+            pieces: std::sync::Arc::from([]),
+            lin_off: 0,
+            bytes: want.len() as u64,
+            partial: false,
+            sampled: true,
+        }];
+        be.d.one_shot(|cb| unsafe {
+            record_detile(&be.d, be.pipes.detile.1, cb, &work);
+            let b = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
+            be.d.dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[b], &[], &[]);
+        }).unwrap();
+        let got = unsafe { std::slice::from_raw_parts(lin.ptr, want.len()) };
+        assert_eq!(got, &want[..], "flat-run zero-copy multi-piece mismatch");
+        for b in piece_bufs.into_iter().chain(clipped_bufs) {
+            be.d.free_buf(b);
+        }
+        for b in [rb, lin] {
+            be.d.free_buf(b);
         }
         let _ = std::fs::remove_dir_all(&tmp);
     }

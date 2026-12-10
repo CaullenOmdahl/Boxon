@@ -306,13 +306,11 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
         let b = vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
             .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
-        self.cur_tape().push(Op::Barrier(
+        self.cur_tape().push(Op::MemBarrier(
             vk::PipelineStageFlags::ALL_COMMANDS,
             vk::PipelineStageFlags::ALL_COMMANDS,
             vk::DependencyFlags::empty(),
-            vec![b],
-            vec![],
-            vec![],
+            b,
         ));
     }
 

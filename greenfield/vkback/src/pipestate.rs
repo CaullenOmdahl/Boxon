@@ -302,9 +302,19 @@ impl DynSink for &crate::tape::Tape {
 
 impl DynSink for &mut crate::tape::TapeData {
     #[inline]
-    unsafe fn viewports(&mut self, _cb: vk::CommandBuffer, vp: &[vk::Viewport]) { self.push(crate::tape::Op::Viewports(vp.to_vec())); }
+    unsafe fn viewports(&mut self, _cb: vk::CommandBuffer, vp: &[vk::Viewport]) {
+        match vp {
+            [one] => self.push(crate::tape::Op::Viewport(*one)),
+            _ => self.push(crate::tape::Op::Viewports(vp.to_vec())),
+        }
+    }
     #[inline]
-    unsafe fn scissors(&mut self, _cb: vk::CommandBuffer, sc: &[vk::Rect2D]) { self.push(crate::tape::Op::Scissors(sc.to_vec())); }
+    unsafe fn scissors(&mut self, _cb: vk::CommandBuffer, sc: &[vk::Rect2D]) {
+        match sc {
+            [one] => self.push(crate::tape::Op::Scissor(*one)),
+            _ => self.push(crate::tape::Op::Scissors(sc.to_vec())),
+        }
+    }
     #[inline]
     unsafe fn stencil_ref(&mut self, _cb: vk::CommandBuffer, face: vk::StencilFaceFlags, r: u32) { self.push(crate::tape::Op::StencilReference(face, r)); }
     #[inline]

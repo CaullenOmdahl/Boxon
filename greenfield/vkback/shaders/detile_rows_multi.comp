@@ -1,0 +1,58 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+// Multi-piece row-factored GPU detile (#199): reads the same O(width + height) RowRuns table as
+// detile_rows.comp, resolving each run's tiled byte offset through a sorted piece table
+// [count, 0, (start, end, addr_lo, addr_hi)...] in run_ring so multi-piece and partial textures
+// never fall back to O(pixels) flat detile_runs() tables.
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint w[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Table { uint r[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Pieces { uint u[]; };
+layout(push_constant) uniform P { Pieces pieces; Words dst; Table table; uint count; } p;
+layout(local_size_x = 64) in;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.count) return;
+    uint rows_at = p.table.r[0], pat_at = p.table.r[1], nseg = p.table.r[2];
+    uint lo = 0u, hi = nseg;
+    while (hi - lo > 1u) {
+        uint mid = (lo + hi) >> 1u;
+        if (p.table.r[3u + 4u * mid] <= i) lo = mid; else hi = mid;
+    }
+    uint g = 3u + 4u * lo;
+    uint first = p.table.r[g], row0 = p.table.r[g + 1u], pat0 = p.table.r[g + 2u], runs = p.table.r[g + 3u];
+    uint local = i - first;
+    uint row = row0 + local / runs, k = pat0 + local % runs;
+    uint t_byte = p.table.r[rows_at + 2u * row] + p.table.r[pat_at + 3u * k];
+    uint l = (p.table.r[rows_at + 2u * row + 1u] + p.table.r[pat_at + 3u * k + 1u]) >> 2u;
+    uint n = p.table.r[pat_at + 3u * k + 2u] >> 2u;
+    uint np = p.pieces.u[0];
+    uint plo = 0u, phi = np;
+    while (phi - plo > 1u) {
+        uint mid = (plo + phi) >> 1u;
+        if (p.pieces.u[2u + 4u * mid] <= t_byte) plo = mid; else phi = mid;
+    }
+    uint pbase = 2u + 4u * plo;
+    uint pstart = p.pieces.u[pbase];
+    uint pend = p.pieces.u[pbase + 1u];
+    uint64_t paddr = uint64_t(p.pieces.u[pbase + 2u]) | (uint64_t(p.pieces.u[pbase + 3u]) << 32u);
+    if (t_byte < pend && n <= ((pend - t_byte) >> 2u)) {
+        Words src = Words(paddr);
+        uint tw = (t_byte - pstart) >> 2u;
+        for (uint c = 0u; c < n; c++) p.dst.w[l + c] = src.w[tw + c];
+    } else {
+        uint cur = plo;
+        for (uint c = 0u; c < n; c++) {
+            uint b = t_byte + (c << 2u);
+            while (cur + 1u < np && b >= pend) {
+                cur++;
+                pbase = 2u + 4u * cur;
+                pstart = p.pieces.u[pbase];
+                pend = p.pieces.u[pbase + 1u];
+                paddr = uint64_t(p.pieces.u[pbase + 2u]) | (uint64_t(p.pieces.u[pbase + 3u]) << 32u);
+            }
+            Words src = Words(paddr);
+            p.dst.w[l + c] = src.w[(b - pstart) >> 2u];
+        }
+    }
+}

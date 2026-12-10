@@ -566,6 +566,11 @@ impl Drop for VulkanBackend {
             self.d.dev.destroy_semaphore(self.timeline, None);
             self.d.dev.destroy_pipeline(self.pipes.clamp.0, None);
             self.d.dev.destroy_pipeline_layout(self.pipes.clamp.1, None);
+            for p in [self.res.runs.rows_pipe, self.res.runs.rows_multi_pipe] {
+                if p != vk::Pipeline::null() {
+                    self.d.dev.destroy_pipeline(p, None);
+                }
+            }
             if let Some(b) = self.pipes.clamp_rep.take() {
                 self.d.free_buf(b);
             }

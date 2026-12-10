@@ -395,6 +395,7 @@ impl VulkanBackend {
             self.d.dev.destroy_shader_module(m, None);
             self.pipes.detile = (p, pl2);
             self.res.runs.rows_pipe = self.make_detile_rows(pl2)?;
+            self.res.runs.rows_multi_pipe = self.make_detile_rows_multi(pl2)?;
         }
         self.pipes.rect_buf = Some(self.d.buffer(RECT_SLOTS * RECT_SLOT, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::VERTEX_BUFFER, false)?);
         self.desc.strides = Some(st);

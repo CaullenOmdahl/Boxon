@@ -28,7 +28,8 @@
 use crate::fx::HashMap;
 use ash::vk;
 use ash::vk::Handle;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, RefCell, UnsafeCell};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use umem::switches::{Kind, Switch};
@@ -81,13 +82,45 @@ pub struct Rendering {
     pub stencil: Option<vk::RenderingAttachmentInfo<'static>>,
 }
 
+/// Out-of-line storage for multi-element or buffer/image pipeline barriers so [`Op`] stays compact.
+#[derive(Clone)]
+pub struct BarrierOps {
+    pub src: vk::PipelineStageFlags,
+    pub dst: vk::PipelineStageFlags,
+    pub dep: vk::DependencyFlags,
+    pub mem: Vec<vk::MemoryBarrier<'static>>,
+    pub buf: Vec<vk::BufferMemoryBarrier<'static>>,
+    pub img: Vec<vk::ImageMemoryBarrier<'static>>,
+}
+
+/// Out-of-line storage for multi-element `DependencyInfo` barriers so [`Op`] stays compact.
+#[derive(Clone)]
+pub struct Barrier2Ops {
+    pub flags: vk::DependencyFlags,
+    pub mem: Vec<vk::MemoryBarrier2<'static>>,
+    pub buf: Vec<vk::BufferMemoryBarrier2<'static>>,
+    pub img: Vec<vk::ImageMemoryBarrier2<'static>>,
+}
+
+/// Out-of-line storage for multi-binding vertex buffer state so [`Op`] stays compact.
+#[derive(Clone)]
+pub struct VertexBuffersOps {
+    pub first: u32,
+    pub bufs: Vec<vk::Buffer>,
+    pub offsets: Vec<u64>,
+    pub sizes: Option<Vec<u64>>,
+    pub strides: Option<Vec<u64>>,
+}
+
 /// One recorded command, its arguments owned. Push constants and buffer updates keep their bytes
-/// in the tape's byte store (`at`, `len`), so the common draw needs no allocation of its own.
+/// in the tape's byte store (`at`, `len`), and single memory barriers / single viewports / single
+/// scissors store inline so common draws need zero extra heap allocations (`size_of::<Op>() <= 64`).
 #[derive(Clone)]
 pub enum Op {
-    Barrier(vk::PipelineStageFlags, vk::PipelineStageFlags, vk::DependencyFlags, Vec<vk::MemoryBarrier<'static>>, Vec<vk::BufferMemoryBarrier<'static>>, Vec<vk::ImageMemoryBarrier<'static>>),
+    MemBarrier(vk::PipelineStageFlags, vk::PipelineStageFlags, vk::DependencyFlags, vk::MemoryBarrier<'static>),
+    Barrier(Box<BarrierOps>),
     MemBarrier2(vk::MemoryBarrier2<'static>),
-    Barrier2(vk::DependencyFlags, Vec<vk::MemoryBarrier2<'static>>, Vec<vk::BufferMemoryBarrier2<'static>>, Vec<vk::ImageMemoryBarrier2<'static>>),
+    Barrier2(Box<Barrier2Ops>),
     CopyBuffer(vk::Buffer, vk::Buffer, Vec<vk::BufferCopy>),
     CopyBufferToImage(vk::Buffer, vk::Image, vk::ImageLayout, Vec<vk::BufferImageCopy>),
     CopyImageToBuffer(vk::Image, vk::ImageLayout, vk::Buffer, Vec<vk::BufferImageCopy>),
@@ -104,7 +137,7 @@ pub enum Op {
     /// vkback's two descriptor buffers, their offsets for sets 0 and 1 and the embedded samplers of set 2 (`bind_descriptors`).
     BindDescriptors(vk::PipelineBindPoint, vk::PipelineLayout, [vk::DeviceAddress; 2]),
     BindVertexBuffer { first: u32, buf: vk::Buffer, offset: u64, size: Option<u64>, stride: Option<u64> },
-    BindVertexBuffers { first: u32, bufs: Vec<vk::Buffer>, offsets: Vec<u64>, sizes: Option<Vec<u64>>, strides: Option<Vec<u64>> },
+    BindVertexBuffers(Box<VertexBuffersOps>),
     BindIndexBuffer(vk::Buffer, u64, vk::IndexType),
     BindIndexBuffer2(vk::Buffer, u64, u64, vk::IndexType),
     Draw(u32, u32, u32, u32),
@@ -120,7 +153,9 @@ pub enum Op {
     ResetQueryPool(vk::QueryPool, u32, u32),
     BeginQuery(vk::QueryPool, u32, vk::QueryControlFlags),
     EndQuery(vk::QueryPool, u32),
+    Viewport(vk::Viewport),
     Viewports(Vec<vk::Viewport>),
+    Scissor(vk::Rect2D),
     Scissors(Vec<vk::Rect2D>),
     StencilReference(vk::StencilFaceFlags, u32),
     StencilWriteMask(vk::StencilFaceFlags, u32),
@@ -132,6 +167,8 @@ pub enum Op {
     BeginLabel { at: u32, len: u32, color: [f32; 4] },
     EndLabel,
 }
+
+const _: () = assert!(std::mem::size_of::<Op>() <= 64);
 
 /// A command buffer's recorded commands.
 #[derive(Default)]
@@ -272,7 +309,7 @@ impl Store {
         for &cb in cbs.iter().filter(|c| is_virtual(**c)) {
             let id = cb.as_raw() & !TAG_MASK;
             // A tape that is gone was counted at its commands; its command buffer is left out (`resolve`).
-            data.push(Mutex::new(t.remove(&id)));
+            data.push(UnsafeCell::new(t.remove(&id)));
             ids.push(id);
         }
         if ids.is_empty() {
@@ -287,7 +324,8 @@ impl Store {
             out: (0..n).map(|_| AtomicU64::new(0)).collect(),
             next: AtomicUsize::new(0),
             rem: AtomicUsize::new(n),
-            left: Mutex::new(n),
+            waiters: AtomicUsize::new(0),
+            left: Mutex::new(()),
             cv: Condvar::new(),
             serial,
         })
@@ -303,6 +341,65 @@ impl Store {
     }
 }
 
+#[derive(Default)]
+struct QueueInner {
+    batches: VecDeque<(Arc<Batch>, usize)>,
+    waiting: usize,
+    closed: bool,
+}
+
+/// Shared work-stealing dispatch queue across all `vkback-rec` workers (#199).
+#[derive(Default)]
+struct TapeQueue {
+    inner: Mutex<QueueInner>,
+    cv: Condvar,
+}
+
+impl TapeQueue {
+    /// Pushes `batch` (carrying `n` tapes) and wakes at most `n.min(waiting)` idle workers.
+    fn push(&self, batch: Arc<Batch>, n: usize) {
+        let (wake_all, wake_n) = {
+            let mut g = umem::lockwait::lock(&self.inner).unwrap_or_else(|p| p.into_inner());
+            g.batches.push_back((batch, 0));
+            let need = n.min(g.waiting);
+            (need >= g.waiting && need > 1, need)
+        };
+        if wake_all {
+            self.cv.notify_all();
+        } else {
+            for _ in 0..wake_n {
+                self.cv.notify_one();
+            }
+        }
+    }
+
+    /// Blocks until either an exclusive `(batch, index)` pair is available or the queue is closed.
+    fn pop(&self) -> Option<(Arc<Batch>, usize)> {
+        let mut g = umem::lockwait::lock(&self.inner).unwrap_or_else(|p| p.into_inner());
+        while g.batches.is_empty() && !g.closed {
+            g.waiting += 1;
+            g = self.cv.wait(g).unwrap_or_else(|p| p.into_inner());
+            g.waiting -= 1;
+        }
+        let front = g.batches.front_mut()?;
+        let i = front.1;
+        front.1 += 1;
+        if front.1 >= front.0.tapes.len() {
+            Some((g.batches.pop_front().unwrap().0, i))
+        } else {
+            Some((front.0.clone(), i))
+        }
+    }
+
+    /// Signals all workers to drain remaining batches and exit.
+    fn close(&self) {
+        let mut g = umem::lockwait::lock(&self.inner).unwrap_or_else(|p| p.into_inner());
+        g.closed = true;
+        drop(g);
+        self.cv.notify_all();
+    }
+}
+
 /// The renderer's side: virtual command buffers, their tapes, the workers.
 pub struct Tape {
     pub f: Arc<Fns>,
@@ -312,7 +409,8 @@ pub struct Tape {
     pub store: Store,
     /// Whether the current list's command buffers are virtual (set at its start, `taping`).
     pub list_taping: Cell<bool>,
-    workers: RefCell<Vec<(std::sync::mpsc::Sender<Arc<Batch>>, std::thread::JoinHandle<()>)>>,
+    queue: Arc<TapeQueue>,
+    workers: RefCell<Vec<std::thread::JoinHandle<()>>>,
     /// Replays on the renderer when no worker thread could be started (deliberate fallback).
     fallback: RefCell<Option<WorkerState>>,
     /// Batches handed to the workers whose command buffers are not submitted yet (`flush_held`).
@@ -328,7 +426,7 @@ pub struct Tape {
 
 impl Tape {
     pub fn new(f: Fns, pool: vk::CommandPool, family: u32) -> Tape {
-        Tape { f: Arc::new(f), pool, family, store: Store::default(), list_taping: Cell::new(false), workers: Default::default(), fallback: Default::default(), pending: Default::default(), failed: Default::default(), ledger: Default::default(), desc: Default::default() }
+        Tape { f: Arc::new(f), pool, family, store: Store::default(), list_taping: Cell::new(false), queue: Arc::new(TapeQueue::default()), workers: Default::default(), fallback: Default::default(), pending: Default::default(), failed: Default::default(), ledger: Default::default(), desc: Default::default() }
     }
 
     fn push(&self, cb: vk::CommandBuffer, op: Op) {
@@ -369,28 +467,29 @@ impl Tape {
     }
 
     /// At an Execute's submit (after `bump_serial`): hands the tapes of the virtual command buffers in
-    /// `cbs` to the workers, to be in Vulkan once the batch's `wait` returns. None when `cbs` has none.
+    /// `cbs` to the shared work-stealing worker pool, to be in Vulkan once `wait` returns.
     pub fn take(&self, cbs: &[vk::CommandBuffer], serial: u64, timeline: vk::Semaphore) -> Option<Arc<Batch>> {
         let b = Arc::new(self.store.batch(cbs, serial)?);
         let n = b.tapes.len();
         let want = (REC_THREADS.get() as usize).clamp(1, MAX_THREADS);
         let mut w = self.workers.borrow_mut();
         while w.len() < want {
-            let (tx, rx) = std::sync::mpsc::channel::<Arc<Batch>>();
-            let (f, family, failed) = (self.f.clone(), self.family, self.failed.clone());
+            let (f, family, q, failed) = (self.f.clone(), self.family, self.queue.clone(), self.failed.clone());
             let k = w.len();
-            match std::thread::Builder::new().name(format!("vkback-rec{k}")).spawn(move || worker(&f, family, timeline, &rx, &failed)) {
-                Ok(h) => w.push((tx, h)),
+            match std::thread::Builder::new().name(format!("vkback-rec{k}")).spawn(move || worker(&f, family, timeline, &q, &failed)) {
+                Ok(h) => w.push(h),
                 Err(_) => break,
             }
         }
-        // Every worker of the current count takes tapes from the batch until none is left.
-        let sent = w.iter().take(want.min(n)).filter(|(tx, _)| tx.send(b.clone()).is_ok()).count();
-        if sent == 0 {
+        // INVARIANT (#199): Shared work-stealing TapeQueue prevents 1..7-tape batches from pinning to
+        // worker 0 while idle workers sleep, and exact wakeup counts avoid thundering-herd futex churn.
+        if w.is_empty() {
             let mut fb = self.fallback.borrow_mut();
             let st = fb.get_or_insert_with(|| WorkerState { pool: make_pool(&self.f.dev, self.family), free: vec![], inflight: Default::default() });
             st.retire(&self.f, timeline);
-            st.run(&b, &self.failed, |t, st| st.record(&self.f, t));
+            st.run(&b, &self.failed, |t, st| st.record(&self.f, timeline, t));
+        } else {
+            self.queue.push(b.clone(), n);
         }
         Some(b)
     }
@@ -404,8 +503,8 @@ impl Tape {
 
     /// Ends the workers (each destroys its pool); the device must be idle.
     pub fn shutdown(&self) {
-        for (tx, h) in self.workers.borrow_mut().drain(..) {
-            drop(tx);
+        self.queue.close();
+        for h in self.workers.borrow_mut().drain(..) {
             let _ = h.join();
         }
         if let Some(st) = self.fallback.borrow_mut().take() {
@@ -418,25 +517,56 @@ impl Tape {
 pub struct Batch {
     /// (tape id, index) sorted by id, for `resolve`.
     order: Vec<(u64, usize)>,
-    tapes: Vec<Mutex<Option<TapeData>>>,
+    /// Each slot is exclusively claimed at most once via `TapeQueue` or `next`.
+    tapes: Vec<UnsafeCell<Option<TapeData>>>,
     out: Vec<AtomicU64>,
     next: AtomicUsize,
     rem: AtomicUsize,
-    left: Mutex<usize>,
+    waiters: AtomicUsize,
+    left: Mutex<()>,
     cv: Condvar,
     serial: u64,
 }
 
+// SAFETY: Every `tapes[i]` slot is claimed at most once by a single thread; completion is
+// published through `out[i]` (`Release`) and `rem` (`SeqCst`).
+unsafe impl Sync for Batch {}
+
 impl Batch {
-    /// Until every tape is in a real command buffer.
+    /// Claims and takes ownership of tape `i`.
+    ///
+    /// # Safety
+    /// Caller must hold the exclusive claim on `i` for this batch.
+    unsafe fn take_tape(&self, i: usize) -> Option<TapeData> {
+        unsafe { (*self.tapes[i].get()).take() }
+    }
+
+    /// Publishes the replayed command buffer for slot `i` and wakes waiters only when `waiters > 0`.
+    fn finish_one(&self, i: usize, cb: Option<vk::CommandBuffer>) {
+        self.out[i].store(cb.map_or(0, |c| c.as_raw()), Ordering::Release);
+        if self.rem.fetch_sub(1, Ordering::SeqCst) == 1 && self.waiters.load(Ordering::SeqCst) > 0 {
+            let _l = umem::lockwait::lock(&self.left).unwrap_or_else(|p| p.into_inner());
+            self.cv.notify_all();
+        }
+    }
+
+    /// Waits until every tape is recorded into a real command buffer.
     pub fn wait(&self) {
         if self.rem.load(Ordering::Acquire) == 0 {
             return;
         }
+        for _ in 0..64 {
+            std::hint::spin_loop();
+            if self.rem.load(Ordering::Acquire) == 0 {
+                return;
+            }
+        }
         let mut l = umem::lockwait::lock(&self.left).unwrap_or_else(|p| p.into_inner());
-        while *l > 0 {
+        self.waiters.fetch_add(1, Ordering::SeqCst);
+        while self.rem.load(Ordering::SeqCst) > 0 {
             l = self.cv.wait(l).unwrap_or_else(|p| p.into_inner());
         }
+        self.waiters.fetch_sub(1, Ordering::Relaxed);
     }
 
     /// The real command buffer of a virtual one of this batch (after `wait`); None if it is not
@@ -486,38 +616,56 @@ struct WorkerState {
 }
 
 impl WorkerState {
-    /// Takes tapes of `b` until none is left, each into a command buffer by `rec`.
+    fn alloc_cbs(&mut self, dev: &ash::Device, count: u32) {
+        if self.pool == vk::CommandPool::null() || count == 0 {
+            return;
+        }
+        if let Ok(cbs) = unsafe { dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(count)) } {
+            self.free.extend(cbs);
+        } else if count > 1 {
+            if let Ok(cbs) = unsafe { dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(1)) } {
+                self.free.extend(cbs);
+            }
+        }
+    }
+
+    /// Replays one exclusively claimed tape `i` of `b` and signals completion before dropping `TapeData`.
+    fn run_one(&mut self, b: &Batch, i: usize, failed: &AtomicU64, mut rec: impl FnMut(&TapeData, &mut Self) -> Option<vk::CommandBuffer>) {
+        // SAFETY: Index `i` was exclusively claimed by this worker via `TapeQueue` or `b.next`.
+        let t = unsafe { b.take_tape(i) };
+        let cb = t.as_ref().and_then(|t| rec(t, self));
+        if cb.is_none() {
+            failed.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(cb) = cb {
+            self.inflight.push_back((b.serial, cb));
+        }
+        // INVARIANT (#199): Publish `finish_one` (`rem` / `cv`) before dropping `TapeData` so heap
+        // deallocation stays off `vkback-submit`'s wake path.
+        b.finish_one(i, cb);
+        drop(t);
+    }
+
+    /// Drains all remaining tapes of `b` via `b.next` (fallback/unit-test path), each via `rec`.
     fn run(&mut self, b: &Batch, failed: &AtomicU64, mut rec: impl FnMut(&TapeData, &mut Self) -> Option<vk::CommandBuffer>) {
         loop {
             let i = b.next.fetch_add(1, Ordering::Relaxed);
             if i >= b.tapes.len() {
                 return;
             }
-            let t = b.tapes[i].lock().unwrap_or_else(|p| p.into_inner()).take();
-            let cb = t.as_ref().and_then(|t| rec(t, self));
-            if cb.is_none() {
-                failed.fetch_add(1, Ordering::Relaxed);
-            }
-            if let Some(cb) = cb {
-                self.inflight.push_back((b.serial, cb));
-            }
-            b.out[i].store(cb.map_or(0, |c| c.as_raw()), Ordering::Release);
-            if b.rem.fetch_sub(1, Ordering::AcqRel) == 1 {
-                let mut l = umem::lockwait::lock(&b.left).unwrap_or_else(|p| p.into_inner());
-                *l = 0;
-                b.cv.notify_all();
-            }
-            // INVARIANT (#199): Signal b.rem / b.cv before dropping TapeData so heap deallocation stays off vkback-submit's wake path.
-            drop(t);
+            self.run_one(b, i, failed, &mut rec);
         }
     }
 
-    fn record(&mut self, f: &Fns, t: &TapeData) -> Option<vk::CommandBuffer> {
+    fn record(&mut self, f: &Fns, timeline: vk::Semaphore, t: &TapeData) -> Option<vk::CommandBuffer> {
         unsafe {
-            let cb = match self.free.pop() {
-                Some(c) => c,
-                None => f.dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(1)).ok()?[0],
-            };
+            if self.free.is_empty() {
+                self.retire(f, timeline);
+            }
+            if self.free.is_empty() {
+                self.alloc_cbs(&f.dev, 8);
+            }
+            let cb = self.free.pop()?;
             if f.dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).is_err() {
                 self.free.push(cb);
                 return None;
@@ -535,7 +683,7 @@ impl WorkerState {
 
     /// Command buffers of submissions the GPU has finished go back to `free`.
     fn retire(&mut self, f: &Fns, timeline: vk::Semaphore) {
-        if !self.free.is_empty() && self.inflight.len() < 16 {
+        if (!self.free.is_empty() && self.inflight.len() < 16) || timeline == vk::Semaphore::null() {
             return;
         }
         let done = unsafe { f.dev.get_semaphore_counter_value(timeline) }.unwrap_or(0);
@@ -546,15 +694,24 @@ impl WorkerState {
     }
 }
 
-fn worker(f: &Fns, family: u32, timeline: vk::Semaphore, rx: &std::sync::mpsc::Receiver<Arc<Batch>>, failed: &AtomicU64) {
+fn worker(f: &Fns, family: u32, timeline: vk::Semaphore, q: &TapeQueue, failed: &AtomicU64) {
+    crate::submit::boost_thread_priority();
     let mut st = WorkerState { pool: make_pool(&f.dev, family), free: vec![], inflight: Default::default() };
-    while let Ok(b) = rx.recv() {
-        st.retire(f, timeline);
+    if st.pool != vk::CommandPool::null() {
+        st.alloc_cbs(&f.dev, 16);
+    }
+    while let Some((b, i)) = q.pop() {
         if st.pool == vk::CommandPool::null() {
             // No pool: every tape of the batch fails (counted), so the batch still completes.
             st.pool = make_pool(&f.dev, family);
+            if st.pool != vk::CommandPool::null() {
+                st.alloc_cbs(&f.dev, 16);
+            }
         }
-        st.run(&b, failed, |t, st| st.record(f, t));
+        if st.inflight.len() >= 64 {
+            st.retire(f, timeline);
+        }
+        st.run_one(&b, i, failed, |t, st| st.record(f, timeline, t));
     }
     // The backend is going (device idle): the pool and its command buffers with it.
     if st.pool != vk::CommandPool::null() {
@@ -570,9 +727,10 @@ pub unsafe fn replay(f: &Fns, cb: vk::CommandBuffer, op: &Op, bytes: &[u8]) {
     let d = &f.dev;
     unsafe {
         match op {
-            Op::Barrier(s, t, dep, m, b, i) => d.cmd_pipeline_barrier(cb, *s, *t, *dep, m, b, i),
+            Op::MemBarrier(s, t, dep, m) => d.cmd_pipeline_barrier(cb, *s, *t, *dep, std::slice::from_ref(m), &[], &[]),
+            Op::Barrier(b) => d.cmd_pipeline_barrier(cb, b.src, b.dst, b.dep, &b.mem, &b.buf, &b.img),
             Op::MemBarrier2(m) => d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(m))),
-            Op::Barrier2(flags, m, b, i) => d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().dependency_flags(*flags).memory_barriers(m).buffer_memory_barriers(b).image_memory_barriers(i)),
+            Op::Barrier2(b) => d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().dependency_flags(b.flags).memory_barriers(&b.mem).buffer_memory_barriers(&b.buf).image_memory_barriers(&b.img)),
             Op::CopyBuffer(s, t, r) => d.cmd_copy_buffer(cb, *s, *t, r),
             Op::CopyBufferToImage(s, i, l, r) => d.cmd_copy_buffer_to_image(cb, *s, *i, *l, r),
             Op::CopyImageToBuffer(i, l, s, r) => d.cmd_copy_image_to_buffer(cb, *i, *l, *s, r),
@@ -606,7 +764,7 @@ pub unsafe fn replay(f: &Fns, cb: vk::CommandBuffer, op: &Op, bytes: &[u8]) {
                 f.dbx.cmd_bind_descriptor_buffer_embedded_samplers(cb, *bp, *layout, 2);
             }
             Op::BindVertexBuffer { first, buf, offset, size, stride } => d.cmd_bind_vertex_buffers2(cb, *first, &[*buf], &[*offset], size.as_ref().map(std::slice::from_ref), stride.as_ref().map(std::slice::from_ref)),
-            Op::BindVertexBuffers { first, bufs, offsets, sizes, strides } => d.cmd_bind_vertex_buffers2(cb, *first, bufs, offsets, sizes.as_deref(), strides.as_deref()),
+            Op::BindVertexBuffers(v) => d.cmd_bind_vertex_buffers2(cb, v.first, &v.bufs, &v.offsets, v.sizes.as_deref(), v.strides.as_deref()),
             Op::BindIndexBuffer(b, o, t) => d.cmd_bind_index_buffer(cb, *b, *o, *t),
             Op::BindIndexBuffer2(b, o, s, t) => match f.m5.as_ref() {
                 Some(m5) => m5.cmd_bind_index_buffer2(cb, *b, *o, *s, *t),
@@ -625,7 +783,9 @@ pub unsafe fn replay(f: &Fns, cb: vk::CommandBuffer, op: &Op, bytes: &[u8]) {
             Op::ResetQueryPool(p, a, n) => d.cmd_reset_query_pool(cb, *p, *a, *n),
             Op::BeginQuery(p, q, fl) => d.cmd_begin_query(cb, *p, *q, *fl),
             Op::EndQuery(p, q) => d.cmd_end_query(cb, *p, *q),
+            Op::Viewport(v) => d.cmd_set_viewport_with_count(cb, std::slice::from_ref(v)),
             Op::Viewports(v) => d.cmd_set_viewport_with_count(cb, v),
+            Op::Scissor(s) => d.cmd_set_scissor_with_count(cb, std::slice::from_ref(s)),
             Op::Scissors(s) => d.cmd_set_scissor_with_count(cb, s),
             Op::StencilReference(fm, r) => d.cmd_set_stencil_reference(cb, *fm, *r),
             Op::StencilWriteMask(fm, m) => d.cmd_set_stencil_write_mask(cb, *fm, *m),
@@ -667,7 +827,10 @@ macro_rules! direct_or_tape {
 #[allow(clippy::too_many_arguments, clippy::missing_safety_doc)]
 impl Tape {
     pub unsafe fn cmd_pipeline_barrier(&self, cb: vk::CommandBuffer, s: vk::PipelineStageFlags, t: vk::PipelineStageFlags, dep: vk::DependencyFlags, m: &[vk::MemoryBarrier<'_>], b: &[vk::BufferMemoryBarrier<'_>], i: &[vk::ImageMemoryBarrier<'_>]) {
-        direct_or_tape!(self, cb, self.f.dev.cmd_pipeline_barrier(cb, s, t, dep, m, b, i), Op::Barrier(s, t, dep, own_all!(MemoryBarrier, m), own_all!(BufferMemoryBarrier, b), own_all!(ImageMemoryBarrier, i)))
+        direct_or_tape!(self, cb, self.f.dev.cmd_pipeline_barrier(cb, s, t, dep, m, b, i), match m {
+            [one] if b.is_empty() && i.is_empty() => Op::MemBarrier(s, t, dep, own!(MemoryBarrier, one)),
+            _ => Op::Barrier(Box::new(BarrierOps { src: s, dst: t, dep, mem: own_all!(MemoryBarrier, m), buf: own_all!(BufferMemoryBarrier, b), img: own_all!(ImageMemoryBarrier, i) })),
+        })
     }
     pub unsafe fn cmd_pipeline_barrier2(&self, cb: vk::CommandBuffer, di: &vk::DependencyInfo<'_>) {
         direct_or_tape!(self, cb, self.f.dev.cmd_pipeline_barrier2(cb, di), {
@@ -683,7 +846,7 @@ impl Tape {
                 let m: &[vk::MemoryBarrier2] = if di.memory_barrier_count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(di.p_memory_barriers, di.memory_barrier_count as usize) } };
                 let b: &[vk::BufferMemoryBarrier2] = if di.buffer_memory_barrier_count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(di.p_buffer_memory_barriers, di.buffer_memory_barrier_count as usize) } };
                 let i: &[vk::ImageMemoryBarrier2] = if di.image_memory_barrier_count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(di.p_image_memory_barriers, di.image_memory_barrier_count as usize) } };
-                Op::Barrier2(di.dependency_flags, own_all!(MemoryBarrier2, m), own_all!(BufferMemoryBarrier2, b), own_all!(ImageMemoryBarrier2, i))
+                Op::Barrier2(Box::new(Barrier2Ops { flags: di.dependency_flags, mem: own_all!(MemoryBarrier2, m), buf: own_all!(BufferMemoryBarrier2, b), img: own_all!(ImageMemoryBarrier2, i) }))
             }
         })
     }
@@ -753,7 +916,7 @@ impl Tape {
     pub unsafe fn cmd_bind_vertex_buffers2(&self, cb: vk::CommandBuffer, first: u32, bufs: &[vk::Buffer], offsets: &[u64], sizes: Option<&[u64]>, strides: Option<&[u64]>) {
         direct_or_tape!(self, cb, self.f.dev.cmd_bind_vertex_buffers2(cb, first, bufs, offsets, sizes, strides), match (bufs, offsets) {
             ([buf], [offset]) if sizes.is_none_or(|s| s.len() == 1) && strides.is_none_or(|s| s.len() == 1) => Op::BindVertexBuffer { first, buf: *buf, offset: *offset, size: sizes.map(|s| s[0]), stride: strides.map(|s| s[0]) },
-            _ => Op::BindVertexBuffers { first, bufs: bufs.to_vec(), offsets: offsets.to_vec(), sizes: sizes.map(<[u64]>::to_vec), strides: strides.map(<[u64]>::to_vec) },
+            _ => Op::BindVertexBuffers(Box::new(VertexBuffersOps { first, bufs: bufs.to_vec(), offsets: offsets.to_vec(), sizes: sizes.map(<[u64]>::to_vec), strides: strides.map(<[u64]>::to_vec) })),
         })
     }
     pub unsafe fn cmd_bind_index_buffer(&self, cb: vk::CommandBuffer, b: vk::Buffer, o: u64, t: vk::IndexType) {
@@ -803,10 +966,16 @@ impl Tape {
         direct_or_tape!(self, cb, self.f.dev.cmd_end_query(cb, p, q), Op::EndQuery(p, q))
     }
     pub unsafe fn cmd_set_viewport_with_count(&self, cb: vk::CommandBuffer, v: &[vk::Viewport]) {
-        direct_or_tape!(self, cb, self.f.dev.cmd_set_viewport_with_count(cb, v), Op::Viewports(v.to_vec()))
+        direct_or_tape!(self, cb, self.f.dev.cmd_set_viewport_with_count(cb, v), match v {
+            [one] => Op::Viewport(*one),
+            _ => Op::Viewports(v.to_vec()),
+        })
     }
     pub unsafe fn cmd_set_scissor_with_count(&self, cb: vk::CommandBuffer, s: &[vk::Rect2D]) {
-        direct_or_tape!(self, cb, self.f.dev.cmd_set_scissor_with_count(cb, s), Op::Scissors(s.to_vec()))
+        direct_or_tape!(self, cb, self.f.dev.cmd_set_scissor_with_count(cb, s), match s {
+            [one] => Op::Scissor(*one),
+            _ => Op::Scissors(s.to_vec()),
+        })
     }
     pub unsafe fn cmd_set_stencil_reference(&self, cb: vk::CommandBuffer, fm: vk::StencilFaceFlags, r: u32) {
         direct_or_tape!(self, cb, self.f.dev.cmd_set_stencil_reference(cb, fm, r), Op::StencilReference(fm, r))
@@ -875,7 +1044,7 @@ mod tests {
         assert!(matches!(ops[1], Op::Push { at: 0, len: 4, .. }));
         assert!(matches!(ops[2], Op::Draw(3, 1, 0, 0)));
         let b = s.batch(&[cb], 7).unwrap();
-        let t = b.tapes[0].lock().unwrap().take().unwrap();
+        let t = unsafe { b.take_tape(0) }.unwrap();
         assert_eq!(t.bytes, [1, 2, 3, 4]);
         assert_eq!(s.stats.get(), [1, 3, 0]);
     }
@@ -888,7 +1057,7 @@ mod tests {
         s.clear();
         s.push(cb, Op::CopyBuffer(buf(1), buf(2), vec![]));
         assert_eq!(s.stats.get()[2], 1);
-        assert!(s.batch(&[cb], 1).unwrap().tapes[0].lock().unwrap().is_none());
+        assert!(unsafe { s.batch(&[cb], 1).unwrap().take_tape(0) }.is_none());
     }
 
     /// Several workers replay one batch in any order; the submission keeps the serial order of the
@@ -940,5 +1109,91 @@ mod tests {
         let v = s.open();
         let r = vk::CommandBuffer::from_raw(0x7f00_0000_1000);
         assert_eq!(real(&[v, r]), [r]);
+    }
+
+    #[test]
+    fn tape_op_size_stays_compact() {
+        assert!(std::mem::size_of::<Op>() <= 64, "Op grew past 64 bytes: {}", std::mem::size_of::<Op>());
+        let mut td = TapeData::default();
+        td.push(Op::MemBarrier(
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::DependencyFlags::empty(),
+            vk::MemoryBarrier::default(),
+        ));
+        td.push(Op::Viewport(vk::Viewport { x: 0.0, y: 0.0, width: 1920.0, height: 1080.0, min_depth: 0.0, max_depth: 1.0 }));
+        td.push(Op::Scissor(vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: 1920, height: 1080 } }));
+        assert!(matches!(td.ops[0], Op::MemBarrier(..)));
+        assert!(matches!(td.ops[1], Op::Viewport(_)));
+        assert!(matches!(td.ops[2], Op::Scissor(_)));
+    }
+
+    #[test]
+    fn shared_queue_steals_small_batches_while_worker_zero_blocked() {
+        use std::sync::Barrier;
+
+        let s = Store::default();
+        let q = Arc::new(TapeQueue::default());
+        let failed = Arc::new(AtomicU64::new(0));
+        let slow_enter = Arc::new(Barrier::new(2));
+        let slow_release = Arc::new(Barrier::new(2));
+
+        let mut workers = Vec::new();
+        for wid in 0..4usize {
+            let (q, failed, slow_enter, slow_release) = (q.clone(), failed.clone(), slow_enter.clone(), slow_release.clone());
+            workers.push(std::thread::spawn(move || {
+                let mut st = WorkerState { pool: vk::CommandPool::null(), free: vec![], inflight: Default::default() };
+                while let Some((b, i)) = q.pop() {
+                    st.run_one(&b, i, &failed, |t, _| match t.ops[0] {
+                        Op::Dispatch(x, ..) if x == 999 => {
+                            let _ = wid;
+                            slow_enter.wait();
+                            slow_release.wait();
+                            Some(vk::CommandBuffer::from_raw(0x9999))
+                        }
+                        Op::Dispatch(x, ..) => Some(vk::CommandBuffer::from_raw(0x3000 + u64::from(x))),
+                        _ => None,
+                    });
+                }
+            }));
+        }
+
+        // Wait until workers enter `q.waiting` before pushing the slow batch.
+        while umem::lockwait::lock(&q.inner).unwrap().waiting < 4 {
+            std::thread::yield_now();
+        }
+        let slow_cb = s.open();
+        s.push(slow_cb, Op::Dispatch(999, 0, 0));
+        let slow_batch = Arc::new(s.batch(&[slow_cb], 1).unwrap());
+        q.push(slow_batch.clone(), 1);
+        // Pin one worker inside the slow batch while workers 1..3 stay available.
+        slow_enter.wait();
+
+        // Push 16 single-tape batches; all 16 must finish even though 1 worker is completely blocked.
+        let mut fast = Vec::new();
+        for k in 0..16u32 {
+            let cb = s.open();
+            s.push(cb, Op::Dispatch(k, 0, 0));
+            let b = Arc::new(s.batch(&[cb], u64::from(k) + 2).unwrap());
+            q.push(b.clone(), 1);
+            fast.push((cb, b, k));
+        }
+        for (cb, b, k) in &fast {
+            let mut list = vec![*cb];
+            resolve(&mut list, std::slice::from_ref(b));
+            assert_eq!(list.len(), 1);
+            assert_eq!(list[0].as_raw(), 0x3000 + u64::from(*k));
+        }
+
+        // Unblock the slow worker and verify clean shutdown.
+        slow_release.wait();
+        let mut slow_list = vec![slow_cb];
+        resolve(&mut slow_list, std::slice::from_ref(&slow_batch));
+        assert_eq!(slow_list[0].as_raw(), 0x9999);
+        q.close();
+        for w in workers {
+            w.join().unwrap();
+        }
+        assert_eq!(failed.load(Ordering::Relaxed), 0);
     }
 }
