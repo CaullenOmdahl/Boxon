@@ -356,6 +356,15 @@ impl Backend for PassBuilder<'_> {
             p.reads.insert(Res::Obj(count));
         }
     }
+    fn clear_uav(&mut self, u: &UavRef, _v: [u32; 4], _f: bool, _r: &[Rect]) {
+        let p = self.pass(PassKind::Clear);
+        p.clears += 1;
+        if let Resolved::View(View::Unordered { resource, .. }) = &u.resolved {
+            p.writes.insert(Res::Obj(*resource));
+        } else if u.resource != 0 {
+            p.writes.insert(Res::Obj(u.resource));
+        }
+    }
     fn clear_rtv(&mut self, t: TargetRef, _c: [f32; 4], _r: &[Rect]) {
         let p = self.pass(PassKind::Clear);
         p.clears += 1;

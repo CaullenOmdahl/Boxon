@@ -1159,6 +1159,22 @@ impl Live {
         }
     }
 
+    /// The unordered access view a UAV clear names: the slot's `words` as the call carried them,
+    /// resolved through the view table now (as a dispatch's slot reads are), with the view's
+    /// resources made known to the backend.
+    // INVARIANT (#213): a clear resolves the words it carries, never the slot's current content.
+    fn uav(&mut self, handle: u64, words: Option<[u32; 3]>, resource: u64, seq: u64) -> UavRef {
+        let words = words.unwrap_or([0; 3]);
+        let resolved = if handle == 0 || words == [0; 3] { Resolved::NotAView(0) } else { self.resolve(words) };
+        self.obj(resource, seq);
+        if let Resolved::View(v) = &resolved {
+            for r in v.resource_pair() {
+                self.obj(r, seq);
+            }
+        }
+        UavRef { handle, words, resource, resolved }
+    }
+
     /// Runs `cl`'s calls in the order of `picks` (index, with its slot reads): a whole list, or
     /// a part of a cut one (`Cut::picks`).
     fn run_list(&mut self, list: u64, cl: &ClosedList, picks: impl Iterator<Item = (usize, bool)>) {

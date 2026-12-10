@@ -69,6 +69,10 @@ pub enum Call<'a> {
     Targets { count: u32, handles: Vec<u64>, single: bool, depth: Option<u64> },
     ClearDsv { handle: u64, flags: u32, depth: f32, stencil: u8, rects: Vec<Rect> },
     ClearRtv { handle: u64, color: [f32; 4], rects: Vec<Rect> },
+    /// `ClearUnorderedAccessView{Uint,Float}`: the descriptor handle named, the slot's three words
+    /// at the call (`None`: the handle was null), the resource object (0 for a placed view) and
+    /// the four values (`float`: their bits are `f32`s).
+    ClearUav { float: bool, handle: u64, words: Option<[u32; 3]>, resource: Obj, values: [u32; 4], rects: Vec<Rect> },
     /// `args` and `count` are resource objects, not addresses.
     ExecuteIndirect { signature: Obj, max: u32, args: Obj, offset: u64, count: Obj, count_offset: u64 },
     CopyMemory { dst: u64, src: u64, len: u64, flags: u32 },
@@ -312,6 +316,15 @@ pub fn decode_call<'a>(entry: u16, this: u64, args: &'a [u8]) -> Result<CallRec<
             let color = [f32_at(c, 0), f32_at(c, 4), f32_at(c, 8), f32_at(c, 12)];
             let _n = a.u32();
             Call::ClearRtv { handle, color, rects: rects(a.bytes()) }
+        }
+        ClearUavUint | ClearUavFloat => {
+            let handle = a.u64();
+            let words = a.bytes().filter(|b| b.len() >= 12).map(|b| [u32_at(b, 0), u32_at(b, 4), u32_at(b, 8)]);
+            let resource = a.u64();
+            let v = a.bytes().unwrap_or(&[]);
+            let values = [u32_at(v, 0), u32_at(v, 4), u32_at(v, 8), u32_at(v, 12)];
+            let _n = a.u32();
+            Call::ClearUav { float: e == ClearUavFloat, handle, words, resource, values, rects: rects(a.bytes()) }
         }
         ExecuteIndirect => Call::ExecuteIndirect {
             signature: a.u64(),
@@ -628,5 +641,49 @@ mod pipeline_builder_tests {
             Call::RtasCopy { cmd_list: 0x5555, dst_va: 0x6666, src_va: 0x7777, mode: 2 }
         );
         assert_eq!(rc.leftover, 0);
+    }
+}
+
+#[cfg(test)]
+mod clear_uav_tests {
+    use super::*;
+
+    fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
+        out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        out.extend_from_slice(b);
+    }
+
+    /// The wire boxon-gpu-vk `list.rs` `clear_uav` records: handle, slot words, resource, values, count, rects.
+    fn wire(words: Option<[u32; 3]>, values: [u32; 4], rects: &[[i32; 4]]) -> Vec<u8> {
+        let mut a = 0x7000u64.to_le_bytes().to_vec();
+        match words {
+            Some(w) => put_bytes(&mut a, &w.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>()),
+            None => a.extend_from_slice(&u32::MAX.to_le_bytes()),
+        }
+        a.extend_from_slice(&0x55u64.to_le_bytes());
+        put_bytes(&mut a, &values.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>());
+        a.extend_from_slice(&(rects.len() as u32).to_le_bytes());
+        if rects.is_empty() {
+            a.extend_from_slice(&u32::MAX.to_le_bytes());
+        } else {
+            put_bytes(&mut a, &rects.iter().flatten().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>());
+        }
+        a
+    }
+
+    #[test]
+    fn reads_both_clears_with_and_without_rects() {
+        let v = [1, 2, 3, 0x3f80_0000];
+        for (entry, float) in [(Entry::ClearUavUint, false), (Entry::ClearUavFloat, true)] {
+            let w = wire(Some([9, 8, 7]), v, &[]);
+            let r = decode_call(entry as u16, 0, &w).unwrap();
+            assert_eq!(r.call, Call::ClearUav { float, handle: 0x7000, words: Some([9, 8, 7]), resource: 0x55, values: v, rects: vec![] });
+            assert_eq!(r.leftover, 0);
+            let w = wire(None, v, &[[0, 1, 4, 5], [2, 2, 3, 3]]);
+            let r = decode_call(entry as u16, 0, &w).unwrap();
+            let Call::ClearUav { words, rects, .. } = r.call else { panic!("not a clear") };
+            assert_eq!((words, rects.len()), (None, 2));
+            assert_eq!((rects[0].left, rects[0].top, rects[0].right, rects[0].bottom), (0, 1, 4, 5));
+        }
     }
 }

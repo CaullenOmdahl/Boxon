@@ -120,7 +120,7 @@ static BLOB_FUNCTIONS: Table<5> = Table([
     blob_size as *const (),
 ]);
 
-fn make_blob(bytes: Vec<u8>) -> This {
+pub(crate) fn make_blob(bytes: Vec<u8>) -> This {
     let boxed = Box::new(D3DBlob {
         object: Object::new(&BLOB_FUNCTIONS),
         bytes: bytes.into_boxed_slice(),

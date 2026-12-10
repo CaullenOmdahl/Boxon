@@ -110,6 +110,9 @@ impl Live {
             for l in crate::notes::window_lines(&mut self.be.issues) {
                 (self.log)(&l);
             }
+            if let Some(line) = crate::uavclear::window_summary() {
+                (self.log)(&format!("  {line}"));
+            }
             for l in umem::loud::summary().into_iter().chain(umem::timeline::summary()) {
                 (self.log)(&l);
             }

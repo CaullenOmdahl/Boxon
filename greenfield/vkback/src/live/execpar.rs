@@ -940,6 +940,28 @@ impl Live {
                         call_idx: cidx,
                         target: tr,
                         att,
+                        uav: None,
+                    });
+                }
+                Entry::ClearUavUint | Entry::ClearUavFloat => {
+                    let w = super::cmdstream::parse_clear_uav_wire(cl.args(c))?;
+                    let rects: Vec<Rect> = (0..w.rects.len() / Rect::SIZE).map(|i| Rect::parse_one(&w.rects[i * Rect::SIZE..])).collect();
+                    let uav = self.uav(w.handle, w.words, w.resource, seq);
+                    let plan = self.be.plan_uav_clear(&uav, w.values, e == Entry::ClearUavFloat, &rects);
+                    if let crate::uavclear::UavPlan::Skip(why) = &plan {
+                        self.be.note("uav clear: not cleared", || format!("{why}: {:#x}", w.handle));
+                    }
+                    self.be.uav_clear_written(&plan);
+                    for id in self.be.texback.take_written() {
+                        if !slabs.texback_ids[tb_base..].contains(&id) {
+                            slabs.texback_ids.push(id);
+                        }
+                    }
+                    slabs.clears.push(PreClearCall {
+                        call_idx: cidx,
+                        target: TargetRef { handle: w.handle, resource: 0, desc: None, depth: false },
+                        att: None,
+                        uav: Some(plan),
                     });
                 }
                 Entry::CopyBufferRegion => {

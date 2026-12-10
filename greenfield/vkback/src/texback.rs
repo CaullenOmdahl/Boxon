@@ -135,6 +135,14 @@ impl TexBack {
         self.slots.get(&index).copied()
     }
 
+    /// The list being recorded wrote texture `id` (a UAV clear, `uavclear`): it is written back at
+    /// the end of the list as for a UAV slot read.
+    pub(crate) fn mark_written(&mut self, id: u64) {
+        if !self.written.contains(&id) {
+            self.written.push(id);
+        }
+    }
+
     #[inline]
     pub(crate) fn take_written(&mut self) -> Vec<u64> {
         std::mem::take(&mut self.written)

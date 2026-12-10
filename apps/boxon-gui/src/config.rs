@@ -43,6 +43,7 @@ pub struct GlobalConfig {
     pub use_gamescope: bool,
     pub window_mode: String,
     pub launch_mode: String,
+    #[serde(deserialize_with = "deserialize_upscaler")]
     pub upscaler: String,
     pub render_scale_auto: bool,
     pub mip_drop: u8,
@@ -174,7 +175,7 @@ impl EffectiveConfig {
             use_gamescope: global.use_gamescope,
             window_mode: global.window_mode.clone(),
             launch_mode: global.launch_mode.clone(),
-            upscaler: global.upscaler.clone(),
+            upscaler: normalize_upscaler(&global.upscaler),
             render_scale_auto,
             mip_drop: global.mip_drop.min(2),
             streaming_budget_mb: global.streaming_budget_mb.min(16384),
@@ -212,6 +213,25 @@ pub fn effective_overlay_config(global: &GlobalConfig, eff: &EffectiveConfig) ->
         }
     }
     out
+}
+
+/// Returns the canonical upscaler id (`auto`, `fsr`, `spatial`, `bilinear`); unknown values become `auto`.
+pub fn normalize_upscaler(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "fsr" => "fsr",
+        "spatial" => "spatial",
+        "bilinear" => "bilinear",
+        _ => "auto",
+    }
+    .to_owned()
+}
+
+fn deserialize_upscaler<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<String>::deserialize(deserializer)?;
+    Ok(normalize_upscaler(raw.as_deref().unwrap_or("auto")))
 }
 
 fn default_vulkan_backend() -> String {

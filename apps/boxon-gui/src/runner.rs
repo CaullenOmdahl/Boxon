@@ -866,6 +866,12 @@ impl LaunchPlan {
                 format!("{:.2}", cfg.render_scale),
             ));
         }
+        // Present-path upscaler (vkback `UpscalerMode`); independent of the engine FSR path above.
+        if cfg.upscaler.eq_ignore_ascii_case("spatial") {
+            base_env.push(("VKB_UPSCALER".to_owned(), "builtin".to_owned()));
+        } else if cfg.upscaler.eq_ignore_ascii_case("bilinear") {
+            base_env.push(("VKB_UPSCALER".to_owned(), "blit".to_owned()));
+        }
         if !cfg.gpu_selector.is_empty() {
             base_env.push(("BOXON_GPU".to_owned(), cfg.gpu_selector.clone()));
         }
@@ -2209,5 +2215,82 @@ INVALID_LINE
                 PathBuf::from("/usr/local/lib/boxon"),
             ]
         );
+    }
+
+    fn upscaler_test_plan(upscaler: &str, render_scale: f32) -> LaunchPlan {
+        let rt = RuntimePaths {
+            boxon_bin: PathBuf::from("/home/user/.cache/boxon-vulkan/bin/boxon.exe"),
+            host_boxon_bin: None,
+            vk_store_bin: None,
+            runner_bin: Some(PathBuf::from("/opt/proton/proton")),
+            umem_so: None,
+            compat_data_path: None,
+            compat_client_path: None,
+        };
+        let global = crate::config::GlobalConfig {
+            upscaler: upscaler.to_owned(),
+            render_scale_auto: false,
+            render_scale,
+            ..Default::default()
+        };
+        LaunchPlan::build_warm_and_run_commands(
+            &rt,
+            Path::new("/path/to/game.exe"),
+            None,
+            &EffectiveConfig::resolve(&global, None),
+        )
+    }
+
+    fn plan_env(plan: &LaunchPlan, key: &str) -> Option<String> {
+        plan.env.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+    }
+
+    #[test]
+    fn present_upscaler_options_map_to_vkb_upscaler_without_engine_fsr() {
+        let spatial = upscaler_test_plan("spatial", 0.75);
+        assert_eq!(plan_env(&spatial, "VKB_UPSCALER").as_deref(), Some("builtin"));
+        assert!(plan_env(&spatial, "BOXON_UPSCALER").is_none());
+        assert!(plan_env(&spatial, "BOXON_FFX_SCALE").is_none());
+        assert_eq!(plan_env(&spatial, "BOXON_RENDER_SCALE").as_deref(), Some("0.75"));
+
+        let bilinear = upscaler_test_plan("bilinear", 0.75);
+        assert_eq!(plan_env(&bilinear, "VKB_UPSCALER").as_deref(), Some("blit"));
+        assert!(plan_env(&bilinear, "BOXON_UPSCALER").is_none());
+        assert!(plan_env(&bilinear, "BOXON_FFX_SCALE").is_none());
+        assert_eq!(plan_env(&bilinear, "BOXON_RENDER_SCALE").as_deref(), Some("0.75"));
+
+        let auto = upscaler_test_plan("auto", 0.75);
+        assert!(plan_env(&auto, "VKB_UPSCALER").is_none());
+        assert!(plan_env(&auto, "BOXON_UPSCALER").is_none());
+        assert_eq!(plan_env(&auto, "BOXON_RENDER_SCALE").as_deref(), Some("0.75"));
+
+        let fsr = upscaler_test_plan("fsr", 0.75);
+        assert!(plan_env(&fsr, "VKB_UPSCALER").is_none());
+        assert_eq!(plan_env(&fsr, "BOXON_UPSCALER").as_deref(), Some("7"));
+        assert_eq!(plan_env(&fsr, "BOXON_FFX_SCALE").as_deref(), Some("0.75"));
+    }
+
+    #[test]
+    fn upscaler_config_round_trips_and_unknown_normalizes_to_auto() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("boxon-gui.toml");
+        for value in ["auto", "fsr", "spatial", "bilinear"] {
+            let cfg = crate::config::GlobalConfig {
+                upscaler: value.to_owned(),
+                ..Default::default()
+            };
+            crate::config::save_global_config(&path, &cfg).unwrap();
+            let loaded = crate::config::load_global_config(&path).unwrap();
+            assert_eq!(loaded.upscaler, value);
+            assert_eq!(EffectiveConfig::resolve(&loaded, None).upscaler, value);
+        }
+        std::fs::write(&path, "upscaler = \"dlss\"\n").unwrap();
+        let loaded = crate::config::load_global_config(&path).unwrap();
+        assert_eq!(loaded.upscaler, "auto");
+        let unknown = crate::config::GlobalConfig {
+            upscaler: "bogus".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(EffectiveConfig::resolve(&unknown, None).upscaler, "auto");
     }
 }

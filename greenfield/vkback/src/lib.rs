@@ -54,6 +54,7 @@ mod exact;
 mod texcheck;
 mod flatviews;
 mod clear;
+mod uavclear;
 mod draw;
 mod msdebug;
 mod opwatch;

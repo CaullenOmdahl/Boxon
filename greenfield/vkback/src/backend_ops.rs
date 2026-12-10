@@ -236,6 +236,9 @@ impl Backend for VulkanBackend {
     fn clear_dsv(&mut self, t: TargetRef, flags: u32, depth: f32, stencil: u8, rects: &[frame::d3d::Rect]) {
         self.clear_depth(t, flags, depth, stencil, rects);
     }
+    fn clear_uav(&mut self, uav: &frame::backend::UavRef, values: [u32; 4], float: bool, rects: &[frame::d3d::Rect]) {
+        self.clear_unordered(uav, values, float, rects);
+    }
 
     fn draw(&mut self, vertex_count: u32, instance_count: u32, start_vertex: u32, start_instance: u32) {
         self.draw_call(DrawCall::Draw { vertex_count, instance_count, start_vertex, start_instance });

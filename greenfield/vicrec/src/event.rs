@@ -63,6 +63,7 @@ entries! {
     CopyResourceX = 39, DispatchMesh = 40, QueryMark = 41, ResolveQueries = 42,
     DispatchX = 43, DispatchMeshX = 44, Sync = 45, ListResetX = 46,
     BarrierGroups = 47, AllocateUpload = 48, BarrierGroupsFull = 49,
+    ClearUavUint = 50, ClearUavFloat = 51,
     Execute = 100, Signal = 101, Wait = 102, Present = 103, CopyPageMappings = 104,
     CopyPageMappingsRanges = 105,
     CreateQueue = 200, CreateQueueX = 201, CreateAllocator = 202, CreateList = 203,

@@ -454,6 +454,53 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
         self.out.dirty = true;
     }
 
+    /// A UAV clear Stage 1 resolved (`PreClearCall::uav`): the same two commands as
+    /// `VulkanBackend::clear_unordered`, taped. Always one `op: copy` (what `SyncStep::Copy`
+    /// simulated), also when there is nothing to write.
+    pub(super) fn clear_uav(&mut self, pc: &PreClearCall) {
+        use crate::uavclear::UavPlan;
+        let Some(plan) = pc.uav.as_ref() else { return };
+        if let UavPlan::Buffer(b) = plan {
+            for &(addr, len) in &b.runs {
+                self.pin_va(addr, len);
+            }
+        }
+        self.pre_op("op: copy");
+        match plan {
+            UavPlan::Nothing | UavPlan::Skip(_) => {}
+            UavPlan::Image(c) => match &c.part {
+                None => {
+                    self.cur_tape().push(Op::ClearColor(c.image, vk::ImageLayout::GENERAL, c.value, vec![c.range]));
+                    self.out.dirty = true;
+                }
+                Some(p) => {
+                    let att = ResolvedAtt { view: p.view, ext: p.extent, layers: p.layers, has_stencil: false };
+                    self.clear_rects_pass(c.id, att, vk::ImageAspectFlags::COLOR, vk::ClearValue { color: c.value }, &p.rects, false);
+                }
+            },
+            UavPlan::Buffer(b) => {
+                for &(addr, len) in &b.runs {
+                    let (mut at, mut left) = (addr, len);
+                    while left > 0 {
+                        let Some(l) = self.snap.tm.and_then(|t| t.locate(at)) else {
+                            self.fail("UAV clear over memory that is not committed", format!("{at:#x}"));
+                            return;
+                        };
+                        let n = left.min(l.remaining) & !3;
+                        if n == 0 || l.offset % 4 != 0 {
+                            self.fail("UAV clear over a mapping piece that is not 4-byte aligned", format!("{at:#x}"));
+                            return;
+                        }
+                        self.cur_tape().push(Op::FillBuffer(l.buffer, l.offset, n, b.pattern));
+                        at += n;
+                        left -= n;
+                    }
+                }
+                self.out.dirty = true;
+            }
+        }
+    }
+
     pub(super) fn clear_depth(&mut self, pc: &PreClearCall, flags: u32, depth: f32, stencil: u8, rects: &[Rect]) {
         let t = pc.target;
         self.clear_att = Some(t.resource);

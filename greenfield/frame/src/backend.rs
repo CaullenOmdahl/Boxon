@@ -43,6 +43,20 @@ pub struct TargetRef {
     pub depth: bool,
 }
 
+/// An unordered access view named by a clear, resolved through the descriptor slot's words as the
+/// title held them at the call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UavRef {
+    /// The descriptor handle named by the title (a slot address; 0: none).
+    pub handle: u64,
+    /// The slot's three words at the call (`[0; 3]` when `handle` is 0).
+    pub words: [u32; 3],
+    /// The resource object the title passed (0 for views of placed memory).
+    pub resource: Id,
+    /// What `words` name in the view table (`NotAView` for a null handle).
+    pub resolved: Resolved,
+}
+
 /// A descriptor slot's content as the GPU layer read it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlotView {
@@ -149,6 +163,9 @@ pub trait Backend {
     fn execute_indirect(&mut self, _sig: Id, _max: u32, _args: Id, _args_offset: u64, _count: Id, _count_offset: u64) {}
     fn clear_rtv(&mut self, _target: TargetRef, _color: [f32; 4], _rects: &[Rect]) {}
     fn clear_dsv(&mut self, _target: TargetRef, _flags: u32, _depth: f32, _stencil: u8, _rects: &[Rect]) {}
+    /// `ClearUnorderedAccessView{Uint,Float}`: `values` are the four words the title passed
+    /// (`float`: `f32` bits).
+    fn clear_uav(&mut self, _uav: &UavRef, _values: [u32; 4], _float: bool, _rects: &[Rect]) {}
     fn copy_buffer_region(&mut self, _dst: Id, _dst_offset: u64, _src: Id, _src_offset: u64, _len: u64) {}
     fn copy_texture_region(&mut self, _dst: Option<TexLoc>, _x: u32, _y: u32, _z: u32, _src: Option<TexLoc>, _b: Option<Box3>) {}
     fn copy_resource(&mut self, _dst: Id, _src: Id) {}

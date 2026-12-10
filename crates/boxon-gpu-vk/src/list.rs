@@ -413,6 +413,63 @@ pub(crate) extern "system" fn clear_rtv(
     changed(this);
 }
 
+/// List method 0x1a8, `ClearUnorderedAccessViewUint(gpu handle, cpu handle, resource, values,
+/// rect count, rects)`. Void, as the other list calls here. See [`clear_uav`].
+pub(crate) extern "system" fn clear_uav_uint(
+    this: This,
+    gpu: u64,
+    cpu: u64,
+    resource: This,
+    values: *const [u32; 4],
+    count: u32,
+    rects: *const Rect,
+) {
+    clear_uav(this, UavClear::Uint, gpu, cpu, resource, values.cast(), count, rects);
+}
+
+/// List method 0x1b0, `ClearUnorderedAccessViewFloat`: as [`clear_uav_uint`] with `f32` values.
+pub(crate) extern "system" fn clear_uav_float(
+    this: This,
+    gpu: u64,
+    cpu: u64,
+    resource: This,
+    values: *const [f32; 4],
+    count: u32,
+    rects: *const Rect,
+) {
+    clear_uav(this, UavClear::Float, gpu, cpu, resource, values.cast(), count, rects);
+}
+
+/// Which value type a UAV clear carries.
+#[derive(Clone, Copy)]
+enum UavClear {
+    Uint,
+    Float,
+}
+
+/// Records a UAV clear for vkback (live builds; nothing else runs it, as `clear_rtv`). The view is
+/// named by the descriptor slot at `cpu` (the slot's words are sent with the call, so no slot read is
+/// needed and a CPU-only heap works; on the console the CPU and GPU handles of a shader-visible heap
+/// are one address), `gpu` when `cpu` is null. `resource` is 0 for views of placed memory.
+// INVARIANT (#213): the view's words travel inside the call (`ClearUavUint`/`ClearUavFloat`), never
+// as a slot read: a clear's handle may lie in a heap no table binds, and vkback resolves the words
+// through its view table at replay, as for a dispatch's slots.
+#[allow(clippy::too_many_arguments)] // the method's own arguments
+fn clear_uav(this: This, kind: UavClear, gpu: u64, cpu: u64, resource: This, values: *const [u32; 4], count: u32, rects: *const Rect) {
+    #[cfg(all(windows, feature = "vklive"))]
+    {
+        let entry = match kind {
+            UavClear::Uint => crate::record::Entry::ClearUavUint,
+            UavClear::Float => crate::record::Entry::ClearUavFloat,
+        };
+        let handle = if cpu != 0 { cpu } else { gpu };
+        let words = handle as *const [u32; 3];
+        crate::record::call!(entry, this, handle, crate::record::Bytes::of(words, 1), resource, crate::record::Bytes::of(values, 1), count, crate::record::Bytes::of(rects, count as usize));
+    }
+    let _ = (kind, gpu, cpu, resource, values, count, rects);
+    changed(this);
+}
+
 pub(crate) extern "system" fn clear_dsv(
     this: This,
     handle: u64,
@@ -974,7 +1031,7 @@ pub(crate) extern "system" fn write64(this: This, address: u64, value: u64, _flu
 /// layout): IUnknown 3, object 4, device child 1, list 1, graphics list 96
 /// (59 as on PC, then console ones), then versions 1-6 (6 + 1 + 1 + 11 + 3
 /// + 13): 140 slots.
-const METHODS: [(usize, *const ()); 52] = [
+const METHODS: [(usize, *const ()); 54] = [
     (0, list_query as *const ()),
     (2, list_release as *const ()),
     (7, object::parent_device as *const ()),      // 0x38
@@ -1015,6 +1072,8 @@ const METHODS: [(usize, *const ()); 52] = [
     (50, state::targets as *const ()),            // 0x190
     (51, clear_dsv as *const ()),                 // 0x198
     (52, clear_rtv as *const ()),                 // 0x1a0
+    (53, clear_uav_uint as *const ()),            // 0x1a8
+    (54, clear_uav_float as *const ()),           // 0x1b0
     (59, execute_indirect as *const ()),          // 0x1d8 indirect
     (60, copy_memory as *const ()),               // 0x1e0
     (68, state::depth_bounds as *const ()),       // 0x220 depth bounds
@@ -1162,6 +1221,36 @@ mod tests {
         for object in [buffer, list, allocator] {
             assert_eq!(release(object), 0);
         }
+    }
+
+    /// `ClearUnorderedAccessView{Uint,Float}` sit at 0x1a8 and 0x1b0 (below the shifted slots, so
+    /// the same on every list layout), run without a view or rects.
+    #[test]
+    fn clear_unordered_access_view_slots_are_wired() {
+        let null = std::ptr::null();
+        let mut allocator = null;
+        assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+        let mut list = null;
+        assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list), S_OK);
+        type Uint = extern "system" fn(This, u64, u64, This, *const [u32; 4], u32, *const Rect);
+        type Float = extern "system" fn(This, u64, u64, This, *const [f32; 4], u32, *const Rect);
+        let (uint, float) = (slot::<Uint>(list, 0x1a8), slot::<Float>(list, 0x1b0));
+        assert_eq!(uint as usize, clear_uav_uint as Uint as usize);
+        assert_eq!(float as usize, clear_uav_float as Float as usize);
+        // Neither handle names a slot: nothing to read, nothing recorded, nothing faults.
+        uint(list, 0, 0, null, &[0; 4], 0, std::ptr::null());
+        float(list, 0, 0, null, &[1.0; 4], 0, std::ptr::null());
+        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        assert_eq!(release(list), 0);
+        assert_eq!(release(allocator), 0);
+    }
+
+    /// The recorded entries' numbers are the file format shared with vicrec (`event.rs`).
+    #[cfg(all(windows, feature = "vklive"))]
+    #[test]
+    fn clear_unordered_access_view_entries_are_50_and_51() {
+        assert_eq!(crate::record::Entry::from_u16(50), Some(crate::record::Entry::ClearUavUint));
+        assert_eq!(crate::record::Entry::from_u16(51), Some(crate::record::Entry::ClearUavFloat));
     }
 
     #[cfg(all(windows, feature = "vklive"))]

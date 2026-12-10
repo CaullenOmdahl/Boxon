@@ -714,6 +714,20 @@ impl<'a> Replayer<'a> {
                     let t = self.target(be, handle, false, seq);
                     be.clear_rtv(t, color, &rects)
                 }
+                Call::ClearUav { float, handle, words, resource, values, rects } => {
+                    if resource != 0 {
+                        self.resource(be, resource, seq, "clear uav resource");
+                    }
+                    let words = words.unwrap_or([0; 3]);
+                    let resolved = if handle == 0 { Resolved::NotAView(0) } else { self.resolver.resolve(handle, words) };
+                    if let Resolved::View(v) = &resolved {
+                        for r in v.resource_pair().into_iter().filter(|&r| r != 0) {
+                            self.resource(be, r, seq, "clear uav view resource");
+                        }
+                        self.note_view_textures(v, seq);
+                    }
+                    be.clear_uav(&UavRef { handle, words, resource, resolved }, values, float, &rects)
+                }
                 Call::ClearDsv { handle, flags, depth, stencil, rects } => {
                     let t = self.target(be, handle, true, seq);
                     be.clear_dsv(t, flags, depth, stencil, &rects)

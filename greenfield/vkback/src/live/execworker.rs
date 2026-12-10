@@ -829,6 +829,13 @@ impl super::super::cmdstream::FastCmdVisitor for WorkerVisitor<'_, '_, '_> {
         self.w.clear_depth(pc, flags, depth, stencil, rects);
     }
     #[inline]
+    fn clear_uav(&mut self, _float: bool, _handle: u64, _words: Option<[u32; 3]>, _resource: u64, _values: [u32; 4], _rects: &[Rect]) {
+        let pc = &self.clears[self.w.clear_cursor];
+        debug_assert_eq!(pc.call_idx, self.call_idx);
+        self.w.clear_cursor += 1;
+        self.w.clear_uav(pc);
+    }
+    #[inline]
     fn copy_buffer_region(&mut self, dst: u64, dst_offset: u64, src: u64, src_offset: u64, len: u64) {
         let (db, sb) = (self.w.snap.buffers[&dst].0, self.w.snap.buffers[&src].0);
         self.w.copy_memory_range(db + dst_offset, sb + src_offset, len);
@@ -1099,6 +1106,126 @@ mod tests {
             worker_carry = w.carry;
             assert_eq!(sim_carry, worker_carry);
         }
+    }
+
+    /// Runs `f` on a bare worker (no backend state), its first command buffer open.
+    fn with_worker<R>(f: impl FnOnce(&mut WorkerCtx<'_, '_>) -> R) -> R {
+        let built_empty = (
+            HashMap::default(),
+            HashMap::default(),
+            HashMap::default(),
+            HashMap::default(),
+            HashMap::default(),
+            HashMap::default(),
+        );
+        let va = crate::slotcache::Paged::default();
+        let snap = BackendSnap {
+            built: &built_empty.0,
+            pipelines: &built_empty.1,
+            heaps: &built_empty.2,
+            signatures: &built_empty.3,
+            buffers: &built_empty.4,
+            images: &built_empty.5,
+            tm: None,
+            view_addr: &va,
+            strides_addr: None,
+            zero_buf: None,
+            scratch: None,
+            exact_buf: None,
+            clamp: (vk::Pipeline::null(), vk::PipelineLayout::null()),
+            dbuf_addrs: [0, 0],
+            mem_base: 0,
+            has_m5: true,
+            skip_rr: true,
+            debug_labels: false,
+            slab_targets: &[],
+            slab_clears: &[],
+            slab_tex_copies: &[],
+            slab_exact_reads: &[],
+        };
+        let mut rec = ListRec::new();
+        let mut out = ListOut::default();
+        let mut att_set = HashSet::default();
+        let mut ws = WorkerScratch::default();
+        let mut w = WorkerCtx {
+            snap: &snap,
+            rec: &mut rec,
+            out: &mut out,
+            cur_cb_idx: 0,
+            local_cb: vk::CommandBuffer::null(),
+            next_local_id: 1,
+            bound: (vk::CommandBuffer::null(), [vk::Pipeline::null(); 2], [vk::PipelineLayout::null(); 2]),
+            desc_bound: [false; 2],
+            pass_open: None,
+            cur_rt_views: [None; 8],
+            cur_rt_fmts: [vk::Format::UNDEFINED; 8],
+            cur_depth_att: None,
+            cur_depth_fmt: vk::Format::UNDEFINED,
+            cur_view_heap_origin: None,
+            cached_pipe: (u64::MAX, None, None),
+            va_cache: [(0, 0, 0); 4],
+            va_hand: 0,
+            span_cache: [(0, 0, vk::Buffer::null(), 0, 0); 2],
+            span_hand: 0,
+            cached_sig: (u64::MAX, None),
+            cached_buf: [(u64::MAX, None); 2],
+            att_written: &mut att_set,
+            need_barrier: true,
+            war_barrier: None,
+            carry: SyncCarry::default(),
+            clamp_pro_idx: None,
+            ws: &mut ws,
+            scratch_cur: 0,
+            clamp_head_cur: 0,
+            threads_x: 0,
+            target_cursor: 0,
+            clear_cursor: 0,
+            tex_copy_cursor: 0,
+            exact_cursor: 0,
+            clear_att: None,
+        };
+        let (idx, cb) = w.open_local_cb();
+        w.cur_cb_idx = idx;
+        w.local_cb = cb;
+        f(&mut w)
+    }
+
+    /// #213: a UAV clear is one `op: copy` for the worker whatever Stage 1 resolved (what
+    /// `SyncStep::Copy` simulates), and an image plan tapes `vkCmdClearColorImage` in GENERAL layout.
+    #[test]
+    fn uav_clear_is_one_copy_op_and_tapes_the_clear() {
+        use crate::uavclear::{BufferClear, ImageClear, UavPlan};
+        let mut sim = SyncCarry::default();
+        let mut need = true;
+        sim_op(&mut sim, &mut need, "op: copy");
+        let call = |plan| PreClearCall {
+            call_idx: 0,
+            target: TargetRef { handle: 0, resource: 0, desc: None, depth: false },
+            att: None,
+            uav: Some(plan),
+        };
+        let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
+        let image = ImageClear { id: 1, image: vk::Image::null(), range, value: vk::ClearColorValue { uint32: [0; 4] }, part: None };
+        with_worker(|w| {
+            w.clear_uav(&call(UavPlan::Image(image)));
+            assert_eq!(w.carry, sim);
+            let ops = &w.out.cbs.iter().flat_map(|c| c.ops.iter()).collect::<Vec<_>>();
+            assert_eq!(ops.iter().filter(|o| matches!(o, Op::ClearColor(_, vk::ImageLayout::GENERAL, _, r) if r.len() == 1)).count(), 1);
+            assert!(w.out.dirty);
+        });
+        for plan in [UavPlan::Nothing, UavPlan::Skip("test")] {
+            with_worker(|w| {
+                w.clear_uav(&call(plan));
+                assert_eq!(w.carry, sim);
+                assert!(w.out.cbs.iter().all(|c| !c.ops.iter().any(|o| matches!(o, Op::ClearColor(..) | Op::FillBuffer(..)))));
+            });
+        }
+        // Buffer memory the snapshot cannot locate: still the one copy op, no fill, a failure noted.
+        with_worker(|w| {
+            w.clear_uav(&call(UavPlan::Buffer(BufferClear { runs: vec![(0x1000, 16)], pattern: 0 })));
+            assert_eq!(w.carry, sim);
+            assert!(w.out.cbs.iter().all(|c| !c.ops.iter().any(|o| matches!(o, Op::FillBuffer(..)))));
+        });
     }
 
     #[test]

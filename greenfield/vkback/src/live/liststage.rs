@@ -505,6 +505,17 @@ impl OpenList {
                     cl.last_op_idx = Some(cidx);
                 }
             }
+            // INVARIANT (#213): UAV clears run on the parallel path (Stage 1 resolves the view,
+            // the worker tapes the clear) as a copy-class op: zero new serial fallbacks.
+            Entry::ClearUavUint | Entry::ClearUavFloat => {
+                if super::cmdstream::parse_clear_uav_wire(args).is_none() {
+                    cl.par_fb = 1;
+                } else {
+                    cl.special_calls.push(cidx);
+                    push_sync(&mut cl.sync_steps, SyncStep::Copy);
+                    cl.last_op_idx = Some(cidx);
+                }
+            }
             Entry::CopyBufferRegion | Entry::CopyResource | Entry::CopyMemory | Entry::Write32 | Entry::Write64 => {
                 cl.special_calls.push(cidx);
                 push_sync(&mut cl.sync_steps, SyncStep::Copy);
@@ -1249,6 +1260,55 @@ mod tests {
         assert_eq!(cl.last_op_idx, Some(1));
         assert!(matches!(cl.sync_steps.as_slice(), [SyncStep::Copy]));
         assert!(!cl.is_skippable());
+    }
+
+    /// #213: UAV clears (any rectangle count) are copy-class ops on the parallel path (Stage 1
+    /// resolves, the worker tapes): no serial fallback, a `SyncStep::Copy` each, in stream order.
+    /// A value block shorter than four words is the one serial case (as a short `ClearRtv` colour).
+    #[test]
+    fn uav_clears_stay_parallel_eligible_as_copy_ops() {
+        let wire = |values: &[u8], rects: usize| {
+            let mut a = 0x7000u64.to_le_bytes().to_vec();
+            a.extend_from_slice(&12u32.to_le_bytes());
+            a.extend_from_slice(&[0; 12]);
+            a.extend_from_slice(&0x55u64.to_le_bytes());
+            a.extend_from_slice(&(values.len() as u32).to_le_bytes());
+            a.extend_from_slice(values);
+            a.extend_from_slice(&(rects as u32).to_le_bytes());
+            if rects == 0 {
+                a.extend_from_slice(&u32::MAX.to_le_bytes());
+            } else {
+                a.extend_from_slice(&((rects * 16) as u32).to_le_bytes());
+                a.extend(std::iter::repeat_n(0u8, rects * 16));
+            }
+            a
+        };
+        let a = 0xB1u64;
+        let mut s = vec![];
+        call(&mut s, 1, Entry::ListReset as u16, a, &[0; 16]);
+        call(&mut s, 2, Entry::ClearUavUint as u16, a, &wire(&[0; 16], 0));
+        call(&mut s, 3, Entry::ClearUavFloat as u16, a, &wire(&[0; 16], 17));
+        call(&mut s, 4, Entry::ListClose as u16, a, &[]);
+        execute(&mut s, 5, 0x900, &[a]);
+        let mut dec = Decoder::default();
+        let d = dec.decode(s);
+        let Item::Execute { lists, .. } = &d.items[0] else { panic!("expected Execute") };
+        let cl = lists[0].as_ref().unwrap();
+        assert_eq!(cl.par_fb, 0);
+        assert_eq!(cl.special_calls, vec![1, 2]);
+        assert_eq!(cl.last_op_idx, Some(2));
+        assert!(matches!(cl.sync_steps.as_slice(), [SyncStep::Copy, SyncStep::Copy]));
+        assert!(!cl.is_skippable());
+
+        let mut s = vec![];
+        call(&mut s, 1, Entry::ListReset as u16, a, &[0; 16]);
+        call(&mut s, 2, Entry::ClearUavUint as u16, a, &wire(&[0; 8], 0));
+        call(&mut s, 3, Entry::ListClose as u16, a, &[]);
+        execute(&mut s, 4, 0x900, &[a]);
+        let mut dec = Decoder::default();
+        let d = dec.decode(s);
+        let Item::Execute { lists, .. } = &d.items[0] else { panic!("expected Execute") };
+        assert_eq!(lists[0].as_ref().unwrap().par_fb, 1);
     }
 
     #[test]

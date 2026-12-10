@@ -425,6 +425,12 @@ impl Backend for StatsBackend<'_> {
         }
         self.shape_of_pipeline();
     }
+    fn clear_uav(&mut self, u: &UavRef, _v: [u32; 4], _f: bool, _r: &[Rect]) {
+        self.n("clear_uav");
+        if !matches!(u.resolved, Resolved::View(_)) {
+            self.issues.note("clear of an unresolved unordered access view", || format!("{:#x}", u.handle));
+        }
+    }
     fn clear_rtv(&mut self, t: TargetRef, _c: [f32; 4], _r: &[Rect]) {
         self.n("clear_rtv");
         if t.resource == 0 {
