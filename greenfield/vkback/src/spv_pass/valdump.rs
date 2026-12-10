@@ -98,6 +98,8 @@ pub fn init(d: &crate::dev::Dev) {
         w[4] = MAGIC;
         let r = Dump { addr: b.addr, ptr: b.ptr as usize, size, prefix };
         // The buffer lives as long as the process (debug run).
+        // reason: `b` has no `Drop` today; the call states the intent that this buffer is never released.
+        #[allow(clippy::forget_non_drop)]
         std::mem::forget(b);
         Some(r)
     });
@@ -560,7 +562,7 @@ mod tests {
     fn patches_a_real_module() {
         let Ok(p) = std::env::var("VALDUMP_SPV") else { return };
         let b = std::fs::read(&p).unwrap();
-        let w: Vec<u32> = b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let w: Vec<u32> = b.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
         let (out, slots) = super::patch(&w, 0x1234_5678_9000).unwrap();
         assert!(!slots.is_empty());
         let o: Vec<u8> = out.iter().flat_map(|x| x.to_le_bytes()).collect();

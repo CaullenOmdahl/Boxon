@@ -543,8 +543,15 @@ function renderProfiles() {
   const isDiag = launchMode === "diagnostic";
   const lockBadge = (tag) => `<span class="lock-pill">${esc(tag)}</span>`;
   const hasFfxProfile = !!(state.profile?.doc && state.profile.doc.schema_version);
-  const upscaler = hasFfxProfile ? (cfg.upscaler || "auto") : "auto";
   const effScale = isPw ? 0.67 : Math.min(1.0, Math.max(0.67, Number(cfg.render_scale ?? 1.0)));
+  // Present-path upscalers only run when the internal render is smaller than the output.
+  const presentScalerIdle = !isPw && !(cfg.render_scale_auto ?? false) && effScale >= 1.0;
+  const upscaler = (() => {
+    const v = cfg.upscaler || "auto";
+    if (v === "fsr") return hasFfxProfile ? "fsr" : "auto";
+    if ((v === "spatial" || v === "bilinear") && !presentScalerIdle) return v;
+    return "auto";
+  })();
   const shownHud = isDiag
     ? "detailed"
     : isPw
@@ -656,10 +663,12 @@ function renderProfiles() {
                  <span id="lbl-ov-scale-global" class="mono">${Math.round(effScale * 100)}% (${effScale.toFixed(2)}x)</span>
                </div>
 
-               <div class="form-label">Upscaler ${hasFfxProfile ? "" : lockBadge("No profile picker")} ${hintTip("FidelityFX FSR requires a loaded title profile with picker/ffx_scale support; disabled otherwise (picker: None).")}</div>
+               <div class="form-label">Upscaler ${hasFfxProfile ? "" : lockBadge("FSR: no profile picker")} ${presentScalerIdle ? lockBadge("Present scalers: render scale 100%") : ""} ${hintTip("Game default leaves scaling to the title. Engine FidelityFX (FSR) requires a loaded title profile with picker/ffx_scale support. Present spatial (Catmull-Rom + RCAS) and Present bilinear (VKB_UPSCALER) only apply when render scale is below 100%, because the present scaler only runs when enlarging the image.")}</div>
                <div class="segmented">
                  <button class="seg-btn ${upscaler === "auto" ? "active" : ""}" data-ov-upscaler="auto" type="button">Game default</button>
-                 <button class="seg-btn ${upscaler === "fsr" ? "active" : ""}" data-ov-upscaler="fsr" type="button" ${hasFfxProfile ? "" : "disabled"}>FSR (Quality >= 67%)</button>
+                 <button class="seg-btn ${upscaler === "fsr" ? "active" : ""}" data-ov-upscaler="fsr" type="button" ${hasFfxProfile ? "" : "disabled"}>Engine FidelityFX (FSR)</button>
+                 <button class="seg-btn ${upscaler === "spatial" ? "active" : ""}" data-ov-upscaler="spatial" type="button" ${presentScalerIdle ? "disabled" : ""} title="${presentScalerIdle ? "Only applies when render scale < 100%" : "Catmull-Rom + RCAS spatial upscale at present"}">Present spatial (Catmull-Rom + RCAS)</button>
+                 <button class="seg-btn ${upscaler === "bilinear" ? "active" : ""}" data-ov-upscaler="bilinear" type="button" ${presentScalerIdle ? "disabled" : ""} title="${presentScalerIdle ? "Only applies when render scale < 100%" : "Hardware bilinear blit at present"}">Present bilinear</button>
                </div>
 
                <div class="form-label">Ray tracing ${hintTip("Hardware ray-query acceleration (RTGI & reflections). Turning Off forces zero-ray fallback (BOXON_RT=0), which removes indirect lighting and glass reflections in titles without a raster GI fallback.")}</div>
@@ -1366,7 +1375,7 @@ function bindViewHandlers(root) {
       state.overlayProfileMode = mode;
       const p = LOCKED_PROFILES[mode];
       if (!p) {
-        if (!(state.profile?.doc && state.profile.doc.schema_version)) {
+        if (!(state.profile?.doc && state.profile.doc.schema_version) && state.config.upscaler === "fsr") {
           state.config.upscaler = "auto";
         }
         render();
@@ -1408,6 +1417,7 @@ function bindViewHandlers(root) {
     btn.onclick = () => {
       const hasProfile = !!(state.profile?.doc && state.profile.doc.schema_version);
       if (btn.dataset.ovUpscaler === "fsr" && !hasProfile) return;
+      if (btn.disabled) return;
       state.config.upscaler = btn.dataset.ovUpscaler;
       if (state.config.upscaler === "fsr" && Number(state.config.render_scale ?? 1.0) < 0.67) {
         state.config.render_scale = 0.67;
@@ -1424,6 +1434,8 @@ function bindViewHandlers(root) {
       const lbl = root.querySelector("#lbl-ov-scale-global");
       if (lbl) lbl.textContent = `${Math.round(val * 100)}% (${val.toFixed(2)}x)`;
     };
+    // Re-render on release so the present-scaler gating tracks the 100% threshold.
+    ovScaleInp.onchange = () => render();
   }
   root.querySelectorAll("[data-ov-fps-preset]").forEach((btn) => {
     btn.onclick = () => {
@@ -1509,7 +1521,7 @@ function bindViewHandlers(root) {
   });
   on("btn-save-overlay", async () => {
     try {
-      if (!(state.profile?.doc && state.profile.doc.schema_version)) {
+      if (!(state.profile?.doc && state.profile.doc.schema_version) && state.config.upscaler === "fsr") {
         state.config.upscaler = "auto";
       }
       state.hardware = await invoke("save_config", { cfg: state.config });

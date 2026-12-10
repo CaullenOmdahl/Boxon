@@ -626,3 +626,45 @@ fn subrange_split_demote_and_vram_chunk_compaction_reclaim_bo() {
     h.mem.decommit(&blk2).unwrap();
     h.mem.decommit(&blk3).unwrap();
 }
+
+/// `#234`: `read_backing` copies with the state lock released, under a claim on the range and its
+/// chunks. A read spanning two mappings returns both pieces in order; readers racing remaps of other
+/// views of the same pool stay correct; and the claim is gone once a read returns (an unview of the
+/// range right after does not wait on it).
+#[test]
+fn read_backing_claims_and_releases_the_range_across_pieces_and_concurrent_remaps_234() {
+    let h = harness(small_cfg());
+    let w = window(64 * MIB);
+    let pool = h.mem.create_pool(Kind::GttCached, 16 * MIB, 4 * MIB).unwrap();
+    let a = w;
+    let b = w + 64 * KIB as usize;
+    h.mem.pool_view_gpu_only(pool, 0, 64 * KIB, a, None).unwrap();
+    h.mem.pool_view_gpu_only(pool, MIB, 64 * KIB, b, None).unwrap();
+    h.fill(a + 60 * KIB as usize, 4 * KIB, 0x2340_0001);
+    h.fill(b, 4 * KIB, 0x2340_0002);
+    let read_both = |mem: &umem::Memory| {
+        let mut v = vec![0u8; 8 * KIB as usize];
+        mem.read_backing(a + 60 * KIB as usize, &mut v).unwrap();
+        let words: Vec<u32> = v.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+        assert!(words[..1024].iter().all(|&x| x == 0x2340_0001), "first piece");
+        assert!(words[1024..].iter().all(|&x| x == 0x2340_0002), "second piece");
+    };
+    read_both(&h.mem);
+    let other = w + 32 * MIB as usize;
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            for _ in 0..2000 {
+                read_both(&h.mem);
+            }
+        });
+        for _ in 0..200 {
+            h.mem.pool_view_gpu_only(pool, 2 * MIB, 64 * KIB, other, None).unwrap();
+            h.mem.unview(other, 64 * KIB).unwrap();
+        }
+    });
+    // No claim left behind: the range unviews at once and reads as not umem's afterwards.
+    h.mem.unview(a, 128 * KIB).unwrap();
+    let mut v = [0u8; 8];
+    assert!(h.mem.read_backing(a, &mut v).is_err());
+    h.mem.destroy_pool(pool).unwrap();
+}

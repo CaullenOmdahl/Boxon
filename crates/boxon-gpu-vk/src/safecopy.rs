@@ -382,6 +382,7 @@ mod tests {
 
         // Changing byte 8 (generation) on slot 0 sets bit 0.
         title_slice[8] ^= 1;
+        // SAFETY: `pages`, `seen` and `records` describe the live test buffers set up above.
         assert!(unsafe { changed(pages.0, seen.as_mut_ptr(), records, &mut bits) });
         assert_eq!(bits[0], 1);
     }

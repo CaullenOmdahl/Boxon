@@ -67,8 +67,8 @@ pub(crate) fn pick_surface_format(
     formats: &[vk::SurfaceFormatKHR],
     want_hdr10: bool,
 ) -> Option<vk::SurfaceFormatKHR> {
-    if want_hdr10 {
-        if let Some(hdr) = formats.iter().copied().find(|f| {
+    if want_hdr10
+        && let Some(hdr) = formats.iter().copied().find(|f| {
             f.color_space == vk::ColorSpaceKHR::HDR10_ST2084_EXT
                 && matches!(
                     f.format,
@@ -77,7 +77,6 @@ pub(crate) fn pick_surface_format(
         }) {
             return Some(hdr);
         }
-    }
     formats
         .iter()
         .find(|f| f.format == vk::Format::B8G8R8A8_UNORM)

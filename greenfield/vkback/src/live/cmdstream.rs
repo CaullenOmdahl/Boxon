@@ -11,9 +11,11 @@
 //!
 //! ## Dataflow & Invariants
 //! - Every slice-count cap (`GraphicsConstants`/`ComputeConstants` `n > ROOT_CONST_CAP`,
-//!   `VertexBuffers` `n > 16`, `Viewports` `n > 16`, `Scissors`/`ClearRtv`/`ClearDsv` `n > 16`,
+//!   `VertexBuffers` `n > 16`, `Viewports` `n > 16`, `Scissors`/`ClearRtv`/`ClearDsv`/`ClearUavUint`/`ClearUavFloat` rect counts `n > 16`,
 //!   `Barrier` `n > 16`, `Heaps` `n > 4`, `Targets` `n > 8 || hn > 8`) is checked BEFORE calling
 //!   any visitor method when `ALLOW_OVERSIZED_SLICES == false`, keeping serial fallback side-effect-free.
+//! - `ClearUavUint`/`ClearUavFloat` (#213) carry the slot's three words in the call (`parse_clear_uav_wire`,
+//!   shared with Stage 1); [`CmdSink::uav`] resolves them through the view table, so no slot read is involved.
 //! - `DispatchX` encodes 4 raw little-endian `u32`s (`x, y, z, flags`) matching `boxon-gpu-vk`
 //!   and `frame::decode::Call::DispatchX` (never length-prefixed `Rd::bytes`).
 //! - `BarrierGroupsFull` scans texture barriers for `layout[1] == 31` (PRESENT) to update
@@ -51,6 +53,8 @@ pub(super) trait CmdSink {
         depth: bool,
         seq: u64,
     ) -> TargetRef;
+    /// Resolves the view of a UAV clear against the slot words the call carried.
+    fn uav(&mut self, handle: u64, words: Option<[u32; 3]>, resource: u64, seq: u64) -> UavRef;
     /// Records a texture transitioned to layout 31 (`PRESENT`) for presentation tracking.
     fn record_present_hint(&mut self, resource: u64);
     /// Appends a CPU-updated GPU/system timestamp stamp for `Write64` (`flags` 1 or 2).
@@ -99,6 +103,11 @@ impl CmdSink for Live {
         seq: u64,
     ) -> TargetRef {
         Live::target(self, records, handle, depth, seq)
+    }
+
+    #[inline]
+    fn uav(&mut self, handle: u64, words: Option<[u32; 3]>, resource: u64, seq: u64) -> UavRef {
+        Live::uav(self, handle, words, resource, seq)
     }
 
     #[inline]
@@ -199,9 +208,9 @@ impl Live {
                         let mut b = [0u8; 96];
                         if read_self(v.address, &mut b) {
                             let f: Vec<String> = b
-                                .chunks_exact(4)
+                                .as_chunks::<4>().0.iter()
                                 .map(|c| {
-                                    let x = f32::from_le_bytes(c.try_into().unwrap());
+                                    let x = f32::from_le_bytes(*c);
                                     format!("{x:.3}")
                                 })
                                 .collect();
@@ -246,8 +255,8 @@ fn root_constants_stack<S: CmdSink>(
     n: usize,
 ) {
     let mut buf = [0u32; 64];
-    for (dst, chunk) in buf[..n].iter_mut().zip(values.chunks_exact(4)) {
-        *dst = u32::from_le_bytes(chunk.try_into().unwrap());
+    for (dst, chunk) in buf[..n].iter_mut().zip(values.as_chunks::<4>().0.iter()) {
+        *dst = u32::from_le_bytes(*chunk);
     }
     sink.be_mut().set_root_constants(stage, slot, offset, &buf[..n]);
 }
@@ -293,7 +302,7 @@ fn write64<S: CmdSink>(sink: &mut S, address: u64, value: u64, flags: u32) {
 }
 
 fn u32s_n(b: &[u8], n: u32) -> Vec<u32> {
-    b.chunks_exact(4).take(n as usize).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+    b.as_chunks::<4>().0.iter().take(n as usize).map(|c| u32::from_le_bytes(*c)).collect()
 }
 
 /// Zero-allocation parsed view of `Entry::Targets` wire arguments (#186).
@@ -365,7 +374,7 @@ pub(super) fn parse_copy_texture_region_wire(
 #[inline]
 pub(super) fn query_result_bytes(kind: u32) -> u64 {
     match kind {
-        0 | 1 | 2 => 8,
+        0..=2 => 8,
         3 => 88,
         _ => 16,
     }
@@ -425,6 +434,7 @@ pub(super) trait FastCmdVisitor {
     fn sync(&mut self, a: u32, b: u32, c: u64, d: u64);
     fn clear_rtv(&mut self, handle: u64, color: [f32; 4], rects: &[Rect]);
     fn clear_dsv(&mut self, handle: u64, flags: u32, depth: f32, stencil: u8, rects: &[Rect]);
+    fn clear_uav(&mut self, float: bool, handle: u64, words: Option<[u32; 3]>, resource: u64, values: [u32; 4], rects: &[Rect]);
     fn copy_buffer_region(&mut self, dst: u64, dst_offset: u64, src: u64, src_offset: u64, len: u64);
     fn copy_resource(&mut self, dst: u64, src: u64);
     fn copy_texture_region(&mut self, args: &[u8]) -> bool;
@@ -445,16 +455,44 @@ fn with_rects_wire(rb: &[u8], allow_oversized: bool, f: impl FnOnce(&[Rect])) ->
         if !allow_oversized {
             return false;
         }
-        let vec: Vec<Rect> = rb.chunks_exact(Rect::SIZE).map(Rect::parse_one).collect();
+        let vec: Vec<Rect> = rb.as_chunks::<{ Rect::SIZE }>().0.iter().map(|c| Rect::parse_one(c)).collect();
         f(&vec);
     } else {
         let mut buf = [Rect { left: 0, top: 0, right: 0, bottom: 0 }; 16];
-        for (dst, chunk) in buf[..rn].iter_mut().zip(rb.chunks_exact(Rect::SIZE)) {
+        for (dst, chunk) in buf[..rn].iter_mut().zip(rb.as_chunks::<{ Rect::SIZE }>().0.iter()) {
             *dst = Rect::parse_one(chunk);
         }
         f(&buf[..rn]);
     }
     true
+}
+
+/// A `ClearUavUint` / `ClearUavFloat` call's wire arguments (`boxon-gpu-vk` `list.rs::clear_uav`):
+/// the descriptor handle, the slot's words, the resource object, the four values and the
+/// rectangles' bytes.
+pub(super) struct WireClearUav<'a> {
+    pub(super) handle: u64,
+    pub(super) words: Option<[u32; 3]>,
+    pub(super) resource: u64,
+    pub(super) values: [u32; 4],
+    pub(super) rects: &'a [u8],
+}
+
+/// Parses a UAV clear's wire arguments; `None` when the value block is shorter than four words.
+/// Shared by [`dispatch_wire_entry`] and Stage 1 (`execpar.rs`).
+pub(super) fn parse_clear_uav_wire(args: &[u8]) -> Option<WireClearUav<'_>> {
+    let mut a = frame::rd::Rd::new(args);
+    let handle = a.u64();
+    let wb = a.bytes().unwrap_or(&[]);
+    let resource = a.u64();
+    let vb = a.bytes().unwrap_or(&[]);
+    if vb.len() < 16 {
+        return None;
+    }
+    let words = (wb.len() >= 12).then(|| [frame::rd::u32_at(wb, 0), frame::rd::u32_at(wb, 4), frame::rd::u32_at(wb, 8)]);
+    let values = [frame::rd::u32_at(vb, 0), frame::rd::u32_at(vb, 4), frame::rd::u32_at(vb, 8), frame::rd::u32_at(vb, 12)];
+    let _n = a.u32();
+    Some(WireClearUav { handle, words, resource, values, rects: a.bytes().unwrap_or(&[]) })
 }
 
 /// Decodes and dispatches one D3D12.X list entry from wire `args` onto `v` without heap
@@ -501,8 +539,8 @@ pub(super) fn dispatch_wire_entry<V: FastCmdVisitor>(v: &mut V, e: Entry, args: 
                 return false;
             }
             let mut buf = [0u32; 128];
-            for (dst, chunk) in buf[..n].iter_mut().zip(values.chunks_exact(4)) {
-                *dst = u32::from_le_bytes(chunk.try_into().unwrap());
+            for (dst, chunk) in buf[..n].iter_mut().zip(values.as_chunks::<4>().0.iter()) {
+                *dst = u32::from_le_bytes(*chunk);
             }
             v.set_root_constants(stage, slot, offset, &buf[..n]);
         }
@@ -531,11 +569,11 @@ pub(super) fn dispatch_wire_entry<V: FastCmdVisitor>(v: &mut V, e: Entry, args: 
                 if !V::ALLOW_OVERSIZED_SLICES {
                     return false;
                 }
-                let vec: Vec<VertexView> = b.chunks_exact(VertexView::SIZE).map(VertexView::parse_one).collect();
+                let vec: Vec<VertexView> = b.as_chunks::<{ VertexView::SIZE }>().0.iter().map(|c| VertexView::parse_one(c)).collect();
                 v.set_vertex_buffers(start, &vec);
             } else {
                 let mut buf = [VertexView { address: 0, size: 0, stride: 0 }; 16];
-                for (dst, chunk) in buf[..n].iter_mut().zip(b.chunks_exact(VertexView::SIZE)) {
+                for (dst, chunk) in buf[..n].iter_mut().zip(b.as_chunks::<{ VertexView::SIZE }>().0.iter()) {
                     *dst = VertexView::parse_one(chunk);
                 }
                 v.set_vertex_buffers(start, &buf[..n]);
@@ -549,11 +587,11 @@ pub(super) fn dispatch_wire_entry<V: FastCmdVisitor>(v: &mut V, e: Entry, args: 
                 if !V::ALLOW_OVERSIZED_SLICES {
                     return false;
                 }
-                let vec: Vec<Viewport> = b.chunks_exact(Viewport::SIZE).map(Viewport::parse_one).collect();
+                let vec: Vec<Viewport> = b.as_chunks::<{ Viewport::SIZE }>().0.iter().map(|c| Viewport::parse_one(c)).collect();
                 v.set_viewports(&vec);
             } else {
                 let mut buf = [Viewport { x: 0.0, y: 0.0, w: 0.0, h: 0.0, min_depth: 0.0, max_depth: 0.0 }; 16];
-                for (dst, chunk) in buf[..n].iter_mut().zip(b.chunks_exact(Viewport::SIZE)) {
+                for (dst, chunk) in buf[..n].iter_mut().zip(b.as_chunks::<{ Viewport::SIZE }>().0.iter()) {
                     *dst = Viewport::parse_one(chunk);
                 }
                 v.set_viewports(&buf[..n]);
@@ -572,12 +610,12 @@ pub(super) fn dispatch_wire_entry<V: FastCmdVisitor>(v: &mut V, e: Entry, args: 
                 if !V::ALLOW_OVERSIZED_SLICES {
                     return false;
                 }
-                let vec: Vec<u64> = b.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+                let vec: Vec<u64> = b.as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c)).collect();
                 v.set_heaps(&vec);
             } else {
                 let mut buf = [0u64; 4];
-                for (dst, chunk) in buf[..n].iter_mut().zip(b.chunks_exact(8)) {
-                    *dst = u64::from_le_bytes(chunk.try_into().unwrap());
+                for (dst, chunk) in buf[..n].iter_mut().zip(b.as_chunks::<8>().0.iter()) {
+                    *dst = u64::from_le_bytes(*chunk);
                 }
                 v.set_heaps(&buf[..n]);
             }
@@ -597,11 +635,11 @@ pub(super) fn dispatch_wire_entry<V: FastCmdVisitor>(v: &mut V, e: Entry, args: 
                 if !V::ALLOW_OVERSIZED_SLICES {
                     return false;
                 }
-                let vec: Vec<ResBarrier> = b.chunks_exact(ResBarrier::SIZE).map(ResBarrier::parse_one).collect();
+                let vec: Vec<ResBarrier> = b.as_chunks::<{ ResBarrier::SIZE }>().0.iter().map(|c| ResBarrier::parse_one(c)).collect();
                 v.barrier(&vec);
             } else {
                 let mut buf = [ResBarrier::Other(0); 16];
-                for (dst, chunk) in buf[..n].iter_mut().zip(b.chunks_exact(ResBarrier::SIZE)) {
+                for (dst, chunk) in buf[..n].iter_mut().zip(b.as_chunks::<{ ResBarrier::SIZE }>().0.iter()) {
                     *dst = ResBarrier::parse_one(chunk);
                 }
                 v.barrier(&buf[..n]);
@@ -633,6 +671,11 @@ pub(super) fn dispatch_wire_entry<V: FastCmdVisitor>(v: &mut V, e: Entry, args: 
             return with_rects_wire(rb, V::ALLOW_OVERSIZED_SLICES, |rects| {
                 v.clear_dsv(handle, flags, depth, stencil, rects);
             });
+        }
+        Entry::ClearUavUint | Entry::ClearUavFloat => {
+            let Some(w) = parse_clear_uav_wire(args) else { return false };
+            let float = e == Entry::ClearUavFloat;
+            return with_rects_wire(w.rects, V::ALLOW_OVERSIZED_SLICES, |rects| v.clear_uav(float, w.handle, w.words, w.resource, w.values, rects));
         }
         Entry::CopyBufferRegion => v.copy_buffer_region(a.u64(), a.u64(), a.u64(), a.u64(), a.u64()),
         Entry::CopyResource => v.copy_resource(a.u64(), a.u64()),
@@ -833,6 +876,11 @@ impl<S: CmdSink> FastCmdVisitor for CmdSinkAdapter<'_, S> {
         self.sink.be_mut().clear_dsv(t, flags, depth, stencil, rects);
     }
     #[inline]
+    fn clear_uav(&mut self, float: bool, handle: u64, words: Option<[u32; 3]>, resource: u64, values: [u32; 4], rects: &[Rect]) {
+        let u = self.sink.uav(handle, words, resource, self.seq);
+        self.sink.be_mut().clear_uav(&u, values, float, rects);
+    }
+    #[inline]
     fn copy_buffer_region(&mut self, dst: u64, dst_offset: u64, src: u64, src_offset: u64, len: u64) {
         self.sink.obj(dst, self.seq);
         self.sink.obj(src, self.seq);
@@ -989,11 +1037,10 @@ pub(super) fn replay_decoded_call<S: CmdSink>(
                     if let GroupBarrier::Texture { resource, .. } | GroupBarrier::Buffer { resource, .. } = *b {
                         sink.obj(resource, seq);
                     }
-                    if let GroupBarrier::Texture { resource, layout, .. } = *b {
-                        if layout[1] == 31 {
+                    if let GroupBarrier::Texture { resource, layout, .. } = *b
+                        && layout[1] == 31 {
                             sink.record_present_hint(resource);
                         }
-                    }
                 }
             }
             sink.be_mut().barrier_groups(&groups);
@@ -1058,6 +1105,10 @@ pub(super) fn replay_decoded_call<S: CmdSink>(
             let t = sink.target(targets, handle, true, seq);
             sink.be_mut().clear_dsv(t, flags, depth, stencil, &rects);
         }
+        Call::ClearUav { float, handle, words, resource, values, rects } => {
+            let u = sink.uav(handle, words, resource, seq);
+            sink.be_mut().clear_uav(&u, values, float, &rects);
+        }
         Call::ExecuteIndirect { signature, max, args, offset, count, count_offset } => {
             sink.obj(signature, seq);
             sink.obj(args, seq);
@@ -1102,6 +1153,7 @@ mod tests {
         ShortDispatchX(usize),
         ClearRtv(TargetRef, [f32; 4], Vec<Rect>),
         ClearDsv(TargetRef, u32, f32, u8, Vec<Rect>),
+        ClearUav(UavRef, [u32; 4], bool, Vec<Rect>),
         CopyTextureRegion(Option<TexLoc>, u32, u32, u32, Option<TexLoc>, Option<Box3>),
         Resolve(u64, u32, u64, u32, u32),
         ResolveQueries(u64, u32, u32, u32, u64, u64),
@@ -1153,6 +1205,9 @@ mod tests {
         }
         fn clear_dsv(&mut self, target: TargetRef, flags: u32, depth: f32, stencil: u8, rects: &[Rect]) {
             self.ops.push(Op::ClearDsv(target, flags, depth, stencil, rects.to_vec()));
+        }
+        fn clear_uav(&mut self, uav: &UavRef, values: [u32; 4], float: bool, rects: &[Rect]) {
+            self.ops.push(Op::ClearUav(uav.clone(), values, float, rects.to_vec()));
         }
         fn copy_texture_region(
             &mut self,
@@ -1207,6 +1262,10 @@ mod tests {
                 }
                 None => TargetRef { handle, resource: 0, desc: None, depth },
             }
+        }
+        fn uav(&mut self, handle: u64, words: Option<[u32; 3]>, resource: u64, seq: u64) -> UavRef {
+            self.obj(resource, seq);
+            UavRef { handle, words: words.unwrap_or([0; 3]), resource, resolved: Resolved::Stale }
         }
         fn record_present_hint(&mut self, resource: u64) {
             self.present_hint = Some(resource);
@@ -1539,6 +1598,45 @@ mod tests {
         push_bytes(&mut dsv_args, Some(&[]));
         assert_fast_matches_decode(Entry::ClearDsv, &dsv_args, &dsv_rec, true);
 
+        // 3b. ClearUavUint / ClearUavFloat (#213): the view's words travel in the call; 0, 2 and
+        // 17 rects (the serial stack cap falls back before any op), and a call without words.
+        for (entry, float) in [(Entry::ClearUavUint, false), (Entry::ClearUavFloat, true)] {
+            let values = [0u32, 7, 0x3f80_0000, 9];
+            let vbytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let words = [frame::views::VIEW_TAG, 5, 6];
+            let wbytes: Vec<u8> = words.iter().flat_map(|v| v.to_le_bytes()).collect();
+            for (n, with_words, expect_fast) in [(0usize, true, true), (2, true, true), (17, true, false), (0, false, true)] {
+                let mut rects = Vec::new();
+                for i in 0..n {
+                    for v in [i as i32, 1, 64, 64] {
+                        rects.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+                let mut args = Vec::new();
+                args.extend_from_slice(&0x7000u64.to_le_bytes());
+                push_bytes(&mut args, with_words.then_some(&wbytes[..]));
+                args.extend_from_slice(&0x55u64.to_le_bytes());
+                push_bytes(&mut args, Some(&vbytes));
+                args.extend_from_slice(&(n as u32).to_le_bytes());
+                push_bytes(&mut args, (n > 0).then_some(&rects[..]));
+                let sink = assert_fast_matches_decode(entry, &args, &[], expect_fast);
+                let Some(Op::ClearUav(u, v, f, r)) = sink.be.ops.last() else { panic!("no UAV clear in {:?}", sink.be.ops) };
+                assert_eq!((u.handle, u.resource, u.words, *v, *f, r.len()), (0x7000, 0x55, if with_words { words } else { [0; 3] }, values, float, n));
+                assert!(sink.be.ops.contains(&Op::Obj(0x55, 42)), "the resource is made known");
+            }
+            // A value block shorter than four words is not a fast call (the decoder reads zeros).
+            let mut short = Vec::new();
+            short.extend_from_slice(&0x7000u64.to_le_bytes());
+            push_bytes(&mut short, Some(&wbytes));
+            short.extend_from_slice(&0u64.to_le_bytes());
+            push_bytes(&mut short, Some(&vbytes[..8]));
+            short.extend_from_slice(&0u32.to_le_bytes());
+            push_bytes(&mut short, None);
+            let mut sink = MockSink::default();
+            assert!(!run_fast_call(&mut sink, 0x1000, 1, entry as u16, &short, &[]));
+            assert!(sink.be.ops.is_empty());
+        }
+
         // 4. CopyTextureRegion + Resolve + ResolveQueries
         let tex_loc = |res: u64, sub: u32| {
             let mut b = [0u8; 40];
@@ -1618,6 +1716,7 @@ mod tests {
         vp_len: usize,
         sc_len: usize,
         barrier_len: usize,
+        uav_rects: usize,
     }
 
     impl FastCmdVisitor for WorkerModeMockVisitor {
@@ -1666,6 +1765,9 @@ mod tests {
         fn sync(&mut self, _: u32, _: u32, _: u64, _: u64) {}
         fn clear_rtv(&mut self, _: u64, _: [f32; 4], _: &[Rect]) {}
         fn clear_dsv(&mut self, _: u64, _: u32, _: f32, _: u8, _: &[Rect]) {}
+        fn clear_uav(&mut self, _: bool, _: u64, _: Option<[u32; 3]>, _: u64, _: [u32; 4], rects: &[Rect]) {
+            self.uav_rects = rects.len();
+        }
         fn copy_buffer_region(&mut self, _: u64, _: u64, _: u64, _: u64, _: u64) {}
         fn copy_resource(&mut self, _: u64, _: u64) {}
         fn copy_texture_region(&mut self, _: &[u8]) -> bool {
@@ -1723,6 +1825,17 @@ mod tests {
         push_bytes(&mut br_args, Some(&vec![0u8; 17 * ResBarrier::SIZE]));
         assert!(dispatch_wire_entry(&mut vis, Entry::Barrier, &br_args));
         assert_eq!(vis.barrier_len, 17);
+
+        // A UAV clear with 17 rectangles runs in worker mode (no serial fallback, #213).
+        let mut uav = Vec::new();
+        uav.extend_from_slice(&0x7000u64.to_le_bytes());
+        push_bytes(&mut uav, Some(&[0u8; 12]));
+        uav.extend_from_slice(&0u64.to_le_bytes());
+        push_bytes(&mut uav, Some(&[0u8; 16]));
+        uav.extend_from_slice(&17u32.to_le_bytes());
+        push_bytes(&mut uav, Some(&vec![0u8; 17 * Rect::SIZE]));
+        assert!(dispatch_wire_entry(&mut vis, Entry::ClearUavUint, &uav));
+        assert_eq!(vis.uav_rects, 17);
     }
 
     #[test]

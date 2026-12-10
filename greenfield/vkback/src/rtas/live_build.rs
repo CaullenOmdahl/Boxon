@@ -200,7 +200,7 @@ impl VulkanBackend {
         let mut topo_words = Vec::with_capacity(cap);
         let mut blas_pins: Vec<(u64, u64)> = Vec::with_capacity(cap * 3);
 
-        for chunk in geoms.chunks_exact(GEOM_STRIDE) {
+        for chunk in geoms.as_chunks::<{ GEOM_STRIDE }>().0.iter() {
             let geom_type = u32::from_le_bytes(chunk[0..4].try_into().unwrap());
             let g_flags = u32::from_le_bytes(chunk[4..8].try_into().unwrap());
             let index_fmt = u32::from_le_bytes(chunk[8..12].try_into().unwrap());
@@ -726,7 +726,7 @@ impl VulkanBackend {
         used_blas.clear();
         let frame_no = self.present_no;
         let (mut last_va, mut last_da, mut last_ins) = (0u64, 0u64, 0u64);
-        for chunk in raw.chunks_exact_mut(64) {
+        for chunk in raw.as_chunks_mut::<64>().0.iter_mut() {
             total += 1;
             let guest_blas_va = u64::from_le_bytes(chunk[56..64].try_into().unwrap());
             if guest_blas_va == 0 {
@@ -943,7 +943,7 @@ impl VulkanBackend {
 
         let t_slots = crate::tick::Tick::now();
         self.rtas.live.stats.host_tlas_built += 1;
-        if self.rtas.live.stats.host_tlas_built % 10 == 0 && self.rtas.live.slabs.len() >= MAX_SLABS.saturating_sub(2) {
+        if self.rtas.live.stats.host_tlas_built.is_multiple_of(10) && self.rtas.live.slabs.len() >= MAX_SLABS.saturating_sub(2) {
             let mut accels = Vec::new();
             let evict_retire = self.sync.serial + 2;
             self.rtas.live.evict_stale_blas(frame_no, 60, evict_retire, &mut accels);

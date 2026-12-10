@@ -81,6 +81,9 @@ impl<W: Write> Backend for LogBackend<W> {
     fn execute_indirect(&mut self, s: Id, m: u32, a: Id, ao: u64, c: Id, co: u64) {
         self.line(format!("execute_indirect sig {s:#x} max {m} args {a:#x}+{ao:#x} count {c:#x}+{co:#x}"));
     }
+    fn clear_uav(&mut self, u: &UavRef, v: [u32; 4], float: bool, r: &[Rect]) {
+        self.line(format!("clear_uav {:#x} res {:#x} {v:x?} float {float} rects {}", u.handle, u.resource, r.len()));
+    }
     fn clear_rtv(&mut self, t: TargetRef, c: [f32; 4], r: &[Rect]) {
         self.line(format!("clear_rtv {:#x} {c:?} rects {}", t.resource, r.len()));
     }

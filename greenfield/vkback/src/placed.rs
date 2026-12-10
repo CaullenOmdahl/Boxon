@@ -192,8 +192,8 @@ impl VulkanBackend {
             self.res.shown.0.resize(i + 1, 0);
         }
         self.res.shown.0[i] = new_raw;
-        if old_raw != 0 {
-            if let Some(n) = self.res.shown.1.get_mut(&old_raw) {
+        if old_raw != 0
+            && let Some(n) = self.res.shown.1.get_mut(&old_raw) {
                 *n -= 1;
                 if *n == 0 {
                     self.res.shown.1.remove(&old_raw);
@@ -203,7 +203,6 @@ impl VulkanBackend {
                     }
                 }
             }
-        }
         if image.is_some() {
             self.desc.image_slots.insert(index);
             *self.res.shown.1.entry(new_raw).or_insert(0) += 1;
@@ -215,8 +214,8 @@ impl VulkanBackend {
     /// were already updated across worker shards (#168).
     pub(crate) fn apply_fast_tex_deltas(&mut self, img_deltas: &[(u64, u64)], res_deltas: &[(u64, u64, u32)]) {
         for &(old_raw, new_raw) in img_deltas {
-            if old_raw != 0 {
-                if let Some(n) = self.res.shown.1.get_mut(&old_raw) {
+            if old_raw != 0
+                && let Some(n) = self.res.shown.1.get_mut(&old_raw) {
                     *n -= 1;
                     if *n == 0 {
                         self.res.shown.1.remove(&old_raw);
@@ -225,21 +224,19 @@ impl VulkanBackend {
                         }
                     }
                 }
-            }
             if new_raw != 0 {
                 *self.res.shown.1.entry(new_raw).or_insert(0) += 1;
             }
         }
         for &(old_res, new_res, index) in res_deltas {
-            if old_res != 0 {
-                if let Some(n) = self.res.naming.get_mut(&old_res) {
+            if old_res != 0
+                && let Some(n) = self.res.naming.get_mut(&old_res) {
                     *n = n.saturating_sub(1);
                     if *n == 0 {
                         self.res.naming.remove(&old_res);
                         self.res.unnamed.insert(old_res, (std::time::Instant::now(), self.res.frame_no));
                     }
                 }
-            }
             if new_res != 0 {
                 let n = self.res.naming.entry(new_res).or_insert(0);
                 *n += 1;

@@ -452,13 +452,13 @@ mod tests {
         assert!(stdout.contains("\"status\":\"ok\""), "dxil-probe convert failed: {stdout}");
         assert!(stdout.contains("\"srv:rtas:heap\":1"), "expected RTAS heap binding in {stdout}");
 
-        if let Ok(dis) = std::process::Command::new("spirv-dis").arg("--no-header").arg(&out_spv).output() {
-            if dis.status.success() {
-                let spv_txt = String::from_utf8_lossy(&dis.stdout);
-                assert!(spv_txt.contains("OpRayQueryInitializeKHR"), "missing OpRayQueryInitializeKHR in SPIR-V");
-                assert!(spv_txt.contains("OpRayQueryProceedKHR"), "missing OpRayQueryProceedKHR in SPIR-V");
-                assert!(spv_txt.contains("Binding 7"), "missing Binding 7 (AS_BINDING) in SPIR-V");
-            }
+        if let Ok(dis) = std::process::Command::new("spirv-dis").arg("--no-header").arg(&out_spv).output()
+            && dis.status.success()
+        {
+            let spv_txt = String::from_utf8_lossy(&dis.stdout);
+            assert!(spv_txt.contains("OpRayQueryInitializeKHR"), "missing OpRayQueryInitializeKHR in SPIR-V");
+            assert!(spv_txt.contains("OpRayQueryProceedKHR"), "missing OpRayQueryProceedKHR in SPIR-V");
+            assert!(spv_txt.contains("Binding 7"), "missing Binding 7 (AS_BINDING) in SPIR-V");
         }
         if let Ok(val) = std::process::Command::new("spirv-val").arg(&out_spv).output() {
             assert!(

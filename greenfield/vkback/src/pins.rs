@@ -10,7 +10,7 @@
 //!   `VkDeviceMemory` directly without sparse `Window` indirection, so they stay pinned across
 //!   draws and retirement until `vkDestroyImage` in `retire()`/`Drop` (`O5`).
 //! - **Live descriptor & D3D12 buffer pins**: Live slot buffer addresses (`view_addr`) and
-//!   D3D12 buffer objects (`buffers`) are scanned once every 60 presents in `demote::plan_vram_demotion`
+//!   D3D12 buffer objects (`buffers`) are scanned by the stepped demotion planner (`demote::step_vram_demotion`, started at most once every 60 presents)
 //!   at zero per-slot hot-path cost (`#194`).
 //! - **Transient frame-ring pins (`transient_rings`)**: Per-draw/dispatch GPU accesses (VB/IB,
 //!   `ExecuteIndirect`, root buffers, RTAS inputs, copies, readbacks) pin 1 MiB pages into a
@@ -155,16 +155,14 @@ impl DirectBufferPins {
         out
     }
 
-    /// Returns `true` if `[addr, addr + len)` overlaps any linear-in-place `vk::Image` hard pin
-    /// bound directly to raw chunk `VkDeviceMemory` (which must never move chunks, `#194`).
-    pub(crate) fn is_linear_image_range(&self, addr: u64, len: u64) -> bool {
-        if len == 0 || self.linear_images.is_empty() {
-            return false;
-        }
-        let end = addr.saturating_add(len);
-        self.linear_images
-            .values()
-            .any(|&(la, ll)| ll != 0 && addr < la.saturating_add(ll) && la < end)
+    /// Raw `(addr, len)` of every linear-in-place `vk::Image` hard pin bound directly to raw chunk
+    /// `VkDeviceMemory` (which must never move chunks, `#194`), in no particular order.
+    ///
+    /// INVARIANT (#232): callers that test many ranges (the 60-present demotion scan) merge these
+    /// once (`demote::merge_intervals`) and binary-search them; a per-range linear scan over every
+    /// hard pin cost 31-41 ms of `present()` every 60 frames (~14.8k pins x ~1.4k mappings).
+    pub(crate) fn linear_image_ranges(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.linear_images.values().copied()
     }
 }
 

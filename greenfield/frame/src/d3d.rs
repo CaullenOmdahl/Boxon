@@ -27,7 +27,7 @@ impl Viewport {
         }
     }
     pub fn parse(b: &[u8]) -> Vec<Viewport> {
-        b.chunks_exact(Self::SIZE).map(Self::parse_one).collect()
+        b.as_chunks::<{ Self::SIZE }>().0.iter().map(|c| Self::parse_one(c)).collect()
     }
 }
 
@@ -46,7 +46,7 @@ impl Rect {
         Rect { left: i32_at(c, 0), top: i32_at(c, 4), right: i32_at(c, 8), bottom: i32_at(c, 12) }
     }
     pub fn parse(b: &[u8]) -> Vec<Rect> {
-        b.chunks_exact(Self::SIZE).map(Self::parse_one).collect()
+        b.as_chunks::<{ Self::SIZE }>().0.iter().map(|c| Self::parse_one(c)).collect()
     }
 }
 
@@ -103,7 +103,7 @@ impl VertexView {
         VertexView { address: u64_at(c, 0), size: u32_at(c, 8), stride: u32_at(c, 12) }
     }
     pub fn parse(b: &[u8]) -> Vec<VertexView> {
-        b.chunks_exact(Self::SIZE).map(Self::parse_one).collect()
+        b.as_chunks::<{ Self::SIZE }>().0.iter().map(|c| Self::parse_one(c)).collect()
     }
 }
 
@@ -134,7 +134,7 @@ impl ResBarrier {
         }
     }
     pub fn parse(b: &[u8]) -> Vec<ResBarrier> {
-        b.chunks_exact(Self::SIZE).map(Self::parse_one).collect()
+        b.as_chunks::<{ Self::SIZE }>().0.iter().map(|c| Self::parse_one(c)).collect()
     }
 }
 

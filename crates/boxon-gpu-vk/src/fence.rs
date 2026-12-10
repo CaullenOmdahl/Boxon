@@ -273,7 +273,7 @@ mod tests {
         assert!(events.iter().all(|e| !e.is_null()));
         assert_eq!(wait(f, 5, events[0]), S_OK);
         assert_eq!(wait(f, 9, events[1]), S_OK);
-        // SAFETY (below): valid events.
+        // SAFETY: valid events.
         let set = |e| unsafe { WaitForSingleObject(e, 0) } == WAIT_OBJECT_0;
 
         crate::queue::Written::Value(5).write(at, 8);

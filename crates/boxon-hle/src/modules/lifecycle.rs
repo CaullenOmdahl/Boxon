@@ -463,6 +463,7 @@ fn toggle_title_borderless(hwnd: HWND) -> bool {
         return false;
     }
 
+    // SAFETY: an all-zero `WINDOWPLACEMENT` is a valid value (plain integers and rectangles).
     let mut placement = wm::WINDOWPLACEMENT {
         length: size_of::<wm::WINDOWPLACEMENT>() as u32,
         ..unsafe { std::mem::zeroed() }

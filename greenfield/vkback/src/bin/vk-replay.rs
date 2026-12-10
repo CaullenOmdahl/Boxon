@@ -230,7 +230,7 @@ fn main() {
                 let mut stats = (f32::MAX, f32::MIN);
                 for i in 0..w * h {
                     let px: [u8; 3] = match d.format {
-                        28 | 29 | 27 => [got[i * 4], got[i * 4 + 1], got[i * 4 + 2]],
+                        27..=29 => [got[i * 4], got[i * 4 + 1], got[i * 4 + 2]],
                         34 => { let g = |c: usize| (f16(u16::from_le_bytes([got[i * 4 + 2 * c], got[i * 4 + 2 * c + 1]])).clamp(0.0, 1.0) * 255.0) as u8; [g(0), g(1), 0] }
                         10 => { let g = |c: usize| (f16(u16::from_le_bytes([got[i * 8 + 2 * c], got[i * 8 + 2 * c + 1]])).clamp(0.0, 1.0) * 255.0) as u8; [g(0), g(1), g(2)] }
                         19 | 20 | 39 | 40 | 41 => { let v = f32::from_le_bytes(got[i * 4..i * 4 + 4].try_into().unwrap()); stats = (stats.0.min(v), stats.1.max(v)); let b = (v.clamp(0.0, 1.0) * 255.0) as u8; [b, b, b] }
@@ -277,7 +277,7 @@ fn main() {
         let (bpp, nch) = match desc.format {
             10 => (8, 4),
             34 => (4, 2),
-            28 | 29 | 27 => (4, 4),
+            27..=29 => (4, 4),
             19 | 20 | 39 | 40 | 41 => (4, 1),
             f => {
                 println!("compare {r:#x}: format {f} not handled");
@@ -287,7 +287,7 @@ fn main() {
         let dec = |b: &[u8], i: usize, c: usize| -> f32 {
             match desc.format {
                 10 | 34 => f16(u16::from_le_bytes([b[i + 2 * c], b[i + 2 * c + 1]])),
-                28 | 29 | 27 => f32::from(b[i + c]) / 255.0,
+                27..=29 => f32::from(b[i + c]) / 255.0,
                 _ => f32::from_le_bytes(b[i..i + 4].try_into().unwrap()),
             }
         };

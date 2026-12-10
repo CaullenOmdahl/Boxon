@@ -58,10 +58,13 @@ unsafe fn with_cached_mapping<T>(
     }
     {
         let mut w = chunk_maps().write().unwrap_or_else(|e| e.into_inner());
-        if w.contains_key(&fd) {
-            libc::munmap(p, map_len);
-        } else {
-            w.insert(fd, MappedChunk { ptr: p, len: map_len });
+        match w.entry(fd) {
+            std::collections::hash_map::Entry::Occupied(_) => {
+                libc::munmap(p, map_len);
+            }
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(MappedChunk { ptr: p, len: map_len });
+            }
         }
     }
     let g = chunk_maps().read().unwrap_or_else(|e| e.into_inner());
@@ -228,14 +231,13 @@ unsafe fn copy_from_wc(src: *const u8, dst: *mut u8, len: usize) {
 
 pub(crate) unsafe fn read_backing(handle: &OsHandle, off: u64, out: &mut [u8]) -> Result<()> {
     let _t = crate::span!("sys read_backing");
-    if handle.0 >= 0 {
-        if with_cached_mapping(handle.0, off, out.len(), |src| {
+    if handle.0 >= 0
+        && with_cached_mapping(handle.0, off, out.len(), |src| {
             copy_from_wc(src, out.as_mut_ptr(), out.len());
         })
         .is_some()
-        {
-            return Ok(());
-        }
+    {
+        return Ok(());
     }
     let (base, pre) = (off / PAGE * PAGE, (off % PAGE) as usize);
     let p = libc::mmap(std::ptr::null_mut(), out.len() + pre, libc::PROT_READ,

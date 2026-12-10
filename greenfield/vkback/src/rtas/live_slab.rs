@@ -282,6 +282,36 @@ impl LiveRtasState {
         Ok((addr, false))
     }
 
+    /// Makes the first TLAS instance ring and one ready spare when live mode starts, with every page
+    /// already written, so the first `live_build_tlas` calls never allocate (`vkAllocateMemory` +
+    /// map) or first-touch a fresh mapping on the renderer.
+    ///
+    /// INVARIANT (#234): the ring the first TLAS build would make lazily (`inst_ring_alloc_cap`'s
+    /// default, 32 MiB) and the one its first busy wrap would make (`alloc_inst_slice`) exist, CPU
+    /// pages faulted in, before the title's first `RtasBuild`. Measured: those lazy steps landed in
+    /// the opening cutscene's streaming burst and took 23-577 ms in `rtas:  tlas map+copy_insts`
+    /// (the allocation ioctl and the first-touch faults wait behind amdgpu buffer reservations during
+    /// the burst, #231). A failure here only leaves the lazy path as before.
+    pub(crate) fn prewarm_inst_ring(&mut self, d: &crate::dev::Dev) -> Result<(), String> {
+        let make = || -> Result<Buf, String> {
+            let buf = d.buffer(inst_ring_alloc_cap(0), vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR, true)?;
+            if !buf.ptr.is_null() {
+                // SAFETY: `buf.ptr` maps all `buf.size` bytes of a buffer no GPU work uses yet.
+                unsafe { std::ptr::write_bytes(buf.ptr, 0, buf.size as usize) };
+            }
+            Ok(buf)
+        };
+        if self.inst_ring.is_none() {
+            self.inst_ring = Some(make()?);
+            self.inst_ring_cursor = 0;
+            self.inst_ring_busy_serial = 0;
+        }
+        if self.inst_ring_pool.is_empty() {
+            self.inst_ring_pool.push_back((0, make()?));
+        }
+        Ok(())
+    }
+
     // INVARIANT (#131): Never wrap `inst_ring` over uncompleted GPU reads; rotate to a pooled
     // completed buffer (`busy_serial <= completed_serial`) or allocate a fresh buffer instead.
     pub(super) fn alloc_inst_slice(

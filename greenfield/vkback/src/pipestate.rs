@@ -213,12 +213,15 @@ pub fn masks_samples(g: &GraphicsState) -> bool {
     g.sample_mask & all != all
 }
 
+/// Vertex input translation result: bindings, attributes, `vb_floats` mask and diagnostic notes.
+type VertexInputState = (Vec<vk::VertexInputBindingDescription>, Vec<vk::VertexInputAttributeDescription>, u32, Vec<(&'static str, String)>);
+
 /// Translates `g`'s input elements against a vertex shader input signature `(name, semantic_index, reg, system_value)`.
 /// Returns `(bindings, attributes, vb_floats_mask, diagnostic_notes)`.
 pub fn vertex_input_from(
     g: &GraphicsState,
     sig: Option<&[(String, u32, u32, u32)]>,
-) -> (Vec<vk::VertexInputBindingDescription>, Vec<vk::VertexInputAttributeDescription>, u32, Vec<(&'static str, String)>) {
+) -> VertexInputState {
     let (mut binds, mut attrs, mut fails) = (vec![], vec![], vec![]);
     let mut vb_floats = 0u32;
     if g.inputs.is_empty() {
@@ -267,6 +270,8 @@ pub fn vertex_input_from(
 }
 
 /// Destination for dynamic pipeline-state commands (`Tape` or worker-local `TapeData`).
+// reason: each method has the Vulkan valid-usage contract of the identically named `vkCmdSet*` call.
+#[allow(clippy::missing_safety_doc)]
 pub trait DynSink {
     unsafe fn viewports(&mut self, cb: vk::CommandBuffer, vp: &[vk::Viewport]);
     unsafe fn scissors(&mut self, cb: vk::CommandBuffer, sc: &[vk::Rect2D]);
@@ -339,6 +344,8 @@ impl ListState {
     ///
     /// # Safety
     /// `cb` is recording, inside the draw's rendering pass, with its graphics pipeline bound.
+    // reason: the dynamic-state record mirrors the pieces of one draw; no natural grouping.
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn record(&mut self, mut dev: impl DynSink, cb: vk::CommandBuffer, g: Option<&GraphicsState>, topo: vk::PrimitiveTopology, mesh: bool, vp: &[vk::Viewport], sc: &[vk::Rect2D], counts: &mut Counts) {
         let set = &mut self.set;
         set.start(cb);

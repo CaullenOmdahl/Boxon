@@ -244,13 +244,11 @@ impl crate::VulkanBackend {
         }
         for tr in trs {
             for (c, slot) in &tr.roots {
-                if *c == 'u' {
-                    if let Some(a) = self.rec.root_view(stage, *slot) {
-                        if a != 0 && self.sync.pro_root_uavs.last() != Some(&a) {
+                if *c == 'u'
+                    && let Some(a) = self.rec.root_view(stage, *slot)
+                        && a != 0 && self.sync.pro_root_uavs.last() != Some(&a) {
                             self.sync.pro_root_uavs.push(a);
                         }
-                    }
-                }
             }
         }
     }
@@ -329,11 +327,10 @@ impl crate::VulkanBackend {
                     self.touched.push(r);
                 }
             }
-            if let Some(d) = self.rec.depth_target {
-                if !self.touched.contains(&d.resource) {
+            if let Some(d) = self.rec.depth_target
+                && !self.touched.contains(&d.resource) {
                     self.touched.push(d.resource);
                 }
-            }
             colors.reserve(self.rec.targets.len());
             for i in 0..self.rec.targets.len() {
                 let t = self.rec.targets[i];
@@ -376,8 +373,8 @@ impl crate::VulkanBackend {
         // Rect lists: each three vertices become a 4-vertex strip (the fourth corner computed
         // from the title's vertex buffer, or vertex id 3 for shaders without one).
         let mut rects: Option<(Vec<u64>, u64)> = None;
-        if self.rec.topology == 17 && !rect_gs {
-            if let DrawCall::Draw { vertex_count, start_vertex, .. } = call {
+        if self.rec.topology == 17 && !rect_gs
+            && let DrawCall::Draw { vertex_count, start_vertex, .. } = call {
                 let (slots, floats) = (&*vb_slots, vb_floats);
                 let n = (vertex_count / 3).min(64);
                 if vertex_count / 3 > 64 {
@@ -430,7 +427,6 @@ impl crate::VulkanBackend {
                     self.fail("rect list drawn as a triangle list", || format!("pipeline {id:#x} slots {slots:?}"));
                 }
             }
-        }
         let topo = if rects.is_some() { vk::PrimitiveTopology::TRIANGLE_STRIP } else { topo };
         unsafe {
             if self.qstats {
@@ -464,7 +460,7 @@ impl crate::VulkanBackend {
             let bytes = std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 4);
             self.vk.cmd_push_constants(cb, layout, vk::ShaderStageFlags::ALL, 0, bytes);
             self.pipes.pstate.pipeline = id;
-            self.rec.list_state.record(&self.vk, cb, self.pipes.pipelines.get(&id).and_then(|p| p.graphics.as_deref()), topo, call_kind_mesh, &vp, &sc, &mut self.pipes.pstate);
+            self.rec.list_state.record(&self.vk, cb, self.pipes.pipelines.get(&id).and_then(|p| p.graphics.as_deref()), topo, call_kind_mesh, vp, sc, &mut self.pipes.pstate);
             // Before the vertex binds: a pipeline without dynamic strides in between took them (a mesh
             // draw binds no vertex buffers and counts as one).
             self.rec.list_state.set.pipeline(!call_kind_mesh && pipejob::strides_dynamic(vb_slots.len()));
@@ -584,7 +580,7 @@ impl crate::VulkanBackend {
         self.sync_op(|| format!("draw pipeline {p:#x} targets {t}"));
         // Live: only in the trace frame's per-op mode, where the draw has run by now (`sync_op`).
         let ms_listed = |me: &Self| crate::envc!("VKB_MSDEBUG").is_ok_and(|v| v == "1" || { let d = me.pipeline_desc(p); v.split(',').any(|h| !h.is_empty() && d.contains(h)) });
-        if self.msdebug.is_some() && matches!(call_kind_mesh, true) && !self.lost && !(self.live && self.sync.batch) && ms_listed(self) {
+        if self.msdebug.is_some() && call_kind_mesh && !self.lost && !(self.live && self.sync.batch) && ms_listed(self) {
             self.msdebug_report(&format!("pipeline {p:#x}"));
         }
         if self.qstats && !self.lost {
@@ -797,7 +793,7 @@ mod tests {
         let u = &w[6..];
         assert_eq!(u[0], 0xCAFE_BABE);
         assert_eq!(u[1], 0x400);
-        assert_eq!(u[2], ((crate::RAW_TWIN - 1) << 5) as u32);
+        assert_eq!(u[2], ((crate::RAW_TWIN - 1) << 5));
         assert_eq!(u[3], 0x1234_5678);
         assert_eq!(u[4], 0x5566_7788);
         assert_eq!(u[5], 0x1122_3344);

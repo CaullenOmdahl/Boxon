@@ -14,10 +14,10 @@ fn main() {
         if let frame::decode::Call::Targets { handles, depth, .. } = &r.call {
             for &h in handles.iter().chain(depth.iter()) {
                 let mut b = [0u8; 40];
-                if rep.mem.read(h, &mut b) { if let Some(t) = frame::views::TargetRecord::parse(&b) {
+                if rep.mem.read(h, &mut b) && let Some(t) = frame::views::TargetRecord::parse(&b) {
                     let d = match scan.objects.latest(t.resource).map(|o| &o.kind) { Some(frame::objects::Kind::Resource(r)) => format!("{:?}", r.desc), _ => "?".into() };
                     s.push_str(&format!("\n      target {h:#x} -> {:#x} {:?} desc {:?} :: {d}", t.resource, t.desc, t.described));
-                } }
+                }
             }
         }
         println!("[{i}] seq {} slots {} {s}", c.seq, c.slots.1);

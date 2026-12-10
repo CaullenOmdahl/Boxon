@@ -660,6 +660,49 @@ static FUNCTIONS: Table<24> = {
 };
 const _: () = assert!(object::slots(&FUNCTIONS) >= object::console_slots::DESCRIPTOR_HEAP);
 
+/// One view as the live view table sends it (`ViewEntry`): a kind byte, then its fields.
+#[cfg(all(windows, feature = "vklive"))]
+fn put_view(out: &mut Vec<u8>, view: &View) {
+    let put = |out: &mut Vec<u8>, w: u32| out.extend_from_slice(&w.to_le_bytes());
+    let words = |out: &mut Vec<u8>, ws: &[u32]| ws.iter().for_each(|w| out.extend_from_slice(&w.to_le_bytes()));
+    match view {
+        View::Constant(a, s) => { out.push(0); out.extend_from_slice(&a.to_le_bytes()); put(out, *s); }
+        View::Shader(r, d) => { out.push(1); out.extend_from_slice(&(*r as u64).to_le_bytes()); out.push(u8::from(d.is_some())); words(out, &d.unwrap_or_default()); }
+        View::Unordered(r, c, d) => { out.push(2); out.extend_from_slice(&(*r as u64).to_le_bytes()); out.extend_from_slice(&(*c as u64).to_le_bytes()); out.push(u8::from(d.is_some())); words(out, &d.unwrap_or_default()); }
+        View::Sampler(d) => { out.push(3); words(out, d); }
+        View::ConsoleSampler(d) => { out.push(4); words(out, d); }
+        View::Placed(u, r, d) => { out.push(5); out.push(u8::from(*u)); words(out, r); words(out, d); }
+    }
+}
+
+/// Live: entry `i` now holds `view` at `generation` (called under the table's lock).
+#[cfg(all(windows, feature = "vklive"))]
+fn live_entry(i: u32, generation: u32, view: &View) {
+    use crate::record::{Arg, Bytes, Entry};
+    let mut b = Vec::with_capacity(64);
+    put_view(&mut b, view);
+    let bytes = Bytes(b.as_ptr(), b.len());
+    crate::record::view_table(Entry::ViewEntry, &[&i as &dyn Arg, &generation, &bytes]);
+}
+
+/// Live: shape number `at` is `shape` (called under the table's lock).
+#[cfg(all(windows, feature = "vklive"))]
+fn live_shape(at: u32, (unordered, resource, rest): &Shape) {
+    use crate::record::{Arg, Bytes, Entry};
+    let mut b = Vec::with_capacity(1 + 28 * 4);
+    b.push(u8::from(*unordered));
+    resource.iter().chain(rest.iter()).for_each(|w| b.extend_from_slice(&w.to_le_bytes()));
+    let bytes = Bytes(b.as_ptr(), b.len());
+    crate::record::view_table(Entry::ViewShape, &[&at as &dyn Arg, &bytes]);
+}
+
+/// Live: entry `i` was freed; records naming it at an older generation are stale.
+#[cfg(all(windows, feature = "vklive"))]
+fn live_forget(i: u32, generation: u32) {
+    use crate::record::{Arg, Entry};
+    crate::record::view_table(Entry::ViewForget, &[&i as &dyn Arg, &generation]);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -912,47 +955,4 @@ mod tests {
         assert_eq!(create(desc, Placement { address, size: 7 }, &mut h), S_OK);
         assert_ne!(slot::<extern "system" fn(This) -> u64>(h, 0x48)(h), address);
     }
-}
-
-/// One view as the live view table sends it (`ViewEntry`): a kind byte, then its fields.
-#[cfg(all(windows, feature = "vklive"))]
-fn put_view(out: &mut Vec<u8>, view: &View) {
-    let put = |out: &mut Vec<u8>, w: u32| out.extend_from_slice(&w.to_le_bytes());
-    let words = |out: &mut Vec<u8>, ws: &[u32]| ws.iter().for_each(|w| out.extend_from_slice(&w.to_le_bytes()));
-    match view {
-        View::Constant(a, s) => { out.push(0); out.extend_from_slice(&a.to_le_bytes()); put(out, *s); }
-        View::Shader(r, d) => { out.push(1); out.extend_from_slice(&(*r as u64).to_le_bytes()); out.push(u8::from(d.is_some())); words(out, &d.unwrap_or_default()); }
-        View::Unordered(r, c, d) => { out.push(2); out.extend_from_slice(&(*r as u64).to_le_bytes()); out.extend_from_slice(&(*c as u64).to_le_bytes()); out.push(u8::from(d.is_some())); words(out, &d.unwrap_or_default()); }
-        View::Sampler(d) => { out.push(3); words(out, d); }
-        View::ConsoleSampler(d) => { out.push(4); words(out, d); }
-        View::Placed(u, r, d) => { out.push(5); out.push(u8::from(*u)); words(out, r); words(out, d); }
-    }
-}
-
-/// Live: entry `i` now holds `view` at `generation` (called under the table's lock).
-#[cfg(all(windows, feature = "vklive"))]
-fn live_entry(i: u32, generation: u32, view: &View) {
-    use crate::record::{Arg, Bytes, Entry};
-    let mut b = Vec::with_capacity(64);
-    put_view(&mut b, view);
-    let bytes = Bytes(b.as_ptr(), b.len());
-    crate::record::view_table(Entry::ViewEntry, &[&i as &dyn Arg, &generation, &bytes]);
-}
-
-/// Live: shape number `at` is `shape` (called under the table's lock).
-#[cfg(all(windows, feature = "vklive"))]
-fn live_shape(at: u32, (unordered, resource, rest): &Shape) {
-    use crate::record::{Arg, Bytes, Entry};
-    let mut b = Vec::with_capacity(1 + 28 * 4);
-    b.push(u8::from(*unordered));
-    resource.iter().chain(rest.iter()).for_each(|w| b.extend_from_slice(&w.to_le_bytes()));
-    let bytes = Bytes(b.as_ptr(), b.len());
-    crate::record::view_table(Entry::ViewShape, &[&at as &dyn Arg, &bytes]);
-}
-
-/// Live: entry `i` was freed; records naming it at an older generation are stale.
-#[cfg(all(windows, feature = "vklive"))]
-fn live_forget(i: u32, generation: u32) {
-    use crate::record::{Arg, Entry};
-    crate::record::view_table(Entry::ViewForget, &[&i as &dyn Arg, &generation]);
 }

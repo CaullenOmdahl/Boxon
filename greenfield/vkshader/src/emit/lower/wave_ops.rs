@@ -1235,11 +1235,11 @@ impl<'a> Lower<'a> {
     /// plus the lane index. (A bijection while each host wave holds a
     /// wave-aligned run of flat ids, as the console's waves do.)
     pub(super) fn swap_pair_half(&mut self, half: u8) {
-        if let Some(ps) = self.pairs.as_mut() {
-            if ps.active_half != half {
-                std::mem::swap(&mut self.vals, &mut ps.hi_vals);
-                ps.active_half = half;
-            }
+        if let Some(ps) = self.pairs.as_mut()
+            && ps.active_half != half
+        {
+            std::mem::swap(&mut self.vals, &mut ps.hi_vals);
+            ps.active_half = half;
         }
     }
 

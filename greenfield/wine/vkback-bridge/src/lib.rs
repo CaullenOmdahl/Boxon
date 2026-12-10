@@ -577,7 +577,7 @@ extern "C" fn live_remap(args: *mut c_void) -> i32 {
                 vec![]
             } else {
                 let p = unsafe { std::slice::from_raw_parts(c.a[1] as *const u64, 2 * n) };
-                p.chunks_exact(2).map(|r| (r[0], r[1])).collect()
+                p.as_chunks::<2>().0.iter().map(|r| (r[0], r[1])).collect()
             };
             // Deferred only while a renderer runs to release it.
             let deferred = what == REMAP_DEFERRED && LIVE_TX.lock().unwrap_or_else(|p| p.into_inner()).is_some() && !STOPPED.load(Relaxed);
@@ -713,27 +713,35 @@ extern "C" fn live_demote_take(args: *mut c_void) -> i32 {
 /// deadlocks behind `MAPPING.write()` while `vkback-live` waits on `maporder::wait_done`.
 extern "C" fn umem_migrate(args: *mut c_void) -> i32 {
     let c_head = unsafe { &mut *(args as *mut Call) };
+    // Lat trace (`VKB_LAT`, frames.py): `migpause <us waited for the renderer to park> <held>`,
+    // `migend 0 0`, `migrate <bytes moved> <us>` per range (#232: where demotion batches stall).
     match c_head.a[2] {
         2 => {
-            c_head.ret = i64::from(migrate_pause_begin());
+            let t0 = std::time::Instant::now();
+            let held = migrate_pause_begin();
+            vkback::lat::ev("migpause", t0.elapsed().as_micros() as u64, u64::from(held));
+            c_head.ret = i64::from(held);
             return 0;
         }
         3 => {
             if c_head.a[0] != 0 {
                 migrate_pause_end();
             }
+            vkback::lat::ev("migend", 0, 0);
             c_head.ret = 0;
             return 0;
         }
         _ => {}
     }
     entry(args, |c, m| {
+        let t0 = std::time::Instant::now();
         let _pause = (c.a[3] == 0).then(MigratePauseGuard::acquire);
         let res = if c.a[2] != 0 {
             m.compact_vram_range(c.a[0] as usize, c.a[1])
         } else {
             m.migrate_range(c.a[0] as usize, c.a[1], Kind::GttWriteCombined)
         };
+        vkback::lat::ev("migrate", res.as_ref().map_or(0, |s| s.bytes_migrated), t0.elapsed().as_micros() as u64);
         match res {
             Ok(stats) => {
                 if stats.bytes_migrated > 0 {

@@ -616,7 +616,9 @@ pub fn emit(
         if !splits.is_empty() {
             let why = crate::env_var_os("BOXON_WAVE_WHY").is_some();
             let halves = native.wave64 && lower::host_max_wave() == 32;
-            let try_widen = |p: &ir::Program, st: &structure::Structured| -> Result<Option<HostShader>, Result<(HostShader, Option<u32>), ShaderError>> {
+            // reason: the `Err` side carries the whole failed `widen` outcome so the caller can fall through to it.
+            #[allow(clippy::result_large_err)]
+            let try_widen = |p: &ir::Program, st: &structure::Structured| -> WidenOutcome {
                 let splits = lower::scalar_splits(p, st).unwrap_or_default();
                 if splits.is_empty() {
                     return Ok(None);
@@ -873,6 +875,9 @@ fn emit_forms(
 /// `seed`: branches taken wave-wide from the start; each round also takes the branches
 /// around scalars a lane branch writes ([`lower::scalar_splits`]) that its structure still
 /// has per lane.
+/// `Ok(None)`: nothing to widen; `Ok(Some)`: widened; `Err`: the failed [`widen`] outcome, passed on.
+type WidenOutcome = Result<Option<HostShader>, Result<(HostShader, Option<u32>), ShaderError>>;
+
 /// Scope constant-edge threading for [`widen`] to uniform diamonds reachable from the
 /// failing `Unsupported` block(s), iterating if threading exposes a later failing site and
 /// falling back to a minimal edge subset only if backward-reachable diamonds stall.
@@ -880,10 +885,7 @@ fn try_thread_for_widen(
     p: &ir::Program,
     st: &structure::Structured,
     first_offset: usize,
-    try_widen: &dyn Fn(
-        &ir::Program,
-        &structure::Structured,
-    ) -> Result<Option<HostShader>, Result<(HostShader, Option<u32>), ShaderError>>,
+    try_widen: &dyn Fn(&ir::Program, &structure::Structured) -> WidenOutcome,
 ) -> Option<HostShader> {
     let mut cur_p = p.clone();
     let mut cur_st = st.clone();
@@ -1201,6 +1203,8 @@ fn emit_program_plain(
 
 #[cfg(test)]
 mod tests {
+    // reason: the test words spell every hardware instruction field (including zero ones) as `value << shift`.
+    #![allow(clippy::identity_op)]
     #[cfg(windows)]
     use super::bitcode::Attr;
     use super::lower::LOOP_LIMIT;
@@ -3083,7 +3087,7 @@ mod barycentric_tests {
             0xBF88_000B,    // s_cbranch_execz -> end (skip 11 words)
             // B_wide:
             0xD761_0002,
-            (128 + 0) << 9 | 22, // v_writelane_b32 v2, s22, 0 (triggers scalar_splits)
+            128 << 9 | 22, // v_writelane_b32 v2, s22, 0 (triggers scalar_splits)
             0xBE97_0380,         // s_mov_b32 s23, 0
             0xBE97_3C17,         // s_and_saveexec_b32 s23, s23 (always 0 -> dead arm)
             0xBF88_0002,         // s_cbranch_execz -> B_join (skip 2 words)

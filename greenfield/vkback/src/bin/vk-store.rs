@@ -135,20 +135,18 @@ fn seed(store: &Path, dirs: &[String]) -> Result<(), String> {
             if in_containers {
                 if let Some((st, h)) = container_name(&fname) {
                     seen_files += 1;
-                    if !stage_of.contains_key(h) {
-                        if let Ok(code) = std::fs::read(e.path()) {
+                    if !stage_of.contains_key(h)
+                        && let Ok(code) = std::fs::read(e.path()) {
                             let n = code.len();
                             out.add(Write::Container { stage: st.to_owned(), hash: h.to_owned(), code: Arc::new(code) }, n)?;
                             stage_of.insert(h.to_owned(), st.to_owned());
                             added += 1;
                         }
-                    }
                 }
-            } else if in_cache {
-                if let Some(h) = fname.strip_suffix(".meta.json").filter(|h| h.len() == 32) {
+            } else if in_cache
+                && let Some(h) = fname.strip_suffix(".meta.json").filter(|h| h.len() == 32) {
                     translated.insert(h.to_owned());
                 }
-            }
         }
     }
     let have: HashSet<(String, String)> = out.db.wanted()?.into_iter().collect();
@@ -299,11 +297,10 @@ fn legacy_fallbacks(source: &Path, db: &Path, allow_legacy_db: bool) -> (Option<
 
 fn merged_containers(source: &Path, legacy_source: Option<&Path>) -> Result<Vec<(String, String, u32)>, String> {
     let mut out = Vec::new();
-    if let Some(leg) = legacy_source.filter(|p| p.is_file()) {
-        if let Ok(c) = shaderdb::with_readonly(leg, Kind::Source, |d| d.containers()) {
+    if let Some(leg) = legacy_source.filter(|p| p.is_file())
+        && let Ok(c) = shaderdb::with_readonly(leg, Kind::Source, |d| d.containers()) {
             out.extend(c);
         }
-    }
     if source.is_file() || legacy_source.is_none() {
         out.extend(shaderdb::with(source, Kind::Source, |d| d.containers())?);
     }
@@ -312,11 +309,10 @@ fn merged_containers(source: &Path, legacy_source: Option<&Path>) -> Result<Vec<
 
 fn merged_states(source: &Path, legacy_source: Option<&Path>) -> Result<HashMap<String, Vec<u8>>, String> {
     let mut out = HashMap::new();
-    if let Some(leg) = legacy_source.filter(|p| p.is_file()) {
-        if let Ok(st) = shaderdb::with_readonly(leg, Kind::Source, |d| d.states()) {
+    if let Some(leg) = legacy_source.filter(|p| p.is_file())
+        && let Ok(st) = shaderdb::with_readonly(leg, Kind::Source, |d| d.states()) {
             out.extend(st);
         }
-    }
     if source.is_file() || legacy_source.is_none() {
         out.extend(shaderdb::with(source, Kind::Source, |d| d.states())?);
     }
@@ -921,8 +917,8 @@ fn bake_pipelines(store: &Path, raw_args: &[String]) -> Result<(), String> {
                             first_err.lock().unwrap().get_or_insert_with(|| format!("missing or bad state {st_hash}"));
                             continue;
                         };
-                        if g.topology == RECT_PIPELINE {
-                            if let Some((_, vs_hash)) = entry.shaders.iter().find(|(st, _)| st == "vertex") {
+                        if g.topology == RECT_PIPELINE
+                            && let Some((_, vs_hash)) = entry.shaders.iter().find(|(st, _)| st == "vertex") {
                                 let ps_hash = entry.shaders.iter().find(|(st, _)| st == "pixel").map(|(_, h)| h.as_str());
                                 let rect = tools.rect_ready(vs_hash, ps_hash).or_else(|| {
                                     tools.rect_gs(("vertex", vs_hash), ps_hash.map(|p| ("pixel", p))).ok()
@@ -931,7 +927,6 @@ fn bake_pipelines(store: &Path, raw_args: &[String]) -> Result<(), String> {
                                     stages.push((vk::ShaderStageFlags::GEOMETRY, Code::Shared(gs), None));
                                 }
                             }
-                        }
                         let vs_sig = entry
                             .shaders
                             .iter()
@@ -1002,6 +997,64 @@ fn bake_pipelines(store: &Path, raw_args: &[String]) -> Result<(), String> {
         after_bytes as f64 / 1048576.0,
         t0.elapsed().as_secs_f64()
     );
+    Ok(())
+}
+
+fn plan_gc(base: &Path, active_db: &Path) -> (Vec<(PathBuf, u64)>, u64) {
+    let keep_prefix = active_db.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let mut out = Vec::new();
+    let mut total = 0u64;
+    for ent in std::fs::read_dir(base).into_iter().flatten().flatten() {
+        let p = ent.path();
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue };
+        if name.starts_with("tr-")
+            && (name.ends_with(".sqlite") || name.ends_with(".sqlite-wal") || name.ends_with(".sqlite-shm"))
+            && name != keep_prefix
+            && !name.starts_with(&format!("{keep_prefix}-"))
+        {
+            let bytes = ent.metadata().map_or(0, |m| m.len());
+            total += bytes;
+            out.push((p, bytes));
+        }
+    }
+    let tmp = base.join("tmp");
+    for ent in std::fs::read_dir(&tmp).into_iter().flatten().flatten() {
+        let p = ent.path();
+        if p.is_file() {
+            let bytes = ent.metadata().map_or(0, |m| m.len());
+            total += bytes;
+            out.push((p, bytes));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    (out, total)
+}
+
+fn gc(store: &Path, raw_args: &[String]) -> Result<(), String> {
+    let mut dry_run = false;
+    for a in raw_args {
+        match a.as_str() {
+            "--dry-run" => dry_run = true,
+            other => return Err(format!("unknown option for gc: {other}")),
+        }
+    }
+    let (active_db, _, _) = resolve_tr_db(store, None)?;
+    let base = db_base(store);
+    let (targets, total) = plan_gc(&base, &active_db);
+    println!(
+        "vk-store gc: active db {} ({} obsolete files, {:.1} MB)",
+        active_db.display(),
+        targets.len(),
+        total as f64 / 1048576.0
+    );
+    for (p, bytes) in &targets {
+        if dry_run {
+            println!("  would remove {} ({:.1} MB)", p.display(), *bytes as f64 / 1048576.0);
+        } else {
+            std::fs::remove_file(p).map_err(|e| format!("remove {}: {e}", p.display()))?;
+            println!("  removed {} ({:.1} MB)", p.display(), *bytes as f64 / 1048576.0);
+        }
+    }
     Ok(())
 }
 
@@ -1094,62 +1147,4 @@ mod tests {
         assert_eq!(done_s.trim().parse::<usize>().unwrap(), 256);
         assert_eq!(total_s.trim().parse::<usize>().unwrap(), 1024);
     }
-}
-
-fn plan_gc(base: &Path, active_db: &Path) -> (Vec<(PathBuf, u64)>, u64) {
-    let keep_prefix = active_db.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let mut out = Vec::new();
-    let mut total = 0u64;
-    for ent in std::fs::read_dir(base).into_iter().flatten().flatten() {
-        let p = ent.path();
-        let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue };
-        if name.starts_with("tr-")
-            && (name.ends_with(".sqlite") || name.ends_with(".sqlite-wal") || name.ends_with(".sqlite-shm"))
-            && name != keep_prefix
-            && !name.starts_with(&format!("{keep_prefix}-"))
-        {
-            let bytes = ent.metadata().map_or(0, |m| m.len());
-            total += bytes;
-            out.push((p, bytes));
-        }
-    }
-    let tmp = base.join("tmp");
-    for ent in std::fs::read_dir(&tmp).into_iter().flatten().flatten() {
-        let p = ent.path();
-        if p.is_file() {
-            let bytes = ent.metadata().map_or(0, |m| m.len());
-            total += bytes;
-            out.push((p, bytes));
-        }
-    }
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    (out, total)
-}
-
-fn gc(store: &Path, raw_args: &[String]) -> Result<(), String> {
-    let mut dry_run = false;
-    for a in raw_args {
-        match a.as_str() {
-            "--dry-run" => dry_run = true,
-            other => return Err(format!("unknown option for gc: {other}")),
-        }
-    }
-    let (active_db, _, _) = resolve_tr_db(store, None)?;
-    let base = db_base(store);
-    let (targets, total) = plan_gc(&base, &active_db);
-    println!(
-        "vk-store gc: active db {} ({} obsolete files, {:.1} MB)",
-        active_db.display(),
-        targets.len(),
-        total as f64 / 1048576.0
-    );
-    for (p, bytes) in &targets {
-        if dry_run {
-            println!("  would remove {} ({:.1} MB)", p.display(), *bytes as f64 / 1048576.0);
-        } else {
-            std::fs::remove_file(p).map_err(|e| format!("remove {}: {e}", p.display()))?;
-            println!("  removed {} ({:.1} MB)", p.display(), *bytes as f64 / 1048576.0);
-        }
-    }
-    Ok(())
 }

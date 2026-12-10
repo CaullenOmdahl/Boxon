@@ -243,7 +243,7 @@ pub(crate) fn scan_ebarrier_groups_raw(
         let b = a.bytes().unwrap_or(&[]);
         match kind {
             1 => {
-                for chunk in b.chunks_exact(64) {
+                for chunk in b.as_chunks::<64>().0.iter() {
                     let resource = frame::rd::u64_at(chunk, 24);
                     let is_present = frame::rd::u32_at(chunk, 20) == 31;
                     on_resource(resource, is_present);
@@ -253,7 +253,7 @@ pub(crate) fn scan_ebarrier_groups_raw(
                 }
             }
             2 => {
-                for chunk in b.chunks_exact(40) {
+                for chunk in b.as_chunks::<40>().0.iter() {
                     on_resource(frame::rd::u64_at(chunk, 16), false);
                     let sync = [frame::rd::u32_at(chunk, 0), frame::rd::u32_at(chunk, 4)];
                     let access = [frame::rd::u32_at(chunk, 8), frame::rd::u32_at(chunk, 12)];
@@ -261,7 +261,7 @@ pub(crate) fn scan_ebarrier_groups_raw(
                 }
             }
             0 => {
-                for chunk in b.chunks_exact(16) {
+                for chunk in b.as_chunks::<16>().0.iter() {
                     let sync = [frame::rd::u32_at(chunk, 0), frame::rd::u32_at(chunk, 4)];
                     let access = [frame::rd::u32_at(chunk, 8), frame::rd::u32_at(chunk, 12)];
                     need = merge_ebarrier_need(need, sync, access);

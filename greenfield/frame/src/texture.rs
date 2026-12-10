@@ -183,13 +183,12 @@ impl TextureInfo {
         let mut contents_format = desc.format;
         let source = if let Some((index, t)) = host {
             // The host copy may use a stand-in format (86 and 115 as RGBA8).
-            if let Some(f) = t.footprints.first().map(|f| f.format) {
-                if f != desc.format {
-                    if let Some(hf) = tiling::format(f) {
-                        element_bytes = hf.bytes;
-                        contents_format = f;
-                    }
-                }
+            if let Some(f) = t.footprints.first().map(|f| f.format)
+                && f != desc.format
+                && let Some(hf) = tiling::format(f)
+            {
+                element_bytes = hf.bytes;
+                contents_format = f;
             }
             Source::HostBin { index }
         } else {
@@ -353,7 +352,7 @@ impl TextureInfo {
         }
         let block = self.block.max(1);
         let mut base = t.planes[0].layout.read_from(first).min(self.mips - 1);
-        let whole = |side: u32| side != 0 && side % block == 0;
+        let whole = |side: u32| side != 0 && side.is_multiple_of(block);
         while base > 0 && !(whole(self.width >> base) && whole(self.height >> base)) {
             base -= 1;
         }
@@ -536,7 +535,7 @@ mod tests {
         assert!(runs.iter().all(|r| r[0] + r[2] <= tiled_bytes && r[1] + r[2] <= info.contents_bytes));
         // The CPU detile reads the held prefix alone too (live.rs reads `tiled_bytes` of title
         // memory), with the levels the whole texture's detile gives (boxon-formats).
-        let full: Vec<u8> = (0..whole).map(|i| (i * 7 >> 3) as u8).collect();
+        let full: Vec<u8> = (0..whole).map(|i| ((i * 7) >> 3) as u8).collect();
         let held = info.detile(&full[..tiled_bytes as usize]).unwrap();
         let whole_out = TextureInfo::build(TexKey::Object(1), desc, Some(0x10000), None, 0).unwrap().detile(&full).unwrap();
         assert_eq!(held[..], whole_out[whole_out.len() - held.len()..]);
@@ -559,7 +558,7 @@ mod tests {
         let Source::TitleMemory { tiled_bytes, .. } = info.source else { panic!("{:?}", info.source) };
         let eq = boxon_formats::xor::RenderXor::new(false, 4, 513, 357).unwrap();
         assert_eq!(tiled_bytes, eq.size());
-        let tiled: Vec<u8> = (0..tiled_bytes).map(|i| (i * 13 >> 2) as u8).collect();
+        let tiled: Vec<u8> = (0..tiled_bytes).map(|i| ((i * 13) >> 2) as u8).collect();
         let out = info.detile(&tiled).unwrap();
         let mut want = vec![0u8; out.len()];
         assert!(eq.detile(&tiled, 513, 357, &mut want, 513 * 4));

@@ -215,6 +215,8 @@ fn post_dominators(m: &Module) -> Vec<usize> {
 
     let mut succs_rev: Vec<Vec<usize>> = vec![Vec::new(); total];
     let mut preds_rev: Vec<Vec<usize>> = vec![Vec::new(); total];
+    // reason: `b` indexes the block list and both reverse-edge tables.
+    #[allow(clippy::needless_range_loop)]
     for b in 0..n {
         let s = successors(m.blocks[b].term);
         if matches!(m.blocks[b].term, Some(Term::Ret)) {

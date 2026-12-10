@@ -333,6 +333,9 @@ pub(crate) fn decode_buf_range(srv: bool, desc: &[u32; 10], base: u64, rsize: u6
     decode_buf_desc(srv, desc[0], first, num, stride, raw0, base, rsize)
 }
 
+/// Result of [`decode_buf_view`]: `(at, len, entry, texel, is_zero_or_null)` with `texel` the optional `(typed, stride)` shape.
+type BufViewPlan = (u64, u64, u32, Option<(bool, u32)>, bool);
+
 /// Decodes a D3D12 buffer SRV/UAV description relative to `[base, base + rsize)` and checks
 /// alignment against `view_align` and `texel_align`.
 ///
@@ -346,7 +349,7 @@ pub(crate) fn decode_buf_view(
     rsize: u64,
     view_align: u64,
     texel_align: u64,
-) -> Option<(u64, u64, u32, Option<(bool, u32)>, bool)> {
+) -> Option<BufViewPlan> {
     let d = decode_buf_range(srv, desc, base, rsize)?;
     if d.is_null {
         return Some((0, 0, 0, None, true));

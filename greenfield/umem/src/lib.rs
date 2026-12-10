@@ -596,8 +596,14 @@ pub struct Memory {
 /// CPU reads of VRAM or write-combined GTT by our own code, per caller: bytes since the last
 /// warning, when that was.
 static SLOW_READS: Mutex<Vec<(&'static str, u64, Option<std::time::Instant>)>> = Mutex::new(Vec::new());
+/// A warning sink callback.
+type WarnFn = Box<dyn Fn(&str) + Send + Sync>;
+
+/// Bind-run updates `(start, len, bound)` produced by carving mappings.
+pub(crate) type BindRuns = Vec<(usize, u64, bool)>;
+
 /// Where the warnings go (stderr until set).
-static WARN_SINK: std::sync::OnceLock<Box<dyn Fn(&str) + Send + Sync>> = std::sync::OnceLock::new();
+static WARN_SINK: std::sync::OnceLock<WarnFn> = std::sync::OnceLock::new();
 
 /// Sends the slow-read warnings to `f` (vkback: its log).
 pub fn set_warn_sink(f: Box<dyn Fn(&str) + Send + Sync>) {
@@ -796,10 +802,14 @@ impl Memory {
     }
 
     /// Enter a mapping into the lookup (and queue its bind).
+    // reason: internal bookkeeping call mirroring the mapping record fields one-to-one.
+    #[allow(clippy::too_many_arguments)]
     fn insert_mapping(&self, st: &mut State, start: usize, len: u64, block: u64, chunk: u32, chunk_off: u64, bind: bool, cpu: bool, overwrite: bool) -> Result<()> {
         self.insert_mapping_with(st, start, len, block, chunk, chunk_off, bind, cpu, overwrite, true)
     }
 
+    // reason: internal bookkeeping call mirroring the mapping record fields one-to-one.
+    #[allow(clippy::too_many_arguments)]
     fn insert_mapping_with(&self, st: &mut State, start: usize, len: u64, block: u64, chunk: u32, chunk_off: u64, bind: bool, cpu: bool, overwrite: bool, update_runs: bool) -> Result<()> {
         let _t = crate::span!("book insert_mapping");
         let mut recs = Vec::new();
@@ -849,7 +859,7 @@ impl Memory {
 
     /// Like [`Self::carve`], optionally deferring `set_runs_before` updates (`update_runs = false`)
     /// and returning any left-leftover start `ms < s` whose predecessor runs also need updating.
-    fn carve_with(&self, st: &mut State, s: usize, e: usize, unbind: bool, update_runs: bool) -> Result<(Vec<(usize, u64, bool)>, Option<usize>)> {
+    fn carve_with(&self, st: &mut State, s: usize, e: usize, unbind: bool, update_runs: bool) -> Result<(BindRuns, Option<usize>)> {
         let _t = crate::span!("book carve");
         let hits: Vec<usize> = st.maps.range(..e).rev()
             .take_while(|(&ms, m)| ms + m.len as usize > s).map(|(&ms, _)| ms).collect();
@@ -870,7 +880,7 @@ impl Memory {
                     // caller unmaps it after the carve): a sampled range's bytes are hashed now.
                     st.stale_count += 1;
                     // (A GPU-only piece has no CPU view to hash: never sampled.)
-                    let sample = (m.cpu && st.stale_count % STALE_SAMPLE == 0).then(|| unsafe { content_hash(from as *const u8, to - from) });
+                    let sample = (m.cpu && st.stale_count.is_multiple_of(STALE_SAMPLE)).then(|| unsafe { content_hash(from as *const u8, to - from) });
                     let made = std::time::Instant::now();
                     st.stale.insert(from, Stale { end: to, chunk: m.chunk, chunk_off: m.chunk_off + (from - ms) as u64, made, sample });
                     st.stale_age.push_back((made, from));
@@ -944,7 +954,7 @@ impl Memory {
     }
 
     fn check_range(addr: usize, len: u64) -> Result<()> {
-        if addr as u64 % PAGE != 0 || len % PAGE != 0 || len == 0 { return Err(Error::Invalid("address and length must be 4 KiB aligned, length > 0")); }
+        if !(addr as u64).is_multiple_of(PAGE) || !len.is_multiple_of(PAGE) || len == 0 { return Err(Error::Invalid("address and length must be 4 KiB aligned, length > 0")); }
         if addr as u64 + len > ADDR_LIMIT { return Err(Error::Invalid("address above 2^48")); }
         Ok(())
     }

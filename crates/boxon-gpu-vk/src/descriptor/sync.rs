@@ -129,7 +129,8 @@ pub(crate) fn sync_heaps() {
         split_large_parts(&mut parts, MAX_SYNC_RANGE_BYTES, step as usize);
         split_large_parts(&mut fallback_parts, MAX_SYNC_RANGE_BYTES, step as usize);
         let pages_a_job = if port { pages_a_job.max(parts.len() / 48).max(1) } else { pages_a_job.max(1) };
-        static LOOSE_POOL: std::sync::Mutex<Vec<Vec<(u64, u64, [u32; 3])>>> = std::sync::Mutex::new(Vec::new());
+        type LooseBuf = Vec<(u64, u64, [u32; 3])>;
+        static LOOSE_POOL: std::sync::Mutex<Vec<LooseBuf>> = std::sync::Mutex::new(Vec::new());
         // A few pages a thread at a time: read, compared with what was last
         // seen there and sorted out, beside one another (14 ms a frame of one
         // thread at 160 pages, run faults-6).
@@ -243,6 +244,7 @@ pub(crate) fn sync_heaps() {
                         // INVARIANT (#181): Workers mutate disjoint `[first, first + count)` ranges
                         // of `Copied` concurrently; never slice `[0, mirrored_count)` across sibling
                         // threads, and preserve `SentSlots` stripe locks in `send_batch`.
+                        // SAFETY: this worker owns `[first, first + count)` of `Copied`, disjoint from its siblings' (INVARIANT above).
                         let part_seen_now = unsafe { copied.seen(first as u32, count as usize) };
                         for &index in &changed[prev_changed..] {
                             let Some(local) = index.checked_sub(first as u32) else {

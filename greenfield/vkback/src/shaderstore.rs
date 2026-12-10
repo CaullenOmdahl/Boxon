@@ -275,18 +275,16 @@ pub fn wanted_shaders_with_legacy(source: &Path, legacy: Option<&Path>) -> Resul
 pub fn write_created(tools: &Tools, record: bool, jobs: Vec<(String, Vec<u8>)>, state: Option<([u8; 16], Vec<u8>)>) {
     for (stage, code) in jobs {
         let hash = hex(&hash16(&code));
-        if let Some(code) = tools.mem.container_new(&stage, &hash, code) {
-            if record {
+        if let Some(code) = tools.mem.container_new(&stage, &hash, code)
+            && record {
                 // Dropped when the writer is behind (counted there): the bytes stay in memory.
                 let _ = tools.store(Write::Container { stage, hash, code });
             }
-        }
     }
-    if let (true, Some((h, blob))) = (record, state) {
-        if tools.mem.state_new(h) {
+    if let (true, Some((h, blob))) = (record, state)
+        && tools.mem.state_new(h) {
             let _ = tools.store(Write::State { hash: hex(&h), blob });
         }
-    }
 }
 
 /// One recorded pipeline as the start read found it: its shaders (stage, hash, container length)

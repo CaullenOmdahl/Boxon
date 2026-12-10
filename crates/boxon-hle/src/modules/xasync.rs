@@ -1430,6 +1430,7 @@ mod tests {
         static CLEANUPS: AtomicUsize = AtomicUsize::new(0);
         static REENTRANT_STATUS: AtomicUsize = AtomicUsize::new(0);
         extern "system" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
+            // SAFETY: the runtime passes a valid `ProviderData` for every provider callback.
             let block = unsafe { (*data).block };
             match op {
                 OP_BEGIN => S_OK,

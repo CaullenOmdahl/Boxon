@@ -24,6 +24,10 @@ pub(super) struct PreClearCall {
     pub(super) call_idx: u32,
     pub(super) target: TargetRef,
     pub(super) att: Option<ResolvedAtt>,
+    /// A UAV clear (`ClearUavUint` / `ClearUavFloat`, #213), resolved by Stage 1
+    /// (`VulkanBackend::plan_uav_clear`); `target` and `att` are unused for it. It shares the clears'
+    /// slab and cursor: each clear call, of either kind, owns one entry in stream order.
+    pub(super) uav: Option<crate::uavclear::UavPlan>,
 }
 
 pub(super) enum PreparedTexCopy {

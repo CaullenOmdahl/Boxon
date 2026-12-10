@@ -206,11 +206,10 @@ pub fn make_with_gpl(
                 DUAL_SOURCE_PIPES[2].fetch_add(u64::from(a.higher > 0), Relaxed);
             }
             // VKB_VALDUMP: every intermediate value of one pixel shader (spv_pass/valdump.rs, debug).
-            if *stage == vk::ShaderStageFlags::FRAGMENT {
-                if let Code::Db(_, _, hash) = code_of {
+            if *stage == vk::ShaderStageFlags::FRAGMENT
+                && let Code::Db(_, _, hash) = code_of {
                     crate::spv_pass::valdump::maybe_patch(&mut code, hash);
                 }
-            }
             let u = crate::pipestate::spirv_uses(&code);
             uses.interlock |= u.interlock;
             uses.subgroups |= u.subgroups;
@@ -462,7 +461,7 @@ pub(crate) fn init_vendor_id(vendor_id: u32) {
 fn compute_busy_threads(cores: usize, play: usize, is_windows: bool, vendor_id: u32, env_override: bool) -> usize {
     let base = cores.saturating_sub(2).max(play);
     if is_windows && vendor_id == AMD_VENDOR_ID && !env_override {
-        base.min(WIN_AMD_BUSY_CAP).max(1)
+        base.clamp(1, WIN_AMD_BUSY_CAP)
     } else {
         base
     }
@@ -560,12 +559,11 @@ impl Workers {
                             if q.closed && q.urgent.is_empty() && q.warm.is_empty() {
                                 return;
                             }
-                            if i < q.active {
-                                if let Some(j) = q.urgent.pop_front().or_else(|| q.warm.pop_front()) {
+                            if i < q.active
+                                && let Some(j) = q.urgent.pop_front().or_else(|| q.warm.pop_front()) {
                                     q.inflight.insert(j.id, (my_tid, false));
                                     break j;
                                 }
-                            }
                             q = queue.1.wait(q).unwrap_or_else(|e| e.into_inner());
                         }
                     };
@@ -602,6 +600,8 @@ impl Workers {
     }
 
     /// Queues `job`: first in line when a draw waits for it (`urgent`), else behind those.
+    // reason: the rejected job is handed back whole so the caller can run it inline.
+    #[allow(clippy::result_large_err)]
     pub fn send(&self, job: Job, urgent: bool) -> Result<(), Job> {
         let mut q = umem::lockwait::lock(&self.queue.0).unwrap_or_else(|e| e.into_inner());
         if q.closed {
@@ -636,7 +636,7 @@ impl Workers {
     /// Takes the finished results; waits up to `timeout` for one if there is none.
     pub fn take(&self, timeout: std::time::Duration) -> Vec<Done> {
         let (lock, cv) = &*self.done;
-        let mut v = umem::lockwait::lock(&lock).unwrap_or_else(|e| e.into_inner());
+        let mut v = umem::lockwait::lock(lock).unwrap_or_else(|e| e.into_inner());
         if v.is_empty() && !timeout.is_zero() {
             v = cv.wait_timeout(v, timeout).unwrap_or_else(|e| e.into_inner()).0;
         }
@@ -842,9 +842,7 @@ pub fn save_cache(dev: &ash::Device, cache: vk::PipelineCache, path: &PathBuf) -
 mod tests {
     #[test]
     fn the_cache_lives_under_boxon_vkback_and_names_the_device() {
-        let mut p = ash::vk::PhysicalDeviceProperties::default();
-        p.vendor_id = 0x1002;
-        p.device_id = 0x7550;
+        let mut p = ash::vk::PhysicalDeviceProperties { vendor_id: 0x1002, device_id: 0x7550, ..Default::default() };
         p.pipeline_cache_uuid[0] = 0xab;
         let path = super::cache_path(&p).unwrap();
         let s = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
@@ -891,7 +889,7 @@ mod depth_clip_tests {
         let (clamp, info) = depth_clip(true, true);
         assert!(clamp && info.unwrap().depth_clip_enable == ash::vk::TRUE);
         // Without it: clamp stands in for "no clip" (state.c:3742).
-        assert_eq!(depth_clip(false, false).0, true);
+        assert!(depth_clip(false, false).0);
         assert!(depth_clip(true, false).1.is_none());
     }
 }
@@ -968,9 +966,7 @@ mod wave_tests {
 
     #[test]
     fn pipeline_cache_path_includes_post_translation_pass_hash() {
-        let mut props = ash::vk::PhysicalDeviceProperties::default();
-        props.vendor_id = 0x1002;
-        props.device_id = 0x73bf;
+        let props = ash::vk::PhysicalDeviceProperties { vendor_id: 0x1002, device_id: 0x73bf, ..Default::default() };
         let path = super::cache_path(&props).unwrap();
         let name = path.file_name().unwrap().to_string_lossy();
         let suffix = format!("-{:08x}.bin", super::post_translation_pass_hash());

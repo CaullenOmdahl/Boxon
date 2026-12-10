@@ -91,7 +91,7 @@ impl Scale {
     pub fn new(d: &Dev) -> Result<Scale, String> {
         let e = |what: &str, x: vk::Result| format!("present scale {what}: {x}");
         unsafe {
-            let code: Vec<u32> = SPV.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+            let code: Vec<u32> = SPV.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
             let binds = [
                 vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE),
                 vk::DescriptorSetLayoutBinding::default().binding(1).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE),
@@ -140,6 +140,8 @@ impl Scale {
 
     /// Makes ready one frame: the intermediate for `bw` x `bh` (made again when the size changed;
     /// the previous present is done, see `Presenter::show`), a view of `src` (and optional `over`) and the descriptors.
+    // reason: one frame's prepare step; the arguments are its independent inputs.
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn prepare(&mut self, d: &Dev, cb: vk::CommandBuffer, src: vk::Image, fmt: vk::Format, bw: u32, bh: u32, over: Option<(vk::Image, vk::Format)>) -> Result<(), String> {
         unsafe {
             if self.inter.as_ref().is_some_and(|i| (i.w, i.h) != (bw, bh)) {

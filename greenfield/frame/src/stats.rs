@@ -320,12 +320,12 @@ impl Backend for StatsBackend<'_> {
         self.n("set_root_table");
         let mut hit = false;
         for &h in &self.bound_heaps {
-            if let Some(o) = self.scan.objects.get(h, self.seq) {
-                if let Kind::DescriptorHeap { kind, count, start: Some(st), .. } = &o.kind {
-                    let step = [32u64, 16, 128, 128].get(*kind as usize).copied().unwrap_or(32);
-                    if handle >= *st && handle < st + step * u64::from(*count) {
-                        hit = true;
-                    }
+            if let Some(o) = self.scan.objects.get(h, self.seq)
+                && let Kind::DescriptorHeap { kind, count, start: Some(st), .. } = &o.kind
+            {
+                let step = [32u64, 16, 128, 128].get(*kind as usize).copied().unwrap_or(32);
+                if handle >= *st && handle < st + step * u64::from(*count) {
+                    hit = true;
                 }
             }
         }
@@ -424,6 +424,12 @@ impl Backend for StatsBackend<'_> {
             self.issues.note("execute_indirect args resource missing", || format!("{args:#x}"));
         }
         self.shape_of_pipeline();
+    }
+    fn clear_uav(&mut self, u: &UavRef, _v: [u32; 4], _f: bool, _r: &[Rect]) {
+        self.n("clear_uav");
+        if !matches!(u.resolved, Resolved::View(_)) {
+            self.issues.note("clear of an unresolved unordered access view", || format!("{:#x}", u.handle));
+        }
     }
     fn clear_rtv(&mut self, t: TargetRef, _c: [f32; 4], _r: &[Rect]) {
         self.n("clear_rtv");

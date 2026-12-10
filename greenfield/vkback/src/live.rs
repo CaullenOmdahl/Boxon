@@ -37,12 +37,19 @@ pub use execpar::LIST_THREADS;
 pub use liststage::{Decoded, Decoder};
 use liststage::{ClosedList, Item, SyncStep};
 
+/// A job run in order on the container thread.
+type ContainerJob = Box<dyn FnOnce() + Send>;
+/// Standalone queue-signal hook: `(serial, fence, value)`.
+type SignalHook = Box<dyn FnMut(u64, u64, u64) + Send>;
+/// Standalone stamp-rewrite hook: the serial and the `(u64, u8, u32, u64)` stamp records.
+type StampsHook = Box<dyn FnMut(u64, Vec<(u64, u8, u32, u64)>) + Send>;
+
 /// Runs container jobs in order on one thread (`event_inner`, pipeline creations): the title's
 /// containers are hashed there (`shaderstore::write_created`). The thread touches no file.
-fn container_queue(job: Box<dyn FnOnce() + Send>) {
-    static TX: std::sync::OnceLock<Mutex<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>> = std::sync::OnceLock::new();
+fn container_queue(job: ContainerJob) {
+    static TX: std::sync::OnceLock<Mutex<std::sync::mpsc::Sender<ContainerJob>>> = std::sync::OnceLock::new();
     let tx = TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        let (tx, rx) = std::sync::mpsc::channel::<ContainerJob>();
         let _ = std::thread::Builder::new().name("vkback-containers".into()).spawn(move || {
             while let Ok(j) = rx.recv() {
                 // A panic in one job must not end the thread: every later shader's container
@@ -52,7 +59,7 @@ fn container_queue(job: Box<dyn FnOnce() + Send>) {
         });
         Mutex::new(tx)
     });
-    let _ = umem::lockwait::lock(&tx).unwrap_or_else(|p| p.into_inner()).send(job);
+    let _ = umem::lockwait::lock(tx).unwrap_or_else(|p| p.into_inner()).send(job);
 }
 
 /// The mark on a slot read the PE side left out (boxon-gpu-vk `record::DEDUPED`).
@@ -172,15 +179,18 @@ pub struct Live {
     frame_started: std::time::Instant,
     last_log: std::time::Instant,
     frame_ms: Vec<f64>,
+    /// Telemetry lines of the last 60-present window still to write, one per present (`#232`):
+    /// 2 = the texture-life line next, 1 = the memory line next, 0 = none.
+    tele_deferred: u8,
     gpu_ms: f64,
     pub log: Box<dyn FnMut(&str) + Send>,
     /// Standalone (`BOXON_VKBACK=2`): called with (serial, fence, value) at each queue signal;
     /// the fence is reached when the timeline passes `serial`.
-    pub on_signal: Option<Box<dyn FnMut(u64, u64, u64) + Send>>,
+    pub on_signal: Option<SignalHook>,
     /// Standalone: called with the serial of each submit.
     pub on_submit: Option<Box<dyn FnMut(u64) + Send>>,
     /// Standalone: timestamps to write again once the timeline reaches the serial.
-    pub on_stamps: Option<Box<dyn FnMut(u64, Vec<(u64, u8, u32, u64)>) + Send>>,
+    pub on_stamps: Option<StampsHook>,
     /// Renderer time spent on batches (µs), for the per-frame line.
     pub busy_us: u64,
     /// The last timeline serial handed to `on_submit`.
@@ -306,6 +316,11 @@ impl Live {
         let m2 = meta.clone();
         be.set_texture_provider(Box::new(move |k| provide(&m2, k)));
         be.live = true;
+        // #234: the TLAS instance ring is made here, not at the first TLAS build (live_slab.rs).
+        if be.accel_fn.is_some() && crate::rtas::hw_rt_enabled()
+            && let Err(e) = be.rtas.live.prewarm_inst_ring(&be.d) {
+                be.note("TLAS instance ring not made at start (made at the first build)", || e);
+            }
         if crate::envc!("VKB_MARKS").is_err() {
             be.marks_on = false;
         }
@@ -339,6 +354,7 @@ impl Live {
             frame_started: std::time::Instant::now(),
             last_log: std::time::Instant::now(),
             frame_ms: vec![],
+            tele_deferred: 0,
             gpu_ms: 0.0,
             log,
             on_signal: None,
@@ -438,18 +454,15 @@ impl Live {
         for i in &d.items {
             let Item::Event { kind, seq, at } = i else { continue };
             let e = Event { kind: *kind, seq: *seq, payload: &d.bytes[at.clone()] };
-            if let Parsed::Call { entry, this, args } = e.parse() {
-                if entry == Entry::Signal as u16 {
-                    if let Ok(rec) = decode::decode_call(entry, this, args) {
-                        if let Call::Signal { fence, value } = rec.call {
+            if let Parsed::Call { entry, this, args } = e.parse()
+                && entry == Entry::Signal as u16
+                    && let Ok(rec) = decode::decode_call(entry, this, args)
+                        && let Call::Signal { fence, value } = rec.call {
                             let serial = self.be.submitted_serial();
                             if let Some(f) = self.on_signal.as_mut() {
                                 f(serial, fence, value);
                             }
                         }
-                    }
-                }
-            }
         }
     }
 
@@ -537,14 +550,13 @@ impl Live {
                         }
                         // The table's shader list grew: the backend's view of it too.
                         self.sync_shaders();
-                        if let Create::Pipeline { .. } = &c.create {
-                            if let Some(Kind::Pipeline(p)) = self.objects.get(c.made, e.seq).map(|o| &o.kind) {
+                        if let Create::Pipeline { .. } = &c.create
+                            && let Some(Kind::Pipeline(p)) = self.objects.get(c.made, e.seq).map(|o| &o.kind) {
                                 let p = p.clone();
                                 let t0 = crate::tick::Tick::now();
                                 self.be.warm_title_created(c.made, &p);
                                 self.be.pf("live: create: warm-up key", t0);
                             }
-                        }
                         if let Some(o) = self.objects.get(c.made, e.seq) {
                             match &o.kind {
                                 Kind::Heap { .. } => {
@@ -906,11 +918,10 @@ impl Live {
         if w.address == 0 {
             return true;
         }
-        if let Some(&(v, serial)) = self.label_writes.get(&w.address) {
-            if serial > done && w.holds_for(v) {
+        if let Some(&(v, serial)) = self.label_writes.get(&w.address)
+            && serial > done && w.holds_for(v) {
                 return true;
             }
-        }
         let n = if w.wide { 8 } else { 4 };
         let mut raw = [0u8; 8];
         // A value nothing can read (not CPU-mapped and not in umem's mappings, `peek_small` reads both) is
@@ -1115,11 +1126,10 @@ impl Live {
         if !self.created.contains(&(id, o.created)) {
             let o = o.clone();
             self.created.insert((id, o.created));
-            if let Kind::Resource(r) = &o.kind {
-                if r.desc.is_some_and(|d| !d.is_buffer()) {
+            if let Kind::Resource(r) = &o.kind
+                && r.desc.is_some_and(|d| !d.is_buffer()) {
                     self.stats.textures_uploaded += 1;
                 }
-            }
             self.be.create_object(&o);
         }
         if o_latest_alive(&self.objects, id, made_at) {
@@ -1147,6 +1157,22 @@ impl Live {
                 TargetRef { handle, resource: 0, desc: None, depth }
             }
         }
+    }
+
+    /// The unordered access view a UAV clear names: the slot's `words` as the call carried them,
+    /// resolved through the view table now (as a dispatch's slot reads are), with the view's
+    /// resources made known to the backend.
+    // INVARIANT (#213): a clear resolves the words it carries, never the slot's current content.
+    fn uav(&mut self, handle: u64, words: Option<[u32; 3]>, resource: u64, seq: u64) -> UavRef {
+        let words = words.unwrap_or([0; 3]);
+        let resolved = if handle == 0 || words == [0; 3] { Resolved::NotAView(0) } else { self.resolve(words) };
+        self.obj(resource, seq);
+        if let Resolved::View(v) = &resolved {
+            for r in v.resource_pair() {
+                self.obj(r, seq);
+            }
+        }
+        UavRef { handle, words, resource, resolved }
     }
 
     /// Runs `cl`'s calls in the order of `picks` (index, with its slot reads): a whole list, or
@@ -1197,7 +1223,7 @@ fn monotonic_ns() -> u64 {
 fn provide(meta: &Mutex<HashMap<u64, ResMeta>>, k: &TexKey) -> Option<(TextureInfo, Option<Vec<u8>>)> {
     let (desc, address) = match k {
         TexKey::Object(id) => {
-            let m = *umem::lockwait::lock(&meta).unwrap().get(id)?;
+            let m = *umem::lockwait::lock(meta).unwrap().get(id)?;
             (m.desc, m.address)
         }
         TexKey::Placed { address, desc } => {

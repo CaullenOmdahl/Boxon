@@ -106,11 +106,10 @@ pub fn extract_console_bvh(mem: &[u8], root_ptr: u32, max_nodes: usize) -> Extra
                     continue;
                 }
                 for child_slot in (0..4).rev() {
-                    if let Some(child) = read_u32_le(mem, offset + child_slot * 4) {
-                        if child != BVH_NONE && !visited.contains(&child) {
+                    if let Some(child) = read_u32_le(mem, offset + child_slot * 4)
+                        && child != BVH_NONE && !visited.contains(&child) {
                             stack.push(child);
                         }
-                    }
                 }
             }
             6 => out.instance_ptrs.push(ptr),

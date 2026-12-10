@@ -699,6 +699,8 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
     };
     let mut blocks = p.blocks.clone();
     let mut any = false;
+    // reason: `b` indexes `p.blocks` and the cloned `blocks` being edited, and names the block.
+    #[allow(clippy::needless_range_loop)]
     for b in 0..n {
         let Exit::Branch { taken, not_taken } = p.blocks[b].exit else {
             continue;

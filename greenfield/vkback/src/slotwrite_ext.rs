@@ -9,6 +9,8 @@ use super::*;
 impl VulkanBackend {
     /// Commits a pre-resolved `(image, view)` to descriptor slot `index` (`write_existing_texture_slot`
     /// and `live/slots.rs::ChunkItem::Tex`).
+    // reason: one descriptor-slot commit; the arguments are the independent slot fields.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn commit_resolved_texture_slot(
         &mut self,
         addr: u64,

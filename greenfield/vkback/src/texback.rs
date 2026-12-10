@@ -135,6 +135,14 @@ impl TexBack {
         self.slots.get(&index).copied()
     }
 
+    /// The list being recorded wrote texture `id` (a UAV clear, `uavclear`): it is written back at
+    /// the end of the list as for a UAV slot read.
+    pub(crate) fn mark_written(&mut self, id: u64) {
+        if !self.written.contains(&id) {
+            self.written.push(id);
+        }
+    }
+
     #[inline]
     pub(crate) fn take_written(&mut self) -> Vec<u64> {
         std::mem::take(&mut self.written)
@@ -219,11 +227,10 @@ impl VulkanBackend {
     /// An op reads slot `index`: if it is an unordered view of a texture of the kinds, the list
     /// writes that texture (the shortcut in the module note).
     pub(crate) fn texback_read(&mut self, index: u32) {
-        if let Some(&id) = self.texback.slots.get(&index) {
-            if !self.texback.written.contains(&id) {
+        if let Some(&id) = self.texback.slots.get(&index)
+            && !self.texback.written.contains(&id) {
                 self.texback.written.push(id);
             }
-        }
     }
 
     /// Texture `id` is destroyed: its job goes once the GPU is past it.
@@ -357,7 +364,7 @@ impl VulkanBackend {
             r => {
                 // #164 / #167: Support 4-byte-aligned linear surfaces and `Xor(27)` (`SW_64KB_R_X`)
                 // mip-0 writeback when `detile_runs()` returns `Err(Unsupported)` (e.g. 512x512 fmt 28).
-                if let Some(xr) = xor27_mip0_runs(&info, img.bpp as u32, tiled_bytes) {
+                if let Some(xr) = xor27_mip0_runs(&info, img.bpp, tiled_bytes) {
                     (xr, true)
                 } else if info.contents_bytes > 0
                     && info.contents_bytes <= tiled_bytes

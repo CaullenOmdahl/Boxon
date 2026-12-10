@@ -163,6 +163,8 @@ impl ViewBlobCache {
     /// `kind == 2` placed).
     ///
     /// No-op if `words[0] != frame::views::VIEW_TAG` or `kind` is neither `0` nor `2`.
+    // reason: one view-cache insert; the arguments are the independent cache-key fields.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn insert_tex(
         &mut self,
         words: [u32; 3],

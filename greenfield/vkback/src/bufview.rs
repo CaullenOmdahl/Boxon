@@ -18,7 +18,7 @@ pub(crate) fn as_blob(dbx: &ash::ext::descriptor_buffer::Device, dsz: u64, tlas_
 /// `texel_align`.
 #[inline]
 pub(crate) fn buffer_view_aligned(at: u64, typed: bool, view_align: u64, texel_align: u64) -> bool {
-    at % view_align == 0 && (!typed || at % texel_align == 0)
+    at.is_multiple_of(view_align) && (!typed || at.is_multiple_of(texel_align))
 }
 
 impl VulkanBackend {
@@ -205,11 +205,10 @@ impl VulkanBackend {
             None => (0, 0, 0, None, false),
         };
         // VKB_WATCH_SHADER: the decoded view next to its description (`watch_dump`).
-        if !self.desc.slot_dbg.is_empty() {
-            if let Some(d) = self.desc.slot_dbg.get_mut(&index) {
+        if !self.desc.slot_dbg.is_empty()
+            && let Some(d) = self.desc.slot_dbg.get_mut(&index) {
                 d.push_str(&format!(" => buffer {at:#x}+{len:#x} entry {entry:#x}"));
             }
-        }
         let kind = if srv { 0 } else { 1 };
         // INVARIANT (#207): Any typed view failing `texel_align` (even when `texel_align >
         // view_align` and `at % view_align == 0`) must attach an `exact_view` home in
@@ -282,11 +281,10 @@ impl VulkanBackend {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn write_buffer_at(&mut self, index: u32, slot_addr: u64, fast_idx: Option<u32>, kind: u32, addr: u64, len: u64, entry: u32, cbv: bool, twin: bool, texel: Option<(bool, u32)>, now: bool) -> bool {
         static COVER: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-        if let Some(c) = *COVER.get_or_init(|| crate::envc!("VKB_COVER").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok())) {
-            if !cbv && addr <= c && c < addr + len {
+        if let Some(c) = *COVER.get_or_init(|| crate::envc!("VKB_COVER").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()))
+            && !cbv && addr <= c && c < addr + len {
                 eprintln!("[cover] {} view slot {index} {addr:#x}+{len:#x} covers {c:#x} (pipeline {:#x})", if kind == 0 { "SRV" } else { "UAV" }, self.rec.cur_pipeline);
             }
-        }
         if fast_idx.is_some() {
             self.desc.view_addr.insert_at(slot_addr, fast_idx, addr);
         } else {

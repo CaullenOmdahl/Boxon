@@ -54,6 +54,7 @@ mod exact;
 mod texcheck;
 mod flatviews;
 mod clear;
+mod uavclear;
 mod draw;
 mod msdebug;
 mod opwatch;
@@ -379,11 +380,11 @@ pub(crate) use viewcache::{Blob, DESC_MAX};
 pub(crate) fn hash_bytes(b: &[u8]) -> u64 {
     // FNV-1a over 8-byte words: cheap, enough to see a texture change.
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut words = b.chunks_exact(8);
-    for w in &mut words {
-        h = (h ^ u64::from_le_bytes(w.try_into().unwrap())).wrapping_mul(0x100_0000_01b3);
+    let (words, rest) = b.as_chunks::<8>();
+    for w in words {
+        h = (h ^ u64::from_le_bytes(*w)).wrapping_mul(0x100_0000_01b3);
     }
-    for &x in words.remainder() {
+    for &x in rest {
         h = (h ^ u64::from(x)).wrapping_mul(0x100_0000_01b3);
     }
     h ^ b.len() as u64

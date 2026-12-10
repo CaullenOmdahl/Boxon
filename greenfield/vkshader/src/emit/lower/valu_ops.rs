@@ -359,7 +359,7 @@ impl<'a> Lower<'a> {
                             let masked = self.s.m.bin(c, Bin::And, m0, mask);
                             let cond = self.s.m.cmp(c, pred::NE, masked, zero);
                             let mut next = Vec::with_capacity(vals.len() / 2);
-                            for pair in vals.chunks_exact(2) {
+                            for pair in vals.as_chunks::<2>().0 {
                                 next.push(self.s.m.select(c, cond, pair[1], pair[0]));
                             }
                             vals = next;

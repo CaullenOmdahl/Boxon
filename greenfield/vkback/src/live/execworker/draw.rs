@@ -157,6 +157,8 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
             let n_colors = self.rec.targets.len();
             let mut colors = [vk::RenderingAttachmentInfo::default(); 8];
             let mut att_layers = u32::MAX;
+            // reason: `i` also indexes `cur_rt_views` and `rec.targets`, and names the attachment in the failure.
+            #[allow(clippy::needless_range_loop)]
             for i in 0..n_colors {
                 let Some(att) = self.cur_rt_views[i] else {
                     self.fail("color target unavailable", format!("{:#x}", self.rec.targets[i].resource));
@@ -373,13 +375,11 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
         }
         for tr in trs {
             for (c, slot) in &tr.roots {
-                if *c == 'u' {
-                    if let Some(a) = self.rec.root_view(stage, *slot).filter(|&a| a != 0) {
-                        if self.ws.pro_root_uavs.last() != Some(&a) {
+                if *c == 'u'
+                    && let Some(a) = self.rec.root_view(stage, *slot).filter(|&a| a != 0)
+                        && self.ws.pro_root_uavs.last() != Some(&a) {
                             self.ws.pro_root_uavs.push(a);
                         }
-                    }
-                }
             }
         }
     }
@@ -438,12 +438,11 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
         };
         let view_fmt = sub.map_or(vk::Format::UNDEFINED, |s| s.1);
         let c = crate::clear::color_value(view_fmt, color);
-        if let (Some(s), Some(att)) = (sub, pc.att) {
-            if let Some(r) = crate::clear::clip(rects, s.5) {
+        if let (Some(s), Some(att)) = (sub, pc.att)
+            && let Some(r) = crate::clear::clip(rects, s.5) {
                 self.clear_rects_pass(t.resource, att, vk::ImageAspectFlags::COLOR, vk::ClearValue { color: c }, &r, false);
                 return;
             }
-        }
         let range = vk::ImageSubresourceRange::default()
             .aspect_mask(vk::ImageAspectFlags::COLOR)
             .base_mip_level(mip)
@@ -452,6 +451,53 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
             .layer_count(layers);
         self.cur_tape().push(Op::ClearColor(image, vk::ImageLayout::GENERAL, c, vec![range]));
         self.out.dirty = true;
+    }
+
+    /// A UAV clear Stage 1 resolved (`PreClearCall::uav`): the same two commands as
+    /// `VulkanBackend::clear_unordered`, taped. Always one `op: copy` (what `SyncStep::Copy`
+    /// simulated), also when there is nothing to write.
+    pub(super) fn clear_uav(&mut self, pc: &PreClearCall) {
+        use crate::uavclear::UavPlan;
+        let Some(plan) = pc.uav.as_ref() else { return };
+        if let UavPlan::Buffer(b) = plan {
+            for &(addr, len) in &b.runs {
+                self.pin_va(addr, len);
+            }
+        }
+        self.pre_op("op: copy");
+        match plan {
+            UavPlan::Nothing | UavPlan::Skip(_) => {}
+            UavPlan::Image(c) => match &c.part {
+                None => {
+                    self.cur_tape().push(Op::ClearColor(c.image, vk::ImageLayout::GENERAL, c.value, vec![c.range]));
+                    self.out.dirty = true;
+                }
+                Some(p) => {
+                    let att = ResolvedAtt { view: p.view, ext: p.extent, layers: p.layers, has_stencil: false };
+                    self.clear_rects_pass(c.id, att, vk::ImageAspectFlags::COLOR, vk::ClearValue { color: c.value }, &p.rects, false);
+                }
+            },
+            UavPlan::Buffer(b) => {
+                for &(addr, len) in &b.runs {
+                    let (mut at, mut left) = (addr, len);
+                    while left > 0 {
+                        let Some(l) = self.snap.tm.and_then(|t| t.locate(at)) else {
+                            self.fail("UAV clear over memory that is not committed", format!("{at:#x}"));
+                            return;
+                        };
+                        let n = left.min(l.remaining) & !3;
+                        if n == 0 || l.offset % 4 != 0 {
+                            self.fail("UAV clear over a mapping piece that is not 4-byte aligned", format!("{at:#x}"));
+                            return;
+                        }
+                        self.cur_tape().push(Op::FillBuffer(l.buffer, l.offset, n, b.pattern));
+                        at += n;
+                        left -= n;
+                    }
+                }
+                self.out.dirty = true;
+            }
+        }
     }
 
     pub(super) fn clear_depth(&mut self, pc: &PreClearCall, flags: u32, depth: f32, stencil: u8, rects: &[Rect]) {
@@ -473,12 +519,11 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
         let sub = snap_target_sub(self.snap.images, &t);
         let (mip, layer, layers) = sub.map_or((0, 0, 1), |(_, _, m, l, n, ..)| (m, l, n));
         let c = vk::ClearDepthStencilValue { depth, stencil: u32::from(stencil) };
-        if let (Some(s), Some(att)) = (sub, pc.att) {
-            if let Some(r) = crate::clear::clip(rects, s.5) {
+        if let (Some(s), Some(att)) = (sub, pc.att)
+            && let Some(r) = crate::clear::clip(rects, s.5) {
                 self.clear_rects_pass(t.resource, att, aspect, vk::ClearValue { depth_stencil: c }, &r, stencil_fmt);
                 return;
             }
-        }
         let range = vk::ImageSubresourceRange::default()
             .aspect_mask(aspect)
             .base_mip_level(mip)

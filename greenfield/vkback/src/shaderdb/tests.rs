@@ -105,7 +105,7 @@ fn child() {
             say("CHILD done");
         }
         "commits" => {
-            for t in 0.. {
+            for t in 0..=u64::MAX {
                 let rows: Vec<Write> = (0..TXN_ROWS).map(|r| row(&format!("txn-{id}-{t}-{r}"), 48 << 10)).collect();
                 db.write(&rows).unwrap();
                 say(&format!("CHILD committed {t}"));
@@ -312,7 +312,7 @@ fn a_writer_that_is_behind_drops_and_counts_and_never_holds_a_producer() {
     let taken = (0..200).filter(|i| writer.push(row(&format!("k{i}"), 100 << 10))).count() as u64;
     let pushing = t0.elapsed();
     assert!(pushing < Duration::from_secs(2), "200 pushes took {pushing:?} while the file was locked");
-    assert!(taken >= 1 && taken < 200, "{taken} of 200 taken with a 1 MB queue");
+    assert!((1..200).contains(&taken), "{taken} of 200 taken with a 1 MB queue");
     assert_eq!(writer.dropped.load(Relaxed), 200 - taken);
     assert_eq!(writer.written.load(Relaxed), 0, "nothing can be written while the lock is held");
     assert!(writer.report().contains(&format!("{} dropped", 200 - taken)), "{}", writer.report());

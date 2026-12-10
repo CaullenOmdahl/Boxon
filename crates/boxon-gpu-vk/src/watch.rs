@@ -878,7 +878,8 @@ pub(crate) fn install() {
             let opened = open(&mut g, at, at + 1);
             if opened != 0 {
                 g.opened(block);
-                live::fault_opened(drop(g));
+                drop(g);
+                live::fault_opened(());
                 // Renderer port #2's fallback says who wrote a block of the heap.
                 crate::port_descriptors::faulted(at, r.ExceptionAddress as usize);
                 return EXCEPTION_CONTINUE_EXECUTION;
@@ -1712,14 +1713,17 @@ mod tests {
         for view in [one, two] {
             assert_eq!(guard(view, view + BLOCK), Some(vec![page(view)]));
         }
-        // SAFETY (all): a view, opened by the handler.
+        // SAFETY: a view, opened by the handler.
+        // SAFETY: a view of the test section (`one`/`two`) at least `BLOCK` bytes long, opened by the handler.
         unsafe { ((two + 8) as *mut u8).write(1) };
         assert!(writable(two) && !writable(one));
+        // SAFETY: a view of the test section (`one`/`two`) at least `BLOCK` bytes long, opened by the handler.
         unsafe { ((one + 8) as *mut u8).write(1) };
         assert!(writable(two) && writable(one));
         assert_eq!(guard(one, one + BLOCK), Some(vec![page(one)]));
         assert_eq!(guard(two, two + BLOCK), Some(vec![page(two)]));
         // Written at the view that was left as it was, after the other.
+        // SAFETY: a view of the test section (`one`/`two`) at least `BLOCK` bytes long, opened by the handler.
         unsafe { ((two + 8) as *mut u8).write(1) };
         assert_eq!(guard(one, one + BLOCK), Some(vec![page(one)]), "not clean, though never opened");
         assert!(!writable(two) && !writable(one));
@@ -1727,6 +1731,7 @@ mod tests {
         assert_eq!(guard(one, one + BLOCK), Some(Vec::new()));
         // Of a page that was told at one view, a kernel write to the other
         // finds it open.
+        // SAFETY: a view of the test section (`one`/`two`) at least `BLOCK` bytes long, opened by the handler.
         unsafe { ((two + 8) as *mut u8).write(1) };
         assert!(!writable(one));
         writing(one, 8);
@@ -1815,12 +1820,14 @@ mod tests {
         assert_eq!(guard(one, one + BLOCK), Some(Vec::new()));
         rests(true);
         assert_eq!(guard(one, one + BLOCK), Some(Vec::new()), "nothing written: as it was");
-        // SAFETY (all): a view, opened by the handler.
+        // SAFETY: a view, opened by the handler.
+        // SAFETY: a view of the test section (`one`/`two`) at least `BLOCK` bytes long, opened by the handler.
         unsafe { ((two + 8) as *mut u8).write(1) };
         for _ in 0..3 {
             assert_eq!(guard(one, one + BLOCK), Some(vec![page]));
             assert!(writable(two), "no fault for the next write");
             assert!(writes(two, two + BLOCK, true).is_some() && !published(two, two + BLOCK) && !published(one, one + BLOCK));
+            // SAFETY: a view of the test section (`one`/`two`) at least `BLOCK` bytes long, opened by the handler.
             unsafe { ((two + 8) as *mut u8).write(1) };
         }
         rests(false);
@@ -1913,14 +1920,20 @@ mod tests {
         };
         for round in 1..200u32 {
             quiet();
-            // SAFETY (all): words of the view.
+            // SAFETY: words of the view.
+            // SAFETY: a view of the test section (`one`/`two`) at least `BLOCK` bytes long, opened by the handler.
             unsafe { ((one + 64) as *mut u32).write_volatile(round) };
+            // SAFETY: a view of the test section (`one`/`two`) at least `BLOCK` bytes long, opened by the handler.
             let was = unsafe { AtomicU32::from_ptr((two + 64) as *mut u32) }.fetch_sub(1, Ordering::SeqCst);
+            // SAFETY: a view of the test section (`one`/`two`) at least `BLOCK` bytes long, opened by the handler.
             assert_eq!((was, unsafe { ((one + 64) as *const u32).read_volatile() }), (round, round - 1));
             let bytes = vec![round as u8; 3000 + round as usize];
             // Over the end of the first block.
+            // SAFETY: a view of the test section (`one`/`two`) at least `BLOCK` bytes long, opened by the handler.
             assert_eq!(unsafe { copy((one + BLOCK - 1000) as *mut u8, bytes.as_ptr(), bytes.len()) } as usize, one + BLOCK - 1000);
+            // SAFETY: a view of the test section (`one`/`two`) at least `BLOCK` bytes long, opened by the handler.
             let there = unsafe { std::slice::from_raw_parts((two + BLOCK - 1000) as *const u8, bytes.len()) };
+            // SAFETY: a view of the test section (`one`/`two`) at least `BLOCK` bytes long, opened by the handler.
             assert!(there == bytes && unsafe { ((two + BLOCK + 2000 + round as usize) as *const u8).read_volatile() } != round as u8);
             kept += usize::from(!writable(one) && !writable(two));
             for view in [one, two] {
@@ -1931,9 +1944,12 @@ mod tests {
         assert!(kept > 10, "the guard stayed {kept} times: {:?}", crate::titlewrite::DONE);
         // What is there already is not written: nothing to tell.
         for k in 0..10 {
-            // SAFETY (all): as above.
+            // SAFETY: as above.
+            // SAFETY: a view of the test section (`one`/`two`) at least `BLOCK` bytes long, opened by the handler.
             unsafe { ((one + 64) as *mut u32).write_volatile(198) };
+            // SAFETY: a view of the test section (`one`/`two`) at least `BLOCK` bytes long, opened by the handler.
             let same = unsafe { std::slice::from_raw_parts((one + BLOCK - 900) as *const u8, 1500) }.to_vec();
+            // SAFETY: a view of the test section (`one`/`two`) at least `BLOCK` bytes long, opened by the handler.
             unsafe { copy((one + BLOCK - 900) as *mut u8, same.as_ptr(), same.len()) };
             assert!(!writable(one) && !writable(two), "{k}");
         }
@@ -1941,6 +1957,7 @@ mod tests {
         // Many stores to a block: it is opened.
         quiet();
         for k in 0..20 {
+            // SAFETY: a view of the test section (`one`/`two`) at least `BLOCK` bytes long, opened by the handler.
             unsafe { ((one + 128 + k * 4) as *mut u32).write_volatile(7) };
         }
         assert!(writable(one));
@@ -2186,6 +2203,7 @@ mod many_askers_tests {
 
     #[test]
     fn migrate_freeze_and_unfreeze_preserves_protected_without_live_dirty() {
+        // SAFETY: a view of the test section (`one`/`two`) at least `BLOCK` bytes long, opened by the handler.
         let at = unsafe {
             let section =
                 CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, PAGE as u32, std::ptr::null());

@@ -63,13 +63,11 @@ impl GapTracker {
             self.pages.insert(page, Vec::new());
             self.order.push_back(page);
         }
-        if let Some(id) = tex_id {
-            if let Some(ids) = self.pages.get_mut(&page) {
-                if !ids.contains(&id) && ids.len() < 8 {
+        if let Some(id) = tex_id
+            && let Some(ids) = self.pages.get_mut(&page)
+                && !ids.contains(&id) && ids.len() < 8 {
                     ids.push(id);
                 }
-            }
-        }
     }
 
     pub(crate) fn record(&mut self, page: u64, tex_id: Option<u64>) {

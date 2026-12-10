@@ -246,6 +246,8 @@ unsafe fn build_as_common(
 ///
 /// # Safety
 /// `d` and `accel_fn` must belong to the same initialized device.
+// reason: one lift step over the already-gathered RTAS context.
+#[allow(clippy::too_many_arguments)]
 pub unsafe fn lift_console_bvh_to_tlas(
     d: &Dev,
     accel_fn: &ash::khr::acceleration_structure::Device,
@@ -325,7 +327,7 @@ mod tests {
         // block 2    (64B):  triangle leaf at z = 2.0 covering origin (0, 0).
         let mut mem = vec![0u8; 64 * 3];
         let root_ptr = 5u32; // block 0, kind 5
-        let tri_ptr = (2u32 << 3) | 0; // block 2, kind 0
+        let tri_ptr = 2u32 << 3; // block 2, kind 0
 
         write_u32(&mut mem, 0, tri_ptr);
         write_u32(&mut mem, 4, BVH_NONE);
@@ -410,8 +412,8 @@ void main() {
         let bytes = std::fs::read(&spv).expect("read compiled spv");
         let _ = std::fs::remove_file(&spv);
         bytes
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>().0.iter()
+            .map(|c| u32::from_le_bytes(*c))
             .collect()
     }
 
@@ -667,7 +669,7 @@ void main() {{
         assert!(out.status.success(), "glslc failed: {}", String::from_utf8_lossy(&out.stderr));
         let bytes = std::fs::read(&spv).expect("read compiled spv");
         let _ = std::fs::remove_file(&spv);
-        bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+        bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect()
     }
 
     #[test]

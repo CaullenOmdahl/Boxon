@@ -175,7 +175,7 @@ fn load_wine_unixlib_builtin(dispatch: Dispatcher) -> Option<(Dispatcher, u64)> 
         }
         let mut handle: u64 = 0;
         let st = NtQueryVirtualMemory(
-            GetCurrentProcess() as *mut c_void,
+            GetCurrentProcess(),
             hmod.cast(),
             MEMORY_WINE_LOAD_UNIX_LIB,
             (&raw mut handle).cast(),
@@ -222,7 +222,7 @@ fn load_wine_unixlib() -> Option<(Dispatcher, u64)> {
         let dispatch = std::mem::transmute::<u64, Dispatcher>(dispatch_ptr);
         let mut res = [0u64; 2];
         let st = NtQueryVirtualMemory(
-            GetCurrentProcess() as *mut c_void,
+            GetCurrentProcess(),
             (&raw const us).cast(),
             1002,
             res.as_mut_ptr().cast(),

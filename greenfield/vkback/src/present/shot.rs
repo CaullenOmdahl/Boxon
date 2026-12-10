@@ -211,7 +211,7 @@ pub(super) fn take_req() -> (u32, bool) {
 /// A frame of an open request found no free buffer: counted, said for the first of each request.
 pub(super) fn late(log: &mut dyn FnMut(&str)) {
     let n = LATE.fetch_add(1, Relaxed) + 1;
-    if n == 1 || n % 8 == 0 {
+    if n == 1 || n.is_multiple_of(8) {
         log(&format!("vkback shot: ERROR a requested frame found no free readback buffer and was not shot (the burst goes on at the next frame shown, so it is not in a row there; {n} so far)"));
     }
 }
@@ -354,7 +354,7 @@ fn convert(rx: Receiver<Taken>, tx: SyncSender<File>) {
 /// 4-byte texels to packed RGB (swapping B and R when `bgra`).
 fn to_rgb(px: &[u8], bgra: bool) -> Vec<u8> {
     let mut rgb = Vec::with_capacity(px.len() / 4 * 3);
-    for q in px.chunks_exact(4) {
+    for q in px.as_chunks::<4>().0.iter() {
         if bgra {
             rgb.extend_from_slice(&[q[2], q[1], q[0]]);
         } else {

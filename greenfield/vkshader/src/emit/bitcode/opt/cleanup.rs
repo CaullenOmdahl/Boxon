@@ -368,6 +368,8 @@ impl Module {
             let reached = self.reached();
 
             // 1. Collapse `CondBr(c, t, t)` -> `Br(t)` when target PHIs agree on `b`.
+            // reason: `b` indexes several parallel per-block tables; an iterator over one would not help.
+            #[allow(clippy::needless_range_loop)]
             for b in 0..self.blocks.len() {
                 if !reached[b] {
                     continue;
@@ -419,6 +421,8 @@ impl Module {
             // Compute reached predecessors after folding same-target branches.
             let reached = self.reached();
             let mut preds = vec![Vec::new(); self.blocks.len()];
+            // reason: `b` indexes several parallel per-block tables; an iterator over one would not help.
+            #[allow(clippy::needless_range_loop)]
             for b in 0..self.blocks.len() {
                 if !reached[b] {
                     continue;
@@ -491,6 +495,8 @@ impl Module {
             // 3. Merge single-predecessor `Br(b)` chains.
             let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
             let mut merged = false;
+            // reason: `p` indexes several parallel per-block tables; an iterator over one would not help.
+            #[allow(clippy::needless_range_loop)]
             for p in 0..self.blocks.len() {
                 if !reached[p] {
                     continue;
@@ -652,11 +658,11 @@ impl Module {
                 if !reached[b] {
                     continue;
                 }
-                if let Some(Term::CondBr(V::Inst(c), ..)) = blk.term {
-                    if cand[c as usize] {
-                        cand[c as usize] = false;
-                        pruned = true;
-                    }
+                if let Some(Term::CondBr(V::Inst(c), ..)) = blk.term
+                    && cand[c as usize]
+                {
+                    cand[c as usize] = false;
+                    pruned = true;
                 }
                 for &u in blk.phis.iter().chain(&blk.body) {
                     let check_val = |v: V, cand: &mut [bool], pruned: &mut bool| {

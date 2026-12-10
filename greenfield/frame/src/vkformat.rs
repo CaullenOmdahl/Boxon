@@ -129,7 +129,7 @@ pub fn vk_format(dxgi: u32) -> Option<VkMap> {
         // Console-only formats.
         116 | 117 => t!(0, "console 10-bit float colour"),
         118..=120 => VkMap { vk: 0, name: "console D16_UNORM_S8_UINT", typeless: false, depth: true },
-        189 | 190 | 191 => t!(0, "console only"),
+        189..=191 => t!(0, "console only"),
         _ => return None,
     })
 }

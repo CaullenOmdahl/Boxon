@@ -23,11 +23,14 @@ static FUNCS: AtomicU64 = AtomicU64::new(0);
 static DISPATCH: AtomicU64 = AtomicU64::new(0);
 
 /// Load the unix library at `path` (a Unix path, e.g. "/tmp/x/libumem_unix.so"). 0 = ok, else NTSTATUS / -1.
+///
+/// # Safety
+/// `path` must point to a valid NUL-terminated byte string.
 #[no_mangle]
 pub unsafe extern "C" fn umem_init(path: *const u8) -> i32 {
-    let ntdll = GetModuleHandleA(b"ntdll.dll\0".as_ptr());
-    let dispatcher = GetProcAddress(ntdll, b"__wine_unix_call_dispatcher\0".as_ptr()) as *const u64;
-    let query = GetProcAddress(ntdll, b"NtQueryVirtualMemory\0".as_ptr());
+    let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+    let dispatcher = GetProcAddress(ntdll, c"__wine_unix_call_dispatcher".as_ptr().cast()) as *const u64;
+    let query = GetProcAddress(ntdll, c"NtQueryVirtualMemory".as_ptr().cast());
     if dispatcher.is_null() || query.is_null() { return -1; }
     DISPATCH.store(*dispatcher, Ordering::Relaxed);
     // "/tmp/x/lib.so" -> "\??\Z:\tmp\x\lib.so"
@@ -49,6 +52,9 @@ pub unsafe extern "C" fn umem_init(path: *const u8) -> i32 {
 
 /// Call the unix side: code = OP_*, `c` the argument block. Returns the NTSTATUS of the dispatch (0 = ok);
 /// the call's own result is `c.ret`.
+///
+/// # Safety
+/// `c` must point to a valid, writable `Call` block for the duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn umem_call(code: u32, c: *mut Call) -> i32 {
     let disp = DISPATCH.load(Ordering::Relaxed);

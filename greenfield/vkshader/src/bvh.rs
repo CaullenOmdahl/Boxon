@@ -802,7 +802,11 @@ pub(crate) mod tests {
                     // ordered compare of the distance holds, so no hit.
                     let t = f32::from_bits(got[0]) / f32::from_bits(got[1]);
                     assert!(t.is_nan());
-                    assert!(!(t >= 0.0) && !(t < ray.extent));
+                    // reason: the negated compares are the point: NaN must fail both ordered tests.
+                    #[allow(clippy::neg_cmp_op_on_partial_ord)]
+                    {
+                        assert!(!(t >= 0.0) && !(t < ray.extent));
+                    }
                 }
             }
         }

@@ -435,7 +435,7 @@ impl VulkanBackend {
             s1.clamp_prologues.saturating_sub(s0.clamp_prologues),
         ));
         let mut bp: Vec<_> = self.prof_tags.census.barrier_pairs.iter().map(|(&k, &v)| (k, v)).collect();
-        bp.sort_by(|a, b| b.1.cmp(&a.1));
+        bp.sort_by_key(|e| std::cmp::Reverse(e.1));
         for ((before, after), count) in bp.into_iter().take(15) {
             out.push(format!("gpuprof barrier_pair before={before:#x} after={after:#x}: {count}"));
         }
@@ -459,7 +459,7 @@ impl VulkanBackend {
             self.prof_tags.census.ebarrier_write_before,
         ));
         let mut eb: Vec<_> = self.prof_tags.census.ebarrier_sigs.iter().map(|(&k, &v)| (k, v)).collect();
-        eb.sort_by(|a, b| b.1.cmp(&a.1));
+        eb.sort_by_key(|e| std::cmp::Reverse(e.1));
         for ((kind, sb, sa, ab, aa), count) in eb.into_iter().take(15) {
             let kch = match kind {
                 0 => 'g',
@@ -542,7 +542,8 @@ impl VulkanBackend {
         // The indirect ops' arguments as the clamp left them (scratch slots, read after the frame):
         // per pipeline, the ops, the sum and largest of groups (dispatches) or vertices x instances (draws).
         if let Some(sc) = &self.pipes.scratch {
-            let mut ind: HashMap<(u64, u32), (u64, u64, u64, [u32; 3])> = HashMap::default();
+            type IndirectStat = (u64, u64, u64, [u32; 3]);
+            let mut ind: HashMap<(u64, u32), IndirectStat> = HashMap::default();
             for &(p, off, code) in &self.prof_indirect {
                 let w: Vec<u32> = (0..5).map(|i| unsafe { std::ptr::read_volatile((sc.ptr.add(off as usize) as *const u32).add(i)) }).collect();
                 let size = match code {
@@ -559,7 +560,7 @@ impl VulkanBackend {
                 }
             }
             let mut v: Vec<_> = ind.into_iter().collect();
-            v.sort_by(|a, b| b.1 .1.cmp(&a.1 .1));
+            v.sort_by_key(|e| std::cmp::Reverse(e.1 .1));
             out.push(format!("gpuprof indirect: {} ops", self.prof_indirect.len()));
             for ((p, code), (n, sum, max, w)) in v.into_iter() {
                 let sh: Vec<String> = self.pipes.pipelines.get(&p).map(|i| i.shaders.iter().map(|(st, x)| format!("{st} {}", self.cfg.shaders.get(*x as usize).map_or("?", |s| &s.1[..8.min(s.1.len())]))).collect()).unwrap_or_default();

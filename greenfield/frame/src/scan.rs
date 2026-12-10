@@ -260,10 +260,10 @@ impl Scan {
         for id in ids {
             let Some(o) = s.objects.latest_mut(id) else { continue };
             if let Kind::DescriptorHeap { kind, count, start, .. } = &mut o.kind {
-                if start.is_none() {
-                    if let Some(&h) = s.first_handle.get(&id) {
-                        *start = heap_start(&s.regions, *kind, *count, h);
-                    }
+                if start.is_none()
+                    && let Some(&h) = s.first_handle.get(&id)
+                {
+                    *start = heap_start(&s.regions, *kind, *count, h);
                 }
                 if let Some(st) = *start {
                     heap_starts.insert(id, st);

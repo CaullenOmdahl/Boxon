@@ -241,7 +241,7 @@ pub fn render_menu(
     let header_h = 26 * s;
     let tab_h = 14 * s;
     let row_h = 11 * s;
-    let visible = snap.rows.len().min(VISIBLE_ROWS).max(1);
+    let visible = snap.rows.len().clamp(1, VISIBLE_ROWS);
     let footer_h = 22 * s;
     let ph = (header_h + tab_h + visible as u32 * row_h + footer_h + 8 * s).min(eh.saturating_sub(8));
     if pw < 120 || ph < 80 {

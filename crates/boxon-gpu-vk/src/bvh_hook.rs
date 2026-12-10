@@ -225,6 +225,7 @@ mod imp {
             for i in 0..n {
                 // SAFETY: caller provides `num_descs` elements at `descs` (and optional `header_addrs`).
                 let d = unsafe { &*descs.add(i) };
+                // SAFETY: a non-null `header_addrs` holds one address per description (`i < num_descs`), like `descs`.
                 let src_override = if header_addrs.is_null() { 0 } else { unsafe { *header_addrs.add(i) } };
                 emit_build(cmd_list, 1, d, src_override, &mut geoms_buf);
             }

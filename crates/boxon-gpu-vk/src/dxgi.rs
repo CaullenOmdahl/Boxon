@@ -141,18 +141,21 @@ const _: () = assert!(size_of::<AdapterDescription>() == 0x130);
 
 const AMD: u32 = 0x1002;
 
-extern "system" fn adapter_description(_: This, out: *mut AdapterDescription) -> HRESULT {
-    if out.is_null() {
-        return E_INVALIDARG;
-    }
+/// The description of the adapter the title runs on, for `console`: the
+/// memory sizes are the console's title memory split
+/// ([`crate::console::Console::title_memory`], the single source also read
+/// by `XMemGetWorkingSetStatistics`): GPU-optimal as dedicated video
+/// memory, standard as shared system memory.
+///
+/// INVARIANT (#223): never hard-code a size here; Series S reports its
+/// 8,000 MiB through `title_memory`, in agreement with the working-set limit.
+fn description_for(console: crate::console::Console) -> AdapterDescription {
     let mut name = [0; 128];
     for (slot, unit) in name.iter_mut().zip("Boxon Console GPU".encode_utf16()) {
         *slot = unit;
     }
-    // shortcut: memory sizes are the title's split (GPU-optimal, standard),
-    // not measured; revisit once memory is emulated.
-    let (gpu_optimal, standard) = crate::console::current().title_memory();
-    let description = AdapterDescription {
+    let (gpu_optimal, standard) = console.title_memory();
+    AdapterDescription {
         name,
         vendor: AMD,
         device: 0,
@@ -162,7 +165,14 @@ extern "system" fn adapter_description(_: This, out: *mut AdapterDescription) ->
         dedicated_system_memory: 0,
         shared_system_memory: standard,
         luid: [1, 0],
-    };
+    }
+}
+
+extern "system" fn adapter_description(_: This, out: *mut AdapterDescription) -> HRESULT {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    let description = description_for(crate::console::current());
     // SAFETY: checked non-null; the title passes room for the description.
     unsafe { out.write(description) };
     S_OK
@@ -365,6 +375,24 @@ mod tests {
         assert_eq!(outputs(adapter, 0, &mut output), S_OK);
         assert!(!output.is_null());
         assert_eq!(outputs(adapter, 1, &mut output), NOT_FOUND);
+    }
+
+    /// #223: `GetDesc` reports the console's title memory: Series S one
+    /// 8,000 MiB shared range and no dedicated video memory, Series X its
+    /// 10 GiB / 3.5 GiB split.
+    #[test]
+    fn description_reports_the_console_title_memory() {
+        use crate::console::Console;
+        let s = description_for(Console::SeriesS);
+        assert_eq!(s.dedicated_video_memory, 0);
+        assert_eq!(s.dedicated_system_memory, 0);
+        assert_eq!(s.shared_system_memory, 8_000 << 20);
+        let x = description_for(Console::SeriesX);
+        assert_eq!(x.dedicated_video_memory, 10 << 30);
+        assert_eq!(x.shared_system_memory, 7 << 29);
+        for (c, d) in [(Console::SeriesS, &s), (Console::SeriesX, &x)] {
+            assert_eq!((d.dedicated_video_memory, d.shared_system_memory), c.title_memory());
+        }
     }
 
     #[test]

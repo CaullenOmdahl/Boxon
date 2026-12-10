@@ -319,6 +319,13 @@ pub(super) struct PairsState {
     active_half: u8,
 }
 
+/// Key of a resource-handle cache entry: block, load site, slot, wide flag, and descriptor words.
+type HandleKey = (usize, Site, u8, bool, (u32, u32));
+/// Per IR block whether every lane runs it, and whether the host waves meet at its start and exit.
+type LdsMeet = (Vec<bool>, Vec<(bool, bool)>);
+/// First exchange dword, whether the group has no upper half, and per IR block whether every lane runs it.
+type Exchange = (u32, bool, Vec<bool>);
+
 pub(super) struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
@@ -383,7 +390,7 @@ pub(super) struct Lower<'a> {
     scalar: HashMap<Site, Address>,
     exports: HashMap<Site, &'a Export>,
     interps: HashMap<Site, &'a Interp>,
-    handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
+    handles: HashMap<HandleKey, V>,
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
     strides: HashMap<(usize, Site, u8), V>,
@@ -415,11 +422,11 @@ pub(super) struct Lower<'a> {
     split_lds: bool,
     /// With `split_lds`, LDS accesses in lane branches: per IR block whether every lane runs
     /// it, and whether the host waves meet at its start and before its exit ([`lds_meetings`]).
-    lds_meet: Option<(Vec<bool>, Vec<(bool, bool)>)>,
+    lds_meet: Option<LdsMeet>,
     /// A console wave64 program run as two host waves of 32 that exchange through LDS: the first
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
-    exchange: Option<(u32, bool, Vec<bool>)>,
+    exchange: Option<Exchange>,
     /// Number of LDS banks (`1` or `2`) and per-bank dword stride (`2 * group.div_ceil(64)`)
     /// allocated past program LDS for `exchange_halves` / `exchange_halves_pair`.
     exchange_banks: u32,
@@ -572,9 +579,9 @@ impl<'a> Lower<'a> {
         let mut split_lds = false;
         // with `split_lds`, LDS accesses in lane branches: the blocks every lane runs, and
         // where the host waves meet around those branches (`lds_meetings`)
-        let mut lds_meet: Option<(Vec<bool>, Vec<(bool, bool)>)> = None;
+        let mut lds_meet: Option<LdsMeet> = None;
         // a console wave64 program in two host waves of 32 (`exchange`)
-        let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
+        let mut exchange: Option<Exchange> = None;
         let mut exchange_banks = 1u32;
         let mut exchange_stride = 0u32;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
@@ -1088,22 +1095,22 @@ impl<'a> Lower<'a> {
                     }
                 };
                 self.vals.insert(phi.value, val);
-                if self.pairs.is_some() {
+                if let Some(pairs) = self.pairs.as_mut() {
                     let hval = match phi.reg {
                         Reg::S(c) if c == EXEC || c == EXEC + 1 => Val::Missing("a lane mask"),
                         _ if self.bad.contains_key(&phi.value) => Val::Missing(self.bad[&phi.value]),
                         Reg::Scc => {
                             let v = self.s.m.phi(self.cur, self.s.t.i1);
-                            self.pairs.as_mut().unwrap().hi_phis.push((v, b, i));
+                            pairs.hi_phis.push((v, b, i));
                             Val::Bit(v)
                         }
                         _ => {
                             let v = self.s.m.phi(self.cur, self.s.t.i32);
-                            self.pairs.as_mut().unwrap().hi_phis.push((v, b, i));
+                            pairs.hi_phis.push((v, b, i));
                             Val::I32(v)
                         }
                     };
-                    self.pairs.as_mut().unwrap().hi_vals.insert(phi.value, hval);
+                    pairs.hi_vals.insert(phi.value, hval);
                 }
             }
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].0) {
@@ -1188,6 +1195,8 @@ impl<'a> Lower<'a> {
 
 #[cfg(test)]
 mod tests {
+    // reason: the test words spell every hardware instruction field (including zero ones) as `value << shift`.
+    #![allow(clippy::identity_op)]
     use super::super::bitcode::pred;
     use super::{Lowered, Numeric, Parts, buffer_format, half_shift, lower};
     use crate::native::{

@@ -1,8 +1,9 @@
 //! 64 KiB sub-range VRAM-to-GTT demotion & sparse VRAM chunk compaction planner (`#194`).
 //!
 //! # Ownership & Threading
-//! `VulkanBackend::plan_vram_demotion` runs on the `vkback-live` thread at `Present`.
-//! It inspects `umem::Memory::vram_chunk_candidates()`, builds a 64 KiB-aligned keep-set of ranges
+//! `VulkanBackend::step_vram_demotion` runs one bounded planner step on the `vkback-live` thread
+//! at every `Present`; the umem candidate scan, interval merges and selection run on a short-lived
+//! `vkback-demote` helper thread over owned snapshots (`#232`). The plan inspects `umem::Memory::vram_chunk_candidates()`, builds a 64 KiB-aligned keep-set of ranges
 //! actively fetched as raw device-local buffers (`DirectBufferPins`, `view_addr`, `buffers`),
 //! subtracts that keep-set from coarse non-pool `umem::Mapping`s to demote clean placed textures
 //! and dead placed render-target unified-memory backings (`targets_at` / `gpu_written`) to
@@ -37,7 +38,7 @@ const COMPACT_SLICE_MAX: u64 = 4 << 20;
 static DEMOTE_REQUESTS: Mutex<VecDeque<(u64, u64)>> = Mutex::new(VecDeque::new());
 static DEMOTED_RANGES: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
-/// Drains up to `max` pending demotion `(start, len)` ranges requested by `VulkanBackend::plan_vram_demotion`.
+/// Drains up to `max` pending demotion `(start, len)` ranges requested by `VulkanBackend::step_vram_demotion`.
 pub fn take_demote_requests(max: usize) -> Vec<(u64, u64)> {
     let mut q = DEMOTE_REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
     let n = q.len().min(max);
@@ -87,7 +88,79 @@ fn merge_intervals(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     out
 }
 
-#[cfg(test)]
+/// 64 KiB-page occupancy bitmap over the title window (`2^(TITLE_ADDRESS_BITS - 16)` bits,
+/// 256 KiB) that turns hundreds of thousands of `(addr, len)` marks into merged, 64 KiB-aligned
+/// `(start, end)` runs in one linear pass instead of a sort (`#232`). Marks reaching past the
+/// title window keep their exact bytes and are merged in at the end.
+///
+/// The runs equal `merge_intervals` of the marks rounded outward to 64 KiB, so every consumer
+/// that aligns outward (`align_interval_64k`, the demotion `keep` list) sees the same pages.
+struct PageMarks {
+    words: Vec<u64>,
+    outside: Vec<(u64, u64)>,
+}
+
+impl PageMarks {
+    const PAGE_SHIFT: u32 = 16;
+
+    fn new() -> Self {
+        let pages = 1usize << (umem::TITLE_ADDRESS_BITS - Self::PAGE_SHIFT);
+        Self { words: vec![0; pages / 64], outside: Vec::new() }
+    }
+
+    #[inline]
+    fn mark(&mut self, addr: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
+        let end = addr.saturating_add(len);
+        if end > (1u64 << umem::TITLE_ADDRESS_BITS) {
+            self.outside.push((addr, len));
+            return;
+        }
+        for p in (addr >> Self::PAGE_SHIFT)..=((end - 1) >> Self::PAGE_SHIFT) {
+            self.words[(p >> 6) as usize] |= 1 << (p & 63);
+        }
+    }
+
+    /// Sorted, merged `(start, end)` intervals (see the type).
+    fn into_merged(self) -> Vec<(u64, u64)> {
+        let mut runs: Vec<(u64, u64)> = Vec::new();
+        let mut open: Option<u64> = None;
+        for (wi, &w) in self.words.iter().enumerate() {
+            if w == 0 {
+                if let Some(s) = open.take() {
+                    runs.push((s, ((wi as u64) * 64) << Self::PAGE_SHIFT));
+                }
+                continue;
+            }
+            if w == u64::MAX {
+                open.get_or_insert(((wi as u64) * 64) << Self::PAGE_SHIFT);
+                continue;
+            }
+            for b in 0..64u64 {
+                let page = wi as u64 * 64 + b;
+                if w >> b & 1 != 0 {
+                    open.get_or_insert(page << Self::PAGE_SHIFT);
+                } else if let Some(s) = open.take() {
+                    runs.push((s, page << Self::PAGE_SHIFT));
+                }
+            }
+        }
+        if let Some(s) = open {
+            runs.push((s, (self.words.len() as u64 * 64) << Self::PAGE_SHIFT));
+        }
+        if self.outside.is_empty() {
+            return runs;
+        }
+        let mut all: Vec<(u64, u64)> = runs.into_iter().map(|(s, e)| (s, e - s)).collect();
+        all.extend(self.outside);
+        merge_intervals(all)
+    }
+}
+
+/// Whether `[start, start + len)` overlaps any `(start, end)` interval of `sorted_merged`
+/// (output of [`merge_intervals`]): `O(log n)`.
 #[inline]
 fn intervals_overlap(sorted_merged: &[(u64, u64)], start: u64, len: u64) -> bool {
     if len == 0 || sorted_merged.is_empty() {
@@ -206,15 +279,15 @@ pub(crate) fn range_eligible_for_demote(
         && !intervals_overlap(d3d_buf_merged, start, len)
 }
 
-/// Collects merged `(start, end)` title ranges for placed targets (`targets_at` and placed
-/// `(desc.flags & 7) != 0` images rendered exclusively in `Arena`, `#194`).
-pub(crate) fn collect_placed_target_ranges(
+/// Pushes unmerged `(start, len)` title ranges for placed targets (`targets_at` and placed
+/// `(desc.flags & 7) != 0` images rendered exclusively in `Arena`, `#194`) into `raw`.
+pub(crate) fn collect_placed_target_raw(
     images: &HashMap<u64, Img>,
     targets_at: &BTreeMap<u64, u64>,
     placed_keys: &HashMap<u64, (u64, [u32; 14])>,
     tex_keys: &BTreeMap<u64, (frame::texture::TexKey, u64)>,
-) -> Vec<(u64, u64)> {
-    let mut raw = Vec::new();
+    raw: &mut Vec<(u64, u64)>,
+) {
     for (&addr, &id) in targets_at {
         if addr != 0 {
             let sz = images
@@ -240,53 +313,94 @@ pub(crate) fn collect_placed_target_ranges(
             raw.push((address, sz));
         }
     }
-    merge_intervals(raw)
 }
 
-/// Collects merged `(start, end)` title ranges for clean sampled placed textures (`(desc.flags & 7) == 0`,
-/// whether resident in `images` or evicted to `lazy`, tracked in `placed_at` / `texw` / `placed_keys`).
-pub(crate) fn collect_clean_tex_ranges(
+/// Which half of [`collect_clean_tex_raw`]'s sources one planner step walks (`#232`: the four
+/// sources hold ~135k entries in the world, ~7-9 ms together; split over two presents).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum CleanPart {
+    /// `placed_at` and `texw`.
+    PlacedAtAndWatched,
+    /// `placed_keys` and `tex_keys`.
+    Keys,
+}
+
+/// Pushes unmerged `(start, len)` title ranges for clean sampled placed textures
+/// (`(desc.flags & 7) == 0`, whether resident in `images` or evicted to `lazy`, tracked in
+/// `placed_at` / `texw` / `placed_keys` / `tex_keys`) from the sources `part` names into `raw`.
+/// Both parts together, merged, are the clean-texture allow list.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn collect_clean_tex_raw(
     images: &HashMap<u64, Img>,
     lazy: &HashMap<u64, (frame::d3d::ResourceDesc, frame::texture::TexKey)>,
     placed_at: &BTreeMap<(u64, u64), u64>,
     placed_keys: &HashMap<u64, (u64, [u32; 14])>,
     tex_keys: &BTreeMap<u64, (frame::texture::TexKey, u64)>,
     texw: &crate::texwatch::TexWatch,
-) -> Vec<(u64, u64)> {
+    part: CleanPart,
+    raw: &mut Vec<(u64, u64)>,
+) {
     let is_clean = |id: u64| {
         images.get(&id).is_some_and(|img| (img.desc.flags & 7) == 0)
             || lazy.get(&id).is_some_and(|(d, _)| (d.flags & 7) == 0)
     };
-    let mut raw = Vec::new();
-    for (&(addr, id), &end) in placed_at {
-        if addr != 0 && end > addr && is_clean(id) {
-            raw.push((addr, end - addr));
+    match part {
+        CleanPart::PlacedAtAndWatched => {
+            for (&(addr, id), &end) in placed_at {
+                if addr != 0 && end > addr && is_clean(id) {
+                    raw.push((addr, end - addr));
+                }
+            }
+            for id in texw.ids() {
+                if let Some((s, l)) = texw.title_of(id)
+                    && is_clean(id)
+                {
+                    raw.push((s, l));
+                }
+            }
+        }
+        CleanPart::Keys => {
+            for (&id, &(addr, _)) in placed_keys {
+                if addr != 0 && let Some(img) = images.get(&id) && (img.desc.flags & 7) == 0 {
+                    let sz = crate::img_bytes(img).max(64 << 10);
+                    raw.push((addr, sz));
+                }
+            }
+            for (&id, (key, _)) in tex_keys {
+                if let frame::texture::TexKey::Placed { address, .. } = *key
+                    && address != 0
+                    && let Some(img) = images.get(&id)
+                    && (img.desc.flags & 7) == 0
+                {
+                    let sz = crate::img_bytes(img).max(64 << 10);
+                    raw.push((address, sz));
+                }
+            }
         }
     }
-    for id in texw.ids() {
-        if let Some((s, l)) = texw.title_of(id)
-            && is_clean(id)
-        {
-            raw.push((s, l));
-        }
+}
+
+/// Removes queued `(start, len | flags)` requests overlapping any `linear` `(start, len)` hard pin
+/// (`DEMOTE_VRAM_COMPACT_FLAG` is not part of the length); returns how many were removed.
+fn drop_linear_pinned(queued: &mut Vec<(u64, u64)>, linear: Vec<(u64, u64)>) -> usize {
+    let linear = merge_intervals(linear);
+    let before = queued.len();
+    queued.retain(|&(s, l)| !intervals_overlap(&linear, s, l & !DEMOTE_VRAM_COMPACT_FLAG));
+    before - queued.len()
+}
+
+/// Owned copy of the [`DirectBufferPins`] state the selection reads, so it can run on the
+/// planner's helper thread (`#232`): range pins and linear-in-place hard pins as `(start, len)`.
+#[derive(Clone, Default, Debug)]
+pub(crate) struct PinSnapshot {
+    pub pinned: Vec<(u64, u64)>,
+    pub linear: Vec<(u64, u64)>,
+}
+
+impl PinSnapshot {
+    pub(crate) fn of(pins: &DirectBufferPins) -> Self {
+        Self { pinned: pins.pinned_intervals(), linear: pins.linear_image_ranges().collect() }
     }
-    for (&id, &(addr, _)) in placed_keys {
-        if addr != 0 && let Some(img) = images.get(&id) && (img.desc.flags & 7) == 0 {
-            let sz = crate::img_bytes(img).max(64 << 10);
-            raw.push((addr, sz));
-        }
-    }
-    for (&id, (key, _)) in tex_keys {
-        if let frame::texture::TexKey::Placed { address, .. } = *key
-            && address != 0
-            && let Some(img) = images.get(&id)
-            && (img.desc.flags & 7) == 0
-        {
-            let sz = crate::img_bytes(img).max(64 << 10);
-            raw.push((address, sz));
-        }
-    }
-    merge_intervals(raw)
 }
 
 pub(crate) struct DemoteScan {
@@ -311,8 +425,8 @@ pub(crate) struct DemoteScan {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn select_eligible_chunks(
     cands: &[umem::VramChunkInfo],
-    pins: &DirectBufferPins,
-    targets_at: &BTreeMap<u64, u64>,
+    pins: &PinSnapshot,
+    target_keys: &[u64],
     gpu_written_merged: &[(u64, u64)],
     clean_tex_merged: &[(u64, u64)],
     view_addr_merged: &[(u64, u64)],
@@ -336,7 +450,7 @@ pub(crate) fn select_eligible_chunks(
         queued: Vec::new(),
     };
 
-    let pin_merged = merge_intervals(pins.pinned_intervals());
+    let pin_merged = merge_intervals(pins.pinned.clone());
     let mut keep_raw = Vec::with_capacity(pin_merged.len() + view_addr_merged.len() + d3d_buf_merged.len());
     for &(s, e) in &pin_merged {
         if let Some(al) = align_interval_64k(s, e.saturating_sub(s)) {
@@ -355,8 +469,8 @@ pub(crate) fn select_eligible_chunks(
     }
     let keep_merged = merge_intervals(keep_raw);
     let target_merged = merge_intervals(
-        targets_at
-            .keys()
+        target_keys
+            .iter()
             .map(|&a| (a & !(SPARSE_PAGE - 1), SPARSE_PAGE))
             .chain(gpu_written_merged.iter().map(|&(s, e)| (s, e.saturating_sub(s))))
             .collect(),
@@ -371,6 +485,8 @@ pub(crate) fn select_eligible_chunks(
     }
     let allow_merged = merge_intervals(allow_raw);
 
+    // INVARIANT (#232): merged once, binary-searched per mapping (see `DirectBufferPins::linear_image_ranges`).
+    let linear_merged = merge_intervals(pins.linear.clone());
     let total_non_pool_free: u64 = cands
         .iter()
         .filter(|c| !c.is_pool)
@@ -380,9 +496,11 @@ pub(crate) fn select_eligible_chunks(
     let _ = total_non_pool_free;
 
     // (fully_empties, kept_bytes, demote_bytes, sub_ranges)
-    let mut demote_cands: Vec<(bool, u64, u64, Vec<(u64, u64)>)> = Vec::new();
+    type DemoteCand = (bool, u64, u64, Vec<(u64, u64)>);
+    let mut demote_cands: Vec<DemoteCand> = Vec::new();
     // (chunk_id, used_bytes, sub_sliced_mappings)
-    let mut compact_cands: Vec<(u32, u64, Vec<(u64, u64)>)> = Vec::new();
+    type CompactCand = (u32, u64, Vec<(u64, u64)>);
+    let mut compact_cands: Vec<CompactCand> = Vec::new();
 
     for c in cands {
         if c.mappings.is_empty() {
@@ -400,7 +518,7 @@ pub(crate) fn select_eligible_chunks(
                 has_host_range = true;
                 continue;
             }
-            if pins.is_linear_image_range(s, len) {
+            if intervals_overlap(&linear_merged, s, len) {
                 has_linear_pin = true;
             }
             let tex_ov = overlap_bytes(clean_tex_merged, s, e);
@@ -585,77 +703,178 @@ impl DemoteCooldown {
 
 static COMPACT_ATTEMPTED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
+/// Raw (unmerged) inputs gathered on the renderer over the planner's collect steps (`#232`).
+#[derive(Default)]
+struct PlanRaw {
+    gpu_written: Vec<(u64, u64)>,
+    clean_tex: Vec<(u64, u64)>,
+    d3d_buf: Vec<(u64, u64)>,
+    /// Already merged `(start, end)` 64 KiB-page runs (`PageMarks::into_merged`).
+    view_addr: Vec<(u64, u64)>,
+}
+
+/// What the `vkback-demote` helper thread hands back.
+struct PlanOut {
+    scan: DemoteScan,
+    total_chunks: usize,
+    total_mb: u64,
+    held_mb: u64,
+}
+
+/// The incremental demotion planner's state (`VulkanBackend::step_vram_demotion`, `#232`).
+enum PlanPhase {
+    Idle,
+    /// Collecting inputs on the renderer, one source group per present (`step` 0..=3).
+    Collect { step: u8, refused: u64, raw: PlanRaw },
+    /// The helper thread scans umem, merges and selects.
+    Select { refused: u64, job: std::thread::JoinHandle<Option<PlanOut>> },
+}
+
+static PLANNER: Mutex<PlanPhase> = Mutex::new(PlanPhase::Idle);
+
 impl VulkanBackend {
-    /// Scans `umem::Memory::vram_chunk_candidates()` once 3D world resources are populated,
-    /// splits coarse non-pool mappings at 64 KiB boundaries to demote unpinned clean placed
-    /// textures and placed render-target unified-memory backings (`targets_at` / `gpu_written`)
-    /// to `GttWriteCombined` while keeping `USER_MEMORY_BASE` (`untouched_buf`) heaps in fast VRAM,
-    /// pairs with one-shot sparse VRAM chunk compaction, and logs telemetry.
-    pub(crate) fn plan_vram_demotion(&mut self, log: &mut dyn FnMut(&str)) {
+    /// One bounded step of the VRAM demotion planner (`#194`, `#232`), called at every present.
+    ///
+    /// `tick` is the 60-present telemetry window: only then may an idle planner start a scan
+    /// (same gating and cooldown as before: world populated, VRAM above 60 % of its budget, no
+    /// requests still queued). A scan then advances one phase per present so no single present
+    /// pays for it:
+    /// 1. placed-target and D3D12-buffer ranges (raw),
+    /// 2. clean-texture ranges from `placed_at` / `texw` (raw),
+    /// 3. clean-texture ranges from `placed_keys` / `tex_keys` (raw),
+    /// 4. live `view_addr` pages (`PageMarks`), then the helper thread `vkback-demote` takes the
+    ///    owned inputs plus `Arc<umem::Memory>` and runs `vram_chunk_candidates`, every merge and
+    ///    [`select_eligible_chunks`],
+    /// 5. once it is done: the queue is re-checked against the *current* linear-in-place hard
+    ///    pins, deduplicated against declined compactions, queued, and logged (`vram demote:`).
+    ///
+    /// INVARIANT (#232): no part of the scan runs synchronously in one present any more (it cost
+    /// 39-75 ms of `present()` every 60 frames). INVARIANT (#194): ranges overlapping a linear
+    /// hard pin are never queued, even when the pin appeared while the helper thread ran.
+    pub(crate) fn step_vram_demotion(&mut self, tick: bool, log: &mut dyn FnMut(&str)) {
+        let mut planner = PLANNER.lock().unwrap_or_else(|e| e.into_inner());
+        let phase = std::mem::replace(&mut *planner, PlanPhase::Idle);
+        *planner = match phase {
+            PlanPhase::Idle if tick => match self.demote_scan_due() {
+                Some(refused) => PlanPhase::Collect { step: 0, refused, raw: PlanRaw::default() },
+                None => PlanPhase::Idle,
+            },
+            PlanPhase::Idle => PlanPhase::Idle,
+            PlanPhase::Collect { step, refused, mut raw } => {
+                if self.tm.is_none() {
+                    return;
+                }
+                match step {
+                    0 => {
+                        collect_placed_target_raw(&self.res.images, &self.res.targets_at, &self.res.placed_keys, &self.res.tex_keys, &mut raw.gpu_written);
+                        raw.d3d_buf.extend(self.res.buffers.values().copied().filter(|&(base, size)| base != 0 && size != 0));
+                    }
+                    1 | 2 => collect_clean_tex_raw(
+                        &self.res.images,
+                        &self.res.lazy,
+                        &self.res.placed_at,
+                        &self.res.placed_keys,
+                        &self.res.tex_keys,
+                        &self.res.texw,
+                        if step == 1 { CleanPart::PlacedAtAndWatched } else { CleanPart::Keys },
+                        &mut raw.clean_tex,
+                    ),
+                    _ => {
+                        // INVARIANT (#232): live view addresses (~600k slots in the world) are marked
+                        // into a page bitmap, not pushed and sorted (`PageMarks`).
+                        let mut marks = PageMarks::new();
+                        self.desc.view_addr.for_each_non_default(|addr| marks.mark(addr, 64 << 10));
+                        raw.view_addr = marks.into_merged();
+                    }
+                }
+                if step < 3 {
+                    PlanPhase::Collect { step: step + 1, refused, raw }
+                } else {
+                    self.spawn_demote_select(refused, raw, log)
+                }
+            }
+            PlanPhase::Select { refused, job } if job.is_finished() => {
+                match job.join() {
+                    Ok(Some(out)) => self.finish_demote_scan(refused, out, log),
+                    Ok(None) => {}
+                    Err(_) => log("vram demote: the planner thread panicked; scan dropped"),
+                }
+                PlanPhase::Idle
+            }
+            busy @ PlanPhase::Select { .. } => busy,
+        };
+    }
+
+    /// Whether a scan should start now; `Some(refusals so far)` when it should (the gating and
+    /// cooldown of the former synchronous scan, unchanged).
+    fn demote_scan_due(&mut self) -> Option<u64> {
         if self.present_no < 300 || self.res.images.len() < 4000 {
-            return;
+            return None;
         }
         if !DEMOTE_REQUESTS.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
-            return;
+            return None;
         }
-        let Some(tm) = self.tm.as_ref() else { return };
+        let tm = self.tm.as_ref()?;
         let budget = tm.m.budget(umem::Kind::Vram);
         if budget.heap_budget != 0
             && budget.heap_usage.saturating_mul(100) < budget.heap_budget.saturating_mul(60)
         {
-            return;
+            return None;
         }
         let refused = self.res.let_go.1;
-        {
-            let mut cd = DEMOTE_COOLDOWN.lock().unwrap_or_else(|e| e.into_inner());
-            if !cd.should_scan(self.present_no, refused) {
-                return;
+        let mut cd = DEMOTE_COOLDOWN.lock().unwrap_or_else(|e| e.into_inner());
+        cd.should_scan(self.present_no, refused).then_some(refused)
+    }
+
+    /// Hands the collected inputs to the `vkback-demote` helper thread (umem scan, merges,
+    /// selection); falls back to idle (next window retries) if the thread cannot start.
+    fn spawn_demote_select(&mut self, refused: u64, raw: PlanRaw, log: &mut dyn FnMut(&str)) -> PlanPhase {
+        let Some(tm) = self.tm.as_ref() else { return PlanPhase::Idle };
+        let m = tm.m.clone();
+        let pins = PinSnapshot::of(&self.res.pins);
+        let target_keys: Vec<u64> = self.res.targets_at.keys().copied().collect();
+        let spawned = std::thread::Builder::new().name("vkback-demote".into()).spawn(move || {
+            let cands = m.vram_chunk_candidates();
+            if cands.is_empty() {
+                return None;
             }
-        }
-        let cands = tm.m.vram_chunk_candidates();
-        if cands.is_empty() {
-            return;
-        }
-        let budget = tm.m.budget(umem::Kind::Vram);
-        let total_chunks = cands.len();
-        let total_mb: u64 = cands.iter().map(|c| c.size).sum::<u64>() >> 20;
-        let gpu_written = collect_placed_target_ranges(
-            &self.res.images,
-            &self.res.targets_at,
-            &self.res.placed_keys,
-            &self.res.tex_keys,
-        );
-        let clean_tex = collect_clean_tex_ranges(
-            &self.res.images,
-            &self.res.lazy,
-            &self.res.placed_at,
-            &self.res.placed_keys,
-            &self.res.tex_keys,
-            &self.res.texw,
-        );
-        let mut view_addr_raw: Vec<(u64, u64)> = Vec::with_capacity(256);
-        self.desc.view_addr.for_each_non_default(|addr| {
-            view_addr_raw.push((addr, 64 << 10));
+            let held = m.budget(umem::Kind::Vram).held;
+            let gpu_written = merge_intervals(raw.gpu_written);
+            let clean_tex = merge_intervals(raw.clean_tex);
+            let d3d_buf = merge_intervals(raw.d3d_buf);
+            let scan = select_eligible_chunks(
+                &cands,
+                &pins,
+                &target_keys,
+                &gpu_written,
+                &clean_tex,
+                &raw.view_addr,
+                &d3d_buf,
+                MAX_BATCH_RANGES,
+                MAX_BATCH_BYTES,
+            );
+            Some(PlanOut {
+                scan,
+                total_chunks: cands.len(),
+                total_mb: cands.iter().map(|c| c.size).sum::<u64>() >> 20,
+                held_mb: held >> 20,
+            })
         });
-        let view_addr = merge_intervals(view_addr_raw);
-        let mut d3d_buf_raw: Vec<(u64, u64)> = Vec::with_capacity(self.res.buffers.len());
-        for &(base, size) in self.res.buffers.values() {
-            if base != 0 && size != 0 {
-                d3d_buf_raw.push((base, size));
+        match spawned {
+            Ok(job) => PlanPhase::Select { refused, job },
+            Err(e) => {
+                log(&format!("vram demote: planner thread not started ({e}); retried next window"));
+                PlanPhase::Idle
             }
         }
-        let d3d_buf = merge_intervals(d3d_buf_raw);
-        let mut scan = select_eligible_chunks(
-            &cands,
-            &self.res.pins,
-            &self.res.targets_at,
-            &gpu_written,
-            &clean_tex,
-            &view_addr,
-            &d3d_buf,
-            MAX_BATCH_RANGES,
-            MAX_BATCH_BYTES,
-        );
+    }
+
+    /// Queues a finished scan's ranges (see [`Self::step_vram_demotion`], step 5) and logs it.
+    fn finish_demote_scan(&mut self, refused: u64, out: PlanOut, log: &mut dyn FnMut(&str)) {
+        let PlanOut { mut scan, total_chunks, total_mb, held_mb } = out;
+        // INVARIANT (#194): a linear-in-place image binds a chunk's raw memory; re-check against
+        // the pins as they are now, not as they were when the helper thread was handed them.
+        let dropped_linear = drop_linear_pinned(&mut scan.queued, self.res.pins.linear_image_ranges().collect());
         // Prevent repeating a compaction request on the exact same mapping if `compact_vram_range`
         // declined it (e.g. aliased host window or alignment boundary).
         {
@@ -679,20 +898,19 @@ impl VulkanBackend {
             let mut cd = DEMOTE_COOLDOWN.lock().unwrap_or_else(|e| e.into_inner());
             cd.record_result(self.present_no, refused, scan.queued.len());
         }
-
         let mut added_bytes = 0u64;
         if !scan.queued.is_empty() {
             let mut q = DEMOTE_REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
-            for (s, l) in scan.queued {
+            for &(s, l) in &scan.queued {
                 if !q.contains(&(s, l)) {
                     q.push_back((s, l));
                     added_bytes += l & !DEMOTE_VRAM_COMPACT_FLAG;
                 }
             }
         }
+        crate::lat::ev("demoteq", added_bytes, scan.queued.len() as u64);
         log(&format!(
-            "vram demote: chunks total={total_chunks} ({total_mb} MB, umem_held={} MB) tex_overlap={} MB direct_pin={} MB view_addr={} MB d3d_buf={} MB target={} MB gpu_written={} MB untouched_buf={} MB eligible={} ({} MB) compact_elig={} queued={} (compact={}, {} MB)",
-            budget.held >> 20,
+            "vram demote: chunks total={total_chunks} ({total_mb} MB, umem_held={held_mb} MB) tex_overlap={} MB direct_pin={} MB view_addr={} MB d3d_buf={} MB target={} MB gpu_written={} MB untouched_buf={} MB eligible={} ({} MB) compact_elig={} queued={} (compact={}, {} MB) dropped_linear={dropped_linear}",
             scan.tex_overlap_bytes >> 20,
             scan.direct_pin_bytes >> 20,
             scan.view_addr_bytes >> 20,
@@ -750,6 +968,88 @@ fn backing_ranges_for(tm: &crate::tmem::TitleMemory, start: u64, len: u64) -> Ve
 
 #[cfg(test)]
 mod tests {
+    /// Deterministic xorshift for the differential tests below (no RNG dependency).
+    fn xorshift(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    /// The legacy path: exact `(addr, len)` marks merged, then each run rounded outward to 64 KiB.
+    fn outward_pages(marks: &[(u64, u64)]) -> Vec<(u64, u64)> {
+        let aligned: Vec<(u64, u64)> = merge_intervals(marks.to_vec())
+            .into_iter()
+            .filter_map(|(s, e)| align_interval_64k(s, e - s))
+            .collect();
+        merge_intervals(aligned)
+    }
+
+    #[test]
+    fn queue_drops_requests_over_linear_pins_made_after_the_snapshot_232() {
+        // Compact-flagged and plain requests; a linear pin covers the second and touches the last.
+        let mut queued = vec![
+            (0x1000_0000, 0x1_0000),
+            (0x2000_0000, 0x4_0000 | DEMOTE_VRAM_COMPACT_FLAG),
+            (0x3000_0000, 0x2_0000),
+            (0x4000_0000, 0x1_0000),
+        ];
+        let dropped = drop_linear_pinned(&mut queued, vec![(0x2001_0000, 0x1000), (0x4000_ffff, 1), (0x5000_0000, 0)]);
+        assert_eq!(dropped, 2);
+        assert_eq!(queued, vec![(0x1000_0000, 0x1_0000), (0x3000_0000, 0x2_0000)]);
+    }
+
+    #[test]
+    fn page_marks_match_outward_aligned_sorted_merge_232() {
+        let mut st = 0x9e37_79b9_7f4a_7c15u64;
+        for round in 0..64 {
+            let mut marks = Vec::new();
+            let mut pm = PageMarks::new();
+            for _ in 0..(round * 37 + 1) {
+                let r = xorshift(&mut st);
+                // Clustered addresses (shared pages, page-crossing views) plus some past the title window.
+                let addr = if r.is_multiple_of(17) {
+                    (1u64 << umem::TITLE_ADDRESS_BITS) - 0x8000 + (r >> 40) % 0x40000
+                } else {
+                    0x1_0000_0000 + (r >> 20) % (64 << 20)
+                };
+                let len = [64u64 << 10, 16, 0x1_0001, 0][(r >> 8) as usize % 4];
+                marks.push((addr, len));
+                pm.mark(addr, len);
+            }
+            let got: Vec<(u64, u64)> = pm.into_merged().into_iter().map(|(s, e)| (s, e - s)).collect();
+            assert_eq!(outward_pages(&got), outward_pages(&marks), "round {round}");
+        }
+    }
+
+    #[test]
+    fn page_marks_run_spanning_word_boundaries_and_full_words_232() {
+        let mut pm = PageMarks::new();
+        // Pages 60..=200: crosses the 64-bit word boundaries and fills word 1 and 2 entirely.
+        pm.mark(60 << 16, (141u64) << 16);
+        pm.mark((300 << 16) + 5, 10);
+        assert_eq!(pm.into_merged(), vec![(60 << 16, 201 << 16), (300 << 16, 301 << 16)]);
+    }
+
+    #[test]
+    fn merged_linear_pin_overlap_matches_brute_force_scan_232() {
+        let mut st = 0x2545_f491_4f6c_dd1du64;
+        let pins: Vec<(u64, u64)> = (0..500)
+            .map(|_| {
+                let r = xorshift(&mut st);
+                (0x2_0000_0000 + (r >> 24) % (256 << 20), [0u64, 4096, 1 << 20, 0x1_2345][r as usize % 4])
+            })
+            .collect();
+        let merged = merge_intervals(pins.clone());
+        for _ in 0..5000 {
+            let r = xorshift(&mut st);
+            let (addr, len) = (0x2_0000_0000 + (r >> 24) % (260 << 20), [0u64, 1, 64 << 10, 4 << 20][r as usize % 4]);
+            let end = addr.saturating_add(len);
+            let brute = len != 0 && pins.iter().any(|&(la, ll)| ll != 0 && addr < la.saturating_add(ll) && la < end);
+            assert_eq!(intervals_overlap(&merged, addr, len), brute, "{addr:#x}+{len:#x}");
+        }
+    }
+
     use super::*;
 
     fn chunk(cid: u32, mappings: Vec<(usize, u64, bool)>) -> umem::VramChunkInfo {
@@ -794,7 +1094,8 @@ mod tests {
             chunk(3, vec![(0xA000_0000, 0x20_0000, true)]),
         ];
 
-        let scan = select_eligible_chunks(&cands, &pins, &targets_at, &gpu_written, &clean_tex, &view_addr, &d3d_buf, 16, MAX_BATCH_BYTES);
+        let target_keys: Vec<u64> = targets_at.keys().copied().collect();
+        let scan = select_eligible_chunks(&cands, &PinSnapshot::of(&pins), &target_keys, &gpu_written, &clean_tex, &view_addr, &d3d_buf, 16, MAX_BATCH_BYTES);
         assert_eq!(scan.elig_chunks, 1);
         assert_eq!(scan.elig_bytes, 0x70_0000);
         assert_eq!(scan.untouched_buf_bytes, 0x60_0000);
@@ -830,7 +1131,7 @@ mod tests {
     #[test]
     fn sub_slices_oversized_vram_mappings_into_fragmented_denser_holes_with_tie_break() {
         let pins = DirectBufferPins::default();
-        let targets_at = BTreeMap::new();
+        let targets_at: BTreeMap<u64, u64> = BTreeMap::new();
         let empty: Vec<(u64, u64)> = Vec::new();
         let view_addr = merge_intervals(vec![
             (0x7000_0000, 44 << 20),
@@ -847,8 +1148,8 @@ mod tests {
 
         let scan = select_eligible_chunks(
             &[c1, c2, c3],
-            &pins,
-            &targets_at,
+            &PinSnapshot::of(&pins),
+            &targets_at.keys().copied().collect::<Vec<u64>>(),
             &empty,
             &empty,
             &view_addr,

@@ -121,8 +121,11 @@ pub(crate) struct CachedFillPlan {
     partial_min_lod: Option<u32>,
     pieces: std::sync::Arc<[(u64, u64, u64)]>,
     backing: std::sync::Arc<[(u64, u64)]>,
-    byte_copies_rel: Option<std::sync::Arc<[(vk::Buffer, u64, u64, u64)]>>,
+    byte_copies_rel: Option<ByteCopiesRel>,
 }
+
+/// Relative byte-run copies `(src_buf, src_off, rel_dst_off, size)` cached with a fill plan.
+type ByteCopiesRel = std::sync::Arc<[(vk::Buffer, u64, u64, u64)]>;
 
 /// Materializes cached relative byte-run copies `(src_buf, src_off, rel_dst_off, size)` against
 /// `lin_off`, avoiding per-refill `umem::locate_span` lookups on cache hits.
@@ -468,7 +471,7 @@ impl VulkanBackend {
 
     /// Compiles a prebuilt compute SPIR-V blob with `layout`.
     fn make_compute_spv(&self, spv: &[u8], layout: vk::PipelineLayout) -> Result<vk::Pipeline, String> {
-        let code: Vec<u32> = spv.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let code: Vec<u32> = spv.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
         unsafe {
             let m = self.d.dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(|e| e.to_string())?;
             let ci = vk::ComputePipelineCreateInfo::default().stage(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(m).name(c"main")).layout(layout);
@@ -492,11 +495,10 @@ impl VulkanBackend {
     fn upload_run_words(&mut self, temps: &mut Vec<dev::Buf>) -> Result<u64, String> {
         let words = &self.res.runs.words_scratch;
         let bytes = words.len() as u64 * 4;
-        if self.live && self.res.run_ring.is_none() {
-            if let Ok(b) = self.d.buffer_bar(64 << 20, vk::BufferUsageFlags::STORAGE_BUFFER).or_else(|_| self.d.buffer(64 << 20, vk::BufferUsageFlags::STORAGE_BUFFER, true)) {
+        if self.live && self.res.run_ring.is_none()
+            && let Ok(b) = self.d.buffer_bar(64 << 20, vk::BufferUsageFlags::STORAGE_BUFFER).or_else(|_| self.d.buffer(64 << 20, vk::BufferUsageFlags::STORAGE_BUFFER, true)) {
                 self.res.run_ring = Some((b, arena::Ring::new(64 << 20)));
             }
-        }
         let tag = self.sync.serial + 1;
         match self.res.run_ring.as_mut().and_then(|(b, r)| r.alloc(bytes, tag).map(|off| (b.ptr, b.addr, off))) {
             Some((ptr, addr, off)) => {
@@ -765,7 +767,7 @@ impl VulkanBackend {
         let runs = if dispatches.is_empty() { Some(std::sync::Arc::clone(runs)) } else { None };
         // The byte runs as buffer copies from the umem buffer behind each (few: the small levels).
         let mut byte_copies = Vec::new();
-        let mut byte_copies_rel: Option<std::sync::Arc<[(vk::Buffer, u64, u64, u64)]>> = None;
+        let mut byte_copies_rel: Option<ByteCopiesRel> = None;
         if let Some(rel) = cached_plan.as_deref().and_then(|c| c.byte_copies_rel.as_deref()) {
             // INVARIANT (#199): `byte_copies_rel` is invalidated alongside `pieces`/`backing` via
             // `map_gen` in `CachedFillPlan`, and `fill_zeros` lives until `Drop`; only `lin_off` varies.
@@ -836,7 +838,7 @@ impl VulkanBackend {
 
     /// The fill's image copies and write-matching ranges, after its dispatches and byte copies.
     #[allow(clippy::too_many_arguments)]
-    fn finish_fill(&mut self, img: &Img, info: &frame::texture::TextureInfo, tex_id: Option<u64>, address: u64, tiled_bytes: u64, map_gen: u64, cache_miss_plan: Option<MissPlan>, cached_backing: Option<std::sync::Arc<[(u64, u64)]>>, byte_copies_rel: Option<std::sync::Arc<[(vk::Buffer, u64, u64, u64)]>>, dispatches: Vec<(vk::Pipeline, [u8; 32], u32)>, byte_copies: Vec<(vk::Buffer, vk::BufferCopy)>, lin_buf: vk::Buffer, lin_off: u64, lin_len: u64, rec: &mut Vec<FillWork>, partial: bool) -> Prepared {
+    fn finish_fill(&mut self, img: &Img, info: &frame::texture::TextureInfo, tex_id: Option<u64>, address: u64, tiled_bytes: u64, map_gen: u64, cache_miss_plan: Option<MissPlan>, cached_backing: Option<std::sync::Arc<[(u64, u64)]>>, byte_copies_rel: Option<ByteCopiesRel>, dispatches: Vec<(vk::Pipeline, [u8; 32], u32)>, byte_copies: Vec<(vk::Buffer, vk::BufferCopy)>, lin_buf: vk::Buffer, lin_off: u64, lin_len: u64, rec: &mut Vec<FillWork>, partial: bool) -> Prepared {
         let aspect = aspect_of(img.fmt, false);
         let regions: Vec<_> = info
             .subresources
@@ -1296,6 +1298,8 @@ pub(crate) fn record_detile(d: &impl DetileCmds, layout: vk::PipelineLayout, cb:
 /// The commands `record_detile` records: through the tape (`tape::Tape`, which a taped buffer needs) or straight
 /// to the device (`dev::Dev`, one-shots).
 pub(crate) trait DetileCmds {
+    // reason: mirrors the Vulkan `vkCmdPipelineBarrier` argument list.
+    #[allow(clippy::too_many_arguments)]
     unsafe fn cmd_pipeline_barrier(&self, cb: vk::CommandBuffer, s: vk::PipelineStageFlags, t: vk::PipelineStageFlags, dep: vk::DependencyFlags, m: &[vk::MemoryBarrier<'_>], b: &[vk::BufferMemoryBarrier<'_>], i: &[vk::ImageMemoryBarrier<'_>]);
     unsafe fn cmd_bind_pipeline(&self, cb: vk::CommandBuffer, bp: vk::PipelineBindPoint, p: vk::Pipeline);
     unsafe fn cmd_push_constants(&self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, stages: vk::ShaderStageFlags, offset: u32, c: &[u8]);
@@ -1396,7 +1400,7 @@ mod tests {
             let desc = ResourceDesc { dimension: 3, alignment: 0, width: 256, height: 256, depth_or_array: 1, mips: 0, format, samples: 1, quality: 0, layout, flags: 0 };
             let info = TextureInfo::build(TexKey::Object(1), desc, Some(0x10000), None, 0).unwrap();
             let frame::texture::Source::TitleMemory { tiled_bytes, .. } = info.source else { panic!() };
-            let tiled: Vec<u8> = (0..tiled_bytes).map(|i| (i * 31 >> 3) as u8).collect();
+            let tiled: Vec<u8> = (0..tiled_bytes).map(|i| ((i * 31) >> 3) as u8).collect();
             let want = info.detile(&tiled).unwrap();
             let (words, bytes) = split_runs(info.detile_runs().unwrap());
             assert!(!bytes.is_empty(), "fmt {format} layout {layout:#x}: no byte runs");
@@ -1444,13 +1448,13 @@ mod tests {
     #[ignore = "GPU"]
     fn gpu_detile_matches_the_cpu_detile() {
         let d = dev::Dev::new().expect("device");
-        let code: Vec<u32> = include_bytes!(concat!(env!("OUT_DIR"), "/detile.spv")).chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let code: Vec<u32> = include_bytes!(concat!(env!("OUT_DIR"), "/detile.spv")).as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
         let detile = unsafe {
             let m = d.dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).unwrap();
             let pr = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(32)];
             let pl = d.dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&pr), None).unwrap();
             let ci = vk::ComputePipelineCreateInfo::default().stage(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(m).name(c"main")).layout(pl);
-            let code: Vec<u32> = include_bytes!(concat!(env!("OUT_DIR"), "/detile_rows.spv")).chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+            let code: Vec<u32> = include_bytes!(concat!(env!("OUT_DIR"), "/detile_rows.spv")).as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
             let mr = d.dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).unwrap();
             let cr = vk::ComputePipelineCreateInfo::default().stage(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(mr).name(c"main")).layout(pl);
             (d.dev.create_compute_pipelines(vk::PipelineCache::null(), &[ci], None).unwrap()[0], pl, d.dev.create_compute_pipelines(vk::PipelineCache::null(), &[cr], None).unwrap()[0])
@@ -1460,7 +1464,7 @@ mod tests {
             let desc = ResourceDesc { dimension: 3, alignment: 0, width: w, height: h, depth_or_array: 1, mips: 0, format, samples: 1, quality: 0, layout, flags: 0 };
             let info = TextureInfo::build(TexKey::Object(1), desc, Some(0x10000), None, 0).unwrap();
             let frame::texture::Source::TitleMemory { tiled_bytes, .. } = info.source else { panic!() };
-            let tiled: Vec<u8> = (0..tiled_bytes).map(|i| (i * 2654435761 >> 13) as u8).collect();
+            let tiled: Vec<u8> = (0..tiled_bytes).map(|i| ((i * 2654435761) >> 13) as u8).collect();
             let want = info.detile(&tiled).unwrap();
             let (words, bytes) = split_runs(info.detile_runs().unwrap());
             let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;

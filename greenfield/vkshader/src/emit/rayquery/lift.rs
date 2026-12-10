@@ -151,7 +151,7 @@ fn reach_and_dom(p: &Program) -> (Vec<bool>, Vec<Vec<u64>>) {
     }
     let words = nb.div_ceil(64);
     let mut all_mask = vec![!0u64; words];
-    if nb % 64 != 0 {
+    if !nb.is_multiple_of(64) {
         all_mask[words - 1] = (1u64 << (nb % 64)) - 1;
     }
     let mut dom = vec![all_mask; nb];
@@ -190,6 +190,8 @@ fn dom_contains(dom: &[Vec<u64>], a: usize, b: usize) -> bool {
     (dom[b][a / 64] >> (a % 64)) & 1 != 0
 }
 
+// reason: one analysis step over the already-gathered lift context; bundling would only rename the arguments.
+#[allow(clippy::too_many_arguments)]
 fn find_tlas_load_site(
     p: &Program,
     native: &NativeProgram,
@@ -362,11 +364,9 @@ fn is_abort_const_pair(ins: &Inst) -> bool {
     if v.src.len() < 2 {
         return false;
     }
-    let is_0_or_m1 = |op: &Operand| match *op {
-        Operand::Const(128) | Operand::Literal(0) => true,
-        Operand::Const(193) | Operand::Literal(u32::MAX) => true,
-        _ => false,
-    };
+    let is_0_or_m1 = |op: &Operand| matches!(*op,
+        Operand::Const(128) | Operand::Literal(0) | Operand::Const(193) | Operand::Literal(u32::MAX)
+    );
     is_0_or_m1(&v.src[0]) && is_0_or_m1(&v.src[1])
 }
 
@@ -570,6 +570,8 @@ fn trace_bvh_output_lanes(
     lanes
 }
 
+// reason: one analysis step over the already-gathered lift context; bundling would only rename the arguments.
+#[allow(clippy::too_many_arguments)]
 fn classify_live_out(
     p: &Program,
     def_block: &HashMap<Value, (usize, Option<usize>)>,
@@ -580,12 +582,11 @@ fn classify_live_out(
     rv: Value,
     users: &[(usize, usize)],
 ) -> Option<LiftedOut> {
-    if passthrough.contains(&rv) {
-        if let Some(&ext) = val_alias.get(&rv)
-            && !def_block.get(&ext).is_some_and(|&(db, _)| body.contains(&db))
-        {
-            return Some(LiftedOut::PassThrough(ext));
-        }
+    if passthrough.contains(&rv)
+        && let Some(&ext) = val_alias.get(&rv)
+        && !def_block.get(&ext).is_some_and(|&(db, _)| body.contains(&db))
+    {
+        return Some(LiftedOut::PassThrough(ext));
     }
     if let Some(&ext) = val_alias.get(&rv)
         && !def_block.get(&ext).is_some_and(|&(db, _)| body.contains(&db))
@@ -608,9 +609,9 @@ fn classify_live_out(
     }
 
     let (ops, ext_seeds) = trace_body_slice_ops(p, def_block, body, rv);
-    let has_step_inc = ops.iter().any(|&n| n == "v_add_nc_u32");
+    let has_step_inc = ops.contains(&"v_add_nc_u32");
     let has_bvh = ops.iter().any(|&n| n.starts_with("image_bvh"));
-    let has_rcp = ops.iter().any(|&n| n == "v_rcp_f32");
+    let has_rcp = ops.contains(&"v_rcp_f32");
     let has_fmul = ops
         .iter()
         .any(|&n| n == "v_mul_f32" || n == "v_mul_legacy_f32" || n == "v_min_f32");
@@ -750,13 +751,15 @@ fn uses_body_in_masks(
     }
     let bool_touches_body = |bid| {
         st.bools.support(bid).iter().any(|a| match a {
-            Atom::Phi(id) => phi_block.get(&id).is_some_and(|&pb| in_body(pb)),
+            Atom::Phi(id) => phi_block.get(id).is_some_and(|&pb| in_body(pb)),
             Atom::Lane(v) | Atom::Opaque(v) => {
-                def_block.get(&v).is_some_and(|&(db, _)| in_body(db))
+                def_block.get(v).is_some_and(|&(db, _)| in_body(db))
             }
             _ => false,
         })
     };
+    // reason: `b` indexes `reach` and the lane-exit table and names the block.
+    #[allow(clippy::needless_range_loop)]
     for b in 0..p.blocks.len() {
         if !reach[b] || in_body(b) || all_skipped.contains(&b) || header_blocks.contains(&b) {
             continue;
@@ -1302,18 +1305,17 @@ mod tests {
                     .arg("--no-header")
                     .arg(&out_spv)
                     .output()
+                    && dis.status.success()
                 {
-                    if dis.status.success() {
-                        let spv_txt = String::from_utf8_lossy(&dis.stdout);
-                        assert!(
-                            spv_txt.contains("OpRayQueryInitializeKHR"),
-                            "missing OpRayQueryInitializeKHR on lifted shader #{idx}"
-                        );
-                        assert!(
-                            spv_txt.contains("Binding 7"),
-                            "missing Binding 7 (AS_BINDING) on lifted shader #{idx}"
-                        );
-                    }
+                    let spv_txt = String::from_utf8_lossy(&dis.stdout);
+                    assert!(
+                        spv_txt.contains("OpRayQueryInitializeKHR"),
+                        "missing OpRayQueryInitializeKHR on lifted shader #{idx}"
+                    );
+                    assert!(
+                        spv_txt.contains("Binding 7"),
+                        "missing Binding 7 (AS_BINDING) on lifted shader #{idx}"
+                    );
                 }
             }
             if let Ok(val) = std::process::Command::new("spirv-val").arg(&out_spv).output() {
@@ -1638,7 +1640,7 @@ mod tests {
             eprintln!("  {k}: {v}");
         }
         let mut pat_vec: Vec<_> = unclassified_patterns.into_iter().collect();
-        pat_vec.sort_by(|a, b| b.1.cmp(&a.1));
+        pat_vec.sort_by_key(|e| std::cmp::Reverse(e.1));
         eprintln!("Top unclassified live-out patterns:");
         for (k, v) in pat_vec.into_iter().take(20) {
             eprintln!("  {v}x {k}");

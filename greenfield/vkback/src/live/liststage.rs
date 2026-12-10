@@ -423,8 +423,8 @@ impl OpenList {
                 if hb.len() / 8 > 4 {
                     cl.par_fb = 1;
                 } else {
-                    for chunk in hb.chunks_exact(8) {
-                        add_obj(&mut cl.objs, u64::from_le_bytes(chunk.try_into().unwrap()), seq);
+                    for chunk in hb.as_chunks::<8>().0.iter() {
+                        add_obj(&mut cl.objs, u64::from_le_bytes(*chunk), seq);
                     }
                 }
             }
@@ -433,7 +433,7 @@ impl OpenList {
                 let _ = a.u32();
                 let b = a.bytes().unwrap_or(&[]);
                 let (mut non_rr, mut rr_any) = (false, false);
-                for chunk in b.chunks_exact(ResBarrier::SIZE) {
+                for chunk in b.as_chunks::<{ ResBarrier::SIZE }>().0.iter() {
                     let x = ResBarrier::parse_one(chunk);
                     match x {
                         ResBarrier::Transition { resource, .. } => {
@@ -502,6 +502,17 @@ impl OpenList {
                 } else {
                     cl.special_calls.push(cidx);
                     push_sync(&mut cl.sync_steps, SyncStep::Clear);
+                    cl.last_op_idx = Some(cidx);
+                }
+            }
+            // INVARIANT (#213): UAV clears run on the parallel path (Stage 1 resolves the view,
+            // the worker tapes the clear) as a copy-class op: zero new serial fallbacks.
+            Entry::ClearUavUint | Entry::ClearUavFloat => {
+                if super::cmdstream::parse_clear_uav_wire(args).is_none() {
+                    cl.par_fb = 1;
+                } else {
+                    cl.special_calls.push(cidx);
+                    push_sync(&mut cl.sync_steps, SyncStep::Copy);
                     cl.last_op_idx = Some(cidx);
                 }
             }
@@ -691,7 +702,7 @@ impl Decoder {
             let n = payload.len() / 20;
             self.pending.reserve(n);
             let mut prev = self.pending.last().and_then(|r| (r.addr & DEDUPED == 0).then_some(r.addr));
-            for c in payload.chunks_exact(20) {
+            for c in payload.as_chunks::<20>().0.iter() {
                 let addr = u64::from_le_bytes(c[..8].try_into().unwrap());
                 let words = [
                     u32::from_le_bytes(c[8..12].try_into().unwrap()),
@@ -699,12 +710,11 @@ impl Decoder {
                     u32::from_le_bytes(c[16..20].try_into().unwrap()),
                 ];
                 if addr & DEDUPED == 0 {
-                    if prev == Some(addr) {
-                        if let Some(last) = self.pending.last_mut() {
+                    if prev == Some(addr)
+                        && let Some(last) = self.pending.last_mut() {
                             last.words = words;
                             continue;
                         }
-                    }
                     prev = Some(addr);
                 } else {
                     prev = None;
@@ -789,11 +799,10 @@ impl Decoder {
 
     #[inline]
     fn flush_active_open(&mut self) {
-        if let Some((lid, prev)) = self.active_open.take() {
-            if let Some(stale) = self.open.insert(lid, prev) {
+        if let Some((lid, prev)) = self.active_open.take()
+            && let Some(stale) = self.open.insert(lid, prev) {
                 self.spare_closed(stale.cl);
             }
-        }
     }
 
     #[inline]
@@ -921,14 +930,12 @@ impl Decoder {
 
     #[inline]
     fn push_pending(&mut self, r: SlotRead) {
-        if r.addr & DEDUPED == 0 {
-            if let Some(last) = self.pending.last_mut() {
-                if last.addr == r.addr {
+        if r.addr & DEDUPED == 0
+            && let Some(last) = self.pending.last_mut()
+                && last.addr == r.addr {
                     last.words = r.words;
                     return;
                 }
-            }
-        }
         self.pending.push(r);
     }
 
@@ -1249,6 +1256,55 @@ mod tests {
         assert_eq!(cl.last_op_idx, Some(1));
         assert!(matches!(cl.sync_steps.as_slice(), [SyncStep::Copy]));
         assert!(!cl.is_skippable());
+    }
+
+    /// #213: UAV clears (any rectangle count) are copy-class ops on the parallel path (Stage 1
+    /// resolves, the worker tapes): no serial fallback, a `SyncStep::Copy` each, in stream order.
+    /// A value block shorter than four words is the one serial case (as a short `ClearRtv` colour).
+    #[test]
+    fn uav_clears_stay_parallel_eligible_as_copy_ops() {
+        let wire = |values: &[u8], rects: usize| {
+            let mut a = 0x7000u64.to_le_bytes().to_vec();
+            a.extend_from_slice(&12u32.to_le_bytes());
+            a.extend_from_slice(&[0; 12]);
+            a.extend_from_slice(&0x55u64.to_le_bytes());
+            a.extend_from_slice(&(values.len() as u32).to_le_bytes());
+            a.extend_from_slice(values);
+            a.extend_from_slice(&(rects as u32).to_le_bytes());
+            if rects == 0 {
+                a.extend_from_slice(&u32::MAX.to_le_bytes());
+            } else {
+                a.extend_from_slice(&((rects * 16) as u32).to_le_bytes());
+                a.extend(std::iter::repeat_n(0u8, rects * 16));
+            }
+            a
+        };
+        let a = 0xB1u64;
+        let mut s = vec![];
+        call(&mut s, 1, Entry::ListReset as u16, a, &[0; 16]);
+        call(&mut s, 2, Entry::ClearUavUint as u16, a, &wire(&[0; 16], 0));
+        call(&mut s, 3, Entry::ClearUavFloat as u16, a, &wire(&[0; 16], 17));
+        call(&mut s, 4, Entry::ListClose as u16, a, &[]);
+        execute(&mut s, 5, 0x900, &[a]);
+        let mut dec = Decoder::default();
+        let d = dec.decode(s);
+        let Item::Execute { lists, .. } = &d.items[0] else { panic!("expected Execute") };
+        let cl = lists[0].as_ref().unwrap();
+        assert_eq!(cl.par_fb, 0);
+        assert_eq!(cl.special_calls, vec![1, 2]);
+        assert_eq!(cl.last_op_idx, Some(2));
+        assert!(matches!(cl.sync_steps.as_slice(), [SyncStep::Copy, SyncStep::Copy]));
+        assert!(!cl.is_skippable());
+
+        let mut s = vec![];
+        call(&mut s, 1, Entry::ListReset as u16, a, &[0; 16]);
+        call(&mut s, 2, Entry::ClearUavUint as u16, a, &wire(&[0; 8], 0));
+        call(&mut s, 3, Entry::ListClose as u16, a, &[]);
+        execute(&mut s, 4, 0x900, &[a]);
+        let mut dec = Decoder::default();
+        let d = dec.decode(s);
+        let Item::Execute { lists, .. } = &d.items[0] else { panic!("expected Execute") };
+        assert_eq!(lists[0].as_ref().unwrap().par_fb, 1);
     }
 
     #[test]

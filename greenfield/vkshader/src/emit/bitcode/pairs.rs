@@ -140,6 +140,8 @@ pub(crate) fn pair_ballot(
 /// The first active console lane lies in `lo` (`0..31`) if `lo_mask != 0`, else
 /// in `hi` (`32..63`) if `hi_mask != 0`. Using single-wave `waveReadLaneAt` +
 /// `waveActiveBallot` (`firstbitlow`), we avoid all cross-wave round-trips.
+// reason: the lowered operands are distinct SSA values and function handles with no natural grouping.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn pair_readfirstlane(
     m: &mut Module,
     block: usize,

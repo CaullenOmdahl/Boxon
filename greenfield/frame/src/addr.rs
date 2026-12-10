@@ -22,9 +22,12 @@ pub enum AddrClass {
     Outside,
 }
 
+/// A resource address run: `(end, id, estimate, created, gone)`.
+type ResRun = (u64, u64, bool, u64, u64);
+
 pub struct AddrIndex {
     /// start -> (end, id, estimate, created, gone)
-    resources: BTreeMap<u64, Vec<(u64, u64, bool, u64, u64)>>,
+    resources: BTreeMap<u64, Vec<ResRun>>,
     pub snapshot: RangeSet,
     pub events: RangeSet,
     regions: Vec<(u64, u64)>,
@@ -55,8 +58,8 @@ impl AddrIndex {
         }
     }
 
-    fn resources_of(t: &ObjectTable) -> BTreeMap<u64, Vec<(u64, u64, bool, u64, u64)>> {
-        let mut all: Vec<(u64, (u64, u64, bool, u64, u64))> = Vec::new();
+    fn resources_of(t: &ObjectTable) -> BTreeMap<u64, Vec<ResRun>> {
+        let mut all: Vec<(u64, ResRun)> = Vec::new();
         for o in t.iter() {
             if let Kind::Resource(r) = &o.kind {
                 for &a in r.address.iter().chain(o.addresses.iter().skip(1)) {

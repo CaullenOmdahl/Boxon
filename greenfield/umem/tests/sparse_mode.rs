@@ -388,7 +388,7 @@ fn bind_wait_covers_flushes_sent_by_other_threads() {
                     x ^= x >> 7;
                     x ^= x << 17;
                     let at = w + (t as usize * 16 + x as usize % 16) * 64 * KIB as usize;
-                    if x % 3 == 0 { mem.unview(at, 64 * KIB).unwrap() } else { mem.pool_view(pool, (x >> 8) % 1024 * 64 * KIB, 64 * KIB, at).unwrap() }
+                    if x.is_multiple_of(3) { mem.unview(at, 64 * KIB).unwrap() } else { mem.pool_view(pool, (x >> 8) % 1024 * 64 * KIB, 64 * KIB, at).unwrap() }
                     if i % 4 == 0 {
                         let prepared = mem.stats().bind_flushes;
                         let n = mem.bind_wait().map_or(0, |(_, n)| n);
@@ -433,7 +433,7 @@ fn bind_wait_covers_flushes_with_the_sender_thread() {
                     x ^= x >> 7;
                     x ^= x << 17;
                     let at = w + (t as usize * 16 + x as usize % 16) * 64 * KIB as usize;
-                    if x % 3 == 0 { mem.unview(at, 64 * KIB).unwrap() } else { mem.pool_view(pool, (x >> 8) % 1024 * 64 * KIB, 64 * KIB, at).unwrap() }
+                    if x.is_multiple_of(3) { mem.unview(at, 64 * KIB).unwrap() } else { mem.pool_view(pool, (x >> 8) % 1024 * 64 * KIB, 64 * KIB, at).unwrap() }
                     if i % 4 == 0 {
                         let prepared = mem.stats().bind_flushes;
                         let n = mem.bind_wait().map_or(0, |(_, n)| n);

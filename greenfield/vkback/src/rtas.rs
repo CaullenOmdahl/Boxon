@@ -17,11 +17,10 @@ pub fn hw_rt_enabled() -> bool {
         return false;
     }
     for val in [crate::envc!("VKB_HW_RT"), crate::envc!("BOXON_HW_RT")] {
-        if let Ok(v) = val {
-            if matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off") {
+        if let Ok(v) = val
+            && matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off") {
                 return false;
             }
-        }
     }
     true
 }
@@ -294,6 +293,8 @@ impl RtasPool {
     /// Attempts to lift a committed guest BVH window (`mem_slice`) for `slot` into a live host
     /// Vulkan `TLAS`, caching any immutable BLAS and retiring superseded slot TLAS handles on
     /// `retire_timeline`.
+    // reason: one lift step over the already-gathered RTAS context.
+    #[allow(clippy::too_many_arguments)]
     pub fn try_lift_guest_structure(
         &mut self,
         d: &crate::dev::Dev,
@@ -398,7 +399,7 @@ impl RtasPool {
     }
 
     pub fn note_build(&mut self, kind: u8, dst_va: u64, as_type: u32, num_descs: u32, _instances_va: u64, geoms: &[u8]) {
-        for chunk in geoms.chunks_exact(56) {
+        for chunk in geoms.as_chunks::<56>().0.iter() {
             let index_fmt = u32::from_le_bytes(chunk[8..12].try_into().unwrap());
             let vertex_fmt = u32::from_le_bytes(chunk[12..16].try_into().unwrap());
             let index_count = u32::from_le_bytes(chunk[16..20].try_into().unwrap());

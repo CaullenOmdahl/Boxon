@@ -238,7 +238,7 @@ impl Memory {
         pts.push(ms);
         for &c in cuts {
             if c > ms && c < me {
-                if (c as u64) % SPARSE_SPLIT_ALIGN != 0 {
+                if !(c as u64).is_multiple_of(SPARSE_SPLIT_ALIGN) {
                     return Err(Error::Invalid("sub-mapping split must be 64 KiB aligned"));
                 }
                 pts.push(c);
@@ -392,7 +392,7 @@ impl Memory {
                 if all_pool_chunks.contains(&cid) {
                     return Err(Error::Invalid("migrate_range cannot split pool chunk mapping"));
                 }
-                if (start as u64) % SPARSE_SPLIT_ALIGN != 0 || len % SPARSE_SPLIT_ALIGN != 0 {
+                if !(start as u64).is_multiple_of(SPARSE_SPLIT_ALIGN) || !len.is_multiple_of(SPARSE_SPLIT_ALIGN) {
                     return Err(Error::Invalid("migrate_range requires 64 KiB alignment to split mappings"));
                 }
                 let mut cuts = Vec::with_capacity(2);
@@ -453,14 +453,14 @@ impl Memory {
                     if m.chunk_off < s_end && m_end > s.off {
                         if m.chunk_off < s.off {
                             let cut = ms + (s.off - m.chunk_off) as usize;
-                            if (cut as u64) % SPARSE_SPLIT_ALIGN != 0 || !st.range_free(ms, ms + m.len as usize) {
+                            if !(cut as u64).is_multiple_of(SPARSE_SPLIT_ALIGN) || !st.range_free(ms, ms + m.len as usize) {
                                 return Err(Error::Invalid("migrate_range encountered unaligned or busy alias slice"));
                             }
                             cuts.push(cut);
                         }
                         if m_end > s_end {
                             let cut = ms + (s_end - m.chunk_off) as usize;
-                            if (cut as u64) % SPARSE_SPLIT_ALIGN != 0 || !st.range_free(ms, ms + m.len as usize) {
+                            if !(cut as u64).is_multiple_of(SPARSE_SPLIT_ALIGN) || !st.range_free(ms, ms + m.len as usize) {
                                 return Err(Error::Invalid("migrate_range encountered unaligned or busy alias slice"));
                             }
                             cuts.push(cut);
@@ -554,12 +554,14 @@ impl Memory {
         res.map(|(s, _)| s)
     }
 
+    // reason: internal planner entry point; the arguments are the distinct phases' precomputed inputs.
+    #[allow(clippy::too_many_arguments)]
     fn migrate_inner(
         &self,
         to: Kind,
         existing_only: bool,
         exclude_chunks: &HashSet<u32>,
-        plan: &mut Vec<PlannedMap>,
+        plan: &mut [PlannedMap],
         slices: &[SliceKey],
         pool_targets: &HashMap<u32, (u64, usize, u64)>,
         copy_items: &[(SliceKey, vk::Buffer)],
@@ -868,7 +870,7 @@ impl Memory {
                     self.lookup.update_backing(rec_id, &rd);
                 }
             }
-            for (_, v) in st.stale.iter_mut() {
+            for v in st.stale.values_mut() {
                 if v.chunk == pm.old_chunk
                     && v.chunk_off >= map_slice.off
                     && v.chunk_off < map_slice.off + map_slice.len

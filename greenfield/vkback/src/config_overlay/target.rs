@@ -104,18 +104,18 @@ fn next_xml_tag(xml: &str, mut pos: usize) -> Option<XmlTag<'_>> {
         let rel_lt = xml[pos..].find('<')?;
         let lt = pos + rel_lt;
         let rest = &xml[lt..];
-        if rest.starts_with("<!--") {
-            let end = rest[4..].find("-->")?;
+        if let Some(after) = rest.strip_prefix("<!--") {
+            let end = after.find("-->")?;
             pos = lt + 4 + end + 3;
             continue;
         }
-        if rest.starts_with("<![CDATA[") {
-            let end = rest[9..].find("]]>")?;
+        if let Some(after) = rest.strip_prefix("<![CDATA[") {
+            let end = after.find("]]>")?;
             pos = lt + 9 + end + 3;
             continue;
         }
-        if rest.starts_with("<?") {
-            let end = rest[2..].find("?>")?;
+        if let Some(after) = rest.strip_prefix("<?") {
+            let end = after.find("?>")?;
             pos = lt + 2 + end + 2;
             continue;
         }

@@ -43,6 +43,7 @@ pub(crate) extern "system" fn create(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    // SAFETY: `desc` is a valid signature description when non-null (the title's contract).
     #[cfg(all(windows, feature = "vklive"))]
     let _creation = crate::record::creation!(crate::record::Entry::CreateSignature, _this, out, crate::record::Bytes::of(desc, 1), crate::record::Bytes::of(if desc.is_null() { std::ptr::null() } else { unsafe { (*desc).arguments } }, if desc.is_null() { 0 } else { unsafe { (*desc).count as usize } }), _root, crate::record::Bytes::of(iid, 1));
     // SAFETY: the title passes a description (null is tolerated).

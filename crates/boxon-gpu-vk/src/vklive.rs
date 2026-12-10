@@ -150,8 +150,7 @@ fn send_window() {
     let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     // SAFETY: as above; `rect` is ours.
     unsafe { GetClientRect(hwnd as HWND, &mut rect) };
-    let mut call = Call::default();
-    call.a = [xid, hwnd as u64, (rect.right - rect.left) as u64, (rect.bottom - rect.top) as u64, 0, 0];
+    let mut call = Call { a: [xid, hwnd as u64, (rect.right - rect.left) as u64, (rect.bottom - rect.top) as u64, 0, 0], ..Default::default() };
     // SAFETY: as in `send`.
     let st = unsafe { crate::unixgate::dispatch(c.dispatch, c.funcs, OP_LIVE_WINDOW, (&raw mut call).cast()) };
     tracing::info!(hwnd = format_args!("{hwnd:#x}"), xid = format_args!("{xid:#x}"), status = st, "vkback live: the title's window handed to the unix side");
@@ -252,9 +251,12 @@ fn client() -> Option<&'static Client> {
 }
 
 static BUF: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+/// Taken batches (with their queue-call flag) and the emptied buffers kept for their room.
+type TakenBatches = (std::collections::VecDeque<(Vec<u8>, bool)>, Vec<Vec<u8>>);
+
 /// Batches taken from [`BUF`] (in sequence order: taken under its lock), not with the unix side
 /// yet, and emptied buffers kept for their room.
-static TAKEN: Mutex<(std::collections::VecDeque<(Vec<u8>, bool)>, Vec<Vec<u8>>)> =
+static TAKEN: Mutex<TakenBatches> =
     Mutex::new((std::collections::VecDeque::new(), Vec::new()));
 /// Held while taken batches go to the unix side, one after another in order.
 static SENDING: Mutex<()> = Mutex::new(());
@@ -293,10 +295,10 @@ pub(crate) fn write_packed(packed: &[u8], count: usize, sequence: &AtomicU64) {
         return;
     }
     let mut b = lock_counted(&BUF, 0);
-    let mut seq = sequence.fetch_add(count as u64, Relaxed);
+    let first = sequence.fetch_add(count as u64, Relaxed);
     b.reserve(packed.len() + count * 8);
     let mut pos = 0usize;
-    for _ in 0..count {
+    for seq in (first..).take(count) {
         let kind = packed[pos];
         let len = u32::from_le_bytes(packed[pos + 1..pos + 5].try_into().unwrap()) as usize;
         let payload = &packed[pos + 5..pos + 5 + len];
@@ -305,7 +307,6 @@ pub(crate) fn write_packed(packed: &[u8], count: usize, sequence: &AtomicU64) {
         b.extend_from_slice(&seq.to_le_bytes());
         b.extend_from_slice(&(len as u32).to_le_bytes());
         b.extend_from_slice(payload);
-        seq += 1;
     }
     debug_assert_eq!(pos, packed.len());
     if b.len() >= FLUSH_AT {
@@ -323,14 +324,12 @@ pub(crate) fn write_then(events: &[(u8, &[u8])], sequence: &AtomicU64, then: Opt
     }
     let mut queue_call = false;
     let mut last = 0;
-    let mut next_seq = if events.is_empty() {
+    let first_seq = if events.is_empty() {
         0
     } else {
         sequence.fetch_add(events.len() as u64, Relaxed)
     };
-    for &(kind, payload) in events {
-        let seq = next_seq;
-        next_seq += 1;
+    for (&(kind, payload), seq) in events.iter().zip(first_seq..) {
         last = seq;
         b.push(kind);
         b.extend_from_slice(&seq.to_le_bytes());
@@ -391,12 +390,17 @@ fn drain_pending_demotions() {
         return;
     };
     let Some(c) = client() else { return };
-    const DEMOTE_CAP: usize = 16;
+    // INVARIANT (#232): one drain takes a whole planner scan (vkback `demote::MAX_BATCH_RANGES`,
+    // 32 ranges; a scan starts only once the queue is empty). Each drain pays one wait for the
+    // GPU's in-flight frame in its first DMA copy (measured 27-74 ms); at 16 a 21-range scan paid
+    // it twice, in two separate title stalls.
+    const DEMOTE_CAP: usize = 32;
     const DEMOTE_VRAM_COMPACT_FLAG: u64 = 1u64 << 63;
     let mut demote_pairs = [0u64; 2 * DEMOTE_CAP];
     let mut dcall = Call::default();
     dcall.a[0] = demote_pairs.as_mut_ptr() as u64;
     dcall.a[1] = DEMOTE_CAP as u64;
+    // SAFETY: `c.dispatch`/`c.funcs` are the unix-call entry points this client was made with; the argument block outlives the call.
     let dst = unsafe {
         crate::unixgate::dispatch(c.dispatch, c.funcs, OP_LIVE_DEMOTE_TAKE, (&raw mut dcall).cast())
     };
@@ -418,6 +422,7 @@ fn drain_pending_demotions() {
                 let mut rcall = Call::default();
                 rcall.a[0] = 1;
                 rcall.a[2] = 3;
+                // SAFETY: as above: the dispatch entry points belong to this client; the argument block outlives the call.
                 let _ = unsafe {
                     crate::unixgate::dispatch(self.c.dispatch, self.c.funcs, OP_UMEM_MIGRATE, (&raw mut rcall).cast())
                 };
@@ -426,6 +431,7 @@ fn drain_pending_demotions() {
     }
     let mut pcall = Call::default();
     pcall.a[2] = 2;
+    // SAFETY: as above: the dispatch entry points belong to this client; the argument block outlives the call.
     let pst = unsafe {
         crate::unixgate::dispatch(c.dispatch, c.funcs, OP_UMEM_MIGRATE, (&raw mut pcall).cast())
     };
@@ -448,6 +454,7 @@ fn drain_pending_demotions() {
         mcall.a[1] = raw_l & !DEMOTE_VRAM_COMPACT_FLAG;
         mcall.a[2] = u64::from((raw_l & DEMOTE_VRAM_COMPACT_FLAG) != 0);
         mcall.a[3] = 1;
+        // SAFETY: as above: the dispatch entry points belong to this client; the argument block outlives the call.
         let _ = unsafe {
             crate::unixgate::dispatch(c.dispatch, c.funcs, OP_UMEM_MIGRATE, (&raw mut mcall).cast())
         };
@@ -502,8 +509,7 @@ fn written_first(c: &Client, b: &mut Vec<u8>, take_written: bool) {
 pub(crate) fn remap(seq: u64, ranges: &[(u64, u64)], what: u64) -> bool {
     let Some(c) = client() else { return false };
     let flat: Vec<u64> = ranges.iter().flat_map(|&(a, n)| [a, n]).collect();
-    let mut call = Call::default();
-    call.a = [seq, flat.as_ptr() as u64, ranges.len() as u64, what, 0, 0];
+    let mut call = Call { a: [seq, flat.as_ptr() as u64, ranges.len() as u64, what, 0, 0], ..Default::default() };
     // SAFETY: as in `send`; `flat` outlives the call.
     let st = unsafe { crate::unixgate::dispatch(c.dispatch, c.funcs, codes::OP_LIVE_REMAP, (&raw mut call).cast()) };
     st == 0 && call.ret == 0 && what == codes::REMAP_DEFERRED
@@ -513,8 +519,7 @@ pub(crate) fn remap(seq: u64, ranges: &[(u64, u64)], what: u64) -> bool {
 /// `out` with released numbers (waiting up to `wait_ms`). None: no unix side, or it is ending.
 pub(crate) fn remaps_released(out: &mut [u64], wait_ms: u64, done: u64) -> Option<usize> {
     let c = client()?;
-    let mut call = Call::default();
-    call.a = [out.as_mut_ptr() as u64, out.len() as u64, wait_ms, done, 0, 0];
+    let mut call = Call { a: [out.as_mut_ptr() as u64, out.len() as u64, wait_ms, done, 0, 0], ..Default::default() };
     // SAFETY: as in `send`; `out` holds `a1` numbers.
     let st = unsafe { crate::unixgate::dispatch(c.dispatch, c.funcs, codes::OP_LIVE_REMAPS, (&raw mut call).cast()) };
     (st == 0 && call.ret >= 0).then_some(call.ret as usize)

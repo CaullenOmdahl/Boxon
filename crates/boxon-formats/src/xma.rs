@@ -518,8 +518,8 @@ impl Decoder {
     /// so a chained voice context can resume seamlessly without cold-state clicks.
     pub fn save_overlap(&self) -> [[f32; FRAME_SAMPLES / 2]; 2] {
         let mut out = [[0.0f32; FRAME_SAMPLES / 2]; 2];
-        for c in 0..self.channels {
-            out[c].copy_from_slice(&self.ch[c].out[..FRAME_SAMPLES / 2]);
+        for (dst, ch) in out.iter_mut().zip(&self.ch[..self.channels]) {
+            dst.copy_from_slice(&ch.out[..FRAME_SAMPLES / 2]);
         }
         out
     }
@@ -527,8 +527,8 @@ impl Decoder {
     /// Restores a previously saved half-frame IMDCT overlap tail before decoding
     /// the next chained context.
     pub fn load_overlap(&mut self, overlap: &[[f32; FRAME_SAMPLES / 2]; 2]) {
-        for c in 0..self.channels {
-            self.ch[c].out[..FRAME_SAMPLES / 2].copy_from_slice(&overlap[c]);
+        for (ch, src) in self.ch[..self.channels].iter_mut().zip(overlap) {
+            ch.out[..FRAME_SAMPLES / 2].copy_from_slice(src);
         }
     }
 

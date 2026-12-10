@@ -277,6 +277,21 @@ pub fn target(depth: bool, d: &[u32; 6]) -> (u32, u32, u32) {
     }
 }
 
+/// The render target description words that name mip `mip` and array slices (or 3D depth slices)
+/// from `first`, `count` of them (0: the rest) of a texture of UAV dimension `dim` (2 1D, 3 1D
+/// array, 4 2D, 5 2D array, 8 3D: the same numbers as the render target dimensions), in the image's
+/// own format (`[0]` is 0). `None` for another dimension. For a partial clear of a UAV image through
+/// its attachment view (`uavclear`).
+pub fn rtv_of_range(dim: u32, mip: u32, first: u32, count: u32) -> Option<[u32; 6]> {
+    if !matches!(dim, 2..=5 | 8) {
+        return None;
+    }
+    let mut d = [0u32; 6];
+    d[1] = dim;
+    d[RTV_UNION..RTV_UNION + 3].copy_from_slice(&[mip, first, count]);
+    Some(d)
+}
+
 /// A `D3D12_SAMPLER_DESC` as the shader translator's sampler description. The border colour is
 /// one of Vulkan's three: transparent black, opaque black (black with alpha), else opaque white.
 pub fn sampler(w: &[u32; SAMPLER_WORDS]) -> crate::shader::SamplerDesc {

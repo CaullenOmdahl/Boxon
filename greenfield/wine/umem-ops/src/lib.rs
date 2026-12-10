@@ -71,7 +71,7 @@ fn fail(e: Error) -> i64 {
         Error::UnknownBlock => -2,
         Error::NoMemoryType(_) => -19,
         Error::OutOfMemory(_) => -12,
-        Error::Vulkan(r) => -1000 - r.as_raw() as i64 * -1,
+        Error::Vulkan(r) => -1000 + r.as_raw() as i64,
         Error::Os(e) => -(e.raw_os_error().unwrap_or(5) as i64),
         Error::Setup(_) => -5,
     }
@@ -234,6 +234,8 @@ pub extern "C" fn close_fd(args: *mut c_void) -> i32 {
 ///
 /// Serializes first-time initialization of `MEM` and `GPU`. If already initialized, returns the
 /// existing `device_bias` in `o[0]` without invoking `on_ready`.
+// reason: `Config` is filled conditionally from the PE-side argument block, field by field.
+#[allow(clippy::field_reassign_with_default)]
 pub fn init_with(
     args: *mut c_void,
     full_features: bool,

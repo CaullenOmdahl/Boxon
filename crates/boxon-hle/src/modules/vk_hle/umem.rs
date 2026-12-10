@@ -317,7 +317,7 @@ pub(crate) fn totals() -> (u64, u64) {
 pub(crate) fn commit_range(attributes: u32, host: u32, readwrite: bool, at: usize, len: usize) -> bool {
     let Some(c) = client() else { return false };
     let len64 = len as u64;
-    if len < 64 << 10 || at % 4096 != 0 || len % 4096 != 0 {
+    if len < 64 << 10 || !at.is_multiple_of(4096) || !len.is_multiple_of(4096) {
         return false;
     }
     // CPU-only attributes are not ours (the call tells: ret 1), but test the sizes first.
@@ -783,7 +783,7 @@ pub(crate) fn pool_window(
         p.window,
         missing,
         mark,
-        |pg, r| super::viewspace::windowed(pg, r),
+        super::viewspace::windowed,
         |ops| {
             if !pool_cpu_batch(ops, true) {
                 return false;

@@ -389,16 +389,17 @@ fn arithmetic(alu: Alu, a: u64, b: u64, size: usize, keeps: bool, flags: u32) ->
 unsafe fn change(at: usize, size: usize, locked: bool, f: impl Fn(u64) -> u64) -> Option<u64> {
     if !locked {
         let mut bytes = [0u8; 8];
-        // SAFETY (both): by the caller.
+        // SAFETY: by the caller.
         unsafe { std::ptr::copy_nonoverlapping(at as *const u8, bytes.as_mut_ptr(), size) };
         let was = u64::from_le_bytes(bytes);
+        // SAFETY: by the caller: `size` bytes are readable and writable at `at`.
         unsafe { std::ptr::copy_nonoverlapping(f(was).to_le_bytes().as_ptr(), at as *mut u8, size) };
         return Some(was);
     }
     if !at.is_multiple_of(size) {
         return None;
     }
-    // SAFETY (all): by the caller, and aligned.
+    // SAFETY: by the caller, and aligned.
     Some(unsafe {
         match size {
             1 => u64::from(AtomicU8::from_ptr(at as *mut _).fetch_update(SeqCst, SeqCst, |v| Some(f(v.into()) as u8)).ok()?),
@@ -456,11 +457,11 @@ impl Store {
     /// [`Store::size`] bytes can be read and written at `to`.
     pub(super) unsafe fn run(&self, c: &mut CONTEXT, to: usize) -> bool {
         let (size, locked, m) = (self.size, self.locked, mask(self.size));
-        // SAFETY (all `change`s): by the caller.
+        // SAFETY: by the caller.
         match self.op {
             Op::Put(bytes) => {
                 // As one, for those the processor stores as one.
-                // SAFETY (all): by the caller, aligned where it must be.
+                // SAFETY: by the caller, aligned where it must be.
                 unsafe {
                     let low = u64::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]]);
                     match size {
@@ -474,6 +475,7 @@ impl Store {
             }
             Op::Alu { alu, with, keeps } => {
                 let flags = c.EFlags;
+                // SAFETY: by the caller (`change`'s contract).
                 let Some(was) = (unsafe { change(to, size, locked, |v| arithmetic(alu, v, with, size, keeps, flags).0) }) else {
                     return false;
                 };
@@ -481,6 +483,7 @@ impl Store {
             }
             Op::Xchg(register) => {
                 let value = register.get(c) & m;
+                // SAFETY: by the caller (`change`'s contract).
                 let Some(was) = (unsafe { change(to, size, true, |_| value) }) else {
                     return false;
                 };
@@ -488,6 +491,7 @@ impl Store {
             }
             Op::Xadd(register) => {
                 let value = register.get(c);
+                // SAFETY: by the caller (`change`'s contract).
                 let Some(was) = (unsafe { change(to, size, locked, |v| v.wrapping_add(value) & m) }) else {
                     return false;
                 };
@@ -496,6 +500,7 @@ impl Store {
             }
             Op::Cmpxchg(register) => {
                 let (value, expected) = (register.get(c) & m, c.Rax & m);
+                // SAFETY: by the caller (`change`'s contract).
                 let Some(was) = (unsafe { change(to, size, locked, |v| if v & m == expected { value } else { v }) }) else {
                     return false;
                 };
@@ -604,7 +609,7 @@ mod tests {
         f.extend([0x9c, 0x41, 0x5a, 0x48, 0x8b, 0x4c, 0x24, 0x28]);
         f.extend([0x4c, 0x89, 0x11, 0x48, 0x89, 0x51, 0x08, 0x48, 0x89, 0x41, 0x10, 0xc3]);
         type F = unsafe extern "system" fn(*mut u64, u64, u64, u64, *mut [u64; 3]);
-        let (there, operand, compared) = (spread(1), spread(2), if seed % 3 == 0 { spread(1) } else { spread(3) });
+        let (there, operand, compared) = (spread(1), spread(2), if seed.is_multiple_of(3) { spread(1) } else { spread(3) });
         let flags = 0x202 | (spread(4) & 0x8d5) as u32;
         let (mut memory, mut out) = (there, [0; 3]);
         // SAFETY: the code above, which keeps to the calling convention.

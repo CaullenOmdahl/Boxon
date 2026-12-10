@@ -180,19 +180,15 @@ fn trace_to_header_phi(
             }
             "s_add_u32" | "s_add_i32" => {
                 let (o0, o1) = (src.first()?, src.get(1)?);
-                if let Some(c) = operand_const(o1, false, None) {
-                    let prev = operand_value(inst, o0)?;
-                    let k = if inst.name() == "s_add_i32" { i64::from(c as i32) } else { i64::from(c) };
-                    delta = delta.checked_add(k)?;
-                    cur = prev;
-                } else if let Some(c) = operand_const(o0, false, None) {
-                    let prev = operand_value(inst, o1)?;
-                    let k = if inst.name() == "s_add_i32" { i64::from(c as i32) } else { i64::from(c) };
-                    delta = delta.checked_add(k)?;
-                    cur = prev;
-                } else {
-                    return None;
-                }
+                // The constant is whichever source is one; the other carries the value.
+                let (c, other) = match operand_const(o1, false, None) {
+                    Some(c) => (c, o0),
+                    None => (operand_const(o0, false, None)?, o1),
+                };
+                let prev = operand_value(inst, other)?;
+                let k = if inst.name() == "s_add_i32" { i64::from(c as i32) } else { i64::from(c) };
+                delta = delta.checked_add(k)?;
+                cur = prev;
             }
             "s_sub_u32" | "s_sub_i32" => {
                 let (o0, o1) = (src.first()?, src.get(1)?);

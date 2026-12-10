@@ -12,6 +12,8 @@ pub struct ShaderRules {
 }
 
 /// Returns the scoped rule set matching a 16-byte shader container digest.
+// reason: the digest match is the extension point for scoped per-shader rule sets; none are registered now.
+#[allow(clippy::match_single_binding)]
 pub fn rules_for_digest(digest: &[u8; 16]) -> ShaderRules {
     match *digest {
         _ => ShaderRules::default(),

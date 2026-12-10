@@ -225,17 +225,15 @@ impl VulkanBackend {
 
     pub(crate) fn flush_hot_notes(&mut self) {
         let extra = self.hot_counts.take_not_a_view_extra();
-        if extra > 0 {
-            if let Some(e) = self.issues.get_mut("slot is not a view") {
+        if extra > 0
+            && let Some(e) = self.issues.get_mut("slot is not a view") {
                 e.n += extra;
             }
-        }
         let zextra = self.hot_counts.take_addr_zero_extra();
-        if zextra > 0 {
-            if let Some(e) = self.issues.get_mut("buffer view of address 0 (null)") {
+        if zextra > 0
+            && let Some(e) = self.issues.get_mut("buffer view of address 0 (null)") {
                 e.n += zextra;
             }
-        }
     }
 
     /// A slot read whose words are unchanged (live's cache hit): only precise sync's read set.
@@ -285,8 +283,8 @@ impl VulkanBackend {
             self.note(what, || format!("{:#x} {:x?}", v.addr, v.words));
             // As D3D12: a slot that names no view (any more) reads as null, not as the view it
             // held before (#202: null BeyondTable/BadShape corrupt records too, not just NotAView/Stale).
-            if matches!(v.resolved, Resolved::NotAView(_) | Resolved::Stale | Resolved::BeyondTable | Resolved::BadShape) {
-                if let Some(index) = self.slot_index(v.addr) {
+            if matches!(v.resolved, Resolved::NotAView(_) | Resolved::Stale | Resolved::BeyondTable | Resolved::BadShape)
+                && let Some(index) = self.slot_index(v.addr) {
                     // What a view write resets first (below), so the slot is null in every part:
                     // as boxon-gpu-vk's `HostHeap::make_at` with no view kept (`null_for`, then
                     // `twin_made(index, false)`, `keep(index, None)`). Until 2026-11-27 this path
@@ -298,7 +296,6 @@ impl VulkanBackend {
                     }
                     self.write_null_slot(index);
                 }
-            }
             return Exit::Final("the words resolve to no view; live caches only resolved words (live/slots.rs), so the next read resolves them again");
         };
         // Classify once via shared `slotplan::classify_owned_view` (#185).
@@ -807,11 +804,10 @@ impl VulkanBackend {
     /// Shared teardown for fast-path slot writes (retry cleanup, counter).
     #[inline]
     pub(crate) fn end_fast_slot(&mut self, addr: u64) {
-        if !self.desc.slot_retry.is_empty() {
-            if let Some(tries) = self.desc.slot_retry.done(addr) {
+        if !self.desc.slot_retry.is_empty()
+            && let Some(tries) = self.desc.slot_retry.done(addr) {
                 self.note("slot written at a retry (what it lacked is there now)", || format!("{addr:#x} after {tries} tries"));
             }
-        }
         self.hot_counts.inc_write_view();
     }
 
@@ -841,12 +837,11 @@ impl VulkanBackend {
                         zero_stride: had_buf && self.desc.strides.is_some(),
                         clear_img: false,
                     });
-                } else if had_buf {
-                    if let Some(st) = self.desc.strides.as_ref().map(|b| b.buf) {
+                } else if had_buf
+                    && let Some(st) = self.desc.strides.as_ref().map(|b| b.buf) {
                         self.queue_write(st, u64::from(index) * 4, &0u32.to_le_bytes());
                         self.queue_write(st, VIEW_ADDRESSES + u64::from(index) * 8, &0u64.to_le_bytes());
                     }
-                }
             } else {
                 self.slot_reset(index);
                 if self.rtas.clear_structure_view(index) {

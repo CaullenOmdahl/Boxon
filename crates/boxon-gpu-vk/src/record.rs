@@ -105,6 +105,13 @@ pub enum Entry {
     /// `BarrierGroups` with the groups and their barriers as memory
     /// (`barrier_groups`); `BarrierGroups` recordings hold the pointer only.
     BarrierGroupsFull = 49,
+    /// `ClearUnorderedAccessViewUint(gpu handle, cpu handle, resource, values, rects)`, recorded as
+    /// the descriptor handle read (cpu, else gpu), the slot's three words as the title holds them
+    /// (the view named at the call, no slot read needed), the resource object (0 for a placed
+    /// view), the four values as memory and the rectangles as for `ClearRtv`.
+    ClearUavUint = 50,
+    /// `ClearUnorderedAccessViewFloat`: as [`Entry::ClearUavUint`] with `f32` values.
+    ClearUavFloat = 51,
     // Queues.
     Execute = 100,
     Signal = 101,
@@ -170,7 +177,7 @@ impl Entry {
     /// The entry with the number `n`, for readers of the file.
     pub fn from_u16(n: u16) -> Option<Entry> {
         use Entry::*;
-        const ALL: [Entry; 91] = [
+        const ALL: [Entry; 93] = [
             ListClose, ListReset, Draw, DrawIndexed, Dispatch, CopyBufferRegion, CopyTextureRegion,
             CopyResource, Resolve, Topology, Viewports, Scissors, BlendFactor, StencilRef,
             SetPipeline, Barrier, Heaps, ComputeTable, GraphicsTable, ComputeConstant,
@@ -178,7 +185,7 @@ impl Entry {
             IndexBuffer, VertexBuffers, Targets, ClearDsv, ClearRtv, ExecuteIndirect, CopyMemory,
             DepthBounds, Write32, Write64, WaitValue, WaitValue64, CopyTextureRegionX,
             CopyResourceX, DispatchMesh, QueryMark, ResolveQueries, DispatchX, DispatchMeshX, Sync,
-            ListResetX, BarrierGroups, AllocateUpload, BarrierGroupsFull, Execute, Signal, Wait, Present,
+            ListResetX, BarrierGroups, AllocateUpload, BarrierGroupsFull, ClearUavUint, ClearUavFloat, Execute, Signal, Wait, Present,
             CopyPageMappings, CopyPageMappingsRanges, CreateQueue, CreateQueueX, CreateAllocator,
             CreateList, CreateListX,
             CreateFence, CreateQueryHeap, CreateSignature, CreateRoot, CreateDescriptorHeap,
@@ -392,7 +399,7 @@ impl Drop for Unit {
                 if !o.slots.is_empty() {
                     tls.push(SLOTS, &o.slots);
                 }
-                for chunk in o.targets.chunks_exact(48) {
+                for chunk in o.targets.as_chunks::<48>().0 {
                     tls.push(MEMORY, chunk);
                 }
                 let mut is_close = false;
@@ -987,7 +994,9 @@ mod loose_tests {
         }
         coalesce_slot_bytes(&mut raw);
         let decoded: Vec<(u64, [u32; 3])> = raw
-            .chunks_exact(20)
+            .as_chunks::<20>()
+            .0
+            .iter()
             .map(|c| (
                 u64::from_le_bytes(c[..8].try_into().unwrap()),
                 [
@@ -1014,9 +1023,12 @@ mod loose_tests {
         ];
         let handles: [u64; 5] = [
             backing.as_ptr() as u64,
+            // SAFETY: an in-bounds element of `backing`.
             unsafe { backing.as_ptr().add(1) as u64 },
             backing.as_ptr() as u64, // repeat non-view same handle
+            // SAFETY: an in-bounds element of `backing`.
             unsafe { backing.as_ptr().add(2) as u64 },
+            // SAFETY: an in-bounds element of `backing`.
             unsafe { backing.as_ptr().add(3) as u64 },
         ];
         let run_scalar = || {
@@ -1025,6 +1037,7 @@ mod loose_tests {
             let mut sent = (0u64, super::FastMap::default());
             let mut deduped = 0u64;
             for &h in &handles {
+                // SAFETY: `h` points at one `[u32; 3]` element of `backing`.
                 let w = unsafe { (h as *const [u32; 3]).read_unaligned() };
                 super::push_open_slot(&mut open, &mut sent, &mut deduped, h, w, true);
             }
@@ -1039,6 +1052,7 @@ mod loose_tests {
             o.calls.push((super::Entry::Draw, 777, 0, 0));
         });
         let before = super::DEDUPED_READS.load(super::Relaxed);
+        // SAFETY: every handle points at three readable `u32` words of `backing`.
         unsafe { super::slot_handles_batch(&handles) };
         let batch_deduped = super::DEDUPED_READS.load(super::Relaxed) - before;
         let batch_bytes = super::OPEN.with(|o| {
@@ -1062,7 +1076,9 @@ mod loose_tests {
         let ptr = backing.as_mut_ptr();
         let handles: [u64; 3] = [
             ptr as u64,
+            // SAFETY: an in-bounds element of `backing`.
             unsafe { ptr.add(1) as u64 },
+            // SAFETY: an in-bounds element of `backing`.
             unsafe { ptr.add(2) as u64 },
         ];
         super::OPEN.with(|o| {
@@ -1072,11 +1088,14 @@ mod loose_tests {
             o.calls.push((super::Entry::Draw, 888, 0, 0));
         });
         let before = super::DEDUPED_READS.load(super::Relaxed);
+        // SAFETY: every handle points into `backing`, which outlives the call.
         unsafe {
             super::slot_handles_batch_filtered(&handles, |h| h == handles[1]);
         }
         // Slot 2 now transitions from view -> non-view within the same open list.
+        // SAFETY: `ptr.add(2)` is the third element of `backing`.
         unsafe { ptr.add(2).write([0x1111_2222, 0, 0]) };
+        // SAFETY: every handle points into `backing`, which outlives the call.
         unsafe {
             super::slot_handles_batch_filtered(&[handles[2]], |_| false);
         }
@@ -1088,7 +1107,9 @@ mod loose_tests {
             bytes
         });
         let emitted_handles: Vec<u64> = bytes
-            .chunks_exact(20)
+            .as_chunks::<20>()
+            .0
+            .iter()
             .map(|c| u64::from_le_bytes(c[..8].try_into().unwrap()))
             .collect();
         // Slot 0 was elided; slot 1 (was_sent), slot 2 (view), and slot 2 (non-view clear) were emitted.

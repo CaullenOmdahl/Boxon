@@ -572,12 +572,30 @@ extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Pipeline>(this)
 }
 
-/// IUnknown 3, object 4, device child 1, pipeline 3.
+/// Pipeline-state slot 11 (`0x58`), a console extension: `HRESULT (this, 0, 0, ID3DBlob **out)`.
+/// The caller reads the blob's first `u32`, scales it by 1,024 and sizes a title-managed shader
+/// scratch buffer from the maximum over its pipelines, made only when that maximum is non-zero.
+///
+/// INVARIANT (#213): reports 0 (a 64-byte zeroed blob). Shader scratch here is the Vulkan driver's,
+/// never memory the title provides, so no title scratch buffer is needed. 0 is also what the caller
+/// keeps when this slot fails, so the answer changes no title behaviour; it only stops the call from
+/// failing. Arguments 1 and 2 are always 0 at the one known call site and are ignored.
+extern "system" fn scratch_info(_this: This, _a: u64, _b: u64, out: *mut This) -> HRESULT {
+    if out.is_null() {
+        return object::E_POINTER;
+    }
+    // SAFETY: the caller passes room for one interface pointer.
+    unsafe { out.write(crate::root::make_blob(vec![0; 64])) };
+    object::S_OK
+}
+
+/// IUnknown 3, object 4, device child 1, pipeline 3, console extension 1 (`0x58`).
 static FUNCTIONS: Table<24> = {
     let mut f = object::d3d12_object(object::missing_table::<PIPELINE, 24>());
     f[0] = query as *const ();
     f[2] = release as *const ();
     f[7] = object::parent_device as *const (); // 0x38
+    f[11] = scratch_info as *const (); // 0x58
     Table(f)
 };
 const _: () = assert!(object::slots(&FUNCTIONS) >= object::console_slots::PIPELINE);
@@ -647,6 +665,28 @@ mod tests {
         assert_eq!(slot::<extern "system" fn(This) -> u32>(p, 0x10)(p), 0);
     }
 
+    /// Slot `0x58` hands out a blob whose first `u32` (shader scratch, KiB) is 0 (#213).
+    #[test]
+    fn scratch_info_reports_no_title_scratch_213() {
+        let desc = GraphicsHead {
+            root: std::ptr::null(),
+            stages: std::array::from_fn(|_| Bytecode { code: std::ptr::null(), size: 0 }),
+        };
+        let mut p = std::ptr::null();
+        assert_eq!(create_graphics(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p), S_OK);
+        let info = slot::<extern "system" fn(This, u64, u64, *mut This) -> HRESULT>(p, 0x58);
+        assert_eq!(info(p, 0, 0, std::ptr::null_mut()), crate::object::E_POINTER);
+        let mut blob: This = std::ptr::null();
+        assert_eq!(info(p, 0, 0, &mut blob), S_OK);
+        let ptr = slot::<extern "system" fn(This) -> *const u32>(blob, 0x18)(blob);
+        assert!(!ptr.is_null());
+        // SAFETY: the blob holds 64 bytes.
+        assert_eq!(unsafe { ptr.read_unaligned() }, 0);
+        assert_eq!(slot::<extern "system" fn(This) -> usize>(blob, 0x20)(blob), 64);
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(blob, 0x10)(blob), 0);
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(p, 0x10)(p), 0);
+    }
+
     /// The D3D12.X pipeline state stream layout: root
     /// signature, five shader slots (the first a mesh shader), blend, sample
     /// mask, rasterizer, depth-stencil 1, sample description, input layout,
@@ -704,7 +744,7 @@ mod tests {
     #[test]
     fn compute_streams_drop_graphics_state() {
         let cs = [7u8; 9];
-        let mut stream = vec![0u8; 0x28];
+        let mut stream = [0u8; 0x28];
         let mut put = |at: usize, v: u64| stream[at..at + 8].copy_from_slice(&v.to_le_bytes());
         put(0x00, 0); // root signature (16 bytes)
         put(0x10, 6); // compute shader subobject (24 bytes)
@@ -736,7 +776,7 @@ mod tests {
         assert_eq!(subobject_end(0, 336, subobject_data_size(8, 336), 360), Some(336));
 
         // End-to-end: truncated shader subobject in create_stream yields 0 shaders without OOB.
-        let mut trunc = vec![0u8; 16];
+        let mut trunc = [0u8; 16];
         trunc[0..4].copy_from_slice(&6u32.to_le_bytes()); // compute shader needs 24 bytes
         let desc = StreamDesc {
             size: trunc.len(),

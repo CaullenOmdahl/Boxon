@@ -122,6 +122,8 @@ pub const fn premul(r: u8, g: u8, b: u8, a: u8) -> u32 {
 }
 
 /// Fills `[x, x+rw) x [y, y+rh)` in `buf` (`bw` x `bh`) with premultiplied `color`.
+// reason: software-raster helper taking a destination buffer and a rect, positional by design.
+#[allow(clippy::too_many_arguments)]
 pub fn fill_rect(buf: &mut [u32], bw: u32, bh: u32, x: u32, y: u32, rw: u32, rh: u32, color: u32) {
     let x1 = x.saturating_add(rw).min(bw);
     let y1 = y.saturating_add(rh).min(bh);
@@ -134,6 +136,8 @@ pub fn fill_rect(buf: &mut [u32], bw: u32, bh: u32, x: u32, y: u32, rw: u32, rh:
 }
 
 /// Draws a 1px-scaled (`s`) border around `[x, x+rw) x [y, y+rh)`.
+// reason: software-raster helper taking a destination buffer and a rect, positional by design.
+#[allow(clippy::too_many_arguments)]
 pub fn stroke_rect(buf: &mut [u32], bw: u32, bh: u32, x: u32, y: u32, rw: u32, rh: u32, s: u32, color: u32) {
     let t = s.max(1);
     fill_rect(buf, bw, bh, x, y, rw, t, color);
@@ -143,6 +147,8 @@ pub fn stroke_rect(buf: &mut [u32], bw: u32, bh: u32, x: u32, y: u32, rw: u32, r
 }
 
 /// Draws ASCII text at `(x, y)` with scale `s` using premultiplied `color`.
+// reason: software-raster helper taking a destination buffer and a rect, positional by design.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_text(buf: &mut [u32], bw: u32, bh: u32, x: u32, y: u32, s: u32, text: &str, color: u32) {
     let mut cx = x;
     for c in text.chars() {
