@@ -8,6 +8,10 @@ mod copy;
 mod draw;
 pub(super) use copy::{prepare_resolve_call, resolve_dry_ok};
 
+/// The open dynamic-rendering pass: its targets, their count, the depth target, its render extent and its
+/// shading-rate attachment (#214).
+type OpenPass = ([TargetRef; 8], u8, Option<TargetRef>, vk::Extent2D, crate::dev::vrs::PassVrs);
+
 struct WorkerCtx<'a, 'b> {
     snap: &'a BackendSnap<'a>,
     rec: &'b mut ListRec,
@@ -17,7 +21,7 @@ struct WorkerCtx<'a, 'b> {
     next_local_id: u64,
     bound: (vk::CommandBuffer, [vk::Pipeline; 2], [vk::PipelineLayout; 2]),
     desc_bound: [bool; 2],
-    pass_open: Option<([TargetRef; 8], u8, Option<TargetRef>, vk::Extent2D)>,
+    pass_open: Option<OpenPass>,
     cur_rt_views: [Option<ResolvedAtt>; 8],
     cur_rt_fmts: [vk::Format; 8],
     cur_depth_att: Option<ResolvedAtt>,
@@ -41,6 +45,7 @@ struct WorkerCtx<'a, 'b> {
     threads_x: u32,
     target_cursor: usize,
     clear_cursor: usize,
+    vrs_cursor: usize,
     tex_copy_cursor: usize,
     exact_cursor: usize,
     clear_att: Option<u64>,
@@ -193,10 +198,13 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
         self.need_barrier = false;
     }
 
+    /// Whether the open pass is the one the next draw needs: the same targets and the same
+    /// shading-rate attachment, exactly as the serial `VulkanBackend::same_pass` (#214).
     fn same_pass(&self) -> bool {
-        self.pass_open
-            .as_ref()
-            .is_some_and(|(t, n, d, _)| &t[..*n as usize] == self.rec.targets.as_slice() && *d == self.rec.depth_target)
+        let want = crate::dev::vrs::want_attachment(self.rec.vrs_att, &self.snap.vrs, crate::config_overlay::vrs_mode());
+        self.pass_open.as_ref().is_some_and(|(t, n, d, _, v)| {
+            &t[..*n as usize] == self.rec.targets.as_slice() && *d == self.rec.depth_target && crate::dev::vrs::same_attachment(want, v)
+        })
     }
 
     fn pre_op(&mut self, class: &'static str) {
@@ -668,6 +676,7 @@ struct WorkerVisitor<'a, 'b, 'c> {
     w: &'c mut WorkerCtx<'a, 'b>,
     targets: &'c [PreTargetCall],
     clears: &'c [PreClearCall],
+    vrs_imgs: &'c [PreVrsImage],
     tex_copies: &'c [PreparedTexCopy],
     call_idx: u32,
 }
@@ -756,10 +765,17 @@ impl super::super::cmdstream::FastCmdVisitor for WorkerVisitor<'_, '_, '_> {
     #[inline]
     fn set_shading_rate(&mut self, rate: u32, comb0: u32, comb1: u32) {
         self.w.rec.shading_rate = (rate, comb0, comb1);
+        crate::dev::vrs::note_rate(self.w.rec.shading_rate);
     }
     #[inline]
     fn set_shading_rate_image(&mut self, resource: u64) {
+        // Resolved by Stage 1 (`PreVrsImage`), in call order like the targets (#214).
+        let pv = &self.vrs_imgs[self.w.vrs_cursor];
+        debug_assert_eq!(pv.call_idx, self.call_idx);
+        self.w.vrs_cursor += 1;
+        crate::dev::vrs::bump(&crate::dev::vrs::STATS.image_calls);
         self.w.rec.shading_rate_image = resource;
+        self.w.rec.vrs_att = pv.att;
     }
     #[inline]
     fn execute_indirect(&mut self, sig: u64, max: u32, args: u64, off: u64, cnt: u64, coff: u64) {
@@ -983,6 +999,7 @@ pub(super) fn record_one_list(
     ws.exact_copied.clear();
     let targets = &snap.slab_targets[spec.targets.clone()];
     let clears = &snap.slab_clears[spec.clears.clone()];
+    let vrs_imgs = &snap.slab_vrs[spec.vrs_imgs.clone()];
     let tex_copies = &snap.slab_tex_copies[spec.tex_copies.clone()];
     let exact_reads = &snap.slab_exact_reads[spec.exact_reads.clone()];
     let mut a0 = frame::rd::Rd::new(super::liststage::args_of(spec.args_buf, &spec.calls[0]));
@@ -1023,6 +1040,7 @@ pub(super) fn record_one_list(
         threads_x: 0,
         target_cursor: 0,
         clear_cursor: 0,
+        vrs_cursor: 0,
         tex_copy_cursor: 0,
         exact_cursor: 0,
         clear_att: None,
@@ -1041,6 +1059,7 @@ pub(super) fn record_one_list(
         w: &mut w,
         targets,
         clears,
+        vrs_imgs,
         tex_copies,
         call_idx: 0,
     };
@@ -1136,6 +1155,8 @@ mod tests {
                 debug_labels: false,
                 slab_targets: &[],
                 slab_clears: &[],
+                slab_vrs: &[],
+                vrs: Default::default(),
                 slab_tex_copies: &[],
                 slab_exact_reads: &[],
             };
@@ -1174,6 +1195,7 @@ mod tests {
                 threads_x: 0,
                 target_cursor: 0,
                 clear_cursor: 0,
+                vrs_cursor: 0,
                 tex_copy_cursor: 0,
                 exact_cursor: 0,
                 clear_att: None,
@@ -1224,6 +1246,8 @@ mod tests {
             debug_labels: false,
             slab_targets: &[],
             slab_clears: &[],
+            slab_vrs: &[],
+            vrs: Default::default(),
             slab_tex_copies: &[],
             slab_exact_reads: &[],
         };
@@ -1264,6 +1288,7 @@ mod tests {
             threads_x: 0,
             target_cursor: 0,
             clear_cursor: 0,
+            vrs_cursor: 0,
             tex_copy_cursor: 0,
             exact_cursor: 0,
             clear_att: None,
@@ -1344,6 +1369,8 @@ mod tests {
             debug_labels: false,
             slab_targets: &[],
             slab_clears: &[],
+            slab_vrs: &[],
+            vrs: Default::default(),
             slab_tex_copies: &[],
             slab_exact_reads: &[],
         };
@@ -1390,6 +1417,7 @@ mod tests {
             threads_x: 0,
             target_cursor: 0,
             clear_cursor: 0,
+            vrs_cursor: 0,
             tex_copy_cursor: 0,
             exact_cursor: 0,
             clear_att: None,
@@ -1487,6 +1515,8 @@ mod tests {
             debug_labels: false,
             slab_targets: &[],
             slab_clears: &[],
+            slab_vrs: &[],
+            vrs: Default::default(),
             slab_tex_copies: &[],
             slab_exact_reads: &[],
         };
@@ -1527,6 +1557,7 @@ mod tests {
             threads_x: 0,
             target_cursor: 0,
             clear_cursor: 0,
+            vrs_cursor: 0,
             tex_copy_cursor: 0,
             exact_cursor: 0,
             clear_att: None,
@@ -1541,7 +1572,7 @@ mod tests {
         w.pre_op(INDIRECT_CLASS);
         w.pre_op("op: draw");
         // Simulate open render pass from draw #1; consecutive indirect draw #2 must NOT flush ALL_COMMANDS.
-        w.pass_open = Some(([TargetRef { handle: 0, resource: 0, desc: None, depth: false }; 8], 0, None, vk::Extent2D::default()));
+        w.pass_open = Some(([TargetRef { handle: 0, resource: 0, desc: None, depth: false }; 8], 0, None, vk::Extent2D::default(), crate::dev::vrs::PassVrs::default()));
         w.pre_op(INDIRECT_CLASS);
         assert!(w.pass_open.is_some(), "consecutive indirect draw must preserve open pass");
         w.pre_op("op: draw");

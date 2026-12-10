@@ -31,6 +31,8 @@ pub struct DynSet {
     depth_write: Option<bool>,
     stencil_mask: Option<u32>,
     input: Option<(vk::PrimitiveTopology, bool)>,
+    /// The fragment shading rate last set (width, height, the two combiner ops; #214), only on a device with VRS.
+    vrs: Option<[u32; 4]>,
     /// Vertex buffer per slot (buffer, offset, size, stride) and the index buffer (buffer, offset,
     /// size, type) as last bound: command buffer state that survives pipeline binds, like the
     /// dynamic states above. RADV marks them dirty at every bind without comparing
@@ -282,6 +284,8 @@ pub trait DynSink {
     unsafe fn stencil_write_mask(&mut self, cb: vk::CommandBuffer, face: vk::StencilFaceFlags, m: u32);
     unsafe fn primitive_topology(&mut self, cb: vk::CommandBuffer, topo: vk::PrimitiveTopology);
     unsafe fn primitive_restart_enable(&mut self, cb: vk::CommandBuffer, on: bool);
+    /// `vkCmdSetFragmentShadingRateKHR(size, [primitive op, attachment op])` (#214).
+    unsafe fn fragment_shading_rate(&mut self, cb: vk::CommandBuffer, size: vk::Extent2D, ops: [vk::FragmentShadingRateCombinerOpKHR; 2]);
 }
 
 impl DynSink for &crate::tape::Tape {
@@ -303,6 +307,8 @@ impl DynSink for &crate::tape::Tape {
     unsafe fn primitive_topology(&mut self, cb: vk::CommandBuffer, topo: vk::PrimitiveTopology) { unsafe { self.cmd_set_primitive_topology(cb, topo) }; }
     #[inline]
     unsafe fn primitive_restart_enable(&mut self, cb: vk::CommandBuffer, on: bool) { unsafe { self.cmd_set_primitive_restart_enable(cb, on) }; }
+    #[inline]
+    unsafe fn fragment_shading_rate(&mut self, cb: vk::CommandBuffer, size: vk::Extent2D, ops: [vk::FragmentShadingRateCombinerOpKHR; 2]) { unsafe { self.cmd_set_fragment_shading_rate(cb, size, ops) }; }
 }
 
 impl DynSink for &mut crate::tape::TapeData {
@@ -334,6 +340,8 @@ impl DynSink for &mut crate::tape::TapeData {
     unsafe fn primitive_topology(&mut self, _cb: vk::CommandBuffer, topo: vk::PrimitiveTopology) { self.push(crate::tape::Op::PrimitiveTopology(topo)); }
     #[inline]
     unsafe fn primitive_restart_enable(&mut self, _cb: vk::CommandBuffer, on: bool) { self.push(crate::tape::Op::PrimitiveRestartEnable(on)); }
+    #[inline]
+    unsafe fn fragment_shading_rate(&mut self, _cb: vk::CommandBuffer, size: vk::Extent2D, ops: [vk::FragmentShadingRateCombinerOpKHR; 2]) { self.push(crate::tape::Op::FragmentShadingRate(size, ops)); }
 }
 
 impl ListState {
@@ -346,7 +354,7 @@ impl ListState {
     /// `cb` is recording, inside the draw's rendering pass, with its graphics pipeline bound.
     // reason: the dynamic-state record mirrors the pieces of one draw; no natural grouping.
     #[allow(clippy::too_many_arguments)]
-    pub unsafe fn record(&mut self, mut dev: impl DynSink, cb: vk::CommandBuffer, g: Option<&GraphicsState>, topo: vk::PrimitiveTopology, mesh: bool, vp: &[vk::Viewport], sc: &[vk::Rect2D], counts: &mut Counts) {
+    pub unsafe fn record(&mut self, mut dev: impl DynSink, cb: vk::CommandBuffer, g: Option<&GraphicsState>, topo: vk::PrimitiveTopology, mesh: bool, vp: &[vk::Viewport], sc: &[vk::Rect2D], vrs: Option<crate::dev::vrs::Resolved>, counts: &mut Counts) {
         let set = &mut self.set;
         set.start(cb);
         unsafe {
@@ -393,6 +401,20 @@ impl ListState {
             }
             if ro_depth || ro_stencil {
                 counts.read_only_dsv += 1;
+            }
+            // The fragment shading rate (#214): `Some` exactly on a device with VRS (`pipejob::VRS_DYNAMIC`), where
+            // every graphics pipeline has it dynamic. This is the one place both the serial recorder and the
+            // parallel workers (`DynSink` for the tape and for `TapeData`) record it: the same decision, no serial
+            // bailout (rule 7).
+            if let Some(r) = vrs {
+                let key = [r.extent.width, r.extent.height, r.ops[0].as_raw() as u32, r.ops[1].as_raw() as u32];
+                if DynSet::changed(&mut set.vrs, key) {
+                    dev.fragment_shading_rate(cb, r.extent, r.ops);
+                    crate::dev::vrs::bump(&crate::dev::vrs::STATS.set_cmds);
+                    if (r.extent.width, r.extent.height) != (1, 1) {
+                        crate::dev::vrs::bump(&crate::dev::vrs::STATS.set_coarse);
+                    }
+                }
             }
             let restart = !mesh && restart(g, topo);
             if mesh {
@@ -589,6 +611,27 @@ mod tests {
         d.start(vk::CommandBuffer::from_raw(8));
         d.pipeline(true);
         assert!(d.vertex_changed(0, a, 0, 56, 8));
+    }
+
+    /// The fragment shading rate (#214) is recorded by `ListState::record` for the serial `Tape` sink and
+    /// the parallel `TapeData` sink alike, so one decision serves both paths (rule 7): a rate emits one op,
+    /// the same rate again none, a change one more, and `None` (no VRS on the device) never any.
+    #[test]
+    fn the_fragment_shading_rate_records_once_per_change_with_no_serial_only_path() {
+        use crate::dev::vrs::Resolved;
+        use crate::tape::{Op, TapeData};
+        let rate = |w, h| Resolved { extent: vk::Extent2D { width: w, height: h }, ops: [vk::FragmentShadingRateCombinerOpKHR::KEEP; 2], attach: false };
+        let cb = vk::CommandBuffer::null();
+        let (vp, sc) = ([vk::Viewport::default()], [vk::Rect2D::default()]);
+        let run = |steps: &[Option<Resolved>]| {
+            let (mut ls, mut td, mut counts) = (ListState::default(), TapeData::default(), Counts::default());
+            for &v in steps {
+                unsafe { ls.record(&mut td, cb, None, vk::PrimitiveTopology::TRIANGLE_LIST, false, &vp, &sc, v, &mut counts) };
+            }
+            td.ops.iter().filter_map(|o| if let Op::FragmentShadingRate(e, _) = o { Some((e.width, e.height)) } else { None }).collect::<Vec<_>>()
+        };
+        assert_eq!(run(&[Some(rate(2, 2)), Some(rate(2, 2)), Some(rate(1, 1)), Some(rate(1, 1))]), vec![(2, 2), (1, 1)]);
+        assert!(run(&[None, None]).is_empty(), "a device without VRS records no command");
     }
 
     #[test]

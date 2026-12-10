@@ -63,6 +63,9 @@ pub struct ListRec {
     pub shading_rate: (u32, u32, u32),
     /// `RSSetShadingRateImage`: the shading-rate image object (0: none).
     pub shading_rate_image: u64,
+    /// That image resolved to its `R8_UINT` attachment view by the recorder (serial: `set_shading_rate_image`;
+    /// parallel: Stage 1 `PreVrsImage`); `None` when no image is bound or the device cannot use it.
+    pub vrs_att: Option<crate::dev::vrs::VrsAtt>,
 }
 
 impl ListRec {
@@ -91,6 +94,7 @@ impl ListRec {
             counted_threads: None,
             shading_rate: (0, 0, 0),
             shading_rate_image: 0,
+            vrs_att: None,
         }
     }
 
@@ -263,6 +267,11 @@ impl ListRec {
         self.topology = DEFAULT_TOPOLOGY;
         self.list_state = Default::default();
         self.counted_threads = None;
+        // INVARIANT (#214): D3D12 `Reset` returns the shading rate to 1x1 / passthrough and drops the shading-rate
+        // image; the previous list's rate must not leak into the next (a coarse rate on an unrelated pass).
+        self.shading_rate = (0, 0, 0);
+        self.shading_rate_image = 0;
+        self.vrs_att = None;
         self.cur_pipeline = pipeline;
     }
 }
@@ -291,12 +300,17 @@ mod tests {
         r.vertex_views[3] = Some(frame::d3d::VertexView { address: 0x1000, size: 64, stride: 16 });
         r.index_view = Some(frame::d3d::IndexView { address: 0x2000, size: 64, format: 57 });
         r.counted_threads = Some([1, 2, 3]);
+        r.shading_rate = (4, 1, 2);
+        r.shading_rate_image = 0x77;
+        r.vrs_att = Some(crate::dev::vrs::VrsAtt { view: ash::vk::ImageView::null(), ext: ash::vk::Extent2D { width: 4, height: 4 } });
         r.reset(9);
         let f = ListRec::new();
         assert_eq!(r.cur_pipeline, 9);
         assert!(r.bound_heaps.is_empty() && r.iter_root_consts().is_empty() && r.iter_root_tables().is_empty() && r.iter_root_views().is_empty());
         assert!(r.targets.is_empty() && r.depth_target.is_none() && r.viewports.is_empty() && r.scissors.is_empty());
         assert_eq!(r.topology, f.topology);
+        // INVARIANT (#214): a reset list has no shading rate and no image left from the last one.
+        assert!(r.shading_rate == (0, 0, 0) && r.shading_rate_image == 0 && r.vrs_att.is_none());
         assert!(r.vertex_views.iter().all(Option::is_none) && r.index_view.is_none() && r.counted_threads.is_none());
         assert_eq!(format!("{:?}", r.list_state), format!("{:?}", f.list_state));
     }

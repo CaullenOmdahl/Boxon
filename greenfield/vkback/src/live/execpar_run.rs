@@ -48,6 +48,8 @@ impl Live {
             debug_labels: self.be.d.has_debug_labels(),
             slab_targets: &slabs.targets,
             slab_clears: &slabs.clears,
+            slab_vrs: &slabs.vrs_imgs,
+            vrs: self.be.d.vrs,
             slab_tex_copies: &slabs.tex_copies,
             slab_exact_reads: &slabs.exact_reads,
         };

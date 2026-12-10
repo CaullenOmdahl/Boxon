@@ -341,11 +341,22 @@ impl OpenList {
             }
             Entry::GraphicsConstant
             | Entry::ComputeConstant | Entry::GraphicsView | Entry::ComputeView
-            | Entry::StencilRef | Entry::DepthBounds | Entry::BlendFactor | Entry::IndexBuffer
+            | Entry::StencilRef | Entry::DepthBounds | Entry::BlendFactor | Entry::IndexBuffer | Entry::SetShadingRate
             | Entry::VertexBuffers | Entry::Viewports | Entry::Scissors | Entry::ListResetX
             | Entry::CopyResourceX | Entry::CopyTextureRegionX
             | Entry::WaitValue | Entry::WaitValue64
             | Entry::QueryMark | Entry::AllocateUpload => {}
+            // INVARIANT (#214): `RSSetShadingRate` is list state with no resolution (a no-op here; the worker
+            // sets `rec.shading_rate`), and `RSSetShadingRateImage` is a special call: Stage 1 resolves its
+            // `R8_UINT` view (workers cannot create views). Neither may set `par_fb` (rule 7): the
+            // parallel path records VRS exactly as the serial one, with zero new serial fallbacks.
+            Entry::SetShadingRateImage => {
+                let resource = frame::rd::Rd::new(args).u64();
+                if resource != 0 {
+                    add_obj(&mut cl.objs, resource, seq);
+                }
+                cl.special_calls.push(cidx);
+            }
             Entry::Draw | Entry::DrawIndexed => {
                 if self.cur_pipe == 0 {
                     cl.par_fb = 4;
@@ -1151,6 +1162,30 @@ mod tests {
         dec.reuse(d);
         assert_eq!(dec.closed_pool.len(), 2);
         assert_eq!(dec.item_pool.len(), 1);
+    }
+
+    /// INVARIANT (#214): a list with `RSSetShadingRate` and `RSSetShadingRateImage` stays on the parallel
+    /// path (`par_fb == 0`, no serial fallback, rule 7): the rate is plain list state and the image is
+    /// a special call the renderer thread resolves (workers cannot create views).
+    #[test]
+    fn shading_rate_entries_do_not_force_the_serial_fallback() {
+        let a = 0xA0u64;
+        let mut s = vec![];
+        call(&mut s, 1, Entry::ListReset as u16, a, &[0; 16]);
+        call(&mut s, 11, Entry::SetPipeline as u16, a, &5u64.to_le_bytes());
+        call(&mut s, 2, Entry::SetShadingRate as u16, a, &[0; 12]);
+        call(&mut s, 3, Entry::SetShadingRateImage as u16, a, &0x55u64.to_le_bytes());
+        call(&mut s, 4, Entry::Draw as u16, a, &[1; 16]);
+        call(&mut s, 5, Entry::ListClose as u16, a, &[]);
+        execute(&mut s, 6, 0x900, &[a]);
+        let mut dec = Decoder::default();
+        let d = dec.decode(s);
+        let Item::Execute { lists, .. } = &d.items[0] else { panic!("an Execute") };
+        let l = lists[0].as_ref().unwrap();
+        assert_eq!(l.par_fb, 0, "VRS entries are not a serial fallback");
+        let idx = l.iter().position(|r| r.entry == Entry::SetShadingRateImage as u16).unwrap() as u32;
+        assert!(l.special_calls.contains(&idx), "the image call is resolved on the renderer thread");
+        assert!(!l.special_calls.iter().any(|&i| l.get(i as usize).is_some_and(|r| r.entry == Entry::SetShadingRate as u16)));
     }
 
     /// Many slot reads before an Execute are handed over, not copied; a few are copied and

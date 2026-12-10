@@ -307,8 +307,14 @@ pub fn try_make_gfx(
             .extra_primitive_overestimation_size(0.0);
         let rs = if g.conservative != 0 { rs.push_next(&mut cons) } else { rs };
         let rs = match clip_info.as_mut() { Some(c) => rs.push_next(c), None => rs };
-        let dyn_states = [vk::DynamicState::VIEWPORT_WITH_COUNT, vk::DynamicState::SCISSOR_WITH_COUNT];
-        let dy = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
+        // INVARIANT (#214): the fragment shading rate is dynamic in the library that owns it (listed in the
+        // pre-rasterization and the fragment shader library: a state a library does not use is ignored), so the
+        // linked pipeline has it as the `make_gfx` one does (`pipejob::VRS_DYNAMIC`).
+        let mut dyn_states = vec![vk::DynamicState::VIEWPORT_WITH_COUNT, vk::DynamicState::SCISSOR_WITH_COUNT];
+        if pipejob::VRS_DYNAMIC.load(Relaxed) {
+            dyn_states.push(vk::DynamicState::FRAGMENT_SHADING_RATE_KHR);
+        }
+        let dy =vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
         let ci = vk::GraphicsPipelineCreateInfo::default()
             .flags(flags)
             .stages(&pre_stages)
@@ -368,12 +374,15 @@ pub fn try_make_gfx(
             .stencil_test_enable(g.stencil_enable)
             .front(face(&g.stencil_faces[0]))
             .back(face(&g.stencil_faces[1]));
-        let dyn_states = [
+        let mut dyn_states = vec![
             vk::DynamicState::STENCIL_REFERENCE,
             vk::DynamicState::DEPTH_BOUNDS,
             vk::DynamicState::DEPTH_WRITE_ENABLE,
             vk::DynamicState::STENCIL_WRITE_MASK,
         ];
+        if pipejob::VRS_DYNAMIC.load(Relaxed) {
+            dyn_states.push(vk::DynamicState::FRAGMENT_SHADING_RATE_KHR);
+        }
         let dy = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
         let mut ri = vk::PipelineRenderingCreateInfo::default()
             .depth_attachment_format(if fmt::is_depth(dfmt) { dfmt } else { vk::Format::UNDEFINED })
