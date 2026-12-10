@@ -92,7 +92,11 @@ unsafe impl Send for Lookup {}
 unsafe impl Sync for Lookup {}
 
 fn new_node() -> *mut Node {
-    let v: Vec<AtomicU64> = (0..FANOUT).map(|_| AtomicU64::new(0)).collect();
+    new_node_filled(0)
+}
+
+fn new_node_filled(init: u64) -> *mut Node {
+    let v: Vec<AtomicU64> = (0..FANOUT).map(|_| AtomicU64::new(init)).collect();
     Box::into_raw(v.into_boxed_slice()) as *mut Node
 }
 
@@ -162,6 +166,112 @@ impl Lookup {
             l -= 1;
         }
         (*node)[idx(addr, level)].store(value, Release);
+    }
+
+    unsafe fn set_slot_split(&self, w: &mut Writer, addr: u64, level: u32, value: u64) {
+        let mut node = self.root;
+        let mut l = 3;
+        while l > level {
+            let slot = &(*node)[idx(addr, l)];
+            let v = slot.load(Relaxed);
+            if v != 0 && v & 1 == 0 {
+                node = v as *mut Node;
+            } else {
+                // Empty slot or huge-page leaf (`v & 1 == 1`): pre-fill all 512 children with `v`
+                // so sibling pages keep resolving to the still-live parent record (`0` busy answers).
+                let n = new_node_filled(v);
+                w.nodes.push(n);
+                slot.store(n as u64, Release);
+                node = n;
+            }
+            l -= 1;
+        }
+        (*node)[idx(addr, level)].store(value, Release);
+    }
+
+    fn alloc_rec_locked(&self, w: &mut Writer, d: &RecordData) -> Result<u32, &'static str> {
+        let i = match w.free.pop() {
+            Some(i) => i,
+            None => {
+                let i = w.next;
+                if i as usize >= SEG_RECORDS * MAX_SEGS {
+                    return Err("record table full");
+                }
+                w.next += 1;
+                let si = i as usize / SEG_RECORDS;
+                if self.segs[si].load(Relaxed).is_null() {
+                    let v: Vec<Record> = (0..SEG_RECORDS).map(|_| Record::default()).collect();
+                    self.segs[si].store(Box::into_raw(v.into_boxed_slice()) as *mut Record, Release);
+                }
+                i
+            }
+        };
+        let r = self.rec(i);
+        let s = r.seq.load(Relaxed);
+        r.seq.store(s.wrapping_add(1) | 1, Relaxed);
+        fence(Release);
+        r.start.store(d.start, Relaxed);
+        r.len.store(d.len, Relaxed);
+        r.buffer.store(d.buffer, Relaxed);
+        r.buffer_offset.store(d.buffer_offset, Relaxed);
+        r.device_base.store(d.device_base, Relaxed);
+        r.run.store(d.run, Relaxed);
+        r.backing.store(d.backing, Relaxed);
+        r.memory.store(d.memory, Relaxed);
+        r.memory_off.store(d.memory_off, Relaxed);
+        r.memory_size.store(d.memory_size, Relaxed);
+        r.kind.store(d.kind, Relaxed);
+        r.mem_type.store(d.mem_type, Relaxed);
+        r.seq.store((s.wrapping_add(1) | 1).wrapping_add(1), Release);
+        Ok(i)
+    }
+
+    /// Atomically shatters and replaces `old_recs` with contiguous `new_datas` sub-records without
+    /// ever clearing radix slots to `0` or exposing an odd `seq` to lock-free readers (`#194`).
+    ///
+    /// // INVARIANT (#194): `old_recs` stay live (even `seq`) until every split child subtree is
+    /// // pre-populated and swapped in, guaranteeing zero spurious `busy_answers` on active peers.
+    pub fn replace_split(
+        &self,
+        old_recs: &[(u32, u64, u64)],
+        new_datas: &[RecordData],
+    ) -> Result<Vec<(u32, u64, u64)>, &'static str> {
+        for d in new_datas {
+            if d.start % PAGE != 0 || d.len % PAGE != 0 || d.len == 0 {
+                return Err("unaligned");
+            }
+            if d.start + d.len > ADDR_LIMIT {
+                return Err("address too high");
+            }
+        }
+        let mut w = crate::lockwait::lock(&self.writer).unwrap();
+        let mut out = Vec::with_capacity(new_datas.len());
+        for d in new_datas {
+            match self.alloc_rec_locked(&mut w, d) {
+                Ok(i) => out.push((i, d.start, d.len)),
+                Err(e) => {
+                    for (ri, _, _) in out {
+                        let r = self.rec(ri);
+                        let s = r.seq.load(Relaxed);
+                        r.seq.store(s.wrapping_add(1) | 1, Release);
+                        w.free.push(ri);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        for &(i, start, len) in &out {
+            for (a, l) in pieces(start, start + len) {
+                unsafe { self.set_slot_split(&mut w, a, l, ((i as u64) << 1) | 1) };
+            }
+        }
+        for &(old_i, _, _) in old_recs {
+            let r = self.rec(old_i);
+            let s = r.seq.load(Relaxed);
+            r.seq.store(s.wrapping_add(1) | 1, Release);
+            w.free.push(old_i);
+        }
+        Ok(out)
     }
 
     /// Enter a mapping. Returns the record index. The range must not overlap
@@ -380,5 +490,50 @@ mod tests {
         }
         stop.store(true, Relaxed);
         for h in hs { h.join().unwrap(); }
+    }
+
+    #[test]
+    fn replace_split_shatters_huge_leaf_with_zero_busy_answers() {
+        use std::sync::Arc;
+        let l = Arc::new(Lookup::new());
+        let base = 0x4000_0000u64; // 1 GiB aligned -> level 1/2 huge leaves
+        let total = 64 * (1 << 20);
+        let root_rec = l.insert(rd(base, total, 0)).unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let readers: Vec<_> = (0..4)
+            .map(|t| {
+                let l = l.clone();
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    let probe = base + (t as u64) * 0x1_0000 + 0x1000;
+                    while !stop.load(Relaxed) {
+                        let got = l.get(probe).expect("reader must never observe unmapped gap during split");
+                        assert!(probe >= got.start && probe < got.start + got.len);
+                    }
+                })
+            })
+            .collect();
+
+        let split1 = base + 0x1_0000; // 64 KiB
+        let split2 = base + 0x5_0000; // 320 KiB
+        let new_recs = l
+            .replace_split(
+                &[(root_rec, base, total)],
+                &[
+                    rd(base, split1 - base, 0),
+                    rd(split1, split2 - split1, split1 - base),
+                    rd(split2, base + total - split2, split2 - base),
+                ],
+            )
+            .expect("replace_split");
+        stop.store(true, Relaxed);
+        for h in readers {
+            h.join().unwrap();
+        }
+        assert_eq!(l.busy_answers(), 0);
+        assert_eq!(new_recs.len(), 3);
+        assert_eq!(l.get(base).unwrap().len, 0x1_0000);
+        assert_eq!(l.get(split1).unwrap().len, 0x4_0000);
+        assert_eq!(l.get(split2).unwrap().len, total - 0x5_0000);
     }
 }

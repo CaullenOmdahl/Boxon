@@ -82,6 +82,13 @@ pub(crate) struct TexBack {
     pub(crate) made: (u64, u64),
 }
 
+impl TexBack {
+    #[inline]
+    pub(crate) fn has_job(&self, id: u64) -> bool {
+        self.jobs.contains_key(&id)
+    }
+}
+
 /// Title-memory destination `(address, tiled_bytes)` for a shader-written texture read back to the CPU.
 ///
 /// `TextureInfo::build` sets `source = Source::None(...)` on GPU-written XOR textures so initial upload

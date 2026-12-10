@@ -287,6 +287,7 @@ struct Chunk {
     dedicated: bool,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct ExtentState {
     pub(crate) block_off: u64,
     pub(crate) len: u64,
@@ -669,7 +670,7 @@ impl Memory {
     /// `UMEM_LAZY_UNBIND`: unbinds the stale ranges (`State::stale`) that name chunk `id` between
     /// `from` and `to`, before that memory is freed or handed to another allocation. Queued like any
     /// unbind, so they go in a flush numbered before the chunk's burial (`bury` forces one after them).
-    fn unbind_stale(&self, st: &mut State, id: u32, from: u64, to: u64) {
+    pub(crate) fn unbind_stale(&self, st: &mut State, id: u32, from: u64, to: u64) {
         if st.stale.is_empty() { return; }
         let hit: Vec<usize> = st.stale.iter()
             .filter(|(&s, v)| v.chunk == id && v.chunk_off < to && v.chunk_off + (v.end - s) as u64 > from)
@@ -765,7 +766,7 @@ impl Memory {
     }
 
     /// Window (sparse buffer) covering a title address, created on first use.
-    fn window(&self, st: &mut State, idx: u64) -> Result<Window> {
+    pub(crate) fn window(&self, st: &mut State, idx: u64) -> Result<Window> {
         if let Some(w) = st.windows.get(&idx) { return Ok(*w); }
         let want = BIAS_REQUEST.wrapping_add(idx << WIN_SHIFT);
         let mut cap = vk::BufferOpaqueCaptureAddressCreateInfo::default().opaque_capture_address(want);

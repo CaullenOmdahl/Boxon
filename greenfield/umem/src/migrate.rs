@@ -23,10 +23,12 @@
 
 use crate::lookup::{RecordData, PAGE};
 use crate::os;
-use crate::{Error, Kind, Memory, Prot, Result, WIN_SHIFT};
+use crate::{Error, ExtentState, Kind, Mapping, Memory, Prot, Result, State, WIN_SHIFT};
 use ash::vk;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::Ordering::{Relaxed, Release};
+
+const SPARSE_SPLIT_ALIGN: u64 = 64 * crate::KIB;
 
 /// Per-VRAM-chunk residency summary returned by [`Memory::vram_chunk_candidates`].
 #[derive(Debug, Clone)]
@@ -37,10 +39,14 @@ pub struct VramChunkInfo {
     pub size: u64,
     /// Allocated bytes inside this chunk (`size - free_bytes`).
     pub used: u64,
+    /// Largest contiguous free hole inside this chunk (`FreeList::largest_free`).
+    pub largest_free: u64,
     /// Live mappings referencing this chunk: `(title_start, len, cpu_mapped)`.
     pub mappings: Vec<(usize, u64, bool)>,
     /// True if this chunk backs a `PoolState` slot (must migrate as a whole chunk).
     pub is_pool: bool,
+    /// True if this chunk is a dedicated oversized allocation (cannot absorb suballocations).
+    pub dedicated: bool,
 }
 
 /// Summary returned by [`Memory::migrate_range`].
@@ -140,6 +146,7 @@ impl Memory {
     /// Returns snapshots of all non-busy `Kind::Vram` chunks and their live virtual mappings,
     /// letting the backend exclude pinned/target ranges before calling [`Self::migrate_range`].
     pub fn vram_chunk_candidates(&self) -> Vec<VramChunkInfo> {
+        self.reap();
         let st = self.lock_state();
         let pool_chunks: HashSet<u32> = st
             .pools
@@ -166,31 +173,188 @@ impl Memory {
                 chunk: cid,
                 size: c.size,
                 used: c.size.saturating_sub(c.free.free_bytes()),
+                largest_free: c.free.largest_free(),
                 mappings,
                 is_pool: pool_chunks.contains(&cid),
+                dedicated: c.dedicated,
             });
         }
         out
     }
 
-    /// Migrates every `Kind::Vram` mapping inside `[start, start + len)` (and any physical aliases
-    /// sharing the same chunk slices) into `to` (`GttWriteCombined` or `GttCached`), copying live
-    /// bytes via GPU DMA and retiring old VRAM slices through `DeadPiece` (`#194`, `O5`/`O7`).
+    /// Splits `BlockState::extents` on `chunk` at physical offset `cut_off` (`0 < cut_off < chunk.size`)
+    /// so sub-range migration updates only the moved sub-extent (`#194`).
+    fn split_block_extents_at(st: &mut State, chunk: u32, cut_off: u64) {
+        for bs in st.blocks.values_mut() {
+            let mut i = 0;
+            while i < bs.extents.len() {
+                let x = bs.extents[i];
+                if x.chunk == chunk && x.chunk_off < cut_off && cut_off < x.chunk_off + x.len {
+                    let left_len = cut_off - x.chunk_off;
+                    let right_len = x.len - left_len;
+                    bs.extents[i] = ExtentState {
+                        block_off: x.block_off,
+                        len: left_len,
+                        chunk: x.chunk,
+                        chunk_off: x.chunk_off,
+                    };
+                    bs.extents.insert(
+                        i + 1,
+                        ExtentState {
+                            block_off: x.block_off + left_len,
+                            len: right_len,
+                            chunk: x.chunk,
+                            chunk_off: cut_off,
+                        },
+                    );
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    /// Atomically splits live `Mapping` `ms` at 64 KiB-aligned interior points `cuts` using
+    /// [`crate::lookup::Lookup::replace_split`] (zero transient unmapped gap / zero `busy_answers`)
+    /// and splits matching [`BlockState`] extents (`#194`).
+    fn split_mapping_locked(&self, st: &mut State, ms: usize, cuts: &[usize]) -> Result<()> {
+        if cuts.is_empty() {
+            return Ok(());
+        }
+        let Some(orig) = st.maps.get(&ms) else {
+            return Ok(());
+        };
+        let me = ms + orig.len as usize;
+        let block = orig.block;
+        let chunk = orig.chunk;
+        let base_off = orig.chunk_off;
+        let base_run = orig.run;
+        let cpu = orig.cpu;
+        let prot = orig.prot;
+        let old_recs = orig.recs.clone();
+
+        let mut pts = Vec::with_capacity(cuts.len() + 2);
+        pts.push(ms);
+        for &c in cuts {
+            if c > ms && c < me {
+                if (c as u64) % SPARSE_SPLIT_ALIGN != 0 {
+                    return Err(Error::Invalid("sub-mapping split must be 64 KiB aligned"));
+                }
+                pts.push(c);
+            }
+        }
+        pts.push(me);
+        pts.sort_unstable();
+        pts.dedup();
+        if pts.len() <= 2 {
+            return Ok(());
+        }
+
+        let (c_da, c_mem, c_size, c_kind, c_mtype) = {
+            let c = &st.chunks[&chunk];
+            (c.device_address, vk::Handle::as_raw(c.memory), c.size, c.kind.index() as u64, c.mem_type)
+        };
+        let mut all_rds: Vec<RecordData> = Vec::with_capacity(pts.len());
+        let mut seg_rec_counts: Vec<usize> = Vec::with_capacity(pts.len() - 1);
+        for pair in pts.windows(2) {
+            let (s_u, e_u) = (pair[0] as u64, pair[1] as u64);
+            let seg_off = base_off + (s_u - ms as u64);
+            let seg_run = base_run - (s_u - ms as u64);
+            let mut cur = s_u;
+            let mut count = 0usize;
+            while cur < e_u {
+                let idx = cur >> WIN_SHIFT;
+                let hi = e_u.min((idx + 1) << WIN_SHIFT);
+                let w = self.window(st, idx)?;
+                let off = seg_off + (cur - s_u);
+                all_rds.push(RecordData {
+                    start: cur,
+                    len: hi - cur,
+                    buffer: vk::Handle::as_raw(w.buffer),
+                    buffer_offset: cur - (idx << WIN_SHIFT),
+                    device_base: w.da,
+                    run: seg_run,
+                    backing: c_da + off,
+                    memory: c_mem,
+                    memory_off: off,
+                    memory_size: c_size,
+                    kind: c_kind,
+                    mem_type: c_mtype,
+                });
+                count += 1;
+                cur = hi;
+            }
+            seg_rec_counts.push(count);
+        }
+
+        let new_recs = self.lookup.replace_split(&old_recs, &all_rds).map_err(Error::Invalid)?;
+        st.maps.remove(&ms);
+        let mut rec_cursor = 0usize;
+        for (pair, &rc) in pts.windows(2).zip(&seg_rec_counts) {
+            let (seg_s, seg_e) = (pair[0], pair[1]);
+            let seg_len = (seg_e - seg_s) as u64;
+            let delta = (seg_s - ms) as u64;
+            let recs = new_recs[rec_cursor..rec_cursor + rc].to_vec();
+            rec_cursor += rc;
+            st.maps.insert(
+                seg_s,
+                Mapping {
+                    len: seg_len,
+                    block,
+                    recs,
+                    chunk,
+                    chunk_off: base_off + delta,
+                    run: base_run - delta,
+                    cpu,
+                    prot,
+                },
+            );
+            if let Some(bs) = st.blocks.get_mut(&block) {
+                bs.mappings.insert(seg_s);
+            }
+        }
+        for &cut in &pts[1..pts.len() - 1] {
+            let cut_off = base_off + (cut - ms) as u64;
+            Self::split_block_extents_at(st, chunk, cut_off);
+        }
+        st.stats.maps_entered += (pts.len() - 2) as u64;
+        self.map_gen.fetch_add(1, Release);
+        Ok(())
+    }
+
+    /// Migrates every `Kind::Vram` mapping (splitting coarse non-pool mappings at 64 KiB boundaries
+    /// when needed) inside `[start, start + len)` (and any physical aliases sharing the same chunk
+    /// slices) into `to` (`GttWriteCombined` or `GttCached`), copying live bytes via GPU DMA and
+    /// retiring old VRAM slices through `DeadPiece` (`#194`, `O5`/`O7`).
     pub fn migrate_range(&self, start: usize, len: u64, to: Kind) -> Result<MigrateStats> {
-        Self::check_range(start, len)?;
         if to == Kind::Vram {
             return Err(Error::Invalid("migrate_range destination must be a non-VRAM kind"));
         }
+        self.migrate_range_inner(start, len, to, false)
+    }
+
+    /// Compacts `Kind::Vram` mappings inside `[start, start + len)` out of their current VRAM
+    /// chunk(s) into already-existing free holes in denser `Kind::Vram` chunks (`existing_only = true`,
+    /// never allocating new VRAM BOs), allowing sparse 64 MiB VRAM chunks to empty to 0% and free
+    /// back to Vulkan (`#194`, `O5`/`O7`).
+    pub fn compact_vram_range(&self, start: usize, len: u64) -> Result<MigrateStats> {
+        self.migrate_range_inner(start, len, Kind::Vram, true)
+    }
+
+    fn migrate_range_inner(&self, start: usize, len: u64, to: Kind, existing_only: bool) -> Result<MigrateStats> {
+        Self::check_range(start, len)?;
         if !self.has_kind(to) {
             return Err(Error::NoMemoryType(to));
         }
         let end = start + len as usize;
         let _send = self.send_after();
 
-        // Step 1: Collect matching mappings & claim all affected virtual ranges and chunks.
+        // Step 1: Collect matching mappings (splitting straddling non-pool 64 KiB mappings) & claim all affected virtual ranges and chunks.
         let mut plan: Vec<PlannedMap> = Vec::new();
         let mut slices: Vec<SliceKey> = Vec::new();
         let mut pool_targets: HashMap<u32, (u64, usize, u64)> = HashMap::new();
+        let mut seed_chunks: HashSet<u32> = HashSet::new();
         let (claim, old_buffers, copy_regions_plan) = {
             let st = self.lock_state();
             let mut st = self.wait_for(st, |st| {
@@ -206,8 +370,42 @@ impl Memory {
                 touched.is_empty() || st.chunks_free(&touched)
             });
 
+            let all_pool_chunks: HashSet<u32> = st
+                .pools
+                .values()
+                .flat_map(|p| p.backing.iter().flatten().map(|&(c, _)| c))
+                .collect();
+
+            // Split any straddling non-pool VRAM mappings at 64 KiB boundaries `start` / `end`.
+            let straddling: Vec<(usize, usize, u32)> = st
+                .maps
+                .range(..end)
+                .rev()
+                .take_while(|(&ms, m)| ms + m.len as usize > start)
+                .filter_map(|(&ms, m)| {
+                    let me = ms + m.len as usize;
+                    let is_vram = st.chunks.get(&m.chunk).is_some_and(|c| c.kind == Kind::Vram);
+                    (is_vram && (ms < start || me > end)).then_some((ms, me, m.chunk))
+                })
+                .collect();
+            for (ms, me, cid) in straddling {
+                if all_pool_chunks.contains(&cid) {
+                    return Err(Error::Invalid("migrate_range cannot split pool chunk mapping"));
+                }
+                if (start as u64) % SPARSE_SPLIT_ALIGN != 0 || len % SPARSE_SPLIT_ALIGN != 0 {
+                    return Err(Error::Invalid("migrate_range requires 64 KiB alignment to split mappings"));
+                }
+                let mut cuts = Vec::with_capacity(2);
+                if ms < start {
+                    cuts.push(start);
+                }
+                if end < me {
+                    cuts.push(end);
+                }
+                self.split_mapping_locked(&mut st, ms, &cuts)?;
+            }
+
             // Collect initial mappings in `[start, end)` backed by `Kind::Vram`.
-            let mut seed_chunks: HashSet<u32> = HashSet::new();
             let mut seed_slices: HashSet<SliceKey> = HashSet::new();
             for (&ms, m) in st.maps.range(..end).rev().take_while(|(&ms, m)| ms + m.len as usize > start) {
                 let me = ms + m.len as usize;
@@ -224,6 +422,9 @@ impl Memory {
             if seed_slices.is_empty() {
                 return Ok(MigrateStats::default());
             }
+            if existing_only && to == Kind::Vram && seed_chunks.iter().any(|cid| all_pool_chunks.contains(cid)) {
+                return Ok(MigrateStats::default());
+            }
 
             // Detect any PoolState slots owning touched chunks (pool chunks migrate wholly at chunk granularity).
             for (&pid, p) in &st.pools {
@@ -234,6 +435,44 @@ impl Memory {
                         }
                     }
                 }
+            }
+
+            // Split any partially overlapping non-pool alias mappings at matching 64 KiB physical offsets.
+            let mut alias_splits: Vec<(usize, Vec<usize>)> = Vec::new();
+            for (&ms, m) in &st.maps {
+                if pool_targets.contains_key(&m.chunk) || !seed_chunks.contains(&m.chunk) {
+                    continue;
+                }
+                let mut cuts = Vec::new();
+                for s in &seed_slices {
+                    if s.chunk != m.chunk {
+                        continue;
+                    }
+                    let m_end = m.chunk_off + m.len;
+                    let s_end = s.off + s.len;
+                    if m.chunk_off < s_end && m_end > s.off {
+                        if m.chunk_off < s.off {
+                            let cut = ms + (s.off - m.chunk_off) as usize;
+                            if (cut as u64) % SPARSE_SPLIT_ALIGN != 0 || !st.range_free(ms, ms + m.len as usize) {
+                                return Err(Error::Invalid("migrate_range encountered unaligned or busy alias slice"));
+                            }
+                            cuts.push(cut);
+                        }
+                        if m_end > s_end {
+                            let cut = ms + (s_end - m.chunk_off) as usize;
+                            if (cut as u64) % SPARSE_SPLIT_ALIGN != 0 || !st.range_free(ms, ms + m.len as usize) {
+                                return Err(Error::Invalid("migrate_range encountered unaligned or busy alias slice"));
+                            }
+                            cuts.push(cut);
+                        }
+                    }
+                }
+                if !cuts.is_empty() {
+                    alias_splits.push((ms, cuts));
+                }
+            }
+            for (ams, acuts) in alias_splits {
+                self.split_mapping_locked(&mut st, ams, &acuts)?;
             }
 
             // Expand to every live mapping aliased to those physical slices or pool chunks.
@@ -272,6 +511,9 @@ impl Memory {
             }
             slices.sort_unstable();
             slices.dedup();
+            for &sk in &slices {
+                self.unbind_stale(&mut st, sk.chunk, sk.off, sk.off + sk.len);
+            }
 
             // Wait one more check if alias expansion pulled additional ranges not yet free.
             let ranges_vec: Vec<(usize, usize)> = claim_ranges.into_iter().collect();
@@ -294,7 +536,7 @@ impl Memory {
         let _ = &old_buffers;
 
         // Helper to always release claim on error.
-        let res = self.migrate_inner(to, &mut plan, &slices, &pool_targets, &copy_regions_plan);
+        let res = self.migrate_inner(to, existing_only, &seed_chunks, &mut plan, &slices, &pool_targets, &copy_regions_plan);
         if res.is_err() {
             // Restore readable/writable protections on frozen CPU mappings before dropping claim.
             for pm in &plan {
@@ -315,6 +557,8 @@ impl Memory {
     fn migrate_inner(
         &self,
         to: Kind,
+        existing_only: bool,
+        exclude_chunks: &HashSet<u32>,
         plan: &mut Vec<PlannedMap>,
         slices: &[SliceKey],
         pool_targets: &HashMap<u32, (u64, usize, u64)>,
@@ -340,7 +584,7 @@ impl Memory {
 
             for &sk in slices {
                 let is_pool = pool_targets.contains_key(&sk.chunk);
-                if is_pool || sk.len > cfg_chunk_size / 2 {
+                if is_pool || (!existing_only && sk.len > cfg_chunk_size / 2) {
                     let need_sz = sk.len;
                     let mut found_made = None;
                     for (mi, m) in made.iter().enumerate() {
@@ -366,14 +610,53 @@ impl Memory {
                 }
 
                 let align = align_for(sk.len);
-                let by_kind_ids: Vec<u32> = st.by_kind[to.index()].clone();
+                // When compacting within VRAM (`existing_only`), prefer fuller destination chunks
+                // (smallest `free_bytes >= sk.len`) across all non-pool chunks (including 64 MiB
+                // chunks originally created for a single `> 32 MiB` commit that now hold free holes)
+                // and never allocate into `exclude_chunks` or pool chunks.
+                let pool_set: HashSet<u32> = st
+                    .pools
+                    .values()
+                    .flat_map(|p| p.backing.iter().flatten().map(|&(c, _)| c))
+                    .collect();
+                let src_used = st
+                    .chunks
+                    .get(&sk.chunk)
+                    .map_or(0, |sc| sc.size.saturating_sub(sc.free.free_bytes()));
+                let mut by_kind_ids: Vec<u32> = st.by_kind[to.index()]
+                    .iter()
+                    .copied()
+                    .filter(|id| {
+                        if exclude_chunks.contains(id) || pool_set.contains(id) {
+                            return false;
+                        }
+                        if existing_only {
+                            // INVARIANT (#194): Strict density partial order `(used DESC, id ASC)`
+                            // guarantees compaction never spills backward into sparser chunks or cycles.
+                            let dc = &st.chunks[id];
+                            if dc.dedicated && dc.size > cfg_chunk_size {
+                                return false;
+                            }
+                            let dst_used = dc.size.saturating_sub(dc.free.free_bytes());
+                            dst_used > src_used || (dst_used == src_used && *id < sk.chunk)
+                        } else {
+                            true
+                        }
+                    })
+                    .collect();
+                if existing_only {
+                    by_kind_ids.sort_unstable_by_key(|id| (st.chunks[id].free.free_bytes(), *id));
+                }
                 let mut found = None;
                 for id in by_kind_ids {
                     let c = st.chunks.get_mut(&id).unwrap();
-                    if c.dedicated {
+                    if !existing_only && c.dedicated {
                         continue;
                     }
                     if let Some(off) = c.free.alloc(sk.len, align) {
+                        if existing_only && c.size == cfg_chunk_size {
+                            c.dedicated = false;
+                        }
                         found = Some((id, off));
                         break;
                     }
@@ -416,6 +699,9 @@ impl Memory {
             if !missing.is_empty() {
                 for (cid, off, l) in carved_existing {
                     st.chunks.get_mut(&cid).unwrap().free.free(off, l);
+                }
+                if existing_only {
+                    return Ok((MigrateStats::default(), ()));
                 }
                 drop(st);
                 for (sz, dedicated) in missing {
@@ -503,8 +789,10 @@ impl Memory {
         let mut st = self.lock_state();
         for &sk in slices {
             stats.bytes_migrated += sk.len;
-            self.used[Kind::Vram.index()].fetch_sub(sk.len, Relaxed);
-            self.used[to.index()].fetch_add(sk.len, Relaxed);
+            if to != Kind::Vram {
+                self.used[Kind::Vram.index()].fetch_sub(sk.len, Relaxed);
+                self.used[to.index()].fetch_add(sk.len, Relaxed);
+            }
         }
 
         // Update PoolState entries if whole pool chunks migrated.
@@ -596,6 +884,7 @@ impl Memory {
         }
         for pm in plan.iter() {
             self.set_runs_before(&mut st, pm.start);
+            self.set_runs_before(&mut st, pm.start + pm.len as usize);
         }
         self.map_gen.fetch_add(1, Release);
         for &(at, mlen, ref handle, off, prot) in &cpu_remaps {

@@ -712,7 +712,8 @@ impl VulkanBackend {
                 }
             }
         }
-        if freed_arena && self.reclaim_arena_with_pool(done, false) > 0 {
+        let high_pressure = self.device_local_pressure();
+        if freed_arena && self.reclaim_arena_with_pool(done, high_pressure) > 0 {
             self.room_at.0 = self.room_at.0.checked_sub(std::time::Duration::from_secs(1)).unwrap_or(self.room_at.0);
         }
     }

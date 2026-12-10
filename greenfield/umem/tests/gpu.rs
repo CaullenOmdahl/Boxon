@@ -579,3 +579,50 @@ fn migrate_range_demotes_vram_preserves_bytes_prot_and_aliases_and_reclaims_chun
     );
     h.mem.decommit(&blk_a).unwrap();
 }
+
+#[test]
+fn subrange_split_demote_and_vram_chunk_compaction_reclaim_bo() {
+    let h = harness(small_cfg()); // chunk_size = 16 MiB
+    if !h.mem.has_kind(Kind::Vram) || !h.mem.has_kind(Kind::GttWriteCombined) || !h.mem.supports_host_alias() {
+        return;
+    }
+    let w = window(128 * MIB);
+    // Commit two 8 MiB blocks in chunk 1 (16 MiB full), and one 4 MiB block in chunk 2 -> 2 x 16 MiB = 32 MiB VRAM held.
+    let blk1 = h.mem.commit_prot(Kind::Vram, w, 8 * MIB, Prot::ReadWrite).expect("commit 1");
+    let blk2 = h.mem.commit_prot(Kind::Vram, w + 16 * MIB as usize, 8 * MIB, Prot::ReadWrite).expect("commit 2");
+    let blk3 = h.mem.commit_prot(Kind::Vram, w + 32 * MIB as usize, 4 * MIB, Prot::ReadWrite).expect("commit 3");
+    h.fill(w, 64 * KIB, 0x1111_2222);
+    h.fill(w + 2 * MIB as usize, 64 * KIB, 0x3333_4444);
+    h.fill(w + 6 * MIB as usize, 64 * KIB, 0x5555_6666);
+    h.fill(w + 32 * MIB as usize, 64 * KIB, 0x7777_8888);
+    assert_eq!(h.mem.budget(Kind::Vram).held, 32 * MIB);
+
+    // 1. Demote interior 64 KiB-aligned sub-range [w + 2 MiB, w + 6 MiB) of coarse 8 MiB `blk1` to GTT-WC,
+    //    and demote `blk2` (8 MiB) to GTT-WC -> frees 12 MiB inside chunk 1!
+    let st1 = h.mem.migrate_range(w + 2 * MIB as usize, 4 * MIB, Kind::GttWriteCombined).expect("split demote");
+    assert_eq!(st1.bytes_migrated, 4 * MIB);
+    let st2 = h.mem.migrate_range(w + 16 * MIB as usize, 8 * MIB, Kind::GttWriteCombined).expect("demote blk2");
+    assert_eq!(st2.bytes_migrated, 8 * MIB);
+    assert!(h.mem.wait_binds(u64::MAX));
+
+    assert_eq!(h.mem.kinds_in(w, 2 * MIB), vec![Kind::Vram]);
+    assert_eq!(h.mem.kinds_in(w + 2 * MIB as usize, 4 * MIB), vec![Kind::GttWriteCombined]);
+    assert_eq!(h.mem.kinds_in(w + 6 * MIB as usize, 2 * MIB), vec![Kind::Vram]);
+
+    // 2. Compact `blk3` (4 MiB in chunk 2) into chunk 1's 12 MiB free space -> empties chunk 2 to 0% and destroys its 16 MiB BO!
+    let st3 = h.mem.compact_vram_range(w + 32 * MIB as usize, 4 * MIB).expect("compact vram");
+    assert_eq!(st3.bytes_migrated, 4 * MIB);
+    assert!(h.mem.wait_binds(u64::MAX));
+    assert_eq!(h.mem.budget(Kind::Vram).held, 16 * MIB, "compacted chunk 2 BO must be freed back to Vulkan");
+    assert_eq!(h.mem.kinds_in(w + 32 * MIB as usize, 4 * MIB), vec![Kind::Vram]);
+    unsafe {
+        assert_eq!(rd(w), 0x1111_2222);
+        assert_eq!(rd(w + 2 * MIB as usize), 0x3333_4444);
+        assert_eq!(rd(w + 6 * MIB as usize), 0x5555_6666);
+        assert_eq!(rd(w + 32 * MIB as usize), 0x7777_8888);
+    }
+
+    h.mem.decommit(&blk1).unwrap();
+    h.mem.decommit(&blk2).unwrap();
+    h.mem.decommit(&blk3).unwrap();
+}
