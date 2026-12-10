@@ -207,6 +207,14 @@ pub fn gpu_report(selector: Option<&str>, json: bool) -> Result<String, String> 
     }
 }
 
+/// Returns `true` when any byte of `[at, at + len)` is backed by slow-CPU-read memory
+/// (VRAM or write-combined GTT) according to `umem`, without emitting a warning (#220).
+/// Returns `false` when `umem` is inactive or the range is cached host RAM.
+pub(crate) fn is_cpu_read_slow(at: usize, len: usize) -> bool {
+    let Some(Some(c)) = CLIENT.get() else { return false };
+    call(c, OP_CPU_READ_SLOW, &[at as u64, len as u64]).ret == 1
+}
+
 /// The checked entry point for CPU reads of title memory by our own code (HLE): false when part
 /// of `[at, at + len)` is VRAM or write-combined GTT (0.02-0.16 GB/s for the CPU), which the
 /// caller should not read in place. Such reads are counted per caller, with a warning once per
