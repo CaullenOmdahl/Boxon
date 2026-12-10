@@ -112,6 +112,11 @@ pub enum Entry {
     ClearUavUint = 50,
     /// `ClearUnorderedAccessViewFloat`: as [`Entry::ClearUavUint`] with `f32` values.
     ClearUavFloat = 51,
+    /// `RSSetShadingRate(rate, combiners)`: the D3D12 rate and two combiner enums
+    /// (`u32::MAX` for a null combiner pointer).
+    SetShadingRate = 52,
+    /// `RSSetShadingRateImage(resource)`: the shading-rate image object.
+    SetShadingRateImage = 53,
     // Queues.
     Execute = 100,
     Signal = 101,

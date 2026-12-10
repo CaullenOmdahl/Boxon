@@ -590,15 +590,21 @@ extern "system" fn shading_rate(this: This, rate: u32, combiners: *const u32) {
     if let Some(ops) = ops {
         tracing::trace!(rate, combiners = ?ops, "RSSetShadingRate");
     }
+    let (c0, c1) = ops.map_or((u32::MAX, u32::MAX), |o| (o[0], o[1]));
     #[cfg(feature = "diagnostics")]
-    vrs_census::rate(rate, ops.map_or((u32::MAX, u32::MAX), |o| (o[0], o[1])));
+    vrs_census::rate(rate, (c0, c1));
+    #[cfg(all(windows, feature = "vklive"))]
+    crate::record::call!(crate::record::Entry::SetShadingRate, this, rate, c0, c1);
 }
 
-/// `RSSetShadingRateImage(resource)` (slot 125 / `0x3e8`, newer `0x3f8`).
-/// Diagnostics builds count it; slot 125 stays missing in release until Tier-2 execution lands.
-#[cfg(feature = "diagnostics")]
-extern "system" fn shading_rate_image(_: This, image: This) {
+/// `RSSetShadingRateImage(resource)` (slot 125 / `0x3e8`, newer `0x3f8`):
+/// recorded for the backend; execution (Tier-2 attachment) lands with #214.
+extern "system" fn shading_rate_image(this: This, image: This) {
+    #[cfg(feature = "diagnostics")]
     vrs_census::image(image as usize as u64);
+    #[cfg(all(windows, feature = "vklive"))]
+    crate::record::call!(crate::record::Entry::SetShadingRateImage, this, image);
+    let _ = (this, image);
 }
 
 /// Diagnostics-only census for `#214`: which VRS calls the title makes before any
@@ -1177,7 +1183,8 @@ const fn newer_slot(slot: usize) -> usize {
 /// shortcut: 0x470 (`OMSetSampleMaskX`: 2x2 quad pixel masks for LOD
 /// fades, ~30 % of its calls non-trivial in complex scenes) is ignored; queue row smask
 /// ([`slot_470`] counts it).
-const NEWER_METHODS: [(usize, *const ()); 3] = [
+const NEWER_METHODS: [(usize, *const ()); 4] = [
+    (127, shading_rate_image as *const ()), // 0x3f8 shading-rate image
     (142, slot_470 as *const ()),
     (146, barrier_groups as *const ()),
     (148, allocate_upload as *const ()),
@@ -1200,10 +1207,7 @@ const fn list_table(newer: bool) -> [*const (); 160] {
         f[NEWER_METHODS[i].0] = NEWER_METHODS[i].1;
         i += 1;
     }
-    #[cfg(feature = "diagnostics")]
-    if newer {
-        f[newer_slot(125)] = shading_rate_image as *const ();
-    }
+
     f
 }
 

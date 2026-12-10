@@ -754,6 +754,14 @@ impl super::super::cmdstream::FastCmdVisitor for WorkerVisitor<'_, '_, '_> {
         self.w.record_mesh_indirect(loc, indirect);
     }
     #[inline]
+    fn set_shading_rate(&mut self, rate: u32, comb0: u32, comb1: u32) {
+        self.w.rec.shading_rate = (rate, comb0, comb1);
+    }
+    #[inline]
+    fn set_shading_rate_image(&mut self, resource: u64) {
+        self.w.rec.shading_rate_image = resource;
+    }
+    #[inline]
     fn execute_indirect(&mut self, sig: u64, max: u32, args: u64, off: u64, cnt: u64, coff: u64) {
         self.w.execute_indirect(sig, max, args, off, cnt, coff);
     }
