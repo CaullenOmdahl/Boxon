@@ -4,9 +4,11 @@
 # Usage: tools/ci-local.sh [--wine-tests]
 #
 #   --wine-tests   also build boxon-hle's Windows test target with cargo xwin and run it under
-#                  Wine, one test at a time (parallel tests share global state and interfere
-#                  under Wine). Skips xgamesave's crash_child / a_kill_at_any_step: they kill a
-#                  child process and hang under Wine. Uses the GPU: do not run beside a benchmark.
+#                  Wine, each test in its own process with a 120 s timeout (the vk_hle tests
+#                  share process-global state: run after other tests in one process, the
+#                  dstorage ones fail and the run can hang). Skips xgamesave's crash_child /
+#                  a_kill_at_any_step: they kill a child process and hang under Wine. Uses the
+#                  GPU: do not run beside a benchmark.
 #
 # Every step runs even after a failure. Prints PASS/FAIL per step and exits non-zero when any step fails. Each step's output is in
 # $LOG_DIR/<step>.log.
@@ -27,7 +29,7 @@ WINE_TESTS=0
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --wine-tests) WINE_TESTS=1; shift ;;
-        -h|--help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "Unknown option: $1" >&2; exit 2 ;;
     esac
 done
@@ -88,8 +90,24 @@ for l in sys.stdin:
         return 1
     fi
     echo "test binary: $exe"
-    (cd crates/boxon-hle && WINEDEBUG=-all timeout 1800 wine "$exe" \
-        --skip crash_child --skip a_kill_at_any_step --test-threads=1)
+    local tests name rc failed=0 passed=0
+    tests=$(cd crates/boxon-hle && WINEDEBUG=-all wine "$exe" --list 2>/dev/null | tr -d '\r' \
+        | sed -n 's/: test$//p' | grep -v -e crash_child -e a_kill_at_any_step)
+    for name in $tests; do
+        (cd crates/boxon-hle && WINEDEBUG=-all timeout 120 wine "$exe" --exact "$name" --test-threads=1) \
+            >"$LOG_DIR/wine-test.tmp" 2>&1
+        rc=$?
+        if [ "$rc" -eq 0 ]; then
+            passed=$((passed + 1))
+        else
+            failed=$((failed + 1))
+            echo "FAILED ($rc): $name"
+            grep -E "panicked|left:|right:|assert" "$LOG_DIR/wine-test.tmp" | head -n 5 | sed 's/^/    /'
+        fi
+    done
+    rm -f "$LOG_DIR/wine-test.tmp"
+    echo "wine boxon-hle: $passed passed, $failed failed (rc 124 = timed out)"
+    [ "$failed" -eq 0 ]
 }
 
 step clippy-linux linux_clippy
