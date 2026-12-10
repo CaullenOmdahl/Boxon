@@ -287,7 +287,7 @@ impl Memory {
                 cfg, _entry: entry, instance, pdev, device, ext, queue_family: qf, has_budget, capture_replay, gpl_fast, present_wait, ray_query, debug_utils: want_debug_utils, host_image_copy: hic_ok, sparse_queue, present_queue, compute_queue, transfer_queue, order, device_bias: 0.into(),
                 types, heaps, max_bo, lookup: Lookup::new(), state: Mutex::new(State::new()), idle: Condvar::new(),
                 held: Default::default(), used: Default::default(), host_cache: HostCache::new(),
-                map_gen: 1.into(), migrate_dma: Mutex::new(None),
+                map_gen: 1.into(), migrate_dma: Mutex::new(None), migrate_submits: 0.into(),
             })
         }
     }

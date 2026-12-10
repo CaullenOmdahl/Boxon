@@ -201,7 +201,7 @@ impl Drop for LiveActiveGuard {
     }
 }
 
-/// Acquires a renderer quiescence hold (`MigratePauseGuard` and `OP_UMEM_MIGRATE` mode `2`),
+/// Acquires a renderer quiescence hold (`OP_UMEM_MIGRATE` mode `2`),
 /// returning `true` when an active `vkback-live` session was parked (`#194`, `O5`).
 fn migrate_pause_begin() -> bool {
     let sync = migrate_sync();
@@ -240,30 +240,12 @@ fn migrate_pause_end() {
     }
 }
 
-struct MigratePauseGuard {
-    held: bool,
-}
-
-impl MigratePauseGuard {
-    /// Quiesces `vkback-live` and drains `vkback-submit` (`reader_submitted == reader_reserved`)
-    /// before `OP_UMEM_MIGRATE` copies and rebinds live `umem` VRAM buffers (`#194`, `O5`).
-    fn acquire() -> Self {
-        Self { held: migrate_pause_begin() }
-    }
-}
-
-impl Drop for MigratePauseGuard {
-    fn drop(&mut self) {
-        if self.held {
-            migrate_pause_end();
-        }
-    }
-}
-
 fn service_migrate_pause(live: &mut vkback::live::Live) {
     // INVARIANT (#194): Flush setup + held batches and drain `vkback-submit` before parking so
-    // `umem::Order::sync_values()` observes 100% of submitted GPU writes and zero new batches can
-    // write to `old_chunk` between `run_migrate_dma` and `queue_bind`.
+    // `umem::Order::sync_values()` observes 100% of submitted GPU writes when `migrate_submit`
+    // records its copy (`OP_UMEM_MIGRATE` mode 4). INVARIANT (#235): a demotion's caller may resume
+    // the renderer after that submit (placed-texture sources and dead target backings take no GPU
+    // writes); a compaction's keeps it parked until `migrate_complete` (mode 5).
     live.be.flush_setup();
     live.be.flush_held();
     live.be.drain_submits();
@@ -704,17 +686,45 @@ extern "C" fn live_demote_take(args: *mut c_void) -> i32 {
     0
 }
 
-/// `OP_UMEM_MIGRATE`: migrates `[a0, a0 + a1)` from VRAM to `Kind::GttWriteCombined` (`a2 == 0`),
-/// compacts surviving VRAM slices into denser existing VRAM chunks (`a2 == 1`), or manages an
-/// explicit batch pause (`a2 == 2` begin -> `ret = 1|0`, `a2 == 3` end when `a0 != 0`) (#194).
+/// A migration batch submitted by `OP_UMEM_MIGRATE` mode 4 and not yet completed (mode 5), one per
+/// class (`0` demote, `1` compact), with when it was submitted (`#235`).
+type PendingMigration = Option<(umem::MigrationTicket, std::time::Instant)>;
+static PENDING_MIGRATIONS: Mutex<[PendingMigration; 2]> = Mutex::new([None, None]);
+
+/// Reads `count` `(start, len)` pairs from the PE side's array at `ptr`.
+///
+/// # Safety
+/// `ptr` must point at `2 * count` readable `u64`s (the PE caller's array outlives the call).
+unsafe fn migrate_requests(ptr: u64, count: u64, to: Kind) -> Vec<umem::MigrateRequest> {
+    let pairs = unsafe { std::slice::from_raw_parts(ptr as *const u64, 2 * count as usize) };
+    pairs.as_chunks::<2>().0.iter().map(|p| (p[0] as usize, p[1], to)).collect()
+}
+
+/// `OP_UMEM_MIGRATE` (`#194`, batched `#235`), by `a2`:
+///
+/// - `2` begin a renderer pause (`ret = 1|0`, held or not), `3` end it (when `a0 != 0`).
+/// - `4` **submit** a batch: `a0` = pointer to `u64[2 * a1]` `(start, len)` pairs, `a3` = class
+///   (`0` demote to `Kind::GttWriteCombined`, `1` compact into denser VRAM chunks). Plans, claims and
+///   freezes every range and submits one DMA command buffer for all of them, without waiting for it
+///   (`umem::Memory::migrate_submit`). `ret` = bytes the batch copies (`0`: nothing to do), negative on
+///   error. The caller holds the renderer pause (`2`) across this call.
+/// - `5` **complete** the class's batch (`a3`): waits its one fence, rebinds and retires per range
+///   (`umem::Memory::migrate_complete`), records the demoted ranges for `TexWatch`. `ret` = bytes
+///   moved, negative on error. A demotion's caller may have ended the pause (`3`) before this; a
+///   compaction's must not (the GPU writes what it moves).
 ///
 /// INVARIANT (#194): Batched PE callers acquire `a2 == 2` *before* `title_memory_remapping()`
-/// (`MAPPING.write()`) and pass `a3 == 1` on each migration slice so `vkback-remaps` never
-/// deadlocks behind `MAPPING.write()` while `vkback-live` waits on `maporder::wait_done`.
+/// (`MAPPING.write()`) so `vkback-remaps` never deadlocks behind `MAPPING.write()` while
+/// `vkback-live` waits on `maporder::wait_done`.
+///
+/// INVARIANT (#235): the per-range path (one submit, fence wait, rebind and retire per range, with
+/// the pause held throughout) is gone; both classes go through submit then complete.
 extern "C" fn umem_migrate(args: *mut c_void) -> i32 {
     let c_head = unsafe { &mut *(args as *mut Call) };
     // Lat trace (`VKB_LAT`, frames.py): `migpause <us waited for the renderer to park> <held>`,
-    // `migend 0 0`, `migrate <bytes moved> <us>` per range (#232: where demotion batches stall).
+    // `migend 0 0`, then per batch `migsub <bytes> <us to plan, claim, freeze and submit>`,
+    // `migwait <us blocked on the copy's fence> <ranges moved>` and `migrate <bytes moved> <us from
+    // submit to done>` (#232, #235: where demotion batches stall).
     match c_head.a[2] {
         2 => {
             let t0 = std::time::Instant::now();
@@ -733,26 +743,57 @@ extern "C" fn umem_migrate(args: *mut c_void) -> i32 {
         }
         _ => {}
     }
-    entry(args, |c, m| {
-        let t0 = std::time::Instant::now();
-        let _pause = (c.a[3] == 0).then(MigratePauseGuard::acquire);
-        let res = if c.a[2] != 0 {
-            m.compact_vram_range(c.a[0] as usize, c.a[1])
-        } else {
-            m.migrate_range(c.a[0] as usize, c.a[1], Kind::GttWriteCombined)
-        };
-        vkback::lat::ev("migrate", res.as_ref().map_or(0, |s| s.bytes_migrated), t0.elapsed().as_micros() as u64);
-        match res {
-            Ok(stats) => {
-                if stats.bytes_migrated > 0 {
-                    vkback::demote::record_demoted(c.a[0], c.a[1]);
+    let mode = c_head.a[2];
+    let class = (c_head.a[3] & 1) as usize;
+    entry(args, |c, m| match mode {
+        4 => {
+            let t0 = std::time::Instant::now();
+            let to = if class == 1 { Kind::Vram } else { Kind::GttWriteCombined };
+            // SAFETY: the PE caller's pair array holds `a1` pairs and outlives this call.
+            let reqs = unsafe { migrate_requests(c.a[0], c.a[1], to) };
+            let mut slots = PENDING_MIGRATIONS.lock().unwrap_or_else(|p| p.into_inner());
+            if slots[class].is_some() {
+                set_last_error("a migration batch of this class is already in flight");
+                return -1;
+            }
+            match m.migrate_submit(&reqs) {
+                Ok(ticket) => {
+                    let bytes = ticket.bytes();
+                    vkback::lat::ev("migsub", bytes, t0.elapsed().as_micros() as u64);
+                    slots[class] = Some((ticket, t0));
+                    bytes as i64
                 }
-                stats.bytes_migrated as i64
+                Err(e) => {
+                    set_last_error(e.to_string());
+                    -1
+                }
             }
-            Err(e) => {
-                set_last_error(e.to_string());
-                -1
+        }
+        5 => {
+            let taken = PENDING_MIGRATIONS.lock().unwrap_or_else(|p| p.into_inner())[class].take();
+            let Some((ticket, t0)) = taken else {
+                set_last_error("no migration batch in flight to complete");
+                return -1;
+            };
+            match m.migrate_complete(ticket) {
+                Ok(batch) => {
+                    vkback::lat::ev("migwait", batch.wait_us, batch.migrated.len() as u64);
+                    vkback::lat::ev("migrate", batch.stats.bytes_migrated, t0.elapsed().as_micros() as u64);
+                    for &(start, len) in &batch.migrated {
+                        vkback::demote::record_demoted(start as u64, len);
+                    }
+                    batch.stats.bytes_migrated as i64
+                }
+                Err(e) => {
+                    vkback::lat::ev("migrate", 0, t0.elapsed().as_micros() as u64);
+                    set_last_error(e.to_string());
+                    -1
+                }
             }
+        }
+        _ => {
+            set_last_error("OP_UMEM_MIGRATE: unknown mode");
+            -1
         }
     })
 }
@@ -904,43 +945,25 @@ mod tests {
 
     static TEST_MU: Mutex<()> = Mutex::new(());
 
+    /// `#235`: the PE side's `(start, len)` pair array becomes one request per pair with the
+    /// class's destination, in order.
     #[test]
-    fn migrate_pause_guard_fast_exits_when_inactive_and_handshakes_when_active() {
-        let _serial = TEST_MU.lock().unwrap_or_else(|p| p.into_inner());
-        STOPPED.store(false, Relaxed);
-        // Inactive renderer: immediate no-op without blocking.
-        {
-            let g = MigratePauseGuard::acquire();
-            assert!(!g.held);
-        }
-        assert_eq!(MIGRATE_WANTED.load(Ordering::Acquire), 0);
-
-        // Active renderer: parks and resumes cleanly across threads.
-        {
-            let sync = migrate_sync();
-            sync.mu.lock().unwrap().live_active = true;
-        }
-        let worker = std::thread::spawn(|| {
-            while MIGRATE_WANTED.load(Ordering::Acquire) == 0 {
-                std::thread::yield_now();
-            }
-            let sync = migrate_sync();
-            let mut st = sync.mu.lock().unwrap();
-            st.parked = true;
-            sync.cv_parked.notify_all();
-            while st.waiting > 0 {
-                st = sync.cv_resume.wait(st).unwrap();
-            }
-            st.parked = false;
-            st.live_active = false;
-        });
-        {
-            let g = MigratePauseGuard::acquire();
-            assert!(g.held);
-            assert_eq!(MIGRATE_WANTED.load(Ordering::Acquire), 1);
-        }
-        worker.join().unwrap();
-        assert_eq!(MIGRATE_WANTED.load(Ordering::Acquire), 0);
+    fn migrate_requests_decode_pairs_with_the_class_destination_235() {
+        let pairs: [u64; 6] = [0x1000_0000, 0x10_0000, 0x2000_0000, 0x4_0000, 0x3000_0000, 0x1_0000];
+        // SAFETY: `pairs` holds three pairs and outlives the call.
+        let demote = unsafe { migrate_requests(pairs.as_ptr() as u64, 3, Kind::GttWriteCombined) };
+        assert_eq!(
+            demote,
+            vec![
+                (0x1000_0000, 0x10_0000, Kind::GttWriteCombined),
+                (0x2000_0000, 0x4_0000, Kind::GttWriteCombined),
+                (0x3000_0000, 0x1_0000, Kind::GttWriteCombined),
+            ]
+        );
+        // SAFETY: as above, two of the three pairs.
+        let compact = unsafe { migrate_requests(pairs.as_ptr() as u64, 2, Kind::Vram) };
+        assert_eq!(compact.len(), 2);
+        assert!(compact.iter().all(|r| r.2 == Kind::Vram));
     }
 
     #[test]

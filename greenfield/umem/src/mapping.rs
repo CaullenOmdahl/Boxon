@@ -763,7 +763,7 @@ impl Memory {
     /// or moved) and the copy — slow write-combined reads of VRAM-backed chunks, 22-78 ms per 60
     /// frames for TLAS instances — runs with the lock released. A range some operation is changing
     /// right now is read under the lock as before: never wait here, the claimant may itself be waiting
-    /// on the renderer (`MigratePauseGuard`).
+    /// on the renderer (the `OP_UMEM_MIGRATE` pause).
     pub fn read_backing(&self, at: usize, out: &mut [u8]) -> Result<()> {
         if out.is_empty() {
             return Ok(());

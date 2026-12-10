@@ -1220,7 +1220,7 @@ pub fn migrate_freeze(at: usize, len: usize) -> Vec<usize> {
     blocks
 }
 
-/// Restores `PAGE_READONLY` guards suspended by [`migrate_freeze`] after `umem::migrate_range`
+/// Restores `PAGE_READONLY` guards suspended by [`migrate_freeze`] after `umem::migrate_ranges`
 /// completes, without emitting spurious dirty notes (`#194`).
 pub fn migrate_unfreeze(protected_blocks: &[usize]) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};

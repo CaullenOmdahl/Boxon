@@ -139,9 +139,13 @@ pub const OP_GPU_REPORT: u32 = 33;
 /// vkback live (vkback-unix only, #194): a0 = pointer to `u64[2 * a1]` `(start, len)` clean-texture
 /// VRAM demotion requests queued by `vkback::demote::plan_vram_demotion`; ret = pairs written.
 pub const OP_LIVE_DEMOTE_TAKE: u32 = 34;
-/// vkback live (vkback-unix only, #194): migrates `[a0, a0 + a1)` from `Kind::Vram` to
-/// `Kind::GttWriteCombined` inside an active `title_memory_remapping()` / `migrate_freeze` fence;
-/// ret = bytes migrated (`>= 0`), or negative on error.
+/// vkback live (vkback-unix only, #194, batched #235), by `a2`: `2` / `3` begin / end a renderer pause
+/// (`ret = 1`: held), `4` submits one migration batch (`a0` = pointer to `u64[2 * a1]` `(start, len)`
+/// pairs, `a3` = class: `0` demote to `Kind::GttWriteCombined`, `1` compact into denser VRAM chunks;
+/// one DMA command buffer, no wait; `ret` = bytes it copies), `5` completes the class's batch (`a3`):
+/// waits its one fence, rebinds and retires per range; `ret` = bytes moved. Negative on error. The
+/// caller holds the pause across `4` and runs `4` then `5` inside an active
+/// `title_memory_remapping()` / `migrate_freeze` fence.
 pub const OP_UMEM_MIGRATE: u32 = 35;
 /// Entries of vkback-unix's call table (every call above).
 pub const LIVE_OP_COUNT: usize = OP_UMEM_MIGRATE as usize + 1;
