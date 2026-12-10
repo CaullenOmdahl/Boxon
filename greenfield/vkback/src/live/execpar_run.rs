@@ -135,6 +135,7 @@ impl Live {
             let s = &mut self.be.sync.sync_stats;
             s.epochs += out.sync.epochs; s.barriers += out.sync.barriers;
             s.title_barriers += out.sync.title_barriers; s.title_barriers_skipped += out.sync.title_barriers_skipped;
+            s.war_barriers += out.sync.war_barriers;
             s.title_syncs += out.sync.title_syncs; s.copy_barriers += out.sync.copy_barriers;
             s.merged_draws += out.sync.merged_draws; s.attachment_barriers += out.sync.attachment_barriers;
             s.narrow_barriers += out.sync.narrow_barriers; s.ops += out.sync.ops;

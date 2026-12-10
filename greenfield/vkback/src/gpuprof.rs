@@ -417,7 +417,7 @@ impl VulkanBackend {
         let s0 = &self.prof_tags.census.sync_start;
         let s1 = &self.sync.sync_stats;
         out.push(format!(
-            "gpuprof sync_frame: ops={} epochs={} conflict_epochs={} skipped_prologues={} merged_draws={} barriers={} (narrow={} title={} skipped={} att={} copy={}) syncs={} clamps={} prologues={}",
+            "gpuprof sync_frame: ops={} epochs={} conflict_epochs={} skipped_prologues={} merged_draws={} barriers={} (narrow={} war={} title={} skipped={} att={} copy={}) syncs={} clamps={} prologues={}",
             s1.ops.saturating_sub(s0.ops),
             s1.epochs.saturating_sub(s0.epochs),
             s1.conflict_epochs.saturating_sub(s0.conflict_epochs),
@@ -425,6 +425,7 @@ impl VulkanBackend {
             s1.merged_draws.saturating_sub(s0.merged_draws),
             s1.barriers.saturating_sub(s0.barriers),
             s1.narrow_barriers.saturating_sub(s0.narrow_barriers),
+            s1.war_barriers.saturating_sub(s0.war_barriers),
             s1.title_barriers.saturating_sub(s0.title_barriers),
             s1.title_barriers_skipped.saturating_sub(s0.title_barriers_skipped),
             s1.attachment_barriers.saturating_sub(s0.attachment_barriers),

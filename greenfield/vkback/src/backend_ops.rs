@@ -148,8 +148,7 @@ impl Backend for VulkanBackend {
         // D3D12 states: these bits are write states; any other non-zero state only reads.
         const WRITES: u32 = 0x4 | 0x8 | 0x10 | 0x100 | 0x400 | 0x1000;
         let read_only = |s: u32| s != 0 && s & WRITES == 0;
-        static SKIP_RR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let skip_rr = *SKIP_RR.get_or_init(|| crate::envc!("VKB_SYNC").map_or(true, |v| v != "title-all"));
+        let skip_rr = crate::sync::skip_rr_enabled();
         let needed = b.iter().any(|x| match *x {
             // A split barrier's BEGIN_ONLY half needs no synchronisation; its END_ONLY half does.
             B::Transition { flags, .. } if flags & 1 != 0 && skip_rr => false,
@@ -163,20 +162,22 @@ impl Backend for VulkanBackend {
         }
         if needed {
             self.sync.need_barrier = true;
+            self.sync.war_barrier = None;
         } else {
             self.sync.sync_stats.title_barriers_skipped += 1;
         }
     }
     fn barrier_groups(&mut self, g: &[frame::d3d::BarrierGroup]) {
-        self.sync.need_barrier = true;
-        self.sync.sync_stats.title_barriers += 1;
         if self.marks_on {
             self.prof_tags.census.barrier_groups += 1;
             self.prof_tags.record_barrier_groups(g);
         }
+        let need = crate::sync::classify_ebarrier_groups(g);
+        self.apply_ebarrier_need(need);
     }
     fn sync(&mut self, _a: u32, _b: u32, _c: u64, _d: u64) {
         self.sync.need_barrier = true;
+        self.sync.war_barrier = None;
         self.sync.sync_stats.title_syncs += 1;
         if self.marks_on {
             self.prof_tags.census.barrier_sync += 1;
@@ -669,6 +670,7 @@ impl Backend for VulkanBackend {
             // and `pending` already hold the exact writes since the last barrier; mark a
             // barrier point for the first op of the list so it emits a narrow barrier (or skips if empty).
             self.sync.need_barrier = true;
+            self.sync.war_barrier = None;
         }
     }
     fn end_list(&mut self, _list: Id) {
@@ -779,5 +781,33 @@ impl Backend for VulkanBackend {
 
     fn dispatch(&mut self, x: u32, y: u32, z: u32) {
         self.dispatch_call(Some((x, y, z)), None);
+    }
+}
+
+impl VulkanBackend {
+    /// Applies a pre-classified D3D12 Enhanced Barrier batch requirement on the live replay
+    /// path, eliding pure read-to-read / `SYNC_NONE` batches and narrowing WAR-only batches to
+    /// an execution-only barrier unless `VKB_SYNC=title-all` is set (#227).
+    pub(crate) fn apply_ebarrier_need(&mut self, need: crate::sync::EBarrierNeed) {
+        self.sync.sync_stats.title_barriers += 1;
+        if !crate::sync::skip_rr_enabled() {
+            self.sync.need_barrier = true;
+            self.sync.war_barrier = None;
+            return;
+        }
+        match need {
+            crate::sync::EBarrierNeed::None => {
+                self.sync.sync_stats.title_barriers_skipped += 1;
+            }
+            crate::sync::EBarrierNeed::WarOnly { src, dst } => {
+                if !self.sync.need_barrier {
+                    crate::sync::merge_war(&mut self.sync.war_barrier, src, dst);
+                }
+            }
+            crate::sync::EBarrierNeed::Memory => {
+                self.sync.need_barrier = true;
+                self.sync.war_barrier = None;
+            }
+        }
     }
 }

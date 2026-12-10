@@ -105,6 +105,7 @@ struct SyncDelta {
     barriers: u64,
     title_barriers: u64,
     title_barriers_skipped: u64,
+    war_barriers: u64,
     title_syncs: u64,
     copy_barriers: u64,
     merged_draws: u64,
@@ -369,8 +370,7 @@ fn debug_env_active() -> bool {
 }
 
 fn skip_rr_setting() -> bool {
-    static SKIP_RR: OnceLock<bool> = OnceLock::new();
-    *SKIP_RR.get_or_init(|| crate::envc!("VKB_SYNC").map_or(true, |v| v != "title-all"))
+    crate::sync::skip_rr_enabled()
 }
 
 impl Live {

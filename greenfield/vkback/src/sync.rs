@@ -54,6 +54,204 @@ pub(crate) fn classify_ebarrier_item(sync: [u32; 2], access: [u32; 2]) -> EBarri
     }
 }
 
+/// Whole-call requirement derived from a D3D12 Enhanced Barrier `BarrierGroupsFull` batch (#227).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EBarrierNeed {
+    /// Only `SYNC_NONE` and/or `ReadToRead` transitions: no GPU barrier needed when skipping RR.
+    None,
+    /// No `WriteBefore` items, at least one write-after-read transition: execution-only barrier.
+    WarOnly {
+        src: vk::PipelineStageFlags2,
+        dst: vk::PipelineStageFlags2,
+    },
+    /// At least one `WriteBefore` item (or truncated/unknown group): full epoch memory barrier.
+    Memory,
+}
+
+/// Returns `true` when read-to-read / execution-only barrier elision is enabled (`VKB_SYNC != "title-all"`).
+#[inline]
+pub(crate) fn skip_rr_enabled() -> bool {
+    static SKIP_RR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SKIP_RR.get_or_init(|| crate::envc!("VKB_SYNC").map_or(true, |v| v != "title-all"))
+}
+
+/// Maps `D3D12_BARRIER_SYNC` stage bits to `VkPipelineStageFlags2` (#227).
+/// Unknown/unmapped non-zero bits (including `SPLIT = 0x8000_0000`) conservatively include `ALL_COMMANDS`.
+#[inline]
+pub(crate) fn d3d12_sync_to_vk(sync: u32) -> vk::PipelineStageFlags2 {
+    if sync == 0 {
+        return vk::PipelineStageFlags2::ALL_COMMANDS;
+    }
+    const KNOWN_MASK: u32 = 0x0000_FFFF | 0x0080_0000 | 0x0100_0000;
+    let mut out = vk::PipelineStageFlags2::NONE;
+    if sync & 0x1 != 0 {
+        out |= vk::PipelineStageFlags2::ALL_COMMANDS;
+    }
+    if sync & 0x2 != 0 {
+        out |= vk::PipelineStageFlags2::ALL_GRAPHICS;
+    }
+    if sync & 0x4 != 0 {
+        out |= vk::PipelineStageFlags2::INDEX_INPUT;
+    }
+    if sync & 0x8 != 0 {
+        out |= vk::PipelineStageFlags2::VERTEX_SHADER
+            | vk::PipelineStageFlags2::TASK_SHADER_EXT
+            | vk::PipelineStageFlags2::MESH_SHADER_EXT;
+    }
+    if sync & 0x10 != 0 {
+        out |= vk::PipelineStageFlags2::FRAGMENT_SHADER;
+    }
+    if sync & 0x20 != 0 {
+        out |= vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+            | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS;
+    }
+    if sync & 0x40 != 0 {
+        out |= vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT;
+    }
+    if sync & 0x80 != 0 {
+        out |= vk::PipelineStageFlags2::COMPUTE_SHADER;
+    }
+    if sync & 0x100 != 0 {
+        out |= vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::ALL_GRAPHICS;
+    }
+    if sync & 0x200 != 0 {
+        out |= vk::PipelineStageFlags2::ALL_TRANSFER;
+    }
+    if sync & 0x400 != 0 {
+        out |= vk::PipelineStageFlags2::RESOLVE
+            | vk::PipelineStageFlags2::ALL_TRANSFER
+            | vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT;
+    }
+    if sync & 0x800 != 0 {
+        out |= vk::PipelineStageFlags2::DRAW_INDIRECT;
+    }
+    if sync & 0x1000 != 0 {
+        out |= vk::PipelineStageFlags2::ALL_GRAPHICS | vk::PipelineStageFlags2::COMPUTE_SHADER;
+    }
+    if sync & 0x2000 != 0 {
+        out |= vk::PipelineStageFlags2::VERTEX_SHADER
+            | vk::PipelineStageFlags2::TASK_SHADER_EXT
+            | vk::PipelineStageFlags2::MESH_SHADER_EXT
+            | vk::PipelineStageFlags2::COMPUTE_SHADER;
+    }
+    if sync & 0x4000 != 0 {
+        out |= vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR
+            | vk::PipelineStageFlags2::ALL_TRANSFER;
+    }
+    if sync & 0x8000 != 0 {
+        out |= vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::ALL_TRANSFER;
+    }
+    if sync & 0x0080_0000 != 0 {
+        out |= vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR
+            | vk::PipelineStageFlags2::COMPUTE_SHADER;
+    }
+    if sync & 0x0100_0000 != 0 {
+        out |= vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_COPY_KHR
+            | vk::PipelineStageFlags2::ALL_TRANSFER;
+    }
+    if (sync & !KNOWN_MASK) != 0 || out.is_empty() {
+        out |= vk::PipelineStageFlags2::ALL_COMMANDS;
+    }
+    out
+}
+
+/// Folds one Enhanced Barrier item's `(sync, access)` pair into an accumulated [`EBarrierNeed`] (#227).
+#[inline]
+pub(crate) fn merge_ebarrier_need(
+    acc: EBarrierNeed,
+    sync: [u32; 2],
+    access: [u32; 2],
+) -> EBarrierNeed {
+    if acc == EBarrierNeed::Memory {
+        return EBarrierNeed::Memory;
+    }
+    match classify_ebarrier_item(sync, access) {
+        EBarrierItemKind::SyncNone | EBarrierItemKind::ReadToRead => acc,
+        EBarrierItemKind::WriteBefore => EBarrierNeed::Memory,
+        EBarrierItemKind::WarOnly => {
+            let s = d3d12_sync_to_vk(sync[0]);
+            let d = d3d12_sync_to_vk(sync[1]);
+            match acc {
+                EBarrierNeed::None => EBarrierNeed::WarOnly { src: s, dst: d },
+                EBarrierNeed::WarOnly { src, dst } => {
+                    EBarrierNeed::WarOnly { src: src | s, dst: dst | d }
+                }
+                EBarrierNeed::Memory => EBarrierNeed::Memory,
+            }
+        }
+    }
+}
+
+/// Classifies a decoded slice of [`frame::d3d::BarrierGroup`]s (#227).
+/// Returns [`EBarrierNeed::Memory`] for an empty slice (conservative fallback).
+pub(crate) fn classify_ebarrier_groups(groups: &[frame::d3d::BarrierGroup]) -> EBarrierNeed {
+    if groups.is_empty() {
+        return EBarrierNeed::Memory;
+    }
+    let mut need = EBarrierNeed::None;
+    for g in groups {
+        for b in &g.barriers {
+            let (sync, access) = match *b {
+                frame::d3d::GroupBarrier::Global { sync, access } => (sync, access),
+                frame::d3d::GroupBarrier::Texture { sync, access, .. } => (sync, access),
+                frame::d3d::GroupBarrier::Buffer { sync, access, .. } => (sync, access),
+            };
+            need = merge_ebarrier_need(need, sync, access);
+            if need == EBarrierNeed::Memory {
+                return EBarrierNeed::Memory;
+            }
+        }
+    }
+    need
+}
+
+/// Zero-allocation classifier over raw `Entry::BarrierGroupsFull` wire bytes (#227).
+pub(crate) fn classify_ebarrier_groups_raw(args: &[u8]) -> EBarrierNeed {
+    let mut a = frame::rd::Rd::new(args);
+    let count = a.u32();
+    let groups = a.bytes().unwrap_or(&[]);
+    let n = (groups.len() / 16).min(count as usize);
+    if count == 0 {
+        return EBarrierNeed::None;
+    }
+    if n < count as usize {
+        return EBarrierNeed::Memory;
+    }
+    let mut need = EBarrierNeed::None;
+    for gi in 0..n {
+        let kind = frame::rd::u32_at(groups, gi * 16);
+        let b = a.bytes().unwrap_or(&[]);
+        let Some(&stride) = frame::d3d::GroupBarrier::SIZES.get(kind as usize) else {
+            return EBarrierNeed::Memory;
+        };
+        for chunk in b.chunks_exact(stride) {
+            let sync = [frame::rd::u32_at(chunk, 0), frame::rd::u32_at(chunk, 4)];
+            let access = [frame::rd::u32_at(chunk, 8), frame::rd::u32_at(chunk, 12)];
+            need = merge_ebarrier_need(need, sync, access);
+            if need == EBarrierNeed::Memory {
+                return EBarrierNeed::Memory;
+            }
+        }
+    }
+    need
+}
+
+/// Combines a pending WAR execution-barrier stage pair into `slot` (#227).
+#[inline]
+pub(crate) fn merge_war(
+    slot: &mut Option<(vk::PipelineStageFlags2, vk::PipelineStageFlags2)>,
+    src: vk::PipelineStageFlags2,
+    dst: vk::PipelineStageFlags2,
+) {
+    match slot {
+        Some((s, d)) => {
+            *s |= src;
+            *d |= dst;
+        }
+        None => *slot = Some((src, dst)),
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SyncScopes {
     /// Writes visible to `COMPUTE_SHADER`, deferred for `ALL_GRAPHICS` and `ALL_COMMANDS`.
@@ -211,6 +409,8 @@ impl VulkanBackend {
         // A barrier point (or a descriptor conflict) starts a new epoch; its prologue holds the barrier,
         // the epoch's descriptor copies and its indirect-argument clamps.
         if self.sync.conflict || self.sync.need_barrier {
+            // INVARIANT (#227): A full epoch barrier subsumes any pending WAR-only execution barrier.
+            self.sync.war_barrier = None;
             if self.sync.conflict && !self.sync.need_barrier {
                 self.sync.sync_stats.conflict_epochs += 1;
             }
@@ -222,6 +422,20 @@ impl VulkanBackend {
             } else {
                 cb = self.flush_epoch(cb);
             }
+        } else if let Some((src, dst)) = self.sync.war_barrier.take() {
+            // INVARIANT (#227): Close any open indirect clamp prologue before a WAR execution
+            // barrier so later indirect argument clamps cannot hoist ahead of earlier reads.
+            self.close_clamps();
+            self.end_pass(cb);
+            self.emit_narrow_barrier(
+                cb,
+                vk::MemoryBarrier2::default()
+                    .src_stage_mask(src)
+                    .src_access_mask(vk::AccessFlags2::NONE)
+                    .dst_stage_mask(dst)
+                    .dst_access_mask(vk::AccessFlags2::NONE),
+            );
+            self.sync.sync_stats.war_barriers += 1;
         }
         let mut b = None;
         // INVARIANT (#196): `INDIRECT_CLASS` runs the compute clamp prologue before issuing the
@@ -412,6 +626,7 @@ impl VulkanBackend {
         self.sync.epoch_reads.clear();
         self.sync.att_written.clear();
         self.sync.need_barrier = false;
+        self.sync.war_barrier = None;
     }
 
     pub(crate) fn pro_uav_overlaps(&self, base: u64, arg_size: u64, count: Option<(u64, u64)>) -> bool {
@@ -679,5 +894,167 @@ mod tests {
         let (b_tr, _) = pending.step_for(&mut since_tr, vk::PipelineStageFlags2::ALL_TRANSFER);
         assert_eq!(b_tr.dst_stage_mask, vk::PipelineStageFlags2::ALL_TRANSFER);
         assert!(b_tr.dst_access_mask.contains(vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE));
+    }
+
+    fn push_wire_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+        out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(bytes);
+    }
+
+    fn encode_barrier_groups_wire(groups: &[frame::d3d::BarrierGroup]) -> Vec<u8> {
+        let mut meta = Vec::new();
+        for g in groups {
+            meta.extend_from_slice(&g.kind.to_le_bytes());
+            meta.extend_from_slice(&(g.barriers.len() as u32).to_le_bytes());
+            meta.extend_from_slice(&0u64.to_le_bytes());
+        }
+        let mut args = Vec::new();
+        args.extend_from_slice(&(groups.len() as u32).to_le_bytes());
+        push_wire_bytes(&mut args, &meta);
+        for g in groups {
+            let mut blob = Vec::new();
+            for b in &g.barriers {
+                match *b {
+                    frame::d3d::GroupBarrier::Global { sync, access } => {
+                        blob.extend_from_slice(&sync[0].to_le_bytes());
+                        blob.extend_from_slice(&sync[1].to_le_bytes());
+                        blob.extend_from_slice(&access[0].to_le_bytes());
+                        blob.extend_from_slice(&access[1].to_le_bytes());
+                    }
+                    frame::d3d::GroupBarrier::Texture { sync, access, layout, resource, subresources } => {
+                        let mut rec = [0u8; 64];
+                        rec[0..4].copy_from_slice(&sync[0].to_le_bytes());
+                        rec[4..8].copy_from_slice(&sync[1].to_le_bytes());
+                        rec[8..12].copy_from_slice(&access[0].to_le_bytes());
+                        rec[12..16].copy_from_slice(&access[1].to_le_bytes());
+                        rec[16..20].copy_from_slice(&layout[0].to_le_bytes());
+                        rec[20..24].copy_from_slice(&layout[1].to_le_bytes());
+                        rec[24..32].copy_from_slice(&resource.to_le_bytes());
+                        for (idx, s) in subresources.iter().enumerate() {
+                            rec[32 + idx * 4..36 + idx * 4].copy_from_slice(&s.to_le_bytes());
+                        }
+                        blob.extend_from_slice(&rec);
+                    }
+                    frame::d3d::GroupBarrier::Buffer { sync, access, resource, offset, size } => {
+                        let mut rec = [0u8; 40];
+                        rec[0..4].copy_from_slice(&sync[0].to_le_bytes());
+                        rec[4..8].copy_from_slice(&sync[1].to_le_bytes());
+                        rec[8..12].copy_from_slice(&access[0].to_le_bytes());
+                        rec[12..16].copy_from_slice(&access[1].to_le_bytes());
+                        rec[16..24].copy_from_slice(&resource.to_le_bytes());
+                        rec[24..32].copy_from_slice(&offset.to_le_bytes());
+                        rec[32..40].copy_from_slice(&size.to_le_bytes());
+                        blob.extend_from_slice(&rec);
+                    }
+                }
+            }
+            push_wire_bytes(&mut args, &blob);
+        }
+        args
+    }
+
+    #[test]
+    fn classify_ebarrier_raw_matches_decoded_and_handles_edge_cases() {
+        use frame::d3d::{BarrierGroup, GroupBarrier};
+
+        // 1. SyncNone + ReadToRead -> None
+        let g_none = vec![
+            BarrierGroup {
+                kind: 1,
+                barriers: vec![GroupBarrier::Texture {
+                    resource: 1,
+                    sync: [0, 0x1000],
+                    access: [EBARRIER_NO_ACCESS, 0x10],
+                    layout: [0, 3],
+                    subresources: [0; 6],
+                }],
+            },
+            BarrierGroup {
+                kind: 2,
+                barriers: vec![GroupBarrier::Buffer {
+                    resource: 2,
+                    sync: [0x1000, 0x200],
+                    access: [0x80, 0x800],
+                    offset: 0,
+                    size: 64,
+                }],
+            },
+        ];
+        assert_eq!(classify_ebarrier_groups(&g_none), EBarrierNeed::None);
+        assert_eq!(classify_ebarrier_groups_raw(&encode_barrier_groups_wire(&g_none)), EBarrierNeed::None);
+
+        // 2. WarOnly + SyncNone -> WarOnly with combined stages
+        let g_war = vec![
+            BarrierGroup {
+                kind: 0,
+                barriers: vec![GroupBarrier::Global { sync: [0, 0x80], access: [0, 0x10] }],
+            },
+            BarrierGroup {
+                kind: 2,
+                barriers: vec![GroupBarrier::Buffer {
+                    resource: 3,
+                    sync: [0x10, 0x80],
+                    access: [0x80, 0x10],
+                    offset: 0,
+                    size: 64,
+                }],
+            },
+        ];
+        let expected_war = EBarrierNeed::WarOnly {
+            src: vk::PipelineStageFlags2::FRAGMENT_SHADER,
+            dst: vk::PipelineStageFlags2::COMPUTE_SHADER,
+        };
+        assert_eq!(classify_ebarrier_groups(&g_war), expected_war);
+        assert_eq!(classify_ebarrier_groups_raw(&encode_barrier_groups_wire(&g_war)), expected_war);
+
+        // 3. WarOnly + WriteBefore -> Memory
+        let mut g_mixed = g_war;
+        g_mixed.push(BarrierGroup {
+            kind: 2,
+            barriers: vec![GroupBarrier::Buffer {
+                resource: 4,
+                sync: [0x80, 0x1000],
+                access: [0x10, 0x80],
+                offset: 0,
+                size: 64,
+            }],
+        });
+        assert_eq!(classify_ebarrier_groups(&g_mixed), EBarrierNeed::Memory);
+        assert_eq!(classify_ebarrier_groups_raw(&encode_barrier_groups_wire(&g_mixed)), EBarrierNeed::Memory);
+
+        // 4. COMMON (0x0) with non-zero sync -> conservative Memory
+        let g_common = vec![BarrierGroup {
+            kind: 1,
+            barriers: vec![GroupBarrier::Texture {
+                resource: 5,
+                sync: [0x80, 0x1000],
+                access: [0, 0x80],
+                layout: [0, 1],
+                subresources: [0; 6],
+            }],
+        }];
+        assert_eq!(classify_ebarrier_groups(&g_common), EBarrierNeed::Memory);
+        assert_eq!(classify_ebarrier_groups_raw(&encode_barrier_groups_wire(&g_common)), EBarrierNeed::Memory);
+
+        // 5. Truncated count/wire bytes or unknown group kind -> conservative Memory
+        let mut trunc = Vec::new();
+        trunc.extend_from_slice(&2u32.to_le_bytes()); // claims 2 groups, provides 0
+        push_wire_bytes(&mut trunc, &[]);
+        assert_eq!(classify_ebarrier_groups_raw(&trunc), EBarrierNeed::Memory);
+
+        let unknown_kind = vec![BarrierGroup { kind: 99, barriers: vec![] }];
+        assert_eq!(classify_ebarrier_groups_raw(&encode_barrier_groups_wire(&unknown_kind)), EBarrierNeed::Memory);
+    }
+
+    #[test]
+    fn d3d12_sync_to_vk_maps_known_bits_and_falls_back_on_unknown() {
+        assert_eq!(d3d12_sync_to_vk(0x80), vk::PipelineStageFlags2::COMPUTE_SHADER);
+        assert_eq!(
+            d3d12_sync_to_vk(0x1000),
+            vk::PipelineStageFlags2::ALL_GRAPHICS | vk::PipelineStageFlags2::COMPUTE_SHADER
+        );
+        assert_eq!(d3d12_sync_to_vk(0x200), vk::PipelineStageFlags2::ALL_TRANSFER);
+        assert!(d3d12_sync_to_vk(0x8000_0000).contains(vk::PipelineStageFlags2::ALL_COMMANDS));
+        assert!(d3d12_sync_to_vk(0x0010_0000).contains(vk::PipelineStageFlags2::ALL_COMMANDS));
     }
 }

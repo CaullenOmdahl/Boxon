@@ -354,6 +354,7 @@ pub struct SyncStats {
     pub barriers: u64,
     pub title_barriers: u64,
     pub title_barriers_skipped: u64,
+    pub war_barriers: u64,
     pub title_syncs: u64,
     pub attachment_barriers: u64,
     pub copy_barriers: u64,

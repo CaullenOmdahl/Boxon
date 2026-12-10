@@ -35,6 +35,12 @@ pub(super) trait CmdSink {
     fn marks_on(&self) -> bool {
         false
     }
+    /// Handles a fast-path `BarrierGroupsFull` call without allocating `Vec<BarrierGroup>` when
+    /// `gpuprof` census collection is inactive (#227).
+    fn barrier_groups_classified(&mut self, need: crate::sync::EBarrierNeed) {
+        let _ = need;
+        self.be_mut().barrier_groups(&[]);
+    }
     /// Ensures object `id` is created/alive in the backend at stream sequence `seq`.
     fn obj(&mut self, id: u64, seq: u64);
     /// Resolves a render-target or depth-stencil handle against the call's captured `records`.
@@ -72,6 +78,11 @@ impl CmdSink for Live {
     #[inline]
     fn marks_on(&self) -> bool {
         self.be.marks_on
+    }
+
+    #[inline]
+    fn barrier_groups_classified(&mut self, need: crate::sync::EBarrierNeed) {
+        self.be.apply_ebarrier_need(need);
     }
 
     #[inline]
@@ -454,6 +465,11 @@ pub(super) fn run_fast_call<S: CmdSink>(
             let n = (groups.len() / 16).min(count as usize);
             let collect_census = sink.marks_on();
             let mut parsed = if collect_census { Vec::with_capacity(n) } else { Vec::new() };
+            let mut need = if n < count as usize {
+                crate::sync::EBarrierNeed::Memory
+            } else {
+                crate::sync::EBarrierNeed::None
+            };
             for i in 0..n {
                 let kind = frame::rd::u32_at(groups, i * 16);
                 let b = a.bytes().unwrap_or(&[]);
@@ -465,14 +481,35 @@ pub(super) fn run_fast_call<S: CmdSink>(
                             if frame::rd::u32_at(chunk, 20) == 31 {
                                 sink.record_present_hint(resource);
                             }
+                            if !collect_census {
+                                let sync = [frame::rd::u32_at(chunk, 0), frame::rd::u32_at(chunk, 4)];
+                                let access = [frame::rd::u32_at(chunk, 8), frame::rd::u32_at(chunk, 12)];
+                                need = crate::sync::merge_ebarrier_need(need, sync, access);
+                            }
                         }
                     }
                     2 => {
                         for chunk in b.chunks_exact(40) {
                             sink.obj(frame::rd::u64_at(chunk, 16), seq);
+                            if !collect_census {
+                                let sync = [frame::rd::u32_at(chunk, 0), frame::rd::u32_at(chunk, 4)];
+                                let access = [frame::rd::u32_at(chunk, 8), frame::rd::u32_at(chunk, 12)];
+                                need = crate::sync::merge_ebarrier_need(need, sync, access);
+                            }
                         }
                     }
-                    _ => {}
+                    0 => {
+                        if !collect_census {
+                            for chunk in b.chunks_exact(16) {
+                                let sync = [frame::rd::u32_at(chunk, 0), frame::rd::u32_at(chunk, 4)];
+                                let access = [frame::rd::u32_at(chunk, 8), frame::rd::u32_at(chunk, 12)];
+                                need = crate::sync::merge_ebarrier_need(need, sync, access);
+                            }
+                        }
+                    }
+                    _ => {
+                        need = crate::sync::EBarrierNeed::Memory;
+                    }
                 }
                 if collect_census {
                     parsed.push(frame::d3d::BarrierGroup {
@@ -481,7 +518,13 @@ pub(super) fn run_fast_call<S: CmdSink>(
                     });
                 }
             }
-            sink.be_mut().barrier_groups(&parsed);
+            // INVARIANT (#227): When `marks_on` is false, classify zero-alloc directly into
+            // `apply_ebarrier_need`; otherwise preserve full parsed `BarrierGroup`s for census.
+            if collect_census {
+                sink.be_mut().barrier_groups(&parsed);
+            } else {
+                sink.barrier_groups_classified(need);
+            }
         }
         Entry::ListResetX | Entry::CopyResourceX | Entry::CopyTextureRegionX => {}
         Entry::Sync => sink.be_mut().sync(a.u32(), a.u32(), a.u64(), a.u64()),

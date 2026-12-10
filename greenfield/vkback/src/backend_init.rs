@@ -203,6 +203,7 @@ impl VulkanBackend {
                     precise: crate::envc!("VKB_SYNC_OPS").is_err() && crate::envc!("VKB_SYNC").map_or(true, |v| v != "global"),
                     direct: false,
                     need_barrier: false,
+                    war_barrier: None,
                     after_barrier: false,
                     att_written: HashSet::new(),
                     clear_att: None,

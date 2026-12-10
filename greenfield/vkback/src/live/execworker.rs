@@ -32,6 +32,7 @@ struct WorkerCtx<'a, 'b> {
     cached_buf: [(u64, Option<(u64, u64)>); 2],
     att_written: &'b mut HashSet<u64>,
     need_barrier: bool,
+    war_barrier: Option<(vk::PipelineStageFlags2, vk::PipelineStageFlags2)>,
     carry: SyncCarry,
     clamp_pro_idx: Option<usize>,
     ws: &'b mut WorkerScratch,
@@ -211,8 +212,23 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
             self.need_barrier = true;
         }
         if self.need_barrier {
+            // INVARIANT (#227): Full epoch barrier subsumes any pending WAR-only execution barrier.
+            self.war_barrier = None;
             self.end_pass();
             self.inline_epoch(class);
+        } else if let Some((src, dst)) = self.war_barrier.take() {
+            // INVARIANT (#227): Close open indirect clamps before a WAR execution barrier so later
+            // indirect argument clamps cannot hoist ahead of earlier reads.
+            self.close_clamps();
+            self.end_pass();
+            self.emit_narrow_barrier(
+                vk::MemoryBarrier2::default()
+                    .src_stage_mask(src)
+                    .src_access_mask(vk::AccessFlags2::NONE)
+                    .dst_stage_mask(dst)
+                    .dst_access_mask(vk::AccessFlags2::NONE),
+            );
+            self.out.sync.war_barriers += 1;
         }
         let mut pending_b = None;
         match class {
@@ -636,6 +652,7 @@ pub(super) fn record_one_list(
         cached_buf: [(u64::MAX, None); 2],
         att_written,
         need_barrier: true,
+        war_barrier: None,
         carry: spec.entry_sync,
         clamp_pro_idx: None,
         ws,
@@ -826,16 +843,43 @@ pub(super) fn record_one_list(
                 w.out.sync.title_barriers += 1;
                 if b.chunks_exact(ResBarrier::SIZE).any(|chunk| barrier_needed_one(ResBarrier::parse_one(chunk), snap.skip_rr)) {
                     w.need_barrier = true;
+                    w.war_barrier = None;
                 } else {
                     w.out.sync.title_barriers_skipped += 1;
                 }
             }
-            Entry::BarrierGroups | Entry::BarrierGroupsFull => {
+            Entry::BarrierGroups => {
                 w.need_barrier = true;
+                w.war_barrier = None;
                 w.out.sync.title_barriers += 1;
+            }
+            Entry::BarrierGroupsFull => {
+                // INVARIANT (#227): Classify raw wire groups with zero heap allocation identically
+                // to `cmdstream.rs::Entry::BarrierGroupsFull` + `liststage.rs`.
+                w.out.sync.title_barriers += 1;
+                if !snap.skip_rr {
+                    w.need_barrier = true;
+                    w.war_barrier = None;
+                } else {
+                    match crate::sync::classify_ebarrier_groups_raw(super::liststage::args_of(spec.args_buf, c)) {
+                        crate::sync::EBarrierNeed::None => {
+                            w.out.sync.title_barriers_skipped += 1;
+                        }
+                        crate::sync::EBarrierNeed::WarOnly { src, dst } => {
+                            if !w.need_barrier {
+                                crate::sync::merge_war(&mut w.war_barrier, src, dst);
+                            }
+                        }
+                        crate::sync::EBarrierNeed::Memory => {
+                            w.need_barrier = true;
+                            w.war_barrier = None;
+                        }
+                    }
+                }
             }
             Entry::Sync => {
                 w.need_barrier = true;
+                w.war_barrier = None;
                 w.out.sync.title_syncs += 1;
             }
             Entry::ClearRtv => {
@@ -1037,6 +1081,7 @@ mod tests {
                 cached_buf: [(u64::MAX, None); 2],
                 att_written: &mut att_set,
                 need_barrier: true,
+                war_barrier: None,
                 carry: worker_carry,
                 clamp_pro_idx: None,
                 ws: &mut ws,
@@ -1132,6 +1177,7 @@ mod tests {
             cached_buf: [(u64::MAX, None); 2],
             att_written: &mut att_set,
             need_barrier: true,
+            war_barrier: None,
             carry: SyncCarry::default(),
             clamp_pro_idx: None,
             ws: &mut ws,
@@ -1268,6 +1314,7 @@ mod tests {
             cached_buf: [(u64::MAX, None); 2],
             att_written: &mut att_set,
             need_barrier: true,
+            war_barrier: None,
             carry: SyncCarry::default(),
             clamp_pro_idx: None,
             ws: &mut ws,

@@ -470,6 +470,11 @@ impl OpenList {
                 let groups = a.bytes().unwrap_or(&[]);
                 let n = (groups.len() / 16).min(count as usize);
                 let mut has_31 = false;
+                let mut need = if n < count as usize {
+                    crate::sync::EBarrierNeed::Memory
+                } else {
+                    crate::sync::EBarrierNeed::None
+                };
                 for gi in 0..n {
                     let kind = frame::rd::u32_at(groups, gi * 16);
                     let b = a.bytes().unwrap_or(&[]);
@@ -480,20 +485,45 @@ impl OpenList {
                                 if frame::rd::u32_at(chunk, 20) == 31 {
                                     has_31 = true;
                                 }
+                                let sync = [frame::rd::u32_at(chunk, 0), frame::rd::u32_at(chunk, 4)];
+                                let access = [frame::rd::u32_at(chunk, 8), frame::rd::u32_at(chunk, 12)];
+                                need = crate::sync::merge_ebarrier_need(need, sync, access);
                             }
                         }
                         2 => {
                             for chunk in b.chunks_exact(40) {
                                 add_obj(&mut cl.objs, frame::rd::u64_at(chunk, 16), seq);
+                                let sync = [frame::rd::u32_at(chunk, 0), frame::rd::u32_at(chunk, 4)];
+                                let access = [frame::rd::u32_at(chunk, 8), frame::rd::u32_at(chunk, 12)];
+                                need = crate::sync::merge_ebarrier_need(need, sync, access);
                             }
                         }
-                        _ => {}
+                        0 => {
+                            for chunk in b.chunks_exact(16) {
+                                let sync = [frame::rd::u32_at(chunk, 0), frame::rd::u32_at(chunk, 4)];
+                                let access = [frame::rd::u32_at(chunk, 8), frame::rd::u32_at(chunk, 12)];
+                                need = crate::sync::merge_ebarrier_need(need, sync, access);
+                            }
+                        }
+                        _ => {
+                            need = crate::sync::EBarrierNeed::Memory;
+                        }
                     }
                 }
                 if has_31 {
                     cl.special_calls.push(cidx);
                 }
-                push_sync(&mut cl.sync_steps, SyncStep::BarrierAlways);
+                // INVARIANT (#227): Only `EBarrierNeed::Memory` starts a full epoch barrier when
+                // `skip_rr` is active (`None` and `WarOnly` preserve Stage 1 `since`/`pending` to
+                // match `execworker.rs`), while `VKB_SYNC=title-all` treats `BarrierRrOnly` as full.
+                match need {
+                    crate::sync::EBarrierNeed::Memory => push_sync(&mut cl.sync_steps, SyncStep::BarrierAlways),
+                    crate::sync::EBarrierNeed::None | crate::sync::EBarrierNeed::WarOnly { .. } => {
+                        if n > 0 {
+                            push_sync(&mut cl.sync_steps, SyncStep::BarrierRrOnly);
+                        }
+                    }
+                }
             }
             Entry::Sync => push_sync(&mut cl.sync_steps, SyncStep::BarrierAlways),
             Entry::Targets => {

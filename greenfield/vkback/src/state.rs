@@ -178,6 +178,7 @@ pub struct SyncState {
     pub(crate) precise: bool,
     pub(crate) direct: bool,
     pub(crate) need_barrier: bool,
+    pub(crate) war_barrier: Option<(vk::PipelineStageFlags2, vk::PipelineStageFlags2)>,
     pub(crate) after_barrier: bool,
     pub(crate) att_written: HashSet<u64>,
     pub(crate) clear_att: Option<u64>,
