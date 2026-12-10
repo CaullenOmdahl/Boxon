@@ -1235,6 +1235,17 @@ mod tests {
     /// new one.
     #[test]
     fn a_kill_at_any_step_leaves_old_or_new() {
+        // INVARIANT (#242): tools/ci-local.sh runs every listed test in its own Wine process and
+        // no longer filters this one out, so the test skips itself: under Wine `child.kill()`
+        // never returns and the run would hang until the per-test timeout.
+        #[cfg(windows)]
+        let wine = crate::modules::vk_hle::xmem::on_wine();
+        #[cfg(not(windows))]
+        let wine = false;
+        if wine {
+            println!("SKIPPED: under Wine child.kill() never returns (#242)");
+            return;
+        }
         let new = Some(("two".into(), vec![("a".into(), "new a".into()), ("c".into(), "new c".into())]));
         for (op, after) in [("update", new), ("delete", None)] {
             let mut seen = (0, 0);

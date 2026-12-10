@@ -154,6 +154,14 @@ BOXON_BACKEND=vulkan boxon.exe run <path/to/target.exe> --execute --console seri
 - **GPU Selection:** `BOXON_GPU=pci:0000:03:00.0` or `[gpu] device` in `boxon.toml`; run `boxon config` to inspect detected GPUs ([docs/gpu-selection.md](docs/gpu-selection.md)).
 - **Controls & Overlay:** XInput / DualSense controllers, keyboard fallback (`WASD`/`IJKL`, `Enter`/`O`, `Alt+Enter`/`F11` fullscreen), and **`F10` / 250 ms `View + Menu` hold** (or `boxon-gui`) for frame limiter, resolution/shadow scale, `rt_enabled`, and VRAM presets.
 
+## Local CI & Release Builds
+
+GitHub Actions is disabled on purpose: checks and release artifacts are produced on the developer machine.
+
+- **Checks:** [`tools/ci-local.sh`](tools/ci-local.sh) is the authoritative CI. It runs clippy (Linux and Windows, default and `--all-features`), `cargo test --workspace`, the `vkback` policy test and `cargo xtask policy`, prints `PASS` / `FAIL` per step and exits non-zero when any step fails. Add `--wine-tests` to also build and run `boxon-hle`'s Windows tests under Wine: one Wine process per test in a prefix of its own, a `PASS` / `FAIL` / `TIMEOUT` / `CRASH` / `SKIP` verdict per test in `$LOG_DIR/wine-boxon-hle.summary`, failure logs in `$LOG_DIR/wine-failures/`, and cleanup that only kills the Wine processes the run started (uses the GPU, so keep it away from a benchmark sweep).
+- **Release artifacts:** [`packaging/stage-release.sh`](packaging/stage-release.sh) builds every target from the release commit (Linux apps, Windows exes via `cargo xwin`, the Vulkan runtime) and [`packaging/build-release-packages.sh`](packaging/build-release-packages.sh) packages them.
+- **Benchmarks:** [`tools/bench-scenarios.sh`](tools/bench-scenarios.sh) drives a preset sweep from a scenario manifest (see [`tools/bench-scenarios.example.json`](tools/bench-scenarios.example.json)) and warms every shader-cache key the plan needs before the first timed run; [`docs/release-benchmark-policy.md`](docs/release-benchmark-policy.md) defines the presets, protocol and release gate.
+
 ## Attribution & License
 
 **Boxon** is an independent clean-room project adapted from upstream **D3D12.X** and **direct-Vulkan / unified-memory** `GPL-3.0-or-later` work, with selected upstream PR and contributor fork fixes. See [CREDITS.md](CREDITS.md) for full attribution and [LICENSE](LICENSE) for license terms (`GPL-3.0-or-later`).

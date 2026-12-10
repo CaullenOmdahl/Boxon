@@ -28,12 +28,19 @@
 /cache/
 /out/
 
+# Local design-tool projects (editor scratch: history, blobs, db state; not repo source)
+/designs/
+
+# Runtime caches that land in the checkout
+vkd3d-proton.cache
+
 # Executables, libraries, symbols
 *.exe
 *.dll
 *.pdb
 *.lib
-tools/vk-layer-placed/libVkLayer_boxon_placed.so
+# Build artifact of the placed-resource layer (name follows the project's old/new naming)
+tools/vk-layer-placed/*.so
 *.sys
 *.obj
 *.exp
@@ -80,3 +87,4 @@ tools/vk-layer-placed/libVkLayer_boxon_placed.so
 *.swp
 Thumbs.db
 .DS_Store
+**/__pycache__/
