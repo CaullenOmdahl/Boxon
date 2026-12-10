@@ -97,6 +97,7 @@ impl DirectBufferPins {
     }
 
     /// Returns `true` if any page intersecting `[addr, addr + len)` is pinned (hard, range, or transient).
+    #[cfg(test)]
     pub(crate) fn is_range_pinned(&self, addr: u64, len: u64) -> bool {
         if !self.pages.is_empty()
             && let Some((first, last)) = Self::page_bounds_shift(addr, len, PIN_PAGE_SHIFT)
@@ -132,6 +133,38 @@ impl DirectBufferPins {
     #[allow(dead_code)]
     pub(crate) fn pinned_pages(&self) -> usize {
         self.pages.len()
+    }
+
+    /// Returns all currently pinned `(start, len)` intervals across hard/range 64 KiB pins and
+    /// active 4-frame 1 MiB transient rings (`#194`).
+    pub(crate) fn pinned_intervals(&self) -> Vec<(u64, u64)> {
+        let mut out = Vec::with_capacity(
+            self.pages.len() + self.transient_rings.iter().map(|r| r.len()).sum::<usize>(),
+        );
+        for &p in self.pages.keys() {
+            out.push((p << PIN_PAGE_SHIFT, 1u64 << PIN_PAGE_SHIFT));
+        }
+        let mut seen_transient = FxSet::default();
+        for ring in &self.transient_rings {
+            for &tp in ring {
+                if seen_transient.insert(tp) {
+                    out.push((tp << TRANSIENT_PAGE_SHIFT, 1u64 << TRANSIENT_PAGE_SHIFT));
+                }
+            }
+        }
+        out
+    }
+
+    /// Returns `true` if `[addr, addr + len)` overlaps any linear-in-place `vk::Image` hard pin
+    /// bound directly to raw chunk `VkDeviceMemory` (which must never move chunks, `#194`).
+    pub(crate) fn is_linear_image_range(&self, addr: u64, len: u64) -> bool {
+        if len == 0 || self.linear_images.is_empty() {
+            return false;
+        }
+        let end = addr.saturating_add(len);
+        self.linear_images
+            .values()
+            .any(|&(la, ll)| ll != 0 && addr < la.saturating_add(ll) && la < end)
     }
 }
 

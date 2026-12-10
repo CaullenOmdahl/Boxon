@@ -37,6 +37,8 @@ impl FreeList {
     }
 
     pub fn free_bytes(&self) -> u64 { self.ranges.iter().map(|r| r.1).sum() }
+
+    pub fn largest_free(&self) -> u64 { self.ranges.iter().map(|r| r.1).max().unwrap_or(0) }
 }
 
 #[cfg(test)]

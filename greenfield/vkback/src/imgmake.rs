@@ -86,7 +86,13 @@ impl VulkanBackend {
         let (async_buf, async_len) = self.d.async_families_buf();
         let async_fams = &async_buf[..async_len];
         let is_target = (desc.flags & 7) != 0;
-        let poolable = self.live && !is_target && !is_depth;
+        // INVARIANT (#194): Keep `is_target == false` (`streamed_block`, 64 MiB) strictly for
+        // transient streamed placed textures (`TexKey::Placed`); persistent `TexKey::Object` and
+        // non-keyed resources share the persistent `is_target == true` pool so they never pin
+        // 64 MiB streamed-texture blocks against 0% reclamation.
+        let is_persistent_pool =
+            is_target || !matches!(key, Some(frame::texture::TexKey::Placed { .. }));
+        let poolable = self.live && !is_persistent_pool && !is_depth;
         let samples = vk::SampleCountFlags::from_raw(desc.samples.max(1));
         let sharing_concurrent = !is_target && async_fams.len() > 1;
         let range = vk::ImageSubresourceRange::default()
@@ -225,12 +231,16 @@ impl VulkanBackend {
             // when physical VRAM stays above its 512 MiB safety floor.
             let reuse_vram_hole = gtt_wanted
                 && self.live
-                && !is_target
+                && !is_persistent_pool
                 && self.vram_has_safety_floor()
                 && vram_ty.is_some_and(|vty| self.arena.has_ready_fit(vty, false, req, self.done_serial));
             let gtt = (!reuse_vram_hole && gtt_wanted).then(|| self.gtt_memory_type(req.memory_type_bits)).flatten();
             let mem_ty = gtt.or(vram_ty);
-            let sub = if self.live { mem_ty.and_then(|ty| self.arena_memory(image, ty, req, is_target)) } else { None };
+            let sub = if self.live {
+                mem_ty.and_then(|ty| self.arena_memory(image, ty, req, is_persistent_pool))
+            } else {
+                None
+            };
             let mem = match sub {
                 Some((m, off, piece)) => {
                     let tb = crate::tick::Tick::now();
@@ -493,6 +503,229 @@ impl VulkanBackend {
             }
         }
         self.bump_tex_epoch();
+    }
+
+    /// Relocates up to 64 surviving streamed placed textures (<= 24 MiB per pass) out of the
+    /// sparsest `<50%`-occupied VRAM streamed-texture arena block into denser ready VRAM blocks
+    /// via GPU `vkCmdCopyImage`, timeline-gated by `arena.made` + `hold_new_keep_prev` with zero
+    /// `wait_fresh` stalls (`#194`).
+    pub(crate) fn compact_sparse_arena_block(&mut self, completed: u64) {
+        if !self.live {
+            return;
+        }
+        let (_, v_free) = self.arena.usage_where(|ty| self.device_local(ty));
+        if v_free <= (300 << 20) {
+            return;
+        }
+        let mem_types = &self.d.mem.memory_types[..self.d.mem.memory_type_count as usize];
+        let is_vram = |ty: u32| {
+            mem_types
+                .get(ty as usize)
+                .is_some_and(|t| t.property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL))
+        };
+        let Some(src_blk) = self.arena.sparsest_streamed_vram_block(
+            completed,
+            is_vram,
+            |blk| self.img_pool.pooled_bytes_in(blk),
+        ) else {
+            return;
+        };
+        for (p_img, p_piece) in self.img_pool.drain_block(src_blk) {
+            unsafe {
+                self.d.dev.destroy_image(p_img, None);
+            }
+            self.arena.free(p_piece);
+        }
+        let mut victims: Vec<(u64, Img)> = Vec::with_capacity(128);
+        let mut planned_bytes = 0u64;
+        for (&id, &img) in &self.images {
+            if victims.len() >= 128 || planned_bytes >= (48 << 20) {
+                break;
+            }
+            let Some(&piece) = self.arena_of.get(&img.image) else {
+                continue;
+            };
+            if piece.0 != src_blk
+                || img.mem != vk::DeviceMemory::null()
+                || img.depth
+                || (img.desc.flags & 7) != 0
+                || self.arena.is_fresh(img.image)
+                || self.texback.has_job(id)
+                || self.texw.dirty.contains(&id)
+            {
+                continue;
+            }
+            let slots_ok = self.img_slots.get(&id).is_none_or(|slots| {
+                slots
+                    .iter()
+                    .all(|&s| self.slot_img.get(s as usize) != Some(&id) || self.slot_addr_of(s).is_some())
+            });
+            if slots_ok {
+                victims.push((id, img));
+                planned_bytes += piece.2;
+            }
+        }
+        if victims.is_empty() {
+            return;
+        }
+        let (async_buf, async_len) = self.d.async_families_buf();
+        let async_fams = &async_buf[..async_len];
+        let mut moved = 0usize;
+        for (id, old_img) in victims {
+            let Some(pool_key) = self.img_pool.take_live_key(old_img.image) else {
+                continue;
+            };
+            let unbound = pool_key.unbound();
+            let mut ci = vk::ImageCreateInfo::default()
+                .flags(unbound.flags)
+                .image_type(unbound.image_type)
+                .format(unbound.format)
+                .extent(vk::Extent3D {
+                    width: unbound.extent[0],
+                    height: unbound.extent[1],
+                    depth: unbound.extent[2],
+                })
+                .mip_levels(unbound.mip_levels)
+                .array_layers(unbound.array_layers)
+                .samples(unbound.samples)
+                .tiling(unbound.tiling)
+                .usage(unbound.usage)
+                .initial_layout(vk::ImageLayout::UNDEFINED);
+            if unbound.sharing_concurrent && async_fams.len() > 1 {
+                ci = ci
+                    .sharing_mode(vk::SharingMode::CONCURRENT)
+                    .queue_family_indices(async_fams);
+            }
+            let (new_image, req) = if let Some(pre) = self.img_pool.take_precreated(&unbound) {
+                pre
+            } else {
+                let Ok(im) = (unsafe { self.d.dev.create_image(&ci, None) }) else {
+                    self.img_pool.track_live(old_img.image, pool_key);
+                    break;
+                };
+                let r = unsafe { self.d.dev.get_image_memory_requirements(im) };
+                (im, r)
+            };
+            let Some((dst_mem, dst_off, dst_piece)) = self.arena.alloc_existing_excluding(
+                pool_key.mem_ty,
+                false,
+                req,
+                completed,
+                src_blk,
+            ) else {
+                self.img_pool.track_live(old_img.image, pool_key);
+                unsafe {
+                    self.d.dev.destroy_image(new_image, None);
+                }
+                break;
+            };
+            if unsafe { self.d.dev.bind_image_memory(new_image, dst_mem, dst_off) }.is_err() {
+                self.img_pool.track_live(old_img.image, pool_key);
+                self.arena.free(dst_piece);
+                unsafe {
+                    self.d.dev.destroy_image(new_image, None);
+                }
+                break;
+            }
+            let aspect = aspect_of(old_img.fmt, false);
+            let sub_range = vk::ImageSubresourceRange::default()
+                .aspect_mask(aspect)
+                .level_count(vk::REMAINING_MIP_LEVELS)
+                .layer_count(vk::REMAINING_ARRAY_LAYERS);
+            let mut regions = Vec::with_capacity(unbound.mip_levels as usize);
+            for mip in 0..unbound.mip_levels {
+                let sub = vk::ImageSubresourceLayers::default()
+                    .aspect_mask(aspect)
+                    .mip_level(mip)
+                    .base_array_layer(0)
+                    .layer_count(unbound.array_layers);
+                regions.push(
+                    vk::ImageCopy::default()
+                        .src_subresource(sub)
+                        .dst_subresource(sub)
+                        .extent(vk::Extent3D {
+                            width: (unbound.extent[0] >> mip).max(1),
+                            height: (unbound.extent[1] >> mip).max(1),
+                            depth: (unbound.extent[2] >> mip).max(1),
+                        }),
+                );
+            }
+            let old_handle = old_img.image;
+            let copy_ok = self.record_setup(|d, cb| unsafe {
+                let pre = [
+                    vk::ImageMemoryBarrier2::default()
+                        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                        .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE | vk::AccessFlags2::SHADER_WRITE)
+                        .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+                        .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
+                        .old_layout(vk::ImageLayout::GENERAL)
+                        .new_layout(vk::ImageLayout::GENERAL)
+                        .image(old_handle)
+                        .subresource_range(sub_range),
+                    vk::ImageMemoryBarrier2::default()
+                        .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
+                        .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+                        .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                        .old_layout(vk::ImageLayout::UNDEFINED)
+                        .new_layout(vk::ImageLayout::GENERAL)
+                        .image(new_image)
+                        .subresource_range(sub_range),
+                ];
+                d.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&pre));
+                d.dev.cmd_copy_image(
+                    cb,
+                    old_handle,
+                    vk::ImageLayout::GENERAL,
+                    new_image,
+                    vk::ImageLayout::GENERAL,
+                    &regions,
+                );
+                let post = [vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::COPY)
+                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    .dst_access_mask(
+                        vk::AccessFlags2::SHADER_READ
+                            | vk::AccessFlags2::TRANSFER_READ
+                            | vk::AccessFlags2::TRANSFER_WRITE,
+                    )
+                    .old_layout(vk::ImageLayout::GENERAL)
+                    .new_layout(vk::ImageLayout::GENERAL)
+                    .image(new_image)
+                    .subresource_range(sub_range)];
+                d.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&post));
+            });
+            if copy_ok.is_err() {
+                self.img_pool.track_live(old_img.image, pool_key);
+                self.arena.free(dst_piece);
+                unsafe {
+                    self.d.dev.destroy_image(new_image, None);
+                }
+                break;
+            }
+            self.arena_of.insert(new_image, dst_piece);
+            self.arena.made(new_image, self.serial + 1);
+            self.img_pool.track_live(new_image, pool_key);
+            let mut new_img = old_img;
+            new_img.image = new_image;
+            self.images.insert(id, new_img);
+            if let Some(slots) = self.img_slots.get(&id).cloned() {
+                for s in slots {
+                    if self.slot_img.get(s as usize) == Some(&id)
+                        && let Some(at) = self.slot_addr_of(s)
+                    {
+                        self.uncache.push(at);
+                        self.retry_slots.push(at);
+                    }
+                }
+            }
+            let old_views = self.take_views(old_img.image);
+            self.retire_image(old_img, old_views, "streamed texture compacted out of sparse arena block (#194)");
+            moved += 1;
+        }
+        if moved > 0 {
+            self.bump_tex_epoch();
+        }
     }
 }
 

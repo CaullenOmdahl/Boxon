@@ -403,8 +403,9 @@ fn written_first(c: &Client, b: &mut Vec<u8>, take_written: bool) {
             break;
         }
     }
-    // Drain any clean placed-texture VRAM demotion batches (#194) inside an active VEH freeze.
-    const DEMOTE_CAP: usize = 8;
+    // Drain any clean placed-texture VRAM demotion / chunk-compaction batches (#194) inside an active VEH freeze.
+    const DEMOTE_CAP: usize = 16;
+    const DEMOTE_VRAM_COMPACT_FLAG: u64 = 1u64 << 63;
     let mut demote_pairs = [0u64; 2 * DEMOTE_CAP];
     let mut dcall = Call::default();
     dcall.a[0] = demote_pairs.as_mut_ptr() as u64;
@@ -417,13 +418,16 @@ fn written_first(c: &Client, b: &mut Vec<u8>, take_written: bool) {
         let _changing = crate::watch::title_memory_remapping();
         let mut saved_blocks = Vec::new();
         for i in 0..count {
-            let (s, l) = (demote_pairs[2 * i], demote_pairs[2 * i + 1]);
+            let s = demote_pairs[2 * i];
+            let l = demote_pairs[2 * i + 1] & !DEMOTE_VRAM_COMPACT_FLAG;
             saved_blocks.extend(crate::watch::migrate_freeze(s as usize, l as usize));
         }
         for i in 0..count {
+            let raw_l = demote_pairs[2 * i + 1];
             let mut mcall = Call::default();
             mcall.a[0] = demote_pairs[2 * i];
-            mcall.a[1] = demote_pairs[2 * i + 1];
+            mcall.a[1] = raw_l & !DEMOTE_VRAM_COMPACT_FLAG;
+            mcall.a[2] = u64::from((raw_l & DEMOTE_VRAM_COMPACT_FLAG) != 0);
             let _ = unsafe {
                 crate::unixgate::dispatch(c.dispatch, c.funcs, OP_UMEM_MIGRATE, (&raw mut mcall).cast())
             };

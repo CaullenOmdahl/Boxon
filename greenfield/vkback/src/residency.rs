@@ -324,6 +324,7 @@ impl VulkanBackend {
         let t0 = crate::tick::Tick::now();
         let high_pressure = self.device_local_pressure();
         let completed = self.completed_serial();
+        self.compact_sparse_arena_block(completed);
         let reclaimed = self.reclaim_arena_with_pool(completed, high_pressure);
         if reclaimed > 0 {
             self.room_at.0 = std::time::Instant::now() - std::time::Duration::from_secs(1);
@@ -336,30 +337,34 @@ impl VulkanBackend {
         if self.unnamed.is_empty() {
             return;
         }
-        let sweep_ms = if self.room_at.1 { 250u128 } else { 100u128 };
-        if self.life.sweep_at.is_some_and(|t| t.elapsed().as_millis() < sweep_ms) {
-            return;
-        }
-        self.life.sweep_at = Some(std::time::Instant::now());
         let Some((ov, og, budget)) = self.over_line() else { return };
         let pct = (budget / 100) as i64;
         let over = ov.max(og);
         let streamed_bytes = self.target_bytes.get().2;
         let streamed_cap = arena_streamed_cap_bytes_for(budget, high_pressure);
-        let soft_cap = over < -2 * pct && (self.unnamed.len() > 2048 || streamed_bytes > streamed_cap);
+        let over_streamed_cap = streamed_bytes > streamed_cap;
+        let sweep_ms = if self.room_at.1 && !over_streamed_cap { 250u128 } else { 100u128 };
+        if self.life.sweep_at.is_some_and(|t| t.elapsed().as_millis() < sweep_ms) {
+            return;
+        }
+        self.life.sweep_at = Some(std::time::Instant::now());
+        let soft_cap = over < -2 * pct && (self.unnamed.len() > 2048 || over_streamed_cap);
         if (over < -2 * pct || (budget >= (20 << 30) && over < 0)) && !soft_cap {
             self.pf("tex: let go idle (sweep)", t0);
             return;
         }
         let ms = if !soft_cap {
             if over <= 5 * pct { 5000 } else { 1500 }
+        } else if over_streamed_cap {
+            2500
         } else {
             10_000
         };
-        // INVARIANT (#195): Smooth per-sweep eviction caps (64 / 128 / 64) and hoist `now` +
-        // `bump_tex_epoch` outside the loop so idle reclaim never spikes a single Present >100 ms.
-        let max_evict = if soft_cap {
-            64
+        // INVARIANT (#195, #194): Smooth per-sweep eviction caps (256 when over `streamed_cap` so
+        // unnamed cutscene textures stay bounded near `streamed_cap` instead of growing to 3+ GiB,
+        // 128 when over VRAM line, 64 otherwise) and hoist `now` + `bump_tex_epoch` outside the loop.
+        let max_evict = if soft_cap && over_streamed_cap {
+            256
         } else if over > 0 {
             128
         } else {

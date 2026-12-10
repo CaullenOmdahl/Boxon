@@ -94,6 +94,23 @@ pub(crate) struct ImagePoolKey {
     pub(crate) mem_ty: u32,
 }
 
+impl ImagePoolKey {
+    pub(crate) fn unbound(self) -> UnboundImageKey {
+        UnboundImageKey {
+            image_type: self.image_type,
+            format: self.format,
+            extent: self.extent,
+            mip_levels: self.mip_levels,
+            array_layers: self.array_layers,
+            samples: self.samples,
+            tiling: self.tiling,
+            usage: self.usage,
+            flags: self.flags,
+            sharing_concurrent: self.sharing_concurrent,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct ParkedEntry {
     key: ImagePoolKey,

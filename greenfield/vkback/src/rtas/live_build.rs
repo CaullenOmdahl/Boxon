@@ -7,7 +7,7 @@ use ash::vk;
 use std::collections::VecDeque;
 
 const SLAB_BYTES: u64 = 64 << 20;
-const SOFT_SLABS: usize = 20;
+const SOFT_SLABS: usize = 10;
 const MAX_SLABS: usize = 32;
 const AS_ALIGN: u64 = 256;
 const DEFAULT_SCRATCH_BYTES: u64 = 64 << 20;
@@ -138,6 +138,7 @@ struct TlasSlot {
 struct TlasRing {
     slots: Vec<TlasSlot>,
     cursor: usize,
+    active_idx: usize,
 }
 
 struct PendingCompact {
@@ -277,6 +278,18 @@ impl LiveRtasState {
             .any(|r| r.slots.iter().any(|s| s.used_blas.contains(&device_address)))
     }
 
+    /// Clears `used_blas` sets on retired non-active `TlasSlot` ring entries (`idx != active_idx`
+    /// and `busy_serial <= completed_serial`) so older ring slots do not indefinitely pin BLASes (#194).
+    pub(crate) fn release_completed_tlas_pins(&mut self, completed_serial: u64) {
+        for ring in self.tlas_rings.values_mut() {
+            for (idx, slot) in ring.slots.iter_mut().enumerate() {
+                if idx != ring.active_idx && slot.busy_serial <= completed_serial && !slot.used_blas.is_empty() {
+                    slot.used_blas.clear();
+                }
+            }
+        }
+    }
+
     pub(crate) fn evict_stale_blas(
         &mut self,
         current_frame: u64,
@@ -377,9 +390,10 @@ impl LiveRtasState {
     /// Reclaims non-tail `SLAB_BYTES` slabs whose entire capacity is free and past `completed_serial`
     /// back to Vulkan so peak RTAS bursts do not permanently strand 64 MiB slabs in VRAM (#194).
     pub(crate) fn reclaim_empty_slabs(&mut self, completed_serial: u64) -> Vec<Buf> {
-        if self.slabs.len() <= 1 || !self.pending_compacts.is_empty() {
+        if self.slabs.is_empty() {
             return Vec::new();
         }
+        self.coalesce_free_ranges(completed_serial);
         let mut reclaimed = Vec::new();
         let mut i = 0;
         // Preserve `self.slabs.last()` as the active tail bump slab (never `swap_remove` the tail into index `i`).
@@ -397,6 +411,16 @@ impl LiveRtasState {
             } else {
                 i += 1;
             }
+        }
+        if let Some(tail) = self.slabs.last()
+            && self.slab_cursor > 0
+            && !self.guest_blas.values().any(|h| h.slab_buf == tail.buf)
+            && let Some(pos) = self.free_ranges.iter().position(|&(ready, buf, off, cap)| {
+                ready <= completed_serial && buf == tail.buf && off == 0 && cap >= self.slab_cursor
+            })
+        {
+            self.free_ranges.swap_remove(pos);
+            self.slab_cursor = 0;
         }
         reclaimed
     }
@@ -452,6 +476,10 @@ impl LiveRtasState {
         if self.slabs.len() >= MAX_SLABS {
             return None;
         }
+        let prev_tail = self.slabs.last().and_then(|s| {
+            let off = RtasPool::align_scratch(self.slab_cursor, AS_ALIGN);
+            (off < s.size).then_some((s.buf, off, s.size - off))
+        });
         let slab = d
             .buffer(
                 SLAB_BYTES,
@@ -459,6 +487,12 @@ impl LiveRtasState {
                 false,
             )
             .ok()?;
+        // INVARIANT (#194): Record the unused `[off, slab.size)` tail of the rotated slab into
+        // `free_ranges` so `coalesce_free_ranges` + `reclaim_empty_slabs` can merge the entire
+        // 64 MiB capacity and free emptied slabs back to Vulkan.
+        if let Some((pbuf, poff, pcap)) = prev_tail {
+            self.free_ranges.push((0, pbuf, poff, pcap));
+        }
         let buf = slab.buf;
         self.slabs.push(slab);
         self.slab_cursor = size;
@@ -1237,6 +1271,7 @@ impl VulkanBackend {
                 }
                 idx
             };
+            ring.active_idx = slot_idx;
             ring.slots[slot_idx].busy_serial = build_serial;
             self.rtas.live.used_blas_scratch = std::mem::replace(&mut ring.slots[slot_idx].used_blas, used_blas);
             (ring.slots[slot_idx].accel, ring.slots[slot_idx].device_address)
@@ -1311,22 +1346,20 @@ impl VulkanBackend {
         }
         let completed = self.completed_serial();
         self.drain_blas_compactions_with(completed);
-        if self.rtas.live.free_ranges.len() > 16 {
-            self.rtas.live.coalesce_free_ranges(completed);
-        }
-        if self.rtas.live.slabs.len() > 1 {
-            for buf in self.rtas.live.reclaim_empty_slabs(completed) {
-                self.d.free_buf(buf);
-            }
+        self.rtas.live.release_completed_tlas_pins(completed);
+        for buf in self.rtas.live.reclaim_empty_slabs(completed) {
+            self.d.free_buf(buf);
         }
         let pressure = self.device_local_pressure();
-        let soft = if pressure { 10 } else { SOFT_SLABS };
-        if self.rtas.live.slabs.len() >= soft && self.rtas.live.ready_free_bytes(completed) < SLAB_BYTES {
+        let soft = if pressure { 8 } else { SOFT_SLABS };
+        if self.rtas.live.slabs.len() > soft
+            || (self.rtas.live.slabs.len() == soft && self.rtas.live.ready_free_bytes(completed) < SLAB_BYTES)
+        {
             let retire = self.serial + 2;
             let mut accels = Vec::new();
-            let mut evicted = self.rtas.live.evict_stale_blas(self.present_no, if pressure { 60 } else { 120 }, retire, &mut accels);
-            if evicted == 0 && self.rtas.live.slabs.len() >= (soft + 4) {
-                evicted = self.rtas.live.evict_stale_blas(self.present_no, if pressure { 20 } else { 60 }, retire, &mut accels);
+            let mut evicted = self.rtas.live.evict_stale_blas(self.present_no, if pressure { 45 } else { 90 }, retire, &mut accels);
+            if evicted == 0 && self.rtas.live.slabs.len() >= (soft + 2) {
+                evicted = self.rtas.live.evict_stale_blas(self.present_no, if pressure { 15 } else { 45 }, retire, &mut accels);
             }
             let _ = evicted;
             for a in accels {
@@ -1695,5 +1728,83 @@ mod tests {
         assert_eq!(inst_ring_alloc_cap(71 * 1024 + 16), 32 << 20);
         assert_eq!(inst_ring_alloc_cap(32 << 20), 32 << 20);
         assert_eq!(inst_ring_alloc_cap((32 << 20) + 16), 64 << 20);
+    }
+
+    #[test]
+    fn reclaim_empty_slabs_coalesces_tail_and_releases_retired_tlas_pins() {
+        use ash::vk::Handle;
+        let mut st = LiveRtasState::default();
+        let b1 = vk::Buffer::from_raw(10);
+        let b2 = vk::Buffer::from_raw(11);
+        st.slabs.push(Buf {
+            buf: b1,
+            mem: vk::DeviceMemory::null(),
+            ptr: std::ptr::null_mut(),
+            addr: 0,
+            size: SLAB_BYTES,
+        });
+        st.slabs.push(Buf {
+            buf: b2,
+            mem: vk::DeviceMemory::null(),
+            ptr: std::ptr::null_mut(),
+            addr: 0,
+            size: SLAB_BYTES,
+        });
+        // Simulate BLAS range [0, 60 MiB) retired at serial 5 + rotated slab tail [60 MiB, 64 MiB) at serial 0,
+        // even while an unrelated compaction is pending on `b2`!
+        st.free_ranges.push((5, b1, 0, 60 << 20));
+        st.free_ranges.push((0, b1, 60 << 20, 4 << 20));
+        st.pending_compacts.push(PendingCompact {
+            dst_va: 0x2000,
+            orig_accel: vk::AccelerationStructureKHR::null(),
+            orig_da: 0xBEEF,
+            query_idx: 0,
+            ready_serial: 99,
+        });
+        st.guest_blas.insert(
+            0x2000,
+            LiveAsHandle {
+                accel: vk::AccelerationStructureKHR::null(),
+                device_address: 0xBEEF,
+                slab_buf: b2,
+                offset: 0,
+                capacity: 1024,
+                last_used_frame: 1,
+                geom_sig: (0, 0),
+                is_static: true,
+            },
+        );
+        let reclaimed = st.reclaim_empty_slabs(10);
+        assert_eq!(reclaimed.len(), 1);
+        assert_eq!(reclaimed[0].buf, b1);
+        assert_eq!(st.slabs.len(), 1);
+
+        // Retired non-active TLAS ring slots drop their BLAS pins while active_idx keeps its pin.
+        let mut ring = TlasRing { slots: Vec::new(), cursor: 0, active_idx: 1 };
+        let mut s0_blas = crate::fx::HashSet::default();
+        s0_blas.insert(0xAAAA);
+        let mut s1_blas = crate::fx::HashSet::default();
+        s1_blas.insert(0xBBBB);
+        ring.slots.push(TlasSlot {
+            buf: Buf { buf: vk::Buffer::null(), mem: vk::DeviceMemory::null(), ptr: std::ptr::null_mut(), addr: 0, size: 0 },
+            accel: vk::AccelerationStructureKHR::null(),
+            device_address: 0x1,
+            capacity: 256,
+            busy_serial: 8,
+            used_blas: s0_blas,
+        });
+        ring.slots.push(TlasSlot {
+            buf: Buf { buf: vk::Buffer::null(), mem: vk::DeviceMemory::null(), ptr: std::ptr::null_mut(), addr: 0, size: 0 },
+            accel: vk::AccelerationStructureKHR::null(),
+            device_address: 0x2,
+            capacity: 256,
+            busy_serial: 8,
+            used_blas: s1_blas,
+        });
+        st.tlas_rings.insert(0x5000, ring);
+        assert!(st.is_blas_pinned(0xAAAA));
+        st.release_completed_tlas_pins(10);
+        assert!(!st.is_blas_pinned(0xAAAA));
+        assert!(st.is_blas_pinned(0xBBBB));
     }
 }
