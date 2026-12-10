@@ -520,7 +520,9 @@ impl VulkanBackend {
                 let lat = crate::lat::on();
                 let ta = lat.then(crate::tick::Tick::now);
                 let rd = if self.targets_at.contains_key(&address) { parse_rd() } else { None };
-                let alias = rd.as_ref().and_then(|rd| self.alias_at(address, rd));
+                let alias = rd.as_ref().and_then(|rd| self.alias_at(address, rd)).filter(|&aid| {
+                    !*unordered || self.images.get(&aid).is_some_and(|t| t.desc.flags & 4 != 0)
+                });
                 if let Some(ta) = ta {
                     self.pf("be:   placed: key, alias_at", ta);
                 }
@@ -545,11 +547,14 @@ impl VulkanBackend {
                     }
                 }
                 if alias.is_none() && !self.images.contains_key(&id) {
-                    let Some(rd) = rd.or_else(parse_rd) else {
+                    let Some(mut rd) = rd.or_else(parse_rd) else {
                         self.fail("placed view with a bad resource description", || format!("{r:x?}"));
                         self.write_null_slot(index);
                         return Exit::Final("the resource description is part of the slot's words");
                     };
+                    if *unordered {
+                        rd.flags |= 4;
+                    }
                     // A copy let go because its source went (srclife.rs), whose memory is not back: null, tried again.
                     if self.lazy_source_gone(id) {
                         self.write_null_slot(index);

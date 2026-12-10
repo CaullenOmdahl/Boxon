@@ -109,6 +109,33 @@ pub fn linear_of(f: F) -> Option<F> {
     }
 }
 
+/// The sRGB twin of a linear UNORM format, if one exists (`VK_KHR_image_format_list` DCC-compatible pair).
+pub fn srgb_of(f: F) -> Option<F> {
+    match f {
+        F::R8G8B8A8_UNORM => Some(F::R8G8B8A8_SRGB),
+        F::B8G8R8A8_UNORM => Some(F::B8G8R8A8_SRGB),
+        F::A8B8G8R8_UNORM_PACK32 => Some(F::A8B8G8R8_SRGB_PACK32),
+        _ => None,
+    }
+}
+
+/// Returns `true` when `a` and `b` belong to the same `_UNORM <-> _SRGB` DCC-compatible format pair.
+#[inline]
+pub fn dcc_view_compatible(a: F, b: F) -> bool {
+    a == b || linear_of(a) == Some(b) || linear_of(b) == Some(a)
+}
+
+/// Returns `true` for DXGI `_TYPELESS` resource format codes that may be reinterpreted across
+/// `UINT`/`SINT`/`FLOAT`/`UNORM` view families via `VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT`.
+#[inline]
+pub const fn is_typeless_dxgi(f: u32) -> bool {
+    matches!(
+        f,
+        1 | 5 | 9 | 15 | 19 | 21 | 22 | 23 | 27 | 33 | 39 | 44 | 46 | 47 | 48 | 53 | 60
+            | 70 | 73 | 76 | 79 | 82 | 90 | 92 | 94 | 97 | 119 | 120
+    )
+}
+
 pub fn is_depth(f: F) -> bool {
     matches!(f, F::D32_SFLOAT | F::D16_UNORM | F::D24_UNORM_S8_UINT | F::D32_SFLOAT_S8_UINT | F::D16_UNORM_S8_UINT)
 }

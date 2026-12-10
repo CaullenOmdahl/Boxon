@@ -5,6 +5,7 @@
 pub mod bvh_extract;
 pub mod gpu_build;
 pub mod live_build;
+pub(crate) mod live_util;
 
 use ash::vk;
 use std::collections::HashMap;
@@ -436,7 +437,7 @@ impl RtasPool {
             return None;
         }
         Some(format!(
-            "rtas hook: tlas={} (insts={}, vas={:x?}), blas={} (geoms={}, tris={}), rehydrate={}, copies={}, fmts(vf,if)={:?}; host blas={}/{} (skip fmt={} unmap={} oom={}), tlas={} (insts map={} unmap={} zero={}, skip_unmap={}, slots={})",
+            "rtas hook: tlas={} (insts={}, vas={:x?}), blas={} (geoms={}, tris={}), rehydrate={}, copies={}, fmts(vf,if)={:?}; host blas={}/{} upd={} (skip fmt={} unmap={} oom={}), tlas={} (insts map={} unmap={} zero={}, skip_unmap={}, slots={})",
             h.tlas_builds,
             h.total_instances,
             h.seen_tlas_vas,
@@ -448,6 +449,7 @@ impl RtasPool {
             h.seen_vf_if,
             ls.host_blas_built,
             ls.host_blas_reused,
+            ls.host_blas_updated,
             ls.host_blas_skipped_fmt,
             ls.host_blas_skipped_unmapped,
             ls.host_blas_skipped_oom,
