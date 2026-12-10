@@ -109,15 +109,15 @@ impl Block {
     }
 }
 
-/// Free range lengths counted per block (`Block::sizes`): every image's memory asked for the largest free
-/// range of every block (`Arena::alloc`'s "next block" check) by scanning all their free ranges, and the
-/// first fit scanned blocks that could not hold it: 13 us of an image's 44 us in stream-in runs,
-/// ~800 ms per 45 s on the renderer (image-create m1). Now each block counts its free ranges by
-/// length (largest in O(log n)) and the first fit skips blocks whose largest range is too short. The
-/// placement is the same first fit by address (boxon-gpu-vk pool.rs `Ranges::take`). It was the A/B switch
-/// `VKB_ARENA_SIZES`, removed in the merge (rule 28; image-create ABBA: arena + bind 180-222 against
-/// 927-970 ms per 45 s of stream-in, learnings image-create.md).
-///
+// Free range lengths counted per block (`Block::sizes`): every image's memory asked for the largest free
+// range of every block (`Arena::alloc`'s "next block" check) by scanning all their free ranges, and the
+// first fit scanned blocks that could not hold it: 13 us of an image's 44 us in stream-in runs,
+// ~800 ms per 45 s on the renderer (image-create m1). Now each block counts its free ranges by
+// length (largest in O(log n)) and the first fit skips blocks whose largest range is too short. The
+// placement is the same first fit by address (boxon-gpu-vk pool.rs `Ranges::take`). It was the A/B switch
+// `VKB_ARENA_SIZES`, removed in the merge (rule 28; image-create ABBA: arena + bind 180-222 against
+// 927-970 ms per 45 s of stream-in, learnings image-create.md).
+
 /// Free ranges by offset and their lengths counted (`Block::sizes`), kept together.
 fn size_add(sizes: &mut Option<&mut BTreeMap<u64, u32>>, len: u64) {
     if let Some(sizes) = sizes {
