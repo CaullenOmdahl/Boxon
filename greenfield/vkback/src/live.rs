@@ -290,7 +290,7 @@ impl Live {
         let rdc = rdc_api().is_some() && !self.rdc_on && crate::envc!("VKB_LIVE_SHOT").is_ok();
         let (n, line) = crate::hotkey::mark_line(self.stats.presents, self.frame_started, rdc)?;
         (self.log)(&line);
-        self.be.hold.window.mark_next(n, self.stats.presents);
+        self.be.pipes.hold.window.mark_next(n, self.stats.presents);
         rdc.then_some(n)
     }
 
@@ -527,7 +527,7 @@ impl Live {
                         self.objects.create(e.seq, &c);
                         self.known.remove(&c.made);
                         // INVARIANT (#172): Clear `gone_ids` on live object creation before slot reads observe the recycled ID.
-                        self.be.gone_ids.remove(&c.made);
+                        self.be.res.gone_ids.remove(&c.made);
                         // A descriptor heap goes to the backend when it is made, not at its first bind:
                         // boxon-gpu-vk sends the slots the title writes from its creation on
                         // (`descriptor::sent`), and the backend refuses a slot of a heap it does not know
@@ -713,7 +713,7 @@ impl Live {
                 // Textures whose memory was written since: filled again ahead of these lists.
                 if !drop {
                     self.be.refresh_dirty();
-                    if !self.be.uncache.is_empty() {
+                    if !self.be.desc.uncache.is_empty() {
                         self.forget_slots();
                     }
                 }

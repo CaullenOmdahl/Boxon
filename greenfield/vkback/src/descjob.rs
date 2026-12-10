@@ -889,50 +889,50 @@ fn start_helper() -> Option<Helper> {
 
 impl VulkanBackend {
     fn desc_ctx(&mut self) -> Arc<Ctx> {
-        if let Some(c) = &self.aside.borrow().ctx {
+        if let Some(c) = &self.desc.aside.borrow().ctx {
             return c.clone();
         }
         let l = &self.d.limits;
         let ctx = Arc::new(Ctx {
-            ptr: [self.dbuf0.ptr as usize, self.dbuf1.ptr as usize, self.strides.as_ref().map_or(0, |b| b.ptr as usize)],
-            boff: std::array::from_fn(|i| self.boff.get(i).copied().unwrap_or(0)),
-            dsz: self.dsz,
+            ptr: [self.desc.dbuf0.ptr as usize, self.desc.dbuf1.ptr as usize, self.desc.strides.as_ref().map_or(0, |b| b.ptr as usize)],
+            boff: std::array::from_fn(|i| self.desc.boff.get(i).copied().unwrap_or(0)),
+            dsz: self.desc.dsz,
             cnt: crate::desc_counts(self.cfg.heap_slots),
-            null: self.null_blobs,
-            dbx: self.dbx.clone(),
+            null: self.desc.null_blobs,
+            dbx: self.desc.dbx.clone(),
             lim: [u64::from(l.max_storage_buffer_range), u64::from(l.max_uniform_buffer_range), u64::from(l.max_texel_buffer_elements)],
         });
-        self.aside.borrow_mut().ctx = Some(ctx.clone());
+        self.desc.aside.borrow_mut().ctx = Some(ctx.clone());
         ctx
     }
 
     /// The descriptor buffers or null blobs changed: the next `desc_ctx` is made anew.
     pub(crate) fn desc_ctx_reset(&mut self) {
         self.aside_join();
-        self.aside.borrow_mut().ctx = None;
+        self.desc.aside.borrow_mut().ctx = None;
     }
 
     /// Whether a write goes to the jobs (collected, run aside or at the join).
     #[inline]
     pub(crate) fn collecting(&self) -> bool {
-        self.aside.borrow().collecting
+        self.desc.aside.borrow().collecting
     }
 
     /// Buffer `buf`'s place in `Ctx::ptr` (direct descriptors).
     pub(crate) fn sel_of(&self, buf: vk::Buffer) -> Option<u8> {
-        if buf == self.dbuf0.buf {
+        if buf == self.desc.dbuf0.buf {
             Some(0)
-        } else if buf == self.dbuf1.buf {
+        } else if buf == self.desc.dbuf1.buf {
             Some(1)
         } else {
-            self.strides.as_ref().filter(|b| b.buf == buf).map(|_| 2)
+            self.desc.strides.as_ref().filter(|b| b.buf == buf).map(|_| 2)
         }
     }
 
     /// Whether the helper still has a batch to run (one sent, not done): a write made straight
     /// into the mapped buffers now could be overwritten by that batch's older bytes.
     pub(crate) fn aside_in_flight(&self) -> bool {
-        let a = self.aside.borrow();
+        let a = self.desc.aside.borrow();
         if !a.sent {
             return false;
         }
@@ -948,7 +948,7 @@ impl VulkanBackend {
 
     /// `desc_job`; `now`: run here even while collecting (its bytes are still collected, in order).
     pub(crate) fn run_job(&mut self, job: Job, now: bool) -> Located {
-        if !now && self.aside.get_mut().collect(job) {
+        if !now && self.desc.aside.get_mut().collect(job) {
             return Located::Yes;
         }
         // The order rule's check (audit A0): a job run here while the helper still has a batch can
@@ -956,7 +956,7 @@ impl VulkanBackend {
         // collecting: its bytes are collected by `queue_write`.) 0 since collecting stays on
         // across batches.
         if !self.collecting() && self.aside_in_flight() {
-            let (index_slots, in_list) = (self.index_slots, self.cb.is_some());
+            let (index_slots, in_list) = (self.desc.index_slots, self.sync.cb.is_some());
             self.note("descriptor job run on the renderer while a helper batch is in flight (order lost)", || {
                 let what = match &job {
                     Job::Bytes { sel, off, .. } => format!("bytes buffer {sel} +{off:#x}"),
@@ -971,17 +971,17 @@ impl VulkanBackend {
         // descriptor bytes went into the BAR mapping waits for those write-combined stores to
         // drain (perf-9 f2, VKB_DESC_ASIDE=0: 28 ms a present in `lock inc/dec` here; the index
         // slots took 48 ms, twice the code before the helper).
-        if self.aside.borrow().ctx.is_none() {
+        if self.desc.aside.borrow().ctx.is_none() {
             self.desc_ctx();
         }
-        let ctx = self.aside.borrow_mut().ctx.take().expect("made just above");
+        let ctx = self.desc.aside.borrow_mut().ctx.take().expect("made just above");
         // SAFETY: `queue_write` (the sink) neither replaces nor drops `self.tm`: the Memory
         // outlives the call.
         let mem: Option<&umem::Memory> = self.tm.as_ref().map(|t| unsafe { &*Arc::as_ptr(&t.m) });
         let mut notes = Notes::default();
-        let bufs = [self.dbuf0.buf, self.dbuf1.buf, self.strides.as_ref().map_or(vk::Buffer::null(), |b| b.buf)];
+        let bufs = [self.desc.dbuf0.buf, self.desc.dbuf1.buf, self.desc.strides.as_ref().map_or(vk::Buffer::null(), |b| b.buf)];
         let r = ctx.run(&job, mem, &mut |s, o, b| self.queue_write(bufs[s as usize], o, b), &mut notes);
-        let mut a = self.aside.borrow_mut();
+        let mut a = self.desc.aside.borrow_mut();
         if a.ctx.is_none() {
             a.ctx = Some(ctx);
         }
@@ -1003,20 +1003,20 @@ impl VulkanBackend {
 
     /// Live: an Execute's index slots begin (`index_slots`); their bytes are made aside.
     pub fn index_slots_begin(&mut self) {
-        self.index_slots = true;
+        self.desc.index_slots = true;
         self.aside_begin();
     }
 
     /// Live: the Execute's index slots are written; their bytes go to the helper.
     pub fn index_slots_end(&mut self) {
-        self.index_slots = false;
+        self.desc.index_slots = false;
         self.aside_hand_off();
     }
 
     /// Before an Execute's index slots: their jobs are collected from here on.
     fn aside_begin(&mut self) {
         let (mine, theirs) = {
-            let mut a = self.aside.borrow_mut();
+            let mut a = self.desc.aside.borrow_mut();
             let theirs = a.helper.as_ref().map(|h| {
                 let mut s = lock(h);
                 let busy = (std::mem::take(&mut s.busy), std::mem::take(&mut s.waited));
@@ -1032,50 +1032,50 @@ impl VulkanBackend {
                 self.pf_add("aside: the submission thread's wait for them (not the renderer's time)", std::time::Duration::from_micros(busy.1));
             }
         }
-        if !(self.direct && self.batch) || self.aside.borrow().failed {
+        if !(self.sync.direct && self.sync.batch) || self.desc.aside.borrow().failed {
             return;
         }
         // (Made now: the join runs collected jobs with it.)
         self.desc_ctx();
-        self.aside.borrow_mut().collecting = true;
+        self.desc.aside.borrow_mut().collecting = true;
     }
 
     /// Begins a caller-local batched descriptor-job pass (`flush_aside_batch` ends it).
     /// When collecting aside, routes jobs straight into pre-sharded per-worker queues.
     pub(crate) fn begin_aside_batch(&mut self) {
         let need_ctx = {
-            let a = self.aside.borrow();
+            let a = self.desc.aside.borrow();
             a.collecting && a.ctx.is_none()
         };
         if need_ctx {
             self.desc_ctx();
         }
-        self.aside.get_mut().begin_batch();
+        self.desc.aside.get_mut().begin_batch();
     }
 
     /// Ends a batched descriptor-job pass and flushes any locally buffered jobs when not aside.
     pub(crate) fn flush_aside_batch(&mut self) {
         let local = {
-            let a = self.aside.get_mut();
+            let a = self.desc.aside.get_mut();
             a.batch_depth = a.batch_depth.saturating_sub(1);
             if a.batch_depth > 0 || a.batch_local.is_empty() {
                 return;
             }
             std::mem::take(&mut a.batch_local)
         };
-        if self.aside.borrow().ctx.is_none() {
+        if self.desc.aside.borrow().ctx.is_none() {
             self.desc_ctx();
         }
-        let ctx = self.aside.borrow_mut().ctx.take().expect("made just above");
+        let ctx = self.desc.aside.borrow_mut().ctx.take().expect("made just above");
         let mem: Option<&umem::Memory> = self.tm.as_ref().map(|t| unsafe { &*Arc::as_ptr(&t.m) });
         let mut notes = Notes::default();
-        let bufs = [self.dbuf0.buf, self.dbuf1.buf, self.strides.as_ref().map_or(vk::Buffer::null(), |b| b.buf)];
+        let bufs = [self.desc.dbuf0.buf, self.desc.dbuf1.buf, self.desc.strides.as_ref().map_or(vk::Buffer::null(), |b| b.buf)];
         for job in &local {
             let _ = ctx.run(job, mem, &mut |s, o, b| self.queue_write(bufs[s as usize], o, b), &mut notes);
         }
         let mut local = local;
         local.clear();
-        let mut a = self.aside.borrow_mut();
+        let mut a = self.desc.aside.borrow_mut();
         if a.ctx.is_none() {
             a.ctx = Some(ctx);
         }
@@ -1092,7 +1092,7 @@ impl VulkanBackend {
     /// collected behind them and follow with the next submission (`aside_send`).
     fn aside_hand_off(&mut self) {
         {
-            let mut a = self.aside.borrow_mut();
+            let mut a = self.desc.aside.borrow_mut();
             if !a.collecting || !a.has_pending() || a.helper.is_some() {
                 drop(a);
                 self.aside_send();
@@ -1112,7 +1112,7 @@ impl VulkanBackend {
 
     /// Pops up to `max` recycled sharded job buffers from the async helper for zero-copy chunks.
     pub(crate) fn take_aside_spares(&self, max: usize) -> Vec<[Vec<Job>; DESC_SHARDS]> {
-        let Some(h) = self.aside.borrow().helper.clone() else {
+        let Some(h) = self.desc.aside.borrow().helper.clone() else {
             return Vec::new();
         };
         let mut s = lock(&h);
@@ -1130,7 +1130,7 @@ impl VulkanBackend {
     /// (the order rule). The ticket: the submission that reads them waits for it (`flush_held`,
     /// on the submission thread).
     pub(crate) fn aside_send(&self) -> Option<Ticket> {
-        let mut a = self.aside.borrow_mut();
+        let mut a = self.desc.aside.borrow_mut();
         let Some(h) = a.helper.clone() else {
             // No helper yet (no Execute brought index slots so far): what was collected runs now.
             drop(a);
@@ -1162,7 +1162,7 @@ impl VulkanBackend {
     /// Waits for the helper and runs what was collected behind its batch on the renderer:
     /// without a submission thread, when the descriptor buffers change, at teardown.
     pub(crate) fn aside_join(&self) {
-        let mut a = self.aside.borrow_mut();
+        let mut a = self.desc.aside.borrow_mut();
         if !a.collecting && !a.sent {
             return;
         }
@@ -1220,7 +1220,7 @@ impl VulkanBackend {
         for v in &mut sharded {
             v.clear();
         }
-        let mut a = self.aside.borrow_mut();
+        let mut a = self.desc.aside.borrow_mut();
         if a.jobs.capacity() == 0 {
             a.jobs = jobs;
         }

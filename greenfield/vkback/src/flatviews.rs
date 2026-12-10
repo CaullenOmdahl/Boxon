@@ -61,7 +61,7 @@ impl VulkanBackend {
             }
             return;
         };
-        let base = self.mem_base;
+        let base = self.desc.mem_base;
         for k in 0..FLAT_VIEWS {
             let (start, len) = view_range(k);
             for b in [4u32, 5] {
@@ -75,7 +75,7 @@ impl VulkanBackend {
                 unsafe { std::ptr::write_bytes(b.ptr, 0, FLAT_PAST_BYTES as usize) };
                 let blob = self.buf_blob(5, b.addr, FLAT_PAST_BYTES, vk::Format::UNDEFINED);
                 self.queue_desc(5, base + FLAT_PAST, &blob);
-                self.flat_past = Some(b);
+                self.pipes.flat_past = Some(b);
             }
             Err(e) => self.fail("no past-the-window count buffer: such accesses go uncounted", || e),
         }
@@ -94,24 +94,24 @@ impl VulkanBackend {
         if present % PAST_EVERY != 0 {
             return None;
         }
-        let p = self.flat_past.as_ref().map(|b| b.ptr as *const u32)?;
+        let p = self.pipes.flat_past.as_ref().map(|b| b.ptr as *const u32)?;
         // SAFETY: host-visible and coherent, FLAT_PAST_BYTES long; the GPU writes it with atomics and
         // plain stores (a torn sample only mislabels one address).
         let rd = |i: usize| unsafe { std::ptr::read_volatile(p.add(i)) };
         let (n, lo, hi) = (rd(0), rd(1), rd(2));
-        if n == self.flat_past_seen {
+        if n == self.pipes.flat_past_seen {
             return None;
         }
-        let new = n.wrapping_sub(self.flat_past_seen);
-        self.flat_past_seen = n;
-        self.flat_past_counts.resize(FLAT_PAST_ENTRIES as usize, 0);
+        let new = n.wrapping_sub(self.pipes.flat_past_seen);
+        self.pipes.flat_past_seen = n;
+        self.pipes.flat_past_counts.resize(FLAT_PAST_ENTRIES as usize, 0);
         let mut per: Vec<(u32, u32, u64)> = vec![];
         for e in 0..FLAT_PAST_ENTRIES as usize {
             let w = FLAT_PAST_TABLE as usize / 4 + e * 4;
             let c = rd(w);
-            let d = c.wrapping_sub(self.flat_past_counts[e]);
+            let d = c.wrapping_sub(self.pipes.flat_past_counts[e]);
             if d != 0 {
-                self.flat_past_counts[e] = c;
+                self.pipes.flat_past_counts[e] = c;
                 per.push((d, rd(w + 1), u64::from(rd(w + 3)) << 32 | u64::from(rd(w + 2))));
             }
         }

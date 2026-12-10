@@ -73,7 +73,7 @@ impl VulkanBackend {
             let t = self.prof_tags.tag(label);
             self.mark_tags.push((self.rec.cur_pipeline, t.0, t.1));
             unsafe { self.vk.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, self.mk_pool, n) };
-            self.marks.push((n, label, self.cb_gen));
+            self.marks.push((n, label, self.sync.cb_gen));
         }
     }
 
@@ -93,15 +93,15 @@ impl VulkanBackend {
     /// Standalone check: dispatch one compute shader (by `ShaderIdx`) with every descriptor null/dummy and zero push data.
     pub fn test_dispatch(&mut self, shader: u32, groups: (u32, u32, u32)) -> Result<f64, String> {
         let info = PipelineInfo { shaders: vec![("compute".to_owned(), shader)], graphics: None, graphics_bad: false };
-        self.pipelines.insert(1, info);
+        self.pipes.pipelines.insert(1, info);
         self.rec.cur_pipeline = 1;
-        self.batch = true;
+        self.sync.batch = true;
         unsafe {
             let cb = self.d.dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.d.pool).command_buffer_count(1)).map_err(|e| e.to_string())?[0];
             self.d.dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| e.to_string())?;
-            self.cb = Some(cb);
+            self.sync.cb = Some(cb);
             self.dispatch_call(Some(groups), None);
-            self.cb = None;
+            self.sync.cb = None;
             self.d.dev.end_command_buffer(cb).map_err(|e| e.to_string())?;
             let t = crate::tick::Tick::now();
             let cbs = [cb];
@@ -146,16 +146,16 @@ impl VulkanBackend {
 
     /// The image behind a texture resource (live present): image, width, height, format.
     pub fn image_of(&self, id: u64) -> Option<(vk::Image, u32, u32, vk::Format)> {
-        self.images.get(&id).map(|i| (i.image, i.desc.width as u32, i.desc.height, i.fmt))
+        self.res.images.get(&id).map(|i| (i.image, i.desc.width as u32, i.desc.height, i.fmt))
     }
 
     pub fn pipelines_built(&self) -> usize {
-        self.built.len()
+        self.pipes.built.len()
     }
 
     /// Live standalone: the timeline serial of the last submit (what a queue signal waits for).
     pub fn submitted_serial(&self) -> u64 {
-        self.serial
+        self.sync.serial
     }
 
     /// Latency trace: the timestamp query pool (`VKB_LAT`).
@@ -199,10 +199,10 @@ impl VulkanBackend {
 
     /// Whether a held submission failed (the device is lost); taken.
     pub fn held_failed(&mut self) -> bool {
-        if self.submitter.as_ref().is_some_and(|sub| umem::lockwait::lock(&sub.state.0).unwrap_or_else(|p| p.into_inner()).failed) {
-            self.held_failed.set(true);
+        if self.sync.submitter.as_ref().is_some_and(|sub| umem::lockwait::lock(&sub.state.0).unwrap_or_else(|p| p.into_inner()).failed) {
+            self.sync.held_failed.set(true);
         }
-        if self.held_failed.take() {
+        if self.sync.held_failed.take() {
             self.note("submit failed (device lost?)", || "merged submission".into());
             self.lost = true;
         }
@@ -215,15 +215,15 @@ impl VulkanBackend {
     /// Why direct writes are safe: learnings vkback-live-cpu.md (vkd3d-proton's heaps, D3D12's
     /// rule that descriptors in use stay unchanged).
     pub fn use_direct_descriptors(&mut self) {
-        if !self.precise || self.direct {
+        if !self.sync.precise || self.sync.direct {
             return;
         }
         let made = (|| -> Result<(Buf, Buf, Buf), String> {
             let u0 = vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT | vk::BufferUsageFlags::TRANSFER_DST;
             let u1 = vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT | vk::BufferUsageFlags::TRANSFER_DST;
             let us = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
-            let st = self.strides.as_ref().ok_or("no stride table")?;
-            Ok((self.d.buffer_bar(self.dbuf0.size, u0)?, self.d.buffer_bar(self.dbuf1.size, u1)?, self.d.buffer_bar(st.size, us)?))
+            let st = self.desc.strides.as_ref().ok_or("no stride table")?;
+            Ok((self.d.buffer_bar(self.desc.dbuf0.size, u0)?, self.d.buffer_bar(self.desc.dbuf1.size, u1)?, self.d.buffer_bar(st.size, us)?))
         })();
         let (b0, b1, bs) = match made {
             Ok(x) => x,
@@ -233,8 +233,8 @@ impl VulkanBackend {
             }
         };
         self.wait_gpu();
-        let st = self.strides.as_ref().unwrap().buf;
-        let pairs = [(self.dbuf0.buf, b0.buf, self.dbuf0.size), (self.dbuf1.buf, b1.buf, self.dbuf1.size), (st, bs.buf, bs.size)];
+        let st = self.desc.strides.as_ref().unwrap().buf;
+        let pairs = [(self.desc.dbuf0.buf, b0.buf, self.desc.dbuf0.size), (self.desc.dbuf1.buf, b1.buf, self.desc.dbuf1.size), (st, bs.buf, bs.size)];
         let r = self.d.one_shot(|cb| unsafe {
             for (src, dst, size) in pairs {
                 self.vk.cmd_copy_buffer(cb, src, dst, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size }]);
@@ -247,21 +247,21 @@ impl VulkanBackend {
             }
             return;
         }
-        let old0 = std::mem::replace(&mut self.dbuf0, b0);
-        let old1 = std::mem::replace(&mut self.dbuf1, b1);
-        let olds = self.strides.replace(bs).unwrap();
-        desccheck::set_bases(self.dbuf0.addr, self.dbuf1.addr);
+        let old0 = std::mem::replace(&mut self.desc.dbuf0, b0);
+        let old1 = std::mem::replace(&mut self.desc.dbuf1, b1);
+        let olds = self.desc.strides.replace(bs).unwrap();
+        desccheck::set_bases(self.desc.dbuf0.addr, self.desc.dbuf1.addr);
         // Staged writes not flushed yet name the old buffers, which go now: they land in the new
         // ones (host-visible), in queue order. Without this they were copied into freed buffers at
         // the next op (a RADV segfault in vkCmdCopyBuffer, flatimpl 2026-11-29: the views over title
         // memory are written at setup, before this switch) and were missing from the new heap.
-        for w in std::mem::take(&mut self.pending) {
+        for w in std::mem::take(&mut self.desc.pending) {
             let ptr = if w.buf == old0.buf {
-                self.dbuf0.ptr
+                self.desc.dbuf0.ptr
             } else if w.buf == old1.buf {
-                self.dbuf1.ptr
+                self.desc.dbuf1.ptr
             } else if w.buf == olds.buf {
-                self.strides.as_ref().map_or(std::ptr::null_mut(), |b| b.ptr)
+                self.desc.strides.as_ref().map_or(std::ptr::null_mut(), |b| b.ptr)
             } else {
                 std::ptr::null_mut()
             };
@@ -276,7 +276,7 @@ impl VulkanBackend {
         for b in [old0, old1, olds] {
             self.d.free_buf(b);
         }
-        self.direct = true;
+        self.sync.direct = true;
         self.desc_ctx_reset();
     }
 
@@ -320,13 +320,13 @@ impl VulkanBackend {
             // after batched `Execute` and would otherwise leave host `strides` stale/zeroed.
             self.aside_join();
         }
-        self.batch = !on;
+        self.sync.batch = !on;
         self.qstats = on && self.qpool != vk::QueryPool::null();
     }
 
     /// A pipeline's graphics state and shaders, for the live trace.
     pub fn pipeline_desc(&self, id: u64) -> String {
-        match self.pipelines.get(&id) {
+        match self.pipes.pipelines.get(&id) {
             Some(p) => {
                 let shaders: Vec<String> = p.shaders.iter().map(|(s, i)| format!("{s}:{}", self.cfg.shaders.get(*i as usize).map_or("?", |x| x.1.as_str()))).collect();
                 let g = p.graphics.as_deref().map(|g| format!("inputs {:?} cull {} ccw {} depth {} rt {:?} blend0 {:?} clip {}", g.inputs, g.cull_mode, g.front_ccw, g.depth_enable, &g.rt_formats[..g.rt_count as usize], g.blend[0], g.depth_clip));
@@ -343,10 +343,10 @@ impl VulkanBackend {
     /// the NaN/Inf count. Finds the first stage of a frame whose outputs are empty.
     pub fn target_census(&mut self) -> Vec<String> {
         self.wait_gpu();
-        let ids: Vec<u64> = self.images.iter().filter(|(_, i)| i.desc.flags & 7 != 0 && i.desc.dimension == 3 && i.desc.samples <= 1 && !i.depth).map(|(&id, _)| id).collect();
+        let ids: Vec<u64> = self.res.images.iter().filter(|(_, i)| i.desc.flags & 7 != 0 && i.desc.dimension == 3 && i.desc.samples <= 1 && !i.depth).map(|(&id, _)| id).collect();
         let mut out = vec![];
         for id in ids {
-            let Some(i) = self.images.get(&id) else { continue };
+            let Some(i) = self.res.images.get(&id) else { continue };
             let (img, w, h, fmt, bpp) = (i.image, i.desc.width as u32, i.desc.height.max(1), i.fmt, i.bpp.max(1));
             let bytes = u64::from(w) * u64::from(h) * u64::from(bpp);
             if bytes == 0 || bytes > (256 << 20) {
@@ -398,7 +398,7 @@ impl VulkanBackend {
     }
 
     pub fn image_info(&self, id: u64) -> Option<(u32, u32, vk::Format)> {
-        self.images.get(&id).map(|i| (i.desc.width as u32, i.desc.height, i.fmt))
+        self.res.images.get(&id).map(|i| (i.desc.width as u32, i.desc.height, i.fmt))
     }
 
     /// Live standalone: the timeline semaphore the submits signal.
@@ -409,9 +409,9 @@ impl VulkanBackend {
     /// Live: boxon-gpu-vk's decisions for pipeline `id` (`Call::PipelineBuilder`).
     pub fn set_builder(&mut self, id: u64, builder: bool) {
         if builder {
-            self.builders.insert(id);
+            self.pipes.builders.insert(id);
         } else {
-            self.builders.remove(&id);
+            self.pipes.builders.remove(&id);
         }
     }
 
@@ -426,27 +426,27 @@ impl VulkanBackend {
     /// After a lost device: frees what recording holds (ended and in-flight command buffers,
     /// setup work and its buffers); nothing runs on this device any more.
     pub fn release_after_loss(&mut self) {
-        self.img_pool.shutdown_precreator(&self.d.dev);
+        self.res.img_pool.shutdown_precreator(&self.d.dev);
         // An open clamp prologue is in `ended` already.
-        self.clamp_pro = None;
-        self.pro_root_uavs.clear();
+        self.sync.clamp_pro = None;
+        self.sync.pro_root_uavs.clear();
         let (dev, pool) = (&self.d.dev, self.d.pool);
-        self.vk.ledger.free_lost(dev, pool, &std::mem::take(&mut self.ended));
-        if let Some(cb) = self.cb.take() {
+        self.vk.ledger.free_lost(dev, pool, &std::mem::take(&mut self.sync.ended));
+        if let Some(cb) = self.sync.cb.take() {
             self.vk.ledger.free_lost(dev, pool, &[cb]);
         }
         self.vk.store.clear();
         self.vk.pending.borrow_mut().clear();
-        if let Some(cb) = self.setup.take() {
+        if let Some(cb) = self.sync.setup.take() {
             self.vk.ledger.free_lost(dev, pool, &[cb]);
         }
-        for (_, cbs) in std::mem::take(&mut self.inflight) {
+        for (_, cbs) in std::mem::take(&mut self.sync.inflight) {
             self.vk.ledger.free_lost(dev, pool, &cbs);
         }
-        for b in std::mem::take(&mut self.setup_temps) {
+        for b in std::mem::take(&mut self.sync.setup_temps) {
             self.d.free_buf(b);
         }
-        for (_, bufs) in std::mem::take(&mut self.inflight_temps) {
+        for (_, bufs) in std::mem::take(&mut self.sync.inflight_temps) {
             for b in bufs {
                 self.d.free_buf(b);
             }
@@ -467,24 +467,24 @@ impl VulkanBackend {
     /// Live: whether `id` is a texture filled from title memory that only slots keep alive (not a
     /// render target, depth or UAV texture, nothing the GPU wrote, not bound in place).
     pub(crate) fn evictable(&self, id: u64) -> bool {
-        self.live && self.tex_filled(id) && self.images.get(&id).is_some_and(|i| i.desc.flags & 7 == 0)
+        self.live && self.tex_filled(id) && self.res.images.get(&id).is_some_and(|i| i.desc.flags & 7 == 0)
     }
 }
 
 impl Drop for VulkanBackend {
     fn drop(&mut self) {
-        if let Some(mut w) = self.workers.take() {
+        if let Some(mut w) = self.pipes.workers.take() {
             w.join();
         }
-        if let Some(path) = self.pcache_path.as_ref().filter(|_| self.pcache_off.is_none()) {
-            let _ = pipejob::save_cache(&self.d.dev, self.pcache, path);
+        if let Some(path) = self.pipes.pcache_path.as_ref().filter(|_| self.pipes.pcache_off.is_none()) {
+            let _ = pipejob::save_cache(&self.d.dev, self.pipes.pcache, path);
         }
         // The helper writes the descriptor buffers freed below.
         self.aside_join();
         unsafe {
             let _ = self.d.dev.device_wait_idle();
             self.vk.shutdown();
-            for (_, p) in self.built.drain() {
+            for (_, p) in self.pipes.built.drain() {
                 self.d.dev.destroy_pipeline(p.pipeline, None);
                 self.d.dev.destroy_pipeline_layout(p.layout, None);
                 self.d.dev.destroy_descriptor_set_layout(p.set2_layout, None);
@@ -492,50 +492,50 @@ impl Drop for VulkanBackend {
                     self.d.dev.destroy_sampler(s, None);
                 }
             }
-            if let Some(g) = &self.gpl {
+            if let Some(g) = &self.pipes.gpl {
                 g.destroy(&self.d.dev);
             }
-            for v in self.buffer_views.drain(..) {
+            for v in self.desc.buffer_views.drain(..) {
                 self.d.dev.destroy_buffer_view(v, None);
             }
-            self.attach_of.clear();
-            for (_, v) in self.attach_cache.drain() {
+            self.res.attach_of.clear();
+            for (_, v) in self.res.attach_cache.drain() {
                 self.d.dev.destroy_image_view(v, None);
             }
-            for (_, views, img) in self.retired.drain(..) {
+            for (_, views, img) in self.res.retired.drain(..) {
                 for v in views {
                     self.d.dev.destroy_image_view(v, None);
                 }
                 if let Some(i) = img {
-                    self.pins.unpin_linear_image(i.image);
+                    self.res.pins.unpin_linear_image(i.image);
                     self.d.dev.destroy_image(i.image, None);
                     self.d.dev.free_memory(i.mem, None);
                 }
             }
-            self.views_of.clear();
-            for (_, v) in self.views.drain() {
+            self.res.views_of.clear();
+            for (_, v) in self.res.views.drain() {
                 self.d.dev.destroy_image_view(v, None);
             }
-            for (_, i) in self.images.drain() {
-                self.pins.unpin_linear_image(i.image);
+            for (_, i) in self.res.images.drain() {
+                self.res.pins.unpin_linear_image(i.image);
                 self.d.dev.destroy_image(i.image, None);
                 self.d.dev.free_memory(i.mem, None);
             }
-            for (_, (i, _)) in self.nulls.drain() {
+            for (_, (i, _)) in self.res.nulls.drain() {
                 self.d.dev.destroy_image(i.image, None);
                 self.d.dev.free_memory(i.mem, None);
             }
-            for b in [self.strides.take(), self.zero_buf.take(), self.fill_zeros.take(), self.twin_buf.take()].into_iter().flatten() {
+            for b in [self.desc.strides.take(), self.desc.zero_buf.take(), self.res.fill_zeros.take(), self.desc.twin_buf.take()].into_iter().flatten() {
                 self.d.free_buf(b);
             }
-            self.img_pool.shutdown_precreator(&self.d.dev);
-            for (image, piece) in self.img_pool.drain_all() {
+            self.res.img_pool.shutdown_precreator(&self.d.dev);
+            for (image, piece) in self.res.img_pool.drain_all() {
                 self.d.dev.destroy_image(image, None);
-                self.arena.free(piece);
+                self.res.arena.free(piece);
             }
-            self.arena_of.clear();
-            self.arena.destroy(&self.d.dev);
-            for (b, _) in [self.fill_ring.take(), self.run_ring.take(), self.upload_ring.take()].into_iter().flatten() {
+            self.res.arena_of.clear();
+            self.res.arena.destroy(&self.d.dev);
+            for (b, _) in [self.res.fill_ring.take(), self.res.run_ring.take(), self.res.upload_ring.take()].into_iter().flatten() {
                 self.d.free_buf(b);
             }
             self.tm = None;
@@ -543,33 +543,33 @@ impl Drop for VulkanBackend {
             if let Some(accel_fn) = &self.accel_fn {
                 self.rtas.destroy_all(&self.d.dev, accel_fn);
             }
-            for b in std::mem::take(&mut self.setup_temps) {
+            for b in std::mem::take(&mut self.sync.setup_temps) {
                 self.d.free_buf(b);
             }
-            self.d.free_buf(std::mem::replace(&mut self.dbuf0, Buf { buf: vk::Buffer::null(), mem: vk::DeviceMemory::null(), ptr: std::ptr::null_mut(), size: 0, addr: 0 }));
+            self.d.free_buf(std::mem::replace(&mut self.desc.dbuf0, Buf { buf: vk::Buffer::null(), mem: vk::DeviceMemory::null(), ptr: std::ptr::null_mut(), size: 0, addr: 0 }));
             if let Some(m) = &self.d.keep {
                 m.set_reader_timeline(vk::Semaphore::null()); m.set_async_reader_timeline(vk::Semaphore::null());
             }
             self.d.dev.destroy_semaphore(self.timeline, None);
-            self.d.dev.destroy_pipeline(self.clamp.0, None);
-            self.d.dev.destroy_pipeline_layout(self.clamp.1, None);
-            if let Some(b) = self.clamp_rep.take() {
+            self.d.dev.destroy_pipeline(self.pipes.clamp.0, None);
+            self.d.dev.destroy_pipeline_layout(self.pipes.clamp.1, None);
+            if let Some(b) = self.pipes.clamp_rep.take() {
                 self.d.free_buf(b);
             }
-            if let Some(b) = self.flat_past.take() {
+            if let Some(b) = self.pipes.flat_past.take() {
                 self.d.free_buf(b);
             }
-            if let Some(b) = self.scratch.take() {
+            if let Some(b) = self.pipes.scratch.take() {
                 self.d.free_buf(b);
             }
-            self.d.dev.destroy_pipeline_layout(self.pipe_layout, None);
-            for l in self.set_layouts {
+            self.d.dev.destroy_pipeline_layout(self.desc.pipe_layout, None);
+            for l in self.desc.set_layouts {
                 self.d.dev.destroy_descriptor_set_layout(l, None);
             }
-            for s in self.heap_samplers.drain(..) {
+            for s in self.desc.heap_samplers.drain(..) {
                 self.d.dev.destroy_sampler(s, None);
             }
-            for s in &self.samplers {
+            for s in &self.desc.samplers {
                 self.d.dev.destroy_sampler(*s, None);
             }
         }

@@ -131,7 +131,7 @@ impl VulkanBackend {
             self.vk.cmd_copy_buffer_to_image(cb, buf.buf, dst, vk::ImageLayout::GENERAL, &[from_buf]);
         }
         self.note("depth-colour copy through a buffer", || format!("{:?} -> {:?} {}x{}x{}", region.src_subresource.aspect_mask, region.dst_subresource.aspect_mask, e.width, e.height, e.depth));
-        self.inflight_temps.push((self.serial + 1, vec![buf]));
+        self.sync.inflight_temps.push((self.sync.serial + 1, vec![buf]));
     }
 }
 

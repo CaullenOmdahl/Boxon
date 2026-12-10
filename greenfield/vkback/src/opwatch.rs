@@ -8,10 +8,10 @@ impl crate::VulkanBackend {
     /// Debug: with VKB_SYNC_OPS every dispatch/draw is submitted and waited for alone, so a GPU fault names its op.
     pub(crate) fn sync_op(&mut self, what: impl FnOnce() -> String) {
         self.exact_write_back();
-        if self.lost || self.batch {
+        if self.lost || self.sync.batch {
             return;
         }
-        let Some(cb) = self.cb else { return };
+        let Some(cb) = self.sync.cb else { return };
         let label = what();
         let t0 = crate::tick::Tick::now();
         let tq = t0;
@@ -27,9 +27,9 @@ impl crate::VulkanBackend {
                     let probe = self.d.dev.queue_submit(self.d.queue, &[], vk::Fence::null()).and_then(|_| self.d.dev.queue_wait_idle(self.d.queue));
                     if let Err(e) = probe {
                         eprintln!("[op LATE FAULT] {label}: {e}");
-                        eprintln!("[culprit] pipeline {:#x}", self.prev_pipe);
+                        eprintln!("[culprit] pipeline {:#x}", self.pipes.prev_pipe);
                         self.lost = true;
-                        self.cb = None;
+                        self.sync.cb = None;
                         return;
                     }
                     eprintln!("[op ok] {label} ({:.1} ms)", t0.elapsed().as_secs_f64() * 1e3);
@@ -54,17 +54,17 @@ impl crate::VulkanBackend {
                     }
                     self.d.dev.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty()).unwrap();
                     self.d.dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).unwrap();
-                    self.bound.0 = vk::CommandBuffer::null();
+                    self.sync.bound.0 = vk::CommandBuffer::null();
                     self.ts(cb);
-                    self.cb_gen += 1;
+                    self.sync.cb_gen += 1;
                     self.mark(cb, "other (list start, non-op commands)");
                     self.pf("wait: per-op submit+idle (VKB_SYNC_OPS)", tq);
                 }
                 Err(e) => {
                     eprintln!("[op FAILED] {label}: {e} after {:.1} ms", t0.elapsed().as_secs_f64() * 1e3);
-                    eprintln!("[culprit] pipeline {:#x}", self.prev_pipe);
+                    eprintln!("[culprit] pipeline {:#x}", self.pipes.prev_pipe);
                     self.lost = true;
-                    self.cb = None;
+                    self.sync.cb = None;
                 }
             }
         }
@@ -73,8 +73,8 @@ impl crate::VulkanBackend {
     /// Copies title memory to title memory (split at the umem mappings' ends).
     pub(crate) fn copy_memory_range(&mut self, cb: vk::CommandBuffer, mut dst: u64, mut src: u64, mut len: u64) {
         let (dst0, src0, len0) = (dst, src, len);
-        self.pins.pin_transient(dst0, len0);
-        self.pins.pin_transient(src0, len0);
+        self.res.pins.pin_transient(dst0, len0);
+        self.res.pins.pin_transient(src0, len0);
         rtcheck::copy(dst, src, len);
         crate::maporder::check(src, len);
         crate::maporder::check(dst, len);
@@ -90,7 +90,7 @@ impl crate::VulkanBackend {
             src += n;
             len -= n;
         }
-        self.dirty = true;
+        self.sync.dirty = true;
         self.sync_op(|| format!("memory copy {dst0:#x} <- {src0:#x} len {len0:#x}"));
     }
 
@@ -102,7 +102,7 @@ impl crate::VulkanBackend {
             return true;
         }
         let Ok(list) = crate::envc!("VKB_WATCH_SHADER") else { return false };
-        if self.batch {
+        if self.sync.batch {
             return false;
         }
         let desc = self.pipeline_desc(id);
@@ -111,20 +111,20 @@ impl crate::VulkanBackend {
 
     pub(crate) fn watch_dump(&mut self, id: u64, words: &[u32]) {
         eprintln!("[watch] pipeline {id:#x} push words {words:x?}");
-        let origin = self.rec.bound_heaps.iter().filter_map(|i| self.heaps.get(i)).find(|x| x.kind == 0).map_or(0, |x| x.view_origin());
+        let origin = self.rec.bound_heaps.iter().filter_map(|i| self.desc.heaps.get(i)).find(|x| x.kind == 0).map_or(0, |x| x.view_origin());
         for (k, t) in self.rec.iter_root_tables() {
             let base = (t.wrapping_sub(origin) / 32) as u32;
             eprintln!("[watch] table {k:?} handle {t:#x} slot {base}");
             for j in 0..10u32 {
                 let i = base + j;
-                let sd = self.strides.as_ref().map(|b| unsafe { std::ptr::read_volatile((b.ptr as *const u32).add(i as usize)) }).unwrap_or(0);
-                eprintln!("[watch]   slot {i}: stride {sd:#x} view {}", self.slot_dbg.get(&i).cloned().unwrap_or_else(|| "(none)".into()));
+                let sd = self.desc.strides.as_ref().map(|b| unsafe { std::ptr::read_volatile((b.ptr as *const u32).add(i as usize)) }).unwrap_or(0);
+                eprintln!("[watch]   slot {i}: stride {sd:#x} view {}", self.desc.slot_dbg.get(&i).cloned().unwrap_or_else(|| "(none)".into()));
                 // The first dwords at the view's start, for buffer views (in-memory start
                 // address: Placed desc[10] low | desc[11] << 32 as vkback reads it; Constant's
                 // address): compared against the D3D12 path's listing.
                 // All of a view up to 1 KiB (the culling's 288/456-byte constants), as words and floats.
-                if let Some(a) = self.slot_dbg.get(&i).and_then(|d| watch_view_address(d)) {
-                    let n = self.slot_dbg.get(&i).and_then(|d| watch_view_len(d)).unwrap_or(32).clamp(32, 1024) as usize;
+                if let Some(a) = self.desc.slot_dbg.get(&i).and_then(|d| watch_view_address(d)) {
+                    let n = self.desc.slot_dbg.get(&i).and_then(|d| watch_view_len(d)).unwrap_or(32).clamp(32, 1024) as usize;
                     let mut b = vec![0u8; n.next_multiple_of(4)];
                     if crate::live::peek_small(a, &mut b) {
                         let w: Vec<u32> = b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
@@ -144,12 +144,12 @@ impl crate::VulkanBackend {
         // read as an index and as a byte offset (the D3D12 listing shows both readings).
         for w in words.iter().copied().filter(|&w| w != 0 && w < (1 << 26)) {
             for i in [w, w / 32] {
-                if let Some(v) = self.slot_dbg.get(&i) {
+                if let Some(v) = self.desc.slot_dbg.get(&i) {
                     eprintln!("[watch] word {w:#x} -> slot {i}: {v}");
                     // A table named by a byte offset: its next entries too.
                     if i == w / 32 && i != w {
                         for k in i + 1..i + 6 {
-                            if let Some(v) = self.slot_dbg.get(&k) {
+                            if let Some(v) = self.desc.slot_dbg.get(&k) {
                                 eprintln!("[watch]   then slot {k}: {v}");
                             }
                         }
@@ -157,12 +157,12 @@ impl crate::VulkanBackend {
                 }
             }
         }
-        eprintln!("[watch] root views {:x?}; zero_buf {:x?}", self.rec.iter_root_views(), self.zero_buf.as_ref().map(|z| z.addr));
+        eprintln!("[watch] root views {:x?}; zero_buf {:x?}", self.rec.iter_root_views(), self.desc.zero_buf.as_ref().map(|z| z.addr));
         let (mut zero, mut nonzero, mut shown) = (0, 0, 0);
-        let mut keys: Vec<_> = self.slot_dbg.keys().copied().collect();
+        let mut keys: Vec<_> = self.desc.slot_dbg.keys().copied().collect();
         keys.sort();
         for k in keys {
-            let d = &self.slot_dbg[&k];
+            let d = &self.desc.slot_dbg[&k];
             let Some(rest) = d.strip_prefix("Constant { address: ") else { continue };
             let Some((a, sz)) = rest.split_once(", size: ") else { continue };
             let (Ok(a), Ok(sz)) = (a.parse::<u64>(), sz.trim_end_matches(" }").parse::<u64>()) else { continue };
@@ -198,7 +198,7 @@ impl crate::VulkanBackend {
             ) else {
                 continue;
             };
-            let Some(d) = self.slot_dbg.get(&slot).cloned() else {
+            let Some(d) = self.desc.slot_dbg.get(&slot).cloned() else {
                 eprintln!("[gpucmp] slot {slot}: no view");
                 continue;
             };

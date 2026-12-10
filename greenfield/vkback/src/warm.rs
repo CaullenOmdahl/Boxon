@@ -92,7 +92,7 @@ impl crate::VulkanBackend {
     /// A draw wanted the pipeline with `key`: known for the rest of this run (the next run has
     /// it from the store's record of the pipeline, `store_used`).
     pub(crate) fn warm_used(&mut self, key: [u8; 16]) {
-        if let Some(w) = self.warm.as_mut() {
+        if let Some(w) = self.pipes.warm.as_mut() {
             w.used(key);
         }
     }
@@ -100,18 +100,18 @@ impl crate::VulkanBackend {
     /// The start read brought the keys of the store's pipelines: pipelines the title created
     /// meanwhile that are among them are started like the others. How many keys are known now.
     pub fn warm_loaded(&mut self, keys: Vec<[u8; 16]>) -> usize {
-        let Some(w) = self.warm.as_mut() else { return 0 };
+        let Some(w) = self.pipes.warm.as_mut() else { return 0 };
         for (id, k, info) in w.loaded(keys) {
             w.pending.push(id);
-            self.warm_infos.insert(id, (k, info));
+            self.pipes.warm_infos.insert(id, (k, info));
         }
-        self.warm.as_ref().map_or(0, |w| w.known_len())
+        self.pipes.warm.as_ref().map_or(0, |w| w.known_len())
     }
 
     /// Live: the warm-up list (`warm`), empty until the start read brings the store's pipelines
     /// (`warm_loaded`). None without a pipeline cache, as before.
     pub fn warm_init(&mut self) {
-        self.warm = self.pcache_path.is_some().then(Warm::default);
+        self.pipes.warm = self.pipes.pcache_path.is_some().then(Warm::default);
     }
 
     /// Live: the title created pipeline `id` (at the event, before its first use): started early
@@ -119,7 +119,7 @@ impl crate::VulkanBackend {
     pub fn warm_title_created(&mut self, id: u64, info: &PipelineInfo) {
         let Some(k) = key(info, &self.cfg.shaders) else { return };
         let (known, loaded) = {
-            let Some(w) = self.warm.as_mut() else { return };
+            let Some(w) = self.pipes.warm.as_mut() else { return };
             let known = w.created(id, k, info) == Some(true);
             if known {
                 w.pending.push(id);
@@ -127,7 +127,7 @@ impl crate::VulkanBackend {
             (known, w.is_loaded())
         };
         if known {
-            self.warm_infos.insert(id, (k, info.clone()));
+            self.pipes.warm_infos.insert(id, (k, info.clone()));
         } else if loaded && self.live {
             let _ = self.translations_pending(info, false);
         }
@@ -135,17 +135,17 @@ impl crate::VulkanBackend {
 
     /// Live: the title released object `id`: a pipeline the warm-up started for it is let go.
     pub fn warm_gone(&mut self, id: u64) {
-        let listed = self.warm_infos.remove(&id).is_some();
-        if let Some(w) = self.warm.as_mut() {
+        let listed = self.pipes.warm_infos.remove(&id).is_some();
+        if let Some(w) = self.pipes.warm.as_mut() {
             w.gone(id, listed);
         }
-        if self.warm_inserted.remove(&id) {
-            self.pipelines.remove(&id);
-            self.making.remove(&id);
-            self.warm_started.remove(&id);
+        if self.pipes.warm_inserted.remove(&id) {
+            self.pipes.pipelines.remove(&id);
+            self.pipes.making.remove(&id);
+            self.pipes.warm_started.remove(&id);
             // (As create_object does with a replaced pipeline: the entry goes, the Vulkan pipeline
             // is not destroyed, recorded work may still use it.)
-            self.built.remove(&id);
+            self.pipes.built.remove(&id);
         }
     }
 
@@ -154,7 +154,7 @@ impl crate::VulkanBackend {
     /// makes its layout: 256 at once held a present for 150-410 ms, g31/g32), without waiting
     /// for them.
     pub(crate) fn warm_step(&mut self) {
-        let Some(w) = self.warm.as_mut() else { return };
+        let Some(w) = self.pipes.warm.as_mut() else { return };
         let mut todo = std::mem::take(&mut w.pending);
         let mut keep = vec![];
         let began = crate::tick::Tick::now();
@@ -163,17 +163,17 @@ impl crate::VulkanBackend {
                 keep.push(id);
                 continue;
             }
-            if self.built.contains_key(&id) || self.making.contains_key(&id) || self.pipe_failed.contains_key(&id) {
+            if self.pipes.built.contains_key(&id) || self.pipes.making.contains_key(&id) || self.pipes.pipe_failed.contains_key(&id) {
                 continue;
             }
-            if !self.pipelines.contains_key(&id) {
-                let Some((_, info)) = self.warm_infos.get(&id) else { continue };
-                self.pipelines.insert(id, info.clone());
-                self.warm_inserted.insert(id);
+            if !self.pipes.pipelines.contains_key(&id) {
+                let Some((_, info)) = self.pipes.warm_infos.get(&id) else { continue };
+                self.pipes.pipelines.insert(id, info.clone());
+                self.pipes.warm_inserted.insert(id);
             }
             match self.build_pipeline_inner(id, false) {
                 Ok(()) => {
-                    self.warm_started.insert(id);
+                    self.pipes.warm_started.insert(id);
                     self.pf_count("warm: pipeline started early");
                 }
                 // Shaders or the rectangle geometry stage still being made: tried again at the
@@ -182,7 +182,7 @@ impl crate::VulkanBackend {
                 Err(_) => self.pf_count("warm: pipeline could not be started early (made at its first draw)"),
             }
         }
-        if let Some(w) = self.warm.as_mut() {
+        if let Some(w) = self.pipes.warm.as_mut() {
             w.pending.extend(keep);
         }
     }

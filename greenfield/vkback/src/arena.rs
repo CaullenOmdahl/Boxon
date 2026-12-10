@@ -952,7 +952,7 @@ impl crate::VulkanBackend {
     fn wait_fresh(&mut self, s: u64, why: &'static str) -> bool {
         let t0 = crate::tick::Tick::now();
         self.note(why, || format!("serial {s}"));
-        if s > self.serial {
+        if s > self.sync.serial {
             let _ = self.record_setup(|_, _| {});
             self.flush_setup();
         }
@@ -978,8 +978,8 @@ impl crate::VulkanBackend {
         };
         self.pf("img:    of which memory of its own (vkAllocateMemory)", t0);
         if self.live {
-            let b_ready = self.serial + 1;
-            self.arena.made_unready(image, self.last_draw_serial, b_ready);
+            let b_ready = self.sync.serial + 1;
+            self.res.arena.made_unready(image, self.sync.last_draw_serial, b_ready);
             let _ = self.record_setup(|_, _| {});
         }
         Ok(mem)
@@ -1007,8 +1007,8 @@ impl crate::VulkanBackend {
     #[inline]
     pub(crate) fn refresh_done_serial(&mut self) -> u64 {
         let done = unsafe { self.d.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
-        self.done_serial = self.done_serial.max(done);
-        self.done_serial
+        self.sync.done_serial = self.sync.done_serial.max(done);
+        self.sync.done_serial
     }
 
     /// Like [`Self::hold_new_keep_prev`], falling back to writing a null descriptor.
@@ -1035,10 +1035,10 @@ impl crate::VulkanBackend {
         srv: bool,
         resource: u64,
     ) -> HoldAction {
-        let Some(&made) = image.and_then(|i| self.arena.fresh.get(&i)) else { return HoldAction::Immediate };
-        let mem_ready = image.and_then(|i| self.arena.fresh_mem.get(&i).copied()).unwrap_or(0);
+        let Some(&made) = image.and_then(|i| self.res.arena.fresh.get(&i)) else { return HoldAction::Immediate };
+        let mem_ready = image.and_then(|i| self.res.arena.fresh_mem.get(&i).copied()).unwrap_or(0);
         let gate = made.max(mem_ready);
-        if gate == 0 || self.done_serial >= gate {
+        if gate == 0 || self.sync.done_serial >= gate {
             return HoldAction::Immediate;
         }
         let done = self.refresh_done_serial();
@@ -1050,56 +1050,56 @@ impl crate::VulkanBackend {
         // publish on frame 1 via `queue_desc_gpu_ordered` instead of flashing null (`show_new_later`).
         // `wait_fresh` stays strictly inside `hold_new_needs_sync_bind` when `mem_ready > done` so
         // unready-BO SRVs never block the renderer (O5 / O12).
-        if hold_new_can_gpu_order(self.live, self.direct, mem_ready, done) {
+        if hold_new_can_gpu_order(self.live, self.sync.direct, mem_ready, done) {
             if let Some(i) = image {
-                self.arena.fresh.remove(&i);
-                self.arena.fresh_mem.remove(&i);
+                self.res.arena.fresh.remove(&i);
+                self.res.arena.fresh_mem.remove(&i);
             }
-            if self.arena.later_set.remove(&addr) {
-                self.arena.later.retain(|&(a, _)| a != addr);
+            if self.res.arena.later_set.remove(&addr) {
+                self.res.arena.later.retain(|&(a, _)| a != addr);
             }
             self.pf_count("be:   hold_new GPU-ordered bind (count only)");
             return HoldAction::GpuOrdered;
         }
         let is_gpu_target_or_uav = resource != 0
-            && self.images.get(&resource).is_some_and(|img| (img.desc.flags & 7) != 0);
+            && self.res.images.get(&resource).is_some_and(|img| (img.desc.flags & 7) != 0);
         if hold_new_needs_sync_bind(srv, is_gpu_target_or_uav) {
             if self.wait_fresh(gate, "stateful target/uav waited for in-flight batch before descriptor bind (#201)") {
                 self.refresh_done_serial();
                 if let Some(i) = image {
-                    self.arena.fresh.remove(&i);
-                    self.arena.fresh_mem.remove(&i);
+                    self.res.arena.fresh.remove(&i);
+                    self.res.arena.fresh_mem.remove(&i);
                 }
-                if self.arena.later_set.remove(&addr) {
-                    self.arena.later.retain(|&(a, _)| a != addr);
+                if self.res.arena.later_set.remove(&addr) {
+                    self.res.arena.later.retain(|&(a, _)| a != addr);
                 }
                 return HoldAction::Immediate;
             }
         }
-        if let Some(prev) = prev_img.filter(|&p| Some(p) != image && !self.arena.fresh.contains_key(&p)) {
+        if let Some(prev) = prev_img.filter(|&p| Some(p) != image && !self.res.arena.fresh.contains_key(&p)) {
             self.show_image(index, Some(prev));
-            if self.arena.later_set.insert(addr) {
+            if self.res.arena.later_set.insert(addr) {
                 self.note("slot of an image made while batches sent before it ran: kept previous image until they ran", || format!("{addr:#x}"));
-                self.arena.later.push((addr, gate));
-            } else if let Some((_, s)) = self.arena.later.iter_mut().find(|(a, _)| *a == addr) {
+                self.res.arena.later.push((addr, gate));
+            } else if let Some((_, s)) = self.res.arena.later.iter_mut().find(|(a, _)| *a == addr) {
                 *s = (*s).max(gate);
             }
         } else {
-            if self.non_null_slots.contains(index)
-                || self.image_slots.contains(index)
-                || self.buffer_slots.contains(index)
-                || self.read_hooks.contains(index)
+            if self.desc.non_null_slots.contains(index)
+                || self.desc.image_slots.contains(index)
+                || self.desc.buffer_slots.contains(index)
+                || self.desc.read_hooks.contains(index)
             {
                 self.write_null_slot(index);
             }
-            if self.arena.later_set.insert(addr) {
+            if self.res.arena.later_set.insert(addr) {
                 self.note("slot of an image made while batches sent before it ran: null until they ran (boxon-gpu-vk show_new_later)", || format!("{addr:#x}"));
-                self.arena.later.push((addr, gate));
-            } else if let Some((_, s)) = self.arena.later.iter_mut().find(|(a, _)| *a == addr) {
+                self.res.arena.later.push((addr, gate));
+            } else if let Some((_, s)) = self.res.arena.later.iter_mut().find(|(a, _)| *a == addr) {
                 *s = (*s).max(gate);
             }
         }
-        self.uncache.push(addr);
+        self.desc.uncache.push(addr);
         HoldAction::Held
     }
 }
@@ -1140,21 +1140,21 @@ impl crate::VulkanBackend {
     /// empties `uncache` before it reads them).
     pub(crate) fn take_retry_slots(&mut self) -> Vec<u64> {
         self.take_paced_slots();
-        if !self.slot_retry.is_empty() {
-            let due = self.slot_retry.due(self.frame_no);
-            self.uncache.extend_from_slice(&due);
-            self.retry_slots.extend(due);
+        if !self.desc.slot_retry.is_empty() {
+            let due = self.desc.slot_retry.due(self.res.frame_no);
+            self.desc.uncache.extend_from_slice(&due);
+            self.desc.retry_slots.extend(due);
         }
         let done = self.refresh_done_serial();
-        let (ripe, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut self.arena.later).into_iter().partition(|&(_, s)| s <= done);
-        self.arena.later = wait;
+        let (ripe, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut self.res.arena.later).into_iter().partition(|&(_, s)| s <= done);
+        self.res.arena.later = wait;
         for &(addr, _) in &ripe {
-            self.arena.later_set.remove(&addr);
+            self.res.arena.later_set.remove(&addr);
         }
-        self.retry_slots.extend(ripe.into_iter().map(|(addr, _)| addr));
-        self.arena.fresh.retain(|_, s| *s > done);
-        self.arena.fresh_mem.retain(|_, s| *s > done);
-        let retry = std::mem::take(&mut self.retry_slots);
+        self.desc.retry_slots.extend(ripe.into_iter().map(|(addr, _)| addr));
+        self.res.arena.fresh.retain(|_, s| *s > done);
+        self.res.arena.fresh_mem.retain(|_, s| *s > done);
+        let retry = std::mem::take(&mut self.desc.retry_slots);
         self.count_remade(crate::remade::Why::Retry, retry.len());
         retry
     }
@@ -1168,8 +1168,8 @@ impl crate::VulkanBackend {
         loop {
             // INVARIANT (#195): Skip vkGetSemaphoreCounterValue when cached done_serial already
             // exposes a ready fit or cannot trail self.serial; wait_fresh below refreshes on retry.
-            let done = if !checked_done && (self.done_serial >= self.serial || self.arena.has_ready_fit(ty, is_target, req, self.done_serial)) {
-                self.done_serial
+            let done = if !checked_done && (self.sync.done_serial >= self.sync.serial || self.res.arena.has_ready_fit(ty, is_target, req, self.sync.done_serial)) {
+                self.sync.done_serial
             } else {
                 checked_done = true;
                 self.refresh_done_serial()
@@ -1177,18 +1177,18 @@ impl crate::VulkanBackend {
             // Split for the frame flight recorder (frec): a block made here is a vkAllocateMemory
             // (GTT blocks are cleared by the CPU in the kernel) or the wait for the maker's, the rest is the
             // first fit (and asking the maker ahead).
-            self.arena.take_made(self.serial + 1);
+            self.res.arena.take_made(self.sync.serial + 1);
             let high_pressure = is_vram && self.device_local_pressure();
-            let (t0, n0) = (crate::tick::Tick::now(), self.arena.blocks());
-            let got = self.arena.alloc(&self.d.dev, ty, is_target, is_vram, high_pressure, req, done, self.serial + 1);
-            if self.arena.blocks() > n0 {
+            let (t0, n0) = (crate::tick::Tick::now(), self.res.arena.blocks());
+            let got = self.res.arena.alloc(&self.d.dev, ty, is_target, is_vram, high_pressure, req, done, self.sync.serial + 1);
+            if self.res.arena.blocks() > n0 {
                 self.pf(if is_vram { "img:    of which a new arena block in VRAM (vkAllocateMemory)" } else { "img:    of which a new arena block in GTT (vkAllocateMemory)" }, t0);
             } else {
                 self.pf("img:    of which the arena's first fit", t0);
             }
             match got {
                 Got::Piece(m, off, piece) => {
-                    self.arena.made(image, self.last_draw_serial);
+                    self.res.arena.made(image, self.sync.last_draw_serial);
                     return Some((m, off, piece));
                 }
                 Got::FreshPiece(m, off, piece, b_ready) => {
@@ -1200,10 +1200,10 @@ impl crate::VulkanBackend {
                         if !self.wait_fresh(b_ready, "image memory waited for a fresh arena block (GPU past a submission made after its allocation)") {
                             return None;
                         }
-                        self.arena.made(image, self.last_draw_serial);
+                        self.res.arena.made(image, self.sync.last_draw_serial);
                     } else {
-                        self.arena.made_unready(image, self.last_draw_serial, b_ready);
-                        if b_ready > self.serial {
+                        self.res.arena.made_unready(image, self.sync.last_draw_serial, b_ready);
+                        if b_ready > self.sync.serial {
                             let _ = self.record_setup(|_, _| {});
                         }
                     }

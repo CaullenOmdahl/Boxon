@@ -199,7 +199,7 @@ fn main() {
     for (k, t, n) in be.gpu_classes() {
         println!("  gpu {t:>8.4} s {n:>6}x  {k}");
     }
-    println!("sync: precise {} {:?}", std::env::var("VKB_SYNC").map_or(true, |v| v != "global"), be.sync_stats);
+    println!("sync: precise {} {:?}", std::env::var("VKB_SYNC").map_or(true, |v| v != "global"), be.sync.sync_stats);
     for l in be.gpu_dispatch_report() {
         println!("  {l}");
     }

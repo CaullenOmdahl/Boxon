@@ -9,19 +9,19 @@ impl VulkanBackend {
     /// until `take_views` retires the view.
     pub(crate) fn img_blob(&mut self, binding: u32, view: vk::ImageView) -> Blob {
         let cache_key = (binding, view.as_raw());
-        if let Some(&blob) = self.img_blobs.get(&cache_key) {
+        if let Some(&blob) = self.desc.img_blobs.get(&cache_key) {
             return blob;
         }
-        let (ty, sz) = if binding == 0 { (vk::DescriptorType::SAMPLED_IMAGE, self.dsz[0]) } else { (vk::DescriptorType::STORAGE_IMAGE, self.dsz[1]) };
+        let (ty, sz) = if binding == 0 { (vk::DescriptorType::SAMPLED_IMAGE, self.desc.dsz[0]) } else { (vk::DescriptorType::STORAGE_IMAGE, self.desc.dsz[1]) };
         let info = vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL);
         let mut out = Blob::new(sz);
         let g = if binding == 0 { vk::DescriptorGetInfoEXT::default().ty(ty).data(vk::DescriptorDataEXT { p_sampled_image: &info }) } else { vk::DescriptorGetInfoEXT::default().ty(ty).data(vk::DescriptorDataEXT { p_storage_image: &info }) };
-        unsafe { self.dbx.get_descriptor(&g, &mut out) };
-        self.img_blobs.insert(cache_key, out);
+        unsafe { self.desc.dbx.get_descriptor(&g, &mut out) };
+        self.desc.img_blobs.insert(cache_key, out);
         out
     }
     pub(crate) fn view_for(&mut self, key: ViewKey, depth: bool, _sample: bool) -> Result<vk::ImageView, String> {
-        if let Some(v) = self.views.get(&key) {
+        if let Some(v) = self.res.views.get(&key) {
             return Ok(*v);
         }
         // The depth plane, or the stencil plane for a stencil view (`viewdesc::components`).
@@ -45,8 +45,8 @@ impl VulkanBackend {
             ci = ci.push_next(&mut min_lod);
         }
         let v = unsafe { self.d.dev.create_image_view(&ci, None) }.map_err(|e| format!("create_image_view {key:?}: {e}"))?;
-        self.views.insert(key, v);
-        self.views_of.entry(key.image).or_default().push(key);
+        self.res.views.insert(key, v);
+        self.res.views_of.entry(key.image).or_default().push(key);
         Ok(v)
     }
 
@@ -56,11 +56,11 @@ impl VulkanBackend {
     /// Note: [`Self::img_blob`], [`Self::view_for`], and [`Self::null_view`] are additive read-through
     /// caches that do not invalidate existing view/image mappings and therefore do not bump `tex_epoch`.
     pub(crate) fn take_views(&mut self, image: vk::Image) -> Vec<vk::ImageView> {
-        let taken: Vec<vk::ImageView> = self.views_of.remove(&image).unwrap_or_default().iter().filter_map(|k| self.views.remove(k)).collect();
+        let taken: Vec<vk::ImageView> = self.res.views_of.remove(&image).unwrap_or_default().iter().filter_map(|k| self.res.views.remove(k)).collect();
         for &v in &taken {
             let raw = v.as_raw();
-            self.img_blobs.remove(&(0, raw));
-            self.img_blobs.remove(&(1, raw));
+            self.desc.img_blobs.remove(&(0, raw));
+            self.desc.img_blobs.remove(&(1, raw));
         }
         self.bump_tex_epoch();
         taken
@@ -68,7 +68,7 @@ impl VulkanBackend {
 
     /// A 1x1(x1) image standing in for a null view of dimension `dim` (D3D view dimension numbers).
     pub(crate) fn null_view(&mut self, dim: u32, storage: bool) -> Result<vk::ImageView, String> {
-        if let Some((_, v)) = self.nulls.get(&(dim, storage)) {
+        if let Some((_, v)) = self.res.nulls.get(&(dim, storage)) {
             return Ok(*v);
         }
         let (dimension, layers, ty) = match dim {
@@ -85,7 +85,7 @@ impl VulkanBackend {
         let lc = if ty == vk::ImageViewType::TYPE_2D_ARRAY || ty == vk::ImageViewType::TYPE_1D_ARRAY { 1 } else { layers as u32 };
         let key = ViewKey { image: img.image, ty, fmt: img.fmt, mip: 0, mips: 1, layer: 0, layers: lc, min_lod: 0, comps: 0 };
         let v = self.view_for(key, false, false)?;
-        self.nulls.insert((dim, storage), (img, v));
+        self.res.nulls.insert((dim, storage), (img, v));
         Ok(v)
     }
 }

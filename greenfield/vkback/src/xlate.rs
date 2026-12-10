@@ -234,7 +234,7 @@ impl VulkanBackend {
     /// A job found running past `STUCK`: counted and noted once per job, and its pipeline is not
     /// waited for.
     fn job_stuck(&mut self, key: &str, running: Duration) -> NotMade {
-        if self.hold.stuck_jobs.insert(key.to_owned()) {
+        if self.pipes.hold.stuck_jobs.insert(key.to_owned()) {
             STUCK_JOBS.fetch_add(1, Relaxed);
             self.note("translation job running past 60 s (its pipelines are not waited for; their draws are dropped, counted)", || format!("{key}: {:.0} s", running.as_secs_f64()));
         }
@@ -257,7 +257,7 @@ impl VulkanBackend {
                 pending = true;
                 continue;
             }
-            match state(&self.translating, &hash) {
+            match state(&self.pipes.translating, &hash) {
                 Some(job) => match judge(&job, Instant::now()) {
                     Err(JobErr::Failed(e)) => return Err(NotMade::Failed(format!("{cstage} {hash}: {e}"))),
                     Err(JobErr::Stuck(t)) => return Err(self.job_stuck(&hash, t)),
@@ -273,7 +273,7 @@ impl VulkanBackend {
                         continue;
                     }
                     let tools = self.cfg.tools.clone();
-                    start(&self.translating, hash.clone(), front, move || tools.obtain(&cstage, &hash).map(|_| ()));
+                    start(&self.pipes.translating, hash.clone(), front, move || tools.obtain(&cstage, &hash).map(|_| ()));
                 }
             }
             pending = true;
@@ -320,7 +320,7 @@ impl VulkanBackend {
             if let Some(code) = ready(self) {
                 return Ok(Some(code));
             }
-            match state(&self.translating, &key) {
+            match state(&self.pipes.translating, &key) {
                 Some(job) => match judge(&job, Instant::now()) {
                     Err(JobErr::Failed(e)) => {
                         self.note("rectangle geometry stage not made (rectangles fall back)", || e);
@@ -335,7 +335,7 @@ impl VulkanBackend {
                 },
                 None => {
                     let (tools, vs, ps) = (self.cfg.tools.clone(), vs.clone(), ps.clone());
-                    start(&self.translating, key.clone(), wait, move || tools.rect_gs((&vs.0, &vs.1), ps.as_ref().map(|p| (p.0.as_str(), p.1.as_str()))).map(|_| ()));
+                    start(&self.pipes.translating, key.clone(), wait, move || tools.rect_gs((&vs.0, &vs.1), ps.as_ref().map(|p| (p.0.as_str(), p.1.as_str()))).map(|_| ()));
                 }
             }
             if !wait || !self.wait_translation("wait: rectangle geometry stage") {

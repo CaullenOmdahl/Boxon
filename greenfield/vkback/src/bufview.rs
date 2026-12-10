@@ -27,9 +27,9 @@ impl VulkanBackend {
         let Some((boff, dsz, cnt)) = self.rtas.desc_layout() else {
             return Ok(());
         };
-        let blob = as_blob(&self.dbx, dsz, 0);
+        let blob = as_blob(&self.desc.dbx, dsz, 0);
         let total = u64::from(cnt) * dsz;
-        let db = self.dbuf0.buf;
+        let db = self.desc.dbuf0.buf;
         if blob.iter().all(|&b| b == 0) {
             return self.one_shot_timed(|cb| unsafe { self.vk.cmd_fill_buffer(cb, db, boff, total, 0) });
         }
@@ -39,9 +39,9 @@ impl VulkanBackend {
         while done < total {
             let n = chunk.min(total - done);
             for i in 0..(n / sz) {
-                unsafe { std::ptr::copy_nonoverlapping(blob.as_ptr(), self.stage.ptr.add((i * sz) as usize), sz as usize) };
+                unsafe { std::ptr::copy_nonoverlapping(blob.as_ptr(), self.desc.stage.ptr.add((i * sz) as usize), sz as usize) };
             }
-            let sb = self.stage.buf;
+            let sb = self.desc.stage.buf;
             self.one_shot_timed(|cb| unsafe {
                 self.vk.cmd_copy_buffer(cb, sb, db, &[vk::BufferCopy { src_offset: 0, dst_offset: boff + done, size: n }])
             })?;
@@ -69,9 +69,9 @@ impl VulkanBackend {
         if slots.iter().all(|&s| s >= cnt) {
             return;
         }
-        let blob = as_blob(&self.dbx, dsz, tlas_addr);
-        let dbuf = self.dbuf0.buf;
-        let st = self.strides.as_ref().map(|b| b.buf);
+        let blob = as_blob(&self.desc.dbx, dsz, tlas_addr);
+        let dbuf = self.desc.dbuf0.buf;
+        let st = self.desc.strides.as_ref().map(|b| b.buf);
         let stride_word = if tlas_addr != 0 { fmt::VIEW_AS } else { 0u32 };
         let _ = self.record_setup(|d, cb| unsafe {
             for &index in slots {
@@ -106,14 +106,14 @@ impl VulkanBackend {
     /// Maps a flat descriptor slot index back to its guest virtual slot address across all live heaps.
     #[inline]
     pub(crate) fn slot_addr_of(&self, index: u32) -> Option<u64> {
-        crate::slotwrite::slot_addr_of_heaps(&self.view_heaps, index)
+        crate::slotwrite::slot_addr_of_heaps(&self.desc.view_heaps, index)
     }
 
     /// Nulls whichever image descriptor binding (`0` SRV or `1` UAV) was active before a slot stopped showing an image.
     #[inline]
     pub(crate) fn null_cleared_image_binding(&mut self, index: u32) {
-        let was_uav = self.uav_image_slots.remove(index);
-        let nb = self.null_blobs[usize::from(was_uav)];
+        let was_uav = self.desc.uav_image_slots.remove(index);
+        let nb = self.desc.null_blobs[usize::from(was_uav)];
         self.queue_desc(u32::from(was_uav), index, &nb);
     }
 
@@ -127,8 +127,8 @@ impl VulkanBackend {
     /// routing through GPU-ordered `dbuf0` writes when `gpu_ordered` is set.
     fn update_img_binding_bits_ordered(&mut self, index: u32, srv: bool, had_img: bool, gpu_ordered: bool) {
         if srv {
-            if self.uav_image_slots.remove(index) {
-                let nb = self.null_blobs[1];
+            if self.desc.uav_image_slots.remove(index) {
+                let nb = self.desc.null_blobs[1];
                 if gpu_ordered {
                     self.queue_desc_gpu_ordered(1, index, &nb);
                 } else {
@@ -136,15 +136,15 @@ impl VulkanBackend {
                 }
             }
         } else {
-            if had_img && !self.uav_image_slots.contains(index) {
-                let nb = self.null_blobs[0];
+            if had_img && !self.desc.uav_image_slots.contains(index) {
+                let nb = self.desc.null_blobs[0];
                 if gpu_ordered {
                     self.queue_desc_gpu_ordered(0, index, &nb);
                 } else {
                     self.queue_desc(0, index, &nb);
                 }
             }
-            self.uav_image_slots.insert(index);
+            self.desc.uav_image_slots.insert(index);
             // INVARIANT (#117, #197): Do not insert `read_hooks` unconditionally for every UAV
             // image; `texback_slot` / `twin` / `exact` manage `read_hooks`, while `FastCommit` +
             // `SlotPrepSnap` maintain `uav_image_slots` directly so buffer overwrites stay parallel.
@@ -176,9 +176,9 @@ impl VulkanBackend {
             self.queue_desc(binding, index, &blob);
         }
         self.show_image(index, Some(image));
-        if known_placed || self.placed_keys.contains_key(&resource) || self.evictable(resource) || self.images.get(&resource).is_some_and(|i| i.depth) {
+        if known_placed || self.res.placed_keys.contains_key(&resource) || self.evictable(resource) || self.res.images.get(&resource).is_some_and(|i| i.depth) {
             self.slot_set(index, Some(resource));
-        } else if self.slot_img.get(index as usize).copied().unwrap_or(0) != 0 {
+        } else if self.res.slot_img.get(index as usize).copied().unwrap_or(0) != 0 {
             self.slot_set(index, None);
         }
         self.slot_read_hooks(addr, index);
@@ -206,8 +206,8 @@ impl VulkanBackend {
         };
         let (off, len) = (first * esize, (num * esize).min(rsize.saturating_sub(first * esize)));
         // VKB_WATCH_SHADER: the decoded view next to its description (`watch_dump`).
-        if !self.slot_dbg.is_empty() {
-            if let Some(d) = self.slot_dbg.get_mut(&index) {
+        if !self.desc.slot_dbg.is_empty() {
+            if let Some(d) = self.desc.slot_dbg.get_mut(&index) {
                 d.push_str(&format!(" => buffer {:#x}+{len:#x} entry {entry:#x}", base + off));
             }
         }
@@ -248,18 +248,18 @@ impl VulkanBackend {
         let rt_on = crate::config_overlay::rt_enabled();
         let eff_at = if rt_on { at } else { 0 };
         let stored_at = if !rt_on && at != 0 { Self::RT_NULLED_VIEW_ADDR } else { eff_at };
-        self.view_addr.insert(slot_addr, stored_at);
+        self.desc.view_addr.insert(slot_addr, stored_at);
         self.rtas.register_structure_view(index, eff_at, self.present_no);
         let tlas_addr = if eff_at != 0 { self.rtas.tlas_address_for(eff_at).unwrap_or(0) } else { 0 };
         self.write_as_slot(index, tlas_addr);
-        let st = self.strides.as_ref().map(|b| b.buf).filter(|_| u64::from(index) < SLOT_STRIDES_COUNT);
+        let st = self.desc.strides.as_ref().map(|b| b.buf).filter(|_| u64::from(index) < SLOT_STRIDES_COUNT);
         if let Some(st) = st {
             // The entries `slot_reset` owed are these.
-            if self.stride_owed == Some(index) {
-                self.stride_owed = None;
+            if self.desc.stride_owed == Some(index) {
+                self.desc.stride_owed = None;
             }
             if eff_at != 0 {
-                self.buffer_slots.insert(index);
+                self.desc.buffer_slots.insert(index);
             }
             let stride_word = if tlas_addr != 0 { fmt::VIEW_AS } else { 0u32 };
             self.queue_write(st, u64::from(index) * 4, &stride_word.to_le_bytes());
@@ -294,27 +294,27 @@ impl VulkanBackend {
             }
         }
         if fast_idx.is_some() {
-            self.view_addr.insert_at(slot_addr, fast_idx, addr);
+            self.desc.view_addr.insert_at(slot_addr, fast_idx, addr);
         } else {
-            self.view_addr.insert(slot_addr, addr);
+            self.desc.view_addr.insert(slot_addr, addr);
         }
         // The stride table first: a slot that ends up null below must not keep the previous view's
         // entry (vk18: a null CBV kept 0x80000008, sending its reads down the typed-buffer path).
         // boxon-gpu-vk `write_view_address`: a buffer view's title address (where it begins), 0 for a
         // constant view. Written here where the view is nulled or copied below, else by its job.
-        let st = self.strides.as_ref().map(|b| b.buf).filter(|_| u64::from(index) < SLOT_STRIDES_COUNT);
+        let st = self.desc.strides.as_ref().map(|b| b.buf).filter(|_| u64::from(index) < SLOT_STRIDES_COUNT);
         let va = if cbv { 0 } else { addr };
         let mut had_buf = false;
         if st.is_some() {
             // The entries `slot_reset` owed are these.
-            if self.stride_owed == Some(index) {
-                self.stride_owed = None;
+            if self.desc.stride_owed == Some(index) {
+                self.desc.stride_owed = None;
                 had_buf = true;
             }
             if va != 0 || entry != 0 {
-                self.buffer_slots.insert(index);
+                self.desc.buffer_slots.insert(index);
             } else {
-                had_buf |= self.buffer_slots.remove(index);
+                had_buf |= self.desc.buffer_slots.remove(index);
             }
         }
         let stride_now = |be: &mut Self| {
@@ -337,17 +337,17 @@ impl VulkanBackend {
             if entry != 0 {
                 stride_now(self);
             } else if had_buf {
-                self.stride_owed = Some(index);
+                self.desc.stride_owed = Some(index);
             }
             if addr == 0 && self.hot_counts.record_addr_zero() {
                 self.note("buffer view of address 0 (null)", || format!("slot {index} len {len}"));
             }
             let already_null = u64::from(index) < SLOT_STRIDES_COUNT
-                && !self.non_null_slots.contains(index)
+                && !self.desc.non_null_slots.contains(index)
                 && !had_buf
                 && entry == 0
-                && !self.image_slots.contains(index)
-                && !self.read_hooks.contains(index);
+                && !self.desc.image_slots.contains(index)
+                && !self.desc.read_hooks.contains(index);
             if !already_null {
                 self.write_null_slot(index);
             }
@@ -370,11 +370,11 @@ impl VulkanBackend {
                 return false;
             }
             let kind = if cbv { exact::ExactKind::Constant } else if kind == 0 { exact::ExactKind::Shader } else { exact::ExactKind::Unordered };
-            self.read_hooks.insert(index);
+            self.desc.read_hooks.insert(index);
             self.exact_view(index, exact::Key { addr, len, kind });
             return false;
         }
-        self.non_null_slots.insert(index);
+        self.desc.non_null_slots.insert(index);
         let entry_opt = st.and_then(|_| (va != 0 || entry != 0 || had_buf).then_some(entry));
         let job = descjob::BufJob { index, kind: kind as u8, cbv, twin, addr, len, texel, entry: entry_opt, clear_img: false };
         let made = self.run_job(descjob::Job::Buf(job), now);
@@ -383,7 +383,7 @@ impl VulkanBackend {
             let (what, pipe) = (if cbv { "CBV" } else if kind == 0 { "SRV" } else { "UAV" }, self.rec.cur_pipeline);
             let tl = umem::timeline::hole("buffer view over no title memory", addr);
             self.note(descjob::uncommitted_kind(addr), || format!("{what} {addr:#x} len {len} tm_committed {c} slot {index} pipeline {pipe:#x} {tl}"));
-            if !self.batch {
+            if !self.sync.batch {
                 eprintln!("[uncommitted-view] {} slot {index} {addr:#x}+{len:#x} (pipeline {:#x})", if kind == 0 { "SRV" } else { "UAV" }, self.rec.cur_pipeline);
             }
         }

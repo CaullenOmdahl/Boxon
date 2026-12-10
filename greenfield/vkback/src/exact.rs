@@ -323,7 +323,7 @@ impl VulkanBackend {
             return;
         }
         let pool_cap = exact_pool_bytes(crate::arena::detected_vram_bytes());
-        if self.exact_buf.is_none() {
+        if self.desc.exact_buf.is_none() {
             let usage = vk::BufferUsageFlags::STORAGE_BUFFER
                 | vk::BufferUsageFlags::UNIFORM_BUFFER
                 | vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER
@@ -331,18 +331,18 @@ impl VulkanBackend {
                 | vk::BufferUsageFlags::TRANSFER_DST
                 | vk::BufferUsageFlags::TRANSFER_SRC;
             match self.d.buffer(pool_cap, usage, false) {
-                Ok(b) => self.exact_buf = Some(b),
+                Ok(b) => self.desc.exact_buf = Some(b),
                 Err(e) => {
                     self.fail("buffer view not on 4 bytes: no buffer for copies (null)", || e);
                     return;
                 }
             }
         }
-        let Some(off) = self.exact.attach_with_cap(index, key, self.serial + 1, pool_cap) else {
+        let Some(off) = self.desc.exact.attach_with_cap(index, key, self.sync.serial + 1, pool_cap) else {
             self.fail("buffer view not on 4 bytes without room for a copy (null)", || format!("{:#x} len {}", key.addr, key.len));
             return;
         };
-        let at = self.exact_buf.as_ref().map_or(0, |b| b.addr) + off;
+        let at = self.desc.exact_buf.as_ref().map_or(0, |b| b.addr) + off;
         self.note(
             match key.kind {
                 ExactKind::Shader => "buffer view not on 4 bytes (own copy, shader view)",
@@ -361,18 +361,18 @@ impl VulkanBackend {
             let blob = self.buf_blob(b, at, key.bytes(), vk::Format::UNDEFINED);
             self.queue_desc(b, i, &blob);
         }
-        self.exact.read(index);
+        self.desc.exact.read(index);
     }
 
     /// A typed view of slot `index` that shows a home (`exact_view`): its texel buffer descriptor
     /// and immutable companion `R16*_UINT` twin (`index + RAW_TWIN`), on the home as well.
     pub(crate) fn exact_texel(&mut self, index: u32, srv: bool, format: u32) {
-        let Some((key, off)) = self.exact.home_of(index) else { return };
+        let Some((key, off)) = self.desc.exact.home_of(index) else { return };
         let Some((vf, _)) = crate::fmt::dxgi(format, false) else { return };
         let twin_vf = crate::fmt::raw_u16_twin(format)
             .and_then(|tf| crate::fmt::dxgi(tf, false))
             .map_or(vf, |(f, _)| f);
-        let at = self.exact_buf.as_ref().map_or(0, |b| b.addr) + off;
+        let at = self.desc.exact_buf.as_ref().map_or(0, |b| b.addr) + off;
         let binding = if srv { 2 } else { 3 };
         let blob = self.buf_blob(binding, at, key.len, vf);
         self.queue_desc(binding, index, &blob);
@@ -386,20 +386,20 @@ impl VulkanBackend {
     /// every vertex of mesh b7a81f5b read index 0). vk31, once per op: 101,279 copies of
     /// 288 KB in about three world minutes.
     pub(crate) fn exact_copy_due(&mut self, cb: vk::CommandBuffer) {
-        if !self.exact.any_due() {
+        if !self.desc.exact.any_due() {
             return;
         }
         // Precise sync: one copy per epoch (`Homes::take_due`); otherwise every op is its own.
-        let epoch = if self.precise { self.sync_stats.epochs } else { u64::MAX - 1 - (self.draws + self.dispatches) };
-        let due = self.exact.take_due(epoch);
+        let epoch = if self.sync.precise { self.sync.sync_stats.epochs } else { u64::MAX - 1 - (self.draws + self.dispatches) };
+        let due = self.desc.exact.take_due(epoch);
         if due.is_empty() {
             return;
         }
-        let Some((dst, base)) = self.exact_buf.as_ref().map(|b| (b.buf, b.addr)) else { return };
+        let Some((dst, base)) = self.desc.exact_buf.as_ref().map(|b| (b.buf, b.addr)) else { return };
         self.end_pass(cb);
         self.barrier_all(cb);
         for (key, off) in due {
-            self.pins.pin_transient(key.addr, key.len);
+            self.res.pins.pin_transient(key.addr, key.len);
             let spans = self.tm.as_ref().map(|t| exact_copy_spans(t, key.addr, key.len)).unwrap_or_default();
             if spans.is_empty() {
                 let tl = umem::timeline::hole("buffer view not on 4 bytes: title memory gone before its copy", key.addr);
@@ -433,10 +433,10 @@ impl VulkanBackend {
                     }
                 }
                 if key.kind == ExactKind::Unordered {
-                    self.exact_back.push((base + off + s.rel_off, base + off + snap + s.rel_off, s.device_address, s.len));
+                    self.desc.exact_back.push((base + off + s.rel_off, base + off + snap + s.rel_off, s.device_address, s.len));
                 }
             }
-            self.exact_copies += 1;
+            self.desc.exact_copies += 1;
         }
         self.barrier_all(cb);
     }
@@ -447,17 +447,17 @@ impl VulkanBackend {
     /// had is not written back (the same as a write that did not happen, unless another view wrote
     /// that byte in between).
     pub(crate) fn exact_write_back(&mut self) {
-        if self.exact_back.is_empty() {
+        if self.desc.exact_back.is_empty() {
             return;
         }
-        let Some(cb) = self.cb else { return };
-        let todo = std::mem::take(&mut self.exact_back);
+        let Some(cb) = self.sync.cb else { return };
+        let todo = std::mem::take(&mut self.desc.exact_back);
         self.end_pass(cb);
         self.barrier_all(cb);
         // The bind cache does not know about this compute pipeline (as for rect lists).
-        self.bound.1[1] = vk::Pipeline::null();
-        self.bound.2[1] = vk::PipelineLayout::null();
-        unsafe { self.vk.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.writeback.0) };
+        self.sync.bound.1[1] = vk::Pipeline::null();
+        self.sync.bound.2[1] = vk::PipelineLayout::null();
+        unsafe { self.vk.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipes.writeback.0) };
         for (copy, snap, title, len) in todo {
             let mut pc = [0u8; 28];
             pc[..8].copy_from_slice(&copy.to_le_bytes());
@@ -465,13 +465,13 @@ impl VulkanBackend {
             pc[16..24].copy_from_slice(&title.to_le_bytes());
             pc[24..28].copy_from_slice(&(len as u32).to_le_bytes());
             unsafe {
-                self.vk.cmd_push_constants(cb, self.writeback.1, vk::ShaderStageFlags::COMPUTE, 0, &pc);
+                self.vk.cmd_push_constants(cb, self.pipes.writeback.1, vk::ShaderStageFlags::COMPUTE, 0, &pc);
                 self.vk.cmd_dispatch(cb, len.div_ceil(64).clamp(1, 65_535) as u32, 1, 1);
             }
-            self.exact_backs += 1;
+            self.desc.exact_backs += 1;
         }
         self.barrier_all(cb);
-        self.need_barrier = true;
+        self.sync.need_barrier = true;
     }
 }
 

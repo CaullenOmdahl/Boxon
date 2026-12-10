@@ -85,12 +85,12 @@ impl VulkanBackend {
     /// The texture the GPU writes at `address` that a view placed there with description `rd`
     /// shows: same size, levels and layers, texels of the same width (boxon-gpu-vk `alias_of`).
     pub(crate) fn alias_at(&self, address: u64, rd: &ResourceDesc) -> Option<u64> {
-        alias_at_ro(&self.targets_at, &self.images, address, rd)
+        alias_at_ro(&self.res.targets_at, &self.res.images, address, rd)
     }
 
     /// The provider's key of texture `id`: its placed key, else its object.
     pub(crate) fn tex_key_of(&self, id: u64) -> frame::texture::TexKey {
-        match self.placed_keys.get(&id) {
+        match self.res.placed_keys.get(&id) {
             Some(&(address, desc)) => frame::texture::TexKey::Placed { address, desc },
             None => frame::texture::TexKey::Object(id),
         }
@@ -122,28 +122,30 @@ impl VulkanBackend {
         // resource per description at 0, `resource::texture_at`). By the start rule they all went
         // stale at each other's creation, targets included (t5: 31,175 images made at 0).
         if address == 0 {
-            self.placed_keys.insert(id, (address, desc));
+            self.res.placed_keys.insert(id, (address, desc));
             self.bump_tex_epoch();
             return;
         }
         let Some(len) = self
+            .res
             .fill_info
             .get(&id)
             .and_then(|info| info.tiled_bytes)
-            .or_else(|| self.tex.as_mut().and_then(|p| p(&frame::texture::TexKey::Placed { address, desc })).and_then(|(i, _)| i.tiled_bytes))
+            .or_else(|| self.res.tex.as_mut().and_then(|p| p(&frame::texture::TexKey::Placed { address, desc })).and_then(|(i, _)| i.tiled_bytes))
         else {
             return;
         };
         let end = address + len.max(1);
         let gone: Vec<u64> = self
+            .res
             .placed_at
             .range((address.saturating_sub(HEAD - 1), 0)..(address.saturating_add(HEAD), 0))
             .filter(|&(&(at, other), &e)| other != id && !(at == address && e == end) && heads_meet(at, e, address, end))
             .map(|(&(_, other), _)| other)
             .collect();
         for old in gone {
-            let keep_until_rewritten = self.images.contains_key(&old);
-            let slots: Vec<u32> = self.img_slots.remove(&old).unwrap_or_default().into_iter().filter(|&s| self.slot_img.get(s as usize) == Some(&old)).collect();
+            let keep_until_rewritten = self.res.images.contains_key(&old);
+            let slots: Vec<u32> = self.res.img_slots.remove(&old).unwrap_or_default().into_iter().filter(|&s| self.res.slot_img.get(s as usize) == Some(&old)).collect();
             self.count_remade(crate::remade::Why::Supersede, slots.len());
             for s in slots {
                 self.slot_set(s, None);
@@ -151,18 +153,18 @@ impl VulkanBackend {
                     self.write_null_slot(s);
                 }
                 if let Some(at) = self.slot_addr_of(s) {
-                    self.superseded.push(at);
+                    self.desc.superseded.push(at);
                 }
             }
-            if let Some(key) = self.placed_keys.remove(&old) {
-                self.placed_ids.remove(&key);
-                self.placed_at.remove(&(key.0, old));
+            if let Some(key) = self.res.placed_keys.remove(&old) {
+                self.res.placed_ids.remove(&key);
+                self.res.placed_at.remove(&(key.0, old));
             }
             self.destroy_object(old);
-            self.placed_gone += 1;
+            self.res.placed_gone += 1;
         }
-        self.placed_at.insert((address, id), end);
-        self.placed_keys.insert(id, (address, desc));
+        self.res.placed_at.insert((address, id), end);
+        self.res.placed_keys.insert(id, (address, desc));
         self.bump_tex_epoch();
     }
 
@@ -174,37 +176,37 @@ impl VulkanBackend {
         // image made while earlier batches may run, on the clock of the address-binding report
         // (devlost-3, H1 vs H2). Only those: a line for every slot write (~560k/s) cost the renderer
         // 4.1 of every 5 s (devlost3 d1/h2 against v1).
-        if umem::bindlog_on() && image.is_some_and(|m| self.arena.is_fresh(m)) {
+        if umem::bindlog_on() && image.is_some_and(|m| self.res.arena.is_fresh(m)) {
             let done = unsafe { self.d.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
-            umem::bindlog_line(format_args!("slot {index} img={:#x} serial={} done={done}", image.map_or(0, |m| m.as_raw()), self.serial));
+            umem::bindlog_line(format_args!("slot {index} img={:#x} serial={} done={done}", image.map_or(0, |m| m.as_raw()), self.sync.serial));
         }
         let new_raw = image.map_or(0, |m| m.as_raw());
-        let old_raw = self.shown.0.get(i).copied().unwrap_or(0);
+        let old_raw = self.res.shown.0.get(i).copied().unwrap_or(0);
         if old_raw == new_raw {
             if new_raw != 0 {
-                self.image_slots.insert(index);
+                self.desc.image_slots.insert(index);
             }
             return;
         }
-        if self.shown.0.len() <= i {
-            self.shown.0.resize(i + 1, 0);
+        if self.res.shown.0.len() <= i {
+            self.res.shown.0.resize(i + 1, 0);
         }
-        self.shown.0[i] = new_raw;
+        self.res.shown.0[i] = new_raw;
         if old_raw != 0 {
-            if let Some(n) = self.shown.1.get_mut(&old_raw) {
+            if let Some(n) = self.res.shown.1.get_mut(&old_raw) {
                 *n -= 1;
                 if *n == 0 {
-                    self.shown.1.remove(&old_raw);
+                    self.res.shown.1.remove(&old_raw);
                     // The last slot of an image kept for its slots (`retire_image`) shows something else.
-                    if let Some((views, img)) = self.kept_shown.remove(&old_raw) {
-                        self.retired.push((self.serial + 1, views, Some(img)));
+                    if let Some((views, img)) = self.res.kept_shown.remove(&old_raw) {
+                        self.res.retired.push((self.sync.serial + 1, views, Some(img)));
                     }
                 }
             }
         }
         if image.is_some() {
-            self.image_slots.insert(index);
-            *self.shown.1.entry(new_raw).or_insert(0) += 1;
+            self.desc.image_slots.insert(index);
+            *self.res.shown.1.entry(new_raw).or_insert(0) += 1;
         }
     }
 
@@ -214,50 +216,50 @@ impl VulkanBackend {
     pub(crate) fn apply_fast_tex_deltas(&mut self, img_deltas: &[(u64, u64)], res_deltas: &[(u64, u64, u32)]) {
         for &(old_raw, new_raw) in img_deltas {
             if old_raw != 0 {
-                if let Some(n) = self.shown.1.get_mut(&old_raw) {
+                if let Some(n) = self.res.shown.1.get_mut(&old_raw) {
                     *n -= 1;
                     if *n == 0 {
-                        self.shown.1.remove(&old_raw);
-                        if let Some((views, img)) = self.kept_shown.remove(&old_raw) {
-                            self.retired.push((self.serial + 1, views, Some(img)));
+                        self.res.shown.1.remove(&old_raw);
+                        if let Some((views, img)) = self.res.kept_shown.remove(&old_raw) {
+                            self.res.retired.push((self.sync.serial + 1, views, Some(img)));
                         }
                     }
                 }
             }
             if new_raw != 0 {
-                *self.shown.1.entry(new_raw).or_insert(0) += 1;
+                *self.res.shown.1.entry(new_raw).or_insert(0) += 1;
             }
         }
         for &(old_res, new_res, index) in res_deltas {
             if old_res != 0 {
-                if let Some(n) = self.naming.get_mut(&old_res) {
+                if let Some(n) = self.res.naming.get_mut(&old_res) {
                     *n = n.saturating_sub(1);
                     if *n == 0 {
-                        self.naming.remove(&old_res);
-                        self.unnamed.insert(old_res, (std::time::Instant::now(), self.frame_no));
+                        self.res.naming.remove(&old_res);
+                        self.res.unnamed.insert(old_res, (std::time::Instant::now(), self.res.frame_no));
                     }
                 }
             }
             if new_res != 0 {
-                let n = self.naming.entry(new_res).or_insert(0);
+                let n = self.res.naming.entry(new_res).or_insert(0);
                 *n += 1;
                 let naming = *n as usize;
-                let slots = self.img_slots.entry(new_res).or_default();
+                let slots = self.res.img_slots.entry(new_res).or_default();
                 slots.push(index);
                 if slots.len() > 2 * naming + 16 {
-                    let img = &self.slot_img;
+                    let img = &self.res.slot_img;
                     slots.retain(|&s| img.get(s as usize) == Some(&new_res));
                     slots.sort_unstable();
                     slots.dedup();
                 }
-                if *n == 1 && !self.unnamed.is_empty() {
-                    self.unnamed.remove(&new_res);
+                if *n == 1 && !self.res.unnamed.is_empty() {
+                    self.res.unnamed.remove(&new_res);
                 }
-                if !self.twins.is_empty() && self.has_twin(new_res) {
-                    self.read_hooks.insert(index);
+                if !self.desc.twins.is_empty() && self.has_twin(new_res) {
+                    self.desc.read_hooks.insert(index);
                 }
-                if !self.texw.deferred.is_empty() {
-                    let _ = self.texw.wake_deferred(new_res);
+                if !self.res.texw.deferred.is_empty() {
+                    let _ = self.res.texw.wake_deferred(new_res);
                 }
             }
         }
@@ -273,40 +275,41 @@ impl VulkanBackend {
     pub(crate) fn retire_image(&mut self, img: crate::Img, views: Vec<vk::ImageView>, why: &'static str) {
         use vk::Handle;
         let raw = img.image.as_raw();
-        if let Some(&n) = self.shown.1.get(&raw) {
+        if let Some(&n) = self.res.shown.1.get(&raw) {
             self.note(why, || format!("{n} slots; kept until they are written again"));
-            self.kept_shown.insert(raw, (views, img));
+            self.res.kept_shown.insert(raw, (views, img));
             return;
         }
         // Recorded and not yet submitted work goes with the next serial at the latest.
-        self.retired.push((self.serial + 1, views, Some(img)));
+        self.res.retired.push((self.sync.serial + 1, views, Some(img)));
     }
 
     /// #149: Sweeps stale descriptor slots that still show destroyed images pinned in
     /// `self.kept_shown`, rewriting each stale host slot to null so the image transitions
     /// into `self.retired` (`self.serial + 1`) instead of leaking VRAM across resets.
     pub(crate) fn sweep_kept_shown(&mut self) -> (usize, u64) {
-        if self.kept_shown.is_empty() {
+        if self.res.kept_shown.is_empty() {
             return (0, 0);
         }
         let stale: Vec<u32> = self
+            .res
             .shown
             .0
             .iter()
             .enumerate()
-            .filter_map(|(slot, &raw)| (raw != 0 && self.kept_shown.contains_key(&raw)).then_some(slot as u32))
+            .filter_map(|(slot, &raw)| (raw != 0 && self.res.kept_shown.contains_key(&raw)).then_some(slot as u32))
             .collect();
         if stale.is_empty() {
             return (0, 0);
         }
-        let before = self.kept_shown.len();
+        let before = self.res.kept_shown.len();
         for slot in &stale {
             self.write_null_slot(*slot);
             if let Some(at) = self.slot_addr_of(*slot) {
-                self.uncache.push(at);
+                self.desc.uncache.push(at);
             }
         }
-        let freed_imgs = before.saturating_sub(self.kept_shown.len());
+        let freed_imgs = before.saturating_sub(self.res.kept_shown.len());
         if freed_imgs > 0 {
             self.note("kept_shown swept (stale slots nulled)", || {
                 format!("{} slots, {} images retired", stale.len(), freed_imgs)
@@ -322,14 +325,14 @@ impl VulkanBackend {
     /// view starting lower cannot use (resource.rs `REPLACED`, texture.rs:1877 `read_from`).
     /// `index`, `v_addr`: the slot index and virtual slot address being written.
     pub(crate) fn hold_lower(&mut self, id: u64, first: u32, filled: bool, index: u32, v_addr: u64) {
-        if !filled || (first == 0 && self.held_from.is_empty()) {
+        if !filled || (first == 0 && self.res.held_from.is_empty()) {
             return;
         }
-        let exists = self.images.contains_key(&id);
-        match self.held_from.get(&id).copied() {
-            None if !exists && !self.lazy.contains_key(&id) => {
+        let exists = self.res.images.contains_key(&id);
+        match self.res.held_from.get(&id).copied() {
+            None if !exists && !self.res.lazy.contains_key(&id) => {
                 if first > 0 {
-                    self.held_from.insert(id, first);
+                    self.res.held_from.insert(id, first);
                     self.bump_tex_epoch();
                 }
             }
@@ -339,22 +342,22 @@ impl VulkanBackend {
                 // placed image is already resident, preserve `held_from`, keep `self.images[&id]`
                 // alive, and leave its existing slots bound; queue `v_addr` into `paced_slots` and
                 // `uncache` so it upgrades once budget allows.
-                if self.index_slots && self.live && self.index_placed_over_budget_for(v_addr) && exists {
+                if self.desc.index_slots && self.live && self.index_placed_over_budget_for(v_addr) && exists {
                     self.index_placed_pace(v_addr);
-                    self.uncache.push(v_addr);
+                    self.desc.uncache.push(v_addr);
                     return;
                 }
                 if first == 0 {
-                    self.held_from.remove(&id);
+                    self.res.held_from.remove(&id);
                 } else {
-                    self.held_from.insert(id, first);
+                    self.res.held_from.insert(id, first);
                 }
                 self.bump_tex_epoch();
-                let (Some(img), Some(&(k, state))) = (self.images.get(&id).copied(), self.tex_keys.get(&id)) else { return };
+                let (Some(img), Some(&(k, state))) = (self.res.images.get(&id).copied(), self.res.tex_keys.get(&id)) else { return };
                 if state != GPU_FILLED && state != GPU_UNFILLED {
                     return;
                 }
-                let want = self.tex.as_mut().and_then(|p| p(&k)).map_or(0, |(info, _)| info.base_level(first));
+                let want = self.res.tex.as_mut().and_then(|p| p(&k)).map_or(0, |(info, _)| info.base_level(first));
                 if want < img.base {
                     // The image lacks levels this view reads: it goes, and the caller makes one with
                     // them (boxon-gpu-vk replaces a host copy by one with more levels, resource.rs
@@ -364,25 +367,25 @@ impl VulkanBackend {
                     // words (their words stay cached: which heap a slot index of the shared index
                     // space belongs to is not kept, audit A6; one shader-visible view heap at a
                     // time is the unproven assumption there).
-                    let slots: Vec<u32> = self.img_slots.remove(&id).unwrap_or_default().into_iter().filter(|&s| s != index && self.slot_img.get(s as usize) == Some(&id)).collect();
+                    let slots: Vec<u32> = self.res.img_slots.remove(&id).unwrap_or_default().into_iter().filter(|&s| s != index && self.res.slot_img.get(s as usize) == Some(&id)).collect();
                     self.count_remade(crate::remade::Why::Level, slots.len());
                     for s in slots {
                         self.slot_set(s, None);
                         self.write_null_slot(s);
                         if let Some(at) = self.slot_addr_of(s) {
-                            self.uncache.push(at);
-                            self.retry_slots.push(at);
+                            self.desc.uncache.push(at);
+                            self.desc.retry_slots.push(at);
                         }
                     }
-                    self.images.remove(&id);
+                    self.res.images.remove(&id);
                     let views = self.take_views(img.image);
                     self.retire_image(img, views, "image replaced by one with more levels while descriptors show it");
                     self.bump_tex_epoch();
-                    self.texw.remove(id);
-                    self.texw.publish();
-                    self.tex_keys.remove(&id);
-                    self.fill_info.remove(&id);
-                    self.base_replaced += 1;
+                    self.res.texw.remove(id);
+                    self.res.texw.publish();
+                    self.res.tex_keys.remove(&id);
+                    self.res.fill_info.remove(&id);
+                    self.res.base_replaced += 1;
                     return;
                 }
                 if state == GPU_UNFILLED {
@@ -390,9 +393,9 @@ impl VulkanBackend {
                     // holds `first` so the pending fill in `refresh_dirty` will start there.
                     return;
                 }
-                self.texw.remove(id);
-                self.tex_keys.remove(&id);
-                self.fill_info.remove(&id);
+                self.res.texw.remove(id);
+                self.res.tex_keys.remove(&id);
+                self.res.fill_info.remove(&id);
                 if let Err(e) = self.upload(id, &img, Some(k)) {
                     self.note("texture fill of more levels failed", || e);
                 }
@@ -402,15 +405,15 @@ impl VulkanBackend {
                     // below, of the levels it held, takes the watch over again. The lower levels are
                     // then filled only when a view that starts lower is written anew: open.)
                     self.note("texture fill of more levels refused (kept the levels it holds)", || format!("{id:#x} from {first} (held from {h})"));
-                    self.held_from.insert(id, h);
+                    self.res.held_from.insert(id, h);
                     self.bump_tex_epoch();
-                    self.texw.remove(id);
-                    self.tex_keys.remove(&id);
+                    self.res.texw.remove(id);
+                    self.res.tex_keys.remove(&id);
                     if let Err(e) = self.upload(id, &img, Some(k)) {
                         self.note("texture fill of the levels it held failed", || e);
                     }
                 }
-                self.held_refills += 1;
+                self.res.held_refills += 1;
             }
             _ => {}
         }
@@ -419,58 +422,58 @@ impl VulkanBackend {
     /// Whether speculative `index_slots` placed-image creation has reached its per-present budget
     /// (`>= 256` images or `>= 4 ms` in `self.frame_no`).
     pub(crate) fn index_placed_over_budget(&mut self) -> bool {
-        self.texw.index_placed_over_budget(self.frame_no)
+        self.res.texw.index_placed_over_budget(self.res.frame_no)
     }
 
     /// Address-aware budget check granting active-draw root-table slots priority headroom (#210).
     pub(crate) fn index_placed_over_budget_for(&mut self, addr: u64) -> bool {
-        self.texw.index_placed_over_budget_for(self.frame_no, addr)
+        self.res.texw.index_placed_over_budget_for(self.res.frame_no, addr)
     }
 
     /// Updates sorted, merged `[table, table + ROOT_TABLE_PRIORITY_WINDOW)` ranges for the current
     /// `Execute` so active-draw placed textures take priority over speculative heap writes (#210).
     pub(crate) fn set_active_root_tables(&mut self, tables: &[u64]) {
-        self.texw.active_root_ranges.clear();
+        self.res.texw.active_root_ranges.clear();
         if tables.is_empty() {
             return;
         }
         let win = crate::texwatch::ROOT_TABLE_PRIORITY_WINDOW;
-        self.texw.active_root_ranges.reserve(tables.len());
+        self.res.texw.active_root_ranges.reserve(tables.len());
         for &t in tables {
             if t != 0 {
-                self.texw.active_root_ranges.push((t, t.saturating_add(win)));
+                self.res.texw.active_root_ranges.push((t, t.saturating_add(win)));
             }
         }
-        self.texw.active_root_ranges.sort_unstable_by_key(|r| r.0);
+        self.res.texw.active_root_ranges.sort_unstable_by_key(|r| r.0);
         let mut out = 0usize;
-        for i in 0..self.texw.active_root_ranges.len() {
-            let cur = self.texw.active_root_ranges[i];
-            if out > 0 && cur.0 <= self.texw.active_root_ranges[out - 1].1 {
-                self.texw.active_root_ranges[out - 1].1 =
-                    self.texw.active_root_ranges[out - 1].1.max(cur.1);
+        for i in 0..self.res.texw.active_root_ranges.len() {
+            let cur = self.res.texw.active_root_ranges[i];
+            if out > 0 && cur.0 <= self.res.texw.active_root_ranges[out - 1].1 {
+                self.res.texw.active_root_ranges[out - 1].1 =
+                    self.res.texw.active_root_ranges[out - 1].1.max(cur.1);
             } else {
-                self.texw.active_root_ranges[out] = cur;
+                self.res.texw.active_root_ranges[out] = cur;
                 out += 1;
             }
         }
-        self.texw.active_root_ranges.truncate(out);
+        self.res.texw.active_root_ranges.truncate(out);
     }
 
     /// Pre-creates and queues GPU detile for a newly registered placed texture SRV on `ViewEntry`
     /// arrival ahead of `ExecuteCommandLists`, bounded to `64` images / `1.5 ms` per present (#210).
     pub(crate) fn prewarm_placed_entry(&mut self, r: &[u32; 14], d: &[u32; 16], allow: bool) {
-        if !allow || !self.live || (r[12] & 7) != 0 || !self.texw.prewarm_under_budget(self.frame_no) {
+        if !allow || !self.live || (r[12] & 7) != 0 || !self.res.texw.prewarm_under_budget(self.res.frame_no) {
             return;
         }
         let address = u64::from(d[10]) | (u64::from(d[11]) << 32);
-        if address == 0 || self.targets_at.contains_key(&address) {
+        if address == 0 || self.res.targets_at.contains_key(&address) {
             return;
         }
         let mut key_words = *r;
         key_words[1] = 0;
         key_words[13] = 0;
-        if let Some(&existing_id) = self.placed_ids.get(&(address, key_words))
-            && (self.images.contains_key(&existing_id) || self.lazy.contains_key(&existing_id))
+        if let Some(&existing_id) = self.res.placed_ids.get(&(address, key_words))
+            && (self.res.images.contains_key(&existing_id) || self.res.lazy.contains_key(&existing_id))
         {
             return;
         }
@@ -482,34 +485,34 @@ impl VulkanBackend {
         if rd.is_buffer() || (rd.flags & 7) != 0 || !matches!(rd.dimension, 2..=4) {
             return;
         }
-        let prev_gtt = self.life.next_in_gtt;
+        let prev_gtt = self.res.life.next_in_gtt;
         let place = self.texture_place();
         if place == crate::srclife::Place::None {
-            self.life.next_in_gtt = prev_gtt;
+            self.res.life.next_in_gtt = prev_gtt;
             return;
         }
-        let next = 0x8000_0000_0000_0000u64 | self.placed_next;
-        let id = *self.placed_ids.entry((address, key_words)).or_insert(next);
+        let next = 0x8000_0000_0000_0000u64 | self.res.placed_next;
+        let id = *self.res.placed_ids.entry((address, key_words)).or_insert(next);
         if id == next {
-            self.placed_next += 1;
+            self.res.placed_next += 1;
         }
         if self.lazy_source_gone(id) {
-            self.life.next_in_gtt = prev_gtt;
+            self.res.life.next_in_gtt = prev_gtt;
             return;
         }
         let first = if d[1] == 4 { d[4].min(15) } else { 0 };
-        if first > 0 && !self.held_from.contains_key(&id) {
-            self.held_from.insert(id, first);
+        if first > 0 && !self.res.held_from.contains_key(&id) {
+            self.res.held_from.insert(id, first);
             self.bump_tex_epoch();
         }
         let t0 = crate::tick::Tick::now();
         if let Ok(img) = self.make_image(&rd, id, Some(frame::texture::TexKey::Placed { address, desc: key_words })) {
             let us = t0.elapsed().as_micros() as u64;
-            self.texw.prewarm_record(self.frame_no, us);
+            self.res.texw.prewarm_record(self.res.frame_no, us);
             self.pf("be:  prewarm placed image on ViewEntry", t0);
-            self.images.insert(id, img);
+            self.res.images.insert(id, img);
             self.bump_tex_epoch();
-            self.unnamed.insert(id, (std::time::Instant::now(), self.frame_no));
+            self.res.unnamed.insert(id, (std::time::Instant::now(), self.res.frame_no));
             self.supersede_placed(id, address, key_words);
         }
     }
@@ -517,24 +520,24 @@ impl VulkanBackend {
     /// Records one speculative `index_slots` placed-image creation taking `us` microseconds in the
     /// current `self.frame_no`.
     pub(crate) fn index_placed_record(&mut self, us: u64) {
-        self.texw.index_placed_record(self.frame_no, us);
+        self.res.texw.index_placed_record(self.res.frame_no, us);
     }
 
     /// Queues a paced speculative placed-image slot for uncache + retry on a later `Present`.
     pub(crate) fn index_placed_pace(&mut self, addr: u64) {
-        pace_placed_slot(&mut self.texw, addr);
+        pace_placed_slot(&mut self.res.texw, addr);
     }
 
     /// Drains up to the remaining present budget of paced placed-image slots into `uncache` and
     /// `retry_slots` at most once per `self.frame_no`.
     pub(crate) fn take_paced_slots(&mut self) {
-        if self.texw.paced_pop_frame == Some(self.frame_no) || self.texw.paced_slots.is_empty() || self.index_placed_over_budget() {
+        if self.res.texw.paced_pop_frame == Some(self.res.frame_no) || self.res.texw.paced_slots.is_empty() || self.index_placed_over_budget() {
             return;
         }
-        let prev_gtt = self.life.next_in_gtt;
+        let prev_gtt = self.res.life.next_in_gtt;
         let can_place = self.texture_place() != crate::srclife::Place::None;
-        self.life.next_in_gtt = prev_gtt;
-        drain_paced_slots(&mut self.texw, &mut self.uncache, &mut self.retry_slots, self.frame_no, can_place);
+        self.res.life.next_in_gtt = prev_gtt;
+        drain_paced_slots(&mut self.res.texw, &mut self.desc.uncache, &mut self.desc.retry_slots, self.res.frame_no, can_place);
     }
 }
 
@@ -763,16 +766,16 @@ mod tests {
             depth: false,
             base: 2,
         };
-        be.images.insert(id, img);
-        be.held_from.insert(id, 2);
-        be.tex_keys.insert(
+        be.res.images.insert(id, img);
+        be.res.held_from.insert(id, 2);
+        be.res.tex_keys.insert(
             id,
             (frame::texture::TexKey::Placed { address: 0x4000, desc: [0; 14] }, crate::GPU_FILLED),
         );
         be.slot_set(5, Some(id));
-        be.frame_no = 7;
+        be.res.frame_no = 7;
         be.live = true;
-        be.index_slots = true;
+        be.desc.index_slots = true;
         for _ in 0..crate::texwatch::INDEX_PLACED_MAX_COUNT {
             be.index_placed_record(1);
         }
@@ -780,17 +783,17 @@ mod tests {
 
         be.hold_lower(id, 0, true, 9, v_addr);
 
-        assert_eq!(be.held_from.get(&id), Some(&2));
-        assert!(be.images.contains_key(&id));
-        assert!(be.retired.is_empty());
-        assert!(be.kept_shown.is_empty());
-        assert_eq!(be.base_replaced, 0);
-        assert_eq!(be.slot_img.get(5), Some(&id));
-        assert_eq!(be.texw.paced_slots.iter().copied().collect::<Vec<_>>(), vec![v_addr]);
-        assert!(be.texw.paced_set.contains(&v_addr));
-        assert_eq!(be.uncache, vec![v_addr]);
+        assert_eq!(be.res.held_from.get(&id), Some(&2));
+        assert!(be.res.images.contains_key(&id));
+        assert!(be.res.retired.is_empty());
+        assert!(be.res.kept_shown.is_empty());
+        assert_eq!(be.res.base_replaced, 0);
+        assert_eq!(be.res.slot_img.get(5), Some(&id));
+        assert_eq!(be.res.texw.paced_slots.iter().copied().collect::<Vec<_>>(), vec![v_addr]);
+        assert!(be.res.texw.paced_set.contains(&v_addr));
+        assert_eq!(be.desc.uncache, vec![v_addr]);
 
-        be.images.clear();
+        be.res.images.clear();
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

@@ -36,7 +36,7 @@ impl VulkanBackend {
     /// (`x`, `y`, `z`), source box `b`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn read_back(&mut self, cb: vk::CommandBuffer, src: u64, n: u32, addr: u64, (format, _width, height, _depth, row_pitch): (u32, u32, u32, u32, u32), (x, y, z): (u32, u32, u32), b: Option<frame::d3d::Box3>) {
-        let img = self.images[&src];
+        let img = self.res.images[&src];
         let sub = copysub::sub_layers(img.fmt, img.mips, img.layers, n);
         let bpp = copysub::plane_texel_bytes(img.fmt, sub.aspect_mask).or(fmt::dxgi(format, false).map(|f| f.1)).unwrap_or(img.bpp);
         let bc = fmt::is_bc(img.fmt);
@@ -78,7 +78,7 @@ impl VulkanBackend {
         // written over another object's bytes (counted by `span`, not copied).
         if let Some(loc) = self.span(at, len, "texture readback footprint past its buffer object run") {
             if loc.remaining >= len {
-                self.pins.pin_transient(at, len);
+                self.res.pins.pin_transient(at, len);
                 unsafe { self.vk.cmd_copy_image_to_buffer(cb, img.image, vk::ImageLayout::GENERAL, loc.buffer, &[region(loc.offset)]) };
             }
             return;
@@ -93,7 +93,7 @@ impl VulkanBackend {
     /// the clock again at completion, `stamps`), pipeline statistics are zero. Written on the GPU in
     /// list order like label writes; into memory umem does not back: a rule-32 error (module doc).
     pub(crate) fn resolve_query_data(&mut self, kind: u32, count: u32, buffer: u64, offset: u64) {
-        let Some(&(base, size)) = self.buffers.get(&buffer) else {
+        let Some(&(base, size)) = self.res.buffers.get(&buffer) else {
             self.fail("query results into an unknown buffer", || format!("{buffer:#x}"));
             return;
         };
@@ -113,7 +113,7 @@ impl VulkanBackend {
             data[i * bytes as usize..i * bytes as usize + 8].copy_from_slice(&first_word.to_le_bytes());
         }
         let (address, data) = (base + offset, &data[..]);
-        let Some(cb) = self.cb else { return };
+        let Some(cb) = self.sync.cb else { return };
         if kind == 2 {
             self.stamps.push((address, 1, count, bytes));
         }
@@ -131,15 +131,15 @@ impl VulkanBackend {
             self.fail("query results unaligned or past its buffer object run", || format!("{address:#x}"));
             return;
         }
-        self.pins.pin_transient(address, data.len() as u64);
-        if !self.precise {
+        self.res.pins.pin_transient(address, data.len() as u64);
+        if !self.sync.precise {
             self.barrier_all(cb);
         }
         let cb = self.pre_op(cb, "op: copy");
         for (k, chunk) in data.chunks(65536).enumerate() {
             unsafe { self.vk.cmd_update_buffer(cb, d.buffer, d.offset + k as u64 * 65536, chunk) };
         }
-        self.dirty = true;
+        self.sync.dirty = true;
         self.sync_op(|| format!("query results {address:#x} ({} bytes)", data.len()));
     }
 
@@ -147,7 +147,7 @@ impl VulkanBackend {
     /// Into memory umem does not back: a rule-32 error (module doc). A write into a fence's value on the
     /// PE heap (fork 85c425a97, boxon-gpu-vk fence.rs `written`) would come here: none in 150 runs.
     pub(crate) fn write_label(&mut self, address: u64, value: u64, bits: u8) {
-        let Some(cb) = self.cb else { return };
+        let Some(cb) = self.sync.cb else { return };
         let n: u64 = if bits == 64 { 8 } else { 4 };
         let bytes = value.to_le_bytes();
         let Some(d) = self.tm.as_ref().and_then(|t| t.locate_span(address, n)) else {
@@ -159,14 +159,14 @@ impl VulkanBackend {
             self.fail("label write unaligned or past its buffer object run", || format!("{address:#x}"));
             return;
         }
-        self.pins.pin_transient(address, n);
+        self.res.pins.pin_transient(address, n);
         // Everything before it is done (and visible) first (a copy-class op is bracketed by barriers).
-        if !self.precise {
+        if !self.sync.precise {
             self.barrier_all(cb);
         }
         let cb = self.pre_op(cb, "op: copy");
         unsafe { self.vk.cmd_update_buffer(cb, d.buffer, d.offset, &bytes[..n as usize]) };
-        self.dirty = true;
+        self.sync.dirty = true;
         self.sync_op(|| format!("label write {address:#x} = {value:#x}"));
     }
 

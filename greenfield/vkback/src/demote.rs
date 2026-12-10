@@ -592,7 +592,7 @@ impl VulkanBackend {
     /// to `GttWriteCombined` while keeping `USER_MEMORY_BASE` (`untouched_buf`) heaps in fast VRAM,
     /// pairs with one-shot sparse VRAM chunk compaction, and logs telemetry.
     pub(crate) fn plan_vram_demotion(&mut self, log: &mut dyn FnMut(&str)) {
-        if self.present_no < 300 || self.images.len() < 4000 {
+        if self.present_no < 300 || self.res.images.len() < 4000 {
             return;
         }
         if !DEMOTE_REQUESTS.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
@@ -605,7 +605,7 @@ impl VulkanBackend {
         {
             return;
         }
-        let refused = self.let_go.1;
+        let refused = self.res.let_go.1;
         {
             let mut cd = DEMOTE_COOLDOWN.lock().unwrap_or_else(|e| e.into_inner());
             if !cd.should_scan(self.present_no, refused) {
@@ -620,26 +620,26 @@ impl VulkanBackend {
         let total_chunks = cands.len();
         let total_mb: u64 = cands.iter().map(|c| c.size).sum::<u64>() >> 20;
         let gpu_written = collect_placed_target_ranges(
-            &self.images,
-            &self.targets_at,
-            &self.placed_keys,
-            &self.tex_keys,
+            &self.res.images,
+            &self.res.targets_at,
+            &self.res.placed_keys,
+            &self.res.tex_keys,
         );
         let clean_tex = collect_clean_tex_ranges(
-            &self.images,
-            &self.lazy,
-            &self.placed_at,
-            &self.placed_keys,
-            &self.tex_keys,
-            &self.texw,
+            &self.res.images,
+            &self.res.lazy,
+            &self.res.placed_at,
+            &self.res.placed_keys,
+            &self.res.tex_keys,
+            &self.res.texw,
         );
         let mut view_addr_raw: Vec<(u64, u64)> = Vec::with_capacity(256);
-        self.view_addr.for_each_non_default(|addr| {
+        self.desc.view_addr.for_each_non_default(|addr| {
             view_addr_raw.push((addr, 64 << 10));
         });
         let view_addr = merge_intervals(view_addr_raw);
-        let mut d3d_buf_raw: Vec<(u64, u64)> = Vec::with_capacity(self.buffers.len());
-        for &(base, size) in self.buffers.values() {
+        let mut d3d_buf_raw: Vec<(u64, u64)> = Vec::with_capacity(self.res.buffers.len());
+        for &(base, size) in self.res.buffers.values() {
             if base != 0 && size != 0 {
                 d3d_buf_raw.push((base, size));
             }
@@ -647,8 +647,8 @@ impl VulkanBackend {
         let d3d_buf = merge_intervals(d3d_buf_raw);
         let mut scan = select_eligible_chunks(
             &cands,
-            &self.pins,
-            &self.targets_at,
+            &self.res.pins,
+            &self.res.targets_at,
             &gpu_written,
             &clean_tex,
             &view_addr,
@@ -712,20 +712,20 @@ impl VulkanBackend {
     /// Updates `TexWatch::set_dev` backing slices for watched textures whose title range overlaps
     /// any newly demoted `(start, len)` span (`#194`).
     pub(crate) fn refresh_demoted_texwatch(&mut self, ranges: &[(u64, u64)]) {
-        if ranges.is_empty() || self.texw.is_empty() {
+        if ranges.is_empty() || self.res.texw.is_empty() {
             return;
         }
         let Some(tm) = self.tm.as_ref() else { return };
-        let ids = self.texw.ids();
+        let ids = self.res.texw.ids();
         let mut updated = 0usize;
         for id in ids {
-            let Some((t_start, t_len)) = self.texw.title_of(id) else { continue };
+            let Some((t_start, t_len)) = self.res.texw.title_of(id) else { continue };
             if !ranges.iter().any(|&(rs, rl)| overlaps(t_start, t_len, rs, rl)) {
                 continue;
             }
             let dev = backing_ranges_for(tm, t_start, t_len);
             if !dev.is_empty() {
-                self.texw.set_dev(id, dev);
+                self.res.texw.set_dev(id, dev);
                 updated += 1;
             }
         }

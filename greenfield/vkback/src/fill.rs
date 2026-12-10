@@ -215,22 +215,22 @@ const TABLE_BLOCK: u64 = 4 << 20;
 impl VulkanBackend {
     /// Ensures the shared zero buffer (`fill_zeros`) used by partial texture fills exists, returning its device address.
     fn ensure_fill_zeros(&mut self) -> Result<u64, String> {
-        if self.fill_zeros.is_none() {
+        if self.res.fill_zeros.is_none() {
             let b = self.d.buffer_bar(ZERO_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC)?;
             // SAFETY: the buffer's own mapping, ZERO_BYTES long; no GPU work reads it yet.
             unsafe { std::ptr::write_bytes(b.ptr, 0, ZERO_BYTES as usize) };
-            self.fill_zeros = Some(b);
+            self.res.fill_zeros = Some(b);
         }
-        Ok(self.fill_zeros.as_ref().map_or(0, |b| b.addr))
+        Ok(self.res.fill_zeros.as_ref().map_or(0, |b| b.addr))
     }
 
     /// Reconciles `self.life.partial_min_lod` for `image` and bumps `tex_epoch` + queues slot retries when changed.
     fn reconcile_partial_min_lod(&mut self, image: vk::Image, tex_id: Option<u64>, new_lod: Option<u32>) {
         // INVARIANT (#77, #78, #79): Whenever `partial_min_lod` changes (cached or uncached),
         // uncache + retry live slots showing `tex_id` via multi-heap `slot_addr_of_heaps`.
-        if reconcile_partial_min_lod_map(&mut self.life.partial_min_lod, image, new_lod) {
+        if reconcile_partial_min_lod_map(&mut self.res.life.partial_min_lod, image, new_lod) {
             self.bump_tex_epoch();
-            queue_partial_lod_retries(&self.view_heaps, &self.img_slots, &self.slot_img, tex_id, &mut self.uncache, &mut self.retry_slots);
+            queue_partial_lod_retries(&self.desc.view_heaps, &self.res.img_slots, &self.res.slot_img, tex_id, &mut self.desc.uncache, &mut self.desc.retry_slots);
         }
     }
 
@@ -257,10 +257,10 @@ impl VulkanBackend {
     /// Records a deferred speculative first fill as `GPU_UNFILLED` so `make_image` clears it to 0
     /// and `refresh_dirty` (or `used_now`) fills it later.
     fn defer_first_fill(&mut self, id: u64, img: &Img, k: frame::texture::TexKey, info: &frame::texture::TextureInfo) {
-        self.fill_info.insert(id, std::sync::Arc::new(info.clone()));
+        self.res.fill_info.insert(id, std::sync::Arc::new(info.clone()));
         self.watch_texture(id, img, info, vec![]);
-        self.tex_keys.insert(id, (k, GPU_UNFILLED));
-        self.texw.dirty.insert(id);
+        self.res.tex_keys.insert(id, (k, GPU_UNFILLED));
+        self.res.texw.dirty.insert(id);
     }
 
     /// Fills the image from the replayer's texture contents (host.bin or detiled title memory),
@@ -269,7 +269,7 @@ impl VulkanBackend {
         if self.cfg.skip_upload.contains(&id) {
             return Ok(());
         }
-        if let (Some(k), Some(p)) = (key, self.tex.as_mut()) {
+        if let (Some(k), Some(p)) = (key, self.res.tex.as_mut()) {
             let t0 = crate::tick::Tick::now();
             let got = p(&k);
             self.pf("replay: texture provider (detile/host.bin)", t0);
@@ -279,7 +279,7 @@ impl VulkanBackend {
                         self.count_tiling(&info);
                     }
                     if self.live && matches!(info.source, frame::texture::Source::TitleMemory { .. }) {
-                        self.tex_keys.insert(id, (k, hash_bytes(&data)));
+                        self.res.tex_keys.insert(id, (k, hash_bytes(&data)));
                         self.watch_texture(id, img, &info, vec![]);
                     }
                     return self.upload_info(img, &info, &data);
@@ -288,21 +288,21 @@ impl VulkanBackend {
                     // A retry of a first fill refused before (`refresh_dirty`, the texture is watched
                     // already) is the same texture: not counted again by tiling or as one without
                     // contents.
-                    let again = self.texw.watched(id);
+                    let again = self.res.texw.watched(id);
                     if !again {
                         self.count_tiling(&info);
                     }
                     // Only the levels the title holds (`held_from`) and the image actually allocates (`img.base`);
                     // the ones below stay clear, no view reads them until one that starts lower fills them (`hold_lower`).
-                    let min_from = self.held_from.get(&id).copied().unwrap_or(0).max(if img.desc.flags & 7 == 0 {
+                    let min_from = self.res.held_from.get(&id).copied().unwrap_or(0).max(if img.desc.flags & 7 == 0 {
                         img.base.max(crate::config_overlay::mip_drop())
                     } else {
                         0
                     });
                     let from = info.hold_from(min_from);
-                    let forced = self.texw.forced.remove(&id);
-                    let speculative = self.live && self.index_slots && !forced && !self.images.contains_key(&id) && img.desc.flags & 7 == 0;
-                    if speculative && (again || self.texw.refresh_over_budget(self.frame_no, 0)) {
+                    let forced = self.res.texw.forced.remove(&id);
+                    let speculative = self.live && self.desc.index_slots && !forced && !self.res.images.contains_key(&id) && img.desc.flags & 7 == 0;
+                    if speculative && (again || self.res.texw.refresh_over_budget(self.res.frame_no, 0)) {
                         self.defer_first_fill(id, img, k, &info);
                         return Ok(());
                     }
@@ -332,14 +332,14 @@ impl VulkanBackend {
                         // Not now (part of its memory is not there yet): watched all the same and tried
                         // again (`refresh_dirty`), over the parts umem holds; without contents until then.
                         if let Prepared::NotNow(held) = prepared {
-                            if self.texw.watched(id) {
-                                self.texw.set_dev(id, held);
+                            if self.res.texw.watched(id) {
+                                self.res.texw.set_dev(id, held);
                             } else {
                                 self.watch_texture(id, img, &info, held);
                             }
-                            if self.texw.refused(id) != 0 {
-                                self.tex_keys.insert(id, (k, GPU_UNFILLED));
-                                self.texw.stale_mark(id, crate::texwatch::Stale::Empty);
+                            if self.res.texw.refused(id) != 0 {
+                                self.res.tex_keys.insert(id, (k, GPU_UNFILLED));
+                                self.res.texw.stale_mark(id, crate::texwatch::Stale::Empty);
                             }
                         }
                         return Ok(());
@@ -354,17 +354,17 @@ impl VulkanBackend {
                     self.pf("fill:  of which submit into the setup work (incl. its flushes)", ts);
                     r?;
                     let ts = crate::tick::Tick::now();
-                    self.tex_keys.insert(id, (k, GPU_FILLED));
-                    self.fill_info.insert(id, std::sync::Arc::new(info.clone()));
+                    self.res.tex_keys.insert(id, (k, GPU_FILLED));
+                    self.res.fill_info.insert(id, std::sync::Arc::new(info.clone()));
                     self.watch_texture(id, img, &info, pieces);
-                    if !self.texw.in_refresh {
-                        self.texw.refresh_record(self.frame_no, t_fill.elapsed().as_micros() as u64, info.contents_bytes);
+                    if !self.res.texw.in_refresh {
+                        self.res.texw.refresh_record(self.res.frame_no, t_fill.elapsed().as_micros() as u64, info.contents_bytes);
                     }
                     if partial {
                         // Zeros where its memory is not mapped yet: read again as pages come (`TexWatch::partial`).
                         let held = self.tm.as_ref().map_or(0, |t| t.backing_held(address_of(&info), tiled_of(&info)).iter().map(|r| r.1).sum());
-                        let named = self.naming.contains_key(&id);
-                        self.texw.partial(id, held, named);
+                        let named = self.res.naming.contains_key(&id);
+                        self.res.texw.partial(id, held, named);
                     }
                     self.pf("fill:  of which keys, fill info, watch_texture", ts);
                     return Ok(());
@@ -395,7 +395,7 @@ impl VulkanBackend {
     /// Whether `id` has contents filled from title memory (a key, and not one whose first fill is
     /// still owed, `GPU_UNFILLED`).
     pub(crate) fn tex_filled(&self, id: u64) -> bool {
-        self.tex_keys.get(&id).is_some_and(|&(_, h)| h != GPU_UNFILLED)
+        self.res.tex_keys.get(&id).is_some_and(|&(_, h)| h != GPU_UNFILLED)
     }
 
     /// Live: counts a texture by its console tiling (`tex_tiling`).
@@ -407,7 +407,7 @@ impl VulkanBackend {
             Tiling::Xor(_) => 2,
             Tiling::Unknown(_) => 3,
         };
-        self.tex_tiling[i] += 1;
+        self.res.tex_tiling[i] += 1;
     }
 
     /// The row-factored detile pipeline, with the flat pass's layout (32 bytes of push constants).
@@ -440,13 +440,13 @@ impl VulkanBackend {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn gpu_fill_prepare(&mut self, img: &Img, info: &frame::texture::TextureInfo, tex_id: Option<u64>, temps: &mut Vec<dev::Buf>, rec: &mut Vec<FillWork>, defer: bool, refill: bool) -> Result<Prepared, String> {
         let frame::texture::Source::TitleMemory { address, tiled_bytes } = info.source else { return Ok(Prepared::Never) };
-        if self.detile.0 == vk::Pipeline::null() || info.contents_bytes == 0 {
+        if self.pipes.detile.0 == vk::Pipeline::null() || info.contents_bytes == 0 {
             return Ok(Prepared::Never);
         }
         // The umem pieces covering the texture (pool views are separate GPU ranges): (title offset, length, device address).
         // Parts umem does not hold are pieces of the zero buffer (`zero_pieces`).
         let map_gen = self.tm.as_ref().map_or(0, |t| t.map_gen());
-        let cached_plan = self.runs.lookup_plan(tex_id, img.image, address, tiled_bytes, map_gen);
+        let cached_plan = self.res.runs.lookup_plan(tex_id, img.image, address, tiled_bytes, map_gen);
         let mut miss_pieces = vec![];
         let mut gaps = 0u64;
         let tl = crate::tick::Tick::now();
@@ -459,9 +459,9 @@ impl VulkanBackend {
             // + queuing slot retries if changed), tally `partial_shape`, and ensure `fill_zeros` exists
             // for `byte_copies` without re-running `zero_pieces` or re-scanning `umem`.
             if gaps > 0 {
-                self.life.partial_shape[c.partial_shape] += 1;
+                self.res.life.partial_shape[c.partial_shape] += 1;
                 self.reconcile_partial_min_lod(img.image, tex_id, c.partial_min_lod);
-                if self.fill_zeros.is_none() {
+                if self.res.fill_zeros.is_none() {
                     self.ensure_fill_zeros()?;
                 }
             } else {
@@ -507,7 +507,7 @@ impl VulkanBackend {
                     format!("{address:#x}+{at:#x} of {tiled_bytes:#x} fmt {} {}x{} {tl}", info.format, info.width, info.height)
                 });
                 if self.live {
-                    self.life.gaps.record((address + at) / crate::texwatch::PAGE, tex_id);
+                    self.res.life.gaps.record((address + at) / crate::texwatch::PAGE, tex_id);
                 }
                 // The title may commit the rest later (it streams a chain in from its small levels). A refill of a
                 // texture none of whose memory is mapped keeps its last contents: the title streams a texture out by
@@ -523,7 +523,7 @@ impl VulkanBackend {
                 // Row 5 question (user): which levels a partly mapped texture lacks (only its largest levels, as a title
                 // streaming a chain in from its small levels; or a smaller level too) (`Life::partial_shape`).
                 let shape = partial_shape(info, &miss_pieces);
-                self.life.partial_shape[shape] += 1;
+                self.res.life.partial_shape[shape] += 1;
                 let new_lod = first_mapped_mip(info, &miss_pieces).filter(|&m| m > 0);
                 self.reconcile_partial_min_lod(img.image, tex_id, new_lod);
                 miss_pieces = self.zero_pieces(miss_pieces)?;
@@ -551,18 +551,18 @@ impl VulkanBackend {
         // table of O(width + height) per shape instead of one entry per run (`detile_rows.comp`).
         // A shape it does not take (runs off 4 bytes: the small levels of 1- and 2-byte formats;
         // XOR modes; offsets past 32 bits) falls through to the flat runs and their byte runs.
-        let rows = if self.runs.rows_pipe != vk::Pipeline::null() && matches!(pieces, [(0, _, _)]) { self.row_table(shape, info, address)? } else { None };
-        if rows.is_none() && !self.runs.flat.contains_key(&shape) {
+        let rows = if self.res.runs.rows_pipe != vk::Pipeline::null() && matches!(pieces, [(0, _, _)]) { self.row_table(shape, info, address)? } else { None };
+        if rows.is_none() && !self.res.runs.flat.contains_key(&shape) {
             let runs = match info.detile_runs() {
                 Ok(r) if !r.is_empty() && !r.iter().any(|r| r[1] >= 1 << 32 || r[0] >= 1 << 32) => r,
                 Ok(_) => {
                     self.note("texture runs past 4 GiB (no GPU fill)", || format!("{address:#x} fmt {} {}x{}", info.format, info.width, info.height));
-                    self.runs.flat.insert(shape, None);
+                    self.res.runs.flat.insert(shape, None);
                     return Ok(Prepared::Never);
                 }
                 Err(e) => {
                     self.note("texture detile runs refused by the layout (no GPU fill)", || format!("{address:#x} fmt {} {}x{} {e:?}", info.format, info.width, info.height));
-                    self.runs.flat.insert(shape, None);
+                    self.res.runs.flat.insert(shape, None);
                     return Ok(Prepared::Never);
                 }
             };
@@ -576,41 +576,41 @@ impl VulkanBackend {
                 let words: Vec<u32> = words_runs.iter().flat_map(|r| [r[0] as u32, r[1] as u32, r[2] as u32]).collect();
                 Some(self.table_bytes(&words)?)
             };
-            self.runs.flat.insert(shape, Some(RunSet { buf: rb, runs: std::sync::Arc::from(words_runs), bytes: std::sync::Arc::from(bytes_runs) }));
+            self.res.runs.flat.insert(shape, Some(RunSet { buf: rb, runs: std::sync::Arc::from(words_runs), bytes: std::sync::Arc::from(bytes_runs) }));
         }
         self.pf("tex: detile runs (cached by shape)", t0);
         // A shape refused before (noted then): no staging for it. (The check sat after the staging, so
         // every fill of such a texture took a piece of the fill ring, or waited for the GPU when it was
         // full, and then gave up.)
-        if rows.is_none() && !matches!(self.runs.flat.get(&shape), Some(Some(_))) {
+        if rows.is_none() && !matches!(self.res.runs.flat.get(&shape), Some(Some(_))) {
             return Ok(Prepared::Never);
         }
         // The linear staging: a piece of the persistent fill ring (live), freed with the batch that
         // reads it; a buffer of its own when the ring is full or the texture larger than it.
         let lin_len = info.contents_bytes.next_multiple_of(4);
-        if self.live && self.fill_ring.is_none() {
+        if self.live && self.res.fill_ring.is_none() {
             let bytes = fill_ring_bytes(crate::arena::detected_vram_bytes(), crate::config_overlay::mip_drop());
             if let Ok(b) = self.d.buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST, false) {
-                self.fill_ring = Some((b, arena::Ring::new(bytes)));
+                self.res.fill_ring = Some((b, arena::Ring::new(bytes)));
             }
         }
-        let mut tag = self.serial + 1;
-        let mut got = self.fill_ring.as_mut().and_then(|(b, r)| r.alloc(lin_len, tag).map(|off| (b.buf, b.addr + off, off)));
+        let mut tag = self.sync.serial + 1;
+        let mut got = self.res.fill_ring.as_mut().and_then(|(b, r)| r.alloc(lin_len, tag).map(|off| (b.buf, b.addr + off, off)));
         // The ring is full: send the setup work recorded so far and wait for the GPU to finish the
         // oldest fills (GPU time, no allocation), until there is room. (Every fill prepared so far
         // is recorded already: callers record each fill right after preparing it.)
         // A refill (`defer`) does not wait: it keeps its last contents and comes again (`Busy`).
-        if got.is_none() && defer && self.fill_ring.as_ref().is_some_and(|(_, r)| lin_len <= r.size && r.oldest().is_some()) {
+        if got.is_none() && defer && self.res.fill_ring.as_ref().is_some_and(|(_, r)| lin_len <= r.size && r.oldest().is_some()) {
             return Ok(Prepared::Busy);
         }
-        while got.is_none() && self.fill_ring.as_ref().is_some_and(|(_, r)| lin_len <= r.size && r.oldest_dual().is_some()) {
+        while got.is_none() && self.res.fill_ring.as_ref().is_some_and(|(_, r)| lin_len <= r.size && r.oldest_dual().is_some()) {
             let t1 = crate::tick::Tick::now();
-            let (oldest_main, oldest_async) = self.fill_ring.as_ref().and_then(|(_, r)| r.oldest_dual()).unwrap_or((0, 0));
+            let (oldest_main, oldest_async) = self.res.fill_ring.as_ref().and_then(|(_, r)| r.oldest_dual()).unwrap_or((0, 0));
             let info = if oldest_async > 0 {
                 ([self.d.async_timeline], [oldest_async])
             } else {
                 self.flush_setup();
-                ([self.timeline], [oldest_main.min(self.serial)])
+                ([self.timeline], [oldest_main.min(self.sync.serial)])
             };
             let wait = vk::SemaphoreWaitInfo::default().semaphores(&info.0).values(&info.1);
             if unsafe { self.d.dev.wait_semaphores(&wait, 5_000_000_000) }.is_err() {
@@ -618,8 +618,8 @@ impl VulkanBackend {
             }
             self.retire();
             self.pf("wait: fill ring full (GPU catching up)", t1);
-            tag = self.serial + 1;
-            got = self.fill_ring.as_mut().and_then(|(b, r)| r.alloc(lin_len, tag).map(|off| (b.buf, b.addr + off, off)));
+            tag = self.sync.serial + 1;
+            got = self.res.fill_ring.as_mut().and_then(|(b, r)| r.alloc(lin_len, tag).map(|off| (b.buf, b.addr + off, off)));
         }
         let (lin_buf, lin_addr, lin_off) = match got {
             Some(x) => x,
@@ -637,12 +637,12 @@ impl VulkanBackend {
             pc[8..16].copy_from_slice(&lin_addr.to_le_bytes());
             pc[16..24].copy_from_slice(&tb_addr.to_le_bytes());
             pc[24..28].copy_from_slice(&count.to_le_bytes());
-            dispatches.push((self.runs.rows_pipe, pc, count));
+            dispatches.push((self.res.runs.rows_pipe, pc, count));
             // No byte runs: the row table only takes shapes with every run on 4 bytes.
             return Ok(self.finish_fill(img, info, tex_id, address, tiled_bytes, map_gen, cache_miss_plan, cached_backing, None, dispatches, vec![], lin_buf, lin_off, lin_len, rec, gaps > 0));
         }
         // (A shape refused above, at this call or an earlier one: counted there.)
-        let Some(Some(set)) = self.runs.flat.get(&shape) else { return Ok(Prepared::Never) };
+        let Some(Some(set)) = self.res.runs.flat.get(&shape) else { return Ok(Prepared::Never) };
         let (rb_addr, n_all, runs, bytes_runs) = (set.buf.unwrap_or(0), set.runs.len() as u32, &set.runs, std::sync::Arc::clone(&set.bytes));
         if n_all == 0 {
             // Byte runs only (a texture of the small levels alone).
@@ -652,7 +652,7 @@ impl VulkanBackend {
             pc[8..16].copy_from_slice(&lin_addr.to_le_bytes());
             pc[16..24].copy_from_slice(&rb_addr.to_le_bytes());
             pc[24..28].copy_from_slice(&n_all.to_le_bytes());
-            dispatches.push((self.detile.0, pc, n_all));
+            dispatches.push((self.pipes.detile.0, pc, n_all));
         }
         let runs = if dispatches.is_empty() { Some(std::sync::Arc::clone(runs)) } else { None };
         // The byte runs as buffer copies from the umem buffer behind each (few: the small levels).
@@ -669,7 +669,7 @@ impl VulkanBackend {
             for [t, l, n] in bytes_runs.iter().copied() {
                 // A byte run in a part not mapped (a partial fill): zeros from the zero buffer.
                 if gaps > 0 && tm.locate(address + t).is_none() && tm.locate(address + t + n - 1).is_none() {
-                    let Some(z) = self.fill_zeros.as_ref() else { return Ok(Prepared::Never) };
+                    let Some(z) = self.res.fill_zeros.as_ref() else { return Ok(Prepared::Never) };
                     byte_copies.push((z.buf, vk::BufferCopy { src_offset: 0, dst_offset: lin_off + l, size: n }));
                     rel.push((z.buf, 0, l, n));
                     continue;
@@ -701,13 +701,13 @@ impl VulkanBackend {
                 if words.is_empty() { continue; }
             // The piece's runs: in the host-visible run ring (live), else a buffer of their own.
             let bytes = words.len() as u64 * 4;
-            if self.live && self.run_ring.is_none() {
+            if self.live && self.res.run_ring.is_none() {
                 if let Ok(b) = self.d.buffer_bar(64 << 20, vk::BufferUsageFlags::STORAGE_BUFFER).or_else(|_| self.d.buffer(64 << 20, vk::BufferUsageFlags::STORAGE_BUFFER, true)) {
-                    self.run_ring = Some((b, arena::Ring::new(64 << 20)));
+                    self.res.run_ring = Some((b, arena::Ring::new(64 << 20)));
                 }
             }
-            let tag = self.serial + 1;
-            let rb_addr = match self.run_ring.as_mut().and_then(|(b, r)| r.alloc(bytes, tag).map(|off| (b.ptr, b.addr, off))) {
+            let tag = self.sync.serial + 1;
+            let rb_addr = match self.res.run_ring.as_mut().and_then(|(b, r)| r.alloc(bytes, tag).map(|off| (b.ptr, b.addr, off))) {
                 Some((ptr, addr, off)) => {
                     unsafe { std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), ptr.add(off as usize), words.len() * 4) };
                     addr + off
@@ -725,7 +725,7 @@ impl VulkanBackend {
             pc[8..16].copy_from_slice(&lin_addr.to_le_bytes());
             pc[16..24].copy_from_slice(&rb_addr.to_le_bytes());
             pc[24..28].copy_from_slice(&((words.len() / 3) as u32).to_le_bytes());
-            dispatches.push((self.detile.0, pc, (words.len() / 3) as u32));
+            dispatches.push((self.pipes.detile.0, pc, (words.len() / 3) as u32));
             }
         }
         Ok(self.finish_fill(img, info, tex_id, address, tiled_bytes, map_gen, cache_miss_plan, cached_backing, byte_copies_rel, dispatches, byte_copies, lin_buf, lin_off, lin_len, rec, gaps > 0))
@@ -764,7 +764,7 @@ impl VulkanBackend {
             // (`0 < gaps < tiled_bytes`) fill plans keyed by `(tex_id, image, address, tiled_bytes, map_gen)`.
             // Any `umem` mapping change bumps `map_gen`, invalidating stale entries; `fill_zeros` lives
             // until `Drop` so cached post-`zero_pieces` device addresses remain valid across hits.
-            self.runs.plan_cache.insert(
+            self.res.runs.plan_cache.insert(
                 id,
                 std::sync::Arc::new(CachedFillPlan {
                     image: img.image,
@@ -782,11 +782,11 @@ impl VulkanBackend {
         }
         self.pf("fill:   of which backing ranges (umem)", tb);
         if !byte_copies.is_empty() {
-            self.byte_run_fills.0 += 1;
-            self.byte_run_fills.1 += byte_copies.len() as u64;
+            self.res.byte_run_fills.0 += 1;
+            self.res.byte_run_fills.1 += byte_copies.len() as u64;
         }
         rec.push(FillWork { dispatches, byte_copies, lin: lin_buf, image: img.image, regions, pieces, lin_off, bytes: lin_len, partial, sampled: img.desc.flags & 7 == 0 });
-        self.gpu_filled += 1;
+        self.res.gpu_filled += 1;
         Prepared::Yes
     }
 
@@ -794,16 +794,16 @@ impl VulkanBackend {
     /// None when this shape has none (not 4-byte aligned, offsets past 32 bits, no layout, an XOR
     /// mode), so the caller falls back to the flat runs.
     fn row_table(&mut self, shape: RunShape, info: &frame::texture::TextureInfo, address: u64) -> Result<Option<(u64, u32)>, String> {
-        if let Some(&t) = self.runs.rows.get(&shape) {
+        if let Some(&t) = self.res.runs.rows.get(&shape) {
             return Ok(t);
         }
         let Some((words, count)) = row_words(info) else {
             self.note("texture row runs not usable (flat runs)", || format!("{address:#x} fmt {} {}x{}", info.format, info.width, info.height));
-            self.runs.rows.insert(shape, None);
+            self.res.runs.rows.insert(shape, None);
             return Ok(None);
         };
         let out = (self.table_bytes(&words)?, count);
-        self.runs.rows.insert(shape, Some(out));
+        self.res.runs.rows.insert(shape, Some(out));
         Ok(Some(out))
     }
 
@@ -813,22 +813,22 @@ impl VulkanBackend {
         let len = (words.len() as u64 * 4).max(4);
         let at = if len <= TABLE_BLOCK {
             // 16-byte aligned pieces of the last block; a new block when it is full (the rest stays unused).
-            let off = self.runs.used.next_multiple_of(16);
-            if self.runs.tables.last().is_none_or(|b| b.size != TABLE_BLOCK) || off + len > TABLE_BLOCK {
+            let off = self.res.runs.used.next_multiple_of(16);
+            if self.res.runs.tables.last().is_none_or(|b| b.size != TABLE_BLOCK) || off + len > TABLE_BLOCK {
                 let b = self.d.buffer_bar(TABLE_BLOCK, vk::BufferUsageFlags::STORAGE_BUFFER).or_else(|_| self.d.buffer(TABLE_BLOCK, vk::BufferUsageFlags::STORAGE_BUFFER, true))?;
                 self.pf_count("tex:  of which detile table blocks made (count only)");
-                self.runs.tables.push(b);
-                self.runs.used = 0;
+                self.res.runs.tables.push(b);
+                self.res.runs.used = 0;
             }
-            let off = self.runs.used.next_multiple_of(16);
-            self.runs.used = off + len;
-            let b = self.runs.tables.last().expect("a table block");
+            let off = self.res.runs.used.next_multiple_of(16);
+            self.res.runs.used = off + len;
+            let b = self.res.runs.tables.last().expect("a table block");
             (b.ptr, b.addr, off)
         } else {
             let b = self.d.buffer_bar(len, vk::BufferUsageFlags::STORAGE_BUFFER).or_else(|_| self.d.buffer(len, vk::BufferUsageFlags::STORAGE_BUFFER, true))?;
             self.pf_count("tex:  of which detile tables with a buffer of their own (count only)");
             let out = (b.ptr, b.addr, 0);
-            self.runs.tables.push(b);
+            self.res.runs.tables.push(b);
             out
         };
         unsafe { std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), at.0.add(at.2 as usize), words.len() * 4) };
@@ -846,13 +846,13 @@ impl VulkanBackend {
             // Into the setup job, recorded with its other fills at the end (`take_setup`); the job
             // is sent once it holds `VKB_SETUP_MB` (64) of fills or 256 of them, so no GPU job
             // runs for seconds (the ring timeouts of live4 w4/w5 followed 256 MB setup jobs).
-            if !(self.submitter.is_some() && self.batch && self.vk.taping(true)) {
+            if !(self.sync.submitter.is_some() && self.sync.batch && self.vk.taping(true)) {
                 self.record_setup(|_, _| {})?;
             }
-            self.setup_bytes += work.iter().map(|w| w.bytes).sum::<u64>();
-            self.setup_fills.extend(work);
+            self.sync.setup_bytes += work.iter().map(|w| w.bytes).sum::<u64>();
+            self.sync.setup_fills.extend(work);
             let most: u64 = 64 << 20;
-            if self.setup_bytes >= most || self.setup_fills.len() >= 256 {
+            if self.sync.setup_bytes >= most || self.sync.setup_fills.len() >= 256 {
                 self.flush_setup();
             }
             return Ok(());
@@ -868,12 +868,12 @@ impl VulkanBackend {
         };
         if work.is_empty()
             || !self.live
-            || self.submitter.is_none()
-            || !self.batch
-            || self.setup.is_some()
-            || !self.setup_fills.is_empty()
-            || !self.setup_temps.is_empty()
-            || self.texw.has_pending_img_setup()
+            || self.sync.submitter.is_none()
+            || !self.sync.batch
+            || self.sync.setup.is_some()
+            || !self.sync.setup_fills.is_empty()
+            || !self.sync.setup_temps.is_empty()
+            || self.res.texw.has_pending_img_setup()
             || !work.iter().all(|w| w.sampled)
         {
             return Ok(false);
@@ -889,21 +889,21 @@ impl VulkanBackend {
                 .dev
                 .begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
                 .map_err(|e| e.to_string())?;
-            record_detile(&self.d, self.detile.1, cb, work);
+            record_detile(&self.d, self.pipes.detile.1, cb, work);
             record_async_copies(&self.d.dev, cb, work);
             self.d.dev.end_command_buffer(cb).map_err(|e| e.to_string())?;
         }
         self.flush_held();
-        self.async_serial += 1;
-        let next = self.async_serial;
+        self.sync.async_serial += 1;
+        let next = self.sync.async_serial;
         // INVARIANT (#102): Reserve the async timeline value on umem BEFORE queuing `queue_call` so
         // `bury()`/`reap()` cannot reap title chunks while the async submission sits in the worker queue.
         if let Some(m) = &self.d.keep {
             m.async_reader_reserve(next);
         }
-        let wait = (self.serial > 0).then_some((
+        let wait = (self.sync.serial > 0).then_some((
             self.timeline,
-            self.serial,
+            self.sync.serial,
             vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
         ));
         let (dev, async_timeline, keep) = (self.d.dev.clone(), self.d.async_timeline, self.d.keep.clone());
@@ -920,10 +920,10 @@ impl VulkanBackend {
                 umem::loud::fail("async compute fill queue_submit failed", || format!("{e:?}"));
             }
         }));
-        self.async_wait_pending.set(next);
-        self.async_inflight.push((next, cb));
-        if let Some((_, r)) = self.fill_ring.as_mut() {
-            r.retag_async(self.serial + 1, next);
+        self.sync.async_wait_pending.set(next);
+        self.sync.async_inflight.push((next, cb));
+        if let Some((_, r)) = self.res.fill_ring.as_mut() {
+            r.retag_async(self.sync.serial + 1, next);
         }
         self.pf_count("rec:  setup flush: async queue fills");
         Ok(true)
@@ -933,7 +933,7 @@ impl VulkanBackend {
     /// then every buffer-to-image copy.
     /// (Through the tape: `cb` may be a taped one, `take_setup`.)
     pub(crate) fn record_fill_phases(&self, cb: vk::CommandBuffer, work: &[FillWork]) {
-        record_detile(&self.vk, self.detile.1, cb, work);
+        record_detile(&self.vk, self.pipes.detile.1, cb, work);
         for w in work {
             unsafe { self.vk.cmd_copy_buffer_to_image(cb, w.lin, w.image, vk::ImageLayout::GENERAL, &w.regions) };
         }
@@ -943,14 +943,14 @@ impl VulkanBackend {
     pub(crate) fn record_fill_phases_now(&mut self, work: &[FillWork]) -> Result<(), String> {
         self.flush_pending_img_barriers()?;
         self.record_setup(|_, _| {})?;
-        let Some(cb) = self.setup else { return Err("no setup command buffer".into()) };
+        let Some(cb) = self.sync.setup else { return Err("no setup command buffer".into()) };
         self.record_fill_phases(cb, work);
         Ok(())
     }
 
     pub(crate) fn upload_info(&mut self, img: &Img, info: &frame::texture::TextureInfo, data: &[u8]) -> Result<(), String> {
-        self.cpu_uploads.0 += 1;
-        self.cpu_uploads.1 += data.len() as u64;
+        self.res.cpu_uploads.0 += 1;
+        self.res.cpu_uploads.1 += data.len() as u64;
         // Live: staged in the host-visible upload ring (a buffer per upload was GTT that grew by
         // gigabytes while textures streamed in), else a buffer of its own.
         let len = data.len() as u64;
@@ -958,17 +958,17 @@ impl VulkanBackend {
         if self.live {
             self.make_upload_ring();
             loop {
-                let tag = self.serial + 1;
-                if let Some(x) = self.upload_ring.as_mut().and_then(|(b, r)| r.alloc(len, tag).map(|off| (b.buf, b.ptr, off))) {
+                let tag = self.sync.serial + 1;
+                if let Some(x) = self.res.upload_ring.as_mut().and_then(|(b, r)| r.alloc(len, tag).map(|off| (b.buf, b.ptr, off))) {
                     staged = Some(x);
                     break;
                 }
                 // Full: send what is recorded and wait for the GPU's oldest uploads.
-                let Some(oldest) = self.upload_ring.as_ref().filter(|(_, r)| len <= r.size).and_then(|(_, r)| r.oldest()) else { break };
+                let Some(oldest) = self.res.upload_ring.as_ref().filter(|(_, r)| len <= r.size).and_then(|(_, r)| r.oldest()) else { break };
                 let t1 = crate::tick::Tick::now();
                 self.flush_setup();
                 let sems = [self.timeline];
-                let vals = [oldest.min(self.serial)];
+                let vals = [oldest.min(self.sync.serial)];
                 if unsafe { self.d.dev.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&vals), 5_000_000_000) }.is_err() {
                     break;
                 }
@@ -1012,10 +1012,10 @@ impl VulkanBackend {
 
     /// The host-visible upload ring, made on first use (`VKB_UPLOAD_RING_MB`, default 128).
     fn make_upload_ring(&mut self) {
-        if self.upload_ring.is_none() {
+        if self.res.upload_ring.is_none() {
             let mb: u64 = 128;
             if let Ok(b) = self.d.buffer(mb << 20, vk::BufferUsageFlags::TRANSFER_SRC, true) {
-                self.upload_ring = Some((b, arena::Ring::new(mb << 20)));
+                self.res.upload_ring = Some((b, arena::Ring::new(mb << 20)));
             }
         }
     }

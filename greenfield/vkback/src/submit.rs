@@ -64,17 +64,17 @@ impl VulkanBackend {
     pub(crate) fn take_setup(&mut self) -> Option<(Vec<vk::CommandBuffer>, Vec<Buf>)> {
         self.flush_blas_prop_writes();
         self.flush_pending_img_barriers().ok()?;
-        if self.setup.is_none() && self.setup_fills.is_empty() {
+        if self.sync.setup.is_none() && self.sync.setup_fills.is_empty() {
             return None;
         }
-        let fills = std::mem::take(&mut self.setup_fills);
-        self.setup_bytes = 0;
-        let taped = self.submitter.is_some() && self.batch && self.vk.taping(true);
+        let fills = std::mem::take(&mut self.sync.setup_fills);
+        self.sync.setup_bytes = 0;
+        let taped = self.sync.submitter.is_some() && self.sync.batch && self.vk.taping(true);
         let mut out = vec![];
-        if !fills.is_empty() && !taped && self.setup.is_none() {
+        if !fills.is_empty() && !taped && self.sync.setup.is_none() {
             self.record_setup(|_, _| {}).ok()?;
         }
-        if let Some(cb) = self.setup.take() {
+        if let Some(cb) = self.sync.setup.take() {
             if !fills.is_empty() && !taped {
                 let q = self.fill_clock_start(cb);
                 self.record_fill_phases(cb, &fills);
@@ -112,7 +112,7 @@ impl VulkanBackend {
             }
             self.pf_count("rec:  setup flush: fills taped (count only)");
         }
-        Some((out, std::mem::take(&mut self.setup_temps)))
+        Some((out, std::mem::take(&mut self.sync.setup_temps)))
     }
 
     /// The next timeline serial, for the batch about to be submitted. What is recorded from now on
@@ -122,10 +122,10 @@ impl VulkanBackend {
     /// (linear textures in place, the t255 copies) may still sit on the submission thread when the
     /// chunk's unbinding flush runs (umem binds.rs, devlost-3).
     pub(crate) fn bump_serial(&mut self) {
-        self.serial += 1;
-        self.arena.set_serial(self.serial);
+        self.sync.serial += 1;
+        self.res.arena.set_serial(self.sync.serial);
         if let Some(m) = &self.d.keep {
-            m.reader_reserve(self.serial + 1);
+            m.reader_reserve(self.sync.serial + 1);
         }
     }
 
@@ -139,22 +139,22 @@ impl VulkanBackend {
         let taken = self.take_setup();
         self.pf("rec:  setup flush: take_setup (fill phases recorded, ended)", t0);
         let Some((cbs, temps)) = taken else { return };
-        if self.submitter.is_some() && self.batch {
+        if self.sync.submitter.is_some() && self.sync.batch {
             self.bump_serial();
             // A taped fill buffer goes to the recording threads now (as `submit`'s lists).
-            let tapes = self.vk.take(&cbs, self.serial, self.timeline);
+            let tapes = self.vk.take(&cbs, self.sync.serial, self.timeline);
             self.vk.pending.borrow_mut().extend(tapes);
             {
-                let mut h = self.held.borrow_mut();
+                let mut h = self.sync.held.borrow_mut();
                 h.0.extend_from_slice(&cbs);
-                h.1 = self.serial;
+                h.1 = self.sync.serial;
             }
             let t0 = crate::tick::Tick::now();
             self.flush_held();
             self.pf("rec:  setup flush: flush_held (to the submission thread)", t0);
-            self.vk.ledger.submitted(&cbs, self.serial);
-            self.inflight.push((self.serial, cbs));
-            self.inflight_temps.push((self.serial, temps));
+            self.vk.ledger.submitted(&cbs, self.sync.serial);
+            self.sync.inflight.push((self.sync.serial, cbs));
+            self.sync.inflight_temps.push((self.sync.serial, temps));
             return;
         }
         let t0 = crate::tick::Tick::now();
@@ -164,18 +164,18 @@ impl VulkanBackend {
         self.bump_serial();
         // (Never taped here: `take_setup` tapes only with the submission thread.)
         let t0 = crate::tick::Tick::now();
-        let r = self.d.submit(&cbs, Some((self.timeline, self.serial)), vk::Fence::null());
+        let r = self.d.submit(&cbs, Some((self.timeline, self.sync.serial)), vk::Fence::null());
         self.pf("rec: vkQueueSubmit (setup)", t0);
         if let Err(e) = r {
             self.note("setup submit failed (device lost?)", || e.to_string());
             self.lost = true;
             // As in `submit`: no serial the timeline never reaches.
-            self.serial -= 1;
+            self.sync.serial -= 1;
             return;
         }
-        self.vk.ledger.submitted(&cbs, self.serial);
-        self.inflight.push((self.serial, cbs));
-        self.inflight_temps.push((self.serial, temps));
+        self.vk.ledger.submitted(&cbs, self.sync.serial);
+        self.sync.inflight.push((self.sync.serial, cbs));
+        self.sync.inflight_temps.push((self.sync.serial, temps));
     }
 
     /// Notes what the command-buffer ledger refused or found out of order (`cbpool.rs`, rule 5).
@@ -194,12 +194,12 @@ impl VulkanBackend {
         // the submission thread waits for them; without it, the renderer. Writes made after
         // this are collected behind them, whether or not an Execute is under way (a setup flush
         // comes in the middle of one: descjob's order rule).
-        let ticket = if self.submitter.is_some() { self.aside_send() } else {
+        let ticket = if self.sync.submitter.is_some() { self.aside_send() } else {
             self.aside_join();
             None
         };
         let (cbs, serial) = {
-            let mut h = self.held.borrow_mut();
+            let mut h = self.sync.held.borrow_mut();
             if h.0.is_empty() {
                 return;
             }
@@ -228,12 +228,12 @@ impl VulkanBackend {
                 self.lat_pending.borrow_mut().push((serial, q, [two[0], two[1]]));
             }
         }
-        let async_wait = self.async_wait_pending.replace(0);
-        if let Some(sub) = &self.submitter {
+        let async_wait = self.sync.async_wait_pending.replace(0);
+        if let Some(sub) = &self.sync.submitter {
             // The submission thread takes it (merging what queues up meanwhile).
             umem::lockwait::lock(&sub.state.0).unwrap_or_else(|p| p.into_inner()).pending += 1;
             if sub.tx.send(Job::Batch(cbs, serial, ticket, tapes, async_wait)).is_err() {
-                self.held_failed.set(true);
+                self.sync.held_failed.set(true);
             }
             return;
         }
@@ -245,7 +245,7 @@ impl VulkanBackend {
         lat::ev("submit", serial, n);
         umem::bindlog_line(format_args!("submitted {serial}"));
         if r.is_err() {
-            self.held_failed.set(true);
+            self.sync.held_failed.set(true);
         }
     }
 
@@ -256,7 +256,7 @@ impl VulkanBackend {
     /// the renderer and against one submit per Execute: learnings vkback-live-cpu.md (p17, p24,
     /// p25).
     pub fn start_submitter(&mut self) {
-        if self.submitter.is_some() {
+        if self.sync.submitter.is_some() {
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel::<Job>();
@@ -356,7 +356,7 @@ impl VulkanBackend {
             }
         });
         match spawned {
-            Ok(_) => self.submitter = Some(Submitter { tx, state }),
+            Ok(_) => self.sync.submitter = Some(Submitter { tx, state }),
             // Deliberate fallback: submissions stay on the renderer (one per Execute), slower
             // but correct.
             Err(e) => self.note("no submission thread (submits stay on the renderer)", || e.to_string()),
@@ -372,7 +372,7 @@ impl VulkanBackend {
     /// the submission thread at every present, nor submits and presents under the queue lock.
     pub fn queue_call(&self, f: Box<dyn FnOnce() + Send>) {
         self.flush_held();
-        if let Some(sub) = &self.submitter {
+        if let Some(sub) = &self.sync.submitter {
             umem::lockwait::lock(&sub.state.0).unwrap_or_else(|p| p.into_inner()).pending += 1;
             match sub.tx.send(Job::Call(f)) {
                 Ok(()) => return,
@@ -393,7 +393,7 @@ impl VulkanBackend {
     /// count)); not the renderer's time: the presents' blit submit and vkQueuePresent
     /// (`queue_call`), and its own by kind (`SubState::own`).
     pub(crate) fn submit_thread_prof(&self, v: &mut Vec<(&'static str, (f64, u64))>) {
-        let Some(sub) = &self.submitter else { return };
+        let Some(sub) = &self.sync.submitter else { return };
         let mut g = umem::lockwait::lock(&sub.state.0).unwrap_or_else(|p| p.into_inner());
         let calls = (std::mem::take(&mut g.calls), std::mem::take(&mut g.call_time));
         let [submits, tapes] = std::mem::take(&mut g.own);
@@ -409,13 +409,13 @@ impl VulkanBackend {
     /// Waits until the submission thread has submitted everything handed to it (before any
     /// other submission to the queue, which must come after it).
     pub fn drain_submits(&self) {
-        if let Some(sub) = &self.submitter {
+        if let Some(sub) = &self.sync.submitter {
             let mut g = umem::lockwait::lock(&sub.state.0).unwrap_or_else(|p| p.into_inner());
             while g.pending > 0 {
                 g = sub.state.1.wait(g).unwrap_or_else(|p| p.into_inner());
             }
             if g.failed {
-                self.held_failed.set(true);
+                self.sync.held_failed.set(true);
             }
         }
     }

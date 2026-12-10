@@ -166,15 +166,15 @@ fn be_idx_hit_for_stage1(be: &crate::VulkanBackend, idx: u32) -> Option<(Option<
     if idx >= be.slot_cap() {
         return None;
     }
-    if !be.read_hooks.contains(idx) {
+    if !be.desc.read_hooks.contains(idx) {
         return Some((None, None));
     }
     let tb = be.texback.slot_image(idx);
-    if be.twin_slots.contains_key(&idx) && !be.slot_hook_is_clean_depth_srv(idx) {
+    if be.desc.twin_slots.contains_key(&idx) && !be.slot_hook_is_clean_depth_srv(idx) {
         return None;
     }
-    if let Some((key, off)) = be.exact.home_of(idx) {
-        if key.kind == crate::exact::ExactKind::Unordered || be.exact_buf.is_none() {
+    if let Some((key, off)) = be.desc.exact.home_of(idx) {
+        if key.kind == crate::exact::ExactKind::Unordered || be.desc.exact_buf.is_none() {
             return None;
         }
         return Some((Some((key, off)), tb));
@@ -352,6 +352,8 @@ use pool::*;
 #[path = "execworker.rs"]
 mod worker;
 use worker::*;
+#[path = "execpar_run.rs"]
+mod execpar_run;
 
 fn debug_env_active() -> bool {
     static ACTIVE: OnceLock<bool> = OnceLock::new();
@@ -377,24 +379,24 @@ impl Live {
             && want > 1
             && self.trace.is_none()
             && self.be.live
-            && self.be.direct
-            && self.be.precise
-            && self.be.batch
+            && self.be.sync.direct
+            && self.be.sync.precise
+            && self.be.sync.batch
             && !self.be.qstats
-            && self.be.submitter.is_some()
+            && self.be.sync.submitter.is_some()
             && crate::tape::REC_THREADS.get() > 1
             && (!self.be.marks_on || self.be.marks.len() >= MK_CAP as usize)
             && self.be.ts_n >= TS_CAP
             && self.be.watch.is_none()
             && self.be.msdebug.is_none()
             && self.be.probe.is_none()
-            && self.be.pending.is_empty()
-            && self.be.epoch_copies.is_empty()
-            && self.be.epoch_clamps.is_empty()
-            && self.be.clamp_pro.is_none()
-            && self.be.pass_open.is_none()
-            && !self.be.conflict
-            && self.be.scratch.is_some()
+            && self.be.desc.pending.is_empty()
+            && self.be.sync.epoch_copies.is_empty()
+            && self.be.sync.epoch_clamps.is_empty()
+            && self.be.sync.clamp_pro.is_none()
+            && self.be.sync.pass_open.is_none()
+            && !self.be.sync.conflict
+            && self.be.pipes.scratch.is_some()
             && !debug_env_active()
     }
 
@@ -403,10 +405,10 @@ impl Live {
         if id == 0 {
             return true;
         }
-        let Some(img) = self.be.images.get(&id) else {
+        let Some(img) = self.be.res.images.get(&id) else {
             return false;
         };
-        if self.be.texw.deferred.contains(&id) {
+        if self.be.res.texw.deferred.contains(&id) {
             return false;
         }
         if srv {
@@ -419,7 +421,7 @@ impl Live {
     #[inline]
     fn idx_pure_for_stage1(&self, idx: u32) -> bool {
         idx < self.be.slot_cap()
-            && (!self.be.read_hooks.contains(idx) || self.be.slot_hook_is_clean_depth_srv(idx))
+            && (!self.be.desc.read_hooks.contains(idx) || self.be.slot_hook_is_clean_depth_srv(idx))
     }
 
     #[inline]
@@ -443,14 +445,14 @@ impl Live {
         let mut any_miss = false;
         let plan_input = crate::slotplan::PurePlanInput {
             table: &self.table,
-            buffers: &self.be.buffers,
-            gone_ids: &self.be.gone_ids,
+            buffers: &self.be.res.buffers,
+            gone_ids: &self.be.res.gone_ids,
             known: &self.known,
-            placed_ids: &self.be.placed_ids,
-            targets_at: &self.be.targets_at,
-            held_from: &self.be.held_from,
-            images: &self.be.images,
-            sampler_heaps: &self.be.heaps,
+            placed_ids: &self.be.res.placed_ids,
+            targets_at: &self.be.res.targets_at,
+            held_from: &self.be.res.held_from,
+            images: &self.be.res.images,
+            sampler_heaps: &self.be.desc.heaps,
             view_align,
             texel_align,
         };
@@ -510,7 +512,7 @@ impl Live {
                 return None;
             }
         }
-        if !cl.slot_calls.is_empty() && self.be.exact.any_unordered_due() {
+        if !cl.slot_calls.is_empty() && self.be.desc.exact.any_unordered_due() {
             self.be.pf_count("execpar: fb: slots (exact_due, count only)");
             return None;
         }
@@ -520,12 +522,12 @@ impl Live {
         }
         for &(p, pseq, flags) in &cl.pipes {
             self.obj(p, pseq);
-            if self.be.skip_listed(p) || self.be.builders.contains(&p) || self.be.build_pipeline(p).is_err() {
+            if self.be.skip_listed(p) || self.be.pipes.builders.contains(&p) || self.be.build_pipeline(p).is_err() {
                 self.be.pf_count("execpar: fallback: res/pipe (count only)");
                 return None;
             }
             if flags != 0 {
-                let Some(built) = self.be.built.get(&p) else {
+                let Some(built) = self.be.pipes.built.get(&p) else {
                     self.be.pf_count("execpar: fallback: res/pipe (count only)");
                     return None;
                 };
@@ -543,7 +545,7 @@ impl Live {
             self.obj(oid, oseq);
         }
         for &(sig, pipe, topo17) in &cl.ind_sigs {
-            let Some(&kind) = self.be.signatures.get(&sig) else {
+            let Some(&kind) = self.be.pipes.signatures.get(&sig) else {
                 self.be.pf_count("execpar: fallback: res/pipe (count only)");
                 return None;
             };
@@ -551,7 +553,7 @@ impl Live {
                 self.be.pf_count("execpar: fallback: entry (count only)");
                 return None;
             }
-            if topo17 && matches!(kind, IndirectKind::Draw | IndirectKind::DrawIndexed) && !self.be.built[&pipe].rect_gs {
+            if topo17 && matches!(kind, IndirectKind::Draw | IndirectKind::DrawIndexed) && !self.be.pipes.built[&pipe].rect_gs {
                 self.be.pf_count("execpar: fallback: entry (count only)");
                 return None;
             }
@@ -609,7 +611,7 @@ impl Live {
                             return false;
                         }
                         me.obj(r.resource, c.seq);
-                        me.be.images.contains_key(&r.resource) && !me.be.twin_newer_any(r.resource)
+                        me.be.res.images.contains_key(&r.resource) && !me.be.twin_newer_any(r.resource)
                     };
                     if n > 0 {
                         if single {
@@ -648,7 +650,7 @@ impl Live {
                         return None;
                     }
                     self.obj(r.resource, c.seq);
-                    if !self.be.images.contains_key(&r.resource) || self.be.twin_newer_any(r.resource) {
+                    if !self.be.res.images.contains_key(&r.resource) || self.be.twin_newer_any(r.resource) {
                         self.be.pf_count("execpar: fallback: res/pipe (count only)");
                         return None;
                     }
@@ -658,7 +660,7 @@ impl Live {
                     let (dst, _doff, src, _soff, _len) = (a.u64(), a.u64(), a.u64(), a.u64(), a.u64());
                     self.obj(dst, c.seq);
                     self.obj(src, c.seq);
-                    if !self.be.buffers.contains_key(&dst) || !self.be.buffers.contains_key(&src) {
+                    if !self.be.res.buffers.contains_key(&dst) || !self.be.res.buffers.contains_key(&src) {
                         self.be.pf_count("execpar: fallback: res/pipe (count only)");
                         return None;
                     }
@@ -668,14 +670,14 @@ impl Live {
                     let (dst, src) = (a.u64(), a.u64());
                     self.obj(dst, c.seq);
                     self.obj(src, c.seq);
-                    let buf_ok = self.be.buffers.contains_key(&dst) && self.be.buffers.contains_key(&src);
+                    let buf_ok = self.be.res.buffers.contains_key(&dst) && self.be.res.buffers.contains_key(&src);
                     let img_ok = !buf_ok
-                        && match (self.be.images.get(&dst), self.be.images.get(&src)) {
+                        && match (self.be.res.images.get(&dst), self.be.res.images.get(&src)) {
                             (Some(d), Some(s)) => {
                                 d.depth == s.depth
                                     && !self.be.twin_newer_any(dst)
                                     && !self.be.twin_newer_any(src)
-                                    && !self.be.texw.deferred.contains(&src)
+                                    && !self.be.res.texw.deferred.contains(&src)
                             }
                             _ => false,
                         };
@@ -702,10 +704,10 @@ impl Live {
                     self.obj(src.resource, c.seq);
                     match (dst.what, src.what) {
                         (TexLocKind::Subresource(_), TexLocKind::Placed { offset, width, height, depth, row_pitch, format }) => {
-                            let dst_ok = self.be.images.contains_key(&dst.resource)
+                            let dst_ok = self.be.res.images.contains_key(&dst.resource)
                                 && !self.be.twin_newer_any(dst.resource)
-                                && !self.be.texw.deferred.contains(&dst.resource);
-                            let src_buf = self.be.buffers.get(&src.resource).copied();
+                                && !self.be.res.texw.deferred.contains(&dst.resource);
+                            let src_buf = self.be.res.buffers.get(&src.resource).copied();
                             let box_ok = src_box.is_none_or(|b| b.right <= width && b.bottom <= height && b.back <= depth.max(1));
                             let foot_len = crate::copysub::footprint_len(format, width, height, depth, row_pitch);
                             let span_ok = src_buf.is_some_and(|(base, _)| {
@@ -721,13 +723,13 @@ impl Live {
                             }
                         }
                         (TexLocKind::Subresource(_), TexLocKind::Subresource(_)) => {
-                            let ok = match (self.be.images.get(&dst.resource), self.be.images.get(&src.resource)) {
+                            let ok = match (self.be.res.images.get(&dst.resource), self.be.res.images.get(&src.resource)) {
                                 (Some(d), Some(s)) => {
                                     d.depth == s.depth
                                         && !self.be.twin_newer_any(dst.resource)
                                         && !self.be.twin_newer_any(src.resource)
-                                        && !self.be.texw.deferred.contains(&dst.resource)
-                                        && !self.be.texw.deferred.contains(&src.resource)
+                                        && !self.be.res.texw.deferred.contains(&dst.resource)
+                                        && !self.be.res.texw.deferred.contains(&src.resource)
                                 }
                                 _ => false,
                             };
@@ -756,7 +758,7 @@ impl Live {
                     let mut a = frame::rd::Rd::new(cl.args(c));
                     let (_heap, kind, _first, count, buffer, offset) = (a.u64(), a.u32(), a.u32(), a.u32(), a.u64(), a.u64());
                     self.obj(buffer, c.seq);
-                    let Some(&(base, size)) = self.be.buffers.get(&buffer) else {
+                    let Some(&(base, size)) = self.be.res.buffers.get(&buffer) else {
                         self.be.pf_count("execpar: fallback: res/pipe (count only)");
                         return None;
                     };
@@ -801,13 +803,13 @@ impl Live {
 
         // Passed all dry checks! Commit Stage 1 sequential state for `list_id` in exact stream order.
         let er_base = slabs.exact_reads.len();
-        if self.be.exact.any_due() && cl.last_op_idx.is_some() {
-            self.be.exact.stale_all();
-            for (k, off) in self.be.exact.take_due(0) {
+        if self.be.desc.exact.any_due() && cl.last_op_idx.is_some() {
+            self.be.desc.exact.stale_all();
+            for (k, off) in self.be.desc.exact.take_due(0) {
                 slabs.exact_reads.push((0, k, off));
             }
         }
-        self.be.exact.stale_all();
+        self.be.desc.exact.stale_all();
         self.be.tick(cl.max_seq);
         let total_slots = cl.total_slots;
         if slabs.miss_calls.is_empty() {
@@ -828,7 +830,7 @@ impl Live {
                 }
             }
             self.ev_counts[6] += total_slots - accounted;
-            self.be.exact.clear_due();
+            self.be.desc.exact.clear_due();
             for id in self.be.texback.take_written() {
                 if !slabs.texback_ids[tb_base..].contains(&id) { slabs.texback_ids.push(id); }
             }
@@ -838,7 +840,7 @@ impl Live {
             if cl.last_op_idx.is_some_and(|lo| cidx <= lo) {
                 slabs.exact_reads.push((cidx, key, off));
             } else {
-                self.be.exact.read(sidx);
+                self.be.desc.exact.read(sidx);
             }
         }
 
@@ -860,7 +862,7 @@ impl Live {
                     }
                 }
                 SyncStep::Indirect { sig } => {
-                    let kind = self.be.signatures[&sig];
+                    let kind = self.be.pipes.signatures[&sig];
                     sim_op(&mut sim_carry, &mut sim_need_barrier, INDIRECT_CLASS);
                     match kind {
                         IndirectKind::Dispatch | IndirectKind::DispatchSingle => {
@@ -873,7 +875,7 @@ impl Live {
                     let c = &calls[call_idx as usize];
                     let mut a = frame::rd::Rd::new(cl.args(c));
                     let (_heap, kind, _first, count, buffer, offset) = (a.u64(), a.u32(), a.u32(), a.u32(), a.u64(), a.u64());
-                    let size = self.be.buffers[&buffer].1;
+                    let size = self.be.res.buffers[&buffer].1;
                     let bytes = match kind {
                         0 | 1 | 2 => 8u64,
                         3 => 88,
@@ -936,7 +938,7 @@ impl Live {
                                 if !self.be.touched.contains(&tr.resource) {
                                     self.be.touched.push(tr.resource);
                                 }
-                                rt_fmts[i] = target_fmt(&self.be.images, &tr);
+                                rt_fmts[i] = target_fmt(&self.be.res.images, &tr);
                                 rts[i] = tr;
                                 rt_views[i] = Some(ResolvedAtt { view, ext, layers, has_stencil: false });
                             }
@@ -948,7 +950,7 @@ impl Live {
                                 if !self.be.touched.contains(&tr.resource) {
                                     self.be.touched.push(tr.resource);
                                 }
-                                rt_fmts[i] = target_fmt(&self.be.images, &tr);
+                                rt_fmts[i] = target_fmt(&self.be.res.images, &tr);
                                 rts[i] = tr;
                                 rt_views[i] = Some(ResolvedAtt { view, ext, layers, has_stencil: false });
                             }
@@ -959,13 +961,13 @@ impl Live {
                         Some(dh) => {
                             let tr = self.target(targets, dh, true, seq);
                             let (view, ext, layers) = self.be.attach_view(&tr).ok()?;
-                            let has_stencil = self.be.images.get(&tr.resource).is_some_and(|im| fmt::has_stencil(im.fmt));
+                            let has_stencil = self.be.res.images.get(&tr.resource).is_some_and(|im| fmt::has_stencil(im.fmt));
                             if !self.be.touched.contains(&tr.resource) {
                                 self.be.touched.push(tr.resource);
                             }
                             let ro = tr.desc.map_or((false, false), |w| viewdesc::dsv_read_only(&w));
                             self.be.depth_written(tr.resource, [!ro.0, !ro.1]);
-                            depth_fmt = target_fmt(&self.be.images, &tr);
+                            depth_fmt = target_fmt(&self.be.res.images, &tr);
                             Some((tr, ResolvedAtt { view, ext, layers, has_stencil }))
                         }
                         None => None,
@@ -1000,7 +1002,7 @@ impl Live {
                     }
                     let att = if has_rects {
                         let (view, ext, layers) = self.be.attach_view(&tr).ok()?;
-                        let has_stencil = is_dsv && self.be.images.get(&tr.resource).is_some_and(|im| fmt::has_stencil(im.fmt));
+                        let has_stencil = is_dsv && self.be.res.images.get(&tr.resource).is_some_and(|im| fmt::has_stencil(im.fmt));
                         Some(ResolvedAtt { view, ext, layers, has_stencil })
                     } else {
                         None
@@ -1017,9 +1019,9 @@ impl Live {
                 Entry::CopyBufferRegion => {
                     let mut a = frame::rd::Rd::new(cl.args(c));
                     let (dst, doff, src, soff, len) = (a.u64(), a.u64(), a.u64(), a.u64(), a.u64());
-                    let (db, sb) = (self.be.buffers[&dst].0, self.be.buffers[&src].0);
-                    self.be.pins.pin_transient(db + doff, len);
-                    self.be.pins.pin_transient(sb + soff, len);
+                    let (db, sb) = (self.be.res.buffers[&dst].0, self.be.res.buffers[&src].0);
+                    self.be.res.pins.pin_transient(db + doff, len);
+                    self.be.res.pins.pin_transient(sb + soff, len);
                     crate::rtcheck::copy(db + doff, sb + soff, len);
                     crate::maporder::check(sb + soff, len);
                     crate::maporder::check(db + doff, len);
@@ -1027,10 +1029,10 @@ impl Live {
                 Entry::CopyResource => {
                     let mut a = frame::rd::Rd::new(cl.args(c));
                     let (dst, src) = (a.u64(), a.u64());
-                    if let (Some(&(db, dsz)), Some(&(sb, ssz))) = (self.be.buffers.get(&dst), self.be.buffers.get(&src)) {
+                    if let (Some(&(db, dsz)), Some(&(sb, ssz))) = (self.be.res.buffers.get(&dst), self.be.res.buffers.get(&src)) {
                         let n = dsz.min(ssz);
-                        self.be.pins.pin_transient(db, n);
-                        self.be.pins.pin_transient(sb, n);
+                        self.be.res.pins.pin_transient(db, n);
+                        self.be.res.pins.pin_transient(sb, n);
                         crate::rtcheck::copy(db, sb, n);
                         crate::maporder::check(sb, n);
                         crate::maporder::check(db, n);
@@ -1053,7 +1055,7 @@ impl Live {
                     self.be.gpu_wrote(dst.resource);
                     match (dst.what, src.what) {
                         (TexLocKind::Subresource(n), TexLocKind::Placed { offset, width, height, depth, row_pitch, format }) => {
-                            let img = self.be.images[&dst.resource];
+                            let img = self.be.res.images[&dst.resource];
                             let sub = crate::copysub::sub_layers(img.fmt, img.mips, img.layers, n);
                             let bpp = crate::copysub::plane_texel_bytes(img.fmt, sub.aspect_mask)
                                 .or(fmt::dxgi(format, false).map(|f| f.1))
@@ -1067,9 +1069,9 @@ impl Live {
                                 let (fbc, fbytes) = fmt::dxgi(format, false).map_or((fmt::is_bc(img.fmt), bpp), |f| (fmt::is_bc(f.0), f.1));
                                 corner = crate::copysub::footprint_corner(fbc, fbytes, row_pitch, height, (b.left, b.top, b.front));
                             }
-                            let base = self.be.buffers[&src.resource].0;
+                            let base = self.be.res.buffers[&src.resource].0;
                             let foot_len = crate::copysub::footprint_len(format, width, height, depth, row_pitch);
-                            self.be.pins.pin_transient(base + offset, foot_len);
+                            self.be.res.pins.pin_transient(base + offset, foot_len);
                             let loc = self.be.tm.as_ref().unwrap().locate_span(base + offset, foot_len).unwrap();
                             let region = vk::BufferImageCopy::default()
                                 .buffer_offset(loc.offset + corner)
@@ -1086,7 +1088,7 @@ impl Live {
                             });
                         }
                         (TexLocKind::Subresource(dn), TexLocKind::Subresource(sn)) => {
-                            let (d, s) = (self.be.images[&dst.resource], self.be.images[&src.resource]);
+                            let (d, s) = (self.be.res.images[&dst.resource], self.be.res.images[&src.resource]);
                             if d.depth { self.be.depth_written(dst.resource, [true, true]); }
                             let e = |v: u32| (v >> (sn % s.mips)).max(1);
                             let (w, h, dp) = match s.desc.dimension {
@@ -1119,7 +1121,7 @@ impl Live {
                 Entry::ResolveQueries => {
                     let mut a = frame::rd::Rd::new(cl.args(c));
                     let (_heap, kind, _first, count, buffer, offset) = (a.u64(), a.u32(), a.u32(), a.u32(), a.u64(), a.u64());
-                    let (base, size) = self.be.buffers[&buffer];
+                    let (base, size) = self.be.res.buffers[&buffer];
                     let bytes = match kind {
                         0 | 1 | 2 => 8u64,
                         3 => 88,
@@ -1134,15 +1136,15 @@ impl Live {
                     let mut a = frame::rd::Rd::new(cl.args(c));
                     let (dst, src, len) = (a.u64(), a.u64(), a.u64());
                     crate::rtcheck::copy(dst, src, len);
-                    self.be.pins.pin_transient(dst, len);
-                    self.be.pins.pin_transient(src, len);
+                    self.be.res.pins.pin_transient(dst, len);
+                    self.be.res.pins.pin_transient(src, len);
                     crate::maporder::check(src, len);
                     crate::maporder::check(dst, len);
                 }
                 Entry::Write64 => {
                     let mut a = frame::rd::Rd::new(cl.args(c));
                     let (addr, _val, _a, flags) = (a.u64(), a.u64(), a.u32(), a.u32());
-                    self.be.pins.pin_transient(addr, 8);
+                    self.be.res.pins.pin_transient(addr, 8);
                     if flags == 1 || flags == 2 {
                         self.be.stamps.push((addr, flags as u8, 1, 8));
                     }
@@ -1151,14 +1153,14 @@ impl Live {
             }
         }
 
-        let scratch_base = self.be.scratch_next;
-        self.be.scratch_next += n_indirects;
-        let mut clamp_head_base = self.be.clamp_tags.job_head;
+        let scratch_base = self.be.pipes.scratch_next;
+        self.be.pipes.scratch_next += n_indirects;
+        let mut clamp_head_base = self.be.pipes.clamp_tags.job_head;
         if n_indirects > 1 {
             if clamp_head_base + n_indirects > SCRATCH_SLOTS {
                 clamp_head_base = 0;
             }
-            self.be.clamp_tags.job_head = clamp_head_base + n_indirects;
+            self.be.pipes.clamp_tags.job_head = clamp_head_base + n_indirects;
         }
         *carry = sim_carry;
         self.be.hot_counts.add_lists_parallel(1);
@@ -1176,221 +1178,6 @@ impl Live {
             exact_reads: er_base..slabs.exact_reads.len(),
             texback_ids: tb_base..slabs.texback_ids.len(),
         })
-    }
-
-    fn flush_parallel_chunk(&mut self, specs: &mut Vec<TaskSpec<'_>>, slabs: &mut Stage1Slabs) {
-        if specs.is_empty() {
-            slabs.clear();
-            return;
-        }
-        let t_s23 = crate::tick::Tick::now();
-        let n = specs.len();
-        thread_local! {
-            static CHUNK_POOL: std::cell::RefCell<(Vec<ListOut>, Vec<u32>)> =
-                const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
-        }
-        let (mut outs, mut order) = CHUNK_POOL.with(|p| std::mem::take(&mut *p.borrow_mut()));
-        for out in outs.iter_mut().take(n) {
-            out.clear_for_reuse();
-        }
-        if outs.len() < n {
-            outs.resize_with(n, ListOut::default);
-        }
-        let want_total = (LIST_THREADS.get() as usize).clamp(1, MAX_LIST_THREADS).min(n);
-        let snap = BackendSnap {
-            built: &self.be.built,
-            pipelines: &self.be.pipelines,
-            heaps: &self.be.heaps,
-            signatures: &self.be.signatures,
-            buffers: &self.be.buffers,
-            images: &self.be.images,
-            tm: self.be.tm.as_ref(),
-            view_addr: &self.be.view_addr,
-            strides_addr: self.be.strides.as_ref().map(|b| b.addr),
-            zero_buf: self.be.zero_buf.as_ref().map(|b| (b.buf, b.addr, b.size)),
-            scratch: self.be.scratch.as_ref().map(|b| (b.buf, b.ptr, b.addr)),
-            exact_buf: self.be.exact_buf.as_ref().map(|b| b.buf),
-            clamp: self.be.clamp,
-            dbuf_addrs: [self.be.dbuf0.addr, self.be.dbuf1.addr],
-            mem_base: self.be.mem_base,
-            has_m5: self.be.d.m5.is_some(),
-            skip_rr: skip_rr_setting(),
-            slab_targets: &slabs.targets,
-            slab_clears: &slabs.clears,
-            slab_tex_copies: &slabs.tex_copies,
-            slab_exact_reads: &slabs.exact_reads,
-        };
-
-        thread_local! {
-            static CALLER_TLS: std::cell::RefCell<(ListRec, HashSet<u64>, WorkerScratch)> =
-                std::cell::RefCell::new((ListRec::new(), HashSet::default(), WorkerScratch::default()));
-        }
-        let total_calls: usize = specs.iter().map(|s| s.calls.len()).sum();
-        let max_helpers = want_total.saturating_sub(1);
-        let want_helpers = if total_calls < 128 { 0 } else { (total_calls / 128).min(n.saturating_sub(1)).min(max_helpers) };
-        let pool = list_pool();
-        let helpers = if want_helpers == 0 { 0 } else { ensure_workers(pool, want_helpers) };
-        if helpers == 0 {
-            CALLER_TLS.with(|cell| {
-                let (rec, att, ws) = &mut *cell.borrow_mut();
-                for (spec, out) in specs.iter().zip(outs.iter_mut().take(n)) {
-                    record_one_list(&snap, spec, rec, att, ws, out);
-                }
-            });
-        } else {
-                order.clear();
-                order.extend(0..n as u32);
-                order.sort_unstable_by(|&a, &b| specs[b as usize].calls.len().cmp(&specs[a as usize].calls.len()));
-                let job = Arc::new(ParJob {
-                    kind: 0,
-                    snap_ptr: &snap as *const BackendSnap<'_> as usize,
-                    specs_ptr: specs.as_ptr() as usize,
-                    outs_ptr: outs.as_mut_ptr() as usize,
-                    order_ptr: order.as_ptr() as usize,
-                    len: n,
-                    next: AtomicUsize::new(0),
-                });
-                let _wait = PoolWait(pool);
-                {
-                    let mut g = umem::lockwait::lock(&pool.mu).unwrap_or_else(|e| e.into_inner());
-                    g.job = Some(job.clone());
-                    g.active_workers = helpers;
-                    g.claimed = 0;
-                    g.running = 0;
-                    g.round += 1;
-                    pool.running_atom.store(0, Ordering::Release);
-                    pool.round_atom.store(g.round, Ordering::Release);
-                    if g.parked > 0 {
-                        if helpers == 1 {
-                            pool.work_cv.notify_one();
-                        } else {
-                            pool.work_cv.notify_all();
-                        }
-                    }
-                }
-                CALLER_TLS.with(|cell| {
-                    let (rec, att, ws) = &mut *cell.borrow_mut();
-                    drain_job(&job, rec, att, ws);
-                });
-        }
-
-        // Stage 3: deterministic submission-order merge!
-        let present_no = self.be.present_no;
-        for (spec, out) in specs.drain(..).zip(outs.iter_mut().take(n)) {
-            self.be.status.push(crate::ListStatus {
-                list: spec.list_id,
-                dispatches: out.dispatches,
-                draws: out.draws,
-                indirects: out.indirects,
-                issues: Default::default(),
-            });
-            for td in out.cbs.drain(..) {
-                let vcb = self.be.vk.store.adopt(td);
-                self.be.cb_gen += 1;
-                self.be.ended.push(vcb);
-            }
-            if !spec.texback_ids.is_empty() {
-                self.be.flush_texback_ids(&slabs.texback_ids[spec.texback_ids.clone()]);
-            }
-            self.be.draws += out.draws; self.be.dispatches += out.dispatches;
-            self.be.indirects += out.indirects; self.be.exact_copies += out.exact_copies;
-            self.ev_counts[5] += out.ev_calls;
-            if out.prev_pipe != 0 { self.be.prev_pipe = out.prev_pipe; }
-            self.be.dirty |= out.dirty;
-            self.be.since = out.exit_sync.since; self.be.sync_stats.pending = out.exit_sync.pending;
-            self.be.after_barrier = out.exit_sync.after_barrier; self.be.need_barrier = false;
-            self.be.att_written.clear(); self.be.bound.0 = vk::CommandBuffer::null();
-
-            let s = &mut self.be.sync_stats;
-            s.epochs += out.sync.epochs; s.barriers += out.sync.barriers;
-            s.title_barriers += out.sync.title_barriers; s.title_barriers_skipped += out.sync.title_barriers_skipped;
-            s.title_syncs += out.sync.title_syncs; s.copy_barriers += out.sync.copy_barriers;
-            s.merged_draws += out.sync.merged_draws; s.attachment_barriers += out.sync.attachment_barriers;
-            s.narrow_barriers += out.sync.narrow_barriers; s.ops += out.sync.ops;
-            s.clamp_prologues += out.sync.clamp_prologues; s.clamps += out.sync.clamps;
-            self.be.hot_counts.add_pre_op(out.sync.ops);
-
-            self.be.pstate.merge(&mut out.pstate);
-            for &(tag_n, pipe) in &out.clamp_tags {
-                self.be.clamp_tags.tag(tag_n, pipe, present_no);
-            }
-            for (what, count, example) in out.note_agg.drain(..) {
-                if let Some(iss) = self.be.issues.get_mut(what) {
-                    iss.add(count, example);
-                } else {
-                    self.be.issues.entry(what.to_owned()).or_default().add(count, example);
-                }
-            }
-            for (what, detail) in out.fails.drain(..) {
-                self.be.fail(what, move || detail);
-            }
-            for (va, sz) in out.pinned.drain(..) {
-                self.be.pins.pin_transient(va, sz);
-            }
-        }
-        CHUNK_POOL.with(|p| *p.borrow_mut() = (outs, order));
-        slabs.clear();
-        self.be.pf("execpar: stage2+3 record+merge", t_s23);
-    }
-
-    /// Runs a batch of whole command lists (`(list_id, &Arc<ClosedList>)`), translating eligible
-    /// sub-batches in parallel across `vkback-list*` workers and falling back serially for any
-    /// copy/clear/hooked list at its exact submission index.
-    pub(super) fn run_whole_lists<'a>(&mut self, items: &[(u64, &'a Arc<ClosedList>)]) {
-        let singleton_ok = items.len() == 1 && items[0].1.len() >= 64 && items[0].1.par_fb == 0;
-        if !self.can_parallel_lists(items.len(), singleton_ok) {
-            if items.len() == 1 {
-                self.be.pf_count("execpar: fallback: singleton (count only)");
-            }
-            for &(l, v) in items {
-                self.run_list(l, v, (0..v.len()).map(|i| (i, true)));
-                self.stats.lists_run += 1;
-            }
-            return;
-        }
-        let t0 = crate::tick::Tick::now();
-        self.sync_fast_view_heaps();
-        thread_local! {
-            static SLAB_POOL: std::cell::RefCell<Stage1Slabs> = std::cell::RefCell::new(Stage1Slabs::default());
-        }
-        let mut slabs = SLAB_POOL.with(|p| std::mem::take(&mut *p.borrow_mut()));
-        slabs.clear();
-        let mut specs: Vec<TaskSpec<'a>> = Vec::with_capacity(items.len());
-        let mut carry = SyncCarry {
-            since: self.be.since,
-            pending: self.be.sync_stats.pending,
-            after_barrier: self.be.after_barrier,
-        };
-
-        let mut t_s1 = crate::tick::Tick::now();
-        let mut s1_n = 0u64;
-        for &(l, v) in items {
-            let mark = slabs.marks();
-            let prep = self.prepare_list_spec(l, v, &mut carry, &mut slabs);
-            s1_n += 1;
-            if let Some(spec) = prep {
-                specs.push(spec);
-                self.stats.lists_run += 1;
-            } else {
-                slabs.rollback(mark);
-                self.be.pf_batch("execpar: stage1 prepare", t_s1, s1_n);
-                s1_n = 0;
-                self.flush_parallel_chunk(&mut specs, &mut slabs);
-                self.run_list_inner(l, v, (0..v.len()).map(|i| (i, true)));
-                self.sync_fast_view_heaps();
-                self.stats.lists_run += 1;
-                carry = SyncCarry {
-                    since: self.be.since,
-                    pending: self.be.sync_stats.pending,
-                    after_barrier: self.be.after_barrier,
-                };
-                t_s1 = crate::tick::Tick::now();
-            }
-        }
-        self.be.pf_batch("execpar: stage1 prepare", t_s1, s1_n);
-        self.flush_parallel_chunk(&mut specs, &mut slabs);
-        SLAB_POOL.with(|p| *p.borrow_mut() = slabs);
-        self.be.pf("live: run_list (total)", t0);
     }
 }
 

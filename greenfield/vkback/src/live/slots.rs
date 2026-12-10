@@ -21,6 +21,10 @@ pub(super) fn cache_words_for(words: [u32; 3]) -> [u32; 3] {
 #[path = "slotprep.rs"]
 mod slotprep;
 use slotprep::*;
+#[path = "slots_serial.rs"]
+mod slots_serial;
+#[cfg(test)]
+use slots_serial::should_cache_resolved;
 
 #[inline]
 fn record_superseded_slots(
@@ -55,8 +59,8 @@ fn commit_invalidated(stale_gen0: u64, stale_gen: u64, base_rep0: u64, base_repl
 impl Live {
     #[inline]
     fn drain_unmapped_view_heaps(&mut self) {
-        if !self.be.unmapped_view_heaps.is_empty() {
-            for (s, e) in self.be.unmapped_view_heaps.drain(..) {
+        if !self.be.desc.unmapped_view_heaps.is_empty() {
+            for (s, e) in self.be.desc.unmapped_view_heaps.drain(..) {
                 self.slot_cache.clear_range(s, e);
                 if !self.stale_words.is_empty() {
                     self.stale_words.retain(|&a, _| a < s || a >= e);
@@ -68,7 +72,7 @@ impl Live {
     #[inline]
     pub(super) fn sync_fast_view_heaps(&mut self) {
         self.drain_unmapped_view_heaps();
-        self.slot_cache.set_fast_heaps(&self.be.view_heaps);
+        self.slot_cache.set_fast_heaps(&self.be.desc.view_heaps);
     }
 
     /// The slots the backend did not write as their words say leave the cache (`uncache`); those
@@ -80,8 +84,8 @@ impl Live {
             &mut self.slot_cache,
             &mut self.stale_words,
             &mut self.stale_gen,
-            &mut self.be.superseded,
-            &mut self.be.uncache,
+            &mut self.be.desc.superseded,
+            &mut self.be.desc.uncache,
         );
     }
 
@@ -132,14 +136,14 @@ impl Live {
         }
         let t0 = crate::tick::Tick::now();
         // Latency trace: the split of a slot read pass that made images (`imgbatch`, image-create).
-        let before = (crate::lat::on() && self.be.index_slots).then(|| (self.be.prof_snap(), crate::lat::thread_usage()));
+        let before = (crate::lat::on() && self.be.desc.index_slots).then(|| (self.be.prof_snap(), crate::lat::thread_usage()));
         self.slot_reads_inner(slots, seq, pre_coalesced);
         if let Some((snap, use0)) = before {
             let wall = t0.elapsed();
             crate::lat::split_line("imgbatch", "be:  of which placed image creation (write_view)", 20, slots.len(), &snap, &self.be.prof_snap(), wall, use0);
         }
         // (Two labels: the slots an Execute brings, picked by index, are most of the writes.)
-        self.be.pf(if self.be.index_slots { "live: slot_reads at Execute (index slots)" } else { "live: slot_reads in lists (resolve, cache, write_view)" }, t0);
+        self.be.pf(if self.be.desc.index_slots { "live: slot_reads at Execute (index slots)" } else { "live: slot_reads in lists (resolve, cache, write_view)" }, t0);
     }
 
     fn slot_reads_inner(&mut self, slots: &[SlotRead], seq: u64, pre_coalesced: bool) {
@@ -147,12 +151,12 @@ impl Live {
             static PREP_CHUNKS: std::cell::RefCell<Vec<slotprep::ChunkOut>> = const { std::cell::RefCell::new(Vec::new()) };
         }
         self.ev_counts[4] += slots.len() as u64;
-        if self.trace.is_none() && self.be.direct {
+        if self.trace.is_none() && self.be.sync.direct {
             self.sync_fast_view_heaps();
             if slots.len() >= PARALLEL_SLOTS_MIN
                 && self.be.live
                 && self.be.watch.is_none()
-                && self.be.slot_dbg.is_empty()
+                && self.be.desc.slot_dbg.is_empty()
             {
                 thread_local! {
                     static COALESCED: std::cell::RefCell<Vec<SlotRead>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -169,7 +173,7 @@ impl Live {
                 self.be.stride_zeros_owed();
                 let watch_sh_tex_off = crate::slotplan::watch_sh_tex_off(self.be.watch.is_some());
                 let sampler_epoch = crate::config_overlay::sampler_epoch();
-                let sampler_epoch_ok = self.be.sampler_epoch == sampler_epoch;
+                let sampler_epoch_ok = self.be.desc.sampler_epoch == sampler_epoch;
                 let counts = crate::desc_counts(self.be.cfg.heap_slots);
                 let run_prep = |me: &Self, s: &[SlotRead], chunks: &mut Vec<slotprep::ChunkOut>| -> (usize, usize) {
                     let threads = (s.len() / 512).clamp(2, avail);
@@ -178,56 +182,56 @@ impl Live {
                         slot_cache: me.slot_cache.snap(),
                         stale_words: &me.stale_words,
                         table: &me.table,
-                        view_heaps: &me.be.view_heaps,
-                        buffers: &me.be.buffers,
-                        gone_ids: &me.be.gone_ids,
+                        view_heaps: &me.be.desc.view_heaps,
+                        buffers: &me.be.res.buffers,
+                        gone_ids: &me.be.res.gone_ids,
                         known: &me.known,
-                        placed_ids: &me.be.placed_ids,
-                        placed_keys: &me.be.placed_keys,
-                        tex_keys: &me.be.tex_keys,
-                        targets_at: &me.be.targets_at,
-                        held_from: &me.be.held_from,
-                        images: &me.be.images,
-                        views: &me.be.views,
-                        nulls: &me.be.nulls,
-                        partial_min_lod: &me.be.life.partial_min_lod,
-                        read_hooks: &me.be.read_hooks,
-                        image_slots: &me.be.image_slots,
-                        uav_image_slots: &me.be.uav_image_slots,
-                        non_null_slots: &me.be.non_null_slots,
-                        buffer_slots: &me.be.buffer_slots,
+                        placed_ids: &me.be.res.placed_ids,
+                        placed_keys: &me.be.res.placed_keys,
+                        tex_keys: &me.be.res.tex_keys,
+                        targets_at: &me.be.res.targets_at,
+                        held_from: &me.be.res.held_from,
+                        images: &me.be.res.images,
+                        views: &me.be.res.views,
+                        nulls: &me.be.res.nulls,
+                        partial_min_lod: &me.be.res.life.partial_min_lod,
+                        read_hooks: &me.be.desc.read_hooks,
+                        image_slots: &me.be.desc.image_slots,
+                        uav_image_slots: &me.be.desc.uav_image_slots,
+                        non_null_slots: &me.be.desc.non_null_slots,
+                        buffer_slots: &me.be.desc.buffer_slots,
                         instance: Some(&me.be.d.instance),
                         phys: me.be.d.phys,
                         heap_slots: me.be.slot_cap(),
-                        strides_cap: me.be.non_null_slots.bit_cap(),
+                        strides_cap: me.be.desc.non_null_slots.bit_cap(),
                         slot_cache_fast_len: me.slot_cache.fast_len(),
-                        view_addr_fast_len: me.be.view_addr.fast_len(),
-                        bits_words_len: me.be.buffer_slots.words_len().min(me.be.non_null_slots.words_len()).min(me.be.image_slots.words_len()).min(me.be.uav_image_slots.words_len()),
-                        retry_bloom: me.be.slot_retry.bloom_snapshot(),
+                        view_addr_fast_len: me.be.desc.view_addr.fast_len(),
+                        bits_words_len: me.be.desc.buffer_slots.words_len().min(me.be.desc.non_null_slots.words_len()).min(me.be.desc.image_slots.words_len()).min(me.be.desc.uav_image_slots.words_len()),
+                        retry_bloom: me.be.desc.slot_retry.bloom_snapshot(),
                         sample_nav: me.be.hot_counts.not_a_view_sampling(),
                         sample_az: me.be.hot_counts.addr_zero_sampling(),
-                        stride_owed_none: me.be.stride_owed.is_none(),
+                        stride_owed_none: me.be.desc.stride_owed.is_none(),
                         view_align: me.be.view_align(),
                         texel_align: me.be.texel_align(),
                         fast_aside,
-                        has_strides: me.be.strides.is_some(),
-                        index_slots: me.be.index_slots,
+                        has_strides: me.be.desc.strides.is_some(),
+                        index_slots: me.be.desc.index_slots,
                         min_lod_supported: me.be.d.min_lod,
                         watch_sh_tex_off,
-                        fresh_images: me.be.arena.fresh_images(),
-                        img_blobs: &me.be.img_blobs,
-                        slot_img: &me.be.slot_img,
-                        shown0: &me.be.shown.0,
-                        desc_boff: [me.be.boff.first().copied().unwrap_or(0), me.be.boff.get(1).copied().unwrap_or(0)],
-                        desc_dsz: [me.be.dsz[0], me.be.dsz[1]],
+                        fresh_images: me.be.res.arena.fresh_images(),
+                        img_blobs: &me.be.desc.img_blobs,
+                        slot_img: &me.be.res.slot_img,
+                        shown0: &me.be.res.shown.0,
+                        desc_boff: [me.be.desc.boff.first().copied().unwrap_or(0), me.be.desc.boff.get(1).copied().unwrap_or(0)],
+                        desc_dsz: [me.be.desc.dsz[0], me.be.desc.dsz[1]],
                         desc_cnt: [counts[0], counts[1]],
-                        paced_set: &me.be.texw.paced_set,
+                        paced_set: &me.be.res.texw.paced_set,
                         structure_views: me.be.rtas.structure_views_map(),
-                        sampler_cache: &me.be.sampler_cache,
-                        sampler_heaps: &me.be.heaps,
-                        sampler_size: me.be.sampler_size,
-                        view_cache: &me.be.view_cache,
-                        tex_epoch: me.be.tex_epoch,
+                        sampler_cache: &me.be.desc.sampler_cache,
+                        sampler_heaps: &me.be.desc.heaps,
+                        sampler_size: me.be.desc.sampler_size,
+                        view_cache: &me.be.desc.view_cache,
+                        tex_epoch: me.be.desc.tex_epoch,
                         sampler_epoch,
                         sampler_epoch_ok,
                     };
@@ -249,7 +253,7 @@ impl Live {
                 let no_deduped = chunks[..n_chunks].iter().all(|c| !c.has_deduped);
                 let mut can_commit = (pre_coalesced && no_deduped) || all_sorted_unique || !has_duplicates_or_deduped(active_slots);
                 let mut coalesced_buf = Vec::new();
-                if !can_commit && self.be.index_slots {
+                if !can_commit && self.be.desc.index_slots {
                     coalesced_buf = COALESCED.with(|c| std::mem::take(&mut *c.borrow_mut()));
                     if coalesce_unique_slots(active_slots, &mut coalesced_buf) && coalesced_buf.len() >= PARALLEL_SLOTS_MIN {
                         use_coalesced = true;
@@ -356,14 +360,14 @@ impl Live {
             match *item {
                 slotprep::ChunkItem::Buf { addr, .. } => {
                     self.slot_cache.remove(addr);
-                    self.be.view_addr.remove(addr);
+                    self.be.desc.view_addr.remove(addr);
                 }
                 slotprep::ChunkItem::TexPresharded { addr, .. }
                 | slotprep::ChunkItem::SamplerPresharded { addr, .. } => {
                     self.slot_cache.remove(addr);
                 }
                 slotprep::ChunkItem::NullPresharded { addr, fidx, .. } => {
-                    self.be.non_null_slots.insert(fidx);
+                    self.be.desc.non_null_slots.insert(fidx);
                     self.slot_cache.remove(addr);
                 }
                 _ => {}
@@ -413,7 +417,7 @@ impl Live {
         self.be.pf_count_n("slots: fb_struct (count only)", total_fb_struct as u64);
         self.be.pf_count_n("slots: fb_sampler (count only)", total_fb_sampler as u64);
         self.be.pf_count_n("slots: fb_other (count only)", total_fb_other as u64);
-        let base_rep0 = self.be.base_replaced;
+        let base_rep0 = self.be.res.base_replaced;
         let stale_gen0 = self.stale_gen;
         let mut hits = 0u64;
         let mut batched_bufs = 0u64;
@@ -431,7 +435,7 @@ impl Live {
         let mut spares = self.be.take_aside_spares(chunks.len());
 
         'outer: for (ci, chunk) in chunks.iter_mut().enumerate() {
-            let mut retry_empty = self.be.slot_retry.is_empty();
+            let mut retry_empty = self.be.desc.slot_retry.is_empty();
             let items = &chunk.items;
             let m = items.len();
             for (ii, item) in items.iter().enumerate() {
@@ -451,7 +455,7 @@ impl Live {
                     };
                     self.slot_cache.prefetch(na);
                     if is_buf {
-                        self.be.view_addr.prefetch(na);
+                        self.be.desc.view_addr.prefetch(na);
                     }
                 }
                 match *item {
@@ -461,27 +465,27 @@ impl Live {
                     ChunkItem::Buf { addr, fidx, cache_fast, words, buf_addr, cbv, clear_img } => {
                         let cache_idx = cache_fast.then_some(fidx);
                         self.be.clear_structure_view_slot(fidx);
-                        if clear_img && self.be.image_slots.remove(fidx) {
+                        if clear_img && self.be.desc.image_slots.remove(fidx) {
                             self.be.null_cleared_image_binding(fidx);
                             self.be.slot_set(fidx, None);
                             self.be.show_image(fidx, None);
                         }
-                        self.be.view_addr.insert_at(addr, cache_idx, buf_addr);
+                        self.be.desc.view_addr.insert_at(addr, cache_idx, buf_addr);
                         if cbv {
-                            self.be.buffer_slots.remove(fidx);
+                            self.be.desc.buffer_slots.remove(fidx);
                         } else {
-                            self.be.buffer_slots.insert(fidx);
+                            self.be.desc.buffer_slots.insert(fidx);
                         }
-                        self.be.non_null_slots.insert(fidx);
+                        self.be.desc.non_null_slots.insert(fidx);
                         batched_bufs += 1;
                         if !retry_empty {
-                            if let Some(tries) = self.be.slot_retry.done(addr) {
+                            if let Some(tries) = self.be.desc.slot_retry.done(addr) {
                                 self.be.note("slot written at a retry (what it lacked is there now)", || format!("{addr:#x} after {tries} tries"));
-                                retry_empty = self.be.slot_retry.is_empty();
+                                retry_empty = self.be.desc.slot_retry.is_empty();
                             }
                         }
-                        if !self.be.texw.paced_set.is_empty() {
-                            self.be.texw.paced_set.remove(&addr);
+                        if !self.be.res.texw.paced_set.is_empty() {
+                            self.be.res.texw.paced_set.remove(&addr);
                         }
                         self.slot_cache.insert_at(addr, cache_idx, words);
                     }
@@ -500,30 +504,30 @@ impl Live {
                             clamped,
                             known_placed,
                         ) {
-                            if !self.be.texw.paced_set.is_empty() {
-                                self.be.texw.paced_set.remove(&addr);
+                            if !self.be.res.texw.paced_set.is_empty() {
+                                self.be.res.texw.paced_set.remove(&addr);
                             }
                             if cache {
                                 self.slot_cache.insert_at(addr, cache_fast.then_some(fidx), words);
-                                if let Some(&blob) = self.be.img_blobs.get(&(u32::from(!srv), ash::vk::Handle::as_raw(view))) {
-                                    self.be.view_cache.insert_tex(words, self.be.tex_epoch, srv, resource, image, blob, known_placed);
+                                if let Some(&blob) = self.be.desc.img_blobs.get(&(u32::from(!srv), ash::vk::Handle::as_raw(view))) {
+                                    self.be.desc.view_cache.insert_tex(words, self.be.desc.tex_epoch, srv, resource, image, blob, known_placed);
                                 }
                             } else {
                                 self.forget_slots();
                             }
                         } else {
                             self.slot_read_one(&SlotRead { addr, words }, seq);
-                            if self.be.stride_owed.is_some() {
+                            if self.be.desc.stride_owed.is_some() {
                                 self.be.stride_zeros_owed();
                             }
                         }
-                        retry_empty = self.be.slot_retry.is_empty();
+                        retry_empty = self.be.desc.slot_retry.is_empty();
                         tex_dur += tt.elapsed();
-                        if commit_invalidated(stale_gen0, self.stale_gen, base_rep0, self.be.base_replaced) {
+                        if commit_invalidated(stale_gen0, self.stale_gen, base_rep0, self.be.res.base_replaced) {
                             self.bail_chunk_sharded(chunk, ii);
                             committed_chunks = ci;
                             bailed_at = Some(chunk.base_idx);
-                            if self.be.base_replaced != base_rep0 {
+                            if self.be.res.base_replaced != base_rep0 {
                                 self.sync_fast_view_heaps();
                             }
                             break 'outer;
@@ -532,33 +536,33 @@ impl Live {
                     ChunkItem::TexPresharded { addr, fidx, cache_fast, words, resource, image, srv, known_placed, clamped } => {
                         let tt = crate::tick::Tick::now();
                         self.be.clear_structure_view_slot(fidx);
-                        self.be.view_addr.remove(addr);
+                        self.be.desc.view_addr.remove(addr);
                         if !known_placed && resource != 0 {
                             self.obj(resource, seq);
                         }
                         if clamped {
-                            self.be.min_lod_views += 1;
+                            self.be.res.min_lod_views += 1;
                         }
-                        let had_img = self.be.image_slots.contains(fidx);
+                        let had_img = self.be.desc.image_slots.contains(fidx);
                         self.be.update_img_binding_bits(fidx, srv, had_img);
-                        self.be.buffer_slots.remove(fidx);
-                        self.be.non_null_slots.insert(fidx);
+                        self.be.desc.buffer_slots.remove(fidx);
+                        self.be.desc.non_null_slots.insert(fidx);
                         self.be.show_image(fidx, Some(image));
-                        if resource != 0 && (known_placed || self.be.placed_keys.contains_key(&resource) || self.be.evictable(resource) || self.be.images.get(&resource).is_some_and(|i| i.depth)) {
+                        if resource != 0 && (known_placed || self.be.res.placed_keys.contains_key(&resource) || self.be.evictable(resource) || self.be.res.images.get(&resource).is_some_and(|i| i.depth)) {
                             self.be.slot_set(fidx, Some(resource));
-                        } else if self.be.slot_img.get(fidx as usize).copied().unwrap_or(0) != 0 {
+                        } else if self.be.res.slot_img.get(fidx as usize).copied().unwrap_or(0) != 0 {
                             self.be.slot_set(fidx, None);
                         }
-                        if !self.be.texw.paced_set.is_empty() {
-                            self.be.texw.paced_set.remove(&addr);
+                        if !self.be.res.texw.paced_set.is_empty() {
+                            self.be.res.texw.paced_set.remove(&addr);
                         }
-                        if !self.be.index_slots {
+                        if !self.be.desc.index_slots {
                             self.be.slot_read_at_index(addr, fidx);
                         }
                         if !retry_empty {
-                            if let Some(tries) = self.be.slot_retry.done(addr) {
+                            if let Some(tries) = self.be.desc.slot_retry.done(addr) {
                                 self.be.note("slot written at a retry (what it lacked is there now)", || format!("{addr:#x} after {tries} tries"));
-                                retry_empty = self.be.slot_retry.is_empty();
+                                retry_empty = self.be.desc.slot_retry.is_empty();
                             }
                         }
                         batched_texs += 1;
@@ -566,32 +570,32 @@ impl Live {
                         tex_dur += tt.elapsed();
                     }
                     ChunkItem::SamplerPresharded { addr, words, from_cache } => {
-                        self.be.view_addr.remove(addr);
+                        self.be.desc.view_addr.remove(addr);
                         if !retry_empty {
-                            if let Some(tries) = self.be.slot_retry.done(addr) {
+                            if let Some(tries) = self.be.desc.slot_retry.done(addr) {
                                 self.be.note("slot written at a retry (what it lacked is there now)", || format!("{addr:#x} after {tries} tries"));
-                                retry_empty = self.be.slot_retry.is_empty();
+                                retry_empty = self.be.desc.slot_retry.is_empty();
                             }
                         }
-                        if !self.be.texw.paced_set.is_empty() {
-                            self.be.texw.paced_set.remove(&addr);
+                        if !self.be.res.texw.paced_set.is_empty() {
+                            self.be.res.texw.paced_set.remove(&addr);
                         }
                         batched_bufs += 1;
                         self.slot_cache.insert(addr, words);
                         if !from_cache
                             && let crate::slotplan::ResolvedPlan::Sampler { words: w } = crate::slotplan::classify_view(&self.table, words)
-                            && let Some(&(_s, blob)) = self.be.sampler_cache.get(&w)
+                            && let Some(&(_s, blob)) = self.be.desc.sampler_cache.get(&w)
                         {
-                            self.be.view_cache.insert_sampler(words, self.be.sampler_epoch, blob);
+                            self.be.desc.view_cache.insert_sampler(words, self.be.desc.sampler_epoch, blob);
                         }
                     }
                     ChunkItem::StructView { addr, fidx, cache_fast, words, at } => {
                         self.be.slot_reset(fidx);
                         self.be.write_structure_view(fidx, addr, at, &words);
                         if !retry_empty {
-                            if let Some(tries) = self.be.slot_retry.done(addr) {
+                            if let Some(tries) = self.be.desc.slot_retry.done(addr) {
                                 self.be.note("slot written at a retry (what it lacked is there now)", || format!("{addr:#x} after {tries} tries"));
-                                retry_empty = self.be.slot_retry.is_empty();
+                                retry_empty = self.be.desc.slot_retry.is_empty();
                             }
                         }
                         batched_bufs += 1;
@@ -623,21 +627,21 @@ impl Live {
                             NullKind::GoneBuf => {}
                         }
                         if !retry_empty {
-                            if let Some(tries) = self.be.slot_retry.done(addr) {
+                            if let Some(tries) = self.be.desc.slot_retry.done(addr) {
                                 self.be.note("slot written at a retry (what it lacked is there now)", || format!("{addr:#x} after {tries} tries"));
-                                retry_empty = self.be.slot_retry.is_empty();
+                                retry_empty = self.be.desc.slot_retry.is_empty();
                             }
                         }
-                        if clear_img && self.be.image_slots.remove(fidx) {
+                        if clear_img && self.be.desc.image_slots.remove(fidx) {
                             self.be.null_cleared_image_binding(fidx);
                             self.be.slot_set(fidx, None);
                             self.be.show_image(fidx, None);
                         }
-                        self.be.buffer_slots.remove(fidx);
-                        self.be.non_null_slots.remove(fidx);
-                        self.be.view_addr.remove(addr);
-                        if !self.be.texw.paced_set.is_empty() {
-                            self.be.texw.paced_set.remove(&addr);
+                        self.be.desc.buffer_slots.remove(fidx);
+                        self.be.desc.non_null_slots.remove(fidx);
+                        self.be.desc.view_addr.remove(addr);
+                        if !self.be.res.texw.paced_set.is_empty() {
+                            self.be.res.texw.paced_set.remove(&addr);
                         }
                         batched_null_already += 1;
                         let cw = match kind {
@@ -652,14 +656,14 @@ impl Live {
                             && let Some(idx) = fidx
                             && idx < self.be.slot_cap()
                             && u64::from(idx) < crate::SLOT_STRIDES_COUNT
-                            && !self.be.image_slots.contains(idx)
-                            && !self.be.read_hooks.contains(idx)
+                            && !self.be.desc.image_slots.contains(idx)
+                            && !self.be.desc.read_hooks.contains(idx)
                         {
-                            if self.be.stride_owed.is_some() {
+                            if self.be.desc.stride_owed.is_some() {
                                 self.be.stride_zeros_owed();
                             }
                             self.be.clear_structure_view_slot(idx);
-                            self.be.view_addr.remove(addr);
+                            self.be.desc.view_addr.remove(addr);
                             if !sample_nav {
                                 batched_nav += 1;
                             } else {
@@ -669,19 +673,19 @@ impl Live {
                                 sample_nav = self.be.hot_counts.not_a_view_sampling();
                             }
                             if !retry_empty {
-                                if let Some(tries) = self.be.slot_retry.done(addr) {
+                                if let Some(tries) = self.be.desc.slot_retry.done(addr) {
                                     self.be.note("slot written at a retry (what it lacked is there now)", || format!("{addr:#x} after {tries} tries"));
-                                    retry_empty = self.be.slot_retry.is_empty();
+                                    retry_empty = self.be.desc.slot_retry.is_empty();
                                 }
                             }
-                            if !self.be.texw.paced_set.is_empty() {
-                                self.be.texw.paced_set.remove(&addr);
+                            if !self.be.res.texw.paced_set.is_empty() {
+                                self.be.res.texw.paced_set.remove(&addr);
                             }
-                            let had_buf = self.be.buffer_slots.remove(idx);
-                            if self.be.non_null_slots.remove(idx) {
-                                self.be.aside.get_mut().push_null_sharded(idx, had_buf && self.be.strides.is_some());
+                            let had_buf = self.be.desc.buffer_slots.remove(idx);
+                            if self.be.desc.non_null_slots.remove(idx) {
+                                self.be.desc.aside.get_mut().push_null_sharded(idx, had_buf && self.be.desc.strides.is_some());
                             } else if had_buf {
-                                if let Some(st) = self.be.strides.as_ref().map(|b| b.buf) {
+                                if let Some(st) = self.be.desc.strides.as_ref().map(|b| b.buf) {
                                     self.be.queue_write(st, u64::from(idx) * 4, &0u32.to_le_bytes());
                                     self.be.queue_write(st, crate::VIEW_ADDRESSES + u64::from(idx) * 8, &0u64.to_le_bytes());
                                 }
@@ -692,27 +696,27 @@ impl Live {
                             if self.be.write_not_a_view_slot(addr, fidx, words) {
                                 self.slot_cache.insert_at(addr, fidx, cache_words_for(words));
                             }
-                            retry_empty = self.be.slot_retry.is_empty();
+                            retry_empty = self.be.desc.slot_retry.is_empty();
                             sample_nav = self.be.hot_counts.not_a_view_sampling();
                         }
                     }
                     ChunkItem::NullAlready { addr, fidx, cache_fast, words, kind } => {
                         let cache_idx = cache_fast.then_some(fidx);
                         self.be.clear_structure_view_slot(fidx);
-                        self.be.view_addr.remove(addr);
-                        if !self.be.texw.paced_set.is_empty() {
-                            self.be.texw.paced_set.remove(&addr);
+                        self.be.desc.view_addr.remove(addr);
+                        if !self.be.res.texw.paced_set.is_empty() {
+                            self.be.res.texw.paced_set.remove(&addr);
                         }
                         if !retry_empty {
-                            let _ = self.be.slot_retry.done(addr);
-                            retry_empty = self.be.slot_retry.is_empty();
+                            let _ = self.be.desc.slot_retry.done(addr);
+                            retry_empty = self.be.desc.slot_retry.is_empty();
                         }
                         let cw = match kind {
                             NullKind::NotAView => NON_VIEW_WORDS,
                             NullKind::AddrZero(_) => words,
                             NullKind::GoneBuf => cache_words_for(words),
                         };
-                        if self.be.stride_owed.is_none() {
+                        if self.be.desc.stride_owed.is_none() {
                             match kind {
                                 NullKind::NotAView => {
                                     if !sample_nav {
@@ -747,7 +751,7 @@ impl Live {
                                     false
                                 }
                             };
-                            retry_empty = self.be.slot_retry.is_empty();
+                            retry_empty = self.be.desc.slot_retry.is_empty();
                             sample_nav = self.be.hot_counts.not_a_view_sampling();
                             sample_az = self.be.hot_counts.addr_zero_sampling();
                             if ok {
@@ -759,25 +763,25 @@ impl Live {
                         if self.be.write_addr_zero_slot(addr, fidx, len) {
                             self.slot_cache.insert_at(addr, fidx, words);
                         }
-                        retry_empty = self.be.slot_retry.is_empty();
+                        retry_empty = self.be.desc.slot_retry.is_empty();
                         sample_az = self.be.hot_counts.addr_zero_sampling();
                     }
                     ChunkItem::Fallback { slot_idx, hits_before } => {
                         let tf = crate::tick::Tick::now();
                         self.slot_read_one(&slots[slot_idx as usize], seq);
-                        retry_empty = self.be.slot_retry.is_empty();
+                        retry_empty = self.be.desc.slot_retry.is_empty();
                         sample_nav = self.be.hot_counts.not_a_view_sampling();
                         sample_az = self.be.hot_counts.addr_zero_sampling();
-                        if self.be.stride_owed.is_some() {
+                        if self.be.desc.stride_owed.is_some() {
                             self.be.stride_zeros_owed();
                         }
                         fb_dur += tf.elapsed();
-                        if commit_invalidated(stale_gen0, self.stale_gen, base_rep0, self.be.base_replaced) {
+                        if commit_invalidated(stale_gen0, self.stale_gen, base_rep0, self.be.res.base_replaced) {
                             self.bail_chunk_sharded(chunk, ii);
                             hits += hits_before;
                             committed_chunks = ci;
                             bailed_at = Some(chunk.base_idx);
-                            if self.be.base_replaced != base_rep0 {
+                            if self.be.res.base_replaced != base_rep0 {
                                 self.sync_fast_view_heaps();
                             }
                             break 'outer;
@@ -786,7 +790,7 @@ impl Live {
                 }
             }
             let ta = crate::tick::Tick::now();
-            self.be.aside.get_mut().take_sharded_chunk(&mut chunk.sharded, spares.pop());
+            self.be.desc.aside.get_mut().take_sharded_chunk(&mut chunk.sharded, spares.pop());
             aside_dur += ta.elapsed();
             hits += chunk.hits;
         }
@@ -804,15 +808,15 @@ impl Live {
             if fast_bufs + fast_nulls + fast_texs > 0 {
                 let tfp = crate::tick::Tick::now();
                 let (slot_cache_ptr, slot_cache_len) = self.slot_cache.fast_mut_ptr();
-                let (view_addr_ptr, view_addr_len) = self.be.view_addr.fast_mut_ptr();
-                let (buf_words_ptr, buf_words_len, buf_summary_ptr) = self.be.buffer_slots.raw_mut_parts();
-                let (non_null_words_ptr, non_null_words_len, non_null_summary_ptr) = self.be.non_null_slots.raw_mut_parts();
-                let (image_words_ptr, image_words_len, image_summary_ptr) = self.be.image_slots.raw_mut_parts();
-                let (uav_image_words_ptr, uav_image_words_len, uav_image_summary_ptr) = self.be.uav_image_slots.raw_mut_parts();
-                let shown0_ptr = self.be.shown.0.as_mut_ptr();
-                let shown0_len = self.be.shown.0.len();
-                let slot_img_ptr = self.be.slot_img.as_mut_ptr();
-                let slot_img_len = self.be.slot_img.len();
+                let (view_addr_ptr, view_addr_len) = self.be.desc.view_addr.fast_mut_ptr();
+                let (buf_words_ptr, buf_words_len, buf_summary_ptr) = self.be.desc.buffer_slots.raw_mut_parts();
+                let (non_null_words_ptr, non_null_words_len, non_null_summary_ptr) = self.be.desc.non_null_slots.raw_mut_parts();
+                let (image_words_ptr, image_words_len, image_summary_ptr) = self.be.desc.image_slots.raw_mut_parts();
+                let (uav_image_words_ptr, uav_image_words_len, uav_image_summary_ptr) = self.be.desc.uav_image_slots.raw_mut_parts();
+                let shown0_ptr = self.be.res.shown.0.as_mut_ptr();
+                let shown0_len = self.be.res.shown.0.len();
+                let slot_img_ptr = self.be.res.slot_img.as_mut_ptr();
+                let slot_img_len = self.be.res.slot_img.len();
                 let ctx = slotprep::FastCommitCtx {
                     slot_cache_ptr,
                     slot_cache_len,
@@ -884,30 +888,30 @@ impl Live {
     /// Populates `self.be.view_cache` for a texture view resolved and committed on a cold miss.
     fn cache_committed_tex(&mut self, words: [u32; 3], srv: bool, resource: u64, desc: &[u32; 10], known_placed: bool) {
         if resource == 0 {
-            if let Some(&(img, view)) = self.be.nulls.get(&(desc[1], !srv))
-                && let Some(&blob) = self.be.img_blobs.get(&(u32::from(!srv), ash::vk::Handle::as_raw(view)))
+            if let Some(&(img, view)) = self.be.res.nulls.get(&(desc[1], !srv))
+                && let Some(&blob) = self.be.desc.img_blobs.get(&(u32::from(!srv), ash::vk::Handle::as_raw(view)))
             {
-                self.be.view_cache.insert_tex(words, self.be.tex_epoch, srv, 0, img.image, blob, false);
+                self.be.desc.view_cache.insert_tex(words, self.be.desc.tex_epoch, srv, 0, img.image, blob, false);
             }
             return;
         }
         if srv {
             if let Some((image, _depth, key, _)) = crate::slotplan::resolve_srv_key(
-                &self.be.images,
-                &self.be.life.partial_min_lod,
-                &self.be.held_from,
+                &self.be.res.images,
+                &self.be.res.life.partial_min_lod,
+                &self.be.res.held_from,
                 self.be.d.min_lod,
                 resource,
                 desc,
-            ) && let Some(&view) = self.be.views.get(&key)
-                && let Some(&blob) = self.be.img_blobs.get(&(0, ash::vk::Handle::as_raw(view)))
+            ) && let Some(&view) = self.be.res.views.get(&key)
+                && let Some(&blob) = self.be.desc.img_blobs.get(&(0, ash::vk::Handle::as_raw(view)))
             {
-                self.be.view_cache.insert_tex(words, self.be.tex_epoch, true, resource, image, blob, known_placed);
+                self.be.desc.view_cache.insert_tex(words, self.be.desc.tex_epoch, true, resource, image, blob, known_placed);
             }
-        } else if let Some(&img) = self.be.images.get(&resource)
+        } else if let Some(&img) = self.be.res.images.get(&resource)
             && !img.depth
         {
-            let held = self.be.held_from.get(&resource).copied().unwrap_or(0);
+            let held = self.be.res.held_from.get(&resource).copied().unwrap_or(0);
             if let Some((ty, mip, mips, layer, layers)) = crate::slotplan::view_range_or_clamped(false, desc, &img, held) {
                 let key = crate::ViewKey {
                     image: img.image,
@@ -921,10 +925,10 @@ impl Live {
                     comps: crate::viewdesc::components(false, desc, img.depth),
                 };
                 if let Some(key) = crate::VulkanBackend::uav_key_ro(&self.be.d.instance, self.be.d.phys, key, img.fmt, &img.desc)
-                    && let Some(&view) = self.be.views.get(&key)
-                    && let Some(&blob) = self.be.img_blobs.get(&(1, ash::vk::Handle::as_raw(view)))
+                    && let Some(&view) = self.be.res.views.get(&key)
+                    && let Some(&blob) = self.be.desc.img_blobs.get(&(1, ash::vk::Handle::as_raw(view)))
                 {
-                    self.be.view_cache.insert_tex(words, self.be.tex_epoch, false, resource, img.image, blob, known_placed);
+                    self.be.desc.view_cache.insert_tex(words, self.be.desc.tex_epoch, false, resource, img.image, blob, known_placed);
                 }
             }
         }
@@ -933,9 +937,9 @@ impl Live {
     /// Populates `self.be.view_cache` for a placed texture view committed on a cold miss.
     fn cache_committed_placed_tex(&mut self, words: [u32; 3], srv: bool, address: u64, resource: &[u32; 14], desc: &[u32; 10]) {
         let (id, known_placed, _) = crate::slotplan::resolve_placed_tex_id(
-            &self.be.targets_at,
-            &self.be.images,
-            &self.be.placed_ids,
+            &self.be.res.targets_at,
+            &self.be.res.images,
+            &self.be.res.placed_ids,
             address,
             resource,
         );
@@ -964,494 +968,23 @@ impl Live {
         };
         match kind {
             CommittedKind::Sampler(w) => {
-                if let Some(&(_s, blob)) = self.be.sampler_cache.get(&w) {
-                    self.be.view_cache.insert_sampler(words, self.be.sampler_epoch, blob);
+                if let Some(&(_s, blob)) = self.be.desc.sampler_cache.get(&w) {
+                    self.be.desc.view_cache.insert_sampler(words, self.be.desc.sampler_epoch, blob);
                 }
             }
             CommittedKind::PlacedTex(srv, address, resource, desc) => {
-                if fast_idx.or_else(|| self.be.slot_index(addr)).is_some_and(|idx| self.be.image_slots.contains(idx)) {
+                if fast_idx.or_else(|| self.be.slot_index(addr)).is_some_and(|idx| self.be.desc.image_slots.contains(idx)) {
                     self.cache_committed_placed_tex(words, srv, address, &resource, &desc);
                 }
             }
             CommittedKind::ResTex(srv, resource, desc) => {
-                if fast_idx.or_else(|| self.be.slot_index(addr)).is_some_and(|idx| self.be.image_slots.contains(idx)) {
+                if fast_idx.or_else(|| self.be.slot_index(addr)).is_some_and(|idx| self.be.desc.image_slots.contains(idx)) {
                     self.cache_committed_tex(words, srv, resource, &desc, false);
                 }
             }
             CommittedKind::Other => {}
         }
     }
-
-    /// Attempts Stage C `ViewBlobCache` commit and Stage D `classify_view` fast commit on serial
-    /// paths (`allow_aside_samplers == true` in `slot_reads_fast_serial`, `false` in `slot_read_miss`).
-    #[allow(clippy::too_many_arguments)]
-    fn try_write_serial_classified(
-        &mut self,
-        r: &SlotRead,
-        fidx: Option<u32>,
-        seq: u64,
-        fast_aside: bool,
-        index_slots: bool,
-        view_align: u64,
-        texel_align: u64,
-        sampler_epoch: u64,
-        counts: [u32; 7],
-        watch_sh_tex_off: bool,
-        stale_empty: &mut bool,
-        allow_aside_samplers: bool,
-    ) -> bool {
-        if allow_aside_samplers && fast_aside {
-            let slot_idx = fidx.or_else(|| self.be.slot_index(r.addr));
-            let cinput = crate::slotplan::CachedPlanInput {
-                view_cache: &self.be.view_cache,
-                tex_epoch: self.be.tex_epoch,
-                sampler_epoch,
-                gone_ids: &self.be.gone_ids,
-                images: &self.be.images,
-                read_hooks: &self.be.read_hooks,
-                uav_image_slots: &self.be.uav_image_slots,
-                structure_views: self.be.rtas.structure_views_map(),
-                fresh_images: self.be.arena.fresh_images(),
-                paced_set: &self.be.texw.paced_set,
-                retry_bloom: self.be.slot_retry.bloom_snapshot(),
-                heap_slots: self.be.slot_cap(),
-                strides_cap: self.be.non_null_slots.bit_cap(),
-                desc_cnt: [counts[0], counts[1]],
-                fast_aside,
-                watch_sh_tex_off,
-                sampler_size: self.be.sampler_size,
-            };
-            if let Some(cached) = crate::slotplan::try_cached_blob(&cinput, r.addr, slot_idx, r.words).cloned() {
-                match cached {
-                    crate::viewcache::CachedKind::Tex { srv, resource, image, blob, known_placed } => {
-                        let idx = slot_idx.expect("try_cached_blob requires Some(idx) for Tex");
-                        if !known_placed && resource != 0 {
-                            self.obj(resource, seq);
-                        }
-                        self.be.clear_structure_view_slot(idx);
-                        self.be.view_addr.remove(r.addr);
-                        if self.be.buffer_slots.remove(idx) && self.be.strides.is_some() {
-                            self.be.stride_owed = Some(idx);
-                            self.be.stride_zeros_owed();
-                        }
-                        let had_img = self.be.image_slots.contains(idx);
-                        self.be.update_img_binding_bits(idx, srv, had_img);
-                        self.be.queue_desc(u32::from(!srv), idx, &blob);
-                        self.be.show_image(idx, Some(image));
-                        if resource != 0 && (known_placed || self.be.placed_keys.contains_key(&resource) || self.be.evictable(resource) || self.be.images.get(&resource).is_some_and(|i| i.depth)) {
-                            self.be.slot_set(idx, Some(resource));
-                        } else if self.be.slot_img.get(idx as usize).copied().unwrap_or(0) != 0 {
-                            self.be.slot_set(idx, None);
-                        }
-                        if !index_slots {
-                            self.be.slot_read_at_index(r.addr, idx);
-                        }
-                        if !self.be.slot_retry.is_empty()
-                            && let Some(tries) = self.be.slot_retry.done(r.addr)
-                        {
-                            self.be.note("slot written at a retry (what it lacked is there now)", || format!("{:#x} after {tries} tries", r.addr));
-                        }
-                        self.be.slot_writes.0 += 1;
-                        self.be.hot_counts.inc_write_view();
-                        self.slot_cache.insert_at(r.addr, fidx, r.words);
-                        return true;
-                    }
-                    crate::viewcache::CachedKind::Sampler { blob } => {
-                        if let Some(h) = self.be.heaps.values().find(|h| h.kind == 1 && r.addr >= h.start && r.addr < h.start + u64::from(h.count) * 16) {
-                            let sidx = ((r.addr - h.start) / 16) as u32;
-                            if sidx < 2048 {
-                                self.be.view_addr.remove(r.addr);
-                                let off = u64::from(sidx) * self.be.sampler_size;
-                                self.be.queue_write(self.be.dbuf1.buf, off, &blob);
-                                if !self.be.slot_retry.is_empty() {
-                                    let _ = self.be.slot_retry.done(r.addr);
-                                }
-                                if !self.be.texw.paced_set.is_empty() {
-                                    self.be.texw.paced_set.remove(&r.addr);
-                                }
-                                self.be.slot_writes.0 += 1;
-                                self.be.hot_counts.inc_write_view();
-                                self.slot_cache.insert(r.addr, r.words);
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        enum SerialPlan {
-            AddrZero(u64),
-            Const(u64, u32),
-            PlacedBuf(bool, u64, u64, [u32; 10]),
-            PlacedTex(bool, u64, [u32; 14], [u32; 10]),
-            ResBuf(bool, u64, [u32; 10]),
-            ResTex(bool, u64, [u32; 10]),
-            Sampler([u32; 13]),
-            Stale,
-            Slow,
-        }
-        let plan = match crate::slotplan::classify_view(&self.table, r.words) {
-            crate::slotplan::ResolvedPlan::AddrZero { len } => SerialPlan::AddrZero(len),
-            crate::slotplan::ResolvedPlan::Constant { address, size } => SerialPlan::Const(address, size),
-            crate::slotplan::ResolvedPlan::PlacedBuf { srv, base, rsize, desc } => SerialPlan::PlacedBuf(!srv, base, rsize, *desc),
-            crate::slotplan::ResolvedPlan::PlacedTex { srv, address, resource, desc } => SerialPlan::PlacedTex(!srv, address, *resource, *desc),
-            crate::slotplan::ResolvedPlan::ResourceBuf { srv, resource, desc } => SerialPlan::ResBuf(srv, resource, *desc),
-            crate::slotplan::ResolvedPlan::ResourceTex { srv, resource, desc } => SerialPlan::ResTex(srv, resource, *desc),
-            crate::slotplan::ResolvedPlan::Sampler { words } => SerialPlan::Sampler(words),
-            crate::slotplan::ResolvedPlan::Stale => SerialPlan::Stale,
-            _ => SerialPlan::Slow,
-        };
-        match plan {
-            SerialPlan::AddrZero(len) => {
-                if self.be.write_addr_zero_slot(r.addr, fidx, len) {
-                    self.slot_cache.insert_at(r.addr, fidx, r.words);
-                    return true;
-                }
-            }
-            SerialPlan::PlacedBuf(unordered, address, rsize, desc) => {
-                if allow_aside_samplers && fast_aside && address != 0
-                    && let Some(idx) = fidx
-                    && let Some((at, len, entry, None, false)) = slotprep::decode_buf_view(!unordered, &desc, address, rsize, view_align, texel_align)
-                {
-                    let kind = u32::from(unordered);
-                    if self.be.write_aligned_buf_aside(r.addr, idx, kind, false, true, at, len, entry) {
-                        self.slot_cache.insert_at(r.addr, fidx, r.words);
-                        return true;
-                    }
-                }
-                if self.be.write_placed_buffer_slot(r.addr, fidx, unordered, address, rsize, &desc) {
-                    self.slot_cache.insert_at(r.addr, fidx, r.words);
-                    return true;
-                }
-            }
-            SerialPlan::PlacedTex(unordered, address, resource, desc) => {
-                let mut rest = [0u32; 14];
-                rest[..10].copy_from_slice(&desc);
-                if let Some(cache) = self.be.write_placed_texture_slot(r.addr, fidx, unordered, &resource, &rest, address) {
-                    if cache {
-                        self.slot_cache.insert_at(r.addr, fidx, r.words);
-                        self.cache_committed_placed_tex(r.words, !unordered, address, &resource, &desc);
-                    } else {
-                        self.forget_slots();
-                        *stale_empty = self.stale_words.is_empty();
-                    }
-                    return true;
-                }
-            }
-            SerialPlan::Const(address, size) => {
-                if allow_aside_samplers && fast_aside && address != 0 && address % view_align == 0
-                    && let Some(idx) = fidx
-                    && self.be.write_aligned_buf_aside(r.addr, idx, 0, true, false, address, u64::from(size), 0)
-                {
-                    self.slot_cache.insert_at(r.addr, fidx, r.words);
-                    return true;
-                }
-                if self.be.write_constant_slot(r.addr, fidx, address, size) {
-                    self.slot_cache.insert_at(r.addr, fidx, r.words);
-                    return true;
-                }
-            }
-            SerialPlan::ResBuf(srv, resource, desc) => {
-                if resource != 0 {
-                    self.obj(resource, seq);
-                }
-                if allow_aside_samplers && (resource == 0 || self.be.gone_ids.contains(&resource)) {
-                    if fast_aside
-                        && let Some(idx) = fidx
-                        && idx < self.be.slot_cap()
-                        && u64::from(idx) < crate::SLOT_STRIDES_COUNT
-                        && !self.be.image_slots.contains(idx)
-                        && !self.be.read_hooks.contains(idx)
-                        && self.be.stride_owed.is_none()
-                    {
-                        self.be.clear_structure_view_slot(idx);
-                        self.be.view_addr.remove(r.addr);
-                        if !self.be.slot_retry.is_empty() {
-                            let _ = self.be.slot_retry.done(r.addr);
-                        }
-                        if !self.be.texw.paced_set.is_empty() {
-                            self.be.texw.paced_set.remove(&r.addr);
-                        }
-                        let had_buf = self.be.buffer_slots.remove(idx);
-                        if self.be.non_null_slots.remove(idx) {
-                            self.be.aside.get_mut().push_null_sharded(idx, had_buf && self.be.strides.is_some());
-                        } else if had_buf
-                            && let Some(st) = self.be.strides.as_ref().map(|b| b.buf)
-                        {
-                            self.be.queue_write(st, u64::from(idx) * 4, &0u32.to_le_bytes());
-                            self.be.queue_write(st, crate::VIEW_ADDRESSES + u64::from(idx) * 8, &0u64.to_le_bytes());
-                        }
-                        self.be.hot_counts.add_write_view(1);
-                        self.slot_cache.insert_at(r.addr, fidx, r.words);
-                        return true;
-                    }
-                } else if allow_aside_samplers && fast_aside
-                    && let Some(idx) = fidx
-                    && let Some(&(base, rsize)) = self.be.buffers.get(&resource)
-                    && let Some((at, len, entry, None, false)) = slotprep::decode_buf_view(srv, &desc, base, rsize, view_align, texel_align)
-                    && at != 0
-                    && self.be.write_aligned_buf_aside(r.addr, idx, u32::from(!srv), false, true, at, len, entry)
-                {
-                    self.slot_cache.insert_at(r.addr, fidx, r.words);
-                    return true;
-                }
-                if self.be.write_resource_buffer_slot(r.addr, fidx, srv, resource, &desc) {
-                    self.slot_cache.insert_at(r.addr, fidx, r.words);
-                    return true;
-                }
-            }
-            SerialPlan::ResTex(srv, resource, desc) => {
-                if resource != 0 {
-                    self.obj(resource, seq);
-                }
-                if allow_aside_samplers
-                    && (resource == 0 || self.be.gone_ids.contains(&resource))
-                    && let Some(idx) = fidx
-                    && idx < self.be.slot_cap()
-                    && !self.be.read_hooks.contains(idx)
-                    && let Some(&(null_img, null_view)) = self.be.nulls.get(&(desc[1], !srv))
-                    && let Some(cache) = self.be.commit_resolved_texture_slot(r.addr, idx, srv, 0, null_img.image, null_view, false, false)
-                {
-                    if cache {
-                        self.slot_cache.insert_at(r.addr, fidx, r.words);
-                        if let Some(&blob) = self.be.img_blobs.get(&(u32::from(!srv), ash::vk::Handle::as_raw(null_view))) {
-                            self.be.view_cache.insert_tex(r.words, self.be.tex_epoch, srv, 0, null_img.image, blob, false);
-                        }
-                    } else {
-                        self.forget_slots();
-                        *stale_empty = self.stale_words.is_empty();
-                    }
-                    return true;
-                }
-                if let Some(cache) = self.be.write_existing_texture_slot(r.addr, fidx, srv, resource, &desc, false) {
-                    if cache {
-                        self.slot_cache.insert_at(r.addr, fidx, r.words);
-                        self.cache_committed_tex(r.words, srv, resource, &desc, false);
-                    } else {
-                        self.forget_slots();
-                        *stale_empty = self.stale_words.is_empty();
-                    }
-                    return true;
-                }
-            }
-            SerialPlan::Sampler(w) if allow_aside_samplers && fast_aside => {
-                if self.be.sampler_epoch == sampler_epoch
-                    && self.be.sampler_size > 0
-                    && let Some(&(_s, blob)) = self.be.sampler_cache.get(&w)
-                    && let Some(h) = self.be.heaps.values().find(|h| h.kind == 1 && r.addr >= h.start && r.addr < h.start + u64::from(h.count) * 16)
-                {
-                    let sidx = ((r.addr - h.start) / 16) as u32;
-                    if sidx < 2048 {
-                        self.be.view_addr.remove(r.addr);
-                        let off = u64::from(sidx) * self.be.sampler_size;
-                        self.be.queue_write(self.be.dbuf1.buf, off, &blob);
-                        if !self.be.slot_retry.is_empty() {
-                            let _ = self.be.slot_retry.done(r.addr);
-                        }
-                        if !self.be.texw.paced_set.is_empty() {
-                            self.be.texw.paced_set.remove(&r.addr);
-                        }
-                        self.be.slot_writes.0 += 1;
-                        self.be.hot_counts.inc_write_view();
-                        self.slot_cache.insert(r.addr, r.words);
-                        self.be.view_cache.insert_sampler(r.words, sampler_epoch, blob);
-                        return true;
-                    }
-                }
-            }
-            SerialPlan::Sampler(_) => {}
-            SerialPlan::Stale => {
-                if self.be.write_not_a_view_slot(r.addr, fidx, r.words) {
-                    self.slot_cache.insert_at(r.addr, fidx, r.words);
-                    return true;
-                }
-            }
-            SerialPlan::Slow => {}
-        }
-        false
-    }
-
-    fn slot_reads_fast_serial(&mut self, slots: &[SlotRead], seq: u64) {
-        let index_slots = self.be.index_slots;
-        let view_align = self.be.view_align();
-        let texel_align = self.be.texel_align();
-        let sampler_epoch = crate::config_overlay::sampler_epoch();
-        let watch_sh_tex_off = crate::slotplan::watch_sh_tex_off(self.be.watch.is_some());
-        let counts = crate::desc_counts(self.be.cfg.heap_slots);
-        let mut stale_empty = self.stale_words.is_empty();
-        let mut fast_aside = self.be.can_fast_aside_buf();
-        let n = slots.len();
-        let mut hits = 0u64;
-        for i in 0..n {
-            if i + 12 < n {
-                let next_addr = unsafe { slots.get_unchecked(i + 12).addr };
-                self.slot_cache.prefetch(next_addr);
-                if index_slots {
-                    self.be.view_addr.prefetch(next_addr);
-                }
-            }
-            let r = unsafe { slots.get_unchecked(i) };
-            if r.addr & DEDUPED == 0 {
-                let cw = cache_words_for(r.words);
-                let (hit, fidx) = self.slot_cache.fast_holds(r.addr, cw);
-                if hit {
-                    hits += 1;
-                    match fidx {
-                        Some(idx) if self.be.read_hooks.contains(idx) => self.be.slot_read_at_index(r.addr, idx),
-                        Some(_) => {}
-                        None => self.be.slot_read_at(r.addr),
-                    }
-                    continue;
-                }
-                if stale_empty {
-                    let handled = if r.words[0] != frame::views::VIEW_TAG {
-                        self.be.write_not_a_view_slot(r.addr, fidx, r.words).then(|| self.slot_cache.insert_at(r.addr, fidx, NON_VIEW_WORDS)).is_some()
-                    } else if let Some((address, size)) = frame::views::decode_constant_words(r.words) {
-                        if address == 0 && self.be.write_addr_zero_slot(r.addr, fidx, u64::from(size)) {
-                            self.slot_cache.insert_at(r.addr, fidx, r.words);
-                            true
-                        } else if fast_aside && address != 0 && address % view_align == 0
-                            && let Some(idx) = fidx
-                            && self.be.write_aligned_buf_aside(r.addr, idx, 0, true, false, address, u64::from(size), 0)
-                        {
-                            self.slot_cache.insert_at(r.addr, fidx, r.words);
-                            true
-                        } else if self.be.write_constant_slot(r.addr, fidx, address, size) {
-                            self.slot_cache.insert_at(r.addr, fidx, r.words);
-                            true
-                        } else {
-                            false
-                        }
-                    } else {
-                        self.try_write_serial_classified(r, fidx, seq, fast_aside, index_slots, view_align, texel_align, sampler_epoch, counts, watch_sh_tex_off, &mut stale_empty, true)
-                    };
-                    if handled {
-                        continue;
-                    }
-                }
-                self.slot_read_miss(r, fidx, seq);
-                stale_empty = self.stale_words.is_empty();
-                fast_aside = self.be.can_fast_aside_buf();
-                continue;
-            }
-            self.slot_read_one(r, seq);
-            stale_empty = self.stale_words.is_empty();
-            fast_aside = self.be.can_fast_aside_buf();
-        }
-        self.ev_counts[6] += hits;
-    }
-
-    #[inline]
-    pub(super) fn slot_read_one(&mut self, r: &SlotRead, seq: u64) {
-        // A read carrying the legacy `DEDUPED` bit (address bit 63): verified against
-        // the slot cache without changing the slot or touching a depth twin.
-        if r.addr & DEDUPED != 0 {
-            let a = r.addr & !DEDUPED;
-            self.dedupe_check[0] += 1;
-            if !self.slot_cache.holds(a, cache_words_for(r.words)) {
-                self.dedupe_check[1] += 1;
-            }
-            if self.be.twin_relevant(a) {
-                self.dedupe_check[2] += 1;
-            }
-            return;
-        }
-        let mut fast_idx = None;
-        // The words this slot last resolved to a view with: nothing to resolve or write again,
-        // only the read to note (precise sync's epoch read set).
-        if self.trace.is_none() {
-            let (hit, fidx) = self.slot_cache.fast_holds(r.addr, cache_words_for(r.words));
-            fast_idx = fidx;
-            if hit {
-                self.ev_counts[6] += 1;
-                match fidx {
-                    Some(idx) => {
-                        if !self.be.direct || self.be.read_hooks.contains(idx) {
-                            self.be.slot_read_at_index(r.addr, idx);
-                        }
-                    }
-                    None => self.be.slot_read_at(r.addr),
-                }
-                return;
-            }
-        }
-        self.slot_read_miss(r, fast_idx, seq);
-    }
-
-    #[inline(never)]
-    fn slot_read_miss(&mut self, r: &SlotRead, fast_idx: Option<u32>, seq: u64) {
-        // A slot nulled because its placed texture was superseded, read with the words it had
-        // then: left null at the index slots, written again when a list reads it (a draw's
-        // table), as boxon-gpu-vk makes such a record's texture only at its first use
-        // (`VulkanBackend::supersede_placed`). Other words: an ordinary write.
-        if !self.stale_words.is_empty() {
-            if self.be.index_slots && self.stale_words.get(&r.addr) == Some(&r.words) {
-                self.be.retry_dropped(r.addr, "slot of a superseded placed texture read with its old words at the index slots (null until a list reads it)");
-                return;
-            }
-            // Counted: how often the reference's "a draw's read makes it again" happens here.
-            if self.stale_words.remove(&r.addr) == Some(r.words) {
-                self.be.note("slot of a superseded placed texture read by a list with its old words (written again)", || format!("{:#x}", r.addr));
-            }
-        }
-        if self.trace.is_none() {
-            if r.words[0] != frame::views::VIEW_TAG {
-                if self.be.write_not_a_view_slot(r.addr, fast_idx, r.words) {
-                    self.slot_cache.insert_at(r.addr, fast_idx, NON_VIEW_WORDS);
-                    return;
-                }
-            } else if let Some((address, size)) = frame::views::decode_constant_words(r.words) {
-                if self.be.write_constant_slot(r.addr, fast_idx, address, size) {
-                    self.slot_cache.insert_at(r.addr, fast_idx, r.words);
-                    return;
-                }
-            } else {
-                let mut dummy_stale = false;
-                if self.try_write_serial_classified(r, fast_idx, seq, false, false, 0, 0, 0, [0; 7], false, &mut dummy_stale, false) {
-                    return;
-                }
-            }
-        }
-        let resolved = self.resolve(r.words);
-        let sv = SlotView { addr: r.addr, words: r.words, resolved };
-        if let Some(t) = self.trace.as_mut() {
-            use std::io::Write;
-            let mut line = format!("    slot {:#x} {:x?} -> {:?}", r.addr, r.words, sv.resolved);
-            line.truncate(400);
-            let _ = writeln!(t, "{line}");
-        }
-        if self.trace.is_some() && self.slot_cache.holds(r.addr, r.words) {
-            self.be.slot_read(&sv);
-            return;
-        }
-        // Permanent negative results (`NotAView`, `Stale`) cannot become a valid view without
-        // the slot's words changing in title memory; caching them avoids re-resolving thousands
-        // of non-view slots every frame. `BeyondTable` and `BadShape` stay uncached because
-        // later table/shape events in the stream can make the same words resolve.
-        if should_cache_resolved(&sv.resolved) {
-            self.slot_cache.insert_at(r.addr, fast_idx, cache_words_for(r.words));
-        } else {
-            (self.ev_counts[7], self.ev_counts[8]) = (self.ev_counts[7] + 1, self.ev_counts[8] + u64::from(self.be.index_slots));
-            self.slot_cache.remove(r.addr);
-        }
-        if let Resolved::View(v) = &sv.resolved {
-            for res in v.resource_pair() {
-                if res != 0 {
-                    self.obj(res, seq);
-                }
-            }
-        }
-        self.be.write_view(&sv);
-        self.forget_slots();
-        if self.trace.is_none() && self.slot_cache.holds(r.addr, cache_words_for(r.words)) {
-            self.cache_committed_view(r.addr, fast_idx, r.words);
-        }
-    }
-}
-
-fn should_cache_resolved(resolved: &Resolved) -> bool {
-    matches!(resolved, Resolved::View(_) | Resolved::NotAView(_) | Resolved::Stale)
 }
 
 #[cfg(test)]

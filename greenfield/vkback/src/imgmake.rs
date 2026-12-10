@@ -8,13 +8,13 @@ impl VulkanBackend {
     pub(crate) fn make_image(&mut self, desc: &ResourceDesc, id: u64, key: Option<frame::texture::TexKey>) -> Result<Img, String> {
         // Past the VRAM line, a texture filled from title memory goes to GTT (`texture_place`, srclife.rs); taken here
         // so no other image takes it.
-        let gtt_wanted = std::mem::take(&mut self.life.next_in_gtt);
+        let gtt_wanted = std::mem::take(&mut self.res.life.next_in_gtt);
         if let Some(k) = key.filter(|_| self.live) {
             let t0 = crate::tick::Tick::now();
             let made = self.make_linear_in_place(desc, k)?;
             self.pf("img:  linear in place (try)", t0);
             if let Some(img) = made {
-                self.tex_in_place += 1; self.arena.made(img.image, self.last_draw_serial);
+                self.res.tex_in_place += 1; self.res.arena.made(img.image, self.sync.last_draw_serial);
                 return Ok(img);
             }
         }
@@ -45,17 +45,17 @@ impl VulkanBackend {
                 desc.width,
                 desc.height,
             );
-            let first = match (key, self.held_from.get(&id)) {
+            let first = match (key, self.res.held_from.get(&id)) {
                 (Some(frame::texture::TexKey::Placed { .. }), Some(&f)) => Some(f.max(opt_drop)),
                 (Some(frame::texture::TexKey::Placed { .. }), None) if opt_drop > 0 => Some(opt_drop),
                 _ => None,
             };
             if let (Some(k), Some(first)) = (key, first) {
-                base = self.tex.as_mut().and_then(|p| p(&k)).map_or(opt_drop, |(info, _)| info.base_level(first)).min(mips - 1);
+                base = self.res.tex.as_mut().and_then(|p| p(&k)).map_or(opt_drop, |(info, _)| info.base_level(first)).min(mips - 1);
                 if base > 0 {
                     extent = vk::Extent3D { width: (extent.width >> base).max(1), height: (extent.height >> base).max(1), depth: 1 };
                     mips -= base;
-                    self.base_images += 1;
+                    self.res.base_images += 1;
                 }
             }
         }
@@ -112,7 +112,7 @@ impl VulkanBackend {
             sharing_concurrent,
         };
         let pool_key = |mem_ty: u32| unbound_key.with_mem_ty(mem_ty);
-        if poolable && let Some(bits) = self.img_pool.cached_mem_bits(&mb_key) {
+        if poolable && let Some(bits) = self.res.img_pool.cached_mem_bits(&mb_key) {
             let vram_ty = self.d.find_mem(bits, vk::MemoryPropertyFlags::DEVICE_LOCAL);
             let gtt_ty = self.gtt_memory_type(bits);
             let mut hit = None;
@@ -121,42 +121,42 @@ impl VulkanBackend {
                     && let Some(vty) = vram_ty
                 {
                     let vk = pool_key(vty);
-                    hit = self.img_pool.take(&vk).map(|(img, piece)| (img, piece, vk));
+                    hit = self.res.img_pool.take(&vk).map(|(img, piece)| (img, piece, vk));
                 }
                 if hit.is_none()
-                    && self.img_pool.total_bytes() > self.img_pool.vram_bytes()
+                    && self.res.img_pool.total_bytes() > self.res.img_pool.vram_bytes()
                     && let Some(gty) = gtt_ty
                 {
                     let gk = pool_key(gty);
-                    hit = self.img_pool.take(&gk).map(|(img, piece)| (img, piece, gk));
+                    hit = self.res.img_pool.take(&gk).map(|(img, piece)| (img, piece, gk));
                 }
             } else if let Some(vty) = vram_ty {
                 let vk = pool_key(vty);
-                hit = self.img_pool.take(&vk).map(|(img, piece)| (img, piece, vk));
+                hit = self.res.img_pool.take(&vk).map(|(img, piece)| (img, piece, vk));
             }
             if let Some((image, piece, hit_key)) = hit {
                 let hit_mem_ty = hit_key.mem_ty;
-                self.arena_of.insert(image, piece);
+                self.res.arena_of.insert(image, piece);
                 if !self.device_local(hit_mem_ty) {
-                    self.life.restore_gtt(image, piece.2);
+                    self.res.life.restore_gtt(image, piece.2);
                 }
                 // INVARIANT (#195): preserve O5 timeline gating without vkWaitSemaphores.
-                self.arena.made(image, self.last_draw_serial);
-                self.texw.queue_img_barrier(image, range);
+                self.res.arena.made(image, self.sync.last_draw_serial);
+                self.res.texw.queue_img_barrier(image, range);
                 let img = Img { image, mem: vk::DeviceMemory::null(), desc: *desc, fmt, bpp, layers, mips, depth: false, base };
                 let t_up = crate::tick::Tick::now();
                 if let Err(e) = self.upload(id, &img, key) {
                     unsafe { self.d.dev.destroy_image(image, None); }
-                    self.arena_of.remove(&image);
-                    self.arena.free(piece);
-                    self.life.image_freed(image);
+                    self.res.arena_of.remove(&image);
+                    self.res.arena.free(piece);
+                    self.res.life.image_freed(image);
                     return Err(e);
                 }
                 self.pf("img:  upload (provider, fill prepare, record)", t_up);
                 if !self.tex_filled(id) {
-                    self.texw.queue_img_clear(image, range, false);
+                    self.res.texw.queue_img_clear(image, range, false);
                 }
-                self.img_pool.track_live(image, hit_key);
+                self.res.img_pool.track_live(image, hit_key);
                 return Ok(img);
             }
         }
@@ -183,11 +183,11 @@ impl VulkanBackend {
         }
         unsafe {
             let t0 = crate::tick::Tick::now();
-            let (image, req) = if poolable && let Some(pre) = self.img_pool.take_precreated(&unbound_key) {
+            let (image, req) = if poolable && let Some(pre) = self.res.img_pool.take_precreated(&unbound_key) {
                 pre
             } else {
                 if poolable {
-                    self.img_pool.request_precreate(unbound_key, 4);
+                    self.res.img_pool.request_precreate(unbound_key, 4);
                 }
                 let tc = crate::tick::Tick::now();
                 let image = self.d.dev.create_image(&ci, None).map_err(|e| format!("create_image {desc:?}: {e}"))?;
@@ -201,7 +201,7 @@ impl VulkanBackend {
             // Live: from a block (one allocation per 256 MiB, not per image); its memory is null in
             // the Img and goes back to the arena with the image.
             if poolable {
-                self.img_pool.record_mem_bits(mb_key, req.memory_type_bits);
+                self.res.img_pool.record_mem_bits(mb_key, req.memory_type_bits);
             }
             let vram_ty = self.d.find_mem(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL);
             // INVARIANT (#195): Only mass-drain all pooled VRAM images when physical VRAM drops
@@ -210,17 +210,17 @@ impl VulkanBackend {
             // texture, reclaim only completely emptyable pooled blocks so active pooled shapes stay
             // warm across streaming bursts.
             if poolable
-                && vram_ty.is_some_and(|vty| !self.arena.has_ready_fit(vty, false, req, self.done_serial))
-                && self.img_pool.vram_bytes() > 0
+                && vram_ty.is_some_and(|vty| !self.res.arena.has_ready_fit(vty, false, req, self.sync.done_serial))
+                && self.res.img_pool.vram_bytes() > 0
             {
                 if !self.vram_has_safety_floor() {
-                    for (p_img, p_piece) in self.img_pool.drain_vram() {
+                    for (p_img, p_piece) in self.res.img_pool.drain_vram() {
                         self.d.dev.destroy_image(p_img, None);
-                        self.arena.free(p_piece);
+                        self.res.arena.free(p_piece);
                     }
-                    self.reclaim_arena_with_pool(self.done_serial, true);
+                    self.reclaim_arena_with_pool(self.sync.done_serial, true);
                 } else {
-                    self.reclaim_arena_with_pool(self.done_serial, false);
+                    self.reclaim_arena_with_pool(self.sync.done_serial, false);
                 }
             }
             // INVARIANT (#108, #124, #194): Before spilling a streamed texture to GTT, reuse any
@@ -230,7 +230,7 @@ impl VulkanBackend {
                 && self.live
                 && !is_persistent_pool
                 && self.vram_has_safety_floor()
-                && vram_ty.is_some_and(|vty| self.arena.has_ready_fit(vty, false, req, self.done_serial));
+                && vram_ty.is_some_and(|vty| self.res.arena.has_ready_fit(vty, false, req, self.sync.done_serial));
             let gtt = (!reuse_vram_hole && gtt_wanted).then(|| self.gtt_memory_type(req.memory_type_bits)).flatten();
             let mem_ty = gtt.or(vram_ty);
             let sub = if self.live {
@@ -243,9 +243,9 @@ impl VulkanBackend {
                     let tb = crate::tick::Tick::now();
                     self.d.dev.bind_image_memory(image, m, off).map_err(|e| e.to_string())?;
                     self.pf("img:    of which vkBindImageMemory", tb);
-                    self.arena_of.insert(image, piece);
+                    self.res.arena_of.insert(image, piece);
                     if gtt.is_some() {
-                        self.life.in_gtt(image, req.size);
+                        self.res.life.in_gtt(image, req.size);
                     }
                     vk::DeviceMemory::null()
                 }
@@ -263,7 +263,7 @@ impl VulkanBackend {
             // Live: the clear only for images no fill covers (a filled texture is all overwritten).
             let live = self.live;
             if live {
-                self.texw.queue_img_barrier(image, range);
+                self.res.texw.queue_img_barrier(image, range);
             } else {
                 self.record_setup(|d, cb| {
                     let b = img_init_barrier(image, range);
@@ -282,10 +282,10 @@ impl VulkanBackend {
             self.upload(id, &img, key)?;
             self.pf("img:  upload (provider, fill prepare, record)", t0);
             if live && !self.tex_filled(id) {
-                self.texw.queue_img_clear(image, range, is_depth);
+                self.res.texw.queue_img_clear(image, range, is_depth);
             }
             if poolable && let Some(chosen_ty) = mem_ty && sub.is_some() {
-                self.img_pool.track_live(image, pool_key(chosen_ty));
+                self.res.img_pool.track_live(image, pool_key(chosen_ty));
             }
             Ok(img)
         }
@@ -295,7 +295,7 @@ impl VulkanBackend {
     /// and `make_image` requests pre-create unbound `VkImage` handles off `vkback-live` (#195).
     pub(crate) fn start_img_precreator(&mut self) {
         let (async_fams, async_len) = self.d.async_families_buf();
-        self.img_pool
+        self.res.img_pool
             .start_precreator(self.d.dev.clone(), async_fams, async_len);
     }
 
@@ -351,7 +351,7 @@ impl VulkanBackend {
             flags,
             sharing_concurrent: async_len > 1,
         };
-        self.img_pool.request_precreate(key, 4);
+        self.res.img_pool.request_precreate(key, 4);
         // Also pre-warm the <=128x128 packed tail-mip shape for fast camera-cut fallback (#210).
         if ty == vk::ImageType::TYPE_2D && layers == 1 && mips > 1 && (extent[0] > 128 || extent[1] > 128) {
             let mut base = 0u32;
@@ -363,7 +363,7 @@ impl VulkanBackend {
                 if (extent[0] >> base).max(1) != (extent[1] >> base).max(1) {
                     tail_flags &= !vk::ImageCreateFlags::CUBE_COMPATIBLE;
                 }
-                self.img_pool.request_precreate(
+                self.res.img_pool.request_precreate(
                     imgpool::UnboundImageKey {
                         extent: [(extent[0] >> base).max(1), (extent[1] >> base).max(1), 1],
                         mip_levels: mips - base,
@@ -379,7 +379,7 @@ impl VulkanBackend {
     /// Emits one batched `UNDEFINED -> GENERAL` `cmd_pipeline_barrier2` for all pending setup
     /// images, followed by any pending whole-image zero clears.
     pub(crate) fn flush_pending_img_barriers(&mut self) -> Result<(), String> {
-        let (pending, clears) = self.texw.take_pending_img_setup();
+        let (pending, clears) = self.res.texw.take_pending_img_setup();
         if pending.is_empty() && clears.is_empty() {
             return Ok(());
         }
@@ -418,7 +418,7 @@ impl VulkanBackend {
         if fmt::is_depth(fmt) || fmt::is_bc(fmt) {
             return Ok(None);
         }
-        let Some(info) = self.tex.as_mut().and_then(|p| p(&k)).map(|(i, _)| i) else { return Ok(None) };
+        let Some(info) = self.res.tex.as_mut().and_then(|p| p(&k)).map(|(i, _)| i) else { return Ok(None) };
         let frame::texture::Source::TitleMemory { address, tiled_bytes } = info.source else { return Ok(None) };
         if info.tiling != frame::texture::Tiling::Linear || info.mips != 1 || info.layers != 1 {
             return Ok(None);
@@ -474,7 +474,7 @@ impl VulkanBackend {
             self.count_tiling(&info);
             // INVARIANT (#194): Linear-in-place textures bind raw `umem` `VkDeviceMemory` directly
             // without sparse `Window` indirection; keep hard-pinned until `retire()`/`Drop` destroys `image`.
-            self.pins.pin_linear_image(image, address, req.size);
+            self.res.pins.pin_linear_image(image, address, req.size);
             // The memory is umem's: never freed with the image (a null memory frees nothing).
             Ok(Some(Img { image, mem: vk::DeviceMemory::null(), desc: *desc, fmt, bpp, layers: 1, mips: 1, depth: false, base: 0 }))
         }
@@ -482,12 +482,12 @@ impl VulkanBackend {
 
     /// `targets_at[address] = id`, with the ids' counts (`target_ids`) kept.
     pub(crate) fn target_at(&mut self, address: u64, id: u64) {
-        *self.target_ids.entry(id).or_insert(0) += 1;
-        if let Some(old) = self.targets_at.insert(address, id) {
-            if let Some(n) = self.target_ids.get_mut(&old) {
+        *self.res.target_ids.entry(id).or_insert(0) += 1;
+        if let Some(old) = self.res.targets_at.insert(address, id) {
+            if let Some(n) = self.res.target_ids.get_mut(&old) {
                 *n -= 1;
                 if *n == 0 {
-                    self.target_ids.remove(&old);
+                    self.res.target_ids.remove(&old);
                 }
             }
         }
@@ -502,7 +502,7 @@ impl VulkanBackend {
         if !self.live {
             return;
         }
-        let (_, v_free) = self.arena.usage_where(|ty| self.device_local(ty));
+        let (_, v_free) = self.res.arena.usage_where(|ty| self.device_local(ty));
         if v_free <= (300 << 20) {
             return;
         }
@@ -512,42 +512,42 @@ impl VulkanBackend {
                 .get(ty as usize)
                 .is_some_and(|t| t.property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL))
         };
-        let Some(src_blk) = self.arena.sparsest_streamed_vram_block(
+        let Some(src_blk) = self.res.arena.sparsest_streamed_vram_block(
             completed,
             is_vram,
-            |blk| self.img_pool.pooled_bytes_in(blk),
+            |blk| self.res.img_pool.pooled_bytes_in(blk),
         ) else {
             return;
         };
-        for (p_img, p_piece) in self.img_pool.drain_block(src_blk) {
+        for (p_img, p_piece) in self.res.img_pool.drain_block(src_blk) {
             unsafe {
                 self.d.dev.destroy_image(p_img, None);
             }
-            self.arena.free(p_piece);
+            self.res.arena.free(p_piece);
         }
         let mut victims: Vec<(u64, Img)> = Vec::with_capacity(128);
         let mut planned_bytes = 0u64;
-        for (&id, &img) in &self.images {
+        for (&id, &img) in &self.res.images {
             if victims.len() >= 128 || planned_bytes >= (48 << 20) {
                 break;
             }
-            let Some(&piece) = self.arena_of.get(&img.image) else {
+            let Some(&piece) = self.res.arena_of.get(&img.image) else {
                 continue;
             };
             if piece.0 != src_blk
                 || img.mem != vk::DeviceMemory::null()
                 || img.depth
                 || (img.desc.flags & 7) != 0
-                || self.arena.is_fresh(img.image)
+                || self.res.arena.is_fresh(img.image)
                 || self.texback.has_job(id)
-                || self.texw.dirty.contains(&id)
+                || self.res.texw.dirty.contains(&id)
             {
                 continue;
             }
-            let slots_ok = self.img_slots.get(&id).is_none_or(|slots| {
+            let slots_ok = self.res.img_slots.get(&id).is_none_or(|slots| {
                 slots
                     .iter()
-                    .all(|&s| self.slot_img.get(s as usize) != Some(&id) || self.slot_addr_of(s).is_some())
+                    .all(|&s| self.res.slot_img.get(s as usize) != Some(&id) || self.slot_addr_of(s).is_some())
             });
             if slots_ok {
                 victims.push((id, img));
@@ -561,7 +561,7 @@ impl VulkanBackend {
         let async_fams = &async_buf[..async_len];
         let mut moved = 0usize;
         for (id, old_img) in victims {
-            let Some(pool_key) = self.img_pool.take_live_key(old_img.image) else {
+            let Some(pool_key) = self.res.img_pool.take_live_key(old_img.image) else {
                 continue;
             };
             let unbound = pool_key.unbound();
@@ -585,32 +585,32 @@ impl VulkanBackend {
                     .sharing_mode(vk::SharingMode::CONCURRENT)
                     .queue_family_indices(async_fams);
             }
-            let (new_image, req) = if let Some(pre) = self.img_pool.take_precreated(&unbound) {
+            let (new_image, req) = if let Some(pre) = self.res.img_pool.take_precreated(&unbound) {
                 pre
             } else {
                 let Ok(im) = (unsafe { self.d.dev.create_image(&ci, None) }) else {
-                    self.img_pool.track_live(old_img.image, pool_key);
+                    self.res.img_pool.track_live(old_img.image, pool_key);
                     break;
                 };
                 let r = unsafe { self.d.dev.get_image_memory_requirements(im) };
                 (im, r)
             };
-            let Some((dst_mem, dst_off, dst_piece)) = self.arena.alloc_existing_excluding(
+            let Some((dst_mem, dst_off, dst_piece)) = self.res.arena.alloc_existing_excluding(
                 pool_key.mem_ty,
                 false,
                 req,
                 completed,
                 src_blk,
             ) else {
-                self.img_pool.track_live(old_img.image, pool_key);
+                self.res.img_pool.track_live(old_img.image, pool_key);
                 unsafe {
                     self.d.dev.destroy_image(new_image, None);
                 }
                 break;
             };
             if unsafe { self.d.dev.bind_image_memory(new_image, dst_mem, dst_off) }.is_err() {
-                self.img_pool.track_live(old_img.image, pool_key);
-                self.arena.free(dst_piece);
+                self.res.img_pool.track_live(old_img.image, pool_key);
+                self.res.arena.free(dst_piece);
                 unsafe {
                     self.d.dev.destroy_image(new_image, None);
                 }
@@ -685,26 +685,26 @@ impl VulkanBackend {
                 d.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&post));
             });
             if copy_ok.is_err() {
-                self.img_pool.track_live(old_img.image, pool_key);
-                self.arena.free(dst_piece);
+                self.res.img_pool.track_live(old_img.image, pool_key);
+                self.res.arena.free(dst_piece);
                 unsafe {
                     self.d.dev.destroy_image(new_image, None);
                 }
                 break;
             }
-            self.arena_of.insert(new_image, dst_piece);
-            self.arena.made(new_image, self.serial + 1);
-            self.img_pool.track_live(new_image, pool_key);
+            self.res.arena_of.insert(new_image, dst_piece);
+            self.res.arena.made(new_image, self.sync.serial + 1);
+            self.res.img_pool.track_live(new_image, pool_key);
             let mut new_img = old_img;
             new_img.image = new_image;
-            self.images.insert(id, new_img);
-            if let Some(slots) = self.img_slots.get(&id).cloned() {
+            self.res.images.insert(id, new_img);
+            if let Some(slots) = self.res.img_slots.get(&id).cloned() {
                 for s in slots {
-                    if self.slot_img.get(s as usize) == Some(&id)
+                    if self.res.slot_img.get(s as usize) == Some(&id)
                         && let Some(at) = self.slot_addr_of(s)
                     {
-                        self.uncache.push(at);
-                        self.retry_slots.push(at);
+                        self.desc.uncache.push(at);
+                        self.desc.retry_slots.push(at);
                     }
                 }
             }

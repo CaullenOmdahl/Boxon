@@ -99,7 +99,7 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
 }
 
 pub(in crate::live::execpar) fn resolve_dry_ok(be: &crate::VulkanBackend, dst: u64, src: u64, format: u32) -> bool {
-    let (Some(d), Some(s)) = (be.images.get(&dst), be.images.get(&src)) else {
+    let (Some(d), Some(s)) = (be.res.images.get(&dst), be.res.images.get(&src)) else {
         return false;
     };
     !s.depth
@@ -108,8 +108,8 @@ pub(in crate::live::execpar) fn resolve_dry_ok(be: &crate::VulkanBackend, dst: u
         && !(fmt::is_vk_integer(s.fmt) && !fmt::is_integer(format))
         && !be.twin_newer_any(dst)
         && !be.twin_newer_any(src)
-        && !be.texw.deferred.contains(&dst)
-        && !be.texw.deferred.contains(&src)
+        && !be.res.texw.deferred.contains(&dst)
+        && !be.res.texw.deferred.contains(&src)
 }
 
 pub(in crate::live::execpar) fn prepare_resolve_call(
@@ -121,7 +121,7 @@ pub(in crate::live::execpar) fn prepare_resolve_call(
     src_sub: u32,
     format: u32,
 ) -> Option<PreparedTexCopy> {
-    let (Some(&d), Some(&s)) = (be.images.get(&dst), be.images.get(&src)) else {
+    let (Some(&d), Some(&s)) = (be.res.images.get(&dst), be.res.images.get(&src)) else {
         return None;
     };
     if s.depth || d.depth || s.fmt != d.fmt || (fmt::is_vk_integer(s.fmt) && !fmt::is_integer(format)) {

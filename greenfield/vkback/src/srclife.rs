@@ -160,19 +160,19 @@ impl VulkanBackend {
         if self.room_for_textures() {
             return Place::Vram;
         }
-        let gtt_room = match self.life.gtt_room_at {
+        let gtt_room = match self.res.life.gtt_room_at {
             Some((at, room)) if at.elapsed().as_millis() < 100 => room,
             _ => {
                 let room = self.over_line().is_none_or(|(_, g, _)| g < 0);
-                self.life.gtt_room_at = Some((Instant::now(), room));
+                self.res.life.gtt_room_at = Some((Instant::now(), room));
                 room
             }
         };
         if gtt_room {
-            self.life.next_in_gtt = true;
+            self.res.life.next_in_gtt = true;
             return Place::Gtt;
         }
-        self.life.refused_both += 1;
+        self.res.life.refused_both += 1;
         Place::None
     }
 
@@ -192,7 +192,7 @@ impl VulkanBackend {
 
     /// The title address of the first byte of copy `id`'s source, if it is a placed texture filled from title memory.
     fn source_of(&self, id: u64) -> Option<u64> {
-        match self.tex_keys.get(&id)?.0 {
+        match self.res.tex_keys.get(&id)?.0 {
             frame::texture::TexKey::Placed { address, .. } if address != 0 => Some(address),
             _ => None,
         }
@@ -206,21 +206,21 @@ impl VulkanBackend {
     /// At each present: a part of the copies filled from title memory is looked at; a copy whose first page has
     /// been unmapped for `GONE_MS` goes, named or not.
     pub(crate) fn source_sweep(&mut self) {
-        if self.tm.is_none() || self.tex_keys.is_empty() {
+        if self.tm.is_none() || self.res.tex_keys.is_empty() {
             return;
         }
         let t0 = crate::tick::Tick::now();
         let now = Instant::now();
-        let ids: Vec<u64> = self.tex_keys.range(self.life.walk_from..).take(PART).map(|(&id, _)| id).collect();
-        self.life.walk_from = if ids.len() == PART { ids[PART - 1] + 1 } else { 0 };
+        let ids: Vec<u64> = self.res.tex_keys.range(self.res.life.walk_from..).take(PART).map(|(&id, _)| id).collect();
+        self.res.life.walk_from = if ids.len() == PART { ids[PART - 1] + 1 } else { 0 };
         let mut go = vec![];
         for id in ids {
             let Some(address) = self.source_of(id) else { continue };
             if self.source_mapped(address) {
-                self.life.gone.remove(&id);
+                self.res.life.gone.remove(&id);
                 continue;
             }
-            let since = *self.life.gone.entry(id).or_insert(now);
+            let since = *self.res.life.gone.entry(id).or_insert(now);
             if now.duration_since(since) >= Duration::from_millis(GONE_MS) && self.evictable(id) {
                 go.push(id);
             }
@@ -228,8 +228,8 @@ impl VulkanBackend {
         for id in go {
             self.free_gone(id);
         }
-        if self.life.walk_from == 0 {
-            self.life.gone.retain(|id, _| self.images.contains_key(id));
+        if self.res.life.walk_from == 0 {
+            self.res.life.gone.retain(|id, _| self.res.images.contains_key(id));
         }
         self.pf("tex: source sweep (copies whose memory went)", t0);
     }
@@ -237,69 +237,69 @@ impl VulkanBackend {
     /// Lets copy `id` go: its source has been gone `GONE_MS`. Its slots read null and are written again from title
     /// memory by the slot retries (`slot_retry`); `ensure_image_or` makes it again once its memory is back.
     fn free_gone(&mut self, id: u64) {
-        let Some(img) = self.images.remove(&id) else { return };
-        let named = self.naming.contains_key(&id);
+        let Some(img) = self.res.images.remove(&id) else { return };
+        let named = self.res.naming.contains_key(&id);
         if named {
-            let slots: Vec<u32> = self.img_slots.remove(&id).unwrap_or_default().into_iter().filter(|&s| self.slot_img.get(s as usize) == Some(&id)).collect();
+            let slots: Vec<u32> = self.res.img_slots.remove(&id).unwrap_or_default().into_iter().filter(|&s| self.res.slot_img.get(s as usize) == Some(&id)).collect();
             for s in slots {
                 self.slot_set(s, None);
                 self.write_null_slot(s);
                 if let Some(at) = self.slot_addr_of(s) {
                     // Rule 24: the words leave the slot cache when the retry comes (`take_retry_slots` uncaches them).
-                    self.slot_retry.clock(self.frame_no);
-                    self.slot_retry.failed(at);
+                    self.desc.slot_retry.clock(self.res.frame_no);
+                    self.desc.slot_retry.failed(at);
                 }
-                self.life.slots_nulled += 1;
+                self.res.life.slots_nulled += 1;
             }
         }
         let bytes = img_bytes(&img);
         let key = self.tex_key_of(id);
-        self.lazy.insert(id, (img.desc, key));
-        self.unnamed.remove(&id);
+        self.res.lazy.insert(id, (img.desc, key));
+        self.res.unnamed.remove(&id);
         let views = self.take_views(img.image);
         self.retire_image(img, views, "image let go (source gone) while descriptors show it");
         self.bump_tex_epoch();
-        self.texw.remove(id);
-        self.texw.publish();
-        self.tex_keys.remove(&id);
-        self.fill_info.remove(&id);
-        self.img_slots.remove(&id);
-        self.life.gone.remove(&id);
+        self.res.texw.remove(id);
+        self.res.texw.publish();
+        self.res.tex_keys.remove(&id);
+        self.res.fill_info.remove(&id);
+        self.res.img_slots.remove(&id);
+        self.res.life.gone.remove(&id);
         if named {
-            self.life.freed.1 += 1;
+            self.res.life.freed.1 += 1;
         } else {
-            self.life.freed.0 += 1;
+            self.res.life.freed.0 += 1;
         }
-        self.life.freed.2 += bytes;
+        self.res.life.freed.2 += bytes;
     }
 
     /// Whether lazy texture `id` (let go or refused) still has its source gone: then a slot that names it stays null
     /// and is tried again later, rather than a copy made of zeros.
     pub(crate) fn lazy_source_gone(&mut self, id: u64) -> bool {
-        let Some(&(_, frame::texture::TexKey::Placed { address, .. })) = self.lazy.get(&id) else { return false };
+        let Some(&(_, frame::texture::TexKey::Placed { address, .. })) = self.res.lazy.get(&id) else { return false };
         let gone = address != 0 && !self.source_mapped(address);
-        self.life.still_gone += u64::from(gone);
+        self.res.life.still_gone += u64::from(gone);
         gone
     }
 
     /// Remap reports (title ranges written, in stream order) against the gap pages fills saw (`Life::gaps`).
     pub(crate) fn gap_reports(&mut self, ranges: &[(u64, u64)]) {
-        if self.life.gaps.is_empty() {
+        if self.res.life.gaps.is_empty() {
             return;
         }
         const PAGE: u64 = crate::texwatch::PAGE;
         for &(start, len) in ranges {
             for p in start / PAGE..(start + len.max(1)).div_ceil(PAGE) {
-                if let Some(waiting_ids) = self.life.gaps.take(p) {
+                if let Some(waiting_ids) = self.res.life.gaps.take(p) {
                     if self.source_mapped(p * PAGE) {
-                        self.life.gap_mapped_later += 1;
+                        self.res.life.gap_mapped_later += 1;
                         for id in waiting_ids {
-                            if self.texw.watched(id) {
-                                self.texw.dirty.insert(id);
+                            if self.res.texw.watched(id) {
+                                self.res.texw.dirty.insert(id);
                             }
                         }
                     } else {
-                        self.life.gap_unmap_ahead += 1;
+                        self.res.life.gap_unmap_ahead += 1;
                     }
                 }
             }
@@ -310,33 +310,33 @@ impl VulkanBackend {
     /// not, MB), copies freed for it, stale texture-seconds.
     pub(crate) fn life_report(&self) -> String {
         let (mut n, mut b, mut named, mut named_b) = (0u64, 0u64, 0u64, 0u64);
-        for (&id, k) in &self.tex_keys {
+        for (&id, k) in &self.res.tex_keys {
             let frame::texture::TexKey::Placed { address, .. } = k.0 else { continue };
             if address == 0 || self.source_mapped(address) {
                 continue;
             }
-            let Some(img) = self.images.get(&id) else { continue };
+            let Some(img) = self.res.images.get(&id) else { continue };
             n += 1;
             b += img_bytes(img);
-            if self.naming.contains_key(&id) {
+            if self.res.naming.contains_key(&id) {
                 named += 1;
                 named_b += img_bytes(img);
             }
         }
-        let gtt_b: u64 = self.life.gtt.values().sum();
-        let (secs, now) = self.texw.stale_report();
-        let l = &self.life;
-        let w = &self.texw;
+        let gtt_b: u64 = self.res.life.gtt.values().sum();
+        let (secs, now) = self.res.texw.stale_report();
+        let l = &self.res.life;
+        let w = &self.res.texw;
         let parity = format!(
             "; partial fills by missing levels: only the largest {} a hole {} the tail too {} padding {} no layout {}; completed after <50 ms {} <250 {} <1 s {} <5 s {} later {} (at a time-only retry {}, named at the partial fill {}); went while partial: unnamed {} named {}; partly filled now: named {}; copies from a partly filled texture {}; gap pages reported later: still unmapped (an unmap ahead of the fill in stream order) {} mapped {} (waiting {})",
             l.partial_shape[0], l.partial_shape[1], l.partial_shape[2], l.partial_shape[3], l.partial_shape[4],
             w.partial_done[0], w.partial_done[1], w.partial_done[2], w.partial_done[3], w.partial_done[4], w.partial_done_timer, w.partial_done_named,
-            w.partial_never[0], w.partial_never[1], w.partial_named_now(|id| self.naming.contains_key(&id)), l.partial_copied, l.gap_unmap_ahead, l.gap_mapped_later, l.gaps.len()
+            w.partial_never[0], w.partial_never[1], w.partial_named_now(|id| self.res.naming.contains_key(&id)), l.partial_copied, l.gap_unmap_ahead, l.gap_mapped_later, l.gaps.len()
         );
         format!(
             "  texture life: in GTT {} (~{} MB; spilled {}, refused past both lines {}); copies whose first page is unmapped {n} (~{} MB), named {named} (~{} MB); let go for a source gone {} unnamed {} named ({} MB, {} slots nulled, {} slot writes kept null while gone); stale texture-seconds: no contents {:.0} ({} now), an older fill {:.0} ({} now), partial {:.0} ({} now); partial fills {} (reads skipped, nothing new mapped: {})",
             l.gtt.len(), gtt_b >> 20, l.spilled, l.refused_both, b >> 20, named_b >> 20, l.freed.0, l.freed.1, l.freed.2 >> 20, l.slots_nulled, l.still_gone,
-            secs[0], now[0], secs[1], now[1], secs[2], now[2], self.texw.partial_fills, self.texw.partial_skipped
+            secs[0], now[0], secs[1], now[1], secs[2], now[2], self.res.texw.partial_fills, self.res.texw.partial_skipped
         ) + &parity
     }
 }
