@@ -50,6 +50,10 @@ pub struct GlobalConfig {
     pub streaming_budget_mb: u32,
     pub shadow_scale: String,
     pub rt_enabled: bool,
+    /// `LOD Dither Fades (Quad Mask)`: the title's 2x2 quad sample masks (`OMSetSampleMaskX`, #215)
+    /// apply. On is the console's behaviour and what the locked Series S/X profiles require;
+    /// Custom may turn it off. Written to `overlay.conf` and `VKB_QUAD_SAMPLE_FADES`.
+    pub quad_sample_fades: bool,
 }
 
 impl Default for GlobalConfig {
@@ -87,6 +91,7 @@ impl Default for GlobalConfig {
             streaming_budget_mb: 0,
             shadow_scale: "native".to_owned(),
             rt_enabled: true,
+            quad_sample_fades: true,
         }
     }
 }
@@ -113,6 +118,7 @@ impl GlobalConfig {
             &self.aniso,
             &self.upscaler,
             &self.output_resolution,
+            self.quad_sample_fades,
         )
     }
 }
@@ -165,6 +171,8 @@ pub struct EffectiveConfig {
     pub streaming_budget_mb: u32,
     pub shadow_scale: String,
     pub rt_enabled: bool,
+    /// Global-only (no per-title override): the 2x2 quad sample fades (#215).
+    pub quad_sample_fades: bool,
     pub monitor_size: Option<(u32, u32)>,
 }
 
@@ -212,6 +220,7 @@ impl EffectiveConfig {
             streaming_budget_mb: global.streaming_budget_mb.min(16384),
             shadow_scale: global.shadow_scale.clone(),
             rt_enabled: global.rt_enabled,
+            quad_sample_fades: global.quad_sample_fades,
             monitor_size: None,
         }
     }
@@ -234,6 +243,7 @@ impl EffectiveConfig {
             &self.aniso,
             &self.upscaler,
             &self.output_resolution,
+            self.quad_sample_fades,
         )
     }
 }
@@ -388,8 +398,10 @@ pub fn locked_profile(
     aniso: &str,
     upscaler: &str,
     output_resolution: &str,
+    quad_sample_fades: bool,
 ) -> Option<&'static str> {
     let native = rt_enabled
+        && quad_sample_fades
         && fps_title_native
         && present_mode.trim().eq_ignore_ascii_case("mailbox")
         && shadow_scale.trim().eq_ignore_ascii_case("native")
@@ -471,6 +483,7 @@ pub fn write_overlay_conf(config_dir: &Path, cfg: &GlobalConfig) -> Result<()> {
         "native"
     };
     let rt_enabled = if cfg.rt_enabled { "true" } else { "false" };
+    let quad_sample_fades = if cfg.quad_sample_fades { "on" } else { "off" };
     let body = format!(
         "# Boxon in-game overlay configuration\n\
          present_mode = {present_mode}\n\
@@ -487,7 +500,8 @@ pub fn write_overlay_conf(config_dir: &Path, cfg: &GlobalConfig) -> Result<()> {
          mip_drop = {mip_drop}\n\
          streaming_budget_mb = {streaming_budget_mb}\n\
          shadow_scale = {shadow_scale}\n\
-         rt_enabled = {rt_enabled}\n"
+         rt_enabled = {rt_enabled}\n\
+         quad_sample_fades = {quad_sample_fades}\n"
     );
     write_text_atomic(&config_dir.join("overlay.conf"), &body)
 }
@@ -564,6 +578,7 @@ mod tests {
         assert!(body.contains("console_profile = series-s"));
         assert!(body.contains("fps_limit = uncapped"));
         assert!(body.contains("profile_mode = custom"));
+        assert!(body.contains("quad_sample_fades = on"));
 
         cfg.sharpen = 0.0;
         cfg.fps_limit = 60;
@@ -624,6 +639,37 @@ mod tests {
         let body = std::fs::read_to_string(dir.path().join("overlay.conf")).unwrap();
         assert!(body.contains("render_scale = 0.67"));
         assert!(body.contains("profile_mode = series-x"));
+    }
+
+    /// #215: the locked Series S/X profiles carry the quad sample fades on; turning them off is Custom
+    /// and `overlay.conf` says so.
+    #[test]
+    fn quad_sample_fades_is_locked_on_by_a_profile_and_off_means_custom() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = GlobalConfig {
+            console_profile: "series-s".to_owned(),
+            output_resolution: "1920x1080".to_owned(),
+            present_mode: "mailbox".to_owned(),
+            shadow_scale: "native".to_owned(),
+            render_scale_auto: false,
+            render_scale: 0.67,
+            fps_title_native: true,
+            sharpen: 0.0,
+            aniso: "off".to_owned(),
+            upscaler: "auto".to_owned(),
+            ..GlobalConfig::default()
+        };
+        assert!(cfg.quad_sample_fades, "on by default");
+        assert_eq!(cfg.locked_profile(), Some("series-s"));
+        cfg.quad_sample_fades = false;
+        assert_eq!(cfg.locked_profile(), None);
+        assert_eq!(EffectiveConfig::resolve(&cfg, None).locked_profile(), None);
+        write_overlay_conf(dir.path(), &cfg).unwrap();
+        let body = std::fs::read_to_string(dir.path().join("overlay.conf")).unwrap();
+        assert!(body.contains("quad_sample_fades = off") && body.contains("profile_mode = custom"));
+        // An older config file without the key loads as on.
+        let old: GlobalConfig = toml::from_str("console_profile = \"series-s\"\n").unwrap();
+        assert!(old.quad_sample_fades);
     }
 
     #[test]

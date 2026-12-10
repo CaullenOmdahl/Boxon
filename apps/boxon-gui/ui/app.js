@@ -31,6 +31,7 @@ function inferOverlayProfileMode(cfg) {
   if (!cfg) return "custom";
   const console = cfg.console_profile || "series-x";
   const rt = cfg.rt_enabled ?? true;
+  const quadFades = cfg.quad_sample_fades ?? true;
   const autoScale = cfg.render_scale_auto ?? false;
   const scale = Number(cfg.render_scale ?? 1.0);
   const present = cfg.present_mode || "mailbox";
@@ -47,6 +48,7 @@ function inferOverlayProfileMode(cfg) {
   // mips, and shadows. Any tuning knob changed from native means Custom.
   const native =
     rt &&
+    quadFades &&
     fpsNative &&
     present === "mailbox" &&
     shadow === "native" &&
@@ -568,6 +570,7 @@ function renderProfiles() {
     : launchMode === "portwatch_rt_off"
       ? false
       : (cfg.rt_enabled ?? true);
+  const shownQuadFades = cfg.quad_sample_fades ?? true;
   const shownFpsNative = isPw ? false : Boolean(cfg.fps_title_native ?? false);
   const shownFps = isPw ? 0 : Number(cfg.fps_limit ?? 60);
   const modeLock = isPw ? lockBadge("PortWatch") : isDiag ? lockBadge("Diagnostic") : "";
@@ -641,8 +644,8 @@ function renderProfiles() {
                <div class="muted" style="font-size:12.5px;margin-top:4px;">
                  ${
                    profileMode === "series-s"
-                     ? "1920x1080 Base Target · Render Scale 1.00× · Ray Tracing On · 60 FPS · Mailbox Present · Native Shadows · Mip Drop 0 · Auto Pool Budget"
-                     : "3840x2160 Base Target · Render Scale 0.67× · Ray Tracing On · 60 FPS · Mailbox Present · Native Shadows · Mip Drop 0 · Auto Pool Budget"
+                     ? "1920x1080 Base Target · Render Scale 1.00× · Ray Tracing On · LOD Dither Fades On · 60 FPS · Mailbox Present · Native Shadows · Mip Drop 0 · Auto Pool Budget"
+                     : "3840x2160 Base Target · Render Scale 0.67× · Ray Tracing On · LOD Dither Fades On · 60 FPS · Mailbox Present · Native Shadows · Mip Drop 0 · Auto Pool Budget"
                  }
                </div>
              </div>`
@@ -671,6 +674,12 @@ function renderProfiles() {
                <div class="segmented">
                  <button class="seg-btn ${shownRtEnabled ? "active" : ""}" data-ov-rt="on" type="button">On (Native)</button>
                  <button class="seg-btn ${!shownRtEnabled ? "active" : ""}" data-ov-rt="off" type="button">Off</button>
+               </div>
+
+               <div class="form-label">LOD Dither Fades (Quad Mask) ${hintTip("The console's 2x2 pixel-quad sample masks (OMSetSampleMaskX) that cross-dissolve foliage, props and character/vehicle LOD swaps. On is console native and what the Series S / Series X profiles lock; Off draws every pixel of every fade (the pre-fix look).")}</div>
+               <div class="segmented">
+                 <button class="seg-btn ${shownQuadFades ? "active" : ""}" data-ov-quad="on" type="button">On (Console Native)</button>
+                 <button class="seg-btn ${!shownQuadFades ? "active" : ""}" data-ov-quad="off" type="button">Off</button>
                </div>
 
                <div class="form-label">Shadow / probe scale ${hintTip("Scales shadow and lighting probe cost on lower-tier GPUs.")}</div>
@@ -1362,8 +1371,8 @@ function bindViewHandlers(root) {
 
   // Overlay & Profiles
   const LOCKED_PROFILES = {
-    "series-s": { label: "Series S", console_profile: "series-s", output_resolution: "1920x1080", render_scale_auto: false, render_scale: 0.67, rt_enabled: true, present_mode: "mailbox", shadow_scale: "native", mip_drop: 0, streaming_budget_mb: 0, sharpen: 0, aniso: "off", upscaler: "auto" },
-    "series-x": { label: "Series X", console_profile: "series-x", output_resolution: "3840x2160", render_scale_auto: false, render_scale: 0.67, rt_enabled: true, present_mode: "mailbox", shadow_scale: "native", mip_drop: 0, streaming_budget_mb: 0, sharpen: 0, aniso: "off", upscaler: "auto" },
+    "series-s": { label: "Series S", console_profile: "series-s", output_resolution: "1920x1080", render_scale_auto: false, render_scale: 0.67, rt_enabled: true, quad_sample_fades: true, present_mode: "mailbox", shadow_scale: "native", mip_drop: 0, streaming_budget_mb: 0, sharpen: 0, aniso: "off", upscaler: "auto" },
+    "series-x": { label: "Series X", console_profile: "series-x", output_resolution: "3840x2160", render_scale_auto: false, render_scale: 0.67, rt_enabled: true, quad_sample_fades: true, present_mode: "mailbox", shadow_scale: "native", mip_drop: 0, streaming_budget_mb: 0, sharpen: 0, aniso: "off", upscaler: "auto" },
   };
   root.querySelectorAll("[data-ov-profile-mode]").forEach((btn) => {
     btn.onclick = async () => {
@@ -1383,6 +1392,7 @@ function bindViewHandlers(root) {
       state.config.render_scale = p.render_scale;
       state.config.fps_title_native = true;
       state.config.rt_enabled = p.rt_enabled;
+      state.config.quad_sample_fades = p.quad_sample_fades;
       state.config.present_mode = p.present_mode;
       state.config.shadow_scale = p.shadow_scale;
       state.config.mip_drop = p.mip_drop;
@@ -1481,6 +1491,9 @@ function bindViewHandlers(root) {
   });
   root.querySelectorAll("[data-ov-shadow]").forEach((btn) => {
     btn.onclick = () => { state.config.shadow_scale = btn.dataset.ovShadow; render(); };
+  });
+  root.querySelectorAll("[data-ov-quad]").forEach((btn) => {
+    btn.onclick = () => { state.config.quad_sample_fades = btn.dataset.ovQuad === "on"; render(); };
   });
   root.querySelectorAll("[data-ov-rt]").forEach((btn) => {
     btn.onclick = () => { state.config.rt_enabled = btn.dataset.ovRt === "on"; render(); };
