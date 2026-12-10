@@ -158,19 +158,29 @@ impl Backend for VulkanBackend {
             _ => true,
         });
         self.sync.sync_stats.title_barriers += 1;
+        if self.marks_on {
+            self.prof_tags.record_barriers(b);
+        }
         if needed {
             self.sync.need_barrier = true;
         } else {
             self.sync.sync_stats.title_barriers_skipped += 1;
         }
     }
-    fn barrier_groups(&mut self, _g: &[frame::d3d::BarrierGroup]) {
+    fn barrier_groups(&mut self, g: &[frame::d3d::BarrierGroup]) {
         self.sync.need_barrier = true;
         self.sync.sync_stats.title_barriers += 1;
+        if self.marks_on {
+            self.prof_tags.census.barrier_groups += 1;
+            self.prof_tags.record_barrier_groups(g);
+        }
     }
     fn sync(&mut self, _a: u32, _b: u32, _c: u64, _d: u64) {
         self.sync.need_barrier = true;
         self.sync.sync_stats.title_syncs += 1;
+        if self.marks_on {
+            self.prof_tags.census.barrier_sync += 1;
+        }
     }
     fn write_view(&mut self, v: &SlotView) {
         self.write_slot(v);
@@ -348,6 +358,9 @@ impl Backend for VulkanBackend {
         let tag = self.pipes.clamp_tags.tag(self.pipes.scratch_next, self.rec.cur_pipeline, self.present_no);
         pc[20..24].copy_from_slice(&tag.to_le_bytes());
         pc[24..32].copy_from_slice(&count_address.to_le_bytes());
+        if self.marks_on {
+            self.prof_tags.record_indirect(code, count != 0);
+        }
         if self.marks_on && self.prof_indirect.len() < MK_CAP as usize {
             self.prof_indirect.push((self.rec.cur_pipeline, off, code));
         }

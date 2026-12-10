@@ -83,6 +83,9 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
     fn end_pass(&mut self) {
         if self.pass_open.take().is_some() {
             self.cur_tape().push(Op::EndRendering);
+            if self.snap.debug_labels {
+                self.cur_tape().push(Op::EndLabel);
+            }
         }
     }
 
@@ -160,6 +163,9 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
             .dst_access_mask(vk::AccessFlags2::INDIRECT_COMMAND_READ);
         self.out.cbs[pro_idx].mem_barrier2(b);
         self.out.sync.barriers += 1;
+        if self.snap.debug_labels {
+            self.out.cbs[pro_idx].push(Op::EndLabel);
+        }
     }
 
     fn inline_epoch(&mut self, class: &str) {
@@ -492,6 +498,13 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
         if self.clamp_pro_idx.is_none() {
             self.end_pass();
             let (pro_idx, _) = self.open_local_cb();
+            if self.snap.debug_labels {
+                self.out.cbs[pro_idx].push_bytes(c"sync: clamp_prologue".to_bytes_with_nul(), |at, len| Op::BeginLabel {
+                    at,
+                    len,
+                    color: [0.95, 0.55, 0.15, 1.0],
+                });
+            }
             let clamp_pipe = self.snap.clamp.0;
             self.out.cbs[pro_idx].push(Op::BindPipeline(vk::PipelineBindPoint::COMPUTE, clamp_pipe));
             let (body_idx, body_cb) = self.open_local_cb();
@@ -992,6 +1005,7 @@ mod tests {
                 mem_base: 0,
                 has_m5: true,
                 skip_rr: true,
+                debug_labels: false,
                 slab_targets: &[],
                 slab_clears: &[],
                 slab_tex_copies: &[],
@@ -1078,6 +1092,7 @@ mod tests {
             mem_base: 0,
             has_m5: true,
             skip_rr: true,
+            debug_labels: false,
             slab_targets: &[],
             slab_clears: &[],
             slab_tex_copies: &[],
@@ -1219,6 +1234,7 @@ mod tests {
             mem_base: 0,
             has_m5: true,
             skip_rr: true,
+            debug_labels: false,
             slab_targets: &[],
             slab_clears: &[],
             slab_tex_copies: &[],

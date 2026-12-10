@@ -328,11 +328,17 @@ impl crate::VulkanBackend {
                         ri = ri.stencil_attachment(d);
                     }
                 }
+                if self.d.has_debug_labels() {
+                    self.vk.cmd_begin_debug_label(cb, c"pass: draw", [0.25, 0.65, 0.95, 1.0]);
+                }
                 self.vk.cmd_begin_rendering(cb, &ri);
                 self.prof_render_pass(ext);
                 if keep {
                     self.sync.pass_open = Some((self.rec.targets.clone(), self.rec.depth_target, ext));
                 }
+            }
+            if self.marks_on {
+                self.prof_tags.record_draw_op(id);
             }
             if self.qstats {
                 self.vk.cmd_begin_query(cb, self.qpool, 0, vk::QueryControlFlags::empty());
@@ -401,6 +407,12 @@ impl crate::VulkanBackend {
                             self.end_pass(cb);
                         } else {
                             self.vk.cmd_end_rendering(cb);
+                            if self.d.has_debug_labels() {
+                                self.vk.cmd_end_debug_label(cb);
+                            }
+                            if self.marks_on {
+                                self.prof_tags.notify_end_pass();
+                            }
                         }
                         return;
                     }
@@ -438,6 +450,12 @@ impl crate::VulkanBackend {
             }
             if !keep {
                 self.vk.cmd_end_rendering(cb);
+                if self.d.has_debug_labels() {
+                    self.vk.cmd_end_debug_label(cb);
+                }
+                if self.marks_on {
+                    self.prof_tags.notify_end_pass();
+                }
             }
         }
         self.sync.dirty = true;

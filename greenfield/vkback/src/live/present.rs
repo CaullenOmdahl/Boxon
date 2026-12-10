@@ -149,7 +149,13 @@ impl Live {
                 let _ = std::fs::remove_file(&gp);
             }
             if arm.start || gp.exists() {
-                self.be.gpu_prof_start();
+                let mut mode = crate::gpuprof::ProfTags::env_mode();
+                if gp.exists()
+                    && std::fs::read_to_string(&gp).is_ok_and(|s| s.trim().eq_ignore_ascii_case("pass"))
+                {
+                    mode = crate::gpuprof::GpuProfMode::Pass;
+                }
+                self.be.gpu_prof_start_mode(mode);
                 self.gpuprof = true;
                 self.frec_window = arm.start;
             }

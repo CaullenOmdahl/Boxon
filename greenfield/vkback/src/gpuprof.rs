@@ -1,17 +1,51 @@
 //! Live GPU profile of one frame by title pipeline (`<shot>.gpuprof` next to the run's shot path):
-//! the op-class timestamp marks (`mark`) are cleared at one present, recorded for the next frame and
-//! read at the present after it, then logged as GPU time per op class and the costliest title
-//! pipelines with their shader hashes.
+//! the op-class or pass-boundary timestamp marks (`mark`) are cleared at one present, recorded for
+//! the next frame and read at the present after it, then logged alongside single-frame sync/barrier
+//! and indirect censuses.
 //!
-//! Why home-made (rule 19): RGP shows per-event durations but only RADV's pipeline hashes, and the
-//! title has no PIX markers (running-the-game.md), so it cannot say which title shader is slow. The
-//! marks are ALL_COMMANDS timestamps: each waits for the work before it, so the profiled frame runs
-//! serialised and its sums are upper bounds of the overlapped frame; good for ranking, not totals.
+//! Two profiling modes are supported (#226):
+//! - [`GpuProfMode::Op`] (default / `VKB_GPUPROF_MODE=op`): emits `ALL_COMMANDS` timestamps around
+//!   every op (`<shot>.gpuprof` -> `attr.py` compatibility); serializes the GPU for per-op ranking.
+//! - [`GpuProfMode::Pass`] (`VKB_GPUPROF_MODE=pass` or `<shot>.gpuprof` containing `pass`): emits
+//!   `BOTTOM_OF_PIPE` timestamps only at pass/command-buffer boundaries, collapsing consecutive
+//!   draws/dispatches inside a pass while tracking op counts and top pipelines without GPU stall.
 
 use crate::fx::{FxNew, HashMap};
 use std::collections::BTreeMap;
 use crate::{VulkanBackend, MK_CAP};
 use ash::vk;
+
+/// Timestamp granularity mode for `gpuprof` captures (#226).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum GpuProfMode {
+    /// Emit `ALL_COMMANDS` timestamps around every op (`attr.py` full trace).
+    #[default]
+    Op,
+    /// Emit `BOTTOM_OF_PIPE` timestamps only at pass / command-buffer boundaries.
+    Pass,
+}
+
+/// Single-frame synchronization, barrier transition, and `ExecuteIndirect` census captured while
+/// `marks_on` is active (#226).
+#[derive(Default)]
+pub(crate) struct ProfCensus {
+    pub(crate) sync_start: crate::SyncStats,
+    pub(crate) barrier_pairs: HashMap<(u32, u32), u64>,
+    pub(crate) barrier_uav: u64,
+    pub(crate) barrier_alias: u64,
+    pub(crate) barrier_other: u64,
+    pub(crate) barrier_groups: u64,
+    pub(crate) barrier_sync: u64,
+    pub(crate) indirect_kinds: HashMap<(u32, bool), u64>,
+    pub(crate) ebarrier_items: u64,
+    pub(crate) ebarrier_sync_none: u64,
+    pub(crate) ebarrier_read_to_read: u64,
+    pub(crate) ebarrier_war_only: u64,
+    pub(crate) ebarrier_write_before: u64,
+    pub(crate) ebarrier_skippable_groups: u64,
+    pub(crate) ebarrier_war_only_groups: u64,
+    pub(crate) ebarrier_sigs: HashMap<(u8, u32, u32, u32, u32), u64>,
+}
 
 /// The profiled frame's list and pass numbering. A pass is a render pass instance, or a run of
 /// compute or copy ops of one kind between them. `lists[n - 1]` is list n's title id, `passes[n]`
@@ -23,13 +57,48 @@ pub(crate) struct ProfTags {
     last: &'static str,
     lists: Vec<u64>,
     passes: HashMap<u32, String>,
+    pub(crate) mode: GpuProfMode,
+    pub(crate) census: ProfCensus,
+    last_mark_gen: u64,
+    last_mark_label: &'static str,
+    pass_ops: HashMap<u32, (u64, HashMap<u64, u64>)>,
 }
 
 impl ProfTags {
+    /// Reads `VKB_GPUPROF_MODE` (`"pass"` -> [`GpuProfMode::Pass`], default [`GpuProfMode::Op`]).
+    pub(crate) fn env_mode() -> GpuProfMode {
+        if crate::envc!("VKB_GPUPROF_MODE").is_ok_and(|v| v.trim().eq_ignore_ascii_case("pass")) {
+            GpuProfMode::Pass
+        } else {
+            GpuProfMode::Op
+        }
+    }
+
     pub(crate) fn list_start(&mut self, list: u64) {
         self.list += 1;
         self.lists.push(list);
         self.last = "";
+    }
+
+    /// Clears the last pass-boundary label when a dynamic render pass closes so an adjacent
+    /// render pass without an intervening barrier still opens a fresh boundary timestamp (#226).
+    #[inline]
+    pub(crate) fn notify_end_pass(&mut self) {
+        self.last_mark_label = "";
+    }
+
+    #[inline]
+    fn record_pass_op_for(&mut self, pass: u32, pipeline: u64) {
+        let entry = self.pass_ops.entry(pass).or_insert_with(|| (0, HashMap::default()));
+        entry.0 += 1;
+        *entry.1.entry(pipeline).or_insert(0) += 1;
+    }
+
+    /// Records a draw into the active render pass's op/pipeline census after `prof_render_pass`
+    /// has finalized `self.pass`.
+    #[inline]
+    pub(crate) fn record_draw_op(&mut self, pipeline: u64) {
+        self.record_pass_op_for(self.pass, pipeline);
     }
 
     /// (list, pass) for a mark. Draws get their pass number at their render pass's begin
@@ -44,6 +113,123 @@ impl ProfTags {
         }
         (self.list, self.pass)
     }
+
+    /// Advances pass tagging and decides whether `label` at `cb_gen` should emit a Vulkan GPU
+    /// timestamp in the active [`GpuProfMode`].
+    pub(crate) fn prepare_mark(
+        &mut self,
+        cb_gen: u64,
+        label: &'static str,
+        pipeline: u64,
+    ) -> Option<(u32, u32, vk::PipelineStageFlags2)> {
+        if self.mode == GpuProfMode::Pass
+            && (label == "sync: barriers + descriptor copies" || label == crate::INDIRECT_CLASS)
+        {
+            return None;
+        }
+        let (list, pass) = self.tag(label);
+        match self.mode {
+            GpuProfMode::Op => Some((list, pass, vk::PipelineStageFlags2::ALL_COMMANDS)),
+            GpuProfMode::Pass => {
+                if label.starts_with("op: ") && label != "op: draw" {
+                    self.record_pass_op_for(pass, pipeline);
+                }
+                let boundary = cb_gen != self.last_mark_gen
+                    || matches!(
+                        label,
+                        "end" | "sync: clamp_prologue" | "other (list start, non-op commands)"
+                    )
+                    || label != self.last_mark_label;
+                if boundary {
+                    self.last_mark_gen = cb_gen;
+                    self.last_mark_label = label;
+                    Some((list, pass, vk::PipelineStageFlags2::BOTTOM_OF_PIPE))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Records D3D12 Enhanced Barrier (`D3D12_BARRIER_GROUP`) items and `(kind, sync, access)`
+    /// transition signatures for the current profiled frame census (#226).
+    pub(crate) fn record_barrier_groups(&mut self, groups: &[frame::d3d::BarrierGroup]) {
+        let mut has_write_before = false;
+        let mut has_war_only = false;
+        for g in groups {
+            for b in &g.barriers {
+                let (kind, sync, access) = match *b {
+                    frame::d3d::GroupBarrier::Global { sync, access } => (0u8, sync, access),
+                    frame::d3d::GroupBarrier::Texture { sync, access, .. } => (1u8, sync, access),
+                    frame::d3d::GroupBarrier::Buffer { sync, access, .. } => (2u8, sync, access),
+                };
+                self.census.ebarrier_items += 1;
+                match crate::sync::classify_ebarrier_item(sync, access) {
+                    crate::sync::EBarrierItemKind::SyncNone => self.census.ebarrier_sync_none += 1,
+                    crate::sync::EBarrierItemKind::ReadToRead => self.census.ebarrier_read_to_read += 1,
+                    crate::sync::EBarrierItemKind::WarOnly => {
+                        self.census.ebarrier_war_only += 1;
+                        has_war_only = true;
+                    }
+                    crate::sync::EBarrierItemKind::WriteBefore => {
+                        self.census.ebarrier_write_before += 1;
+                        has_write_before = true;
+                    }
+                }
+                *self
+                    .census
+                    .ebarrier_sigs
+                    .entry((kind, sync[0], sync[1], access[0], access[1]))
+                    .or_insert(0) += 1;
+            }
+        }
+        if !groups.is_empty() && !has_write_before {
+            if has_war_only {
+                self.census.ebarrier_war_only_groups += 1;
+            } else {
+                self.census.ebarrier_skippable_groups += 1;
+            }
+        }
+    }
+
+    /// Records D3D12 resource barrier variants & `(before, after)` state pairs for the current
+    /// profiled frame census (#226).
+    pub(crate) fn record_barriers(&mut self, barriers: &[frame::d3d::ResBarrier]) {
+        for b in barriers {
+            match *b {
+                frame::d3d::ResBarrier::Transition { before, after, .. } => {
+                    *self.census.barrier_pairs.entry((before, after)).or_insert(0) += 1;
+                }
+                frame::d3d::ResBarrier::Uav { .. } => self.census.barrier_uav += 1,
+                frame::d3d::ResBarrier::Aliasing { .. } => self.census.barrier_alias += 1,
+                frame::d3d::ResBarrier::Other(_) => self.census.barrier_other += 1,
+            }
+        }
+    }
+
+    /// Records an `ExecuteIndirect` call's argument kind (`0..=3`) and whether a count buffer was
+    /// provided (`count != 0`) for the current profiled frame census (#226).
+    #[inline]
+    pub(crate) fn record_indirect(&mut self, code: u32, has_count: bool) {
+        *self.census.indirect_kinds.entry((code, has_count)).or_insert(0) += 1;
+    }
+}
+
+/// Pairs adjacent mark indices sharing the same command-buffer generation (`cb_gen`) in
+/// recording order, so interleaved CBs (such as `clamp_pro` opened before a body CB and closed at
+/// `close_clamps`) measure their true start-to-end GPU duration (#226).
+fn span_pairs(marks: &[(u32, &'static str, u64)]) -> Vec<(usize, usize)> {
+    let mut by_gen: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+    for (idx, &(_, _, cb_gen)) in marks.iter().enumerate() {
+        by_gen.entry(cb_gen).or_default().push(idx);
+    }
+    let mut pairs = Vec::with_capacity(marks.len());
+    for indices in by_gen.into_values() {
+        for w in indices.windows(2) {
+            pairs.push((w[0], w[1]));
+        }
+    }
+    pairs
 }
 
 impl VulkanBackend {
@@ -115,13 +301,10 @@ impl VulkanBackend {
         }
         let period = unsafe { self.d.instance.get_physical_device_properties(self.d.phys) }.limits.timestamp_period as f64;
         let mut acc: BTreeMap<&'static str, (f64, u64)> = BTreeMap::new();
-        for i in 0..n - 1 {
-            let (a, b) = (self.marks[i], self.marks[i + 1]);
-            if a.2 != b.2 {
-                continue;
-            }
+        for (i, j) in span_pairs(&self.marks) {
+            let a = self.marks[i];
             let e = acc.entry(a.1).or_insert((0.0, 0));
-            e.0 += r[i + 1].saturating_sub(r[i]) as f64 * period * 1e-9;
+            e.0 += r[j].saturating_sub(r[i]) as f64 * period * 1e-9;
             e.1 += 1;
         }
         let mut v: Vec<_> = acc.into_iter().map(|(k, (t, c))| (k, t, c)).collect();
@@ -129,14 +312,28 @@ impl VulkanBackend {
         v
     }
 
-    /// Starts a profiled frame: clears the marks and their pool (host reset).
+    /// Starts a profiled frame using `VKB_GPUPROF_MODE` (`Op` or `Pass`): clears the marks and
+    /// their pool (host reset).
     pub fn gpu_prof_start(&mut self) {
+        self.gpu_prof_start_mode(ProfTags::env_mode());
+    }
+
+    /// Starts a profiled frame in explicit `mode` (`Op` or `Pass`): waits for idle, resets
+    /// `mk_pool`, and snapshots `SyncStats` for the single-frame sync/barrier census (#226).
+    pub(crate) fn gpu_prof_start_mode(&mut self, mode: GpuProfMode) {
         self.wait_gpu();
         unsafe { self.d.dev.reset_query_pool(self.mk_pool, 0, MK_CAP) };
         self.marks.clear();
         self.mark_tags.clear();
         self.prof_indirect.clear();
-        self.prof_tags = ProfTags::default();
+        self.prof_tags = ProfTags {
+            mode,
+            census: ProfCensus {
+                sync_start: self.sync.sync_stats.clone(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
         self.marks_on = true;
     }
 
@@ -144,6 +341,7 @@ impl VulkanBackend {
     pub fn gpu_prof_report(&mut self) -> Vec<String> {
         self.wait_gpu();
         self.marks_on = false;
+        let mode = self.prof_tags.mode;
         let n = self.marks.len();
         if n < 2 {
             return vec!["gpuprof: no marks recorded".into()];
@@ -154,17 +352,24 @@ impl VulkanBackend {
             return vec![format!("gpuprof: query results not ready ({n} marks)")];
         }
         let period = unsafe { self.d.instance.get_physical_device_properties(self.d.phys) }.limits.timestamp_period as f64;
+        let valid_ts: Vec<u64> = r.iter().copied().filter(|&v| v != 0).collect();
+        let wall_ms = if valid_ts.len() >= 2 {
+            let min_ts = *valid_ts.iter().min().unwrap_or(&0);
+            let max_ts = *valid_ts.iter().max().unwrap_or(&0);
+            max_ts.saturating_sub(min_ts) as f64 * period * 1e-6
+        } else {
+            0.0
+        };
         let mut by_class: HashMap<&'static str, (f64, u64)> = HashMap::default();
         let mut by_pipe: HashMap<(u64, &'static str), (f64, u64, f64)> = HashMap::default();
-        // Per pass: (list, GPU us, ops, us per pipeline).
+        // Per pass: (list, GPU us, ops, us-or-op-count weight per pipeline).
         let mut by_pass: HashMap<u32, (u32, f64, u64, HashMap<u64, f64>)> = HashMap::default();
         let mut by_list: HashMap<u32, (f64, u64)> = HashMap::default();
-        for i in 0..n - 1 {
-            let (a, b) = (self.marks[i], self.marks[i + 1]);
-            if a.2 != b.2 {
-                continue;
-            }
-            let us = r[i + 1].saturating_sub(r[i]) as f64 * period * 1e-3;
+        let pairs = span_pairs(&self.marks);
+        let spans = pairs.len() as u64;
+        for (i, j) in pairs.iter().copied() {
+            let a = self.marks[i];
+            let us = r[j].saturating_sub(r[i]) as f64 * period * 1e-3;
             let c = by_class.entry(a.1).or_insert((0.0, 0));
             c.0 += us;
             c.1 += 1;
@@ -172,11 +377,15 @@ impl VulkanBackend {
             let l = by_list.entry(list).or_insert((0.0, 0));
             l.0 += us;
             if a.1.starts_with("op: ") {
-                l.1 += 1;
+                if mode == GpuProfMode::Op {
+                    l.1 += 1;
+                }
                 let e = by_pass.entry(pass).or_insert((list, 0.0, 0, HashMap::default()));
                 e.1 += us;
-                e.2 += 1;
-                *e.3.entry(pipe).or_insert(0.0) += us;
+                if mode == GpuProfMode::Op {
+                    e.2 += 1;
+                    *e.3.entry(pipe).or_insert(0.0) += us;
+                }
             }
             if a.1 == "op: draw" || a.1 == "op: dispatch" || a.1 == crate::INDIRECT_CLASS {
                 let e = by_pipe.entry((pipe, a.1)).or_insert((0.0, 0, 0.0));
@@ -185,8 +394,90 @@ impl VulkanBackend {
                 e.2 = e.2.max(us);
             }
         }
-        let total: f64 = by_class.values().map(|v| v.0).sum();
-        let mut out = vec![format!("gpuprof: {n} marks, {:.2} ms serialised GPU time in marked spans", total / 1e3)];
+        if mode == GpuProfMode::Pass {
+            for (&pass, (ops, pipes)) in &self.prof_tags.pass_ops {
+                let e = by_pass.entry(pass).or_insert((0, 0.0, 0, HashMap::default()));
+                e.2 = *ops;
+                if e.3.is_empty() {
+                    for (&p, &cnt) in pipes {
+                        e.3.insert(p, cnt as f64);
+                    }
+                }
+            }
+        }
+        let marked_sum_ms: f64 = by_class.values().map(|v| v.0).sum::<f64>() / 1e3;
+        let inter_cb_gap_ms = (wall_ms - marked_sum_ms).max(0.0);
+        let mode_str = match mode {
+            GpuProfMode::Op => "op",
+            GpuProfMode::Pass => "pass",
+        };
+        let mut out = vec![format!(
+            "gpuprof: mode={mode_str} {n} marks ({spans} spans), wall={wall_ms:.2} ms, active={marked_sum_ms:.2} ms, inter_cb_gap={inter_cb_gap_ms:.2} ms"
+        )];
+        let s0 = &self.prof_tags.census.sync_start;
+        let s1 = &self.sync.sync_stats;
+        out.push(format!(
+            "gpuprof sync_frame: ops={} epochs={} conflict_epochs={} skipped_prologues={} merged_draws={} barriers={} (narrow={} title={} skipped={} att={} copy={}) syncs={} clamps={} prologues={}",
+            s1.ops.saturating_sub(s0.ops),
+            s1.epochs.saturating_sub(s0.epochs),
+            s1.conflict_epochs.saturating_sub(s0.conflict_epochs),
+            s1.skipped_prologues.saturating_sub(s0.skipped_prologues),
+            s1.merged_draws.saturating_sub(s0.merged_draws),
+            s1.barriers.saturating_sub(s0.barriers),
+            s1.narrow_barriers.saturating_sub(s0.narrow_barriers),
+            s1.title_barriers.saturating_sub(s0.title_barriers),
+            s1.title_barriers_skipped.saturating_sub(s0.title_barriers_skipped),
+            s1.attachment_barriers.saturating_sub(s0.attachment_barriers),
+            s1.copy_barriers.saturating_sub(s0.copy_barriers),
+            s1.title_syncs.saturating_sub(s0.title_syncs),
+            s1.clamps.saturating_sub(s0.clamps),
+            s1.clamp_prologues.saturating_sub(s0.clamp_prologues),
+        ));
+        let mut bp: Vec<_> = self.prof_tags.census.barrier_pairs.iter().map(|(&k, &v)| (k, v)).collect();
+        bp.sort_by(|a, b| b.1.cmp(&a.1));
+        for ((before, after), count) in bp.into_iter().take(15) {
+            out.push(format!("gpuprof barrier_pair before={before:#x} after={after:#x}: {count}"));
+        }
+        out.push(format!(
+            "gpuprof barrier_extras: uav={} alias={} groups={} sync={} other={}",
+            self.prof_tags.census.barrier_uav,
+            self.prof_tags.census.barrier_alias,
+            self.prof_tags.census.barrier_groups,
+            self.prof_tags.census.barrier_sync,
+            self.prof_tags.census.barrier_other,
+        ));
+        out.push(format!(
+            "gpuprof ebarrier_summary: groups={} skippable_groups={} war_only_groups={} total_items={} sync_none={} read_to_read={} war_only={} write_before={}",
+            self.prof_tags.census.barrier_groups,
+            self.prof_tags.census.ebarrier_skippable_groups,
+            self.prof_tags.census.ebarrier_war_only_groups,
+            self.prof_tags.census.ebarrier_items,
+            self.prof_tags.census.ebarrier_sync_none,
+            self.prof_tags.census.ebarrier_read_to_read,
+            self.prof_tags.census.ebarrier_war_only,
+            self.prof_tags.census.ebarrier_write_before,
+        ));
+        let mut eb: Vec<_> = self.prof_tags.census.ebarrier_sigs.iter().map(|(&k, &v)| (k, v)).collect();
+        eb.sort_by(|a, b| b.1.cmp(&a.1));
+        for ((kind, sb, sa, ab, aa), count) in eb.into_iter().take(15) {
+            let kch = match kind {
+                0 => 'g',
+                1 => 't',
+                _ => 'b',
+            };
+            out.push(format!("gpuprof ebarrier_sig kind={kch} sync={sb:#x}->{sa:#x} acc={ab:#x}->{aa:#x}: {count}"));
+        }
+        let ic = &self.prof_tags.census.indirect_kinds;
+        let cnt_pair = |code: u32| -> (u64, u64) {
+            (ic.get(&(code, false)).copied().unwrap_or(0), ic.get(&(code, true)).copied().unwrap_or(0))
+        };
+        let (d0, d1) = cnt_pair(0);
+        let (di0, di1) = cnt_pair(1);
+        let (cs0, cs1) = cnt_pair(2);
+        let (ms0, ms1) = cnt_pair(3);
+        out.push(format!(
+            "gpuprof indirect_census: draw(cnt0/1)={d0}/{d1} draw_idx(cnt0/1)={di0}/{di1} dispatch(cnt0/1)={cs0}/{cs1} mesh(cnt0/1)={ms0}/{ms1}"
+        ));
         let mut cl: Vec<_> = by_class.into_iter().collect();
         cl.sort_by(|a, b| b.1 .0.total_cmp(&a.1 .0));
         for (k, (us, c)) in cl {
@@ -196,7 +487,7 @@ impl VulkanBackend {
         v.sort_by(|a, b| b.1 .0.total_cmp(&a.1 .0));
         for ((p, k), (us, c, max)) in v.into_iter().take(25) {
             let sh: Vec<String> = self.pipes.pipelines.get(&p).map(|i| i.shaders.iter().map(|(st, x)| format!("{st} {}", self.cfg.shaders.get(*x as usize).map_or("?", |s| s.1.as_str()))).collect()).unwrap_or_default();
-            out.push(format!("gpuprof pipeline {p:#x} {k}: {:.2} ms in {c} ops (longest {:.0} us) {sh:?}", us / 1e3, max));
+            out.push(format!("gpuprof pipeline {p:#x} {k}: {:.2} ms in {c} spans (longest {:.0} us) {sh:?}", us / 1e3, max));
         }
         // Per pass (render pass instance, or a run of one op kind): list, ops, its top pipelines with
         // their shader hashes (first 8 hex digits), in GPU time order.
@@ -208,32 +499,37 @@ impl VulkanBackend {
         for (pass, (list, us, ops, pipes)) in v.into_iter().take(40) {
             let mut pp: Vec<_> = pipes.into_iter().collect();
             pp.sort_by(|a, b| b.1.total_cmp(&a.1));
-            let top: Vec<String> = pp.iter().take(3).map(|(p, u)| format!("{p:#x} {:.2} ms [{}]", u / 1e3, short(self, *p))).collect();
+            let top: Vec<String> = pp.iter().take(3).map(|(p, u)| {
+                if mode == GpuProfMode::Op {
+                    format!("{p:#x} {:.2} ms [{}]", u / 1e3, short(self, *p))
+                } else {
+                    format!("{p:#x} {} ops [{}]", *u as u64, short(self, *p))
+                }
+            }).collect();
             let title = self.prof_tags.lists.get(list.wrapping_sub(1) as usize).copied().unwrap_or(0);
             let what = self.prof_tags.passes.get(&pass).map_or("?", |s| s.as_str());
             out.push(format!("gpuprof pass {pass} list {list} ({title:#x}): {:.2} ms in {ops} ops, {} pipelines; {what}; top {}", us / 1e3, pp.len(), top.join(", ")));
         }
-        // Every op of the frame in recording order (`gpuprof op <i> <kind> <list> <pass> <pipeline> <us>`)
-        // and every pipeline's full shader hashes once (`gpuprof pipe`): for offline attribution by the
-        // title's shader names (greenfield/tools/gpuprof/attr.py). Lines go to the log writer thread.
-        let mut seen: HashMap<u64, ()> = HashMap::default();
-        let mut seen_pass: HashMap<u32, ()> = HashMap::default();
-        for i in 0..n - 1 {
-            let (a, b) = (self.marks[i], self.marks[i + 1]);
-            if a.2 != b.2 {
-                continue;
-            }
-            let Some(kind) = a.1.strip_prefix("op: ") else { continue };
-            let us = r[i + 1].saturating_sub(r[i]) as f64 * period * 1e-3;
-            let (pipe, list, pass) = self.mark_tags[i];
-            let kind = kind.split(' ').next().unwrap_or(kind);
-            if seen_pass.insert(pass, ()).is_none() {
-                out.push(format!("gpuprof passdesc {pass} {list} {}", self.prof_tags.passes.get(&pass).map_or("?", |s| s.as_str())));
-            }
-            out.push(format!("gpuprof op {i} {kind} {list} {pass} {pipe:#x} {us:.2}"));
-            if seen.insert(pipe, ()).is_none() {
-                let sh: Vec<String> = self.pipes.pipelines.get(&pipe).map(|p| p.shaders.iter().map(|(st, x)| format!("{st}:{}", self.cfg.shaders.get(*x as usize).map_or("?", |s| s.1.as_str()))).collect()).unwrap_or_default();
-                out.push(format!("gpuprof pipe {pipe:#x} {}", sh.join(" ")));
+        if mode == GpuProfMode::Op {
+            // Every op of the frame in recording order (`gpuprof op <i> <kind> <list> <pass> <pipeline> <us>`)
+            // and every pipeline's full shader hashes once (`gpuprof pipe`): for offline attribution by the
+            // title's shader names (greenfield/tools/gpuprof/attr.py). Lines go to the log writer thread.
+            let mut seen: HashMap<u64, ()> = HashMap::default();
+            let mut seen_pass: HashMap<u32, ()> = HashMap::default();
+            for (i, j) in pairs.iter().copied() {
+                let a = self.marks[i];
+                let Some(kind) = a.1.strip_prefix("op: ") else { continue };
+                let us = r[j].saturating_sub(r[i]) as f64 * period * 1e-3;
+                let (pipe, list, pass) = self.mark_tags[i];
+                let kind = kind.split(' ').next().unwrap_or(kind);
+                if seen_pass.insert(pass, ()).is_none() {
+                    out.push(format!("gpuprof passdesc {pass} {list} {}", self.prof_tags.passes.get(&pass).map_or("?", |s| s.as_str())));
+                }
+                out.push(format!("gpuprof op {i} {kind} {list} {pass} {pipe:#x} {us:.2}"));
+                if seen.insert(pipe, ()).is_none() {
+                    let sh: Vec<String> = self.pipes.pipelines.get(&pipe).map(|p| p.shaders.iter().map(|(st, x)| format!("{st}:{}", self.cfg.shaders.get(*x as usize).map_or("?", |s| s.1.as_str()))).collect()).unwrap_or_default();
+                    out.push(format!("gpuprof pipe {pipe:#x} {}", sh.join(" ")));
+                }
             }
         }
         let mut v: Vec<_> = by_list.into_iter().collect();
@@ -270,5 +566,170 @@ impl VulkanBackend {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pass_mode_thins_marks_under_500_while_preserving_op_counts() {
+        let mut tags = ProfTags { mode: GpuProfMode::Pass, ..Default::default() };
+        let mut emitted = 0usize;
+        for list_idx in 0..10u64 {
+            let cb_gen = list_idx + 1;
+            tags.list_start(0x1000 + list_idx);
+            assert!(tags.prepare_mark(cb_gen, "other (list start, non-op commands)", 0).is_some());
+            emitted += 1;
+            // Simulate 800 draws in one dynamic render pass with interleaved sync/indirect marks.
+            for d in 0..800u64 {
+                assert!(tags.prepare_mark(cb_gen, "sync: barriers + descriptor copies", 0).is_none());
+                if d % 3 == 0 {
+                    assert!(tags.prepare_mark(cb_gen, crate::INDIRECT_CLASS, 0).is_none());
+                }
+                if let Some((_, _, st)) = tags.prepare_mark(cb_gen, "op: draw", 0xdead00 + (d % 4)) {
+                    assert_eq!(st, vk::PipelineStageFlags2::BOTTOM_OF_PIPE);
+                    emitted += 1;
+                }
+                tags.record_draw_op(0xdead00 + (d % 4));
+            }
+            tags.notify_end_pass();
+            // Simulate 360 consecutive compute dispatches with interleaved sync/indirect marks.
+            for c in 0..360u64 {
+                assert!(tags.prepare_mark(cb_gen, "sync: barriers + descriptor copies", 0).is_none());
+                if c % 2 == 0 {
+                    assert!(tags.prepare_mark(cb_gen, crate::INDIRECT_CLASS, 0).is_none());
+                }
+                if let Some((_, _, st)) = tags.prepare_mark(cb_gen, "op: dispatch", 0xbeef00 + (c % 2)) {
+                    assert_eq!(st, vk::PipelineStageFlags2::BOTTOM_OF_PIPE);
+                    emitted += 1;
+                }
+            }
+            assert!(tags.prepare_mark(cb_gen, "end", 0).is_some());
+            emitted += 1;
+        }
+        assert!(emitted < 500, "Pass mode emitted {emitted} marks, expected < 500");
+        let total_ops: u64 = tags.pass_ops.values().map(|(n, _)| *n).sum();
+        assert_eq!(total_ops, 10 * (800 + 360));
+    }
+
+    #[test]
+    fn interleaved_cb_gen_pairs_clamp_prologue_across_body_marks() {
+        let marks = vec![
+            (0, "sync: clamp_prologue", 10),
+            (1, "other (list start, non-op commands)", 11),
+            (2, "op: draw", 11),
+            (3, "end", 11),
+            (4, "end", 10),
+        ];
+        assert_eq!(span_pairs(&marks), vec![(0, 4), (1, 2), (2, 3)]);
+    }
+
+    #[test]
+    fn record_barrier_groups_classifies_items_and_group_rollups() {
+        let mut tags = ProfTags { mode: GpuProfMode::Pass, ..Default::default() };
+        // Call 1: SyncNone + ReadToRead only -> skippable group.
+        tags.record_barrier_groups(&[
+            frame::d3d::BarrierGroup {
+                kind: 1,
+                barriers: vec![
+                    // SYNC_NONE -> ALL_SHADING, NO_ACCESS -> UAV (SyncNone)
+                    frame::d3d::GroupBarrier::Texture {
+                        resource: 1,
+                        sync: [0x0, 0x1000],
+                        access: [0x8000_0000, 0x10],
+                        layout: [0, 3],
+                        subresources: [0; 6],
+                    },
+                    // SRV (0x80) -> COPY_SOURCE (0x800) (ReadToRead)
+                    frame::d3d::GroupBarrier::Texture {
+                        resource: 2,
+                        sync: [0x1000, 0x200],
+                        access: [0x80, 0x800],
+                        layout: [1, 2],
+                        subresources: [0; 6],
+                    },
+                ],
+            },
+        ]);
+        // Call 2: SRV -> UAV + SyncNone -> war_only group.
+        tags.record_barrier_groups(&[
+            frame::d3d::BarrierGroup {
+                kind: 2,
+                barriers: vec![
+                    frame::d3d::GroupBarrier::Buffer {
+                        resource: 3,
+                        sync: [0x1000, 0x80],
+                        access: [0x80, 0x10],
+                        offset: 0,
+                        size: 64,
+                    },
+                ],
+            },
+        ]);
+        // Call 3: UAV->UAV (WriteBefore), UAV->SRV (WriteBefore), COMMON->SRV (WriteBefore) -> full memory barrier group.
+        tags.record_barrier_groups(&[
+            frame::d3d::BarrierGroup {
+                kind: 2,
+                barriers: vec![
+                    frame::d3d::GroupBarrier::Buffer {
+                        resource: 4,
+                        sync: [0x1000, 0x1000],
+                        access: [0x10, 0x10],
+                        offset: 0,
+                        size: 64,
+                    },
+                    frame::d3d::GroupBarrier::Buffer {
+                        resource: 5,
+                        sync: [0x1000, 0x1000],
+                        access: [0x10, 0x80],
+                        offset: 0,
+                        size: 64,
+                    },
+                    frame::d3d::GroupBarrier::Buffer {
+                        resource: 6,
+                        sync: [0x80, 0x1000],
+                        access: [0x0, 0x80],
+                        offset: 0,
+                        size: 64,
+                    },
+                ],
+            },
+        ]);
+        assert_eq!(tags.census.ebarrier_items, 6);
+        assert_eq!(tags.census.ebarrier_sync_none, 1);
+        assert_eq!(tags.census.ebarrier_read_to_read, 1);
+        assert_eq!(tags.census.ebarrier_war_only, 1);
+        assert_eq!(tags.census.ebarrier_write_before, 3);
+        assert_eq!(tags.census.ebarrier_skippable_groups, 1);
+        assert_eq!(tags.census.ebarrier_war_only_groups, 1);
+        assert_eq!(tags.census.ebarrier_sigs.get(&(1, 0x0, 0x1000, 0x8000_0000, 0x10)), Some(&1));
+        assert_eq!(tags.census.ebarrier_sigs.get(&(2, 0x1000, 0x1000, 0x10, 0x10)), Some(&1));
+    }
+
+    #[test]
+    fn census_tracks_barriers_indirects_and_sync_delta() {
+        let mut tags = ProfTags { mode: GpuProfMode::Pass, ..Default::default() };
+        tags.record_barriers(&[
+            frame::d3d::ResBarrier::Transition { resource: 1, subresource: 0, before: 0x8, after: 0x40, flags: 0 },
+            frame::d3d::ResBarrier::Transition { resource: 2, subresource: 0, before: 0x8, after: 0x40, flags: 0 },
+            frame::d3d::ResBarrier::Uav { resource: 3 },
+            frame::d3d::ResBarrier::Aliasing { before: 4, after: 5 },
+        ]);
+        tags.record_indirect(0, false);
+        tags.record_indirect(1, true);
+        tags.record_indirect(2, false);
+        assert_eq!(tags.census.barrier_pairs.get(&(0x8, 0x40)), Some(&2));
+        assert_eq!(tags.census.barrier_uav, 1);
+        assert_eq!(tags.census.barrier_alias, 1);
+        assert_eq!(tags.census.indirect_kinds.get(&(0, false)), Some(&1));
+        assert_eq!(tags.census.indirect_kinds.get(&(1, true)), Some(&1));
+        assert_eq!(tags.census.indirect_kinds.get(&(2, false)), Some(&1));
+    }
+
+    #[test]
+    fn dev_debug_labels_off_by_default() {
+        assert!(!crate::envc!("VKB_DEBUG_LABELS").is_ok_and(|v| v == "1"));
     }
 }

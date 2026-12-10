@@ -50,6 +50,8 @@ VKB_LIVE_DIR           path
 VKB_LIVE_LOG           path
 VKB_LIVE_SHOT          debug  screenshots
 VKB_MARKS              ab     per-op GPU timestamps (cost 5-20 ms; off for GPU busy figures)
+VKB_GPUPROF_MODE       debug  gpuprof timestamp granularity: op (default ALL_COMMANDS) or pass (BOTTOM_OF_PIPE pass boundaries + sync/indirect census, gpuprof.rs, #226)
+VKB_DEBUG_LABELS       debug  1 = emit VK_EXT_debug_utils pass/clamp/RTAS command-buffer labels for RGP/captures (dev.rs, umem/device.rs, tape.rs, #226)
 VKB_MSDEBUG            debug  mesh shader debug
 VKB_NO_PIPELINE_CACHE  debug
 VKB_PEEK               debug

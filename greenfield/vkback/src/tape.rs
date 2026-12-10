@@ -66,6 +66,7 @@ pub struct Fns {
     pub m5: Option<ash::khr::maintenance5::Device>,
     pub mesh: ash::ext::mesh_shader::Device,
     pub dbx: ash::ext::descriptor_buffer::Device,
+    pub debug_utils: Option<ash::ext::debug_utils::Device>,
 }
 
 /// A begin_rendering's info with its attachments owned.
@@ -128,6 +129,8 @@ pub enum Op {
     DepthWriteEnable(bool),
     PrimitiveTopology(vk::PrimitiveTopology),
     PrimitiveRestartEnable(bool),
+    BeginLabel { at: u32, len: u32, color: [f32; 4] },
+    EndLabel,
 }
 
 /// A command buffer's recorded commands.
@@ -631,6 +634,19 @@ pub unsafe fn replay(f: &Fns, cb: vk::CommandBuffer, op: &Op, bytes: &[u8]) {
             Op::DepthWriteEnable(e) => d.cmd_set_depth_write_enable(cb, *e),
             Op::PrimitiveTopology(t) => d.cmd_set_primitive_topology(cb, *t),
             Op::PrimitiveRestartEnable(e) => d.cmd_set_primitive_restart_enable(cb, *e),
+            Op::BeginLabel { at, len, color } => {
+                if let Some(du) = &f.debug_utils {
+                    if let Ok(name) = std::ffi::CStr::from_bytes_with_nul(&bytes[*at as usize..(*at + *len) as usize]) {
+                        let info = vk::DebugUtilsLabelEXT::default().label_name(name).color(*color);
+                        du.cmd_begin_debug_utils_label(cb, &info);
+                    }
+                }
+            }
+            Op::EndLabel => {
+                if let Some(du) = &f.debug_utils {
+                    du.cmd_end_debug_utils_label(cb);
+                }
+            }
         }
     }
 }
@@ -812,6 +828,23 @@ impl Tape {
     }
     pub unsafe fn cmd_set_primitive_restart_enable(&self, cb: vk::CommandBuffer, e: bool) {
         direct_or_tape!(self, cb, self.f.dev.cmd_set_primitive_restart_enable(cb, e), Op::PrimitiveRestartEnable(e))
+    }
+    pub unsafe fn cmd_begin_debug_label(&self, cb: vk::CommandBuffer, name: &std::ffi::CStr, color: [f32; 4]) {
+        let Some(du) = &self.f.debug_utils else { return };
+        if is_virtual(cb) {
+            self.store.push_bytes(cb, name.to_bytes_with_nul(), |at, len| Op::BeginLabel { at, len, color });
+        } else {
+            let info = vk::DebugUtilsLabelEXT::default().label_name(name).color(color);
+            unsafe { du.cmd_begin_debug_utils_label(cb, &info) };
+        }
+    }
+    pub unsafe fn cmd_end_debug_label(&self, cb: vk::CommandBuffer) {
+        let Some(du) = &self.f.debug_utils else { return };
+        if is_virtual(cb) {
+            self.push(cb, Op::EndLabel);
+        } else {
+            unsafe { du.cmd_end_debug_utils_label(cb) };
+        }
     }
 }
 

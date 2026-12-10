@@ -12,6 +12,48 @@ fn or_scope(a: StageScope, b: StageScope) -> StageScope {
     (a.0 | b.0, a.1 | b.1)
 }
 
+/// `D3D12_BARRIER_ACCESS` write bits verified against `d3d12.h` / `windows-0.62.2`:
+/// `RENDER_TARGET` (`0x8`) | `UNORDERED_ACCESS` (`0x10`) | `DEPTH_STENCIL_WRITE` (`0x20`)
+/// | `STREAM_OUTPUT` (`0x100`) | `COPY_DEST` (`0x400`) | `RESOLVE_DEST` (`0x1000`)
+/// | `RAYTRACING_ACCELERATION_STRUCTURE_WRITE` (`0x8000`)
+/// | `VIDEO_DECODE_WRITE` (`0x4_0000`) | `VIDEO_PROCESS_WRITE` (`0x10_0000`) | `VIDEO_ENCODE_WRITE` (`0x40_0000`).
+pub(crate) const EBARRIER_WRITE_ACCESS: u32 = 0x0054_9538;
+/// `D3D12_BARRIER_ACCESS_NO_ACCESS` (`0x8000_0000`).
+pub(crate) const EBARRIER_NO_ACCESS: u32 = 0x8000_0000;
+
+/// Per-item classification for D3D12 Enhanced Barriers (#226/#227).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EBarrierItemKind {
+    /// Either `sync_before == 0` (`SYNC_NONE`) or `sync_after == 0` (`SYNC_NONE`).
+    SyncNone,
+    /// Both `sync` masks are non-zero and neither `access` has write capability.
+    ReadToRead,
+    /// `access_before` is read-only / `NO_ACCESS`, while `access_after` may write (WAR).
+    WarOnly,
+    /// `access_before` may write (including `COMMON = 0`), requiring full memory ordering.
+    WriteBefore,
+}
+
+/// Returns `true` when `access` may perform a GPU write (`COMMON = 0` is treated conservatively as write).
+#[inline]
+pub(crate) fn ebarrier_access_writes(access: u32) -> bool {
+    access == 0 || (access != EBARRIER_NO_ACCESS && (access & EBARRIER_WRITE_ACCESS) != 0)
+}
+
+/// Classifies one D3D12 Enhanced Barrier item from its `[before, after]` sync and access masks (#226/#227).
+#[inline]
+pub(crate) fn classify_ebarrier_item(sync: [u32; 2], access: [u32; 2]) -> EBarrierItemKind {
+    if sync[0] == 0 || sync[1] == 0 {
+        EBarrierItemKind::SyncNone
+    } else if ebarrier_access_writes(access[0]) {
+        EBarrierItemKind::WriteBefore
+    } else if ebarrier_access_writes(access[1]) {
+        EBarrierItemKind::WarOnly
+    } else {
+        EBarrierItemKind::ReadToRead
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SyncScopes {
     /// Writes visible to `COMPUTE_SHADER`, deferred for `ALL_GRAPHICS` and `ALL_COMMANDS`.
@@ -430,6 +472,12 @@ impl VulkanBackend {
             self.vk.end(cb);
             self.sync.ended.push(cb);
             let pro = self.vk.new_cb();
+            self.sync.cb_gen += 1;
+            self.sync.clamp_pro_gen = self.sync.cb_gen;
+            self.mark_gen(pro, "sync: clamp_prologue", self.sync.clamp_pro_gen);
+            if self.d.has_debug_labels() {
+                self.vk.cmd_begin_debug_label(pro, c"sync: clamp_prologue", [0.95, 0.55, 0.15, 1.0]);
+            }
             self.vk.cmd_bind_pipeline(pro, vk::PipelineBindPoint::COMPUTE, self.pipes.clamp.0);
             // Its place in submission order is taken now; it is ended before the list is.
             self.sync.ended.push(pro);
@@ -538,6 +586,10 @@ impl VulkanBackend {
         self.sync.epoch_clamps.clear();
         self.sync.pro_root_uavs.clear();
         self.clamp_barrier(pro);
+        if self.d.has_debug_labels() {
+            unsafe { self.vk.cmd_end_debug_label(pro) };
+        }
+        self.mark_gen(pro, "end", self.sync.clamp_pro_gen);
         self.vk.end(pro);
     }
 

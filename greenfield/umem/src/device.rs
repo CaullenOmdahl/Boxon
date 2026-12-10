@@ -34,8 +34,10 @@ impl Memory {
             }
             // The bind log names every VA range the device maps (bindlog.rs, VK_EXT_device_address_binding_report).
             let surface = !iexts.is_empty();
+            let debug_labels = std::env::var_os("VKB_DEBUG_LABELS").is_some_and(|v| v == "1");
             let va_report = bindlog::on() && ihas(ash::ext::debug_utils::NAME);
-            if va_report { iexts.push(ash::ext::debug_utils::NAME.as_ptr()); }
+            let want_debug_utils = (va_report || debug_labels) && ihas(ash::ext::debug_utils::NAME);
+            if want_debug_utils { iexts.push(ash::ext::debug_utils::NAME.as_ptr()); }
             let instance = entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(&iexts), None)?;
             if va_report { bindlog::attach(&entry, &instance); }
             let pdevs = instance.enumerate_physical_devices()?;
@@ -274,7 +276,7 @@ impl Memory {
             let mut cfg = cfg;
             gpusel::clamp_vram_limit_for_device(&mp, &mut cfg);
             Ok(Memory {
-                cfg, _entry: entry, instance, pdev, device, ext, queue_family: qf, has_budget, capture_replay, gpl_fast, present_wait, ray_query, sparse_queue, present_queue, compute_queue, transfer_queue, order, device_bias: 0.into(),
+                cfg, _entry: entry, instance, pdev, device, ext, queue_family: qf, has_budget, capture_replay, gpl_fast, present_wait, ray_query, debug_utils: want_debug_utils, sparse_queue, present_queue, compute_queue, transfer_queue, order, device_bias: 0.into(),
                 types, heaps, max_bo, lookup: Lookup::new(), state: Mutex::new(State::new()), idle: Condvar::new(),
                 held: Default::default(), used: Default::default(), host_cache: HostCache::new(),
                 map_gen: 1.into(), migrate_dma: Mutex::new(None),
@@ -303,6 +305,8 @@ impl Memory {
     pub fn has_present_wait(&self) -> bool { self.present_wait }
     /// `VK_KHR_acceleration_structure` + `VK_KHR_ray_query` enabled with device features active.
     pub fn has_ray_query(&self) -> bool { self.ray_query }
+    /// `VK_EXT_debug_utils` enabled on the Vulkan instance (for command-buffer region labels).
+    pub fn has_debug_utils(&self) -> bool { self.debug_utils }
     /// Whether the Vulkan driver supports host-pointer aliasing (`MapViewOfFile3` / `dma-buf` `mmap`).
     pub fn supports_host_alias(&self) -> bool { os::supports_host_alias(self) }
     /// VK_EXT_conservative_rasterization enabled (full_features and offered: no feature struct).

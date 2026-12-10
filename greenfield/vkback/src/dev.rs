@@ -43,6 +43,8 @@ pub struct Dev {
     pub gpl_fast: bool,
     /// `VK_KHR_present_id` + `VK_KHR_present_wait` enabled for scanout pacing.
     pub present_wait: bool,
+    /// `VK_EXT_debug_utils` device handle when `VKB_DEBUG_LABELS=1` and supported (#226).
+    pub debug_utils: Option<ash::ext::debug_utils::Device>,
     /// PCI vendor ID of the physical device (e.g. `0x1002` for AMD).
     pub vendor_id: u32,
     /// Per-format Vulkan properties cache to avoid repeated driver ioctls during image creation (#195).
@@ -83,7 +85,18 @@ impl Dev {
         unsafe {
             let entry = umem::load_entry().map_err(|e| e.to_string())?;
             let app = vk::ApplicationInfo::default().api_version(vk::make_api_version(0, 1, 3, 0));
-            let instance = entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None).map_err(e)?;
+            let want_debug_labels = crate::envc!("VKB_DEBUG_LABELS").is_ok_and(|v| v == "1");
+            let has_debug_utils = want_debug_labels
+                && entry
+                    .enumerate_instance_extension_properties(None)
+                    .is_ok_and(|v| v.iter().any(|x| x.extension_name_as_c_str() == Ok(ash::ext::debug_utils::NAME)));
+            let mut iexts = Vec::new();
+            if has_debug_utils {
+                iexts.push(ash::ext::debug_utils::NAME.as_ptr());
+            }
+            let instance = entry
+                .create_instance(&vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(&iexts), None)
+                .map_err(e)?;
             // The device: `BOXON_GPU` names one (PCI address, UUID, a piece of the name), else the first
             // discrete GPU able to render, else an able integrated one (umem gpusel.rs, docs/gpu-selection.md).
             let pdevs = instance.enumerate_physical_devices().map_err(e)?;
@@ -168,8 +181,9 @@ impl Dev {
                 ray_query = rtcaps::RayQueryCapabilities::default();
             }
             let vrs = vrs::VrsCaps::probe(&instance, phys, |ext| has_ext(&instance, phys, ext));
+            let debug_utils = has_debug_utils.then(|| ash::ext::debug_utils::Device::new(&instance, &dev));
             let (async_timeline, async_pool) = init_async_queue(&dev, None);
-            Ok(Dev { entry, instance, phys, dev, queue, family, present_queue: None, compute_queue: None, transfer_queue: None, async_timeline, async_pool, mem, pool, name, limits, m5, min_lod: false, depth_bounds, conservative: false, custom_border: false, ray_query, vrs, gpl_fast: false, present_wait: false, vendor_id, fmt_props: Default::default(), keep: None })
+            Ok(Dev { entry, instance, phys, dev, queue, family, present_queue: None, compute_queue: None, transfer_queue: None, async_timeline, async_pool, mem, pool, name, limits, m5, min_lod: false, depth_bounds, conservative: false, custom_border: false, ray_query, vrs, gpl_fast: false, present_wait: false, debug_utils, vendor_id, fmt_props: Default::default(), keep: None })
         }
     }
 
@@ -209,8 +223,40 @@ impl Dev {
             let vrs = vrs::VrsCaps::probe(&instance, phys, |ext| has_ext(&instance, phys, ext));
             let gpl_fast = m.has_gpl_fast();
             let present_wait = m.has_present_wait();
+            let debug_utils = (crate::envc!("VKB_DEBUG_LABELS").is_ok_and(|v| v == "1") && m.has_debug_utils())
+                .then(|| ash::ext::debug_utils::Device::new(&instance, &dev));
             let (async_timeline, async_pool) = init_async_queue(&dev, compute_queue);
-            Ok(Dev { entry, instance, phys, dev, queue, family, present_queue, compute_queue, transfer_queue, async_timeline, async_pool, mem, pool, name, limits, m5, min_lod, depth_bounds, conservative, custom_border, ray_query, vrs, gpl_fast, present_wait, vendor_id, fmt_props: Default::default(), keep: Some(m) })
+            Ok(Dev { entry, instance, phys, dev, queue, family, present_queue, compute_queue, transfer_queue, async_timeline, async_pool, mem, pool, name, limits, m5, min_lod, depth_bounds, conservative, custom_border, ray_query, vrs, gpl_fast, present_wait, debug_utils, vendor_id, fmt_props: Default::default(), keep: Some(m) })
+        }
+    }
+
+    /// Returns `true` when optional `VK_EXT_debug_utils` command-buffer region labels are enabled (#226).
+    #[inline]
+    pub fn has_debug_labels(&self) -> bool {
+        self.debug_utils.is_some()
+    }
+
+    /// Opens a `VK_EXT_debug_utils` region label on `cb` when [`Self::has_debug_labels`] is true.
+    ///
+    /// # Safety
+    /// `cb` must be a valid recording primary command buffer belonging to `self.dev`.
+    #[inline]
+    pub unsafe fn begin_label(&self, cb: vk::CommandBuffer, name: &std::ffi::CStr, color: [f32; 4]) {
+        if let Some(du) = &self.debug_utils {
+            let info = vk::DebugUtilsLabelEXT::default().label_name(name).color(color);
+            unsafe { du.cmd_begin_debug_utils_label(cb, &info) };
+        }
+    }
+
+    /// Closes the current `VK_EXT_debug_utils` region label on `cb` when [`Self::has_debug_labels`] is true.
+    ///
+    /// # Safety
+    /// `cb` must be a valid recording primary command buffer belonging to `self.dev` with a matching
+    /// open debug label.
+    #[inline]
+    pub unsafe fn end_label(&self, cb: vk::CommandBuffer) {
+        if let Some(du) = &self.debug_utils {
+            unsafe { du.cmd_end_debug_utils_label(cb) };
         }
     }
 

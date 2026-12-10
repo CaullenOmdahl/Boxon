@@ -279,6 +279,7 @@ struct BackendSnap<'a> {
     mem_base: u32,
     has_m5: bool,
     skip_rr: bool,
+    debug_labels: bool,
     slab_targets: &'a [PreTargetCall],
     slab_clears: &'a [PreClearCall],
     slab_tex_copies: &'a [PreparedTexCopy],

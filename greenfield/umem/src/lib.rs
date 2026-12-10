@@ -564,6 +564,7 @@ pub struct Memory {
     gpl_fast: bool,
     present_wait: bool,
     ray_query: bool,
+    debug_utils: bool,
     sparse_queue: vk::Queue,
     present_queue: Option<(vk::Queue, u32)>,
     compute_queue: Option<(vk::Queue, u32)>,

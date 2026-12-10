@@ -262,6 +262,13 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
                     ri = ri.stencil_attachment(d);
                 }
             }
+            if self.snap.debug_labels {
+                self.cur_tape().push_bytes(c"pass: draw".to_bytes_with_nul(), |at, len| Op::BeginLabel {
+                    at,
+                    len,
+                    color: [0.25, 0.65, 0.95, 1.0],
+                });
+            }
             self.cur_tape().begin_rendering(&ri);
             let mut rts = [TargetRef { handle: 0, resource: 0, desc: None, depth: false }; 8];
             let n = self.rec.targets.len().min(8);

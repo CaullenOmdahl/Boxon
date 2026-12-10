@@ -66,14 +66,27 @@ impl VulkanBackend {
         }
     }
 
-    /// Op-class timeline mark: the GPU time until the next mark in the same command buffer counts for `label`.
+    /// Op-class timeline mark: the GPU time until the next mark in the same command buffer counts
+    /// for `label`. In [`gpuprof::GpuProfMode::Pass`], consecutive identical draw/dispatch ops
+    /// collapse into a single `BOTTOM_OF_PIPE` pass span while retaining per-pass op counts.
     pub(crate) fn mark(&mut self, cb: vk::CommandBuffer, label: &'static str) {
+        self.mark_gen(cb, label, self.sync.cb_gen);
+    }
+
+    /// Variant of [`Self::mark`] tagging a timestamp with an explicit `cb_gen` (e.g. an open
+    /// `clamp_pro` command buffer whose `cb_gen` differs from the active body CB).
+    pub(crate) fn mark_gen(&mut self, cb: vk::CommandBuffer, label: &'static str, cb_gen: u64) {
+        if !self.marks_on {
+            return;
+        }
+        let Some((list, pass, stage)) = self.prof_tags.prepare_mark(cb_gen, label, self.rec.cur_pipeline) else {
+            return;
+        };
         let n = self.marks.len() as u32;
-        if n < MK_CAP && self.marks_on {
-            let t = self.prof_tags.tag(label);
-            self.mark_tags.push((self.rec.cur_pipeline, t.0, t.1));
-            unsafe { self.vk.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, self.mk_pool, n) };
-            self.marks.push((n, label, self.sync.cb_gen));
+        if n < MK_CAP {
+            self.mark_tags.push((self.rec.cur_pipeline, list, pass));
+            unsafe { self.vk.cmd_write_timestamp2(cb, stage, self.mk_pool, n) };
+            self.marks.push((n, label, cb_gen));
         }
     }
 

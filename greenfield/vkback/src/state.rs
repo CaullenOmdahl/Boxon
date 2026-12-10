@@ -187,6 +187,7 @@ pub struct SyncState {
     pub(crate) epoch_copies: Vec<(vk::Buffer, vk::BufferCopy)>,
     pub(crate) epoch_clamps: Vec<[u8; 32]>,
     pub(crate) clamp_pro: Option<vk::CommandBuffer>,
+    pub(crate) clamp_pro_gen: u64,
     pub(crate) pro_root_uavs: Vec<u64>,
     pub(crate) since: (vk::PipelineStageFlags2, vk::AccessFlags2),
     pub(crate) body_ops: u32,

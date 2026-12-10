@@ -382,7 +382,9 @@ impl VulkanBackend {
                         }
                         d.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&barriers));
                     }
+                    d.begin_label(cb, c"rtas: update BLAS", [0.45, 0.85, 0.45, 1.0]);
                     accel_fn.cmd_build_acceleration_structures(cb, std::slice::from_ref(&update_info), &[&vk_ranges]);
+                    d.end_label(cb);
                 }).is_ok() {
                     self.rtas.live.blas_update_war_guarded = true;
                     self.rtas.live.blas_builds_pending_barrier = true;
@@ -478,7 +480,9 @@ impl VulkanBackend {
                 let b = [crate::rtas::scratch_uav_barrier()];
                 d.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&b));
             }
+            d.begin_label(cb, c"rtas: build BLAS", [0.35, 0.75, 0.35, 1.0]);
             accel_fn.cmd_build_acceleration_structures(cb, std::slice::from_ref(&build_info), &[&vk_ranges]);
+            d.end_label(cb);
         }).is_err() {
             if let Some((_, q_idx)) = compact_query {
                 self.rtas.live.free_compact_queries.push(q_idx);
@@ -926,7 +930,9 @@ impl VulkanBackend {
                 }
                 d.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&barriers));
             }
+            d.begin_label(cb, c"rtas: build TLAS", [0.25, 0.90, 0.55, 1.0]);
             accel_fn.cmd_build_acceleration_structures(cb, std::slice::from_ref(&build_info), &[&ranges]);
+            d.end_label(cb);
         }).is_err() {
             self.pf("rtas:  tlas sizes+record", t_rec);
             return;

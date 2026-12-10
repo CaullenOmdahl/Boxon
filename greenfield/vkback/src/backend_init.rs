@@ -52,7 +52,7 @@ impl VulkanBackend {
             let (set_layouts, pipe_layout) = (layout.sets, layout.pipe);
             let samplers: Vec<vk::Sampler> = vec![];
             let mesh = ash::ext::mesh_shader::Device::new(&d.instance, &d.dev);
-            let vk = tape::Tape::new(tape::Fns { dev: d.dev.clone(), m5: d.m5.clone(), mesh, dbx: dbx.clone() }, d.pool, d.family);
+            let vk = tape::Tape::new(tape::Fns { dev: d.dev.clone(), m5: d.m5.clone(), mesh, dbx: dbx.clone(), debug_utils: d.debug_utils.clone() }, d.pool, d.family);
             let gpl_on = gpl::enabled(d.gpl_fast);
             let accel_fn = rtas::RtasPool::is_supported(&d).then(|| ash::khr::acceleration_structure::Device::new(&d.instance, &d.dev));
             let mut rtas = rtas::RtasPool::new(if accel_fn.is_some() { rtas::RtasPool::query_min_scratch_alignment(&d.instance, d.phys) } else { 256 });
@@ -212,6 +212,7 @@ impl VulkanBackend {
                     epoch_copies: vec![],
                     epoch_clamps: vec![],
                     clamp_pro: None,
+                    clamp_pro_gen: 0,
                     pro_root_uavs: Vec::new(),
                     since: (vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE),
                     body_ops: 0,
@@ -760,7 +761,15 @@ impl VulkanBackend {
 
     pub(crate) fn end_pass(&mut self, cb: vk::CommandBuffer) {
         if self.sync.pass_open.take().is_some() {
-            unsafe { self.vk.cmd_end_rendering(cb) };
+            unsafe {
+                self.vk.cmd_end_rendering(cb);
+                if self.d.has_debug_labels() {
+                    self.vk.cmd_end_debug_label(cb);
+                }
+            }
+            if self.marks_on {
+                self.prof_tags.notify_end_pass();
+            }
         }
     }
 

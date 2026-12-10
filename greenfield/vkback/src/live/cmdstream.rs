@@ -31,6 +31,10 @@ pub(super) trait CmdSink {
 
     /// Returns the underlying [`Backend`] for issuing taped GPU commands.
     fn be_mut(&mut self) -> &mut Self::Be;
+    /// Returns `true` when single-frame `gpuprof` census collection is active (#226).
+    fn marks_on(&self) -> bool {
+        false
+    }
     /// Ensures object `id` is created/alive in the backend at stream sequence `seq`.
     fn obj(&mut self, id: u64, seq: u64);
     /// Resolves a render-target or depth-stencil handle against the call's captured `records`.
@@ -63,6 +67,11 @@ impl CmdSink for Live {
     #[inline]
     fn be_mut(&mut self) -> &mut Self::Be {
         &mut self.be
+    }
+
+    #[inline]
+    fn marks_on(&self) -> bool {
+        self.be.marks_on
     }
 
     #[inline]
@@ -443,6 +452,8 @@ pub(super) fn run_fast_call<S: CmdSink>(
             let count = a.u32();
             let groups = a.bytes().unwrap_or(&[]);
             let n = (groups.len() / 16).min(count as usize);
+            let collect_census = sink.marks_on();
+            let mut parsed = if collect_census { Vec::with_capacity(n) } else { Vec::new() };
             for i in 0..n {
                 let kind = frame::rd::u32_at(groups, i * 16);
                 let b = a.bytes().unwrap_or(&[]);
@@ -463,8 +474,14 @@ pub(super) fn run_fast_call<S: CmdSink>(
                     }
                     _ => {}
                 }
+                if collect_census {
+                    parsed.push(frame::d3d::BarrierGroup {
+                        kind,
+                        barriers: frame::d3d::GroupBarrier::parse(kind, b),
+                    });
+                }
             }
-            sink.be_mut().barrier_groups(&[]);
+            sink.be_mut().barrier_groups(&parsed);
         }
         Entry::ListResetX | Entry::CopyResourceX | Entry::CopyTextureRegionX => {}
         Entry::Sync => sink.be_mut().sync(a.u32(), a.u32(), a.u64(), a.u64()),

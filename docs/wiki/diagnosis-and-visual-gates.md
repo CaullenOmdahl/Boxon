@@ -15,7 +15,7 @@ Standard operating procedure for diagnosing rendering, shader, residency, and fr
    - **Kill Switch:** exact metric or visual check that must move; if it does not move on a single-variable run, revert immediately (unless keeping a standalone T1 fix with a unit test, in which case log in `unknowns.md` that it did not fix the live symptom).
 4. Profile top-down first:
    - **CPU / Sync / Residency:** inspect settled 60-frame windows in `vk.log` (`live: call Execute`, `slot_reads`, `RtasBuild`, `present: pipelines`, `VRAM`, `in GTT`, `refused (VRAM budget)`).
-   - **GPU Critical Path:** run `./tools/smoke-gate.sh --no-build --preset series-x --gpuprof ...` and rank passes in `shot.gpuprof`.
+   - **GPU Critical Path:** run `./tools/smoke-gate.sh --no-build --preset series-x --gpuprof ...` (default `VKB_GPUPROF_MODE=op` per-op `ALL_COMMANDS` serialized ranking, or `VKB_GPUPROF_MODE=pass` / writing `pass` inside `<shot>.gpuprof` for non-serializing `BOTTOM_OF_PIPE` pass boundaries + `gpuprof sync_frame` / `barrier_pair` / `indirect_census`, `#226`). In `mode=pass`, `active` measures unperturbed in-CB GPU execution while `inter_cb_gap` reflects host submission gaps from `wait_gpu()` and serial list recording (`execpar.rs`) on the profiled frame. Set `VKB_DEBUG_LABELS=1` to emit `VK_EXT_debug_utils` pass/clamp/RTAS labels for `RADV_THREAD_TRACE` / RGP captures.
    - **Texture Integrity:** run `shot.texcheck` (default enabled when `--no-texcheck` is omitted).
 
 ## 2. Rebuild Only What Changed (`AGENTS.md` Rule 4)

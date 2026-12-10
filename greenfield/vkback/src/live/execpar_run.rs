@@ -45,6 +45,7 @@ impl Live {
             mem_base: self.be.desc.mem_base,
             has_m5: self.be.d.m5.is_some(),
             skip_rr: skip_rr_setting(),
+            debug_labels: self.be.d.has_debug_labels(),
             slab_targets: &slabs.targets,
             slab_clears: &slabs.clears,
             slab_tex_copies: &slabs.tex_copies,
