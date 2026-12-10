@@ -51,6 +51,8 @@ pub enum Call<'a> {
     Scissors(Vec<Rect>),
     BlendFactor(Option<[f32; 4]>),
     StencilRef(u32),
+    /// `OMSetSampleMaskX`: the 64-bit 2x2 quad sample mask (four 16-bit pixel lanes, #215).
+    SetQuadSampleMask(u64),
     SetPipeline(Obj),
     Barrier(Vec<ResBarrier>),
     Heaps(Vec<Obj>),
@@ -265,6 +267,7 @@ pub fn decode_call<'a>(entry: u16, this: u64, args: &'a [u8]) -> Result<CallRec<
             [f32_at(b, 0), f32_at(b, 4), f32_at(b, 8), f32_at(b, 12)]
         })),
         StencilRef => Call::StencilRef(a.u32()),
+        SetQuadSampleMask => Call::SetQuadSampleMask(a.u64()),
         SetPipeline => Call::SetPipeline(a.u64()),
         Entry::Barrier => {
             let _n = a.u32();

@@ -223,3 +223,22 @@ Because `vkBindImageMemory` is immutable (`VUID-vkBindImageMemory-image-01044`),
 2. **Enforce complete wire contracts:** Assert `VIEW_AS`, `SLOT_STRIDES*`, `VIEW_ADDRESSES`, `FLAT_*`, `TITLE_ADDRESS_BITS`, and `size_of::<descjob::Job>() == 48` alongside `RAW_TWIN`/`VIEW_*` in `policy.rs`.
 3. **Deterministic `spirv-val` gate:** Run `halves`, `rayquery`, `coherent`, and `valdump` rewrites over valid SPIR-V fixtures and assert `spirv-val --target-env vulkan1.3` exits `0` (failing loudly when `spirv-val` is missing under gate/strict mode).
 4. **Module header & `cargo doc` gate (`Rule 13`):** Require `//!` headers across `greenfield/*/src/**/*.rs` and `crates/boxon-gpu-vk/src/**/*.rs` (fixing the 5 currently missing headers) plus warning-free `cargo doc --no-deps` for `greenfield` crates.
+
+---
+
+## 10. Quad Sample Masks: Pixel-Shader Prologue (`#215`, `O29`)
+
+**Problem.** The title sets a 64-bit mask (list slot `0x470`) that is four 16-bit sample lanes, one per pixel of a screen-aligned 2x2 quad. Vulkan's `pSampleMask` and `vkCmdSetSampleMaskEXT` are one value for every pixel, so neither can express it.
+
+**Chosen mechanism.** `spv_pass/quadmask.rs` adds a prologue to each pipeline's own copy of the pixel shader: it reads `gl_FragCoord`, picks the pixel's lane from two push words, and for 1 sample demotes the invocation to a helper when bit 0 is clear (derivatives stay valid; no colour, depth, stencil or UAV write), or for several samples stores the lane to `gl_SampleMask[0]`.
+
+**Why this and not the alternatives.**
+- *Per-mask pipeline variants* (a specialization constant or a rebuilt module per value): rejected, 11 values and growing, and they would multiply the pipeline count (`AGENTS.md` rule 8 spirit; the issue forbids it).
+- *Dynamic state:* none exists per pixel-in-quad.
+- *Mask in a descriptor or buffer:* needs a new binding in every layout and a buffer write per change; the push block already travels with every draw.
+- *Push words 62-63* (offset 248): pixel stages start at word 32 and the translator declares only the members a shader uses, so a shader's push struct ends well below 248. The pass appends two members to the existing struct (or adds a new block), and leaves a module alone when its members reach 248. A real set of 300 translated pixel shaders all had room and validated in both modes.
+- *Always inject, push all ones when off:* the setting changes live with no rebuild; the cost is a few ALU ops and one push (8 bytes) per draw, both measured by the `partial mask` counter and the live frame time.
+
+**Single source for serial and parallel.** Both draw paths push through `quadmask::push_bytes` (`draw.rs`, `execworker/draw.rs`); `ListRec.quad_sample_mask` carries the state and the stage-1 classifier treats the entry as state, so no list falls back to serial.
+
+**Pipeline caches.** The pass file is hashed into `VKB_POST_SPV_HASH` (`spv_pass/mod.rs`), so `VkPipelineCache` files made before it are not reused.

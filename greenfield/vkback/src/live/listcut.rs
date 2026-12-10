@@ -16,6 +16,7 @@ fn state_call(c: &Call) -> bool {
             | Call::Scissors { .. }
             | Call::BlendFactor { .. }
             | Call::StencilRef { .. }
+            | Call::SetQuadSampleMask { .. }
             | Call::DepthBounds { .. }
             | Call::Targets { .. }
             | Call::IndexBuffer { .. }

@@ -593,6 +593,7 @@ extern "system" fn shading_rate(this: This, rate: u32, combiners: *const u32) {
     // reason: the combiners are only read by the census (diagnostics) and the Windows recording.
     #[cfg_attr(not(any(feature = "diagnostics", all(windows, feature = "vklive"))), allow(unused_variables))]
     let (c0, c1) = ops.map_or((u32::MAX, u32::MAX), |o| (o[0], o[1]));
+    let _ = (c0, c1); // host builds without diagnostics or the recorder read neither
     #[cfg(feature = "diagnostics")]
     vrs_census::rate(rate, (c0, c1));
     #[cfg(all(windows, feature = "vklive"))]
@@ -661,11 +662,16 @@ mod vrs_census {
     }
 }
 
-/// Newer list slot 142 (0x470, `(u64)`), still ignored: `OMSetSampleMaskX`
-/// (LOD fades with complementary 2x2 quad masks; queue row smask). Diagnostics
-/// builds count it for that row: calls, and each new distinct value (the first 32) with the call
-/// count, then the totals at every power-of-two call (goes with smask).
-extern "system" fn slot_470(_: This, value: u64) {
+/// Newer list slot 142 (0x470, `(u64)`): `OMSetSampleMaskX`, the 2x2 quad sample mask the title
+/// sets for LOD and proximity dither fades (#215). The 64 bits are four 16-bit pixel lanes
+/// (`vkback::spv_pass::quadmask::decode`: lane = `(y & 1) * 2 + (x & 1)`, bit = sample), as the
+/// `PA_SC_AA_MASK_X0Y0_X1Y0` / `X0Y1_X1Y1` register pair.
+///
+/// Recorded as `Entry::SetQuadSampleMask` only when the value differs from the list's current
+/// one (a list starts at all ones). Diagnostics builds also count it for the census: calls, each
+/// new distinct value (the first 32) with the call count, then the totals at every power-of-two
+/// call.
+extern "system" fn slot_470(this: This, value: u64) {
     #[cfg(feature = "diagnostics")]
     {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -677,15 +683,24 @@ extern "system" fn slot_470(_: This, value: u64) {
             *n += 1;
         } else if seen.len() < 32 {
             seen.push((value, 1));
-            tracing::warn!(value = format_args!("{value:#018x}"), calls, distinct = seen.len(), "list slot 0x470 (OMSetSampleMaskX?): a new value");
+            tracing::warn!(value = format_args!("{value:#018x}"), calls, distinct = seen.len(), "list slot 0x470 (OMSetSampleMaskX): a new value");
         }
         if calls.is_power_of_two() && calls >= 1024 {
             let counts: Vec<String> = seen.iter().map(|(v, n)| format!("{v:#x}:{n}")).collect();
-            tracing::warn!(calls, values = %counts.join(" "), "list slot 0x470 (OMSetSampleMaskX?): totals");
+            tracing::warn!(calls, values = %counts.join(" "), "list slot 0x470 (OMSetSampleMaskX): totals");
         }
     }
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = value;
+    #[cfg(windows)]
+    {
+        let mut _changed = false;
+        with_state(this, |state| _changed = state.set_quad_sample_mask(value));
+        #[cfg(feature = "vklive")]
+        if _changed {
+            crate::record::call!(crate::record::Entry::SetQuadSampleMask, this, value);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (this, value);
 }
 
 #[cfg(windows)]
@@ -1187,9 +1202,8 @@ const fn newer_slot(slot: usize) -> usize {
 /// `(group count, groups)`, with 16-byte groups `(type, count, barriers)`
 /// and 40-byte buffer barriers. 0x470 `(u64)`,
 /// called from the title's state flush with its result unused.
-/// shortcut: 0x470 (`OMSetSampleMaskX`: 2x2 quad pixel masks for LOD
-/// fades, ~30 % of its calls non-trivial in complex scenes) is ignored; queue row smask
-/// ([`slot_470`] counts it).
+/// 0x470 is `OMSetSampleMaskX` (2x2 quad pixel masks for LOD fades, 17 % of its calls
+/// non-trivial in the census): [`slot_470`] records it for vkback (#215).
 const NEWER_METHODS: [(usize, *const ()); 4] = [
     (127, shading_rate_image as *const ()), // 0x3f8 shading-rate image
     (142, slot_470 as *const ()),
@@ -1330,6 +1344,35 @@ mod tests {
     fn clear_unordered_access_view_entries_are_50_and_51() {
         assert_eq!(crate::record::Entry::from_u16(50), Some(crate::record::Entry::ClearUavUint));
         assert_eq!(crate::record::Entry::from_u16(51), Some(crate::record::Entry::ClearUavFloat));
+    }
+
+    /// `OMSetSampleMaskX` (#215): the newer slot 142 is wired, a list starts at all ones, and only a
+    /// change from the list's current mask is recorded; `Reset` returns to all ones.
+    #[test]
+    fn quad_sample_mask_slot_is_wired() {
+        assert!(!list_table(true)[newer_slot(142)].is_null());
+        assert_eq!(list_table(true)[142], slot_470 as *const ());
+    }
+
+    /// The list-state half of the above: only the guest's Windows build has `draw::State`.
+    #[cfg(windows)]
+    #[test]
+    fn quad_sample_mask_state_records_changes_only() {
+        let mut state = crate::draw::State::default();
+        assert!(!state.set_quad_sample_mask(u64::MAX), "a fresh list is all ones");
+        assert!(state.set_quad_sample_mask(0xffff_ffff_0000));
+        assert!(!state.set_quad_sample_mask(0xffff_ffff_0000), "unchanged");
+        assert!(state.set_quad_sample_mask(0xffff_0000_0000_ffff));
+        state.reset(std::ptr::null());
+        assert!(!state.set_quad_sample_mask(u64::MAX), "Reset returns to all ones");
+        assert!(state.set_quad_sample_mask(0));
+    }
+
+    /// The recorded entry's number is the file format shared with vicrec (`event.rs`).
+    #[cfg(all(windows, feature = "vklive"))]
+    #[test]
+    fn quad_sample_mask_entry_is_54() {
+        assert_eq!(crate::record::Entry::from_u16(54), Some(crate::record::Entry::SetQuadSampleMask));
     }
 
     #[cfg(all(windows, feature = "vklive"))]

@@ -291,6 +291,10 @@ impl Backend for VulkanBackend {
         self.rec.vrs_att = self.vrs_attachment(resource);
     }
 
+    fn set_quad_sample_mask(&mut self, mask: u64) {
+        self.rec.quad_sample_mask = mask;
+    }
+
     /// `DispatchMesh(x, y, z)`: the title's mesh programs are one-dimensional and take `x` groups only,
     /// as boxon-gpu-vk's list.rs `dispatch_mesh` -> draw.rs `DispatchMesh(x, 1, 1)` (y and z counted when not 1,
     /// there warned once); the indirect records likewise (clamp.comp, shore-jar).

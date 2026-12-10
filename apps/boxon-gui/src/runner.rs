@@ -962,6 +962,11 @@ impl LaunchPlan {
         if let Some(profile) = cfg.locked_profile() {
             base_env.push(("BOXON_PROFILE_MODE".to_owned(), profile.to_owned()));
         }
+        // #215: the title's 2x2 quad sample masks (a locked Series S/X profile always has them on).
+        base_env.push((
+            "VKB_QUAD_SAMPLE_FADES".to_owned(),
+            if cfg.quad_sample_fades { "on" } else { "off" }.to_owned(),
+        ));
         if is_pw {
             if cfg.upscaler.eq_ignore_ascii_case("fsr") {
                 base_env.push(("BOXON_UPSCALER".to_owned(), "7".to_owned()));
@@ -2331,6 +2336,7 @@ INVALID_LINE
                     .map(|(_, v)| v.clone())
             };
             assert_eq!(env_get("BOXON_PROFILE_MODE").as_deref(), Some(console));
+            assert_eq!(env_get("VKB_QUAD_SAMPLE_FADES").as_deref(), Some("on"));
             assert_eq!(env_get("BOXON_FPS_LIMIT").as_deref(), Some("native"));
             assert_eq!(
                 env_get("BOXON_FRAME_INTERVAL_MS").as_deref(),

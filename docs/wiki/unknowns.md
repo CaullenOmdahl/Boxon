@@ -44,6 +44,14 @@ Tracks unresolved defects with verified observations, ruled-out hypotheses (do n
 | :--- | :--- | :--- | :--- |
 | **Session-seeded guest RNG (`BCryptGenRandom` / `RtlGenRandom`) tidal state on save load** | **T2** | Optional deterministic RNG seed toggle in `boxon-hle` if reproducible benchmark tide state is desired; do not alter production RNG by default. | Attributed to guest session RNG; keeping `#201` open per Rule 14 |
 
+## U3 — `OMSetSampleMaskX` (list slot `0x470`) Quad Sample Mask Layout & Effect (`#215`)
+
+- **Observed (T2, live census, `series-s`, 30 s world window):** 32,768 calls, 11 distinct 64-bit values; `0xffffffffffffffff` 82.7 %, the rest 16-bit-aligned in complementary groups (one pixel, three pixels, two checkerboards). `a sample mask 0` in every `vk.log` window: the title's masking never comes through PSOs.
+- **Bit-layout hypothesis (T1 for the layout, T0 for "these draws are the LOD fades"):** `bit = pixel * 16 + sample`, `pixel = (y & 1) * 2 + (x & 1)`, the console's `PA_SC_AA_MASK_X0Y0_X1Y0` (low dword) / `PA_SC_AA_MASK_X0Y1_X1Y1` (high dword): 16 bits per pixel of a screen-aligned 2x2 quad, one bit per sample (up to 16x). Evidence: the public RDNA register reference and Mesa (`R_028C38` / `R_028C3C`, written all ones when unmasked) define that pair; the census values are exactly the 1/4, 2/4 (both checkerboards) and 3/4 levels of a 2x2 ordered dither, each with its complement, which is what a cross-dissolve needs. `spv_pass::quadmask::decode` is the pure function; its unit tests (`lane_layout_is_pixel_times_16_plus_sample`, `complementary_masks_cover_every_pixel_once`) pin it. Not proven: which pixel of the quad is bit lane 0 relative to the title's viewport origin (a viewport offset by an odd pixel would swap lanes), and that the masked draws are the visible fades.
+- **Execution (landed, awaiting live attribution):** pixel-shader prologue reading the mask from push words 62-63, demote (1 sample) or `SampleMask` output (MSAA); design in `abstractions.md` section 10 and Obligation `O29`.
+- **Cheapest discriminating test (T2 -> T3):** `VKB_LIVE_SHOT` at a fade location with `VKB_QUAD_SAMPLE_FADES=off` then `on`; the `quad sample masks: ... draws with a partial mask` counter must be non-zero only with `on`, and the dithered pixels must show only with `on`. If the pattern is a flipped checkerboard (lanes swapped), the layout above is wrong in pixel order: change only `decode`'s pixel formula and the prologue's `y`/`x` selection together (one variable).
+- **Known limit:** a pixel shader that declares early fragment tests still writes depth/stencil for a demoted pixel (counted as `demote with early tests`); the console masks before the depth test.
+
 ---
 
 ## Verified Translation Facts (Keep)
@@ -82,7 +90,7 @@ Tracks unresolved defects with verified observations, ruled-out hypotheses (do n
 - **Argument for releasing the pause (not a lock):** the demoted ranges exclude pinned buffers, `view_addr` and D3D12 buffers, are clean placed-texture sources or dead target backings, and take no GPU writes; a GPU write submitted between the copy and the rebind would be lost, which needs a descriptor made after the scan for memory the planner judged dead. Compactions move live buffers and keep the pause.
 - **Not resolved by this (hand-off to `#236` / `#231`):** the claim, `title_memory_remapping()` and the frozen CPU views are still held from submit to complete, so a title mapping call or a write to a frozen block waits for the fence; and `vkback-live` waits in `maporder::wait_done` for a remap that waits on that lock. Moving the freeze out of the wait needs a write detector that does not hold `MAPPING`.
 
-## U3 — Variable Rate Shading execution (`#214`) — T0 until a live run
+## U4 — Variable Rate Shading execution (`#214`) — T0 until a live run
 
 VRS is implemented end to end (device enable, dynamic state, `vkCmdSetFragmentShadingRateKHR` on the serial and parallel paths, Tier-2 `R8_UINT` attachment, `vrs_mode` control) and unit-tested, but nothing was run on a GPU in the implementing session (shared GPU), so these stay **T0** until a live run (`VKB_VRS_MODE=native` vs `off`, 80 s run on a bench save, 3 runs for noisy scenarios):
 

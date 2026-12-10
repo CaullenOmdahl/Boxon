@@ -117,6 +117,9 @@ pub enum Entry {
     SetShadingRate = 52,
     /// `RSSetShadingRateImage(resource)`: the shading-rate image object.
     SetShadingRateImage = 53,
+    /// `OMSetSampleMaskX(mask)` (list slot `0x470`): the 64-bit 2x2 quad sample mask, four 16-bit
+    /// pixel lanes; recorded when it changes (#215).
+    SetQuadSampleMask = 54,
     // Queues.
     Execute = 100,
     Signal = 101,
@@ -182,7 +185,7 @@ impl Entry {
     /// The entry with the number `n`, for readers of the file.
     pub fn from_u16(n: u16) -> Option<Entry> {
         use Entry::*;
-        const ALL: [Entry; 93] = [
+        const ALL: [Entry; 94] = [
             ListClose, ListReset, Draw, DrawIndexed, Dispatch, CopyBufferRegion, CopyTextureRegion,
             CopyResource, Resolve, Topology, Viewports, Scissors, BlendFactor, StencilRef,
             SetPipeline, Barrier, Heaps, ComputeTable, GraphicsTable, ComputeConstant,
@@ -198,7 +201,7 @@ impl Entry {
             RegisterPagePool, CreatePipeline, CreateCbv, CreateSrv, CreateUav, CreateRtv, CreateDsv,
             CreateSampler, CreateSamplerX, CreatePlacedSrv, CreatePlacedUav, CopyDescriptorsSimple,
             CopyDescriptors, FenceSignal, UnregisterPagePool, ViewEntry, ViewShape, ViewForget,
-            PipelineBuilder, RtasBuild, RtasCopy,
+            PipelineBuilder, RtasBuild, RtasCopy, SetQuadSampleMask,
         ];
         ALL.into_iter().find(|e| *e as u16 == n)
     }

@@ -214,6 +214,14 @@ pub fn make_with_gpl(
             uses.interlock |= u.interlock;
             uses.subgroups |= u.subgroups;
             uses.writes_sample_mask |= u.writes_sample_mask && *stage == vk::ShaderStageFlags::FRAGMENT;
+            // INVARIANT (#215): after the scan above, so the prologue's own SampleMask output does not
+            // read as the title's (it would turn alpha to coverage off). The title's 2x2 quad sample
+            // mask is read from the push block's last words (`spv_pass/quadmask.rs`), one variant per
+            // sample count, none per mask value; pushed all ones when the setting is off.
+            if *stage == vk::ShaderStageFlags::FRAGMENT
+                && let Some(g) = job.gfx.as_ref() {
+                    crate::spv_pass::quadmask::apply(&mut code, g.g.samples.max(1));
+                }
             match dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None) {
                 Ok(m) => modules.push(m),
                 Err(e) => {

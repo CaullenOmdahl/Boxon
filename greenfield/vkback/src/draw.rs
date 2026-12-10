@@ -465,6 +465,11 @@ impl crate::VulkanBackend {
             // The words as bytes, in place (little-endian host).
             let bytes = std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 4);
             self.vk.cmd_push_constants(cb, layout, vk::ShaderStageFlags::ALL, 0, bytes);
+            // INVARIANT (#215): every graphics draw pushes the 2x2 quad sample mask (the push block's
+            // last two words, read by the pixel shader prologue of `spv_pass/quadmask.rs`), the same
+            // on the serial and the parallel path (`execworker/draw.rs`). Unpushed words are undefined.
+            let quad = crate::spv_pass::quadmask::push_bytes(self.rec.quad_sample_mask, crate::config_overlay::quad_sample_fades());
+            self.vk.cmd_push_constants(cb, layout, vk::ShaderStageFlags::ALL, crate::spv_pass::quadmask::PUSH_OFFSET, &quad);
             self.pipes.pstate.pipeline = id;
             let vrs = crate::dev::vrs::draw_rate(self.rec.shading_rate, self.rec.shading_rate_image, &self.d.vrs, crate::config_overlay::vrs_mode(), pass_vrs);
             self.rec.list_state.record(&self.vk, cb, self.pipes.pipelines.get(&id).and_then(|p| p.graphics.as_deref()), topo, call_kind_mesh, vp, sc, vrs, &mut self.pipes.pstate);

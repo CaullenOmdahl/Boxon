@@ -66,6 +66,10 @@ pub struct ListRec {
     /// That image resolved to its `R8_UINT` attachment view by the recorder (serial: `set_shading_rate_image`;
     /// parallel: Stage 1 `PreVrsImage`); `None` when no image is bound or the device cannot use it.
     pub vrs_att: Option<crate::dev::vrs::VrsAtt>,
+    /// `OMSetSampleMaskX`: the 2x2 quad sample mask (four 16-bit pixel lanes, #215). All ones after a
+    /// reset: every sample of every pixel, which the draw reads through
+    /// [`crate::spv_pass::quadmask::push_words`].
+    pub quad_sample_mask: u64,
 }
 
 impl ListRec {
@@ -95,6 +99,7 @@ impl ListRec {
             shading_rate: (0, 0, 0),
             shading_rate_image: 0,
             vrs_att: None,
+            quad_sample_mask: u64::MAX,
         }
     }
 
@@ -272,6 +277,9 @@ impl ListRec {
         self.shading_rate = (0, 0, 0);
         self.shading_rate_image = 0;
         self.vrs_att = None;
+        // INVARIANT (#215): a Reset returns the quad sample mask to all ones, as the guest's
+        // `State::reset` does (it records only changes from the list's current mask).
+        self.quad_sample_mask = u64::MAX;
         self.cur_pipeline = pipeline;
     }
 }
@@ -303,6 +311,7 @@ mod tests {
         r.shading_rate = (4, 1, 2);
         r.shading_rate_image = 0x77;
         r.vrs_att = Some(crate::dev::vrs::VrsAtt { view: ash::vk::ImageView::null(), ext: ash::vk::Extent2D { width: 4, height: 4 } });
+        r.quad_sample_mask = 0xffff_0000;
         r.reset(9);
         let f = ListRec::new();
         assert_eq!(r.cur_pipeline, 9);
@@ -311,6 +320,7 @@ mod tests {
         assert_eq!(r.topology, f.topology);
         // INVARIANT (#214): a reset list has no shading rate and no image left from the last one.
         assert!(r.shading_rate == (0, 0, 0) && r.shading_rate_image == 0 && r.vrs_att.is_none());
+        assert_eq!(r.quad_sample_mask, u64::MAX, "a reset list is all ones (#215)");
         assert!(r.vertex_views.iter().all(Option::is_none) && r.index_view.is_none() && r.counted_threads.is_none());
         assert_eq!(format!("{:?}", r.list_state), format!("{:?}", f.list_state));
     }

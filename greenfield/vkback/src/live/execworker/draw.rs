@@ -231,6 +231,15 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
             at,
             len,
         });
+        // INVARIANT (#215): as `draw.rs`: every graphics draw pushes the quad sample mask words.
+        let quad = crate::spv_pass::quadmask::push_bytes(self.rec.quad_sample_mask, crate::config_overlay::quad_sample_fades());
+        self.cur_tape().push_bytes(&quad, |at, len| Op::Push {
+            layout,
+            stages: vk::ShaderStageFlags::ALL,
+            offset: crate::spv_pass::quadmask::PUSH_OFFSET,
+            at,
+            len,
+        });
         self.out.pstate.pipeline = id;
         let cb = self.local_cb;
         let vrs = crate::dev::vrs::draw_rate(self.rec.shading_rate, self.rec.shading_rate_image, &self.snap.vrs, crate::config_overlay::vrs_mode(), pass_vrs);
