@@ -73,7 +73,50 @@ impl RuntimeProbe {
         {
             searched_boxon.push(explicit.to_path_buf());
             if explicit.is_file() {
-                explicit.to_path_buf()
+                #[cfg(unix)]
+                {
+                    let is_exe = explicit
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+                    if !is_exe {
+                        // INVARIANT: On Unix, launching console titles requires the Windows
+                        // `boxon-release.exe` / `boxon.exe` runtime under Wine/Proton (native
+                        // Linux `boxon` bails with "running target binaries requires Windows").
+                        // If a user points Runtime Path at `/usr/bin/boxon` or `<tarball>/bin/boxon`,
+                        // auto-resolve the sibling `../lib/boxon/boxon-release.exe` when present,
+                        // otherwise fail with an actionable message instead of running the Linux CLI.
+                        let win_names = preferred_win_names(diagnostic);
+                        let mut fallback_dirs = Vec::new();
+                        if let Some(dir) = explicit.parent() {
+                            fallback_dirs.push(dir.to_path_buf());
+                            if let Some(parent) = dir.parent() {
+                                fallback_dirs.push(parent.join("lib/boxon"));
+                                fallback_dirs.push(parent.join("lib64/boxon"));
+                            }
+                        }
+                        if let Some(resolved) =
+                            find_boxon_in_dirs(&fallback_dirs, win_names, &mut searched_boxon)
+                        {
+                            resolved
+                        } else {
+                            return Err(RuntimeError::MissingRuntime {
+                                component: "boxon.exe".to_owned(),
+                                searched: searched_boxon,
+                                hint: format!(
+                                    "`{}` is the native Linux CLI binary, not the Windows runtime. Clear Runtime Path in Settings -> Developer options to auto-detect `boxon-release.exe`, or select `/usr/lib/boxon/boxon-release.exe`.",
+                                    explicit.display()
+                                ),
+                            });
+                        }
+                    } else {
+                        explicit.to_path_buf()
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    explicit.to_path_buf()
+                }
             } else {
                 return Err(RuntimeError::MissingRuntime {
                     component: "boxon".to_owned(),
@@ -399,6 +442,70 @@ fn find_vk_store(boxon_bin: &Path) -> Option<PathBuf> {
     find_in_path(&[bin_name], &mut searched)
 }
 
+fn resolve_wine_prefix_path() -> PathBuf {
+    if let Some(xdg_data) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(xdg_data).join("boxon/wine-prefix");
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(home).join(".local/share/boxon/wine-prefix");
+    }
+    PathBuf::from("/tmp/boxon-wine-prefix")
+}
+
+/// Builds `WINEDLLPATH` so Wine/Proton can locate Boxon's builtin stub DLL (`boxon_vkback.dll`
+/// and `x86_64-unix/boxon_vkback.so`) for universal `MemoryWineLoadUnixLib` (class 1000) fallback.
+fn build_winedllpath(boxon_bin: &Path, umem_so: Option<&Path>) -> Option<String> {
+    let mut dirs = Vec::new();
+    for base in [boxon_bin.parent(), umem_so.and_then(Path::parent)]
+        .into_iter()
+        .flatten()
+    {
+        let wine_dir = base.join("wine");
+        if wine_dir.is_dir() && !dirs.contains(&wine_dir) {
+            dirs.push(wine_dir);
+        }
+    }
+    #[cfg(unix)]
+    for sys in ["/usr/lib/boxon/wine", "/usr/local/lib/boxon/wine"] {
+        let p = PathBuf::from(sys);
+        if p.is_dir() && !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+    if dirs.is_empty() {
+        return None;
+    }
+    let mut joined: Vec<String> = dirs.into_iter().map(|d| d.display().to_string()).collect();
+    if let Some(existing) = std::env::var_os("WINEDLLPATH").filter(|v| !v.is_empty()) {
+        joined.push(existing.to_string_lossy().into_owned());
+    }
+    Some(joined.join(":"))
+}
+
+/// Detects fatal runtime panics or Wine unix-bridge load failures that Proton can mask behind exit code 0.
+fn detect_fatal_session_output(stdout: &str, stderr: &str) -> Option<String> {
+    for stream in [stderr, stdout] {
+        for line in stream.lines() {
+            let trimmed = line.trim();
+            if trimmed.contains("vkback: the unix library did not load") {
+                return Some(
+                    "Vulkan Wine bridge failed to load (`libvkback_unix.so`). Ensure Wine/Proton and `boxon_vkback.dll` are installed."
+                        .to_owned(),
+                );
+            }
+            if trimmed.contains("thread caused non-unwinding panic. aborting.")
+                || trimmed.contains("panic in a function that cannot unwind")
+            {
+                return Some("Boxon runtime aborted unexpectedly (check Live session log).".to_owned());
+            }
+            if trimmed.starts_with("Boxon: unhandled exception") {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
 fn resolve_compat_data_path() -> PathBuf {
     if let Some(val) = std::env::var_os("STEAM_COMPAT_DATA_PATH").filter(|v| !v.is_empty()) {
         return PathBuf::from(val);
@@ -450,18 +557,25 @@ fn resolve_compat_client_path(runner: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-fn find_sibling_boxon(names: &[&str], searched: &mut Vec<PathBuf>) -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
+fn sibling_search_dirs(exe: &Path) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(dir) = exe.parent() {
         dirs.push(dir.to_path_buf());
         if let Some(parent) = dir.parent() {
-            let sibling_bin = parent.join("bin");
-            if sibling_bin.is_dir() {
-                dirs.push(sibling_bin);
+            for rel in ["bin", "lib/boxon", "lib64/boxon"] {
+                let candidate = parent.join(rel);
+                if candidate.is_dir() && !dirs.contains(&candidate) {
+                    dirs.push(candidate);
+                }
             }
         }
     }
+    dirs
+}
+
+fn find_sibling_boxon(names: &[&str], searched: &mut Vec<PathBuf>) -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dirs = sibling_search_dirs(&exe);
     find_boxon_in_dirs(&dirs, names, searched)
 }
 
@@ -964,6 +1078,21 @@ impl LaunchPlan {
                     env.push(("WINE_UPSCALER_REPLACE".to_owned(), "0".to_owned()));
                 }
                 env.push(("SteamAppId".to_owned(), "0".to_owned()));
+            } else {
+                // INVARIANT: For stock system `wine`, isolate Boxon into its own prefix and
+                // disable Mono/Gecko installer popups so first-time launch never stalls.
+                if std::env::var_os("WINEPREFIX").is_none() {
+                    env.push((
+                        "WINEPREFIX".to_owned(),
+                        resolve_wine_prefix_path().display().to_string(),
+                    ));
+                }
+                if std::env::var_os("WINEDLLOVERRIDES").is_none() {
+                    env.push(("WINEDLLOVERRIDES".to_owned(), "mscoree,mshtml=".to_owned()));
+                }
+            }
+            if let Some(dll_path) = build_winedllpath(&runtime.boxon_bin, runtime.umem_so.as_deref()) {
+                env.push(("WINEDLLPATH".to_owned(), dll_path));
             }
             if std::env::var_os("BOXON_VKBACK").is_none() {
                 env.push(("BOXON_VKBACK".to_owned(), "2".to_owned()));
@@ -1392,7 +1521,13 @@ where
     }
 
     let status = match exit_status {
-        Some(Ok(st)) if st.success() => LaunchStatus::Exited(0),
+        Some(Ok(st)) if st.success() => {
+            if let Some(reason) = detect_fatal_session_output(&stdout, &stderr) {
+                LaunchStatus::Failed(reason)
+            } else {
+                LaunchStatus::Exited(0)
+            }
+        }
         Some(Ok(st)) => {
             let code = st.code().unwrap_or(-1);
             let detail = stderr.trim();
@@ -1892,9 +2027,11 @@ mod tests {
 
         #[cfg(not(windows))]
         {
-            let existing = std::env::current_exe().unwrap();
+            let tmp = tempfile::tempdir().unwrap();
+            let fake_exe = tmp.path().join("boxon-release.exe");
+            std::fs::write(&fake_exe, b"MZ").unwrap();
             let bogus_wine = PathBuf::from("/nonexistent-wine-dir-check/proton");
-            let werr = RuntimeProbe::find_runtime(Some(&existing), Some(&bogus_wine))
+            let werr = RuntimeProbe::find_runtime(Some(&fake_exe), Some(&bogus_wine))
                 .expect_err("expected missing Wine/Proton error");
             let wmsg = werr.to_string();
             assert!(
@@ -2209,5 +2346,67 @@ INVALID_LINE
                 PathBuf::from("/usr/local/lib/boxon"),
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn portable_tarball_sibling_lib_boxon_and_non_exe_override_guard() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        let lib_dir = tmp.path().join("lib/boxon");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        let gui = bin_dir.join("boxon-gui");
+        let cli = bin_dir.join("boxon");
+        let win_exe = lib_dir.join("boxon-release.exe");
+        std::fs::write(&gui, b"elf").unwrap();
+        std::fs::write(&cli, b"elf").unwrap();
+        std::fs::write(&win_exe, b"MZ").unwrap();
+
+        let dirs = sibling_search_dirs(&gui);
+        assert!(dirs.contains(&lib_dir), "expected {lib_dir:?} in {dirs:?}");
+        let mut searched = Vec::new();
+        assert_eq!(
+            find_boxon_in_dirs(&dirs, preferred_win_names(false), &mut searched),
+            Some(win_exe.clone())
+        );
+
+        // Pointing override_boxon at `<tarball>/bin/boxon` auto-resolves sibling `lib/boxon/boxon-release.exe`.
+        let fake_wine = bin_dir.join("wine");
+        std::fs::write(&fake_wine, b"#!/bin/sh").unwrap();
+        let rt = RuntimeProbe::find_runtime(Some(&cli), Some(&fake_wine)).unwrap();
+        assert_eq!(rt.boxon_bin, win_exe);
+
+        // Pointing override_boxon at an isolated non-.exe without sibling .exe returns an actionable error.
+        let lonely_tmp = tempfile::tempdir().unwrap();
+        let lonely = lonely_tmp.path().join("isolated/boxon");
+        std::fs::create_dir_all(lonely.parent().unwrap()).unwrap();
+        std::fs::write(&lonely, b"elf").unwrap();
+        let err = RuntimeProbe::find_runtime(Some(&lonely), Some(&fake_wine))
+            .expect_err("non-.exe without sibling .exe must fail");
+        assert!(
+            err.to_string().contains("native Linux CLI binary"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn detect_fatal_session_output_catches_masked_proton_aborts() {
+        assert!(detect_fatal_session_output("ok\n", "").is_none());
+        assert!(detect_fatal_session_output(
+            "",
+            "thread caused non-unwinding panic. aborting.\n"
+        )
+        .is_some());
+        assert!(detect_fatal_session_output(
+            "WARN unixgate: vkback: the unix library did not load status=0xc0000003\n",
+            ""
+        )
+        .is_some());
+        assert!(detect_fatal_session_output(
+            "Boxon: unhandled exception 0xc0000005 at foo+0x1\n",
+            ""
+        )
+        .is_some());
     }
 }

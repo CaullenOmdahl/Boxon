@@ -365,9 +365,24 @@ fn resolve_host_path(p: PathBuf) -> PathBuf {
 
 fn tool_candidates(xdg_data_home: Option<&Path>, home: Option<&Path>) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    #[cfg(windows)]
+    // INVARIANT: Search `BOXON_BIN_DIR`, `BOXON_UMEM_SO`'s parent, and `current_exe().parent()`
+    // before cache/system fallbacks so portable tarballs (`lib/boxon/`) and dev builds always
+    // locate sibling `translate-dir` and `rect-gs` without requiring `/usr/lib/boxon`.
+    if let Some(bin_dir) = std::env::var_os("BOXON_BIN_DIR").filter(|v| !v.is_empty()) {
+        dirs.push(resolve_host_path(PathBuf::from(bin_dir)));
+    }
+    #[cfg(unix)]
+    if let Some(umem_so) = std::env::var_os("BOXON_UMEM_SO").filter(|v| !v.is_empty()) {
+        let p = resolve_host_path(PathBuf::from(umem_so));
+        if let Some(dir) = p.parent()
+            && !dirs.contains(&dir.to_path_buf())
+        {
+            dirs.push(dir.to_path_buf());
+        }
+    }
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
+        && !dirs.contains(&dir.to_path_buf())
     {
         dirs.push(dir.to_path_buf());
     }
