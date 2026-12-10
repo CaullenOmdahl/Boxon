@@ -485,7 +485,7 @@ impl Memory {
     /// for the bind timeline and the reader timelines current *now*. Returns without waiting for
     /// the copy.
     ///
-    /// INVARIANT (#235): the caller keeps the renderer quiescent (`MigratePauseGuard`) across this
+    /// INVARIANT (#235): the caller keeps the renderer quiescent (the `OP_UMEM_MIGRATE` pause) across this
     /// call so those timeline values include every submitted GPU write, and `vkQueueSubmit` on the
     /// DMA queue (the renderer's own queue when the device has no transfer-only family) is
     /// externally synchronised. Nothing in the batch is rebound or retired until
@@ -563,8 +563,9 @@ impl Memory {
                 self.commit_batch(to, &plan, &slices, &pool_targets, &dest_plan)
             }
             Err(e) => {
-                // The copy may still be running: its command pool and fence are leaked, not reset.
-                std::mem::forget(dma);
+                // The copy may still be running: its command pool and fence are leaked (`DmaState` has
+                // no `Drop`), neither reset nor reused.
+                let _ = dma;
                 self.rollback_dest(&slices, &dest_plan);
                 Err(e.into())
             }
