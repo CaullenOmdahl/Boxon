@@ -342,6 +342,7 @@ impl OpenList {
             Entry::GraphicsConstant
             | Entry::ComputeConstant | Entry::GraphicsView | Entry::ComputeView
             | Entry::StencilRef | Entry::DepthBounds | Entry::BlendFactor | Entry::IndexBuffer
+            | Entry::SetQuadSampleMask
             | Entry::VertexBuffers | Entry::Viewports | Entry::Scissors | Entry::ListResetX
             | Entry::CopyResourceX | Entry::CopyTextureRegionX
             | Entry::WaitValue | Entry::WaitValue64

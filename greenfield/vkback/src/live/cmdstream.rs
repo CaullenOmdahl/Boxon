@@ -415,6 +415,7 @@ pub(super) trait FastCmdVisitor {
     fn dispatch_mesh_x(&mut self, groups: u32, a: u64, b: u64, c: u64);
     fn set_shading_rate(&mut self, rate: u32, comb0: u32, comb1: u32);
     fn set_shading_rate_image(&mut self, resource: u64);
+    fn set_quad_sample_mask(&mut self, mask: u64);
     fn execute_indirect(&mut self, sig: u64, max: u32, args: u64, off: u64, cnt: u64, coff: u64);
     fn set_pipeline(&mut self, p: u64);
     fn set_root_table(&mut self, stage: Stage, slot: u32, handle: u64);
@@ -519,6 +520,7 @@ pub(super) fn dispatch_wire_entry<V: FastCmdVisitor>(v: &mut V, e: Entry, args: 
         Entry::DispatchMeshX => v.dispatch_mesh_x(a.u32(), a.u64(), a.u64(), a.u64()),
         Entry::SetShadingRate => v.set_shading_rate(a.u32(), a.u32(), a.u32()),
         Entry::SetShadingRateImage => v.set_shading_rate_image(a.u64()),
+        Entry::SetQuadSampleMask => v.set_quad_sample_mask(a.u64()),
         Entry::ExecuteIndirect => {
             v.execute_indirect(a.u64(), a.u32(), a.u64(), a.u64(), a.u64(), a.u64());
         }
@@ -755,6 +757,10 @@ impl<S: CmdSink> FastCmdVisitor for CmdSinkAdapter<'_, S> {
     #[inline]
     fn set_shading_rate_image(&mut self, resource: u64) {
         self.sink.be_mut().set_shading_rate_image(resource);
+    }
+    #[inline]
+    fn set_quad_sample_mask(&mut self, mask: u64) {
+        self.sink.be_mut().set_quad_sample_mask(mask);
     }
     #[inline]
     fn execute_indirect(&mut self, sig: u64, max: u32, args: u64, off: u64, cnt: u64, coff: u64) {
@@ -1033,6 +1039,7 @@ pub(super) fn replay_decoded_call<S: CmdSink>(
         Call::Scissors(r) => sink.be_mut().set_scissors(&r),
         Call::BlendFactor(f) => sink.be_mut().set_blend_factor(f),
         Call::StencilRef(r) => sink.be_mut().set_stencil_ref(r),
+        Call::SetQuadSampleMask(m) => sink.be_mut().set_quad_sample_mask(m),
         Call::SetPipeline(p) => {
             sink.obj(p, seq);
             sink.be_mut().set_pipeline(p);
@@ -1731,6 +1738,7 @@ mod tests {
         uav_rects: usize,
         shading_rate: (u32, u32, u32),
         shading_rate_image: u64,
+        quad_sample_mask: u64,
     }
 
     impl FastCmdVisitor for WorkerModeMockVisitor {
@@ -1751,6 +1759,9 @@ mod tests {
         }
         fn set_shading_rate_image(&mut self, resource: u64) {
             self.shading_rate_image = resource;
+        }
+        fn set_quad_sample_mask(&mut self, mask: u64) {
+            self.quad_sample_mask = mask;
         }
         fn execute_indirect(&mut self, _: u64, _: u32, _: u64, _: u64, _: u64, _: u64) {}
         fn set_pipeline(&mut self, _: u64) {}
@@ -1884,6 +1895,19 @@ mod tests {
         let image = 0x1234u64.to_le_bytes();
         assert!(dispatch_wire_entry(&mut v, Entry::SetShadingRateImage, &image));
         assert_eq!(v.shading_rate_image, 0x1234);
+    }
+
+    /// `SetQuadSampleMask` (#215): the wire entry reaches the visitor, and the decoded `Call` (the
+    /// path a cut list replays) says the same.
+    #[test]
+    fn decodes_quad_sample_mask_on_the_wire_and_as_a_call() {
+        let mut v = WorkerModeMockVisitor::default();
+        let mask = 0xffff_0000_0000_ffffu64;
+        assert!(dispatch_wire_entry(&mut v, Entry::SetQuadSampleMask, &mask.to_le_bytes()));
+        assert_eq!(v.quad_sample_mask, mask);
+        let bytes = mask.to_le_bytes();
+        let rec = frame::decode::decode_call(Entry::SetQuadSampleMask as u16, 0x10, &bytes).unwrap();
+        assert_eq!(rec.call, Call::SetQuadSampleMask(mask));
     }
 
 }

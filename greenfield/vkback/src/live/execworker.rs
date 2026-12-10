@@ -762,6 +762,10 @@ impl super::super::cmdstream::FastCmdVisitor for WorkerVisitor<'_, '_, '_> {
         self.w.rec.shading_rate_image = resource;
     }
     #[inline]
+    fn set_quad_sample_mask(&mut self, mask: u64) {
+        self.w.rec.quad_sample_mask = mask;
+    }
+    #[inline]
     fn execute_indirect(&mut self, sig: u64, max: u32, args: u64, off: u64, cnt: u64, coff: u64) {
         self.w.execute_indirect(sig, max, args, off, cnt, coff);
     }

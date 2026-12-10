@@ -63,6 +63,10 @@ pub struct ListRec {
     pub shading_rate: (u32, u32, u32),
     /// `RSSetShadingRateImage`: the shading-rate image object (0: none).
     pub shading_rate_image: u64,
+    /// `OMSetSampleMaskX`: the 2x2 quad sample mask (four 16-bit pixel lanes, #215). All ones after a
+    /// reset: every sample of every pixel, which the draw reads through
+    /// [`crate::spv_pass::quadmask::push_words`].
+    pub quad_sample_mask: u64,
 }
 
 impl ListRec {
@@ -91,6 +95,7 @@ impl ListRec {
             counted_threads: None,
             shading_rate: (0, 0, 0),
             shading_rate_image: 0,
+            quad_sample_mask: u64::MAX,
         }
     }
 
@@ -263,6 +268,9 @@ impl ListRec {
         self.topology = DEFAULT_TOPOLOGY;
         self.list_state = Default::default();
         self.counted_threads = None;
+        // INVARIANT (#215): a Reset returns the quad sample mask to all ones, as the guest's
+        // `State::reset` does (it records only changes from the list's current mask).
+        self.quad_sample_mask = u64::MAX;
         self.cur_pipeline = pipeline;
     }
 }
@@ -291,12 +299,14 @@ mod tests {
         r.vertex_views[3] = Some(frame::d3d::VertexView { address: 0x1000, size: 64, stride: 16 });
         r.index_view = Some(frame::d3d::IndexView { address: 0x2000, size: 64, format: 57 });
         r.counted_threads = Some([1, 2, 3]);
+        r.quad_sample_mask = 0xffff_0000;
         r.reset(9);
         let f = ListRec::new();
         assert_eq!(r.cur_pipeline, 9);
         assert!(r.bound_heaps.is_empty() && r.iter_root_consts().is_empty() && r.iter_root_tables().is_empty() && r.iter_root_views().is_empty());
         assert!(r.targets.is_empty() && r.depth_target.is_none() && r.viewports.is_empty() && r.scissors.is_empty());
         assert_eq!(r.topology, f.topology);
+        assert_eq!(r.quad_sample_mask, u64::MAX, "a reset list is all ones (#215)");
         assert!(r.vertex_views.iter().all(Option::is_none) && r.index_view.is_none() && r.counted_threads.is_none());
         assert_eq!(format!("{:?}", r.list_state), format!("{:?}", f.list_state));
     }
