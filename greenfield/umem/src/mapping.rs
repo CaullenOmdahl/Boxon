@@ -753,11 +753,25 @@ impl Memory {
 
     /// Reads `out.len()` bytes at title address `at` from the memory behind umem's mappings, whether the
     /// range is mapped for the CPU or not (a GPU-only view, [`Self::pool_view_gpu_only`], has no CPU
-    /// mapping). Each piece through a temporary read-only mapping of its chunk, under the state lock: for
-    /// the few reads where reading the address itself failed (vkback selfread.rs `peek_small`, GPU wait
-    /// values the GPU writes into GPU-only pages). Err if any byte is not in one of umem's mappings.
+    /// mapping): for the reads where reading the address itself fails or is too slow (vkback
+    /// selfread.rs `peek_small`, GPU wait values the GPU writes into GPU-only pages, TLAS instance
+    /// descriptors in `rtas::live_build`). Err if any byte is not in one of umem's mappings.
+    ///
+    /// INVARIANT (#234): the state lock is held only to look the pieces up. When no operation has the
+    /// range claimed, the range and its chunks are claimed (`State::claim`: unmaps wait on
+    /// `range_free`, pool releases and migrations on `chunks_free`, so the backing cannot be retired
+    /// or moved) and the copy — slow write-combined reads of VRAM-backed chunks, 22-78 ms per 60
+    /// frames for TLAS instances — runs with the lock released. A range some operation is changing
+    /// right now is read under the lock as before: never wait here, the claimant may itself be waiting
+    /// on the renderer (`MigratePauseGuard`).
     pub fn read_backing(&self, at: usize, out: &mut [u8]) -> Result<()> {
-        let st = self.lock_state();
+        if out.is_empty() {
+            return Ok(());
+        }
+        let end = at.checked_add(out.len()).ok_or(Error::Invalid("read_backing: range wraps"))?;
+        let mut st = self.lock_state();
+        let mut pieces: Vec<(os::OsHandle, u64, usize, usize)> = Vec::new();
+        let mut chunks: Vec<u32> = Vec::new();
         let mut done = 0;
         while done < out.len() {
             let a = at + done;
@@ -766,11 +780,30 @@ impl Memory {
             };
             let n = (out.len() - done).min(ms + m.len as usize - a);
             let off = m.chunk_off + (a - ms) as u64;
-            let handle = &st.chunks[&m.chunk].handle;
-            unsafe { os::read_backing(handle, off, &mut out[done..done + n])? };
+            pieces.push((st.chunks[&m.chunk].handle.clone(), off, done, n));
+            chunks.push(m.chunk);
             done += n;
         }
-        Ok(())
+        if !st.range_free(at, end) {
+            for (handle, off, s, n) in &pieces {
+                unsafe { os::read_backing(handle, *off, &mut out[*s..*s + *n])? };
+            }
+            return Ok(());
+        }
+        chunks.sort_unstable();
+        chunks.dedup();
+        let claim = st.claim(vec![(at, end)], chunks);
+        drop(st);
+        let mut res = Ok(());
+        for (handle, off, s, n) in &pieces {
+            if let Err(e) = unsafe { os::read_backing(handle, *off, &mut out[*s..*s + *n]) } {
+                res = Err(e);
+                break;
+            }
+        }
+        let mut st = self.lock_state();
+        self.unclaim(&mut st, claim);
+        res
     }
 
     /// Runs deferred `set_runs_before` updates in descending address order so rising multi-piece

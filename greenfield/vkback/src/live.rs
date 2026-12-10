@@ -309,6 +309,12 @@ impl Live {
         let m2 = meta.clone();
         be.set_texture_provider(Box::new(move |k| provide(&m2, k)));
         be.live = true;
+        // #234: the TLAS instance ring is made here, not at the first TLAS build (live_slab.rs).
+        if be.accel_fn.is_some() && crate::rtas::hw_rt_enabled() {
+            if let Err(e) = be.rtas.live.prewarm_inst_ring(&be.d) {
+                be.note("TLAS instance ring not made at start (made at the first build)", || e);
+            }
+        }
         if crate::envc!("VKB_MARKS").is_err() {
             be.marks_on = false;
         }
