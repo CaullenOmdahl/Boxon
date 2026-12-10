@@ -391,7 +391,11 @@ fn drain_pending_demotions() {
         return;
     };
     let Some(c) = client() else { return };
-    const DEMOTE_CAP: usize = 16;
+    // INVARIANT (#232): one drain takes a whole planner scan (vkback `demote::MAX_BATCH_RANGES`,
+    // 32 ranges; a scan starts only once the queue is empty). Each drain pays one wait for the
+    // GPU's in-flight frame in its first DMA copy (measured 27-74 ms); at 16 a 21-range scan paid
+    // it twice, in two separate title stalls.
+    const DEMOTE_CAP: usize = 32;
     const DEMOTE_VRAM_COMPACT_FLAG: u64 = 1u64 << 63;
     let mut demote_pairs = [0u64; 2 * DEMOTE_CAP];
     let mut dcall = Call::default();

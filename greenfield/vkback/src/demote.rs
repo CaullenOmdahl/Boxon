@@ -906,6 +906,7 @@ impl VulkanBackend {
                 }
             }
         }
+        crate::lat::ev("demoteq", added_bytes, scan.queued.len() as u64);
         log(&format!(
             "vram demote: chunks total={total_chunks} ({total_mb} MB, umem_held={held_mb} MB) tex_overlap={} MB direct_pin={} MB view_addr={} MB d3d_buf={} MB target={} MB gpu_written={} MB untouched_buf={} MB eligible={} ({} MB) compact_elig={} queued={} (compact={}, {} MB) dropped_linear={dropped_linear}",
             scan.tex_overlap_bytes >> 20,
