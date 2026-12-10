@@ -369,7 +369,7 @@ fn hand_over(mut b: std::sync::MutexGuard<'_, Vec<u8>>, queue: bool) {
         t.0.push_back((batch, queue));
     }
     drop(b);
-    let _sending = lock_counted(&SENDING, 2);
+    let sending = lock_counted(&SENDING, 2);
     loop {
         let next = TAKEN.lock().unwrap_or_else(|e| e.into_inner()).0.pop_front();
         let Some((mut batch, queue)) = next else { break };
@@ -379,6 +379,80 @@ fn hand_over(mut b: std::sync::MutexGuard<'_, Vec<u8>>, queue: bool) {
             t.1.push(batch);
         }
     }
+    drop(sending);
+    drain_pending_demotions();
+}
+
+/// Drains pending clean placed-texture VRAM demotion and chunk-compaction batches (`#194`) outside
+/// [`SENDING`] with strict lock ordering `MigratePauseGuard -> title_memory_remapping()`.
+fn drain_pending_demotions() {
+    static DEMOTING: Mutex<()> = Mutex::new(());
+    let Ok(_demote_lock) = DEMOTING.try_lock() else {
+        return;
+    };
+    let Some(c) = client() else { return };
+    const DEMOTE_CAP: usize = 16;
+    const DEMOTE_VRAM_COMPACT_FLAG: u64 = 1u64 << 63;
+    let mut demote_pairs = [0u64; 2 * DEMOTE_CAP];
+    let mut dcall = Call::default();
+    dcall.a[0] = demote_pairs.as_mut_ptr() as u64;
+    dcall.a[1] = DEMOTE_CAP as u64;
+    let dst = unsafe {
+        crate::unixgate::dispatch(c.dispatch, c.funcs, OP_LIVE_DEMOTE_TAKE, (&raw mut dcall).cast())
+    };
+    if dst != 0 || dcall.ret <= 0 {
+        return;
+    }
+    let count = (dcall.ret as usize).min(DEMOTE_CAP);
+
+    // INVARIANT (#194): Quiesce `vkback-live` (`OP_UMEM_MIGRATE` mode 2) *before* acquiring
+    // `title_memory_remapping()` (`MAPPING.write()`) so `vkback-remaps` (`apply_page_mappings`)
+    // never deadlocks on `MAPPING.write()` while `vkback-live` waits in `maporder::wait_done`.
+    struct UnixPauseGuard<'a> {
+        c: &'a Client,
+        held: bool,
+    }
+    impl Drop for UnixPauseGuard<'_> {
+        fn drop(&mut self) {
+            if self.held {
+                let mut rcall = Call::default();
+                rcall.a[0] = 1;
+                rcall.a[2] = 3;
+                let _ = unsafe {
+                    crate::unixgate::dispatch(self.c.dispatch, self.c.funcs, OP_UMEM_MIGRATE, (&raw mut rcall).cast())
+                };
+            }
+        }
+    }
+    let mut pcall = Call::default();
+    pcall.a[2] = 2;
+    let pst = unsafe {
+        crate::unixgate::dispatch(c.dispatch, c.funcs, OP_UMEM_MIGRATE, (&raw mut pcall).cast())
+    };
+    let _unix_pause = UnixPauseGuard {
+        c,
+        held: pst == 0 && pcall.ret > 0,
+    };
+
+    let _changing = crate::watch::title_memory_remapping();
+    let mut saved_blocks = Vec::new();
+    for i in 0..count {
+        let s = demote_pairs[2 * i];
+        let l = demote_pairs[2 * i + 1] & !DEMOTE_VRAM_COMPACT_FLAG;
+        saved_blocks.extend(crate::watch::migrate_freeze(s as usize, l as usize));
+    }
+    for i in 0..count {
+        let raw_l = demote_pairs[2 * i + 1];
+        let mut mcall = Call::default();
+        mcall.a[0] = demote_pairs[2 * i];
+        mcall.a[1] = raw_l & !DEMOTE_VRAM_COMPACT_FLAG;
+        mcall.a[2] = u64::from((raw_l & DEMOTE_VRAM_COMPACT_FLAG) != 0);
+        mcall.a[3] = 1;
+        let _ = unsafe {
+            crate::unixgate::dispatch(c.dispatch, c.funcs, OP_UMEM_MIGRATE, (&raw mut mcall).cast())
+        };
+    }
+    crate::watch::migrate_unfreeze(&saved_blocks);
 }
 
 /// Texture writes for vkback (`crate::watch` live guards): takes the ranges vkback wants guarded,
@@ -402,37 +476,6 @@ fn written_first(c: &Client, b: &mut Vec<u8>, take_written: bool) {
         if n < CAP {
             break;
         }
-    }
-    // Drain any clean placed-texture VRAM demotion / chunk-compaction batches (#194) inside an active VEH freeze.
-    const DEMOTE_CAP: usize = 16;
-    const DEMOTE_VRAM_COMPACT_FLAG: u64 = 1u64 << 63;
-    let mut demote_pairs = [0u64; 2 * DEMOTE_CAP];
-    let mut dcall = Call::default();
-    dcall.a[0] = demote_pairs.as_mut_ptr() as u64;
-    dcall.a[1] = DEMOTE_CAP as u64;
-    let dst = unsafe {
-        crate::unixgate::dispatch(c.dispatch, c.funcs, OP_LIVE_DEMOTE_TAKE, (&raw mut dcall).cast())
-    };
-    if dst == 0 && dcall.ret > 0 {
-        let count = (dcall.ret as usize).min(DEMOTE_CAP);
-        let _changing = crate::watch::title_memory_remapping();
-        let mut saved_blocks = Vec::new();
-        for i in 0..count {
-            let s = demote_pairs[2 * i];
-            let l = demote_pairs[2 * i + 1] & !DEMOTE_VRAM_COMPACT_FLAG;
-            saved_blocks.extend(crate::watch::migrate_freeze(s as usize, l as usize));
-        }
-        for i in 0..count {
-            let raw_l = demote_pairs[2 * i + 1];
-            let mut mcall = Call::default();
-            mcall.a[0] = demote_pairs[2 * i];
-            mcall.a[1] = raw_l & !DEMOTE_VRAM_COMPACT_FLAG;
-            mcall.a[2] = u64::from((raw_l & DEMOTE_VRAM_COMPACT_FLAG) != 0);
-            let _ = unsafe {
-                crate::unixgate::dispatch(c.dispatch, c.funcs, OP_UMEM_MIGRATE, (&raw mut mcall).cast())
-            };
-        }
-        crate::watch::migrate_unfreeze(&saved_blocks);
     }
     if !take_written {
         return;

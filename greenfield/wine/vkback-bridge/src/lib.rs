@@ -201,6 +201,45 @@ impl Drop for LiveActiveGuard {
     }
 }
 
+/// Acquires a renderer quiescence hold (`MigratePauseGuard` and `OP_UMEM_MIGRATE` mode `2`),
+/// returning `true` when an active `vkback-live` session was parked (`#194`, `O5`).
+fn migrate_pause_begin() -> bool {
+    let sync = migrate_sync();
+    let mut st = sync.mu.lock().unwrap_or_else(|p| p.into_inner());
+    if !st.live_active || STOPPED.load(Relaxed) {
+        return false;
+    }
+    st.waiting += 1;
+    MIGRATE_WANTED.fetch_add(1, Ordering::Release);
+    if let Some(wtx) = WAKE_TX.get() {
+        let _ = wtx.send(vkback::live::Decoded::empty());
+    }
+    while !st.parked && st.live_active && !STOPPED.load(Relaxed) {
+        st = sync
+            .cv_parked
+            .wait_timeout(st, std::time::Duration::from_millis(2))
+            .unwrap_or_else(|p| p.into_inner())
+            .0;
+        if !st.parked {
+            if let Some(wtx) = WAKE_TX.get() {
+                let _ = wtx.send(vkback::live::Decoded::empty());
+            }
+        }
+    }
+    true
+}
+
+/// Releases a renderer quiescence hold acquired by [`migrate_pause_begin`].
+fn migrate_pause_end() {
+    let sync = migrate_sync();
+    let mut st = sync.mu.lock().unwrap_or_else(|p| p.into_inner());
+    st.waiting = st.waiting.saturating_sub(1);
+    MIGRATE_WANTED.fetch_sub(1, Ordering::Release);
+    if st.waiting == 0 {
+        sync.cv_resume.notify_all();
+    }
+}
+
 struct MigratePauseGuard {
     held: bool,
 }
@@ -209,43 +248,14 @@ impl MigratePauseGuard {
     /// Quiesces `vkback-live` and drains `vkback-submit` (`reader_submitted == reader_reserved`)
     /// before `OP_UMEM_MIGRATE` copies and rebinds live `umem` VRAM buffers (`#194`, `O5`).
     fn acquire() -> Self {
-        let sync = migrate_sync();
-        let mut st = sync.mu.lock().unwrap_or_else(|p| p.into_inner());
-        if !st.live_active || STOPPED.load(Relaxed) {
-            return Self { held: false };
-        }
-        st.waiting += 1;
-        MIGRATE_WANTED.fetch_add(1, Ordering::Release);
-        if let Some(wtx) = WAKE_TX.get() {
-            let _ = wtx.send(vkback::live::Decoded::empty());
-        }
-        while !st.parked && st.live_active && !STOPPED.load(Relaxed) {
-            st = sync
-                .cv_parked
-                .wait_timeout(st, std::time::Duration::from_millis(2))
-                .unwrap_or_else(|p| p.into_inner())
-                .0;
-            if !st.parked {
-                if let Some(wtx) = WAKE_TX.get() {
-                    let _ = wtx.send(vkback::live::Decoded::empty());
-                }
-            }
-        }
-        Self { held: true }
+        Self { held: migrate_pause_begin() }
     }
 }
 
 impl Drop for MigratePauseGuard {
     fn drop(&mut self) {
-        if !self.held {
-            return;
-        }
-        let sync = migrate_sync();
-        let mut st = sync.mu.lock().unwrap_or_else(|p| p.into_inner());
-        st.waiting = st.waiting.saturating_sub(1);
-        MIGRATE_WANTED.fetch_sub(1, Ordering::Release);
-        if st.waiting == 0 {
-            sync.cv_resume.notify_all();
+        if self.held {
+            migrate_pause_end();
         }
     }
 }
@@ -694,11 +704,31 @@ extern "C" fn live_demote_take(args: *mut c_void) -> i32 {
     0
 }
 
-/// `OP_UMEM_MIGRATE`: migrates `[a0, a0 + a1)` from VRAM to `Kind::GttWriteCombined` (`a2 == 0`)
-/// or compacts surviving VRAM slices into denser existing VRAM chunks (`a2 != 0`) (#194).
+/// `OP_UMEM_MIGRATE`: migrates `[a0, a0 + a1)` from VRAM to `Kind::GttWriteCombined` (`a2 == 0`),
+/// compacts surviving VRAM slices into denser existing VRAM chunks (`a2 == 1`), or manages an
+/// explicit batch pause (`a2 == 2` begin -> `ret = 1|0`, `a2 == 3` end when `a0 != 0`) (#194).
+///
+/// INVARIANT (#194): Batched PE callers acquire `a2 == 2` *before* `title_memory_remapping()`
+/// (`MAPPING.write()`) and pass `a3 == 1` on each migration slice so `vkback-remaps` never
+/// deadlocks behind `MAPPING.write()` while `vkback-live` waits on `maporder::wait_done`.
 extern "C" fn umem_migrate(args: *mut c_void) -> i32 {
+    let c_head = unsafe { &mut *(args as *mut Call) };
+    match c_head.a[2] {
+        2 => {
+            c_head.ret = i64::from(migrate_pause_begin());
+            return 0;
+        }
+        3 => {
+            if c_head.a[0] != 0 {
+                migrate_pause_end();
+            }
+            c_head.ret = 0;
+            return 0;
+        }
+        _ => {}
+    }
     entry(args, |c, m| {
-        let _pause = MigratePauseGuard::acquire();
+        let _pause = (c.a[3] == 0).then(MigratePauseGuard::acquire);
         let res = if c.a[2] != 0 {
             m.compact_vram_range(c.a[0] as usize, c.a[1])
         } else {
@@ -864,8 +894,11 @@ extern "C" fn live_done(args: *mut c_void) -> i32 {
 mod tests {
     use super::*;
 
+    static TEST_MU: Mutex<()> = Mutex::new(());
+
     #[test]
     fn migrate_pause_guard_fast_exits_when_inactive_and_handshakes_when_active() {
+        let _serial = TEST_MU.lock().unwrap_or_else(|p| p.into_inner());
         STOPPED.store(false, Relaxed);
         // Inactive renderer: immediate no-op without blocking.
         {
@@ -898,6 +931,43 @@ mod tests {
             assert!(g.held);
             assert_eq!(MIGRATE_WANTED.load(Ordering::Acquire), 1);
         }
+        worker.join().unwrap();
+        assert_eq!(MIGRATE_WANTED.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn umem_migrate_explicit_pause_and_resume_modes_handshake_cleanly() {
+        let _serial = TEST_MU.lock().unwrap_or_else(|p| p.into_inner());
+        STOPPED.store(false, Relaxed);
+        {
+            let sync = migrate_sync();
+            sync.mu.lock().unwrap().live_active = true;
+        }
+        let worker = std::thread::spawn(|| {
+            while MIGRATE_WANTED.load(Ordering::Acquire) == 0 {
+                std::thread::yield_now();
+            }
+            let sync = migrate_sync();
+            let mut st = sync.mu.lock().unwrap();
+            st.parked = true;
+            sync.cv_parked.notify_all();
+            while st.waiting > 0 {
+                st = sync.cv_resume.wait(st).unwrap();
+            }
+            st.parked = false;
+            st.live_active = false;
+        });
+
+        let mut pause_call = Call::default();
+        pause_call.a[2] = 2;
+        assert_eq!(umem_migrate((&raw mut pause_call).cast()), 0);
+        assert_eq!(pause_call.ret, 1);
+        assert_eq!(MIGRATE_WANTED.load(Ordering::Acquire), 1);
+
+        let mut resume_call = Call::default();
+        resume_call.a[0] = pause_call.ret as u64;
+        resume_call.a[2] = 3;
+        assert_eq!(umem_migrate((&raw mut resume_call).cast()), 0);
         worker.join().unwrap();
         assert_eq!(MIGRATE_WANTED.load(Ordering::Acquire), 0);
     }
