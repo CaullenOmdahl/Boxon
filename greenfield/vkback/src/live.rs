@@ -172,6 +172,9 @@ pub struct Live {
     frame_started: std::time::Instant,
     last_log: std::time::Instant,
     frame_ms: Vec<f64>,
+    /// Telemetry lines of the last 60-present window still to write, one per present (`#232`):
+    /// 2 = the texture-life line next, 1 = the memory line next, 0 = none.
+    tele_deferred: u8,
     gpu_ms: f64,
     pub log: Box<dyn FnMut(&str) + Send>,
     /// Standalone (`BOXON_VKBACK=2`): called with (serial, fence, value) at each queue signal;
@@ -339,6 +342,7 @@ impl Live {
             frame_started: std::time::Instant::now(),
             last_log: std::time::Instant::now(),
             frame_ms: vec![],
+            tele_deferred: 0,
             gpu_ms: 0.0,
             log,
             on_signal: None,

@@ -1,4 +1,9 @@
 //! The present step of [`Live`] (moved out of live.rs to keep it under the rule-4 line limit, 2026-11-29).
+//!
+//! Runs on `vkback-live`. Every 60 presents (or 5 s) it writes the telemetry window; that
+//! present only formats cheap counters (`#232`): the texture-life and memory lines follow at the
+//! next two presents (`Live::tele_deferred`), and the VRAM demotion planner advances one bounded
+//! step per present (`VulkanBackend::step_vram_demotion`, obligation O24).
 use super::*;
 
 impl Live {
@@ -19,8 +24,18 @@ impl Live {
         }
         self.frame_ms.push(now.duration_since(self.frame_started).as_secs_f64() * 1e3);
         self.frame_started = now;
+        match std::mem::take(&mut self.tele_deferred) {
+            2 => {
+                (self.log)(&self.be.life_report());
+                self.tele_deferred = 1;
+            }
+            1 => (self.log)(&format!("  memory: {}; {}; {}", self.be.mem_report(), self.be.hold_report(), self.be.store_report())),
+            _ => {}
+        }
+        let mut demote_tick = false;
         if self.frame_ms.len() >= 60 || (now.duration_since(self.last_log).as_secs() >= 5 && !self.frame_ms.is_empty()) {
             self.last_log = now;
+            let tele_t0 = crate::tick::Tick::now();
             let mut v = std::mem::take(&mut self.frame_ms);
             v.sort_by(|a, b| a.partial_cmp(b).unwrap());
             let med = v[v.len() / 2];
@@ -80,12 +95,13 @@ impl Live {
                 let [lin, sw, xor, other, xor_mem] = self.be.res.tex_tiling;
                 let w = &self.be.res.texw;
                 (self.log)(&format!("  textures watched {} (writes reported {}, textures marked {}, through another view {}); tiling: linear {lin} (in place {}) swizzled {sw} xor {xor} (from title memory {xor_mem}) other {other}; CPU detile errors {}; GPU fills with byte runs {} ({} runs); pipelines queued {} draws dropped being made {}; placed textures superseded {} filled again from lower levels {}; placed views at 0 {} (target answered {}, targets at 0 {}); images from a level above 0 {} replaced {}; views with a min LOD clamp {}; let go idle {} refused (VRAM budget) {}; refills refused {} (put off though written again {}, filled later {}, waiting now {})", w.len(), w.reports.0, w.reports.1, w.reports.2, self.be.res.tex_in_place, frame::texture::detile_errors(), self.be.res.byte_run_fills.0, self.be.res.byte_run_fills.1, self.be.pipes.pipe_stats.0, self.be.pipes.pipe_stats.1, self.be.res.placed_gone, self.be.res.held_refills, self.be.res.at_zero.0, self.be.res.at_zero.1, self.be.res.at_zero.2, self.be.res.base_images, self.be.res.base_replaced, self.be.res.min_lod_views, self.be.res.let_go.0, self.be.res.let_go.1, w.put_off.0, w.put_off.1, w.put_off.2, w.refused_now()));
-                (self.log)(&self.be.life_report());
             }
             (self.log)(&format!("  shaders so far: cache entries unusable and made again {}; {}", crate::shader::cache_remade_report(), crate::xlate::report()));
             (self.log)(&format!("  {}", self.be.cfg.tools.report()));
-            (self.log)(&format!("  memory: {}; {}; {}", self.be.mem_report(), self.be.hold_report(), self.be.store_report()));
-            self.be.plan_vram_demotion(&mut *self.log);
+            // INVARIANT (#232): the texture-life and memory lines (2-3 ms each to build) are written
+            // at the next two presents, so the window's present carries neither.
+            self.tele_deferred = 2;
+            demote_tick = true;
             (self.log)(&format!("  pipeline state since the last line: {}", self.be.pipes.pstate.report()));
             if let Some(line) = self.be.rtas.telemetry_summary() {
                 (self.log)(&format!("  {line}"));
@@ -98,7 +114,13 @@ impl Live {
                 (self.log)(&l);
             }
             self.gpu_ms = 0.0;
+            self.be.pf("present: 60-present telemetry window lines", tele_t0);
         }
+        // INVARIANT (#232): the VRAM demotion scan advances one bounded step per present (and its
+        // heavy part runs on a helper thread); it may only start at the telemetry window.
+        let td = crate::tick::Tick::now();
+        self.be.step_vram_demotion(demote_tick, &mut *self.log);
+        self.be.pf("present: VRAM demotion planner step", td);
         if let Some(base) = crate::envc!("VKB_LIVE_SHOT").ok().map(std::ffi::OsStr::new).map(std::path::PathBuf::from) {
             // RenderDoc (ENABLE_VULKAN_RENDERDOC_CAPTURE=1): while `<shot>.rdc` exists, one frame
             // (present to present) is captured to `<shot>-rdc*.rdc`. A number N in the file: N
