@@ -151,8 +151,11 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
         let words = &words_buf[..words_len];
         let can_reuse = self.same_pass();
         let mut ext = vk::Extent2D { width: 0, height: 0 };
+        // The pass's shading-rate attachment (#214): kept with an open pass, decided at the start of a new one.
+        let pass_vrs;
         if can_reuse {
             ext = self.pass_open.as_ref().unwrap().3;
+            pass_vrs = self.pass_open.as_ref().unwrap().4;
         } else {
             let n_colors = self.rec.targets.len();
             let mut colors = [vk::RenderingAttachmentInfo::default(); 8];
@@ -207,11 +210,14 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
                     color: [0.25, 0.65, 0.95, 1.0],
                 });
             }
-            self.cur_tape().begin_rendering(&ri);
+            let want = crate::dev::vrs::want_attachment(self.rec.vrs_att, &self.snap.vrs, crate::config_overlay::vrs_mode());
+            let (pv, vrs_pass) = crate::dev::vrs::begin_pass(want, ext, &self.snap.vrs);
+            pass_vrs = pv;
+            self.cur_tape().begin_rendering_vrs(&ri, vrs_pass);
             let mut rts = [TargetRef { handle: 0, resource: 0, desc: None, depth: false }; 8];
             let n = self.rec.targets.len().min(8);
             rts[..n].copy_from_slice(&self.rec.targets[..n]);
-            self.pass_open = Some((rts, n as u8, self.rec.depth_target, ext));
+            self.pass_open = Some((rts, n as u8, self.rec.depth_target, ext, pass_vrs));
         }
         let (vp_buf, sc_buf, n_vp) = viewport::rects(&self.rec.viewports, &self.rec.scissors, ext);
         let (vp, sc) = (&vp_buf[..n_vp], &sc_buf[..n_vp]);
@@ -227,6 +233,7 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
         });
         self.out.pstate.pipeline = id;
         let cb = self.local_cb;
+        let vrs = crate::dev::vrs::draw_rate(self.rec.shading_rate, self.rec.shading_rate_image, &self.snap.vrs, crate::config_overlay::vrs_mode(), pass_vrs);
         unsafe {
             self.rec.list_state.record(
                 &mut self.out.cbs[self.cur_cb_idx],
@@ -236,6 +243,7 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
                 call_kind_mesh,
                 vp,
                 sc,
+                vrs,
                 &mut self.out.pstate,
             );
         }

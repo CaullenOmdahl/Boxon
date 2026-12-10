@@ -122,7 +122,14 @@ pub(super) fn cut_parts(calls: &[Rec], args_buf: &[u8], list_id: u64) -> Vec<(Ve
                 }
                 body.push(i);
             }
-            None => body.push(i),
+            // Not decodable by boxon-gpu-vk's `Call`: the VRS state entries still carry list state for
+            // every later part (INVARIANT (#214): a cut list keeps its shading rate and image).
+            None => {
+                if matches!(Entry::from_u16(calls[i as usize].entry), Some(Entry::SetShadingRate | Entry::SetShadingRateImage)) {
+                    state.push(i);
+                }
+                body.push(i);
+            }
         }
     }
     state.truncate(part_state);
@@ -179,5 +186,27 @@ mod tests {
         assert_eq!(parts[1].1.picks().collect::<Vec<_>>(), vec![(0, true), (1, false), (4, true), (5, true), (6, true)]);
         // No reset and close: one part of every call.
         assert_eq!(cut_parts(&calls[1..3], &buf, 0)[0].1.picks().collect::<Vec<_>>(), vec![(0, true), (1, true)]);
+    }
+
+    /// The VRS entries are state: a later part of a cut list replays the rate and image set before the wait.
+    #[test]
+    fn shading_rate_entries_carry_over_into_later_parts() {
+        let draw = [0u8; 16];
+        let mut wait = vec![];
+        wait.extend_from_slice(&0x1000u64.to_le_bytes());
+        wait.extend_from_slice(&1u32.to_le_bytes());
+        wait.extend_from_slice(&7u64.to_le_bytes());
+        let mut buf = vec![];
+        let calls = vec![
+            rec(&mut buf, Entry::ListReset, &[0; 16]),
+            rec(&mut buf, Entry::SetShadingRate, &[0; 12]),
+            rec(&mut buf, Entry::Draw, &draw),
+            rec(&mut buf, Entry::WaitValue, &wait),
+            rec(&mut buf, Entry::Draw, &draw),
+            rec(&mut buf, Entry::ListClose, &[]),
+        ];
+        let parts = cut_parts(&calls, &buf, 0);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[1].1.picks().collect::<Vec<_>>(), vec![(0, true), (1, false), (4, true), (5, true)]);
     }
 }

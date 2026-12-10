@@ -49,6 +49,8 @@ pub struct Dev {
     pub ray_query: rtcaps::RayQueryCapabilities,
     /// Tier-1 / Tier-2 Variable Rate Shading (`VK_KHR_fragment_shading_rate`) capabilities.
     pub vrs: vrs::VrsCaps,
+    /// `vkCmdSetFragmentShadingRateKHR` dispatch, present exactly when `vrs.any()` (`init_vrs`).
+    pub fsr: Option<ash::khr::fragment_shading_rate::Device>,
     /// `VK_EXT_graphics_pipeline_library` enabled with `graphicsPipelineLibraryFastLinking`.
     pub gpl_fast: bool,
     /// `VK_KHR_present_id` + `VK_KHR_present_wait` enabled for scanout pacing.
@@ -141,6 +143,22 @@ fn has_ext(instance: &Instance, phys: vk::PhysicalDevice, name: &std::ffi::CStr)
     unsafe { instance.enumerate_device_extension_properties(phys) }.is_ok_and(|v| v.iter().any(|e| e.extension_name_as_c_str() == Ok(name)))
 }
 
+/// Probes `VK_KHR_fragment_shading_rate` and, when the device was created with it (`enabled`),
+/// publishes the result for the pipelines (`pipejob::VRS_DYNAMIC`: every graphics pipeline made
+/// from now on has the fragment shading rate as dynamic state). A device without the extension
+/// (or created without it) gets `VrsCaps::default()` and no dispatch table: every draw runs at full
+/// rate and no VRS command is ever recorded (#214).
+///
+/// # Safety
+/// `instance`, `phys` and `dev` must be valid and belong together.
+unsafe fn init_vrs(instance: &Instance, phys: vk::PhysicalDevice, dev: &Device, enabled: bool) -> (vrs::VrsCaps, Option<ash::khr::fragment_shading_rate::Device>) {
+    // SAFETY: valid handles (the caller's contract).
+    let caps = if enabled { unsafe { vrs::VrsCaps::probe(instance, phys, |ext| has_ext(instance, phys, ext)) } } else { vrs::VrsCaps::default() };
+    crate::pipejob::VRS_DYNAMIC.store(caps.any(), std::sync::atomic::Ordering::Relaxed);
+    let fsr = caps.any().then(|| ash::khr::fragment_shading_rate::Device::new(instance, dev));
+    (caps, fsr)
+}
+
 impl Dev {
     pub fn new() -> Result<Dev, String> {
         let e = |x: vk::Result| format!("vulkan: {x}");
@@ -200,6 +218,9 @@ impl Dev {
             let mut rq_f = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
             let has_hic = has_ext(&instance, phys, ash::ext::host_image_copy::NAME);
             let mut hic_f = vk::PhysicalDeviceHostImageCopyFeaturesEXT::default();
+            // Variable rate shading (#214): every feature the device offers, as the umem device.
+            let has_fsr = has_ext(&instance, phys, ash::khr::fragment_shading_rate::NAME);
+            let mut fsr_f = vk::PhysicalDeviceFragmentShadingRateFeaturesKHR::default();
             let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f11).push_next(&mut f12).push_next(&mut f13).push_next(&mut dbf).push_next(&mut rob2).push_next(&mut mesh);
             if has_m5 {
                 f2 = f2.push_next(&mut m5f);
@@ -212,6 +233,9 @@ impl Dev {
             }
             if has_hic {
                 f2 = f2.push_next(&mut hic_f);
+            }
+            if has_fsr {
+                f2 = f2.push_next(&mut fsr_f);
             }
             instance.get_physical_device_features2(phys, &mut f2);
             // Kept on: robustBufferAccess2 requires it (as umem's full_features device, which notes why).
@@ -232,6 +256,9 @@ impl Dev {
             if has_hic {
                 exts.push(ash::ext::host_image_copy::NAME.as_ptr());
             }
+            if has_fsr {
+                exts.push(ash::khr::fragment_shading_rate::NAME.as_ptr());
+            }
             let ci = vk::DeviceCreateInfo::default().queue_create_infos(&q).enabled_extension_names(&exts).push_next(&mut f2);
             let dev = instance.create_device(phys, &ci, None).map_err(e)?;
             let queue = dev.get_device_queue(family, 0);
@@ -250,7 +277,7 @@ impl Dev {
             if !want_rt || !crate::config_overlay::rt_enabled() {
                 ray_query = rtcaps::RayQueryCapabilities::default();
             }
-            let vrs = vrs::VrsCaps::probe(&instance, phys, |ext| has_ext(&instance, phys, ext));
+            let (vrs, fsr) = init_vrs(&instance, phys, &dev, true);
             let debug_utils = has_debug_utils.then(|| ash::ext::debug_utils::Device::new(&instance, &dev));
             let host_image_copy = probe_host_image_copy(
                 &instance,
@@ -260,7 +287,7 @@ impl Dev {
                 has_hic && hic_f.host_image_copy == vk::TRUE,
             );
             let (async_timeline, async_pool) = init_async_queue(&dev, None);
-            Ok(Dev { entry, instance, phys, dev, queue, family, present_queue: None, compute_queue: None, transfer_queue: None, async_timeline, async_pool, mem, pool, name, limits, m5, min_lod: false, depth_bounds, conservative: false, custom_border: false, ray_query, vrs, gpl_fast: false, present_wait: false, debug_utils, host_image_copy, vendor_id, fmt_props: Default::default(), fmt_host_transfer: Default::default(), keep: None })
+            Ok(Dev { entry, instance, phys, dev, queue, family, present_queue: None, compute_queue: None, transfer_queue: None, async_timeline, async_pool, mem, pool, name, limits, m5, min_lod: false, depth_bounds, conservative: false, custom_border: false, ray_query, vrs, fsr, gpl_fast: false, present_wait: false, debug_utils, host_image_copy, vendor_id, fmt_props: Default::default(), fmt_host_transfer: Default::default(), keep: None })
         }
     }
 
@@ -297,14 +324,14 @@ impl Dev {
             if !m.has_ray_query() || !crate::config_overlay::rt_enabled() {
                 ray_query = rtcaps::RayQueryCapabilities::default();
             }
-            let vrs = vrs::VrsCaps::probe(&instance, phys, |ext| has_ext(&instance, phys, ext));
+            let (vrs, fsr) = init_vrs(&instance, phys, &dev, m.has_fragment_shading_rate());
             let gpl_fast = m.has_gpl_fast();
             let present_wait = m.has_present_wait();
             let debug_utils = (crate::envc!("VKB_DEBUG_LABELS").is_ok_and(|v| v == "1") && m.has_debug_utils())
                 .then(|| ash::ext::debug_utils::Device::new(&instance, &dev));
             let host_image_copy = probe_host_image_copy(&instance, phys, &dev, &mem, m.has_host_image_copy());
             let (async_timeline, async_pool) = init_async_queue(&dev, compute_queue);
-            Ok(Dev { entry, instance, phys, dev, queue, family, present_queue, compute_queue, transfer_queue, async_timeline, async_pool, mem, pool, name, limits, m5, min_lod, depth_bounds, conservative, custom_border, ray_query, vrs, gpl_fast, present_wait, debug_utils, host_image_copy, vendor_id, fmt_props: Default::default(), fmt_host_transfer: Default::default(), keep: Some(m) })
+            Ok(Dev { entry, instance, phys, dev, queue, family, present_queue, compute_queue, transfer_queue, async_timeline, async_pool, mem, pool, name, limits, m5, min_lod, depth_bounds, conservative, custom_border, ray_query, vrs, fsr, gpl_fast, present_wait, debug_utils, host_image_copy, vendor_id, fmt_props: Default::default(), fmt_host_transfer: Default::default(), keep: Some(m) })
         }
     }
 

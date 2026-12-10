@@ -114,6 +114,10 @@ static MAX_TEX_DIM: AtomicU32 = AtomicU32::new(0);
 static SHADOW_SCALE_PCT: AtomicU8 = AtomicU8::new(100);
 static STREAMING_BUDGET_MB: AtomicU32 = AtomicU32::new(0);
 static RT_ENABLED: AtomicBool = AtomicBool::new(true);
+/// `vrs_mode` (`crate::dev::vrs::VrsMode` as u8: 0 native, 1 off) and whether the device has variable rate shading
+/// (`set_vrs_supported`, from the backend at start): the F10 row is disabled without it (#214, rule 15).
+static VRS_MODE: AtomicU8 = AtomicU8::new(0);
+static VRS_SUPPORTED: AtomicBool = AtomicBool::new(false);
 static RENDER_SCALE_BITS: AtomicU32 = AtomicU32::new((2.0_f32 / 3.0).to_bits());
 static RENDER_SCALE_OVERRIDDEN: AtomicBool = AtomicBool::new(false);
 /// A launcher-written locked Series S/X profile: the title keeps its own scale and
@@ -234,6 +238,12 @@ fn ensure_init(s: &mut OverlayState) {
             _ => {}
         }
     }
+    // `VKB_VRS_MODE=native|off` (#214): the launcher exports it next to `overlay.conf`'s `vrs_mode`.
+    if let Ok(v) = std::env::var("VKB_VRS_MODE")
+        && let Some(m) = crate::dev::vrs::VrsMode::parse(&v)
+    {
+        VRS_MODE.store(m as u8, Ordering::Relaxed);
+    }
     if let Ok(v) = std::env::var("BOXON_RT") {
         let off = matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off");
         RT_ENABLED.store(!off, Ordering::Relaxed);
@@ -307,6 +317,7 @@ fn apply_conf_text(s: &mut OverlayState, text: &str) {
                 "1" | "true" | "on" => RT_ENABLED.store(true, Ordering::Relaxed),
                 _ => {}
             },
+            "vrs_mode" => if let Some(m) = crate::dev::vrs::VrsMode::parse(v) { VRS_MODE.store(m as u8, Ordering::Relaxed); },
             "mini_hud" => if let Some(m) = MiniHudMode::parse(v) { MINI_HUD.store(m as u8, Ordering::Relaxed); },
             "render_scale" => if v.eq_ignore_ascii_case("auto") {
                 RENDER_SCALE_OVERRIDDEN.store(false, Ordering::Relaxed);
@@ -400,6 +411,7 @@ fn format_conf(s: &OverlayState) -> String {
     if !RT_ENABLED.load(Ordering::Relaxed) {
         out.push_str("rt_enabled = false\n");
     }
+    out.push_str(&format!("vrs_mode = {}\n", crate::dev::vrs::VrsMode::from_u8(VRS_MODE.load(Ordering::Relaxed)).as_str()));
     out
 }
 
@@ -657,6 +669,30 @@ pub fn rt_enabled() -> bool {
     RT_ENABLED.load(Ordering::Relaxed)
 }
 
+/// The effective Variable Rate Shading mode (#214), read at every draw, so an F10 change is live.
+///
+/// A locked Series S/X profile (and so a PortWatch run, which the launcher writes as a locked
+/// profile) is always `Native`: it is the console's shading-rate behaviour, not a quality knob
+/// (AGENTS.md rule 8). `Off` forces `1x1` + `[KEEP, KEEP]` and no attachment (`dev::vrs`).
+#[inline]
+pub fn vrs_mode() -> crate::dev::vrs::VrsMode {
+    if !INIT_DONE.load(Ordering::Acquire) {
+        let mut g = state().lock().unwrap_or_else(|p| p.into_inner());
+        ensure_init(&mut g);
+    }
+    if PROFILE_LOCKED.load(Ordering::Relaxed) {
+        return crate::dev::vrs::VrsMode::Native;
+    }
+    crate::dev::vrs::VrsMode::from_u8(VRS_MODE.load(Ordering::Relaxed))
+}
+
+/// The backend reports whether the device has variable rate shading (`VrsCaps::supported`), once at
+/// start: the F10 row and the launcher's control are disabled without it.
+pub fn set_vrs_supported(on: bool) {
+    VRS_SUPPORTED.store(on, Ordering::Relaxed);
+    UI_EPOCH.fetch_add(1, Ordering::Relaxed);
+}
+
 pub fn apply_low_vram_preset() {
     let mut g = state().lock().unwrap_or_else(|p| p.into_inner());
     ensure_init(&mut g);
@@ -770,7 +806,7 @@ fn keep_visible(g: &mut OverlayState, _count: usize) {
 
 fn row_count(g: &OverlayState) -> usize {
     match g.tab {
-        Tab::Renderer => 7,
+        Tab::Renderer => 8,
         Tab::Display => 4,
         Tab::ExternalConfig => match &g.ext_schema {
             None => 1,
@@ -793,7 +829,7 @@ fn adjust_row(g: &mut OverlayState, dir: i32, confirm: bool) {
         // sharpen, mip drop, and every Display row stay native. Host-only rows
         // (present mode, detile budget, mini-HUD) remain adjustable.
         let locked = match g.tab {
-            Tab::Renderer => matches!(g.selected, 1 | 2 | 3 | 6),
+            Tab::Renderer => matches!(g.selected, 1 | 2 | 3 | 6 | 7),
             Tab::Display => true,
             Tab::ExternalConfig => false,
         };
@@ -849,6 +885,14 @@ fn adjust_row(g: &mut OverlayState, dir: i32, confirm: bool) {
                 6 => {
                     let cur = MIP_DROP.load(Ordering::Relaxed).min(2) as usize;
                     MIP_DROP.store(cycle_index(3, cur, dir) as u8, Ordering::Relaxed);
+                }
+                // Variable Rate Shading (#214): disabled (no change, no save) on a device without it.
+                7 => {
+                    if !VRS_SUPPORTED.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let cur = VRS_MODE.load(Ordering::Relaxed) as usize;
+                    VRS_MODE.store(cycle_index(2, cur, dir) as u8, Ordering::Relaxed);
                 }
                 _ => {}
             }
@@ -927,6 +971,14 @@ fn adjust_row(g: &mut OverlayState, dir: i32, confirm: bool) {
     }
 }
 
+/// The Renderer tab's Variable Rate Shading row: the mode, `(locked)` on a Series S/X profile (always
+/// native), and an `Unsupported by GPU` badge on a device without `VK_KHR_fragment_shading_rate`.
+fn vrs_row(locked: bool) -> MenuRow {
+    let label = if locked { "Variable Rate Shading (locked)" } else { "Variable Rate Shading" };
+    let value = if VRS_SUPPORTED.load(Ordering::Relaxed) { vrs_mode().label().to_owned() } else { "Unsupported by GPU".to_owned() };
+    MenuRow { label: label.into(), value, restart_required: false }
+}
+
 pub fn snapshot() -> MenuSnapshot {
     let mut g = state().lock().unwrap_or_else(|p| p.into_inner());
     ensure_init(&mut g);
@@ -951,6 +1003,7 @@ pub fn snapshot() -> MenuSnapshot {
                 },
                 restart_required: false,
             },
+            vrs_row(PROFILE_LOCKED.load(Ordering::Relaxed)),
         ],
         Tab::Display => {
             let scale = f32::from_bits(RENDER_SCALE_BITS.load(Ordering::Relaxed));
@@ -1057,6 +1110,32 @@ max = 2.0
 step = 0.25
 precision = 2
 "#;
+
+    /// `vrs_mode` (#214): parsed from `overlay.conf`, written back, forced native by a locked profile, and
+    /// shown as "Unsupported by GPU" where the device has no variable rate shading.
+    #[test]
+    fn vrs_mode_round_trips_locks_and_reports_unsupported() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        INIT_DONE.store(true, Ordering::Release);
+        PROFILE_LOCKED.store(false, Ordering::Relaxed);
+        let mut st = OverlayState { initialized: true, ..Default::default() };
+        apply_conf_text(&mut st, "vrs_mode = off\n");
+        assert_eq!(vrs_mode(), crate::dev::vrs::VrsMode::Off);
+        assert!(format_conf(&st).contains("vrs_mode = off\n"));
+        apply_conf_text(&mut st, "vrs_mode = bogus\n");
+        assert_eq!(vrs_mode(), crate::dev::vrs::VrsMode::Off, "an unknown value changes nothing");
+        PROFILE_LOCKED.store(true, Ordering::Relaxed);
+        assert_eq!(vrs_mode(), crate::dev::vrs::VrsMode::Native, "a Series profile locks native");
+        assert!(vrs_row(true).label.contains("locked"));
+        set_vrs_supported(false);
+        assert_eq!(vrs_row(false).value, "Unsupported by GPU");
+        set_vrs_supported(true);
+        assert_eq!(vrs_row(true).value, "Native (Console)");
+        PROFILE_LOCKED.store(false, Ordering::Relaxed);
+        apply_conf_text(&mut st, "vrs_mode = native\n");
+        assert_eq!(vrs_mode(), crate::dev::vrs::VrsMode::Native);
+        set_vrs_supported(false);
+    }
 
     #[test]
     fn state_machine_nav_clamping_absent_schema_and_external_persistence() {

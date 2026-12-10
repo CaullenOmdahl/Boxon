@@ -277,12 +277,18 @@ impl Backend for VulkanBackend {
         self.record_mesh_indirect(loc, indirect);
     }
 
+    /// `RSSetShadingRate` (#214): the draws' `vkCmdSetFragmentShadingRateKHR` reads it (`draw_call`).
     fn set_shading_rate(&mut self, rate: u32, comb0: u32, comb1: u32) {
         self.rec.shading_rate = (rate, comb0, comb1);
+        crate::dev::vrs::note_rate(self.rec.shading_rate);
     }
 
+    /// `RSSetShadingRateImage` (#214): resolves the Tier-2 attachment view now (the parallel path does
+    /// it in Stage 1); the next pass that differs in it restarts (`same_pass`).
     fn set_shading_rate_image(&mut self, resource: u64) {
         self.rec.shading_rate_image = resource;
+        crate::dev::vrs::bump(&crate::dev::vrs::STATS.image_calls);
+        self.rec.vrs_att = self.vrs_attachment(resource);
     }
 
     /// `DispatchMesh(x, y, z)`: the title's mesh programs are one-dimensional and take `x` groups only,

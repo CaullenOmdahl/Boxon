@@ -15,6 +15,9 @@ pub struct DetectedGpu {
     pub selector: String,
     pub usable: bool,
     pub detail: String,
+    /// `VK_KHR_fragment_shading_rate` is available on this adapter (`boxon config --gpu-json`, #214); `None` when
+    /// the enumerator could not say (the launcher then leaves the VRS control enabled).
+    pub vrs: Option<bool>,
 }
 
 /// One setup health check powering the sidebar status pill and Problems view.
@@ -227,6 +230,7 @@ fn query_gpus(boxon_bin: Option<&Path>) -> Vec<DetectedGpu> {
         selector: String::new(),
         usable: true,
         detail: "Managed automatically by Boxon (`BOXON_GPU` unset).".to_owned(),
+        vrs: None,
     }]
 }
 
@@ -251,12 +255,23 @@ pub(crate) fn parse_gpu_json_minimal(raw: &str) -> Vec<DetectedGpu> {
             .split_once("\"able\"")
             .and_then(|(_, rest)| rest.trim_start_matches([':', ' ']).strip_prefix("true"))
             .is_some();
+        let vrs = chunk.split_once("\"vrs\"").and_then(|(_, rest)| {
+            let v = rest.trim_start_matches([':', ' ']);
+            if v.starts_with("true") {
+                Some(true)
+            } else if v.starts_with("false") {
+                Some(false)
+            } else {
+                None
+            }
+        });
         out.push(DetectedGpu {
             name: name.clone(),
             kind,
             selector,
             usable,
             detail: "Reported by Boxon GPU enumerator".to_owned(),
+            vrs,
         });
     }
     out
@@ -313,6 +328,7 @@ fn probe_linux_drm_sysfs() -> Vec<DetectedGpu> {
             } else {
                 format!("PCI slot {slot}")
             },
+            vrs: None,
         });
     }
     seen
@@ -675,6 +691,13 @@ mod tests {
         assert_eq!(parsed[0].name, "AMD Radeon RX 6800");
         assert_eq!(parsed[0].selector, "0000:0c:00.0");
         assert!(parsed[0].usable);
+        assert_eq!(parsed[0].vrs, None, "older enumerators do not say");
+
+        // The VRS support flag (#214) is per device and gates the launcher's control.
+        let vrs = parse_gpu_json_minimal(
+            r#"{"devices":[{"name":"A","type":"Discrete","pci":"0000:01:00.0","able":true,"missing":[],"vrs":true},{"name":"B","type":"Integrated","pci":"0000:02:00.0","able":true,"missing":[],"vrs":false}]}"#,
+        );
+        assert_eq!(vrs.iter().map(|g| g.vrs).collect::<Vec<_>>(), vec![Some(true), Some(false)]);
     }
 
     #[test]

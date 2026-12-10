@@ -1040,6 +1040,14 @@ impl LaunchPlan {
                 if cfg.rt_enabled { "1" } else { "0" }.to_owned(),
             ));
         }
+        // INVARIANT (#214): always push an explicit `VKB_VRS_MODE`; PortWatch and the locked Series
+        // profiles run `native` (the console's own shading), only Custom may choose `off`.
+        let vrs_mode = if is_pw || cfg.locked_profile().is_some() {
+            "native"
+        } else {
+            crate::config::normalize_vrs_mode(&cfg.vrs_mode)
+        };
+        env.push(("VKB_VRS_MODE".to_owned(), vrs_mode.to_owned()));
         let window_mode = match cfg.window_mode.trim().to_ascii_lowercase().as_str() {
             "fullscreen" => "fullscreen",
             "windowed" => "windowed",
@@ -1843,6 +1851,7 @@ mod tests {
             Some("0.67")
         );
         assert_eq!(env_get(&pw_plan.env, "BOXON_RT").as_deref(), Some("1"));
+        assert_eq!(env_get(&pw_plan.env, "VKB_VRS_MODE").as_deref(), Some("native"));
         assert_eq!(env_get(&pw_plan.env, "BOXON_FPS_LIMIT").as_deref(), Some("0"));
         assert_eq!(
             env_get(&pw_plan.env, "BOXON_FRAME_INTERVAL_MS").as_deref(),
@@ -1917,6 +1926,11 @@ mod tests {
             &rt_off_cfg,
         );
         assert_eq!(env_get(&rt_off_plan.env, "BOXON_RT").as_deref(), Some("0"));
+        // VRS (#214): Custom chooses; the explicit env is always pushed.
+        assert_eq!(env_get(&rt_off_plan.env, "VKB_VRS_MODE").as_deref(), Some("native"));
+        let vrs_off_cfg = EffectiveConfig::resolve(&crate::config::GlobalConfig { vrs_mode: "off".to_owned(), ..rt_off_global.clone() }, None);
+        let vrs_off_plan = LaunchPlan::build_warm_and_run_commands(&rt, Path::new("/path/to/game.exe"), None, &vrs_off_cfg);
+        assert_eq!(env_get(&vrs_off_plan.env, "VKB_VRS_MODE").as_deref(), Some("off"));
 
         let manual_scale_global = crate::config::GlobalConfig {
             upscaler: "auto".to_owned(),

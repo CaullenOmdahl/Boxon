@@ -50,6 +50,8 @@ pub struct GlobalConfig {
     pub streaming_budget_mb: u32,
     pub shadow_scale: String,
     pub rt_enabled: bool,
+    /// Variable Rate Shading (#214): `native` (the title's own rates) or `off` (forced 1x1). Series profiles lock `native`.
+    pub vrs_mode: String,
 }
 
 impl Default for GlobalConfig {
@@ -87,6 +89,7 @@ impl Default for GlobalConfig {
             streaming_budget_mb: 0,
             shadow_scale: "native".to_owned(),
             rt_enabled: true,
+            vrs_mode: "native".to_owned(),
         }
     }
 }
@@ -113,6 +116,7 @@ impl GlobalConfig {
             &self.aniso,
             &self.upscaler,
             &self.output_resolution,
+            &self.vrs_mode,
         )
     }
 }
@@ -165,6 +169,7 @@ pub struct EffectiveConfig {
     pub streaming_budget_mb: u32,
     pub shadow_scale: String,
     pub rt_enabled: bool,
+    pub vrs_mode: String,
     pub monitor_size: Option<(u32, u32)>,
 }
 
@@ -212,6 +217,7 @@ impl EffectiveConfig {
             streaming_budget_mb: global.streaming_budget_mb.min(16384),
             shadow_scale: global.shadow_scale.clone(),
             rt_enabled: global.rt_enabled,
+            vrs_mode: normalize_vrs_mode(&global.vrs_mode).to_owned(),
             monitor_size: None,
         }
     }
@@ -234,6 +240,7 @@ impl EffectiveConfig {
             &self.aniso,
             &self.upscaler,
             &self.output_resolution,
+            &self.vrs_mode,
         )
     }
 }
@@ -256,6 +263,8 @@ pub fn effective_overlay_config(global: &GlobalConfig, eff: &EffectiveConfig) ->
         out.streaming_budget_mb = 0;
         out.shadow_scale = "native".to_owned();
         out.rt_enabled = eff.launch_mode.eq_ignore_ascii_case("portwatch_rt_on");
+        // PortWatch measures the console's own shading (#214): VRS stays native.
+        out.vrs_mode = "native".to_owned();
         // INVARIANT (#218): PortWatch benchmark runs execute uncapped (`fps_limit = 0`) so guest
         // frame-token waits never throttle benchmark throughput.
         out.fps_limit = 0;
@@ -265,6 +274,15 @@ pub fn effective_overlay_config(global: &GlobalConfig, eff: &EffectiveConfig) ->
         }
     }
     out
+}
+
+/// Returns the canonical VRS mode id (`native`, `off`); unknown values become `native`.
+pub fn normalize_vrs_mode(raw: &str) -> &'static str {
+    if raw.trim().eq_ignore_ascii_case("off") {
+        "off"
+    } else {
+        "native"
+    }
 }
 
 /// Returns the canonical upscaler id (`auto`, `fsr`, `spatial`, `bilinear`); unknown values become `auto`.
@@ -388,6 +406,7 @@ pub fn locked_profile(
     aniso: &str,
     upscaler: &str,
     output_resolution: &str,
+    vrs_mode: &str,
 ) -> Option<&'static str> {
     let native = rt_enabled
         && fps_title_native
@@ -397,7 +416,8 @@ pub fn locked_profile(
         && streaming_budget_mb == 0
         && sharpen <= 0.05
         && aniso.trim().eq_ignore_ascii_case("off")
-        && upscaler.trim().eq_ignore_ascii_case("auto");
+        && upscaler.trim().eq_ignore_ascii_case("auto")
+        && normalize_vrs_mode(vrs_mode) == "native";
     if !native {
         return None;
     }
@@ -471,6 +491,7 @@ pub fn write_overlay_conf(config_dir: &Path, cfg: &GlobalConfig) -> Result<()> {
         "native"
     };
     let rt_enabled = if cfg.rt_enabled { "true" } else { "false" };
+    let vrs_mode = normalize_vrs_mode(&cfg.vrs_mode);
     let body = format!(
         "# Boxon in-game overlay configuration\n\
          present_mode = {present_mode}\n\
@@ -487,7 +508,8 @@ pub fn write_overlay_conf(config_dir: &Path, cfg: &GlobalConfig) -> Result<()> {
          mip_drop = {mip_drop}\n\
          streaming_budget_mb = {streaming_budget_mb}\n\
          shadow_scale = {shadow_scale}\n\
-         rt_enabled = {rt_enabled}\n"
+         rt_enabled = {rt_enabled}\n\
+         vrs_mode = {vrs_mode}\n"
     );
     write_text_atomic(&config_dir.join("overlay.conf"), &body)
 }
@@ -624,6 +646,25 @@ mod tests {
         let body = std::fs::read_to_string(dir.path().join("overlay.conf")).unwrap();
         assert!(body.contains("render_scale = 0.67"));
         assert!(body.contains("profile_mode = series-x"));
+        assert!(body.contains("vrs_mode = native"));
+
+        // VRS (#214): `off` is a Custom-only choice; the Series profiles lock `native`.
+        cfg.vrs_mode = "off".to_owned();
+        assert_eq!(cfg.locked_profile(), None);
+        write_overlay_conf(dir.path(), &cfg).unwrap();
+        let body = std::fs::read_to_string(dir.path().join("overlay.conf")).unwrap();
+        assert!(body.contains("vrs_mode = off") && body.contains("profile_mode = custom"));
+        cfg.vrs_mode = "bogus".to_owned();
+        assert_eq!(cfg.locked_profile(), Some("series-x"), "an unknown value is native");
+        assert_eq!(normalize_vrs_mode(" OFF "), "off");
+    }
+
+    #[test]
+    fn portwatch_forces_vrs_native() {
+        let global = GlobalConfig { launch_mode: "portwatch_rt_on".to_owned(), vrs_mode: "off".to_owned(), ..GlobalConfig::default() };
+        let eff = EffectiveConfig::resolve(&global, None);
+        assert_eq!(eff.vrs_mode, "off");
+        assert_eq!(effective_overlay_config(&global, &eff).vrs_mode, "native");
     }
 
     #[test]

@@ -20,6 +20,14 @@ pub(super) struct PreTargetCall {
     pub(super) depth_fmt: vk::Format,
 }
 
+/// A `RSSetShadingRateImage` (#214) resolved by Stage 1 (`VulkanBackend::vrs_attachment`): the worker
+/// cannot create views. Never a reason for the serial path: an image the device cannot use is `att: None`
+/// (counted), so the list runs in parallel with full rate on its draws.
+pub(super) struct PreVrsImage {
+    pub(super) call_idx: u32,
+    pub(super) att: Option<crate::dev::vrs::VrsAtt>,
+}
+
 pub(super) struct PreClearCall {
     pub(super) call_idx: u32,
     pub(super) target: TargetRef,
@@ -54,6 +62,7 @@ pub(super) struct TaskSpec<'a> {
     pub(super) clamp_head_base: u64,
     pub(super) targets: std::ops::Range<usize>,
     pub(super) clears: std::ops::Range<usize>,
+    pub(super) vrs_imgs: std::ops::Range<usize>,
     pub(super) tex_copies: std::ops::Range<usize>,
     pub(super) exact_reads: std::ops::Range<usize>,
     pub(super) texback_ids: std::ops::Range<usize>,
@@ -71,6 +80,7 @@ pub(super) struct WorkerScratch {
 pub(super) struct Stage1Slabs {
     pub(super) targets: Vec<PreTargetCall>,
     pub(super) clears: Vec<PreClearCall>,
+    pub(super) vrs_imgs: Vec<PreVrsImage>,
     pub(super) tex_copies: Vec<PreparedTexCopy>,
     pub(super) exact_reads: Vec<(u32, crate::exact::Key, u64)>,
     pub(super) texback_ids: Vec<u64>,
@@ -80,17 +90,18 @@ pub(super) struct Stage1Slabs {
 
 impl Stage1Slabs {
     #[inline]
-    pub(super) fn marks(&self) -> (usize, usize, usize, usize, usize) {
-        (self.targets.len(), self.clears.len(), self.tex_copies.len(), self.exact_reads.len(), self.texback_ids.len())
+    pub(super) fn marks(&self) -> (usize, usize, usize, usize, usize, usize) {
+        (self.targets.len(), self.clears.len(), self.tex_copies.len(), self.exact_reads.len(), self.texback_ids.len(), self.vrs_imgs.len())
     }
 
     #[inline]
-    pub(super) fn rollback(&mut self, m: (usize, usize, usize, usize, usize)) {
+    pub(super) fn rollback(&mut self, m: (usize, usize, usize, usize, usize, usize)) {
         self.targets.truncate(m.0);
         self.clears.truncate(m.1);
         self.tex_copies.truncate(m.2);
         self.exact_reads.truncate(m.3);
         self.texback_ids.truncate(m.4);
+        self.vrs_imgs.truncate(m.5);
     }
 
     #[inline]
@@ -100,6 +111,7 @@ impl Stage1Slabs {
         self.tex_copies.clear();
         self.exact_reads.clear();
         self.texback_ids.clear();
+        self.vrs_imgs.clear();
     }
 }
 

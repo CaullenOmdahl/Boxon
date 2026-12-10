@@ -90,6 +90,9 @@ impl VulkanBackend {
             extended,
             host_transfer,
         );
+        // INVARIANT (#214): the shading-rate attachment usage of an `R8_UINT` UAV texture (`dev::vrs::image_eligible`),
+        // here and in the pre-creation key below, so `VulkanBackend::vrs_attachment` can always make its view.
+        let usage = usage | crate::dev::vrs::usage_for(desc, fmt, &self.d.vrs);
         let (async_buf, async_len) = self.d.async_families_buf();
         let async_fams = &async_buf[..async_len];
         let is_target = (desc.flags & 7) != 0;
@@ -365,6 +368,7 @@ impl VulkanBackend {
             extended,
             false,
         );
+        let usage = usage | crate::dev::vrs::usage_for(&desc, fmt, &self.d.vrs);
         let (_, async_len) = self.d.async_families_buf();
         let key = imgpool::UnboundImageKey {
             image_type: ty,

@@ -590,6 +590,8 @@ extern "system" fn shading_rate(this: This, rate: u32, combiners: *const u32) {
     if let Some(ops) = ops {
         tracing::trace!(rate, combiners = ?ops, "RSSetShadingRate");
     }
+    // reason: the combiners are only read by the census (diagnostics) and the Windows recording.
+    #[cfg_attr(not(any(feature = "diagnostics", all(windows, feature = "vklive"))), allow(unused_variables))]
     let (c0, c1) = ops.map_or((u32::MAX, u32::MAX), |o| (o[0], o[1]));
     #[cfg(feature = "diagnostics")]
     vrs_census::rate(rate, (c0, c1));

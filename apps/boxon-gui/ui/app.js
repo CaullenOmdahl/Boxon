@@ -54,7 +54,8 @@ function inferOverlayProfileMode(cfg) {
     budget === 0 &&
     sharpen <= 0.05 &&
     aniso === "off" &&
-    upscaler === "auto";
+    upscaler === "auto" &&
+    (cfg.vrs_mode || "native") === "native";
   // Internal render scale and external display output are separate. The game's
   // FSR DLL measures Quality as a 1.5x upscale (0.67 internal): 1280x720 ->
   // 1920x1080 on Series S, 2560x1440 -> 3840x2160 on Series X. `max` (4K
@@ -94,6 +95,16 @@ function fmtBytes(bytes) {
 
 function selectedEntry() {
   return state.library.entries.find((e) => e.title_id === state.selectedTitleId) || state.library.entries[0] || null;
+}
+
+// Whether the adapter in use lacks VK_KHR_fragment_shading_rate (`boxon config --gpu-json` "vrs": false, #214).
+// Unknown (older enumerator, sysfs fallback) leaves the VRS control enabled.
+function activeGpuLacksVrs() {
+  const hw = state.hardware;
+  const gpus = hw.gpus || [];
+  const sel = state.config?.gpu_selector || hw.selected_gpu;
+  const found = (sel && gpus.find((g) => g.selector === sel || g.name === sel)) || gpus.find((g) => g.usable) || gpus[0];
+  return found?.vrs === false;
 }
 
 function activeGpuName() {
@@ -568,6 +579,9 @@ function renderProfiles() {
     : launchMode === "portwatch_rt_off"
       ? false
       : (cfg.rt_enabled ?? true);
+  const vrsUnsupported = activeGpuLacksVrs();
+  // Series profiles and PortWatch run the console's own shading: VRS `native`, `off` is a Custom choice.
+  const shownVrs = isPw || vrsUnsupported ? "native" : (cfg.vrs_mode || "native");
   const shownFpsNative = isPw ? false : Boolean(cfg.fps_title_native ?? false);
   const shownFps = isPw ? 0 : Number(cfg.fps_limit ?? 60);
   const modeLock = isPw ? lockBadge("PortWatch") : isDiag ? lockBadge("Diagnostic") : "";
@@ -671,6 +685,12 @@ function renderProfiles() {
                <div class="segmented">
                  <button class="seg-btn ${shownRtEnabled ? "active" : ""}" data-ov-rt="on" type="button">On (Native)</button>
                  <button class="seg-btn ${!shownRtEnabled ? "active" : ""}" data-ov-rt="off" type="button">Off</button>
+               </div>
+
+               <div class="form-label">Variable Rate Shading (VRS) ${pwLock} ${vrsUnsupported ? lockBadge("Unsupported by GPU") : ""} ${hintTip("Native (Console) applies the title's own D3D12 shading rates through VK_KHR_fragment_shading_rate. Off forces full-rate 1x1 shading (VKB_VRS_MODE=off). Series S, Series X and PortWatch lock Native. Takes effect live from F10, Renderer.")}</div>
+               <div class="segmented">
+                 <button class="seg-btn ${shownVrs === "native" ? "active" : ""}" data-ov-vrs="native" type="button" ${vrsUnsupported || isPw ? "disabled" : ""}>Native (Console)</button>
+                 <button class="seg-btn ${shownVrs === "off" ? "active" : ""}" data-ov-vrs="off" type="button" ${vrsUnsupported || isPw ? "disabled" : ""}>Off (Force 1x1 Full Rate)</button>
                </div>
 
                <div class="form-label">Shadow / probe scale ${hintTip("Scales shadow and lighting probe cost on lower-tier GPUs.")}</div>
@@ -1362,8 +1382,8 @@ function bindViewHandlers(root) {
 
   // Overlay & Profiles
   const LOCKED_PROFILES = {
-    "series-s": { label: "Series S", console_profile: "series-s", output_resolution: "1920x1080", render_scale_auto: false, render_scale: 0.67, rt_enabled: true, present_mode: "mailbox", shadow_scale: "native", mip_drop: 0, streaming_budget_mb: 0, sharpen: 0, aniso: "off", upscaler: "auto" },
-    "series-x": { label: "Series X", console_profile: "series-x", output_resolution: "3840x2160", render_scale_auto: false, render_scale: 0.67, rt_enabled: true, present_mode: "mailbox", shadow_scale: "native", mip_drop: 0, streaming_budget_mb: 0, sharpen: 0, aniso: "off", upscaler: "auto" },
+    "series-s": { label: "Series S", console_profile: "series-s", output_resolution: "1920x1080", render_scale_auto: false, render_scale: 0.67, rt_enabled: true, present_mode: "mailbox", shadow_scale: "native", mip_drop: 0, streaming_budget_mb: 0, sharpen: 0, aniso: "off", upscaler: "auto", vrs_mode: "native" },
+    "series-x": { label: "Series X", console_profile: "series-x", output_resolution: "3840x2160", render_scale_auto: false, render_scale: 0.67, rt_enabled: true, present_mode: "mailbox", shadow_scale: "native", mip_drop: 0, streaming_budget_mb: 0, sharpen: 0, aniso: "off", upscaler: "auto", vrs_mode: "native" },
   };
   root.querySelectorAll("[data-ov-profile-mode]").forEach((btn) => {
     btn.onclick = async () => {
@@ -1390,6 +1410,7 @@ function bindViewHandlers(root) {
       state.config.sharpen = p.sharpen;
       state.config.aniso = p.aniso;
       state.config.upscaler = p.upscaler;
+      state.config.vrs_mode = p.vrs_mode;
       try {
         state.hardware = await invoke("save_config", { cfg: state.config });
         render();
@@ -1481,6 +1502,13 @@ function bindViewHandlers(root) {
   });
   root.querySelectorAll("[data-ov-shadow]").forEach((btn) => {
     btn.onclick = () => { state.config.shadow_scale = btn.dataset.ovShadow; render(); };
+  });
+  root.querySelectorAll("[data-ov-vrs]").forEach((btn) => {
+    btn.onclick = () => {
+      if (btn.disabled) return;
+      state.config.vrs_mode = btn.dataset.ovVrs === "off" ? "off" : "native";
+      render();
+    };
   });
   root.querySelectorAll("[data-ov-rt]").forEach((btn) => {
     btn.onclick = () => { state.config.rt_enabled = btn.dataset.ovRt === "on"; render(); };

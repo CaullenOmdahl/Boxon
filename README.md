@@ -68,7 +68,7 @@ Overlapped off-thread work (outside `vkback-live` critical path): `liststage` `8
 | **Series X** | `series-x` | `3840×2160` @ `0.67×` | `true` | `0` | `native` | `auto` |
 | **Max** | `series-x` | `3840×2160` @ `1.00×` | `true` | `0` | `native` | `auto` |
 
-All presets run uncapped (`fps_limit = 0`) on Direct Vulkan (`vkback` + `umem`) with a warmed PSO cache. · See [docs/release-benchmark-policy.md](docs/release-benchmark-policy.md) for pre-release gate criteria.
+All presets run uncapped (`fps_limit = 0`) on Direct Vulkan (`vkback` + `umem`) with a warmed PSO cache. All presets run Variable Rate Shading `native` (`vrs_mode = native`, `VKB_VRS_MODE`); `off` (force 1x1) is a Custom-profile choice for A/B only. · See [docs/release-benchmark-policy.md](docs/release-benchmark-policy.md) for pre-release gate criteria.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="brand/readme/divider-dark.svg">
@@ -152,7 +152,7 @@ BOXON_BACKEND=vulkan boxon.exe run <path/to/target.exe> --execute --console seri
 
 - **Backend Selection:** `BOXON_BACKEND=vulkan` (default direct path) or `BOXON_BACKEND=d3d12` (`vkd3d-proton` oracle path with `WINEDLLOVERRIDES="d3d12,d3d12core,dxgi,d3dcompiler_47=n"` and ambient RT fallback).
 - **GPU Selection:** `BOXON_GPU=pci:0000:03:00.0` or `[gpu] device` in `boxon.toml`; run `boxon config` to inspect detected GPUs ([docs/gpu-selection.md](docs/gpu-selection.md)).
-- **Controls & Overlay:** XInput / DualSense controllers, keyboard fallback (`WASD`/`IJKL`, `Enter`/`O`, `Alt+Enter`/`F11` fullscreen), and **`F10` / 250 ms `View + Menu` hold** (or `boxon-gui`) for frame limiter, resolution/shadow scale, `rt_enabled`, and VRAM presets.
+- **Controls & Overlay:** XInput / DualSense controllers, keyboard fallback (`WASD`/`IJKL`, `Enter`/`O`, `Alt+Enter`/`F11` fullscreen), and **`F10` / 250 ms `View + Menu` hold** (or `boxon-gui`) for frame limiter, resolution/shadow scale, `rt_enabled`, `vrs_mode` (Variable Rate Shading, `native`|`off`, disabled on GPUs without `VK_KHR_fragment_shading_rate`), and VRAM presets.
 
 ## Local CI & Release Builds
 

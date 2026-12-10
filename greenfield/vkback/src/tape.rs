@@ -68,11 +68,16 @@ pub struct Fns {
     pub mesh: ash::ext::mesh_shader::Device,
     pub dbx: ash::ext::descriptor_buffer::Device,
     pub debug_utils: Option<ash::ext::debug_utils::Device>,
+    /// `vkCmdSetFragmentShadingRateKHR` when the device has `VK_KHR_fragment_shading_rate` (#214).
+    pub fsr: Option<ash::khr::fragment_shading_rate::Device>,
 }
+
+pub use crate::dev::vrs::VrsPass;
 
 /// A begin_rendering's info with its attachments owned.
 #[derive(Clone)]
 pub struct Rendering {
+    pub vrs: Option<VrsPass>,
     pub flags: vk::RenderingFlags,
     pub area: vk::Rect2D,
     pub layers: u32,
@@ -164,6 +169,8 @@ pub enum Op {
     DepthWriteEnable(bool),
     PrimitiveTopology(vk::PrimitiveTopology),
     PrimitiveRestartEnable(bool),
+    /// `vkCmdSetFragmentShadingRateKHR` (#214): only taped on a device with the extension.
+    FragmentShadingRate(vk::Extent2D, [vk::FragmentShadingRateCombinerOpKHR; 2]),
     BeginLabel { at: u32, len: u32, color: [f32; 4] },
     EndLabel,
 }
@@ -217,6 +224,11 @@ impl TapeData {
     }
 
     pub fn begin_rendering(&mut self, ri: &vk::RenderingInfo<'_>) {
+        self.begin_rendering_vrs(ri, None);
+    }
+
+    /// `begin_rendering` with the pass's shading-rate attachment (#214).
+    pub fn begin_rendering_vrs(&mut self, ri: &vk::RenderingInfo<'_>, vrs: Option<VrsPass>) {
         assert!(ri.p_next.is_null(), "tape: RenderingInfo with a p_next chain");
         let colors: &[vk::RenderingAttachmentInfo] = if ri.color_attachment_count == 0 {
             &[]
@@ -225,6 +237,7 @@ impl TapeData {
         };
         let one = |p: *const vk::RenderingAttachmentInfo| unsafe { p.as_ref() }.map(|x| own!(RenderingAttachmentInfo, x));
         self.ops.push(Op::BeginRendering(Box::new(Rendering {
+            vrs,
             flags: ri.flags,
             area: ri.render_area,
             layers: ri.layer_count,
@@ -718,6 +731,13 @@ fn worker(f: &Fns, family: u32, timeline: vk::Semaphore, q: &TapeQueue, failed: 
     }
 }
 
+/// The pass's `VkRenderingFragmentShadingRateAttachmentInfoKHR`: `GENERAL` is a valid layout for it
+/// (VUID-VkRenderingFragmentShadingRateAttachmentInfoKHR-imageView-06147) and the one every image of the
+/// backend stays in, so no `FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR` transition is needed.
+pub fn vrs_attachment_info(v: VrsPass) -> vk::RenderingFragmentShadingRateAttachmentInfoKHR<'static> {
+    vk::RenderingFragmentShadingRateAttachmentInfoKHR::default().image_view(v.view).image_layout(vk::ImageLayout::GENERAL).shading_rate_attachment_texel_size(v.texel)
+}
+
 /// Records one command into a real command buffer.
 ///
 /// # Safety
@@ -745,6 +765,10 @@ pub unsafe fn replay(f: &Fns, cb: vk::CommandBuffer, op: &Op, bytes: &[u8]) {
                 }
                 if let Some(x) = r.stencil.as_ref() {
                     ri = ri.stencil_attachment(x);
+                }
+                let mut fsr = r.vrs.map(vrs_attachment_info);
+                if let Some(x) = fsr.as_mut() {
+                    ri = ri.push_next(x);
                 }
                 d.cmd_begin_rendering(cb, &ri)
             }
@@ -793,6 +817,12 @@ pub unsafe fn replay(f: &Fns, cb: vk::CommandBuffer, op: &Op, bytes: &[u8]) {
             Op::DepthWriteEnable(e) => d.cmd_set_depth_write_enable(cb, *e),
             Op::PrimitiveTopology(t) => d.cmd_set_primitive_topology(cb, *t),
             Op::PrimitiveRestartEnable(e) => d.cmd_set_primitive_restart_enable(cb, *e),
+            // Only taped where the device has the extension (`pipejob::VRS_DYNAMIC` gates the recorder).
+            Op::FragmentShadingRate(size, ops) => {
+                if let Some(fsr) = &f.fsr {
+                    (fsr.fp().cmd_set_fragment_shading_rate_khr)(cb, size, ops)
+                }
+            }
             Op::BeginLabel { at, len, color } => {
                 if let Some(du) = &f.debug_utils
                     && let Ok(name) = std::ffi::CStr::from_bytes_with_nul(&bytes[*at as usize..(*at + *len) as usize]) {
@@ -873,12 +903,23 @@ impl Tape {
         direct_or_tape!(self, cb, self.f.dev.cmd_clear_attachments(cb, a, r), Op::ClearAttachments(a.to_vec(), r.to_vec()))
     }
     pub unsafe fn cmd_begin_rendering(&self, cb: vk::CommandBuffer, ri: &vk::RenderingInfo<'_>) {
-        direct_or_tape!(self, cb, self.f.dev.cmd_begin_rendering(cb, ri), {
+        unsafe { self.cmd_begin_rendering_vrs(cb, ri, None) }
+    }
+    /// `cmd_begin_rendering` with the pass's shading-rate attachment (#214), chained here for a real
+    /// command buffer and carried in the taped `Rendering` for a virtual one.
+    pub unsafe fn cmd_begin_rendering_vrs(&self, cb: vk::CommandBuffer, ri: &vk::RenderingInfo<'_>, vrs: Option<VrsPass>) {
+        direct_or_tape!(self, cb, {
+            let mut fsr = vrs.map(vrs_attachment_info);
+            match fsr.as_mut() {
+                Some(x) => self.f.dev.cmd_begin_rendering(cb, &(*ri).push_next(x)),
+                None => self.f.dev.cmd_begin_rendering(cb, ri),
+            }
+        }, {
             assert!(ri.p_next.is_null(), "tape: RenderingInfo with a p_next chain");
             // SAFETY: the counts and pointers of a RenderingInfo the caller built from slices and references.
             let colors: &[vk::RenderingAttachmentInfo] = if ri.color_attachment_count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(ri.p_color_attachments, ri.color_attachment_count as usize) } };
             let one = |p: *const vk::RenderingAttachmentInfo| unsafe { p.as_ref() }.map(|x| own!(RenderingAttachmentInfo, x));
-            Op::BeginRendering(Box::new(Rendering { flags: ri.flags, area: ri.render_area, layers: ri.layer_count, view_mask: ri.view_mask, colors: own_all!(RenderingAttachmentInfo, colors), depth: one(ri.p_depth_attachment), stencil: one(ri.p_stencil_attachment) }))
+            Op::BeginRendering(Box::new(Rendering { vrs, flags: ri.flags, area: ri.render_area, layers: ri.layer_count, view_mask: ri.view_mask, colors: own_all!(RenderingAttachmentInfo, colors), depth: one(ri.p_depth_attachment), stencil: one(ri.p_stencil_attachment) }))
         })
     }
     pub unsafe fn cmd_end_rendering(&self, cb: vk::CommandBuffer) {
@@ -995,6 +1036,15 @@ impl Tape {
     }
     pub unsafe fn cmd_set_primitive_restart_enable(&self, cb: vk::CommandBuffer, e: bool) {
         direct_or_tape!(self, cb, self.f.dev.cmd_set_primitive_restart_enable(cb, e), Op::PrimitiveRestartEnable(e))
+    }
+    /// `vkCmdSetFragmentShadingRateKHR` (#214). Only called on a device with the extension
+    /// (`pipejob::VRS_DYNAMIC`); without its dispatch table it records nothing.
+    pub unsafe fn cmd_set_fragment_shading_rate(&self, cb: vk::CommandBuffer, size: vk::Extent2D, ops: [vk::FragmentShadingRateCombinerOpKHR; 2]) {
+        if is_virtual(cb) {
+            self.push(cb, Op::FragmentShadingRate(size, ops))
+        } else if let Some(fsr) = &self.f.fsr {
+            unsafe { (fsr.fp().cmd_set_fragment_shading_rate_khr)(cb, &size, &ops) }
+        }
     }
     pub unsafe fn cmd_begin_debug_label(&self, cb: vk::CommandBuffer, name: &std::ffi::CStr, color: [f32; 4]) {
         let Some(du) = &self.f.debug_utils else { return };

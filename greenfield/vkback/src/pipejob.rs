@@ -277,6 +277,32 @@ pub const DYNAMIC: [vk::DynamicState; 7] = [
 /// vkd3d-proton (state.c:4807, set per draw at command.c:8542): it depends on the topology.
 pub const DYNAMIC_INPUT: [vk::DynamicState; 2] = [vk::DynamicState::PRIMITIVE_TOPOLOGY, vk::DynamicState::PRIMITIVE_RESTART_ENABLE];
 
+/// `VK_KHR_fragment_shading_rate` is enabled on the device (`dev::init_vrs`): every graphics pipeline then has
+/// `VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR` and each draw records it (`pipestate::ListState::record`).
+/// Off for a device without the extension, where no shading-rate command is ever recorded.
+// INVARIANT (#214): this flag, the pipelines' dynamic state and the per-draw `vkCmdSetFragmentShadingRateKHR` are one
+// contract. A pipeline made without the state must never see the command (invalid usage), and a pipeline with it
+// must have the command recorded before its first draw (the value is undefined until set): `record` sets it
+// whenever it is given a `Resolved` rate, and the callers give one exactly when this flag is on (`draw_vrs`).
+pub static VRS_DYNAMIC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The graphics pipeline's dynamic states: [`DYNAMIC`], the input assembly ones of a pipeline with a vertex
+/// stage (`mesh` false), the vertex binding strides (`strides`) and the fragment shading rate (`vrs`: the
+/// device has it). The one place that lists them for `make_gfx`.
+pub fn dynamic_states(mesh: bool, strides: bool, vrs: bool) -> Vec<vk::DynamicState> {
+    let mut s = DYNAMIC.to_vec();
+    if !mesh {
+        s.extend(DYNAMIC_INPUT);
+    }
+    if strides {
+        s.push(vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE);
+    }
+    if vrs {
+        s.push(vk::DynamicState::FRAGMENT_SHADING_RATE_KHR);
+    }
+    s
+}
+
 /// Whether a graphics pipeline with `bindings` vertex buffer bindings has their strides as dynamic
 /// state (VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE): one with vertex inputs. The one place that
 /// says so, for the pipeline's creation and for the vertex bind cache, which must bind again after
@@ -423,14 +449,8 @@ fn make_gfx(dev: &ash::Device, cache: vk::PipelineCache, gx: &Gfx, sci: &[vk::Pi
     }
     let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&att);
     let is_mesh = sci.iter().any(|x| x.stage == vk::ShaderStageFlags::MESH_EXT);
-    let mut dyn_states = DYNAMIC.to_vec();
-    if !is_mesh {
-        dyn_states.extend(DYNAMIC_INPUT);
-    }
-    if strides_dynamic(gx.vbinds.len()) {
-        dyn_states.push(vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE);
-    }
-    let dy = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
+    let dyn_states = dynamic_states(is_mesh, strides_dynamic(gx.vbinds.len()), VRS_DYNAMIC.load(std::sync::atomic::Ordering::Relaxed));
+    let dy =vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
     let mut ri = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&cfmt).depth_attachment_format(if fmt::is_depth(dfmt) { dfmt } else { vk::Format::UNDEFINED }).stencil_attachment_format(if fmt::has_stencil(dfmt) { dfmt } else { vk::Format::UNDEFINED });
     let mut ci = vk::GraphicsPipelineCreateInfo::default().flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT).stages(sci);
     if !is_mesh {
@@ -836,6 +856,22 @@ pub fn save_cache(dev: &ash::Device, cache: vk::PipelineCache, path: &PathBuf) -
     std::fs::write(&tmp, &data).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
     Ok(data.len())
+}
+
+#[cfg(test)]
+mod vrs_dynamic_tests {
+    use super::*;
+
+    /// The fragment shading rate is a dynamic state exactly where the device has VRS (#214), and costs
+    /// the others nothing.
+    #[test]
+    fn dynamic_states_hold_the_shading_rate_only_with_vrs() {
+        let has = |v: &[vk::DynamicState]| v.contains(&vk::DynamicState::FRAGMENT_SHADING_RATE_KHR);
+        assert!(!has(&dynamic_states(false, true, false)));
+        assert!(has(&dynamic_states(false, true, true)));
+        assert!(has(&dynamic_states(true, false, true)), "mesh pipelines too");
+        assert_eq!(dynamic_states(false, false, true).len(), dynamic_states(false, false, false).len() + 1);
+    }
 }
 
 #[cfg(test)]

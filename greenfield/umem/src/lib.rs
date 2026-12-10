@@ -566,6 +566,7 @@ pub struct Memory {
     ray_query: bool,
     debug_utils: bool,
     host_image_copy: bool,
+    fragment_shading_rate: bool,
     sparse_queue: vk::Queue,
     present_queue: Option<(vk::Queue, u32)>,
     compute_queue: Option<(vk::Queue, u32)>,

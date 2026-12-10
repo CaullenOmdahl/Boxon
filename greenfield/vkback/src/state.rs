@@ -193,7 +193,7 @@ pub struct SyncState {
     pub(crate) pro_root_uavs: Vec<u64>,
     pub(crate) since: (vk::PipelineStageFlags2, vk::AccessFlags2),
     pub(crate) body_ops: u32,
-    pub(crate) pass_open: Option<(Vec<TargetRef>, Option<TargetRef>, vk::Extent2D)>,
+    pub(crate) pass_open: Option<(Vec<TargetRef>, Option<TargetRef>, vk::Extent2D, crate::dev::vrs::PassVrs)>,
     pub(crate) bound: (vk::CommandBuffer, [vk::Pipeline; 2], [vk::PipelineLayout; 2]),
     pub sync_stats: SyncStats,
 }

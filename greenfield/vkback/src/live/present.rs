@@ -103,6 +103,11 @@ impl Live {
             self.tele_deferred = 2;
             demote_tick = true;
             (self.log)(&format!("  pipeline state since the last line: {}", self.be.pipes.pstate.report()));
+            // #214: the VRS counters (cumulative): proof the title uses RSSetShadingRate / the image and that the
+            // device records vkCmdSetFragmentShadingRateKHR; absent on a device without the extension.
+            if self.be.d.vrs.any() {
+                (self.log)(&format!("  {}", crate::dev::vrs::report(&self.be.d.vrs, crate::config_overlay::vrs_mode())));
+            }
             if let Some(line) = self.be.rtas.telemetry_summary() {
                 (self.log)(&format!("  {line}"));
             }

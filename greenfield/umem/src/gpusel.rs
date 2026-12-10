@@ -93,12 +93,15 @@ pub struct Caps {
     pub descriptor_buffer: bool,
     pub robustness2: bool,
     pub mesh_shader: bool,
+    /// VK_KHR_fragment_shading_rate with a pipeline, primitive or attachment rate (optional: variable rate
+    /// shading, #214; a device without it renders every draw at full rate). Not in [`Caps::missing`].
+    pub fragment_shading_rate: bool,
 }
 impl Caps {
     /// Every capability on (tests, and the reference for what "able to run the engine" means).
     pub const ALL: Caps = Caps {
         vulkan_1_3: true, graphics_queue: true, external_memory_fd: true, dma_buf: true, sparse: true,
-        sparse_queue: true, capture_replay: true, descriptor_buffer: true, robustness2: true, mesh_shader: true,
+        sparse_queue: true, capture_replay: true, descriptor_buffer: true, robustness2: true, mesh_shader: true, fragment_shading_rate: true,
     };
 
     /// What `needs` requires that this device lacks, by name; empty when it can run the engine.
@@ -407,9 +410,9 @@ fn report_json(devs: &[GpuInfo], raw: Option<&str>, sel: Option<&Selector>, need
     let devices: Vec<String> = devs.iter().map(|g| {
         let missing: Vec<String> = g.caps.missing(needs).into_iter().map(str::to_owned).collect();
         format!(
-            "{{\"name\":{},\"type\":{},\"vendor_id\":\"{:04x}\",\"device_id\":\"{:04x}\",\"driver\":{},\"pci\":{},\"uuid\":\"{}\",\"local_heap_bytes\":{},\"select_with\":{},\"missing\":{}}}",
+            "{{\"name\":{},\"type\":{},\"vendor_id\":\"{:04x}\",\"device_id\":\"{:04x}\",\"driver\":{},\"pci\":{},\"uuid\":\"{}\",\"local_heap_bytes\":{},\"select_with\":{},\"missing\":{},\"vrs\":{}}}",
             js(&g.name), js(g.kind.name()), g.vendor_id, g.device_id, js(&g.driver), opt(g.pci.map(|p| p.to_string())),
-            uuid_text(&g.uuid), g.local_heap, js(&g.selector().to_string()), list(&missing),
+            uuid_text(&g.uuid), g.local_heap, js(&g.selector().to_string()), list(&missing), g.caps.fragment_shading_rate,
         )
     }).collect();
     let (chosen, why, error, unmatched) = match choice {
@@ -461,6 +464,12 @@ pub unsafe fn describe(instance: &ash::Instance, pdev: vk::PhysicalDevice) -> Gp
     if v12 {
         instance.get_physical_device_features2(pdev, &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut f12));
     }
+    // Variable rate shading (#214): the extension and at least one of its three features.
+    let fsr = has(ash::khr::fragment_shading_rate::NAME) && {
+        let mut ff = vk::PhysicalDeviceFragmentShadingRateFeaturesKHR::default();
+        instance.get_physical_device_features2(pdev, &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut ff));
+        ff.pipeline_fragment_shading_rate == vk::TRUE || ff.primitive_fragment_shading_rate == vk::TRUE || ff.attachment_fragment_shading_rate == vk::TRUE
+    };
     let f = instance.get_physical_device_features(pdev);
     let qfs = instance.get_physical_device_queue_family_properties(pdev);
     let mp = instance.get_physical_device_memory_properties(pdev);
@@ -487,6 +496,7 @@ pub unsafe fn describe(instance: &ash::Instance, pdev: vk::PhysicalDevice) -> Gp
             descriptor_buffer: has(ash::ext::descriptor_buffer::NAME),
             robustness2: has(ash::ext::robustness2::NAME),
             mesh_shader: has(ash::ext::mesh_shader::NAME),
+            fragment_shading_rate: fsr,
         },
     }
 }
@@ -713,6 +723,8 @@ mod tests {
         assert!(j.contains(r#""selector":null,"selector_parsed":null,"selector_unmatched":false"#), "{j}");
         assert!(j.contains(r#""chosen":1,"#), "{j}");
         assert!(j.contains(r#""error":null"#), "{j}");
+        // VK_KHR_fragment_shading_rate is optional and reported per device (#214), for the launcher's VRS control.
+        assert!(j.contains(r#""vrs":true"#), "{j}");
         // Balanced outside strings: a cheap structural check without a JSON parser.
         let (mut depth, mut in_str, mut esc) = (0i32, false, false);
         for c in j.chars() {

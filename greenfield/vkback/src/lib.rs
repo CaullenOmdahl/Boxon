@@ -90,6 +90,7 @@ pub mod notes;
 pub mod landing;
 mod pipewait;
 mod imgmake;
+mod vrsatt;
 mod pins;
 mod imgpool;
 mod xlate;

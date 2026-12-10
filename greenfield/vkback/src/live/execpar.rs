@@ -275,6 +275,8 @@ struct BackendSnap<'a> {
     debug_labels: bool,
     slab_targets: &'a [PreTargetCall],
     slab_clears: &'a [PreClearCall],
+    slab_vrs: &'a [PreVrsImage],
+    vrs: crate::dev::vrs::VrsCaps,
     slab_tex_copies: &'a [PreparedTexCopy],
     slab_exact_reads: &'a [(u32, crate::exact::Key, u64)],
 }
@@ -609,6 +611,14 @@ impl Live {
                             return None;
                         }
                 }
+                // #214: the shading-rate image never makes the list serial: an image the device cannot use is
+                // resolved to `None` in the second pass (counted), and the draws run at the pipeline rate.
+                Entry::SetShadingRateImage => {
+                    let resource = frame::rd::Rd::new(cl.args(c)).u64();
+                    if resource != 0 {
+                        self.obj(resource, c.seq);
+                    }
+                }
                 Entry::ClearRtv | Entry::ClearDsv => {
                     let mut a = frame::rd::Rd::new(cl.args(c));
                     let handle = a.u64();
@@ -849,6 +859,7 @@ impl Live {
 
         let t_base = slabs.targets.len();
         let c_base = slabs.clears.len();
+        let v_base = slabs.vrs_imgs.len();
         let tc_base = slabs.tex_copies.len();
         for &cidx in &cl.special_calls {
             let c = &calls[cidx as usize];
@@ -906,6 +917,11 @@ impl Live {
                         depth,
                         depth_fmt,
                     });
+                }
+                Entry::SetShadingRateImage => {
+                    let resource = frame::rd::Rd::new(cl.args(c)).u64();
+                    let att = self.be.vrs_attachment(resource);
+                    slabs.vrs_imgs.push(PreVrsImage { call_idx: cidx, att });
                 }
                 Entry::ClearRtv | Entry::ClearDsv => {
                     let is_dsv = e == Entry::ClearDsv;
@@ -1114,6 +1130,7 @@ impl Live {
             clamp_head_base,
             targets: t_base..slabs.targets.len(),
             clears: c_base..slabs.clears.len(),
+            vrs_imgs: v_base..slabs.vrs_imgs.len(),
             tex_copies: tc_base..slabs.tex_copies.len(),
             exact_reads: er_base..slabs.exact_reads.len(),
             texback_ids: tb_base..slabs.texback_ids.len(),

@@ -52,7 +52,8 @@ impl VulkanBackend {
             let (set_layouts, pipe_layout) = (layout.sets, layout.pipe);
             let samplers: Vec<vk::Sampler> = vec![];
             let mesh = ash::ext::mesh_shader::Device::new(&d.instance, &d.dev);
-            let vk = tape::Tape::new(tape::Fns { dev: d.dev.clone(), m5: d.m5.clone(), mesh, dbx: dbx.clone(), debug_utils: d.debug_utils.clone() }, d.pool, d.family);
+            let vk = tape::Tape::new(tape::Fns { dev: d.dev.clone(), m5: d.m5.clone(), mesh, dbx: dbx.clone(), debug_utils: d.debug_utils.clone(), fsr: d.fsr.clone() }, d.pool, d.family);
+            crate::config_overlay::set_vrs_supported(d.vrs.supported());
             let gpl_on = gpl::enabled(d.gpl_fast);
             let accel_fn = rtas::RtasPool::is_supported(&d).then(|| ash::khr::acceleration_structure::Device::new(&d.instance, &d.dev));
             let mut rtas = rtas::RtasPool::new(if accel_fn.is_some() { rtas::RtasPool::query_min_scratch_alignment(&d.instance, d.phys) } else { 256 });
@@ -757,8 +758,11 @@ impl VulkanBackend {
         cb
     }
 
+    /// Whether the open pass is the one the list's next draw needs: the same targets and the same
+    /// shading-rate attachment (a pass takes it only at `vkCmdBeginRendering`, #214).
     pub(crate) fn same_pass(&self) -> bool {
-        self.sync.pass_open.as_ref().is_some_and(|(t, d, _)| *t == self.rec.targets && *d == self.rec.depth_target)
+        let want = crate::dev::vrs::want_attachment(self.rec.vrs_att, &self.d.vrs, crate::config_overlay::vrs_mode());
+        self.sync.pass_open.as_ref().is_some_and(|(t, d, _, v)| *t == self.rec.targets && *d == self.rec.depth_target && crate::dev::vrs::same_attachment(want, v))
     }
 
     pub(crate) fn end_pass(&mut self, cb: vk::CommandBuffer) {

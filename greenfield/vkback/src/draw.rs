@@ -318,8 +318,11 @@ impl crate::VulkanBackend {
         let can_reuse = keep && self.same_pass() && !(self.rec.topology == 17 && !rect_gs);
         let (mut colors, mut ext, mut att_layers, mut depth_att, mut has_stencil) =
             (Vec::new(), vk::Extent2D { width: 0, height: 0 }, u32::MAX, None, false);
+        // The pass's shading-rate attachment (#214): kept with an open pass, decided at the start of a new one.
+        let mut pass_vrs = crate::dev::vrs::PassVrs::default();
         if can_reuse {
             ext = self.sync.pass_open.as_ref().unwrap().2;
+            pass_vrs = self.sync.pass_open.as_ref().unwrap().3;
         } else {
             for i in 0..self.rec.targets.len() {
                 let r = self.rec.targets[i].resource;
@@ -443,10 +446,13 @@ impl crate::VulkanBackend {
                 if self.d.has_debug_labels() {
                     self.vk.cmd_begin_debug_label(cb, c"pass: draw", [0.25, 0.65, 0.95, 1.0]);
                 }
-                self.vk.cmd_begin_rendering(cb, &ri);
+                let want = crate::dev::vrs::want_attachment(self.rec.vrs_att, &self.d.vrs, crate::config_overlay::vrs_mode());
+                let (pv, vrs_pass) = crate::dev::vrs::begin_pass(want, ext, &self.d.vrs);
+                pass_vrs = pv;
+                self.vk.cmd_begin_rendering_vrs(cb, &ri, vrs_pass);
                 self.prof_render_pass(ext);
                 if keep {
-                    self.sync.pass_open = Some((self.rec.targets.clone(), self.rec.depth_target, ext));
+                    self.sync.pass_open = Some((self.rec.targets.clone(), self.rec.depth_target, ext, pass_vrs));
                 }
             }
             if self.marks_on {
@@ -460,7 +466,8 @@ impl crate::VulkanBackend {
             let bytes = std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 4);
             self.vk.cmd_push_constants(cb, layout, vk::ShaderStageFlags::ALL, 0, bytes);
             self.pipes.pstate.pipeline = id;
-            self.rec.list_state.record(&self.vk, cb, self.pipes.pipelines.get(&id).and_then(|p| p.graphics.as_deref()), topo, call_kind_mesh, vp, sc, &mut self.pipes.pstate);
+            let vrs = crate::dev::vrs::draw_rate(self.rec.shading_rate, self.rec.shading_rate_image, &self.d.vrs, crate::config_overlay::vrs_mode(), pass_vrs);
+            self.rec.list_state.record(&self.vk, cb, self.pipes.pipelines.get(&id).and_then(|p| p.graphics.as_deref()), topo, call_kind_mesh, vp, sc, vrs, &mut self.pipes.pstate);
             // Before the vertex binds: a pipeline without dynamic strides in between took them (a mesh
             // draw binds no vertex buffers and counts as one).
             self.rec.list_state.set.pipeline(!call_kind_mesh && pipejob::strides_dynamic(vb_slots.len()));
