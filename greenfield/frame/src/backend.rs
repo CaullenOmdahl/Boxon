@@ -160,6 +160,10 @@ pub trait Backend {
     fn dispatch_mesh(&mut self, _x: u32, _y: u32, _z: u32) {}
     /// Console mesh dispatch (`DispatchMeshX`): arguments not decoded further.
     fn dispatch_mesh_x(&mut self, _groups: u32, _a: u64, _b: u64, _c: u64) {}
+    /// `RSSetShadingRate`: the D3D12 rate and its two combiner enums.
+    fn set_shading_rate(&mut self, _rate: u32, _comb0: u32, _comb1: u32) {}
+    /// `RSSetShadingRateImage`: the shading-rate image object (0: none).
+    fn set_shading_rate_image(&mut self, _resource: u64) {}
     fn execute_indirect(&mut self, _sig: Id, _max: u32, _args: Id, _args_offset: u64, _count: Id, _count_offset: u64) {}
     fn clear_rtv(&mut self, _target: TargetRef, _color: [f32; 4], _rects: &[Rect]) {}
     fn clear_dsv(&mut self, _target: TargetRef, _flags: u32, _depth: f32, _stencil: u8, _rects: &[Rect]) {}

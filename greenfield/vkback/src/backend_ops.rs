@@ -277,6 +277,14 @@ impl Backend for VulkanBackend {
         self.record_mesh_indirect(loc, indirect);
     }
 
+    fn set_shading_rate(&mut self, rate: u32, comb0: u32, comb1: u32) {
+        self.rec.shading_rate = (rate, comb0, comb1);
+    }
+
+    fn set_shading_rate_image(&mut self, resource: u64) {
+        self.rec.shading_rate_image = resource;
+    }
+
     /// `DispatchMesh(x, y, z)`: the title's mesh programs are one-dimensional and take `x` groups only,
     /// as boxon-gpu-vk's list.rs `dispatch_mesh` -> draw.rs `DispatchMesh(x, 1, 1)` (y and z counted when not 1,
     /// there warned once); the indirect records likewise (clamp.comp, shore-jar).

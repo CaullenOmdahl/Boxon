@@ -583,10 +583,74 @@ extern "system" fn shading_rate(this: This, rate: u32, combiners: *const u32) {
     if !valid_rate {
         tracing::debug!(rate, "RSSetShadingRate: unrecognized shading rate enum");
     }
-    if !combiners.is_null() {
+    let ops = (!combiners.is_null()).then(|| {
         // SAFETY: D3D12 passes an array of two D3D12_SHADING_RATE_COMBINER values when non-null.
-        let ops = unsafe { std::slice::from_raw_parts(combiners, 2) };
+        unsafe { std::slice::from_raw_parts(combiners, 2) }
+    });
+    if let Some(ops) = ops {
         tracing::trace!(rate, combiners = ?ops, "RSSetShadingRate");
+    }
+    let (c0, c1) = ops.map_or((u32::MAX, u32::MAX), |o| (o[0], o[1]));
+    #[cfg(feature = "diagnostics")]
+    vrs_census::rate(rate, (c0, c1));
+    #[cfg(all(windows, feature = "vklive"))]
+    crate::record::call!(crate::record::Entry::SetShadingRate, this, rate, c0, c1);
+}
+
+/// `RSSetShadingRateImage(resource)` (slot 125 / `0x3e8`, newer `0x3f8`):
+/// recorded for the backend; execution (Tier-2 attachment) lands with #214.
+extern "system" fn shading_rate_image(this: This, image: This) {
+    #[cfg(feature = "diagnostics")]
+    vrs_census::image(image as usize as u64);
+    #[cfg(all(windows, feature = "vklive"))]
+    crate::record::call!(crate::record::Entry::SetShadingRateImage, this, image);
+    let _ = (this, image);
+}
+
+/// Diagnostics-only census for `#214`: which VRS calls the title makes before any
+/// execution path exists. Values and call counts, totals at every power of two.
+#[cfg(feature = "diagnostics")]
+mod vrs_census {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static RATE_CALLS: AtomicU64 = AtomicU64::new(0);
+    static RATES: Mutex<Vec<((u32, u32, u32), u64)>> = Mutex::new(Vec::new());
+    static IMAGE_CALLS: AtomicU64 = AtomicU64::new(0);
+    static IMAGES: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+    pub(super) fn rate(rate: u32, (c0, c1): (u32, u32)) {
+        let calls = RATE_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut seen = RATES.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (rate, c0, c1);
+        if let Some((_, n)) = seen.iter_mut().find(|(v, _)| *v == key) {
+            *n += 1;
+        } else if seen.len() < 32 {
+            seen.push((key, 1));
+            tracing::warn!(rate, c0, c1, calls, distinct = seen.len(), "list slot 0x3e0/0x3f0 (RSSetShadingRate): a new value");
+        }
+        if calls.is_power_of_two() && calls >= 1024 {
+            let counts: Vec<String> = seen
+                .iter()
+                .map(|((r, a, b), n)| format!("{r:#x}/{a:#x}/{b:#x}:{n}"))
+                .collect();
+            tracing::warn!(calls, values = %counts.join(" "), "list slot 0x3e0/0x3f0 (RSSetShadingRate): totals");
+        }
+    }
+
+    pub(super) fn image(image: u64) {
+        let calls = IMAGE_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut seen = IMAGES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, n)) = seen.iter_mut().find(|(v, _)| *v == image) {
+            *n += 1;
+        } else if seen.len() < 16 {
+            seen.push((image, 1));
+            tracing::warn!(image = format_args!("{image:#x}"), calls, distinct = seen.len(), "list slot 0x3e8/0x3f8 (RSSetShadingRateImage): a new value");
+        }
+        if calls.is_power_of_two() && calls >= 1024 {
+            let counts: Vec<String> = seen.iter().map(|(v, n)| format!("{v:#x}:{n}")).collect();
+            tracing::warn!(calls, values = %counts.join(" "), "list slot 0x3e8/0x3f8 (RSSetShadingRateImage): totals");
+        }
     }
 }
 
@@ -1119,7 +1183,8 @@ const fn newer_slot(slot: usize) -> usize {
 /// shortcut: 0x470 (`OMSetSampleMaskX`: 2x2 quad pixel masks for LOD
 /// fades, ~30 % of its calls non-trivial in complex scenes) is ignored; queue row smask
 /// ([`slot_470`] counts it).
-const NEWER_METHODS: [(usize, *const ()); 3] = [
+const NEWER_METHODS: [(usize, *const ()); 4] = [
+    (127, shading_rate_image as *const ()), // 0x3f8 shading-rate image
     (142, slot_470 as *const ()),
     (146, barrier_groups as *const ()),
     (148, allocate_upload as *const ()),
@@ -1142,6 +1207,7 @@ const fn list_table(newer: bool) -> [*const (); 160] {
         f[NEWER_METHODS[i].0] = NEWER_METHODS[i].1;
         i += 1;
     }
+
     f
 }
 
@@ -1156,6 +1222,12 @@ const _: () = assert!(object::slots(&NEWER_LIST_FUNCTIONS) >= object::console_sl
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn diagnostics_wires_the_shading_rate_image_slot() {
+        assert!(!list_table(true)[newer_slot(125)].is_null());
+    }
 
     #[test]
     fn every_inline_command_falls_back_to_the_table() {

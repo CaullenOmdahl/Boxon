@@ -413,6 +413,8 @@ pub(super) trait FastCmdVisitor {
     fn dispatch_x_short(&mut self, len: usize);
     fn dispatch_mesh(&mut self, x: u32, y: u32, z: u32);
     fn dispatch_mesh_x(&mut self, groups: u32, a: u64, b: u64, c: u64);
+    fn set_shading_rate(&mut self, rate: u32, comb0: u32, comb1: u32);
+    fn set_shading_rate_image(&mut self, resource: u64);
     fn execute_indirect(&mut self, sig: u64, max: u32, args: u64, off: u64, cnt: u64, coff: u64);
     fn set_pipeline(&mut self, p: u64);
     fn set_root_table(&mut self, stage: Stage, slot: u32, handle: u64);
@@ -515,6 +517,8 @@ pub(super) fn dispatch_wire_entry<V: FastCmdVisitor>(v: &mut V, e: Entry, args: 
         },
         Entry::DispatchMesh => v.dispatch_mesh(a.u32(), a.u32(), a.u32()),
         Entry::DispatchMeshX => v.dispatch_mesh_x(a.u32(), a.u64(), a.u64(), a.u64()),
+        Entry::SetShadingRate => v.set_shading_rate(a.u32(), a.u32(), a.u32()),
+        Entry::SetShadingRateImage => v.set_shading_rate_image(a.u64()),
         Entry::ExecuteIndirect => {
             v.execute_indirect(a.u64(), a.u32(), a.u64(), a.u64(), a.u64(), a.u64());
         }
@@ -743,6 +747,14 @@ impl<S: CmdSink> FastCmdVisitor for CmdSinkAdapter<'_, S> {
     #[inline]
     fn dispatch_mesh_x(&mut self, groups: u32, a: u64, b: u64, c: u64) {
         self.sink.be_mut().dispatch_mesh_x(groups, a, b, c);
+    }
+    #[inline]
+    fn set_shading_rate(&mut self, rate: u32, comb0: u32, comb1: u32) {
+        self.sink.be_mut().set_shading_rate(rate, comb0, comb1);
+    }
+    #[inline]
+    fn set_shading_rate_image(&mut self, resource: u64) {
+        self.sink.be_mut().set_shading_rate_image(resource);
     }
     #[inline]
     fn execute_indirect(&mut self, sig: u64, max: u32, args: u64, off: u64, cnt: u64, coff: u64) {
@@ -1717,6 +1729,8 @@ mod tests {
         sc_len: usize,
         barrier_len: usize,
         uav_rects: usize,
+        shading_rate: (u32, u32, u32),
+        shading_rate_image: u64,
     }
 
     impl FastCmdVisitor for WorkerModeMockVisitor {
@@ -1732,6 +1746,12 @@ mod tests {
         fn dispatch_x_short(&mut self, _: usize) {}
         fn dispatch_mesh(&mut self, _: u32, _: u32, _: u32) {}
         fn dispatch_mesh_x(&mut self, _: u32, _: u64, _: u64, _: u64) {}
+        fn set_shading_rate(&mut self, rate: u32, comb0: u32, comb1: u32) {
+            self.shading_rate = (rate, comb0, comb1);
+        }
+        fn set_shading_rate_image(&mut self, resource: u64) {
+            self.shading_rate_image = resource;
+        }
         fn execute_indirect(&mut self, _: u64, _: u32, _: u64, _: u64, _: u64, _: u64) {}
         fn set_pipeline(&mut self, _: u64) {}
         fn set_root_table(&mut self, _: Stage, _: u32, _: u64) {}
@@ -1852,4 +1872,18 @@ mod tests {
             assert_eq!(sink.be.ops, vec![Op::RootConstants(stage, 3, 5, vec![0x3F80_0000])]);
         }
     }
+    #[test]
+    fn decodes_shading_rate_and_image_state() {
+        let mut v = WorkerModeMockVisitor::default();
+        let mut rate = [0u8; 12];
+        rate[..4].copy_from_slice(&0x5u32.to_le_bytes());
+        rate[4..8].copy_from_slice(&0x1u32.to_le_bytes());
+        rate[8..].copy_from_slice(&0x2u32.to_le_bytes());
+        assert!(dispatch_wire_entry(&mut v, Entry::SetShadingRate, &rate));
+        assert_eq!(v.shading_rate, (0x5, 0x1, 0x2));
+        let image = 0x1234u64.to_le_bytes();
+        assert!(dispatch_wire_entry(&mut v, Entry::SetShadingRateImage, &image));
+        assert_eq!(v.shading_rate_image, 0x1234);
+    }
+
 }

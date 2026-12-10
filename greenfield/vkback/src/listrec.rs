@@ -59,6 +59,10 @@ pub struct ListRec {
     pub index_view: Option<frame::d3d::IndexView>,
     /// The next dispatch is counted in threads (`DispatchX` flag 0x20): those threads.
     pub counted_threads: Option<[u32; 3]>,
+    /// `RSSetShadingRate`: the D3D12 rate and its two combiners.
+    pub shading_rate: (u32, u32, u32),
+    /// `RSSetShadingRateImage`: the shading-rate image object (0: none).
+    pub shading_rate_image: u64,
 }
 
 impl ListRec {
@@ -85,6 +89,8 @@ impl ListRec {
             vertex_views: [None; 16],
             index_view: None,
             counted_threads: None,
+            shading_rate: (0, 0, 0),
+            shading_rate_image: 0,
         }
     }
 
