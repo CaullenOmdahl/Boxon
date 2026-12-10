@@ -114,9 +114,21 @@ pub(crate) struct State {
     /// depends on (a barrier, a copy, a pipeline sync: [`State::changed`]); the dedupe in
     /// [`State::reads`] leaves out a table only when it was read at the same epoch.
     epoch: u64,
+    /// The last 2x2 quad sample mask the title set, inverted so the derived default (0) is the
+    /// list's reset value, all ones ([`State::set_quad_sample_mask`]).
+    quad_sample_mask_inv: u64,
 }
 
 impl State {
+    /// Takes the title's 2x2 quad sample mask (list slot `0x470`) and says whether it differs from the
+    /// list's current one: only a change is recorded, so unchanged draws add no tape bytes (#215). A
+    /// list starts at, and `Reset` returns to, all ones.
+    pub(crate) fn set_quad_sample_mask(&mut self, mask: u64) -> bool {
+        let changed = self.quad_sample_mask_inv != !mask;
+        self.quad_sample_mask_inv = !mask;
+        changed
+    }
+
     pub(crate) fn reset(&mut self, pipeline: This) {
         *self = State::default();
         self.pipeline = pipeline as usize;

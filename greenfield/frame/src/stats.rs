@@ -384,6 +384,9 @@ impl Backend for StatsBackend<'_> {
     fn set_stencil_ref(&mut self, _r: u32) {
         self.n("set_stencil_ref");
     }
+    fn set_quad_sample_mask(&mut self, _m: u64) {
+        self.n("set_quad_sample_mask");
+    }
     fn set_depth_bounds(&mut self, _a: f32, _b: f32) {
         self.n("set_depth_bounds");
     }

@@ -164,6 +164,9 @@ pub trait Backend {
     fn set_shading_rate(&mut self, _rate: u32, _comb0: u32, _comb1: u32) {}
     /// `RSSetShadingRateImage`: the shading-rate image object (0: none).
     fn set_shading_rate_image(&mut self, _resource: u64) {}
+    /// `OMSetSampleMaskX`: the 2x2 quad sample mask, four 16-bit pixel lanes (#215); all ones is
+    /// every sample of every pixel. State of the list: a `Reset` returns to all ones.
+    fn set_quad_sample_mask(&mut self, _mask: u64) {}
     fn execute_indirect(&mut self, _sig: Id, _max: u32, _args: Id, _args_offset: u64, _count: Id, _count_offset: u64) {}
     fn clear_rtv(&mut self, _target: TargetRef, _color: [f32; 4], _rects: &[Rect]) {}
     fn clear_dsv(&mut self, _target: TargetRef, _flags: u32, _depth: f32, _stencil: u8, _rects: &[Rect]) {}

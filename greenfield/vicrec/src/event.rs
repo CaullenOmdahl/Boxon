@@ -64,7 +64,7 @@ entries! {
     DispatchX = 43, DispatchMeshX = 44, Sync = 45, ListResetX = 46,
     BarrierGroups = 47, AllocateUpload = 48, BarrierGroupsFull = 49,
     ClearUavUint = 50, ClearUavFloat = 51,
-    SetShadingRate = 52, SetShadingRateImage = 53,
+    SetShadingRate = 52, SetShadingRateImage = 53, SetQuadSampleMask = 54,
     Execute = 100, Signal = 101, Wait = 102, Present = 103, CopyPageMappings = 104,
     CopyPageMappingsRanges = 105,
     CreateQueue = 200, CreateQueueX = 201, CreateAllocator = 202, CreateList = 203,
