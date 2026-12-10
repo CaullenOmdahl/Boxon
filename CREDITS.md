@@ -1,15 +1,68 @@
-# Credits & Upstream Attribution
+# Credits, Attributions & Derived Abstractions
 
 **Boxon** is an independent clean-room **Custom Software Runtime** and proving ground for homebrew development and testing on the **D3D12.X / unified-memory / RDNA2 shader framework** (licensed under `GPL-3.0-or-later`). Because this architecture diverges substantially from upstream D3D12-only trees—introducing direct Vulkan execution (`vkback`), dma-buf zero-copy unified memory (`umem`), Wine unixlib dispatch, and RADV-focused memory/descriptor optimizations—the project is named **Boxon** so its behavior and scope are not confused with upstream repositories.
+
+This page serves as both our **attribution & thank-you page** and a consolidated catalog of the algorithms, tables, runtime ideas, and technical abstractions integrated or adapted from open-source projects across the stack.
+
+---
+
+## 1. Foundational Upstream Projects (`GPL-3.0-or-later`)
 
 Boxon stands directly on the work of two foundational upstream open-source projects:
 
 1. **Upstream D3D12.X Runtime Project** (`GPL-3.0-or-later`; including contributions and fixes from upstream contributor forks)
-   - Clean-room PE32+ image loader (`boxon-loader`, `boxon-pe`), console import resolution & HLE system libraries (`boxon-hle`), initial `D3D12.X` object model (`boxon-gpu`), GFX10 RDNA2-to-DXIL shader compiler (`boxon-shader`), console texture/BCPack/XMA format decoders (`boxon-formats`), offline asset pipeline (`boxon-pipeline`), and strict asset-policy tooling (`xtask`).
-
+   - Clean-room PE32+ image loader (`crates/boxon-loader`, `crates/boxon-pe`), console import resolution & HLE system libraries (`crates/boxon-hle`), initial `D3D12.X` object model (`crates/boxon-gpu`), GFX10 RDNA2-to-DXIL shader compiler (`crates/boxon-shader`), console texture/BCPack/XMA format decoders (`crates/boxon-formats`), offline asset pipeline (`crates/boxon-pipeline`), strict asset-policy tooling (`xtask`), and fast-core CPU affinity helpers (`crates/boxon-gpu-vk/src/cores.rs`).
 2. **Upstream Direct-Vulkan & Unified-Memory Runtime (`vkback` / `umem`)** (`GPL-3.0-or-later`)
    - Direct Vulkan 1.3 renderer (`greenfield/vkback`), dma-buf zero-copy unified memory manager (`greenfield/umem`), frame capture/replay tools (`greenfield/frame`, `greenfield/vicrec`), Wine unixlib transport (`greenfield/wine/vkback-unix`), and software RDNA2 ray-tracing BVH instruction lowering.
 
-## Brand assets
+---
+
+## 2. Derived Algorithms, Tables & Technical Abstractions
+
+Where Boxon implements or adapts algorithms, lookup tables, or Vulkan/D3D12 semantics studied from external open-source codebases, the sources and integration points are documented below:
+
+| Project & License | Derived Abstraction / Component | Integration Points in Boxon |
+| :--- | :--- | :--- |
+| **[MiniXS](https://github.com/Androtim/MiniXS)** (Androtim & Contributors)<br>`GPL-3.0-or-later` | **Shader compiler:** Hardware ray-query (`VK_KHR_ray_query`) lifting (`#61`), 2-bank ping-pong LDS & `exchange_halves_pair` (`#66`), Wave64-in-Wave32 barrier reduction (`made` / `alike` / `pairs`, `#140`), cross-page SMEM split (`#67`), `v_movrels_b32` log2 select tree & constant-selector `v_perm_b32` (`#142`), post-lowering bitcode passes (`guarded_facts`, `simplify_cfg`, float-PHI retyping, uniform descriptor reuse & compiler speedups, `#139`, `#155`), literal-counted loop detection (`#141`), `half_views` raw 16-bit integer views (`#143`), cross-`s_barrier` UAV coherency / AMD WGP aliasing fix (`#154`), in-process translation (`#137`), source/switch-hashed cache invalidation (`#138`), and selective per-shader lowering rules (`#145`).<br>**Renderer, VRAM & Platform:** Selective non-blocking async graphics PSOs (`#68`), bounded lazy pipeline RAM (`#144`), empty command-list skipping & PSO waiter priority inheritance (`#135`), low-VRAM arena block auto-scaling (`#84`), ultrawide & HDR10 PQ swapchain support (`#87`), FSR 3.1 upscaler hook (`#63`), CubeArray/d16/NaN/texback fixes (`#85`), Windows AMD PSO worker cap & MMCSS Pro Audio priority (`#86`), guest `SetThreadPriority` clamping (`#134`), and DualSense PS5 full feature parity (`#159`). | `greenfield/vkshader/`, `greenfield/vkback/`, `crates/boxon-hle/`, `apps/boxon-gui/` |
+| **AMD Address Library (`addrlib` / PAL, via Mesa `src/amd/addrlib`)**<br>`MIT` — © 2007–2026 Advanced Micro Devices, Inc. | GFX10.3 RDNA2 tiled surface sizing (`ComputeSurfaceInfoMacroTiled`, `ComputeThinBlockDimension`, `GetMipTailDim`, `GetMaxNumMipsInTail`), `gfx10SwizzlePattern.h` 256-byte RB+ micro-tile patterns, and `SW_64KB_R_X` pipe/bank XOR address derivation (`Addr2ComputeSurfaceAddrFromCoord`). | [texture.rs](crates/boxon-formats/src/texture.rs), [xor.rs](crates/boxon-formats/src/xor.rs), `greenfield/frame/src/tiling.rs` |
+| **Mesa 3D (`RADV` & `ACO`)**<br>`MIT` — © 2018 Valve Corporation & Mesa Contributors | GFX10 opcode-to-mnemonic tables generated from `src/amd/compiler/aco_opcodes.py` (`mesa-22.3.0`), plus RADV sparse VA/PRT addressing semantics and ACO wave-permute / waterfall lowering references. | [opcodes.rs](greenfield/vkshader/src/gfx10/opcodes.rs), `greenfield/vkshader/src/emit/`, `greenfield/umem/src/lib.rs` |
+| **`vkd3d-proton`** (Hans-Kristian Arntzen & Valve Contributors)<br>`LGPL-2.1-or-later` | Sparse-bind flush synchronization (`d3d12_command_queue_flush_sparse`), contiguous sparse range compaction (`vkd3d_compact_sparse_bind_ranges`), heap retirement ordering, Vulkan device feature/extension enablement (`ResourceMinLODClamp`, `vkCmdBindIndexBuffer2KHR`, conservative raster, depth clip, custom border colors), command-buffer pool sizing, caller-thread list recording, dynamic viewport/scissor dirty-flag tracking (`update_dynamic_state`), DXGI-to-Vulkan format reference tables (`utils.c`), and the `BOXON_BACKEND=d3d12` reference parity path (alongside `vkd3d-proton-boxon-radv`). | [binds.rs](greenfield/umem/src/binds.rs), [device.rs](greenfield/umem/src/device.rs), [cbpool.rs](greenfield/vkback/src/cbpool.rs), [liststage.rs](greenfield/vkback/src/live/liststage.rs), [pipestate.rs](greenfield/vkback/src/pipestate.rs), [vk-texdiff.rs](greenfield/vkback/src/bin/vk-texdiff.rs) |
+| **FFmpeg (`libavcodec/wmaprodec.c` & `wmaprodata.h`)**<br>`LGPL-2.1-or-later` (used under `GPL-3.0-or-later`) | XMA2 audio frame decoder structure, VLC prefix-code initialization (`ff_vlc_init_from_lengths`), inverse MDCT, windowing (`vector_fmul_window`), and Huffman/scalar tables. | [xma.rs](crates/boxon-formats/src/xma.rs), [tables.rs](crates/boxon-formats/src/xma/tables.rs) |
+| **`dxil-spirv`** (Hans-Kristian Arntzen)<br>`MIT` | DXIL-to-SPIR-V translation probe/tooling integration and DXIL shader-flag / memory-coherency reference semantics (`ForceEarlyDepthStencil`, GFX12 CU/device scope behavior). | [build-dxil-probe.sh](tools/build-dxil-probe.sh), [shader/tools.rs](greenfield/vkback/src/shader/tools.rs), [vk-scopetest.rs](greenfield/vkback/src/bin/vk-scopetest.rs) |
+
+---
+
+## 3. Design Inspiration & Architectural References *(Zero Code Copied)*
+
+Several core Boxon designs draw architectural inspiration from documentation and design notes in other emulation and translation projects without copying code:
+
+- **[MiniXS-Launcher](https://github.com/Androtim/MiniXS-Launcher)** (Androtim & Contributors)
+  - GPU/VRAM-aware launcher presets, upscaler configuration workflows, and diagnostic ergonomics inspiring [apps/boxon-gui](apps/boxon-gui).
+- **XCL (`github.com/ivall/xcl`) & Bathyal** (`GPL-2.0-only`, design notes only)
+  - Pairing two 32-lane waves through groupshared memory (`LDS`) to emulate console Wave64 semantics on Wave32 GPUs, as well as accounting for non-consecutive 3D thread-ID wave formation on NVIDIA hardware. Documented in [docs/wave64-on-wave32.md](docs/wave64-on-wave32.md).
+- **Xenia & RPCS3**
+  - The external, repository-free, fail-open TOML title configuration and patch profile architecture (`crates/boxon-game`), modeled on Xenia `.patch.toml` and RPCS3 `patch.yml` conventions ([lib.rs](crates/boxon-game/src/lib.rs), [profile.rs](crates/boxon-game/src/profile.rs)).
+
+---
+
+## 4. Runtime Stack, Tooling & Open-Source Ecosystem
+
+Thank you to the maintainers and contributors of the broader Linux gaming, Vulkan, and Rust ecosystems that make Boxon possible:
+
+- **Wine, Wine-CachyOS & Valve Proton / `ntsync`:** PE64/Win32 execution environment, `ntsync` synchronization primitives, and the `cachyos-11.0` base powering `wine-cachyos-boxon-radv`.
+- **Khronos Group (Vulkan & SPIRV-Tools):** The Vulkan 1.3+ specification (`VK_KHR_dynamic_rendering`, `VK_KHR_ray_query`, `VK_EXT_descriptor_indexing`, `VK_EXT_map_memory_placed`) and `spirv-val` validation tooling used across our compiler gates.
+- **Rust & Desktop Libraries:** `ash`, `tauri`, `rusqlite`, `opus-pure` (`BSD-3-Clause`), `miniz_oxide`, `object`, `windows` / `windows-sys`, `serde` / `toml`, and `cargo-xwin`.
+
+---
+
+## 5. Brand Assets
 
 - The Boxon wordmark in `brand/logos/` is outlined from **[Barlow Condensed](https://github.com/jpt/barlow)** Bold, © 2017 The Barlow Project Authors, licensed under the SIL Open Font License 1.1. No font files are redistributed.
+
+---
+
+## 6. Community & Supporters
+
+Thank you to everyone who has supported Boxon with collaboration, ideas, hardware testing, benchmark captures, crash reports, and architectural discussions:
+
+- **[PEVsufferer](https://github.com/PEVsufferer/)** — Collaboration, ideas, testing, and ongoing support.
