@@ -91,6 +91,32 @@ impl Default for GlobalConfig {
     }
 }
 
+impl GlobalConfig {
+    /// The locked console profile this configuration represents, or `None` for Custom.
+    ///
+    /// A locked profile is the console's base hardware spec and nothing else: its
+    /// native internal render scale and external output mode, native frame pacing,
+    /// no present sharpening or forced anisotropy, and native mips/shadows. Any
+    /// tuning knob moved from those values means the user is in Custom.
+    pub fn locked_profile(&self) -> Option<&'static str> {
+        locked_profile(
+            &self.console_profile,
+            self.rt_enabled,
+            self.render_scale_auto,
+            self.render_scale,
+            self.fps_title_native,
+            &self.present_mode,
+            &self.shadow_scale,
+            self.mip_drop,
+            self.streaming_budget_mb,
+            self.sharpen,
+            &self.aniso,
+            &self.upscaler,
+            &self.output_resolution,
+        )
+    }
+}
+
 /// Optional per-title overrides layered over [`GlobalConfig`].
 ///
 /// Legacy `backend = "..."` keys in saved override TOML files are accepted on read and
@@ -132,6 +158,9 @@ pub struct EffectiveConfig {
     pub launch_mode: String,
     pub upscaler: String,
     pub render_scale_auto: bool,
+    /// Global-only (no per-title override): present sharpening and anisotropy.
+    pub sharpen: f32,
+    pub aniso: String,
     pub mip_drop: u8,
     pub streaming_budget_mb: u32,
     pub shadow_scale: String,
@@ -177,12 +206,35 @@ impl EffectiveConfig {
             launch_mode: global.launch_mode.clone(),
             upscaler: normalize_upscaler(&global.upscaler),
             render_scale_auto,
+            sharpen: global.sharpen,
+            aniso: global.aniso.clone(),
             mip_drop: global.mip_drop.min(2),
             streaming_budget_mb: global.streaming_budget_mb.min(16384),
             shadow_scale: global.shadow_scale.clone(),
             rt_enabled: global.rt_enabled,
             monitor_size: None,
         }
+    }
+}
+
+impl EffectiveConfig {
+    /// The locked console profile this configuration represents, or `None` for Custom.
+    pub fn locked_profile(&self) -> Option<&'static str> {
+        locked_profile(
+            &self.console_profile,
+            self.rt_enabled,
+            self.render_scale_auto,
+            self.render_scale,
+            self.fps_title_native,
+            &self.present_mode,
+            &self.shadow_scale,
+            self.mip_drop,
+            self.streaming_budget_mb,
+            self.sharpen,
+            &self.aniso,
+            &self.upscaler,
+            &self.output_resolution,
+        )
     }
 }
 
@@ -315,6 +367,52 @@ fn write_text_atomic(path: &Path, text: &str) -> Result<()> {
         .with_context(|| format!("writing {}", path.display()))
 }
 
+/// Whether these settings are exactly one of the locked console profiles.
+///
+/// The locked profiles are the console's base hardware spec: native internal
+/// render scale and external output mode, native frame pacing, no present
+/// sharpening or forced anisotropy, and native mips/shadows. Changing any of
+/// those moves the user to Custom.
+#[allow(clippy::too_many_arguments)]
+pub fn locked_profile(
+    console: &str,
+    rt_enabled: bool,
+    render_scale_auto: bool,
+    render_scale: f32,
+    fps_title_native: bool,
+    present_mode: &str,
+    shadow_scale: &str,
+    mip_drop: u8,
+    streaming_budget_mb: u32,
+    sharpen: f32,
+    aniso: &str,
+    upscaler: &str,
+    output_resolution: &str,
+) -> Option<&'static str> {
+    let native = rt_enabled
+        && fps_title_native
+        && present_mode.trim().eq_ignore_ascii_case("mailbox")
+        && shadow_scale.trim().eq_ignore_ascii_case("native")
+        && mip_drop == 0
+        && streaming_budget_mb == 0
+        && sharpen <= 0.05
+        && aniso.trim().eq_ignore_ascii_case("off")
+        && upscaler.trim().eq_ignore_ascii_case("auto");
+    if !native {
+        return None;
+    }
+    // Internal render scale and external display output are separate. The game's
+    // FSR DLL measures Quality as a 1.5x upscale (0.67 internal): 1280x720 ->
+    // 1920x1080 on Series S, 2560x1440 -> 3840x2160 on Series X. The `max`
+    // preset (4K internal) is a benchmark, not the console's native mode.
+    let quality = !render_scale_auto && (render_scale - 0.67).abs() <= 0.015;
+    match (console.trim(), output_resolution.trim()) {
+        ("series-s", "1920x1080") if quality => Some("series-s"),
+        ("series-x", "3840x2160") if quality => Some("series-x"),
+        _ => None,
+    }
+}
+
 /// Atomically writes `<config_dir>/overlay.conf` in the `vkback` overlay format.
 pub fn write_overlay_conf(config_dir: &Path, cfg: &GlobalConfig) -> Result<()> {
     let present_mode = match cfg.present_mode.trim().to_ascii_lowercase().as_str() {
@@ -359,7 +457,12 @@ pub fn write_overlay_conf(config_dir: &Path, cfg: &GlobalConfig) -> Result<()> {
     } else {
         cfg.fps_limit.to_string()
     };
-    let scale = cfg.render_scale.clamp(0.5, 1.0);
+    let profile_mode = cfg.locked_profile().unwrap_or("custom");
+    let scale = if cfg.render_scale_auto {
+        "auto".to_owned()
+    } else {
+        format!("{:.2}", cfg.render_scale.clamp(0.5, 1.0))
+    };
     let mip_drop = cfg.mip_drop.min(2);
     let streaming_budget_mb = cfg.streaming_budget_mb.min(16384);
     let shadow_scale = if cfg.shadow_scale.trim().eq_ignore_ascii_case("half") {
@@ -376,9 +479,10 @@ pub fn write_overlay_conf(config_dir: &Path, cfg: &GlobalConfig) -> Result<()> {
          sharpen = {sharpen}\n\
          refresh_mb = {refresh_mb}\n\
          mini_hud = {mini_hud}\n\
-         render_scale = {scale:.2}\n\
+         render_scale = {scale}\n\
          output_resolution = {output_res}\n\
          console_profile = {console}\n\
+         profile_mode = {profile_mode}\n\
          fps_limit = {fps_str}\n\
          mip_drop = {mip_drop}\n\
          streaming_budget_mb = {streaming_budget_mb}\n\
@@ -443,6 +547,7 @@ mod tests {
             sharpen: 0.4,
             refresh_mb: 128,
             fps_limit: 0,
+            render_scale_auto: false,
             render_scale: 0.85,
             console_profile: "series-s".to_owned(),
             ..GlobalConfig::default()
@@ -458,6 +563,7 @@ mod tests {
         assert!(body.contains("output_resolution = 2560x1440"));
         assert!(body.contains("console_profile = series-s"));
         assert!(body.contains("fps_limit = uncapped"));
+        assert!(body.contains("profile_mode = custom"));
 
         cfg.sharpen = 0.0;
         cfg.fps_limit = 60;
@@ -470,6 +576,54 @@ mod tests {
         write_overlay_conf(dir.path(), &cfg).unwrap();
         let body_native = std::fs::read_to_string(dir.path().join("overlay.conf")).unwrap();
         assert!(body_native.contains("fps_limit = native"));
+    }
+
+    #[test]
+    fn locked_console_profiles_write_native_scale_and_profile_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = GlobalConfig {
+            console_profile: "series-s".to_owned(),
+            output_resolution: "1920x1080".to_owned(),
+            present_mode: "mailbox".to_owned(),
+            shadow_scale: "native".to_owned(),
+            render_scale_auto: false,
+            render_scale: 0.67,
+            fps_title_native: true,
+            sharpen: 0.0,
+            aniso: "off".to_owned(),
+            upscaler: "auto".to_owned(),
+            ..GlobalConfig::default()
+        };
+        assert_eq!(cfg.locked_profile(), Some("series-s"));
+        write_overlay_conf(dir.path(), &cfg).unwrap();
+        let body = std::fs::read_to_string(dir.path().join("overlay.conf")).unwrap();
+        assert!(body.contains("render_scale = 0.67"));
+        assert!(body.contains("fps_limit = native"));
+        assert!(body.contains("profile_mode = series-s"));
+        assert!(body.contains("sharpen = off"));
+        assert!(body.contains("aniso = off"));
+
+        // Changing any native knob moves the user to Custom.
+        cfg.sharpen = 0.3;
+        assert_eq!(cfg.locked_profile(), None);
+        write_overlay_conf(dir.path(), &cfg).unwrap();
+        let body = std::fs::read_to_string(dir.path().join("overlay.conf")).unwrap();
+        assert!(body.contains("profile_mode = custom"));
+        assert!(body.contains("sharpen = 0.3"));
+
+        cfg.sharpen = 0.0;
+        cfg.output_resolution = "3840x2160".to_owned();
+        assert_eq!(cfg.locked_profile(), None);
+        cfg.console_profile = "series-x".to_owned();
+        assert_eq!(cfg.locked_profile(), Some("series-x"));
+        cfg.render_scale = 1.0;
+        assert_eq!(cfg.locked_profile(), None, "4K internal is the max preset, not native");
+        cfg.render_scale = 0.67;
+        assert_eq!(cfg.locked_profile(), Some("series-x"));
+        write_overlay_conf(dir.path(), &cfg).unwrap();
+        let body = std::fs::read_to_string(dir.path().join("overlay.conf")).unwrap();
+        assert!(body.contains("render_scale = 0.67"));
+        assert!(body.contains("profile_mode = series-x"));
     }
 
     #[test]
