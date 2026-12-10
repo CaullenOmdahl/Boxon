@@ -672,11 +672,26 @@ impl super::super::cmdstream::FastCmdVisitor for WorkerVisitor<'_, '_, '_> {
     }
     #[inline]
     fn dispatch_mesh_x(&mut self, groups: u32, _flags: u64, indirect: u64, _payload: u64) {
-        if indirect != 0 {
-            self.w.fail("indirect DispatchMeshX dropped (as on the D3D12 path)", format!("{indirect:#x}"));
-        } else {
+        if indirect == 0 {
             self.w.draw_call(DrawCall::Mesh { x: groups, y: 1, z: 1 });
+            return;
         }
+        // INVARIANT (#170): the group count is in title memory; resolve the
+        // record as one GPU range (never a CPU read) and draw it indirectly.
+        let Some(loc) = self
+            .w
+            .span(indirect, 12, "indirect DispatchMeshX arguments past their buffer object run")
+        else {
+            self.w.fail(
+                "indirect DispatchMeshX over memory that is not committed",
+                format!("{indirect:#x}"),
+            );
+            return;
+        };
+        if loc.remaining < 12 {
+            return;
+        }
+        self.w.draw_call(crate::mesh_x_indirect(loc));
     }
     #[inline]
     fn execute_indirect(&mut self, sig: u64, max: u32, args: u64, off: u64, cnt: u64, coff: u64) {

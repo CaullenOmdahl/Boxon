@@ -258,13 +258,23 @@ impl Backend for VulkanBackend {
         self.rec.list_state.blend_constants = f.unwrap_or([1.0; 4]);
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)` as boxon-gpu-vk's list.rs takes it: `x`
-    /// groups; one whose group count is in GPU memory (indirect) is dropped there too.
+    /// groups; the indirect form reads its group count from title memory.
     fn dispatch_mesh_x(&mut self, groups: u32, _flags: u64, indirect: u64, _payload: u64) {
-        if indirect != 0 {
-            self.fail("indirect DispatchMeshX dropped (as on the D3D12 path)", || format!("{indirect:#x}"));
+        if indirect == 0 {
+            self.dispatch_mesh(groups, 1, 1);
             return;
         }
-        self.dispatch_mesh(groups, 1, 1);
+        // INVARIANT (#170): the group count is in title memory; resolve the
+        // record as one GPU range (never a CPU read) and draw it indirectly.
+        let Some(loc) = self.span(indirect, 12, "indirect DispatchMeshX arguments past their buffer object run") else {
+            self.fail("indirect DispatchMeshX over memory that is not committed", || format!("{indirect:#x}"));
+            return;
+        };
+        if loc.remaining < 12 {
+            return;
+        }
+        self.res.pins.pin_transient(indirect, 12);
+        self.draw_call(crate::mesh_x_indirect(loc));
     }
 
     /// `DispatchMesh(x, y, z)`: the title's mesh programs are one-dimensional and take `x` groups only,
