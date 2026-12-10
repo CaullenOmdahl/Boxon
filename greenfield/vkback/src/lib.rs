@@ -276,6 +276,16 @@ pub(crate) enum DrawCall {
     Indirect { kind: IndirectKind, buffer: vk::Buffer, offset: u64 },
 }
 
+/// An indirect mesh draw from a title-memory record (`#170`): `vkCmdDrawMeshTasksIndirectEXT`
+/// reads the group count from the resolved GPU range, so the record is never copied to the CPU.
+pub(crate) fn mesh_x_indirect(loc: umem::GpuLocation) -> DrawCall {
+    DrawCall::Indirect {
+        kind: IndirectKind::DispatchMesh,
+        buffer: loc.buffer,
+        offset: loc.offset,
+    }
+}
+
 /// What one list did (per-pass status for the driver's log).
 #[derive(Clone, Debug, Default)]
 pub struct ListStatus {
@@ -460,4 +470,27 @@ enum RangeKind {
     Uniform,
     /// A texel buffer view with elements of this many bytes.
     Texel(u32),
+}
+
+#[cfg(test)]
+mod mesh_x_tests {
+    use super::*;
+    use ash::vk::Handle;
+
+    #[test]
+    fn indirect_mesh_maps_the_resolved_record_to_an_indirect_draw() {
+        let loc = umem::GpuLocation {
+            buffer: vk::Buffer::null(),
+            offset: 0x40,
+            device_address: 0x1000,
+            remaining: 12,
+        };
+        match mesh_x_indirect(loc) {
+            DrawCall::Indirect { kind: IndirectKind::DispatchMesh, buffer, offset } => {
+                assert_eq!(buffer.as_raw(), 0);
+                assert_eq!(offset, 0x40);
+            }
+            _ => panic!("indirect mesh did not map to DrawCall::Indirect(DispatchMesh)"),
+        }
+    }
 }
