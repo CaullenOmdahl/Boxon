@@ -94,6 +94,7 @@ mod imgpool;
 mod xlate;
 pub mod shaderstore;
 pub mod shaderdb;
+pub mod state;
 mod backend_diag;
 mod backend_init;
 mod backend_ops;
@@ -283,7 +284,7 @@ pub struct ListStatus {
 }
 
 pub struct VulkanBackend {
-    /// What the list being recorded owns (listrec.rs), reset at every `begin_list`.
+    /// Per-list recording state (`listrec.rs`), reset at every `begin_list`.
     rec: listrec::ListRec,
     pub status: Vec<ListStatus>,
     list_start: (u64, u64, u64, BTreeMap<String, u64>),
@@ -291,244 +292,25 @@ pub struct VulkanBackend {
     pub cfg: Config,
     host: HostIndex,
     host_path: PathBuf,
-    // layouts
-    set_layouts: [vk::DescriptorSetLayout; 2],
-    pipe_layout: vk::PipelineLayout,
-    dbx: ash::ext::descriptor_buffer::Device,
-    /// Descriptor sizes per set-0 binding, and the sampler descriptor size.
-    dsz: [u64; 7],
-    /// The null descriptor of each set-0 binding (made once in `null_fill`: a slot is nulled tens of
-    /// thousands of times a frame, and each `vkGetDescriptorEXT` of the same constant cost a call).
-    null_blobs: [Blob; 7],
-    sampler_size: u64,
-    boff: Vec<u64>,
-    pub(crate) dbuf0: Buf,
-    pub(crate) dbuf1: Buf,
-    /// Host-visible staging for GPU-ordered descriptor and stride-table writes.
-    stage: Buf,
-    stage_head: u64,
-    pub(crate) pending: Vec<PendingWrite>,
-    /// A previous op wrote memory a later op may read.
-    pub(crate) dirty: bool,
     timeline: vk::Semaphore,
-    pub(crate) serial: u64,
-    /// Last submitted batch serial that recorded command lists / read `dbuf0` (excludes setup-only flushes).
-    pub(crate) last_draw_serial: u64,
-    last_shader_ops: (u64, u64, u64),
-    /// Highest observed completed value of `timeline` (`refresh_done_serial`).
-    pub(crate) done_serial: u64,
-    pub(crate) async_serial: u64,
-    pub(crate) async_wait_pending: std::cell::Cell<u64>,
-    pub(crate) async_inflight: Vec<(u64, vk::CommandBuffer)>,
-    inflight: Vec<(u64, Vec<vk::CommandBuffer>)>,
-    samplers: Vec<vk::Sampler>,
-    // objects
-    pub(crate) images: HashMap<u64, Img>,
-    /// Objects destroyed once the timeline passes the serial (the last batch that may use them):
-    /// images of destroyed resources and their views.
-    retired: Vec<(u64, Vec<vk::ImageView>, Option<Img>)>,
-    /// Live: image memory suballocated from large blocks (`arena`), by image.
-    arena: arena::Arena,
-    arena_of: HashMap<vk::Image, arena::Piece>,
-    /// Live: pre-bound `(VkImage, arena::Piece, mem_ty)` reuse pool (`#195`).
-    img_pool: imgpool::ImgPool,
-    /// Live: the fills' linear staging, one persistent buffer handed out as a ring.
-    fill_ring: Option<(Buf, arena::Ring)>,
-    /// Zeros a partial fill reads where a texture's memory is not mapped (`fill::zero_pieces`), and the
-    /// lifetime of copies by their source memory, the spill to GTT (`srclife`).
-    /// (Not `zero_buf`: that one is the null views' stand-in, which a shader may write; this one only fills read.)
-    fill_zeros: Option<Buf>,
-    life: srclife::Life,
-    /// Live: detile runs of textures split over several umem pieces (host visible, a ring).
-    run_ring: Option<(Buf, arena::Ring)>,
-    /// Live: staging of CPU-detiled uploads (host visible, a ring), and their count and bytes.
-    upload_ring: Option<(Buf, arena::Ring)>,
-    pub cpu_uploads: (u64, u64),
-    /// Render-target views by subresource (one per target, not one per bind).
-    pub(crate) attach_cache: HashMap<(ViewKey, u32), vk::ImageView>,
-    /// Heap samplers by description (one per description, not one per slot write).
-    sampler_cache: HashMap<[u32; 13], (vk::Sampler, Blob)>,
-    sampler_epoch: u64,
-    /// View-identity descriptor blob cache (`#197`), owned single-threaded by live descriptor prep.
-    pub(crate) view_cache: viewcache::ViewBlobCache,
-    /// Monotonic invalidation epoch bumped on image/view/target/`held_from`/`partial_min_lod` changes (`#197`).
-    pub(crate) tex_epoch: u64,
-    img_blobs: HashMap<(u32, u64), Blob>,
-    views: HashMap<ViewKey, vk::ImageView>,
-    /// The keys of `views` by image: an image's views go with it without a scan of every view
-    /// (the scan per destroyed or let-go image was 2.5 % of the renderer in the world, p28).
-    views_of: HashMap<vk::Image, Vec<ViewKey>>,
-    /// `over_line`'s sum of target bytes and when it was taken.
-    target_bytes: std::cell::Cell<(Option<std::time::Instant>, u64, u64)>,
-    pub(crate) nulls: HashMap<(u32, bool), (Img, vk::ImageView)>,
-    pub(crate) pipelines: HashMap<u64, PipelineInfo>,
-    pub(crate) built: HashMap<u64, Pipe>,
-    pub(crate) heaps: HashMap<u64, Heap>,
-    /// The view heaps' `(start, end, slot_base)` ranges for `slot_index` (a lookup per slot read).
-    pub(crate) view_heaps: Vec<(u64, u64, u32)>,
-    pub(crate) unmapped_view_heaps: Vec<(u64, u64)>,
-    // state
     pub tm: Option<tmem::TitleMemory>,
-    tex: Option<TexProvider>,
-    placed_ids: HashMap<(u64, [u32; 14]), u64>,
-    placed_next: u64,
-    /// Live: textures the GPU writes, by the address of their memory (`alias_at`).
-    targets_at: BTreeMap<u64, u64>,
-    /// How many addresses of `targets_at` name each id (`target_at`): `destroy_object` scans
-    /// `targets_at` only for an id it holds.
-    target_ids: HashMap<u64, u32>,
-    /// The keys of `attach_cache` by image, for `destroy_object`. `destroy_object` scanned every attachment
-    /// view and every GPU-written texture's address for each object gone; superseded placed textures go by the
-    /// thousand in the stream-in. These two indexes name what to remove; the same entries go. It was the A/B
-    /// switch `VKB_DESTROY_INDEX`, removed in the merge (rule 28; image-create ABBA: supersede_placed 193-206
-    /// against 317-329 ms per 45 s of stream-in).
-    attach_of: HashMap<vk::Image, Vec<(ViewKey, u32)>>,
-    /// Live: placed textures by (address, id): the end of their memory at full size; their keys,
-    /// and which slot shows which.
-    placed_at: BTreeMap<(u64, u64), u64>,
-    /// Live: placed textures read from a level other than 0: the first level filled and watched
-    /// (`TextureInfo::hold_from`), the lowest any of their views has started at.
-    held_from: HashMap<u64, u32>,
-    /// The image each slot's descriptor shows (raw handle, 0: none) and how many slots show each
-    /// image (`show_image`): an image retired while slots show it is kept for them (`retire_image`).
-    shown: (Vec<u64>, HashMap<u64, u32>),
-    /// Images retired while slots still show them, kept until the last of those is written (`retire_image`).
-    kept_shown: HashMap<u64, (Vec<vk::ImageView>, Img)>,
-    placed_keys: HashMap<u64, (u64, [u32; 14])>,
-    /// By slot index (0: none). Dense: every descriptor write clears its slot's entry.
-    slot_img: Vec<u64>,
-    /// Live, the D3D12 path's budget and idle sweep (resource.rs `room`, `let_go_idle`): textures
-    /// filled from title memory that are known but have no image now (let go or refused), how many
-    /// slots name each image, the images no slot names (since when, which frame), the frame count.
-    lazy: HashMap<u64, (ResourceDesc, frame::texture::TexKey)>,
-    naming: HashMap<u64, u32>,
-    unnamed: HashMap<u64, (std::time::Instant, u64)>,
-    frame_no: u64,
-    room_at: (std::time::Instant, bool),
-    /// When the command pool was last trimmed (`trim_pool`).
-    pool_trimmed: std::time::Instant,
-    /// Textures let go idle, textures refused for want of room.
-    pub let_go: (u64, u64),
-    /// Colour twins of depth textures with unordered access (`depth_twin`), by the depth texture
-    /// and plane (`PLANE_DEPTH`, `PLANE_STENCIL`); the slots whose unordered view shows a twin.
-    twins: HashMap<(u64, u8), DepthTwin>,
-    twin_slots: HashMap<u32, (u64, u8)>,
-    pub(crate) twin_buf: Option<Buf>,
-    /// Buffer views that do not start on 4 bytes (`exact`): their copies and the slots showing
-    /// them; the buffer the copies live in.
-    pub(crate) exact: exact::Homes,
-    exact_buf: Option<Buf>,
-    /// Slots whose t255 entries (stride, view address) are not 0 (`write_buffer`).
-    pub(crate) buffer_slots: crate::slotcache::SlotBits,
-    /// Slots whose reads may act on a depth twin or a copy of an unaligned view (`slot_read_at`):
-    /// set where a slot gets a twin (`twin_slots`), a copy (`exact_view`) or an image with a twin
-    /// (`slot_set`, `depth_twin`); cleared by `slot_reset`. A set bit only means "look".
-    pub(crate) read_hooks: crate::slotcache::SlotBits,
-    pub(crate) image_slots: crate::slotcache::SlotBits,
-    pub(crate) uav_image_slots: crate::slotcache::SlotBits,
-    pub(crate) non_null_slots: crate::slotcache::SlotBits,
-    /// A slot whose zero stride entries `slot_reset` owes until its write ends (`write_slot`).
-    stride_owed: Option<u32>,
-    /// Copies of unordered views to write back after the op (device addresses of the copy, of its
-    /// snapshot and of the title bytes; bytes).
-    exact_back: Vec<(u64, u64, u64, u64)>,
-    /// Copies written back into title memory (`exact_write_back`).
-    pub exact_backs: u64,
-    /// Copies between depth textures and twins recorded at a use (`twin_bring`).
-    pub twin_copies: u64,
-    /// Copies of unaligned buffer views (`exact_copy_due`).
-    pub exact_copies: u64,
-    /// Live: the slots being written are ones picked by index (the Execute's resync, no table
-    /// read names them). Only those textures are refused for want of room; a table read is
-    /// always served (the D3D12 path bounds `heap_textures` only).
-    pub index_slots: bool,
-    /// Slots written null for want of room: Live forgets their words, so the next write of the
-    /// same words is not skipped and makes the texture once there is room.
-    pub uncache: Vec<u64>,
-    /// Slots refused for want of texture room, to be written again from title memory now that
-    /// there is room (`Live`, at the next Execute): boxon-gpu-vk sends a slot only when the title
-    /// writes it (`descriptor::sent`), so nothing else would send these again.
-    pub retry_slots: Vec<u64>,
-    /// Slots left null for a cause that can pass (`slotwrite::Exit::Retry`), and when each is
-    /// written again (`take_retry_slots`).
-    pub(crate) slot_retry: backoff::Backoff,
-    /// Slots nulled because the placed texture they showed was superseded (`supersede_placed`):
-    /// Live takes their words out of its cache and remembers them (`Live::stale_words`).
-    pub superseded: Vec<u64>,
-    /// Slot rewrites vkback started itself, and those with a submission in flight (remade.rs).
-    pub remade: remade::Remade,
-    refused_slots: HashSet<u64>,
-    img_slots: HashMap<u64, Vec<u32>>,
-    pub placed_gone: u64,
-    /// Placed textures filled again from a lower level for a view that starts lower (`hold_from`).
-    pub held_refills: u64,
-    /// Images made from a level other than 0 (`Img::base`), and replaced for a view that starts lower.
-    pub base_images: u64,
-    pub base_replaced: u64,
-    /// Diagnostic: placed views at address 0, of them answered by a target registered at 0, and
-    /// targets registered at 0.
-    pub at_zero: (u64, u64, u64),
-    /// Texture SRVs made with a ResourceMinLODClamp above their first level (`write_view`).
-    pub min_lod_views: u64,
-    /// Our root buffers: the stride table (t255) and a zeroed buffer.
-    pub(crate) zero_buf: Option<Buf>,
-    pub(crate) strides: Option<Buf>,
-    pub(crate) buffers: HashMap<u64, (u64, u64)>,
-    pub(crate) pins: pins::DirectBufferPins,
-    pub(crate) gone_ids: HashSet<u64>,
-    /// slot address -> title address of the buffer view there.
-    pub(crate) view_addr: slotcache::Paged<u64>,
-    /// View heap slot of the first view over title memory (`flatviews.rs`; user word 0x100).
-    pub(crate) mem_base: u32,
-    pub pstate: pipestate::Counts,
-    last_vb_slots: Vec<u32>,
-    last_vb_floats: u32,
-    pub(crate) cb: Option<vk::CommandBuffer>,
-    pub(crate) ended: Vec<vk::CommandBuffer>,
-    buffer_views: Vec<vk::BufferView>,
-    /// Every vkCmd* of the backend's own command buffers: straight to Vulkan, or taped for the recording threads (tape.rs).
+    /// Bindless descriptor buffers, heaps, slot bitsets, `ViewBlobCache`, twins, and `exact` copies (`#188`).
+    pub desc: state::DescriptorState,
+    /// Image/buffer maps, `Arena`, `ImgPool`, placed/target aliasing, LRU eviction, and detile rings (`#188`).
+    pub res: state::ResidencyState,
+    /// Timeline serials, command/setup queues, `Submitter`, and precise-epoch barrier tracking (`#188`).
+    pub sync: state::SyncState,
+    /// Pipeline tables, `pipejob::Workers`, `GplCache`, warm-up, indirect scratch/clamp, and helper passes (`#188`).
+    pub pipes: state::PipelineState,
+    /// Every `vkCmd*` of the backend's own command buffers: straight to Vulkan or taped (`tape.rs`).
     pub(crate) vk: tape::Tape,
-    pub(crate) signatures: HashMap<u64, IndirectKind>,
-    pub(crate) scratch: Option<Buf>,
-    pub(crate) scratch_next: u64,
-    pub(crate) clamp: (vk::Pipeline, vk::PipelineLayout),
-    /// The clamp's report of records it changed (clampreport.rs) and the ops' tags.
-    clamp_rep: Option<dev::Buf>,
-    /// The past-the-window count shaders write and its value at the last report (`flatviews.rs`).
-    flat_past: Option<dev::Buf>,
-    flat_past_seen: u32,
-    /// Per entry of the count's per-shader table: its count at the last report.
-    flat_past_counts: Vec<u32>,
-    pub(crate) clamp_tags: clampreport::Tags,
-    /// The live present count (set by live.rs at each present): the frame in reports.
     pub(crate) present_no: u64,
-    /// Live: the GPU detile pass (title memory runs to a linear buffer).
-    detile: (vk::Pipeline, vk::PipelineLayout),
-    /// Live: translation jobs not done, by key (xlate.rs).
-    translating: xlate::Jobs,
-    /// Detile runs by texture shape, flat and row-factored, and the row-factored pass (fill.rs).
-    runs: fill::RunCaches,
-    /// Live: textures filled by the GPU from title memory (and refreshed that way).
-    pub gpu_filled: u64,
-    /// Live: GPU fills with byte runs (buffer copies for runs off 4 bytes, `fill::byte_runs`) and those runs.
-    pub byte_run_fills: (u64, u64),
-    /// Rect lists (topology 17): the fourth corner of each rectangle, computed into `rect_buf`.
-    rect: (vk::Pipeline, vk::PipelineLayout),
-    /// Writes changed bytes of unordered-view copies back (`exact_write_back`, shaders/writeback.comp).
-    writeback: (vk::Pipeline, vk::PipelineLayout),
-    rect_buf: Option<Buf>,
-    rect_next: u64,
-    heap_samplers: Vec<vk::Sampler>,
-    /// Render targets cleared or drawn to, in order of first touch.
     pub touched: Vec<u64>,
     pub issues: notes::Issues,
     pub dispatches: u64,
     pub indirects: u64,
     pub lost: bool,
     pub submits: u64,
-    /// User word 0x106 (`USER_DISPATCH_THREADS_X`) of the dispatch being recorded: the threads
-    /// along X that run, 0 for all of every group (boxon-gpu-vk `host_word`, `dispatch`).
-    threads_x: u32,
     pub(crate) watch: Option<u64>,
     pub(crate) snap: Option<(u64, Vec<u8>)>,
     written: fx::FxSet<u32>,
@@ -538,153 +320,28 @@ pub struct VulkanBackend {
     mem_watch: HashMap<u64, Vec<u32>>,
     qpool: vk::QueryPool,
     pub(crate) qstats: bool,
-    pub(crate) slot_dbg: HashMap<u32, String>,
-    /// Watched ops saved so far (`watch_save`, VKB_WATCH_SAVE).
     watch_saved: u32,
-    /// Batch many ops into one submit (VKB_BATCH): descriptor writes then also change what earlier recorded ops see.
-    pub(crate) batch: bool,
-    pub(crate) prev_pipe: u64,
-    skip_pipes: HashSet<String>,
-    /// `<shot>.probe`: the pixel history of the frame being probed (pixprobe.rs).
     pub(crate) probe: Option<pixprobe::Probe>,
-    /// Pipelines of the ray-tracing structure builder (boxon-gpu-vk's decision, `Call::PipelineBuilder`).
-    pub(crate) builders: HashSet<u64>,
     cur_seq: u64,
     pub draws: u64,
-    /// Live: the GPU clock (100 MHz) for timestamp query results, set before each resolve.
     pub gpu_clock: u64,
-    /// Live: timestamps written at record time that are written again once the GPU has run them
-    /// (address, kind 1 GPU clock / 2 system clock, count, stride), as the D3D12 path writes
-    /// them when the list has run. Taken by the live driver after each submission.
     pub stamps: Vec<(u64, u8, u32, u64)>,
-    /// The pipeline `build_pipeline` is building.
-    building: u64,
     pub live: bool,
-    /// Live: textures filled from title memory, refreshed in turns at presents (the title streams
-    /// and decodes into them after creation): id, key, hash of the last contents.
-    tex_keys: BTreeMap<u64, (frame::texture::TexKey, u64)>,
-    /// Live: the description of each GPU-filled texture, kept for its refills.
-    fill_info: HashMap<u64, std::sync::Arc<frame::texture::TextureInfo>>,
-    pub refreshed: (u64, u64),
-    /// Live: the textures filled from title memory that the PE side's write reports mark dirty
-    /// (`texwatch`); only those are filled again.
-    pub texw: texwatch::TexWatch,
-    /// Live: image clears, uploads and GPU fills, recorded here instead of a submit and an idle
-    /// wait each; submitted ahead of the next batch (`flush_setup`, `submit`).
-    setup: Option<vk::CommandBuffer>,
-    setup_ops: u32,
-    setup_temps: Vec<Buf>,
-    /// Fills of the setup job, recorded at its end in two phases (`take_setup`), and their bytes.
-    setup_fills: Vec<FillWork>,
-    setup_bytes: u64,
-    /// Temporary buffers of submitted setup work, freed once the timeline passes the serial.
-    inflight_temps: Vec<(u64, Vec<Buf>)>,
-    /// Live: textures by console tiling (linear, swizzled, XOR host-rendered, other, XOR from title memory) at creation.
-    pub tex_tiling: [u64; 5],
-    pub tex_in_place: u64,
-    /// The pipeline cache (saved under ~/.cache/boxon/vkback, `pipejob`), and when it was last
-    /// saved with how many pipelines built then.
-    pcache: vk::PipelineCache,
-    pcache_path: Option<PathBuf>,
-    /// Why the shared pipeline cache is neither loaded nor saved in this run (capture tools), if it isn't.
-    pcache_off: Option<&'static str>,
-    pcache_saved: (std::time::Instant, usize),
-    /// Live: pipelines made by workers (`pipejob`): queued ones by object, failures, the per-frame
-    /// wait budget and what this frame waited.
-    workers: Option<pipejob::Workers>,
-    gpl: Option<std::sync::Arc<gpl::GplCache>>,
-    making: HashMap<u64, (u64, PartPipe)>,
-    making_n: u64,
-    pipe_failed: HashMap<u64, String>,
-    /// Pipelines the driver refused with the rectangle geometry stage: made again without it, as
-    /// boxon-gpu-vk pipeline/host.rs:838-845 does (`if made.is_err() && rect_gs.is_some()`).
-    rect_refused: HashSet<u64>,
-    /// Live: the compile hold and the game window's presenter (`pipewait`).
-    hold: pipewait::Hold,
-    /// The shader store (`shaderstore`): recording what draws use, and its warm-up.
     pub sstore: shaderstore::Store,
-    /// Live: pipelines queued for the workers, draws/dispatches dropped while theirs was being made.
-    pub pipe_stats: (u64, u64),
-    /// CPU time per category (seconds, calls): VKB timing breakdown.
-    /// CPU time per label: keyed by the label's address (a string compare per sample was a
-    /// measurable cost at a million samples a second); labels are merged by text in the report.
     pub prof: std::cell::RefCell<crate::lat::Snap>,
-    /// High-frequency count-only labels flushed into `prof` when inspected.
     pub(crate) hot_counts: crate::lat::HotCounts,
-    /// Labels timed lately that no enclosing label has claimed yet, as (start, length) in ns on the
-    /// profile clock (`pf_span`): what gives each label its own time.
     prof_open: std::cell::RefCell<Vec<(u64, u64)>>,
-    /// The descriptor bytes of an Execute's index slots, made on a helper thread (`descjob`).
-    aside: std::cell::RefCell<descjob::Aside>,
     ts_pool: vk::QueryPool,
     pub(crate) ts_n: u32,
-    /// GPU op-class timeline: (query, label, command buffer generation).
     mk_pool: vk::QueryPool,
     pub(crate) marks: Vec<(u32, &'static str, u64)>,
-    pub(crate) cb_gen: u64,
-    /// Precise sync (default when batched; VKB_SYNC=global restores a barrier after every writing op).
-    pub(crate) precise: bool,
-    /// Live (`use_direct_descriptors`): descriptors and strides are written by the CPU straight
-    /// into host-visible (BAR) buffers when the op that needs them is recorded, as the D3D12 path
-    /// writes its shader-visible heap at record time; no staging copies, no epoch prologues, and
-    /// the title's barriers are recorded in line.
-    pub(crate) direct: bool,
-    /// Live: command buffers of an Execute on their way to the submission thread, and the serial
-    /// the submission signals (`flush_held`).
-    held: std::cell::RefCell<(Vec<vk::CommandBuffer>, u64)>,
-    held_failed: std::cell::Cell<bool>,
-    /// The submission thread (`start_submitter`).
-    pub(crate) submitter: Option<Submitter>,
-    /// Live: the pipeline warm-up list (`warm`), and pipelines it started not yet drawn with.
-    warm: Option<warm::Warm>,
-    warm_started: HashSet<u64>,
-    /// Pipelines the title created that the warm-up starts, with their key, before the backend
-    /// object exists (Live makes objects at their first use).
-    warm_infos: HashMap<u64, ([u8; 16], PipelineInfo)>,
-    /// Pipeline objects put into `pipelines` by the warm-up (kept at the first use if the key
-    /// matches).
-    warm_inserted: HashSet<u64>,
-    /// Latency trace (`lat`): timestamp queries around each merged submission, (serial, first
-    /// query) not read yet, and the two command buffers of each, freed once done.
     lat_pool: vk::QueryPool,
     lat_next: std::cell::Cell<u32>,
     lat_pending: std::cell::RefCell<Vec<(u64, u32, [vk::CommandBuffer; 2])>>,
-    fill_clock: fillgpu::FillClock,
-    /// Precise: a global barrier is due before the next op (title barrier, copy, internal write).
-    pub(crate) need_barrier: bool,
-    /// Precise: the previous op was a copy or an internal write; barrier before the next op.
-    pub(crate) after_barrier: bool,
-    /// Precise: images drawn to or cleared since the last barrier (D3D12 orders those without barriers).
-    pub(crate) att_written: HashSet<u64>,
-    clear_att: Option<u64>,
-    /// Precise: descriptor slots read by ops of the current epoch / by the op being set up.
-    epoch_reads: fx::FxSet<u64>,
-    cur_reads: fx::FxSet<u64>,
-    /// A descriptor write hits a slot an op of this epoch already read: start a new epoch.
-    pub(crate) conflict: bool,
-    /// Descriptor copies (staging ring -> descriptor buffers) applied at the start of the epoch.
-    pub(crate) epoch_copies: Vec<(vk::Buffer, vk::BufferCopy)>,
-    /// Indirect-argument clamps (push constants) run in the epoch prologue.
-    pub(crate) epoch_clamps: Vec<[u8; 32]>,
-    /// Direct mode: the open command buffer with this epoch's clamps (sync.rs `clamp_prologue`).
-    pub(crate) clamp_pro: Option<vk::CommandBuffer>,
-    /// Direct mode: root UAV VAs bound after `clamp_pro` opened, for selective indirect overlap splitting.
-    pub(crate) pro_root_uavs: Vec<u64>,
-    /// Stages and write accesses of work recorded since the last barrier.
-    pub(crate) since: (vk::PipelineStageFlags2, vk::AccessFlags2),
-    /// Ops recorded in the current epoch body.
-    pub(crate) body_ops: u32,
-    pub(crate) pass_open: Option<(Vec<TargetRef>, Option<TargetRef>, vk::Extent2D)>,
-    pub(crate) bound: (vk::CommandBuffer, [vk::Pipeline; 2], [vk::PipelineLayout; 2]),
     pub(crate) marks_on: bool,
-    /// Per mark: (pipeline, list number, pass number) of the profiled frame (gpuprof.rs).
     mark_tags: Vec<(u64, u32, u32)>,
-    /// gpuprof.rs: list and pass numbering of the profiled frame.
     prof_tags: gpuprof::ProfTags,
-    /// gpuprof.rs: the profiled frame's indirect ops (pipeline, scratch slot offset, kind code), so
-    /// the report can give the clamped argument sizes per pipeline.
     prof_indirect: Vec<(u64, u64, u32)>,
-    pub sync_stats: SyncStats,
     pub(crate) rtas: rtas::RtasPool,
     accel_fn: Option<ash::khr::acceleration_structure::Device>,
 }

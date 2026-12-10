@@ -26,21 +26,21 @@ impl VulkanBackend {
         if !crate::lat::on() {
             return None;
         }
-        if self.fill_clock.pool == vk::QueryPool::null() {
+        if self.res.fill_clock.pool == vk::QueryPool::null() {
             let pool = unsafe { self.d.dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(PAIRS * 2), None) }.ok()?;
-            self.fill_clock.pool = pool;
-            self.fill_clock.period_ns = f64::from(unsafe { self.d.instance.get_physical_device_properties(self.d.phys) }.limits.timestamp_period);
+            self.res.fill_clock.pool = pool;
+            self.res.fill_clock.period_ns = f64::from(unsafe { self.d.instance.get_physical_device_properties(self.d.phys) }.limits.timestamp_period);
         }
         // All pairs in flight: this job goes untimed (counted, so the share is not silently low).
-        if self.fill_clock.pending.len() as u32 >= PAIRS {
+        if self.res.fill_clock.pending.len() as u32 >= PAIRS {
             self.pf_count("gpu: texture fills not timed (all query pairs in flight)");
             return None;
         }
-        let q = (self.fill_clock.next % PAIRS) * 2;
-        self.fill_clock.next += 1;
+        let q = (self.res.fill_clock.next % PAIRS) * 2;
+        self.res.fill_clock.next += 1;
         unsafe {
-            self.vk.cmd_reset_query_pool(cb, self.fill_clock.pool, q, 2);
-            self.vk.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, self.fill_clock.pool, q);
+            self.vk.cmd_reset_query_pool(cb, self.res.fill_clock.pool, q, 2);
+            self.vk.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, self.res.fill_clock.pool, q);
         }
         Some(q)
     }
@@ -48,18 +48,18 @@ impl VulkanBackend {
     /// After the fill phases: the second timestamp; the job's serial is the next one (`take_setup`'s
     /// callers number the submission right after it).
     pub(crate) fn fill_clock_end(&mut self, cb: vk::CommandBuffer, q: u32, fills: u32) {
-        unsafe { self.vk.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, self.fill_clock.pool, q + 1) };
-        self.fill_clock.pending.push((self.serial + 1, q, fills));
+        unsafe { self.vk.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, self.res.fill_clock.pool, q + 1) };
+        self.res.fill_clock.pending.push((self.sync.serial + 1, q, fills));
     }
 
     /// The timed jobs the timeline has passed (`done`) into the profile.
     pub(crate) fn fill_clock_collect(&mut self, done: u64) {
-        if self.fill_clock.pending.is_empty() {
+        if self.res.fill_clock.pending.is_empty() {
             return;
         }
-        let (pool, period) = (self.fill_clock.pool, self.fill_clock.period_ns);
+        let (pool, period) = (self.res.fill_clock.pool, self.res.fill_clock.period_ns);
         let mut read = vec![];
-        self.fill_clock.pending.retain(|&(serial, q, fills)| {
+        self.res.fill_clock.pending.retain(|&(serial, q, fills)| {
             if serial > done {
                 return true;
             }

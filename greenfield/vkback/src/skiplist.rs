@@ -16,18 +16,18 @@ impl VulkanBackend {
     pub(crate) fn skip_file_at_present(&mut self, base: &std::path::Path, log: &mut dyn FnMut(&str)) {
         let sk = base.with_extension("skip");
         if let Ok(t) = std::fs::read_to_string(&sk) {
-            self.skip_pipes = parse(&t);
-            log(&format!("vkback live: skipping {} pipelines from now on", self.skip_pipes.len()));
+            self.pipes.skip_pipes = parse(&t);
+            log(&format!("vkback live: skipping {} pipelines from now on", self.pipes.skip_pipes.len()));
             let _ = std::fs::remove_file(&sk);
         }
     }
 
     /// Whether pipeline `id` is on the skip list (by id or by one of its shaders' hashes).
     pub(crate) fn skip_listed(&self, id: u64) -> bool {
-        if self.skip_pipes.is_empty() {
+        if self.pipes.skip_pipes.is_empty() {
             return false;
         }
-        self.skip_pipes.contains(&format!("{id:x}"))
-            || self.pipelines.get(&id).is_some_and(|p| p.shaders.iter().any(|(_, i)| self.cfg.shaders.get(*i as usize).is_some_and(|x| self.skip_pipes.contains(&x.1.to_ascii_lowercase()))))
+        self.pipes.skip_pipes.contains(&format!("{id:x}"))
+            || self.pipes.pipelines.get(&id).is_some_and(|p| p.shaders.iter().any(|(_, i)| self.cfg.shaders.get(*i as usize).is_some_and(|x| self.pipes.skip_pipes.contains(&x.1.to_ascii_lowercase()))))
     }
 }

@@ -222,73 +222,73 @@ impl VulkanBackend {
     /// A draw or dispatch asked for pipeline `id` and it is not built: it joins the batch.
     pub(crate) fn hold_want(&mut self, id: u64) {
         if self.live {
-            self.hold.batch.insert(id);
+            self.pipes.hold.batch.insert(id);
         }
     }
 
     /// A draw or dispatch was given up while its pipeline was being made (`STUCK`).
     pub(crate) fn hold_dropped(&mut self) {
-        self.hold.dropped += 1;
+        self.pipes.hold.dropped += 1;
     }
 
     /// A draw's or dispatch's pipeline was not made within what it may wait (`build_pipeline`): the
     /// draw is dropped (its frame not shown) and the pipeline is stuck from now on.
     pub(crate) fn gave_up(&mut self, id: u64) {
-        self.hold.stuck.insert(id, Instant::now());
+        self.pipes.hold.stuck.insert(id, Instant::now());
         self.hold_dropped();
     }
 
     /// Live: a draw or dispatch whose pipeline was given up as stuck: no wait (see the module text).
     pub(crate) fn stuck_draw(&mut self, id: u64) -> Result<(), NotMade> {
         self.collect_made(Duration::ZERO);
-        let mut failed = self.pipe_failed.get(&id).cloned();
-        if failed.is_none() && !self.built.contains_key(&id) && self.hold.stuck.get(&id).is_some_and(|t| t.elapsed() >= PROBE_EVERY) {
-            self.hold.stuck.insert(id, Instant::now());
+        let mut failed = self.pipes.pipe_failed.get(&id).cloned();
+        if failed.is_none() && !self.pipes.built.contains_key(&id) && self.pipes.hold.stuck.get(&id).is_some_and(|t| t.elapsed() >= PROBE_EVERY) {
+            self.pipes.hold.stuck.insert(id, Instant::now());
             // Without a wait: starts what can start now (made, or on a worker, is read below).
             if let Err(NotMade::Failed(e)) = self.build_pipeline_inner(id, false) {
                 failed = Some(e);
             }
         }
-        if self.built.contains_key(&id) {
-            self.hold.stuck.remove(&id);
-            self.hold.stuck_stats.1 += 1;
+        if self.pipes.built.contains_key(&id) {
+            self.pipes.hold.stuck.remove(&id);
+            self.pipes.hold.stuck_stats.1 += 1;
             return Ok(());
         }
         if let Some(e) = failed {
             // Its job ended with an error: a failed pipeline from here on, not a stuck one.
-            self.hold.stuck.remove(&id);
+            self.pipes.hold.stuck.remove(&id);
             return Err(NotMade::Failed(e));
         }
-        self.hold.stuck_stats.0 += 1;
+        self.pipes.hold.stuck_stats.0 += 1;
         self.note("draw or dispatch left out at once: its pipeline was given up as stuck", || format!("{id:#x}"));
         Err(NotMade::Being(Being::Stuck))
     }
 
     /// (made or failed, all) of the batch.
     fn hold_counts(&self) -> (usize, usize) {
-        let done = self.hold.batch.iter().filter(|id| self.built.contains_key(id) || self.pipe_failed.contains_key(id)).count();
-        (done, self.hold.batch.len())
+        let done = self.pipes.hold.batch.iter().filter(|id| self.pipes.built.contains_key(id) || self.pipes.pipe_failed.contains_key(id)).count();
+        (done, self.pipes.hold.batch.len())
     }
 
     /// The line's text and numbers: the batch's plus those of the earlier waits it still counts.
     fn line_counts(&self) -> (String, usize, usize) {
         let (done, total) = self.hold_counts();
-        let (done, total) = (done + self.hold.tally.0, total + self.hold.tally.1);
+        let (done, total) = (done + self.pipes.hold.tally.0, total + self.pipes.hold.tally.1);
         (format!("Compiling shaders {done}/{total}"), done, total)
     }
 
     /// The line is still over the title's frames ([`LINGER`]).
     fn lingering(&self, now: Instant) -> bool {
-        self.hold.line_until.is_some_and(|t| now < t)
+        self.pipes.hold.line_until.is_some_and(|t| now < t)
     }
 
     /// Every worker at work (`busy`), or the play count.
     pub(crate) fn workers_busy(&mut self, busy: bool) {
-        if self.hold.busy == busy {
+        if self.pipes.hold.busy == busy {
             return;
         }
-        self.hold.busy = busy;
-        if let Some(w) = self.workers.as_ref() {
+        self.pipes.hold.busy = busy;
+        if let Some(w) = self.pipes.workers.as_ref() {
             w.set_active(if busy { w.all } else { pipejob::play_threads() });
         }
     }
@@ -300,54 +300,54 @@ impl VulkanBackend {
             return;
         }
         let now = Instant::now();
-        let began = *self.hold.stall_began.get_or_insert(now);
+        let began = *self.pipes.hold.stall_began.get_or_insert(now);
         self.workers_busy(true);
-        if !self.hold.on || (now - began < OVERLAY_AFTER && !self.lingering(now)) || self.hold.last_line.is_some_and(|t| now - t < OVERLAY_EVERY) {
+        if !self.pipes.hold.on || (now - began < OVERLAY_AFTER && !self.lingering(now)) || self.pipes.hold.last_line.is_some_and(|t| now - t < OVERLAY_EVERY) {
             return;
         }
-        self.hold.last_line = Some(now);
+        self.pipes.hold.last_line = Some(now);
         let (text, done, total) = self.line_counts();
-        let mut win = std::mem::take(&mut self.hold.window);
+        let mut win = std::mem::take(&mut self.pipes.hold.window);
         // Presenter messages from here are rare (window changes); they go to stderr with the rest
         // of the backend's.
         if win.show(&self.d, &|f| self.queue_call(f), crate::present::Source::Overlay { text: &text, done, total }, &mut |s| eprintln!("{s}")) {
-            self.hold.stats.2 += 1;
+            self.pipes.hold.stats.2 += 1;
         }
-        self.hold.window = win;
+        self.pipes.hold.window = win;
     }
 
     /// Shows the title's frame `src` (and optional `over` HUD/overlay plane) in the game window: whether it was shown.
     pub fn show_title(&mut self, src: ash::vk::Image, w: u32, h: u32, fmt: ash::vk::Format, over: Option<(ash::vk::Image, u32, u32, ash::vk::Format)>, log: &mut dyn FnMut(&str)) -> bool {
-        let text = (self.hold.on && self.lingering(Instant::now())).then(|| self.line_counts());
+        let text = (self.pipes.hold.on && self.lingering(Instant::now())).then(|| self.line_counts());
         let line = text.as_ref().map(|(t, done, total)| (t.as_str(), *done, *total));
-        let mut win = std::mem::take(&mut self.hold.window);
+        let mut win = std::mem::take(&mut self.pipes.hold.window);
         let shown = win.show(&self.d, &|f| self.queue_call(f), crate::present::Source::Title { src, w, h, fmt, over, line }, log);
-        self.hold.window = win;
+        self.pipes.hold.window = win;
         shown
     }
 
     /// The 5-second line's part on the waits.
     pub fn hold_report(&self) -> String {
-        let (h, g, l, t, m) = self.hold.stats;
-        let (left_out, healed) = self.hold.stuck_stats;
-        format!("pipeline waits: stalls {h} ({:.1} s, longest {:.1} s), given up {g}, presents showing the line {l}; pipelines stuck now {}, draws left out at once for them {left_out}, stuck pipelines made after all {healed}", t.as_secs_f64(), m.as_secs_f64(), self.hold.stuck.len())
+        let (h, g, l, t, m) = self.pipes.hold.stats;
+        let (left_out, healed) = self.pipes.hold.stuck_stats;
+        format!("pipeline waits: stalls {h} ({:.1} s, longest {:.1} s), given up {g}, presents showing the line {l}; pipelines stuck now {}, draws left out at once for them {left_out}, stuck pipelines made after all {healed}", t.as_secs_f64(), m.as_secs_f64(), self.pipes.hold.stuck.len())
     }
 
     /// Whether the current draw's wait is past [`STUCK`] (then it is given up: counted, noted).
     fn wait_stuck(&mut self) -> bool {
-        let began = *self.hold.wait_began.get_or_insert_with(Instant::now);
+        let began = *self.pipes.hold.wait_began.get_or_insert_with(Instant::now);
         if began.elapsed() < STUCK {
             return false;
         }
-        self.pipe_stats.1 += 1;
-        self.hold.stats.1 += 1;
+        self.pipes.pipe_stats.1 += 1;
+        self.pipes.hold.stats.1 += 1;
         self.note("pipeline wait given up (60 s: the draw or dispatch is dropped, its frame not shown)", || format!("{:.0} s", began.elapsed().as_secs_f64()));
         true
     }
 
     /// The draw's wait is over (made, failed or given up).
     pub(crate) fn wait_over(&mut self) {
-        self.hold.wait_began = None;
+        self.pipes.hold.wait_began = None;
     }
 
     /// Live: waits for the next translation job to end (5 ms at most, then the caller looks
@@ -365,11 +365,11 @@ impl VulkanBackend {
 
     /// Live: takes what the workers finished (all of it).
     pub(crate) fn collect_made(&mut self, timeout: Duration) {
-        let Some(w) = self.workers.as_ref() else { return };
+        let Some(w) = self.pipes.workers.as_ref() else { return };
         for (id, n, r) in w.take(timeout) {
-            match self.making.get(&id) {
+            match self.pipes.making.get(&id) {
                 Some((m, _)) if *m == n => {
-                    let (_, part) = self.making.remove(&id).unwrap();
+                    let (_, part) = self.pipes.making.remove(&id).unwrap();
                     if crate::shaderstore::is_warm_id(id) {
                         // The store's warm-up made it for the driver's caches only.
                         self.store_warm_made(id, r, part);
@@ -391,13 +391,13 @@ impl VulkanBackend {
     pub(crate) fn wait_made(&mut self, id: u64) -> Result<(), NotMade> {
         loop {
             self.collect_made(Duration::ZERO);
-            if self.built.contains_key(&id) {
+            if self.pipes.built.contains_key(&id) {
                 return Ok(());
             }
-            if let Some(e) = self.pipe_failed.get(&id) {
+            if let Some(e) = self.pipes.pipe_failed.get(&id) {
                 return Err(NotMade::Failed(e.clone()));
             }
-            if !self.making.contains_key(&id) {
+            if !self.pipes.making.contains_key(&id) {
                 // Refused with the rectangle geometry stage (`pipe_made`): `build_pipeline` makes
                 // it again without.
                 return Err(NotMade::Being(Being::AgainWithoutRect));
@@ -421,31 +421,31 @@ impl VulkanBackend {
     /// share cached descriptor/pipeline layouts rather than creating/destroying samplers or running
     /// unbounded teardown on `vkback-live`.
     pub fn pipelines_at_present(&mut self, log: &mut dyn FnMut(&str)) -> bool {
-        let dropped = std::mem::take(&mut self.hold.dropped);
-        if let Some(began) = self.hold.stall_began.take() {
+        let dropped = std::mem::take(&mut self.pipes.hold.dropped);
+        if let Some(began) = self.pipes.hold.stall_began.take() {
             let stalled = began.elapsed();
-            self.hold.stats.0 += 1;
-            self.hold.stats.3 += stalled;
-            self.hold.stats.4 = self.hold.stats.4.max(stalled);
-            if self.hold.last_line.is_some() {
+            self.pipes.hold.stats.0 += 1;
+            self.pipes.hold.stats.3 += stalled;
+            self.pipes.hold.stats.4 = self.pipes.hold.stats.4.max(stalled);
+            if self.pipes.hold.last_line.is_some() {
                 let (done, total) = self.hold_counts();
                 log(&format!("vkback live: waited {:.2} s for pipelines before this present ({done}/{total} of the frame's made; {dropped} draws given up)", stalled.as_secs_f64()));
             }
         }
         // The line lingers after a wait that showed it; a wait while it lingers adds to it.
         let now = Instant::now();
-        if self.hold.last_line.is_some() || (self.lingering(now) && !self.hold.batch.is_empty()) {
+        if self.pipes.hold.last_line.is_some() || (self.lingering(now) && !self.pipes.hold.batch.is_empty()) {
             let (done, total) = self.hold_counts();
-            self.hold.tally = (self.hold.tally.0 + done, self.hold.tally.1 + total);
-            self.hold.line_until = Some(now + LINGER);
+            self.pipes.hold.tally = (self.pipes.hold.tally.0 + done, self.pipes.hold.tally.1 + total);
+            self.pipes.hold.line_until = Some(now + LINGER);
         } else if !self.lingering(now) {
-            self.hold.tally = (0, 0);
-            self.hold.line_until = None;
+            self.pipes.hold.tally = (0, 0);
+            self.pipes.hold.line_until = None;
         }
-        self.hold.batch.clear();
-        self.hold.last_line = None;
-        self.frame_no += 1;
-        if self.live && self.frame_no.is_multiple_of(4) {
+        self.pipes.hold.batch.clear();
+        self.pipes.hold.last_line = None;
+        self.res.frame_no += 1;
+        if self.live && self.res.frame_no.is_multiple_of(4) {
             let t0 = crate::tick::Tick::now();
             self.rtas_maintain_at_present();
             self.pf("rtas: maintain at present", t0);
@@ -462,11 +462,11 @@ impl VulkanBackend {
             self.workers_busy(store_busy);
             self.pf("warm: step (starting listed pipelines)", t0);
         }
-        let n = self.built.len() + self.sstore.made as usize;
-        if n > self.pcache_saved.1 && self.pcache_saved.0.elapsed().as_secs() >= 30 {
-            self.pcache_saved = (Instant::now(), n);
-            if let Some(path) = self.pcache_path.clone().filter(|_| self.pcache_off.is_none()) {
-                let (dev, cache) = (self.d.dev.clone(), self.pcache);
+        let n = self.pipes.built.len() + self.sstore.made as usize;
+        if n > self.pipes.pcache_saved.1 && self.pipes.pcache_saved.0.elapsed().as_secs() >= 30 {
+            self.pipes.pcache_saved = (Instant::now(), n);
+            if let Some(path) = self.pipes.pcache_path.clone().filter(|_| self.pipes.pcache_off.is_none()) {
+                let (dev, cache) = (self.d.dev.clone(), self.pipes.pcache);
                 let _ = std::thread::Builder::new().name("vkback-pcache".into()).spawn(move || {
                     let _ = pipejob::save_cache(&dev, cache, &path);
                 });
@@ -479,8 +479,8 @@ impl VulkanBackend {
 impl VulkanBackend {
     /// The workers were just made: all at work if the renderer is waiting or warming.
     pub(crate) fn hold_workers_made(&mut self) {
-        if self.hold.busy {
-            if let Some(w) = self.workers.as_ref() {
+        if self.pipes.hold.busy {
+            if let Some(w) = self.pipes.workers.as_ref() {
                 w.set_active(w.all);
             }
         }
@@ -495,7 +495,7 @@ impl VulkanBackend {
         r: Result<(), NotMade>,
     ) -> Result<(), NotMade> {
         if !wait {
-            if r.is_ok() && self.built.contains_key(&id) {
+            if r.is_ok() && self.pipes.built.contains_key(&id) {
                 return Ok(());
             }
             if r.is_ok() || matches!(r, Err(NotMade::Being(_))) {

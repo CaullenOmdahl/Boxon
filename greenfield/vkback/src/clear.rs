@@ -99,13 +99,13 @@ pub(crate) fn clip(rects: &[frame::d3d::Rect], extent: vk::Extent2D) -> Option<V
 impl crate::VulkanBackend {
     /// ClearRenderTargetView.
     pub(crate) fn clear_color(&mut self, t: TargetRef, color: [f32; 4], rects: &[frame::d3d::Rect]) {
-        let Some(cb) = self.cb else { return };
-        self.clear_att = Some(t.resource);
+        let Some(cb) = self.sync.cb else { return };
+        self.sync.clear_att = Some(t.resource);
         let cb = self.pre_op(cb, "op: clear");
         if !self.touched.contains(&t.resource) {
             self.touched.push(t.resource);
         }
-        let Some(img) = self.images.get(&t.resource) else {
+        let Some(img) = self.res.images.get(&t.resource) else {
             self.fail("clear of a target without image", || format!("{:#x}", t.resource));
             return;
         };
@@ -123,26 +123,26 @@ impl crate::VulkanBackend {
         let c = color_value(view_fmt, color);
         if let Some(r) = sub.as_ref().ok().and_then(|s| clip(rects, s.5)) {
             if self.clear_rects(cb, &t, vk::ImageAspectFlags::COLOR, vk::ClearValue { color: c }, &r, false) {
-                self.dirty = true;
+                self.sync.dirty = true;
                 self.sync_op(|| format!("clear rtv rects {:#x}", t.resource));
                 return;
             }
         }
         let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).base_mip_level(mip).level_count(1).base_array_layer(layer).layer_count(layers);
         unsafe { self.vk.cmd_clear_color_image(cb, image, vk::ImageLayout::GENERAL, &c, &[range]) };
-        self.dirty = true;
+        self.sync.dirty = true;
         self.sync_op(|| format!("clear rtv {:#x}", t.resource));
     }
     /// ClearDepthStencilView (flags: 1 depth, 2 stencil).
     pub(crate) fn clear_depth(&mut self, t: TargetRef, flags: u32, depth: f32, stencil: u8, rects: &[frame::d3d::Rect]) {
         self.depth_written(t.resource, [flags & 1 != 0, flags & 2 != 0]);
-        let Some(cb) = self.cb else { return };
-        self.clear_att = Some(t.resource);
+        let Some(cb) = self.sync.cb else { return };
+        self.sync.clear_att = Some(t.resource);
         let cb = self.pre_op(cb, "op: clear");
         if !self.touched.contains(&t.resource) {
             self.touched.push(t.resource);
         }
-        let Some(img) = self.images.get(&t.resource) else {
+        let Some(img) = self.res.images.get(&t.resource) else {
             self.fail("clear of a target without image", || format!("{:#x}", t.resource));
             return;
         };
@@ -159,14 +159,14 @@ impl crate::VulkanBackend {
         let c = vk::ClearDepthStencilValue { depth, stencil: u32::from(stencil) };
         if let Some(r) = sub.as_ref().ok().and_then(|s| clip(rects, s.5)) {
             if self.clear_rects(cb, &t, aspect, vk::ClearValue { depth_stencil: c }, &r, stencil_fmt) {
-                self.dirty = true;
+                self.sync.dirty = true;
                 self.sync_op(|| format!("clear dsv rects {:#x}", t.resource));
                 return;
             }
         }
         let range = vk::ImageSubresourceRange::default().aspect_mask(aspect).base_mip_level(mip).level_count(1).base_array_layer(layer).layer_count(layers);
         unsafe { self.vk.cmd_clear_depth_stencil_image(cb, image, vk::ImageLayout::GENERAL, &c, &[range]) };
-        self.dirty = true;
+        self.sync.dirty = true;
         self.sync_op(|| format!("clear dsv {:#x}", t.resource));
     }
 

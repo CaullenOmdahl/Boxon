@@ -51,13 +51,13 @@ impl VulkanBackend {
     /// At a present (live.rs): the new report entries. Returns the lines to log (the first 16 of each
     /// kind/reason); every entry is also counted with `note`.
     pub(crate) fn clamp_reports(&mut self) -> Vec<String> {
-        let Some(ptr) = self.clamp_rep.as_ref().map(|b| b.ptr as *const u32) else { return vec![] };
+        let Some(ptr) = self.pipes.clamp_rep.as_ref().map(|b| b.ptr as *const u32) else { return vec![] };
         let n = unsafe { std::ptr::read_volatile(ptr) };
-        let seen = self.clamp_tags.seen;
+        let seen = self.pipes.clamp_tags.seen;
         if n == seen {
             return vec![];
         }
-        self.clamp_tags.seen = n;
+        self.pipes.clamp_tags.seen = n;
         let new = n.wrapping_sub(seen);
         let mut out = vec![];
         if new > KEPT {
@@ -67,7 +67,7 @@ impl VulkanBackend {
             let s = 1 + (i % KEPT) as usize * 8;
             let w: Vec<u32> = (0..8).map(|k| unsafe { std::ptr::read_volatile(ptr.add(s + k)) }).collect();
             let (kind, why) = (w[1] & 0xff, w[1] >> 8);
-            let (pipe, frame) = self.clamp_tags.of.get(w[0] as usize % TAGS).copied().unwrap_or((0, 0));
+            let (pipe, frame) = self.pipes.clamp_tags.of.get(w[0] as usize % TAGS).copied().unwrap_or((0, 0));
             let text = why_text(kind, why);
             // The first 16 per kind/reason in full, all counted; aborts under VKB_STRICT=1 (umem loud.rs).
             umem::loud::fail(&text, || format!("vkback live: words {:x?} (prologue's first word {:#x}) pipeline {pipe:#x} ({}) frame {frame} (GPU clamp report)", &w[2..7], w[7], self.pipeline_desc(pipe)));

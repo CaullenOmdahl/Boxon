@@ -16,16 +16,16 @@ impl VulkanBackend {
         if img.desc.flags & GPU_WRITTEN != 0 {
             return;
         }
-        self.texw.add(id, (address, tiled_bytes), pieces);
-        self.texw.publish();
+        self.res.texw.add(id, (address, tiled_bytes), pieces);
+        self.res.texw.publish();
     }
 
     /// Live: the GPU wrote `id` (a copy into it): its host image is the contents from now on.
     pub(crate) fn gpu_wrote(&mut self, id: u64) {
-        if self.texw.watched(id) {
-            self.texw.remove(id);
-            self.texw.publish();
-            self.tex_keys.remove(&id);
+        if self.res.texw.watched(id) {
+            self.res.texw.remove(id);
+            self.res.texw.publish();
+            self.res.tex_keys.remove(&id);
         }
     }
 
@@ -38,7 +38,7 @@ impl VulkanBackend {
         // DirectStorage write through the pool window never matched the texture's own view (vk50: blocks of
         // streamed textures stayed as the recycled pages' old contents).
         let spent = std::cell::Cell::new(std::time::Duration::ZERO);
-        self.texw.written(ranges, |a| {
+        self.res.texw.written(ranges, |a| {
             let t0 = crate::tick::Tick::now();
             let r = tm.and_then(|t| t.backing(a));
             spent.set(spent.get() + crate::tick::Stamp::since(&t0));
@@ -51,13 +51,13 @@ impl VulkanBackend {
     /// as forced (`is_forced = true`) if it was deferred or dirty, without draining unrelated IDs
     /// from `texw.dirty`.
     pub(crate) fn used_now(&mut self, id: u64) {
-        self.life.partial_copied += u64::from(self.texw.is_partial(id));
-        if let Some(u) = self.unnamed.get_mut(&id) {
-            *u = (std::time::Instant::now(), self.frame_no);
+        self.res.life.partial_copied += u64::from(self.res.texw.is_partial(id));
+        if let Some(u) = self.res.unnamed.get_mut(&id) {
+            *u = (std::time::Instant::now(), self.res.frame_no);
         }
-        if self.tex.is_none() {
-            if self.texw.wake_deferred(id) || self.texw.dirty.contains(&id) {
-                self.texw.forced.insert(id);
+        if self.res.tex.is_none() {
+            if self.res.texw.wake_deferred(id) || self.res.texw.dirty.contains(&id) {
+                self.res.texw.forced.insert(id);
             }
             return;
         }
@@ -65,23 +65,23 @@ impl VulkanBackend {
         // (because `wake_deferred` moves `id` from `deferred` into `dirty`); short-circuiting would
         // leave `id` queued for a redundant refill in the next `refresh_dirty`, while calling
         // `refresh_dirty` directly would drain unrelated `texw.dirty` IDs mid-pass.
-        let woken = self.texw.wake_deferred(id);
-        let was_dirty = self.texw.dirty.remove(&id);
+        let woken = self.res.texw.wake_deferred(id);
+        let was_dirty = self.res.texw.dirty.remove(&id);
         if woken || was_dirty {
-            self.texw.forced.remove(&id);
+            self.res.texw.forced.remove(&id);
             let (mut temps, mut work) = (vec![], vec![]);
-            let prev_in_refresh = self.texw.in_refresh;
-            self.texw.in_refresh = true;
+            let prev_in_refresh = self.res.texw.in_refresh;
+            self.res.texw.in_refresh = true;
             if !self.refresh_one_id(id, true, &mut temps, &mut work) {
                 self.note("texture refills put off: the fill ring is full (the rest of the list at the next refresh)", || format!("{id:#x}, 0 more"));
             }
-            self.texw.in_refresh = prev_in_refresh;
+            self.res.texw.in_refresh = prev_in_refresh;
             if !work.is_empty() || !temps.is_empty() {
                 let t1 = crate::tick::Tick::now();
                 self.record_fills(&mut work, &mut temps);
                 self.pf("tex:  of which record (setup work, its flushes)", t1);
             }
-            self.texw.publish();
+            self.res.texw.publish();
         }
     }
 
@@ -89,41 +89,41 @@ impl VulkanBackend {
     /// ring was full (`fill::Prepared::Busy`), in which case `id` is re-queued into `texw.dirty`
     /// (and `texw.forced` when `is_forced`) for the next refresh.
     fn refresh_one_id(&mut self, id: u64, is_forced: bool, temps: &mut Vec<Buf>, work: &mut Vec<FillWork>) -> bool {
-        let (Some(img), Some(&(k, old))) = (self.images.get(&id).copied(), self.tex_keys.get(&id)) else {
-            self.texw.remove(id);
+        let (Some(img), Some(&(k, old))) = (self.res.images.get(&id).copied(), self.res.tex_keys.get(&id)) else {
+            self.res.texw.remove(id);
             return true;
         };
         if old == GPU_UNFILLED {
             // Its first fill was refused for now: the whole first fill again (`upload`: the
             // provider's description, the levels held, the watch). Refused again, it keeps
             // its place in the retries; anything else that leaves it without a key ends them.
-            self.tex_keys.remove(&id);
+            self.res.tex_keys.remove(&id);
             let r = self.upload(id, &img, Some(k));
             if let Err(e) = r {
                 self.note("texture first fill failed at a retry (tried again later)", || format!("{id:#x}: {e}"));
-                self.tex_keys.insert(id, (k, GPU_UNFILLED));
-                self.texw.refused(id);
+                self.res.tex_keys.insert(id, (k, GPU_UNFILLED));
+                self.res.texw.refused(id);
             } else if self.tex_filled(id) {
-                self.refreshed.0 += 1;
-                self.texw.refresh_bytes += crate::img_bytes(&img);
+                self.res.refreshed.0 += 1;
+                self.res.texw.refresh_bytes += crate::img_bytes(&img);
                 self.note("texture filled at a retry of its first fill (its memory was not all there before)", || format!("{id:#x}"));
-            } else if !self.tex_keys.contains_key(&id) {
-                self.texw.remove(id);
+            } else if !self.res.tex_keys.contains_key(&id) {
+                self.res.texw.remove(id);
             }
             return true;
         }
         // GPU-filled: the description is kept from the first fill (no provider call), shared, not
         // copied (a deep clone of its subresources per refresh before).
-        let kept = if old == GPU_FILLED { self.fill_info.get(&id).cloned() } else { None };
+        let kept = if old == GPU_FILLED { self.res.fill_info.get(&id).cloned() } else { None };
         // A partly filled texture due by time alone: read again only if more of its memory is mapped now.
-        let timer = self.texw.by_timer(id);
-        if !is_forced && !timer && self.life.last_refreshed_frame.get(&id) == Some(&self.frame_no) {
-            self.texw.next_frame_dirty.insert(id);
+        let timer = self.res.texw.by_timer(id);
+        if !is_forced && !timer && self.res.life.last_refreshed_frame.get(&id) == Some(&self.res.frame_no) {
+            self.res.texw.next_frame_dirty.insert(id);
             return true;
         }
         if let (true, Some(info)) = (timer, kept.as_ref()) {
             let held = self.tm.as_ref().map_or(0, |t| t.backing_held(fill::address_of(info), fill::tiled_of(info)).iter().map(|r| r.1).sum());
-            if self.texw.partial_unchanged(id, held) {
+            if self.res.texw.partial_unchanged(id, held) {
                 return true;
             }
         }
@@ -131,7 +131,7 @@ impl VulkanBackend {
             Some(info) => Some((info, None)),
             None => {
                 let t1 = crate::tick::Tick::now();
-                let r = (self.tex.as_mut().unwrap())(&k);
+                let r = (self.res.tex.as_mut().unwrap())(&k);
                 self.pf("tex:  of which provider (description, CPU detile)", t1);
                 r.map(|(i, d)| (std::sync::Arc::new(i), d))
             }
@@ -144,28 +144,28 @@ impl VulkanBackend {
                 self.pf("tex:  of which fill prepare (runs, buffers)", t1);
                 match prepared {
                     Ok(fill::Prepared::Yes) => {
-                        self.life.last_refreshed_frame.insert(id, self.frame_no);
-                        self.refreshed.0 += 1;
-                        self.refreshed.1 += info.contents_bytes;
-                        self.texw.refresh_bytes += info.contents_bytes;
+                        self.res.life.last_refreshed_frame.insert(id, self.res.frame_no);
+                        self.res.refreshed.0 += 1;
+                        self.res.refreshed.1 += info.contents_bytes;
+                        self.res.texw.refresh_bytes += info.contents_bytes;
                         let t1 = crate::tick::Tick::now();
                         let (held, partial) = match work.last() {
                             Some(w) => {
                                 let held: u64 = w.pieces.iter().map(|r| r.1).sum();
-                                self.texw.set_dev_slice(id, &w.pieces);
+                                self.res.texw.set_dev_slice(id, &w.pieces);
                                 (held, w.partial)
                             }
                             None => {
-                                self.texw.set_dev(id, Vec::new());
+                                self.res.texw.set_dev(id, Vec::new());
                                 (0, false)
                             }
                         };
                         self.pf("tex:  of which watch upkeep (set_dev)", t1);
                         if partial {
-                            let named = self.naming.contains_key(&id);
-                            self.texw.partial(id, held, named);
+                            let named = self.res.naming.contains_key(&id);
+                            self.res.texw.partial(id, held, named);
                         } else {
-                            self.texw.partial_complete(id, timer);
+                            self.res.texw.partial_complete(id, timer);
                             self.refill_recovered(id);
                         }
                     }
@@ -176,15 +176,15 @@ impl VulkanBackend {
                     // The fill ring is full: this one and the rest of the list stay dirty for the next
                     // call (the GPU frees the ring meanwhile); they keep their last contents.
                     Ok(fill::Prepared::Busy) => {
-                        self.texw.dirty.insert(id);
+                        self.res.texw.dirty.insert(id);
                         if is_forced {
-                            self.texw.forced.insert(id);
+                            self.res.texw.forced.insert(id);
                         }
                         busy = true;
                     }
                     Ok(fill::Prepared::NotNow(held)) => {
-                        self.texw.set_dev(id, held);
-                        self.texw.stale_mark(id, crate::texwatch::Stale::Old);
+                        self.res.texw.set_dev(id, held);
+                        self.res.texw.stale_mark(id, crate::texwatch::Stale::Old);
                         let what = "texture refill put off: none of its memory is mapped (streamed out; the last fill kept, tried again later)";
                         self.refill_refused(id, what);
                     }
@@ -193,7 +193,7 @@ impl VulkanBackend {
                     Ok(fill::Prepared::Never) => self.note("texture refill refused for good (stale, no retry)", || format!("{id:#x}")),
                     Err(e) => {
                         self.note("texture refill failed: a buffer could not be made (tried again later)", || format!("{id:#x}: {e}"));
-                        self.texw.refused(id);
+                        self.res.texw.refused(id);
                     }
                 }
                 if work.len() >= 64 || !temps.is_empty() {
@@ -207,15 +207,15 @@ impl VulkanBackend {
                 // upload leaves the texture as it was, to be tried again.
                 match self.upload_info(&img, &info, &data) {
                     Ok(()) => {
-                        self.tex_keys.insert(id, (k, hash_bytes(&data)));
-                        self.refreshed.0 += 1;
-                        self.refreshed.1 += data.len() as u64;
-                        self.texw.refresh_bytes += data.len() as u64;
+                        self.res.tex_keys.insert(id, (k, hash_bytes(&data)));
+                        self.res.refreshed.0 += 1;
+                        self.res.refreshed.1 += data.len() as u64;
+                        self.res.texw.refresh_bytes += data.len() as u64;
                         self.refill_recovered(id);
                     }
                     Err(e) => {
                         self.note("texture refresh upload failed (tried again later)", || format!("{id:#x}: {e}"));
-                        self.texw.refused(id);
+                        self.res.texw.refused(id);
                     }
                 }
             }
@@ -231,10 +231,10 @@ impl VulkanBackend {
     /// lists and at presents.
     pub fn refresh_dirty(&mut self) {
         let (byte_limit, limit_us) = crate::texwatch::refresh_limits();
-        self.texw.refresh_begin_frame(self.frame_no);
+        self.res.texw.refresh_begin_frame(self.res.frame_no);
         // The refused refills whose next try is due (`backoff`) are dirty again.
-        self.texw.tick(self.frame_no);
-        if self.texw.dirty.is_empty() || self.tex.is_none() {
+        self.res.texw.tick(self.res.frame_no);
+        if self.res.texw.dirty.is_empty() || self.res.tex.is_none() {
             return;
         }
         // Forced IDs (woken by `used_now` before a copy reads them) always go first and ignore
@@ -244,16 +244,18 @@ impl VulkanBackend {
         // textures so camera-cut detile budget sharpens visible surfaces first.
         let (mut active, mut shown_small, mut shown_large, mut unshown) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        for id in self.texw.take_dirty() {
-            if self.texw.forced.remove(&id) {
+        for id in self.res.texw.take_dirty() {
+            if self.res.texw.forced.remove(&id) {
                 active.push((id, true));
-            } else if self.naming.contains_key(&id) {
+            } else if self.res.naming.contains_key(&id) {
                 let is_shown = self
+                    .res
                     .images
                     .get(&id)
-                    .is_some_and(|img| self.shown.1.contains_key(&vk::Handle::as_raw(img.image)));
+                    .is_some_and(|img| self.res.shown.1.contains_key(&vk::Handle::as_raw(img.image)));
                 if is_shown {
                     let small = self
+                        .res
                         .fill_info
                         .get(&id)
                         .is_some_and(|info| info.contents_bytes <= (256 << 10));
@@ -266,7 +268,7 @@ impl VulkanBackend {
                     unshown.push((id, false));
                 }
             } else {
-                self.texw.deferred.insert(id);
+                self.res.texw.deferred.insert(id);
             }
         }
         active.extend(shown_small);
@@ -280,47 +282,47 @@ impl VulkanBackend {
         // dirty for the next present.
         let t0 = crate::tick::Tick::now();
         let (mut temps, mut work) = (vec![], vec![]);
-        self.texw.in_refresh = true;
+        self.res.texw.in_refresh = true;
         let mut ids = active.into_iter();
         while let Some((id, is_forced)) = ids.next() {
-            if !is_forced && self.texw.refresh_over_budget_with(self.frame_no, t0.elapsed().as_micros() as u64, byte_limit, limit_us) {
-                self.texw.dirty.insert(id);
-                self.texw.dirty.extend(ids.map(|(i, _)| i));
+            if !is_forced && self.res.texw.refresh_over_budget_with(self.res.frame_no, t0.elapsed().as_micros() as u64, byte_limit, limit_us) {
+                self.res.texw.dirty.insert(id);
+                self.res.texw.dirty.extend(ids.map(|(i, _)| i));
                 break;
             }
             if !self.refresh_one_id(id, is_forced, &mut temps, &mut work) {
                 self.note("texture refills put off: the fill ring is full (the rest of the list at the next refresh)", || format!("{id:#x}, {} more", ids.len()));
                 for (rest_id, rest_forced) in ids.by_ref() {
-                    self.texw.dirty.insert(rest_id);
+                    self.res.texw.dirty.insert(rest_id);
                     if rest_forced {
-                        self.texw.forced.insert(rest_id);
+                        self.res.texw.forced.insert(rest_id);
                     }
                 }
                 break;
             }
         }
-        self.texw.in_refresh = false;
+        self.res.texw.in_refresh = false;
         if !work.is_empty() || !temps.is_empty() {
             let t1 = crate::tick::Tick::now();
             self.record_fills(&mut work, &mut temps);
             self.pf("tex:  of which record (setup work, its flushes)", t1);
         }
-        self.texw.refresh_us = self.texw.refresh_us.saturating_add(t0.elapsed().as_micros() as u64);
-        self.texw.publish();
+        self.res.texw.refresh_us = self.res.texw.refresh_us.saturating_add(t0.elapsed().as_micros() as u64);
+        self.res.texw.publish();
         self.pf("tex: refresh dirty (recorded, no wait)", t0);
     }
 
     /// A refill of `id` was refused for a cause that can pass: counted under `what` with how often
     /// it has failed in a row, and tried again later (`TexWatch::refused`).
     fn refill_refused(&mut self, id: u64, what: &str) {
-        let tries = self.texw.refused(id);
+        let tries = self.res.texw.refused(id);
         self.note(what, || format!("{id:#x} (try {tries})"));
     }
 
     /// A refill of `id` worked: if earlier ones were refused, that is over (counted: the audit's
     /// question whether a refused refill ever succeeds later).
     fn refill_recovered(&mut self, id: u64) {
-        if let Some(tries) = self.texw.filled(id) {
+        if let Some(tries) = self.res.texw.filled(id) {
             self.note("texture refilled after refusals (its memory is all there again)", || format!("{id:#x} after {tries} refused"));
         }
     }

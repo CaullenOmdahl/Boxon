@@ -470,7 +470,7 @@ impl VulkanBackend {
         if self.sstore.dir.is_none() || is_warm_id(id) {
             return;
         }
-        let Some(info) = self.pipelines.get(&id) else { return };
+        let Some(info) = self.pipes.pipelines.get(&id) else { return };
         let mut shaders = Vec::with_capacity(info.shaders.len());
         for (stage, idx) in &info.shaders {
             let Some((_, hash)) = self.cfg.shaders.get(*idx as usize) else { return };
@@ -501,7 +501,7 @@ impl VulkanBackend {
         for info in infos {
             s.next_id += 1;
             let id = WARM_TAG | s.next_id;
-            self.pipelines.insert(id, info);
+            self.pipes.pipelines.insert(id, info);
             s.todo.push_back((id, 0));
         }
     }
@@ -524,7 +524,7 @@ impl VulkanBackend {
                 break;
             }
             match self.build_pipeline_inner(id, false) {
-                Ok(()) if self.making.contains_key(&id) => {
+                Ok(()) if self.pipes.making.contains_key(&id) => {
                     self.sstore.inflight.insert(id);
                 }
                 // Made on the renderer (no workers): already dropped by `store_warm_made`.
@@ -534,8 +534,8 @@ impl VulkanBackend {
                 Err(crate::pipewait::NotMade::Being(b)) if b != crate::pipewait::Being::Stuck && tries < 600 => again.push((id, tries + 1)),
                 Err(e) => {
                     self.sstore.skipped += 1;
-                    self.pipelines.remove(&id);
-                    self.pipe_failed.remove(&id);
+                    self.pipes.pipelines.remove(&id);
+                    self.pipes.pipe_failed.remove(&id);
                     self.note("shader store: recorded pipeline not startable", || e.to_string());
                 }
             }
@@ -551,7 +551,7 @@ impl VulkanBackend {
             Ok(p) => {
                 self.sstore.made += 1;
                 unsafe { self.d.dev.destroy_pipeline(p, None) };
-                if let Some(k) = self.pipelines.get(&id).and_then(|info| crate::warm::key(info, &self.cfg.shaders)) {
+                if let Some(k) = self.pipes.pipelines.get(&id).and_then(|info| crate::warm::key(info, &self.cfg.shaders)) {
                     self.warm_used(k);
                 }
             }
@@ -567,8 +567,8 @@ impl VulkanBackend {
                 self.d.dev.destroy_sampler(s, None);
             }
         }
-        self.pipelines.remove(&id);
-        self.rect_refused.remove(&id);
+        self.pipes.pipelines.remove(&id);
+        self.pipes.rect_refused.remove(&id);
     }
 
     pub fn store_report(&self) -> String {

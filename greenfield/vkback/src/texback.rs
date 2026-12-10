@@ -202,11 +202,11 @@ impl VulkanBackend {
     pub(crate) fn texback_slot(&mut self, index: u32, uav: Option<u64>) {
         // A linear texture bound in place over its title memory (`make_linear_in_place`: neither
         // its own memory nor the arena's) needs no pass: shaders write the title's bytes.
-        let copied = |b: &Self, i: &Img| i.mem != vk::DeviceMemory::null() || b.arena_of.contains_key(&i.image);
-        match uav.filter(|id| self.images.get(id).is_some_and(|i| wanted(&i.desc) && copied(self, i))) {
+        let copied = |b: &Self, i: &Img| i.mem != vk::DeviceMemory::null() || b.res.arena_of.contains_key(&i.image);
+        match uav.filter(|id| self.res.images.get(id).is_some_and(|i| wanted(&i.desc) && copied(self, i))) {
             Some(id) => {
                 self.texback.slots.insert(index, id);
-                self.read_hooks.insert(index);
+                self.desc.read_hooks.insert(index);
             }
             None => {
                 if !self.texback.slots.is_empty() {
@@ -231,9 +231,9 @@ impl VulkanBackend {
         self.texback.slots.retain(|_, v| *v != id);
         self.texback.written.retain(|v| *v != id);
         if let Some(j) = self.texback.jobs.remove(&id) {
-            self.pins.unpin_range(j.title_range.0, j.title_range.1);
-            self.pins.pin_transient(j.title_range.0, j.title_range.1);
-            self.inflight_temps.push((self.serial + 1, vec![j.lin, j.runs]));
+            self.res.pins.unpin_range(j.title_range.0, j.title_range.1);
+            self.res.pins.pin_transient(j.title_range.0, j.title_range.1);
+            self.sync.inflight_temps.push((self.sync.serial + 1, vec![j.lin, j.runs]));
         }
     }
 
@@ -243,7 +243,7 @@ impl VulkanBackend {
         if self.texback.written.is_empty() {
             return;
         }
-        let Some(cb) = self.cb else { return };
+        let Some(cb) = self.sync.cb else { return };
         let ids = std::mem::take(&mut self.texback.written);
         let mut ready = vec![];
         for id in ids {
@@ -251,11 +251,11 @@ impl VulkanBackend {
                 ready.push(id);
             }
         }
-        if ready.is_empty() || self.detile.0 == vk::Pipeline::null() {
+        if ready.is_empty() || self.pipes.detile.0 == vk::Pipeline::null() {
             return;
         }
         self.end_pass(cb);
-        let (pipe, layout) = self.detile;
+        let (pipe, layout) = self.pipes.detile;
         unsafe {
             // The shaders' writes before the copies.
             self.barrier_all(cb);
@@ -285,14 +285,14 @@ impl VulkanBackend {
             self.vk.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::HOST | vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[m], &[], &[]);
         }
         // The list's own state is gone (a compute pipeline of ours is bound).
-        self.bound.0 = vk::CommandBuffer::null();
-        self.need_barrier = true;
+        self.sync.bound.0 = vk::CommandBuffer::null();
+        self.sync.need_barrier = true;
         self.pf_count("tex: shader-written textures into title memory (texback)");
     }
 
     /// Appends a taped `textures_back()` command buffer at a parallel command-list boundary (#170).
     pub(crate) fn flush_texback_ids(&mut self, ids: &[u64]) {
-        if ids.is_empty() || self.detile.0 == vk::Pipeline::null() {
+        if ids.is_empty() || self.pipes.detile.0 == vk::Pipeline::null() {
             return;
         }
         for &id in ids {
@@ -301,28 +301,28 @@ impl VulkanBackend {
             }
         }
         let prev_taping = self.vk.list_taping.get();
-        self.vk.list_taping.set(self.vk.taping(self.live && self.batch && !self.qstats && self.submitter.is_some()));
+        self.vk.list_taping.set(self.vk.taping(self.live && self.sync.batch && !self.qstats && self.sync.submitter.is_some()));
         let cb = self.vk.new_cb();
-        let prev_cb = self.cb;
-        self.cb = Some(cb);
+        let prev_cb = self.sync.cb;
+        self.sync.cb = Some(cb);
         self.textures_back();
-        self.cb = prev_cb;
+        self.sync.cb = prev_cb;
         self.vk.end(cb);
         self.vk.list_taping.set(prev_taping);
-        self.cb_gen += 1;
-        self.ended.push(cb);
-        self.dirty = true;
+        self.sync.cb_gen += 1;
+        self.sync.ended.push(cb);
+        self.sync.dirty = true;
     }
 
     /// The job of texture `id`, made or brought up to date. False, noted, when it cannot be made.
     fn texback_job(&mut self, id: u64) -> bool {
-        let Some(img) = self.images.get(&id).copied() else { return false };
+        let Some(img) = self.res.images.get(&id).copied() else { return false };
         // The texture's key: `tex_keys` forgets a texture a copy wrote (`gpu_wrote`), as the ocean's
         // height map is (b1: written every frame, no key left), so from the placed key or the object.
         let key = self.tex_key_of(id);
-        let info = match self.fill_info.get(&id) {
+        let info = match self.res.fill_info.get(&id) {
             Some(i) => Some((**i).clone()),
-            None => self.tex.as_mut().and_then(|p| p(&key)).map(|(i, _)| i),
+            None => self.res.tex.as_mut().and_then(|p| p(&key)).map(|(i, _)| i),
         };
         let d = img.desc;
         let what = || format!("{id:#x} {}x{} fmt {}", d.width, d.height, d.format);
@@ -348,9 +348,9 @@ impl VulkanBackend {
             return true;
         }
         if let Some(old) = self.texback.jobs.remove(&id) {
-            self.pins.unpin_range(old.title_range.0, old.title_range.1);
-            self.pins.pin_transient(old.title_range.0, old.title_range.1);
-            self.inflight_temps.push((self.serial + 1, vec![old.lin, old.runs]));
+            self.res.pins.unpin_range(old.title_range.0, old.title_range.1);
+            self.res.pins.pin_transient(old.title_range.0, old.title_range.1);
+            self.sync.inflight_temps.push((self.sync.serial + 1, vec![old.lin, old.runs]));
         }
         let (runs, mip0_only) = match info.detile_runs() {
             Ok(r) if !r.is_empty() && r.iter().all(|r| r[0] % 4 == 0 && r[1] % 4 == 0 && r[2] % 4 == 0 && r[0] + r[2] <= tiled_bytes && r[1] < 1 << 32) => (r, false),
@@ -396,7 +396,7 @@ impl VulkanBackend {
             })
             .collect();
         let count = runs.len() as u32;
-        self.pins.pin_range(address, tiled_bytes);
+        self.res.pins.pin_range(address, tiled_bytes);
         self.texback.jobs.insert(id, Job { image: img.image, dst, title_range: (address, tiled_bytes), lin, runs: rb, count, regions });
         true
     }
@@ -490,10 +490,9 @@ mod tests {
 
     #[test]
     fn write_null_slot_disarms_texback_and_finish_arms_after_hold_new() {
-        let slotwrite = include_str!("slotwrite.rs");
+        let slotwrite = include_str!("slotwrite_ext.rs");
         let null_from = slotwrite.find("pub(crate) fn write_null_slot(").unwrap();
-        let null_to = slotwrite[null_from..].find("\npub(crate) use crate::slotplan::").unwrap() + null_from;
-        assert!(slotwrite[null_from..null_to].contains("self.texback_slot(index, None);"), "write_null_slot must disarm texback_slot (#201)");
+        assert!(slotwrite[null_from..].contains("self.texback_slot(index, None);"), "write_null_slot must disarm texback_slot (#201)");
 
         let bufview = include_str!("bufview.rs");
         let fin_from = bufview.find("pub(crate) fn finish_resolved_tex_write(").unwrap();

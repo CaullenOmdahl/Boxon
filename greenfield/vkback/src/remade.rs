@@ -46,8 +46,8 @@ impl crate::VulkanBackend {
         if slots == 0 {
             return;
         }
-        let flying = self.completed_serial() < self.serial;
-        self.remade.add(why, slots as u64, flying);
+        let flying = self.completed_serial() < self.sync.serial;
+        self.desc.remade.add(why, slots as u64, flying);
     }
 }
 

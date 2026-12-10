@@ -58,149 +58,215 @@ impl VulkanBackend {
             let mut rtas = rtas::RtasPool::new(if accel_fn.is_some() { rtas::RtasPool::query_min_scratch_alignment(&d.instance, d.phys) } else { 256 });
             if accel_fn.is_some() { rtas.set_desc_layout(dbx.get_descriptor_set_layout_binding_offset(l0, layout::AS_BINDING), props.acceleration_structure_descriptor_size as u64, n.max(RAW_TWIN)); }
             let mut be = VulkanBackend {
+                rec: listrec::ListRec::new(),
                 status: vec![],
                 list_start: (0, 0, 0, BTreeMap::new()),
                 d,
                 cfg,
                 host,
                 host_path,
-                set_layouts,
-                pipe_layout,
-                dbx,
-                dsz,
-                null_blobs: [Blob::new(0); 7],
-                sampler_size,
-                boff,
-                dbuf0,
-                dbuf1,
-                stage,
-                stage_head: 0,
-                pending: vec![],
-                dirty: true,
                 timeline,
-                serial: 0,
-                last_draw_serial: 0,
-                last_shader_ops: (0, 0, 0),
-                done_serial: 0,
-                async_serial: 0,
-                async_wait_pending: std::cell::Cell::new(0),
-                async_inflight: vec![],
-                inflight: vec![],
-                samplers,
-                images: HashMap::new(),
-                retired: vec![],
-                attach_cache: HashMap::new(),
-                arena: Default::default(),
-                arena_of: HashMap::new(),
-                img_pool: Default::default(),
-                fill_ring: None,
-                fill_zeros: None,
-                life: Default::default(),
-                run_ring: None,
-                upload_ring: None,
-                cpu_uploads: (0, 0),
-                sampler_cache: HashMap::new(),
-                sampler_epoch: 0,
-                view_cache: viewcache::ViewBlobCache::new(),
-                tex_epoch: 0,
-                img_blobs: HashMap::new(),
-                views: HashMap::new(),
-                views_of: HashMap::new(),
-                target_bytes: Default::default(),
-                nulls: HashMap::new(),
-                pipelines: HashMap::new(),
-                built: HashMap::new(),
-                heaps: HashMap::new(),
-                view_heaps: Vec::new(),
-                unmapped_view_heaps: Vec::new(),
                 tm,
-                tex: None,
-                placed_ids: HashMap::new(),
-                placed_next: 0,
-                targets_at: BTreeMap::new(),
-                target_ids: HashMap::new(),
-                attach_of: HashMap::new(),
-                placed_at: BTreeMap::new(),
-                held_from: HashMap::new(),
-                shown: Default::default(),
-                kept_shown: HashMap::new(),
-                placed_keys: HashMap::new(),
-                slot_img: Vec::new(),
-                lazy: HashMap::new(),
-                naming: HashMap::new(),
-                unnamed: HashMap::new(),
-                frame_no: 0,
-                room_at: (std::time::Instant::now(), true),
-                pool_trimmed: std::time::Instant::now(),
-                let_go: (0, 0),
-                twins: HashMap::new(),
-                twin_slots: HashMap::new(),
-                twin_buf: None,
-                exact: exact::Homes::default(),
-                exact_buf: None,
-                buffer_slots: crate::slotcache::SlotBits::new(SLOT_STRIDES_COUNT),
-                read_hooks: crate::slotcache::SlotBits::new(SLOT_STRIDES_COUNT),
-                image_slots: crate::slotcache::SlotBits::new(SLOT_STRIDES_COUNT),
-                uav_image_slots: crate::slotcache::SlotBits::new(SLOT_STRIDES_COUNT),
-                non_null_slots: crate::slotcache::SlotBits::new(SLOT_STRIDES_COUNT),
-                stride_owed: None,
-                exact_back: Vec::new(),
-                exact_backs: 0,
-                exact_copies: 0,
-                twin_copies: 0,
-                index_slots: false,
-                uncache: vec![],
-                retry_slots: vec![],
-                slot_retry: Default::default(),
-                superseded: vec![],
-                remade: Default::default(),
-                refused_slots: HashSet::new(),
-                img_slots: HashMap::new(),
-                held_refills: 0,
-                base_images: 0,
-                base_replaced: 0,
-                at_zero: (0, 0, 0),
-                placed_gone: 0,
-                min_lod_views: 0,
-                zero_buf: None,
-                strides: None,
-                buffers: HashMap::new(),
-                pins: crate::pins::DirectBufferPins::default(),
-                gone_ids: HashSet::new(),
-                view_addr: Default::default(),
-                mem_base: RAW_TWIN - flatviews::SLOTS - 1,
-                rec: listrec::ListRec::new(),
-                pstate: Default::default(),
-                last_vb_slots: vec![],
-                last_vb_floats: 0,
-                cb: None,
-                ended: vec![],
-                buffer_views: vec![],
+                desc: state::DescriptorState {
+                    set_layouts,
+                    pipe_layout,
+                    dbx,
+                    dsz,
+                    null_blobs: [Blob::new(0); 7],
+                    sampler_size,
+                    boff,
+                    dbuf0,
+                    dbuf1,
+                    stage,
+                    stage_head: 0,
+                    pending: vec![],
+                    samplers,
+                    heap_samplers: vec![],
+                    sampler_cache: HashMap::new(),
+                    sampler_epoch: 0,
+                    view_cache: viewcache::ViewBlobCache::new(),
+                    tex_epoch: 0,
+                    img_blobs: HashMap::new(),
+                    aside: Default::default(),
+                    heaps: HashMap::new(),
+                    view_heaps: Vec::new(),
+                    unmapped_view_heaps: Vec::new(),
+                    view_addr: Default::default(),
+                    mem_base: RAW_TWIN - flatviews::SLOTS - 1,
+                    buffer_views: vec![],
+                    zero_buf: None,
+                    strides: None,
+                    stride_owed: None,
+                    buffer_slots: crate::slotcache::SlotBits::new(SLOT_STRIDES_COUNT),
+                    read_hooks: crate::slotcache::SlotBits::new(SLOT_STRIDES_COUNT),
+                    image_slots: crate::slotcache::SlotBits::new(SLOT_STRIDES_COUNT),
+                    uav_image_slots: crate::slotcache::SlotBits::new(SLOT_STRIDES_COUNT),
+                    non_null_slots: crate::slotcache::SlotBits::new(SLOT_STRIDES_COUNT),
+                    twins: HashMap::new(),
+                    twin_slots: HashMap::new(),
+                    twin_buf: None,
+                    twin_copies: 0,
+                    exact: exact::Homes::default(),
+                    exact_buf: None,
+                    exact_back: Vec::new(),
+                    exact_backs: 0,
+                    exact_copies: 0,
+                    index_slots: false,
+                    uncache: vec![],
+                    retry_slots: vec![],
+                    slot_retry: Default::default(),
+                    superseded: vec![],
+                    remade: Default::default(),
+                    refused_slots: HashSet::new(),
+                    slot_dbg: HashMap::new(),
+                },
+                res: state::ResidencyState {
+                    images: HashMap::new(),
+                    retired: vec![],
+                    arena: Default::default(),
+                    arena_of: HashMap::new(),
+                    img_pool: Default::default(),
+                    views: HashMap::new(),
+                    views_of: HashMap::new(),
+                    attach_cache: HashMap::new(),
+                    attach_of: HashMap::new(),
+                    nulls: HashMap::new(),
+                    target_bytes: Default::default(),
+                    buffers: HashMap::new(),
+                    pins: crate::pins::DirectBufferPins::default(),
+                    gone_ids: HashSet::new(),
+                    placed_ids: HashMap::new(),
+                    placed_next: 0,
+                    placed_at: BTreeMap::new(),
+                    placed_keys: HashMap::new(),
+                    held_from: HashMap::new(),
+                    targets_at: BTreeMap::new(),
+                    target_ids: HashMap::new(),
+                    shown: Default::default(),
+                    kept_shown: HashMap::new(),
+                    slot_img: Vec::new(),
+                    img_slots: HashMap::new(),
+                    lazy: HashMap::new(),
+                    naming: HashMap::new(),
+                    unnamed: HashMap::new(),
+                    frame_no: 0,
+                    room_at: (std::time::Instant::now(), true),
+                    let_go: (0, 0),
+                    placed_gone: 0,
+                    held_refills: 0,
+                    base_images: 0,
+                    base_replaced: 0,
+                    at_zero: (0, 0, 0),
+                    min_lod_views: 0,
+                    tex: None,
+                    fill_ring: None,
+                    fill_zeros: None,
+                    life: Default::default(),
+                    run_ring: None,
+                    upload_ring: None,
+                    cpu_uploads: (0, 0),
+                    runs: Default::default(),
+                    gpu_filled: 0,
+                    byte_run_fills: (0, 0),
+                    tex_keys: BTreeMap::new(),
+                    fill_info: HashMap::new(),
+                    refreshed: (0, 0),
+                    texw: Default::default(),
+                    tex_tiling: [0; 5],
+                    tex_in_place: 0,
+                    fill_clock: Default::default(),
+                },
+                sync: state::SyncState {
+                    dirty: true,
+                    serial: 0,
+                    last_draw_serial: 0,
+                    last_shader_ops: (0, 0, 0),
+                    done_serial: 0,
+                    async_serial: 0,
+                    async_wait_pending: std::cell::Cell::new(0),
+                    async_inflight: vec![],
+                    inflight: vec![],
+                    pool_trimmed: std::time::Instant::now(),
+                    cb: None,
+                    ended: vec![],
+                    cb_gen: 0,
+                    held: Default::default(),
+                    held_failed: Default::default(),
+                    submitter: None,
+                    setup: None,
+                    setup_ops: 0,
+                    setup_temps: vec![],
+                    setup_fills: vec![],
+                    setup_bytes: 0,
+                    inflight_temps: vec![],
+                    batch: crate::envc!("VKB_SYNC_OPS").is_err(),
+                    precise: crate::envc!("VKB_SYNC_OPS").is_err() && crate::envc!("VKB_SYNC").map_or(true, |v| v != "global"),
+                    direct: false,
+                    need_barrier: false,
+                    after_barrier: false,
+                    att_written: HashSet::new(),
+                    clear_att: None,
+                    epoch_reads: Default::default(),
+                    cur_reads: Default::default(),
+                    conflict: false,
+                    epoch_copies: vec![],
+                    epoch_clamps: vec![],
+                    clamp_pro: None,
+                    pro_root_uavs: Vec::new(),
+                    since: (vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE),
+                    body_ops: 0,
+                    pass_open: None,
+                    bound: (vk::CommandBuffer::null(), [vk::Pipeline::null(); 2], [vk::PipelineLayout::null(); 2]),
+                    sync_stats: SyncStats::default(),
+                },
+                pipes: state::PipelineState {
+                    pipelines: HashMap::new(),
+                    built: HashMap::new(),
+                    building: 0,
+                    pcache: vk::PipelineCache::null(),
+                    pcache_path: None,
+                    pcache_off: None,
+                    pcache_saved: (std::time::Instant::now(), 0),
+                    workers: None,
+                    gpl: gpl_on.then(|| std::sync::Arc::new(gpl::GplCache::default())),
+                    making: HashMap::new(),
+                    making_n: 0,
+                    pipe_failed: HashMap::new(),
+                    rect_refused: Default::default(),
+                    hold: pipewait::Hold::new(),
+                    translating: Default::default(),
+                    pipe_stats: (0, 0),
+                    builders: HashSet::default(),
+                    skip_pipes: crate::envc!("VKB_SKIP_FILE").ok().and_then(|f| std::fs::read_to_string(f).ok()).map(|t| skiplist::parse(&t)).unwrap_or_default(),
+                    prev_pipe: 0,
+                    warm: None,
+                    warm_started: HashSet::new(),
+                    warm_infos: HashMap::new(),
+                    warm_inserted: HashSet::new(),
+                    signatures: HashMap::new(),
+                    scratch: None,
+                    scratch_next: 0,
+                    clamp: (vk::Pipeline::null(), vk::PipelineLayout::null()),
+                    clamp_rep: None,
+                    clamp_tags: clampreport::Tags::default(),
+                    flat_past: None,
+                    flat_past_seen: 0,
+                    flat_past_counts: Vec::new(),
+                    detile: (vk::Pipeline::null(), vk::PipelineLayout::null()),
+                    rect: (vk::Pipeline::null(), vk::PipelineLayout::null()),
+                    rect_buf: None,
+                    rect_next: 0,
+                    writeback: (vk::Pipeline::null(), vk::PipelineLayout::null()),
+                    pstate: Default::default(),
+                    last_vb_slots: vec![],
+                    last_vb_floats: 0,
+                    threads_x: 0,
+                },
                 vk,
-                signatures: HashMap::new(),
-                scratch: None,
-                scratch_next: 0,
-                clamp: (vk::Pipeline::null(), vk::PipelineLayout::null()),
-                clamp_rep: None,
-                flat_past: None,
-                flat_past_seen: 0,
-                flat_past_counts: Vec::new(),
-                clamp_tags: clampreport::Tags::default(),
                 present_no: 0,
-                detile: (vk::Pipeline::null(), vk::PipelineLayout::null()),
-                translating: Default::default(),
-                runs: Default::default(),
-                byte_run_fills: (0, 0),
-                gpu_filled: 0,
-                rect: (vk::Pipeline::null(), vk::PipelineLayout::null()),
-                writeback: (vk::Pipeline::null(), vk::PipelineLayout::null()),
-                rect_buf: None,
-                rect_next: 0,
-                heap_samplers: vec![],
                 touched: vec![],
                 issues: BTreeMap::new(),
                 dispatches: 0,
-                threads_x: 0,
                 indirects: 0,
                 lost: false,
                 submits: 0,
@@ -217,86 +283,28 @@ impl VulkanBackend {
                 // Reason: debugging one pass's bindings. Remove once the world renders as on the
                 // D3D12 path and per-draw diffs (rule 8) replace hand dumps.
                 watch: crate::envc!("VKB_WATCH_PIPELINE").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()),
-                slot_dbg: HashMap::new(),
                 watch_saved: 0,
-                batch: crate::envc!("VKB_SYNC_OPS").is_err(),
-                prev_pipe: 0,
                 probe: None,
-                skip_pipes: crate::envc!("VKB_SKIP_FILE").ok().and_then(|f| std::fs::read_to_string(f).ok()).map(|t| skiplist::parse(&t)).unwrap_or_default(),
                 cur_seq: 0,
                 draws: 0,
                 gpu_clock: 0,
                 stamps: Vec::new(),
-                building: 0,
                 live: false,
-                tex_keys: BTreeMap::new(),
-                fill_info: HashMap::new(),
-                texw: Default::default(),
-                setup: None,
-                setup_ops: 0,
-                setup_temps: vec![],
-                setup_fills: vec![],
-                setup_bytes: 0,
-                inflight_temps: vec![],
-                tex_tiling: [0; 5],
-                tex_in_place: 0,
-                pcache: vk::PipelineCache::null(),
-                pcache_path: None,
-                pcache_off: None,
-                pcache_saved: (std::time::Instant::now(), 0),
-                workers: None,
-                gpl: gpl_on.then(|| std::sync::Arc::new(gpl::GplCache::default())),
-                making: HashMap::new(),
-                making_n: 0,
-                pipe_failed: HashMap::new(),
-                rect_refused: Default::default(),
-                hold: pipewait::Hold::new(),
                 sstore: Default::default(),
-                pipe_stats: (0, 0),
-                refreshed: (0, 0),
-                builders: HashSet::default(),
                 prof: Default::default(),
                 hot_counts: Default::default(),
                 prof_open: Default::default(),
-                aside: Default::default(),
                 ts_pool: vk::QueryPool::null(),
                 ts_n: 0,
                 mk_pool: vk::QueryPool::null(),
                 marks: vec![],
-                cb_gen: 0,
-                direct: false,
-                held: Default::default(),
-                held_failed: Default::default(),
-                submitter: None,
-                warm: None,
-                warm_started: HashSet::new(),
-                warm_infos: HashMap::new(),
-                warm_inserted: HashSet::new(),
                 lat_pool: vk::QueryPool::null(),
                 lat_next: Default::default(),
                 lat_pending: Default::default(),
-                fill_clock: Default::default(),
-                precise: crate::envc!("VKB_SYNC_OPS").is_err() && crate::envc!("VKB_SYNC").map_or(true, |v| v != "global"),
-                need_barrier: false,
-                after_barrier: false,
-                att_written: HashSet::new(),
-                clear_att: None,
-                epoch_reads: Default::default(),
-                cur_reads: Default::default(),
-                conflict: false,
-                epoch_copies: vec![],
-                epoch_clamps: vec![],
-                clamp_pro: None,
-                pro_root_uavs: Vec::new(),
-                since: (vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE),
-                body_ops: 0,
-                pass_open: None,
-                bound: (vk::CommandBuffer::null(), [vk::Pipeline::null(); 2], [vk::PipelineLayout::null(); 2]),
                 marks_on: crate::envc!("VKB_MARKS").map_or(true, |v| v != "0"),
                 mark_tags: vec![],
                 prof_tags: gpuprof::ProfTags::default(),
                 prof_indirect: vec![],
-                sync_stats: SyncStats::default(),
                 rtas,
                 accel_fn,
             };
@@ -310,15 +318,15 @@ impl VulkanBackend {
                 let flags = vk::QueryPipelineStatisticFlags::CLIPPING_INVOCATIONS | vk::QueryPipelineStatisticFlags::FRAGMENT_SHADER_INVOCATIONS | vk::QueryPipelineStatisticFlags::TASK_SHADER_INVOCATIONS_EXT | vk::QueryPipelineStatisticFlags::MESH_SHADER_INVOCATIONS_EXT;
                 be.qpool = be.d.dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::PIPELINE_STATISTICS).query_count(1).pipeline_statistics(flags), None).map_err(|e| format!("query pool: {e}"))?;
             }
-            be.pcache_path = if crate::envc!("VKB_NO_PIPELINE_CACHE").ok().map(std::ffi::OsStr::new).is_some() { None } else { pipejob::cache_path(&be.d.instance.get_physical_device_properties(be.d.phys)) };
-            be.pcache_off = pipejob::cache_skip_reason(std::env::var("MESA_VK_TRACE").ok().as_deref(), std::env::var("ENABLE_VULKAN_RENDERDOC_CAPTURE").ok().as_deref());
-            let (cache, how) = pipejob::load_cache(&be.d.dev, be.pcache_path.as_ref(), be.pcache_off);
-            be.pcache = cache;
+            be.pipes.pcache_path = if crate::envc!("VKB_NO_PIPELINE_CACHE").ok().map(std::ffi::OsStr::new).is_some() { None } else { pipejob::cache_path(&be.d.instance.get_physical_device_properties(be.d.phys)) };
+            be.pipes.pcache_off = pipejob::cache_skip_reason(std::env::var("MESA_VK_TRACE").ok().as_deref(), std::env::var("ENABLE_VULKAN_RENDERDOC_CAPTURE").ok().as_deref());
+            let (cache, how) = pipejob::load_cache(&be.d.dev, be.pipes.pcache_path.as_ref(), be.pipes.pcache_off);
+            be.pipes.pcache = cache;
             match how {
                 pipejob::CacheLoad::Empty => {}
                 pipejob::CacheLoad::Loaded(n) => eprintln!("vkback: pipeline cache loaded: {:.1} MB", n as f64 / 1048576.0),
                 pipejob::CacheLoad::TooBig(n) => {
-                    let ex = format!("{:.1} MB > {} MB: {:?}", n as f64 / 1048576.0, pipejob::MAX_CACHE_BYTES >> 20, be.pcache_path);
+                    let ex = format!("{:.1} MB > {} MB: {:?}", n as f64 / 1048576.0, pipejob::MAX_CACHE_BYTES >> 20, be.pipes.pcache_path);
                     eprintln!("vkback: pipeline cache not loaded (over the size limit): {ex}");
                     be.note("pipeline cache not loaded (over the size limit)", || ex);
                 }
@@ -337,12 +345,12 @@ impl VulkanBackend {
         self.null_fill()?;
         let dz = self.d.buffer(16 << 20, vk::BufferUsageFlags::STORAGE_BUFFER, false)?;
         self.one_shot_timed(|cb| unsafe { self.vk.cmd_fill_buffer(cb, dz.buf, 0, vk::WHOLE_SIZE, 0) })?;
-        self.zero_buf = Some(dz);
+        self.desc.zero_buf = Some(dz);
         // Device-local: entries are written in command order through the staging copies (a CPU write would race recorded ops).
         let st = self.d.buffer(SLOT_STRIDES_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST, false)?;
         self.one_shot_timed(|cb| unsafe { self.vk.cmd_fill_buffer(cb, st.buf, 0, vk::WHOLE_SIZE, 0) })?;
         let scratch = self.d.buffer_bar(SCRATCH_SLOTS * 64, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER).or_else(|_| self.d.buffer(SCRATCH_SLOTS * 64, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER, true))?;
-        self.scratch = Some(scratch);
+        self.pipes.scratch = Some(scratch);
         unsafe {
             let code: Vec<u32> = include_bytes!(concat!(env!("OUT_DIR"), "/clamp.spv")).chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
             let m = self.d.dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(|e| e.to_string())?;
@@ -358,23 +366,23 @@ impl VulkanBackend {
             });
             let data: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
             let spec = vk::SpecializationInfo::default().map_entries(&entries).data(&data);
-            self.clamp_rep = Some(rep);
+            self.pipes.clamp_rep = Some(rep);
             let ci = vk::ComputePipelineCreateInfo::default().stage(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(m).name(c"main").specialization_info(&spec)).layout(pl);
             let p = self.d.dev.create_compute_pipelines(vk::PipelineCache::null(), &[ci], None).map_err(|(_, e)| e.to_string())?[0];
             self.d.dev.destroy_shader_module(m, None);
-            self.clamp = (p, pl);
+            self.pipes.clamp = (p, pl);
             let code: Vec<u32> = include_bytes!(concat!(env!("OUT_DIR"), "/rect.spv")).chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
             let m = self.d.dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(|e| e.to_string())?;
             let ci = vk::ComputePipelineCreateInfo::default().stage(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(m).name(c"main")).layout(pl);
             let p = self.d.dev.create_compute_pipelines(vk::PipelineCache::null(), &[ci], None).map_err(|(_, e)| e.to_string())?[0];
             self.d.dev.destroy_shader_module(m, None);
-            self.rect = (p, pl);
+            self.pipes.rect = (p, pl);
             let code: Vec<u32> = include_bytes!(concat!(env!("OUT_DIR"), "/writeback.spv")).chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
             let m = self.d.dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(|e| e.to_string())?;
             let ci = vk::ComputePipelineCreateInfo::default().stage(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(m).name(c"main")).layout(pl);
             let p = self.d.dev.create_compute_pipelines(vk::PipelineCache::null(), &[ci], None).map_err(|(_, e)| e.to_string())?[0];
             self.d.dev.destroy_shader_module(m, None);
-            self.writeback = (p, pl);
+            self.pipes.writeback = (p, pl);
             let code: Vec<u32> = include_bytes!(concat!(env!("OUT_DIR"), "/detile.spv")).chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
             let m = self.d.dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(|e| e.to_string())?;
             let pr = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(32)];
@@ -382,34 +390,34 @@ impl VulkanBackend {
             let ci = vk::ComputePipelineCreateInfo::default().stage(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(m).name(c"main")).layout(pl2);
             let p = self.d.dev.create_compute_pipelines(vk::PipelineCache::null(), &[ci], None).map_err(|(_, e)| e.to_string())?[0];
             self.d.dev.destroy_shader_module(m, None);
-            self.detile = (p, pl2);
-            self.runs.rows_pipe = self.make_detile_rows(pl2)?;
+            self.pipes.detile = (p, pl2);
+            self.res.runs.rows_pipe = self.make_detile_rows(pl2)?;
         }
-        self.rect_buf = Some(self.d.buffer(RECT_SLOTS * RECT_SLOT, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::VERTEX_BUFFER, false)?);
-        self.strides = Some(st);
+        self.pipes.rect_buf = Some(self.d.buffer(RECT_SLOTS * RECT_SLOT, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::VERTEX_BUFFER, false)?);
+        self.desc.strides = Some(st);
         self.write_flat_views();
         Ok(())
     }
 
     /// `binding`: 2 UTB, 3 STB, 4/5 SSBO, 6 UBO. `addr` 0 gives the null descriptor.
     pub(crate) fn buf_blob(&self, binding: u32, addr: u64, range: u64, format: vk::Format) -> Blob {
-        descjob::buf_blob(&self.dbx, &self.dsz, binding, addr, range, format)
+        descjob::buf_blob(&self.desc.dbx, &self.desc.dsz, binding, addr, range, format)
     }
 
     pub(crate) fn sampler_blob(&self, s: vk::Sampler) -> Blob {
-        let mut out = Blob::new(self.sampler_size);
+        let mut out = Blob::new(self.desc.sampler_size);
         let g = vk::DescriptorGetInfoEXT::default().ty(vk::DescriptorType::SAMPLER).data(vk::DescriptorDataEXT { p_sampler: &s });
-        unsafe { self.dbx.get_descriptor(&g, &mut out) };
+        unsafe { self.desc.dbx.get_descriptor(&g, &mut out) };
         out
     }
 
     fn desc_off(&self, binding: u32, index: u32) -> u64 {
-        self.boff[binding as usize] + u64::from(index) * self.dsz[binding as usize]
+        self.desc.boff[binding as usize] + u64::from(index) * self.desc.dsz[binding as usize]
     }
 
     /// Queues a write the GPU performs in command order (copied from staging before the next op).
     pub(crate) fn queue_write(&mut self, buf: vk::Buffer, off: u64, bytes: &[u8]) {
-        if self.direct {
+        if self.sync.direct {
             // An Execute's slots made aside: behind the helper's jobs, in order (`descjob`).
             if self.collecting() {
                 if let Some(sel) = self.sel_of(buf) {
@@ -424,15 +432,15 @@ impl VulkanBackend {
             // (As `run_job`'s check, for the bytes written without a job: image and sampler
             // descriptors, audit A0.)
             if self.aside_in_flight() {
-                let (index_slots, in_list) = (self.index_slots, self.cb.is_some());
+                let (index_slots, in_list) = (self.desc.index_slots, self.sync.cb.is_some());
                 self.note("descriptor bytes written on the renderer while a helper batch is in flight (order lost)", || format!("+{off:#x} len {}; index slots {index_slots}, in a list {in_list}", bytes.len()));
             }
-            let ptr = if buf == self.dbuf0.buf {
-                self.dbuf0.ptr
-            } else if buf == self.dbuf1.buf {
-                self.dbuf1.ptr
+            let ptr = if buf == self.desc.dbuf0.buf {
+                self.desc.dbuf0.ptr
+            } else if buf == self.desc.dbuf1.buf {
+                self.desc.dbuf1.ptr
             } else {
-                self.strides.as_ref().filter(|b| b.buf == buf).map_or(std::ptr::null_mut(), |b| b.ptr)
+                self.desc.strides.as_ref().filter(|b| b.buf == buf).map_or(std::ptr::null_mut(), |b| b.ptr)
             };
             if !ptr.is_null() {
                 unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.add(off as usize), bytes.len()) };
@@ -441,7 +449,7 @@ impl VulkanBackend {
         }
         let mut data = [0u8; DESC_MAX];
         data[..bytes.len()].copy_from_slice(bytes);
-        self.pending.push(PendingWrite { buf, off, data, len: bytes.len() as u8 });
+        self.desc.pending.push(PendingWrite { buf, off, data, len: bytes.len() as u8 });
     }
 
     pub(crate) fn queue_desc(&mut self, binding: u32, index: u32, blob: &[u8]) {
@@ -450,8 +458,8 @@ impl VulkanBackend {
         if !desccheck::check_slot(binding, index, desc_counts(self.cfg.heap_slots)[binding as usize]) {
             return;
         }
-        self.non_null_slots.insert(if index >= RAW_TWIN { index - RAW_TWIN } else { index });
-        let (buf, off) = (self.dbuf0.buf, self.desc_off(binding, index));
+        self.desc.non_null_slots.insert(if index >= RAW_TWIN { index - RAW_TWIN } else { index });
+        let (buf, off) = (self.desc.dbuf0.buf, self.desc_off(binding, index));
         self.queue_write(buf, off, blob);
     }
 
@@ -465,33 +473,33 @@ impl VulkanBackend {
         if !desccheck::check_slot(binding, index, desc_counts(self.cfg.heap_slots)[binding as usize]) {
             return;
         }
-        self.non_null_slots.insert(if index >= RAW_TWIN { index - RAW_TWIN } else { index });
-        let (buf, off) = (self.dbuf0.buf, self.desc_off(binding, index));
+        self.desc.non_null_slots.insert(if index >= RAW_TWIN { index - RAW_TWIN } else { index });
+        let (buf, off) = (self.desc.dbuf0.buf, self.desc_off(binding, index));
         let mut data = [0u8; DESC_MAX];
         data[..blob.len()].copy_from_slice(blob);
-        self.pending.push(PendingWrite { buf, off, data, len: blob.len() as u8 });
-        let cb = match self.setup {
+        self.desc.pending.push(PendingWrite { buf, off, data, len: blob.len() as u8 });
+        let cb = match self.sync.setup {
             Some(cb) => cb,
             None => match self.vk.alloc_real() {
                 Ok(cb) => {
-                    self.setup = Some(cb);
-                    self.setup_ops = 0;
+                    self.sync.setup = Some(cb);
+                    self.sync.setup_ops = 0;
                     cb
                 }
                 Err(_) => return,
             },
         };
         self.pre_op_inner(cb);
-        self.setup_ops += 1;
+        self.sync.setup_ops += 1;
     }
 
     /// Fills a whole descriptor array with one blob (initial state), through staging, immediately.
     fn fill_array(&mut self, binding: u32, count: u32, blob: &[u8]) -> Result<(), String> {
         let sz = blob.len() as u64;
         let total = u64::from(count) * sz;
-        let base = self.boff[binding as usize];
+        let base = self.desc.boff[binding as usize];
         if blob.iter().all(|b| *b == 0) {
-            let buf = self.dbuf0.buf;
+            let buf = self.desc.dbuf0.buf;
             return self.one_shot_timed(|cb| unsafe { self.vk.cmd_fill_buffer(cb, buf, base, total, 0) });
         }
         let chunk = (STAGE_SIZE / sz) * sz;
@@ -499,9 +507,9 @@ impl VulkanBackend {
         while done < total {
             let n = chunk.min(total - done);
             for i in 0..(n / sz) {
-                unsafe { std::ptr::copy_nonoverlapping(blob.as_ptr(), self.stage.ptr.add((i * sz) as usize), sz as usize) };
+                unsafe { std::ptr::copy_nonoverlapping(blob.as_ptr(), self.desc.stage.ptr.add((i * sz) as usize), sz as usize) };
             }
-            let (sb, db) = (self.stage.buf, self.dbuf0.buf);
+            let (sb, db) = (self.desc.stage.buf, self.desc.dbuf0.buf);
             self.one_shot_timed(|cb| unsafe { self.vk.cmd_copy_buffer(cb, sb, db, &[vk::BufferCopy { src_offset: 0, dst_offset: base + done, size: n }]) })?;
             done += n;
         }
@@ -514,20 +522,20 @@ impl VulkanBackend {
         let counts = desc_counts(self.cfg.heap_slots);
         for (b, &cnt) in counts.iter().enumerate() {
             let blob = if b < 2 { self.img_blob(b as u32, vk::ImageView::null()) } else { self.buf_blob(b as u32, 0, 0, vk::Format::UNDEFINED) };
-            self.null_blobs[b] = blob;
+            self.desc.null_blobs[b] = blob;
             self.fill_array(b as u32, cnt, &blob)?;
         }
         self.desc_ctx_reset(); self.null_fill_as()?;
         let s = self.make_sampler(None, false)?;
-        self.heap_samplers.push(s);
+        self.desc.heap_samplers.push(s);
         let blob = self.sampler_blob(s);
         let sz = blob.len();
         let mut all = Vec::with_capacity(2048 * sz);
         for _ in 0..2048 {
             all.extend_from_slice(&blob);
         }
-        unsafe { std::ptr::copy_nonoverlapping(all.as_ptr(), self.stage.ptr, all.len()) };
-        let (sb, db) = (self.stage.buf, self.dbuf1.buf);
+        unsafe { std::ptr::copy_nonoverlapping(all.as_ptr(), self.desc.stage.ptr, all.len()) };
+        let (sb, db) = (self.desc.stage.buf, self.desc.dbuf1.buf);
         self.one_shot_timed(|cb| unsafe { self.vk.cmd_copy_buffer(cb, sb, db, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: all.len() as u64 }]) })?;
         Ok(())
     }
@@ -549,7 +557,7 @@ impl VulkanBackend {
             return self.one_shot_timed(|cb| f(&self.d, cb));
         }
         let t0 = crate::tick::Tick::now();
-        let cb = match self.setup {
+        let cb = match self.sync.setup {
             Some(cb) => cb,
             None => {
                 let ta = crate::tick::Tick::now();
@@ -557,26 +565,26 @@ impl VulkanBackend {
                 // (cbpool.rs), else a new one.
                 let cb = self.vk.alloc_real()?;
                 self.pf("rec:  setup command buffer allocated and begun", ta);
-                self.setup = Some(cb);
-                self.setup_ops = 0;
+                self.sync.setup = Some(cb);
+                self.sync.setup_ops = 0;
                 cb
             },
         };
         // Before the first piece: earlier batches (which may still sample the old contents) are
         // done with the images. Pieces write different images (a clear only goes to an image no
         // fill covers), so no barrier between them; the fills' phases have theirs (`take_setup`).
-        if self.setup_ops == 0 {
+        if self.sync.setup_ops == 0 {
             self.barrier_all(cb);
         }
         f(&self.d, cb);
-        self.setup_ops += 1;
+        self.sync.setup_ops += 1;
         self.pf("rec: setup work (image init/upload/fills)", t0);
         Ok(())
     }
 
     /// Waits for every submitted batch (timeline semaphore).
     pub(crate) fn wait_gpu(&mut self) {
-        if self.serial == 0 {
+        if self.sync.serial == 0 {
             return;
         }
         let t0 = crate::tick::Tick::now();
@@ -588,12 +596,12 @@ impl VulkanBackend {
         self.flush_held();
         self.drain_submits();
         let sems = [self.timeline];
-        let vals = [self.serial];
+        let vals = [self.sync.serial];
         let info = vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&vals);
         if unsafe { self.d.dev.wait_semaphores(&info, u64::MAX) }.is_err() {
             self.lost = true;
         }
-        if self.d.async_pool.is_some() && self.async_serial > 0 { let (s, v) = ([self.d.async_timeline], [self.async_serial]); unsafe { self.d.dev.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&s).values(&v), u64::MAX) }.ok(); }
+        if self.d.async_pool.is_some() && self.sync.async_serial > 0 { let (s, v) = ([self.d.async_timeline], [self.sync.async_serial]); unsafe { self.d.dev.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&s).values(&v), u64::MAX) }.ok(); }
         self.retire();
     }
 
@@ -603,18 +611,18 @@ impl VulkanBackend {
         let done = unsafe { self.d.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
         let async_done = if self.d.async_pool.is_some() { unsafe { self.d.dev.get_semaphore_counter_value(self.d.async_timeline) }.unwrap_or(0) } else { 0 };
         if let Some((apool, _, _)) = self.d.async_pool
-            && !self.async_inflight.is_empty()
+            && !self.sync.async_inflight.is_empty()
         {
             let mut freed = Vec::new();
-            let mut keep = Vec::with_capacity(self.async_inflight.len());
-            for (s, cb) in std::mem::take(&mut self.async_inflight) {
+            let mut keep = Vec::with_capacity(self.sync.async_inflight.len());
+            for (s, cb) in std::mem::take(&mut self.sync.async_inflight) {
                 if s <= async_done {
                     freed.push(cb);
                 } else {
                     keep.push((s, cb));
                 }
             }
-            self.async_inflight = keep;
+            self.sync.async_inflight = keep;
             if !freed.is_empty() {
                 unsafe { self.d.dev.free_command_buffers(apool, &freed) };
             }
@@ -622,7 +630,7 @@ impl VulkanBackend {
         self.lat_collect(done);
         self.fill_clock_collect(done);
         let mut keep = vec![];
-        for (s, cbs) in std::mem::take(&mut self.inflight) {
+        for (s, cbs) in std::mem::take(&mut self.sync.inflight) {
             if s <= done {
                 // Taped ones are the recording threads' (they reuse them, tape.rs). Setup buffers are
                 // kept for the next setup work (cbpool.rs).
@@ -631,11 +639,11 @@ impl VulkanBackend {
                 keep.push((s, cbs));
             }
         }
-        self.inflight = keep;
+        self.sync.inflight = keep;
         self.cb_notes();
         self.trim_pool();
         let mut keep = vec![];
-        for (s, bufs) in std::mem::take(&mut self.inflight_temps) {
+        for (s, bufs) in std::mem::take(&mut self.sync.inflight_temps) {
             if s <= done {
                 for b in bufs {
                     self.d.free_buf(b);
@@ -644,31 +652,31 @@ impl VulkanBackend {
                 keep.push((s, bufs));
             }
         }
-        self.inflight_temps = keep;
-        if let Some((_, r)) = self.fill_ring.as_mut() {
+        self.sync.inflight_temps = keep;
+        if let Some((_, r)) = self.res.fill_ring.as_mut() {
             r.retire_dual(done, async_done);
         }
-        self.exact.retire(done);
+        self.desc.exact.retire(done);
         if let Some(accel_fn) = &self.accel_fn {
             unsafe { self.rtas.destroy_retired(&self.d.dev, accel_fn, done) };
         }
-        self.arena.take_made(self.serial + 1);
-        if let Some((_, r)) = self.run_ring.as_mut() {
+        self.res.arena.take_made(self.sync.serial + 1);
+        if let Some((_, r)) = self.res.run_ring.as_mut() {
             r.retire(done);
         }
-        if let Some((_, r)) = self.upload_ring.as_mut() {
+        if let Some((_, r)) = self.res.upload_ring.as_mut() {
             r.retire(done);
         }
         let mut freed_arena = false;
-        for (image, piece) in self.img_pool.drain_expired(std::time::Instant::now()) {
+        for (image, piece) in self.res.img_pool.drain_expired(std::time::Instant::now()) {
             unsafe { self.d.dev.destroy_image(image, None); }
-            self.arena.free(piece);
+            self.res.arena.free(piece);
             freed_arena = true;
         }
-        if self.retired.iter().any(|r| r.0 <= done) {
+        if self.res.retired.iter().any(|r| r.0 <= done) {
             // In place, so the list keeps its capacity: a partition into two new Vecs was a fresh
             // allocation per retire, 10 % of the renderer's minor faults (streaming.md, hand-off 4).
-            let passed: Vec<_> = self.retired.extract_if(.., |r| r.0 <= done).collect();
+            let passed: Vec<_> = self.res.retired.extract_if(.., |r| r.0 <= done).collect();
             for (_, views, img) in passed {
                 unsafe {
                     for v in views {
@@ -676,10 +684,10 @@ impl VulkanBackend {
                     }
                 }
                 if let Some(i) = img {
-                    self.life.image_freed(i.image);
+                    self.res.life.image_freed(i.image);
                     self.bump_tex_epoch();
-                    let live_key = self.img_pool.take_live_key(i.image);
-                    let piece = self.arena_of.remove(&i.image);
+                    let live_key = self.res.img_pool.take_live_key(i.image);
+                    let piece = self.res.arena_of.remove(&i.image);
                     // INVARIANT (#195): Only park retired images whose retire_serial <= done and
                     // whose backing arena block is ready (`b.ready <= done`, O5); non-live,
                     // own-memory, linear-in-place, depth twins, or unready-block images fall
@@ -688,16 +696,16 @@ impl VulkanBackend {
                         && i.mem == vk::DeviceMemory::null()
                         && let Some(k) = live_key
                         && let Some(p) = piece
-                        && self.arena.block_ready(p.0).is_some_and(|r| r <= done)
+                        && self.res.arena.block_ready(p.0).is_some_and(|r| r <= done)
                     {
                         let is_vram = self.device_local(k.mem_ty);
-                        for (ev_img, ev_piece) in self.img_pool.park(k, i.image, p, is_vram, std::time::Instant::now()) {
+                        for (ev_img, ev_piece) in self.res.img_pool.park(k, i.image, p, is_vram, std::time::Instant::now()) {
                             unsafe { self.d.dev.destroy_image(ev_img, None); }
-                            self.arena.free(ev_piece);
+                            self.res.arena.free(ev_piece);
                             freed_arena = true;
                         }
                     } else {
-                        self.pins.unpin_linear_image(i.image);
+                        self.res.pins.unpin_linear_image(i.image);
                         unsafe {
                             self.d.dev.destroy_image(i.image, None);
                             if i.mem != vk::DeviceMemory::null() {
@@ -705,7 +713,7 @@ impl VulkanBackend {
                             }
                         }
                         if let Some(p) = piece {
-                            self.arena.free(p);
+                            self.res.arena.free(p);
                             freed_arena = true;
                         }
                     }
@@ -714,7 +722,7 @@ impl VulkanBackend {
         }
         let high_pressure = self.device_local_pressure();
         if freed_arena && self.reclaim_arena_with_pool(done, high_pressure) > 0 {
-            self.room_at.0 = self.room_at.0.checked_sub(std::time::Duration::from_secs(1)).unwrap_or(self.room_at.0);
+            self.res.room_at.0 = self.res.room_at.0.checked_sub(std::time::Duration::from_secs(1)).unwrap_or(self.res.room_at.0);
         }
     }
 
@@ -724,21 +732,21 @@ impl VulkanBackend {
     pub(crate) fn pre_op(&mut self, cb: vk::CommandBuffer, class: &'static str) -> vk::CommandBuffer {
         // An indirect op leaves the pass to the draw or dispatch it issues when its clamp runs
         // out of line (precise: the epoch's prologue).
-        let keeps = class == "op: draw" || (self.precise && class == INDIRECT_CLASS);
-        if self.pass_open.is_some() && (!keeps || !self.same_pass()) {
+        let keeps = class == "op: draw" || (self.sync.precise && class == INDIRECT_CLASS);
+        if self.sync.pass_open.is_some() && (!keeps || !self.same_pass()) {
             self.end_pass(cb);
         }
-        if self.need_barrier
-            || self.after_barrier
-            || self.conflict
-            || !self.pending.is_empty()
-            || self.dirty
-            || self.sync_stats.pending.any()
+        if self.sync.need_barrier
+            || self.sync.after_barrier
+            || self.sync.conflict
+            || !self.desc.pending.is_empty()
+            || self.sync.dirty
+            || self.sync.sync_stats.pending.any()
             || class == "op: copy"
         {
             self.mark(cb, "sync: barriers + descriptor copies");
         }
-        let cb = if self.precise { self.pre_op_precise(cb, class) } else { self.pre_op_inner(cb); cb };
+        let cb = if self.sync.precise { self.pre_op_precise(cb, class) } else { self.pre_op_inner(cb); cb };
         // Copies of unaligned views the op reads, after the descriptor writes and barriers above.
         self.exact_copy_due(cb);
         self.mark(cb, class);
@@ -747,34 +755,34 @@ impl VulkanBackend {
     }
 
     pub(crate) fn same_pass(&self) -> bool {
-        self.pass_open.as_ref().is_some_and(|(t, d, _)| *t == self.rec.targets && *d == self.rec.depth_target)
+        self.sync.pass_open.as_ref().is_some_and(|(t, d, _)| *t == self.rec.targets && *d == self.rec.depth_target)
     }
 
     pub(crate) fn end_pass(&mut self, cb: vk::CommandBuffer) {
-        if self.pass_open.take().is_some() {
+        if self.sync.pass_open.take().is_some() {
             unsafe { self.vk.cmd_end_rendering(cb) };
         }
     }
 
     fn pre_op_inner(&mut self, cb: vk::CommandBuffer) {
-        if self.pending.is_empty() {
-            if self.dirty {
+        if self.desc.pending.is_empty() {
+            if self.sync.dirty {
                 self.barrier_all(cb);
-                self.dirty = false;
+                self.sync.dirty = false;
             }
             return;
         }
-        let total: u64 = self.pending.iter().map(|w| u64::from(w.len)).sum();
-        if self.stage_head + total > STAGE_SIZE {
+        let total: u64 = self.desc.pending.iter().map(|w| u64::from(w.len)).sum();
+        if self.desc.stage_head + total > STAGE_SIZE {
             self.note("descriptor staging ring overflow (writes dropped)", || format!("{total} bytes"));
-            self.pending.clear();
+            self.desc.pending.clear();
             return;
         }
         let mut by_buf: HashMap<vk::Buffer, Vec<vk::BufferCopy>> = HashMap::new();
-        for w in std::mem::take(&mut self.pending) {
-            let at = self.stage_head;
-            unsafe { std::ptr::copy_nonoverlapping(w.data.as_ptr(), self.stage.ptr.add(at as usize), w.len as usize) };
-            self.stage_head += u64::from(w.len);
+        for w in std::mem::take(&mut self.desc.pending) {
+            let at = self.desc.stage_head;
+            unsafe { std::ptr::copy_nonoverlapping(w.data.as_ptr(), self.desc.stage.ptr.add(at as usize), w.len as usize) };
+            self.desc.stage_head += u64::from(w.len);
             let v = by_buf.entry(w.buf).or_default();
             match v.last_mut() {
                 Some(l) if l.src_offset + l.size == at && l.dst_offset + l.size == w.off => l.size += u64::from(w.len),
@@ -789,7 +797,7 @@ impl VulkanBackend {
                 .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)];
             self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&pre));
             for (buf, regions) in by_buf {
-                self.vk.cmd_copy_buffer(cb, self.stage.buf, buf, &regions);
+                self.vk.cmd_copy_buffer(cb, self.desc.stage.buf, buf, &regions);
             }
             let post = [vk::MemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::COPY)
@@ -798,25 +806,25 @@ impl VulkanBackend {
                 .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE | vk::AccessFlags2::DESCRIPTOR_BUFFER_READ_EXT)];
             self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&post));
         }
-        self.dirty = false;
+        self.sync.dirty = false;
     }
 
     /// Binds pipeline and descriptor buffers, skipping what this command buffer already has bound.
     pub(crate) fn bind_cached(&mut self, cb: vk::CommandBuffer, bp: vk::PipelineBindPoint, pipeline: vk::Pipeline, layout: vk::PipelineLayout) {
         let i = usize::from(bp == vk::PipelineBindPoint::COMPUTE);
-        if self.bound.0 != cb {
-            self.bound = (cb, [vk::Pipeline::null(); 2], [vk::PipelineLayout::null(); 2]);
+        if self.sync.bound.0 != cb {
+            self.sync.bound = (cb, [vk::Pipeline::null(); 2], [vk::PipelineLayout::null(); 2]);
             self.rec.list_state.set.cb = vk::CommandBuffer::null();
         }
         unsafe {
-            if self.bound.1[i] != pipeline {
+            if self.sync.bound.1[i] != pipeline {
                 self.vk.cmd_bind_pipeline(cb, bp, pipeline);
-                self.bound.1[i] = pipeline;
+                self.sync.bound.1[i] = pipeline;
             }
         }
-        if self.bound.2[i] != layout {
+        if self.sync.bound.2[i] != layout {
             self.bind_descriptors(cb, bp, layout);
-            self.bound.2[i] = layout;
+            self.sync.bound.2[i] = layout;
         } else if !self.vk.desc.has(cb, i) {
             // The cache says bound, the command buffer has no bind (desccheck.rs `Bound`): RADV would
             // run the shader with whatever set pointer its user SGPR held. Counted; bound now.
@@ -829,7 +837,7 @@ impl VulkanBackend {
 
     fn bind_descriptors(&self, cb: vk::CommandBuffer, bp: vk::PipelineBindPoint, layout: vk::PipelineLayout) {
         // Both descriptor buffers, sets 0 and 1 at their starts, set 2's embedded samplers (tape.rs `Op::BindDescriptors`).
-        unsafe { self.vk.bind_descriptor_buffers(cb, bp, layout, [self.dbuf0.addr, self.dbuf1.addr]) };
+        unsafe { self.vk.bind_descriptor_buffers(cb, bp, layout, [self.desc.dbuf0.addr, self.desc.dbuf1.addr]) };
     }
 
     /// Title memory `[addr, addr + len)` as one GPU range (`TitleMemory::locate_span`). When the range runs past the
@@ -860,7 +868,7 @@ impl VulkanBackend {
     // ---- images ------------------------------------------------------------------
 
     pub fn set_texture_provider(&mut self, p: TexProvider) {
-        self.tex = Some(p);
+        self.res.tex = Some(p);
     }
 
     /// Records the prepared fills into the setup work at once (a full fill ring flushes the setup
@@ -878,11 +886,11 @@ impl VulkanBackend {
     /// A temporary buffer the recorded setup work reads: freed with the setup's batch (live), or
     /// now (the setup was submitted and waited for).
     pub(crate) fn release_temp(&mut self, b: Buf) {
-        if self.live && (self.setup.is_some() || !self.setup_fills.is_empty()) {
-            self.setup_temps.push(b);
+        if self.live && (self.sync.setup.is_some() || !self.sync.setup_fills.is_empty()) {
+            self.sync.setup_temps.push(b);
         } else if self.live {
             // The job that reads it was sent already (a full job flushes itself): with its serial.
-            self.inflight_temps.push((self.serial, vec![b]));
+            self.sync.inflight_temps.push((self.sync.serial, vec![b]));
         } else {
             self.d.free_buf(b);
         }
@@ -936,25 +944,25 @@ impl VulkanBackend {
 
     pub(crate) fn build_pipeline(&mut self, id: u64) -> Result<(), pipewait::NotMade> {
         use pipewait::{Being, NotMade};
-        if self.warm_started.remove(&id) {
+        if self.pipes.warm_started.remove(&id) {
             self.pf_count("warm: a draw's pipeline was started early (built or being made)");
         }
-        if self.built.contains_key(&id) {
+        if self.pipes.built.contains_key(&id) {
             return Ok(());
         }
-        if self.hold.is_stuck(id) {
+        if self.pipes.hold.is_stuck(id) {
             // Given up before: not waited for again (pipewait.rs `stuck_draw`).
             return self.stuck_draw(id);
         }
         // A draw wants it: its key goes on the warm-up list for the next run.
-        if let Some(k) = self.pipelines.get(&id).and_then(|info| warm::key(info, &self.cfg.shaders)) {
+        if let Some(k) = self.pipes.pipelines.get(&id).and_then(|info| warm::key(info, &self.cfg.shaders)) {
             self.warm_used(k);
         }
         self.store_used(id);
-        let wait = !(self.live && self.pipelines.get(&id).is_some_and(pipewait::allow_async_pso));
+        let wait = !(self.live && self.pipes.pipelines.get(&id).is_some_and(pipewait::allow_async_pso));
         if wait { self.hold_want(id); } else {
             self.collect_made(std::time::Duration::ZERO);
-            if self.built.contains_key(&id) { return Ok(()); }
+            if self.pipes.built.contains_key(&id) { return Ok(()); }
         }
         let t0 = crate::tick::Tick::now();
         let mut r = self.build_pipeline_inner(id, wait);
@@ -968,20 +976,20 @@ impl VulkanBackend {
 
     /// Wait once a draw asks for it.
     pub(crate) fn build_pipeline_inner(&mut self, id: u64, wait: bool) -> Result<(), pipewait::NotMade> {
-        if let Some(e) = self.pipe_failed.get(&id) {
+        if let Some(e) = self.pipes.pipe_failed.get(&id) {
             return Err(pipewait::NotMade::Failed(e.clone()));
         }
-        if self.making.contains_key(&id) {
+        if self.pipes.making.contains_key(&id) {
             if !wait {
                 return Ok(());
             }
             // Queued by the warm-up and still waiting for a worker: first in line now.
-            if let Some(w) = self.workers.as_ref() {
+            if let Some(w) = self.pipes.workers.as_ref() {
                 w.promote(id);
             }
             return self.wait_made(id);
         }
-        let info = self.pipelines.get(&id).ok_or("pipeline object unknown")?.clone();
+        let info = self.pipes.pipelines.get(&id).ok_or("pipeline object unknown")?.clone();
         // Live: shaders not translated yet are translated on background threads (translate-dir and
         // dxil-spirv are processes, 0.1-1 s each). A draw waits for them until they are done
         // (pipewait.rs: no drops): boxon-gpu-vk translates on the worker that makes the pipeline
@@ -994,8 +1002,8 @@ impl VulkanBackend {
                 }
             }
         }
-        let rect_gs = if self.rect_refused.contains(&id) { None } else { self.rect_stage(&info, wait)? };
-        self.building = id;
+        let rect_gs = if self.pipes.rect_refused.contains(&id) { None } else { self.rect_stage(&info, wait)? };
+        self.pipes.building = id;
         let mut trs = vec![];
         let mut stages = vec![];
         for (stage, idx) in &info.shaders {
@@ -1044,7 +1052,7 @@ impl VulkanBackend {
         let (layout, set2_layout, samplers) = self.pipeline_layout(&trs)?;
         let gfx = info.graphics.as_deref().map(|g| {
             let (vbinds, vattrs) = self.vertex_input(g);
-            self.last_vb_slots = vbinds.iter().map(|b| b.binding).collect();
+            self.pipes.last_vb_slots = vbinds.iter().map(|b| b.binding).collect();
             let (g, notes) = pipestate::host_state(g, self.d.depth_bounds, self.d.conservative);
             for (what, ex) in notes {
                 self.note(what, || format!("pipeline {id:#x}: {ex}"));
@@ -1052,30 +1060,30 @@ impl VulkanBackend {
             pipejob::Gfx { g, vbinds, vattrs }
         });
         let sampler_key = layout::samplers_key(&trs);
-        let part = PartPipe { vb_slots: std::mem::take(&mut self.last_vb_slots), vb_floats: std::mem::take(&mut self.last_vb_floats), rect_gs: rect_gs.is_some(), trs, layout, set2_layout, samplers };
-        self.making_n += 1;
-        let job = pipejob::Job { id, n: self.making_n, stages, layout, sampler_key, gfx };
+        let part = PartPipe { vb_slots: std::mem::take(&mut self.pipes.last_vb_slots), vb_floats: std::mem::take(&mut self.pipes.last_vb_floats), rect_gs: rect_gs.is_some(), trs, layout, set2_layout, samplers };
+        self.pipes.making_n += 1;
+        let job = pipejob::Job { id, n: self.pipes.making_n, stages, layout, sampler_key, gfx };
         if self.live {
             // Live: made by the workers; a draw waits for it (`wait_made`, no drops).
-            if self.workers.is_none() {
+            if self.pipes.workers.is_none() {
                 // All the busy count made, the play count at work (pipewait `workers_busy`).
-                self.workers = Some(pipejob::Workers::new(&self.d.dev, self.pcache, self.gpl.clone(), pipejob::busy_threads(), pipejob::play_threads()));
+                self.pipes.workers = Some(pipejob::Workers::new(&self.d.dev, self.pipes.pcache, self.pipes.gpl.clone(), pipejob::busy_threads(), pipejob::play_threads()));
                 self.hold_workers_made();
             }
-            match self.workers.as_ref().unwrap().send(job, wait) {
+            match self.pipes.workers.as_ref().unwrap().send(job, wait) {
                 Ok(()) => {
-                    self.pipe_stats.0 += 1;
-                    self.making.insert(id, (self.making_n, part));
+                    self.pipes.pipe_stats.0 += 1;
+                    self.pipes.making.insert(id, (self.pipes.making_n, part));
                     return if wait { self.wait_made(id) } else { Ok(()) };
                 }
                 Err(job) => {
                     // Made here, on the renderer: a stall like the waits (`overlay_tick`).
                     self.overlay_tick();
-                    return self.pipe_made(id, pipejob::make_gpl(&self.d.dev, self.pcache, self.gpl.as_deref(), &job), part);
+                    return self.pipe_made(id, pipejob::make_gpl(&self.d.dev, self.pipes.pcache, self.pipes.gpl.as_deref(), &job), part);
                 }
             }
         }
-        let r = pipejob::make_gpl(&self.d.dev, self.pcache, self.gpl.as_deref(), &job);
+        let r = pipejob::make_gpl(&self.d.dev, self.pipes.pcache, self.pipes.gpl.as_deref(), &job);
         self.pipe_made(id, r, part)
     }
 
@@ -1088,7 +1096,7 @@ impl VulkanBackend {
                     t.spirv = Vec::new();
                 }
                 let has_root_uav = trs.iter().any(|t| t.roots.iter().any(|(c, _)| *c == 'u'));
-                self.built.insert(id, Pipe { pipeline, vb_slots: vb_slots.into(), vb_floats, rect_gs, has_root_uav, trs: std::sync::Arc::new(trs), layout, set2_layout, samplers });
+                self.pipes.built.insert(id, Pipe { pipeline, vb_slots: vb_slots.into(), vb_floats, rect_gs, has_root_uav, trs: std::sync::Arc::new(trs), layout, set2_layout, samplers });
                 Ok(())
             }
             Err(e) => {
@@ -1103,11 +1111,11 @@ impl VulkanBackend {
                     // Made again without the geometry stage at its next draw (the rectangles then
                     // fall back, noted at the draw).
                     self.note("pipeline refused with the rectangle geometry stage (made again without it)", || format!("{id:#x}: {e}"));
-                    self.rect_refused.insert(id);
+                    self.pipes.rect_refused.insert(id);
                     return Err(pipewait::NotMade::Being(pipewait::Being::AgainWithoutRect));
                 }
                 if self.live {
-                    self.pipe_failed.insert(id, e.clone());
+                    self.pipes.pipe_failed.insert(id, e.clone());
                 }
                 Err(pipewait::NotMade::Failed(e))
             }
@@ -1117,7 +1125,7 @@ impl VulkanBackend {
     /// Pipeline layout whose set 2 holds this pipeline's static samplers (s0..s8 as its shaders
     /// declare them; `layout::pipeline_layout_for`).
     fn pipeline_layout(&mut self, trs: &[Translated]) -> Result<(vk::PipelineLayout, vk::DescriptorSetLayout, Vec<vk::Sampler>), String> {
-        layout::pipeline_layout_for(&self.d, self.set_layouts, trs)
+        layout::pipeline_layout_for(&self.d, self.desc.set_layouts, trs)
     }
 
     /// A D3D12 sampler (static description or heap sampler) as a Vulkan sampler (`layout::sampler`).
@@ -1134,7 +1142,7 @@ impl VulkanBackend {
         }
         let sig = self.vs_signature();
         let (binds, attrs, vb_floats, fails) = pipestate::vertex_input_from(g, sig.as_deref());
-        self.last_vb_floats |= vb_floats;
+        self.pipes.last_vb_floats |= vb_floats;
         for (what, detail) in fails {
             self.fail(what, || detail);
         }
@@ -1143,7 +1151,7 @@ impl VulkanBackend {
 
     /// The input signature of the vertex shader of the pipeline being built.
     fn vs_signature(&self) -> Option<Vec<(String, u32, u32, u32)>> {
-        let info = self.pipelines.get(&self.building)?;
+        let info = self.pipes.pipelines.get(&self.pipes.building)?;
         let (_, idx) = info.shaders.iter().find(|(s, _)| s == "vertex")?;
         let (cstage, hash) = &self.cfg.shaders[*idx as usize];
         // From the translation's interface in memory (`shader::Translated::inputs`): the container
@@ -1158,7 +1166,7 @@ impl VulkanBackend {
         let (image, fmt, mip, layer, layers, ext, aspect) = self.target_sub(t)?;
         let ty = if layers > 1 { vk::ImageViewType::TYPE_2D_ARRAY } else { vk::ImageViewType::TYPE_2D };
         let key = (ViewKey { image, ty, fmt, mip, mips: 1, layer, layers, min_lod: 0, comps: 0 }, aspect.as_raw());
-        if let Some(&v) = self.attach_cache.get(&key) {
+        if let Some(&v) = self.res.attach_cache.get(&key) {
             return Ok((v, ext, layers));
         }
         // The view's usage is its attachment use only, as vkd3d-proton's RTV and DSV views (resource.c:8892,
@@ -1174,8 +1182,8 @@ impl VulkanBackend {
             .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(aspect).base_mip_level(mip).level_count(1).base_array_layer(layer).layer_count(layers))
             .push_next(&mut usage);
         let v = unsafe { self.d.dev.create_image_view(&ci, None) }.map_err(|e| e.to_string())?;
-        self.attach_cache.insert(key, v);
-        self.attach_of.entry(image).or_default().push(key);
+        self.res.attach_cache.insert(key, v);
+        self.res.attach_of.entry(image).or_default().push(key);
         Ok((v, ext, layers))
     }
 
@@ -1184,7 +1192,7 @@ impl VulkanBackend {
     #[allow(clippy::type_complexity)]
     pub(crate) fn target_sub(&self, t: &TargetRef) -> Result<(vk::Image, vk::Format, u32, u32, u32, vk::Extent2D, vk::ImageAspectFlags), String> {
         let resource = t.resource;
-        let img = self.images.get(&resource).ok_or_else(|| format!("target {resource:#x} has no image"))?;
+        let img = self.res.images.get(&resource).ok_or_else(|| format!("target {resource:#x} has no image"))?;
         let (mut mip, mut layer, mut layers) = (0, 0, 1);
         let mut fmt = img.fmt;
         if let Some(d) = t.desc {
@@ -1215,6 +1223,6 @@ impl VulkanBackend {
     /// Bumps the texture/view invalidation epoch so [`viewcache::ViewBlobCache`] drops stale texture entries (`#197`).
     #[inline]
     pub(crate) fn bump_tex_epoch(&mut self) {
-        self.tex_epoch = self.tex_epoch.wrapping_add(1);
+        self.desc.tex_epoch = self.desc.tex_epoch.wrapping_add(1);
     }
 }

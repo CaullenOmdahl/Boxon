@@ -177,7 +177,7 @@ impl crate::VulkanBackend {
         consts.sort_unstable();
         let (x, y, z) = direct.unwrap_or((0, 0, 0));
         send(Msg::Dispatch { frame: s.frame.load(Relaxed), hash, groups: [x, y, z], threads: self.rec.counted_threads.map_or(0, |t| t[0]), views, consts });
-        if !self.batch {
+        if !self.sync.batch {
             self.rt_op_check("(before a builder stage)", true);
         }
     }
@@ -187,7 +187,7 @@ impl crate::VulkanBackend {
         if !on() {
             return;
         }
-        let stage = label.starts_with("memory copy") || (label.starts_with("dispatch") && self.builders.contains(&self.rec.cur_pipeline));
+        let stage = label.starts_with("memory copy") || (label.starts_with("dispatch") && self.pipes.builders.contains(&self.rec.cur_pipeline));
         self.rt_op_check(label, stage);
         // VKB_WATCH_ROOT_AT: a watched structure's stage, its views after it ran (dump.rs `watch_roots`).
         if let (true, Ok(dir)) = (stage && label.starts_with("dispatch"), crate::envc!("VKB_WATCH_SAVE")) {
@@ -208,7 +208,7 @@ impl crate::VulkanBackend {
     /// The first eight digits of a pipeline's first shader hash.
     fn rt_hash(&self, id: u64) -> [u8; 8] {
         let mut hash = [b'?'; 8];
-        if let Some(h) = self.pipelines.get(&id).and_then(|p| p.shaders.first()).and_then(|(_, i)| self.cfg.shaders.get(*i as usize)) {
+        if let Some(h) = self.pipes.pipelines.get(&id).and_then(|p| p.shaders.first()).and_then(|(_, i)| self.cfg.shaders.get(*i as usize)) {
             for (o, b) in hash.iter_mut().zip(h.1.bytes()) {
                 *o = b;
             }

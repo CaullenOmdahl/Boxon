@@ -22,15 +22,16 @@ impl VulkanBackend {
         // The fill ring stays out of it: its pieces are tagged with the next timeline serial, which
         // no submission here reaches, so a full ring waited forever (t3 hung here). Each fill gets a
         // staging buffer of its own (in `temps`, freed per batch).
-        let ring = self.fill_ring.take();
+        let ring = self.res.fill_ring.take();
         let live = std::mem::replace(&mut self.live, false);
         // Cap checked textures so <VKB_LIVE_SHOT>.texcheck completes in ~1s instead of scanning all live textures;
         // owner: runtime/textures, removal: once texcheck itself is removed.
         let limit = std::env::var("VKB_TEXCHECK_LIMIT").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
         let mut ids: Vec<u64> = self
+            .res
             .tex_keys
             .iter()
-            .filter(|(id, (_, v))| *v == GPU_FILLED && self.img_slots.get(id).is_some_and(|s| !s.is_empty()) && self.fill_info.contains_key(id))
+            .filter(|(id, (_, v))| *v == GPU_FILLED && self.res.img_slots.get(id).is_some_and(|s| !s.is_empty()) && self.res.fill_info.contains_key(id))
             .map(|(&id, _)| id)
             .collect();
         let total_shown = ids.len();
@@ -49,13 +50,13 @@ impl VulkanBackend {
             while i < ids.len() && bytes < BATCH {
                 let id = ids[i];
                 i += 1;
-                let (Some(img), Some(info)) = (self.images.get(&id).copied(), self.fill_info.get(&id).cloned()) else { continue };
+                let (Some(img), Some(info)) = (self.res.images.get(&id).copied(), self.res.fill_info.get(&id).cloned()) else { continue };
                 let n0 = work.len();
                 if !matches!(self.gpu_fill_prepare(&img, &info, None, &mut temps, &mut work, false, true), Ok(crate::fill::Prepared::Yes)) || work.len() != n0 + 1 {
                     failed += 1;
                     continue;
                 }
-                self.gpu_filled -= 1;
+                self.res.gpu_filled -= 1;
                 let len = work[n0].bytes;
                 let (Ok(a), Ok(b)) = (self.d.buffer(len, vk::BufferUsageFlags::TRANSFER_DST, true), self.d.buffer(len, vk::BufferUsageFlags::TRANSFER_DST, true)) else {
                     work.pop();
@@ -65,7 +66,7 @@ impl VulkanBackend {
                 bytes += len;
                 batch.push((id, a, b, len));
             }
-            let layout = self.detile.1;
+            let layout = self.pipes.detile.1;
             let r = self.one_shot_timed(|cb| unsafe {
                 let d = &self.d;
                 crate::fill::record_detile(d, layout, cb, &work);
@@ -82,12 +83,12 @@ impl VulkanBackend {
                 break;
             }
             for (w, (id, a, b, len)) in work.iter().zip(batch) {
-                let info = self.fill_info[&id].clone();
+                let info = self.res.fill_info[&id].clone();
                 let (ta, tb) = unsafe { (std::slice::from_raw_parts(a.ptr, len as usize), std::slice::from_raw_parts(b.ptr, len as usize)) };
                 // Per subresource: bytes that differ (only those the image holds).
                 let mut per = vec![];
                 let mut total = (0u64, 0u64);
-                let img = self.images[&id];
+                let img = self.res.images[&id];
                 for s in info.subresources.iter().filter(|s| img.level(s.mip).is_some() && s.layer < img.layers) {
                     let (o, n) = (s.offset as usize, s.size as usize);
                     if o + n > ta.len() {
@@ -100,7 +101,7 @@ impl VulkanBackend {
                         per.push(format!("m{}l{} {:.0}%", s.mip, s.layer, 100.0 * d as f64 / n.max(1) as f64));
                     }
                 }
-                let dirty = self.texw.dirty.contains(&id);
+                let dirty = self.res.texw.dirty.contains(&id);
                 if total.0 == 0 {
                     same += 1;
                 } else {
@@ -138,7 +139,7 @@ impl VulkanBackend {
                 self.d.free_buf(t);
             }
         }
-        self.fill_ring = ring;
+        self.res.fill_ring = ring;
         self.live = live;
         let checked_label = if ids.len() < total_shown {
             format!("{} of {total_shown}", ids.len())

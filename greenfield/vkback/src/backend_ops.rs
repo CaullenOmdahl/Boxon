@@ -14,7 +14,7 @@ impl Backend for VulkanBackend {
 
     fn create_object(&mut self, obj: &Object) {
         // INVARIANT (#172): Clear `gone_ids` on resource (re-)creation so recycled object IDs never hit stale fast-null shortcuts.
-        self.gone_ids.remove(&obj.id);
+        self.res.gone_ids.remove(&obj.id);
         let t0 = crate::tick::Tick::now();
         let mut body = || {
         match &obj.kind {
@@ -23,50 +23,50 @@ impl Backend for VulkanBackend {
             }
             Kind::Signature { args, .. } => {
                 if let Some(t) = args.first() {
-                    self.signatures.insert(obj.id, IndirectKind::from_type(*t));
+                    self.pipes.signatures.insert(obj.id, IndirectKind::from_type(*t));
                 }
             }
             Kind::Pipeline(p) => {
                 // Started by the warm-up for this same pipeline: what is built or being made stays.
-                let warmed = self.warm_inserted.remove(&obj.id) && self.warm_infos.remove(&obj.id).is_some_and(|(k, _)| warm::key(p, &self.cfg.shaders) == Some(k));
-                self.pipelines.insert(obj.id, p.clone());
+                let warmed = self.pipes.warm_inserted.remove(&obj.id) && self.pipes.warm_infos.remove(&obj.id).is_some_and(|(k, _)| warm::key(p, &self.cfg.shaders) == Some(k));
+                self.pipes.pipelines.insert(obj.id, p.clone());
                 if !warmed {
-                    self.built.remove(&obj.id);
-                    self.making.remove(&obj.id);
+                    self.pipes.built.remove(&obj.id);
+                    self.pipes.making.remove(&obj.id);
                 }
             }
             Kind::Resource(r) => {
                 if let Some(d) = r.desc.filter(|d| !d.is_buffer()) {
-                    if self.images.contains_key(&obj.id) {
+                    if self.res.images.contains_key(&obj.id) {
                         return;
                     }
                     if self.live && d.flags & 7 == 0 && self.texture_place() == crate::srclife::Place::None {
                         // Made when a slot or a copy needs it and there is room (`ensure_image`).
-                        self.let_go.1 += 1;
-                        self.lazy.insert(obj.id, (d, frame::texture::TexKey::Object(obj.id)));
+                        self.res.let_go.1 += 1;
+                        self.res.lazy.insert(obj.id, (d, frame::texture::TexKey::Object(obj.id)));
                         return;
                     }
                     match self.make_image(&d, obj.id, Some(frame::texture::TexKey::Object(obj.id))) {
                         Ok(i) => {
-                            self.images.insert(obj.id, i);
+                            self.res.images.insert(obj.id, i);
                             self.bump_tex_epoch();
                             // Written by the GPU: what views placed at its address show (`alias_at`).
                             if d.flags & 7 != 0 {
                                 if let Some(a) = r.address.or(obj.addresses.first().copied()).or_else(|| r.heap.and_then(|(h, off)| self.cfg.heap_addrs.get(&h).map(|b| b + off))) {
                                     if a == 0 {
-                                        self.at_zero.2 += 1;
+                                        self.res.at_zero.2 += 1;
                                     }
                                     self.target_at(a, obj.id);
                                 }
                             }
                             if self.live {
-                                self.unnamed.insert(obj.id, (std::time::Instant::now(), self.frame_no));
+                                self.res.unnamed.insert(obj.id, (std::time::Instant::now(), self.res.frame_no));
                             }
                         }
                         Err(e) => self.note("image creation failed", || format!("{:#x}: {e}", obj.id)),
                     }
                 } else if let Some(a) = r.address.or_else(|| r.heap.and_then(|(h, off)| self.cfg.heap_addrs.get(&h).map(|b| b + off))) {
-                    self.buffers.insert(obj.id, (a, r.size));
+                    self.res.buffers.insert(obj.id, (a, r.size));
                 } else {
                     let known = r.heap.map(|(h, _)| self.cfg.heap_addrs.contains_key(&h));
                     self.fail("buffer resource without an address", || format!("{:#x} entry {:?} heap {:?} (heap address known {known:?}) size {} noted {:x?}", obj.id, obj.entry, r.heap, r.size, obj.addresses));
@@ -85,59 +85,59 @@ impl Backend for VulkanBackend {
         // the last batch that may use them. Descriptors written earlier may still name the views,
         // but the title no longer reads a destroyed resource through them (as on D3D12).
         let mut tex_changed = false;
-        if let Some(img) = self.images.remove(&id) {
+        if let Some(img) = self.res.images.remove(&id) {
             let mut views = self.take_views(img.image);
-            let indexed = self.attach_of.remove(&img.image);
+            let indexed = self.res.attach_of.remove(&img.image);
             let akeys: Vec<(ViewKey, u32)> = match indexed {
                 Some(k) => k,
-                _ => self.attach_cache.keys().filter(|k| k.0.image == img.image).copied().collect(),
+                _ => self.res.attach_cache.keys().filter(|k| k.0.image == img.image).copied().collect(),
             };
-            views.extend(akeys.iter().filter_map(|k| self.attach_cache.remove(k)));
+            views.extend(akeys.iter().filter_map(|k| self.res.attach_cache.remove(k)));
             self.retire_image(img, views, "image destroyed or superseded while descriptors show it");
             tex_changed = true;
         }
-        if self.texw.watched(id) {
-            self.texw.remove(id);
-            self.texw.publish();
+        if self.res.texw.watched(id) {
+            self.res.texw.remove(id);
+            self.res.texw.publish();
         }
-        self.tex_keys.remove(&id);
-        self.fill_info.remove(&id);
-        self.runs.plan_cache.remove(&id);
-        tex_changed |= self.held_from.remove(&id).is_some();
-        self.lazy.remove(&id);
+        self.res.tex_keys.remove(&id);
+        self.res.fill_info.remove(&id);
+        self.res.runs.plan_cache.remove(&id);
+        tex_changed |= self.res.held_from.remove(&id).is_some();
+        self.res.lazy.remove(&id);
         for p in PLANES {
-            if let Some(t) = self.twins.remove(&(id, p)) {
+            if let Some(t) = self.desc.twins.remove(&(id, p)) {
                 // The twin goes with its depth texture, once the GPU is past them.
                 let views = self.take_views(t.image);
                 self.retire_image(Img { image: t.image, mem: t.mem, desc: t.desc, fmt: t.fmt, bpp: 0, layers: 1, mips: 1, depth: false, base: 0 }, views, "depth twin destroyed while descriptors show it");
                 tex_changed = true;
             }
         }
-        self.twin_slots.retain(|_, v| v.0 != id);
+        self.desc.twin_slots.retain(|_, v| v.0 != id);
         self.texback_gone(id);
         // (Scanned only for an id it holds, `target_ids`; every insert goes through `target_at`.)
-        if self.target_ids.remove(&id).is_some() {
-            self.targets_at.retain(|_, v| *v != id);
+        if self.res.target_ids.remove(&id).is_some() {
+            self.res.targets_at.retain(|_, v| *v != id);
             tex_changed = true;
         }
         if tex_changed {
             self.bump_tex_epoch();
         }
-        self.naming.remove(&id);
-        crate::slotwrite::destroyed(id, self.frame_no);
-        if self.gone_ids.len() >= (1 << 16) {
-            self.gone_ids.clear();
-            self.view_cache.clear();
+        self.res.naming.remove(&id);
+        crate::slotwrite::destroyed(id, self.res.frame_no);
+        if self.res.gone_ids.len() >= (1 << 16) {
+            self.res.gone_ids.clear();
+            self.desc.view_cache.clear();
         }
-        self.gone_ids.insert(id);
-        self.unnamed.remove(&id);
-        self.buffers.remove(&id);
-        self.pipelines.remove(&id);
+        self.res.gone_ids.insert(id);
+        self.res.unnamed.remove(&id);
+        self.res.buffers.remove(&id);
+        self.pipes.pipelines.remove(&id);
         // A pipeline being made for it is dropped when it comes (`collect_made`).
-        self.making.remove(&id);
-        self.pipe_failed.remove(&id);
-        self.hold.gone(id);
-        self.rect_refused.remove(&id);
+        self.pipes.making.remove(&id);
+        self.pipes.pipe_failed.remove(&id);
+        self.pipes.hold.gone(id);
+        self.pipes.rect_refused.remove(&id);
     }
 
     fn slot_read(&mut self, v: &SlotView) {
@@ -157,20 +157,20 @@ impl Backend for VulkanBackend {
             B::Transition { before, after, .. } if skip_rr && read_only(before) && read_only(after) => false,
             _ => true,
         });
-        self.sync_stats.title_barriers += 1;
+        self.sync.sync_stats.title_barriers += 1;
         if needed {
-            self.need_barrier = true;
+            self.sync.need_barrier = true;
         } else {
-            self.sync_stats.title_barriers_skipped += 1;
+            self.sync.sync_stats.title_barriers_skipped += 1;
         }
     }
     fn barrier_groups(&mut self, _g: &[frame::d3d::BarrierGroup]) {
-        self.need_barrier = true;
-        self.sync_stats.title_barriers += 1;
+        self.sync.need_barrier = true;
+        self.sync.sync_stats.title_barriers += 1;
     }
     fn sync(&mut self, _a: u32, _b: u32, _c: u64, _d: u64) {
-        self.need_barrier = true;
-        self.sync_stats.title_syncs += 1;
+        self.sync.need_barrier = true;
+        self.sync.sync_stats.title_syncs += 1;
     }
     fn write_view(&mut self, v: &SlotView) {
         self.write_slot(v);
@@ -196,7 +196,7 @@ impl Backend for VulkanBackend {
             }
         }
         if address != 0 {
-            self.pins.pin_transient(address, 65536);
+            self.res.pins.pin_transient(address, 65536);
         }
         self.rec.set_root_view(stage, slot, address);
     }
@@ -225,7 +225,7 @@ impl Backend for VulkanBackend {
         self.rec.list_state.stencil_ref = r;
     }
     fn set_depth_bounds(&mut self, min: f32, max: f32) {
-        self.pstate.set_bounds(min, max);
+        self.pipes.pstate.set_bounds(min, max);
         self.rec.list_state.depth_bounds = [min, max];
     }
 
@@ -276,9 +276,9 @@ impl Backend for VulkanBackend {
     }
 
     fn execute_indirect(&mut self, sig: Id, max: u32, args: Id, args_offset: u64, count: Id, count_offset: u64) {
-        let Some(cb) = self.cb else { return };
+        let Some(cb) = self.sync.cb else { return };
         let cb = self.pre_op(cb, INDIRECT_CLASS);
-        let Some(&kind) = self.signatures.get(&sig) else {
+        let Some(&kind) = self.pipes.signatures.get(&sig) else {
             self.fail("ExecuteIndirect with an unknown signature", || format!("{sig:#x}"));
             return;
         };
@@ -286,12 +286,12 @@ impl Backend for VulkanBackend {
             self.fail("ExecuteIndirect with max != 1 (first record only)", || format!("max {max}"));
         }
         // The count buffer, as boxon-gpu-vk's clamp reads it: a count of 0 runs the record empty.
-        let count_range = (count != 0).then(|| self.buffers.get(&count).copied()).flatten();
+        let count_range = (count != 0).then(|| self.res.buffers.get(&count).copied()).flatten();
         let count_address = if count != 0 {
             if let Some((ca, l)) = count_range.and_then(|(b, _)| {
                 self.tm.as_ref().and_then(|t| t.locate(b + count_offset)).map(|l| (b + count_offset, l))
             }) {
-                self.pins.pin_transient(ca, 4);
+                self.res.pins.pin_transient(ca, 4);
                 l.device_address
             } else {
                 self.fail("ExecuteIndirect count buffer over memory that is not committed (record runs as written)", || format!("{count:#x}+{count_offset:#x}"));
@@ -300,7 +300,7 @@ impl Backend for VulkanBackend {
         } else {
             0
         };
-        let Some(&(base, arg_size)) = self.buffers.get(&args) else {
+        let Some(&(base, arg_size)) = self.res.buffers.get(&args) else {
             self.fail("indirect arguments in an unknown buffer", || format!("{args:#x}"));
             return;
         };
@@ -314,7 +314,7 @@ impl Backend for VulkanBackend {
             self.fail("indirect arguments over memory that is not committed", || format!("{:#x}", base + args_offset));
             return;
         };
-        self.pins.pin_transient(base + args_offset, need);
+        self.res.pins.pin_transient(base + args_offset, need);
         // The clamp reads the record by raw device address: a record cut by its run would be read from another
         // object's bytes, so the op is not run (counted by `span` above; spans review #9).
         if loc.remaining < need {
@@ -336,50 +336,50 @@ impl Backend for VulkanBackend {
             eprintln!("[indirect] {kind:?} args {args:#x}+{args_offset:#x} words {w:x?} pipeline {:#x}", self.rec.cur_pipeline);
         }
         let (sbuf, saddr) = {
-            let s = self.scratch.as_ref().unwrap();
+            let s = self.pipes.scratch.as_ref().unwrap();
             (s.buf, s.addr)
         };
-        let off = (self.scratch_next % SCRATCH_SLOTS) * 32;
-        self.scratch_next += 1;
+        let off = (self.pipes.scratch_next % SCRATCH_SLOTS) * 32;
+        self.pipes.scratch_next += 1;
         let mut pc = [0u8; 32];
         pc[..8].copy_from_slice(&loc.device_address.to_le_bytes());
         pc[8..16].copy_from_slice(&(saddr + off).to_le_bytes());
         pc[16..20].copy_from_slice(&code.to_le_bytes());
-        let tag = self.clamp_tags.tag(self.scratch_next, self.rec.cur_pipeline, self.present_no);
+        let tag = self.pipes.clamp_tags.tag(self.pipes.scratch_next, self.rec.cur_pipeline, self.present_no);
         pc[20..24].copy_from_slice(&tag.to_le_bytes());
         pc[24..32].copy_from_slice(&count_address.to_le_bytes());
         if self.marks_on && self.prof_indirect.len() < MK_CAP as usize {
             self.prof_indirect.push((self.rec.cur_pipeline, off, code));
         }
-        if self.precise && !self.direct {
+        if self.sync.precise && !self.sync.direct {
             // Under D3D12 rules the arguments are final at the epoch's barrier: clamp them in its prologue.
-            self.epoch_clamps.push(pc);
-        } else if self.direct {
-            let overlaps_uav = self.clamp_pro.is_some() && self.pro_uav_overlaps(base, arg_size, count_range);
-            let at_risk = overlaps_uav && !self.epoch_copies.is_empty();
+            self.sync.epoch_clamps.push(pc);
+        } else if self.sync.direct {
+            let overlaps_uav = self.sync.clamp_pro.is_some() && self.pro_uav_overlaps(base, arg_size, count_range);
+            let at_risk = overlaps_uav && !self.sync.epoch_copies.is_empty();
             if at_risk {
                 let p = self.rec.cur_pipeline;
                 self.note("ExecuteIndirect clamped in its epoch's prologue after shader writes in that epoch (args may be read early)", || format!("pipeline {p:#x} kind {kind:?}"));
             }
             let (pro, inline) = self.split_clamp_prologue(cb, overlaps_uav);
             self.record_clamp(pro, inline, &pc);
-            self.sync_stats.clamps += 1;
+            self.sync.sync_stats.clamps += 1;
             if at_risk && crate::envc!("VKB_CLAMP_VERIFY").is_ok_and(|v| v == "1") && matches!(kind, IndirectKind::Dispatch | IndirectKind::DispatchSingle) {
-                let body = self.cb.unwrap_or(cb);
+                let body = self.sync.cb.unwrap_or(cb);
                 self.verify_clamp(body, &pc);
             }
         } else {
             unsafe {
-                self.vk.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.clamp.0);
-                self.vk.cmd_push_constants(cb, self.clamp.1, vk::ShaderStageFlags::COMPUTE, 0, &pc);
+                self.vk.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipes.clamp.0);
+                self.vk.cmd_push_constants(cb, self.pipes.clamp.1, vk::ShaderStageFlags::COMPUTE, 0, &pc);
                 self.vk.cmd_dispatch(cb, 1, 1, 1);
             }
-            self.bound.0 = vk::CommandBuffer::null();
+            self.sync.bound.0 = vk::CommandBuffer::null();
         }
-        self.dirty = true;
-        if !self.batch {
+        self.sync.dirty = true;
+        if !self.sync.batch {
             self.sync_op(|| "clamp".to_string());
-            if let Some(sc) = &self.scratch {
+            if let Some(sc) = &self.pipes.scratch {
                 let w: Vec<u32> = (0..5).map(|i| unsafe { std::ptr::read_volatile((sc.ptr.add(off as usize) as *const u32).add(i)) }).collect();
                 // Per-op mode (the live trace frame): the record in title memory now, every op before
                 // it having run (the clamp itself runs in the epoch's prologue, later).
@@ -389,11 +389,11 @@ impl Backend for VulkanBackend {
                 let _ = &w;
                 eprintln!("[indirect-src] {kind:?} {} {:x?} pipeline {:#x} at {base:#x}+{args_offset:#x} buffer {args:#x}", if ok { "read" } else { "unreadable" }, r, self.rec.cur_pipeline);
             }
-            if self.cb.is_none() {
+            if self.sync.cb.is_none() {
                 return;
             }
         }
-        let cb = self.cb.unwrap_or(cb);
+        let cb = self.sync.cb.unwrap_or(cb);
         let _ = cb;
         match kind {
             IndirectKind::Dispatch | IndirectKind::DispatchSingle => self.dispatch_call(None, Some((sbuf, off))),
@@ -403,8 +403,8 @@ impl Backend for VulkanBackend {
     }
 
     fn copy_buffer_region(&mut self, dst: Id, dst_offset: u64, src: Id, src_offset: u64, len: u64) {
-        let Some(cb) = self.cb else { return };
-        let (Some(&(db, _)), Some(&(sb, _))) = (self.buffers.get(&dst), self.buffers.get(&src)) else {
+        let Some(cb) = self.sync.cb else { return };
+        let (Some(&(db, _)), Some(&(sb, _))) = (self.res.buffers.get(&dst), self.res.buffers.get(&src)) else {
             self.fail("buffer copy of an unknown buffer", || format!("{dst:#x} <- {src:#x}"));
             return;
         };
@@ -420,7 +420,7 @@ impl Backend for VulkanBackend {
     }
 
     fn copy_memory(&mut self, dst: u64, src: u64, len: u64, _flags: u32) {
-        let Some(cb) = self.cb else { return };
+        let Some(cb) = self.sync.cb else { return };
         self.copy_memory_range(cb, dst, src, len);
     }
 
@@ -431,13 +431,13 @@ impl Backend for VulkanBackend {
         self.census_copy_dst(dst);
         self.gpu_wrote(dst);
         self.twin_copy_use(dst, src);
-        let Some(cb) = self.cb else { return };
+        let Some(cb) = self.sync.cb else { return };
         let cb = self.pre_op(cb, "op: copy");
-        if let (Some(&(db, dsz)), Some(&(sb, ssz))) = (self.buffers.get(&dst), self.buffers.get(&src)) {
+        if let (Some(&(db, dsz)), Some(&(sb, ssz))) = (self.res.buffers.get(&dst), self.res.buffers.get(&src)) {
             self.copy_memory_range(cb, db, sb, dsz.min(ssz));
             return;
         }
-        if !self.images.contains_key(&dst) || !self.images.contains_key(&src) {
+        if !self.res.images.contains_key(&dst) || !self.res.images.contains_key(&src) {
             self.fail("CopyResource of unknown resources", || format!("{dst:#x} <- {src:#x}"));
             return;
         }
@@ -445,7 +445,7 @@ impl Backend for VulkanBackend {
             4 => vk::Extent3D { width: i.desc.width as u32, height: i.desc.height, depth: u32::from(i.desc.depth_or_array) },
             _ => vk::Extent3D { width: i.desc.width as u32, height: i.desc.height.max(1), depth: 1 },
         };
-        let (Some(&d), Some(&s)) = (self.images.get(&dst), self.images.get(&src)) else { return };
+        let (Some(&d), Some(&s)) = (self.res.images.get(&dst), self.res.images.get(&src)) else { return };
         if d.depth != s.depth {
             // Depth with colour: each mip and layer of the depth plane through a buffer (copysub.rs).
             for n in 0..d.mips.min(s.mips) * d.layers.min(s.layers) {
@@ -454,7 +454,7 @@ impl Backend for VulkanBackend {
                 let r = vk::ImageCopy::default().src_subresource(copysub::sub_layers(s.fmt, s.mips, s.layers, l * s.mips + m)).dst_subresource(copysub::sub_layers(d.fmt, d.mips, d.layers, l * d.mips + m)).extent(vk::Extent3D { width: (e.width >> m).max(1), height: (e.height >> m).max(1), depth: (e.depth >> m).max(1) });
                 self.copy_image_region(cb, &s, &d, r);
             }
-            self.dirty = true;
+            self.sync.dirty = true;
             self.sync_op(|| format!("copy resource {dst:#x} <- {src:#x}"));
             return;
         }
@@ -466,16 +466,16 @@ impl Backend for VulkanBackend {
             })
             .collect();
         unsafe { self.vk.cmd_copy_image(cb, s.image, vk::ImageLayout::GENERAL, d.image, vk::ImageLayout::GENERAL, &regions) };
-        self.dirty = true;
+        self.sync.dirty = true;
         self.sync_op(|| format!("copy resource {dst:#x} <- {src:#x}"));
     }
 
     fn copy_texture_region(&mut self, dst: Option<TexLoc>, x: u32, y: u32, z: u32, src: Option<TexLoc>, b: Option<frame::d3d::Box3>) {
-        let Some(cb) = self.cb else { return };
+        let Some(cb) = self.sync.cb else { return };
         if let (Some(d), Some(s)) = (dst, src) {
             self.twin_copy_use(d.resource, s.resource);
         }
-        let cb = self.pre_op(self.cb.unwrap_or(cb), "op: copy");
+        let cb = self.pre_op(self.sync.cb.unwrap_or(cb), "op: copy");
         let (Some(dst), Some(src)) = (dst, src) else { return };
         // An empty source box copies nothing, in every direction (D3D12; vkd3d-proton
         // command.c:11151-11155 returns on `!validate_d3d12_box(src_box)`). Counted: the extents
@@ -492,7 +492,7 @@ impl Backend for VulkanBackend {
         use frame::d3d::TexLocKind::*;
         match (dst.what, src.what) {
             (Subresource(n), Placed { offset, width, height, depth, row_pitch, format }) => {
-                let (Some(_), Some(&(base, _))) = (self.images.get(&dst.resource), self.buffers.get(&src.resource)) else {
+                let (Some(_), Some(&(base, _))) = (self.res.images.get(&dst.resource), self.res.buffers.get(&src.resource)) else {
                     self.fail("texture upload of unknown resources", || format!("{:#x} <- {:#x}", dst.resource, src.resource));
                     return;
                 };
@@ -500,7 +500,7 @@ impl Backend for VulkanBackend {
                 let Some((sbuf, soff)) = self.upload_source(base + offset, format, width, height, depth, row_pitch, dst.resource) else {
                     return;
                 };
-                let img = &self.images[&dst.resource];
+                let img = &self.res.images[&dst.resource];
                 let sub = copysub::sub_layers(img.fmt, img.mips, img.layers, n);
                 let bpp = copysub::plane_texel_bytes(img.fmt, sub.aspect_mask).or(fmt::dxgi(format, false).map(|f| f.1)).unwrap_or(img.bpp);
                 // The source box: its corner is an offset into the footprint (`footprint_corner`, as
@@ -523,7 +523,7 @@ impl Backend for VulkanBackend {
                         self.note("texture upload with a source box whose corner is not (0, 0, 0) (offset into the footprint)", || format!("box {b:?} of {width}x{height}x{depth} pitch {row_pitch}: +{corner:#x} into {:#x}", dst.resource));
                     }
                 }
-                let img = &self.images[&dst.resource];
+                let img = &self.res.images[&dst.resource];
                 let region = vk::BufferImageCopy::default()
                     .buffer_offset(soff + corner)
                     .buffer_row_length(if fmt::is_bc(img.fmt) { row_pitch / bpp * 4 } else { row_pitch / bpp })
@@ -534,14 +534,14 @@ impl Backend for VulkanBackend {
                 unsafe { self.vk.cmd_copy_buffer_to_image(cb, sbuf, img.image, vk::ImageLayout::GENERAL, &[region]) };
             }
             (Placed { offset, row_pitch, width, height, format, depth }, Subresource(n)) => {
-                let (Some(_), Some(&(base, _))) = (self.images.get(&src.resource), self.buffers.get(&dst.resource)) else {
+                let (Some(_), Some(&(base, _))) = (self.res.images.get(&src.resource), self.res.buffers.get(&dst.resource)) else {
                     self.fail("texture readback of unknown resources", || format!("{:#x} -> {:#x}", src.resource, dst.resource));
                     return;
                 };
                 self.read_back(cb, src.resource, n, base + offset, (format, width, height, depth, row_pitch), (x, y, z), b);
             }
             (Subresource(dn), Subresource(sn)) => {
-                let (Some(&d), Some(&s)) = (self.images.get(&dst.resource), self.images.get(&src.resource)) else {
+                let (Some(&d), Some(&s)) = (self.res.images.get(&dst.resource), self.res.images.get(&src.resource)) else {
                     self.fail("texture copy of unknown resources", || format!("{:#x} <- {:#x}", dst.resource, src.resource));
                     return;
                 };
@@ -562,7 +562,7 @@ impl Backend for VulkanBackend {
             }
             _ => self.fail("texture copy kind not supported", || String::new()),
         }
-        self.dirty = true;
+        self.sync.dirty = true;
         self.sync_op(|| format!("texture copy {:#x} <- {:#x}", dst.resource, src.resource));
     }
 
@@ -578,9 +578,9 @@ impl Backend for VulkanBackend {
     fn resolve(&mut self, dst: Id, dst_sub: u32, src: Id, src_sub: u32, format: u32) {
         self.gpu_wrote(dst);
         self.twin_copy_use(dst, src);
-        let Some(cb) = self.cb else { return };
+        let Some(cb) = self.sync.cb else { return };
         let cb = self.pre_op(cb, "op: copy");
-        let (Some(&d), Some(&s)) = (self.images.get(&dst), self.images.get(&src)) else {
+        let (Some(&d), Some(&s)) = (self.res.images.get(&dst), self.res.images.get(&src)) else {
             self.fail("resolve of unknown resources", || format!("{dst:#x} <- {src:#x}"));
             return;
         };
@@ -596,7 +596,7 @@ impl Backend for VulkanBackend {
         let ext = copysub::resolve_extent((s.desc.width as u32, s.desc.height), (d.desc.width as u32, d.desc.height), ss.mip_level, ds.mip_level);
         let r = vk::ImageResolve::default().src_subresource(ss).dst_subresource(ds).extent(ext);
         unsafe { self.vk.cmd_resolve_image(cb, s.image, vk::ImageLayout::GENERAL, d.image, vk::ImageLayout::GENERAL, &[r]) };
-        self.dirty = true;
+        self.sync.dirty = true;
     }
 
     fn begin_list(&mut self, list: Id, _allocator: Id, pipeline: Id) {
@@ -607,7 +607,7 @@ impl Backend for VulkanBackend {
         // none). An indexed draw before the list's own IASetIndexBuffer used the previous list's
         // buffer, and a dispatch before its own tables would read the previous list's.
         self.rec.reset(pipeline);
-        self.pro_root_uavs.clear();
+        self.sync.pro_root_uavs.clear();
         self.status.push(ListStatus { list, ..Default::default() });
         let seq = self.cur_seq;
         if self.tm.as_ref().is_some_and(|t| t.pending_until(seq)) {
@@ -622,7 +622,7 @@ impl Backend for VulkanBackend {
         // Copies of views not on 4 bytes are made afresh in each list (CPU writes between lists
         // pass no barrier the sync epochs count); covers present too, the next frame's reads come
         // in new lists.
-        self.exact.stale_all();
+        self.desc.exact.stale_all();
         if self.snap.is_none() {
             if let Some((a, n)) = crate::envc!("VKB_DIFFBUF").ok().and_then(|v| v.split_once(',').map(|(a, n)| (a.to_owned(), n.to_owned()))) {
                 if let (Ok(a), Ok(n)) = (u64::from_str_radix(a.trim_start_matches("0x"), 16), n.parse::<usize>()) {
@@ -641,21 +641,21 @@ impl Backend for VulkanBackend {
         let issues = if self.live { BTreeMap::new() } else { self.issues.iter().map(|(k, v)| (k.clone(), v.n)).collect() };
         self.list_start = (self.dispatches, self.draws, self.indirects, issues);
         // Taped for the recording threads in live batches (tape.rs); per-op mode submits real ones itself.
-        self.vk.list_taping.set(self.vk.taping(self.live && self.batch && !self.qstats && self.submitter.is_some()));
+        self.vk.list_taping.set(self.vk.taping(self.live && self.sync.batch && !self.qstats && self.sync.submitter.is_some()));
         let cb = self.vk.new_cb();
-        self.bound.0 = vk::CommandBuffer::null();
-        self.cb = Some(cb);
+        self.sync.bound.0 = vk::CommandBuffer::null();
+        self.sync.cb = Some(cb);
         self.ts(cb);
-        self.cb_gen += 1;
+        self.sync.cb_gen += 1;
         if self.marks_on && self.marks.len() < MK_CAP as usize {
             self.prof_tags.list_start(list);
         }
         self.mark(cb, "other (list start, non-op commands)");
-        if self.direct {
+        if self.sync.direct {
             // Lists are decided serially on the renderer thread before tape replay, so `self.since`
             // and `pending` already hold the exact writes since the last barrier; mark a
             // barrier point for the first op of the list so it emits a narrow barrier (or skips if empty).
-            self.need_barrier = true;
+            self.sync.need_barrier = true;
         }
     }
     fn end_list(&mut self, _list: Id) {
@@ -674,23 +674,23 @@ impl Backend for VulkanBackend {
             }
         }
         self.close_clamps();
-        if let Some(cb) = self.cb.take() {
-            if self.precise && !(self.direct && self.epoch_copies.is_empty() && self.epoch_clamps.is_empty()) {
+        if let Some(cb) = self.sync.cb.take() {
+            if self.sync.precise && !(self.sync.direct && self.sync.epoch_copies.is_empty() && self.sync.epoch_clamps.is_empty()) {
                 self.close_epoch(cb);
             } else {
                 self.end_pass(cb);
                 self.mark(cb, "end");
                 self.ts(cb);
                 self.vk.end(cb);
-                self.ended.push(cb);
+                self.sync.ended.push(cb);
             }
         }
     }
     fn submit(&mut self, _queue: Id, lists: &[Id]) {
-        if self.ended.is_empty() || self.lost {
+        if self.sync.ended.is_empty() || self.lost {
             return;
         }
-        let mut cbs = std::mem::take(&mut self.ended);
+        let mut cbs = std::mem::take(&mut self.sync.ended);
         // The setup work (image init, uploads, fills) goes first, in the same submission.
         let setup = self.take_setup();
         if let Some((first, _)) = &setup {
@@ -704,16 +704,16 @@ impl Backend for VulkanBackend {
         // INVARIANT (#203, #192): Only advance `last_draw_serial` when submissions include shader ops
         // (`draws`/`dispatches`/`indirects`); `FreshPiece` still gates on `last_draw_serial.max(b_ready)`.
         let shader_ops = (self.draws, self.dispatches, self.indirects);
-        if shader_ops != self.last_shader_ops {
-            self.last_shader_ops = shader_ops;
-            self.last_draw_serial = self.serial;
+        if shader_ops != self.sync.last_shader_ops {
+            self.sync.last_shader_ops = shader_ops;
+            self.sync.last_draw_serial = self.sync.serial;
         }
         // Taped lists go to the recording threads now; the submission waits for them (tape.rs).
-        let tapes = self.vk.take(&cbs, self.serial, self.timeline);
-        let r = if self.submitter.is_some() && self.batch {
+        let tapes = self.vk.take(&cbs, self.sync.serial, self.timeline);
+        let r = if self.sync.submitter.is_some() && self.sync.batch {
             self.vk.pending.borrow_mut().extend(tapes);
-            self.held.borrow_mut().0.extend_from_slice(&cbs);
-            self.held.borrow_mut().1 = self.serial;
+            self.sync.held.borrow_mut().0.extend_from_slice(&cbs);
+            self.sync.held.borrow_mut().1 = self.sync.serial;
             self.flush_held();
             Ok(())
         } else {
@@ -721,7 +721,7 @@ impl Backend for VulkanBackend {
             let t0 = crate::tick::Tick::now();
             let mut real = cbs.clone();
             tape::resolve(&mut real, tapes.as_slice());
-            let r = self.d.submit(&real, Some((self.timeline, self.serial)), vk::Fence::null());
+            let r = self.d.submit(&real, Some((self.timeline, self.sync.serial)), vk::Fence::null());
             self.pf("rec: vkQueueSubmit", t0);
             r
         };
@@ -731,23 +731,23 @@ impl Backend for VulkanBackend {
             self.lost = true;
             // The timeline never reaches a serial that was not submitted: queue signals take the
             // last one submitted, so the title's fences still move (with nothing drawn).
-            self.serial -= 1;
-            self.last_draw_serial = self.last_draw_serial.min(self.serial);
+            self.sync.serial -= 1;
+            self.sync.last_draw_serial = self.sync.last_draw_serial.min(self.sync.serial);
             return;
         }
-        self.vk.ledger.submitted(&cbs, self.serial);
-        self.inflight.push((self.serial, cbs));
+        self.vk.ledger.submitted(&cbs, self.sync.serial);
+        self.sync.inflight.push((self.sync.serial, cbs));
         if let Some((_, temps)) = setup {
-            self.inflight_temps.push((self.serial, temps));
+            self.sync.inflight_temps.push((self.sync.serial, temps));
         }
         self.submits += 1;
-        if !self.batch || crate::envc!("VKB_PEEK").is_ok() {
+        if !self.sync.batch || crate::envc!("VKB_PEEK").is_ok() {
             self.wait_gpu();
         }
-        if self.stage_head > STAGE_SIZE / 2 {
+        if self.desc.stage_head > STAGE_SIZE / 2 {
             // The staging ring restarts only when nothing can still read it.
             self.wait_gpu();
-            self.stage_head = 0;
+            self.desc.stage_head = 0;
         }
         self.retire();
         if let Ok(p) = crate::envc!("VKB_PEEK") {

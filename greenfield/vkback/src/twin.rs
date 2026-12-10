@@ -41,34 +41,34 @@ impl VulkanBackend {
     /// Whether a read of the slot at `addr` acts on a depth twin (`twin_read`): a twin slot, or a
     /// view of a depth texture that has a twin.
     pub fn twin_relevant(&self, addr: u64) -> bool {
-        if self.twins.is_empty() {
+        if self.desc.twins.is_empty() {
             return false;
         }
         let Some(index) = self.slot_index(addr) else { return false };
-        self.twin_slots.contains_key(&index) || self.slot_img.get(index as usize).is_some_and(|id| *id != 0 && self.has_twin(*id))
+        self.desc.twin_slots.contains_key(&index) || self.res.slot_img.get(index as usize).is_some_and(|id| *id != 0 && self.has_twin(*id))
     }
 
     /// Whether depth texture `id` has a twin of either plane.
     pub(crate) fn has_twin(&self, id: u64) -> bool {
-        PLANES.iter().any(|&p| self.twins.contains_key(&(id, p)))
+        PLANES.iter().any(|&p| self.desc.twins.contains_key(&(id, p)))
     }
 
     /// True if any plane twin of `id` holds newer contents than the depth texture or is active in
     /// the current open list (`twin_bring(false)` would emit copy commands).
     #[inline]
     pub(crate) fn twin_newer_any(&self, id: u64) -> bool {
-        !self.twins.is_empty()
-            && PLANES.iter().any(|&p| self.twins.get(&(id, p)).is_some_and(|t| t.twin_newer || t.used.is_some()))
+        !self.desc.twins.is_empty()
+            && PLANES.iter().any(|&p| self.desc.twins.get(&(id, p)).is_some_and(|t| t.twin_newer || t.used.is_some()))
     }
 
     /// True when `read_hooks` on `index` is exclusively a read-only SRV of a depth texture whose
     /// twin is NOT newer (`twin_read` / `exact.read` / `texback_read` are guaranteed no-ops).
     #[inline]
     pub(crate) fn slot_hook_is_clean_depth_srv(&self, index: u32) -> bool {
-        if self.twin_slots.contains_key(&index) || self.texback.has_slot(index) || self.exact.home_of(index).is_some() {
+        if self.desc.twin_slots.contains_key(&index) || self.texback.has_slot(index) || self.desc.exact.home_of(index).is_some() {
             return false;
         }
-        match self.slot_img.get(index as usize).copied().filter(|&id| id != 0) {
+        match self.res.slot_img.get(index as usize).copied().filter(|&id| id != 0) {
             Some(id) => !self.twin_newer_any(id),
             None => true,
         }
@@ -82,8 +82,8 @@ impl VulkanBackend {
     /// depth plane of D24S8 (D32_SFLOAT_S8_UINT here) is copied as well, not drawn by a pass: no
     /// Vulkan copy needs a common format family.
     pub(crate) fn depth_twin(&mut self, id: u64, plane: u8) -> Option<&DepthTwin> {
-        if !self.twins.contains_key(&(id, plane)) {
-            let img = *self.images.get(&id)?;
+        if !self.desc.twins.contains_key(&(id, plane)) {
+            let img = *self.res.images.get(&id)?;
             let (fmt, bpp, aspect) = match img.fmt {
                 f if plane == PLANE_STENCIL && fmt::has_stencil(f) => (vk::Format::R8_UINT, 1u64, vk::ImageAspectFlags::STENCIL),
                 _ if plane == PLANE_STENCIL => return None,
@@ -130,11 +130,11 @@ impl VulkanBackend {
                 let mem = match sub {
                     Some((amem, off, piece)) => {
                         if self.d.dev.bind_image_memory(image, amem, off).is_err() {
-                            self.arena.free(piece);
+                            self.res.arena.free(piece);
                             self.d.dev.destroy_image(image, None);
                             return None;
                         }
-                        self.arena_of.insert(image, piece);
+                        self.res.arena_of.insert(image, piece);
                         vk::DeviceMemory::null()
                     }
                     None => {
@@ -156,8 +156,8 @@ impl VulkanBackend {
                     self.d.dev.destroy_image(image, None);
                     if mem != vk::DeviceMemory::null() {
                         self.d.dev.free_memory(mem, None);
-                    } else if let Some(piece) = self.arena_of.remove(&image) {
-                        self.arena.free(piece);
+                    } else if let Some(piece) = self.res.arena_of.remove(&image) {
+                        self.res.arena.free(piece);
                     }
                     return None;
                 }
@@ -169,16 +169,16 @@ impl VulkanBackend {
                 });
                 // Counted per plane (boxon-gpu-vk's `TWINS`), so a run shows which planes got one.
                 self.note(if plane == PLANE_STENCIL { "colour twin made: stencil plane" } else { "colour twin made: depth plane" }, || format!("{id:#x} {w}x{h} {:?} as {fmt:?}", img.fmt));
-                self.twins.insert((id, plane), DepthTwin { image, desc: d, mem, fmt, byte_len: off.max(16), regions, depth_newer: true, used: None, depth_at: 0, ever: false, twin_newer: false });
+                self.desc.twins.insert((id, plane), DepthTwin { image, desc: d, mem, fmt, byte_len: off.max(16), regions, depth_newer: true, used: None, depth_at: 0, ever: false, twin_newer: false });
                 // Reads of the slots that show the texture act on its twin now (`slot_read_at`).
-                for &s in self.img_slots.get(&id).map_or(&[][..], |v| v.as_slice()) {
-                    if self.slot_img.get(s as usize) == Some(&id) {
-                        self.read_hooks.insert(s);
+                for &s in self.res.img_slots.get(&id).map_or(&[][..], |v| v.as_slice()) {
+                    if self.res.slot_img.get(s as usize) == Some(&id) {
+                        self.desc.read_hooks.insert(s);
                     }
                 }
             }
         }
-        self.twins.get(&(id, plane))
+        self.desc.twins.get(&(id, plane))
     }
 
     /// An unordered view of plane `plane` of depth texture `id` as described by `key`: the same
@@ -195,15 +195,15 @@ impl VulkanBackend {
     /// (unordered view of a depth texture) uses the twin, and counts as written; a shader view of a
     /// depth texture that has a twin reads the depth texture.
     pub(crate) fn twin_read(&mut self, index: u32) {
-        if let Some(&key) = self.twin_slots.get(&index) {
+        if let Some(&key) = self.desc.twin_slots.get(&index) {
             self.twin_bring(key, true);
-            let op = self.sync_stats.ops + self.draws + self.dispatches;
-            if let Some(t) = self.twins.get_mut(&key) {
+            let op = self.sync.sync_stats.ops + self.draws + self.dispatches;
+            if let Some(t) = self.desc.twins.get_mut(&key) {
                 t.used = Some(op);
                 t.ever = true;
                 t.twin_newer = true;
             }
-        } else if let Some(id) = self.slot_img.get(index as usize).copied().filter(|&id| id != 0) {
+        } else if let Some(id) = self.res.slot_img.get(index as usize).copied().filter(|&id| id != 0) {
             // A shader view may read either plane (stencil SRVs view the stencil aspect).
             for p in PLANES {
                 self.twin_bring((id, p), false);
@@ -213,7 +213,7 @@ impl VulkanBackend {
 
     /// Ensures `self.twin_buf` exists with at least `need` bytes, retiring any undersized prior buffer (#194).
     pub(crate) fn ensure_twin_buf(&mut self, need: u64) -> Option<vk::Buffer> {
-        if let Some(b) = self.twin_buf.as_ref().filter(|b| b.size >= need) {
+        if let Some(b) = self.desc.twin_buf.as_ref().filter(|b| b.size >= need) {
             return Some(b.buf);
         }
         let cap = need.max(16 << 20).next_power_of_two();
@@ -222,8 +222,8 @@ impl VulkanBackend {
             .buffer(cap, vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST, false)
             .ok()?;
         let handle = buf.buf;
-        if let Some(old) = self.twin_buf.replace(buf) {
-            self.inflight_temps.push((self.serial + 1, vec![old]));
+        if let Some(old) = self.desc.twin_buf.replace(buf) {
+            self.sync.inflight_temps.push((self.sync.serial + 1, vec![old]));
         }
         Some(handle)
     }
@@ -233,18 +233,18 @@ impl VulkanBackend {
     /// recorded now, before the op that uses it (boxon-gpu-vk `twin_copy` at `twin_use`).
     pub(crate) fn twin_bring(&mut self, key: (u64, u8), twin: bool) {
         let id = key.0;
-        let Some(t) = self.twins.get(&key) else { return };
+        let Some(t) = self.desc.twins.get(&key) else { return };
         let behind = if twin { t.depth_newer } else { t.twin_newer };
         if !behind {
             return;
         }
         let byte_len = t.byte_len;
-        let Some(cb) = self.cb else { return };
-        let Some(depth) = self.images.get(&id).map(|i| i.image) else { return };
+        let Some(cb) = self.sync.cb else { return };
+        let Some(depth) = self.res.images.get(&id).map(|i| i.image) else { return };
         self.end_pass(cb);
         self.barrier_all(cb);
         let Some(buf) = self.ensure_twin_buf(byte_len) else { return };
-        let t = self.twins.get_mut(&key).unwrap();
+        let t = self.desc.twins.get_mut(&key).unwrap();
         let (a, b): (Vec<_>, Vec<_>) = t.regions.iter().copied().unzip();
         unsafe {
             let m = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ);
@@ -260,9 +260,9 @@ impl VulkanBackend {
                 t.twin_newer = false;
             }
         }
-        self.twin_copies += 1;
+        self.desc.twin_copies += 1;
         self.barrier_all(cb);
-        self.need_barrier = true;
+        self.sync.need_barrier = true;
     }
 
     /// Depth texture `id` is written (bound as the depth target, cleared): first given what shaders
@@ -276,8 +276,8 @@ impl VulkanBackend {
             if !written[p as usize] {
                 continue;
             }
-            let op = self.sync_stats.ops + self.draws + self.dispatches;
-            if let Some(t) = self.twins.get_mut(&(id, p)) {
+            let op = self.sync.sync_stats.ops + self.draws + self.dispatches;
+            if let Some(t) = self.desc.twins.get_mut(&(id, p)) {
                 t.depth_newer = true;
                 t.depth_at = op;
             }
@@ -291,7 +291,7 @@ impl VulkanBackend {
     /// shaders had written its twin, and a copy into one left the twin showing the old contents.
     /// As the D3D12 path, the whole destination counts as written (both planes).
     pub(crate) fn twin_copy_use(&mut self, dst: u64, src: u64) {
-        if self.twins.is_empty() {
+        if self.desc.twins.is_empty() {
             return;
         }
         if self.has_twin(dst) {
@@ -308,15 +308,15 @@ impl VulkanBackend {
     /// list used are given what shaders wrote, unless the list wrote the depth texture after its
     /// last use of the twin (then the depth texture is newer and the twin is behind).
     pub(crate) fn twins_to_depth(&mut self) {
-        let Some(cb) = self.cb else { return };
-        let todo: Vec<((u64, u8), bool)> = self.twins.iter().filter_map(|(&key, t)| t.used.map(|u| (key, t.depth_at > u))).collect();
+        let Some(cb) = self.sync.cb else { return };
+        let todo: Vec<((u64, u8), bool)> = self.desc.twins.iter().filter_map(|(&key, t)| t.used.map(|u| (key, t.depth_at > u))).collect();
         if todo.is_empty() {
             return;
         }
         let max_bytes = todo
             .iter()
             .filter_map(|(key, depth_after)| {
-                let t = self.twins.get(key)?;
+                let t = self.desc.twins.get(key)?;
                 (!depth_after && t.twin_newer).then_some(t.byte_len)
             })
             .max()
@@ -326,8 +326,8 @@ impl VulkanBackend {
         self.barrier_all(cb);
         let mut emitted_copy = false;
         for (key, depth_after) in todo {
-            let Some(depth) = self.images.get(&key.0).map(|i| i.image) else { continue };
-            let t = self.twins.get_mut(&key).unwrap();
+            let Some(depth) = self.res.images.get(&key.0).map(|i| i.image) else { continue };
+            let t = self.desc.twins.get_mut(&key).unwrap();
             t.used = None;
             if depth_after || !t.twin_newer {
                 t.depth_newer |= depth_after;
@@ -350,6 +350,6 @@ impl VulkanBackend {
             }
         }
         self.barrier_all(cb);
-        self.need_barrier = true;
+        self.sync.need_barrier = true;
     }
 }

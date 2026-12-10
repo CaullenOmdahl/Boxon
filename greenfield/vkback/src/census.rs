@@ -11,7 +11,7 @@ impl VulkanBackend {
     /// where they would have mismatched the view, as they did before vkback took the title's.
     pub(crate) fn census_draw(&mut self) {
         let pipe = self.rec.cur_pipeline;
-        let Some(g) = self.pipelines.get(&pipe).and_then(|p| p.graphics.as_deref()) else {
+        let Some(g) = self.pipes.pipelines.get(&pipe).and_then(|p| p.graphics.as_deref()) else {
             return;
         };
         let (count, rt_formats, host_rt_formats, depth_format, host_depth_format) =
@@ -47,7 +47,7 @@ impl VulkanBackend {
     /// A copy writes `dst`: the first GPU write into a texture filled from title memory (boxon-gpu-vk
     /// list.rs:1122-1150 writes zeros first, `texture::zeros`; vkback keeps the title's bytes).
     pub(crate) fn census_copy_dst(&mut self, dst: u64) {
-        if self.texw.watched(dst) {
+        if self.res.texw.watched(dst) {
             self.note("census: first GPU copy into a texture filled from title memory", || format!("{dst:#x}"));
         }
     }

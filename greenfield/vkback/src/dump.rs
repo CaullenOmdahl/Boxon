@@ -26,6 +26,7 @@ impl VulkanBackend {
             })
             .collect();
         let picked: Vec<u64> = self
+            .res
             .images
             .iter()
             .filter(|(_, i)| want.iter().any(|(w, h, f)| i.desc.width as u32 == *w && i.desc.height == *h && format!("{:?}", i.fmt) == *f))
@@ -33,7 +34,7 @@ impl VulkanBackend {
             .collect();
         let mut out = vec![format!("vkback live: dump of {} images for {} descriptions", picked.len(), want.len())];
         let sizes: Vec<u64> = spec.lines().filter_map(|l| l.trim().strip_prefix("buffer ")?.trim().parse().ok()).collect();
-        let bufs: Vec<(u64, u64, u64)> = self.buffers.iter().filter(|(_, v)| sizes.contains(&v.1)).map(|(&id, &(base, size))| (id, base, size)).collect();
+        let bufs: Vec<(u64, u64, u64)> = self.res.buffers.iter().filter(|(_, v)| sizes.contains(&v.1)).map(|(&id, &(base, size))| (id, base, size)).collect();
         let ranges: Vec<(u64, u64, u64)> = spec
             .lines()
             .filter_map(|l| {
@@ -57,7 +58,7 @@ impl VulkanBackend {
             out.push(format!("  dump buffer {id:#x} at {addr:#x}: {size} B, {nonzero} non-zero words, {unreadable} B unreadable -> {path}"));
         }
         for id in picked {
-            let img = self.images[&id];
+            let img = self.res.images[&id];
             let aspects: &[(vk::ImageAspectFlags, &str, u64)] = match img.fmt {
                 vk::Format::D16_UNORM_S8_UINT => &[(vk::ImageAspectFlags::DEPTH, "depth", 2), (vk::ImageAspectFlags::STENCIL, "stencil", 1)],
                 vk::Format::D32_SFLOAT_S8_UINT => &[(vk::ImageAspectFlags::DEPTH, "depth", 4), (vk::ImageAspectFlags::STENCIL, "stencil", 1)],
@@ -199,7 +200,7 @@ impl VulkanBackend {
         let mut seen = std::collections::BTreeSet::new();
         for (wi, w) in words.iter().copied().enumerate().filter(|&(_, w)| w != 0 && w < (1 << 26)) {
             for k in w / 32..w / 32 + 64 {
-                let Some(d) = self.slot_dbg.get(&k).cloned() else { continue };
+                let Some(d) = self.desc.slot_dbg.get(&k).cloned() else { continue };
                 if !seen.insert(k) {
                     continue;
                 }
@@ -225,9 +226,9 @@ impl VulkanBackend {
                 }
                 // Evictable textures by `slot_img`, committed ones by the view's own resource id.
                 let named = d.strip_prefix("Shader { resource: ").and_then(|r| r.split(',').next()?.parse::<u64>().ok());
-                let id = self.slot_img.get(k as usize).copied().filter(|&i| i != 0).or(named).unwrap_or(0);
-                if let Some(img) = (id != 0).then(|| self.images.get(&id).copied()).flatten() {
-                    let placed = self.placed_keys.get(&id).map(|p| p.0);
+                let id = self.res.slot_img.get(k as usize).copied().filter(|&i| i != 0).or(named).unwrap_or(0);
+                if let Some(img) = (id != 0).then(|| self.res.images.get(&id).copied()).flatten() {
+                    let placed = self.res.placed_keys.get(&id).map(|p| p.0);
                     eprintln!("[save]   image {id:#x} {}x{} {:?} mips {} base {} layers {} placed at {placed:x?}", img.desc.width, img.desc.height, img.fmt, img.mips, img.base, img.layers);
                     if !img.depth {
                         let (iw, ih) = (img.desc.width as u32, img.desc.height.max(1));

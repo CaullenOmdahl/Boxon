@@ -148,7 +148,7 @@ impl VulkanBackend {
         // (image id, point, vk image, x0, y0, w, h, fmt as decoded, bpp, buffer offset, aspect)
         let mut regions = vec![];
         let mut off = 0u64;
-        for (&id, i) in self.images.iter() {
+        for (&id, i) in self.res.images.iter() {
             if i.desc.flags & 7 == 0 || i.desc.dimension != 3 || i.desc.samples > 1 || i.base != 0 {
                 continue;
             }
@@ -229,7 +229,7 @@ impl VulkanBackend {
                     let _ = writeln!(p.out, "pipe {pipe:#x} {}", self.pipeline_desc(pipe));
                 }
             }
-            let i = &self.images[&id];
+            let i = &self.res.images[&id];
             let (w, h) = (i.desc.width as u32, i.desc.height.max(1));
             let mut line = format!("op {} {label} | p{k} img {id:#x} {w}x{h} {:?} at {x0},{y0} {rw}x{rh}", p.ops, i.fmt);
             let texels: Vec<Option<Vec<f32>>> = bytes.chunks_exact(bpp as usize).map(|t| decode(fmt, t)).collect();

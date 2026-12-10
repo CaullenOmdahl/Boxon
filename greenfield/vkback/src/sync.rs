@@ -136,19 +136,19 @@ impl VulkanBackend {
     fn emit_narrow_barrier(&mut self, cb: vk::CommandBuffer, b: vk::MemoryBarrier2<'_>) {
         let arr = [b];
         unsafe { self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&arr)) };
-        self.sync_stats.barriers += 1;
-        self.sync_stats.narrow_barriers += 1;
+        self.sync.sync_stats.barriers += 1;
+        self.sync.sync_stats.narrow_barriers += 1;
     }
 
     /// A barrier from everything recorded since the last one to every later command.
     pub(crate) fn barrier_since(&mut self, cb: vk::CommandBuffer) {
-        let (b, is_narrow) = self.sync_stats.pending.step_all(&mut self.since);
+        let (b, is_narrow) = self.sync.sync_stats.pending.step_all(&mut self.sync.since);
         if is_narrow {
-            self.sync_stats.narrow_barriers += 1;
+            self.sync.sync_stats.narrow_barriers += 1;
         }
         let arr = [b];
         unsafe { self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&arr)) };
-        self.sync_stats.barriers += 1;
+        self.sync.sync_stats.barriers += 1;
     }
 
     /// Precise sync. Descriptor writes are hoisted to the start of the current epoch (one copy batch,
@@ -157,24 +157,24 @@ impl VulkanBackend {
     /// required for UAV and state hazards), around copies, after internal writes, and between two
     /// draws/clears on the same image (which D3D12 orders by itself).
     pub(crate) fn pre_op_precise(&mut self, cb: vk::CommandBuffer, class: &'static str) -> vk::CommandBuffer {
-        self.sync_stats.ops += 1;
+        self.sync.sync_stats.ops += 1;
         let mut cb = cb;
         let is_copy = class == "op: copy";
-        if is_copy && !self.need_barrier && !self.after_barrier {
-            self.sync_stats.copy_barriers += 1;
+        if is_copy && !self.sync.need_barrier && !self.sync.after_barrier {
+            self.sync.sync_stats.copy_barriers += 1;
         }
-        if is_copy || std::mem::take(&mut self.after_barrier) {
-            self.need_barrier = true;
+        if is_copy || std::mem::take(&mut self.sync.after_barrier) {
+            self.sync.need_barrier = true;
         }
         // A barrier point (or a descriptor conflict) starts a new epoch; its prologue holds the barrier,
         // the epoch's descriptor copies and its indirect-argument clamps.
-        if self.conflict || self.need_barrier {
-            if self.conflict && !self.need_barrier {
-                self.sync_stats.conflict_epochs += 1;
+        if self.sync.conflict || self.sync.need_barrier {
+            if self.sync.conflict && !self.sync.need_barrier {
+                self.sync.sync_stats.conflict_epochs += 1;
             }
-            self.conflict = false;
+            self.sync.conflict = false;
             self.end_pass(cb);
-            if self.direct && self.pending.is_empty() {
+            if self.sync.direct && self.desc.pending.is_empty() {
                 // Nothing to hoist: the barrier goes in line, in the same command buffer.
                 self.inline_epoch(cb, class);
             } else {
@@ -186,14 +186,14 @@ impl VulkanBackend {
         // draw/dispatch; route it to `step_to_cs` (just like `"op: dispatch"`) rather than
         // falling into `_` (`ALL_COMMANDS` + `end_pass()`).
         match class {
-            "op: dispatch" | crate::INDIRECT_CLASS if !self.sync_stats.pending.to_cs.0.is_empty() => {
-                b = self.sync_stats.pending.step_to_cs(&mut self.since);
+            "op: dispatch" | crate::INDIRECT_CLASS if !self.sync.sync_stats.pending.to_cs.0.is_empty() => {
+                b = self.sync.sync_stats.pending.step_to_cs(&mut self.sync.since);
             }
-            "op: draw" if !self.sync_stats.pending.to_gfx.0.is_empty() => {
-                b = self.sync_stats.pending.step_to_gfx(&mut self.since);
+            "op: draw" if !self.sync.sync_stats.pending.to_gfx.0.is_empty() => {
+                b = self.sync.sync_stats.pending.step_to_gfx(&mut self.sync.since);
             }
             "op: dispatch" | "op: draw" | crate::INDIRECT_CLASS => {}
-            _ if self.sync_stats.pending.any() => {
+            _ if self.sync.sync_stats.pending.any() => {
                 self.end_pass(cb);
                 self.barrier_since(cb);
             }
@@ -203,19 +203,19 @@ impl VulkanBackend {
             self.end_pass(cb);
             self.emit_narrow_barrier(cb, bar);
         }
-        if !self.pending.is_empty() {
-            let total: u64 = self.pending.iter().map(|w| u64::from(w.len)).sum();
-            if self.stage_head + total > STAGE_SIZE {
+        if !self.desc.pending.is_empty() {
+            let total: u64 = self.desc.pending.iter().map(|w| u64::from(w.len)).sum();
+            if self.desc.stage_head + total > STAGE_SIZE {
                 self.note("descriptor staging ring overflow (writes dropped)", || format!("{total} bytes"));
-                self.pending.clear();
+                self.desc.pending.clear();
             }
-            for w in std::mem::take(&mut self.pending) {
-                let at = self.stage_head;
-                unsafe { std::ptr::copy_nonoverlapping(w.data.as_ptr(), self.stage.ptr.add(at as usize), w.len as usize) };
-                self.stage_head += u64::from(w.len);
-                match self.epoch_copies.last_mut() {
+            for w in std::mem::take(&mut self.desc.pending) {
+                let at = self.desc.stage_head;
+                unsafe { std::ptr::copy_nonoverlapping(w.data.as_ptr(), self.desc.stage.ptr.add(at as usize), w.len as usize) };
+                self.desc.stage_head += u64::from(w.len);
+                match self.sync.epoch_copies.last_mut() {
                     Some((b, l)) if *b == w.buf && l.src_offset + l.size == at && l.dst_offset + l.size == w.off => l.size += u64::from(w.len),
-                    _ => self.epoch_copies.push((w.buf, vk::BufferCopy { src_offset: at, dst_offset: w.off, size: u64::from(w.len) })),
+                    _ => self.sync.epoch_copies.push((w.buf, vk::BufferCopy { src_offset: at, dst_offset: w.off, size: u64::from(w.len) })),
                 }
             }
         }
@@ -231,7 +231,7 @@ impl VulkanBackend {
                 }
             }
             "op: clear" => {
-                if let Some(a) = self.clear_att.take() {
+                if let Some(a) = self.sync.clear_att.take() {
                     atts[0] = a;
                     n_atts = 1;
                 }
@@ -242,10 +242,10 @@ impl VulkanBackend {
         let continuing = class == "op: draw" && self.same_pass();
         if continuing {
             // Same pass: Vulkan keeps primitive order for attachment writes, as D3D12 does.
-            self.sync_stats.merged_draws += 1;
-        } else if atts.iter().any(|a| self.att_written.contains(a)) {
-            self.sync_stats.attachment_barriers += 1;
-            self.att_written.clear();
+            self.sync.sync_stats.merged_draws += 1;
+        } else if atts.iter().any(|a| self.sync.att_written.contains(a)) {
+            self.sync.sync_stats.attachment_barriers += 1;
+            self.sync.att_written.clear();
             self.end_pass(cb);
             // Attachment to attachment (draws, clears): only the graphics/transfer stages.
             let st = vk::PipelineStageFlags2::ALL_GRAPHICS | vk::PipelineStageFlags2::ALL_TRANSFER;
@@ -255,18 +255,18 @@ impl VulkanBackend {
                 .dst_stage_mask(st)
                 .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
             unsafe { self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&b)) };
-            self.sync_stats.barriers += 1;
+            self.sync.sync_stats.barriers += 1;
         }
-        self.att_written.extend(atts.iter().copied());
+        self.sync.att_written.extend(atts.iter().copied());
         let (st, acc) = Self::class_scope(class);
-        self.since.0 |= st;
-        self.since.1 |= acc;
-        self.body_ops += 1;
+        self.sync.since.0 |= st;
+        self.sync.since.1 |= acc;
+        self.sync.body_ops += 1;
         if is_copy {
-            self.after_barrier = true;
+            self.sync.after_barrier = true;
         }
         // Drained, not taken: both sets keep their capacity from op to op.
-        self.epoch_reads.extend(self.cur_reads.drain());
+        self.sync.epoch_reads.extend(self.sync.cur_reads.drain());
         cb
     }
 
@@ -274,27 +274,27 @@ impl VulkanBackend {
     /// against everything recorded since the last one, in line).
     pub(crate) fn inline_epoch(&mut self, cb: vk::CommandBuffer, class: &str) {
         self.close_clamps();
-        self.sync_stats.epochs += 1;
+        self.sync.sync_stats.epochs += 1;
         match class {
             "op: dispatch" | crate::INDIRECT_CLASS => {
-                if let Some(b) = self.sync_stats.pending.step_to_cs(&mut self.since) {
+                if let Some(b) = self.sync.sync_stats.pending.step_to_cs(&mut self.sync.since) {
                     self.emit_narrow_barrier(cb, b);
                 }
             }
             "op: draw" => {
-                if let Some(b) = self.sync_stats.pending.step_to_gfx(&mut self.since) {
+                if let Some(b) = self.sync.sync_stats.pending.step_to_gfx(&mut self.sync.since) {
                     self.emit_narrow_barrier(cb, b);
                 }
             }
-            _ if !self.since.0.is_empty() || self.sync_stats.pending.any() => {
+            _ if !self.sync.since.0.is_empty() || self.sync.sync_stats.pending.any() => {
                 self.barrier_since(cb);
             }
             _ => {}
         }
-        self.epoch_reads.clear();
-        self.att_written.clear();
-        self.need_barrier = false;
-        self.body_ops = 0;
+        self.sync.epoch_reads.clear();
+        self.sync.att_written.clear();
+        self.sync.need_barrier = false;
+        self.sync.body_ops = 0;
     }
 
     /// Precise: closes the epoch of `body` (its prologue: barrier, descriptor copies, barrier; then
@@ -302,21 +302,21 @@ impl VulkanBackend {
     pub(crate) fn flush_epoch(&mut self, body: vk::CommandBuffer) -> vk::CommandBuffer {
         self.close_epoch(body);
         let cb = self.vk.new_cb();
-        self.bound.0 = vk::CommandBuffer::null();
-        self.cb = Some(cb);
+        self.sync.bound.0 = vk::CommandBuffer::null();
+        self.sync.cb = Some(cb);
         self.ts(cb);
-        self.cb_gen += 1;
+        self.sync.cb_gen += 1;
         self.mark(cb, "other (list start, non-op commands)");
         cb
     }
 
     pub(crate) fn close_epoch(&mut self, body: vk::CommandBuffer) {
         self.close_clamps();
-        self.sync_stats.epochs += 1;
+        self.sync.sync_stats.epochs += 1;
         self.end_pass(body);
-        let copies = std::mem::take(&mut self.epoch_copies);
-        let clamps = std::mem::take(&mut self.epoch_clamps);
-        let body_ops = std::mem::take(&mut self.body_ops);
+        let copies = std::mem::take(&mut self.sync.epoch_copies);
+        let clamps = std::mem::take(&mut self.sync.epoch_clamps);
+        let body_ops = std::mem::take(&mut self.sync.body_ops);
         unsafe {
             self.mark(body, "end");
             self.ts(body);
@@ -324,15 +324,15 @@ impl VulkanBackend {
             // An empty epoch with nothing to copy or clamp needs no prologue: the next one's barrier
             // covers everything recorded since the last barrier (`since`).
             if body_ops == 0 && copies.is_empty() && clamps.is_empty() {
-                self.sync_stats.skipped_prologues += 1;
-                self.ended.push(body);
+                self.sync.sync_stats.skipped_prologues += 1;
+                self.sync.ended.push(body);
             } else {
                 let pro = self.vk.new_cb();
                 self.ts(pro);
-                self.cb_gen += 1;
+                self.sync.cb_gen += 1;
                 self.mark(pro, "sync: epoch prologue (barriers, descriptor copies, clamps)");
                 // Prologue k runs after body k-1: order it (and earlier unsynchronised work) first.
-                let ran = !self.since.0.is_empty() || self.sync_stats.pending.any();
+                let ran = !self.sync.since.0.is_empty() || self.sync.sync_stats.pending.any();
                 if ran {
                     self.barrier_since(pro);
                 }
@@ -345,36 +345,36 @@ impl VulkanBackend {
                         }
                     }
                     for (buf, regions) in by_buf {
-                        self.vk.cmd_copy_buffer(pro, self.stage.buf, buf, &regions);
-                        self.since.0 |= vk::PipelineStageFlags2::COPY;
-                        self.since.1 |= vk::AccessFlags2::TRANSFER_WRITE;
+                        self.vk.cmd_copy_buffer(pro, self.desc.stage.buf, buf, &regions);
+                        self.sync.since.0 |= vk::PipelineStageFlags2::COPY;
+                        self.sync.since.1 |= vk::AccessFlags2::TRANSFER_WRITE;
                     }
                     if !clamps.is_empty() {
-                        self.vk.cmd_bind_pipeline(pro, vk::PipelineBindPoint::COMPUTE, self.clamp.0);
+                        self.vk.cmd_bind_pipeline(pro, vk::PipelineBindPoint::COMPUTE, self.pipes.clamp.0);
                         for pc in &clamps {
-                            self.vk.cmd_push_constants(pro, self.clamp.1, vk::ShaderStageFlags::COMPUTE, 0, pc);
+                            self.vk.cmd_push_constants(pro, self.pipes.clamp.1, vk::ShaderStageFlags::COMPUTE, 0, pc);
                             self.vk.cmd_dispatch(pro, 1, 1, 1);
                         }
-                        self.since.0 |= vk::PipelineStageFlags2::COMPUTE_SHADER;
-                        self.since.1 |= vk::AccessFlags2::SHADER_WRITE;
+                        self.sync.since.0 |= vk::PipelineStageFlags2::COMPUTE_SHADER;
+                        self.sync.since.1 |= vk::AccessFlags2::SHADER_WRITE;
                     }
                     self.barrier_since(pro);
                 }
                 self.mark(pro, "end");
                 self.ts(pro);
                 self.vk.end(pro);
-                self.ended.push(pro);
-                self.ended.push(body);
+                self.sync.ended.push(pro);
+                self.sync.ended.push(body);
             }
         }
-        self.epoch_reads.clear();
-        self.att_written.clear();
-        self.need_barrier = false;
+        self.sync.epoch_reads.clear();
+        self.sync.att_written.clear();
+        self.sync.need_barrier = false;
     }
 
     pub(crate) fn pro_uav_overlaps(&self, base: u64, arg_size: u64, count: Option<(u64, u64)>) -> bool {
-        !self.pro_root_uavs.is_empty()
-            && self.pro_root_uavs.iter().any(|&u| {
+        !self.sync.pro_root_uavs.is_empty()
+            && self.sync.pro_root_uavs.iter().any(|&u| {
                 (u >= base && u < base.saturating_add(arg_size)) || count.is_some_and(|(cb, csz)| u >= cb && u < cb.saturating_add(csz))
             })
     }
@@ -383,7 +383,7 @@ impl VulkanBackend {
     /// overlaps the indirect op's argument or count buffer (`overlaps_uav`), ordering subsequent
     /// indirect clamps after a `SHADER_WRITE -> COMPUTE_SHADER` barrier without disturbing carry state.
     pub(crate) fn split_clamp_prologue(&mut self, mut cb: vk::CommandBuffer, overlaps_uav: bool) -> (vk::CommandBuffer, bool) {
-        if overlaps_uav && self.clamp_pro.is_some() && self.epoch_copies.is_empty() {
+        if overlaps_uav && self.sync.clamp_pro.is_some() && self.sync.epoch_copies.is_empty() {
             self.close_clamps();
             self.end_pass(cb);
             let b = [vk::MemoryBarrier2::default()
@@ -392,8 +392,8 @@ impl VulkanBackend {
                 .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
                 .dst_access_mask(vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE)];
             unsafe { self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&b)) };
-            self.sync_stats.barriers += 1;
-            cb = self.cb.unwrap_or(cb);
+            self.sync.sync_stats.barriers += 1;
+            cb = self.sync.cb.unwrap_or(cb);
         }
         self.clamp_prologue(cb)
     }
@@ -410,38 +410,38 @@ impl VulkanBackend {
     /// Returns the buffer to record the clamp dispatch into (not `self.cb`) and whether it is `cb`
     /// itself (the in-line fallback: the caller then orders the clamp before the op with a barrier).
     pub(crate) fn clamp_prologue(&mut self, cb: vk::CommandBuffer) -> (vk::CommandBuffer, bool) {
-        if let Some(p) = self.clamp_pro {
+        if let Some(p) = self.sync.clamp_pro {
             return (p, false);
         }
         unsafe {
-            if !self.epoch_copies.is_empty() {
+            if !self.sync.epoch_copies.is_empty() {
                 // Deliberate fallback: this epoch's descriptor copies go before `cb` (close_epoch),
                 // so a prologue after part of it would split the epoch from its copies. Direct mode
                 // stages copies only for buffers without a CPU mapping (`queue_write`); counted.
                 self.note("ExecuteIndirect clamp in line (the epoch has staged descriptor copies)", String::new);
                 self.end_pass(cb);
-                self.vk.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.clamp.0);
-                self.bound.0 = vk::CommandBuffer::null();
+                self.vk.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipes.clamp.0);
+                self.sync.bound.0 = vk::CommandBuffer::null();
                 return (cb, true);
             }
             self.end_pass(cb);
             self.mark(cb, "end");
             self.ts(cb);
             self.vk.end(cb);
-            self.ended.push(cb);
+            self.sync.ended.push(cb);
             let pro = self.vk.new_cb();
-            self.vk.cmd_bind_pipeline(pro, vk::PipelineBindPoint::COMPUTE, self.clamp.0);
+            self.vk.cmd_bind_pipeline(pro, vk::PipelineBindPoint::COMPUTE, self.pipes.clamp.0);
             // Its place in submission order is taken now; it is ended before the list is.
-            self.ended.push(pro);
+            self.sync.ended.push(pro);
             let body = self.vk.new_cb();
-            self.bound.0 = vk::CommandBuffer::null();
-            self.cb = Some(body);
+            self.sync.bound.0 = vk::CommandBuffer::null();
+            self.sync.cb = Some(body);
             self.ts(body);
-            self.cb_gen += 1;
+            self.sync.cb_gen += 1;
             self.mark(body, "other (list start, non-op commands)");
-            self.clamp_pro = Some(pro);
-            self.pro_root_uavs.clear();
-            self.sync_stats.clamp_prologues += 1;
+            self.sync.clamp_pro = Some(pro);
+            self.sync.pro_root_uavs.clear();
+            self.sync.sync_stats.clamp_prologues += 1;
             (pro, false)
         }
     }
@@ -462,23 +462,23 @@ impl VulkanBackend {
             self.mark(cb, "end");
             self.ts(cb);
             self.vk.end(cb);
-            self.ended.push(cb);
+            self.sync.ended.push(cb);
             let check = self.vk.new_cb();
             // Everything before it (the epoch's writes) done and visible to its reads.
             self.barrier_all(check);
-            self.vk.cmd_bind_pipeline(check, vk::PipelineBindPoint::COMPUTE, self.clamp.0);
-            self.vk.cmd_push_constants(check, self.clamp.1, vk::ShaderStageFlags::COMPUTE, 0, &v);
+            self.vk.cmd_bind_pipeline(check, vk::PipelineBindPoint::COMPUTE, self.pipes.clamp.0);
+            self.vk.cmd_push_constants(check, self.pipes.clamp.1, vk::ShaderStageFlags::COMPUTE, 0, &v);
             self.vk.cmd_dispatch(check, 1, 1, 1);
             self.vk.end(check);
-            self.ended.push(check);
+            self.sync.ended.push(check);
             let body = self.vk.new_cb();
-            self.bound.0 = vk::CommandBuffer::null();
-            self.cb = Some(body);
+            self.sync.bound.0 = vk::CommandBuffer::null();
+            self.sync.cb = Some(body);
             self.ts(body);
-            self.cb_gen += 1;
+            self.sync.cb_gen += 1;
             self.mark(body, "other (list start, non-op commands)");
         }
-        self.sync_stats.clamp_verifies += 1;
+        self.sync.sync_stats.clamp_verifies += 1;
     }
 
     /// Queues an indirect clamp into the open clamp prologue (batched at `close_clamps`), or runs it
@@ -486,57 +486,57 @@ impl VulkanBackend {
     pub(crate) fn record_clamp(&mut self, pro: vk::CommandBuffer, inline: bool, pc: &[u8; 32]) {
         if inline {
             unsafe {
-                self.vk.cmd_push_constants(pro, self.clamp.1, vk::ShaderStageFlags::COMPUTE, 0, pc);
+                self.vk.cmd_push_constants(pro, self.pipes.clamp.1, vk::ShaderStageFlags::COMPUTE, 0, pc);
                 self.vk.cmd_dispatch(pro, 1, 1, 1);
             }
             self.clamp_barrier(pro);
         } else {
-            self.epoch_clamps.push(*pc);
+            self.sync.epoch_clamps.push(*pc);
         }
     }
 
     /// Ends the open clamp prologue (at a barrier point or the list's end): one barrier makes its
     /// clamps' writes visible to the indirect reads of the epoch's ops.
     pub(crate) fn close_clamps(&mut self) {
-        let Some(pro) = self.clamp_pro.take() else { return };
-        let n = self.epoch_clamps.len();
+        let Some(pro) = self.sync.clamp_pro.take() else { return };
+        let n = self.sync.epoch_clamps.len();
         if n == 1 {
             unsafe {
-                self.vk.cmd_push_constants(pro, self.clamp.1, vk::ShaderStageFlags::COMPUTE, 0, &self.epoch_clamps[0]);
+                self.vk.cmd_push_constants(pro, self.pipes.clamp.1, vk::ShaderStageFlags::COMPUTE, 0, &self.sync.epoch_clamps[0]);
                 self.vk.cmd_dispatch(pro, 1, 1, 1);
             }
         } else if n > 1 {
             if n as u64 <= crate::SCRATCH_SLOTS {
-                if let Some(s) = self.scratch.as_ref() {
-                    let mut head = self.clamp_tags.job_head;
+                if let Some(s) = self.pipes.scratch.as_ref() {
+                    let mut head = self.pipes.clamp_tags.job_head;
                     if head + n as u64 > crate::SCRATCH_SLOTS {
                         head = 0;
                     }
                     let byte_off = (crate::SCRATCH_SLOTS + head) * 32;
                     unsafe {
-                        std::ptr::copy_nonoverlapping(self.epoch_clamps.as_ptr().cast::<u8>(), s.ptr.add(byte_off as usize), n * 32);
+                        std::ptr::copy_nonoverlapping(self.sync.epoch_clamps.as_ptr().cast::<u8>(), s.ptr.add(byte_off as usize), n * 32);
                     }
-                    self.clamp_tags.job_head = head + n as u64;
+                    self.pipes.clamp_tags.job_head = head + n as u64;
                     let mut pc = [0u8; 32];
                     pc[..8].copy_from_slice(&(s.addr + byte_off).to_le_bytes());
                     pc[16..20].copy_from_slice(&32u32.to_le_bytes());
                     pc[20..24].copy_from_slice(&(n as u32).to_le_bytes());
                     unsafe {
-                        self.vk.cmd_push_constants(pro, self.clamp.1, vk::ShaderStageFlags::COMPUTE, 0, &pc);
+                        self.vk.cmd_push_constants(pro, self.pipes.clamp.1, vk::ShaderStageFlags::COMPUTE, 0, &pc);
                         self.vk.cmd_dispatch(pro, (n as u32).div_ceil(64), 1, 1);
                     }
                 }
             } else {
-                for pc in &self.epoch_clamps {
+                for pc in &self.sync.epoch_clamps {
                     unsafe {
-                        self.vk.cmd_push_constants(pro, self.clamp.1, vk::ShaderStageFlags::COMPUTE, 0, pc);
+                        self.vk.cmd_push_constants(pro, self.pipes.clamp.1, vk::ShaderStageFlags::COMPUTE, 0, pc);
                         self.vk.cmd_dispatch(pro, 1, 1, 1);
                     }
                 }
             }
         }
-        self.epoch_clamps.clear();
-        self.pro_root_uavs.clear();
+        self.sync.epoch_clamps.clear();
+        self.sync.pro_root_uavs.clear();
         self.clamp_barrier(pro);
         self.vk.end(pro);
     }
@@ -549,7 +549,7 @@ impl VulkanBackend {
             .dst_stage_mask(vk::PipelineStageFlags2::DRAW_INDIRECT)
             .dst_access_mask(vk::AccessFlags2::INDIRECT_COMMAND_READ)];
         unsafe { self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&b)) };
-        self.sync_stats.barriers += 1;
+        self.sync.sync_stats.barriers += 1;
     }
 }
 

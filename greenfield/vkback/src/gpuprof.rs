@@ -55,7 +55,7 @@ impl VulkanBackend {
         }
         let p = &mut self.prof_tags;
         p.pass += 1;
-        let d = |t: &frame::backend::TargetRef| self.images.get(&t.resource).map_or("?".to_string(), |i| format!("{:?}", i.fmt));
+        let d = |t: &frame::backend::TargetRef| self.res.images.get(&t.resource).map_or("?".to_string(), |i| format!("{:?}", i.fmt));
         let cols: Vec<String> = self.rec.targets.iter().map(d).collect();
         let dep = self.rec.depth_target.as_ref().map(d);
         p.passes.insert(p.pass, format!("render {}x{} color {cols:?} depth {dep:?}", ext.width, ext.height));
@@ -97,7 +97,7 @@ impl VulkanBackend {
         let mut v: Vec<_> = by_pipe.into_iter().collect();
         v.sort_by(|a, b| b.1 .0.total_cmp(&a.1 .0));
         for (p, (us, c)) in v.into_iter().take(8) {
-            let sh: Vec<String> = self.pipelines.get(&p).map(|i| i.shaders.iter().map(|(st, x)| format!("{st} {}", self.cfg.shaders[*x as usize].1)).collect()).unwrap_or_default();
+            let sh: Vec<String> = self.pipes.pipelines.get(&p).map(|i| i.shaders.iter().map(|(st, x)| format!("{st} {}", self.cfg.shaders[*x as usize].1)).collect()).unwrap_or_default();
             out.push(format!("pipeline {p:#x}: {c:>4} dispatches, {:>7.2} ms  {sh:?}", us / 1e3));
         }
         out
@@ -195,13 +195,13 @@ impl VulkanBackend {
         let mut v: Vec<_> = by_pipe.into_iter().collect();
         v.sort_by(|a, b| b.1 .0.total_cmp(&a.1 .0));
         for ((p, k), (us, c, max)) in v.into_iter().take(25) {
-            let sh: Vec<String> = self.pipelines.get(&p).map(|i| i.shaders.iter().map(|(st, x)| format!("{st} {}", self.cfg.shaders.get(*x as usize).map_or("?", |s| s.1.as_str()))).collect()).unwrap_or_default();
+            let sh: Vec<String> = self.pipes.pipelines.get(&p).map(|i| i.shaders.iter().map(|(st, x)| format!("{st} {}", self.cfg.shaders.get(*x as usize).map_or("?", |s| s.1.as_str()))).collect()).unwrap_or_default();
             out.push(format!("gpuprof pipeline {p:#x} {k}: {:.2} ms in {c} ops (longest {:.0} us) {sh:?}", us / 1e3, max));
         }
         // Per pass (render pass instance, or a run of one op kind): list, ops, its top pipelines with
         // their shader hashes (first 8 hex digits), in GPU time order.
         let short = |be: &Self, p: u64| -> String {
-            be.pipelines.get(&p).map(|i| i.shaders.iter().map(|(st, x)| format!("{st} {}", be.cfg.shaders.get(*x as usize).map_or("?", |s| &s.1[..8.min(s.1.len())]))).collect::<Vec<_>>().join("+")).unwrap_or_else(|| "?".into())
+            be.pipes.pipelines.get(&p).map(|i| i.shaders.iter().map(|(st, x)| format!("{st} {}", be.cfg.shaders.get(*x as usize).map_or("?", |s| &s.1[..8.min(s.1.len())]))).collect::<Vec<_>>().join("+")).unwrap_or_else(|| "?".into())
         };
         let mut v: Vec<_> = by_pass.into_iter().collect();
         v.sort_by(|a, b| b.1 .1.total_cmp(&a.1 .1));
@@ -232,7 +232,7 @@ impl VulkanBackend {
             }
             out.push(format!("gpuprof op {i} {kind} {list} {pass} {pipe:#x} {us:.2}"));
             if seen.insert(pipe, ()).is_none() {
-                let sh: Vec<String> = self.pipelines.get(&pipe).map(|p| p.shaders.iter().map(|(st, x)| format!("{st}:{}", self.cfg.shaders.get(*x as usize).map_or("?", |s| s.1.as_str()))).collect()).unwrap_or_default();
+                let sh: Vec<String> = self.pipes.pipelines.get(&pipe).map(|p| p.shaders.iter().map(|(st, x)| format!("{st}:{}", self.cfg.shaders.get(*x as usize).map_or("?", |s| s.1.as_str()))).collect()).unwrap_or_default();
                 out.push(format!("gpuprof pipe {pipe:#x} {}", sh.join(" ")));
             }
         }
@@ -244,7 +244,7 @@ impl VulkanBackend {
         }
         // The indirect ops' arguments as the clamp left them (scratch slots, read after the frame):
         // per pipeline, the ops, the sum and largest of groups (dispatches) or vertices x instances (draws).
-        if let Some(sc) = &self.scratch {
+        if let Some(sc) = &self.pipes.scratch {
             let mut ind: HashMap<(u64, u32), (u64, u64, u64, [u32; 3])> = HashMap::default();
             for &(p, off, code) in &self.prof_indirect {
                 let w: Vec<u32> = (0..5).map(|i| unsafe { std::ptr::read_volatile((sc.ptr.add(off as usize) as *const u32).add(i)) }).collect();
@@ -265,7 +265,7 @@ impl VulkanBackend {
             v.sort_by(|a, b| b.1 .1.cmp(&a.1 .1));
             out.push(format!("gpuprof indirect: {} ops", self.prof_indirect.len()));
             for ((p, code), (n, sum, max, w)) in v.into_iter() {
-                let sh: Vec<String> = self.pipelines.get(&p).map(|i| i.shaders.iter().map(|(st, x)| format!("{st} {}", self.cfg.shaders.get(*x as usize).map_or("?", |s| &s.1[..8.min(s.1.len())]))).collect()).unwrap_or_default();
+                let sh: Vec<String> = self.pipes.pipelines.get(&p).map(|i| i.shaders.iter().map(|(st, x)| format!("{st} {}", self.cfg.shaders.get(*x as usize).map_or("?", |s| &s.1[..8.min(s.1.len())]))).collect()).unwrap_or_default();
                 out.push(format!("gpuprof indirect {p:#x} kind {code}: {n} ops, size sum {sum} largest {max} {w:?} {sh:?}"));
             }
         }

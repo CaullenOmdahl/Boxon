@@ -3,7 +3,7 @@ use super::*;
 
 impl Live {
     pub(super) fn present(&mut self, resources: &[u64]) {
-        self.be.pins.advance_frame();
+        self.be.res.pins.advance_frame();
         let demoted = crate::demote::take_demoted();
         if !demoted.is_empty() {
             self.be.refresh_demoted_texwatch(&demoted);
@@ -38,11 +38,11 @@ impl Live {
                 self.be.pipelines_built(),
                 s.textures_uploaded,
                 s.textures_empty,
-                self.be.refreshed.0,
-                self.be.refreshed.1 >> 20,
+                self.be.res.refreshed.0,
+                self.be.res.refreshed.1 >> 20,
                 s.targets_unresolved,
                 self.be.issues.len(),
-                s.slots_retried, self.be.remade.report()
+                s.slots_retried, self.be.desc.remade.report()
             );
             (self.log)(&line);
             (self.log)(&format!("  profile since the last line: {}", self.be.prof_report()));
@@ -61,7 +61,7 @@ impl Live {
                 (self.log)(&format!("  dedupe check so far: {} reads left out by the PE side, {} would have changed the slot, {} would have touched a depth twin", self.dedupe_check[0], self.dedupe_check[1], self.dedupe_check[2]));
             }
             {
-                let ss = &self.be.sync_stats;
+                let ss = &self.be.sync.sync_stats;
                 (self.log)(&format!("  sync so far: {} ops, {} epochs ({} by descriptor conflicts, {} prologues skipped), {} barriers ({} title, {} attachment), {} indirect clamps in {} prologues ({} checked in line), {} submits; {}", ss.ops, ss.epochs, ss.conflict_epochs, ss.skipped_prologues, ss.barriers, ss.title_barriers, ss.attachment_barriers, ss.clamps, ss.clamp_prologues, ss.clamp_verifies, self.be.submits, self.be.vk.report()));
             }
             (self.log)(&format!(
@@ -70,23 +70,23 @@ impl Live {
                 self.table.shapes.len(),
                 self.table_events[0],
                 self.table_events[1],
-                self.be.gpu_filled,
+                self.be.res.gpu_filled,
                 self.wait_stats.0,
                 self.wait_stats.1,
                 self.value_unreadable.get(),
                 crate::selfread::backing_reads()
             ));
             {
-                let [lin, sw, xor, other, xor_mem] = self.be.tex_tiling;
-                let w = &self.be.texw;
-                (self.log)(&format!("  textures watched {} (writes reported {}, textures marked {}, through another view {}); tiling: linear {lin} (in place {}) swizzled {sw} xor {xor} (from title memory {xor_mem}) other {other}; CPU detile errors {}; GPU fills with byte runs {} ({} runs); pipelines queued {} draws dropped being made {}; placed textures superseded {} filled again from lower levels {}; placed views at 0 {} (target answered {}, targets at 0 {}); images from a level above 0 {} replaced {}; views with a min LOD clamp {}; let go idle {} refused (VRAM budget) {}; refills refused {} (put off though written again {}, filled later {}, waiting now {})", w.len(), w.reports.0, w.reports.1, w.reports.2, self.be.tex_in_place, frame::texture::detile_errors(), self.be.byte_run_fills.0, self.be.byte_run_fills.1, self.be.pipe_stats.0, self.be.pipe_stats.1, self.be.placed_gone, self.be.held_refills, self.be.at_zero.0, self.be.at_zero.1, self.be.at_zero.2, self.be.base_images, self.be.base_replaced, self.be.min_lod_views, self.be.let_go.0, self.be.let_go.1, w.put_off.0, w.put_off.1, w.put_off.2, w.refused_now()));
+                let [lin, sw, xor, other, xor_mem] = self.be.res.tex_tiling;
+                let w = &self.be.res.texw;
+                (self.log)(&format!("  textures watched {} (writes reported {}, textures marked {}, through another view {}); tiling: linear {lin} (in place {}) swizzled {sw} xor {xor} (from title memory {xor_mem}) other {other}; CPU detile errors {}; GPU fills with byte runs {} ({} runs); pipelines queued {} draws dropped being made {}; placed textures superseded {} filled again from lower levels {}; placed views at 0 {} (target answered {}, targets at 0 {}); images from a level above 0 {} replaced {}; views with a min LOD clamp {}; let go idle {} refused (VRAM budget) {}; refills refused {} (put off though written again {}, filled later {}, waiting now {})", w.len(), w.reports.0, w.reports.1, w.reports.2, self.be.res.tex_in_place, frame::texture::detile_errors(), self.be.res.byte_run_fills.0, self.be.res.byte_run_fills.1, self.be.pipes.pipe_stats.0, self.be.pipes.pipe_stats.1, self.be.res.placed_gone, self.be.res.held_refills, self.be.res.at_zero.0, self.be.res.at_zero.1, self.be.res.at_zero.2, self.be.res.base_images, self.be.res.base_replaced, self.be.res.min_lod_views, self.be.res.let_go.0, self.be.res.let_go.1, w.put_off.0, w.put_off.1, w.put_off.2, w.refused_now()));
                 (self.log)(&self.be.life_report());
             }
             (self.log)(&format!("  shaders so far: cache entries unusable and made again {}; {}", crate::shader::cache_remade_report(), crate::xlate::report()));
             (self.log)(&format!("  {}", self.be.cfg.tools.report()));
             (self.log)(&format!("  memory: {}; {}; {}", self.be.mem_report(), self.be.hold_report(), self.be.store_report()));
             self.be.plan_vram_demotion(&mut *self.log);
-            (self.log)(&format!("  pipeline state since the last line: {}", self.be.pstate.report()));
+            (self.log)(&format!("  pipeline state since the last line: {}", self.be.pipes.pstate.report()));
             if let Some(line) = self.be.rtas.telemetry_summary() {
                 (self.log)(&format!("  {line}"));
             }

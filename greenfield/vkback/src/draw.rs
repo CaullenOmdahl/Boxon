@@ -12,15 +12,15 @@ use frame::indirect::IndirectKind;
 
 impl crate::VulkanBackend {
     fn record_pro_root_uavs(&mut self, stage: Stage, trs: &[Translated]) {
-        if self.clamp_pro.is_none() {
+        if self.sync.clamp_pro.is_none() {
             return;
         }
         for tr in trs {
             for (c, slot) in &tr.roots {
                 if *c == 'u' {
                     if let Some(a) = self.rec.root_view(stage, *slot) {
-                        if a != 0 && self.pro_root_uavs.last() != Some(&a) {
-                            self.pro_root_uavs.push(a);
+                        if a != 0 && self.sync.pro_root_uavs.last() != Some(&a) {
+                            self.sync.pro_root_uavs.push(a);
                         }
                     }
                 }
@@ -45,12 +45,12 @@ impl crate::VulkanBackend {
     pub(crate) fn push_one(&mut self, stage: Stage, tr: &Translated, w: &mut [u32]) {
         for (i, (c, slot)) in tr.roots.iter().enumerate() {
             let va = match (*c, *slot) {
-                ('s', 255) => self.strides.as_ref().map(|b| b.addr),
+                ('s', 255) => self.desc.strides.as_ref().map(|b| b.addr),
                 _ => match self.rec.root_view(stage, *slot) {
                     Some(a) => {
                         let d = self.tm.as_ref().and_then(|t| t.device_address(a));
                         if d.is_some() {
-                            self.pins.pin_transient(a, 65536);
+                            self.res.pins.pin_transient(a, 65536);
                             d
                         } else {
                             self.fail("root view over memory that is not committed", || format!("{c}{slot} = {a:#x}"));
@@ -64,7 +64,7 @@ impl crate::VulkanBackend {
                 },
             };
             // A root view with nothing behind it reads/writes a zeroed scratch buffer instead of address 0 (a GPU fault).
-            let va = va.or_else(|| self.zero_buf.as_ref().map(|z| z.addr)).unwrap_or(0);
+            let va = va.or_else(|| self.desc.zero_buf.as_ref().map(|z| z.addr)).unwrap_or(0);
             if va == 0 {
                 let pipe = self.rec.cur_pipeline;
                 self.fail("address 0 handed to the GPU: root view (no zero buffer)", || format!("pipeline {pipe:#x} {c}{slot}"));
@@ -76,7 +76,7 @@ impl crate::VulkanBackend {
             }
         }
         let base = tr.push_base as usize + 2 * tr.roots.len();
-        let origin = self.rec.bound_heaps.iter().filter_map(|i| self.heaps.get(i)).find(|x| x.kind == 0).map(|x| x.view_origin());
+        let origin = self.rec.bound_heaps.iter().filter_map(|i| self.desc.heaps.get(i)).find(|x| x.kind == 0).map(|x| x.view_origin());
         for u in &tr.user_words {
             let v = match u.root {
                 0 => self.rec.root_const(stage, u.slot, u.dword),
@@ -88,15 +88,15 @@ impl crate::VulkanBackend {
                 },
                 r if r >= 6 => match r - 6 {
                     0x100 => {
-                        if self.mem_base == 0 {
+                        if self.desc.mem_base == 0 {
                             let pipe = self.rec.cur_pipeline;
                             self.fail("address 0 handed to the GPU: memory base (user word 0x100)", || format!("pipeline {pipe:#x}"));
                         }
-                        self.mem_base
+                        self.desc.mem_base
                     }
                     k @ (0x101 | 0x102) => {
                         let t = self.rec.root_table(stage, u.slot).unwrap_or(0);
-                        let (a, rt_nulled) = Self::decode_user_view_addr(self.view_addr.get(t + u64::from(u.dword) * 4));
+                        let (a, rt_nulled) = Self::decode_user_view_addr(self.desc.view_addr.get(t + u64::from(u.dword) * 4));
                         // Address 0 handed to a shader: it reads title address 0 (boxon-gpu-vk
                         // `host_word` gives 0 too, and warns).
                         if a == 0 && k == 0x101 {
@@ -110,7 +110,7 @@ impl crate::VulkanBackend {
                         if k == 0x101 { a as u32 } else { (a >> 32) as u32 }
                     }
                     0x103 => 0,
-                    0x106 => self.threads_x,
+                    0x106 => self.pipes.threads_x,
                     k @ (0x104 | 0x105) => {
                         let set = self.rec.root_view(stage, u.slot);
                         let a = set.unwrap_or(0);
@@ -152,7 +152,7 @@ impl crate::VulkanBackend {
 
     fn draw_call_inner(&mut self, call: DrawCall) {
         let call_kind_mesh = matches!(call, DrawCall::Mesh { .. } | DrawCall::Indirect { kind: IndirectKind::DispatchMesh, .. });
-        let Some(cb) = self.cb else { return };
+        let Some(cb) = self.sync.cb else { return };
         let id = self.rec.cur_pipeline;
         if self.skip_listed(id) {
             self.note("pipeline skipped (skip list)", || format!("{id:#x}"));
@@ -163,7 +163,7 @@ impl crate::VulkanBackend {
             return;
         }
         self.census_draw();
-        let built = &self.built[&id];
+        let built = &self.pipes.built[&id];
         let has_root_uav = built.has_root_uav;
         let (trs, pipeline, layout, rect_gs, vb_slots, vb_floats) =
             (built.trs.clone(), built.pipeline, built.layout, built.rect_gs, built.vb_slots.clone(), built.vb_floats);
@@ -188,24 +188,24 @@ impl crate::VulkanBackend {
             }
         }
         let cb = self.pre_op(cb, "op: draw");
-        if self.rec.topology == 17 && !rect_gs && !call_kind_mesh && self.precise && self.sync_stats.pending.any() {
+        if self.rec.topology == 17 && !rect_gs && !call_kind_mesh && self.sync.precise && self.sync.sync_stats.pending.any() {
             self.end_pass(cb);
             self.barrier_since(cb);
         }
         let (words_buf, words_len) = self.push_block(Stage::Graphics, &trs);
         let words = &words_buf[..words_len];
         if self.qstats {
-            eprintln!("[draw push] pipeline {id:#x} words {words:x?} heap start {:#x?}", self.rec.bound_heaps.iter().filter_map(|i| self.heaps.get(i)).map(|x| (x.kind, x.start)).collect::<Vec<_>>());
+            eprintln!("[draw push] pipeline {id:#x} words {words:x?} heap start {:#x?}", self.rec.bound_heaps.iter().filter_map(|i| self.desc.heaps.get(i)).map(|x| (x.kind, x.start)).collect::<Vec<_>>());
         }
         if self.watched(id) {
             self.watch_dump(id, words);
         }
-        let keep = self.precise && !self.qstats;
+        let keep = self.sync.precise && !self.qstats;
         let can_reuse = keep && self.same_pass() && !(self.rec.topology == 17 && !rect_gs);
         let (mut colors, mut ext, mut att_layers, mut depth_att, mut has_stencil) =
             (Vec::new(), vk::Extent2D { width: 0, height: 0 }, u32::MAX, None, false);
         if can_reuse {
-            ext = self.pass_open.as_ref().unwrap().2;
+            ext = self.sync.pass_open.as_ref().unwrap().2;
         } else {
             for i in 0..self.rec.targets.len() {
                 let r = self.rec.targets[i].resource;
@@ -221,7 +221,7 @@ impl crate::VulkanBackend {
             colors.reserve(self.rec.targets.len());
             for i in 0..self.rec.targets.len() {
                 let t = self.rec.targets[i];
-                if !self.images.contains_key(&t.resource) && self.null_target(&t, &mut colors) {
+                if !self.res.images.contains_key(&t.resource) && self.null_target(&t, &mut colors) {
                     continue;
                 }
                 match self.attach_view(&t) {
@@ -249,7 +249,7 @@ impl crate::VulkanBackend {
                     }
                 }
             }
-            has_stencil = self.rec.depth_target.and_then(|t| self.images.get(&t.resource)).is_some_and(|i| fmt::has_stencil(i.fmt));
+            has_stencil = self.rec.depth_target.and_then(|t| self.res.images.get(&t.resource)).is_some_and(|i| fmt::has_stencil(i.fmt));
         }
         let (vp_buf, sc_buf, n_vp) = viewport::rects(&self.rec.viewports, &self.rec.scissors, ext);
         let (vp, sc) = (&vp_buf[..n_vp], &sc_buf[..n_vp]);
@@ -278,28 +278,28 @@ impl crate::VulkanBackend {
                     // fallback below), since it would read another object's bytes (spans review #8).
                     let located = v.and_then(|v| self.span(v.address, need, "rect vertices past their buffer object run").map(|l| (l, v)));
                     if let Some((l, v)) = located.filter(|(l, v)| l.remaining >= need && need <= u64::from(v.size)) {
-                        self.pins.pin_transient(v.address, need);
+                        self.res.pins.pin_transient(v.address, need);
                         let words = v.stride / 4;
                         if words > 0 && words <= 64 && v.stride % 4 == 0 {
-                            let rb = self.rect_buf.as_ref().unwrap().addr;
+                            let rb = self.pipes.rect_buf.as_ref().unwrap().addr;
                             let mut offs = vec![];
                             // A compute pass cannot run inside a render pass (merged passes stay open).
                             self.end_pass(cb);
                             // The bind cache does not know about this compute pipeline.
-                            self.bound.1[1] = vk::Pipeline::null();
-                            self.bound.2[1] = vk::PipelineLayout::null();
+                            self.sync.bound.1[1] = vk::Pipeline::null();
+                            self.sync.bound.2[1] = vk::PipelineLayout::null();
                             unsafe {
-                                self.vk.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.rect.0);
+                                self.vk.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipes.rect.0);
                                 for r in 0..n {
-                                    let off = (self.rect_next % RECT_SLOTS) * RECT_SLOT;
-                                    self.rect_next += 1;
+                                    let off = (self.pipes.rect_next % RECT_SLOTS) * RECT_SLOT;
+                                    self.pipes.rect_next += 1;
                                     let src = l.device_address + (u64::from(start_vertex) + 3 * u64::from(r)) * u64::from(v.stride);
                                     let mut pc = [0u8; 24];
                                     pc[..8].copy_from_slice(&src.to_le_bytes());
                                     pc[8..16].copy_from_slice(&(rb + off).to_le_bytes());
                                     pc[16..20].copy_from_slice(&words.to_le_bytes());
                                     pc[20..24].copy_from_slice(&floats.to_le_bytes());
-                                    self.vk.cmd_push_constants(cb, self.rect.1, vk::ShaderStageFlags::COMPUTE, 0, &pc);
+                                    self.vk.cmd_push_constants(cb, self.pipes.rect.1, vk::ShaderStageFlags::COMPUTE, 0, &pc);
                                     self.vk.cmd_dispatch(cb, 1, 1, 1);
                                     offs.push(off);
                                 }
@@ -331,7 +331,7 @@ impl crate::VulkanBackend {
                 self.vk.cmd_begin_rendering(cb, &ri);
                 self.prof_render_pass(ext);
                 if keep {
-                    self.pass_open = Some((self.rec.targets.clone(), self.rec.depth_target, ext));
+                    self.sync.pass_open = Some((self.rec.targets.clone(), self.rec.depth_target, ext));
                 }
             }
             if self.qstats {
@@ -341,8 +341,8 @@ impl crate::VulkanBackend {
             // The words as bytes, in place (little-endian host).
             let bytes = std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 4);
             self.vk.cmd_push_constants(cb, layout, vk::ShaderStageFlags::ALL, 0, bytes);
-            self.pstate.pipeline = id;
-            self.rec.list_state.record(&self.vk, cb, self.pipelines.get(&id).and_then(|p| p.graphics.as_deref()), topo, call_kind_mesh, &vp, &sc, &mut self.pstate);
+            self.pipes.pstate.pipeline = id;
+            self.rec.list_state.record(&self.vk, cb, self.pipes.pipelines.get(&id).and_then(|p| p.graphics.as_deref()), topo, call_kind_mesh, &vp, &sc, &mut self.pipes.pstate);
             // Before the vertex binds: a pipeline without dynamic strides in between took them (a mesh
             // draw binds no vertex buffers and counts as one).
             self.rec.list_state.set.pipeline(!call_kind_mesh && pipejob::strides_dynamic(vb_slots.len()));
@@ -353,12 +353,12 @@ impl crate::VulkanBackend {
                     let (buf, off, size, stride) = match vv.and_then(|v| self.span(v.address, u64::from(v.size), "vertex buffer past its buffer object run").map(|l| (l, v))) {
                         Some((l, v)) => {
                             let sz = u64::from(v.size).min(l.remaining);
-                            self.pins.pin_transient(v.address, sz);
+                            self.res.pins.pin_transient(v.address, sz);
                             (l.buffer, l.offset, sz, u64::from(v.stride))
                         }
                         None => {
                             let (a, tl) = (vv.map(|v| v.address), vv.map_or(String::new(), |v| umem::timeline::hole("vertex buffer over no title memory", v.address))); self.fail("vertex buffer over memory that is not committed", || format!("slot {s} {a:x?} {tl}"));
-                            match self.zero_buf.as_ref() {
+                            match self.desc.zero_buf.as_ref() {
                                 Some(z) => (z.buf, 0, z.size, 0),
                                 None => continue,
                             }
@@ -377,10 +377,10 @@ impl crate::VulkanBackend {
                 let iv = self.rec.index_view.and_then(|v| self.span(v.address, u64::from(v.size), "index buffer past its buffer object run").map(|l| (l, v)));
                 match iv {
                     Some((l, v)) => {
-                        self.pins.pin_transient(v.address, u64::from(v.size).min(l.remaining));
+                        self.res.pins.pin_transient(v.address, u64::from(v.size).min(l.remaining));
                         let (ty, isz) = if v.format == 57 { (vk::IndexType::UINT16, 2) } else { (vk::IndexType::UINT32, 4) };
                         let size = u64::from(v.size).min(l.remaining) / isz * isz;
-                        match (self.d.m5.clone(), self.zero_buf.as_ref().map(|z| z.buf)) {
+                        match (self.d.m5.clone(), self.desc.zero_buf.as_ref().map(|z| z.buf)) {
                             (Some(_), _) if size > 0 => if self.rec.list_state.set.index_changed(l.buffer, l.offset, size, ty) { self.vk.cmd_bind_index_buffer2(cb, l.buffer, l.offset, size, ty) },
                             // An empty index view: zero indices, as robust reads of an empty view give.
                             (Some(_), Some(z)) => {
@@ -413,7 +413,7 @@ impl crate::VulkanBackend {
                             self.vk.cmd_draw(cb, 4, instance_count, 0, start_instance);
                         }
                     } else {
-                        let rb = self.rect_buf.as_ref().unwrap().buf;
+                        let rb = self.pipes.rect_buf.as_ref().unwrap().buf;
                         for off in offs {
                             self.rec.list_state.set.forget_vertex(0); self.vk.cmd_bind_vertex_buffers2(cb, 0, &[rb], &[off], Some(&[4 * stride]), Some(&[stride]));
                             self.vk.cmd_draw(cb, 4, instance_count, 0, start_instance);
@@ -440,17 +440,17 @@ impl crate::VulkanBackend {
                 self.vk.cmd_end_rendering(cb);
             }
         }
-        self.dirty = true;
+        self.sync.dirty = true;
         if has_root_uav {
             self.record_pro_root_uavs(Stage::Graphics, &trs);
         }
         self.draws += 1;
         let (p, t) = (self.rec.cur_pipeline, self.touched.len());
-        self.prev_pipe = p;
+        self.pipes.prev_pipe = p;
         self.sync_op(|| format!("draw pipeline {p:#x} targets {t}"));
         // Live: only in the trace frame's per-op mode, where the draw has run by now (`sync_op`).
         let ms_listed = |me: &Self| crate::envc!("VKB_MSDEBUG").is_ok_and(|v| v == "1" || { let d = me.pipeline_desc(p); v.split(',').any(|h| !h.is_empty() && d.contains(h)) });
-        if self.msdebug.is_some() && matches!(call_kind_mesh, true) && !self.lost && !(self.live && self.batch) && ms_listed(self) {
+        if self.msdebug.is_some() && matches!(call_kind_mesh, true) && !self.lost && !(self.live && self.sync.batch) && ms_listed(self) {
             self.msdebug_report(&format!("pipeline {p:#x}"));
         }
         if self.qstats && !self.lost {
@@ -467,13 +467,13 @@ impl crate::VulkanBackend {
     }
 
     pub(crate) fn dispatch_call_inner(&mut self, direct: Option<(u32, u32, u32)>, indirect: Option<(vk::Buffer, u64)>) {
-        let Some(cb) = self.cb else { return };
+        let Some(cb) = self.sync.cb else { return };
         let id = self.rec.cur_pipeline;
         if self.skip_listed(id) {
             self.note("pipeline skipped (skip list)", || format!("{id:#x}"));
             return;
         }
-        if !crate::config_overlay::rt_enabled() && self.builders.contains(&id) {
+        if !crate::config_overlay::rt_enabled() && self.pipes.builders.contains(&id) {
             self.note("rt builder dispatch skipped (BOXON_RT=0)", || format!("{id:#x}"));
             return;
         }
@@ -481,9 +481,9 @@ impl crate::VulkanBackend {
             self.fail("compute pipeline unavailable", || e.to_string());
             return;
         }
-        let built = &self.built[&id];
+        let built = &self.pipes.built[&id];
         let (tr, pipeline, layout) = (built.trs.clone(), built.pipeline, built.layout);
-        if self.builders.contains(&id) {
+        if self.pipes.builders.contains(&id) {
             self.rt_dispatch(id, direct);
         }
         // Counted in threads: whole groups of them, and the program told how many of the last
@@ -495,12 +495,12 @@ impl crate::VulkanBackend {
                 return;
             };
             direct = Some((threads[0].div_ceil(size[0].max(1)), threads[1].div_ceil(size[1].max(1)), threads[2].div_ceil(size[2].max(1))));
-            self.threads_x = threads[0];
+            self.pipes.threads_x = threads[0];
         }
         let cb = self.pre_op(cb, "op: dispatch");
         let (words_buf, words_len) = self.push_block(Stage::Compute, &tr);
         let words = &words_buf[..words_len];
-        self.threads_x = 0;
+        self.pipes.threads_x = 0;
         if self.watched(id) {
             self.watch_dump(id, words);
         }
@@ -515,11 +515,11 @@ impl crate::VulkanBackend {
                 _ => {}
             }
         }
-        self.dirty = true;
+        self.sync.dirty = true;
         self.record_pro_root_uavs(Stage::Compute, &tr);
         self.dispatches += 1;
         let p = self.rec.cur_pipeline;
-        self.prev_pipe = p;
+        self.pipes.prev_pipe = p;
         self.sync_op(|| format!("dispatch pipeline {p:#x} {direct:?}"));
     }
 

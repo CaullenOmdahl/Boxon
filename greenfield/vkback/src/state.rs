@@ -1,0 +1,243 @@
+//! Cohesive domain sub-states of [`crate::VulkanBackend`] (`#188`):
+//! - [`DescriptorState`] (`be.desc`): bindless descriptor buffers (`dbuf0`/`dbuf1`), staging writes,
+//!   heaps, slot occupancy bitsets, `ViewBlobCache`, unaligned buffer `exact` homes, depth twins,
+//!   and slot retry/supersede queues.
+//! - [`ResidencyState`] (`be.res`): `VkImage`/`VkImageView` maps, `Arena` block sub-allocator,
+//!   pre-bound `ImgPool`, placed-texture/render-target VA aliasing, LRU residency tracking, and
+//!   GPU/CPU detile streaming rings (`fill_ring`, `run_ring`, `upload_ring`, `TexWatch`).
+//! - [`SyncState`] (`be.sync`): timeline/submission serials, command-buffer/setup recording queues,
+//!   background `Submitter`, and precise-epoch barrier/indirect-clamp tracking (`SyncStats`).
+//! - [`PipelineState`] (`be.pipes`): compiled `Pipe` map, background `pipejob::Workers`, `GplCache`,
+//!   `VkPipelineCache`, pipeline warm-up state, indirect-dispatch scratch/clamp pipelines, and
+//!   internal compute/graphics helper pipelines (`detile`, `rect`, `writeback`).
+//!
+//! Ownership & Threading: Owned exclusively by [`crate::VulkanBackend`] on the single-threaded
+//! `vkback-live` renderer thread. Parallel list recording (`live/execpar.rs`) and parallel slot
+//! preparation (`live/slotprep.rs`) borrow immutable snapshots (`BackendSnap`, `CachedPlanInput`)
+//! across scoped worker rounds without sharing `&mut` references across threads.
+
+use crate::*;
+
+/// Bindless descriptor-buffer, heap, slot-tracking, sampler, exact-view, and depth-twin state
+/// owned by [`crate::VulkanBackend`] (`be.desc`).
+pub struct DescriptorState {
+    pub(crate) set_layouts: [vk::DescriptorSetLayout; 2],
+    pub(crate) pipe_layout: vk::PipelineLayout,
+    pub(crate) dbx: ash::ext::descriptor_buffer::Device,
+    /// Descriptor sizes per set-0 binding, and the sampler descriptor size.
+    pub(crate) dsz: [u64; 7],
+    /// Pre-built null descriptors for each set-0 binding (`null_fill`).
+    pub(crate) null_blobs: [Blob; 7],
+    pub(crate) sampler_size: u64,
+    pub(crate) boff: Vec<u64>,
+    pub(crate) dbuf0: Buf,
+    pub(crate) dbuf1: Buf,
+    /// Host-visible staging ring for GPU-ordered descriptor and stride-table writes.
+    pub(crate) stage: Buf,
+    pub(crate) stage_head: u64,
+    pub(crate) pending: Vec<PendingWrite>,
+    pub(crate) samplers: Vec<vk::Sampler>,
+    pub(crate) heap_samplers: Vec<vk::Sampler>,
+    /// Heap samplers cached by 13-word decoded description.
+    pub(crate) sampler_cache: HashMap<[u32; 13], (vk::Sampler, Blob)>,
+    pub(crate) sampler_epoch: u64,
+    /// View-identity descriptor blob cache (`#197`).
+    pub(crate) view_cache: viewcache::ViewBlobCache,
+    /// Monotonic invalidation epoch bumped on image/view/target/`held_from`/`partial_min_lod` changes (`#197`).
+    pub(crate) tex_epoch: u64,
+    pub(crate) img_blobs: HashMap<(u32, u64), Blob>,
+    /// Helper-thread descriptor staging queue (`descjob`).
+    pub(crate) aside: std::cell::RefCell<descjob::Aside>,
+    pub(crate) heaps: HashMap<u64, Heap>,
+    /// View heaps' `(start, end, slot_base)` ranges for `slot_index`.
+    pub(crate) view_heaps: Vec<(u64, u64, u32)>,
+    pub(crate) unmapped_view_heaps: Vec<(u64, u64)>,
+    /// Slot address -> guest VA of the buffer view bound there.
+    pub(crate) view_addr: slotcache::Paged<u64>,
+    /// View-heap slot of the first flat view over title memory (`flatviews.rs`; user word `0x100`).
+    pub(crate) mem_base: u32,
+    pub(crate) buffer_views: Vec<vk::BufferView>,
+    /// Root stand-in zeroed buffer and `t255` stride/address table.
+    pub(crate) zero_buf: Option<Buf>,
+    pub(crate) strides: Option<Buf>,
+    pub(crate) stride_owed: Option<u32>,
+    pub(crate) buffer_slots: crate::slotcache::SlotBits,
+    pub(crate) read_hooks: crate::slotcache::SlotBits,
+    pub(crate) image_slots: crate::slotcache::SlotBits,
+    pub(crate) uav_image_slots: crate::slotcache::SlotBits,
+    pub(crate) non_null_slots: crate::slotcache::SlotBits,
+    /// Colour twins of depth textures with unordered access (`depth_twin`).
+    pub(crate) twins: HashMap<(u64, u8), DepthTwin>,
+    pub(crate) twin_slots: HashMap<u32, (u64, u8)>,
+    pub(crate) twin_buf: Option<Buf>,
+    pub twin_copies: u64,
+    /// Copies of buffer views not aligned to 4 bytes (`exact`).
+    pub(crate) exact: exact::Homes,
+    pub(crate) exact_buf: Option<Buf>,
+    pub(crate) exact_back: Vec<(u64, u64, u64, u64)>,
+    pub exact_backs: u64,
+    pub exact_copies: u64,
+    /// True while writing index-picked resync slots rather than draw-table slots.
+    pub index_slots: bool,
+    pub uncache: Vec<u64>,
+    pub retry_slots: Vec<u64>,
+    pub(crate) slot_retry: backoff::Backoff,
+    pub superseded: Vec<u64>,
+    pub remade: remade::Remade,
+    pub(crate) refused_slots: HashSet<u64>,
+    pub(crate) slot_dbg: HashMap<u32, String>,
+}
+
+/// Image/buffer residency, `Arena` sub-allocation, `ImgPool`, placed/target VA aliasing, LRU
+/// eviction, and GPU/CPU detile streaming state owned by [`crate::VulkanBackend`] (`be.res`).
+pub struct ResidencyState {
+    pub(crate) images: HashMap<u64, Img>,
+    /// Objects destroyed once the timeline passes their retirement serial.
+    pub(crate) retired: Vec<(u64, Vec<vk::ImageView>, Option<Img>)>,
+    pub(crate) arena: arena::Arena,
+    pub(crate) arena_of: HashMap<vk::Image, arena::Piece>,
+    /// Pre-bound `(VkImage, arena::Piece, mem_ty)` reuse pool (`#195`).
+    pub(crate) img_pool: imgpool::ImgPool,
+    pub(crate) views: HashMap<ViewKey, vk::ImageView>,
+    pub(crate) views_of: HashMap<vk::Image, Vec<ViewKey>>,
+    pub(crate) attach_cache: HashMap<(ViewKey, u32), vk::ImageView>,
+    pub(crate) attach_of: HashMap<vk::Image, Vec<(ViewKey, u32)>>,
+    pub(crate) nulls: HashMap<(u32, bool), (Img, vk::ImageView)>,
+    pub(crate) target_bytes: std::cell::Cell<(Option<std::time::Instant>, u64, u64)>,
+    pub(crate) buffers: HashMap<u64, (u64, u64)>,
+    pub(crate) pins: pins::DirectBufferPins,
+    pub(crate) gone_ids: HashSet<u64>,
+    pub(crate) placed_ids: HashMap<(u64, [u32; 14]), u64>,
+    pub(crate) placed_next: u64,
+    pub(crate) placed_at: BTreeMap<(u64, u64), u64>,
+    pub(crate) placed_keys: HashMap<u64, (u64, [u32; 14])>,
+    pub(crate) held_from: HashMap<u64, u32>,
+    pub(crate) targets_at: BTreeMap<u64, u64>,
+    pub(crate) target_ids: HashMap<u64, u32>,
+    pub(crate) shown: (Vec<u64>, HashMap<u64, u32>),
+    pub(crate) kept_shown: HashMap<u64, (Vec<vk::ImageView>, Img)>,
+    pub(crate) slot_img: Vec<u64>,
+    pub(crate) img_slots: HashMap<u64, Vec<u32>>,
+    pub(crate) lazy: HashMap<u64, (ResourceDesc, frame::texture::TexKey)>,
+    pub(crate) naming: HashMap<u64, u32>,
+    pub(crate) unnamed: HashMap<u64, (std::time::Instant, u64)>,
+    pub(crate) frame_no: u64,
+    pub(crate) room_at: (std::time::Instant, bool),
+    pub let_go: (u64, u64),
+    pub placed_gone: u64,
+    pub held_refills: u64,
+    pub base_images: u64,
+    pub base_replaced: u64,
+    pub at_zero: (u64, u64, u64),
+    pub min_lod_views: u64,
+    pub(crate) tex: Option<TexProvider>,
+    pub(crate) fill_ring: Option<(Buf, arena::Ring)>,
+    pub(crate) fill_zeros: Option<Buf>,
+    pub(crate) life: srclife::Life,
+    pub(crate) run_ring: Option<(Buf, arena::Ring)>,
+    pub(crate) upload_ring: Option<(Buf, arena::Ring)>,
+    pub cpu_uploads: (u64, u64),
+    pub(crate) runs: fill::RunCaches,
+    pub gpu_filled: u64,
+    pub byte_run_fills: (u64, u64),
+    pub(crate) tex_keys: BTreeMap<u64, (frame::texture::TexKey, u64)>,
+    pub(crate) fill_info: HashMap<u64, std::sync::Arc<frame::texture::TextureInfo>>,
+    pub refreshed: (u64, u64),
+    pub texw: texwatch::TexWatch,
+    pub tex_tiling: [u64; 5],
+    pub tex_in_place: u64,
+    pub(crate) fill_clock: fillgpu::FillClock,
+}
+
+/// Timeline serials, command-buffer/setup queues, background `Submitter`, and precise-epoch
+/// barrier/clamp synchronization state owned by [`crate::VulkanBackend`] (`be.sync`).
+pub struct SyncState {
+    pub(crate) dirty: bool,
+    pub(crate) serial: u64,
+    pub(crate) last_draw_serial: u64,
+    pub(crate) last_shader_ops: (u64, u64, u64),
+    pub(crate) done_serial: u64,
+    pub(crate) async_serial: u64,
+    pub(crate) async_wait_pending: std::cell::Cell<u64>,
+    pub(crate) async_inflight: Vec<(u64, vk::CommandBuffer)>,
+    pub(crate) inflight: Vec<(u64, Vec<vk::CommandBuffer>)>,
+    pub(crate) pool_trimmed: std::time::Instant,
+    pub(crate) cb: Option<vk::CommandBuffer>,
+    pub(crate) ended: Vec<vk::CommandBuffer>,
+    pub(crate) cb_gen: u64,
+    pub(crate) held: std::cell::RefCell<(Vec<vk::CommandBuffer>, u64)>,
+    pub(crate) held_failed: std::cell::Cell<bool>,
+    pub(crate) submitter: Option<Submitter>,
+    pub(crate) setup: Option<vk::CommandBuffer>,
+    pub(crate) setup_ops: u32,
+    pub(crate) setup_temps: Vec<Buf>,
+    pub(crate) setup_fills: Vec<FillWork>,
+    pub(crate) setup_bytes: u64,
+    pub(crate) inflight_temps: Vec<(u64, Vec<Buf>)>,
+    pub(crate) batch: bool,
+    pub(crate) precise: bool,
+    pub(crate) direct: bool,
+    pub(crate) need_barrier: bool,
+    pub(crate) after_barrier: bool,
+    pub(crate) att_written: HashSet<u64>,
+    pub(crate) clear_att: Option<u64>,
+    pub(crate) epoch_reads: fx::FxSet<u64>,
+    pub(crate) cur_reads: fx::FxSet<u64>,
+    pub(crate) conflict: bool,
+    pub(crate) epoch_copies: Vec<(vk::Buffer, vk::BufferCopy)>,
+    pub(crate) epoch_clamps: Vec<[u8; 32]>,
+    pub(crate) clamp_pro: Option<vk::CommandBuffer>,
+    pub(crate) pro_root_uavs: Vec<u64>,
+    pub(crate) since: (vk::PipelineStageFlags2, vk::AccessFlags2),
+    pub(crate) body_ops: u32,
+    pub(crate) pass_open: Option<(Vec<TargetRef>, Option<TargetRef>, vk::Extent2D)>,
+    pub(crate) bound: (vk::CommandBuffer, [vk::Pipeline; 2], [vk::PipelineLayout; 2]),
+    pub sync_stats: SyncStats,
+}
+
+/// Graphics/compute pipeline tables, background compilation workers, `GplCache`, `VkPipelineCache`,
+/// warm-up tracking, indirect-argument scratch/clamp state, and internal helper pipelines owned by
+/// [`crate::VulkanBackend`] (`be.pipes`).
+pub struct PipelineState {
+    pub(crate) pipelines: HashMap<u64, PipelineInfo>,
+    pub(crate) built: HashMap<u64, Pipe>,
+    pub(crate) building: u64,
+    pub(crate) pcache: vk::PipelineCache,
+    pub(crate) pcache_path: Option<PathBuf>,
+    pub(crate) pcache_off: Option<&'static str>,
+    pub(crate) pcache_saved: (std::time::Instant, usize),
+    pub(crate) workers: Option<pipejob::Workers>,
+    pub(crate) gpl: Option<std::sync::Arc<gpl::GplCache>>,
+    pub(crate) making: HashMap<u64, (u64, PartPipe)>,
+    pub(crate) making_n: u64,
+    pub(crate) pipe_failed: HashMap<u64, String>,
+    pub(crate) rect_refused: HashSet<u64>,
+    pub(crate) hold: pipewait::Hold,
+    pub(crate) translating: xlate::Jobs,
+    pub pipe_stats: (u64, u64),
+    pub(crate) builders: HashSet<u64>,
+    pub(crate) skip_pipes: HashSet<String>,
+    pub(crate) prev_pipe: u64,
+    pub(crate) warm: Option<warm::Warm>,
+    pub(crate) warm_started: HashSet<u64>,
+    pub(crate) warm_infos: HashMap<u64, ([u8; 16], PipelineInfo)>,
+    pub(crate) warm_inserted: HashSet<u64>,
+    pub(crate) signatures: HashMap<u64, IndirectKind>,
+    pub(crate) scratch: Option<Buf>,
+    pub(crate) scratch_next: u64,
+    pub(crate) clamp: (vk::Pipeline, vk::PipelineLayout),
+    pub(crate) clamp_rep: Option<dev::Buf>,
+    pub(crate) clamp_tags: clampreport::Tags,
+    pub(crate) flat_past: Option<dev::Buf>,
+    pub(crate) flat_past_seen: u32,
+    pub(crate) flat_past_counts: Vec<u32>,
+    pub(crate) detile: (vk::Pipeline, vk::PipelineLayout),
+    pub(crate) rect: (vk::Pipeline, vk::PipelineLayout),
+    pub(crate) rect_buf: Option<Buf>,
+    pub(crate) rect_next: u64,
+    pub(crate) writeback: (vk::Pipeline, vk::PipelineLayout),
+    pub pstate: pipestate::Counts,
+    pub(crate) last_vb_slots: Vec<u32>,
+    pub(crate) last_vb_floats: u32,
+    pub(crate) threads_x: u32,
+}

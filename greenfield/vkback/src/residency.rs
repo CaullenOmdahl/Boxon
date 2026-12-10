@@ -187,19 +187,19 @@ impl VulkanBackend {
 
     /// `ensure_image`, telling a refusal for want of room from a creation that failed.
     pub(crate) fn ensure_image_or(&mut self, id: u64, force: bool) -> Ensured {
-        if self.images.contains_key(&id) {
+        if self.res.images.contains_key(&id) {
             return Ensured::Made;
         }
-        let Some(&(d, k)) = self.lazy.get(&id) else { return Ensured::NoRoom };
+        let Some(&(d, k)) = self.res.lazy.get(&id) else { return Ensured::NoRoom };
         if !force && self.texture_place() == crate::srclife::Place::None {
             return Ensured::NoRoom;
         }
         match self.make_image(&d, id, Some(k)) {
             Ok(i) => {
-                self.images.insert(id, i);
+                self.res.images.insert(id, i);
                 self.bump_tex_epoch();
-                self.lazy.remove(&id);
-                self.unnamed.insert(id, (std::time::Instant::now(), self.frame_no));
+                self.res.lazy.remove(&id);
+                self.res.unnamed.insert(id, (std::time::Instant::now(), self.res.frame_no));
                 Ensured::Made
             }
             Err(e) => {
@@ -229,23 +229,23 @@ impl VulkanBackend {
         }
         // The bytes of render targets/depth/UAVs (`flags & 7 != 0`) and streamed textures (`flags & 7 == 0`),
         // summed over every image at most once a second (the sum per call was 1.4 % of the renderer, p28).
-        let (targets, streamed) = match self.target_bytes.get() {
+        let (targets, streamed) = match self.res.target_bytes.get() {
             (Some(at), t, s) if at.elapsed() < std::time::Duration::from_secs(1) => (t, s),
             _ => {
                 let (mut t, mut s) = (0u64, 0u64);
-                for i in self.images.values() {
+                for i in self.res.images.values() {
                     if i.desc.flags & 7 != 0 {
                         t += img_bytes(i);
                     } else {
                         s += img_bytes(i);
                     }
                 }
-                self.target_bytes.set((Some(std::time::Instant::now()), t, s));
+                self.res.target_bytes.set((Some(std::time::Instant::now()), t, s));
                 (t, s)
             }
         };
         // Credit all usable free bytes in device-local arena blocks (GTT blocks hold spilled textures).
-        let arena_free = self.arena.free_where(|ty| self.device_local(ty));
+        let arena_free = self.res.arena.free_where(|ty| self.device_local(ty));
         let (phys_ov, og) = compute_over_line(v.heap_usage, v.heap_budget, g.heap_usage, g.heap_budget, targets, arena_free);
         let streaming_cap = u64::from(crate::config_overlay::streaming_budget_mb()) << 20;
         let (ov, eff_budget) = apply_streaming_budget(phys_ov, v.heap_budget, streamed, streaming_cap);
@@ -261,42 +261,42 @@ impl VulkanBackend {
                 .get(ty as usize)
                 .is_some_and(|t| t.property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL))
         };
-        let blks = self.arena.emptyable_pooled_blocks(
-            |blk| self.img_pool.pooled_bytes_in(blk),
+        let blks = self.res.arena.emptyable_pooled_blocks(
+            |blk| self.res.img_pool.pooled_bytes_in(blk),
             high_pressure,
             is_vram,
         );
         for blk in blks {
-            for (image, piece) in self.img_pool.drain_block(blk) {
+            for (image, piece) in self.res.img_pool.drain_block(blk) {
                 unsafe { self.d.dev.destroy_image(image, None); }
-                self.arena.free(piece);
+                self.res.arena.free(piece);
             }
         }
-        self.arena
+        self.res.arena
             .reclaim_empty_under_pressure(&self.d.dev, done, high_pressure, is_vram)
     }
 
     /// Whether textures filled from title memory may be made now (under both lines). Asked at most
     /// every 100 ms.
     pub(crate) fn room_for_textures(&mut self) -> bool {
-        if self.room_at.0.elapsed().as_millis() < 100 {
-            return self.room_at.1;
+        if self.res.room_at.0.elapsed().as_millis() < 100 {
+            return self.res.room_at.1;
         }
         let high_pressure = self.device_local_pressure();
         let completed = self.completed_serial();
         self.reclaim_arena_with_pool(completed, high_pressure);
-        self.life.gtt_room_at = None;
-        let was_room = self.room_at.1;
+        self.res.life.gtt_room_at = None;
+        let was_room = self.res.room_at.1;
         let over = self.over_line();
         let room = over.is_none_or(|(v, g, _)| room_with_hysteresis(was_room, v, g, ROOM_HYSTERESIS));
         let any_place = room || over.is_none_or(|(_, g, _)| g < 0);
         // Room again (in VRAM or GTT): wake refused slots so they can spill or re-enter VRAM (#194).
-        if (room && !was_room) || (any_place && !self.refused_slots.is_empty()) {
-            let refused: Vec<u64> = self.refused_slots.drain().collect();
-            self.uncache.extend_from_slice(&refused);
-            self.retry_slots.extend(refused);
+        if (room && !was_room) || (any_place && !self.desc.refused_slots.is_empty()) {
+            let refused: Vec<u64> = self.desc.refused_slots.drain().collect();
+            self.desc.uncache.extend_from_slice(&refused);
+            self.desc.retry_slots.extend(refused);
         }
-        self.room_at = (std::time::Instant::now(), room);
+        self.res.room_at = (std::time::Instant::now(), room);
         room
     }
 
@@ -327,28 +327,28 @@ impl VulkanBackend {
         self.compact_sparse_arena_block(completed);
         let reclaimed = self.reclaim_arena_with_pool(completed, high_pressure);
         if reclaimed > 0 {
-            self.room_at.0 = std::time::Instant::now() - std::time::Duration::from_secs(1);
-            self.life.gtt_room_at = None;
+            self.res.room_at.0 = std::time::Instant::now() - std::time::Duration::from_secs(1);
+            self.res.life.gtt_room_at = None;
         }
         // #149: Periodically null stale slots pinning destroyed images in `kept_shown`.
-        if !self.kept_shown.is_empty() && self.present_no.is_multiple_of(120) {
+        if !self.res.kept_shown.is_empty() && self.present_no.is_multiple_of(120) {
             self.sweep_kept_shown();
         }
-        if self.unnamed.is_empty() {
+        if self.res.unnamed.is_empty() {
             return;
         }
         let Some((ov, og, budget)) = self.over_line() else { return };
         let pct = (budget / 100) as i64;
         let over = ov.max(og);
-        let streamed_bytes = self.target_bytes.get().2;
+        let streamed_bytes = self.res.target_bytes.get().2;
         let streamed_cap = arena_streamed_cap_bytes_for(budget, high_pressure);
         let over_streamed_cap = streamed_bytes > streamed_cap;
-        let sweep_ms = if self.room_at.1 && !over_streamed_cap { 250u128 } else { 100u128 };
-        if self.life.sweep_at.is_some_and(|t| t.elapsed().as_millis() < sweep_ms) {
+        let sweep_ms = if self.res.room_at.1 && !over_streamed_cap { 250u128 } else { 100u128 };
+        if self.res.life.sweep_at.is_some_and(|t| t.elapsed().as_millis() < sweep_ms) {
             return;
         }
-        self.life.sweep_at = Some(std::time::Instant::now());
-        let soft_cap = over < -2 * pct && (self.unnamed.len() > 2048 || over_streamed_cap);
+        self.res.life.sweep_at = Some(std::time::Instant::now());
+        let soft_cap = over < -2 * pct && (self.res.unnamed.len() > 2048 || over_streamed_cap);
         if (over < -2 * pct || (budget >= (20 << 30) && over < 0)) && !soft_cap {
             self.pf("tex: let go idle (sweep)", t0);
             return;
@@ -372,37 +372,39 @@ impl VulkanBackend {
         };
         let vram_pressure = !soft_cap && ov >= og;
         let mut to_free = if soft_cap {
-            (streamed_bytes.saturating_sub(streamed_cap) as i64).max(if self.unnamed.len() > 2048 { 64 << 20 } else { 0 })
+            (streamed_bytes.saturating_sub(streamed_cap) as i64).max(if self.res.unnamed.len() > 2048 { 64 << 20 } else { 0 })
         } else {
             over + 5 * pct
         };
-        let frame = self.frame_no;
+        let frame = self.res.frame_no;
         let now = std::time::Instant::now();
         // INVARIANT (#194): Prefer evicting idle textures from the least-occupied arena blocks
         // (bucketed to 8 MiB) so `reclaim_empty_under_pressure` empties whole 64 MiB BOs back to
         // RADV instead of scattering holes across dozens of pinned blocks.
-        let mut blk_used = self.arena.block_used_bytes_snapshot();
+        let mut blk_used = self.res.arena.block_used_bytes_snapshot();
         // INVARIANT (#195): Subtract parked pooled bytes (O7) so emptyable pooled blocks are not
         // treated as full (skipping `u64::MAX` tombstones).
         for (blk, used) in blk_used.iter_mut().enumerate() {
             if *used != u64::MAX {
-                *used = used.saturating_sub(self.img_pool.pooled_bytes_in(blk));
+                *used = used.saturating_sub(self.res.img_pool.pooled_bytes_in(blk));
             }
         }
         let mut idle: Vec<(u64, std::time::Instant, u64)> = self
+            .res
             .unnamed
             .iter()
             .filter(|&(id, &(at, f))| {
                 frame.saturating_sub(f) >= 4
                     && now.saturating_duration_since(at).as_millis() >= ms
-                    && (!vram_pressure || !self.images.get(id).is_some_and(|img| self.life.is_gtt(img.image)))
-                    && (!soft_cap || self.images.get(id).is_some_and(|img| self.arena_of.contains_key(&img.image)))
+                    && (!vram_pressure || !self.res.images.get(id).is_some_and(|img| self.res.life.is_gtt(img.image)))
+                    && (!soft_cap || self.res.images.get(id).is_some_and(|img| self.res.arena_of.contains_key(&img.image)))
             })
             .map(|(&id, &(at, _))| {
                 let occ = self
+                    .res
                     .images
                     .get(&id)
-                    .and_then(|img| self.arena_of.get(&img.image))
+                    .and_then(|img| self.res.arena_of.get(&img.image))
                     .and_then(|&(blk, _, _)| blk_used.get(blk).copied())
                     .map_or(u64::MAX, |u| u >> 23);
                 (occ, at, id)
@@ -418,30 +420,30 @@ impl VulkanBackend {
             if to_free <= 0 {
                 break;
             }
-            self.unnamed.remove(&id);
-            if !self.evictable(id) || self.naming.contains_key(&id) {
+            self.res.unnamed.remove(&id);
+            if !self.evictable(id) || self.res.naming.contains_key(&id) {
                 continue;
             }
-            let Some(img) = self.images.remove(&id) else { continue };
+            let Some(img) = self.res.images.remove(&id) else { continue };
             to_free -= img_bytes(&img) as i64;
             let key = self.tex_key_of(id);
-            self.lazy.insert(id, (img.desc, key));
+            self.res.lazy.insert(id, (img.desc, key));
             let views = self.take_views(img.image);
             self.retire_image(img, views, "image let go idle while descriptors show it");
-            if self.texw.watched(id) {
-                self.texw.remove(id);
+            if self.res.texw.watched(id) {
+                self.res.texw.remove(id);
             }
-            self.tex_keys.remove(&id);
-            self.fill_info.remove(&id);
-            self.img_slots.remove(&id);
-            self.let_go.0 += 1;
+            self.res.tex_keys.remove(&id);
+            self.res.fill_info.remove(&id);
+            self.res.img_slots.remove(&id);
+            self.res.let_go.0 += 1;
             evicted = true;
         }
         if evicted {
             self.bump_tex_epoch();
-            self.texw.publish();
-            self.room_at.0 = std::time::Instant::now() - std::time::Duration::from_secs(1);
-            self.life.gtt_room_at = None;
+            self.res.texw.publish();
+            self.res.room_at.0 = std::time::Instant::now() - std::time::Duration::from_secs(1);
+            self.res.life.gtt_room_at = None;
         }
         self.pf("tex: let go idle (sweep)", t0);
     }
@@ -457,8 +459,8 @@ impl VulkanBackend {
         // Of the arena's images: GPU-written ones (render target, depth, UAV: desc flags & 7), count and bytes; the
         // rest are copies of title textures (VRAM breakdown, 2026-11-29).
         let (mut ar_t, mut ar_t_b) = (0u64, 0u64);
-        for i in self.images.values() {
-            if self.arena_of.contains_key(&i.image) {
+        for i in self.res.images.values() {
+            if self.res.arena_of.contains_key(&i.image) {
                 ar += 1;
                 ar_b += approx(i);
                 if i.desc.flags & 7 != 0 {
@@ -467,18 +469,18 @@ impl VulkanBackend {
                 }
             } else { own += 1; own_b += approx(i); }
         }
-        let retired = self.retired.iter().filter(|r| r.2.is_some()).count();
-        let retired_b: u64 = self.retired.iter().filter_map(|r| r.2.as_ref()).map(approx).sum();
-        let (blocks, free) = self.arena.usage();
-        let (v_blk, v_free) = self.arena.usage_where(|ty| self.device_local(ty));
-        let (g_blk, g_free) = self.arena.usage_where(|ty| !self.device_local(ty));
-        let (empty, largest) = self.arena.empty_and_largest();
+        let retired = self.res.retired.iter().filter(|r| r.2.is_some()).count();
+        let retired_b: u64 = self.res.retired.iter().filter_map(|r| r.2.as_ref()).map(approx).sum();
+        let (blocks, free) = self.res.arena.usage();
+        let (v_blk, v_free) = self.res.arena.usage_where(|ty| self.device_local(ty));
+        let (g_blk, g_free) = self.res.arena.usage_where(|ty| !self.device_local(ty));
+        let (empty, largest) = self.res.arena.empty_and_largest();
         let heaps = self.tm.as_ref().map(|t| {
             let (v, g) = (t.m.budget(umem::Kind::Vram), residency::gtt_budget(t));
             format!("; VRAM {}/{} MB, GTT {}/{} MB (use/budget)", v.heap_usage >> 20, v.heap_budget >> 20, g.heap_usage >> 20, g.heap_budget >> 20)
         }).unwrap_or_default();
-        let kept_b: u64 = self.kept_shown.values().map(|(_, i)| approx(i)).sum();
-        let temps: u64 = self.inflight_temps.iter().flat_map(|(_, b)| b.iter()).map(|b| b.size).sum();
+        let kept_b: u64 = self.res.kept_shown.values().map(|(_, i)| approx(i)).sum();
+        let temps: u64 = self.sync.inflight_temps.iter().flat_map(|(_, b)| b.iter()).map(|b| b.size).sum();
         let report = umem::memreport::summary();
         let report = if report.is_empty() { report } else { format!("; device memory by owner: {report}") };
         // Placement census (row 5a, with UMEM_MEMREPORT): placed textures live now by 256 MiB of title address,
@@ -486,8 +488,8 @@ impl VulkanBackend {
         // of the title's view spaces (boxon-hle viewspace.rs).
         let report = if report.is_empty() { report } else {
             let mut by: std::collections::BTreeMap<u64, [u64; 2]> = Default::default();
-            for (&(at, id), &end) in &self.placed_at {
-                let written = self.placed_keys.get(&id).and_then(|(_, w)| {
+            for (&(at, id), &end) in &self.res.placed_at {
+                let written = self.res.placed_keys.get(&id).and_then(|(_, w)| {
                     let b: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
                     frame::d3d::ResourceDesc::parse(&b)
                 }).is_some_and(|d| d.flags & 7 != 0);
@@ -496,9 +498,9 @@ impl VulkanBackend {
             let parts: Vec<String> = by.iter().map(|(b, [w, r])| format!("{:#x}: written {} sampled {}", b << 28, w >> 20, r >> 20)).collect();
             format!("{report}; placed textures by address (MB): {}", parts.join(", "))
         };
-        let (pool_hits, pool_misses, pool_evicted, pool_expired) = self.img_pool.stats();
-        let (pre_hits, pre_made, pre_ready) = self.img_pool.precreator_stats();
-        format!("images own memory {own} (~{} MB), in the arena {ar} (~{} MB; GPU-written {ar_t} ~{} MB, texture copies {} ~{} MB); retired, not freed yet {retired} (~{} MB); img_pool {} (~{} MB, hits {pool_hits} misses {pool_misses} evicted {pool_evicted} expired {pool_expired}; precreated {pre_ready} ready, hits {pre_hits} made {pre_made}); kept for the slots showing them {} (~{} MB); depth twins {}; temporary buffers ~{} MB; arena blocks {blocks} ({} MB free; VRAM {v_blk} blks {} MB free, GTT {g_blk} blks {} MB free; {empty} empty, largest free range {} MB){heaps}; CPU uploads {} ({} MB); copies of views not on 4 bytes: {} held ({} KB), {} made, {} written back{report}", own_b >> 20, ar_b >> 20, ar_t_b >> 20, ar - ar_t, (ar_b - ar_t_b) >> 20, retired_b >> 20, self.img_pool.len(), self.img_pool.total_bytes() >> 20, self.kept_shown.len(), kept_b >> 20, self.twins.len(), temps >> 20, free >> 20, v_free >> 20, g_free >> 20, largest >> 20, self.cpu_uploads.0, self.cpu_uploads.1 >> 20, self.exact.usage().0, self.exact.usage().1 >> 10, self.exact_copies, self.exact_backs)
+        let (pool_hits, pool_misses, pool_evicted, pool_expired) = self.res.img_pool.stats();
+        let (pre_hits, pre_made, pre_ready) = self.res.img_pool.precreator_stats();
+        format!("images own memory {own} (~{} MB), in the arena {ar} (~{} MB; GPU-written {ar_t} ~{} MB, texture copies {} ~{} MB); retired, not freed yet {retired} (~{} MB); img_pool {} (~{} MB, hits {pool_hits} misses {pool_misses} evicted {pool_evicted} expired {pool_expired}; precreated {pre_ready} ready, hits {pre_hits} made {pre_made}); kept for the slots showing them {} (~{} MB); depth twins {}; temporary buffers ~{} MB; arena blocks {blocks} ({} MB free; VRAM {v_blk} blks {} MB free, GTT {g_blk} blks {} MB free; {empty} empty, largest free range {} MB){heaps}; CPU uploads {} ({} MB); copies of views not on 4 bytes: {} held ({} KB), {} made, {} written back{report}", own_b >> 20, ar_b >> 20, ar_t_b >> 20, ar - ar_t, (ar_b - ar_t_b) >> 20, retired_b >> 20, self.res.img_pool.len(), self.res.img_pool.total_bytes() >> 20, self.res.kept_shown.len(), kept_b >> 20, self.desc.twins.len(), temps >> 20, free >> 20, v_free >> 20, g_free >> 20, largest >> 20, self.res.cpu_uploads.0, self.res.cpu_uploads.1 >> 20, self.desc.exact.usage().0, self.desc.exact.usage().1 >> 10, self.desc.exact_copies, self.desc.exact_backs)
     }
 
     /// Gives the command pool's free list back once a second (`retire`).
@@ -511,8 +513,8 @@ impl VulkanBackend {
         // without the trim proves it (vram.md). Once a second: a buffer made fresh costs ~30 us against
         // 0.4 us recycled (cbcost.c), so only the buffers of the next second are made fresh. Every pool
         // call is on the renderer thread (the submission thread only submits), as the trim needs.
-        if self.pool_trimmed.elapsed() >= std::time::Duration::from_millis(1000) {
-            self.pool_trimmed = std::time::Instant::now();
+        if self.sync.pool_trimmed.elapsed() >= std::time::Duration::from_millis(1000) {
+            self.sync.pool_trimmed = std::time::Instant::now();
             // Once a second in the latency trace: the pool's command buffers (made fresh, reused,
             // freed into the pool since the last line; recording, pending, kept, on the free list).
             let st = self.vk.ledger.take_stats();

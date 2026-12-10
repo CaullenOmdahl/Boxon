@@ -3,7 +3,7 @@ use crate::*;
 
 impl VulkanBackend {
     pub fn read_image(&mut self, id: u64) -> Result<(Vec<u8>, ResourceDesc), String> {
-        let img = self.images.get(&id).ok_or("no such image")?;
+        let img = self.res.images.get(&id).ok_or("no such image")?;
         let ext = match img.desc.dimension {
             4 => (img.desc.width as u32, img.desc.height, u32::from(img.desc.depth_or_array)),
             _ => (img.desc.width as u32, img.desc.height.max(1), 1),
@@ -29,7 +29,7 @@ impl VulkanBackend {
 
     /// Stencil plane of a depth/stencil image (mip 0, layer 0), one byte per texel.
     pub fn read_stencil(&mut self, id: u64) -> Result<Vec<u8>, String> {
-        let img = self.images.get(&id).ok_or("no such image")?;
+        let img = self.res.images.get(&id).ok_or("no such image")?;
         if !fmt::has_stencil(img.fmt) {
             return Err("no stencil".into());
         }
