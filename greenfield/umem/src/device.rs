@@ -446,6 +446,7 @@ impl Drop for Memory {
                 pb.pending.clear();
                 pb.pending_ranges.clear();
             }
+            self.open_all_gates();
             self.drop_unsent(); self.set_reader_timeline(vk::Semaphore::null()); self.set_async_reader_timeline(vk::Semaphore::null());
             self.device.device_wait_idle().ok();
             let ids: Vec<u32> = st.chunks.keys().copied().collect();

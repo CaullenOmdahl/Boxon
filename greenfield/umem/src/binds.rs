@@ -85,11 +85,19 @@ pub(crate) struct PendingBinds {
     pub(crate) bind_flushes: u64,
     pub(crate) binds_queued: u64,
     pub(crate) binds_sent: u64,
+    /// A value of `Order::gate` the next prepared flush waits for (0: none, `#235`): a compaction's
+    /// rebinds are queued while its copy still runs and go to the GPU only once the CPU views were
+    /// moved too (`Memory::gate_binds`, `Memory::open_gate`).
+    pub(crate) gate_wait: u64,
 }
 
 pub(crate) struct Order {
     /// Signalled by each flush with its number.
     tl: vk::Semaphore,
+    /// Host-signalled timeline a flush may wait for (`PendingBinds::gate_wait`, `#235`), and the last
+    /// value handed out (`gate_binds`). Signalled from the CPU only (`open_gate`), in value order.
+    gate: vk::Semaphore,
+    gate_next: AtomicU64,
     /// Number of the last flush handed to the sparse queue (its vkQueueBindSparse returned).
     queued: AtomicU64,
     /// Number of the last flush prepared (`prepare`, under the pending lock); `queued <= taken`,
@@ -190,8 +198,18 @@ impl Order {
     pub(crate) fn new(device: &ash::Device) -> Result<Order> {
         let mut tl = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
         let tl = unsafe { device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut tl), None)? };
+        let mut gt = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
+        let gate = match unsafe { device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut gt), None) } {
+            Ok(g) => g,
+            Err(e) => {
+                unsafe { device.destroy_semaphore(tl, None) };
+                return Err(e.into());
+            }
+        };
         Ok(Order {
             tl,
+            gate,
+            gate_next: 0.into(),
             queued: 0.into(),
             taken: 0.into(),
             dirty: false.into(),
@@ -210,7 +228,10 @@ impl Order {
         })
     }
 
-    pub(crate) unsafe fn destroy(&self, device: &ash::Device) { device.destroy_semaphore(self.tl, None); }
+    pub(crate) unsafe fn destroy(&self, device: &ash::Device) {
+        device.destroy_semaphore(self.tl, None);
+        device.destroy_semaphore(self.gate, None);
+    }
 
     /// Binds were queued, or a flush prepared (under the state lock): the sender thread, if there is
     /// one, takes them (`Memory::start_bind_sender`; unpark is a lock-free flag, no wait).
@@ -505,6 +526,37 @@ impl Memory {
         ok
     }
 
+    /// Takes a new value of the host-signalled gate and makes the next prepared flush wait for it
+    /// (`#235`): binds queued from now on reach the GPU only after [`Self::open_gate`] with that value.
+    /// The caller must open it on every path (a flush waiting for a value never signalled hangs the
+    /// sparse queue and every submission after it).
+    pub(crate) fn gate_binds(&self) -> u64 {
+        let o = self.order();
+        let v = o.gate_next.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut pb = crate::lockwait::lock(&o.pending).unwrap();
+        pb.gate_wait = pb.gate_wait.max(v);
+        v
+    }
+
+    /// Signals the gate to `value` (`gate_binds`) unless it is there already. Values are opened in
+    /// order: one compaction batch is in flight at a time (`#235`).
+    pub(crate) fn open_gate(&self, value: u64) {
+        let o = self.order();
+        let now = unsafe { self.device.get_semaphore_counter_value(o.gate) }.unwrap_or(0);
+        if now >= value {
+            return;
+        }
+        let r = unsafe { self.device.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(o.gate).value(value)) };
+        if let Err(e) = r {
+            self.log(&format!("bind gate {value}: vkSignalSemaphore failed ({e})"));
+        }
+    }
+
+    /// Teardown: opens every gate handed out, so no flush waits for one that will never come.
+    pub(crate) fn open_all_gates(&self) {
+        self.open_gate(self.order().gate_next.load(Ordering::Acquire));
+    }
+
     /// Queue a sparse bind (or unbind, `memory == NULL`) of a title range, split at window borders.
     pub(crate) fn queue_bind(&self, st: &mut State, start: usize, len: u64, memory: vk::DeviceMemory, moff: u64, overwrite: bool) -> Result<()> {
         if memory != vk::DeviceMemory::null() && !st.stale.is_empty() {
@@ -617,6 +669,11 @@ impl Memory {
         if n > 1 { waits.push(o.tl); wvals.push(n - 1); }
         if reader != 0 && after > 0 { waits.push(<vk::Semaphore as vk::Handle>::from_raw(reader)); wvals.push(after); }
         if async_reader != 0 && async_after > 0 { waits.push(<vk::Semaphore as vk::Handle>::from_raw(async_reader)); wvals.push(async_after); }
+        // INVARIANT (#235): a gate set before a compaction queued its rebinds is waited by the first flush
+        // prepared after it; every later flush waits for that one (`tl`), so none of those rebinds reaches
+        // the GPU before `open_gate`.
+        let gate = std::mem::take(&mut pb.gate_wait);
+        if gate > 0 { waits.push(o.gate); wvals.push(gate); }
         // Number and outbox change together under `pending`, so the outbox is in number order.
         o.taken.store(n, Ordering::Release);
         o.mark_dirty();
@@ -918,7 +975,7 @@ mod tests {
     }
 
     fn order() -> Order {
-        Order { tl: vk::Semaphore::null(), queued: 0.into(), taken: 0.into(), dirty: false.into(), pending: Mutex::new(PendingBinds::default()), outbox: Mutex::new(VecDeque::new()), graveyard: Mutex::new(Vec::new()), piece_graveyard: Mutex::new(Vec::new()), sending: Mutex::new(()), reader: 0.into(), reader_submitted: 0.into(), async_reader: 0.into(), async_submitted: 0.into(), async_reserved: 0.into(), reader_reserved: 0.into(), sender: Default::default() }
+        Order { tl: vk::Semaphore::null(), gate: vk::Semaphore::null(), gate_next: 0.into(), queued: 0.into(), taken: 0.into(), dirty: false.into(), pending: Mutex::new(PendingBinds::default()), outbox: Mutex::new(VecDeque::new()), graveyard: Mutex::new(Vec::new()), piece_graveyard: Mutex::new(Vec::new()), sending: Mutex::new(()), reader: 0.into(), reader_submitted: 0.into(), async_reader: 0.into(), async_submitted: 0.into(), async_reserved: 0.into(), reader_reserved: 0.into(), sender: Default::default() }
     }
 
     /// The interleaving of a flush on one thread (binds queued, the flush's call, its publish) with a

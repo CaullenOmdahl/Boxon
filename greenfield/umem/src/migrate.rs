@@ -35,8 +35,12 @@
 //!    `map_gen`; and release the `Claim`.
 //!
 //! // INVARIANT (#235): the old slices stay bound and intact from submit to step 6. A GPU write to
-//! them in that window would be lost by the rebind, so a caller that cannot rule out GPU writers
-//! (compaction of live buffers) keeps the renderer parked across both halves.
+//! them in that window would be lost by the rebind. Demotions rule GPU writers out (the planner's
+//! keep-set); compactions (live buffers) do step 6's bookkeeping and binds inside
+//! [`Memory::migrate_submit`] under the caller's renderer pause, with the binds gated on the GPU by
+//! a host-signalled timeline (`Order::gate`) that [`Memory::migrate_complete`] opens only after the
+//! copy's fence and the CPU views' move: every submission after the pause runs behind the rebind,
+//! so neither class needs the renderer parked across the copy's wait.
 
 use crate::lookup::{RecordData, PAGE};
 use crate::os;
@@ -462,7 +466,22 @@ struct Inflight {
     skipped: usize,
     /// The command pool, buffer and fence the copy was submitted with (back to the slot once waited).
     dma: DmaState,
+    /// A compaction rebound at submit (`#235`): its stats, the CPU views still to move, and the gate
+    /// its rebinds wait for on the GPU (opened by `migrate_complete`).
+    early: Option<Early>,
 }
+
+/// What a compaction's GPU-ordered rebind left for `migrate_complete` (`#235`).
+struct Early {
+    stats: MigrateStats,
+    cpu_remaps: Vec<CpuRemap>,
+    gate: u64,
+    /// The rebind stopped part way (the error goes to the caller once the gate is open).
+    failed: Option<Error>,
+}
+
+/// A CPU view to move to its new slice: `(title start, len, new chunk's handle, offset in it, prot)`.
+type CpuRemap = (usize, u64, os::OsHandle, u64, Prot);
 
 impl Memory {
     /// Migrates every mapping inside the batch's ranges in one go (`#235`): plans and claims all of
@@ -507,8 +526,8 @@ impl Memory {
         };
         let submitted = self.submit_batch(batch.to, batch.existing_only, &planned);
         match submitted {
-            Ok(Some((dest_plan, dma))) => Ok(MigrationTicket {
-                inner: Some(Box::new(Inflight {
+            Ok(Some((dest_plan, dma))) => {
+                let mut inflight = Inflight {
                     to: batch.to,
                     claim,
                     plan: planned.plan,
@@ -518,9 +537,31 @@ impl Memory {
                     active: planned.active,
                     skipped: planned.skipped,
                     dma,
-                })),
-                skipped: 0,
-            }),
+                    early: None,
+                };
+                // INVARIANT (#235): a compaction moves live buffers the GPU writes, so it is rebound *now*,
+                // under the caller's renderer pause, with its sparse binds gated on the GPU behind the copy
+                // and the CPU views' move (`gate_binds` / `open_gate` in `migrate_complete`): every later
+                // submission waits for those binds (`bind_wait`), so no GPU write lands in an old slice
+                // after the copy read it, and none lands in a new one before the copy wrote it or while
+                // the title's CPU view still shows the old one. The caller may then end the pause before
+                // the copy's wait, as for demotions.
+                if batch.to == Kind::Vram {
+                    let gate = self.gate_binds();
+                    let (stats, cpu_remaps, failed) = {
+                        let mut st = self.lock_state();
+                        let mut stats = MigrateStats { bytes_migrated: 0, mappings_updated: inflight.plan.len(), cpu_remapped: 0 };
+                        let mut cpu_remaps = Vec::new();
+                        let r = self.rebind_locked(&mut st, inflight.to, &inflight.plan, &inflight.slices, &inflight.pool_targets, &inflight.dest_plan, &mut stats, &mut cpu_remaps);
+                        (stats, cpu_remaps, r.err())
+                    };
+                    // The rebinds go out in a flush now (it waits for the gate on the GPU), so the
+                    // renderer's next `bind_wait` cannot return before them.
+                    self.flush_binds();
+                    inflight.early = Some(Early { stats, cpu_remaps, gate, failed });
+                }
+                Ok(MigrationTicket { inner: Some(Box::new(inflight)), skipped: 0 })
+            }
             other => {
                 // Restore readable/writable protections on frozen CPU mappings before dropping the claim.
                 for pm in &planned.plan {
@@ -543,26 +584,44 @@ impl Memory {
     ///
     /// INVARIANT (#235): between [`Self::migrate_submit`] and this call the GPU may still read the
     /// old slices (they are retired only here, behind the three timelines) but must not write them:
-    /// a write submitted after the copy ran would be lost by the rebind. Callers keep the renderer
-    /// quiescent across both halves for ranges the GPU writes (compaction), and defer only ranges
-    /// no GPU work writes (demotion of placed-texture sources and dead target backings).
+    /// a write submitted after the copy ran would be lost by the rebind. Demotions cover only ranges
+    /// no GPU work writes (placed-texture sources, dead target backings); compactions were rebound at
+    /// submit behind a GPU gate this call opens, so later GPU writes land in the new slices.
     pub fn migrate_complete(&self, ticket: MigrationTicket) -> Result<BatchStats> {
         let Some(inflight) = ticket.inner else {
             return Ok(BatchStats { skipped: ticket.skipped, ..BatchStats::default() });
         };
         let _send = self.send_after();
-        let Inflight { to, claim, plan, slices, pool_targets, dest_plan, active, skipped, dma } = *inflight;
+        let Inflight { to, claim, plan, slices, pool_targets, dest_plan, active, skipped, dma, early } = *inflight;
         // INVARIANT (#235): the one blocking step of a batch; no umem lock is held across it, and the
         // rebind (`commit_batch`) comes only after it, so a rebound range never shows a half-copied slice.
         let t_wait = std::time::Instant::now();
         let waited = unsafe { self.device.wait_for_fences(&[dma.fence], true, u64::MAX) };
         let wait_us = t_wait.elapsed().as_micros() as u64;
-        let res = match waited {
-            Ok(()) => {
+        let res = match (waited, early) {
+            (waited, Some(early)) => {
+                // Rebound at submit: the copy is done (or the device is lost); move the CPU views, retire
+                // the old slices, then let the gated rebinds run.
+                let Early { mut stats, cpu_remaps, gate, failed } = early;
+                let moved = match waited {
+                    Ok(()) => {
+                        self.park_dma(dma);
+                        // A rebind that stopped part way leaves some old slices bound: none is retired (leaked).
+                        self.finish_cpu(&cpu_remaps, if failed.is_none() { &slices } else { &[] }, &mut stats)
+                    }
+                    Err(e) => Err(e.into()),
+                };
+                self.open_gate(gate);
+                match (failed, moved) {
+                    (Some(e), _) | (None, Err(e)) => Err(e),
+                    (None, Ok(())) => Ok(stats),
+                }
+            }
+            (Ok(()), None) => {
                 self.park_dma(dma);
                 self.commit_batch(to, &plan, &slices, &pool_targets, &dest_plan)
             }
-            Err(e) => {
+            (Err(e), None) => {
                 // The copy may still be running: its command pool and fence are leaked (`DmaState` has
                 // no `Drop`), neither reset nor reused.
                 let _ = dma;
@@ -1076,7 +1135,61 @@ impl Memory {
         dest_plan: &HashMap<SliceKey, DestAlloc>,
     ) -> Result<MigrateStats> {
         let mut stats = MigrateStats { bytes_migrated: 0, mappings_updated: plan.len(), cpu_remapped: 0 };
+        let mut cpu_remaps: Vec<CpuRemap> = Vec::new();
         let mut st = self.lock_state();
+        self.rebind_locked(&mut st, to, plan, slices, pool_targets, dest_plan, &mut stats, &mut cpu_remaps)?;
+        for &(at, mlen, ref handle, off, prot) in &cpu_remaps {
+            unsafe { os::map_view(handle, off, mlen, at, prot)? };
+            stats.cpu_remapped += 1;
+        }
+        drop(st);
+
+        // INVARIANT (#235): retire old slices only after overwrite binds + CPU remaps are queued (`O5`),
+        // and only here, after `migrate_complete` waited the copy's fence: never at submit.
+        for &sk in slices {
+            self.bury_piece(sk.chunk, sk.off, sk.len);
+        }
+
+        Ok(stats)
+    }
+
+    /// The second half of a compaction rebound at submit (`#235`): after its copy's fence, moves the
+    /// CPU views under the state lock (the claim still holds the ranges), then retires the old slices
+    /// (`O5`: their rebinds were queued at submit). The caller opens the gate after this.
+    fn finish_cpu(&self, cpu_remaps: &[CpuRemap], slices: &[SliceKey], stats: &mut MigrateStats) -> Result<()> {
+        let st = self.lock_state();
+        let mut res = Ok(());
+        for &(at, mlen, ref handle, off, prot) in cpu_remaps {
+            match unsafe { os::map_view(handle, off, mlen, at, prot) } {
+                Ok(_) => stats.cpu_remapped += 1,
+                Err(e) => {
+                    res = Err(e);
+                    break;
+                }
+            }
+        }
+        drop(st);
+        for &sk in slices {
+            self.bury_piece(sk.chunk, sk.off, sk.len);
+        }
+        res
+    }
+
+    /// The bookkeeping and GPU half of a rebind, under the state lock: extents, pool backing,
+    /// mappings, lookup records, stale ranges and the overwrite binds; the CPU views to move go to
+    /// `cpu_remaps` (`commit_batch` moves them at once, a compaction after its copy).
+    #[allow(clippy::too_many_arguments)]
+    fn rebind_locked(
+        &self,
+        st: &mut State,
+        to: Kind,
+        plan: &[PlannedMap],
+        slices: &[SliceKey],
+        pool_targets: &HashMap<u32, (u64, usize, u64)>,
+        dest_plan: &HashMap<SliceKey, DestAlloc>,
+        stats: &mut MigrateStats,
+        cpu_remaps: &mut Vec<CpuRemap>,
+    ) -> Result<()> {
         for &sk in slices {
             stats.bytes_migrated += sk.len;
             if to != Kind::Vram {
@@ -1115,8 +1228,7 @@ impl Memory {
             }
         }
 
-        // Collect new handles + CPU remap targets before releasing `st` or right under `st` while Claim holds `[start, end)`.
-        let mut cpu_remaps: Vec<(usize, u64, os::OsHandle, u64, Prot)> = Vec::new();
+        // Collect new handles + CPU remap targets under `st` while Claim holds `[start, end)`.
         for pm in plan.iter() {
             let map_slice = if pool_targets.contains_key(&pm.old_chunk) {
                 slices.iter().find(|s| s.chunk == pm.old_chunk).copied().unwrap()
@@ -1167,29 +1279,17 @@ impl Memory {
                     v.chunk_off = base_new_off + (v.chunk_off - map_slice.off);
                 }
             }
-            self.queue_bind(&mut st, pm.start, pm.len, new_mem, new_chunk_off, true)?;
+            self.queue_bind(st, pm.start, pm.len, new_mem, new_chunk_off, true)?;
             if pm.cpu {
                 cpu_remaps.push((pm.start, pm.len, new_handle, new_chunk_off, pm.prot));
             }
         }
         for pm in plan.iter() {
-            self.set_runs_before(&mut st, pm.start);
-            self.set_runs_before(&mut st, pm.start + pm.len as usize);
+            self.set_runs_before(st, pm.start);
+            self.set_runs_before(st, pm.start + pm.len as usize);
         }
         self.map_gen.fetch_add(1, Release);
-        for &(at, mlen, ref handle, off, prot) in &cpu_remaps {
-            unsafe { os::map_view(handle, off, mlen, at, prot)? };
-            stats.cpu_remapped += 1;
-        }
-        drop(st);
-
-        // INVARIANT (#235): retire old slices only after overwrite binds + CPU remaps are queued (`O5`),
-        // and only here, after `migrate_complete` waited the copy's fence: never at submit.
-        for &sk in slices {
-            self.bury_piece(sk.chunk, sk.off, sk.len);
-        }
-
-        Ok(stats)
+        Ok(())
     }
 
     /// Puts a waited-for DMA state back in the slot for the next batch (or frees it if the slot is

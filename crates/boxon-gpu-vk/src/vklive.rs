@@ -492,26 +492,34 @@ fn run_batch(c: &Client, class: u64, pairs: &[u64], between: impl FnOnce()) -> b
     true
 }
 
-/// Runs one planner scan on the `boxon-demote` thread (`#194`, `#235`).
+/// Runs one planner scan on the `boxon-demote` thread (`#194`, `#235`): the demotions, then the
+/// compactions, each class as its own phase.
 ///
-/// Order, and who waits for what:
+/// Order in a phase, and who waits for what:
 /// 1. `OP_UMEM_MIGRATE` mode 2 parks `vkback-live` (`migpause`), *before* `title_memory_remapping()`
 ///    (`MAPPING.write()`) so `vkback-remaps` never deadlocks on `MAPPING.write()` while `vkback-live`
-///    waits in `maporder::wait_done` (INVARIANT (#194)).
-/// 2. Under both, every range's guards are suspended (`migrate_freeze`) and the demotions are
-///    **submitted** as one batch: planned, claimed, CPU views frozen, one DMA command buffer.
-/// 3. Demotions only: the renderer is resumed here (`migend`). The copy waits on the GPU for the
-///    frame in flight (27-74 ms), which no one on the title's send path or the renderer waits for any
-///    more. INVARIANT (#235): placed-texture sources and dead target backings take no GPU writes, so
-///    nothing is lost between the copy and the rebind; the old slices stay bound and intact until
-///    step 4. With compactions in the scan the renderer stays parked through step 4 (live buffers
-///    move, and the GPU writes them).
-/// 4. The batch is **completed** on this thread: one fence wait, then rebind and retire per range
-///    (retire only after the rebinds are queued, `O5`/`O7`). Title threads that touch a range are
-///    held by the remap fence exactly as before; the title's send path and the renderer are not.
-/// 5. Compactions go the same way, submitted only after the demotions completed (their claims could
-///    otherwise collide), the renderer still parked; then the guards are restored.
+///    waits in `maporder::wait_done` (INVARIANT (#194)). A phase takes both afresh, so the second
+///    pause is never asked for under the first phase's `MAPPING.write()`.
+/// 2. Under both, the class's ranges' guards are suspended (`migrate_freeze`) and the batch is
+///    **submitted**: planned, claimed, CPU views frozen, one DMA command buffer. A compaction is also
+///    rebound there, its sparse binds gated on the GPU behind the copy and the CPU views' move
+///    (`umem::Memory::migrate_submit`).
+/// 3. The renderer is resumed (`migend`). The copy waits on the GPU for the frame in flight
+///    (27-74 ms), which no one on the title's send path or the renderer waits for any more.
+///    INVARIANT (#235): demotion sources (placed-texture sources, dead target backings) take no GPU
+///    writes, so nothing is lost between the copy and the rebind; compactions' live buffers are safe
+///    because every submission after the pause runs behind their gated rebinds.
+/// 4. The batch is **completed** on this thread: one fence wait, then rebind (demotions) or the CPU
+///    views' move and the gate (compactions), and retire per range (retire only after the rebinds are
+///    queued, `O5`/`O7`). Title threads that touch a range are held by the remap fence as before.
+/// 5. Compactions start only after the demotions completed (their claims could otherwise collide).
 fn run_demotion(c: &Client, demote: &[u64], compact: &[u64]) {
+    run_phase(c, 0, demote);
+    run_phase(c, 1, compact);
+}
+
+/// One class of a scan (`run_demotion`): pause, freeze and submit, resume, complete, unfreeze.
+fn run_phase(c: &Client, class: u64, pairs: &[u64]) {
     /// Ends the renderer pause once, early or on drop.
     struct UnixPause<'a> {
         c: &'a Client,
@@ -529,22 +537,18 @@ fn run_demotion(c: &Client, demote: &[u64], compact: &[u64]) {
             self.end();
         }
     }
+    if pairs.is_empty() {
+        return;
+    }
     let (pst, held) = migrate_call(c, 2, 0, 0, 0);
     let mut pause = UnixPause { c, held: pst == 0 && held > 0 };
 
     let _changing = crate::watch::title_memory_remapping();
     let mut saved_blocks = Vec::new();
-    for p in demote.as_chunks::<2>().0.iter().chain(compact.as_chunks::<2>().0.iter()) {
+    for p in pairs.as_chunks::<2>().0.iter() {
         saved_blocks.extend(crate::watch::migrate_freeze(p[0] as usize, p[1] as usize));
     }
-    // Demotions: submit under the pause, resume the renderer, then wait for the copy. Compactions
-    // keep the renderer parked until they are done.
-    run_batch(c, 0, demote, || {
-        if compact.is_empty() {
-            pause.end();
-        }
-    });
-    run_batch(c, 1, compact, || {});
+    run_batch(c, class, pairs, || pause.end());
     crate::watch::migrate_unfreeze(&saved_blocks);
 }
 

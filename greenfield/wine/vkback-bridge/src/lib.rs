@@ -710,8 +710,9 @@ unsafe fn migrate_requests(ptr: u64, count: u64, to: Kind) -> Vec<umem::MigrateR
 ///   error. The caller holds the renderer pause (`2`) across this call.
 /// - `5` **complete** the class's batch (`a3`): waits its one fence, rebinds and retires per range
 ///   (`umem::Memory::migrate_complete`), records the demoted ranges for `TexWatch`. `ret` = bytes
-///   moved, negative on error. A demotion's caller may have ended the pause (`3`) before this; a
-///   compaction's must not (the GPU writes what it moves).
+///   moved, negative on error. The caller may have ended the pause (`3`) before this, for either
+///   class: a compaction was rebound at submit with its binds gated on the GPU behind the copy and
+///   the CPU views' move, which this call opens (`#235`).
 ///
 /// INVARIANT (#194): Batched PE callers acquire `a2 == 2` *before* `title_memory_remapping()`
 /// (`MAPPING.write()`) so `vkback-remaps` never deadlocks behind `MAPPING.write()` while

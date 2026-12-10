@@ -731,6 +731,93 @@ fn migrate_submit_defers_rebind_and_retire_to_complete_and_holds_the_claim_235()
     assert_eq!(h.mem.budget(Kind::Vram).held, 0);
 }
 
+/// `#235`: a compaction is rebound at submit with its binds gated on the GPU. GPU work submitted after
+/// `migrate_submit` (as the renderer's, once the pause ends) waits for `migrate_complete` instead of
+/// writing the old slice the copy already read, and its write lands in the new slice, which the CPU
+/// view shows once the batch completes; the old chunk is retired.
+#[test]
+fn compaction_rebinds_at_submit_and_gates_later_gpu_writes_until_complete_235() {
+    let h = harness(small_cfg()); // chunk_size = 16 MiB
+    if !h.mem.has_kind(Kind::Vram)
+        || !h.mem.has_kind(Kind::GttWriteCombined)
+        || !h.mem.supports_host_alias()
+    {
+        return;
+    }
+    let w = window(128 * MIB);
+    let blk1 = h
+        .mem
+        .commit_prot(Kind::Vram, w, 8 * MIB, Prot::ReadWrite)
+        .expect("commit 1");
+    let blk2 = h
+        .mem
+        .commit_prot(Kind::Vram, w + 16 * MIB as usize, 8 * MIB, Prot::ReadWrite)
+        .expect("commit 2");
+    let blk3 = h
+        .mem
+        .commit_prot(Kind::Vram, w + 32 * MIB as usize, 4 * MIB, Prot::ReadWrite)
+        .expect("commit 3");
+    let c = w + 32 * MIB as usize;
+    h.fill(c, 64 * KIB, 0x2351_0001);
+    h.fill(c + MIB as usize, 64 * KIB, 0x2351_0002);
+    // Room in chunk 1 for the compaction.
+    h.mem
+        .migrate_ranges(&[(w + 16 * MIB as usize, 8 * MIB, Kind::GttWriteCombined)])
+        .expect("demote blk2");
+    assert!(h.mem.wait_binds(u64::MAX));
+    assert_eq!(h.mem.budget(Kind::Vram).held, 32 * MIB);
+
+    let ticket = h
+        .mem
+        .migrate_submit(&[(c, 4 * MIB, Kind::Vram)])
+        .expect("submit compaction");
+    assert_eq!(ticket.bytes(), 4 * MIB);
+    // The CPU view still shows the old slice (frozen read-only), bytes intact.
+    unsafe { assert_eq!(rd(c), 0x2351_0001) };
+    // The rebinds are queued and flushed, but gated: the bind timeline does not reach them.
+    assert!(
+        !h.mem.wait_binds(50_000_000),
+        "the compaction's rebinds wait for migrate_complete"
+    );
+
+    let written = std::sync::atomic::AtomicBool::new(false);
+    let batch = std::thread::scope(|sc| {
+        let writer = sc.spawn(|| {
+            // As the renderer after the pause: waits for every bind queued so far (`bind_wait`).
+            h.fill(c + 2 * MIB as usize, 64 * KIB, 0x2351_0003);
+            written.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert!(
+            !written.load(std::sync::atomic::Ordering::SeqCst),
+            "GPU work after the submit runs only behind the gate"
+        );
+        let batch = h.mem.migrate_complete(ticket).expect("complete");
+        writer.join().unwrap();
+        batch
+    });
+    assert_eq!(batch.stats.bytes_migrated, 4 * MIB);
+    assert_eq!(batch.migrated, vec![(c, 4 * MIB)]);
+    assert!(h.mem.wait_binds(u64::MAX));
+    unsafe {
+        assert_eq!(rd(c), 0x2351_0001, "copied bytes survive");
+        assert_eq!(rd(c + MIB as usize), 0x2351_0002);
+        assert_eq!(
+            rd(c + 2 * MIB as usize),
+            0x2351_0003,
+            "the gated GPU write landed in the new slice"
+        );
+    }
+    assert_eq!(
+        h.mem.budget(Kind::Vram).held,
+        16 * MIB,
+        "the emptied chunk is retired"
+    );
+    h.mem.decommit(&blk1).unwrap();
+    h.mem.decommit(&blk2).unwrap();
+    h.mem.decommit(&blk3).unwrap();
+}
+
 /// `#235`: a batch with nothing to move completes at once and an empty batch is a no-op.
 #[test]
 fn migrate_ranges_with_nothing_in_vram_copies_nothing_235() {
