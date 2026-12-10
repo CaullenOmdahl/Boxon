@@ -636,6 +636,8 @@ impl<'a> Replayer<'a> {
                 Call::Scissors(r) => be.set_scissors(&r),
                 Call::BlendFactor(f) => be.set_blend_factor(f),
                 Call::StencilRef(r) => be.set_stencil_ref(r),
+                Call::SetShadingRate(r, c0, c1) => be.set_shading_rate(r, c0, c1),
+                Call::SetShadingRateImage(i) => be.set_shading_rate_image(i),
                 Call::SetQuadSampleMask(m) => be.set_quad_sample_mask(m),
                 Call::SetPipeline(p) => {
                     self.obj(be, p, seq, "set pipeline");

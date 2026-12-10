@@ -185,7 +185,7 @@ impl Entry {
     /// The entry with the number `n`, for readers of the file.
     pub fn from_u16(n: u16) -> Option<Entry> {
         use Entry::*;
-        const ALL: [Entry; 94] = [
+        const ALL: [Entry; 96] = [
             ListClose, ListReset, Draw, DrawIndexed, Dispatch, CopyBufferRegion, CopyTextureRegion,
             CopyResource, Resolve, Topology, Viewports, Scissors, BlendFactor, StencilRef,
             SetPipeline, Barrier, Heaps, ComputeTable, GraphicsTable, ComputeConstant,
@@ -201,7 +201,7 @@ impl Entry {
             RegisterPagePool, CreatePipeline, CreateCbv, CreateSrv, CreateUav, CreateRtv, CreateDsv,
             CreateSampler, CreateSamplerX, CreatePlacedSrv, CreatePlacedUav, CopyDescriptorsSimple,
             CopyDescriptors, FenceSignal, UnregisterPagePool, ViewEntry, ViewShape, ViewForget,
-            PipelineBuilder, RtasBuild, RtasCopy, SetQuadSampleMask,
+            PipelineBuilder, RtasBuild, RtasCopy, SetShadingRate, SetShadingRateImage, SetQuadSampleMask,
         ];
         ALL.into_iter().find(|e| *e as u16 == n)
     }
@@ -1123,5 +1123,19 @@ mod loose_tests {
         // Slot 0 was elided; slot 1 (was_sent), slot 2 (view), and slot 2 (non-view clear) were emitted.
         assert_eq!(deduped, 1);
         assert_eq!(emitted_handles, vec![handles[1], handles[2], handles[2]]);
+    }
+}
+
+#[cfg(test)]
+mod entry_table_tests {
+    use super::Entry;
+
+    /// `from_u16` is how file readers (`vk-replay`, `frame::decode`) name an entry: one missing
+    /// from its table is silently dropped on replay (#214, #215).
+    #[test]
+    fn list_state_entries_round_trip_through_from_u16() {
+        for e in [Entry::SetShadingRate, Entry::SetShadingRateImage, Entry::SetQuadSampleMask, Entry::RtasCopy] {
+            assert_eq!(Entry::from_u16(e as u16), Some(e), "{e:?}");
+        }
     }
 }

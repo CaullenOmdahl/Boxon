@@ -384,6 +384,12 @@ impl Backend for StatsBackend<'_> {
     fn set_stencil_ref(&mut self, _r: u32) {
         self.n("set_stencil_ref");
     }
+    fn set_shading_rate(&mut self, _r: u32, _c0: u32, _c1: u32) {
+        self.n("set_shading_rate");
+    }
+    fn set_shading_rate_image(&mut self, _i: u64) {
+        self.n("set_shading_rate_image");
+    }
     fn set_quad_sample_mask(&mut self, _m: u64) {
         self.n("set_quad_sample_mask");
     }
