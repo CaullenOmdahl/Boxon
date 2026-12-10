@@ -50,6 +50,12 @@ Tracks unresolved defects with verified observations, ruled-out hypotheses (do n
 
 - **`v_mul_legacy_f32` zero-guard elision is host-independent (`#228`):** The D3D9 rule (`0 × anything = 0`) only differs from a plain product where one factor is 0 and the other an infinity or NaN. A product of a value with itself, of two finite factors, or with a known non-zero finite factor is the same on every host, so `legacy_mul` elides the guard there (`greenfield/vkshader/src/emit/lower/valu.rs`); only the shape of the remaining fallback is RDNA's (`fmin(|a|,|b|)` against 0) or two comparisons. The same-register case is detected through the integer/float bitcasts (`Module::bit_value`); the old `a == b` check missed it because each operand read makes its own bitcast. Regression tests: `legacy_multiplies_*` in `emit/lower.rs`.
 
+## Verified Present-Path Facts (Keep)
+
+## Verified Present-Path Facts (Keep)
+
+- **Present enlargement adds no default sharpening (`#246`):** A title frame smaller than the window used to get a default `0.25` RCAS pass from `default_rcas_sharpness(enlarge=true, sharpen=0.0)`. Series S at `1920×1080` in a 1440p/4K window therefore sharpened every edge even with `sharpen = off`, unlike Scarlett's display scaler. The default is now `0.0`; RCAS runs only when the user sets sharpening. Live A/B on the same cutscene subtitle (`2560×1440` window, `1920×1080` title frame): baseline edge acutance `45.67` vs fixed `39.38` (`-13.8%`), with identical text bbox and mean luminance. Regression test: `present::fsr::tests::finds_fsr_library_in_temp_dir_and_picks_rcas_sharpness`.
+
 ---
 
 ## Ruled-Out Performance Experiments (Do Not Repeat)

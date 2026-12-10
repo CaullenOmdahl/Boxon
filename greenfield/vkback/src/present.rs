@@ -362,8 +362,9 @@ impl Presenter {
             match *what {
                 Source::Title { src, w, h, fmt, over, line } => {
                     let (ox, oy, bw, bh) = present_rect(ew, eh, w, h, ultrawide_on());
-                    // A shrink, 2-plane composite, or present sharpening goes through the compute shader (scale.rs);
-                    // an uncomposited 1:1 copy or enlargement goes through the blit.
+                    // A shrink, an upscaler enlargement, a 2-plane composite, or present sharpening
+                    // goes through the compute shader (scale.rs); an uncomposited 1:1 copy or plain
+                    // enlargement goes through the blit.
                     let sharpen = crate::config_overlay::sharpen();
                     let shrink = (bw as u32) < w || (bh as u32) < h;
                     let enlarge = (bw as u32) > w || (bh as u32) > h;
