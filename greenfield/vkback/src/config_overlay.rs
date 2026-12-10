@@ -114,6 +114,9 @@ static MAX_TEX_DIM: AtomicU32 = AtomicU32::new(0);
 static SHADOW_SCALE_PCT: AtomicU8 = AtomicU8::new(100);
 static STREAMING_BUDGET_MB: AtomicU32 = AtomicU32::new(0);
 static RT_ENABLED: AtomicBool = AtomicBool::new(true);
+/// 2x2 quad sample fades (`OMSetSampleMaskX`, #215): the title's per-pixel dither masks apply. On by
+/// default (console native); off pushes all-ones masks, today's behaviour, with no pipeline rebuild.
+static QUAD_SAMPLE_FADES: AtomicBool = AtomicBool::new(true);
 static RENDER_SCALE_BITS: AtomicU32 = AtomicU32::new((2.0_f32 / 3.0).to_bits());
 static RENDER_SCALE_OVERRIDDEN: AtomicBool = AtomicBool::new(false);
 /// A launcher-written locked Series S/X profile: the title keeps its own scale and
@@ -238,6 +241,9 @@ fn ensure_init(s: &mut OverlayState) {
         let off = matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off");
         RT_ENABLED.store(!off, Ordering::Relaxed);
     }
+    if let Ok(v) = std::env::var("VKB_QUAD_SAMPLE_FADES") {
+        apply_quad_sample_fades(v.trim());
+    }
     // INVARIANT (#218): Honor CLI/launcher `BOXON_FRAME_INTERVAL_MS` and `BOXON_FPS_LIMIT`
     // overrides over `overlay.conf` in `vkback` so `OP_LIVE_FRAME` / `OP_LIVE_OVERLAY` never
     // clobber `boxon_core::live_config` back to a stale `overlay.conf` `fps_limit` on frame 1.
@@ -307,6 +313,7 @@ fn apply_conf_text(s: &mut OverlayState, text: &str) {
                 "1" | "true" | "on" => RT_ENABLED.store(true, Ordering::Relaxed),
                 _ => {}
             },
+            "quad_sample_fades" => apply_quad_sample_fades(v),
             "mini_hud" => if let Some(m) = MiniHudMode::parse(v) { MINI_HUD.store(m as u8, Ordering::Relaxed); },
             "render_scale" => if v.eq_ignore_ascii_case("auto") {
                 RENDER_SCALE_OVERRIDDEN.store(false, Ordering::Relaxed);
@@ -400,7 +407,18 @@ fn format_conf(s: &OverlayState) -> String {
     if !RT_ENABLED.load(Ordering::Relaxed) {
         out.push_str("rt_enabled = false\n");
     }
+    out.push_str(if QUAD_SAMPLE_FADES.load(Ordering::Relaxed) { "quad_sample_fades = on\n" } else { "quad_sample_fades = off\n" });
     out
+}
+
+/// Sets [`QUAD_SAMPLE_FADES`] from an `overlay.conf` / `VKB_QUAD_SAMPLE_FADES` value (`on|off`, `1|0`,
+/// `true|false`); anything else leaves it.
+fn apply_quad_sample_fades(v: &str) {
+    match v.to_ascii_lowercase().as_str() {
+        "0" | "false" | "off" => QUAD_SAMPLE_FADES.store(false, Ordering::Relaxed),
+        "1" | "true" | "on" => QUAD_SAMPLE_FADES.store(true, Ordering::Relaxed),
+        _ => {}
+    }
 }
 
 fn apply_env_fps_limit(raw: &str) {
@@ -657,6 +675,18 @@ pub fn rt_enabled() -> bool {
     RT_ENABLED.load(Ordering::Relaxed)
 }
 
+/// Whether the title's 2x2 quad sample masks (`OMSetSampleMaskX`, #215) apply: the setting, and always
+/// in a locked Series S/X profile (the console's own behaviour). Read per graphics draw
+/// (`draw.rs`, `execworker/draw.rs`): a change takes effect on the next draw, with no pipeline rebuild.
+#[inline]
+pub fn quad_sample_fades() -> bool {
+    if !INIT_DONE.load(Ordering::Acquire) {
+        let mut g = state().lock().unwrap_or_else(|p| p.into_inner());
+        ensure_init(&mut g);
+    }
+    QUAD_SAMPLE_FADES.load(Ordering::Relaxed) || PROFILE_LOCKED.load(Ordering::Relaxed)
+}
+
 pub fn apply_low_vram_preset() {
     let mut g = state().lock().unwrap_or_else(|p| p.into_inner());
     ensure_init(&mut g);
@@ -770,7 +800,7 @@ fn keep_visible(g: &mut OverlayState, _count: usize) {
 
 fn row_count(g: &OverlayState) -> usize {
     match g.tab {
-        Tab::Renderer => 7,
+        Tab::Renderer => 8,
         Tab::Display => 4,
         Tab::ExternalConfig => match &g.ext_schema {
             None => 1,
@@ -793,7 +823,7 @@ fn adjust_row(g: &mut OverlayState, dir: i32, confirm: bool) {
         // sharpen, mip drop, and every Display row stay native. Host-only rows
         // (present mode, detile budget, mini-HUD) remain adjustable.
         let locked = match g.tab {
-            Tab::Renderer => matches!(g.selected, 1 | 2 | 3 | 6),
+            Tab::Renderer => matches!(g.selected, 1 | 2 | 3 | 6 | 7),
             Tab::Display => true,
             Tab::ExternalConfig => false,
         };
@@ -849,6 +879,10 @@ fn adjust_row(g: &mut OverlayState, dir: i32, confirm: bool) {
                 6 => {
                     let cur = MIP_DROP.load(Ordering::Relaxed).min(2) as usize;
                     MIP_DROP.store(cycle_index(3, cur, dir) as u8, Ordering::Relaxed);
+                }
+                7 => {
+                    let on = QUAD_SAMPLE_FADES.load(Ordering::Relaxed);
+                    QUAD_SAMPLE_FADES.store(!on, Ordering::Relaxed);
                 }
                 _ => {}
             }
@@ -949,6 +983,11 @@ pub fn snapshot() -> MenuSnapshot {
                     2 => "-2 mips".into(),
                     _ => "Off (Native)".into(),
                 },
+                restart_required: false,
+            },
+            MenuRow {
+                label: if PROFILE_LOCKED.load(Ordering::Relaxed) { "LOD Dither Fades (locked)".into() } else { "LOD Dither Fades".into() },
+                value: if quad_sample_fades() { "On (Console Native)".into() } else { "Off".into() },
                 restart_required: false,
             },
         ],
@@ -1196,6 +1235,48 @@ precision = 2
 
         OPEN.store(false, Ordering::Relaxed);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `quad_sample_fades` (#215): on by default, set by `overlay.conf` and written back, toggled by the
+    /// F10 Renderer row, and always on in a locked Series S/X profile (that row does not move).
+    #[test]
+    fn quad_sample_fades_setting_roundtrips_toggles_and_is_locked_by_a_profile() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        {
+            let mut st = state().lock().unwrap_or_else(|p| p.into_inner());
+            st.initialized = true;
+            st.conf_path_override = None;
+            INIT_DONE.store(true, Ordering::Release);
+        }
+        QUAD_SAMPLE_FADES.store(true, Ordering::Relaxed);
+        PROFILE_LOCKED.store(false, Ordering::Relaxed);
+        assert!(quad_sample_fades(), "on by default");
+        let mut g = OverlayState { initialized: true, ..Default::default() };
+        apply_conf_text(&mut g, "quad_sample_fades = off\n");
+        assert!(!quad_sample_fades());
+        assert!(format_conf(&g).contains("quad_sample_fades = off"));
+        apply_conf_text(&mut g, "quad_sample_fades = on\n");
+        assert!(quad_sample_fades());
+        assert!(format_conf(&g).contains("quad_sample_fades = on"));
+        apply_conf_text(&mut g, "quad_sample_fades = maybe\n");
+        assert!(quad_sample_fades(), "an unknown value leaves it");
+
+        // The F10 Renderer row (the last one) toggles it live.
+        g.tab = Tab::Renderer;
+        g.selected = 7;
+        adjust_row(&mut g, 1, false);
+        assert!(!quad_sample_fades());
+        adjust_row(&mut g, 1, false);
+        assert!(quad_sample_fades());
+
+        // A locked Series S/X profile keeps it on and the row does not move.
+        PROFILE_LOCKED.store(true, Ordering::Relaxed);
+        adjust_row(&mut g, 1, false);
+        assert!(QUAD_SAMPLE_FADES.load(Ordering::Relaxed), "the locked row did not move");
+        QUAD_SAMPLE_FADES.store(false, Ordering::Relaxed);
+        assert!(quad_sample_fades(), "a locked profile is console native whatever the setting");
+        PROFILE_LOCKED.store(false, Ordering::Relaxed);
+        QUAD_SAMPLE_FADES.store(true, Ordering::Relaxed);
     }
 
     #[test]

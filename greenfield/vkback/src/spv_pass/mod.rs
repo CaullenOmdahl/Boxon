@@ -6,4 +6,5 @@
 
 pub(crate) mod coherent;
 pub(crate) mod dualsrc;
+pub(crate) mod quadmask;
 pub(crate) mod valdump;
