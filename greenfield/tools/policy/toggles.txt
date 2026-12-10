@@ -138,6 +138,7 @@ BOXON_SHADER_SAVE                      gpu
 BOXON_TIMELINE                         gpu
 BOXON_TIMELINE_AT                      gpu
 BOXON_TIMELINE_FRAMES                  gpu
+BOXON_BIN_DIR                            path   override directory containing Boxon binaries and shader tools (shader.rs)
 BOXON_UMEM_SO                            gpu
 BOXON_VKB_UNIX                           path   override path to Wine libvkback_unix.so (unixgate.rs)
 VKB_UNIX_LIB                             path   override path to Wine libvkback_unix.so (unixgate.rs)

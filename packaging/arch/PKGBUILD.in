@@ -6,9 +6,8 @@ pkgdesc='Custom Xbox Series X|S Software Runtime & Vulkan Backend'
 arch=('x86_64')
 url='https://github.com/CaullenOmdahl/Boxon'
 license=('GPL-3.0-or-later')
-depends=('gtk3' 'webkit2gtk-4.1' 'libsoup3' 'dbus' 'vulkan-icd-loader')
+depends=('gtk3' 'webkit2gtk-4.1' 'libsoup3' 'dbus' 'vulkan-icd-loader' 'wine')
 optdepends=(
-  'wine: run console binaries via Wine/Proton'
   'gamescope: microcompositor window isolation'
 )
 options=('!strip' '!debug')
@@ -22,6 +21,10 @@ package() {
   for bin in boxon-release.exe libvkback_unix.so vk-store translate-dir rect-gs; do
     install -Dm755 "$BOXON_STAGE_DIR/usr/lib/boxon/$bin" "$pkgdir/usr/lib/boxon/$bin"
   done
+  install -Dm755 "$BOXON_STAGE_DIR/usr/lib/boxon/wine/x86_64-windows/boxon_vkback.dll" \
+    "$pkgdir/usr/lib/boxon/wine/x86_64-windows/boxon_vkback.dll"
+  install -dm755 "$pkgdir/usr/lib/boxon/wine/x86_64-unix"
+  ln -s "../../libvkback_unix.so" "$pkgdir/usr/lib/boxon/wine/x86_64-unix/boxon_vkback.so"
   install -Dm644 "$BOXON_STAGE_DIR/usr/share/applications/boxon.desktop" \
     "$pkgdir/usr/share/applications/boxon.desktop"
   install -Dm644 "$BOXON_STAGE_DIR/usr/share/icons/hicolor/scalable/apps/boxon.svg" \

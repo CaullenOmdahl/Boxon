@@ -634,6 +634,11 @@ pub async fn launch_title(
         if let Some(ref dir) = compat_data_dir {
             let _ = std::fs::create_dir_all(dir);
         }
+        if let Some((_, prefix)) = plan.env.iter().find(|(k, _)| k == "WINEPREFIX")
+            && let Some(parent) = Path::new(prefix).parent()
+        {
+            let _ = std::fs::create_dir_all(parent);
+        }
         *launch_state.lock().unwrap_or_else(|e| e.into_inner()) = LaunchStatus::Running;
         emit_launch_status(&app, &LaunchStatus::Running);
         if let Some((prog, args)) = plan.run_cmd.split_first() {
