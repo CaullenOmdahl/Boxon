@@ -382,20 +382,39 @@ fn hand_over(mut b: std::sync::MutexGuard<'_, Vec<u8>>, queue: bool) {
     drain_pending_demotions();
 }
 
-/// Drains pending clean placed-texture VRAM demotion and chunk-compaction batches (`#194`) outside
-/// [`SENDING`] with strict lock ordering `MigratePauseGuard -> title_memory_remapping()`.
+/// High bit of a `(start, len)` demotion request's `len`: the range is a VRAM compaction
+/// (`vkback::demote::DEMOTE_VRAM_COMPACT_FLAG`), not a demotion to GTT.
+const DEMOTE_VRAM_COMPACT_FLAG: u64 = 1u64 << 63;
+
+/// Requests one planner scan hands over at most (vkback `demote::MAX_BATCH_RANGES`).
+///
+/// INVARIANT (#232): one drain takes a whole planner scan (32 ranges; a scan starts only once the
+/// queue is empty). The scan is one batch (one DMA submit, one fence wait, #235), so splitting it
+/// would only add waits.
+const DEMOTE_CAP: usize = 32;
+
+/// Starts the demotion of the clean placed-texture VRAM ranges and the chunk compactions the planner
+/// queued (`#194`), off the title's send path (`#235`): takes the queued scan here (one cheap call)
+/// and hands it to a `boxon-demote` thread that runs [`run_demotion`]. Never blocks the caller:
+/// the 27-74 ms the first copy waits for the GPU frame in flight (and the per-range costs the batch
+/// path no longer pays) used to stall the title's own send call 99-155 ms per scan.
+///
+/// One scan runs at a time (`DEMOTING`); a scan taken while another still runs waits in the
+/// planner's queue.
 fn drain_pending_demotions() {
-    static DEMOTING: Mutex<()> = Mutex::new(());
-    let Ok(_demote_lock) = DEMOTING.try_lock() else {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static DEMOTING: AtomicBool = AtomicBool::new(false);
+    /// Clears `DEMOTING` when the demotion thread ends, however it ends.
+    struct Done;
+    impl Drop for Done {
+        fn drop(&mut self) {
+            DEMOTING.store(false, Ordering::Release);
+        }
+    }
+    if DEMOTING.load(Ordering::Acquire) {
         return;
-    };
+    }
     let Some(c) = client() else { return };
-    // INVARIANT (#232): one drain takes a whole planner scan (vkback `demote::MAX_BATCH_RANGES`,
-    // 32 ranges; a scan starts only once the queue is empty). Each drain pays one wait for the
-    // GPU's in-flight frame in its first DMA copy (measured 27-74 ms); at 16 a 21-range scan paid
-    // it twice, in two separate title stalls.
-    const DEMOTE_CAP: usize = 32;
-    const DEMOTE_VRAM_COMPACT_FLAG: u64 = 1u64 << 63;
     let mut demote_pairs = [0u64; 2 * DEMOTE_CAP];
     let mut dcall = Call::default();
     dcall.a[0] = demote_pairs.as_mut_ptr() as u64;
@@ -408,57 +427,124 @@ fn drain_pending_demotions() {
         return;
     }
     let count = (dcall.ret as usize).min(DEMOTE_CAP);
+    let (demote, compact) = split_demotion_scan(&demote_pairs[..2 * count]);
+    if DEMOTING.swap(true, Ordering::AcqRel) {
+        // Another thread took the slot between the check and now: the pairs taken are dropped (the
+        // planner re-scans), as a scan taken with no unix side would be.
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("boxon-demote".into()).spawn(move || {
+        let _done = Done;
+        run_demotion(c, &demote, &compact);
+    });
+    if let Err(e) = spawned {
+        // (The closure, and with it `_done`, went with the failed spawn: clear the flag here.)
+        DEMOTING.store(false, Ordering::Release);
+        tracing::warn!(error = %e, "vkback live: demotion thread did not start; the scan is dropped");
+    }
+}
 
-    // INVARIANT (#194): Quiesce `vkback-live` (`OP_UMEM_MIGRATE` mode 2) *before* acquiring
-    // `title_memory_remapping()` (`MAPPING.write()`) so `vkback-remaps` (`apply_page_mappings`)
-    // never deadlocks on `MAPPING.write()` while `vkback-live` waits in `maporder::wait_done`.
-    struct UnixPauseGuard<'a> {
+/// Splits a taken scan's flat `(start, len | flags)` pairs into the demotions and the compactions,
+/// each as flat `(start, len)` pairs with the flag cleared, in queue order (`#235`).
+fn split_demotion_scan(pairs: &[u64]) -> (Vec<u64>, Vec<u64>) {
+    let (mut demote, mut compact) = (Vec::new(), Vec::new());
+    for p in pairs.as_chunks::<2>().0.iter() {
+        let dst = if p[1] & DEMOTE_VRAM_COMPACT_FLAG != 0 { &mut compact } else { &mut demote };
+        dst.push(p[0]);
+        dst.push(p[1] & !DEMOTE_VRAM_COMPACT_FLAG);
+    }
+    (demote, compact)
+}
+
+/// One `OP_UMEM_MIGRATE` call: `(dispatch status, ret)`. `mode`: `2`/`3` pause begin/end, `4`/`5`
+/// batch submit/complete (`a0`/`a1` the flat pairs and their count; `class` `0` demote, `1` compact).
+fn migrate_call(c: &Client, mode: u64, a0: u64, a1: u64, class: u64) -> (i32, i64) {
+    let mut call = Call::default();
+    call.a[0] = a0;
+    call.a[1] = a1;
+    call.a[2] = mode;
+    call.a[3] = class;
+    // SAFETY: as in `drain_pending_demotions`: the dispatch entry points belong to this client; the
+    // argument block outlives the call and a pair array in `a0` outlives it too.
+    let st = unsafe { crate::unixgate::dispatch(c.dispatch, c.funcs, OP_UMEM_MIGRATE, (&raw mut call).cast()) };
+    (st, call.ret)
+}
+
+/// Submits one class's flat `(start, len)` pairs as one batch (`OP_UMEM_MIGRATE` mode 4) and
+/// completes it (mode 5): one DMA submit and one fence wait for every range of the class. `between`
+/// runs after the submit and before the wait. Whether the batch was submitted.
+fn run_batch(c: &Client, class: u64, pairs: &[u64], between: impl FnOnce()) -> bool {
+    if pairs.is_empty() {
+        between();
+        return false;
+    }
+    let (st, bytes) = migrate_call(c, 4, pairs.as_ptr() as u64, (pairs.len() / 2) as u64, class);
+    if st != 0 || bytes < 0 {
+        tracing::warn!(class, status = st, ret = bytes, "vkback live: migration batch was not submitted");
+        between();
+        return false;
+    }
+    between();
+    let (st, moved) = migrate_call(c, 5, 0, 0, class);
+    if st != 0 || moved < 0 {
+        tracing::warn!(class, status = st, ret = moved, "vkback live: migration batch did not complete");
+    }
+    true
+}
+
+/// Runs one planner scan on the `boxon-demote` thread (`#194`, `#235`).
+///
+/// Order, and who waits for what:
+/// 1. `OP_UMEM_MIGRATE` mode 2 parks `vkback-live` (`migpause`), *before* `title_memory_remapping()`
+///    (`MAPPING.write()`) so `vkback-remaps` never deadlocks on `MAPPING.write()` while `vkback-live`
+///    waits in `maporder::wait_done` (INVARIANT (#194)).
+/// 2. Under both, every range's guards are suspended (`migrate_freeze`) and the demotions are
+///    **submitted** as one batch: planned, claimed, CPU views frozen, one DMA command buffer.
+/// 3. Demotions only: the renderer is resumed here (`migend`). The copy waits on the GPU for the
+///    frame in flight (27-74 ms), which no one on the title's send path or the renderer waits for any
+///    more. INVARIANT (#235): placed-texture sources and dead target backings take no GPU writes, so
+///    nothing is lost between the copy and the rebind; the old slices stay bound and intact until
+///    step 4. With compactions in the scan the renderer stays parked through step 4 (live buffers
+///    move, and the GPU writes them).
+/// 4. The batch is **completed** on this thread: one fence wait, then rebind and retire per range
+///    (retire only after the rebinds are queued, `O5`/`O7`). Title threads that touch a range are
+///    held by the remap fence exactly as before; the title's send path and the renderer are not.
+/// 5. Compactions go the same way, submitted only after the demotions completed (their claims could
+///    otherwise collide), the renderer still parked; then the guards are restored.
+fn run_demotion(c: &Client, demote: &[u64], compact: &[u64]) {
+    /// Ends the renderer pause once, early or on drop.
+    struct UnixPause<'a> {
         c: &'a Client,
         held: bool,
     }
-    impl Drop for UnixPauseGuard<'_> {
-        fn drop(&mut self) {
-            if self.held {
-                let mut rcall = Call::default();
-                rcall.a[0] = 1;
-                rcall.a[2] = 3;
-                // SAFETY: as above: the dispatch entry points belong to this client; the argument block outlives the call.
-                let _ = unsafe {
-                    crate::unixgate::dispatch(self.c.dispatch, self.c.funcs, OP_UMEM_MIGRATE, (&raw mut rcall).cast())
-                };
+    impl UnixPause<'_> {
+        fn end(&mut self) {
+            if std::mem::take(&mut self.held) {
+                migrate_call(self.c, 3, 1, 0, 0);
             }
         }
     }
-    let mut pcall = Call::default();
-    pcall.a[2] = 2;
-    // SAFETY: as above: the dispatch entry points belong to this client; the argument block outlives the call.
-    let pst = unsafe {
-        crate::unixgate::dispatch(c.dispatch, c.funcs, OP_UMEM_MIGRATE, (&raw mut pcall).cast())
-    };
-    let _unix_pause = UnixPauseGuard {
-        c,
-        held: pst == 0 && pcall.ret > 0,
-    };
+    impl Drop for UnixPause<'_> {
+        fn drop(&mut self) {
+            self.end();
+        }
+    }
+    let (pst, held) = migrate_call(c, 2, 0, 0, 0);
+    let mut pause = UnixPause { c, held: pst == 0 && held > 0 };
 
     let _changing = crate::watch::title_memory_remapping();
     let mut saved_blocks = Vec::new();
-    for i in 0..count {
-        let s = demote_pairs[2 * i];
-        let l = demote_pairs[2 * i + 1] & !DEMOTE_VRAM_COMPACT_FLAG;
-        saved_blocks.extend(crate::watch::migrate_freeze(s as usize, l as usize));
+    for p in demote.as_chunks::<2>().0.iter().chain(compact.as_chunks::<2>().0.iter()) {
+        saved_blocks.extend(crate::watch::migrate_freeze(p[0] as usize, p[1] as usize));
     }
-    for i in 0..count {
-        let raw_l = demote_pairs[2 * i + 1];
-        let mut mcall = Call::default();
-        mcall.a[0] = demote_pairs[2 * i];
-        mcall.a[1] = raw_l & !DEMOTE_VRAM_COMPACT_FLAG;
-        mcall.a[2] = u64::from((raw_l & DEMOTE_VRAM_COMPACT_FLAG) != 0);
-        mcall.a[3] = 1;
-        // SAFETY: as above: the dispatch entry points belong to this client; the argument block outlives the call.
-        let _ = unsafe {
-            crate::unixgate::dispatch(c.dispatch, c.funcs, OP_UMEM_MIGRATE, (&raw mut mcall).cast())
-        };
-    }
+    // Demotions: submit under the pause, resume the renderer, then wait for the copy. Compactions
+    // keep the renderer parked until they are done.
+    run_batch(c, 0, demote, || {
+        if compact.is_empty() {
+            pause.end();
+        }
+    });
+    run_batch(c, 1, compact, || {});
     crate::watch::migrate_unfreeze(&saved_blocks);
 }
 
@@ -634,4 +720,35 @@ fn send(b: &mut Vec<u8>, queue: bool) {
         SENT.fetch_add(b.len() as u64, Relaxed);
     }
     b.clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `#235`: a taken scan splits into demotions and compactions in queue order, flag cleared, so each
+    /// class is one batch (one DMA submit, one wait) instead of one call per range.
+    #[test]
+    fn split_demotion_scan_separates_the_classes_in_queue_order_and_clears_the_flag_235() {
+        let scan = [
+            0x1000_0000u64,
+            0x10_0000,
+            0x2000_0000,
+            0x4_0000 | DEMOTE_VRAM_COMPACT_FLAG,
+            0x3000_0000,
+            0x8_0000,
+            0x4000_0000,
+            0x4_0000 | DEMOTE_VRAM_COMPACT_FLAG,
+        ];
+        let (demote, compact) = split_demotion_scan(&scan);
+        assert_eq!(demote, vec![0x1000_0000, 0x10_0000, 0x3000_0000, 0x8_0000]);
+        assert_eq!(compact, vec![0x2000_0000, 0x4_0000, 0x4000_0000, 0x4_0000]);
+        assert_eq!(split_demotion_scan(&[]), (Vec::new(), Vec::new()));
+    }
+
+    #[test]
+    fn a_scan_fits_the_demotion_cap_the_planner_queues_235() {
+        // vkback `demote::MAX_BATCH_RANGES`: one drain takes a whole scan (`#232`).
+        assert_eq!(DEMOTE_CAP, 32);
+    }
 }
