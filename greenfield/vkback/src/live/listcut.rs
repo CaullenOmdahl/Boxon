@@ -17,6 +17,9 @@ fn state_call(c: &Call) -> bool {
             | Call::BlendFactor { .. }
             | Call::StencilRef { .. }
             | Call::SetQuadSampleMask { .. }
+            // INVARIANT (#214): a cut list keeps its shading rate and image in every later part.
+            | Call::SetShadingRate(..)
+            | Call::SetShadingRateImage(_)
             | Call::DepthBounds { .. }
             | Call::Targets { .. }
             | Call::IndexBuffer { .. }
@@ -123,14 +126,7 @@ pub(super) fn cut_parts(calls: &[Rec], args_buf: &[u8], list_id: u64) -> Vec<(Ve
                 }
                 body.push(i);
             }
-            // Not decodable by boxon-gpu-vk's `Call`: the VRS state entries still carry list state for
-            // every later part (INVARIANT (#214): a cut list keeps its shading rate and image).
-            None => {
-                if matches!(Entry::from_u16(calls[i as usize].entry), Some(Entry::SetShadingRate | Entry::SetShadingRateImage)) {
-                    state.push(i);
-                }
-                body.push(i);
-            }
+            None => body.push(i),
         }
     }
     state.truncate(part_state);

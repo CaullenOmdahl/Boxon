@@ -859,7 +859,7 @@ fn adjust_row(g: &mut OverlayState, dir: i32, confirm: bool) {
         // sharpen, mip drop, and every Display row stay native. Host-only rows
         // (present mode, detile budget, mini-HUD) remain adjustable.
         let locked = match g.tab {
-            Tab::Renderer => matches!(g.selected, 1 | 2 | 3 | 6 | 7),
+            Tab::Renderer => matches!(g.selected, 1 | 2 | 3 | 6 | 7 | 8),
             Tab::Display => true,
             Tab::ExternalConfig => false,
         };
@@ -1343,7 +1343,7 @@ precision = 2
 
         // The F10 Renderer row (the last one) toggles it live.
         g.tab = Tab::Renderer;
-        g.selected = 7;
+        g.selected = 8;
         adjust_row(&mut g, 1, false);
         assert!(!quad_sample_fades());
         adjust_row(&mut g, 1, false);
