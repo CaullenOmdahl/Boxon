@@ -96,25 +96,51 @@ impl Peeker {
         }
         let (r, w) = (self.r, self.w);
         let n = out.len();
-        // SAFETY: the kernel copies from our address space with its fault-safe copy (EFAULT, never a signal).
-        let wrote = unsafe { libc::write(w, addr as *const libc::c_void, n) };
-        if wrote != n as isize {
-            // A range that is readable only at its start is written in part: those bytes must leave the
-            // pipe again, or they stay in it for good and, once it is full, every later peek fails
-            // (gi-chain run t1: after two such ranges every read of the run was "unreadable").
-            let mut left = wrote.max(0) as usize;
-            while left > 0 {
-                // SAFETY: `out` holds at least `left.min(n)` bytes.
-                let got = unsafe { libc::read(r, out.as_mut_ptr().cast(), left.min(n)) };
-                if got <= 0 {
+        // INVARIANT (#237): a short write is not "unmapped". The pipe holds less than `n` whenever the
+        // host hands out small pipes (the kernel gives two-page pipes once the user's pipe pages pass
+        // `fs.pipe-user-pages-soft`, and refuses `F_SETPIPE_SZ` then), so write what fits, take it out
+        // again and go on; only an error from the kernel's fault-safe copy says the range is not mapped.
+        // Whatever goes into the pipe leaves it on every path, or it stays there for good and, once the
+        // pipe is full, every later peek fails (gi-chain run t1: after two such ranges every read of the
+        // run was "unreadable").
+        let mut sent = 0usize;
+        let mut got = 0usize;
+        loop {
+            let before = (sent, got);
+            if sent < n {
+                // SAFETY: the kernel copies from our address space with its fault-safe copy (EFAULT, never a signal).
+                let wrote = unsafe { libc::write(w, (addr + sent as u64) as *const libc::c_void, n - sent) };
+                if wrote > 0 {
+                    sent += wrote as usize;
+                } else if std::io::Error::last_os_error().raw_os_error() != Some(libc::EAGAIN) {
                     break;
                 }
-                left -= got as usize;
             }
-            return false;
+            while got < n {
+                // SAFETY: `out` holds `n - got` more bytes.
+                let read = unsafe { libc::read(r, out[got..].as_mut_ptr().cast(), n - got) };
+                if read <= 0 {
+                    break;
+                }
+                got += read as usize;
+            }
+            if got == n {
+                return true;
+            }
+            if sent == n || (sent, got) == before {
+                break;
+            }
         }
-        // SAFETY: `out` holds `n` bytes.
-        unsafe { libc::read(r, out.as_mut_ptr().cast(), n) == n as isize }
+        // The range is not mapped, or the pipe stopped giving back what went in: leave nothing behind.
+        while got < n {
+            // SAFETY: `out` holds `n - got` more bytes.
+            let read = unsafe { libc::read(r, out[got..].as_mut_ptr().cast(), n - got) };
+            if read <= 0 {
+                break;
+            }
+            got += read as usize;
+        }
+        false
     }
 }
 
@@ -220,5 +246,29 @@ mod tests {
             assert!(out.iter().all(|b| *b == 0x5a));
             unsafe { VirtualFree(at, 0, MEM_RELEASE) };
         }
+    }
+
+    /// INVARIANT (#237): a peek larger than the pipe reads the whole range. The kernel hands out
+    /// two-page pipes once the user's pipe pages pass `fs.pipe-user-pages-soft` and refuses
+    /// `F_SETPIPE_SZ` then, so the write comes back short and must not be taken for "unmapped".
+    /// Unix only: the Windows `Peeker` reads with `ReadProcessMemory` and has no pipe.
+    #[cfg(unix)]
+    #[test]
+    fn a_peek_larger_than_the_pipe_reads_the_whole_range() {
+        const PAGE: usize = 4096;
+        let peeker = super::Peeker::new().expect("pipe");
+        // One page, so every host takes the short-write path.
+        assert!(unsafe { libc::fcntl(peeker.w, libc::F_SETPIPE_SZ, PAGE as libc::c_int) } > 0, "shrink the pipe");
+        // SAFETY: an anonymous mapping of our own.
+        let at = unsafe { libc::mmap(std::ptr::null_mut(), 8 * PAGE, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
+        assert_ne!(at, libc::MAP_FAILED);
+        unsafe { std::ptr::write_bytes(at.cast::<u8>(), 0x5a, 8 * PAGE) };
+        let mut out = vec![0u8; 8 * PAGE];
+        assert!(peeker.peek(at as u64, &mut out), "a peek larger than the pipe reads the whole range");
+        assert!(out.iter().all(|b| *b == 0x5a));
+        // The pipe is empty again, so the next peek reads the same bytes.
+        assert!(peeker.peek(at as u64, &mut out));
+        assert!(out.iter().all(|b| *b == 0x5a));
+        unsafe { libc::munmap(at, 8 * PAGE) };
     }
 }
