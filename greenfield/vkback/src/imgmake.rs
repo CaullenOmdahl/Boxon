@@ -64,6 +64,20 @@ impl VulkanBackend {
         self.pf("img:   of which format properties (vkGetPhysicalDeviceFormatProperties)", tp);
         let extended = self.storage_needs_extended_usage(desc, fmt, props);
         self.census_target(desc, fmt, is_depth || props.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT));
+        let in_umem = self.live
+            && match key {
+                Some(frame::texture::TexKey::Placed { address, .. }) if address != 0 => {
+                    self.tm.as_ref().is_some_and(|t| !t.m.kinds_in(address as usize, 1).is_empty())
+                }
+                _ => false,
+            };
+        // INVARIANT (#224): Restrict `HOST_TRANSFER_EXT` to non-target, non-depth, non-umem
+        // `OPTIMAL` textures so GPU-written targets keep pure `DEVICE_LOCAL` DCC and pooled
+        // `umem` placed shapes keep unfragmented `ImgPool` keys.
+        let host_transfer = (desc.flags & 7) == 0
+            && !is_depth
+            && !in_umem
+            && self.d.format_host_image_transfer(fmt);
         let (usage, flags, fmt_pair) = image_usage_and_flags(
             desc,
             fmt,
@@ -74,6 +88,7 @@ impl VulkanBackend {
             layers,
             props,
             extended,
+            host_transfer,
         );
         let (async_buf, async_len) = self.d.async_families_buf();
         let async_fams = &async_buf[..async_len];
@@ -143,7 +158,7 @@ impl VulkanBackend {
                 // INVARIANT (#195): preserve O5 timeline gating without vkWaitSemaphores.
                 self.res.arena.made(image, self.sync.last_draw_serial);
                 self.res.texw.queue_img_barrier(image, range);
-                let img = Img { image, mem: vk::DeviceMemory::null(), desc: *desc, fmt, bpp, layers, mips, depth: false, base };
+                let img = Img { image, mem: vk::DeviceMemory::null(), desc: *desc, fmt, bpp, layers, mips, depth: false, base, host_transfer };
                 let t_up = crate::tick::Tick::now();
                 if let Err(e) = self.upload(id, &img, key) {
                     unsafe { self.d.dev.destroy_image(image, None); }
@@ -262,7 +277,7 @@ impl VulkanBackend {
             let clear_depth = vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 };
             // Live: the clear only for images no fill covers (a filled texture is all overwritten).
             let live = self.live;
-            if live {
+            if live || host_transfer {
                 self.res.texw.queue_img_barrier(image, range);
             } else {
                 self.record_setup(|d, cb| {
@@ -277,12 +292,23 @@ impl VulkanBackend {
                 })?;
             }
             let _ = aspect;
-            let img = Img { image, mem, desc: *desc, fmt, bpp, layers, mips, depth: is_depth, base };
+            let img = Img { image, mem, desc: *desc, fmt, bpp, layers, mips, depth: is_depth, base, host_transfer };
             let t0 = crate::tick::Tick::now();
             self.upload(id, &img, key)?;
             self.pf("img:  upload (provider, fill prepare, record)", t0);
             if live && !self.tex_filled(id) {
                 self.res.texw.queue_img_clear(image, range, is_depth);
+            } else if !live && host_transfer && self.res.texw.cancel_img_barrier(image) {
+                self.record_setup(|d, cb| {
+                    let b = img_init_barrier(image, range);
+                    let dep = vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&b));
+                    d.dev.cmd_pipeline_barrier2(cb, &dep);
+                    if is_depth {
+                        d.dev.cmd_clear_depth_stencil_image(cb, image, vk::ImageLayout::GENERAL, &clear_depth, &[range]);
+                    } else {
+                        d.dev.cmd_clear_color_image(cb, image, vk::ImageLayout::GENERAL, &clear_color, &[range]);
+                    }
+                })?;
             }
             if poolable && let Some(chosen_ty) = mem_ty && sub.is_some() {
                 self.res.img_pool.track_live(image, pool_key(chosen_ty));
@@ -337,6 +363,7 @@ impl VulkanBackend {
             layers,
             props,
             extended,
+            false,
         );
         let (_, async_len) = self.d.async_families_buf();
         let key = imgpool::UnboundImageKey {
@@ -476,7 +503,7 @@ impl VulkanBackend {
             // without sparse `Window` indirection; keep hard-pinned until `retire()`/`Drop` destroys `image`.
             self.res.pins.pin_linear_image(image, address, req.size);
             // The memory is umem's: never freed with the image (a null memory frees nothing).
-            Ok(Some(Img { image, mem: vk::DeviceMemory::null(), desc: *desc, fmt, bpp, layers: 1, mips: 1, depth: false, base: 0 }))
+            Ok(Some(Img { image, mem: vk::DeviceMemory::null(), desc: *desc, fmt, bpp, layers: 1, mips: 1, depth: false, base: 0, host_transfer: false }))
         }
     }
 
@@ -738,12 +765,17 @@ pub(crate) fn image_usage_and_flags(
     layers: u32,
     props: vk::FormatFeatureFlags,
     extended: bool,
+    host_transfer: bool,
 ) -> (vk::ImageUsageFlags, vk::ImageCreateFlags, Option<[vk::Format; 2]>) {
     let mut usage = vk::ImageUsageFlags::SAMPLED
         | vk::ImageUsageFlags::TRANSFER_SRC
         | vk::ImageUsageFlags::TRANSFER_DST;
     let allow_rt = (desc.flags & 1) != 0;
     let allow_uav = (desc.flags & 4) != 0;
+    // INVARIANT (#224): Never set `HOST_TRANSFER_EXT` on GPU-written targets or depth images.
+    if host_transfer && (desc.flags & 7) == 0 && !is_depth {
+        usage |= vk::ImageUsageFlags::HOST_TRANSFER_EXT;
+    }
     if allow_uav && (props.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) || extended) {
         usage |= vk::ImageUsageFlags::STORAGE;
     }
@@ -870,7 +902,9 @@ mod tests {
             1,
             all_feats,
             false,
+            true,
         );
+        assert!(u_tex.contains(vk::ImageUsageFlags::HOST_TRANSFER_EXT));
         assert!(!u_tex.contains(vk::ImageUsageFlags::STORAGE));
         assert!(!u_tex.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT));
         assert!(f_tex.contains(vk::ImageCreateFlags::MUTABLE_FORMAT));
@@ -887,7 +921,9 @@ mod tests {
             1,
             all_feats,
             false,
+            true,
         );
+        assert!(!u_hdr.contains(vk::ImageUsageFlags::HOST_TRANSFER_EXT));
         assert!(u_hdr.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT));
         assert!(!u_hdr.contains(vk::ImageUsageFlags::STORAGE));
         assert!(!f_hdr.contains(vk::ImageCreateFlags::MUTABLE_FORMAT));
@@ -903,6 +939,7 @@ mod tests {
             1080,
             1,
             all_feats,
+            false,
             false,
         );
         assert!(u_rt8.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT));
@@ -921,7 +958,9 @@ mod tests {
             1,
             vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT,
             false,
+            true,
         );
+        assert!(!u_ds.contains(vk::ImageUsageFlags::HOST_TRANSFER_EXT));
         assert!(u_ds.contains(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT));
         assert!(!f_ds.contains(vk::ImageCreateFlags::MUTABLE_FORMAT));
         assert!(p_ds.is_none());

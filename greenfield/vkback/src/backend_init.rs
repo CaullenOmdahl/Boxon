@@ -165,6 +165,7 @@ impl VulkanBackend {
                     run_ring: None,
                     upload_ring: None,
                     cpu_uploads: (0, 0),
+                    host_image_copies: (0, 0),
                     runs: Default::default(),
                     gpu_filled: 0,
                     byte_run_fills: (0, 0),

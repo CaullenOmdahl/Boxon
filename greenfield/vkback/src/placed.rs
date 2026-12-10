@@ -765,6 +765,7 @@ mod tests {
             mips: 6,
             depth: false,
             base: 2,
+            host_transfer: false,
         };
         be.res.images.insert(id, img);
         be.res.held_from.insert(id, 2);

@@ -565,6 +565,7 @@ pub struct Memory {
     present_wait: bool,
     ray_query: bool,
     debug_utils: bool,
+    host_image_copy: bool,
     sparse_queue: vk::Queue,
     present_queue: Option<(vk::Queue, u32)>,
     compute_queue: Option<(vk::Queue, u32)>,

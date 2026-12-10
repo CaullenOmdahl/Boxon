@@ -1462,6 +1462,7 @@ mod tests {
             mips: 1,
             depth: false,
             base: 0,
+            host_transfer: false,
         };
         let mut images = HashMap::default();
         images.insert(res_id, img);
@@ -2094,6 +2095,7 @@ mod tests {
             mips: 1,
             depth: false,
             base: 0,
+            host_transfer: false,
         };
         let mut nulls = HashMap::default();
         nulls.insert((4u32, true), (null_img, null_vk_view));
@@ -2530,6 +2532,7 @@ mod tests {
             mips: 1,
             depth: false,
             base: 0,
+            host_transfer: false,
         };
         let mut images = HashMap::default();
         images.insert(res_id, img);
@@ -2812,6 +2815,7 @@ mod tests {
             depth: false,
             desc: desc_res,
             base: 0,
+            host_transfer: false,
         };
         let mut images = HashMap::default();
         images.insert(res_id, img);
@@ -3016,6 +3020,7 @@ mod tests {
             mips: 1,
             depth: false,
             base: 0,
+            host_transfer: false,
         };
         let mut images = HashMap::default();
         images.insert(tex_id, img);
@@ -3205,6 +3210,7 @@ mod tests {
             mips: 1,
             depth: false,
             base: 0,
+            host_transfer: false,
         });
         let mut views = HashMap::default();
         views.insert(crate::ViewKey {
@@ -3777,6 +3783,7 @@ mod tests {
             mips: 1,
             depth: false,
             base: 0,
+            host_transfer: false,
         });
         let mut views = HashMap::default();
         views.insert(crate::ViewKey {
@@ -3951,6 +3958,7 @@ mod tests {
             mips: 1,
             depth: false,
             base: 0,
+            host_transfer: false,
         });
         images.insert(res_table, crate::Img {
             image: img_table,
@@ -3962,6 +3970,7 @@ mod tests {
             mips: 1,
             depth: false,
             base: 0,
+            host_transfer: false,
         });
 
         // Slot 1 already shows `res_placed` / `img_placed` -> Stage C hits FastCommit op=4.
@@ -4149,7 +4158,7 @@ mod tests {
                 depth_or_array: 1, mips: 1, format: 28, samples: 1, quality: 0, layout: 0, flags: 0,
             },
             fmt: ash::vk::Format::R8G8B8A8_UNORM,
-            bpp: 4, layers: 1, mips: 1, depth: false, base: 0,
+            bpp: 4, layers: 1, mips: 1, depth: false, base: 0, host_transfer: false,
         });
         let mut views = HashMap::default();
         views.insert(crate::ViewKey {

@@ -1223,6 +1223,7 @@ mod tests {
             mips,
             depth: false,
             base,
+            host_transfer: false,
         }
     }
 

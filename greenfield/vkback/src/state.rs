@@ -137,6 +137,7 @@ pub struct ResidencyState {
     pub(crate) run_ring: Option<(Buf, arena::Ring)>,
     pub(crate) upload_ring: Option<(Buf, arena::Ring)>,
     pub cpu_uploads: (u64, u64),
+    pub host_image_copies: (u64, u64),
     pub(crate) runs: fill::RunCaches,
     pub gpu_filled: u64,
     pub byte_run_fills: (u64, u64),

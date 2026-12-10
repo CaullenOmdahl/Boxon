@@ -198,6 +198,9 @@ pub(crate) struct Img {
     /// get images of those levels only (`TextureInfo::base_level`, `held_from`), as boxon-gpu-vk's host
     /// copies (resource.rs `base_level`, `Made::base`). 0 for every other image.
     pub(crate) base: u32,
+    /// True when created with `VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT` for direct host copies
+    /// (`#224`); always false for GPU-written targets, depth images, and `umem`-filled textures.
+    pub(crate) host_transfer: bool,
 }
 
 impl Img {

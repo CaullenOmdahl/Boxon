@@ -5,6 +5,16 @@ pub mod vrs;
 
 use ash::{Device, Entry, Instance, vk};
 
+/// Device-level `VK_EXT_host_image_copy` dispatch handle and queried layout/memory caps (#224).
+pub struct HostImageCopy {
+    pub ext: ash::ext::host_image_copy::Device,
+    /// `VkPhysicalDeviceHostImageCopyPropertiesEXT::identicalMemoryTypeRequirements`.
+    pub identical_memory_types: bool,
+    /// True when either `identical_memory_types` is true or a `DEVICE_LOCAL | HOST_VISIBLE`
+    /// ReBAR heap (`>= 1 GiB`) exists so `HOST_TRANSFER_EXT` images do not starve a 256 MiB BAR.
+    pub vram_safe: bool,
+}
+
 pub struct Dev {
     pub entry: Entry,
     pub instance: Instance,
@@ -45,12 +55,62 @@ pub struct Dev {
     pub present_wait: bool,
     /// `VK_EXT_debug_utils` device handle when `VKB_DEBUG_LABELS=1` and supported (#226).
     pub debug_utils: Option<ash::ext::debug_utils::Device>,
+    /// `VK_EXT_host_image_copy` handle and layout/memory safety capabilities (#224).
+    pub host_image_copy: Option<HostImageCopy>,
     /// PCI vendor ID of the physical device (e.g. `0x1002` for AMD).
     pub vendor_id: u32,
     /// Per-format Vulkan properties cache to avoid repeated driver ioctls during image creation (#195).
     fmt_props: std::sync::RwLock<std::collections::HashMap<vk::Format, vk::FormatProperties>>,
+    /// Per-format cache for `VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT_EXT` on `OPTIMAL` images (#224).
+    fmt_host_transfer: std::sync::RwLock<std::collections::HashMap<vk::Format, bool>>,
     /// The memory layer that owns the device (keeps it alive).
     pub keep: Option<std::sync::Arc<umem::Memory>>,
+}
+
+unsafe fn probe_host_image_copy(
+    instance: &Instance,
+    phys: vk::PhysicalDevice,
+    dev: &Device,
+    mem: &vk::PhysicalDeviceMemoryProperties,
+    enabled: bool,
+) -> Option<HostImageCopy> {
+    if !enabled {
+        return None;
+    }
+    let mut hic_props = vk::PhysicalDeviceHostImageCopyPropertiesEXT::default();
+    let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut hic_props);
+    unsafe { instance.get_physical_device_properties2(phys, &mut p2) };
+    let count = hic_props.copy_dst_layout_count;
+    if count == 0 {
+        return None;
+    }
+    let identical_memory_types = hic_props.identical_memory_type_requirements == vk::TRUE;
+    let mut dst_layouts = vec![vk::ImageLayout::UNDEFINED; count as usize];
+    let mut hic_props2 = vk::PhysicalDeviceHostImageCopyPropertiesEXT::default();
+    hic_props2.copy_dst_layout_count = count;
+    hic_props2.p_copy_dst_layouts = dst_layouts.as_mut_ptr();
+    let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut hic_props2);
+    unsafe { instance.get_physical_device_properties2(phys, &mut p2) };
+    let len = (hic_props2.copy_dst_layout_count as usize).min(dst_layouts.len());
+    if !dst_layouts[..len].contains(&vk::ImageLayout::GENERAL) {
+        return None;
+    }
+    let rebar_vram = (0..mem.memory_type_count as usize).any(|i| {
+        let mt = mem.memory_types[i];
+        let heap = mem.memory_heaps.get(mt.heap_index as usize);
+        mt.property_flags.contains(
+            vk::MemoryPropertyFlags::DEVICE_LOCAL
+                | vk::MemoryPropertyFlags::HOST_VISIBLE
+                | vk::MemoryPropertyFlags::HOST_COHERENT,
+        ) && heap.is_some_and(|h| {
+            h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) && h.size >= (1 << 30)
+        })
+    });
+    Some(HostImageCopy {
+        ext: ash::ext::host_image_copy::Device::new(instance, dev),
+        identical_memory_types,
+        vram_safe: identical_memory_types || rebar_vram,
+    })
 }
 
 impl Drop for Dev {
@@ -136,6 +196,8 @@ impl Dev {
                 && has_ext(&instance, phys, ash::khr::ray_query::NAME);
             let mut accel_f = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
             let mut rq_f = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
+            let has_hic = has_ext(&instance, phys, ash::ext::host_image_copy::NAME);
+            let mut hic_f = vk::PhysicalDeviceHostImageCopyFeaturesEXT::default();
             let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f11).push_next(&mut f12).push_next(&mut f13).push_next(&mut dbf).push_next(&mut rob2).push_next(&mut mesh);
             if has_m5 {
                 f2 = f2.push_next(&mut m5f);
@@ -145,6 +207,9 @@ impl Dev {
             }
             if want_rt {
                 f2 = f2.push_next(&mut accel_f).push_next(&mut rq_f);
+            }
+            if has_hic {
+                f2 = f2.push_next(&mut hic_f);
             }
             instance.get_physical_device_features2(phys, &mut f2);
             // Kept on: robustBufferAccess2 requires it (as umem's full_features device, which notes why).
@@ -161,6 +226,9 @@ impl Dev {
                 exts.push(ash::khr::deferred_host_operations::NAME.as_ptr());
                 exts.push(ash::khr::acceleration_structure::NAME.as_ptr());
                 exts.push(ash::khr::ray_query::NAME.as_ptr());
+            }
+            if has_hic {
+                exts.push(ash::ext::host_image_copy::NAME.as_ptr());
             }
             let ci = vk::DeviceCreateInfo::default().queue_create_infos(&q).enabled_extension_names(&exts).push_next(&mut f2);
             let dev = instance.create_device(phys, &ci, None).map_err(e)?;
@@ -182,8 +250,15 @@ impl Dev {
             }
             let vrs = vrs::VrsCaps::probe(&instance, phys, |ext| has_ext(&instance, phys, ext));
             let debug_utils = has_debug_utils.then(|| ash::ext::debug_utils::Device::new(&instance, &dev));
+            let host_image_copy = probe_host_image_copy(
+                &instance,
+                phys,
+                &dev,
+                &mem,
+                has_hic && hic_f.host_image_copy == vk::TRUE,
+            );
             let (async_timeline, async_pool) = init_async_queue(&dev, None);
-            Ok(Dev { entry, instance, phys, dev, queue, family, present_queue: None, compute_queue: None, transfer_queue: None, async_timeline, async_pool, mem, pool, name, limits, m5, min_lod: false, depth_bounds, conservative: false, custom_border: false, ray_query, vrs, gpl_fast: false, present_wait: false, debug_utils, vendor_id, fmt_props: Default::default(), keep: None })
+            Ok(Dev { entry, instance, phys, dev, queue, family, present_queue: None, compute_queue: None, transfer_queue: None, async_timeline, async_pool, mem, pool, name, limits, m5, min_lod: false, depth_bounds, conservative: false, custom_border: false, ray_query, vrs, gpl_fast: false, present_wait: false, debug_utils, host_image_copy, vendor_id, fmt_props: Default::default(), fmt_host_transfer: Default::default(), keep: None })
         }
     }
 
@@ -225,8 +300,9 @@ impl Dev {
             let present_wait = m.has_present_wait();
             let debug_utils = (crate::envc!("VKB_DEBUG_LABELS").is_ok_and(|v| v == "1") && m.has_debug_utils())
                 .then(|| ash::ext::debug_utils::Device::new(&instance, &dev));
+            let host_image_copy = probe_host_image_copy(&instance, phys, &dev, &mem, m.has_host_image_copy());
             let (async_timeline, async_pool) = init_async_queue(&dev, compute_queue);
-            Ok(Dev { entry, instance, phys, dev, queue, family, present_queue, compute_queue, transfer_queue, async_timeline, async_pool, mem, pool, name, limits, m5, min_lod, depth_bounds, conservative, custom_border, ray_query, vrs, gpl_fast, present_wait, debug_utils, vendor_id, fmt_props: Default::default(), keep: Some(m) })
+            Ok(Dev { entry, instance, phys, dev, queue, family, present_queue, compute_queue, transfer_queue, async_timeline, async_pool, mem, pool, name, limits, m5, min_lod, depth_bounds, conservative, custom_border, ray_query, vrs, gpl_fast, present_wait, debug_utils, host_image_copy, vendor_id, fmt_props: Default::default(), fmt_host_transfer: Default::default(), keep: Some(m) })
         }
     }
 
@@ -449,6 +525,24 @@ impl Dev {
         let p = unsafe { self.instance.get_physical_device_format_properties(self.phys, fmt) };
         self.fmt_props.write().unwrap_or_else(|e| e.into_inner()).insert(fmt, p);
         p
+    }
+
+    /// Returns `true` when `fmt` supports `VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT_EXT`
+    /// on `OPTIMAL`-tiling images and the device has `VK_EXT_host_image_copy` active (#224).
+    #[inline]
+    pub fn format_host_image_transfer(&self, fmt: vk::Format) -> bool {
+        if self.host_image_copy.as_ref().is_none_or(|h| !h.vram_safe) {
+            return false;
+        }
+        if let Some(&ok) = self.fmt_host_transfer.read().unwrap_or_else(|e| e.into_inner()).get(&fmt) {
+            return ok;
+        }
+        let mut fp3 = vk::FormatProperties3::default();
+        let mut fp2 = vk::FormatProperties2::default().push_next(&mut fp3);
+        unsafe { self.instance.get_physical_device_format_properties2(self.phys, fmt, &mut fp2) };
+        let ok = fp3.optimal_tiling_features.contains(vk::FormatFeatureFlags2::HOST_IMAGE_TRANSFER_EXT);
+        self.fmt_host_transfer.write().unwrap_or_else(|e| e.into_inner()).insert(fmt, ok);
+        ok
     }
 
     /// Submits `cbs` onto the dedicated async compute queue (under its own queue mutex,

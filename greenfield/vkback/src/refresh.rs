@@ -204,8 +204,9 @@ impl VulkanBackend {
             }
             Some((info, Some(data))) => {
                 // The key (the contents' hash) only once the upload is recorded: a failed
-                // upload leaves the texture as it was, to be tried again.
-                match self.upload_info(&img, &info, &data) {
+                // upload leaves the texture as it was, to be tried again. Mid-frame refreshes pass
+                // `fresh_image = false` because the image may be in-flight on GPU queues (#224).
+                match self.upload_info(&img, &info, &data, false) {
                     Ok(()) => {
                         self.res.tex_keys.insert(id, (k, hash_bytes(&data)));
                         self.res.refreshed.0 += 1;

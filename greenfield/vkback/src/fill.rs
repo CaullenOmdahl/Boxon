@@ -282,7 +282,7 @@ impl VulkanBackend {
                         self.res.tex_keys.insert(id, (k, hash_bytes(&data)));
                         self.watch_texture(id, img, &info, vec![]);
                     }
-                    return self.upload_info(img, &info, &data);
+                    return self.upload_info(img, &info, &data, true);
                 }
                 Some((mut info, None)) if self.live && matches!(info.source, frame::texture::Source::TitleMemory { .. }) => {
                     // A retry of a first fill refused before (`refresh_dirty`, the texture is watched
@@ -948,7 +948,16 @@ impl VulkanBackend {
         Ok(())
     }
 
-    pub(crate) fn upload_info(&mut self, img: &Img, info: &frame::texture::TextureInfo, data: &[u8]) -> Result<(), String> {
+    /// Uploads CPU-detiled texture contents into `img`.
+    ///
+    /// When `fresh_image` is true (image not yet referenced by any in-flight GPU submission) and
+    /// `img.host_transfer` is enabled, copies directly via `VK_EXT_host_image_copy` and skips the
+    /// `upload_ring` / setup command buffer (#224). Mid-frame refreshes (`fresh_image = false`) and
+    /// unsupported formats fall back cleanly to `upload_ring` + `cmd_copy_buffer_to_image`.
+    pub(crate) fn upload_info(&mut self, img: &Img, info: &frame::texture::TextureInfo, data: &[u8], fresh_image: bool) -> Result<(), String> {
+        if fresh_image && self.try_host_image_copy(img, info, data) {
+            return Ok(());
+        }
         self.res.cpu_uploads.0 += 1;
         self.res.cpu_uploads.1 += data.len() as u64;
         // Live: staged in the host-visible upload ring (a buffer per upload was GTT that grew by
@@ -1008,6 +1017,74 @@ impl VulkanBackend {
             self.release_temp(st);
         }
         r
+    }
+
+    /// Attempts a direct zero-staging `VK_EXT_host_image_copy` upload and host-side
+    /// `UNDEFINED -> GENERAL` layout transition for a freshly created `img` (#224).
+    ///
+    /// INVARIANT (#224): Only call when `img` has no in-flight GPU reads/writes (`fresh_image`), and
+    /// cancel `pending_img_barriers` immediately once `vkTransitionImageLayoutEXT` transitions the
+    /// image out of `UNDEFINED`.
+    fn try_host_image_copy(&mut self, img: &Img, info: &frame::texture::TextureInfo, data: &[u8]) -> bool {
+        if !img.host_transfer {
+            return false;
+        }
+        let Some(hic) = self.d.host_image_copy.as_ref() else {
+            return false;
+        };
+        let aspect = aspect_of(img.fmt, false);
+        let expected = (img.mips * img.layers) as usize;
+        let mut regions = Vec::with_capacity(expected);
+        for s in &info.subresources {
+            let Some(mip) = img.level(s.mip) else { continue };
+            if s.layer >= img.layers {
+                continue;
+            }
+            if !s.offset.checked_add(s.size).is_some_and(|end| end <= data.len() as u64) {
+                return false;
+            }
+            regions.push(
+                vk::MemoryToImageCopyEXT::default()
+                    .host_pointer(unsafe { data.as_ptr().add(s.offset as usize).cast() })
+                    .image_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(aspect)
+                            .mip_level(mip)
+                            .base_array_layer(s.layer)
+                            .layer_count(1),
+                    )
+                    .image_extent(vk::Extent3D { width: s.width, height: s.height, depth: s.depth.max(1) }),
+            );
+        }
+        if regions.is_empty() || regions.len() != expected {
+            return false;
+        }
+        let full_range = vk::ImageSubresourceRange::default()
+            .aspect_mask(aspect)
+            .base_mip_level(0)
+            .level_count(img.mips)
+            .base_array_layer(0)
+            .layer_count(img.layers);
+        let transition = vk::HostImageLayoutTransitionInfoEXT::default()
+            .image(img.image)
+            .old_layout(vk::ImageLayout::UNDEFINED)
+            .new_layout(vk::ImageLayout::GENERAL)
+            .subresource_range(full_range);
+        if unsafe { hic.ext.transition_image_layout(std::slice::from_ref(&transition)) }.is_err() {
+            return false;
+        }
+        // Image is now in GENERAL layout even if copy fails; do not emit a duplicate UNDEFINED -> GENERAL barrier.
+        self.res.texw.cancel_img_barrier(img.image);
+        let copy_info = vk::CopyMemoryToImageInfoEXT::default()
+            .dst_image(img.image)
+            .dst_image_layout(vk::ImageLayout::GENERAL)
+            .regions(&regions);
+        if unsafe { hic.ext.copy_memory_to_image(&copy_info) }.is_err() {
+            return false;
+        }
+        self.res.host_image_copies.0 += 1;
+        self.res.host_image_copies.1 += data.len() as u64;
+        true
     }
 
     /// The host-visible upload ring, made on first use (`VKB_UPLOAD_RING_MB`, default 128).
@@ -1498,5 +1575,212 @@ mod tests {
 
         // Repeated `gaps == 0` cache hit -> unchanged.
         assert!(!reconcile_partial_min_lod_map(&mut partial_min_lod, img, None));
+    }
+
+    #[test]
+    fn host_image_copy_round_trip_bc1_bc7_and_rgba8() {
+        let tmp = std::env::temp_dir().join(format!("vkback-hic-roundtrip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let tools = crate::Tools::offline(
+            crate::shader::Containers::Store(None),
+            tmp.join("tr.sqlite"),
+            tmp.join("translate-dir"),
+            tmp.join("dxil-probe"),
+        );
+        let cfg = crate::Config {
+            tools,
+            capture: tmp.clone(),
+            shaders: Vec::new(),
+            skip_upload: Default::default(),
+            heap_slots: 64,
+            heap_addrs: Default::default(),
+        };
+        let mut be = crate::VulkanBackend::new(cfg).expect("VulkanBackend::new for HIC test");
+        if be.d.host_image_copy.as_ref().is_none_or(|h| !h.vram_safe) {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return;
+        }
+
+        for (idx, (dxgi_fmt, vk_fmt, w, h, mips)) in [
+            (28u32, vk::Format::R8G8B8A8_UNORM, 32u64, 16u32, 3u16),
+            (71u32, vk::Format::BC1_RGBA_UNORM_BLOCK, 32u64, 32u32, 3u16),
+            (99u32, vk::Format::BC7_SRGB_BLOCK, 32u64, 32u32, 3u16),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(
+                be.d.format_host_image_transfer(vk_fmt),
+                "expected HOST_IMAGE_TRANSFER_EXT support for {vk_fmt:?}"
+            );
+            let id = 0x5100 + idx as u64;
+            let desc = ResourceDesc {
+                dimension: 3,
+                alignment: 0,
+                width: w,
+                height: h,
+                depth_or_array: 1,
+                mips,
+                format: dxgi_fmt,
+                samples: 1,
+                quality: 0,
+                layout: 0,
+                flags: 0,
+            };
+            let key = TexKey::Object(id);
+            let info = TextureInfo::build(key, desc, None, None, 0).expect("TextureInfo::build");
+            let data: Vec<u8> = (0..info.contents_bytes as usize)
+                .map(|i| ((i.wrapping_mul(131)) ^ (i >> 5) ^ (0x3D + idx * 17)) as u8)
+                .collect();
+            let info_p = info.clone();
+            let data_p = data.clone();
+            be.set_texture_provider(Box::new(move |_| Some((info_p.clone(), Some(data_p.clone())))));
+
+            let before_hic = be.res.host_image_copies.0;
+            let before_cpu = be.res.cpu_uploads.0;
+            let img = be.make_image(&desc, id, Some(key)).expect("make_image");
+            assert!(img.host_transfer);
+            assert_eq!(be.res.host_image_copies.0, before_hic + 1);
+            assert_eq!(be.res.cpu_uploads.0, before_cpu);
+            assert!(!be.res.texw.has_pending_img_setup());
+
+            let rb = be
+                .d
+                .buffer_readback(data.len() as u64, vk::BufferUsageFlags::TRANSFER_DST)
+                .expect("readback buf");
+            let copies: Vec<vk::BufferImageCopy> = info
+                .subresources
+                .iter()
+                .map(|s| {
+                    vk::BufferImageCopy::default()
+                        .buffer_offset(s.offset)
+                        .image_subresource(
+                            vk::ImageSubresourceLayers::default()
+                                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                                .mip_level(s.mip)
+                                .base_array_layer(s.layer)
+                                .layer_count(1),
+                        )
+                        .image_extent(vk::Extent3D {
+                            width: s.width,
+                            height: s.height,
+                            depth: s.depth.max(1),
+                        })
+                })
+                .collect();
+            be.d.one_shot(|cb| unsafe {
+                let to_xfer = vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::HOST)
+                    .src_access_mask(vk::AccessFlags2::HOST_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
+                    .old_layout(vk::ImageLayout::GENERAL)
+                    .new_layout(vk::ImageLayout::GENERAL)
+                    .image(img.image)
+                    .subresource_range(
+                        vk::ImageSubresourceRange::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .level_count(img.mips)
+                            .layer_count(img.layers),
+                    );
+                be.d.dev.cmd_pipeline_barrier2(
+                    cb,
+                    &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_xfer)),
+                );
+                be.d.dev.cmd_copy_image_to_buffer(
+                    cb,
+                    img.image,
+                    vk::ImageLayout::GENERAL,
+                    rb.buf,
+                    &copies,
+                );
+                let to_host = vk::BufferMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                    .dst_access_mask(vk::AccessFlags2::HOST_READ)
+                    .buffer(rb.buf)
+                    .size(vk::WHOLE_SIZE);
+                be.d.dev.cmd_pipeline_barrier2(
+                    cb,
+                    &vk::DependencyInfo::default().buffer_memory_barriers(std::slice::from_ref(&to_host)),
+                );
+            })
+            .expect("one_shot readback");
+            let got = unsafe { std::slice::from_raw_parts(rb.ptr, data.len()) };
+            assert_eq!(got, &data[..], "mip-chain mismatch for {vk_fmt:?}");
+            be.d.free_buf(rb);
+            unsafe {
+                be.d.dev.destroy_image(img.image, None);
+                if img.mem != vk::DeviceMemory::null() {
+                    be.d.dev.free_memory(img.mem, None);
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn host_image_copy_falls_back_when_disabled_or_not_fresh() {
+        let tmp = std::env::temp_dir().join(format!("vkback-hic-fallback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let tools = crate::Tools::offline(
+            crate::shader::Containers::Store(None),
+            tmp.join("tr.sqlite"),
+            tmp.join("translate-dir"),
+            tmp.join("dxil-probe"),
+        );
+        let cfg = crate::Config {
+            tools,
+            capture: tmp.clone(),
+            shaders: Vec::new(),
+            skip_upload: Default::default(),
+            heap_slots: 64,
+            heap_addrs: Default::default(),
+        };
+        let mut be = crate::VulkanBackend::new(cfg).expect("VulkanBackend::new for fallback test");
+        let id = 0x5200u64;
+        let desc = ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 16,
+            height: 16,
+            depth_or_array: 1,
+            mips: 1,
+            format: 28,
+            samples: 1,
+            quality: 0,
+            layout: 0,
+            flags: 0,
+        };
+        let key = TexKey::Object(id);
+        let info = TextureInfo::build(key, desc, None, None, 0).expect("TextureInfo::build");
+        let data = vec![0xA5u8; info.contents_bytes as usize];
+        let mut img = be.make_image(&desc, id, None).expect("make_image");
+
+        // `fresh_image = false` (mid-frame refresh) must bypass VK_EXT_host_image_copy even if `img.host_transfer` is true.
+        img.host_transfer = true;
+        let before_hic = be.res.host_image_copies.0;
+        let before_cpu = be.res.cpu_uploads.0;
+        be.upload_info(&img, &info, &data, false).expect("fallback upload (not fresh)");
+        assert_eq!(be.res.host_image_copies.0, before_hic);
+        assert_eq!(be.res.cpu_uploads.0, before_cpu + 1);
+
+        // `host_transfer = false` even with `fresh_image = true` must take staging upload.
+        img.host_transfer = false;
+        be.upload_info(&img, &info, &data, true).expect("fallback upload (host_transfer=false)");
+        assert_eq!(be.res.host_image_copies.0, before_hic);
+        assert_eq!(be.res.cpu_uploads.0, before_cpu + 2);
+
+        let _ = be.d.one_shot(|_| {});
+        unsafe {
+            be.d.dev.destroy_image(img.image, None);
+            if img.mem != vk::DeviceMemory::null() {
+                be.d.dev.free_memory(img.mem, None);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

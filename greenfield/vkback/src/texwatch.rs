@@ -577,6 +577,16 @@ impl TexWatch {
         self.pending_img_barriers.push((image, range));
     }
 
+    /// Removes `image` from `pending_img_barriers` after `vkTransitionImageLayoutEXT` completes
+    /// its `UNDEFINED -> GENERAL` transition on the host (#224).
+    ///
+    /// Returns `true` if a pending barrier was removed.
+    pub fn cancel_img_barrier(&mut self, image: vk::Image) -> bool {
+        let before = self.pending_img_barriers.len();
+        self.pending_img_barriers.retain(|(im, _)| *im != image);
+        self.pending_img_barriers.len() != before
+    }
+
     /// Queues a whole-image zero clear for `image` in the active setup batch (after its barrier).
     pub fn queue_img_clear(&mut self, image: vk::Image, range: vk::ImageSubresourceRange, is_depth: bool) {
         self.pending_img_clears.push((image, range, is_depth));
@@ -820,5 +830,19 @@ mod tests {
         w.refresh_begin_frame(11);
         assert!(w.dirty.contains(&42));
         assert!(w.next_frame_dirty.is_empty());
+    }
+
+    #[test]
+    fn texwatch_cancel_img_barrier_removes_only_target_image() {
+        use vk::Handle;
+        let mut w = TexWatch::default();
+        let r = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
+        w.queue_img_barrier(vk::Image::from_raw(10), r);
+        w.queue_img_barrier(vk::Image::from_raw(20), r);
+        assert!(w.cancel_img_barrier(vk::Image::from_raw(10)));
+        assert!(!w.cancel_img_barrier(vk::Image::from_raw(10)));
+        let (barriers, _) = w.take_pending_img_setup();
+        assert_eq!(barriers.len(), 1);
+        assert_eq!(barriers[0].0.as_raw(), 20);
     }
 }

@@ -114,7 +114,7 @@ impl Memory {
             }
             let feats = vk::PhysicalDeviceFeatures::default()
                 .sparse_binding(sparse_ok).sparse_residency_buffer(sparse_ok);
-            let (device, gpl_ok, present_wait, ray_query) = if cfg.full_features {
+            let (device, gpl_ok, present_wait, ray_query, hic_ok) = if cfg.full_features {
                 let mut g11 = vk::PhysicalDeviceVulkan11Features::default();
                 let mut g12 = vk::PhysicalDeviceVulkan12Features::default();
                 let mut g13 = vk::PhysicalDeviceVulkan13Features::default();
@@ -188,6 +188,13 @@ impl Memory {
                     exts.push(ash::khr::ray_query::NAME.as_ptr());
                     g2 = g2.push_next(&mut accel_feat).push_next(&mut rq_feat);
                 }
+                // Direct host-to-image uploads for non-target CPU-detiled textures (#224).
+                let want_hic = has(ash::ext::host_image_copy::NAME);
+                let mut hic_feat = vk::PhysicalDeviceHostImageCopyFeaturesEXT::default();
+                if want_hic {
+                    exts.push(ash::ext::host_image_copy::NAME.as_ptr());
+                    g2 = g2.push_next(&mut hic_feat);
+                }
                 // Every queried feature stays on, robustBufferAccess included: robustBufferAccess2 requires it
                 // (VUID-VkPhysicalDeviceRobustness2FeaturesEXT-robustBufferAccess2-04000), and vkd3d-proton
                 // enables both (device.c:2625 requires robustness2; it never turns robustBufferAccess off).
@@ -212,12 +219,13 @@ impl Memory {
                 let rt_ok = want_rt
                     && accel_feat.acceleration_structure == vk::TRUE
                     && rq_feat.ray_query == vk::TRUE;
-                (dev, gpl_ok, pwait_ok, rt_ok)
+                let hic_ok = want_hic && hic_feat.host_image_copy == vk::TRUE;
+                (dev, gpl_ok, pwait_ok, rt_ok, hic_ok)
             } else {
                 let mut dci = vk::DeviceCreateInfo::default()
                     .enabled_features(&feats).queue_create_infos(&qci).enabled_extension_names(&exts).push_next(&mut f12);
                 if va_report { dci = dci.push_next(&mut vaf); }
-                (instance.create_device(pdev, &dci, None)?, false, false, false)
+                (instance.create_device(pdev, &dci, None)?, false, false, false, false)
             };
             let mut ext = os::create_ext_dev(&instance, &device);
 
@@ -276,7 +284,7 @@ impl Memory {
             let mut cfg = cfg;
             gpusel::clamp_vram_limit_for_device(&mp, &mut cfg);
             Ok(Memory {
-                cfg, _entry: entry, instance, pdev, device, ext, queue_family: qf, has_budget, capture_replay, gpl_fast, present_wait, ray_query, debug_utils: want_debug_utils, sparse_queue, present_queue, compute_queue, transfer_queue, order, device_bias: 0.into(),
+                cfg, _entry: entry, instance, pdev, device, ext, queue_family: qf, has_budget, capture_replay, gpl_fast, present_wait, ray_query, debug_utils: want_debug_utils, host_image_copy: hic_ok, sparse_queue, present_queue, compute_queue, transfer_queue, order, device_bias: 0.into(),
                 types, heaps, max_bo, lookup: Lookup::new(), state: Mutex::new(State::new()), idle: Condvar::new(),
                 held: Default::default(), used: Default::default(), host_cache: HostCache::new(),
                 map_gen: 1.into(), migrate_dma: Mutex::new(None),
@@ -307,6 +315,8 @@ impl Memory {
     pub fn has_ray_query(&self) -> bool { self.ray_query }
     /// `VK_EXT_debug_utils` enabled on the Vulkan instance (for command-buffer region labels).
     pub fn has_debug_utils(&self) -> bool { self.debug_utils }
+    /// `VK_EXT_host_image_copy` enabled with `hostImageCopy` feature active (#224).
+    pub fn has_host_image_copy(&self) -> bool { self.host_image_copy }
     /// Whether the Vulkan driver supports host-pointer aliasing (`MapViewOfFile3` / `dma-buf` `mmap`).
     pub fn supports_host_alias(&self) -> bool { os::supports_host_alias(self) }
     /// VK_EXT_conservative_rasterization enabled (full_features and offered: no feature struct).
