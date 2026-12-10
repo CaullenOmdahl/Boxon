@@ -25,6 +25,16 @@ flowchart TB
 
 ---
 
+## Milestone & Release Convention
+
+Boxon's GitHub milestones follow a **capability-gated** scheme rather than a fixed countdown to `v1.0.0`:
+
+- **`v0.x.0` (`v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, …):** Focused incremental development and tuning waves (streaming/frame-pacing, GPU/shader efficiency, fidelity features, etc.). New `v0.x.0` milestones are added freely whenever additional optimization opportunities or areas needing work are identified.
+- **`v1.0.0`:** Not a sequential version number after `v0.9.0` — it represents reaching a **100% playable state** (complete core Xbox Series X|S hardware, GDK, audio, input, and visual parity).
+- **`v1.x`:** Post-1.0 enhancements beyond core Xbox Series X|S parity (e.g., closed-loop DRS governor, handheld/low-CPU optimizations, native Windows host Vulkan backend, Apple Silicon portability).
+
+---
+
 ## Phased Roadmap
 
 ### Phase 1 — Clean Platform Separation & Metadata (`P2`)
