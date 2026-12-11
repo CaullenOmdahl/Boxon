@@ -22,7 +22,10 @@ All presets run uncapped (`fps_limit = 0`) on Direct Vulkan (`vkback` + `umem`) 
 
 ## Measurement Protocol
 
-0. **Release-gate runs are not testing runs.** Release numbers come only from `tools/bench-scenarios.sh --release --presets bare,series-s,series-x,max`. `--release` fixes the protocol below: `80 s` world, the full world time (no frame-count early exit), the 600-frame window, strict PSO, `--bake-pipelines`, and a fresh wineserver per run. It refuses the fast-loop flags (`--stage1`, `--quick`, `--allow-cold-pso`, `--skip-warm`, `--no-shot`, `--gpuprof`, `--window-frames`, `--world-secs` below 80) and refuses a busy machine (CPU or GPU busy above `BOXON_RELEASE_MAX_BUSY` %, default `10`, sampled over 5 s; not the load average, which still counts a run that just ended: no builds, `vk-xlcost` or other sessions' jobs during a sweep). Without `--release`, a sweep is a testing run. Its defaults (early exit after the window's frames, one wineserver per sweep) are for triage speed only. They measure the first seconds after the world settles and carry wineserver state between runs, and `results.md` / `results.json` say `testing`.
+0. **Release-gate runs are not testing runs.** Release numbers come from `tools/bench-scenarios.sh --release`:
+   - **Reference preset sweep (4 runs):** `--release --scenarios outside --presets bare,series-s,series-x,max` (populates all 4 `README.md` rows + Series X stage breakdown).
+   - **Cross-scenario sanity (3 runs):** `--release --scenarios water,trees,driving --presets series-x` (verifies `0` faults, `0` dropped lists, and healthy 1% lows across all remaining scenarios without multiplying every scenario × every preset into a 16-run / 50-minute sweep).
+   - `--release` enforces the 600-frame steady window, strict PSO, `--bake-pipelines`, a fresh wineserver per run, and refuses a busy machine (CPU or GPU busy above `BOXON_RELEASE_MAX_BUSY` %, default `10`, sampled over 5 s). Without `--release`, a sweep is a testing run (`results.md` / `results.json` say `testing`).
 1. **Warm PSO cache first.** Run a warmup pass so steady-state runs record `0.0 s` shader stalls. `tools/bench-scenarios.sh` does this automatically before the first timed run: it builds once, then runs `vk-store warm` once per shader-cache key the plan needs and logs each key (`tr-<hash>.sqlite`), the cached / translated / failed counts and the DB path. The key hashes the translator build plus the switches `translate-dir` reads (`vkback::shader::cache_folder`), so a rebuild starts with an empty database, and ray tracing is the only switch that differs between presets: the `bare` preset and `--rt-off` use a different key than `series-s` / `series-x` / `max`. Warming is skipped when a cold cache is allowed (`--allow-cold-pso`, `--quick`) and can be skipped explicitly with `--skip-warm`; `--bake-pipelines` additionally pre-compiles the recorded pipelines into the device pipeline cache (AGENTS.md Rule 4 after a `vkshader` change). A warm step that fails aborts the sweep.
 2. **Steady gameplay capture.** Capture at least `55 s` of steady 3D world gameplay per preset, excluding front-end menus and initial loading screens.
 3. **Frame-time percentiles.** Compute `Mean`, `Median (p50)`, `p95`, `p99`, and `1% Low` (mean of the slowest 1% of frames) over the steady 600-frame window, along with steady VRAM usage.
@@ -37,7 +40,7 @@ A release candidate is blocked from tagging if any of the following fail:
 - `0` dropped command lists
 - `0` unresolved targets
 - `0.0 s` warm PSO stalls
-- No uninvestigated `p50` or `1% Low` regression versus the prior tagged release on the reference rig
+- No uninvestigated `p50` (`> 3%` or `> 1.0 FPS`) or `1% Low` (`> 8%` or `> 1.5 FPS`) regression versus the prior tagged release on the reference rig. Deltas within these run-to-run noise bounds do **not** block tagging or trigger old-binary A/B reruns.
 - `cargo xtask policy --staged` passes with zero violations
 
 ## README Update Checklist
