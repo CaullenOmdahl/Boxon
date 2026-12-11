@@ -20,7 +20,7 @@ Standard operating procedure for diagnosing rendering, shader, residency, and fr
 5. **Check for Masked / Overlapped Bottlenecks (`AGENTS.md` Rule 17):**
    - If an optimization slashes its target counter (e.g., 10–30× fewer jobs or a major drop in one subsystem's time) while headline frame/hitch time barely moves, do **not** automatically conclude the target was irrelevant. In parallel CPU/GPU/streaming pipelines (`Total = max(A, B)`), cutting `A` can simply expose a co-dominant ceiling `B`.
    - Diff the per-stage breakdown of the slow frames (`off` vs `on`): if a *different* stage now dominates those frames, you exposed `B` (attack `B` next); if the *same* stage dominates at nearly the same duration, `A` was genuinely minor.
-   - When shelving/reverting a change that is masked or not yet worth its maintenance cost, record it in [unknowns.md](unknowns.md) and the linked issue as **`Shelved — Masked / Revisit After <B>`** (separate from **`Falsified / Do Not Repeat`**), including:
+   - When shelving, reverting, or closing an issue/experiment because headline gains were within noise or masked by `<B>`, apply the **`shelved-masked`** GitHub label (`gh issue edit <N> --add-label shelved-masked`) and record it in [unknowns.md](unknowns.md) under `Shelved / Revisit Queue` (separate from **`Falsified / Do Not Repeat`**), including:
      1. Exact A/B numbers (`n` runs, target counter delta, headline metric delta).
      2. The co-dominant ceiling `B` and concrete reopen trigger.
      3. The minimal reproducible patch, branch, or commit SHA so revisiting it later takes minutes instead of re-deriving it from scratch.

@@ -10,7 +10,7 @@ Tracks unresolved defects with verified observations, ruled-out hypotheses (do n
 
 ### Shelved vs. Ruled-Out Dispositions (`AGENTS.md` Rule 17)
 - **Falsified / Do Not Repeat:** The mechanism was disproven or caused a hard correctness/regression failure with no viable path.
-- **Shelved — Masked / Revisit After `<B>`:** The target counter dropped substantially, but headline frame/hitch time was capped by a parallel ceiling `<B>` (`max(A, B)`) or the current ROI did not justify the maintenance cost. Always record A/B numbers (`n`), the reopen trigger, and the reproducible patch/commit so it can be re-tested cheaply once `<B>` moves.
+- **Shelved — Masked / Revisit After `<B>` (`shelved-masked` label):** The target counter dropped substantially, but headline frame/hitch time was within noise, capped by a parallel ceiling `<B>` (`max(A, B)`), or not yet worth its maintenance cost. Tag the GitHub issue with `shelved-masked` (`gh issue edit <N> --add-label shelved-masked`) and record A/B numbers (`n`), the reopen trigger, and the reproducible patch/commit in the `Shelved / Revisit Queue` below.
 
 ---
 
@@ -78,3 +78,16 @@ Tracks unresolved defects with verified observations, ruled-out hypotheses (do n
 `boxon-core::logging` installed a `LevelFilter::TRACE` layer **and** the `BOXON_LOG` filter in diagnostics builds. `tracing::enabled!` consults the union of layers, so the default `info` filter still enabled every `DEBUG` callsite and its field formatting. `boxon-diag.exe` therefore booted far slower than the release binary and missed the smoke-gate world window.
 
 `cap_for()` now caps the global maximum at the configured filter (still bounded by the build: `TRACE` for diagnostics, `INFO` otherwise). A diagnostics build at `info` no longer executes debug-only blocks; `BOXON_LOG=debug` still enables them. Unit tests cover both (`info` keeps debug off, `debug` is on only in diagnostics builds). Live verification of `boxon-diag.exe` remains pending a free GPU.
+
+---
+
+## Shelved / Revisit Queue (`shelved-masked`)
+
+Experiments or sub-items shelved/closed because headline gains were within noise or masked by a co-dominant ceiling (`AGENTS.md` Rule 17). Re-test only when the stated reopen trigger fires.
+
+| Issue | Optimization / Sub-Item | What Moved vs. Headline | Exposed Ceiling (`B`) & Reopen Trigger | Reproducible Artifact |
+| :--- | :--- | :--- | :--- | :--- |
+| `#247` (`shelved-masked`) | Guest-thread `MXCSR` FTZ/DAZ denormal flushing (`BOXON_DENORMALS=flush`) | Guest CPU prep `-13%` (`4.5 → 3.9 ms/f` on `bare`); headline FPS within scene/cutscene noise | **GPU-bound ceiling** (`28.5 ms/f` on Series X). Revisit once GPU frame time drops onto CPU-bound territory or on weaker-CPU rigs. | Branch `perf/247-mxcsr-ftz` / closing comment on `#247` |
+| `#136` (`shelved-masked`) | Wave-level compute lowering (`ReadFirstLane` / wave-coalesced atomics) | Deferred when Boxon was CPU-bound (`slot_reads` ~2.1 s / 60f) | **Reopen trigger active:** Series X is now 61.6% GPU-bound (`28.5 ms/f`). Revisit if `gpuprof` confirms hot compute wave-ALU passes. | `#136` evaluation notes |
+| `#234` (`shelved-masked`) | Steady-state TLAS readback (`~1.2 ms/call`) | Inst-ring prewarm & `read_backing` lock shipped; steady readback deferred | **GPU-bound ceiling** (CPU renderer `~17 ms` of `45 ms` frame). Revisit once GPU time drops near `~20 ms/f`. | `#234` closing comment |
+| `#236` *(open; sub-experiment shelved)* | Patched RADV `BOXON_RADV_SPARSE_DELAY=2` (per-batch BO scratch flush) | SDMA PT jobs `-27×` (`~95k → ~3.5k`), in-world neutral (`21.17` vs `21.07` FPS, 1% low `17.60` vs `17.50`); cutscene `sum>80 ms` only `-5.4%` (`6.53 → 6.18 s`, `n=3`) | **Non-SDMA cutscene ceiling** (`drm_exec`/BO-reservation contention or streaming CPU/IO). Revisit after `B` is cut or `amdgpu.vm_update_mode=3` shows >20% headroom. | 163-line Mesa 26.3.1 diff attached to `#236` |
