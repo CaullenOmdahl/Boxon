@@ -175,6 +175,7 @@ if [[ ! -f "$MANIFEST" ]]; then
 fi
 
 mkdir -p "$OUT_DIR"
+OUT_DIR="$(realpath "$OUT_DIR")"
 rm -f "$OUT_DIR/results.json" "$OUT_DIR/results.md"
 
 PLAN_TSV="$OUT_DIR/.plan.tsv"
@@ -279,14 +280,25 @@ RUNS_TSV="$OUT_DIR/.runs.tsv"
 
 NUM_PLANNED="$(wc -l < "$PLAN_TSV" 2>/dev/null || echo 0)"
 SWEEP_KEEP_WS=0
-if [[ "$KEEP_WINESERVER" -eq 1 && "$NUM_PLANNED" -gt 1 ]]; then
-  SWEEP_KEEP_WS=1
-  cleanup_sweep_wineserver() {
-    local run_prefix="${WINEPREFIX:-${STEAM_COMPAT_DATA_PATH:-$HOME/.local/share/victory-proton-custom}/pfx}"
+[[ "$KEEP_WINESERVER" -eq 1 && "$NUM_PLANNED" -gt 1 ]] && SWEEP_KEEP_WS=1
+# At sweep exit: stop the sweep's wineserver, then reap what this sweep's runs left behind. A run
+# whose wineserver was kept leaves its gamescopereaper waiting on a winedevice.exe that outlives
+# the server (rule 16: no orphan processes). Only reapers whose command names this sweep's run
+# directories are touched.
+cleanup_sweep() {
+  local run_prefix="${WINEPREFIX:-${STEAM_COMPAT_DATA_PATH:-$HOME/.local/share/victory-proton-custom}/pfx}"
+  if [[ "$SWEEP_KEEP_WS" -eq 1 ]]; then
     WINEPREFIX="$run_prefix" "$HOME/.local/share/victory-proton/proton-custom/files/bin/wineserver" -k 2>/dev/null || true
-  }
-  trap cleanup_sweep_wineserver EXIT INT TERM
-fi
+  fi
+  local reapers r
+  reapers="$(pgrep -f "^gamescopereaper -- $OUT_DIR/" || true)"
+  [[ -z "$reapers" ]] && return 0
+  for r in $reapers; do pkill -TERM -P "$r" 2>/dev/null || true; done
+  sleep 2
+  for r in $reapers; do pkill -KILL -P "$r" 2>/dev/null || true; kill "$r" 2>/dev/null || true; done
+  echo "[bench-scenarios] reaped $(wc -w <<< "$reapers") leftover gamescopereaper(s) of this sweep" >&2
+}
+trap cleanup_sweep EXIT INT TERM
 
 while IFS='|' read -r S_NAME P_NAME S_DATA_DIR S_SLOT S_INPUT S_WORLD S_SETTLE; do
   TAG="${P_NAME:-custom}"
