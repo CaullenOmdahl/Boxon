@@ -568,12 +568,16 @@ while kill -0 "\$PID" 2>/dev/null; do
         if [[ "${ENTER_VEHICLE_FIRST}" -eq 1 ]]; then
           sleep 5
         fi
-        echo \$((\$(date +%s) - BASE_TS)) > "$OUT_DIR/.measure_start_sec"
-      else
-        echo \$((NOW - BASE_TS)) > "$OUT_DIR/.measure_start_sec"
       fi
+      LAST_CSV_T=""
       if [[ -f "$VKB_PORTWATCH_CSV" ]]; then
         SETTLE_CSV_LINES=\$(wc -l < "$VKB_PORTWATCH_CSV" 2>/dev/null || echo 0)
+        LAST_CSV_T=\$(tail -n 1 "$VKB_PORTWATCH_CSV" 2>/dev/null | cut -d',' -f1 || true)
+      fi
+      if [[ "\$LAST_CSV_T" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+        echo "\$LAST_CSV_T" > "$OUT_DIR/.measure_start_sec"
+      else
+        echo \$((\$(date +%s) - BASE_TS)) > "$OUT_DIR/.measure_start_sec"
       fi
     fi
     READY_TO_SHOT=0
