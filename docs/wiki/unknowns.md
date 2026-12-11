@@ -382,6 +382,40 @@ Software traversal is faster, steadier at p95, and does not take the `gfxhub` fa
 
 ---
 
+## U16 — `#277` BVH node offset 16-byte alignment (`buffer_load_dwordx4`) — shelved (`t3/shelved-277-bvh-x4`, not merged; `2026-12-12`)
+
+- **Setup:** `bvh_node_words` emitted `((lo >> 6) & 0x1FFFFFF) << 6` with alignment 16 so `dxil-spirv` kept `v4uint` loads instead of splitting to four scalar loads (`TRANSLATOR_VERSION=18` on the branch; **`main` stays at `TRANSLATOR_VERSION=17`**).
+- **Offline `vk-xlcost` (same containers, v17 vs v18):**
+  - `f22a76fc`: buffer loads `401 → 251`, `buffer_load_dwordx4` `6 → 56`, instructions `9016 → 8879`, VGPRs `96 → 96`, **waterfalls `101 → 121`**, RADV latency estimate `+4–5%`.
+  - `6d7fe774`: `863 → 653` loads (`16 → 86` x4), `3592426e`: `696 → 456` (`9 → 89` x4), `36f04a4e`: `354 → 234` (`1 → 41` x4).
+- **Live `series-x` `outside` (`n=2` interleaved per arm, same `libvkback_unix.so` with `VKB_BATCH_CLAMP=1`, `0` faults, `0` dropped lists, `0` translated):**
+  - Frame mean (excluding the single serialized `gpuprof` frame): base v17 `43.42 / 44.01 ms` vs v18 `44.32 / 44.29 ms`; p95 `49.11 / 49.09` vs `50.11 / 51.32 ms`.
+  - `op: dispatch`: `24.28 / 24.42` vs `24.10 / 24.39 ms`; four BVH walkers summed: `4.71 / 4.45` vs `4.49 / 4.47 ms`.
+  - GPU busy (`VKB_LAT`): `42.52 / 42.72` vs `43.07 / 42.89 ms`.
+- **Verdict (Rule 11 / Rule 17):** Kill switch not met — BVH walkers are waterfall- and latency-bound, not load-count-bound, and the shift/and/shift address form increased waterfall count (`101 → 121`). Left out of `v0.9.0` to avoid a `TRANSLATOR_VERSION` cache bust for zero live gain; preserved on `origin/t3/shelved-277-bvh-x4` (`231ad65`).
+
+---
+
+## U17 — ExecuteIndirect clamp windows recorded in the body CB (`O42`) — T3 live (`bare` `outside`, `VKB_BATCH_CLAMP=0` vs `1`, `2026-12-12`)
+
+- **Setup:** `bare` (`series-s`, RT off, `1920x1080` at `0.50`) `outside`, `--stage1 --no-early-exit --no-shot`, `VKB_LAT`, `n=1` per arm, last 300 presents; `0` faults, `0` dropped lists, `0` translated.
+
+  | metric | `VKB_BATCH_CLAMP=0` | `=1` (default) |
+  | :--- | ---: | ---: |
+  | `VkCommandBuffer`s / frame | `506.8` | `263.3` (`-48%`) |
+  | submissions / frame (`submit` events) | `13.60` | `13.68` |
+  | indirect clamps / frame | `6408` | `6405` |
+  | `prologues` / clamp dispatches / frame | `139.0 / 139.0` | `139.4 / 139.4` |
+  | frame mean / p50 / p95 / p99 | `31.45 / 31.29 / 38.16 / 47.07 ms` | `30.74 / 30.37 / 38.49 / 45.59 ms` |
+  | 1% low | `20.8` fps | `19.8` fps |
+  | GPU busy / idle (`VKB_LAT`) | `28.19 / 3.11 ms` | `27.55 / 3.19 ms` |
+
+  `series-x` `outside` (`=1`): `279.7–281.5` `VkCommandBuffer`s/frame, `160.5` clamp dispatches for `7330` clamps/frame.
+- **Visual gate:** `series-x` `outside`, 600-frame window `23.8` fps mean, `0` faults, `0` dropped, `0` unresolved, `0` translated; `shot-1.png` vs cached `main-40c6289`: **PASS**.
+- **Verdict (Rule 17):** Banked clean win — `-48%` `VkCommandBuffer`s/frame (`506.8 → 263.3`) with unchanged clamp work, clean visual parity, and neutral-or-better frame time (`31.45 → 30.74 ms`, within `~1 ms` noise). Merged to `main` for `v0.9.0`.
+
+---
+
 ## Ranked GPU time per frame (`outside`, RX 6800, Mesa 26.3.2, 2026-12-12)
 
 All three presets are GPU-bound; host idle is under `3 ms/frame` (the U5 threshold). Rank the GPU, not submission.
@@ -430,5 +464,6 @@ Experiments or sub-items shelved/closed because headline gains were within noise
 | `#236` *(fixed by `43556c7`, CPU-only-space views unbound: cutscene −25..−37%; this RADV sub-experiment stays shelved, GPU-visible binds follow up in `#260`)* | Patched RADV sparse binds with `AMDGPU_VM_DELAY_UPDATE` (Mesa 26.3.1, `BOXON_RADV_SPARSE_DELAY`): mode `1` = delay every REPLACE to the next CS; mode `2` = delay within one `vkQueueBindSparse` + one scratch-VA flush per touched BO | Mode 2: SDMA PT jobs `-27×` (`~95k → ~3.5k`), in-world neutral (`21.17` vs `21.07` FPS, 1% low `17.60` vs `17.50`, `n=3` vs `9`); cutscene `sum>80 ms` `-5%` (`6.53 → 6.18 s`). Mode 1: cutscene `-16%` (`5.49 s`, `n=10`) but in-world 1% low `17.50 → 16.35` and p95 `52.8 → 54.1 ms` (median): PT work moved onto the gfx CS. `frames.py` slow-frame split (ms above 80 ms, `n=2`/arm): `title:io` `~2,350` off → `~530` mode 1 / `~1,800` mode 2, i.e. the PT updates are the title:io stall; mode 1 hands it to the renderer (`submit/present` + `texture/stream` + `slots` `~0` → `~1,370`) | **`B` = `gpu`-class frames** (single long Executes, `1.2–1.9 s` above the line in every arm, unchanged), plus, for mode 1, renderer submit. Reopen when `#260` (GPU-visible sparse-bind reduction) cuts umem's cutscene `GEM_VA` op volume ≥50%, or the cutscene `gpu` class is under `~0.3 s` (re-run mode 2, `n≥3`, outside/water/trees). `amdgpu.vm_update_mode=3` is ruled out (see Ruled-Out Performance Experiments). | 163-line Mesa 26.3.1 diff in the 2026-12-11 comment on `#236` (scratch build: `-Dvulkan-drivers=amd -Dllvm=disabled`, `VK_ICD_FILENAMES`); rebase onto the installed Mesa (now 26.3.2) before re-running |
 | `#262` (`shelved-masked`) | Optimized (monolithic) graphics pipelines in `bake-pipelines`, with fast-link on miss and a background upgrade (`VKB_GPL_UPGRADE`) | Live (`outside`, series-x, 2026-12-11, one `main` run, two on, one off on the same binary and cache; all `2919` graphics pipelines optimized from cache, `0` fast-linked, `0` faults, `0` dropped lists). **Draw time did not move:** `f0c7efd2`+`7d85c9ca` `3.09` (`main`) / `3.10`, `3.19` (on) / `3.09 ms` (off); the 5 draw pipelines in all four frames `4.93` / `4.99`, `4.70` / `4.98 ms`. 600-frame mean `47.02` / `45.80`, `46.65` / `47.19 ms`: a possible `~1 ms` that is not separable from run-to-run spread (other runs of unchanged draws `46.66`-`47.90`). Bake `8.9 s`, cache `209.6 -> 240.3 MB`. | **No draw-time ceiling was exposed:** linked and monolithic shaders cost the same here. Reopen if a Mesa/RADV change or another scene shows fast-linked shaders costing draw time, or if an interleaved `n>=3` on/off shows a frame-time gain `> 1 ms`. | Branch `t3/shelved-262-on-263` on origin (commit `fb9195b`, conflicts with `#263` resolved; original `f25740e`). **Fix before un-shelving:** `VKB_GPL_UPGRADE=0` is half-wired (Rule 15): the inline paths in `backend_init.rs` (job queue closed / not live) still build monolithic pipelines instead of `make_gpl`. The background upgrade and swap path never ran on a GPU (`0` fast-linked). Details in the `#262` comment. |
 | `#261` (`shelved-masked`) | Seven opt-in `BOXON_SHADER_OPT` passes: cheaper normalized/f16/ushort conversions, jump forwarding, loop-tail duplication, LICM, loop-limit exits (all on: `65343`) | Live (`outside`, series-x, RX 6800, 2026-12-11; `n=4` default (the cached baseline and three same-day runs) vs `n=3` all on, one `gpuprof mode=op` frame and a 300-frame window each; `0` faults, `0` dropped lists): five hot compute shaders `6.03 / 6.23 / 5.87 / 5.86 -> 5.67 / 5.83 / 5.88 ms` (mean `-0.21`); `13` matched dispatch pipelines `9.08 / 9.23 / 8.94 / 8.97 -> 8.75 / 8.97 / 8.94 ms`; `2dc364df` `1.08-1.10 -> 1.03` in every run. No headline gain: total dispatch `24.35 / 24.16 / 24.07 / 23.74 -> 24.22 / 24.99 / 24.08 ms`, total draw `18.43 / 19.15 / 18.63 / 17.80 -> 19.52 / 18.80 / 17.85 ms`, frame mean `46.87 / 46.56 / 46.58 / 46.65 -> 47.89 / 48.35 / 46.50 ms` (the two slow runs shared the machine with other jobs). Offline `vk-xlcost`, five hot shaders and `2bf91065`: instructions `-1.7..-5.6%` except `2dc364df` `+2.2%` (VGPRs `96 -> 80`, subgroups/SIMD `10 -> 12`), spills unchanged; RADV's latency estimate rises `1.4-1.9x` on four of them, from the graph passes. No visual check of the all-on arm and no all-compute `vk-xlcost` sweep | Not a masked ceiling so much as a small gain (`~0.2 ms` of dispatch) against about `1200` lines of non-test code, most of it control-flow rewriting, and a change in what a lane does after the loop limit. Revisit if a hot compute shader's cost is tied to loop-invariant arithmetic or VGPR occupancy; start with the graph passes (they alone give `f22a76fc`'s instruction drop and `2dc364df`'s VGPRs; the lowering trio gives `2bf91065`'s `-540` instructions) | Local branch `t3/shelved-261-vkshader-cfg-loop` (`17ec661`); its `O35` row needs a new number on re-apply |
+| `#277` sub-experiment (`t3/shelved-277-bvh-x4`) | 16-byte aligned BVH node offsets (`((lo >> 6) & 0x1FFFFFF) << 6`) so `dxil-spirv` emits `buffer_load_dwordx4` (`U16`) | Offline `vk-xlcost`: buffer loads `-24..-37%` (`401→251` on `f22a76fc`, `buffer_load_dwordx4` `6→56`), but waterfalls rose `101→121` and RADV latency rose `+4–5%`. Live `series-x` `outside` (`n=2` interleaved): frame mean `43.42/44.01` vs `44.32/44.29 ms`, four BVH walkers summed `4.71/4.45` vs `4.49/4.47 ms`, `op: dispatch` `24.28/24.42` vs `24.10/24.39 ms`. | **Waterfall/latency ceiling:** BVH walkers are waterfall-bound (2 GiB `memory_flat` views) rather than load-count-bound. Reopen only if flat-memory waterfalling is eliminated (e.g. direct BDA emission without per-access VGPR bloat) so `dwordx4` coalescing can pay off. | Branch `origin/t3/shelved-277-bvh-x4` (`231ad65`) |
 
 Removed from this queue on 2026-12-11: `#234` (steady TLAS readback was deferred, never prototyped; tracked as backlog `#270`) and `#258` (premise falsified, U5; closed).
