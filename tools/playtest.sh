@@ -130,6 +130,18 @@ run_pids() {
   done
 }
 
+# The process rendering the title: of this run, with vkback's renderer thread.
+title_pid() {
+  local p
+  for p in $(run_pids); do
+    if grep -qx vkback-live /proc/"$p"/task/*/comm 2>/dev/null; then
+      echo "$p"
+      return 0
+    fi
+  done
+  return 1
+}
+
 finish() {
   [[ "$FINISHED" -eq 0 ]] || return 0
   FINISHED=1
@@ -162,7 +174,7 @@ finish() {
     done
     kill -TERM "$p" 2>/dev/null
   done
-  rm -f "$RUN/.done" "$RUN/inner.sh"
+  rm -f "$RUN/.done" "$RUN/inner.sh" "$RUN/inner.pid" "$RUN/nested-display"
   local faults dropped
   faults="$(cat "$RUN/vk.log" "$RUN/proton.log" 2>/dev/null | grep -ciE 'GPUVM fault|VK_ERROR_DEVICE_LOST|device lost')"
   dropped="$(grep -oE 'lists run [0-9]+ dropped [0-9]+' "$RUN/vk.log" 2>/dev/null | awk '{ if ($5 > m) m = $5 } END { print m + 0 }')"
@@ -214,6 +226,7 @@ HELPERS+=($!)
 cat > "$RUN/inner.sh" <<INNER
 #!/usr/bin/env bash
 echo "\$DISPLAY" > "$RUN/nested-display"
+echo \$\$ > "$RUN/inner.pid"
 "$RUNENV_PROTON" runinprefix "$RUN/boxon.exe" run --execute --console "$CONSOLE_PROFILE" "\$1" > "$RUN/proton.log" 2>&1
 echo \$? > "$RUN/.done"
 INNER
@@ -232,8 +245,24 @@ fi
 gamescope "${GS_ARGS[@]}" -w "$OUT_W" -h "$OUT_H" -W "$OUT_W" -H "$OUT_H" -r 60 -- "$RUN/inner.sh" "$TITLE_EXE" \
   > "$RUN/gamescope.log" 2>&1 9>&- &
 GS_PID=$!
+# The title's exit ends the run, not gamescope's: gamescope can outlive its child (wine's helpers), and
+# closing its window kills the title but can leave gamescope hung.
+TITLE_PID=""
+GONE=0
 while kill -0 "$GS_PID" 2>/dev/null; do
-  # gamescope can outlive its child (wine's helpers); the title's exit ends the run.
   [[ -f "$RUN/.done" ]] && break
+  if [[ -s "$RUN/inner.pid" ]] && ! kill -0 "$(cat "$RUN/inner.pid")" 2>/dev/null; then
+    break
+  fi
+  # (A zombie keeps /proc/<pid> but not its renderer thread.)
+  if [[ -z "$TITLE_PID" ]] || ! grep -qx vkback-live /proc/"$TITLE_PID"/task/*/comm 2>/dev/null; then
+    if found="$(title_pid)"; then
+      TITLE_PID="$found"
+      GONE=0
+    elif [[ -n "$TITLE_PID" ]]; then
+      GONE=$((GONE + 1))
+      [[ "$GONE" -ge 10 ]] && break
+    fi
+  fi
   sleep 1
 done
