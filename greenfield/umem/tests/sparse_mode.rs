@@ -581,7 +581,7 @@ fn pool_view_cpu_batch_coalesces_views_unviews_and_host_ranges() {
         .rev()
         .map(|i| (i * 64 * KIB, 64 * KIB, a + (i * 64 * KIB) as usize, None))
         .collect();
-    h.mem.pool_view_cpu_batch(pool, &ops, false).unwrap();
+    h.mem.pool_view_cpu_batch(pool, &ops, false, false).unwrap();
     let s_mid = h.mem.stats();
     assert_eq!(s_mid.maps_entered - s0.maps_entered, 1, "64 contiguous views coalesced into 1 mapping");
     assert_eq!(h.mem.locate_span(a, 4 * MIB).map(|l| l.remaining), Some(4 * MIB));
@@ -601,7 +601,7 @@ fn pool_view_cpu_batch_coalesces_views_unviews_and_host_ranges() {
     let unviews: Vec<_> = (0..64u64)
         .map(|i| (u64::MAX, 64 * KIB, a + (i * 64 * KIB) as usize, None))
         .collect();
-    h.mem.pool_view_cpu_batch(pool, &unviews, false).unwrap();
+    h.mem.pool_view_cpu_batch(pool, &unviews, false, false).unwrap();
     h.fill(scratch, 4096, 0);
     let s2 = h.mem.stats();
     assert_eq!(s2.binds_queued - s1.binds_queued, 1, "64 contiguous unviews coalesced into 1 unbind");
@@ -618,7 +618,7 @@ fn pool_view_cpu_batch_coalesces_views_unviews_and_host_ranges() {
         (0, 64 * KIB, b, None),
         (u64::MAX, 64 * KIB, b, None),
     ];
-    h.mem.pool_view_cpu_batch(pool, &mixed, false).unwrap();
+    h.mem.pool_view_cpu_batch(pool, &mixed, false, false).unwrap();
     assert_eq!(h.mem.locate_span(a, 128 * KIB).map(|l| l.remaining), Some(128 * KIB));
     unsafe { wr(a + 64 * KIB as usize + 12, 0xD123) };
     h.copy(a + 64 * KIB as usize, scratch, 4096);
@@ -635,15 +635,15 @@ fn pool_view_cpu_batch_coalesces_views_unviews_and_host_ranges() {
         (4 * MIB, 64 * KIB, hw, None),
         (4 * MIB + 64 * KIB, 64 * KIB, hw + 64 * KIB as usize, None),
     ];
-    h.mem.pool_view_cpu_batch(pool, &host_ops, true).unwrap();
+    h.mem.pool_view_cpu_batch(pool, &host_ops, true, false).unwrap();
     h.mem.host_range(hw, 128 * KIB);
     unsafe { assert_eq!(rd(hw + 64 * KIB as usize + 12), 0xD123, "same backing pages visible via host window") };
     assert!(h.mem.locate_span(hw, 128 * KIB).is_some());
 
     // 5. Validation errors leave existing mappings intact.
-    assert!(matches!(h.mem.pool_view_cpu_batch(pool, &[(1, 64 * KIB, b, None)], false), Err(Error::Invalid(_))));
-    assert!(matches!(h.mem.pool_view_cpu_batch(pool, &[(0, 0, b, None)], false), Err(Error::Invalid(_))));
-    assert!(matches!(h.mem.pool_view_cpu_batch(pool, &[(16 * MIB, 64 * KIB, b, None)], false), Err(Error::Invalid(_))));
+    assert!(matches!(h.mem.pool_view_cpu_batch(pool, &[(1, 64 * KIB, b, None)], false, false), Err(Error::Invalid(_))));
+    assert!(matches!(h.mem.pool_view_cpu_batch(pool, &[(0, 0, b, None)], false, false), Err(Error::Invalid(_))));
+    assert!(matches!(h.mem.pool_view_cpu_batch(pool, &[(16 * MIB, 64 * KIB, b, None)], false, false), Err(Error::Invalid(_))));
     assert!(h.mem.locate(b).is_none());
 
     h.mem.destroy_pool(pool).unwrap();
@@ -725,7 +725,7 @@ fn pool_view_gpu_only_batch_coalesces_and_maintains_exact_runs() {
             .step_by(2)
             .map(|i| (4 * MIB + i * 64 * KIB, 64 * KIB, c + (i * 64 * KIB) as usize, None))
             .collect();
-        h.mem.pool_view_cpu_batch(pool, &cpu_gap_ops, false).unwrap();
+        h.mem.pool_view_cpu_batch(pool, &cpu_gap_ops, false, false).unwrap();
         let s_cpu1 = h.mem.stats();
         assert!(
             s_cpu1.run_updates - s_cpu0.run_updates <= 32,
@@ -798,7 +798,7 @@ fn unview_batch_coalesces_adjacent_unviews_under_single_lock() {
     let ops: Vec<(u64, u64, usize, Option<Kind>)> = (0..8u64)
         .map(|i| (i * 64 * KIB, 64 * KIB, w + (i * 64 * KIB) as usize, None))
         .collect();
-    h.mem.pool_view_cpu_batch(pool, &ops, false).unwrap();
+    h.mem.pool_view_cpu_batch(pool, &ops, false, false).unwrap();
     let unviews: Vec<(usize, u64)> = (0..8u64)
         .map(|i| (w + (i * 64 * KIB) as usize, 64 * KIB))
         .collect();

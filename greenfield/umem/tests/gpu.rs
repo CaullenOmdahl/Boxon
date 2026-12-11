@@ -524,6 +524,69 @@ fn gpu_only_pool_view_has_no_cpu_mapping_and_reads_through_backing() {
     h.mem.destroy_pool(pool).unwrap();
 }
 
+/// #236: a CPU-only pool view (the title's CPU-only view spaces) maps the page for the CPU and
+/// queues no window bind; `gpu_address_of` names the chunk's own buffer, so a GPU copy from it
+/// reads what the CPU wrote; its unview queues no unbind.
+#[test]
+fn cpu_only_pool_view_binds_nothing_and_locates_the_chunk_buffer_236() {
+    let h = harness(small_cfg());
+    if !h.mem.supports_host_alias() {
+        return;
+    }
+    let w = window(256 * MIB);
+    let pool = h.mem.create_pool(Kind::GttCached, 64 * MIB, 4 * MIB).unwrap();
+    let (cpu_only, normal) = (w, w + 128 * MIB as usize);
+    h.mem.pool_view(pool, MIB, 64 * KIB, normal).unwrap();
+    let before = h.mem.stats();
+    h.mem.pool_view_cpu_only(pool, 0, 64 * KIB, cpu_only, None).unwrap();
+    let after = h.mem.stats();
+    assert_eq!(after.binds_queued, before.binds_queued, "a CPU-only view queues no window bind");
+    assert_eq!(after.cpu_only_maps, before.cpu_only_maps + 1);
+    assert!(readable(cpu_only));
+    unsafe { *(cpu_only as *mut u32).add(1024) = 0x2360_0001 };
+    let (buf, _, _) = h.mem.gpu_address_of(cpu_only + 4096).expect("located");
+    let (nbuf, _, _) = h.mem.gpu_address_of(normal).expect("located");
+    assert_ne!(buf, nbuf, "the CPU-only view names the chunk buffer, not the window");
+    h.copy(cpu_only + 4096, normal, 4096);
+    unsafe { assert_eq!(rd(normal), 0x2360_0001, "the GPU reads the CPU's bytes through the chunk buffer") };
+    let before = h.mem.stats();
+    h.mem.unview(cpu_only, 64 * KIB).unwrap();
+    assert_eq!(h.mem.stats().binds_queued, before.binds_queued, "its unview queues no unbind");
+    assert!(!readable(cpu_only));
+    h.mem.unview(normal, 64 * KIB).unwrap();
+    h.mem.destroy_pool(pool).unwrap();
+}
+
+/// #236: migrating a CPU-only view's chunk rebinds nothing and moves its lookup record to the
+/// new chunk's buffer, so the GPU still reads the bytes the CPU wrote.
+#[test]
+fn migrating_a_cpu_only_view_rebinds_nothing_and_follows_the_new_buffer_236() {
+    let h = harness(small_cfg());
+    if !h.mem.has_kind(Kind::Vram) || !h.mem.has_kind(Kind::GttWriteCombined) || !h.mem.supports_host_alias() {
+        return;
+    }
+    let w = window(256 * MIB);
+    let pool = h.mem.create_pool(Kind::Vram, 16 * MIB, 4 * MIB).unwrap();
+    let (cpu_only, normal) = (w, w + 128 * MIB as usize);
+    let dst = h.mem.commit_prot(Kind::GttCached, normal, 64 * KIB, Prot::ReadWrite).unwrap();
+    h.mem.pool_view_cpu_only(pool, 0, 4 * MIB, cpu_only, None).unwrap();
+    h.fill(normal, 4096, 0); // flushes the commit's queued bind before the counts below
+    unsafe { wr(cpu_only + 8192, 0x2360_0002) };
+    let (old_buf, _, _) = h.mem.gpu_address_of(cpu_only).unwrap();
+    let before = h.mem.stats();
+    let batch = h.mem.migrate_ranges(&[(cpu_only, 4 * MIB, Kind::GttWriteCombined)]).expect("migrate_ranges");
+    assert_eq!(batch.migrated, vec![(cpu_only, 4 * MIB)]);
+    assert_eq!(h.mem.stats().binds_queued, before.binds_queued, "no window rebind for a CPU-only view");
+    let (new_buf, _, _) = h.mem.gpu_address_of(cpu_only).unwrap();
+    assert_ne!(new_buf, old_buf, "the record names the new chunk's buffer");
+    unsafe { assert_eq!(rd(cpu_only + 8192), 0x2360_0002) };
+    h.copy(cpu_only + 8192, normal, 4096);
+    unsafe { assert_eq!(rd(normal), 0x2360_0002) };
+    h.mem.unview(cpu_only, 4 * MIB).unwrap();
+    h.mem.decommit(&dst).unwrap();
+    h.mem.destroy_pool(pool).unwrap();
+}
+
 #[test]
 fn migrate_range_demotes_vram_preserves_bytes_prot_and_aliases_and_reclaims_chunk() {
     let h = harness(small_cfg());

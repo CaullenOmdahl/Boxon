@@ -45,6 +45,7 @@ pub const OP_POOL_CREATE: u32 = 11;
 /// a5 [`POOL_VIEW_GPU_ONLY`]: bound for the GPU only, nothing mapped for the CPU (umem `pool_view_gpu_only`).
 /// a5 [`POOL_VIEW_GPU_ONLY_BATCH`]: batched GPU-only pool ops (`a1 = *const GpuPoolOp`, `a2 = count`).
 /// a5 [`POOL_VIEW_CPU_BATCH`]: batched CPU-mapped pool ops (`a1 = *const GpuPoolOp`, `a2 = count`, optional `POOL_VIEW_HOST_RANGE`).
+/// a5 [`POOL_VIEW_CPU_ONLY`]: with a single view or a `POOL_VIEW_CPU_BATCH`: not bound in the title window (umem `pool_view_cpu_only`).
 pub const OP_POOL_VIEW: u32 = 12;
 /// `OP_POOL_VIEW` a5 bit: `at` is the caller's own window over the pool, never a title address (umem `host_range`).
 pub const POOL_VIEW_HOST_RANGE: u64 = 1 << 0;
@@ -54,6 +55,10 @@ pub const POOL_VIEW_GPU_ONLY: u64 = 2;
 pub const POOL_VIEW_GPU_ONLY_BATCH: u64 = 4;
 /// `OP_POOL_VIEW` a5 bit: batched CPU-mapped pool ops (`a1 = *const GpuPoolOp`, `a2 = count`).
 pub const POOL_VIEW_CPU_BATCH: u64 = 1 << 3;
+/// `OP_POOL_VIEW` a5 bit (#236): the view (or every op of a `POOL_VIEW_CPU_BATCH`) is in one of the title's CPU-only
+/// view spaces (console protection without a GPU bit): mapped for the CPU, not bound in the title window
+/// (umem `pool_view_cpu_only`). Not with `POOL_VIEW_GPU_ONLY` / `POOL_VIEW_GPU_ONLY_BATCH`.
+pub const POOL_VIEW_CPU_ONLY: u64 = 1 << 4;
 
 /// One pool op in a `POOL_VIEW_GPU_ONLY_BATCH` or `POOL_VIEW_CPU_BATCH` call (`offset == u64::MAX`: unview `[at, at + len)`).
 #[repr(C)]

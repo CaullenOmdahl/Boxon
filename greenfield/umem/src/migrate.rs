@@ -158,6 +158,8 @@ struct PlannedMap {
     start: usize,
     len: u64,
     cpu: bool,
+    /// Bound in the title window (`Mapping::gpu`, #236).
+    gpu: bool,
     prot: Prot,
     old_chunk: u32,
     old_off: u64,
@@ -253,6 +255,7 @@ impl Memory {
         let base_off = orig.chunk_off;
         let base_run = orig.run;
         let cpu = orig.cpu;
+        let gpu = orig.gpu;
         let prot = orig.prot;
         let old_recs = orig.recs.clone();
 
@@ -273,9 +276,9 @@ impl Memory {
             return Ok(());
         }
 
-        let (c_da, c_mem, c_size, c_kind, c_mtype) = {
+        let (c_da, c_mem, c_size, c_kind, c_mtype, c_buf) = {
             let c = &st.chunks[&chunk];
-            (c.device_address, vk::Handle::as_raw(c.memory), c.size, c.kind.index() as u64, c.mem_type)
+            (c.device_address, vk::Handle::as_raw(c.memory), c.size, c.kind.index() as u64, c.mem_type, c.buffer)
         };
         let mut all_rds: Vec<RecordData> = Vec::with_capacity(pts.len());
         let mut seg_rec_counts: Vec<usize> = Vec::with_capacity(pts.len() - 1);
@@ -288,14 +291,20 @@ impl Memory {
             while cur < e_u {
                 let idx = cur >> WIN_SHIFT;
                 let hi = e_u.min((idx + 1) << WIN_SHIFT);
-                let w = self.window(st, idx)?;
                 let off = seg_off + (cur - s_u);
+                // INVARIANT (#236): an unbound (CPU-only space) mapping's records name the chunk's own buffer.
+                let (buffer, buffer_offset, device_base) = if gpu {
+                    let w = self.window(st, idx)?;
+                    (w.buffer, cur - (idx << WIN_SHIFT), w.da)
+                } else {
+                    (c_buf, off, c_da)
+                };
                 all_rds.push(RecordData {
                     start: cur,
                     len: hi - cur,
-                    buffer: vk::Handle::as_raw(w.buffer),
-                    buffer_offset: cur - (idx << WIN_SHIFT),
-                    device_base: w.da,
+                    buffer: vk::Handle::as_raw(buffer),
+                    buffer_offset,
+                    device_base,
                     run: seg_run,
                     backing: c_da + off,
                     memory: c_mem,
@@ -330,6 +339,7 @@ impl Memory {
                     run: base_run - delta,
                     cpu,
                     prot,
+                    gpu,
                 },
             );
             if let Some(bs) = st.blocks.get_mut(&block) {
@@ -770,6 +780,7 @@ impl Memory {
                     start: ms,
                     len: m.len,
                     cpu: m.cpu,
+                    gpu: m.gpu,
                     prot: m.prot,
                     old_chunk: m.chunk,
                     old_off: m.chunk_off,
@@ -1239,9 +1250,9 @@ impl Memory {
                 unreachable!()
             };
             let new_chunk_off = base_new_off + (pm.old_off - map_slice.off);
-            let (new_da, new_mem, new_size, new_kind, new_mtype, new_handle) = {
+            let (new_da, new_mem, new_size, new_kind, new_mtype, new_handle, new_buf) = {
                 let c = &st.chunks[&new_chunk];
-                (c.device_address, c.memory, c.size, c.kind.index() as u64, c.mem_type, c.handle.clone())
+                (c.device_address, c.memory, c.size, c.kind.index() as u64, c.mem_type, c.handle.clone(), c.buffer)
             };
             let st_ref = &mut *st;
             if let Some(m) = st_ref.maps.get_mut(&pm.start) {
@@ -1252,13 +1263,19 @@ impl Memory {
                     let delta = rec_start - pm.start as u64;
                     let off = new_chunk_off + delta;
                     let w_idx = rec_start >> WIN_SHIFT;
-                    let w = st_ref.windows[&w_idx];
+                    // An unbound (CPU-only space, #236) mapping's records follow its bytes to the new chunk's buffer.
+                    let (buffer, buffer_offset, device_base) = if m.gpu {
+                        let w = st_ref.windows[&w_idx];
+                        (w.buffer, rec_start - (w_idx << WIN_SHIFT), w.da)
+                    } else {
+                        (new_buf, off, new_da)
+                    };
                     let rd = RecordData {
                         start: rec_start,
                         len: rec_len,
-                        buffer: vk::Handle::as_raw(w.buffer),
-                        buffer_offset: rec_start - (w_idx << WIN_SHIFT),
-                        device_base: w.da,
+                        buffer: vk::Handle::as_raw(buffer),
+                        buffer_offset,
+                        device_base,
                         run: m.len,
                         backing: new_da + off,
                         memory: vk::Handle::as_raw(new_mem),
@@ -1279,7 +1296,9 @@ impl Memory {
                     v.chunk_off = base_new_off + (v.chunk_off - map_slice.off);
                 }
             }
-            self.queue_bind(st, pm.start, pm.len, new_mem, new_chunk_off, true)?;
+            if pm.gpu {
+                self.queue_bind(st, pm.start, pm.len, new_mem, new_chunk_off, true)?;
+            }
             if pm.cpu {
                 cpu_remaps.push((pm.start, pm.len, new_handle, new_chunk_off, pm.prot));
             }

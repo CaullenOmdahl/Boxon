@@ -495,7 +495,7 @@ impl Memory {
     /// Step 2 and 3 of the mapping operations: map each piece `(dst, len, chunk, chunk_off, handle)`
     /// read-write (`cpu`; a GPU-only view maps nothing), then enter the ones mapped (in order, up to the
     /// first failure) and drop the claim.
-    pub(crate) fn map_pieces(&self, block: u64, pieces: &[(usize, u64, u32, u64, OsHandle)], claim: Claim, pool: bool, cpu: bool) -> Result<()> {
+    pub(crate) fn map_pieces(&self, block: u64, pieces: &[(usize, u64, u32, u64, OsHandle)], claim: Claim, pool: bool, cpu: bool, gpu: bool) -> Result<()> {
         let mut owned;
         let work_pieces: &[(usize, u64, u32, u64, OsHandle)] = if cpu && pieces.len() > 1 {
             owned = pieces.to_vec();
@@ -531,7 +531,7 @@ impl Memory {
             if !cpu && old.iter().any(|r| r.2) {
                 crate::loud::fail("umem: GPU-only view over a CPU-mapped range (its CPU mapping stays)", || format!("{dst:#x}+{len:#x}"));
             }
-            if let Err(e) = self.insert_mapping_with(&mut st, *dst, *len, block, *chunk, *chunk_off, true, cpu, !old.is_empty(), false) {
+            if let Err(e) = self.insert_mapping_with(&mut st, *dst, *len, block, *chunk, *chunk_off, true, cpu, gpu, !old.is_empty(), false) {
                 if let Some(ms) = left_ms {
                     run_fixups.push(ms);
                 }
@@ -578,7 +578,7 @@ impl Memory {
         let claim = st.claim(vec![(at, at + len as usize)], pieces.iter().map(|p| p.2).collect());
         drop(held);
         drop(st);
-        self.map_pieces(block.id, &pieces, claim, false, true)
+        self.map_pieces(block.id, &pieces, claim, false, true, true)
     }
 
     /// Drop our mappings in `[at, at+len)`; the range stays reserved (PROT_NONE / placeholder).
@@ -894,7 +894,7 @@ mod tests {
     fn record_dummy_map(st: &mut State, addr: usize, len: u64, block: u64, chunk: u32, chunk_off: u64) {
         st.maps.insert(
             addr,
-            crate::Mapping { len, block, recs: Vec::new(), chunk, chunk_off, run: len, cpu: true, prot: Prot::ReadWrite },
+            crate::Mapping { len, block, recs: Vec::new(), chunk, chunk_off, run: len, cpu: true, prot: Prot::ReadWrite, gpu: true },
         );
     }
 

@@ -341,6 +341,11 @@ impl Lookup {
         r.seq.store(s.wrapping_add(1) | 1, Relaxed);
         fence(Release);
         r.run.store(d.run, Relaxed);
+        // (#236) an unbound mapping's buffer is its chunk's, which a migration changes; a window-bound one
+        // stores the same window values again.
+        r.buffer.store(d.buffer, Relaxed);
+        r.buffer_offset.store(d.buffer_offset, Relaxed);
+        r.device_base.store(d.device_base, Relaxed);
         r.backing.store(d.backing, Relaxed);
         r.memory.store(d.memory, Relaxed);
         r.memory_off.store(d.memory_off, Relaxed);

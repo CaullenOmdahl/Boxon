@@ -640,12 +640,40 @@ pub(crate) fn pool_gpu_only_batch(ops: &[codes::GpuPoolOp]) -> bool {
 
 /// Applies a batch of CPU-mapped pool ops (`offset == u64::MAX`: unview `[at, at + len)`;
 /// otherwise view `[offset, offset + len)` at `at`) in a single Wine->Unix call.
+///
+/// Ops in the title's CPU-only view spaces go in a call of their own with `POOL_VIEW_CPU_ONLY` (#236, not
+/// bound in the title window: [`cpu_only_at`]). INVARIANT (#236): the split keeps every address's order,
+/// because the class is a property of the address (the title's view spaces do not overlap): all ops on one
+/// address land in the same call, in their order.
 pub(crate) fn pool_cpu_batch(ops: &[codes::GpuPoolOp], own: bool) -> bool {
+    if own {
+        return pool_cpu_batch_with(ops, true, false);
+    }
+    let (cpu_only, rest): (Vec<codes::GpuPoolOp>, Vec<codes::GpuPoolOp>) =
+        ops.iter().copied().partition(|op| cpu_only_at(op.at as usize, op.len as usize));
+    if cpu_only.is_empty() {
+        return pool_cpu_batch_with(ops, false, false);
+    }
+    let a = pool_cpu_batch_with(&rest, false, false);
+    let b = pool_cpu_batch_with(&cpu_only, false, true);
+    a && b
+}
+
+/// `[at, at + len)` lies in one of the title's CPU-only view spaces (console protection without a GPU bit,
+/// viewspace `CPU_CACHED`): the console's GPU cannot address it, so umem maps it for the CPU and does not bind
+/// it in the title window (#236; 42% of the cutscene's sparse binds and unbinds on the outside save).
+fn cpu_only_at(at: usize, len: usize) -> bool {
+    super::viewspace::cpu_only(at, len)
+}
+
+fn pool_cpu_batch_with(ops: &[codes::GpuPoolOp], own: bool, cpu_only: bool) -> bool {
     if ops.is_empty() {
         return true;
     }
     let (Some(p), Some(Some(c))) = (POOL.get().and_then(Option::as_ref), CLIENT.get()) else { return false };
-    let flags = codes::POOL_VIEW_CPU_BATCH | if own { codes::POOL_VIEW_HOST_RANGE } else { 0 };
+    let flags = codes::POOL_VIEW_CPU_BATCH
+        | if own { codes::POOL_VIEW_HOST_RANGE } else { 0 }
+        | if cpu_only { codes::POOL_VIEW_CPU_ONLY } else { 0 };
     let r = call(c, OP_POOL_VIEW, &[p.id, ops.as_ptr() as u64, ops.len() as u64, 0, 0, flags]);
     let n_unmaps = ops.iter().filter(|op| op.offset == u64::MAX).count() as u64;
     let n_maps = ops.len() as u64 - n_unmaps;
@@ -726,7 +754,11 @@ fn pool_view(offset: u64, len: usize, at: usize, own: bool, gpu_only: bool) -> b
     // A GPU-only view proves nothing: the census (placement b1) found 5.0 of the 6.2 GB pool allocation shown
     // GPU-only AND through the cached CPU spaces (0x4, 0x2004), and the 768 MB allocation shown only write-combined.
     let want = if class & super::viewspace::WRITE_COMBINED != 0 { 1 } else { 0 };
-    let flags = if own { codes::POOL_VIEW_HOST_RANGE } else { 0 } | if gpu_only { codes::POOL_VIEW_GPU_ONLY } else { 0 };
+    // A view in a CPU-only space is not bound in the title window (#236, [`cpu_only_at`]).
+    let cpu_only = !own && !gpu_only && cpu_only_at(at, len);
+    let flags = if own { codes::POOL_VIEW_HOST_RANGE } else { 0 }
+        | if gpu_only { codes::POOL_VIEW_GPU_ONLY } else { 0 }
+        | if cpu_only { codes::POOL_VIEW_CPU_ONLY } else { 0 };
     let r = call(c, OP_POOL_VIEW, &[p.id, offset, len as u64, at as u64, want, flags]);
     if r.ret == 0 && class & (super::viewspace::CPU_CACHED | super::viewspace::BOTH_CACHED) != 0 {
         // A cached CPU view over a chunk in VRAM or write-combined GTT: the title's CPU reads there are

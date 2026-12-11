@@ -406,7 +406,8 @@ pub extern "C" fn pool_view(args: *mut c_void) -> i32 {
     entry(args, |c, m| {
         let gpu_batch = c.a[5] & POOL_VIEW_GPU_ONLY_BATCH != 0;
         let cpu_batch = c.a[5] & POOL_VIEW_CPU_BATCH != 0;
-        if gpu_batch && cpu_batch {
+        let cpu_only = c.a[5] & POOL_VIEW_CPU_ONLY != 0;
+        if gpu_batch && cpu_batch || cpu_only && (gpu_batch || c.a[5] & POOL_VIEW_GPU_ONLY != 0) {
             return -22;
         }
         if gpu_batch || cpu_batch {
@@ -433,7 +434,7 @@ pub extern "C" fn pool_view(args: *mut c_void) -> i32 {
             let r = if gpu_batch {
                 m.pool_view_gpu_only_batch(Pool(c.a[0]), &ops)
             } else {
-                m.pool_view_cpu_batch(Pool(c.a[0]), &ops, c.a[5] & POOL_VIEW_HOST_RANGE != 0)
+                m.pool_view_cpu_batch(Pool(c.a[0]), &ops, c.a[5] & POOL_VIEW_HOST_RANGE != 0, cpu_only)
             };
             return r.map_or_else(fail, |_| 0);
         }
@@ -443,6 +444,8 @@ pub extern "C" fn pool_view(args: *mut c_void) -> i32 {
         let want = c.a[4].checked_sub(1).and_then(kind_of);
         let r = if c.a[5] & POOL_VIEW_GPU_ONLY != 0 {
             m.pool_view_gpu_only(Pool(c.a[0]), c.a[1], c.a[2], c.a[3] as usize, want)
+        } else if cpu_only {
+            m.pool_view_cpu_only(Pool(c.a[0]), c.a[1], c.a[2], c.a[3] as usize, want)
         } else {
             m.pool_view_as(Pool(c.a[0]), c.a[1], c.a[2], c.a[3] as usize, want)
         };

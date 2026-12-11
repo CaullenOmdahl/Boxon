@@ -7,8 +7,10 @@
 //! A page shown through a cached CPU space may be read by the title's CPU code, so it must stay GTT cached.
 //! This module keeps, per 64 KiB pool page, the set of space classes it has been shown in, and sums them up for the
 //! umem summary line. Cost: one map lookup and one hash insert per view, on the mapping threads.
+#[cfg(any(windows, test))]
+use std::collections::BTreeMap;
 #[cfg(windows)]
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 #[cfg(windows)]
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
@@ -102,6 +104,22 @@ static COPY_DEST: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic
 pub(crate) fn copy_destination(at: usize, pages: u64, unmap: bool) {
     let i = if unmap { 5 } else { class_at(at).trailing_zeros() as usize };
     COPY_DEST[i].fetch_add(pages, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `[at, at + len)` lies inside one of the title's CPU-only (cached) view spaces: the console's GPU cannot
+/// address it, so umem leaves it out of the title window (#236). Both ends must be in the same reservation.
+#[cfg(any(windows, test))]
+fn cpu_only_in(spaces: &BTreeMap<usize, (usize, u8)>, at: usize, len: usize) -> bool {
+    match spaces.range(..=at).next_back() {
+        Some((&b, &(l, c))) => c == CPU_CACHED && len > 0 && at.checked_add(len).is_some_and(|e| e <= b + l),
+        None => false,
+    }
+}
+
+/// See [`cpu_only_in`].
+#[cfg(windows)]
+pub(crate) fn cpu_only(at: usize, len: usize) -> bool {
+    cpu_only_in(&state().spaces, at, len)
 }
 
 /// The class of the view space holding `at` (UNKNOWN: none of the title's reservations).
@@ -304,5 +322,20 @@ mod tests {
         assert_eq!(class(0x2004), BOTH_CACHED);
         assert_eq!(class(0x22004), BOTH_CACHED);
         assert_eq!(class(0x1), UNKNOWN);
+    }
+
+    #[test]
+    fn cpu_only_ranges_lie_inside_one_cpu_cached_space_236() {
+        let mut s = BTreeMap::new();
+        s.insert(0x1_410c_0000usize, (0x6_0000_0000usize, class(0x4)));
+        s.insert(0x7_410c_0000, (0x6_0000_0000, class(0x801)));
+        s.insert(0xe_3920_0000, (0x1000_0000, class(0x4)));
+        assert!(cpu_only_in(&s, 0x1_410c_0000, 0x10000));
+        assert!(cpu_only_in(&s, 0x7_410b_0000, 0x10000), "ends at the space's end");
+        assert!(!cpu_only_in(&s, 0x7_410b_0000, 0x20000), "runs into the GPU-only space");
+        assert!(!cpu_only_in(&s, 0x7_410c_0000, 0x10000), "GPU-only");
+        assert!(!cpu_only_in(&s, 0x1_0000_0000, 0x10000), "no reservation");
+        assert!(!cpu_only_in(&s, 0xd_4110_0000, 0x1_0000_0000), "spans a gap into another CPU-only space");
+        assert!(!cpu_only_in(&s, 0x1_410c_0000, 0), "empty");
     }
 }

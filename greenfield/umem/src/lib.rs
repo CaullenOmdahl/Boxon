@@ -240,6 +240,8 @@ pub struct Stats {
     /// adjacent ones (`binds::merge`).
     pub binds_queued: u64,
     pub binds_sent: u64,
+    /// Views entered without a window bind: the title's CPU-only view spaces (`pool_view_cpu_only`, #236).
+    pub cpu_only_maps: u64,
     /// Lock-free lookups that answered "not mapped" for a mapping caught in a change
     /// (`Lookup::busy_answers`, audit U3).
     pub lookup_busy: u64,
@@ -309,7 +311,12 @@ struct PoolState { block: u64, kind: Kind, size: u64, chunk_size: u64, backing: 
 /// `cpu`: the range is mapped for the CPU too (`map_fd` at its title address); false: a GPU-only view
 /// ([`Memory::pool_view_gpu_only`]), bound on the GPU with nothing mapped for the CPU (the caller's
 /// reservation stays as it was).
-struct Mapping { len: u64, block: u64, recs: Vec<(u32, u64, u64)>, chunk: u32, chunk_off: u64, run: u64, cpu: bool, prot: Prot }
+struct Mapping {
+    len: u64, block: u64, recs: Vec<(u32, u64, u64)>, chunk: u32, chunk_off: u64, run: u64, cpu: bool, prot: Prot,
+    /// Bound in the title window (sparse bind). False for a view in one of the title's CPU-only view spaces
+    /// (`pool_view_cpu_only`, #236): its lookup records name the chunk's own buffer, and its unview queues no unbind.
+    gpu: bool,
+}
 
 /// `UMEM_LAZY_UNBIND`: a title range unviewed but still bound on the GPU (`State::stale`, by start).
 #[derive(Clone)]
@@ -809,48 +816,64 @@ impl Memory {
     // reason: internal bookkeeping call mirroring the mapping record fields one-to-one.
     #[allow(clippy::too_many_arguments)]
     fn insert_mapping(&self, st: &mut State, start: usize, len: u64, block: u64, chunk: u32, chunk_off: u64, bind: bool, cpu: bool, overwrite: bool) -> Result<()> {
-        self.insert_mapping_with(st, start, len, block, chunk, chunk_off, bind, cpu, overwrite, true)
+        self.insert_mapping_with(st, start, len, block, chunk, chunk_off, bind, cpu, true, overwrite, true)
     }
 
     // reason: internal bookkeeping call mirroring the mapping record fields one-to-one.
     #[allow(clippy::too_many_arguments)]
-    fn insert_mapping_with(&self, st: &mut State, start: usize, len: u64, block: u64, chunk: u32, chunk_off: u64, bind: bool, cpu: bool, overwrite: bool, update_runs: bool) -> Result<()> {
+    ///
+    /// `gpu == false` (#236): the range is not bound in the title window (CPU-only view space); its records
+    /// name the chunk's own buffer, so a GPU address handed out for it still reaches these bytes.
+    fn insert_mapping_with(&self, st: &mut State, start: usize, len: u64, block: u64, chunk: u32, chunk_off: u64, bind: bool, cpu: bool, gpu: bool, overwrite: bool, update_runs: bool) -> Result<()> {
         let _t = crate::span!("book insert_mapping");
         let mut recs = Vec::new();
         // The run goes on into the mapping that follows if it is the chunk's next bytes (a run is always committed
         // memory in one chunk: `memory_of`; `locate_span` looks further only for a view longer than it).
-        let run = len + st.maps.get(&(start + len as usize)).filter(|n| n.chunk == chunk && n.chunk_off == chunk_off + len).map_or(0, |n| n.run);
+        // INVARIANT (#236): a run never joins a window-bound mapping and an unbound one: their records name
+        // different buffers (window vs the chunk's own).
+        let run = len + st.maps.get(&(start + len as usize)).filter(|n| n.chunk == chunk && n.chunk_off == chunk_off + len && n.gpu == gpu).map_or(0, |n| n.run);
         let (mut s, e) = (start as u64, start as u64 + len);
         while s < e {
             let idx = s >> WIN_SHIFT;
             let hi = e.min((idx + 1) << WIN_SHIFT);
-            let w = self.window(st, idx)?;
             // (A mapping across a window boundary gives its second record the mapping's run, an
             // overestimate by the first record's length; `locate_span` cuts at the window's end.)
-            let c = &st.chunks[&chunk];
             let off = chunk_off + (s - start as u64);
+            let (buffer, buffer_offset, device_base) = if gpu {
+                let w = self.window(st, idx)?;
+                (w.buffer, s - (idx << WIN_SHIFT), w.da)
+            } else {
+                let c = &st.chunks[&chunk];
+                (c.buffer, off, c.device_address)
+            };
+            let c = &st.chunks[&chunk];
             let _l = crate::span!("book lookup insert");
-            let rec = self.lookup.insert(RecordData { start: s, len: hi - s, buffer: vk::Handle::as_raw(w.buffer),
-                buffer_offset: s - (idx << WIN_SHIFT), device_base: w.da, run, backing: c.device_address + off,
+            let rec = self.lookup.insert(RecordData { start: s, len: hi - s, buffer: vk::Handle::as_raw(buffer),
+                buffer_offset, device_base, run, backing: c.device_address + off,
                 memory: vk::Handle::as_raw(c.memory), memory_off: off, memory_size: c.size, kind: c.kind.index() as u64, mem_type: c.mem_type }).map_err(Error::Invalid)?;
             recs.push((rec, s, hi - s));
             s = hi;
         }
         crate::timeline::mapped(start as u64, len);
-        if bind {
+        if bind && gpu {
             let c = &st.chunks[&chunk];
             let mem = c.memory;
             let _q = crate::span!("book queue_bind");
             self.queue_bind(st, start, len, mem, chunk_off, overwrite)?;
+        } else if bind {
+            st.stats.cpu_only_maps += 1;
         }
-        st.maps.insert(start, Mapping { len, block, recs, chunk, chunk_off, run, cpu, prot: Prot::ReadWrite });
+        st.maps.insert(start, Mapping { len, block, recs, chunk, chunk_off, run, cpu, prot: Prot::ReadWrite, gpu });
         st.stats.maps_entered += 1;
         self.map_gen.fetch_add(1, std::sync::atomic::Ordering::Release);
         if update_runs {
             self.set_runs_before(st, start);
         }
         st.blocks.get_mut(&block).unwrap().mappings.insert(start);
-        self.check_reach(st, start, len);
+        // #236: a CPU-only view is no window bind, so the shader reach does not apply to it.
+        if gpu {
+            self.check_reach(st, start, len);
+        }
         Ok(())
     }
 
@@ -876,7 +899,8 @@ impl Memory {
             let me = ms + m.len as usize;
             removed.push((ms.max(s), (me.min(e) - ms.max(s)) as u64, m.cpu));
             crate::timeline::unmapped(ms.max(s) as u64, (me.min(e) - ms.max(s)) as u64);
-            if unbind {
+            // A mapping never bound in the window (`gpu == false`, #236) has nothing to unbind.
+            if unbind && m.gpu {
                 let (from, to) = (ms.max(s), me.min(e));
                 if st.lazy_now {
                     // Left bound on the GPU (`UMEM_LAZY_UNBIND`): unbound when its window ends, before its
@@ -896,13 +920,13 @@ impl Memory {
             }
             if ms < s {
                 left_ms = Some(ms);
-                self.insert_mapping_with(st, ms, (s - ms) as u64, m.block, m.chunk, m.chunk_off, false, m.cpu, false, update_runs)?;
+                self.insert_mapping_with(st, ms, (s - ms) as u64, m.block, m.chunk, m.chunk_off, false, m.cpu, m.gpu, false, update_runs)?;
                 if m.prot != Prot::ReadWrite {
                     st.maps.get_mut(&ms).unwrap().prot = m.prot;
                 }
             }
             if me > e {
-                self.insert_mapping_with(st, e, (me - e) as u64, m.block, m.chunk, m.chunk_off + (e - ms) as u64, false, m.cpu, false, update_runs)?;
+                self.insert_mapping_with(st, e, (me - e) as u64, m.block, m.chunk, m.chunk_off + (e - ms) as u64, false, m.cpu, m.gpu, false, update_runs)?;
                 if m.prot != Prot::ReadWrite {
                     st.maps.get_mut(&e).unwrap().prot = m.prot;
                 }
@@ -931,7 +955,7 @@ impl Memory {
 
     fn set_runs_before_capped(&self, st: &mut State, at: usize, max_steps: Option<usize>) {
         let _t = crate::span!("book set_runs_before");
-        let mut next = st.maps.get(&at).map(|m| (m.chunk, m.chunk_off, m.run));
+        let mut next = st.maps.get(&at).map(|m| (m.chunk, m.chunk_off, m.run, m.gpu));
         let mut at = at;
         let mut steps = 0usize;
         loop {
@@ -939,7 +963,7 @@ impl Memory {
             if ms + m.len as usize != at {
                 return;
             }
-            let run = m.len + match next { Some((c, off, r)) if c == m.chunk && off == m.chunk_off + m.len => r, _ => 0 };
+            let run = m.len + match next { Some((c, off, r, g)) if c == m.chunk && off == m.chunk_off + m.len && g == m.gpu => r, _ => 0 };
             if run == m.run {
                 return;
             }
@@ -950,7 +974,7 @@ impl Memory {
             for &(r, _, _) in &m.recs {
                 self.lookup.set_run(r, run);
             }
-            next = Some((m.chunk, m.chunk_off, run));
+            next = Some((m.chunk, m.chunk_off, run, m.gpu));
             st.stats.run_updates += 1;
             steps += 1;
             at = ms;

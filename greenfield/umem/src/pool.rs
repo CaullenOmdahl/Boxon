@@ -57,7 +57,16 @@ impl Memory {
     /// streaming. Our own writers reach such pages through the pool window; a CPU read
     /// of one goes through [`Self::read_backing`].
     pub fn pool_view_gpu_only(&self, pool: Pool, offset: u64, len: u64, at: usize, want: Option<Kind>) -> Result<()> {
-        self.pool_view_with(pool, offset, len, at, want, false)
+        self.pool_view_with(pool, offset, len, at, want, (false, true))
+    }
+
+    /// [`Self::pool_view_as`] for the CPU alone (#236): the range is mapped for the CPU and **not bound** in the
+    /// title window. For views in the title's CPU-only view spaces (console protection without a GPU bit, boxon-hle
+    /// viewspace.rs `CPU_CACHED`): the console's GPU cannot address them, so a window bind there only costs a sparse
+    /// bind now and an unbind at the unview (42% of the cutscene's sparse ops on the outside save). The lookup's
+    /// records name the chunk's own buffer, so a GPU address handed out for such a range still reaches its bytes.
+    pub fn pool_view_cpu_only(&self, pool: Pool, offset: u64, len: u64, at: usize, want: Option<Kind>) -> Result<()> {
+        self.pool_view_with(pool, offset, len, at, want, (true, false))
     }
 
     /// [`Self::pool_view`], with the kind for the chunks this view backs (`None`: the pool's kind). The caller
@@ -65,10 +74,12 @@ impl Memory {
     /// write-combined view space asks for VRAM, a cached CPU one for GTT cached); a chunk keeps the kind it
     /// was first backed in. VRAM spills to GTT write-combined when full, as for the pool's own kind.
     pub fn pool_view_as(&self, pool: Pool, offset: u64, len: u64, at: usize, want: Option<Kind>) -> Result<()> {
-        self.pool_view_with(pool, offset, len, at, want, true)
+        self.pool_view_with(pool, offset, len, at, want, (true, true))
     }
 
-    fn pool_view_with(&self, pool: Pool, offset: u64, len: u64, at: usize, want: Option<Kind>, cpu: bool) -> Result<()> {
+    /// `cpu`: mapped for the CPU; `gpu`: bound in the title window (at least one of them).
+    fn pool_view_with(&self, pool: Pool, offset: u64, len: u64, at: usize, want: Option<Kind>, (cpu, gpu): (bool, bool)) -> Result<()> {
+        debug_assert!(cpu || gpu);
         let _send = self.send_after(); // binds this prepared go out after the lock (binds.rs `send`)
         Self::check_range(at, len)?;
         if cpu {
@@ -130,7 +141,7 @@ impl Memory {
                             if old.iter().any(|r| r.2) {
                                 crate::loud::fail("umem: GPU-only view over a CPU-mapped range (its CPU mapping stays)", || format!("{dst:#x}+{plen:#x}"));
                             }
-                            if let Err(e) = self.insert_mapping_with(&mut st, dst, plen, block, chunk, chunk_off, true, false, !old.is_empty(), false) {
+                            if let Err(e) = self.insert_mapping_with(&mut st, dst, plen, block, chunk, chunk_off, true, false, true, !old.is_empty(), false) {
                                 if let Some(ms) = left_ms {
                                     run_fixups.push(ms);
                                 }
@@ -164,7 +175,7 @@ impl Memory {
             let claim = st.claim(vec![(at, at + len as usize)], pieces.iter().map(|p| p.2).collect());
             drop(held);
             drop(st);
-            break self.map_pieces(block, &pieces, claim, true, cpu);
+            break self.map_pieces(block, &pieces, claim, true, cpu, gpu);
         };
         // Chunks left over from a failed attempt: never booked.
         for (_, raw, _) in made {
@@ -306,7 +317,7 @@ impl Memory {
                     );
                 }
                 let was_unviewed = !intersect_intervals(&all_removed, (dst, dst + plen as usize)).is_empty();
-                if let Err(e) = self.insert_mapping_with(&mut st, dst, plen, block, chunk, chunk_off, true, false, !old.is_empty() || was_unviewed, false) {
+                if let Err(e) = self.insert_mapping_with(&mut st, dst, plen, block, chunk, chunk_off, true, false, true, !old.is_empty() || was_unviewed, false) {
                     if let Some(ms) = left_ms {
                         run_fixups.push(ms);
                     }
@@ -327,7 +338,10 @@ impl Memory {
     /// Applies a batch of CPU-mapped pool ops (`offset == u64::MAX`: unview `[at, at + len)`;
     /// otherwise map `[offset, offset + len)` at `at`), coalescing adjacent unviews and
     /// same-chunk views into minimal `mmap` calls and updating lookup/binds once per round.
-    pub fn pool_view_cpu_batch(&self, pool: Pool, ops: &[(u64, u64, usize, Option<Kind>)], is_host_range: bool) -> Result<()> {
+    ///
+    /// `cpu_only` (#236): every view of the batch is in one of the title's CPU-only view spaces and is not bound
+    /// in the title window ([`Self::pool_view_cpu_only`]); an unview binds nothing back either way (`Mapping::gpu`).
+    pub fn pool_view_cpu_batch(&self, pool: Pool, ops: &[(u64, u64, usize, Option<Kind>)], is_host_range: bool, cpu_only: bool) -> Result<()> {
         if ops.is_empty() {
             return Ok(());
         }
@@ -366,7 +380,7 @@ impl Memory {
         chunk_ids.sort_unstable();
         chunk_ids.dedup();
         let claim = st.claim(all_ranges, chunk_ids);
-        let (mut st, res) = self.run_cpu_batch_rounds(st, pool, block, cs, &rounds);
+        let (mut st, res) = self.run_cpu_batch_rounds(st, pool, block, cs, &rounds, !cpu_only);
         self.unclaim(&mut st, claim);
         res
     }
@@ -378,6 +392,7 @@ impl Memory {
         block: u64,
         cs: u64,
         rounds: &[CpuRound],
+        gpu: bool,
     ) -> (Guard<'a>, Result<()>) {
         for round in rounds {
             let held = crate::span!("held pool_view");
@@ -441,7 +456,7 @@ impl Memory {
                     }
                 };
                 let was_unviewed = !intersect_intervals(&all_removed, (dst, dst + len as usize)).is_empty();
-                if let Err(e) = self.insert_mapping_with(&mut st, dst, len, block, chunk, chunk_off, true, true, !old.is_empty() || was_unviewed, false) {
+                if let Err(e) = self.insert_mapping_with(&mut st, dst, len, block, chunk, chunk_off, true, true, gpu, !old.is_empty() || was_unviewed, false) {
                     if let Some(ms) = left_ms {
                         run_fixups.push(ms);
                     }
