@@ -127,6 +127,8 @@ impl VulkanBackend {
     /// value (`umem::Memory::reader_reserve`): recorded work that reaches a chunk's own memory
     /// (linear textures in place, the t255 copies) may still sit on the submission thread when the
     /// chunk's unbinding flush runs (umem binds.rs, devlost-3).
+    // INVARIANT (#264): one timeline, one queue: serials complete in order, and retirement, the
+    // arena and umem rely on it. Title work on a second queue needs a timeline of its own.
     pub(crate) fn bump_serial(&mut self) {
         self.sync.serial += 1;
         self.res.arena.set_serial(self.sync.serial);

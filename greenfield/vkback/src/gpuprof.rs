@@ -1,7 +1,7 @@
 //! Live GPU profile of one frame by title pipeline (`<shot>.gpuprof` next to the run's shot path):
 //! the op-class or pass-boundary timestamp marks (`mark`) are cleared at one present, recorded for
-//! the next frame and read at the present after it, then logged alongside single-frame sync/barrier
-//! and indirect censuses.
+//! the next frame and read at the present after it, then logged alongside single-frame sync/barrier,
+//! indirect and title-queue (`queuecensus.rs`, `#264`) censuses.
 //!
 //! Two profiling modes are supported (#226):
 //! - [`GpuProfMode::Op`] (default / `VKB_GPUPROF_MODE=op`): emits `ALL_COMMANDS` timestamps around
@@ -45,6 +45,8 @@ pub(crate) struct ProfCensus {
     pub(crate) ebarrier_skippable_groups: u64,
     pub(crate) ebarrier_war_only_groups: u64,
     pub(crate) ebarrier_sigs: HashMap<(u8, u32, u32, u32, u32), u64>,
+    /// Title-queue traffic of the frame (`#264`).
+    pub(crate) queues: crate::queuecensus::QueueCensus,
 }
 
 /// The profiled frame's list and pass numbering. A pass is a render pass instance, or a run of
@@ -72,6 +74,11 @@ impl ProfTags {
         } else {
             GpuProfMode::Op
         }
+    }
+
+    /// Lists numbered so far in this frame (the last one's number).
+    pub(crate) fn lists_recorded(&self) -> u32 {
+        self.list
     }
 
     pub(crate) fn list_start(&mut self, list: u64) {
@@ -498,6 +505,8 @@ impl VulkanBackend {
         out.push(format!(
             "gpuprof indirect_census: draw(cnt0/1)={d0}/{d1} draw_idx(cnt0/1)={di0}/{di1} dispatch(cnt0/1)={cs0}/{cs1} mesh(cnt0/1)={ms0}/{ms1}"
         ));
+        let list_us: HashMap<u32, f64> = by_list.iter().map(|(&l, &(us, _))| (l, us)).collect();
+        out.extend(self.prof_tags.census.queues.report(&list_us, n >= MK_CAP as usize));
         let mut cl: Vec<_> = by_class.into_iter().collect();
         cl.sort_by(|a, b| b.1 .0.total_cmp(&a.1 .0));
         for (k, (us, c)) in cl {

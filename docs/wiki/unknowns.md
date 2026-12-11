@@ -185,6 +185,22 @@ Still open:
 
 ---
 
+## U10 — Title compute queues on a Vulkan queue of their own (`#264`) — T0 until a live census
+
+- **Observed (code):** vkback gives every title queue's lists to one Vulkan graphics queue in submission order (`live.rs` `call_inner` / `release`). Title fence signals and waits emit no GPU synchronization, and a memory-value wait counts as met when its write was only submitted (`value_met`). Boxon's own compute queue carries texture fills only (`fill.rs`).
+- **Hypothesis (T0):** title `kind == 2` queues carry `>= 3 ms/frame` of work that could run beside the graphics work.
+- **Cheapest discriminating test (T2):** the queue census (`queuecensus.rs`, part of every gpuprof report, no extra switch): `VKB_GPUPROF_MODE=pass ./tools/bench-scenarios.sh --stage1 --gpuprof --no-build`, 3 runs. Read `gpuprof queue kind=...`, `gpuprof queue_sync:` and `gpuprof async_overlap:`.
+- **Kill switch:** `bound < 3 ms` or `overlap < 3 ms` in `>= 2` of 3 runs: shelve (`shelved-masked`). `overlap` is an upper bound (no shared shader units, ownership transfers, vkback barriers or title CPU waits). It also covers one frame only, so a title that kicks compute for the next frame reads low: check the `queue_event` lines for compute waits `outside the frame` before shelving on `overlap` alone with a large `bound`.
+- **No routing exists yet** (Rule 11). What routing has to replace, from the code:
+  1. Queue order as the only ordering: every title fence and memory-value edge between queues needs a semaphore.
+  2. One timeline with in-order serials (`bump_serial`): retirement, arena reuse and umem's `reader_reserve` need a second timeline and the minimum of both.
+  3. Command buffers come from graphics-family pools: compute lists need compute-family pools, and barriers with no graphics stages.
+  4. Barrier tracking (`sync.since` / `pending`) carries across lists as one stream: it needs one state per queue.
+  5. Color targets are `EXCLUSIVE`: ownership transfers, not `CONCURRENT` (DCC).
+  6. umem's third queue of the compute family is already taken by texture fills.
+
+---
+
 ## Shelved / Revisit Queue (`shelved-masked`)
 
 Experiments or sub-items shelved/closed because headline gains were within noise or masked by a co-dominant ceiling (`AGENTS.md` Rule 17). Re-test only when the stated reopen trigger fires.

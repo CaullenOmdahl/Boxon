@@ -87,6 +87,7 @@ pub(crate) mod listrec;
 mod sync;
 pub mod maporder;
 pub(crate) mod gpuprof;
+mod queuecensus;
 pub mod notes;
 pub mod landing;
 mod pipewait;

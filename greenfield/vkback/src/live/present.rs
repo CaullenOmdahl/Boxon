@@ -190,6 +190,7 @@ impl Live {
                 }
                 self.be.gpu_prof_start_mode(mode);
                 self.gpuprof = true;
+                self.census_start();
                 self.frec_window = arm.start;
             }
             // `<shot>.texcheck`: the texture contents against title memory now (`texcheck`).
