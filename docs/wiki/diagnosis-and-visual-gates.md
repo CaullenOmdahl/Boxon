@@ -17,6 +17,13 @@ Standard operating procedure for diagnosing rendering, shader, residency, and fr
    - **CPU / Sync / Residency:** inspect settled 60-frame windows in `vk.log` (`live: call Execute`, `slot_reads`, `RtasBuild`, `present: pipelines`, `VRAM`, `in GTT`, `refused (VRAM budget)`).
    - **GPU Critical Path:** run `./tools/smoke-gate.sh --no-build --preset series-x --gpuprof ...` (default `VKB_GPUPROF_MODE=op` per-op `ALL_COMMANDS` serialized ranking, or `VKB_GPUPROF_MODE=pass` / writing `pass` inside `<shot>.gpuprof` for non-serializing `BOTTOM_OF_PIPE` pass boundaries + `gpuprof sync_frame` / `barrier_pair` / `indirect_census`, `#226`). In `mode=pass`, `active` measures unperturbed in-CB GPU execution while `inter_cb_gap` reflects host submission gaps from `wait_gpu()` and serial list recording (`execpar.rs`) on the profiled frame. Set `VKB_DEBUG_LABELS=1` to emit `VK_EXT_debug_utils` pass/clamp/RTAS labels for `RADV_THREAD_TRACE` / RGP captures.
    - **Texture Integrity:** run `shot.texcheck` (default enabled when `--no-texcheck` is omitted).
+5. **Check for Masked / Overlapped Bottlenecks (`AGENTS.md` Rule 17):**
+   - If an optimization slashes its target counter (e.g., 10–30× fewer jobs or a major drop in one subsystem's time) while headline frame/hitch time barely moves, do **not** automatically conclude the target was irrelevant. In parallel CPU/GPU/streaming pipelines (`Total = max(A, B)`), cutting `A` can simply expose a co-dominant ceiling `B`.
+   - Diff the per-stage breakdown of the slow frames (`off` vs `on`): if a *different* stage now dominates those frames, you exposed `B` (attack `B` next); if the *same* stage dominates at nearly the same duration, `A` was genuinely minor.
+   - When shelving/reverting a change that is masked or not yet worth its maintenance cost, record it in [unknowns.md](unknowns.md) and the linked issue as **`Shelved — Masked / Revisit After <B>`** (separate from **`Falsified / Do Not Repeat`**), including:
+     1. Exact A/B numbers (`n` runs, target counter delta, headline metric delta).
+     2. The co-dominant ceiling `B` and concrete reopen trigger.
+     3. The minimal reproducible patch, branch, or commit SHA so revisiting it later takes minutes instead of re-deriving it from scratch.
 
 ## 2. Rebuild Only What Changed (`AGENTS.md` Rule 4)
 - `greenfield/vkback` or `greenfield/umem`: `./tools/build-boxon-vulkan.sh --vkback-only` (~15s).

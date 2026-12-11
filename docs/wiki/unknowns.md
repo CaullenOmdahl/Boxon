@@ -8,6 +8,10 @@ Tracks unresolved defects with verified observations, ruled-out hypotheses (do n
 - **T2 (Runtime-Attributed):** Direct runtime link proving this exact path/shader executes on the broken draw call or active bottleneck. Allowed to land a single-variable symptom fix + live verify.
 - **T3 (Verified):** Confirmed via before/after A/B metric or live frame of the exact affected region + unit/policy/`spirv-val` green. Allowed to close.
 
+### Shelved vs. Ruled-Out Dispositions (`AGENTS.md` Rule 17)
+- **Falsified / Do Not Repeat:** The mechanism was disproven or caused a hard correctness/regression failure with no viable path.
+- **Shelved — Masked / Revisit After `<B>`:** The target counter dropped substantially, but headline frame/hitch time was capped by a parallel ceiling `<B>` (`max(A, B)`) or the current ROI did not justify the maintenance cost. Always record A/B numbers (`n`), the reopen trigger, and the reproducible patch/commit so it can be re-tested cheaply once `<B>` moves.
+
 ---
 
 ## U1 — Character Mouth / Jaw Deformation (`#207`, `#154`) — **RESOLVED (T3 Verified)**
