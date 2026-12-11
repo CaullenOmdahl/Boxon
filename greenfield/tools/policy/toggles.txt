@@ -46,7 +46,7 @@ VKB_DXIL_PROBE         path   dxil-probe tool
 VKB_FILL               test   constant ramp into one R32_FLOAT texture
 VKB_GPUCMP             debug  compare a view's bytes as the GPU reads them
 VKB_HEAP_SLOTS         tune
-VKB_LAT                debug  latency trace (lat.rs)
+VKB_LAT                debug  latency trace (lat.rs); also the `gpu queue` busy/idle line per telemetry window (submitgap.rs, #258)
 VKB_FREC_ARM           debug  gpuprof on every frame of a window, slow frames kept (frec.rs)
 VKB_LIVE_CACHE         path   folder of the translations databases, one SQLite file per translator key (default <store>/db, without a store <VKB_LIVE_DIR>/shader-db; shaderdb.rs)
 VKB_LIVE_DIR           path

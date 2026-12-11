@@ -197,6 +197,7 @@ impl VulkanBackend {
                     submitter: None,
                     setup: None,
                     setup_ops: 0,
+                    setup_gen: 0,
                     setup_temps: vec![],
                     setup_fills: vec![],
                     setup_bytes: 0,
@@ -305,6 +306,7 @@ impl VulkanBackend {
                 lat_pool: vk::QueryPool::null(),
                 lat_next: Default::default(),
                 lat_pending: Default::default(),
+                queue_idle: Default::default(),
                 marks_on: crate::envc!("VKB_MARKS").map_or(true, |v| v != "0"),
                 mark_tags: vec![],
                 prof_tags: gpuprof::ProfTags::default(),
@@ -571,6 +573,11 @@ impl VulkanBackend {
                 self.pf("rec:  setup command buffer allocated and begun", ta);
                 self.sync.setup = Some(cb);
                 self.sync.setup_ops = 0;
+                // INVARIANT (#258): each batched setup buffer is stamped, or `gpuprof` reports its
+                // GPU time (fills, uploads, RT builds) as `inter_cb_gap`. Async compute fills and
+                // `one_shot` submits are not stamped.
+                self.sync.setup_gen = crate::gpuprof::next_setup_gen(self.sync.setup_gen);
+                self.mark_gen(cb, crate::gpuprof::SETUP_CLASS, self.sync.setup_gen);
                 cb
             },
         };

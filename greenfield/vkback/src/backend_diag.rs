@@ -181,6 +181,7 @@ impl VulkanBackend {
                 self.lat_pool = p;
             }
             let props = self.d.instance.get_physical_device_properties(self.d.phys);
+            self.queue_idle.period_ns = f64::from(props.limits.timestamp_period);
             lat::ev("period_ps", (props.limits.timestamp_period * 1000.0) as u64, 0);
         }
     }
@@ -192,6 +193,8 @@ impl VulkanBackend {
         }
         let mut pend = self.lat_pending.borrow_mut();
         let mut free = vec![];
+        // INVARIANT (#258): `lat_pending` is in submission order and `retain` visits it in that
+        // order, which `QueueIdle::add` relies on to tell a gap from an overlap.
         pend.retain(|&(serial, q, two)| {
             if serial > done {
                 return true;
@@ -200,6 +203,7 @@ impl VulkanBackend {
             if unsafe { self.d.dev.get_query_pool_results(self.lat_pool, q, &mut r, vk::QueryResultFlags::TYPE_64) }.is_ok() {
                 lat::ev("gpu", serial, r[0]);
                 lat::ev("gpuend", serial, r[1]);
+                self.queue_idle.add(r[0], r[1]);
             }
             free.extend(two);
             false

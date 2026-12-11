@@ -73,6 +73,7 @@ mod fill;
 mod refresh;
 mod fillgpu;
 mod submit;
+mod submitgap;
 mod twin;
 mod copysub;
 pub(crate) mod viewport;
@@ -353,6 +354,7 @@ pub struct VulkanBackend {
     lat_pool: vk::QueryPool,
     lat_next: std::cell::Cell<u32>,
     lat_pending: std::cell::RefCell<Vec<(u64, u32, [vk::CommandBuffer; 2])>>,
+    pub(crate) queue_idle: submitgap::QueueIdle,
     pub(crate) marks_on: bool,
     mark_tags: Vec<(u64, u32, u32)>,
     prof_tags: gpuprof::ProfTags,

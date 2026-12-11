@@ -60,6 +60,9 @@ impl Live {
                 s.slots_retried, self.be.desc.remade.report()
             );
             (self.log)(&line);
+            if let Some(l) = self.be.queue_idle.take_line(v.len()) {
+                (self.log)(&format!("  {l}"));
+            }
             (self.log)(&format!("  profile since the last line: {}", self.be.prof_report()));
             self.frec.prof_cleared();
             for line in crate::lat::thread_lines() {

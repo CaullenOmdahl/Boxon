@@ -215,6 +215,15 @@ impl ProfTags {
     }
 }
 
+/// Op class of the setup command buffers' spans (`record_setup`, the taped fill chunks).
+pub(crate) const SETUP_CLASS: &str = "setup: fills, uploads, RT builds";
+
+/// The span generation of the next setup command buffer after `last`. The top bit keeps these
+/// apart from `SyncState::cb_gen`, which must not move while a list is being recorded (`#258`).
+pub(crate) fn next_setup_gen(last: u64) -> u64 {
+    (last | (1 << 63)) + 1
+}
+
 /// Pairs adjacent mark indices sharing the same command-buffer generation (`cb_gen`) in
 /// recording order, so interleaved CBs (such as `clamp_pro` opened before a body CB and closed at
 /// `close_clamps`) measure their true start-to-end GPU duration (#226).
@@ -321,6 +330,9 @@ impl VulkanBackend {
     /// Starts a profiled frame in explicit `mode` (`Op` or `Pass`): waits for idle, resets
     /// `mk_pool`, and snapshots `SyncStats` for the single-frame sync/barrier census (#226).
     pub(crate) fn gpu_prof_start_mode(&mut self, mode: GpuProfMode) {
+        // INVARIANT (#258): the profiled frame starts on a drained queue (the host pool reset needs
+        // it), and `can_parallel_lists` keeps it serial: its `inter_cb_gap` is not what steady
+        // frames do. `QueueIdle` (submitgap.rs) measures those.
         self.wait_gpu();
         unsafe { self.d.dev.reset_query_pool(self.mk_pool, 0, MK_CAP) };
         self.marks.clear();
@@ -339,6 +351,9 @@ impl VulkanBackend {
 
     /// Ends the profiled frame: waits for the GPU and reports. Marks stay off afterwards.
     pub fn gpu_prof_report(&mut self) -> Vec<String> {
+        // INVARIANT (#258): setup work still open holds a timestamp that was never submitted,
+        // which would leave the whole pool "not ready".
+        self.flush_setup();
         self.wait_gpu();
         self.marks_on = false;
         let mode = self.prof_tags.mode;
@@ -375,7 +390,10 @@ impl VulkanBackend {
             c.1 += 1;
             let (pipe, list, pass) = self.mark_tags[i];
             let l = by_list.entry(list).or_insert((0.0, 0));
-            l.0 += us;
+            // A setup buffer is submitted ahead of the lists, whichever was recording when it opened.
+            if a.1 != SETUP_CLASS {
+                l.0 += us;
+            }
             if a.1.starts_with("op: ") {
                 if mode == GpuProfMode::Op {
                     l.1 += 1;
@@ -414,6 +432,7 @@ impl VulkanBackend {
         let mut out = vec![format!(
             "gpuprof: mode={mode_str} {n} marks ({spans} spans), wall={wall_ms:.2} ms, active={marked_sum_ms:.2} ms, inter_cb_gap={inter_cb_gap_ms:.2} ms"
         )];
+        out.push("gpuprof gap_note: inter_cb_gap is of one frame started on a drained queue with serial list recording (plus the unstamped present blit and other queues' work); steady-frame queue idle is the `gpu queue` line (VKB_LAT)".into());
         let s0 = &self.prof_tags.census.sync_start;
         let s1 = &self.sync.sync_stats;
         out.push(format!(
@@ -614,6 +633,19 @@ mod tests {
         assert!(emitted < 500, "Pass mode emitted {emitted} marks, expected < 500");
         let total_ops: u64 = tags.pass_ops.values().map(|(n, _)| *n).sum();
         assert_eq!(total_ops, 10 * (800 + 360));
+    }
+
+    #[test]
+    fn setup_spans_pair_apart_from_list_command_buffers_258() {
+        let first = next_setup_gen(0);
+        let second = next_setup_gen(first);
+        assert!(first > u64::from(u32::MAX) && second == first + 1);
+        // A setup buffer opened while list buffer 7 is recording, submitted ahead of it.
+        let marks = [(0, "op: dispatch", 7), (1, SETUP_CLASS, first), (2, "end", first), (3, "end", 7), (4, "end", second)];
+        let mut pairs = span_pairs(&marks);
+        pairs.sort_unstable();
+        // The lone "end" of a setup buffer opened before the profiled frame pairs with nothing.
+        assert_eq!(pairs, vec![(0, 3), (1, 2)]);
     }
 
     #[test]

@@ -171,6 +171,8 @@ pub struct SyncState {
     pub(crate) submitter: Option<Submitter>,
     pub(crate) setup: Option<vk::CommandBuffer>,
     pub(crate) setup_ops: u32,
+    /// `gpuprof` span generation of the latest setup command buffer (`gpuprof::next_setup_gen`).
+    pub(crate) setup_gen: u64,
     pub(crate) setup_temps: Vec<Buf>,
     pub(crate) setup_fills: Vec<FillWork>,
     pub(crate) setup_bytes: u64,

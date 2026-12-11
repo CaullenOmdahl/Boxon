@@ -83,6 +83,8 @@ impl VulkanBackend {
                 }
             }
             self.barrier_all(cb);
+            // INVARIANT (#258): closes the setup span `record_setup` opened.
+            self.mark_gen(cb, "end", self.sync.setup_gen);
             unsafe { self.d.dev.end_command_buffer(cb) }.ok()?;
             self.rtas.live.on_setup_flushed();
             out.push(cb);
@@ -96,6 +98,9 @@ impl VulkanBackend {
             // in parallel in submission order.
             for chunk in setup_fill_chunks(&fills) {
                 let fcb = self.vk.store.open();
+                // INVARIANT (#258): a taped fill chunk is a command buffer of its own: its own span.
+                self.sync.setup_gen = crate::gpuprof::next_setup_gen(self.sync.setup_gen);
+                self.mark_gen(fcb, crate::gpuprof::SETUP_CLASS, self.sync.setup_gen);
                 let q = self.fill_clock_start(fcb);
                 self.record_fill_phases(fcb, chunk);
                 if let Some(q) = q {
@@ -107,6 +112,7 @@ impl VulkanBackend {
                     .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
                     .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
                 unsafe { self.vk.cmd_pipeline_barrier2(fcb, &vk::DependencyInfo::default().memory_barriers(&b)) };
+                self.mark_gen(fcb, "end", self.sync.setup_gen);
                 self.vk.end(fcb);
                 out.push(fcb);
             }
