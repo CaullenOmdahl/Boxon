@@ -238,6 +238,20 @@ pub(crate) fn to_wine_path(path: &Path) -> String {
     }
 }
 
+/// The `BOXON_HW_RT` value the launcher exports (`"1"` or `"0"`) from the inherited `VKB_HW_RT` /
+/// `BOXON_HW_RT`: hardware ray query / RTAS is opt-in, so only an explicit on (`1`/`true`/`on`) in
+/// either, with no explicit off (`0`/`false`/`off`) in either, gives `"1"`. Mirrors
+/// `vkback::rtas::hw_rt_enabled` (the GUI does not link `vkback`).
+pub(crate) fn hw_rt_env_value(vkb: Option<&str>, boxon: Option<&str>) -> &'static str {
+    let parse = |v: Option<&str>| match v.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "true" | "on") => Some(true),
+        Some("0" | "false" | "off") => Some(false),
+        _ => None,
+    };
+    let parsed = [parse(vkb), parse(boxon)];
+    if !parsed.contains(&Some(false)) && parsed.contains(&Some(true)) { "1" } else { "0" }
+}
+
 fn preferred_win_names(diagnostic: bool) -> &'static [&'static str] {
     if diagnostic {
         &["boxon-diag.exe", "boxon.exe", "boxon-release.exe"]
@@ -959,6 +973,19 @@ impl LaunchPlan {
             ("BOXON_CONSOLE".to_owned(), console.to_owned()),
             ("BOXON_FPS_LIMIT".to_owned(), fps_limit_env),
         ];
+        // INVARIANT (v0.9.0 `BOXON_HW_RT` default): always push an explicit `BOXON_HW_RT` (default
+        // `"0"`, software BVH traversal; the launcher's own `BOXON_HW_RT=1` opts back in) in both the
+        // run and warm env, so the shader-cache key (`translate-dir` fingerprint, `WarmStamp.hw_rt`)
+        // is the one `tools/run-env.sh` and `vkback::rtas::hw_rt_enabled` derive. The title's own ray
+        // tracing (`BOXON_RT`, "Ray tracing" in the UI) is a separate switch and stays on.
+        base_env.push((
+            "BOXON_HW_RT".to_owned(),
+            hw_rt_env_value(
+                std::env::var("VKB_HW_RT").ok().as_deref(),
+                std::env::var("BOXON_HW_RT").ok().as_deref(),
+            )
+            .to_owned(),
+        ));
         if let Some(profile) = cfg.locked_profile() {
             base_env.push(("BOXON_PROFILE_MODE".to_owned(), profile.to_owned()));
         }
@@ -1571,6 +1598,19 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn hw_rt_env_value_defaults_to_off_and_opts_in_cleanly() {
+        // INVARIANT (v0.9.0 `BOXON_HW_RT` default): mirrors `vkback::rtas::hw_rt_from`.
+        assert_eq!(hw_rt_env_value(None, None), "0", "default is software traversal");
+        assert_eq!(hw_rt_env_value(Some(""), Some("junk")), "0");
+        for on in ["1", "true", " ON "] {
+            assert_eq!(hw_rt_env_value(None, Some(on)), "1");
+            assert_eq!(hw_rt_env_value(Some(on), None), "1");
+        }
+        assert_eq!(hw_rt_env_value(Some("0"), Some("1")), "0", "an explicit off wins");
+        assert_eq!(hw_rt_env_value(Some("1"), Some("off")), "0");
+    }
+
+    #[test]
     fn runner_warm_command_and_child_crash_isolation() {
         let rt = RuntimePaths {
             boxon_bin: PathBuf::from("boxon.exe"),
@@ -1931,6 +1971,17 @@ mod tests {
             &rt_off_cfg,
         );
         assert_eq!(env_get(&rt_off_plan.env, "BOXON_RT").as_deref(), Some("0"));
+        // INVARIANT (v0.9.0 `BOXON_HW_RT` default): hardware RT is opt-in, title RT is not. Both the
+        // run env and the warm env carry the same explicit value (`"0"` unless the launcher itself
+        // was started with `BOXON_HW_RT=1`), whatever the title-RT switch says.
+        let hw_expected = hw_rt_env_value(
+            std::env::var("VKB_HW_RT").ok().as_deref(),
+            std::env::var("BOXON_HW_RT").ok().as_deref(),
+        );
+        for plan in [&pw_plan, &rt_off_plan, &ov_plan] {
+            assert_eq!(env_get(&plan.env, "BOXON_HW_RT").as_deref(), Some(hw_expected));
+            assert_eq!(env_get(&plan.warm_env, "BOXON_HW_RT").as_deref(), Some(hw_expected));
+        }
         // VRS (#214): Custom chooses; the explicit env is always pushed.
         assert_eq!(env_get(&rt_off_plan.env, "VKB_VRS_MODE").as_deref(), Some("native"));
         let vrs_off_cfg = EffectiveConfig::resolve(&crate::config::GlobalConfig { vrs_mode: "off".to_owned(), ..rt_off_global.clone() }, None);

@@ -522,6 +522,7 @@ pub async fn launch_title(
                     &eff.backend,
                     &cfg.aniso,
                     overlay_rt,
+                    plan_hw_rt(&plan),
                     &cfg.gpu_selector,
                 )
             });
@@ -756,6 +757,7 @@ pub async fn warm_title(
                 &eff.backend,
                 &cfg.aniso,
                 overlay_cfg.rt_enabled,
+                plan_hw_rt(&plan),
                 &cfg.gpu_selector,
             );
             let already_seeded =
@@ -1405,6 +1407,10 @@ struct WarmStamp {
     aniso: String,
     #[serde(default)]
     rt_enabled: bool,
+    /// Hardware ray query / RTAS (`BOXON_HW_RT`, opt-in since v0.9.0). Deliberately *no*
+    /// `#[serde(default)]`: a stamp saved before the field existed was warmed with hardware RT on
+    /// (the old default) and must fail to parse, so the default-off cache is warmed again.
+    hw_rt: bool,
     #[serde(default)]
     gpu_selector: String,
 }
@@ -1453,12 +1459,20 @@ fn walk_dir_stats(dir: &Path, depth: usize, count: &mut u64, max_mtime: &mut u64
     }
 }
 
+/// Whether the launch plan exports `BOXON_HW_RT=1` (hardware ray query / RTAS, opt-in since
+/// v0.9.0; `runner.rs` always pushes the explicit value), i.e. which shader-cache key the warm step
+/// fills. A missing value reads as the default, off.
+fn plan_hw_rt(plan: &LaunchPlan) -> bool {
+    plan.env.iter().rev().find(|(k, _)| k == "BOXON_HW_RT").is_some_and(|(_, v)| v == "1")
+}
+
 fn compute_warm_stamp(
     scan_dir: &Path,
     vk_store: Option<&Path>,
     backend: &str,
     aniso: &str,
     rt_enabled: bool,
+    hw_rt: bool,
     gpu_selector: &str,
 ) -> WarmStamp {
     let mut file_count = 0u64;
@@ -1477,6 +1491,7 @@ fn compute_warm_stamp(
         backend: backend.to_owned(),
         aniso: aniso.to_owned(),
         rt_enabled,
+        hw_rt,
         gpu_selector: gpu_selector.to_owned(),
     }
 }
@@ -1584,7 +1599,7 @@ mod tests {
         let vk_store = tmp.path().join("vk-store");
         std::fs::write(&vk_store, b"bin").unwrap();
 
-        let stamp = compute_warm_stamp(&scan_dir, Some(&vk_store), "vulkan", "16x", true, "auto");
+        let stamp = compute_warm_stamp(&scan_dir, Some(&vk_store), "vulkan", "16x", true, false, "auto");
         assert_eq!(stamp.file_count, 1);
         assert_eq!(
             warm_stamp_path(&cfg_dir, "test-title", true),
@@ -1599,10 +1614,10 @@ mod tests {
         save_warm_stamp(&cfg_dir, "test-title", &stamp).unwrap();
         assert!(is_warm_stamp_current(&cfg_dir, "test-title", &stamp));
 
-        let changed_aniso = compute_warm_stamp(&scan_dir, Some(&vk_store), "vulkan", "off", true, "auto");
+        let changed_aniso = compute_warm_stamp(&scan_dir, Some(&vk_store), "vulkan", "off", true, false, "auto");
         assert!(!is_warm_stamp_current(&cfg_dir, "test-title", &changed_aniso));
 
-        let changed_rt = compute_warm_stamp(&scan_dir, Some(&vk_store), "vulkan", "16x", false, "auto");
+        let changed_rt = compute_warm_stamp(&scan_dir, Some(&vk_store), "vulkan", "16x", false, false, "auto");
         assert!(!is_warm_stamp_current(&cfg_dir, "test-title", &changed_rt));
         save_warm_stamp(&cfg_dir, "test-title", &changed_rt).unwrap();
         assert!(is_warm_stamp_current(&cfg_dir, "test-title", &changed_rt));
@@ -1611,11 +1626,23 @@ mod tests {
             "RT=0 warm stamp must coexist without invalidating RT=1 warm stamp"
         );
 
-        let changed_gpu = compute_warm_stamp(&scan_dir, Some(&vk_store), "vulkan", "16x", true, "radv-1");
+        let changed_gpu = compute_warm_stamp(&scan_dir, Some(&vk_store), "vulkan", "16x", true, false, "radv-1");
         assert!(!is_warm_stamp_current(&cfg_dir, "test-title", &changed_gpu));
 
+        // INVARIANT (v0.9.0 `BOXON_HW_RT` default): the hardware-RT opt-in keys the warm stamp, and a
+        // stamp saved before the field existed (warmed with hardware RT on) is never current.
+        let changed_hw = compute_warm_stamp(&scan_dir, Some(&vk_store), "vulkan", "16x", true, true, "auto");
+        assert!(!is_warm_stamp_current(&cfg_dir, "test-title", &changed_hw));
+        let legacy = toml::to_string_pretty(&stamp)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.starts_with("hw_rt"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(toml::from_str::<WarmStamp>(&legacy).is_err(), "legacy stamp must not parse");
+
         std::fs::write(scan_dir.join("extra.bin"), b"two").unwrap();
-        let updated = compute_warm_stamp(&scan_dir, Some(&vk_store), "vulkan", "16x", true, "auto");
+        let updated = compute_warm_stamp(&scan_dir, Some(&vk_store), "vulkan", "16x", true, false, "auto");
         assert_eq!(updated.file_count, 2);
         assert!(!is_warm_stamp_current(&cfg_dir, "test-title", &updated));
 
@@ -1661,7 +1688,7 @@ mod tests {
         std::fs::write(&translate_dir, b"td1").unwrap();
         std::fs::write(&dxil_probe, b"dp1").unwrap();
 
-        let stamp = compute_warm_stamp(&scan_dir, Some(&vk_store), "vulkan", "16x", true, "");
+        let stamp = compute_warm_stamp(&scan_dir, Some(&vk_store), "vulkan", "16x", true, false, "");
         assert_ne!(stamp.translate_dir_mtime_secs, 0);
         assert_ne!(stamp.dxil_probe_mtime_secs, 0);
         save_warm_stamp(&cfg_dir, "test-title", &stamp).unwrap();
@@ -1669,13 +1696,13 @@ mod tests {
 
         let future = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
         std::fs::OpenOptions::new().write(true).open(&translate_dir).unwrap().set_modified(future).unwrap();
-        let updated_td = compute_warm_stamp(&scan_dir, Some(&vk_store), "vulkan", "16x", true, "");
+        let updated_td = compute_warm_stamp(&scan_dir, Some(&vk_store), "vulkan", "16x", true, false, "");
         assert!(!is_warm_stamp_current(&cfg_dir, "test-title", &updated_td));
         save_warm_stamp(&cfg_dir, "test-title", &updated_td).unwrap();
 
         let future2 = future + std::time::Duration::from_secs(10);
         std::fs::OpenOptions::new().write(true).open(&dxil_probe).unwrap().set_modified(future2).unwrap();
-        let updated_dp = compute_warm_stamp(&scan_dir, Some(&vk_store), "vulkan", "16x", true, "");
+        let updated_dp = compute_warm_stamp(&scan_dir, Some(&vk_store), "vulkan", "16x", true, false, "");
         assert!(!is_warm_stamp_current(&cfg_dir, "test-title", &updated_dp));
     }
 }

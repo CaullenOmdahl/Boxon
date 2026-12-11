@@ -116,7 +116,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use bitcode::pairs::with_wave_pairs;
 pub use halves::HalfView;
-pub use rayquery::set_hw_rt_lift_override;
+pub use rayquery::{parse_hw_rt_switch, set_hw_rt_lift_override};
 pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_rdna, set_vkback_host, VKBACK_RAW_VIEWS};
 pub use rect::rect_list_gs;

@@ -172,8 +172,8 @@ pub fn tools_fingerprint(translate_dir: &std::path::Path, probe: &std::path::Pat
     Some(h.finalize().to_hex()[..16].to_owned())
 }
 
-/// Returns whether inline HW ray-query lifting should be enabled for `vkshader` (`hw_rt_enabled()`
-/// and not disabled via `BOXON_HW_RT_LIFT=0`).
+/// Returns whether inline HW ray-query lifting should be enabled for `vkshader`: `hw_rt_enabled()`
+/// (opt-in via `BOXON_HW_RT=1`, default off) and not disabled via `BOXON_HW_RT_LIFT=0`.
 pub(crate) fn hw_rt_lift_wanted() -> bool {
     if !crate::rtas::hw_rt_enabled() {
         return false;
@@ -187,12 +187,16 @@ pub(crate) fn hw_rt_lift_wanted() -> bool {
     true
 }
 
-/// INVARIANT (#137, audit-A24): Propagates normalized hardware RT state (`BOXON_RT` / `BOXON_HW_RT` / `BOXON_HW_RT_LIFT`)
-/// to `translate-dir` while preserving explicit `BOXON_HW_RT_LIFT=0` opt-outs so SPIR-V caches never mix RT modes.
+/// INVARIANT (#137, audit-A24; v0.9.0 `BOXON_HW_RT` default): Propagates normalized hardware RT state
+/// (`BOXON_RT` / `BOXON_HW_RT` / `BOXON_HW_RT_LIFT`) to `translate-dir` while preserving explicit
+/// `BOXON_HW_RT_LIFT=0` opt-outs so SPIR-V caches never mix RT modes. Hardware RT is opt-in, so the
+/// child gets an explicit `BOXON_HW_RT=1` only when `hw_rt_enabled()`, and `BOXON_HW_RT=0` otherwise
+/// (a bare child would read "unset", which is also off, but the explicit value keeps the two ends'
+/// fingerprints byte-identical).
 pub(crate) fn apply_rt_env(cmd: &mut Command) {
     if crate::rtas::hw_rt_enabled() {
         cmd.env_remove("BOXON_RT");
-        cmd.env_remove("BOXON_HW_RT");
+        cmd.env("BOXON_HW_RT", "1");
         if hw_rt_lift_wanted() {
             cmd.env_remove("BOXON_HW_RT_LIFT");
         } else {

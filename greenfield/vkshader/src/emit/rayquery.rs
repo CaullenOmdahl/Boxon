@@ -307,27 +307,49 @@ pub fn set_hw_rt_lift_override(enabled: Option<bool>) {
     HW_RT_LIFT_OVERRIDE.store(val, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Whether hardware ray-query BVH loop lifting is enabled (`BOXON_HW_RT_LIFT`, default on; also
-/// respects `BOXON_HW_RT` and `BOXON_RT` so disabled-RT runs never emit or share `OpRayQueryKHR` caches).
+/// One `BOXON_HW_RT` / `VKB_HW_RT` / `BOXON_RT` / `BOXON_HW_RT_LIFT` value: `Some(true)` for
+/// `1`/`true`/`on`, `Some(false)` for `0`/`false`/`off` (trimmed, any case), `None` for anything
+/// else. The one parser the translator and `vkback` share, so a launcher, a CLI run and a
+/// `vk-store warm` read the same switch the same way.
+pub fn parse_hw_rt_switch(v: &str) -> Option<bool> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" => Some(true),
+        "0" | "false" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether hardware ray-query BVH loop lifting is enabled.
+///
+/// INVARIANT (v0.9.0 `BOXON_HW_RT` default): hardware ray query / RTAS is **opt-in**. Lifting is
+/// on only when `BOXON_HW_RT=1` is set (`vkback` states it through [`set_hw_rt_lift_override`], and
+/// through `apply_rt_env` for the `translate-dir` child), and neither `BOXON_RT=0` nor
+/// `BOXON_HW_RT_LIFT=0` is. Unset means software BVH traversal, so a default run, `vk-store warm`
+/// and the launcher all key and translate the same non-lifted shaders. The title's ray tracing
+/// (`BOXON_RT`, `rt_enabled`) stays on.
 pub(crate) fn hw_rt_lift_enabled() -> bool {
     match HW_RT_LIFT_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
         1 => return false,
         2 => return true,
         _ => {}
     }
-    for name in ["BOXON_HW_RT_LIFT", "BOXON_HW_RT", "BOXON_RT"] {
-        if let Ok(v) = crate::env_var(name) {
-            let t = v.trim();
-            let disabled = (name == "BOXON_HW_RT_LIFT" && t.is_empty())
-                || t == "0"
-                || t.eq_ignore_ascii_case("false")
-                || t.eq_ignore_ascii_case("off");
-            if disabled {
-                return false;
-            }
-        }
+    let get = |name| crate::env_var(name).ok();
+    hw_rt_lift_from(
+        get("BOXON_HW_RT_LIFT").as_deref(),
+        get("BOXON_HW_RT").as_deref(),
+        get("BOXON_RT").as_deref(),
+    )
+}
+
+/// [`hw_rt_lift_enabled`]'s decision from the three switches' values. Pure, for testing.
+fn hw_rt_lift_from(lift: Option<&str>, hw_rt: Option<&str>, rt: Option<&str>) -> bool {
+    if hw_rt.and_then(parse_hw_rt_switch) != Some(true) {
+        return false;
     }
-    true
+    if rt.and_then(parse_hw_rt_switch) == Some(false) {
+        return false;
+    }
+    !lift.is_some_and(|t| t.trim().is_empty() || parse_hw_rt_switch(t) == Some(false))
 }
 
 #[cfg(test)]
@@ -492,19 +514,26 @@ mod tests {
     }
 
     #[test]
-    fn hw_rt_lift_switch_recognizes_disable_values() {
-        // Default without BOXON_HW_RT_LIFT set in test env is enabled unless explicitly disabled.
-        let prev = crate::env_var_os("BOXON_HW_RT_LIFT");
-        if let Some(v) = &prev {
-            let s = v.to_string_lossy();
-            let disabled = s.is_empty()
-                || s == "0"
-                || s.eq_ignore_ascii_case("false")
-                || s.eq_ignore_ascii_case("off");
-            assert_eq!(hw_rt_lift_enabled(), !disabled);
-        } else {
-            assert!(hw_rt_lift_enabled());
+    fn hw_rt_lift_is_opt_in_and_the_opt_in_is_clean() {
+        // INVARIANT (v0.9.0 `BOXON_HW_RT` default): unset means off; `1` opts back in.
+        assert!(!hw_rt_lift_from(None, None, None), "default is software traversal");
+        assert!(!hw_rt_lift_from(None, None, Some("1")), "title RT on alone does not lift");
+        assert!(!hw_rt_lift_from(None, Some("0"), None));
+        assert!(!hw_rt_lift_from(None, Some("garbage"), None));
+        for on in ["1", "true", "ON", " 1 "] {
+            assert!(hw_rt_lift_from(None, Some(on), None), "{on:?} opts in");
+            assert!(hw_rt_lift_from(None, Some(on), Some("1")));
         }
+        assert!(!hw_rt_lift_from(None, Some("1"), Some("0")), "BOXON_RT=0 wins");
+        assert!(!hw_rt_lift_from(Some("0"), Some("1"), None), "explicit lift opt-out wins");
+        assert!(!hw_rt_lift_from(Some(""), Some("1"), None), "empty lift value disables");
+        assert!(hw_rt_lift_from(Some("1"), Some("1"), None));
+    }
+
+    #[test]
+    fn hw_rt_switch_parser_matches_vkback_values() {
+        assert_eq!(parse_hw_rt_switch("Off"), Some(false));
+        assert_eq!(parse_hw_rt_switch("1"), Some(true));
+        assert_eq!(parse_hw_rt_switch("2"), None);
     }
 }
-

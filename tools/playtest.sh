@@ -109,7 +109,7 @@ if [[ "$WARM" -eq 1 ]]; then
   echo "[playtest] warming the shader cache (--no-warm skips)..."
   warm_rt=1
   [[ "$RT_OFF" -eq 1 ]] && warm_rt=0
-  if BOXON_BIN_DIR="$BIN_DIR" BOXON_RT="$warm_rt" "$BIN_DIR/vk-store" warm > "$RUN/warm.log" 2>&1; then
+  if BOXON_BIN_DIR="$BIN_DIR" BOXON_RT="$warm_rt" BOXON_HW_RT="$(boxon_hw_rt_value)" "$BIN_DIR/vk-store" warm > "$RUN/warm.log" 2>&1; then
     tail -n 1 "$RUN/warm.log"
   else
     echo "[playtest] WARNING: shader warm failed (see $RUN/warm.log); expect hitches" >&2

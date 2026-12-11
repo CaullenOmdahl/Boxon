@@ -12,6 +12,23 @@ RUNENV_WINESERVER="$RUNENV_PROTON_ROOT/proton-custom/files/bin/wineserver"
 RUNENV_OVERLAY_CONF="$HOME/.config/boxon/overlay.conf"
 RUNENV_OVERLAY_BAK=""
 
+# boxon_hw_rt_value: the BOXON_HW_RT value every run and every `vk-store warm` uses (`1` or `0`).
+# Hardware ray query / RTAS is opt-in since v0.9.0 (the title's own ray tracing, BOXON_RT, stays on):
+# only an explicit on (1/true/on) in VKB_HW_RT or BOXON_HW_RT, with no explicit off (0/false/off) in
+# either, gives `1`. Mirrors vkback::rtas::hw_rt_enabled and the launcher's runner.rs (Rule 10), so
+# the shell tools, the GUI and the backend key the same shader cache.
+boxon_hw_rt_value() {
+  local v on=0 off=0
+  for v in "${VKB_HW_RT:-}" "${BOXON_HW_RT:-}"; do
+    v="$(printf '%s' "$v" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+    case "$v" in
+      1|true|on) on=1 ;;
+      0|false|off) off=1 ;;
+    esac
+  done
+  if [[ "$on" -eq 1 && "$off" -eq 0 ]]; then echo 1; else echo 0; fi
+}
+
 # boxon_preset_default VAR VALUE: VAR=VALUE unless VAR_SET is 1.
 boxon_preset_default() {
   local set_flag="$1_SET"
@@ -116,6 +133,9 @@ boxon_export_env() {
   else
     export BOXON_RT="1"
   fi
+  # Hardware RT (RTAS + ray query) is opt-in: default 0 = software BVH traversal; BOXON_HW_RT=1 opts in.
+  BOXON_HW_RT="$(boxon_hw_rt_value)"
+  export BOXON_HW_RT
   export BOXON_WINDOW_MODE="borderless"
   export BOXON_DATA_DIR="$DATA_DIR_EFFECTIVE"
   export STEAM_COMPAT_DATA_PATH="$HOME/.local/share/victory-proton-custom"

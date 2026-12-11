@@ -10,19 +10,51 @@ pub(crate) mod live_util;
 use ash::vk;
 use std::collections::HashMap;
 
-/// Runtime gate for hardware ray-query / RTAS lifting (`BOXON_RT=0` or `VKB_HW_RT=0` /
-/// `BOXON_HW_RT=0` forces software BVH traversal fallback).
+/// Runtime gate for hardware ray-query / RTAS lifting (`VK_KHR_acceleration_structure` +
+/// `VK_KHR_ray_query`), **opt-in since v0.9.0**: `BOXON_HW_RT=1` (or `VKB_HW_RT=1`) turns it on;
+/// unset, `0`, or `BOXON_RT=0` runs the software BVH traversal path. This gate never touches the
+/// title's ray tracing (`config_overlay::rt_enabled`, `BOXON_RT`), which stays on by default: the
+/// software path still traces every ray, it only skips the RTAS builds and `OpRayQueryKHR`.
+///
+/// INVARIANT (v0.9.0 `BOXON_HW_RT` default): the default (`0`) must agree in every consumer that
+/// keys on it: `vkshader::hw_rt_lift_enabled` (the translation fingerprint), `shader::apply_rt_env`
+/// (`translate-dir` / `vk-store warm` child env), the launcher's `plan.env` and `WarmStamp`, and
+/// `tools/run-env.sh`. Guarded by `hw_rt_default_is_off_and_opt_in_is_clean`.
 pub fn hw_rt_enabled() -> bool {
-    if !crate::config_overlay::rt_enabled() {
+    hw_rt_from(
+        crate::config_overlay::rt_enabled(),
+        crate::envc!("VKB_HW_RT").ok(),
+        crate::envc!("BOXON_HW_RT").ok(),
+    )
+}
+
+/// [`hw_rt_enabled`]'s decision from the title-RT gate and the two switches' values: an explicit
+/// off in either wins, else an explicit on in either, else off. Pure, for testing.
+fn hw_rt_from(rt_enabled: bool, vkb: Option<&str>, boxon: Option<&str>) -> bool {
+    if !rt_enabled {
         return false;
     }
-    for val in [crate::envc!("VKB_HW_RT"), crate::envc!("BOXON_HW_RT")] {
-        if let Ok(v) = val
-            && matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off") {
-                return false;
-            }
+    let parsed = [vkb, boxon].map(|v| v.and_then(boxon_vkshader::emit::parse_hw_rt_switch));
+    !parsed.contains(&Some(false)) && parsed.contains(&Some(true))
+}
+
+#[cfg(test)]
+mod hw_rt_gate_tests {
+    use super::hw_rt_from;
+
+    #[test]
+    fn hw_rt_default_is_off_and_opt_in_is_clean() {
+        // INVARIANT (v0.9.0 `BOXON_HW_RT` default): unset -> software BVH traversal.
+        assert!(!hw_rt_from(true, None, None), "default is off");
+        assert!(!hw_rt_from(true, Some("garbage"), Some("")), "unparsable values stay off");
+        for on in ["1", "true", "On"] {
+            assert!(hw_rt_from(true, None, Some(on)), "BOXON_HW_RT={on} opts in");
+            assert!(hw_rt_from(true, Some(on), None), "VKB_HW_RT={on} opts in");
+        }
+        assert!(!hw_rt_from(true, Some("0"), Some("1")), "an explicit off wins");
+        assert!(!hw_rt_from(true, Some("1"), Some("off")), "an explicit off wins");
+        assert!(!hw_rt_from(false, None, Some("1")), "BOXON_RT=0 disables hardware RT too");
     }
-    true
 }
 
 /// Lookup key for immutable BLAS deduplication across draw/dispatch instances.

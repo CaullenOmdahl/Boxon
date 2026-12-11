@@ -32,3 +32,4 @@ vk-replay <capture> --containers DIR --present N [--lists 0xLIST[,..]] [--refere
 | `VKB_DROP=texel,ubo,ssbo,simg,uimg` | Leave a descriptor class null for isolation |
 | `VKB_FILL=0xRES=v` | Fill a target resource with constant value `v` |
 | `VKB_DRY=1` | Run command preparation without submitting GPU work |
+| `BOXON_HW_RT=1` | Opt in to hardware ray query / RTAS (`VK_KHR_acceleration_structure` + `VK_KHR_ray_query`). Default `0` (v0.9.0): the title's ray tracing stays on (`BOXON_RT`) and runs through software BVH traversal. `VKB_HW_RT` is an alias; `BOXON_HW_RT_LIFT=0` keeps RTAS builds but drops the lifted ray-query shaders. It keys the shader cache (`translate-dir` fingerprint), so `vk-store warm` / `bake-pipelines` must run with the same value as the game. |

@@ -243,6 +243,10 @@ fi
 
 # Distinct shader-cache keys the plan needs: ray tracing off for the `bare` preset and for
 # --rt-off, on otherwise (smoke-gate.sh maps the preset and --rt-off to BOXON_RT the same way).
+# Hardware RT is opt-in (BOXON_HW_RT=1; default 0): warm and bake with the same value smoke-gate.sh runs.
+# shellcheck source=tools/run-env.sh
+. "$SCRIPT_DIR/run-env.sh"
+HW_RT_KEY="$(boxon_hw_rt_value)"
 declare -A WARM_RT=()
 while IFS='|' read -r S_NAME P_NAME _REST; do
   RT_KEY="1"
@@ -265,7 +269,7 @@ else
   for RT_KEY in $(printf '%s\n' "${!WARM_RT[@]}" | sort); do
     echo "[bench-scenarios] === Warming shader cache (BOXON_RT=$RT_KEY) ==="
     # BOXON_BIN_DIR pins translate-dir / dxil-probe to the same directory smoke-gate.sh runs from.
-    if ! WARM_OUT="$(BOXON_BIN_DIR="$BIN_DIR" BOXON_RT="$RT_KEY" "$VK_STORE" warm 2>&1)"; then
+    if ! WARM_OUT="$(BOXON_BIN_DIR="$BIN_DIR" BOXON_RT="$RT_KEY" BOXON_HW_RT="$HW_RT_KEY" "$VK_STORE" warm 2>&1)"; then
       echo "$WARM_OUT" >&2
       echo "[bench-scenarios] ERROR: vk-store warm failed for BOXON_RT=$RT_KEY; the sweep would measure shader translation. Fix the warm step or pass --skip-warm." >&2
       exit 2
@@ -276,7 +280,7 @@ else
     fi
     if [[ "$BAKE_PIPELINES" -eq 1 ]]; then
       echo "[bench-scenarios] === Baking recorded pipelines (BOXON_RT=$RT_KEY) ==="
-      if ! BOXON_BIN_DIR="$BIN_DIR" BOXON_RT="$RT_KEY" "$VK_STORE" bake-pipelines; then
+      if ! BOXON_BIN_DIR="$BIN_DIR" BOXON_RT="$RT_KEY" BOXON_HW_RT="$HW_RT_KEY" "$VK_STORE" bake-pipelines; then
         echo "[bench-scenarios] ERROR: vk-store bake-pipelines failed for BOXON_RT=$RT_KEY" >&2
         exit 2
       fi
