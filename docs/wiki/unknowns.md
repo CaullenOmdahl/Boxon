@@ -578,6 +578,14 @@ Report bytes, CRC and state rules are unit-tested against the layouts in the Lin
 
 Still open on `#222`: Xbox impulse trigger motors (XInput has none; needs a Linux/Proton output path), DualShock 4.
 
+### #221 — U-TBD(#221): `xapu.dll` converting kinds — T1 until a title connects for them
+
+- **Observed:** The only connection seen at run time is `streams=256 memory=1064960 options=1`, from a build that accepted process kind 1 (plain decode) only. The public [XAPU reference](https://docs.xbox.com/reference/audio/xapu/structs/xapudecodeconvertcommand.md) says that kind ignores every pitch field, so no live symptom is attributed to the missing pitch shifting.
+- **Do not repeat:** Do not apply `target_pitch` / `start_pitch` to plain decoding.
+- **Taken from the reference:** process kind numbers, output block sizes, ramp rate per output frame and its range, held audio and flush, decoder-only reset, planar plane offsets.
+- **Our reading, unconfirmed:** the `DeinterleavedInput` bit (2), the meaning of the result state flags, the error for input that is never drained, the clamp of pitch to 1/8 to 8, and the filter itself (the hardware's is not described; it adds about 5 frames of delay, ours adds none at pitch 1 and holds the kernel's look-ahead otherwise).
+- **Cheapest next test:** A run that logs `audio decoder connected` with `process=2` or `3` reaches the new path; check it for `audio converter:` warnings and listen.
+
 ---
 
 ## Shelved / Revisit Queue (`shelved-masked`)
