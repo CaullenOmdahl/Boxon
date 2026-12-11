@@ -562,6 +562,20 @@ Software traversal is faster, steadier at p95, and does not take the `gfxhub` fa
   The kill switch for the target shader moves in every pair (`2dc364df` `-27%`, `-0.29 ms`), but the headline does not: pair 1 is `+1.7 ms` slower on `1343` (its `op: dispatch` `26.95 ms` is a capture outlier), pairs 2 and 3 are `-1.2` / `-0.9 ms`, the mean is `-0.12 ms` and GPU busy `43.02 -> 43.03`. The pairs disagree in sign, so there is no consistent net win; `8bbcbda6` (`-0.06 ms`) and the other watched shaders did not move either. **Disposition:** not promoted (`opt::DEFAULT` stays `319`, `TRANSLATOR_VERSION` stays `17`); the `-0.29 ms` is a banked, exact, opt-in gain (Rule 17: low maintenance, `0` regressions, masked by the `~2 ms` capture spread of the whole dispatch class). Reopen: an `n>=6` interleaved set, or a frame in which `2dc364df` is `>= 2 ms`.
 - **Kill switch (next, T1 -> T2):** `vk-xlcost` on RADV, `1343` vs default, `2dc364df` / `9938c251` / `8bbcbda6`: `v_cndmask_b32` and VGPRs must drop (expected `2dc364df` `728` -> roughly `330-400` `v_cndmask`, VGPRs `96` -> `<= 80`, i.e. `>= 12` waves/SIMD) with no new VGPR spills; then a live `--gpuprof` A/B (`n=3`) on the plain-compute bucket (`13.78 ms`). If `v_cndmask` drops but VGPRs do not, the next lever is a real structured `if (guard)` region around a stretch's live-out writes (RADV then uses EXEC and no select), which this prototype does not build.
 
+### #222 — U-TBD(#222): DualSense output on real hardware — T1 until a pad is plugged in
+
+Report bytes, CRC and state rules are unit-tested against the layouts in the Linux `hid-playstation` driver and `dualsensectl`. No run has driven a pad. Check on Windows and under Proton, over USB and Bluetooth:
+
+- **Writes are accepted.** Writes are padded to `OutputReportByteLength`; a refusal logs `DualSense output write failed` (Wine's HID stack over Bluetooth is the doubtful case).
+- **Trigger mode `0x01`** (position 0, force) gives resistance, and `0x05` releases it.
+- **Bluetooth input still works** after the first output report (the pad then sends `0x31`).
+- **Lightbar** shows `BOXON_DS_LIGHTBAR` over Bluetooth (needs the first-report lightbar setup).
+- **Which path Proton takes.** If it exposes the pad as XInput too, slot 0 reads XInput and the adaptive triggers stay idle.
+- **Does the title send trigger levels?** `BOXON_PAD_LOG` does not log rumble; a nonzero trigger force shows on the pad only.
+- Kill switch: `BOXON_DS_TRIGGER_STRENGTH=off` must leave both triggers free.
+
+Still open on `#222`: Xbox impulse trigger motors (XInput has none), launcher controls and preset tests, DualShock 4.
+
 ---
 
 ## Shelved / Revisit Queue (`shelved-masked`)

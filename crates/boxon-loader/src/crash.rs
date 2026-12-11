@@ -166,11 +166,23 @@ fn windows_version() -> String {
     format!("{major}.{minor}.{build}")
 }
 
+/// Run after an unhandled exception is reported ([`on_crash`]).
+static ON_CRASH: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// `f` runs when our unhandled-exception filter reports a crash. The faulting
+/// thread may hold any lock, so `f` must not wait on one.
+pub fn on_crash(f: fn()) {
+    let _ = ON_CRASH.set(f);
+}
+
 /// Installs the handlers; call once before running title code.
 pub fn report_crashes() {
     unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
         // SAFETY: the system passes the exception being dispatched.
         unsafe { report_unhandled(info) };
+        if let Some(f) = ON_CRASH.get() {
+            f();
+        }
         EXCEPTION_CONTINUE_SEARCH
     }
     LOG_FIRST_CHANCE_BREAKPOINTS.store(

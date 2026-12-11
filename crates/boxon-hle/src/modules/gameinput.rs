@@ -3,6 +3,11 @@
 //! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
 //! too. A poll thread turns host state into readings (a new one per change)
 //! and runs device callbacks on connect and disconnect.
+//!
+//! Rumble goes the other way, on the title's thread under the source lock:
+//! `SetRumbleState` -> `Source::rumble` -> [`dispatch_rumble`], then either
+//! XInput or the DualSense output (`dualsense_output`, which never blocks the
+//! caller on the device).
 #![allow(non_snake_case)]
 // Title code calls these through the objects, passing pointers the real API
 // would trust.
@@ -17,6 +22,8 @@ use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
+#[cfg(any(windows, test))]
+use super::dualsense_output::{Haptics, Output, ReportSink};
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
@@ -124,8 +131,7 @@ trait Source: Send {
     fn pad(&mut self, slot: usize) -> Option<PadState>;
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
-    /// Motor speeds for the pad in host slot `slot`; a host without
-    /// trigger motors drops those two.
+    /// Motor speeds for the pad in host slot `slot`; see [`dispatch_rumble`].
     fn rumble(&mut self, slot: usize, motors: Motors);
 }
 
@@ -139,6 +145,39 @@ impl<S: Source + ?Sized> Source for Box<S> {
     fn rumble(&mut self, slot: usize, motors: Motors) {
         (**self).rumble(slot, motors);
     }
+}
+
+/// Sends one pad's four levels where they can play. While a DualSense plays
+/// slot 0 (`on_dualsense`) they become its output state, triggers included.
+/// Otherwise returns the `(low, high)` speeds for XInput, which has no
+/// trigger motors: those are dropped, or folded into the high-frequency
+/// motor when the trigger strength is off.
+///
+/// shortcut: Xbox impulse trigger motors are not driven; XInput cannot.
+#[cfg(any(windows, test))]
+fn dispatch_rumble<S: ReportSink>(
+    slot: usize,
+    motors: Motors,
+    on_dualsense: bool,
+    haptics: Haptics,
+    dualsense: &Output<S>,
+) -> Option<(u16, u16)> {
+    let levels = [
+        motors.low,
+        motors.high,
+        motors.left_trigger,
+        motors.right_trigger,
+    ]
+    .map(|speed| f32::from(speed) / f32::from(u16::MAX));
+    // INVARIANT (#222): rumble follows the device that plays the slot.
+    if slot == 0 && on_dualsense {
+        dualsense.set(haptics.output_state(levels));
+        return None;
+    }
+    let [low, high, ..] = haptics
+        .levels(levels)
+        .map(|level| (level * f32::from(u16::MAX)).round() as u16);
+    Some((low, high))
 }
 
 fn fallback(keys: &[KeyState]) -> PadState {
@@ -227,8 +266,9 @@ impl Device {
             id,
             root_id: id,
             supported_input: kind(index),
-            // Low and high frequency.
-            rumble_motors: if index < PADS { 0x3 } else { 0 },
+            // Low and high frequency, left and right trigger, as the
+            // console's pad has.
+            rumble_motors: if index < PADS { 0xF } else { 0 },
             ..Default::default()
         };
         Device {
@@ -1154,8 +1194,8 @@ extern "system" fn device_status(this: *const Device) -> u32 {
         0
     }
 }
-// Titles may send trigger levels in slot 0x50; all four reach the
-// host, which drops the trigger motors (see `host::Host::rumble`).
+// Slot 0x50: low, high, left trigger, right trigger. All four reach the
+// host (see `dispatch_rumble`).
 extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
@@ -1338,6 +1378,7 @@ mod host {
         GetForegroundWindow, GetWindowThreadProcessId,
     };
 
+    use super::super::dualsense;
     use super::*;
 
     /// Asking XInput about an empty slot is slow; look again this often.
@@ -1380,6 +1421,8 @@ mod host {
     #[derive(Default)]
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
+        /// A DualSense, not an XInput pad, was last read in slot 0.
+        on_dualsense: bool,
     }
 
     impl Source for Host {
@@ -1402,15 +1445,22 @@ mod host {
                 // SAFETY: room for the state.
                 if unsafe { XInputGetState(slot as u32, &mut state) } == 0 {
                     self.empty_until[slot] = None;
+                    if slot == 0 && std::mem::take(&mut self.on_dualsense) {
+                        // INVARIANT (#222): the pad that stops playing the
+                        // slot stops vibrating.
+                        dualsense::output().reset();
+                    }
                     return Some(merge_scripted(slot, convert(&state.Gamepad)));
                 }
                 self.empty_until[slot] = Some(Instant::now() + EMPTY_SLOT_RECHECK);
             }
             // A DualSense is a HID device, not an XInput one; it plays slot 0
             // when no XInput pad answers there.
-            if slot == 0
-                && let Some(pad) = super::super::dualsense::latest()
-            {
+            let dualsense = (slot == 0).then(dualsense::latest).flatten();
+            if slot == 0 {
+                self.on_dualsense = dualsense.is_some();
+            }
+            if let Some(pad) = dualsense {
                 return Some(merge_scripted(
                     slot,
                     PadState {
@@ -1459,14 +1509,19 @@ mod host {
                 .collect()
         }
 
-        // shortcut: trigger motors are dropped (XInput has none). The host
-        // API that drives them without a redistributable is
-        // Windows.Gaming.Input (WinRT `Gamepad.Vibration`), which needs WinRT
-        // bindings this crate lacks outside diagnostics builds.
         fn rumble(&mut self, slot: usize, motors: Motors) {
+            let Some((low, high)) = dispatch_rumble(
+                slot,
+                motors,
+                self.on_dualsense,
+                Haptics::from_env(),
+                dualsense::output(),
+            ) else {
+                return;
+            };
             let speeds = XINPUT_VIBRATION {
-                wLeftMotorSpeed: motors.low,
-                wRightMotorSpeed: motors.high,
+                wLeftMotorSpeed: low,
+                wRightMotorSpeed: high,
             };
             // SAFETY: a valid vibration; an empty slot just fails.
             unsafe { XInputSetState(slot as u32, &speeds) };
@@ -2454,6 +2509,8 @@ mod replay {
 mod tests {
     use std::sync::Arc;
 
+    use super::super::dualsense_output::tests::Fake as FakePad;
+    use super::super::dualsense_output::{LightbarMode, Transport, TriggerStrength};
     use super::*;
     use crate::HleResolver;
     use crate::HostPolicy;
@@ -2839,6 +2896,80 @@ mod tests {
             (1, Motors::default()),
         ];
         assert_eq!(host.lock().unwrap().rumble, expected);
+    }
+
+    /// A host that routes rumble as the real one does, to a fake DualSense.
+    struct DualSenseHost {
+        out: Arc<Output<FakePad>>,
+        on_dualsense: bool,
+        xinput: Arc<Mutex<Vec<(usize, u16, u16)>>>,
+    }
+
+    impl Source for DualSenseHost {
+        fn pad(&mut self, _: usize) -> Option<PadState> {
+            Some(PadState::default())
+        }
+        fn keys(&mut self) -> Vec<KeyState> {
+            Vec::new()
+        }
+        fn rumble(&mut self, slot: usize, motors: Motors) {
+            let haptics = Haptics::default();
+            if let Some((low, high)) =
+                dispatch_rumble(slot, motors, self.on_dualsense, haptics, &self.out)
+            {
+                self.xinput.lock().unwrap().push((slot, low, high));
+            }
+        }
+    }
+
+    /// Slot 0x50 to HID bytes: trigger levels become adaptive-trigger force
+    /// on the pad in slot 0, and other slots keep their XInput motors.
+    #[test]
+    fn set_rumble_reaches_the_dualsense_report() {
+        let out = Arc::new(Output::new());
+        let pad = FakePad::default();
+        out.attach(pad.clone(), Transport::Usb, 48, LightbarMode::Dynamic);
+        let xinput = Arc::new(Mutex::new(Vec::new()));
+        let hub = Hub::new(Box::new(DualSenseHost {
+            out: Arc::clone(&out),
+            on_dualsense: true,
+            xinput: Arc::clone(&xinput),
+        }));
+        hub.poll();
+        type Rumble = extern "system" fn(*const Device, *const [f32; 4]);
+        for index in [0, 1] {
+            let device = &hub.devices[index] as *const Device;
+            let rumble = slot::<Rumble, _>(device, 0x50);
+            rumble(device, &[1.0, 0.5, 1.0, 0.5]);
+        }
+        out.flush();
+        let report = pad.last();
+        assert_eq!(report[3..5], [127, 255], "high, then low");
+        assert_eq!((report[22], report[24]), (0x01, 170), "left trigger");
+        assert_eq!((report[11], report[13]), (0x01, 84), "right trigger");
+        assert_eq!(*xinput.lock().unwrap(), [(1, 65535, 32767)]);
+    }
+
+    #[test]
+    fn without_a_dualsense_triggers_drop_or_fold_into_xinput() {
+        let out = Output::<FakePad>::new();
+        let motors = Motors {
+            low: 65535,
+            high: 0,
+            left_trigger: 65535,
+            right_trigger: 0,
+        };
+        let send = |on_dualsense, strength| {
+            let haptics = Haptics {
+                strength,
+                ..Haptics::default()
+            };
+            dispatch_rumble(0, motors, on_dualsense, haptics, &out)
+        };
+        assert_eq!(send(false, TriggerStrength::Medium), Some((65535, 0)));
+        assert_eq!(send(false, TriggerStrength::Off), Some((65535, 32768)));
+        // A DualSense that takes no writes has no output attached.
+        assert_eq!(send(true, TriggerStrength::Medium), None);
     }
 
     #[test]

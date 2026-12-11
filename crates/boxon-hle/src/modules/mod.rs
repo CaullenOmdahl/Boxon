@@ -15,6 +15,7 @@ pub mod display;
 pub mod dsp;
 #[cfg(windows)]
 pub mod dualsense;
+pub mod dualsense_output;
 #[cfg(windows)]
 pub mod files;
 pub mod gameinput;
@@ -43,6 +44,24 @@ pub mod xsystem;
 pub mod xuser;
 
 use crate::HleModule;
+
+/// Everything that must happen before the process ends, from every way it
+/// does: controllers go still, then the unix library takes no more calls.
+/// Safe to call more than once.
+pub fn before_process_end() {
+    // INVARIANT (#222): a pad keeps its motors and trigger resistance after
+    // its handle closes, so every exit path releases it here.
+    #[cfg(windows)]
+    dualsense::output().shutdown();
+    boxon_gpu_vk::unixgate::close();
+}
+
+/// For a crash the process may not get past: stops controller motors and
+/// trigger resistance without waiting on any lock.
+pub fn quiet_controllers() {
+    #[cfg(windows)]
+    dualsense::output().quiet_now();
+}
 
 pub(crate) fn all() -> Vec<HleModule> {
     vec![

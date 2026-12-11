@@ -1,0 +1,817 @@
+//! DualSense output: the title's four rumble levels as HID output reports.
+//!
+//! This is the half of [`super::dualsense`] with no Windows calls, so its
+//! encoding and state rules are tested on every host. It owns the user's
+//! haptics settings, both report layouts and [`Output`]; the HID handles
+//! live in `dualsense` and reach this module as a [`ReportSink`].
+//!
+//! Dataflow: `IGameInputDevice::SetRumbleState` -> `gameinput::dispatch_rumble`
+//! -> [`Output::set`] (title thread, never touches the device) -> writer
+//! thread -> [`Output::flush`] -> [`ReportSink::write`].
+//!
+//! Locks: `port` (the device) is taken before `pending` (the wanted state),
+//! never the other way round. `set` takes `pending` alone, so a slow HID
+//! write cannot stall the title or the input poll.
+//!
+//! The trigger levels, which an Xbox pad plays as trigger vibration, become
+//! adaptive-trigger resistance here.
+
+use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::time::{Duration, Instant};
+
+/// Configurable adaptive-trigger resistance strength (`BOXON_DS_TRIGGER_STRENGTH`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TriggerStrength {
+    Strong,
+    #[default]
+    Medium,
+    Weak,
+    /// No resistance; the trigger cues fold into the grip motors.
+    Off,
+}
+
+impl TriggerStrength {
+    pub fn from_env_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "strong" => Self::Strong,
+            "weak" | "low" => Self::Weak,
+            "off" | "0" | "none" | "false" => Self::Off,
+            _ => Self::Medium,
+        }
+    }
+
+    /// Scales a raw `0..=255` trigger force byte according to user strength preference.
+    #[inline]
+    pub fn scale_force(self, raw: u8) -> u8 {
+        match self {
+            Self::Strong => raw,
+            Self::Medium => ((u16::from(raw) * 2) / 3) as u8,
+            Self::Weak => raw / 3,
+            Self::Off => 0,
+        }
+    }
+}
+
+/// Lightbar override mode (`BOXON_DS_LIGHTBAR`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LightbarMode {
+    /// The state's own color; the title has no lightbar call, so [`BLUE`].
+    #[default]
+    Dynamic,
+    Off,
+    Fixed([u8; 3]),
+}
+
+/// The lightbar color while nothing overrides it.
+const BLUE: [u8; 3] = [0, 64, 255];
+
+impl LightbarMode {
+    pub fn from_env_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" | "0" | "none" => Self::Off,
+            "blue" => Self::Fixed(BLUE),
+            "red" => Self::Fixed([255, 0, 0]),
+            "green" => Self::Fixed([0, 220, 48]),
+            "white" => Self::Fixed([220, 220, 220]),
+            "purple" => Self::Fixed([160, 32, 240]),
+            _ => Self::Dynamic,
+        }
+    }
+
+    /// Resolves the RGB color to send given a dynamic title/battery RGB color.
+    #[inline]
+    pub fn resolve(self, dynamic_rgb: [u8; 3]) -> [u8; 3] {
+        match self {
+            Self::Dynamic => dynamic_rgb,
+            Self::Off => [0, 0, 0],
+            Self::Fixed(rgb) => rgb,
+        }
+    }
+}
+
+/// Clamps `BOXON_HAPTICS_GAIN_DB` to `[-30.0, +6.0]` dB and converts to linear amplitude gain.
+#[inline]
+pub fn haptics_linear_gain(gain_db: f32) -> f32 {
+    if !gain_db.is_finite() {
+        return 1.0;
+    }
+    let clamped = gain_db.clamp(-30.0, 6.0);
+    10.0_f32.powf(clamped / 20.0)
+}
+
+/// The user's haptics settings.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Haptics {
+    pub strength: TriggerStrength,
+    pub lightbar: LightbarMode,
+    /// Linear gain on all four levels.
+    pub gain: f32,
+}
+
+impl Default for Haptics {
+    fn default() -> Self {
+        Self {
+            strength: TriggerStrength::default(),
+            lightbar: LightbarMode::default(),
+            gain: 1.0,
+        }
+    }
+}
+
+impl Haptics {
+    /// Settings from `BOXON_DS_TRIGGER_STRENGTH`, `BOXON_DS_LIGHTBAR` and
+    /// `BOXON_HAPTICS_GAIN_DB`, as `var` reports them.
+    fn from_vars(var: impl Fn(&str) -> Option<String>) -> Self {
+        Self {
+            strength: var("BOXON_DS_TRIGGER_STRENGTH")
+                .map_or_else(Default::default, |v| TriggerStrength::from_env_str(&v)),
+            lightbar: var("BOXON_DS_LIGHTBAR")
+                .map_or_else(Default::default, |v| LightbarMode::from_env_str(&v)),
+            gain: var("BOXON_HAPTICS_GAIN_DB")
+                .and_then(|v| v.trim().parse().ok())
+                .map_or(1.0, haptics_linear_gain),
+        }
+    }
+
+    /// The process's settings, read once.
+    pub fn from_env() -> Self {
+        static SETTINGS: LazyLock<Haptics> =
+            LazyLock::new(|| Haptics::from_vars(boxon_core::env::var));
+        *SETTINGS
+    }
+
+    /// `[low, high, left trigger, right trigger]` after gain, each 0 to 1
+    /// (NaN reads as 0). With [`TriggerStrength::Off`] the trigger levels
+    /// also reach the high-frequency motor at half strength.
+    pub fn levels(self, levels: [f32; 4]) -> [f32; 4] {
+        let [low, high, left, right] = levels.map(|v| {
+            let v = v * self.gain;
+            if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) }
+        });
+        let high = if self.strength == TriggerStrength::Off {
+            high.max(left * 0.5).max(right * 0.5)
+        } else {
+            high
+        };
+        [low, high, left, right]
+    }
+
+    /// What a DualSense is told for the title's four levels.
+    pub fn output_state(self, levels: [f32; 4]) -> OutputState {
+        let [low, high, left, right] = self.levels(levels).map(|v| (v * 255.0).round() as u8);
+        OutputState {
+            low_motor: low,
+            high_motor: high,
+            left_trigger_force: self.strength.scale_force(left),
+            right_trigger_force: self.strength.scale_force(right),
+            lightbar: BLUE,
+        }
+    }
+}
+
+/// Output state sent to an attached DualSense controller. The default is
+/// everything off.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OutputState {
+    pub low_motor: u8,
+    pub high_motor: u8,
+    pub left_trigger_force: u8,
+    pub right_trigger_force: u8,
+    pub lightbar: [u8; 3],
+}
+
+impl OutputState {
+    /// Nothing moving, lightbar at its resting color.
+    const IDLE: OutputState = OutputState {
+        low_motor: 0,
+        high_motor: 0,
+        left_trigger_force: 0,
+        right_trigger_force: 0,
+        lightbar: BLUE,
+    };
+}
+
+/// How the pad is connected; each has its own output report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Transport {
+    Usb,
+    Bluetooth,
+}
+
+impl Transport {
+    /// From the HID input report length: 64 bytes over USB, 78 over
+    /// Bluetooth. Anything else is unknown and is not written to.
+    pub fn from_input_len(len: usize) -> Option<Self> {
+        match len {
+            64 => Some(Self::Usb),
+            78 => Some(Self::Bluetooth),
+            _ => None,
+        }
+    }
+}
+
+/// Bytes of the part both output reports share.
+const COMMON: usize = 47;
+
+/// `valid_flag0`: compatible vibration, haptics select, right and left
+/// trigger. The other four bits would apply our zeroed audio volumes.
+const VALID_MOTORS: u8 = 0x0f;
+/// `valid_flag1`: lightbar color only.
+const VALID_LIGHTBAR: u8 = 0x04;
+/// Trigger effect modes: constant resistance from a position, and released.
+const TRIGGER_RESIST: u8 = 0x01;
+const TRIGGER_OFF: u8 = 0x05;
+
+/// Fills the shared part of an output report.
+fn fill_common(c: &mut [u8], state: OutputState, mode: LightbarMode) {
+    c[0] = VALID_MOTORS;
+    c[1] = VALID_LIGHTBAR;
+    c[2] = state.high_motor; // right grip
+    c[3] = state.low_motor; // left grip
+    // Right trigger at 10, left at 21: mode, start position, force.
+    for (at, force) in [
+        (10, state.right_trigger_force),
+        (21, state.left_trigger_force),
+    ] {
+        if force > 0 {
+            c[at] = TRIGGER_RESIST;
+            c[at + 2] = force;
+        } else {
+            c[at] = TRIGGER_OFF;
+        }
+    }
+    c[44..47].copy_from_slice(&mode.resolve(state.lightbar));
+}
+
+/// Builds a 48-byte DualSense USB HID output report (Report ID `0x02`) from `state`.
+pub fn build_usb_report(state: OutputState, mode: LightbarMode) -> [u8; 48] {
+    let mut r = [0u8; 1 + COMMON];
+    r[0] = 0x02;
+    fill_common(&mut r[1..], state, mode);
+    r
+}
+
+/// Builds a 78-byte DualSense Bluetooth output report (Report ID `0x31`)
+/// with its CRC trailer. `sequence` counts reports (low four bits are
+/// used). `take_lightbar` ends the firmware's own lightbar animation, which
+/// the first report of a connection must do for colors to show.
+pub fn build_bluetooth_report(
+    state: OutputState,
+    mode: LightbarMode,
+    sequence: u8,
+    take_lightbar: bool,
+) -> [u8; 78] {
+    let mut r = [0u8; 78];
+    r[0] = 0x31;
+    r[1] = sequence << 4;
+    r[2] = 0x10; // the tag the pad requires
+    let common = &mut r[3..3 + COMMON];
+    fill_common(common, state, mode);
+    if take_lightbar {
+        common[38] = 0x02; // valid_flag2: lightbar setup
+        common[41] = 0x02; // setup: fade the animation out
+    }
+    let crc = output_crc(&r[..74]);
+    r[74..].copy_from_slice(&crc.to_le_bytes());
+    r
+}
+
+/// The Bluetooth trailer: IEEE CRC-32 over the byte `0xA2` and then `report`.
+fn output_crc(report: &[u8]) -> u32 {
+    !std::iter::once(&0xa2)
+        .chain(report)
+        .fold(!0u32, |crc, &byte| {
+            (0..8).fold(crc ^ u32::from(byte), |c, _| {
+                (c >> 1) ^ (0xedb8_8320 & (c & 1).wrapping_neg())
+            })
+        })
+}
+
+/// The fields of an input report, in the shape `dualsense::state` takes.
+#[derive(Debug, PartialEq)]
+pub struct RawInput {
+    /// Left X, left Y, right X, right Y.
+    pub sticks: [u32; 4],
+    pub triggers: [u32; 2],
+    pub hat: u32,
+    /// Held buttons as HID usage numbers 1 to 14.
+    pub usages: Vec<u16>,
+}
+
+/// Reads a Bluetooth `0x31` input report at its fixed offsets. A pad sends
+/// these once it has been written to over Bluetooth, and its HID descriptor
+/// declares no usages for them.
+pub fn bluetooth_input(report: &[u8]) -> Option<RawInput> {
+    if report.first() != Some(&0x31) {
+        return None;
+    }
+    // Report ID, a sequence byte, then the same block as over USB.
+    let body = report.get(2..12)?;
+    let byte = |i: usize| u32::from(body[i]);
+    let buttons = u32::from(body[7] >> 4) | u32::from(body[8]) << 4 | u32::from(body[9] & 3) << 12;
+    Some(RawInput {
+        sticks: [byte(0), byte(1), byte(2), byte(3)],
+        triggers: [byte(4), byte(5)],
+        hat: u32::from(body[7] & 0x0f),
+        usages: (0..14)
+            .filter(|bit| buttons & (1 << bit) != 0)
+            .map(|bit| bit + 1)
+            .collect(),
+    })
+}
+
+/// A device that takes output reports.
+pub trait ReportSink {
+    /// Writes one whole report; `false` once the device no longer takes them.
+    fn write(&mut self, report: &[u8]) -> bool;
+}
+
+/// Room for the longest output report a pad declares (547 over Bluetooth).
+const MAX_REPORT: usize = 1024;
+
+/// How long [`Output::shutdown`] waits for a write already under way.
+const SHUTDOWN_WAIT: Duration = Duration::from_millis(100);
+
+/// A connected, writable pad.
+struct Port<S> {
+    sink: S,
+    transport: Transport,
+    /// The user's lightbar setting.
+    mode: LightbarMode,
+    /// The device's output report length; Windows refuses shorter writes.
+    len: usize,
+    sequence: u8,
+    /// What the pad was last told; `None` until the first write.
+    sent: Option<OutputState>,
+}
+
+impl<S: ReportSink> Port<S> {
+    fn send(&mut self, state: OutputState, mode: LightbarMode) -> bool {
+        let mut buf = [0u8; MAX_REPORT];
+        let len = match self.transport {
+            Transport::Usb => {
+                let r = build_usb_report(state, mode);
+                buf[..r.len()].copy_from_slice(&r);
+                r.len()
+            }
+            Transport::Bluetooth => {
+                let r = build_bluetooth_report(state, mode, self.sequence, self.sent.is_none());
+                self.sequence = (self.sequence + 1) & 0x0f;
+                buf[..r.len()].copy_from_slice(&r);
+                r.len()
+            }
+        };
+        let written = self.sink.write(&buf[..len.max(self.len.min(MAX_REPORT))]);
+        if written {
+            self.sent = Some(state);
+        }
+        written
+    }
+}
+
+struct Pending {
+    target: OutputState,
+    /// Counts changes, so the writer can sleep until there is one.
+    changes: u64,
+    /// Set for good by [`Output::shutdown`].
+    closed: bool,
+}
+
+/// The wanted output state and the pad it goes to, if one is connected.
+pub struct Output<S> {
+    pending: Mutex<Pending>,
+    changed: Condvar,
+    port: Mutex<Option<Port<S>>>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn try_lock<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
+impl<S: ReportSink> Default for Output<S> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<S: ReportSink> Output<S> {
+    pub const fn new() -> Self {
+        Self {
+            pending: Mutex::new(Pending {
+                target: OutputState::IDLE,
+                changes: 0,
+                closed: false,
+            }),
+            changed: Condvar::new(),
+            port: Mutex::new(None),
+        }
+    }
+
+    /// Wants `state` on the pad. Never blocks on the device; with no pad
+    /// connected it is only remembered.
+    pub fn set(&self, state: OutputState) {
+        let mut pending = lock(&self.pending);
+        // INVARIANT (#222): nothing restarts a motor after `shutdown`.
+        if pending.closed || pending.target == state {
+            return;
+        }
+        pending.target = state;
+        pending.changes += 1;
+        self.changed.notify_all();
+    }
+
+    /// Stops motors and releases triggers; later [`Output::set`] calls work.
+    pub fn reset(&self) {
+        self.set(OutputState::IDLE);
+    }
+
+    /// A pad connected. It starts idle, never with rumble asked for before,
+    /// and its first flush says so, which releases whatever a killed process
+    /// left running. `len` is its output report length.
+    pub fn attach(&self, sink: S, transport: Transport, len: usize, mode: LightbarMode) {
+        let mut port = lock(&self.port);
+        let mut pending = lock(&self.pending);
+        if pending.closed {
+            return;
+        }
+        *port = Some(Port {
+            sink,
+            transport,
+            mode,
+            len,
+            sequence: 0,
+            sent: None,
+        });
+        // INVARIANT (#222): a reconnect does not resume old rumble.
+        pending.target = OutputState::IDLE;
+        pending.changes += 1;
+        self.changed.notify_all();
+    }
+
+    /// The pad went away.
+    pub fn detach(&self) {
+        *lock(&self.port) = None;
+    }
+
+    /// Writes the wanted state if the pad does not have it yet. A refused
+    /// write drops the pad.
+    pub fn flush(&self) {
+        let mut slot = lock(&self.port);
+        let Some(port) = slot.as_mut() else { return };
+        let state = {
+            let pending = lock(&self.pending);
+            // INVARIANT (#222): `shutdown`'s report is the last one.
+            if pending.closed {
+                return;
+            }
+            pending.target
+        };
+        // INVARIANT (#222): only changes are written.
+        if port.sent != Some(state) && !port.send(state, port.mode) {
+            tracing::warn!("DualSense output write failed; rumble stops until it reconnects");
+            *slot = None;
+        }
+    }
+
+    /// Blocks until something changes after `seen`, and returns the new count.
+    pub fn wait(&self, seen: u64) -> u64 {
+        let mut pending = lock(&self.pending);
+        while pending.changes == seen {
+            pending = self
+                .changed
+                .wait(pending)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        pending.changes
+    }
+
+    /// For the end of the process: writes an all-zero state on this thread
+    /// and refuses everything after it. Returns `false` when already done.
+    /// Waits at most [`SHUTDOWN_WAIT`] for a write already under way.
+    pub fn shutdown(&self) -> bool {
+        {
+            let mut pending = lock(&self.pending);
+            if pending.closed {
+                return false;
+            }
+            pending.closed = true;
+            pending.target = OutputState::default();
+        }
+        let deadline = Instant::now() + SHUTDOWN_WAIT;
+        loop {
+            if let Some(mut slot) = try_lock(&self.port) {
+                if let Some(port) = slot.as_mut() {
+                    port.send(OutputState::default(), LightbarMode::Off);
+                }
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return true;
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    /// For a panic or a crash: an idle report now, without waiting for any
+    /// lock (the failing thread may hold one). Not final.
+    pub fn quiet_now(&self) {
+        let Some(mut slot) = try_lock(&self.port) else {
+            return;
+        };
+        let Some(mut pending) = try_lock(&self.pending) else {
+            return;
+        };
+        if pending.closed {
+            return;
+        }
+        pending.target = OutputState::IDLE;
+        if let Some(port) = slot.as_mut() {
+            port.send(OutputState::IDLE, port.mode);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    /// A pad that keeps every report; `broken` makes it refuse them.
+    #[derive(Clone, Default)]
+    pub(crate) struct Fake {
+        pub(crate) reports: Arc<Mutex<Vec<Vec<u8>>>>,
+        broken: Arc<Mutex<bool>>,
+    }
+
+    impl Fake {
+        pub(crate) fn count(&self) -> usize {
+            lock(&self.reports).len()
+        }
+        pub(crate) fn last(&self) -> Vec<u8> {
+            lock(&self.reports).last().cloned().unwrap()
+        }
+    }
+
+    impl ReportSink for Fake {
+        fn write(&mut self, report: &[u8]) -> bool {
+            if *lock(&self.broken) {
+                return false;
+            }
+            lock(&self.reports).push(report.to_vec());
+            true
+        }
+    }
+
+    const STATE: OutputState = OutputState {
+        low_motor: 10,
+        high_motor: 20,
+        left_trigger_force: 30,
+        right_trigger_force: 40,
+        lightbar: [1, 2, 3],
+    };
+
+    fn usb() -> (Output<Fake>, Fake) {
+        let (out, pad) = (Output::new(), Fake::default());
+        out.attach(pad.clone(), Transport::Usb, 48, LightbarMode::Dynamic);
+        (out, pad)
+    }
+
+    #[test]
+    fn settings_parse_and_default() {
+        let none = Haptics::from_vars(|_| None);
+        assert_eq!(none, Haptics::default());
+        assert_eq!(none.strength, TriggerStrength::Medium);
+        let set = Haptics::from_vars(|key| {
+            Some(
+                match key {
+                    "BOXON_DS_TRIGGER_STRENGTH" => "Weak",
+                    "BOXON_DS_LIGHTBAR" => "red",
+                    _ => "-6.0",
+                }
+                .to_owned(),
+            )
+        });
+        assert_eq!(set.strength, TriggerStrength::Weak);
+        assert_eq!(set.lightbar, LightbarMode::Fixed([255, 0, 0]));
+        assert!((set.gain - 0.501).abs() < 0.001);
+
+        assert!((haptics_linear_gain(0.0) - 1.0).abs() < 1e-4);
+        assert!((haptics_linear_gain(-100.0) - haptics_linear_gain(-30.0)).abs() < 1e-6);
+        assert!((haptics_linear_gain(100.0) - haptics_linear_gain(6.0)).abs() < 1e-6);
+        assert!((haptics_linear_gain(f32::NAN) - 1.0).abs() < 1e-6);
+
+        assert_eq!(LightbarMode::from_env_str("off").resolve([9; 3]), [0; 3]);
+        assert_eq!(LightbarMode::from_env_str("blue").resolve([9; 3]), BLUE);
+        assert_eq!(LightbarMode::from_env_str("auto").resolve([9; 3]), [9; 3]);
+    }
+
+    #[test]
+    fn each_strength_scales_the_triggers_and_off_folds_them_into_rumble() {
+        for (name, force) in [("strong", 255), ("medium", 170), ("weak", 85), ("off", 0)] {
+            let haptics = Haptics {
+                strength: TriggerStrength::from_env_str(name),
+                ..Haptics::default()
+            };
+            let state = haptics.output_state([1.0, 0.0, 1.0, 1.0]);
+            assert_eq!(state.low_motor, 255, "{name}");
+            assert_eq!(state.left_trigger_force, force, "{name}");
+            assert_eq!(state.right_trigger_force, force, "{name}");
+            assert_eq!(state.high_motor, if force == 0 { 128 } else { 0 }, "{name}");
+        }
+    }
+
+    #[test]
+    fn levels_clamp_after_gain() {
+        let loud = Haptics {
+            gain: 2.0,
+            ..Haptics::default()
+        };
+        assert_eq!(
+            loud.levels([0.75, -1.0, f32::NAN, 0.25]),
+            [1.0, 0.0, 0.0, 0.5]
+        );
+        let state = loud.output_state([f32::INFINITY, f32::NEG_INFINITY, 0.0, 0.0]);
+        assert_eq!((state.low_motor, state.high_motor), (255, 0));
+    }
+
+    #[test]
+    fn usb_report_layout() {
+        let r = build_usb_report(STATE, LightbarMode::Dynamic);
+        let mut expected = [0u8; 48];
+        expected[..5].copy_from_slice(&[0x02, 0x0f, 0x04, 20, 10]);
+        expected[11..14].copy_from_slice(&[0x01, 0, 40]);
+        expected[22..25].copy_from_slice(&[0x01, 0, 30]);
+        expected[45..].copy_from_slice(&[1, 2, 3]);
+        assert_eq!(r, expected);
+
+        // Released triggers say so rather than leaving the mode at zero.
+        let r = build_usb_report(OutputState::default(), LightbarMode::Fixed([7, 8, 9]));
+        assert_eq!((r[1], r[11], r[13], r[22], r[24]), (0x0f, 0x05, 0, 0x05, 0));
+        assert_eq!(r[45..], [7, 8, 9]);
+        let r = build_usb_report(STATE, LightbarMode::Off);
+        assert_eq!(r[45..], [0, 0, 0]);
+    }
+
+    #[test]
+    fn bluetooth_report_layout_and_crc() {
+        // Expected values computed with zlib: crc32(b"\xa2" + report[..74]).
+        assert_eq!(output_crc(&[]), 0xeada_2d49);
+        let r = build_bluetooth_report(STATE, LightbarMode::Dynamic, 0x1a, false);
+        assert_eq!(r[..3], [0x31, 0xa0, 0x10]);
+        let usb = build_usb_report(STATE, LightbarMode::Dynamic);
+        assert_eq!(r[3..50], usb[1..], "the shared part matches USB");
+        assert!(r[50..74].iter().all(|&b| b == 0));
+        assert_eq!(r[74..], 0x6d63_7f48_u32.to_le_bytes());
+
+        let first = build_bluetooth_report(STATE, LightbarMode::Dynamic, 0, true);
+        assert_eq!((first[41], first[44]), (0x02, 0x02));
+        assert_eq!(first[74..], 0xd73b_d826_u32.to_le_bytes());
+    }
+
+    #[test]
+    fn enhanced_bluetooth_input_is_read_at_fixed_offsets() {
+        let mut report = [0u8; 78];
+        report[0] = 0x31;
+        report[2..8].copy_from_slice(&[1, 2, 3, 4, 5, 6]);
+        report[9] = 0x20 | 0x02; // cross, hat right
+        report[10] = 0x21; // L1, options
+        report[11] = 0x05; // PS, and mute, which has no usage
+        assert_eq!(
+            bluetooth_input(&report),
+            Some(RawInput {
+                sticks: [1, 2, 3, 4],
+                triggers: [5, 6],
+                hat: 2,
+                usages: vec![2, 5, 10, 13],
+            })
+        );
+        assert_eq!(bluetooth_input(&report[..11]), None);
+        assert_eq!(bluetooth_input(&[0x01; 64]), None);
+        assert_eq!(Transport::from_input_len(64), Some(Transport::Usb));
+        assert_eq!(Transport::from_input_len(78), Some(Transport::Bluetooth));
+        assert_eq!(Transport::from_input_len(10), None);
+    }
+
+    #[test]
+    fn only_changes_are_written() {
+        let (out, pad) = usb();
+        out.flush();
+        out.flush();
+        assert_eq!(pad.count(), 1, "one idle report on connect");
+        out.set(STATE);
+        out.flush();
+        out.set(STATE);
+        out.flush();
+        assert_eq!(pad.count(), 2);
+        assert_eq!(pad.last(), build_usb_report(STATE, LightbarMode::Dynamic));
+        out.reset();
+        out.flush();
+        assert_eq!(pad.last()[3..5], [0, 0]);
+        assert_eq!(pad.count(), 3);
+    }
+
+    #[test]
+    fn writes_are_padded_to_the_device_report_length() {
+        let (out, pad) = (Output::new(), Fake::default());
+        out.attach(
+            pad.clone(),
+            Transport::Bluetooth,
+            547,
+            LightbarMode::Dynamic,
+        );
+        out.flush();
+        out.set(STATE);
+        out.flush();
+        let reports = lock(&pad.reports).clone();
+        assert!(reports.iter().all(|r| r.len() == 547));
+        // The first report takes the lightbar; the sequence then advances.
+        assert_eq!((reports[0][1], reports[0][44]), (0x00, 0x02));
+        assert_eq!((reports[1][1], reports[1][44]), (0x10, 0x00));
+        assert!(reports[1][78..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn no_pad_and_a_failed_write_are_quiet() {
+        let none = Output::<Fake>::new();
+        none.set(STATE);
+        none.flush();
+        none.quiet_now();
+        assert!(none.shutdown());
+
+        let (out, pad) = usb();
+        *lock(&pad.broken) = true;
+        out.flush();
+        assert!(lock(&out.port).is_none(), "a refused write drops the pad");
+        out.set(STATE);
+        out.flush();
+        assert_eq!(pad.count(), 0);
+    }
+
+    #[test]
+    fn reconnecting_does_not_resume_old_rumble() {
+        let (out, _) = usb();
+        out.set(STATE);
+        out.detach();
+        out.set(OutputState {
+            low_motor: 99,
+            ..STATE
+        }); // while away
+        let pad = Fake::default();
+        out.attach(
+            pad.clone(),
+            Transport::Usb,
+            48,
+            LightbarMode::Fixed([7, 8, 9]),
+        );
+        out.flush();
+        assert_eq!(pad.last()[3..5], [0, 0]);
+        assert_eq!(pad.last()[45..], [7, 8, 9], "the user's color");
+    }
+
+    #[test]
+    fn shutdown_zeroes_once_and_is_final() {
+        let (out, pad) = usb();
+        out.set(STATE);
+        out.flush();
+        assert!(out.shutdown());
+        assert_eq!(
+            pad.last(),
+            build_usb_report(OutputState::default(), LightbarMode::Off)
+        );
+        let count = pad.count();
+        assert!(!out.shutdown());
+        out.set(STATE);
+        out.reset();
+        out.flush();
+        out.quiet_now();
+        let late = Fake::default();
+        out.attach(late.clone(), Transport::Usb, 48, LightbarMode::Dynamic);
+        out.flush();
+        assert_eq!((pad.count(), late.count()), (count, 0));
+    }
+
+    #[test]
+    fn quiet_now_releases_without_closing_and_never_waits() {
+        let (out, pad) = usb();
+        out.set(STATE);
+        out.flush();
+        out.quiet_now();
+        assert_eq!(pad.last()[3..5], [0, 0]);
+        out.set(STATE);
+        out.flush();
+        assert_eq!(pad.last()[3..5], [20, 10]);
+        // A thread that panics while holding a lock must not hang on it.
+        let held = lock(&out.pending);
+        out.quiet_now();
+        drop(held);
+    }
+}

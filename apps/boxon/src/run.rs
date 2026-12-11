@@ -22,7 +22,7 @@ pub fn run(
 
     // A target binary that relaunched itself: the old process must be gone first.
     boxon_hle::modules::lifecycle::wait_for_previous();
-    boxon_loader::before_threads_end(boxon_gpu_vk::unixgate::close);
+    boxon_loader::before_threads_end(boxon_hle::modules::before_process_end);
     let cfg = boxon_core::Config::load()?;
     // Resolved now: umem starts at the title's first GPU allocation, possibly in another directory.
     boxon_hle::set_gpu_selector(cfg.gpu.as_ref().map(|g| g.selector.clone()));
@@ -330,6 +330,7 @@ pub fn run(
         return Ok(());
     }
     boxon_loader::report_crashes();
+    boxon_loader::on_crash(boxon_hle::modules::quiet_controllers);
     boxon_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     boxon_hle::runtime::use_console_timers();
     #[cfg(feature = "diagnostics")]
