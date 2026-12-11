@@ -255,6 +255,37 @@ Still open:
 
 ---
 
+## U12 — A person's seven-minute `series-x` session (`playtest.sh`, run `20261212-013230-series-x`) — T2 census, slow frames are mostly GPU, then DirectStorage I/O
+
+One clean session recorded with `./tools/playtest.sh --preset series-x` (no screenshots, texcheck or `gpuprof`) and read with `greenfield/tools/frec/frames.py`: `10,370` frames, `0 kB` swapped, `0` shaders translated. It answers *where a person's slow frames come from*, which the settled `outside` windows above do not.
+
+| frame time | value |
+| :--- | ---: |
+| mean | `40.4 ms` (`24.78 FPS`) |
+| p50 / p90 / p99 / max | `40.9` / `68.0` / `123.5` / `473.0 ms` |
+| frames over `33.3 ms` | `6,455` (`62.2%`), `140.5 s` above the line |
+
+**Slow frames (`> 33.3 ms`) by class** (ms above the line):
+
+| class | frames | ms above line | share |
+| :--- | ---: | ---: | ---: |
+| `gpu` | `5,322` | `95,740` | `68.1%` |
+| `title:io` | `410` | `20,471` | `14.6%` |
+| `title:title-blocked` | `428` | `12,422` | `8.8%` |
+| `render:slots/descriptors` | `147` | `6,368` | `4.5%` |
+| `render:other` | `83` | `3,421` | `2.4%` |
+| `title:heap-sync` | `34` | `1,320` | `0.9%` |
+| `render:texture/stream` | `11` | `457` | `0.3%` |
+
+**Hitches (`>= 100 ms`, `237` frames):**
+- **`title:io` is the largest hitch class: `11,058 ms` above the line.** `7` of the top `9` frames are `300-473 ms` bursts with `dsreq 71-3,494`, `16-169 MB/f`, `dstorage` `822-1,966 ms` of CPU and `umem-binds` `47-80 ms`. These are DirectStorage request bursts, not renderer work.
+- `gpu`: `5,800 ms`, led by two `454-472 ms` spikes. `title:title-blocked`: `4,533 ms`.
+- `14,724` umem remaps totalled `20.3 s` in `taken->done` (max `154.9 ms`).
+
+**Reading.** Over a whole session the frame-time *shape* is GPU-bound (`68%` of slow-frame time, consistent with the settled `series-x` numbers: `~47 ms` busy), but the *worst* frames, the ones a person notices, are title I/O bursts (the `#236` and `#260` rows below tie `title:io` to sparse-bind page-table updates, which is the `umem-binds` part). Nothing here changes a ranking by itself; it says a settled-window win cannot fix the `>= 100 ms` tail.
+
+---
+
 ## Ranked GPU time per frame (`outside`, RX 6800, Mesa 26.3.2, 2026-12-12)
 
 All three presets are GPU-bound; host idle is under `3 ms/frame` (the U5 threshold). Rank the GPU, not submission.
