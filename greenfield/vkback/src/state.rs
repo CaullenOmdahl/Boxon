@@ -213,6 +213,8 @@ pub struct PipelineState {
     pub(crate) pcache_saved: (std::time::Instant, usize),
     pub(crate) workers: Option<pipejob::Workers>,
     pub(crate) gpl: Option<std::sync::Arc<gpl::GplCache>>,
+    /// Fast-linked pipelines an optimized one replaced; recorded work may hold them (`pipe_upgraded`).
+    pub(crate) retired_linked: Vec<vk::Pipeline>,
     pub(crate) making: HashMap<u64, (u64, PartPipe)>,
     pub(crate) making_n: u64,
     pub(crate) pipe_failed: HashMap<u64, String>,

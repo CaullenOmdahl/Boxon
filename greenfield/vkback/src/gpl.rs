@@ -4,6 +4,12 @@
 //! (`VERTEX_INPUT_INTERFACE`, `PRE_RASTERIZATION_SHADERS`, `FRAGMENT_SHADER`, `FRAGMENT_OUTPUT_INTERFACE`),
 //! caches each library by its state/shader key in `GplCache`, and links them with
 //! `VkPipelineLibraryCreateInfoKHR` when the device reports `graphicsPipelineLibraryFastLinking`.
+//!
+//! A fast-linked pipeline is a stand-in for a first draw (issue #262): the driver keeps the stages apart
+//! (prologs, epilogs, no cross-stage optimization) and does not cache it. `pipejob` therefore takes a cached
+//! monolithic pipeline when there is one, links here only when there is none, and then compiles the
+//! monolithic one in the background and swaps it in. `GplCache` is shared by the renderer (reports) and the
+//! pipeline workers; its maps are behind one mutex and its counters are atomics.
 use crate::fmt;
 use crate::pipejob::{self, Code, DEPTH_CLIP_EXT, DYNAMIC, DYNAMIC_INPUT, Gfx, Job, strides_dynamic};
 use ash::vk;
@@ -24,6 +30,15 @@ struct GplMaps {
     frag_out: HashMap<[u8; 16], vk::Pipeline>,
 }
 
+/// Whether fast-linked graphics pipelines are replaced by optimized ones (`VKB_GPL_UPGRADE != 0`).
+/// Off, a run fast-links before it looks for a cached monolithic pipeline and keeps the linked one, as
+/// before #262.
+// ab (#262): owner vkback; reason: the live A/B of draw GPU time on one binary and one pipeline cache;
+// removal: with the #262 verdict (kept on if the draw time moves, the whole path reverted if not).
+fn upgrade_enabled() -> bool {
+    crate::envc!("VKB_GPL_UPGRADE").map_or(true, |v| v != "0")
+}
+
 /// Thread-safe cache of compiled `VK_EXT_graphics_pipeline_library` subsets for the lifetime of a `VulkanBackend`.
 #[derive(Default)]
 pub struct GplCache {
@@ -32,9 +47,36 @@ pub struct GplCache {
     misses: [AtomicU64; 4],
     linked: AtomicU64,
     fallbacks: AtomicU64,
+    /// Fast links are upgraded (`upgrade_enabled`, read when the backend is made).
+    pub(crate) upgrade: bool,
+    /// Draw pipelines found optimized in the pipeline cache, fast links queued for an upgrade, upgrades
+    /// swapped in, upgrade compiles that failed (the linked pipeline stays).
+    pub(crate) cached: AtomicU64,
+    pub(crate) queued: AtomicU64,
+    pub(crate) swapped: AtomicU64,
+    pub(crate) upgrade_failed: AtomicU64,
 }
 
 impl GplCache {
+    /// The live backend's cache: upgrades on unless `VKB_GPL_UPGRADE=0`.
+    pub(crate) fn from_env() -> Self {
+        Self { upgrade: upgrade_enabled(), ..Default::default() }
+    }
+
+    /// The periodic report's part on the draw pipelines (`pipewait::hold_report`).
+    pub(crate) fn upgrade_report(&self) -> String {
+        if !self.upgrade {
+            return "gfx pipelines: fast-link only (VKB_GPL_UPGRADE=0)".to_owned();
+        }
+        format!(
+            "gfx pipelines: optimized from cache {}, fast-linked {}, swapped to optimized {}, optimized compiles failed {}",
+            self.cached.load(Relaxed),
+            self.queued.load(Relaxed),
+            self.swapped.load(Relaxed),
+            self.upgrade_failed.load(Relaxed)
+        )
+    }
+
     /// Destroys all cached library pipelines (must be called after pipeline workers have joined).
     pub fn destroy(&self, dev: &ash::Device) {
         let mut guard = self.maps.lock().unwrap_or_else(|e| e.into_inner());

@@ -233,7 +233,8 @@ impl VulkanBackend {
                     pcache_off: None,
                     pcache_saved: (std::time::Instant::now(), 0),
                     workers: None,
-                    gpl: gpl_on.then(|| std::sync::Arc::new(gpl::GplCache::default())),
+                    gpl: gpl_on.then(|| std::sync::Arc::new(gpl::GplCache::from_env())),
+                    retired_linked: Vec::new(),
                     making: HashMap::new(),
                     making_n: 0,
                     pipe_failed: HashMap::new(),
@@ -1080,8 +1081,8 @@ impl VulkanBackend {
             pipejob::Gfx { g, vbinds, vattrs }
         });
         let sampler_key = layout::samplers_key(&trs);
-        let part = PartPipe { vb_slots: std::mem::take(&mut self.pipes.last_vb_slots), vb_floats: std::mem::take(&mut self.pipes.last_vb_floats), rect_gs: rect_gs.is_some(), trs, layout, set2_layout, samplers };
         self.pipes.making_n += 1;
+        let part = PartPipe { n: self.pipes.making_n, vb_slots: std::mem::take(&mut self.pipes.last_vb_slots), vb_floats: std::mem::take(&mut self.pipes.last_vb_floats), rect_gs: rect_gs.is_some(), trs, layout, set2_layout, samplers };
         let job = pipejob::Job { id, n: self.pipes.making_n, stages, layout, sampler_key, gfx };
         if self.live {
             // Live: made by the workers; a draw waits for it (`wait_made`, no drops).
@@ -1099,11 +1100,12 @@ impl VulkanBackend {
                 Err(job) => {
                     // Made here, on the renderer: a stall like the waits (`overlay_tick`).
                     self.overlay_tick();
-                    return self.pipe_made(id, pipejob::make_gpl(&self.d.dev, self.pipes.pcache, self.pipes.gpl.as_deref(), &job), part);
+                    return self.pipe_made(id, pipejob::make(&self.d.dev, self.pipes.pcache, &job), part);
                 }
             }
         }
-        let r = pipejob::make_gpl(&self.d.dev, self.pipes.pcache, self.pipes.gpl.as_deref(), &job);
+        // Inline there is nothing to upgrade a fast link: optimized (#262).
+        let r = pipejob::make(&self.d.dev, self.pipes.pcache, &job);
         self.pipe_made(id, r, part)
     }
 
@@ -1111,12 +1113,12 @@ impl VulkanBackend {
     pub(crate) fn pipe_made(&mut self, id: u64, r: Result<vk::Pipeline, String>, part: PartPipe) -> Result<(), pipewait::NotMade> {
         match r {
             Ok(pipeline) => {
-                let PartPipe { vb_slots, vb_floats, rect_gs, mut trs, layout, set2_layout, samplers } = part;
+                let PartPipe { n, vb_slots, vb_floats, rect_gs, mut trs, layout, set2_layout, samplers } = part;
                 for t in &mut trs {
                     t.spirv = Vec::new();
                 }
                 let has_root_uav = trs.iter().any(|t| t.roots.iter().any(|(c, _)| *c == 'u'));
-                self.pipes.built.insert(id, Pipe { pipeline, vb_slots: vb_slots.into(), vb_floats, rect_gs, has_root_uav, trs: std::sync::Arc::new(trs), layout, set2_layout, samplers });
+                self.pipes.built.insert(id, Pipe { pipeline, n, vb_slots: vb_slots.into(), vb_floats, rect_gs, has_root_uav, trs: std::sync::Arc::new(trs), layout, set2_layout, samplers });
                 Ok(())
             }
             Err(e) => {

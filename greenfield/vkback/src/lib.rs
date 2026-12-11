@@ -229,7 +229,10 @@ pub(crate) struct ViewKey {
 }
 
 pub(crate) struct Pipe {
+    /// Replaced in place by the optimized pipeline when this one was fast-linked (`pipe_upgraded`).
     pub(crate) pipeline: vk::Pipeline,
+    /// The request that made it (`pipejob::Job::n`).
+    pub(crate) n: u64,
     /// Vertex buffer slots its input layout reads (strides are dynamic).
     pub(crate) vb_slots: std::sync::Arc<[u32]>,
     /// 32-bit float words of a slot-0 vertex (rect lists' fourth corner).
@@ -247,6 +250,7 @@ pub(crate) struct Pipe {
 
 /// A pipeline the workers are making: what goes with it once it is there.
 struct PartPipe {
+    n: u64,
     vb_slots: Vec<u32>,
     vb_floats: u32,
     rect_gs: bool,

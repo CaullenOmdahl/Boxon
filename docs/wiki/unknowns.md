@@ -116,8 +116,6 @@ VRS is implemented end to end (device enable, dynamic state, `vkCmdSetFragmentSh
 - **`Sum` combiner changed to Vulkan `MUL`** (was `MAX`, an approximation). D3D12 `Sum` adds the per-axis log2 rates, which is exactly a multiply of the fragment sizes (vkd3d-proton does the same). Devices without `fragmentShadingRateNonTrivialCombinerOps` degrade to `KEEP`.
 - Kill switch: `VKB_VRS_MODE=off` must give a frame identical to a device without the extension (`VKB_LIVE_SHOT` compare), and `native` must show the same frame where the title requests only 1x1; any difference at coarse rates is expected (that is the feature).
 
----
-
 ## U5 — Host-to-GPU submission bubbles (`#258`) — premise falsified for steady frames (T2)
 
 The `22.6 ms` `inter_cb_gap` (of a `67.2 ms` frame) in `#258` came from a `gpuprof` frame and does not show that steady frames starve the GPU:
@@ -145,6 +143,15 @@ The `22.6 ms` `inter_cb_gap` (of a `67.2 ms` frame) in `#258` came from a `gpupr
 - **Bake cost:** the level-1 variants are separate cache entries (`209.6 -> 297.8 MB`, `45.5 s` to bake `7573` recorded pipelines).
 - **Bounds check (partial):** a `=1` `shot-1.png` of the settled `outside` view matches `main`'s apart from animation. One view does not prove the end-of-view case: on RDNA2 a raw MUBUF load whose end passes `num_records` may read zero for **all** its dwords, and the title's own exact-range views have no tail (`FLAT_VIEW_TAIL` covers flat views only).
 - **Flip the default only if:** an interleaved `n>=3` shows a frame-time or total GPU win, and the other bench scenarios pass a visual check.
+
+---
+
+## U7 — Optimized graphics pipelines vs. GPL fast links (`#262`) — T1 until a live A/B
+
+- **T1 (static):** every graphics job tried a fast link first, without link-time optimization, including `vk-store bake-pipelines` (128 of 130 baked graphics pipelines stayed linked).
+- **Change:** `bake-pipelines` and the store warm-up compile monolithic pipelines; a draw takes a cached one or links and swaps in a background compile (obligation O35). The issue's zero-code `VKB_GPL=0` discriminating test was **not** run before the change (the implementing session had no GPU).
+- **Not established:** that fast-linked shaders cost measurable draw GPU time here, and that RADV answers the cache probe from a baked cache.
+- **Kill switch:** after `vk-store bake-pipelines`, `--stage1 --gpuprof`, `>= 3` interleaved captures per arm, `VKB_GPL_UPGRADE=0` against default: draw GPU time must drop by more than the `~2 ms` capture noise. The default arm's `vk.log` must show `gfx pipelines: optimized from cache` above 0. If draw time does not move, record it under `Shelved / Revisit Queue` or revert (Rules 11, 17).
 
 ---
 

@@ -9,11 +9,19 @@
 //! Every stage of these (the title's) pipelines gets the same required subgroup size and buffer
 //! robustness chain (`stage_infos`; `dev/robust.rs`, #263).
 //!
+//! Graphics pipelines with `VK_EXT_graphics_pipeline_library` (issue #262): a draw's job takes the
+//! optimized (monolithic) pipeline from the cache when it is there ([`make_draw`]); else it is
+//! fast-linked, published at once, and its job queued again for the optimized compile, which one worker
+//! at a time does when no draw or warm-up job waits. The renderer swaps the result in between draws
+//! (`pipewait::collect_made`). Everything made with nothing to upgrade it (inline, offline) is optimized
+//! ([`make`], [`make_seeded`]).
+//!
 //! The `VkPipelineCache` is shared by the workers (it is internally synchronised) and saved to
 //! `~/.cache/boxon/vkback/` (`$XDG_CACHE_HOME` first); the driver checks that saved data
 //! belongs to this device and driver and ignores it otherwise.
 use ash::vk;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 /// The graphics part of a job.
@@ -156,15 +164,43 @@ pub fn subgroup_size(w: crate::shader::Waves, subgroups: bool) -> Option<u32> {
     }
 }
 
-/// Makes the pipeline of `job` (any thread).
+/// Makes the optimized pipeline of `job` (any thread): a graphics one is monolithic.
 pub fn make(dev: &ash::Device, cache: vk::PipelineCache, job: &Job) -> Result<vk::Pipeline, String> {
-    make_gpl(dev, cache, None, job)
+    timed(|| make_with_gpl(dev, cache, None, job, vk::PipelineCreateFlags::empty())).map(|(p, _)| p)
 }
 
-/// Makes the pipeline of `job`, using `gpl` fast-linking when enabled.
-pub fn make_gpl(dev: &ash::Device, cache: vk::PipelineCache, gpl: Option<&crate::gpl::GplCache>, job: &Job) -> Result<vk::Pipeline, String> {
+/// Makes the pipeline a draw waits for: the optimized one if the pipeline cache holds it, else a fast
+/// link where `gpl` is given. True: it is a fast link to be replaced by [`make`]'s (never with
+/// `VKB_GPL_UPGRADE=0`).
+// INVARIANT (#262): only a caller that queues the upgrade (the workers) may ask for a fast link.
+pub(crate) fn make_draw(dev: &ash::Device, cache: vk::PipelineCache, gpl: Option<&crate::gpl::GplCache>, job: &Job) -> Result<(vk::Pipeline, bool), String> {
+    let (p, how) = timed(|| make_with_gpl(dev, cache, gpl.map(|g| (g, g.upgrade)), job, vk::PipelineCreateFlags::empty()))?;
+    let upgrade = gpl.is_some_and(|g| g.upgrade);
+    if upgrade && how == Origin::Cached && let Some(g) = gpl {
+        g.cached.fetch_add(1, Ordering::Relaxed);
+    }
+    Ok((p, upgrade && how == Origin::Linked))
+}
+
+/// For the pipeline caches (`vk-store bake-pipelines`, the store's warm-up): the libraries a later
+/// miss links from, then the optimized pipeline a recorded draw finds there.
+// INVARIANT (#262): a warmed or baked cache holds the monolithic graphics pipeline, never only the
+// libraries: the driver does not cache a fast link, so it alone leaves every recorded draw unoptimized.
+pub fn make_seeded(dev: &ash::Device, cache: vk::PipelineCache, gpl: Option<&crate::gpl::GplCache>, job: &Job) -> Result<vk::Pipeline, String> {
+    if job.gfx.is_some()
+        && let Some(g) = gpl
+        // A failure here is the optimized compile's to report.
+        && let Ok((linked, _)) = make_with_gpl(dev, cache, Some((g, false)), job, vk::PipelineCreateFlags::empty())
+    {
+        unsafe { dev.destroy_pipeline(linked, None) };
+    }
+    make(dev, cache, job)
+}
+
+/// Counts a make in the frame recorder.
+fn timed<T>(f: impl FnOnce() -> T) -> T {
     let t0 = std::time::Instant::now();
-    let r = make_with_gpl(dev, cache, gpl, job, vk::PipelineCreateFlags::empty());
+    let r = f();
     crate::frec::add(crate::frec::C::PipeN, 1);
     crate::frec::add(crate::frec::C::PipeUs, t0.elapsed().as_micros() as u64);
     r
@@ -173,17 +209,45 @@ pub fn make_gpl(dev: &ash::Device, cache: vk::PipelineCache, gpl: Option<&crate:
 /// [`make`] with extra creation flags for a compute pipeline (the offline cost tool's capture
 /// flags, vk-xlcost): the same SPIR-V patches and subgroup sizes as a run.
 pub fn make_with(dev: &ash::Device, cache: vk::PipelineCache, job: &Job, extra: vk::PipelineCreateFlags) -> Result<vk::Pipeline, String> {
-    make_with_gpl(dev, cache, None, job, extra)
+    make_with_gpl(dev, cache, None, job, extra).map(|(p, _)| p)
 }
 
-/// [`make_with`] with optional `VK_EXT_graphics_pipeline_library` fast-linking.
-pub fn make_with_gpl(
+/// Where a pipeline came from: the cache (optimized, nothing compiled), a fast link, or a compile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Cached,
+    Linked,
+    Compiled,
+}
+
+/// The order a graphics pipeline with libraries is made in. `cached` is asked only with `probe`; a
+/// `link` of `None` (not linkable) falls back to `compile`.
+// INVARIANT (#262): cached optimized, then fast link, then compile. Linking first would leave every
+// baked or upgraded pipeline in the cache unused, because linking always succeeds.
+fn pick_gfx<P>(
+    probe: bool,
+    cached: impl FnOnce() -> Option<P>,
+    link: impl FnOnce() -> Option<Result<P, String>>,
+    compile: impl FnOnce() -> Result<P, String>,
+) -> Result<(P, Origin), String> {
+    if probe && let Some(p) = cached() {
+        return Ok((p, Origin::Cached));
+    }
+    match link() {
+        Some(r) => r.map(|p| (p, Origin::Linked)),
+        None => compile().map(|p| (p, Origin::Compiled)),
+    }
+}
+
+/// The pipeline of `job`; `gpl` (a graphics job's libraries, and whether to ask the cache for the
+/// optimized pipeline first) allows a fast link.
+fn make_with_gpl(
     dev: &ash::Device,
     cache: vk::PipelineCache,
-    gpl: Option<&crate::gpl::GplCache>,
+    gpl: Option<(&crate::gpl::GplCache, bool)>,
     job: &Job,
     extra: vk::PipelineCreateFlags,
-) -> Result<vk::Pipeline, String> {
+) -> Result<(vk::Pipeline, Origin), String> {
     unsafe {
         let mut modules = vec![];
         let mut uses = crate::pipestate::SpirvUses::default();
@@ -243,18 +307,22 @@ pub fn make_with_gpl(
         let sci = stage_infos(job.stages.iter().map(|(st, _, _)| *st), &modules, &mut sizes, &mut robust);
         let r = match &job.gfx {
             Some(g) => {
-                if extra.is_empty()
-                    && let Some(gpl_cache) = gpl
-                    && let Some(res) = crate::gpl::try_make_gfx(dev, cache, gpl_cache, job, g, &sci, &uses)
-                {
-                    res
-                } else {
-                    make_gfx(dev, cache, g, &sci, job.layout, &uses)
+                let compile = || make_gfx(dev, cache, g, &sci, job.layout, &uses, extra);
+                match gpl.filter(|_| extra.is_empty()) {
+                    None => compile().map(|p| (p, Origin::Compiled)),
+                    Some((libs, probe)) => pick_gfx(
+                        probe,
+                        // pipelineCreationCacheControl (required by Vulkan 1.3, enabled with the device's
+                        // 1.3 features): fails instead of compiling when the cache does not hold it.
+                        || make_gfx(dev, cache, g, &sci, job.layout, &uses, vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED).ok(),
+                        || crate::gpl::try_make_gfx(dev, cache, libs, job, g, &sci, &uses),
+                        compile,
+                    ),
                 }
             }
             None => {
                 let ci = vk::ComputePipelineCreateInfo::default().flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT | extra).stage(sci[0]).layout(job.layout);
-                dev.create_compute_pipelines(cache, &[ci], None).map(|p| p[0]).map_err(|(_, e)| format!("compute pipeline: {e}"))
+                dev.create_compute_pipelines(cache, &[ci], None).map(|p| (p[0], Origin::Compiled)).map_err(|(_, e)| format!("compute pipeline: {e}"))
             }
         };
         for m in modules {
@@ -361,7 +429,7 @@ pub(crate) fn depth_clip(clip: bool, ext: bool) -> (bool, Option<vk::PipelineRas
     }
 }
 
-fn make_gfx(dev: &ash::Device, cache: vk::PipelineCache, gx: &Gfx, sci: &[vk::PipelineShaderStageCreateInfo], layout: vk::PipelineLayout, uses: &crate::pipestate::SpirvUses) -> Result<vk::Pipeline, String> {
+fn make_gfx(dev: &ash::Device, cache: vk::PipelineCache, gx: &Gfx, sci: &[vk::PipelineShaderStageCreateInfo], layout: vk::PipelineLayout, uses: &crate::pipestate::SpirvUses, extra: vk::PipelineCreateFlags) -> Result<vk::Pipeline, String> {
     use crate::fmt;
     let g = &gx.g;
     let vi = vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&gx.vbinds).vertex_attribute_descriptions(&gx.vattrs);
@@ -405,12 +473,7 @@ fn make_gfx(dev: &ash::Device, cache: vk::PipelineCache, gx: &Gfx, sci: &[vk::Pi
     let mut cons = vk::PipelineRasterizationConservativeStateCreateInfoEXT::default()
         .conservative_rasterization_mode(vk::ConservativeRasterizationModeEXT::OVERESTIMATE)
         .extra_primitive_overestimation_size(0.0);
-    let rs = if g.conservative != 0 {
-        CONSERVATIVE_PIPES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        rs.push_next(&mut cons)
-    } else {
-        rs
-    };
+    let rs = if g.conservative != 0 { rs.push_next(&mut cons) } else { rs };
     let rs = match clip_info.as_mut() {
         Some(c) => rs.push_next(c),
         None => rs,
@@ -419,9 +482,6 @@ fn make_gfx(dev: &ash::Device, cache: vk::PipelineCache, gx: &Gfx, sci: &[vk::Pi
     // and SampleMask to vkd3d-proton, which sets them at state.c:4600 and 4636). Alpha to coverage goes off when
     // the pixel shader writes the sample mask (vkd3d-proton state.c:5092-5094). One mask word: at most 32 samples.
     let a2c = g.alpha_to_coverage && !uses.writes_sample_mask;
-    if g.alpha_to_coverage && uses.writes_sample_mask {
-        A2C_OFF_PIPES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
     let mask = [g.sample_mask];
     let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::from_raw(g.samples.max(1))).sample_mask(&mask).alpha_to_coverage_enable(a2c);
     let face = |f: &[u32; 4]| {
@@ -488,18 +548,29 @@ fn make_gfx(dev: &ash::Device, cache: vk::PipelineCache, gx: &Gfx, sci: &[vk::Pi
     let dyn_states = dynamic_states(is_mesh, strides_dynamic(gx.vbinds.len()), VRS_DYNAMIC.load(std::sync::atomic::Ordering::Relaxed));
     let dy =vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
     let mut ri = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&cfmt).depth_attachment_format(if fmt::is_depth(dfmt) { dfmt } else { vk::Format::UNDEFINED }).stencil_attachment_format(if fmt::has_stencil(dfmt) { dfmt } else { vk::Format::UNDEFINED });
-    let mut ci = vk::GraphicsPipelineCreateInfo::default().flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT).stages(sci);
+    let mut ci = vk::GraphicsPipelineCreateInfo::default().flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT | extra).stages(sci);
     if !is_mesh {
         ci = ci.vertex_input_state(&vi).input_assembly_state(&ia);
     }
     let ci = ci.viewport_state(&vp).rasterization_state(&rs).multisample_state(&ms).depth_stencil_state(&ds).color_blend_state(&cb).dynamic_state(&dy).layout(layout).push_next(&mut ri);
-    unsafe { dev.create_graphics_pipelines(cache, &[ci], None) }.map(|p| p[0]).map_err(|(_, e)| format!("graphics pipeline: {e}"))
+    let made = unsafe { dev.create_graphics_pipelines(cache, &[ci], None) }.map(|p| p[0]).map_err(|(_, e)| format!("graphics pipeline: {e}"));
+    // Counted once made, not by a cache probe that did not find it.
+    if made.is_ok() {
+        if g.conservative != 0 {
+            CONSERVATIVE_PIPES.fetch_add(1, Ordering::Relaxed);
+        }
+        if g.alpha_to_coverage && uses.writes_sample_mask {
+            A2C_OFF_PIPES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    made
 }
 
 /// The workers: jobs in, results out (with a condition variable for whoever waits).
 pub struct Workers {
     queue: Arc<(Mutex<Queues>, Condvar)>,
     pub done: Arc<(Mutex<Vec<Done>>, Condvar)>,
+    upgraded: Arc<Upgrades>,
     /// Threads made (`all`): the most that may work at once.
     pub all: usize,
     handles: Vec<std::thread::JoinHandle<()>>,
@@ -544,17 +615,80 @@ pub fn busy_threads() -> usize {
     )
 }
 
+/// Optimized pipelines for fast-linked ones (`id`, `n` of the request that was linked), apart from
+/// `done` so that nothing waits for them.
+// INVARIANT (#262): the renderer takes these at a present or between draws and must not block there:
+// one atomic load while there is nothing, `try_lock` while a worker is putting one in.
+#[derive(Default)]
+struct Upgrades {
+    ready: AtomicBool,
+    out: Mutex<Vec<Done>>,
+}
+
+impl Upgrades {
+    fn push(&self, d: Done) {
+        let mut v = self.out.lock().unwrap_or_else(|e| e.into_inner());
+        v.push(d);
+        self.ready.store(true, Ordering::Release);
+    }
+
+    /// What is there, never waiting: none while the lock is held (they stay for the next look).
+    fn take(&self) -> Vec<Done> {
+        if !self.ready.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let Ok(mut v) = self.out.try_lock() else { return Vec::new() };
+        self.ready.store(false, Ordering::Relaxed);
+        std::mem::take(&mut *v)
+    }
+}
+
 /// Jobs not taken yet: those a draw waits for go first, the warm-up's after them (a draw that
-/// wants a pipeline still queued for the warm-up moves it forward, `promote`), plus active worker
-/// tracking so `promote` can inherit priority when a frame stalls on an in-flight worker.
+/// wants a pipeline still queued for the warm-up moves it forward, `promote`), the optimized
+/// compiles of fast-linked pipelines last, plus active worker tracking so `promote` can inherit
+/// priority when a frame stalls on an in-flight worker.
 #[derive(Default)]
 struct Queues {
     urgent: std::collections::VecDeque<Job>,
     warm: std::collections::VecDeque<Job>,
+    upgrade: std::collections::VecDeque<Job>,
+    /// A worker is on an upgrade.
+    upgrading: bool,
     inflight: std::collections::HashMap<u64, (u32, bool)>,
     closed: bool,
     /// Workers with an index below this take jobs; the others wait ([`Workers::set_active`]).
     active: usize,
+}
+
+impl Queues {
+    /// The next job and whether it is an upgrade.
+    // INVARIANT (#262): upgrades run only with nothing else queued and one at a time, so the other
+    // workers stay free for a draw's miss (a compile cannot be interrupted).
+    fn next_job(&mut self) -> Option<(Job, bool)> {
+        if let Some(j) = self.urgent.pop_front().or_else(|| self.warm.pop_front()) {
+            return Some((j, false));
+        }
+        if self.upgrading {
+            return None;
+        }
+        let j = self.upgrade.pop_front()?;
+        self.upgrading = true;
+        Some((j, true))
+    }
+
+    // INVARIANT (#262): never a store warm-up job: `store_warm_made` destroys its layout as soon as it
+    // is made, and an upgrade compiles with that layout.
+    fn queue_upgrade(&mut self, job: Job) {
+        if !self.closed && !crate::shaderstore::is_warm_id(job.id) {
+            self.upgrade.push_back(job);
+        }
+    }
+
+    /// No more jobs. Upgrades not started are dropped: the run is ending.
+    fn close(&mut self) {
+        self.closed = true;
+        self.upgrade.clear();
+    }
 }
 
 fn current_worker_tid() -> u32 {
@@ -603,39 +737,65 @@ impl Workers {
         let all = all.max(1);
         let queue: Arc<(Mutex<Queues>, Condvar)> = Arc::new((Mutex::new(Queues { active: active.clamp(1, all), ..Default::default() }), Condvar::new()));
         let done: Arc<(Mutex<Vec<Done>>, Condvar)> = Arc::default();
+        let upgraded: Arc<Upgrades> = Arc::default();
         let mut handles = Vec::with_capacity(all);
         for i in 0..all {
-            let (dev, queue, done, gpl) = (dev.clone(), queue.clone(), done.clone(), gpl.clone());
+            let (dev, queue, done, upgraded, gpl) = (dev.clone(), queue.clone(), done.clone(), upgraded.clone(), gpl.clone());
             if let Ok(h) = std::thread::Builder::new().name(format!("vkback-pipe{i}")).spawn(move || {
                 let my_tid = current_worker_tid();
                 loop {
-                    let job = {
+                    let (job, upgrade) = {
                         let mut q = umem::lockwait::lock(&queue.0).unwrap_or_else(|e| e.into_inner());
                         loop {
                             if q.closed && q.urgent.is_empty() && q.warm.is_empty() {
                                 return;
                             }
                             if i < q.active
-                                && let Some(j) = q.urgent.pop_front().or_else(|| q.warm.pop_front()) {
-                                    q.inflight.insert(j.id, (my_tid, false));
-                                    break j;
+                                && let Some((j, upgrade)) = q.next_job() {
+                                    // No draw waits for an upgrade: nothing to promote.
+                                    if !upgrade {
+                                        q.inflight.insert(j.id, (my_tid, false));
+                                    }
+                                    break (j, upgrade);
                                 }
                             q = queue.1.wait(q).unwrap_or_else(|e| e.into_inner());
                         }
                     };
-                    let r = {
+                    if upgrade {
+                        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make_with_gpl(&dev, cache, None, &job, vk::PipelineCreateFlags::empty()).map(|(p, _)| p)))
+                            .unwrap_or_else(|_| Err("pipeline make panicked".into()));
+                        upgraded.push((job.id, job.n, r));
+                        umem::lockwait::lock(&queue.0).unwrap_or_else(|e| e.into_inner()).upgrading = false;
+                        queue.1.notify_all();
+                        continue;
+                    }
+                    let (r, fast) = {
                         let _guard = InflightGuard { queue: &queue.0, id: job.id, tid: my_tid };
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make_gpl(&dev, cache, gpl.as_deref(), &job)))
-                            .unwrap_or_else(|_| Err("pipeline make panicked".into()))
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match gpl.as_deref() {
+                            // The store's warm-up is for the caches: nothing draws with its pipeline.
+                            Some(g) if g.upgrade && crate::shaderstore::is_warm_id(job.id) => make_seeded(&dev, cache, Some(g), &job).map(|p| (p, false)),
+                            g => make_draw(&dev, cache, g, &job),
+                        }))
+                        .unwrap_or_else(|_| Err("pipeline make panicked".into()))
+                        .map_or_else(|e| (Err(e), false), |(p, fast)| (Ok(p), fast))
                     };
                     umem::lockwait::lock(&done.0).unwrap_or_else(|e| e.into_inner()).push((job.id, job.n, r));
                     done.1.notify_all();
+                    // INVARIANT (#262): queued only after the linked pipeline is in `done`, so its upgrade
+                    // can never reach the renderer before it (`collect_made` takes upgrades first).
+                    if fast {
+                        if let Some(g) = gpl.as_deref() {
+                            g.queued.fetch_add(1, Ordering::Relaxed);
+                        }
+                        umem::lockwait::lock(&queue.0).unwrap_or_else(|e| e.into_inner()).queue_upgrade(job);
+                        queue.1.notify_all();
+                    }
                 }
             }) {
                 handles.push(h);
             }
         }
-        Workers { queue, done, all, handles }
+        Workers { queue, done, upgraded, all, handles }
     }
 
     /// How many workers take jobs from now on (1..=all); the others finish their job and wait.
@@ -699,9 +859,14 @@ impl Workers {
         std::mem::take(&mut *v)
     }
 
+    /// The optimized pipelines made since the last look, without waiting.
+    pub(crate) fn take_upgraded(&self) -> Vec<Done> {
+        self.upgraded.take()
+    }
+
     /// No more jobs: the workers end when the queue is empty.
     pub fn close(&self) {
-        umem::lockwait::lock(&self.queue.0).unwrap_or_else(|e| e.into_inner()).closed = true;
+        umem::lockwait::lock(&self.queue.0).unwrap_or_else(|e| e.into_inner()).close();
         self.queue.1.notify_all();
     }
 
@@ -1079,5 +1244,84 @@ mod wave_tests {
         let suffix = format!("-{:08x}.bin", super::post_translation_pass_hash());
         assert!(name.starts_with("pipelines-1002-73bf-"), "{name}");
         assert!(name.ends_with(&suffix), "expected {suffix} in {name}");
+    }
+}
+
+#[cfg(test)]
+mod upgrade_tests {
+    use super::*;
+    use ash::vk::Handle;
+
+    fn job(id: u64) -> Job {
+        Job { id, n: id, stages: vec![], layout: vk::PipelineLayout::null(), sampler_key: [0; 16], gfx: None }
+    }
+
+    /// #262: the cache's optimized pipeline wins over a link, a link is the only thing to upgrade, and
+    /// what cannot be linked is compiled.
+    #[test]
+    fn a_cached_pipeline_is_taken_before_a_link() {
+        let none = || -> Option<u8> { None };
+        let link = || Some(Ok(2u8));
+        let compile = || -> Result<u8, String> { Ok(3) };
+        assert_eq!(pick_gfx(true, || Some(1), link, compile), Ok((1, Origin::Cached)));
+        assert_eq!(pick_gfx(true, none, link, compile), Ok((2, Origin::Linked)));
+        assert_eq!(pick_gfx(true, none, none_link, compile), Ok((3, Origin::Compiled)));
+        // Seeding libraries and VKB_GPL_UPGRADE=0: the cache is not asked.
+        assert_eq!(pick_gfx(false, || -> Option<u8> { panic!("probed") }, link, compile), Ok((2, Origin::Linked)));
+    }
+
+    fn none_link() -> Option<Result<u8, String>> {
+        None
+    }
+
+    #[test]
+    fn upgrades_wait_for_draws_and_warm_up_and_run_one_at_a_time() {
+        let mut q = Queues::default();
+        q.queue_upgrade(job(1));
+        q.queue_upgrade(job(2));
+        q.warm.push_back(job(3));
+        q.urgent.push_back(job(4));
+        let next = |q: &mut Queues| q.next_job().map(|(j, u)| (j.id, u));
+        assert_eq!(next(&mut q), Some((4, false)));
+        assert_eq!(next(&mut q), Some((3, false)));
+        assert_eq!(next(&mut q), Some((1, true)));
+        assert_eq!(next(&mut q), None, "one upgrade at a time");
+        q.urgent.push_back(job(5));
+        assert_eq!(next(&mut q), Some((5, false)), "a draw's miss goes while an upgrade runs");
+        q.upgrading = false;
+        assert_eq!(next(&mut q), Some((2, true)));
+    }
+
+    /// #262: the warm-up's layout is gone once its pipeline is made.
+    #[test]
+    fn a_store_warm_up_job_is_never_upgraded() {
+        let mut q = Queues::default();
+        let id = crate::shaderstore::WARM_TAG | 1;
+        assert!(crate::shaderstore::is_warm_id(id));
+        q.queue_upgrade(job(id));
+        assert!(q.next_job().is_none());
+    }
+
+    #[test]
+    fn closing_drops_the_upgrades_not_started() {
+        let mut q = Queues::default();
+        q.queue_upgrade(job(1));
+        q.close();
+        q.queue_upgrade(job(2));
+        assert!(q.next_job().is_none());
+    }
+
+    /// #262: the renderer's look never waits for a worker.
+    #[test]
+    fn taking_upgrades_never_blocks() {
+        let u = Upgrades::default();
+        assert!(u.take().is_empty());
+        u.push((1, 1, Ok(vk::Pipeline::from_raw(7))));
+        {
+            let _worker = u.out.lock().unwrap();
+            assert!(u.take().is_empty(), "held: left for the next look");
+        }
+        assert_eq!(u.take().len(), 1);
+        assert!(u.take().is_empty());
     }
 }

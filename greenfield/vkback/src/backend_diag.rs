@@ -492,6 +492,8 @@ impl Drop for VulkanBackend {
     fn drop(&mut self) {
         if let Some(mut w) = self.pipes.workers.take() {
             w.join();
+            // Optimized pipelines not taken yet were never bound: destroyed with the retired ones.
+            self.pipes.retired_linked.extend(w.take_upgraded().into_iter().filter_map(|(_, _, r)| r.ok()));
         }
         if let Some(path) = self.pipes.pcache_path.as_ref().filter(|_| self.pipes.pcache_off.is_none()) {
             let _ = pipejob::save_cache(&self.d.dev, self.pipes.pcache, path);
@@ -508,6 +510,9 @@ impl Drop for VulkanBackend {
                 for s in p.samplers {
                     self.d.dev.destroy_sampler(s, None);
                 }
+            }
+            for p in self.pipes.retired_linked.drain(..) {
+                self.d.dev.destroy_pipeline(p, None);
             }
             if let Some(g) = &self.pipes.gpl {
                 g.destroy(&self.d.dev);

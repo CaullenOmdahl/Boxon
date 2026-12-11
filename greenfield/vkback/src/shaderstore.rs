@@ -59,7 +59,7 @@ use std::time::{Duration, Instant};
 
 /// The store's warm-up pipelines carry ids with this tag in the top 16 bits (title object ids are
 /// user-space addresses, below 2^48).
-const WARM_TAG: u64 = 0xC0DE_0000_0000_0000;
+pub(crate) const WARM_TAG: u64 = 0xC0DE_0000_0000_0000;
 
 pub fn is_warm_id(id: u64) -> bool {
     id & 0xFFFF_0000_0000_0000 == WARM_TAG
@@ -543,6 +543,8 @@ impl VulkanBackend {
     }
 
     /// A warm-up pipeline is made (or failed): dropped, its key on the warm-up list.
+    // INVARIANT (#262): the layout is destroyed here, so a warm-up job is made optimized at once and
+    // never queued for an upgrade (`pipejob::Queues::queue_upgrade`).
     pub(crate) fn store_warm_made(&mut self, id: u64, r: Result<ash::vk::Pipeline, String>, part: crate::PartPipe) {
         self.sstore.inflight.remove(&id);
         match r {

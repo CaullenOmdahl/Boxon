@@ -11,6 +11,9 @@
 //! driver): it is given up, counted in `draws dropped being made` (`pipe_stats.1`) and noted, and
 //! the frame that lost it is not shown (`pipelines_at_present`).
 //!
+//! **A fast-linked graphics pipeline is built** (#262): draws use it at once; `collect_made` swaps the
+//! optimized one in when its background compile ends. Nothing waits for that.
+//!
 //! **A pipeline given up is stuck, a counted failure state, not a wait that starts again** (audit
 //! A26). Until 2026-11-28 a wait given up left the pipeline "being made" and cleared the wait's
 //! stamp, so the next draw with it waited `STUCK` again, and every draw after it: a hung
@@ -48,6 +51,7 @@
 //! never finish, hence [`STUCK`].
 use crate::fx::{FxMap, FxSet};
 use crate::{pipejob, VulkanBackend};
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 
 /// Why a pipeline cannot be used now (`build_pipeline`).
@@ -330,7 +334,8 @@ impl VulkanBackend {
     pub fn hold_report(&self) -> String {
         let (h, g, l, t, m) = self.pipes.hold.stats;
         let (left_out, healed) = self.pipes.hold.stuck_stats;
-        format!("pipeline waits: stalls {h} ({:.1} s, longest {:.1} s), given up {g}, presents showing the line {l}; pipelines stuck now {}, draws left out at once for them {left_out}, stuck pipelines made after all {healed}", t.as_secs_f64(), m.as_secs_f64(), self.pipes.hold.stuck.len())
+        let gfx = self.pipes.gpl.as_ref().map(|g| format!("; {}", g.upgrade_report())).unwrap_or_default();
+        format!("pipeline waits: stalls {h} ({:.1} s, longest {:.1} s), given up {g}, presents showing the line {l}; pipelines stuck now {}, draws left out at once for them {left_out}, stuck pipelines made after all {healed}{gfx}", t.as_secs_f64(), m.as_secs_f64(), self.pipes.hold.stuck.len())
     }
 
     /// Whether the current draw's wait is past [`STUCK`] (then it is given up: counted, noted).
@@ -363,9 +368,13 @@ impl VulkanBackend {
         true
     }
 
-    /// Live: takes what the workers finished (all of it).
+    /// Live: takes what the workers finished (all of it), and swaps in the optimized pipelines for
+    /// fast-linked ones.
     pub(crate) fn collect_made(&mut self, timeout: Duration) {
         let Some(w) = self.pipes.workers.as_ref() else { return };
+        // INVARIANT (#262): upgrades are taken before the results: a worker publishes a linked pipeline
+        // before it queues its upgrade, so every upgrade held here has its pipeline taken by now.
+        let upgraded = w.take_upgraded();
         for (id, n, r) in w.take(timeout) {
             match self.pipes.making.get(&id) {
                 Some((m, _)) if *m == n => {
@@ -383,6 +392,36 @@ impl VulkanBackend {
                         unsafe { self.d.dev.destroy_pipeline(p, None) };
                     }
                 }
+            }
+        }
+        for (id, n, r) in upgraded {
+            self.pipe_upgraded(id, n, r);
+        }
+    }
+
+    /// The optimized compile of fast-linked pipeline (`id`, request `n`) ended: swapped in for later
+    /// draws, or let go if the object went or was made again.
+    // INVARIANT (#262): the swap is a plain store by the renderer thread, which owns `built` (the
+    // recording workers only borrow it, and not across this call): no lock, no wait. Command buffers
+    // and tapes may still hold the linked handle, so it is retired until the backend is dropped, at
+    // most once per built pipeline. Both pipelines have the same layout and dynamic state.
+    fn pipe_upgraded(&mut self, id: u64, n: u64, r: Result<ash::vk::Pipeline, String>) {
+        let Some(gpl) = self.pipes.gpl.clone() else { return };
+        match r {
+            Ok(optimized) => {
+                let slot = self.pipes.built.get_mut(&id).map(|p| (p.n, &mut p.pipeline));
+                match swap_in(slot, n, optimized) {
+                    Ok(linked) => {
+                        self.pipes.retired_linked.push(linked);
+                        gpl.swapped.fetch_add(1, Relaxed);
+                    }
+                    // Never bound: nothing can hold it.
+                    Err(unused) => unsafe { self.d.dev.destroy_pipeline(unused, None) },
+                }
+            }
+            Err(e) => {
+                gpl.upgrade_failed.fetch_add(1, Relaxed);
+                self.note("optimized pipeline not made (the fast-linked one stays)", || format!("{id:#x}: {e}"));
             }
         }
     }
@@ -462,7 +501,9 @@ impl VulkanBackend {
             self.workers_busy(store_busy);
             self.pf("warm: step (starting listed pipelines)", t0);
         }
-        let n = self.pipes.built.len() + self.sstore.made as usize;
+        // Optimized pipelines swapped in are new in the cache too.
+        let swapped = self.pipes.gpl.as_ref().map_or(0, |g| g.swapped.load(Relaxed)) as usize;
+        let n = self.pipes.built.len() + self.sstore.made as usize + swapped;
         if n > self.pipes.pcache_saved.1 && self.pipes.pcache_saved.0.elapsed().as_secs() >= 30 {
             self.pipes.pcache_saved = (Instant::now(), n);
             if let Some(path) = self.pipes.pcache_path.clone().filter(|_| self.pipes.pcache_off.is_none()) {
@@ -506,6 +547,15 @@ impl VulkanBackend {
             self.gave_up(id);
         }
         r
+    }
+}
+
+/// Puts `new` in the slot of request `n`: the handle it replaced, or `new` back when the slot is
+/// gone or holds another request's pipeline.
+fn swap_in(slot: Option<(u64, &mut ash::vk::Pipeline)>, n: u64, new: ash::vk::Pipeline) -> Result<ash::vk::Pipeline, ash::vk::Pipeline> {
+    match slot {
+        Some((held, pipeline)) if held == n => Ok(std::mem::replace(pipeline, new)),
+        _ => Err(new),
     }
 }
 
@@ -615,6 +665,19 @@ mod tests {
         };
         assert!(is_lut_or_decor_pass(&lut_pipe));
         assert_eq!(NotMade::Being(Being::AsyncCompiling).to_string(), "compiling asynchronously in the background");
+    }
+
+    /// #262: an upgrade replaces only the pipeline of the request it was compiled from.
+    #[test]
+    fn an_optimized_pipeline_replaces_only_its_own_request() {
+        use ash::vk::{Handle, Pipeline};
+        let (linked, optimized) = (Pipeline::from_raw(1), Pipeline::from_raw(2));
+        let mut held = linked;
+        assert_eq!(swap_in(Some((7, &mut held)), 8, optimized), Err(optimized), "object made again meanwhile");
+        assert_eq!(held, linked);
+        assert_eq!(swap_in(None, 7, optimized), Err(optimized), "object gone");
+        assert_eq!(swap_in(Some((7, &mut held)), 7, optimized), Ok(linked));
+        assert_eq!(held, optimized);
     }
 
     /// Audit A26 (rule 3): what the renderer does with a pipeline that is not made hangs on

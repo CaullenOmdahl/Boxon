@@ -34,7 +34,8 @@
 //!
 //! `vk-store bake-pipelines [--jobs N] [--db <tr-*.sqlite>] [--merge <source.sqlite>] [--limit N]`:
 //! optionally merges recorded entries from another `source.sqlite`, then pre-compiles every
-//! recorded graphics and compute pipeline into `VkPipelineCache`.
+//! recorded graphics and compute pipeline into `VkPipelineCache`: graphics ones as optimized
+//! (monolithic) pipelines, after the libraries a later miss links from (`pipejob::make_seeded`, #262).
 //!
 //! The store is `VKB_SHADER_STORE` or `~/.local/share/boxon/shader-store` (with legacy read-only fallback).
 use ash::vk;
@@ -1011,10 +1012,10 @@ fn bake_pipelines(store: &Path, raw_args: &[String]) -> Result<(), String> {
                     Ok((pipe_layout, set2, samplers)) => {
                         let has_rect = stages.iter().any(|(f, _, _)| *f == vk::ShaderStageFlags::GEOMETRY);
                         let mut job = Job { id: 0, n: 0, stages, layout: pipe_layout, sampler_key, gfx };
-                        let made = pipejob::make_gpl(&bd.dev.dev, bd.pcache, gpl.as_ref(), &job).or_else(|e| {
+                        let made = pipejob::make_seeded(&bd.dev.dev, bd.pcache, gpl.as_ref(), &job).or_else(|e| {
                             if is_gfx && has_rect {
                                 job.stages.retain(|(f, _, _)| *f != vk::ShaderStageFlags::GEOMETRY);
-                                pipejob::make_gpl(&bd.dev.dev, bd.pcache, gpl.as_ref(), &job)
+                                pipejob::make_seeded(&bd.dev.dev, bd.pcache, gpl.as_ref(), &job)
                             } else {
                                 Err(e)
                             }
