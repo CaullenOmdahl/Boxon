@@ -8,6 +8,10 @@ Tracks unresolved defects with verified observations, ruled-out hypotheses (do n
 - **T2 (Runtime-Attributed):** Direct runtime link proving this exact path/shader executes on the broken draw call or active bottleneck. Allowed to land a single-variable symptom fix + live verify.
 - **T3 (Verified):** Confirmed via before/after A/B metric or live frame of the exact affected region + unit/policy/`spirv-val` green. Allowed to close.
 
+### Shelved vs. Ruled-Out Dispositions (`AGENTS.md` Rule 17)
+- **Falsified / Do Not Repeat:** The mechanism was disproven or caused a hard correctness/regression failure with no viable path.
+- **Shelved — Masked / Revisit After `<B>` (`shelved-masked` label):** The target counter dropped substantially, but headline frame/hitch time was within noise, capped by a parallel ceiling `<B>` (`max(A, B)`), or not yet worth its maintenance cost. Tag the GitHub issue with `shelved-masked` (`gh issue edit <N> --add-label shelved-masked`) and record A/B numbers (`n`), the reopen trigger, and the reproducible patch/commit in the `Shelved / Revisit Queue` below.
+
 ---
 
 ## U1 — Character Mouth / Jaw Deformation (`#207`, `#154`) — **RESOLVED (T3 Verified)**
@@ -105,3 +109,16 @@ VRS is implemented end to end (device enable, dynamic state, `vkCmdSetFragmentSh
 - **Dynamic-state placement in graphics pipeline libraries.** `FRAGMENT_SHADING_RATE_KHR` is added to both pre-raster and fragment libraries; a driver that wants it on one only would fail pipeline creation, which would show at start.
 - **`Sum` combiner changed to Vulkan `MUL`** (was `MAX`, an approximation). D3D12 `Sum` adds the per-axis log2 rates, which is exactly a multiply of the fragment sizes (vkd3d-proton does the same). Devices without `fragmentShadingRateNonTrivialCombinerOps` degrade to `KEEP`.
 - Kill switch: `VKB_VRS_MODE=off` must give a frame identical to a device without the extension (`VKB_LIVE_SHOT` compare), and `native` must show the same frame where the title requests only 1x1; any difference at coarse rates is expected (that is the feature).
+
+---
+
+## Shelved / Revisit Queue (`shelved-masked`)
+
+Experiments or sub-items shelved/closed because headline gains were within noise or masked by a co-dominant ceiling (`AGENTS.md` Rule 17). Re-test only when the stated reopen trigger fires.
+
+| Issue | Optimization / Sub-Item | What Moved vs. Headline | Exposed Ceiling (`B`) & Reopen Trigger | Reproducible Artifact |
+| :--- | :--- | :--- | :--- | :--- |
+| `#247` (`shelved-masked`) | Guest-thread `MXCSR` FTZ/DAZ denormal flushing (`BOXON_DENORMALS=flush`) | Guest CPU prep `-13%` (`4.5 → 3.9 ms/f` on `bare`); headline FPS within scene/cutscene noise | **GPU-bound ceiling** (`28.5 ms/f` on Series X). Revisit once GPU frame time drops onto CPU-bound territory or on weaker-CPU rigs. | Branch `perf/247-mxcsr-ftz` / closing comment on `#247` |
+| `#136` (`shelved-masked`) | Wave-level compute lowering (`ReadFirstLane` / wave-coalesced atomics) | Deferred when Boxon was CPU-bound (`slot_reads` ~2.1 s / 60f) | **Reopen trigger active:** Series X is now 61.6% GPU-bound (`28.5 ms/f`). Revisit if `gpuprof` confirms hot compute wave-ALU passes. | `#136` evaluation notes |
+| `#234` (`shelved-masked`) | Steady-state TLAS readback (`~1.2 ms/call`) | Inst-ring prewarm & `read_backing` lock shipped; steady readback deferred | **GPU-bound ceiling** (CPU renderer `~17 ms` of `45 ms` frame). Revisit once GPU time drops near `~20 ms/f`. | `#234` closing comment |
+| `#236` *(open; sub-experiment shelved)* | Patched RADV sparse binds with `AMDGPU_VM_DELAY_UPDATE` (Mesa 26.3.1, `BOXON_RADV_SPARSE_DELAY`): mode `1` = delay every REPLACE to the next CS; mode `2` = delay within one `vkQueueBindSparse` + one scratch-VA flush per touched BO | Mode 2: SDMA PT jobs `-27×` (`~95k → ~3.5k`), in-world neutral (`21.17` vs `21.07` FPS, 1% low `17.60` vs `17.50`, `n=3` vs `9`); cutscene `sum>80 ms` `-5%` (`6.53 → 6.18 s`). Mode 1: cutscene `-16%` (`5.49 s`, `n=10`) but in-world 1% low `17.50 → 16.35` and p95 `52.8 → 54.1 ms` (median): PT work moved onto the gfx CS. `frames.py` slow-frame split (ms above 80 ms, `n=2`/arm): `title:io` `~2,350` off → `~530` mode 1 / `~1,800` mode 2, i.e. the PT updates are the title:io stall; mode 1 hands it to the renderer (`submit/present` + `texture/stream` + `slots` `~0` → `~1,370`) | **`B` = `gpu`-class frames** (single long Executes, `1.2–1.9 s` above the line in every arm, unchanged), plus, for mode 1, renderer submit. Reopen when umem's cutscene `GEM_VA` op volume is cut ≥50% or the cutscene `gpu` class is under `~0.3 s` (re-run mode 2, `n≥3`, outside/water/trees). `amdgpu.vm_update_mode=3` (reboot test, 2026-12-11): cutscene `-49–60%` but in-world 1% low `16.8 → 13.6`, p95 `52.9 → 55.6 ms` (`n=4`), early-world `>80 ms` frames `0 → 29`: the PT work is real but only movable. **Falsified / Do Not Repeat** as a shipped or recommended setting. | 163-line Mesa 26.3.1 diff in the 2026-12-11 comment on `#236` (scratch build: `-Dvulkan-drivers=amd -Dllvm=disabled`, `VK_ICD_FILENAMES`) |

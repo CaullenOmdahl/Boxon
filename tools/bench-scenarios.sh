@@ -36,6 +36,8 @@ SKIP_WARM=0
 BAKE_PIPELINES=0
 NO_TEXCHECK=1
 GPUPROF=0
+NO_EARLY_EXIT=0
+KEEP_WINESERVER=1
 DISPLAY_INDEX=""
 GAMESCOPE_BACKEND=""
 OUT_DIR="/tmp/boxon-bench-scenarios"
@@ -62,6 +64,9 @@ Usage: $0 [options]
   --window-frames N    Steady frame window for percentiles (default: 600, 0 = all settled)
   --allow-cold-pso     Warn instead of failing on shader translations (overrides Portwatch strict PSO)
   --quick              Disable Portwatch defaults (40s world, all frames, allow cold PSO)
+  --stage1             Fast 1-run T2 kill-switch probe (outside, series-x, 300 settled frames, early exit)
+  --no-early-exit      Wait full --world-secs even after --window-frames settled frames are captured
+  --no-keep-wineserver Kill wineserver after every individual run instead of once at sweep end
   --no-build           Skip rebuilding libvkback_unix.so
   --fast               Use [profile.fast] when rebuilding
   --skip-warm          Skip the pre-sweep shader-cache warm (manual debugging)
@@ -101,6 +106,15 @@ while [[ $# -gt 0 ]]; do
       [[ "$WORLD_SECS_SET" -eq 0 ]] && WORLD_SECS="40"
       shift
       ;;
+    --stage1)
+      [[ "$SCENARIOS" == "all" ]] && SCENARIOS="outside"
+      [[ -z "$PRESETS" ]] && PRESETS="series-x"
+      [[ "$WINDOW_FRAMES_SET" -eq 0 ]] && WINDOW_FRAMES="300"
+      NO_TEXCHECK=1
+      shift
+      ;;
+    --no-early-exit) NO_EARLY_EXIT=1; shift ;;
+    --no-keep-wineserver) KEEP_WINESERVER=0; shift ;;
     --no-build) NO_BUILD=1; shift ;;
     --fast) FAST=1; shift ;;
     --skip-warm) SKIP_WARM=1; shift ;;
@@ -224,6 +238,17 @@ ANY_FAIL=0
 RUNS_TSV="$OUT_DIR/.runs.tsv"
 : > "$RUNS_TSV"
 
+NUM_PLANNED="$(wc -l < "$PLAN_TSV" 2>/dev/null || echo 0)"
+SWEEP_KEEP_WS=0
+if [[ "$KEEP_WINESERVER" -eq 1 && "$NUM_PLANNED" -gt 1 ]]; then
+  SWEEP_KEEP_WS=1
+  cleanup_sweep_wineserver() {
+    local run_prefix="${WINEPREFIX:-${STEAM_COMPAT_DATA_PATH:-$HOME/.local/share/victory-proton-custom}/pfx}"
+    WINEPREFIX="$run_prefix" "$HOME/.local/share/victory-proton/proton-custom/files/bin/wineserver" -k 2>/dev/null || true
+  }
+  trap cleanup_sweep_wineserver EXIT INT TERM
+fi
+
 while IFS='|' read -r S_NAME P_NAME S_DATA_DIR S_SLOT S_INPUT S_WORLD S_SETTLE; do
   TAG="${P_NAME:-custom}"
   RUN_DIR="$OUT_DIR/${S_NAME}_${TAG}"
@@ -252,6 +277,8 @@ while IFS='|' read -r S_NAME P_NAME S_DATA_DIR S_SLOT S_INPUT S_WORLD S_SETTLE; 
   [[ "$RT_OFF" -eq 1 ]] && CMD+=(--rt-off)
   [[ "$NO_TEXCHECK" -eq 1 ]] && CMD+=(--no-texcheck)
   [[ "$GPUPROF" -eq 1 ]] && CMD+=(--gpuprof)
+  [[ "$NO_EARLY_EXIT" -eq 1 ]] && CMD+=(--no-early-exit)
+  [[ "$SWEEP_KEEP_WS" -eq 1 ]] && CMD+=(--keep-wineserver)
   [[ -n "$DISPLAY_INDEX" ]] && CMD+=(--display-index "$DISPLAY_INDEX")
   [[ -n "$GAMESCOPE_BACKEND" ]] && CMD+=(--gamescope-backend "$GAMESCOPE_BACKEND")
 

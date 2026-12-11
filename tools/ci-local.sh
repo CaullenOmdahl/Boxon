@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Boxon's CI: the check suite, run on this machine (GitHub Actions is disabled on purpose).
 #
-# Usage: tools/ci-local.sh [--wine-tests]
+# Usage: tools/ci-local.sh [--fast] [--wine-tests]
 #
+#   --fast         inner-loop check: parallel Linux+Windows default clippy, policy test, and
+#                  xtask policy (skips --all-features clippy and full workspace test).
 #   --wine-tests   also build boxon-hle's Windows test target with cargo xwin and run every test
 #                  under Wine, each in its own process with a 120 s timeout (the vk_hle tests share
 #                  process-global state: run after other tests in one process, the dstorage ones
@@ -78,9 +80,11 @@ ensure_wine_prefix() {
     fi
 }
 
+FAST_MODE=0
 WINE_TESTS=0
 while [ "$#" -gt 0 ]; do
     case "$1" in
+        --fast) FAST_MODE=1; shift ;;
         --wine-tests) WINE_TESTS=1; shift ;;
         -h|--help) sed -n '2,/^[^#]/p' "$0" | sed 's/^# \{0,1\}//' | sed '$d'; exit 0 ;;
         *) echo "Unknown option: $1" >&2; exit 2 ;;
@@ -121,7 +125,11 @@ win_clippy() {
 
 linux_test() {
     # umem-pe's test binaries import kernel32 and only link for Windows (its clippy runs above).
-    CARGO_TARGET_DIR="$CACHE_ROOT/test" cargo test --workspace --locked --no-fail-fast --exclude umem-pe
+    if cargo nextest --version >/dev/null 2>&1; then
+        CARGO_TARGET_DIR="$CACHE_ROOT/test" cargo nextest run --workspace --locked --no-fail-fast --exclude umem-pe
+    else
+        CARGO_TARGET_DIR="$CACHE_ROOT/test" cargo test --workspace --locked --no-fail-fast --exclude umem-pe
+    fi
 }
 
 policy_test() {
@@ -220,11 +228,60 @@ for l in sys.stdin:
 
 trap kill_wine_leftovers EXIT
 
-step clippy-linux linux_clippy
-step clippy-linux-all-features linux_clippy --all-features
-step clippy-windows win_clippy
-step clippy-windows-all-features win_clippy --all-features
-step test-workspace linux_test
+# Run Linux and Windows clippy chains in parallel (disjoint CARGO_TARGET_DIRs: clippy vs clippy-win).
+step_bg_record() {
+    local out_file="$1" name="$2"; shift 2
+    local log="$LOG_DIR/$name.log"
+    local start=$SECONDS
+    if "$@" >"$log" 2>&1; then
+        printf 'PASS\t%s\t%d\t%s\n' "$name" "$((SECONDS - start))" "$log" >>"$out_file"
+    else
+        printf 'FAIL\t%s\t%d\t%s\n' "$name" "$((SECONDS - start))" "$log" >>"$out_file"
+    fi
+}
+
+CLIPPY_LIN_RES="$LOG_DIR/.clippy-linux.res"
+CLIPPY_WIN_RES="$LOG_DIR/.clippy-win.res"
+: >"$CLIPPY_LIN_RES"
+: >"$CLIPPY_WIN_RES"
+
+echo "[ci-local] >>> clippy (linux + windows in parallel)"
+(
+    step_bg_record "$CLIPPY_LIN_RES" clippy-linux linux_clippy
+    if [ "$FAST_MODE" -eq 0 ]; then
+        step_bg_record "$CLIPPY_LIN_RES" clippy-linux-all-features linux_clippy --all-features
+    fi
+) &
+PID_LIN=$!
+(
+    step_bg_record "$CLIPPY_WIN_RES" clippy-windows win_clippy
+    if [ "$FAST_MODE" -eq 0 ]; then
+        step_bg_record "$CLIPPY_WIN_RES" clippy-windows-all-features win_clippy --all-features
+    fi
+) &
+PID_WIN=$!
+wait "$PID_LIN" || true
+wait "$PID_WIN" || true
+
+for res_file in "$CLIPPY_LIN_RES" "$CLIPPY_WIN_RES"; do
+    while IFS=$'\t' read -r st name dur log; do
+        [ -n "$name" ] || continue
+        if [ "$st" = "PASS" ]; then
+            RESULTS+=("PASS  $name ($dur s)")
+            echo "[ci-local] PASS $name ($dur s)"
+        else
+            RESULTS+=("FAIL  $name ($dur s)  log: $log")
+            FAILED=1
+            echo "[ci-local] FAIL $name (log: $log)"
+            tail -n 15 "$log" | sed 's/^/    /'
+        fi
+    done <"$res_file"
+done
+rm -f "$CLIPPY_LIN_RES" "$CLIPPY_WIN_RES"
+
+if [ "$FAST_MODE" -eq 0 ]; then
+    step test-workspace linux_test
+fi
 step test-policy policy_test
 step xtask-policy cargo xtask policy
 if [ "$WINE_TESTS" -eq 1 ]; then

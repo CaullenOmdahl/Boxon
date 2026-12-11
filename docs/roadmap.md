@@ -29,9 +29,13 @@ flowchart TB
 
 Boxon's GitHub milestones follow a **capability-gated** scheme rather than a fixed countdown to `v1.0.0`:
 
-- **`v0.x.0` (`v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, …):** Focused incremental development and tuning waves (streaming/frame-pacing, GPU/shader efficiency, fidelity features, etc.). New `v0.x.0` milestones are added freely whenever additional optimization opportunities or areas needing work are identified.
+- **`v0.x.0` (`v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, …):** Focused incremental development and tuning waves, ordered **top-down by active critical path** so each wave peels the dominant ceiling before attacking masked work (`AGENTS.md` Rule 17):
+  - **`v0.8.0`:** Tail-latency & console parity wave (VRS `#214`, quad sample mask fades `#215`, batched demotion migrations `#235`, CPU-only sparse-bind skip `#236`, `#228` audit/TLAS fix).
+  - **`v0.9.0`:** GPU-wall wave (`28.5 ms/f`, 61.6% of Series X frame time) — host-to-GPU submission bubbles (`#258` `inter_cb_gap` + transfer-queue overlap) and hot compute shader SGPR spills (`#259` exec-mask guard re-derivation).
+  - **`v0.10.0`:** CPU-ceiling & remaining streaming wave — GPU-driven descriptor scatter (`#209`, `8.5 ms/f`) and lazy/copy-only GPU sparse binding (`#260`).
+  - **`v0.11.0`:** Visual, display, audio, and input fidelity wave — linear-light 2-plane UI (`#216`), HDR10 (`#217`), `XDsp` reverb (`#219`), Opus pitch-ramp (`#221`), and impulse triggers (`#222`).
 - **`v1.0.0`:** Not a sequential version number after `v0.9.0` — it represents reaching a **100% playable state** (complete core Xbox Series X|S hardware, GDK, audio, input, and visual parity).
-- **`v1.x`:** Post-1.0 enhancements beyond core Xbox Series X|S parity (e.g., closed-loop DRS governor, handheld/low-CPU optimizations, native Windows host Vulkan backend, Apple Silicon portability).
+- **`v1.x`:** Post-1.0 enhancements beyond core Xbox Series X|S parity (e.g., closed-loop DRS governor, native Windows host Vulkan backend, Apple Silicon portability, XMP mods).
 
 ---
 

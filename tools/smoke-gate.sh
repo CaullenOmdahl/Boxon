@@ -28,6 +28,8 @@ MINI_HUD="off"
 MINI_HUD_SET=0
 WINDOW_FRAMES="0"
 WINDOW_FRAMES_SET=0
+STOP_ON_FRAMES=1
+KEEP_WINESERVER=0
 STRICT_PSO=0
 STRICT_PSO_SET=0
 PORTWATCH=0
@@ -71,6 +73,8 @@ Usage: $0 [options]
   --no-hud                 Disable in-game overlay HUD (alias for --mini-hud off)
   --hud                    Enable detailed in-game overlay HUD (alias for --mini-hud detailed)
   --window-frames N        Steady frame window for percentiles (0 = all settled, default: 0)
+  --no-early-exit          Wait full --world-secs even after --window-frames settled frames are captured
+  --keep-wineserver        Do not kill wineserver at run end (caller must run wineserver -k on sweep exit)
   --strict-pso             Fail if any shaders translate during run (warm PSO cache required)
   --allow-cold-pso         Warn instead of failing on shader translations (overrides --portwatch)
   --portwatch              Apply release-benchmark defaults (>=55s steady, 600-frame window, 0 FPS cap, strict PSO, no HUD)
@@ -113,6 +117,8 @@ while [[ $# -gt 0 ]]; do
     --no-hud) MINI_HUD="off"; MINI_HUD_SET=1; shift ;;
     --hud) MINI_HUD="detailed"; MINI_HUD_SET=1; shift ;;
     --window-frames) WINDOW_FRAMES="$2"; WINDOW_FRAMES_SET=1; shift 2 ;;
+    --no-early-exit) STOP_ON_FRAMES=0; shift ;;
+    --keep-wineserver) KEEP_WINESERVER=1; shift ;;
     --strict-pso) STRICT_PSO=1; STRICT_PSO_SET=1; shift ;;
     --allow-cold-pso) STRICT_PSO=0; STRICT_PSO_SET=1; shift ;;
     --portwatch) PORTWATCH=1; shift ;;
@@ -377,8 +383,10 @@ if [[ -f "$OVERLAY_CONF" ]]; then
   cp -f "$OVERLAY_CONF" "$OVERLAY_BAK"
 fi
 restore_overlay() {
-  local run_prefix="${WINEPREFIX:-${STEAM_COMPAT_DATA_PATH:-$HOME/.local/share/victory-proton-custom}/pfx}"
-  WINEPREFIX="$run_prefix" "$HOME/.local/share/victory-proton/proton-custom/files/bin/wineserver" -k 2>/dev/null || true
+  if [[ "${KEEP_WINESERVER}" -eq 0 ]]; then
+    local run_prefix="${WINEPREFIX:-${STEAM_COMPAT_DATA_PATH:-$HOME/.local/share/victory-proton-custom}/pfx}"
+    WINEPREFIX="$run_prefix" "$HOME/.local/share/victory-proton/proton-custom/files/bin/wineserver" -k 2>/dev/null || true
+  fi
   if [[ -n "$OVERLAY_BAK" && -f "$OVERLAY_BAK" ]]; then
     mv -f "$OVERLAY_BAK" "$OVERLAY_CONF"
   fi
@@ -494,7 +502,9 @@ cleanup() {
     sleep 2
     kill -KILL "\$PID" 2>/dev/null || true
   fi
-  WINEPREFIX="\${WINEPREFIX:-\${STEAM_COMPAT_DATA_PATH}/pfx}" "$HOME/.local/share/victory-proton/proton-custom/files/bin/wineserver" -k 2>/dev/null || true
+  if [[ "${KEEP_WINESERVER}" -eq 0 ]]; then
+    WINEPREFIX="\${WINEPREFIX:-\${STEAM_COMPAT_DATA_PATH}/pfx}" "$HOME/.local/share/victory-proton/proton-custom/files/bin/wineserver" -k 2>/dev/null || true
+  fi
   cp -f "$LIVE_DIR/vk.log" "$OUT_DIR/vk.log" 2>/dev/null || true
   cp -f "$LIVE_DIR/portwatch-frametimes.csv" "$OUT_DIR/portwatch-frametimes.csv" 2>/dev/null || true
   cp -f "$LIVE_DIR"/shot*.ppm "$OUT_DIR/" 2>/dev/null || true
@@ -514,6 +524,7 @@ request_shot() {
 
 WORLD_ENTERED_TS=0
 SETTLED=0
+SETTLE_CSV_LINES=0
 LAST_PRESS_TS=0
 SHOT_DONE=0
 TEXCHECK_SENT_TS=0
@@ -558,8 +569,22 @@ while kill -0 "\$PID" 2>/dev/null; do
       else
         echo \$((NOW - BASE_TS)) > "$OUT_DIR/.measure_start_sec"
       fi
+      if [[ -f "$VKB_PORTWATCH_CSV" ]]; then
+        SETTLE_CSV_LINES=\$(wc -l < "$VKB_PORTWATCH_CSV" 2>/dev/null || echo 0)
+      fi
     fi
-    if [[ "\$WORLD_ELAPSED" -ge "${WORLD_SECS}" && "\$SHOT_DONE" -eq 0 ]]; then
+    READY_TO_SHOT=0
+    if [[ "\$WORLD_ELAPSED" -ge "${WORLD_SECS}" ]]; then
+      READY_TO_SHOT=1
+    elif [[ "\$SETTLED" -eq 1 && "${STOP_ON_FRAMES}" -eq 1 && "${WINDOW_FRAMES}" -gt 0 && -f "$VKB_PORTWATCH_CSV" ]]; then
+      CUR_CSV_LINES=\$(wc -l < "$VKB_PORTWATCH_CSV" 2>/dev/null || echo 0)
+      SETTLED_FRAMES=\$((CUR_CSV_LINES - SETTLE_CSV_LINES))
+      if [[ "\$SETTLED_FRAMES" -ge \$((${WINDOW_FRAMES} + 15)) ]]; then
+        READY_TO_SHOT=1
+        echo "[smoke-gate] Reached \${SETTLED_FRAMES} settled frames (>= ${WINDOW_FRAMES}+15) at world+\${WORLD_ELAPSED}s; early exit"
+      fi
+    fi
+    if [[ "\$READY_TO_SHOT" -eq 1 && "\$SHOT_DONE" -eq 0 ]]; then
       if [[ "${GPUPROF}" -eq 1 ]]; then
         rm -f "$LIVE_DIR/shot.gpuprof"
         touch "$LIVE_DIR/shot.gpuprof"
