@@ -1,6 +1,14 @@
 //! Per-list `TapeData` translator for `live/execpar.rs`.
+//!
+//! `ExecuteIndirect` argument clamps (`queue_clamp`, `close_clamps`, `clampbatch.rs`, O42): the clamp
+//! records of an epoch's window run as one `clamp.comp` dispatch recorded in the body tape at the
+//! window's first clamp (a *site*: no prologue/body command-buffer split; `VKB_BATCH_CLAMP=0` keeps the
+//! prologue-CB layout). The window closes at each epoch barrier, WAR barrier, argument hazard and the
+//! list's end; the table of a window of two or more takes slots of the list's `clamp_head` range that
+//! Stage 1 reserved, so workers never share a slot.
 
 use super::*;
+use crate::clampbatch;
 
 #[path = "execworker_copy.rs"]
 mod copy;
@@ -110,69 +118,138 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
         self.out.sync.barriers += 1;
     }
 
+    /// Closes the open clamp window: its `n` queued records become one dispatch (`clampbatch.rs`).
+    ///
+    /// In the body-recorded layout (`ws.clamp_site`, `VKB_BATCH_CLAMP` on) the window's site is
+    /// already in the body tape with its first record, so a window of one costs nothing here and a
+    /// longer one stages its table and patches the site's push constants and group count. In the
+    /// prologue-CB layout (`VKB_BATCH_CLAMP=0`) the dispatch and the barrier are recorded now into
+    /// the prologue's tape.
+    ///
+    /// INVARIANT (O42): called at every epoch barrier (`inline_epoch`), WAR barrier, argument
+    /// hazard and list end, never later: the records of a window all read arguments that are final
+    /// at the window's first one (D3D12 makes them final at the epoch barrier).
     fn close_clamps(&mut self) {
         self.ws.pro_root_uavs.clear();
         let Some(pro_idx) = self.clamp_pro_idx.take() else { return };
-        let n = self.ws.epoch_clamps.len();
+        let site = self.ws.clamp_site.take();
         let clamp = self.snap.clamp;
-        if n == 1 {
-            let pc = self.ws.epoch_clamps[0];
-            let pro = &mut self.out.cbs[pro_idx];
-            pro.push_bytes(&pc, |at, len| Op::Push {
-                layout: clamp.1,
-                stages: vk::ShaderStageFlags::COMPUTE,
-                offset: 0,
-                at,
-                len,
-            });
-            pro.push(Op::Dispatch(1, 1, 1));
-        } else if n > 1 {
-            if n as u64 <= SCRATCH_SLOTS
-                && let Some((_, sptr, saddr)) = self.snap.scratch
-            {
-                let byte_off = (SCRATCH_SLOTS + self.clamp_head_cur) * 32;
-                unsafe {
-                    std::ptr::copy_nonoverlapping(self.ws.epoch_clamps.as_ptr().cast::<u8>(), sptr.add(byte_off as usize), n * 32);
-                }
-                self.clamp_head_cur += n as u64;
-                let mut pc = [0u8; 32];
-                pc[..8].copy_from_slice(&(saddr + byte_off).to_le_bytes());
-                pc[16..20].copy_from_slice(&32u32.to_le_bytes());
-                pc[20..24].copy_from_slice(&(n as u32).to_le_bytes());
-                let pro = &mut self.out.cbs[pro_idx];
-                pro.push_bytes(&pc, |at, len| Op::Push {
-                    layout: clamp.1,
-                    stages: vk::ShaderStageFlags::COMPUTE,
-                    offset: 0,
-                    at,
-                    len,
-                });
-                pro.push(Op::Dispatch((n as u32).div_ceil(64), 1, 1));
-            } else {
-                let pro = &mut self.out.cbs[pro_idx];
+        let dst = self.snap.scratch.map(|(_, ptr, addr)| clampbatch::TableDst { ptr, addr, head: self.clamp_head_cur });
+        // SAFETY: `scratch` is the clamp ring (`2 * SCRATCH_SLOTS` records) and `queue_clamp` closes a
+        // window before it holds more records than the list's reserved head range has room for.
+        let plan = unsafe { clampbatch::stage(&self.ws.epoch_clamps, dst) };
+        if let Some(clampbatch::Plan::Table { n, .. }) = &plan {
+            self.clamp_head_cur += u64::from(*n);
+        }
+        if let Some(s) = site {
+            if let Some(plan) = &plan {
+                clampbatch::close_site(&mut self.out.cbs[s.cb], &s, plan);
+                self.out.sync.clamp_dispatches += plan.dispatches() as u64;
+            }
+            self.ws.epoch_clamps.clear();
+            return;
+        }
+        let pro = &mut self.out.cbs[pro_idx];
+        let push = |pro: &mut TapeData, pc: &[u8; 32]| {
+            pro.push_bytes(pc, |at, len| Op::Push { layout: clamp.1, stages: vk::ShaderStageFlags::COMPUTE, offset: 0, at, len });
+        };
+        match &plan {
+            Some(clampbatch::Plan::One(pc)) => {
+                push(pro, pc);
+                pro.push(Op::Dispatch(1, 1, 1));
+            }
+            Some(clampbatch::Plan::Table { push: pc, n }) => {
+                push(pro, pc);
+                pro.push(Op::Dispatch(clampbatch::groups(*n as usize), 1, 1));
+            }
+            Some(clampbatch::Plan::Each(_)) => {
                 for pc in &self.ws.epoch_clamps {
-                    pro.push_bytes(pc, |at, len| Op::Push {
-                        layout: clamp.1,
-                        stages: vk::ShaderStageFlags::COMPUTE,
-                        offset: 0,
-                        at,
-                        len,
-                    });
+                    push(pro, pc);
                     pro.push(Op::Dispatch(1, 1, 1));
                 }
             }
+            None => {}
         }
+        self.out.sync.clamp_dispatches += plan.as_ref().map_or(0, |p| p.dispatches() as u64);
         self.ws.epoch_clamps.clear();
-        let b = vk::MemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-            .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
-            .dst_stage_mask(vk::PipelineStageFlags2::DRAW_INDIRECT)
-            .dst_access_mask(vk::AccessFlags2::INDIRECT_COMMAND_READ);
-        self.out.cbs[pro_idx].mem_barrier2(b);
+        self.out.cbs[pro_idx].mem_barrier2(clampbatch::clamp_barrier());
         self.out.sync.barriers += 1;
         if self.snap.debug_labels {
             self.out.cbs[pro_idx].push(Op::EndLabel);
         }
+    }
+
+    /// Queues the clamp record `pc` of an `ExecuteIndirect` (or indirect mesh dispatch) into the open
+    /// window, opening one first, and closing the open one first when it must not take it:
+    /// - `overlaps_uav`: a shader write of this epoch overlaps the record's argument or count range,
+    ///   so the window closes, the write is ordered before the next clamp read
+    ///   (`SHADER_WRITE -> COMPUTE_SHADER`) and a new window opens;
+    /// - the window is as long as the list's table room (`clamp_head`) or the ring allows.
+    ///
+    /// INVARIANT (O42): both the `ExecuteIndirect` and the indirect-mesh recorders come through
+    /// here, so a hazard is split the same way for each.
+    fn queue_clamp(&mut self, pc: [u8; 32], overlaps_uav: bool) {
+        if self.clamp_pro_idx.is_some() && overlaps_uav {
+            self.close_clamps();
+            self.end_pass();
+            let b = vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::ALL_GRAPHICS)
+                .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .dst_access_mask(vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE);
+            self.cur_tape().mem_barrier2(b);
+            self.out.sync.barriers += 1;
+        }
+        let room = (SCRATCH_SLOTS.saturating_sub(self.clamp_head_cur) as usize).clamp(1, clampbatch::MAX_BATCH);
+        if self.clamp_pro_idx.is_some() && self.ws.epoch_clamps.len() >= room {
+            self.close_clamps();
+        }
+        if self.clamp_pro_idx.is_none() {
+            self.end_pass();
+            if clampbatch::enabled() {
+                self.open_clamp_site(&pc);
+            } else {
+                self.open_prologue_cb();
+            }
+            self.ws.pro_root_uavs.clear();
+            self.out.sync.clamp_prologues += 1;
+        }
+        self.ws.epoch_clamps.push(pc);
+        self.out.sync.clamps += 1;
+        self.out.dirty = true;
+    }
+
+    /// The body-recorded layout: the window's clamp dispatch goes into the tape the indirect ops are
+    /// in (no command-buffer split), holding `first`; the bound pipeline and descriptors are forgotten
+    /// because the site binds a compute pipeline of another layout.
+    fn open_clamp_site(&mut self, first: &[u8; 32]) {
+        let idx = self.cur_cb_idx;
+        let (pipe, layout) = self.snap.clamp;
+        let site = clampbatch::open_site(&mut self.out.cbs[idx], idx, pipe, layout, self.snap.debug_labels, first);
+        self.ws.clamp_site = Some(site);
+        self.clamp_pro_idx = Some(idx);
+        self.bound.0 = vk::CommandBuffer::null();
+        self.out.sync.barriers += 1;
+    }
+
+    /// The prologue-CB layout (`VKB_BATCH_CLAMP=0`): a command buffer of its own for the window's
+    /// clamps, between the body so far and a new body.
+    fn open_prologue_cb(&mut self) {
+        let (pro_idx, _) = self.open_local_cb();
+        if self.snap.debug_labels {
+            self.out.cbs[pro_idx].push_bytes(c"sync: clamp_prologue".to_bytes_with_nul(), |at, len| Op::BeginLabel {
+                at,
+                len,
+                color: [0.95, 0.55, 0.15, 1.0],
+            });
+        }
+        let clamp_pipe = self.snap.clamp.0;
+        self.out.cbs[pro_idx].push(Op::BindPipeline(vk::PipelineBindPoint::COMPUTE, clamp_pipe));
+        let (body_idx, body_cb) = self.open_local_cb();
+        self.cur_cb_idx = body_idx;
+        self.local_cb = body_cb;
+        self.bound.0 = vk::CommandBuffer::null();
+        self.clamp_pro_idx = Some(pro_idx);
     }
 
     fn inline_epoch(&mut self, class: &str) {
@@ -507,40 +584,7 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
             && self.ws.pro_root_uavs.iter().any(|&u| {
                 (u >= base && u < base.saturating_add(arg_size)) || count_range.is_some_and(|(cb, csz)| u >= cb && u < cb.saturating_add(csz))
             });
-        if self.clamp_pro_idx.is_some() && overlaps_uav {
-            self.close_clamps();
-            self.end_pass();
-            let b = vk::MemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::ALL_GRAPHICS)
-                .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
-                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-                .dst_access_mask(vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE);
-            self.cur_tape().mem_barrier2(b);
-            self.out.sync.barriers += 1;
-        }
-        if self.clamp_pro_idx.is_none() {
-            self.end_pass();
-            let (pro_idx, _) = self.open_local_cb();
-            if self.snap.debug_labels {
-                self.out.cbs[pro_idx].push_bytes(c"sync: clamp_prologue".to_bytes_with_nul(), |at, len| Op::BeginLabel {
-                    at,
-                    len,
-                    color: [0.95, 0.55, 0.15, 1.0],
-                });
-            }
-            let clamp_pipe = self.snap.clamp.0;
-            self.out.cbs[pro_idx].push(Op::BindPipeline(vk::PipelineBindPoint::COMPUTE, clamp_pipe));
-            let (body_idx, body_cb) = self.open_local_cb();
-            self.cur_cb_idx = body_idx;
-            self.local_cb = body_cb;
-            self.bound.0 = vk::CommandBuffer::null();
-            self.clamp_pro_idx = Some(pro_idx);
-            self.ws.pro_root_uavs.clear();
-            self.out.sync.clamp_prologues += 1;
-        }
-        self.ws.epoch_clamps.push(pc);
-        self.out.sync.clamps += 1;
-        self.out.dirty = true;
+        self.queue_clamp(pc, overlaps_uav);
         match kind {
             IndirectKind::Dispatch | IndirectKind::DispatchSingle => self.dispatch_call(None, Some((sbuf, off))),
             k => self.draw_call(DrawCall::Indirect { kind: k, buffer: sbuf, offset: off }),
@@ -565,40 +609,7 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
         pc[16..20].copy_from_slice(&3u32.to_le_bytes());
         pc[20..24].copy_from_slice(&(tag_n as u32).to_le_bytes());
         let overlaps_uav = self.ws.pro_root_uavs.iter().any(|&u| u >= at && u < at.saturating_add(12));
-        if self.clamp_pro_idx.is_some() && overlaps_uav {
-            self.close_clamps();
-            self.end_pass();
-            let b = vk::MemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::ALL_GRAPHICS)
-                .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
-                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-                .dst_access_mask(vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE);
-            self.cur_tape().mem_barrier2(b);
-            self.out.sync.barriers += 1;
-        }
-        if self.clamp_pro_idx.is_none() {
-            self.end_pass();
-            let (pro_idx, _) = self.open_local_cb();
-            if self.snap.debug_labels {
-                self.out.cbs[pro_idx].push_bytes(c"sync: clamp_prologue".to_bytes_with_nul(), |at, len| Op::BeginLabel {
-                    at,
-                    len,
-                    color: [0.95, 0.55, 0.15, 1.0],
-                });
-            }
-            let clamp_pipe = self.snap.clamp.0;
-            self.out.cbs[pro_idx].push(Op::BindPipeline(vk::PipelineBindPoint::COMPUTE, clamp_pipe));
-            let (body_idx, body_cb) = self.open_local_cb();
-            self.cur_cb_idx = body_idx;
-            self.local_cb = body_cb;
-            self.bound.0 = vk::CommandBuffer::null();
-            self.clamp_pro_idx = Some(pro_idx);
-            self.ws.pro_root_uavs.clear();
-            self.out.sync.clamp_prologues += 1;
-        }
-        self.ws.epoch_clamps.push(pc);
-        self.out.sync.clamps += 1;
-        self.out.dirty = true;
+        self.queue_clamp(pc, overlaps_uav);
         self.draw_call(crate::mesh_x_indirect(umem::GpuLocation {
             buffer: sbuf,
             offset: off,
@@ -999,6 +1010,7 @@ pub(super) fn record_one_list(
     att_written.clear();
     ws.pro_root_uavs.clear();
     ws.epoch_clamps.clear();
+    ws.clamp_site = None;
     ws.exact_due.clear();
     ws.exact_copied.clear();
     let targets = &snap.slab_targets[spec.targets.clone()];
@@ -1220,6 +1232,11 @@ mod tests {
 
     /// Runs `f` on a bare worker (no backend state), its first command buffer open.
     fn with_worker<R>(f: impl FnOnce(&mut WorkerCtx<'_, '_>) -> R) -> R {
+        with_worker_cfg(None, false, f)
+    }
+
+    /// `with_worker` with a clamp `scratch` (the ring's mapping and device address) and debug labels.
+    fn with_worker_cfg<R>(scratch: Option<(vk::Buffer, *mut u8, u64)>, labels: bool, f: impl FnOnce(&mut WorkerCtx<'_, '_>) -> R) -> R {
         let built_empty = (
             HashMap::default(),
             HashMap::default(),
@@ -1240,14 +1257,14 @@ mod tests {
             view_addr: &va,
             strides_addr: None,
             zero_buf: None,
-            scratch: None,
+            scratch,
             exact_buf: None,
             clamp: (vk::Pipeline::null(), vk::PipelineLayout::null()),
             dbuf_addrs: [0, 0],
             mem_base: 0,
             has_m5: true,
             skip_rr: true,
-            debug_labels: false,
+            debug_labels: labels,
             slab_targets: &[],
             slab_clears: &[],
             slab_vrs: &[],
@@ -1351,6 +1368,7 @@ mod tests {
             HashMap::default(),
             HashMap::default(),
         );
+        let mut ring = vec![0u8; 2 * SCRATCH_SLOTS as usize * 32];
         let va = crate::slotcache::Paged::default();
         let snap = BackendSnap {
             built: &built_empty.0,
@@ -1363,7 +1381,7 @@ mod tests {
             view_addr: &va,
             strides_addr: None,
             zero_buf: None,
-            scratch: None,
+            scratch: Some((vk::Buffer::null(), ring.as_mut_ptr(), 0x1000_0000)),
             exact_buf: None,
             clamp: (vk::Pipeline::null(), vk::PipelineLayout::null()),
             dbuf_addrs: [0, 0],
@@ -1430,32 +1448,10 @@ mod tests {
         w.cur_cb_idx = idx;
         w.local_cb = cb;
 
-        // Helper closure mirroring clamp_prologue open + selective overlap split check on indirect op.
+        // The recorder's own clamp queue, with the overlap test the two indirect recorders run.
         let open_or_split = |w: &mut WorkerCtx<'_, '_>, base: u64, arg_size: u64| {
-            let overlaps_uav = !w.ws.pro_root_uavs.is_empty()
-                && w.ws.pro_root_uavs.iter().any(|&u| u >= base && u < base.saturating_add(arg_size));
-            if w.clamp_pro_idx.is_some() && overlaps_uav {
-                w.close_clamps();
-                w.end_pass();
-                let b = vk::MemoryBarrier2::default()
-                    .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::ALL_GRAPHICS)
-                    .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
-                    .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-                    .dst_access_mask(vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE);
-                w.cur_tape().mem_barrier2(b);
-                w.out.sync.barriers += 1;
-            }
-            if w.clamp_pro_idx.is_none() {
-                w.end_pass();
-                let (pro_idx, _) = w.open_local_cb();
-                let (body_idx, body_cb) = w.open_local_cb();
-                w.cur_cb_idx = body_idx;
-                w.local_cb = body_cb;
-                w.clamp_pro_idx = Some(pro_idx);
-                w.ws.pro_root_uavs.clear();
-                w.out.sync.clamp_prologues += 1;
-            }
-            w.ws.epoch_clamps.push([0u8; 32]);
+            let overlaps_uav = !w.ws.pro_root_uavs.is_empty() && w.ws.pro_root_uavs.iter().any(|&u| u >= base && u < base.saturating_add(arg_size));
+            w.queue_clamp([0u8; 32], overlaps_uav);
         };
 
         // 1) Attachment-only indirect draw #1 + #2 share one prologue.
@@ -1582,5 +1578,192 @@ mod tests {
         w.pre_op("op: draw");
         assert_eq!(w.out.sync.barriers, 2);
         assert_eq!(w.out.sync.narrow_barriers, 2);
+    }
+
+    // ---- Batched ExecuteIndirect clamps (O42) ----
+
+    fn ring() -> Vec<u8> {
+        vec![0u8; 2 * SCRATCH_SLOTS as usize * 32]
+    }
+
+    fn clamp_rec(i: u32) -> [u8; 32] {
+        let mut pc = [0u8; 32];
+        pc[..8].copy_from_slice(&(0x10_0000_0000u64 + u64::from(i) * 20).to_le_bytes());
+        pc[8..16].copy_from_slice(&(0x20_0000_0000u64 + u64::from(i) * 32).to_le_bytes());
+        pc[16..20].copy_from_slice(&(i % 4).to_le_bytes());
+        pc[20..24].copy_from_slice(&(i + 1).to_le_bytes());
+        pc[24..32].copy_from_slice(&(if i.is_multiple_of(3) { 0x30_0000_0000u64 + u64::from(i) * 4 } else { 0 }).to_le_bytes());
+        pc
+    }
+
+    /// Every `Dispatch` of every tape of the list: (tape, x, y, z).
+    fn dispatches(w: &WorkerCtx<'_, '_>) -> Vec<(usize, u32, u32, u32)> {
+        w.out.cbs.iter().enumerate().flat_map(|(i, t)| t.ops.iter().filter_map(move |o| if let Op::Dispatch(x, y, z) = o { Some((i, *x, *y, *z)) } else { None })).collect()
+    }
+
+    /// The push constants of the `n`th clamp-pipeline `Push` of tape `cb`.
+    fn pushes(w: &WorkerCtx<'_, '_>, cb: usize) -> Vec<[u8; 32]> {
+        let t = &w.out.cbs[cb];
+        t.ops.iter().filter_map(|o| if let Op::Push { at, len: 32, .. } = o { Some(t.bytes[*at as usize..*at as usize + 32].try_into().unwrap()) } else { None }).collect()
+    }
+
+    /// The table a `Plan::Table` push names, read back from `mem` (the ring) as records.
+    fn table_of(mem: &[u8], base: u64, push: &[u8; 32]) -> Vec<[u8; 32]> {
+        let addr = u64::from_le_bytes(push[..8].try_into().unwrap());
+        let n = u32::from_le_bytes(push[20..24].try_into().unwrap()) as usize;
+        assert_eq!(u32::from_le_bytes(push[16..20].try_into().unwrap()), clampbatch::TABLE_KIND);
+        let off = (addr - base) as usize;
+        mem[off..off + n * 32].as_chunks::<32>().0.to_vec()
+    }
+
+    #[test]
+    fn many_clamps_of_an_epoch_are_one_table_dispatch_in_the_body_tape() {
+        for n in [2u32, 63, 64, 65, 130, 4259] {
+            let mut mem = ring();
+            let (ptr, base) = (mem.as_mut_ptr(), 0x4000_0000u64);
+            with_worker_cfg(Some((vk::Buffer::null(), ptr, base)), false, |w| {
+                for i in 0..n {
+                    w.queue_clamp(clamp_rec(i), false);
+                }
+                w.close_clamps();
+                assert_eq!(w.out.cbs.len(), 1, "{n} clamps: no prologue or body command buffer is split off");
+                assert_eq!(dispatches(w), vec![(0, n.div_ceil(64), 1, 1)], "{n} clamps are one dispatch of ceil(n / 64) groups");
+                assert_eq!((w.out.sync.clamps, w.out.sync.clamp_prologues, w.out.sync.clamp_dispatches), (u64::from(n), 1, 1));
+                assert_eq!(w.clamp_head_cur, u64::from(n), "the table takes n slots of the list's head range");
+                let table = table_of(&mem, base, &pushes(w, 0)[0]);
+                let want: Vec<[u8; 32]> = (0..n).map(clamp_rec).collect();
+                assert_eq!(table, want, "byte for byte the records the single dispatches would have pushed");
+                assert!(w.clamp_pro_idx.is_none() && w.ws.clamp_site.is_none() && w.ws.epoch_clamps.is_empty());
+            });
+        }
+    }
+
+    #[test]
+    fn one_clamp_is_a_single_record_dispatch_with_no_table_and_forgets_the_bound_pipeline() {
+        let mut mem = ring();
+        with_worker_cfg(Some((vk::Buffer::null(), mem.as_mut_ptr(), 0x4000_0000)), false, |w| {
+            w.bound.0 = ash::vk::Handle::from_raw(77);
+            w.queue_clamp(clamp_rec(5), false);
+            assert!(w.bound.0 == vk::CommandBuffer::null(), "the compute pipeline of another layout was bound: rebind everything");
+            w.close_clamps();
+            assert_eq!(dispatches(w), vec![(0, 1, 1, 1)]);
+            assert_eq!(pushes(w, 0), vec![clamp_rec(5)]);
+            assert_eq!(w.clamp_head_cur, 0, "a single record needs no table slot");
+        });
+    }
+
+    #[test]
+    fn a_site_is_in_order_bind_push_dispatch_then_the_clamp_barrier_before_the_indirect_op() {
+        let mut mem = ring();
+        with_worker_cfg(Some((vk::Buffer::null(), mem.as_mut_ptr(), 0x4000_0000)), true, |w| {
+            w.cur_tape().push(Op::EndRendering); // a draw's pass the site must come after
+            w.queue_clamp(clamp_rec(0), false);
+            w.cur_tape().push(Op::DrawIndirect(vk::Buffer::null(), 0, 1, 0));
+            w.close_clamps();
+            let k: Vec<&str> = w
+                .out
+                .cbs[0]
+                .ops
+                .iter()
+                .map(|o| match o {
+                    Op::EndRendering => "end",
+                    Op::BeginLabel { .. } => "label",
+                    Op::BindPipeline(..) => "bind",
+                    Op::Push { .. } => "push",
+                    Op::Dispatch(..) => "dispatch",
+                    Op::MemBarrier2(_) => "barrier",
+                    Op::EndLabel => "endlabel",
+                    Op::DrawIndirect(..) => "indirect",
+                    _ => "other",
+                })
+                .collect();
+            assert_eq!(k, ["end", "label", "bind", "push", "dispatch", "barrier", "endlabel", "indirect"]);
+        });
+    }
+
+    #[test]
+    fn a_shader_write_to_the_arguments_flushes_the_window_with_a_barrier_and_opens_another() {
+        let mut mem = ring();
+        let (ptr, base) = (mem.as_mut_ptr(), 0x4000_0000u64);
+        with_worker_cfg(Some((vk::Buffer::null(), ptr, base)), false, |w| {
+            for i in 0..3 {
+                w.queue_clamp(clamp_rec(i), false);
+            }
+            // A dispatch of the epoch wrote the next record's arguments: its clamp must read them after it.
+            w.queue_clamp(clamp_rec(3), true);
+            w.queue_clamp(clamp_rec(4), false);
+            w.close_clamps();
+            assert_eq!(w.out.cbs.len(), 1, "a flush is no command-buffer split either");
+            assert_eq!(dispatches(w), vec![(0, 1, 1, 1), (0, 1, 1, 1)]);
+            assert_eq!((w.out.sync.clamp_prologues, w.out.sync.clamp_dispatches), (2, 2));
+            let ops = &w.out.cbs[0].ops;
+            let first = ops.iter().position(|o| matches!(o, Op::Dispatch(..))).unwrap();
+            let second = ops.iter().rposition(|o| matches!(o, Op::Dispatch(..))).unwrap();
+            let hazard = ops[first..second]
+                .iter()
+                .filter(|o| matches!(o, Op::MemBarrier2(b) if b.src_access_mask == vk::AccessFlags2::SHADER_WRITE && b.dst_stage_mask == vk::PipelineStageFlags2::COMPUTE_SHADER))
+                .count();
+            assert_eq!(hazard, 1, "SHADER_WRITE -> COMPUTE_SHADER between the two windows");
+            let p = pushes(w, 0);
+            assert_eq!(table_of(&mem, base, &p[0]), (0..3).map(clamp_rec).collect::<Vec<_>>(), "window one is the first three records");
+            assert_eq!(table_of(&mem, base, &p[1]), vec![clamp_rec(3), clamp_rec(4)], "window two starts at the flushed record");
+        });
+    }
+
+    #[test]
+    fn an_epoch_barrier_closes_the_window_so_no_clamp_crosses_it() {
+        let mut mem = ring();
+        let (ptr, base) = (mem.as_mut_ptr(), 0x4000_0000u64);
+        with_worker_cfg(Some((vk::Buffer::null(), ptr, base)), false, |w| {
+            w.queue_clamp(clamp_rec(0), false);
+            w.queue_clamp(clamp_rec(1), false);
+            w.inline_epoch("op: draw");
+            assert!(w.clamp_pro_idx.is_none(), "the epoch barrier closed the window");
+            w.queue_clamp(clamp_rec(2), false);
+            w.queue_clamp(clamp_rec(3), false);
+            w.close_clamps();
+            assert_eq!(dispatches(w), vec![(0, 1, 1, 1), (0, 1, 1, 1)], "one table dispatch an epoch");
+            assert_eq!(w.out.sync.clamp_prologues, 2);
+            let p = pushes(w, 0);
+            let (t0, t1) = (table_of(&mem, base, &p[0]), table_of(&mem, base, &p[1]));
+            assert_eq!((t0, t1), (vec![clamp_rec(0), clamp_rec(1)], vec![clamp_rec(2), clamp_rec(3)]));
+            assert_eq!(w.clamp_head_cur, 4, "the two tables take disjoint slots");
+        });
+    }
+
+    #[test]
+    fn a_window_never_outgrows_the_list_s_table_room() {
+        let mut mem = ring();
+        let (ptr, base) = (mem.as_mut_ptr(), 0x4000_0000u64);
+        with_worker_cfg(Some((vk::Buffer::null(), ptr, base)), false, |w| {
+            w.clamp_head_cur = SCRATCH_SLOTS - 3;
+            for i in 0..5 {
+                w.queue_clamp(clamp_rec(i), false);
+            }
+            w.close_clamps();
+            assert!(w.clamp_head_cur <= SCRATCH_SLOTS, "no table written past the ring");
+            assert_eq!(dispatches(w).len(), 3, "a table of the 3 slots left, then a single record twice");
+            assert!(matches!(w.out.cbs[0].ops.iter().find(|o| matches!(o, Op::Dispatch(..))), Some(Op::Dispatch(1, 1, 1))));
+            assert_eq!(w.out.sync.clamps, 5);
+        });
+    }
+
+    #[test]
+    fn the_prologue_cb_layout_stays_for_the_ab_and_runs_the_same_table() {
+        let mut mem = ring();
+        let (ptr, base) = (mem.as_mut_ptr(), 0x4000_0000u64);
+        with_worker_cfg(Some((vk::Buffer::null(), ptr, base)), true, |w| {
+            // VKB_BATCH_CLAMP=0: a prologue command buffer between the body so far and a new body.
+            w.open_prologue_cb();
+            w.ws.epoch_clamps.extend((0..70).map(clamp_rec));
+            assert_eq!((w.out.cbs.len(), w.cur_cb_idx), (3, 2));
+            w.close_clamps();
+            assert_eq!(dispatches(w), vec![(1, 2, 1, 1)], "ceil(70 / 64) groups, in the prologue's tape only");
+            assert!(w.out.cbs[0].ops.is_empty() && !w.out.cbs[2].ops.iter().any(|o| matches!(o, Op::Dispatch(..))));
+            assert!(matches!(w.out.cbs[1].ops.last(), Some(Op::EndLabel)));
+            let want: Vec<[u8; 32]> = (0..70).map(clamp_rec).collect();
+            assert_eq!(table_of(&mem, base, &pushes(w, 1)[0]), want);
+            assert_eq!(w.out.sync.clamp_dispatches, 1);
+        });
     }
 }

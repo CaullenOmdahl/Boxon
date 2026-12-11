@@ -677,10 +677,7 @@ impl VulkanBackend {
                     }
                     if !clamps.is_empty() {
                         self.vk.cmd_bind_pipeline(pro, vk::PipelineBindPoint::COMPUTE, self.pipes.clamp.0);
-                        for pc in &clamps {
-                            self.vk.cmd_push_constants(pro, self.pipes.clamp.1, vk::ShaderStageFlags::COMPUTE, 0, pc);
-                            self.vk.cmd_dispatch(pro, 1, 1, 1);
-                        }
+                        self.emit_clamps(pro, &clamps);
                         self.sync.since.0 |= vk::PipelineStageFlags2::COMPUTE_SHADER;
                         self.sync.since.1 |= vk::AccessFlags2::SHADER_WRITE;
                     }
@@ -830,44 +827,14 @@ impl VulkanBackend {
 
     /// Ends the open clamp prologue (at a barrier point or the list's end): one barrier makes its
     /// clamps' writes visible to the indirect reads of the epoch's ops.
+    /// The epoch's clamps are one dispatch (`emit_clamps`, `clampbatch.rs`, O42). This recorder keeps
+    /// the prologue command buffer: a real command buffer cannot be patched after later ops follow it,
+    /// so the body-recorded clamp site of `live/execworker.rs` is not available here.
     pub(crate) fn close_clamps(&mut self) {
         let Some(pro) = self.sync.clamp_pro.take() else { return };
-        let n = self.sync.epoch_clamps.len();
-        if n == 1 {
-            unsafe {
-                self.vk.cmd_push_constants(pro, self.pipes.clamp.1, vk::ShaderStageFlags::COMPUTE, 0, &self.sync.epoch_clamps[0]);
-                self.vk.cmd_dispatch(pro, 1, 1, 1);
-            }
-        } else if n > 1 {
-            if n as u64 <= crate::SCRATCH_SLOTS {
-                if let Some(s) = self.pipes.scratch.as_ref() {
-                    let mut head = self.pipes.clamp_tags.job_head;
-                    if head + n as u64 > crate::SCRATCH_SLOTS {
-                        head = 0;
-                    }
-                    let byte_off = (crate::SCRATCH_SLOTS + head) * 32;
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(self.sync.epoch_clamps.as_ptr().cast::<u8>(), s.ptr.add(byte_off as usize), n * 32);
-                    }
-                    self.pipes.clamp_tags.job_head = head + n as u64;
-                    let mut pc = [0u8; 32];
-                    pc[..8].copy_from_slice(&(s.addr + byte_off).to_le_bytes());
-                    pc[16..20].copy_from_slice(&32u32.to_le_bytes());
-                    pc[20..24].copy_from_slice(&(n as u32).to_le_bytes());
-                    unsafe {
-                        self.vk.cmd_push_constants(pro, self.pipes.clamp.1, vk::ShaderStageFlags::COMPUTE, 0, &pc);
-                        self.vk.cmd_dispatch(pro, (n as u32).div_ceil(64), 1, 1);
-                    }
-                }
-            } else {
-                for pc in &self.sync.epoch_clamps {
-                    unsafe {
-                        self.vk.cmd_push_constants(pro, self.pipes.clamp.1, vk::ShaderStageFlags::COMPUTE, 0, pc);
-                        self.vk.cmd_dispatch(pro, 1, 1, 1);
-                    }
-                }
-            }
-        }
+        let clamps = std::mem::take(&mut self.sync.epoch_clamps);
+        self.emit_clamps(pro, &clamps);
+        self.sync.epoch_clamps = clamps;
         self.sync.epoch_clamps.clear();
         self.sync.pro_root_uavs.clear();
         self.clamp_barrier(pro);
@@ -876,6 +843,43 @@ impl VulkanBackend {
         }
         self.mark_gen(pro, "end", self.sync.clamp_pro_gen);
         self.vk.end(pro);
+    }
+
+    /// Records the clamp dispatch of `records` into `pro` (the clamp pipeline bound): one record as its
+    /// own push constants, two or more as one table dispatch of `ceil(n / 64)` groups
+    /// (`clampbatch.rs`, O42; `close_epoch`'s staged mode ran one `Dispatch(1, 1, 1)` a record
+    /// before). Without a scratch buffer to stage a table in, or past the clamp ring, one dispatch a
+    /// record as before.
+    pub(crate) fn emit_clamps(&mut self, pro: vk::CommandBuffer, records: &[[u8; 32]]) {
+        let mut head = self.pipes.clamp_tags.job_head;
+        if head + records.len() as u64 > crate::SCRATCH_SLOTS {
+            head = 0;
+        }
+        let dst = self.pipes.scratch.as_ref().map(|s| crate::clampbatch::TableDst { ptr: s.ptr, addr: s.addr, head });
+        // SAFETY: `scratch` maps the clamp ring; `head` was wrapped so the table fits it.
+        let plan = unsafe { crate::clampbatch::stage(records, dst) };
+        let Some(plan) = plan else { return };
+        let push = |me: &Self, pc: &[u8; 32]| unsafe { me.vk.cmd_push_constants(pro, me.pipes.clamp.1, vk::ShaderStageFlags::COMPUTE, 0, pc) };
+        unsafe {
+            match &plan {
+                crate::clampbatch::Plan::One(pc) => {
+                    push(self, pc);
+                    self.vk.cmd_dispatch(pro, 1, 1, 1);
+                }
+                crate::clampbatch::Plan::Table { push: pc, n } => {
+                    self.pipes.clamp_tags.job_head = head + u64::from(*n);
+                    push(self, pc);
+                    self.vk.cmd_dispatch(pro, crate::clampbatch::groups(*n as usize), 1, 1);
+                }
+                crate::clampbatch::Plan::Each(_) => {
+                    for pc in records {
+                        push(self, pc);
+                        self.vk.cmd_dispatch(pro, 1, 1, 1);
+                    }
+                }
+            }
+        }
+        self.sync.sync_stats.clamp_dispatches += plan.dispatches() as u64;
     }
 
     /// Clamp writes (compute) before indirect argument reads.
