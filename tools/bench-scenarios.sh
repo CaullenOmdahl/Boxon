@@ -40,7 +40,7 @@ GPUPROF=0
 NO_EARLY_EXIT=0
 KEEP_WINESERVER=1
 RELEASE=0
-RELEASE_MAX_LOAD="${BOXON_RELEASE_MAX_LOAD:-2.0}"
+RELEASE_MAX_BUSY="${BOXON_RELEASE_MAX_BUSY:-10}"
 TESTING_FLAGS=()
 DISPLAY_INDEX=""
 GAMESCOPE_BACKEND=""
@@ -70,7 +70,8 @@ Usage: $0 [options]
   --quick              Disable Portwatch defaults (40s world, all frames, allow cold PSO)
   --release            Release-gate sweep (docs/release-benchmark-policy.md): 80 s world, 600-frame window,
                        strict PSO, --bake-pipelines, full --world-secs (no early exit), a fresh wineserver per run,
-                       an idle machine (1-min load <= BOXON_RELEASE_MAX_LOAD, default 2.0). Refuses the testing
+                       an idle machine (CPU and GPU busy <= BOXON_RELEASE_MAX_BUSY %, default 10, over a 5 s
+                       sample; not the load average, which still carries the previous run). Refuses the testing
                        flags (--stage1, --quick, --allow-cold-pso, --skip-warm, --no-shot, --gpuprof, --window-frames,
                        --world-secs < 80). Without --release a sweep is a testing run: results.md says so.
   --stage1             Fast 1-run T2 kill-switch probe (outside, series-x, 300 settled frames, early exit, --no-shot)
@@ -157,14 +158,23 @@ if [[ "$RELEASE" -eq 1 ]]; then
   WINDOW_FRAMES=600; STRICT_PSO=1; PORTWATCH=1; BAKE_PIPELINES=1
   NO_EARLY_EXIT=1; KEEP_WINESERVER=0
   [[ "$WORLD_SECS_SET" -eq 0 ]] && WORLD_SECS=80
-  LOAD1="$(cut -d' ' -f1 /proc/loadavg)"
-  if ! awk -v l="$LOAD1" -v m="$RELEASE_MAX_LOAD" 'BEGIN { exit !(l <= m) }'; then
-    echo "[bench-scenarios] ERROR: --release needs an idle machine: 1-min load $LOAD1 > $RELEASE_MAX_LOAD (BOXON_RELEASE_MAX_LOAD)." >&2
+  # Busy now, sampled: the load average would still count a run that just ended.
+  read -r _ u1 n1 s1 i1 w1 q1 sq1 st1 _ < /proc/stat
+  sleep 5
+  read -r _ u2 n2 s2 i2 w2 q2 sq2 st2 _ < /proc/stat
+  T=$(( (u2+n2+s2+i2+w2+q2+sq2+st2) - (u1+n1+s1+i1+w1+q1+sq1+st1) ))
+  CPU_BUSY=$(( T > 0 ? 100 * (T - (i2 + w2 - i1 - w1)) / T : 0 ))
+  GPU_BUSY=0
+  for g in /sys/class/drm/card*/device/gpu_busy_percent; do
+    [[ -r "$g" ]] && v="$(cat "$g")" && (( v > GPU_BUSY )) && GPU_BUSY="$v"
+  done
+  if (( CPU_BUSY > RELEASE_MAX_BUSY || GPU_BUSY > RELEASE_MAX_BUSY )); then
+    echo "[bench-scenarios] ERROR: --release needs an idle machine: CPU ${CPU_BUSY}% / GPU ${GPU_BUSY}% busy > ${RELEASE_MAX_BUSY}% (BOXON_RELEASE_MAX_BUSY)." >&2
     echo "[bench-scenarios] Busy processes:" >&2
     ps -eo pcpu,pid,comm --sort=-pcpu | sed -n '2,6p' >&2
     exit 2
   fi
-  echo "[bench-scenarios] release-gate sweep: world ${WORLD_SECS}s, window ${WINDOW_FRAMES} frames, strict PSO, baked pipelines, no early exit, fresh wineserver per run, load $LOAD1"
+  echo "[bench-scenarios] release-gate sweep: world ${WORLD_SECS}s, window ${WINDOW_FRAMES} frames, strict PSO, baked pipelines, no early exit, fresh wineserver per run, idle (CPU ${CPU_BUSY}%, GPU ${GPU_BUSY}%)"
 fi
 MODE_LINE="testing"
 [[ "$RELEASE" -eq 1 ]] && MODE_LINE="release-gate"
