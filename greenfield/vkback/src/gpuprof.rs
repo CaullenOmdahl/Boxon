@@ -10,9 +10,13 @@
 //!   `BOTTOM_OF_PIPE` timestamps only at pass/command-buffer boundaries, collapsing consecutive
 //!   draws/dispatches inside a pass while tracking op counts and top pipelines without GPU stall.
 //!
-//! Both modes also report the render-pass split census ([`passsplit`], `#265`).
+//! Both modes also report the render-pass split census ([`passsplit`], `#265`) and the setup command
+//! buffers' time by kind ([`setupsplit`]).
 
 mod passsplit;
+mod setupsplit;
+
+pub(crate) use setupsplit::{is_setup_class, SETUP_BLAS, SETUP_FILLS, SETUP_OTHER, SETUP_TLAS, SETUP_UPLOADS};
 
 use crate::fx::{FxNew, HashMap};
 use std::collections::BTreeMap;
@@ -232,9 +236,6 @@ impl ProfTags {
     }
 }
 
-/// Op class of the setup command buffers' spans (`record_setup`, the taped fill chunks).
-pub(crate) const SETUP_CLASS: &str = "setup: fills, uploads, RT builds";
-
 /// The span generation of the next setup command buffer after `last`. The top bit keeps these
 /// apart from `SyncState::cb_gen`, which must not move while a list is being recorded (`#258`).
 pub(crate) fn next_setup_gen(last: u64) -> u64 {
@@ -422,7 +423,7 @@ impl VulkanBackend {
             let (pipe, list, pass) = self.mark_tags[i];
             let l = by_list.entry(list).or_insert((0.0, 0));
             // A setup buffer is submitted ahead of the lists, whichever was recording when it opened.
-            if a.1 != SETUP_CLASS {
+            if !is_setup_class(a.1) {
                 l.0 += us;
             }
             if a.1.starts_with("op: ") {
@@ -537,6 +538,7 @@ impl VulkanBackend {
         ));
         let list_us: HashMap<u32, f64> = by_list.iter().map(|(&l, &(us, _))| (l, us)).collect();
         out.extend(self.prof_tags.census.queues.report(&list_us, n >= MK_CAP as usize));
+        out.extend(setupsplit::report(|label| by_class.get(label).copied().unwrap_or((0.0, 0))));
         let mut cl: Vec<_> = by_class.into_iter().collect();
         cl.sort_by(|a, b| b.1 .0.total_cmp(&a.1 .0));
         for (k, (us, c)) in cl {
@@ -680,7 +682,7 @@ mod tests {
         let second = next_setup_gen(first);
         assert!(first > u64::from(u32::MAX) && second == first + 1);
         // A setup buffer opened while list buffer 7 is recording, submitted ahead of it.
-        let marks = [(0, "op: dispatch", 7), (1, SETUP_CLASS, first), (2, "end", first), (3, "end", 7), (4, "end", second)];
+        let marks = [(0, "op: dispatch", 7), (1, SETUP_OTHER, first), (2, "end", first), (3, "end", 7), (4, "end", second)];
         let mut pairs = span_pairs(&marks);
         pairs.sort_unstable();
         // The lone "end" of a setup buffer opened before the profiled frame pairs with nothing.

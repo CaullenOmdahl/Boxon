@@ -951,7 +951,7 @@ impl crate::VulkanBackend {
         let t0 = crate::tick::Tick::now();
         self.note(why, || format!("serial {s}"));
         if s > self.sync.serial {
-            let _ = self.record_setup(|_, _| {});
+            let _ = self.open_setup();
             self.flush_setup();
         }
         let (sems, vals) = ([self.timeline], [s]);
@@ -978,7 +978,7 @@ impl crate::VulkanBackend {
         if self.live {
             let b_ready = self.sync.serial + 1;
             self.res.arena.made_unready(image, self.sync.last_draw_serial, b_ready);
-            let _ = self.record_setup(|_, _| {});
+            let _ = self.open_setup();
         }
         Ok(mem)
     }
@@ -1201,7 +1201,7 @@ impl crate::VulkanBackend {
                     } else {
                         self.res.arena.made_unready(image, self.sync.last_draw_serial, b_ready);
                         if b_ready > self.sync.serial {
-                            let _ = self.record_setup(|_, _| {});
+                            let _ = self.open_setup();
                         }
                     }
                     return Some((m, off, piece));

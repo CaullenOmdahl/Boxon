@@ -355,7 +355,7 @@ impl VulkanBackend {
             {
                 update_info = update_info.scratch_data(vk::DeviceOrHostAddressKHR { device_address: scratch_addr });
                 let need_war = !self.rtas.live.blas_update_war_guarded;
-                if self.record_setup(|d, cb| unsafe {
+                if self.record_setup(crate::gpuprof::SETUP_BLAS, |d, cb| unsafe {
                     if need_war || scratch_wrapped {
                         let mut barriers = Vec::with_capacity(2);
                         if need_war {
@@ -475,7 +475,7 @@ impl VulkanBackend {
         } else {
             None
         };
-        if self.record_setup(|d, cb| unsafe {
+        if self.record_setup(crate::gpuprof::SETUP_BLAS, |d, cb| unsafe {
             if scratch_wrapped {
                 let b = [crate::rtas::scratch_uav_barrier()];
                 d.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&b));
@@ -536,7 +536,7 @@ impl VulkanBackend {
             return;
         }
         let runs = coalesce_prop_write_runs(&writes);
-        if self.record_setup(|d, cb| unsafe {
+        if self.record_setup(crate::gpuprof::SETUP_BLAS, |d, cb| unsafe {
             let b = [crate::rtas::scratch_uav_barrier()];
             d.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&b));
             for (first_q, accels) in &runs {
@@ -632,7 +632,7 @@ impl VulkanBackend {
         }
 
         if !batch.is_empty() {
-            let copy_ok = self.record_setup(|d, cb| unsafe {
+            let copy_ok = self.record_setup(crate::gpuprof::SETUP_BLAS, |d, cb| unsafe {
                 for &(ref p, compact_accel, ..) in &batch {
                     let copy_info = vk::CopyAccelerationStructureInfoKHR::default()
                         .src(p.orig_accel)
@@ -913,7 +913,7 @@ impl VulkanBackend {
         self.flush_blas_prop_writes();
         let blas_or_scratch_barrier = self.rtas.live.blas_builds_pending_barrier || scratch_wrapped;
         let need_pre_barrier = blas_or_scratch_barrier || reused_tlas_slot;
-        if self.record_setup(|d, cb| unsafe {
+        if self.record_setup(crate::gpuprof::SETUP_TLAS, |d, cb| unsafe {
             if need_pre_barrier {
                 let mut barriers = Vec::with_capacity(2);
                 if blas_or_scratch_barrier {

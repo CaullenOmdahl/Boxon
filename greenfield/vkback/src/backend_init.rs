@@ -198,6 +198,7 @@ impl VulkanBackend {
                     setup: None,
                     setup_ops: 0,
                     setup_gen: 0,
+                    setup_kind: "",
                     setup_temps: vec![],
                     setup_fills: vec![],
                     setup_bytes: 0,
@@ -490,11 +491,13 @@ impl VulkanBackend {
                 Ok(cb) => {
                     self.sync.setup = Some(cb);
                     self.sync.setup_ops = 0;
+                    self.setup_span_open(cb, crate::gpuprof::SETUP_OTHER);
                     cb
                 }
                 Err(_) => return,
             },
         };
+        self.setup_span(cb, crate::gpuprof::SETUP_OTHER);
         self.pre_op_inner(cb);
         self.sync.setup_ops += 1;
     }
@@ -556,9 +559,19 @@ impl VulkanBackend {
     }
 
     /// Records setup work (image init, uploads, GPU fills): live, into the setup command buffer
-    /// that goes ahead of the next batch, with a full barrier between pieces; otherwise one
-    /// submission, waited for, as before.
-    pub(crate) fn record_setup(&mut self, f: impl FnOnce(&Dev, vk::CommandBuffer)) -> Result<(), String> {
+    /// that goes ahead of the next batch, with a full barrier before the first piece; otherwise one
+    /// submission, waited for, as before. `kind` is a `gpuprof::SETUP_*` class (the profile's split).
+    pub(crate) fn record_setup(&mut self, kind: &'static str, f: impl FnOnce(&Dev, vk::CommandBuffer)) -> Result<(), String> {
+        self.record_setup_piece(Some(kind), f)
+    }
+
+    /// [`Self::record_setup`] with nothing to record: makes sure a setup buffer is open, so a
+    /// submission goes ahead of the next batch.
+    pub(crate) fn open_setup(&mut self) -> Result<(), String> {
+        self.record_setup_piece(None, |_, _| {})
+    }
+
+    fn record_setup_piece(&mut self, kind: Option<&'static str>, f: impl FnOnce(&Dev, vk::CommandBuffer)) -> Result<(), String> {
         if !self.live {
             return self.one_shot_timed(|cb| f(&self.d, cb));
         }
@@ -573,11 +586,7 @@ impl VulkanBackend {
                 self.pf("rec:  setup command buffer allocated and begun", ta);
                 self.sync.setup = Some(cb);
                 self.sync.setup_ops = 0;
-                // INVARIANT (#258): each batched setup buffer is stamped, or `gpuprof` reports its
-                // GPU time (fills, uploads, RT builds) as `inter_cb_gap`. Async compute fills and
-                // `one_shot` submits are not stamped.
-                self.sync.setup_gen = crate::gpuprof::next_setup_gen(self.sync.setup_gen);
-                self.mark_gen(cb, crate::gpuprof::SETUP_CLASS, self.sync.setup_gen);
+                self.setup_span_open(cb, kind.unwrap_or(crate::gpuprof::SETUP_OTHER));
                 cb
             },
         };
@@ -586,6 +595,9 @@ impl VulkanBackend {
         // fill covers), so no barrier between them; the fills' phases have theirs (`take_setup`).
         if self.sync.setup_ops == 0 {
             self.barrier_all(cb);
+        }
+        if let Some(kind) = kind {
+            self.setup_span(cb, kind);
         }
         f(&self.d, cb);
         self.sync.setup_ops += 1;
@@ -955,7 +967,7 @@ impl VulkanBackend {
             self.fail("host.bin footprint format unmapped", || format!("{f}"));
         }
         let (sb, image) = (st.buf, img.image);
-        let r = self.record_setup(|d, cb| unsafe {
+        let r = self.record_setup(crate::gpuprof::SETUP_UPLOADS, |d, cb| unsafe {
             d.dev.cmd_copy_buffer_to_image(cb, sb, image, vk::ImageLayout::GENERAL, &regions);
         });
         self.release_temp(st);

@@ -163,7 +163,7 @@ impl VulkanBackend {
                 }
                 let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(vk::REMAINING_MIP_LEVELS).layer_count(vk::REMAINING_ARRAY_LAYERS);
                 // To GENERAL; given the depth texture at the next list start.
-                let _ = self.record_setup(|dv, cb| {
+                let _ = self.record_setup(crate::gpuprof::SETUP_OTHER, |dv, cb| {
                     let b = vk::ImageMemoryBarrier::default().image(image).old_layout(vk::ImageLayout::UNDEFINED).new_layout(vk::ImageLayout::GENERAL).dst_access_mask(vk::AccessFlags::MEMORY_WRITE).subresource_range(range);
                     dv.dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[], &[], &[b]);
                 });

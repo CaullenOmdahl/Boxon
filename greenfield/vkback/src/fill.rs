@@ -370,7 +370,7 @@ impl VulkanBackend {
                         self.flush_pending_img_barriers()?;
                         let (image, fmt) = (img.image, img.fmt);
                         let range = vk::ImageSubresourceRange::default().aspect_mask(aspect_of(fmt, true)).level_count((from - img.base).min(img.mips)).layer_count(vk::REMAINING_ARRAY_LAYERS);
-                        self.record_setup(|d, cb| unsafe { d.dev.cmd_clear_color_image(cb, image, vk::ImageLayout::GENERAL, &vk::ClearColorValue::default(), &[range]) })?;
+                        self.record_setup(crate::gpuprof::SETUP_OTHER, |d, cb| unsafe { d.dev.cmd_clear_color_image(cb, image, vk::ImageLayout::GENERAL, &vk::ClearColorValue::default(), &[range]) })?;
                     }
                     let mut temps = vec![];
                     let mut rec = vec![];
@@ -952,7 +952,7 @@ impl VulkanBackend {
             // is sent once it holds `VKB_SETUP_MB` (64) of fills or 256 of them, so no GPU job
             // runs for seconds (the ring timeouts of live4 w4/w5 followed 256 MB setup jobs).
             if !(self.sync.submitter.is_some() && self.sync.batch && self.vk.taping(true)) {
-                self.record_setup(|_, _| {})?;
+                self.open_setup()?;
             }
             self.sync.setup_bytes += work.iter().map(|w| w.bytes).sum::<u64>();
             self.sync.setup_fills.extend(work);
@@ -1047,8 +1047,9 @@ impl VulkanBackend {
     /// Replay: the fills as one submission, waited for.
     pub(crate) fn record_fill_phases_now(&mut self, work: &[FillWork]) -> Result<(), String> {
         self.flush_pending_img_barriers()?;
-        self.record_setup(|_, _| {})?;
+        self.open_setup()?;
         let Some(cb) = self.sync.setup else { return Err("no setup command buffer".into()) };
+        self.setup_span(cb, crate::gpuprof::SETUP_FILLS);
         self.record_fill_phases(cb, work);
         Ok(())
     }
@@ -1115,7 +1116,7 @@ impl VulkanBackend {
             .collect();
         let (sb, image) = (sbuf, img.image);
         self.flush_pending_img_barriers()?;
-        let r = self.record_setup(|d, cb| unsafe {
+        let r = self.record_setup(crate::gpuprof::SETUP_UPLOADS, |d, cb| unsafe {
             d.dev.cmd_copy_buffer_to_image(cb, sb, image, vk::ImageLayout::GENERAL, &regions);
         });
         if let Some(st) = own {

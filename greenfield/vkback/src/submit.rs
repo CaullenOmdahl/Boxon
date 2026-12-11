@@ -72,10 +72,11 @@ impl VulkanBackend {
         let taped = self.sync.submitter.is_some() && self.sync.batch && self.vk.taping(true);
         let mut out = vec![];
         if !fills.is_empty() && !taped && self.sync.setup.is_none() {
-            self.record_setup(|_, _| {}).ok()?;
+            self.open_setup().ok()?;
         }
         if let Some(cb) = self.sync.setup.take() {
             if !fills.is_empty() && !taped {
+                self.setup_span(cb, crate::gpuprof::SETUP_FILLS);
                 let q = self.fill_clock_start(cb);
                 self.record_fill_phases(cb, &fills);
                 if let Some(q) = q {
@@ -83,7 +84,7 @@ impl VulkanBackend {
                 }
             }
             self.barrier_all(cb);
-            // INVARIANT (#258): closes the setup span `record_setup` opened.
+            // INVARIANT (#258): closes the setup buffer's last span (`gpuprof/setupsplit.rs`).
             self.mark_gen(cb, "end", self.sync.setup_gen);
             unsafe { self.d.dev.end_command_buffer(cb) }.ok()?;
             self.rtas.live.on_setup_flushed();
@@ -100,7 +101,7 @@ impl VulkanBackend {
                 let fcb = self.vk.store.open();
                 // INVARIANT (#258): a taped fill chunk is a command buffer of its own: its own span.
                 self.sync.setup_gen = crate::gpuprof::next_setup_gen(self.sync.setup_gen);
-                self.mark_gen(fcb, crate::gpuprof::SETUP_CLASS, self.sync.setup_gen);
+                self.mark_gen(fcb, crate::gpuprof::SETUP_FILLS, self.sync.setup_gen);
                 let q = self.fill_clock_start(fcb);
                 self.record_fill_phases(fcb, chunk);
                 if let Some(q) = q {

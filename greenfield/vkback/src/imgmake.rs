@@ -283,7 +283,7 @@ impl VulkanBackend {
             if live || host_transfer {
                 self.res.texw.queue_img_barrier(image, range);
             } else {
-                self.record_setup(|d, cb| {
+                self.record_setup(crate::gpuprof::SETUP_OTHER, |d, cb| {
                     let b = img_init_barrier(image, range);
                     let dep = vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&b));
                     d.dev.cmd_pipeline_barrier2(cb, &dep);
@@ -302,7 +302,7 @@ impl VulkanBackend {
             if live && !self.tex_filled(id) {
                 self.res.texw.queue_img_clear(image, range, is_depth);
             } else if !live && host_transfer && self.res.texw.cancel_img_barrier(image) {
-                self.record_setup(|d, cb| {
+                self.record_setup(crate::gpuprof::SETUP_OTHER, |d, cb| {
                     let b = img_init_barrier(image, range);
                     let dep = vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&b));
                     d.dev.cmd_pipeline_barrier2(cb, &dep);
@@ -417,7 +417,7 @@ impl VulkanBackend {
         let barriers: Vec<vk::ImageMemoryBarrier2<'_>> = pending.into_iter().map(|(image, range)| img_init_barrier(image, range)).collect();
         let clear_color = vk::ClearColorValue::default();
         let clear_depth = vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 };
-        self.record_setup(|d, cb| unsafe {
+        self.record_setup(crate::gpuprof::SETUP_OTHER, |d, cb| unsafe {
             if !barriers.is_empty() {
                 let dep = vk::DependencyInfo::default().image_memory_barriers(&barriers);
                 d.dev.cmd_pipeline_barrier2(cb, &dep);
@@ -492,7 +492,7 @@ impl VulkanBackend {
                 return Ok(None);
             }
             // PREINITIALIZED -> GENERAL keeps the contents (the title's).
-            self.record_setup(|d, cb| {
+            self.record_setup(crate::gpuprof::SETUP_OTHER, |d, cb| {
                 let b = vk::ImageMemoryBarrier::default()
                     .image(image)
                     .old_layout(vk::ImageLayout::PREINITIALIZED)
@@ -670,7 +670,7 @@ impl VulkanBackend {
                 );
             }
             let old_handle = old_img.image;
-            let copy_ok = self.record_setup(|d, cb| unsafe {
+            let copy_ok = self.record_setup(crate::gpuprof::SETUP_OTHER, |d, cb| unsafe {
                 let pre = [
                     vk::ImageMemoryBarrier2::default()
                         .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)

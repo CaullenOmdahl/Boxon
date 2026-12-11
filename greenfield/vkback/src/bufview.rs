@@ -73,7 +73,7 @@ impl VulkanBackend {
         let dbuf = self.desc.dbuf0.buf;
         let st = self.desc.strides.as_ref().map(|b| b.buf);
         let stride_word = if tlas_addr != 0 { fmt::VIEW_AS } else { 0u32 };
-        let _ = self.record_setup(|d, cb| unsafe {
+        let _ = self.record_setup(crate::gpuprof::SETUP_OTHER, |d, cb| unsafe {
             for &index in slots {
                 if index < cnt {
                     let off = boff + u64::from(index) * dsz;
