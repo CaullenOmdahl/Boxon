@@ -35,6 +35,7 @@ FAST=0
 SKIP_WARM=0
 BAKE_PIPELINES=0
 NO_TEXCHECK=1
+NO_SHOT=0
 GPUPROF=0
 NO_EARLY_EXIT=0
 KEEP_WINESERVER=1
@@ -64,7 +65,8 @@ Usage: $0 [options]
   --window-frames N    Steady frame window for percentiles (default: 600, 0 = all settled)
   --allow-cold-pso     Warn instead of failing on shader translations (overrides Portwatch strict PSO)
   --quick              Disable Portwatch defaults (40s world, all frames, allow cold PSO)
-  --stage1             Fast 1-run T2 kill-switch probe (outside, series-x, 300 settled frames, early exit)
+  --stage1             Fast 1-run T2 kill-switch probe (outside, series-x, 300 settled frames, early exit, --no-shot)
+  --no-shot            Skip screenshot capture & shot-presence gate in smoke-gate.sh
   --no-early-exit      Wait full --world-secs even after --window-frames settled frames are captured
   --no-keep-wineserver Kill wineserver after every individual run instead of once at sweep end
   --no-build           Skip rebuilding libvkback_unix.so
@@ -111,8 +113,10 @@ while [[ $# -gt 0 ]]; do
       [[ -z "$PRESETS" ]] && PRESETS="series-x"
       [[ "$WINDOW_FRAMES_SET" -eq 0 ]] && WINDOW_FRAMES="300"
       NO_TEXCHECK=1
+      NO_SHOT=1
       shift
       ;;
+    --no-shot) NO_SHOT=1; shift ;;
     --no-early-exit) NO_EARLY_EXIT=1; shift ;;
     --no-keep-wineserver) KEEP_WINESERVER=0; shift ;;
     --no-build) NO_BUILD=1; shift ;;
@@ -276,6 +280,7 @@ while IFS='|' read -r S_NAME P_NAME S_DATA_DIR S_SLOT S_INPUT S_WORLD S_SETTLE; 
   [[ -n "$CONSOLE_PROFILE" ]] && CMD+=(--console "$CONSOLE_PROFILE")
   [[ "$RT_OFF" -eq 1 ]] && CMD+=(--rt-off)
   [[ "$NO_TEXCHECK" -eq 1 ]] && CMD+=(--no-texcheck)
+  [[ "$NO_SHOT" -eq 1 ]] && CMD+=(--no-shot)
   [[ "$GPUPROF" -eq 1 ]] && CMD+=(--gpuprof)
   [[ "$NO_EARLY_EXIT" -eq 1 ]] && CMD+=(--no-early-exit)
   [[ "$SWEEP_KEEP_WS" -eq 1 ]] && CMD+=(--keep-wineserver)

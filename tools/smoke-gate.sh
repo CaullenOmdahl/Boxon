@@ -12,6 +12,7 @@ SETTLE_SECS=3
 SETTLE_SECS_SET=0
 TEXCHECK_LIMIT=64
 NO_TEXCHECK=0
+NO_SHOT=0
 GPUPROF=0
 MAX_TEXCHECK_DIFF=""
 GOLDEN_PNG=""
@@ -82,6 +83,7 @@ Usage: $0 [options]
   --input-replay PATH      Custom BOXON_INPUT_REPLAY JSONL file (gated at settle-secs)
   --texcheck-limit N       Max textures for shot.texcheck (default: 64, 0 = all)
   --no-texcheck            Skip shot.texcheck (faster visual/bisect runs)
+  --no-shot                Skip screenshot capture & shot-presence gate (for pure perf/gpuprof runs)
   --gpuprof                Capture one serialized shot.gpuprof pass/pipeline report after settle
   --max-texcheck-diff N    Fail if non-dirty texcheck differ count exceeds N
   --golden PATH            Reference PNG for automated mean-abs-diff check
@@ -126,6 +128,7 @@ while [[ $# -gt 0 ]]; do
     --input-replay) INPUT_REPLAY_PATH="$2"; shift 2 ;;
     --texcheck-limit) TEXCHECK_LIMIT="$2"; shift 2 ;;
     --no-texcheck) NO_TEXCHECK=1; shift ;;
+    --no-shot) NO_SHOT=1; shift ;;
     --gpuprof) GPUPROF=1; shift ;;
     --max-texcheck-diff) MAX_TEXCHECK_DIFF="$2"; shift 2 ;;
     --golden) GOLDEN_PNG="$2"; shift 2 ;;
@@ -594,11 +597,16 @@ while kill -0 "\$PID" 2>/dev/null; do
           sleep 0.25
         done
       fi
-      request_shot
-      SHOT_DONE=1
-      echo "[smoke-gate] Requested screenshot at world+\${WORLD_ELAPSED}s"
+      if [[ "${NO_SHOT}" -eq 1 ]]; then
+        SHOT_DONE=1
+        echo "[smoke-gate] Skipping screenshot (--no-shot) at world+\${WORLD_ELAPSED}s"
+      else
+        request_shot
+        SHOT_DONE=1
+        echo "[smoke-gate] Requested screenshot at world+\${WORLD_ELAPSED}s"
+      fi
       if [[ "${NO_TEXCHECK}" -eq 1 ]]; then
-        echo "[smoke-gate] Screenshot captured (--no-texcheck), stopping cleanly"
+        echo "[smoke-gate] Capture complete (--no-texcheck), stopping cleanly"
         break
       fi
       touch "$LIVE_DIR/shot.texcheck"
@@ -663,16 +671,16 @@ for ppm in "$OUT_DIR"/shot-*.ppm; do
   fi
 done
 
-python3 - "$OUT_DIR" "$NO_TEXCHECK" "$MAX_TEXCHECK_DIFF" "$GOLDEN_PNG" "$MAX_DIFF" \
+python3 - "$OUT_DIR" "$NO_TEXCHECK" "$NO_SHOT" "$MAX_TEXCHECK_DIFF" "$GOLDEN_PNG" "$MAX_DIFF" \
   "$OUTPUT_RES" "$RENDER_SCALE" "$CONSOLE_PROFILE" "$FPS_LIMIT" "$RT_BOOL" \
   "${SAVE_SLOT:-}" "$INPUT_ACTION" "$WORLD_SECS" "$PRESET" "$WINDOW_FRAMES" "$STRICT_PSO" "$MINI_HUD" <<'PY'
 import csv, glob, json, math, os, re, statistics, sys
 
 (
-    out_dir, no_texcheck, max_tc_diff_s, golden_png, max_diff_s,
+    out_dir, no_texcheck, no_shot, max_tc_diff_s, golden_png, max_diff_s,
     output_res, render_scale, console_profile, fps_limit, rt_bool,
     save_slot, input_action, world_secs, preset, window_frames_s, strict_pso, mini_hud
-) = sys.argv[1:18]
+) = sys.argv[1:19]
 window_frames = int(window_frames_s)
 
 vk_log = os.path.join(out_dir, "vk.log")
@@ -808,7 +816,7 @@ if fault_hits:
     for h in fault_hits[:5]:
         print(f"  {h}", file=sys.stderr)
     failed = True
-if not (pngs or ppms):
+if no_shot == "0" and not (pngs or ppms):
     print("[smoke-gate] FAIL: no screenshot captured", file=sys.stderr)
     failed = True
 if no_texcheck == "0" and not any("textures shown" in t for t in texcheck_lines):
