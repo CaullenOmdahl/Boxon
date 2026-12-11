@@ -86,8 +86,13 @@ the resulting PNG (`/tmp/boxon-smoke-gate/shot-1.png`) via `read_file`.
   2026-11-29 (`crates/boxon-gpu-vk/src/record.rs`); do not assume `events.bin`
   captures exist unless explicitly created with a compatible capture tool.
 
-## 3. Benchmark Window Discipline
+## 3. Fast 2-Stage A/B Funnel & Benchmark Window Discipline
 
+- **Avoid full sweeps during triage:** Use a 2-stage funnel to cut iteration time 3–5×:
+  1. **Stage 1 (fast T2 kill-switch, ~90–120 s):** Run 1× `outside` with `./tools/bench-scenarios.sh --stage1 --no-build` (`series-x`, `300` settled frames with automatic frame-count early exit) — or `--world-secs 25 --window-frames 0` for cutscene-only streaming fixes — and check target counters (`vk.log` / `gpuprof`). For shader work, gate with offline `vk-xlcost` (`<2 s`) before any live run. If the kill switch fails to move, stop immediately.
+  2. **Stage 2 (statistical confirm):** Only run `n=3..6` interleaved runs once Stage 1 shows a real signal. `smoke-gate.sh` automatically exits early once `WINDOW_FRAMES + 15` settled frames are captured (pass `--no-early-exit` to force full `--world-secs`), and `bench-scenarios.sh` reuses `wineserver` across multi-run sweeps (with guaranteed `wineserver -k` cleanup on exit).
+  3. **In-session hot-toggle A/B:** For knobs that reload live (`overlay.conf` / runtime toggles like `vrs_mode` or `quad_sample_fades`), boot once and alternate ON/OFF windows in the same session to eliminate ~95 s/run boot overhead and boot-to-boot RNG variance.
+- **Fast inner-loop CI:** Use `./tools/ci-local.sh --fast` during iteration (parallel Linux+Windows clippy + policy checks); run full `./tools/ci-local.sh` before merge.
 - An empty save storage directory (`cloudcache/` and `cloudpers/` empty) boots
   into an opening **real-time cutscene** for >60s with heavy streaming camera
   cuts (`13.8 GB` texture refills in 60s), not settled gameplay.
