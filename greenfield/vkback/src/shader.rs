@@ -13,6 +13,7 @@
 //! is committed. shaderdb.rs names the thread of every database access.
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use umem::derivatives::ComputeDerivatives;
 
 #[derive(Clone, Debug)]
 pub struct UserWord {
@@ -171,27 +172,6 @@ pub fn tools_fingerprint(translate_dir: &std::path::Path, probe: &std::path::Pat
     Some(h.finalize().to_hex()[..16].to_owned())
 }
 
-/// The shader cache's name for the tools and switches of this process: `tr-<key>`, the key
-/// being BLAKE3 (16 hex digits) of what `translate-dir --fingerprint` prints in this environment
-/// and of the two tool binaries (`tools_fingerprint`). Also: the tools' build, for the log. It
-/// names the translations database (`shaderdb::tr_path`: `<store>/db/tr-<key>.sqlite`); it named
-/// a folder of files until 2026-11-28, hence the function's name.
-///
-/// The one place that names it (rule 3): the live renderer (vkback-unix) and `vk-store
-/// warm` both call it, so a warmed cache is the one the run reads. translate-dir is a child that
-/// inherits this process's environment, and its `--fingerprint` is boxon-vkshader's
-/// `emit::translation_fingerprint()`: the translator's source hash, the value of every `BOXON_*`
-/// switch its source reads (collected by its build.rs), and the host's settings as translate-dir
-/// sets them (the early depth test, the wave and heap facts). So a switch added to the
-/// translator keys the cache without a change here. Until 2026-11-28 the name listed three
-/// switches by hand (`loop-<limit><-memflat0><-early1>-<build>`) while the translator read about
-/// twenty: a run with one of the others set filled the shared folder with its shaders and read
-/// the default arm's (audit A24; before that prewarm.py put translations under another loop limit
-/// than the name said, 435 of 2,589 world shaders differed, 2026-11-27).
-///
-/// `Err`: a tool cannot be read or translate-dir does not answer `--fingerprint` (a build from
-/// before it). There is no key to fall back on that would not share a folder between translators,
-/// so the callers refuse to start.
 /// Returns whether inline HW ray-query lifting should be enabled for `vkshader` (`hw_rt_enabled()`
 /// and not disabled via `BOXON_HW_RT_LIFT=0`).
 pub(crate) fn hw_rt_lift_wanted() -> bool {
@@ -225,7 +205,31 @@ pub(crate) fn apply_rt_env(cmd: &mut Command) {
     }
 }
 
-pub fn cache_folder(translate_dir: &Path, probe: &Path) -> Result<(String, String), String> {
+/// The shader cache's name for the tools and switches of this process: `tr-<key>`, the key
+/// being BLAKE3 (16 hex digits) of what `translate-dir --fingerprint` prints in this environment
+/// and of the two tool binaries (`tools_fingerprint`). Also: the tools' build, for the log. It
+/// names the translations database (`shaderdb::tr_path`: `<store>/db/tr-<key>.sqlite`); it named
+/// a folder of files until 2026-11-28, hence the function's name.
+///
+/// The one place that names it (rule 3): the live renderer (vkback-unix) and `vk-store
+/// warm` both call it, so a warmed cache is the one the run reads. translate-dir is a child that
+/// inherits this process's environment, and its `--fingerprint` is boxon-vkshader's
+/// `emit::translation_fingerprint()`: the translator's source hash, the value of every `BOXON_*`
+/// switch its source reads (collected by its build.rs), and the host's settings as translate-dir
+/// sets them (the early depth test, the wave and heap facts). So a switch added to the
+/// translator keys the cache without a change here. Until 2026-11-28 the name listed three
+/// switches by hand (`loop-<limit><-memflat0><-early1>-<build>`) while the translator read about
+/// twenty: a run with one of the others set filled the shared folder with its shaders and read
+/// the default arm's (audit A24; before that prewarm.py put translations under another loop limit
+/// than the name said, 435 of 2,589 world shaders differed, 2026-11-27).
+///
+/// `Err`: a tool cannot be read or translate-dir does not answer `--fingerprint` (a build from
+/// before it). There is no key to fall back on that would not share a folder between translators,
+/// so the callers refuse to start.
+///
+/// INVARIANT (#266): `host` (the GPU's compute-derivative support) changes what `dxil-probe`
+/// emits, so it is part of the key; a GPU with all of it adds nothing to the key.
+pub fn cache_folder(translate_dir: &Path, probe: &Path, host: ComputeDerivatives) -> Result<(String, String), String> {
     let build = tools_fingerprint(translate_dir, probe).ok_or_else(|| format!("{} or {} cannot be read", translate_dir.display(), probe.display()))?;
     let mut cmd = Command::new(translate_dir);
     cmd.arg("--fingerprint");
@@ -238,7 +242,38 @@ pub fn cache_folder(translate_dir: &Path, probe: &Path) -> Result<(String, Strin
     let mut h = blake3::Hasher::new();
     h.update(said.as_bytes());
     h.update(build.as_bytes());
+    for arg in derivative_args(host) {
+        h.update(arg.as_bytes());
+    }
     Ok((format!("tr-{}", &h.finalize().to_hex()[..16]), build))
+}
+
+/// The `dxil-probe` arguments for a GPU with `host` of `VK_KHR_compute_shader_derivatives`: none
+/// when it has what the probe emits (the linear group, in mesh and task shaders too).
+///
+/// INVARIANT (#266): every `dxil-probe` run of a renderer's translations passes these, and the
+/// device enables the extension from the same `umem::derivatives` query.
+pub fn derivative_args(host: ComputeDerivatives) -> &'static [&'static str] {
+    if !host.linear {
+        &["--no-compute-derivatives"]
+    } else if !host.mesh_task {
+        &["--no-mesh-derivatives"]
+    } else {
+        &[]
+    }
+}
+
+/// `host` for a tool that translates before it has a device: the GPU a run would open
+/// (`umem::derivatives::of_selected_gpu`, asked once). A machine where it cannot be asked (no
+/// usable GPU: no run either) translates for a GPU with all of it, and says so.
+pub fn selected_gpu_derivatives() -> ComputeDerivatives {
+    static HOST: std::sync::OnceLock<ComputeDerivatives> = std::sync::OnceLock::new();
+    *HOST.get_or_init(|| {
+        umem::derivatives::of_selected_gpu().unwrap_or_else(|e| {
+            eprintln!("vkback: compute derivatives: cannot ask the GPU ({e}); translating for one that has them");
+            ComputeDerivatives::ALL
+        })
+    })
 }
 
 /// A translation's interface from its meta (`spirv` empty). `Err`: the meta is not JSON of the

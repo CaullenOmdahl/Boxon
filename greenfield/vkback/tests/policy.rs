@@ -614,3 +614,62 @@ fn pipejob_spirv_passes_live_in_spv_pass() {
         "pipejob.rs must key post_translation_pass_hash() on env!(\"VKB_POST_SPV_HASH\")"
     );
 }
+
+/// Every option `probe.cpp` sets on dxil-spirv, with what the renderer's device (`umem`
+/// `Memory::new`) must contain to back it. `&[]`: nothing to enable (a translation choice, an
+/// advertisement of "unsupported", or core features the device turns on with all it queries).
+const PROBE_OPTIONS: &[(&str, &[&str])] = &[
+    ("physical_storage_buffer", &["buffer_device_address(true)"]),
+    ("ssbo_alignment", &[]),
+    ("shader_demote_to_helper", &["PhysicalDeviceVulkan13Features"]),
+    ("typed_uav_read_without_format", &["PhysicalDeviceFeatures2"]),
+    ("scalar_block_layout", &["PhysicalDeviceVulkan12Features"]),
+    ("barycentric_khr", &["ash::khr::fragment_shader_barycentric::NAME"]),
+    ("subgroup_properties", &[]),
+    ("compute_shader_derivatives", &["derivatives::NAME", "ComputeDerivatives::query", "compute_derivatives.features()"]),
+    ("denorm_preserve_support", &[]),
+    ("quad_control_reconvergence", &["ash::khr::shader_quad_control::NAME", "ash::khr::shader_maximal_reconvergence::NAME"]),
+    ("min_precision_native_16bit", &[]),
+    ("shader_i8_dot", &["PhysicalDeviceVulkan13Features"]),
+    ("float_controls_2", &[]),
+    ("vulkan_memory_model", &["PhysicalDeviceVulkan12Features"]),
+    ("shader_quirk", &[]),
+];
+
+/// INVARIANT (#266): what `dxil-probe` advertises to dxil-spirv and what the Vulkan devices enable
+/// stay in step, and every renderer path tells the probe what its GPU lacks of compute derivatives.
+#[test]
+fn probe_advertisements_match_enabled_device_extensions() {
+    let root = repo_root();
+    let read = |rel: &str| std::fs::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"));
+    let probe = read("greenfield/vkback/tools/probe.cpp");
+    let umem = read("greenfield/umem/src/device.rs");
+    let advertised: BTreeSet<&str> = probe
+        .split("OPT(dxil_spv_option_")
+        .skip(1)
+        .filter_map(|s| s.split(',').next())
+        .collect();
+    let listed: BTreeSet<&str> = PROBE_OPTIONS.iter().map(|(name, _)| *name).collect();
+    assert_eq!(advertised, listed, "probe.cpp's options and PROBE_OPTIONS differ: say what the device enables for each");
+    for (name, needs) in PROBE_OPTIONS {
+        for need in *needs {
+            assert!(umem.contains(need), "probe.cpp advertises {name}, but umem device.rs has no `{need}`");
+        }
+    }
+    // The tools' own device builds pipelines from the same translations.
+    let dev = read("greenfield/vkback/src/dev.rs");
+    for need in ["ComputeDerivatives::query", "umem::derivatives::NAME", "compute_derivatives.features()"] {
+        assert!(dev.contains(need), "dev.rs `Dev::new` lacks `{need}`");
+    }
+    for flag in ["--no-compute-derivatives", "--no-mesh-derivatives"] {
+        assert!(probe.contains(&format!("!strcmp(argv[i], \"{flag}\")")), "probe.cpp does not read {flag}");
+    }
+    // Every `Tools` a renderer or store tool translates with says what its GPU has.
+    for rel in ["greenfield/wine/vkback-bridge/src/lib.rs", "greenfield/vkback/src/bin/vk-store.rs", "greenfield/vkback/src/bin/vk-replay.rs"] {
+        let text = read(rel);
+        let code = non_test(rel, &text).join("\n");
+        let made = code.matches("Tools::offline(").count() + code.matches("Tools::live(").count();
+        assert!(made > 0, "{rel}: no Tools made here any more: update this test");
+        assert_eq!(code.matches(".with_derivatives(").count(), made, "{rel}: a Tools without .with_derivatives()");
+    }
+}

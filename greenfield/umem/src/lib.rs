@@ -17,6 +17,7 @@ pub mod memreport;
 pub mod lockwait;
 use std::sync::atomic::Ordering::Relaxed;
 mod binds;
+pub mod derivatives;
 mod device;
 mod intervals;
 pub mod switches;
@@ -575,6 +576,7 @@ pub struct Memory {
     host_image_copy: bool,
     fragment_shading_rate: bool,
     pipeline_robustness: bool,
+    compute_derivatives: derivatives::ComputeDerivatives,
     sparse_queue: vk::Queue,
     present_queue: Option<(vk::Queue, u32)>,
     compute_queue: Option<(vk::Queue, u32)>,

@@ -104,6 +104,7 @@ fn one(d: &Dev, sets: [vk::DescriptorSetLayout; 2], a: &Args, hash: &str, tmp: &
     let spv = tmp.join(format!("{hash}.spv"));
     let mut cmd = std::process::Command::new(&a.probe);
     cmd.arg(cs.join(format!("{hash}.dxil"))).arg(&spv).arg("--push-base").arg(shader::push_base_of("compute").to_string()).arg("--user-dwords").arg(dwords.to_string());
+    cmd.args(shader::derivative_args(d.compute_derivatives));
     if !roots.is_empty() {
         cmd.arg("--root").arg(roots.iter().map(|(c, s)| format!("{c}:{s}")).collect::<Vec<_>>().join(","));
     }

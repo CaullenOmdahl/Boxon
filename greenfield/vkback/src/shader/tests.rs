@@ -12,6 +12,58 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
 #[cfg(unix)]
 use std::sync::Arc;
+use umem::derivatives::ComputeDerivatives;
+
+const ALL: ComputeDerivatives = ComputeDerivatives::ALL;
+const NO_MESH: ComputeDerivatives = ComputeDerivatives { quads: true, linear: true, mesh_task: false };
+const NO_LINEAR: ComputeDerivatives = ComputeDerivatives { quads: true, linear: false, mesh_task: true };
+
+/// INVARIANT (#266): the probe is told exactly what the GPU lacks of what it would emit (the
+/// linear group, in mesh shaders too).
+#[test]
+fn derivative_args_name_what_the_gpu_lacks() {
+    assert!(derivative_args(ALL).is_empty());
+    assert!(derivative_args(ComputeDerivatives { quads: false, ..ALL }).is_empty(), "the probe emits no quad group");
+    assert_eq!(derivative_args(NO_MESH), ["--no-mesh-derivatives"]);
+    assert_eq!(derivative_args(NO_LINEAR), ["--no-compute-derivatives"]);
+    assert_eq!(derivative_args(ComputeDerivatives::default()), ["--no-compute-derivatives"]);
+}
+
+/// INVARIANT (#266): translations for GPUs the probe emits differently for are different databases.
+#[cfg(unix)]
+#[test]
+fn the_cache_folder_follows_the_gpus_compute_derivatives() {
+    let d = scratch("derivs-folder");
+    let tool = script(&d, "translate-dir", "echo 00aa");
+    let probe = script(&d, "dxil-probe", "exit 0");
+    let name = |host| settled(|| cache_folder(&tool, &probe, host)).unwrap().0;
+    let all = name(ALL);
+    assert_eq!(name(ComputeDerivatives { quads: false, ..ALL }), all, "same probe arguments, same translations");
+    assert_ne!(name(NO_MESH), all);
+    assert_ne!(name(NO_LINEAR), all);
+    assert_ne!(name(NO_LINEAR), name(NO_MESH));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// INVARIANT (#266): [`Tools::with_derivatives`] reaches the probe's command line.
+#[cfg(unix)]
+#[test]
+fn the_probe_is_run_with_the_gpus_derivative_arguments() {
+    for (name, host, want) in [("derivs-all", ALL, None), ("derivs-no-mesh", NO_MESH, Some("--no-mesh-derivatives")), ("derivs-none", NO_LINEAR, Some("--no-compute-derivatives"))] {
+        let (d, tools) = offline(name);
+        let probe = script(&d, "dxil-probe", concat!(
+            "echo \"$@\" >> \"$(dirname \"$0\")/probe-args\"\n",
+            "printf '\\003\\002\\043\\007\\000\\000\\001\\000\\000\\000\\000\\000\\010\\000\\000\\000\\000\\000\\000\\000' > \"$2\"\n",
+            "echo '{\"status\":\"ok\"}'"));
+        assert_eq!(probe, tools.probe);
+        let tools = tools.with_derivatives(host);
+        settled(|| tools.translate("vertex", HASH)).unwrap();
+        let args = std::fs::read_to_string(d.join("probe-args")).unwrap();
+        let said: Vec<&str> = args.split_whitespace().filter(|a| a.ends_with("-derivatives")).collect();
+        assert_eq!(said, want.into_iter().collect::<Vec<_>>(), "{args}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
 
 /// A folder of its own under the system's temporary folder.
 #[cfg(unix)]
@@ -56,16 +108,16 @@ fn the_cache_folder_follows_the_translators_fingerprint() {
     let probe = script(&d, "dxil-probe", "exit 0");
     let says = d.join("translate-dir.says");
     std::fs::write(&says, "00aa").unwrap();
-    let (a, build) = settled(|| cache_folder(&tool, &probe)).unwrap();
+    let (a, build) = settled(|| cache_folder(&tool, &probe, ALL)).unwrap();
     assert!(a.starts_with("tr-") && a.len() == 3 + 16, "{a}");
     assert_eq!(Some(build), tools_fingerprint(&tool, &probe));
-    assert_eq!(settled(|| cache_folder(&tool, &probe)).unwrap().0, a, "one answer, one name");
+    assert_eq!(settled(|| cache_folder(&tool, &probe, ALL)).unwrap().0, a, "one answer, one name");
     std::fs::write(&says, "00ab").unwrap();
-    let (b, _) = settled(|| cache_folder(&tool, &probe)).unwrap();
+    let (b, _) = settled(|| cache_folder(&tool, &probe, ALL)).unwrap();
     assert_ne!(a, b, "another fingerprint, the same name");
     // Another build of a tool with the same answer: another name too.
     let probe2 = script(&d, "dxil-probe-2", "exit 0 # rebuilt");
-    assert_ne!(settled(|| cache_folder(&tool, &probe2)).unwrap().0, b);
+    assert_ne!(settled(|| cache_folder(&tool, &probe2, ALL)).unwrap().0, b);
     // And so another database file (audit A24: the fingerprint keys everything).
     assert_ne!(shaderdb::tr_path(&d, &a), shaderdb::tr_path(&d, &b));
     let _ = std::fs::remove_dir_all(&d);
@@ -336,14 +388,14 @@ fn no_fingerprint_no_cache_folder() {
     let probe = script(&d, "dxil-probe", "exit 0");
     // A translate-dir from before --fingerprint takes it for a folder and fails.
     let old = script(&d, "old", "echo 'thread main panicked' >&2\nexit 101");
-    assert!(settled(|| cache_folder(&old, &probe)).unwrap_err().contains("--fingerprint"));
+    assert!(settled(|| cache_folder(&old, &probe, ALL)).unwrap_err().contains("--fingerprint"));
     let silent = script(&d, "silent", "exit 0");
-    assert!(settled(|| cache_folder(&silent, &probe)).is_err());
+    assert!(settled(|| cache_folder(&silent, &probe, ALL)).is_err());
     let words = script(&d, "words", "echo translated 0, failed 0");
-    assert!(settled(|| cache_folder(&words, &probe)).is_err());
-    assert!(cache_folder(&d.join("missing"), &probe).is_err());
+    assert!(settled(|| cache_folder(&words, &probe, ALL)).is_err());
+    assert!(cache_folder(&d.join("missing"), &probe, ALL).is_err());
     let ok = script(&d, "ok", "echo 1f");
-    assert!(cache_folder(&ok, &d.join("missing")).is_err());
+    assert!(cache_folder(&ok, &d.join("missing"), ALL).is_err());
     let _ = std::fs::remove_dir_all(&d);
 }
 

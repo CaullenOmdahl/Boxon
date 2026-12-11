@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use umem::derivatives::ComputeDerivatives;
 
 /// A lock of `Mem`'s, whatever panicked while holding it: its tables are single inserts and
 /// removes, valid whatever happened beside them (as xlate.rs takes its job map).
@@ -135,6 +136,9 @@ pub struct ToolSet {
     pub scratch: PathBuf,
     pub translate_dir: PathBuf,
     pub probe: PathBuf,
+    /// The GPU's compute-derivative support, as `cache_folder` keyed `db` ([`Tools::with_derivatives`];
+    /// all of it unless said).
+    pub derivatives: ComputeDerivatives,
     pub mem: Arc<Mem>,
     /// Live: the thread that writes. `None`: written by the caller (tools, the replayer).
     pub writer: Option<Arc<shaderdb::Writer>>,
@@ -374,7 +378,7 @@ impl Tools {
     /// For a tool or the replayer: reads and writes on the caller's threads.
     pub fn offline(containers: Containers, db: PathBuf, translate_dir: PathBuf, probe: PathBuf) -> Tools {
         let scratch = db.with_file_name("tmp");
-        Tools(Arc::new(ToolSet { containers, legacy_source: None, db, legacy_db: None, scratch, translate_dir, probe, mem: Arc::default(), writer: None, in_process: false }))
+        Tools(Arc::new(ToolSet { containers, legacy_source: None, db, legacy_db: None, scratch, translate_dir, probe, derivatives: ComputeDerivatives::ALL, mem: Arc::default(), writer: None, in_process: false }))
     }
 
     /// For the live renderer: containers from the store's database `source` (`None`: no store)
@@ -388,7 +392,15 @@ impl Tools {
         if in_process {
             let _fp = in_process_translation_fingerprint();
         }
-        Tools(Arc::new(ToolSet { containers: Containers::Store(source), legacy_source: None, db, legacy_db: None, scratch, translate_dir, probe, mem, writer: Some(writer), in_process }))
+        Tools(Arc::new(ToolSet { containers: Containers::Store(source), legacy_source: None, db, legacy_db: None, scratch, translate_dir, probe, derivatives: ComputeDerivatives::ALL, mem, writer: Some(writer), in_process }))
+    }
+
+    /// Translates for a GPU with `host` of `VK_KHR_compute_shader_derivatives`
+    /// (`shader::derivative_args`). `host` is the value `db`'s `cache_folder` key was made with.
+    pub fn with_derivatives(self, host: ComputeDerivatives) -> Tools {
+        let mut inner = (*self.0).clone();
+        inner.derivatives = host;
+        Tools(Arc::new(inner))
     }
 
     /// Attaches optional read-only legacy fallback databases (`source.sqlite` and `tr-<key>.sqlite`).
@@ -850,6 +862,7 @@ impl Tools {
         let dxil = dir.join(format!("{hash}.dxil"));
         let mut cmd = Command::new(&self.probe);
         cmd.arg(&dxil).arg(spv).arg("--push-base").arg(base.to_string()).arg("--user-dwords").arg(dwords.to_string());
+        cmd.args(crate::shader::derivative_args(self.derivatives));
         if !root_arg.is_empty() {
             cmd.arg("--root").arg(&root_arg);
         }
@@ -1009,7 +1022,7 @@ impl Tools {
             return Err(format!("rect-gs: {}", String::from_utf8_lossy(&o.stderr).trim()));
         }
         let spv = dir.join("gs.spv");
-        let o = Command::new(&self.probe).arg(&gs_dxil).arg(&spv).arg("--push-base").arg("0").arg("--user-dwords").arg("0").output().map_err(|e| e.to_string())?;
+        let o = Command::new(&self.probe).arg(&gs_dxil).arg(&spv).arg("--push-base").arg("0").arg("--user-dwords").arg("0").args(crate::shader::derivative_args(self.derivatives)).output().map_err(|e| e.to_string())?;
         let said = String::from_utf8_lossy(&o.stdout);
         if !said.contains("\"status\":\"ok\"") {
             return Err(format!("dxil-spirv (rect gs): {said}"));

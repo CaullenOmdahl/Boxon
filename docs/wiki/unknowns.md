@@ -151,6 +151,17 @@ The `22.6 ms` `inter_cb_gap` (of a `67.2 ms` frame) in `#258` came from a `gpupr
 
 ---
 
+## U7 — Compute-derivative enablement on a live device (`#266`) — T1 until a live run
+
+The device now enables `VK_KHR_compute_shader_derivatives`, which translated mesh shaders already declared (static proof: the cached SPIR-V of the translations database against the device's extension list). Nothing was run on a GPU in the implementing session, so these are open:
+
+- **Validation layers.** Not run. Expected: the capability / extension VUIDs for those mesh pipelines are gone, nothing new appears.
+- **The query on real hardware** (`umem::derivatives::ComputeDerivatives::query`, the hand-declared properties struct): `vk-store warm` on a GPU with full support must name the same `tr-*` database as the live run, and print no `compute derivatives` warning.
+- **GPUs without it.** The `--no-mesh-derivatives` modules pass `spirv-val` offline; their rendering on such a GPU is untested.
+- Not a visual fix: SPIR-V for a GPU with full support is unchanged.
+
+---
+
 ## Shelved / Revisit Queue (`shelved-masked`)
 
 Experiments or sub-items shelved/closed because headline gains were within noise or masked by a co-dominant ceiling (`AGENTS.md` Rule 17). Re-test only when the stated reopen trigger fires.

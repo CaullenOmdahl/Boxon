@@ -5,6 +5,7 @@ pub mod rtcaps;
 pub mod vrs;
 
 use ash::{Device, Entry, Instance, vk};
+use umem::derivatives::ComputeDerivatives;
 
 /// Device-level `VK_EXT_host_image_copy` dispatch handle and queried layout/memory caps (#224).
 pub struct HostImageCopy {
@@ -62,6 +63,8 @@ pub struct Dev {
     pub host_image_copy: Option<HostImageCopy>,
     /// PCI vendor ID of the physical device (e.g. `0x1002` for AMD).
     pub vendor_id: u32,
+    /// What of `VK_KHR_compute_shader_derivatives` the device was made with (#266).
+    pub compute_derivatives: ComputeDerivatives,
     /// Per-format Vulkan properties cache to avoid repeated driver ioctls during image creation (#195).
     fmt_props: std::sync::RwLock<std::collections::HashMap<vk::Format, vk::FormatProperties>>,
     /// Per-format cache for `VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT_EXT` on `OPTIMAL` images (#224).
@@ -244,6 +247,13 @@ impl Dev {
             if has_prob {
                 f2 = f2.push_next(&mut prob_f);
             }
+            // INVARIANT (#266): as umem's device (`Memory::new`): the tools build pipelines from the same
+            // translations, which use SPV_KHR_compute_shader_derivatives.
+            let compute_derivatives = ComputeDerivatives::query(&instance, phys);
+            let mut derivs = compute_derivatives.features();
+            if compute_derivatives.enabled() {
+                f2 = f2.push_next(&mut derivs);
+            }
             instance.get_physical_device_features2(phys, &mut f2);
             // Kept on: robustBufferAccess2 requires it (as umem's full_features device, which notes why).
             let prio = [1.0f32];
@@ -268,6 +278,9 @@ impl Dev {
             }
             if has_prob {
                 exts.push(ash::ext::pipeline_robustness::NAME.as_ptr());
+            }
+            if compute_derivatives.enabled() {
+                exts.push(umem::derivatives::NAME.as_ptr());
             }
             let ci = vk::DeviceCreateInfo::default().queue_create_infos(&q).enabled_extension_names(&exts).push_next(&mut f2);
             let dev = instance.create_device(phys, &ci, None).map_err(e)?;
@@ -298,7 +311,7 @@ impl Dev {
                 has_hic && hic_f.host_image_copy == vk::TRUE,
             );
             let (async_timeline, async_pool) = init_async_queue(&dev, None);
-            Ok(Dev { entry, instance, phys, dev, queue, family, present_queue: None, compute_queue: None, transfer_queue: None, async_timeline, async_pool, mem, pool, name, limits, m5, min_lod: false, depth_bounds, conservative: false, custom_border: false, ray_query, vrs, fsr, gpl_fast: false, present_wait: false, debug_utils, host_image_copy, vendor_id, fmt_props: Default::default(), fmt_host_transfer: Default::default(), keep: None })
+            Ok(Dev { entry, instance, phys, dev, queue, family, present_queue: None, compute_queue: None, transfer_queue: None, async_timeline, async_pool, mem, pool, name, limits, m5, min_lod: false, depth_bounds, conservative: false, custom_border: false, ray_query, vrs, fsr, gpl_fast: false, present_wait: false, debug_utils, host_image_copy, vendor_id, compute_derivatives, fmt_props: Default::default(), fmt_host_transfer: Default::default(), keep: None })
         }
     }
 
@@ -343,7 +356,8 @@ impl Dev {
                 .then(|| ash::ext::debug_utils::Device::new(&instance, &dev));
             let host_image_copy = probe_host_image_copy(&instance, phys, &dev, &mem, m.has_host_image_copy());
             let (async_timeline, async_pool) = init_async_queue(&dev, compute_queue);
-            Ok(Dev { entry, instance, phys, dev, queue, family, present_queue, compute_queue, transfer_queue, async_timeline, async_pool, mem, pool, name, limits, m5, min_lod, depth_bounds, conservative, custom_border, ray_query, vrs, fsr, gpl_fast, present_wait, debug_utils, host_image_copy, vendor_id, fmt_props: Default::default(), fmt_host_transfer: Default::default(), keep: Some(m) })
+            let compute_derivatives = m.compute_derivatives();
+            Ok(Dev { entry, instance, phys, dev, queue, family, present_queue, compute_queue, transfer_queue, async_timeline, async_pool, mem, pool, name, limits, m5, min_lod, depth_bounds, conservative, custom_border, ray_query, vrs, fsr, gpl_fast, present_wait, debug_utils, host_image_copy, vendor_id, compute_derivatives, fmt_props: Default::default(), fmt_host_transfer: Default::default(), keep: Some(m) })
         }
     }
 

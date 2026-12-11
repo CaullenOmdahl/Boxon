@@ -390,6 +390,7 @@ fn warm(store: &Path, keep: Option<usize>) -> Result<(), String> {
     let source = shaderstore::source_path(store);
     let (legacy_source, legacy_db) = legacy_fallbacks(&source, &db, true);
     let tools = Tools::offline(Containers::Store(Some(source.clone())), db.clone(), translate_dir, probe)
+        .with_derivatives(vkback::shader::selected_gpu_derivatives())
         .with_legacy(legacy_source.clone(), legacy_db);
     let missing = tools.missing();
     if !missing.is_empty() {
@@ -666,7 +667,7 @@ fn resolve_tr_db(store: &Path, explicit_db: Option<&Path>) -> Result<(PathBuf, P
     if let Some(p) = explicit_db {
         return Ok((p.to_path_buf(), translate_dir, probe));
     }
-    match vkback::shader::cache_folder(&translate_dir, &probe) {
+    match vkback::shader::cache_folder(&translate_dir, &probe, vkback::shader::selected_gpu_derivatives()) {
         Ok((folder, _)) => Ok((shaderdb::tr_path(&db_base(store), &folder), translate_dir, probe)),
         Err(e) => {
             let mut trs: Vec<PathBuf> = std::fs::read_dir(db_base(store))
@@ -822,6 +823,7 @@ fn bake_compute(store: &Path, raw_args: &[String]) -> Result<(), String> {
     let source = shaderstore::source_path(store);
     let (legacy_source, legacy_db) = legacy_fallbacks(&source, &db, args.db.is_none());
     let tools = Tools::offline(Containers::Store(Some(source.clone())), db.clone(), translate_dir, probe)
+        .with_derivatives(vkback::shader::selected_gpu_derivatives())
         .with_legacy(legacy_source.clone(), legacy_db);
     tools.preload()?;
     let mut hashes: Vec<String> = merged_containers(&source, legacy_source.as_deref())?
@@ -927,6 +929,7 @@ fn bake_pipelines(store: &Path, raw_args: &[String]) -> Result<(), String> {
     let source = shaderstore::source_path(store);
     let (legacy_source, legacy_db) = legacy_fallbacks(&source, &db, args.db.is_none());
     let tools = Tools::offline(Containers::Store(Some(source.clone())), db, translate_dir, probe)
+        .with_derivatives(vkback::shader::selected_gpu_derivatives())
         .with_legacy(legacy_source.clone(), legacy_db);
     tools.preload()?;
     let mut entries = shaderstore::entries(&source)?;

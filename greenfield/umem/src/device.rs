@@ -11,6 +11,7 @@
 
 use crate::lockwait;
 use crate::lookup::{Lookup, PAGE};
+use crate::derivatives::{self, ComputeDerivatives};
 use crate::os;
 use crate::{binds, bindlog, gpusel, hostcache::HostCache, memreport, Budget, Config, Error, Kind, Memory, Result, State, Stats};
 use ash::vk;
@@ -114,6 +115,7 @@ impl Memory {
             }
             let feats = vk::PhysicalDeviceFeatures::default()
                 .sparse_binding(sparse_ok).sparse_residency_buffer(sparse_ok);
+            let compute_derivatives = if cfg.full_features { ComputeDerivatives::query(&instance, pdev) } else { ComputeDerivatives::default() };
             let (device, gpl_ok, present_wait, ray_query, hic_ok, fsr_ok, prob_ok) = if cfg.full_features {
                 let mut g11 = vk::PhysicalDeviceVulkan11Features::default();
                 let mut g12 = vk::PhysicalDeviceVulkan12Features::default();
@@ -212,6 +214,11 @@ impl Memory {
                     exts.push(ash::ext::pipeline_robustness::NAME.as_ptr());
                     g2 = g2.push_next(&mut prob_feat);
                 }
+                // INVARIANT (#266): dxil-probe emits SPV_KHR_compute_shader_derivatives (mesh shaders' quad
+                // operations), so the renderer's device enables the extension wherever it is offered; where it is
+                // not, translation is told so (vkback `shader::derivative_args`) from this same query.
+                let mut derivs = compute_derivatives.features();
+                if compute_derivatives.enabled() { exts.push(derivatives::NAME.as_ptr()); g2 = g2.push_next(&mut derivs); }
                 // Every queried feature stays on, robustBufferAccess included: robustBufferAccess2 requires it
                 // (VUID-VkPhysicalDeviceRobustness2FeaturesEXT-robustBufferAccess2-04000), and vkd3d-proton
                 // enables both (device.c:2625 requires robustness2; it never turns robustBufferAccess off).
@@ -306,7 +313,7 @@ impl Memory {
             let mut cfg = cfg;
             gpusel::clamp_vram_limit_for_device(&mp, &mut cfg);
             Ok(Memory {
-                cfg, _entry: entry, instance, pdev, device, ext, queue_family: qf, has_budget, capture_replay, gpl_fast, present_wait, ray_query, debug_utils: want_debug_utils, host_image_copy: hic_ok, fragment_shading_rate: fsr_ok, pipeline_robustness: prob_ok, sparse_queue, present_queue, compute_queue, transfer_queue, order, device_bias: 0.into(),
+                cfg, _entry: entry, instance, pdev, device, ext, queue_family: qf, has_budget, capture_replay, gpl_fast, present_wait, ray_query, debug_utils: want_debug_utils, host_image_copy: hic_ok, fragment_shading_rate: fsr_ok, pipeline_robustness: prob_ok, compute_derivatives, sparse_queue, present_queue, compute_queue, transfer_queue, order, device_bias: 0.into(),
                 types, heaps, max_bo, lookup: Lookup::new(), state: Mutex::new(State::new()), idle: Condvar::new(),
                 held: Default::default(), used: Default::default(), host_cache: HostCache::new(),
                 map_gen: 1.into(), migrate_dma: Mutex::new(None), migrate_submits: 0.into(),
@@ -344,6 +351,9 @@ impl Memory {
     /// `VK_EXT_pipeline_robustness` enabled with its `pipelineRobustness` feature (full_features, #263):
     /// only then may a pipeline on this device chain `VkPipelineRobustnessCreateInfoEXT`.
     pub fn has_pipeline_robustness(&self) -> bool { self.pipeline_robustness }
+    /// What of `VK_KHR_compute_shader_derivatives` this device was made with (all off without
+    /// `full_features`): translation for it takes this (#266).
+    pub fn compute_derivatives(&self) -> ComputeDerivatives { self.compute_derivatives }
     /// Whether the Vulkan driver supports host-pointer aliasing (`MapViewOfFile3` / `dma-buf` `mmap`).
     pub fn supports_host_alias(&self) -> bool { os::supports_host_alias(self) }
     /// VK_EXT_conservative_rasterization enabled (full_features and offered: no feature struct).

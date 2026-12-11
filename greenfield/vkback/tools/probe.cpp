@@ -1,6 +1,7 @@
 // dxil-probe: translate one raw DXIL module (LLVM bitcode inside a DXBC container) with dxil-spirv,
 // using the "bindless descriptor heap" interface described in README.md. Prints one JSON line.
 // usage: dxil-probe in.dxil out.spv --user-dwords N --root c:SLOT,s:SLOT,u:SLOT,... [--vkmm] [--ssbo-roots]
+//   [--no-compute-derivatives] [--no-mesh-derivatives]   (what the host GPU lacks: vkback shader::derivative_args)
 #include "dxil_spirv_c.h"
 #include <cstdint>
 #ifndef _WIN32
@@ -133,12 +134,14 @@ static std::string esc(const std::string &s) {
 
 int main(int argc, char **argv) {
 	if (argc < 3) return 2;
-	Ctx ctx; unsigned user_dwords = 0; bool vkmm = false, legacy_coh = false;
+	Ctx ctx; unsigned user_dwords = 0; bool vkmm = false, legacy_coh = false, no_derivs = false, no_mesh_derivs = false;
 	for (int i = 3; i < argc; i++) {
 		if (!strcmp(argv[i], "--user-dwords") && i + 1 < argc) user_dwords = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--vkmm")) vkmm = true;
 		else if (!strcmp(argv[i], "--push-base") && i + 1 < argc) ctx.push_base = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--legacy-coherent")) legacy_coh = true;
+		else if (!strcmp(argv[i], "--no-compute-derivatives")) no_derivs = true;
+		else if (!strcmp(argv[i], "--no-mesh-derivatives")) no_mesh_derivs = true;
 		else if (!strcmp(argv[i], "--root") && i + 1 < argc) {
 			std::string s = argv[++i]; size_t p = 0;
 			while (p < s.size()) {
@@ -177,7 +180,11 @@ int main(int argc, char **argv) {
 		OPT(dxil_spv_option_scalar_block_layout, {DXIL_SPV_OPTION_SCALAR_BLOCK_LAYOUT}, DXIL_SPV_TRUE, DXIL_SPV_TRUE);
 		OPT(dxil_spv_option_barycentric_khr, {DXIL_SPV_OPTION_BARYCENTRIC_KHR}, DXIL_SPV_TRUE);
 		OPT(dxil_spv_option_subgroup_properties, {DXIL_SPV_OPTION_SUBGROUP_PROPERTIES}, 32, 64);
-		OPT(dxil_spv_option_compute_shader_derivatives, {DXIL_SPV_OPTION_COMPUTE_SHADER_DERIVATIVES}, DXIL_SPV_FALSE, DXIL_SPV_TRUE);
+		// INVARIANT (#266): advertised only where the device enables VK_KHR_compute_shader_derivatives (umem
+		// derivatives.rs); mesh and task shaders need its meshAndTaskShaderDerivatives property too.
+		bool mesh_stage = stage == DXIL_SPV_STAGE_MESH || stage == DXIL_SPV_STAGE_AMPLIFICATION;
+		dxil_spv_bool khr_derivs = (no_derivs || (no_mesh_derivs && mesh_stage)) ? DXIL_SPV_FALSE : DXIL_SPV_TRUE;
+		OPT(dxil_spv_option_compute_shader_derivatives, {DXIL_SPV_OPTION_COMPUTE_SHADER_DERIVATIVES}, DXIL_SPV_FALSE, khr_derivs);
 		OPT(dxil_spv_option_denorm_preserve_support, {DXIL_SPV_OPTION_DENORM_PRESERVE_SUPPORT}, DXIL_SPV_TRUE, DXIL_SPV_TRUE);
 		OPT(dxil_spv_option_quad_control_reconvergence, {DXIL_SPV_OPTION_QUAD_CONTROL_RECONVERGENCE}, DXIL_SPV_TRUE, DXIL_SPV_TRUE, DXIL_SPV_FALSE);
 		OPT(dxil_spv_option_min_precision_native_16bit, {DXIL_SPV_OPTION_MIN_PRECISION_NATIVE_16BIT}, DXIL_SPV_FALSE);
