@@ -39,6 +39,9 @@ NO_SHOT=0
 GPUPROF=0
 NO_EARLY_EXIT=0
 KEEP_WINESERVER=1
+RELEASE=0
+RELEASE_MAX_LOAD="${BOXON_RELEASE_MAX_LOAD:-2.0}"
+TESTING_FLAGS=()
 DISPLAY_INDEX=""
 GAMESCOPE_BACKEND=""
 OUT_DIR="/tmp/boxon-bench-scenarios"
@@ -65,6 +68,11 @@ Usage: $0 [options]
   --window-frames N    Steady frame window for percentiles (default: 600, 0 = all settled)
   --allow-cold-pso     Warn instead of failing on shader translations (overrides Portwatch strict PSO)
   --quick              Disable Portwatch defaults (40s world, all frames, allow cold PSO)
+  --release            Release-gate sweep (docs/release-benchmark-policy.md): 80 s world, 600-frame window,
+                       strict PSO, --bake-pipelines, full --world-secs (no early exit), a fresh wineserver per run,
+                       an idle machine (1-min load <= BOXON_RELEASE_MAX_LOAD, default 2.0). Refuses the testing
+                       flags (--stage1, --quick, --allow-cold-pso, --skip-warm, --no-shot, --gpuprof, --window-frames,
+                       --world-secs < 80). Without --release a sweep is a testing run: results.md says so.
   --stage1             Fast 1-run T2 kill-switch probe (outside, series-x, 300 settled frames, early exit, --no-shot)
   --no-shot            Skip screenshot capture & shot-presence gate in smoke-gate.sh
   --no-early-exit      Wait full --world-secs even after --window-frames settled frames are captured
@@ -99,9 +107,11 @@ while [[ $# -gt 0 ]]; do
     --mini-hud) MINI_HUD="$2"; shift 2 ;;
     --no-hud) MINI_HUD="off"; shift ;;
     --hud) MINI_HUD="detailed"; shift ;;
-    --window-frames) WINDOW_FRAMES="$2"; WINDOW_FRAMES_SET=1; shift 2 ;;
-    --allow-cold-pso) STRICT_PSO=0; STRICT_PSO_SET=1; shift ;;
+    --window-frames) TESTING_FLAGS+=("$1 $2"); WINDOW_FRAMES="$2"; WINDOW_FRAMES_SET=1; shift 2 ;;
+    --release) RELEASE=1; shift ;;
+    --allow-cold-pso) TESTING_FLAGS+=("$1"); STRICT_PSO=0; STRICT_PSO_SET=1; shift ;;
     --quick)
+      TESTING_FLAGS+=("$1")
       PORTWATCH=0
       [[ "$WINDOW_FRAMES_SET" -eq 0 ]] && WINDOW_FRAMES="0"
       [[ "$STRICT_PSO_SET" -eq 0 ]] && STRICT_PSO=0
@@ -109,6 +119,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --stage1)
+      TESTING_FLAGS+=("$1")
       [[ "$SCENARIOS" == "all" ]] && SCENARIOS="outside"
       [[ -z "$PRESETS" ]] && PRESETS="series-x"
       [[ "$WINDOW_FRAMES_SET" -eq 0 ]] && WINDOW_FRAMES="300"
@@ -116,16 +127,16 @@ while [[ $# -gt 0 ]]; do
       NO_SHOT=1
       shift
       ;;
-    --no-shot) NO_SHOT=1; shift ;;
+    --no-shot) TESTING_FLAGS+=("$1"); NO_SHOT=1; shift ;;
     --no-early-exit) NO_EARLY_EXIT=1; shift ;;
     --no-keep-wineserver) KEEP_WINESERVER=0; shift ;;
     --no-build) NO_BUILD=1; shift ;;
     --fast) FAST=1; shift ;;
-    --skip-warm) SKIP_WARM=1; shift ;;
+    --skip-warm) TESTING_FLAGS+=("$1"); SKIP_WARM=1; shift ;;
     --bake-pipelines) BAKE_PIPELINES=1; shift ;;
     --texcheck) NO_TEXCHECK=0; shift ;;
     --no-texcheck) NO_TEXCHECK=1; shift ;;
-    --gpuprof) GPUPROF=1; shift ;;
+    --gpuprof) TESTING_FLAGS+=("$1"); GPUPROF=1; shift ;;
     --display-index) DISPLAY_INDEX="$2"; shift 2 ;;
     --gamescope-backend) GAMESCOPE_BACKEND="$2"; shift 2 ;;
     --out-dir) OUT_DIR="$2"; shift 2 ;;
@@ -133,6 +144,30 @@ while [[ $# -gt 0 ]]; do
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
+
+# Testing runs and release-gate runs are different measurements: the fast loop (early exit at
+# --window-frames settled frames, one wineserver for the sweep) measures the first seconds after the
+# world settles and carries wineserver state between runs, which a release number must not.
+if [[ "$RELEASE" -eq 1 ]]; then
+  if [[ "$WORLD_SECS_SET" -eq 1 && "$WORLD_SECS" -lt 80 ]]; then TESTING_FLAGS+=("--world-secs $WORLD_SECS"); fi
+  if [[ "${#TESTING_FLAGS[@]}" -gt 0 ]]; then
+    echo "[bench-scenarios] ERROR: --release refuses testing flags: ${TESTING_FLAGS[*]}" >&2
+    exit 2
+  fi
+  WINDOW_FRAMES=600; STRICT_PSO=1; PORTWATCH=1; BAKE_PIPELINES=1
+  NO_EARLY_EXIT=1; KEEP_WINESERVER=0
+  [[ "$WORLD_SECS_SET" -eq 0 ]] && WORLD_SECS=80
+  LOAD1="$(cut -d' ' -f1 /proc/loadavg)"
+  if ! awk -v l="$LOAD1" -v m="$RELEASE_MAX_LOAD" 'BEGIN { exit !(l <= m) }'; then
+    echo "[bench-scenarios] ERROR: --release needs an idle machine: 1-min load $LOAD1 > $RELEASE_MAX_LOAD (BOXON_RELEASE_MAX_LOAD)." >&2
+    echo "[bench-scenarios] Busy processes:" >&2
+    ps -eo pcpu,pid,comm --sort=-pcpu | sed -n '2,6p' >&2
+    exit 2
+  fi
+  echo "[bench-scenarios] release-gate sweep: world ${WORLD_SECS}s, window ${WINDOW_FRAMES} frames, strict PSO, baked pipelines, no early exit, fresh wineserver per run, load $LOAD1"
+fi
+MODE_LINE="testing"
+[[ "$RELEASE" -eq 1 ]] && MODE_LINE="release-gate"
 
 if [[ ! -f "$MANIFEST" ]]; then
   echo "[bench-scenarios] ERROR: manifest not found: $MANIFEST" >&2
@@ -297,10 +332,10 @@ while IFS='|' read -r S_NAME P_NAME S_DATA_DIR S_SLOT S_INPUT S_WORLD S_SETTLE; 
   fi
 done < "$PLAN_TSV"
 
-python3 - "$OUT_DIR" "$RUNS_TSV" <<'PY'
+python3 - "$OUT_DIR" "$RUNS_TSV" "$MODE_LINE" "world=${WORLD_SECS}s window=${WINDOW_FRAMES} early_exit=$((1 - NO_EARLY_EXIT)) keep_wineserver=${KEEP_WINESERVER} strict_pso=${STRICT_PSO} bake=${BAKE_PIPELINES}" <<'PY'
 import json, os, sys
 
-out_dir, runs_tsv = sys.argv[1:3]
+out_dir, runs_tsv, mode, params = sys.argv[1:5]
 run_entries = []
 with open(runs_tsv) as rf:
     for line in rf:
@@ -350,10 +385,12 @@ for scenario, tag, rdir in run_entries:
         })
 
 with open(os.path.join(out_dir, "results.json"), "w") as jf:
-    json.dump(rows, jf, indent=2)
+    json.dump([dict(r, mode=mode, params=params) for r in rows], jf, indent=2)
     jf.write("\n")
 
 lines = [
+    f"Mode: **{mode}** ({params})" + ("" if mode == "release-gate" else " — not a release-gate measurement"),
+    "",
     "| Scenario | Preset | Output | Scale | Input | Mean FPS | p50 FPS | 1% Low FPS | p95 ms | p99 ms | Frames | Status |",
     "| :--- | :--- | :--- | ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |",
 ]
