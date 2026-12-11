@@ -3,6 +3,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+# shellcheck source=tools/run-env.sh
+. "$SCRIPT_DIR/run-env.sh"
 
 NO_BUILD=0
 FAST=0
@@ -143,55 +145,9 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ -n "$PRESET" ]]; then
-  # Preset defaults: bare (1080p@0.50, BOXON_RT=0), series-s (1080p@0.67, BOXON_RT=1),
-  # series-x (4K@0.67, BOXON_RT=1), max (4K@1.00, BOXON_RT=1).
-  case "$PRESET" in
-    bare)
-      [[ "$CONSOLE_PROFILE_SET" -eq 0 ]] && CONSOLE_PROFILE="series-s"
-      [[ "$OUTPUT_RES_SET" -eq 0 ]] && OUTPUT_RES="1920x1080"
-      [[ "$RENDER_SCALE_SET" -eq 0 ]] && RENDER_SCALE="0.50"
-      [[ "$RT_OFF_SET" -eq 0 ]] && RT_OFF=1
-      [[ "$MIP_DROP_SET" -eq 0 ]] && MIP_DROP="2"
-      [[ "$SHADOW_SCALE_SET" -eq 0 ]] && SHADOW_SCALE="half"
-      [[ "$STREAMING_BUDGET_SET" -eq 0 ]] && STREAMING_BUDGET="1024"
-      [[ "$FPS_LIMIT_SET" -eq 0 ]] && FPS_LIMIT="0"
-      ;;
-    series-s)
-      [[ "$CONSOLE_PROFILE_SET" -eq 0 ]] && CONSOLE_PROFILE="series-s"
-      [[ "$OUTPUT_RES_SET" -eq 0 ]] && OUTPUT_RES="1920x1080"
-      [[ "$RENDER_SCALE_SET" -eq 0 ]] && RENDER_SCALE="0.67"
-      [[ "$RT_OFF_SET" -eq 0 ]] && RT_OFF=0
-      [[ "$MIP_DROP_SET" -eq 0 ]] && MIP_DROP="0"
-      [[ "$SHADOW_SCALE_SET" -eq 0 ]] && SHADOW_SCALE="native"
-      [[ "$STREAMING_BUDGET_SET" -eq 0 ]] && STREAMING_BUDGET="0"
-      [[ "$FPS_LIMIT_SET" -eq 0 ]] && FPS_LIMIT="0"
-      ;;
-    series-x)
-      [[ "$CONSOLE_PROFILE_SET" -eq 0 ]] && CONSOLE_PROFILE="series-x"
-      [[ "$OUTPUT_RES_SET" -eq 0 ]] && OUTPUT_RES="3840x2160"
-      [[ "$RENDER_SCALE_SET" -eq 0 ]] && RENDER_SCALE="0.67"
-      [[ "$RT_OFF_SET" -eq 0 ]] && RT_OFF=0
-      [[ "$MIP_DROP_SET" -eq 0 ]] && MIP_DROP="0"
-      [[ "$SHADOW_SCALE_SET" -eq 0 ]] && SHADOW_SCALE="native"
-      [[ "$STREAMING_BUDGET_SET" -eq 0 ]] && STREAMING_BUDGET="0"
-      [[ "$FPS_LIMIT_SET" -eq 0 ]] && FPS_LIMIT="0"
-      ;;
-    max)
-      [[ "$CONSOLE_PROFILE_SET" -eq 0 ]] && CONSOLE_PROFILE="series-x"
-      [[ "$OUTPUT_RES_SET" -eq 0 ]] && OUTPUT_RES="3840x2160"
-      [[ "$RENDER_SCALE_SET" -eq 0 ]] && RENDER_SCALE="1.00"
-      [[ "$RT_OFF_SET" -eq 0 ]] && RT_OFF=0
-      [[ "$MIP_DROP_SET" -eq 0 ]] && MIP_DROP="0"
-      [[ "$SHADOW_SCALE_SET" -eq 0 ]] && SHADOW_SCALE="native"
-      [[ "$STREAMING_BUDGET_SET" -eq 0 ]] && STREAMING_BUDGET="0"
-      [[ "$FPS_LIMIT_SET" -eq 0 ]] && FPS_LIMIT="0"
-      ;;
-    *)
-      echo "[smoke-gate] ERROR: unknown --preset '$PRESET' (expected bare, series-s, series-x, max)" >&2
-      exit 2
-      ;;
-  esac
+if [[ -n "$PRESET" ]] && ! boxon_apply_preset "$PRESET"; then
+  echo "[smoke-gate] ERROR: unknown --preset '$PRESET' (expected bare, series-s, series-x, max)" >&2
+  exit 2
 fi
 
 if [[ "$PORTWATCH" -eq 1 ]]; then
@@ -300,15 +256,7 @@ if [[ -n "$GOLDEN_PNG" && ! -f "$GOLDEN_PNG" ]]; then
   exit 2
 fi
 
-if [[ -z "$TITLE_EXE" && -f "$HOME/.config/boxon/boxon-gui.toml" ]]; then
-  LIB_ROOT="$(sed -n 's/^library_root = "\(.*\)"/\1/p' "$HOME/.config/boxon/boxon-gui.toml" | head -1 || true)"
-  if [[ -n "$LIB_ROOT" && -d "$LIB_ROOT" ]]; then
-    CANDIDATE="$(find -L "$LIB_ROOT" -maxdepth 1 -type f -name '*.exe' ! -iname '*crash*' -printf '%s %p\n' 2>/dev/null | sort -nr | head -1 | cut -d' ' -f2- || true)"
-    if [[ -n "$CANDIDATE" ]]; then
-      TITLE_EXE="Z:${CANDIDATE//\//\\}"
-    fi
-  fi
-fi
+boxon_find_title
 
 if [[ -z "$TITLE_EXE" ]]; then
   echo "[smoke-gate] ERROR: no title executable found. Pass --title PATH or set BOXON_TITLE_EXE." >&2
@@ -379,86 +327,30 @@ if ! flock -n 9; then
   }
 fi
 
-OVERLAY_CONF="$HOME/.config/boxon/overlay.conf"
-OVERLAY_BAK=""
-if [[ -f "$OVERLAY_CONF" ]]; then
-  OVERLAY_BAK="$(mktemp)"
-  cp -f "$OVERLAY_CONF" "$OVERLAY_BAK"
-fi
 restore_overlay() {
   if [[ "${KEEP_WINESERVER}" -eq 0 ]]; then
-    local run_prefix="${WINEPREFIX:-${STEAM_COMPAT_DATA_PATH:-$HOME/.local/share/victory-proton-custom}/pfx}"
-    WINEPREFIX="$run_prefix" "$HOME/.local/share/victory-proton/proton-custom/files/bin/wineserver" -k 2>/dev/null || true
+    boxon_kill_wineserver
   fi
-  if [[ -n "$OVERLAY_BAK" && -f "$OVERLAY_BAK" ]]; then
-    mv -f "$OVERLAY_BAK" "$OVERLAY_CONF"
-  fi
+  boxon_restore_overlay
 }
 
 RT_BOOL="true"
-RT_ENV="1"
 if [[ "$RT_OFF" -eq 1 ]]; then
   RT_BOOL="false"
-  RT_ENV="0"
 fi
 
-mkdir -p "$(dirname "$OVERLAY_CONF")"
-cat > "$OVERLAY_CONF" <<EOF
-# Boxon in-game overlay configuration
-present_mode = mailbox
-aniso = off
-mip_lod_bias = 0.00
-sharpen = off
-refresh_mb = 128
-mini_hud = ${MINI_HUD}
-render_scale = ${RENDER_SCALE}
-output_resolution = ${OUTPUT_RES}
-console_profile = ${CONSOLE_PROFILE}
-fps_limit = ${FPS_LIMIT}
-mip_drop = ${MIP_DROP}
-streaming_budget_mb = ${STREAMING_BUDGET}
-shadow_scale = ${SHADOW_SCALE}
-rt_enabled = ${RT_BOOL}
-EOF
+boxon_write_overlay
 
-PROTON="$HOME/.local/share/victory-proton/proton-custom/proton"
+PROTON="$RUNENV_PROTON"
 BIN_DIR="${BOXON_BIN_DIR:-$HOME/.cache/boxon-vulkan/bin}"
 EXE="$BIN_DIR/boxon-release.exe"
 
-export BOXON_BACKEND="vulkan"
-export BOXON_CONSOLE="$CONSOLE_PROFILE"
-export BOXON_FPS_LIMIT="$FPS_LIMIT"
-export BOXON_RENDER_SCALE="$RENDER_SCALE"
-export VKB_PRESENT_MODE="mailbox"
-export BOXON_OUTPUT="$OUTPUT_RES"
-if [[ "$FPS_LIMIT" == "0" ]]; then
-  export BOXON_FRAME_INTERVAL_MS="0"
-else
-  export BOXON_FRAME_INTERVAL_MS="$(python3 -c "print(f'{1000.0 / float($FPS_LIMIT):.3f}')")"
-fi
+DATA_DIR_EFFECTIVE="$EFFECTIVE_DATA_DIR"
+boxon_export_env
 export VKB_LIVE_LOG="$LIVE_DIR/vk.log"
-if [[ "${VKB_STATS:-0}" == "1" ]]; then
-  export VKB_STATS="1"
-else
-  unset VKB_STATS
-fi
-export VKB_MARKS="${VKB_MARKS:-0}"
 export VKB_LIVE_SHOT="$LIVE_DIR/shot"
 export VKB_TEXCHECK_LIMIT="$TEXCHECK_LIMIT"
-export BOXON_RT="$RT_ENV"
 export VKB_PORTWATCH_CSV="$LIVE_DIR/portwatch-frametimes.csv"
-export BOXON_WINDOW_MODE="borderless"
-export BOXON_DATA_DIR="$EFFECTIVE_DATA_DIR"
-export STEAM_COMPAT_DATA_PATH="$HOME/.local/share/victory-proton-custom"
-export STEAM_COMPAT_CLIENT_INSTALL_PATH="$HOME/.local/share/victory-proton"
-export PROTON_NO_PROTONFIXES="${PROTON_NO_PROTONFIXES:-1}"
-export PROTONFIXES_DISABLE="${PROTONFIXES_DISABLE:-1}"
-export PROTON_FSR4_UPGRADE="${PROTON_FSR4_UPGRADE:-0}"
-export WINE_UPSCALER_REPLACE="${WINE_UPSCALER_REPLACE:-0}"
-export SteamAppId="0"
-export BOXON_VKBACK="2"
-export UMEM_LAZY_UNBIND="0"
-export BOXON_UMEM_SO="$BIN_DIR/libvkback_unix.so"
 
 REPLAY_FILE=""
 REPLAY_GATE="$OUT_DIR/replay.gate"

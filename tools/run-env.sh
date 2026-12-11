@@ -1,0 +1,131 @@
+# shellcheck shell=bash
+# Preset, title, overlay and Wine environment setup shared by tools/smoke-gate.sh (measurement) and
+# tools/playtest.sh (a person playing), so both run the same configuration. Source it; do not run it.
+#
+# The functions read and set the caller's variables: CONSOLE_PROFILE, OUTPUT_RES, RENDER_SCALE,
+# RT_OFF, MIP_DROP, SHADOW_SCALE, STREAMING_BUDGET, FPS_LIMIT (each with a *_SET flag: 1 keeps an
+# explicit command-line value over the preset), MINI_HUD, TITLE_EXE, DATA_DIR_EFFECTIVE and BIN_DIR.
+
+RUNENV_PROTON_ROOT="$HOME/.local/share/victory-proton"
+RUNENV_PROTON="$RUNENV_PROTON_ROOT/proton-custom/proton"
+RUNENV_WINESERVER="$RUNENV_PROTON_ROOT/proton-custom/files/bin/wineserver"
+RUNENV_OVERLAY_CONF="$HOME/.config/boxon/overlay.conf"
+RUNENV_OVERLAY_BAK=""
+
+# boxon_preset_default VAR VALUE: VAR=VALUE unless VAR_SET is 1.
+boxon_preset_default() {
+  local set_flag="$1_SET"
+  [[ "${!set_flag:-0}" -eq 0 ]] && printf -v "$1" '%s' "$2"
+  return 0
+}
+
+# bare (1080p@0.50, RT off), series-s (1080p@0.67), series-x (4K@0.67), max (4K@1.00).
+boxon_apply_preset() {
+  local console output scale rt_off=0 mip=0 shadow=native streaming=0
+  case "$1" in
+    bare)     console=series-s output=1920x1080 scale=0.50 rt_off=1 mip=2 shadow=half streaming=1024 ;;
+    series-s) console=series-s output=1920x1080 scale=0.67 ;;
+    series-x) console=series-x output=3840x2160 scale=0.67 ;;
+    max)      console=series-x output=3840x2160 scale=1.00 ;;
+    *) return 2 ;;
+  esac
+  boxon_preset_default CONSOLE_PROFILE "$console"
+  boxon_preset_default OUTPUT_RES "$output"
+  boxon_preset_default RENDER_SCALE "$scale"
+  boxon_preset_default RT_OFF "$rt_off"
+  boxon_preset_default MIP_DROP "$mip"
+  boxon_preset_default SHADOW_SCALE "$shadow"
+  boxon_preset_default STREAMING_BUDGET "$streaming"
+  boxon_preset_default FPS_LIMIT 0
+}
+
+# Sets TITLE_EXE from the launcher's library folder (its largest executable) when it is empty.
+boxon_find_title() {
+  local conf="$HOME/.config/boxon/boxon-gui.toml" root candidate
+  [[ -z "${TITLE_EXE:-}" && -f "$conf" ]] || return 0
+  root="$(sed -n 's/^library_root = "\(.*\)"/\1/p' "$conf" | head -1 || true)"
+  [[ -n "$root" && -d "$root" ]] || return 0
+  candidate="$(find -L "$root" -maxdepth 1 -type f -name '*.exe' ! -iname '*crash*' -printf '%s %p\n' 2>/dev/null | sort -nr | head -1 | cut -d' ' -f2- || true)"
+  if [[ -n "$candidate" ]]; then
+    TITLE_EXE="Z:${candidate//\//\\}"
+  fi
+}
+
+# Writes the in-game overlay file for this run, keeping the user's for boxon_restore_overlay.
+boxon_write_overlay() {
+  local rt=true
+  [[ "$RT_OFF" -eq 1 ]] && rt=false
+  if [[ -f "$RUNENV_OVERLAY_CONF" ]]; then
+    RUNENV_OVERLAY_BAK="$(mktemp)"
+    cp -f "$RUNENV_OVERLAY_CONF" "$RUNENV_OVERLAY_BAK"
+  fi
+  mkdir -p "$(dirname "$RUNENV_OVERLAY_CONF")"
+  cat > "$RUNENV_OVERLAY_CONF" <<CONF
+# Boxon in-game overlay configuration
+present_mode = mailbox
+aniso = off
+mip_lod_bias = 0.00
+sharpen = off
+refresh_mb = 128
+mini_hud = ${MINI_HUD}
+render_scale = ${RENDER_SCALE}
+output_resolution = ${OUTPUT_RES}
+console_profile = ${CONSOLE_PROFILE}
+fps_limit = ${FPS_LIMIT}
+mip_drop = ${MIP_DROP}
+streaming_budget_mb = ${STREAMING_BUDGET}
+shadow_scale = ${SHADOW_SCALE}
+rt_enabled = ${rt}
+CONF
+}
+
+boxon_restore_overlay() {
+  if [[ -n "$RUNENV_OVERLAY_BAK" && -f "$RUNENV_OVERLAY_BAK" ]]; then
+    mv -f "$RUNENV_OVERLAY_BAK" "$RUNENV_OVERLAY_CONF"
+    RUNENV_OVERLAY_BAK=""
+  fi
+}
+
+boxon_kill_wineserver() {
+  local prefix="${WINEPREFIX:-${STEAM_COMPAT_DATA_PATH:-$HOME/.local/share/victory-proton-custom}/pfx}"
+  WINEPREFIX="$prefix" "$RUNENV_WINESERVER" -k 2>/dev/null || true
+}
+
+# The environment of a Vulkan run (the log, shot and trace paths are the caller's).
+boxon_export_env() {
+  export BOXON_BACKEND="vulkan"
+  export BOXON_CONSOLE="$CONSOLE_PROFILE"
+  export BOXON_FPS_LIMIT="$FPS_LIMIT"
+  export BOXON_RENDER_SCALE="$RENDER_SCALE"
+  export VKB_PRESENT_MODE="mailbox"
+  export BOXON_OUTPUT="$OUTPUT_RES"
+  if [[ "$FPS_LIMIT" == "0" ]]; then
+    export BOXON_FRAME_INTERVAL_MS="0"
+  else
+    BOXON_FRAME_INTERVAL_MS="$(python3 -c "print(f'{1000.0 / float($FPS_LIMIT):.3f}')")"
+    export BOXON_FRAME_INTERVAL_MS
+  fi
+  if [[ "${VKB_STATS:-0}" == "1" ]]; then
+    export VKB_STATS="1"
+  else
+    unset VKB_STATS
+  fi
+  export VKB_MARKS="${VKB_MARKS:-0}"
+  if [[ "$RT_OFF" -eq 1 ]]; then
+    export BOXON_RT="0"
+  else
+    export BOXON_RT="1"
+  fi
+  export BOXON_WINDOW_MODE="borderless"
+  export BOXON_DATA_DIR="$DATA_DIR_EFFECTIVE"
+  export STEAM_COMPAT_DATA_PATH="$HOME/.local/share/victory-proton-custom"
+  export STEAM_COMPAT_CLIENT_INSTALL_PATH="$RUNENV_PROTON_ROOT"
+  export PROTON_NO_PROTONFIXES="${PROTON_NO_PROTONFIXES:-1}"
+  export PROTONFIXES_DISABLE="${PROTONFIXES_DISABLE:-1}"
+  export PROTON_FSR4_UPGRADE="${PROTON_FSR4_UPGRADE:-0}"
+  export WINE_UPSCALER_REPLACE="${WINE_UPSCALER_REPLACE:-0}"
+  export SteamAppId="0"
+  export BOXON_VKBACK="2"
+  export UMEM_LAZY_UNBIND="0"
+  export BOXON_UMEM_SO="$BIN_DIR/libvkback_unix.so"
+}
