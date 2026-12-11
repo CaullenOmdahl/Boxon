@@ -22,7 +22,10 @@ use std::hash::{BuildHasherDefault, Hasher};
 use crate::ShaderError;
 use crate::ir::{Program, Value};
 
+mod factors;
 mod lanes;
+
+pub(crate) use factors::Join;
 
 use lanes::{Key, Lanes, TOO_LARGE};
 

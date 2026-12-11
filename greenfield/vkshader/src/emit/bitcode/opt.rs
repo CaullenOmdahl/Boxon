@@ -67,10 +67,15 @@ pub const WIDE: u32 = 64;
 /// and `simplify_cfg` MUST remain gated behind `EXTRA` until live `VKB_LIVE_SHOT` visual/exposure
 /// parity passes across presets; RDNA lowers float `fabs`/`fneg`/`copysign` via bitwise ops.
 pub const EXTRA: u32 = 128;
+/// Not a pass over the module: the lowering builds a lane condition from the
+/// AND or OR parts it factors into, oldest first, instead of node by node, so
+/// that guards under one parent condition share its mask (`lower.rs`,
+/// `boolean`, #259). The same lanes run the same instructions.
+pub const GUARDS: u32 = 256;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS;
 /// Every pass.
-pub const ALL: u32 = MODULE | FIRST | WIDE;
+pub const ALL: u32 = MODULE | FIRST | WIDE | GUARDS;
 /// The passes that run when nothing says which: every one but [`WIDE`],
 /// which no card has shown a gain for yet (`BOXON_SHADER_OPT=127` asks
 /// for it).

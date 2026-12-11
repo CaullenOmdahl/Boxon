@@ -18,7 +18,7 @@ use crate::io::{Barycentric, Export, Input, Interp, Io, Target};
 use crate::ir::{EXEC, Exit, Inst, Program, Reg, Value};
 use crate::native::{HwStage, NativeProgram, ResourceType, RootType, StageIo, Usage, UsedResource};
 use crate::resource::{Address, CODE, MEMORY, Resources, Role, Site, Source};
-use crate::structure::{Atom, Bool, LaneExit, Structured};
+use crate::structure::{Atom, Bool, Join, LaneExit, Structured};
 
 /// The ray-tracing node test (`image_bvh_intersect_ray`), a child module so
 /// it shares the emitter's state.
@@ -119,6 +119,8 @@ pub(crate) struct Lowered {
     pub cmp_preds: Vec<u8>,
     #[cfg(test)]
     pub selects: usize,
+    #[cfg(test)]
+    pub bool_joins: usize,
 }
 
 pub(crate) struct Parts<'a> {
@@ -483,6 +485,9 @@ pub(super) struct Lower<'a> {
     /// IR block being lowered, and active instruction's IR guard.
     cur_ir: usize,
     cur_ir_guard: Option<crate::structure::Bool>,
+    /// The structure's lane conditions, copied to factor them in (`#259`,
+    /// [`Self::boolean`]): its nodes keep their ids, new ones are added.
+    factored: Option<crate::structure::Bools>,
     /// Whole-wave sections by block and start index.
     sections: HashMap<usize, HashMap<usize, super::wave::Section>>,
     /// Values written in a section that code outside it reads.
@@ -983,6 +988,7 @@ impl<'a> Lower<'a> {
                 .collect(),
             cur_ir: 0,
             cur_ir_guard: None,
+            factored: None,
             sections: HashMap::new(),
             section_out: HashSet::new(),
             code_table: None,
@@ -1185,6 +1191,8 @@ impl<'a> Lower<'a> {
             cmp_preds: self.s.m.cmp_preds(),
             #[cfg(test)]
             selects: self.s.m.select_count(),
+            #[cfg(test)]
+            bool_joins: self.s.m.bool_join_count(),
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
@@ -2528,6 +2536,32 @@ mod tests {
             img_heap.coherent_handles >= 1 && img_heap.uav_handles >= 2,
             "cross-barrier image UAV store+load must set both 0x1000 and 0x4000"
         );
+    }
+
+    #[test]
+    fn sibling_lane_guards_reuse_their_parents_mask() {
+        // INVARIANT (#259): exec narrowed twice without a branch, then two
+        // siblings under it: `a & b & x` and `a & b & y`. Joined oldest first
+        // both start from one `a & b` (three ANDs); node by node they would be
+        // `a & (b & x)` and `a & (b & y)` (four, and `a`, `b` both stay live).
+        let words = [
+            0x7D82_0501, // v_cmp_lt_u32 vcc_lo, v1, v2
+            0x877E_6A7E, // s_and_b32 exec_lo, exec_lo, vcc_lo
+            0x7D82_0702, // v_cmp_lt_u32 vcc_lo, v2, v3
+            0x877E_6A7E,
+            0xBE94_037E, // s_mov_b32 s20, exec_lo
+            0x7D82_0903, // v_cmp_lt_u32 vcc_lo, v3, v4
+            0x877E_6A7E,
+            0x4A00_0101, // v_add_nc_u32 v0, v1, v0
+            0xBEFE_0314, // s_mov_b32 exec_lo, s20
+            0x7D82_0304, // v_cmp_lt_u32 vcc_lo, v4, v1
+            0x877E_6A7E,
+            0x4A00_0102, // v_add_nc_u32 v0, v2, v0
+            0xBEFE_03C1, // s_mov_b32 exec_lo, -1
+        ];
+        let lowered = lowers_valu_lowered(&words).expect("lower");
+        assert_eq!(lowered.bool_joins, 3);
+        probe_and_validate_spirv(&lowered, "guard-factors");
     }
 
     fn probe_and_validate_spirv(lowered: &Lowered, tag: &str) {

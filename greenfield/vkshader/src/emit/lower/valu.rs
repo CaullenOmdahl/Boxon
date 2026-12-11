@@ -1,4 +1,5 @@
-//! VALU operand decode, modifiers, 64-bit helpers, 16-bit VALU, and packed f16 ops.
+//! VALU operand decode, modifiers, 64-bit helpers, 16-bit VALU, packed f16 ops, and the
+//! materialisation of lane conditions (`boolean`).
 
 use super::*;
 
@@ -512,6 +513,10 @@ impl<'a> Lower<'a> {
 
     // ---- lane booleans ----
 
+    /// Lane condition `b` as an `i1` in block `at`, one value per (block,
+    /// condition). A condition that splits into an AND or OR is joined oldest
+    /// part first ([`crate::structure::Bools::factors`]), so that conditions
+    /// with a common parent reuse its value.
     pub(super) fn boolean(&mut self, b: Bool, at: usize) -> Result<V, Why> {
         if b == Bool::TRUE || b == Bool::FALSE {
             return Ok(self.s.m.bool(b == Bool::TRUE));
@@ -519,7 +524,28 @@ impl<'a> Lower<'a> {
         if let Some(&v) = self.bools.get(&(at, b)) {
             return Ok(v);
         }
-        let (atom, lo, hi) = self.x.st.bools.node(b).expect("not a constant");
+        let bools = self.factored.get_or_insert_with(|| self.x.st.bools.clone());
+        // INVARIANT (#259): join oldest first, and read nodes from the copy
+        // (a part need not be a node of the structure's own tables). Built
+        // node by node, sibling guards share no mask and RADV spills SGPRs.
+        let parts = (super::shader_opt() & super::bitcode::opt::GUARDS != 0)
+            .then(|| bools.factors(b))
+            .flatten();
+        let node = bools.node(b);
+        if let Some((join, parts)) = parts {
+            let op = match join {
+                Join::And => Bin::And,
+                Join::Or => Bin::Or,
+            };
+            let mut v = self.boolean(parts[0], at)?;
+            for &part in &parts[1..] {
+                let part = self.boolean(part, at)?;
+                v = self.s.m.bin(at, op, v, part);
+            }
+            self.bools.insert((at, b), v);
+            return Ok(v);
+        }
+        let (atom, lo, hi) = node.expect("not a constant");
         let a = self.atom(atom, at)?;
         let m = &mut self.s.m;
         let v = match (lo, hi) {

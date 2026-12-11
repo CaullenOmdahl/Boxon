@@ -581,6 +581,20 @@ impl Module {
             .collect()
     }
 
+    /// Distinct `i1` ANDs and ORs: what is left of them once one instruction
+    /// stands for one value.
+    #[cfg(test)]
+    pub(crate) fn bool_join_count(&self) -> usize {
+        self.insts
+            .iter()
+            .filter_map(|i| match i.op {
+                Op::Bin(op @ (Bin::And | Bin::Or), a, b) if self.int_bits(i.ty) == Some(1) => Some((op as u8, a, b)),
+                _ => None,
+            })
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+    }
+
     #[cfg(test)]
     pub(crate) fn select_count(&self) -> usize {
         self.insts
