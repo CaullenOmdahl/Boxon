@@ -8,6 +8,12 @@ use super::*;
 
 impl Live {
     pub(super) fn present(&mut self, resources: &[u64]) {
+        // (#276) What this present shows is read by the display: not dead work.
+        if self.be.prof_tags.unread.armed() {
+            self.be.unread_named(resources);
+            self.be.unread_named(&self.present_planes);
+            self.be.unread_named(self.present_hint.as_slice());
+        }
         self.be.res.pins.advance_frame();
         let demoted = crate::demote::take_demoted();
         if !demoted.is_empty() {
@@ -180,8 +186,19 @@ impl Live {
                     }
                 }
                 let _ = std::fs::remove_file(&gp);
+            } else if self.be.prof_tags.unread.phase == crate::gpuprof::unread::Phase::Ahead {
+                // (#276) The frame after the profiled one is over: what nothing read.
+                for line in self.be.gpu_unread_report() {
+                    (self.log)(&line);
+                }
             }
-            if arm.start || gp.exists() {
+            // (#276) A `<shot>.gpuprof` request opens the census window one frame ahead: the lead
+            // frame hashes BLAS inputs, and the profile starts at the next present.
+            let lead = !arm.start && gp.exists() && self.be.prof_tags.unread.phase == crate::gpuprof::unread::Phase::Off;
+            if lead {
+                self.be.prof_tags.unread.begin();
+            }
+            if !lead && (arm.start || gp.exists()) {
                 let mut mode = crate::gpuprof::ProfTags::env_mode();
                 if gp.exists()
                     && std::fs::read_to_string(&gp).is_ok_and(|s| s.trim().eq_ignore_ascii_case("pass"))

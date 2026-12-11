@@ -288,6 +288,7 @@ impl VulkanBackend {
         if vk_geoms.is_empty() {
             return;
         }
+        let blas_pins_for_census = if self.prof_tags.unread.armed() { blas_pins.clone() } else { Vec::new() };
         for (va, sz) in blas_pins {
             self.res.pins.pin_transient(va, sz);
         }
@@ -302,6 +303,12 @@ impl VulkanBackend {
             existing.last_used_frame = self.present_no;
             self.rtas.live.stats.host_blas_reused += 1;
             return;
+        }
+        // INVARIANT (#276): after the static-reuse return, so the census counts only builds that
+        // reach the GPU; it only reads title memory (`gpuprof/unread.rs`), and only in its window.
+        if self.prof_tags.unread.armed() {
+            let tris = prim_counts.iter().map(|&p| u64::from(p)).sum();
+            self.unread_blas(dst_va, guest_flags, &blas_pins_for_census, tris);
         }
         let build_flags = if is_dynamic {
             if allow_update {
@@ -939,6 +946,7 @@ impl VulkanBackend {
         }
         self.rtas.live.blas_builds_pending_barrier = false;
         self.rtas.live.blas_update_war_guarded = false;
+        self.prof_tags.unread.tlas_build(dst_va);
         self.pf("rtas:  tlas sizes+record", t_rec);
 
         let t_slots = crate::tick::Tick::now();

@@ -753,6 +753,8 @@ impl VulkanBackend {
     /// or a global barrier when only a previous op's writes are the hazard.
     /// Returns the command buffer to record the op into (precise mode may start a new epoch).
     pub(crate) fn pre_op(&mut self, cb: vk::CommandBuffer, class: &'static str) -> vk::CommandBuffer {
+        // (#276) `pre_op_precise` takes `sync.clear_att`.
+        let clear_att = if self.prof_tags.unread.armed() { self.sync.clear_att } else { None };
         // An indirect op leaves the pass to the draw or dispatch it issues when its clamp runs
         // out of line (precise: the epoch's prologue).
         let keeps = class == "op: draw" || (self.sync.precise && class == INDIRECT_CLASS);
@@ -772,6 +774,10 @@ impl VulkanBackend {
         let cb = if self.sync.precise { self.pre_op_precise(cb, class) } else { self.pre_op_inner(cb); cb };
         // Copies of unaligned views the op reads, after the descriptor writes and barriers above.
         self.exact_copy_due(cb);
+        if self.prof_tags.unread.armed() {
+            // (#276) The op's timestamp is the next mark made.
+            self.unread_op(class, self.marks.len(), clear_att);
+        }
         self.mark(cb, class);
         self.hot_counts.inc_pre_op();
         cb
@@ -967,6 +973,10 @@ impl VulkanBackend {
             self.fail("host.bin footprint format unmapped", || format!("{f}"));
         }
         let (sb, image) = (st.buf, img.image);
+        if self.prof_tags.unread.armed() {
+            use ash::vk::Handle;
+            self.prof_tags.unread.upload(image.as_raw(), data.len() as u64);
+        }
         let r = self.record_setup(crate::gpuprof::SETUP_UPLOADS, |d, cb| unsafe {
             d.dev.cmd_copy_buffer_to_image(cb, sb, image, vk::ImageLayout::GENERAL, &regions);
         });

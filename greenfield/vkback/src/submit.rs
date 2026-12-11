@@ -68,6 +68,9 @@ impl VulkanBackend {
             return None;
         }
         let fills = std::mem::take(&mut self.sync.setup_fills);
+        if self.prof_tags.unread.armed() {
+            self.unread_fills(&fills);
+        }
         self.sync.setup_bytes = 0;
         let taped = self.sync.submitter.is_some() && self.sync.batch && self.vk.taping(true);
         let mut out = vec![];

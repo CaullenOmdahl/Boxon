@@ -385,7 +385,6 @@ impl RtasPool {
         slots
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn slots_for_guest_tlas(&self, guest_va: u64) -> Vec<u32> {
         self.structure_views
             .values()

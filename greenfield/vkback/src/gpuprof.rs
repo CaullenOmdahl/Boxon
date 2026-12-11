@@ -10,11 +10,13 @@
 //!   `BOTTOM_OF_PIPE` timestamps only at pass/command-buffer boundaries, collapsing consecutive
 //!   draws/dispatches inside a pass while tracking op counts and top pipelines without GPU stall.
 //!
-//! Both modes also report the render-pass split census ([`passsplit`], `#265`) and the setup command
-//! buffers' time by kind ([`setupsplit`]).
+//! Both modes also report the render-pass split census ([`passsplit`], `#265`), the setup command
+//! buffers' time by kind ([`setupsplit`]) and, one present after the profiled frame's report, the
+//! census of work nothing reads ([`unread`], `#276`).
 
 mod passsplit;
 mod setupsplit;
+pub(crate) mod unread;
 
 pub(crate) use setupsplit::{is_setup_class, SETUP_BLAS, SETUP_FILLS, SETUP_OTHER, SETUP_TLAS, SETUP_UPLOADS};
 
@@ -73,6 +75,8 @@ pub(crate) struct ProfTags {
     last_mark_label: &'static str,
     pass_ops: HashMap<u32, (u64, HashMap<u64, u64>)>,
     split: passsplit::PassSplit,
+    /// Census of work nothing reads (`#276`): its window outlives this frame's tags.
+    pub(crate) unread: unread::Unread,
 }
 
 impl ProfTags {
@@ -370,7 +374,14 @@ impl VulkanBackend {
         self.marks.clear();
         self.mark_tags.clear();
         self.prof_indirect.clear();
+        // INVARIANT (#276): the census window opened a frame ahead of the profiled frame (its lead
+        // frame hashed BLAS inputs) and closes one frame after it: the reset keeps it.
+        let mut unread = std::mem::take(&mut self.prof_tags.unread);
+        if unread.phase == unread::Phase::Lead {
+            unread.phase = unread::Phase::Profile;
+        }
         self.prof_tags = ProfTags {
+            unread,
             mode,
             census: ProfCensus {
                 sync_start: self.sync.sync_stats.clone(),
@@ -391,11 +402,13 @@ impl VulkanBackend {
         let mode = self.prof_tags.mode;
         let n = self.marks.len();
         if n < 2 {
+            self.prof_tags.unread.phase = unread::Phase::Off;
             return vec!["gpuprof: no marks recorded".into()];
         }
         let mut r = vec![0u64; n];
         let ok = unsafe { self.d.dev.get_query_pool_results(self.mk_pool, 0, &mut r, vk::QueryResultFlags::TYPE_64) };
         if ok.is_err() {
+            self.prof_tags.unread.phase = unread::Phase::Off;
             return vec![format!("gpuprof: query results not ready ({n} marks)")];
         }
         let period = unsafe { self.d.instance.get_physical_device_properties(self.d.phys) }.limits.timestamp_period as f64;
@@ -518,6 +531,12 @@ impl VulkanBackend {
                 _ => 'b',
             };
             out.push(format!("gpuprof ebarrier_sig kind={kch} sync={sb:#x}->{sa:#x} acc={ab:#x}->{aa:#x}: {count}"));
+        }
+        if self.prof_tags.unread.phase == unread::Phase::Profile {
+            let us_at: HashMap<usize, f64> = pairs.iter().map(|&(i, j)| (i, r[j].saturating_sub(r[i]) as f64 * period * 1e-3)).collect();
+            let op_us = self.prof_tags.unread.profile_marks().into_iter().map(|m| if mode == GpuProfMode::Op { us_at.get(&m).copied() } else { None }).collect();
+            self.prof_tags.unread.set_timing(op_us, |label| by_class.get(label).map_or(0.0, |v| v.0 / 1e3));
+            self.prof_tags.unread.phase = unread::Phase::Ahead;
         }
         let split = &self.prof_tags.split;
         let sync_ms = (mode == GpuProfMode::Op).then(|| {

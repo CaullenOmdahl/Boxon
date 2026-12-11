@@ -461,6 +461,7 @@ impl Backend for VulkanBackend {
         self.ensure_image(dst, true);
         self.ensure_image(src, true);
         self.used_now(src);
+        self.unread_named(&[dst, src]);
         self.census_copy_dst(dst);
         self.gpu_wrote(dst);
         self.twin_copy_use(dst, src);
@@ -507,6 +508,7 @@ impl Backend for VulkanBackend {
         let Some(cb) = self.sync.cb else { return };
         if let (Some(d), Some(s)) = (dst, src) {
             self.twin_copy_use(d.resource, s.resource);
+            self.unread_named(&[d.resource, s.resource]);
         }
         let cb = self.pre_op(self.sync.cb.unwrap_or(cb), "op: copy");
         let (Some(dst), Some(src)) = (dst, src) else { return };
@@ -611,6 +613,7 @@ impl Backend for VulkanBackend {
     fn resolve(&mut self, dst: Id, dst_sub: u32, src: Id, src_sub: u32, format: u32) {
         self.gpu_wrote(dst);
         self.twin_copy_use(dst, src);
+        self.unread_named(&[dst, src]);
         let Some(cb) = self.sync.cb else { return };
         let cb = self.pre_op(cb, "op: copy");
         let (Some(&d), Some(&s)) = (self.res.images.get(&dst), self.res.images.get(&src)) else {

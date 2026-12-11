@@ -380,6 +380,9 @@ impl Live {
             // INVARIANT (#258, #265, #226): a `gpuprof` frame records serially (workers write no marks
             // and feed no census), so nothing it reports about host gaps carries over to steady frames.
             && (!self.be.marks_on || self.be.marks.len() >= MK_CAP as usize)
+            // INVARIANT (#276): the census window (lead, profiled and ahead frames) records serially
+            // too, so the draw/clear/copy/fill/BLAS hooks see every op.
+            && !self.be.prof_tags.unread.serial()
             && self.be.ts_n >= TS_CAP
             && self.be.watch.is_none()
             && self.be.msdebug.is_none()

@@ -492,6 +492,11 @@ while kill -0 "\$PID" 2>/dev/null; do
           [[ ! -f "$LIVE_DIR/shot.gpuprof" ]] && break
           sleep 0.25
         done
+        # #276: the unread-work census closes one frame after the profiled frame's report.
+        for _ in \$(seq 1 40); do
+          grep -q "gpuprof unread rtas_redundant TLAS" "$LIVE_DIR/vk.log" 2>/dev/null && break
+          sleep 0.25
+        done
       fi
       if [[ "${NO_SHOT}" -eq 1 ]]; then
         SHOT_DONE=1
