@@ -39,6 +39,9 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+/// The node's address is a multiple of `1 << NODE_ALIGN_BITS` (64 bytes, [`bvh::node_address`]).
+const NODE_ALIGN_BITS: u32 = 6;
+
 /// Where the instruction's node is.
 #[derive(Clone, Copy)]
 enum NodeAt {
@@ -249,7 +252,10 @@ impl<'a> Lower<'a> {
             let at = self.s.m.select(c, inside, at, outside);
             return (handle, at, inside);
         }
-        let (handle, byte) = self.memory(low, high, guard, false);
+        // INVARIANT (#277): `low`/`high` are `bvh_address`'s (a multiple of 64), so the byte is
+        // written as a left shift by 6 (`memory_aligned`) for `bvh_node_words` to claim 16-byte
+        // alignment, and for `dxil-spirv` to prove it, on its `uvec4` loads.
+        let (handle, byte) = self.memory_aligned(low, high, guard, false, NODE_ALIGN_BITS);
         let mapped = self.page_there.expect("memory says");
         (handle, byte, mapped)
     }
@@ -280,8 +286,17 @@ impl<'a> Lower<'a> {
 
     /// `count` dwords of 64 bytes of a node from their byte `base` + `offset`
     /// (`base` computed, `offset` fixed), read four at a time.
+    ///
+    /// INVARIANT (#277): a group of four dwords at a multiple of 16 of a
+    /// node in title memory (no computed `base`) is read with alignment 16,
+    /// which the host compiler turns into one 128-bit load instead of four
+    /// 32-bit ones (a box node's 12 loads become 3). The claim rests on
+    /// [`Lower::bvh_memory`]'s byte being a shifted multiple of 64; a node
+    /// in a host buffer ([`NodeAt::Buffer`]) or a `base` that is not
+    /// (a triangle's vertices at the bytes the id dword names) keeps 4.
     fn bvh_node_words(&mut self, at: NodeAt, base: Option<V>, offset: u32, count: u32) -> Vec<V> {
-        let (undef, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+        let (undef, align4) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+        let in_memory = matches!(at, NodeAt::Memory { .. }) && base.is_none();
         let (handle, start_byte) = match at {
             NodeAt::Buffer { handle, byte } | NodeAt::Memory { handle, byte, .. } => (handle, byte),
         };
@@ -297,6 +312,11 @@ impl<'a> Lower<'a> {
             let k = self.s.m.i32(node_byte);
             let byte = self.s.m.bin(c, Bin::Add, byte, k);
             let mask = self.s.m.i8((1u8 << n) - 1);
+            let align = if in_memory && n == 4 && node_byte.is_multiple_of(16) {
+                self.s.m.i32(16)
+            } else {
+                align4
+            };
             let r = self.s.op(
                 c,
                 "rawBufferLoad.f32",

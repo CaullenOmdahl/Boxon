@@ -329,7 +329,29 @@ impl<'a> Lower<'a> {
     /// writable binding; no page is closed to stores (flatimpl dropped the t254
     /// directory, its u253 notes and the bounded-stores guard, user decision
     /// 2026-11-29). Goes on in another block.
-    pub(super) fn memory(&mut self, lo: V, hi: V, _guard: Option<V>, store: bool) -> (V, V) {
+    pub(super) fn memory(&mut self, lo: V, hi: V, guard: Option<V>, store: bool) -> (V, V) {
+        self.memory_aligned(lo, hi, guard, store, 0)
+    }
+
+    /// [`Self::memory`] for an address the caller knows is a multiple of
+    /// `1 << unit_bits` (0: no claim): the byte in the view is written as
+    /// `((lo >> unit_bits) & (slice_mask >> unit_bits)) << unit_bits` instead of
+    /// `lo & slice_mask`, the same value for such an address. The translator
+    /// to SPIR-V (`dxil-spirv`'s alignment matcher) reads a left shift by a
+    /// constant as a multiple of that power of two and does not read an AND
+    /// at all, so only this form lets it prove a 16-byte load wide.
+    ///
+    /// INVARIANT (#277): the BVH node reads (`intersect.rs` `bvh_memory`) are the caller; their
+    /// 64-byte alignment is `bvh_address`'s (256-byte base units plus `(pointer >> 3) << 6`).
+    /// Do not pass a `unit_bits` an address does not honour: its low bits would be cleared.
+    pub(super) fn memory_aligned(
+        &mut self,
+        lo: V,
+        hi: V,
+        _guard: Option<V>,
+        store: bool,
+        unit_bits: u32,
+    ) -> (V, V) {
         use super::shader::{FLAT_SLICE_BITS, FLAT_VIEWS, TITLE_ADDRESS_BITS, USER_MEMORY_BASE};
         let c = self.cur;
         let i32t = self.s.t.i32;
@@ -359,8 +381,15 @@ impl<'a> Lower<'a> {
         self.memory_lookups += 1;
         self.memory_read_handles += u32::from(read_only);
         let h = self.s.heap_handle(c, slot, false, true, (11 | uav, 0));
-        let within = k(self, (1 << FLAT_SLICE_BITS) - 1);
-        let byte = self.s.m.bin(c, Bin::And, lo, within);
+        let byte = if unit_bits == 0 {
+            let within = k(self, (1 << FLAT_SLICE_BITS) - 1);
+            self.s.m.bin(c, Bin::And, lo, within)
+        } else {
+            let (up, within) = (k(self, unit_bits), k(self, (1 << (FLAT_SLICE_BITS - unit_bits)) - 1));
+            let unit = self.s.m.bin(c, Bin::LShr, lo, up);
+            let unit = self.s.m.bin(c, Bin::And, unit, within);
+            self.s.m.bin(c, Bin::Shl, unit, up)
+        };
         // INVARIANT (#196): Out-of-bounds addresses clamp to `FLAT_VIEWS` (null view) above; do not
         // emit per-access inline `FLAT_PAST` atomic/store diamonds here, which bloat RADV ISA by
         // 2-3x and halve wave occupancy.

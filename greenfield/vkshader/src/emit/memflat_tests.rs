@@ -85,7 +85,7 @@ fn native(words: &[u32]) -> NativeProgram {
 }
 
 /// Lowers `body` in [`program`].
-fn lowered(body: &[u32]) -> lower::Lowered {
+pub(super) fn lowered(body: &[u32]) -> lower::Lowered {
     let native = native(&program(body));
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let st = structure::structure(&p).expect("structure");

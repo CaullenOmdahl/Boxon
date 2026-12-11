@@ -117,6 +117,9 @@ pub(crate) struct Lowered {
     /// accesses.
     #[cfg(test)]
     pub cmp_preds: Vec<u8>,
+    /// Every `rawBufferLoad` made, with its claimed and proven alignment.
+    #[cfg(test)]
+    pub raw_loads: Vec<super::bitcode::RawLoad>,
     #[cfg(test)]
     pub selects: usize,
     #[cfg(test)]
@@ -1189,6 +1192,8 @@ impl<'a> Lower<'a> {
             early_depth: self.s.flags & flags::EARLY_DEPTH_STENCIL != 0,
             #[cfg(test)]
             cmp_preds: self.s.m.cmp_preds(),
+            #[cfg(test)]
+            raw_loads: self.s.m.raw_loads(),
             #[cfg(test)]
             selects: self.s.m.select_count(),
             #[cfg(test)]

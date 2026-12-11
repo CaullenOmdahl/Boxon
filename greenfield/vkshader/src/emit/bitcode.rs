@@ -172,6 +172,18 @@ enum Op {
     CmpXchg(V, V, V),
 }
 
+/// A `rawBufferLoad` of the module, for the tests ([`Module::raw_loads`]).
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RawLoad {
+    /// The components read, as the mask of the call.
+    pub mask: u8,
+    /// The alignment the call's last operand says the byte offset has.
+    pub claimed: u32,
+    /// The alignment the byte offset provably has ([`Module::proven_multiple`]).
+    pub proven: u64,
+}
+
 #[derive(Debug, Clone)]
 struct Inst {
     ty: Ty,
@@ -579,6 +591,55 @@ impl Module {
                 }
             })
             .collect()
+    }
+
+    /// Every `rawBufferLoad` the module makes: its component mask, the alignment its last operand
+    /// claims, and the alignment [`Self::proven_multiple`] proves of its byte offset.
+    #[cfg(test)]
+    pub(crate) fn raw_loads(&self) -> Vec<RawLoad> {
+        self.insts
+            .iter()
+            .filter_map(|i| {
+                let Op::Call(f, args) = &i.op else { return None };
+                if self.funcs[*f as usize].name != "dx.op.rawBufferLoad.f32" {
+                    return None;
+                }
+                let int = |k: usize| self.int_value(args[k]).unwrap_or(0) as u32;
+                Some(RawLoad {
+                    mask: int(4) as u8,
+                    claimed: int(5),
+                    proven: self.proven_multiple(args[2]),
+                })
+            })
+            .collect()
+    }
+
+    /// The largest power of two `v` is provably a multiple of, by the rules `dxil-spirv`'s offset
+    /// matcher has (`opcodes/dxil/dxil_common.cpp`): a constant is a multiple of its lowest set bit,
+    /// a sum, difference, OR or XOR of its operands' least, a left shift by a constant of the
+    /// shifted value's times that power, a product of its factors' product. Anything else
+    /// (an AND, a right shift, a load) proves nothing beyond 1.
+    #[cfg(test)]
+    pub(crate) fn proven_multiple(&self, v: V) -> u64 {
+        const CAP: u64 = 1 << 32;
+        match v {
+            V::Const(_) => match self.int_value(v) {
+                Some(0) | None => CAP,
+                Some(x) => 1 << (x as u64).trailing_zeros(),
+            },
+            V::Inst(i) => match self.insts[i as usize].op {
+                Op::Bin(Bin::Add | Bin::Sub | Bin::Or | Bin::Xor, a, b) => {
+                    self.proven_multiple(a).min(self.proven_multiple(b))
+                }
+                Op::Bin(Bin::Shl, a, k) => match self.int_value(k) {
+                    Some(k) if k < 32 => (self.proven_multiple(a) << k).min(CAP),
+                    _ => 1,
+                },
+                Op::Bin(Bin::Mul, a, b) => (self.proven_multiple(a).saturating_mul(self.proven_multiple(b))).min(CAP),
+                _ => 1,
+            },
+            _ => 1,
+        }
     }
 
     /// Distinct `i1` ANDs and ORs: what is left of them once one instruction

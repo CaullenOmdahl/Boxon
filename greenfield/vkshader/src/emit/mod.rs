@@ -87,6 +87,8 @@ mod counted;
 mod halves;
 pub mod rules;
 #[cfg(test)]
+mod bvh_tests;
+#[cfg(test)]
 mod firstlane_tests;
 #[cfg(test)]
 mod lds_bounds_tests;

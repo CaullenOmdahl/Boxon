@@ -382,6 +382,15 @@ Software traversal is faster, steadier at p95, and does not take the `gfxhub` fa
 
 ---
 
+## U16 — BVH node reads were 12 scalar loads per box node (`#277`) — T1 static fix, offline SPIR-V evidence only; no live A/B yet
+
+- **Tier / evidence:** T1. `intersect.rs` `bvh_node_words` asked for four dwords per `rawBufferLoad` (mask `0xF`) at alignment `4`, over the byte `lo & 0x7FFFFFFF` (`memory.rs`) `+ 16 / 32 / 48`. `dxil-spirv`'s offset matcher (`dxil_common.cpp`) reads add / sub / or / xor / shl / mul and **not `and`**, so it could not prove 16-byte alignment and split every 128-bit read into four `uint` loads (`12` per 32-bit box node, `3` after the fix). `bvh_address` is a multiple of `64` by construction (`(base << 8) + ((pointer >> 3) << 6)`), so the byte is now written `((lo >> 6) & 0x1FFFFFF) << 6` (`Lower::memory_aligned(.., 6)`, same value for such an address) and the loads claim alignment `16`. Obligation `O43`; `TRANSLATOR_VERSION 17 -> 18`.
+- **Offline SPIR-V (`f22a76fc`, `translate-dir` + `dxil-probe` + `spirv-val --target-env vulkan1.3`, default `BOXON_*`, read-only extract from `source.sqlite`):** `0` failures before and after. `OpLoad` `470 -> 350` (scalar `uint` `402 -> 242`, `v4uint` `0 -> 40`: `160` scalar loads became `40` 128-bit ones), SPIR-V `261,756 -> 254,876` bytes. `robustBufferAccess2` is untouched (the loads still go through the guarded storage-buffer binding).
+- **What this does not show:** no GPU ran. The offline ISA effect (`vk-xlcost`: buffer-load instructions, VGPRs, waterfalls) and the live `--gpuprof` / frame check (`f22a76fc` was `1.6-2.0 ms` of `~24 ms` dispatch on `outside`) are still to do; per Rule 11 the fix is not claimed to move a live symptom until a T2/T3 A/B on `f22a76fc` and the other BVH walkers (`3592426e`, `6d7fe774`, `36f04a4e`) says so. RADV may already merge some of the scalar loads (see `U6`), so the ISA gain can be smaller than `4x`.
+- **Covers:** only a node in title memory with no computed `base`; a node in a host buffer (`NodeAt::Buffer`) keeps alignment `4`, as do the id dword and a triangle's vertices.
+
+---
+
 ## Ranked GPU time per frame (`outside`, RX 6800, Mesa 26.3.2, 2026-12-12)
 
 All three presets are GPU-bound; host idle is under `3 ms/frame` (the U5 threshold). Rank the GPU, not submission.
