@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+ccd = { path = "../../greenfield/ccd" }
 anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true

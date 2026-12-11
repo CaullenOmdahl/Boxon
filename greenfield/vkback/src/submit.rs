@@ -275,6 +275,7 @@ impl VulkanBackend {
         let state: std::sync::Arc<(std::sync::Mutex<SubState>, std::sync::Condvar)> = Default::default();
         let (dev, queue, timeline, async_timeline, st, mem) = (self.d.dev.clone(), self.d.queue, self.timeline, self.d.async_timeline, state.clone(), self.d.keep.clone());
         let spawned = std::thread::Builder::new().name("vkback-submit".into()).spawn(move || {
+            ccd::pin(ccd::Group::Renderer);
             boost_thread_priority();
             while let Ok(first) = rx.recv() {
                 let mut jobs = vec![first];

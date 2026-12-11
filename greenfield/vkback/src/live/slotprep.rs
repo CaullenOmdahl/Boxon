@@ -874,8 +874,10 @@ unsafe impl Sync for SlotPrepPool {}
 impl SlotPrepPool {
     fn new() -> Arc<Self> {
         use std::sync::atomic::Ordering::{Acquire, Relaxed, Release, SeqCst};
-        let spawn_workers = std::thread::available_parallelism()
-            .map_or(MAX_PREP_WORKERS, |n| n.get().saturating_sub(1))
+        // INVARIANT (#268): sized from the placed domain when `BOXON_CCD` is active (`available_parallelism()`
+        // follows the creating thread's mask), and the workers place themselves below.
+        let spawn_workers = ccd::parallelism(ccd::Group::Renderer)
+            .map_or(MAX_PREP_WORKERS, |n| n.saturating_sub(1))
             .clamp(1, MAX_PREP_WORKERS);
         let initial_job = SlotPrepJob {
             epoch: 0,
@@ -907,6 +909,7 @@ impl SlotPrepPool {
             let _ = std::thread::Builder::new()
                 .name(format!("vkback-slot{worker_idx}"))
                 .spawn(move || {
+                    ccd::pin(ccd::Group::Renderer);
                     let wake = &p.workers[worker_idx];
                     let mut seen_epoch = 0u64;
                     let mut last_was_commit = true;

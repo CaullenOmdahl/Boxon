@@ -28,6 +28,7 @@ use std::os::windows::io::FromRawHandle;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
+use boxon_core::affinity::{Group, pin_worker_ccd};
 use boxon_formats::bcpack::{self, Tables};
 
 use crate::modules::files;
@@ -624,12 +625,19 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        // INVARIANT (#268): with `BOXON_CCD` active the pool is sized from the placed domain (not all
+        // logical CPUs: workers beyond it would only queue on the same cores) and each worker places itself.
+        let workers = boxon_core::affinity::parallelism(Group::Offload)
+            .or_else(|| std::thread::available_parallelism().ok().map(std::num::NonZero::get))
+            .unwrap_or(4);
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(|| {
+                        pin_worker_ccd(Group::Offload);
+                        work(scheduler)
+                    })
                     .is_ok()
             })
             .count();

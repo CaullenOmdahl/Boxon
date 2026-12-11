@@ -707,6 +707,7 @@ impl WorkerState {
 }
 
 fn worker(f: &Fns, family: u32, timeline: vk::Semaphore, q: &TapeQueue, failed: &AtomicU64) {
+    ccd::pin(ccd::Group::Renderer);
     crate::submit::boost_thread_priority();
     let mut st = WorkerState { pool: make_pool(&f.dev, family), free: vec![], inflight: Default::default() };
     if st.pool != vk::CommandPool::null() {

@@ -12,6 +12,7 @@ ash = "=0.38.0"
 umem = { path = "../../umem" }
 umem-ops = { path = "../umem-ops" }
 vkback = { path = "../../vkback" }
+ccd = { path = "../../ccd" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "=0.2.191"

@@ -275,6 +275,7 @@ fn log_line(s: &str) {
         let (tx, rx) = std::sync::mpsc::channel::<String>();
         let _ = std::thread::Builder::new().name("vkback-log".into()).spawn(move || {
             use std::io::Write;
+            ccd::pin(ccd::Group::Offload);
             let mut file = std::env::var_os("VKB_LIVE_LOG").and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
             while let Ok(line) = rx.recv() {
                 let _ = writeln!(std::io::stderr(), "{line}");
@@ -289,6 +290,10 @@ fn log_line(s: &str) {
 }
 
 fn renderer(rx: std::sync::mpsc::Receiver<Vec<u8>>) {
+    // INVARIANT (#268): `vkback-live` is created lazily from a title-side call, so it inherits that thread's mask;
+    // it places itself (explicitly, "no restriction" included) before anything else, then says once where.
+    ccd::pin(ccd::Group::Renderer);
+    ccd::announce(log_line);
     // umem comes up with the title's first GPU allocation, usually before any GPU call.
     let m = loop {
         if let Some(m) = mem_arc() {
@@ -494,6 +499,7 @@ fn renderer(rx: std::sync::mpsc::Receiver<Vec<u8>>) {
 /// The list stage's thread: each batch of the title through `Decoder::decode`, on to the renderer;
 /// the batches the renderer is done with come back for their buffers (`Decoder::reuse`).
 fn decoder(mut dec: vkback::live::Decoder, rx: std::sync::mpsc::Receiver<Vec<u8>>, tx: std::sync::mpsc::Sender<vkback::live::Decoded>, back: std::sync::mpsc::Receiver<vkback::live::Decoded>) {
+    ccd::pin(ccd::Group::Renderer);
     while let Ok(b) = rx.recv() {
         let n = b.len() as u64;
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

@@ -121,10 +121,11 @@ fn pool() -> &'static Pool {
         let n = crate::envc!("VKB_TRANSLATE_THREADS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| (n.get() / 3).clamp(4, 8)))
+            .unwrap_or_else(|| ccd::parallelism(ccd::Group::Offload).map_or(4, |n| (n / 3).clamp(4, 8)))
             .max(1);
         for i in 0..n {
-            let _ = std::thread::Builder::new().name(format!("vkback-xlate{i}")).spawn(move || loop {
+            // INVARIANT (#268): `placed` pins first, before any work, so the thread never runs on its creator's mask.
+            let _ = std::thread::Builder::new().name(format!("vkback-xlate{i}")).spawn(ccd::placed(ccd::Group::Offload, move || loop {
                 let (key, job) = {
                     let mut g = umem::lockwait::lock(&p.q).unwrap_or_else(|e| e.into_inner());
                     loop {
@@ -139,7 +140,7 @@ fn pool() -> &'static Pool {
                 guarded(if key.is_empty() { "(unkeyed job)" } else { &key }, job);
                 *umem::lockwait::lock(&p.done.0).unwrap_or_else(|e| e.into_inner()) += 1;
                 p.done.1.notify_all();
-            });
+            }));
         }
         p
     })

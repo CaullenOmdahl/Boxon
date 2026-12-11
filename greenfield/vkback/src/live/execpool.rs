@@ -178,6 +178,7 @@ pub(super) fn ensure_workers(pool: &Arc<ListPool>, want_helpers: usize) -> usize
 }
 
 fn worker_main(pool: Arc<ListPool>, _worker_idx: usize) {
+    ccd::pin(ccd::Group::Renderer);
     let mut rec = ListRec::new();
     let mut att_written = HashSet::default();
     let mut ws = WorkerScratch::default();

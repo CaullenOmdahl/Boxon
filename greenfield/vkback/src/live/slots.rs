@@ -165,8 +165,9 @@ impl Live {
                 let mut active_slots = slots;
                 static AVAIL_THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
                 let avail = *AVAIL_THREADS.get_or_init(|| {
-                    std::thread::available_parallelism()
-                        .map_or(MAX_PREP_THREADS, |n| n.get())
+                    // INVARIANT (#268): the placed domain's CPUs when `BOXON_CCD` is active (see slotprep.rs).
+                    ccd::parallelism(ccd::Group::Renderer)
+                        .unwrap_or(MAX_PREP_THREADS)
                         .clamp(2, MAX_PREP_THREADS)
                 });
                 let fast_aside = self.be.can_fast_aside_buf();

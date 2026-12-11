@@ -13,6 +13,8 @@ ash = "=0.38.0"
 serde_json = "1"
 png = "0.18"
 umem = { path = "../umem" }
+# Where Boxon's worker threads run on a multi-CCD CPU (`BOXON_CCD`, #268).
+ccd = { path = "../ccd" }
 vicrec = { path = "../vicrec" }
 blake3 = "1"
 memchr = "2"

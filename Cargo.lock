@@ -260,6 +260,7 @@ name = "boxon-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ccd",
  "serde",
  "tempfile",
  "thiserror 2.0.21",
@@ -532,6 +533,14 @@ checksum = "02f0e023adb368345ce0ca6cdfc0f24a06554468d0e8503e14a0841de79bfa69"
 dependencies = [
  "find-msvc-tools",
  "shlex",
+]
+
+[[package]]
+name = "ccd"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "tempfile",
 ]
 
 [[package]]
@@ -4437,6 +4446,7 @@ dependencies = [
  "blake3",
  "boxon-formats",
  "boxon-vkshader",
+ "ccd",
  "frame",
  "libc",
  "memchr",
@@ -4455,6 +4465,7 @@ name = "vkback-bridge"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "ccd",
  "libc",
  "umem",
  "umem-ops",

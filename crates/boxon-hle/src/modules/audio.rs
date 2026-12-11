@@ -792,6 +792,8 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("boxon XMA decoder".into())
                 .spawn(|| {
+                    // INVARIANT (#268): the decoder is an offload thread; placed before it raises its priority.
+                    boxon_core::affinity::pin_worker_ccd(boxon_core::affinity::Group::Offload);
                     raise_priority();
                     loop {
                         xma().pump();

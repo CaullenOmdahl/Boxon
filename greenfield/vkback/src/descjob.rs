@@ -719,12 +719,14 @@ fn start_helper() -> Option<Helper> {
     std::thread::Builder::new()
         .name("vkback-desc".into())
         .spawn(move || {
+            ccd::pin(ccd::Group::Renderer);
             let pool: Arc<ShardPoolHub> = Arc::new(ShardPoolHub::default());
             for worker in 0..(DESC_SHARDS - 1) {
                 let pool_w = pool.clone();
                 let _ = std::thread::Builder::new()
                     .name(format!("vkback-desc{}", worker + 1))
                     .spawn(move || {
+                        ccd::pin(ccd::Group::Renderer);
                         let mut seen = 0u64;
                         loop {
                             let (ctx, mem, mut jobs, mut chunk_jobs) = {

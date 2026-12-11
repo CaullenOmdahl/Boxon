@@ -416,6 +416,14 @@ Software traversal is faster, steadier at p95, and does not take the `gfxhub` fa
 
 ---
 
+## U18 — Cross-CCD placement of Boxon's worker threads (`#268`) — T0 hypothesis; Phase A built (opt-in), nothing measured
+
+- **Hypothesis (T0):** on a 2-CCD host (Ryzen 9 5900X: L3 domains `0-5,12-17` and `6-11,18-23`) unplaced Boxon workers and title threads migrate across the CCD boundary and evict each other's L3, which costs `Bare` CPU frame time (~31.5 ms/f). No run has attributed any time to it.
+- **Built offline (T1, no live claim):** `BOXON_CCD=off|auto|<n>|0x<mask>` and `BOXON_CCD_GROUPS=all|offload|renderer` (`greenfield/ccd`, `boxon-core` `affinity.rs`; obligation `O43`). Unset is a strict no-op. The unit tests prove the topology parsing and the selection, not any frame-time effect.
+- **Cheapest discriminating tests (still to run, in this order, one variable per run, `n >= 3` interleaved pairs on `Bare`):** (0) Phase 0 probes with no placement: per-thread `Cpus_allowed_list` and last CPU from `/proc/<pid>/task/*/{status,stat}`, `perf stat -e cpu-migrations`, and the title's calls to the affinity / topology APIs; zero-code `taskset -c 0-5,12-17` (halves the cores, so a loss does not rule Phase A out). (1) `BOXON_CCD=auto BOXON_CCD_GROUPS=offload`. (2) `BOXON_CCD=auto BOXON_CCD_GROUPS=renderer`. (3) `all`. Read `ccd: placing ...` in the log and `Cpus_allowed_list` per thread first; then the metric that must move: cross-CCD migrations, then renderer / title CPU ms/f; 1% lows must not regress, `0` faults, `0` dropped lists.
+- **Kill switch:** `BOXON_CCD=off`. Revert a group whose target metric does not move, or whose 1% lows regress; a clean win hidden by a co-dominant ceiling follows Rule 17.
+- **Not built:** Phase B (confining the title to one CCD: topology queries and affinity/ideal-processor remaps in `kernel.rs`, `rdpid`); it waits for Phase 0 to show title threads straddling.
+
 ## Ranked GPU time per frame (`outside`, RX 6800, Mesa 26.3.2, 2026-12-12)
 
 All three presets are GPU-bound; host idle is under `3 ms/frame` (the U5 threshold). Rank the GPU, not submission.

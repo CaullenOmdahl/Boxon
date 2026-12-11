@@ -534,7 +534,8 @@ pub fn play_threads() -> usize {
 /// Workers while loading or waiting for pipelines: all cores but two (at least the play count),
 /// capped on Windows AMD drivers (`0x1002`) unless `VKB_PIPE_THREADS` overrides it.
 pub fn busy_threads() -> usize {
-    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    // INVARIANT (#268): from the placed domain when `BOXON_CCD` is active, not from the creating thread's mask.
+    let cores = ccd::parallelism(ccd::Group::Offload).unwrap_or(4);
     compute_busy_threads(
         cores,
         play_threads(),
@@ -607,6 +608,8 @@ impl Workers {
         for i in 0..all {
             let (dev, queue, done, gpl) = (dev.clone(), queue.clone(), done.clone(), gpl.clone());
             if let Ok(h) = std::thread::Builder::new().name(format!("vkback-pipe{i}")).spawn(move || {
+                // INVARIANT (#268): placed before any job, so the worker never runs on its creator's mask.
+                ccd::pin(ccd::Group::Offload);
                 let my_tid = current_worker_tid();
                 loop {
                     let job = {

@@ -476,6 +476,51 @@ fn wiki_ledgers_and_hard_rules_present() {
     assert_eq!(vkback::fmt::VIEW_RAW_TWIN, boxon_vkshader::emit::VIEW_RAW_TWIN);
 }
 
+/// `BOXON_CCD` placement (#268, docs/wiki/obligations.md O43): every worker thread of the two groups places
+/// itself (`ccd::pin` / `ccd::placed`, the very first thing it does, because Linux threads inherit their creator's
+/// mask and `vkback-live` is created from a title-side call), and the pools that sized themselves from
+/// `available_parallelism()` (which follows the calling thread's mask) size from `ccd::parallelism` instead.
+/// A pass that adds or moves a worker without the pin, or puts `available_parallelism()` back, fails here.
+#[test]
+fn worker_threads_place_themselves_268() {
+    let root = repo_root();
+    let read = |rel: &str| std::fs::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"));
+    let mut failures = vec![];
+    // (file, needle, how many times it must appear)
+    let wants: &[(&str, &str, usize)] = &[
+        ("greenfield/vkback/src/xlate.rs", "ccd::placed(ccd::Group::Offload", 1),
+        ("greenfield/vkback/src/xlate.rs", "ccd::parallelism(ccd::Group::Offload)", 1),
+        ("greenfield/vkback/src/pipejob.rs", "ccd::pin(ccd::Group::Offload)", 1),
+        ("greenfield/vkback/src/pipejob.rs", "ccd::parallelism(ccd::Group::Offload)", 1),
+        ("greenfield/vkback/src/live/slotprep.rs", "ccd::pin(ccd::Group::Renderer)", 1),
+        ("greenfield/vkback/src/live/slotprep.rs", "ccd::parallelism(ccd::Group::Renderer)", 1),
+        ("greenfield/vkback/src/live/slots.rs", "ccd::parallelism(ccd::Group::Renderer)", 1),
+        ("greenfield/vkback/src/descjob.rs", "ccd::pin(ccd::Group::Renderer)", 2),
+        ("greenfield/vkback/src/live/execpool.rs", "ccd::pin(ccd::Group::Renderer)", 1),
+        ("greenfield/vkback/src/tape.rs", "ccd::pin(ccd::Group::Renderer)", 1),
+        ("greenfield/vkback/src/submit.rs", "ccd::pin(ccd::Group::Renderer)", 1),
+        ("greenfield/wine/vkback-bridge/src/lib.rs", "ccd::pin(ccd::Group::Renderer)", 2),
+        ("greenfield/wine/vkback-bridge/src/lib.rs", "ccd::pin(ccd::Group::Offload)", 1),
+        ("greenfield/wine/vkback-bridge/src/lib.rs", "ccd::announce(log_line)", 1),
+        ("crates/boxon-hle/src/modules/vk_hle/dstorage.rs", "pin_worker_ccd(Group::Offload)", 1),
+        ("crates/boxon-hle/src/modules/vk_hle/dstorage.rs", "affinity::parallelism(Group::Offload)", 1),
+        ("crates/boxon-hle/src/modules/audio.rs", "pin_worker_ccd(boxon_core::affinity::Group::Offload)", 1),
+    ];
+    for (rel, needle, n) in wants {
+        let found = read(rel).matches(needle).count();
+        if found != *n {
+            failures.push(format!("{rel}: expected {n} x `{needle}`, found {found} (#268)"));
+        }
+    }
+    for rel in ["xlate.rs", "pipejob.rs", "live/slotprep.rs", "live/slots.rs"] {
+        let text = read(&format!("greenfield/vkback/src/{rel}"));
+        if non_test(rel, &text).iter().any(|l| !l.trim_start().starts_with("//") && l.contains("available_parallelism")) {
+            failures.push(format!("{rel}: sizes a pool from available_parallelism(), which follows the creating thread's mask; use ccd::parallelism (#268)"));
+        }
+    }
+    assert!(failures.is_empty(), "BOXON_CCD placement:\n  {}", failures.join("\n  "));
+}
+
 /// Cross-crate wire contracts (#190): `umem`, `vkback`, and `boxon-vkshader` must agree on
 /// title address bits, `SLOT_STRIDES` bitflags/layout, `RAW_TWIN`, and `flatviews` constants.
 #[test]

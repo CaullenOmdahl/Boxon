@@ -4,6 +4,7 @@ members = [
     "crates/*",
     "apps/*",
     "xtask",
+    "greenfield/ccd",
     "greenfield/vicrec",
     "greenfield/frame",
     "greenfield/umem",

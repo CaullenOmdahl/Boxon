@@ -1,0 +1,12 @@
+[package]
+name = "ccd"
+version = "0.1.0"
+edition = "2024"
+description = "CCD / L3-domain aware thread placement for Boxon's worker threads (BOXON_CCD)"
+publish = false
+
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.191"
+
+[dev-dependencies]
+tempfile.workspace = true

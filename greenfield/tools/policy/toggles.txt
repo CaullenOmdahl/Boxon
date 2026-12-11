@@ -34,6 +34,8 @@ BOXON_RT               option 0 = disable ray tracing via overlay/launcher prese
 BOXON_HW_RT            option default 0 (v0.9.0): software BVH traversal; 1 opts in to hardware VK_KHR_ray_query / RTAS (rtas.rs, rayquery.rs)
 BOXON_HW_RT_LIFT       option 0 = disable BVH loop lifting to VK_KHR_ray_query in vkshader when BOXON_HW_RT=1 (rayquery.rs, shader.rs)
 VKB_HW_RT              option alias of BOXON_HW_RT (default 0); an explicit off in either wins (rtas.rs)
+BOXON_CCD              ab     thread placement on multi-CCD CPUs (#268): off/unset = none; auto = last L3 domain; <n> = n-th L3 domain; 0x<mask> = CPUs; read by the `ccd` crate for libvkback_unix.so and by boxon-core affinity.rs for the PE side
+BOXON_CCD_GROUPS       ab     which thread groups BOXON_CCD places: all (default), offload (dstorage, XMA, xlate, pipe, log) or renderer (live, decode, slot, desc, list, rec, submit); one group per run for the A/B (#268, ccd crate)
 VKB_STRICT             option 1 = every rule-32 error (umem loud.rs, boxon-hle loud.rs) aborts with its line and a stack; gates run once per branch with it (AGENTS.md rule 32d)
 VKB_GPL                ab     0 = disable VK_EXT_graphics_pipeline_library fast-linking (use monolithic graphics pipelines, gpl.rs)
 VKB_BUFFER_ROBUSTNESS  ab     1 = title pipelines use robustBufferAccess (not 2) for uniform and storage buffers (VK_EXT_pipeline_robustness) so RADV may merge scalar loads; unset/2 = device default; removed when #263's live A/B decides (dev/robust.rs)
