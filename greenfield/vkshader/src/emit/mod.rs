@@ -308,6 +308,8 @@ pub fn builder_bounds() -> bool {
 ///   which half has a lane (where every lane has one).
 ///   64 the dwords of one console load read by one call for every four
 ///   (not on unless asked: `383` is every pass with it).
+///   128 the experimental extra passes (`bitcode::opt::EXTRA`; not on
+///   unless asked).
 ///   256 a lane condition built from its AND or OR parts, oldest first, so
 ///   guards under one condition share its mask (`63`: every pass but this
 ///   and 64).
@@ -418,7 +420,11 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             Some(hex) => u32::from_str_radix(hex, 16).ok(),
             None => v.parse().ok(),
         });
-    parsed.map_or(bitcode::opt::DEFAULT, |n| n & bitcode::opt::ALL)
+    // INVARIANT (#165, #261): `EXTRA` is outside `ALL` and `DEFAULT`, but a
+    // value that asks for its bit gets it.
+    parsed.map_or(bitcode::opt::DEFAULT, |n| {
+        n & (bitcode::opt::ALL | bitcode::opt::EXTRA)
+    })
 }
 
 /// `BOXON_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
@@ -1346,7 +1352,11 @@ mod tests {
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
         assert_eq!(parse_shader_opt(Some("383")), all);
-        assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
+        // INVARIANT (#165, #261): `EXTRA` is reachable only when its bit is asked.
+        let extra = super::bitcode::opt::EXTRA;
+        assert_eq!(usual & extra, 0);
+        assert_eq!(parse_shader_opt(Some("447")), usual | extra);
+        assert_eq!(parse_shader_opt(Some("0xffffffff")), all | extra);
         assert_eq!(parse_shader_opt(Some("on")), usual);
     }
 
