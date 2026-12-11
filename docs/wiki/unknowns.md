@@ -354,6 +354,34 @@ Largest written attachments (all have views, so *unproven*): D32S8 `2560x1440` `
 
 ---
 
+## U15 — Default `BOXON_HW_RT=0` for `v0.9.0`: hardware RTAS vs software BVH traversal (`2026-12-12`) — T3 (A/B + live frames)
+
+**Question:** should hardware ray query / RTAS (`VK_KHR_acceleration_structure` + `VK_KHR_ray_query`) stay the default? `BOXON_HW_RT=0` keeps the title's ray tracing on (`BOXON_RT`, `rt_enabled`) and runs it through the software BVH traversal path (no RTAS builds, no lifted `OpRayQueryKHR` shaders).
+
+**A/B (T3; `n=4` runs per arm, `BOXON_HW_RT=1` vs `0`, same binaries and cache otherwise; preset and scenario as run by the release-candidate sweep, not restated here; the `600f` row is the 600-frame window):**
+
+| metric | `BOXON_HW_RT=1` | `BOXON_HW_RT=0` | delta |
+| :--- | ---: | ---: | ---: |
+| mean frame time | `46.65 ms` | `44.01 ms` | `-5.7%` |
+| p95 | `53.0 ms` | `49.1 ms` | `-7.4%` |
+| 600f FPS | `21.5` | `23.4` | `+8.8%` |
+| GPU busy | `45.7 ms` | `42.5 ms` | `-3.2 ms` |
+| faults | `1` `gfxhub` fault | `0` | |
+
+Software traversal is faster, steadier at p95, and does not take the `gfxhub` fault, so `0` is the default and `1` stays an opt-in.
+
+**Why the `9.3 ms` RTAS build cost cannot be bought back (so the answer is not "make `=1` cheaper").** `U14`'s `series-x` `setup` bucket is `9.27 ms` of ray-tracing builds per frame. `#276`'s census showed why it is irreducible here: `94%` of the BLAS triangles are dynamic (`66` builds/refits and `215,175` triangles per frame; only `9` builds, `12,175` triangles, had bytes equal to the previous build, est. `0.30 ms`), and `0` of `5` TLAS builds are untraced. `rtas/live_build.rs` already builds with `PREFER_FAST_BUILD | ALLOW_UPDATE` and refits in place. Skipping builds is not licensed (`U13`); fewer or cheaper builds would be a change to what the title asks for, not a runtime inefficiency (`AGENTS.md` Rule 8).
+
+**Cache parity (Rule 10), live:** `vk-store warm` on the new default keys `tr-d2bb79c2213c22fa` (`25779` shaders, `120.5 s` cold, `0 s` warm after); `BOXON_HW_RT=1` keys `tr-19fff33165df0498` (`112.8 s` cold). Different fingerprints, so the two modes never share translations. Both modes then ran with `0` translated shaders at run time, driven by `tools/bench-scenarios.sh` (warm, bake and run all took the same `boxon_hw_rt_value`).
+
+**Visual parity gate (T3 for "no regression from the flip"; default `BOXON_HW_RT=0`, `0` faults, `0` dropped lists, `0` translated in both):**
+- **`series-s` `outside`** (`1920x1080` at `0.67`, `shot-1.png`): **PASS.** Shop-window reflections (the street and trees reflected in the glass), awning and under-eave shadows, sunlit and bounced lighting on the facade and pavement, and the character all render correctly. The speckled skin on the forearms is also in the `BOXON_HW_RT=1` reference frame of the same scene (`series-s`, `outside`, same save), so it is not caused by this change. That window was an early-world `40 s` capture: `241` frames, `13.8` FPS mean (`p95 104 ms`), which overlaps stream-in and is not a steady-state number.
+- **`series-x` `driving`** (`3840x2160` at `0.67`, `shot-1.png`): **PASS.** Sky and cloud, the tree and rooftop shadows on the pavement, the car's body reflections and highlights, contact shadows under the vehicle and the character, HUD and fine geometry (wires, railings, signs) are all clean. `300`-frame window `24.1` FPS mean, p95 `51.5 ms`.
+
+**Not done:** a `BOXON_HW_RT=1` frame of `driving` (only `outside` has a reference) and a steady-state `80 s` A/B of `series-s`. Nothing here depends on them; a future change that touches RTAS or the lifted shaders must run both.
+
+---
+
 ## Ranked GPU time per frame (`outside`, RX 6800, Mesa 26.3.2, 2026-12-12)
 
 All three presets are GPU-bound; host idle is under `3 ms/frame` (the U5 threshold). Rank the GPU, not submission.
