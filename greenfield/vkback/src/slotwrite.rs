@@ -496,16 +496,11 @@ impl VulkanBackend {
                     // keep `prev_srv` when available, or bind a `<= 64 KiB` packed tail-mip fallback (#210).
                     let tp = crate::tick::Tick::now();
                     let no_room = rd.flags & 7 == 0 && address != 0 && self.desc.index_slots && self.texture_place() == crate::srclife::Place::None;
-                    let over_budget = rd.flags & 7 == 0
-                        && address != 0
-                        && self.desc.index_slots
-                        && self.live
-                        && !crate::placed::is_packed_tail_sized(&rd)
-                        && self.index_placed_over_budget_for(v.addr);
+                    let over_budget = address != 0 && self.desc.index_slots && self.live && self.index_placed_defers(&rd, v.addr);
                     self.pf("be:   placed: texture_place (VRAM/GTT lines, budget queries)", tp);
                     let has_valid_prev = srv && prev_srv.is_some_and(|p| !self.res.arena.is_fresh(p));
-                    let tail_fb = (!no_room && over_budget && srv && !has_valid_prev && self.res.texw.can_make_tail_fallback(self.res.frame_no))
-                        .then(|| crate::placed::tail_mip_first(&rd, first))
+                    let tail_fb = (!no_room && over_budget && srv)
+                        .then(|| crate::placed::tail_fallback_first(&rd, first, has_valid_prev, self.res.texw.can_make_tail_fallback(self.res.frame_no)))
                         .flatten();
                     let paced = over_budget && tail_fb.is_none();
                     let refused = no_room || paced;
@@ -538,7 +533,7 @@ impl VulkanBackend {
                     let made = self.make_image(&rd, id, Some(frame::texture::TexKey::Placed { address, desc: key_words }));
                     self.pf("be:  of which placed image creation (write_view)", t1);
                     if self.desc.index_slots && self.live && tail_fb.is_none() && made.is_ok() {
-                        self.index_placed_record(t1.elapsed().as_micros() as u64);
+                        self.index_placed_record(&rd, t1.elapsed().as_micros() as u64);
                     }
                     match made {
                         Ok(i) => {

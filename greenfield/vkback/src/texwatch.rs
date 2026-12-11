@@ -159,6 +159,9 @@ pub(crate) const INDEX_PLACED_MAX_US: u64 = 4_000;
 /// Extra priority budget reserved for slots inside the current `Execute`'s bound root tables (#210).
 pub(crate) const ACTIVE_DRAW_PLACED_BONUS_COUNT: u32 = 128;
 pub(crate) const ACTIVE_DRAW_PLACED_BONUS_US: u64 = 2_000;
+/// Largest placed texture (texel or block bytes of all its mips and layers) that
+/// `INDEX_PLACED_MAX_COUNT` neither refuses nor counts; the time budget still bounds it (#233).
+pub(crate) const TINY_PLACED_MAX_BYTES: u64 = 4_096;
 /// Safety ceiling on `<= 64 KiB` tail-mip fallbacks created in a single present (#210).
 pub(crate) const INDEX_TAIL_FALLBACK_MAX: u32 = 2_048;
 /// Per-present pre-`Execute` `ViewEntry` placed-image prewarm budget (#210).
@@ -507,6 +510,21 @@ impl TexWatch {
     pub fn index_placed_record(&mut self, frame_no: u64, us: u64) {
         self.sync_placed_frame(frame_no);
         self.placed_index_made += 1;
+        self.placed_index_us = self.placed_index_us.saturating_add(us);
+    }
+
+    /// [`Self::index_placed_over_budget_for`] for a tiny texture (`placed::is_tiny_placed`): the
+    /// time budget only, with the same active-root headroom.
+    // INVARIANT (#233): the count budget never refuses a tiny texture.
+    pub fn index_placed_over_time_budget_for(&mut self, frame_no: u64, addr: u64) -> bool {
+        self.sync_placed_frame(frame_no);
+        self.placed_index_us >= INDEX_PLACED_MAX_US
+            && (!self.is_active_root_addr(addr) || self.placed_index_us >= INDEX_PLACED_MAX_US + ACTIVE_DRAW_PLACED_BONUS_US)
+    }
+
+    /// Charges one tiny texture's creation: its time, not a count (#233).
+    pub fn index_placed_record_tiny(&mut self, frame_no: u64, us: u64) {
+        self.sync_placed_frame(frame_no);
         self.placed_index_us = self.placed_index_us.saturating_add(us);
     }
 

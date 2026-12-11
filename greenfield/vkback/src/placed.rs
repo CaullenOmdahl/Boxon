@@ -1,6 +1,10 @@
 //! Placed textures (views of title memory without a resource object): which ones are stale when a
 //! new one is made, the levels each is filled from, and the GPU-written texture a view placed over
 //! it shows. Mirrors boxon-gpu-vk's `descriptor::host::Spans` and `resource::placed_bytes_from`.
+//!
+//! Also the `index_slots` pacing of placed-image creation (#210, #233): which texture the
+//! per-present budget (counters in `texwatch.rs`) refuses, and the queue of slots written again
+//! later. Renderer thread only, on `&mut VulkanBackend`.
 
 use crate::{fmt, ResourceDesc, VulkanBackend, GPU_FILLED, GPU_UNFILLED};
 use frame::backend::Backend;
@@ -48,6 +52,40 @@ pub(crate) fn is_packed_tail_sized(rd: &ResourceDesc) -> bool {
         && rd.samples <= 1
         && rd.width <= 128
         && rd.height <= 128
+}
+
+/// Whether `rd` is a texture of at most `TINY_PLACED_MAX_BYTES` over all mips and layers, 1D
+/// lookup tables included (#233). Targets, MSAA and unknown formats are not.
+pub(crate) fn is_tiny_placed(rd: &ResourceDesc) -> bool {
+    if !matches!(rd.dimension, 2..=4) || (rd.flags & 7) != 0 || rd.samples > 1 {
+        return false;
+    }
+    let Some((format, unit)) = fmt::dxgi(rd.format, false) else {
+        return false;
+    };
+    let block = if fmt::is_bc(format) { 4 } else { 1 };
+    let level = |size: u64, mip: u32| size.checked_shr(mip).unwrap_or(0).max(1);
+    let mut bytes = 0u64;
+    for mip in 0..rd.mip_levels().min(64) {
+        let width = level(rd.width, mip).div_ceil(block);
+        let height = if rd.dimension == 2 { 1 } else { level(u64::from(rd.height), mip).div_ceil(block) };
+        let deep = match rd.dimension {
+            4 => level(u64::from(rd.depth_or_array), mip),
+            _ => u64::from(rd.depth_or_array.max(1)),
+        };
+        bytes = bytes.saturating_add(width.saturating_mul(height).saturating_mul(deep).saturating_mul(u64::from(unit)));
+        if bytes > crate::texwatch::TINY_PLACED_MAX_BYTES {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether a budget-refused SRV from level `first` gets a tail-mip fallback image instead of being
+/// paced (#210): the slot has no ready previous SRV, the present may still make fallbacks
+/// (`can_make`) and `rd` has a tail. Shared by the full write and its repeat (#233).
+pub(crate) fn tail_fallback_first(rd: &ResourceDesc, first: u32, has_valid_prev: bool, can_make: bool) -> Option<u32> {
+    (!has_valid_prev && can_make).then(|| tail_mip_first(rd, first)).flatten()
 }
 
 /// Read-only `alias_at` check shared between `VulkanBackend::alias_at` and parallel slot prep (#168).
@@ -339,7 +377,8 @@ impl VulkanBackend {
                 // placed image is already resident, preserve `held_from`, keep `self.images[&id]`
                 // alive, and leave its existing slots bound; queue `v_addr` into `paced_slots` and
                 // `uncache` so it upgrades once budget allows.
-                if self.desc.index_slots && self.live && self.index_placed_over_budget_for(v_addr) && exists {
+                let over = self.desc.index_slots && self.live;
+                if over && self.res.images.get(&id).map(|i| i.desc).is_some_and(|d| self.index_placed_over_budget_rd(&d, v_addr)) {
                     self.index_placed_pace(v_addr);
                     self.desc.uncache.push(v_addr);
                     return;
@@ -422,9 +461,20 @@ impl VulkanBackend {
         self.res.texw.index_placed_over_budget(self.res.frame_no)
     }
 
-    /// Address-aware budget check granting active-draw root-table slots priority headroom (#210).
-    pub(crate) fn index_placed_over_budget_for(&mut self, addr: u64) -> bool {
-        self.res.texw.index_placed_over_budget_for(self.res.frame_no, addr)
+    /// Whether `rd`'s creation for slot `addr` is over this present's budget: active-draw
+    /// root-table slots have headroom (#210), tiny textures answer to the time budget only (#233).
+    pub(crate) fn index_placed_over_budget_rd(&mut self, rd: &ResourceDesc, addr: u64) -> bool {
+        if is_tiny_placed(rd) {
+            self.res.texw.index_placed_over_time_budget_for(self.res.frame_no, addr)
+        } else {
+            self.res.texw.index_placed_over_budget_for(self.res.frame_no, addr)
+        }
+    }
+
+    /// Whether an `index_slots` write of slot `addr` must not make `rd` now: over budget, and
+    /// neither a target nor a `<= 128x128` packed tail, which are never deferred (#210).
+    pub(crate) fn index_placed_defers(&mut self, rd: &ResourceDesc, addr: u64) -> bool {
+        (rd.flags & 7) == 0 && !is_packed_tail_sized(rd) && self.index_placed_over_budget_rd(rd, addr)
     }
 
     /// Updates sorted, merged `[table, table + ROOT_TABLE_PRIORITY_WINDOW)` ranges for the current
@@ -514,10 +564,15 @@ impl VulkanBackend {
         }
     }
 
-    /// Records one speculative `index_slots` placed-image creation taking `us` microseconds in the
+    /// Records one speculative `index_slots` creation of `rd` taking `us` microseconds in the
     /// current `self.frame_no`.
-    pub(crate) fn index_placed_record(&mut self, us: u64) {
-        self.res.texw.index_placed_record(self.res.frame_no, us);
+    pub(crate) fn index_placed_record(&mut self, rd: &ResourceDesc, us: u64) {
+        // INVARIANT (#233): tiny textures must not use up the count the large ones are paced by.
+        if is_tiny_placed(rd) {
+            self.res.texw.index_placed_record_tiny(self.res.frame_no, us);
+        } else {
+            self.res.texw.index_placed_record(self.res.frame_no, us);
+        }
     }
 
     /// Queues a paced speculative placed-image slot for uncache + retry on a later `Present`.
@@ -775,7 +830,7 @@ mod tests {
         be.live = true;
         be.desc.index_slots = true;
         for _ in 0..crate::texwatch::INDEX_PLACED_MAX_COUNT {
-            be.index_placed_record(1);
+            be.index_placed_record(&img.desc, 1);
         }
         assert!(be.index_placed_over_budget());
 
@@ -837,5 +892,115 @@ mod tests {
         assert_eq!(retry_slots, vec![0x8020, 0x1000]);
         assert_eq!(uncache, vec![0x8020, 0x1000]);
         assert_eq!(texw.paced_slots.iter().copied().collect::<Vec<_>>(), vec![0x2000]);
+    }
+
+    fn desc(dimension: u32, width: u64, height: u32, layers: u16, mips: u16, format: u32) -> crate::ResourceDesc {
+        crate::ResourceDesc { dimension, alignment: 0, width, height, depth_or_array: layers, mips, format, samples: 1, quality: 0, layout: 0, flags: 0 }
+    }
+
+    #[test]
+    fn tiny_placed_covers_1d_luts_and_sums_every_mip_and_layer_233() {
+        use super::{is_packed_tail_sized, is_tiny_placed};
+        // The 13x1 and 20x1 tables of #233 are 1D, which the packed-tail exemption never covered.
+        for width in [13, 20] {
+            let lut = desc(2, width, 1, 1, 1, 28);
+            assert!(is_tiny_placed(&lut) && !is_packed_tail_sized(&lut));
+        }
+        assert!(is_tiny_placed(&desc(3, 256, 4, 1, 1, 28)), "exactly 4 KiB");
+        assert!(!is_tiny_placed(&desc(3, 256, 4, 1, 2, 28)), "the second mip passes 4 KiB");
+        assert!(!is_tiny_placed(&desc(3, 256, 4, 2, 1, 28)), "so does a second layer");
+        assert!(!is_tiny_placed(&desc(2, 2048, 1, 1, 1, 28)), "a long 1D table is not tiny");
+        // BC7 counts 16-byte 4x4 blocks: 64x64 is 4 KiB, 128x32 too, 68x64 is not.
+        assert!(is_tiny_placed(&desc(3, 64, 64, 1, 1, 98)));
+        assert!(!is_tiny_placed(&desc(3, 68, 64, 1, 1, 98)));
+        assert!(!is_tiny_placed(&desc(4, 16, 16, 16, 1, 28)), "a 3D table's slices count");
+        let mut target = desc(2, 13, 1, 1, 1, 28);
+        target.flags = 4;
+        assert!(!is_tiny_placed(&target));
+        assert!(!is_tiny_placed(&desc(1, 256, 1, 1, 1, 0)), "buffers and unknown formats");
+        assert!(!is_tiny_placed(&desc(3, u64::MAX, u32::MAX, u16::MAX, u16::MAX, 2)), "corrupt sizes do not overflow");
+    }
+
+    #[test]
+    fn tiny_textures_neither_hit_nor_fill_the_count_budget_233() {
+        use crate::texwatch::{ACTIVE_DRAW_PLACED_BONUS_US, INDEX_PLACED_MAX_COUNT, INDEX_PLACED_MAX_US};
+        let mut texw = TexWatch::default();
+        for _ in 0..INDEX_PLACED_MAX_COUNT * 4 {
+            texw.index_placed_record_tiny(1, 1);
+        }
+        assert_eq!(texw.placed_index_made, 0);
+        assert!(!texw.index_placed_over_budget_for(1, 0x1000), "large textures keep their whole count");
+        for _ in 0..INDEX_PLACED_MAX_COUNT {
+            texw.index_placed_record(1, 0);
+        }
+        assert!(texw.index_placed_over_budget_for(1, 0x1000));
+        assert!(!texw.index_placed_over_time_budget_for(1, 0x1000), "a spent count does not refuse a tiny one");
+
+        // The time budget still bounds them (#210), with the active-root headroom.
+        texw.index_placed_record_tiny(2, INDEX_PLACED_MAX_US);
+        texw.active_root_ranges.push((0x8000, 0x9000));
+        assert!(texw.index_placed_over_time_budget_for(2, 0x1000));
+        assert!(!texw.index_placed_over_time_budget_for(2, 0x8020));
+        texw.index_placed_record_tiny(2, ACTIVE_DRAW_PLACED_BONUS_US);
+        assert!(texw.index_placed_over_time_budget_for(2, 0x8020));
+        assert!(!texw.index_placed_over_time_budget_for(3, 0x1000), "a new present starts over");
+    }
+
+    #[test]
+    fn a_repeat_of_pacing_leaves_tail_fallbacks_to_the_full_path_233() {
+        use super::tail_fallback_first;
+        let rd = desc(3, 2048, 1024, 1, 12, 98);
+        assert_eq!(tail_fallback_first(&rd, 0, false, true), Some(4), "no ready SRV: the full path makes the tail");
+        assert_eq!(tail_fallback_first(&rd, 0, true, true), None, "a ready previous SRV stays bound");
+        assert_eq!(tail_fallback_first(&rd, 0, false, false), None, "the fallback ceiling is spent");
+        assert_eq!(tail_fallback_first(&desc(3, 256, 256, 1, 1, 98), 0, false, true), None, "no tail to show");
+    }
+
+    /// Needs a Vulkan device. Every further slot of a paced texture is queued and answered
+    /// without the full write path; one with budget headroom is not.
+    #[test]
+    fn further_slots_of_a_paced_texture_skip_the_full_write_233() {
+        let tmp = std::env::temp_dir().join(format!("vkback-placed-paced-repeat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let tools = crate::Tools::offline(
+            crate::shader::Containers::Store(None),
+            tmp.join("tr.sqlite"),
+            tmp.join("translate-dir"),
+            tmp.join("dxil-probe"),
+        );
+        let cfg = crate::Config { tools, capture: tmp.clone(), shaders: Vec::new(), skip_upload: Default::default(), heap_slots: 64, heap_addrs: Default::default() };
+        let mut be = crate::VulkanBackend::new(cfg).expect("VulkanBackend::new for paced repeat test");
+        be.res.frame_no = 7;
+        be.live = true;
+        be.desc.index_slots = true;
+
+        let rd = desc(3, 256, 256, 1, 1, 28);
+        let mut words = [0u32; 14];
+        words[0] = rd.dimension;
+        let (address, id) = (0x4000u64, 0x8000_0000_0000_0001u64);
+        let key = crate::slotplan::normalize_placed_key(&words);
+        be.res.placed_ids.insert((address, key), id);
+        be.res.lazy.insert(id, (rd, frame::texture::TexKey::Placed { address: 0, desc: key }));
+        let rest = [0u32; 14];
+        let (a, b) = (0x9000_0000u64, 0x9000_0020u64);
+
+        // Under budget: not a repeat, the full path makes the image.
+        assert_eq!(be.write_placed_texture_slot(a, Some(1), false, &words, &rest, address), None);
+        for _ in 0..crate::texwatch::INDEX_PLACED_MAX_COUNT {
+            be.index_placed_record(&rd, 0);
+        }
+        assert_eq!(be.write_placed_texture_slot(a, Some(1), false, &words, &rest, address), Some(true));
+        assert_eq!(be.write_placed_texture_slot(b, Some(2), false, &words, &rest, address), Some(true));
+        assert_eq!(be.res.texw.paced_slots.iter().copied().collect::<Vec<_>>(), vec![a, b]);
+        assert!(be.res.images.is_empty());
+        assert!(be.desc.uncache.is_empty(), "a null slot's words stay cached until the queue drains");
+        // A UAV write is never answered here.
+        assert_eq!(be.write_placed_texture_slot(a, Some(1), true, &words, &rest, address), None);
+        // Active-draw headroom (#210): the full path makes it.
+        be.set_active_root_tables(&[a]);
+        assert_eq!(be.write_placed_texture_slot(a, Some(1), false, &words, &rest, address), None);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

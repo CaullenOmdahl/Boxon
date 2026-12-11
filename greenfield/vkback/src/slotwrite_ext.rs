@@ -67,7 +67,10 @@ impl VulkanBackend {
         Some(true)
     }
 
-    /// Fast path for placed texture SRV/UAV writes whose placed image already exists.
+    /// Fast path for placed texture SRV/UAV writes whose placed image already exists, and for
+    /// the `index_slots` SRV writes that only repeat a pacing decision (#233). `None`: nothing was
+    /// written and the full path (`write_slot`) does it. `Some(cache)`: written; `cache` says
+    /// whether live may cache the slot's words.
     pub(crate) fn write_placed_texture_slot(
         &mut self,
         addr: u64,
@@ -91,8 +94,12 @@ impl VulkanBackend {
             None => {
                 let &pid = self.res.placed_ids.get(&(address, key_words))?;
                 let first = crate::slotplan::placed_first_mip(!unordered, rest[..10].try_into().unwrap());
+                let repeat = !unordered && self.desc.index_slots && self.live && watch_sh_tex_off(self.watch.is_some());
                 if self.res.held_from.get(&pid).is_some_and(|&h| first < h) {
-                    return None;
+                    return if repeat { self.write_paced_clamped_slot(addr, fast_idx, pid, rest[..10].try_into().unwrap()) } else { None };
+                }
+                if repeat && !self.res.images.contains_key(&pid) {
+                    return self.write_paced_missing_slot(addr, fast_idx, pid, first);
                 }
                 pid
             }
@@ -103,6 +110,77 @@ impl VulkanBackend {
             self.res.texw.paced_set.remove(&addr);
         }
         res
+    }
+
+    /// A further SRV slot of a placed texture that has no image and that the budget still refuses:
+    /// what `write_slot` does for a paced slot, without resolving the view, parsing the
+    /// description or asking for VRAM room again. `lazy` holds what the first refusal parsed.
+    // INVARIANT (#233): one paced texture does not send every further slot that names it through
+    // `write_slot`. Whatever would make an image (budget headroom, a tail fallback #210, a lower
+    // first level, a source that went) returns `None` for the full path.
+    fn write_paced_missing_slot(&mut self, addr: u64, fast_idx: Option<u32>, id: u64, first: u32) -> Option<bool> {
+        let &(rd, _) = self.res.lazy.get(&id)?;
+        if !self.index_placed_defers(&rd, addr) || self.lazy_source_gone(id) {
+            return None;
+        }
+        let index = fast_idx.or_else(|| self.slot_index(addr))?;
+        if index >= self.slot_cap() {
+            return None;
+        }
+        let prev = self.pin_prev_srv(index, true);
+        let has_valid_prev = prev.is_some_and(|p| !self.res.arena.is_fresh(p));
+        let can_tail = self.res.texw.can_make_tail_fallback(self.res.frame_no);
+        if crate::placed::tail_fallback_first(&rd, first, has_valid_prev, can_tail).is_some() {
+            self.unpin_prev_srv(prev);
+            return None;
+        }
+        if self.sync.precise && !self.sync.direct && self.sync.epoch_reads.contains(&addr) {
+            self.sync.conflict = true;
+        }
+        self.desc.view_addr.remove(addr);
+        self.slot_reset(index);
+        if self.rtas.clear_structure_view(index) {
+            self.write_as_slot(index, 0);
+        }
+        self.clear_structure_view_slot(index);
+        self.slot_writes.0 += 1;
+        self.note("texture paced (index_slots frame budget)", || format!("slot {addr:#x} {}x{}", rd.width, rd.height));
+        self.keep_prev_srv_or_null(addr, index, true, prev);
+        self.index_placed_pace(addr);
+        self.unpin_prev_srv(prev);
+        self.slot_exit(addr, Exit::Own("paced_slots: written again by drain_paced_slots"));
+        self.stride_zeros_owed();
+        self.hot_counts.inc_write_view();
+        self.pf_count("slots: paced repeat, no image (count only)");
+        Some(!has_valid_prev)
+    }
+
+    /// A further SRV slot of a placed texture whose resident image lacks the levels the view starts
+    /// at, while the budget refuses the upgrade: the clamped lower-mip view, as `hold_lower` and
+    /// `write_slot` leave it, without resolving the view record again.
+    // INVARIANT (#233, #210): the slot is queued in `paced_slots` and its words leave live's cache,
+    // so it upgrades when the budget allows; `held_from` and the resident image stay.
+    fn write_paced_clamped_slot(&mut self, addr: u64, fast_idx: Option<u32>, id: u64, desc: &[u32; 10]) -> Option<bool> {
+        let img = *self.res.images.get(&id)?;
+        if !self.index_placed_over_budget_rd(&img.desc, addr) {
+            return None;
+        }
+        let index = fast_idx.or_else(|| self.slot_index(addr))?;
+        if index >= self.slot_cap() {
+            return None;
+        }
+        let held = self.res.held_from.get(&id).copied().unwrap_or(0);
+        let crate::slotplan::TexKeyPlan::Ready { image, depth, key, clamped_lod, transient_below_base: true } =
+            crate::slotplan::resolve_tex_view_key(&img, true, desc, held, &self.res.life.partial_min_lod, self.d.min_lod, true)
+        else {
+            return None;
+        };
+        let view = self.view_for(key, depth, true).ok()?;
+        self.commit_resolved_texture_slot(addr, index, true, id, image, view, clamped_lod, true)?;
+        self.index_placed_pace(addr);
+        self.desc.uncache.push(addr);
+        self.pf_count("slots: paced repeat, lower mips (count only)");
+        Some(false)
     }
 
     /// What a slot write's exit asks for (`Exit::after`): the retry of a failure that can pass, the

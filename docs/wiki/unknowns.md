@@ -175,6 +175,16 @@ Still open:
 
 ---
 
+## U9 — `index_slots` pacing storms during streaming bursts (`#233`) — T1 until a live run
+
+- **Static (T1):** the `<= 128x128` exemption (`is_packed_tail_sized`) covers 2D only, so 1D lookup tables were refused by the 256-image count; and every further slot of a refused texture ran the whole `write_slot` path again.
+- **Change:** textures `<= 4 KiB` are outside the count budget; repeats of a pacing decision are answered by `write_placed_texture_slot` (obligation O31). Not run on a GPU in the implementing session (shared GPU), including the device test `further_slots_of_a_paced_texture_skip_the_full_write_233`.
+- **Expected size (from the T2 evidence pass in the `#233` comment):** small. Fallbacks cost about 1 µs each, `slots: fast_serial` is mostly needed image creation, the textures paced in those runs were mostly not tiny, and the cutscene frames were limited by kernel page-table work (`#236`).
+- **`fb_tex_miss` is counted in parallel prep, before the commit,** so the repeat path does not lower it; it lowers `slots:  commit: fallback (slot_read_one)` per miss. Count the repeats in `slots: paced repeat, ... (count only)`.
+- **Kill switch:** per streaming window, `slots:  commit: fallback (slot_read_one)` time per `fb_tex_miss` falls and the repeat counters are `> 0`; in-world FPS / 1% low unchanged; `shot-1.png` clean.
+
+---
+
 ## Shelved / Revisit Queue (`shelved-masked`)
 
 Experiments or sub-items shelved/closed because headline gains were within noise or masked by a co-dominant ceiling (`AGENTS.md` Rule 17). Re-test only when the stated reopen trigger fires.
