@@ -132,12 +132,19 @@ The `22.6 ms` `inter_cb_gap` (of a `67.2 ms` frame) in `#258` came from a `gpupr
 
 ---
 
-## U6 — Scalar buffer loads under `robustBufferAccess2` (`#263`) — T0 for the gain until measured
+## U6 — Scalar buffer loads under `robustBufferAccess2` (`#263`) — T2 for a small per-shader gain, no frame-time win; default stays off
 
 - **Static observation (from `#263`):** a large share of the hottest shaders' scalar buffer loads sit in contiguous 2-4 dword runs; RADV puts uniform and storage buffers in NIR's `robust_modes` under `robustBufferAccess2`, which blocks merging where the 32-bit offset could wrap.
-- **Landed, off by default (T1 for the wiring):** `VKB_BUFFER_ROBUSTNESS=1` lowers both classes to `robustBufferAccess` per pipeline (Obligation `O34`). Nothing has been compiled or run with it on a GPU: no merge count, GPU-ms or frame is claimed.
-- **Cheapest discriminating test (Stage 1, GPU driver compiles only):** `vk-xlcost` on the issue's six compute shaders with the variable unset and `=1`; compare `buffer_load_dword` against `buffer_load_dwordx3/x4` in the `--isa` output, instructions, VGPRs and SGPR spills. No change means falsified: record it here and remove the toggle. There is no GPU-free path on Mesa 26.3 (`RADV_FORCE_FAMILY` is gone; it needs the AMDGPU drm-shim).
-- **Then:** live `--stage1 --gpuprof` A/B on Series X (bake each arm), and the bounds check: on RDNA2 a raw MUBUF load whose end passes `num_records` may read zero for **all** its dwords, so a merged load straddling a view's end can differ from the scalar loads it replaced. Flat views have a 64 KiB tail (`FLAT_VIEW_TAIL`); the title's own exact-range views do not. Needs `0` GPUVM faults, `0` dropped lists and a matching `shot-1.png` before the default flips.
+- **Opt-in, off by default:** `VKB_BUFFER_ROBUSTNESS=1` lowers both classes to `robustBufferAccess` per pipeline (Obligation `O34`).
+- **Offline (`vk-xlcost`, RX 6800, Mesa 26.3.2), unset -> `=1`, buffer load instructions:** `f22a76fc` 331 -> 142 (VGPRs 128 -> 96), `6d7fe774` 863 -> 455, `3592426e` 626 -> 290, `36f04a4e` 354 -> 161, `2dc364df` 49 -> 42, `2bf91065` 522 -> 478. Code size shrinks 0-6%, SGPR spills are unchanged, and RADV's latency estimate moves both ways. Shaders with no raw buffer loads (`df11dcd0`, `9938c251`) compile identically.
+- **Live (`outside`, series-x, `--stage1 --no-early-exit --gpuprof`, 2026-12-11; one `main` run vs two `=1` runs, one `gpuprof mode=op` frame and a 300-frame window each; `11846`/`11847` pipelines made with level-1, `0` faults, `0` dropped lists):**
+  - five hot compute shaders (`f22a76fc`, `6d7fe774`, `2dc364df`, `3592426e`, `36f04a4e`): `6.03 -> 5.78 / 5.42 ms`;
+  - pipelines present in all three frames: dispatch (15) `9.67 -> 9.37 / 9.54 ms`, draw (6) `5.90 -> 5.39 / 5.67 ms`; `df11dcd0` (no raw loads) `0.51` in all three;
+  - whole-frame totals are noise (periodic passes land in some frames only): dispatch `24.35 -> 23.87 / 26.89 ms`, draw `18.43 -> 17.48 / 18.34 ms`;
+  - frame mean `46.87 -> 48.02 / 46.94 ms`, p95 `50.77 -> 55.65 / 51.88 ms`: no headline gain.
+- **Bake cost:** the level-1 variants are separate cache entries (`209.6 -> 297.8 MB`, `45.5 s` to bake `7573` recorded pipelines).
+- **Bounds check (partial):** a `=1` `shot-1.png` of the settled `outside` view matches `main`'s apart from animation. One view does not prove the end-of-view case: on RDNA2 a raw MUBUF load whose end passes `num_records` may read zero for **all** its dwords, and the title's own exact-range views have no tail (`FLAT_VIEW_TAIL` covers flat views only).
+- **Flip the default only if:** an interleaved `n>=3` shows a frame-time or total GPU win, and the other bench scenarios pass a visual check.
 
 ---
 
