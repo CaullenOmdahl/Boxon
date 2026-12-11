@@ -8,11 +8,11 @@
   <a href="#benchmarks"><kbd>BENCHMARKS</kbd></a>&nbsp;&nbsp;·&nbsp;
   <a href="#architecture"><kbd>ARCHITECTURE</kbd></a>&nbsp;&nbsp;·&nbsp;
   <a href="#key-efficiency-gains"><kbd>EFFICIENCY</kbd></a>&nbsp;&nbsp;·&nbsp;
-  <a href="#quick-start-linux--proton"><kbd>QUICK START</kbd></a>&nbsp;&nbsp;·&nbsp;
+  <a href="#quick-start-linux--wineproton"><kbd>QUICK START</kbd></a>&nbsp;&nbsp;·&nbsp;
   <a href="docs/roadmap.md"><kbd>ROADMAP</kbd></a>
 </p>
 
-**Boxon** is a clean-room **Custom Software Runtime** for the **D3D12.X / unified-memory / RDNA2 shader framework** (`vkback` + `umem`, and `vkd3d-proton` under Wine/Proton + Mesa RADV). It implements a PE64 loader, `umem` sparse `dma-buf` unified-memory allocator, GDK OS shims, `D3D12.X` command/descriptor translator, RDNA2/DXIL → SPIR-V compiler, and `vkback` Vulkan 1.3 backend without modifying user-supplied binaries.
+**Boxon** is a clean-room **Custom Software Runtime** for the **D3D12.X / unified-memory / RDNA2 shader framework** (`vkback` + `umem` under Wine/Proton + Mesa RADV). It implements a PE64 loader, `umem` sparse `dma-buf` unified-memory allocator, GDK OS shims, `D3D12.X` command/descriptor translator, RDNA2/DXIL → SPIR-V compiler, and `vkback` Vulkan 1.3 backend without modifying user-supplied binaries.
 
 > [!IMPORTANT]
 > **Zero proprietary assets, keys, executables, downloads, or third-party artwork are included.** Supply your own homebrew workloads or user-owned D3D12.X binaries. Boxon is an independent open-source project and is not affiliated with or endorsed by any hardware manufacturer or software publisher.
@@ -96,9 +96,8 @@ flowchart LR
 | Repository | Role | Highlights |
 | :--- | :--- | :--- |
 | [`CaullenOmdahl/Boxon`](https://github.com/CaullenOmdahl/Boxon) | Core HLE, `D3D12.X` & RDNA2 → Vulkan / DXIL | Direct Vulkan `vkback` + zero-copy `dma-buf` unified memory `umem` |
-| [`CaullenOmdahl/boxon-radv-runtime`](https://github.com/CaullenOmdahl/boxon-radv-runtime) | Runtime builder | Reproducible `ntdll.so` / `vkd3d-proton` builds and patch exports |
+| [`CaullenOmdahl/boxon-radv-runtime`](https://github.com/CaullenOmdahl/boxon-radv-runtime) | Runtime builder | Reproducible custom Wine `ntdll.so` builds and patch exports |
 | [`CaullenOmdahl/wine-cachyos-boxon-radv`](https://github.com/CaullenOmdahl/wine-cachyos-boxon-radv) | Custom Wine (`cachyos-11.0` base) | `vm_prot_stripes`, lockless `PAGEMAP_SCAN`, `VK_EXT_map_memory_placed` |
-| [`CaullenOmdahl/vkd3d-proton-boxon-radv`](https://github.com/CaullenOmdahl/vkd3d-proton-boxon-radv) | Custom `vkd3d-proton` (`3.2.0` base) | `VK_KHR_map_memory2` + `VK_EXT_map_memory_placed` placed heap wiring |
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="brand/readme/divider-dark.svg">
@@ -137,21 +136,45 @@ flowchart LR
   <img alt="" src="brand/readme/divider-dark.svg" width="100%">
 </picture>
 
-## Quick Start (Linux + Proton)
+## Quick Start (Linux + Wine/Proton)
 
 > [!NOTE]
-> **Requirements:** Linux `x86_64`, Rust toolchain (`rust-toolchain.toml`), `cargo-xwin`, a Vulkan 1.3+ GPU with Shader Model 6.6 & mesh shaders (Mesa RADV / AMD RX 6800), and Proton (`vkd3d-proton` for the `d3d12` backend).
+> **Requirements:** Linux `x86_64`, a Vulkan 1.3+ GPU with Shader Model 6.6 & mesh shaders (Mesa RADV / AMD RDNA2+ recommended), and Wine or Steam/UMU Proton (custom Wine from [`boxon-radv-runtime`](https://github.com/CaullenOmdahl/boxon-radv-runtime) is recommended for lowest frame-time overhead; release packages also ship a universal `boxon_vkback.dll` builtin unixlib fallback for Wine 8/9/10 and Proton).
+
+### Option A — Install a Release Package (Recommended)
+
+Download the package for your distro from the GitHub Releases page (`.pkg.tar.zst` for Arch/CachyOS, `.deb` for Ubuntu 24.04+, `.rpm` for Fedora 40+, or the portable `boxon-linux-x86_64.tar.gz`). Each package is self-contained and installs:
+
+- `/usr/bin/{boxon,boxon-gui,boxon-bench,boxon-save-tool}`
+- `/usr/lib/boxon/{boxon-release.exe,libvkback_unix.so,vk-store,translate-dir,rect-gs}` and the Wine builtin unixlib stub (`/usr/lib/boxon/wine/`)
+
+Launch **`boxon-gui`**, point it at your user-supplied D3D12.X executable, pick a console profile (`Series S`, `Series X`, or `Custom`), and click **Launch**.
+
+### Option B — Build & Run from Source
+
+Requires the pinned Rust toolchain ([`rust-toolchain.toml`](rust-toolchain.toml)), `cargo-xwin`, `cmake`, `ninja`, `g++` (for `dxil-probe`), and `wine`.
 
 ```bash
-# 1. Cross-compile the Windows MSVC binary from Linux
-cargo xwin build --release --target x86_64-pc-windows-msvc -p boxon
+# 1. Build the Vulkan runtime, Windows guest binary (boxon-release.exe), and shader tools
+#    Staged into ~/.cache/boxon-vulkan/bin/ (override with BOXON_BIN_DIR)
+./tools/build-boxon-vulkan.sh
 
-# 2. Copy boxon.example.toml -> boxon.toml (git-ignored) and run
-BOXON_BACKEND=vulkan boxon.exe run <path/to/target.exe> --execute --console series-x
+# 2. Build the native Linux GUI launcher and CLI
+cargo build --release --locked -p boxon -p boxon-gui
+
+# 3. Launch via the GUI (handles Wine/Proton discovery, unixlib wiring, and overlay config)
+./target/release/boxon-gui
 ```
 
-- **Backend Selection:** `BOXON_BACKEND=vulkan` (default direct path) or `BOXON_BACKEND=d3d12` (`vkd3d-proton` oracle path with `WINEDLLOVERRIDES="d3d12,d3d12core,dxgi,d3dcompiler_47=n"` and ambient RT fallback).
-- **GPU Selection:** `BOXON_GPU=pci:0000:03:00.0` or `[gpu] device` in `boxon.toml`; run `boxon config` to inspect detected GPUs ([docs/gpu-selection.md](docs/gpu-selection.md)).
+For headless or direct Wine CLI runs, copy `boxon.example.toml` to `boxon.toml` (git-ignored) and run the staged guest binary under Wine (or use [`scripts/boxon-steam-launch.sh`](scripts/boxon-steam-launch.sh) for Steam/Proton):
+
+```bash
+BOXON_BIN_DIR="$HOME/.cache/boxon-vulkan/bin" \
+  wine "$HOME/.cache/boxon-vulkan/bin/boxon-release.exe" \
+  run <path/to/target.exe> --execute --console series-x
+```
+
+- **GPU Selection:** `BOXON_GPU=pci:0000:03:00.0` or `[gpu] device` in `boxon.toml`; run `boxon config` (or `./target/release/boxon config`) to inspect detected GPUs ([docs/gpu-selection.md](docs/gpu-selection.md)).
 - **Controls & Overlay:** XInput / DualSense controllers, keyboard fallback (`WASD`/`IJKL`, `Enter`/`O`, `Alt+Enter`/`F11` fullscreen), and **`F10` / 250 ms `View + Menu` hold** (or `boxon-gui`) for frame limiter, resolution/shadow scale, `rt_enabled`, and VRAM presets.
 
 ## Local CI & Release Builds
