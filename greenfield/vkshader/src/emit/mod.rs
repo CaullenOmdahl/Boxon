@@ -296,10 +296,12 @@ pub fn builder_bounds() -> bool {
 
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
-/// is exact, so the switch is for telling a translator fault from a
-/// clean-up fault, and for measuring what the clean-up is worth.
+/// is exact (but for what a lane does after it hits the loop limit, under
+/// the loop-limit exits below), so the switch is for telling a translator
+/// fault from a clean-up fault, and for measuring what the clean-up is
+/// worth.
 /// `BOXON_SHADER_OPT`:
-/// - unset: every pass but 64 below (319).
+/// - unset: every pass of 1 to 32 and 256 below (319).
 /// - `0`: none (the module as the lowering made it).
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
 ///   and identities, 4 one instruction for one value, 8 what a branch taken
@@ -307,16 +309,35 @@ pub fn builder_bounds() -> bool {
 ///   32 a first-lane read of two host waves without the round that asks
 ///   which half has a lane (where every lane has one).
 ///   64 the dwords of one console load read by one call for every four
-///   (not on unless asked: `383` is every pass with it).
+///   (not on unless asked: `383` is every pass up to 256 with it).
+///   128 the experimental extra passes (`bitcode::opt::EXTRA`; not on
+///   unless asked).
 ///   256 a lane condition built from its AND or OR parts, oldest first, so
 ///   guards under one condition share its mask (`63`: every pass but this
 ///   and 64).
+/// - the `#261` passes, none on unless asked (`65343` is the unset value
+///   with all of them): 512 normalized buffer codes without integer
+///   division, 1024 round-to-nearest halves on the f32, 2048 16-bit buffer
+///   loads by one call, 4096 jump-only blocks bypassed, 8192 side-entered
+///   loop tails duplicated, 16384 loop-invariant arithmetic hoisted, 32768
+///   loop-limit exits through the loop's own exit (the last three compute
+///   only).
 ///
 /// Part of the translation: the shader cache keys on it (`boxon-gpu-vk`'s
 /// does).
 pub fn shader_opt() -> u32 {
+    #[cfg(test)]
+    if let Some(passes) = TEST_SHADER_OPT.get() {
+        return passes;
+    }
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| parse_shader_opt(crate::env_var("BOXON_SHADER_OPT").ok().as_deref()))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`shader_opt`], for its thread only.
+    pub(crate) static TEST_SHADER_OPT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 /// On a host whose shaders run on the console's own kind of hardware (AMD
@@ -418,7 +439,11 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             Some(hex) => u32::from_str_radix(hex, 16).ok(),
             None => v.parse().ok(),
         });
-    parsed.map_or(bitcode::opt::DEFAULT, |n| n & bitcode::opt::ALL)
+    // INVARIANT (#165, #261): `EXTRA` is outside `ALL` and `DEFAULT`, but a
+    // value that asks for its bit gets it.
+    parsed.map_or(bitcode::opt::DEFAULT, |n| {
+        n & (bitcode::opt::ALL | bitcode::opt::EXTRA)
+    })
 }
 
 /// `BOXON_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
@@ -1345,8 +1370,20 @@ mod tests {
         assert_eq!(parse_shader_opt(Some("0")), 0);
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
-        assert_eq!(parse_shader_opt(Some("383")), all);
-        assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
+        let (wide, new) = (super::bitcode::opt::WIDE, super::bitcode::opt::OPT261);
+        assert_eq!(parse_shader_opt(Some("383")), usual | wide);
+        // The `#261` live A/B's "on" arm.
+        assert_eq!(parse_shader_opt(Some("65343")), usual | new);
+        // INVARIANT (#165, #261): `EXTRA` is reachable only when its bit is asked.
+        assert_eq!(usual & super::bitcode::opt::EXTRA, 0);
+        assert_eq!(
+            parse_shader_opt(Some("447")),
+            usual | super::bitcode::opt::EXTRA
+        );
+        assert_eq!(
+            parse_shader_opt(Some("0xffffffff")),
+            all | super::bitcode::opt::EXTRA
+        );
         assert_eq!(parse_shader_opt(Some("on")), usual);
     }
 

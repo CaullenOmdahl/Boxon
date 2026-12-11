@@ -2,6 +2,30 @@
 
 use super::*;
 
+/// The bits of the float nearest to `a / d`, `d = 2^w - 1`, for every code
+/// `0 <= a <= d` of every width `1 <= w <= 16`, by two float multiplies
+/// ([`bitcode::opt::NORMDIV`](super::bitcode::opt::NORMDIV)).
+///
+/// `1 / d = 2^-w + 2^-w / d`: `a * 2^-w` is exact, and `a * lo` with `lo`
+/// the float nearest `2^-w / d` is the rest. Their sum is the correctly
+/// rounded quotient for every such code, whether the host fuses a multiply
+/// into the add or not (checked for all of them:
+/// `norm_split_is_the_exact_quotient`).
+// INVARIANT (#261): the two products stay apart. `a * (2^-w + lo)` is not
+// the quotient; dxil-spirv marks these operations NoContraction, which also
+// keeps a driver from factoring `a` out.
+pub(super) fn split_norm(s: &mut Shader, block: usize, a: V, w: u32) -> V {
+    let hi = 1.0 / f64::from(1u32 << w);
+    let lo = (1.0 / f64::from((1u32 << w) - 1) - hi) as f32;
+    let (i32t, f32t) = (s.t.i32, s.t.f32);
+    let a = s.m.cast(block, Cast::UiToFp, a, f32t);
+    let (hi, lo) = (s.m.f32((hi as f32).to_bits()), s.m.f32(lo.to_bits()));
+    let x = s.m.bin(block, Bin::Mul, a, hi);
+    let y = s.m.bin(block, Bin::Mul, a, lo);
+    let q = s.m.bin(block, Bin::Add, x, y);
+    s.m.cast(block, Cast::Bitcast, q, i32t)
+}
+
 impl<'a> Lower<'a> {
     /// `channels` channels of the element at byte `off` of raw buffer `h`,
     /// converted from the GFX10 buffer format `format` as the hardware's
@@ -173,6 +197,9 @@ impl<'a> Lower<'a> {
     /// [`Self::exact_norm`]. The host's conversion of a larger integer is
     /// not relied on: WARP rounds those above 2^31 otherwise.
     pub(super) fn norm_quotient(&mut self, a: V, w: u32) -> V {
+        if super::shader_opt() & super::bitcode::opt::NORMDIV != 0 {
+            return split_norm(&mut self.s, self.cur, a, w);
+        }
         if matches!(w, 11 | 12) {
             return self.exact_norm(a, w);
         }

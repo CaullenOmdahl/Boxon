@@ -29,10 +29,18 @@
 //!
 //! Which passes run is `emit::shader_opt()` (`BOXON_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
+//!
+//! The `#261` passes ([`OPT261`]) are off unless asked for: [`NORMDIV`],
+//! [`F16STEP`] and [`USHORT`] are choices of the lowering, [`JUMPS`],
+//! [`TAILDUP`] and [`LIMITEXIT`] (`opt/cfg.rs`) and [`LICM`]
+//! (`opt/licm.rs`) passes over the module. Everything runs on the one
+//! translating thread that owns the [`Module`].
 
 use std::collections::HashMap;
 
+mod cfg;
 mod cleanup;
+mod licm;
 
 use super::{
     Attr, Bin, Cast, Const, Func, Module, Op, Term, Ty, TypeDef, V, pred, successors,
@@ -72,14 +80,46 @@ pub const EXTRA: u32 = 128;
 /// that guards under one parent condition share its mask (`lower.rs`,
 /// `boolean`, #259). The same lanes run the same instructions.
 pub const GUARDS: u32 = 256;
+/// The lowering divides a normalized buffer code of up to 16 bits by two
+/// float multiplies instead of integer arithmetic (`handles.rs`
+/// `split_norm`). The same bits.
+pub const NORMDIV: u32 = 512;
+/// The lowering rounds an f32 to the nearest half on the f32 itself and
+/// converts the exact result (`valu.rs` `f16_nearest_step`). The same bits
+/// (a NaN stays a NaN).
+pub const F16STEP: u32 = 1024;
+/// The lowering reads the two dwords a 16-bit buffer load may span by one
+/// call (`buffer.rs`). The same bytes.
+pub const USHORT: u32 = 2048;
+/// Blocks that only jump on are bypassed, outside loop entries and back
+/// edges.
+pub const JUMPS: u32 = 4096;
+/// Compute: a join inside a loop that a path from its dominator can go
+/// round (a side-entered tail) is copied into its predecessors, within a
+/// size budget.
+pub const TAILDUP: u32 = 8192;
+/// Compute: loop-invariant arithmetic moves out of loops (never a load,
+/// handle or wave operation; a cap per loop).
+pub const LICM: u32 = 16384;
+/// Compute: a lane that reaches a loop's iteration limit leaves by the
+/// loop's own exit (and the loops around it), not by a return in the middle.
+pub const LIMITEXIT: u32 = 32768;
+/// The `#261` passes.
+pub const OPT261: u32 = NORMDIV | F16STEP | USHORT | JUMPS | TAILDUP | LICM | LIMITEXIT;
+/// The `#261` passes over the module that are right for compute programs
+/// alone (no derivatives, no demoted lanes).
+pub const COMPUTE_ONLY: u32 = TAILDUP | LICM | LIMITEXIT;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | JUMPS | TAILDUP | LICM | LIMITEXIT;
 /// Every pass.
-pub const ALL: u32 = MODULE | FIRST | WIDE | GUARDS;
+pub const ALL: u32 = MODULE | FIRST | WIDE | GUARDS | NORMDIV | F16STEP | USHORT;
 /// The passes that run when nothing says which: every one but [`WIDE`],
 /// which no card has shown a gain for yet (`BOXON_SHADER_OPT=127` asks
-/// for it).
-pub const DEFAULT: u32 = ALL & !WIDE;
+/// for it), and the [`OPT261`] ones.
+// INVARIANT (#261): the `#261` passes stay opt-in (`BOXON_SHADER_OPT=65343`)
+// until a live A/B with frame parity; turning one on changes translations,
+// so it comes with a `TRANSLATOR_VERSION` bump.
+pub const DEFAULT: u32 = ALL & !(WIDE | OPT261);
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -241,6 +281,10 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
+        // Before anything merges the counter tests the lowering tagged.
+        if passes & LIMITEXIT != 0 {
+            self.limit_exits();
+        }
         if passes & EXTRA != 0 && passes & FOLD != 0 {
             self.simplify_cfg();
         }
@@ -285,8 +329,21 @@ impl Module {
                 }
             }
         }
+        if passes & JUMPS != 0 {
+            self.forward_jumps();
+        }
+        if passes & TAILDUP != 0 && self.duplicate_tails() && passes & (FOLD | REUSE) != 0 {
+            self.merge(passes);
+        }
+        if passes & LICM != 0 {
+            self.hoist_invariants();
+        }
         if passes & DEAD != 0 {
             self.drop_dead();
+            // Dead code leaves blocks with nothing but their jump.
+            if passes & JUMPS != 0 {
+                self.forward_jumps();
+            }
         }
     }
 
@@ -1050,19 +1107,22 @@ impl Module {
 }
 
 #[cfg(test)]
+mod cfg_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     /// `main` with one block and a function of each kind of effect.
-    struct Kit {
-        m: Module,
-        b: usize,
-        pure: V,
-        reads: V,
-        writes: V,
+    pub(super) struct Kit {
+        pub(super) m: Module,
+        pub(super) b: usize,
+        pub(super) pure: V,
+        pub(super) reads: V,
+        pub(super) writes: V,
     }
 
-    fn kit() -> Kit {
+    pub(super) fn kit() -> Kit {
         let mut m = Module::default();
         let i32t = m.int(32);
         let void = m.void();
@@ -1599,7 +1659,7 @@ mod tests {
 
     /// Runs `m` on `inputs`: the stores it makes, in order (and how it
     /// ended). Reads a value before its definition ran: a panic.
-    fn run(m: &Module, inputs: &[u32]) -> Vec<(String, Vec<u64>)> {
+    pub(super) fn run(m: &Module, inputs: &[u32]) -> Vec<(String, Vec<u64>)> {
         let mut vals: Vec<Option<u64>> = vec![None; m.insts.len()];
         let mut memory = [0u64; 16];
         let mut trace = Vec::new();
@@ -1780,6 +1840,9 @@ mod tests {
         /// The operands of the block's last read (to read the place again,
         /// and to store to it).
         last: Option<(V, V)>,
+        /// For [`wild_program`]: also side-entered joins and loops left at
+        /// an iteration limit; the function that marks the limit.
+        wild: Option<V>,
     }
 
     impl Gen {
@@ -1920,6 +1983,14 @@ mod tests {
 
         fn code(&mut self, depth: u32) {
             for _ in 0..1 + self.next(6) {
+                if self.wild.is_some() && depth > 0 && self.next(5) == 0 {
+                    if self.next(2) == 0 {
+                        self.cross(depth - 1);
+                    } else {
+                        self.limited(depth - 1);
+                    }
+                    continue;
+                }
                 match self.next(8) {
                     0 | 1 if depth > 0 => self.branch(depth - 1),
                     2 if depth > 0 => self.repeat(depth - 1),
@@ -1961,6 +2032,129 @@ mod tests {
                 self.regs[r] = p;
             }
             self.cur = join;
+            self.last = None;
+        }
+
+        /// Two sides that each go to either of two further blocks, so each of
+        /// those is entered from both: no structured shape.
+        fn cross(&mut self, depth: u32) {
+            let i32t = self.k.m.int(32);
+            let [b, c, t, d, join] = std::array::from_fn(|_| self.k.m.new_block());
+            let first = self.cond();
+            self.k.m.terminate(self.cur, Term::CondBr(first, b, c));
+            let (before, known) = (self.regs.clone(), self.conds.len());
+            let mut sides = Vec::new();
+            for side in [b, c] {
+                self.regs = before.clone();
+                self.cur = side;
+                self.last = None;
+                self.code(depth.min(1));
+                let go = self.cond();
+                self.k.m.terminate(self.cur, Term::CondBr(go, t, d));
+                sides.push((self.regs.clone(), self.cur));
+                self.conds.truncate(known);
+            }
+            let mut ends = Vec::new();
+            for to in [t, d] {
+                for r in 0..self.regs.len() {
+                    let p = self.k.m.phi(to, i32t);
+                    let from = sides.iter().map(|(regs, at)| (regs[r], *at)).collect();
+                    self.k.m.set_phi(p, from);
+                    self.regs[r] = p;
+                }
+                self.cur = to;
+                self.last = None;
+                self.statement();
+                self.statement();
+                self.k.m.terminate(self.cur, Term::Br(join));
+                ends.push((self.regs.clone(), self.cur));
+                self.conds.truncate(known);
+            }
+            for r in 0..self.regs.len() {
+                let p = self.k.m.phi(join, i32t);
+                let from = ends.iter().map(|(regs, at)| (regs[r], *at)).collect();
+                self.k.m.set_phi(p, from);
+                self.regs[r] = p;
+            }
+            self.cur = join;
+            self.last = None;
+        }
+
+        /// A loop with a break of its own, closed by a plain jump that leaves
+        /// the program at the limit, as the lowering writes one.
+        fn limited(&mut self, depth: u32) {
+            let marker = self.wild.expect("a wild program");
+            let abort = match self.k.m.limit_abort {
+                Some(a) => a,
+                None => {
+                    let a = self.k.m.new_block();
+                    let one = self.k.m.i32(1);
+                    self.k.m.call(a, marker, vec![one, one]);
+                    self.k.m.terminate(a, Term::Ret);
+                    self.k.m.set_limit_abort(a);
+                    a
+                }
+            };
+            let i32t = self.k.m.int(32);
+            let (head, rest, exit) = (
+                self.k.m.new_block(),
+                self.k.m.new_block(),
+                self.k.m.new_block(),
+            );
+            let before = self.cur;
+            self.k.m.terminate(before, Term::Br(head));
+            let entering = self.regs.clone();
+            let joins: Vec<V> = (0..self.regs.len())
+                .map(|_| self.k.m.phi(head, i32t))
+                .collect();
+            let count = self.k.m.phi(head, i32t);
+            self.regs = joins.clone();
+            let known = self.conds.len();
+            self.cur = head;
+            self.last = None;
+            self.code(depth);
+            // The loop's own exit, sometimes over a block that only jumps.
+            let leave = self.cond();
+            let out = if self.next(2) == 0 {
+                let e = self.k.m.new_block();
+                self.k.m.terminate(e, Term::Br(exit));
+                e
+            } else {
+                exit
+            };
+            let breaking = self.cur;
+            self.k.m.terminate(breaking, Term::CondBr(leave, out, rest));
+            let at_exit = self.regs.clone();
+            self.cur = rest;
+            self.last = None;
+            self.code(depth);
+            let one = self.k.m.i32(1);
+            let next = self.k.m.bin(self.cur, Bin::Add, count, one);
+            let limit = 1 + self.next(4) as u32;
+            let limit = self.k.m.i32(limit);
+            let ok = self.k.m.cmp(self.cur, pred::IULT, next, limit);
+            let latch = self.cur;
+            self.k.m.terminate(latch, Term::CondBr(ok, head, abort));
+            for (r, &p) in joins.iter().enumerate() {
+                self.k
+                    .m
+                    .set_phi(p, vec![(entering[r], before), (self.regs[r], latch)]);
+            }
+            let zero = self.k.m.i32(0);
+            self.k.m.set_phi(count, vec![(zero, before), (next, latch)]);
+            self.regs = at_exit;
+            // Half the time as joins at the exit, else read straight from the
+            // loop's blocks.
+            if self.next(2) == 0 {
+                let from = if out == exit { breaking } else { out };
+                for r in 0..self.regs.len() {
+                    let p = self.k.m.phi(exit, i32t);
+                    self.k.m.set_phi(p, vec![(self.regs[r], from)]);
+                    self.regs[r] = p;
+                }
+            }
+            self.conds.truncate(known);
+            self.cur = exit;
             self.last = None;
         }
 
@@ -2006,6 +2200,35 @@ mod tests {
     }
 
     fn random_program(seed: u64) -> Module {
+        program(seed, false)
+    }
+
+    /// [`random_program`] with the shapes the `#261` passes are for.
+    pub(super) fn wild_program(seed: u64) -> Module {
+        program(seed, true)
+    }
+
+    pub(super) fn inputs_for(seed: u64) -> Vec<Vec<u32>> {
+        (0..6u32)
+            .map(|n| {
+                (0..7u32)
+                    .map(|i| match n {
+                        0 => 0,
+                        1 => i,
+                        2 => u32::MAX - i,
+                        _ => {
+                            (seed as u32 ^ n)
+                                .wrapping_mul(0x9E37_79B9)
+                                .rotate_left(i * 5)
+                                ^ (i << 28)
+                        }
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn program(seed: u64, wild: bool) -> Module {
         let mut k = kit();
         let i32t = k.m.int(32);
         let fty = k.m.func_ty(i32t, vec![i32t, i32t]);
@@ -2023,6 +2246,9 @@ mod tests {
             Some(Attr::NoUnwind),
             false,
         );
+        let marker = wild.then(|| {
+            k.m.function("dx.op.limit.i32", fty, Some(Attr::NoUnwind), false)
+        });
         let b = k.b;
         let mut g = Gen {
             k,
@@ -2034,6 +2260,7 @@ mod tests {
             table,
             wave,
             last: None,
+            wild: marker,
         };
         for r in 0..5 {
             let (x, y) = (g.k.m.i32(r), g.k.m.i32(r * 3));
@@ -2041,6 +2268,9 @@ mod tests {
             g.regs.push(v);
         }
         g.code(3);
+        if wild {
+            g.limited(2);
+        }
         g.code(2);
         // Every register is read at the end.
         for r in 0..g.regs.len() {
@@ -2056,23 +2286,7 @@ mod tests {
         let mut removed = 0;
         for seed in 1..=400u64 {
             let plain = random_program(seed);
-            let inputs: Vec<Vec<u32>> = (0..6u32)
-                .map(|n| {
-                    (0..7u32)
-                        .map(|i| match n {
-                            0 => 0,
-                            1 => i,
-                            2 => u32::MAX - i,
-                            _ => {
-                                (seed as u32 ^ n)
-                                    .wrapping_mul(0x9E37_79B9)
-                                    .rotate_left(i * 5)
-                                    ^ (i << 28)
-                            }
-                        })
-                        .collect()
-                })
-                .collect();
+            let inputs = inputs_for(seed);
             let expected: Vec<_> = inputs.iter().map(|i| run(&plain, i)).collect();
             let written: usize = plain
                 .blocks

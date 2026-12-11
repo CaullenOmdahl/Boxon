@@ -200,6 +200,9 @@ impl<'a> Lower<'a> {
             return a;
         }
         let a = self.s.m.new_block();
+        // INVARIANT (#261): the module's limit-exit pass finds limit back
+        // edges by this block alone.
+        self.s.m.set_limit_abort(a);
         if self.s.pixel {
             let t = self.s.m.bool(true);
             self.s

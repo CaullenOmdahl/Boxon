@@ -635,7 +635,13 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
-        let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        let mut passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        // INVARIANT (#261): loop duplication, hoisting and limit exits only
+        // where no pixel is demoted and nothing takes derivatives of
+        // neighbours: compute programs.
+        if self.threads.is_none() || self.pixel || self.mesh.is_some() || self.geometry.is_some() {
+            passes &= !super::bitcode::opt::COMPUTE_ONLY;
+        }
         if passes != 0 {
             self.m.optimise(passes);
             let used = self.m.usage();

@@ -8,6 +8,8 @@
 use std::collections::HashMap;
 
 pub mod census;
+#[cfg(test)]
+pub(crate) mod eval_tests;
 mod guarded_facts;
 pub mod opt;
 pub mod pairs;
@@ -234,6 +236,9 @@ pub(crate) struct Module {
     named: Vec<(String, Vec<Md>)>,
     /// See [`Tag`]: by instruction.
     tags: HashMap<u32, Tag>,
+    /// The block a loop's iteration limit leaves the program by, where one
+    /// was made (`opt/cfg.rs` `limit_exits`).
+    limit_abort: Option<usize>,
 }
 
 impl Module {
@@ -516,6 +521,10 @@ impl Module {
     }
     pub fn terminate(&mut self, block: usize, t: Term) {
         self.blocks[block].term = Some(t);
+    }
+    /// Names `block` as the one an iteration limit leaves by.
+    pub fn set_limit_abort(&mut self, block: usize) {
+        self.limit_abort = Some(block);
     }
 
     pub fn md_str(&mut self, s: &str) -> Md {

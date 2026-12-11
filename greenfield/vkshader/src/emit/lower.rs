@@ -1202,6 +1202,9 @@ impl<'a> Lower<'a> {
 }
 
 #[cfg(test)]
+mod exact_tests;
+
+#[cfg(test)]
 mod tests {
     // reason: the test words spell every hardware instruction field (including zero ones) as `value << shift`.
     #![allow(clippy::identity_op)]
@@ -1212,7 +1215,7 @@ mod tests {
     };
     use crate::{io, ir, resource, spill, structure};
 
-    const S_ENDPGM: u32 = 0xBF81_0000;
+    pub(super) const S_ENDPGM: u32 = 0xBF81_0000;
 
     #[test]
     fn packed_pixel_inputs_find_their_second_row() {
@@ -1371,7 +1374,7 @@ mod tests {
 
     /// Lowers a compute program with the root parameters `layout` (in user
     /// SGPRs from s0 on) and the used resources `used`.
-    fn lower_with(
+    pub(super) fn lower_with(
         words: &[u32],
         layout: Vec<RootParam>,
         used: Vec<UsedResource>,
@@ -1510,7 +1513,7 @@ mod tests {
     }
 
     /// Root parameter `slot` in user SGPRs from `user_data` on.
-    fn root(root: RootType, user_data: u8, slot: u8) -> RootParam {
+    pub(super) fn root(root: RootType, user_data: u8, slot: u8) -> RootParam {
         RootParam {
             root,
             table_offset_dwords: 0,
@@ -2564,7 +2567,7 @@ mod tests {
         probe_and_validate_spirv(&lowered, "guard-factors");
     }
 
-    fn probe_and_validate_spirv(lowered: &Lowered, tag: &str) {
+    pub(super) fn probe_and_validate_spirv(lowered: &Lowered, tag: &str) {
         let Some(home) = std::env::var_os("HOME") else {
             return;
         };

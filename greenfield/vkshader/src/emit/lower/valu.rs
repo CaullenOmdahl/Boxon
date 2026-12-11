@@ -3,6 +3,47 @@
 
 use super::*;
 
+/// The half nearest to the f32 `f` (ties to even) in the low bits, for every
+/// `f` but a NaN, which gives the host's NaN half
+/// ([`bitcode::opt::F16STEP`](super::bitcode::opt::F16STEP)).
+///
+/// `f` is rounded while it is still an f32: divided by the spacing of the
+/// halves around it (a power of two, at least `2^-24`, so exact), rounded to
+/// an integer to nearest even, and multiplied back (exact). The result is a
+/// half already, so the host's conversion cannot round it, whichever way it
+/// rounds. From 65520 up the nearest half is infinity: `f * inf`, which also
+/// keeps a NaN a NaN.
+// INVARIANT (#261): only exact float operations here (a power-of-two scale
+// each side of `Round_ne`); never an add-and-subtract of a large constant,
+// which a driver may fold away.
+pub(super) fn f16_nearest_step(s: &mut Shader, block: usize, f: V) -> V {
+    let (i32t, f32t) = (s.t.i32, s.t.f32);
+    let bits = s.m.cast(block, Cast::Bitcast, f, i32t);
+    let (magnitude, exponent) = (s.m.i32(0x7FFF_FFFF), s.m.i32(0x7F80_0000));
+    let a = s.m.bin(block, Bin::And, bits, magnitude);
+    let e = s.m.bin(block, Bin::And, bits, exponent);
+    // The spacing is that of 2^-14 (the smallest normal half) or the value's.
+    let least = s.m.i32(0x3880_0000);
+    let large = s.m.cmp(block, pred::IUGT, e, least);
+    let e = s.m.select(block, large, e, least);
+    let ten = s.m.i32(10 << 23);
+    let step = s.m.bin(block, Bin::Sub, e, ten);
+    // 1 / 2^k has the bits `0x7F00_0000 - bits(2^k)`.
+    let one_over = s.m.i32(0x7F00_0000);
+    let scale = s.m.bin(block, Bin::Sub, one_over, step);
+    let scale = s.m.cast(block, Cast::Bitcast, scale, f32t);
+    let q = s.m.bin(block, Bin::Mul, f, scale);
+    let n = s.op(block, "unary.f32", Attr::ReadNone, f32t, 26, &[q]);
+    let step = s.m.cast(block, Cast::Bitcast, step, f32t);
+    let near = s.m.bin(block, Bin::Mul, n, step);
+    let inf = s.m.f32(f32::INFINITY.to_bits());
+    let past = s.m.bin(block, Bin::Mul, f, inf);
+    let bound = s.m.i32(65520.0f32.to_bits());
+    let below = s.m.cmp(block, pred::IULT, a, bound);
+    let v = s.m.select(block, below, near, past);
+    s.op(block, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[v])
+}
+
 impl<'a> Lower<'a> {
     // ---- operands ----
 
@@ -260,6 +301,9 @@ impl<'a> Lower<'a> {
     /// (`f` is an f32 result of two halves here; rounding it again to 16 bits gives the
     /// rounding of the exact result, 24 bits being more than twice 11 and two.)
     pub(super) fn f16_nearest(&mut self, f: V) -> V {
+        if super::shader_opt() & super::bitcode::opt::F16STEP != 0 {
+            return f16_nearest_step(&mut self.s, self.cur, f);
+        }
         let c = self.cur;
         let f32t = self.s.t.f32;
         let lo = self.f16_toward_zero(f);

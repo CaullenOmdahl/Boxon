@@ -257,10 +257,30 @@ impl<'a> Lower<'a> {
                     let f = l.s.m.extract(c, r, 0);
                     l.as_int(f)
                 };
-                let low = dword(self, aligned);
+                // INVARIANT (#261): one call for the two dwords reads the
+                // same bytes the two calls did (the second one is read
+                // whether the value reaches into it or not).
+                let both = bits == 16 && super::shader_opt() & super::bitcode::opt::USHORT != 0;
+                let (low, high) = if both {
+                    let two = self.s.m.i8(3);
+                    let r = self.s.op(
+                        c,
+                        "rawBufferLoad.f32",
+                        Attr::ReadOnly,
+                        self.s.t.res_ret,
+                        139,
+                        &[h, aligned, iu, two, align],
+                    );
+                    let (low, high) = (self.s.m.extract(c, r, 0), self.s.m.extract(c, r, 1));
+                    (self.as_int(low), Some(self.as_int(high)))
+                } else {
+                    (dword(self, aligned), None)
+                };
                 let mut x = self.s.m.bin(c, Bin::LShr, low, shift);
                 if bits == 16 {
-                    let high = dword(self, next);
+                    // With the switch off the second call stays after the
+                    // shift, so that translation does not change by a byte.
+                    let high = high.unwrap_or_else(|| dword(self, next));
                     let high = self.s.m.bin(c, Bin::Shl, high, k8);
                     let high = self.s.m.select(c, straddles, high, zero);
                     x = self.s.m.bin(c, Bin::Or, x, high);
