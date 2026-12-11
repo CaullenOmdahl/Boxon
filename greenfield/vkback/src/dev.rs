@@ -1,5 +1,6 @@
 //! Vulkan instance/device with every feature RADV offers (the title's shaders
 //! need bindless arrays, BDA, the memory model, typed UAV access).
+pub mod robust;
 pub mod rtcaps;
 pub mod vrs;
 
@@ -221,6 +222,9 @@ impl Dev {
             // Variable rate shading (#214): every feature the device offers, as the umem device.
             let has_fsr = has_ext(&instance, phys, ash::khr::fragment_shading_rate::NAME);
             let mut fsr_f = vk::PhysicalDeviceFragmentShadingRateFeaturesKHR::default();
+            // Per-pipeline buffer robustness (#263, `dev/robust.rs`): enabled when offered, used only on request.
+            let has_prob = has_ext(&instance, phys, ash::ext::pipeline_robustness::NAME);
+            let mut prob_f = vk::PhysicalDevicePipelineRobustnessFeaturesEXT::default();
             let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f11).push_next(&mut f12).push_next(&mut f13).push_next(&mut dbf).push_next(&mut rob2).push_next(&mut mesh);
             if has_m5 {
                 f2 = f2.push_next(&mut m5f);
@@ -236,6 +240,9 @@ impl Dev {
             }
             if has_fsr {
                 f2 = f2.push_next(&mut fsr_f);
+            }
+            if has_prob {
+                f2 = f2.push_next(&mut prob_f);
             }
             instance.get_physical_device_features2(phys, &mut f2);
             // Kept on: robustBufferAccess2 requires it (as umem's full_features device, which notes why).
@@ -259,6 +266,9 @@ impl Dev {
             if has_fsr {
                 exts.push(ash::khr::fragment_shading_rate::NAME.as_ptr());
             }
+            if has_prob {
+                exts.push(ash::ext::pipeline_robustness::NAME.as_ptr());
+            }
             let ci = vk::DeviceCreateInfo::default().queue_create_infos(&q).enabled_extension_names(&exts).push_next(&mut f2);
             let dev = instance.create_device(phys, &ci, None).map_err(e)?;
             let queue = dev.get_device_queue(family, 0);
@@ -278,6 +288,7 @@ impl Dev {
                 ray_query = rtcaps::RayQueryCapabilities::default();
             }
             let (vrs, fsr) = init_vrs(&instance, phys, &dev, true);
+            robust::init(has_prob && prob_f.pipeline_robustness == vk::TRUE);
             let debug_utils = has_debug_utils.then(|| ash::ext::debug_utils::Device::new(&instance, &dev));
             let host_image_copy = probe_host_image_copy(
                 &instance,
@@ -325,6 +336,7 @@ impl Dev {
                 ray_query = rtcaps::RayQueryCapabilities::default();
             }
             let (vrs, fsr) = init_vrs(&instance, phys, &dev, m.has_fragment_shading_rate());
+            robust::init(m.has_pipeline_robustness());
             let gpl_fast = m.has_gpl_fast();
             let present_wait = m.has_present_wait();
             let debug_utils = (crate::envc!("VKB_DEBUG_LABELS").is_ok_and(|v| v == "1") && m.has_debug_utils())

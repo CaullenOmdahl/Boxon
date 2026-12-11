@@ -132,6 +132,15 @@ The `22.6 ms` `inter_cb_gap` (of a `67.2 ms` frame) in `#258` came from a `gpupr
 
 ---
 
+## U6 — Scalar buffer loads under `robustBufferAccess2` (`#263`) — T0 for the gain until measured
+
+- **Static observation (from `#263`):** a large share of the hottest shaders' scalar buffer loads sit in contiguous 2-4 dword runs; RADV puts uniform and storage buffers in NIR's `robust_modes` under `robustBufferAccess2`, which blocks merging where the 32-bit offset could wrap.
+- **Landed, off by default (T1 for the wiring):** `VKB_BUFFER_ROBUSTNESS=1` lowers both classes to `robustBufferAccess` per pipeline (Obligation `O34`). Nothing has been compiled or run with it on a GPU: no merge count, GPU-ms or frame is claimed.
+- **Cheapest discriminating test (Stage 1, GPU driver compiles only):** `vk-xlcost` on the issue's six compute shaders with the variable unset and `=1`; compare `buffer_load_dword` against `buffer_load_dwordx3/x4` in the `--isa` output, instructions, VGPRs and SGPR spills. No change means falsified: record it here and remove the toggle. There is no GPU-free path on Mesa 26.3 (`RADV_FORCE_FAMILY` is gone; it needs the AMDGPU drm-shim).
+- **Then:** live `--stage1 --gpuprof` A/B on Series X (bake each arm), and the bounds check: on RDNA2 a raw MUBUF load whose end passes `num_records` may read zero for **all** its dwords, so a merged load straddling a view's end can differ from the scalar loads it replaced. Flat views have a 64 KiB tail (`FLAT_VIEW_TAIL`); the title's own exact-range views do not. Needs `0` GPUVM faults, `0` dropped lists and a matching `shot-1.png` before the default flips.
+
+---
+
 ## Shelved / Revisit Queue (`shelved-masked`)
 
 Experiments or sub-items shelved/closed because headline gains were within noise or masked by a co-dominant ceiling (`AGENTS.md` Rule 17). Re-test only when the stated reopen trigger fires.

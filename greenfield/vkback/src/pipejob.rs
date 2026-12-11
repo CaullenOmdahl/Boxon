@@ -6,6 +6,9 @@
 //! by its [`Job`]: SPIR-V, the layout (made on the submit thread, cheap) and the graphics state
 //! with its vertex input already worked out.
 //!
+//! Every stage of these (the title's) pipelines gets the same required subgroup size and buffer
+//! robustness chain (`stage_infos`; `dev/robust.rs`, #263).
+//!
 //! The `VkPipelineCache` is shared by the workers (it is internally synchronised) and saved to
 //! `~/.cache/boxon/vkback/` (`$XDG_CACHE_HOME` first); the driver checks that saved data
 //! belongs to this device and driver and ignores it otherwise.
@@ -233,14 +236,11 @@ pub fn make_with_gpl(
             }
         }
         let mut sizes: Vec<vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo> = job.stages.iter().map(|(st, _c, w)| vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(stage_size(*st, *w).unwrap_or(0))).collect();
-        let mut sci = vec![];
-        for (((st, _, _), m), sz) in job.stages.iter().zip(&modules).zip(sizes.iter_mut()) {
-            let mut ci = vk::PipelineShaderStageCreateInfo::default().stage(*st).module(*m).name(c"main");
-            if sz.required_subgroup_size != 0 {
-                ci = ci.push_next(sz);
-            }
-            sci.push(ci);
-        }
+        // INVARIANT (#263): chained per stage, so compute, monolithic graphics and the shader-carrying GPL
+        // libraries (`gpl.rs` copies these stage infos) all compile with the same robustness.
+        let lowered = crate::dev::robust::LOWERED.load(std::sync::atomic::Ordering::Relaxed);
+        let mut robust = vec![crate::dev::robust::stage_info(lowered); job.stages.len()];
+        let sci = stage_infos(job.stages.iter().map(|(st, _, _)| *st), &modules, &mut sizes, &mut robust);
         let r = match &job.gfx {
             Some(g) => {
                 if extra.is_empty()
@@ -263,8 +263,36 @@ pub fn make_with_gpl(
         if uses.interlock && r.is_ok() {
             INTERLOCK_PIPES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+        if lowered && r.is_ok() {
+            crate::dev::robust::PIPES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         r
     }
+}
+
+/// The shader stage infos of a pipeline: each stage's module with its required subgroup size (`sizes`,
+/// 0 = none) and its buffer robustness (`robust`, `None` = the device default; `dev/robust.rs`) chained.
+/// The three slices are parallel to `stages`.
+fn stage_infos<'a>(
+    stages: impl Iterator<Item = vk::ShaderStageFlags>,
+    modules: &[vk::ShaderModule],
+    sizes: &'a mut [vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo<'static>],
+    robust: &'a mut [Option<vk::PipelineRobustnessCreateInfoEXT<'static>>],
+) -> Vec<vk::PipelineShaderStageCreateInfo<'a>> {
+    stages
+        .zip(modules)
+        .zip(sizes.iter_mut().zip(robust.iter_mut()))
+        .map(|((st, m), (sz, rob))| {
+            let mut ci = vk::PipelineShaderStageCreateInfo::default().stage(st).module(*m).name(c"main");
+            if sz.required_subgroup_size != 0 {
+                ci = ci.push_next(sz);
+            }
+            if let Some(rob) = rob.as_mut() {
+                ci = ci.push_next(rob);
+            }
+            ci
+        })
+        .collect()
 }
 
 /// Dynamic state of every graphics pipeline, recorded at each draw (`pipestate::ListState::record`).
@@ -884,6 +912,41 @@ mod vrs_dynamic_tests {
 
 #[cfg(test)]
 mod tests {
+    use ash::vk;
+
+    /// The `sType`s chained on a stage info.
+    fn chained(ci: &vk::PipelineShaderStageCreateInfo) -> Vec<vk::StructureType> {
+        let mut out = vec![];
+        let mut p = ci.p_next.cast::<vk::BaseInStructure>();
+        // SAFETY: the chain points at the live structs `stage_infos` borrowed.
+        while let Some(s) = unsafe { p.as_ref() } {
+            out.push(s.s_type);
+            p = s.p_next;
+        }
+        out
+    }
+
+    /// #263: the robustness struct joins every stage's chain beside the required subgroup size, and
+    /// nothing is chained for it when the pipelines are not lowered.
+    #[test]
+    fn stages_chain_buffer_robustness_only_when_lowered() {
+        let stages = [vk::ShaderStageFlags::MESH_EXT, vk::ShaderStageFlags::FRAGMENT];
+        let modules = [vk::ShaderModule::null(); 2];
+        let size = vk::StructureType::PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO;
+        let rob = vk::StructureType::PIPELINE_ROBUSTNESS_CREATE_INFO_EXT;
+        for lowered in [false, true] {
+            let mut sizes = [64, 0].map(|n| vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(n));
+            let mut robust = [crate::dev::robust::stage_info(lowered); 2];
+            let sci = super::stage_infos(stages.into_iter(), &modules, &mut sizes, &mut robust);
+            assert_eq!(sci.len(), 2);
+            let (mesh, frag) = (chained(&sci[0]), chained(&sci[1]));
+            assert!(mesh.contains(&size) && !frag.contains(&size));
+            assert_eq!((mesh.contains(&rob), frag.contains(&rob)), (lowered, lowered));
+            assert_eq!(mesh.len(), 1 + usize::from(lowered));
+            assert_eq!(frag.len(), usize::from(lowered));
+        }
+    }
+
     #[test]
     fn the_cache_lives_under_boxon_vkback_and_names_the_device() {
         let mut p = ash::vk::PhysicalDeviceProperties { vendor_id: 0x1002, device_id: 0x7550, ..Default::default() };

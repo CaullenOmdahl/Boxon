@@ -486,7 +486,7 @@ impl Counts {
     pub fn report(&mut self) -> String {
         let p = |i: usize| self.pipes[i].len();
         let s = format!(
-            "draws (pipelines) with depth bounds {} ({}), alpha to coverage {} ({}), a sample mask {} ({}), strip restart {} ({}); depth bounds set {} (away from 0..1 {}, clamped draws {}); draws with a read-only DSV plane {}; pipelines made with interlock {}, with conservative rasterization {} (alpha to coverage off: the pixel shader writes the sample mask {}); compute stages with 32 lanes {}, with 64 for lack of wave sizes in the cache {}; dual-source pipelines {} (second target moved to source 1 {}, with outputs past target 1 left {}); {}",
+            "draws (pipelines) with depth bounds {} ({}), alpha to coverage {} ({}), a sample mask {} ({}), strip restart {} ({}); depth bounds set {} (away from 0..1 {}, clamped draws {}); draws with a read-only DSV plane {}; pipelines made with interlock {}, with conservative rasterization {} (alpha to coverage off: the pixel shader writes the sample mask {}); compute stages with 32 lanes {}, with 64 for lack of wave sizes in the cache {}; dual-source pipelines {} (second target moved to source 1 {}, with outputs past target 1 left {}); pipelines made with level-1 buffer robustness {}; {}",
             self.draws[0], p(0), self.draws[1], p(1), self.draws[2], p(2), self.draws[3], p(3),
             self.bounds_calls, self.bounds_narrow, self.bounds_clamped, self.read_only_dsv,
             crate::pipejob::INTERLOCK_PIPES.load(std::sync::atomic::Ordering::Relaxed),
@@ -497,6 +497,7 @@ impl Counts {
             crate::pipejob::DUAL_SOURCE_PIPES[0].load(std::sync::atomic::Ordering::Relaxed),
             crate::pipejob::DUAL_SOURCE_PIPES[1].load(std::sync::atomic::Ordering::Relaxed),
             crate::pipejob::DUAL_SOURCE_PIPES[2].load(std::sync::atomic::Ordering::Relaxed),
+            crate::dev::robust::PIPES.load(std::sync::atomic::Ordering::Relaxed),
             crate::spv_pass::quadmask::report(),
         );
         let pipeline = self.pipeline;
