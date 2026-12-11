@@ -973,7 +973,7 @@ pub fn wait_for_previous() {
 }
 
 fn end() {
-    boxon_gpu_vk::unixgate::close();
+    super::before_process_end();
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }

@@ -526,6 +526,20 @@ Software traversal is faster, steadier at p95, and does not take the `gfxhub` fa
 - **Disposition.** Counters, holder attribution, the `M`-line columns and lever B (a no-op system call removed, unit-tested `a_page_long_placeholder_is_unchanged_by_a_second_release`; `0` `mapping pool pages failed` / `pool pages protect failed` / `not shown` warnings and `0` refused mapping calls in the six runs; whether the CPU-mapped pool branch (the one that lost the call) was hit in these runs was not counted: a GPU-only pool view skips it, so this is T1, not a measured saving) are banked as diagnostics / T1. **Lever A is defaulted back to `0` (opt-in)** per Rule 11 because target metrics and cutscene stalls did not move (`BOXON_MAP_POOL_GROUP=512` remains available as an opt-in diagnostic switch). Not `shelved-masked`: the ceiling `B` is not another stage taking over, the title thread simply was not in these calls.
 - **Next (one variable, T0 -> T2):** attribute the title thread's own time in a `>= 150 ms` frame by thread state rather than by our entry points: a `playtest.sh --preset series-x`-style run (`schedsamp.py` `sched.txt` for on-CPU and run-queue time of the presenting title thread `ttid`, `perfrun.sh` CPU samples of the title's anonymous code) over the cutscene, read with `frames.py` for the `>= 150 ms` frames. If the thread is on-CPU in the title's own decompression / streaming code, the lever is CPU placement (`BOXON_CCD` title-thread phase B of `#268`); if it is blocked in the kernel, take `/proc/<tid>/wchan` and the syscall at the stall (the `ttm_bo_vm_reserve` / `drm_exec_lock_contended` result of `#236` points at the host-side BO reservation storm, which our counters cannot see from the PE side).
 
+### #222 — U-TBD(#222): DualSense output on real hardware — T1 until a pad is plugged in
+
+Report bytes, CRC and state rules are unit-tested against the layouts in the Linux `hid-playstation` driver and `dualsensectl`. No run has driven a pad. Check on Windows and under Proton, over USB and Bluetooth:
+
+- **Writes are accepted.** Writes are padded to `OutputReportByteLength`; a refusal logs `DualSense output write failed` (Wine's HID stack over Bluetooth is the doubtful case).
+- **Trigger mode `0x01`** (position 0, force) gives resistance, and `0x05` releases it.
+- **Bluetooth input still works** after the first output report (the pad then sends `0x31`).
+- **Lightbar** shows `BOXON_DS_LIGHTBAR` over Bluetooth (needs the first-report lightbar setup).
+- **Which path Proton takes.** If it exposes the pad as XInput too, slot 0 reads XInput and the adaptive triggers stay idle.
+- **Does the title send trigger levels?** `BOXON_PAD_LOG` does not log rumble; a nonzero trigger force shows on the pad only.
+- Kill switch: `BOXON_DS_TRIGGER_STRENGTH=off` must leave both triggers free.
+
+Still open on `#222`: Xbox impulse trigger motors (XInput has none), launcher controls and preset tests, DualShock 4.
+
 ---
 
 ## Shelved / Revisit Queue (`shelved-masked`)

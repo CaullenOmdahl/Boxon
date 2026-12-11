@@ -2,15 +2,22 @@
 //!
 //! The console reports gamepads through GameInput; on a PC a DualSense is not
 //! an XInput device, so the title never sees it. This reads the pad's HID
-//! reports and exposes the same state shape the XInput source does.
+//! reports, exposes the same state shape the XInput source does, and writes
+//! the title's rumble back. Report layouts, settings and output state are in
+//! [`super::dualsense_output`]; this module owns the device handles.
 //!
-//! The reports differ between USB (64 bytes) and Bluetooth (78 bytes, and a
-//! different offset for the buttons and triggers), so fields are read through
-//! Windows' HID parser (`HidP_*`) by their declared usages rather than by
-//! fixed offsets. Both transports and the Edge's report then read the same.
+//! Reports are read through Windows' HID parser (`HidP_*`) by their declared
+//! usages, so USB and the Edge read the same. Bluetooth's `0x31` reports,
+//! which a pad switches to once written to, declare none and are read at
+//! fixed offsets.
 //!
-//! shortcut: touchpad, gyro and the lightbar are not reported (the title's
-//! pad surface has no axes for them); rumble is not sent back yet.
+//! Threads: `dualsense` reads (and connects and disconnects the output);
+//! `dualsense-out` writes. The two use separate handles because Windows
+//! serialises I/O on one synchronous handle, and a pending read would hold
+//! writes back.
+//!
+//! shortcut: touchpad and gyro are not reported (the title's pad surface has
+//! no axes for them); DualShock 4 is not handled.
 
 #![allow(non_snake_case)]
 
@@ -31,8 +38,10 @@ use windows_sys::Win32::Devices::HumanInterfaceDevice::{
 };
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile,
+    CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile, WriteFile,
 };
+
+use super::dualsense_output::{Haptics, Output, ReportSink, Transport, bluetooth_input};
 
 /// Gamepad buttons, the bits the title maps (same values as `gameinput`).
 const MENU: u32 = 0x1;
@@ -55,172 +64,117 @@ const SONY: u16 = 0x054c;
 const DUALSENSE: u16 = 0x0ce6;
 const DUALSENSE_EDGE: u16 = 0x0df2;
 
-/// Configurable adaptive-trigger resistance strength (`BOXON_DS_TRIGGER_STRENGTH`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TriggerStrength {
-    Strong,
-    Medium,
-    Weak,
-    Off,
+/// The pad's output; the end of the process and the rumble path use it.
+static OUTPUT: Output<HidSink> = Output::new();
+
+/// The output the title's rumble goes to while a DualSense plays slot 0.
+pub(super) fn output() -> &'static Output<HidSink> {
+    &OUTPUT
 }
 
-impl TriggerStrength {
-    pub fn from_env_str(s: &str) -> Self {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "strong" => Self::Strong,
-            "medium" | "med" => Self::Medium,
-            "weak" | "low" => Self::Weak,
-            "off" | "0" | "none" | "false" => Self::Off,
-            _ => Self::Medium,
-        }
-    }
+/// A handle opened for writing output reports.
+pub(super) struct HidSink(HANDLE);
 
-    /// Scales a raw `0..=255` trigger force byte according to user strength preference.
-    #[inline]
-    pub fn scale_force(self, raw: u8) -> u8 {
-        match self {
-            Self::Strong => raw,
-            Self::Medium => ((u16::from(raw) * 2) / 3) as u8,
-            Self::Weak => raw / 3,
-            Self::Off => 0,
-        }
-    }
-}
+// SAFETY: a file handle may be used from any thread, and `Output` gives one
+// thread at a time access to it.
+unsafe impl Send for HidSink {}
 
-/// Lightbar override mode (`BOXON_DS_LIGHTBAR`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LightbarMode {
-    Dynamic,
-    Off,
-    Fixed([u8; 3]),
-}
-
-impl LightbarMode {
-    pub fn from_env_str(s: &str) -> Self {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "dynamic" | "auto" => Self::Dynamic,
-            "off" | "0" | "none" => Self::Off,
-            "blue" => Self::Fixed([0, 64, 255]),
-            "red" => Self::Fixed([255, 0, 0]),
-            "green" => Self::Fixed([0, 220, 48]),
-            "white" => Self::Fixed([220, 220, 220]),
-            "purple" => Self::Fixed([160, 32, 240]),
-            _ => Self::Dynamic,
-        }
-    }
-
-    /// Resolves the RGB color to send given a dynamic title/battery RGB color.
-    #[inline]
-    pub fn resolve(self, dynamic_rgb: [u8; 3]) -> [u8; 3] {
-        match self {
-            Self::Dynamic => dynamic_rgb,
-            Self::Off => [0, 0, 0],
-            Self::Fixed(rgb) => rgb,
-        }
+impl ReportSink for HidSink {
+    fn write(&mut self, report: &[u8]) -> bool {
+        let mut written = 0u32;
+        // SAFETY: a live handle and a buffer of the length given.
+        let ok = unsafe {
+            WriteFile(
+                self.0,
+                report.as_ptr(),
+                report.len() as u32,
+                &mut written,
+                std::ptr::null_mut(),
+            )
+        };
+        ok != 0
     }
 }
 
-/// Clamps `BOXON_HAPTICS_GAIN_DB` to `[-30.0, +6.0]` dB and converts to linear amplitude gain.
-#[inline]
-pub fn haptics_linear_gain(gain_db: f32) -> f32 {
-    if !gain_db.is_finite() {
-        return 1.0;
+impl Drop for HidSink {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from CreateFileW and is ours.
+        unsafe { CloseHandle(self.0) };
     }
-    let clamped = gain_db.clamp(-30.0, 6.0);
-    10.0_f32.powf(clamped / 20.0)
 }
 
-/// Output state sent to an attached DualSense / DS4 controller.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct OutputState {
-    pub low_motor: u8,
-    pub high_motor: u8,
-    pub left_trigger_force: u8,
-    pub right_trigger_force: u8,
-    pub lightbar: [u8; 3],
+/// Starts the writer thread, and releases the pad if one of our threads
+/// panics.
+fn start_writer() {
+    static WRITER: Once = Once::new();
+    WRITER.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            // INVARIANT (#222): a panic never leaves the pad vibrating.
+            OUTPUT.quiet_now();
+            previous(info);
+        }));
+        let _ = std::thread::Builder::new()
+            .name("dualsense-out".into())
+            .spawn(|| {
+                let mut seen = 0;
+                loop {
+                    seen = OUTPUT.wait(seen);
+                    OUTPUT.flush();
+                    // At most one report per interval; changes in between
+                    // collapse into the newest.
+                    std::thread::sleep(WRITE_INTERVAL);
+                }
+            });
+    });
 }
 
-static OUTPUT_STATE: Mutex<OutputState> = Mutex::new(OutputState {
-    low_motor: 0,
-    high_motor: 0,
-    left_trigger_force: 0,
-    right_trigger_force: 0,
-    lightbar: [0, 64, 255],
-});
-static SHUTDOWN_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The shortest time between two output reports.
+const WRITE_INTERVAL: Duration = Duration::from_millis(4);
 
-/// Updates target rumble/trigger output with configured strength and rumble fallback.
-pub fn set_rumble(low: f32, high: f32, left_trigger: f32, right_trigger: f32, strength: TriggerStrength) {
-    let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let lt = strength.scale_force(to_u8(left_trigger));
-    let rt = strength.scale_force(to_u8(right_trigger));
-    // When adaptive triggers are disabled, blend trigger cues into the high-frequency motor.
-    let fallback_high = if strength == TriggerStrength::Off {
-        to_u8(high.max(left_trigger * 0.5).max(right_trigger * 0.5))
-    } else {
-        to_u8(high)
+/// Opens a second handle to `pad` for output and connects it. Without write
+/// access the pad stays input only.
+fn connect_output(pad: &Pad) {
+    let Some(transport) = Transport::from_input_len(pad.input_len) else {
+        tracing::warn!(
+            report = pad.input_len,
+            "unknown DualSense transport; no rumble"
+        );
+        return;
     };
-    let mut out = OUTPUT_STATE.lock().unwrap_or_else(|e| e.into_inner());
-    out.low_motor = to_u8(low);
-    out.high_motor = fallback_high;
-    out.left_trigger_force = lt;
-    out.right_trigger_force = rt;
-    SHUTDOWN_DONE.store(false, std::sync::atomic::Ordering::Release);
-}
-
-/// Builds a 48-byte DualSense USB HID output report (Report ID `0x02`) from `state`.
-pub fn build_dualsense_usb_report(state: OutputState, mode: LightbarMode) -> [u8; 48] {
-    let mut r = [0u8; 48];
-    r[0] = 0x02; // USB output report ID
-    r[1] = 0xFF; // valid_flag0: rumble + triggers
-    r[2] = 0x04; // valid_flag1: lightbar color
-    r[3] = state.high_motor;
-    r[4] = state.low_motor;
-    // Right trigger (continuous resistance when force > 0, else off)
-    if state.right_trigger_force > 0 {
-        r[11] = 0x01;
-        r[12] = 0x00;
-        r[13] = state.right_trigger_force;
+    // SAFETY: the NUL-terminated path the pad was opened by.
+    let handle = unsafe {
+        CreateFileW(
+            pad.path.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        static WARNED: Once = Once::new();
+        WARNED.call_once(|| {
+            tracing::warn!(
+                error = %std::io::Error::last_os_error(),
+                "DualSense refused write access; input works, rumble and triggers do not"
+            );
+        });
+        return;
     }
-    // Left trigger
-    if state.left_trigger_force > 0 {
-        r[22] = 0x01;
-        r[23] = 0x00;
-        r[24] = state.left_trigger_force;
-    }
-    let rgb = mode.resolve(state.lightbar);
-    r[45] = rgb[0];
-    r[46] = rgb[1];
-    r[47] = rgb[2];
-    r
-}
-
-/// Builds a 32-byte DualShock 4 USB HID output report (Report ID `0x05`) from `state`.
-pub fn build_ds4_usb_report(state: OutputState, mode: LightbarMode) -> [u8; 32] {
-    let mut r = [0u8; 32];
-    r[0] = 0x05;
-    r[1] = 0xFF; // rumble + lightbar + flash
-    r[4] = state.high_motor;
-    r[5] = state.low_motor;
-    let rgb = mode.resolve(state.lightbar);
-    r[6] = rgb[0];
-    r[7] = rgb[1];
-    r[8] = rgb[2];
-    r
-}
-
-/// Idempotently zeroes motors, adaptive triggers, and lightbar state on exit,
-/// crash, or GPU device loss so controllers never remain vibrating or locked.
-pub fn shutdown() -> bool {
-    if SHUTDOWN_DONE.swap(true, std::sync::atomic::Ordering::AcqRel) {
-        return false;
-    }
-    let mut out = OUTPUT_STATE.lock().unwrap_or_else(|e| e.into_inner());
-    *out = OutputState::default();
-    true
+    start_writer();
+    OUTPUT.attach(
+        HidSink(handle),
+        transport,
+        pad.output_len,
+        Haptics::from_env().lightbar,
+    );
 }
 
 const GENERIC_READ: u32 = 0x8000_0000;
+const GENERIC_WRITE: u32 = 0x4000_0000;
 
 /// A pad reading: triggers 0 to 1, sticks -1 to 1 (up positive).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -248,11 +202,13 @@ pub fn latest() -> Option<Reading> {
 }
 
 /// An open pad: its input handle, the HID parser's description of it (freed
-/// on drop) and the input report length.
+/// on drop), its report lengths and its device path.
 struct Pad {
     handle: HANDLE,
     preparsed: isize,
     input_len: usize,
+    output_len: usize,
+    path: Vec<u16>,
 }
 
 impl Drop for Pad {
@@ -268,7 +224,9 @@ impl Drop for Pad {
 fn reader() {
     loop {
         if let Some(pad) = open_pad() {
+            connect_output(&pad);
             read_reports(&pad);
+            OUTPUT.detach();
         }
         *READING.lock().unwrap_or_else(|e| e.into_inner()) = None;
         // A pad that is off or out of range is looked for again.
@@ -354,10 +312,14 @@ fn open_pad() -> Option<Pad> {
             let mut caps: HIDP_CAPS = unsafe { std::mem::zeroed() };
             // SAFETY: the preparations are ours until freed.
             let status = unsafe { HidP_GetCaps(preparsed, &mut caps) };
-            let input_len = if status == HIDP_STATUS_SUCCESS {
-                usize::from(caps.InputReportByteLength).max(1)
+            let (input_len, output_len) = if status == HIDP_STATUS_SUCCESS {
+                (
+                    usize::from(caps.InputReportByteLength).max(1),
+                    usize::from(caps.OutputReportByteLength),
+                )
             } else {
-                78
+                // Unknown transport: input only.
+                (0, 0)
             };
             tracing::info!(
                 product = format_args!("{:#06x}", attributes.ProductID),
@@ -368,6 +330,8 @@ fn open_pad() -> Option<Pad> {
                 handle,
                 preparsed,
                 input_len,
+                output_len,
+                path,
             });
         }
         // SAFETY: the handle came from CreateFileW above and was not kept.
@@ -522,6 +486,10 @@ fn parse(preparsed: isize, report: &[u8]) -> Option<Reading> {
     if report.len() < 2 || !input_report(report) {
         return None;
     }
+    // INVARIANT (#222): writing over Bluetooth makes the pad send these.
+    if let Some(raw) = bluetooth_input(report) {
+        return Some(state(raw.sticks, raw.triggers, raw.hat, &raw.usages));
+    }
     let axis = |usage| usage_value(preparsed, report, usage).unwrap_or(128);
     let trigger = |usage| usage_value(preparsed, report, usage).unwrap_or(0);
     Some(state(
@@ -671,37 +639,5 @@ mod tests {
             Some(pad) => println!("opened a DualSense: report length {}", pad.input_len),
             None => println!("no DualSense opened"),
         }
-    }
-
-    #[test]
-    fn trigger_strength_lightbar_gain_and_idempotent_shutdown() {
-        assert_eq!(TriggerStrength::from_env_str("strong").scale_force(240), 240);
-        assert_eq!(TriggerStrength::from_env_str("medium").scale_force(240), 160);
-        assert_eq!(TriggerStrength::from_env_str("weak").scale_force(240), 80);
-        assert_eq!(TriggerStrength::from_env_str("off").scale_force(240), 0);
-
-        assert_eq!(LightbarMode::from_env_str("off").resolve([10, 20, 30]), [0, 0, 0]);
-        assert_eq!(LightbarMode::from_env_str("blue").resolve([10, 20, 30]), [0, 64, 255]);
-        assert_eq!(LightbarMode::from_env_str("dynamic").resolve([10, 20, 30]), [10, 20, 30]);
-
-        assert!((haptics_linear_gain(0.0) - 1.0).abs() < 1e-4);
-        assert!((haptics_linear_gain(-100.0) - haptics_linear_gain(-30.0)).abs() < 1e-6);
-        assert!((haptics_linear_gain(100.0) - haptics_linear_gain(6.0)).abs() < 1e-6);
-        assert!((haptics_linear_gain(f32::NAN) - 1.0).abs() < 1e-6);
-
-        // Rumble fallback when triggers are off + USB report encoding for DS5 & DS4.
-        set_rumble(0.5, 0.0, 1.0, 0.0, TriggerStrength::Off);
-        let st = *OUTPUT_STATE.lock().unwrap();
-        assert_eq!(st.left_trigger_force, 0);
-        assert!(st.high_motor >= 127);
-        let ds5 = build_dualsense_usb_report(st, LightbarMode::Fixed([1, 2, 3]));
-        assert_eq!((ds5[0], ds5[45], ds5[46], ds5[47]), (0x02, 1, 2, 3));
-        let ds4 = build_ds4_usb_report(st, LightbarMode::Dynamic);
-        assert_eq!((ds4[0], ds4[4], ds4[5]), (0x05, st.high_motor, st.low_motor));
-
-        // Idempotent shutdown zeroes state on first call and no-ops on repeat calls.
-        assert!(shutdown());
-        assert_eq!(*OUTPUT_STATE.lock().unwrap(), OutputState::default());
-        assert!(!shutdown());
     }
 }
