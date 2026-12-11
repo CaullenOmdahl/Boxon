@@ -1,6 +1,6 @@
 //! The shader store's tool (vkback shaderstore.rs, shaderdb.rs):
 //!
-//! `vk-store warm`: translates every shader the store names (recorded pipelines and the `wanted`
+//! `vk-store warm [--keep N | --no-prune]`: translates every shader the store names (recorded pipelines and the `wanted`
 //! list) into the translator key's database, with the translate-dir and dxil-probe the run uses
 //! (`VKB_TRANSLATE_DIR`, `VKB_DXIL_PROBE`) and the switches it runs with (every one the translator
 //! reads, through `translate-dir --fingerprint`): the database's name comes from
@@ -8,7 +8,12 @@
 //! `Tools::prepare`. Nothing is linked or copied into a run folder: the run reads the same
 //! database. Safe beside a running game (shaderdb.rs). Pipelines themselves are made in the run
 //! (shaderstore.rs says why). A run folder given after `warm` is ignored (scripts from before
-//! 2026-11-28 pass one).
+//! 2026-11-28 pass one). Then it removes old keys' databases as `prune` does, keeping the one it
+//! warmed; `--no-prune` leaves them all.
+//!
+//! `vk-store prune [--keep N] [--dry-run]`: removes translations databases (with `-wal` / `-shm`)
+//! beyond the N (default 4) most recently used, never the active key's and never `source.sqlite`
+//! (shaderdb/prune.rs). `gc` is the harsher form: everything but the active key.
 //!
 //! `vk-store seed <dir>...`: adds every console shader container found under each `<dir>` (any
 //! `containers/` folder below it: old run folders' `vk/containers/`) to the store, and names the
@@ -39,7 +44,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use vkback::pipejob::{self, Code, Gfx, Job};
 use vkback::shader::{Containers, Tools};
-use vkback::shaderdb::{self, Db, Kind, Write};
+use vkback::shaderdb::{self, Db, Kind, Write, prune};
 use vkback::{layout, pipestate, shaderstore};
 
 fn main() {
@@ -51,7 +56,8 @@ fn main() {
     let r = match args.first().map(String::as_str) {
         Some("seed") if args.len() > 1 => seed(&store, &args[1..]),
         Some("seed-game") if args.len() > 1 => seed_game(&store, &args[1..]),
-        Some("warm") if args.len() <= 2 => warm(&store),
+        Some("warm") => parse_warm_args(&args[1..]).and_then(|keep| warm(&store, keep)),
+        Some("prune") => prune_cmd(&store, &args[1..]),
         Some("import") => import(&store, &args[1..]),
         Some("stat") => stat(&store, args.get(1).is_some_and(|a| a == "--check")),
         Some("gc") => gc(&store, &args[1..]),
@@ -59,8 +65,8 @@ fn main() {
         Some("bake-pipelines") => bake_pipelines(&store, &args[1..]),
         _ => {
             eprintln!(
-                "usage: vk-store warm | vk-store seed <dir>... | vk-store seed-game <path>... | vk-store import [<cache folder>... | -] | vk-store stat [--check] | \
-                 vk-store gc [--dry-run] | \
+                "usage: vk-store warm [--keep N | --no-prune] | vk-store seed <dir>... | vk-store seed-game <path>... | vk-store import [<cache folder>... | -] | vk-store stat [--check] | \
+                 vk-store gc [--dry-run] | vk-store prune [--keep N] [--dry-run] | \
                  vk-store bake-compute [--jobs N] [--db <tr-*.sqlite>] [--limit N] | \
                  vk-store bake-pipelines [--jobs N] [--db <tr-*.sqlite>] [--merge <source.sqlite>] [--limit N]"
             );
@@ -319,9 +325,61 @@ fn merged_states(source: &Path, legacy_source: Option<&Path>) -> Result<HashMap<
     Ok(out)
 }
 
+fn parse_keep(value: Option<&String>) -> Result<usize, String> {
+    let value = value.ok_or("missing value for --keep")?;
+    value.parse().map_err(|_| format!("bad --keep: {value}"))
+}
+
+/// How many databases `warm` leaves, `None` for all of them. One other word (an old script's run
+/// folder) is ignored.
+fn parse_warm_args(args: &[String]) -> Result<Option<usize>, String> {
+    let (mut keep, mut no_prune, mut folder) = (prune::KEEP, false, false);
+    let mut args = args.iter();
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--keep" => keep = parse_keep(args.next())?,
+            "--no-prune" => no_prune = true,
+            other if !other.starts_with('-') && !folder => folder = true,
+            other => return Err(format!("unknown option for warm: {other}")),
+        }
+    }
+    Ok((!no_prune).then_some(keep))
+}
+
+/// Applies retention to the translations folder, sparing `active`'s database.
+fn prune_dbs(store: &Path, keep: usize, active: Option<&Path>, dry_run: bool) -> Result<(), String> {
+    let base = db_base(store);
+    let protect = active.and_then(|p| p.file_stem()).and_then(|s| s.to_str());
+    let (databases, bytes) = prune::prune(&base, keep, protect, dry_run, &mut |line| println!("  {line}"))?;
+    println!(
+        "vk-store prune: {} {databases} old databases ({:.1} MB) in {}; keeping the {keep} newest and {}",
+        if dry_run { "would remove" } else { "removed" },
+        bytes as f64 / 1048576.0,
+        base.display(),
+        protect.unwrap_or("no active key (unresolved)")
+    );
+    Ok(())
+}
+
+fn prune_cmd(store: &Path, raw_args: &[String]) -> Result<(), String> {
+    let (mut keep, mut dry_run) = (prune::KEEP, false);
+    let mut args = raw_args.iter();
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--keep" => keep = parse_keep(args.next())?,
+            "--dry-run" => dry_run = true,
+            other => return Err(format!("unknown option for prune: {other}")),
+        }
+    }
+    // As in `warm`: the overlay's RT switch is part of the active key.
+    vkback::config_overlay::init_once();
+    let active = resolve_tr_db(store, None).ok().map(|(db, _, _)| db);
+    prune_dbs(store, keep, active.as_deref(), dry_run)
+}
+
 /// Preloads and translates every shader in `store` into the active translator fingerprint's
-/// `tr-*.sqlite` database.
-fn warm(store: &Path) -> Result<(), String> {
+/// `tr-*.sqlite` database, then keeps the `keep` most recently used databases (`None`: all).
+fn warm(store: &Path, keep: Option<usize>) -> Result<(), String> {
     let t0 = std::time::Instant::now();
     // INVARIANT: Initialize `config_overlay` (`overlay.conf` / `BOXON_RT`) before `resolve_tr_db`
     // so `apply_rt_env` selects the exact same `RT=1` / `RT=0` translation DB as `BakeDevice::open`
@@ -383,6 +441,16 @@ fn warm(store: &Path) -> Result<(), String> {
         vkback::shader::DB_ERRORS.load(std::sync::atomic::Ordering::Relaxed),
         t0.elapsed().as_secs_f64()
     );
+    // INVARIANT (store-retention): the database just warmed is stamped as used and protected,
+    // however old its rows are; a failed cleanup does not fail a warm that succeeded.
+    if let Err(e) = prune::touch(&db) {
+        eprintln!("vk-store: warning: cannot mark {} as used: {e}", db.display());
+    }
+    if let Some(keep) = keep
+        && let Err(e) = prune_dbs(store, keep, Some(&db), false)
+    {
+        eprintln!("vk-store: warning: prune: {e}");
+    }
     Ok(())
 }
 
@@ -1136,6 +1204,19 @@ mod tests {
         ]));
         assert_eq!(total_bytes, 3 * 16 + 32);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn warm_args_choose_retention() {
+        let parse = |a: &[&str]| parse_warm_args(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(parse(&[]), Ok(Some(prune::KEEP)));
+        assert_eq!(parse(&["--keep", "2"]), Ok(Some(2)));
+        assert_eq!(parse(&["--no-prune"]), Ok(None));
+        assert_eq!(parse(&["run-folder"]), Ok(Some(prune::KEEP)));
+        assert!(parse(&["--keep"]).is_err());
+        assert!(parse(&["--keep", "-1"]).is_err());
+        assert!(parse(&["--nope"]).is_err());
+        assert!(parse(&["one", "two"]).is_err());
     }
 
     #[test]

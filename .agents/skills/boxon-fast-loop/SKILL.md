@@ -19,6 +19,9 @@ Do **not** run `./tools/build-boxon-vulkan.sh` in the inner loop. Rebuilding
 cached shader translations (~25.8k shaders) and forcing a multi-minute
 `vk-store warm` + `vk-store bake-pipelines` rebuild.
 
+Each key's database is several GB, so `vk-store warm` keeps only the 4 most
+recently used (`--keep N`, `--no-prune`); `vk-store prune --dry-run` previews.
+
 Rebuild only the crate you changed:
 
 - **`greenfield/vkback` or `greenfield/umem` only**:

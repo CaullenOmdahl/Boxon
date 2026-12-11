@@ -22,7 +22,7 @@
 //!   - `wanted`: shaders older runs translated (`vk-store seed`, for stores seeded from run
 //!     caches that had no pipeline list).
 //! - `db/<folder>.sqlite`, one per translator key (`shader::cache_folder`): the translations.
-//!   Derived data, deletable.
+//!   Derived data, deletable; `vk-store warm` keeps the most recently used keys (shaderdb/prune.rs).
 //!
 //! Why the containers are in a database of their own and not in the translator's or left as
 //! files (user question 2026-11-28): a file each is what the store was (19,112 containers and

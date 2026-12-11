@@ -23,6 +23,9 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 # In-process DXIL translation for live translation workers (#137) and slot-table tests.
 boxon-vkshader = { path = "../vkshader" }
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [target.'cfg(unix)'.dependencies]
 libc = "=0.2.191"
 

@@ -12,7 +12,7 @@
 //! - `db/<folder>.sqlite` ([`Kind::Translations`]), one per translator key (`shader::cache_folder`,
 //!   audit A24: the translator's fingerprint keys everything in it): each shader's meta and
 //!   SPIR-V, the DXIL kept for the rectangle geometry stage, and those stages. Derived data: a
-//!   deleted file is translated again.
+//!   deleted file is translated again. Old keys' files are removed by [`prune`].
 //!
 //! **Several processes at once** (`vk-store warm` beside a running game, two games): every
 //! connection is in WAL mode, so readers never wait for a writer and see whole transactions only;
@@ -43,6 +43,8 @@
 //! - `vk-store` (its own process): reads and writes on its own threads.
 //!
 //! A connection belongs to one thread ([`with`], thread-local), so no lock is held across a read.
+
+pub mod prune;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use std::cell::RefCell;
