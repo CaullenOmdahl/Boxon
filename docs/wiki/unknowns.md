@@ -166,31 +166,43 @@ Still open:
 
 ---
 
-## U8 — Remaining sparse binds for GPU-visible streaming views (`#260`)
+## U8 — Remaining sparse binds for GPU-visible streaming views (`#260`) — T2 live in-world run done; cutscene kill switch not yet run
 
 - **Banked, pool window unbound (T1 until a live run):** the HLE's pool window queued sparse binds although nothing on the GPU can name it. The `#236` driver-lever run measured skipping them at SDMA page-table jobs `-30%`, cutscene frames unchanged (masked, `AGENTS.md` Rule 17). That figure predates `O30`, so the share of what is left is not known. Kill switch: `umem so far:` shows `in the pool window left unbound` > 0 and `binds queued` falls against the base build over the same cutscene, with `0` GPUVM faults.
+- **Live, in-world only (T2 for "wired and fault-free", kill switch not met; RX 6800, `outside`, series-x, 2026-12-12; `n=5` on `16f53f7` vs `n=5` on this branch, interleaved, 300-frame windows, `VKB_LAT`):** `in the pool window left unbound` is `95-98` per run (`0` on `16f53f7`), `0` GPUVM faults, `0` dropped lists, a clean `shot-1.png`. **`binds queued` did not fall:** `91183 / 86148 / 86968 / 84123 / 84092` (mean `86503`) on `16f53f7` vs `95027 / 84249 / 86602 / 84077 / 84978` (mean `86987`) here; sent after merging `~29-38k` in both. Frame mean `47.72` vs `47.83 ms`, p95 `53.66` vs `53.84 ms`, GPU busy `46.68` vs `46.63 ms/frame`: no regression, no gain. **The kill switch names a cutscene and none was run**, so the `-30%` page-table-job figure above is neither confirmed nor refuted; in-world, the window is `~100` views of `~86k` queued binds. The `locate_span` buffer-end fix is a standalone T1 correctness fix with its unit tests and stays regardless. `sparse bind flushes` is bimodal on both builds (`1160-1400` or `~1850`; one `16f53f7` run read `1713`), so it is not a `#260` effect.
 - **Rejected by design, lazy bind on first descriptor/slot use:** shaders reach title memory by addresses they compute at run time (flat views over the title window, `flatviews.rs`; `global_*` walkers, BVH nodes), which the CPU does not see before the submit. An unbound page reads zeros and drops writes with no fault (`residencyNonResidentStrict`), so one missed reference is a silent wrong picture. Revisit only with a complete set of the ranges a submission can reach.
 - **Rejected by design, copy-only title views:** a view's use is not known when the title maps it. The view-space classes say what the console's GPU *may* address, not what it only copies from, and one streaming space holds textures (copy/detile sources) next to buffers that shaders read in place. `CPU_CACHED` (`O30`) is the only class the console's GPU cannot address.
 - **Open (T0), bind and unbind of one range before any submission:** `queue_bind` replaces a still-pending bind with the unbind, which is then sent although the range was never bound on the GPU. Cheapest test: count in a `UMEM_BINDLOG` cutscene capture the `coalesced` unbinds whose range had nothing bound before the batch. No code until that count is a real share.
 
 ---
 
-## U9 — `index_slots` pacing storms during streaming bursts (`#233`) — T1 until a live run
+## U9 — `index_slots` pacing storms during streaming bursts (`#233`) — T2 live in-world run done: wired, no measurable gain
 
 - **Static (T1):** the `<= 128x128` exemption (`is_packed_tail_sized`) covers 2D only, so 1D lookup tables were refused by the 256-image count; and every further slot of a refused texture ran the whole `write_slot` path again.
 - **Change:** textures `<= 4 KiB` are outside the count budget; repeats of a pacing decision are answered by `write_placed_texture_slot` (obligation O37). Not run on a GPU in the implementing session (shared GPU), including the device test `further_slots_of_a_paced_texture_skip_the_full_write_233`.
 - **Expected size (from the T2 evidence pass in the `#233` comment):** small. Fallbacks cost about 1 µs each, `slots: fast_serial` is mostly needed image creation, the textures paced in those runs were mostly not tiny, and the cutscene frames were limited by kernel page-table work (`#236`).
 - **`fb_tex_miss` is counted in parallel prep, before the commit,** so the repeat path does not lower it; it lowers `slots:  commit: fallback (slot_read_one)` per miss. Count the repeats in `slots: paced repeat, ... (count only)`.
 - **Kill switch:** per streaming window, `slots:  commit: fallback (slot_read_one)` time per `fb_tex_miss` falls and the repeat counters are `> 0`; in-world FPS / 1% low unchanged; `shot-1.png` clean.
+- **Live (T2 for "the repeat path runs", kill switch not met; RX 6800, `outside`, series-x, 2026-12-12, runs as in U8):** `slots: paced repeat, no image` `10.9k-14.2k` and `lower mips` `0.8k-2.2k` per run (counters `> 0`, `0` faults, `0` dropped lists, `shot-1.png` clean, FPS / 1% low unchanged). **Fallback time per `fb_tex_miss` did not fall:** `1.28 / 1.17 / 1.35 us` on `16f53f7` (the cached `main-40c6289` baseline `1.55`) vs `1.52 / 1.02 / 1.27 / 1.64 us` here (`slot_read_one` `349 / 347 / 363 ms` vs `375 / 289 / 321 / 442 ms` per run); `slots: fast_serial` `953-972` vs `913-1000 ms`. Matches the expectation above (about `1 us` per fallback, the rest is needed image creation): the change is correct and harmless here and buys nothing measurable in this scenario. A streaming-burst scenario (cutscene) was not run.
 
 ---
 
-## U10 — Title compute queues on a Vulkan queue of their own (`#264`) — T0 until a live census
+## U10 — Title compute queues on a Vulkan queue of their own (`#264`) — T2 census done: kill switch met (`overlap` 2.9 ms), recommend shelving
 
 - **Observed (code):** vkback gives every title queue's lists to one Vulkan graphics queue in submission order (`live.rs` `call_inner` / `release`). Title fence signals and waits emit no GPU synchronization, and a memory-value wait counts as met when its write was only submitted (`value_met`). Boxon's own compute queue carries texture fills only (`fill.rs`).
 - **Hypothesis (T0):** title `kind == 2` queues carry `>= 3 ms/frame` of work that could run beside the graphics work.
 - **Cheapest discriminating test (T2):** the queue census (`queuecensus.rs`, part of every gpuprof report, no extra switch): `VKB_GPUPROF_MODE=pass ./tools/bench-scenarios.sh --stage1 --gpuprof --no-build`, 3 runs. Read `gpuprof queue kind=...`, `gpuprof queue_sync:` and `gpuprof async_overlap:`.
 - **Kill switch:** `bound < 3 ms` or `overlap < 3 ms` in `>= 2` of 3 runs: shelve (`shelved-masked`). `overlap` is an upper bound (no shared shader units, ownership transfers, vkback barriers or title CPU waits). It also covers one frame only, so a title that kicks compute for the next frame reads low: check the `queue_event` lines for compute waits `outside the frame` before shelving on `overlap` alone with a large `bound`.
+- **Live census (T2; RX 6800, `outside`, series-x, 2026-12-12; two profiled frames, `mode=pass` and `mode=op`, both `0` faults, `0` dropped lists):**
+
+  | | `mode=pass` | `mode=op` |
+  | :--- | ---: | ---: |
+  | direct queue (`kind=0`) | `42.04 ms` (`186` lists, `2045` dispatches, `7947` draws) | `44.87 ms` |
+  | title compute queues (`kind=2`) | `3.75 ms` (`10` lists, `1433` dispatches, `0` draws) | `3.87 ms` |
+  | `bound` / `overlap` / kill switch | `3.75` / `2.92` / `3.00 ms` | `3.87` / `2.90` / `3.00 ms` |
+  | serial -> two-queue model | `45.79 -> 42.86 ms` | `48.74 -> 45.83 ms` |
+
+  `queue_sync`: `20` signals, `0` fence waits, `23` label waits (`22` cross-queue, `1` outside the frame). All `10` compute submissions wait on a graphics write **of the same frame** and the graphics queue waits on their results in the same frame (`queue_event` lines), so the next-frame caveat above does not apply: nothing is kicked for the next frame. `overlap` is `2.9 ms` in both frames, `0.1 ms` under the kill switch, and is an upper bound. **Verdict:** `overlap < 3 ms` in `2` of `2` runs, so the kill switch is met for `>= 2` of 3: recommended disposition `shelved-masked`; **the issue is left open for the coordinator** and no queue row is written yet. A third run would only add a sample to an already decided rule. Reopen only if the title's compute work grows past `~6 ms/frame` in a scene (`bound`), or a scene shows compute lists with no same-frame graphics dependency.
 - **No routing exists yet** (Rule 11). What routing has to replace, from the code:
   1. Queue order as the only ordering: every title fence and memory-value edge between queues needs a semaphore.
   2. One timeline with in-order serials (`bump_serial`): retirement, arena reuse and umem's `reader_reserve` need a second timeline and the minimum of both.
@@ -201,7 +213,7 @@ Still open:
 
 ---
 
-## U11 — `VK_KHR_dynamic_rendering_local_read` for draw-bucket pass splits (`#265`) — T0 until a live census
+## U11 — `VK_KHR_dynamic_rendering_local_read` for draw-bucket pass splits (`#265`) — T2 census done: `C = 5`, `0.011 ms`, recommend shelving
 
 **Question:** does keeping render-target reads inside one dynamic rendering instance save at least `1 ms/frame` of the Series X draw bucket (`~18.8 ms`)? No extension or feature is enabled and no switch exists yet: only the census below.
 
@@ -222,12 +234,60 @@ Still open:
 - `C < 20` and `barrier_ms < 1`: close `#265` as `shelved-masked` and add a queue row below. The `20` assumes at most `~50 us` per split (an estimate, not measured), so `C` splits cannot reach the `1 ms` kill switch.
 - Otherwise: read the candidate passes' pixel shaders (shader DB) and keep only those that load the attachment at `SV_Position`. Re-apply the rule to that smaller count before writing any backend code.
 
+**Live census (T2; RX 6800, `outside`, series-x, 2026-12-12; one `mode=pass` and one `mode=op` frame, `0` faults, `0` dropped lists):**
+
+| | `mode=pass` | `mode=op` |
+| :--- | ---: | ---: |
+| `passes` / `reopened_same_targets` / `attachment_reads` | `175 / 67 / 51` | `177 / 68 / 51` |
+| `candidates` / `candidates_after_clear` (`C`) | `5 / 0` | `5 / 0` |
+| `passsplit_excluded` (list / dispatch / copy / cmdbuf / extent / samples / layers / attachments) | `23 / 9 / 0 / 1 / 11 / 0 / 0 / 2` | `22 / 10 / 0 / 1 / 11 / 0 / 0 / 2` |
+| `barrier_ms` of the candidates | n/a (`mode=op` only) | `0.011 ms` (lower bound) |
+| whole-frame `sync: barriers + descriptor copies` | n/a | `3.29 ms` over `18952` spans |
+
+**Verdict:** `C = 5 < 20` and `barrier_ms = 0.011 < 1`: the decision rule says shelve (`shelved-masked`). Of `51` attachment reads only `5` are even candidates (the rest cross a list end, a dispatch or an extent change), and even the whole frame's barrier/descriptor-copy class is `3.29 ms`, so the `1 ms` kill switch cannot be reached by merging `5` passes. **The issue is left open for the coordinator**; no queue row is written yet. Reopen only if a scene shows `C >= 20`.
+
 **Design if it survives (not started).** The cost is mostly outside the pass logic:
 1. Translator: rewrite a proven own-pixel texture load into an `InputAttachment` read (`spirv-val` gated).
 2. Binding: the title picks the texture through the bindless heap, so *which* attachment a load means is only known per draw, from the descriptor slot at record time. This needs pipeline variants keyed on that mapping.
 3. Backend: look ahead to declare the union of attachments at `vkCmdBeginRendering`, `vkCmdSetRenderingAttachmentLocations` / `InputAttachmentIndices`, an in-pass by-region barrier, on both recorders with no serial fallback (Rule 7), gated on the extension and `dynamicRenderingLocalRead` with the current path as fallback.
 
 **Open (T0):** the supported desktop GPUs are immediate-mode, so a pass restart with `LOAD` / `STORE` should cost little beyond its barrier, and the in-pass barrier local read requires may cost about the same. Only a live A/B settles it.
+
+---
+
+## Ranked GPU time per frame (`outside`, RX 6800, Mesa 26.3.2, 2026-12-12)
+
+All three presets are GPU-bound; host idle is under `3 ms/frame` (the U5 threshold). Rank the GPU, not submission.
+
+**Per preset** (`VKB_LAT`, no `gpuprof`; frame stats from the 300-frame settled window, `n=1` each; busy/idle are the median of the last five 60-frame `gpu queue` windows; `0` faults, `0` dropped lists, `0` translated; preset flags in `tools/run-env.sh`: `bare` 1080p@0.50 RT off, `series-s` 1080p@0.67, `series-x` 4K@0.67):
+
+| preset | fps | mean | p50 | p95 | 1% low | GPU busy | GPU idle |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `bare` | `32.5` | `30.73 ms` | `30.56` | `37.22` | `42.39 ms` (`23.6` fps) | `28.06 ms` | `2.56 ms` |
+| `series-s` | `26.8` | `37.32 ms` | `37.18` | `42.34` | `46.25 ms` (`21.6` fps) | `36.76 ms` | `0.61 ms` |
+| `series-x` | `20.7` | `48.22 ms` | `48.25` | `53.22` | `56.45 ms` (`17.7` fps) | `47.22 ms` | `1.00 ms` |
+
+`series-x` repeated: `n=5` on this branch mean `47.83 ms` / p95 `53.84` / busy `46.63`; `n=5` on `16f53f7` mean `47.72` / `53.66` / `46.68` (interleaved, same day). The cached `main-40c6289` baseline (`46.87` / `50.77`) is `~0.9 ms` below what `16f53f7` itself gives today, so that gap is drift, not this branch. Run-to-run spread of one build is `46.99-48.95 ms`.
+
+**Where the `series-x` GPU time goes** (`gpuprof`, one frame each of `mode=pass` and `mode=op`; ms in the profiled frame, whose `active` time (`55.85` / `58.22 ms`) is `~20%` above a steady frame (`~47 ms` busy) because it starts on a drained queue and records serially, so read these as shares, not as an addition to the steady frame; `mode=op` times each barrier separately, `mode=pass` folds it into its neighbours):
+
+| rank | class | `mode=pass` | `mode=op` | share of `active` |
+| ---: | :--- | ---: | ---: | ---: |
+| 1 | compute dispatches (`op: dispatch`) | `24.23` | `24.56` | `42-43%` |
+| 2 | draws (`op: draw`) | `19.43` | `18.68` | `32-35%` |
+| 3 | ray-tracing builds (`setup`: BLAS + TLAS) | `9.22` | `8.71` | `15-17%` |
+| 3a | of which BLAS build / update / compact (`1` span) | `5.31` | `4.79` | |
+| 3b | of which TLAS build (`5` spans) | `3.91` | `3.92` | |
+| 4 | barriers + descriptor copies (`sync`) | in neighbours | `3.29` | `5.7%` |
+| 5 | clears (`op: clear`) | `0.99` | `0.91` | `~1.7%` |
+| 6 | `setup: other` (init, clears, descriptors, remake copies) | `0.75` | `0.77` | `~1.3%` |
+| 7 | indirect clamp + draw/dispatch (`op: indirect`) | in draw | `0.62` | `1.1%` |
+| 8 | copies, clamp prologues, list starts | `1.14` | `0.68` | `1-2%` |
+| 9 | `setup: fills` (detile + copy) / `uploads` (CPU texels) | `0.09 / 0.00` | `0.00 / 0.00` | `~0` |
+
+The sums match `active` in both modes. `setup_split:` (`gpuprof/setupsplit.rs`): `fills=0.09 ms/2 uploads=0.00 ms/0 rt_blas=5.31 ms/1 rt_tlas=3.91 ms/5 other=0.75 ms/7 total=10.06 ms` (`pass`) and `fills=0.00 ms/0 uploads=0.00 ms/0 rt_blas=4.79 ms/1 rt_tlas=3.92 ms/5 other=0.77 ms/7 total=9.48 ms` (`op`); async compute fills and `one_shot` submits are not stamped. **New finding (T2):** setup is `~9.5-10 ms` of the profiled frame and `~90%` of it is acceleration-structure building; texture fills and CPU uploads are not on the steady-frame path. Candidate `T0` hypotheses to test before any edit: does the TLAS cost `~3.9 ms` for `5` builds scale with instance count or with its barriers; is the single BLAS span a compaction/update that could be skipped on frames with no moving geometry. `bare` runs RT off and `series-s` has no per-class census yet (no `gpuprof` run was asked for); a `series-s` frame would show whether the RT share scales with resolution.
+
+Hot dispatch pipelines vary between frames (periodic passes land in some frames only): `3592426e` `2.66` (`pass`) vs `0.87 ms` (`op`), `6d7fe774` `1.52 / 1.51`, `2dc364df` `1.45 / 1.08`; the top draw pair `f0c7efd2` + `7d85c9ca` `3.35 / 3.08`.
 
 ---
 
