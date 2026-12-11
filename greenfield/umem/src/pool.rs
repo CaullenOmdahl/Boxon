@@ -8,6 +8,10 @@
 //! Batched operations (`pool_view_gpu_only_batch`, `pool_view_cpu_batch`) acquire `Memory::state`
 //! once per round, coalesce contiguous pieces via [`crate::intervals`], perform CPU `mmap` /
 //! `map_none` syscalls outside the lock under a `Claim`, and update `Lookup` + `run` chains in O(K).
+//!
+//! Which views are bound in a sparse window (`Mapping::gpu`): every view a shader can reach. Not bound:
+//! views in the title's CPU-only view spaces (#236) and views in the caller's own host range, its window
+//! over the pool (#260). Their lookup records name the chunk's own buffer, so GPU copies still reach them.
 
 use crate::intervals::{
     coalesce_unmap_ranges, expand_and_coalesce_pieces, intersect_intervals, merge_ranges,
@@ -94,6 +98,8 @@ impl Memory {
             let st = self.lock_state();
             let mut st = self.wait_for(st, |st| st.range_free(at, at + len as usize));
             let held = crate::span!("held pool_view");
+            // INVARIANT (#260): a CPU view in the caller's own host range is not bound (see `pool_view_cpu_batch`).
+            let gpu = gpu && !(cpu && st.in_host(at, len));
             let Some(p) = st.pools.get(&pool.0) else { break Err(Error::UnknownBlock) };
             let (size, cs, block, kind) = (p.size, p.chunk_size, p.block, want.unwrap_or(p.kind));
             if !offset.is_multiple_of(PAGE) || offset.checked_add(len).is_none_or(|e| e > size) {
@@ -341,6 +347,10 @@ impl Memory {
     ///
     /// `cpu_only` (#236): every view of the batch is in one of the title's CPU-only view spaces and is not bound
     /// in the title window ([`Self::pool_view_cpu_only`]); an unview binds nothing back either way (`Mapping::gpu`).
+    ///
+    /// `is_host_range` (#260): `ops` are in the caller's own address space ([`Self::host_range`]), which is never
+    /// a title address, so no shader reaches it and its views are not bound in any sparse window either.
+    /// Precondition: the caller hands the GPU no address there except what [`Self::locate`] returns.
     pub fn pool_view_cpu_batch(&self, pool: Pool, ops: &[(u64, u64, usize, Option<Kind>)], is_host_range: bool, cpu_only: bool) -> Result<()> {
         if ops.is_empty() {
             return Ok(());
@@ -380,7 +390,9 @@ impl Memory {
         chunk_ids.sort_unstable();
         chunk_ids.dedup();
         let claim = st.claim(all_ranges, chunk_ids);
-        let (mut st, res) = self.run_cpu_batch_rounds(st, pool, block, cs, &rounds, !cpu_only);
+        // INVARIANT (#260): host-range views (the HLE's pool window) queue no sparse bind and, at their unview,
+        // no unbind. Anything a shader can address must stay bound: unbound sparse pages read zeros silently.
+        let (mut st, res) = self.run_cpu_batch_rounds(st, pool, block, cs, &rounds, !(cpu_only || is_host_range));
         self.unclaim(&mut st, claim);
         res
     }

@@ -53,12 +53,14 @@ API (`Memory`):
    so the same physical pages can appear at any number of title addresses, each GPU-visible at
    `title address + K`. Verified: GPU copy window A -> window B, GPU fill through a re-pointed window seen by CPU.
    Cost: 16 us per bind incl. fence wait (vs 1.9 us for the CPU mmap re-point).
-5. Therefore all title memory (commits, views, pool views) is bound into sparse windows (umem's only mode since
-   flatimpl, 2026-11-29; the per-chunk mode without windows is gone); for every mapped byte
+5. Therefore all title memory a shader can reach (commits, views, pool views) is bound into sparse windows (umem's
+   only mode since flatimpl, 2026-11-29; the per-chunk mode without windows is gone); for every byte bound there
    `device address = title address + device_bias()` (bias = 0xffff_e000_0000_0000 with the request
    `BIAS_REQUEST` 0xffff_a000_0000_0000). Window 0 is the title window: title addresses below 2^37
    (`TITLE_ADDRESS_BITS`), which shaders read by address through 64 views of it (vkback `flatviews.rs`).
-   Works for all kinds; `gpu_address_of` returns (window buffer, offset, da).
+   Works for all kinds; `gpu_address_of` returns (window buffer, offset, da) for a bound view. Not bound: views in
+   the title's CPU-only view spaces (#236) and in the caller's host range, the HLE's pool window (#260); for those it
+   returns (the chunk's own buffer, offset in the chunk, da), so `device address = address + bias` does not hold.
    Costs in sparse mode: view 41 us, commit+decommit 75 us (synchronous bind through a dedicated compute-family
    queue; could be batched/asynchronous). Not measured: shader access speed through sparse (PRT-flagged) pages;
    measure before committing to it.

@@ -166,6 +166,15 @@ Still open:
 
 ---
 
+## U8 — Remaining sparse binds for GPU-visible streaming views (`#260`)
+
+- **Banked, pool window unbound (T1 until a live run):** the HLE's pool window queued sparse binds although nothing on the GPU can name it. The `#236` driver-lever run measured skipping them at SDMA page-table jobs `-30%`, cutscene frames unchanged (masked, `AGENTS.md` Rule 17). That figure predates `O30`, so the share of what is left is not known. Kill switch: `umem so far:` shows `in the pool window left unbound` > 0 and `binds queued` falls against the base build over the same cutscene, with `0` GPUVM faults.
+- **Rejected by design, lazy bind on first descriptor/slot use:** shaders reach title memory by addresses they compute at run time (flat views over the title window, `flatviews.rs`; `global_*` walkers, BVH nodes), which the CPU does not see before the submit. An unbound page reads zeros and drops writes with no fault (`residencyNonResidentStrict`), so one missed reference is a silent wrong picture. Revisit only with a complete set of the ranges a submission can reach.
+- **Rejected by design, copy-only title views:** a view's use is not known when the title maps it. The view-space classes say what the console's GPU *may* address, not what it only copies from, and one streaming space holds textures (copy/detile sources) next to buffers that shaders read in place. `CPU_CACHED` (`O30`) is the only class the console's GPU cannot address.
+- **Open (T0), bind and unbind of one range before any submission:** `queue_bind` replaces a still-pending bind with the unbind, which is then sent although the range was never bound on the GPU. Cheapest test: count in a `UMEM_BINDLOG` cutscene capture the `coalesced` unbinds whose range had nothing bound before the batch. No code until that count is a real share.
+
+---
+
 ## Shelved / Revisit Queue (`shelved-masked`)
 
 Experiments or sub-items shelved/closed because headline gains were within noise or masked by a co-dominant ceiling (`AGENTS.md` Rule 17). Re-test only when the stated reopen trigger fires.

@@ -38,7 +38,8 @@ pub struct RecordData {
     pub device_base: u64,
     /// Bytes from `start` that stay one GPU range in `buffer`: this mapping and the ones that
     /// follow it at the following CPU addresses and buffer offsets (`Memory::span_of`), so at
-    /// least `len`. Kept by the writer (`set_run`) as neighbours come and go.
+    /// least `len`. Kept by the writer (`set_run`) as neighbours come and go. Counted from this record's
+    /// `start`, also on the second record of a mapping across a window boundary (`crate::record_run`).
     pub run: u64,
     /// Backing address of `start`: the device address of these bytes in their buffer object (chunk),
     /// the same for every view of the same pages (`Memory::backing_of`).

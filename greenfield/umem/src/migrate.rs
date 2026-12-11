@@ -45,7 +45,7 @@
 use crate::lookup::{RecordData, PAGE};
 use crate::os;
 use crate::mapping::Claim;
-use crate::{Error, ExtentState, Kind, Mapping, Memory, Prot, Result, State, WIN_SHIFT};
+use crate::{record_run, window_pieces, Error, ExtentState, Kind, Mapping, Memory, Prot, Result, State, WIN_SHIFT};
 use ash::vk;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::Ordering::{Relaxed, Release};
@@ -286,11 +286,9 @@ impl Memory {
             let (s_u, e_u) = (pair[0] as u64, pair[1] as u64);
             let seg_off = base_off + (s_u - ms as u64);
             let seg_run = base_run - (s_u - ms as u64);
-            let mut cur = s_u;
             let mut count = 0usize;
-            while cur < e_u {
+            for (cur, piece, run) in window_pieces(s_u, e_u - s_u, seg_run) {
                 let idx = cur >> WIN_SHIFT;
-                let hi = e_u.min((idx + 1) << WIN_SHIFT);
                 let off = seg_off + (cur - s_u);
                 // INVARIANT (#236): an unbound (CPU-only space) mapping's records name the chunk's own buffer.
                 let (buffer, buffer_offset, device_base) = if gpu {
@@ -301,11 +299,11 @@ impl Memory {
                 };
                 all_rds.push(RecordData {
                     start: cur,
-                    len: hi - cur,
+                    len: piece,
                     buffer: vk::Handle::as_raw(buffer),
                     buffer_offset,
                     device_base,
-                    run: seg_run,
+                    run,
                     backing: c_da + off,
                     memory: c_mem,
                     memory_off: off,
@@ -314,7 +312,6 @@ impl Memory {
                     mem_type: c_mtype,
                 });
                 count += 1;
-                cur = hi;
             }
             seg_rec_counts.push(count);
         }
@@ -1276,7 +1273,7 @@ impl Memory {
                         buffer: vk::Handle::as_raw(buffer),
                         buffer_offset,
                         device_base,
-                        run: m.len,
+                        run: record_run(m.len, pm.start as u64, rec_start),
                         backing: new_da + off,
                         memory: vk::Handle::as_raw(new_mem),
                         memory_off: off,

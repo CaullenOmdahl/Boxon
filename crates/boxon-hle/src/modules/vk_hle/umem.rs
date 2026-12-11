@@ -29,8 +29,9 @@
 //! the title's views) go through the pool's window, a reservation of [`POOL_SPACE`] bytes where
 //! pool offset `o` is at `window + o` ([`pool_window`]). An allocation's range is released (its
 //! buffer objects freed) when the last of its pages is freed and unmapped (its section is dropped);
-//! no page is reused before, so new pages read zeros as on sections. The GPU reaches pool pages
-//! through umem's title window, where every view is bound at its own address.
+//! no page is reused before, so new pages read zeros as on sections. Shaders reach pool pages
+//! through umem's title window, where every GPU-visible title view is bound at its own address.
+//! Views in CPU-only spaces (#236) and the pool's window (#260) are not bound.
 //! 16 GiB at most: allocations past it stay on their sections. The title maps
 //! nearly all its pages into views at load (7.1 GB within 20 s), and a GTT buffer object is resident from its
 //! allocation, so lazy chunks save little: what the pool takes is RAM (sections were resident only where touched).
@@ -797,6 +798,10 @@ static WINDOW_STRIPES: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
 /// own `[section_start, section_start + section_len)` range so chunk-aligned expansion stays within
 /// its allocation. `missing(page)` says whether the window does not show the 64 KiB page yet (page
 /// numbers count from pool offset 0), `mark(page)` that it does now. `None` if umem refused.
+///
+/// INVARIANT (#260): the window is for our CPU writes. umem does not bind it for the GPU (`own` ->
+/// `POOL_VIEW_HOST_RANGE`), so a window address must never reach a shader or be turned into
+/// `bias + address`; a GPU copy goes through umem's `locate`, which names the chunk's own buffer.
 pub(crate) fn pool_window(
     offset: u64,
     len: usize,

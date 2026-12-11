@@ -587,6 +587,57 @@ fn migrating_a_cpu_only_view_rebinds_nothing_and_follows_the_new_buffer_236() {
     h.mem.destroy_pool(pool).unwrap();
 }
 
+/// #260: a view in the caller's host range (the HLE's pool window) queues no sparse bind, by the batch path and
+/// the single one; `locate` names the chunk's own buffer, so a GPU copy reads what was written through it; a span
+/// ends at the chunk's buffer; its unview queues no unbind. A title view of the same pages is bound as before.
+#[test]
+fn host_range_pool_views_bind_nothing_and_stay_gpu_readable_260() {
+    let h = harness(small_cfg());
+    if !h.mem.supports_host_alias() {
+        return;
+    }
+    let w = window(256 * MIB);
+    let host = ((1usize << 41)..(1usize << 42))
+        .step_by(0x1000_0000)
+        .find_map(|a| reserve(Some(a), 16 * MIB).ok())
+        .expect("host window above 2^41");
+    let pool = h.mem.create_pool(Kind::GttCached, 16 * MIB, 4 * MIB).unwrap();
+    let (title, scratch) = (w, w + 128 * MIB as usize);
+    let dst = h.mem.commit_prot(Kind::GttCached, scratch, 64 * KIB, Prot::ReadWrite).unwrap();
+    h.fill(scratch, 4096, 0); // flushes the commit's queued bind before the counts below
+
+    let before = h.mem.stats();
+    // 8 MiB: two pool chunks, two buffers.
+    h.mem.pool_view_cpu_batch(pool, &[(0, 8 * MIB, host, None)], true, false).unwrap();
+    let single = host + 8 * MIB as usize;
+    h.mem.host_range(single, 64 * KIB);
+    h.mem.pool_view(pool, 8 * MIB, 64 * KIB, single).unwrap();
+    let after = h.mem.stats();
+    assert_eq!(after.binds_queued, before.binds_queued, "host-range views queue no sparse bind");
+    assert!(after.host_maps >= before.host_maps + 3);
+    assert_eq!(after.cpu_only_maps, before.cpu_only_maps, "counted apart from the CPU-only title spaces");
+
+    unsafe { wr(host + 8192, 0x2600_0001) };
+    h.copy(host + 8192, scratch, 4096);
+    unsafe { assert_eq!(rd(scratch), 0x2600_0001, "the GPU reads through the chunk buffer") };
+    let span = h.mem.locate_span(host, 8 * MIB).unwrap();
+    assert_eq!(span.remaining, 4 * MIB, "a span ends where the chunk's buffer does");
+
+    h.mem.pool_view(pool, 0, 64 * KIB, title).unwrap();
+    assert!(h.mem.stats().binds_queued > before.binds_queued, "a title view is bound");
+    assert_ne!(h.mem.gpu_address_of(title).unwrap().0, h.mem.gpu_address_of(host).unwrap().0);
+    h.copy(title + 8192, scratch, 4096);
+    unsafe { assert_eq!(rd(scratch), 0x2600_0001, "the title view shows the same bytes on the GPU") };
+
+    let before = h.mem.stats();
+    h.mem.unview(host, 8 * MIB).unwrap();
+    h.mem.unview(single, 64 * KIB).unwrap();
+    assert_eq!(h.mem.stats().binds_queued, before.binds_queued, "their unviews queue no unbind");
+    h.mem.unview(title, 64 * KIB).unwrap();
+    h.mem.decommit(&dst).unwrap();
+    h.mem.destroy_pool(pool).unwrap();
+}
+
 #[test]
 fn migrate_range_demotes_vram_preserves_bytes_prot_and_aliases_and_reclaims_chunk() {
     let h = harness(small_cfg());

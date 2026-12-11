@@ -243,6 +243,8 @@ pub struct Stats {
     pub binds_sent: u64,
     /// Views entered without a window bind: the title's CPU-only view spaces (`pool_view_cpu_only`, #236).
     pub cpu_only_maps: u64,
+    /// Views entered without a window bind because they are in the caller's own host range (#260).
+    pub host_maps: u64,
     /// Lock-free lookups that answered "not mapped" for a mapping caught in a change
     /// (`Lookup::busy_answers`, audit U3).
     pub lookup_busy: u64,
@@ -314,8 +316,9 @@ struct PoolState { block: u64, kind: Kind, size: u64, chunk_size: u64, backing: 
 /// reservation stays as it was).
 struct Mapping {
     len: u64, block: u64, recs: Vec<(u32, u64, u64)>, chunk: u32, chunk_off: u64, run: u64, cpu: bool, prot: Prot,
-    /// Bound in the title window (sparse bind). False for a view in one of the title's CPU-only view spaces
-    /// (`pool_view_cpu_only`, #236): its lookup records name the chunk's own buffer, and its unview queues no unbind.
+    /// Bound in a sparse window. False for a view in one of the title's CPU-only view spaces
+    /// (`pool_view_cpu_only`, #236) or in the caller's host range (`pool_view_cpu_batch`, #260): its lookup records
+    /// name the chunk's own buffer, and its unview queues no unbind.
     gpu: bool,
 }
 
@@ -345,6 +348,22 @@ pub(crate) struct Window { pub(crate) buffer: vk::Buffer, da: u64 }
 /// One window is the title window ([`TITLE_ADDRESS_BITS`]); the HLE's pool window (`host_range`) is another.
 const WIN_SHIFT: u32 = TITLE_ADDRESS_BITS;
 const WIN_SIZE: u64 = 1 << WIN_SHIFT;
+
+/// The `run` of a mapping's record at `rec_start`: `run` counts from the mapping's start, a record's from its own.
+///
+/// INVARIANT (#260): every writer of a record's run goes through this. A mapping across a window boundary has two
+/// records, and an unbound one's name its chunk's own buffer: the mapping's run on the second would reach past it.
+fn record_run(run: u64, map_start: u64, rec_start: u64) -> u64 {
+    run - (rec_start - map_start)
+}
+
+/// A mapping's lookup records, one per window it is in: (start, length, run). `run` is the mapping's.
+fn window_pieces(start: u64, len: u64, run: u64) -> impl Iterator<Item = (u64, u64, u64)> {
+    let end = start + len;
+    let cut = move |s: u64| end.min(((s >> WIN_SHIFT) + 1) << WIN_SHIFT);
+    std::iter::successors(Some(start), move |&s| Some(cut(s)).filter(|&n| n < end))
+        .map(move |s| (s, cut(s) - s, record_run(run, start, s)))
+}
 
 struct State {
     next_block: u64,
@@ -825,8 +844,8 @@ impl Memory {
     // reason: internal bookkeeping call mirroring the mapping record fields one-to-one.
     #[allow(clippy::too_many_arguments)]
     ///
-    /// `gpu == false` (#236): the range is not bound in the title window (CPU-only view space); its records
-    /// name the chunk's own buffer, so a GPU address handed out for it still reaches these bytes.
+    /// `gpu == false` (#236, #260): the range is not bound in a sparse window (CPU-only view space or host range);
+    /// its records name the chunk's own buffer, so a GPU address handed out for it still reaches these bytes.
     fn insert_mapping_with(&self, st: &mut State, start: usize, len: u64, block: u64, chunk: u32, chunk_off: u64, bind: bool, cpu: bool, gpu: bool, overwrite: bool, update_runs: bool) -> Result<()> {
         let _t = crate::span!("book insert_mapping");
         let mut recs = Vec::new();
@@ -835,12 +854,8 @@ impl Memory {
         // INVARIANT (#236): a run never joins a window-bound mapping and an unbound one: their records name
         // different buffers (window vs the chunk's own).
         let run = len + st.maps.get(&(start + len as usize)).filter(|n| n.chunk == chunk && n.chunk_off == chunk_off + len && n.gpu == gpu).map_or(0, |n| n.run);
-        let (mut s, e) = (start as u64, start as u64 + len);
-        while s < e {
+        for (s, piece, run) in window_pieces(start as u64, len, run) {
             let idx = s >> WIN_SHIFT;
-            let hi = e.min((idx + 1) << WIN_SHIFT);
-            // (A mapping across a window boundary gives its second record the mapping's run, an
-            // overestimate by the first record's length; `locate_span` cuts at the window's end.)
             let off = chunk_off + (s - start as u64);
             let (buffer, buffer_offset, device_base) = if gpu {
                 let w = self.window(st, idx)?;
@@ -851,11 +866,10 @@ impl Memory {
             };
             let c = &st.chunks[&chunk];
             let _l = crate::span!("book lookup insert");
-            let rec = self.lookup.insert(RecordData { start: s, len: hi - s, buffer: vk::Handle::as_raw(buffer),
+            let rec = self.lookup.insert(RecordData { start: s, len: piece, buffer: vk::Handle::as_raw(buffer),
                 buffer_offset, device_base, run, backing: c.device_address + off,
                 memory: vk::Handle::as_raw(c.memory), memory_off: off, memory_size: c.size, kind: c.kind.index() as u64, mem_type: c.mem_type }).map_err(Error::Invalid)?;
-            recs.push((rec, s, hi - s));
-            s = hi;
+            recs.push((rec, s, piece));
         }
         crate::timeline::mapped(start as u64, len);
         if bind && gpu {
@@ -863,6 +877,8 @@ impl Memory {
             let mem = c.memory;
             let _q = crate::span!("book queue_bind");
             self.queue_bind(st, start, len, mem, chunk_off, overwrite)?;
+        } else if bind && st.in_host(start, len) {
+            st.stats.host_maps += 1;
         } else if bind {
             st.stats.cpu_only_maps += 1;
         }
@@ -974,8 +990,8 @@ impl Memory {
                 return;
             }
             m.run = run;
-            for &(r, _, _) in &m.recs {
-                self.lookup.set_run(r, run);
+            for &(r, rs, _) in &m.recs {
+                self.lookup.set_run(r, record_run(run, ms as u64, rs));
             }
             next = Some((m.chunk, m.chunk_off, run, m.gpu));
             st.stats.run_updates += 1;
