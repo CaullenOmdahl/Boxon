@@ -141,7 +141,7 @@ impl Live {
             s.title_syncs += out.sync.title_syncs; s.copy_barriers += out.sync.copy_barriers;
             s.merged_draws += out.sync.merged_draws; s.attachment_barriers += out.sync.attachment_barriers;
             s.narrow_barriers += out.sync.narrow_barriers; s.ops += out.sync.ops;
-            s.clamp_prologues += out.sync.clamp_prologues; s.clamps += out.sync.clamps;
+            s.clamp_prologues += out.sync.clamp_prologues; s.clamps += out.sync.clamps; s.clamp_dispatches += out.sync.clamp_dispatches;
             self.be.hot_counts.add_pre_op(out.sync.ops);
 
             self.be.pipes.pstate.merge(&mut out.pstate);

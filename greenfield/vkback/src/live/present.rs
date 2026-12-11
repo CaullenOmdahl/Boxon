@@ -86,7 +86,7 @@ impl Live {
             }
             {
                 let ss = &self.be.sync.sync_stats;
-                (self.log)(&format!("  sync so far: {} ops, {} epochs ({} by descriptor conflicts, {} prologues skipped), {} barriers ({} title, {} attachment), {} indirect clamps in {} prologues ({} checked in line), {} submits; {}", ss.ops, ss.epochs, ss.conflict_epochs, ss.skipped_prologues, ss.barriers, ss.title_barriers, ss.attachment_barriers, ss.clamps, ss.clamp_prologues, ss.clamp_verifies, self.be.submits, self.be.vk.report()));
+                (self.log)(&format!("  sync so far: {} ops, {} epochs ({} by descriptor conflicts, {} prologues skipped), {} barriers ({} title, {} attachment), {} indirect clamps in {} prologues ({} clamp dispatches, {} checked in line), {} submits; {}", ss.ops, ss.epochs, ss.conflict_epochs, ss.skipped_prologues, ss.barriers, ss.title_barriers, ss.attachment_barriers, ss.clamps, ss.clamp_prologues, ss.clamp_dispatches, ss.clamp_verifies, self.be.submits, self.be.vk.report()));
             }
             (self.log)(&format!(
                 "  view table: entries {} shapes {}; events applied {} unparsed {}; textures filled by the GPU {}; submissions held behind waits {}, waits passed unmet at a present {}, wait values unreadable {}, small reads from umem's backing (GPU-only views) {}",

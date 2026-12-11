@@ -103,6 +103,7 @@ struct SyncDelta {
     ops: u64,
     clamp_prologues: u64,
     clamps: u64,
+    clamp_dispatches: u64,
 }
 
 #[derive(Default)]

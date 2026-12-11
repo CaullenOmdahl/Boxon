@@ -72,6 +72,8 @@ pub(super) struct TaskSpec<'a> {
 pub(super) struct WorkerScratch {
     pub(super) pro_root_uavs: Vec<u64>,
     pub(super) epoch_clamps: Vec<[u8; 32]>,
+    /// The open clamp window's site in the body tape (`clampbatch.rs`); None in the prologue-CB layout.
+    pub(super) clamp_site: Option<crate::clampbatch::Site>,
     pub(super) exact_due: Vec<(crate::exact::Key, u64)>,
     pub(super) exact_copied: Vec<(crate::exact::Key, u64)>,
 }

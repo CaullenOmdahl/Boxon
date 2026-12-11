@@ -39,6 +39,7 @@ VKB_GPL                ab     0 = disable VK_EXT_graphics_pipeline_library fast-
 VKB_BUFFER_ROBUSTNESS  ab     1 = title pipelines use robustBufferAccess (not 2) for uniform and storage buffers (VK_EXT_pipeline_robustness) so RADV may merge scalar loads; unset/2 = device default; removed when #263's live A/B decides (dev/robust.rs)
 VKB_ASYNC_GFX_PSO      ab     1 = non-blocking async compilation for non-screen graphics PSOs (keeps screen_pass and compute synchronous; pipewait.rs)
 VKB_COVER              debug  coverage dump of one pipeline
+VKB_BATCH_CLAMP        ab     0 = record each ExecuteIndirect clamp window in a prologue command buffer of its own again (default: in the body command buffer, one table dispatch of ceil(n/64) groups a window; clampbatch.rs, O42)
 VKB_CLAMP_VERIFY       debug  1 = check indirect dispatches at risk of args read early by the epoch prologue clamp (sync.rs verify_clamp, gpu-hints #5)
 VKB_DIFFBUF            debug  buffer diff
 VKB_DRY                debug  vk-replay: no GPU work

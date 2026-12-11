@@ -81,6 +81,7 @@ mod dump;
 mod rtcheck;
 mod watch;
 pub(crate) mod spv_pass;
+mod clampbatch;
 mod clampreport;
 use twin::{DepthTwin, PLANE_DEPTH, PLANE_STENCIL, PLANES};
 pub(crate) mod listrec;
@@ -383,6 +384,8 @@ pub struct SyncStats {
     /// ExecuteIndirect argument clamps, and the prologue command buffers that hold them (direct mode).
     pub clamps: u64,
     pub clamp_prologues: u64,
+    /// Clamp dispatches recorded (`clampbatch.rs`: one a window with a table, O42).
+    pub clamp_dispatches: u64,
     /// `VKB_CLAMP_VERIFY=1`: in-line checks of indirect dispatches' records (sync.rs `verify_clamp`).
     pub clamp_verifies: u64,
     pub(crate) pending: sync::SyncScopes,
