@@ -8,7 +8,8 @@
 //! `file` (package paths), `thread` (TLS callbacks for title threads),
 //! `xaudio2`, `xstore` stubs.
 
-#[cfg(windows)]
+// Built for tests everywhere; registered on Windows only.
+#[cfg(any(windows, test))]
 pub mod apu;
 pub mod audio;
 pub mod display;
