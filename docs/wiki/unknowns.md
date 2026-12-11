@@ -201,6 +201,36 @@ Still open:
 
 ---
 
+## U11 — `VK_KHR_dynamic_rendering_local_read` for draw-bucket pass splits (`#265`) — T0 until a live census
+
+**Question:** does keeping render-target reads inside one dynamic rendering instance save at least `1 ms/frame` of the Series X draw bucket (`~18.8 ms`)? No extension or feature is enabled and no switch exists yet: only the census below.
+
+**What splits a render pass today (code reading, both recorders: `backend_init.rs` `pre_op` / `same_pass`, `sync.rs` `pre_op_precise`, `live/execworker.rs` `pre_op`):** a change of color targets, depth target or shading-rate attachment; **any** title barrier that needs synchronisation, whether or not it names an attachment; a WAR or narrow pending barrier; a second pass writing an attachment already written; any dispatch, copy or clear; the clamp prologue of an `ExecuteIndirect` (new command buffer); the end of a list. All attachments are `LOAD` / `STORE` in `GENERAL`.
+
+**What local read could cover (static):** only a fragment shader reading *its own pixel* of an attachment, with every attachment of the merged work declared at `vkCmdBeginRendering` (one extent, sample and layer count, `<= 8` color views, one depth view) and no compute or transfer work in between. Compute reads, resampling passes and neighbor-pixel filters are out.
+
+**Census (`gpuprof/passsplit.rs`, in every `gpuprof` report, no cost outside the profiled frame):**
+- `gpuprof passsplit: passes= reopened_same_targets= attachment_reads= candidates= candidates_after_clear=`. `attachment_reads` are boundaries where the title moves an attachment of the previous pass to pixel-shader-resource.
+- `gpuprof passsplit_excluded:` why the other attachment reads cannot merge.
+- `gpuprof passsplit_candidates: barrier_ms= passes=[..]`. `passes` match the report's `gpuprof pass <n>` lines. `barrier_ms` (`mode=op` only) is the candidates' barrier spans; it is a **lower** bound, because `mode=op` timestamps drain the GPU before each barrier.
+- The candidate **count** is an upper bound: it does not see which pixel the shader reads. `reopened_same_targets` is not a local-read case: it counts every pass opened again on unchanged targets, whatever split it.
+
+**Live check** (one run, `mode=op`; read `gpuprof passsplit*` from the run's `vk.log`):
+`VKB_GPUPROF_MODE=op ./tools/bench-scenarios.sh --stage1 --gpuprof --out-dir /tmp/boxon-265-census`
+
+**Decision (Rule 17), with `C = candidates + candidates_after_clear`:**
+- `C < 20` and `barrier_ms < 1`: close `#265` as `shelved-masked` and add a queue row below. The `20` assumes at most `~50 us` per split (an estimate, not measured), so `C` splits cannot reach the `1 ms` kill switch.
+- Otherwise: read the candidate passes' pixel shaders (shader DB) and keep only those that load the attachment at `SV_Position`. Re-apply the rule to that smaller count before writing any backend code.
+
+**Design if it survives (not started).** The cost is mostly outside the pass logic:
+1. Translator: rewrite a proven own-pixel texture load into an `InputAttachment` read (`spirv-val` gated).
+2. Binding: the title picks the texture through the bindless heap, so *which* attachment a load means is only known per draw, from the descriptor slot at record time. This needs pipeline variants keyed on that mapping.
+3. Backend: look ahead to declare the union of attachments at `vkCmdBeginRendering`, `vkCmdSetRenderingAttachmentLocations` / `InputAttachmentIndices`, an in-pass by-region barrier, on both recorders with no serial fallback (Rule 7), gated on the extension and `dynamicRenderingLocalRead` with the current path as fallback.
+
+**Open (T0):** the supported desktop GPUs are immediate-mode, so a pass restart with `LOAD` / `STORE` should cost little beyond its barrier, and the in-pass barrier local read requires may cost about the same. Only a live A/B settles it.
+
+---
+
 ## Shelved / Revisit Queue (`shelved-masked`)
 
 Experiments or sub-items shelved/closed because headline gains were within noise or masked by a co-dominant ceiling (`AGENTS.md` Rule 17). Re-test only when the stated reopen trigger fires.

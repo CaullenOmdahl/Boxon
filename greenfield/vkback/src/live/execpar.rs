@@ -377,8 +377,8 @@ impl Live {
             && !self.be.qstats
             && self.be.sync.submitter.is_some()
             && crate::tape::REC_THREADS.get() > 1
-            // INVARIANT (#258): a `gpuprof` frame records serially (workers write no marks), so
-            // nothing it reports about host gaps carries over to steady frames.
+            // INVARIANT (#258, #265, #226): a `gpuprof` frame records serially (workers write no marks
+            // and feed no census), so nothing it reports about host gaps carries over to steady frames.
             && (!self.be.marks_on || self.be.marks.len() >= MK_CAP as usize)
             && self.be.ts_n >= TS_CAP
             && self.be.watch.is_none()

@@ -9,6 +9,10 @@
 //! - [`GpuProfMode::Pass`] (`VKB_GPUPROF_MODE=pass` or `<shot>.gpuprof` containing `pass`): emits
 //!   `BOTTOM_OF_PIPE` timestamps only at pass/command-buffer boundaries, collapsing consecutive
 //!   draws/dispatches inside a pass while tracking op counts and top pipelines without GPU stall.
+//!
+//! Both modes also report the render-pass split census ([`passsplit`], `#265`).
+
+mod passsplit;
 
 use crate::fx::{FxNew, HashMap};
 use std::collections::BTreeMap;
@@ -64,6 +68,7 @@ pub(crate) struct ProfTags {
     last_mark_gen: u64,
     last_mark_label: &'static str,
     pass_ops: HashMap<u32, (u64, HashMap<u64, u64>)>,
+    split: passsplit::PassSplit,
 }
 
 impl ProfTags {
@@ -85,6 +90,7 @@ impl ProfTags {
         self.list += 1;
         self.lists.push(list);
         self.last = "";
+        self.split.list_start();
     }
 
     /// Clears the last pass-boundary label when a dynamic render pass closes so an adjacent
@@ -129,6 +135,8 @@ impl ProfTags {
         label: &'static str,
         pipeline: u64,
     ) -> Option<(u32, u32, vk::PipelineStageFlags2)> {
+        // Before the pass-mode skip: the census sees every label in both modes.
+        self.split.label(label);
         if self.mode == GpuProfMode::Pass
             && (label == "sync: barriers + descriptor copies" || label == crate::INDIRECT_CLASS)
         {
@@ -161,6 +169,7 @@ impl ProfTags {
     /// Records D3D12 Enhanced Barrier (`D3D12_BARRIER_GROUP`) items and `(kind, sync, access)`
     /// transition signatures for the current profiled frame census (#226).
     pub(crate) fn record_barrier_groups(&mut self, groups: &[frame::d3d::BarrierGroup]) {
+        self.split.barrier_groups(groups);
         let mut has_write_before = false;
         let mut has_war_only = false;
         for g in groups {
@@ -202,6 +211,7 @@ impl ProfTags {
     /// Records D3D12 resource barrier variants & `(before, after)` state pairs for the current
     /// profiled frame census (#226).
     pub(crate) fn record_barriers(&mut self, barriers: &[frame::d3d::ResBarrier]) {
+        self.split.barriers(barriers);
         for b in barriers {
             match *b {
                 frame::d3d::ResBarrier::Transition { before, after, .. } => {
@@ -263,6 +273,20 @@ impl VulkanBackend {
         p.passes.insert(p.pass, format!("render {}x{} color {cols:?} depth {dep:?}", ext.width, ext.height));
         if let Some(t) = self.mark_tags.last_mut() {
             t.2 = p.pass;
+        }
+        let first = self.rec.targets.first().or(self.rec.depth_target.as_ref()).copied();
+        let samples = first.and_then(|t| self.res.images.get(&t.resource)).map_or(1, |i| i.desc.samples.max(1));
+        let layers = self.rec.targets.iter().chain(self.rec.depth_target.iter()).filter_map(|t| self.target_sub(t).ok().map(|s| s.4)).min().unwrap_or(1);
+        let shape = passsplit::PassShape {
+            pass: self.prof_tags.pass,
+            colors: self.rec.targets.clone(),
+            depth: self.rec.depth_target,
+            extent: (ext.width, ext.height),
+            samples,
+            layers,
+        };
+        if self.prof_tags.split.pass_begin(shape) {
+            self.prof_tags.split.note_sync_marks(&self.marks);
         }
     }
 
@@ -494,6 +518,12 @@ impl VulkanBackend {
             };
             out.push(format!("gpuprof ebarrier_sig kind={kch} sync={sb:#x}->{sa:#x} acc={ab:#x}->{aa:#x}: {count}"));
         }
+        let split = &self.prof_tags.split;
+        let sync_ms = (mode == GpuProfMode::Op).then(|| {
+            let at: std::collections::HashSet<usize> = split.candidate_sync_marks.iter().copied().collect();
+            pairs.iter().filter(|(i, _)| at.contains(i)).map(|&(i, j)| r[j].saturating_sub(r[i]) as f64 * period * 1e-6).sum()
+        });
+        out.extend(split.report(sync_ms));
         let ic = &self.prof_tags.census.indirect_kinds;
         let cnt_pair = |code: u32| -> (u64, u64) {
             (ic.get(&(code, false)).copied().unwrap_or(0), ic.get(&(code, true)).copied().unwrap_or(0))
@@ -769,6 +799,36 @@ mod tests {
         assert_eq!(tags.census.indirect_kinds.get(&(0, false)), Some(&1));
         assert_eq!(tags.census.indirect_kinds.get(&(1, true)), Some(&1));
         assert_eq!(tags.census.indirect_kinds.get(&(2, false)), Some(&1));
+    }
+
+    #[test]
+    fn pass_split_census_is_fed_by_the_marks_and_barriers_of_both_modes() {
+        let shape = |n, r| passsplit::PassShape {
+            pass: n,
+            colors: vec![frame::backend::TargetRef { handle: 0, resource: r, desc: None, depth: false }],
+            depth: None,
+            extent: (8, 8),
+            samples: 1,
+            layers: 1,
+        };
+        let read = |resource| [frame::d3d::ResBarrier::Transition { resource, subresource: 0, before: 0x4, after: 0x80, flags: 0 }];
+        for mode in [GpuProfMode::Op, GpuProfMode::Pass] {
+            let mut tags = ProfTags { mode, ..Default::default() };
+            tags.list_start(1);
+            tags.split.pass_begin(shape(1, 1));
+            tags.record_barriers(&read(1));
+            // Pass mode writes no timestamp for an indirect op, and it must not exclude the read.
+            tags.prepare_mark(1, crate::INDIRECT_CLASS, 0);
+            tags.prepare_mark(1, "op: draw", 0);
+            assert!(tags.split.pass_begin(shape(2, 2)), "{mode:?}");
+            tags.record_barriers(&read(2));
+            tags.prepare_mark(1, "op: dispatch", 0);
+            assert!(!tags.split.pass_begin(shape(3, 3)), "{mode:?}");
+            tags.record_barriers(&read(3));
+            tags.list_start(2);
+            assert!(!tags.split.pass_begin(shape(4, 4)), "{mode:?}");
+            assert_eq!((tags.split.attachment_reads, tags.split.candidates), (3, 1), "{mode:?}");
+        }
     }
 
     #[test]
