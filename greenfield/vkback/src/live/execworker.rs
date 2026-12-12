@@ -29,6 +29,7 @@ struct WorkerCtx<'a, 'b> {
     next_local_id: u64,
     bound: (vk::CommandBuffer, [vk::Pipeline; 2], [vk::PipelineLayout; 2]),
     desc_bound: [bool; 2],
+    last_quad: Option<u64>,
     pass_open: Option<OpenPass>,
     cur_rt_views: [Option<ResolvedAtt>; 8],
     cur_rt_fmts: [vk::Format; 8],
@@ -1032,6 +1033,7 @@ pub(super) fn record_one_list(
         next_local_id: 1,
         bound: (vk::CommandBuffer::null(), [vk::Pipeline::null(); 2], [vk::PipelineLayout::null(); 2]),
         desc_bound: [false; 2],
+        last_quad: None,
         pass_open: None,
         cur_rt_views: [None; 8],
         cur_rt_fmts: [vk::Format::UNDEFINED; 8],
@@ -1187,6 +1189,7 @@ mod tests {
                 next_local_id: 1,
                 bound: (vk::CommandBuffer::null(), [vk::Pipeline::null(); 2], [vk::PipelineLayout::null(); 2]),
                 desc_bound: [false; 2],
+                last_quad: None,
                 pass_open: None,
                 cur_rt_views: [None; 8],
                 cur_rt_fmts: [vk::Format::UNDEFINED; 8],
@@ -1285,6 +1288,7 @@ mod tests {
             next_local_id: 1,
             bound: (vk::CommandBuffer::null(), [vk::Pipeline::null(); 2], [vk::PipelineLayout::null(); 2]),
             desc_bound: [false; 2],
+            last_quad: None,
             pass_open: None,
             cur_rt_views: [None; 8],
             cur_rt_fmts: [vk::Format::UNDEFINED; 8],
@@ -1415,6 +1419,7 @@ mod tests {
             next_local_id: 1,
             bound: (vk::CommandBuffer::null(), [vk::Pipeline::null(); 2], [vk::PipelineLayout::null(); 2]),
             desc_bound: [false; 2],
+            last_quad: None,
             pass_open: None,
             cur_rt_views: [None; 8],
             cur_rt_fmts: [vk::Format::UNDEFINED; 8],
@@ -1533,6 +1538,7 @@ mod tests {
             next_local_id: 1,
             bound: (vk::CommandBuffer::null(), [vk::Pipeline::null(); 2], [vk::PipelineLayout::null(); 2]),
             desc_bound: [false; 2],
+            last_quad: None,
             pass_open: None,
             cur_rt_views: [None; 8],
             cur_rt_fmts: [vk::Format::UNDEFINED; 8],
@@ -1764,6 +1770,38 @@ mod tests {
             let want: Vec<[u8; 32]> = (0..70).map(clamp_rec).collect();
             assert_eq!(table_of(&mem, base, &pushes(w, 1)[0]), want);
             assert_eq!(w.out.sync.clamp_dispatches, 1);
+        });
+    }
+
+    #[test]
+    fn bind_cached_splits_full_descriptor_bind_from_embedded_sampler_layout_switch() {
+        with_worker(|w| {
+            let p1 = ash::vk::Handle::from_raw(101);
+            let p2 = ash::vk::Handle::from_raw(102);
+            let p3 = ash::vk::Handle::from_raw(103);
+            let l1 = ash::vk::Handle::from_raw(201);
+            let l2 = ash::vk::Handle::from_raw(202);
+            let gfx = vk::PipelineBindPoint::GRAPHICS;
+
+            w.bind_cached(gfx, p1, l1);
+            w.bind_cached(gfx, p2, l1); // same layout -> pipeline bind only, no descriptor or sampler bind
+            w.bind_cached(gfx, p3, l2); // different layout -> set-2 embedded samplers only, no full BindDescriptors
+            w.bind_cached(gfx, p3, l2); // identical -> no ops
+
+            let ops: Vec<&str> = w.out.cbs[0].ops.iter().map(|o| match o {
+                Op::BindPipeline(_, _) => "pipe",
+                Op::BindDescriptors(_, _, _) => "desc",
+                Op::BindEmbeddedSamplers(_, _) => "samp",
+                _ => "other",
+            }).collect();
+            assert_eq!(ops, vec!["pipe", "desc", "pipe", "pipe", "samp"]);
+
+            // After a foreign-layout reset (`bound.0 = null`), full BindDescriptors runs again and last_quad clears.
+            w.last_quad = Some(u64::MAX);
+            w.bound.0 = vk::CommandBuffer::null();
+            w.bind_cached(gfx, p1, l1);
+            assert_eq!(w.last_quad, None);
+            assert!(matches!(w.out.cbs[0].ops.last(), Some(Op::BindDescriptors(..))));
         });
     }
 }

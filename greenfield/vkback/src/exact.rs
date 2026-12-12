@@ -456,6 +456,8 @@ impl VulkanBackend {
         // The bind cache does not know about this compute pipeline (as for rect lists).
         self.sync.bound.1[1] = vk::Pipeline::null();
         self.sync.bound.2[1] = vk::PipelineLayout::null();
+        self.sync.desc_bound[1] = false;
+        self.sync.last_quad = None;
         unsafe { self.vk.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipes.writeback.0) };
         for (copy, snap, title, len) in todo {
             let mut pc = [0u8; 28];

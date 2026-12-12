@@ -246,9 +246,8 @@ pub(crate) struct Pipe {
     pub(crate) has_root_uav: bool,
     /// Shared (cloned per draw), without SPIR-V (only the interface is read after building).
     pub(crate) trs: std::sync::Arc<Vec<Translated>>,
+    /// Borrowed from `pipes.layouts` (destroyed in `Drop` after all pipelines).
     pub(crate) layout: vk::PipelineLayout,
-    set2_layout: vk::DescriptorSetLayout,
-    samplers: Vec<vk::Sampler>,
 }
 
 /// A pipeline the workers are making: what goes with it once it is there.
@@ -258,8 +257,6 @@ struct PartPipe {
     rect_gs: bool,
     trs: Vec<Translated>,
     layout: vk::PipelineLayout,
-    set2_layout: vk::DescriptorSetLayout,
-    samplers: Vec<vk::Sampler>,
 }
 
 /// A write the GPU must see in command order (descriptor memory, stride table).

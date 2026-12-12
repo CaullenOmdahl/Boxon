@@ -552,13 +552,7 @@ impl VulkanBackend {
                 self.note("shader store: recorded pipeline failed", || e);
             }
         }
-        unsafe {
-            self.d.dev.destroy_pipeline_layout(part.layout, None);
-            self.d.dev.destroy_descriptor_set_layout(part.set2_layout, None);
-            for s in part.samplers {
-                self.d.dev.destroy_sampler(s, None);
-            }
-        }
+        let _ = part;
         self.pipes.pipelines.remove(&id);
         self.pipes.rect_refused.remove(&id);
     }

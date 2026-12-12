@@ -141,6 +141,9 @@ pub enum Op {
     BindPipeline(vk::PipelineBindPoint, vk::Pipeline),
     /// vkback's two descriptor buffers, their offsets for sets 0 and 1 and the embedded samplers of set 2 (`bind_descriptors`).
     BindDescriptors(vk::PipelineBindPoint, vk::PipelineLayout, [vk::DeviceAddress; 2]),
+    /// Updates only set 2's embedded immutable samplers when sets 0 & 1 and descriptor buffer bases
+    /// are already bound for this bind point in the current command buffer.
+    BindEmbeddedSamplers(vk::PipelineBindPoint, vk::PipelineLayout),
     BindVertexBuffer { first: u32, buf: vk::Buffer, offset: u64, size: Option<u64>, stride: Option<u64> },
     BindVertexBuffers(Box<VertexBuffersOps>),
     BindIndexBuffer(vk::Buffer, u64, vk::IndexType),
@@ -787,6 +790,9 @@ pub unsafe fn replay(f: &Fns, cb: vk::CommandBuffer, op: &Op, bytes: &[u8]) {
                 f.dbx.cmd_set_descriptor_buffer_offsets(cb, *bp, *layout, 0, &[0, 1], &[0, 0]);
                 f.dbx.cmd_bind_descriptor_buffer_embedded_samplers(cb, *bp, *layout, 2);
             }
+            Op::BindEmbeddedSamplers(bp, layout) => {
+                f.dbx.cmd_bind_descriptor_buffer_embedded_samplers(cb, *bp, *layout, 2);
+            }
             Op::BindVertexBuffer { first, buf, offset, size, stride } => d.cmd_bind_vertex_buffers2(cb, *first, &[*buf], &[*offset], size.as_ref().map(std::slice::from_ref), stride.as_ref().map(std::slice::from_ref)),
             Op::BindVertexBuffers(v) => d.cmd_bind_vertex_buffers2(cb, v.first, &v.bufs, &v.offsets, v.sizes.as_deref(), v.strides.as_deref()),
             Op::BindIndexBuffer(b, o, t) => d.cmd_bind_index_buffer(cb, *b, *o, *t),
@@ -951,6 +957,15 @@ impl Tape {
             self.push(cb, Op::BindDescriptors(bp, layout, a));
         } else {
             unsafe { replay(&self.f, cb, &Op::BindDescriptors(bp, layout, a), &[]) }
+        }
+    }
+    /// Updates only set 2's embedded immutable samplers in `cb` (sets 0 & 1 and descriptor buffer
+    /// bases are already bound and layout-compatible across all title pipeline layouts).
+    pub unsafe fn bind_embedded_samplers(&self, cb: vk::CommandBuffer, bp: vk::PipelineBindPoint, layout: vk::PipelineLayout) {
+        if is_virtual(cb) {
+            self.push(cb, Op::BindEmbeddedSamplers(bp, layout));
+        } else {
+            unsafe { replay(&self.f, cb, &Op::BindEmbeddedSamplers(bp, layout), &[]) }
         }
     }
     pub unsafe fn cmd_bind_vertex_buffers2(&self, cb: vk::CommandBuffer, first: u32, bufs: &[vk::Buffer], offsets: &[u64], sizes: Option<&[u64]>, strides: Option<&[u64]>) {

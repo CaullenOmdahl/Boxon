@@ -404,6 +404,8 @@ impl crate::VulkanBackend {
                             // The bind cache does not know about this compute pipeline.
                             self.sync.bound.1[1] = vk::Pipeline::null();
                             self.sync.bound.2[1] = vk::PipelineLayout::null();
+                            self.sync.desc_bound[1] = false;
+                            self.sync.last_quad = None;
                             unsafe {
                                 self.vk.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipes.rect.0);
                                 for r in 0..n {
@@ -465,11 +467,20 @@ impl crate::VulkanBackend {
             // The words as bytes, in place (little-endian host).
             let bytes = std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 4);
             self.vk.cmd_push_constants(cb, layout, vk::ShaderStageFlags::ALL, 0, bytes);
-            // INVARIANT (#215): every graphics draw pushes the 2x2 quad sample mask (the push block's
-            // last two words, read by the pixel shader prologue of `spv_pass/quadmask.rs`), the same
-            // on the serial and the parallel path (`execworker/draw.rs`). Unpushed words are undefined.
-            let quad = crate::spv_pass::quadmask::push_bytes(self.rec.quad_sample_mask, crate::config_overlay::quad_sample_fades());
-            self.vk.cmd_push_constants(cb, layout, vk::ShaderStageFlags::ALL, crate::spv_pass::quadmask::PUSH_OFFSET, &quad);
+            if bytes.len() > crate::spv_pass::quadmask::PUSH_OFFSET as usize {
+                self.sync.last_quad = None;
+            }
+            // INVARIANT (#215): every graphics draw sees the 2x2 quad sample mask in the push
+            // block's last two words (`spv_pass/quadmask.rs`), the same on the serial and parallel
+            // paths (`execworker/draw.rs`). Cached per command buffer since 98.9% of draws push
+            // `u64::MAX` and all title pipeline layouts share the identical `[0..256, ALL]` push range.
+            let quad_on = crate::config_overlay::quad_sample_fades();
+            let quad_val = crate::spv_pass::quadmask::push_value(self.rec.quad_sample_mask, quad_on);
+            let quad = crate::spv_pass::quadmask::push_bytes(self.rec.quad_sample_mask, quad_on);
+            if self.sync.last_quad != Some(quad_val) {
+                self.vk.cmd_push_constants(cb, layout, vk::ShaderStageFlags::ALL, crate::spv_pass::quadmask::PUSH_OFFSET, &quad);
+                self.sync.last_quad = Some(quad_val);
+            }
             self.pipes.pstate.pipeline = id;
             let vrs = crate::dev::vrs::draw_rate(self.rec.shading_rate, self.rec.shading_rate_image, &self.d.vrs, crate::config_overlay::vrs_mode(), pass_vrs);
             self.rec.list_state.record(&self.vk, cb, self.pipes.pipelines.get(&id).and_then(|p| p.graphics.as_deref()), topo, call_kind_mesh, vp, sc, vrs, &mut self.pipes.pstate);
@@ -651,6 +662,9 @@ impl crate::VulkanBackend {
             // The words as bytes, in place (little-endian host).
             let bytes = std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 4);
             self.vk.cmd_push_constants(cb, layout, vk::ShaderStageFlags::ALL, 0, bytes);
+            if bytes.len() > crate::spv_pass::quadmask::PUSH_OFFSET as usize {
+                self.sync.last_quad = None;
+            }
             match (direct, indirect) {
                 (Some((x, y, z)), _) => self.vk.cmd_dispatch(cb, x, y, z),
                 (_, Some((b, o))) => self.vk.cmd_dispatch_indirect(cb, b, o),

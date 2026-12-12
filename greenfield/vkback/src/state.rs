@@ -199,8 +199,17 @@ pub struct SyncState {
     pub(crate) body_ops: u32,
     pub(crate) pass_open: Option<(Vec<TargetRef>, Option<TargetRef>, vk::Extent2D, crate::dev::vrs::PassVrs)>,
     pub(crate) bound: (vk::CommandBuffer, [vk::Pipeline; 2], [vk::PipelineLayout; 2]),
+    /// Whether `Op::BindDescriptors` (descriptor buffer addresses + sets 0 & 1 offsets) has been
+    /// emitted for each bind point (0 graphics, 1 compute) in `bound.0`.
+    pub(crate) desc_bound: [bool; 2],
+    /// Last 2x2 quad sample mask word pushed at `quadmask::PUSH_OFFSET` in `bound.0` (`None` until
+    /// pushed or after a foreign-layout / >248 B push invalidates it).
+    pub(crate) last_quad: Option<u64>,
     pub sync_stats: SyncStats,
 }
+
+/// Deduplicated per-static-sampler-set Vulkan layout bundle owned by [`PipelineState::layouts`].
+pub(crate) type SharedLayout = (vk::PipelineLayout, vk::DescriptorSetLayout, Vec<vk::Sampler>);
 
 /// Graphics/compute pipeline tables, background compilation workers, `GplCache`, `VkPipelineCache`,
 /// warm-up tracking, indirect-argument scratch/clamp state, and internal helper pipelines owned by
@@ -208,6 +217,10 @@ pub struct SyncState {
 pub struct PipelineState {
     pub(crate) pipelines: HashMap<u64, PipelineInfo>,
     pub(crate) built: HashMap<u64, Pipe>,
+    /// Shared `VkPipelineLayout` + set-2 embedded sampler set layout + static samplers, deduplicated
+    /// by `(layout::samplers_key, mip_lod_bias.to_bits())` so pipelines with identical static
+    /// samplers share one layout handle and avoid redundant descriptor/sampler binds.
+    pub(crate) layouts: HashMap<([u8; 16], u32), SharedLayout>,
     pub(crate) building: u64,
     pub(crate) pcache: vk::PipelineCache,
     pub(crate) pcache_path: Option<PathBuf>,

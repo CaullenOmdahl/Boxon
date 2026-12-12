@@ -507,14 +507,16 @@ impl Drop for VulkanBackend {
             self.vk.shutdown();
             for (_, p) in self.pipes.built.drain() {
                 self.d.dev.destroy_pipeline(p.pipeline, None);
-                self.d.dev.destroy_pipeline_layout(p.layout, None);
-                self.d.dev.destroy_descriptor_set_layout(p.set2_layout, None);
-                for s in p.samplers {
-                    self.d.dev.destroy_sampler(s, None);
-                }
             }
             if let Some(g) = &self.pipes.gpl {
                 g.destroy(&self.d.dev);
+            }
+            for (_, (layout, set2_layout, samplers)) in self.pipes.layouts.drain() {
+                self.d.dev.destroy_pipeline_layout(layout, None);
+                self.d.dev.destroy_descriptor_set_layout(set2_layout, None);
+                for s in samplers {
+                    self.d.dev.destroy_sampler(s, None);
+                }
             }
             for v in self.desc.buffer_views.drain(..) {
                 self.d.dev.destroy_buffer_view(v, None);

@@ -56,23 +56,31 @@ impl<'a, 'b> crate::draw::PushEnv for WorkerCtx<'a, 'b> {
 }
 
 impl<'a, 'b> WorkerCtx<'a, 'b> {
-    fn bind_cached(&mut self, bp: vk::PipelineBindPoint, pipeline: vk::Pipeline, layout: vk::PipelineLayout) {
+    pub(super) fn bind_cached(&mut self, bp: vk::PipelineBindPoint, pipeline: vk::Pipeline, layout: vk::PipelineLayout) {
         let i = usize::from(bp == vk::PipelineBindPoint::COMPUTE);
         let cb = self.local_cb;
         if self.bound.0 != cb {
             self.bound = (cb, [vk::Pipeline::null(); 2], [vk::PipelineLayout::null(); 2]);
             self.desc_bound = [false; 2];
+            self.last_quad = None;
             self.rec.list_state.set.cb = vk::CommandBuffer::null();
         }
         if self.bound.1[i] != pipeline {
             self.cur_tape().push(Op::BindPipeline(bp, pipeline));
             self.bound.1[i] = pipeline;
         }
-        if self.bound.2[i] != layout || !self.desc_bound[i] {
+        if !self.desc_bound[i] {
             let addrs = self.snap.dbuf_addrs;
             self.cur_tape().push(Op::BindDescriptors(bp, layout, addrs));
             self.bound.2[i] = layout;
             self.desc_bound[i] = true;
+        } else if self.bound.2[i] != layout {
+            // INVARIANT (layout-dedup): all title pipeline layouts share identical descriptor set
+            // layouts for sets 0 & 1 and identical `[0..256, ALL]` push-constant ranges; only set 2
+            // (immutable static samplers) can differ across deduplicated layouts, so switching
+            // layouts only needs `vkCmdBindDescriptorBufferEmbeddedSamplersEXT` for set 2.
+            self.cur_tape().push(Op::BindEmbeddedSamplers(bp, layout));
+            self.bound.2[i] = layout;
         }
     }
 
@@ -231,15 +239,24 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
             at,
             len,
         });
-        // INVARIANT (#215): as `draw.rs`: every graphics draw pushes the quad sample mask words.
-        let quad = crate::spv_pass::quadmask::push_bytes(self.rec.quad_sample_mask, crate::config_overlay::quad_sample_fades());
-        self.cur_tape().push_bytes(&quad, |at, len| Op::Push {
-            layout,
-            stages: vk::ShaderStageFlags::ALL,
-            offset: crate::spv_pass::quadmask::PUSH_OFFSET,
-            at,
-            len,
-        });
+        if bytes.len() > crate::spv_pass::quadmask::PUSH_OFFSET as usize {
+            self.last_quad = None;
+        }
+        // INVARIANT (#215): as `draw.rs`: cached per command buffer (all title pipeline layouts
+        // share the identical `[0..256, ALL]` push range; reset on CB/foreign-layout change).
+        let quad_on = crate::config_overlay::quad_sample_fades();
+        let quad_val = crate::spv_pass::quadmask::push_value(self.rec.quad_sample_mask, quad_on);
+        let quad = crate::spv_pass::quadmask::push_bytes(self.rec.quad_sample_mask, quad_on);
+        if self.last_quad != Some(quad_val) {
+            self.cur_tape().push_bytes(&quad, |at, len| Op::Push {
+                layout,
+                stages: vk::ShaderStageFlags::ALL,
+                offset: crate::spv_pass::quadmask::PUSH_OFFSET,
+                at,
+                len,
+            });
+            self.last_quad = Some(quad_val);
+        }
         self.out.pstate.pipeline = id;
         let cb = self.local_cb;
         let vrs = crate::dev::vrs::draw_rate(self.rec.shading_rate, self.rec.shading_rate_image, &self.snap.vrs, crate::config_overlay::vrs_mode(), pass_vrs);
@@ -375,6 +392,9 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
             at,
             len,
         });
+        if bytes.len() > crate::spv_pass::quadmask::PUSH_OFFSET as usize {
+            self.last_quad = None;
+        }
         match (direct, indirect) {
             (Some((x, y, z)), _) => self.cur_tape().push(Op::Dispatch(x, y, z)),
             (_, Some((b, o))) => self.cur_tape().push(Op::DispatchIndirect(b, o)),

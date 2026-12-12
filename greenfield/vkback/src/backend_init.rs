@@ -225,11 +225,14 @@ impl VulkanBackend {
                     body_ops: 0,
                     pass_open: None,
                     bound: (vk::CommandBuffer::null(), [vk::Pipeline::null(); 2], [vk::PipelineLayout::null(); 2]),
+                    desc_bound: [false; 2],
+                    last_quad: None,
                     sync_stats: SyncStats::default(),
                 },
                 pipes: state::PipelineState {
                     pipelines: HashMap::new(),
                     built: HashMap::new(),
+                    layouts: HashMap::new(),
                     building: 0,
                     pcache: vk::PipelineCache::null(),
                     pcache_path: None,
@@ -858,6 +861,8 @@ impl VulkanBackend {
         let i = usize::from(bp == vk::PipelineBindPoint::COMPUTE);
         if self.sync.bound.0 != cb {
             self.sync.bound = (cb, [vk::Pipeline::null(); 2], [vk::PipelineLayout::null(); 2]);
+            self.sync.desc_bound = [false; 2];
+            self.sync.last_quad = None;
             self.rec.list_state.set.cb = vk::CommandBuffer::null();
         }
         unsafe {
@@ -866,8 +871,9 @@ impl VulkanBackend {
                 self.sync.bound.1[i] = pipeline;
             }
         }
-        if self.sync.bound.2[i] != layout {
+        if !self.sync.desc_bound[i] {
             self.bind_descriptors(cb, bp, layout);
+            self.sync.desc_bound[i] = true;
             self.sync.bound.2[i] = layout;
         } else if !self.vk.desc.has(cb, i) {
             // The cache says bound, the command buffer has no bind (desccheck.rs `Bound`): RADV would
@@ -876,6 +882,12 @@ impl VulkanBackend {
             umem::loud::invariant("title draw/dispatch without descriptor buffers bound in its command buffer", || format!("vkback: {cb:?} bind point {i} pipeline {:#x}", self.rec.cur_pipeline));
             self.note("title draw/dispatch without descriptor buffers bound in its command buffer (bound now)", || format!("{cb:?} bind point {i}"));
             self.bind_descriptors(cb, bp, layout);
+            self.sync.bound.2[i] = layout;
+        } else if self.sync.bound.2[i] != layout {
+            // Sets 0 & 1 and the 256-byte push-constant range are identical across every title
+            // pipeline layout, so only set 2's embedded immutable samplers change on a layout switch.
+            unsafe { self.vk.bind_embedded_samplers(cb, bp, layout) };
+            self.sync.bound.2[i] = layout;
         }
     }
 
@@ -1095,7 +1107,8 @@ impl VulkanBackend {
         if let Some(gs) = &rect_gs {
             stages.push((vk::ShaderStageFlags::GEOMETRY, pipejob::Code::Shared(gs.clone()), None));
         }
-        let (layout, set2_layout, samplers) = self.pipeline_layout(&trs)?;
+        let sampler_key = layout::samplers_key(&trs);
+        let layout = self.pipeline_layout(&trs, sampler_key)?;
         let gfx = info.graphics.as_deref().map(|g| {
             let (vbinds, vattrs) = self.vertex_input(g);
             self.pipes.last_vb_slots = vbinds.iter().map(|b| b.binding).collect();
@@ -1105,8 +1118,7 @@ impl VulkanBackend {
             }
             pipejob::Gfx { g, vbinds, vattrs }
         });
-        let sampler_key = layout::samplers_key(&trs);
-        let part = PartPipe { vb_slots: std::mem::take(&mut self.pipes.last_vb_slots), vb_floats: std::mem::take(&mut self.pipes.last_vb_floats), rect_gs: rect_gs.is_some(), trs, layout, set2_layout, samplers };
+        let part = PartPipe { vb_slots: std::mem::take(&mut self.pipes.last_vb_slots), vb_floats: std::mem::take(&mut self.pipes.last_vb_floats), rect_gs: rect_gs.is_some(), trs, layout };
         self.pipes.making_n += 1;
         let job = pipejob::Job { id, n: self.pipes.making_n, stages, layout, sampler_key, gfx };
         if self.live {
@@ -1137,22 +1149,16 @@ impl VulkanBackend {
     pub(crate) fn pipe_made(&mut self, id: u64, r: Result<vk::Pipeline, String>, part: PartPipe) -> Result<(), pipewait::NotMade> {
         match r {
             Ok(pipeline) => {
-                let PartPipe { vb_slots, vb_floats, rect_gs, mut trs, layout, set2_layout, samplers } = part;
+                let PartPipe { vb_slots, vb_floats, rect_gs, mut trs, layout } = part;
                 for t in &mut trs {
                     t.spirv = Vec::new();
                 }
                 let has_root_uav = trs.iter().any(|t| t.roots.iter().any(|(c, _)| *c == 'u'));
-                self.pipes.built.insert(id, Pipe { pipeline, vb_slots: vb_slots.into(), vb_floats, rect_gs, has_root_uav, trs: std::sync::Arc::new(trs), layout, set2_layout, samplers });
+                self.pipes.built.insert(id, Pipe { pipeline, vb_slots: vb_slots.into(), vb_floats, rect_gs, has_root_uav, trs: std::sync::Arc::new(trs), layout });
                 Ok(())
             }
             Err(e) => {
-                unsafe {
-                    self.d.dev.destroy_pipeline_layout(part.layout, None);
-                    self.d.dev.destroy_descriptor_set_layout(part.set2_layout, None);
-                    for s in part.samplers {
-                        self.d.dev.destroy_sampler(s, None);
-                    }
-                }
+                let _ = part;
                 if part.rect_gs {
                     // Made again without the geometry stage at its next draw (the rectangles then
                     // fall back, noted at the draw).
@@ -1170,8 +1176,15 @@ impl VulkanBackend {
 
     /// Pipeline layout whose set 2 holds this pipeline's static samplers (s0..s8 as its shaders
     /// declare them; `layout::pipeline_layout_for`).
-    fn pipeline_layout(&mut self, trs: &[Translated]) -> Result<(vk::PipelineLayout, vk::DescriptorSetLayout, Vec<vk::Sampler>), String> {
-        layout::pipeline_layout_for(&self.d, self.desc.set_layouts, trs)
+    fn pipeline_layout(&mut self, trs: &[Translated], sampler_key: [u8; 16]) -> Result<vk::PipelineLayout, String> {
+        let key = (sampler_key, crate::config_overlay::mip_lod_bias().to_bits());
+        if let Some(&(layout, _, _)) = self.pipes.layouts.get(&key) {
+            return Ok(layout);
+        }
+        let made = layout::pipeline_layout_for(&self.d, self.desc.set_layouts, trs)?;
+        let pl = made.0;
+        self.pipes.layouts.insert(key, made);
+        Ok(pl)
     }
 
     /// A D3D12 sampler (static description or heap sampler) as a Vulkan sampler (`layout::sampler`).
