@@ -1091,6 +1091,15 @@ impl LaunchPlan {
             "BOXON_DS_LIGHTBAR".to_owned(),
             crate::config::normalize_controller_lightbar(&cfg.controller_lightbar).to_owned(),
         ));
+        // INVARIANT (#219): always push an explicit `BOXON_XDSP`; PortWatch and the locked Series
+        // profiles run the console's convolution reverb (`on`), only Custom may choose `bypass`
+        // (a dry mix). `boxon-hle::modules::dsp` reads it when the title connects to the DSP.
+        let xdsp = if is_pw || cfg.locked_profile().is_some() || cfg.xdsp_reverb {
+            "on"
+        } else {
+            "bypass"
+        };
+        env.push(("BOXON_XDSP".to_owned(), xdsp.to_owned()));
         let window_mode = match cfg.window_mode.trim().to_ascii_lowercase().as_str() {
             "fullscreen" => "fullscreen",
             "windowed" => "windowed",
@@ -2403,6 +2412,7 @@ INVALID_LINE
             let strength = env_get("BOXON_DS_TRIGGER_STRENGTH");
             assert_eq!(strength.as_deref(), Some("medium"));
             assert_eq!(env_get("BOXON_DS_LIGHTBAR").as_deref(), Some("dynamic"));
+            assert_eq!(env_get("BOXON_XDSP").as_deref(), Some("on"));
             assert_eq!(env_get("BOXON_FPS_LIMIT").as_deref(), Some("native"));
             assert_eq!(
                 env_get("BOXON_FRAME_INTERVAL_MS").as_deref(),
@@ -2436,6 +2446,25 @@ INVALID_LINE
         assert_eq!(env_get("BOXON_DS_LIGHTBAR").as_deref(), Some("dynamic"));
         assert_eq!(env_get("BOXON_RENDER_SCALE").as_deref(), Some("0.75"));
         assert_eq!(env_get("BOXON_FPS_LIMIT").as_deref(), Some("30"));
+        assert_eq!(env_get("BOXON_XDSP").as_deref(), Some("on"));
+
+        // #219: Custom may bypass the hardware convolution reverb; PortWatch always runs it.
+        for (launch_mode, want) in [("normal", "bypass"), ("portwatch_rt_on", "on")] {
+            let dry = crate::config::GlobalConfig {
+                xdsp_reverb: false,
+                launch_mode: launch_mode.to_owned(),
+                ..custom.clone()
+            };
+            let cfg = EffectiveConfig::resolve(&dry, None);
+            let plan =
+                LaunchPlan::build_warm_and_run_commands(&rt, Path::new("app.exe"), None, &cfg);
+            let xdsp = plan
+                .env
+                .iter()
+                .find(|(k, _)| k == "BOXON_XDSP")
+                .map(|(_, v)| v.as_str());
+            assert_eq!(xdsp, Some(want), "{launch_mode}");
+        }
     }
 
     /// #222: a Custom launcher choice reaches the title's environment, and unknown values fall back
