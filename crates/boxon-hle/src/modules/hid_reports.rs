@@ -130,31 +130,49 @@ impl HidLayout {
 
     /// The raw state for one report: `value` reads a declared usage (`None`
     /// when this report does not carry it), `buttons` are the held button
-    /// usages.
-    pub fn raw(&self, value: impl Fn(u16) -> Option<i64>, buttons: &[u16]) -> RawState {
+    /// usages (`None` when this report carries no buttons).
+    ///
+    /// INVARIANT (#284): a report that carries none of the pad's declared
+    /// inputs is `None`, never a reading. A device sends other reports too (a
+    /// Switch pad answers every subcommand, such as the player-LED write
+    /// `dualsense_output` sends, with a `0x21` reply; vendor and battery
+    /// reports), and reading one as "every value absent" would release every
+    /// button and centre the sticks until the next input report.
+    pub fn raw(
+        &self,
+        value: impl Fn(u16) -> Option<i64>,
+        buttons: Option<&[u16]>,
+    ) -> Option<RawState> {
+        let axes: Vec<Option<f32>> = self
+            .axes
+            .iter()
+            .map(|c| value(c.usage).map(|v| normalize(v, c.min, c.max)))
+            .collect();
+        let hat = self.hat.map(|c| (c, value(c.usage)));
+        let carried = buttons.is_some()
+            || axes.iter().any(Option::is_some)
+            || hat.is_some_and(|(_, v)| v.is_some());
+        if !carried {
+            return None;
+        }
         let mut raw = RawState {
             buttons: 0,
-            axes: self
-                .axes
-                .iter()
-                .map(|c| value(c.usage).map_or(0.0, |v| normalize(v, c.min, c.max)))
-                .collect(),
-            hats: self
-                .hat
-                .map(|c| {
-                    let direction = value(c.usage)
+            axes: axes.into_iter().map(|v| v.unwrap_or(0.0)).collect(),
+            hats: hat
+                .map(|(c, v)| {
+                    let direction = v
                         .and_then(|v| u32::try_from(v - c.min).ok())
                         .unwrap_or(8);
                     vec![hat_bits(direction)]
                 })
                 .unwrap_or_default(),
         };
-        for &usage in buttons {
+        for &usage in buttons.unwrap_or_default() {
             if (1..=64).contains(&usage) {
                 raw.press((usage - 1) as u8);
             }
         }
-        raw
+        Some(raw)
     }
 }
 
@@ -454,7 +472,7 @@ mod tests {
             HAT_SWITCH => Some(3), // 1-based: right
             _ => None,
         };
-        let raw = layout.raw(values, &[1, 14, 0, 99]);
+        let raw = layout.raw(values, Some(&[1, 14, 0, 99])).unwrap();
         assert_eq!(raw.axes, [1.0, -1.0, 0.0, 1.0]);
         assert_eq!(raw.hats, [hat_bits(2)]);
         assert_eq!(
@@ -464,13 +482,46 @@ mod tests {
         );
         // A released hat (outside the range) reads centred.
         assert_eq!(
-            layout.raw(|u| (u == HAT_SWITCH).then_some(0), &[]).hats,
+            layout
+                .raw(|u| (u == HAT_SWITCH).then_some(0), Some(&[]))
+                .unwrap()
+                .hats,
             [0]
         );
         assert_eq!(
-            HidLayout::new(&[]).raw(|_| Some(1), &[]),
-            RawState::default()
+            HidLayout::new(&[]).raw(|_| Some(1), Some(&[])),
+            Some(RawState::default())
         );
+    }
+
+    /// `#284` review: a report that carries none of the pad's declared inputs
+    /// (a Switch pad's `0x21` reply to the player-LED subcommand, a vendor
+    /// report) is skipped, so a held button stays held and a deflected stick
+    /// stays deflected until the next input report.
+    #[test]
+    fn a_report_without_the_declared_inputs_is_not_a_reading() {
+        let layout = HidLayout::new(&[
+            ValueCap {
+                usage: 0x30,
+                min: 0,
+                max: 65535,
+            },
+            ValueCap {
+                usage: HAT_SWITCH,
+                min: 0,
+                max: 7,
+            },
+        ]);
+        // The HID parser finds neither values nor buttons in another report id.
+        assert_eq!(layout.raw(|_| None, None), None);
+        // Buttons alone, a value alone or the hat alone is a reading.
+        assert!(layout.raw(|_| None, Some(&[2])).is_some());
+        assert!(layout.raw(|u| (u == 0x30).then_some(0), None).is_some());
+        let hat_only = layout.raw(|u| (u == HAT_SWITCH).then_some(4), None).unwrap();
+        assert_eq!((hat_only.hats, hat_only.axes), (vec![hat_bits(4)], vec![0.0]));
+        // A device with no declared values still reads when its buttons do.
+        assert_eq!(HidLayout::new(&[]).raw(|_| None, None), None);
+        assert!(HidLayout::new(&[]).raw(|_| None, Some(&[])).is_some());
     }
 
     const STATE: OutputState = OutputState {

@@ -556,10 +556,12 @@ fn raw_state(family: Family, pad: &Pad, report: &[u8]) -> Option<RawState> {
         InputPath::Hid(HidDriver::DualSense) => dualsense_report(pad.preparsed, report),
         InputPath::Hid(HidDriver::DualShock4) => hid_reports::ds4_input(report),
         InputPath::Hid(HidDriver::DualShock3) => hid_reports::ds3_input(report),
-        _ => Some(pad.layout.raw(
+        // INVARIANT (#284): `None` for a report without the declared inputs
+        // (`HidLayout::raw`), e.g. a Switch pad's `0x21` subcommand reply.
+        _ => pad.layout.raw(
             |usage| declared_value(pad, report, usage),
-            &usage_buttons(pad.preparsed, report),
-        )),
+            usage_buttons(pad.preparsed, report).as_deref(),
+        ),
     }
 }
 
@@ -675,8 +677,9 @@ fn usage_value(preparsed: isize, report: &[u8], usage: u16) -> Option<u32> {
     (status == HIDP_STATUS_SUCCESS).then_some(value)
 }
 
-/// The buttons held in `report`, as HID usage numbers.
-fn usage_buttons(preparsed: isize, report: &[u8]) -> Vec<u16> {
+/// The buttons held in `report`, as HID usage numbers; `None` when the
+/// report carries no buttons (another report id, `HIDP_STATUS_INCOMPATIBLE_REPORT_ID`).
+fn usage_buttons(preparsed: isize, report: &[u8]) -> Option<Vec<u16>> {
     let mut usages = [0u16; 64];
     let mut len = usages.len() as u32;
     // SAFETY: the report and the parser's description are live; the API only
@@ -693,11 +696,7 @@ fn usage_buttons(preparsed: isize, report: &[u8]) -> Vec<u16> {
             report.len() as u32,
         )
     };
-    if status == HIDP_STATUS_SUCCESS {
-        usages[..len as usize].to_vec()
-    } else {
-        Vec::new()
-    }
+    (status == HIDP_STATUS_SUCCESS).then(|| usages[..len as usize].to_vec())
 }
 
 /// Whether `report` is a DualSense input report: USB's 0x01 or Bluetooth's
@@ -732,7 +731,7 @@ fn dualsense_report(preparsed: isize, report: &[u8]) -> Option<RawState> {
         ],
         [trigger(HID_USAGE_GENERIC_RX), trigger(HID_USAGE_GENERIC_RY)],
         usage_value(preparsed, report, HID_USAGE_GENERIC_HATSWITCH).unwrap_or(8),
-        &usage_buttons(preparsed, report),
+        &usage_buttons(preparsed, report).unwrap_or_default(),
     ))
 }
 
