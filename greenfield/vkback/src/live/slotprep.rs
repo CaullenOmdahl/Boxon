@@ -266,7 +266,7 @@ pub(super) struct SlotPrepSnap<'a> {
     pub(super) desc_boff: [u64; 2],
     pub(super) desc_dsz: [u64; 2],
     pub(super) desc_cnt: [u32; 2],
-    pub(super) paced_set: &'a crate::fx::HashSet<u64>,
+    pub(super) paced_set: &'a crate::fx::HashMap<u64, u8>,
     pub(super) structure_views: &'a std::collections::HashMap<u32, crate::rtas::StructureViewBinding>,
     pub(super) sampler_cache: &'a HashMap<[u32; 13], (ash::vk::Sampler, crate::Blob)>,
     pub(super) sampler_heaps: &'a HashMap<u64, crate::Heap>,
@@ -461,7 +461,7 @@ impl<'a, 'b> ChunkState<'a, 'b> {
             && !self.snap.uav_image_slots.contains(idx)
             && self.snap.index_slots
             && !clamped
-            && (!known_placed || self.snap.paced_set.is_empty() || !self.snap.paced_set.contains(&addr))
+            && (!known_placed || self.snap.paced_set.is_empty() || !self.snap.paced_set.contains_key(&addr))
             && can_fast_commit(self.snap, addr, idx, cache_fast, false);
         let old_res = self.snap.slot_img.get(idx as usize).copied().unwrap_or(0);
         let old_raw = self.snap.shown0.get(idx as usize).copied().unwrap_or(0);
