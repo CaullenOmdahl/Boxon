@@ -160,9 +160,7 @@ impl HidLayout {
             axes: axes.into_iter().map(|v| v.unwrap_or(0.0)).collect(),
             hats: hat
                 .map(|(c, v)| {
-                    let direction = v
-                        .and_then(|v| u32::try_from(v - c.min).ok())
-                        .unwrap_or(8);
+                    let direction = v.and_then(|v| u32::try_from(v - c.min).ok()).unwrap_or(8);
                     vec![hat_bits(direction)]
                 })
                 .unwrap_or_default(),
@@ -517,8 +515,13 @@ mod tests {
         // Buttons alone, a value alone or the hat alone is a reading.
         assert!(layout.raw(|_| None, Some(&[2])).is_some());
         assert!(layout.raw(|u| (u == 0x30).then_some(0), None).is_some());
-        let hat_only = layout.raw(|u| (u == HAT_SWITCH).then_some(4), None).unwrap();
-        assert_eq!((hat_only.hats, hat_only.axes), (vec![hat_bits(4)], vec![0.0]));
+        let hat_only = layout
+            .raw(|u| (u == HAT_SWITCH).then_some(4), None)
+            .unwrap();
+        assert_eq!(
+            (hat_only.hats, hat_only.axes),
+            (vec![hat_bits(4)], vec![0.0])
+        );
         // A device with no declared values still reads when its buttons do.
         assert_eq!(HidLayout::new(&[]).raw(|_| None, None), None);
         assert!(HidLayout::new(&[]).raw(|_| None, Some(&[])).is_some());

@@ -3297,7 +3297,9 @@ mod tests {
                             let want = state_222(sticks, triggers, hat, &usages);
                             let raw = dualsense_raw(sticks, triggers, hat, &usages);
                             let got = pad_state(mapper.apply(line.apply(&raw)));
-                            let what = format!("{product:#x} {usages:?} hat {hat} {sticks:?} {triggers:?}");
+                            let what = format!(
+                                "{product:#x} {usages:?} hat {hat} {sticks:?} {triggers:?}"
+                            );
                             assert_eq!(got.buttons, want.buttons, "{what}");
                             for (g, w) in [
                                 (got.left_x, want.left_x),

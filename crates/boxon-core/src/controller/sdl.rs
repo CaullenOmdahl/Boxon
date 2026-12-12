@@ -525,11 +525,7 @@ impl Database {
     /// label-bound line lost to its twin (either way round).
     fn insert_preferring_position(&mut self, mapping: Mapping) -> bool {
         let guid = mapping.guid.without_crc();
-        let Some(existing) = self
-            .entries
-            .iter()
-            .find(|m| m.guid.without_crc() == guid)
-        else {
+        let Some(existing) = self.entries.iter().find(|m| m.guid.without_crc() == guid) else {
             self.entries.push(mapping);
             return false;
         };
