@@ -1,8 +1,8 @@
 //! SDL3 loaded at run time: `dlopen("libSDL3.so.0")` and a table of the functions the library
-//! calls ([`Fns`]), behind [`Sdl`].
+//! calls (`Fns`), behind [`Sdl`].
 //!
 //! No link-time dependency: a machine without SDL3 (or with one too old to have a function in
-//! [`Fns`]) gets an `Err` from [`DlSdl::load`], which `OP_INIT` reports as
+//! `Fns`) gets an `Err` from [`DlSdl::load`], which `op::INIT` reports as
 //! `input_abi::ST_NO_SDL`, and the PE side falls back to the Wine HID path. SDL is never
 //! unloaded (`SDL_Quit` stops it; the handle stays open for the life of the process, so no
 //! function pointer outlives its code).
@@ -111,7 +111,7 @@ pub struct DlSdl {
 unsafe impl Send for DlSdl {}
 
 impl DlSdl {
-    /// Opens `libSDL3.so.0` and resolves [`Fns`]. `Err` says what is missing.
+    /// Opens `libSDL3.so.0` and resolves `Fns`. `Err` says what is missing.
     pub fn load() -> Result<DlSdl, String> {
         // SAFETY: a NUL-terminated soname; RTLD_LOCAL keeps SDL's symbols out of Wine's way.
         let handle = unsafe { libc::dlopen(SONAME.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };

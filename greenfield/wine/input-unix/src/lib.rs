@@ -12,15 +12,15 @@
 //!
 //! * ABI: `input_abi` (versioned, fixed-layout structs; a mismatch is refused, never guessed).
 //! * SDL3 is loaded at run time ([`dl::DlSdl`], `dlopen("libSDL3.so.0")`); without it
-//!   `OP_INIT` reports `ST_NO_SDL` and the PE side keeps Wine's HID path.
+//!   `op::INIT` reports `ST_NO_SDL` and the PE side keeps Wine's HID path.
 //! * The logic ([`core::Core`]) runs over the [`sdl::Sdl`] trait and is tested with a fake;
 //!   no test opens a device or calls `SDL_Init`.
 //!
-//! Threading: every entry takes the library's one mutex ([`State`]) except `OP_HELLO` (no state)
-//! and `OP_QUIET` (try-lock: a crash path must not wait). Every entry catches panics: an
+//! Threading: every entry takes the library's one mutex ([`State`]) except `op::HELLO` (no state)
+//! and `op::QUIET` (try-lock: a crash path must not wait). Every entry catches panics: an
 //! `extern "C"` function must not unwind into Wine.
 //!
-//! Process end: the PE side calls `OP_SHUTDOWN` from `modules::before_process_end` before
+//! Process end: the PE side calls `op::SHUTDOWN` from `modules::before_process_end` before
 //! `unixgate::close`, which waits for the calls under way (the same drain as `vkback`'s), so no
 //! thread is inside this library when Wine ends the threads.
 
@@ -34,10 +34,9 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 
 use input_abi::{
-    ABI_VERSION, Bare, Effect, Header, Hello, Init, MAGIC, OP_COUNT, OP_EFFECT, OP_HELLO, OP_INIT,
-    OP_OUTPUT, OP_POLL, OP_QUIET, OP_SHUTDOWN, Output, Poll, ST_BAD_ARGS, ST_BUSY, ST_NO_SDL,
-    ST_NOT_READY, ST_OK, ST_PANIC, ST_SDL_FAILED, ST_VERSION, STATUS_INVALID_PARAMETER,
-    STATUS_REVISION_MISMATCH, STATUS_SUCCESS, Wire, get_str, put_str,
+    ABI_VERSION, Bare, Effect, Header, Hello, Init, MAGIC, Output, Poll, ST_BAD_ARGS, ST_BUSY,
+    ST_NO_SDL, ST_NOT_READY, ST_OK, ST_PANIC, ST_SDL_FAILED, ST_VERSION, STATUS_INVALID_PARAMETER,
+    STATUS_REVISION_MISMATCH, STATUS_SUCCESS, Wire, get_str, op, put_str,
 };
 
 use crate::core::Core;
@@ -45,10 +44,10 @@ use crate::sdl::Sdl;
 
 /// The library's state.
 pub enum State<S> {
-    /// Loaded, `OP_INIT` not yet (or it failed: it may be retried).
+    /// Loaded, `op::INIT` not yet (or it failed: it may be retried).
     Idle,
     Running(Core<S>),
-    /// `OP_SHUTDOWN` ran; SDL is gone for the life of the process.
+    /// `op::SHUTDOWN` ran; SDL is gone for the life of the process.
     Shut,
 }
 
@@ -84,10 +83,10 @@ unsafe fn with<T: Wire>(args: *mut c_void, f: impl FnOnce(&mut T) -> i32) -> i32
     STATUS_SUCCESS
 }
 
-/// One call: `op` on `args`, against `state`, loading SDL with `load` at `OP_INIT`.
+/// One call: `op` on `args`, against `state`, loading SDL with `load` at `op::INIT`.
 ///
 /// # Safety
-/// As [`with`] for the struct of `op`.
+/// As `with` (header check, panic catch) for the struct of `op`.
 pub unsafe fn dispatch<S: Sdl>(
     state: &Mutex<State<S>>,
     load: impl FnOnce() -> Result<S, String>,
@@ -111,8 +110,8 @@ unsafe fn dispatch_checked<S: Sdl>(
     // SAFETY: in every arm `args` is `op`'s struct (caller); `with` checks it before reading.
     unsafe {
         match op {
-            OP_HELLO => hello(args),
-            OP_INIT => {
+            op::HELLO => hello(args),
+            op::INIT => {
                 with::<Init>(args, |init| {
                     let mut state = lock(state);
                     match &*state {
@@ -152,7 +151,7 @@ unsafe fn dispatch_checked<S: Sdl>(
                     }
                 })
             }
-            OP_POLL => with::<Poll>(args, |poll| match &mut *lock(state) {
+            op::POLL => with::<Poll>(args, |poll| match &mut *lock(state) {
                 State::Running(core) => {
                     core.poll(poll);
                     ST_OK
@@ -162,7 +161,7 @@ unsafe fn dispatch_checked<S: Sdl>(
                     ST_NOT_READY
                 }
             }),
-            OP_OUTPUT => with::<Output>(args, |out| match &mut *lock(state) {
+            op::OUTPUT => with::<Output>(args, |out| match &mut *lock(state) {
                 State::Running(core) => {
                     let (status, applied) = core.output(out);
                     out.applied = applied;
@@ -170,7 +169,7 @@ unsafe fn dispatch_checked<S: Sdl>(
                 }
                 _ => ST_NOT_READY,
             }),
-            OP_EFFECT => with::<Effect>(args, |effect| {
+            op::EFFECT => with::<Effect>(args, |effect| {
                 let Some(bytes) = effect.bytes() else {
                     return ST_BAD_ARGS;
                 };
@@ -182,14 +181,14 @@ unsafe fn dispatch_checked<S: Sdl>(
                     _ => ST_NOT_READY,
                 }
             }),
-            OP_SHUTDOWN => with::<Bare>(args, |_| {
+            op::SHUTDOWN => with::<Bare>(args, |_| {
                 let mut state = lock(state);
                 if let State::Running(core) = std::mem::replace(&mut *state, State::Shut) {
                     core.shutdown();
                 }
                 ST_OK
             }),
-            OP_QUIET => with::<Bare>(args, |_| match state.try_lock() {
+            op::QUIET => with::<Bare>(args, |_| match state.try_lock() {
                 Ok(mut guard) => quiet(&mut guard),
                 Err(TryLockError::Poisoned(e)) => quiet(&mut e.into_inner()),
                 Err(TryLockError::WouldBlock) => ST_BUSY,
@@ -209,7 +208,7 @@ fn quiet<S: Sdl>(state: &mut State<S>) -> i32 {
     }
 }
 
-/// `OP_HELLO`: answers the library's version whatever the caller's, so the PE side can refuse a
+/// `op::HELLO`: answers the library's version whatever the caller's, so the PE side can refuse a
 /// mismatch too; the status says whether the versions agree.
 ///
 /// # Safety
@@ -224,7 +223,7 @@ unsafe fn hello(args: *mut c_void) -> i32 {
         return STATUS_INVALID_PARAMETER;
     }
     hello.unix_version = ABI_VERSION;
-    hello.op_count = OP_COUNT;
+    hello.op_count = op::COUNT;
     if hello.header.version == ABI_VERSION {
         hello.header.status = ST_OK;
         STATUS_SUCCESS
@@ -250,24 +249,24 @@ mod entries {
         };
     }
 
-    entry!(hello, OP_HELLO);
-    entry!(init, OP_INIT);
-    entry!(poll, OP_POLL);
-    entry!(output, OP_OUTPUT);
-    entry!(effect, OP_EFFECT);
-    entry!(shutdown, OP_SHUTDOWN);
-    entry!(quiet, OP_QUIET);
+    entry!(hello, op::HELLO);
+    entry!(init, op::INIT);
+    entry!(poll, op::POLL);
+    entry!(output, op::OUTPUT);
+    entry!(effect, op::EFFECT);
+    entry!(shutdown, op::SHUTDOWN);
+    entry!(quiet, op::QUIET);
 
-    /// Wine's unix-call table, indexed by `input_abi::OP_*`.
+    /// Wine's unix-call table, indexed by `input_abi::op`.
     #[unsafe(no_mangle)]
-    pub static __wine_unix_call_funcs: [extern "C" fn(*mut c_void) -> i32; OP_COUNT as usize] =
+    pub static __wine_unix_call_funcs: [extern "C" fn(*mut c_void) -> i32; op::COUNT as usize] =
         [hello, init, poll, output, effect, shutdown, quiet];
 }
 
 #[cfg(unix)]
 pub use entries::__wine_unix_call_funcs;
 
-/// The library's message for a failed `OP_INIT` (for logs and tests).
+/// The library's message for a failed `op::INIT` (for logs and tests).
 pub fn init_error(init: &Init) -> String {
     get_str(&init.error)
 }
@@ -301,7 +300,7 @@ mod tests {
         assert_eq!(status, STATUS_SUCCESS);
         assert_eq!(
             (hello.unix_version, hello.op_count),
-            (ABI_VERSION, OP_COUNT)
+            (ABI_VERSION, op::COUNT)
         );
         assert_eq!(hello.header.status, ST_OK);
 
@@ -326,20 +325,20 @@ mod tests {
         let mut poll = Poll::new();
         poll.header.version = ABI_VERSION + 1;
         poll.count = 77;
-        assert_eq!(call(&state, OP_POLL, &mut poll), STATUS_REVISION_MISMATCH);
+        assert_eq!(call(&state, op::POLL, &mut poll), STATUS_REVISION_MISMATCH);
         assert_eq!(poll.header.status, ST_VERSION);
         assert_eq!(poll.count, 77, "nothing past the header was written");
 
         let mut output = Output::new(1);
         output.header.size -= 4;
         assert_eq!(
-            call(&state, OP_OUTPUT, &mut output),
+            call(&state, op::OUTPUT, &mut output),
             STATUS_REVISION_MISMATCH
         );
         let mut bare = Bare::new();
         bare.header.magic = 0;
         assert_eq!(
-            call(&state, OP_SHUTDOWN, &mut bare),
+            call(&state, op::SHUTDOWN, &mut bare),
             STATUS_INVALID_PARAMETER
         );
         assert_eq!(bare.header.status, ST_OK, "a bad magic is not written to");
@@ -352,7 +351,7 @@ mod tests {
         let state = Mutex::new(State::Idle);
         // Before init: not ready.
         let mut poll = Poll::new();
-        assert_eq!(call(&state, OP_POLL, &mut poll), STATUS_SUCCESS);
+        assert_eq!(call(&state, op::POLL, &mut poll), STATUS_SUCCESS);
         assert_eq!(poll.header.status, ST_NOT_READY);
 
         let lines = b"030000005e040000130b000000000000,Pad,a:b0,platform:Linux,\n";
@@ -362,7 +361,7 @@ mod tests {
         sdl.plug(9, dualsense());
         let log = sdl.log.clone();
         assert_eq!(
-            call_with(&state, || sdl, OP_INIT, &mut init),
+            call_with(&state, || sdl, op::INIT, &mut init),
             STATUS_SUCCESS
         );
         assert_eq!(init.header.status, ST_OK);
@@ -372,10 +371,10 @@ mod tests {
         )));
         // A second init is a no-op that succeeds.
         let mut again = Init::new(&[]);
-        assert_eq!(call(&state, OP_INIT, &mut again), STATUS_SUCCESS);
+        assert_eq!(call(&state, op::INIT, &mut again), STATUS_SUCCESS);
         assert_eq!(again.header.status, ST_OK);
 
-        assert_eq!(call(&state, OP_POLL, &mut poll), STATUS_SUCCESS);
+        assert_eq!(call(&state, op::POLL, &mut poll), STATUS_SUCCESS);
         assert_eq!(poll.header.status, ST_OK);
         let pads = poll.pads();
         assert_eq!(pads.len(), 2);
@@ -385,45 +384,45 @@ mod tests {
 
         let mut out = Output::new(7);
         (out.flags, out.low, out.right_trigger) = (OUT_RUMBLE | OUT_TRIGGERS, 1, 2);
-        assert_eq!(call(&state, OP_OUTPUT, &mut out), STATUS_SUCCESS);
+        assert_eq!(call(&state, op::OUTPUT, &mut out), STATUS_SUCCESS);
         assert_eq!(
             (out.header.status, out.applied),
             (ST_OK, OUT_RUMBLE | OUT_TRIGGERS)
         );
         let mut gone = Output::new(5);
-        call(&state, OP_OUTPUT, &mut gone);
+        call(&state, op::OUTPUT, &mut gone);
         assert_eq!(gone.header.status, ST_NO_DEVICE);
 
         let mut effect = Effect::new(9, &PS5_RELEASE_EFFECT).unwrap();
-        assert_eq!(call(&state, OP_EFFECT, &mut effect), STATUS_SUCCESS);
+        assert_eq!(call(&state, op::EFFECT, &mut effect), STATUS_SUCCESS);
         assert_eq!(effect.header.status, ST_OK);
         effect.len = 999;
-        call(&state, OP_EFFECT, &mut effect);
+        call(&state, op::EFFECT, &mut effect);
         assert_eq!(effect.header.status, ST_BAD_ARGS);
 
         let mut quiet = Bare::new();
-        assert_eq!(call(&state, OP_QUIET, &mut quiet), STATUS_SUCCESS);
+        assert_eq!(call(&state, op::QUIET, &mut quiet), STATUS_SUCCESS);
         assert_eq!(quiet.header.status, ST_OK);
         // Quiet does not wait for a busy library.
         {
             let _held = lock(&state);
             let mut busy = Bare::new();
-            assert_eq!(call(&state, OP_QUIET, &mut busy), STATUS_SUCCESS);
+            assert_eq!(call(&state, op::QUIET, &mut busy), STATUS_SUCCESS);
             assert_eq!(busy.header.status, ST_BUSY);
         }
 
         let mut shutdown = Bare::new();
-        assert_eq!(call(&state, OP_SHUTDOWN, &mut shutdown), STATUS_SUCCESS);
+        assert_eq!(call(&state, op::SHUTDOWN, &mut shutdown), STATUS_SUCCESS);
         assert!(
             log.calls()
                 .ends_with(&[Call::Close(7), Call::Close(9), Call::Quit])
         );
         // Shut for good.
-        assert_eq!(call(&state, OP_INIT, &mut Init::new(&[])), STATUS_SUCCESS);
+        assert_eq!(call(&state, op::INIT, &mut Init::new(&[])), STATUS_SUCCESS);
         let mut late = Init::new(&[]);
-        call(&state, OP_INIT, &mut late);
+        call(&state, op::INIT, &mut late);
         assert_eq!(late.header.status, ST_NOT_READY);
-        call(&state, OP_POLL, &mut poll);
+        call(&state, op::POLL, &mut poll);
         assert_eq!((poll.header.status, poll.count), (ST_NOT_READY, 0));
     }
 
@@ -436,7 +435,7 @@ mod tests {
             dispatch(
                 &state,
                 || Err("SDL3 not found (libSDL3.so.0: cannot open shared object file)".into()),
-                OP_INIT,
+                op::INIT,
                 (&raw mut init).cast(),
             )
         };
@@ -449,31 +448,31 @@ mod tests {
             init_error: Some("SDL_Init: no udev".into()),
             ..FakeSdl::default()
         };
-        call_with(&state, failing, OP_INIT, &mut init);
+        call_with(&state, failing, op::INIT, &mut init);
         assert_eq!(init.header.status, ST_SDL_FAILED);
         assert_eq!(init_error(&init), "SDL_Init: no udev");
         assert!(matches!(*lock(&state), State::Idle));
 
         let mut init = Init::new(&[]);
-        call(&state, OP_INIT, &mut init);
+        call(&state, op::INIT, &mut init);
         assert_eq!(init.header.status, ST_OK);
     }
 
     #[cfg(unix)]
     #[test]
     fn the_exported_table_has_every_op() {
-        assert_eq!(__wine_unix_call_funcs.len(), OP_COUNT as usize);
+        assert_eq!(__wine_unix_call_funcs.len(), op::COUNT as usize);
         let mut hello = Hello::new();
         // Entry 0 is hello, which touches no SDL state.
         assert_eq!(
-            __wine_unix_call_funcs[OP_HELLO as usize]((&raw mut hello).cast()),
+            __wine_unix_call_funcs[op::HELLO as usize]((&raw mut hello).cast()),
             0
         );
         assert_eq!(hello.unix_version, ABI_VERSION);
     }
 
     /// The function table resolves against the SDL3 installed here (dlopen + dlsym only: no
-    /// `SDL_Init`, no device). A machine without SDL3 reports it the way `OP_INIT` would.
+    /// `SDL_Init`, no device). A machine without SDL3 reports it the way `op::INIT` would.
     #[cfg(unix)]
     #[test]
     fn sdl3_resolves_or_reports_itself_missing() {

@@ -9,7 +9,7 @@
 //! Every call takes a pointer to one struct that starts with a [`Header`]. The library checks
 //! the header's [`MAGIC`], [`ABI_VERSION`] and the struct's size before it reads anything else,
 //! and refuses a mismatch ([`STATUS_REVISION_MISMATCH`], header status [`ST_VERSION`]).
-//! [`OP_HELLO`]'s struct ([`Hello`]) is frozen for every version, so the PE side can always learn
+//! [`op::HELLO`]'s struct ([`Hello`]) is frozen for every version, so the PE side can always learn
 //! the library's version and refuse it too.
 //!
 //! All structs are `#[repr(C)]`, made of integers and byte arrays only, with no implicit padding
@@ -36,22 +36,25 @@ pub const ERROR_LEN: usize = 128;
 /// Largest effect packet ([`Effect`]); a DualSense effect block is 47 bytes.
 pub const EFFECT_LEN: usize = 64;
 
-/// Version check; answers [`Hello`] whatever the version (its layout never changes).
-pub const OP_HELLO: u32 = 0;
-/// Loads SDL3, sets the hints and starts its gamepad subsystem ([`Init`]).
-pub const OP_INIT: u32 = 1;
-/// Pumps SDL's events and reports every open pad ([`Poll`]).
-pub const OP_POLL: u32 = 2;
-/// Rumble, trigger rumble, lightbar and player LEDs of one pad ([`Output`]).
-pub const OP_OUTPUT: u32 = 3;
-/// A raw effect packet for one pad (`SDL_SendGamepadEffect`, [`Effect`]).
-pub const OP_EFFECT: u32 = 4;
-/// Stops every motor, closes the pads and quits SDL; later calls report [`ST_NOT_READY`].
-pub const OP_SHUTDOWN: u32 = 5;
-/// Stops every motor now without waiting for a lock (a crash or a panic); not final.
-pub const OP_QUIET: u32 = 6;
-/// Entries in the library's call table. Wine does not bounds-check a call code.
-pub const OP_COUNT: u32 = 7;
+/// The library's call codes (its own space: not `greenfield/wine/codes.rs`, which is vkback's).
+pub mod op {
+    /// Version check; answers [`Hello`](super::Hello) whatever the version (its layout never changes).
+    pub const HELLO: u32 = 0;
+    /// Loads SDL3, sets the hints and starts its gamepad subsystem ([`Init`](super::Init)).
+    pub const INIT: u32 = 1;
+    /// Pumps SDL's events and reports every open pad ([`Poll`](super::Poll)).
+    pub const POLL: u32 = 2;
+    /// Rumble, trigger rumble, lightbar and player LEDs of one pad ([`Output`](super::Output)).
+    pub const OUTPUT: u32 = 3;
+    /// A raw effect packet for one pad (`SDL_SendGamepadEffect`, [`Effect`](super::Effect)).
+    pub const EFFECT: u32 = 4;
+    /// Stops every motor, closes the pads and quits SDL; later calls report [`ST_NOT_READY`](super::ST_NOT_READY).
+    pub const SHUTDOWN: u32 = 5;
+    /// Stops every motor now without waiting for a lock (a crash or a panic); not final.
+    pub const QUIET: u32 = 6;
+    /// Entries in the library's call table. Wine does not bounds-check a call code.
+    pub const COUNT: u32 = 7;
+}
 
 /// What an entry returns (NTSTATUS): the call was read and handled; see [`Header::status`].
 pub const STATUS_SUCCESS: i32 = 0;
@@ -64,7 +67,7 @@ pub const STATUS_REVISION_MISMATCH: i32 = 0xC000_0059_u32 as i32;
 pub const ST_OK: i32 = 0;
 /// Version or size mismatch: nothing past the header was read.
 pub const ST_VERSION: i32 = 1;
-/// [`OP_INIT`] has not succeeded, or [`OP_SHUTDOWN`] ran.
+/// [`op::INIT`] has not succeeded, or [`op::SHUTDOWN`] ran.
 pub const ST_NOT_READY: i32 = 2;
 /// `libSDL3.so.0` is missing or lacks a function the library calls.
 pub const ST_NO_SDL: i32 = 3;
@@ -74,7 +77,7 @@ pub const ST_SDL_FAILED: i32 = 4;
 pub const ST_NO_DEVICE: i32 = 5;
 /// An effect longer than [`EFFECT_LEN`].
 pub const ST_BAD_ARGS: i32 = 6;
-/// [`OP_QUIET`] found the library busy and did nothing.
+/// [`op::QUIET`] found the library busy and did nothing.
 pub const ST_BUSY: i32 = 7;
 /// The library panicked inside the call; the call did nothing.
 pub const ST_PANIC: i32 = 8;
@@ -129,7 +132,7 @@ pub mod kind {
     pub const XBOXONE: u8 = 3;
     pub const PS3: u8 = 4;
     pub const PS4: u8 = 5;
-    /// Takes DualSense effect blocks through [`super::OP_EFFECT`].
+    /// Takes DualSense effect blocks through [`super::op::EFFECT`].
     pub const PS5: u8 = 6;
 }
 
@@ -157,7 +160,7 @@ pub const PS5_EFFECT_LEN: usize = 47;
 /// A DualSense effect block that stops both grip motors and releases both adaptive triggers
 /// (enable bits `0x0f`: compatible vibration, haptics select, right and left trigger; trigger
 /// mode `0x05` = off at bytes 10 and 21), leaving the lights alone. The library sends it to
-/// every [`kind::PS5`] pad at [`OP_SHUTDOWN`] / [`OP_QUIET`], because `SDL_RumbleGamepad(0, 0)`
+/// every [`kind::PS5`] pad at [`op::SHUTDOWN`] / [`op::QUIET`], because `SDL_RumbleGamepad(0, 0)`
 /// does not release trigger resistance.
 ///
 /// INVARIANT (#222, #296): equal to `dualsense_output`'s all-off report without its light flags
@@ -209,18 +212,18 @@ impl Header {
     }
 }
 
-/// [`OP_HELLO`]. Frozen layout: the PE side reads `unix_version` whatever the version.
+/// [`op::HELLO`]. Frozen layout: the PE side reads `unix_version` whatever the version.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Hello {
     pub header: Header,
     /// Out: the library's [`ABI_VERSION`].
     pub unix_version: u32,
-    /// Out: entries in the library's call table ([`OP_COUNT`]).
+    /// Out: entries in the library's call table ([`op::COUNT`]).
     pub op_count: u32,
 }
 
-/// [`OP_INIT`].
+/// [`op::INIT`].
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Init {
@@ -238,7 +241,7 @@ pub struct Init {
     pub error: [u8; ERROR_LEN],
 }
 
-/// One open pad, as [`OP_POLL`] reports it.
+/// One open pad, as [`op::POLL`] reports it.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PadRecord {
@@ -262,7 +265,7 @@ pub struct PadRecord {
     pub name: [u8; NAME_LEN],
 }
 
-/// [`OP_POLL`].
+/// [`op::POLL`].
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Poll {
@@ -274,7 +277,7 @@ pub struct Poll {
     pub pads: [PadRecord; MAX_PADS],
 }
 
-/// [`OP_OUTPUT`]: levels are SDL's `0..=0xFFFF`.
+/// [`op::OUTPUT`]: levels are SDL's `0..=0xFFFF`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Output {
@@ -293,7 +296,7 @@ pub struct Output {
     pub applied: u32,
 }
 
-/// [`OP_EFFECT`].
+/// [`op::EFFECT`].
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Effect {
@@ -303,7 +306,7 @@ pub struct Effect {
     pub data: [u8; EFFECT_LEN],
 }
 
-/// [`OP_SHUTDOWN`] and [`OP_QUIET`]: the header only.
+/// [`op::SHUTDOWN`] and [`op::QUIET`]: the header only.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Bare {
@@ -559,7 +562,7 @@ mod tests {
 
         let hello = Hello {
             unix_version: 1,
-            op_count: OP_COUNT,
+            op_count: op::COUNT,
             ..Hello::new()
         };
         assert_eq!(Hello::from_bytes(&hello.to_bytes()), Some(hello));
