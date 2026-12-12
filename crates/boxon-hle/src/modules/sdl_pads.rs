@@ -628,6 +628,15 @@ fn start_library() -> Result<String, String> {
 }
 
 /// The run's backend and why, decided (and logged) once.
+///
+/// The first caller decides, and that is the input poll (`gameinput`'s
+/// source, under its lock, on the title's thread at the hub's first poll):
+/// under Wine with `auto` / `unixlib` it loads the library and runs
+/// `SDL_Init(SDL_INIT_GAMEPAD)` there, once, before that poll returns
+/// (`U-TBD(#296)` P11). It is not moved to a background thread on purpose:
+/// until the backend is known no reader may run (the one-owner rule,
+/// [`readers`]), so the first polls would report no pads, or a Windows reader
+/// would take the pads and then hand them to SDL mid-run.
 pub fn selection() -> &'static Selection {
     static SELECTION: OnceLock<Selection> = OnceLock::new();
     SELECTION.get_or_init(|| {
