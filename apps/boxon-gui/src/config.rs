@@ -47,6 +47,9 @@ pub struct GlobalConfig {
     pub upscaler: String,
     pub render_scale_auto: bool,
     pub mip_drop: u8,
+    /// Texture streaming budget in MiB; `0` is `auto` (sized from the card's VRAM tier by
+    /// `vkback`, #272). `auto` is accepted in the TOML as well as `0`.
+    #[serde(deserialize_with = "deserialize_streaming_budget_mb")]
     pub streaming_budget_mb: u32,
     pub shadow_scale: String,
     pub rt_enabled: bool,
@@ -306,6 +309,41 @@ pub fn normalize_upscaler(raw: &str) -> String {
     .to_owned()
 }
 
+/// Largest explicit `streaming_budget_mb` (mirrors `vkback::streambudget::MAX_EXPLICIT_MB`).
+const MAX_STREAMING_BUDGET_MB: u32 = 16384;
+
+/// Parses `streaming_budget_mb`: `auto` (any case) or `0` is auto (`0`), a number is MiB clamped to
+/// [`MAX_STREAMING_BUDGET_MB`]. Same grammar as `vkback::streambudget::parse_mb` (#272).
+fn parse_streaming_budget_mb(v: &str) -> Option<u32> {
+    let v = v.trim();
+    if v.eq_ignore_ascii_case("auto") {
+        Some(0)
+    } else {
+        v.parse::<u32>().ok().map(|mb| mb.min(MAX_STREAMING_BUDGET_MB))
+    }
+}
+
+fn deserialize_streaming_budget_mb<'de, D>(deserializer: D) -> std::result::Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Repr {
+        Num(i64),
+        Text(String),
+    }
+    match Repr::deserialize(deserializer)? {
+        Repr::Num(n) => Ok(u32::try_from(n.clamp(0, i64::from(MAX_STREAMING_BUDGET_MB)))
+            .unwrap_or(0)),
+        Repr::Text(t) => parse_streaming_budget_mb(&t).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "streaming_budget_mb must be `auto` or a number of MiB, got `{t}`"
+            ))
+        }),
+    }
+}
+
 fn deserialize_upscaler<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -496,7 +534,10 @@ pub fn write_overlay_conf(config_dir: &Path, cfg: &GlobalConfig) -> Result<()> {
         format!("{:.2}", cfg.render_scale.clamp(0.5, 1.0))
     };
     let mip_drop = cfg.mip_drop.min(2);
-    let streaming_budget_mb = cfg.streaming_budget_mb.min(16384);
+    let streaming_budget_mb = match cfg.streaming_budget_mb.min(16384) {
+        0 => "auto".to_owned(),
+        mb => mb.to_string(),
+    };
     let shadow_scale = if cfg.shadow_scale.trim().eq_ignore_ascii_case("half") {
         "half"
     } else {
@@ -756,6 +797,33 @@ mod tests {
         assert!(body.contains("streaming_budget_mb = 1024"));
         assert!(body.contains("shadow_scale = half"));
         assert!(body.contains("rt_enabled = false"));
+    }
+
+    #[test]
+    fn streaming_budget_auto_and_numeric_forms_parse_and_write() {
+        for (text, want) in [
+            ("streaming_budget_mb = \"auto\"", 0),
+            ("streaming_budget_mb = \"AUTO\"", 0),
+            ("streaming_budget_mb = 0", 0),
+            ("streaming_budget_mb = 1024", 1024),
+            ("streaming_budget_mb = \"2048\"", 2048),
+            ("streaming_budget_mb = 99999", 16384),
+            ("streaming_budget_mb = -5", 0),
+        ] {
+            let cfg: GlobalConfig = toml::from_str(text).unwrap();
+            assert_eq!(cfg.streaming_budget_mb, want, "{text}");
+        }
+        assert!(toml::from_str::<GlobalConfig>("streaming_budget_mb = \"lots\"").is_err());
+        // The default is auto, and auto is written as the word, a number as the number.
+        assert_eq!(GlobalConfig::default().streaming_budget_mb, 0);
+        let dir = tempfile::tempdir().unwrap();
+        write_overlay_conf(dir.path(), &GlobalConfig::default()).unwrap();
+        let body = std::fs::read_to_string(dir.path().join("overlay.conf")).unwrap();
+        assert!(body.contains("streaming_budget_mb = auto"));
+        // A saved config round-trips (serialized as the number `0`, read back as auto).
+        let saved = toml::to_string(&GlobalConfig::default()).unwrap();
+        let back: GlobalConfig = toml::from_str(&saved).unwrap();
+        assert_eq!(back.streaming_budget_mb, 0);
     }
 
     #[test]

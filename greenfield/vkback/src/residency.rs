@@ -1,6 +1,11 @@
 //! Live texture residency, the D3D12 path's budget (resource.rs `room`, `let_go_idle`): when
 //! textures filled from title memory may be made, which idle ones are let go, and making them
 //! again when a slot or a copy names them; and what holds the card's memory (`mem_report`).
+//!
+//! `streaming_budget_mb` reaches this module only through `streambudget::resolve` (#272): `over_line`
+//! takes the resolved cap on streamed bytes and `let_go_idle` the resolved pool floor of the idle
+//! soft cap, both derived from the cached device-local `umem::Budget` (renderer and descriptor
+//! threads; no locks beyond the 50 ms budget cache).
 
 use crate::{img_bytes, residency, VulkanBackend};
 use ash::vk;
@@ -39,9 +44,9 @@ pub(crate) fn compute_over_line(
     targets: u64,
     arena_free: u64,
 ) -> (i64, i64) {
-    let vram_headroom = (vram_budget / 8).max(1536 << 20).min(vram_budget / 4);
+    let vram_headroom = crate::streambudget::vram_headroom(vram_budget);
     let vram_line = vram_budget.saturating_sub(vram_headroom);
-    let rt_reserve = (vram_budget / 10).min(1536 << 20);
+    let rt_reserve = crate::streambudget::rt_reserve(vram_budget);
     let kept = rt_reserve.saturating_sub(targets);
     let ov = (vram_usage + kept).saturating_sub(arena_free) as i64 - vram_line as i64;
     let gtt_headroom = (gtt_budget / 10).max(2 << 30).min(gtt_budget / 6);
@@ -75,20 +80,23 @@ pub(crate) fn apply_streaming_budget(
     }
 }
 
-/// Soft cap on idle streamed arena texture bytes (`clamp(budget / 6, 512 MiB, 2 GiB)`),
-/// tightened to `clamp(budget / 12, 256 MiB, 1 GiB)` under high VRAM pressure (#163).
+/// Soft cap on idle streamed arena texture bytes (`clamp(budget / 6, 512 MiB, 2 GiB)`, raised to
+/// the tier `pool_floor`), tightened to `clamp(budget / 8, 512 MiB, 1792 MiB)` under high VRAM
+/// pressure (#163). The floor does not apply under pressure: real pressure must still evict.
 #[cfg(test)]
 #[inline]
 pub(crate) fn arena_streamed_cap_bytes(vram_budget: u64) -> u64 {
-    arena_streamed_cap_bytes_for(vram_budget, false)
+    arena_streamed_cap_bytes_for(vram_budget, false, crate::streambudget::LEGACY_POOL_FLOOR)
 }
 
+/// INVARIANT (#272): `pool_floor` is `Resolved::pool_floor_bytes` (`>= 512 MiB`, `<= 2 GiB`), so
+/// the result is never below the legacy value and equals it when `pool_floor == 512 MiB`.
 #[inline]
-pub(crate) fn arena_streamed_cap_bytes_for(vram_budget: u64, high_pressure: bool) -> u64 {
+pub(crate) fn arena_streamed_cap_bytes_for(vram_budget: u64, high_pressure: bool, pool_floor: u64) -> u64 {
     if high_pressure {
         (vram_budget / 8).clamp(512 << 20, 1792 << 20)
     } else {
-        (vram_budget / 6).clamp(512 << 20, 2048 << 20)
+        (vram_budget / 6).clamp(512 << 20, 2048 << 20).max(pool_floor)
     }
 }
 
@@ -158,6 +166,7 @@ const EMPTY_BUDGET: umem::Budget = umem::Budget {
     heap_usage: 0,
     held: 0,
     used: 0,
+    budget_ext: false,
 };
 
 fn cached_budget_for(
@@ -218,6 +227,14 @@ impl VulkanBackend {
         Some(cached_budget_for(tm, umem::Kind::Vram, &CACHE))
     }
 
+    /// The streaming-budget setting resolved for this card (`streambudget::resolve`, #272).
+    fn streaming_policy(&self, vram: umem::Budget) -> crate::streambudget::Resolved {
+        crate::streambudget::resolve(
+            crate::streambudget::Setting::from_mb(crate::config_overlay::streaming_budget_mb()),
+            vram.into(),
+        )
+    }
+
     /// How far the card's memory and the PC's (GTT) stand from their lines, in bytes (negative:
     /// under), and the VRAM budget: the D3D12 path's `room`.
     pub(crate) fn over_line(&self) -> Option<(i64, i64, u64)> {
@@ -247,7 +264,9 @@ impl VulkanBackend {
         // Credit all usable free bytes in device-local arena blocks (GTT blocks hold spilled textures).
         let arena_free = self.res.arena.free_where(|ty| self.device_local(ty));
         let (phys_ov, og) = compute_over_line(v.heap_usage, v.heap_budget, g.heap_usage, g.heap_budget, targets, arena_free);
-        let streaming_cap = u64::from(crate::config_overlay::streaming_budget_mb()) << 20;
+        // INVARIANT (#272): `auto` resolves from the real device-local heap (`streambudget::resolve`);
+        // an explicit value resolves to exactly `N << 20` as before.
+        let streaming_cap = self.streaming_policy(v).cap_bytes;
         let (ov, eff_budget) = apply_streaming_budget(phys_ov, v.heap_budget, streamed, streaming_cap);
         Some((ov, og, eff_budget))
     }
@@ -342,7 +361,8 @@ impl VulkanBackend {
         let pct = (budget / 100) as i64;
         let over = ov.max(og);
         let streamed_bytes = self.res.target_bytes.get().2;
-        let streamed_cap = arena_streamed_cap_bytes_for(budget, high_pressure);
+        let pool_floor = self.cached_vram_budget().map_or(crate::streambudget::LEGACY_POOL_FLOOR, |v| self.streaming_policy(v).pool_floor_bytes);
+        let streamed_cap = arena_streamed_cap_bytes_for(budget, high_pressure, pool_floor);
         let over_streamed_cap = streamed_bytes > streamed_cap;
         let sweep_ms = if self.res.room_at.1 && !over_streamed_cap { 250u128 } else { 100u128 };
         if self.res.life.sweep_at.is_some_and(|t| t.elapsed().as_millis() < sweep_ms) {
@@ -622,8 +642,38 @@ mod tests {
     fn high_vram_pressure_tightens_streamed_cap_and_host_ram_floor_zero_never_blocks() {
         assert!(!super::vram_high_pressure(10_000 * MIB, 14_400 * MIB));
         assert!(super::vram_high_pressure(13_742 * MIB, 14_426 * MIB));
-        assert_eq!(super::arena_streamed_cap_bytes_for(14_426 * MIB, true), 1_792 * MIB);
-        assert_eq!(super::arena_streamed_cap_bytes_for(14_426 * MIB, false), 2_048 * MIB);
+        assert_eq!(super::arena_streamed_cap_bytes_for(14_426 * MIB, true, 512 * MIB), 1_792 * MIB);
+        assert_eq!(super::arena_streamed_cap_bytes_for(14_426 * MIB, false, 512 * MIB), 2_048 * MIB);
         assert!(!super::host_ram_below_floor(0));
+    }
+
+    /// INVARIANT (#272): the `auto` pool floor lifts the idle soft cap on small cards, never lowers
+    /// it, never applies under pressure, and leaves cards of 12 GiB and up on the legacy value.
+    #[test]
+    fn auto_pool_floor_lifts_small_card_soft_cap_only() {
+        use crate::streambudget::{resolve, Setting, VramInfo};
+        let cap = |gib: u64, hp: bool, ext: bool| {
+            let v = gib * 1024 * MIB;
+            let info = VramInfo { heap_size: v, heap_budget: v, budget_ext: ext };
+            let floor = resolve(Setting::Auto, info).pool_floor_bytes;
+            (super::arena_streamed_cap_bytes_for(v, hp, floor), super::arena_streamed_cap_bytes(v))
+        };
+        for ext in [true, false] {
+            // (auto, legacy) soft cap in MiB per tier.
+            let mib = |(a, l): (u64, u64)| (a / MIB, l / MIB);
+            assert_eq!(mib(cap(4, false, ext)), (1_800, 682));
+            assert_eq!(mib(cap(6, false, ext)), (1_800, 1_024));
+            assert_eq!(mib(cap(8, false, ext)), (2_048, 1_365));
+            assert_eq!(mib(cap(12, false, ext)), (2_048, 2_048));
+            assert_eq!(mib(cap(16, false, ext)), (2_048, 2_048));
+            // Under pressure the floor is ignored: the tightened legacy cap still evicts.
+            for g in [4, 6, 8, 12, 16] {
+                let v = g * 1024 * MIB;
+                assert_eq!(cap(g, true, ext).0, (v / 8).clamp(512 * MIB, 1_792 * MIB), "{g} GiB under pressure");
+            }
+        }
+        // Explicit setting: floor stays at today's 512 MiB, so the cap is exactly the legacy one.
+        let r = resolve(Setting::Mb(1024), VramInfo { heap_size: 4_096 * MIB, heap_budget: 4_096 * MIB, budget_ext: true });
+        assert_eq!(super::arena_streamed_cap_bytes_for(4_096 * MIB, false, r.pool_floor_bytes), super::arena_streamed_cap_bytes(4_096 * MIB));
     }
 }

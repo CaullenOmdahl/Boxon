@@ -20,6 +20,18 @@ Every tagged release (`v*`) must pass a full benchmark sweep across all four sta
 
 All presets run uncapped (`fps_limit = 0`) on Direct Vulkan (`vkback` + `umem`) with a warmed PSO cache. All presets run Variable Rate Shading `native` (`vrs_mode = native`, `VKB_VRS_MODE`); `off` (force 1x1) is a Custom-profile choice for A/B only.
 
+### `streaming_budget_mb = auto` (#272)
+
+`auto` is the default of every non-Bare preset. It is resolved **at launch from the card's real device-local heap** (`vkback::streambudget`, the heap size, or the `VK_EXT_memory_budget` budget when the extension is present), never from a hard-coded GPU list; the launcher's own VRAM probe does not feed it. A number is an explicit override and behaves exactly as before.
+
+| Device-local VRAM `V` | Idle-texture pool floor | Streamed-bytes cap |
+| :--- | :--- | :--- |
+| below `6200 MiB` (4-6 GB cards) | `min(1800 MiB, V/2)` | none with `VK_EXT_memory_budget`; without it `V` minus the physical-line headroom and RT reserve |
+| `6200 MiB` up to `12 GiB` (8-10 GB cards) | `min(2048 MiB, V/2)` | the same |
+| `12 GiB` and up (reference 16 GB card) | unchanged (the legacy `V/6` soft cap is already at `2048 MiB`) | none |
+
+Never below the legacy `512 MiB` floor. The floor lifts only the idle streamed-texture soft cap (`residency::arena_streamed_cap_bytes_for`); under VRAM pressure the tightened legacy cap still evicts. See Obligation block `#272` in [docs/wiki/obligations.md](wiki/obligations.md).
+
 ## Measurement Protocol
 
 0. **Release-gate runs are not testing runs.** Release numbers come from `tools/bench-scenarios.sh --release`:
