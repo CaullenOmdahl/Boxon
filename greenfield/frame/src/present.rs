@@ -11,6 +11,8 @@
 //!
 //! ```text
 //! u32 version, u32 struct stride the bridge read the planes with
+//! version 2 only: u32 raw length r (<= RAW_MAX), r raw bytes: the title's plane records as read from
+//! the start of the plane array (the layout probe, U-TBD(#216)), then the planes:
 //! per plane:
 //!   u64 token, u32 resource count n, u32 colour space, u32 flags, u32 present bits
 //!   n x u64 resource objects
@@ -27,8 +29,12 @@
 use crate::d3d::Rect;
 use crate::rd::Rd;
 
-/// The blob's version word.
-pub const WIRE_VERSION: u32 = 1;
+/// The blob's version word (2: adds the raw plane-record dump; version 1 blobs still parse, without it).
+pub const WIRE_VERSION: u32 = 2;
+/// The first version, without the raw dump.
+const WIRE_VERSION_1: u32 = 1;
+/// At most this many raw bytes of the title's plane records are carried (`4 x 48`).
+pub const RAW_MAX: u32 = 192;
 /// Present bit: the plane carries source rectangles.
 pub const HAS_SRC_RECTS: u32 = 1;
 /// Present bit: the plane carries destination placement rectangles.
@@ -55,6 +61,9 @@ pub struct PresentPlane {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PresentPlanes {
     pub stride: u32,
+    /// The title's plane records as read from the start of the plane array (at most [`RAW_MAX`]
+    /// bytes; empty for version 1 blobs): the evidence for the stride and field layout (U-TBD(#216)).
+    pub raw: Vec<u8>,
     pub planes: Vec<PresentPlane>,
 }
 
@@ -63,10 +72,22 @@ pub struct PresentPlanes {
 // same bytes (`wire_bytes_are_the_documented_layout`).
 pub fn parse(blob: &[u8]) -> Option<PresentPlanes> {
     let mut a = Rd::new(blob);
-    if a.u32() != WIRE_VERSION {
+    let version = a.u32();
+    if version != WIRE_VERSION && version != WIRE_VERSION_1 {
         return None;
     }
     let stride = a.u32();
+    let mut raw = Vec::new();
+    if version == WIRE_VERSION {
+        let len = a.u32();
+        if len > RAW_MAX || a.over {
+            return None;
+        }
+        raw = (0..len).map(|_| a.u8()).collect();
+        if a.over {
+            return None;
+        }
+    }
     let mut planes = Vec::new();
     while a.rest() > 0 {
         let token = a.u64();
@@ -105,14 +126,21 @@ pub fn parse(blob: &[u8]) -> Option<PresentPlanes> {
             dst_rects,
         });
     }
-    Some(PresentPlanes { stride, planes })
+    Some(PresentPlanes {
+        stride,
+        raw,
+        planes,
+    })
 }
 
 /// Writes `planes` in the wire layout (the bridge's writer does the same; used by tests and tools).
-pub fn encode(stride: u32, planes: &[PresentPlane]) -> Vec<u8> {
+pub fn encode(stride: u32, raw: &[u8], planes: &[PresentPlane]) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&WIRE_VERSION.to_le_bytes());
     out.extend_from_slice(&stride.to_le_bytes());
+    let raw = &raw[..raw.len().min(RAW_MAX as usize)];
+    out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+    out.extend_from_slice(raw);
     for p in planes {
         let n = p.resources.len().min(MAX_PLANE_RESOURCES as usize);
         let src = p.src_rects.as_ref().filter(|r| r.len() >= n);
@@ -178,7 +206,7 @@ mod tests {
     #[test]
     fn plane_rects_and_modes_round_trip() {
         let (stride, planes) = fixture();
-        let blob = encode(stride, &planes);
+        let blob = encode(stride, &[], &planes);
         let back = parse(&blob).expect("decodes");
         assert_eq!(back.stride, 48);
         assert_eq!(back.planes, planes);
@@ -192,19 +220,20 @@ mod tests {
     #[test]
     fn truncated_or_unknown_blobs_are_refused() {
         let (stride, planes) = fixture();
-        let blob = encode(stride, &planes);
+        let blob = encode(stride, &[], &planes);
         assert!(parse(&blob[..blob.len() - 1]).is_none());
-        let mut v2 = blob.clone();
-        v2[0] = 2;
-        assert!(parse(&v2).is_none());
+        let mut v3 = blob.clone();
+        v3[0] = 3;
+        assert!(parse(&v3).is_none());
         let mut many = encode(
             stride,
+            &[],
             &[PresentPlane {
                 resources: vec![1],
                 ..Default::default()
             }],
         );
-        many[16..20].copy_from_slice(&(MAX_PLANE_RESOURCES + 1).to_le_bytes());
+        many[20..24].copy_from_slice(&(MAX_PLANE_RESOURCES + 1).to_le_bytes());
         assert!(
             parse(&many).is_none(),
             "an absurd resource count is refused"
@@ -227,9 +256,9 @@ mod tests {
             }]),
             dst_rects: None,
         };
-        let b = encode(48, &[p]);
+        let b = encode(48, &[], &[p]);
         let mut want = Vec::new();
-        for w in [1u32, 48] {
+        for w in [2u32, 48, 0] {
             want.extend_from_slice(&w.to_le_bytes());
         }
         want.extend_from_slice(&7u64.to_le_bytes());
@@ -241,5 +270,39 @@ mod tests {
             want.extend_from_slice(&w.to_le_bytes());
         }
         assert_eq!(b, want);
+    }
+
+    /// Version 2 carries the title's raw plane records (the layout probe, U-TBD(#216)); version 1
+    /// blobs (no raw section) still parse, and an oversized or truncated raw section is refused.
+    #[test]
+    fn raw_plane_records_round_trip_and_version_1_still_parses() {
+        let (stride, planes) = fixture();
+        let raw: Vec<u8> = (0..96u8).collect();
+        let back = parse(&encode(stride, &raw, &planes)).expect("decodes");
+        assert_eq!(
+            (back.raw.as_slice(), &back.planes),
+            (raw.as_slice(), &planes)
+        );
+        // Version 1: the same planes without the length word and the raw bytes.
+        let v2 = encode(stride, &[], &planes);
+        let mut v1 = v2[..8].to_vec();
+        v1[0] = 1;
+        v1.extend_from_slice(&v2[12..]);
+        let old = parse(&v1).expect("a version 1 blob parses");
+        assert_eq!((old.raw.len(), &old.planes), (0, &planes));
+        // Longer than RAW_MAX is clamped by the writer and refused by the reader.
+        let long = vec![7u8; RAW_MAX as usize + 40];
+        assert_eq!(
+            parse(&encode(stride, &long, &[])).unwrap().raw.len(),
+            RAW_MAX as usize
+        );
+        let mut bad = encode(stride, &[], &[]);
+        bad[8..12].copy_from_slice(&(RAW_MAX + 1).to_le_bytes());
+        bad.extend(std::iter::repeat_n(0u8, RAW_MAX as usize + 1));
+        assert!(parse(&bad).is_none());
+        // A raw length past the end of the blob is refused.
+        let mut cut = encode(stride, &raw, &[]);
+        cut.truncate(cut.len() - 1);
+        assert!(parse(&cut).is_none());
     }
 }
