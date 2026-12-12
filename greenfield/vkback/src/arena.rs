@@ -2,9 +2,9 @@
 //! not per image. The title places thousands of textures anew a second during the intro, and an
 //! allocation each was most of an image's creation (tex-r10).
 //!
-//! Placement inside a block is the first free range by address that holds the piece (`take_fit`). Every
-//! take also reports the alignment padding (`gap`) in front of the piece; `PadStats` / `Arena::pad_report`
-//! count it for `mem_report` (`#273`) without steering the placement. Threading: `Arena` and its blocks
+//! Placement inside a block is the least padded of the first fitting free ranges by address (`take_fit`,
+//! bounded window). Every take also reports the alignment padding (`gap`) in front of the piece;
+//! `PadStats` / `Arena::pad_report` count it for `mem_report` (`#273`). Threading: `Arena` and its blocks
 //! are the renderer's; thread `vkback-arena` only calls `vkAllocateMemory` for blocks made ahead.
 use ash::vk;
 use std::collections::BTreeMap;
@@ -123,7 +123,8 @@ impl Block {
 // first fit scanned blocks that could not hold it: 13 us of an image's 44 us in stream-in runs,
 // ~800 ms per 45 s on the renderer (image-create m1). Now each block counts its free ranges by
 // length (largest in O(log n)) and the first fit skips blocks whose largest range is too short. The
-// placement is the same first fit by address (boxon-gpu-vk pool.rs `Ranges::take`). It was the A/B switch
+// placement was the same first fit by address (boxon-gpu-vk pool.rs `Ranges::take`), now the least
+// padded of a bounded window of fits (`take_fit`, `#273`). It was the A/B switch
 // `VKB_ARENA_SIZES`, removed in the merge (rule 28; image-create ABBA: arena + bind 180-222 against
 // 927-970 ms per 45 s of stream-in, learnings image-create.md).
 
@@ -402,8 +403,17 @@ pub enum Got {
     Wait(u64),
 }
 
-/// First fit in `free` for `size` bytes at `align`; the offset, taken out of `free` (and its length
-/// out of `sizes`, the remainders' in).
+/// Fitting free ranges `take_fit` weighs before it settles for the least padded one (`#273`).
+const FIT_CANDIDATES: usize = 16;
+
+/// Free ranges `take_fit` looks at past the first fit, fitting or not (`#273`): the window ends here even
+/// when fewer than [`FIT_CANDIDATES`] fits were seen, so one early padded fit followed by thousands of
+/// ranges that do not hold the piece costs `1 + FIT_WINDOW` visits, not the whole free list.
+const FIT_WINDOW: usize = 64;
+
+/// [`take_fit`]'s placement (the least padded fit of a bounded window, not the first fit by address) in
+/// `free` for `size` bytes at `align`; the offset, taken out of `free`. Besides the arena blocks,
+/// `exact.rs` places its homes with it (256 B aligned), so they follow the same rule (`#273`).
 pub fn take(free: &mut BTreeMap<u64, u64>, size: u64, align: u64) -> Option<u64> {
     take_fit(free, &mut None, size, align).map(|(off, _)| off)
 }
@@ -413,15 +423,57 @@ pub fn take_counted(free: &mut BTreeMap<u64, u64>, sizes: &mut Option<&mut BTree
     take_fit(free, sizes, size, align).map(|(off, _)| off)
 }
 
-/// First fit by address (placement unchanged by `#273`): takes `size` bytes at `align` out of `free` (and
-/// its length out of `sizes`, the remainders' in) and returns `(offset, gap)`: the offset and the alignment
-/// padding in front of it, which goes back into `free` as a hole of its own (no byte is lost, a later
-/// smaller piece fills it). `gap` is what the padding telemetry (`PadStats`) counts.
+/// The placement `take_fit` takes: `(range start, range length, gap, ranges visited)`.
 ///
-/// // INVARIANT (#273): the placement is the first free range by address that holds the piece, exactly as
-/// // before the telemetry: `offset` is a multiple of `align`, `[offset, offset + size)` is removed from
-/// // `free` and nothing else is, the padding (`gap`) stays in `free`. The telemetry only observes the
-/// // placement, it never steers it. `arena::tests::padding_*_273` pin all of it against a reference first fit.
+/// Walks `free` by address up to the first range that holds `size` bytes at `align` (the first fit, the
+/// same walk as before `#273`), then keeps weighing for at most [`FIT_CANDIDATES`] fits in all and at
+/// most [`FIT_WINDOW`] further ranges (fitting or not). The fit with the smallest `gap` wins, the lowest
+/// address on a tie; a gap-free fit ends the scan at once.
+///
+/// // INVARIANT (#273): the walk to the first fit is the first fit's own and the window after it is
+/// // bounded by `FIT_WINDOW`, so the scan visits at most `first fit's index + 1 + FIT_WINDOW` ranges
+/// // (an unbounded "16 fits" loop walked the whole free list when no second fit existed: ~5.7 us
+/// // against ~7 ns per take on 4001 ranges, release). It answers `Some` exactly when the first fit
+/// // does, and never pads more than it. `arena::tests::padding_scan_is_bounded_273` pins the bound.
+fn pick_fit(free: &BTreeMap<u64, u64>, size: u64, align: u64) -> Option<(u64, u64, u64, usize)> {
+    // (range start, range length, gap)
+    let mut best: Option<(u64, u64, u64)> = None;
+    let (mut seen, mut visited, mut past_first) = (0usize, 0usize, 0usize);
+    for (&s, &l) in free.iter() {
+        visited += 1;
+        if best.is_some() {
+            past_first += 1;
+        }
+        let at = s.next_multiple_of(align);
+        if at + size <= s + l {
+            let gap = at - s;
+            if best.is_none_or(|b| gap < b.2) {
+                best = Some((s, l, gap));
+            }
+            seen += 1;
+            if gap == 0 || seen >= FIT_CANDIDATES {
+                break;
+            }
+        }
+        if past_first >= FIT_WINDOW {
+            break;
+        }
+    }
+    best.map(|(s, l, gap)| (s, l, gap, visited))
+}
+
+/// Takes `size` bytes at `align` out of `free` (and its length out of `sizes`, the remainders' in) and
+/// returns `(offset, gap)`: the offset and the alignment padding in front of it, which goes back into
+/// `free` as a hole of its own (no byte is lost, a later smaller piece fills it).
+///
+/// Placement: [`pick_fit`], the least padded fit of a bounded window after the first fit. Before `#273`
+/// this was the first fit by address, which put a 64 KiB aligned piece 60 KiB into a range that a few
+/// ranges later held it with no gap, cutting every such range into a hole and a rest.
+///
+/// // INVARIANT (#273): returns `Some` exactly when some free range holds `size` bytes at `align` (the
+/// // same answer as the first fit, so `Arena::has_ready_fit` and `take_ready` agree), `offset` is a
+/// // multiple of `align`, `[offset, offset + size)` is removed from `free` and nothing else is, the
+/// // padding (`gap`) stays in `free`. `arena::tests::padding_*_273` pin all four.
 pub fn take_fit(
     free: &mut BTreeMap<u64, u64>,
     sizes: &mut Option<&mut BTreeMap<u64, u32>>,
@@ -429,11 +481,8 @@ pub fn take_fit(
     align: u64,
 ) -> Option<(u64, u64)> {
     let align = align.max(1);
-    let (start, len, at) = free.iter().find_map(|(&s, &l)| {
-        let at = s.next_multiple_of(align);
-        (at + size <= s + l).then_some((s, l, at))
-    })?;
-    let gap = at - start;
+    let (start, len, gap, _) = pick_fit(free, size, align)?;
+    let at = start + gap;
     free.remove(&start);
     size_sub(sizes, len);
     if at > start {
@@ -1884,22 +1933,17 @@ mod tests {
         assert_eq!(a.blocks[0].free.get(&0), Some(&MIB));
     }
 
-    /// The placement is the first fit by address, padding included: the 64 KiB piece goes 60 KiB into the
-    /// first range even though the next one holds it gap-free (what the telemetry reports, not steers).
+    /// The least padded fit wins over the first one by address, and the first fit's own answer is never worse.
     #[test]
-    fn padding_telemetry_keeps_the_first_fit_273() {
+    fn padding_prefers_the_gap_free_fit_over_the_first_fit_273() {
         let free0 = BTreeMap::from([(4096u64, 200_000u64), (262_144, 100_000)]);
         let (mut old, mut new) = (free0.clone(), free0);
         assert_eq!(first_fit_273(&mut old, 65536, 65536), Some((65536, 61440)));
         assert_eq!(
             take_fit(&mut new, &mut None, 65536, 65536),
-            Some((65536, 61440))
+            Some((262_144, 0))
         );
-        assert_eq!(
-            new, old,
-            "same remaining ranges, the gap stays free as a hole"
-        );
-        // Gapped fits only: the lowest address, whatever its gap.
+        // Nothing but gapped fits: the smaller gap, the lower address on a tie.
         let mut f = BTreeMap::from([
             (1000u64, 100_000u64),
             (70_000, 100_000),
@@ -1910,15 +1954,36 @@ mod tests {
         // The padding goes back as a hole; the remainder after the piece too.
         assert_eq!(f.get(&1000), Some(&3096));
         assert_eq!(f.get(&(4096 + 4096)), Some(&(100_000 - 3096 - 4096)));
-        // No fit, no answer, nothing changes.
-        let mut g = BTreeMap::from([(0u64, 4095u64)]);
-        assert_eq!(take_fit(&mut g, &mut None, 4096, 4096), None);
-        assert_eq!(g, BTreeMap::from([(0u64, 4095u64)]));
     }
 
-    /// Property: over random free lists, sizes and power-of-two alignments, `take_fit` is the reference first
-    /// fit (same answer, same offset, same gap, same remaining ranges), hands out an aligned piece inside one
-    /// free range, removes only that piece, and keeps the counted lengths and joins consistent.
+    /// The scan weighs exactly `FIT_CANDIDATES` fits: the least padded of them wins even when a gap-free fit
+    /// lies one range further, and a gap-free fit among them is taken (`#273`).
+    #[test]
+    fn padding_weighs_at_most_fit_candidates_fits_273() {
+        // Fits whose gap shrinks with the address, then a gap-free one as fit number `FIT_CANDIDATES + 1`.
+        let gapped = |n: u64| {
+            (0..n)
+                .map(|i| (i * MIB + 16 * (i + 1), 65536))
+                .collect::<BTreeMap<u64, u64>>()
+        };
+        let k = FIT_CANDIDATES as u64;
+        let mut f = gapped(k);
+        f.insert(k * MIB, 65536);
+        let last = (k - 1) * MIB;
+        assert_eq!(
+            take_fit(&mut f, &mut None, 4096, 4096),
+            Some((last + 4096, 4096 - 16 * k)),
+            "the 17th fit is not weighed"
+        );
+        // The gap-free fit as the last weighed candidate wins.
+        let mut f = gapped(k - 1);
+        f.insert(last, 65536);
+        assert_eq!(take_fit(&mut f, &mut None, 4096, 4096), Some((last, 0)));
+    }
+
+    /// Property: over random free lists, sizes and power-of-two alignments, `take_fit` answers exactly when
+    /// the first fit does, never pads more than it, hands out an aligned piece inside one free range,
+    /// removes only that piece, and keeps the counted lengths and joins consistent.
     #[test]
     fn padding_never_breaks_alignment_or_overlap_273() {
         for seed in 1..=64u64 {
@@ -1936,15 +2001,13 @@ mod tests {
                     let want = first_fit_273(&mut probe, size, align);
                     let got = take_fit(&mut f, &mut Some(&mut z), size, align);
                     assert_eq!(
-                        got, want,
-                        "placement and gap are the first fit's (seed {seed})"
+                        got.is_some(),
+                        want.is_some(),
+                        "same answer as the first fit (seed {seed})"
                     );
-                    assert_eq!(
-                        f, probe,
-                        "same remaining ranges as the first fit (seed {seed})"
-                    );
-                    if let Some((at, gap)) = got {
+                    if let (Some((at, gap)), Some((_, first_gap))) = (got, want) {
                         assert_eq!(at % align, 0, "aligned (seed {seed})");
+                        assert!(gap <= first_gap, "never more padding than the first fit");
                         let (&s, &l) = before.range(..=at).next_back().unwrap();
                         assert!(s <= at && at + size <= s + l, "inside one free range");
                         assert_eq!(at - s, gap, "gap is the distance from the range start");
@@ -2065,21 +2128,111 @@ mod tests {
         (st, dust.len() as u64, dust.iter().sum())
     }
 
-    /// The counters on a long synthetic stream: pinned numbers of the first fit (our own generator, no title
-    /// data), including the dust a block ends with. They guard the telemetry and the unchanged placement.
+    /// The reduction, in numbers: the least padded fit emits a fraction of the first fit's padding on the
+    /// same stream, and leaves no more dust.
     #[test]
-    fn padding_on_a_small_texture_mix_273() {
-        let (st, dust, dust_b) = padding_mix_273(|f, s, a| take_fit(f, &mut None, s, a));
-        let (reference, ref_dust, ref_dust_b) = padding_mix_273(first_fit_273);
+    fn padding_drops_on_a_small_texture_mix_273() {
+        let (old, old_dust, old_dust_b) = padding_mix_273(first_fit_273);
+        let (new, new_dust, new_dust_b) = padding_mix_273(|f, s, a| take_fit(f, &mut None, s, a));
+        // Same stream, same takes and bytes asked; only where the pieces land differs.
+        assert_eq!((old.takes, old.requested), (100_113, 21_187_144_192));
+        assert_eq!((new.takes, new.requested), (old.takes, old.requested));
+        // 104.5 MiB of alignment padding emitted by the first fit (0.517% of the bytes asked, 7794 padded
+        // takes), 11.75 MiB by the least padded fit (0.058%, 423 padded takes): -88.8%.
+        assert_eq!((old.gap, old.padded_takes), (109_615_616, 7794));
+        assert_eq!((new.gap, new.padded_takes), (12_325_376, 423));
+        assert_eq!(new.class_gap, [0, 111_104, 12_214_272, 0]);
+        assert!(new.gap * 8 < old.gap, "at least 8x less padding");
+        // The dust a block ends with (free ranges < 4 KiB) does not grow.
+        assert_eq!((old_dust, old_dust_b), (14, 13_568));
+        assert_eq!((new_dust, new_dust_b), (10, 13_568));
+    }
+
+    /// The scan is bounded (`#273`): with one early padded fit and thousands of ranges that do not hold the
+    /// piece it visits `first fit's index + 1 + FIT_WINDOW` ranges, not the free list; a gap-free fit inside the
+    /// window is found, one beyond it is not weighed, and `None` costs the first fit's own full walk.
+    #[test]
+    fn padding_scan_is_bounded_273() {
+        // Range 1000 holds a 4 KiB piece at 4 KiB with a gap of 3096 B; 4000 ranges of 100 B follow, and
+        // optionally a 4 KiB-aligned 8 KiB range (a gap-free fit) among them at index `gap_free_at`.
+        let pathological = |gap_free_at: Option<u64>| {
+            let mut f = BTreeMap::from([(1000u64, 100_000u64)]);
+            for i in 0..4000u64 {
+                f.insert(1_000_000 + i * 1000, 100);
+            }
+            if let Some(i) = gap_free_at {
+                f.remove(&(1_000_000 + i * 1000));
+                f.insert((1_000_000 + i * 1000).next_multiple_of(4096), 8192);
+            }
+            f
+        };
+        let mut f = pathological(None);
+        assert_eq!(f.len(), 4001);
+        let (start, _, gap, visited) = pick_fit(&f, 4096, 4096).unwrap();
+        assert_eq!((start, gap), (1000, 3096));
         assert_eq!(
-            (st, dust, dust_b),
-            (reference, ref_dust, ref_dust_b),
-            "telemetry placement is the first fit"
+            visited,
+            1 + FIT_WINDOW,
+            "one padded fit, then the window, not 4001 ranges"
         );
-        assert_eq!((st.takes, st.requested), (100_113, 21_187_144_192));
-        // 104.5 MiB of alignment padding emitted (0.517% of the bytes asked, 7794 padded takes); it went back
-        // to the free ranges as holes, the physical waste is only the dust below.
-        assert_eq!((st.gap, st.padded_takes), (109_615_616, 7794));
-        assert_eq!((dust, dust_b), (14, 13_568));
+        assert_eq!(
+            take_fit(&mut f, &mut None, 4096, 4096),
+            Some((4096, 3096)),
+            "the piece the first fit takes"
+        );
+
+        // A gap-free fit inside the window is weighed and wins ...
+        let near = pathological(Some(10));
+        let (s, _, gap, visited) = pick_fit(&near, 4096, 4096).unwrap();
+        assert_eq!((gap, s % 4096), (0, 0));
+        let at = near.keys().position(|&k| k == s).unwrap();
+        assert_eq!(visited, at + 1, "a gap-free fit ends the scan at once");
+        assert!(visited < 1 + FIT_WINDOW);
+        // ... one past it is not, and the cost does not grow with its distance.
+        let far = pathological(Some(3000));
+        let (s, _, gap, visited) = pick_fit(&far, 4096, 4096).unwrap();
+        assert_eq!((s, gap, visited), (1000, 3096, 1 + FIT_WINDOW));
+
+        // No fit: the first fit's own walk of the whole list, nothing more to bound.
+        assert_eq!(pick_fit(&pathological(None), 1 << 30, 4096), None);
+        let mut none = pathological(None);
+        assert_eq!(take_fit(&mut none, &mut None, 1 << 30, 4096), None);
+        assert_eq!(none, pathological(None), "no fit changes nothing");
+
+        // Random fragmented free lists: same answer as the first fit, never more padding, bounded visits.
+        let mut x = 0xDEAD_BEEFu64;
+        for _ in 0..300 {
+            let mut f = BTreeMap::new();
+            let mut at = 0u64;
+            for _ in 0..2000 {
+                at += 1 + lcg_273(&mut x) % 20_000;
+                let len = 1 + lcg_273(&mut x) % 30_000;
+                f.insert(at, len);
+                at += len;
+            }
+            let size = 1 + lcg_273(&mut x) % 60_000;
+            let align = 1u64 << (lcg_273(&mut x) % 17);
+            let first = f
+                .iter()
+                .position(|(&s, &l)| s.next_multiple_of(align) + size <= s + l);
+            let got = pick_fit(&f, size, align);
+            assert_eq!(
+                got.is_some(),
+                first.is_some(),
+                "Some exactly when the first fit is"
+            );
+            if let (Some((s, _, gap, visited)), Some(i)) = (got, first) {
+                assert_eq!((s + gap) % align, 0);
+                let (&fs, _) = f.iter().nth(i).unwrap();
+                assert!(
+                    gap <= fs.next_multiple_of(align) - fs,
+                    "never more padding than the first fit"
+                );
+                assert!(
+                    visited <= i + 1 + FIT_WINDOW,
+                    "{visited} visits, first fit at {i}"
+                );
+            }
+        }
     }
 }
