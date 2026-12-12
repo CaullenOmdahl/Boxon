@@ -366,6 +366,33 @@ fn unwind_entries_are_indirect_and_relative_to_the_parent_s_base() {
     );
 }
 
+/// Two images and their arenas: an arena must lie in exactly one table's range.
+#[test]
+fn an_arena_is_placed_where_one_table_alone_holds_it() {
+    let mb = 1 << 20;
+    // Image A at 0x1_4000_0000 (16 MiB), its arena right above.
+    let a = (0x1_4000_0000usize, 0x1_4100_0000usize, 0x1_4100_0000 + mb);
+    assert!(arena_is_unambiguous(a.0, a.1, mb, &[]));
+    // Image B right above A's arena: its arena above it is fine.
+    assert!(arena_is_unambiguous(0x1_4200_0000, 0x1_4300_0000, mb, &[a]));
+    // Image B between A and A's arena: B's range would hold A's arena.
+    assert!(!arena_is_unambiguous(
+        0x1_4080_0000,
+        0x1_4200_0000,
+        mb,
+        &[a]
+    ));
+    // An arena inside A's range (below A's arena) for an image below A.
+    assert!(!arena_is_unambiguous(
+        0x1_3000_0000,
+        0x1_4050_0000,
+        mb,
+        &[a]
+    ));
+    // Below A altogether, for an image below A.
+    assert!(arena_is_unambiguous(0x1_3000_0000, 0x1_3100_0000, mb, &[a]));
+}
+
 #[test]
 fn the_threshold_comes_from_the_switch_and_is_never_on_with_sse4a() {
     assert_eq!(threshold_from(None, false), 0);
