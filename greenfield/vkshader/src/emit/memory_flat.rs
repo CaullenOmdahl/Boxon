@@ -1,7 +1,9 @@
 //! Loads of title memory by address that share one view over the title window.
 //!
 //! [`Lower::memory`] picks a view over the title window by an address's 2 GiB slice (a heap handle
-//! with each lane's own index). Console code reads a node's fields with a run of
+//! with each lane's own index; [`Lower::memory_read`], which reads go through, first asks the host wave
+//! for one slice under `BOXON_SHADER_OPT` bit 512, `opt::SLICE`, #228, and reads through one uniform
+//! handle where every lane that runs agrees). Console code reads a node's fields with a run of
 //! `global_load_dword* v, v[a:a+1], off offset:N` from one register pair; one handle per load gave
 //! each its own waterfall loop on RADV (f22a76fc, the frame's costliest ray walker: 376 loops,
 //! gpu-time.md "Title memory by address"). Here a run anchors one view at its minimum-offset load
@@ -169,19 +171,31 @@ impl<'a> Lower<'a> {
         };
         let base_off = parts.iter().map(|&(off, _)| off).min().unwrap_or(0);
         let (lo0, hi0) = self.address_plus(lo, hi, base_off);
-        let (h, byte) = self.memory(lo0, hi0, guard, false);
         self.memory_shared += parts.len() as u32 - 1;
+        // Every part of the run through the anchor's view, in each arm of the read.
+        // INVARIANT (#228): the loads are made inside `memory_read`'s arms, not after it from a
+        // handle it returns (dxil-spirv aborts on a phi of handles), and `load` takes `l.cur`.
+        let flat = self.memory_read(lo0, hi0, guard, &mut |l, h, byte| {
+            let mut dwords = Vec::new();
+            for &(off, n) in parts {
+                let delta = i64::from(off) - i64::from(base_off);
+                let byte = if delta == 0 {
+                    byte
+                } else {
+                    let d = l.s.m.i32(delta as u32);
+                    l.s.m.bin(l.cur, Bin::Add, byte, d)
+                };
+                dwords.extend(load(l, h, byte, n));
+            }
+            dwords
+        });
+        let mut at = 0;
         let mut words = Vec::with_capacity(parts.len());
         let mut need_fixup = Vec::new();
         for (k, &(off, n)) in parts.iter().enumerate() {
             let delta = i64::from(off) - i64::from(base_off);
-            let byte = if delta == 0 {
-                byte
-            } else {
-                let d = self.s.m.i32(delta as u32);
-                self.s.m.bin(self.cur, Bin::Add, byte, d)
-            };
-            words.push(load(self, h, byte, n));
+            words.push(flat[at..at + usize::from(n)].to_vec());
+            at += usize::from(n);
             if !fits_in_flat_view_tail(delta, n) {
                 need_fixup.push((k, off, n));
             }
@@ -195,8 +209,7 @@ impl<'a> Lower<'a> {
             let delta = i64::from(off) - i64::from(base_off);
             if delta >= (1i64 << FLAT_SLICE_BITS) {
                 let (lo_k, hi_k) = self.address_plus(lo, hi, off);
-                let (h_k, byte_k) = self.memory(lo_k, hi_k, guard, false);
-                words[k] = load(self, h_k, byte_k, n);
+                words[k] = self.memory_read(lo_k, hi_k, guard, &mut |l, h, byte| load(l, h, byte, n));
                 continue;
             }
             // Off the anchor part's slice: within + delta is 2 GiB or more.
@@ -207,8 +220,7 @@ impl<'a> Lower<'a> {
             let off_page = self.s.m.cmp(c, pred::IUGE, at, slice);
             let fix = self.begin_guarded(Some(off_page));
             let (lo_k, hi_k) = self.address_plus(lo, hi, off);
-            let (h_k, byte_k) = self.memory(lo_k, hi_k, guard, false);
-            let own = load(self, h_k, byte_k, n);
+            let own = self.memory_read(lo_k, hi_k, guard, &mut |l, h, byte| load(l, h, byte, n));
             let pairs: Vec<(V, V)> = own.into_iter().zip(words[k].iter().copied()).collect();
             words[k] = self.end_guarded(fix, &pairs);
         }

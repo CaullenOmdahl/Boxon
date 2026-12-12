@@ -313,10 +313,18 @@ pub fn builder_bounds() -> bool {
 ///   256 a lane condition built from its AND or OR parts, oldest first, so
 ///   guards under one condition share its mask (`63`: every pass but this
 ///   and 64).
+///   512 a lookup of title memory by address takes one uniform view handle
+///   (no waterfall loop) where every lane that runs it is in the same 2 GiB
+///   slice, and the per-lane handle otherwise (`opt::SLICE`; not on unless
+///   asked: `831` is the default and it, #228).
 ///
 /// Part of the translation: the shader cache keys on it (`boxon-gpu-vk`'s
 /// does).
 pub fn shader_opt() -> u32 {
+    #[cfg(test)]
+    if let Some(passes) = SHADER_OPT_HERE.get() {
+        return passes;
+    }
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| parse_shader_opt(crate::env_var("BOXON_SHADER_OPT").ok().as_deref()))
 }
@@ -409,6 +417,13 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.push(u8::from(rayquery::hw_rt_lift_enabled()));
     out.push(u8::from(bitcode::pairs::enabled()));
     out
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Per-thread override for [`shader_opt`] in unit tests.
+    pub(crate) static SHADER_OPT_HERE: std::cell::Cell<Option<u32>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// `BOXON_SHADER_OPT`'s value; every pass when it is unset or
@@ -1351,7 +1366,8 @@ mod tests {
         assert_eq!(parse_shader_opt(Some("0")), 0);
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
-        assert_eq!(parse_shader_opt(Some("383")), all);
+        assert_eq!(parse_shader_opt(Some("895")), all);
+        assert_eq!(parse_shader_opt(Some("831")), usual | super::bitcode::opt::SLICE);
         // INVARIANT (#165, #261): `EXTRA` is reachable only when its bit is asked.
         let extra = super::bitcode::opt::EXTRA;
         assert_eq!(usual & extra, 0);

@@ -1,6 +1,23 @@
 //! Flat global memory, SMEM, constant code-table loads, and descriptor sizing checks.
+//!
+//! Title memory by address (`memory`, `memory_read`): the view of a lane's 2 GiB slice. Reads go
+//! through `memory_read`, which under `BOXON_SHADER_OPT` bit 512 (`opt::SLICE`, #228) asks the host
+//! wave for one slice and reads through one uniform view (no waterfall loop) where every lane that
+//! runs agrees, else through the per-lane view. Runs on the lowering thread of one shader; the
+//! wave operations are the host wave's own (compute only).
 
 use super::*;
+
+/// The view of one slice of title memory ([`Lower::memory_slot`]): the heap index of the
+/// slice's view (`base + slice`), the slice (clamped to the null view), the heap index of
+/// slice 0, and the view's `heap_handle` properties.
+#[derive(Clone, Copy)]
+struct Slot {
+    index: V,
+    slice: V,
+    base: V,
+    props: (u32, u32),
+}
 
 impl<'a> Lower<'a> {
     /// The dword of the program's code at byte `byte` (a constant table
@@ -328,8 +345,30 @@ impl<'a> Lower<'a> {
     /// address a caller sent past the window on purpose). `store` picks the
     /// writable binding; no page is closed to stores (flatimpl dropped the t254
     /// directory, its u253 notes and the bounded-stores guard, user decision
-    /// 2026-11-29). Goes on in another block.
+    /// 2026-11-29). The handle is made in the current block, for every lane
+    /// (`NonUniform`); [`Self::memory_read`] reads through a uniform one where it can.
     pub(super) fn memory(&mut self, lo: V, hi: V, _guard: Option<V>, store: bool) -> (V, V) {
+        let c = self.cur;
+        let slot = self.memory_slot(lo, hi, store);
+        let h = self.s.heap_handle(c, slot.index, false, true, slot.props);
+        let byte = self.memory_byte(lo);
+        (h, byte)
+    }
+
+    /// The byte of address `lo` in its slice's view.
+    fn memory_byte(&mut self, lo: V) -> V {
+        use super::shader::FLAT_SLICE_BITS;
+        let c = self.cur;
+        let within = self.s.m.i32((1 << FLAT_SLICE_BITS) - 1);
+        // INVARIANT (#196): Out-of-bounds addresses clamp to `FLAT_VIEWS` (null view) in
+        // `memory_slot`; do not emit per-access inline `FLAT_PAST` atomic/store diamonds here,
+        // which bloat RADV ISA by 2-3x and halve wave occupancy.
+        self.s.m.bin(c, Bin::And, lo, within)
+    }
+
+    /// The view of the slice holding address `lo`, `hi`: its [`Slot`]. Sets
+    /// [`Self::page_there`]. Counts the lookup.
+    fn memory_slot(&mut self, lo: V, hi: V, store: bool) -> Slot {
         use super::shader::{FLAT_SLICE_BITS, FLAT_VIEWS, TITLE_ADDRESS_BITS, USER_MEMORY_BASE};
         let c = self.cur;
         let i32t = self.s.t.i32;
@@ -358,13 +397,95 @@ impl<'a> Lower<'a> {
         let uav = if read_only { 0 } else { 0x1000 | coherent };
         self.memory_lookups += 1;
         self.memory_read_handles += u32::from(read_only);
-        let h = self.s.heap_handle(c, slot, false, true, (11 | uav, 0));
-        let within = k(self, (1 << FLAT_SLICE_BITS) - 1);
-        let byte = self.s.m.bin(c, Bin::And, lo, within);
-        // INVARIANT (#196): Out-of-bounds addresses clamp to `FLAT_VIEWS` (null view) above; do not
-        // emit per-access inline `FLAT_PAST` atomic/store diamonds here, which bloat RADV ISA by
-        // 2-3x and halve wave occupancy.
-        (h, byte)
+        Slot { index: slot, slice, base, props: (11 | uav, 0) }
+    }
+
+    /// Whether a read of title memory by address asks the host wave for one slice first
+    /// (`opt::SLICE` of `BOXON_SHADER_OPT`): in compute, where the lanes of a wave are the
+    /// console's.
+    fn uniform_slice_lookup(&self) -> bool {
+        super::shader_opt() & super::bitcode::opt::SLICE != 0
+            && self.s.threads.is_some()
+            && self.s.mesh.is_none()
+    }
+
+    /// A read of title memory at the 40-bit address `lo`, `hi` (as [`Self::memory`]: the view of
+    /// its slice and the byte in it, [`Self::page_there`]): `read(self, handle, byte)` emits the
+    /// loads and gives their dwords, which come back (a phi of them where there are two arms).
+    /// `guard`: the lanes that run, as `memory`'s.
+    ///
+    /// With `opt::SLICE` the host wave is asked whether every lane that runs holds the first
+    /// lane's slice (`waveReadLaneFirst`, `waveAllTrue`). If so `read` runs on a handle made
+    /// from the first lane's index without `NonUniform` (the driver loads one descriptor into
+    /// scalar registers: no waterfall loop); if not, on the per-lane handle `memory` makes. The
+    /// view of a slice is the same bytes through either, so each lane reads what it read.
+    /// Goes on in another block (the join).
+    ///
+    /// INVARIANT (#228): the read is made in each arm and its dwords joined, never the *handle*:
+    /// dxil-spirv aborts on a phi (or select) of resource handles (`get_type_id` of the handle
+    /// struct in `emit_phi_instruction`), and a handle that is not made in the block that reads
+    /// it would lose the `NonUniform` decoration's meaning. The uniform arm's index is
+    /// `waveReadLaneFirst` of the *clamped* slice; a lane that does not run (`guard` false)
+    /// never sends the wave to the per-lane arm, and every running lane then holds the index.
+    /// A wave with no running lane takes the uniform arm on an index `heap_handle` clamps.
+    pub(super) fn memory_read(
+        &mut self,
+        lo: V,
+        hi: V,
+        guard: Option<V>,
+        read: &mut dyn FnMut(&mut Self, V, V) -> Vec<V>,
+    ) -> Vec<V> {
+        let c = self.cur;
+        let slot = self.memory_slot(lo, hi, false);
+        let Slot { index, slice, base, props } = slot;
+        if !self.uniform_slice_lookup() {
+            let h = self.s.heap_handle(c, index, false, true, props);
+            let byte = self.memory_byte(lo);
+            return read(self, h, byte);
+        }
+        let (i32t, i1t) = (self.s.t.i32, self.s.t.i1);
+        let byte = self.memory_byte(lo);
+        self.s.flags |= flags::WAVE_OPS;
+        let first = self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[slice]);
+        let same = self.s.m.cmp(c, pred::EQ, slice, first);
+        let same = match guard {
+            Some(g) => {
+                let yes = self.s.m.bool(true);
+                let off = self.s.m.bin(c, Bin::Xor, g, yes);
+                self.s.m.bin(c, Bin::Or, same, off)
+            }
+            None => same,
+        };
+        let all = self.s.op(c, "waveAllTrue", Attr::NoUnwind, i1t, 114, &[same]);
+        let (one, per_lane, join) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(c, Term::CondBr(all, one, per_lane));
+        self.cur = one;
+        let first_slot = self.s.m.bin(one, Bin::Add, base, first);
+        let h = self.s.heap_handle(one, first_slot, false, false, props);
+        let from_one = read(self, h, byte);
+        let one_end = self.cur;
+        self.s.m.terminate(one_end, Term::Br(join));
+        self.cur = per_lane;
+        let h = self.s.heap_handle(per_lane, index, false, true, props);
+        let from_each = read(self, h, byte);
+        let each_end = self.cur;
+        self.s.m.terminate(each_end, Term::Br(join));
+        debug_assert_eq!(from_one.len(), from_each.len());
+        self.cur = join;
+        #[cfg(test)]
+        {
+            self.uniform_slice_lookups += 1;
+        }
+        from_one
+            .into_iter()
+            .zip(from_each)
+            .map(|(a, b)| {
+                let ty = self.s.m.type_of(a);
+                let phi = self.s.m.phi(join, ty);
+                self.s.m.set_phi(phi, vec![(a, one_end), (b, each_end)]);
+                phi
+            })
+            .collect()
     }
 
     /// The title address in the root view `src` is built around, in a program
@@ -498,6 +619,27 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *dst else {
                 return Err("a global load result");
             };
+            if self.uniform_slice_lookup() {
+                // INVARIANT (#228): see `memory_read`; the dwords are written after the join.
+                // One read in each arm of the wave's slice vote; the dwords join, then are written.
+                let words = self.memory_read(lo, hi, guard, &mut |l, h, byte| {
+                    let c = l.cur;
+                    let mask = l.s.m.i8((1u8 << n) - 1);
+                    let r = l.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, res, 139, &[h, byte, iu, mask, align]);
+                    (0..n)
+                        .map(|k| {
+                            let x = l.s.m.extract(c, r, u32::from(k));
+                            l.as_int(x)
+                        })
+                        .collect()
+                });
+                for (k, x) in words.into_iter().enumerate() {
+                    self.write(inst, Reg::V(reg + k as u8), x, guard);
+                }
+                return Ok(());
+            }
+            // Without `opt::SLICE`: the order the module has always had (a dword is written before
+            // the next is read out), so the module is byte for byte what it was.
             let (h, byte) = self.memory(lo, hi, guard, false);
             let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);

@@ -72,14 +72,22 @@ pub const EXTRA: u32 = 128;
 /// that guards under one parent condition share its mask (`lower.rs`,
 /// `boolean`, #259). The same lanes run the same instructions.
 pub const GUARDS: u32 = 256;
+/// Not a pass over the module: a lookup of title memory by address
+/// (`lower/memory.rs`, `memory`) asks the host wave whether every lane that
+/// runs it is in the same 2 GiB slice, and then takes one uniform view
+/// handle (`createHandleFromHeap` without `NonUniform`: one scalar descriptor
+/// load); only when the lanes are in different slices does it take the
+/// per-lane handle (RADV's waterfall loop) it takes otherwise. The same lanes
+/// read the same bytes (#228, prototype A). Opt-in: outside [`DEFAULT`].
+pub const SLICE: u32 = 512;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS;
 /// Every pass.
-pub const ALL: u32 = MODULE | FIRST | WIDE | GUARDS;
+pub const ALL: u32 = MODULE | FIRST | WIDE | GUARDS | SLICE;
 /// The passes that run when nothing says which: every one but [`WIDE`],
 /// which no card has shown a gain for yet (`BOXON_SHADER_OPT=127` asks
-/// for it).
-pub const DEFAULT: u32 = ALL & !WIDE;
+/// for it), and [`SLICE`] (`BOXON_SHADER_OPT=831`: the default and it).
+pub const DEFAULT: u32 = ALL & !WIDE & !SLICE;
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").

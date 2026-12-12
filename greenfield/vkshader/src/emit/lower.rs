@@ -107,6 +107,9 @@ pub(crate) struct Lowered {
     pub memory_lookups: u32,
     #[cfg(test)]
     pub memory_read_handles: u32,
+    /// Lookups that ask the wave for one slice first (`opt::SLICE`).
+    #[cfg(test)]
+    pub uniform_slice_lookups: u32,
     /// Loads by address read through an earlier load's lookup ([`Lower::memory_loads`]).
     #[cfg(test)]
     pub memory_shared: u32,
@@ -378,6 +381,8 @@ pub(super) struct Lower<'a> {
     memory_read_only: bool,
     memory_lookups: u32,
     memory_read_handles: u32,
+    #[cfg(test)]
+    uniform_slice_lookups: u32,
     memory_shared: u32,
     mask_phis: HashMap<Value, V>,
     pending_masks: Vec<(V, usize, usize)>,
@@ -892,6 +897,8 @@ impl<'a> Lower<'a> {
             memory_read_only: memory_flat::memory_reads_read_only(x.native, p),
             memory_lookups: 0,
             memory_read_handles: 0,
+            #[cfg(test)]
+            uniform_slice_lookups: 0,
             memory_shared: 0,
             ordered: if x.native.stage == HwStage::Ps {
                 ordered_section(p)
@@ -1183,6 +1190,8 @@ impl<'a> Lower<'a> {
             memory_lookups: self.memory_lookups,
             #[cfg(test)]
             memory_read_handles: self.memory_read_handles,
+            #[cfg(test)]
+            uniform_slice_lookups: self.uniform_slice_lookups,
             #[cfg(test)]
             memory_shared: self.memory_shared,
             #[cfg(test)]

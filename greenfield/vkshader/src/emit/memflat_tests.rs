@@ -182,3 +182,146 @@ fn a_wide_scalar_load_shares_one_view() {
     let on = lowered(&body);
     assert_eq!((on.memory_lookups, on.memory_shared), (1, 1));
 }
+
+// --- `BOXON_SHADER_OPT` bit `opt::SLICE` (#228): one view handle for a wave that is in one slice.
+
+use super::bitcode::opt;
+
+/// Runs `f` with `BOXON_SHADER_OPT` = `passes` on this thread.
+fn with_passes<R>(passes: u32, f: impl FnOnce() -> R) -> R {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            super::SHADER_OPT_HERE.with(|c| c.set(None));
+        }
+    }
+    let _reset = Reset;
+    super::SHADER_OPT_HERE.with(|c| c.set(Some(passes)));
+    f()
+}
+
+/// `body` lowered with the clean-up passes `passes`.
+fn lowered_with(passes: u32, body: &[u32]) -> lower::Lowered {
+    with_passes(passes, || lowered(body))
+}
+
+/// The SPIR-V text dxil-spirv makes of `l` (`~/.cache/boxon-vulkan/bin/dxil-probe`), after
+/// `spirv-val --target-env vulkan1.3` says it is valid; `None` where a tool is missing.
+fn validated_spirv(l: &lower::Lowered, tag: &str) -> Option<String> {
+    let probe = std::path::PathBuf::from(std::env::var_os("HOME")?).join(".cache/boxon-vulkan/bin/dxil-probe");
+    let tool = |name: &str| std::process::Command::new(name).arg("--version").output().is_ok();
+    if !probe.is_file() || !tool("spirv-val") || !tool("spirv-dis") {
+        return None;
+    }
+    let tmp = std::env::temp_dir().join(format!("boxon-slice-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let (dxil, spv) = (tmp.join("test.dxil"), tmp.join("test.spv"));
+    std::fs::write(&dxil, &l.dxil).unwrap();
+    let dwords = l.user_data.iter().map(|u| u.index + 1).max().unwrap_or(0).div_ceil(4) * 4;
+    let out = std::process::Command::new(&probe)
+        .args([&dxil, &spv])
+        .args(["--push-base", "0", "--user-dwords"])
+        .arg(dwords.to_string())
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && said.contains("\"status\":\"ok\""), "dxil-probe on {tag}: {said}");
+    let val = std::process::Command::new("spirv-val").args(["--target-env", "vulkan1.3"]).arg(&spv).output().unwrap();
+    assert!(val.status.success(), "spirv-val on {tag}: {}", String::from_utf8_lossy(&val.stderr));
+    let text = std::process::Command::new("spirv-dis").arg("--no-header").arg(&spv).output().unwrap();
+    let _ = std::fs::remove_dir_all(&tmp);
+    Some(String::from_utf8_lossy(&text.stdout).into_owned())
+}
+
+/// `(access chains into the descriptor array, of them non-uniform)` of `spirv`'s text.
+fn descriptor_chains(spirv: &str) -> (usize, usize) {
+    let marked: std::collections::HashSet<&str> = spirv
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("OpDecorate ")?.strip_suffix(" NonUniform"))
+        .collect();
+    let chains: Vec<&str> = spirv
+        .lines()
+        .filter(|l| l.contains("= OpAccessChain %_ptr_StorageBuffer_SSBO"))
+        .filter_map(|l| l.split_whitespace().next())
+        .collect();
+    (chains.len(), chains.iter().filter(|c| marked.contains(**c)).count())
+}
+
+#[test]
+fn the_slice_bit_is_not_in_the_default_passes() {
+    assert_eq!(opt::DEFAULT & opt::SLICE, 0);
+    assert_ne!(opt::ALL & opt::SLICE, 0);
+    let l = with_passes(opt::DEFAULT, || lowered(&node()));
+    assert_eq!(l.uniform_slice_lookups, 0);
+}
+
+#[test]
+fn a_lookup_asks_the_wave_for_one_slice_and_keeps_the_per_lane_arm() {
+    let on = lowered_with(opt::DEFAULT | opt::SLICE, &node());
+    // One lookup for the run of three loads: one diamond of the two arms.
+    assert_eq!((on.memory_lookups, on.uniform_slice_lookups), (1, 1));
+    // The per-lane arm is the only non-uniform handle: the other arm's has no flag.
+    assert_eq!(on.nonuniform_handles, 1);
+    let ops = |name: &str| on.op_names.iter().filter(|n| *n == name).count();
+    assert_eq!(ops("waveReadLaneFirst.i32"), 1);
+    assert_eq!(ops("waveAllTrue"), 1);
+    assert!(on.wave_ops);
+    // Both arms read the whole run: three loads each.
+    assert_eq!(ops("rawBufferLoad.f32"), 6);
+}
+
+#[test]
+fn without_the_bit_a_lookup_is_the_per_lane_handle_alone() {
+    let off = lowered_with(opt::DEFAULT, &node());
+    assert_eq!((off.memory_lookups, off.uniform_slice_lookups), (1, 0));
+    assert_eq!(off.nonuniform_handles, 1);
+    assert!(!off.op_names.iter().any(|n| n == "waveAllTrue" || n == "waveReadLaneFirst.i32"));
+    assert_eq!(off.op_names.iter().filter(|n| *n == "rawBufferLoad.f32").count(), 3);
+    // The same program with the bit on is another module.
+    let on = lowered_with(opt::DEFAULT | opt::SLICE, &node());
+    assert_ne!(on.dxil, off.dxil);
+    // And the default is what an unset switch gives: nothing else moved.
+    assert_eq!(lowered_with(opt::DEFAULT, &node()).dxil, off.dxil);
+}
+
+#[test]
+fn only_a_load_is_asked_of_the_wave() {
+    // A store by address keeps its per-lane handle: no vote, no second arm.
+    let mut body = node();
+    body.extend(store(1, 3));
+    let on = lowered_with(opt::DEFAULT | opt::SLICE, &body);
+    assert_eq!(on.memory_lookups, 2);
+    assert_eq!(on.uniform_slice_lookups, 1);
+    assert_eq!(on.nonuniform_handles, 2);
+}
+
+#[test]
+fn the_uniform_arm_has_no_non_uniform_index_in_spirv() {
+    // `spirv-val` accepts both modules, dxil-spirv keeps the arms apart (no phi of handles: it
+    // aborts on one), and the one added chain into the descriptor array, the uniform arm's,
+    // carries no `NonUniform`.
+    let off = lowered_with(opt::DEFAULT, &node());
+    let on = lowered_with(opt::DEFAULT | opt::SLICE, &node());
+    let (Some(off), Some(on)) = (validated_spirv(&off, "off"), validated_spirv(&on, "on")) else {
+        return;
+    };
+    let ((off_all, off_marked), (on_all, on_marked)) = (descriptor_chains(&off), descriptor_chains(&on));
+    assert_eq!(on_all, off_all + 1, "one more chain: the uniform arm's");
+    assert_eq!(on_marked, off_marked, "no chain became or stayed non-uniform for it");
+    assert!(on.contains("OpGroupNonUniformAll "), "the vote");
+    assert!(on.contains("OpGroupNonUniformBroadcastFirst "), "the first lane's slice");
+}
+
+#[test]
+fn a_load_under_a_lane_guard_lets_idle_lanes_agree() {
+    // exec narrowed by `v_cmp_lt_u32 vcc, v0, v1` + `s_and_b32 exec, exec, vcc`: the lanes
+    // that do not run say yes to the vote.
+    let mut body = vec![0x7D82_0300, 0x877E_6A7E]; // v_cmp_lt_u32 vcc_lo, v0, v1; s_and_b32 exec_lo, exec_lo, vcc_lo
+    body.extend(node());
+    body.push(0xBEFE_03C1); // s_mov_b32 exec_lo, -1
+    let on = lowered_with(opt::DEFAULT | opt::SLICE, &body);
+    assert_eq!(on.uniform_slice_lookups, 1);
+    if let Some(text) = validated_spirv(&on, "guard") {
+        assert!(text.contains("OpGroupNonUniformAll "));
+    }
+}
