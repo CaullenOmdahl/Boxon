@@ -119,10 +119,12 @@ pub enum Feature {
     Trackpads,
     Capture,
     Gyro,
+    /// Stick calibration stored in the pad (`#297`, Switch pads' SPI flash).
+    FactoryCalibration,
 }
 
 impl Feature {
-    pub const ALL: [Feature; 10] = [
+    pub const ALL: [Feature; 11] = [
         Feature::Input,
         Feature::Rumble,
         Feature::TriggerEffects,
@@ -133,6 +135,7 @@ impl Feature {
         Feature::Trackpads,
         Feature::Capture,
         Feature::Gyro,
+        Feature::FactoryCalibration,
     ];
 
     pub fn id(self) -> &'static str {
@@ -147,6 +150,7 @@ impl Feature {
             Feature::Trackpads => "trackpads",
             Feature::Capture => "capture",
             Feature::Gyro => "gyro",
+            Feature::FactoryCalibration => "factory_calibration",
         }
     }
 
@@ -162,6 +166,7 @@ impl Feature {
             Feature::Trackpads => "Trackpads",
             Feature::Capture => "Capture / mic button",
             Feature::Gyro => "Motion sensors",
+            Feature::FactoryCalibration => "Factory stick calibration",
         }
     }
 }
@@ -203,6 +208,7 @@ const STEAM_OWNS: &str =
 const VENDOR_REMAPS: &str =
     "the pad or its vendor software maps these itself; they are not reported separately";
 const NO_GYRO: &str = "the title's gamepad has no motion sensors";
+const JOYCON_SIMPLE_STICK: &str = "over HID the Joy-Con stick is read in simple mode, where it is an 8-way hat with nothing to calibrate; the SDL3 backend reads it analog and calibrated";
 const SWITCH_RUMBLE: &str =
     "HD rumble encoding is not implemented (cannot be verified byte-for-byte offline)";
 const EDGE_PADDLES: &str =
@@ -569,6 +575,15 @@ impl Family {
             },
             Feature::Gyro if hw.gyro => disabled(NO_GYRO),
             Feature::Gyro => Support::Absent,
+            // INVARIANT (#297): read from SPI flash and applied by the HID
+            // reader (`boxon-hle` `switch_hid`) only for the Switch Pro.
+            Feature::FactoryCalibration => match self {
+                Family::SwitchPro => Support::Driven {
+                    note: "read from the pad's flash; Bluetooth",
+                },
+                Family::JoyConLeft | Family::JoyConRight => disabled(JOYCON_SIMPLE_STICK),
+                _ => Support::Absent,
+            },
         }
     }
 
@@ -641,6 +656,13 @@ impl Family {
             },
             Feature::Gyro if hw.gyro => disabled(NO_GYRO),
             Feature::Gyro => Support::Absent,
+            // INVARIANT (#297): SDL3 applies it; Boxon never applies it again.
+            Feature::FactoryCalibration => match self {
+                Family::SwitchPro | Family::JoyConLeft | Family::JoyConRight => Support::Driven {
+                    note: "applied by SDL3 (not applied again)",
+                },
+                _ => Support::Absent,
+            },
         }
     }
 
@@ -913,6 +935,10 @@ mod tests {
                             Feature::TriggerEffects => hw.trigger_motors || hw.adaptive_triggers,
                             Feature::Paddles => hw.paddles > 0,
                             Feature::Input => true,
+                            Feature::FactoryCalibration => matches!(
+                                f,
+                                Family::SwitchPro | Family::JoyConLeft | Family::JoyConRight
+                            ),
                         };
                         assert!(!has, "{f:?} has {feature:?} but calls it absent");
                     }
@@ -1095,5 +1121,32 @@ mod tests {
         let pad = mapped((0x057e, 0x2009), &press(&[0, 13, 6]));
         assert!(pad.is_pressed(Control::A) && pad.is_pressed(Control::Misc1));
         assert_eq!(pad.axis(Axis::LeftTrigger), 1.0);
+    }
+
+    /// `#297`: the Switch Pro's factory stick calibration is the HID
+    /// reader's on Windows and Wine HID, SDL3's under the SDL3 backend
+    /// (never both); Joy-Con say why not over HID.
+    #[test]
+    fn factory_calibration_has_one_owner_per_backend() {
+        let f = Feature::FactoryCalibration;
+        for platform in [Platform::Wine, Platform::NativeWindows] {
+            assert!(matches!(
+                Family::SwitchPro.support(f, platform),
+                Support::Driven { .. }
+            ));
+            assert!(matches!(
+                Family::JoyConLeft.support(f, platform),
+                Support::Disabled { reason } if reason == JOYCON_SIMPLE_STICK
+            ));
+            assert_eq!(Family::DualSense.support(f, platform), Support::Absent);
+        }
+        assert!(matches!(
+            Family::SwitchPro.support(f, Platform::Unixlib),
+            Support::Driven { note } if note.contains("not applied again")
+        ));
+        assert_eq!(
+            Family::XboxSeries.support(f, Platform::Unixlib),
+            Support::Absent
+        );
     }
 }

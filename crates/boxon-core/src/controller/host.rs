@@ -36,6 +36,9 @@ pub struct HidRecord {
     pub bus: Bus,
     /// An XInput interface (`IG_` in its path): the pad plays an XInput slot.
     pub xinput: bool,
+    /// The device's serial number string (`HidD_GetSerialNumberString`),
+    /// empty when it reports none; part of its calibration key (`#297`).
+    pub serial: String,
 }
 
 /// HID's generic desktop page and the top collections the HLE reads as pads.

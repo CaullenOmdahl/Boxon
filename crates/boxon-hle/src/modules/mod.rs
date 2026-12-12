@@ -33,6 +33,7 @@ pub mod party;
 pub mod sdl_pads;
 pub mod speech;
 pub mod storage;
+pub mod switch_hid;
 pub mod vk_hle;
 pub mod wgi_triggers;
 pub mod xasync;
@@ -69,6 +70,10 @@ pub fn before_process_end() {
         for output in wgi_triggers::outputs() {
             output.shutdown();
         }
+        // INVARIANT (#297): a Switch pad switched to full reports for its
+        // factory calibration goes back to simple mode, as it was found; one
+        // found in full mode stays there (`switch_hid::FoundMode`).
+        hidpad::restore_report_modes();
     }
     boxon_gpu_vk::unixgate::close();
 }

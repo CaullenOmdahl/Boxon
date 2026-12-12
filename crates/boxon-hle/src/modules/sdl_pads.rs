@@ -52,7 +52,7 @@ use std::time::Duration;
 
 use boxon_core::controller::backend::{self, InputBackend, Selection};
 use boxon_core::controller::family::Platform;
-use boxon_core::controller::{Control, Family, LogicalPad};
+use boxon_core::controller::{Control, Family, LogicalPad, PadCal};
 use input_abi::{self as abi, PadRecord, Wire, button};
 
 use super::dualsense_output::{COMMON, Haptics, Output, Protocol, ReportSink, TriggerStrength};
@@ -479,12 +479,18 @@ impl Pads {
         }
     }
 
-    /// The pad playing `slot` and its reading, before the remap.
-    pub fn slot(&self, slot: usize) -> Option<(Family, LogicalPad)> {
-        lock(&self.seen)
-            .pads
-            .get(slot)
-            .map(|r| (family(r), logical_pad(r)))
+    /// The pad playing `slot`, its reading before the remap, and the user's
+    /// calibration for it (by ids; the library reports no serial).
+    ///
+    /// INVARIANT (#297): SDL3 already applied the pad's factory calibration
+    /// (Switch SPI, and its own per driver); only the user's layer is added,
+    /// in `Mapper::apply`. The HID reader's Switch factory layer
+    /// (`switch_hid`) never runs under this backend ([`readers`]).
+    pub fn slot(&self, slot: usize) -> Option<(Family, LogicalPad, &'static PadCal)> {
+        lock(&self.seen).pads.get(slot).map(|r| {
+            let cal = pad_map::calibration(Some((r.vendor, r.product)), None);
+            (family(r), logical_pad(r), cal)
+        })
     }
 
     /// The haptics settings the rumble path uses for the pad playing `slot`:
@@ -1054,8 +1060,41 @@ pub(crate) mod tests {
         let mut elite = record(4, 0x045e, 0x0b00, abi::kind::XBOXONE, 0, "Xbox Elite");
         elite.buttons = 1 << button::RIGHT_PADDLE1;
         assert_eq!(family(&elite), Family::XboxElite);
-        let out = settings.mapper(family(&elite)).apply(logical_pad(&elite));
+        let out = settings
+            .mapper(family(&elite))
+            .apply(logical_pad(&elite), &PadCal::default());
         assert!(out.holds(boxon_core::key_bindings::Action::A));
+    }
+
+    /// `#297`: no double calibration under SDL3. SDL already applied the
+    /// Switch Pro's factory calibration, so its values reach the remap as
+    /// they are: the HID reader (whose Switch factory layer is
+    /// `switch_hid`) is not a reader under this backend, the slot carries
+    /// only the user's layer (by ids; identity when none is set), and the
+    /// family table says SDL owns the factory calibration.
+    #[test]
+    fn sdl_pads_are_not_calibrated_twice() {
+        use boxon_core::controller::family::{Feature, Support};
+        assert!(!readers(InputBackend::Unixlib).hid);
+        assert!(matches!(
+            Family::SwitchPro.support(Feature::FactoryCalibration, Platform::Unixlib),
+            Support::Driven { note } if note.contains("SDL3")
+        ));
+        let lib = FakeLib::default().leak();
+        let mut pro = record(5, 0x057e, 0x2009, abi::kind::UNKNOWN, 0, "Pro Controller");
+        // Full right and up, a diagonal, partial values, a trigger.
+        pro.axes = [32767, -32767, 23170, 23170, 0, 32767];
+        lib.plug(pro);
+        let pads = pads(lib);
+        pads.refresh();
+        let (fam, pad, cal) = pads.slot(0).unwrap();
+        assert_eq!(fam, Family::SwitchPro);
+        assert!(cal.is_identity(), "no user calibration in this run");
+        assert_eq!(pad, logical_pad(&pro));
+        let out = ControllerSettings::default().mapper(fam).apply(pad, cal);
+        assert_eq!((out.left_x, out.left_y), (1.0, 1.0));
+        assert_eq!((out.right_x, out.right_y), (pad.axes[2], pad.axes[3]));
+        assert_eq!((out.left_trigger, out.right_trigger), (0.0, 1.0));
     }
 
     /// INVARIANT (#296) one owner per pad: under `unixlib` the Windows

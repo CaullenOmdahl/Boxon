@@ -28,12 +28,24 @@
 //! It also checks a user mapping file the way the HLE will load it, and
 //! shows the prompt style the last run published ([`prompt_style_path`]).
 //!
+//! Calibration (`#297`): every detected pad carries the key its calibration
+//! is persisted under ([`DeviceView::cal_key`], the same ids and serial the
+//! HLE looks it up with); edits go through `ControllerSettings`'
+//! calibration operations ([`EditOp::SetCalibration`] and friends), and the
+//! page's live preview runs the core model itself ([`cal_preview`]), so what
+//! the page shows is what a run applies. Live axes come from the web view's
+//! Gamepad API on the page (the same reading "find a button" uses); the
+//! launcher's own detection reads no axes.
+//!
 //! Threading: pure functions, short file reads and device queries; the
 //! commands hold no state.
 
 use std::path::{Path, PathBuf};
 
 use boxon_core::controller::backend::{self, BackendRequest, InputBackend};
+use boxon_core::controller::calibrate::{
+    self, DeviceKey, Gate, MAX_ANTI_DEADZONE, MAX_CENTER, MIN_SPAN, PadCal,
+};
 use boxon_core::controller::family::{Feature, InputPath, Platform, Support, built_in};
 use boxon_core::controller::host::{
     self as pads, HidRecord, STEAM_VIRTUAL_PAD, SteamIgnore, XInputRecord,
@@ -174,8 +186,20 @@ pub struct ControllersView {
     /// says what it did pick: SDL3 also has to start).
     pub input_backend: &'static str,
     pub max_deadzone: f32,
+    /// Calibration limits and choices (`#297`).
+    pub calibration: CalLimits,
     /// Anything in the saved settings that had to be dropped.
     pub notes: Vec<String>,
+}
+
+/// What the calibration step may set (`#297`), from the core model.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CalLimits {
+    pub gates: Vec<&'static str>,
+    pub max_deadzone: f32,
+    pub max_anti_deadzone: f32,
+    pub max_center: f32,
+    pub min_span: f32,
 }
 
 /// The backend a run of the launcher's runtime would pick for `request`: the
@@ -281,6 +305,13 @@ pub fn view(settings: &ControllerSettings, key: &str) -> ControllersView {
             .collect(),
         input_backend: backend.as_str(),
         max_deadzone: MAX_DEADZONE,
+        calibration: CalLimits {
+            gates: Gate::ALL.into_iter().map(Gate::as_str).collect(),
+            max_deadzone: MAX_DEADZONE,
+            max_anti_deadzone: MAX_ANTI_DEADZONE,
+            max_center: MAX_CENTER,
+            min_span: MIN_SPAN,
+        },
         notes: settings.notes().iter().map(ToString::to_string).collect(),
     }
 }
@@ -312,6 +343,14 @@ pub enum EditOp {
     },
     /// The profile back to what it inherits.
     ResetProfile,
+    /// Calibration of `device` (`all` or a [`DeviceView::cal_key`]); the
+    /// profile is not involved.
+    SetCalibration { device: String, cal: PadCal },
+    /// Reset to factory: `device`'s user layer is the identity (on top of
+    /// what the device path calibrates itself); `all` back to the identity.
+    ResetCalibration { device: String },
+    /// `device` inherits `all` again.
+    ForgetCalibration { device: String },
 }
 
 /// What an edit did.
@@ -323,6 +362,7 @@ pub enum Status {
     UnknownControl,
     UnknownTarget,
     UnknownAxis,
+    UnknownDevice,
 }
 
 impl From<EditError> for Status {
@@ -332,6 +372,7 @@ impl From<EditError> for Status {
             EditError::UnknownControl => Status::UnknownControl,
             EditError::UnknownTarget => Status::UnknownTarget,
             EditError::UnknownAxis => Status::UnknownAxis,
+            EditError::UnknownDevice => Status::UnknownDevice,
         }
     }
 }
@@ -356,6 +397,9 @@ pub fn edit(settings: &ControllerSettings, profile: &str, op: &EditOp) -> EditRe
             inverted,
         } => next.set_axis(profile, axis, source, *inverted),
         EditOp::ResetProfile => next.reset_profile(profile),
+        EditOp::SetCalibration { device, cal } => next.set_calibration(device, *cal),
+        EditOp::ResetCalibration { device } => next.reset_calibration(device),
+        EditOp::ForgetCalibration { device } => next.forget_calibration(device),
     };
     let (status, settings) = match done {
         Ok(()) => (Status::Ok, next),
@@ -388,6 +432,29 @@ pub struct DeviceView {
     /// Why Boxon reads it differently than its family suggests (empty when
     /// nothing to say): Steam Input owns it, or it is Steam's virtual pad.
     pub note: String,
+    /// The key its calibration is persisted under (`#297`): `vvvv:pppp`, or
+    /// `vvvv:pppp:serial` when the host reports a serial; empty without ids.
+    pub cal_key: String,
+}
+
+/// A device's calibration key from its ids and (raw) serial.
+fn cal_key(ids: Option<(u16, u16)>, serial: &str) -> String {
+    ids.map_or_else(String::new, |(vendor, product)| {
+        DeviceKey::new(vendor, product, Some(serial)).id()
+    })
+}
+
+/// The calibration step's live preview: a reading through `cal`, by the
+/// core model a run applies (`PadCal::apply`), so the page never
+/// re-implements the shaping.
+pub fn cal_preview(cal: &PadCal, axes: [f32; 6]) -> [f32; 6] {
+    cal.sanitized().apply(axes)
+}
+
+/// The calibration a run applies to `key`, for the step's editor
+/// (`ControllerSettings::calibration_for`: the runtime's lookup rule).
+pub fn cal_for(settings: &ControllerSettings, key: &str) -> Option<PadCal> {
+    calibrate::canonical_key(key).map(|k| settings.calibration_for(&k))
 }
 
 const STEAM_VIRTUAL_NOTE: &str =
@@ -503,6 +570,8 @@ pub fn detect_in(
         };
         let version = hex_id(&read(&node, "id/version")).unwrap_or(0);
         let name = read(&node, "name").trim().to_owned();
+        // The input device's unique id (a Bluetooth pad's address).
+        let uniq = read(&node, "uniq");
         let family = Family::resolve(vendor, product, &name);
         let bus = Bus::from_code(bus);
         let guid = Guid::from_ids(Ids {
@@ -525,6 +594,7 @@ pub fn detect_in(
             } else {
                 String::new()
             },
+            cal_key: cal_key(Some((vendor, product)), &uniq),
         });
     }
     Ok(devices)
@@ -619,6 +689,8 @@ pub fn detect_windows(
                 } else {
                     String::new()
                 },
+                // XInput reports no serial; the HLE keys the slot by ids.
+                cal_key: cal_key(slot.ids, ""),
             }
         })
         .collect();
@@ -651,6 +723,7 @@ pub fn detect_windows(
             },
             slot: None,
             note,
+            cal_key: cal_key(Some(record.ids()), &record.serial),
         });
     }
     devices
@@ -806,6 +879,18 @@ pub fn controllers_detect(mapping_db: String, input_backend: Option<String>) -> 
     }
 }
 
+/// The calibration step's live preview (`#297`).
+#[tauri::command]
+pub fn controllers_cal_preview(cal: PadCal, axes: [f32; 6]) -> [f32; 6] {
+    cal_preview(&cal, axes)
+}
+
+/// The calibration a run applies to `device` (`null` for a bad key).
+#[tauri::command]
+pub fn controllers_cal_get(settings: ControllerSettings, device: String) -> Option<PadCal> {
+    cal_for(&settings, &device)
+}
+
 /// Checks a user mapping file.
 #[tauri::command]
 pub fn controllers_db_check(path: String) -> DbCheck {
@@ -924,6 +1009,101 @@ mod tests {
         ));
         let op: EditOp = serde_json::from_str(r#"{"op":"reset_profile"}"#).unwrap();
         assert_eq!(op, EditOp::ResetProfile);
+        // #297: the calibration step's ops, with a partial calibration (the
+        // rest keeps its defaults).
+        let op: EditOp = serde_json::from_str(
+            r#"{"op":"set_calibration","device":"054c:0ce6","cal":{"left":{"deadzone":0.1,"gate":"octagon","x":{"center":0.02}}}}"#,
+        )
+        .unwrap();
+        let EditOp::SetCalibration { device, cal } = op else {
+            panic!("{op:?}")
+        };
+        assert_eq!(device, "054c:0ce6");
+        assert_eq!((cal.left.deadzone, cal.left.gate), (0.1, Gate::Octagon));
+        assert_eq!((cal.left.x.center, cal.left.x.max), (0.02, 1.0));
+        assert_eq!(cal.right, PadCal::default().right);
+        let op: EditOp =
+            serde_json::from_str(r#"{"op":"reset_calibration","device":"all"}"#).unwrap();
+        assert_eq!(
+            op,
+            EditOp::ResetCalibration {
+                device: "all".into()
+            }
+        );
+        let op: EditOp =
+            serde_json::from_str(r#"{"op":"forget_calibration","device":"057e:2009"}"#).unwrap();
+        assert_eq!(
+            op,
+            EditOp::ForgetCalibration {
+                device: "057e:2009".into()
+            }
+        );
+    }
+
+    /// #297: the calibration step's edits, preview and reset to factory.
+    #[test]
+    fn calibration_edits_preview_and_reset() {
+        let s = ControllerSettings::default();
+        let v = view(&s, "all");
+        assert_eq!(v.calibration.gates, ["circle", "square", "octagon"]);
+        let identity = PadCal::default();
+        let axes = [1.0, 1.0, -0.25, 0.5, 0.0, 1.0];
+        assert_eq!(
+            cal_preview(&identity, axes),
+            axes,
+            "full diagonals stay full"
+        );
+        let mut cal = PadCal::default();
+        cal.left.deadzone = 0.2;
+        cal.right_trigger.deadzone = 2.0;
+        let r = edit(
+            &s,
+            "all",
+            &EditOp::SetCalibration {
+                device: "054C:0CE6".into(),
+                cal,
+            },
+        );
+        assert_eq!(r.status, Status::Ok);
+        let saved = r.settings.calibration["054c:0ce6"];
+        assert_eq!(saved.right_trigger.deadzone, MAX_DEADZONE, "sanitized");
+        assert_eq!(cal_for(&r.settings, "054c:0ce6"), Some(saved));
+        assert_eq!(
+            cal_for(&r.settings, "057e:2009"),
+            Some(identity),
+            "inherits all"
+        );
+        assert_eq!(cal_for(&r.settings, "nope"), None);
+        assert_eq!(
+            cal_preview(&saved, [0.1, 0.1, 0.0, 0.0, 0.0, 0.0])[..2],
+            [0.0, 0.0]
+        );
+        let reset = edit(
+            &r.settings,
+            "all",
+            &EditOp::ResetCalibration {
+                device: "054c:0ce6".into(),
+            },
+        );
+        assert!(reset.settings.calibration["054c:0ce6"].is_identity());
+        let gone = edit(
+            &reset.settings,
+            "all",
+            &EditOp::ForgetCalibration {
+                device: "054c:0ce6".into(),
+            },
+        );
+        assert!(gone.settings.calibration.is_empty());
+        let refused = edit(
+            &s,
+            "all",
+            &EditOp::SetCalibration {
+                device: "dualsense".into(),
+                cal,
+            },
+        );
+        assert_eq!(refused.status, Status::UnknownDevice);
+        assert_eq!(refused.settings, s);
     }
 
     #[test]
@@ -960,6 +1140,7 @@ mod tests {
             "Wireless Controller",
             pad,
         );
+        fs::write(root.join("input3/uniq"), "a0:ab:51:12:34:56\n").unwrap();
         // The DualSense's motion-sensor node: no buttons, not a pad.
         node(
             root,
@@ -1006,6 +1187,9 @@ mod tests {
             ]
         );
         assert_eq!(found[0].guid, "030000004c050000e60c000011810000");
+        // #297: sysfs `uniq` (the Bluetooth address) keys its calibration.
+        assert_eq!(found[0].cal_key, "054c:0ce6:a0ab51123456");
+        assert_eq!(found[1].cal_key, "045e:0b12");
 
         // A user line for the stick makes it mapped.
         let user = Database::parse(
@@ -1043,6 +1227,7 @@ mod tests {
             name: name.into(),
             bus,
             xinput,
+            serial: String::new(),
         }
     }
 
@@ -1065,13 +1250,16 @@ mod tests {
                     true,
                     "Xbox Wireless Controller",
                 ),
-                hid(
-                    (0x054c, 0x0ce6),
-                    5,
-                    Bus::Bluetooth,
-                    false,
-                    "Wireless Controller",
-                ),
+                HidRecord {
+                    serial: "a0:ab:51:12:34:56".into(),
+                    ..hid(
+                        (0x054c, 0x0ce6),
+                        5,
+                        Bus::Bluetooth,
+                        false,
+                        "Wireless Controller",
+                    )
+                },
                 // The DualSense's other collections and a keyboard: not pads.
                 hid(
                     (0x054c, 0x0ce6),
@@ -1125,6 +1313,11 @@ mod tests {
         );
         assert_eq!(found[0].name, "Xbox Series X|S controller");
         assert_eq!(found[1].name, "Xbox Wireless Controller");
+        // #297: the keys the HLE looks calibration up with: XInput slots by
+        // ids, HID pads with their serial when they report one.
+        assert_eq!(found[0].cal_key, "045e:0b12");
+        assert_eq!(found[3].cal_key, "054c:0ce6:a0ab51123456");
+        assert_eq!(found[4].cal_key, "1234:5678");
         assert_eq!(found[3].guid, "050000004c050000e60c000000010000");
         // Native Windows drives the impulse triggers; the same pad under
         // Wine shows them disabled with the reason.
@@ -1177,6 +1370,7 @@ mod tests {
             ("xbox_one", "", Some(3))
         );
         assert!(found[0].guid.is_empty());
+        assert!(found[0].cal_key.is_empty(), "no ids, no key: it gets `all`");
     }
 
     #[test]

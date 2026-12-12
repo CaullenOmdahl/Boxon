@@ -1510,7 +1510,7 @@ mod host {
         GetForegroundWindow, GetWindowThreadProcessId,
     };
 
-    use boxon_core::controller::{Control, Family, LogicalPad};
+    use boxon_core::controller::{Control, Family, LogicalPad, PadCal};
 
     use super::super::{hidpad, pad_map, sdl_pads, wgi_triggers};
     use super::*;
@@ -1574,9 +1574,9 @@ mod host {
         empty_until: [Option<Instant>; PADS],
         /// XInput answered for the slot on its last query.
         xinput: [bool; PADS],
-        /// The family of the XInput pad in each slot, asked once per
-        /// connection (`hidpad::slot_family`).
-        family: [Option<Family>; PADS],
+        /// The family of the XInput pad in each slot and its calibration,
+        /// asked once per connection (`hidpad::slot_family`).
+        family: [Option<(Family, &'static PadCal)>; PADS],
         /// The HID pad (`hidpad` index) playing each slot.
         hid: [Option<usize>; PADS],
         /// The slot's rumble went to `Windows.Gaming.Input` last time.
@@ -1604,8 +1604,8 @@ mod host {
             if slot == 0 {
                 pads.refresh();
             }
-            let (family, pad) = pads.slot(slot)?;
-            Some((family, pad_state(pad_map::mapper(family).apply(pad))))
+            let (family, pad, cal) = pads.slot(slot)?;
+            Some((family, pad_state(pad_map::mapper(family).apply(pad, cal))))
         }
 
         fn slot_pad(&mut self, slot: usize) -> Option<(Family, PadState)> {
@@ -1627,11 +1627,14 @@ mod host {
                     // only; under Wine this only logs why not).
                     wgi_triggers::start();
                     // INVARIANT (#284): the slot's own ids name its family
-                    // (a USB Xbox pad on native Windows has no HID interface).
-                    let family = *self.family[slot].get_or_insert_with(|| {
-                        hidpad::slot_family(hidpad::xinput_record(slot as u8))
+                    // (a USB Xbox pad on native Windows has no HID interface);
+                    // they also find its calibration (#297).
+                    let (family, cal) = *self.family[slot].get_or_insert_with(|| {
+                        let record = hidpad::xinput_record(slot as u8);
+                        let cal = pad_map::calibration(record.and_then(|r| r.ids), None);
+                        (hidpad::slot_family(record), cal)
                     });
-                    let out = pad_map::mapper(family).apply(convert(&state.Gamepad));
+                    let out = pad_map::mapper(family).apply(convert(&state.Gamepad), cal);
                     return Some((family, pad_state(out)));
                 }
                 self.empty_until[slot] = Some(Instant::now() + EMPTY_SLOT_RECHECK);
@@ -1648,7 +1651,7 @@ mod host {
                 pad_map::settings().player_leds,
                 slot,
             ));
-            let out = pad_map::mapper(reading.family).apply(reading.pad);
+            let out = pad_map::mapper(reading.family).apply(reading.pad, reading.cal);
             Some((reading.family, pad_state(out)))
         }
     }
@@ -1779,7 +1782,7 @@ mod host {
         let state = pad_state(
             boxon_core::controller::ControllerSettings::default()
                 .mapper(Family::XInput)
-                .apply(convert(&pad)),
+                .apply(convert(&pad), &PadCal::default()),
         );
         assert_eq!(state.buttons, A | MENU | LEFT);
         assert_eq!(
@@ -3407,14 +3410,15 @@ mod tests {
             pad.press(c);
         }
         pad.axes[0] = 0.5;
-        let state = pad_state(settings.mapper(Family::DualShock4).apply(pad));
+        let id = boxon_core::controller::PadCal::default();
+        let state = pad_state(settings.mapper(Family::DualShock4).apply(pad, &id));
         assert_eq!(state.buttons, A | VIEW);
         assert_eq!((state.left_trigger, state.left_x), (1.0, 0.5));
         // The defaults keep #222's PS-as-Menu and add nothing else.
         let state = pad_state(
             ControllerSettings::default()
                 .mapper(Family::DualShock4)
-                .apply(pad),
+                .apply(pad, &id),
         );
         assert_eq!(state.buttons, MENU | Y);
     }
@@ -3499,7 +3503,10 @@ mod tests {
                         for triggers in [[0, 0], [255, 128], [1, 254]] {
                             let want = state_222(sticks, triggers, hat, &usages);
                             let raw = dualsense_raw(sticks, triggers, hat, &usages);
-                            let got = pad_state(mapper.apply(line.apply(&raw)));
+                            let got = pad_state(mapper.apply(
+                                line.apply(&raw),
+                                &boxon_core::controller::PadCal::default(),
+                            ));
                             let what = format!(
                                 "{product:#x} {usages:?} hat {hat} {sticks:?} {triggers:?}"
                             );

@@ -2551,8 +2551,18 @@ INVALID_LINE
             .bind("dualsense", "touchpad", "view")
             .unwrap();
         global.controller.player_leds = PlayerLeds::Off;
-        global.controller.deadzone = 0.1;
+        // #297: a device's calibration reaches the run (Rule 10).
+        let mut cal = boxon_core::controller::PadCal::default();
+        cal.left.deadzone = 0.1;
+        global
+            .controller
+            .set_calibration("054c:0ce6:a0ab51123456", cal)
+            .unwrap();
         let env = env_of(&global, "/cfg/prompt-style.txt");
+        assert_eq!(
+            get(&env, "BOXON_PAD_CAL").as_deref(),
+            Some("054c:0ce6:a0ab51123456=ls:0.1/0/1/circle")
+        );
         assert_eq!(
             get(&env, "BOXON_PAD_REMAP").as_deref(),
             Some("all:paddle1=a|dualsense:touchpad=view")
@@ -2568,9 +2578,13 @@ INVALID_LINE
         let mut pad = LogicalPad::default();
         pad.press(Control::Paddle1);
         pad.press(Control::Touchpad);
-        let out = runtime.mapper(Family::DualSense).apply(pad);
+        let id = boxon_core::controller::PadCal::default();
+        let out = runtime.mapper(Family::DualSense).apply(pad, &id);
         assert!(out.holds(Action::A) && out.holds(Action::View));
-        let out = runtime.mapper(Family::XboxSeries).apply(pad);
+        let cals = runtime.calibrations();
+        let (own, _) = cals.lookup(0x054c, 0x0ce6, Some("A0:AB:51:12:34:56"));
+        assert_eq!(*own, cal);
+        let out = runtime.mapper(Family::XboxSeries).apply(pad, &id);
         assert!(out.holds(Action::A) && !out.holds(Action::View));
     }
 

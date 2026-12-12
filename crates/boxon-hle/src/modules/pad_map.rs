@@ -10,7 +10,10 @@
 //!   exports (`ControllerSettings::to_env`).
 //! * [`database`]: Boxon's built-in mapping lines with the user's
 //!   `BOXON_PAD_DB` file over them.
-//! * [`mapper`]: per-family remap, dead zone and label swap, built once.
+//! * [`mapper`]: per-family remap and label swap, built once.
+//! * [`calibration`]: a device's stick and trigger calibration (`#297`) by
+//!   its ids and serial, resolved once per run; every backend hands it to
+//!   `Mapper::apply` with the device's reading.
 //! * [`hid_pad_for_slot`]: XInput keeps its slots; HID pads fill the empty
 //!   ones in the order they connected.
 //! * [`hid_skip`]: why a HID interface is not read as a pad (the
@@ -20,13 +23,15 @@
 //!   `BOXON_PROMPT_STYLE_FILE` whenever it changes, for external title
 //!   profiles and clean-room mod hooks (no glyphs ship with Boxon).
 //!
-//! Threading: [`settings`], [`database`] and [`mapper`] are immutable after
-//! first use. The prompt publisher's state sits behind a mutex taken only by
+//! Threading: [`settings`], [`database`], [`mapper`] and the calibrations
+//! are immutable after first use; [`calibration`] logs each device once
+//! behind a mutex. The prompt publisher's state sits behind a mutex taken only by
 //! the input poll thread.
 
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, PoisonError};
 
+use boxon_core::controller::calibrate::{Calibrations, DeviceKey, Match, PadCal};
 use boxon_core::controller::family::built_in;
 use boxon_core::controller::host::{HidRecord, SteamIgnore};
 use boxon_core::controller::remap::{Mapper, PlayerLeds};
@@ -112,6 +117,45 @@ pub fn mapper(family: Family) -> &'static Mapper {
         .position(|&f| f == family)
         .expect("every family is in ALL");
     &MAPPERS[index]
+}
+
+/// The run's calibrations, resolved once.
+fn calibrations() -> &'static Calibrations {
+    static CALIBRATIONS: LazyLock<Calibrations> = LazyLock::new(|| settings().calibrations());
+    &CALIBRATIONS
+}
+
+/// The calibration of the device with these ids (`None`: the path does not
+/// report them, an XInput slot without `XInputGetCapabilitiesEx`; it gets
+/// `all`) and serial (`None` when the path reports none: SDL3, XInput). No
+/// allocation for a device already seen; each device's match is logged once.
+pub fn calibration(ids: Option<(u16, u16)>, serial: Option<&str>) -> &'static PadCal {
+    static LOGGED: Mutex<Vec<(u16, u16, Option<String>)>> = Mutex::new(Vec::new());
+    let Some((vendor, product)) = ids else {
+        return &calibrations().all;
+    };
+    let (cal, how) = calibrations().lookup(vendor, product, serial);
+    let mut logged = LOGGED.lock().unwrap_or_else(PoisonError::into_inner);
+    if !logged
+        .iter()
+        .any(|(v, p, s)| (*v, *p) == (vendor, product) && s.as_deref() == serial)
+    {
+        logged.push((vendor, product, serial.map(str::to_owned)));
+        let key = DeviceKey::new(vendor, product, serial).id();
+        let how = match how {
+            Match::Serial => "its own (ids and serial)",
+            Match::Ids => "its own (ids)",
+            Match::OnlyEntry => "the only entry with its ids",
+            Match::All => "all pads'",
+        };
+        tracing::info!(
+            device = key,
+            calibration = how,
+            identity = cal.is_identity(),
+            "controller calibration"
+        );
+    }
+    cal
 }
 
 /// The player number a pad in `slot` lights (0 is off).
@@ -427,7 +471,7 @@ mod tests {
         assert!(notes.is_empty());
         let mut pad = boxon_core::controller::LogicalPad::default();
         pad.press(Control::Touchpad);
-        let out = s.mapper(Family::DualShock4).apply(pad);
+        let out = s.mapper(Family::DualShock4).apply(pad, &PadCal::default());
         assert!(out.holds(boxon_core::key_bindings::Action::A));
         assert!(s.mapper(Family::SwitchPro).swap_labels);
     }

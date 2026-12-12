@@ -16,7 +16,7 @@
 //! | variable | value |
 //! | --- | --- |
 //! | `BOXON_PAD_REMAP` | `all:a=b,paddle1=a,lefty=lefty~\|dualsense:touchpad=view` (only what differs) |
-//! | `BOXON_PAD_DEADZONE` | `inner,outer` (radial, sticks), e.g. `0,1` |
+//! | `BOXON_PAD_CAL` | per-device calibration (`#297`, [`super::calibrate::encode`]), e.g. `all=ls:0.1/0/1/circle` |
 //! | `BOXON_PAD_NINTENDO_LABELS` | `1` to read Nintendo pads by label (A right) instead of position |
 //! | `BOXON_PAD_LEDS` | `slot` (player LEDs show the slot) or `off` |
 //! | `BOXON_PROMPT_STYLE` | `auto`, `xbox`, `playstation`, `nintendo` |
@@ -24,8 +24,10 @@
 //! | `BOXON_INPUT_BACKEND` | `auto`, `unixlib`, `hid`, `native` (`super::backend`, `#296`) |
 //!
 //! Defaults are the console's behaviour: identity layout (guide, PS and Home
-//! act as Menu, as `#222` did), no dead zone, outer threshold 1, so a run
-//! with no variables set is unchanged.
+//! act as Menu, as `#222` did) and identity calibration (no dead zone, full
+//! range), so a run with no variables set is unchanged. `BOXON_PAD_DEADZONE`
+//! (`#284`'s one dead zone for every pad) is replaced by the `all` entry of
+//! `BOXON_PAD_CAL`; a run that still sets it is told so ([`Note::LegacyDeadzone`]).
 //!
 //! Threading: values only.
 
@@ -33,6 +35,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use super::calibrate::{self, ALL_DEVICES, CalNote, Calibrations, PadCal};
 use super::{Axis, BackendRequest, Control, FaceLayout, Family, LogicalPad, PromptStyle};
 use crate::key_bindings::Action;
 
@@ -42,8 +45,8 @@ pub const ALL_PADS: &str = "all";
 /// A remap target meaning "this control does nothing".
 pub const UNBOUND: &str = "none";
 
-/// Largest inner dead zone; the outer threshold stays above it.
-pub const MAX_DEADZONE: f32 = 0.5;
+/// Largest inner dead zone; the outer range stays above it.
+pub use super::calibrate::MAX_DEADZONE;
 
 /// What player LEDs show.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -99,10 +102,6 @@ pub struct ControllerSettings {
     /// Read Nintendo-layout pads by label (A is the right button) instead of
     /// by position (the bottom button is A, as on an Xbox pad).
     pub nintendo_labels: bool,
-    /// Radial inner dead zone of both sticks, 0 to [`MAX_DEADZONE`].
-    pub deadzone: f32,
-    /// Stick deflection that already reads as full, above `deadzone`, to 1.
-    pub outer_threshold: f32,
     pub prompt_style: PromptStyle,
     pub player_leds: PlayerLeds,
     /// A user mapping file (`SDL_GameControllerDB` format) whose lines
@@ -113,6 +112,9 @@ pub struct ControllerSettings {
     /// [`ALL_PADS`] and [`Family::id`] keys. Last: TOML writes tables after
     /// plain values.
     pub profiles: BTreeMap<String, Profile>,
+    /// Stick and trigger calibration (`#297`), keyed [`ALL_DEVICES`] or by
+    /// [`calibrate::DeviceKey::id`]; a device's entry replaces `all` whole.
+    pub calibration: BTreeMap<String, PadCal>,
 }
 
 impl Default for ControllerSettings {
@@ -120,12 +122,11 @@ impl Default for ControllerSettings {
         ControllerSettings {
             profiles: BTreeMap::new(),
             nintendo_labels: false,
-            deadzone: 0.0,
-            outer_threshold: 1.0,
             prompt_style: PromptStyle::Auto,
             player_leds: PlayerLeds::Slot,
             mapping_db: String::new(),
             input_backend: BackendRequest::Auto,
+            calibration: BTreeMap::new(),
         }
     }
 }
@@ -147,6 +148,12 @@ pub enum Note {
         profile: String,
         entry: String,
     },
+    /// A calibration key that is neither `all` nor a device id.
+    UnknownDevice(String),
+    /// An unusable part of `BOXON_PAD_CAL`.
+    Calibration(CalNote),
+    /// `BOXON_PAD_DEADZONE` is set; `BOXON_PAD_CAL` replaced it.
+    LegacyDeadzone,
 }
 
 impl std::fmt::Display for Note {
@@ -168,6 +175,12 @@ impl std::fmt::Display for Note {
             Note::UnknownAxis { profile, entry } => {
                 write!(f, "{profile}: unusable axis entry \"{entry}\"")
             }
+            Note::UnknownDevice(key) => write!(f, "unknown calibration device \"{key}\""),
+            Note::Calibration(note) => write!(f, "{note}"),
+            Note::LegacyDeadzone => write!(
+                f,
+                "BOXON_PAD_DEADZONE is ignored: set the dead zone in BOXON_PAD_CAL (e.g. all=ls:0.1/0/1/circle,rs:0.1/0/1/circle)"
+            ),
         }
     }
 }
@@ -351,25 +364,6 @@ impl PadOutput {
     }
 }
 
-/// Radial dead zone and outer threshold on one stick: the deflection is
-/// rescaled from `inner..outer` to `0..1` along its direction, then each
-/// axis is clamped to -1..=1.
-///
-/// INVARIANT (#284): `(0, 1)` (the default) is the identity for every
-/// reading, the corners included: a full diagonal stays `(1, 1)`, as `#222`
-/// and XInput hand it to the title. Never clamp the magnitude to the unit
-/// circle here; that would shrink every diagonal past it (`(1, 1)` to
-/// `(0.71, 0.71)`) for users who changed nothing.
-pub fn shape_stick(x: f32, y: f32, inner: f32, outer: f32) -> (f32, f32) {
-    let magnitude = x.hypot(y);
-    if !magnitude.is_finite() || magnitude <= inner || magnitude == 0.0 {
-        return (0.0, 0.0);
-    }
-    let span = (outer - inner).max(f32::EPSILON);
-    let k = (magnitude - inner) / span / magnitude;
-    ((x * k).clamp(-1.0, 1.0), (y * k).clamp(-1.0, 1.0))
-}
-
 /// One family's resolved settings: what the HLE applies to every reading of
 /// a pad of that family.
 #[derive(Clone, Debug, PartialEq)]
@@ -377,17 +371,24 @@ pub struct Mapper {
     pub remap: Remap,
     /// Swap A/B and X/Y before the remap (Nintendo pads, by label).
     pub swap_labels: bool,
-    pub deadzone: f32,
-    pub outer_threshold: f32,
 }
 
 impl Mapper {
-    /// The title's pad for `pad`.
+    /// The title's pad for `pad`, a reading of the device calibrated by
+    /// `cal` ([`Calibrations::lookup`]).
     ///
-    /// Order: Nintendo label swap, axis sources, stick dead zones, button
-    /// targets. A button that maps to a stick direction overrides that axis.
-    pub fn apply(&self, pad: LogicalPad) -> PadOutput {
+    /// Order: calibration of the physical sticks and triggers (`#297`),
+    /// Nintendo label swap, axis sources, button targets. A button that maps
+    /// to a stick direction overrides that axis.
+    ///
+    /// INVARIANT (#297): every backend's reading (SDL3, XInput, the HID
+    /// reader) is calibrated here and only here, once; the device paths
+    /// below it apply only what the device itself needs (SDL3 its own factory
+    /// calibration, the HID reader the Switch Pro's SPI calibration), never
+    /// the user's.
+    pub fn apply(&self, pad: LogicalPad, cal: &PadCal) -> PadOutput {
         let mut pad = pad;
+        pad.axes = cal.apply(pad.axes);
         if self.swap_labels {
             let swap = |pad: &mut LogicalPad, a: Control, b: Control| {
                 let (ha, hb) = (pad.is_pressed(a), pad.is_pressed(b));
@@ -421,26 +422,14 @@ impl Mapper {
                 v.clamp(-1.0, 1.0)
             }
         };
-        let (left_x, left_y) = shape_stick(
-            axis(Axis::LeftX),
-            axis(Axis::LeftY),
-            self.deadzone,
-            self.outer_threshold,
-        );
-        let (right_x, right_y) = shape_stick(
-            axis(Axis::RightX),
-            axis(Axis::RightY),
-            self.deadzone,
-            self.outer_threshold,
-        );
         let mut out = PadOutput {
             actions: 0,
             left_trigger: axis(Axis::LeftTrigger),
             right_trigger: axis(Axis::RightTrigger),
-            left_x,
-            left_y,
-            right_x,
-            right_y,
+            left_x: axis(Axis::LeftX),
+            left_y: axis(Axis::LeftY),
+            right_x: axis(Axis::RightX),
+            right_y: axis(Axis::RightY),
         };
         for control in Control::ALL {
             if pad.is_pressed(control)
@@ -465,6 +454,7 @@ pub enum EditError {
     UnknownControl,
     UnknownTarget,
     UnknownAxis,
+    UnknownDevice,
 }
 
 impl ControllerSettings {
@@ -499,30 +489,57 @@ impl ControllerSettings {
         remap
     }
 
-    /// Dead zone and outer threshold, clamped to sane values.
-    pub fn stick_shape(&self) -> (f32, f32) {
-        let inner = if self.deadzone.is_finite() {
-            self.deadzone.clamp(0.0, MAX_DEADZONE)
-        } else {
-            0.0
-        };
-        let outer = if self.outer_threshold.is_finite() {
-            self.outer_threshold.clamp(inner + 0.05, 1.0)
-        } else {
-            1.0
-        };
-        (inner, outer)
-    }
-
     /// What the HLE applies to pads of `family`.
     pub fn mapper(&self, family: Family) -> Mapper {
-        let (deadzone, outer_threshold) = self.stick_shape();
         Mapper {
             remap: self.remap(family).0,
             swap_labels: self.nintendo_labels && family.face_layout() == FaceLayout::Nintendo,
-            deadzone,
-            outer_threshold,
         }
+    }
+
+    /// The calibrations resolved for lookups (`#297`).
+    pub fn calibrations(&self) -> Calibrations {
+        Calibrations::new(&self.calibration)
+    }
+
+    /// The calibration a run applies to the device `key` names (`all`, or a
+    /// device id as the launcher lists it), sanitized: `all` for `all` or a
+    /// key that is not a device id.
+    ///
+    /// INVARIANT (#297): resolved by [`Calibrations::lookup`], the runtime's
+    /// own rule (its serial's entry, else its ids' entry, else the only entry
+    /// with its ids for a key without a serial, else `all`), so the
+    /// launcher's editor and preview start from what a run applies, never
+    /// from `all` while an ids-only or serial entry is what the run uses.
+    pub fn calibration_for(&self, key: &str) -> PadCal {
+        let cals = self.calibrations();
+        match calibrate::DeviceKey::parse(key) {
+            Some(k) => *cals.lookup(k.vendor, k.product, k.serial.as_deref()).0,
+            None => cals.all,
+        }
+    }
+
+    /// Sets the calibration of `key` (`all` or a device id), sanitized.
+    pub fn set_calibration(&mut self, key: &str, cal: PadCal) -> Result<(), EditError> {
+        let key = calibrate::canonical_key(key).ok_or(EditError::UnknownDevice)?;
+        self.calibration.insert(key, cal.sanitized());
+        *self = self.normalized();
+        Ok(())
+    }
+
+    /// Reset to factory: a device's user layer becomes the identity (on top
+    /// of whatever the device path calibrates itself), so it no longer
+    /// inherits `all`; `all` goes back to the identity.
+    pub fn reset_calibration(&mut self, key: &str) -> Result<(), EditError> {
+        self.set_calibration(key, PadCal::default())
+    }
+
+    /// A device's own entry removed: it inherits `all` again.
+    pub fn forget_calibration(&mut self, key: &str) -> Result<(), EditError> {
+        let key = calibrate::canonical_key(key).ok_or(EditError::UnknownDevice)?;
+        self.calibration.remove(&key);
+        *self = self.normalized();
+        Ok(())
     }
 
     /// Everything wrong in the persisted profiles.
@@ -535,13 +552,20 @@ impl ControllerSettings {
             }
             Remap::default().overlay(key, profile, &mut notes);
         }
+        for key in self.calibration.keys() {
+            if !calibrate::key_ok(key) {
+                notes.push(Note::UnknownDevice(key.clone()));
+            }
+        }
         notes
     }
 
     /// The canonical form: unknown profiles and entries dropped, every
     /// profile holding only what differs from what it overrides, empty
-    /// profiles removed, dead zones clamped. Idempotent; the launcher runs it
-    /// on load and save.
+    /// profiles removed, calibration keys canonical and values clamped, an
+    /// identity `all` calibration dropped (device entries stay: an identity
+    /// one means "this pad as the device reports it"). Idempotent; the
+    /// launcher runs it on load and save.
     pub fn normalized(&self) -> ControllerSettings {
         let base = self.base_remap();
         let mut profiles = BTreeMap::new();
@@ -558,11 +582,15 @@ impl ControllerSettings {
                 profiles.insert(key.clone(), own);
             }
         }
-        let (deadzone, outer_threshold) = self.stick_shape();
+        let calibration = self
+            .calibration
+            .iter()
+            .filter_map(|(key, cal)| Some((calibrate::canonical_key(key)?, cal.sanitized())))
+            .filter(|(key, cal)| key != ALL_DEVICES || !cal.is_identity())
+            .collect();
         ControllerSettings {
             profiles,
-            deadzone,
-            outer_threshold,
+            calibration,
             mapping_db: self.mapping_db.trim().to_owned(),
             ..self.clone()
         }
@@ -657,10 +685,7 @@ impl ControllerSettings {
             .join("|");
         vec![
             ("BOXON_PAD_REMAP", remap),
-            (
-                "BOXON_PAD_DEADZONE",
-                format!("{},{}", canonical.deadzone, canonical.outer_threshold),
-            ),
+            ("BOXON_PAD_CAL", calibrate::encode(&canonical.calibration)),
             (
                 "BOXON_PAD_NINTENDO_LABELS",
                 u8::from(canonical.nintendo_labels).to_string(),
@@ -710,14 +735,14 @@ impl ControllerSettings {
                 }
             }
         }
-        if let Some(raw) = var("BOXON_PAD_DEADZONE") {
-            let mut parts = raw.split(',').map(|p| p.trim().parse::<f32>().ok());
-            if let Some(Some(inner)) = parts.next() {
-                settings.deadzone = inner;
-            }
-            if let Some(Some(outer)) = parts.next() {
-                settings.outer_threshold = outer;
-            }
+        if let Some(raw) = var("BOXON_PAD_CAL") {
+            let (entries, bad) = calibrate::decode(&raw);
+            settings.calibration = entries;
+            notes.extend(bad.into_iter().map(Note::Calibration));
+        }
+        // INVARIANT (#297): `#284`'s variable is not silently a no-op.
+        if var("BOXON_PAD_DEADZONE").is_some_and(|v| !v.trim().is_empty()) {
+            notes.push(Note::LegacyDeadzone);
         }
         if let Some(raw) = var("BOXON_PAD_NINTENDO_LABELS") {
             settings.nintendo_labels = raw.trim() == "1";
@@ -756,7 +781,7 @@ mod tests {
         let mapper = ControllerSettings::default().mapper(Family::DualSense);
         let mut pad = pressed(&[Control::A, Control::Guide, Control::Touchpad, Control::Back]);
         pad.axes = [0.25, -0.5, 1.0, 0.0, 0.75, 0.0];
-        let out = mapper.apply(pad);
+        let out = mapper.apply(pad, &PadCal::default());
         assert!(out.holds(Action::A) && out.holds(Action::Menu) && out.holds(Action::View));
         assert_eq!(
             out.actions.count_ones(),
@@ -782,17 +807,20 @@ mod tests {
 
         let out = s
             .mapper(Family::XboxSeries)
-            .apply(pressed(&[Control::A, Control::Paddle1]));
+            .apply(pressed(&[Control::A, Control::Paddle1]), &PadCal::default());
         assert!(out.holds(Action::B) && out.holds(Action::A));
 
         let ds = s.mapper(Family::DualSense);
-        let out = ds.apply(pressed(&[
-            Control::A,
-            Control::Touchpad,
-            Control::X,
-            Control::Y,
-            Control::Guide,
-        ]));
+        let out = ds.apply(
+            pressed(&[
+                Control::A,
+                Control::Touchpad,
+                Control::X,
+                Control::Y,
+                Control::Guide,
+            ]),
+            &PadCal::default(),
+        );
         assert!(
             out.holds(Action::A) && !out.holds(Action::B),
             "the family wins"
@@ -801,7 +829,10 @@ mod tests {
         assert!(!out.holds(Action::Menu), "guide unbound for DualSense");
         assert_eq!((out.left_trigger, out.right_y), (1.0, 1.0));
         // The paddle binding of `all` still holds on the DualSense.
-        assert!(ds.apply(pressed(&[Control::Paddle1])).holds(Action::A));
+        assert!(
+            ds.apply(pressed(&[Control::Paddle1]), &PadCal::default())
+                .holds(Action::A)
+        );
 
         // Rebinding `all` back to the default drops the entry; the family's
         // explicit `a=a` stays meaningful only while `all` differs.
@@ -829,7 +860,7 @@ mod tests {
             axes: [0.5, 0.25, -1.0, 0.0, 0.0, 0.25],
             ..LogicalPad::default()
         };
-        let out = s.mapper(Family::Generic).apply(pad);
+        let out = s.mapper(Family::Generic).apply(pad, &PadCal::default());
         assert_eq!(
             (out.left_y, out.right_x, out.right_trigger),
             (-0.25, 0.5, 0.75)
@@ -850,47 +881,132 @@ mod tests {
         // Position A (bottom) on a Switch pad is labelled B.
         let out = s
             .mapper(Family::SwitchPro)
-            .apply(pressed(&[Control::A, Control::Y]));
+            .apply(pressed(&[Control::A, Control::Y]), &PadCal::default());
         assert!(out.holds(Action::B) && out.holds(Action::X));
-        let out = s.mapper(Family::DualSense).apply(pressed(&[Control::A]));
+        let out = s
+            .mapper(Family::DualSense)
+            .apply(pressed(&[Control::A]), &PadCal::default());
         assert!(out.holds(Action::A));
         let off = ControllerSettings::default().mapper(Family::SwitchPro);
-        assert!(off.apply(pressed(&[Control::A])).holds(Action::A));
+        assert!(
+            off.apply(pressed(&[Control::A]), &PadCal::default())
+                .holds(Action::A)
+        );
     }
 
+    /// `#297`: the device's calibration is applied to the physical sticks
+    /// before the remap, once; the identity keeps corners (`#284` review).
     #[test]
-    fn dead_zone_and_outer_threshold_shape_the_sticks() {
-        assert_eq!(shape_stick(0.3, 0.4, 0.0, 1.0), (0.3, 0.4));
-        assert_eq!(shape_stick(0.05, 0.05, 0.1, 1.0), (0.0, 0.0));
-        let (x, y) = shape_stick(0.6, 0.0, 0.2, 0.9);
-        assert!((x - (0.4 / 0.7)).abs() < 1e-6 && y == 0.0);
-        assert_eq!(shape_stick(0.95, 0.0, 0.2, 0.9), (1.0, 0.0));
-        assert_eq!(shape_stick(f32::NAN, 0.0, 0.0, 1.0), (0.0, 0.0));
-        // `#284` review: the default keeps the corners (as #222 and XInput
-        // report them), and an outer threshold makes a diagonal full on both
-        // axes instead of shrinking it.
-        for (x, y) in [(1.0, 1.0), (-1.0, 1.0), (0.8, -0.9), (1.0, 0.0)] {
-            assert_eq!(shape_stick(x, y, 0.0, 1.0), (x, y), "({x}, {y})");
-        }
-        assert_eq!(shape_stick(0.9, 0.9, 0.0, 0.9), (1.0, 1.0));
+    fn calibration_applies_before_the_axis_remap() {
         let mut corner = LogicalPad::default();
         corner.axes[..4].copy_from_slice(&[1.0, 1.0, -1.0, 1.0]);
         let out = ControllerSettings::default()
             .mapper(Family::DualSense)
-            .apply(corner);
+            .apply(corner, &PadCal::default());
         assert_eq!(
             (out.left_x, out.left_y, out.right_x, out.right_y),
             (1.0, 1.0, -1.0, 1.0)
         );
-        let s = ControllerSettings {
-            deadzone: 2.0,
-            outer_threshold: 0.1,
-            ..ControllerSettings::default()
+        let mut s = ControllerSettings::default();
+        let cal = PadCal {
+            left: calibrate::StickCal {
+                deadzone: 0.3,
+                ..calibrate::StickCal::default()
+            },
+            ..PadCal::default()
         };
-        assert_eq!(s.stick_shape(), (MAX_DEADZONE, MAX_DEADZONE + 0.05));
+        s.set_calibration("054c:0ce6", cal).unwrap();
+        // The right stick reads the left one: the left stick's dead zone
+        // goes with it (calibration is physical).
+        s.set_axis(ALL_PADS, "rightx", "leftx", false).unwrap();
         let mut pad = LogicalPad::default();
-        pad.axes[0] = 0.4;
-        assert_eq!(s.mapper(Family::XInput).apply(pad).left_x, 0.0);
+        pad.axes[0] = 0.25;
+        pad.axes[2] = 0.25;
+        let cals = s.calibrations();
+        let (own, _) = cals.lookup(0x054c, 0x0ce6, None);
+        let out = s.mapper(Family::DualSense).apply(pad, own);
+        assert_eq!((out.left_x, out.right_x), (0.0, 0.0));
+        let (other, m) = cals.lookup(0x057e, 0x2009, None);
+        assert_eq!(m, calibrate::Match::All);
+        let out = s.mapper(Family::SwitchPro).apply(pad, other);
+        assert_eq!((out.left_x, out.right_x), (0.25, 0.25));
+    }
+
+    #[test]
+    fn calibration_edits_reset_and_normalize() {
+        let mut s = ControllerSettings::default();
+        let dz = |v| PadCal {
+            right_trigger: calibrate::TriggerCal {
+                deadzone: v,
+                max: 1.0,
+            },
+            ..PadCal::default()
+        };
+        s.set_calibration("all", dz(0.1)).unwrap();
+        assert_eq!(s.calibration_for("057E:2009").right_trigger.deadzone, 0.1);
+        s.set_calibration("057E:2009:AB-CD", dz(2.0)).unwrap();
+        assert_eq!(
+            s.calibration["057e:2009:abcd"].right_trigger.deadzone,
+            calibrate::MAX_DEADZONE,
+            "sanitized under its canonical key"
+        );
+        // Reset to factory: the identity user layer, which no longer
+        // inherits `all`.
+        s.reset_calibration("057e:2009:abcd").unwrap();
+        assert!(s.calibration["057e:2009:abcd"].is_identity());
+        assert!(s.calibration_for("057e:2009:abcd").is_identity());
+        s.forget_calibration("057e:2009:abcd").unwrap();
+        assert_eq!(
+            s.calibration_for("057e:2009:abcd").right_trigger.deadzone,
+            0.1
+        );
+        // An identity `all` is dropped.
+        s.reset_calibration(ALL_DEVICES).unwrap();
+        assert!(s.calibration.is_empty());
+        assert_eq!(
+            s.set_calibration("dualsense", PadCal::default()),
+            Err(EditError::UnknownDevice)
+        );
+        s.calibration.insert("joypad".into(), PadCal::default());
+        assert_eq!(s.notes(), [Note::UnknownDevice("joypad".into())]);
+        assert!(s.normalized().calibration.is_empty());
+    }
+
+    /// `#297` review: the launcher's editor resolves a device as a run does
+    /// (`Calibrations::lookup`): a pad listed with its serial whose model has
+    /// an ids-only entry, or listed without a serial while one serial entry
+    /// has its ids, shows that entry, not `all`.
+    #[test]
+    fn the_editor_resolves_a_device_as_a_run_does() {
+        let mut s = ControllerSettings::default();
+        let dz = |v| PadCal {
+            left: calibrate::StickCal {
+                deadzone: v,
+                ..calibrate::StickCal::default()
+            },
+            ..PadCal::default()
+        };
+        s.set_calibration(ALL_DEVICES, dz(0.05)).unwrap();
+        s.set_calibration("054c:0ce6", dz(0.2)).unwrap();
+        s.set_calibration("057e:2009:abcd", dz(0.3)).unwrap();
+        let cals = s.calibrations();
+        for (key, (vendor, product), serial, want) in [
+            (
+                "054c:0ce6:a0ab51123456",
+                (0x054c, 0x0ce6),
+                Some("A0:AB:51:12:34:56"),
+                0.2,
+            ),
+            ("057e:2009", (0x057e, 0x2009), None, 0.3),
+            ("057e:2009:abcd", (0x057e, 0x2009), Some("ab-cd"), 0.3),
+            ("057e:2009:ffff", (0x057e, 0x2009), Some("ffff"), 0.05),
+            ("045e:0b12", (0x045e, 0x0b12), None, 0.05),
+        ] {
+            let shown = s.calibration_for(key);
+            assert_eq!(shown, *cals.lookup(vendor, product, serial).0, "{key}");
+            assert_eq!(shown.left.deadzone, want, "{key}");
+        }
+        assert_eq!(s.calibration_for(ALL_DEVICES).left.deadzone, 0.05);
     }
 
     #[test]
@@ -900,7 +1016,7 @@ mod tests {
             defaults,
             [
                 ("BOXON_PAD_REMAP", String::new()),
-                ("BOXON_PAD_DEADZONE", "0,1".to_owned()),
+                ("BOXON_PAD_CAL", String::new()),
                 ("BOXON_PAD_NINTENDO_LABELS", "0".to_owned()),
                 ("BOXON_PAD_LEDS", "slot".to_owned()),
                 ("BOXON_PROMPT_STYLE", "auto".to_owned()),
@@ -910,8 +1026,6 @@ mod tests {
         );
         let mut s = ControllerSettings {
             nintendo_labels: true,
-            deadzone: 0.1,
-            outer_threshold: 0.9,
             prompt_style: PromptStyle::PlayStation,
             player_leds: PlayerLeds::Off,
             mapping_db: " /home/u/pads.txt ".to_owned(),
@@ -921,7 +1035,24 @@ mod tests {
         s.bind(ALL_PADS, "paddle2", "y").unwrap();
         s.bind("switch_pro", "misc1", "view").unwrap();
         s.set_axis("switch_pro", "lefty", "lefty", true).unwrap();
+        s.set_calibration(
+            "all",
+            PadCal {
+                left: calibrate::StickCal {
+                    deadzone: 0.1,
+                    outer: 0.9,
+                    ..calibrate::StickCal::default()
+                },
+                ..PadCal::default()
+            },
+        )
+        .unwrap();
+        s.reset_calibration("057e:2009").unwrap();
         let env = s.to_env();
+        assert_eq!(
+            env.iter().find(|(k, _)| *k == "BOXON_PAD_CAL").unwrap().1,
+            "057e:2009=|all=ls:0.1/0/0.9/circle"
+        );
         assert_eq!(env[0].1, "all:paddle2=y|switch_pro:misc1=view,lefty=lefty~");
         let vars: BTreeMap<&str, String> = env.iter().cloned().collect();
         let (back, notes) = ControllerSettings::from_vars(|k| vars.get(k).cloned());
@@ -948,5 +1079,15 @@ mod tests {
         hand.profiles.insert("arcade".into(), Profile::default());
         assert_eq!(hand.notes(), [Note::UnknownProfile("arcade".into())]);
         assert!(hand.normalized().profiles.is_empty());
+        // `#284`'s dead zone variable is reported, not silently dropped; a
+        // bad calibration entry is reported and the rest kept.
+        let (s, notes) = ControllerSettings::from_vars(|k| match k {
+            "BOXON_PAD_DEADZONE" => Some("0.2,1".to_owned()),
+            "BOXON_PAD_CAL" => Some("all=lt:0.1/0.9,lx:1|bogus=".to_owned()),
+            _ => None,
+        });
+        assert_eq!(notes.len(), 3, "{notes:?}");
+        assert!(notes.contains(&Note::LegacyDeadzone));
+        assert_eq!(s.calibration["all"].left_trigger.deadzone, 0.1);
     }
 }

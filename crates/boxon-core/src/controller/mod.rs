@@ -12,10 +12,15 @@
 //!    [`LogicalPad`] through an `SDL_GameControllerDB`-format mapping line
 //!    (built-in lines per [`family::Family`], or the user's file). XInput pads
 //!    are already Xbox-layout and skip this layer.
-//! 2. **Remap** ([`remap`]): the user's per-family profile (Nintendo label
-//!    swap, axis sources and inversion, radial dead zone and outer threshold,
-//!    button targets including back paddles, touchpad click and capture).
-//! 3. The result is a [`remap::PadOutput`] the HLE (`boxon-hle` `gameinput`)
+//! 2. **Calibration** ([`calibrate`], `#297`): the user's per-device centre,
+//!    range, dead zone, anti-dead zone, outer range, gate shape and trigger
+//!    range, on the physical sticks and triggers, for every backend alike.
+//!    Below this layer a device path applies only what the device needs
+//!    (SDL3 its own factory calibration; the HID reader the Switch Pro's).
+//! 3. **Remap** ([`remap`]): the user's per-family profile (Nintendo label
+//!    swap, axis sources and inversion, button targets including back
+//!    paddles, touchpad click and capture).
+//! 4. The result is a [`remap::PadOutput`] the HLE (`boxon-hle` `gameinput`)
 //!    turns into the title's reading.
 //!
 //! Pads as a Windows host reports them (HID interfaces, XInput slots) are
@@ -33,6 +38,7 @@
 //! Threading: values only; nothing here is shared or locked.
 
 pub mod backend;
+pub mod calibrate;
 pub mod family;
 pub mod host;
 pub mod remap;
@@ -41,6 +47,7 @@ pub mod sdl;
 use serde::{Deserialize, Serialize};
 
 pub use backend::{BackendRequest, InputBackend};
+pub use calibrate::PadCal;
 pub use family::{FaceLayout, Family};
 pub use remap::{ControllerSettings, PadOutput};
 
