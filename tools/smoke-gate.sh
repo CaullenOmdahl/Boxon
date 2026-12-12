@@ -5,6 +5,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 # shellcheck source=tools/run-env.sh
 . "$SCRIPT_DIR/run-env.sh"
+# shellcheck source=tools/lib/gpu-lock.sh
+. "$SCRIPT_DIR/lib/gpu-lock.sh"
 
 NO_BUILD=0
 FAST=0
@@ -317,15 +319,8 @@ PY
   EFFECTIVE_DATA_DIR="$STAGED_DATA"
 fi
 
-LOCK_FILE="/tmp/boxon-smoke-gate.lock"
-exec 9>"$LOCK_FILE"
-if ! flock -n 9; then
-  echo "[smoke-gate] Waiting for existing smoke-gate run ($LOCK_FILE)..."
-  flock -w 600 9 || {
-    echo "[smoke-gate] ERROR: timed out waiting for $LOCK_FILE" >&2
-    exit 1
-  }
-fi
+# One GPU run at a time (#306); a bench-scenarios.sh sweep already holds it for all of its runs.
+boxon_gpu_lock smoke-gate || exit 1
 
 restore_overlay() {
   if [[ "${KEEP_WINESERVER}" -eq 0 ]]; then

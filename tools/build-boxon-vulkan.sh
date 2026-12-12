@@ -9,6 +9,8 @@ TARGET_VULKAN="$CACHE_ROOT/boxon-vulkan"
 TARGET_WINE="$CACHE_ROOT/boxon-wine"
 TARGET_GREENFIELD="$CACHE_ROOT/boxon-greenfield"
 BIN_DIR="${BOXON_BIN_DIR:-$HOME/.cache/boxon-vulkan/bin}"
+# shellcheck source=tools/lib/gpu-lock.sh
+. "$SCRIPT_DIR/lib/gpu-lock.sh"
 
 MODE="all"
 FAST=0
@@ -31,11 +33,19 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
+# Replaces $dst while no run is using $BIN_DIR: the GPU run lock (#306) is held for the copy only,
+# never for a cargo build, so a long build does not stall a run and a run never loses its binaries.
+# A sweep (bench-scenarios.sh) that already holds the lock passes straight through.
 install_bin() {
     local src="$1"
     local dst="$2"
+    if ! boxon_gpu_lock build-boxon-vulkan; then
+        echo "[build-boxon-vulkan] $src is built but not installed; re-run once the run ends, or set BOXON_GPU_LOCK_WAIT=<seconds> to wait longer" >&2
+        return 1
+    fi
     cp "$src" "${dst}.tmp"
     mv -f "${dst}.tmp" "$dst"
+    boxon_gpu_unlock
 }
 
 # The build host's libSDL3.so.0 as its real file (symlinks resolved), or nothing: $BOXON_SDL3_SRC,
