@@ -357,6 +357,11 @@ impl Probe {
         true
     }
 
+    /// [`first_time`](Self::first_time) without recording `desc`.
+    pub fn would_log(&self, desc: Desc) -> bool {
+        self.descs.len() < MAX_LINES && !self.descs.contains(&desc)
+    }
+
     /// Whether the guard `reason` has not been logged yet (and within [`MAX_LINES`]).
     pub fn first_guard(&mut self, reason: &'static str) -> bool {
         if self.guards.len() >= MAX_LINES || self.guards.contains(&reason) {
@@ -379,6 +384,13 @@ fn probe() -> std::sync::MutexGuard<'static, Probe> {
 /// Whether `desc` still needs its summary line (process-wide).
 pub fn wants_summary(desc: Desc) -> bool {
     probe().first_time(desc)
+}
+
+/// Whether `desc` would still get its summary line, without taking it: `XDspActivate` keeps the
+/// drift probe's IR edges only for a descriptor the worker will log. Only the worker takes a
+/// line, and a refusal never turns into an acceptance, so a `false` here stays `false`.
+pub fn summary_pending(desc: Desc) -> bool {
+    probe().would_log(desc)
 }
 
 /// Logs a guard that keeps a stream from convolving, once per `reason` (a stable key) with the

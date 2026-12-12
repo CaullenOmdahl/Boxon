@@ -32,6 +32,14 @@
 //! fails that stream's hand-off ([`run_caught`]); the worker goes on with the next job.
 //! The title's thread holds the queue lock only for an O(1) push; the worker holds it only for an
 //! O(1) pop. One job's owned copy (at most `MAX_IR_FLOATS` floats) exists at a time.
+//!
+//! Drift probe (U27, read-only; no behaviour change): the worker copies the IR up to
+//! `handoff_us` after activation, so a title that frees or rewrites it in between would get a
+//! reverb from whatever is there. `XDspActivate` therefore keeps the first and last
+//! [`EDGE_BYTES`] bytes of the IR ([`Edges`], two fault-safe reads, never retried; a failed read
+//! is "unknown"), and the worker compares them with the same bytes of its copy ([`drift`]) and
+//! appends `ir_drift=same|changed|unknown` and the activation-to-copy delay to the IR summary
+//! line. `changed` still uses the copy.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -46,6 +54,9 @@ use super::{SAMPLE_RATE, probe};
 pub const MAX_QUEUED: usize = 256;
 /// Floats the worker copies out of title memory between two cancellation checks (64 KiB).
 pub const CHUNK_FLOATS: usize = 16 << 10;
+
+/// Bytes of the IR's start and of its end kept at activation for the drift probe.
+pub const EDGE_BYTES: usize = 16;
 
 const PENDING: u8 = 0;
 const READY: u8 = 1;
@@ -124,6 +135,70 @@ impl Default for Handoff {
     }
 }
 
+/// The first and last [`EDGE_BYTES`] bytes of a title's IR as `XDspActivate` saw them (fewer when
+/// the IR is shorter; both ends then overlap).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Edges {
+    len: usize,
+    first: [u8; EDGE_BYTES],
+    last: [u8; EDGE_BYTES],
+}
+
+/// Whether the IR's edges at the worker's copy equal the activation-time ones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Drift {
+    Same,
+    Changed,
+    /// An edge read failed at activation (nothing to compare with).
+    Unknown,
+}
+
+impl Drift {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Same => "same",
+            Self::Changed => "changed",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// The IR's edges, read with `read` (`(address, destination) -> readable`); `None` if either
+/// read fails. Two reads of at most [`EDGE_BYTES`], never retried, never waiting.
+pub(super) fn snapshot_with(ir: usize, ir_floats: usize, mut read: impl FnMut(usize, &mut [u8]) -> bool) -> Option<Box<Edges>> {
+    let len = EDGE_BYTES.min(ir_floats * 4);
+    let mut edges = Box::new(Edges {
+        len,
+        first: [0; EDGE_BYTES],
+        last: [0; EDGE_BYTES],
+    });
+    let end = ir + ir_floats * 4;
+    (read(ir, &mut edges.first[..len]) && read(end - len, &mut edges.last[..len])).then_some(edges)
+}
+
+/// The IR's edges now: `XDspActivate`'s whole cost of the drift probe (two tiny reads out of
+/// memory the CPU reads slowly, microseconds). Never faults; `None` if a read fails.
+pub fn snapshot(ir: usize, ir_floats: usize) -> Option<Box<Edges>> {
+    snapshot_with(ir, ir_floats, read_title)
+}
+
+/// Compares the activation-time `edges` with the same bytes of the worker's `copy`.
+pub fn drift(edges: Option<&Edges>, copy: &[f32]) -> Drift {
+    let Some(e) = edges else {
+        return Drift::Unknown;
+    };
+    let bytes = |i: usize| copy[i / 4].to_ne_bytes()[i % 4];
+    let end = copy.len() * 4;
+    let same = (0..e.len).all(|i| bytes(i) == e.first[i] && bytes(end - e.len + i) == e.last[i]);
+    if same { Drift::Same } else { Drift::Changed }
+}
+
+/// The drift fields appended to the IR summary line: `ir_drift=` and the delay in ms from
+/// `XDspActivate` to the end of the worker's copy.
+pub fn drift_fields(d: Drift, delay: Duration) -> String {
+    format!("ir_drift={} drift_delay_ms={}", d.name(), delay.as_millis())
+}
+
 /// What the worker needs to prepare one stream's engine.
 pub struct Job {
     /// Address of the title's IR (`ir_floats` floats).
@@ -134,6 +209,10 @@ pub struct Job {
     pub channels: usize,
     pub layout: IrLayout,
     pub desc: probe::Desc,
+    /// The IR's edges at activation (`None`: unknown, or not taken for a repeated descriptor).
+    pub edges: Option<Box<Edges>>,
+    /// Time `XDspActivate` spent reading them.
+    pub edge_us: u64,
     pub handoff: Arc<Handoff>,
 }
 
@@ -260,13 +339,13 @@ fn copy_out(src: usize, dst: &mut [f32], handoff: &Handoff) -> bool {
 }
 
 #[cfg(windows)]
-fn read_title(src: usize, dst: &mut [u8]) -> bool {
+pub(super) fn read_title(src: usize, dst: &mut [u8]) -> bool {
     boxon_gpu_vk::read_title_memory(src as *const u8, dst)
 }
 
 /// Off Windows there is no title (tests): the IR is our own memory, alive for the job.
 #[cfg(not(windows))]
-fn read_title(src: usize, dst: &mut [u8]) -> bool {
+pub(super) fn read_title(src: usize, dst: &mut [u8]) -> bool {
     // SAFETY: tests keep the IR alive until its job has run.
     unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst.as_mut_ptr(), dst.len()) };
     true
@@ -317,6 +396,8 @@ pub fn run(job: Job) {
         channels,
         layout,
         desc,
+        edges,
+        edge_us,
         handoff,
     } = job;
     let started = Instant::now();
@@ -349,8 +430,10 @@ pub fn run(job: Job) {
     let copied = Instant::now();
     if probe::wants_summary(desc) {
         let s = probe::summarize(&floats, ir_channels, frames);
+        // Diagnostics only: `changed` still uses the copy.
+        let drift = drift_fields(drift(edges.as_deref(), &floats), copied - handoff.queued_at);
         tracing::info!(
-            "audio DSP impulse response summary (U27): {}",
+            "audio DSP impulse response summary (U27): {} | {drift}",
             probe::line(desc, layout, SAMPLE_RATE, &s)
         );
         for (reason, outcome) in probe::summary_guards(&s, layout, frames) {
@@ -386,6 +469,7 @@ pub fn run(job: Job) {
         ir_channels,
         ir_len_ms = (partitions as u64 * frames as u64 * 1000) / u64::from(SAMPLE_RATE),
         cpu_read_slow = slow,
+        edge_us,
         queued_us = us(started - handoff.queued_at),
         copy_us = us(copied - started),
         summary_us = us(summarized - copied),
