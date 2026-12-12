@@ -52,11 +52,17 @@ pub(super) fn choose(
     Some((scene, ui))
 }
 
-/// The two planes' parameters (`scene` / `ui`: their image sizes) and what validation refused.
+/// The two planes' parameters (`scene`: its image size; `ui`: the UI image shown and its size) and
+/// what validation refused.
+///
+/// INVARIANT (#216): plane 1's parameters describe the resource plane 1 names; when the UI image
+/// shown is another one (the decoded resource was not a known image and the old choice was taken),
+/// they are refused and the UI keeps the defaults
+/// (`tests::ui_parameters_apply_only_to_the_plane_they_name`).
 pub(super) fn descs(
     decoded: Option<&PresentPlanes>,
     scene: (u32, u32),
-    ui: Option<(u32, u32)>,
+    ui: Option<(u64, u32, u32)>,
     use_params: bool,
 ) -> (Planes, Vec<&'static str>) {
     let mut planes = Planes::default();
@@ -69,10 +75,14 @@ pub(super) fn descs(
         planes.scene = desc;
         refused.extend(r);
     }
-    if let (Some(p), Some((w, h))) = (d.planes.get(1), ui) {
-        let (desc, r) = PlaneDesc::from_present(p, 1, w, h);
-        planes.ui = desc;
-        refused.extend(r);
+    if let (Some(p), Some((id, w, h))) = (d.planes.get(1), ui) {
+        if p.resources.first() == Some(&id) {
+            let (desc, r) = PlaneDesc::from_present(p, 1, w, h);
+            planes.ui = desc;
+            refused.extend(r);
+        } else {
+            refused.push("UI plane parameters (plane 1 names another resource than the UI shown)");
+        }
     }
     (planes, refused)
 }
@@ -196,9 +206,9 @@ mod tests {
     #[test]
     fn plane_parameters_map_only_when_applied_and_valid() {
         let d = two_planes();
-        let (off, r) = descs(Some(&d), (1920, 1080), Some((3840, 2160)), false);
+        let (off, r) = descs(Some(&d), (1920, 1080), Some((0xB, 3840, 2160)), false);
         assert_eq!((off, r.len()), (Planes::default(), 0));
-        let (on, r) = descs(Some(&d), (1920, 1080), Some((3840, 2160)), true);
+        let (on, r) = descs(Some(&d), (1920, 1080), Some((0xB, 3840, 2160)), true);
         assert!(r.is_empty());
         assert_eq!(on.scene.src_rect, Some([0, 0, 1920, 1080]));
         assert_eq!(
@@ -208,8 +218,20 @@ mod tests {
         );
         assert_eq!(on.ui.dst_rect, Some([0.0, 0.0, 1.0, 1.0]));
         // A scene source rectangle past the image is refused and left at the default.
-        let (on, r) = descs(Some(&d), (1280, 720), Some((3840, 2160)), true);
+        let (on, r) = descs(Some(&d), (1280, 720), Some((0xB, 3840, 2160)), true);
         assert_eq!((on.scene.src_rect, r), (None, vec!["source rectangle"]));
+    }
+
+    #[test]
+    fn ui_parameters_apply_only_to_the_plane_they_name() {
+        let d = two_planes();
+        // The UI shown is the hinted 0xC (plane 1's 0xB was not a known image): plane 1's
+        // straight alpha and rectangle are not applied to it.
+        let (on, r) = descs(Some(&d), (1920, 1080), Some((0xC, 3840, 2160)), true);
+        assert_eq!(on.ui, PlaneDesc::default());
+        assert_eq!(on.scene.src_rect, Some([0, 0, 1920, 1080]), "the scene's still apply");
+        assert_eq!(r.len(), 1);
+        assert!(r[0].starts_with("UI plane parameters"));
     }
 
     #[test]
