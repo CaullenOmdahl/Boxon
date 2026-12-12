@@ -1229,5 +1229,20 @@ input[type="checkbox"]:disabled {
 .ctl-features { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 .ctl-feature.ctl-driven { color: var(--ok); border-color: var(--ok); }
 .ctl-feature.ctl-disabled { opacity: 0.55; text-decoration: line-through; cursor: help; }
+.cal-row { display: flex; flex-wrap: wrap; gap: 18px; margin-top: 12px; }
+.cal-col { flex: 1 1 260px; min-width: 0; }
+.cal-grid { margin-top: 8px; }
+.cal-stick { display: block; }
+.cal-stick .cal-bg { fill: var(--surface-well); }
+.cal-stick .cal-gate { fill: none; stroke: var(--border-strong); stroke-width: 1.5; }
+.cal-stick .cal-outer { fill: none; stroke: var(--ok); stroke-dasharray: 3 3; }
+.cal-stick .cal-dead { fill: var(--border); stroke: var(--fault); stroke-dasharray: 2 2; }
+.cal-stick .cal-raw { fill: none; stroke: var(--ink-muted); stroke-width: 1.5; }
+.cal-stick .cal-out { fill: var(--signal); }
+.cal-trigger { position: relative; height: 14px; border-radius: 4px; background: var(--surface-well); overflow: hidden; border: 1px solid var(--border); }
+.cal-trigger-dead { position: absolute; inset: 0 auto 0 0; background: var(--border); }
+.cal-trigger-max { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--ok); }
+.cal-trigger-raw { position: absolute; left: 0; top: 0; height: 4px; width: 0; background: var(--ink-muted); }
+.cal-trigger-out { position: absolute; left: 0; bottom: 0; height: 8px; width: 0; background: var(--signal); }
 .ctl-select { min-width: 220px; }
 .ctl-focus { outline: 2px solid var(--signal, #e8a33d); border-radius: 6px; }

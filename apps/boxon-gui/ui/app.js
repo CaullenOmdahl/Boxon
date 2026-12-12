@@ -31,6 +31,9 @@ const state = {
   // Controllers (#284): the view from `controllers_view` for `profile`, the last device scan,
   // the mapping-file check, the published prompt style, and a running Gamepad API listen.
   ctl: { view: null, loading: false, failed: false, profile: "all", detect: null, detecting: false, dbCheck: null, prompt: null, listen: null, focus: null },
+  // #297 calibration step: the device being calibrated, its draft calibration, the browser pad
+  // read for the live view, a running capture, and the live loop's frame.
+  cal: { device: "all", draft: null, loadedFor: null, loading: false, pad: null, capture: null, frame: null, inFlight: false },
 };
 
 function inferOverlayProfileMode(cfg) {
@@ -1424,6 +1427,330 @@ function renderControllerDevices() {
     ${body}`;
 }
 
+// ---- Calibration (#297) ----------------------------------------------------------------------
+// One calibration per pad (key `vvvv:pppp[:serial]`, the ids and serial the runtime looks it up
+// with) or "All controllers" (`all`). Every edit goes through `controllers_edit`
+// (`set_calibration` / `reset_calibration` / `forget_calibration`), and the live view's shaped
+// dot comes from `controllers_cal_preview`, the core model a run applies: the page never computes
+// the shaping itself. Live axes come from the web view's Gamepad API (the reading "find a button"
+// uses); without it, or without a pad it sees, the captures are disabled with the reason.
+
+const CAL_SIZE = 110;
+
+function calDevices() {
+  const devices = [{ key: "all", label: "All controllers" }];
+  const seen = new Set(["all"]);
+  for (const d of state.ctl.detect?.devices || []) {
+    if (!d.cal_key || seen.has(d.cal_key)) continue;
+    seen.add(d.cal_key);
+    devices.push({ key: d.cal_key, label: `${d.family.label} (${d.name || d.cal_key})`, vendor: d.vendor, product: d.product });
+  }
+  for (const key of Object.keys(ctlSettings().calibration || {})) {
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const [vendor, product] = key.split(":");
+    devices.push({ key, label: `${key} (not connected)`, vendor, product });
+  }
+  return devices;
+}
+
+// Vendor and product from a Gamepad API id: Chromium / WebView2 "(... Vendor: 054c Product: 0ce6)",
+// Firefox / WebKit "054c-0ce6-Name".
+function padIds(id) {
+  const m = /Vendor:\s*([0-9a-f]{1,4})\s+Product:\s*([0-9a-f]{1,4})/i.exec(id) || /^([0-9a-f]{1,4})-([0-9a-f]{1,4})-/i.exec(id);
+  return m ? [m[1].toLowerCase().padStart(4, "0"), m[2].toLowerCase().padStart(4, "0")] : null;
+}
+
+function browserPads() {
+  if (typeof navigator.getGamepads !== "function") return [];
+  return Array.from(navigator.getGamepads() || []).filter(Boolean);
+}
+
+// The browser pad shown for the device: the user's pick, else the one with its ids, else the first.
+function calPad() {
+  const pads = browserPads();
+  const picked = pads.find((p) => p.index === state.cal.pad);
+  if (picked) return picked;
+  const dev = calDevices().find((d) => d.key === state.cal.device);
+  const byIds = dev && dev.vendor ? pads.find((p) => (padIds(p.id) || []).join(":") === `${dev.vendor}:${dev.product}`) : null;
+  return byIds || pads[0] || null;
+}
+
+// A browser pad's reading in the runtime's order: sticks with Y up, triggers 0..1.
+function padAxes(pad) {
+  const a = (i) => Number(pad.axes[i] || 0);
+  const t = (i) => Number(pad.buttons[i]?.value || 0);
+  return [a(0), -a(1), a(2), -a(3), t(6), t(7)];
+}
+
+// Why the captures cannot run now ("" when they can).
+function calCaptureBlock() {
+  if (typeof navigator.getGamepads !== "function") return "This launcher's web view has no Gamepad API, so it cannot read live axes; set the values by hand.";
+  if (state.cal.device === "all") return "Centre and range belong to one pad: choose it above.";
+  const pad = calPad();
+  if (!pad) return "No pad is visible to the web view yet: press a button on it.";
+  if (pad.mapping !== "standard") return "The web view does not report this pad in the standard layout, so its axes cannot be told apart; set the values by hand.";
+  return "";
+}
+
+async function loadCalibration() {
+  const key = state.cal.device;
+  try {
+    const cal = await invoke("controllers_cal_get", { settings: ctlSettings(), device: key });
+    state.cal.draft = cal;
+    state.cal.loadedFor = key;
+  } catch (e) {
+    addToast("fault", "Calibration:", e);
+  }
+  if (state.view === "settings") render();
+}
+
+async function saveCalibration(op) {
+  await applyControllerEdit(op);
+  await loadCalibration();
+}
+
+function gateShape(gate, r, cls) {
+  const c = CAL_SIZE / 2;
+  const k = (CAL_SIZE / 2 - 6) * r;
+  if (gate === "square") return `<rect class="${cls}" x="${c - k}" y="${c - k}" width="${2 * k}" height="${2 * k}"/>`;
+  if (gate === "octagon") {
+    const pts = Array.from({ length: 8 }, (_, i) => `${c + k * Math.cos((i * Math.PI) / 4)},${c - k * Math.sin((i * Math.PI) / 4)}`).join(" ");
+    return `<polygon class="${cls}" points="${pts}"/>`;
+  }
+  return `<circle class="${cls}" cx="${c}" cy="${c}" r="${k}"/>`;
+}
+
+function stickSvg(id, stick) {
+  const c = CAL_SIZE / 2;
+  return `<svg class="cal-stick" viewBox="0 0 ${CAL_SIZE} ${CAL_SIZE}" width="${CAL_SIZE}" height="${CAL_SIZE}" aria-label="${id} stick">
+    <rect class="cal-bg" x="0" y="0" width="${CAL_SIZE}" height="${CAL_SIZE}"/>
+    ${gateShape(stick.gate, 1, "cal-gate")}
+    ${gateShape(stick.gate, stick.outer, "cal-outer")}
+    ${stick.deadzone > 0 ? gateShape(stick.gate, stick.deadzone, "cal-dead") : ""}
+    <circle class="cal-raw" id="cal-${id}-raw" cx="${c}" cy="${c}" r="3"/>
+    <circle class="cal-out" id="cal-${id}-out" cx="${c}" cy="${c}" r="4"/>
+  </svg>`;
+}
+
+function triggerBar(id, t) {
+  return `<div class="cal-trigger"><div class="cal-trigger-dead" style="width:${t.deadzone * 100}%"></div><div class="cal-trigger-max" style="left:${t.max * 100}%"></div><div class="cal-trigger-raw" id="cal-${id}-raw"></div><div class="cal-trigger-out" id="cal-${id}-out"></div></div>`;
+}
+
+function calSlider(path, label, min, max, value, tip) {
+  return `<div class="form-label">${esc(label)} ${hintTip(tip)}</div>
+    <div class="form-row"><input type="range" data-cal="${path}" min="${min}" max="${max}" step="0.01" value="${value}"><span class="muted" data-cal-label="${path}">${Math.round(value * 100)}%</span></div>`;
+}
+
+function renderCalibration(cv) {
+  const lim = cv.calibration;
+  const devices = calDevices();
+  if (!devices.some((d) => d.key === state.cal.device)) state.cal.device = "all";
+  if (state.cal.loadedFor !== state.cal.device && !state.cal.loading) {
+    state.cal.loading = true;
+    loadCalibration().finally(() => (state.cal.loading = false));
+  }
+  const cal = state.cal.draft;
+  const own = state.cal.device !== "all" && (ctlSettings().calibration || {})[state.cal.device];
+  const block = calCaptureBlock();
+  const pads = browserPads();
+  const pad = calPad();
+  const cap = state.cal.capture;
+  const stickControls = (side, name) => {
+    const st = cal[side];
+    return `<div class="cal-col">
+      <div style="font-weight:700;margin-bottom:6px;">${name} stick</div>
+      ${stickSvg(side, st)}
+      <div class="form-grid cal-grid">
+        ${calSlider(`${side}.deadzone`, "Dead zone", 0, lim.max_deadzone, st.deadzone, "Radial: deflection up to here reads as centred. 0 is the pad as it reports.")}
+        ${calSlider(`${side}.anti_deadzone`, "Anti-dead zone", 0, lim.max_anti_deadzone, st.anti_deadzone, "Where the output starts just past the dead zone, for a title that has its own dead zone. 0 is off.")}
+        ${calSlider(`${side}.outer`, "Outer range", Math.min(1, st.deadzone + lim.min_span), 1, st.outer, "Deflection that already reads as full. 100% is the pad as it reports.")}
+        <div class="form-label">Gate ${hintTip("The shape of the stick's gate: where full deflection is in each direction. It moves the dead zone and outer range, not the reading itself.")}</div>
+        <div class="segmented">${lim.gates.map((g) => `<button class="seg-btn ${st.gate === g ? "active" : ""}" data-cal-gate="${side}" data-gate="${g}" type="button">${g[0].toUpperCase() + g.slice(1)}</button>`).join("")}</div>
+      </div>
+    </div>`;
+  };
+  const triggerControls = (side, name) => {
+    const t = cal[side];
+    return `<div class="cal-col">
+      <div style="font-weight:700;margin-bottom:6px;">${name}</div>
+      ${triggerBar(side, t)}
+      <div class="form-grid cal-grid">
+        ${calSlider(`${side}.deadzone`, "Dead zone", 0, lim.max_deadzone, t.deadzone, "Pull up to here reads as released.")}
+        ${calSlider(`${side}.max`, "Full at", Math.min(1, t.deadzone + lim.min_span), 1, t.max, "Pull that already reads as full. 100% is the pad as it reports.")}
+      </div>
+    </div>`;
+  };
+  return `
+    <div style="margin-top:18px;">
+      <div class="form-row" style="justify-content:space-between;">
+        <div class="form-row">
+          <span style="font-weight:700;">Calibration</span>
+          ${hintTip("Per pad: centre, range, dead zone, anti-dead zone, outer range, gate and trigger range, applied to every input backend the same way. A Switch Pro's own factory calibration is applied first (read from the pad over HID; under the SDL3 backend SDL applies it). Captures read the pad through the launcher's web view, which may calibrate a little differently from a run; check the result in game.")}
+          <select class="select" id="sel-cal-device">${devices.map((d) => `<option value="${esc(d.key)}" ${d.key === state.cal.device ? "selected" : ""}>${esc(d.label)}${(ctlSettings().calibration || {})[d.key] ? " *" : ""}</option>`).join("")}</select>
+        </div>
+        <div class="form-row">
+          <button class="btn btn-sm" id="btn-cal-reset" type="button" title="${state.cal.device === "all" ? "Every value back to the pad as it reports" : "This pad's own layer back to the identity: the pad as it reports, with its factory calibration"}">${state.cal.device === "all" ? "Reset" : "Reset to factory"}</button>
+          ${own ? `<button class="btn btn-sm" id="btn-cal-forget" type="button">Use All controllers' settings</button>` : ""}
+        </div>
+      </div>
+      ${
+        !cal
+          ? `<div class="muted" style="font-size:12.5px;">Loading calibration...</div>`
+          : `
+      <div class="form-row" style="margin-top:8px;gap:8px;flex-wrap:wrap;">
+        <span class="muted" style="font-size:12px;">Live from:</span>
+        <select class="select" id="sel-cal-pad" ${pads.length ? "" : "disabled"}>${pads.length ? pads.map((p) => `<option value="${p.index}" ${pad && p.index === pad.index ? "selected" : ""}>${esc(p.id)}</option>`).join("") : `<option>No pad seen by the web view</option>`}</select>
+        <button class="btn btn-sm" id="btn-cal-center" type="button" ${block || cap ? `disabled title="${esc(block || "A capture is running")}"` : ""}>Capture centre</button>
+        <button class="btn btn-sm" id="btn-cal-range" type="button" ${block || (cap && cap.kind !== "range") ? `disabled title="${esc(block || "A capture is running")}"` : ""}>${cap && cap.kind === "range" ? "Done: save range" : "Capture range"}</button>
+      </div>
+      <div class="muted" style="font-size:12px;margin-top:4px;" id="cal-status">${esc(cap ? (cap.kind === "center" ? "Leave both sticks and triggers at rest..." : "Rotate both sticks around their gates a few times and pull both triggers fully, then press Done.") : block)}</div>
+      <div class="cal-row">${stickControls("left", "Left")}${stickControls("right", "Right")}</div>
+      <div class="cal-row">${triggerControls("left_trigger", "Left trigger")}${triggerControls("right_trigger", "Right trigger")}</div>
+      <div class="muted" style="font-size:12px;">Centre / range: left X ${cal.left.x.center.toFixed(3)} (${cal.left.x.min.toFixed(2)}..${cal.left.x.max.toFixed(2)}), Y ${cal.left.y.center.toFixed(3)} (${cal.left.y.min.toFixed(2)}..${cal.left.y.max.toFixed(2)}); right X ${cal.right.x.center.toFixed(3)} (${cal.right.x.min.toFixed(2)}..${cal.right.x.max.toFixed(2)}), Y ${cal.right.y.center.toFixed(3)} (${cal.right.y.min.toFixed(2)}..${cal.right.y.max.toFixed(2)}). Grey: the pad's reading; filled: what the title gets.</div>`
+      }
+    </div>`;
+}
+
+function stopCalibrationLive() {
+  if (state.cal.frame) cancelAnimationFrame(state.cal.frame);
+  state.cal.frame = null;
+  state.cal.capture = null;
+}
+
+// The live loop: reads the pad, feeds a running capture, and draws the reading and the core
+// model's output. Stops itself when the calibration view is gone.
+function calibrationTick() {
+  state.cal.frame = null;
+  if (state.view !== "settings" || !document.getElementById("cal-left-raw")) return;
+  const pad = calPad();
+  if (pad && state.cal.draft) {
+    const axes = padAxes(pad);
+    feedCapture(axes);
+    drawCal("raw", axes);
+    if (!state.cal.inFlight) {
+      state.cal.inFlight = true;
+      invoke("controllers_cal_preview", { cal: state.cal.draft, axes })
+        .then((out) => drawCal("out", out))
+        .catch(() => {})
+        .finally(() => (state.cal.inFlight = false));
+    }
+  }
+  state.cal.frame = requestAnimationFrame(calibrationTick);
+}
+
+function drawCal(kind, axes) {
+  const c = CAL_SIZE / 2;
+  const k = CAL_SIZE / 2 - 6;
+  for (const [side, x, y] of [["left", axes[0], axes[1]], ["right", axes[2], axes[3]]]) {
+    const dot = document.getElementById(`cal-${side}-${kind}`);
+    if (dot) {
+      dot.setAttribute("cx", c + x * k);
+      dot.setAttribute("cy", c - y * k);
+    }
+  }
+  for (const [side, v] of [["left_trigger", axes[4]], ["right_trigger", axes[5]]]) {
+    const bar = document.getElementById(`cal-${side}-${kind}`);
+    if (bar) bar.style.width = `${Math.max(0, Math.min(1, v)) * 100}%`;
+  }
+}
+
+function feedCapture(axes) {
+  const cap = state.cal.capture;
+  if (!cap) return;
+  if (cap.kind === "center") {
+    cap.sum = cap.sum.map((v, i) => v + axes[i]);
+    cap.n += 1;
+    if (performance.now() - cap.started > 1000 && cap.n > 10) finishCenter(cap);
+  } else {
+    cap.min = cap.min.map((v, i) => Math.min(v, axes[i]));
+    cap.max = cap.max.map((v, i) => Math.max(v, axes[i]));
+  }
+}
+
+function finishCenter(cap) {
+  state.cal.capture = null;
+  const mean = cap.sum.map((v) => v / cap.n);
+  const cal = structuredClone(state.cal.draft);
+  [cal.left.x.center, cal.left.y.center, cal.right.x.center, cal.right.y.center] = mean.slice(0, 4);
+  saveCalibration({ op: "set_calibration", device: state.cal.device, cal });
+}
+
+function finishRange(cap) {
+  state.cal.capture = null;
+  const cal = structuredClone(state.cal.draft);
+  const span = state.ctl.view?.calibration?.min_span ?? 0.05;
+  const axes = [cal.left.x, cal.left.y, cal.right.x, cal.right.y];
+  let short = 0;
+  axes.forEach((a, i) => {
+    // A side that did not move past the centre keeps its range.
+    if (cap.min[i] < a.center - span) a.min = cap.min[i];
+    else short++;
+    if (cap.max[i] > a.center + span) a.max = cap.max[i];
+    else short++;
+  });
+  for (const [t, i] of [[cal.left_trigger, 4], [cal.right_trigger, 5]]) {
+    if (cap.max[i] > t.deadzone + span) t.max = cap.max[i];
+  }
+  if (short) addToast("fault", "Calibration:", `${short} stick direction(s) did not move; their range is unchanged.`);
+  saveCalibration({ op: "set_calibration", device: state.cal.device, cal });
+}
+
+function bindCalibrationHandlers(root) {
+  if (state.cal.draft && !state.cal.frame && root.querySelector("#cal-left-raw")) state.cal.frame = requestAnimationFrame(calibrationTick);
+  const dev = root.querySelector("#sel-cal-device");
+  if (dev) {
+    dev.onchange = () => {
+      stopCalibrationLive();
+      state.cal.device = dev.value;
+      state.cal.pad = null;
+      state.cal.draft = null;
+      state.cal.loadedFor = null;
+      render();
+    };
+  }
+  const padSel = root.querySelector("#sel-cal-pad");
+  if (padSel) padSel.onchange = () => {
+    state.cal.pad = Number(padSel.value);
+    render();
+  };
+  const on = (id, fn) => {
+    const el = root.querySelector(`#${id}`);
+    if (el) el.onclick = fn;
+  };
+  on("btn-cal-reset", () => saveCalibration({ op: "reset_calibration", device: state.cal.device }));
+  on("btn-cal-forget", () => saveCalibration({ op: "forget_calibration", device: state.cal.device }));
+  on("btn-cal-center", () => {
+    state.cal.capture = { kind: "center", sum: [0, 0, 0, 0, 0, 0], n: 0, started: performance.now() };
+    render();
+  });
+  on("btn-cal-range", () => {
+    const cap = state.cal.capture;
+    if (cap && cap.kind === "range") finishRange(cap);
+    else {
+      state.cal.capture = { kind: "range", min: [1, 1, 1, 1, 1, 1], max: [-1, -1, -1, -1, 0, 0], started: performance.now() };
+      render();
+    }
+  });
+  root.querySelectorAll("[data-cal-gate]").forEach((btn) => {
+    btn.onclick = () => {
+      const cal = structuredClone(state.cal.draft);
+      cal[btn.dataset.calGate].gate = btn.dataset.gate;
+      saveCalibration({ op: "set_calibration", device: state.cal.device, cal });
+    };
+  });
+  root.querySelectorAll("[data-cal]").forEach((el) => {
+    const [side, field] = el.dataset.cal.split(".");
+    el.oninput = () => {
+      // Live: the preview follows the slider before it is saved.
+      state.cal.draft[side][field] = Number(el.value);
+      const l = root.querySelector(`[data-cal-label="${el.dataset.cal}"]`);
+      if (l) l.textContent = `${Math.round(Number(el.value) * 100)}%`;
+    };
+    el.onchange = () => saveCalibration({ op: "set_calibration", device: state.cal.device, cal: state.cal.draft });
+  });
+}
+
 function renderControllersPanel() {
   const s = ctlSettings();
   const cv = state.ctl.view;
@@ -1432,7 +1759,7 @@ function renderControllersPanel() {
     <p class="muted" style="margin:0 0 12px;font-size:12.5px;">
       Xbox pads are read through XInput (impulse triggers through Windows.Gaming.Input on native Windows; not under Wine / Proton). DualSense, DualShock 4, DualShock 3 and Switch Pro pads are read directly,
       and other pads through a mapping line (SDL GameControllerDB format) from your own file.
-      Remaps apply per controller family on top of "All controllers". Changes apply the next time a game starts.
+      Remaps apply per controller family on top of "All controllers"; calibration (dead zones, centre, range) applies per pad on top of "All controllers". Changes apply the next time a game starts.
       Lightbar color and trigger haptics are in Overlay &amp; Profiles, Custom.
     </p>`;
   if (!cv) return `<div class="panel">${header}<div class="muted">${state.ctl.failed ? "Controller settings could not be loaded." : "Loading controller settings..."}</div></div>`;
@@ -1480,8 +1807,6 @@ function renderControllersPanel() {
   const notes = (cv.notes || []).map((n) => `<div class="muted" style="font-size:12px;">${esc(n)}</div>`).join("");
   const db = state.ctl.dbCheck;
   const prompt = state.ctl.prompt;
-  const deadzone = Number(s.deadzone ?? 0);
-  const outer = Number(s.outer_threshold ?? 1);
   const gain = Number(state.config.rumble_gain_db ?? 0);
 
   return `
@@ -1520,12 +1845,6 @@ function renderControllersPanel() {
         <div class="form-label">Nintendo buttons ${hintTip("Off (console behaviour): the bottom face button is A on every pad. On: Switch pads are read by their labels, so the button marked A (on the right) is A.")}</div>
         <label class="form-row" style="cursor:pointer;"><input id="chk-ctl-nintendo" type="checkbox" ${s.nintendo_labels ? "checked" : ""}><span>Read Switch pads by label</span></label>
 
-        <div class="form-label">Stick dead zone ${hintTip("Radial inner dead zone of both sticks. 0 is the console behaviour.")}</div>
-        <div class="form-row"><input id="rng-ctl-deadzone" type="range" min="0" max="${cv.max_deadzone}" step="0.01" value="${deadzone}"><span class="muted" id="lbl-ctl-deadzone">${Math.round(deadzone * 100)}%</span></div>
-
-        <div class="form-label">Stick outer threshold ${hintTip("Deflection that already reads as full. 100% is the console behaviour.")}</div>
-        <div class="form-row"><input id="rng-ctl-outer" type="range" min="0.5" max="1" step="0.01" value="${outer}"><span class="muted" id="lbl-ctl-outer">${Math.round(outer * 100)}%</span></div>
-
         <div class="form-label">Rumble strength ${hintTip("Gain on every rumble motor and trigger effect, XInput and HID pads alike (BOXON_HAPTICS_GAIN_DB). 0 dB is unchanged.")}</div>
         <div class="form-row"><input id="rng-ctl-gain" type="range" min="-30" max="6" step="1" value="${gain}"><span class="muted" id="lbl-ctl-gain">${gain > 0 ? "+" : ""}${gain} dB</span></div>
 
@@ -1537,6 +1856,8 @@ function renderControllersPanel() {
         </div>
         ${db ? `<div></div><div class="muted" style="font-size:12px;${db.ok ? "" : "color:var(--fault);"}">${esc(db.message)}${db.errors.slice(0, 5).map((e) => `<div>${esc(e)}</div>`).join("")}</div>` : ""}
       </div>
+
+      ${renderCalibration(cv)}
 
       <div class="form-row" style="margin-top:18px;justify-content:space-between;">
         <div class="form-row">
@@ -1634,8 +1955,6 @@ function bindControllerHandlers(root) {
     };
     el.onchange = () => setAndSave(() => apply(Number(el.value)));
   };
-  slider("rng-ctl-deadzone", "lbl-ctl-deadzone", (v) => `${Math.round(v * 100)}%`, (v) => (s.deadzone = v));
-  slider("rng-ctl-outer", "lbl-ctl-outer", (v) => `${Math.round(v * 100)}%`, (v) => (s.outer_threshold = v));
   slider("rng-ctl-gain", "lbl-ctl-gain", (v) => `${v > 0 ? "+" : ""}${v} dB`, (v) => (state.config.rumble_gain_db = v));
   const db = root.querySelector("#inp-ctl-db");
   if (db) {
@@ -1671,6 +1990,7 @@ function bindControllerHandlers(root) {
     render();
   });
   on("btn-ctl-reset-profile", () => applyControllerEdit({ op: "reset_profile" }));
+  bindCalibrationHandlers(root);
   on("btn-ctl-listen", () => {
     if (state.ctl.listen) stopPadListen();
     else startPadListen();
@@ -1887,8 +2207,9 @@ function render() {
     bindControllerHandlers(container);
     if (!state.ctl.view && !state.ctl.failed) refreshControllerView();
     if (!state.ctl.detect && !state.ctl.detecting) refreshControllerDevices();
-  } else if (state.ctl.listen) {
-    stopPadListen();
+  } else {
+    if (state.ctl.listen) stopPadListen();
+    stopCalibrationLive();
   }
   bindActionButtons(container);
   renderWarmOnly();
