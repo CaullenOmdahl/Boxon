@@ -21,7 +21,7 @@
 //! left the dirty set with the failed try and waited for the next write report, which often never
 //! matched (the pool-window writes are matched by backing address, and the backing ranges were
 //! those of the last fill that worked): stale textures (audit A1).
-use crate::fx::{HashMap, HashSet};
+use crate::fx::HashMap;
 use ash::vk;
 use std::collections::BTreeSet;
 use std::sync::Mutex;
@@ -116,9 +116,9 @@ pub struct TexWatch {
     /// Sorted, merged `[start, end)` virtual descriptor-heap windows bound by the current `Execute`'s
     /// root descriptor tables so active-draw slots get priority headroom and drain first (#210).
     pub active_root_ranges: Vec<(u64, u64)>,
-    /// Paced speculative `index_slots` placed-image slot addresses queued for a future present.
-    pub paced_slots: std::collections::VecDeque<u64>,
-    pub paced_set: HashSet<u64>,
+    /// Paced speculative `index_slots` placed-image slot addresses queued for a future present:
+    /// the dedup set and its four priority buckets (`pacedq`, #283).
+    pub paced_set: crate::pacedq::PacedSlots,
     pub paced_pop_frame: Option<u64>,
 }
 
@@ -169,6 +169,14 @@ pub(crate) const PREWARM_PLACED_MAX_COUNT: u32 = 64;
 pub(crate) const PREWARM_PLACED_MAX_US: u64 = 1_500;
 /// Root-table priority window size in bytes (`128` 32-byte descriptor slots from table base).
 pub(crate) const ROOT_TABLE_PRIORITY_WINDOW: u64 = 128 * 32;
+
+/// Whether `addr` lies in one of `ranges` (sorted, merged `[start, end)` root-table windows,
+/// `TexWatch::active_root_ranges`).
+#[inline]
+pub(crate) fn in_root_ranges(ranges: &[(u64, u64)], addr: u64) -> bool {
+    let idx = ranges.partition_point(|&(s, _)| s <= addr);
+    idx > 0 && addr < ranges[idx - 1].1
+}
 
 fn pages(start: u64, len: u64) -> std::ops::Range<u64> {
     start / PAGE..(start + len.max(1)).div_ceil(PAGE)
@@ -480,8 +488,7 @@ impl TexWatch {
     /// Returns `true` when `addr` falls within one of the current `Execute`'s bound root-table windows.
     #[inline]
     pub fn is_active_root_addr(&self, addr: u64) -> bool {
-        let idx = self.active_root_ranges.partition_point(|&(s, _)| s <= addr);
-        idx > 0 && addr < self.active_root_ranges[idx - 1].1
+        in_root_ranges(&self.active_root_ranges, addr)
     }
 
     /// Whether speculative `index_slots` placed-image creation has reached its per-present budget

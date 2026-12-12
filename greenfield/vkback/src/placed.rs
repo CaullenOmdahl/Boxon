@@ -4,7 +4,9 @@
 //!
 //! Also the `index_slots` pacing of placed-image creation (#210, #233): which texture the
 //! per-present budget (counters in `texwatch.rs`) refuses, and the queue of slots written again
-//! later. Renderer thread only, on `&mut VulkanBackend`.
+//! later: four priority buckets (`pacedq.rs`, #283) this module classifies slots into
+//! ([`pace_placed_slot`]) and drains ([`drain_paced_slots`]). Renderer thread only, on
+//! `&mut VulkanBackend`.
 
 use crate::{fmt, ResourceDesc, VulkanBackend, GPU_FILLED, GPU_UNFILLED};
 use frame::backend::Backend;
@@ -57,6 +59,12 @@ pub(crate) fn is_packed_tail_sized(rd: &ResourceDesc) -> bool {
 /// Whether `rd` is a texture of at most `TINY_PLACED_MAX_BYTES` over all mips and layers, 1D
 /// lookup tables included (#233). Targets, MSAA and unknown formats are not.
 pub(crate) fn is_tiny_placed(rd: &ResourceDesc) -> bool {
+    placed_bytes_at_most(rd, crate::texwatch::TINY_PLACED_MAX_BYTES)
+}
+
+/// Whether `rd` is a texture of at most `cap` texel or block bytes over all mips and layers (the
+/// count of #233, stopping as soon as it passes `cap`). Targets, MSAA and unknown formats are not.
+pub(crate) fn placed_bytes_at_most(rd: &ResourceDesc, cap: u64) -> bool {
     if !matches!(rd.dimension, 2..=4) || (rd.flags & 7) != 0 || rd.samples > 1 {
         return false;
     }
@@ -74,7 +82,7 @@ pub(crate) fn is_tiny_placed(rd: &ResourceDesc) -> bool {
             _ => u64::from(rd.depth_or_array.max(1)),
         };
         bytes = bytes.saturating_add(width.saturating_mul(height).saturating_mul(deep).saturating_mul(u64::from(unit)));
-        if bytes > crate::texwatch::TINY_PLACED_MAX_BYTES {
+        if bytes > cap {
             return false;
         }
     }
@@ -375,11 +383,15 @@ impl VulkanBackend {
                 // INVARIANT (#210): When speculative `index_slots` placed-image creation is over
                 // its per-present budget (including active-root bonus headroom) and a lower-mip
                 // placed image is already resident, preserve `held_from`, keep `self.images[&id]`
-                // alive, and leave its existing slots bound; queue `v_addr` into `paced_slots` and
-                // `uncache` so it upgrades once budget allows.
+                // alive, and leave its existing slots bound; queue `v_addr` into `paced_set` and
+                // `uncache` so it upgrades once budget allows (the resident lower mips are its
+                // fallback: bucket 1 when active, #283).
                 let over = self.desc.index_slots && self.live;
-                if over && self.res.images.get(&id).map(|i| i.desc).is_some_and(|d| self.index_placed_over_budget_rd(&d, v_addr)) {
-                    self.index_placed_pace(v_addr);
+                if over
+                    && let Some(d) = self.res.images.get(&id).map(|i| i.desc)
+                    && self.index_placed_over_budget_rd(&d, v_addr)
+                {
+                    self.index_placed_pace(v_addr, &d, true);
                     self.desc.uncache.push(v_addr);
                     return;
                 }
@@ -575,15 +587,22 @@ impl VulkanBackend {
         }
     }
 
-    /// Queues a paced speculative placed-image slot for uncache + retry on a later `Present`.
-    pub(crate) fn index_placed_pace(&mut self, addr: u64) {
-        pace_placed_slot(&mut self.res.texw, addr);
+    /// Queues a paced speculative placed-image slot of texture `rd` for uncache + retry on a later
+    /// `Present`, in its priority bucket (#283). `fallback`: the slot shows something meanwhile
+    /// (a tail-mip image, its previous ready SRV, or the resident lower mips); `false` means it
+    /// binds null.
+    pub(crate) fn index_placed_pace(&mut self, addr: u64, rd: &ResourceDesc, fallback: bool) {
+        let small = placed_bytes_at_most(rd, crate::pacedq::SMALL_PACED_MAX_BYTES);
+        pace_placed_slot(&mut self.res.texw, addr, small, fallback);
     }
 
     /// Drains up to the remaining present budget of paced placed-image slots into `uncache` and
     /// `retry_slots` at most once per `self.frame_no`.
     pub(crate) fn take_paced_slots(&mut self) {
-        if self.res.texw.paced_pop_frame == Some(self.res.frame_no) || self.res.texw.paced_slots.is_empty() || self.index_placed_over_budget() {
+        if self.res.texw.paced_pop_frame == Some(self.res.frame_no)
+            || self.res.texw.paced_set.is_empty()
+            || self.index_placed_over_budget()
+        {
             return;
         }
         let prev_gtt = self.res.life.next_in_gtt;
@@ -593,17 +612,30 @@ impl VulkanBackend {
     }
 }
 
-/// Queues a paced speculative `index_slots` placed-image slot once in FIFO order without
-/// uncaching or scheduling a same-frame retry.
-pub(crate) fn pace_placed_slot(texw: &mut crate::texwatch::TexWatch, addr: u64) {
-    if texw.paced_set.insert(addr) {
-        texw.paced_slots.push_back(addr);
-    }
+/// Queues a paced speculative `index_slots` placed-image slot once, without uncaching it or
+/// scheduling a same-frame retry, in the bucket of its class (`pacedq`, #283): active (inside the
+/// current `Execute`'s root-table windows, #210) and showing nothing → 0, active with `fallback`
+/// → 1, else `small` (`<= SMALL_PACED_MAX_BYTES`) → 2, else 3. A queued slot paced again with a
+/// higher class moves up.
+pub(crate) fn pace_placed_slot(
+    texw: &mut crate::texwatch::TexWatch,
+    addr: u64,
+    small: bool,
+    fallback: bool,
+) {
+    let active = texw.is_active_root_addr(addr);
+    let class = crate::pacedq::PacedClass {
+        active,
+        fallback,
+        small,
+    };
+    texw.paced_set.push(addr, class);
 }
 
 /// Drains up to `INDEX_PLACED_MAX_COUNT - placed_index_made` live paced addresses into `uncache`
-/// and `retry_slots` at most once per `frame_no`, draining slots inside `texw.active_root_ranges`
-/// first before falling back to FIFO order (#210).
+/// and `retry_slots` at most once per `frame_no`. Slots inside `texw.active_root_ranges` (the
+/// `Execute` about to run) move up to bucket 0/1 first (#210), then the buckets drain 0 → 1 → 2 →
+/// 3, FIFO within each (#283). An empty queue returns at once: no promotion, no frame mark.
 pub(crate) fn drain_paced_slots(
     texw: &mut crate::texwatch::TexWatch,
     uncache: &mut Vec<u64>,
@@ -611,37 +643,25 @@ pub(crate) fn drain_paced_slots(
     frame_no: u64,
     can_place: bool,
 ) {
-    if texw.paced_pop_frame == Some(frame_no) || texw.paced_slots.is_empty() || !can_place || texw.index_placed_over_budget(frame_no) {
+    if texw.paced_pop_frame == Some(frame_no)
+        || texw.paced_set.is_empty()
+        || !can_place
+        || texw.index_placed_over_budget(frame_no)
+    {
         return;
     }
     texw.paced_pop_frame = Some(frame_no);
     let budget = (crate::texwatch::INDEX_PLACED_MAX_COUNT as usize).saturating_sub(texw.placed_index_made as usize);
-    let mut popped = 0usize;
-    if !texw.active_root_ranges.is_empty() && budget > 0 {
-        let mut deferred = std::collections::VecDeque::with_capacity(texw.paced_slots.len());
-        while let Some(addr) = texw.paced_slots.pop_front() {
-            if !texw.paced_set.contains(&addr) {
-                continue;
-            }
-            if popped < budget && texw.is_active_root_addr(addr) {
-                texw.paced_set.remove(&addr);
-                uncache.push(addr);
-                retry_slots.push(addr);
-                popped += 1;
-            } else {
-                deferred.push_back(addr);
-            }
-        }
-        texw.paced_slots = deferred;
+    if budget == 0 {
+        return;
     }
-    while popped < budget {
-        let Some(addr) = texw.paced_slots.pop_front() else { break };
-        if texw.paced_set.remove(&addr) {
-            uncache.push(addr);
-            retry_slots.push(addr);
-            popped += 1;
-        }
-    }
+    texw.paced_set.promote_active(&texw.active_root_ranges);
+    // INVARIANT (#283): `PacedSlots::drain` takes bucket 0 → 1 → 2 → 3; urgent active slots that
+    // would bind null never wait behind speculative upgrades.
+    texw.paced_set.drain(budget, |addr| {
+        uncache.push(addr);
+        retry_slots.push(addr);
+    });
 }
 
 #[cfg(test)]
@@ -682,10 +702,10 @@ mod tests {
         }
         assert!(texw.index_placed_over_budget(1));
 
-        pace_placed_slot(&mut texw, 0x1000);
-        pace_placed_slot(&mut texw, 0x1000);
-        pace_placed_slot(&mut texw, 0x2000);
-        assert_eq!(texw.paced_slots.iter().copied().collect::<Vec<_>>(), vec![0x1000, 0x2000]);
+        pace_placed_slot(&mut texw, 0x1000, false, false);
+        pace_placed_slot(&mut texw, 0x1000, false, false);
+        pace_placed_slot(&mut texw, 0x2000, false, false);
+        assert_eq!(texw.paced_set.live_order(), vec![0x1000, 0x2000]);
         assert_eq!(texw.paced_set.len(), 2);
         assert!(uncache.is_empty());
         assert!(retry_slots.is_empty());
@@ -695,7 +715,7 @@ mod tests {
         assert!(uncache.is_empty());
         assert!(retry_slots.is_empty());
         assert_eq!(texw.paced_pop_frame, None);
-        assert_eq!(texw.paced_slots.len(), 2);
+        assert_eq!(texw.paced_set.len(), 2);
     }
 
     #[test]
@@ -705,7 +725,7 @@ mod tests {
         let mut texw = TexWatch::default();
         let (mut uncache, mut retry_slots) = (Vec::new(), Vec::new());
         for i in 0..total {
-            pace_placed_slot(&mut texw, 0x1000 + i * 32);
+            pace_placed_slot(&mut texw, 0x1000 + i * 32, false, false);
         }
 
         // Frame 2 with Place::None (`can_place = false`): does not drain or mark frame popped.
@@ -724,7 +744,7 @@ mod tests {
         assert_eq!(uncache, expected_first);
         assert_eq!(retry_slots, expected_first);
         assert_eq!(texw.paced_pop_frame, Some(2));
-        assert_eq!(texw.paced_slots.len(), (total - first_take) as usize);
+        assert_eq!(texw.paced_set.len(), (total - first_take) as usize);
 
         // Second Execute in the same frame 2: still under cap made, but already drained this frame.
         uncache.clear();
@@ -732,7 +752,7 @@ mod tests {
         drain_paced_slots(&mut texw, &mut uncache, &mut retry_slots, 2, true);
         assert!(uncache.is_empty());
         assert!(retry_slots.is_empty());
-        assert_eq!(texw.paced_slots.len(), (total - first_take) as usize);
+        assert_eq!(texw.paced_set.len(), (total - first_take) as usize);
 
         // Frame 3 already over time budget: skipped.
         texw.index_placed_record(3, crate::texwatch::INDEX_PLACED_MAX_US);
@@ -745,7 +765,7 @@ mod tests {
         let expected_last: Vec<u64> = (first_take..total).map(|i| 0x1000 + i * 32).collect();
         assert_eq!(uncache, expected_last);
         assert_eq!(retry_slots, expected_last);
-        assert!(texw.paced_slots.is_empty());
+        assert!(texw.paced_set.is_empty());
         assert!(texw.paced_set.is_empty());
     }
 
@@ -756,7 +776,7 @@ mod tests {
         let mut texw = TexWatch::default();
         let (mut uncache, mut retry_slots) = (Vec::new(), Vec::new());
         for i in 0..total {
-            pace_placed_slot(&mut texw, 0x2000 + i * 32);
+            pace_placed_slot(&mut texw, 0x2000 + i * 32, false, false);
         }
         let skipped = [0u64, 2, 5, 10];
         for i in skipped {
@@ -768,7 +788,7 @@ mod tests {
         assert_eq!(expected.len(), cap as usize);
         assert_eq!(retry_slots, expected);
         assert_eq!(uncache, expected);
-        assert!(texw.paced_slots.is_empty());
+        assert!(texw.paced_set.is_empty());
         assert!(texw.paced_set.is_empty());
     }
 
@@ -842,7 +862,7 @@ mod tests {
         assert!(be.res.kept_shown.is_empty());
         assert_eq!(be.res.base_replaced, 0);
         assert_eq!(be.res.slot_img.get(5), Some(&id));
-        assert_eq!(be.res.texw.paced_slots.iter().copied().collect::<Vec<_>>(), vec![v_addr]);
+        assert_eq!(be.res.texw.paced_set.live_order(), vec![v_addr]);
         assert!(be.res.texw.paced_set.contains(&v_addr));
         assert_eq!(be.desc.uncache, vec![v_addr]);
 
@@ -876,14 +896,15 @@ mod tests {
         assert!(super::is_packed_tail_sized(&rd_small));
         assert_eq!(super::tail_mip_first(&rd_small, 0), None);
 
-        // Verify drain_paced_slots drains active_root_ranges ahead of earlier FIFO slots.
+        // Verify drain_paced_slots drains active_root_ranges ahead of earlier FIFO slots (slots
+        // queued before the window was bound move up at the drain, #283).
         let mut texw = TexWatch::default();
         for _ in 0..(crate::texwatch::INDEX_PLACED_MAX_COUNT - 2) {
             texw.index_placed_record(5, 1);
         }
-        pace_placed_slot(&mut texw, 0x1000);
-        pace_placed_slot(&mut texw, 0x2000);
-        pace_placed_slot(&mut texw, 0x8020); // inside active root table [0x8000, 0x9000)
+        pace_placed_slot(&mut texw, 0x1000, false, false);
+        pace_placed_slot(&mut texw, 0x2000, false, false);
+        pace_placed_slot(&mut texw, 0x8020, false, false); // inside active root table [0x8000, 0x9000)
         texw.active_root_ranges.push((0x8000, 0x9000));
 
         let (mut uncache, mut retry_slots) = (Vec::new(), Vec::new());
@@ -891,7 +912,91 @@ mod tests {
         // Budget was 2: active root slot 0x8020 drains FIRST, followed by FIFO head 0x1000; 0x2000 remains.
         assert_eq!(retry_slots, vec![0x8020, 0x1000]);
         assert_eq!(uncache, vec![0x8020, 0x1000]);
-        assert_eq!(texw.paced_slots.iter().copied().collect::<Vec<_>>(), vec![0x2000]);
+        assert_eq!(texw.paced_set.live_order(), vec![0x2000]);
+    }
+
+    /// Budget left to drain in `frame`: `INDEX_PLACED_MAX_COUNT - made`.
+    fn texw_with_budget(frame: u64, left: u32) -> TexWatch {
+        let mut texw = TexWatch::default();
+        for _ in 0..(crate::texwatch::INDEX_PLACED_MAX_COUNT - left) {
+            texw.index_placed_record(frame, 1);
+        }
+        texw
+    }
+
+    #[test]
+    fn drain_takes_urgent_high_normal_low_in_order_283() {
+        let mut texw = texw_with_budget(5, 3);
+        texw.active_root_ranges.push((0x8000, 0x9000));
+        pace_placed_slot(&mut texw, 0x1000, false, false); // low: large, not drawn
+        pace_placed_slot(&mut texw, 0x2000, true, true); // normal: small, not drawn
+        pace_placed_slot(&mut texw, 0x8020, false, true); // high: drawn, tail/previous SRV shown
+        pace_placed_slot(&mut texw, 0x8040, false, false); // urgent: drawn, binds null
+        pace_placed_slot(&mut texw, 0x8060, true, false); // urgent, behind 0x8040
+        let (mut uncache, mut retry_slots) = (Vec::new(), Vec::new());
+        drain_paced_slots(&mut texw, &mut uncache, &mut retry_slots, 5, true);
+        assert_eq!(retry_slots, vec![0x8040, 0x8060, 0x8020]);
+        assert_eq!(uncache, retry_slots);
+        drain_paced_slots(&mut texw, &mut uncache, &mut retry_slots, 6, true);
+        assert_eq!(retry_slots, vec![0x8040, 0x8060, 0x8020, 0x2000, 0x1000]);
+        assert!(texw.paced_set.is_empty());
+        let line = texw.paced_set.take_window_line().unwrap();
+        let want = "drained urgent 2 high 1 normal 1 low 1, promoted 0, queued now 0";
+        assert!(line.contains(want), "{line}");
+        assert_eq!(texw.paced_set.take_window_line(), None, "a new window");
+    }
+
+    #[test]
+    fn a_queued_slot_moves_up_when_paced_again_from_an_active_draw_283() {
+        let mut texw = texw_with_budget(5, 2);
+        pace_placed_slot(&mut texw, 0x1000, false, false);
+        pace_placed_slot(&mut texw, 0x8020, false, true);
+        pace_placed_slot(&mut texw, 0x1020, false, false);
+        assert_eq!(texw.paced_set.bucket_of(0x8020), Some(3), "not drawn yet");
+        // A later Execute binds its table and the slot is paced again, its fallback gone.
+        texw.active_root_ranges.push((0x8000, 0x9000));
+        pace_placed_slot(&mut texw, 0x8020, false, false);
+        assert_eq!(texw.paced_set.bucket_of(0x8020), Some(0));
+        assert_eq!(texw.paced_set.len(), 3);
+        let (mut uncache, mut retry_slots) = (Vec::new(), Vec::new());
+        drain_paced_slots(&mut texw, &mut uncache, &mut retry_slots, 5, true);
+        assert_eq!(retry_slots, vec![0x8020, 0x1000]);
+        drain_paced_slots(&mut texw, &mut uncache, &mut retry_slots, 6, true);
+        // Drained once: its stale bucket-3 entry is skipped.
+        assert_eq!(retry_slots, vec![0x8020, 0x1000, 0x1020]);
+        assert!(texw.paced_set.is_empty());
+    }
+
+    /// Under budget nothing is paced: the drain is a no-op that marks no frame, promotes nothing
+    /// and logs nothing, as before #283.
+    #[test]
+    fn under_budget_the_queue_stays_empty_and_the_drain_does_nothing_283() {
+        let mut texw = TexWatch::default();
+        texw.active_root_ranges.push((0x8000, 0x9000));
+        assert!(!texw.index_placed_over_budget_for(1, 0x8020));
+        let (mut uncache, mut retry_slots) = (Vec::new(), Vec::new());
+        drain_paced_slots(&mut texw, &mut uncache, &mut retry_slots, 1, true);
+        assert!(uncache.is_empty() && retry_slots.is_empty());
+        assert_eq!(texw.paced_pop_frame, None);
+        assert_eq!(texw.paced_set.take_window_line(), None);
+    }
+
+    #[test]
+    fn small_paced_textures_are_at_most_256_kib_283() {
+        use super::placed_bytes_at_most;
+        let cap = crate::pacedq::SMALL_PACED_MAX_BYTES;
+        // RGBA8 256x256 is exactly 256 KiB; its second mip passes it.
+        assert!(placed_bytes_at_most(&desc(3, 256, 256, 1, 1, 28), cap));
+        assert!(!placed_bytes_at_most(&desc(3, 256, 256, 1, 2, 28), cap));
+        // BC7 512x512: 256 KiB of 16-byte blocks.
+        assert!(placed_bytes_at_most(&desc(3, 512, 512, 1, 1, 98), cap));
+        assert!(!placed_bytes_at_most(&desc(3, 2048, 2048, 1, 12, 98), cap));
+        let lut = desc(2, 13, 1, 1, 1, 28);
+        let tiny = crate::texwatch::TINY_PLACED_MAX_BYTES;
+        assert_eq!(
+            placed_bytes_at_most(&lut, tiny),
+            super::is_tiny_placed(&lut)
+        );
     }
 
     fn desc(dimension: u32, width: u64, height: u32, layers: u16, mips: u16, format: u32) -> crate::ResourceDesc {
@@ -992,7 +1097,7 @@ mod tests {
         }
         assert_eq!(be.write_placed_texture_slot(a, Some(1), false, &words, &rest, address), Some(true));
         assert_eq!(be.write_placed_texture_slot(b, Some(2), false, &words, &rest, address), Some(true));
-        assert_eq!(be.res.texw.paced_slots.iter().copied().collect::<Vec<_>>(), vec![a, b]);
+        assert_eq!(be.res.texw.paced_set.live_order(), vec![a, b]);
         assert!(be.res.images.is_empty());
         assert!(be.desc.uncache.is_empty(), "a null slot's words stay cached until the queue drains");
         // A UAV write is never answered here.

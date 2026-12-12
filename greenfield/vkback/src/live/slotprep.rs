@@ -266,7 +266,7 @@ pub(super) struct SlotPrepSnap<'a> {
     pub(super) desc_boff: [u64; 2],
     pub(super) desc_dsz: [u64; 2],
     pub(super) desc_cnt: [u32; 2],
-    pub(super) paced_set: &'a crate::fx::HashSet<u64>,
+    pub(super) paced_set: &'a crate::pacedq::PacedSlots,
     pub(super) structure_views: &'a std::collections::HashMap<u32, crate::rtas::StructureViewBinding>,
     pub(super) sampler_cache: &'a HashMap<[u32; 13], (ash::vk::Sampler, crate::Blob)>,
     pub(super) sampler_heaps: &'a HashMap<u64, crate::Heap>,

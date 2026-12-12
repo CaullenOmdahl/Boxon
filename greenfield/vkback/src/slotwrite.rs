@@ -513,7 +513,7 @@ impl VulkanBackend {
                         // INVARIANT (#210): Keep previous valid SRV bound across pacing/refusal.
                         self.keep_prev_srv_or_null(v.addr, index, srv, prev_srv);
                         if paced {
-                            self.index_placed_pace(v.addr);
+                            self.index_placed_pace(v.addr, &rd, has_valid_prev);
                         } else {
                             self.desc.refused_slots.insert(v.addr);
                         }
@@ -523,10 +523,10 @@ impl VulkanBackend {
                     if let Some(tf) = tail_fb {
                         // INVARIANT (#210): Bind a `<= 128x128` (`<= 64 KiB` packed tail) fallback
                         // SRV immediately for brand-new paced placed textures and keep `v.addr`
-                        // queued in `paced_slots` for full-mip upgrade.
+                        // queued in `paced_set` for full-mip upgrade (the tail is its fallback, #283).
                         self.res.held_from.insert(id, tf);
                         self.bump_tex_epoch();
-                        self.index_placed_pace(v.addr);
+                        self.index_placed_pace(v.addr, &rd, true);
                         self.res.texw.record_tail_fallback(self.res.frame_no);
                     }
                     let t1 = crate::tick::Tick::now();

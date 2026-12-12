@@ -34,6 +34,7 @@ pub mod present;
 pub mod hotkey;
 pub mod config_overlay;
 pub mod texwatch;
+pub mod pacedq;
 pub mod backoff;
 pub mod pipejob;
 pub mod gpl;
