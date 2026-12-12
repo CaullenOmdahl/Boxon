@@ -195,7 +195,7 @@ pub enum Support {
 const WGI_TRIGGER_MOTORS: &str =
     "impulse trigger motors through Windows.Gaming.Input, at the Trigger haptics strength";
 const WINE_TRIGGER_MOTORS: &str = "on Wine's HID / XInput path (Wine has no Windows.Gaming.Input; BOXON_INPUT_BACKEND=hid does not use it) XInput has no trigger motors (Trigger haptics Off folds the trigger cues into the grip rumble)";
-const SDL_TRIGGER_MOTORS: &str = "impulse trigger motors through SDL3 (SDL_RumbleGamepadTriggers) where SDL's driver for the pad takes them, at the Trigger haptics strength; the run logs each pad's capabilities";
+const SDL_TRIGGER_MOTORS: &str = "impulse trigger motors through SDL3 (SDL_RumbleGamepadTriggers) at the Trigger haptics strength where the connection has them (Bluetooth; over USB Linux's xpad driver gives SDL none): there the run logs \"trigger motors unavailable on this connection\" and the trigger cues fold into the grip rumble";
 const SDL_INPUT: &str = "SDL3, natively on Linux (Wine's HID / XInput view is not read)";
 const XINPUT_NO_EXTRAS: &str = "XInput does not report this control";
 const STEAM_OWNS: &str =
@@ -991,6 +991,8 @@ mod tests {
             assert!(matches!(
                 f.support(Feature::TriggerEffects, sdl),
                 Support::Driven { note } if note.contains("SDL_RumbleGamepadTriggers")
+                    && note.contains("trigger motors unavailable on this connection")
+                    && note.contains("fold into the grip rumble")
             ));
             assert!(matches!(
                 f.support(Feature::TriggerEffects, wine),

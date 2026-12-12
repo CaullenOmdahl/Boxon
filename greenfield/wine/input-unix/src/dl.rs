@@ -144,7 +144,13 @@ fn this_lib_dirs() -> Vec<PathBuf> {
 /// `SDL_INIT_GAMEPAD` (implies joystick and events).
 const INIT_GAMEPAD: u32 = 0x0000_2000;
 
-/// `SDL_PROP_GAMEPAD_CAP_*` names and the `CAP_*` bit each sets.
+/// `SDL_PROP_GAMEPAD_CAP_*` names and the `CAP_*` bit each sets, read per pad from
+/// `SDL_GetGamepadProperties` when it opens.
+///
+/// INVARIANT (#296): `CAP_TRIGGER_RUMBLE` is SDL's own answer for this pad on this connection
+/// (`SDL_PROP_GAMEPAD_CAP_TRIGGER_RUMBLE_BOOLEAN`; false over USB through Linux's `xpad`), never
+/// the model's, so the PE side folds trigger cues into the grips where SDL has no trigger motors
+/// (`sdl_pads::trigger_motors_missing`).
 const CAPS: [(&CStr, u32); 4] = [
     (c"SDL.joystick.cap.rumble", CAP_RUMBLE),
     (c"SDL.joystick.cap.trigger_rumble", CAP_TRIGGER_RUMBLE),

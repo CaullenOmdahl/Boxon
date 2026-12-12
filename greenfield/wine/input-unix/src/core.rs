@@ -699,6 +699,30 @@ mod tests {
         assert!(nonzero >= 4, "{calls:?}");
     }
 
+    /// P10: an Xbox pad SDL reports without trigger rumble (USB through `xpad`) gets no
+    /// `SDL_RumbleGamepadTriggers`, and the trigger part is not reported applied; the record
+    /// carries the missing cap so the PE side folds the cues into the grips.
+    #[test]
+    fn a_pad_without_trigger_rumble_on_its_connection_gets_none() {
+        let mut usb = xbox_series();
+        usb.caps = input_abi::CAP_RUMBLE;
+        let mut sdl = FakeSdl::default();
+        sdl.plug(7, usb);
+        let (mut core, log) = started(sdl);
+        let out = poll(&mut core);
+        assert_eq!(out.pads[0].caps & CAP_TRIGGER_RUMBLE, 0);
+        log.clear();
+        let mut o = Output::new(7);
+        (o.flags, o.high, o.right_trigger) = (OUT_RUMBLE | OUT_TRIGGERS, 5, 6);
+        assert_eq!(core.output(&o), (ST_OK, OUT_RUMBLE));
+        poll(&mut core);
+        assert!(
+            log.calls().iter().all(|c| !matches!(c, Call::Triggers(..))),
+            "{:?}",
+            log.calls()
+        );
+    }
+
     #[test]
     fn quiet_and_shutdown_stop_motors_release_triggers_and_quit() {
         let mut sdl = FakeSdl::default();

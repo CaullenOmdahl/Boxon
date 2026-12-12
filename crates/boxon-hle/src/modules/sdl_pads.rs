@@ -31,7 +31,9 @@
 //! takes its effect block ([`Protocol::SdlDualSense`]: grip rumble,
 //! adaptive-trigger resistance, lightbar, player LEDs), every other pad
 //! [`Protocol::Sdl`] (rumble, impulse triggers where SDL's driver has them,
-//! LED, player index). A writer thread per slot (`sdl-out-N`) flushes it.
+//! LED, player index). An Xbox pad whose connection has no trigger motors
+//! ([`trigger_motors_missing`]) gets the trigger cues in its grips
+//! ([`Pads::haptics`]), and the run says so once per pad. A writer thread per slot (`sdl-out-N`) flushes it.
 //! [`shutdown`] and [`quiet`] stop every motor on the way out through the
 //! library's own stop calls only (`op::SHUTDOWN`, bounded; `op::QUIET`, a
 //! try-lock), never an output write that waits on the library's lock.
@@ -53,7 +55,7 @@ use boxon_core::controller::family::Platform;
 use boxon_core::controller::{Control, Family, LogicalPad};
 use input_abi::{self as abi, PadRecord, Wire, button};
 
-use super::dualsense_output::{COMMON, Haptics, Output, Protocol, ReportSink};
+use super::dualsense_output::{COMMON, Haptics, Output, Protocol, ReportSink, TriggerStrength};
 use super::pad_map;
 
 /// The title's pad slots.
@@ -260,6 +262,21 @@ pub fn readers(backend: InputBackend) -> Readers {
     }
 }
 
+/// What the run logs, once per pad, when a pad whose model has impulse
+/// trigger motors connects without them.
+pub const TRIGGER_MOTORS_UNAVAILABLE: &str = "trigger motors unavailable on this connection";
+
+/// Whether `record` is a pad whose model has impulse trigger motors (Xbox One
+/// / Series / Elite) but whose connection gives SDL none: SDL's per-pad
+/// `SDL_PROP_GAMEPAD_CAP_TRIGGER_RUMBLE_BOOLEAN` (`CAP_TRIGGER_RUMBLE`, read
+/// by the library when it opens the pad) is false, e.g. over USB through
+/// Linux's `xpad` driver. Such a pad's trigger cues fold into its grips.
+pub fn trigger_motors_missing(record: &PadRecord) -> bool {
+    record.kind != abi::kind::PS5
+        && record.caps & abi::CAP_TRIGGER_RUMBLE == 0
+        && family(record).hardware().trigger_motors
+}
+
 /// Sends a pad's output state as unix calls.
 pub struct UnixSink {
     lib: &'static dyn Call,
@@ -405,6 +422,13 @@ impl Pads {
                     caps = %caps_text(p.caps),
                     "controller connected (SDL3)"
                 );
+                if trigger_motors_missing(p) {
+                    tracing::warn!(
+                        id = p.id,
+                        family = family(p).id(),
+                        "{TRIGGER_MOTORS_UNAVAILABLE} (SDL has no trigger rumble for this pad, e.g. USB through Linux's xpad driver; Bluetooth has it); its trigger cues fold into the grip rumble"
+                    );
+                }
             }
             for p in seen
                 .pads
@@ -461,6 +485,28 @@ impl Pads {
             .pads
             .get(slot)
             .map(|r| (family(r), logical_pad(r)))
+    }
+
+    /// The haptics settings the rumble path uses for the pad playing `slot`:
+    /// `haptics`, with the trigger strength `Off` when the pad's connection
+    /// has no trigger motors ([`trigger_motors_missing`]).
+    ///
+    /// INVARIANT (#296): a trigger cue is never silently dropped on an Xbox
+    /// pad SDL drives without trigger rumble; it folds into the grips by the
+    /// `#222` `Off` rule (`Haptics::levels`), as on Wine's XInput path.
+    pub fn haptics(&self, slot: usize, haptics: Haptics) -> Haptics {
+        let missing = lock(&self.seen)
+            .pads
+            .get(slot)
+            .is_some_and(trigger_motors_missing);
+        if missing {
+            Haptics {
+                strength: TriggerStrength::Off,
+                ..haptics
+            }
+        } else {
+            haptics
+        }
     }
 
     /// The output of the pad playing `slot`, if one does.
@@ -1119,6 +1165,58 @@ pub(crate) mod tests {
         };
         assert_eq!((stop[2], stop[3]), (0, 0), "slot 1's rumble stopped");
         assert!(pads.output(1).is_none());
+    }
+
+    /// INVARIANT (#296) P10: an Xbox pad SDL drives without trigger rumble
+    /// (USB through `xpad`) gets the title's trigger cues in its grips by the
+    /// `#222` `Off` rule; with trigger motors (Bluetooth) they stay on the
+    /// triggers. The DualSense and pads without trigger motors are untouched.
+    #[test]
+    fn trigger_cues_fold_into_the_grips_without_trigger_motors() {
+        let mut usb = xbox_series(7);
+        usb.caps = CAP_RUMBLE;
+        assert!(trigger_motors_missing(&usb));
+        assert!(!trigger_motors_missing(&xbox_series(8)));
+        assert!(!trigger_motors_missing(&dualsense(9)));
+        let ds4 = record(10, 0x054c, 0x09cc, abi::kind::PS4, CAP_RUMBLE, "DS4");
+        assert!(!trigger_motors_missing(&ds4), "no trigger motors to miss");
+
+        let lib = FakeLib::default().leak();
+        lib.plug(usb);
+        lib.plug(xbox_series(8));
+        let pads = pads(lib);
+        pads.refresh();
+        let base = Haptics::default();
+        assert_eq!(pads.haptics(0, base).strength, TriggerStrength::Off);
+        assert_eq!(pads.haptics(1, base), base);
+        assert_eq!(pads.haptics(3, base), base, "no pad: unchanged");
+
+        let last = |id| {
+            lib.got()
+                .into_iter()
+                .rev()
+                .find_map(|g| match g {
+                    Got::Output(o) if o.id == id => Some(o),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        // A right-trigger cue only.
+        let cue = [0.0, 0.0, 0.0, 1.0];
+        for slot in 0..2 {
+            let out = pads.output(slot).unwrap();
+            out.flush();
+            out.set(pads.haptics(slot, base).output_state(cue));
+            out.flush();
+        }
+        let folded = last(7);
+        assert_eq!(
+            (folded.high, folded.left_trigger, folded.right_trigger),
+            (128 * 257, 0, 0),
+            "half strength into the right grip"
+        );
+        let kept = last(8);
+        assert_eq!((kept.high, kept.right_trigger), (0, 170 * 257));
     }
 
     #[test]
