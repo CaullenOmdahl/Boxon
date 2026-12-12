@@ -513,7 +513,7 @@ impl VulkanBackend {
                         // INVARIANT (#210): Keep previous valid SRV bound across pacing/refusal.
                         self.keep_prev_srv_or_null(v.addr, index, srv, prev_srv);
                         if paced {
-                            self.index_placed_pace(v.addr);
+                            self.index_placed_pace(v.addr, &rd, has_valid_prev);
                         } else {
                             self.desc.refused_slots.insert(v.addr);
                         }
@@ -523,10 +523,11 @@ impl VulkanBackend {
                     if let Some(tf) = tail_fb {
                         // INVARIANT (#210): Bind a `<= 128x128` (`<= 64 KiB` packed tail) fallback
                         // SRV immediately for brand-new paced placed textures and keep `v.addr`
-                        // queued in `paced_slots` for full-mip upgrade.
+                        // queued in `paced_buckets` for full-mip upgrade.
                         self.res.held_from.insert(id, tf);
                         self.bump_tex_epoch();
-                        self.index_placed_pace(v.addr);
+                        // The tail-mip fallback shows while the slot waits for its full upgrade (#283).
+                        self.index_placed_pace(v.addr, &rd, true);
                         self.res.texw.record_tail_fallback(self.res.frame_no);
                     }
                     let t1 = crate::tick::Tick::now();
@@ -718,8 +719,8 @@ impl VulkanBackend {
                 }
                 self.slot_read_hooks(v.addr, index);
                 if clamped_transient_below_base {
-                    if self.res.texw.paced_set.contains(&v.addr) {
-                        return Exit::Own("paced_slots: showing clamped lower-mip SRV until drain_paced_slots upgrades");
+                    if self.res.texw.paced_set.contains_key(&v.addr) {
+                        return Exit::Own("paced_buckets: showing clamped lower-mip SRV until drain_paced_slots upgrades");
                     }
                     return Exit::Retry;
                 }
