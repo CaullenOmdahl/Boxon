@@ -9,6 +9,9 @@
 //! clamped `>= 0.67` on FSR Upscaler 7), live FPS Limit (`30`/`40`/`45`/`48`/`60`/`90`/`120`/
 //! `Uncapped`/`Title Native`), plus `[Restart]` Output Resolution and Console Profile persisted
 //! to `~/.config/boxon/overlay.conf`.
+//! `streaming_budget_mb` is stored as one `u32` (`0` = `auto`, else MiB; `auto`/`AUTO`/`0` parse
+//! alike, `streambudget::parse_mb`) and resolved against the device's VRAM by
+//! `streambudget::resolve` (#272).
 //! Tier 3 (`ExternalConfig`): optional, schema-driven atomic config editor for D3D12.X custom
 //! software and homebrew test workloads, loaded dynamically from `BOXON_OVERLAY_SCHEMA` or
 //! `~/.local/share/boxon/profiles/<title_id>.overlay.{toml,json}`.
@@ -350,10 +353,9 @@ fn apply_conf_text(s: &mut OverlayState, text: &str) {
                 "native" | "100" => SHADOW_SCALE_PCT.store(100, Ordering::Relaxed),
                 _ => {}
             },
-            "streaming_budget_mb" => if v.eq_ignore_ascii_case("auto") {
-                STREAMING_BUDGET_MB.store(0, Ordering::Relaxed);
-            } else if let Ok(mb) = v.parse::<u32>() {
-                STREAMING_BUDGET_MB.store(mb.min(16384), Ordering::Relaxed);
+            // `auto` and `0` are the same setting (`streambudget::parse_mb`, #272).
+            "streaming_budget_mb" => if let Some(mb) = crate::streambudget::parse_mb(v) {
+                STREAMING_BUDGET_MB.store(mb, Ordering::Relaxed);
             },
             "rt_enabled" => match v.to_ascii_lowercase().as_str() {
                 "0" | "false" | "off" => RT_ENABLED.store(false, Ordering::Relaxed),
@@ -725,9 +727,11 @@ pub fn shadow_scale_pct() -> u8 {
     }
 }
 
+/// The stored `streaming_budget_mb`: MiB, or `0` for `auto` (resolved per device by
+/// [`crate::streambudget::resolve`]).
 #[inline]
 pub fn streaming_budget_mb() -> u32 {
-    STREAMING_BUDGET_MB.load(Ordering::Relaxed).min(16384)
+    STREAMING_BUDGET_MB.load(Ordering::Relaxed).min(crate::streambudget::MAX_EXPLICIT_MB)
 }
 
 #[inline]
@@ -1511,6 +1515,19 @@ precision = 2
         assert!(text.contains("shadow_scale = quarter"));
         assert!(text.contains("streaming_budget_mb = 1024"));
         assert!(text.contains("rt_enabled = false"));
+
+        // `auto` (any case) and `0` both mean auto; numbers clamp; junk leaves the key unchanged (#272).
+        apply_conf_text(&mut g, "streaming_budget_mb = AUTO\n");
+        assert_eq!(streaming_budget_mb(), 0);
+        apply_conf_text(&mut g, "streaming_budget_mb = 2048\n");
+        assert_eq!(streaming_budget_mb(), 2048);
+        apply_conf_text(&mut g, "streaming_budget_mb = bogus\n");
+        assert_eq!(streaming_budget_mb(), 2048);
+        apply_conf_text(&mut g, "streaming_budget_mb = 0\n");
+        assert_eq!(streaming_budget_mb(), 0);
+        apply_conf_text(&mut g, "streaming_budget_mb = 99999\n");
+        assert_eq!(streaming_budget_mb(), 16384);
+        apply_conf_text(&mut g, "streaming_budget_mb = 1024\n");
 
         apply_low_vram_preset();
         assert_eq!(mip_drop(), 1);

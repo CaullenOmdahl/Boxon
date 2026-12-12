@@ -760,7 +760,7 @@ function renderProfiles() {
                    .join("")}
                </div>
 
-               <div class="form-label">Streaming pool budget ${hintTip("Soft VRAM budget ceiling for texture residency and eviction.")}</div>
+               <div class="form-label">Streaming pool budget ${hintTip("Soft VRAM budget ceiling for texture residency and eviction. Auto sizes the pool from your card's VRAM, read at launch; a fixed value overrides it.")}</div>
                <div class="segmented">
                  ${[
                    [0, "Auto"],

@@ -213,6 +213,10 @@ pub struct Budget {
     pub held: u64,
     /// Bytes handed out to commits.
     pub used: u64,
+    /// `true` when `heap_budget`/`heap_usage` came from `VK_EXT_memory_budget`; `false` when the
+    /// extension is absent and `heap_budget == heap_size`, `heap_usage == 0` are placeholders (so
+    /// `heap_usage` cannot be used to see pressure). Feeds the `auto` streaming budget (#272).
+    pub budget_ext: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]

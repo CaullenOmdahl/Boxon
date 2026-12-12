@@ -434,9 +434,9 @@ impl Memory {
             self.instance.get_physical_device_memory_properties2(self.pdev, &mut p2);
             let size = p2.memory_properties.memory_heaps[h].size;
             if self.has_budget {
-                Budget { heap_size: size, heap_budget: bud.heap_budget[h], heap_usage: bud.heap_usage[h], ..Default::default() }
+                Budget { heap_size: size, heap_budget: bud.heap_budget[h], heap_usage: bud.heap_usage[h], budget_ext: true, ..Default::default() }
             } else {
-                Budget { heap_size: size, heap_budget: size, heap_usage: 0, ..Default::default() }
+                Budget { heap_size: size, heap_budget: size, heap_usage: 0, budget_ext: false, ..Default::default() }
             }
         }
     }

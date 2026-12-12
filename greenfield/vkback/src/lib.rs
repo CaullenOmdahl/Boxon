@@ -68,6 +68,7 @@ mod imgview;
 mod slotplan;
 mod viewcache;
 mod residency;
+pub mod streambudget;
 mod srclife;
 mod fill;
 mod refresh;
