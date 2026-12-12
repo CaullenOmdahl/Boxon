@@ -71,7 +71,9 @@ pub struct Buckets {
     pub interfaces_n: u64,
     /// SQLite's own heap (page caches of every thread's connections: `sqlite3_memory_used`).
     pub sqlite: u64,
-    /// Bytes waiting in the shader database writer's queue.
+    /// Bytes waiting in the shader database writer's queue that no other bucket holds
+    /// (`Writer::queued_own_bytes`: a queued container or SPIR-V is in `containers` /
+    /// `code_unwritten` already, the same `Arc`).
     pub writer_queue: u64,
     /// The pipeline cache as last saved.
     pub pipeline_cache: u64,

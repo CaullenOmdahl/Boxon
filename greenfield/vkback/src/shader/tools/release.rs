@@ -215,7 +215,10 @@ impl Tools {
             code_unwritten: code_b,
             code_unwritten_n: code_n as u64,
             interfaces_n: self.mem.interfaces_held() as u64,
-            writer_queue: self.writer.as_ref().map_or(0, |w| w.queued_bytes() as u64),
+            writer_queue: self
+                .writer
+                .as_ref()
+                .map_or(0, |w| w.queued_own_bytes() as u64),
             ..Default::default()
         };
         crate::footprint::static_gauges(&mut b);

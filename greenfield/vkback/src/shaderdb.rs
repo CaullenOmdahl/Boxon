@@ -151,6 +151,17 @@ impl Write {
             Write::ForgetShader { .. } | Write::ForgetRectGs { .. } | Write::Wanted { .. } => 0,
         }
     }
+
+    /// The part of [`Write::bytes`] whose `Arc` a live run's `shader::Mem` also holds while the
+    /// write waits (`Mem::containers` for a container, `Mem::code` for a translation's SPIR-V): the
+    /// footprint counts those bytes there, not twice (#275).
+    fn shared_bytes(&self) -> usize {
+        match self {
+            Write::Shader { spirv, .. } => spirv.len(),
+            Write::Container { code, .. } => code.len(),
+            _ => 0,
+        }
+    }
 }
 
 /// A translation's interface row: the meta and the SPIR-V's length. Nothing of the SPIR-V is
@@ -467,6 +478,8 @@ const BATCH_BYTES: usize = 16 << 20;
 struct Queue {
     items: VecDeque<Write>,
     bytes: usize,
+    /// Of `bytes`, the payloads `shader::Mem` holds as well (`Write::shared_bytes`, #275).
+    shared: usize,
     /// The thread has a batch in hand.
     writing: bool,
 }
@@ -491,7 +504,7 @@ impl Writer {
     /// transaction with `write` is committed.
     pub fn start(tr: Option<PathBuf>, source: Option<PathBuf>, limit: usize, done: Box<dyn Fn(&Write) + Send>) -> Arc<Writer> {
         let w = Arc::new(Writer {
-            q: Mutex::new(Queue { items: VecDeque::new(), bytes: 0, writing: false }),
+            q: Mutex::new(Queue { items: VecDeque::new(), bytes: 0, shared: 0, writing: false }),
             wake: Condvar::new(),
             idle: Condvar::new(),
             limit,
@@ -539,6 +552,7 @@ impl Writer {
             return false;
         }
         q.bytes += n;
+        q.shared += w.shared_bytes();
         q.items.push_back(w);
         drop(q);
         self.pushed.fetch_add(1, Relaxed);
@@ -554,15 +568,17 @@ impl Writer {
             self.idle.notify_all();
             q = self.wake.wait(q).unwrap_or_else(|e| e.into_inner());
         }
-        let (mut batch, mut bytes) = (vec![], 0);
+        let (mut batch, mut bytes, mut shared) = (vec![], 0, 0);
         while let Some(w) = q.items.pop_front() {
             bytes += w.bytes();
+            shared += w.shared_bytes();
             batch.push(w);
             if bytes >= BATCH_BYTES {
                 break;
             }
         }
         q.bytes -= bytes;
+        q.shared -= shared;
         q.writing = true;
         batch
     }
@@ -592,9 +608,20 @@ impl Writer {
         }
     }
 
-    /// Bytes waiting in the queue now (the footprint's writer bucket, #275).
+    /// Bytes waiting in the queue now (what [`push`](Writer::push) measures against the limit).
     pub fn queued_bytes(&self) -> usize {
         self.lock().bytes
+    }
+
+    /// Bytes waiting in the queue that only the queue holds: [`queued_bytes`](Writer::queued_bytes)
+    /// less the container and SPIR-V payloads whose `Arc` `shader::Mem` keeps until the commit.
+    /// The footprint's writer bucket (#275).
+    ///
+    /// INVARIANT (#275): the footprint's `named` sum counts a queued container or SPIR-V once (in
+    /// its `Mem` bucket), not again here (`footprint_buckets_count_a_queued_container_once`).
+    pub fn queued_own_bytes(&self) -> usize {
+        let q = self.lock();
+        q.bytes - q.shared
     }
 
     /// The bytes that may wait before [`push`](Writer::push) drops a write.
