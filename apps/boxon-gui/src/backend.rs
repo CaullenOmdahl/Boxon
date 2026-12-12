@@ -277,6 +277,9 @@ pub async fn save_config(
     cfg: GlobalConfig,
     state: State<'_, AppState>,
 ) -> Result<HardwareReport, String> {
+    let mut cfg = cfg;
+    // #274: stored as plain scancodes with a known layout id, whatever the UI sent.
+    cfg.migrate_key_bindings();
     let config_path = state.config_dir.join("boxon-gui.toml");
     save_global_config(&config_path, &cfg).map_err(|e| e.to_string())?;
     let _ = write_overlay_conf(&state.config_dir, &cfg);

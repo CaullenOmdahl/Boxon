@@ -6,6 +6,7 @@ mod backend;
 mod config;
 mod desktop;
 mod gpu;
+mod keys;
 mod library;
 mod runner;
 mod saves;
@@ -19,6 +20,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             backend::get_bootstrap,
             backend::save_config,
+            keys::key_bindings_view,
+            keys::key_bindings_edit,
             backend::auto_tune_system,
             backend::rescan_library,
             backend::refresh_hardware,
