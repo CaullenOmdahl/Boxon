@@ -146,9 +146,9 @@ impl VulkanBackend {
         self.slot_writes.0 += 1;
         self.note("texture paced (index_slots frame budget)", || format!("slot {addr:#x} {}x{}", rd.width, rd.height));
         self.keep_prev_srv_or_null(addr, index, true, prev);
-        self.index_placed_pace(addr);
+        self.index_placed_pace(addr, &rd, has_valid_prev);
         self.unpin_prev_srv(prev);
-        self.slot_exit(addr, Exit::Own("paced_slots: written again by drain_paced_slots"));
+        self.slot_exit(addr, Exit::Own("paced_buckets: written again by drain_paced_slots"));
         self.stride_zeros_owed();
         self.hot_counts.inc_write_view();
         self.pf_count("slots: paced repeat, no image (count only)");
@@ -158,7 +158,7 @@ impl VulkanBackend {
     /// A further SRV slot of a placed texture whose resident image lacks the levels the view starts
     /// at, while the budget refuses the upgrade: the clamped lower-mip view, as `hold_lower` and
     /// `write_slot` leave it, without resolving the view record again.
-    // INVARIANT (#233, #210): the slot is queued in `paced_slots` and its words leave live's cache,
+    // INVARIANT (#233, #210): the slot is queued in `paced_buckets` and its words leave live's cache,
     // so it upgrades when the budget allows; `held_from` and the resident image stay.
     fn write_paced_clamped_slot(&mut self, addr: u64, fast_idx: Option<u32>, id: u64, desc: &[u32; 10]) -> Option<bool> {
         let img = *self.res.images.get(&id)?;
@@ -177,7 +177,8 @@ impl VulkanBackend {
         };
         let view = self.view_for(key, depth, true).ok()?;
         self.commit_resolved_texture_slot(addr, index, true, id, image, view, clamped_lod, true)?;
-        self.index_placed_pace(addr);
+        // The clamped lower-mip view is bound: the slot shows something while it waits (#283).
+        self.index_placed_pace(addr, &img.desc, true);
         self.desc.uncache.push(addr);
         self.pf_count("slots: paced repeat, lower mips (count only)");
         Some(false)
