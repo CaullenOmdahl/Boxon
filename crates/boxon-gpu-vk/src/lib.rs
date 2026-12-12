@@ -15,6 +15,12 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+// Without `vklive` (no consumer builds that: boxon-hle and the app enable it) the vkback-live subsystem
+// (heap sync, port descriptors, write watch live notes, view-table bookkeeping, spread/cores) is built but
+// nothing drives it, so its items are unused there. They are not gated item by item: that would split
+// every shared struct and static along the same cfg. In the `vklive` build dead code is still denied.
+#![cfg_attr(not(feature = "vklive"), allow(dead_code))]
+
 pub mod bvh_hook;
 pub mod console;
 pub mod descriptor;

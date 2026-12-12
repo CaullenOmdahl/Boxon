@@ -6,6 +6,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(feature = "vklive")]
 use boxon_vkshader::{ResourceType, RootType, UsedResource};
 
 use crate::object::This;
@@ -200,6 +201,7 @@ impl State {
 
     /// The slot reads of the tables the shaders of `p` read go to vkback (`record::slot`), as
     /// the title's words now; repeated tables are left out and counted (`record::add_deduped_reads`).
+    #[cfg(feature = "vklive")]
     fn bind(&mut self, p: &HostPipeline, compute: bool) {
         thread_local! {
             static BIND_SCRATCH: std::cell::RefCell<Vec<u64>> =
@@ -218,6 +220,12 @@ impl State {
                 });
             }
         });
+    }
+
+    /// Without vkback live (`vklive`) nothing receives the slot reads.
+    #[cfg(not(feature = "vklive"))]
+    fn bind(&mut self, p: &HostPipeline, compute: bool) {
+        let _ = (p, compute);
     }
 
     /// Standalone: the slot handles a draw's shaders read through tables, as `tables` reads them:

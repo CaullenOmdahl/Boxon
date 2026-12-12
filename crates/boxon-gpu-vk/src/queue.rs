@@ -134,6 +134,8 @@ pub(crate) extern "system" fn execute(this: This, count: u32, lists: *const This
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
         #[cfg(feature = "vklive")]
         crate::list::uploads_run_by(this, lists);
+        #[cfg(not(feature = "vklive"))]
+        let _ = lists;
     }
     let _ = (this, count);
 }
