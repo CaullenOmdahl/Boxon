@@ -32,13 +32,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libwayland-dev libasound2-dev \
     && rm -rf /var/lib/apt/lists/*
 
-# cargo-xwin looks for the unversioned LLVM names; Ubuntu ships them versioned only.
+# cargo-xwin looks for the unversioned LLVM names. Ubuntu 22.04 ships the LLVM tools unversioned
+# or versioned only, and has no clang-cl: it is clang in MSVC driver mode.
 RUN set -eux; \
-    for t in clang-cl lld-link llvm-lib llvm-ar llvm-ranlib llvm-dlltool llvm-rc; do \
-      src="$(ls /usr/bin/${t}-[0-9]* 2>/dev/null | sort -V | tail -n 1 || true)"; \
-      [ -n "$src" ] && [ ! -e "/usr/local/bin/$t" ] && ln -s "$src" "/usr/local/bin/$t"; \
+    for t in lld-link llvm-lib llvm-ar llvm-ranlib llvm-dlltool llvm-rc; do \
+      command -v "$t" >/dev/null || ln -s "$(ls /usr/bin/${t}-[0-9]* | sort -V | tail -n 1)" "/usr/local/bin/$t"; \
     done; \
-    ls -l /usr/local/bin | grep -E 'clang-cl|lld-link' || true
+    printf '#!/bin/sh\nexec clang --driver-mode=cl "$@"\n' > /usr/local/bin/clang-cl; \
+    chmod 755 /usr/local/bin/clang-cl; \
+    for t in clang-cl lld-link llvm-lib llvm-ar llvm-ranlib llvm-dlltool llvm-rc; do command -v "$t"; done
 
 # SDL3 (zlib licence, packaging/licenses/SDL3-LICENSE.txt) from source into /usr/local;
 # tools/build-boxon-vulkan.sh bundles the libSDL3.so.0 that ldconfig finds.
