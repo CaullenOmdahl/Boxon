@@ -347,16 +347,22 @@ impl PadOutput {
     }
 }
 
-/// Radial dead zone and outer threshold on one stick. `(0, 1)` is the
-/// identity for any deflection up to 1.
+/// Radial dead zone and outer threshold on one stick: the deflection is
+/// rescaled from `inner..outer` to `0..1` along its direction, then each
+/// axis is clamped to -1..=1.
+///
+/// INVARIANT (#284): `(0, 1)` (the default) is the identity for every
+/// reading, the corners included: a full diagonal stays `(1, 1)`, as `#222`
+/// and XInput hand it to the title. Never clamp the magnitude to the unit
+/// circle here; that would shrink every diagonal past it (`(1, 1)` to
+/// `(0.71, 0.71)`) for users who changed nothing.
 pub fn shape_stick(x: f32, y: f32, inner: f32, outer: f32) -> (f32, f32) {
     let magnitude = x.hypot(y);
     if !magnitude.is_finite() || magnitude <= inner || magnitude == 0.0 {
         return (0.0, 0.0);
     }
     let span = (outer - inner).max(f32::EPSILON);
-    let scaled = ((magnitude - inner) / span).min(1.0);
-    let k = scaled / magnitude;
+    let k = (magnitude - inner) / span / magnitude;
     ((x * k).clamp(-1.0, 1.0), (y * k).clamp(-1.0, 1.0))
 }
 
@@ -849,6 +855,22 @@ mod tests {
         assert!((x - (0.4 / 0.7)).abs() < 1e-6 && y == 0.0);
         assert_eq!(shape_stick(0.95, 0.0, 0.2, 0.9), (1.0, 0.0));
         assert_eq!(shape_stick(f32::NAN, 0.0, 0.0, 1.0), (0.0, 0.0));
+        // `#284` review: the default keeps the corners (as #222 and XInput
+        // report them), and an outer threshold makes a diagonal full on both
+        // axes instead of shrinking it.
+        for (x, y) in [(1.0, 1.0), (-1.0, 1.0), (0.8, -0.9), (1.0, 0.0)] {
+            assert_eq!(shape_stick(x, y, 0.0, 1.0), (x, y), "({x}, {y})");
+        }
+        assert_eq!(shape_stick(0.9, 0.9, 0.0, 0.9), (1.0, 1.0));
+        let mut corner = LogicalPad::default();
+        corner.axes[..4].copy_from_slice(&[1.0, 1.0, -1.0, 1.0]);
+        let out = ControllerSettings::default()
+            .mapper(Family::DualSense)
+            .apply(corner);
+        assert_eq!(
+            (out.left_x, out.left_y, out.right_x, out.right_y),
+            (1.0, 1.0, -1.0, 1.0)
+        );
         let s = ControllerSettings {
             deadzone: 2.0,
             outer_threshold: 0.1,

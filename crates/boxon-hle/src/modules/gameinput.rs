@@ -3216,6 +3216,106 @@ mod tests {
         assert_eq!(state.buttons, MENU | Y);
     }
 
+    /// `#284` review: `#222`'s DualSense reader (`dualsense::state`, kept
+    /// verbatim below) and the generic path that replaced it (raw state ->
+    /// built-in mapping line -> default remap -> `pad_state`) give the title
+    /// the same pad for every button usage, every hat value and the stick
+    /// and trigger extremes, corners included.
+    #[test]
+    fn dualsense_readings_match_222_for_every_button_hat_and_extreme() {
+        use boxon_core::controller::family::built_in;
+        use boxon_core::controller::sdl::{Bus, Guid, Ids};
+        use boxon_core::controller::{ControllerSettings, Family};
+
+        use super::super::hid_reports::dualsense_raw;
+
+        fn state_222(sticks: [u32; 4], triggers: [u32; 2], hat: u32, usages: &[u16]) -> PadState {
+            let centered = |v: u32| ((f32::from(v as u8) - 127.5) / 127.5).clamp(-1.0, 1.0);
+            let mut buttons = 0u32;
+            for usage in usages {
+                buttons |= match usage {
+                    1 => X,
+                    2 => A,
+                    3 => B,
+                    4 => Y,
+                    5 => LEFT_SHOULDER,
+                    6 => RIGHT_SHOULDER,
+                    9 => VIEW,
+                    10 => MENU,
+                    11 => LEFT_STICK,
+                    12 => RIGHT_STICK,
+                    13 => MENU,
+                    _ => 0,
+                };
+            }
+            buttons |= match hat {
+                0 => UP,
+                1 => UP | RIGHT,
+                2 => RIGHT,
+                3 => DOWN | RIGHT,
+                4 => DOWN,
+                5 => DOWN | LEFT,
+                6 => LEFT,
+                7 => UP | LEFT,
+                _ => 0,
+            };
+            PadState {
+                buttons,
+                left_trigger: f32::from(triggers[0] as u8) / 255.0,
+                right_trigger: f32::from(triggers[1] as u8) / 255.0,
+                left_x: centered(sticks[0]),
+                left_y: -centered(sticks[1]),
+                right_x: centered(sticks[2]),
+                right_y: -centered(sticks[3]),
+            }
+        }
+
+        let mapper = ControllerSettings::default().mapper(Family::DualSense);
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-5;
+        let sticks = [
+            [128, 128, 128, 128],
+            [0, 0, 255, 255],
+            [255, 255, 0, 0],
+            [255, 0, 0, 255],
+            [64, 200, 10, 250],
+        ];
+        for product in [0x0ce6, 0x0df2] {
+            let line = built_in()
+                .lookup(Guid::from_ids(Ids {
+                    bus: Bus::Usb,
+                    vendor: 0x054c,
+                    product,
+                    version: 0,
+                }))
+                .unwrap()
+                .clone();
+            for usage in 0..=16u16 {
+                let usages: Vec<u16> = (usage > 0).then_some(usage).into_iter().collect();
+                for hat in 0..=8 {
+                    for sticks in sticks {
+                        for triggers in [[0, 0], [255, 128], [1, 254]] {
+                            let want = state_222(sticks, triggers, hat, &usages);
+                            let raw = dualsense_raw(sticks, triggers, hat, &usages);
+                            let got = pad_state(mapper.apply(line.apply(&raw)));
+                            let what = format!("{product:#x} {usages:?} hat {hat} {sticks:?} {triggers:?}");
+                            assert_eq!(got.buttons, want.buttons, "{what}");
+                            for (g, w) in [
+                                (got.left_x, want.left_x),
+                                (got.left_y, want.left_y),
+                                (got.right_x, want.right_x),
+                                (got.right_y, want.right_y),
+                                (got.left_trigger, want.left_trigger),
+                                (got.right_trigger, want.right_trigger),
+                            ] {
+                                assert!(close(g, w), "{what}: {got:?} != {want:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// `#284`: rumble for a slot a DualShock 4 plays becomes its `0x05`
     /// report; XInput is not asked.
     #[test]
