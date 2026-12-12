@@ -27,6 +27,9 @@
 //!
 //! Bounds: the queue holds at most [`MAX_QUEUED`] jobs (a connection allows 256 streams); a job
 //! that does not fit leaves its stream dry with a guard line, it never blocks or grows the queue.
+//! A full queue first drops its cancelled jobs (streams already deactivated), so activate /
+//! deactivate churn behind one slow copy cannot keep a live stream out. A panic in a preparation
+//! fails that stream's hand-off ([`run_caught`]); the worker goes on with the next job.
 //! The title's thread holds the queue lock only for an O(1) push; the worker holds it only for an
 //! O(1) pop. One job's owned copy (at most `MAX_IR_FLOATS` floats) exists at a time.
 
@@ -95,7 +98,7 @@ impl Handoff {
     }
 
     /// Publishes `conv` unless the stream was deactivated meanwhile (then it is dropped).
-    fn publish(&self, conv: Box<Convolver>) -> bool {
+    pub(super) fn publish(&self, conv: Box<Convolver>) -> bool {
         {
             let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
             if self.cancelled() {
@@ -107,8 +110,11 @@ impl Handoff {
         true
     }
 
-    fn fail(&self) {
-        self.state.store(FAILED, Ordering::Release);
+    /// Ends a pending preparation without an engine; a published one stays published.
+    pub(super) fn fail(&self) {
+        let _ = self
+            .state
+            .compare_exchange(PENDING, FAILED, Ordering::Release, Ordering::Relaxed);
     }
 }
 
@@ -147,11 +153,19 @@ impl Queue {
         }
     }
 
-    /// Queues `job`; gives it back when the queue is full. O(1), never waits on a job.
+    /// Queues `job`; gives it back when the queue is full of jobs still wanted. O(1), or
+    /// O([`MAX_QUEUED`]) when full; never waits on a job.
     pub fn push(&self, job: Job) -> Result<(), Job> {
         let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
         if jobs.len() >= self.capacity {
-            return Err(job);
+            // INVARIANT (#219): a cancelled job (its stream deactivated) holds no place. While the
+            // worker copies one IR out of slow memory (up to seconds), deactivated streams' jobs
+            // would otherwise fill the queue and leave every new stream dry for good. Asserted
+            // by `tests::a_full_queue_makes_room_by_dropping_cancelled_jobs`.
+            jobs.retain(|j| !j.handoff.cancelled());
+            if jobs.len() >= self.capacity {
+                return Err(job);
+            }
         }
         jobs.push_back(job);
         drop(jobs);
@@ -219,7 +233,7 @@ fn worker() -> Option<&'static Queue> {
             .name("boxon-xdsp-ir".to_owned())
             .spawn(move || {
                 loop {
-                    run(queue.pop());
+                    run_caught(queue.pop());
                 }
             })
             .ok()
@@ -273,6 +287,21 @@ fn cpu_read_slow(at: usize, len: usize) -> bool {
 
 fn us(d: Duration) -> u64 {
     d.as_micros() as u64
+}
+
+/// [`run`], with a panic in it failing the job's hand-off (one guard line; the stream stays dry)
+/// instead of ending the worker thread, which would leave this and every later stream pending
+/// for good, with no line saying why.
+pub fn run_caught(job: Job) {
+    let (handoff, desc) = (Arc::clone(&job.handoff), job.desc);
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(job))).is_err() {
+        probe::log_guard(
+            "IR preparation panicked",
+            "the stream stays dry; the worker goes on",
+            &format!("{desc:?}"),
+        );
+        handoff.fail();
+    }
 }
 
 /// Prepares one job (the worker's whole work for a stream): copy, summary, decode, publish.
