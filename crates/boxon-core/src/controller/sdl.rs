@@ -5,7 +5,7 @@
 //! (an Xbox-layout control such as `a`, `leftx` or `+lefty`) to one *input*
 //! of the device (`b3` button 3, `a2` axis 2, `+a2` / `-a2` its halves, `a2~`
 //! inverted, `h0.4` hat 0's down bit), plus `platform:Windows` and hints this
-//! parser skips. The format is SDL's; the database itself is not vendored:
+//! parser skips, except SDL's button-label hint (see [`Mapping::button_labels`]). The format is SDL's; the database itself is not vendored:
 //! Boxon ships only the few lines it authors in
 //! [`super::family::BUILT_IN_MAPPINGS`], and a user file (`BOXON_PAD_DB`)
 //! overrides them.
@@ -169,6 +169,18 @@ pub struct Mapping {
     pub binds: Vec<(Output, Input)>,
     /// `platform:` (e.g. `Windows`, `Linux`), when the line names one.
     pub platform: Option<String>,
+    /// `Some(true)` for a line SDL uses only with its
+    /// `SDL_GAMECONTROLLER_USE_BUTTON_LABELS` hint on (Nintendo-layout face
+    /// buttons bound by *label*: `a` is the right button), `Some(false)` for
+    /// its twin used with the hint off (bound by *position*: `a` is the
+    /// bottom button), `None` for a line without that hint.
+    ///
+    /// INVARIANT (#284): Boxon reads every pad by position (the bottom
+    /// button is `a`) and swaps labels itself (`ControllerSettings::
+    /// nintendo_labels`), so [`Database::parse`] keeps the positional twin
+    /// whatever the file's order. Taking the label twin would swap A/B and
+    /// X/Y with the setting off and swap them back with it on.
+    pub button_labels: Option<bool>,
 }
 
 /// Why a line could not be used.
@@ -199,6 +211,27 @@ impl fmt::Display for ParseError {
             ParseError::NoBindings => write!(f, "the line binds no control"),
         }
     }
+}
+
+/// SDL's hint choosing between a line bound by label and one bound by
+/// position (see [`Mapping::button_labels`]).
+const BUTTON_LABELS_HINT: &str = "SDL_GAMECONTROLLER_USE_BUTTON_LABELS";
+
+/// What a `hint:` value says about [`BUTTON_LABELS_HINT`]: `hint:NAME:=1`
+/// applies with the hint on, `hint:!NAME:=1` with it off (`:=0` the other
+/// way round). `None` for any other hint.
+fn button_labels_hint(value: &str) -> Option<bool> {
+    let value = value.trim();
+    let (negated, rest) = match value.strip_prefix('!') {
+        Some(rest) => (true, rest),
+        None => (false, value),
+    };
+    let (name, wanted) = rest.split_once(":=")?;
+    if name.trim() != BUTTON_LABELS_HINT {
+        return None;
+    }
+    let on = matches!(wanted.trim(), "1" | "true");
+    Some(on != negated)
 }
 
 /// Fields SDL lines carry that bind nothing; skipped silently.
@@ -268,6 +301,7 @@ pub fn parse_line(line: &str) -> Result<Option<Mapping>, ParseError> {
     }
     let mut binds = Vec::new();
     let mut platform = None;
+    let mut button_labels = None;
     for field in fields.map(str::trim).filter(|f| !f.is_empty()) {
         let Some((key, value)) = field.split_once(':') else {
             return Err(ParseError::BadField(field.to_owned()));
@@ -275,6 +309,10 @@ pub fn parse_line(line: &str) -> Result<Option<Mapping>, ParseError> {
         let key = key.trim();
         if key == "platform" {
             platform = Some(value.trim().to_owned());
+            continue;
+        }
+        if key == "hint" {
+            button_labels = button_labels.or(button_labels_hint(value));
             continue;
         }
         if IGNORED_FIELDS.contains(&key) {
@@ -297,6 +335,7 @@ pub fn parse_line(line: &str) -> Result<Option<Mapping>, ParseError> {
         name: name.to_owned(),
         binds,
         platform,
+        button_labels,
     }))
 }
 
@@ -450,6 +489,9 @@ pub struct Loaded {
     pub errors: Vec<LineError>,
     /// Lines for another platform, left out.
     pub other_platform: usize,
+    /// Label-bound lines left out for their positional twin
+    /// ([`Mapping::button_labels`]).
+    pub label_twins: usize,
 }
 
 impl Database {
@@ -465,16 +507,43 @@ impl Database {
                         (Some(want), Some(has)) => want.eq_ignore_ascii_case(has),
                         _ => true,
                     };
-                    if wanted {
-                        loaded.database.insert(mapping);
-                    } else {
+                    if !wanted {
                         loaded.other_platform += 1;
+                    } else if loaded.database.insert_preferring_position(mapping) {
+                        loaded.label_twins += 1;
                     }
                 }
                 Err(error) => loaded.errors.push(LineError { line: n + 1, error }),
             }
         }
         loaded
+    }
+
+    /// Adds `mapping` like [`Database::insert`], except that a line bound by
+    /// label never replaces its positional twin, and a positional line always
+    /// replaces a label one ([`Mapping::button_labels`]). Returns whether a
+    /// label-bound line lost to its twin (either way round).
+    fn insert_preferring_position(&mut self, mapping: Mapping) -> bool {
+        let guid = mapping.guid.without_crc();
+        let Some(existing) = self
+            .entries
+            .iter()
+            .find(|m| m.guid.without_crc() == guid)
+        else {
+            self.entries.push(mapping);
+            return false;
+        };
+        match (existing.button_labels, mapping.button_labels) {
+            (Some(false) | None, Some(true)) => true,
+            (Some(true), Some(false) | None) => {
+                self.insert(mapping);
+                true
+            }
+            _ => {
+                self.insert(mapping);
+                false
+            }
+        }
     }
 
     /// Adds `mapping`, replacing an entry with the same GUID.
@@ -704,6 +773,51 @@ mod tests {
         // Unknown controls (newer SDL) and hints are skipped, not fatal.
         let m = mapping("030000004c050000c405000000000000,N,a:b0,misc6:b9,hint:!X:=1,crc:ab12,");
         assert_eq!(m.binds, [(Output::Button(Control::A), Input::Button(0))]);
+        assert_eq!(m.button_labels, None);
+    }
+
+    /// `#284` review: SDL ships Nintendo-layout pads as two lines with the
+    /// same GUID, one bound by label (`hint:SDL_GAMECONTROLLER_USE_BUTTON_LABELS:=1`)
+    /// and one by position (`hint:!...:=1`). Boxon reads by position, so the
+    /// positional twin is kept in either order (before, the later line won).
+    #[test]
+    fn the_positional_twin_of_a_button_label_line_is_kept() {
+        const GUID: &str = "03000000c82d00000160000000000000";
+        let labels = format!(
+            "{GUID},Pad by label,a:b1,b:b0,x:b4,y:b3,hint:SDL_GAMECONTROLLER_USE_BUTTON_LABELS:=1,platform:Windows,"
+        );
+        let position = format!(
+            "{GUID},Pad by position,a:b0,b:b1,x:b3,y:b4,hint:!SDL_GAMECONTROLLER_USE_BUTTON_LABELS:=1,platform:Windows,"
+        );
+        assert_eq!(mapping(&labels).button_labels, Some(true));
+        assert_eq!(mapping(&position).button_labels, Some(false));
+        assert_eq!(
+            mapping(&format!(
+                "{GUID},N,a:b0,hint:!SDL_GAMECONTROLLER_USE_BUTTON_LABELS:=0"
+            ))
+            .button_labels,
+            Some(true)
+        );
+        let guid = Guid::parse(GUID).unwrap();
+        let mut bottom = RawState::default();
+        bottom.press(0);
+        for text in [
+            format!("{labels}\n{position}\n"),
+            format!("{position}\n{labels}\n"),
+        ] {
+            let loaded = Database::parse(&text, Some("Windows"));
+            assert_eq!((loaded.database.len(), loaded.label_twins), (1, 1));
+            let line = loaded.database.lookup(guid).unwrap();
+            assert_eq!(line.name, "Pad by position");
+            assert!(line.apply(&bottom).is_pressed(Control::A), "bottom is A");
+        }
+        // A label-bound line with no twin is still used.
+        let alone = Database::parse(&labels, Some("Windows"));
+        assert_eq!((alone.database.len(), alone.label_twins), (1, 0));
+        // A user file still overrides a built-in line either way.
+        let mut db = Database::parse(&position, None).database;
+        db.overlay(&alone.database);
+        assert_eq!(db.lookup(guid).unwrap().name, "Pad by label");
     }
 
     #[test]

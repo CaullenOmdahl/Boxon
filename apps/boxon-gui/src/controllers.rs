@@ -458,9 +458,10 @@ pub fn db_check(path: &str) -> DbCheck {
                 lines: loaded.database.len(),
                 other_platform: loaded.other_platform,
                 message: format!(
-                    "{} line(s) used, {} for other platforms skipped, {} unusable.",
+                    "{} line(s) used, {} for other platforms skipped, {} label-bound twin(s) skipped for their by-position line, {} unusable.",
                     loaded.database.len(),
                     loaded.other_platform,
+                    loaded.label_twins,
                     errors.len()
                 ),
                 errors,

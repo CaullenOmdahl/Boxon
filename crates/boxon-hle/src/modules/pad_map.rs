@@ -74,6 +74,7 @@ pub fn load_database(
                     path = %path.display(),
                     lines = loaded.database.len(),
                     other_platform = loaded.other_platform,
+                    label_twins = loaded.label_twins,
                     "controller mapping file"
                 );
                 database.overlay(&loaded.database);
