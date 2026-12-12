@@ -96,12 +96,10 @@ fn reference(p: &Push, scene: &Img, ui: Option<&Img>) -> Img {
             }
             _ if dec => {
                 let a = c[3];
-                c[..3].iter_mut().for_each(|v| {
-                    *v = if a > 0.0 {
-                        decode((*v / a).max(0.0)) * a
-                    } else {
-                        decode(*v)
-                    }
+                c[..3].iter_mut().for_each(|x| {
+                    let v = x.clamp(0.0, a);
+                    let lin = if a > 0.0 { decode(v / a) * a } else { 0.0 };
+                    *x = lin + decode((*x - v).max(0.0));
                 });
             }
             _ => {}
@@ -743,4 +741,31 @@ fn shader_pass_order_is_rcas_then_ui_then_one_encode() {
         !main[..store].contains("encode_output("),
         "nothing is encoded before the composite"
     );
+}
+
+/// INVARIANT (#216): a premultiplied UNORM UI texel whose colour exceeds its alpha (additive light:
+/// glows, `a` rounded down to a few 8-bit steps) stays bounded and continuous in `a`. Dividing the
+/// colour by a tiny alpha before the decode blew `rgb = 0.5, a = 1/255` up to ~390 (saturated white),
+/// while `a = 0` gave `decode(0.5)` = 0.21.
+#[test]
+fn premultiplied_ui_with_tiny_alpha_stays_bounded_and_continuous() {
+    let black = Img::fill(1, 1, [0.0, 0.0, 0.0, 1.0]);
+    let at = |a: f32| {
+        let f = frame((1, 1), Some((1, 1, AlphaMode::Premultiplied)), (1, 1), 0.0);
+        reference(&f.push(), &black, Some(&Img::fill(1, 1, [0.5, 0.5, 0.5, a])))
+            .at(0, 0)[0]
+    };
+    let zero = at(0.0);
+    assert!(close(zero, 0.5, 1e-5), "a = 0: additive, {zero}");
+    for k in 1..=8 {
+        let a = k as f32 / 255.0;
+        let v = at(a);
+        assert!(
+            (v - zero).abs() < 0.03,
+            "a = {k}/255: {v} jumps away from the a = 0 value {zero}"
+        );
+    }
+    // A valid premultiplied texel (colour <= alpha) is unchanged by the excess term.
+    let valid = at(0.5);
+    assert!(close(valid, encode(decode(1.0) * 0.5), 1e-5), "{valid}");
 }

@@ -100,9 +100,14 @@ vec4 fetch_ui(ivec2 coord) {
         if (dec) c.rgb = decode(c.rgb);
         c.rgb *= c.a;
     } else if (dec) {
-        // Premultiplied in the encoded domain (the UNORM image holds the encoded colour times a): divide the
-        // alpha out, decode, multiply it back. a == 0 keeps additive texels (decode(rgb)).
-        c.rgb = c.a > 0.0 ? decode(max(c.rgb / c.a, vec3(0.0))) * c.a : decode(c.rgb);
+        // Premultiplied in the encoded domain (the UNORM image holds the encoded colour times a): the
+        // colour up to a is un-premultiplied, decoded and multiplied back; what exceeds a (additive
+        // light, all of it at a == 0) is decoded on its own. INVARIANT (#216): continuous in a, so a
+        // tiny alpha never divides the colour into a huge value (compose/tests.rs
+        // `premultiplied_ui_with_tiny_alpha_stays_bounded_and_continuous`).
+        vec3 v = clamp(c.rgb, vec3(0.0), vec3(c.a));
+        vec3 lin = c.a > 0.0 ? decode(v / c.a) * c.a : vec3(0.0);
+        c.rgb = lin + decode(max(c.rgb - v, vec3(0.0)));
     }
     return c;
 }
