@@ -1,6 +1,6 @@
 //! `frame-replay <capture> --present N [--backend stats|log] [--log-limit N]`
 //!
-//! Walks present N (1-based) of a VICREC02 capture and drives a backend
+//! Walks present N (1-based) of a boxrec capture and drives a backend
 //! (`stats`: counts and validates; `log`: prints a trace). `--present 0` or
 //! `--all` replays the three presents in order.
 

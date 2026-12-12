@@ -1,4 +1,4 @@
-//! Reader for Boxon's console-level capture format (`VICREC02`) and a
+//! Reader for Boxon's console-level capture format (`events.bin` magic `BOXREC03`; the pre-rename `02` is still read) and a
 //! restore of the capture's title memory at the recorded addresses.
 //!
 //! Format definitions are copied from the user's own capture branch

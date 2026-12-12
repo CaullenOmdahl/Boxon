@@ -1,5 +1,5 @@
 //! The title's GPU calls as events for vkback live (diagnostics builds only; `crate::vklive`
-//! hands them to the unix side). The format is boxrec's (`greenfield/boxrec`, `VICREC02`): an
+//! hands them to the unix side). The format is boxrec's (`greenfield/boxrec`, magic `BOXREC03`): an
 //! event is its kind (u8), its sequence number (u64: one order across all threads), the length
 //! of its payload (u32) and the payload. Little-endian throughout. A call's payload is the entry
 //! it called (u16), the object it was called on (u64), then its arguments in order: integers
@@ -46,10 +46,14 @@ pub const SAME: u8 = 8;
 /// Live only (`boxrec::event::SLOTS`): a unit's slot reads, 20 bytes each, in one event.
 pub const SLOTS: u8 = 10;
 
-// INVARIANT (#267): the capture file's magic is an on-disk format identifier, kept as it is so
-// existing capture folders still decode, and equal in `boxon-gpu-vk/src/record.rs` (writer) and
-// `boxrec/src/event.rs` (reader). Change it only together with a format bump (wiki `U-TBD(#267)`).
-pub const MAGIC: &[u8; 8] = b"VICREC02";
+// INVARIANT (#267): the capture file's magic is an on-disk format identifier, `BOXREC03` (format
+// `03`), the same literal as `MAGIC` in `greenfield/boxrec/src/event.rs` (the reader, which also
+// still accepts the pre-rename `02` magic with an identical body: read-compat window, wiki
+// `U-TBD(#267)`). A writer emits only this constant, never `02`. This crate is Windows-only, so
+// `xtask` test `capture_magic_sites_agree` (and the reader's `magic_is_the_v03_name`) compare the
+// two literals from the source text.
+/// The magic of an `events.bin` written now (format `03`).
+pub const MAGIC: &[u8; 8] = b"BOXREC03";
 
 /// The entry points a call can name. The numbers are the file format:
 /// append, never renumber.

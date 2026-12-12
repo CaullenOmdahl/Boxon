@@ -46,8 +46,9 @@ const SIZE_EXCEPTIONS: &[&str] = &[];
 
 /// Names retired by #267 that must not come back: (lower-case needle, whether the match ignores
 /// ASCII case, what it was). The needles are assembled at run time so this file does not contain
-/// them itself. The capture format's on-disk magic (upper case) is deliberately not covered by the
-/// case-sensitive crate needle: it is a file-format identifier, not a crate or path name.
+/// them itself. There is no exemption: the capture file's pre-rename magic (format `02`, read-only
+/// compatibility) is built from bytes in `boxrec/src/event.rs`, so the retired crate name is
+/// rejected in any case, in any tracked text file or path.
 fn retired_names() -> [(String, bool, &'static str); 2] {
     [
         (
@@ -57,8 +58,8 @@ fn retired_names() -> [(String, bool, &'static str); 2] {
         ),
         (
             ["vic", "rec"].concat(),
-            false,
-            "pre-rename capture crate name (now `boxrec`)",
+            true,
+            "pre-rename capture crate name or magic (now `boxrec` / `BOXREC03`)",
         ),
     ]
 }
@@ -267,8 +268,9 @@ mod tests {
     }
 
     #[test]
-    fn rejects_retired_names_but_not_the_capture_magic() {
-        // INVARIANT (#267): the retired upstream name and the pre-rename crate name stay out.
+    fn rejects_retired_names_in_any_case_with_no_magic_exemption() {
+        // INVARIANT (#267): the retired upstream name and the pre-rename crate name stay out, in
+        // any case. The capture format's old `02` magic is no exception: it is built from bytes.
         let upstream = ["Vic", "tory"].concat();
         let krate = ["vic", "rec"].concat();
         assert!(!check("a.rs", format!("// {upstream}-proton\n").as_bytes()).is_empty());
@@ -281,16 +283,43 @@ mod tests {
         );
         assert!(!check(&format!("greenfield/{krate}/Cargo.toml"), b"[package]\n").is_empty());
         assert!(!check("a.rs", format!("use {krate}::event;\n").as_bytes()).is_empty());
-        // The capture file's magic bytes are a format identifier, not a crate name.
-        let magic = ["VIC", "REC02"].concat();
+        // The old on-disk magic spelled as text, in a literal or a doc line, is rejected too.
+        let magic = [krate.to_ascii_uppercase().as_str(), "02"].concat();
+        for text in [
+            format!("const M: &[u8; 8] = b\"{magic}\";\n"),
+            format!("//! the magic `{magic}`\n"),
+        ] {
+            assert!(!check("a.rs", text.as_bytes()).is_empty(), "{text}");
+        }
+        // What replaced it is fine, as is the byte-array form (ASCII values) the reader uses.
+        assert!(check("a.rs", b"use boxrec::event;\n").is_empty());
+        assert!(check("a.rs", b"pub const MAGIC: &[u8; 8] = b\"BOXREC03\";\n").is_empty());
         assert!(
             check(
                 "a.rs",
-                format!("const M: &[u8; 8] = b\"{magic}\";\n").as_bytes()
+                b"const V2: &[u8; 8] = &[0x56, 0x49, 0x43, 0x52, 0x45, 0x43, 0x30, 0x32];\n"
             )
             .is_empty()
         );
-        assert!(check("a.rs", b"use boxrec::event;\n").is_empty());
+    }
+
+    /// INVARIANT (#267): the writer (`boxon-gpu-vk`, Windows-only) and the reader (`boxrec`) name
+    /// the same magic literal, and it is the Boxon-named `03` one.
+    #[test]
+    fn capture_magic_sites_agree() {
+        let root = crate::workspace_root();
+        let literal = |rel: &str| {
+            let text = std::fs::read_to_string(root.join(rel)).unwrap();
+            let line = text
+                .lines()
+                .find(|l| l.starts_with("pub const MAGIC: &[u8; 8] = b\""))
+                .unwrap_or_else(|| panic!("no `pub const MAGIC` in {rel}"));
+            line.split('"').nth(1).unwrap().to_owned()
+        };
+        let writer = literal("crates/boxon-gpu-vk/src/record.rs");
+        let reader = literal("greenfield/boxrec/src/event.rs");
+        assert_eq!(writer, reader, "writer and reader magic must agree");
+        assert_eq!(reader, "BOXREC03");
     }
 
     #[test]

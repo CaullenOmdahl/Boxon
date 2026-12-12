@@ -77,6 +77,7 @@ fn main() -> std::io::Result<()> {
         }
     };
     let mut r = Reader::open(&folder.join("events.bin"))?;
+    let format = r.format;
     r.for_each(|e| {
         let k = kinds.entry(e.kind).or_default();
         k.0 += 1;
@@ -168,6 +169,7 @@ fn main() -> std::io::Result<()> {
         _ => "?",
     };
     println!("== {} ==", folder.display());
+    println!("events.bin format: {:02}", format.number());
     println!("events by kind (count, payload bytes):");
     for (k, (n, b)) in &kinds {
         println!("  {:<7}{n:>10}  {}", kname(*k), mib(*b));
