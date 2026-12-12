@@ -980,7 +980,8 @@ pub fn host_settings() -> [u32; 4] {
 /// definition for vkback's translate-dir and the PE side's translation of the same shaders
 /// (`boxon-gpu-vk`, for the descriptor slots a draw reads). These were the D3D12 host device's
 /// probed values on the RX 9070 XT (host.rs, descriptor/host.rs `probe_view_limit`) until that
-/// device went (cleanup, 2026-11-29).
+/// device went (cleanup, 2026-11-29). Says nothing of the GPU's vendor: each translating process
+/// calls [`set_host_vendor_amd`] from its own device (#261).
 pub fn set_vkback_host() {
     set_host_max_wave(64);
     set_host_rdna(true);
@@ -1003,6 +1004,63 @@ pub fn set_host_rdna(on: bool) {
 thread_local! {
     /// A test's choice for [`host_rdna`], for its thread only.
     pub(in crate::emit) static TEST_RDNA: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// The PCI vendor id of AMD (`VkPhysicalDeviceProperties::vendorID`).
+pub const AMD_VENDOR_ID: u32 = 0x1002;
+
+/// The environment variable a translating process's parent names the GPU's PCI vendor in
+/// (hex, `1002`), for a child that translates (vkback's translate-dir): see
+/// [`set_host_vendor_amd`]. Not a `BOXON_*` switch, so its value is no part of the
+/// translation fingerprint by itself.
+pub const HOST_VENDOR_ENV: &str = "VKB_HOST_VENDOR";
+
+/// Whether [`HOST_VENDOR_ENV`]'s value names AMD; unset, empty or unreadable is not AMD.
+/// Pure, for testing.
+pub fn vendor_is_amd(value: Option<&str>) -> bool {
+    value
+        .map(str::trim)
+        .map(|v| v.strip_prefix("0x").unwrap_or(v))
+        .and_then(|v| u32::from_str_radix(v, 16).ok())
+        == Some(AMD_VENDOR_ID)
+}
+
+static HOST_VENDOR_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator whether the GPU its shaders run on is AMD's (PCI vendor
+/// [`AMD_VENDOR_ID`]): the gate of [`super::bitcode::opt::F16STEP`] (#261) and nothing else.
+/// Not AMD until said: a process that does not know its GPU keeps the halves sequence.
+/// Each translating process says it from the device it translates for (vkback-bridge from
+/// umem's device, `vk-store` / `vk-replay` from the GPU a run would select, translate-dir from
+/// [`HOST_VENDOR_ENV`]).
+// INVARIANT (#261): separate from [`set_host_rdna`], which [`set_vkback_host`] declares on
+// every vendor and which keys [`host_settings`] and [`super::rdna_float`]'s bits: moving that
+// fact per vendor would change the default output and cache key on NVIDIA. This one is keyed
+// only while `F16STEP` is on (`emit::translation_fingerprint`), and `set_vkback_host` leaves
+// it alone.
+pub fn set_host_vendor_amd(on: bool) {
+    HOST_VENDOR_AMD.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// What [`set_host_vendor_amd`] was last told (false until it is called).
+pub fn host_vendor_amd() -> bool {
+    HOST_VENDOR_AMD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether the host's GPU is AMD's ([`set_host_vendor_amd`]): the gate of
+/// [`super::bitcode::opt::F16STEP`] (#261).
+pub(in crate::emit) fn host_is_amd() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HOST_AMD.get() {
+        return on;
+    }
+    host_vendor_amd()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`host_is_amd`], for its thread only.
+    pub(in crate::emit) static TEST_HOST_AMD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// The bits of [`super::rdna`] that count on this host.

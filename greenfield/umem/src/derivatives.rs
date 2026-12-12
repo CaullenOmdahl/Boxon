@@ -92,24 +92,8 @@ impl ComputeDerivatives {
 /// instance of its own: no device is made. For `vk-store` and the replayer, whose translations
 /// must be the ones a run on this machine reads.
 pub fn of_selected_gpu() -> Result<ComputeDerivatives, String> {
-    let entry = crate::load_entry().map_err(|e| e.to_string())?;
-    let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
-    // SAFETY: the instance is used only here and destroyed before `entry` goes.
-    unsafe {
-        let instance = entry
-            .create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None)
-            .map_err(|e| format!("vkCreateInstance: {e}"))?;
-        let found = (|| {
-            let pdevs = instance.enumerate_physical_devices().map_err(|e| format!("vkEnumeratePhysicalDevices: {e}"))?;
-            let needs = gpusel::Needs::umem(true);
-            let gpus: Vec<gpusel::GpuInfo> = pdevs.iter().map(|&p| gpusel::describe(&instance, p)).collect();
-            let sel = gpusel::Selector::parse_setting(gpusel::env_selector().as_deref())?;
-            let choice = gpusel::choose(&gpus, sel.as_ref(), needs)?;
-            Ok(ComputeDerivatives::query(&instance, pdevs[choice.index]))
-        })();
-        instance.destroy_instance(None);
-        found
-    }
+    // SAFETY: `pdev` is a device of `instance`, made with Vulkan 1.3 (`with_selected_gpu`).
+    gpusel::with_selected_gpu(|instance, pdev, _| unsafe { ComputeDerivatives::query(instance, pdev) })
 }
 
 #[cfg(test)]

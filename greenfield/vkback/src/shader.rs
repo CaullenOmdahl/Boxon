@@ -209,6 +209,15 @@ pub(crate) fn apply_rt_env(cmd: &mut Command) {
     }
 }
 
+/// INVARIANT (#261): tells a `translate-dir` child the PCI vendor of the GPU its translations
+/// are for (`VKB_HOST_VENDOR`, hex), always, so an inherited value never stands in for it. The
+/// translator gates `BOXON_SHADER_OPT`'s `F16STEP` on it (AMD only), and its `--fingerprint`
+/// keys it only while that bit is on, so the default key is the same on every vendor. `0` (not
+/// known) is not AMD: the old halves sequence.
+pub(crate) fn apply_vendor_env(cmd: &mut Command, vendor: u32) {
+    cmd.env(boxon_vkshader::emit::HOST_VENDOR_ENV, format!("{vendor:04x}"));
+}
+
 /// The shader cache's name for the tools and switches of this process: `tr-<key>`, the key
 /// being BLAKE3 (16 hex digits) of what `translate-dir --fingerprint` prints in this environment
 /// and of the two tool binaries (`tools_fingerprint`). Also: the tools' build, for the log. It
@@ -233,11 +242,17 @@ pub(crate) fn apply_rt_env(cmd: &mut Command) {
 ///
 /// INVARIANT (#266): `host` (the GPU's compute-derivative support) changes what `dxil-probe`
 /// emits, so it is part of the key; a GPU with all of it adds nothing to the key.
-pub fn cache_folder(translate_dir: &Path, probe: &Path, host: ComputeDerivatives) -> Result<(String, String), String> {
+///
+/// INVARIANT (#261): `vendor` (the GPU's PCI vendor, [`apply_vendor_env`]) reaches the key only
+/// through translate-dir's answer, which carries it only while `F16STEP` is on; it is not hashed
+/// here, so the default key is the same on every vendor. The [`Tools`] that fill the database
+/// take the same value ([`Tools::with_vendor`]).
+pub fn cache_folder(translate_dir: &Path, probe: &Path, host: ComputeDerivatives, vendor: u32) -> Result<(String, String), String> {
     let build = tools_fingerprint(translate_dir, probe).ok_or_else(|| format!("{} or {} cannot be read", translate_dir.display(), probe.display()))?;
     let mut cmd = Command::new(translate_dir);
     cmd.arg("--fingerprint");
     apply_rt_env(&mut cmd);
+    apply_vendor_env(&mut cmd, vendor);
     let o = cmd.output().map_err(|e| format!("{} --fingerprint: {e}", translate_dir.display()))?;
     let said = String::from_utf8_lossy(&o.stdout).trim().to_owned();
     if !o.status.success() || said.is_empty() || !said.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -276,6 +291,20 @@ pub fn selected_gpu_derivatives() -> ComputeDerivatives {
         umem::derivatives::of_selected_gpu().unwrap_or_else(|e| {
             eprintln!("vkback: compute derivatives: cannot ask the GPU ({e}); translating for one that has them");
             ComputeDerivatives::ALL
+        })
+    })
+}
+
+/// The PCI vendor of the GPU a run would open (`BOXON_GPU`, else `gpusel`'s default), for a tool
+/// that translates before it has a device (`vk-store`, `vk-replay`), asked once: the value the
+/// live renderer takes from its device, so a warmed database is the one a run reads (#261). `0`
+/// (not AMD: the old halves sequence) where it cannot be asked, and says so.
+pub fn selected_gpu_vendor() -> u32 {
+    static VENDOR: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *VENDOR.get_or_init(|| {
+        umem::gpusel::selected_vendor_id().unwrap_or_else(|e| {
+            eprintln!("vkback: GPU vendor: cannot ask the GPU ({e}); translating for one that is not AMD's");
+            0
         })
     })
 }

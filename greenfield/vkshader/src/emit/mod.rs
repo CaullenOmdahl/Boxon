@@ -118,7 +118,10 @@ pub use bitcode::pairs::with_wave_pairs;
 pub use halves::HalfView;
 pub use rayquery::{parse_hw_rt_switch, set_hw_rt_lift_override};
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, set_host_max_wave, set_host_rdna, set_vkback_host, VKBACK_RAW_VIEWS};
+pub use lower::{
+    host_settings, host_vendor_amd, set_host_max_wave, set_host_rdna, set_host_vendor_amd,
+    set_vkback_host, vendor_is_amd, AMD_VENDOR_ID, HOST_VENDOR_ENV, VKBACK_RAW_VIEWS,
+};
 pub use rect::rect_list_gs;
 pub use shader::{
     FLAT_PAST, FLAT_PAST_ENTRIES, FLAT_PAST_TABLE, FLAT_SLICE_BITS, FLAT_VIEW_BYTES, FLAT_VIEWS, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_STRIDES, SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT,
@@ -317,12 +320,29 @@ pub fn builder_bounds() -> bool {
 ///   results only count under the same guard, so one select per register
 ///   is left of a stretch under a narrowed EXEC (`bitcode::opt::FORWARD`,
 ///   #228; not on unless asked: `1343` is the default set with it).
+///   65536 halves rounded to nearest by a power-of-two step on the f32
+///   (`bitcode::opt::F16STEP`, #261; only where the translating process
+///   says its GPU is AMD's, [`set_host_vendor_amd`]: NVIDIA and an unknown
+///   GPU keep the halves sequence; not on unless asked: `65855` is the
+///   default set with it). 131072 normalized buffer codes by two float multiplies
+///   instead of integer division (`bitcode::opt::NORMDIV`, #261; not on
+///   unless asked: `131391`; `196927` is the default set with both).
 ///
 /// Part of the translation: the shader cache keys on it (`boxon-gpu-vk`'s
 /// does).
 pub fn shader_opt() -> u32 {
+    #[cfg(test)]
+    if let Some(passes) = TEST_SHADER_OPT.get() {
+        return passes;
+    }
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| parse_shader_opt(crate::env_var("BOXON_SHADER_OPT").ok().as_deref()))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`shader_opt`], for its thread only.
+    pub(crate) static TEST_SHADER_OPT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 /// On a host whose shaders run on the console's own kind of hardware (AMD
@@ -409,6 +429,14 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.extend_from_slice(&loop_limit().to_le_bytes());
     out.push(group_sync());
     out.extend_from_slice(&shader_opt().to_le_bytes());
+    // INVARIANT (#261): `F16STEP` applies on AMD GPUs only
+    // (`set_host_vendor_amd`, a fact of its own: `host_rdna` above is the
+    // same on every vendor). The vendor is keyed, but only while the bit is
+    // on, so the default key (and the shader store under it) does not move
+    // on any vendor.
+    if shader_opt() & bitcode::opt::F16STEP != 0 {
+        out.push(u8::from(lower::host_is_amd()));
+    }
     out.push(u8::from(early_depth()));
     out.push(u8::from(rayquery::hw_rt_lift_enabled()));
     out.push(u8::from(bitcode::pairs::enabled()));
@@ -424,11 +452,14 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             Some(hex) => u32::from_str_radix(hex, 16).ok(),
             None => v.parse().ok(),
         });
-    // INVARIANT (#165, #261, #228): `EXTRA` and `FORWARD` are outside `ALL`
-    // and `DEFAULT`, but a value that asks for their bits gets them.
-    parsed.map_or(bitcode::opt::DEFAULT, |n| {
-        n & (bitcode::opt::ALL | bitcode::opt::EXTRA | bitcode::opt::FORWARD)
-    })
+    // INVARIANT (#165, #261, #228): `EXTRA`, `FORWARD`, `F16STEP` and
+    // `NORMDIV` are outside `ALL` and `DEFAULT`, but a value that asks for
+    // their bits gets them.
+    let opt_in = bitcode::opt::EXTRA
+        | bitcode::opt::FORWARD
+        | bitcode::opt::F16STEP
+        | bitcode::opt::NORMDIV;
+    parsed.map_or(bitcode::opt::DEFAULT, |n| n & (bitcode::opt::ALL | opt_in))
 }
 
 /// `BOXON_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
@@ -1364,7 +1395,17 @@ mod tests {
         let forward = super::bitcode::opt::FORWARD;
         assert_eq!((usual | all | extra) & forward, 0);
         assert_eq!(parse_shader_opt(Some("1343")), usual | forward);
-        assert_eq!(parse_shader_opt(Some("0xffffffff")), all | extra | forward);
+        // INVARIANT (#261): `F16STEP` and `NORMDIV` are reachable only when
+        // their bits are asked.
+        let (step, normdiv) = (super::bitcode::opt::F16STEP, super::bitcode::opt::NORMDIV);
+        assert_eq!((usual | all | extra | forward) & (step | normdiv), 0);
+        assert_eq!(parse_shader_opt(Some("65855")), usual | step);
+        assert_eq!(parse_shader_opt(Some("131391")), usual | normdiv);
+        assert_eq!(parse_shader_opt(Some("196927")), usual | step | normdiv);
+        assert_eq!(
+            parse_shader_opt(Some("0xffffffff")),
+            all | extra | forward | step | normdiv
+        );
         assert_eq!(parse_shader_opt(Some("on")), usual);
     }
 
@@ -1381,6 +1422,28 @@ mod tests {
         assert_eq!(base, set(false));
         assert_ne!(set(true), base, "early depth is not in the fingerprint");
         EARLY_DEPTH_FOR_TESTS.with(|c| c.set(None));
+    }
+
+    /// INVARIANT (#261): the GPU's vendor (AMD or not) moves the fingerprint
+    /// only while `F16STEP` is asked for; the default fingerprint does not see
+    /// it on any vendor.
+    #[test]
+    fn the_vendor_moves_the_fingerprint_only_under_f16step() {
+        use lower::TEST_HOST_AMD;
+        let print = |opt: u32, amd: bool| {
+            TEST_SHADER_OPT.set(Some(opt));
+            TEST_HOST_AMD.set(Some(amd));
+            let f = translation_fingerprint();
+            TEST_HOST_AMD.set(None);
+            TEST_SHADER_OPT.set(None);
+            f
+        };
+        let (usual, step) = (bitcode::opt::DEFAULT, bitcode::opt::F16STEP);
+        assert_eq!(print(usual, true), print(usual, false));
+        assert_ne!(print(usual | step, true), print(usual | step, false));
+        assert_ne!(print(usual | step, true), print(usual, true));
+        let normdiv = bitcode::opt::NORMDIV;
+        assert_ne!(print(usual | normdiv, true), print(usual, true));
     }
 
     #[test]
