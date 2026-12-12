@@ -62,9 +62,11 @@ struct Pad {
 }
 
 /// How start-up went.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Started {
     pub sdl_version: u32,
+    /// Which SDL3 loaded, from where ([`Sdl::origin`]).
+    pub sdl_from: String,
     pub mappings_added: u32,
     pub mappings_failed: u32,
 }
@@ -103,6 +105,7 @@ impl<S: Sdl> Core<S> {
         let sdl_version = sdl.init()?;
         let mut started = Started {
             sdl_version,
+            sdl_from: sdl.origin(),
             ..Started::default()
         };
         // After `SDL_Init`: SDL keeps its mapping list in the gamepad subsystem. A pad already
@@ -370,6 +373,9 @@ pub(crate) mod fake {
     }
 
     impl Sdl for FakeSdl {
+        fn origin(&self) -> String {
+            "bundled: /opt/boxon/libSDL3.so.0".into()
+        }
         fn set_hint(&mut self, name: &str, value: &str) {
             self.log.push(Call::Hint(name.into(), value.into()));
         }
@@ -486,6 +492,7 @@ mod tests {
             started,
             Started {
                 sdl_version: 3_004_022,
+                sdl_from: "bundled: /opt/boxon/libSDL3.so.0".into(),
                 mappings_added: 1,
                 mappings_failed: 1
             }

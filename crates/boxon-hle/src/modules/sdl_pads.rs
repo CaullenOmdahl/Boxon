@@ -118,16 +118,24 @@ pub fn hello(lib: &dyn Call) -> Result<(), String> {
     Ok(())
 }
 
-/// `op::INIT` with `lines` (SDL mapping lines): `Ok` with SDL's version and
-/// what became of the lines, `Err` with the library's reason (SDL3 missing,
-/// `SDL_Init` failing).
+/// `op::INIT` with `lines` (SDL mapping lines): `Ok` with SDL's version, which
+/// SDL3 loaded (`BOXON_SDL3_LIB`, bundled next to the library, or the
+/// system's) and what became of the lines, `Err` with the library's reason
+/// (no SDL3 loads, `SDL_Init` failing). The run logs either once
+/// ([`selection`]).
 pub fn init(lib: &dyn Call, lines: &str) -> Result<String, String> {
     let mut init = abi::Init::new(lines.as_bytes());
     match invoke(lib, abi::op::INIT, &mut init) {
         Ok(()) => {
             let v = init.sdl_version;
+            let from = abi::get_str(&init.sdl_from);
+            let from = if from.is_empty() {
+                String::new()
+            } else {
+                format!(" ({from})")
+            };
             Ok(format!(
-                "SDL {}.{}.{}; {} of your mapping lines added, {} refused",
+                "SDL {}.{}.{}{from}; {} of your mapping lines added, {} refused",
                 v / 1_000_000,
                 v / 1000 % 1000,
                 v % 1000,
@@ -764,6 +772,7 @@ pub(crate) mod tests {
                     None => {
                         init.sdl_version = 3_004_022;
                         init.mappings_added = init.mappings_len.min(1);
+                        put_str(&mut init.sdl_from, "bundled: /opt/boxon/libSDL3.so.0");
                         abi::ST_OK
                     }
                 }),
@@ -889,7 +898,9 @@ pub(crate) mod tests {
 
         let detail = init(lib, "line\n").unwrap();
         assert!(
-            detail.starts_with("SDL 3.4.22; 1 of your mapping lines added"),
+            detail.starts_with(
+                "SDL 3.4.22 (bundled: /opt/boxon/libSDL3.so.0); 1 of your mapping lines added"
+            ),
             "{detail}"
         );
         let missing = FakeLib {

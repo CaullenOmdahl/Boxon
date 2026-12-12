@@ -1,7 +1,7 @@
 //! The seam between the library's logic ([`crate::core`]) and SDL3.
 //!
 //! [`Sdl`] is every SDL call the library makes, by pad id instead of by `SDL_Gamepad *`. The
-//! real implementation is [`crate::dl::DlSdl`] (`dlopen("libSDL3.so.0")`); tests drive
+//! real implementation is [`crate::dl::DlSdl`] (`dlopen` of the first SDL3 found); tests drive
 //! [`crate::core::Core`] with a fake that never opens a device.
 //!
 //! [`decode_event`] reads the few `SDL_Event` members the library uses from the union's bytes,
@@ -79,6 +79,8 @@ pub struct PadInfo {
 
 /// Every SDL3 call the library makes. Ids are SDL joystick instance ids.
 pub trait Sdl {
+    /// Which SDL3 this is and where it was loaded from (`crate::dl` search order), for the log.
+    fn origin(&self) -> String;
     /// `SDL_SetHint` (before [`Sdl::init`]).
     fn set_hint(&mut self, name: &str, value: &str);
     /// `SDL_Init(SDL_INIT_GAMEPAD)`; `Ok(SDL_GetVersion())`, or SDL's error.

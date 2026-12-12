@@ -24,7 +24,8 @@
 
 /// Bumped on any change to a struct, an op or a constant's meaning (2: [`op::EFFECT`] reports
 /// [`ST_REFUSED`] when SDL refuses the packet; 3: [`op::QUIET`] leaves a stop request when the
-/// library is busy and [`op::SHUTDOWN`] waits a bounded time).
+/// library is busy and [`op::SHUTDOWN`] waits a bounded time, and [`Init::sdl_from`] says which
+/// SDL3 loaded).
 pub const ABI_VERSION: u32 = 3;
 /// `BXIN`, little endian.
 pub const MAGIC: u32 = u32::from_le_bytes(*b"BXIN");
@@ -35,6 +36,8 @@ pub const MAX_PADS: usize = 8;
 pub const NAME_LEN: usize = 64;
 /// Bytes of an error message, NUL padded.
 pub const ERROR_LEN: usize = 128;
+/// Bytes of a library path, NUL padded.
+pub const PATH_LEN: usize = 256;
 /// Largest effect packet ([`Effect`]); a DualSense effect block is 47 bytes.
 pub const EFFECT_LEN: usize = 64;
 
@@ -76,7 +79,8 @@ pub const ST_OK: i32 = 0;
 pub const ST_VERSION: i32 = 1;
 /// [`op::INIT`] has not succeeded, or [`op::SHUTDOWN`] ran.
 pub const ST_NOT_READY: i32 = 2;
-/// `libSDL3.so.0` is missing or lacks a function the library calls.
+/// No SDL3 loads (`BOXON_SDL3_LIB`, the bundled copy, the system's), or it lacks a function the
+/// library calls ([`Init::error`] names every attempt).
 pub const ST_NO_SDL: i32 = 3;
 /// `SDL_Init` failed ([`Init::error`] says why).
 pub const ST_SDL_FAILED: i32 = 4;
@@ -250,6 +254,9 @@ pub struct Init {
     pub mappings_failed: u32,
     /// Out: why it failed (NUL padded UTF-8), on [`ST_NO_SDL`] / [`ST_SDL_FAILED`].
     pub error: [u8; ERROR_LEN],
+    /// Out: which SDL3 loaded and its file (`BOXON_SDL3_LIB`, `bundled` next to the library, or
+    /// `system`), NUL padded UTF-8, on [`ST_OK`].
+    pub sdl_from: [u8; PATH_LEN],
 }
 
 /// One open pad, as [`op::POLL`] reports it.
@@ -329,7 +336,7 @@ pub struct Bare {
 const _: () = {
     assert!(size_of::<Header>() == 16);
     assert!(size_of::<Hello>() == 16 + 8);
-    assert!(size_of::<Init>() == 16 + 8 + 4 * 4 + ERROR_LEN);
+    assert!(size_of::<Init>() == 16 + 8 + 4 * 4 + ERROR_LEN + PATH_LEN);
     assert!(size_of::<PadRecord>() == 4 + 2 + 2 + 4 + 12 + 4 + 1 + 1 + 2 + NAME_LEN);
     assert!(size_of::<Poll>() == 16 + 8 + MAX_PADS * size_of::<PadRecord>());
     assert!(size_of::<Output>() == 16 + 4 + 4 + 8 + 3 + 1 + 4);
@@ -417,6 +424,7 @@ impl Init {
             mappings_added: 0,
             mappings_failed: 0,
             error: [0; ERROR_LEN],
+            sdl_from: [0; PATH_LEN],
         }
     }
 }

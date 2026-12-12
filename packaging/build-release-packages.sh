@@ -45,6 +45,11 @@ mkdir -p "$TAR_STAGE/bin" "$TAR_STAGE/lib/boxon"
 cp -a "$STAGE_DIR/usr/bin/." "$TAR_STAGE/bin/"
 cp -a "$STAGE_DIR/usr/lib/boxon/." "$TAR_STAGE/lib/boxon/"
 cp -a "$STAGE_DIR/usr/share/licenses/boxon/LICENSE" "$TAR_STAGE/LICENSE"
+# #296: the bundled SDL3's zlib licence (lib/boxon/libSDL3.so.0 came with lib/boxon above).
+SDL3_LICENSE="$STAGE_DIR/usr/share/licenses/boxon/SDL3-LICENSE.txt"
+if [[ -f "$STAGE_DIR/usr/lib/boxon/libSDL3.so.0" && -f "$SDL3_LICENSE" ]]; then
+  cp -a "$SDL3_LICENSE" "$TAR_STAGE/SDL3-LICENSE.txt"
+fi
 cp -a "$SCRIPT_DIR/boxon.desktop.in" "$TAR_STAGE/boxon.desktop"
 cp -a "$STAGE_DIR/usr/share/icons/hicolor/scalable/apps/boxon.svg" "$TAR_STAGE/boxon.svg"
 tar -C "$TAR_ROOT" -czf "$OUT_DIR/boxon-linux-x86_64.tar.gz" "boxon-linux-x86_64"
@@ -61,7 +66,22 @@ rm -rf "$ARCH_BUILD"
 
 # 3. Ubuntu 24.04+ (.deb) and Fedora 40+ (.rpm) via nfpm
 NFPM_WORK="$(mktemp -d)"
+# #296: the bundled SDL3 and its licence go in at the `@BUNDLED_SDL3@` marker when staged.
+: > "$NFPM_WORK/sdl3.yaml"
+if [[ -f "$STAGE_DIR/usr/lib/boxon/libSDL3.so.0" && -f "$SDL3_LICENSE" ]]; then
+  cat > "$NFPM_WORK/sdl3.yaml" <<'YAML'
+  - src: "/stage/usr/lib/boxon/libSDL3.so.0"
+    dst: "/usr/lib/boxon/libSDL3.so.0"
+    file_info:
+      mode: 0755
+  - src: "/stage/usr/share/licenses/boxon/SDL3-LICENSE.txt"
+    dst: "/usr/share/licenses/boxon/SDL3-LICENSE.txt"
+    file_info:
+      mode: 0644
+YAML
+fi
 sed -e "s|\${VERSION}|${VERSION}|g" -e "s|\${STAGE_DIR}|/stage|g" \
+  -e "/@BUNDLED_SDL3@/r $NFPM_WORK/sdl3.yaml" \
   "$SCRIPT_DIR/nfpm.yaml" > "$NFPM_WORK/nfpm.yaml"
 docker run --rm \
   -v "$STAGE_DIR:/stage:ro" \

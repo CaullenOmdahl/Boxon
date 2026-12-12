@@ -11,8 +11,9 @@
 //! through `__wine_unix_call_dispatcher(handle, op, args)`. An entry is `NTSTATUS (*)(void *)`.
 //!
 //! * ABI: `input_abi` (versioned, fixed-layout structs; a mismatch is refused, never guessed).
-//! * SDL3 is loaded at run time ([`dl::DlSdl`], `dlopen("libSDL3.so.0")`); without it
-//!   `op::INIT` reports `ST_NO_SDL` and the PE side keeps Wine's HID path.
+//! * SDL3 is loaded at run time ([`dl::DlSdl`]: `BOXON_SDL3_LIB`, else a `libSDL3.so.0` bundled
+//!   next to this library, else the system's); without one `op::INIT` reports `ST_NO_SDL` and
+//!   the PE side keeps Wine's HID path. `op::INIT` reports which one loaded (`Init::sdl_from`).
 //! * The logic ([`core::Core`]) runs over the [`sdl::Sdl`] trait and is tested with a fake;
 //!   no test opens a device or calls `SDL_Init`.
 //!
@@ -250,6 +251,7 @@ unsafe fn dispatch_checked<S: Sdl>(
                                 init.sdl_version = started.sdl_version;
                                 init.mappings_added = started.mappings_added;
                                 init.mappings_failed = started.mappings_failed;
+                                put_str(&mut init.sdl_from, &started.sdl_from);
                                 *state = State::Running(core);
                                 ST_OK
                             }
@@ -465,6 +467,11 @@ mod tests {
         );
         assert_eq!(init.header.status, ST_OK);
         assert_eq!((init.sdl_version, init.mappings_added), (3_004_022, 1));
+        assert_eq!(
+            get_str(&init.sdl_from),
+            "bundled: /opt/boxon/libSDL3.so.0",
+            "which SDL3 loaded goes back to the PE side's log"
+        );
         assert!(log.calls().contains(&Call::Mapping(
             "030000005e040000130b000000000000,Pad,a:b0,platform:Linux,".into()
         )));
@@ -704,6 +711,12 @@ mod tests {
     #[test]
     fn sdl3_resolves_or_reports_itself_missing() {
         match crate::dl::DlSdl::load() {
+            // Nothing is bundled next to the test binary: the system's, by its real file.
+            Ok(sdl) if std::env::var_os(crate::dl::SDL3_VAR).is_none() => {
+                let from = sdl.origin();
+                assert!(from.starts_with("system: /"), "{from}");
+                assert!(from.contains("libSDL3.so"), "{from}");
+            }
             Ok(_) => {}
             Err(why) => assert!(
                 why.starts_with("SDL3 not found") || why.contains("SDL 3.2"),
