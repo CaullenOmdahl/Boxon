@@ -394,8 +394,9 @@ pub enum Got {
 /// Fitting free ranges `take_fit` weighs before it settles for the least padded one (`#273`).
 const FIT_CANDIDATES: usize = 16;
 
-/// The first fit by address (see [`take_fit`]) in `free` for `size` bytes at `align`; the offset,
-/// taken out of `free`.
+/// [`take_fit`]'s placement (the least padded of the first [`FIT_CANDIDATES`] fits, not the first fit by
+/// address) in `free` for `size` bytes at `align`; the offset, taken out of `free`. Besides the arena
+/// blocks, `exact.rs` places its homes with it (256 B aligned), so they follow the same rule (`#273`).
 pub fn take(free: &mut BTreeMap<u64, u64>, size: u64, align: u64) -> Option<u64> {
     take_fit(free, &mut None, size, align).map(|(off, _)| off)
 }
@@ -520,8 +521,9 @@ impl PadStats {
     }
 }
 
-/// Free ranges shorter than this cannot hold the smallest image piece (4 KiB, RADV's small-image size):
-/// their bytes are what alignment padding really wastes (`Arena::pad_report`).
+/// Free ranges shorter than this ("dust", `Arena::pad_report`) cannot take a 4 KiB-aligned piece, the
+/// usual alignment of RADV's small images. A piece at a smaller alignment (`<= 256 B`, `PAD_CLASSES`
+/// class 0) can still fill one, so the dust is an upper bound of what alignment padding wastes.
 pub const DUST_BELOW: u64 = 4096;
 
 /// What `Arena::pad_report` found: the padding of every take so far and the dust now.
