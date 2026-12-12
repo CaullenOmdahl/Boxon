@@ -640,29 +640,31 @@ fn a_pass_hands_over_no_more_than_its_budget_and_defers_the_rest() {
     assert_eq!((pass.resubmitted, pass.deferred), (0, 4));
 }
 
-/// INVARIANT (#275): a release pass never fills the writer's queue to its limit, so a write of the
-/// run's own (here a translation) is still taken while a backlog of stuck containers goes out; the
-/// pass returns while the writer is held up (it waits for nothing), and once the writer moves on,
-/// later passes persist and free every container, each read back from the store.
+/// Live-like tools over a fresh store whose writer (limit `limit`) the test holds up: the callback
+/// of its first commit waits until the returned sender sends (or is dropped). Returns with the
+/// writer held up and its queue empty.
 #[cfg(unix)]
-#[test]
-fn a_release_pass_leaves_the_writer_room_for_the_runs_own_writes() {
+fn held_up_writer(
+    name: &str,
+    limit: usize,
+) -> (
+    PathBuf,
+    Tools,
+    Arc<shaderdb::Writer>,
+    std::sync::mpsc::Sender<()>,
+) {
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-    use std::sync::mpsc;
-    use std::time::Duration;
-    const LIMIT: usize = 64 << 10;
-    let (d, translate_dir, probe) = fake_tools("release-room");
+    let (d, translate_dir, probe) = fake_tools(name);
     let source = d.join("store").join(shaderdb::SOURCE_FILE);
     let db = d.join("store").join("db").join("tr-test.sqlite");
     let live = Tools::live(Some(source.clone()), db.clone(), translate_dir, probe);
-    // A writer the test holds up: the callback of its first commit waits for `go`.
-    let (entered_tx, entered) = mpsc::channel();
-    let (go, go_rx) = mpsc::channel::<()>();
+    let (entered_tx, entered) = std::sync::mpsc::channel();
+    let (go, go_rx) = std::sync::mpsc::channel::<()>();
     let (mem, first) = (live.mem.clone(), AtomicBool::new(true));
     let writer = shaderdb::Writer::start(
         Some(db),
-        Some(source.clone()),
-        LIMIT,
+        Some(source),
+        limit,
         Box::new(move |w| {
             if first.swap(false, SeqCst) {
                 let _ = entered_tx.send(());
@@ -677,8 +679,21 @@ fn a_release_pass_leaves_the_writer_room_for_the_runs_own_writes() {
         hash: "00".into()
     }));
     entered
-        .recv_timeout(Duration::from_secs(20))
+        .recv_timeout(std::time::Duration::from_secs(20))
         .expect("the writer took its first write");
+    (d, tools, writer, go)
+}
+
+/// INVARIANT (#275): a release pass never fills the writer's queue to its limit, so a write of the
+/// run's own (here a translation) is still taken while a backlog of stuck containers goes out; the
+/// pass returns while the writer is held up (it waits for nothing), and once the writer moves on,
+/// later passes persist and free every container, each read back from the store.
+#[cfg(unix)]
+#[test]
+fn a_release_pass_leaves_the_writer_room_for_the_runs_own_writes() {
+    use std::time::Duration;
+    const LIMIT: usize = 64 << 10;
+    let (d, tools, writer, go) = held_up_writer("release-room", LIMIT);
     // Containers whose writes were dropped earlier: twice the writer's limit.
     let n = 16u8;
     for i in 0..n {
@@ -730,5 +745,38 @@ fn a_release_pass_leaves_the_writer_room_for_the_runs_own_writes() {
             &vec![i; 8 << 10][..]
         );
     }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// INVARIANT (#275): a container waiting in the writer's queue is the same `Arc` as the one in
+/// `Mem::containers`: the footprint counts its bytes once (in `containers`), not again in the
+/// writer bucket, so `named` / `unnamed` stay true while a release pass's writes wait.
+#[cfg(unix)]
+#[test]
+fn footprint_buckets_count_a_queued_container_once() {
+    let (d, tools, writer, go) = held_up_writer("release-foot", 1 << 20);
+    let bytes = vec![7u8; 32 << 10];
+    let code = tools
+        .mem
+        .container_new("vertex", "aa", bytes.clone())
+        .unwrap();
+    assert!(writer.push(Write::Container {
+        stage: "vertex".into(),
+        hash: "aa".into(),
+        code
+    }));
+    let b = tools.footprint_buckets();
+    assert_eq!(b.containers, bytes.len() as u64);
+    assert!(writer.queued_bytes() > bytes.len(), "the queue holds it");
+    assert!(
+        b.writer_queue < bytes.len() as u64,
+        "counted twice: writer bucket {} with the container's {} bytes in `containers` already",
+        b.writer_queue,
+        bytes.len()
+    );
+    drop(go);
+    assert!(writer.flush(std::time::Duration::from_secs(20)));
+    let b = tools.footprint_buckets();
+    assert_eq!((b.containers, b.writer_queue), (0, 0));
     let _ = std::fs::remove_dir_all(&d);
 }
