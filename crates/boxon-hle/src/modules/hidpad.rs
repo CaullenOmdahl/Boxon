@@ -84,7 +84,7 @@ use windows_sys::Win32::UI::Input::XboxController::{
 use super::dualsense_output::{Haptics, Output, Protocol, ReportSink, Transport, bluetooth_input};
 use super::hid_reports::{self, HidLayout, ValueCap};
 use super::pad_map;
-use super::switch_hid::{self, CalRead, SwitchCal};
+use super::switch_hid::{self, CalRead, FoundMode, SwitchCal};
 
 /// Pads read at once (the title has four slots).
 pub const MAX_PADS: usize = 4;
@@ -591,7 +591,8 @@ fn run(index: usize, path: &[u16], family: Family, mapping: &Mapping, cal: &'sta
 }
 
 /// Pads switched to full reports (their paths), put back in simple mode at
-/// the end of the process.
+/// the end of the process; a pad found already in full mode is not listed
+/// ([`FoundMode::restore`]).
 static FULL_MODE: Mutex<Vec<Vec<u16>>> = Mutex::new(Vec::new());
 
 fn forget_full_mode(path: &[u16]) {
@@ -655,6 +656,8 @@ struct SwitchSetup {
     sent: Option<Instant>,
     cal: Option<SwitchCal>,
     gave_up: bool,
+    /// The mode the pad was sending in before the switch to full reports.
+    found: FoundMode,
 }
 
 // SAFETY: a file handle may be used from any thread; the setup lives on the
@@ -692,6 +695,7 @@ impl SwitchSetup {
             sent: None,
             cal: None,
             gave_up: false,
+            found: FoundMode::default(),
         };
         setup.step();
         Some(setup)
@@ -714,12 +718,18 @@ impl SwitchSetup {
         if self.read.done() || (self.read.factory.is_some() && out_of_tries && due) {
             self.cal = self.read.cal();
             self.send(switch_hid::report_mode_request(0, switch_hid::FULL_REPORT));
-            FULL_MODE
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(self.path.clone());
+            // INVARIANT (#297): only a pad this reader switched goes back to
+            // simple mode at exit; one found in full mode stays there.
+            let restore = self.found.restore().is_some();
+            if restore {
+                FULL_MODE
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(self.path.clone());
+            }
             tracing::info!(
                 user_block = self.read.user.is_some(),
+                restore_simple_mode_at_exit = restore,
                 "Switch Pro stick calibration read from the pad; reading full reports"
             );
         } else if due && !out_of_tries {
@@ -740,6 +750,9 @@ impl SwitchSetup {
     /// the calibrated raw state (`None` for everything else, which the
     /// simple-mode path reads as before).
     fn raw(&mut self, report: &[u8]) -> Option<RawState> {
+        if self.cal.is_none() {
+            self.found.on_report(report);
+        }
         if self.read.on_report(report) || self.cal.is_none() {
             self.step();
         }

@@ -70,7 +70,8 @@ pub fn before_process_end() {
             output.shutdown();
         }
         // INVARIANT (#297): a Switch pad switched to full reports for its
-        // factory calibration goes back to simple mode, as it was found.
+        // factory calibration goes back to simple mode, as it was found; one
+        // found in full mode stays there (`switch_hid::FoundMode`).
         hidpad::restore_report_modes();
     }
     boxon_gpu_vk::unixgate::close();

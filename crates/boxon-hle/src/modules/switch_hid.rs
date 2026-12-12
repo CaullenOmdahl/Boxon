@@ -15,7 +15,10 @@
 //! report gives ([`full_report`]), calibrated, so the mapping line (built-in
 //! or the user's) is unchanged. If the pad never answers, it stays in simple
 //! mode and reads as before, uncalibrated. At the end of the process the
-//! reader puts it back in simple mode ([`report_mode_request`] `0x3F`).
+//! reader puts it back in simple mode ([`report_mode_request`] `0x3F`),
+//! unless the pad was already sending full reports when it was found
+//! ([`FoundMode`]: another driver, such as Linux `hid-nintendo` or Steam,
+//! runs it in full mode and would stop reading it in simple mode).
 //!
 //! Layouts (facts of the device, as documented by the community reverse
 //! engineering notes and used by SDL3's HIDAPI driver; no code copied):
@@ -268,6 +271,35 @@ pub fn full_report(report: &[u8], cal: &SwitchCal) -> Option<RawState> {
     })
 }
 
+/// The input report mode a pad was found in: the first full or simple
+/// report seen before the reader asks for full reports.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FoundMode(Option<u8>);
+
+impl FoundMode {
+    /// Notes `report`'s mode if it is the first full or simple report seen
+    /// (a `0x21` subcommand reply says nothing about the mode).
+    pub fn on_report(&mut self, report: &[u8]) {
+        if self.0.is_none()
+            && let Some(&id @ (FULL_REPORT | SIMPLE_REPORT)) = report.first()
+        {
+            self.0 = Some(id);
+        }
+    }
+
+    /// The mode to put the pad back in at the end of the process: simple
+    /// mode (a Bluetooth pad's own), or `None` when it was found sending
+    /// full reports and is left as it was.
+    ///
+    /// INVARIANT (#297): a pad found in full mode (another driver, such as
+    /// Linux `hid-nintendo` under Wine's hidraw or Steam, put it there) is
+    /// never switched to simple mode at exit; that driver would stop
+    /// reading it until it reconnects.
+    pub fn restore(&self) -> Option<u8> {
+        (self.0 != Some(FULL_REPORT)).then_some(SIMPLE_REPORT)
+    }
+}
+
 /// Reading the calibration: which blocks have arrived.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CalRead {
@@ -439,6 +471,29 @@ mod tests {
         assert!(!read.on_report(&[SIMPLE_REPORT; 12]));
         assert!(read.on_report(&reply(USER_STICKS, &[0; 22])));
         assert!(read.done() && read.missing().is_empty());
+    }
+
+    /// `#297` review: a pad already sending full reports when found (Linux
+    /// `hid-nintendo`, Steam) is left in full mode at exit; one found in
+    /// simple mode, or silent, goes back to simple mode.
+    #[test]
+    fn a_pad_found_in_full_mode_is_not_restored_to_simple_mode() {
+        let mut found = FoundMode::default();
+        assert_eq!(found.restore(), Some(SIMPLE_REPORT), "nothing seen yet");
+        found.on_report(&reply(USER_STICKS, &[0; 22]));
+        assert_eq!(found, FoundMode::default(), "a reply says nothing");
+        found.on_report(&[FULL_REPORT; 12]);
+        assert_eq!(found.restore(), None);
+        found.on_report(&[SIMPLE_REPORT; 12]);
+        assert_eq!(found.restore(), None, "the first mode seen counts");
+
+        let mut simple = FoundMode::default();
+        simple.on_report(&[SIMPLE_REPORT; 12]);
+        simple.on_report(&[FULL_REPORT; 12]);
+        assert_eq!(simple.restore(), Some(SIMPLE_REPORT));
+        let mut empty = FoundMode::default();
+        empty.on_report(&[]);
+        assert_eq!(empty.restore(), Some(SIMPLE_REPORT));
     }
 
     fn full(buttons: [u8; 3], left: (u16, u16), right: (u16, u16)) -> Vec<u8> {
