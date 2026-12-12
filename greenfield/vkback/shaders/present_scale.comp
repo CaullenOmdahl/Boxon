@@ -10,11 +10,19 @@
 //   2. RCAS on the scene alone (linear) - the UI is never sharpened;
 //   3. UI: decode to linear premultiplied alpha per its alpha mode, area filter, composite
 //      `ui + scene * (1 - a)` in linear light;
-//   4. encode_output: the one transfer-function site (sRGB today; #217 adds PQ here).
+//   4. encode_output: the one transfer-function site (sRGB, or ST.2084 PQ on an HDR10 swapchain).
+//
+// HDR10 (#217, present/compose.rs, hdr.rs): an HDR scene (F_SCENE_PQ / F_SCENE_SCRGB) is decoded to
+// absolute linear BT.2020 (1.0 = 10000 nits) and the SDR UI joins it at paper white (p.hdr.x); an SDR
+// scene stays linear BT.709 relative to paper white. OUT_PQ converts to BT.2020 / paper white as
+// needed and encodes PQ; an HDR scene on an SDR swapchain is clipped back to SDR at paper white.
+// Built twice (build.rs): `rgba8` output, and with PRESENT_HDR an `rgba16f` intermediate for PQ.
+// INVARIANT (#217): with an SDR scene and OUT_SRGB / OUT_LINEAR the math is #216's.
 //
 // The flag bits below are kept in lockstep with present/compose.rs (`flags` module; test
 // `shader_flag_bits_match_rust`).
 #define F_DECODE_SCENE 0x1u
+#define F_SCENE_PQ 0x2u
 #define F_COMPOSITE 0x4u
 #define F_DECODE_UI 0x8u
 #define F_BILINEAR 0x10u
@@ -25,10 +33,16 @@
 #define OUT_TRANSFER_SHIFT 8u
 #define OUT_LINEAR 0u
 #define OUT_SRGB 1u
+#define OUT_PQ 2u
+#define F_SCENE_SCRGB 0x400u
 
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0) uniform texture2D src;
+#ifdef PRESENT_HDR
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D dst;
+#else
 layout(set = 0, binding = 1, rgba8) uniform writeonly image2D dst;
+#endif
 layout(set = 0, binding = 2) uniform texture2D over;
 layout(push_constant) uniform P {
     ivec2 src_size;
@@ -43,7 +57,49 @@ layout(push_constant) uniform P {
     vec4 scene_src;
     vec4 ui_dst;
     vec4 ui_src;
+    // #217: x = SDR reference white (203 nits, `hdr::SDR_REFERENCE_WHITE_NITS`) / 10000 (zero in an SDR frame).
+    vec4 hdr;
 } p;
+
+// Linear BT.709 -> BT.2020 and back (D65), rows of hdr.rs `BT709_TO_BT2020` / `BT2020_TO_BT709`:
+// `rgb * M` with the rows as columns is the matrix times the colour.
+const mat3 BT709_TO_BT2020 = mat3(
+    vec3(0.6274039, 0.32928304, 0.043313066),
+    vec3(0.06909729, 0.9195404, 0.011362316),
+    vec3(0.01639144, 0.08801331, 0.89559525));
+const mat3 BT2020_TO_BT709 = mat3(
+    vec3(1.660491, -0.5876411, -0.07284986),
+    vec3(-0.12455048, 1.1328999, -0.008349423),
+    vec3(-0.018150763, -0.1005789, 1.1187297));
+// scRGB 1.0 = 80 nits, in the 10000-nit absolute space.
+const float SCRGB_SCALE = 0.008;
+
+// SMPTE ST.2084 (hdr.rs `pq`): y = luminance / 10000 nits.
+const float PQ_M1 = 0.1593017578125;
+const float PQ_M2 = 78.84375;
+const float PQ_C1 = 0.8359375;
+const float PQ_C2 = 18.8515625;
+const float PQ_C3 = 18.6875;
+vec3 pq_oetf(vec3 y) {
+    vec3 q = pow(clamp(y, 0.0, 1.0), vec3(PQ_M1));
+    return pow((PQ_C1 + PQ_C2 * q) / (1.0 + PQ_C3 * q), vec3(PQ_M2));
+}
+vec3 pq_eotf(vec3 e) {
+    vec3 q = pow(clamp(e, 0.0, 1.0), vec3(1.0 / PQ_M2));
+    return pow(max(q - PQ_C1, 0.0) / (PQ_C2 - PQ_C3 * q), vec3(1.0 / PQ_M1));
+}
+
+// The working space is absolute (BT.2020, 1.0 = 10000 nits) for an HDR scene.
+bool absolute_space() {
+    return (p.flags & (F_SCENE_PQ | F_SCENE_SCRGB)) != 0u;
+}
+
+// compose.rs `sdr_from_absolute`: absolute BT.2020 -> BT.709 relative to paper white, negatives
+// clipped, a colour brighter than paper white scaled down to it (hue kept).
+vec3 sdr_from_absolute(vec3 y) {
+    vec3 r = max((y * BT2020_TO_BT709) / p.hdr.x, vec3(0.0));
+    return r / max(max(max(r.r, r.g), r.b), 1.0);
+}
 
 vec3 decode(vec3 c) {
     return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), greaterThan(c, vec3(0.04045)));
@@ -52,10 +108,14 @@ vec3 encode(vec3 c) {
     return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, greaterThan(c, vec3(0.0031308)));
 }
 
-// The single output transfer-function site (#216; #217 adds HDR10/PQ as another OUT_* value).
+// The single output transfer-function site (#216; #217: OUT_PQ, and an HDR scene on SDR).
 vec4 encode_output(vec4 c) {
-    vec3 rgb = clamp(c.rgb, 0.0, 1.0);
     uint t = (p.flags >> OUT_TRANSFER_SHIFT) & 3u;
+    if (t == OUT_PQ) {
+        vec3 y = absolute_space() ? c.rgb : (c.rgb * BT709_TO_BT2020) * p.hdr.x;
+        return vec4(pq_oetf(y), c.a);
+    }
+    vec3 rgb = clamp(absolute_space() ? sdr_from_absolute(c.rgb) : c.rgb, 0.0, 1.0);
     if (t == OUT_SRGB) rgb = encode(rgb);
     return vec4(rgb, c.a);
 }
@@ -85,6 +145,8 @@ ivec4 texel_bounds(vec4 r, ivec2 size) {
 vec4 fetch_scene(ivec2 coord, ivec4 b) {
     vec4 c = texelFetch(src, clamp(coord, b.xy, b.zw - 1), 0);
     if ((p.flags & F_DECODE_SCENE) != 0u) c.rgb = decode(c.rgb);
+    else if ((p.flags & F_SCENE_PQ) != 0u) c.rgb = pq_eotf(c.rgb);
+    else if ((p.flags & F_SCENE_SCRGB) != 0u) c.rgb = (c.rgb * BT709_TO_BT2020) * SCRGB_SCALE;
     return c;
 }
 
@@ -214,6 +276,8 @@ void main() {
                 }
             }
             vec4 ov = ow > 0.0 ? oa / ow : vec4(0.0);
+            // The SDR UI joins an HDR scene at paper white (#217; premultiplied, so linear in rgb).
+            if (absolute_space()) ov.rgb = (ov.rgb * BT709_TO_BT2020) * p.hdr.x;
             float a = clamp(ov.a, 0.0, 1.0);
             r.rgb = ov.rgb + r.rgb * (1.0 - a);
         }

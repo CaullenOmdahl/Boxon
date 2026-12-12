@@ -72,7 +72,10 @@ function inferOverlayProfileMode(cfg) {
     sharpen <= 0.05 &&
     aniso === "off" &&
     upscaler === "auto" &&
-    (cfg.vrs_mode || "native") === "native";
+    (cfg.vrs_mode || "native") === "native" &&
+    // #217: the Series profiles lock HDR10 Auto at 1000 nits peak.
+    (cfg.hdr_mode || "auto") === "auto" &&
+    Number(cfg.hdr_peak_nits ?? 1000) === 1000;
   // Internal render scale and external display output are separate. The game's
   // FSR DLL measures Quality as a 1.5x upscale (0.67 internal): 1280x720 ->
   // 1920x1080 on Series S, 2560x1440 -> 3840x2160 on Series X. `max` (4K
@@ -122,6 +125,13 @@ function activeGpuLacksVrs() {
   const sel = state.config?.gpu_selector || hw.selected_gpu;
   const found = (sel && gpus.find((g) => g.selector === sel || g.name === sel)) || gpus.find((g) => g.usable) || gpus[0];
   return found?.vrs === false;
+}
+
+// Whether the display offers no HDR10 surface (`boxon config --gpu-json` "hdr10": false, #217).
+// Unknown (older runtime, no display) leaves HDR10 enabled. Inside Gamescope (started with
+// --hdr-enabled) the host probe does not describe the nested surface, so it does not lock there.
+function displayLacksHdr10(gamescope) {
+  return state.hardware?.hdr10 === false && !gamescope;
 }
 
 function activeGpuName() {
@@ -605,6 +615,12 @@ function renderProfiles() {
   const shownQuadFades = cfg.quad_sample_fades ?? true;
   const shownTriggerHaptics = cfg.trigger_haptics || "medium";
   const shownLightbar = cfg.controller_lightbar || "dynamic";
+  // #217: PortWatch measures SDR only; without an HDR10 display, Auto and HDR10 both fall back to SDR.
+  const hdr10Unsupported = displayLacksHdr10(shownGamescope);
+  const cfgHdr = ["hdr10", "sdr"].includes(cfg.hdr_mode) ? cfg.hdr_mode : "auto";
+  const shownHdr = isPw ? "sdr" : hdr10Unsupported && cfgHdr === "hdr10" ? "auto" : cfgHdr;
+  const hdrNitsIdle = isPw || shownHdr === "sdr" || hdr10Unsupported;
+  const shownHdrPeak = Math.min(2000, Math.max(400, Math.round(Number(cfg.hdr_peak_nits ?? 1000) / 100) * 100));
   const shownFpsNative = isPw ? false : Boolean(cfg.fps_title_native ?? false);
   const shownFps = isPw ? 0 : Number(cfg.fps_limit ?? 60);
   const modeLock = isPw ? lockBadge("PortWatch") : isDiag ? lockBadge("Diagnostic") : "";
@@ -678,8 +694,8 @@ function renderProfiles() {
                <div class="muted" style="font-size:12.5px;margin-top:4px;">
                  ${
                    profileMode === "series-s"
-                     ? "1920x1080 Base Target · Render Scale 1.00× · Ray Tracing On · LOD Dither Fades On · Medium Trigger Haptics · Dynamic Lightbar · 60 FPS · Mailbox Present · Linear-Light Present Scaling + UI Composite · Native Shadows · Mip Drop 0 · Auto Pool Budget"
-                     : "3840x2160 Base Target · Render Scale 0.67× · Ray Tracing On · LOD Dither Fades On · Medium Trigger Haptics · Dynamic Lightbar · 60 FPS · Mailbox Present · Linear-Light Present Scaling + UI Composite · Native Shadows · Mip Drop 0 · Auto Pool Budget"
+                     ? "1920x1080 Base Target · Render Scale 1.00× · Ray Tracing On · LOD Dither Fades On · Medium Trigger Haptics · Dynamic Lightbar · 60 FPS · Mailbox Present · Linear-Light Present Scaling + UI Composite · HDR10 Auto (1000 nits) · Native Shadows · Mip Drop 0 · Auto Pool Budget"
+                     : "3840x2160 Base Target · Render Scale 0.67× · Ray Tracing On · LOD Dither Fades On · Medium Trigger Haptics · Dynamic Lightbar · 60 FPS · Mailbox Present · Linear-Light Present Scaling + UI Composite · HDR10 Auto (1000 nits) · Native Shadows · Mip Drop 0 · Auto Pool Budget"
                  }
                </div>
              </div>`
@@ -839,6 +855,19 @@ function renderProfiles() {
                <div class="segmented">
                  <button class="seg-btn ${shownPresentFilter === "scale" ? "active" : ""}" data-ov-present-filter="scale" type="button" ${isPw ? "disabled" : ""}>Linear Area / Catmull-Rom</button>
                  <button class="seg-btn ${shownPresentFilter === "blit" ? "active" : ""}" data-ov-present-filter="blit" type="button" ${isPw ? "disabled" : ""}>Bilinear Blit</button>
+               </div>
+
+               <div class="form-label">Dynamic Range (HDR10) ${pwLock} ${hdr10Unsupported ? lockBadge("HDR10 unsupported by display/compositor") : ""} ${hintTip("Auto tells the title HDR10 is on when the display offers an HDR10 (ST.2084 PQ, BT.2020) surface and presents PQ; otherwise SDR. HDR10 also presents an SDR title as PQ with SDR white at 203 nits (the ITU-R BT.2408 reference white; fixed). Force SDR never touches the display's HDR mode. Series S / Series X lock Auto; PortWatch locks SDR. Applies at the next launch (BOXON_HDR).")}</div>
+               <div class="segmented">
+                 <button class="seg-btn ${shownHdr === "auto" ? "active" : ""}" data-ov-hdr="auto" type="button" ${isPw ? "disabled" : ""}>Auto</button>
+                 <button class="seg-btn ${shownHdr === "hdr10" ? "active" : ""}" data-ov-hdr="hdr10" type="button" ${isPw || hdr10Unsupported ? "disabled" : ""}>HDR10 (ST.2084 PQ)</button>
+                 <button class="seg-btn ${shownHdr === "sdr" ? "active" : ""}" data-ov-hdr="sdr" type="button" ${isPw ? "disabled" : ""}>Force SDR</button>
+               </div>
+
+               <div class="form-label">HDR Peak Brightness (nits) ${hdrNitsIdle ? lockBadge("HDR10 only") : ""} ${hintTip("The display peak reported to the title (XDisplayTryEnableHdrMode max tone-map luminance) and in the HDR10 mastering metadata (BOXON_HDR_NITS); titles calibrate their own in-game brightness from it. SDR white is fixed at 203 nits.")}</div>
+               <div class="range-wrap">
+                 <input id="inp-hdr-peak" type="range" min="400" max="2000" step="100" value="${shownHdrPeak}" ${hdrNitsIdle ? "disabled" : ""}>
+                 <span id="lbl-hdr-peak" class="mono">${shownHdrPeak} nits</span>
                </div>
 
                <div class="form-label">RCAS present sharpening ${hintTip("Sharpens the game scene (plane 0) only, in linear light, before the UI plane is composited: HUD and subtitles are never sharpened. 0 = Off.")}</div>
@@ -2430,8 +2459,8 @@ function bindViewHandlers(root) {
 
   // Overlay & Profiles
   const LOCKED_PROFILES = {
-    "series-s": { label: "Series S", console_profile: "series-s", output_resolution: "1920x1080", render_scale_auto: false, render_scale: 0.67, rt_enabled: true, quad_sample_fades: true, trigger_haptics: "medium", controller_lightbar: "dynamic", present_filter: "scale", present_mode: "mailbox", shadow_scale: "native", mip_drop: 0, streaming_budget_mb: 0, sharpen: 0, aniso: "off", upscaler: "auto", vrs_mode: "native" },
-    "series-x": { label: "Series X", console_profile: "series-x", output_resolution: "3840x2160", render_scale_auto: false, render_scale: 0.67, rt_enabled: true, quad_sample_fades: true, trigger_haptics: "medium", controller_lightbar: "dynamic", present_filter: "scale", present_mode: "mailbox", shadow_scale: "native", mip_drop: 0, streaming_budget_mb: 0, sharpen: 0, aniso: "off", upscaler: "auto", vrs_mode: "native" },
+    "series-s": { label: "Series S", console_profile: "series-s", output_resolution: "1920x1080", render_scale_auto: false, render_scale: 0.67, rt_enabled: true, quad_sample_fades: true, trigger_haptics: "medium", controller_lightbar: "dynamic", present_filter: "scale", present_mode: "mailbox", shadow_scale: "native", mip_drop: 0, streaming_budget_mb: 0, sharpen: 0, aniso: "off", upscaler: "auto", vrs_mode: "native", hdr_mode: "auto", hdr_peak_nits: 1000 },
+    "series-x": { label: "Series X", console_profile: "series-x", output_resolution: "3840x2160", render_scale_auto: false, render_scale: 0.67, rt_enabled: true, quad_sample_fades: true, trigger_haptics: "medium", controller_lightbar: "dynamic", present_filter: "scale", present_mode: "mailbox", shadow_scale: "native", mip_drop: 0, streaming_budget_mb: 0, sharpen: 0, aniso: "off", upscaler: "auto", vrs_mode: "native", hdr_mode: "auto", hdr_peak_nits: 1000 },
   };
   root.querySelectorAll("[data-ov-profile-mode]").forEach((btn) => {
     btn.onclick = async () => {
@@ -2463,6 +2492,8 @@ function bindViewHandlers(root) {
       state.config.aniso = p.aniso;
       state.config.upscaler = p.upscaler;
       state.config.vrs_mode = p.vrs_mode;
+      state.config.hdr_mode = p.hdr_mode;
+      state.config.hdr_peak_nits = p.hdr_peak_nits;
       try {
         state.hardware = await invoke("save_config", { cfg: state.config });
         render();
@@ -2562,6 +2593,22 @@ function bindViewHandlers(root) {
       render();
     };
   });
+  root.querySelectorAll("[data-ov-hdr]").forEach((btn) => {
+    btn.onclick = () => {
+      if (btn.disabled) return;
+      const v = btn.dataset.ovHdr;
+      state.config.hdr_mode = v === "hdr10" || v === "sdr" ? v : "auto";
+      render();
+    };
+  });
+  const hdrPeakInp = root.querySelector("#inp-hdr-peak");
+  if (hdrPeakInp) {
+    hdrPeakInp.oninput = () => {
+      state.config.hdr_peak_nits = Number(hdrPeakInp.value);
+      const lbl = root.querySelector("#lbl-hdr-peak");
+      if (lbl) lbl.textContent = `${state.config.hdr_peak_nits} nits`;
+    };
+  }
   root.querySelectorAll("[data-ov-present-filter]").forEach((btn) => {
     btn.onclick = () => {
       if (btn.disabled) return;

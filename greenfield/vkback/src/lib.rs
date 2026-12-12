@@ -21,6 +21,7 @@ pub mod tape;
 mod cbpool;
 mod desccheck;
 pub mod dev;
+pub mod hdr;
 pub mod rtas;
 pub mod tmem;
 pub mod fmt;

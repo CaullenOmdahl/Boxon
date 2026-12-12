@@ -35,6 +35,12 @@ impl Memory {
             }
             // The bind log names every VA range the device maps (bindlog.rs, VK_EXT_device_address_binding_report).
             let surface = !iexts.is_empty();
+            // HDR10 output (#217): without VK_EXT_swapchain_colorspace a surface reports (and a swapchain
+            // may use) only SRGB_NONLINEAR, so vkback's HDR10_ST2084 negotiation needs it on the instance.
+            let swapchain_colorspace = surface && ihas(ash::ext::swapchain_colorspace::NAME);
+            if swapchain_colorspace {
+                iexts.push(ash::ext::swapchain_colorspace::NAME.as_ptr());
+            }
             let debug_labels = std::env::var_os("VKB_DEBUG_LABELS").is_some_and(|v| v == "1");
             let va_report = bindlog::on() && ihas(ash::ext::debug_utils::NAME);
             let want_debug_utils = (va_report || debug_labels) && ihas(ash::ext::debug_utils::NAME);
@@ -116,6 +122,11 @@ impl Memory {
             let feats = vk::PhysicalDeviceFeatures::default()
                 .sparse_binding(sparse_ok).sparse_residency_buffer(sparse_ok);
             let compute_derivatives = if cfg.full_features { ComputeDerivatives::query(&instance, pdev) } else { ComputeDerivatives::default() };
+            let hdr_metadata = cfg.full_features
+                && surface
+                && swapchain_colorspace
+                && has(ash::khr::swapchain::NAME)
+                && has(ash::ext::hdr_metadata::NAME);
             let (device, gpl_ok, present_wait, ray_query, hic_ok, fsr_ok, prob_ok) = if cfg.full_features {
                 let mut g11 = vk::PhysicalDeviceVulkan11Features::default();
                 let mut g12 = vk::PhysicalDeviceVulkan12Features::default();
@@ -139,6 +150,10 @@ impl Memory {
                 if has(ash::khr::shader_quad_control::NAME) { exts.push(ash::khr::shader_quad_control::NAME.as_ptr()); g2 = g2.push_next(&mut quad); }
                 if has(ash::khr::shader_maximal_reconvergence::NAME) { exts.push(ash::khr::shader_maximal_reconvergence::NAME.as_ptr()); g2 = g2.push_next(&mut maxrec); }
                 if has(ash::khr::swapchain::NAME) && surface { exts.push(ash::khr::swapchain::NAME.as_ptr()); }
+                // HDR10 mastering metadata on the swapchain (vkSetHdrMetadataEXT, #217); optional.
+                if hdr_metadata {
+                    exts.push(ash::ext::hdr_metadata::NAME.as_ptr());
+                }
                 if has(ash::ext::descriptor_buffer::NAME) { exts.push(ash::ext::descriptor_buffer::NAME.as_ptr()); g2 = g2.push_next(&mut descbuf); }
                 if has(ash::ext::robustness2::NAME) { exts.push(ash::ext::robustness2::NAME.as_ptr()); g2 = g2.push_next(&mut rob2); }
                 // Sized index buffer binds (vkCmdBindIndexBuffer2KHR), as vkd3d-proton requires it (device.c:2653):
@@ -310,7 +325,7 @@ impl Memory {
             let mut cfg = cfg;
             gpusel::clamp_vram_limit_for_device(&mp, &mut cfg);
             Ok(Memory {
-                cfg, _entry: entry, instance, pdev, device, ext, queue_family: qf, has_budget, capture_replay, gpl_fast, present_wait, ray_query, debug_utils: want_debug_utils, host_image_copy: hic_ok, fragment_shading_rate: fsr_ok, pipeline_robustness: prob_ok, compute_derivatives, sparse_queue, present_queue, compute_queue, transfer_queue, order, device_bias: 0.into(),
+                cfg, _entry: entry, instance, pdev, device, ext, queue_family: qf, has_budget, capture_replay, gpl_fast, present_wait, ray_query, swapchain_colorspace, hdr_metadata, debug_utils: want_debug_utils, host_image_copy: hic_ok, fragment_shading_rate: fsr_ok, pipeline_robustness: prob_ok, compute_derivatives, sparse_queue, present_queue, compute_queue, transfer_queue, order, device_bias: 0.into(),
                 types, heaps, max_bo, lookup: Lookup::new(), state: Mutex::new(State::new()), idle: Condvar::new(),
                 held: Default::default(), used: Default::default(), host_cache: HostCache::new(),
                 map_gen: 1.into(), migrate_dma: Mutex::new(None), migrate_submits: 0.into(),
@@ -337,6 +352,14 @@ impl Memory {
     pub fn has_gpl_fast(&self) -> bool { self.gpl_fast }
     /// `VK_KHR_present_id` + `VK_KHR_present_wait` enabled with device features active.
     pub fn has_present_wait(&self) -> bool { self.present_wait }
+    /// `VK_EXT_swapchain_colorspace` enabled on the instance (HDR10 surface formats can be listed and used, #217).
+    pub fn has_swapchain_colorspace(&self) -> bool {
+        self.swapchain_colorspace
+    }
+    /// `VK_EXT_hdr_metadata` enabled on the device (`vkSetHdrMetadataEXT`, #217).
+    pub fn has_hdr_metadata(&self) -> bool {
+        self.hdr_metadata
+    }
     /// `VK_KHR_acceleration_structure` + `VK_KHR_ray_query` enabled with device features active.
     pub fn has_ray_query(&self) -> bool { self.ray_query }
     /// `VK_EXT_debug_utils` enabled on the Vulkan instance (for command-buffer region labels).

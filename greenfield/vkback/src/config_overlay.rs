@@ -207,6 +207,10 @@ struct OverlayState {
     storage_hint: Option<String>,
     status: Option<String>,
     conf_path_override: Option<PathBuf>,
+    /// `hdr_mode`, `hdr_peak_nits` as `overlay.conf` holds them (#217): the
+    /// fallback of `hdr::Settings` when the launcher's `BOXON_HDR*` variables are not set (a CLI run),
+    /// kept verbatim through F10 saves. Not F10 rows: the title's HDR answer is latched for the run.
+    hdr: [Option<String>; 2],
 }
 
 impl Default for OverlayState {
@@ -229,6 +233,7 @@ impl Default for OverlayState {
             storage_hint: None,
             status: None,
             conf_path_override: None,
+            hdr: [None, None],
         }
     }
 }
@@ -340,6 +345,8 @@ fn apply_conf_text(s: &mut OverlayState, text: &str) {
                 SHARPEN_TENTHS.store(if sh <= 0.05 { 0 } else { ((sh * 10.0).round() as u8).clamp(2, 10) }, Ordering::Relaxed);
             },
             "present_filter" => if let Some(f) = PresentFilter::parse(v) { PRESENT_FILTER.store(f as u8, Ordering::Relaxed); },
+            "hdr_mode" => s.hdr[0] = Some(v.to_owned()),
+            "hdr_peak_nits" => s.hdr[1] = Some(v.to_owned()),
             "refresh_mb" => if let Ok(mb) = v.parse::<u32>() && REFRESH_MB_CHOICES.contains(&mb) { REFRESH_MB.store(mb, Ordering::Relaxed); },
             "mip_drop" => if let Ok(md) = v.parse::<u8>() { MIP_DROP.store(md.min(3), Ordering::Relaxed); },
             "max_tex_dim" => if v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("auto") || v == "0" {
@@ -460,7 +467,22 @@ fn format_conf(s: &OverlayState) -> String {
     out.push_str(&format!("vrs_mode = {}\n", crate::dev::vrs::VrsMode::from_u8(VRS_MODE.load(Ordering::Relaxed)).as_str()));
     out.push_str(if QUAD_SAMPLE_FADES.load(Ordering::Relaxed) { "quad_sample_fades = on\n" } else { "quad_sample_fades = off\n" });
     out.push_str(&format!("present_filter = {}\n", PresentFilter::from_u8(PRESENT_FILTER.load(Ordering::Relaxed)).as_str()));
+    for (key, v) in ["hdr_mode", "hdr_peak_nits"].iter().zip(&s.hdr)
+    {
+        if let Some(v) = v {
+            out.push_str(&format!("{key} = {v}\n"));
+        }
+    }
     out
+}
+
+/// `overlay.conf`'s HDR keys (#217): `[hdr_mode, hdr_peak_nits]`, unvalidated (`hdr::Settings::parse`
+/// validates). Each is the fallback for its `BOXON_HDR*` variable. A leftover `hdr_paper_white_nits`
+/// line (the removed paper-white control) is ignored and dropped at the next save.
+pub fn hdr_conf() -> [Option<String>; 2] {
+    let mut g = state().lock().unwrap_or_else(|p| p.into_inner());
+    ensure_init(&mut g);
+    g.hdr.clone()
 }
 
 /// Sets [`QUAD_SAMPLE_FADES`] from an `overlay.conf` / `VKB_QUAD_SAMPLE_FADES` value (`on|off`, `1|0`,
@@ -1430,6 +1452,47 @@ precision = 2
 
     /// `present_filter` (#216): parsed from `overlay.conf` and written back, cycled by the F10
     /// Renderer row (every row reachable), and locked to `scale` by a Series S/X profile.
+    /// #217: the HDR keys survive an `overlay.conf` round trip verbatim (an F10 save keeps them) and
+    /// are what `hdr::Settings` falls back to without `BOXON_HDR*`.
+    #[test]
+    fn hdr_keys_round_trip_through_overlay_conf() {
+        let mut st = OverlayState::default();
+        assert_eq!(st.hdr, [None, None]);
+        assert!(
+            !format_conf(&st).contains("hdr_"),
+            "absent keys are not invented"
+        );
+        apply_conf_text(
+            &mut st,
+            "hdr_mode = hdr10\nhdr_peak_nits = 1400\n",
+        );
+        let text = format_conf(&st);
+        assert!(
+            text.contains("hdr_mode = hdr10\nhdr_peak_nits = 1400\n"),
+            "{text}"
+        );
+        let [m, p] = st.hdr.clone();
+        let parsed = crate::hdr::Settings::parse(m.as_deref(), p.as_deref());
+        assert_eq!(
+            (parsed.mode, parsed.peak_nits),
+            (crate::hdr::Mode::Hdr10, 1400.0)
+        );
+        // Migration: a config from before the paper-white control was removed still loads; the
+        // retired key is ignored and not written back.
+        let mut old = OverlayState::default();
+        apply_conf_text(
+            &mut old,
+            "hdr_mode = hdr10\nhdr_peak_nits = 1400\nhdr_paper_white_nits = 250\n",
+        );
+        let text = format_conf(&old);
+        assert!(
+            text.contains("hdr_mode = hdr10\nhdr_peak_nits = 1400\n")
+                && !text.contains("paper_white"),
+            "{text}"
+        );
+        assert_eq!(old.hdr, st.hdr);
+    }
+
     #[test]
     fn present_filter_roundtrips_cycles_and_is_locked_by_a_profile() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());

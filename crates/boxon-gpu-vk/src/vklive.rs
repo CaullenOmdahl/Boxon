@@ -664,6 +664,48 @@ pub(crate) fn hotkey(vk: u8) {
     tracing::info!(vk = format_args!("{vk:#x}"), status = st, "vkback live: hotkey sent");
 }
 
+/// The title's `XDisplayTryEnableHdrMode` as vkback answers it (`OP_LIVE_HDR`, #217): the
+/// `XDisplayHdrModeResult` and the three `XDisplayHdrModeInfo` luminances (nits). Loads the unix library
+/// if needed (the title may ask before its first GPU work); `None` when it is not there or predates the
+/// call (`OP_HELLO` o2).
+pub(crate) fn hdr_mode() -> Option<(u32, [f32; 3])> {
+    let c = client()?;
+    let mut hello = Call::default();
+    // SAFETY: as in `send`.
+    let st = unsafe {
+        crate::unixgate::dispatch(
+            c.dispatch,
+            c.funcs,
+            codes::OP_HELLO,
+            (&raw mut hello).cast(),
+        )
+    };
+    if st != 0 || hello.o[2] <= u64::from(codes::OP_LIVE_HDR) {
+        tracing::warn!(
+            status = st,
+            entries = hello.o[2],
+            "vkback live: the unix library has no HDR call (rebuild libvkback_unix.so): HDR stays off"
+        );
+        return None;
+    }
+    let mut call = Call::default();
+    // SAFETY: as in `send`; OP_LIVE_HDR takes no inputs.
+    let st = unsafe {
+        crate::unixgate::dispatch(
+            c.dispatch,
+            c.funcs,
+            codes::OP_LIVE_HDR,
+            (&raw mut call).cast(),
+        )
+    };
+    (st == 0 && call.ret == 0).then(|| {
+        (
+            call.o[0] as u32,
+            [1, 2, 3].map(|i| f32::from_bits(call.o[i] as u32)),
+        )
+    })
+}
+
 /// Sends an overlay navigation/toggle action (`OP_LIVE_OVERLAY`, cmd 1) and syncs live config back.
 pub(crate) fn overlay_nav(action: u64) -> bool {
     let Some(Some(c)) = CLIENT.get() else { return false };

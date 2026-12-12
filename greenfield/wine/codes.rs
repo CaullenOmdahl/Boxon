@@ -156,8 +156,14 @@ pub const OP_LIVE_DEMOTE_TAKE: u32 = 34;
 /// caller holds the pause across `4` and runs `4` then `5` inside an active
 /// `title_memory_remapping()` / `migrate_freeze` fence.
 pub const OP_UMEM_MIGRATE: u32 = 35;
+/// vkback live (vkback-unix only, #217): the title's `XDisplayTryEnableHdrMode` (vkback `hdr::title_query`;
+/// the first answer is latched, the first call may take a display probe of a few ms). No inputs.
+/// o0 = `XDisplayHdrModeResult` (1 enabled, 2 disabled), o1 / o2 / o3 = f32 bits of
+/// `minToneMapLuminance` / `maxToneMapLuminance` / `maxFullFrameToneMapLuminance` (nits; 0 when
+/// disabled). ret 0. Check `OP_HELLO` o2 first.
+pub const OP_LIVE_HDR: u32 = 36;
 /// Entries of vkback-unix's call table (every call above).
-pub const LIVE_OP_COUNT: usize = OP_UMEM_MIGRATE as usize + 1;
+pub const LIVE_OP_COUNT: usize = OP_LIVE_HDR as usize + 1;
 /// Entries of umem-unix's call table: OP_HELLO..=OP_LAST_ERROR; the OP_LIVE_* calls are vkback-unix's
 /// only. Both counts derive from the last call of their table, and each table's array type
 /// (`[Entry; N]`) makes a missing or extra entry a build error. (OP_COUNT 27 was hand-kept,

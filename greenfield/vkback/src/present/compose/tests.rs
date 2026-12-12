@@ -1,12 +1,15 @@
 //! #216: the compositor model against analytic linear-light references, a CPU reference of
 //! `shaders/present_scale.comp` driven by the same [`Push`], and the shader's own text (flag bits,
 //! pass order, the single encode site) so the GPU path cannot drift from what is tested here.
+//! #217 extends the reference with the HDR10 paths (PQ / scRGB scenes, the UI at paper white, PQ
+//! output, an HDR scene on an SDR swapchain) and binds the shaders' HDR constants to `hdr.rs`.
 
 use super::*;
 use frame::d3d::Rect;
 use frame::present::PresentPlane;
 
 const SHADER: &str = include_str!("../../../shaders/present_scale.comp");
+const BLEND_FRAG: &str = include_str!("../blend.frag");
 
 fn decode(c: f32) -> f32 {
     if c > 0.04045 {
@@ -75,9 +78,19 @@ fn reference(p: &Push, scene: &Img, ui: Option<&Img>) -> Img {
             for v in &mut c[..3] {
                 *v = decode(*v);
             }
+        } else if p.flags & flags::SCENE_PQ != 0 {
+            for v in &mut c[..3] {
+                *v = crate::hdr::pq::eotf(*v);
+            }
+        } else if p.flags & flags::SCENE_SCRGB != 0 {
+            let y = crate::hdr::mul3(&crate::hdr::BT709_TO_BT2020, [c[0], c[1], c[2]]);
+            c[..3].copy_from_slice(
+                &y.map(|v| v * crate::hdr::SCRGB_WHITE_NITS / crate::hdr::PQ_MAX_NITS),
+            );
         }
         c
     };
+    let absolute = p.flags & (flags::SCENE_PQ | flags::SCENE_SCRGB) != 0;
     let fetch_ui = |img: &Img, x: i32, y: i32| -> [f32; 4] {
         let mut c = img.at(x, y);
         let dec = p.flags & flags::DECODE_UI != 0;
@@ -218,21 +231,41 @@ fn reference(p: &Push, scene: &Img, ui: Option<&Img>) -> Img {
                             ow += w;
                         }
                     }
-                    let ov = if ow > 0.0 {
+                    let mut ov = if ow > 0.0 {
                         oa.map(|v| v / ow)
                     } else {
                         [0.0; 4]
                     };
+                    if absolute {
+                        let y =
+                            crate::hdr::mul3(&crate::hdr::BT709_TO_BT2020, [ov[0], ov[1], ov[2]]);
+                        ov[..3].copy_from_slice(&y.map(|v| v * p.hdr[0]));
+                    }
                     let a = ov[3].clamp(0.0, 1.0);
                     (0..3).for_each(|i| r[i] = ov[i] + r[i] * (1.0 - a));
                 }
                 r[3] = 1.0;
             }
             // encode_output: the one transfer-function site.
-            for v in &mut r[..3] {
-                *v = v.clamp(0.0, 1.0);
-                if (p.flags >> flags::OUT_TRANSFER_SHIFT) & 3 == Transfer::Srgb as u32 {
-                    *v = encode(*v);
+            let t = (p.flags >> flags::OUT_TRANSFER_SHIFT) & 3;
+            if t == Transfer::Pq as u32 {
+                let y = if absolute {
+                    [r[0], r[1], r[2]]
+                } else {
+                    crate::hdr::mul3(&crate::hdr::BT709_TO_BT2020, [r[0], r[1], r[2]])
+                        .map(|v| v * p.hdr[0])
+                };
+                r[..3].copy_from_slice(&y.map(crate::hdr::pq::oetf));
+            } else {
+                if absolute {
+                    let c = sdr_from_absolute([r[0], r[1], r[2]]);
+                    r[..3].copy_from_slice(&c);
+                }
+                for v in &mut r[..3] {
+                    *v = v.clamp(0.0, 1.0);
+                    if t == Transfer::Srgb as u32 {
+                        *v = encode(*v);
+                    }
                 }
             }
             out.set(ox, oy, r);
@@ -271,6 +304,7 @@ fn frame(
         out,
         filter: PresentFilter::Scale,
         sharpen,
+        pq_out: false,
     }
 }
 
@@ -518,16 +552,16 @@ fn present_plane_parameters_validate_and_map() {
         ..p.clone()
     };
     assert!(PlaneDesc::from_present(&lin, 1, 3840, 2160).0.linear);
-    let (_, r) = PlaneDesc::from_present(
-        &PresentPlane {
-            color_space: COLOR_SPACE_HDR10,
-            ..p.clone()
-        },
-        1,
-        3840,
-        2160,
-    );
-    assert_eq!(r, vec!["HDR10 colour space (#217)"]);
+    let hdr10 = PresentPlane {
+        color_space: COLOR_SPACE_HDR10,
+        ..p.clone()
+    };
+    let (_, r) = PlaneDesc::from_present(&hdr10, 1, 3840, 2160);
+    assert_eq!(r, vec!["HDR10 colour space on the UI plane"]);
+    // #217: HDR10 on the scene plane is taken: PQ whatever the format says.
+    let (d, r) = PlaneDesc::from_present(&hdr10, 0, 3840, 2160);
+    assert!(r.is_empty() && d.hdr10);
+    assert_eq!(d.encoding(Encoding::SrgbValues), Encoding::Pq);
     let bad = PresentPlane {
         src_rects: Some(vec![Rect {
             left: 0,
@@ -605,6 +639,23 @@ fn flags_follow_formats_alpha_filter_and_transfer() {
         1.0,
         "clamped"
     );
+}
+
+/// #217: the plain-blit fallback never copies an HDR frame raw (SDR values into PQ, or PQ codes into
+/// SDR); an SDR frame keeps the #216 fallback.
+#[test]
+fn the_blit_fallback_never_copies_an_hdr_frame() {
+    let sdr = frame((1920, 1080), None, (3840, 2160), 0.0);
+    assert!(sdr.blit_may_copy_source());
+    let mut pq_out = sdr;
+    pq_out.pq_out = true;
+    assert!(!pq_out.blit_may_copy_source());
+    assert!(pq_out.needs_compute(false));
+    let mut hdr_scene = sdr;
+    hdr_scene.scene.enc = Encoding::Pq;
+    assert!(!hdr_scene.blit_may_copy_source());
+    hdr_scene.scene.enc = Encoding::ScRgb;
+    assert!(!hdr_scene.blit_may_copy_source());
 }
 
 #[test]
@@ -686,7 +737,10 @@ fn shader_flag_bits_match_rust() {
     assert_eq!(defs["UI_ALPHA_OPAQUE"], AlphaMode::Opaque as u32);
     assert_eq!(defs["OUT_LINEAR"], Transfer::Linear as u32);
     assert_eq!(defs["OUT_SRGB"], Transfer::Srgb as u32);
-    // The push block: the Rust struct's 96 bytes in the shader's order.
+    assert_eq!(defs["OUT_PQ"], Transfer::Pq as u32);
+    assert_eq!(defs["F_SCENE_PQ"], flags::SCENE_PQ);
+    assert_eq!(defs["F_SCENE_SCRGB"], flags::SCENE_SCRGB);
+    // The push block: the Rust struct's 112 bytes in the shader's order.
     let block = &SHADER[SHADER.find("uniform P {").unwrap()..SHADER.find("} p;").unwrap()];
     let fields: Vec<&str> = block
         .lines()
@@ -705,7 +759,8 @@ fn shader_flag_bits_match_rust() {
             "scene_dst",
             "scene_src",
             "ui_dst",
-            "ui_src"
+            "ui_src",
+            "hdr"
         ]
     );
 }
@@ -741,6 +796,276 @@ fn shader_pass_order_is_rcas_then_ui_then_one_encode() {
         !main[..store].contains("encode_output("),
         "nothing is encoded before the composite"
     );
+}
+
+fn frame_hdr(scene_enc: Encoding, ui: bool, pq_out: bool) -> Frame {
+    let mut f = frame(
+        (4, 4),
+        ui.then_some((4, 4, AlphaMode::Premultiplied)),
+        (4, 4),
+        0.0,
+    );
+    f.scene.enc = scene_enc;
+    f.pq_out = pq_out;
+    f
+}
+
+fn pq_nits(nits: f32) -> f32 {
+    crate::hdr::pq::oetf(nits / crate::hdr::PQ_MAX_NITS)
+}
+
+/// INVARIANT (#217): an SDR scene on an SDR swapchain gets exactly #216's flags and push values
+/// (the `hdr` word stays zero, no HDR bit is set) and takes the `rgba8` pipeline, so the SDR path is
+/// unchanged; the shader's SDR branch of `encode_output` is #216's clamp-then-encode.
+#[test]
+fn sdr_frames_are_unchanged_by_hdr10() {
+    for enc in [Encoding::SrgbValues, Encoding::SrgbView, Encoding::Linear] {
+        for ui in [false, true] {
+            let f = frame_hdr(enc, ui, false);
+            assert!(!f.hdr());
+            let p = f.push();
+            assert_eq!(p.hdr, [0.0; 4]);
+            assert_eq!(p.flags & (flags::SCENE_PQ | flags::SCENE_SCRGB), 0);
+            assert_ne!(
+                (p.flags >> flags::OUT_TRANSFER_SHIFT) & 3,
+                Transfer::Pq as u32
+            );
+            assert_eq!(
+                super::super::scale::inter_format(f.pq_out),
+                vk::Format::R8G8B8A8_UNORM
+            );
+        }
+    }
+    let enc_out = &SHADER[SHADER.find("vec4 encode_output(vec4 c)").unwrap()..];
+    let enc_out = &enc_out[..enc_out.find("\n}\n").unwrap()];
+    assert!(enc_out.contains(
+        "vec3 rgb = clamp(absolute_space() ? sdr_from_absolute(c.rgb) : c.rgb, 0.0, 1.0);\n    if (t == OUT_SRGB) rgb = encode(rgb);\n    return vec4(rgb, c.a);"
+    ));
+    let fetch = &SHADER[SHADER.find("vec4 fetch_scene(").unwrap()..];
+    assert!(
+        fetch.contains("if ((p.flags & F_DECODE_SCENE) != 0u) c.rgb = decode(c.rgb);\n    else if")
+    );
+    // The SDR reference itself: sRGB 0.5 grey through the area path stays 0.5.
+    let f = frame_hdr(Encoding::SrgbValues, false, false);
+    let out = reference(&f.push(), &Img::fill(4, 4, [0.5, 0.5, 0.5, 1.0]), None);
+    assert!(out.px.iter().all(|c| close(c[0], 0.5, 1e-6)));
+}
+
+/// The encoding of a scene follows what the title was told: PQ for its 10-bit formats and scRGB
+/// for float ones only when it was told HDR10; everything else as before.
+#[test]
+fn scene_encoding_follows_the_title() {
+    use crate::hdr::TitleHdr::*;
+    use vk::Format as F;
+    assert_eq!(
+        scene_encoding(F::A2B10G10R10_UNORM_PACK32, Hdr10),
+        Encoding::Pq
+    );
+    assert_eq!(
+        scene_encoding(F::A2R10G10B10_UNORM_PACK32, Hdr10),
+        Encoding::Pq
+    );
+    assert_eq!(
+        scene_encoding(F::R16G16B16A16_SFLOAT, Hdr10),
+        Encoding::ScRgb
+    );
+    assert_eq!(
+        scene_encoding(F::R8G8B8A8_UNORM, Hdr10),
+        Encoding::SrgbValues
+    );
+    for t in [NotAsked, Sdr] {
+        assert_eq!(
+            scene_encoding(F::A2B10G10R10_UNORM_PACK32, t),
+            Encoding::SrgbValues
+        );
+        assert_eq!(scene_encoding(F::R16G16B16A16_SFLOAT, t), Encoding::Linear);
+    }
+    let f = frame_hdr(Encoding::Pq, false, true);
+    assert_eq!(
+        f.flags(),
+        flags::SCENE_PQ | (Transfer::Pq as u32) << flags::OUT_TRANSFER_SHIFT
+    );
+    assert_eq!(
+        f.push().hdr,
+        [crate::hdr::SDR_REFERENCE_WHITE_NITS / 10000.0, 0.0, 0.0, 0.0]
+    );
+    assert_eq!(
+        super::super::scale::inter_format(true),
+        vk::Format::R16G16B16A16_SFLOAT
+    );
+    let g = frame_hdr(Encoding::ScRgb, false, false);
+    assert_eq!(
+        g.flags(),
+        flags::SCENE_SCRGB | (Transfer::Srgb as u32) << flags::OUT_TRANSFER_SHIFT
+    );
+    for pq_out in [false, true] {
+        for enc in [Encoding::Pq, Encoding::ScRgb, Encoding::SrgbValues] {
+            let f = frame_hdr(enc, false, pq_out);
+            assert_eq!(
+                f.needs_compute(false),
+                pq_out || enc.absolute(),
+                "{enc:?} pq_out {pq_out}: only the shader converts"
+            );
+        }
+    }
+}
+
+/// An SDR title on an HDR10 swapchain: SDR white lands at paper white (203 nits = PQ 0.5807),
+/// grey and colours go BT.709 -> BT.2020 -> paper white -> PQ.
+#[test]
+fn sdr_content_on_hdr10_lands_at_paper_white() {
+    let f = frame_hdr(Encoding::SrgbValues, false, true);
+    let p = f.push();
+    let white = reference(&p, &Img::fill(4, 4, [1.0, 1.0, 1.0, 1.0]), None);
+    assert!(
+        white
+            .px
+            .iter()
+            .all(|c| c[..3].iter().all(|&v| close(v, 0.580_689, 3e-5))),
+        "{:?}",
+        white.px[0]
+    );
+    let grey = reference(&p, &Img::fill(4, 4, [0.5, 0.5, 0.5, 1.0]), None);
+    assert!(close(grey.px[0][0], pq_nits(decode(0.5) * 203.0), 1e-5));
+    let red = reference(&p, &Img::fill(4, 4, [1.0, 0.0, 0.0, 1.0]), None);
+    let want = crate::hdr::BT709_TO_BT2020.map(|row| pq_nits(row[0] * 203.0));
+    assert!(
+        (0..3).all(|i| close(red.px[0][i], want[i], 1e-5)),
+        "{:?} vs {want:?}",
+        red.px[0]
+    );
+}
+
+/// An HDR10 title on an HDR10 swapchain: its PQ values pass through (decode, filter at 1:1, encode),
+/// and its scRGB 1.0 is 80 nits.
+#[test]
+fn hdr10_scenes_pass_through_on_an_hdr10_swapchain() {
+    let p = frame_hdr(Encoding::Pq, false, true).push();
+    for nits in [0.0, 100.0, 203.0, 1000.0, 4000.0, 10000.0] {
+        let e = pq_nits(nits);
+        let out = reference(&p, &Img::fill(4, 4, [e, e * 0.5, e * 0.25, 1.0]), None);
+        for (i, k) in [1.0, 0.5, 0.25].iter().enumerate() {
+            assert!(
+                close(out.px[5][i], e * k, 2e-4),
+                "{nits} nits ch {i}: {} vs {}",
+                out.px[5][i],
+                e * k
+            );
+        }
+    }
+    let p = frame_hdr(Encoding::ScRgb, false, true).push();
+    let out = reference(&p, &Img::fill(4, 4, [1.0, 1.0, 1.0, 1.0]), None);
+    assert!(close(out.px[0][1], pq_nits(80.0), 2e-5), "{}", out.px[0][1]);
+}
+
+/// The SDR UI plane over an HDR scene is composited in absolute linear light at paper white: 50%
+/// white over 1000 nits is 0.5 * 203 + 0.5 * 1000 nits.
+#[test]
+fn the_ui_joins_an_hdr_scene_at_paper_white() {
+    let p = frame_hdr(Encoding::Pq, true, true).push();
+    let scene = Img::fill(
+        4,
+        4,
+        [pq_nits(1000.0), pq_nits(1000.0), pq_nits(1000.0), 1.0],
+    );
+    let ui = Img::fill(4, 4, [0.5, 0.5, 0.5, 0.5]);
+    let out = reference(&p, &scene, Some(&ui));
+    let want = pq_nits(0.5 * 203.0 + 0.5 * 1000.0);
+    assert!(
+        out.px.iter().all(|c| close(c[1], want, 1e-4)),
+        "{} vs {want}",
+        out.px[0][1]
+    );
+    // The same UI over the same scene on an SDR swapchain: clipped at paper white.
+    let p = frame_hdr(Encoding::Pq, true, false).push();
+    assert!(
+        reference(&p, &scene, Some(&ui))
+            .px
+            .iter()
+            .all(|c| close(c[0], 1.0, 1e-6))
+    );
+}
+
+/// An HDR scene on an SDR swapchain: paper white is SDR white, 100 nits is 100 / 203 of it, and
+/// highlights clip with their hue kept.
+#[test]
+fn an_hdr_scene_on_an_sdr_swapchain_is_shown_up_to_paper_white() {
+    let p = frame_hdr(Encoding::Pq, false, false).push();
+    let px = |nits: [f32; 3]| {
+        reference(
+            &p,
+            &Img::fill(
+                4,
+                4,
+                [pq_nits(nits[0]), pq_nits(nits[1]), pq_nits(nits[2]), 1.0],
+            ),
+            None,
+        )
+        .px[0]
+    };
+    assert!(px([203.0; 3])[..3].iter().all(|&v| close(v, 1.0, 1e-3)));
+    assert!(close(px([100.0; 3])[0], encode(100.0 / 203.0), 1e-3));
+    let hot = px([4000.0, 2000.0, 0.0]);
+    assert!(
+        close(hot[0], 1.0, 1e-6) && hot[1] < hot[0] && hot[1] > 0.5,
+        "{hot:?}"
+    );
+    let c = sdr_from_absolute([0.0203, 0.0203, 0.0203]);
+    assert!(c.iter().all(|&v| close(v, 1.0, 1e-4)), "{c:?}");
+}
+
+/// The shaders' HDR constants are hdr.rs's (one source of truth: matrices, ST.2084, scRGB).
+#[test]
+fn shader_hdr_constants_match_hdr_rs() {
+    let flat = |m: &[[f32; 3]; 3]| m.iter().flatten().copied().collect::<Vec<f32>>();
+    let mat = |text: &str, name: &str| -> Vec<f32> {
+        let at = &text[text.find(&format!("const mat3 {name} = mat3(")).unwrap()..];
+        let body = &at[at.find("mat3(").unwrap() + 5..at.find(");").unwrap()];
+        body.replace("vec3(", "")
+            .replace(')', "")
+            .split(',')
+            .map(|t| t.trim().parse().unwrap())
+            .collect()
+    };
+    for text in [SHADER, BLEND_FRAG] {
+        assert_eq!(
+            mat(text, "BT709_TO_BT2020"),
+            flat(&crate::hdr::BT709_TO_BT2020)
+        );
+    }
+    assert_eq!(
+        mat(SHADER, "BT2020_TO_BT709"),
+        flat(&crate::hdr::BT2020_TO_BT709)
+    );
+    let konst = |name: &str| -> f32 {
+        let at =
+            &SHADER[SHADER.find(&format!("const float {name} = ")).unwrap() + name.len() + 15..];
+        at[..at.find(';').unwrap()].parse().unwrap()
+    };
+    use crate::hdr::pq;
+    assert_eq!(
+        [
+            konst("PQ_M1"),
+            konst("PQ_M2"),
+            konst("PQ_C1"),
+            konst("PQ_C2"),
+            konst("PQ_C3")
+        ],
+        [pq::M1, pq::M2, pq::C1, pq::C2, pq::C3]
+    );
+    assert_eq!(
+        konst("SCRGB_SCALE"),
+        crate::hdr::SCRGB_WHITE_NITS / crate::hdr::PQ_MAX_NITS
+    );
+    for c in [
+        "0.1593017578125",
+        "0.8359375",
+        "18.8515625",
+        "18.6875",
+        "78.84375",
+    ] {
+        assert!(BLEND_FRAG.contains(c), "blend.frag's PQ constant {c}");
+    }
 }
 
 /// INVARIANT (#216): a premultiplied UNORM UI texel whose colour exceeds its alpha (additive light:

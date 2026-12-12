@@ -595,6 +595,10 @@ pub struct Memory {
     gpl_fast: bool,
     present_wait: bool,
     ray_query: bool,
+    /// `VK_EXT_swapchain_colorspace` on the instance (#217).
+    swapchain_colorspace: bool,
+    /// `VK_EXT_hdr_metadata` on the device (#217).
+    hdr_metadata: bool,
     debug_utils: bool,
     host_image_copy: bool,
     fragment_shading_rate: bool,

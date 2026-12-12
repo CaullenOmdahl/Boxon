@@ -137,6 +137,13 @@ boxon_export_env() {
   BOXON_HW_RT="$(boxon_hw_rt_value)"
   export BOXON_HW_RT
   export BOXON_WINDOW_MODE="borderless"
+  # HDR10 (#217, Rule 10): these runs are SDR, as the launcher's PortWatch mode forces (runner.rs):
+  # their Gamescope gets no --hdr-enabled and their VKB_LIVE_SHOT captures must stay deterministic
+  # 8-bit sRGB on every host. Explicit, so neither vkback's `auto` default nor a stale shell
+  # BOXON_HDR* decides it; the peak nits are the launcher's default. This is the deterministic-
+  # capture default (docs/wiki/diagnosis-and-visual-gates.md); SDR white is a fixed constant.
+  export BOXON_HDR="sdr"
+  export BOXON_HDR_NITS="1000"
   export BOXON_DATA_DIR="$DATA_DIR_EFFECTIVE"
   export STEAM_COMPAT_DATA_PATH="$HOME/.local/share/victory-proton-custom"
   export STEAM_COMPAT_CLIENT_INSTALL_PATH="$RUNENV_PROTON_ROOT"

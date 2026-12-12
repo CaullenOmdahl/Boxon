@@ -1,7 +1,6 @@
 //! Swapchain lifecycle, surface/present-mode selection, held-frame copy management,
 //! window resize/visibility tracking, and async `vkQueuePresentKHR` dispatch for [`Presenter`].
 
-use super::pacer::{hdr10_on, pick_surface_format};
 use super::{blend, fsr, platform, scale, shot, FrameRing, PresentSlot, Presenter, ShowError, PRESENT_SLOTS};
 use crate::dev::Dev;
 use ash::vk;
@@ -31,6 +30,8 @@ impl Presenter {
             if !scale_ok {
                 scales = Default::default();
             }
+            // #217: told to `hdr::title_query` (a title not asked yet is told SDR without it).
+            crate::hdr::set_compositor(scale_ok);
             let mut p = Presenter {
                 host,
                 parent,
@@ -55,8 +56,11 @@ impl Presenter {
                 panel: None,
                 blend: None,
                 scale: None,
+                hdr_capable: scale_ok,
+                want_hdr10: false,
                 color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
                 src_seen: None,
+                hdr_blit_refused: false,
                 mark_req: None,
                 ring: vec![],
                 present_family: None,
@@ -192,10 +196,47 @@ impl Presenter {
                 return Err("window has no size".into());
             }
             let formats = self.surface_fn.get_physical_device_surface_formats(d.phys, self.surface).map_err(|e| e.to_string())?;
-            let want_hdr10 = hdr10_on();
-            let f = pick_surface_format(&formats, want_hdr10).ok_or("no surface format")?;
-            if want_hdr10 && f.color_space == vk::ColorSpaceKHR::HDR10_ST2084_EXT {
-                log(&format!("vkback present: selected HDR10 ST2084 format {:?}", f.format));
+            // HDR10 (#217, hdr.rs): an HDR10 swapchain only with the compositor (the blit cannot
+            // encode PQ), the colour-space extension, and the mode / what the title was told.
+            let hdr = crate::hdr::Settings::get();
+            let title = crate::hdr::title_state();
+            let mut want_hdr10 = self.hdr_capable
+                && crate::hdr::want_hdr10_swapchain(hdr.mode, title, d.swapchain_colorspace);
+            // INVARIANT (#217): the HDR pipeline is made here, only for an HDR10 swapchain; if it
+            // cannot be, the presenter is SDR-only from now on (`hdr_capable`, which also stops
+            // `show` from asking for HDR10 again) and the SDR compositor is untouched.
+            if want_hdr10
+                && let Err(e) = self.ensure_hdr_pipelines()
+            {
+                log(&format!("vkback present: {e}; HDR10 is not used, frames stay on the SDR compositor"));
+                self.hdr_capable = false;
+                crate::hdr::set_compositor(false);
+                want_hdr10 = false;
+            }
+            self.want_hdr10 = want_hdr10;
+            // HDR10 only in a format the device can blit into (and with an intermediate it can write),
+            // from its format properties (INVARIANT (#217), `hdr::hdr10_path_format`).
+            let f = crate::hdr::pick_surface_format(&formats, want_hdr10, &|fmt| {
+                d.instance.get_physical_device_format_properties(d.phys, fmt)
+            })
+            .ok_or("no surface format")?;
+            let hdr10 = f.color_space == vk::ColorSpaceKHR::HDR10_ST2084_EXT;
+            if want_hdr10 || title == crate::hdr::TitleHdr::Hdr10 {
+                log(&format!(
+                    "vkback present: dynamic range {}: swapchain {:?} {:?} (mode {}, title {:?}, peak {} nits, SDR white {} nits){}",
+                    if hdr10 { "HDR10" } else { "SDR" },
+                    f.format,
+                    f.color_space,
+                    hdr.mode.as_str(),
+                    title,
+                    hdr.peak_nits,
+                    crate::hdr::SDR_REFERENCE_WHITE_NITS,
+                    if !hdr10 && title == crate::hdr::TitleHdr::Hdr10 {
+                        "; the title renders HDR10 but no HDR10 swapchain was made: its frames are converted to SDR"
+                    } else {
+                        ""
+                    }
+                ));
             }
             let modes = self.surface_fn.get_physical_device_surface_present_modes(d.phys, self.surface).unwrap_or_default();
             crate::config_overlay::init_once();
@@ -238,10 +279,24 @@ impl Presenter {
             self.extent = extent;
             self.format = f.format;
             self.color_space = f.color_space;
+            // INVARIANT (#217): an HDR10 swapchain carries the mastering metadata the title was told.
+            if hdr10 {
+                match &d.hdr_metadata {
+                    Some(m) => m.set_hdr_metadata(&[self.swapchain], &[crate::hdr::metadata(hdr)]),
+                    None => log(
+                        "vkback present: no VK_EXT_hdr_metadata: the HDR10 swapchain has no mastering metadata (the display assumes its own)",
+                    ),
+                }
+            }
             self.size_ring(d);
             // The device is idle (above): no present uses the old draw's views.
             self.blend = None;
-            match blend::Blend::new(&d.dev, &self.images, f.format) {
+            let pq_white = if hdr10 {
+                crate::hdr::SDR_REFERENCE_WHITE_NITS / crate::hdr::PQ_MAX_NITS
+            } else {
+                0.0
+            };
+            match blend::Blend::new(&d.dev, &self.images, f.format, pq_white) {
                 Ok(b) => self.blend = Some(b),
                 Err(e) => eprintln!("vkback live: overlay blend draw not made ({e}); overlays disabled"),
             }
@@ -267,6 +322,18 @@ impl Presenter {
                 }
             }
         }
+    }
+
+    /// Makes the HDR (PQ) compositor pipeline of every present slot (#217; `scale::Scale::ensure_hdr`),
+    /// only when an HDR10 swapchain is about to be made. The first failure is returned.
+    fn ensure_hdr_pipelines(&mut self) -> Result<(), String> {
+        for slot in &mut self.slots.slots {
+            match slot.scale.as_mut() {
+                Some(sc) => sc.ensure_hdr()?,
+                None => return Err("present scale: no compositor".to_owned()),
+            }
+        }
+        Ok(())
     }
 
     /// The held copy goes (the device is idle: no present reads it).
