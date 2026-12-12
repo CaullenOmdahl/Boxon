@@ -1228,7 +1228,8 @@ fn run_warm_pipeline(
     (ok, detail)
 }
 
-fn default_config_dir() -> PathBuf {
+/// The launcher's config directory (`boxon-gui.toml`, per-title overrides).
+pub(crate) fn default_config_dir() -> PathBuf {
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
         return PathBuf::from(xdg).join("boxon");
     }

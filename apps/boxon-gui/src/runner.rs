@@ -406,6 +406,45 @@ pub(crate) fn find_input_so(near: &[&Path]) -> Option<PathBuf> {
     find_unix_lib(near, "BOXON_INPUT_SO", "libboxon_input_unix.so")
 }
 
+/// The input library a launch of `runtime` gives the run as `BOXON_INPUT_SO`: [`find_input_so`]
+/// near the runtime binary and the vkback library (the search alone without a runtime).
+///
+/// INVARIANT (#296): the launch's environment and the Controllers panel's "what a run would
+/// pick" (`controllers::launch_backend`, through [`configured_input_so`]) both use this one
+/// lookup, so the panel never shows `unixlib` for a library the run is not given, or the reverse.
+pub(crate) fn launch_input_so(runtime: Option<&RuntimePaths>) -> Option<PathBuf> {
+    let near: Vec<&Path> = runtime
+        .into_iter()
+        .flat_map(|r| {
+            [
+                r.boxon_bin.parent(),
+                r.umem_so.as_deref().and_then(Path::parent),
+            ]
+        })
+        .flatten()
+        .collect();
+    find_input_so(&near)
+}
+
+/// [`launch_input_so`] for the runtime a launch with the launcher's saved Runtime / Wine paths
+/// (empty: auto-detect) and launch mode would find; the search alone when none is found (no run
+/// can start then).
+pub(crate) fn configured_input_so(
+    runtime_path: &str,
+    wine_path: &str,
+    diagnostic: bool,
+) -> Option<PathBuf> {
+    let path = |p: &str| (!p.is_empty()).then(|| PathBuf::from(p));
+    let (runtime_path, wine_path) = (path(runtime_path), path(wine_path));
+    let runtime = RuntimeProbe::find_runtime_for_mode(
+        runtime_path.as_deref(),
+        wine_path.as_deref(),
+        diagnostic,
+    )
+    .ok();
+    launch_input_so(runtime.as_ref())
+}
+
 /// A Boxon unix library `file`: `env_var` when it names a file, else in the directories `near`,
 /// `BOXON_BIN_DIR`, the install directory under the cache, the Wine cargo target and the system
 /// library directories, in that order.
@@ -1200,15 +1239,9 @@ impl LaunchPlan {
             }
             // INVARIANT (#296): the SDL3 input library the run loads under Wine is the one next to
             // the runtime the launcher found, the same file `tools/run-env.sh` exports for CLI runs
-            // (Rule 10). Without it `BOXON_INPUT_BACKEND=auto` reads pads through Wine's HID path.
-            let near: Vec<&Path> = [
-                runtime.boxon_bin.parent(),
-                runtime.umem_so.as_deref().and_then(Path::parent),
-            ]
-            .into_iter()
-            .flatten()
-            .collect();
-            if let Some(input_so) = find_input_so(&near) {
+            // (Rule 10), found by the lookup the Controllers panel uses (`launch_input_so`).
+            // Without it `BOXON_INPUT_BACKEND=auto` reads pads through Wine's HID path.
+            if let Some(input_so) = launch_input_so(Some(runtime)) {
                 env.push(("BOXON_INPUT_SO".to_owned(), input_so.display().to_string()));
             }
         }
@@ -2866,6 +2899,54 @@ INVALID_LINE
             ""
         )
         .is_some());
+    }
+
+    /// `#296` P9: the launch and the Controllers panel share one lookup: a library next to the
+    /// runtime (or the vkback library) a launch of the saved paths would find.
+    #[test]
+    fn the_panel_and_the_launch_find_the_same_input_library() {
+        if std::env::var_os("BOXON_INPUT_SO").is_some() {
+            return; // an explicit path wins by design
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let (bin, vk) = (tmp.path().join("bin"), tmp.path().join("vk"));
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&vk).unwrap();
+        let exe = bin.join("boxon-release.exe");
+        let wine = bin.join("wine");
+        std::fs::write(&exe, b"MZ").unwrap();
+        std::fs::write(&wine, b"#!/bin/sh").unwrap();
+        let rt = |umem_so: Option<PathBuf>| RuntimePaths {
+            boxon_bin: exe.clone(),
+            host_boxon_bin: None,
+            vk_store_bin: None,
+            runner_bin: None,
+            umem_so,
+            compat_data_path: None,
+            compat_client_path: None,
+        };
+        // Next to the vkback library.
+        let by_vk = vk.join("libboxon_input_unix.so");
+        std::fs::write(&by_vk, b"").unwrap();
+        let with_vk = rt(Some(vk.join("libvkback_unix.so")));
+        assert_eq!(launch_input_so(Some(&with_vk)), Some(by_vk.clone()));
+        // Next to the runtime binary first.
+        let by_bin = bin.join("libboxon_input_unix.so");
+        std::fs::write(&by_bin, b"").unwrap();
+        assert_eq!(launch_input_so(Some(&with_vk)), Some(by_bin.clone()));
+        // The panel's lookup from the saved paths gives the launch's answer.
+        let (exe_s, wine_s) = (exe.display().to_string(), wine.display().to_string());
+        if cfg!(unix) {
+            let found = RuntimeProbe::find_runtime(Some(&exe), Some(&wine)).unwrap();
+            assert_eq!(found.boxon_bin, exe);
+            assert_eq!(
+                configured_input_so(&exe_s, &wine_s, false),
+                launch_input_so(Some(&found))
+            );
+            assert_eq!(configured_input_so(&exe_s, &wine_s, false), Some(by_bin));
+        }
+        // Without a runtime: the search alone.
+        assert_eq!(launch_input_so(None), find_input_so(&[]));
     }
 
     /// `#296`: the input library is found next to the runtime or the vkback library first.
