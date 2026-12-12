@@ -471,7 +471,10 @@ impl VulkanBackend {
             if let Some(path) = self.pipes.pcache_path.clone().filter(|_| self.pipes.pcache_off.is_none()) {
                 let (dev, cache) = (self.d.dev.clone(), self.pipes.pcache);
                 let _ = std::thread::Builder::new().name("vkback-pcache".into()).spawn(move || {
-                    let _ = pipejob::save_cache(&dev, cache, &path);
+                    if let Ok(n) = pipejob::save_cache(&dev, cache, &path) {
+                        // #275: the footprint line's pipeline-cache bucket (the cache as last saved).
+                        crate::footprint::PIPELINE_CACHE_BYTES.store(n as u64, std::sync::atomic::Ordering::Relaxed);
+                    }
                 });
             }
         }

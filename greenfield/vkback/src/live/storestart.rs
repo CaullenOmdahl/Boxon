@@ -9,6 +9,11 @@ impl Live {
     /// result at a present.
     pub(super) fn store_start(&mut self) {
         self.be.sstore = crate::shaderstore::Store::open(crate::shaderstore::dir());
+        // #275: the footprint sampler (opt-in, `BOXON_FOOTPRINT=<seconds>`; its own thread).
+        self.be.sstore.foot = crate::footprint::start(&self.be.cfg.tools);
+        if self.be.sstore.foot.is_some() {
+            (self.log)("vkback live: footprint telemetry on (BOXON_FOOTPRINT): process RSS / PSS / private memory and Boxon's buckets, one `footprint:` line per sample");
+        }
         let source = self.be.sstore.dir().map(crate::shaderstore::source_path);
         if source.is_none() {
             (self.log)("vkback live: shader store off (VKB_SHADER_STORE=0): nothing recorded, no warm-up; translations in this run's own database");

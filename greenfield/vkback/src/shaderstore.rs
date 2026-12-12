@@ -418,13 +418,55 @@ pub struct Store {
     began: Option<Instant>,
     took: Option<Duration>,
     next_id: u64,
+    /// The footprint sampler (`BOXON_FOOTPRINT`, footprint.rs) and the container release
+    /// (`BOXON_SHADER_RELEASE`, shader/tools/release.rs), #275.
+    pub(crate) foot: Option<std::sync::Arc<crate::footprint::Sampler>>,
+    settle: Settle,
+}
+
+/// When the store's warm-up ended and the release passes since (#275).
+#[derive(Default)]
+struct Settle {
+    /// Release passes are on (`BOXON_SHADER_RELEASE` is not `0`).
+    on: bool,
+    /// The first present after the warm-up was over, and the last pass queued.
+    done: Option<Instant>,
+    last_pass: Option<Instant>,
+    /// A pass is on a translation thread: the next is not queued over it.
+    busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// What `settle_step` says to do at a present.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SettleStep {
+    /// Nothing yet: the warm-up is not over, or the last pass was recent.
+    Wait,
+    /// The warm-up has just ended: mark it and pass.
+    First,
+    /// A later pass is due.
+    Again,
+}
+
+/// The release schedule, pure: `warm_over` (the start read was taken and the warm-up queue is
+/// empty), when the first pass was queued (`done`), when the last one was, and `now`.
+pub(crate) fn settle_step(warm_over: bool, done: Option<Instant>, last_pass: Option<Instant>, now: Instant, every: Duration) -> SettleStep {
+    if !warm_over {
+        return SettleStep::Wait;
+    }
+    match (done, last_pass) {
+        (None, _) => SettleStep::First,
+        (Some(_), Some(l)) if now.duration_since(l) >= every => SettleStep::Again,
+        (Some(_), None) => SettleStep::Again,
+        _ => SettleStep::Wait,
+    }
 }
 
 impl Store {
     /// The store at `dir` (none: nothing recorded). Reads nothing: its pipelines come with the
     /// start read (`read_start`, `started`).
     pub fn open(dir: Option<PathBuf>) -> Store {
-        Store { dir, ..Default::default() }
+        let on = crate::shader::tools::release_enabled(std::env::var("BOXON_SHADER_RELEASE").ok().as_deref());
+        Store { dir, settle: Settle { on, ..Default::default() }, ..Default::default() }
     }
 
     pub fn dir(&self) -> Option<&Path> {
@@ -511,6 +553,7 @@ impl VulkanBackend {
             if self.sstore.total > 0 && self.sstore.took.is_none() {
                 self.sstore.took = self.sstore.began.map(|b| b.elapsed());
             }
+            self.store_settle();
             return false;
         }
         let began = crate::tick::Tick::now();
@@ -542,6 +585,47 @@ impl VulkanBackend {
         true
     }
 
+    /// Live, at a present once the store's warm-up queue is empty (#275): marks the end of the warm-up
+    /// for the footprint sampler (the baseline later samples are read against) and queues a release
+    /// pass of the shader containers on a translation thread, then again every
+    /// `RELEASE_EVERY`. Never blocks: the renderer does an `Instant` compare and a queue push.
+    /// INVARIANT (#275): not before the start read was taken (`start` is `None`): until then the
+    /// warm-up queue is empty only because it is not known yet.
+    fn store_settle(&mut self) {
+        let now = Instant::now();
+        let s = &mut self.sstore;
+        let step = settle_step(s.start.is_none(), s.settle.done, s.settle.last_pass, now, crate::shader::tools::RELEASE_EVERY);
+        if step == SettleStep::Wait {
+            return;
+        }
+        if step == SettleStep::First {
+            s.settle.done = Some(now);
+            if let Some(f) = &s.foot {
+                f.mark_warm_done();
+            }
+        }
+        let tools = self.cfg.tools.clone();
+        if !s.settle.on || !tools.has_store() {
+            // Nothing to release into (no store) or the A/B arm without releasing: do not ask again soon.
+            s.settle.last_pass = Some(now);
+            return;
+        }
+        if s.settle.busy.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
+        s.settle.last_pass = Some(now);
+        let busy = s.settle.busy.clone();
+        crate::xlate::queue(String::new(), false, Box::new(move || {
+            let _ = tools.release_after_warmup();
+            busy.store(false, std::sync::atomic::Ordering::Release);
+        }));
+    }
+
+    /// The footprint sampler's lines for the log (`BOXON_FOOTPRINT`, footprint.rs); empty when off.
+    pub fn footprint_lines(&self) -> Vec<String> {
+        self.sstore.foot.as_ref().map_or_else(Vec::new, |f| f.drain())
+    }
+
     /// A warm-up pipeline is made (or failed): dropped, its key on the warm-up list.
     pub(crate) fn store_warm_made(&mut self, id: u64, r: Result<ash::vk::Pipeline, String>, part: crate::PartPipe) {
         self.sstore.inflight.remove(&id);
@@ -570,7 +654,7 @@ impl VulkanBackend {
     }
 
     pub fn store_report(&self) -> String {
-        self.sstore.report()
+        format!("{}; {}", self.sstore.report(), self.cfg.tools.release_report())
     }
 }
 
@@ -620,5 +704,35 @@ mod tests {
     fn warm_ids_are_not_title_ids() {
         assert!(is_warm_id(WARM_TAG | 7));
         assert!(!is_warm_id(0x7fff_1234_5678));
+    }
+}
+
+#[cfg(test)]
+mod settle_tests {
+    use super::*;
+
+    /// INVARIANT (#275): the release schedule waits for the start read and the end of the warm-up,
+    /// then runs once, then again every `every`.
+    #[test]
+    fn the_release_schedule_waits_for_the_warm_up_then_repeats() {
+        let every = Duration::from_secs(30);
+        let t0 = Instant::now();
+        assert_eq!(settle_step(false, None, None, t0, every), SettleStep::Wait, "the warm-up is not over");
+        assert_eq!(settle_step(true, None, None, t0, every), SettleStep::First);
+        let first = Some(t0);
+        assert_eq!(settle_step(true, first, first, t0 + Duration::from_secs(29), every), SettleStep::Wait);
+        assert_eq!(settle_step(true, first, first, t0 + Duration::from_secs(30), every), SettleStep::Again);
+        // A pass that was skipped (busy) leaves `last_pass` as it was and is asked again at once.
+        assert_eq!(settle_step(true, first, None, t0, every), SettleStep::Again);
+        // Once over, a later hiccup of the warm-up flag does not restart the first step.
+        assert_eq!(settle_step(false, first, first, t0 + Duration::from_secs(99), every), SettleStep::Wait);
+    }
+
+    #[test]
+    fn a_store_opens_with_the_release_per_the_environment_default() {
+        // BOXON_SHADER_RELEASE is read by `open`; this test only needs the default to be on when unset.
+        if std::env::var_os("BOXON_SHADER_RELEASE").is_none() {
+            assert!(Store::open(None).settle.on);
+        }
     }
 }

@@ -9,6 +9,9 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use umem::derivatives::ComputeDerivatives;
 
+pub(crate) mod release;
+pub use release::{release_enabled, RELEASE_EVERY};
+
 /// A lock of `Mem`'s, whatever panicked while holding it: its tables are single inserts and
 /// removes, valid whatever happened beside them (as xlate.rs takes its job map).
 #[track_caller]
@@ -46,11 +49,16 @@ pub struct Mem {
     pub made: AtomicU64,
     pub code_db: AtomicU64,
     pub code_mem: AtomicU64,
+    /// The container release passes' counters (release.rs, #275).
+    pub(super) release: release::Counters,
 }
 
 impl Mem {
     /// On the writer thread, after `w` is committed: the copy kept for the run goes.
-    fn written(&self, w: &Write) {
+    ///
+    /// INVARIANT (#275): the only place container bytes leave `containers` (the release pass in
+    /// release.rs re-persists, never clears), and only for the very `Arc` that was committed.
+    pub(crate) fn written(&self, w: &Write) {
         match w {
             Write::Shader { hash, base, spirv, .. } => {
                 let key = if *base == 0 { hash.clone() } else { format!("{hash}.b{base}") };
