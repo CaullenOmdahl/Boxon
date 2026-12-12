@@ -33,6 +33,7 @@ mod selfread;
 pub mod present;
 pub mod hotkey;
 pub mod config_overlay;
+pub mod governor;
 pub mod texwatch;
 pub mod backoff;
 pub mod pipejob;
