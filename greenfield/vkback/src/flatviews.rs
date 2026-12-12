@@ -32,6 +32,14 @@ pub(crate) const FLAT_VIEWS: u32 = 1 << (umem::TITLE_ADDRESS_BITS - FLAT_SLICE_B
 pub(crate) const FLAT_VIEW_BYTES: u64 = (1 << FLAT_SLICE_BITS) + (1 << 16);
 /// Slot (after `mem_base`) of the past-the-window count (boxon-vkshader `FLAT_PAST`).
 pub(crate) const FLAT_PAST: u32 = FLAT_VIEWS + 1;
+/// Slot (after `mem_base`) of the 16-byte `[window_da, null_slice_da]` header read by
+/// `spv_pass::flatbda` (default on; `VKB_FLAT_BDA=0` opts out) once in `main`'s entry block.
+pub(crate) const FLAT_BDA_INFO: u32 = FLAT_PAST + 1;
+const FLAT_BDA_INFO_BYTES: u64 = 32;
+/// Size of the permanently unbound sparse null-slice buffer (`4 GiB`): covers every possible
+/// `u32` dword offset (`dw << 2 < 4 GiB`) with zero physical VRAM, returning `0` on loads and
+/// dropping stores under `residencyNonResidentStrict` whenever `slice >= FLAT_VIEWS`.
+const FLAT_BDA_NULL_BYTES: u64 = 1u64 << 32;
 /// The count's per-shader table (boxon-vkshader `FLAT_PAST_TABLE`, `FLAT_PAST_ENTRIES`): from this byte,
 /// entries of four dwords by container id: count, id, a recent address (low, high).
 pub(crate) const FLAT_PAST_TABLE: u32 = 64;
@@ -39,8 +47,8 @@ pub(crate) const FLAT_PAST_ENTRIES: u32 = 1024;
 /// Presents between two reports of the count (one line each, so the log stays small).
 const PAST_EVERY: u64 = 150;
 const FLAT_PAST_BYTES: u64 = FLAT_PAST_TABLE as u64 + FLAT_PAST_ENTRIES as u64 * 16;
-/// Heap slots from `mem_base` on: the views, the null view and the count.
-pub(crate) const SLOTS: u32 = FLAT_PAST + 1;
+/// Heap slots from `mem_base` on: the views, the null view, the count, and the BDA info slot.
+pub(crate) const SLOTS: u32 = FLAT_BDA_INFO + 1;
 
 /// View `k`: its first byte in the window and its length.
 pub(crate) fn view_range(k: u32) -> (u64, u64) {
@@ -56,6 +64,7 @@ impl VulkanBackend {
     /// was filled with, which is a rule-32 error, logged.
     pub(crate) fn write_flat_views(&mut self) {
         let Some((_, da)) = self.tm.as_ref().and_then(|t| t.m.title_window()) else {
+            crate::spv_pass::flatbda::set_runtime_ready(false);
             if self.tm.is_some() {
                 self.fail("no title window: title memory by address reads zeros", || "umem has no sparse title window".into());
             }
@@ -78,6 +87,48 @@ impl VulkanBackend {
                 self.pipes.flat_past = Some(b);
             }
             Err(e) => self.fail("no past-the-window count buffer: such accesses go uncounted", || e),
+        }
+        // INVARIANT (#228): `spv_pass::flatbda` loads `[window_da, null_slice_da]` from slot
+        // `mem_base + FLAT_BDA_INFO` through either binding 4 (read-only) or binding 5 (writable).
+        // `null_slice_da` is a 4 GiB permanently unbound sparse buffer (`0` bytes VRAM) so out-of-
+        // window accesses (`slice >= FLAT_VIEWS`) read zeros and drop writes without GPUVM faults,
+        // while keeping per-element BDA offsets purely linear for RADV `global_load_dwordx4`
+        // auto-vectorization.
+        let null_ci = vk::BufferCreateInfo::default()
+            .size(FLAT_BDA_NULL_BYTES)
+            .flags(vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY)
+            .usage(vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS);
+        match unsafe { self.d.dev.create_buffer(&null_ci, None) } {
+            Ok(null_buf) => {
+                let null_da = unsafe {
+                    self.d.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(null_buf))
+                };
+                match self.d.buffer_readback(FLAT_BDA_INFO_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER) {
+                    Ok(b) => {
+                        // SAFETY: host-visible and FLAT_BDA_INFO_BYTES (32) long; no GPU work names it yet.
+                        unsafe {
+                            let header = [da, null_da, 0u64, 0u64];
+                            std::ptr::copy_nonoverlapping(header.as_ptr().cast::<u8>(), b.ptr, FLAT_BDA_INFO_BYTES as usize);
+                        }
+                        for binding in [4u32, 5] {
+                            let blob = self.buf_blob(binding, b.addr, FLAT_BDA_INFO_BYTES, vk::Format::UNDEFINED);
+                            self.queue_desc(binding, base + FLAT_BDA_INFO, &blob);
+                        }
+                        self.pipes.flat_bda = Some(b);
+                        self.pipes.flat_bda_null = Some(null_buf);
+                        crate::spv_pass::flatbda::set_runtime_ready(true);
+                    }
+                    Err(e) => {
+                        crate::spv_pass::flatbda::set_runtime_ready(false);
+                        unsafe { self.d.dev.destroy_buffer(null_buf, None) };
+                        self.fail("no flat-BDA info buffer: falling back to SSBO flat views", || e);
+                    }
+                }
+            }
+            Err(e) => {
+                crate::spv_pass::flatbda::set_runtime_ready(false);
+                self.fail("no flat-BDA null sparse buffer: falling back to SSBO flat views", || e.to_string());
+            }
         }
     }
 

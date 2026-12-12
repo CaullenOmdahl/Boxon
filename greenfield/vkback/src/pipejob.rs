@@ -258,6 +258,10 @@ pub fn make_with_gpl(
                     return Err(e);
                 }
             };
+            // Rewrite memory_flat 2 GiB slice lookups to PhysicalStorageBuffer BDA (default on;
+            // VKB_FLAT_BDA=0 opts out), BEFORE coherent::device_scope so coherent flat loads still
+            // receive Volatile device scope.
+            crate::spv_pass::flatbda::maybe_apply(&mut code);
             // Globally coherent accesses run in the device scope, as on the console (spv_pass/coherent.rs).
             crate::spv_pass::coherent::device_scope(&mut code);
             // Dual-source blending: SV_Target1 is blend source 1 (spv_pass/dualsrc.rs, vkd3d-proton state.c:3154).
@@ -814,7 +818,7 @@ fn pid_alive(pid: u32) -> bool {
 pub(crate) fn post_translation_pass_hash() -> u32 {
     let base = u32::from_str_radix(env!("VKB_POST_SPV_HASH"), 16)
         .expect("build.rs emits 8-hex-digit VKB_POST_SPV_HASH");
-    let salt = crate::spv_pass::valdump::active_cache_salt();
+    let salt = crate::spv_pass::valdump::active_cache_salt() ^ crate::spv_pass::flatbda::active_cache_salt();
     if salt == 0 {
         base
     } else {

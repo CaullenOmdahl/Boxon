@@ -749,7 +749,67 @@ The issue's Axis A classifies a frame as GPU-bound when `cpu_ms < 0.75 * frame_m
 - **Robustness (T1, review r217).** The `rgba16f` HDR pipeline is built only for an HDR10 swapchain, so its failure cannot cost the SDR compositor; the title is told HDR10 only when the presenter's HDR compositor path exists (a device that can blit into the swapchain format and write the intermediate, `hdr::hdr10_path_format`; the presenter's `set_compositor` report); `A2R10G10B10` is chosen as fallback only if the device reports `BLIT_DST`. Each has a unit test; none is a claim about a live symptom.
 - **Kill switch.** `BOXON_HDR=sdr` (or the GUI's Force SDR) restores the #216 SDR path bit for bit.
 
-### #312 — U39: GPU PCIe / `GttCached` Traffic Bottleneck (`242–313 MB/frame`) — T2 Attributed (2026-12-12)
+### #277 — U39: What `dxil-spirv` adds to the 14 hot shaders (`2026-12-13`, offline T1/T2 verdict: keep DXIL as baggage; bloat is upstream in `vkshader` IR/lowering, not `dxil-spirv`)
+
+- **Setup (offline, zero game run):** Extracted the 14 hot shaders named in `#277` (8 compute + 3 mesh/pixel draw pairs) from `source.sqlite` / `tr-1781535966434083.sqlite` (`TRANSLATOR_VERSION=17`, `BOXON_HW_RT=0`), parsed the native console `FSSM` record (`+0x08` code size, `+0x14` wave size, `+0x50` VGPR/SGPR), disassembled DXIL via `dxil-spirv`'s `LLVMBC::disassemble` and SPIR-V via `spirv-dis`, and compiled the 8 compute shaders through RADV (`RX 6800`, `vk-xlcost --isa`).
+- **Table 1 — Console RDNA2 ISA vs. DXIL → SPIR-V vs. Final RADV ISA (8 hot compute shaders):**
+
+  | Shader | Console (`B`, `V/S`, wave) | DXIL → SPIR-V ops (`Ratio`) | DXIL → SPV BBs → RADV br | DXIL `nonU` → RADV Wfall | DXIL `bL` (vec) → RADV `bL` (`x1/x2/x3/x4`) | `BAMask` → RADV `and` | Final RADV (`B`, `Bx`, `V/S`, `SpS`, occ) |
+  | :--- | :--- | ---: | ---: | ---: | :--- | ---: | :--- |
+  | `f22a76fc` | `20,864`, `71/49`, w32 | `10,140 → 12,683` (`1.25×`) | `698 → 921 → 435` | `91 → 101` | `256 (82)` → `401` (`387/1/0/0`) | `28 → 31` | `49,716` (`2.38×`), `96/108`, `0`, `10` |
+  | `6d7fe774` | `57,152`, `86/94`, w32 | `21,679 → 26,252` (`1.21×`) | `1476 → 1781 → 848` | `221 → 296` | `558 (181)` → `863` (`822/7/1/6`) | `82 → 42` | `107,376` (`1.88×`), `96/108`, `0`, `10` |
+  | `2dc364df` | `10,816`, `64/84`, w32 | `4,794 → 5,619` (`1.17×`) | `150 → 201 → 103` | `0 → 0` | `73 (16)` → `49` (`10/11/0/15`) | `23 → 0` | `22,900` (`2.12×`), `96/108`, `0`, `10` |
+  | `3592426e` | `39,552`, `72/81`, w32 | `18,624 → 23,357` (`1.25×`) | `1311 → 1660 → 724` | `180 → 219` | `465 (135)` → `696` (`683/7/0/0`) | `72 → 48` | `91,340` (`2.31×`), `96/108`, `0`, `10` |
+  | `36f04a4e` | `17,728`, `64/48`, w32 | `8,481 → 10,459` (`1.23×`) | `609 → 732 → 323` | `87 → 113` | `227 (69)` → `354` (`345/3/0/0`) | `32 → 24` | `40,880` (`2.31×`), `96/108`, `0`, `10` |
+  | `2bf91065` | `107,648`, `145/107`, w32 | `48,930 → 53,673` (`1.10×`) | `1655 → 1853 → 793` | `22 → 51` | `970 (67)` → `522` (`329/29/23/28`) | `471 → 47` | `178,300` (`1.66×`), `160/108`, `824`, `6` |
+  | `230256e2` | `92,672`, `131/107`, w32 | `39,223 → 44,763` (`1.14×`) | `1465 → 1916 → 845` | `7 → 43` | `858 (60)` → `320` (`135/15/17/16`) | `320 → 28` | `143,368` (`1.55×`), `144/108`, `675`, `7` |
+  | `9938c251` | `7,872`, `84/95`, w64 | `4,550 → 4,768` (`1.05×`) | `75 → 97 → 33` | `0 → 0` | `9 (0)` → `0` (`0/0/0/0`) | `0 → 0` | `13,072` (`1.66×`), `168/108`, `89`, `6` |
+
+- **Table 2 — Console vs. DXIL → SPIR-V (3 hot draw pairs; `vk-xlcost` is compute-only):**
+
+  | Shader | Stage | Console (`B`, `V/S`, wave) | DXIL → SPIR-V ops (`Ratio`) | DXIL → SPV BBs | `OpAccessChain` | `Bitcast` d→s | `Select` d→s | `iALU` d→s |
+  | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+  | `f0c7efd2` | MS | `3,648`, `36/53`, w64 | `1,440 → 1,714` (`1.19×`) | `52 → 62` | `96` | `202 → 266` | `91 → 91` | `327 → 347` |
+  | `7d85c9ca` | PS | `448`, `12/17`, w64 | `68 → 84` (`1.24×`) | `4 → 6` | `12` | `10 → 12` | `1 → 1` | `2 → 2` |
+  | `ef540905` | MS | `7,936`, `90/86`, w64 | `3,642 → 4,456` (`1.22×`) | `121 → 140` | `366` | `585 → 842` | `301 → 301` | `822 → 1,063` |
+  | `94d28115` | PS | `24,896`, `94/98`, w64 | `10,146 → 11,714` (`1.15×`) | `439 → 528` | `656` | `1,787 → 2,257` | `767 → 768` | `1,621 → 1,978` |
+  | `b7a81f5b` | MS | `3,072`, `30/73`, w64 | `1,448 → 1,671` (`1.15×`) | `47 → 52` | `133` | `185 → 266` | `92 → 92` | `357 → 375` |
+  | `43e24028` | PS | `4,736`, `47/101`, w64 | `1,748 → 1,946` (`1.11×`) | `37 → 40` | `150` | `238 → 302` | `140 → 140` | `187 → 178` |
+
+- **Attribution by category (what survives RADV ACO):**
+  1. *CFG structurization (`+10..+32%` SPIR-V BBs):* Required by structured SPIR-V (`OpSelectionMerge`/`OpLoopMerge`), and RADV collapses it back below DXIL's original block count (`698 → 921 → 435` branches on `f22a76fc`; `1655 → 1853 → 793` on `2bf91065`).
+  2. *Descriptor `OpAccessChain`, `OpBitcast`, `OpComposite*`:* Accounts for most of the `1.05–1.25×` SPIR-V op ratio; zero-cost register/offset aliases in ACO.
+  3. *`%ByteAddressMask` helper (`index & (0xFFFFFFFF / stride)`) & bounds selects:* RADV inlines and folds almost all of them, leaving `0–48` mask instructions (`0.0%–0.34%` of final RADV instructions). `OpSelect` counts are `+0` on 10 of 14 shaders; the `+54..+130` selects on the 4 BVH walkers are CFG/phi lowering (`~0.6%` of ops).
+  4. *Waterfalls:* Not invented by `dxil-spirv` — every shader with waterfalls already emits `createHandleFromHeap(..., nonUniform=true)` in `vkshader`'s DXIL; uniform shaders (`2dc364df`, `9938c251`) have `0` waterfalls.
+  5. *Vector-to-scalar `rawBufferLoad` splitting:* **The one real surviving `dxil-spirv` addition** is splitting `align=4` vector `rawBufferLoad`s inside `NonUniform` waterfalls on the 4 BVH walkers (`387–822` scalar `buffer_load_dword`, `0–6` `dwordx4`). On uniform shaders (`2dc364df`, `2bf91065`, `230256e2`) RADV re-vectorizes cleanly. And `U16` (`t3/shelved-277-bvh-x4`) already proved live that fixing `align=16` to recover `buffer_load_dwordx4` gave **zero live GPU gain** (`43.4/44.0 → 44.3/44.3 ms`) because the BVH walkers are waterfall/latency-bound.
+- **Verdict (decision rule met → keep DXIL as baggage; do NOT build a direct `IR → SPIR-V` emitter):** The surviving `dxil-spirv` instruction tax is **`< 1%`** on uniform shaders (and the lone `align=4` scalarization on BVH walkers was already live-falsified in `U16`). The real **`1.55–2.38×` code-size and VGPR/SGPR-spill gap** vs. console ISA (`9938c251`: `84 → 168` VGPRs, `89` SGPR spills with `0` waterfalls and `0` `ByteAddressMask`; `2bf91065`/`230256e2`: `824`/`675` SGPR spills) is **already present in `vkshader`'s lifted IR/DXIL** (exec-mask guard chains, `5,984` selects, `nonUniform` handle flags, scalarized ops) before `dxil-spirv` runs. Effort belongs in `vkshader` IR/lowering (`#228`, flat-memory BDA without waterfalls), not replacing `dxil-spirv`.
+
+### #228 — U40: `spv_pass/flatbda.rs` (`VKB_FLAT_BDA=1`, `2026-12-13`) — **T3 Verified** (`n=3` interleaved A/B `series-x` `outside`: p50 `-1.52 ms` / `-3.5%` (`-2.23 ms` / `-5.1%` warm PSO), p95 `-2.17 ms` / `-4.5%`, 1% low `+3.8%`, 4 BVH walkers `-15.7%`, `0` faults, visual parity clean)
+
+- **Mechanism:** Post-translation SPIR-V pass (`greenfield/vkback/src/spv_pass/flatbda.rs`, wired before `coherent::device_scope` in `pipejob.rs`, cache-salted into `post_translation_pass_hash()`) that rewrites `memory_flat` 2 GiB bindless SSBO slice lookups (`116/116` CS shaders in `tr-1781535966434083.sqlite`, `55,980` `uint` element pointers; atomics left untouched) into direct 64-bit `PhysicalStorageBuffer` BDA loads/stores. `flatviews.rs` binds `[window_da, null_slice_da]` once at startup at slot `mem_base + FLAT_BDA_INFO` (`66`), where `null_slice_da` is a `4 GiB` permanently unbound sparse `VkBuffer` (`0` bytes physical VRAM, `residencyNonResidentStrict` reads `0` and drops stores). Hoisting the `slice < 64` select once per `flat_ssbo` keeps per-element pointer math linear (`sbase + (dw << 2)`) so RADV ACO auto-coalesces into `global_load_dwordx4`.
+- **Offline `vk-xlcost` (`RX 6800`, `VKB_FLAT_BDA=0` vs `1`, `0` failures):**
+  - `f22a76fc`: waterfalls `101 → 0`, VMEM `444 → 224` (`-49.5%`), SMEM `233 → 114` (`-51%`), bytes `-12.6%`, insns `-8.6%`, VGPR `96 → 96` (`occ 10 → 10`), RADV latency `-14.5%`.
+  - `6d7fe774`: waterfalls `296 → 87`, VMEM `911 → 555`, SMEM `492 → 257`, bytes `-9.9%`, VGPR `96 → 96` (`occ 10 → 10`), latency `-11.9%`.
+  - `3592426e`: waterfalls `219 → 30`, VMEM `777 → 425`, SMEM `381 → 162`, bytes `-11.0%`, VGPR `96 → 112` (`pV 95 → 98`, `occ 10 → 9`), latency `-15.0%`.
+  - `36f04a4e`: waterfalls `113 → 22`, VMEM `393 → 217`, SMEM `186 → 81`, bytes `-12.5%`, VGPR `96 → 96` (`occ 10 → 10`), latency `-16.7%`.
+  - Non-`memory_flat` compute (`2dc364df`, `2bf91065`, `230256e2`, `9938c251`): `+0.0%` across every metric (untouched).
+- **Stage 2 live interleaved A/B (`n=3` per arm: `off-1/on-1/off-2/on-2/off-3/on-3`, same `/tmp/boxon-bin-flatbda/libvkback_unix.so`, `outside`, `series-x`, `VKB_GPUPROF_MODE=op`, `300`-frame window; pair 1 warmed each arm's PSO cache, pairs 2–3 `strict_pso=1`; `0` faults, `0` dropped lists, `0` unresolved, `0` translated in all `6` runs):**
+
+  | Run | Mean ms | p50 ms | p95 ms | 1% Low FPS | `op: dispatch` | 4 BVH walkers (`f22/6d7/359/36f`) | Controls (`2dc`/`f0c`) |
+  | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+  | `off-1` | `42.30` | `42.27` | `47.39` | `19.89` | `24.48` | `4.78` (`1.68/1.48/0.96/0.66`) | `1.10 / 3.03` |
+  | `off-2` | `43.55` | `43.69` | `48.30` | `19.30` | `24.37` | `4.94` (`1.65/1.72/0.89/0.68`) | `1.11 / 3.08` |
+  | `off-3` | `43.78` | `43.82` | `49.33` | `19.32` | `24.02` | `4.64` (`1.51/1.59/0.84/0.70`) | `1.10 / 3.08` |
+  | `on-1` | `42.03` | `42.18` | `46.53` | `19.92` | `22.91` | `4.07` (`1.22/1.37/0.91/0.57`) | `1.09 / 3.08` |
+  | `on-2` | `41.55` | `41.48` | `45.80` | `20.43` | `23.14` | `3.95` (`1.44/1.29/0.65/0.57`) | `1.09 / 3.09` |
+  | `on-3` | `41.53` | `41.56` | `46.19` | `20.40` | `23.55` | `4.08` (`1.34/1.26/0.94/0.54`) | `1.10 / 3.08` |
+  | **Mean (`n=3`)** | **`43.21 → 41.70`** (**`-3.5%`**) | **`43.26 → 41.74`** (**`-3.5%`**) | **`48.34 → 46.17`** (**`-4.5%`**) | **`19.50 → 20.25`** (**`+3.8%`**) | **`24.29 → 23.20`** (**`-4.5%`**) | **`4.79 → 4.03`** (**`-15.7%`**) | `1.10→1.09` / `3.06→3.08` |
+  | **Warm PSO (`n=2`)** | **`43.67 → 41.54`** (**`-4.9%`**) | **`43.75 → 41.52`** (**`-5.1%`**) | **`48.82 → 46.00`** (**`-5.8%`**) | **`19.31 → 20.42`** (**`+5.7%`**) | **`24.20 → 23.35`** (**`-3.5%`**) | **`4.79 → 4.02`** (**`-16.2%`**) | `1.11→1.10` / `3.08→3.09` |
+
+- **Visual parity (T3):** Side-by-side inspection of `off-1` vs `on-1` `shot-1.png` (`series-x` `outside`), plus default-on cross-scenario sanity checks on `series-s` `outside` (`30.8 FPS` mean / `30.1` p50, `22.9` 1% low, `0` faults) and `series-x` `driving` (`shot-1.png` + `shot-2.png`, `23.1 FPS` mean, `0` faults): identical RT glass/paint reflections, GI bounce, shadows, smoke, HUD, and fine geometry; zero corruption. Flipped default-on (`VKB_FLAT_BDA=0` opt-out) with automatic `set_runtime_ready(false)` fallback when `title_window()` is absent.
+- **Follow-up opportunity:** Placing the `4 GiB` unbound sparse null slice contiguously at `win_da + (1 << 37)` would remove the per-`flat_ssbo` `OpSelect` and recover `+3` pre-sched VGPRs so `3592426e` stays at `occ 10`.
+
+### #312 — U41: GPU PCIe / `GttCached` Traffic Bottleneck (`242–313 MB/frame`) — T2 Attributed (2026-12-12)
 
 - **Hardware Evidence (T2, RX 6800 RGP SPM counters + `UMEM_MEMREPORT=1`):**
   - **`bare` (`outside`, 720p, RT off):** `242.4 MB/frame` over PCIe (`67.1%` of active GPU samples hit PCIe; `38.7%` heavy `>10 KB/sample` with `MemBusy = 97.8%`, `MemStall = 32.6%` vs `63.2% / 14.2%` when `PCIe == 0`; peak 1/20th slice `58.3 MB` PCIe vs `28.7 MB` VRAM). Local VRAM reads: `2.73 GB/frame`, total fetch `11.68 GB/frame`.

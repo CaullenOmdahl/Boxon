@@ -585,6 +585,12 @@ impl Drop for VulkanBackend {
             if let Some(b) = self.pipes.flat_past.take() {
                 self.d.free_buf(b);
             }
+            if let Some(b) = self.pipes.flat_bda.take() {
+                self.d.free_buf(b);
+            }
+            if let Some(buf) = self.pipes.flat_bda_null.take() {
+                self.d.dev.destroy_buffer(buf, None);
+            }
             if let Some(b) = self.pipes.scratch.take() {
                 self.d.free_buf(b);
             }

@@ -1,0 +1,1051 @@
+//! Rewrites `memory_flat` 2 GiB bindless SSBO slice lookups into direct 64-bit
+//! `PhysicalStorageBuffer` (BDA) loads and stores (default on; `VKB_FLAT_BDA=0` opts out).
+//!
+//! # Why this pass exists
+//! `boxon-vkshader` lowers `global_load_*` / `global_store_*` title-memory accesses through
+//! `FLAT_VIEWS = 64` 2 GiB bindless SSBO slices (`vkshader/src/emit/lower/memory.rs` +
+//! `vkback/src/flatviews.rs`) with `NonUniform` descriptor indexing. On RADV, each `NonUniform`
+//! slice handle generates a hardware waterfall loop (`s_and_not1_wrexec`) and blocks load
+//! vectorization (`387–822` scalar `buffer_load_dword` per hot BVH walker, `101–296` waterfalls).
+//!
+//! Meanwhile, `umem::title_window()` already maps the entire `1 << 37` (128 GiB) guest window
+//! into one contiguous sparse `VkBuffer` with `SHADER_DEVICE_ADDRESS` and
+//! `residencyNonResidentStrict` at a fixed GPU VA `window_da`. Replacing `memory_flat` SSBO
+//! accesses with `PhysicalStorageBuffer` BDA eliminates the waterfalls and allows RADV ACO to
+//! auto-coalesce adjacent loads into `global_load_dwordx4` with zero VGPR bloat.
+//!
+//! # Safety & Fault-Freedom
+//! - Runs in `pipejob.rs` **before** [`super::coherent::device_scope`] so globally coherent flat
+//!   loads still receive `Volatile` device-scope visibility.
+//! - Out-of-window addresses (`slice >= FLAT_VIEWS`, i.e. `va >= 1 << 37`) are redirected once
+//!   per `flat_ssbo` via a single 32-bit `OpULessThan` + `OpSelect` to a permanently unbound 4 GiB
+//!   sparse buffer (`null_slice_da`, 0 bytes physical VRAM, `residencyNonResidentStrict` reads `0`
+//!   and drops writes). Per-element pointer arithmetic remains purely linear (`sbase + (dw << 2)`),
+//!   allowing RADV ACO to auto-coalesce adjacent loads into `global_load_dwordx4` with zero VGPR
+//!   bloat.
+//! - `[window_da, null_slice_da]` are read once in `main`'s entry block from the uniform
+//!   descriptor slot `mem_base + FLAT_BDA_INFO`, keeping `VkPipelineCache` entries stable across
+//!   runs (no runtime device addresses are baked into SPIR-V constants).
+//! - Any flat SSBO used by `OpAtomic*` or any unrecognized consumer is left untouched on the
+//!   original SSBO path.
+
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+use crate::flatviews::{FLAT_BDA_INFO, FLAT_VIEWS};
+
+// SPIR-V opcodes (SPIR-V 1.5).
+const OP_NAME: u32 = 5;
+const OP_EXT_INST_IMPORT: u32 = 11;
+const OP_EXT_INST: u32 = 12;
+const OP_MEMORY_MODEL: u32 = 14;
+const OP_CAPABILITY: u32 = 17;
+const OP_TYPE_BOOL: u32 = 20;
+const OP_TYPE_INT: u32 = 21;
+const OP_TYPE_POINTER: u32 = 32;
+const OP_CONSTANT: u32 = 43;
+const OP_FUNCTION: u32 = 54;
+const OP_FUNCTION_END: u32 = 56;
+const OP_LOAD: u32 = 61;
+const OP_STORE: u32 = 62;
+const OP_ACCESS_CHAIN: u32 = 65;
+const OP_DECORATE: u32 = 71;
+const OP_UCONVERT: u32 = 113;
+const OP_CONVERT_UTOPTR: u32 = 120;
+const OP_IADD: u32 = 128;
+const OP_SELECT: u32 = 169;
+const OP_ULESS_THAN: u32 = 176;
+const OP_SHIFT_RIGHT_LOGICAL: u32 = 194;
+const OP_SHIFT_LEFT_LOGICAL: u32 = 196;
+const OP_BITWISE_OR: u32 = 197;
+const OP_LABEL: u32 = 248;
+const OP_BRANCH: u32 = 249;
+const OP_BRANCH_CONDITIONAL: u32 = 250;
+const OP_SWITCH: u32 = 251;
+
+const CAP_INT64: u32 = 11;
+const CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES: u32 = 5347;
+const ADDR_PHYSICAL_STORAGE_BUFFER64: u32 = 5348;
+const MEM_VULKAN: u32 = 3;
+const SC_STORAGE_BUFFER: u32 = 12;
+const SC_PHYSICAL_STORAGE_BUFFER: u32 = 5349;
+const DEC_NON_UNIFORM: u32 = 5300;
+const GLSL_UMIN: u32 = 38;
+const MEM_ACCESS_ALIGNED: u32 = 0x2;
+const HEAP_MAX: u32 = 2_097_151;
+
+/// Cache salt folded into `pipejob::post_translation_pass_hash` when `VKB_FLAT_BDA=0` opts out.
+const CACHE_SALT_OFF: u32 = 0x4244_4130;
+
+/// Runtime readiness gate updated by `flatviews::write_flat_views`: defaults to `true` for offline
+/// tools (`vk-xlcost`, `vk-store bake-pipelines`), and is flipped to `false` if a live session has
+/// no sparse `title_window()` or fails to allocate the `FLAT_BDA_INFO` / null-slice buffers so a
+/// shader never dereferences device address `0`.
+static RUNTIME_READY: AtomicBool = AtomicBool::new(true);
+
+/// Rewrite summary returned by [`apply`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Stats {
+    pub ssbos_rewritten: usize,
+    pub loads_rewritten: usize,
+    pub stores_rewritten: usize,
+}
+
+/// Records whether `write_flat_views` succeeded in populating `mem_base + FLAT_BDA_INFO`.
+pub(crate) fn set_runtime_ready(ready: bool) {
+    RUNTIME_READY.store(ready, Relaxed);
+}
+
+/// Returns `true` unless `VKB_FLAT_BDA=0|false|off` is set in the process environment.
+pub(crate) fn env_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("VKB_FLAT_BDA")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+    })
+}
+
+/// Returns `true` when the BDA pass should rewrite modules (`VKB_FLAT_BDA` not disabled and
+/// `FLAT_BDA_INFO` is populated).
+pub(crate) fn enabled() -> bool {
+    env_enabled() && RUNTIME_READY.load(Relaxed)
+}
+
+/// Returns a non-zero cache salt when `VKB_FLAT_BDA=0` opts out, or `0` on the default path.
+// INVARIANT (#228): Folded into `pipejob::post_translation_pass_hash()` so default-on
+// (`VKB_FLAT_BDA=1`/unset) and opt-out (`VKB_FLAT_BDA=0`) never collide in `VkPipelineCache`.
+pub(crate) fn active_cache_salt() -> u32 {
+    if env_enabled() { 0 } else { CACHE_SALT_OFF }
+}
+
+/// Applies the `memory_flat` BDA pass when enabled and runtime `FLAT_BDA_INFO` is ready.
+pub(crate) fn maybe_apply(code: &mut Cow<'_, [u32]>) -> Stats {
+    if !enabled() {
+        return Stats::default();
+    }
+    apply(code)
+}
+
+#[derive(Clone, Copy)]
+struct FlatSsbo {
+    ssbo_id: u32,
+    ssbo_ptr_ty: u32,
+    var_id: u32,
+    hidx_id: u32,
+    slice_id: u32,
+    mem_base_id: u32,
+}
+
+#[derive(Clone, Copy)]
+struct FlatElem {
+    ssbo_id: u32,
+    elem_ptr_ty: u32,
+    dw_id: u32,
+}
+
+fn push_inst(out: &mut Vec<u32>, op: u32, operands: &[u32]) {
+    out.push(((operands.len() as u32 + 1) << 16) | op);
+    out.extend_from_slice(operands);
+}
+
+fn decode_str(words: &[u32]) -> String {
+    let mut bytes = Vec::with_capacity(words.len() * 4);
+    for &w in words {
+        for b in w.to_le_bytes() {
+            if b == 0 {
+                return String::from_utf8_lossy(&bytes).into_owned();
+            }
+            bytes.push(b);
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Unconditionally applies the `memory_flat` -> `PhysicalStorageBuffer` rewrite to `code`.
+///
+/// Preconditions: `code` is a valid SPIR-V module (`code[0] == 0x07230203`).
+/// Postconditions: if no eligible `memory_flat` SSBOs are found, `code` is untouched (no copy).
+/// Otherwise `code` is rewritten in-place with updated ID bound and valid `PhysicalStorageBuffer64`
+/// instructions passing `spirv-val --target-env vulkan1.3`.
+pub(crate) fn apply(code: &mut Cow<'_, [u32]>) -> Stats {
+    if code.len() < 5 || code[0] != 0x0723_0203 {
+        return Stats::default();
+    }
+
+    // Parse instruction boundaries.
+    let mut spans: Vec<(usize, usize, u32)> = Vec::new();
+    let mut at = 5;
+    while at < code.len() {
+        let w = code[at];
+        let op = w & 0xffff;
+        let len = (w >> 16) as usize;
+        if len == 0 || at + len > code.len() {
+            return Stats::default();
+        }
+        spans.push((at, len, op));
+        at += len;
+    }
+
+    // Pass 1: collect capabilities, memory model, types, constants, SSA defs, and entry-block defs.
+    let mut has_int64 = false;
+    let mut has_psb_cap = false;
+    let mut is_psb64_vk = false;
+    let mut glsl_ext: Option<u32> = None;
+    let mut bool_ty: Option<u32> = None;
+    let mut uint_ty: Option<u32> = None;
+    let mut ulong_ty: Option<u32> = None;
+    let mut psb_uint_ptr_ty: Option<u32> = None;
+    let mut sb_ptrs: HashMap<u32, u32> = HashMap::new(); // ptr_ty -> pointee_ty
+    let mut u32_consts: HashMap<u32, u32> = HashMap::new(); // id -> val
+    let mut u32_const_by_val: HashMap<u32, u32> = HashMap::new(); // val -> id
+    let mut u64_const_by_val: HashMap<u64, u32> = HashMap::new(); // val -> id
+    let mut defs: HashMap<u32, usize> = HashMap::new(); // result_id -> span index
+    let mut entry_block_defs: HashSet<u32> = HashSet::new();
+
+    // Track whether we are still in the first function's straight-line entry (before any
+    // conditional branch or switch). `dxil-spirv` emits a trivial entry block that branches
+    // unconditionally to the real entry block, so following unconditional `OpBranch` once keeps
+    // dominance exact.
+    let mut in_first_fn = false;
+    let mut saw_first_fn = false;
+    let mut in_entry_chain = false;
+    let mut entry_target: Option<u32> = None;
+
+    for (si, &(s, len, op)) in spans.iter().enumerate() {
+        let ws = &code[s..s + len];
+        match op {
+            OP_CAPABILITY if len >= 2 => {
+                if ws[1] == CAP_INT64 {
+                    has_int64 = true;
+                } else if ws[1] == CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES {
+                    has_psb_cap = true;
+                }
+            }
+            OP_EXT_INST_IMPORT if len >= 3 => {
+                if decode_str(&ws[2..]) == "GLSL.std.450" {
+                    glsl_ext = Some(ws[1]);
+                }
+            }
+            OP_MEMORY_MODEL if len >= 3 => {
+                is_psb64_vk = ws[1] == ADDR_PHYSICAL_STORAGE_BUFFER64 && ws[2] == MEM_VULKAN;
+            }
+            OP_TYPE_BOOL if len == 2 => bool_ty = Some(ws[1]),
+            OP_TYPE_INT if len == 4 => {
+                if ws[2] == 32 && ws[3] == 0 {
+                    uint_ty = Some(ws[1]);
+                } else if ws[2] == 64 && ws[3] == 0 {
+                    ulong_ty = Some(ws[1]);
+                }
+            }
+            OP_TYPE_POINTER if len == 4 => {
+                if ws[2] == SC_STORAGE_BUFFER {
+                    sb_ptrs.insert(ws[1], ws[3]);
+                } else if ws[2] == SC_PHYSICAL_STORAGE_BUFFER && Some(ws[3]) == uint_ty {
+                    psb_uint_ptr_ty = Some(ws[1]);
+                }
+            }
+            OP_CONSTANT if len == 4 && Some(ws[1]) == uint_ty => {
+                u32_consts.insert(ws[2], ws[3]);
+                u32_const_by_val.entry(ws[3]).or_insert(ws[2]);
+            }
+            OP_CONSTANT if len == 5 && Some(ws[1]) == ulong_ty => {
+                let v = u64::from(ws[3]) | (u64::from(ws[4]) << 32);
+                u64_const_by_val.entry(v).or_insert(ws[2]);
+            }
+            OP_FUNCTION => {
+                if !saw_first_fn {
+                    saw_first_fn = true;
+                    in_first_fn = true;
+                    in_entry_chain = true;
+                }
+            }
+            OP_FUNCTION_END => {
+                in_first_fn = false;
+                in_entry_chain = false;
+            }
+            OP_LABEL if in_first_fn => {
+                if let Some(t) = entry_target.take() {
+                    in_entry_chain = ws[1] == t;
+                }
+            }
+            OP_BRANCH if in_entry_chain => {
+                entry_target = Some(ws[1]);
+            }
+            OP_BRANCH_CONDITIONAL | OP_SWITCH if in_entry_chain => {
+                in_entry_chain = false;
+                entry_target = None;
+            }
+            _ => {}
+        }
+
+        if matches!(
+            op,
+            OP_EXT_INST
+                | OP_IADD
+                | OP_BITWISE_OR
+                | OP_SHIFT_LEFT_LOGICAL
+                | OP_SHIFT_RIGHT_LOGICAL
+                | OP_ACCESS_CHAIN
+                | OP_LOAD
+        ) && len >= 3
+        {
+            defs.insert(ws[2], si);
+            if in_entry_chain {
+                entry_block_defs.insert(ws[2]);
+            }
+        } else if in_entry_chain && len >= 3 && op != OP_STORE && op != OP_LABEL && op != OP_DECORATE {
+            // Any other result-producing instruction in the entry chain (e.g. OpCompositeExtract).
+            if matches!(op, 81 | 124) {
+                defs.insert(ws[2], si);
+                entry_block_defs.insert(ws[2]);
+            }
+        }
+    }
+
+    let (Some(uint_ty), Some(glsl_ext)) = (uint_ty, glsl_ext) else {
+        return Stats::default();
+    };
+    if !has_psb_cap || !is_psb64_vk {
+        return Stats::default();
+    }
+
+    // Pass 2: match candidate `memory_flat` SSBO OpAccessChain instructions.
+    let mut cand_ssbos: HashMap<u32, FlatSsbo> = HashMap::new();
+    for &(s, len, op) in &spans {
+        if op != OP_ACCESS_CHAIN || len != 5 {
+            continue;
+        }
+        let ws = &code[s..s + len];
+        let (ptr_ty, ssbo_id, var_id, hidx_id) = (ws[1], ws[2], ws[3], ws[4]);
+        if !sb_ptrs.contains_key(&ptr_ty) {
+            continue;
+        }
+        // hidx = OpExtInst %uint %glsl UMin %slot %const_2097151
+        let Some(&h_si) = defs.get(&hidx_id) else { continue };
+        let h_ws = &code[spans[h_si].0..spans[h_si].0 + spans[h_si].1];
+        if spans[h_si].2 != OP_EXT_INST
+            || h_ws.len() != 7
+            || h_ws[3] != glsl_ext
+            || h_ws[4] != GLSL_UMIN
+            || u32_consts.get(&h_ws[6]) != Some(&HEAP_MAX)
+        {
+            continue;
+        }
+        let slot_id = h_ws[5];
+        // slot = OpIAdd %uint %mem_base %clamped (either order)
+        let Some(&sl_si) = defs.get(&slot_id) else { continue };
+        let sl_ws = &code[spans[sl_si].0..spans[sl_si].0 + spans[sl_si].1];
+        if spans[sl_si].2 != OP_IADD || sl_ws.len() != 5 {
+            continue;
+        }
+        let mut matched = None;
+        for (base_cand, clamp_cand) in [(sl_ws[3], sl_ws[4]), (sl_ws[4], sl_ws[3])] {
+            let Some(&c_si) = defs.get(&clamp_cand) else { continue };
+            let c_ws = &code[spans[c_si].0..spans[c_si].0 + spans[c_si].1];
+            if spans[c_si].2 != OP_EXT_INST
+                || c_ws.len() != 7
+                || c_ws[3] != glsl_ext
+                || c_ws[4] != GLSL_UMIN
+                || u32_consts.get(&c_ws[6]) != Some(&FLAT_VIEWS)
+            {
+                continue;
+            }
+            let slice_id = c_ws[5];
+            let Some(&or_si) = defs.get(&slice_id) else { continue };
+            let or_ws = &code[spans[or_si].0..spans[or_si].0 + spans[or_si].1];
+            if spans[or_si].2 != OP_BITWISE_OR || or_ws.len() != 5 {
+                continue;
+            }
+            let (a, b) = (or_ws[3], or_ws[4]);
+            let is_hi_lo = |x: u32, y: u32| -> bool {
+                let (Some(&xi), Some(&yi)) = (defs.get(&x), defs.get(&y)) else { return false };
+                let xw = &code[spans[xi].0..spans[xi].0 + spans[xi].1];
+                let yw = &code[spans[yi].0..spans[yi].0 + spans[yi].1];
+                spans[xi].2 == OP_SHIFT_LEFT_LOGICAL
+                    && xw.len() == 5
+                    && u32_consts.get(&xw[4]) == Some(&1)
+                    && spans[yi].2 == OP_SHIFT_RIGHT_LOGICAL
+                    && yw.len() == 5
+                    && u32_consts.get(&yw[4]) == Some(&31)
+            };
+            if is_hi_lo(a, b) || is_hi_lo(b, a) {
+                matched = Some((base_cand, slice_id));
+                break;
+            }
+        }
+        if let Some((mem_base_id, slice_id)) = matched {
+            cand_ssbos.insert(
+                ssbo_id,
+                FlatSsbo { ssbo_id, ssbo_ptr_ty: ptr_ty, var_id, hidx_id, slice_id, mem_base_id },
+            );
+        }
+    }
+
+    if cand_ssbos.is_empty() {
+        return Stats::default();
+    }
+
+    // Require one unique `mem_base_id` defined in `main`'s entry chain so the uniform `FlatBdaInfo`
+    // load dominates every rewritten access.
+    let mut mem_base_id = None;
+    for fs in cand_ssbos.values() {
+        match mem_base_id {
+            None => mem_base_id = Some(fs.mem_base_id),
+            Some(prev) if prev == fs.mem_base_id => {}
+            Some(_) => return Stats::default(),
+        }
+    }
+    let Some(mem_base_id) = mem_base_id else {
+        return Stats::default();
+    };
+    if !entry_block_defs.contains(&mem_base_id) {
+        return Stats::default();
+    }
+
+    // Pass 3: collect element OpAccessChains and verify every consumer of every candidate ssbo/elem
+    // in function bodies. Any ssbo with non-Load/Store users (e.g. OpAtomic*) is excluded.
+    let mut cand_elems: HashMap<u32, FlatElem> = HashMap::new();
+    let mut bad_ssbos: HashSet<u32> = HashSet::new();
+    let mut elem_has_load: HashSet<u32> = HashSet::new();
+    let mut elem_has_store: HashSet<u32> = HashSet::new();
+    let mut hidx_other_uses: HashSet<u32> = HashSet::new();
+    let hidx_candidates: HashSet<u32> = cand_ssbos.values().map(|f| f.hidx_id).collect();
+
+    // First collect all valid `elem = OpAccessChain %ptr_sb_uint %ssbo %const_0 %dw`.
+    let mut in_fn = false;
+    for &(s, len, op) in &spans {
+        if op == OP_FUNCTION {
+            in_fn = true;
+            continue;
+        }
+        if op == OP_FUNCTION_END {
+            in_fn = false;
+            continue;
+        }
+        if !in_fn {
+            continue;
+        }
+        let ws = &code[s..s + len];
+        if op == OP_ACCESS_CHAIN && len == 6 && cand_ssbos.contains_key(&ws[3]) {
+            if sb_ptrs.get(&ws[1]) == Some(&uint_ty) && u32_consts.get(&ws[4]) == Some(&0) {
+                cand_elems.insert(
+                    ws[2],
+                    FlatElem { ssbo_id: ws[3], elem_ptr_ty: ws[1], dw_id: ws[5] },
+                );
+            } else {
+                bad_ssbos.insert(ws[3]);
+            }
+            continue;
+        }
+        // Check if any instruction in a function body uses a candidate ssbo or hidx directly.
+        // Skip literal-only operand slots (OpExtInst opcode, OpLoad/OpStore memory-access masks,
+        // OpCompositeExtract/Insert/VectorShuffle literal indices, OpSwitch case literals).
+        let id_args: &[u32] = match op {
+            OP_STORE => &ws[1..3.min(len)],
+            OP_LOAD => &ws[3..4.min(len)],
+            OP_EXT_INST => &ws[5.min(len)..],
+            OP_BRANCH | OP_BRANCH_CONDITIONAL => &ws[1..2.min(len)],
+            OP_SWITCH => &ws[1..2.min(len)],
+            79 => &ws[3..5.min(len)], // OpVectorShuffle
+            81 => &ws[3..4.min(len)], // OpCompositeExtract
+            82 => &ws[3..5.min(len)], // OpCompositeInsert
+            _ => &ws[3.min(len)..],
+        };
+        for &arg in id_args {
+            if cand_ssbos.contains_key(&arg) {
+                bad_ssbos.insert(arg);
+            }
+            if hidx_candidates.contains(&arg) && !(op == OP_ACCESS_CHAIN && len == 5 && cand_ssbos.contains_key(&ws[2])) {
+                hidx_other_uses.insert(arg);
+            }
+        }
+    }
+
+    // Now scan all function-body uses of `cand_elems`.
+    in_fn = false;
+    for &(s, len, op) in &spans {
+        if op == OP_FUNCTION {
+            in_fn = true;
+            continue;
+        }
+        if op == OP_FUNCTION_END {
+            in_fn = false;
+            continue;
+        }
+        if !in_fn {
+            continue;
+        }
+        let ws = &code[s..s + len];
+        if op == OP_LOAD && len >= 4 && cand_elems.contains_key(&ws[3]) {
+            elem_has_load.insert(ws[3]);
+            continue;
+        }
+        if op == OP_STORE && len >= 3 && cand_elems.contains_key(&ws[1]) {
+            elem_has_store.insert(ws[1]);
+            if let Some(e) = cand_elems.get(&ws[2]) {
+                bad_ssbos.insert(e.ssbo_id);
+            }
+            continue;
+        }
+        let id_args: &[u32] = match op {
+            OP_STORE => &ws[1..3.min(len)],
+            OP_LOAD => &ws[3..4.min(len)],
+            OP_EXT_INST => &ws[5.min(len)..],
+            OP_BRANCH | OP_BRANCH_CONDITIONAL => &ws[1..2.min(len)],
+            OP_SWITCH => &ws[1..2.min(len)],
+            79 => &ws[3..5.min(len)],
+            81 => &ws[3..4.min(len)],
+            82 => &ws[3..5.min(len)],
+            _ => &ws[3.min(len)..],
+        };
+        for &arg in id_args {
+            if let Some(e) = cand_elems.get(&arg) {
+                bad_ssbos.insert(e.ssbo_id);
+            }
+        }
+    }
+
+    // Require every matched elem to have at least one Load or Store user.
+    let mut ssbo_has_elem: HashSet<u32> = HashSet::new();
+    for (&eid, elem) in &cand_elems {
+        let l = elem_has_load.contains(&eid);
+        let st = elem_has_store.contains(&eid);
+        if !l && !st {
+            bad_ssbos.insert(elem.ssbo_id);
+        } else {
+            ssbo_has_elem.insert(elem.ssbo_id);
+        }
+    }
+
+    cand_ssbos.retain(|id, _| !bad_ssbos.contains(id) && ssbo_has_elem.contains(id));
+    if cand_ssbos.is_empty() {
+        return Stats::default();
+    }
+    cand_elems.retain(|_, e| cand_ssbos.contains_key(&e.ssbo_id));
+    if cand_elems.is_empty() {
+        return Stats::default();
+    }
+
+    // Pick a deterministic `(var_id, ssbo_ptr_ty, elem_ptr_ty)` from the first matched ssbo/elem
+    // for loading `FlatBdaInfo` at `mem_base + FLAT_BDA_INFO`.
+    let first_elem = cand_elems.values().copied().min_by_key(|e| e.ssbo_id).unwrap();
+    let info_ssbo = cand_ssbos[&first_elem.ssbo_id];
+    let info_elem_ptr_ty = first_elem.elem_ptr_ty;
+
+    // ID allocator starting from the module's current bound.
+    let mut next_id = code[3];
+
+    // Prepare new global types/constants to insert right before the first `OpFunction`.
+    let mut globals_add: Vec<u32> = Vec::new();
+    let bool_ty = match bool_ty {
+        Some(id) => id,
+        None => {
+            let id = next_id;
+            next_id += 1;
+            push_inst(&mut globals_add, OP_TYPE_BOOL, &[id]);
+            id
+        }
+    };
+    let ulong_ty = match ulong_ty {
+        Some(id) => id,
+        None => {
+            let id = next_id;
+            next_id += 1;
+            push_inst(&mut globals_add, OP_TYPE_INT, &[id, 64, 0]);
+            id
+        }
+    };
+    let psb_uint_ptr_ty = match psb_uint_ptr_ty {
+        Some(id) => id,
+        None => {
+            let id = next_id;
+            next_id += 1;
+            push_inst(&mut globals_add, OP_TYPE_POINTER, &[id, SC_PHYSICAL_STORAGE_BUFFER, uint_ty]);
+            id
+        }
+    };
+
+    let get_u32 = |v: u32, buf: &mut Vec<u32>, next_id: &mut u32, map: &mut HashMap<u32, u32>| -> u32 {
+        if let Some(&id) = map.get(&v) {
+            return id;
+        }
+        let id = *next_id;
+        *next_id += 1;
+        push_inst(buf, OP_CONSTANT, &[uint_ty, id, v]);
+        map.insert(v, id);
+        id
+    };
+    let get_u64 = |v: u64, buf: &mut Vec<u32>, next_id: &mut u32, map: &mut HashMap<u64, u32>| -> u32 {
+        if let Some(&id) = map.get(&v) {
+            return id;
+        }
+        let id = *next_id;
+        *next_id += 1;
+        push_inst(buf, OP_CONSTANT, &[ulong_ty, id, v as u32, (v >> 32) as u32]);
+        map.insert(v, id);
+        id
+    };
+
+    let c_u0 = get_u32(0, &mut globals_add, &mut next_id, &mut u32_const_by_val);
+    let c_u1 = get_u32(1, &mut globals_add, &mut next_id, &mut u32_const_by_val);
+    let c_u2 = get_u32(2, &mut globals_add, &mut next_id, &mut u32_const_by_val);
+    let c_u3 = get_u32(3, &mut globals_add, &mut next_id, &mut u32_const_by_val);
+    let c_flat_views = get_u32(FLAT_VIEWS, &mut globals_add, &mut next_id, &mut u32_const_by_val);
+    let c_bda_slot = get_u32(FLAT_BDA_INFO, &mut globals_add, &mut next_id, &mut u32_const_by_val);
+    let c_heap_max = get_u32(HEAP_MAX, &mut globals_add, &mut next_id, &mut u32_const_by_val);
+    let c_ul2 = get_u64(2, &mut globals_add, &mut next_id, &mut u64_const_by_val);
+    let c_ul31 = get_u64(31, &mut globals_add, &mut next_id, &mut u64_const_by_val);
+    let c_ul32 = get_u64(32, &mut globals_add, &mut next_id, &mut u64_const_by_val);
+
+    let mut alloc = || {
+        let id = next_id;
+        next_id += 1;
+        id
+    };
+
+    // Pre-allocate IDs for the hoisted `FlatBdaInfo` load (`window_da`, `null_slice_da`) and
+    // per-ssbo bounds-selected `slice_base`.
+    let win_da_id = alloc();
+    let null_da_id = alloc();
+    let mut slice_base_of: HashMap<u32, u32> = HashMap::with_capacity(cand_ssbos.len());
+    for &sid in cand_ssbos.keys() {
+        slice_base_of.insert(sid, alloc());
+    }
+
+    // Drop `NonUniform` on rewritten ssbos, elems, and single-use hidxs; drop OpName/OpDecorate on
+    // removed ssbo IDs so `spirv-val` sees zero dangling decoration targets.
+    let mut drop_nonu: HashSet<u32> = HashSet::new();
+    for fs in cand_ssbos.values() {
+        drop_nonu.insert(fs.ssbo_id);
+        if !hidx_other_uses.contains(&fs.hidx_id) {
+            drop_nonu.insert(fs.hidx_id);
+        }
+    }
+    for &eid in cand_elems.keys() {
+        drop_nonu.insert(eid);
+    }
+
+    // Pass 4: emit rewritten SPIR-V.
+    let mut out: Vec<u32> = Vec::with_capacity(code.len() + cand_elems.len() * 32 + 96);
+    out.extend_from_slice(&code[..5]);
+
+    let mut inserted_int64 = has_int64;
+    let mut inserted_globals = false;
+    let mut inserted_info_load = false;
+    let mut stats = Stats { ssbos_rewritten: cand_ssbos.len(), ..Stats::default() };
+
+    let emit_u64_pair = |out: &mut Vec<u32>,
+                         alloc: &mut dyn FnMut() -> u32,
+                         info_ssbo_id: u32,
+                         c_lo: u32,
+                         c_hi: u32,
+                         dst_id: u32| {
+        let p_lo = alloc();
+        let v_lo = alloc();
+        let p_hi = alloc();
+        let v_hi = alloc();
+        let lo64 = alloc();
+        let hi64 = alloc();
+        let hi_sh = alloc();
+        push_inst(out, OP_ACCESS_CHAIN, &[info_elem_ptr_ty, p_lo, info_ssbo_id, c_u0, c_lo]);
+        push_inst(out, OP_LOAD, &[uint_ty, v_lo, p_lo]);
+        push_inst(out, OP_ACCESS_CHAIN, &[info_elem_ptr_ty, p_hi, info_ssbo_id, c_u0, c_hi]);
+        push_inst(out, OP_LOAD, &[uint_ty, v_hi, p_hi]);
+        push_inst(out, OP_UCONVERT, &[ulong_ty, lo64, v_lo]);
+        push_inst(out, OP_UCONVERT, &[ulong_ty, hi64, v_hi]);
+        push_inst(out, OP_SHIFT_LEFT_LOGICAL, &[ulong_ty, hi_sh, hi64, c_ul32]);
+        push_inst(out, OP_BITWISE_OR, &[ulong_ty, dst_id, lo64, hi_sh]);
+    };
+
+    let mem_base_si = defs[&mem_base_id];
+    for (si, &(s, len, op)) in spans.iter().enumerate() {
+        let ws = &code[s..s + len];
+
+        // Insert OpCapability Int64 right after existing capabilities if absent.
+        if !inserted_int64 && op != OP_CAPABILITY {
+            push_inst(&mut out, OP_CAPABILITY, &[CAP_INT64]);
+            inserted_int64 = true;
+        }
+        // Insert new types & constants right before the first OpFunction.
+        if !inserted_globals && op == OP_FUNCTION {
+            out.extend_from_slice(&globals_add);
+            inserted_globals = true;
+        }
+        // Drop OpName / OpDecorate targeting removed flat_ssbo IDs, and NonUniform on rewritten IDs.
+        if op == OP_NAME && len >= 2 && cand_ssbos.contains_key(&ws[1]) {
+            continue;
+        }
+        if op == OP_DECORATE && len >= 3 {
+            if cand_ssbos.contains_key(&ws[1]) {
+                continue;
+            }
+            if ws[2] == DEC_NON_UNIFORM && drop_nonu.contains(&ws[1]) {
+                continue;
+            }
+        }
+
+        // Replace flat_ssbo OpAccessChain once per slice with bounds-selected `sbase`:
+        // `in_win ? (win_da + (u64(slice) << 31)) : null_slice_da`.
+        if op == OP_ACCESS_CHAIN && len == 5 && cand_ssbos.contains_key(&ws[2]) {
+            let fs = cand_ssbos[&ws[2]];
+            let in_win = alloc();
+            let sl64 = alloc();
+            let sl_off = alloc();
+            let w_base = alloc();
+            let sbase = slice_base_of[&fs.ssbo_id];
+            push_inst(&mut out, OP_ULESS_THAN, &[bool_ty, in_win, fs.slice_id, c_flat_views]);
+            push_inst(&mut out, OP_UCONVERT, &[ulong_ty, sl64, fs.slice_id]);
+            push_inst(&mut out, OP_SHIFT_LEFT_LOGICAL, &[ulong_ty, sl_off, sl64, c_ul31]);
+            push_inst(&mut out, OP_IADD, &[ulong_ty, w_base, win_da_id, sl_off]);
+            push_inst(&mut out, OP_SELECT, &[ulong_ty, sbase, in_win, w_base, null_da_id]);
+            continue;
+        }
+
+        // Replace elem OpAccessChain with purely linear PhysicalStorageBuffer pointer
+        // (`sbase + (u64(dw) << 2)`) so RADV auto-coalesces adjacent loads into `dwordx4`.
+        if op == OP_ACCESS_CHAIN && len == 6 && cand_elems.contains_key(&ws[2]) {
+            let eid = ws[2];
+            let elem = cand_elems[&eid];
+            let sbase = slice_base_of[&elem.ssbo_id];
+            let dw64 = alloc();
+            let bo = alloc();
+            let addr = alloc();
+            push_inst(&mut out, OP_UCONVERT, &[ulong_ty, dw64, elem.dw_id]);
+            push_inst(&mut out, OP_SHIFT_LEFT_LOGICAL, &[ulong_ty, bo, dw64, c_ul2]);
+            push_inst(&mut out, OP_IADD, &[ulong_ty, addr, sbase, bo]);
+            push_inst(&mut out, OP_CONVERT_UTOPTR, &[psb_uint_ptr_ty, eid, addr]);
+            continue;
+        }
+
+        // Add `Aligned 4` to rewritten OpLoad / OpStore instructions (required for PhysicalStorageBuffer).
+        if op == OP_LOAD && len >= 4 && cand_elems.contains_key(&ws[3]) {
+            stats.loads_rewritten += 1;
+            emit_with_aligned4(&mut out, ws, 4);
+            continue;
+        }
+        if op == OP_STORE && len >= 3 && cand_elems.contains_key(&ws[1]) {
+            stats.stores_rewritten += 1;
+            emit_with_aligned4(&mut out, ws, 3);
+            continue;
+        }
+
+        // Copy instruction as-is.
+        out.extend_from_slice(ws);
+
+        // Immediately after `%mem_base`'s defining instruction in `main`'s entry block, emit the
+        // single uniform `FlatBdaInfo` load from `mem_base + FLAT_BDA_INFO`.
+        if si == mem_base_si && !inserted_info_load {
+            inserted_info_load = true;
+            let info_slot = alloc();
+            let info_idx = alloc();
+            let info_ssbo_id = alloc();
+            push_inst(&mut out, OP_IADD, &[uint_ty, info_slot, mem_base_id, c_bda_slot]);
+            push_inst(&mut out, OP_EXT_INST, &[uint_ty, info_idx, glsl_ext, GLSL_UMIN, info_slot, c_heap_max]);
+            push_inst(&mut out, OP_ACCESS_CHAIN, &[info_ssbo.ssbo_ptr_ty, info_ssbo_id, info_ssbo.var_id, info_idx]);
+            emit_u64_pair(&mut out, &mut alloc, info_ssbo_id, c_u0, c_u1, win_da_id);
+            emit_u64_pair(&mut out, &mut alloc, info_ssbo_id, c_u2, c_u3, null_da_id);
+        }
+    }
+
+    out[3] = next_id;
+    *code = Cow::Owned(out);
+    stats
+}
+
+/// Emits an `OpLoad` (`fixed_words = 4`) or `OpStore` (`fixed_words = 3`) with `Aligned 4`
+/// inserted in SPIR-V 3.26 bit order (right after the `MemoryAccess` mask, before any scope IDs).
+fn emit_with_aligned4(out: &mut Vec<u32>, ws: &[u32], fixed_words: usize) {
+    let op = ws[0] & 0xffff;
+    if ws.len() == fixed_words {
+        let mut ops = Vec::with_capacity(fixed_words + 1);
+        ops.extend_from_slice(&ws[1..]);
+        ops.push(MEM_ACCESS_ALIGNED);
+        ops.push(4);
+        push_inst(out, op, &ops);
+    } else if ws[fixed_words] & MEM_ACCESS_ALIGNED != 0 {
+        out.extend_from_slice(ws);
+    } else {
+        let mut ops = Vec::with_capacity(ws.len());
+        ops.extend_from_slice(&ws[1..fixed_words]);
+        ops.push(ws[fixed_words] | MEM_ACCESS_ALIGNED);
+        ops.push(4);
+        ops.extend_from_slice(&ws[fixed_words + 1..]);
+        push_inst(out, op, &ops);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn inst(op: u32, operands: &[u32]) -> Vec<u32> {
+        let mut v = vec![((operands.len() as u32 + 1) << 16) | op];
+        v.extend_from_slice(operands);
+        v
+    }
+
+    fn encode_str(s: &str) -> Vec<u32> {
+        let mut bytes = s.as_bytes().to_vec();
+        bytes.push(0);
+        while !bytes.len().is_multiple_of(4) {
+            bytes.push(0);
+        }
+        bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect()
+    }
+
+    /// Builds a minimal synthetic SPIR-V module matching `dxil-spirv`'s `memory_flat` lowering
+    /// (including `MakePointerVisible | NonPrivatePointer` on load and `MakePointerAvailable |
+    /// NonPrivatePointer` on store) and verifies that `apply` rewrites both, preserves coherent
+    /// flags for `coherent::device_scope`, and removes `NonUniform`.
+    #[test]
+    fn rewrites_flat_load_and_store_and_preserves_coherent_flags() {
+        let mut words: Vec<u32> = vec![0x0723_0203, 0x0001_0500, 0, 100, 0];
+        let mut add = |op: u32, ops: &[u32]| words.extend(inst(op, ops));
+
+        // Capabilities & memory model (no Int64 yet — tests Int64 insertion too).
+        add(OP_CAPABILITY, &[1]); // Shader
+        add(OP_CAPABILITY, &[CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES]);
+        let mut ext_ops = vec![10];
+        ext_ops.extend(encode_str("GLSL.std.450"));
+        add(OP_EXT_INST_IMPORT, &ext_ops);
+        add(OP_MEMORY_MODEL, &[ADDR_PHYSICAL_STORAGE_BUFFER64, MEM_VULKAN]);
+
+        // Decorations: NonUniform on hidx (45), ssbo (46), elem_load (47), elem_store (48).
+        for id in [45, 46, 47, 48] {
+            add(OP_DECORATE, &[id, DEC_NON_UNIFORM]);
+        }
+
+        // Types & constants.
+        add(OP_TYPE_INT, &[1, 32, 0]); // %1 = uint
+        add(29, &[2, 1]); // %2 = runtimearr uint
+        add(30, &[3, 2]); // %3 = struct { runtimearr uint }
+        add(OP_TYPE_POINTER, &[4, SC_STORAGE_BUFFER, 3]); // %4 = ptr SB SSBO
+        add(OP_TYPE_POINTER, &[5, SC_STORAGE_BUFFER, 1]); // %5 = ptr SB uint
+        add(OP_CONSTANT, &[1, 20, 0]);
+        add(OP_CONSTANT, &[1, 21, 1]);
+        add(OP_CONSTANT, &[1, 22, 31]);
+        add(OP_CONSTANT, &[1, 23, FLAT_VIEWS]); // 64
+        add(OP_CONSTANT, &[1, 24, HEAP_MAX]); // 2097151
+        add(OP_CONSTANT, &[1, 25, 5]); // scope = QueueFamily
+
+        // Function body.
+        add(OP_FUNCTION, &[90, 91, 0, 92]);
+        add(OP_LABEL, &[30]);
+        add(OP_LOAD, &[1, 31, 93]); // %31 = mem_base (in entry block)
+        add(OP_LOAD, &[1, 32, 94]); // %32 = lo
+        add(OP_LOAD, &[1, 33, 95]); // %33 = hi
+        add(OP_SHIFT_LEFT_LOGICAL, &[1, 40, 33, 21]); // hi << 1
+        add(OP_SHIFT_RIGHT_LOGICAL, &[1, 41, 32, 22]); // lo >> 31
+        add(OP_BITWISE_OR, &[1, 42, 40, 41]); // slice
+        add(OP_EXT_INST, &[1, 43, 10, GLSL_UMIN, 42, 23]); // clamped = UMin(slice, 64)
+        add(OP_IADD, &[1, 44, 31, 43]); // slot = mem_base + clamped
+        add(OP_EXT_INST, &[1, 45, 10, GLSL_UMIN, 44, 24]); // hidx = UMin(slot, 2097151)
+        add(OP_ACCESS_CHAIN, &[4, 46, 96, 45]); // ssbo = var[hidx]
+        add(OP_ACCESS_CHAIN, &[5, 47, 46, 20, 32]); // elem_load
+        add(OP_LOAD, &[1, 50, 47, 0x30, 25]); // MakePointerVisible | NonPrivatePointer %25
+        add(OP_ACCESS_CHAIN, &[5, 48, 46, 20, 32]); // elem_store
+        add(OP_STORE, &[48, 50, 0x28, 25]); // MakePointerAvailable | NonPrivatePointer %25
+        add(253, &[]); // OpReturn
+        add(OP_FUNCTION_END, &[]);
+
+        let mut cow = Cow::Owned(words);
+        let st = apply(&mut cow);
+        assert_eq!(st, Stats { ssbos_rewritten: 1, loads_rewritten: 1, stores_rewritten: 1 });
+
+        // Running coherent::device_scope afterwards must still mark the BDA load Volatile (0x1).
+        let marked = crate::spv_pass::coherent::device_scope(&mut cow);
+        assert_eq!(marked, 1, "coherent::device_scope must still mark BDA load Volatile");
+
+        // Scan output: verify Int64 inserted, NonUniform dropped, Aligned 4 before scope ID.
+        let mut saw_int64 = false;
+        let mut saw_nonu = false;
+        let mut saw_aligned_coherent_load = false;
+        let mut saw_aligned_coherent_store = false;
+        let mut i = 5;
+        while i < cow.len() {
+            let op = cow[i] & 0xffff;
+            let len = (cow[i] >> 16) as usize;
+            let ws = &cow[i..i + len];
+            if op == OP_CAPABILITY && ws[1] == CAP_INT64 {
+                saw_int64 = true;
+            }
+            if op == OP_DECORATE && ws[2] == DEC_NON_UNIFORM {
+                saw_nonu = true;
+            }
+            if op == OP_LOAD && ws[2] == 50 {
+                // Volatile (0x1) | Aligned (0x2) | MakePointerVisible (0x10) | NonPrivatePointer (0x20) = 0x33
+                assert_eq!(ws, &[((7u32 << 16) | OP_LOAD), 1, 50, 47, 0x33, 4, 25]);
+                saw_aligned_coherent_load = true;
+            }
+            if op == OP_STORE && ws[1] == 48 {
+                // Aligned (0x2) | MakePointerAvailable (0x8) | NonPrivatePointer (0x20) = 0x2a
+                assert_eq!(ws, &[((6u32 << 16) | OP_STORE), 48, 50, 0x2a, 4, 25]);
+                saw_aligned_coherent_store = true;
+            }
+            i += len;
+        }
+        assert!(saw_int64);
+        assert!(!saw_nonu);
+        assert!(saw_aligned_coherent_load);
+        assert!(saw_aligned_coherent_store);
+    }
+
+    /// An SSBO whose element pointer is used by an atomic op must be left untouched.
+    #[test]
+    fn skips_ssbo_with_atomic_user() {
+        let mut words: Vec<u32> = vec![0x0723_0203, 0x0001_0500, 0, 100, 0];
+        let mut add = |op: u32, ops: &[u32]| words.extend(inst(op, ops));
+        add(OP_CAPABILITY, &[CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES]);
+        let mut ext_ops = vec![10];
+        ext_ops.extend(encode_str("GLSL.std.450"));
+        add(OP_EXT_INST_IMPORT, &ext_ops);
+        add(OP_MEMORY_MODEL, &[ADDR_PHYSICAL_STORAGE_BUFFER64, MEM_VULKAN]);
+        add(OP_TYPE_INT, &[1, 32, 0]);
+        add(OP_TYPE_POINTER, &[4, SC_STORAGE_BUFFER, 3]);
+        add(OP_TYPE_POINTER, &[5, SC_STORAGE_BUFFER, 1]);
+        add(OP_CONSTANT, &[1, 20, 0]);
+        add(OP_CONSTANT, &[1, 21, 1]);
+        add(OP_CONSTANT, &[1, 22, 31]);
+        add(OP_CONSTANT, &[1, 23, FLAT_VIEWS]);
+        add(OP_CONSTANT, &[1, 24, HEAP_MAX]);
+        add(OP_FUNCTION, &[90, 91, 0, 92]);
+        add(OP_LABEL, &[30]);
+        add(OP_LOAD, &[1, 31, 93]);
+        add(OP_LOAD, &[1, 32, 94]);
+        add(OP_LOAD, &[1, 33, 95]);
+        add(OP_SHIFT_LEFT_LOGICAL, &[1, 40, 33, 21]);
+        add(OP_SHIFT_RIGHT_LOGICAL, &[1, 41, 32, 22]);
+        add(OP_BITWISE_OR, &[1, 42, 40, 41]);
+        add(OP_EXT_INST, &[1, 43, 10, GLSL_UMIN, 42, 23]);
+        add(OP_IADD, &[1, 44, 31, 43]);
+        add(OP_EXT_INST, &[1, 45, 10, GLSL_UMIN, 44, 24]);
+        add(OP_ACCESS_CHAIN, &[4, 46, 96, 45]);
+        add(OP_ACCESS_CHAIN, &[5, 47, 46, 20, 32]);
+        add(234, &[1, 50, 47, 20, 20, 21]); // OpAtomicIAdd
+        add(253, &[]);
+        add(OP_FUNCTION_END, &[]);
+
+        let before = words.clone();
+        let mut cow = Cow::Owned(words);
+        let st = apply(&mut cow);
+        assert_eq!(st, Stats::default());
+        assert_eq!(&*cow, &before);
+    }
+
+    /// Validates a complete SPIR-V 1.6 / Vulkan 1.3 compute shader before and after `flatbda::apply`
+    /// + `coherent::device_scope` through `spirv-val --target-env vulkan1.3`.
+    #[test]
+    fn flatbda_compute_module_passes_spirv_val() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let mut m = vec![0x0723_0203, 0x0001_0600, 0, 120, 0];
+        let mut add = |op: u32, ops: &[u32]| m.extend(inst(op, ops));
+
+        add(OP_CAPABILITY, &[1]); // Shader
+        add(OP_CAPABILITY, &[5301]); // ShaderNonUniform
+        add(OP_CAPABILITY, &[5302]); // RuntimeDescriptorArray
+        add(OP_CAPABILITY, &[5305]); // StorageBufferArrayNonUniformIndexing
+        add(OP_CAPABILITY, &[5345]); // VulkanMemoryModel
+        add(OP_CAPABILITY, &[CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES]);
+        let mut ext_ops = vec![10];
+        ext_ops.extend(encode_str("GLSL.std.450"));
+        add(OP_EXT_INST_IMPORT, &ext_ops);
+        add(OP_MEMORY_MODEL, &[ADDR_PHYSICAL_STORAGE_BUFFER64, MEM_VULKAN]);
+
+        let mut ep = vec![5, 1]; // GLCompute, %main
+        ep.extend(encode_str("main"));
+        ep.push(14); // %heap
+        ep.push(15); // %pc
+        add(15, &ep); // OpEntryPoint
+        add(16, &[1, 17, 1, 1, 1]); // OpExecutionMode LocalSize 1 1 1
+
+        // Decorations
+        add(OP_DECORATE, &[5, 6, 4]); // ArrayStride 4 on runtimearr uint
+        add(OP_DECORATE, &[6, 2]); // Block on SSBO struct
+        add(72, &[6, 0, 35, 0]); // MemberDecorate SSBO 0 Offset 0
+        add(OP_DECORATE, &[14, 34, 0]); // DescriptorSet 0
+        add(OP_DECORATE, &[14, 33, 4]); // Binding 4
+        add(OP_DECORATE, &[11, 2]); // Block on PC struct
+        add(72, &[11, 0, 35, 0]); // MemberDecorate PC 0 Offset 0
+        add(72, &[11, 1, 35, 4]); // MemberDecorate PC 1 Offset 4
+        add(72, &[11, 2, 35, 8]); // MemberDecorate PC 2 Offset 8
+        for id in [45, 46, 47, 48] {
+            add(OP_DECORATE, &[id, DEC_NON_UNIFORM]);
+        }
+
+        // Types & constants
+        add(19, &[2]); // %2 = void
+        add(33, &[3, 2]); // %3 = fn () -> void
+        add(OP_TYPE_INT, &[4, 32, 0]); // %4 = uint
+        add(29, &[5, 4]); // %5 = runtimearr uint
+        add(30, &[6, 5]); // %6 = struct { runtimearr uint }
+        add(29, &[7, 6]); // %7 = runtimearr SSBO
+        add(OP_TYPE_POINTER, &[8, SC_STORAGE_BUFFER, 7]); // ptr SB runtimearr SSBO
+        add(OP_TYPE_POINTER, &[9, SC_STORAGE_BUFFER, 6]); // ptr SB SSBO
+        add(OP_TYPE_POINTER, &[16, SC_STORAGE_BUFFER, 4]); // ptr SB uint
+        add(30, &[11, 4, 4, 4]); // %11 = struct { uint, uint, uint } (PushConstant)
+        add(OP_TYPE_POINTER, &[12, 9, 11]); // ptr PushConstant struct
+        add(OP_TYPE_POINTER, &[13, 9, 4]); // ptr PushConstant uint
+        add(OP_CONSTANT, &[4, 20, 0]);
+        add(OP_CONSTANT, &[4, 21, 1]);
+        add(OP_CONSTANT, &[4, 22, 2]);
+        add(OP_CONSTANT, &[4, 26, 31]);
+        add(OP_CONSTANT, &[4, 23, FLAT_VIEWS]);
+        add(OP_CONSTANT, &[4, 24, HEAP_MAX]);
+        add(OP_CONSTANT, &[4, 25, 5]); // QueueFamily scope
+        add(59, &[8, 14, SC_STORAGE_BUFFER]); // %14 = heap
+        add(59, &[12, 15, 9]); // %15 = pc
+
+        // Function body
+        add(OP_FUNCTION, &[2, 1, 0, 3]);
+        add(OP_LABEL, &[30]);
+        add(OP_ACCESS_CHAIN, &[13, 60, 15, 20]);
+        add(OP_LOAD, &[4, 31, 60]); // mem_base
+        add(OP_ACCESS_CHAIN, &[13, 61, 15, 21]);
+        add(OP_LOAD, &[4, 32, 61]); // lo
+        add(OP_ACCESS_CHAIN, &[13, 62, 15, 22]);
+        add(OP_LOAD, &[4, 33, 62]); // hi
+        add(OP_SHIFT_LEFT_LOGICAL, &[4, 40, 33, 21]);
+        add(OP_SHIFT_RIGHT_LOGICAL, &[4, 41, 32, 26]);
+        add(OP_BITWISE_OR, &[4, 42, 40, 41]);
+        add(OP_EXT_INST, &[4, 43, 10, GLSL_UMIN, 42, 23]);
+        add(OP_IADD, &[4, 44, 31, 43]);
+        add(OP_EXT_INST, &[4, 45, 10, GLSL_UMIN, 44, 24]);
+        add(OP_ACCESS_CHAIN, &[9, 46, 14, 45]);
+        add(OP_ACCESS_CHAIN, &[16, 47, 46, 20, 32]);
+        add(OP_LOAD, &[4, 50, 47, 0x30, 25]);
+        add(OP_ACCESS_CHAIN, &[16, 48, 46, 20, 32]);
+        add(OP_STORE, &[48, 50, 0x28, 25]);
+        add(253, &[]);
+        add(OP_FUNCTION_END, &[]);
+
+        let validate = |words: &[u32]| {
+            let strict = std::env::var("VKB_STRICT").is_ok_and(|v| v == "1");
+            let mut child = match Command::new("spirv-val")
+                .args(["--target-env", "vulkan1.3", "-"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+            {
+                Ok(c) => c,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && !strict => return,
+                Err(e) => panic!("failed to spawn spirv-val: {e}"),
+            };
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            child.stdin.take().unwrap().write_all(&bytes).unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "spirv-val failed:\n{}", String::from_utf8_lossy(&out.stderr));
+        };
+
+        validate(&m);
+        let mut cow = Cow::Borrowed(&m[..]);
+        let st = apply(&mut cow);
+        assert_eq!(st, Stats { ssbos_rewritten: 1, loads_rewritten: 1, stores_rewritten: 1 });
+        assert_eq!(crate::spv_pass::coherent::device_scope(&mut cow), 1);
+        validate(&cow);
+    }
+}
