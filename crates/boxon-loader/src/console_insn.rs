@@ -558,29 +558,20 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             ];
             *regs[r as usize & 15] = cpu;
         }
-        // the low quadword changes; the high one is zeroed, as a Zen 5 does
-        ConsoleOnly::Extrq { dst, src, len, idx } => {
+        // INVARIANT (#271): one reference for SSE4a, `sse4a_thunk::apply`, shared with the live
+        // trap path (`crash::emulate_amd_only`) and every patched-site thunk: only the
+        // destination's low quadword changes, its high quadword is kept (AMD leaves it undefined;
+        // see `docs/wiki/unknowns.md` #271 for the Zen 5 observation).
+        ConsoleOnly::Extrq { .. } | ConsoleOnly::Insertq { .. } => {
             // SAFETY: the context's XMM registers (CONTEXT_FLOATING_POINT is captured for exceptions).
             let x = unsafe { &mut ctx.Anonymous.FltSave.XmmRegisters };
-            let (len, idx) = match src {
-                Some(s) => {
-                    let c = x[s as usize & 15].Low;
-                    (c as u8, (c >> 8) as u8)
-                }
-                None => (len, idx),
-            };
-            let d = &mut x[dst as usize & 15];
-            d.Low = decode::extrq(d.Low, len, idx);
-            d.High = 0;
-        }
-        ConsoleOnly::Insertq { dst, src, reg, len, idx } => {
-            // SAFETY: as above.
-            let x = unsafe { &mut ctx.Anonymous.FltSave.XmmRegisters };
-            let s = x[src as usize & 15];
-            let (len, idx) = if reg { (s.High as u8, (s.High >> 8) as u8) } else { (len, idx) };
-            let d = &mut x[dst as usize & 15];
-            d.Low = decode::insertq(d.Low, s.Low, len, idx);
-            d.High = 0;
+            let mut regs: [crate::sse4a_thunk::Xmm; 16] =
+                std::array::from_fn(|i| [x[i].Low, x[i].High as u64]);
+            crate::sse4a_thunk::apply(what, &mut regs);
+            for (r, v) in x.iter_mut().zip(regs) {
+                r.Low = v[0];
+                r.High = v[1] as i64;
+            }
         }
     }
     ctx.Rip += len as u64;
@@ -601,6 +592,47 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // INVARIANT (#271): this path computes SSE4a exactly as the live trap path and the thunks do
+    // (`sse4a_thunk::apply`): the destination's high quadword is kept, not zeroed.
+    #[test]
+    fn sse4a_is_emulated_as_the_live_trap_path_does() {
+        use windows_sys::Win32::System::Diagnostics::Debug::M128A;
+        // insertq xmm0, xmm1, length 16, index 16; extrq xmm0, length 8, index 20 (int3 after).
+        for code in [
+            [0xf2, 0x0f, 0x78, 0xc1, 0x10, 0x10],
+            [0x66, 0x0f, 0x78, 0xc0, 0x08, 0x14],
+        ] {
+            let mut bytes = [0xcc_u8; 16];
+            bytes[..6].copy_from_slice(&code);
+            // SAFETY: a zeroed CONTEXT is valid.
+            let mut ctx: CONTEXT = unsafe { std::mem::zeroed() };
+            ctx.Rip = bytes.as_ptr() as u64;
+            let start: [crate::sse4a_thunk::Xmm; 16] =
+                std::array::from_fn(|i| [0x1111_2222_3333_4444 ^ i as u64, 0x5555 + i as u64]);
+            // SAFETY: as above.
+            let x = unsafe { &mut ctx.Anonymous.FltSave.XmmRegisters };
+            for (r, v) in x.iter_mut().zip(start) {
+                *r = M128A {
+                    Low: v[0],
+                    High: v[1] as i64,
+                };
+            }
+            // SAFETY: `ctx` describes a fault at `bytes`, which are readable.
+            assert_eq!(unsafe { emulate(&mut ctx) }, CONTINUE_EXECUTION);
+            assert_eq!(ctx.Rip, bytes.as_ptr() as u64 + 6);
+            let mut want = start;
+            let (what, _) = decode::decode(&code).unwrap();
+            assert!(crate::sse4a_thunk::apply(what, &mut want));
+            // SAFETY: as above.
+            let got: Vec<[u64; 2]> = unsafe { ctx.Anonymous.FltSave.XmmRegisters }
+                .iter()
+                .map(|r| [r.Low, r.High as u64])
+                .collect();
+            assert_eq!(got, want, "{code:02x?}");
+            assert_eq!(got[0][1], 0x5555, "the high quadword is kept");
+        }
+    }
 
     #[test]
     fn wait_instructions_are_replaced_inside_sixteen_aligned_bytes() {
