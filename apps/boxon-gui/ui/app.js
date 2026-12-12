@@ -1469,7 +1469,7 @@ function renderControllersPanel() {
           <span class="muted" style="font-size:12px;">${prompt && prompt.published ? `Last run: ${esc(prompt.style)} (slot 1: ${esc(prompt.slot0)})` : "Not published yet"}</span>
         </div>
 
-        <div class="form-label">Player LEDs ${hintTip("DualSense, DualShock 4 / 3 and Switch Pro player lights show the pad's slot, as the console does. Xbox 360 pads light their own ring.")}</div>
+        <div class="form-label">Player LEDs ${hintTip("DualSense, DualShock 3 and Switch Pro / Joy-Con (Bluetooth) player lights show the pad's slot, as the console does. The DualShock 4 has no player lights; Xbox 360 pads light their own ring.")}</div>
         <div class="segmented">
           ${cv.player_leds
             .map((p) => `<button class="seg-btn ${(s.player_leds || "slot") === p ? "active" : ""}" data-ctl-leds="${p}" type="button">${p === "slot" ? "Show slot" : "Off"}</button>`)
