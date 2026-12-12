@@ -40,6 +40,14 @@
 //! run (`docs/wiki/unknowns.md`, `#219`); `BOXON_XDSP_IR_LAYOUT=time` reads
 //! the IR as plain taps instead, for that discriminating test.
 //!
+//! The IR layout evidence (U-TBD(#219)): [`probe`] logs, once per distinct
+//! convolution descriptor, an `audio DSP impulse response summary` line (IR
+//! size and channel split, first and last floats, peak, energy, partition
+//! energy envelopes and the zero-pad leak that tells a spectrum from taps),
+//! and once per reason a `convolution guard` line for everything that keeps
+//! a stream from convolving (refused activation, no IR, floats zeroed, a cut
+//! partition, bypass). One live run's log judges the layout.
+//!
 //! `BOXON_XDSP=bypass` (the launcher's Custom "Hardware Convolution Reverb:
 //! Bypass (Dry)") makes convolution streams output silence with the same
 //! ticket completion and no IR decode or per-block work; the default (and
@@ -49,6 +57,7 @@
 
 pub mod conv;
 pub mod fft;
+pub mod probe;
 #[cfg(test)]
 mod tests;
 
@@ -320,19 +329,35 @@ fn engine(desc: &StreamDesc, settings: Settings) -> Result<Engine, HRESULT> {
             inverse,
         ))));
     }
+    let desc_key = probe::Desc {
+        kind,
+        options,
+        frames,
+        channels,
+        ir_floats,
+    };
     if settings.mode == Mode::Bypass {
+        probe::log_guard(
+            "BOXON_XDSP=bypass",
+            "convolution streams output silence with the usual ticket completion",
+            &format!("first stream: {desc_key:?}, IR not decoded"),
+        );
         return Ok(Engine::Convolution(None));
     }
     if ir_floats > MAX_IR_FLOATS {
+        probe::log_guard(
+            "ir_floats over MAX_IR_FLOATS",
+            "activation refused (E_OUTOFMEMORY)",
+            &format!("ir_floats {ir_floats} > {MAX_IR_FLOATS}; {desc_key:?}"),
+        );
         return Err(E_OUTOFMEMORY);
     }
     let floats: &[f32] = if ir.is_null() || ir_floats == 0 {
-        if ir_floats != 0 {
-            tracing::warn!(
-                ir_floats,
-                "audio DSP stream without an IR: its reverb is silence"
-            );
-        }
+        probe::log_guard(
+            "no IR",
+            "the stream's reverb is silence",
+            &format!("ir null: {}, {desc_key:?}", ir.is_null()),
+        );
         &[]
     } else {
         // SAFETY: the title's IR of `ir_floats` floats, read during activation.
@@ -343,8 +368,27 @@ fn engine(desc: &StreamDesc, settings: Settings) -> Result<Engine, HRESULT> {
     } else {
         1
     } as usize;
+    // The one-time evidence line for this descriptor (U-TBD(#219)): decided before the scan, so a
+    // repeated descriptor costs a lookup.
+    if !floats.is_empty() && probe::wants_summary(desc_key) {
+        let s = probe::summarize(floats, ir_channels, frames as usize);
+        tracing::info!(
+            "audio DSP impulse response summary (U-TBD(#219)): {}",
+            probe::line(desc_key, settings.layout, SAMPLE_RATE, &s)
+        );
+        for (reason, outcome) in probe::summary_guards(&s, settings.layout, frames as usize) {
+            probe::log_guard(reason, &outcome, &format!("{desc_key:?}"));
+        }
+    }
     let fft = RealFft::new(2 * frames as usize);
-    let ir = Ir::decode(&fft, settings.layout, floats, ir_channels).map_err(|_| E_OUTOFMEMORY)?;
+    let ir = Ir::decode(&fft, settings.layout, floats, ir_channels).map_err(|_| {
+        probe::log_guard(
+            "IR decode out of memory",
+            "activation refused (E_OUTOFMEMORY)",
+            &format!("{desc_key:?}"),
+        );
+        E_OUTOFMEMORY
+    })?;
     let partitions = ir.partitions();
     tracing::info!(
         partitions,
