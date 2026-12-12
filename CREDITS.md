@@ -40,6 +40,12 @@ Several core Boxon designs draw architectural inspiration from documentation and
   - GPU/VRAM-aware launcher presets, upscaler configuration workflows, and diagnostic ergonomics inspiring [apps/boxon-gui](apps/boxon-gui).
 - **XCL (`github.com/ivall/xcl`) & Bathyal** (`GPL-2.0-only`, design notes only)
   - Pairing two 32-lane waves through groupshared memory (`LDS`) to emulate console Wave64 semantics on Wave32 GPUs, as well as accounting for non-consecutive 3D thread-ID wave formation on NVIDIA hardware. Documented in [docs/wave64-on-wave32.md](docs/wave64-on-wave32.md).
+- **Controller calibration (`#297`)** — design references only, no code copied:
+  - **SDL3** (`zlib`): the Switch Pro stick-calibration handling Boxon's HID path matches so both backends feel the same — full deflection at 0.7 of the factory range, the fallbacks for unset `0xFFF` values, the user block taking precedence over the factory block when its magic is present, and reading the pad in full-report mode for calibrated 12-bit sticks ([switch_hid.rs](crates/boxon-hle/src/modules/switch_hid.rs)).
+  - **Dolphin** (`GPL-2.0-or-later`, design only): the gate-shape (circle / square / octagon) and capture-centre / capture-range calibration flow of its controller dialog ([calibrate.rs](crates/boxon-core/src/controller/calibrate.rs), the launcher's Controllers panel).
+  - **jstest-gtk / `jscal`** (design only): per-axis centre and range correction as a piecewise-linear map.
+  - **Switch controller reverse-engineering notes (community documentation)**: the subcommand / SPI-read report layout, the factory (`0x603D`) and user (`0x8010`) stick-calibration addresses and 9-byte blob layouts, and the full-report (`0x30`) button and stick packing, used as published facts.
+  - **Linux `hid-nintendo` / `hid-playstation`** (`GPL-2.0-only`): consulted as a reference for the same facts only; no code copied or adapted.
 - **Xenia & RPCS3**
   - The external, repository-free, fail-open TOML title configuration and patch profile architecture (`crates/boxon-game`), modeled on Xenia `.patch.toml` and RPCS3 `patch.yml` conventions ([lib.rs](crates/boxon-game/src/lib.rs), [profile.rs](crates/boxon-game/src/profile.rs)).
 
