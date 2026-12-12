@@ -214,8 +214,8 @@ const FATAL: [i32; 6] = [
 /// line at `rax`; `monitorx`/`mwaitx` (`0f 01 fa`/`fb`) are wait hints, so
 /// a spin loop around them works with mwaitx as a yield; SSE4a's
 /// `extrq`/`insertq` change the saved XMM registers (`sse4a_patch::on_trap`,
-/// which also patches a hot site to a native thunk when `BOXON_PATCH_SSE4A`
-/// asks, #271).
+/// which also patches a hot site to a native thunk, by default (`auto`)
+/// on a CPU without SSE4a and unless `BOXON_PATCH_SSE4A=0`, #271).
 unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
     // SAFETY: the system passes valid exception pointers; the faulting
     // instruction's bytes are readable, as the CPU just fetched them.

@@ -1,9 +1,11 @@
 //! The Windows half of #271: hot SSE4a `extrq` / `insertq` sites patched to jump into native
 //! thunks ([`crate::sse4a_thunk`] makes the code and decides what may be patched).
 //!
-//! **Switch.** `BOXON_PATCH_SSE4A=<n>`: a site is patched at its `n`-th trap. Unset or `0`: never
-//! (every execution traps and is emulated, as before); never on a CPU with SSE4a, which does not
-//! trap. The trap path stays the correctness fallback: a site that cannot be patched safely
+//! **Switch.** `BOXON_PATCH_SSE4A`: unset or `auto` patches a site at its
+//! [`t::AUTO_THRESHOLD`]-th trap when the CPU lacks SSE4a (every Intel CPU), and does nothing on
+//! a CPU with SSE4a, which never traps. `0` forces it off (every execution traps and is
+//! emulated); `1` or `<n>` forces it on at the `n`-th trap (A/B, debugging); never on a CPU with
+//! SSE4a. The trap path stays the correctness fallback: a site that cannot be patched safely
 //! keeps trapping, and a thread that fetched a site's old bytes still traps and is emulated.
 //!
 //! **Ownership.** Process-wide, never freed (a patched site jumps into them for the life of the
@@ -93,7 +95,8 @@ fn has_sse4a() -> bool {
     __cpuid(0x8000_0000).eax >= 0x8000_0001 && __cpuid(0x8000_0001).ecx & 1 << 6 != 0
 }
 
-/// The trap count at which a site is patched (0: never), from `BOXON_PATCH_SSE4A`.
+/// The trap count at which a site is patched (0: never), from `BOXON_PATCH_SSE4A` (unset:
+/// `auto`, see the module docs and [`t::threshold_from`]).
 fn threshold() -> u32 {
     static ON: OnceLock<u32> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -105,11 +108,13 @@ fn threshold() -> u32 {
                 threshold = n,
                 "BOXON_PATCH_SSE4A: hot extrq/insertq sites become native thunks (#271)"
             );
-        } else if value.is_some_and(|v| v.trim() != "0") {
+        } else if value.as_deref().is_some_and(|v| v.trim() != "0") {
             tracing::info!(
                 sse4a,
                 "BOXON_PATCH_SSE4A set but off (the CPU has SSE4a, or not a number)"
             );
+        } else if value.is_none() && sse4a {
+            tracing::debug!("BOXON_PATCH_SSE4A auto: the CPU has SSE4a, nothing traps (#271)");
         }
         n
     })

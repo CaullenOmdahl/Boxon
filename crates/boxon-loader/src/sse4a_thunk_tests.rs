@@ -404,16 +404,27 @@ fn an_arena_is_placed_where_one_table_alone_holds_it() {
 
 #[test]
 fn the_threshold_comes_from_the_switch_and_is_never_on_with_sse4a() {
-    assert_eq!(threshold_from(None, false), 0);
+    // INVARIANT (#271): unset is `auto`: on without SSE4a, a no-op with it.
+    assert_eq!(threshold_from(None, false), AUTO_THRESHOLD, "Intel: auto is on");
+    assert_eq!(threshold_from(None, true), 0, "AMD: auto is a no-op");
+    assert_eq!(threshold_from(Some("auto"), false), AUTO_THRESHOLD);
+    assert_eq!(threshold_from(Some(" Auto "), false), AUTO_THRESHOLD);
+    assert_eq!(threshold_from(Some("auto"), true), 0);
+    // `0` forces it off everywhere.
     assert_eq!(threshold_from(Some("0"), false), 0);
+    assert_eq!(threshold_from(Some("0"), true), 0);
+    // `1` and an explicit threshold force it on (without SSE4a).
+    assert_eq!(threshold_from(Some("1"), false), 1);
     assert_eq!(threshold_from(Some("64"), false), 64);
     assert_eq!(threshold_from(Some(" 3 "), false), 3);
+    // A typo is off, never a silent patch.
     assert_eq!(threshold_from(Some("on"), false), 0);
     assert_eq!(
         threshold_from(Some("64"), true),
         0,
         "an AMD CPU never traps: nothing to patch"
     );
+    assert_eq!(threshold_from(Some("1"), true), 0);
 }
 
 #[test]

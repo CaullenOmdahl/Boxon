@@ -6,7 +6,7 @@
 //! Intel CPUs lack SSE4a, so every execution raises `#UD` (`STATUS_ILLEGAL_INSTRUCTION`), and the
 //! vectored handler (`crash::emulate_amd_only`) emulates it: a round trip through the kernel and
 //! every vectored handler per instruction. A site that traps often enough (a per-site count
-//! reaching `BOXON_PATCH_SSE4A`) is rewritten once to `jmp thunk`, and the thunk computes the
+//! reaching the `BOXON_PATCH_SSE4A` threshold, `auto` by default on a CPU without SSE4a) is rewritten once to `jmp thunk`, and the thunk computes the
 //! same result with SSE2 and jumps back. (The idea follows MiniXS #577's immediate-`insertq`
 //! patching; this is an independent implementation covering all four forms.)
 //!
@@ -524,13 +524,28 @@ pub(crate) fn past_prolog(site: usize, base: usize, begin: u32, prolog: u8) -> b
         .is_some_and(|off| off >= usize::from(prolog))
 }
 
-/// The trap count at which a site is patched: `BOXON_PATCH_SSE4A`'s value (unset, `0` or not a
-/// number: never), and never on a CPU with SSE4a (it does not trap there at all).
+/// The trap count at which a site is patched when `BOXON_PATCH_SSE4A` is unset (or `auto`) on a
+/// CPU without SSE4a: hot enough that a one-off site is never patched, low enough that a hot
+/// one stops trapping within microseconds.
+pub(crate) const AUTO_THRESHOLD: u32 = 64;
+
+/// The trap count at which a site is patched, from `BOXON_PATCH_SSE4A`'s value.
+///
+/// INVARIANT (#271): unset (or `auto`) is **on** with [`AUTO_THRESHOLD`] when the CPU lacks
+/// SSE4a (every Intel CPU traps `extrq` / `insertq` on each execution; emulating each trap is
+/// the cost this removes), and a strict no-op on a CPU with SSE4a (it does not trap there at
+/// all, so nothing is ever patched, whatever the value). `0` forces it off; a number `n >= 1`
+/// forces it on at the `n`-th trap (A/B and debugging). Anything else is off (a typo must not
+/// silently patch code).
 pub(crate) fn threshold_from(value: Option<&str>, has_sse4a: bool) -> u32 {
     if has_sse4a {
         return 0;
     }
-    value.and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+    match value.map(str::trim) {
+        None => AUTO_THRESHOLD,
+        Some(v) if v.eq_ignore_ascii_case("auto") => AUTO_THRESHOLD,
+        Some(v) => v.parse().unwrap_or(0),
+    }
 }
 
 /// [`Site::state`] values.
