@@ -391,16 +391,32 @@ fn find_boxon_proton(searched: &mut Vec<PathBuf>) -> Option<PathBuf> {
 }
 
 fn find_umem_so(boxon_bin: &Path) -> Option<PathBuf> {
-    if let Some(env_so) = std::env::var_os("BOXON_UMEM_SO").filter(|v| !v.is_empty()) {
+    find_unix_lib(
+        boxon_bin.parent().as_slice(),
+        "BOXON_UMEM_SO",
+        "libvkback_unix.so",
+    )
+}
+
+/// Boxon's SDL3 input library (`#296`, `libboxon_input_unix.so`), searched like
+/// `libvkback_unix.so` and also next to it (`near`: the runtime binary's and the vkback
+/// library's directories). The run loads it only under Wine; what it picks is
+/// `BOXON_INPUT_BACKEND` and whether SDL3 starts.
+pub(crate) fn find_input_so(near: &[&Path]) -> Option<PathBuf> {
+    find_unix_lib(near, "BOXON_INPUT_SO", "libboxon_input_unix.so")
+}
+
+/// A Boxon unix library `file`: `env_var` when it names a file, else in the directories `near`,
+/// `BOXON_BIN_DIR`, the install directory under the cache, the Wine cargo target and the system
+/// library directories, in that order.
+fn find_unix_lib(near: &[&Path], env_var: &str, file: &str) -> Option<PathBuf> {
+    if let Some(env_so) = std::env::var_os(env_var).filter(|v| !v.is_empty()) {
         let p = PathBuf::from(env_so);
         if p.is_file() {
             return Some(p);
         }
     }
-    let mut dirs = Vec::new();
-    if let Some(parent) = boxon_bin.parent() {
-        dirs.push(parent.to_path_buf());
-    }
+    let mut dirs: Vec<PathBuf> = near.iter().map(|d| d.to_path_buf()).collect();
     if let Some(bin_dir) = std::env::var_os("BOXON_BIN_DIR").filter(|v| !v.is_empty()) {
         dirs.push(PathBuf::from(bin_dir));
     }
@@ -414,13 +430,9 @@ fn find_umem_so(boxon_bin: &Path) -> Option<PathBuf> {
     }
     #[cfg(unix)]
     push_unix_system_lib_dirs(&mut dirs);
-    for dir in dirs {
-        let cand = dir.join("libvkback_unix.so");
-        if cand.is_file() {
-            return Some(cand);
-        }
-    }
-    None
+    dirs.into_iter()
+        .map(|dir| dir.join(file))
+        .find(|cand| cand.is_file())
 }
 
 fn find_vk_store(boxon_bin: &Path) -> Option<PathBuf> {
@@ -1185,6 +1197,19 @@ impl LaunchPlan {
             }
             if let Some(ref umem_so) = runtime.umem_so {
                 env.push(("BOXON_UMEM_SO".to_owned(), umem_so.display().to_string()));
+            }
+            // INVARIANT (#296): the SDL3 input library the run loads under Wine is the one next to
+            // the runtime the launcher found, the same file `tools/run-env.sh` exports for CLI runs
+            // (Rule 10). Without it `BOXON_INPUT_BACKEND=auto` reads pads through Wine's HID path.
+            let near: Vec<&Path> = [
+                runtime.boxon_bin.parent(),
+                runtime.umem_so.as_deref().and_then(Path::parent),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            if let Some(input_so) = find_input_so(&near) {
+                env.push(("BOXON_INPUT_SO".to_owned(), input_so.display().to_string()));
             }
         }
 
@@ -2841,5 +2866,20 @@ INVALID_LINE
             ""
         )
         .is_some());
+    }
+
+    /// `#296`: the input library is found next to the runtime or the vkback library first.
+    #[test]
+    fn the_input_library_is_found_next_to_the_runtime() {
+        if std::env::var_os("BOXON_INPUT_SO").is_some() {
+            return; // an explicit path wins by design
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let so = tmp.path().join("libboxon_input_unix.so");
+        std::fs::write(&so, b"").unwrap();
+        assert_eq!(
+            find_input_so(&[Path::new("/nonexistent"), tmp.path()]),
+            Some(so)
+        );
     }
 }

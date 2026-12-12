@@ -1336,7 +1336,10 @@ async function refreshControllerDevices() {
   state.ctl.detecting = true;
   render();
   try {
-    state.ctl.detect = await invoke("controllers_detect", { mappingDb: ctlSettings().mapping_db || "" });
+    state.ctl.detect = await invoke("controllers_detect", {
+      mappingDb: ctlSettings().mapping_db || "",
+      inputBackend: ctlSettings().input_backend || "auto",
+    });
   } catch (e) {
     addToast("fault", "Controller detection:", e);
   } finally {
@@ -1504,6 +1507,16 @@ function renderControllersPanel() {
             .join("")}
         </div>
 
+        <div class="form-label">Input backend ${hintTip("How a run under Wine or Proton reads pads (#296). Auto: Boxon's SDL3 library when it and SDL3 are installed (impulse triggers, paddles, adaptive triggers, hot-plug, one owner per pad), else Wine's HID / XInput path. Native is Windows' own path (and Windows.Gaming.Input impulse triggers) on Windows; under Wine it means HID. The run's log says what it picked and why.")}</div>
+        <div class="form-row">
+          <div class="segmented">
+            ${(cv.input_backends || [])
+              .map((b) => `<button class="seg-btn ${(s.input_backend || "auto") === b ? "active" : ""}" data-ctl-backend="${b}" type="button">${{ auto: "Auto", unixlib: "SDL3 library", hid: "Wine HID", native: "Native" }[b] || esc(b)}</button>`)
+              .join("")}
+          </div>
+          <span class="muted" style="font-size:12px;">${cv.input_backend ? `A run here would use: ${esc({ unixlib: "SDL3 library", hid: "Wine HID / XInput", native: "native Windows" }[cv.input_backend] || cv.input_backend)}` : ""}</span>
+        </div>
+
         <div class="form-label">Nintendo buttons ${hintTip("Off (console behaviour): the bottom face button is A on every pad. On: Switch pads are read by their labels, so the button marked A (on the right) is A.")}</div>
         <label class="form-row" style="cursor:pointer;"><input id="chk-ctl-nintendo" type="checkbox" ${s.nintendo_labels ? "checked" : ""}><span>Read Switch pads by label</span></label>
 
@@ -1602,6 +1615,13 @@ function bindControllerHandlers(root) {
   });
   root.querySelectorAll("[data-ctl-leds]").forEach((btn) => {
     btn.onclick = () => setAndSave(() => (s.player_leds = btn.dataset.ctlLeds));
+  });
+  root.querySelectorAll("[data-ctl-backend]").forEach((btn) => {
+    btn.onclick = () => {
+      setAndSave(() => (s.input_backend = btn.dataset.ctlBackend));
+      // What each detected pad gets depends on the backend (`Family::support`).
+      if (state.ctl.detect) refreshControllerDevices();
+    };
   });
   const chk = root.querySelector("#chk-ctl-nintendo");
   if (chk) chk.onchange = () => setAndSave(() => (s.nintendo_labels = chk.checked));
