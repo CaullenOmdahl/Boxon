@@ -316,7 +316,9 @@ impl Action {
         }
     }
 
-    fn index(self) -> usize {
+    /// Index in [`Action::ALL`]; also the bit an action holds in
+    /// `controller::PadOutput::actions` (`#284`).
+    pub fn index(self) -> usize {
         Action::ALL
             .iter()
             .position(|&a| a == self)

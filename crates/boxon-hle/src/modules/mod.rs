@@ -14,12 +14,13 @@ pub mod apu;
 pub mod audio;
 pub mod display;
 pub mod dsp;
-#[cfg(windows)]
-pub mod dualsense;
 pub mod dualsense_output;
 #[cfg(windows)]
 pub mod files;
 pub mod gameinput;
+pub mod hid_reports;
+#[cfg(windows)]
+pub mod hidpad;
 pub mod kernel;
 #[cfg(windows)]
 pub mod lifecycle;
@@ -27,10 +28,12 @@ pub mod lifecycle;
 pub mod media;
 #[cfg(windows)]
 pub mod net;
+pub mod pad_map;
 pub mod party;
 pub mod speech;
 pub mod storage;
 pub mod vk_hle;
+pub mod wgi_triggers;
 pub mod xasync;
 pub mod xg;
 pub mod xgame;
@@ -51,17 +54,49 @@ use crate::HleModule;
 /// Safe to call more than once.
 pub fn before_process_end() {
     // INVARIANT (#222): a pad keeps its motors and trigger resistance after
-    // its handle closes, so every exit path releases it here.
+    // its handle closes, so every exit path releases it here. Since #284
+    // that is every HID pad's output, not only the DualSense's, and every
+    // Xbox pad's impulse trigger motors (`wgi_triggers`, native Windows).
     #[cfg(windows)]
-    dualsense::output().shutdown();
+    {
+        for output in hidpad::outputs() {
+            output.shutdown();
+        }
+        for output in wgi_triggers::outputs() {
+            output.shutdown();
+        }
+    }
     boxon_gpu_vk::unixgate::close();
 }
 
-/// For a crash the process may not get past: stops controller motors and
-/// trigger resistance without waiting on any lock.
+/// For a crash the process may not get past: stops controller motors,
+/// trigger resistance and impulse triggers without waiting on any lock.
 pub fn quiet_controllers() {
     #[cfg(windows)]
-    dualsense::output().quiet_now();
+    {
+        for output in hidpad::outputs() {
+            output.quiet_now();
+        }
+        for output in wgi_triggers::outputs() {
+            output.quiet_now();
+        }
+    }
+}
+
+/// Installs (once) a panic hook that quiets every controller output before
+/// the previous hook runs; the first output writer to start calls it.
+#[cfg(windows)]
+pub(crate) fn quiet_controllers_on_panic() {
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            // INVARIANT (#222): a panic never leaves a pad vibrating; since
+            // #284 that covers the impulse trigger motors too.
+            quiet_controllers();
+            previous(info);
+        }));
+    });
 }
 
 pub(crate) fn all() -> Vec<HleModule> {

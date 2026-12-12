@@ -3,6 +3,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use boxon_core::controller::ControllerSettings;
 use boxon_core::key_bindings::{Bindings, Layout, Overrides};
 use serde::{Deserialize, Serialize};
 
@@ -61,28 +62,40 @@ pub struct GlobalConfig {
     /// Custom may turn it off. Written to `overlay.conf` and `VKB_QUAD_SAMPLE_FADES`.
     pub quad_sample_fades: bool,
     /// Controller trigger haptics (#222): `strong`, `medium`, `weak` or `off`. A DualSense plays the
-    /// title's trigger levels as adaptive-trigger resistance at this strength; `off` leaves its triggers
-    /// free and folds the cues into the grip motors (and into XInput's high-frequency motor on other
-    /// pads). Medium is what the locked Series S/X profiles require. Exported as `BOXON_DS_TRIGGER_STRENGTH`.
+    /// title's trigger levels as adaptive-trigger resistance at this strength, and on native Windows
+    /// an Xbox One / Series / Elite pad on its impulse trigger motors (#284, `wgi_triggers`; not under
+    /// Wine); `off` leaves the triggers still and folds the cues into the grip motors (and into
+    /// XInput's high-frequency motor on other pads). Medium is what the locked Series S/X profiles
+    /// require. Exported as `BOXON_DS_TRIGGER_STRENGTH`.
     pub trigger_haptics: String,
-    /// DualSense lightbar (#222): `dynamic` (the runtime's own blue), `off`, or a fixed `blue`, `red`,
-    /// `green`, `white` or `purple`. Dynamic is what the locked profiles require. Exported as `BOXON_DS_LIGHTBAR`.
+    /// Controller lightbar (#222; since #284 every pad with one: DualSense, DualShock 4): `dynamic`
+    /// (the runtime's own blue), `off`, or a fixed `blue`, `red`, `green`, `white` or `purple`. Dynamic is
+    /// what the locked profiles require. Exported as `BOXON_DS_LIGHTBAR`.
     pub controller_lightbar: String,
     /// Present scaling filter (#216): `scale` (linear-light area / Catmull-Rom, the console-authentic
     /// default the Series S/X profiles lock) or `blit` (bilinear). Written to `overlay.conf`
     /// `present_filter`, read by vkback at every present (also settable live from F10, Renderer).
     pub present_filter: String,
+    /// Rumble gain in dB on every pad's motors (#284), `-30` to `6`, `0` unchanged. Exported as
+    /// `BOXON_HAPTICS_GAIN_DB`, which `dualsense_output::Haptics` reads for HID and XInput rumble alike.
+    pub rumble_gain_db: f32,
     /// Keyboard layout (`auto`, `qwerty`, `azerty`, `qwertz`, #274): picks the
     /// keycap labels and which physical keys the *mnemonic* defaults (X, Y, left
     /// trigger) use; the positional defaults (WASD, IJKL, ...) and everything
     /// the user rebound never move. `auto` is the host's layout.
     pub key_layout: String,
     /// Stand-in gamepad key bindings the user chose, by physical scancode
-    /// (#274). Absent actions follow the layout's default keys. Last field: TOML
-    /// writes tables after plain values. Read leniently: see
+    /// (#274). Absent actions follow the layout's default keys. A table: TOML
+    /// writes tables after plain values, so these stay last. Read leniently: see
     /// [`deserialize_key_bindings`].
     #[serde(deserialize_with = "deserialize_key_bindings")]
     pub key_bindings: Overrides,
+    /// Physical controllers (#284): remap profiles, dead zones, Nintendo labels, player LEDs,
+    /// prompt style and the user's mapping file. Exported by `ControllerSettings::to_env`, which
+    /// `boxon-hle` `pad_map::settings` reads with `ControllerSettings::from_vars`. Read
+    /// leniently: see [`deserialize_controller`].
+    #[serde(deserialize_with = "deserialize_controller")]
+    pub controller: ControllerSettings,
 }
 
 impl Default for GlobalConfig {
@@ -125,8 +138,10 @@ impl Default for GlobalConfig {
             trigger_haptics: "medium".to_owned(),
             controller_lightbar: "dynamic".to_owned(),
             present_filter: "scale".to_owned(),
+            rumble_gain_db: 0.0,
             key_layout: "auto".to_owned(),
             key_bindings: Overrides::new(),
+            controller: ControllerSettings::default(),
         }
     }
 }
@@ -145,6 +160,14 @@ impl GlobalConfig {
         Bindings::resolve(&self.key_bindings, setting)
             .bindings
             .to_env_spec(setting)
+    }
+
+    /// Every load/save normalization: key bindings as scancodes (#274), controller settings in
+    /// their canonical form and the rumble gain in range (#284). Idempotent.
+    pub fn migrate(&mut self) {
+        self.migrate_key_bindings();
+        self.controller = self.controller.normalized();
+        self.rumble_gain_db = normalize_rumble_gain(self.rumble_gain_db);
     }
 
     /// Rewrites `key_bindings` as plain scancodes, resolving legacy label-based
@@ -248,6 +271,13 @@ pub struct EffectiveConfig {
     pub present_filter: String,
     /// Global-only: `BOXON_KEY_BINDINGS` for the run (#274), empty for the defaults.
     pub key_bindings_env: String,
+    /// Global-only: the controller variables for the run (#284, `ControllerSettings::to_env`).
+    pub controller_env: Vec<(&'static str, String)>,
+    /// Global-only: rumble gain in dB (#284), exported as `BOXON_HAPTICS_GAIN_DB`.
+    pub rumble_gain_db: f32,
+    /// Where the runtime publishes the resolved prompt style (`BOXON_PROMPT_STYLE_FILE`, #284);
+    /// set by the launcher to a file in its config directory, empty for none.
+    pub prompt_style_file: String,
     pub monitor_size: Option<(u32, u32)>,
 }
 
@@ -302,6 +332,9 @@ impl EffectiveConfig {
                 .to_owned(),
             present_filter: normalize_present_filter(&global.present_filter).to_owned(),
             key_bindings_env: global.key_bindings_env(),
+            controller_env: global.controller.to_env(),
+            rumble_gain_db: normalize_rumble_gain(global.rumble_gain_db),
+            prompt_style_file: String::new(),
             monitor_size: None,
         }
     }
@@ -405,6 +438,15 @@ pub fn normalize_controller_lightbar(raw: &str) -> &'static str {
         "white" => "white",
         "purple" => "purple",
         _ => "dynamic",
+    }
+}
+
+/// The rumble gain in dB the runtime accepts (`-30` to `6`); anything else is `0`, unchanged.
+pub fn normalize_rumble_gain(db: f32) -> f32 {
+    if db.is_finite() {
+        db.clamp(-30.0, 6.0)
+    } else {
+        0.0
     }
 }
 
@@ -525,6 +567,53 @@ where
         .collect())
 }
 
+/// Reads `[controller]` without ever failing the whole file (#284).
+///
+/// INVARIANT (#284): as for `[key_bindings]` (#274), `backend::get_bootstrap`
+/// loads the config with `unwrap_or_default()`, so one value
+/// `ControllerSettings` cannot hold (`player_leds = "blink"`,
+/// `deadzone = "x"`, a remap entry that is not a string) would otherwise
+/// reset every launcher setting. Each field that does not read keeps its
+/// default, a remap entry that is not a string is dropped (unknown ids are
+/// reported by `ControllerSettings::notes` and dropped by `normalized`), and
+/// a `controller` that is not a table is ignored.
+fn deserialize_controller<'de, D>(
+    deserializer: D,
+) -> std::result::Result<ControllerSettings, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let Ok(toml::Value::Table(table)) = toml::Value::deserialize(deserializer) else {
+        return Ok(ControllerSettings::default());
+    };
+    let mut usable = toml::Table::new();
+    for (key, mut value) in table {
+        if key == "profiles"
+            && let toml::Value::Table(profiles) = &mut value
+        {
+            profiles.retain(|_, profile| profile.is_table());
+            for (_, profile) in profiles.iter_mut() {
+                if let toml::Value::Table(parts) = profile {
+                    parts.retain(|_, part| part.is_table());
+                    for (_, part) in parts.iter_mut() {
+                        if let toml::Value::Table(entries) = part {
+                            entries.retain(|_, v| v.is_str());
+                        }
+                    }
+                }
+            }
+        }
+        let one = toml::Table::from_iter([(key.clone(), value.clone())]);
+        if toml::Value::Table(one)
+            .try_into::<ControllerSettings>()
+            .is_ok()
+        {
+            usable.insert(key, value);
+        }
+    }
+    Ok(toml::Value::Table(usable).try_into().unwrap_or_default())
+}
+
 fn default_vulkan_backend() -> String {
     "vulkan".to_owned()
 }
@@ -553,7 +642,7 @@ pub fn load_global_config(path: &Path) -> Result<GlobalConfig> {
         Ok(text) => {
             let mut cfg: GlobalConfig = toml::from_str(&text)
                 .with_context(|| format!("parsing global config {}", path.display()))?;
-            cfg.migrate_key_bindings();
+            cfg.migrate();
             Ok(cfg)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(GlobalConfig::default()),
@@ -971,6 +1060,97 @@ mod tests {
         let old: GlobalConfig = toml::from_str(toml).unwrap();
         assert_eq!(old.trigger_haptics, "medium");
         assert_eq!(old.controller_lightbar, "dynamic");
+    }
+
+    /// #284: a config written by the #222 / #274 launchers (haptics, lightbar, scancode and legacy
+    /// key bindings, no `[controller]` table, no rumble gain) loads unchanged with controller defaults,
+    /// and a saved controller table round-trips through TOML in canonical form.
+    #[test]
+    fn configs_from_before_284_migrate_and_controller_settings_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("boxon-gui.toml");
+        std::fs::write(
+            &path,
+            "trigger_haptics = \"weak\"\ncontroller_lightbar = \"red\"\nkey_layout = \"azerty\"\n\
+             [key_bindings]\na = [57]\nx = [\"M\"]\n",
+        )
+        .unwrap();
+        let mut cfg = load_global_config(&path).unwrap();
+        assert_eq!(
+            (
+                cfg.trigger_haptics.as_str(),
+                cfg.controller_lightbar.as_str()
+            ),
+            ("weak", "red")
+        );
+        assert_eq!(cfg.controller, ControllerSettings::default());
+        assert_eq!(cfg.rumble_gain_db, 0.0);
+        assert_eq!(cfg.key_bindings_env(), "layout=azerty;a=39;x=27");
+        let eff = EffectiveConfig::resolve(&cfg, None);
+        assert_eq!(eff.controller_env, ControllerSettings::default().to_env());
+
+        cfg.rumble_gain_db = -99.0;
+        cfg.controller.bind("all", "paddle1", "a").unwrap();
+        cfg.controller.bind("switch_pro", "misc1", "view").unwrap();
+        cfg.controller.nintendo_labels = true;
+        cfg.controller.deadzone = 0.15;
+        cfg.controller.prompt_style = boxon_core::controller::PromptStyle::Nintendo;
+        cfg.controller.mapping_db = "/home/u/pads.txt".to_owned();
+        cfg.migrate();
+        assert_eq!(cfg.rumble_gain_db, -30.0);
+        save_global_config(&path, &cfg).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("[controller.profiles.all.buttons]"), "{text}");
+        let back = load_global_config(&path).unwrap();
+        assert_eq!(back, cfg);
+        // A hand-edited unknown profile is dropped on load.
+        std::fs::write(
+            &path,
+            format!("{text}\n[controller.profiles.wii.buttons]\na = \"b\"\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            load_global_config(&path).unwrap().controller,
+            cfg.controller
+        );
+    }
+
+    /// #284: a bad `[controller]` value keeps that field's default and never resets the other
+    /// launcher settings (the same rule as `[key_bindings]`, #274).
+    #[test]
+    fn a_bad_controller_value_never_resets_the_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("boxon-gui.toml");
+        std::fs::write(
+            &path,
+            "fps_limit = 30\n\
+             [controller]\nplayer_leds = \"blink\"\ndeadzone = \"x\"\nnintendo_labels = true\n\
+             prompt_style = \"playstation\"\nmapping_db = 7\n\
+             [controller.profiles.all.buttons]\na = 3\nb = \"a\"\n\
+             [controller.profiles.dualsense]\nbuttons = \"touchpad\"\n",
+        )
+        .unwrap();
+        let cfg = load_global_config(&path).unwrap();
+        assert_eq!(cfg.fps_limit, 30);
+        let c = &cfg.controller;
+        assert_eq!(c.player_leds, ControllerSettings::default().player_leds);
+        assert_eq!(c.deadzone, 0.0);
+        assert!(c.nintendo_labels);
+        assert_eq!(
+            c.prompt_style,
+            boxon_core::controller::PromptStyle::PlayStation
+        );
+        assert_eq!(c.mapping_db, "");
+        assert_eq!(c.profiles.len(), 1);
+        assert_eq!(c.profiles["all"].buttons.len(), 1);
+        assert_eq!(c.profiles["all"].buttons["b"], "a");
+
+        std::fs::write(&path, "fps_limit = 30\ncontroller = 5\n").unwrap();
+        let cfg = load_global_config(&path).unwrap();
+        assert_eq!(
+            (cfg.fps_limit, cfg.controller),
+            (30, ControllerSettings::default())
+        );
     }
 
     /// #222: what the launcher exports is what `dualsense_output` parses.

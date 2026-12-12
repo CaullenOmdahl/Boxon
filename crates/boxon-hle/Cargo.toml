@@ -42,14 +42,10 @@ windows-sys = { workspace = true, features = [
     "Win32_UI_Input_XboxController",
     "Win32_UI_WindowsAndMessaging",
 ] }
-# Diagnostics only: recording our own audio (`modules::audio::capture`).
-windows = { workspace = true, optional = true, features = [
-    "Win32_Media_Audio",
-    "Win32_System_Com",
-    "Win32_System_Com_StructuredStorage",
-    "Win32_System_Threading",
-    "Win32_System_Variant",
-] }
+# `Windows.Gaming.Input` for Xbox impulse triggers on native Windows
+# (`modules::wgi_triggers`, #284). Already in the build through
+# `boxon-gpu-vk`; the diagnostics feature adds the audio-capture APIs.
+windows = { workspace = true, features = ["Gaming_Input"] }
 # `#[implement]` names it.
 windows-core = { workspace = true, optional = true }
 
@@ -58,7 +54,18 @@ tempfile.workspace = true
 
 [features]
 # Debugging switches (scripted keys and the like).
-diagnostics = ["boxon-gpu-vk/diagnostics", "boxon-loader/diagnostics", "dep:windows", "dep:windows-core"]
+# Recording our own audio (`modules::audio::capture`) needs the `windows`
+# audio APIs below.
+diagnostics = [
+    "boxon-gpu-vk/diagnostics",
+    "boxon-loader/diagnostics",
+    "windows/Win32_Media_Audio",
+    "windows/Win32_System_Com",
+    "windows/Win32_System_Com_StructuredStorage",
+    "windows/Win32_System_Threading",
+    "windows/Win32_System_Variant",
+    "dep:windows-core",
+]
 
 [lints]
 workspace = true

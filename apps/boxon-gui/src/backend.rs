@@ -278,8 +278,9 @@ pub async fn save_config(
     state: State<'_, AppState>,
 ) -> Result<HardwareReport, String> {
     let mut cfg = cfg;
-    // #274: stored as plain scancodes with a known layout id, whatever the UI sent.
-    cfg.migrate_key_bindings();
+    // #274 / #284: stored as plain scancodes with a known layout id and canonical controller
+    // settings, whatever the UI sent.
+    cfg.migrate();
     let config_path = state.config_dir.join("boxon-gui.toml");
     save_global_config(&config_path, &cfg).map_err(|e| e.to_string())?;
     let _ = write_overlay_conf(&state.config_dir, &cfg);
@@ -498,6 +499,10 @@ pub async fn launch_title(
                 (!cfg.wine_path.is_empty()).then(|| Path::new(cfg.wine_path.as_str()));
             let ov = load_title_override(&config_dir_probe.join("titles"), &entry_tid).ok();
             let mut eff = EffectiveConfig::resolve(&cfg, ov.as_ref());
+            // #284: the runtime publishes the prompt style here; Settings -> Controllers reads it.
+            eff.prompt_style_file = crate::controllers::prompt_style_path(&config_dir_probe)
+                .display()
+                .to_string();
             let runtime = RuntimeProbe::find_runtime_for_mode(
                 rt_override,
                 wine_override,

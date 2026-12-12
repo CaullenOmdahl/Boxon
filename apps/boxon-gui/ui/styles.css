@@ -1223,3 +1223,11 @@ input[type="checkbox"]:disabled {
 .key-chip { display: inline-flex; gap: 2px; }
 .key-waiting { outline: 2px solid var(--signal, #e8a33d); color: var(--ink); }
 .btn-sm { padding: 3px 10px; font-size: 12px; }
+
+/* Controllers (#284) */
+.ctl-device { padding: 8px 0; border-bottom: 1px solid var(--border); }
+.ctl-features { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.ctl-feature.ctl-driven { color: var(--ok); border-color: var(--ok); }
+.ctl-feature.ctl-disabled { opacity: 0.55; text-decoration: line-through; cursor: help; }
+.ctl-select { min-width: 220px; }
+.ctl-focus { outline: 2px solid var(--signal, #e8a33d); border-radius: 6px; }
