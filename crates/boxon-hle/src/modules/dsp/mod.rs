@@ -48,6 +48,13 @@
 //! a stream from convolving (refused activation, no IR, floats zeroed, a cut
 //! partition, bypass). One live run's log judges the layout.
 //!
+//! Cost evidence (U27): activation (IR scan, decode, buffers) and each command
+//! are timed on the submitting thread. `decode_us` is in the `decoded` line
+//! (`ir_len_ms` there is the IR's length, not a time), `CommandStats` logs
+//! `audio DSP command cost` at the 64th, 128th, 256th, ... command of a
+//! stream, and one `convolution guard` line each says when an activation
+//! (`ACTIVATION_BUDGET`) or a command (`COMMAND_BUDGET`) ran over.
+//!
 //! `BOXON_XDSP=bypass` (the launcher's Custom "Hardware Convolution Reverb:
 //! Bypass (Dry)") makes convolution streams output silence with the same
 //! ticket completion and no IR decode or per-block work; the default (and
@@ -64,6 +71,7 @@ mod tests;
 use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 use self::conv::{Convolver, Ir, IrLayout};
 use self::fft::{RealFft, pack, unpack};
@@ -84,6 +92,13 @@ const SAMPLE_RATE: u32 = 48_000;
 /// Largest IR a stream may give: the connection's 128 s ceiling, two
 /// channels, at the spectrum layout's two floats per tap.
 const MAX_IR_FLOATS: u32 = 0x80 * SAMPLE_RATE * 2 * 2;
+/// What activation (the IR scan, the partition decode and every buffer) may
+/// take on the title's thread before a guard line says it did not (U27).
+pub const ACTIVATION_BUDGET: Duration = Duration::from_millis(10);
+/// What one `XDspSubmitCommand` may take before a guard line says it did not
+/// (U27): a block is `10.7` / `21.3 ms` of audio, and the title's presenting
+/// thread must never wait on more than a small slice of that.
+pub const COMMAND_BUDGET: Duration = Duration::from_millis(1);
 
 /// Whether convolution streams compute their reverb (`BOXON_XDSP`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -211,6 +226,43 @@ pub enum Engine {
     Transform(Box<Transform>),
 }
 
+/// What a stream's commands have cost the submitting thread (U27 evidence).
+///
+/// Ownership: one per stream, touched only by its submitter. Logging is
+/// bounded: a stream logs at the commands numbered `64, 128, 256, ...` and
+/// the process logs one over-budget guard line.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct CommandStats {
+    commands: u64,
+    total: Duration,
+    max: Duration,
+    over_budget: u64,
+}
+
+impl CommandStats {
+    /// Records one command that took `took`; returns whether it was over `budget`.
+    pub fn record(&mut self, took: Duration, budget: Duration) -> bool {
+        self.commands += 1;
+        self.total += took;
+        self.max = self.max.max(took);
+        let over = took > budget;
+        self.over_budget += u64::from(over);
+        over
+    }
+
+    /// Whether the command just recorded is one whose running totals are logged.
+    pub fn due(&self) -> bool {
+        self.commands >= 64 && self.commands.is_power_of_two()
+    }
+
+    /// Mean command cost in microseconds.
+    pub fn mean_us(&self) -> u64 {
+        (self.total.as_micros() as u64)
+            .checked_div(self.commands)
+            .unwrap_or(0)
+    }
+}
+
 pub struct Stream {
     dsp: *mut Dsp,
     frames: u32,
@@ -219,6 +271,7 @@ pub struct Stream {
     engine: Engine,
     /// One block of input, copied out of the title's buffer.
     input: Vec<f32>,
+    stats: CommandStats,
 }
 
 /// One block of work.
@@ -380,6 +433,14 @@ fn engine(desc: &StreamDesc, settings: Settings) -> Result<Engine, HRESULT> {
             probe::log_guard(reason, &outcome, &format!("{desc_key:?}"));
         }
     }
+    // INVARIANT (#219): the IR decode and every buffer of the engine are built
+    // here, on the title's thread, in `O(partitions * frames * log frames)`:
+    // measured `3-10 ms` (release) for a stereo 2 s IR, `ACTIVATION_BUDGET`
+    // at most, and linear in the IR length (a title's longest IR is 128 s).
+    // `ir_len_ms` below is the IR's LENGTH in audio milliseconds, not a time
+    // spent (U27 first misread it as `1.5-2 s` of decoding). Asserted by
+    // `tests::activation_cost_is_linear_in_the_ir_and_inside_its_budget`.
+    let decode_started = Instant::now();
     let fft = RealFft::new(2 * frames as usize);
     let ir = Ir::decode(&fft, settings.layout, floats, ir_channels).map_err(|_| {
         probe::log_guard(
@@ -390,13 +451,15 @@ fn engine(desc: &StreamDesc, settings: Settings) -> Result<Engine, HRESULT> {
         E_OUTOFMEMORY
     })?;
     let partitions = ir.partitions();
+    let conv = Convolver::new(fft, ir, channels as usize).map_err(|_| E_OUTOFMEMORY)?;
+    let decode = decode_started.elapsed();
     tracing::info!(
         partitions,
         ir_channels,
-        ir_ms = (partitions as u64 * u64::from(frames) * 1000) / u64::from(SAMPLE_RATE),
+        ir_len_ms = (partitions as u64 * u64::from(frames) * 1000) / u64::from(SAMPLE_RATE),
+        decode_us = decode.as_micros() as u64,
         "audio DSP impulse response decoded"
     );
-    let conv = Convolver::new(fft, ir, channels as usize).map_err(|_| E_OUTOFMEMORY)?;
     Ok(Engine::Convolution(Some(Box::new(conv))))
 }
 
@@ -440,6 +503,7 @@ pub extern "system" fn XDspActivate(
         frames,
         channels,
         ir_floats,
+        thread = ?std::thread::current().id(),
         "audio DSP stream activated"
     );
     // SAFETY: a connection from `XDspConnectWithMaximumStreamLimit`.
@@ -451,6 +515,7 @@ pub extern "system" fn XDspActivate(
         }
         *active += 1;
     }
+    let started = Instant::now();
     let engine = match engine(desc, conn.settings) {
         Ok(engine) => engine,
         Err(hr) => {
@@ -458,6 +523,18 @@ pub extern "system" fn XDspActivate(
             return hr;
         }
     };
+    let took = started.elapsed();
+    if took > ACTIVATION_BUDGET {
+        probe::log_guard(
+            "XDspActivate over budget",
+            "the title's thread waited on the activation (IR scan + decode + buffers)",
+            &format!(
+                "{} us > {} us; kind {kind}, frames {frames}, channels {channels}, ir_floats {ir_floats}",
+                took.as_micros(),
+                ACTIVATION_BUDGET.as_micros()
+            ),
+        );
+    }
     let new = Box::new(Stream {
         dsp,
         frames,
@@ -470,6 +547,7 @@ pub extern "system" fn XDspActivate(
         }),
         engine,
         input: vec![0.0; (frames * channels) as usize],
+        stats: CommandStats::default(),
     });
     // SAFETY: checked non-null.
     unsafe {
@@ -510,6 +588,7 @@ pub extern "system" fn XDspSubmitCommand(
     }
     // SAFETY: a stream from `XDspActivate`, the title's command.
     let (stream, command) = unsafe { (&mut *stream, &*command) };
+    let started = Instant::now();
     let status = &*stream.status;
     let next = status.submitted.load(Ordering::Relaxed).wrapping_add(1);
     status.submitted.store(next, Ordering::Release);
@@ -543,6 +622,33 @@ pub extern "system" fn XDspSubmitCommand(
     // defer it past this return (the title counts that as an overrun).
     status.result.store(S_OK, Ordering::Release);
     status.completed.store(next, Ordering::Release);
+    let took = started.elapsed();
+    if stream.stats.record(took, COMMAND_BUDGET) {
+        probe::log_guard_with(
+            "XDspSubmitCommand over budget",
+            "the submitting thread waited on one block (it still completes inline)",
+            || {
+                format!(
+                    "{} us > {} us; frames {}, channels {}",
+                    took.as_micros(),
+                    COMMAND_BUDGET.as_micros(),
+                    stream.frames,
+                    stream.channels
+                )
+            },
+        );
+    }
+    if stream.stats.due() {
+        tracing::info!(
+            commands = stream.stats.commands,
+            mean_us = stream.stats.mean_us(),
+            max_us = stream.stats.max.as_micros() as u64,
+            over_budget = stream.stats.over_budget,
+            frames = stream.frames,
+            channels = stream.channels,
+            "audio DSP command cost (U27)"
+        );
+    }
     if !ticket.is_null() {
         // SAFETY: optional out parameter.
         unsafe { ticket.write(next) };

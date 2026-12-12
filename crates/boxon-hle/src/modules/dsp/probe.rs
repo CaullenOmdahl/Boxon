@@ -384,8 +384,18 @@ pub fn wants_summary(desc: Desc) -> bool {
 /// Logs a guard that keeps a stream from convolving, once per `reason` (a stable key) with the
 /// `detail` of the first occurrence. `outcome` says what the stream does instead.
 pub fn log_guard(reason: &'static str, outcome: &str, detail: &str) {
+    log_guard_with(reason, outcome, || detail.to_owned());
+}
+
+/// [`log_guard`] with the detail built only for the first occurrence, so a guard that is
+/// already logged costs a lookup and no allocation (the per-command guards run on the
+/// title's thread).
+pub fn log_guard_with(reason: &'static str, outcome: &str, detail: impl FnOnce() -> String) {
     if probe().first_guard(reason) {
-        tracing::warn!("audio DSP convolution guard (U27): {reason}: {outcome}; {detail}");
+        tracing::warn!(
+            "audio DSP convolution guard (U27): {reason}: {outcome}; {}",
+            detail()
+        );
     }
 }
 
