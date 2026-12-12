@@ -635,7 +635,10 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
-        let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        // INVARIANT (#228): `FORWARD` is a pass over the module too; without it
+        // here its bit would be a no-op switch.
+        let passes =
+            super::shader_opt() & (super::bitcode::opt::MODULE | super::bitcode::opt::FORWARD);
         if passes != 0 {
             self.m.optimise(passes);
             let used = self.m.usage();

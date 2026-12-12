@@ -27,6 +27,11 @@
 //!   store may fall between any two reads or before both: the title's code
 //!   cannot tell which).
 //!
+//! - [`FORWARD`] (opt-in, #228): a use of `select(c, new, old)` by an
+//!   instruction whose result only counts where `c` holds reads `new`
+//!   (`guard_forward`), so the selects of a register's earlier guarded
+//!   writes are left unread.
+//!
 //! Which passes run is `emit::shader_opt()` (`BOXON_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
 
@@ -72,6 +77,14 @@ pub const EXTRA: u32 = 128;
 /// that guards under one parent condition share its mask (`lower.rs`,
 /// `boolean`, #259). The same lanes run the same instructions.
 pub const GUARDS: u32 = 256;
+/// A guarded write's new value read straight by the instructions whose
+/// results only count under the same guard (`guard_forward`, #228), so only
+/// the last select of a register under a narrowed EXEC stays. An A/B
+/// prototype: outside [`ALL`] and [`DEFAULT`], on only when
+/// `BOXON_SHADER_OPT` asks for its bit (`1343` is the default set with it).
+/// INVARIANT (#228): not `512`, which the wave-uniform slice prototype
+/// (`t3/wave-uniform-slice-fastpath`) takes, so both can be A/B'd apart.
+pub const FORWARD: u32 = 1024;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS;
 /// Every pass.
@@ -244,13 +257,19 @@ impl Module {
         if passes & EXTRA != 0 && passes & FOLD != 0 {
             self.simplify_cfg();
         }
-        if passes & (FOLD | REUSE | FACTS | LOADS) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | FORWARD) != 0 {
             let mut did_retype = false;
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
             for _ in 0..4 {
                 let mut changed = self.merge(passes);
+                // INVARIANT (#228): after `merge`, so that one guard is one
+                // value (`REUSE`) when its selects are compared; the next
+                // round's `merge` folds what the forwarding exposed.
+                if passes & FORWARD != 0 {
+                    changed |= super::guard_forward::run(self);
+                }
                 if passes & EXTRA != 0 && passes & FACTS != 0 && !self.blocks.is_empty() {
                     let tree = self.dominator_tree();
                     if super::guarded_facts::run(self, &tree) {
@@ -1780,6 +1799,9 @@ mod tests {
         /// The operands of the block's last read (to read the place again,
         /// and to store to it).
         last: Option<(V, V)>,
+        /// Guarded writes come as stretches under one guard, each reading
+        /// the last (a console stretch under a narrowed EXEC, #228).
+        stretches: bool,
     }
 
     impl Gen {
@@ -1856,6 +1878,26 @@ mod tests {
                     let by = self.next(32) as u32;
                     let by = self.k.m.i32(by);
                     self.k.m.bin(c, op, x, by)
+                }
+                5 | 6 if self.stretches => {
+                    // A stretch under one guard: guarded writes that read the
+                    // registers the stretch wrote, sometimes through a select of
+                    // their own keeping the same old value (a `v_cndmask_b32`
+                    // under the narrowed EXEC).
+                    let g = self.cond();
+                    for _ in 0..2 + self.next(4) {
+                        let d = self.next(self.regs.len() as u64) as usize;
+                        let op = [Bin::Add, Bin::Mul, Bin::Xor, Bin::Or, Bin::Sub]
+                            [self.next(5) as usize];
+                        let (x, y) = (self.reg(), self.value());
+                        let mut r = self.k.m.bin(self.cur, op, x, y);
+                        if self.next(3) == 0 {
+                            let e = self.cond();
+                            r = self.k.m.select(self.cur, e, r, self.regs[d]);
+                        }
+                        self.regs[d] = self.k.m.select(self.cur, g, r, self.regs[d]);
+                    }
+                    return;
                 }
                 5 | 6 => {
                     // A guarded write: the old value where the guard fails.
@@ -2006,6 +2048,10 @@ mod tests {
     }
 
     fn random_program(seed: u64) -> Module {
+        random_program_of(seed, false)
+    }
+
+    fn random_program_of(seed: u64, stretches: bool) -> Module {
         let mut k = kit();
         let i32t = k.m.int(32);
         let fty = k.m.func_ty(i32t, vec![i32t, i32t]);
@@ -2034,6 +2080,7 @@ mod tests {
             table,
             wave,
             last: None,
+            stretches,
         };
         for r in 0..5 {
             let (x, y) = (g.k.m.i32(r), g.k.m.i32(r * 3));
@@ -2088,6 +2135,8 @@ mod tests {
                 FOLD | FACTS,
                 FOLD | REUSE | DEAD,
                 ALL,
+                FORWARD | DEAD,
+                DEFAULT | FORWARD,
             ] {
                 let mut m = random_program(seed);
                 m.optimise(passes);
@@ -2103,6 +2152,58 @@ mod tests {
         }
         // The programs are of the wasteful kind: the passes find work.
         assert!(removed > 4000, "{removed} instructions removed");
+    }
+
+    /// INVARIANT (#228): [`FORWARD`] keeps every value a program stores, on
+    /// programs made of guarded stretches (the shape it is for), and leaves
+    /// fewer selects than the default passes do.
+    #[test]
+    fn guard_forwarding_leaves_what_random_programs_store() {
+        let selects = |m: &Module| {
+            let reached = m.reached();
+            m.blocks
+                .iter()
+                .enumerate()
+                .filter(|&(b, _)| reached[b])
+                .flat_map(|(_, b)| &b.body)
+                .filter(|&&i| matches!(m.insts[i as usize].op, Op::Select(..)))
+                .count()
+        };
+        let (mut default_left, mut forward_left) = (0, 0);
+        for seed in 1..=400u64 {
+            let plain = random_program_of(seed, true);
+            let inputs: Vec<Vec<u32>> = (0..6u32)
+                .map(|n| {
+                    (0..7u32)
+                        .map(|i| match n {
+                            0 => 0,
+                            1 => i,
+                            2 => u32::MAX - i,
+                            _ => (seed as u32 ^ n).wrapping_mul(0x9E37_79B9).rotate_left(i * 5),
+                        })
+                        .collect()
+                })
+                .collect();
+            let expected: Vec<_> = inputs.iter().map(|i| run(&plain, i)).collect();
+            for passes in [FORWARD, FORWARD | DEAD, FORWARD | FOLD | DEAD, DEFAULT, DEFAULT | FORWARD] {
+                let mut m = random_program_of(seed, true);
+                m.optimise(passes);
+                for (i, want) in inputs.iter().zip(&expected) {
+                    assert_eq!(&run(&m, i), want, "seed {seed}, passes {passes}");
+                }
+                match passes {
+                    DEFAULT => default_left += selects(&m),
+                    p if p == DEFAULT | FORWARD => forward_left += selects(&m),
+                    _ => {}
+                }
+                m.write();
+            }
+        }
+        // The stretches are of the kind the pass is for: it finds work.
+        assert!(
+            forward_left * 10 < default_left * 9,
+            "selects left: {default_left} by the default passes, {forward_left} with forwarding"
+        );
     }
 
     #[test]

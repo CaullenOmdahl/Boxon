@@ -313,6 +313,10 @@ pub fn builder_bounds() -> bool {
 ///   256 a lane condition built from its AND or OR parts, oldest first, so
 ///   guards under one condition share its mask (`63`: every pass but this
 ///   and 64).
+///   1024 a guarded write's new value read straight by the instructions whose
+///   results only count under the same guard, so one select per register
+///   is left of a stretch under a narrowed EXEC (`bitcode::opt::FORWARD`,
+///   #228; not on unless asked: `1343` is the default set with it).
 ///
 /// Part of the translation: the shader cache keys on it (`boxon-gpu-vk`'s
 /// does).
@@ -420,10 +424,10 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             Some(hex) => u32::from_str_radix(hex, 16).ok(),
             None => v.parse().ok(),
         });
-    // INVARIANT (#165, #261): `EXTRA` is outside `ALL` and `DEFAULT`, but a
-    // value that asks for its bit gets it.
+    // INVARIANT (#165, #261, #228): `EXTRA` and `FORWARD` are outside `ALL`
+    // and `DEFAULT`, but a value that asks for their bits gets them.
     parsed.map_or(bitcode::opt::DEFAULT, |n| {
-        n & (bitcode::opt::ALL | bitcode::opt::EXTRA)
+        n & (bitcode::opt::ALL | bitcode::opt::EXTRA | bitcode::opt::FORWARD)
     })
 }
 
@@ -1356,7 +1360,11 @@ mod tests {
         let extra = super::bitcode::opt::EXTRA;
         assert_eq!(usual & extra, 0);
         assert_eq!(parse_shader_opt(Some("447")), usual | extra);
-        assert_eq!(parse_shader_opt(Some("0xffffffff")), all | extra);
+        // INVARIANT (#228): `FORWARD` is reachable only when its bit is asked.
+        let forward = super::bitcode::opt::FORWARD;
+        assert_eq!((usual | all | extra) & forward, 0);
+        assert_eq!(parse_shader_opt(Some("1343")), usual | forward);
+        assert_eq!(parse_shader_opt(Some("0xffffffff")), all | extra | forward);
         assert_eq!(parse_shader_opt(Some("on")), usual);
     }
 

@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 
 pub mod census;
+mod guard_forward;
 mod guarded_facts;
 pub mod opt;
 pub mod pairs;
