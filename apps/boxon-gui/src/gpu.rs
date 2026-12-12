@@ -70,6 +70,40 @@ impl HardwareReport {
     }
 }
 
+/// The "Graphics adapter" setup check: the first usable adapter (with its non-fatal warnings), else why no adapter can run Boxon.
+fn graphics_check(gpus: &[DetectedGpu]) -> SetupHealthCheck {
+    if let Some(g) = gpus.iter().find(|g| g.usable) {
+        // A non-fatal warning (resizable BAR off) stays in the line: the adapter works, slower.
+        let warn = g.detail.split_once(WARNING_MARK).map_or(String::new(), |(_, w)| format!(" Warning: {w}"));
+        SetupHealthCheck {
+            id: "graphics".to_owned(),
+            label: "Graphics adapter".to_owned(),
+            ok: true,
+            why: format!("{} is available.{warn}", g.name),
+            steps: Vec::new(),
+        }
+    } else {
+        // The enumerator's own reasons (`missing`: e.g. 64-lane subgroups on a 32-lane NVIDIA/Intel GPU) when it gave any.
+        let reasons: Vec<String> = gpus.iter().filter(|g| g.detail.starts_with(LACKS_MARK)).map(|g| format!("{} {}", g.name, g.detail)).collect();
+        SetupHealthCheck {
+            id: "graphics".to_owned(),
+            label: "Graphics adapter".to_owned(),
+            ok: false,
+            why: if reasons.is_empty() {
+                "No Vulkan 1.3 capable graphics card was reported.".to_owned()
+            } else {
+                format!("No graphics card can run Boxon: {}", reasons.join("; "))
+            },
+            steps: vec![
+                "Install or update Mesa RADV / AMD, Intel, or NVIDIA Vulkan 1.3 drivers."
+                    .to_owned(),
+                "Reconnect your external GPU if one was detached, then click Detect graphics again."
+                    .to_owned(),
+            ],
+        }
+    }
+}
+
 /// Detects available graphics adapters and evaluates setup readiness without panicking.
 pub fn detect_hardware(
     runtime_override: Option<&Path>,
@@ -84,32 +118,10 @@ pub fn detect_hardware(
             .ok()
             .and_then(|r| r.host_boxon_bin.as_deref()),
     );
-    let usable_gpu = gpus.iter().any(|g| g.usable);
     let selected_gpu = gpus.iter().find(|g| g.usable).map(|g| g.selector.clone());
 
     let mut checks = Vec::new();
-    checks.push(if usable_gpu {
-        SetupHealthCheck {
-            id: "graphics".to_owned(),
-            label: "Graphics adapter".to_owned(),
-            ok: true,
-            why: format!("{} is available.", gpus[0].name),
-            steps: Vec::new(),
-        }
-    } else {
-        SetupHealthCheck {
-            id: "graphics".to_owned(),
-            label: "Graphics adapter".to_owned(),
-            ok: false,
-            why: "No Vulkan 1.3 capable graphics card was reported.".to_owned(),
-            steps: vec![
-                "Install or update Mesa RADV / AMD, Intel, or NVIDIA Vulkan 1.3 drivers."
-                    .to_owned(),
-                "Reconnect your external GPU if one was detached, then click Detect graphics again."
-                    .to_owned(),
-            ],
-        }
-    });
+    checks.push(graphics_check(&gpus));
 
     let lib_ok = library_root.as_os_str().is_empty() || library_root.is_dir();
     checks.push(SetupHealthCheck {
@@ -258,6 +270,11 @@ pub(crate) fn parse_hdr10(raw: &str) -> Option<bool> {
     }
 }
 
+/// What [`DetectedGpu::detail`] starts with for an adapter the enumerator cannot use, followed by what it lacks.
+const LACKS_MARK: &str = "cannot run Boxon, it lacks ";
+/// Separates a usable adapter's detail from the enumerator's non-fatal warnings.
+const WARNING_MARK: &str = " | warning: ";
+
 /// Lightweight parser for `boxon config --gpu-json` device entries without pulling in `serde_json`.
 pub(crate) fn parse_gpu_json_minimal(raw: &str) -> Vec<DetectedGpu> {
     let mut out = Vec::new();
@@ -289,16 +306,51 @@ pub(crate) fn parse_gpu_json_minimal(raw: &str) -> Vec<DetectedGpu> {
                 None
             }
         });
+        // `missing` (why an adapter cannot run the engine) and `warnings` (it can, with a caveat), as text.
+        let list = |key: &str| chunk.split_once(key).and_then(|(_, rest)| extract_json_str_array(rest)).unwrap_or_default();
+        let (missing, warnings) = (list("\"missing\""), list("\"warnings\""));
+        let mut detail = if !usable && !missing.is_empty() {
+            format!("{LACKS_MARK}{}", missing.join(", "))
+        } else {
+            "Reported by Boxon GPU enumerator".to_owned()
+        };
+        if usable && !warnings.is_empty() {
+            detail += &format!("{WARNING_MARK}{}", warnings.join("; "));
+        }
         out.push(DetectedGpu {
             name: name.clone(),
             kind,
             selector,
             usable,
-            detail: "Reported by Boxon GPU enumerator".to_owned(),
+            detail,
             vrs,
         });
     }
     out
+}
+
+/// The strings of the JSON array after a key (`: ["a","b"]`), up to its closing bracket; `None` when no array follows.
+fn extract_json_str_array(after_key: &str) -> Option<Vec<String>> {
+    let rest = after_key.trim_start().strip_prefix(':')?.trim_start().strip_prefix('[')?;
+    let (mut out, mut cur, mut in_str, mut esc) = (Vec::new(), String::new(), false, false);
+    for c in rest.chars() {
+        match (in_str, esc, c) {
+            (true, true, c) => {
+                cur.push(c);
+                esc = false;
+            }
+            (true, false, '\\') => esc = true,
+            (true, false, '"') => {
+                in_str = false;
+                out.push(std::mem::take(&mut cur));
+            }
+            (true, false, c) => cur.push(c),
+            (false, _, '"') => in_str = true,
+            (false, _, ']') => return Some(out),
+            _ => {}
+        }
+    }
+    None
 }
 
 fn extract_json_str(after_key: &str) -> Option<String> {
@@ -722,6 +774,29 @@ mod tests {
             r#"{"devices":[{"name":"A","type":"Discrete","pci":"0000:01:00.0","able":true,"missing":[],"vrs":true},{"name":"B","type":"Integrated","pci":"0000:02:00.0","able":true,"missing":[],"vrs":false}]}"#,
         );
         assert_eq!(vrs.iter().map(|g| g.vrs).collect::<Vec<_>>(), vec![Some(true), Some(false)]);
+
+        // A 32-lane GPU is reported `able:false` with the reason; the setup check says so instead of showing green
+        // (greenfield/umem gpusel.rs), and a resizable-BAR warning rides along on a usable adapter.
+        let nv = parse_gpu_json_minimal(
+            r#"{"devices":[{"name":"RTX 4060","type":"discrete","pci":"0000:01:00.0","able":false,"missing":["64-lane subgroups (AMD RDNA2+ RADV required; device max is 32)","CPU mmap of exported Vulkan dma-buf"],"rebar":true,"warnings":[],"vrs":true},{"name":"RX 6600","type":"discrete","pci":"0000:02:00.0","able":true,"missing":[],"rebar":false,"warnings":["Resizable BAR is off (window)"],"vrs":true}]}"#,
+        );
+        assert_eq!(nv.len(), 2);
+        assert!(!nv[0].usable && nv[1].usable);
+        assert_eq!(
+            nv[0].detail,
+            "cannot run Boxon, it lacks 64-lane subgroups (AMD RDNA2+ RADV required; device max is 32), CPU mmap of exported Vulkan dma-buf"
+        );
+        assert!(nv[1].detail.ends_with(" | warning: Resizable BAR is off (window)"), "{}", nv[1].detail);
+        assert_eq!(nv[0].vrs, Some(true));
+        assert_eq!(extract_json_str_array(r#": ["a\"b","c"], "x":["no"]"#), Some(vec!["a\"b".to_owned(), "c".to_owned()]));
+        assert_eq!(extract_json_str_array(": []"), Some(vec![]));
+        assert_eq!(extract_json_str_array(": null"), None);
+        let bad = graphics_check(&nv[..1]);
+        assert!(!bad.ok);
+        assert!(bad.why.contains("RTX 4060 cannot run Boxon, it lacks 64-lane subgroups (AMD RDNA2+ RADV required; device max is 32)"), "{}", bad.why);
+        let good = graphics_check(&nv);
+        assert!(good.ok && good.why.starts_with("RX 6600 is available. Warning: Resizable BAR is off"), "{}", good.why);
+        assert!(!graphics_check(&[]).ok);
 
         // The display's HDR10 answer (#217) is report-wide and does not disturb the devices.
         let hdr = r#"{"devices":[{"name":"A","type":"Discrete","pci":"0000:01:00.0","able":true,"vrs":true}],"chosen":0,"hdr10":true}"#;

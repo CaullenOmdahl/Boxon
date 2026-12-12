@@ -9,10 +9,16 @@
 //! that rule with a warning; one that picks a device unable to run the engine is an error naming
 //! what it lacks.
 //!
+//! Preflight is honest about what the engine really needs: 64-lane required subgroups on the compute
+//! and mesh/task stages ([`SubgroupLimits`], so a 32-lane NVIDIA or Intel GPU is `missing` it instead of
+//! black-screening), a CPU `mmap` of an exported Vulkan dma-buf (probed once per device, `Caps::dmabuf_mmap`),
+//! and, as a non-fatal warning, resizable BAR (`Caps::rebar`, [`GpuInfo::warnings`]).
+//!
 //! The choice ([`choose`]) is a pure function over [`GpuInfo`] (unit-tested without a GPU);
 //! [`describe`] fills a `GpuInfo` from Vulkan. docs/gpu-selection.md.
 
 use ash::vk;
+use std::borrow::Cow;
 use std::fmt;
 
 /// The environment variable `Memory::new` (when its caller gives no selector) and `Dev::new` read.
@@ -76,6 +82,79 @@ impl Needs {
     pub const RENDERER: Needs = Needs { title_memory: false, renderer: true };
 }
 
+/// The subgroup size the engine requires of every compute, task and mesh stage (`pipejob::stage_size`:
+/// mesh/task always, compute by default; the console ran 64-lane waves).
+pub const ENGINE_SUBGROUP: u32 = 64;
+
+/// `VkPhysicalDeviceSubgroupSizeControlProperties`: the sizes a stage may require and the stages that
+/// may require one. All zero when the device does not report them (Vulkan older than 1.3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SubgroupLimits {
+    pub min: u32,
+    pub max: u32,
+    /// `requiredSubgroupSizeStages`.
+    pub stages: vk::ShaderStageFlags,
+}
+impl SubgroupLimits {
+    /// The stages the engine requires a size on.
+    pub const ENGINE_STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
+        vk::ShaderStageFlags::COMPUTE.as_raw() | vk::ShaderStageFlags::TASK_EXT.as_raw() | vk::ShaderStageFlags::MESH_EXT.as_raw(),
+    );
+    /// RDNA under RADV: 32 or 64 lanes on compute, task and mesh.
+    pub const RDNA: SubgroupLimits = SubgroupLimits { min: 32, max: 64, stages: Self::ENGINE_STAGES };
+
+    /// Reads them from `pdev`; zeros without Vulkan 1.3.
+    ///
+    /// # Safety
+    /// `pdev` is a physical device of `instance`.
+    pub unsafe fn query(instance: &ash::Instance, pdev: vk::PhysicalDevice) -> SubgroupLimits {
+        if instance.get_physical_device_properties(pdev).api_version < vk::API_VERSION_1_3 {
+            return SubgroupLimits::default();
+        }
+        let mut sg = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
+        instance.get_physical_device_properties2(pdev, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut sg));
+        SubgroupLimits { min: sg.min_subgroup_size, max: sg.max_subgroup_size, stages: sg.required_subgroup_size_stages }
+    }
+
+    /// Whether `stage` may require `lanes`: the device reports the stage in `requiredSubgroupSizeStages` and
+    /// `lanes` is a power of two within `[min, max]` (VUID-VkPipelineShaderStageRequiredSubgroupSizeCreateInfo-requiredSubgroupSize-02760).
+    pub fn allows(&self, stage: vk::ShaderStageFlags, lanes: u32) -> bool {
+        self.stages.contains(stage) && lanes.is_power_of_two() && (self.min..=self.max).contains(&lanes)
+    }
+
+    /// The size a stage that wants `lanes` may require on this device: `lanes` itself when [`allows`](Self::allows),
+    /// else the nearest size inside `[min, max]` (never an invalid request), `None` when the stage cannot require a
+    /// size at all (the driver then chooses) or the device reports no range.
+    pub fn clamp(&self, stage: vk::ShaderStageFlags, lanes: u32) -> Option<u32> {
+        if !self.stages.contains(stage) || self.max == 0 || !self.min.is_power_of_two() || !self.max.is_power_of_two() || self.min > self.max {
+            return None;
+        }
+        Some(lanes.clamp(self.min, self.max).next_power_of_two().min(self.max))
+    }
+
+    /// Why this device cannot give every engine stage [`ENGINE_SUBGROUP`] lanes, as a message for
+    /// [`Caps::missing`]; `None` when it can.
+    pub fn why_not_engine(&self) -> Option<String> {
+        const WHO: &str = "AMD RDNA2+ RADV required";
+        let n = ENGINE_SUBGROUP;
+        if self.max == 0 {
+            return Some(format!("{n}-lane subgroups ({WHO}; the device reports no subgroup size control)"));
+        }
+        if self.max < n {
+            return Some(format!("{n}-lane subgroups ({WHO}; device max is {})", self.max));
+        }
+        if self.min > n {
+            return Some(format!("{n}-lane subgroups ({WHO}; device min is {})", self.min));
+        }
+        let lacking: Vec<&str> = [(vk::ShaderStageFlags::COMPUTE, "compute"), (vk::ShaderStageFlags::TASK_EXT, "task"), (vk::ShaderStageFlags::MESH_EXT, "mesh")]
+            .into_iter().filter(|&(st, _)| !self.stages.contains(st) || !self.allows(st, n)).map(|(_, name)| name).collect();
+        (!lacking.is_empty()).then(|| format!("{n}-lane subgroups on the {} stage(s) ({WHO}; the device cannot require a size there)", lacking.join("/")))
+    }
+}
+
+/// A device without CPU-visible VRAM beyond this has no resizable BAR (the legacy 256 MiB window).
+pub const BAR_WINDOW: u64 = 256 * crate::MIB;
+
 /// What the engine requires of a device, as the device reports it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Caps {
@@ -93,6 +172,15 @@ pub struct Caps {
     pub descriptor_buffer: bool,
     pub robustness2: bool,
     pub mesh_shader: bool,
+    /// Required-subgroup-size range and stages (the renderer needs 64 lanes on compute, task and mesh).
+    pub subgroup: SubgroupLimits,
+    /// Whether exporting a small Vulkan buffer's dma-buf and mapping it on the CPU worked (`probe_dmabuf_mmap`):
+    /// `None` when not probed (software device, missing extensions, no probe on this OS, or the probe
+    /// could not run), which is not held against the device.
+    pub dmabuf_mmap: Option<bool>,
+    /// Not a requirement (not in [`Caps::missing`]): CPU-visible VRAM is more than the legacy 256 MiB
+    /// window, or the device shares system memory ([`rebar_enabled`]). `false` is a performance warning.
+    pub rebar: bool,
     /// VK_KHR_fragment_shading_rate with a pipeline, primitive or attachment rate (optional: variable rate
     /// shading, #214; a device without it renders every draw at full rate). Not in [`Caps::missing`].
     pub fragment_shading_rate: bool,
@@ -101,30 +189,60 @@ impl Caps {
     /// Every capability on (tests, and the reference for what "able to run the engine" means).
     pub const ALL: Caps = Caps {
         vulkan_1_3: true, graphics_queue: true, external_memory_fd: true, dma_buf: true, sparse: true,
-        sparse_queue: true, capture_replay: true, descriptor_buffer: true, robustness2: true, mesh_shader: true, fragment_shading_rate: true,
+        sparse_queue: true, capture_replay: true, descriptor_buffer: true, robustness2: true, mesh_shader: true,
+        subgroup: SubgroupLimits::RDNA, dmabuf_mmap: Some(true), rebar: true, fragment_shading_rate: true,
     };
 
     /// What `needs` requires that this device lacks, by name; empty when it can run the engine.
-    pub fn missing(&self, needs: Needs) -> Vec<&'static str> {
-        let mut req = vec![(self.vulkan_1_3, "Vulkan 1.3"), (self.graphics_queue, "a graphics+compute queue")];
+    ///
+    /// INVARIANT (#gpu-preflight): the 64-lane subgroup and dma-buf `mmap` entries are what keep a 32-lane
+    /// GPU (NVIDIA, Intel) and a driver whose exported dma-bufs cannot be mapped out of the engine's device
+    /// list: without them the setup wizard showed them green and the title black-screened (invalid
+    /// required-subgroup-size usage; a failed `mmap` of every title chunk).
+    pub fn missing(&self, needs: Needs) -> Vec<Cow<'static, str>> {
+        let mut out: Vec<Cow<'static, str>> = vec![];
+        let mut need = |ok: bool, what: &'static str| if !ok { out.push(Cow::Borrowed(what)) };
+        need(self.vulkan_1_3, "Vulkan 1.3");
+        need(self.graphics_queue, "a graphics+compute queue");
         if needs.title_memory {
-            req.extend([
-                (self.external_memory_fd, "VK_KHR_external_memory_fd"),
-                (self.dma_buf, "VK_EXT_external_memory_dma_buf"),
-                (self.sparse, "sparse buffers (sparseBinding + sparseResidencyBuffer)"),
-                (self.sparse_queue, "a queue family for sparse binds without graphics"),
-                (self.capture_replay, "bufferDeviceAddressCaptureReplay"),
-            ]);
+            need(self.external_memory_fd, "VK_KHR_external_memory_fd");
+            need(self.dma_buf, "VK_EXT_external_memory_dma_buf");
+            need(self.sparse, "sparse buffers (sparseBinding + sparseResidencyBuffer)");
+            need(self.sparse_queue, "a queue family for sparse binds without graphics");
+            need(self.capture_replay, "bufferDeviceAddressCaptureReplay");
+            need(self.dmabuf_mmap != Some(false), "CPU mmap of exported Vulkan dma-buf");
         }
         if needs.renderer {
-            req.extend([
-                (self.descriptor_buffer, "VK_EXT_descriptor_buffer"),
-                (self.robustness2, "VK_EXT_robustness2"),
-                (self.mesh_shader, "VK_EXT_mesh_shader"),
-            ]);
+            need(self.descriptor_buffer, "VK_EXT_descriptor_buffer");
+            need(self.robustness2, "VK_EXT_robustness2");
+            need(self.mesh_shader, "VK_EXT_mesh_shader");
+            // Without Vulkan 1.3 the limits are unknown, and "Vulkan 1.3" above already says why.
+            if self.vulkan_1_3 {
+                if let Some(why) = self.subgroup.why_not_engine() {
+                    out.push(Cow::Owned(why));
+                }
+            }
         }
-        req.into_iter().filter(|(ok, _)| !ok).map(|(_, what)| what).collect()
+        out
     }
+}
+
+/// Whether a discrete device has resizable BAR: its largest `DEVICE_LOCAL | HOST_VISIBLE` heap (what
+/// `Kind::Vram` allocates from) exceeds the legacy [`BAR_WINDOW`]. Integrated, software and virtual
+/// devices share system memory (no BAR window to resize), and a device with no CPU-visible VRAM type
+/// has nothing to warn about, so both read `true`.
+pub fn rebar_enabled(mp: &vk::PhysicalDeviceMemoryProperties, kind: GpuType) -> bool {
+    if kind != GpuType::Discrete && kind != GpuType::Other {
+        return true;
+    }
+    use vk::MemoryPropertyFlags as F;
+    let want = F::DEVICE_LOCAL | F::HOST_VISIBLE;
+    let n = (mp.memory_type_count as usize).min(mp.memory_types.len());
+    let visible = mp.memory_types[..n].iter()
+        .filter(|t| t.property_flags.contains(want))
+        .filter_map(|t| mp.memory_heaps.get(t.heap_index as usize).map(|h| h.size))
+        .max();
+    visible.is_none_or(|b| b > BAR_WINDOW)
 }
 
 /// One Vulkan physical device, as the selection and the report see it.
@@ -161,13 +279,24 @@ impl GpuInfo {
         }
     }
 
+    /// Non-fatal problems of a device that can run the engine (the report shows them beside "can run"; the
+    /// launcher shows them without disabling the device).
+    pub fn warnings(&self) -> Vec<&'static str> {
+        let mut w = vec![];
+        if !self.caps.rebar {
+            w.push("Resizable BAR is off (CPU-visible VRAM is only the 256 MiB window): title memory falls back to slower PCIe-visible system memory; enable Above 4G Decoding and Resizable BAR in the firmware");
+        }
+        w
+    }
+
     /// One line of the device list (log and report).
     pub fn line(&self, needs: Needs) -> String {
         let pci = self.pci.map_or_else(|| "no PCI address".to_owned(), |p| p.to_string());
         let missing = self.caps.missing(needs);
         let able = if missing.is_empty() { "can run the engine".to_owned() } else { format!("lacks {}", missing.join(", ")) };
+        let warn: String = self.warnings().iter().map(|w| format!(" | WARNING: {w}")).collect();
         format!(
-            "{} | {} | {:04x}:{:04x} | {} | {pci} | uuid {} | {} local | {able}",
+            "{} | {} | {:04x}:{:04x} | {} | {pci} | uuid {} | {} local | {able}{warn}",
             self.name, self.kind.name(), self.vendor_id, self.device_id, self.driver, uuid_text(&self.uuid), gib(self.local_heap),
         )
     }
@@ -408,11 +537,13 @@ fn report_json(devs: &[GpuInfo], raw: Option<&str>, sel: Option<&Selector>, need
     let opt = |v: Option<String>| v.map_or_else(|| "null".to_owned(), |s| js(&s));
     let list = |v: &[String]| format!("[{}]", v.iter().map(|s| js(s)).collect::<Vec<_>>().join(","));
     let devices: Vec<String> = devs.iter().map(|g| {
-        let missing: Vec<String> = g.caps.missing(needs).into_iter().map(str::to_owned).collect();
+        let missing: Vec<String> = g.caps.missing(needs).into_iter().map(Cow::into_owned).collect();
+        let warnings: Vec<String> = g.warnings().into_iter().map(str::to_owned).collect();
+        // "able": the launcher's "usable" (apps/boxon-gui gpu.rs); "rebar" and "warnings" are non-fatal.
         format!(
-            "{{\"name\":{},\"type\":{},\"vendor_id\":\"{:04x}\",\"device_id\":\"{:04x}\",\"driver\":{},\"pci\":{},\"uuid\":\"{}\",\"local_heap_bytes\":{},\"select_with\":{},\"missing\":{},\"vrs\":{}}}",
+            "{{\"name\":{},\"type\":{},\"vendor_id\":\"{:04x}\",\"device_id\":\"{:04x}\",\"driver\":{},\"pci\":{},\"uuid\":\"{}\",\"local_heap_bytes\":{},\"select_with\":{},\"able\":{},\"missing\":{},\"rebar\":{},\"warnings\":{},\"vrs\":{}}}",
             js(&g.name), js(g.kind.name()), g.vendor_id, g.device_id, js(&g.driver), opt(g.pci.map(|p| p.to_string())),
-            uuid_text(&g.uuid), g.local_heap, js(&g.selector().to_string()), list(&missing), g.caps.fragment_shading_rate,
+            uuid_text(&g.uuid), g.local_heap, js(&g.selector().to_string()), missing.is_empty(), list(&missing), g.caps.rebar, list(&warnings), g.caps.fragment_shading_rate,
         )
     }).collect();
     let (chosen, why, error, unmatched) = match choice {
@@ -441,7 +572,8 @@ fn js(s: &str) -> String {
     o
 }
 
-/// What `pdev` is and offers. Only queries; opens nothing beyond what enumerating did.
+/// What `pdev` is and offers. Queries, plus one short-lived probe device per GPU able to export dma-bufs
+/// ([`probe_dmabuf_mmap`], freed before it returns).
 ///
 /// # Safety
 /// `pdev` is a physical device of `instance`, made with Vulkan 1.1 or later.
@@ -474,10 +606,15 @@ pub unsafe fn describe(instance: &ash::Instance, pdev: vk::PhysicalDevice) -> Gp
     let qfs = instance.get_physical_device_queue_family_properties(pdev);
     let mp = instance.get_physical_device_memory_properties(pdev);
     let local_heap = largest_device_local_heap(&mp).map_or(0, |h| mp.memory_heaps[h as usize].size);
+    let kind = GpuType::of(props.device_type);
+    let subgroup = SubgroupLimits::query(instance, pdev);
+    let has_export = has(ash::khr::external_memory_fd::NAME) && has(ash::ext::external_memory_dma_buf::NAME);
+    // Software rasterizers are never the engine's device by default and their exports prove nothing.
+    let dmabuf_mmap = if has_export && kind != GpuType::Cpu { probe_dmabuf_mmap(instance, pdev, &qfs) } else { None };
     let text = |c: Result<&std::ffi::CStr, _>| c.map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
     GpuInfo {
         name: text(props.device_name_as_c_str()),
-        kind: GpuType::of(props.device_type),
+        kind,
         vendor_id: props.vendor_id,
         device_id: props.device_id,
         driver: if v12 { text(drv.driver_name_as_c_str()) } else { String::new() },
@@ -495,8 +632,84 @@ pub unsafe fn describe(instance: &ash::Instance, pdev: vk::PhysicalDevice) -> Gp
             descriptor_buffer: has(ash::ext::descriptor_buffer::NAME),
             robustness2: has(ash::ext::robustness2::NAME),
             mesh_shader: has(ash::ext::mesh_shader::NAME),
+            subgroup,
+            dmabuf_mmap,
+            rebar: rebar_enabled(&mp, kind),
             fragment_shading_rate: fsr,
         },
+    }
+}
+
+/// Exports a small Vulkan buffer's dma-buf and maps it on the CPU, as umem's title memory does for
+/// every chunk (`os_unix::make_chunk`, then `mmap` of the fd): `Some(false)` when the driver
+/// exports it but the kernel refuses `mmap(PROT_READ | PROT_WRITE, MAP_SHARED)` (NVIDIA's proprietary
+/// driver), `Some(true)` when it works, `None` when the probe could not run (no exportable buffer, no
+/// device, out of memory, not Unix): inconclusive is never held against the device.
+///
+/// Opens a temporary logical device with only the two export extensions and frees everything
+/// (mapping, fd, buffer, memory, device) before returning.
+///
+/// # Safety
+/// `pdev` is a physical device of `instance`, and `qfs` its queue family properties.
+#[cfg(unix)]
+unsafe fn probe_dmabuf_mmap(instance: &ash::Instance, pdev: vk::PhysicalDevice, qfs: &[vk::QueueFamilyProperties]) -> Option<bool> {
+    const LEN: u64 = 64 * 1024;
+    let dma = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
+    let usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+    let info = vk::PhysicalDeviceExternalBufferInfo::default().usage(usage).handle_type(dma);
+    let mut props = vk::ExternalBufferProperties::default();
+    instance.get_physical_device_external_buffer_properties(pdev, &info, &mut props);
+    if !props.external_memory_properties.external_memory_features.contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE) {
+        return None;
+    }
+    let qf = qfs.iter().position(|q| !q.queue_flags.is_empty())? as u32;
+    let prio = [1.0f32];
+    let qci = [vk::DeviceQueueCreateInfo::default().queue_family_index(qf).queue_priorities(&prio)];
+    let exts = [ash::khr::external_memory_fd::NAME.as_ptr(), ash::ext::external_memory_dma_buf::NAME.as_ptr()];
+    let device = instance.create_device(pdev, &vk::DeviceCreateInfo::default().queue_create_infos(&qci).enabled_extension_names(&exts), None).ok()?;
+    let r = (|| {
+        let mut ext = vk::ExternalMemoryBufferCreateInfo::default().handle_types(dma);
+        let buffer = device.create_buffer(&vk::BufferCreateInfo::default().size(LEN).usage(usage).push_next(&mut ext), None).ok()?;
+        let r = (|| {
+            let req = device.get_buffer_memory_requirements(buffer);
+            let mp = instance.get_physical_device_memory_properties(pdev);
+            use vk::MemoryPropertyFlags as F;
+            // As umem's `Kind::Vram` first, then any CPU-visible type, then whatever the buffer allows.
+            let ty = [F::DEVICE_LOCAL | F::HOST_VISIBLE, F::HOST_VISIBLE, F::empty()].into_iter()
+                .find_map(|want| (0..mp.memory_type_count).find(|&i| req.memory_type_bits & (1 << i) != 0 && mp.memory_types[i as usize].property_flags.contains(want)))?;
+            let mut exp = vk::ExportMemoryAllocateInfo::default().handle_types(dma);
+            let memory = device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty).push_next(&mut exp), None).ok()?;
+            let r = (|| {
+                device.bind_buffer_memory(buffer, memory, 0).ok()?;
+                let fd = ash::khr::external_memory_fd::Device::new(instance, &device)
+                    .get_memory_fd(&vk::MemoryGetFdInfoKHR::default().memory(memory).handle_type(dma)).ok()?;
+                let ok = mmap_works(fd, req.size as usize);
+                libc::close(fd);
+                Some(ok)
+            })();
+            device.free_memory(memory, None);
+            r
+        })();
+        device.destroy_buffer(buffer, None);
+        r
+    })();
+    device.destroy_device(None);
+    r
+}
+
+#[cfg(not(unix))]
+unsafe fn probe_dmabuf_mmap(_: &ash::Instance, _: vk::PhysicalDevice, _: &[vk::QueueFamilyProperties]) -> Option<bool> { None }
+
+/// Whether `fd` can be mapped `PROT_READ | PROT_WRITE`, `MAP_SHARED` for `len` bytes (and unmapped again).
+#[cfg(unix)]
+fn mmap_works(fd: i32, len: usize) -> bool {
+    unsafe {
+        let p = libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0);
+        if p == libc::MAP_FAILED {
+            return false;
+        }
+        libc::munmap(p, len);
+        true
     }
 }
 
@@ -848,6 +1061,152 @@ mod tests {
         assert_eq!((depth, in_str), (0, false));
         let e = report(&[], Some("pci:zz"), LIVE, &[], true);
         assert!(e.contains(r#""chosen":null"#) && e.contains(r#""error":"GPU selector \"pci:zz\": not a PCI address"#), "{e}");
+    }
+
+    /// A 32-lane GPU (NVIDIA, or Intel's 8..32) with every stage reporting required sizes.
+    const fn lanes(min: u32, max: u32) -> Caps {
+        Caps { subgroup: SubgroupLimits { min, max, stages: SubgroupLimits::ENGINE_STAGES }, ..Caps::ALL }
+    }
+    const NVIDIA: Caps = lanes(32, 32);
+
+    /// INVARIANT (#gpu-preflight): the renderer needs 64-lane required subgroups; a 32-lane GPU is `missing`
+    /// them with the reason the setup wizard shows, never green.
+    #[test]
+    fn a_32_lane_gpu_lacks_64_lane_subgroups_and_is_not_chosen() {
+        let want = "64-lane subgroups (AMD RDNA2+ RADV required; device max is 32)";
+        assert_eq!(NVIDIA.missing(LIVE), [want]);
+        assert_eq!(lanes(8, 32).missing(Needs::RENDERER), [want]);
+        // The memory layer alone does not render, so it does not need them.
+        assert!(NVIDIA.missing(Needs::umem(false)).is_empty());
+        let devs = [gpu("RTX 4060", GpuType::Discrete, 3, NVIDIA)];
+        let e = choose(&devs, None, LIVE).unwrap_err();
+        assert!(e.contains(&format!("lacks {want}")), "{e}");
+        // An able integrated RDNA GPU is taken over it.
+        let devs = [gpu("RTX 4060", GpuType::Discrete, 3, NVIDIA), gpu("Radeon 780M", GpuType::Integrated, 0xc5, Caps::ALL)];
+        assert_eq!(choose(&devs, None, LIVE).unwrap().index, 1);
+        assert!(Caps::ALL.missing(LIVE).is_empty());
+    }
+
+    #[test]
+    fn subgroup_support_needs_the_range_and_every_engine_stage() {
+        let st = |f: vk::ShaderStageFlags| Caps { subgroup: SubgroupLimits { min: 32, max: 64, stages: f }, ..Caps::ALL };
+        let c = vk::ShaderStageFlags::COMPUTE;
+        assert!(st(SubgroupLimits::ENGINE_STAGES).missing(LIVE).is_empty());
+        let m = st(c).missing(LIVE);
+        assert_eq!(m.len(), 1);
+        assert!(m[0].starts_with("64-lane subgroups on the task/mesh stage(s) (AMD RDNA2+ RADV required"), "{m:?}");
+        assert!(st(vk::ShaderStageFlags::empty()).missing(LIVE)[0].contains("compute/task/mesh"));
+        // A range that starts above 64 (no such device today) is named too.
+        assert!(lanes(128, 128).missing(LIVE)[0].contains("device min is 128"));
+        // No subgroup size control reported: say so, and on a pre-1.3 device only "Vulkan 1.3".
+        let none = Caps { subgroup: SubgroupLimits::default(), ..Caps::ALL };
+        assert!(none.missing(LIVE)[0].contains("reports no subgroup size control"));
+        assert_eq!(Caps { vulkan_1_3: false, ..none }.missing(LIVE), ["Vulkan 1.3"]);
+    }
+
+    #[test]
+    fn required_subgroup_sizes_are_clamped_into_the_device_range() {
+        let (c, g, mesh) = (vk::ShaderStageFlags::COMPUTE, vk::ShaderStageFlags::FRAGMENT, vk::ShaderStageFlags::MESH_EXT);
+        let rdna = SubgroupLimits::RDNA;
+        assert_eq!((rdna.clamp(c, 64), rdna.clamp(c, 32), rdna.clamp(mesh, 64)), (Some(64), Some(32), Some(64)));
+        assert!(rdna.allows(c, 64) && rdna.allows(c, 32) && !rdna.allows(c, 16) && !rdna.allows(c, 48) && !rdna.allows(c, 128));
+        // 64 on a 32-lane device is not asked for: the nearest valid size is.
+        let nv = SubgroupLimits { min: 32, max: 32, stages: SubgroupLimits::ENGINE_STAGES };
+        assert_eq!((nv.clamp(c, 64), nv.clamp(mesh, 64), nv.clamp(c, 32)), (Some(32), Some(32), Some(32)));
+        assert!(!nv.allows(c, 64));
+        let intel = SubgroupLimits { min: 8, max: 32, stages: SubgroupLimits::ENGINE_STAGES };
+        assert_eq!((intel.clamp(c, 64), intel.clamp(c, 4), intel.clamp(c, 16)), (Some(32), Some(8), Some(16)));
+        // Non-power-of-two wants round up inside the range.
+        assert_eq!(rdna.clamp(c, 48), Some(64));
+        // A stage the device lists no required size for (graphics) and an unreported range ask for none.
+        assert_eq!(rdna.clamp(g, 64), None);
+        assert_eq!(SubgroupLimits::default().clamp(c, 64), None);
+        assert_eq!(SubgroupLimits { min: 64, max: 32, ..rdna }.clamp(c, 64), None);
+        let compute_only = SubgroupLimits { stages: c, ..rdna };
+        assert_eq!((compute_only.clamp(c, 64), compute_only.clamp(mesh, 64)), (Some(64), None));
+    }
+
+    #[test]
+    fn a_dma_buf_that_cannot_be_mapped_is_missing_for_title_memory_only() {
+        let w = "CPU mmap of exported Vulkan dma-buf";
+        let bad = Caps { dmabuf_mmap: Some(false), ..Caps::ALL };
+        assert_eq!(bad.missing(LIVE), [w]);
+        assert_eq!(bad.missing(Needs::umem(false)), [w]);
+        assert!(bad.missing(Needs::RENDERER).is_empty());
+        // Not probed (software device, no extensions, probe could not run) is not held against it.
+        assert!(Caps { dmabuf_mmap: None, ..Caps::ALL }.missing(LIVE).is_empty());
+        let devs = [gpu("RTX 4060", GpuType::Discrete, 3, bad)];
+        assert!(choose(&devs, None, LIVE).unwrap_err().contains(&format!("lacks {w}")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mmap_probe_tells_mappable_fds_from_unmappable_ones() {
+        use std::os::fd::AsRawFd;
+        let path = std::env::temp_dir().join(format!("umem-gpusel-mmap-{}", std::process::id()));
+        let f = std::fs::File::options().read(true).write(true).create(true).truncate(true).open(&path).unwrap();
+        f.set_len(64 * 1024).unwrap();
+        assert!(mmap_works(f.as_raw_fd(), 64 * 1024));
+        drop(f);
+        let _ = std::fs::remove_file(&path);
+        // A pipe (like a dma-buf the driver does not let the CPU map) refuses mmap.
+        let mut p = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(p.as_mut_ptr()) }, 0);
+        assert!(!mmap_works(p[0], 64 * 1024));
+        unsafe { libc::close(p[0]); libc::close(p[1]); }
+    }
+
+    /// `types`: (property flags, heap); `heaps`: (size, device-local).
+    fn mem(types: &[(vk::MemoryPropertyFlags, u32)], hs: &[(u64, bool)]) -> vk::PhysicalDeviceMemoryProperties {
+        let mut mp = heaps(hs);
+        mp.memory_type_count = types.len() as u32;
+        for (i, &(property_flags, heap_index)) in types.iter().enumerate() {
+            mp.memory_types[i] = vk::MemoryType { property_flags, heap_index };
+        }
+        mp
+    }
+
+    #[test]
+    fn resizable_bar_is_off_when_cpu_visible_vram_is_the_256_mib_window() {
+        use vk::MemoryPropertyFlags as F;
+        let (g, m) = (crate::GIB, crate::MIB);
+        let vis = F::DEVICE_LOCAL | F::HOST_VISIBLE | F::HOST_COHERENT;
+        // Without ReBAR: 8 GiB device-local heap plus a separate 256 MiB visible one (RADV, NVIDIA).
+        let off = mem(&[(F::DEVICE_LOCAL, 0), (F::HOST_VISIBLE | F::HOST_COHERENT, 1), (vis, 2)], &[(8 * g, true), (32 * g, false), (256 * m, true)]);
+        assert!(!rebar_enabled(&off, GpuType::Discrete));
+        assert!(!rebar_enabled(&mem(&[(vis, 0)], &[(246 * m, true)]), GpuType::Discrete));
+        // With ReBAR the visible type lives in the whole VRAM heap.
+        let on = mem(&[(F::DEVICE_LOCAL, 0), (vis, 0), (F::HOST_VISIBLE, 1)], &[(16 * g, true), (32 * g, false)]);
+        assert!(rebar_enabled(&on, GpuType::Discrete));
+        assert!(rebar_enabled(&mem(&[(vis, 0)], &[(256 * m + 1, true)]), GpuType::Discrete));
+        // Shared-memory and software devices have no window to resize; no visible VRAM type, nothing to warn of.
+        for k in [GpuType::Integrated, GpuType::Cpu, GpuType::Virtual] {
+            assert!(rebar_enabled(&off, k), "{k:?}");
+        }
+        assert!(rebar_enabled(&mem(&[(F::DEVICE_LOCAL, 0)], &[(8 * g, true)]), GpuType::Discrete));
+        assert!(rebar_enabled(&mem(&[], &[]), GpuType::Discrete));
+    }
+
+    #[test]
+    fn missing_resizable_bar_is_a_warning_in_the_line_and_the_json_not_a_requirement() {
+        let no_bar = Caps { rebar: false, ..Caps::ALL };
+        assert!(no_bar.missing(LIVE).is_empty());
+        let devs = [gpu("RX 9070 XT", GpuType::Discrete, 3, no_bar), gpu("RX 6600", GpuType::Discrete, 8, Caps::ALL)];
+        assert_eq!(choose(&devs, None, LIVE).unwrap().index, 0, "a warning never rejects the device");
+        assert!(devs[0].line(LIVE).contains("| can run the engine | WARNING: Resizable BAR is off"), "{}", devs[0].line(LIVE));
+        assert!(!devs[1].line(LIVE).contains("WARNING"));
+        let j = report(&devs, None, LIVE, &[], true);
+        assert!(j.contains(r#""able":true,"missing":[],"rebar":false,"warnings":["Resizable BAR is off"#), "{j}");
+        assert!(j.contains(r#""able":true,"missing":[],"rebar":true,"warnings":[],"vrs":true"#), "{j}");
+    }
+
+    /// The launcher reads `"able"` (apps/boxon-gui gpu.rs): false with the reason in `missing` for a 32-lane GPU.
+    #[test]
+    fn json_report_marks_a_32_lane_gpu_not_able_with_the_reason() {
+        let devs = [gpu("RTX 4060", GpuType::Discrete, 3, NVIDIA)];
+        let j = report(&devs, None, LIVE, &[], true);
+        assert!(j.contains(r#""able":false,"missing":["64-lane subgroups (AMD RDNA2+ RADV required; device max is 32)"]"#), "{j}");
+        assert!(j.contains(r#""chosen":null"#), "{j}");
     }
 
     /// `heaps`: (size, device-local); one type per heap (the selection reads heaps only).

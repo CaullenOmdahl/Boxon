@@ -51,7 +51,28 @@ the loader's own settings (`VK_DRIVER_FILES`) if it matters.
 - umem (title memory): `VK_KHR_external_memory_fd`, `VK_EXT_external_memory_dma_buf`,
   `sparseBinding` + `sparseResidencyBuffer`, a non-graphics queue family with sparse binding,
   `bufferDeviceAddressCaptureReplay`;
-- the renderer (vkback): `VK_EXT_descriptor_buffer`, `VK_EXT_robustness2`, `VK_EXT_mesh_shader`.
+- umem also needs a **CPU `mmap` of an exported dma-buf**: while it lists the devices, umem makes a
+  64 KiB exportable buffer on each non-software device that offers both export extensions, exports
+  its dma-buf, maps it `PROT_READ | PROT_WRITE`, `MAP_SHARED`, and frees everything (a temporary
+  device; `gpusel::probe_dmabuf_mmap`). A driver whose exports the kernel will not map (every title
+  chunk is mapped) lacks "CPU mmap of exported Vulkan dma-buf" and is refused here, instead of failing
+  when the first chunk is made. A probe that could not run (no exportable buffer, out of memory) is
+  inconclusive and not held against the device;
+- the renderer (vkback): `VK_EXT_descriptor_buffer`, `VK_EXT_robustness2`, `VK_EXT_mesh_shader`, and
+  **64-lane required subgroups** on the compute, task and mesh stages: the device's
+  `VkPhysicalDeviceSubgroupSizeControlProperties` must have `minSubgroupSize <= 64 <= maxSubgroupSize`
+  and list COMPUTE, TASK and MESH in `requiredSubgroupSizeStages` (`gpusel::SubgroupLimits`). A
+  32-lane GPU (NVIDIA, Intel) lacks "64-lane subgroups (AMD RDNA2+ RADV required; device max is 32)",
+  so it is not shown as able and not chosen, instead of starting and black-screening on invalid
+  `requiredSubgroupSize` usage. vkback also validates every required size it chains
+  (`pipejob::validate_size`: clamped into the device's range, none where the stage cannot require one;
+  counted in the `vk.log` pipeline line) for the replay tools and an explicit selector.
+
+**Warnings** (never a requirement): `GpuInfo::warnings`. A discrete GPU whose largest
+`DEVICE_LOCAL | HOST_VISIBLE` heap is 256 MiB or less has no resizable BAR (`Caps::rebar`,
+`gpusel::rebar_enabled`): the report line, the JSON and the launcher's graphics check say so, and
+title memory falls back to slower PCIe-visible memory. Integrated and software devices share system
+memory and never warn.
 
 Which devices meet them is whatever the driver reports, not a table kept here: `boxon config` shows
 it per device ("can run the engine", or what it lacks).
@@ -88,11 +109,13 @@ gpu chosen  : AMD Radeon RX 6800 (RADV NAVI21) (discrete, 0000:0b:00.0): named b
 {"selector": "0b:00.0", "selector_parsed": "pci:0000:0b:00.0", "selector_unmatched": false,
  "devices": [{"name": "...", "type": "discrete", "vendor_id": "1002", "device_id": "73bf",
               "driver": "radv", "pci": "0000:0b:00.0", "uuid": "...", "local_heap_bytes": 17163091968,
-              "select_with": "pci:0000:0b:00.0", "missing": []}],
+              "select_with": "pci:0000:0b:00.0", "able": true, "missing": [], "rebar": true,
+              "warnings": [], "vrs": true}],
  "chosen": 0, "reason": "...", "error": null, "notes": []}
 ```
 
-`select_with` is the selector to store for that device; `chosen` is a position in this report's
+`able` is true when `missing` is empty (the launcher's "usable"; `missing` holds the reasons, shown in
+the setup check); `warnings` are non-fatal (`rebar` false: resizable BAR is off). `select_with` is the selector to store for that device; `chosen` is a position in this report's
 `devices` only (never store it); `error` is set, and `chosen` null, when no device would be used.
 
 For the list, the report removes `DRI_PRIME` and `MESA_VK_DEVICE_SELECT*` from its own process

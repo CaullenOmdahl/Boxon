@@ -202,6 +202,7 @@ impl Dev {
             let props = instance.get_physical_device_properties(phys);
             let vendor_id = props.vendor_id;
             crate::pipejob::init_vendor_id(vendor_id);
+            crate::pipejob::init_subgroup_limits(umem::gpusel::SubgroupLimits::query(&instance, phys));
             let name = props.device_name_as_c_str().map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
             let family = instance
                 .get_physical_device_queue_family_properties(phys)
@@ -333,6 +334,7 @@ impl Dev {
             let props = instance.get_physical_device_properties(phys);
             let vendor_id = props.vendor_id;
             crate::pipejob::init_vendor_id(vendor_id);
+            crate::pipejob::init_subgroup_limits(umem::gpusel::SubgroupLimits::query(&instance, phys));
             let name = props.device_name_as_c_str().map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
             let queue = dev.get_device_queue(family, 0);
             let pool = dev

@@ -7,7 +7,9 @@
 //! with its vertex input already worked out.
 //!
 //! Every stage of these (the title's) pipelines gets the same required subgroup size and buffer
-//! robustness chain (`stage_infos`; `dev/robust.rs`, #263).
+//! robustness chain (`stage_infos`; `dev/robust.rs`, #263). The subgroup size is what the title wants
+//! (`stage_size_for`) checked against the device's `VkPhysicalDeviceSubgroupSizeControlProperties`
+//! (`validate_size`, limits set by `Dev` at creation), never an invalid request.
 //!
 //! The `VkPipelineCache` is shared by the workers (it is internally synchronised) and saved to
 //! `~/.cache/boxon/vkback/` (`$XDG_CACHE_HOME` first); the driver checks that saved data
@@ -77,17 +79,75 @@ impl Code {
 pub static WAVES_UNKNOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static WAVE32_STAGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The required subgroup size of a stage, 0 lanes = none (`None`).
+/// The device's `VkPhysicalDeviceSubgroupSizeControlProperties` (`init_subgroup_limits`, set where the
+/// device is made); `max == 0` until then, which [`stage_size`] reads as "not known: ask for what the
+/// title wants" (the offline tools that never open a device).
+static SG_MIN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static SG_MAX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static SG_STAGES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Required sizes changed because the device could not take them as asked, and stages that asked for
+/// one the device cannot require at all (made without it, the driver chooses). Both are 0 on a device
+/// that passes preflight (`umem::gpusel::Caps::missing`: 64 lanes on compute, task and mesh).
+pub static SUBGROUP_CLAMPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static SUBGROUP_DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Records the device's required-subgroup-size range and stages (`Dev::new`, `Dev::from_umem`).
+pub(crate) fn init_subgroup_limits(l: umem::gpusel::SubgroupLimits) {
+    use std::sync::atomic::Ordering::Relaxed;
+    SG_MIN.store(l.min, Relaxed);
+    SG_STAGES.store(l.stages.as_raw(), Relaxed);
+    SG_MAX.store(l.max, Relaxed);
+}
+
+fn subgroup_limits() -> Option<umem::gpusel::SubgroupLimits> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let max = SG_MAX.load(Relaxed);
+    (max != 0).then(|| umem::gpusel::SubgroupLimits { min: SG_MIN.load(Relaxed), max, stages: vk::ShaderStageFlags::from_raw(SG_STAGES.load(Relaxed)) })
+}
+
+/// The size a stage that wants `want` lanes may require on a device with `limits` (`None`: not known, take
+/// `want`), as the pure rule behind [`stage_size`]: `want` when valid, the nearest valid size otherwise, and
+/// 0 lanes = none when the stage cannot require a size at all.
+///
+/// INVARIANT (#gpu-preflight): a `VkPipelineShaderStageRequiredSubgroupSizeCreateInfo` is only chained for a
+/// size the device reports (`minSubgroupSize..=maxSubgroupSize`, a power of two, the stage in
+/// `requiredSubgroupSizeStages`); asking for 64 lanes on a 32-lane GPU is invalid usage (a crash or device
+/// loss in the driver), not a slow path. Preflight keeps such a device out of the engine
+/// (`gpusel::Caps::missing`); this keeps the tools and an explicit `BOXON_GPU` selection from emitting it.
+/// `gpl.rs` hashes this value, so a cache key always names what was actually required.
+pub(crate) fn validate_size(limits: Option<umem::gpusel::SubgroupLimits>, st: vk::ShaderStageFlags, want: u32) -> Option<u32> {
+    let Some(l) = limits else { return Some(want) };
+    match l.clamp(st, want) {
+        Some(n) => {
+            if n != want {
+                SUBGROUP_CLAMPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            Some(n)
+        }
+        None => {
+            SUBGROUP_DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            None
+        }
+    }
+}
+
+/// The required subgroup size of a stage, 0 lanes = none (`None`), as the device allows it
+/// ([`validate_size`] over [`stage_size_for`]).
+pub(crate) fn stage_size(st: vk::ShaderStageFlags, waves: Option<crate::shader::Waves>) -> Option<u32> {
+    stage_size_for(st, waves).and_then(|n| validate_size(subgroup_limits(), st, n))
+}
+
+/// The subgroup size a stage wants before the device is asked what it allows ([`stage_size`]).
 /// Mesh and task stages keep 64 lanes: RADV compiles mesh shaders as wave64 anyway
 /// (vkback-descriptors-and-hangs.md, `api_subgroup_size 64`), and the choice below was only
 /// measured for compute. Graphics stages ask for none (as before).
-pub(crate) fn stage_size(st: vk::ShaderStageFlags, waves: Option<crate::shader::Waves>) -> Option<u32> {
+fn stage_size_for(st: vk::ShaderStageFlags, waves: Option<crate::shader::Waves>) -> Option<u32> {
     // AGENTS.md rule 29: a compute stage runs at the wave size the console ran it ([`console_size`]),
     // never forced against a declaration. The A/B switch VKB_WAVES (64, vkd3d, driver) and its bisect
     // list VKB_WAVES_ONLY were removed in the instance-node merge (2026-11-29, rule 28): their removal
     // condition was met (interior scenes light correctly at console sizes with the structure builder on).
     match st {
-        vk::ShaderStageFlags::MESH_EXT | vk::ShaderStageFlags::TASK_EXT => Some(64),
+        vk::ShaderStageFlags::MESH_EXT | vk::ShaderStageFlags::TASK_EXT => Some(umem::gpusel::ENGINE_SUBGROUP),
         vk::ShaderStageFlags::COMPUTE => match waves {
             Some(w) => {
                 let n = console_size(w);
@@ -99,7 +159,7 @@ pub(crate) fn stage_size(st: vk::ShaderStageFlags, waves: Option<crate::shader::
             // (counted, reported with the pipeline counts: a cache made before the wave sizes were kept)
             None => {
                 WAVES_UNKNOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Some(64)
+                Some(umem::gpusel::ENGINE_SUBGROUP)
             }
         },
         _ => None,
@@ -1033,6 +1093,42 @@ mod wave_tests {
         assert_eq!(subgroup_size(w([32, 64, 0], [0, 0]), true), None);
         // a [WaveSize] is not overridden by the heuristic
         assert_eq!(subgroup_size(w([64, 0, 0], [0, 32]), true), Some(64));
+    }
+
+    /// INVARIANT (#gpu-preflight): a required subgroup size is only ever one the device reports; 64 lanes on a
+    /// 32-lane GPU becomes 32, and a stage the device lists no required sizes for asks for none.
+    #[test]
+    fn required_subgroup_size_is_validated_against_the_device() {
+        use super::{validate_size, SUBGROUP_CLAMPED, SUBGROUP_DROPPED};
+        use ash::vk::ShaderStageFlags as S;
+        use std::sync::atomic::Ordering::Relaxed;
+        use umem::gpusel::SubgroupLimits as L;
+        let nv = Some(L { min: 32, max: 32, stages: L::ENGINE_STAGES });
+        let intel = Some(L { min: 8, max: 32, stages: L::ENGINE_STAGES });
+        let (c0, d0) = (SUBGROUP_CLAMPED.load(Relaxed), SUBGROUP_DROPPED.load(Relaxed));
+        // Not known (no device opened): what the title wants, as before.
+        assert_eq!(validate_size(None, S::COMPUTE, 64), Some(64));
+        // RDNA takes both console sizes and mesh/task at 64 untouched.
+        let rdna = Some(L::RDNA);
+        assert_eq!((validate_size(rdna, S::COMPUTE, 64), validate_size(rdna, S::COMPUTE, 32), validate_size(rdna, S::MESH_EXT, 64), validate_size(rdna, S::TASK_EXT, 64)), (Some(64), Some(32), Some(64), Some(64)));
+        assert_eq!((SUBGROUP_CLAMPED.load(Relaxed), SUBGROUP_DROPPED.load(Relaxed)), (c0, d0), "valid sizes are not counted");
+        // A 32-lane device: 64 is invalid usage, so it is clamped (and counted).
+        assert_eq!((validate_size(nv, S::COMPUTE, 64), validate_size(nv, S::MESH_EXT, 64), validate_size(intel, S::COMPUTE, 64), validate_size(nv, S::COMPUTE, 32)), (Some(32), Some(32), Some(32), Some(32)));
+        assert_eq!(SUBGROUP_CLAMPED.load(Relaxed) - c0, 3);
+        // A stage outside requiredSubgroupSizeStages asks for none (counted).
+        let compute_only = Some(L { stages: S::COMPUTE, ..L::RDNA });
+        assert_eq!(validate_size(compute_only, S::MESH_EXT, 64), None);
+        assert_eq!(SUBGROUP_DROPPED.load(Relaxed) - d0, 1);
+    }
+
+    #[test]
+    fn stage_size_wants_64_for_mesh_and_task_and_the_console_size_for_compute() {
+        use super::stage_size_for;
+        use ash::vk::ShaderStageFlags as S;
+        assert_eq!((stage_size_for(S::MESH_EXT, None), stage_size_for(S::TASK_EXT, None)), (Some(64), Some(64)));
+        assert_eq!(stage_size_for(S::FRAGMENT, None), None);
+        assert_eq!(stage_size_for(S::COMPUTE, Some(w([32, 0, 0], [0, 0]))), Some(32));
+        assert_eq!(stage_size_for(S::COMPUTE, None), Some(64));
     }
 
     #[test]
