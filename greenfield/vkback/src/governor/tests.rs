@@ -554,3 +554,27 @@ fn a_lagging_slow_window_never_steps_the_scale_up_into_an_overload() {
     trace.extend((0..60).map(|_| cpu_bound(2.0 * T60)));
     assert!(scale_changes(&run(&mut g, trace)).is_empty());
 }
+
+#[test]
+fn outlier_trim_is_what_keeps_spikes_from_moving_the_scale() {
+    // One 250 ms spike every WINDOW_FAST frames puts exactly one spike in every fast window
+    // and at most four in every slow one, so an untrimmed mean would read 1.7 T (fast) and
+    // over 0.84 T (slow) on every frame. Only the p10..p90 trim keeps the scale still; the
+    // spike tests above would pass without it (one spike lasts under SUSTAIN_DOWN frames).
+    let spiky =
+        |base: f32| (0..3000).map(move |i| gpu(if i % WINDOW_FAST == 5 { 250.0 } else { base }));
+    let mut g = Governor::new(GovernorConfig::default());
+    let ds = run(&mut g, spiky(14.0));
+    assert!(scale_changes(&ds).is_empty());
+    assert!(ds[WINDOW_FAST..].iter().all(|d| d.bound == Bound::Within));
+    // And headroom with the same spikes still recovers along the slow window.
+    let mut g = Governor::new(GovernorConfig {
+        initial_scale: 0.85,
+        ..GovernorConfig::default()
+    });
+    let ds = run(&mut g, spiky(10.0));
+    let steps = scale_changes(&ds);
+    assert_eq!(steps.len(), 3, "{steps:?}");
+    assert!(steps.iter().all(|s| s.2 > s.1));
+    assert_eq!(ds.last().unwrap().scale, Some(1.0));
+}
