@@ -59,9 +59,11 @@ pub struct GlobalConfig {
     /// Custom may turn it off. Written to `overlay.conf` and `VKB_QUAD_SAMPLE_FADES`.
     pub quad_sample_fades: bool,
     /// Controller trigger haptics (#222): `strong`, `medium`, `weak` or `off`. A DualSense plays the
-    /// title's trigger levels as adaptive-trigger resistance at this strength; `off` leaves its triggers
-    /// free and folds the cues into the grip motors (and into XInput's high-frequency motor on other
-    /// pads). Medium is what the locked Series S/X profiles require. Exported as `BOXON_DS_TRIGGER_STRENGTH`.
+    /// title's trigger levels as adaptive-trigger resistance at this strength, and on native Windows
+    /// an Xbox One / Series / Elite pad on its impulse trigger motors (#284, `wgi_triggers`; not under
+    /// Wine); `off` leaves the triggers still and folds the cues into the grip motors (and into
+    /// XInput's high-frequency motor on other pads). Medium is what the locked Series S/X profiles
+    /// require. Exported as `BOXON_DS_TRIGGER_STRENGTH`.
     pub trigger_haptics: String,
     /// Controller lightbar (#222; since #284 every pad with one: DualSense, DualShock 4): `dynamic`
     /// (the runtime's own blue), `off`, or a fixed `blue`, `red`, `green`, `white` or `purple`. Dynamic is

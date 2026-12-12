@@ -16,9 +16,15 @@
 //! seconds. It skips XInput interfaces (`IG_` in the path) and any HID pad
 //! whose vendor and product an XInput interface also has (Wine and some
 //! drivers expose one pad both ways: XInput keeps it). It skips families
-//! XInput or Steam Input own ([`Family::read_over_hid`]), devices whose top
-//! collection is not a joystick, gamepad or multi-axis controller, and
-//! devices with no mapping line (logged once).
+//! XInput or Steam Input own ([`Family::read_over_hid`]), pads Steam Input
+//! presents as its virtual pad (`SDL_GAMECONTROLLER_IGNORE_DEVICES`,
+//! [`SteamIgnore`]), devices whose top collection is not a joystick, gamepad
+//! or multi-axis controller, and devices with no mapping line (logged once).
+//!
+//! Identity for others: [`hid_records`] and [`xinput_records`] report the
+//! same records the scan decides on (the launcher's Windows detector lists
+//! them), and [`slot_family`] names the model in an XInput slot from
+//! `XInputGetCapabilitiesEx` (`boxon_core::controller::host`).
 //!
 //! Threads: per pad, `hidpad-N` reads (and attaches and detaches its
 //! output) and `hidpad-out-N` writes, on separate handles because Windows
@@ -41,6 +47,7 @@ use std::sync::{Mutex, MutexGuard, Once, PoisonError};
 use std::time::Duration;
 
 use boxon_core::controller::family::{HidDriver, InputPath};
+use boxon_core::controller::host::{self, HidRecord, SteamIgnore, XInputRecord};
 use boxon_core::controller::sdl::{Bus, Guid, Ids, Mapping, RawState};
 use boxon_core::controller::{Family, LogicalPad};
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
@@ -49,17 +56,20 @@ use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
     SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
 };
 use windows_sys::Win32::Devices::HumanInterfaceDevice::{
-    GUID_DEVINTERFACE_HID, HID_USAGE_GENERIC_GAMEPAD, HID_USAGE_GENERIC_HATSWITCH,
-    HID_USAGE_GENERIC_JOYSTICK, HID_USAGE_GENERIC_MULTI_AXIS_CONTROLLER, HID_USAGE_GENERIC_RX,
-    HID_USAGE_GENERIC_RY, HID_USAGE_GENERIC_RZ, HID_USAGE_GENERIC_X, HID_USAGE_GENERIC_Y,
-    HID_USAGE_GENERIC_Z, HID_USAGE_PAGE_BUTTON, HID_USAGE_PAGE_GENERIC, HIDD_ATTRIBUTES, HIDP_CAPS,
-    HIDP_STATUS_SUCCESS, HIDP_VALUE_CAPS, HidD_FreePreparsedData, HidD_GetAttributes,
-    HidD_GetFeature, HidD_GetPreparsedData, HidD_GetProductString, HidD_SetOutputReport,
-    HidP_GetCaps, HidP_GetUsageValue, HidP_GetUsages, HidP_GetValueCaps, HidP_Input,
+    GUID_DEVINTERFACE_HID, HID_USAGE_GENERIC_HATSWITCH, HID_USAGE_GENERIC_RX, HID_USAGE_GENERIC_RY,
+    HID_USAGE_GENERIC_RZ, HID_USAGE_GENERIC_X, HID_USAGE_GENERIC_Y, HID_USAGE_GENERIC_Z,
+    HID_USAGE_PAGE_BUTTON, HID_USAGE_PAGE_GENERIC, HIDD_ATTRIBUTES, HIDP_CAPS, HIDP_STATUS_SUCCESS,
+    HIDP_VALUE_CAPS, HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetFeature,
+    HidD_GetPreparsedData, HidD_GetProductString, HidD_SetOutputReport, HidP_GetCaps,
+    HidP_GetUsageValue, HidP_GetUsages, HidP_GetValueCaps, HidP_Input,
 };
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile, WriteFile,
+};
+use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::UI::Input::XboxController::{
+    XINPUT_CAPABILITIES, XINPUT_CAPS_WIRELESS, XINPUT_FLAG_GAMEPAD, XInputGetCapabilities,
 };
 
 use super::dualsense_output::{Haptics, Output, Protocol, ReportSink, Transport, bluetooth_input};
@@ -139,18 +149,90 @@ pub fn latest(index: usize) -> Option<Reading> {
     with_registry(|r| r.readings.get(index).copied().flatten())
 }
 
-/// The model of the XInput pads, when every XInput interface is the same
-/// family; else [`Family::XInput`]. XInput itself does not say which pad
-/// plays a slot.
-pub fn xinput_family() -> Family {
-    let ids = with_registry(|r| r.xinput_ids.clone());
-    let mut families = ids
-        .iter()
-        .map(|&(v, p)| Family::from_ids(v, p).unwrap_or(Family::XInput));
-    match families.next() {
-        Some(first) if families.all(|f| f == first) => first,
-        _ => Family::XInput,
+/// The model of the pad in an XInput slot whose capabilities are `record`
+/// ([`xinput_record`]): its own ids, else the one family every XInput
+/// (`IG_`) interface has, else [`Family::XInput`]
+/// ([`host::xinput_slot_family`]).
+pub fn slot_family(record: Option<XInputRecord>) -> Family {
+    let ig_ids = with_registry(|r| r.xinput_ids.clone());
+    host::xinput_slot_family(record.and_then(|r| r.ids), &ig_ids)
+}
+
+/// `XINPUT_CAPABILITIES_EX`: the documented capabilities, then the pad's
+/// USB ids (the layout SDL and Wine use).
+#[repr(C)]
+#[derive(Default)]
+struct CapabilitiesEx {
+    capabilities: XINPUT_CAPABILITIES,
+    vendor: u16,
+    product: u16,
+    version: u16,
+    unknown1: u16,
+    unknown2: u32,
+}
+
+/// `XInputGetCapabilitiesEx` (`xinput1_4.dll` ordinal 108; the first
+/// argument must be 1).
+type GetCapabilitiesEx = unsafe extern "system" fn(u32, u32, u32, *mut CapabilitiesEx) -> u32;
+
+fn get_capabilities_ex() -> Option<GetCapabilitiesEx> {
+    static FOUND: std::sync::OnceLock<Option<GetCapabilitiesEx>> = std::sync::OnceLock::new();
+    *FOUND.get_or_init(|| {
+        let name: Vec<u16> = "xinput1_4.dll".encode_utf16().chain([0]).collect();
+        // SAFETY: a NUL-terminated name; the module stays loaded for the
+        // process (XInput is linked anyway).
+        let module = unsafe { LoadLibraryW(name.as_ptr()) };
+        if module.is_null() {
+            return None;
+        }
+        // SAFETY: lookup by ordinal (a pointer value below 0x10000).
+        let found = unsafe { GetProcAddress(module, 108 as *const u8) }?;
+        // SAFETY: ordinal 108 of xinput1_4 has this signature (SDL, Wine).
+        Some(unsafe {
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, GetCapabilitiesEx>(found)
+        })
+    })
+}
+
+/// The pad in XInput slot `slot`, if one is connected: its ids where
+/// `XInputGetCapabilitiesEx` exists, and whether it is wireless. Slow for an
+/// empty slot; callers poll it rarely.
+pub fn xinput_record(slot: u8) -> Option<XInputRecord> {
+    if let Some(ex) = get_capabilities_ex() {
+        let mut caps = CapabilitiesEx::default();
+        // SAFETY: room for the extended capabilities; 1 is the required
+        // first argument.
+        if unsafe { ex(1, u32::from(slot), XINPUT_FLAG_GAMEPAD, &mut caps) } == 0 {
+            return Some(XInputRecord {
+                slot,
+                ids: Some((caps.vendor, caps.product)),
+                wireless: caps.capabilities.Flags & XINPUT_CAPS_WIRELESS != 0,
+            });
+        }
+        // An implementation that refuses the extended query (or an empty
+        // slot): the documented one still says whether a pad is there.
     }
+    let mut caps = XINPUT_CAPABILITIES::default();
+    // SAFETY: room for the capabilities.
+    if unsafe { XInputGetCapabilities(u32::from(slot), XINPUT_FLAG_GAMEPAD, &mut caps) } != 0 {
+        return None;
+    }
+    Some(XInputRecord {
+        slot,
+        ids: None,
+        wireless: caps.Flags & XINPUT_CAPS_WIRELESS != 0,
+    })
+}
+
+/// Every connected XInput slot.
+pub fn xinput_records() -> Vec<XInputRecord> {
+    (0..MAX_PADS as u8).filter_map(xinput_record).collect()
+}
+
+/// Every present HID interface's identity (query-only access; nothing is
+/// read or written).
+pub fn hid_records() -> Vec<HidRecord> {
+    device_paths().iter().filter_map(|p| probe(p)).collect()
 }
 
 /// A handle opened for writing output reports; `set_report` sends them as
@@ -198,20 +280,10 @@ impl Drop for HidSink {
 const WRITE_INTERVAL: Duration = Duration::from_millis(4);
 
 /// Starts pad `index`'s writer thread, and (once) releases every pad if one
-/// of our threads panics.
+/// of our threads panics (`modules::quiet_controllers_on_panic`).
 fn start_writer(index: usize) {
-    static HOOK: Once = Once::new();
     static WRITERS: [Once; MAX_PADS] = [const { Once::new() }; MAX_PADS];
-    HOOK.call_once(|| {
-        let previous = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            // INVARIANT (#222): a panic never leaves a pad vibrating.
-            for out in &OUTPUTS {
-                out.quiet_now();
-            }
-            previous(info);
-        }));
-    });
+    super::quiet_controllers_on_panic();
     WRITERS[index].call_once(|| {
         let _ = std::thread::Builder::new()
             .name(format!("hidpad-out-{index}"))
@@ -322,18 +394,8 @@ impl Drop for Pad {
     }
 }
 
-/// What a scan learns about an interface without keeping it open.
-struct Probe {
-    vendor: u16,
-    product: u16,
-    version: u16,
-    usage_page: u16,
-    usage: u16,
-    name: String,
-}
-
-/// Reads an interface's ids, top collection and product name.
-fn probe(path: &[u16]) -> Option<Probe> {
+/// Reads an interface's ids, top collection, product name and bus.
+fn probe(path: &[u16]) -> Option<HidRecord> {
     // Query-only access: enough for attributes, and allowed on interfaces
     // another driver holds.
     let handle = open(path, 0)?;
@@ -367,13 +429,16 @@ fn probe(path: &[u16]) -> Option<Probe> {
     } else {
         String::new()
     };
-    known.then_some(Probe {
+    let text = String::from_utf16_lossy(path);
+    known.then(|| HidRecord {
         vendor: attributes.VendorID,
         product: attributes.ProductID,
         version: attributes.VersionNumber,
         usage_page: usage.0,
         usage: usage.1,
         name,
+        bus: host::bus_from_path(&text),
+        xinput: is_xinput_path(path),
     })
 }
 
@@ -387,6 +452,8 @@ fn is_xinput_path(path: &[u16]) -> bool {
 /// One pass over the HID interfaces: notes XInput's pads and starts a
 /// reader for every new usable pad while an index is free.
 fn scan() {
+    static STEAM: std::sync::LazyLock<SteamIgnore> =
+        std::sync::LazyLock::new(|| SteamIgnore::from_var(|k| std::env::var(k).ok()));
     let paths = device_paths();
     let mut xinput_ids = Vec::new();
     let mut candidates = Vec::new();
@@ -408,22 +475,9 @@ fn scan() {
     for path in candidates {
         let Some(found) = probe(&path) else { continue };
         let family = Family::resolve(found.vendor, found.product, &found.name);
-        let gamepad = found.usage_page == HID_USAGE_PAGE_GENERIC
-            && [
-                HID_USAGE_GENERIC_JOYSTICK,
-                HID_USAGE_GENERIC_GAMEPAD,
-                HID_USAGE_GENERIC_MULTI_AXIS_CONTROLLER,
-            ]
-            .contains(&found.usage);
-        let reason = if !gamepad {
-            Some("not a gamepad collection")
-        } else if !family.read_over_hid() {
-            Some("read through XInput / Steam Input")
-        } else if xinput_ids.contains(&(found.vendor, found.product)) {
-            Some("XInput has the same pad")
-        } else {
-            None
-        };
+        let gamepad = found.is_pad_collection();
+        let reason =
+            pad_map::hid_skip(&found, family, &xinput_ids, &STEAM).map(pad_map::HidSkip::reason);
         let guid = Guid::from_ids(Ids {
             bus: Bus::Usb,
             vendor: found.vendor,
@@ -831,6 +885,16 @@ mod tests {
         assert!(dualsense_input_report(&[0x31, 0]));
         assert!(!dualsense_input_report(&[0x02, 0]));
         assert!(!dualsense_input_report(&[]));
+    }
+
+    /// The extended capabilities keep the layout `XInputGetCapabilitiesEx`
+    /// writes: the ids right after the 20-byte documented part.
+    #[test]
+    fn capabilities_ex_layout() {
+        assert_eq!(std::mem::size_of::<XINPUT_CAPABILITIES>(), 20);
+        assert_eq!(std::mem::offset_of!(CapabilitiesEx, vendor), 20);
+        assert_eq!(std::mem::offset_of!(CapabilitiesEx, product), 22);
+        assert_eq!(std::mem::size_of::<CapabilitiesEx>(), 32);
     }
 
     #[test]

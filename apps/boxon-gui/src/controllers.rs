@@ -9,24 +9,40 @@
 //! to save and a fresh view to draw. Remap targets are the same
 //! [`Action`]s the keyboard binds.
 //!
-//! The panel also lists the pads plugged into this machine, read from Linux
-//! sysfs ([`detect_in`], with the root injectable for tests; nothing here
-//! opens a device), each with its family and what Boxon drives on it
-//! ([`Family::support`]: driven, or disabled with the reason), checks a user
-//! mapping file the way the HLE will load it, and shows the prompt style the
-//! last run published ([`prompt_style_path`]).
+//! The panel also lists the pads plugged into this machine, each with its
+//! family and what Boxon drives on it ([`Family::support`] for the platform
+//! the runtime runs on, `wgi_triggers::runtime_platform`: driven, or disabled
+//! with the reason):
 //!
-//! Threading: pure functions and short file reads; the commands hold no state.
+//! * on Linux from sysfs ([`detect_in`], with the root injectable for tests;
+//!   nothing here opens a device);
+//! * on Windows from the HID interfaces and XInput slots the HLE itself
+//!   enumerates (`hidpad::hid_records` / `xinput_records`, behind
+//!   [`HostPads`]), turned into views by [`detect_windows`] with the HLE's own
+//!   rules (`host::xinput_slot_family`, `pad_map::hid_skip`), so the panel
+//!   shows what a run will read. HID interfaces are opened for attributes
+//!   only (no access rights); nothing is read or written.
+//!
+//! It also checks a user mapping file the way the HLE will load it, and
+//! shows the prompt style the last run published ([`prompt_style_path`]).
+//!
+//! Threading: pure functions, short file reads and device queries; the
+//! commands hold no state.
 
 use std::path::{Path, PathBuf};
 
-use boxon_core::controller::family::{Feature, InputPath, Support, built_in};
+use boxon_core::controller::family::{Feature, InputPath, Platform, Support, built_in};
+use boxon_core::controller::host::{
+    self as pads, HidRecord, STEAM_VIRTUAL_PAD, SteamIgnore, XInputRecord,
+};
 use boxon_core::controller::remap::{
     ALL_PADS, EditError, MAX_DEADZONE, PlayerLeds, Remap, UNBOUND,
 };
 use boxon_core::controller::sdl::{Bus, Database, Guid, Ids};
 use boxon_core::controller::{Axis, Control, ControllerSettings, Family, PromptStyle};
 use boxon_core::key_bindings::Action;
+use boxon_hle::modules::pad_map::{HidSkip, hid_skip};
+use boxon_hle::modules::wgi_triggers::runtime_platform;
 use serde::{Deserialize, Serialize};
 
 /// The file a run publishes its resolved prompt style to
@@ -62,7 +78,7 @@ pub struct FamilyView {
     pub features: Vec<FeatureView>,
 }
 
-fn family_view(family: Family) -> FamilyView {
+fn family_view(family: Family, platform: Platform) -> FamilyView {
     use boxon_core::controller::FaceLayout;
     FamilyView {
         id: family.id(),
@@ -82,7 +98,7 @@ fn family_view(family: Family) -> FamilyView {
         features: Feature::ALL
             .into_iter()
             .map(|f| {
-                let (state, detail) = match family.support(f) {
+                let (state, detail) = match family.support(f, platform) {
                     Support::Driven { note } => ("driven", note),
                     Support::Disabled { reason } => ("disabled", reason),
                     Support::Absent => ("absent", ""),
@@ -206,7 +222,10 @@ pub fn view(settings: &ControllerSettings, key: &str) -> ControllersView {
             })
             .collect(),
         axis_ids: Axis::ALL.into_iter().map(Axis::id).collect(),
-        families: Family::ALL.into_iter().map(family_view).collect(),
+        families: Family::ALL
+            .into_iter()
+            .map(|f| family_view(f, runtime_platform()))
+            .collect(),
         prompt_styles: PromptStyle::ALL
             .into_iter()
             .map(PromptStyle::as_str)
@@ -308,15 +327,32 @@ pub fn edit(settings: &ControllerSettings, profile: &str, op: &EditOp) -> EditRe
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DeviceView {
     pub name: String,
+    /// Hex ids; empty when the host does not report them.
     pub vendor: String,
     pub product: String,
-    /// `usb`, `bluetooth` or `other`.
+    /// `usb`, `bluetooth`, `wireless` (an XInput wireless pad) or `other`.
     pub bus: &'static str,
     pub family: FamilyView,
-    /// The SDL GUID the mapping database is searched with.
+    /// The SDL GUID the mapping database is searched with (empty without ids).
     pub guid: String,
     /// `not_needed` (XInput / Steam Input), `built_in`, `user` or `missing`.
     pub mapping: &'static str,
+    /// The XInput slot (0-3) the pad plays, for an XInput pad on Windows.
+    pub slot: Option<u8>,
+    /// Why Boxon reads it differently than its family suggests (empty when
+    /// nothing to say): Steam Input owns it, or it is Steam's virtual pad.
+    pub note: String,
+}
+
+const STEAM_VIRTUAL_NOTE: &str =
+    "Steam Input's virtual pad: it stands for a pad Steam reads; configure that pad in Steam";
+
+fn bus_id(bus: Bus) -> &'static str {
+    match bus {
+        Bus::Usb => "usb",
+        Bus::Bluetooth => "bluetooth",
+        _ => "other",
+    }
 }
 
 /// The answer to [`controllers_detect`].
@@ -329,11 +365,23 @@ pub struct DetectResult {
 }
 
 /// `BTN_JOYSTICK` / `BTN_GAMEPAD` in `linux/input-event-codes.h`.
+#[cfg_attr(
+    not(any(target_os = "linux", test)),
+    expect(dead_code, reason = "Linux detection; tested on every host")
+)]
 const BTN_JOYSTICK: usize = 0x120;
+#[cfg_attr(
+    not(any(target_os = "linux", test)),
+    expect(dead_code, reason = "Linux detection; tested on every host")
+)]
 const BTN_GAMEPAD: usize = 0x130;
 
 /// Whether a sysfs `capabilities/key` bitmap (hex words, most significant
 /// first, each one `unsigned long`) has `bit`.
+#[cfg_attr(
+    not(any(target_os = "linux", test)),
+    expect(dead_code, reason = "Linux detection; tested on every host")
+)]
 fn has_key(bitmap: &str, bit: usize) -> bool {
     let words: Vec<&str> = bitmap.split_whitespace().collect();
     let word_bits = usize::BITS as usize;
@@ -347,6 +395,10 @@ fn has_key(bitmap: &str, bit: usize) -> bool {
     u64::from_str_radix(word, 16).is_ok_and(|w| w >> (bit % word_bits) & 1 == 1)
 }
 
+#[cfg_attr(
+    not(any(target_os = "linux", test)),
+    expect(dead_code, reason = "Linux detection; tested on every host")
+)]
 fn hex_id(raw: &str) -> Option<u16> {
     u16::from_str_radix(raw.trim(), 16).ok()
 }
@@ -368,8 +420,17 @@ fn mapping_source(family: Family, guid: Guid, user: Option<&Database>) -> &'stat
 
 /// The pads under `root` (`/sys/class/input` on a real system): every input
 /// node whose key capabilities include a gamepad or joystick button, read
-/// from its `id/*` and `name` files. `user` is the user's mapping file.
-pub fn detect_in(root: &Path, user: Option<&Database>) -> std::io::Result<Vec<DeviceView>> {
+/// from its `id/*` and `name` files. `user` is the user's mapping file;
+/// `platform` decides what [`Family::support`] says.
+#[cfg_attr(
+    not(any(target_os = "linux", test)),
+    expect(dead_code, reason = "Linux detection; tested on every host")
+)]
+pub fn detect_in(
+    root: &Path,
+    user: Option<&Database>,
+    platform: Platform,
+) -> std::io::Result<Vec<DeviceView>> {
     let mut nodes: Vec<PathBuf> = std::fs::read_dir(root)?
         .filter_map(Result::ok)
         .map(|e| e.path())
@@ -408,17 +469,146 @@ pub fn detect_in(root: &Path, user: Option<&Database>) -> std::io::Result<Vec<De
             name,
             vendor: format!("{vendor:04x}"),
             product: format!("{product:04x}"),
-            bus: match bus {
-                Bus::Usb => "usb",
-                Bus::Bluetooth => "bluetooth",
-                _ => "other",
-            },
-            family: family_view(family),
+            bus: bus_id(bus),
+            family: family_view(family, platform),
             guid: guid.to_string(),
             mapping: mapping_source(family, guid, user),
+            slot: None,
+            note: if (vendor, product) == STEAM_VIRTUAL_PAD {
+                STEAM_VIRTUAL_NOTE.to_owned()
+            } else {
+                String::new()
+            },
         });
     }
     Ok(devices)
+}
+
+/// The pads a Windows host reports, as the HLE enumerates them; a fake in
+/// tests (the real one opens no device for reading or writing).
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(dead_code, reason = "Windows detection; tested on every host")
+)]
+pub trait HostPads {
+    /// Every present HID interface (`hidpad::hid_records`).
+    fn hid(&self) -> Vec<HidRecord>;
+    /// Every connected XInput slot (`hidpad::xinput_records`).
+    fn xinput(&self) -> Vec<XInputRecord>;
+}
+
+/// The real Windows host: the HLE's own enumeration.
+#[cfg(windows)]
+pub struct Win32Pads;
+
+#[cfg(windows)]
+impl HostPads for Win32Pads {
+    fn hid(&self) -> Vec<HidRecord> {
+        boxon_hle::modules::hidpad::hid_records()
+    }
+    fn xinput(&self) -> Vec<XInputRecord> {
+        boxon_hle::modules::hidpad::xinput_records()
+    }
+}
+
+/// The pads a Windows host reports, as the runtime will see them: every
+/// XInput slot (family from its own ids, `host::xinput_slot_family`), then
+/// every HID pad collection the HLE could read, minus those that are the
+/// same pad as an XInput slot (`pad_map::hid_skip`). A pad Steam Input
+/// presents is listed with that note, because the runtime leaves it to
+/// Steam. `platform` decides what [`Family::support`] says.
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(dead_code, reason = "Windows detection; tested on every host")
+)]
+pub fn detect_windows(
+    host: &dyn HostPads,
+    user: Option<&Database>,
+    steam: &SteamIgnore,
+    platform: Platform,
+) -> Vec<DeviceView> {
+    let hid = host.hid();
+    let slots = host.xinput();
+    let ig_ids: Vec<(u16, u16)> = hid
+        .iter()
+        .filter(|r| r.xinput)
+        .map(HidRecord::ids)
+        .collect();
+    let mut xinput_ids = ig_ids.clone();
+    xinput_ids.extend(slots.iter().filter_map(|s| s.ids));
+    let hex = |ids: Option<(u16, u16)>| {
+        ids.map_or((String::new(), String::new()), |(v, p)| {
+            (format!("{v:04x}"), format!("{p:04x}"))
+        })
+    };
+    let mut devices: Vec<DeviceView> = slots
+        .iter()
+        .map(|slot| {
+            let family = pads::xinput_slot_family(slot.ids, &ig_ids);
+            // The XInput interface's product string names the pad, if any.
+            let named = slot
+                .ids
+                .and_then(|ids| hid.iter().find(|r| r.xinput && r.ids() == ids))
+                .map(|r| r.name.clone())
+                .filter(|n| !n.is_empty());
+            let (vendor, product) = hex(slot.ids);
+            DeviceView {
+                name: named.unwrap_or_else(|| family.label().to_owned()),
+                vendor,
+                product,
+                bus: if slot.wireless { "wireless" } else { "usb" },
+                family: family_view(family, platform),
+                guid: slot.ids.map_or_else(String::new, |(vendor, product)| {
+                    Guid::from_ids(Ids {
+                        bus: Bus::Usb,
+                        vendor,
+                        product,
+                        version: 0,
+                    })
+                    .to_string()
+                }),
+                mapping: "not_needed",
+                slot: Some(slot.slot),
+                note: if slot.ids == Some(STEAM_VIRTUAL_PAD) {
+                    STEAM_VIRTUAL_NOTE.to_owned()
+                } else {
+                    String::new()
+                },
+            }
+        })
+        .collect();
+    for record in hid.iter().filter(|r| !r.xinput) {
+        let family = Family::resolve(record.vendor, record.product, &record.name);
+        let note = match hid_skip(record, family, &xinput_ids, steam) {
+            // Not a pad, or listed above as its XInput slot.
+            Some(HidSkip::NotAPad | HidSkip::XInputTwin) => continue,
+            Some(skip @ HidSkip::SteamInput) => skip.reason().to_owned(),
+            Some(HidSkip::NotReadOverHid) | None => String::new(),
+        };
+        let guid = Guid::from_ids(Ids {
+            bus: record.bus,
+            vendor: record.vendor,
+            product: record.product,
+            version: record.version,
+        });
+        let (vendor, product) = hex(Some(record.ids()));
+        devices.push(DeviceView {
+            name: record.name.clone(),
+            vendor,
+            product,
+            bus: bus_id(record.bus),
+            family: family_view(family, platform),
+            guid: guid.to_string(),
+            mapping: if note.is_empty() {
+                mapping_source(family, guid, user)
+            } else {
+                "not_needed"
+            },
+            slot: None,
+            note,
+        });
+    }
+    devices
 }
 
 /// The answer to [`controllers_db_check`].
@@ -524,32 +714,48 @@ pub fn controllers_edit(settings: ControllerSettings, profile: String, op: EditO
     edit(&settings, &profile, &op)
 }
 
-/// The pads plugged into this machine.
+fn detected(devices: Vec<DeviceView>) -> DetectResult {
+    DetectResult {
+        supported: true,
+        message: if devices.is_empty() {
+            "No controller is connected.".into()
+        } else {
+            String::new()
+        },
+        devices,
+    }
+}
+
+/// The pads plugged into this machine: sysfs on Linux, the HLE's HID and
+/// XInput enumeration on Windows.
 #[tauri::command]
 pub fn controllers_detect(mapping_db: String) -> DetectResult {
-    if !cfg!(target_os = "linux") {
-        return DetectResult {
-            supported: false,
-            message: "Pad detection reads Linux sysfs; it is not available on this host.".into(),
-            devices: Vec::new(),
-        };
-    }
     let user = user_database(&mapping_db);
-    match detect_in(Path::new("/sys/class/input"), user.as_ref()) {
-        Ok(devices) => DetectResult {
-            supported: true,
-            message: if devices.is_empty() {
-                "No controller is connected.".into()
-            } else {
-                String::new()
+    let platform = runtime_platform();
+    #[cfg(windows)]
+    {
+        let steam = SteamIgnore::from_var(|k| std::env::var(k).ok());
+        detected(detect_windows(&Win32Pads, user.as_ref(), &steam, platform))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        match detect_in(Path::new("/sys/class/input"), user.as_ref(), platform) {
+            Ok(devices) => detected(devices),
+            Err(e) => DetectResult {
+                supported: false,
+                message: format!("Cannot read /sys/class/input: {e}"),
+                devices: Vec::new(),
             },
-            devices,
-        },
-        Err(e) => DetectResult {
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (user, platform, detected);
+        DetectResult {
             supported: false,
-            message: format!("Cannot read /sys/class/input: {e}"),
+            message: "Pad detection reads Linux sysfs or the Windows HID and XInput APIs; this host has neither.".into(),
             devices: Vec::new(),
-        },
+        }
     }
 }
 
@@ -738,7 +944,7 @@ mod tests {
         );
         fs::write(root.join("event0"), "").unwrap();
 
-        let found = detect_in(root, None).unwrap();
+        let found = detect_in(root, None, Platform::Wine).unwrap();
         let summary: Vec<_> = found
             .iter()
             .map(|d| (d.family.id, d.bus, d.mapping))
@@ -760,9 +966,170 @@ mod tests {
             Some(RUNTIME_PLATFORM),
         )
         .database;
-        let found = detect_in(root, Some(&user)).unwrap();
+        let found = detect_in(root, Some(&user), Platform::Wine).unwrap();
         assert_eq!(found[3].mapping, "user");
-        assert!(detect_in(&root.join("missing"), None).is_err());
+        assert!(detect_in(&root.join("missing"), None, Platform::Wine).is_err());
+    }
+
+    /// A fake Windows host: records as `hidpad` would report them.
+    struct FakeHost {
+        hid: Vec<HidRecord>,
+        xinput: Vec<XInputRecord>,
+    }
+
+    impl HostPads for FakeHost {
+        fn hid(&self) -> Vec<HidRecord> {
+            self.hid.clone()
+        }
+        fn xinput(&self) -> Vec<XInputRecord> {
+            self.xinput.clone()
+        }
+    }
+
+    fn hid(ids: (u16, u16), usage: u16, bus: Bus, xinput: bool, name: &str) -> HidRecord {
+        HidRecord {
+            vendor: ids.0,
+            product: ids.1,
+            version: 0x0100,
+            usage_page: 1,
+            usage,
+            name: name.into(),
+            bus,
+            xinput,
+        }
+    }
+
+    fn feature<'a>(d: &'a DeviceView, id: &str) -> &'a FeatureView {
+        d.family.features.iter().find(|f| f.id == id).unwrap()
+    }
+
+    /// Windows detection (#284): XInput slots by their own ids (a USB Xbox
+    /// pad has no HID interface, review finding #7), HID pads with the HLE's
+    /// rules, twins and non-pads dropped, Steam's pads explained.
+    #[test]
+    fn windows_records_become_the_same_device_views() {
+        let host = FakeHost {
+            hid: vec![
+                // The Bluetooth Xbox pad's XInput interface: names slot 1.
+                hid(
+                    (0x045e, 0x0b13),
+                    5,
+                    Bus::Bluetooth,
+                    true,
+                    "Xbox Wireless Controller",
+                ),
+                hid(
+                    (0x054c, 0x0ce6),
+                    5,
+                    Bus::Bluetooth,
+                    false,
+                    "Wireless Controller",
+                ),
+                // The DualSense's other collections and a keyboard: not pads.
+                hid(
+                    (0x054c, 0x0ce6),
+                    0x06,
+                    Bus::Bluetooth,
+                    false,
+                    "Wireless Controller",
+                ),
+                hid((0x046d, 0xc31c), 0x06, Bus::Usb, false, "Keyboard"),
+                // An 8BitDo pad seen both as XInput (same ids) and HID.
+                hid((0x2dc8, 0x6012), 5, Bus::Usb, false, "8BitDo Ultimate"),
+                hid((0x1234, 0x5678), 4, Bus::Usb, false, "Arcade stick"),
+            ],
+            xinput: vec![
+                XInputRecord {
+                    slot: 0,
+                    ids: Some((0x045e, 0x0b12)),
+                    wireless: false,
+                },
+                XInputRecord {
+                    slot: 1,
+                    ids: Some((0x045e, 0x0b13)),
+                    wireless: true,
+                },
+                XInputRecord {
+                    slot: 2,
+                    ids: Some((0x2dc8, 0x6012)),
+                    wireless: false,
+                },
+            ],
+        };
+        let found = detect_windows(
+            &host,
+            None,
+            &SteamIgnore::default(),
+            Platform::NativeWindows,
+        );
+        let summary: Vec<_> = found
+            .iter()
+            .map(|d| (d.family.id, d.bus, d.mapping, d.slot))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("xbox_series", "usb", "not_needed", Some(0)),
+                ("xbox_series", "wireless", "not_needed", Some(1)),
+                ("8bitdo_ultimate", "usb", "not_needed", Some(2)),
+                ("dualsense", "bluetooth", "built_in", None),
+                ("generic", "usb", "missing", None),
+            ]
+        );
+        assert_eq!(found[0].name, "Xbox Series X|S controller");
+        assert_eq!(found[1].name, "Xbox Wireless Controller");
+        assert_eq!(found[3].guid, "050000004c050000e60c000000010000");
+        // Native Windows drives the impulse triggers; the same pad under
+        // Wine shows them disabled with the reason.
+        assert_eq!(feature(&found[0], "trigger_effects").state, "driven");
+        let wine = detect_windows(&host, None, &SteamIgnore::default(), Platform::Wine);
+        let triggers = feature(&wine[0], "trigger_effects");
+        assert_eq!(triggers.state, "disabled");
+        assert!(triggers.detail.contains("Wine"), "{}", triggers.detail);
+        assert!(found.iter().all(|d| d.note.is_empty()));
+    }
+
+    /// Review finding #5: Steam Input's virtual pad in an XInput slot and
+    /// the physical DualSense it presents; without `XInputGetCapabilitiesEx`
+    /// the slot takes the family its XInput interfaces agree on.
+    #[test]
+    fn steam_input_pads_are_explained_and_slots_fall_back_to_ig_ids() {
+        let host = FakeHost {
+            hid: vec![hid((0x054c, 0x0ce6), 5, Bus::Usb, false, "DualSense")],
+            xinput: vec![XInputRecord {
+                slot: 0,
+                ids: Some(STEAM_VIRTUAL_PAD),
+                wireless: false,
+            }],
+        };
+        let steam = SteamIgnore::parse("0x054c/0x0ce6");
+        let found = detect_windows(&host, None, &steam, Platform::NativeWindows);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].family.id, "xinput");
+        assert!(found[0].note.contains("Steam Input's virtual pad"));
+        assert_eq!(found[1].family.id, "dualsense");
+        assert_eq!(found[1].mapping, "not_needed");
+        assert!(
+            found[1].note.contains("Steam Input presents"),
+            "{}",
+            found[1].note
+        );
+
+        let old = FakeHost {
+            hid: vec![hid((0x045e, 0x02ea), 5, Bus::Usb, true, "")],
+            xinput: vec![XInputRecord {
+                slot: 3,
+                ids: None,
+                wireless: false,
+            }],
+        };
+        let found = detect_windows(&old, None, &SteamIgnore::default(), Platform::Wine);
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            (found[0].family.id, found[0].vendor.as_str(), found[0].slot),
+            ("xbox_one", "", Some(3))
+        );
+        assert!(found[0].guid.is_empty());
     }
 
     #[test]

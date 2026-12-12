@@ -18,6 +18,10 @@
 //! 3. The result is a [`remap::PadOutput`] the HLE (`boxon-hle` `gameinput`)
 //!    turns into the title's reading.
 //!
+//! Pads as a Windows host reports them (HID interfaces, XInput slots) are
+//! resolved to families and de-duplicated by [`host`], for the HLE and the
+//! launcher alike.
+//!
 //! Ownership: everything here is pure and shared. The launcher edits and
 //! persists [`remap::ControllerSettings`] and exports
 //! [`remap::ControllerSettings::to_env`]; the HLE reads the same variables
@@ -27,6 +31,7 @@
 //! Threading: values only; nothing here is shared or locked.
 
 pub mod family;
+pub mod host;
 pub mod remap;
 pub mod sdl;
 

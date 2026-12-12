@@ -2,7 +2,9 @@
 //! player LEDs as HID output reports. Started for the DualSense (`#222`);
 //! since `#284` the same engine drives every model Boxon writes to, picked by
 //! [`Protocol`] (DualSense here, DualShock 4 / DualShock 3 / Switch layouts in
-//! [`super::hid_reports`]).
+//! [`super::hid_reports`]), and Xbox impulse triggers on native Windows
+//! ([`Protocol::ImpulseTriggers`], written by [`super::wgi_triggers`] through
+//! `Windows.Gaming.Input` instead of a HID handle).
 //!
 //! This is the half of [`super::hidpad`] with no Windows calls, so its
 //! encoding and state rules are tested on every host. It owns the user's
@@ -19,7 +21,8 @@
 //! write cannot stall the title or the input poll.
 //!
 //! The trigger levels, which an Xbox pad plays as trigger vibration, become
-//! adaptive-trigger resistance here.
+//! adaptive-trigger resistance on a DualSense and impulse-trigger vibration
+//! on an Xbox pad, both at the user's [`TriggerStrength`].
 
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
@@ -221,6 +224,11 @@ impl OutputState {
                 player: self.player,
                 ..OutputState::default()
             },
+            Protocol::ImpulseTriggers => OutputState {
+                lightbar: [0; 3],
+                player: 0,
+                ..self
+            },
         }
     }
 }
@@ -234,6 +242,11 @@ pub enum Protocol {
     DualShock3,
     /// Subcommand `0x30` (player lights) only; rumble is not encoded.
     Switch,
+    /// An Xbox pad's four motors through `Windows.Gaming.Input`
+    /// (`GamepadVibration`; [`super::wgi_triggers`]): the "report" is
+    /// `[left grip, right grip, left trigger, right trigger]`, each 0 to 255,
+    /// the triggers at the user's [`TriggerStrength`] (`#284`).
+    ImpulseTriggers,
 }
 
 impl Protocol {
@@ -269,6 +282,7 @@ impl Protocol {
                 *sequence = (*sequence + 1) & 0x0f;
                 put(&r)
             }
+            Protocol::ImpulseTriggers => put(&impulse_levels(state)),
         }
     }
 }
@@ -290,6 +304,17 @@ impl Transport {
             _ => None,
         }
     }
+}
+
+/// [`Protocol::ImpulseTriggers`]' four motor levels: low frequency (left
+/// grip), high frequency (right grip), left trigger, right trigger.
+pub fn impulse_levels(state: OutputState) -> [u8; 4] {
+    [
+        state.low_motor,
+        state.high_motor,
+        state.left_trigger_force,
+        state.right_trigger_force,
+    ]
 }
 
 /// Bytes of the part both output reports share.
@@ -973,6 +998,58 @@ pub(crate) mod tests {
         out.reset();
         out.flush();
         assert_eq!((pad.last()[3], pad.last()[44]), (0, 0x04));
+    }
+
+    /// Xbox impulse triggers (`#284`): the four levels at the user's trigger
+    /// strength, `Off` folds the triggers into the right grip and leaves the
+    /// trigger motors still, and lights never cause a write.
+    #[test]
+    fn impulse_triggers_play_the_four_levels_at_the_trigger_strength() {
+        let levels = [0.5, 0.25, 1.0, 0.6];
+        let medium = Haptics::default().output_state(levels);
+        assert_eq!(impulse_levels(medium), [128, 64, 170, 102]);
+        let strong = Haptics {
+            strength: TriggerStrength::Strong,
+            ..Haptics::default()
+        };
+        assert_eq!(
+            impulse_levels(strong.output_state(levels)),
+            [128, 64, 255, 153]
+        );
+        let off = Haptics {
+            strength: TriggerStrength::Off,
+            ..Haptics::default()
+        };
+        assert_eq!(impulse_levels(off.output_state(levels)), [128, 128, 0, 0]);
+        let quiet = Haptics {
+            gain: haptics_linear_gain(-30.0),
+            ..Haptics::default()
+        };
+        assert!(impulse_levels(quiet.output_state(levels))[2] < 10);
+
+        let out = Output::<Fake>::new();
+        let pad = Fake::default();
+        out.attach(
+            pad.clone(),
+            Protocol::ImpulseTriggers,
+            4,
+            LightbarMode::Dynamic,
+        );
+        out.flush();
+        assert_eq!(pad.last(), [0, 0, 0, 0]);
+        out.set(medium);
+        out.flush();
+        assert_eq!(pad.last(), [128, 64, 170, 102]);
+        let writes = pad.count();
+        out.set_player(2);
+        out.set(OutputState {
+            lightbar: [1, 2, 3],
+            ..medium
+        });
+        out.flush();
+        assert_eq!(pad.count(), writes, "lights are not an Xbox pad's");
+        assert!(out.shutdown());
+        assert_eq!(pad.last(), [0, 0, 0, 0]);
     }
 
     #[test]

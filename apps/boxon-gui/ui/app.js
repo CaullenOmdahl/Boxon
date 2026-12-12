@@ -714,7 +714,7 @@ function renderProfiles() {
                  <button class="seg-btn ${!shownQuadFades ? "active" : ""}" data-ov-quad="off" type="button">Off</button>
                </div>
 
-               <div class="form-label">Trigger haptics ${hintTip("How hard a DualSense's adaptive triggers push back where the title sends trigger force (BOXON_DS_TRIGGER_STRENGTH). Medium is the console default and what the Series S / Series X profiles lock. Off leaves both triggers free and folds the trigger cues into the grip rumble (and the high-frequency motor on other pads). Xbox impulse trigger motors are not driven yet.")}</div>
+               <div class="form-label">Trigger haptics ${hintTip("How hard a DualSense's adaptive triggers push back where the title sends trigger force (BOXON_DS_TRIGGER_STRENGTH). Medium is the console default and what the Series S / Series X profiles lock. Xbox One / Series / Elite impulse trigger motors play the same trigger levels at this strength on native Windows (Windows.Gaming.Input); under Wine / Proton they stay off, since Wine has no Windows.Gaming.Input. Off leaves both triggers free and folds the trigger cues into the grip rumble (and the high-frequency motor on other pads).")}</div>
                <div class="segmented">
                  ${[
                    ["strong", "Strong"],
@@ -1301,8 +1301,9 @@ function bindKeyboardHandlers(root) {
 // The remap, feel and device settings live in `state.config.controller` (`ControllerSettings`);
 // every remap edit goes through `controllers_edit` (`controllers.rs`), the same code the runtime
 // resolves profiles with. Targets are the same actions the keyboard binds (#274). Detection reads
-// Linux sysfs and never opens a device. Lightbar color and trigger haptics stay in Overlay &
-// Profiles -> Custom, because the Series profiles lock them.
+// Linux sysfs, or on Windows the HID interfaces and XInput slots the runtime itself enumerates
+// (attributes only; nothing is read or written). Lightbar color and trigger haptics stay in
+// Overlay & Profiles -> Custom, because the Series profiles lock them.
 
 // Browser "standard" Gamepad API button index -> SDL control id (6 and 7 are the triggers,
 // which are axes here; 17 is the touchpad click where the browser reports it).
@@ -1393,6 +1394,8 @@ const MAPPING_TEXT = {
   missing: "No mapping line: add one to your mapping file to use it in HID mode",
 };
 
+const BUS_TEXT = { bluetooth: "Bluetooth", usb: "USB", wireless: "Wireless" };
+
 function renderControllerDevices() {
   const d = state.ctl.detect;
   const body = !d
@@ -1403,8 +1406,9 @@ function renderControllerDevices() {
           .map(
             (dev) => `
           <div class="ctl-device">
-            <div><b>${esc(dev.family.label)}</b> <span class="muted" style="font-size:12px;">${esc(dev.name)} &middot; ${esc(dev.vendor)}:${esc(dev.product)} &middot; ${dev.bus === "bluetooth" ? "Bluetooth" : dev.bus === "usb" ? "USB" : "Other bus"}</span></div>
+            <div><b>${esc(dev.family.label)}</b> <span class="muted" style="font-size:12px;">${esc(dev.name)}${dev.vendor ? ` &middot; ${esc(dev.vendor)}:${esc(dev.product)}` : ""} &middot; ${BUS_TEXT[dev.bus] || "Other bus"}${dev.slot != null ? ` &middot; XInput slot ${dev.slot + 1}` : ""}</span></div>
             <div class="muted" style="font-size:12px;${dev.mapping === "missing" ? "color:var(--fault);" : ""}">${esc(MAPPING_TEXT[dev.mapping] || dev.mapping)}</div>
+            ${dev.note ? `<div class="muted" style="font-size:12px;">${esc(dev.note)}</div>` : ""}
             <div class="ctl-features">${featureBadges(dev.family.features, false)}</div>
           </div>`
           )
@@ -1423,7 +1427,7 @@ function renderControllersPanel() {
   const header = `
     <div class="panel-title">Controllers</div>
     <p class="muted" style="margin:0 0 12px;font-size:12.5px;">
-      Xbox pads are read through XInput. DualSense, DualShock 4, DualShock 3 and Switch Pro pads are read directly,
+      Xbox pads are read through XInput (impulse triggers through Windows.Gaming.Input on native Windows; not under Wine / Proton). DualSense, DualShock 4, DualShock 3 and Switch Pro pads are read directly,
       and other pads through a mapping line (SDL GameControllerDB format) from your own file.
       Remaps apply per controller family on top of "All controllers". Changes apply the next time a game starts.
       Lightbar color and trigger haptics are in Overlay &amp; Profiles, Custom.

@@ -14,9 +14,11 @@
 //! 8BitDo id is therefore one in D-input / Bluetooth mode.
 //!
 //! [`Family::hardware`] is what the device has; [`Family::support`] is what
-//! Boxon does with each [`Feature`], and why not when it does not (Rule 15:
-//! the launcher shows the reason instead of a control that would do
-//! nothing). Default layouts are SDL mapping lines Boxon authors
+//! Boxon does with each [`Feature`] on a [`Platform`], and why not when it
+//! does not (Rule 15: the launcher shows the reason instead of a control that
+//! would do nothing). The platform matters for one feature only: Xbox impulse
+//! triggers are driven through `Windows.Gaming.Input` on native Windows and
+//! disabled under Wine / Proton, which has no such API. Default layouts are SDL mapping lines Boxon authors
 //! ([`BUILT_IN_MAPPINGS`]); XInput pads need none.
 //!
 //! Threading: values only.
@@ -160,6 +162,15 @@ impl Feature {
     }
 }
 
+/// Where the runtime's Windows calls land: the HLE is a Windows process,
+/// native or under Wine / Proton (the launcher on Linux always runs it under
+/// Wine). `boxon-hle` `wgi_triggers::runtime_platform` decides it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Platform {
+    NativeWindows,
+    Wine,
+}
+
 /// What Boxon does with a feature of a family.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Support {
@@ -171,7 +182,9 @@ pub enum Support {
     Absent,
 }
 
-const XINPUT_TRIGGER_MOTORS: &str = "XInput has no trigger motors; impulse triggers need the Windows.Gaming.Input path, which Boxon does not drive yet";
+const WGI_TRIGGER_MOTORS: &str =
+    "impulse trigger motors through Windows.Gaming.Input, at the Trigger haptics strength";
+const WINE_TRIGGER_MOTORS: &str = "under Wine / Proton: Wine has no Windows.Gaming.Input and XInput has no trigger motors (Trigger haptics Off folds the trigger cues into the grip rumble)";
 const XINPUT_NO_EXTRAS: &str = "XInput does not report this control";
 const STEAM_OWNS: &str =
     "Steam Input owns the device; configure it in Steam (the title sees Steam's XInput pad)";
@@ -430,13 +443,16 @@ impl Family {
         }
     }
 
-    /// What Boxon does with `feature` on this family, and why not.
+    /// What Boxon does with `feature` on this family when the runtime runs on
+    /// `platform`, and why not.
     ///
     /// INVARIANT (#284): every [`Support::Driven`] here has a runtime path in
-    /// the HLE (XInput, `dualsense_output`, `hid_reports`, or the mapping
-    /// engine) and a test; the launcher greys out everything else with the
-    /// reason. Never mark a feature driven without its HLE path.
-    pub fn support(self, feature: Feature) -> Support {
+    /// the HLE (XInput, `dualsense_output`, `hid_reports`, `wgi_triggers`, or
+    /// the mapping engine) and a test; the launcher greys out everything else
+    /// with the reason. Never mark a feature driven without its HLE path, and
+    /// never drive impulse triggers under Wine (`wgi_triggers` never calls
+    /// `Windows.Gaming.Input` there).
+    pub fn support(self, feature: Feature, platform: Platform) -> Support {
         let hw = self.hardware();
         let driven = Support::Driven { note: "" };
         let disabled = |reason| Support::Disabled { reason };
@@ -485,7 +501,12 @@ impl Family {
             Feature::TriggerEffects if hw.adaptive_triggers => Support::Driven {
                 note: "adaptive trigger resistance",
             },
-            Feature::TriggerEffects if hw.trigger_motors => disabled(XINPUT_TRIGGER_MOTORS),
+            Feature::TriggerEffects if hw.trigger_motors => match platform {
+                Platform::NativeWindows => Support::Driven {
+                    note: WGI_TRIGGER_MOTORS,
+                },
+                Platform::Wine => disabled(WINE_TRIGGER_MOTORS),
+            },
             Feature::TriggerEffects => Support::Absent,
             Feature::Lightbar if hw.lightbar => driven,
             Feature::Lightbar => Support::Absent,
@@ -593,6 +614,9 @@ const IDS: &[(u16, u16, Family)] = {
         (VALVE, 0x1106, Family::SteamController),
         (VALVE, 0x1142, Family::SteamController),
         (VALVE, 0x1205, Family::SteamDeck),
+        // Steam Input's virtual pad: an XInput pad standing for a physical
+        // one Steam reads (`host::STEAM_VIRTUAL_PAD`).
+        (VALVE, 0x11ff, Family::XInput),
         (NINTENDO, 0x2006, Family::JoyConLeft),
         (NINTENDO, 0x2007, Family::JoyConRight),
         (NINTENDO, 0x2009, Family::SwitchPro),
@@ -772,13 +796,16 @@ mod tests {
     /// reason, never silently nothing; what it lacks is `Absent`.
     #[test]
     fn every_feature_is_driven_disabled_with_a_reason_or_absent() {
-        for f in Family::ALL {
+        for (f, platform) in Family::ALL
+            .into_iter()
+            .flat_map(|f| [(f, Platform::NativeWindows), (f, Platform::Wine)])
+        {
             assert!(
-                matches!(f.support(Feature::Input), Support::Driven { .. }),
+                matches!(f.support(Feature::Input, platform), Support::Driven { .. }),
                 "{f:?} input"
             );
             for feature in Feature::ALL {
-                match f.support(feature) {
+                match f.support(feature, platform) {
                     Support::Disabled { reason } => assert!(reason.len() > 10, "{f:?} {feature:?}"),
                     Support::Absent => {
                         let hw = f.hardware();
@@ -801,25 +828,62 @@ mod tests {
             }
         }
         // The specific promises the HLE keeps.
+        let wine = Platform::Wine;
         assert!(matches!(
-            Family::DualShock4.support(Feature::Lightbar),
+            Family::DualShock4.support(Feature::Lightbar, wine),
             Support::Driven { .. }
         ));
         assert!(matches!(
-            Family::DualShock3.support(Feature::PlayerLeds),
+            Family::DualShock3.support(Feature::PlayerLeds, wine),
             Support::Driven { .. }
         ));
         assert!(matches!(
-            Family::XboxSeries.support(Feature::TriggerEffects),
+            Family::SwitchPro.support(Feature::Rumble, wine),
             Support::Disabled { .. }
         ));
         assert!(matches!(
-            Family::SwitchPro.support(Feature::Rumble),
+            Family::SteamDeck.support(Feature::Trackpads, wine),
             Support::Disabled { .. }
         ));
+    }
+
+    /// Impulse triggers: driven through `Windows.Gaming.Input` on native
+    /// Windows for every pad with trigger motors, disabled with the reason
+    /// under Wine; the platform changes nothing else.
+    #[test]
+    fn impulse_triggers_follow_the_platform() {
+        for f in Family::ALL {
+            for feature in Feature::ALL {
+                let (native, wine) = (
+                    f.support(feature, Platform::NativeWindows),
+                    f.support(feature, Platform::Wine),
+                );
+                if feature == Feature::TriggerEffects && f.hardware().trigger_motors {
+                    assert!(
+                        matches!(native, Support::Driven { note } if note.contains("Windows.Gaming.Input")),
+                        "{f:?}"
+                    );
+                    assert!(
+                        matches!(wine, Support::Disabled { reason } if reason.contains("Wine")),
+                        "{f:?}"
+                    );
+                } else {
+                    assert_eq!(native, wine, "{f:?} {feature:?}");
+                }
+            }
+        }
+        let with_motors: Vec<Family> = Family::ALL
+            .into_iter()
+            .filter(|f| f.hardware().trigger_motors)
+            .collect();
+        assert_eq!(
+            with_motors,
+            [Family::XboxSeries, Family::XboxOne, Family::XboxElite]
+        );
+        // The DualSense keeps its adaptive triggers on both.
         assert!(matches!(
-            Family::SteamDeck.support(Feature::Trackpads),
-            Support::Disabled { .. }
+            Family::DualSense.support(Feature::TriggerEffects, Platform::Wine),
+            Support::Driven { .. }
         ));
     }
 

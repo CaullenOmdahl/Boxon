@@ -13,6 +13,9 @@
 //! * [`mapper`]: per-family remap, dead zone and label swap, built once.
 //! * [`hid_pad_for_slot`]: XInput keeps its slots; HID pads fill the empty
 //!   ones in the order they connected.
+//! * [`hid_skip`]: why a HID interface is not read as a pad (the
+//!   HLE's scan logs it; the launcher's Windows detector shows it), so no
+//!   pad is read twice.
 //! * [`publish_prompt`]: the resolved prompt style written to
 //!   `BOXON_PROMPT_STYLE_FILE` whenever it changes, for external title
 //!   profiles and clean-room mod hooks (no glyphs ship with Boxon).
@@ -25,6 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, PoisonError};
 
 use boxon_core::controller::family::built_in;
+use boxon_core::controller::host::{HidRecord, SteamIgnore};
 use boxon_core::controller::remap::{Mapper, PlayerLeds};
 use boxon_core::controller::sdl::Database;
 use boxon_core::controller::{ControllerSettings, Family, PromptStyle};
@@ -135,6 +139,61 @@ pub fn hid_pad_for_slot(slot: usize, xinput: &[bool], connected: &[usize]) -> Op
     connected.get(rank).copied()
 }
 
+/// Why a HID interface is not read as a pad.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HidSkip {
+    /// Its top collection is no joystick, gamepad or multi-axis controller.
+    NotAPad,
+    /// Its family is read through XInput or Steam Input.
+    NotReadOverHid,
+    /// XInput reports a pad with the same ids: the same pad.
+    XInputTwin,
+    /// Steam Input presents it as its virtual pad.
+    SteamInput,
+}
+
+impl HidSkip {
+    pub fn reason(self) -> &'static str {
+        match self {
+            HidSkip::NotAPad => "not a gamepad collection",
+            HidSkip::NotReadOverHid => "read through XInput / Steam Input",
+            HidSkip::XInputTwin => "XInput has the same pad",
+            HidSkip::SteamInput => {
+                "Steam Input presents this pad as its virtual XInput pad (SDL_GAMECONTROLLER_IGNORE_DEVICES)"
+            }
+        }
+    }
+}
+
+/// Why the HID interface `found` (of `family`) is not read as a pad, or
+/// `None` when it is a candidate (a mapping line is still needed).
+/// `xinput_ids` are the vendor and product ids XInput reports (its `IG_`
+/// interfaces, and the slots' own ids where known); `steam` the pads Steam
+/// Input presents.
+///
+/// INVARIANT (#284): one physical pad plays one slot. A pad XInput already
+/// has (same ids) or Steam Input presents as its virtual pad
+/// (`SDL_GAMECONTROLLER_IGNORE_DEVICES`) is never also read over HID, or the
+/// same hand drives two slots.
+pub fn hid_skip(
+    found: &HidRecord,
+    family: Family,
+    xinput_ids: &[(u16, u16)],
+    steam: &SteamIgnore,
+) -> Option<HidSkip> {
+    if !found.is_pad_collection() {
+        Some(HidSkip::NotAPad)
+    } else if !family.read_over_hid() {
+        Some(HidSkip::NotReadOverHid)
+    } else if xinput_ids.contains(&found.ids()) {
+        Some(HidSkip::XInputTwin)
+    } else if steam.presents(found.vendor, found.product) {
+        Some(HidSkip::SteamInput)
+    } else {
+        None
+    }
+}
+
 /// Tracks the last published prompt style.
 #[derive(Debug, Default)]
 pub struct PromptPublisher {
@@ -224,6 +283,61 @@ mod tests {
         let gaps = [false, true, false, true];
         assert_eq!(hid_pad_for_slot(2, &gaps, &[0, 1]), Some(1));
         assert_eq!(hid_pad_for_slot(3, &gaps, &[0, 1]), None);
+    }
+
+    /// Finding #5 of the #284 review: a DualSense Steam Input wraps (its
+    /// virtual pad in XInput slot 0) is not read over HID as well; without
+    /// Steam's list it is, and XInput twins and non-pads stay skipped.
+    #[test]
+    fn a_pad_steam_input_presents_is_not_read_twice() {
+        let dualsense = HidRecord {
+            vendor: 0x054c,
+            product: 0x0ce6,
+            usage_page: 1,
+            usage: 5,
+            ..HidRecord::default()
+        };
+        let steam = SteamIgnore::parse("0x054c/0x0ce6");
+        let steam_slot = [boxon_core::controller::host::STEAM_VIRTUAL_PAD];
+        let skip = hid_skip(&dualsense, Family::DualSense, &steam_slot, &steam);
+        assert_eq!(skip, Some(HidSkip::SteamInput));
+        assert!(HidSkip::SteamInput.reason().contains("Steam Input"));
+        assert_eq!(
+            hid_skip(
+                &dualsense,
+                Family::DualSense,
+                &steam_slot,
+                &SteamIgnore::default()
+            ),
+            None,
+            "a pad Steam does not list is read"
+        );
+        assert_eq!(
+            hid_skip(
+                &dualsense,
+                Family::DualSense,
+                &[(0x054c, 0x0ce6)],
+                &SteamIgnore::default()
+            ),
+            Some(HidSkip::XInputTwin)
+        );
+        let keyboard = HidRecord {
+            usage: 6,
+            ..dualsense.clone()
+        };
+        assert_eq!(
+            hid_skip(&keyboard, Family::DualSense, &[], &steam),
+            Some(HidSkip::NotAPad)
+        );
+        let xbox = HidRecord {
+            vendor: 0x045e,
+            product: 0x0b13,
+            ..dualsense
+        };
+        assert_eq!(
+            hid_skip(&xbox, Family::XboxSeries, &[], &SteamIgnore::default()),
+            Some(HidSkip::NotReadOverHid)
+        );
     }
 
     #[test]

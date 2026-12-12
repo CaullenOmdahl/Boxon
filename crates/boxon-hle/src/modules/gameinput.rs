@@ -12,9 +12,17 @@
 //! prompt style.
 //!
 //! Rumble goes the other way, on the title's thread under the source lock:
-//! `SetRumbleState` -> `Source::rumble` -> [`dispatch_rumble`], then either
-//! XInput or the HID pad's output (`dualsense_output::Output`, which never
-//! blocks the caller on the device).
+//! `SetRumbleState` -> `Source::rumble` -> [`dispatch_rumble`], then the HID
+//! pad's output, the Xbox pad's `Windows.Gaming.Input` output on native
+//! Windows (`wgi_triggers`: all four motors, impulse triggers included), or
+//! XInput's two grip motors. The outputs (`dualsense_output::Output`) never
+//! block the caller on the device.
+//!
+//! An XInput slot's family (for its remap profile and the prompt style)
+//! comes from the slot's own ids (`XInputGetCapabilitiesEx`, read once per
+//! connection, `hidpad::slot_family`), so a USB Xbox pad on native Windows,
+//! which has no HID interface, still gets its Xbox Series / One / Elite
+//! profile.
 //!
 //! The stand-in pad's keys are matched by **physical scancode**
 //! (`boxon_core::key_bindings`, `#274`), never by virtual key: a virtual key
@@ -224,18 +232,18 @@ impl<S: Source + ?Sized> Source for Box<S> {
     }
 }
 
-/// Sends one pad's four levels where they can play. While a HID pad plays
-/// the slot (`hid`) they become its output state (a DualSense plays the
-/// trigger levels as adaptive-trigger resistance; other models use what
-/// they have). Otherwise returns the `(low, high)` speeds for XInput, which
-/// has no trigger motors: those are dropped, or folded into the
-/// high-frequency motor when the trigger strength is off.
-///
-/// shortcut: Xbox impulse trigger motors are not driven; XInput cannot.
+/// Sends one pad's four levels where they can play. While a pad Boxon
+/// writes to plays the slot (`device`: a HID pad, or an Xbox pad through
+/// `Windows.Gaming.Input` on native Windows) they become its output state (a
+/// DualSense plays the trigger levels as adaptive-trigger resistance, an Xbox
+/// pad on its impulse trigger motors, both at the trigger strength; other
+/// models use what they have). Otherwise returns the `(low, high)` speeds for
+/// XInput, which has no trigger motors: those are dropped, or folded into
+/// the high-frequency motor when the trigger strength is off.
 #[cfg(any(windows, test))]
 fn dispatch_rumble<S: ReportSink>(
     motors: Motors,
-    hid: Option<&Output<S>>,
+    device: Option<&Output<S>>,
     haptics: Haptics,
 ) -> Option<(u16, u16)> {
     let levels = [
@@ -246,7 +254,7 @@ fn dispatch_rumble<S: ReportSink>(
     ]
     .map(|speed| f32::from(speed) / f32::from(u16::MAX));
     // INVARIANT (#222): rumble follows the device that plays the slot.
-    if let Some(output) = hid {
+    if let Some(output) = device {
         output.set(haptics.output_state(levels));
         return None;
     }
@@ -1487,7 +1495,7 @@ mod host {
 
     use boxon_core::controller::{Control, Family, LogicalPad};
 
-    use super::super::{hidpad, pad_map};
+    use super::super::{hidpad, pad_map, wgi_triggers};
     use super::*;
 
     /// The host's keyboard layout from what its layout maps each probe
@@ -1523,7 +1531,7 @@ mod host {
     /// An XInput pad as an Xbox-layout logical pad. Raw values: the dead
     /// zone is the user's (`pad_map`), 0 by default, and titles apply their
     /// own.
-    pub(super) fn convert(pad: &XINPUT_GAMEPAD) -> LogicalPad {
+    pub(in crate::modules) fn convert(pad: &XINPUT_GAMEPAD) -> LogicalPad {
         let stick = |v: i16| (f32::from(v) / 32767.0).max(-1.0);
         let mut logical = LogicalPad {
             buttons: 0,
@@ -1549,8 +1557,13 @@ mod host {
         empty_until: [Option<Instant>; PADS],
         /// XInput answered for the slot on its last query.
         xinput: [bool; PADS],
+        /// The family of the XInput pad in each slot, asked once per
+        /// connection (`hidpad::slot_family`).
+        family: [Option<Family>; PADS],
         /// The HID pad (`hidpad` index) playing each slot.
         hid: [Option<usize>; PADS],
+        /// The slot's rumble went to `Windows.Gaming.Input` last time.
+        wgi: [bool; PADS],
     }
 
     impl Host {
@@ -1576,13 +1589,21 @@ mod host {
                     self.empty_until[slot] = None;
                     self.xinput[slot] = true;
                     self.assign(slot, None);
-                    let family = hidpad::xinput_family();
+                    // An Xbox pad may have impulse triggers (native Windows
+                    // only; under Wine this only logs why not).
+                    wgi_triggers::start();
+                    // INVARIANT (#284): the slot's own ids name its family
+                    // (a USB Xbox pad on native Windows has no HID interface).
+                    let family = *self.family[slot].get_or_insert_with(|| {
+                        hidpad::slot_family(hidpad::xinput_record(slot as u8))
+                    });
                     let out = pad_map::mapper(family).apply(convert(&state.Gamepad));
                     return Some((family, pad_state(out)));
                 }
                 self.empty_until[slot] = Some(Instant::now() + EMPTY_SLOT_RECHECK);
             }
             self.xinput[slot] = false;
+            self.family[slot] = None;
             // HID pads (a DualSense, a DualShock, a mapped pad) play the
             // slots no XInput pad answers in.
             let now = pad_map::hid_pad_for_slot(slot, &self.xinput, &hidpad::connected());
@@ -1660,16 +1681,33 @@ mod host {
         }
 
         fn rumble(&mut self, slot: usize, motors: Motors) {
+            let set_xinput = |low, high| {
+                let speeds = XINPUT_VIBRATION {
+                    wLeftMotorSpeed: low,
+                    wRightMotorSpeed: high,
+                };
+                // SAFETY: a valid vibration; an empty slot just fails.
+                unsafe { XInputSetState(slot as u32, &speeds) };
+            };
             let hid = self.hid.get(slot).copied().flatten().map(hidpad::output);
-            let Some((low, high)) = dispatch_rumble(motors, hid, Haptics::from_env()) else {
+            if hid.is_none() && wgi_triggers::routed(slot) {
+                // INVARIANT (#222, #284): one device path per slot. The Xbox
+                // pad's four motors go through Windows.Gaming.Input; XInput's
+                // grip motors are stopped once so the two never mix.
+                if !std::mem::replace(&mut self.wgi[slot], true) {
+                    set_xinput(0, 0);
+                }
+                dispatch_rumble(
+                    motors,
+                    Some(wgi_triggers::output(slot)),
+                    Haptics::from_env(),
+                );
                 return;
-            };
-            let speeds = XINPUT_VIBRATION {
-                wLeftMotorSpeed: low,
-                wRightMotorSpeed: high,
-            };
-            // SAFETY: a valid vibration; an empty slot just fails.
-            unsafe { XInputSetState(slot as u32, &speeds) };
+            }
+            self.wgi[slot] = false;
+            if let Some((low, high)) = dispatch_rumble(motors, hid, Haptics::from_env()) {
+                set_xinput(low, high);
+            }
         }
     }
 
@@ -1709,6 +1747,11 @@ mod host {
         );
     }
 }
+
+/// An XInput reading as an Xbox-layout logical pad (`wgi_triggers` compares
+/// it with the WGI reading of the same pad).
+#[cfg(windows)]
+pub(super) use host::convert as xinput_pad;
 
 /// Debugging aid: `BOXON_KEYS=<seconds>:<key>,...` holds each key for
 /// 0.2 s that long after input starts, with or without focus. A key is a

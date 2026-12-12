@@ -32,8 +32,9 @@ use super::{Axis, Control, LogicalPad};
 pub struct Guid(pub [u8; 16]);
 
 /// Bus types SDL writes in a GUID's first two bytes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Bus {
+    #[default]
     Usb,
     Bluetooth,
     Other(u16),
