@@ -160,11 +160,14 @@ impl PacedSlots {
     /// show a fallback, so they drain ahead of background work as #210's drain did. Costs
     /// `min(window slots, entries in buckets 2-3)`: it probes the map at every 32-byte slot of the
     /// windows, or, when the windows are larger than the queue, walks buckets 2 and 3 once.
+    /// Postcondition: the slots it moves join buckets 0 and 1 in push order (sequence), however
+    /// they were found.
     pub fn promote_active(&mut self, ranges: &[(u64, u64)]) {
         let low = self.q[2].len() + self.q[3].len();
         if ranges.is_empty() || self.live.is_empty() || low == 0 {
             return;
         }
+        let start = [self.q[0].len(), self.q[1].len()];
         let window = ranges.iter().fold(0u64, |n, &(s, e)| {
             n.saturating_add(e.saturating_sub(s).div_ceil(SLOT))
         });
@@ -186,8 +189,28 @@ impl PacedSlots {
                 }
             }
         }
+        // INVARIANT (#283, #210): the probe finds slots in window address order and the walk
+        // bucket 2 before 3; #210's drain took active slots in FIFO order, so the moved entries
+        // (still carrying their old sequence) are put back in push order, then renumbered.
+        let Self { live, q, seq, .. } = self;
+        for (b, s) in start.into_iter().enumerate() {
+            if q[b].len() == s {
+                continue;
+            }
+            let moved = &mut q[b].make_contiguous()[s..];
+            moved.sort_unstable_by_key(|e| e.1);
+            for e in moved {
+                *seq += 1;
+                e.1 = *seq;
+                if let Some(t) = live.get_mut(&e.0) {
+                    t.seq = *seq;
+                }
+            }
+        }
     }
 
+    /// Moves a queued bucket 2-3 slot to bucket 0 (1 with a fallback), keeping its sequence until
+    /// `promote_active` renumbers the moved entries: the old entry is stale by its bucket already.
     fn promote_to_active(&mut self, addr: u64) {
         let Some(tag) = self.live.get_mut(&addr) else {
             return;
@@ -196,10 +219,8 @@ impl PacedSlots {
             return;
         }
         let b = if tag.fallback { 1 } else { 0 };
-        self.seq += 1;
-        tag.seq = self.seq;
         tag.bucket = b;
-        self.q[usize::from(b)].push_back((addr, self.seq));
+        self.q[usize::from(b)].push_back((addr, tag.seq));
         self.promoted += 1;
     }
 
@@ -501,6 +522,34 @@ mod tests {
                 4 + extra,
                 "promoted twice, drained once"
             );
+            assert_eq!(q.entries(), 0);
+        }
+    }
+
+    /// Slots promoted by the windows keep their push order (#210's drain took active slots in
+    /// FIFO order), whether the probe (window address order) or the walk (bucket 2 before 3)
+    /// found them: with a budget of one, the earliest pushed active slot drains.
+    #[test]
+    fn promoted_slots_keep_push_order_by_probe_and_by_walk_283() {
+        let ranges = [(0x8000u64, 0x8000 + 128 * 32)];
+        for extra in [0u64, 200] {
+            let mut q = PacedSlots::default();
+            q.push(0x8060, LOW);
+            q.push(0x8040, NORMAL);
+            q.push(0x8020, LOW);
+            for i in 0..extra {
+                q.push(0x10_0000 + i * 32, LOW);
+            }
+            q.promote_active(&ranges);
+            assert_eq!(
+                q.live_in(0),
+                vec![0x8060, 0x8040, 0x8020],
+                "extra {extra}: push order"
+            );
+            assert_eq!(drain(&mut q, 1), vec![0x8060], "extra {extra}");
+            let rest = drain(&mut q, 1000);
+            assert_eq!(&rest[..2], &[0x8040, 0x8020], "extra {extra}");
+            assert_eq!(rest.len() as u64, 2 + extra, "extra {extra}: each once");
             assert_eq!(q.entries(), 0);
         }
     }
