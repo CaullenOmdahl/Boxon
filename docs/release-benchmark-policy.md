@@ -30,7 +30,7 @@ All presets run uncapped (`fps_limit = 0`) on Direct Vulkan (`vkback` + `umem`) 
 | `6200 MiB` up to `12 GiB` (8-10 GB cards) | `min(2048 MiB, V/2)` | the same |
 | `12 GiB` and up (reference 16 GB card) | unchanged (the legacy `V/6` soft cap is already at `2048 MiB`) | none |
 
-Never below the legacy `512 MiB` floor. The floor lifts only the idle streamed-texture soft cap (`residency::arena_streamed_cap_bytes_for`); under VRAM pressure the tightened legacy cap still evicts. See Obligation block `#272` in [docs/wiki/obligations.md](wiki/obligations.md).
+Never below the legacy `512 MiB` floor. The floor lifts only the idle streamed-texture soft cap (`residency::arena_streamed_cap_bytes_for`); under VRAM pressure the tightened legacy cap still evicts. See Obligation `O-TBD(#272)` in [docs/wiki/obligations.md](wiki/obligations.md) and `U-TBD(#272)` in [docs/wiki/unknowns.md](wiki/unknowns.md).
 
 ## Measurement Protocol
 
