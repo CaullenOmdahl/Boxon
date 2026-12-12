@@ -231,11 +231,18 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
             [0x0f, 0x01, 0xfa] => {}
             [0x0f, 0x01, 0xfb] => std::thread::yield_now(),
             _ => {
-                // Only bytes inside the faulting instruction's page are read: the next page may
-                // not be mapped.
+                // The bytes from the faulting instruction on, into the next page only when it is
+                // committed and readable (an instruction can straddle a page end; the next page
+                // may also not be mapped at all).
+                // INVARIANT (#271): an SSE4a instruction that straddles a page end gets all its
+                // bytes, so it is emulated (and a patched one's jump recognised), not crashed on.
                 let room = 0x1000 - (context.Rip as usize & 0xfff);
                 let mut bytes = [0u8; 32];
-                let n = room.min(bytes.len());
+                let n = if room < bytes.len() && readable(context.Rip as usize + room) {
+                    bytes.len()
+                } else {
+                    room.min(bytes.len())
+                };
                 std::ptr::copy_nonoverlapping(code, bytes.as_mut_ptr(), n);
                 if let Some(pass) = clwb_loop(&bytes[..n]) {
                     // A whole write-back loop in one exception (see `clwb_loop`).
@@ -274,6 +281,30 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
         context.Rip += 3;
     }
     true
+}
+
+/// Whether the page at `page` is committed and readable now (not a guard page): whether bytes of
+/// an instruction that straddles into it can be read.
+fn readable(page: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+        PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
+        VirtualQuery,
+    };
+    // SAFETY: a zeroed MEMORY_BASIC_INFORMATION is valid.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: reads the address space's bookkeeping, not `page` itself.
+    let n = unsafe { VirtualQuery(page as *const _, &mut info, size_of_val(&info)) };
+    let readable = PAGE_READONLY
+        | PAGE_READWRITE
+        | PAGE_WRITECOPY
+        | PAGE_EXECUTE_READ
+        | PAGE_EXECUTE_READWRITE
+        | PAGE_EXECUTE_WRITECOPY;
+    n != 0
+        && info.State == MEM_COMMIT
+        && info.Protect & PAGE_GUARD == 0
+        && info.Protect & readable != 0
 }
 
 /// `clwb m8` (`66 [rex] 0f ae /6`, a memory operand), which Intel CPUs before
@@ -933,10 +964,23 @@ mod tests {
         // far sees no valid bytes.
         let mut bytes = [0xcc_u8; 16];
         bytes[..code.len()].copy_from_slice(code);
-        let start = bytes.as_ptr() as u64;
+        // SAFETY: `bytes` holds the instruction and is readable.
+        unsafe { emulate_at(exception, bytes.as_ptr() as u64, rax, xmm) }
+    }
+
+    /// [`emulate_as`] for an instruction already at `start`.
+    ///
+    /// # Safety
+    /// The instruction's bytes at `start` are readable.
+    unsafe fn emulate_at(
+        exception: i32,
+        start: u64,
+        rax: u64,
+        xmm: &mut [M128A; 16],
+    ) -> Option<u64> {
         // SAFETY: a zeroed record and context are valid; the emulation
-        // reads only `bytes` and writes only `context` (and memory at
-        // `rax` for clzero, which the caller owns).
+        // reads only the code at `start` and writes only `context` (and
+        // memory at `rax` for clzero, which the caller owns).
         unsafe {
             let mut record: EXCEPTION_RECORD = std::mem::zeroed();
             record.ExceptionCode = exception;
@@ -1064,6 +1108,47 @@ mod tests {
             emulate_as(EXCEPTION_ACCESS_VIOLATION, &clzero, 0, &mut xmm),
             None
         );
+    }
+
+    // INVARIANT (#271): an SSE4a instruction that straddles a page end is emulated, and the
+    // next page is read only when it is readable.
+    #[test]
+    fn an_sse4a_instruction_across_a_page_end_is_emulated() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
+            VirtualFree, VirtualProtect,
+        };
+        // extrq xmm0, length 8, index 16: three bytes on each page.
+        let extrq = [0x66, 0x0f, 0x78, 0xc0, 0x08, 0x10];
+        // SAFETY: two fresh pages of ours; the instruction is written across their boundary,
+        // then the second page is made unreadable.
+        unsafe {
+            let page = VirtualAlloc(
+                std::ptr::null(),
+                0x2000,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+            .cast::<u8>();
+            assert!(!page.is_null());
+            let at = page.add(0x1000 - 3);
+            at.copy_from_nonoverlapping(extrq.as_ptr(), extrq.len());
+            let mut xmm = [reg(0x1122_3344_5566_7788, 0x99); 16];
+            assert_eq!(
+                emulate_at(EXCEPTION_ILLEGAL_INSTRUCTION, at as u64, 0, &mut xmm),
+                Some(6)
+            );
+            assert_eq!(low(&xmm, 0), 0x44);
+            let mut old = 0;
+            let next = page.add(0x1000).cast();
+            assert_ne!(VirtualProtect(next, 0x1000, PAGE_NOACCESS, &mut old), 0);
+            // Unreadable: only the first page's three bytes are read, which decode to nothing.
+            assert_eq!(
+                emulate_at(EXCEPTION_ILLEGAL_INSTRUCTION, at as u64, 0, &mut xmm),
+                None
+            );
+            VirtualFree(page.cast(), 0, MEM_RELEASE);
+        }
     }
 
     #[test]

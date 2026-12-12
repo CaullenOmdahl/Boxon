@@ -25,10 +25,13 @@
 //!
 //! **Pages (W^X).** Arenas are read-execute; a new thunk is written with the arena made
 //! read-write-execute (thunks already there may be running) and put back. Title code is made
-//! writable for the length of the stores and put back. Each store is one `cmpxchg16b`, followed
-//! by `FlushInstructionCache` and `FlushProcessWriteBuffers` (an interrupt on every processor
-//! running the process, whose return serialises it), so no processor runs a store's bytes
-//! before the previous one is seen everywhere.
+//! writable for the length of the stores and put back. The first store is always `ud2`, so the
+//! jump never lands on an instruction a processor may be running, only on a trap. Each store is
+//! one `cmpxchg16b`, followed by `FlushInstructionCache` and `FlushProcessWriteBuffers` (on
+//! Windows an interrupt on every processor running the process; on Wine a membarrier or an
+//! mprotect shootdown, which need not serialise instruction fetch). Correctness does not rest on
+//! that: a thread that runs stale bytes finds the original instruction, the `ud2` or the jump,
+//! and the trap path emulates the saved instruction at the first two.
 
 use crate::sse4a_thunk::{self as t, Refusal, Then, Trap};
 use std::ptr::null_mut;

@@ -268,7 +268,16 @@ fn every_store_leaves_a_runnable_or_trapping_site() {
             let before = mem.clone();
             let jump = jump(at, 0x7000_0000).unwrap();
             let stores = stores(at, jump).unwrap();
-            assert_eq!(stores.len(), if off <= 11 { 1 } else { 3 }, "offset {off}");
+            assert_eq!(stores.len(), if off <= 11 { 2 } else { 3 }, "offset {off}");
+            // Never over the live instruction: a trap goes down first.
+            assert_eq!(
+                stores[0],
+                Store {
+                    at,
+                    bytes: UD2.to_vec()
+                },
+                "offset {off}"
+            );
             for st in &stores {
                 let word_at = st.at & !15;
                 let word = u128::from_le_bytes(
@@ -477,6 +486,60 @@ fn a_site_is_claimed_once_at_its_threshold_and_emulated_from_what_was_saved() {
         ));
     }
     assert_eq!(sites.state(at2), None);
+}
+
+// INVARIANT (#271): a thread that read the `ud2` before a rollback is still emulated.
+#[test]
+fn a_site_refused_after_a_rolled_back_patch_still_emulates_the_ud2() {
+    let sites = Sites::<64>::new();
+    let at = 0x5800;
+    let what = ConsoleOnly::Extrq {
+        dst: 10,
+        src: None,
+        len: 0,
+        idx: 63,
+    };
+    let code = encode(what).unwrap();
+    let Trap::Emulate {
+        then: Then::Patch(site),
+        ..
+    } = sites.trap(at, &code, 1)
+    else {
+        panic!("claimed at the first trap")
+    };
+    site.set_jump([0xe9, 5, 6, 7, 8]);
+    // The patch wrote its `ud2`, a later store failed, the rollback restored the bytes: refused.
+    site.state.store(REFUSED, Ordering::Release);
+    let Trap::Emulate {
+        what: w,
+        len,
+        then: Then::Nothing,
+    } = sites.trap(at, &[0x0f, 0x0b, 0x78, 0xc2], 1)
+    else {
+        panic!("a stale ud2 is emulated as the saved instruction")
+    };
+    assert_eq!((w, len), (what, code.len()));
+    // The restored instruction is emulated as always, never claimed again.
+    assert!(matches!(
+        sites.trap(at, &code, 1),
+        Trap::Emulate {
+            then: Then::Nothing,
+            ..
+        }
+    ));
+    // A site refused before any claim saved nothing: a `ud2` there is not ours.
+    let short = [0x66, 0x0f, 0x79, 0xca];
+    assert!(matches!(
+        sites.trap(0x5900, &short, 1),
+        Trap::Emulate {
+            then: Then::Refused(Refusal::TooShort),
+            ..
+        }
+    ));
+    assert!(matches!(
+        sites.trap(0x5900, &[0x0f, 0x0b], 1),
+        Trap::NotOurs
+    ));
 }
 
 #[test]

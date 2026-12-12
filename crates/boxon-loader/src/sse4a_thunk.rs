@@ -421,28 +421,36 @@ pub(crate) struct Store {
 /// The stores that put `jump` at `at`, in order; `None` where the first byte is the last of its
 /// aligned 16.
 ///
-/// Inside one aligned 16: one store. Across two: `ud2` first (any thread then traps at `at` and
-/// the trap path emulates the saved instruction), then the jump's tail in the second word, then
-/// its head over the `ud2`. After every store the bytes at `at` are the original instruction,
-/// `ud2`, or the whole jump; nothing outside `at..at + 5` is written.
-// INVARIANT (#271): a store never leaves a partial jump at `at` that a thread could run, and
-// never writes past `at + 5` (`every_store_leaves_a_runnable_or_trapping_site` test).
+/// Always `ud2` first: any thread then traps at `at` and the trap path emulates the saved
+/// instruction, so the jump never replaces code a processor may be running (Intel's rule for
+/// cross-modifying code, which a single store over the live instruction would rely on fetch
+/// atomicity to dodge). Then, inside one aligned 16, the whole jump over the `ud2`; across two,
+/// the jump's tail in the second word, then its head over the `ud2`. After every store the bytes
+/// at `at` are the original instruction, `ud2`, or the whole jump; nothing outside `at..at + 5`
+/// is written.
+// INVARIANT (#271): a store never leaves a partial jump at `at` that a thread could run, the
+// first store is always `ud2`, and none writes past `at + 5`
+// (`every_store_leaves_a_runnable_or_trapping_site` test).
 pub(crate) fn stores(at: usize, jump: [u8; 5]) -> Option<Vec<Store>> {
     let room = 16 - (at & 15);
-    if room >= 5 {
-        return Some(vec![Store {
-            at,
-            bytes: jump.to_vec(),
-        }]);
-    }
     if room < 2 {
         return None;
     }
+    let ud2 = Store {
+        at,
+        bytes: UD2.to_vec(),
+    };
+    if room >= 5 {
+        return Some(vec![
+            ud2,
+            Store {
+                at,
+                bytes: jump.to_vec(),
+            },
+        ]);
+    }
     Some(vec![
-        Store {
-            at,
-            bytes: UD2.to_vec(),
-        },
+        ud2,
         Store {
             at: at + room,
             bytes: jump[room..].to_vec(),
@@ -467,8 +475,9 @@ pub(crate) fn store_into(word: u128, word_at: usize, store: &Store) -> Option<u1
 }
 
 /// Whether bytes read at a site being patched (or patched) are something a thread can have
-/// faulted on there: the saved instruction (fetched before the patch), the `ud2` of a
-/// three-store patch, or the finished `jump` (a stale fetch). Anything else means the code there
+/// faulted on there: the saved instruction (fetched before the patch), the `ud2` every patch
+/// writes first (also seen by a thread that read it before a rollback), or the finished `jump`
+/// (a stale fetch). Anything else means the code there
 /// is not the code that was patched, and the trap path decodes it afresh.
 pub(crate) fn mid_patch(code: &[u8], saved: (ConsoleOnly, usize), jump: [u8; 5]) -> bool {
     code.starts_with(&UD2) || code.starts_with(&jump) || decode::decode(code) == Some(saved)
@@ -683,12 +692,15 @@ impl<const N: usize> Sites<N> {
     /// An illegal instruction at `at` whose bytes are `code` (as many as are readable there, up
     /// to its end): what to do, counting the trap against `threshold` (0: never patch).
     ///
-    /// A site being patched or patched is emulated from what was saved before its bytes
-    /// changed, as long as `code` is something a thread can have faulted on there
-    /// ([`mid_patch`]). Exactly one thread gets [`Then::Patch`] for a site.
+    /// A site being patched, patched, or refused after a rolled-back patch is emulated from what
+    /// was saved before its bytes changed, as long as `code` is something a thread can have
+    /// faulted on there ([`mid_patch`]). Exactly one thread gets [`Then::Patch`] for a site.
     pub(crate) fn trap(&self, at: usize, code: &[u8], threshold: u32) -> Trap<'_> {
         if let Some(site) = self.slot(at, false)
-            && matches!(site.state.load(Ordering::Acquire), PATCHING | PATCHED)
+            // A site refused after its patch was rolled back keeps its saved instruction too: a
+            // thread may have read the `ud2` before the rollback.
+            // INVARIANT (#271): every state a claimed site can reach honours `mid_patch` bytes.
+            && matches!(site.state.load(Ordering::Acquire), PATCHING | PATCHED | REFUSED)
             && let Some(saved) = unpack(site.saved.load(Ordering::Acquire))
             && mid_patch(code, saved, site.jump())
         {
