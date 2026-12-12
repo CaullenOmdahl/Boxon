@@ -155,6 +155,7 @@ sync_if_newer() {
 sync_if_newer "$HOME/.cache/cargo-target/boxon-pe/x86_64-pc-windows-msvc/release/boxon.exe" "$BIN_DIR/boxon-release.exe"
 sync_if_newer "$HOME/.cache/cargo-target/boxon-pe/x86_64-pc-windows-msvc/diag/boxon.exe" "$BIN_DIR/boxon-diag.exe"
 sync_if_newer "$HOME/.cache/cargo-target/boxon-wine/release/libvkback_unix.so" "$BIN_DIR/libvkback_unix.so"
+sync_if_newer "$HOME/.cache/cargo-target/boxon-wine/release/libboxon_input_unix.so" "$BIN_DIR/libboxon_input_unix.so"
 sync_if_newer "$HOME/.cache/cargo-target/boxon-greenfield/release/vk-store" "$BIN_DIR/vk-store"
 
 if [[ "$PROFILE" == "diag" ]]; then
@@ -209,6 +210,8 @@ else
     unset BOXON_VKBACK || true
 fi
 export UMEM_LAZY_UNBIND="${UMEM_LAZY_UNBIND:-0}"
+# #296: the SDL3 input library (optional; without it `auto` reads pads through Wine's HID path).
+export BOXON_INPUT_SO="${BOXON_INPUT_SO:-$BIN_DIR/libboxon_input_unix.so}"
 export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-d3d12,d3d12core,dxgi,d3dcompiler_47=n}"
 export VKD3D_SHADER_CACHE_PATH="${VKD3D_SHADER_CACHE_PATH:-$HOME/.local/share/victory-proton-custom/vkd3d-cache}"
 if [[ -n "$UPSCALER_DEFAULT" && -z "${BOXON_UPSCALER+x}" ]]; then

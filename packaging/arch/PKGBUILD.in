@@ -18,13 +18,24 @@ package() {
   for bin in boxon boxon-gui boxon-bench boxon-save-tool; do
     install -Dm755 "$BOXON_STAGE_DIR/usr/bin/$bin" "$pkgdir/usr/bin/$bin"
   done
-  for bin in boxon-release.exe libvkback_unix.so vk-store translate-dir rect-gs; do
+  for bin in boxon-release.exe libvkback_unix.so libboxon_input_unix.so vk-store translate-dir rect-gs; do
     install -Dm755 "$BOXON_STAGE_DIR/usr/lib/boxon/$bin" "$pkgdir/usr/lib/boxon/$bin"
   done
   install -Dm755 "$BOXON_STAGE_DIR/usr/lib/boxon/wine/x86_64-windows/boxon_vkback.dll" \
     "$pkgdir/usr/lib/boxon/wine/x86_64-windows/boxon_vkback.dll"
+  # #296: the SDL3 input library's builtin stub, exactly like boxon_vkback's.
+  install -Dm755 "$BOXON_STAGE_DIR/usr/lib/boxon/wine/x86_64-windows/boxon_input.dll" \
+    "$pkgdir/usr/lib/boxon/wine/x86_64-windows/boxon_input.dll"
   install -dm755 "$pkgdir/usr/lib/boxon/wine/x86_64-unix"
   ln -s "../../libvkback_unix.so" "$pkgdir/usr/lib/boxon/wine/x86_64-unix/boxon_vkback.so"
+  ln -s "../../libboxon_input_unix.so" "$pkgdir/usr/lib/boxon/wine/x86_64-unix/boxon_input.so"
+  # #296: the build host's SDL3 next to the input library (loaded before the system's), with its
+  # zlib licence, when the stage has it.
+  if [[ -f "$BOXON_STAGE_DIR/usr/lib/boxon/libSDL3.so.0" ]]; then
+    install -Dm755 "$BOXON_STAGE_DIR/usr/lib/boxon/libSDL3.so.0" "$pkgdir/usr/lib/boxon/libSDL3.so.0"
+    install -Dm644 "$BOXON_STAGE_DIR/usr/share/licenses/boxon/SDL3-LICENSE.txt" \
+      "$pkgdir/usr/share/licenses/boxon/SDL3-LICENSE.txt"
+  fi
   install -Dm644 "$BOXON_STAGE_DIR/usr/share/applications/boxon.desktop" \
     "$pkgdir/usr/share/applications/boxon.desktop"
   install -Dm644 "$BOXON_STAGE_DIR/usr/share/icons/hicolor/scalable/apps/boxon.svg" \

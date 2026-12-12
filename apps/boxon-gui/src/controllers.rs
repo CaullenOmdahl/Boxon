@@ -11,7 +11,9 @@
 //!
 //! The panel also lists the pads plugged into this machine, each with its
 //! family and what Boxon drives on it ([`Family::support`] for the platform
-//! the runtime runs on, `wgi_triggers::runtime_platform`: driven, or disabled
+//! a run would drive pads through, [`launch_platform`]: the input backend
+//! `BOXON_INPUT_BACKEND` asks for (`#296`), whether the runtime runs under
+//! Wine and whether the SDL3 input library is installed; driven, or disabled
 //! with the reason):
 //!
 //! * on Linux from sysfs ([`detect_in`], with the root injectable for tests;
@@ -31,6 +33,7 @@
 
 use std::path::{Path, PathBuf};
 
+use boxon_core::controller::backend::{self, BackendRequest, InputBackend};
 use boxon_core::controller::family::{Feature, InputPath, Platform, Support, built_in};
 use boxon_core::controller::host::{
     self as pads, HidRecord, STEAM_VIRTUAL_PAD, SteamIgnore, XInputRecord,
@@ -42,7 +45,6 @@ use boxon_core::controller::sdl::{Bus, Database, Guid, Ids};
 use boxon_core::controller::{Axis, Control, ControllerSettings, Family, PromptStyle};
 use boxon_core::key_bindings::Action;
 use boxon_hle::modules::pad_map::{HidSkip, hid_skip};
-use boxon_hle::modules::wgi_triggers::runtime_platform;
 use serde::{Deserialize, Serialize};
 
 /// The file a run publishes its resolved prompt style to
@@ -166,9 +168,46 @@ pub struct ControllersView {
     pub families: Vec<FamilyView>,
     pub prompt_styles: Vec<&'static str>,
     pub player_leds: Vec<&'static str>,
+    /// The `BOXON_INPUT_BACKEND` choices (`#296`).
+    pub input_backends: Vec<&'static str>,
+    /// The backend a run would pick with the saved choice (the run's log
+    /// says what it did pick: SDL3 also has to start).
+    pub input_backend: &'static str,
     pub max_deadzone: f32,
     /// Anything in the saved settings that had to be dropped.
     pub notes: Vec<String>,
+}
+
+/// The backend a run of the launcher's runtime would pick for `request`: the
+/// runtime runs under Wine unless the launcher itself is on Windows, and
+/// `unixlib` needs the library where a launch would point the run.
+///
+/// INVARIANT (#296): the library is looked up exactly as the launch looks it
+/// up (`runner::configured_input_so`: the runtime the saved Runtime / Wine
+/// paths and launch mode find, then `runner::launch_input_so`), and only when
+/// the answer can change the pick.
+pub fn launch_backend(request: BackendRequest) -> InputBackend {
+    let on_wine = !cfg!(windows);
+    let needs_library =
+        on_wine && matches!(request, BackendRequest::Auto | BackendRequest::Unixlib);
+    let library_found = needs_library && {
+        let cfg = crate::config::load_global_config(
+            &crate::backend::default_config_dir().join("boxon-gui.toml"),
+        )
+        .unwrap_or_default();
+        crate::runner::configured_input_so(
+            &cfg.runtime_path,
+            &cfg.wine_path,
+            cfg.launch_mode.eq_ignore_ascii_case("diagnostic"),
+        )
+        .is_some()
+    };
+    backend::expected(request, on_wine, library_found)
+}
+
+/// What [`Family::support`] describes the pads with for `request`.
+pub fn launch_platform(request: BackendRequest) -> Platform {
+    launch_backend(request).platform()
 }
 
 fn profile_key(key: &str) -> &'static str {
@@ -178,6 +217,8 @@ fn profile_key(key: &str) -> &'static str {
 /// The panel's view of `settings` with profile `key` selected (unknown keys
 /// select `all`).
 pub fn view(settings: &ControllerSettings, key: &str) -> ControllersView {
+    let backend = launch_backend(settings.input_backend);
+    let platform = backend.platform();
     let key = profile_key(key);
     let remap = settings.remap_for_key(key);
     let inherited = if key == ALL_PADS {
@@ -224,7 +265,7 @@ pub fn view(settings: &ControllerSettings, key: &str) -> ControllersView {
         axis_ids: Axis::ALL.into_iter().map(Axis::id).collect(),
         families: Family::ALL
             .into_iter()
-            .map(|f| family_view(f, runtime_platform()))
+            .map(|f| family_view(f, platform))
             .collect(),
         prompt_styles: PromptStyle::ALL
             .into_iter()
@@ -234,6 +275,11 @@ pub fn view(settings: &ControllerSettings, key: &str) -> ControllersView {
             .into_iter()
             .map(PlayerLeds::as_str)
             .collect(),
+        input_backends: BackendRequest::ALL
+            .into_iter()
+            .map(BackendRequest::as_str)
+            .collect(),
+        input_backend: backend.as_str(),
         max_deadzone: MAX_DEADZONE,
         notes: settings.notes().iter().map(ToString::to_string).collect(),
     }
@@ -728,9 +774,11 @@ fn detected(devices: Vec<DeviceView>) -> DetectResult {
 /// The pads plugged into this machine: sysfs on Linux, the HLE's HID and
 /// XInput enumeration on Windows.
 #[tauri::command]
-pub fn controllers_detect(mapping_db: String) -> DetectResult {
+pub fn controllers_detect(mapping_db: String, input_backend: Option<String>) -> DetectResult {
     let user = user_database(&mapping_db);
-    let platform = runtime_platform();
+    let platform = launch_platform(BackendRequest::parse(
+        input_backend.as_deref().unwrap_or(""),
+    ));
     #[cfg(windows)]
     {
         let steam = SteamIgnore::from_var(|k| std::env::var(k).ok());
@@ -1169,5 +1217,34 @@ mod tests {
             prompt_style_path(Path::new("/cfg")),
             Path::new("/cfg/prompt-style.txt")
         );
+    }
+
+    /// `#296`: the panel offers every backend and shows what a run would
+    /// pick; a backend that never probes for the library is deterministic.
+    #[test]
+    fn the_view_offers_every_input_backend_and_the_expected_pick() {
+        let v = view(&ControllerSettings::default(), "all");
+        assert_eq!(v.input_backends, ["auto", "unixlib", "hid", "native"]);
+        let settings = ControllerSettings {
+            input_backend: BackendRequest::Hid,
+            ..ControllerSettings::default()
+        };
+        let v = view(&settings, "all");
+        // `hid` is Wine's / Windows' HID path everywhere (`backend::select`);
+        // `native` is Windows' own path, which under Wine means `hid`.
+        assert_eq!(v.input_backend, "hid");
+        let native = if cfg!(windows) { "native" } else { "hid" };
+        assert_eq!(launch_backend(BackendRequest::Native).as_str(), native);
+        assert_eq!(launch_backend(BackendRequest::Hid).as_str(), "hid");
+        if !cfg!(windows) {
+            // Wine's HID path: no impulse triggers on Xbox pads.
+            let xbox = v.families.iter().find(|f| f.id == "xbox_series").unwrap();
+            let triggers = xbox
+                .features
+                .iter()
+                .find(|f| f.id == "trigger_effects")
+                .unwrap();
+            assert_eq!(triggers.state, "disabled", "{triggers:?}");
+        }
     }
 }

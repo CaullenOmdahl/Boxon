@@ -17,14 +17,15 @@ while [ "$#" -gt 0 ]; do
         --vkback-only) MODE="vkback"; shift ;;
         --boxon-only) MODE="boxon"; shift ;;
         --shader-only) MODE="shader"; shift ;;
+        --input-only) MODE="input"; shift ;;
         --fast) FAST=1; shift ;;
         -h|--help)
-            echo "Usage: $0 [--vkback-only | --boxon-only | --shader-only] [--fast]"
+            echo "Usage: $0 [--vkback-only | --boxon-only | --shader-only | --input-only] [--fast]"
             exit 0
             ;;
         *)
             echo "Unknown option: $1" >&2
-            echo "Usage: $0 [--vkback-only | --boxon-only | --shader-only] [--fast]" >&2
+            echo "Usage: $0 [--vkback-only | --boxon-only | --shader-only | --input-only] [--fast]" >&2
             exit 2
             ;;
     esac
@@ -35,6 +36,27 @@ install_bin() {
     local dst="$2"
     cp "$src" "${dst}.tmp"
     mv -f "${dst}.tmp" "$dst"
+}
+
+# The build host's libSDL3.so.0 as its real file (symlinks resolved), or nothing: $BOXON_SDL3_SRC,
+# else the dynamic linker's cache, else the usual x86_64 library directories.
+find_host_sdl3() {
+    local cand="${BOXON_SDL3_SRC:-}"
+    if [ -z "$cand" ]; then
+        cand="$(ldconfig -p 2>/dev/null | awk '/libSDL3\.so\.0 .*x86-64/ {print $NF; exit}' || true)"
+    fi
+    if [ -z "$cand" ]; then
+        local dir
+        for dir in /usr/lib64 /usr/lib/x86_64-linux-gnu /usr/lib /usr/local/lib; do
+            if [ -e "$dir/libSDL3.so.0" ]; then
+                cand="$dir/libSDL3.so.0"
+                break
+            fi
+        done
+    fi
+    if [ -n "$cand" ] && [ -e "$cand" ]; then
+        readlink -f "$cand"
+    fi
 }
 
 mkdir -p "$TARGET_VULKAN" "$TARGET_WINE" "$TARGET_GREENFIELD" "$BIN_DIR"
@@ -66,6 +88,32 @@ if [ "$MODE" = "all" ] || [ "$MODE" = "vkback" ]; then
         cd "$REPO_ROOT"
         CARGO_TARGET_DIR="$TARGET_WINE" cargo build --profile "$WINE_PROFILE" -p vkback-unix
         install_bin "$TARGET_WINE/$WINE_PROFILE/libvkback_unix.so" "$BIN_DIR/libvkback_unix.so"
+    )
+fi
+
+# The SDL3 input library (#296): a Wine unix library like libvkback_unix.so, built in its own
+# cargo invocation. SDL3 itself is loaded at run time, nothing is linked or vendored: the library
+# tries $BOXON_SDL3_LIB, then a libSDL3.so.0 next to itself, then the system's. The build host's
+# SDL3 (the real file) is copied next to it when there is one, because Steam's pressure-vessel
+# runtime container may not expose the host's; its zlib licence ships with the packages
+# (packaging/licenses/SDL3-LICENSE.txt, staged by packaging/stage-release.sh).
+if [ "$MODE" = "all" ] || [ "$MODE" = "input" ]; then
+    WINE_PROFILE="release"
+    if [ "$FAST" -eq 1 ]; then
+        WINE_PROFILE="fast"
+    fi
+    echo "==> Building libboxon_input_unix.so ($WINE_PROFILE profile) -> $BIN_DIR"
+    (
+        cd "$REPO_ROOT"
+        CARGO_TARGET_DIR="$TARGET_WINE" cargo build --profile "$WINE_PROFILE" -p input-unix
+        install_bin "$TARGET_WINE/$WINE_PROFILE/libboxon_input_unix.so" "$BIN_DIR/libboxon_input_unix.so"
+        SDL3_SRC="$(find_host_sdl3)"
+        if [ -n "$SDL3_SRC" ]; then
+            install_bin "$SDL3_SRC" "$BIN_DIR/libSDL3.so.0"
+            echo "    bundled SDL3: $SDL3_SRC -> $BIN_DIR/libSDL3.so.0"
+        else
+            echo "    no libSDL3.so.0 on this machine: nothing bundled; runs use the system's SDL3" >&2
+        fi
     )
 fi
 

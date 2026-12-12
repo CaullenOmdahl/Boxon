@@ -14,12 +14,16 @@
 //! 8BitDo id is therefore one in D-input / Bluetooth mode.
 //!
 //! [`Family::hardware`] is what the device has; [`Family::support`] is what
-//! Boxon does with each [`Feature`] on a [`Platform`], and why not when it
-//! does not (Rule 15: the launcher shows the reason instead of a control that
-//! would do nothing). The platform matters for one feature only: Xbox impulse
-//! triggers are driven through `Windows.Gaming.Input` on native Windows and
-//! disabled under Wine / Proton, which has no such API. Default layouts are SDL mapping lines Boxon authors
-//! ([`BUILT_IN_MAPPINGS`]); XInput pads need none.
+//! Boxon does with each [`Feature`] on a [`Platform`] (the input backend a
+//! run uses, `super::backend`), and why not when it does not (Rule 15: the
+//! launcher shows the reason instead of a control that would do nothing).
+//! Between native Windows and Wine's HID / XInput path one feature differs:
+//! Xbox impulse triggers are driven through `Windows.Gaming.Input` on native
+//! Windows and disabled where it is not used. Boxon's SDL3 unix library
+//! (`#296`, [`Platform::Unixlib`]) reads pads natively on Linux and drives
+//! what SDL3 reports and drives (see [`Family::support`]). Default layouts
+//! are SDL mapping lines Boxon authors ([`BUILT_IN_MAPPINGS`]); XInput pads
+//! need none.
 //!
 //! Threading: values only.
 
@@ -162,13 +166,19 @@ impl Feature {
     }
 }
 
-/// Where the runtime's Windows calls land: the HLE is a Windows process,
-/// native or under Wine / Proton (the launcher on Linux always runs it under
-/// Wine). `boxon-hle` `wgi_triggers::runtime_platform` decides it.
+/// The input path a run reads and drives pads with: the HLE is a Windows
+/// process, native or under Wine / Proton (the launcher on Linux always runs
+/// it under Wine). `super::backend::InputBackend::platform` maps the run's
+/// backend to one; `boxon-hle` `sdl_pads::platform` is the run's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Platform {
+    /// Native Windows: XInput, HID and `Windows.Gaming.Input` (`native`).
     NativeWindows,
+    /// XInput and HID through Windows APIs without `Windows.Gaming.Input`:
+    /// Wine's translation under Wine / Proton, or `BOXON_INPUT_BACKEND=hid`.
     Wine,
+    /// Under Wine with Boxon's native SDL3 library (`unixlib`, `#296`).
+    Unixlib,
 }
 
 /// What Boxon does with a feature of a family.
@@ -184,7 +194,9 @@ pub enum Support {
 
 const WGI_TRIGGER_MOTORS: &str =
     "impulse trigger motors through Windows.Gaming.Input, at the Trigger haptics strength";
-const WINE_TRIGGER_MOTORS: &str = "under Wine / Proton: Wine has no Windows.Gaming.Input and XInput has no trigger motors (Trigger haptics Off folds the trigger cues into the grip rumble)";
+const WINE_TRIGGER_MOTORS: &str = "on Wine's HID / XInput path (Wine has no Windows.Gaming.Input; BOXON_INPUT_BACKEND=hid does not use it) XInput has no trigger motors (Trigger haptics Off folds the trigger cues into the grip rumble)";
+const SDL_TRIGGER_MOTORS: &str = "impulse trigger motors through SDL3 (SDL_RumbleGamepadTriggers) at the Trigger haptics strength where the connection has them (Bluetooth; over USB Linux's xpad driver gives SDL none): there the run logs \"trigger motors unavailable on this connection\" and the trigger cues fold into the grip rumble";
+const SDL_INPUT: &str = "SDL3, natively on Linux (Wine's HID / XInput view is not read)";
 const XINPUT_NO_EXTRAS: &str = "XInput does not report this control";
 const STEAM_OWNS: &str =
     "Steam Input owns the device; configure it in Steam (the title sees Steam's XInput pad)";
@@ -452,7 +464,16 @@ impl Family {
     /// with the reason. Never mark a feature driven without its HLE path, and
     /// never drive impulse triggers under Wine (`wgi_triggers` never calls
     /// `Windows.Gaming.Input` there).
+    ///
+    /// INVARIANT (#296): under [`Platform::Unixlib`] every [`Support::Driven`]
+    /// is an SDL3 path of `input-unix` wired through `boxon-hle` `sdl_pads`
+    /// (a button bit into the remap, `OP_OUTPUT` / `OP_EFFECT` for output);
+    /// gyro stays disabled because the title's gamepad reading has no motion
+    /// fields, even though SDL3 reports the sensors.
     pub fn support(self, feature: Feature, platform: Platform) -> Support {
+        if platform == Platform::Unixlib {
+            return self.sdl_support(feature);
+        }
         let hw = self.hardware();
         let driven = Support::Driven { note: "" };
         let disabled = |reason| Support::Disabled { reason };
@@ -505,7 +526,8 @@ impl Family {
                 Platform::NativeWindows => Support::Driven {
                     note: WGI_TRIGGER_MOTORS,
                 },
-                Platform::Wine => disabled(WINE_TRIGGER_MOTORS),
+                // `Unixlib` returned through `sdl_support` above.
+                Platform::Wine | Platform::Unixlib => disabled(WINE_TRIGGER_MOTORS),
             },
             Feature::TriggerEffects => Support::Absent,
             Feature::Lightbar if hw.lightbar => driven,
@@ -544,6 +566,78 @@ impl Family {
                 Family::SwitchPro | Family::JoyConLeft => Support::Driven { note: "remappable" },
                 Family::DualSense | Family::DualSenseEdge => disabled(DS_MIC_USB),
                 _ => disabled(XINPUT_NO_EXTRAS),
+            },
+            Feature::Gyro if hw.gyro => disabled(NO_GYRO),
+            Feature::Gyro => Support::Absent,
+        }
+    }
+
+    /// [`Family::support`] under Boxon's SDL3 unix library (`#296`): SDL3
+    /// reports every pad as an Xbox-layout gamepad with paddles, the
+    /// microphone / share / capture button (`misc1`) and the touchpad click,
+    /// which reach the title through the remap; output is what SDL drives.
+    fn sdl_support(self, feature: Feature) -> Support {
+        let hw = self.hardware();
+        let disabled = |reason| Support::Disabled { reason };
+        let steam = self.input_path() == InputPath::SteamInput;
+        match feature {
+            Feature::Input if steam => Support::Driven {
+                note: "through Steam Input's virtual pad, read by SDL3",
+            },
+            Feature::Input if self == Family::Generic => Support::Driven {
+                note: "SDL3 with its own controller database and the Linux lines of your mapping file",
+            },
+            Feature::Input => Support::Driven { note: SDL_INPUT },
+            Feature::Rumble if !hw.rumble => Support::Absent,
+            Feature::Rumble if steam => Support::Driven {
+                note: "Steam plays its virtual pad's rumble",
+            },
+            Feature::Rumble => Support::Driven {
+                note: "through SDL3, where its driver for the pad takes rumble",
+            },
+            Feature::TriggerEffects if hw.adaptive_triggers => Support::Driven {
+                note: "adaptive trigger resistance (DualSense effect packets through SDL3)",
+            },
+            Feature::TriggerEffects if hw.trigger_motors => Support::Driven {
+                note: SDL_TRIGGER_MOTORS,
+            },
+            Feature::TriggerEffects => Support::Absent,
+            Feature::Lightbar if hw.lightbar => Support::Driven {
+                note: "through SDL3",
+            },
+            Feature::Lightbar => Support::Absent,
+            Feature::PlayerLeds if !hw.player_leds => Support::Absent,
+            Feature::PlayerLeds if self == Family::Xbox360 => disabled(XBOX360_LEDS),
+            Feature::PlayerLeds if hw.adaptive_triggers => Support::Driven {
+                note: "in the DualSense effect packet",
+            },
+            Feature::PlayerLeds => Support::Driven {
+                note: "SDL3 player index",
+            },
+            Feature::Touchpad if !hw.touchpad => Support::Absent,
+            Feature::Touchpad => Support::Driven {
+                note: "click, remappable",
+            },
+            Feature::Trackpads if hw.trackpads == 0 => Support::Absent,
+            Feature::Trackpads => disabled(STEAM_OWNS),
+            Feature::Paddles => match self {
+                Family::Generic => Support::Driven {
+                    note: "when the mapping line binds paddle1-4",
+                },
+                _ if hw.paddles == 0 => Support::Absent,
+                Family::SteamController | Family::SteamDeck => disabled(STEAM_OWNS),
+                Family::XboxElite | Family::DualSenseEdge => Support::Driven {
+                    note: "remappable, as SDL3 reports them",
+                },
+                _ => disabled(VENDOR_REMAPS),
+            },
+            Feature::Capture if !hw.capture => Support::Absent,
+            Feature::Capture => Support::Driven {
+                note: match self {
+                    Family::DualSense | Family::DualSenseEdge => "microphone button, remappable",
+                    Family::XboxSeries => "share button, remappable",
+                    _ => "remappable",
+                },
             },
             Feature::Gyro if hw.gyro => disabled(NO_GYRO),
             Feature::Gyro => Support::Absent,
@@ -796,10 +890,9 @@ mod tests {
     /// reason, never silently nothing; what it lacks is `Absent`.
     #[test]
     fn every_feature_is_driven_disabled_with_a_reason_or_absent() {
-        for (f, platform) in Family::ALL
-            .into_iter()
-            .flat_map(|f| [(f, Platform::NativeWindows), (f, Platform::Wine)])
-        {
+        for (f, platform) in Family::ALL.into_iter().flat_map(|f| {
+            [Platform::NativeWindows, Platform::Wine, Platform::Unixlib].map(|p| (f, p))
+        }) {
             assert!(
                 matches!(f.support(Feature::Input, platform), Support::Driven { .. }),
                 "{f:?} input"
@@ -884,6 +977,57 @@ mod tests {
         assert!(matches!(
             Family::DualSense.support(Feature::TriggerEffects, Platform::Wine),
             Support::Driven { .. }
+        ));
+    }
+
+    /// `#296`: what the SDL3 unix library drives that Wine's HID / XInput
+    /// path does not, and what stays disabled (gyro: no field in the title's
+    /// gamepad reading).
+    #[test]
+    fn the_sdl3_library_drives_what_wine_hid_cannot() {
+        let (sdl, wine) = (Platform::Unixlib, Platform::Wine);
+        let driven = |f: Family, feature| matches!(f.support(feature, sdl), Support::Driven { .. });
+        for f in [Family::XboxSeries, Family::XboxOne, Family::XboxElite] {
+            assert!(matches!(
+                f.support(Feature::TriggerEffects, sdl),
+                Support::Driven { note } if note.contains("SDL_RumbleGamepadTriggers")
+                    && note.contains("trigger motors unavailable on this connection")
+                    && note.contains("fold into the grip rumble")
+            ));
+            assert!(matches!(
+                f.support(Feature::TriggerEffects, wine),
+                Support::Disabled { .. }
+            ));
+        }
+        assert!(driven(Family::DualSense, Feature::Capture), "mic button");
+        assert!(matches!(
+            Family::DualSense.support(Feature::Capture, wine),
+            Support::Disabled { .. }
+        ));
+        assert!(driven(Family::XboxSeries, Feature::Capture), "share button");
+        assert!(driven(Family::XboxElite, Feature::Paddles));
+        assert!(driven(Family::DualSenseEdge, Feature::Paddles));
+        assert!(
+            driven(Family::SwitchPro, Feature::Rumble),
+            "SDL encodes HD rumble"
+        );
+        assert!(driven(Family::DualSense, Feature::TriggerEffects));
+        for f in Family::ALL {
+            assert!(driven(f, Feature::Input), "{f:?}");
+            if f.hardware().gyro {
+                assert!(matches!(
+                    f.support(Feature::Gyro, sdl),
+                    Support::Disabled { reason } if reason == NO_GYRO
+                ));
+            }
+        }
+        assert!(matches!(
+            Family::SteamDeck.support(Feature::Paddles, sdl),
+            Support::Disabled { reason } if reason == STEAM_OWNS
+        ));
+        assert!(matches!(
+            Family::Xbox360.support(Feature::PlayerLeds, sdl),
+            Support::Disabled { .. }
         ));
     }
 

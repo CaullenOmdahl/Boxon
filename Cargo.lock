@@ -337,6 +337,7 @@ dependencies = [
  "boxon-gpu-vk",
  "boxon-loader",
  "boxon-pe",
+ "input-abi",
  "miniz_oxide 0.9.1",
  "opus-pure",
  "tempfile",
@@ -1852,6 +1853,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a588916bfdfd92e71cacef98a63d9b1f0d74d6599980d11894290e7ddefffcf7"
 dependencies = [
  "cfb",
+]
+
+[[package]]
+name = "input-abi"
+version = "0.1.0"
+
+[[package]]
+name = "input-unix"
+version = "0.1.0"
+dependencies = [
+ "input-abi",
+ "libc",
 ]
 
 [[package]]

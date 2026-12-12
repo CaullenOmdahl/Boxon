@@ -111,6 +111,7 @@ UMEM_BINDLOG           debug  umem sparse bind log (device-loss study, bindlog.r
 UMEM_MEMREPORT         debug  device memory by owner in the memory line (VRAM study, memreport.rs)
 UMEM_SPARSE            test   umem-test
 UMEM_UNIX_SO           test   umem-test
+BOXON_SDL3_LIB         path   explicit SDL3 for the input library (#296), tried before the libSDL3.so.0 bundled next to libboxon_input_unix.so and the system's (input-unix dl.rs)
 # BOXON_SHADER_LOOP_LIMIT and the translator's other BOXON_* switches are read in greenfield/vkshader
 # (not walked here); its build.rs lists them (BOXON_SHADER_SWITCHES) and each one's value keys
 # the shader cache through `translate-dir --fingerprint` (vkback shader.rs `cache_folder`).

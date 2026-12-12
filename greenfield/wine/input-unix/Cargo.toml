@@ -1,0 +1,21 @@
+[package]
+name = "input-unix"
+description = "Boxon's native Linux controller backend for runs under Wine/Proton: SDL3 behind a Wine unix library (#296)."
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = false
+
+[lib]
+name = "boxon_input_unix"
+# cdylib: the Wine unix library (`libboxon_input_unix.so`); rlib: its tests and the fake SDL layer.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+input-abi = { path = "../input-abi" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.191"
+
+[lints]
+workspace = true

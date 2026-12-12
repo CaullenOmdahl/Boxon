@@ -51,6 +51,26 @@ Thank you to the maintainers and contributors of the broader Linux gaming, Vulka
 
 - **Wine, Wine-CachyOS & Valve Proton / `ntsync`:** PE64/Win32 execution environment, `ntsync` synchronization primitives, and the `cachyos-11.0` base powering `wine-cachyos-boxon-radv`.
 - **Khronos Group (Vulkan & SPIRV-Tools):** The Vulkan 1.3+ specification (`VK_KHR_dynamic_rendering`, `VK_KHR_ray_query`, `VK_EXT_descriptor_indexing`, `VK_EXT_map_memory_placed`) and `spirv-val` validation tooling used across our compiler gates.
+- **SDL3 (Simple DirectMedia Layer 3, `zlib` licence — © 1997–2026 Sam Lantinga & SDL contributors):** Boxon's native controller backend under Wine / Proton (`#296`, `greenfield/wine/input-unix`) loads SDL3 at run time (`dlopen`: `BOXON_SDL3_LIB`, else the `libSDL3.so.0` next to `libboxon_input_unix.so`, else the system's) for gamepad input, rumble, trigger rumble, LEDs and DualSense effects. The release packages (tarball, Arch, deb, rpm) **redistribute the build host's unmodified `libSDL3.so.0` binary** next to the library, because Steam's runtime container may not expose the host's, with SDL3's licence as `SDL3-LICENSE.txt` (`packaging/licenses/SDL3-LICENSE.txt`). SDL3 is not vendored or linked at build time; no SDL source is copied (the event and enum values used are the public `SDL3/*.h` API). Its licence:
+
+  > Copyright (C) 1997-2026 Sam Lantinga <slouken@libsdl.org>
+  >
+  > This software is provided 'as-is', without any express or implied
+  > warranty.  In no event will the authors be held liable for any damages
+  > arising from the use of this software.
+  >
+  > Permission is granted to anyone to use this software for any purpose,
+  > including commercial applications, and to alter it and redistribute it
+  > freely, subject to the following restrictions:
+  >
+  > 1. The origin of this software must not be misrepresented; you must not
+  >    claim that you wrote the original software. If you use this software
+  >    in a product, an acknowledgment in the product documentation would be
+  >    appreciated but is not required.
+  > 2. Altered source versions must be plainly marked as such, and must not be
+  >    misrepresented as being the original software.
+  > 3. This notice may not be removed or altered from any source distribution.
+
 - **Rust & Desktop Libraries:** `ash`, `tauri`, `rusqlite`, `opus-pure` (`BSD-3-Clause`), `miniz_oxide`, `object`, `windows` / `windows-sys`, `serde` / `toml`, and `cargo-xwin`.
 
 ---

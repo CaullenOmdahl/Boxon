@@ -36,6 +36,11 @@ contents:
     dst: "/usr/lib/boxon/libvkback_unix.so"
     file_info:
       mode: 0755
+  # #296: the SDL3 input library, packaged exactly like libvkback_unix.so.
+  - src: "${STAGE_DIR}/usr/lib/boxon/libboxon_input_unix.so"
+    dst: "/usr/lib/boxon/libboxon_input_unix.so"
+    file_info:
+      mode: 0755
   - src: "${STAGE_DIR}/usr/lib/boxon/vk-store"
     dst: "/usr/lib/boxon/vk-store"
     file_info:
@@ -55,6 +60,15 @@ contents:
   - src: "../../libvkback_unix.so"
     dst: "/usr/lib/boxon/wine/x86_64-unix/boxon_vkback.so"
     type: symlink
+  - src: "${STAGE_DIR}/usr/lib/boxon/wine/x86_64-windows/boxon_input.dll"
+    dst: "/usr/lib/boxon/wine/x86_64-windows/boxon_input.dll"
+    file_info:
+      mode: 0755
+  - src: "../../libboxon_input_unix.so"
+    dst: "/usr/lib/boxon/wine/x86_64-unix/boxon_input.so"
+    type: symlink
+  # #296: build-release-packages.sh inserts the bundled libSDL3.so.0 and its licence after this
+  # line when they are staged. @BUNDLED_SDL3@
   - src: "${STAGE_DIR}/usr/share/applications/boxon.desktop"
     dst: "/usr/share/applications/boxon.desktop"
     file_info:

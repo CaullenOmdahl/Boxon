@@ -8,7 +8,8 @@
 # Targets:
 #   usr/bin/{boxon,boxon-gui,boxon-bench,boxon-save-tool}          native Linux (cargo --release)
 #   usr/lib/boxon/boxon-release.exe                                  Windows guest runtime (xwin)
-#   usr/lib/boxon/{libvkback_unix.so,vk-store,translate-dir,rect-gs} tools/build-boxon-vulkan.sh
+#   usr/lib/boxon/{libvkback_unix.so,libboxon_input_unix.so,vk-store,translate-dir,rect-gs} tools/build-boxon-vulkan.sh
+#   usr/lib/boxon/libSDL3.so.0 + usr/share/licenses/boxon/SDL3-LICENSE.txt   the build host's SDL3 (#296), when it has one
 #   windows/boxon-windows-x86_64.exe, windows/boxon-gui-windows-x86_64.exe  Windows (xwin)
 # The Wine builtin stub (usr/lib/boxon/wine/...) is made by build-release-packages.sh.
 set -euo pipefail
@@ -50,9 +51,18 @@ install -Dm755 "$WIN/boxon-gui.exe" "$STAGE/windows/boxon-gui-windows-x86_64.exe
 
 echo "==> guest runtime + vkback (build-boxon-vulkan.sh, release profile)"
 BOXON_BIN_DIR="$RUNTIME_BIN" CARGO_TARGET_ROOT="$TARGET_ROOT/runtime" ./tools/build-boxon-vulkan.sh
-for b in boxon-release.exe libvkback_unix.so vk-store translate-dir rect-gs; do
+for b in boxon-release.exe libvkback_unix.so libboxon_input_unix.so vk-store translate-dir rect-gs; do
   install -Dm755 "$RUNTIME_BIN/$b" "$STAGE/usr/lib/boxon/$b"
 done
+# #296: the build host's SDL3, bundled next to libboxon_input_unix.so (which loads it before the
+# system's), with its zlib licence. Without one on the build host the packages rely on the system's.
+if [[ -f "$RUNTIME_BIN/libSDL3.so.0" ]]; then
+  install -Dm755 "$RUNTIME_BIN/libSDL3.so.0" "$STAGE/usr/lib/boxon/libSDL3.so.0"
+  install -Dm644 packaging/licenses/SDL3-LICENSE.txt "$STAGE/usr/share/licenses/boxon/SDL3-LICENSE.txt"
+else
+  rm -f "$STAGE/usr/lib/boxon/libSDL3.so.0" "$STAGE/usr/share/licenses/boxon/SDL3-LICENSE.txt"
+  echo "==> no SDL3 on the build host: the packages use the system's libSDL3.so.0" >&2
+fi
 
 echo "==> desktop entry, icon, licence"
 install -Dm644 packaging/boxon.desktop.in "$STAGE/usr/share/applications/boxon.desktop"

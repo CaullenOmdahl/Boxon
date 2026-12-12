@@ -1,1 +1,1 @@
-# Empty spec for Boxon's Wine builtin PE stub DLL (`boxon_vkback.dll`).
+# Empty spec for Boxon's Wine builtin PE stub DLLs (`boxon_vkback.dll`, and `boxon_input.dll`, #296).

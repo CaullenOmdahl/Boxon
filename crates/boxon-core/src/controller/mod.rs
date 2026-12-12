@@ -20,7 +20,9 @@
 //!
 //! Pads as a Windows host reports them (HID interfaces, XInput slots) are
 //! resolved to families and de-duplicated by [`host`], for the HLE and the
-//! launcher alike.
+//! launcher alike. Under Wine a run may read pads with Boxon's native SDL3
+//! library instead (`#296`, [`backend`]); SDL3 reports Xbox-layout gamepads,
+//! so those skip layer 1 and enter at the remap, unchanged above it.
 //!
 //! Ownership: everything here is pure and shared. The launcher edits and
 //! persists [`remap::ControllerSettings`] and exports
@@ -30,6 +32,7 @@
 //!
 //! Threading: values only; nothing here is shared or locked.
 
+pub mod backend;
 pub mod family;
 pub mod host;
 pub mod remap;
@@ -37,6 +40,7 @@ pub mod sdl;
 
 use serde::{Deserialize, Serialize};
 
+pub use backend::{BackendRequest, InputBackend};
 pub use family::{FaceLayout, Family};
 pub use remap::{ControllerSettings, PadOutput};
 

@@ -13,21 +13,29 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 mkdir -p "$OUT_DIR"
 
-# 0. Ensure Wine builtin stub DLL (`boxon_vkback.dll`) + unix symlink are staged for
-#    universal `MemoryWineLoadUnixLib` (class 1000) fallback on Wine 8/9/10 & Steam/UMU Proton.
-WINE_STUB_DLL="$STAGE_DIR/usr/lib/boxon/wine/x86_64-windows/boxon_vkback.dll"
-WINE_STUB_UNIX="$STAGE_DIR/usr/lib/boxon/wine/x86_64-unix/boxon_vkback.so"
-mkdir -p "$(dirname "$WINE_STUB_DLL")" "$(dirname "$WINE_STUB_UNIX")"
-if [[ ! -f "$WINE_STUB_DLL" ]]; then
-  STUB_TMP="$(mktemp -d)"
-  cp "$SCRIPT_DIR/wine/boxon_vkback.spec.in" "$STUB_TMP/boxon_vkback.spec"
-  winegcc -shared -b x86_64-windows -mno-cygwin \
-    "$SCRIPT_DIR/wine/boxon_vkback.c" "$STUB_TMP/boxon_vkback.spec" \
-    -o "$WINE_STUB_DLL"
-  winebuild --builtin "$WINE_STUB_DLL"
-  rm -rf "$STUB_TMP"
-fi
-ln -sfn "../../libvkback_unix.so" "$WINE_STUB_UNIX"
+# 0. Ensure the Wine builtin stub DLLs + unix symlinks are staged for universal
+#    `MemoryWineLoadUnixLib` (class 1000) fallback on Wine 8/9/10 & Steam/UMU Proton:
+#    `boxon_vkback.dll` -> `libvkback_unix.so` and (#296) `boxon_input.dll` ->
+#    `libboxon_input_unix.so`. Both stubs are the same empty DllMain under their own name.
+stage_wine_stub() {
+  local name="$1" unix_lib="$2"
+  local dll="$STAGE_DIR/usr/lib/boxon/wine/x86_64-windows/$name.dll"
+  local unix="$STAGE_DIR/usr/lib/boxon/wine/x86_64-unix/$name.so"
+  mkdir -p "$(dirname "$dll")" "$(dirname "$unix")"
+  if [[ ! -f "$dll" ]]; then
+    local tmp
+    tmp="$(mktemp -d)"
+    cp "$SCRIPT_DIR/wine/boxon_vkback.spec.in" "$tmp/$name.spec"
+    winegcc -shared -b x86_64-windows -mno-cygwin \
+      "$SCRIPT_DIR/wine/boxon_vkback.c" "$tmp/$name.spec" \
+      -o "$dll"
+    winebuild --builtin "$dll"
+    rm -rf "$tmp"
+  fi
+  ln -sfn "../../$unix_lib" "$unix"
+}
+stage_wine_stub boxon_vkback libvkback_unix.so
+stage_wine_stub boxon_input libboxon_input_unix.so
 
 # 1. Portable Linux tarball
 TAR_ROOT="$(mktemp -d)"
@@ -37,6 +45,11 @@ mkdir -p "$TAR_STAGE/bin" "$TAR_STAGE/lib/boxon"
 cp -a "$STAGE_DIR/usr/bin/." "$TAR_STAGE/bin/"
 cp -a "$STAGE_DIR/usr/lib/boxon/." "$TAR_STAGE/lib/boxon/"
 cp -a "$STAGE_DIR/usr/share/licenses/boxon/LICENSE" "$TAR_STAGE/LICENSE"
+# #296: the bundled SDL3's zlib licence (lib/boxon/libSDL3.so.0 came with lib/boxon above).
+SDL3_LICENSE="$STAGE_DIR/usr/share/licenses/boxon/SDL3-LICENSE.txt"
+if [[ -f "$STAGE_DIR/usr/lib/boxon/libSDL3.so.0" && -f "$SDL3_LICENSE" ]]; then
+  cp -a "$SDL3_LICENSE" "$TAR_STAGE/SDL3-LICENSE.txt"
+fi
 cp -a "$SCRIPT_DIR/boxon.desktop.in" "$TAR_STAGE/boxon.desktop"
 cp -a "$STAGE_DIR/usr/share/icons/hicolor/scalable/apps/boxon.svg" "$TAR_STAGE/boxon.svg"
 tar -C "$TAR_ROOT" -czf "$OUT_DIR/boxon-linux-x86_64.tar.gz" "boxon-linux-x86_64"
@@ -53,7 +66,22 @@ rm -rf "$ARCH_BUILD"
 
 # 3. Ubuntu 24.04+ (.deb) and Fedora 40+ (.rpm) via nfpm
 NFPM_WORK="$(mktemp -d)"
+# #296: the bundled SDL3 and its licence go in at the `@BUNDLED_SDL3@` marker when staged.
+: > "$NFPM_WORK/sdl3.yaml"
+if [[ -f "$STAGE_DIR/usr/lib/boxon/libSDL3.so.0" && -f "$SDL3_LICENSE" ]]; then
+  cat > "$NFPM_WORK/sdl3.yaml" <<'YAML'
+  - src: "/stage/usr/lib/boxon/libSDL3.so.0"
+    dst: "/usr/lib/boxon/libSDL3.so.0"
+    file_info:
+      mode: 0755
+  - src: "/stage/usr/share/licenses/boxon/SDL3-LICENSE.txt"
+    dst: "/usr/share/licenses/boxon/SDL3-LICENSE.txt"
+    file_info:
+      mode: 0644
+YAML
+fi
 sed -e "s|\${VERSION}|${VERSION}|g" -e "s|\${STAGE_DIR}|/stage|g" \
+  -e "/@BUNDLED_SDL3@/r $NFPM_WORK/sdl3.yaml" \
   "$SCRIPT_DIR/nfpm.yaml" > "$NFPM_WORK/nfpm.yaml"
 docker run --rm \
   -v "$STAGE_DIR:/stage:ro" \
