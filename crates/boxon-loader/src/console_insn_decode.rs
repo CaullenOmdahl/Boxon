@@ -3,6 +3,11 @@
 //! SHA) or on any Intel CPU (CLZERO, RDPRU, MONITORX / MWAITX and SSE4a's EXTRQ / INSERTQ,
 //! which are AMD's). The exception handler (`eh`) emulates the ones decoded here and steps over
 //! them.
+//!
+//! A crate-level module (portable, so its tests run on any host): `console_insn` uses it, and so
+//! does the live SSE4a trap path (`crash::emulate_amd_only` -> `sse4a_patch::on_trap`), whose
+//! hot-site thunks (`sse4a_thunk`, #271) take their reference semantics from [`extrq`] /
+//! [`insertq`] here.
 
 #![cfg_attr(not(test), allow(dead_code))]
 

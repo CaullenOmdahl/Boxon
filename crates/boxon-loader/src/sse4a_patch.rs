@@ -1,0 +1,620 @@
+//! The Windows half of #271: hot SSE4a `extrq` / `insertq` sites patched to jump into native
+//! thunks ([`crate::sse4a_thunk`] makes the code and decides what may be patched).
+//!
+//! **Switch.** `BOXON_PATCH_SSE4A=<n>`: a site is patched at its `n`-th trap. Unset or `0`: never
+//! (every execution traps and is emulated, as before); never on a CPU with SSE4a, which does not
+//! trap. The trap path stays the correctness fallback: a site that cannot be patched safely
+//! keeps trapping, and a thread that fetched a site's old bytes still traps and is emulated.
+//!
+//! **Ownership.** Process-wide, never freed (a patched site jumps into them for the life of the
+//! process): the site table ([`SITES`]), the thunk arenas, six TLS indices whose TEB slots hold
+//! borrowed XMM registers while a thunk runs, and one function-table entry per thunk.
+//!
+//! **Threading.** [`on_trap`] runs on the faulting thread, inside the vectored handler. The one
+//! thread that claims a site patches it under [`PATCHING`] (one patch at a time, so no two
+//! threads loosen and restore the same page's protection); every other thread keeps emulating.
+//!
+//! **Pages (W^X).** Arenas are read-execute; a new thunk is written with the arena made
+//! read-write-execute (thunks already there may be running) and put back. Title code is made
+//! writable for the length of the stores and put back. Each store is one `cmpxchg16b`, followed
+//! by `FlushInstructionCache` and `FlushProcessWriteBuffers` (an interrupt on every processor
+//! running the process, whose return serialises it), so no processor runs a store's bytes
+//! before the previous one is seen everywhere.
+
+use crate::sse4a_thunk::{self as t, Refusal, Then, Trap};
+use std::ptr::null_mut;
+use std::sync::Mutex;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use windows_sys::Win32::System::Diagnostics::Debug::{
+    FlushInstructionCache, IMAGE_RUNTIME_FUNCTION_ENTRY, M128A, RtlAddFunctionTable,
+    RtlDeleteFunctionTable, RtlLookupFunctionEntry,
+};
+use windows_sys::Win32::System::Memory::{
+    MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READWRITE,
+    VirtualAlloc, VirtualProtect,
+};
+use windows_sys::Win32::System::Threading::{
+    FlushProcessWriteBuffers, GetCurrentProcess, TlsAlloc, TlsFree, TlsSetValue,
+};
+
+/// Faulting SSE4a sites of the process.
+static SITES: t::Sites<1024> = t::Sites::new();
+
+/// SSE4a traps emulated, sites patched, sites refused, since the start.
+static TRAPS: AtomicU64 = AtomicU64::new(0);
+static PATCHED: AtomicU64 = AtomicU64::new(0);
+static REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// One patch at a time.
+static PATCHING: Mutex<()> = Mutex::new(());
+
+/// Thunk memory: (address, bytes used) of each 64 KiB arena.
+static ARENAS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+const ARENA_LEN: usize = 64 << 10;
+/// Room taken per thunk: its bytes and its 12-byte function-table entry.
+const ROOM: usize = t::MAX_THUNK + 16;
+
+/// `TEB.TlsSlots` on x64: slot `i` is `gs:[0x1480 + 8 * i]` for `i < 64`.
+const TLS_SLOTS: u32 = 0x1480;
+
+/// Whether the CPU has SSE4a (CPUID `8000_0001h` ECX bit 6).
+fn has_sse4a() -> bool {
+    use std::arch::x86_64::__cpuid;
+    __cpuid(0x8000_0000).eax >= 0x8000_0001 && __cpuid(0x8000_0001).ecx & 1 << 6 != 0
+}
+
+/// The trap count at which a site is patched (0: never), from `BOXON_PATCH_SSE4A`.
+fn threshold() -> u32 {
+    static ON: OnceLock<u32> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let value = boxon_core::env::var("BOXON_PATCH_SSE4A");
+        let sse4a = has_sse4a();
+        let n = t::threshold_from(value.as_deref(), sse4a);
+        if n > 0 {
+            tracing::info!(
+                threshold = n,
+                "BOXON_PATCH_SSE4A: hot extrq/insertq sites become native thunks (#271)"
+            );
+        } else if value.is_some_and(|v| v.trim() != "0") {
+            tracing::info!(
+                sse4a,
+                "BOXON_PATCH_SSE4A set but off (the CPU has SSE4a, or not a number)"
+            );
+        }
+        n
+    })
+}
+
+/// The trap path's step for SSE4a: the illegal instruction at `rip`, whose readable bytes from
+/// `rip` on are `code`, emulated on the saved registers `xmm`; its length (the caller steps
+/// over it), or `None` if it is not `extrq` / `insertq`. At the site's threshold this thread
+/// patches it (see the module docs) before returning.
+///
+/// # Safety
+/// `rip` is code that just raised the exception being handled, and `code` its bytes.
+pub(crate) unsafe fn on_trap(rip: usize, code: &[u8], xmm: &mut [M128A; 16]) -> Option<usize> {
+    // SAFETY: forwarded from the caller.
+    unsafe { on_trap_with(&SITES, rip, code, xmm, threshold()) }
+}
+
+/// [`on_trap`] with its table and threshold given.
+///
+/// # Safety
+/// As [`on_trap`].
+unsafe fn on_trap_with<const N: usize>(
+    sites: &t::Sites<N>,
+    rip: usize,
+    code: &[u8],
+    xmm: &mut [M128A; 16],
+    threshold: u32,
+) -> Option<usize> {
+    let Trap::Emulate { what, len, then } = sites.trap(rip, code, threshold) else {
+        return None;
+    };
+    let mut x: [t::Xmm; 16] = std::array::from_fn(|i| [xmm[i].Low, xmm[i].High as u64]);
+    t::apply(what, &mut x);
+    for (r, v) in xmm.iter_mut().zip(x) {
+        r.Low = v[0];
+        r.High = v[1] as i64;
+    }
+    let traps = TRAPS.fetch_add(1, Ordering::Relaxed) + 1;
+    if traps >= 1 << 12 && traps.is_power_of_two() {
+        tracing::info!(
+            traps,
+            patched = PATCHED.load(Ordering::Relaxed),
+            refused = REFUSED.load(Ordering::Relaxed),
+            "SSE4a extrq/insertq traps emulated so far, and sites patched / refused (#271)"
+        );
+    }
+    match then {
+        Then::Nothing => {}
+        Then::Refused(why) => refused(rip, why),
+        // SAFETY: `rip` is the title code that just faulted, and `code` its bytes.
+        Then::Patch(site) => match unsafe { patch(rip, what, len, code, site) } {
+            Ok(thunk) => {
+                site.state.store(t::PATCHED, Ordering::Release);
+                PATCHED.fetch_add(1, Ordering::Relaxed);
+                tracing::info!(
+                    at = format_args!("{rip:#x}"),
+                    thunk = format_args!("{thunk:#x}"),
+                    instruction = ?what,
+                    "SSE4a site patched to a native thunk (#271)"
+                );
+            }
+            Err((why, untouched)) => {
+                // Bytes left mid-patch (the rollback failed too) stay `PATCHING`: the trap path
+                // keeps emulating the saved instruction there.
+                if untouched {
+                    site.state.store(t::REFUSED, Ordering::Release);
+                }
+                refused(rip, why);
+            }
+        },
+    }
+    Some(len)
+}
+
+fn refused(at: usize, why: Refusal) {
+    REFUSED.fetch_add(1, Ordering::Relaxed);
+    tracing::info!(at = format_args!("{at:#x}"), reason = ?why, "SSE4a site keeps trapping: not patched (#271)");
+}
+
+/// Six TLS slots as TEB offsets, checked to be where `TlsSetValue` writes; `None` if there are
+/// not six below 64 (higher ones live outside the TEB).
+fn scratch() -> Option<t::Scratch> {
+    static SCRATCH: OnceLock<Option<t::Scratch>> = OnceLock::new();
+    *SCRATCH.get_or_init(|| {
+        let mut got = Vec::new();
+        for _ in 0..6 {
+            // SAFETY: no preconditions.
+            let i = unsafe { TlsAlloc() };
+            if i == u32::MAX {
+                break;
+            }
+            got.push(i);
+        }
+        let offset = |i: u32| TLS_SLOTS + 8 * i;
+        // SAFETY: the slot is ours; the read is of this thread's TEB.
+        let in_teb = |i: u32| unsafe {
+            let marker = 0x5aa5_0000 + i as usize;
+            TlsSetValue(i, marker as *const _);
+            let there: usize;
+            std::arch::asm!("mov {v}, qword ptr gs:[{o}]", v = out(reg) there, o = in(reg) offset(i) as usize, options(nostack, readonly));
+            TlsSetValue(i, null_mut());
+            there == marker
+        };
+        if got.len() == 6 && got.iter().all(|&i| i < 64 && in_teb(i)) {
+            let o: Vec<u32> = got.iter().map(|&i| offset(i)).collect();
+            return Some(t::Scratch { lo: [o[0], o[1], o[2]], hi: [o[3], o[4], o[5]] });
+        }
+        for i in got {
+            // SAFETY: an index allocated above.
+            unsafe { TlsFree(i) };
+        }
+        None
+    })
+}
+
+/// The function-table entry covering `at`, as `(image base, entry address)`: `None` for code
+/// without one (unwound as a leaf, as its thunk then is too).
+///
+/// # Safety
+/// `at` is code in a mapped image or other registered code.
+unsafe fn parent(at: usize) -> Result<Option<(usize, usize)>, Refusal> {
+    let mut base = 0u64;
+    // SAFETY: looks up the table entry covering `at`, if any.
+    let entry = unsafe { RtlLookupFunctionEntry(at as u64, &mut base, null_mut()) };
+    if entry.is_null() {
+        return Ok(None);
+    }
+    // SAFETY: the entry the lookup returned; its unwind info lies at `base + UnwindData`, the
+    // prologue size in its second byte.
+    let (begin, prolog) = unsafe {
+        let (begin, unwind) = ((*entry).BeginAddress, (*entry).Anonymous.UnwindData);
+        if unwind & 1 != 0 {
+            return Err(Refusal::NoUnwind);
+        }
+        (begin, *((base as usize + unwind as usize + 1) as *const u8))
+    };
+    if !t::past_prolog(at, base as usize, begin, prolog) {
+        return Err(Refusal::InProlog);
+    }
+    Ok(Some((base as usize, entry as usize)))
+}
+
+/// Whether a thunk at `place` reaches the site `at..at + len` and back, and lies within the
+/// 4 GiB above `base` that function-table RVAs can name.
+fn fits(place: usize, at: usize, len: usize, base: Option<usize>) -> bool {
+    t::jump(at, place).is_some()
+        && t::rel32(place + ROOM, at + len).is_some()
+        && base.is_none_or(|b| place >= b && place + ROOM - b <= u32::MAX as usize)
+}
+
+/// A new arena above `at` (so above any image base below it) within reach.
+///
+/// # Safety
+/// None beyond allocating memory.
+unsafe fn arena_above(at: usize, len: usize, base: Option<usize>) -> Option<usize> {
+    for k in 1..0x700usize {
+        let place = (at & !0xffff) + k * 0x10_0000;
+        if !fits(place, at, len, base) {
+            return None;
+        }
+        // SAFETY: reserves free memory at that address or fails.
+        let got = unsafe {
+            VirtualAlloc(
+                place as *const _,
+                ARENA_LEN,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        if got != 0 {
+            let mut old = 0;
+            // SAFETY: the memory just allocated.
+            unsafe { VirtualProtect(got as *const _, ARENA_LEN, PAGE_EXECUTE_READ, &mut old) };
+            return Some(got);
+        }
+    }
+    None
+}
+
+/// Writes `bytes` into arena memory at `at` (made read-write-execute and put back).
+///
+/// # Safety
+/// `at..at + bytes.len()` is unused room of an arena.
+unsafe fn write_arena(at: usize, bytes: &[u8]) -> bool {
+    let mut old = 0;
+    // SAFETY: arena memory of ours; earlier thunks in it may run meanwhile, so it stays
+    // executable while it is writable.
+    unsafe {
+        if VirtualProtect(
+            at as *const _,
+            bytes.len(),
+            PAGE_EXECUTE_READWRITE,
+            &mut old,
+        ) == 0
+        {
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len());
+        VirtualProtect(at as *const _, bytes.len(), PAGE_EXECUTE_READ, &mut old);
+        FlushInstructionCache(GetCurrentProcess(), at as *const _, bytes.len());
+    }
+    true
+}
+
+/// Patches the site `at` (`what`, `len` bytes, the first of them `code`): the thunk's address,
+/// or why not and whether the site's bytes are as they were.
+///
+/// # Safety
+/// `at` is title code that just faulted with `what`; `site` is its claimed slot.
+unsafe fn patch(
+    at: usize,
+    what: crate::console_insn_decode::ConsoleOnly,
+    len: usize,
+    code: &[u8],
+    site: &t::Site,
+) -> Result<usize, (Refusal, bool)> {
+    let untouched = |why| (why, true);
+    if code.len() < 5 || !std::is_x86_feature_detected!("cmpxchg16b") {
+        return Err(untouched(Refusal::Write));
+    }
+    let scratch = scratch().ok_or(untouched(Refusal::NoScratch))?;
+    // SAFETY: `at` is title code.
+    let parent = unsafe { parent(at) }.map_err(untouched)?;
+    let _one = PATCHING.lock().unwrap_or_else(|e| e.into_inner());
+    let base = parent.map(|p| p.0);
+    let mut arenas = ARENAS.lock().unwrap_or_else(|e| e.into_inner());
+    let k = match arenas
+        .iter()
+        .position(|&(a, used)| used + ROOM <= ARENA_LEN && fits(a + used, at, len, base))
+    {
+        Some(k) => k,
+        None => {
+            // SAFETY: allocates memory only.
+            let a = unsafe { arena_above(at, len, base) }.ok_or(untouched(Refusal::NoRoom))?;
+            arenas.push((a, 0));
+            arenas.len() - 1
+        }
+    };
+    let thunk_at = arenas[k].0 + arenas[k].1;
+    let thunk = t::thunk(what, thunk_at, at + len, &scratch).ok_or(untouched(Refusal::NoRoom))?;
+    let jump = t::jump(at, thunk_at).ok_or(untouched(Refusal::NoRoom))?;
+    let stores = t::stores(at, jump).ok_or(untouched(Refusal::WordEnd))?;
+    let entry_at = thunk_at + thunk.bytes.len().next_multiple_of(16);
+    let mut bytes = thunk.bytes.clone();
+    bytes.resize(entry_at - thunk_at, 0xcc);
+    let entry = match parent {
+        Some((b, p)) => {
+            let [begin, end, unwind] = t::indirect_entry(thunk_at, thunk_at + thunk.code_len, b, p)
+                .ok_or(untouched(Refusal::NoUnwind))?;
+            bytes.extend([begin, end, unwind].iter().flat_map(|v| v.to_le_bytes()));
+            Some((entry_at as *const IMAGE_RUNTIME_FUNCTION_ENTRY, b))
+        }
+        None => None,
+    };
+    if bytes.len() > ROOM {
+        return Err(untouched(Refusal::NoRoom));
+    }
+    arenas[k].1 += bytes.len().next_multiple_of(16);
+    drop(arenas);
+    // SAFETY: unused room of the arena, taken above.
+    if !unsafe { write_arena(thunk_at, &bytes) } {
+        return Err(untouched(Refusal::Write));
+    }
+    if let Some((entry, b)) = entry {
+        // SAFETY: an entry in arena memory that is never freed, relative to `b`.
+        if !unsafe { RtlAddFunctionTable(entry, 1, b as u64) } {
+            return Err(untouched(Refusal::NoUnwind));
+        }
+    }
+    site.set_jump(jump);
+    // SAFETY: the stores go to the faulting instruction's own bytes.
+    if let Err(rolled_back) = unsafe { store_all(at, code, &stores) } {
+        if rolled_back && let Some((entry, _)) = entry {
+            // SAFETY: the table registered above, which nothing reaches.
+            unsafe { RtlDeleteFunctionTable(entry) };
+        }
+        return Err((Refusal::Write, rolled_back));
+    }
+    Ok(thunk_at)
+}
+
+/// Replaces `expected` at `at` by `new` in one atomic store of the aligned 16 bytes around them;
+/// whether it did (not if the bytes there differ).
+///
+/// # Safety
+/// The 16 aligned bytes around `at` are writable; the CPU has `cmpxchg16b`.
+unsafe fn exchange(at: usize, expected: &[u8], new: &[u8]) -> bool {
+    use std::arch::x86_64::cmpxchg16b;
+    use std::sync::atomic::Ordering::SeqCst;
+    let word_at = at & !15;
+    let word = word_at as *mut u128;
+    let off = at - word_at;
+    let store = t::Store {
+        at,
+        bytes: new.to_vec(),
+    };
+    // SAFETY: as the caller says; reading by a compare-exchange with 0 writes 0 over 0 only.
+    let mut now = unsafe { cmpxchg16b(word, 0, 0, SeqCst, SeqCst) };
+    loop {
+        if now.to_le_bytes().get(off..off + expected.len()) != Some(expected) {
+            return false;
+        }
+        let Some(next) = t::store_into(now, word_at, &store) else {
+            return false;
+        };
+        // SAFETY: as above.
+        let there = unsafe { cmpxchg16b(word, now, next, SeqCst, SeqCst) };
+        if there == now {
+            return true;
+        }
+        now = there;
+    }
+}
+
+/// Every processor sees the last store before any runs the next one's bytes.
+fn sync(at: usize) {
+    // SAFETY: no preconditions beyond a valid process handle.
+    unsafe {
+        FlushInstructionCache(GetCurrentProcess(), (at & !15) as *const _, 32);
+        FlushProcessWriteBuffers();
+    }
+}
+
+/// Applies `stores` at the site `at`, whose bytes start with `code`, with its pages writable
+/// meanwhile: `Err(whether the site is as it was)` if one failed (they are undone in reverse).
+///
+/// # Safety
+/// `at` is title code that stays mapped; `stores` come from [`t::stores`] for it.
+// INVARIANT (#271): every intermediate state is the original instruction, `ud2` or the whole
+// jump (`t::stores`), and the trap path emulates the saved instruction at all three.
+unsafe fn store_all(at: usize, code: &[u8], stores: &[t::Store]) -> Result<(), bool> {
+    let pages: Vec<usize> = {
+        let mut p = vec![at & !0xfff, (at + 4) & !0xfff];
+        p.dedup();
+        p
+    };
+    let mut olds = Vec::new();
+    for &p in &pages {
+        let mut old = 0;
+        // SAFETY: a page of title code, put back below.
+        if unsafe { VirtualProtect(p as *const _, 1, PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
+            break;
+        }
+        olds.push((p, old));
+    }
+    let mut cur: Vec<u8> = code[..5].to_vec();
+    let mut done: Vec<(usize, Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut result = if olds.len() == pages.len() {
+        Ok(())
+    } else {
+        Err(true)
+    };
+    if result.is_ok() {
+        for s in stores {
+            let off = s.at - at;
+            let was = cur[off..off + s.bytes.len()].to_vec();
+            // SAFETY: the pages are writable; the CPU has the instruction (checked by `patch`).
+            if !unsafe { exchange(s.at, &was, &s.bytes) } {
+                // Undo in reverse: each write back expects what was written.
+                let undone = done.iter().rev().all(|(a, wrote, was)| {
+                    // SAFETY: as above.
+                    let ok = unsafe { exchange(*a, wrote, was) };
+                    sync(*a);
+                    ok
+                });
+                result = Err(undone);
+                break;
+            }
+            cur[off..off + s.bytes.len()].copy_from_slice(&s.bytes);
+            done.push((s.at, s.bytes.clone(), was));
+            sync(at);
+        }
+    }
+    for (p, old) in olds {
+        let mut was = 0;
+        // SAFETY: puts back the protection the page had.
+        unsafe { VirtualProtect(p as *const _, 1, old, &mut was) };
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::arch::x86_64::__m128i;
+
+    fn page() -> usize {
+        // SAFETY: fresh memory of the test's own (never freed: a thunk may name it).
+        let at = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                0x1000,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_EXECUTE_READWRITE,
+            )
+        } as usize;
+        assert_ne!(at, 0);
+        at
+    }
+
+    /// Traps at `at` (bytes there) `n` times, as the vectored handler would, on `xmm`.
+    fn trap<const N: usize>(sites: &t::Sites<N>, at: usize, n: u32, threshold: u32) {
+        for _ in 0..n {
+            // SAFETY: test code of our own at `at`, 16 readable bytes.
+            let code = unsafe { std::slice::from_raw_parts(at as *const u8, 16) };
+            let mut xmm = [M128A { Low: 0, High: 0 }; 16];
+            // SAFETY: as above.
+            assert!(unsafe { on_trap_with(sites, at, code, &mut xmm, threshold) }.is_some());
+        }
+    }
+
+    /// Calls `f` with xmm0 = `a` and xmm1 = `b`: xmm0 after.
+    fn call(f: usize, a: t::Xmm, b: t::Xmm) -> t::Xmm {
+        // SAFETY: plain 128-bit values.
+        let (mut x0, x1) = unsafe {
+            (
+                std::mem::transmute::<t::Xmm, __m128i>(a),
+                std::mem::transmute::<t::Xmm, __m128i>(b),
+            )
+        };
+        // SAFETY: `f` is code of the test's own ending in `ret`, which (patched) touches only
+        // xmm0, and borrows and restores others.
+        unsafe {
+            std::arch::asm!("call {f}", f = in(reg) f, inout("xmm0") x0, in("xmm1") x1, clobber_abi("C"))
+        };
+        // SAFETY: as above.
+        unsafe { std::mem::transmute::<__m128i, t::Xmm>(x0) }
+    }
+
+    /// A site traps until its threshold, is then a jump into a thunk, and runs natively (on any
+    /// CPU) to what the trap path computes: in one store, and in three across a 16-byte line.
+    #[test]
+    fn a_hot_site_becomes_a_native_thunk_with_the_trap_path_s_result() {
+        let sites = t::Sites::<64>::new();
+        let p = page();
+        let insertq = [0xf2, 0x0f, 0x78, 0xc1, 0x10, 0x10, 0xc3];
+        let extrq = [0x66, 0x0f, 0x78, 0xc0, 0x08, 0x14, 0xc3];
+        for (off, code, stores) in [(0x40, insertq, 1), (0x8d, extrq, 3), (0xc1, extrq, 1)] {
+            let at = p + off;
+            // SAFETY: the test's page.
+            unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, code.len()) };
+            assert_eq!(t::stores(at, [0xe9, 0, 0, 0, 0]).unwrap().len(), stores);
+            trap(&sites, at, 2, 3);
+            // SAFETY: as above.
+            assert_eq!(unsafe { *(at as *const u8) }, code[0], "not yet");
+            trap(&sites, at, 1, 3);
+            // SAFETY: as above.
+            assert_eq!(
+                unsafe { *(at as *const u8) },
+                0xe9,
+                "patched at the threshold"
+            );
+            assert_eq!(sites.state(at), Some(t::PATCHED));
+            let (a, b) = ([0x1111_2222_3333_4444, 0x5555], [0xabcd, 0x6666]);
+            let mut want = [[0; 2]; 16];
+            want[0] = a;
+            want[1] = b;
+            let (what, _) = crate::console_insn_decode::decode(&code).unwrap();
+            t::apply(what, &mut want);
+            assert_eq!(call(at, a, b), want[0]);
+            // A thread that fetched the old bytes traps once more: emulated as saved.
+            trap(&sites, at, 1, 3);
+        }
+    }
+
+    /// A 4-byte register form keeps trapping, its bytes untouched.
+    #[test]
+    fn a_short_site_keeps_trapping_with_its_bytes_untouched() {
+        let sites = t::Sites::<64>::new();
+        let at = page() + 0x20;
+        let code = [0x66, 0x0f, 0x79, 0xca, 0xc3];
+        // SAFETY: the test's page.
+        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, code.len()) };
+        trap(&sites, at, 10, 2);
+        assert_eq!(sites.state(at), Some(t::REFUSED));
+        // SAFETY: as above.
+        assert_eq!(
+            unsafe { std::slice::from_raw_parts(at as *const u8, 5) },
+            code
+        );
+    }
+
+    /// A thread stopped inside a thunk unwinds as one in the patched function's body: the
+    /// crash handler's walk reaches the function's caller from the thunk as from the site.
+    #[test]
+    fn unwinding_from_a_thunk_reaches_the_patched_function_s_caller() {
+        let sites = t::Sites::<64>::new();
+        let p = page();
+        // sub rsp, 0x28; insertq xmm0, xmm1, 16, 16; add rsp, 0x28; ret
+        let f = [
+            0x48, 0x83, 0xec, 0x28, 0xf2, 0x0f, 0x78, 0xc1, 0x10, 0x10, 0x48, 0x83, 0xc4, 0x28,
+            0xc3,
+        ];
+        // Unwind info: version 1, a 4-byte prologue, one code: at 4, UWOP_ALLOC_SMALL 0x28.
+        let info = [0x01, 0x04, 0x01, 0x00, 0x04, 0x42, 0x00, 0x00];
+        let entry = [0x100u32, 0x100 + f.len() as u32, 0x200];
+        // SAFETY: the test's page.
+        unsafe {
+            std::ptr::copy_nonoverlapping(f.as_ptr(), (p + 0x100) as *mut u8, f.len());
+            std::ptr::copy_nonoverlapping(info.as_ptr(), (p + 0x200) as *mut u8, info.len());
+            std::ptr::copy_nonoverlapping(entry.as_ptr(), (p + 0x300) as *mut u32, 3);
+            assert!(RtlAddFunctionTable((p + 0x300) as *const _, 1, p as u64));
+        }
+        let site = p + 0x104;
+        trap(&sites, site, 1, 1);
+        assert_eq!(sites.state(site), Some(t::PATCHED));
+        // SAFETY: the jump just written.
+        let rel = unsafe { ((site + 1) as *const i32).read_unaligned() };
+        let thunk = (site as i64 + 5 + i64::from(rel)) as usize;
+        let mut base = 0u64;
+        // SAFETY: looks up the thunk's entry: the function's own, through the indirect one.
+        let found = unsafe { RtlLookupFunctionEntry(thunk as u64 + 3, &mut base, null_mut()) };
+        assert_eq!((found as usize, base as usize), (p + 0x300, p));
+        // A stack as the function leaves it: 0x28 bytes, then the caller's return address.
+        let mut stack = [0u64; 64];
+        stack[8 + 5] = 0x7ff0_1234_5678;
+        let low = stack.as_ptr() as usize;
+        let walk = |rip: usize| {
+            // SAFETY: a zeroed context is valid; only rip and rsp matter to the walk.
+            let mut context: windows_sys::Win32::System::Diagnostics::Debug::CONTEXT =
+                unsafe { std::mem::zeroed() };
+            context.Rip = rip as u64;
+            context.Rsp = (low + 8 * 8) as u64;
+            let mut frames = Vec::with_capacity(crate::crash::MAX_FRAMES);
+            crate::crash::unwind_into(context, low, low + 8 * stack.len(), &mut frames);
+            frames
+        };
+        assert_eq!(walk(site).get(1), Some(&0x7ff0_1234_5678));
+        assert_eq!(
+            walk(thunk + 3).get(1),
+            Some(&0x7ff0_1234_5678),
+            "from inside the thunk"
+        );
+        // SAFETY: the table registered above.
+        unsafe { RtlDeleteFunctionTable((p + 0x300) as *const _) };
+    }
+}
