@@ -4,6 +4,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use boxon_core::controller::ControllerSettings;
+use boxon_core::controller::calibrate::{ALL_DEVICES, PadCal};
 use boxon_core::key_bindings::{Bindings, Layout, Overrides};
 use serde::{Deserialize, Serialize};
 
@@ -83,8 +84,8 @@ pub struct GlobalConfig {
     /// [`deserialize_key_bindings`].
     #[serde(deserialize_with = "deserialize_key_bindings")]
     pub key_bindings: Overrides,
-    /// Physical controllers (#284): remap profiles, dead zones, Nintendo labels, player LEDs,
-    /// prompt style and the user's mapping file. Exported by `ControllerSettings::to_env`, which
+    /// Physical controllers (#284): remap profiles, Nintendo labels, player LEDs, prompt style,
+    /// the user's mapping file, and per-device stick / trigger calibration (#297). Exported by `ControllerSettings::to_env`, which
     /// `boxon-hle` `pad_map::settings` reads with `ControllerSettings::from_vars`. Read
     /// leniently: see [`deserialize_controller`].
     #[serde(deserialize_with = "deserialize_controller")]
@@ -518,6 +519,12 @@ where
 /// default, a remap entry that is not a string is dropped (unknown ids are
 /// reported by `ControllerSettings::notes` and dropped by `normalized`), and
 /// a `controller` that is not a table is ignored.
+///
+/// INVARIANT (#297): `calibration` is read value by value ([`prune`]): a bad
+/// value keeps its default and its device's other values, and a device entry
+/// that is not a table is dropped, never the whole `[controller]`. `#284`'s
+/// `deadzone` / `outer_threshold` become both sticks' dead zone and outer
+/// range of the `all` calibration unless one is already set.
 fn deserialize_controller<'de, D>(
     deserializer: D,
 ) -> std::result::Result<ControllerSettings, D::Error>
@@ -527,8 +534,23 @@ where
     let Ok(toml::Value::Table(table)) = toml::Value::deserialize(deserializer) else {
         return Ok(ControllerSettings::default());
     };
+    let mut table = table;
+    migrate_stick_shape(&mut table);
     let mut usable = toml::Table::new();
     for (key, mut value) in table {
+        if key == "calibration" {
+            if let toml::Value::Table(devices) = value {
+                let kept: toml::Table = devices
+                    .into_iter()
+                    .filter_map(|(device, cal)| {
+                        let parses = |v: toml::Value| v.try_into::<PadCal>().is_ok();
+                        Some((device, prune(cal, &parses)?))
+                    })
+                    .collect();
+                usable.insert(key, toml::Value::Table(kept));
+            }
+            continue;
+        }
         if key == "profiles"
             && let toml::Value::Table(profiles) = &mut value
         {
@@ -553,6 +575,74 @@ where
         }
     }
     Ok(toml::Value::Table(usable).try_into().unwrap_or_default())
+}
+
+/// What of `value` a type reads, value by value: `parses` says whether a
+/// candidate (placed where `value` sits in the whole) reads. A table keeps
+/// each entry that reads with the ones kept before it (recursively, so a
+/// nested bad value drops alone); anything else is kept whole or dropped.
+fn prune(value: toml::Value, parses: &dyn Fn(toml::Value) -> bool) -> Option<toml::Value> {
+    if parses(value.clone()) {
+        return Some(value);
+    }
+    let toml::Value::Table(table) = value else {
+        return None;
+    };
+    let mut kept = toml::Table::new();
+    for (key, entry) in table {
+        let base = kept.clone();
+        let with = |v: toml::Value| {
+            let mut t = base.clone();
+            t.insert(key.clone(), v);
+            parses(toml::Value::Table(t))
+        };
+        if let Some(entry) = prune(entry, &with) {
+            kept.insert(key, entry);
+        }
+    }
+    let kept = toml::Value::Table(kept);
+    parses(kept.clone()).then_some(kept)
+}
+
+/// `#284` kept one dead zone and outer threshold for both sticks of every
+/// pad (`controller.deadzone`, `controller.outer_threshold`); `#297` keeps
+/// them in the `all` calibration. Moved there unless `all` already has
+/// sticks of its own; a value that is not a number is dropped.
+fn migrate_stick_shape(table: &mut toml::Table) {
+    let number = |v: Option<toml::Value>| match v {
+        Some(toml::Value::Float(f)) => Some(f),
+        Some(toml::Value::Integer(i)) => Some(i as f64),
+        _ => None,
+    };
+    let deadzone = number(table.remove("deadzone"));
+    let outer = number(table.remove("outer_threshold"));
+    if deadzone.is_none() && outer.is_none() {
+        return;
+    }
+    let calibration = table
+        .entry("calibration")
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    let Some(calibration) = calibration.as_table_mut() else {
+        return;
+    };
+    let all = calibration
+        .entry(ALL_DEVICES)
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    let Some(all) = all.as_table_mut() else {
+        return;
+    };
+    if all.contains_key("left") || all.contains_key("right") {
+        return;
+    }
+    let mut stick = toml::Table::new();
+    if let Some(d) = deadzone {
+        stick.insert("deadzone".into(), toml::Value::Float(d));
+    }
+    if let Some(o) = outer {
+        stick.insert("outer".into(), toml::Value::Float(o));
+    }
+    all.insert("left".into(), toml::Value::Table(stick.clone()));
+    all.insert("right".into(), toml::Value::Table(stick));
 }
 
 fn default_vulkan_backend() -> String {
@@ -1027,7 +1117,13 @@ mod tests {
         cfg.controller.bind("all", "paddle1", "a").unwrap();
         cfg.controller.bind("switch_pro", "misc1", "view").unwrap();
         cfg.controller.nintendo_labels = true;
-        cfg.controller.deadzone = 0.15;
+        let mut cal = PadCal::default();
+        cal.left.deadzone = 0.15;
+        cal.right.gate = boxon_core::controller::calibrate::Gate::Octagon;
+        cfg.controller.set_calibration("all", cal).unwrap();
+        cfg.controller
+            .reset_calibration("057e:2009:a0ab51123456")
+            .unwrap();
         cfg.controller.prompt_style = boxon_core::controller::PromptStyle::Nintendo;
         cfg.controller.mapping_db = "/home/u/pads.txt".to_owned();
         cfg.migrate();
@@ -1035,6 +1131,7 @@ mod tests {
         save_global_config(&path, &cfg).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("[controller.profiles.all.buttons]"), "{text}");
+        assert!(text.contains("[controller.calibration.all.left]"), "{text}");
         let back = load_global_config(&path).unwrap();
         assert_eq!(back, cfg);
         // A hand-edited unknown profile is dropped on load.
@@ -1068,7 +1165,10 @@ mod tests {
         assert_eq!(cfg.fps_limit, 30);
         let c = &cfg.controller;
         assert_eq!(c.player_leds, ControllerSettings::default().player_leds);
-        assert_eq!(c.deadzone, 0.0);
+        assert!(
+            c.calibration.is_empty(),
+            "a bad legacy dead zone is dropped"
+        );
         assert!(c.nintendo_labels);
         assert_eq!(
             c.prompt_style,
@@ -1205,5 +1305,68 @@ mod tests {
         let eff = EffectiveConfig::resolve(&loaded, Some(&ov));
         assert_eq!(eff.backend, "vulkan");
         assert_eq!(eff.fps_limit, 120);
+    }
+
+    /// #297: a bad calibration value drops alone (its device keeps every other value, other
+    /// devices and settings are untouched), and #284's single dead zone / outer threshold become
+    /// the `all` calibration's sticks.
+    #[test]
+    fn calibration_reads_leniently_and_the_284_dead_zone_migrates() {
+        use boxon_core::controller::calibrate::Gate;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("boxon-gui.toml");
+        std::fs::write(
+            &path,
+            "fps_limit = 30\n\
+             [controller]\nnintendo_labels = true\ndeadzone = 0.12\nouter_threshold = 0.9\n\
+             [controller.calibration.\"054c:0ce6\".left]\ndeadzone = \"lots\"\nanti_deadzone = 0.2\n\
+             gate = \"hexagon\"\nx = { center = 0.03, min = \"low\" }\n\
+             [controller.calibration.\"054c:0ce6\".right_trigger]\ndeadzone = 0.1\n\
+             [controller.calibration.\"057e:2009\".right]\ngate = \"octagon\"\n\
+             [controller.calibration.bogus]\nleft = 3\n",
+        )
+        .unwrap();
+        let cfg = load_global_config(&path).unwrap();
+        assert_eq!(cfg.fps_limit, 30);
+        let c = &cfg.controller;
+        assert!(c.nintendo_labels);
+        let ds = c.calibration["054c:0ce6"];
+        assert_eq!(ds.left.deadzone, 0.0, "the bad value keeps its default");
+        assert_eq!(ds.left.anti_deadzone, 0.2);
+        assert_eq!(ds.left.gate, Gate::Circle);
+        assert_eq!((ds.left.x.center, ds.left.x.min), (0.03, -1.0));
+        assert_eq!(ds.right_trigger.deadzone, 0.1);
+        assert_eq!(c.calibration["057e:2009"].right.gate, Gate::Octagon);
+        assert!(
+            !c.calibration.contains_key("bogus"),
+            "unknown device dropped"
+        );
+        let all = c.calibration["all"];
+        assert_eq!((all.left.deadzone, all.left.outer), (0.12, 0.9));
+        assert_eq!(all.right, all.left);
+        // The run gets it through BOXON_PAD_CAL.
+        let env = EffectiveConfig::resolve(&cfg, None).controller_env;
+        let cal = &env.iter().find(|(k, _)| *k == "BOXON_PAD_CAL").unwrap().1;
+        assert!(
+            cal.contains("all=ls:0.12/0/0.9/circle,rs:0.12/0/0.9/circle"),
+            "{cal}"
+        );
+
+        // An `all` with sticks of its own wins over the legacy keys.
+        std::fs::write(
+            &path,
+            "[controller]\ndeadzone = 0.3\n[controller.calibration.all.left]\ndeadzone = 0.05\n",
+        )
+        .unwrap();
+        let c = load_global_config(&path).unwrap().controller;
+        assert_eq!(c.calibration["all"].left.deadzone, 0.05);
+        assert_eq!(c.calibration["all"].right.deadzone, 0.0);
+        std::fs::write(
+            &path,
+            "[controller]\ncalibration = 7\nnintendo_labels = true\n",
+        )
+        .unwrap();
+        let c = load_global_config(&path).unwrap().controller;
+        assert!(c.nintendo_labels && c.calibration.is_empty());
     }
 }

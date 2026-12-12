@@ -28,6 +28,8 @@ fn main() {
             controllers::controllers_detect,
             controllers::controllers_db_check,
             controllers::controllers_prompt_status,
+            controllers::controllers_cal_preview,
+            controllers::controllers_cal_get,
             backend::auto_tune_system,
             backend::rescan_library,
             backend::refresh_hardware,

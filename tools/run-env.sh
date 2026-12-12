@@ -152,4 +152,7 @@ boxon_export_env() {
   # `auto` uses the library under Wine when it and SDL3 load, else Wine's HID path.
   export BOXON_INPUT_SO="$BIN_DIR/libboxon_input_unix.so"
   export BOXON_INPUT_BACKEND="${BOXON_INPUT_BACKEND:-auto}"
+  # #297: per-device stick / trigger calibration, the launcher's `[controller.calibration]` as it
+  # exports it (`all=ls:0.1/0/1/circle|057e:2009=...`); empty = identity (raw readings unchanged).
+  export BOXON_PAD_CAL="${BOXON_PAD_CAL:-}"
 }

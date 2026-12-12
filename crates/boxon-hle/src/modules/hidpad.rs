@@ -37,20 +37,28 @@
 //! simple mode, mapped pads), and at fixed offsets where it does not
 //! (DualSense / DualShock 4 Bluetooth, DualShock 3).
 //!
+//! Calibration (`#297`): every pad's reading carries the user's calibration
+//! for its ids and serial (`pad_map::calibration`), applied by the remap. A
+//! Switch Pro's own stick calibration is read from its SPI flash at connect
+//! and the pad is switched to full reports, which [`super::switch_hid`]
+//! turns into the simple-mode state the mapping line reads, calibrated
+//! ([`SwitchSetup`]); [`restore_report_modes`] puts it back in simple mode
+//! at the end of the process.
+//!
 //! shortcut: touchpad position and gyro are not reported (the title's pad
-//! surface has no axes for them); Switch pads are read in Bluetooth simple
-//! HID mode only (USB needs a handshake not sent here).
+//! surface has no axes for them); Switch pads are read over Bluetooth only
+//! (USB needs a handshake not sent here); Joy-Con in simple mode only.
 
 #![allow(non_snake_case)]
 
 use std::collections::HashSet;
 use std::sync::{Mutex, MutexGuard, Once, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use boxon_core::controller::family::{HidDriver, InputPath};
 use boxon_core::controller::host::{self, HidRecord, SteamIgnore, XInputRecord};
 use boxon_core::controller::sdl::{Bus, Guid, Ids, Mapping, RawState};
-use boxon_core::controller::{Family, LogicalPad};
+use boxon_core::controller::{Family, LogicalPad, PadCal};
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
     DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, HDEVINFO, SP_DEVICE_INTERFACE_DATA,
     SP_DEVICE_INTERFACE_DETAIL_DATA_W, SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces,
@@ -61,8 +69,8 @@ use windows_sys::Win32::Devices::HumanInterfaceDevice::{
     HID_USAGE_GENERIC_RZ, HID_USAGE_GENERIC_X, HID_USAGE_GENERIC_Y, HID_USAGE_GENERIC_Z,
     HID_USAGE_PAGE_BUTTON, HID_USAGE_PAGE_GENERIC, HIDD_ATTRIBUTES, HIDP_CAPS, HIDP_STATUS_SUCCESS,
     HIDP_VALUE_CAPS, HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetFeature,
-    HidD_GetPreparsedData, HidD_GetProductString, HidD_SetOutputReport, HidP_GetCaps,
-    HidP_GetUsageValue, HidP_GetUsages, HidP_GetValueCaps, HidP_Input,
+    HidD_GetPreparsedData, HidD_GetProductString, HidD_GetSerialNumberString, HidD_SetOutputReport,
+    HidP_GetCaps, HidP_GetUsageValue, HidP_GetUsages, HidP_GetValueCaps, HidP_Input,
 };
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -76,6 +84,7 @@ use windows_sys::Win32::UI::Input::XboxController::{
 use super::dualsense_output::{Haptics, Output, Protocol, ReportSink, Transport, bluetooth_input};
 use super::hid_reports::{self, HidLayout, ValueCap};
 use super::pad_map;
+use super::switch_hid::{self, CalRead, SwitchCal};
 
 /// Pads read at once (the title has four slots).
 pub const MAX_PADS: usize = 4;
@@ -93,11 +102,13 @@ pub(super) fn outputs() -> &'static [Output<HidSink>] {
     &OUTPUTS
 }
 
-/// A pad's newest state, before the user's remap.
+/// A pad's newest state, before the user's remap, and the user's
+/// calibration for the device (`#297`, resolved once at connect).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Reading {
     pub family: Family,
     pub pad: LogicalPad,
+    pub cal: &'static PadCal,
 }
 
 /// Who holds which pad index, in connection order, and what XInput has.
@@ -418,18 +429,20 @@ fn probe(path: &[u16]) -> Option<HidRecord> {
         // SAFETY: from HidD_GetPreparsedData above.
         unsafe { HidD_FreePreparsedData(preparsed) };
     }
-    let mut name = [0u16; 128];
-    // SAFETY: a live handle and the buffer's size in bytes.
-    let named =
-        unsafe { HidD_GetProductString(handle, name.as_mut_ptr().cast(), (name.len() * 2) as u32) };
+    let string = |get: unsafe extern "system" fn(HANDLE, *mut core::ffi::c_void, u32) -> bool| {
+        let mut text = [0u16; 128];
+        // SAFETY: a live handle and the buffer's size in bytes.
+        if unsafe { get(handle, text.as_mut_ptr().cast(), (text.len() * 2) as u32) } {
+            let len = text.iter().position(|&c| c == 0).unwrap_or(text.len());
+            String::from_utf16_lossy(&text[..len])
+        } else {
+            String::new()
+        }
+    };
+    let name = string(HidD_GetProductString);
+    let serial = string(HidD_GetSerialNumberString);
     // SAFETY: the handle came from CreateFileW above.
     unsafe { CloseHandle(handle) };
-    let name = if named {
-        let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
-        String::from_utf16_lossy(&name[..len])
-    } else {
-        String::new()
-    };
     let text = String::from_utf16_lossy(path);
     known.then(|| HidRecord {
         vendor: attributes.VendorID,
@@ -440,6 +453,7 @@ fn probe(path: &[u16]) -> Option<HidRecord> {
         name,
         bus: host::bus_from_path(&text),
         xinput: is_xinput_path(path),
+        serial,
     })
 }
 
@@ -513,6 +527,12 @@ fn scan() {
             continue;
         }
         let Some(mapping) = mapping else { continue };
+        // INVARIANT (#297): one lookup per connection, by the same ids and
+        // serial the launcher keys the calibration with.
+        let cal = pad_map::calibration(
+            Some((found.vendor, found.product)),
+            (!found.serial.is_empty()).then_some(found.serial.as_str()),
+        );
         let Some(index) = with_registry(|r| {
             let index = r.paths.iter().position(Option::is_none)?;
             r.paths[index] = Some(path.clone());
@@ -523,8 +543,9 @@ fn scan() {
         let spawned = std::thread::Builder::new()
             .name(format!("hidpad-{index}"))
             .spawn(move || {
-                run(index, &path, family, &mapping);
+                run(index, &path, family, &mapping, cal);
                 OUTPUTS[index].detach();
+                forget_full_mode(&path);
                 with_registry(|r| {
                     r.paths[index] = None;
                     r.readings[index] = None;
@@ -538,7 +559,7 @@ fn scan() {
 }
 
 /// Opens, connects and reads pad `index` until it goes away.
-fn run(index: usize, path: &[u16], family: Family, mapping: &Mapping) {
+fn run(index: usize, path: &[u16], family: Family, mapping: &Mapping, cal: &'static PadCal) {
     let Some(pad) = open_pad(path) else { return };
     tracing::info!(
         index,
@@ -562,11 +583,179 @@ fn run(index: usize, path: &[u16], family: Family, mapping: &Mapping) {
     }
     connect_output(index, family, &pad);
     with_registry(|r| r.order.push(index));
-    read_reports(index, &pad, family, mapping);
+    // Factory stick calibration (#297): the Switch Pro's, from its flash.
+    let switch = (family == Family::SwitchPro)
+        .then(|| SwitchSetup::start(path, pad.output_len))
+        .flatten();
+    read_reports(index, &pad, family, mapping, cal, switch);
+}
+
+/// Pads switched to full reports (their paths), put back in simple mode at
+/// the end of the process.
+static FULL_MODE: Mutex<Vec<Vec<u16>>> = Mutex::new(Vec::new());
+
+fn forget_full_mode(path: &[u16]) {
+    FULL_MODE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .retain(|p| p != path);
+}
+
+/// Puts every Switch pad this process switched to full reports back in
+/// simple HID mode, as it found them (other programs may read only that).
+/// For the end of the process; best effort, nothing waits on a reply.
+pub fn restore_report_modes() {
+    let paths = std::mem::take(&mut *FULL_MODE.lock().unwrap_or_else(PoisonError::into_inner));
+    for path in paths {
+        let Some(handle) = open(&path, GENERIC_WRITE) else {
+            continue;
+        };
+        let mut report = switch_hid::report_mode_request(0, switch_hid::SIMPLE_REPORT);
+        report.resize(SWITCH_OUTPUT_LEN, 0);
+        write_report(handle, &report);
+        // SAFETY: the handle came from CreateFileW above.
+        unsafe { CloseHandle(handle) };
+    }
+}
+
+/// A Switch pad's output report length over Bluetooth.
+const SWITCH_OUTPUT_LEN: usize = 49;
+
+fn write_report(handle: HANDLE, report: &[u8]) -> bool {
+    let mut written = 0u32;
+    // SAFETY: a live handle and a buffer of the length given.
+    unsafe {
+        WriteFile(
+            handle,
+            report.as_ptr(),
+            report.len() as u32,
+            &mut written,
+            std::ptr::null_mut(),
+        ) != 0
+    }
+}
+
+/// How long a Switch SPI read may go unanswered before it is sent again,
+/// and how many times it is sent.
+const SPI_RETRY: Duration = Duration::from_millis(500);
+const SPI_ATTEMPTS: u32 = 3;
+
+/// Reading a Switch Pro's stick calibration and switching it to full
+/// reports (`#297`, [`switch_hid`]): SPI reads at connect (sent again while
+/// unanswered), then full reports once the factory block is in. Until then,
+/// and for good if the pad never answers, it reads in simple mode as before.
+struct SwitchSetup {
+    /// A handle of its own for the requests (the output writer has another).
+    writer: HANDLE,
+    len: usize,
+    path: Vec<u16>,
+    counter: u8,
+    read: CalRead,
+    attempts: u32,
+    sent: Option<Instant>,
+    cal: Option<SwitchCal>,
+    gave_up: bool,
+}
+
+// SAFETY: a file handle may be used from any thread; the setup lives on the
+// pad's reader thread.
+unsafe impl Send for SwitchSetup {}
+
+impl Drop for SwitchSetup {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from CreateFileW and is ours.
+        unsafe { CloseHandle(self.writer) };
+    }
+}
+
+impl SwitchSetup {
+    /// Opens the request handle and sends the first reads; `None` when the
+    /// pad takes no writes (it then reads in simple mode, uncalibrated).
+    fn start(path: &[u16], output_len: usize) -> Option<SwitchSetup> {
+        if output_len == 0 {
+            return None;
+        }
+        let Some(writer) = open(path, GENERIC_READ | GENERIC_WRITE) else {
+            tracing::warn!(
+                error = %std::io::Error::last_os_error(),
+                "Switch Pro refused write access; its factory stick calibration is not read"
+            );
+            return None;
+        };
+        let mut setup = SwitchSetup {
+            writer,
+            len: output_len,
+            path: path.to_vec(),
+            counter: 0,
+            read: CalRead::default(),
+            attempts: 0,
+            sent: None,
+            cal: None,
+            gave_up: false,
+        };
+        setup.step();
+        Some(setup)
+    }
+
+    fn send(&mut self, mut report: Vec<u8>) {
+        self.counter = self.counter.wrapping_add(1);
+        report[1] = self.counter & 0x0f;
+        report.resize(self.len.max(report.len()), 0);
+        write_report(self.writer, &report);
+    }
+
+    /// Sends what is due: unanswered reads, or the switch to full reports.
+    fn step(&mut self) {
+        if self.cal.is_some() || self.gave_up {
+            return;
+        }
+        let due = self.sent.is_none_or(|t| t.elapsed() >= SPI_RETRY);
+        let out_of_tries = self.attempts >= SPI_ATTEMPTS;
+        if self.read.done() || (self.read.factory.is_some() && out_of_tries && due) {
+            self.cal = self.read.cal();
+            self.send(switch_hid::report_mode_request(0, switch_hid::FULL_REPORT));
+            FULL_MODE
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(self.path.clone());
+            tracing::info!(
+                user_block = self.read.user.is_some(),
+                "Switch Pro stick calibration read from the pad; reading full reports"
+            );
+        } else if due && !out_of_tries {
+            for range in self.read.missing() {
+                self.send(switch_hid::spi_read_request(0, range));
+            }
+            self.attempts += 1;
+            self.sent = Some(Instant::now());
+        } else if due && self.read.factory.is_none() {
+            self.gave_up = true;
+            tracing::warn!(
+                "Switch Pro did not answer the calibration read; it reads in simple mode, uncalibrated"
+            );
+        }
+    }
+
+    /// Takes one input report: an SPI reply is kept, a full report becomes
+    /// the calibrated raw state (`None` for everything else, which the
+    /// simple-mode path reads as before).
+    fn raw(&mut self, report: &[u8]) -> Option<RawState> {
+        if self.read.on_report(report) || self.cal.is_none() {
+            self.step();
+        }
+        switch_hid::full_report(report, self.cal.as_ref()?)
+    }
 }
 
 /// Reads until the pad goes away. A report that does not parse is ignored.
-fn read_reports(index: usize, pad: &Pad, family: Family, mapping: &Mapping) {
+fn read_reports(
+    index: usize,
+    pad: &Pad,
+    family: Family,
+    mapping: &Mapping,
+    cal: &'static PadCal,
+    mut switch: Option<SwitchSetup>,
+) {
     let mut buf = vec![0u8; pad.input_len.max(78)];
     let log = boxon_core::env::var_os("BOXON_PAD_LOG").is_some();
     let mut last: Option<LogicalPad> = None;
@@ -586,7 +775,8 @@ fn read_reports(index: usize, pad: &Pad, family: Family, mapping: &Mapping) {
             return;
         }
         let report = &buf[..read as usize];
-        let Some(raw) = raw_state(family, pad, report) else {
+        let full = switch.as_mut().and_then(|s| s.raw(report));
+        let Some(raw) = full.or_else(|| raw_state(family, pad, report)) else {
             continue;
         };
         let logical = mapping.apply(&raw);
@@ -607,6 +797,7 @@ fn read_reports(index: usize, pad: &Pad, family: Family, mapping: &Mapping) {
             r.readings[index] = Some(Reading {
                 family,
                 pad: logical,
+                cal,
             });
         });
     }
