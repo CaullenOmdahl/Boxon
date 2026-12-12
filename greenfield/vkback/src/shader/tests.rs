@@ -598,12 +598,12 @@ fn a_run_without_a_store_pins_its_containers() {
 fn a_refused_write_keeps_the_bytes_for_the_next_pass() {
     let mem = Mem::default();
     mem.container_new("vertex", "aa", vec![1, 2, 3]);
-    let pass = mem.release_pass(true, |_, _, _| false);
+    let pass = mem.release_pass(true, u64::MAX, |_, _, _| false);
     assert_eq!((pass.refused, pass.resubmitted), (1, 0));
     assert_eq!(mem.held().entries, 1);
     // The retry persists; `written` (the writer's callback) is what clears the slot.
     let mut seen = vec![];
-    let pass = mem.release_pass(true, |stage, hash, bytes| {
+    let pass = mem.release_pass(true, u64::MAX, |stage, hash, bytes| {
         seen.push((stage.to_owned(), hash.to_owned(), bytes.len()));
         mem.written(&Write::Container { stage: stage.to_owned(), hash: hash.to_owned(), code: bytes.clone() });
         true
@@ -611,4 +611,124 @@ fn a_refused_write_keeps_the_bytes_for_the_next_pass() {
     assert_eq!((pass.resubmitted, pass.resubmitted_bytes), (1, 3));
     assert_eq!(seen, [("vertex".to_owned(), "aa".to_owned(), 3)]);
     assert_eq!(mem.held(), crate::shader::tools::release::Held { entries: 0, bytes: 0, released: 1 });
+}
+
+/// A pass hands over no more than its budget (half the writer's limit less what waits); the rest
+/// waits for the next pass, and nothing leaves memory before a commit.
+#[test]
+fn a_pass_hands_over_no_more_than_its_budget_and_defers_the_rest() {
+    use crate::shader::tools::release::release_budget;
+    assert_eq!(
+        (
+            release_budget(0, 100),
+            release_budget(30, 100),
+            release_budget(80, 100)
+        ),
+        (50, 20, 0)
+    );
+    let mem = Mem::default();
+    for i in 0..4u8 {
+        mem.container_new("pixel", &format!("{i:02x}"), vec![i; 10]);
+    }
+    let pass = mem.release_pass(true, 25, |_, _, _| true);
+    assert_eq!(
+        (pass.resubmitted, pass.resubmitted_bytes, pass.deferred),
+        (2, 20, 2)
+    );
+    assert_eq!(mem.held().entries, 4, "nothing leaves before a commit");
+    let pass = mem.release_pass(true, 0, |_, _, _| true);
+    assert_eq!((pass.resubmitted, pass.deferred), (0, 4));
+}
+
+/// INVARIANT (#275): a release pass never fills the writer's queue to its limit, so a write of the
+/// run's own (here a translation) is still taken while a backlog of stuck containers goes out; the
+/// pass returns while the writer is held up (it waits for nothing), and once the writer moves on,
+/// later passes persist and free every container, each read back from the store.
+#[cfg(unix)]
+#[test]
+fn a_release_pass_leaves_the_writer_room_for_the_runs_own_writes() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use std::sync::mpsc;
+    use std::time::Duration;
+    const LIMIT: usize = 64 << 10;
+    let (d, translate_dir, probe) = fake_tools("release-room");
+    let source = d.join("store").join(shaderdb::SOURCE_FILE);
+    let db = d.join("store").join("db").join("tr-test.sqlite");
+    let live = Tools::live(Some(source.clone()), db.clone(), translate_dir, probe);
+    // A writer the test holds up: the callback of its first commit waits for `go`.
+    let (entered_tx, entered) = mpsc::channel();
+    let (go, go_rx) = mpsc::channel::<()>();
+    let (mem, first) = (live.mem.clone(), AtomicBool::new(true));
+    let writer = shaderdb::Writer::start(
+        Some(db),
+        Some(source.clone()),
+        LIMIT,
+        Box::new(move |w| {
+            if first.swap(false, SeqCst) {
+                let _ = entered_tx.send(());
+                let _ = go_rx.recv();
+            }
+            mem.written(w);
+        }),
+    );
+    let tools = live.with_writer(writer.clone());
+    assert!(writer.push(Write::Wanted {
+        stage: "vertex".into(),
+        hash: "00".into()
+    }));
+    entered
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the writer took its first write");
+    // Containers whose writes were dropped earlier: twice the writer's limit.
+    let n = 16u8;
+    for i in 0..n {
+        tools
+            .mem
+            .container_new("vertex", &format!("{i:02x}"), vec![i; 8 << 10]);
+    }
+    let pass = tools.release_after_warmup();
+    assert!(pass.resubmitted > 0 && pass.deferred > 0, "{pass:?}");
+    assert!(pass.resubmitted_bytes <= (LIMIT / 2) as u64, "{pass:?}");
+    let own = Write::Shader {
+        hash: "ab".into(),
+        base: 0,
+        meta: vec![],
+        spirv: Arc::new(vec![0; LIMIT / 4]),
+        dxil: None,
+    };
+    assert!(
+        writer.push(own),
+        "the run's own write was dropped behind the release pass: {}",
+        writer.report()
+    );
+    assert_eq!(writer.dropped.load(Relaxed), 0);
+    go.send(()).unwrap();
+    for _ in 0..2 * n {
+        assert!(writer.flush(Duration::from_secs(20)));
+        if tools.mem.held().entries == 0 {
+            break;
+        }
+        tools.release_after_warmup();
+    }
+    assert_eq!(
+        tools.mem.held(),
+        crate::shader::tools::release::Held {
+            entries: 0,
+            bytes: 0,
+            released: n as usize
+        }
+    );
+    assert_eq!(
+        (writer.dropped.load(Relaxed), writer.failed.load(Relaxed)),
+        (0, 0),
+        "{}",
+        writer.report()
+    );
+    for i in 0..n {
+        assert_eq!(
+            &**tools.container("vertex", &format!("{i:02x}")).unwrap(),
+            &vec![i; 8 << 10][..]
+        );
+    }
+    let _ = std::fs::remove_dir_all(&d);
 }

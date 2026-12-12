@@ -17,6 +17,14 @@
 //! are left for a later pass (`in_use`). A run without a store never releases (`pinned`): the memory is
 //! the only copy.
 //!
+//! **The writer's room.** A pass hands over at most [`release_budget`]: half the writer's limit less
+//! what already waits. The rest is `deferred` to the next pass. INVARIANT (#275): a pass never
+//! fills the writer's queue to its limit; at the limit `Writer::push` drops the run's own new
+//! writes (a translation's SPIR-V, a recorded pipeline, a new container), which the store then
+//! never gets, so a pass that crowded them out would trade container memory for a lost store row
+//! and unwritten SPIR-V kept for the rest of the run
+//! (`a_release_pass_leaves_the_writer_room_for_the_runs_own_writes`).
+//!
 //! INVARIANT (#275): bytes leave the map **only** through `Mem::written`, i.e. after a commit of
 //! that very `Arc` (`ptr_eq`). A pass never sets a slot to `None` itself, so a container that was not
 //! persisted can never be released and a late pipeline compile (`Tools::container`) always finds it
@@ -37,6 +45,12 @@ pub fn release_enabled(value: Option<&str>) -> bool {
     )
 }
 
+/// What a pass may hand to a writer that has `queued` of `limit` bytes waiting: half the limit,
+/// less what waits (0 once the queue is half full). Pure.
+pub fn release_budget(queued: usize, limit: usize) -> u64 {
+    (limit / 2).saturating_sub(queued) as u64
+}
+
 /// Cumulative counters of the release passes, for the periodic line.
 #[derive(Default)]
 pub struct Counters {
@@ -50,6 +64,8 @@ pub struct Counters {
     pub pinned: AtomicU64,
     /// Handed-over bytes the writer refused (queue full): tried again at the next pass.
     pub refused: AtomicU64,
+    /// Entries left for the next pass because the pass's budget (the writer's room) was spent.
+    pub deferred: AtomicU64,
 }
 
 /// What the containers hold in memory.
@@ -70,6 +86,7 @@ pub struct Pass {
     pub in_use: usize,
     pub pinned: usize,
     pub refused: usize,
+    pub deferred: usize,
 }
 
 impl Mem {
@@ -101,11 +118,13 @@ impl Mem {
     }
 
     /// One release pass. `has_store`: the run's store can hold the bytes (else nothing is released).
+    /// `budget`: the most bytes handed over ([`release_budget`]); the rest is `deferred`.
     /// `persist(stage, hash, bytes)` hands the bytes to the writer and says whether it took them.
     /// Releasing itself happens in [`Mem::written`] at the commit (see the module text).
     pub fn release_pass(
         &self,
         has_store: bool,
+        budget: u64,
         mut persist: impl FnMut(&str, &str, &Arc<Vec<u8>>) -> bool,
     ) -> Pass {
         // INVARIANT (#275): this pass never sets a slot to `None`; `Mem::written` does, at a commit.
@@ -126,8 +145,15 @@ impl Mem {
         }
         // No lock of the map is held across `persist`: `Mem::written` takes it on the writer's thread
         // (and, with no writer, on this one).
+        let mut handed = 0u64;
         for (stage, hash, bytes) in todo {
+            // INVARIANT (#275): the writer keeps room for the run's own writes (module text).
+            if handed + bytes.len() as u64 > budget {
+                pass.deferred += 1;
+                continue;
+            }
             if persist(&stage, &hash, &bytes) {
+                handed += bytes.len() as u64;
                 pass.resubmitted += 1;
                 pass.resubmitted_bytes += bytes.len() as u64;
             } else {
@@ -142,6 +168,7 @@ impl Mem {
         k.in_use.fetch_add(pass.in_use as u64, Relaxed);
         k.pinned.fetch_add(pass.pinned as u64, Relaxed);
         k.refused.fetch_add(pass.refused as u64, Relaxed);
+        k.deferred.fetch_add(pass.deferred as u64, Relaxed);
         pass
     }
 }
@@ -156,9 +183,13 @@ impl Tools {
     /// at the commit. Non-blocking: never waits for the writer. On a translation thread.
     pub fn release_after_warmup(&self) -> Pass {
         let Containers::Store(Some(_)) = &self.containers else {
-            return self.mem.release_pass(false, |_, _, _| false);
+            return self.mem.release_pass(false, 0, |_, _, _| false);
         };
-        self.mem.release_pass(true, |stage, hash, bytes| {
+        let budget = self
+            .writer
+            .as_ref()
+            .map_or(u64::MAX, |w| release_budget(w.queued_bytes(), w.limit()));
+        self.mem.release_pass(true, budget, |stage, hash, bytes| {
             let w = Write::Container {
                 stage: stage.to_owned(),
                 hash: hash.to_owned(),
@@ -196,16 +227,27 @@ impl Tools {
         let k = &self.mem.release;
         let h = self.mem.held();
         format!(
-            "container release: {} passes, {} handed to the writer again ({:.1} MB), {} skipped in use, {} pinned (no store), {} refused; held now {} ({:.1} MB), {} in the store only",
+            "container release: {} passes, {} handed to the writer again ({:.1} MB), {} skipped in use, {} pinned (no store), {} refused, {} deferred (writer's room); held now {} ({:.1} MB), {} in the store only",
             k.passes.load(Relaxed),
             k.resubmitted.load(Relaxed),
             k.resubmitted_bytes.load(Relaxed) as f64 / (1 << 20) as f64,
             k.in_use.load(Relaxed),
             k.pinned.load(Relaxed),
             k.refused.load(Relaxed),
+            k.deferred.load(Relaxed),
             h.entries,
             h.bytes as f64 / (1 << 20) as f64,
             h.released
         )
+    }
+}
+
+#[cfg(test)]
+impl Tools {
+    /// These tools with `writer` in place of their own (tests: a writer they can hold up).
+    pub(crate) fn with_writer(&self, writer: Arc<shaderdb::Writer>) -> Tools {
+        let mut inner = (*self.0).clone();
+        inner.writer = Some(writer);
+        Tools(Arc::new(inner))
     }
 }

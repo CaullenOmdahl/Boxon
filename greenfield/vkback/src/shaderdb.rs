@@ -597,6 +597,11 @@ impl Writer {
         self.lock().bytes
     }
 
+    /// The bytes that may wait before [`push`](Writer::push) drops a write.
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
     /// Waits until everything pushed is written or lost (tools and tests); `false` past `timeout`.
     pub fn flush(&self, timeout: Duration) -> bool {
         let q = self.lock();
