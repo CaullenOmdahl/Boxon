@@ -57,7 +57,10 @@
 //! Cost evidence (U27): activation and each command are timed on the title's
 //! thread; the worker's `decoded` line carries the hand-off's phases
 //! (`queued_us`, `copy_us`, `summary_us`, `decode_us`, `handoff_us`,
-//! `cpu_read_slow`; `ir_len_ms` there is the IR's length, not a time), the
+//! `cpu_read_slow`, `edge_us`: the activation's two edge reads; `ir_len_ms`
+//! there is the IR's length, not a time; the summary line also ends with
+//! `ir_drift=same|changed|unknown drift_delay_ms=N`, whether the IR's first
+//! and last 16 bytes at activation equal the worker's copy), the
 //! submitter's `convolving` line the dry blocks before the engine arrived,
 //! and `CommandStats` logs
 //! `audio DSP command cost` at the 64th, 128th, 256th, ... command of a
@@ -491,6 +494,16 @@ fn engine(desc: &StreamDesc, settings: Settings, sink: &Sink) -> Result<Engine, 
     // hands the engine over; the stream is dry until then. Asserted by
     // `tests::activation_returns_before_preparation_and_blocks_stay_dry_until_the_handoff`
     // and `tests::the_title_thread_never_reads_the_ir`.
+    // Drift probe (U27, read-only): the worker copies the IR some ms later; keep its two edges
+    // now (one descriptor at a time, only while a summary line is still wanted) to compare. Two
+    // tiny fault-safe reads, never retried; the time is part of `XDspActivate`'s own budget.
+    let edge_started = Instant::now();
+    let edges = if probe::summary_pending(desc_key) {
+        prep::snapshot(ir as usize, ir_floats as usize)
+    } else {
+        None
+    };
+    let edge_us = edge_started.elapsed().as_micros() as u64;
     let handoff = Arc::new(Handoff::new());
     let job = Job {
         ir: ir as usize,
@@ -500,6 +513,8 @@ fn engine(desc: &StreamDesc, settings: Settings, sink: &Sink) -> Result<Engine, 
         channels: channels as usize,
         layout: settings.layout,
         desc: desc_key,
+        edges,
+        edge_us,
         handoff: Arc::clone(&handoff),
     };
     if sink.submit(job).is_err() {

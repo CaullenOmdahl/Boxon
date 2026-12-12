@@ -1091,6 +1091,8 @@ fn the_preparation_queue_is_bounded_and_a_stream_it_cannot_take_stays_dry() {
         channels: 1,
         layout: IrLayout::Spectrum,
         desc: probe::Desc { kind: 1, options: 0, frames: n as u32, channels: 1, ir_floats: ir.len() as u32 },
+        edges: None,
+        edge_us: 0,
         handoff: Arc::clone(h),
     };
     let h = Arc::new(Handoff::new());
@@ -1182,6 +1184,8 @@ fn a_panicking_preparation_fails_its_handoff_and_the_worker_goes_on() {
         channels: 1,
         layout: IrLayout::Time,
         desc: probe::Desc { kind: 1, options: 0, frames: 1, channels: 1, ir_floats: ir.len() as u32 },
+        edges: None,
+        edge_us: 0,
         handoff: Arc::clone(&h),
     };
     prep::run_caught(job);
@@ -1195,4 +1199,84 @@ fn a_panicking_preparation_fails_its_handoff_and_the_worker_goes_on() {
     assert!(ready.publish(Box::new(fresh(n, &to_spectrum(&noise(n, 63), n), 1, 1))));
     ready.fail();
     assert!(!ready.failed() && ready.take().is_some());
+}
+
+// --- IR drift probe (U27) ----------------------------------------------------
+
+#[test]
+fn the_drift_probe_tells_same_changed_and_unknown() {
+    let ir = noise(64, 71);
+    let at = ir.as_ptr() as usize;
+    let t = Instant::now();
+    let edges = prep::snapshot(at, ir.len());
+    assert!(edges.is_some());
+    assert!(t.elapsed() <= Duration::from_millis(1) * SLACK, "the edge reads took {:?}", t.elapsed());
+    // Same: the worker's copy equals the activation-time bytes.
+    assert_eq!(prep::drift(edges.as_deref(), &ir), prep::Drift::Same);
+    // Bytes between the edges are not part of the fingerprint.
+    let mut middle = ir.clone();
+    middle[20] += 1.0;
+    assert_eq!(prep::drift(edges.as_deref(), &middle), prep::Drift::Same);
+    // Changed: the title rewrote either edge between activation and the copy.
+    for i in [0usize, 3, 60, 63] {
+        let mut moved = ir.clone();
+        moved[i] += 1.0;
+        assert_eq!(prep::drift(edges.as_deref(), &moved), prep::Drift::Changed, "float {i}");
+    }
+    assert_eq!(prep::drift(edges.as_deref(), &vec![0.0; 64]), prep::Drift::Changed);
+    // Unknown: an edge read failed at activation (each edge in turn); never retried.
+    for failing in [0usize, 1] {
+        let mut calls = 0;
+        let none = prep::snapshot_with(at, ir.len(), |_, _| {
+            calls += 1;
+            calls - 1 != failing
+        });
+        assert!(none.is_none());
+        assert_eq!(calls, failing + 1, "a failed edge is not retried");
+        assert_eq!(prep::drift(none.as_deref(), &ir), prep::Drift::Unknown);
+    }
+    // The edges are the first and last 16 bytes.
+    let mut seen = Vec::new();
+    let _ = prep::snapshot_with(at, ir.len(), |src, dst| {
+        seen.push((src - at, dst.len()));
+        true
+    });
+    assert_eq!(seen, [(0, 16), (64 * 4 - 16, 16)]);
+    // A short IR (under 16 bytes) is compared whole.
+    let short = [1.5f32, -2.5];
+    let e = prep::snapshot(short.as_ptr() as usize, 2);
+    assert_eq!(prep::drift(e.as_deref(), &short), prep::Drift::Same);
+    assert_eq!(prep::drift(e.as_deref(), &[1.5, 9.0]), prep::Drift::Changed);
+}
+
+#[test]
+fn the_drift_log_fields_have_a_stable_format() {
+    let ms = Duration::from_micros(953_400);
+    assert_eq!(prep::drift_fields(prep::Drift::Same, ms), "ir_drift=same drift_delay_ms=953");
+    assert_eq!(prep::drift_fields(prep::Drift::Changed, Duration::ZERO), "ir_drift=changed drift_delay_ms=0");
+    assert_eq!(prep::drift_fields(prep::Drift::Unknown, Duration::from_millis(6)), "ir_drift=unknown drift_delay_ms=6");
+}
+
+#[test]
+fn a_changed_ir_still_convolves_with_the_copy() {
+    // Diagnostics only: the worker's copy is used whatever the edges say.
+    let n = 0x200usize;
+    let ir = to_spectrum(&noise(2 * n, 72), n);
+    let edges = prep::snapshot(ir.as_ptr() as usize, ir.len());
+    let mut moved = ir.clone();
+    moved[0] += 1.0;
+    let h = Arc::new(Handoff::new());
+    prep::run(prep::Job {
+        ir: moved.as_ptr() as usize,
+        ir_floats: moved.len(),
+        ir_channels: 1,
+        frames: n,
+        channels: 1,
+        layout: IrLayout::Spectrum,
+        desc: probe::Desc { kind: 1, options: 0, frames: n as u32, channels: 1, ir_floats: moved.len() as u32 },
+        edges,
+        edge_us: 3,
+        handoff: Arc::clone(&h),
+    });
+    assert!(!h.failed() && h.take().is_some());
 }
