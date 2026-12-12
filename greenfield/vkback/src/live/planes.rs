@@ -87,11 +87,89 @@ pub(super) fn descs(
     (planes, refused)
 }
 
+/// `bytes` as hex in 8-byte groups, in memory order (`0102030405060708 090a...`): the raw plane
+/// records exactly as the title stored them, so a reader sees tokens, counts and pointers at their
+/// offsets whatever stride the bridge assumed.
+fn hex_groups(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2 + bytes.len() / 8);
+    for (i, b) in bytes.iter().enumerate() {
+        if i > 0 && i % 8 == 0 {
+            out.push(' ');
+        }
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+/// Whether `raw` holds a plausible plane record at `at`: a resource count of `1..=16` at `+8` and a
+/// user-space, 8-aligned, non-null resource array pointer at `+16` (the 24 bytes the present path
+/// has always read). `None` when `raw` ends before the record does.
+fn plausible_record(raw: &[u8], at: usize) -> Option<bool> {
+    let rec = raw.get(at..at + 24)?;
+    let count = u32::from_le_bytes(rec[8..12].try_into().unwrap());
+    let ptr = u64::from_le_bytes(rec[16..24].try_into().unwrap());
+    Some((1..=16).contains(&count) && ptr % 8 == 0 && (0x1_0000..1 << 47).contains(&ptr))
+}
+
+/// What the raw bytes say about the plane-record stride: for each candidate, whether record 0 and
+/// record 1 (at `+stride`) both look like plane records (`plausible_record`). The stride that is
+/// `yes` while its neighbours are `no` is the layout; `n/a` means the dump ended before it (a
+/// one-plane present proves nothing about the stride). U-TBD(#216).
+pub(super) fn stride_check(raw: &[u8], planes: usize) -> String {
+    const CANDIDATES: [usize; 6] = [24, 32, 40, 48, 56, 64];
+    // One plane proves nothing: a 48-byte dump is one record at stride 48 or two at stride 24.
+    let first = plausible_record(raw, 0).filter(|_| planes >= 2);
+    CANDIDATES
+        .iter()
+        .map(|&s| {
+            let verdict = match (first, plausible_record(raw, s)) {
+                (Some(true), Some(true)) => "yes",
+                (Some(_), Some(_)) => "no",
+                _ => "n/a",
+            };
+            format!("{s}:{verdict}")
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A cheap signature of what is decoded (FNV-1a over every field but the per-frame token and the
+/// raw bytes), so an unchanged present costs no allocation.
+fn signature(d: &PresentPlanes) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut mix = |w: u64| {
+        h = (h ^ w).wrapping_mul(0x0100_0000_01b3);
+    };
+    mix(u64::from(d.stride));
+    mix(d.planes.len() as u64);
+    for p in &d.planes {
+        mix(u64::from(p.color_space) << 32 | u64::from(p.flags));
+        p.resources.iter().for_each(|&r| mix(r));
+        mix(u64::MAX - p.resources.len() as u64);
+        for r in p.src_rects.iter().flatten() {
+            mix(u64::from(r.left as u32) << 32 | u64::from(r.top as u32));
+            mix(u64::from(r.right as u32) << 32 | u64::from(r.bottom as u32));
+        }
+        mix(p.src_rects.is_some() as u64);
+        for w in p.dst_rects.iter().flatten() {
+            mix(u64::from(w[0]) << 32 | u64::from(w[1]));
+            mix(u64::from(w[2]) << 32 | u64::from(w[3]));
+        }
+        mix(p.dst_rects.is_some() as u64);
+    }
+    h
+}
+
 /// Writes the decoded plane parameters to the log when they change, at most [`PlaneProbe::LINES`]
-/// times a run.
+/// times a run (the line, once the budget is spent or when nothing changed, costs a hash and no
+/// allocation).
+///
+/// The line carries the title's raw plane records as hex next to the decoded fields and a stride
+/// check over the raw bytes, so one 2-plane run confirms or refutes the stride and offsets
+/// (`docs/wiki/unknowns.md`, U-TBD(#216)).
 #[derive(Default)]
 pub(super) struct PlaneProbe {
-    last: Option<String>,
+    last: Option<u64>,
     lines: u32,
 }
 
@@ -106,15 +184,24 @@ impl PlaneProbe {
         refused: &[&str],
     ) -> Option<String> {
         let d = decoded?;
+        if self.lines >= Self::LINES {
+            return None;
+        }
         // The frame token changes every present: it is shown, not compared.
-        let mut sig = format!("stride {} planes {}", d.stride, d.planes.len());
+        let sig = signature(d);
+        if self.last == Some(sig) {
+            return None;
+        }
+        self.lines += 1;
+        self.last = Some(sig);
+        let mut fields = String::new();
         for (i, p) in d.planes.iter().enumerate() {
             let dst = p
                 .dst_rects
                 .as_ref()
                 .and_then(|v| v.first())
                 .map(|w| (w.map(f32::from_bits), *w));
-            sig += &format!(
+            fields += &format!(
                 "; plane {i}: resources {:x?} colour space {} flags {:#x} src {:?} dst {:?}",
                 p.resources,
                 p.color_space,
@@ -126,13 +213,14 @@ impl PlaneProbe {
                 dst
             );
         }
-        if self.last.as_deref() == Some(sig.as_str()) || self.lines >= Self::LINES {
-            return None;
-        }
-        self.lines += 1;
-        let line = format!(
-            "vkback live: PresentX plane parameters (layout U-TBD(#216)): tokens {:x?} {sig}; {}{}",
+        Some(format!(
+            "vkback live: PresentX plane parameters (layout U-TBD(#216)): tokens {:x?} stride {} planes {}{fields}; raw {} bytes [{}]; stride check {}; {}{}",
             d.planes.iter().map(|p| p.token).collect::<Vec<_>>(),
+            d.stride,
+            d.planes.len(),
+            d.raw.len(),
+            hex_groups(&d.raw),
+            stride_check(&d.raw, d.planes.len()),
             if applied {
                 "applied (VKB_PRESENT_PLANE_PARAMS=1)"
             } else {
@@ -143,9 +231,7 @@ impl PlaneProbe {
             } else {
                 format!("; refused: {}", refused.join(", "))
             }
-        );
-        self.last = Some(sig);
-        Some(line)
+        ))
     }
 }
 
@@ -159,6 +245,7 @@ mod tests {
     fn two_planes() -> PresentPlanes {
         PresentPlanes {
             stride: 48,
+            raw: Vec::new(),
             planes: vec![
                 PresentPlane {
                     token: 1,
@@ -229,7 +316,11 @@ mod tests {
         // straight alpha and rectangle are not applied to it.
         let (on, r) = descs(Some(&d), (1920, 1080), Some((0xC, 3840, 2160)), true);
         assert_eq!(on.ui, PlaneDesc::default());
-        assert_eq!(on.scene.src_rect, Some([0, 0, 1920, 1080]), "the scene's still apply");
+        assert_eq!(
+            on.scene.src_rect,
+            Some([0, 0, 1920, 1080]),
+            "the scene's still apply"
+        );
         assert_eq!(r.len(), 1);
         assert!(r[0].starts_with("UI plane parameters"));
     }
@@ -254,5 +345,118 @@ mod tests {
             let _ = p.note(Some(&d2), true, &["colour space"]);
         }
         assert_eq!(p.lines, PlaneProbe::LINES, "bounded");
+    }
+
+    /// One plane record as the hypothesis lays it out: token, count, resources pointer, then `pad`.
+    fn record(token: u64, count: u32, ptr: u64, tail: &[u8]) -> Vec<u8> {
+        let mut r = token.to_le_bytes().to_vec();
+        r.extend_from_slice(&count.to_le_bytes());
+        r.extend_from_slice(&[0; 4]);
+        r.extend_from_slice(&ptr.to_le_bytes());
+        r.extend_from_slice(tail);
+        r
+    }
+
+    #[test]
+    fn hex_is_memory_order_in_eight_byte_groups() {
+        assert_eq!(hex_groups(&[]), "");
+        assert_eq!(hex_groups(&[0xab]), "ab");
+        let b: Vec<u8> = (0..10u8).collect();
+        assert_eq!(hex_groups(&b), "0001020304050607 0809");
+        assert_eq!(
+            hex_groups(&0x1122_3344_5566_7788u64.to_le_bytes()),
+            "8877665544332211"
+        );
+    }
+
+    #[test]
+    fn stride_check_picks_the_stride_the_second_record_sits_at() {
+        // Two records at stride 48 (24 bytes of fields past the header each).
+        let mut raw = record(9, 1, 0x7ff0_0000_1000, &[0; 24]);
+        raw.extend(record(9, 1, 0x7ff0_0000_2000, &[0; 24]));
+        assert_eq!(
+            stride_check(&raw, 2),
+            "24:no 32:no 40:no 48:yes 56:no 64:no",
+            "only 48 puts a plausible record 1 in the dump (56 and 64 land inside record 1)"
+        );
+        // The same records at stride 24 (header only).
+        let mut raw = record(9, 1, 0x7ff0_0000_1000, &[]);
+        raw.extend(record(9, 2, 0x7ff0_0000_2000, &[]));
+        raw.extend_from_slice(&[0; 48]);
+        let c = stride_check(&raw, 2);
+        assert!(c.starts_with("24:yes 32:no 40:no 48:no"), "{c}");
+    }
+
+    #[test]
+    fn stride_check_is_not_applicable_to_one_plane_and_rejects_garbage() {
+        let one = record(1, 1, 0x1000_0000, &[0; 24]);
+        assert_eq!(
+            stride_check(&one, 1),
+            "24:n/a 32:n/a 40:n/a 48:n/a 56:n/a 64:n/a"
+        );
+        assert_eq!(
+            stride_check(&[], 2),
+            "24:n/a 32:n/a 40:n/a 48:n/a 56:n/a 64:n/a"
+        );
+        // Record 0 itself implausible (count 0, null pointer): everything `no`.
+        let bad = vec![0u8; 96];
+        assert!(
+            stride_check(&bad, 2)
+                .split(' ')
+                .all(|v| v.ends_with(":no") || v.ends_with(":n/a"))
+        );
+        assert!(!stride_check(&bad, 2).contains("yes"));
+        // An odd (unaligned) or kernel-range pointer is not a plausible resources array.
+        assert_eq!(plausible_record(&record(1, 1, 0x1001, &[]), 0), Some(false));
+        assert_eq!(
+            plausible_record(&record(1, 1, 1 << 48, &[]), 0),
+            Some(false)
+        );
+        assert_eq!(
+            plausible_record(&record(1, 17, 0x1000_0000, &[]), 0),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn the_logged_line_carries_raw_hex_and_the_stride_check() {
+        let mut d = two_planes();
+        let mut raw = record(0xAB, 1, 0x7ff0_0000_1000, &[0; 24]);
+        raw.extend(record(0xAB, 1, 0x7ff0_0000_2000, &[0; 24]));
+        d.raw = raw.clone();
+        let line = PlaneProbe::default().note(Some(&d), false, &[]).unwrap();
+        assert!(
+            line.contains(&format!("raw 96 bytes [{}]", hex_groups(&raw))),
+            "{line}"
+        );
+        assert!(
+            line.contains("stride check 24:no 32:no 40:no 48:yes"),
+            "{line}"
+        );
+        assert!(
+            line.contains("stride 48 planes 2; plane 0: resources [a]"),
+            "{line}"
+        );
+        // A recording from before the dump decodes with no raw bytes: the line says so.
+        d.raw.clear();
+        let line = PlaneProbe::default().note(Some(&d), false, &[]).unwrap();
+        assert!(
+            line.contains("raw 0 bytes []") && line.contains("24:n/a"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn signature_ignores_the_token_and_raw_but_not_the_fields() {
+        let d = two_planes();
+        let mut e = d.clone();
+        e.planes[0].token = 99;
+        e.raw = vec![1, 2, 3];
+        assert_eq!(signature(&d), signature(&e));
+        e.planes[1].flags = 3;
+        assert_ne!(signature(&d), signature(&e));
+        let mut f = d.clone();
+        f.planes[1].dst_rects = None;
+        assert_ne!(signature(&d), signature(&f));
     }
 }
