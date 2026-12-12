@@ -25,8 +25,8 @@ use crate::snapshot::{self, SparseMemory};
 use crate::views::{Resolved, Shape, TargetRecord, View, ViewTable};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use crate::texture::{self, TexKey, TextureInfo};
-use vicrec::event::Entry;
-use vicrec::restore::RangeSet;
+use boxrec::event::Entry;
+use boxrec::restore::RangeSet;
 
 /// Views.bin plus what the window's descriptor calls add to it.
 pub struct Resolver {

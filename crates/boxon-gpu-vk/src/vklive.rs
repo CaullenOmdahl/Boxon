@@ -16,7 +16,7 @@ use codes::{
     Call, DONE_STAMP_GPU, DONE_STAMP_SYSTEM, OP_LIVE_DEMOTE_TAKE, OP_LIVE_DONE, OP_LIVE_EVENTS,
     OP_LIVE_GUARDS, OP_LIVE_OVERLAY, OP_LIVE_STATS, OP_LIVE_WINDOW, OP_UMEM_MIGRATE,
 };
-/// Event kind (`vicrec::event::WRITTEN`): title memory written, (address, length) u64 pairs.
+/// Event kind (`boxrec::event::WRITTEN`): title memory written, (address, length) u64 pairs.
 const WRITTEN: u8 = 9;
 /// Buffered events go to the unix side at each queue call and whenever this much has gathered.
 /// 256 KiB, not the 8 MiB it was: a frame's first submissions come after 3-7 MB of list

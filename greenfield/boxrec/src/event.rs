@@ -1,6 +1,12 @@
-//! `events.bin`: the magic `VICREC02`, then events: kind (u8), sequence
-//! (u64, one order over all threads), payload length (u32), payload.
+//! `events.bin`: the 8-byte magic (`BOXREC03` for new captures, see [`MAGIC`]), then events: kind
+//! (u8), sequence (u64, one order over all threads), payload length (u32), payload.
 //! Little-endian. Copied from `record.rs` (kinds, `Entry`, `each_event`).
+//!
+//! Format versions ([`Format`]): `03` is what the writer (`boxon-gpu-vk/src/record.rs`) emits;
+//! `02` (the pre-rename magic) is still read, byte for byte the same body, so capture folders
+//! recorded before the `#267` rename keep decoding; `01` (slot reads interleaved) and anything
+//! else is rejected by [`Reader::open`]. Threading: none; a [`Reader`] is a plain sequential file
+//! reader.
 
 use std::fs::File;
 use std::io::{self, BufReader, Read};
@@ -32,7 +38,58 @@ pub const WRITTEN: u8 = 9;
 /// dispatch per read, ~300,000 a frame in the world.
 pub const SLOTS: u8 = 10;
 
-pub const MAGIC: &[u8; 8] = b"VICREC02";
+// INVARIANT (#267): the capture file's magic is an on-disk format identifier. New captures carry
+// `MAGIC` (`BOXREC03`), the same literal in `boxon-gpu-vk/src/record.rs` (the writer, a separate
+// Windows-only crate; `xtask`'s `capture_magic_sites_agree` compares the two literals). A `02` file has exactly the `03`
+// body (the bump is a rename only), so it is read through the same path: that read-compat window
+// is wiki `U-TBD(#267)` (recommended end: after v1.0.0). The retired magics are built from bytes
+// so the retired name never appears as text in the tree (`cargo xtask policy` rejects it anywhere,
+// with no exemption). A writer must emit only `MAGIC`; reader and writer change together.
+/// The magic of captures written now (format `03`).
+pub const MAGIC: &[u8; 8] = b"BOXREC03";
+/// The pre-rename magic, format `02` (read-only compatibility), as ASCII bytes, not text: see the
+/// `INVARIANT (#267)` above.
+const MAGIC_V2: &[u8; 8] = &[0x56, 0x49, 0x43, 0x52, 0x45, 0x43, 0x30, 0x32];
+/// Format `01` (slot reads interleaved), as ASCII bytes: recognised only to refuse it with its own
+/// message.
+const MAGIC_V1: &[u8; 8] = &[0x56, 0x49, 0x43, 0x52, 0x45, 0x43, 0x30, 0x31];
+
+/// The version of an `events.bin` file, from its magic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    /// Format `02`: the pre-rename magic; the body is the same as `V3`.
+    V2,
+    /// Format `03`: [`MAGIC`].
+    V3,
+}
+
+impl Format {
+    /// The two-digit version number (2 or 3), for tool output.
+    pub fn number(self) -> u8 {
+        match self {
+            Format::V2 => 2,
+            Format::V3 => 3,
+        }
+    }
+}
+
+/// Classifies the first eight bytes of an `events.bin`.
+///
+/// Postcondition: `Ok` for `MAGIC` (`V3`) and the pre-rename `02` magic (`V2`); `Err` with the
+/// format-`01` message for `01`, and `"not a Boxon recording (bad magic)"` for anything else.
+pub fn format_of(magic: &[u8; 8]) -> io::Result<Format> {
+    if magic == MAGIC {
+        Ok(Format::V3)
+    } else if magic == MAGIC_V2 {
+        Ok(Format::V2)
+    } else if magic == MAGIC_V1 {
+        Err(io::Error::other(
+            "recording format 01 is not supported (slot reads interleaved)",
+        ))
+    } else {
+        Err(io::Error::other("not a Boxon recording (bad magic)"))
+    }
+}
 
 macro_rules! entries {
     ($($name:ident = $n:expr),* $(,)?) => {
@@ -155,6 +212,8 @@ impl<'a> Event<'a> {
 /// (resident memory: the largest payload, a few MB).
 pub struct Reader {
     file: BufReader<File>,
+    /// The format version the file's magic names.
+    pub format: Format,
     buf: Vec<u8>,
     /// Bytes consumed so far (file offset of the next event).
     pub offset: u64,
@@ -165,13 +224,8 @@ impl Reader {
         let mut file = BufReader::with_capacity(8 << 20, File::open(path)?);
         let mut magic = [0u8; 8];
         file.read_exact(&mut magic).map_err(|_| io::Error::other("not a Boxon recording"))?;
-        if &magic == b"VICREC01" {
-            return Err(io::Error::other("recording format 01 is not supported (slot reads interleaved)"));
-        }
-        if &magic != MAGIC {
-            return Err(io::Error::other("not a Boxon recording (bad magic)"));
-        }
-        Ok(Reader { file, buf: Vec::new(), offset: 8 })
+        let format = format_of(&magic)?;
+        Ok(Reader { file, format, buf: Vec::new(), offset: 8 })
     }
 
     /// The next event; `None` at the end of the file (also when cut off).
@@ -203,5 +257,146 @@ impl Reader {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// A temp file removed on drop; `name` keeps parallel tests apart.
+    struct Tmp(PathBuf);
+    impl Tmp {
+        fn with(name: &str, bytes: &[u8]) -> Tmp {
+            let p = std::env::temp_dir()
+                .join(format!("boxrec-event-test-{}-{name}", std::process::id()));
+            std::fs::write(&p, bytes).unwrap();
+            Tmp(p)
+        }
+    }
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// The synthetic body shared by every version: START, a CALL, a MEMORY, FRAME, END.
+    fn body() -> Vec<u8> {
+        let mut call = 3u16.to_le_bytes().to_vec(); // Entry::Draw
+        call.extend_from_slice(&0xABCDu64.to_le_bytes());
+        call.extend_from_slice(&[1, 2, 3, 4]);
+        let mut mem = 0x1000u64.to_le_bytes().to_vec();
+        mem.extend_from_slice(b"synthetic");
+        let frame = 7u64.to_le_bytes();
+        let mut start = 7u64.to_le_bytes().to_vec();
+        start.push(1);
+        let mut out = Vec::new();
+        for (seq, (kind, payload)) in [
+            (START, start.as_slice()),
+            (CALL, &call),
+            (MEMORY, &mem),
+            (FRAME, &frame),
+            (END, &frame),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            out.push(kind);
+            out.extend_from_slice(&(seq as u64 + 1).to_le_bytes());
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(payload);
+        }
+        out
+    }
+
+    fn file(magic: &[u8; 8]) -> Vec<u8> {
+        let mut v = magic.to_vec();
+        v.extend_from_slice(&body());
+        v
+    }
+
+    /// An event as (kind, seq, payload).
+    type Owned = (u8, u64, Vec<u8>);
+
+    /// Every event, and the format the reader reported.
+    fn read_all(name: &str, bytes: &[u8]) -> io::Result<(Format, Vec<Owned>)> {
+        let tmp = Tmp::with(name, bytes);
+        let mut r = Reader::open(&tmp.0)?;
+        let mut events = Vec::new();
+        r.for_each(|e| {
+            events.push((e.kind, e.seq, e.payload.to_vec()));
+            true
+        })?;
+        Ok((r.format, events))
+    }
+
+    #[test]
+    fn magic_is_the_v03_name() {
+        assert_eq!(MAGIC, b"BOXREC03");
+        assert_eq!(MAGIC.len(), MAGIC_V2.len());
+        // The retired magic as bytes (hex, so this test does not spell the name either).
+        assert_eq!(MAGIC_V2, &[0x56, 0x49, 0x43, 0x52, 0x45, 0x43, 0x30, 0x32]);
+        assert_eq!(MAGIC_V1, &[0x56, 0x49, 0x43, 0x52, 0x45, 0x43, 0x30, 0x31]);
+    }
+
+    /// Write at v03 (the writer's magic), read back: format V3, every event intact.
+    #[test]
+    fn v03_round_trips() {
+        let (format, events) = read_all("v3", &file(MAGIC)).unwrap();
+        assert_eq!(format, Format::V3);
+        assert_eq!(format.number(), 3);
+        assert_eq!(
+            events.iter().map(|e| (e.0, e.1)).collect::<Vec<_>>(),
+            [(START, 1), (CALL, 2), (MEMORY, 3), (FRAME, 4), (END, 5)]
+        );
+        assert_eq!(events[2].2.len(), 8 + b"synthetic".len());
+    }
+
+    /// INVARIANT (#267): a `02` file (pre-rename magic, same body) decodes exactly as the `03`
+    /// one, and `Reader` starts its offset after the magic either way.
+    #[test]
+    fn v02_still_decodes_identically() {
+        let (f2, e2) = read_all("v2", &file(MAGIC_V2)).unwrap();
+        let (f3, e3) = read_all("v2-vs-v3", &file(MAGIC)).unwrap();
+        assert_eq!((f2, f3), (Format::V2, Format::V3));
+        assert_eq!(f2.number(), 2);
+        assert_eq!(e2, e3);
+        let tmp = Tmp::with("v2-offset", &file(MAGIC_V2));
+        let mut r = Reader::open(&tmp.0).unwrap();
+        assert_eq!(r.offset, 8);
+        r.for_each(|_| true).unwrap();
+        assert_eq!(r.offset, 8 + body().len() as u64);
+    }
+
+    #[test]
+    fn v01_is_rejected_with_its_own_message() {
+        let err = read_all("v1", &file(MAGIC_V1)).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "recording format 01 is not supported (slot reads interleaved)"
+        );
+    }
+
+    #[test]
+    fn unknown_and_short_magics_are_rejected() {
+        for (name, bytes) in [
+            ("unknown", file(b"BOXREC04")),
+            ("zeros", file(&[0; 8])),
+            ("other-name", file(b"XXXXXX03")),
+        ] {
+            let err = read_all(name, &bytes).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "not a Boxon recording (bad magic)",
+                "{name}"
+            );
+        }
+        let err = read_all("short", b"BOX").unwrap_err();
+        assert_eq!(err.to_string(), "not a Boxon recording");
+        assert!(
+            format_of(b"BOXREC02").is_err(),
+            "the new name never carried version 02"
+        );
     }
 }

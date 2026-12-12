@@ -1,10 +1,10 @@
-//! Summary of a capture folder: `vicrec-stat <folder> [--all-ranges]`.
+//! Summary of a capture folder: `boxrec-stat <folder> [--all-ranges]`.
+use boxrec::event::{Entry, Parsed, Reader};
+use boxrec::pipeline;
+use boxrec::regions;
+use boxrec::restore::RangeSet;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use vicrec::event::{Entry, Parsed, Reader};
-use vicrec::pipeline;
-use vicrec::regions;
-use vicrec::restore::RangeSet;
 
 fn mib(b: u64) -> String {
     format!("{:.1} MiB", b as f64 / 1048576.0)
@@ -30,7 +30,7 @@ fn name(n: u16) -> String {
 
 fn main() -> std::io::Result<()> {
     let mut args = std::env::args().skip(1);
-    let folder = PathBuf::from(args.next().expect("usage: vicrec-stat <folder> [--all-ranges]"));
+    let folder = PathBuf::from(args.next().expect("usage: boxrec-stat <folder> [--all-ranges]"));
     let all = args.any(|a| a == "--all-ranges");
     let regs = regions::load(&folder.join("regions.txt")).unwrap_or_default();
 
@@ -77,6 +77,7 @@ fn main() -> std::io::Result<()> {
         }
     };
     let mut r = Reader::open(&folder.join("events.bin"))?;
+    let format = r.format;
     r.for_each(|e| {
         let k = kinds.entry(e.kind).or_default();
         k.0 += 1;
@@ -168,6 +169,7 @@ fn main() -> std::io::Result<()> {
         _ => "?",
     };
     println!("== {} ==", folder.display());
+    println!("events.bin format: {:02}", format.number());
     println!("events by kind (count, payload bytes):");
     for (k, (n, b)) in &kinds {
         println!("  {:<7}{n:>10}  {}", kname(*k), mib(*b));

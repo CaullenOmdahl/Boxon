@@ -5,7 +5,7 @@
 //! was written since the last detiling: the kernel's write watch, or, for views and umem memory,
 //! the guards (64 KiB blocks made read-only, a fault handler that notes the first write). Here the
 //! PE side keeps those guards over the ranges we ask for ([`GUARD_REQUESTS`], fetched through
-//! `OP_LIVE_GUARDS`) and pushes what was written into the event stream (`vicrec::event::WRITTEN`):
+//! `OP_LIVE_GUARDS`) and pushes what was written into the event stream (`boxrec::event::WRITTEN`):
 //! guard faults, the kernel's writes (file reads, DirectStorage into addresses), remappings, and
 //! DirectStorage's writes into physical pages (reported at the pool window's address).
 //!

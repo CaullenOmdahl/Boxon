@@ -1257,7 +1257,7 @@ slot_offset = 20
     }
 
     #[test]
-    fn default_profiles_dir_never_falls_back_to_victory() {
+    fn default_profiles_dir_is_always_the_boxon_path() {
         let win = default_profiles_dir_with(|k| match k {
             "LOCALAPPDATA" => Some(OsString::from(r"C:\Users\Test\AppData\Local")),
             _ => None,

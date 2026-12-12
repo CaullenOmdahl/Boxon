@@ -36,7 +36,7 @@
 //! optionally merges recorded entries from another `source.sqlite`, then pre-compiles every
 //! recorded graphics and compute pipeline into `VkPipelineCache`.
 //!
-//! The store is `VKB_SHADER_STORE` or `~/.local/share/boxon/shader-store` (with legacy read-only fallback).
+//! The store is `VKB_SHADER_STORE` or `~/.local/share/boxon/shader-store`.
 use ash::vk;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -238,8 +238,7 @@ fn seed_game(store: &Path, paths: &[String]) -> Result<(), String> {
     let t0 = std::time::Instant::now();
     let source = shaderstore::source_path(store);
     let mut out = Batch::new(&source, Kind::Source)?;
-    let (legacy_source, _) = legacy_fallbacks(&source, &source, false);
-    let mut known: HashSet<(String, String)> = merged_containers(&source, legacy_source.as_deref())?
+    let mut known: HashSet<(String, String)> = shaderdb::with(&source, Kind::Source, |d| d.containers())?
         .into_iter()
         .map(|(st, h, _)| (st, h))
         .collect();
@@ -288,41 +287,6 @@ fn seed_game(store: &Path, paths: &[String]) -> Result<(), String> {
 /// (vkback-unix), else the store's.
 fn db_base(store: &Path) -> PathBuf {
     std::env::var_os("VKB_LIVE_CACHE").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| shaderstore::db_base(store))
-}
-
-fn legacy_fallbacks(source: &Path, db: &Path, allow_legacy_db: bool) -> (Option<PathBuf>, Option<PathBuf>) {
-    let legacy = shaderstore::legacy_dir();
-    let legacy_source = legacy.as_deref().map(shaderstore::source_path).filter(|p| p.is_file() && *p != source);
-    let legacy_db = if allow_legacy_db && std::env::var_os("VKB_LIVE_CACHE").is_none_or(|v| v.is_empty()) {
-        legacy.as_deref().and_then(|l| db.file_name().map(|f| shaderstore::db_base(l).join(f))).filter(|p| p.is_file() && *p != db)
-    } else {
-        None
-    };
-    (legacy_source, legacy_db)
-}
-
-fn merged_containers(source: &Path, legacy_source: Option<&Path>) -> Result<Vec<(String, String, u32)>, String> {
-    let mut out = Vec::new();
-    if let Some(leg) = legacy_source.filter(|p| p.is_file())
-        && let Ok(c) = shaderdb::with_readonly(leg, Kind::Source, |d| d.containers()) {
-            out.extend(c);
-        }
-    if source.is_file() || legacy_source.is_none() {
-        out.extend(shaderdb::with(source, Kind::Source, |d| d.containers())?);
-    }
-    Ok(out)
-}
-
-fn merged_states(source: &Path, legacy_source: Option<&Path>) -> Result<HashMap<String, Vec<u8>>, String> {
-    let mut out = HashMap::new();
-    if let Some(leg) = legacy_source.filter(|p| p.is_file())
-        && let Ok(st) = shaderdb::with_readonly(leg, Kind::Source, |d| d.states()) {
-            out.extend(st);
-        }
-    if source.is_file() || legacy_source.is_none() {
-        out.extend(shaderdb::with(source, Kind::Source, |d| d.states())?);
-    }
-    Ok(out)
 }
 
 fn parse_keep(value: Option<&String>) -> Result<usize, String> {
@@ -388,10 +352,8 @@ fn warm(store: &Path, keep: Option<usize>) -> Result<(), String> {
     vkback::config_overlay::init_once();
     let (db, translate_dir, probe) = resolve_tr_db(store, None)?;
     let source = shaderstore::source_path(store);
-    let (legacy_source, legacy_db) = legacy_fallbacks(&source, &db, true);
     let tools = Tools::offline(Containers::Store(Some(source.clone())), db.clone(), translate_dir, probe)
-        .with_derivatives(vkback::shader::selected_gpu_derivatives())
-        .with_legacy(legacy_source.clone(), legacy_db);
+        .with_derivatives(vkback::shader::selected_gpu_derivatives());
     let missing = tools.missing();
     if !missing.is_empty() {
         return Err(format!("warm: {}", missing.join("; ")));
@@ -399,7 +361,7 @@ fn warm(store: &Path, keep: Option<usize>) -> Result<(), String> {
     let swept = tools.sweep_scratch();
     let wanted = shaderstore::wanted_shaders(&source)?;
     let recorded = shaderstore::entries(&source)?.len();
-    let containers = merged_containers(&source, legacy_source.as_deref())?;
+    let containers = shaderdb::with(&source, Kind::Source, |d| d.containers())?;
     tools.mem.containers_known(containers.iter().map(|(st, h, _)| format!("{st}-{h}")));
     let mut all_wanted: BTreeSet<(String, String)> = wanted.into_iter().collect();
     for (st, h, _) in &containers {
@@ -821,12 +783,10 @@ fn bake_compute(store: &Path, raw_args: &[String]) -> Result<(), String> {
     let args = parse_bake_args(raw_args, false)?;
     let (db, translate_dir, probe) = resolve_tr_db(store, args.db.as_deref())?;
     let source = shaderstore::source_path(store);
-    let (legacy_source, legacy_db) = legacy_fallbacks(&source, &db, args.db.is_none());
     let tools = Tools::offline(Containers::Store(Some(source.clone())), db.clone(), translate_dir, probe)
-        .with_derivatives(vkback::shader::selected_gpu_derivatives())
-        .with_legacy(legacy_source.clone(), legacy_db);
+        .with_derivatives(vkback::shader::selected_gpu_derivatives());
     tools.preload()?;
-    let mut hashes: Vec<String> = merged_containers(&source, legacy_source.as_deref())?
+    let mut hashes: Vec<String> = shaderdb::with(&source, Kind::Source, |d| d.containers())?
         .into_iter()
         .filter(|(st, _, _)| st == "compute")
         .map(|(_, h, _)| h)
@@ -927,16 +887,14 @@ fn bake_pipelines(store: &Path, raw_args: &[String]) -> Result<(), String> {
     }
     let (db, translate_dir, probe) = resolve_tr_db(store, args.db.as_deref())?;
     let source = shaderstore::source_path(store);
-    let (legacy_source, legacy_db) = legacy_fallbacks(&source, &db, args.db.is_none());
     let tools = Tools::offline(Containers::Store(Some(source.clone())), db, translate_dir, probe)
-        .with_derivatives(vkback::shader::selected_gpu_derivatives())
-        .with_legacy(legacy_source.clone(), legacy_db);
+        .with_derivatives(vkback::shader::selected_gpu_derivatives());
     tools.preload()?;
     let mut entries = shaderstore::entries(&source)?;
     if let Some(limit) = args.limit {
         entries.truncate(limit);
     }
-    let state_map = merged_states(&source, legacy_source.as_deref())?;
+    let state_map: HashMap<String, Vec<u8>> = shaderdb::with(&source, Kind::Source, |d| d.states())?.into_iter().collect();
     let bd = BakeDevice::open()?;
     let gpl = vkback::gpl::enabled(bd.dev.gpl_fast).then(vkback::gpl::GplCache::default);
     let pcache_path = bd.pcache_path.clone();

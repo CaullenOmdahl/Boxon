@@ -1,6 +1,6 @@
 //! Runs against the real capture when present (read-only).
+use boxrec::event::{self, Parsed, Reader};
 use std::path::PathBuf;
-use vicrec::event::{self, Parsed, Reader};
 
 fn folder() -> Option<PathBuf> {
     let p = PathBuf::from(std::env::var_os("HOME")?).join(".local/share/boxon/captures/rec5-v2");
@@ -39,7 +39,7 @@ fn counts_match_the_route_note() {
 #[test]
 fn restore_small_pieces() {
     let Some(f) = folder() else { return };
-    let mut m = vicrec::memfile::MemReader::open(&f.join("memory.bin")).unwrap();
+    let mut m = boxrec::memfile::MemReader::open(&f.join("memory.bin")).unwrap();
     let mut b = Vec::new();
     let mut n = 0;
     while let Some(at) = m.next_block(&mut b).unwrap() {

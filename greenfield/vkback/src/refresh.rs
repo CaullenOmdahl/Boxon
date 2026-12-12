@@ -29,7 +29,7 @@ impl VulkanBackend {
         }
     }
 
-    /// Live: the PE side reports title memory written (`vicrec::event::WRITTEN`): the watched
+    /// Live: the PE side reports title memory written (`boxrec::event::WRITTEN`): the watched
     /// textures there are dirty and are filled again at the next [`Self::refresh_dirty`].
     pub fn title_written(&mut self, ranges: &[(u64, u64)]) {
         self.gap_reports(ranges);

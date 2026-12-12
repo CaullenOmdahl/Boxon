@@ -1,7 +1,7 @@
 # Direct Vulkan Host Backend (`BOXON_BACKEND=vulkan`)
 
 > **Status:** Active Default Backend (`main`)  
-> **Scope:** `crates/boxon-gpu-vk`, `crates/boxon-gpu`, `crates/boxon-hle`, `crates/boxon-shader`, `greenfield/` (`vkback`, `umem`, `vkshader`, `frame`, `vicrec`, `wine/vkback-unix`)
+> **Scope:** `crates/boxon-gpu-vk`, `crates/boxon-gpu`, `crates/boxon-hle`, `crates/boxon-shader`, `greenfield/` (`vkback`, `umem`, `vkshader`, `frame`, `boxrec`, `wine/vkback-unix`)
 
 ## 1. Objective
 

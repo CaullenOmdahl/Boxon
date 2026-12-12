@@ -1,13 +1,13 @@
-//! `vicrec-shaders <folder> <outdir>`: writes every distinct shader
+//! `boxrec-shaders <folder> <outdir>`: writes every distinct shader
 //! container of the capture as `<stage>-<hash>.bin` (BLAKE3, 16 bytes hex)
 //! plus `index.tsv`: hash, stage, bytes, creations, pipelines using it in
 //! the window (SetPipeline calls), first use (sequence number, present
 //! number, 1-based; presents counted from the window's start).
+use boxrec::event::{Entry, Parsed, Reader};
+use boxrec::pipeline;
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::path::PathBuf;
-use vicrec::event::{Entry, Parsed, Reader};
-use vicrec::pipeline;
 
 #[derive(Default)]
 struct Info {
@@ -23,8 +23,8 @@ struct Info {
 
 fn main() -> std::io::Result<()> {
     let mut a = std::env::args().skip(1);
-    let folder = PathBuf::from(a.next().expect("usage: vicrec-shaders <folder> <outdir>"));
-    let out = PathBuf::from(a.next().expect("usage: vicrec-shaders <folder> <outdir>"));
+    let folder = PathBuf::from(a.next().expect("usage: boxrec-shaders <folder> <outdir>"));
+    let out = PathBuf::from(a.next().expect("usage: boxrec-shaders <folder> <outdir>"));
     std::fs::create_dir_all(&out)?;
     let mut shaders: BTreeMap<String, Info> = BTreeMap::new();
     // Pipeline object -> (stage hashes), as created (an address is reused

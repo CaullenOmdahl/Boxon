@@ -31,7 +31,6 @@ impl CacheKey {
 #[derive(Debug, Clone)]
 pub struct Cache {
     root: PathBuf,
-    fallback_root: Option<PathBuf>,
 }
 
 impl Cache {
@@ -40,11 +39,7 @@ impl Cache {
         let root = root.into();
         boxon_core::ensure_outside_repo(&root)?;
         std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
-        let fallback_root = infer_legacy_cache_root(&root);
-        Ok(Cache {
-            root,
-            fallback_root,
-        })
+        Ok(Cache { root })
     }
 
     pub fn path_for(&self, key: &CacheKey) -> PathBuf {
@@ -58,19 +53,6 @@ impl Cache {
         if path.is_file() {
             tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache hit");
             return Ok(path);
-        }
-        if let Some(fallback) = self
-            .fallback_root
-            .as_ref()
-            .map(|r| path_under(r, &key))
-            .filter(|p| p.is_file())
-        {
-            tracing::trace!(
-                converter = converter.id(),
-                key = %key.to_hex(),
-                "cache hit (legacy fallback)"
-            );
-            return Ok(fallback);
         }
         let output = converter
             .convert(input)
@@ -109,25 +91,6 @@ impl Cache {
 fn path_under(root: &Path, key: &CacheKey) -> PathBuf {
     let hex = key.to_hex();
     root.join(&hex[..2]).join(&hex[2..])
-}
-
-fn infer_legacy_cache_root(root: &Path) -> Option<PathBuf> {
-    const LEGACY: &str = "victory";
-    let raw = root.to_str()?.trim_end_matches(['/', '\\']);
-    for suffix in ["/Boxon/cache", "/boxon/cache"] {
-        if raw.len() >= suffix.len() {
-            let split = raw.len() - suffix.len();
-            let tail = &raw[split..];
-            if tail.replace('\\', "/") == suffix {
-                let prefix = &raw[..split];
-                let sep1 = if tail.starts_with('\\') { '\\' } else { '/' };
-                let sep2 = if tail[1..].contains('\\') { '\\' } else { '/' };
-                let candidate = PathBuf::from(format!("{prefix}{sep1}{LEGACY}{sep2}cache"));
-                return candidate.is_dir().then_some(candidate);
-            }
-        }
-    }
-    None
 }
 
 fn tempfile_in(dir: &Path) -> PathBuf {
@@ -243,39 +206,31 @@ mod tests {
     }
 
     #[test]
-    fn read_only_legacy_fallback_hits_while_new_writes_target_boxon_cache() {
+    fn open_never_reads_a_sibling_legacy_cache() {
+        // INVARIANT (#267): a cache only ever reads and writes its own root; a
+        // sibling `<name>/cache` directory next to `boxon/cache` is never consulted.
         let _guard = one_at_a_time();
         let tmp = tempfile::tempdir().unwrap();
-        let legacy_root = tmp.path().join("victory").join("cache");
-        let legacy_cache = Cache::open(&legacy_root).unwrap();
+        let sibling_root = tmp.path().join("legacy-name").join("cache");
+        let sibling = Cache::open(&sibling_root).unwrap();
         let seed_conv = Upper {
             version: 1,
             runs: AtomicUsize::new(0),
         };
-        let seeded_path = legacy_cache.get_or_convert(&seed_conv, b"abc").unwrap();
+        sibling.get_or_convert(&seed_conv, b"abc").unwrap();
         assert_eq!(seed_conv.runs.load(Ordering::Relaxed), 1);
 
         for boxon_name in ["boxon", "Boxon"] {
             let boxon_root = tmp.path().join(boxon_name).join("cache");
             let boxon_cache = Cache::open(&boxon_root).unwrap();
-            let hit_conv = Upper {
+            let conv = Upper {
                 version: 1,
                 runs: AtomicUsize::new(0),
             };
-            let hit_key = CacheKey::new(&hit_conv, b"abc");
-            let hit_path = boxon_cache.get_or_convert(&hit_conv, b"abc").unwrap();
-            assert_eq!(hit_path, seeded_path);
-            assert_eq!(hit_conv.runs.load(Ordering::Relaxed), 0);
-            assert!(!boxon_cache.path_for(&hit_key).exists());
-
-            let fresh_input = format!("fresh-{boxon_name}");
-            let new_path = boxon_cache
-                .get_or_convert(&hit_conv, fresh_input.as_bytes())
-                .unwrap();
-            assert_eq!(hit_conv.runs.load(Ordering::Relaxed), 1);
-            assert!(new_path.starts_with(&boxon_root));
-            assert!(new_path.is_file());
-            assert!(!legacy_cache.path_for(&CacheKey::new(&hit_conv, fresh_input.as_bytes())).exists());
+            let path = boxon_cache.get_or_convert(&conv, b"abc").unwrap();
+            assert_eq!(conv.runs.load(Ordering::Relaxed), 1);
+            assert!(path.starts_with(&boxon_root));
+            assert!(path.is_file());
         }
     }
 }
