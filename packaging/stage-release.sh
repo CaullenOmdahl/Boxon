@@ -8,7 +8,7 @@
 # Targets:
 #   usr/bin/{boxon,boxon-gui,boxon-bench,boxon-save-tool}          native Linux (cargo --release)
 #   usr/lib/boxon/boxon-release.exe                                  Windows guest runtime (xwin)
-#   usr/lib/boxon/{libvkback_unix.so,vk-store,translate-dir,rect-gs} tools/build-boxon-vulkan.sh
+#   usr/lib/boxon/{libvkback_unix.so,libboxon_input_unix.so,vk-store,translate-dir,rect-gs} tools/build-boxon-vulkan.sh
 #   windows/boxon-windows-x86_64.exe, windows/boxon-gui-windows-x86_64.exe  Windows (xwin)
 # The Wine builtin stub (usr/lib/boxon/wine/...) is made by build-release-packages.sh.
 set -euo pipefail
@@ -50,7 +50,7 @@ install -Dm755 "$WIN/boxon-gui.exe" "$STAGE/windows/boxon-gui-windows-x86_64.exe
 
 echo "==> guest runtime + vkback (build-boxon-vulkan.sh, release profile)"
 BOXON_BIN_DIR="$RUNTIME_BIN" CARGO_TARGET_ROOT="$TARGET_ROOT/runtime" ./tools/build-boxon-vulkan.sh
-for b in boxon-release.exe libvkback_unix.so vk-store translate-dir rect-gs; do
+for b in boxon-release.exe libvkback_unix.so libboxon_input_unix.so vk-store translate-dir rect-gs; do
   install -Dm755 "$RUNTIME_BIN/$b" "$STAGE/usr/lib/boxon/$b"
 done
 

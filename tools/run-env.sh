@@ -148,4 +148,8 @@ boxon_export_env() {
   export BOXON_VKBACK="2"
   export UMEM_LAZY_UNBIND="0"
   export BOXON_UMEM_SO="$BIN_DIR/libvkback_unix.so"
+  # #296: the SDL3 input library and the backend choice, as the launcher exports them (Rule 10).
+  # `auto` uses the library under Wine when it and SDL3 load, else Wine's HID path.
+  export BOXON_INPUT_SO="$BIN_DIR/libboxon_input_unix.so"
+  export BOXON_INPUT_BACKEND="${BOXON_INPUT_BACKEND:-auto}"
 }

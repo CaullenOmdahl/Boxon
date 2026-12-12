@@ -17,14 +17,15 @@ while [ "$#" -gt 0 ]; do
         --vkback-only) MODE="vkback"; shift ;;
         --boxon-only) MODE="boxon"; shift ;;
         --shader-only) MODE="shader"; shift ;;
+        --input-only) MODE="input"; shift ;;
         --fast) FAST=1; shift ;;
         -h|--help)
-            echo "Usage: $0 [--vkback-only | --boxon-only | --shader-only] [--fast]"
+            echo "Usage: $0 [--vkback-only | --boxon-only | --shader-only | --input-only] [--fast]"
             exit 0
             ;;
         *)
             echo "Unknown option: $1" >&2
-            echo "Usage: $0 [--vkback-only | --boxon-only | --shader-only] [--fast]" >&2
+            echo "Usage: $0 [--vkback-only | --boxon-only | --shader-only | --input-only] [--fast]" >&2
             exit 2
             ;;
     esac
@@ -66,6 +67,21 @@ if [ "$MODE" = "all" ] || [ "$MODE" = "vkback" ]; then
         cd "$REPO_ROOT"
         CARGO_TARGET_DIR="$TARGET_WINE" cargo build --profile "$WINE_PROFILE" -p vkback-unix
         install_bin "$TARGET_WINE/$WINE_PROFILE/libvkback_unix.so" "$BIN_DIR/libvkback_unix.so"
+    )
+fi
+
+# The SDL3 input library (#296): a Wine unix library like libvkback_unix.so, built in its own
+# cargo invocation. SDL3 itself is loaded at run time (libSDL3.so.0); nothing is linked or vendored.
+if [ "$MODE" = "all" ] || [ "$MODE" = "input" ]; then
+    WINE_PROFILE="release"
+    if [ "$FAST" -eq 1 ]; then
+        WINE_PROFILE="fast"
+    fi
+    echo "==> Building libboxon_input_unix.so ($WINE_PROFILE profile) -> $BIN_DIR"
+    (
+        cd "$REPO_ROOT"
+        CARGO_TARGET_DIR="$TARGET_WINE" cargo build --profile "$WINE_PROFILE" -p input-unix
+        install_bin "$TARGET_WINE/$WINE_PROFILE/libboxon_input_unix.so" "$BIN_DIR/libboxon_input_unix.so"
     )
 fi
 

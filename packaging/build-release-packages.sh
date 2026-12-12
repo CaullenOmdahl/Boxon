@@ -13,21 +13,29 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 mkdir -p "$OUT_DIR"
 
-# 0. Ensure Wine builtin stub DLL (`boxon_vkback.dll`) + unix symlink are staged for
-#    universal `MemoryWineLoadUnixLib` (class 1000) fallback on Wine 8/9/10 & Steam/UMU Proton.
-WINE_STUB_DLL="$STAGE_DIR/usr/lib/boxon/wine/x86_64-windows/boxon_vkback.dll"
-WINE_STUB_UNIX="$STAGE_DIR/usr/lib/boxon/wine/x86_64-unix/boxon_vkback.so"
-mkdir -p "$(dirname "$WINE_STUB_DLL")" "$(dirname "$WINE_STUB_UNIX")"
-if [[ ! -f "$WINE_STUB_DLL" ]]; then
-  STUB_TMP="$(mktemp -d)"
-  cp "$SCRIPT_DIR/wine/boxon_vkback.spec.in" "$STUB_TMP/boxon_vkback.spec"
-  winegcc -shared -b x86_64-windows -mno-cygwin \
-    "$SCRIPT_DIR/wine/boxon_vkback.c" "$STUB_TMP/boxon_vkback.spec" \
-    -o "$WINE_STUB_DLL"
-  winebuild --builtin "$WINE_STUB_DLL"
-  rm -rf "$STUB_TMP"
-fi
-ln -sfn "../../libvkback_unix.so" "$WINE_STUB_UNIX"
+# 0. Ensure the Wine builtin stub DLLs + unix symlinks are staged for universal
+#    `MemoryWineLoadUnixLib` (class 1000) fallback on Wine 8/9/10 & Steam/UMU Proton:
+#    `boxon_vkback.dll` -> `libvkback_unix.so` and (#296) `boxon_input.dll` ->
+#    `libboxon_input_unix.so`. Both stubs are the same empty DllMain under their own name.
+stage_wine_stub() {
+  local name="$1" unix_lib="$2"
+  local dll="$STAGE_DIR/usr/lib/boxon/wine/x86_64-windows/$name.dll"
+  local unix="$STAGE_DIR/usr/lib/boxon/wine/x86_64-unix/$name.so"
+  mkdir -p "$(dirname "$dll")" "$(dirname "$unix")"
+  if [[ ! -f "$dll" ]]; then
+    local tmp
+    tmp="$(mktemp -d)"
+    cp "$SCRIPT_DIR/wine/boxon_vkback.spec.in" "$tmp/$name.spec"
+    winegcc -shared -b x86_64-windows -mno-cygwin \
+      "$SCRIPT_DIR/wine/boxon_vkback.c" "$tmp/$name.spec" \
+      -o "$dll"
+    winebuild --builtin "$dll"
+    rm -rf "$tmp"
+  fi
+  ln -sfn "../../$unix_lib" "$unix"
+}
+stage_wine_stub boxon_vkback libvkback_unix.so
+stage_wine_stub boxon_input libboxon_input_unix.so
 
 # 1. Portable Linux tarball
 TAR_ROOT="$(mktemp -d)"
