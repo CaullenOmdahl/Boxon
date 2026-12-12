@@ -287,8 +287,11 @@ impl Live {
         let Some((img, w, h, fmt)) = self.be.image_of(src) else { return };
         // A UI plane named by the decoded parameters that is not a known image falls back to the
         // old choice (the parameters are a hypothesis until confirmed, U-TBD(#216)).
-        let over = over_id.and_then(|id| self.be.image_of(id)).or_else(|| planes::choose(resources, &hinted, self.present_hint, plane_params, false).and_then(|(_, o)| o).and_then(|id| self.be.image_of(id)));
-        let (plane_descs, refused) = planes::descs(plane_params, (w, h), over.map(|(_, ow, oh, _)| (ow, oh)), use_params);
+        let image = |id: u64| Some((id, self.be.image_of(id)?));
+        let over = over_id.and_then(image).or_else(|| planes::choose(resources, &hinted, self.present_hint, plane_params, false).and_then(|(_, o)| o).and_then(image));
+        // INVARIANT (#216): plane 1's parameters apply only to the image that plane names (`planes::descs`).
+        let (plane_descs, refused) = planes::descs(plane_params, (w, h), over.map(|(id, (_, ow, oh, _))| (id, ow, oh)), use_params);
+        let over = over.map(|(_, o)| o);
         if let Some(line) = self.plane_probe.note(plane_params, use_params, &refused) {
             (self.log)(&line);
         }
