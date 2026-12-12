@@ -1078,16 +1078,26 @@ function renderSettings() {
 
 // ---- Keyboard bindings (#274) --------------------------------------------------------------
 // Bindings are physical keys (scancodes): the stand-in gamepad's WASD cluster is the same
-// positions on AZERTY and QWERTZ. The layout only picks the keycap labels. Capturing a key sends
-// `KeyboardEvent.code` (a position); the backend (`keys.rs`) stores the scancode.
+// positions on AZERTY and QWERTZ. The layout setting picks the keycap labels and which keys the
+// *mnemonic* defaults (X, Y, left trigger) use; positional defaults and anything rebound never
+// move. Capturing a key sends `KeyboardEvent.code` (a position); the backend (`keys.rs`) stores
+// the scancode. For `auto` the backend detects the layout from the probe below.
 
-function detectedKeyLayout() {
+// The five positions that tell QWERTY, AZERTY and QWERTZ apart, as the host labels them.
+function hostProbe() {
   const m = state.keys.layoutMap;
   if (!m) return null;
-  if (m.get("KeyQ") === "a") return "AZERTY";
-  if (m.get("KeyY") === "z") return "QWERTZ";
-  if (m.get("KeyQ") === "q") return "QWERTY";
-  return null;
+  const probe = {};
+  for (const code of ["KeyQ", "KeyW", "KeyY", "KeyA", "KeyZ"]) {
+    const v = m.get(code);
+    if (typeof v === "string") probe[code] = v;
+  }
+  return probe;
+}
+
+function detectedKeyLayout() {
+  const d = state.keys.view?.detected;
+  return d ? d.toUpperCase() : null;
 }
 
 function keyLabel(k) {
@@ -1104,6 +1114,7 @@ async function refreshKeyView() {
     state.keys.view = await invoke("key_bindings_view", {
       overrides: state.config.key_bindings || {},
       layout: state.config.key_layout || "auto",
+      host: hostProbe(),
     });
   } catch (e) {
     state.keys.failed = true; // do not retry on every render
@@ -1121,24 +1132,33 @@ function renderKeyboardPanel() {
   const detected = detectedKeyLayout();
   const cap = state.keys.capture;
   const conflict = state.keys.conflict;
+  const moved = kv?.moved_defaults || [];
+  const movedSummary = !kv
+    ? ""
+    : moved.length
+      ? `<p class="muted" style="margin:10px 0 0;font-size:12.5px;"><b>${esc((kv.effective_layout || "").toUpperCase())}</b> moves ${moved.length} default${moved.length === 1 ? "" : "s"} to the key with the same letter: ${moved.map((m) => `<b>${esc(m)}</b>`).join(", ")} (marked below). Keys you rebound stay where you put them.</p>`
+      : `<p class="muted" style="margin:10px 0 0;font-size:12.5px;">No default moves on <b>${esc((kv.effective_layout || "").toUpperCase())}</b>: every default is on the same physical key as on QWERTY; only the labels differ.</p>`;
   const header = `
     <div class="panel-title">Keyboard (no gamepad)</div>
     <p class="muted" style="margin:0 0 12px;font-size:12.5px;">
       Without a gamepad, the keyboard drives a stand-in pad. Keys are bound by <b>physical position</b>, so the
-      WASD cluster is the same keys on AZERTY and QWERTZ. The layout below only changes the key labels.
+      movement keys (WASD / IJKL, the arrows) stay on the same keys on AZERTY and QWERTZ, and so does anything
+      you rebind. The layout decides which keys the defaults named after a letter use (X, Y and the left
+      trigger follow the key labelled with their letter) and how keys are labelled.
       Changes apply the next time a game starts. F1-F12 are reserved for the overlay.
     </p>
     <div class="form-grid">
-      <div class="form-label">Layout labels</div>
+      <div class="form-label">Keyboard layout</div>
       <div class="form-row">
         <div class="segmented">
           ${["auto", "qwerty", "azerty", "qwertz"]
             .map((l) => `<button class="seg-btn ${layout === l ? "active" : ""}" data-key-layout="${l}" type="button">${l === "auto" ? "Auto" : l.toUpperCase()}</button>`)
             .join("")}
         </div>
-        <span class="muted" style="font-size:12px;">${layout === "auto" ? (detected ? `Detected: ${detected}` : "Host labels when available, else QWERTY") : "Explicit layout"}</span>
+        <span class="muted" style="font-size:12px;">${layout === "auto" ? (detected ? `Detected: ${detected}` : "Not detected: QWERTY defaults and host labels") : "Explicit layout"}</span>
       </div>
-    </div>`;
+    </div>
+    ${movedSummary}`;
   if (!kv) return `<div class="panel">${header}<div class="muted" style="margin-top:12px;">${state.keys.failed ? "Key bindings could not be loaded." : "Loading key bindings..."}</div></div>`;
 
   const banner = conflict
@@ -1171,8 +1191,11 @@ function renderKeyboardPanel() {
         ? `<button class="kbd-btn ${addWaiting ? "key-waiting" : ""}" data-key-slot="${a.id}:${a.keys.length}" type="button">${addWaiting ? "Press a key..." : a.keys.length === 0 ? "Unbound: set key" : "+ key"}</button>`
         : "";
       const warn = a.conflicts_with.length ? `<span class="muted" style="color:var(--fault);font-size:12px;">Shares a key with ${esc(a.conflicts_with.join(", "))}</span>` : "";
-      const reset = a.is_default ? "" : `<button class="btn btn-sm" data-key-reset="${a.id}" type="button">Reset</button>`;
-      return `${groupHead}<div class="key-row"><div class="key-action">${esc(a.label)}</div><div class="key-slots">${keys}${add}${warn}</div><div>${reset}</div></div>`;
+      const reset = a.is_default ? "" : `<button class="btn btn-sm" data-key-reset="${a.id}" type="button" title="Back to the default key on this layout">Reset</button>`;
+      const movedNote = a.default_moved
+        ? `<span class="muted key-moved" style="font-size:12px;" title="This default follows the key labelled with its letter">default moved from ${esc(a.moved_from.map(keyLabel).join(" + "))}</span>`
+        : "";
+      return `${groupHead}<div class="key-row"><div class="key-action">${esc(a.label)}</div><div class="key-slots">${keys}${add}${movedNote}${warn}</div><div>${reset}</div></div>`;
     })
     .join("");
   return `
@@ -1195,6 +1218,7 @@ async function applyKeyEdit(op) {
     r = await invoke("key_bindings_edit", {
       overrides: state.config.key_bindings || {},
       layout: state.config.key_layout || "auto",
+      host: hostProbe(),
       op,
     });
   } catch (e) {
@@ -2664,6 +2688,9 @@ function setupGlobalEvents() {
   });
   navigator.keyboard?.getLayoutMap?.().then((m) => {
     state.keys.layoutMap = m;
+    // `auto` follows the host's layout, which the backend only learns from the probe.
+    state.keys.view = null;
+    state.keys.failed = false;
     if (state.view === "settings") render();
   }).catch(() => {});
   document.getElementById("win-min")?.addEventListener("click", () => appWindow?.minimize());
