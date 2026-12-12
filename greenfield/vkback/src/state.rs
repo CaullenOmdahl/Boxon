@@ -236,6 +236,8 @@ pub struct PipelineState {
     pub(crate) clamp_rep: Option<dev::Buf>,
     pub(crate) clamp_tags: clampreport::Tags,
     pub(crate) flat_past: Option<dev::Buf>,
+    pub(crate) flat_bda: Option<dev::Buf>,
+    pub(crate) flat_bda_null: Option<vk::Buffer>,
     pub(crate) flat_past_seen: u32,
     pub(crate) flat_past_counts: Vec<u32>,
     pub(crate) detile: (vk::Pipeline, vk::PipelineLayout),

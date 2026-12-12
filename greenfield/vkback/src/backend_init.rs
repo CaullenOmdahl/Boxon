@@ -258,6 +258,8 @@ impl VulkanBackend {
                     clamp_rep: None,
                     clamp_tags: clampreport::Tags::default(),
                     flat_past: None,
+                    flat_bda: None,
+                    flat_bda_null: None,
                     flat_past_seen: 0,
                     flat_past_counts: Vec::new(),
                     detile: (vk::Pipeline::null(), vk::PipelineLayout::null()),
