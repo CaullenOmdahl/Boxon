@@ -275,12 +275,9 @@ impl Memory {
             let order = binds::Order::new(&device)?;
             let mp = instance.get_physical_device_memory_properties(pdev);
             type F = vk::MemoryPropertyFlags;
-            let find = |want: F, not: F| (0..mp.memory_type_count).find(|&i| {
-                let f = mp.memory_types[i as usize].property_flags;
-                f.contains(want) && !f.intersects(not)
-            });
+            let find = |want: F, not: F| crate::gpusel::find_memory_type(&mp, want, not);
             let types = [
-                find(F::DEVICE_LOCAL | F::HOST_VISIBLE | F::HOST_COHERENT, F::HOST_CACHED),
+                crate::gpusel::vram_kind_type(&mp),
                 find(F::HOST_VISIBLE | F::HOST_COHERENT | F::HOST_CACHED, F::DEVICE_LOCAL),
                 find(F::HOST_VISIBLE | F::HOST_COHERENT, F::DEVICE_LOCAL | F::HOST_CACHED),
             ];
@@ -445,6 +442,23 @@ impl Memory {
     pub fn local_heap_budget(&self) -> Option<(u32, Budget)> {
         let (mp, bud) = self.memory_props_and_budget();
         crate::gpusel::local_heap_budget(&mp, self.has_budget.then_some(&bud))
+    }
+
+    /// The budget of the heap the physical VRAM line reads (vkback `residency::over_line`,
+    /// `device_local_pressure`, `vram_has_safety_floor`): the largest `DEVICE_LOCAL` heap
+    /// ([`Self::local_heap_budget`]), falling back to `Kind::Vram`'s heap only on a device without
+    /// one (`gpusel::physical_line_budget`). `held`/`used` are `0`.
+    ///
+    /// INVARIANT (#272): the same heap the `auto` streaming budget is sized from and the one the
+    /// arena places streamed textures in; not `budget(Kind::Vram)`, a ~256 MiB BAR heap on cards
+    /// without resizable BAR. On a ReBAR card both are one heap and the numbers are equal.
+    pub fn physical_line_budget(&self) -> Budget {
+        let (mp, bud) = self.memory_props_and_budget();
+        crate::gpusel::physical_line_budget(
+            &mp,
+            self.has_budget.then_some(&bud),
+            self.heaps[Kind::Vram.index()],
+        )
     }
 
     /// One `vkGetPhysicalDeviceMemoryProperties2` (with `VK_EXT_memory_budget` chained; its output

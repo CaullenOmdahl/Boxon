@@ -5,9 +5,17 @@
 //! `streaming_budget_mb` reaches this module only through `streambudget::resolve` (#272): `over_line`
 //! takes the resolved cap on streamed bytes and `let_go_idle` the resolved pool floor of the idle
 //! soft cap, both derived from the cached budget of the device's largest `DEVICE_LOCAL` heap
-//! (`umem::Memory::local_heap_budget`, the heap streamed textures are placed in), while the
-//! physical line and the pressure checks keep reading `umem::Kind::Vram`'s heap (renderer and
-//! descriptor threads; no locks beyond the 50 ms budget caches).
+//! (`umem::Memory::local_heap_budget`, the heap streamed textures are placed in).
+//!
+//! INVARIANT (#272): the physical line (`compute_over_line`), `vram_high_pressure` and
+//! `vram_has_safety_floor` read that same heap's budget and `VK_EXT_memory_budget` usage
+//! (`umem::Memory::physical_line_budget`, cached once in `cached_line_budget`), never
+//! `umem::Kind::Vram`'s heap alone: without resizable BAR that is a ~256 MiB CPU-visible heap the
+//! streamed textures, render targets and arena blocks are not in, so the line would measure BAR
+//! pressure and the streaming cap would be sized against a different heap than the one the line
+//! guards. On ReBAR and UMA devices (one device-local heap) both are the same heap. Only a device
+//! with no device-local heap falls back to `Kind::Vram`'s, as before. Renderer and descriptor
+//! threads; no locks beyond the 50 ms budget caches.
 
 use crate::{img_bytes, residency, VulkanBackend};
 use ash::vk;
@@ -63,27 +71,25 @@ pub(crate) fn compute_over_line(
 
 /// Applies the user's `streaming_budget_mb` cap against streamed (non-target) texture bytes rather
 /// than total device-local VRAM, returning `(effective_over_vram, effective_budget)`. The cap is
-/// bounded by `streaming_heap_budget`, the budget of the heap streamed textures live in.
+/// bounded by `phys_budget`, the budget of the heap streamed textures live in.
 ///
-/// INVARIANT (#272): `streaming_heap_budget` is the largest `DEVICE_LOCAL` heap's budget
-/// (`umem::Memory::local_heap_budget`), not `phys_budget` (`Kind::Vram`'s heap). Streamed textures
-/// are arena images placed in `Dev::find_mem(bits, DEVICE_LOCAL)`, the first device-local type,
-/// which is that large heap on RADV and the NVIDIA driver; without resizable BAR `Kind::Vram` is a
-/// ~256 MiB BAR heap, and bounding by it would clamp every cap (and the no-extension `auto` cap)
-/// to 256 MiB of textures that are not even in that heap. On a ReBAR card both are one heap and
-/// the result is unchanged. `phys_ov` and `phys_budget` (the physical line) are untouched.
+/// INVARIANT (#272): `phys_budget` is the physical line's heap, which is the largest `DEVICE_LOCAL`
+/// heap (`umem::Memory::physical_line_budget`), the heap streamed textures are placed in (arena
+/// images in `Dev::find_mem(bits, DEVICE_LOCAL)`) and the one `streambudget::resolve` sized the cap
+/// from, so a cap is never bounded by (or compared with) a different heap than the line guards.
+/// It is not `Kind::Vram`'s heap: without resizable BAR that is a ~256 MiB BAR heap, and bounding
+/// by it would clamp every cap (and the no-extension `auto` cap) to 256 MiB.
 #[inline]
 pub(crate) fn apply_streaming_budget(
     phys_ov: i64,
     phys_budget: u64,
     streamed_bytes: u64,
     streaming_cap_bytes: u64,
-    streaming_heap_budget: u64,
 ) -> (i64, u64) {
     if streaming_cap_bytes == 0 {
         return (phys_ov, phys_budget);
     }
-    let cap = streaming_heap_budget.min(streaming_cap_bytes);
+    let cap = phys_budget.min(streaming_cap_bytes);
     let streamed_ov = streamed_bytes as i64 - cap as i64;
     if streamed_ov > phys_ov {
         (streamed_ov, cap)
@@ -114,9 +120,19 @@ pub(crate) fn arena_streamed_cap_bytes_for(vram_budget: u64, high_pressure: bool
 
 /// Returns true when physical device-local VRAM usage exceeds 85% of budget or
 /// headroom drops below 1.5 GiB (#163).
+///
+/// INVARIANT (#272): `used`/`budget` are the physical line's heap (the largest `DEVICE_LOCAL`
+/// heap, `Memory::physical_line_budget`), the heap the streaming budget is sized from.
 #[inline]
 pub(crate) fn vram_high_pressure(used: u64, budget: u64) -> bool {
     budget > 0 && (used.saturating_mul(100) >= budget.saturating_mul(85) || budget.saturating_sub(used) < (1536 << 20))
+}
+
+/// `true` when `usage` stays at least 512 MiB below `budget`, or the heap reports no budget (`0`).
+/// Pure body of `VulkanBackend::vram_has_safety_floor`.
+#[inline]
+pub(crate) fn has_safety_floor(usage: u64, budget: u64) -> bool {
+    budget == 0 || usage.saturating_add(512 << 20) < budget
 }
 
 /// #150: Cached host available RAM probe (250 ms TTL, zero per-draw syscalls).
@@ -243,13 +259,18 @@ impl VulkanBackend {
         }
     }
 
-    /// Cached physical VRAM budget (50 ms TTL) so present sweeps and placed-image creation avoid
-    /// thousands of redundant `vkGetPhysicalDeviceMemoryProperties2` driver ioctls (#193, #195).
-    fn cached_vram_budget(&self) -> Option<umem::Budget> {
+    /// Cached budget (50 ms TTL) of the physical VRAM line's heap so present sweeps and
+    /// placed-image creation avoid thousands of redundant `vkGetPhysicalDeviceMemoryProperties2`
+    /// driver ioctls (#193, #195).
+    ///
+    /// INVARIANT (#272): the largest `DEVICE_LOCAL` heap (`umem::Memory::physical_line_budget`),
+    /// the same heap `cached_local_budget` / `streaming_policy` size the streaming budget from;
+    /// `Kind::Vram`'s heap only on a device without a device-local heap.
+    fn cached_line_budget(&self) -> Option<umem::Budget> {
         let tm = self.tm.as_ref()?;
         static CACHE: std::sync::Mutex<BudgetCacheSlot> =
             std::sync::Mutex::new(BudgetCacheSlot { at: None, key: 0, budget: EMPTY_BUDGET });
-        Some(cached_budget_for(tm, umem::Kind::Vram, &CACHE))
+        Some(cached_budget_with(tm, &CACHE, |m| m.physical_line_budget()))
     }
 
     /// Cached budget (50 ms TTL) of the device's largest `DEVICE_LOCAL` heap
@@ -274,7 +295,8 @@ impl VulkanBackend {
     ///
     /// INVARIANT (#272): both the tier (pool floor) and the no-extension cap come from the largest
     /// `DEVICE_LOCAL` heap, never from `Kind::Vram`'s heap (a ~256 MiB BAR heap without resizable
-    /// BAR), so `auto` resolves identically on ReBAR and non-ReBAR cards of the same VRAM.
+    /// BAR), so `auto` resolves identically on ReBAR and non-ReBAR cards of the same VRAM. That is
+    /// also the heap the physical line reads (`cached_line_budget`).
     fn streaming_policy(&self) -> (crate::streambudget::Resolved, umem::Budget) {
         use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
         static LOGGED: AtomicU32 = AtomicU32::new(u32::MAX);
@@ -286,7 +308,7 @@ impl VulkanBackend {
             && let Some(tm) = self.tm.as_ref()
         {
             let heap = tm.m.local_heap_budget().map(|(h, _)| h);
-            let line_heap = self.cached_vram_budget().map_or(0, |v| v.heap_size);
+            let line_heap = self.cached_line_budget().map_or(0, |v| v.heap_size);
             crate::hotkey::log(&crate::streambudget::report_line(
                 setting,
                 heap,
@@ -302,7 +324,7 @@ impl VulkanBackend {
     /// under), and the VRAM budget: the D3D12 path's `room`.
     pub(crate) fn over_line(&self) -> Option<(i64, i64, u64)> {
         let tm = self.tm.as_ref()?;
-        let v = self.cached_vram_budget()?;
+        let v = self.cached_line_budget()?;
         let g = gtt_budget(tm);
         if v.heap_budget == 0 {
             return None;
@@ -328,14 +350,12 @@ impl VulkanBackend {
         let arena_free = self.res.arena.free_where(|ty| self.device_local(ty));
         let (phys_ov, og) = compute_over_line(v.heap_usage, v.heap_budget, g.heap_usage, g.heap_budget, targets, arena_free);
         // INVARIANT (#272): `auto` resolves from the largest `DEVICE_LOCAL` heap
-        // (`streambudget::resolve`); an explicit value resolves to exactly `N << 20` as before. The
-        // cap is bounded by that heap's budget (where streamed textures live), not by `v`
-        // (`Kind::Vram`, the physical line's heap).
-        let (policy, local) = self.streaming_policy();
-        let streaming_heap = if local.heap_budget > 0 { local.heap_budget } else { v.heap_budget };
-        let cap = policy.cap_bytes;
+        // (`streambudget::resolve`); an explicit value resolves to exactly `N << 20` as before.
+        // `v` is that same heap (`cached_line_budget`: where streamed textures live, and what the
+        // physical line above measured), so the cap is bounded by the heap it was sized from.
+        let (policy, _) = self.streaming_policy();
         let (ov, eff_budget) =
-            apply_streaming_budget(phys_ov, v.heap_budget, streamed, cap, streaming_heap);
+            apply_streaming_budget(phys_ov, v.heap_budget, streamed, policy.cap_bytes);
         Some((ov, og, eff_budget))
     }
 
@@ -387,6 +407,25 @@ impl VulkanBackend {
         room
     }
 
+    /// Whether the card's physical VRAM is under high pressure (`vram_high_pressure`, #163).
+    ///
+    /// INVARIANT (#272): reads the physical line's heap (the largest `DEVICE_LOCAL` heap, with its
+    /// `VK_EXT_memory_budget` usage), the heap the streaming budget is sized from; not
+    /// `Kind::Vram`'s heap.
+    pub(crate) fn device_local_pressure(&self) -> bool {
+        let Some(v) = self.cached_line_budget() else { return false };
+        vram_high_pressure(v.heap_usage, v.heap_budget)
+    }
+
+    /// True when physical VRAM stays at least 512 MiB below budget so existing ready VRAM arena
+    /// holes can be reused before spilling streamed textures to GTT (#194).
+    ///
+    /// INVARIANT (#272): the physical line's heap (the largest `DEVICE_LOCAL` heap), not `Kind::Vram`'s.
+    pub(crate) fn vram_has_safety_floor(&self) -> bool {
+        self.cached_line_budget()
+            .is_none_or(|v| has_safety_floor(v.heap_usage, v.heap_budget))
+    }
+
     /// The D3D12 path's `let_go_idle` with its keep rule (`vram_keep`), at each present. Only
     /// images of textures filled from title memory that no slot names, idle 4 frames and:
     /// - under the line less 2 % of the budget: none go;
@@ -395,19 +434,6 @@ impl VulkanBackend {
     ///
     /// They are retired once the GPU is past them and made again from title memory when a slot or
     /// a copy names them (`ensure_image`).
-    pub(crate) fn device_local_pressure(&self) -> bool {
-        let Some(v) = self.cached_vram_budget() else { return false };
-        vram_high_pressure(v.heap_usage, v.heap_budget)
-    }
-
-    /// True when physical VRAM stays at least 512 MiB below budget so existing ready VRAM arena
-    /// holes can be reused before spilling streamed textures to GTT (#194).
-    pub(crate) fn vram_has_safety_floor(&self) -> bool {
-        self.cached_vram_budget().is_none_or(|v| {
-            v.heap_budget == 0 || v.heap_usage.saturating_add(512 << 20) < v.heap_budget
-        })
-    }
-
     pub(crate) fn let_go_idle(&mut self) {
         let t0 = crate::tick::Tick::now();
         let high_pressure = self.device_local_pressure();
@@ -624,7 +650,7 @@ impl VulkanBackend {
     }
 }
 
-/// Cached physical GTT budget (50 ms TTL) matching [`VulkanBackend::cached_vram_budget`] so
+/// Cached physical GTT budget (50 ms TTL) matching [`VulkanBackend::cached_line_budget`] so
 /// high-frequency `texture_place` / `over_line` checks avoid uncached `vkGetPhysicalDeviceMemoryProperties2`
 /// ioctls (`#195`), with `heap_budget` capped by `VKB_GTT_BUDGET_GB` when set.
 pub(crate) fn gtt_budget(tm: &crate::tmem::TitleMemory) -> umem::Budget {
@@ -689,11 +715,11 @@ mod tests {
         // 600 MiB of streamed textures under a 1024 MiB streaming budget must NOT trip eviction,
         // even though total VRAM (targets + umem + buffers) is 6.9 GiB.
         let (ov_under, _) =
-            apply_streaming_budget(phys_ov, 14_256 * MIB, 600 * MIB, 1_024 * MIB, 14_256 * MIB);
+            apply_streaming_budget(phys_ov, 14_256 * MIB, 600 * MIB, 1_024 * MIB);
         assert!(ov_under < 0, "streamed textures under 1024 MiB cap must stay under line (ov={ov_under})");
         // Exceeding 1024 MiB of streamed textures trips cleanly by the excess amount.
         let (ov_over, eff_budget) =
-            apply_streaming_budget(phys_ov, 14_256 * MIB, 1_200 * MIB, 1_024 * MIB, 14_256 * MIB);
+            apply_streaming_budget(phys_ov, 14_256 * MIB, 1_200 * MIB, 1_024 * MIB);
         assert_eq!(ov_over, (176 * MIB) as i64);
         assert_eq!(eff_budget, 1_024 * MIB);
     }
@@ -717,39 +743,56 @@ mod tests {
         assert!(!super::host_ram_below_floor(0));
     }
 
-    /// INVARIANT (#272): the streamed-bytes cap is bounded by the heap streamed textures live in
-    /// (the largest `DEVICE_LOCAL` heap), not by the physical line's `Kind::Vram` heap, which is a
-    /// 256 MiB BAR heap on a card without resizable BAR; the physical result is untouched.
+    /// INVARIANT (#272): the streamed-bytes cap is bounded by the physical line's heap, which is
+    /// the heap streamed textures live in (the largest `DEVICE_LOCAL` heap), so an 8 GiB card
+    /// behaves the same with and without resizable BAR; had the line stayed on `Kind::Vram`'s
+    /// ~256 MiB BAR heap, every cap would clamp to it.
     #[test]
-    fn streaming_cap_is_bounded_by_the_streaming_heap_not_the_bar_heap() {
+    fn streaming_cap_is_bounded_by_the_line_heap_not_the_bar_heap() {
         let bar = 256 * MIB;
         let vram = 8_192 * MIB;
         let phys_ov = -(64 * MIB as i64);
-        // 1.5 GiB streamed under a 4 GiB cap, 8 GiB card whose `Kind::Vram` heap is the BAR heap.
-        let (ov, eff) = super::apply_streaming_budget(phys_ov, bar, 1_536 * MIB, 4_096 * MIB, vram);
+        // 1.5 GiB streamed under a 4 GiB cap, 8 GiB card: under the cap, the physical result.
+        let (ov, eff) = super::apply_streaming_budget(phys_ov, vram, 1_536 * MIB, 4_096 * MIB);
         assert_eq!(
             (ov, eff),
-            (phys_ov, bar),
+            (phys_ov, vram),
             "under the cap: the physical result, untouched"
         );
-        // Bounding by the BAR heap (the old input) would have called it 1.25 GiB over.
-        let (ov_bar, _) =
-            super::apply_streaming_budget(phys_ov, bar, 1_536 * MIB, 4_096 * MIB, bar);
-        assert_eq!(ov_bar, (1_280 * MIB) as i64);
         // Over the cap: the cap and its own budget.
-        let (ov, eff) = super::apply_streaming_budget(phys_ov, bar, 4_608 * MIB, 4_096 * MIB, vram);
+        let (ov, eff) = super::apply_streaming_budget(phys_ov, vram, 4_608 * MIB, 4_096 * MIB);
         assert_eq!((ov, eff), ((512 * MIB) as i64, 4_096 * MIB));
         // A cap larger than the heap is bounded by the heap; no cap leaves the physical result.
         assert_eq!(
-            super::apply_streaming_budget(phys_ov, bar, 9_216 * MIB, 16_384 * MIB, vram),
+            super::apply_streaming_budget(phys_ov, vram, 9_216 * MIB, 16_384 * MIB),
             ((1_024 * MIB) as i64, vram)
         );
         assert_eq!(
-            super::apply_streaming_budget(phys_ov, bar, 9_216 * MIB, 0, vram),
-            (phys_ov, bar)
+            super::apply_streaming_budget(phys_ov, vram, 9_216 * MIB, 0),
+            (phys_ov, vram)
         );
-        // ReBAR (one heap, `streaming_heap_budget == phys_budget`):
-        // `streaming_budget_caps_streamed_textures_not_total_vram`.
+        // Evidence for the invariant: against the BAR heap (the old line on a non-ReBAR card) the
+        // same 1.5 GiB would be 1.25 GiB over.
+        let (ov_bar, _) = super::apply_streaming_budget(phys_ov, bar, 1_536 * MIB, 4_096 * MIB);
+        assert_eq!(ov_bar, (1_280 * MIB) as i64);
+    }
+
+    #[test]
+    fn the_safety_floor_is_512_mib_under_the_budget_and_absent_budget_never_blocks() {
+        assert!(super::has_safety_floor(7_000 * MIB, 8_000 * MIB));
+        assert!(!super::has_safety_floor(7_700 * MIB, 8_000 * MIB));
+        assert!(
+            !super::has_safety_floor(7_488 * MIB, 8_000 * MIB),
+            "exactly 512 MiB under is no floor"
+        );
+        assert!(
+            super::has_safety_floor(u64::MAX, 0),
+            "a heap with no budget never blocks"
+        );
+        assert!(
+            !super::has_safety_floor(u64::MAX, 8_000 * MIB),
+            "saturating, no overflow"
+        );
     }
 
     /// INVARIANT (#272): the `auto` pool floor lifts the idle soft cap on small cards, never lowers
