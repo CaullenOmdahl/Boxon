@@ -167,6 +167,17 @@ const _: () = {
     assert!(size_of::<InputLayoutDesc>() == 16);
     assert!(size_of::<RtFormatArray>() == 36);
     assert!(size_of::<SampleDesc>() == 8);
+    // #281: the structs `to_bytes` copies whole carry no padding (their fields add up to their size),
+    // so only `RenderTargetBlendDesc` (3 bytes after the write mask) and `DepthStencilDesc` (2 bytes
+    // after the stencil masks) need `put_blend` / `put_depth` to write their padding as zero.
+    assert!(size_of::<RasterizerDesc>() == 11 * 4);
+    assert!(size_of::<DepthStencilOpDesc>() == 4 * 4);
+    assert!(size_of::<InputElementDesc>() == 8 + 6 * 4);
+    assert!(size_of::<RtFormatArray>() == 9 * 4);
+    assert!(size_of::<SampleDesc>() == 2 * 4);
+    assert!(offset_of!(RenderTargetBlendDesc, render_target_write_mask) == 9 * 4);
+    assert!(offset_of!(DepthStencilDesc, stencil_write_mask) == 4 * 4 + 1);
+    assert!(offset_of!(DepthStencilDesc, front_face) == 5 * 4);
 };
 
 /// A stream's graphics state, owned (the title's stream lives only for the
@@ -200,17 +211,55 @@ fn put_pod<T: Copy>(out: &mut Vec<u8>, value: &T) {
     });
 }
 
+/// A `D3D12_BLEND_DESC` as its 328 wire bytes, field by field. The three bytes after each target's
+/// write mask are the guest struct's padding (uninitialised memory), so they are written as zero:
+/// two states that differ only there must serialize, and hash, alike (#281).
+#[cfg(feature = "vklive")]
+fn put_blend(out: &mut Vec<u8>, b: &BlendDesc) {
+    let start = out.len();
+    put_pod(out, &b.alpha_to_coverage_enable);
+    put_pod(out, &b.independent_blend_enable);
+    for t in &b.render_target {
+        for v in [
+            t.blend_enable, t.logic_op_enable, t.src_blend, t.dest_blend, t.blend_op,
+            t.src_blend_alpha, t.dest_blend_alpha, t.blend_op_alpha, t.logic_op,
+        ] {
+            put_pod(out, &v);
+        }
+        out.push(t.render_target_write_mask);
+        out.extend_from_slice(&[0; size_of::<RenderTargetBlendDesc>() - offset_of!(RenderTargetBlendDesc, render_target_write_mask) - 1]);
+    }
+    debug_assert_eq!(out.len() - start, size_of::<BlendDesc>());
+}
+
+/// A `D3D12_DEPTH_STENCIL_DESC` as its 52 wire bytes, field by field; the two bytes after the stencil
+/// masks (guest padding) are written as zero (#281).
+#[cfg(feature = "vklive")]
+fn put_depth(out: &mut Vec<u8>, d: &DepthStencilDesc) {
+    let start = out.len();
+    for v in [d.depth_enable, d.depth_write_mask, d.depth_func, d.stencil_enable] {
+        put_pod(out, &v);
+    }
+    out.push(d.stencil_read_mask);
+    out.push(d.stencil_write_mask);
+    out.extend_from_slice(&[0; offset_of!(DepthStencilDesc, front_face) - offset_of!(DepthStencilDesc, stencil_write_mask) - 1]);
+    put_pod(out, &d.front_face);
+    put_pod(out, &d.back_face);
+    debug_assert_eq!(out.len() - start, size_of::<DepthStencilDesc>());
+}
+
 #[cfg(feature = "vklive")]
 impl GraphicsState {
     /// The state as bytes (`crate::record`'s CreatePipeline, read by vkback's
     /// `frame::gfx`): input element names as text, `depth_bounds` as a u32, then the title's own
-    /// target and depth formats (`title_targets`, `title_depth_format`) at the end.
+    /// target and depth formats (`title_targets`, `title_depth_format`) at the end. Struct padding is
+    /// always written as zero (`put_blend`, `put_depth`, #281), so equal states have equal bytes.
     pub(crate) fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        put_pod(&mut out, &self.blend);
+        put_blend(&mut out, &self.blend);
         put_pod(&mut out, &self.sample_mask);
         put_pod(&mut out, &self.rasterizer);
-        put_pod(&mut out, &self.depth);
+        put_depth(&mut out, &self.depth);
         put_pod(&mut out, &(self.inputs.len() as u32));
         for input in &self.inputs {
             // SAFETY: the name points into `names`, which this state holds.
@@ -626,5 +675,87 @@ mod tests {
             element(DXGI_FORMAT_R32_FLOAT, D3D12_APPEND_ALIGNED_ELEMENT),
         ];
         let _ = offsets(&inputs);
+    }
+
+    /// A guest subobject image: its kind, then `body`.
+    #[cfg(feature = "vklive")]
+    fn subobject(kind: u32, body: &[u8]) -> Vec<u8> {
+        let mut v = kind.to_ne_bytes().to_vec();
+        v.extend_from_slice(body);
+        v
+    }
+
+    #[cfg(feature = "vklive")]
+    fn bytes_of_state(depth11: Option<&[u8]>, blend8: Option<&[u8]>, depth21: Option<&[u8]>) -> Vec<u8> {
+        let mut g = GraphicsState::default();
+        // SAFETY: each image is a whole subobject of its kind.
+        unsafe {
+            if let Some(b) = blend8 {
+                g.read(8, subobject(8, b).as_ptr());
+            }
+            if let Some(d) = depth11 {
+                g.read(11, subobject(11, d).as_ptr());
+            }
+            if let Some(d) = depth21 {
+                g.read(21, subobject(21, d).as_ptr());
+            }
+        }
+        g.to_bytes()
+    }
+
+    /// #281: two guest depth-stencil structs that differ only in the padding after the stencil masks
+    /// (`0B 05` against `00 00`) serialize to identical bytes, hence hash alike (one pipeline, not two);
+    /// a difference in a real field still shows.
+    #[test]
+    #[cfg(feature = "vklive")]
+    fn depth_stencil_padding_does_not_reach_the_state_bytes_281() {
+        use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+        let mut d = vec![0u8; size_of::<DepthStencilDesc>()];
+        d[0] = 1;
+        d[16] = 0xff;
+        d[17] = 0xfe;
+        let mut dirty = d.clone();
+        dirty[18] = 0x0b;
+        dirty[19] = 0x05;
+        let a = bytes_of_state(Some(&d), None, None);
+        let b = bytes_of_state(Some(&dirty), None, None);
+        assert_eq!(a, b);
+        let h = BuildHasherDefault::<DefaultHasher>::default();
+        assert_eq!(h.hash_one(&a), h.hash_one(&b));
+        let mut real = d.clone();
+        real[17] = 0x01;
+        assert_ne!(bytes_of_state(Some(&real), None, None), a);
+        // The wire layout `frame::gfx::GraphicsState::parse` reads is unchanged: masks at +16/+17.
+        let at = 8 + 8 * 40 + 4 + 44;
+        assert_eq!(a.len(), 8 + 8 * 40 + 4 + 44 + 52 + 4 + 4 + 4 + 36 + 4 + 8 + 4 + 36 + 4);
+        assert_eq!((a[at + 16], a[at + 17], a[at + 18], a[at + 19]), (0xff, 0xfe, 0, 0));
+        // `D3D12_DEPTH_STENCIL_DESC1` is read field by field, so its padding never leaked.
+        let mut d1 = vec![0u8; size_of::<DepthStencilDesc1>()];
+        d1[16] = 0xff;
+        let mut d1_dirty = d1.clone();
+        d1_dirty[18] = 0x7f;
+        d1_dirty[19] = 0x7f;
+        assert_eq!(bytes_of_state(None, None, Some(&d1)), bytes_of_state(None, None, Some(&d1_dirty)));
+    }
+
+    /// #281 (sibling audit): the three bytes after each render target's write mask are guest padding
+    /// too, and are zeroed the same way.
+    #[test]
+    #[cfg(feature = "vklive")]
+    fn blend_target_padding_does_not_reach_the_state_bytes_281() {
+        let mut b = vec![0u8; size_of::<BlendDesc>()];
+        for i in 0..8 {
+            b[8 + 40 * i + 36] = 0xf;
+        }
+        let mut dirty = b.clone();
+        for i in 0..8 {
+            dirty[8 + 40 * i + 37..8 + 40 * i + 40].copy_from_slice(&[0xaa, 0xbb, 0xcc]);
+        }
+        let a = bytes_of_state(None, Some(&b), None);
+        assert_eq!(a, bytes_of_state(None, Some(&dirty), None));
+        let mut real = b.clone();
+        real[8 + 36] = 0x3;
+        assert_ne!(bytes_of_state(None, Some(&real), None), a);
+        assert_eq!(&a[8 + 36..8 + 40], &[0xf, 0, 0, 0]);
     }
 }
