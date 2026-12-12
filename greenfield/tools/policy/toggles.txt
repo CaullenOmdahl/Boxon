@@ -134,7 +134,7 @@ BOXON_TITLE_ID                   option    title identifier for external overlay
 BOXON_DISPLAY_MODE                     gpu
 BOXON_FAST_CORES                       gpu
 BOXON_GUARD_REST                       tune
-BOXON_MAP_POOL_GROUP                    tune   pool pages one group of the title's page-mapping copies / scatter maps under the mapping lock: default 512, 0 = uncapped (the pre-#231 behaviour, for the A/B); the lock is dropped and a waiter let in between groups (lib.rs map_pool_group, xmem.rs group_len; #231)
+BOXON_MAP_POOL_GROUP                    tune   pool pages per group of the title's page-mapping copies / scatter maps under the mapping lock: default 0 (uncapped, per U22), positive cap e.g. 512 opts in to bounded groups with waiter yield (lib.rs map_pool_group, xmem.rs group_len; #231)
 BOXON_OUTPUT                           gpu
 BOXON_PAGE_WRITES                      gpu
 BOXON_PORT_DESCRIPTORS                 gpu
