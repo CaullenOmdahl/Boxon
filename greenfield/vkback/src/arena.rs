@@ -1,6 +1,11 @@
 //! Image memory suballocated from large device-local blocks: one `vkAllocateMemory` per block,
 //! not per image. The title places thousands of textures anew a second during the intro, and an
 //! allocation each was most of an image's creation (tex-r10).
+//!
+//! Placement inside a block is the first free range by address that holds the piece (`take_fit`). Every
+//! take also reports the alignment padding (`gap`) in front of the piece; `PadStats` / `Arena::pad_report`
+//! count it for `mem_report` (`#273`) without steering the placement. Threading: `Arena` and its blocks
+//! are the renderer's; thread `vkback-arena` only calls `vkAllocateMemory` for blocks made ahead.
 use ash::vk;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -88,6 +93,9 @@ struct Block {
     free: BTreeMap<u64, u64>,
     /// The same ranges' lengths, counted: the largest free range without a scan.
     sizes: BTreeMap<u64, u32>,
+    /// Alignment-padding telemetry of this block's takes (`#273`), folded into `Arena::pad_retired`
+    /// when the block is tombstoned.
+    pad: PadStats,
 }
 
 impl Block {
@@ -97,8 +105,9 @@ impl Block {
 
     #[inline]
     fn take_piece(&mut self, size: u64, align: u64) -> Option<u64> {
-        let off = take_counted(&mut self.free, &mut Some(&mut self.sizes), size, align)?;
+        let (off, gap) = take_fit(&mut self.free, &mut Some(&mut self.sizes), size, align)?;
         self.free_bytes = self.free_bytes.saturating_sub(size);
+        self.pad.record(size, align, gap);
         Some(off)
     }
 
@@ -156,6 +165,8 @@ pub struct Arena {
     last_new_block: std::collections::HashMap<(u32, bool), std::time::Instant>,
     /// Latest submission serial known to the renderer, read by `vkback-arena` after `vkAllocateMemory`.
     serial: std::sync::Arc<AtomicU64>,
+    /// Padding telemetry of blocks already freed (`#273`), so the totals outlive `reclaim_empty`.
+    pad_retired: PadStats,
 }
 
 /// Blocks made ahead on thread `vkback-arena` (2026-11-29): a 256 MiB vkAllocateMemory took
@@ -339,6 +350,26 @@ impl Arena {
         })
     }
 
+    /// Alignment-padding telemetry of every take (`#273`) and the dust in the free ranges now.
+    pub fn pad_report(&self) -> PadReport {
+        let mut r = PadReport {
+            stats: self.pad_retired,
+            ..PadReport::default()
+        };
+        for b in self
+            .blocks
+            .iter()
+            .filter(|b| b.memory != vk::DeviceMemory::null())
+        {
+            r.stats.add(&b.pad);
+            for &l in b.free.values().filter(|&&l| l < DUST_BELOW) {
+                r.dust_ranges += 1;
+                r.dust_bytes += l;
+            }
+        }
+        r
+    }
+
     /// The free bytes of the blocks whose memory type `keep` takes.
     pub fn free_where(&self, keep: impl Fn(u32) -> bool) -> u64 {
         self.blocks.iter().filter(|b| b.memory != vk::DeviceMemory::null() && keep(b.ty)).map(|b| b.free_bytes).sum()
@@ -374,16 +405,35 @@ pub enum Got {
 /// First fit in `free` for `size` bytes at `align`; the offset, taken out of `free` (and its length
 /// out of `sizes`, the remainders' in).
 pub fn take(free: &mut BTreeMap<u64, u64>, size: u64, align: u64) -> Option<u64> {
-    take_counted(free, &mut None, size, align)
+    take_fit(free, &mut None, size, align).map(|(off, _)| off)
 }
 
 /// `take`, with the lengths counted in `sizes` (`Block::sizes`) when given.
 pub fn take_counted(free: &mut BTreeMap<u64, u64>, sizes: &mut Option<&mut BTreeMap<u64, u32>>, size: u64, align: u64) -> Option<u64> {
+    take_fit(free, sizes, size, align).map(|(off, _)| off)
+}
+
+/// First fit by address (placement unchanged by `#273`): takes `size` bytes at `align` out of `free` (and
+/// its length out of `sizes`, the remainders' in) and returns `(offset, gap)`: the offset and the alignment
+/// padding in front of it, which goes back into `free` as a hole of its own (no byte is lost, a later
+/// smaller piece fills it). `gap` is what the padding telemetry (`PadStats`) counts.
+///
+/// // INVARIANT (#273): the placement is the first free range by address that holds the piece, exactly as
+/// // before the telemetry: `offset` is a multiple of `align`, `[offset, offset + size)` is removed from
+/// // `free` and nothing else is, the padding (`gap`) stays in `free`. The telemetry only observes the
+/// // placement, it never steers it. `arena::tests::padding_*_273` pin all of it against a reference first fit.
+pub fn take_fit(
+    free: &mut BTreeMap<u64, u64>,
+    sizes: &mut Option<&mut BTreeMap<u64, u32>>,
+    size: u64,
+    align: u64,
+) -> Option<(u64, u64)> {
     let align = align.max(1);
     let (start, len, at) = free.iter().find_map(|(&s, &l)| {
         let at = s.next_multiple_of(align);
         (at + size <= s + l).then_some((s, l, at))
     })?;
+    let gap = at - start;
     free.remove(&start);
     size_sub(sizes, len);
     if at > start {
@@ -394,7 +444,121 @@ pub fn take_counted(free: &mut BTreeMap<u64, u64>, sizes: &mut Option<&mut BTree
         free.insert(at + size, start + len - at - size);
         size_add(sizes, start + len - at - size);
     }
-    Some(at)
+    Some((at, gap))
+}
+
+/// Alignment classes of [`PadStats`]: `<= 256 B`, `<= 4 KiB`, `<= 64 KiB`, larger.
+pub const PAD_CLASSES: usize = 4;
+
+/// Alignment padding of the arena's takes (`#273`): per `Piece`, the bytes asked of
+/// `vkGetImageMemoryRequirements` (`requested`: the piece is exactly `req.size` long, the arena adds
+/// no rounding of its own) against the `gap` the placement left in front of it to reach `req.alignment`.
+/// The gap returns to the free ranges, so it is a placement cost (a hole to refill), not lost memory;
+/// what stays lost are the holes too small for any piece (`Arena::pad_report`, `dust`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PadStats {
+    /// Pieces taken.
+    pub takes: u64,
+    /// Bytes asked for (`req.size`, summed).
+    pub requested: u64,
+    /// Alignment padding in front of the pieces, summed.
+    pub gap: u64,
+    /// Takes with a non-zero gap.
+    pub padded_takes: u64,
+    /// Largest single gap.
+    pub max_gap: u64,
+    /// Takes per alignment class (`PAD_CLASSES`).
+    pub class_takes: [u64; PAD_CLASSES],
+    /// Gap bytes per alignment class.
+    pub class_gap: [u64; PAD_CLASSES],
+}
+
+impl PadStats {
+    /// The class of alignment `align` (`<= 256 B`, `<= 4 KiB`, `<= 64 KiB`, larger).
+    pub fn class_of(align: u64) -> usize {
+        match align {
+            0..=256 => 0,
+            257..=4096 => 1,
+            4097..=65536 => 2,
+            _ => 3,
+        }
+    }
+
+    /// Counts one take of `size` bytes at `align` that left `gap` bytes of padding.
+    pub fn record(&mut self, size: u64, align: u64, gap: u64) {
+        let c = Self::class_of(align);
+        self.takes += 1;
+        self.requested += size;
+        self.gap += gap;
+        self.padded_takes += u64::from(gap > 0);
+        self.max_gap = self.max_gap.max(gap);
+        self.class_takes[c] += 1;
+        self.class_gap[c] += gap;
+    }
+
+    /// Adds `o` to `self`.
+    pub fn add(&mut self, o: &PadStats) {
+        self.takes += o.takes;
+        self.requested += o.requested;
+        self.gap += o.gap;
+        self.padded_takes += o.padded_takes;
+        self.max_gap = self.max_gap.max(o.max_gap);
+        for c in 0..PAD_CLASSES {
+            self.class_takes[c] += o.class_takes[c];
+            self.class_gap[c] += o.class_gap[c];
+        }
+    }
+
+    /// The gap as a share of the requested bytes, in percent.
+    pub fn gap_percent(&self) -> f64 {
+        if self.requested == 0 {
+            0.0
+        } else {
+            self.gap as f64 * 100.0 / self.requested as f64
+        }
+    }
+}
+
+/// Free ranges shorter than this ("dust", `Arena::pad_report`) cannot take a 4 KiB-aligned piece, the
+/// usual alignment of RADV's small images. A piece at a smaller alignment (`<= 256 B`, `PAD_CLASSES`
+/// class 0) can still fill one, so the dust is an upper bound of what alignment padding wastes.
+pub const DUST_BELOW: u64 = 4096;
+
+/// What `Arena::pad_report` found: the padding of every take so far and the dust now.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PadReport {
+    /// Takes of live blocks plus those of blocks freed since (`Arena::pad_retired`).
+    pub stats: PadStats,
+    /// Free ranges shorter than [`DUST_BELOW`] in live blocks, and their bytes.
+    pub dust_ranges: u64,
+    pub dust_bytes: u64,
+}
+
+impl PadReport {
+    /// One line for `mem_report` (vk.log), `; arena padding ...`.
+    pub fn line(&self) -> String {
+        let s = &self.stats;
+        let kb = |b: u64| b >> 10;
+        format!(
+            "; arena padding {} takes, {} MB asked, alignment gaps {} KB ({:.3}%), {} padded, max gap {} KB; gap KB by alignment <=256 B/<=4 KiB/<=64 KiB/larger {}/{}/{}/{} (takes {}/{}/{}/{}); free dust <4 KiB {} ranges {} B",
+            s.takes,
+            s.requested >> 20,
+            kb(s.gap),
+            s.gap_percent(),
+            s.padded_takes,
+            kb(s.max_gap),
+            kb(s.class_gap[0]),
+            kb(s.class_gap[1]),
+            kb(s.class_gap[2]),
+            kb(s.class_gap[3]),
+            s.class_takes[0],
+            s.class_takes[1],
+            s.class_takes[2],
+            s.class_takes[3],
+            self.dust_ranges,
+            self.dust_bytes
+        )
+    }
 }
 
 /// Gives `[off, off + size)` back to `free`, joined with its neighbours (`sizes` kept with it).
@@ -702,7 +866,17 @@ impl Arena {
         self.last_new_block.insert((ty, is_target), std::time::Instant::now());
         let mut free = BTreeMap::new();
         free.insert(0, size);
-        let b = Block { memory, ty, is_target, size, free_bytes: size, ready, free, sizes: BTreeMap::from([(size, 1)]) };
+        let b = Block {
+            memory,
+            ty,
+            is_target,
+            size,
+            free_bytes: size,
+            ready,
+            free,
+            sizes: BTreeMap::from([(size, 1)]),
+            pad: PadStats::default(),
+        };
         if let Some(slot) = self.blocks.iter_mut().find(|b| b.memory == vk::DeviceMemory::null()) {
             *slot = b;
         } else {
@@ -780,6 +954,7 @@ impl Arena {
             b.free_bytes = 0;
             b.free.clear();
             b.sizes.clear();
+            self.pad_retired.add(&std::mem::take(&mut b.pad));
             free_mem(mem);
             freed += 1;
         }
@@ -1159,6 +1334,13 @@ impl crate::VulkanBackend {
     /// Image memory from the arena (`arena::Arena::alloc`), waiting for a fresh block when only
     /// such a block has room: its serial is submitted first if it is not yet (an empty setup job).
     /// `None`: memory of its own.
+    ///
+    /// // INVARIANT (#273): the piece is `req.size` long at a multiple of `req.alignment` (what
+    /// // `vkGetImageMemoryRequirements` said, never a coarser 64 KiB), and every arena image is
+    /// // `OPTIMAL`-tiled (`imgmake.rs` make/remake, `twin.rs`); linear images are bound over title memory
+    /// // (`make_linear_in_place`) or get memory of their own. Blocks therefore never mix linear and optimal
+    /// // neighbours and `bufferImageGranularity` needs no padding here. A caller that ever puts a `LINEAR`
+    /// // image or a buffer in a block must align `req.alignment` up to that limit first.
     pub(crate) fn arena_memory(&mut self, image: vk::Image, ty: u32, req: vk::MemoryRequirements, is_target: bool) -> Option<(vk::DeviceMemory, u64, Piece)> {
         let is_vram = self.device_local(ty);
         let mut checked_done = false;
@@ -1623,5 +1805,281 @@ mod tests {
         let mut freed = Vec::new();
         assert_eq!(a.reclaim_empty_with(10, false, |ty| ty == 0, |m| freed.push(m)), 1);
         assert_eq!(freed, vec![m_empty]);
+    }
+
+    use ash::vk::Handle as _;
+    const MIB: u64 = 1 << 20;
+
+    /// The pre-`#273` placement: the first free range by address that holds the piece. Returns `(offset, gap)`.
+    fn first_fit_273(free: &mut BTreeMap<u64, u64>, size: u64, align: u64) -> Option<(u64, u64)> {
+        let (s, l, at) = free.iter().find_map(|(&s, &l)| {
+            let at = s.next_multiple_of(align);
+            (at + size <= s + l).then_some((s, l, at))
+        })?;
+        free.remove(&s);
+        if at > s {
+            free.insert(s, at - s);
+        }
+        if at + size < s + l {
+            free.insert(at + size, s + l - at - size);
+        }
+        Some((at, at - s))
+    }
+
+    fn lcg_273(x: &mut u64) -> u64 {
+        *x = x
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        *x >> 33
+    }
+
+    /// The padding counters on a hand-checked stream: requested bytes, gaps, padded takes, classes.
+    #[test]
+    fn padding_counters_follow_a_synthetic_stream_273() {
+        let mut a = Arena::default();
+        a.push_block(vk::DeviceMemory::from_raw(1), 0, true, MIB, 1);
+        let b = &mut a.blocks[0];
+        assert_eq!(b.take_piece(4096, 4096), Some(0)); // no gap
+        assert_eq!(b.take_piece(65536, 65536), Some(65536)); // 61440 gap (4096..65536)
+        assert_eq!(b.take_piece(8192, 4096), Some(4096)); // fills the hole, no gap
+        assert_eq!(b.take_piece(256, 256), Some(12288)); // no gap
+        let r = a.pad_report();
+        let s = r.stats;
+        assert_eq!(
+            (s.takes, s.requested, s.gap, s.padded_takes, s.max_gap),
+            (4, 4096 + 65536 + 8192 + 256, 61440, 1, 61440)
+        );
+        assert_eq!(s.class_takes, [1, 2, 1, 0]);
+        assert_eq!(s.class_gap, [0, 0, 61440, 0]);
+        assert_eq!((r.dust_ranges, r.dust_bytes), (0, 0));
+        // The gap stayed free: only the pieces left `free_bytes`.
+        assert_eq!(a.blocks[0].free_bytes, MIB - s.requested);
+        assert_eq!(
+            a.blocks[0].free.values().sum::<u64>(),
+            a.blocks[0].free_bytes
+        );
+        assert!(r.line().contains("4 takes") && r.line().contains("alignment gaps 60 KB"));
+    }
+
+    /// A gap too short for any piece is dust, counted from the free ranges now, and it survives `free`.
+    #[test]
+    fn padding_dust_is_the_free_ranges_below_4_kib_273() {
+        let mut a = Arena::default();
+        a.push_block(vk::DeviceMemory::from_raw(1), 0, true, MIB, 1);
+        let b = &mut a.blocks[0];
+        assert_eq!(b.take_piece(256, 256), Some(0));
+        assert_eq!(b.take_piece(4096, 4096), Some(4096)); // gap 256..4096 = 3840 B
+        let r = a.pad_report();
+        assert_eq!((r.stats.gap, r.dust_ranges, r.dust_bytes), (3840, 1, 3840));
+        // Freeing the 4 KiB piece joins the hole with it and the rest of the block: dust is a live measure.
+        a.free((0, 4096, 4096));
+        assert_eq!(a.pad_report().dust_ranges, 0);
+        a.free((0, 0, 256));
+        let r = a.pad_report();
+        assert_eq!(
+            (r.dust_ranges, r.stats.takes, r.stats.gap),
+            (0, 2, 3840),
+            "counters are cumulative"
+        );
+        assert_eq!(a.blocks[0].free.get(&0), Some(&MIB));
+    }
+
+    /// The placement is the first fit by address, padding included: the 64 KiB piece goes 60 KiB into the
+    /// first range even though the next one holds it gap-free (what the telemetry reports, not steers).
+    #[test]
+    fn padding_telemetry_keeps_the_first_fit_273() {
+        let free0 = BTreeMap::from([(4096u64, 200_000u64), (262_144, 100_000)]);
+        let (mut old, mut new) = (free0.clone(), free0);
+        assert_eq!(first_fit_273(&mut old, 65536, 65536), Some((65536, 61440)));
+        assert_eq!(
+            take_fit(&mut new, &mut None, 65536, 65536),
+            Some((65536, 61440))
+        );
+        assert_eq!(
+            new, old,
+            "same remaining ranges, the gap stays free as a hole"
+        );
+        // Gapped fits only: the lowest address, whatever its gap.
+        let mut f = BTreeMap::from([
+            (1000u64, 100_000u64),
+            (70_000, 100_000),
+            (196_608 + 1, 100_000),
+        ]);
+        let (off, gap) = take_fit(&mut f, &mut None, 4096, 4096).unwrap();
+        assert_eq!((off, gap), (4096, 3096));
+        // The padding goes back as a hole; the remainder after the piece too.
+        assert_eq!(f.get(&1000), Some(&3096));
+        assert_eq!(f.get(&(4096 + 4096)), Some(&(100_000 - 3096 - 4096)));
+        // No fit, no answer, nothing changes.
+        let mut g = BTreeMap::from([(0u64, 4095u64)]);
+        assert_eq!(take_fit(&mut g, &mut None, 4096, 4096), None);
+        assert_eq!(g, BTreeMap::from([(0u64, 4095u64)]));
+    }
+
+    /// Property: over random free lists, sizes and power-of-two alignments, `take_fit` is the reference first
+    /// fit (same answer, same offset, same gap, same remaining ranges), hands out an aligned piece inside one
+    /// free range, removes only that piece, and keeps the counted lengths and joins consistent.
+    #[test]
+    fn padding_never_breaks_alignment_or_overlap_273() {
+        for seed in 1..=64u64 {
+            let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut f = BTreeMap::from([(0u64, 4 * MIB)]);
+            let mut z = BTreeMap::from([(4 * MIB, 1u32)]);
+            let mut held: Vec<(u64, u64)> = Vec::new();
+            for _ in 0..2000 {
+                if lcg_273(&mut x) % 100 < 55 || held.is_empty() {
+                    let size = 1 + lcg_273(&mut x) % 200_000;
+                    let align = 1u64 << (lcg_273(&mut x) % 17);
+                    let before = f.clone();
+                    let sum_before: u64 = before.values().sum();
+                    let mut probe = before.clone();
+                    let want = first_fit_273(&mut probe, size, align);
+                    let got = take_fit(&mut f, &mut Some(&mut z), size, align);
+                    assert_eq!(
+                        got, want,
+                        "placement and gap are the first fit's (seed {seed})"
+                    );
+                    assert_eq!(
+                        f, probe,
+                        "same remaining ranges as the first fit (seed {seed})"
+                    );
+                    if let Some((at, gap)) = got {
+                        assert_eq!(at % align, 0, "aligned (seed {seed})");
+                        let (&s, &l) = before.range(..=at).next_back().unwrap();
+                        assert!(s <= at && at + size <= s + l, "inside one free range");
+                        assert_eq!(at - s, gap, "gap is the distance from the range start");
+                        assert_eq!(
+                            f.values().sum::<u64>(),
+                            sum_before - size,
+                            "only the piece left `free`"
+                        );
+                        assert!(
+                            held.iter().all(|&(h, hs)| at + size <= h || h + hs <= at),
+                            "no overlap with a held piece"
+                        );
+                        held.push((at, size));
+                    }
+                } else {
+                    let (at, size) = held.swap_remove((lcg_273(&mut x) as usize) % held.len());
+                    give_counted(&mut f, &mut Some(&mut z), at, size);
+                }
+                let mut want = BTreeMap::new();
+                for &l in f.values() {
+                    *want.entry(l).or_insert(0u32) += 1;
+                }
+                assert_eq!(z, want, "counted lengths (seed {seed})");
+                let mut prev_end = None;
+                for (&s, &l) in &f {
+                    assert!(
+                        prev_end.is_none_or(|e| s > e),
+                        "free ranges disjoint and joined"
+                    );
+                    prev_end = Some(s + l);
+                }
+            }
+        }
+    }
+
+    /// The piece is exactly what the driver asked (no rounding of the arena's own), counters survive `free` and
+    /// the block being freed, and a freed piece is handed out again at the same aligned place.
+    #[test]
+    fn padding_pieces_are_the_driver_size_and_counters_outlive_the_block_273() {
+        let mut a = Arena::default();
+        a.push_block(vk::DeviceMemory::from_raw(7), 0, true, MIB, 1);
+        let req = vk::MemoryRequirements {
+            size: 4096 + 256,
+            alignment: 4096,
+            memory_type_bits: 1,
+        };
+        let (_, off0, p0) = Arena::take_ready(&mut a.blocks, 0, true, req, 1).unwrap();
+        let (_, off1, p1) = Arena::take_ready(&mut a.blocks, 0, true, req, 1).unwrap();
+        assert_eq!(
+            (p0.2, p1.2),
+            (req.size, req.size),
+            "piece length is req.size"
+        );
+        assert_eq!(
+            (off0, off1),
+            (0, 8192),
+            "the second piece pays 3840 B of alignment"
+        );
+        assert_eq!(
+            (a.pad_report().stats.gap, a.pad_report().dust_ranges),
+            (3840, 1)
+        );
+        a.free(p0);
+        a.free(p1);
+        assert_eq!(a.blocks[0].free.get(&0), Some(&MIB));
+        let (_, again, _) = Arena::take_ready(&mut a.blocks, 0, true, req, 1).unwrap();
+        assert_eq!(
+            again, 0,
+            "freed and joined ranges are reused from their start"
+        );
+        a.free((0, again, req.size));
+        // VRAM block under pressure keeps no spare: the empty block is freed and its counters fold away.
+        let mut freed = 0;
+        assert_eq!(a.reclaim_empty_with(10, true, |_| true, |_| freed += 1), 1);
+        assert_eq!(freed, 1);
+        let r = a.pad_report();
+        assert_eq!(
+            (r.stats.takes, r.stats.gap, r.stats.requested),
+            (3, 3840, 3 * req.size),
+            "totals fold into pad_retired"
+        );
+        assert_eq!((r.dust_ranges, r.dust_bytes), (0, 0));
+    }
+
+    /// Representative synthetic small-texture mix (no title data: sizes and alignments drawn from our own
+    /// generator): 15% 256 B-aligned 256 B-4 KiB pieces, 50% 4 KiB-aligned 4-60 KiB pieces, 35% 64 KiB-aligned
+    /// 64 KiB-1 MiB pieces, churned in one 64 MiB block at <= 75% occupancy. Counts the padding emitted.
+    fn padding_mix_273(
+        mut place: impl FnMut(&mut BTreeMap<u64, u64>, u64, u64) -> Option<(u64, u64)>,
+    ) -> (PadStats, u64, u64) {
+        let blk = 64 * MIB;
+        let mut free = BTreeMap::from([(0u64, blk)]);
+        let (mut held, mut x, mut live) = (Vec::<(u64, u64)>::new(), 0x1234_5678u64, 0u64);
+        let mut st = PadStats::default();
+        for _ in 0..200_000 {
+            let allocate = lcg_273(&mut x) % 100 < 50 && live < blk * 3 / 4;
+            if allocate || held.is_empty() {
+                let k = lcg_273(&mut x) % 100;
+                let (size, align) = if k < 15 {
+                    (256 * (1 + lcg_273(&mut x) % 16), 256)
+                } else if k < 65 {
+                    (4096 * (1 + lcg_273(&mut x) % 15), 4096)
+                } else {
+                    (65536 * (1 + lcg_273(&mut x) % 16), 65536)
+                };
+                if let Some((at, gap)) = place(&mut free, size, align) {
+                    st.record(size, align, gap);
+                    held.push((at, size));
+                    live += size;
+                }
+            } else {
+                let (at, size) = held.swap_remove((lcg_273(&mut x) as usize) % held.len());
+                give(&mut free, at, size);
+                live -= size;
+            }
+        }
+        let dust: Vec<u64> = free.values().copied().filter(|&l| l < DUST_BELOW).collect();
+        (st, dust.len() as u64, dust.iter().sum())
+    }
+
+    /// The counters on a long synthetic stream: pinned numbers of the first fit (our own generator, no title
+    /// data), including the dust a block ends with. They guard the telemetry and the unchanged placement.
+    #[test]
+    fn padding_on_a_small_texture_mix_273() {
+        let (st, dust, dust_b) = padding_mix_273(|f, s, a| take_fit(f, &mut None, s, a));
+        let (reference, ref_dust, ref_dust_b) = padding_mix_273(first_fit_273);
+        assert_eq!(
+            (st, dust, dust_b),
+            (reference, ref_dust, ref_dust_b),
+            "telemetry placement is the first fit"
+        );
+        assert_eq!((st.takes, st.requested), (100_113, 21_187_144_192));
+        // 104.5 MiB of alignment padding emitted (0.517% of the bytes asked, 7794 padded takes); it went back
+        // to the free ranges as holes, the physical waste is only the dust below.
+        assert_eq!((st.gap, st.padded_takes), (109_615_616, 7794));
+        assert_eq!((dust, dust_b), (14, 13_568));
     }
 }

@@ -476,6 +476,7 @@ impl VulkanBackend {
         let (v_blk, v_free) = self.res.arena.usage_where(|ty| self.device_local(ty));
         let (g_blk, g_free) = self.res.arena.usage_where(|ty| !self.device_local(ty));
         let (empty, largest) = self.res.arena.empty_and_largest();
+        let pad = self.res.arena.pad_report().line();
         let heaps = self.tm.as_ref().map(|t| {
             let (v, g) = (t.m.budget(umem::Kind::Vram), residency::gtt_budget(t));
             format!("; VRAM {}/{} MB, GTT {}/{} MB (use/budget)", v.heap_usage >> 20, v.heap_budget >> 20, g.heap_usage >> 20, g.heap_budget >> 20)
@@ -501,7 +502,7 @@ impl VulkanBackend {
         };
         let (pool_hits, pool_misses, pool_evicted, pool_expired) = self.res.img_pool.stats();
         let (pre_hits, pre_made, pre_ready) = self.res.img_pool.precreator_stats();
-        format!("images own memory {own} (~{} MB), in the arena {ar} (~{} MB; GPU-written {ar_t} ~{} MB, texture copies {} ~{} MB); retired, not freed yet {retired} (~{} MB); img_pool {} (~{} MB, hits {pool_hits} misses {pool_misses} evicted {pool_evicted} expired {pool_expired}; precreated {pre_ready} ready, hits {pre_hits} made {pre_made}); kept for the slots showing them {} (~{} MB); depth twins {}; temporary buffers ~{} MB; arena blocks {blocks} ({} MB free; VRAM {v_blk} blks {} MB free, GTT {g_blk} blks {} MB free; {empty} empty, largest free range {} MB){heaps}; CPU uploads {} ({} MB; host_image_copy {} / {} MB); copies of views not on 4 bytes: {} held ({} KB), {} made, {} written back{report}", own_b >> 20, ar_b >> 20, ar_t_b >> 20, ar - ar_t, (ar_b - ar_t_b) >> 20, retired_b >> 20, self.res.img_pool.len(), self.res.img_pool.total_bytes() >> 20, self.res.kept_shown.len(), kept_b >> 20, self.desc.twins.len(), temps >> 20, free >> 20, v_free >> 20, g_free >> 20, largest >> 20, self.res.cpu_uploads.0, self.res.cpu_uploads.1 >> 20, self.res.host_image_copies.0, self.res.host_image_copies.1 >> 20, self.desc.exact.usage().0, self.desc.exact.usage().1 >> 10, self.desc.exact_copies, self.desc.exact_backs)
+        format!("images own memory {own} (~{} MB), in the arena {ar} (~{} MB; GPU-written {ar_t} ~{} MB, texture copies {} ~{} MB); retired, not freed yet {retired} (~{} MB); img_pool {} (~{} MB, hits {pool_hits} misses {pool_misses} evicted {pool_evicted} expired {pool_expired}; precreated {pre_ready} ready, hits {pre_hits} made {pre_made}); kept for the slots showing them {} (~{} MB); depth twins {}; temporary buffers ~{} MB; arena blocks {blocks} ({} MB free; VRAM {v_blk} blks {} MB free, GTT {g_blk} blks {} MB free; {empty} empty, largest free range {} MB){heaps}{pad}; CPU uploads {} ({} MB; host_image_copy {} / {} MB); copies of views not on 4 bytes: {} held ({} KB), {} made, {} written back{report}", own_b >> 20, ar_b >> 20, ar_t_b >> 20, ar - ar_t, (ar_b - ar_t_b) >> 20, retired_b >> 20, self.res.img_pool.len(), self.res.img_pool.total_bytes() >> 20, self.res.kept_shown.len(), kept_b >> 20, self.desc.twins.len(), temps >> 20, free >> 20, v_free >> 20, g_free >> 20, largest >> 20, self.res.cpu_uploads.0, self.res.cpu_uploads.1 >> 20, self.res.host_image_copies.0, self.res.host_image_copies.1 >> 20, self.desc.exact.usage().0, self.desc.exact.usage().1 >> 10, self.desc.exact_copies, self.desc.exact_backs)
     }
 
     /// Gives the command pool's free list back once a second (`retire`).
