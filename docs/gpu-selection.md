@@ -118,6 +118,10 @@ gpu chosen  : AMD Radeon RX 6800 (RADV NAVI21) (discrete, 0000:0b:00.0): named b
 the setup check); `warnings` are non-fatal (`rebar` false: resizable BAR is off). `select_with` is the selector to store for that device; `chosen` is a position in this report's
 `devices` only (never store it); `error` is set, and `chosen` null, when no device would be used.
 
+Only the Windows build can print it (the report goes through `libvkback_unix.so`), so on Linux run it under the runner
+(`proton runinprefix boxon-release.exe config --gpu-json`); the launcher does exactly that for its graphics check and
+VRAM-based auto-tune (`runner::query_gpu_report`), and treats a kernel-only (sysfs) adapter as unverified until it answers.
+
 For the list, the report removes `DRI_PRIME` and `MESA_VK_DEVICE_SELECT*` from its own process
 environment, so Mesa's device-select layer neither hides nor reorders devices, and adds a `notes`
 entry for each one that was set (a run with them set may see fewer devices).

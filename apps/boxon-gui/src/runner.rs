@@ -623,6 +623,87 @@ fn resolve_wine_prefix_path() -> PathBuf {
     PathBuf::from("/tmp/boxon-wine-prefix")
 }
 
+/// The Wine/Proton half of the run environment: the compat/prefix paths, ProtonFixes and Wayland
+/// guards, `WINEDLLPATH`, the vkback bridge (`BOXON_VKBACK`, `BOXON_UMEM_SO`) and the input
+/// library. Empty without a runner (a native Windows host). One function for the launch plan and
+/// for [`query_gpu_report`], so a probe loads exactly what a launch loads (Rule 10).
+fn wine_runtime_env(runtime: &RuntimePaths) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = Vec::new();
+    let Some(ref runner) = runtime.runner_bin else {
+        return env;
+    };
+    if is_proton_runner(runner) {
+        if let Some(ref compat_data) = runtime.compat_data_path {
+            env.push((
+                "STEAM_COMPAT_DATA_PATH".to_owned(),
+                compat_data.display().to_string(),
+            ));
+        }
+        if let Some(ref compat_client) = runtime.compat_client_path {
+            env.push((
+                "STEAM_COMPAT_CLIENT_INSTALL_PATH".to_owned(),
+                compat_client.display().to_string(),
+            ));
+        }
+        // INVARIANT (#212): Disable ProtonFixes hooks and Proton upscaler DLL replacement
+        // by default so Boxon boots standalone without host D3D12 / vkd3d-proton interception.
+        if std::env::var_os("PROTON_NO_PROTONFIXES").is_none() {
+            env.push(("PROTON_NO_PROTONFIXES".to_owned(), "1".to_owned()));
+        }
+        if std::env::var_os("PROTONFIXES_DISABLE").is_none() {
+            env.push(("PROTONFIXES_DISABLE".to_owned(), "1".to_owned()));
+        }
+        if std::env::var_os("PROTON_FSR4_UPGRADE").is_none() {
+            env.push(("PROTON_FSR4_UPGRADE".to_owned(), "0".to_owned()));
+        }
+        if std::env::var_os("WINE_UPSCALER_REPLACE").is_none() {
+            env.push(("WINE_UPSCALER_REPLACE".to_owned(), "0".to_owned()));
+        }
+        env.push(("SteamAppId".to_owned(), "0".to_owned()));
+        // INVARIANT (#wayland-x11): Boxon presents through `winex11`; Proton's opt-in
+        // Wayland driver would open a blank window, so keep it off. `WINEDLLOVERRIDES`
+        // stays Proton's own (the stock-Wine branch below sets `winewayland.drv=d`).
+        env.push(("PROTON_ENABLE_WAYLAND".to_owned(), "0".to_owned()));
+        env.push(("PROTON_USE_WINEWAYLAND".to_owned(), "0".to_owned()));
+    } else {
+        // INVARIANT: For stock system `wine`, isolate Boxon into its own prefix and
+        // disable Mono/Gecko installer popups so first-time launch never stalls.
+        if std::env::var_os("WINEPREFIX").is_none() {
+            env.push((
+                "WINEPREFIX".to_owned(),
+                resolve_wine_prefix_path().display().to_string(),
+            ));
+        }
+        // Same `winewayland` guard as the Proton branch (#wayland-x11).
+        let overrides = std::env::var("WINEDLLOVERRIDES")
+            .unwrap_or_else(|_| "mscoree,mshtml=".to_owned());
+        env.push((
+            "WINEDLLOVERRIDES".to_owned(),
+            steer_wine_to_x11(Some(&overrides)),
+        ));
+    }
+    if let Some(dll_path) = build_winedllpath(&runtime.boxon_bin, runtime.umem_so.as_deref()) {
+        env.push(("WINEDLLPATH".to_owned(), dll_path));
+    }
+    if std::env::var_os("BOXON_VKBACK").is_none() {
+        env.push(("BOXON_VKBACK".to_owned(), "2".to_owned()));
+    }
+    if std::env::var_os("UMEM_LAZY_UNBIND").is_none() {
+        env.push(("UMEM_LAZY_UNBIND".to_owned(), "0".to_owned()));
+    }
+    if let Some(ref umem_so) = runtime.umem_so {
+        env.push(("BOXON_UMEM_SO".to_owned(), umem_so.display().to_string()));
+    }
+    // INVARIANT (#296): the SDL3 input library the run loads under Wine is the one next to
+    // the runtime the launcher found, the same file `tools/run-env.sh` exports for CLI runs
+    // (Rule 10), found by the lookup the Controllers panel uses (`launch_input_so`).
+    // Without it `BOXON_INPUT_BACKEND=auto` reads pads through Wine's HID path.
+    if let Some(input_so) = launch_input_so(Some(runtime)) {
+        env.push(("BOXON_INPUT_SO".to_owned(), input_so.display().to_string()));
+    }
+    env
+}
+
 /// Builds `WINEDLLPATH` so Wine/Proton can locate Boxon's builtin stub DLL (`boxon_vkback.dll`
 /// and `x86_64-unix/boxon_vkback.so`) for universal `MemoryWineLoadUnixLib` (class 1000) fallback.
 fn build_winedllpath(boxon_bin: &Path, umem_so: Option<&Path>) -> Option<String> {
@@ -764,6 +845,68 @@ pub(crate) fn prefix_bootstrap_step(
         ],
         env: env.to_vec(),
     }
+}
+
+/// How long [`query_gpu_report`] waits for the Windows build under the runner (a cold Proton start
+/// plus the Vulkan enumeration, which wakes a runtime-suspended GPU).
+const GPU_REPORT_TIMEOUT: Duration = Duration::from_secs(40);
+
+/// `boxon config --gpu-json` asked of the Windows build under the Wine/Proton runner: the one
+/// process that can run the engine's own GPU enumerator (`gpusel`, through `libvkback_unix.so`),
+/// since the host `boxon` is not the Windows build and answers "runs only in the Windows build".
+/// `None` when there is no runner, when Proton's prefix does not exist yet (`runinprefix` never
+/// creates one and a health check must not bootstrap it), or when the run fails or times out
+/// (every child is stopped, never left behind).
+///
+/// INVARIANT (#gui-gpu-report): the environment is [`wine_runtime_env`], the launch plan's own, so
+/// the probe loads the same bridge a launch does (Rule 10). Without this report every Linux
+/// adapter stays at the kernel-only sysfs answer (`usable: false`, no VRAM), the Graphics check
+/// fails on a working GPU and auto-tune reads it as a small card (`O75`).
+pub(crate) fn query_gpu_report(runtime: &RuntimePaths) -> Option<String> {
+    let runner = runtime.runner_bin.as_deref()?;
+    let proton = is_proton_runner(runner);
+    if proton && !runtime.compat_data_path.as_deref().is_some_and(proton_prefix_ready) {
+        return None;
+    }
+    let boxon = runtime.boxon_bin.display().to_string();
+    let mut args: Vec<&str> = Vec::new();
+    if proton {
+        args.push("runinprefix");
+    }
+    args.extend([boxon.as_str(), "config", "--gpu-json"]);
+
+    let ctrl = Arc::new(LaunchController::default());
+    let done = Arc::new(AtomicBool::new(false));
+    let watchdog = {
+        let (ctrl, done) = (Arc::clone(&ctrl), Arc::clone(&done));
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            while !done.load(Ordering::Acquire) {
+                if t0.elapsed() >= GPU_REPORT_TIMEOUT {
+                    ctrl.request_stop();
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        })
+    };
+    let (status, stdout) =
+        run_isolated_child_streaming(runner, &args, &wine_runtime_env(runtime), None, &ctrl, |_| {});
+    done.store(true, Ordering::Release);
+    let _ = watchdog.join();
+    if !matches!(status, LaunchStatus::Exited(0)) {
+        return None;
+    }
+    gpu_json_line(&stdout)
+}
+
+/// The `--gpu-json` report line in a runner's stdout (Wine/Proton may print notices around it).
+pub(crate) fn gpu_json_line(stdout: &str) -> Option<String> {
+    stdout
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with('{') && l.contains("\"devices\""))
+        .map(str::to_owned)
 }
 
 fn resolve_compat_client_path(runner: &Path) -> Option<PathBuf> {
@@ -1439,77 +1582,7 @@ impl LaunchPlan {
                 path_for(Path::new(&cfg.data_dir)),
             ));
         }
-        if let Some(ref runner) = runtime.runner_bin {
-            if is_proton_runner(runner) {
-                if let Some(ref compat_data) = runtime.compat_data_path {
-                    env.push((
-                        "STEAM_COMPAT_DATA_PATH".to_owned(),
-                        compat_data.display().to_string(),
-                    ));
-                }
-                if let Some(ref compat_client) = runtime.compat_client_path {
-                    env.push((
-                        "STEAM_COMPAT_CLIENT_INSTALL_PATH".to_owned(),
-                        compat_client.display().to_string(),
-                    ));
-                }
-                // INVARIANT (#212): Disable ProtonFixes hooks and Proton upscaler DLL replacement
-                // by default so Boxon boots standalone without host D3D12 / vkd3d-proton interception.
-                if std::env::var_os("PROTON_NO_PROTONFIXES").is_none() {
-                    env.push(("PROTON_NO_PROTONFIXES".to_owned(), "1".to_owned()));
-                }
-                if std::env::var_os("PROTONFIXES_DISABLE").is_none() {
-                    env.push(("PROTONFIXES_DISABLE".to_owned(), "1".to_owned()));
-                }
-                if std::env::var_os("PROTON_FSR4_UPGRADE").is_none() {
-                    env.push(("PROTON_FSR4_UPGRADE".to_owned(), "0".to_owned()));
-                }
-                if std::env::var_os("WINE_UPSCALER_REPLACE").is_none() {
-                    env.push(("WINE_UPSCALER_REPLACE".to_owned(), "0".to_owned()));
-                }
-                env.push(("SteamAppId".to_owned(), "0".to_owned()));
-                // INVARIANT (#wayland-x11): Boxon presents through `winex11`; Proton's opt-in
-                // Wayland driver would open a blank window, so keep it off. `WINEDLLOVERRIDES`
-                // stays Proton's own (the stock-Wine branch below sets `winewayland.drv=d`).
-                env.push(("PROTON_ENABLE_WAYLAND".to_owned(), "0".to_owned()));
-                env.push(("PROTON_USE_WINEWAYLAND".to_owned(), "0".to_owned()));
-            } else {
-                // INVARIANT: For stock system `wine`, isolate Boxon into its own prefix and
-                // disable Mono/Gecko installer popups so first-time launch never stalls.
-                if std::env::var_os("WINEPREFIX").is_none() {
-                    env.push((
-                        "WINEPREFIX".to_owned(),
-                        resolve_wine_prefix_path().display().to_string(),
-                    ));
-                }
-                // Same `winewayland` guard as the Proton branch (#wayland-x11).
-                let overrides = std::env::var("WINEDLLOVERRIDES")
-                    .unwrap_or_else(|_| "mscoree,mshtml=".to_owned());
-                env.push((
-                    "WINEDLLOVERRIDES".to_owned(),
-                    steer_wine_to_x11(Some(&overrides)),
-                ));
-            }
-            if let Some(dll_path) = build_winedllpath(&runtime.boxon_bin, runtime.umem_so.as_deref()) {
-                env.push(("WINEDLLPATH".to_owned(), dll_path));
-            }
-            if std::env::var_os("BOXON_VKBACK").is_none() {
-                env.push(("BOXON_VKBACK".to_owned(), "2".to_owned()));
-            }
-            if std::env::var_os("UMEM_LAZY_UNBIND").is_none() {
-                env.push(("UMEM_LAZY_UNBIND".to_owned(), "0".to_owned()));
-            }
-            if let Some(ref umem_so) = runtime.umem_so {
-                env.push(("BOXON_UMEM_SO".to_owned(), umem_so.display().to_string()));
-            }
-            // INVARIANT (#296): the SDL3 input library the run loads under Wine is the one next to
-            // the runtime the launcher found, the same file `tools/run-env.sh` exports for CLI runs
-            // (Rule 10), found by the lookup the Controllers panel uses (`launch_input_so`).
-            // Without it `BOXON_INPUT_BACKEND=auto` reads pads through Wine's HID path.
-            if let Some(input_so) = launch_input_so(Some(runtime)) {
-                env.push(("BOXON_INPUT_SO".to_owned(), input_so.display().to_string()));
-            }
-        }
+        env.extend(wine_runtime_env(runtime));
 
         if let Some(flags_path) = find_baseline_flags_file()
             && let Ok(text) = std::fs::read_to_string(&flags_path)
@@ -2041,6 +2114,71 @@ mod tests {
             LaunchStatus::Failed(msg) => assert!(msg.contains("42"), "unexpected msg: {msg}"),
             other => panic!("expected LaunchStatus::Failed, got {other:?}"),
         }
+    }
+
+    fn probe_runtime(runner: Option<PathBuf>, compat: Option<PathBuf>) -> RuntimePaths {
+        RuntimePaths {
+            boxon_bin: PathBuf::from("/opt/boxon/boxon-release.exe"),
+            host_boxon_bin: None,
+            vk_store_bin: None,
+            runner_bin: runner,
+            umem_so: Some(PathBuf::from("/opt/boxon/libvkback_unix.so")),
+            compat_data_path: compat,
+            compat_client_path: None,
+        }
+    }
+
+    #[test]
+    fn gpu_json_line_skips_runner_noise() {
+        let out = "ProtonFixes WARN: Skipping fix execution.\nntsync: up and running.\n  {\"devices\":[{\"name\":\"A\",\"able\":true}],\"hdr10\":null}  \nwine: done\n";
+        assert_eq!(
+            gpu_json_line(out).as_deref(),
+            Some("{\"devices\":[{\"name\":\"A\",\"able\":true}],\"hdr10\":null}")
+        );
+        assert_eq!(gpu_json_line("{\"other\":1}\nnoise"), None);
+        assert_eq!(gpu_json_line(""), None);
+    }
+
+    /// INVARIANT (#gui-gpu-report): the probe never bootstraps a prefix and never runs without a runner.
+    #[test]
+    fn gpu_report_needs_a_runner_and_a_ready_proton_prefix() {
+        assert_eq!(query_gpu_report(&probe_runtime(None, None)), None);
+        let dir = tempfile::tempdir().unwrap();
+        let proton = dir.path().join("proton");
+        assert!(!proton_prefix_ready(dir.path()));
+        assert_eq!(
+            query_gpu_report(&probe_runtime(Some(proton), Some(dir.path().to_path_buf()))),
+            None,
+            "a missing prefix is not created by a health check"
+        );
+        assert!(wine_runtime_env(&probe_runtime(None, None)).is_empty());
+    }
+
+    /// INVARIANT (#gui-gpu-report): the report is read from the runner's stdout (`runinprefix <exe>
+    /// config --gpu-json`) with the launch plan's environment, whatever the runner prints around it.
+    #[cfg(unix)]
+    #[test]
+    fn gpu_report_runs_the_windows_build_under_the_runner_with_the_launch_env() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let compat = dir.path().join("compat");
+        std::fs::create_dir_all(compat.join("pfx")).unwrap();
+        std::fs::write(compat.join("pfx/system.reg"), "").unwrap();
+        let proton = dir.path().join("proton");
+        std::fs::write(
+            &proton,
+            "#!/bin/sh\n[ \"$1\" = runinprefix ] && [ \"$3\" = config ] && [ \"$4\" = --gpu-json ] || exit 3\n\
+             echo \"notice $STEAM_COMPAT_DATA_PATH\" >&2\n\
+             echo \"{\\\"devices\\\":[{\\\"name\\\":\\\"$BOXON_UMEM_SO\\\",\\\"able\\\":true}]}\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&proton, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let rt = probe_runtime(Some(proton), Some(compat));
+        let report = query_gpu_report(&rt).expect("report");
+        assert_eq!(
+            report,
+            "{\"devices\":[{\"name\":\"/opt/boxon/libvkback_unix.so\",\"able\":true}]}"
+        );
     }
 
     #[test]

@@ -5,13 +5,16 @@
 //!
 //! Each adapter also carries its Vulkan device-local heap (`local_heap_bytes` → `vram_mb`), the
 //! only VRAM source auto-tune uses; unknown VRAM is read as a small (<= 8 GB) card (`O75`).
+//!
+//! On Linux the report comes from the Windows build under the runner (`runner::query_gpu_report`),
+//! the host `boxon` being unable to enumerate; the sysfs list is only the last, unverified fallback.
 
 use std::path::Path;
 use std::process::Command;
 
 use serde::Serialize;
 
-use crate::runner::{RuntimeProbe, missing_runtime_tools};
+use crate::runner::{RuntimePaths, RuntimeProbe, missing_runtime_tools, query_gpu_report};
 
 /// One graphics adapter reported to the launcher UI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -131,12 +134,7 @@ pub fn detect_hardware(
     data_dir: &Path,
 ) -> HardwareReport {
     let runtime_res = RuntimeProbe::find_runtime(runtime_override, wine_override);
-    let (gpus, hdr10) = query_gpus(
-        runtime_res
-            .as_ref()
-            .ok()
-            .and_then(|r| r.host_boxon_bin.as_deref()),
-    );
+    let (gpus, hdr10) = query_gpus(runtime_res.as_ref().ok());
     let selected_gpu = gpus.iter().find(|g| g.usable).map(|g| g.selector.clone());
 
     let mut checks = Vec::new();
@@ -262,15 +260,26 @@ fn check_dir_writable(dir: &Path) -> bool {
 }
 
 /// The adapters, plus the display's HDR10 answer when the GPU enumerator gave one.
-fn query_gpus(boxon_bin: Option<&Path>) -> (Vec<DetectedGpu>, Option<bool>) {
-    if let Some(bin) = boxon_bin
-        && let Ok(out) = Command::new(bin).args(["config", "--gpu-json"]).output()
-        && out.status.success()
-    {
-        let text = String::from_utf8_lossy(&out.stdout);
-        let parsed = parse_gpu_json_minimal(&text);
-        if !parsed.is_empty() {
-            return (parsed, parse_hdr10(&text));
+///
+/// The enumerator is the engine's own (`boxon config --gpu-json`): the host `boxon` when it can
+/// answer (a Windows host), else the Windows build under the Wine/Proton runner (every Linux host,
+/// [`query_gpu_report`]). Only when neither answers does the kernel's sysfs list stand in, as
+/// not-yet-usable adapters (`O75`).
+fn query_gpus(runtime: Option<&RuntimePaths>) -> (Vec<DetectedGpu>, Option<bool>) {
+    if let Some(rt) = runtime {
+        let host = rt.host_boxon_bin.as_deref().and_then(|bin| {
+            Command::new(bin)
+                .args(["config", "--gpu-json"])
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+                .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+        });
+        if let Some(text) = host.or_else(|| query_gpu_report(rt)) {
+            let parsed = parse_gpu_json_minimal(&text);
+            if !parsed.is_empty() {
+                return (parsed, parse_hdr10(&text));
+            }
         }
     }
 
@@ -926,6 +935,21 @@ mod tests {
         assert_eq!(low.config.present_mode, "fifo");
         assert_eq!(low.config.output_resolution, "1920x1080");
         assert_eq!(low.config.fps_limit, 60);
+    }
+
+    /// The report the engine's enumerator printed for a 16 GB discrete adapter with resizable BAR on
+    /// (the runner's `config --gpu-json`): usable, with its VRAM and no warning.
+    #[test]
+    fn a_runner_report_makes_the_adapter_usable_with_its_vram() {
+        let parsed = parse_gpu_json_minimal(
+            r#"{"selector":null,"devices":[{"name":"AMD Radeon RX 6800 (RADV NAVI21)","type":"discrete","vendor_id":"1002","device_id":"73bf","driver":"radv","pci":"0000:0b:00.0","local_heap_bytes":17163091968,"select_with":"pci:0000:0b:00.0","able":true,"missing":[],"rebar":true,"warnings":[],"vrs":true}],"chosen":0,"hdr10":null}"#,
+        );
+        assert_eq!(parsed.len(), 1);
+        assert!(parsed[0].usable);
+        assert_eq!(parsed[0].vram_mb, Some(16368));
+        assert_eq!(parsed[0].vrs, Some(true));
+        assert!(!parsed[0].detail.contains(WARNING_MARK));
+        assert!(graphics_check(&parsed).ok);
     }
 
     #[test]
