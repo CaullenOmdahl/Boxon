@@ -140,36 +140,57 @@ fn resolve_unix_so(
     wine_home: Option<&str>,
     is_file: impl Fn(&str) -> bool,
 ) -> String {
+    resolve_lib("libvkback_unix.so", env_override, home, wine_home, is_file)
+        .unwrap_or_else(|| "/tmp/libvkback_unix.so".into())
+}
+
+/// A unix library's path: the override (normalized from a Wine path), else
+/// `$HOME/.cache/boxon-vulkan/bin/<file>` when it is there, else `None`.
+#[cfg(any(windows, test))]
+pub fn resolve_lib(
+    file: &str,
+    env_override: Option<&str>,
+    home: Option<&str>,
+    wine_home: Option<&str>,
+    is_file: impl Fn(&str) -> bool,
+) -> Option<String> {
     if let Some(v) = env_override.map(str::trim).filter(|v| !v.is_empty()) {
-        return normalize_unix_path(v);
+        return Some(normalize_unix_path(v));
     }
     if let Some(raw_home) = home.or(wine_home).map(str::trim).filter(|v| !v.is_empty()) {
         let h = normalize_unix_path(raw_home);
-        let cand = format!("{}/.cache/boxon-vulkan/bin/libvkback_unix.so", h.trim_end_matches('/'));
+        let cand = format!("{}/.cache/boxon-vulkan/bin/{file}", h.trim_end_matches('/'));
         let win = format!("Z:{}", cand.replace('/', "\\"));
         if is_file(&cand) || is_file(&win) {
-            return cand;
+            return Some(cand);
         }
     }
-    "/tmp/libvkback_unix.so".into()
+    None
 }
 
+/// The builtin-stub fallback: `LoadLibraryA(stub_dll)` (a Wine builtin PE stub on `WINEDLLPATH`
+/// paired with `x86_64-unix/<stub>.so`), then `MemoryWineLoadUnixLib` (class 1000) on it.
 #[cfg(windows)]
-fn load_wine_unixlib_builtin(dispatch: Dispatcher) -> Option<(Dispatcher, u64)> {
+fn load_unixlib_builtin(
+    dispatch: Dispatcher,
+    stub_dll: &std::ffi::CStr,
+    who: &str,
+) -> Option<(Dispatcher, u64)> {
     use windows_sys::Win32::System::LibraryLoader::LoadLibraryA;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     // INVARIANT: Older Wine/Proton builds (Ubuntu 24.04 wine 9.0, Steam Proton 9/10, UMU-Proton)
     // lack `MemoryWineLoadUnixLibByName` (class 1002 -> STATUS_INVALID_INFO_CLASS 0xc0000003) but
     // universally implement `MemoryWineLoadUnixLib` (class 1000) for builtin PE stub DLLs paired
-    // with `x86_64-unix/boxon_vkback.so` on `WINEDLLPATH`.
+    // with `x86_64-unix/<stub>.so` on `WINEDLLPATH` (`boxon_vkback`, `boxon_input` #296).
     const MEMORY_WINE_LOAD_UNIX_LIB: u32 = 1000;
+    let stub = stub_dll.to_string_lossy();
     // SAFETY: `LoadLibraryA` takes a NUL-terminated ASCII module name; `NtQueryVirtualMemory`
     // class 1000 fills an 8-byte `unixlib_handle_t` for that loaded builtin module.
     unsafe {
-        let hmod = LoadLibraryA(c"boxon_vkback.dll".as_ptr().cast());
+        let hmod = LoadLibraryA(stub_dll.as_ptr().cast());
         if hmod.is_null() {
             tracing::error!(
-                "vkback: fallback LoadLibraryA(boxon_vkback.dll) failed (ensure WINEDLLPATH includes /usr/lib/boxon/wine or <boxon>/lib/boxon/wine)"
+                "{who}: fallback LoadLibraryA({stub}) failed (ensure WINEDLLPATH includes /usr/lib/boxon/wine or <boxon>/lib/boxon/wine)"
             );
             return None;
         }
@@ -186,40 +207,46 @@ fn load_wine_unixlib_builtin(dispatch: Dispatcher) -> Option<(Dispatcher, u64)> 
             tracing::error!(
                 status = format_args!("{st:#x}"),
                 handle,
-                "vkback: fallback NtQueryVirtualMemory(MemoryWineLoadUnixLib=1000) for boxon_vkback.dll failed"
+                "{who}: fallback NtQueryVirtualMemory(MemoryWineLoadUnixLib=1000) for {stub} failed"
             );
             return None;
         }
-        tracing::info!("vkback: loaded unix library via boxon_vkback.dll builtin fallback (class 1000)");
+        tracing::info!("{who}: loaded unix library via {stub} builtin fallback (class 1000)");
         Some((dispatch, handle))
     }
 }
 
+/// Loads the Wine unix library at `so` (a Unix path): `MemoryWineLoadUnixLibByName` (class 1002),
+/// else the builtin stub `stub_dll` (class 1000; the only try when `so` is `None`). Returns
+/// ntdll's dispatcher and the library's handle, or `None` (logged as `{who}: the unix library
+/// did not load`). One loader for `libvkback_unix.so` and `libboxon_input_unix.so` (#296).
 #[cfg(windows)]
-fn load_wine_unixlib() -> Option<(Dispatcher, u64)> {
+pub fn load_unixlib(
+    so: Option<&str>,
+    stub_dll: &std::ffi::CStr,
+    who: &str,
+) -> Option<(Dispatcher, u64)> {
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let env_so = boxon_core::env::var("BOXON_UMEM_SO")
-        .or_else(|| boxon_core::env::var("BOXON_VKB_UNIX"))
-        .or_else(|| std::env::var("VKB_UNIX_LIB").ok());
-    let home = std::env::var("HOME").ok();
-    let wine_home = std::env::var("WINEHOMEDIR").ok();
-    let so = resolve_unix_so(env_so.as_deref(), home.as_deref(), wine_home.as_deref(), |p| {
-        std::path::Path::new(p).is_file()
-    });
-    // "/a/b.so" -> "\??\Z:\a\b.so"
-    let name: Vec<u16> = format!("\\??\\Z:{}", so.replace('/', "\\")).encode_utf16().collect();
-    let us = UnicodeString {
-        length: (name.len() * 2) as u16,
-        max: (name.len() * 2) as u16,
-        buffer: name.as_ptr(),
-    };
+    let stub = stub_dll.to_string_lossy();
     // SAFETY: lookups in ntdll; the query fills 16 bytes.
     unsafe {
         let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
         let var = GetProcAddress(ntdll, c"__wine_unix_call_dispatcher".as_ptr().cast())?;
         let dispatch_ptr: u64 = *(var as *const u64);
         let dispatch = std::mem::transmute::<u64, Dispatcher>(dispatch_ptr);
+        let Some(so) = so else {
+            return load_unixlib_builtin(dispatch, stub_dll, who);
+        };
+        // "/a/b.so" -> "\??\Z:\a\b.so"
+        let name: Vec<u16> = format!("\\??\\Z:{}", so.replace('/', "\\"))
+            .encode_utf16()
+            .collect();
+        let us = UnicodeString {
+            length: (name.len() * 2) as u16,
+            max: (name.len() * 2) as u16,
+            buffer: name.as_ptr(),
+        };
         let mut res = [0u64; 2];
         let st = NtQueryVirtualMemory(
             GetCurrentProcess(),
@@ -235,18 +262,34 @@ fn load_wine_unixlib() -> Option<(Dispatcher, u64)> {
         tracing::warn!(
             status = format_args!("{st:#x}"),
             %so,
-            "vkback: direct unixlib load (class 1002) unsupported or failed; trying boxon_vkback.dll builtin fallback"
+            "{who}: direct unixlib load (class 1002) unsupported or failed; trying {stub} builtin fallback"
         );
-        if let Some(loaded) = load_wine_unixlib_builtin(dispatch) {
+        if let Some(loaded) = load_unixlib_builtin(dispatch, stub_dll, who) {
             return Some(loaded);
         }
         tracing::error!(
             status = format_args!("{st:#x}"),
             %so,
-            "vkback: the unix library did not load (neither class 1002 nor boxon_vkback.dll class 1000 succeeded)"
+            "{who}: the unix library did not load (neither class 1002 nor {stub} class 1000 succeeded)"
         );
         None
     }
+}
+
+#[cfg(windows)]
+fn load_wine_unixlib() -> Option<(Dispatcher, u64)> {
+    let env_so = boxon_core::env::var("BOXON_UMEM_SO")
+        .or_else(|| boxon_core::env::var("BOXON_VKB_UNIX"))
+        .or_else(|| std::env::var("VKB_UNIX_LIB").ok());
+    let home = std::env::var("HOME").ok();
+    let wine_home = std::env::var("WINEHOMEDIR").ok();
+    let so = resolve_unix_so(
+        env_so.as_deref(),
+        home.as_deref(),
+        wine_home.as_deref(),
+        |p| std::path::Path::new(p).is_file(),
+    );
+    load_unixlib(Some(&so), c"boxon_vkback.dll", "vkback")
 }
 
 #[cfg(windows)]
@@ -333,6 +376,44 @@ mod tests {
 
         let fallback = resolve_unix_so(None, Some("/home/user"), None, |_| false);
         assert_eq!(fallback, "/tmp/libvkback_unix.so");
+    }
+
+    #[test]
+    fn other_unix_libraries_resolve_the_same_way_or_not_at_all() {
+        let input = r"Z:\home\user\.cache\boxon-vulkan\bin\libboxon_input_unix.so";
+        assert_eq!(
+            resolve_lib(
+                "libboxon_input_unix.so",
+                None,
+                Some("/home/user"),
+                None,
+                |p| p == input
+            )
+            .as_deref(),
+            Some("/home/user/.cache/boxon-vulkan/bin/libboxon_input_unix.so")
+        );
+        assert_eq!(
+            resolve_lib(
+                "libboxon_input_unix.so",
+                Some(r"Z:\opt\in.so"),
+                None,
+                None,
+                |_| false
+            )
+            .as_deref(),
+            Some("/opt/in.so")
+        );
+        // Not found: no guess (the stub fallback is tried instead).
+        assert_eq!(
+            resolve_lib(
+                "libboxon_input_unix.so",
+                None,
+                Some("/home/user"),
+                None,
+                |_| false
+            ),
+            None
+        );
     }
 
     #[test]

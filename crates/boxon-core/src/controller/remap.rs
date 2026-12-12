@@ -21,6 +21,7 @@
 //! | `BOXON_PAD_LEDS` | `slot` (player LEDs show the slot) or `off` |
 //! | `BOXON_PROMPT_STYLE` | `auto`, `xbox`, `playstation`, `nintendo` |
 //! | `BOXON_PAD_DB` | a user `SDL_GameControllerDB`-format file, or empty |
+//! | `BOXON_INPUT_BACKEND` | `auto`, `unixlib`, `hid`, `native` (`super::backend`, `#296`) |
 //!
 //! Defaults are the console's behaviour: identity layout (guide, PS and Home
 //! act as Menu, as `#222` did), no dead zone, outer threshold 1, so a run
@@ -32,7 +33,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::{Axis, Control, FaceLayout, Family, LogicalPad, PromptStyle};
+use super::{Axis, BackendRequest, Control, FaceLayout, Family, LogicalPad, PromptStyle};
 use crate::key_bindings::Action;
 
 /// The key of the profile that applies to every pad.
@@ -107,6 +108,8 @@ pub struct ControllerSettings {
     /// A user mapping file (`SDL_GameControllerDB` format) whose lines
     /// override the built-in ones; empty for none.
     pub mapping_db: String,
+    /// How a run reads pads (`#296`, [`super::backend`]).
+    pub input_backend: BackendRequest,
     /// [`ALL_PADS`] and [`Family::id`] keys. Last: TOML writes tables after
     /// plain values.
     pub profiles: BTreeMap<String, Profile>,
@@ -122,6 +125,7 @@ impl Default for ControllerSettings {
             prompt_style: PromptStyle::Auto,
             player_leds: PlayerLeds::Slot,
             mapping_db: String::new(),
+            input_backend: BackendRequest::Auto,
         }
     }
 }
@@ -667,6 +671,10 @@ impl ControllerSettings {
                 canonical.prompt_style.as_str().to_owned(),
             ),
             ("BOXON_PAD_DB", canonical.mapping_db.clone()),
+            (
+                super::backend::BACKEND_VAR,
+                canonical.input_backend.as_str().to_owned(),
+            ),
         ]
     }
 
@@ -722,6 +730,9 @@ impl ControllerSettings {
         }
         if let Some(raw) = var("BOXON_PAD_DB") {
             settings.mapping_db = raw.trim().to_owned();
+        }
+        if let Some(raw) = var(super::backend::BACKEND_VAR) {
+            settings.input_backend = BackendRequest::parse(&raw);
         }
         notes.extend(settings.notes());
         (settings.normalized(), notes)
@@ -894,6 +905,7 @@ mod tests {
                 ("BOXON_PAD_LEDS", "slot".to_owned()),
                 ("BOXON_PROMPT_STYLE", "auto".to_owned()),
                 ("BOXON_PAD_DB", String::new()),
+                ("BOXON_INPUT_BACKEND", "auto".to_owned()),
             ]
         );
         let mut s = ControllerSettings {
@@ -903,6 +915,7 @@ mod tests {
             prompt_style: PromptStyle::PlayStation,
             player_leds: PlayerLeds::Off,
             mapping_db: " /home/u/pads.txt ".to_owned(),
+            input_backend: BackendRequest::Hid,
             ..ControllerSettings::default()
         };
         s.bind(ALL_PADS, "paddle2", "y").unwrap();
@@ -915,6 +928,7 @@ mod tests {
         assert!(notes.is_empty(), "{notes:?}");
         assert_eq!(back, s.normalized());
         assert_eq!(back.mapping_db, "/home/u/pads.txt");
+        assert_eq!(back.input_backend, BackendRequest::Hid);
         // Nothing set: the defaults.
         let (none, _) = ControllerSettings::from_vars(|_| None);
         assert_eq!(none, ControllerSettings::default());
