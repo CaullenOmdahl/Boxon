@@ -1,13 +1,18 @@
-//! DualSense output: the title's four rumble levels as HID output reports.
+//! HID pad output: the title's four rumble levels, the lightbar and the
+//! player LEDs as HID output reports. Started for the DualSense (`#222`);
+//! since `#284` the same engine drives every model Boxon writes to, picked by
+//! [`Protocol`] (DualSense here, DualShock 4 / DualShock 3 / Switch layouts in
+//! [`super::hid_reports`]).
 //!
-//! This is the half of [`super::dualsense`] with no Windows calls, so its
+//! This is the half of [`super::hidpad`] with no Windows calls, so its
 //! encoding and state rules are tested on every host. It owns the user's
-//! haptics settings, both report layouts and [`Output`]; the HID handles
-//! live in `dualsense` and reach this module as a [`ReportSink`].
+//! haptics settings, the DualSense report layouts and [`Output`]; the HID
+//! handles live in `hidpad` and reach this module as a [`ReportSink`].
 //!
 //! Dataflow: `IGameInputDevice::SetRumbleState` -> `gameinput::dispatch_rumble`
 //! -> [`Output::set`] (title thread, never touches the device) -> writer
-//! thread -> [`Output::flush`] -> [`ReportSink::write`].
+//! thread -> [`Output::flush`] -> [`ReportSink::write`]. The slot a pad plays
+//! reaches its player LEDs through [`Output::set_player`] (input poll thread).
 //!
 //! Locks: `port` (the device) is taken before `pending` (the wanted state),
 //! never the other way round. `set` takes `pending` alone, so a slow HID
@@ -99,7 +104,8 @@ pub fn haptics_linear_gain(gain_db: f32) -> f32 {
     10.0_f32.powf(clamped / 20.0)
 }
 
-/// The user's haptics settings.
+/// The user's haptics settings. The lightbar applies to every pad with one
+/// (DualSense, DualShock 4, `#284`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Haptics {
     pub strength: TriggerStrength,
@@ -165,12 +171,13 @@ impl Haptics {
             left_trigger_force: self.strength.scale_force(left),
             right_trigger_force: self.strength.scale_force(right),
             lightbar: BLUE,
+            player: 0,
         }
     }
 }
 
-/// Output state sent to an attached DualSense controller. The default is
-/// everything off.
+/// Output state sent to an attached pad; each [`Protocol`] uses the fields
+/// its model has. The default is everything off.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OutputState {
     pub low_motor: u8,
@@ -178,6 +185,8 @@ pub struct OutputState {
     pub left_trigger_force: u8,
     pub right_trigger_force: u8,
     pub lightbar: [u8; 3],
+    /// Player LEDs: the player number 1 to 4, 0 for off (`#284`).
+    pub player: u8,
 }
 
 impl OutputState {
@@ -188,7 +197,80 @@ impl OutputState {
         left_trigger_force: 0,
         right_trigger_force: 0,
         lightbar: BLUE,
+        player: 0,
     };
+
+    /// Only the fields `protocol`'s model has, so a change to another field
+    /// writes nothing (a Switch pad gets a subcommand only for its lights).
+    fn relevant(self, protocol: Protocol) -> OutputState {
+        match protocol {
+            Protocol::DualSense(_) => self,
+            Protocol::DualShock4(_) => OutputState {
+                left_trigger_force: 0,
+                right_trigger_force: 0,
+                player: 0,
+                ..self
+            },
+            Protocol::DualShock3 => OutputState {
+                low_motor: self.low_motor,
+                high_motor: self.high_motor,
+                player: self.player,
+                ..OutputState::default()
+            },
+            Protocol::Switch => OutputState {
+                player: self.player,
+                ..OutputState::default()
+            },
+        }
+    }
+}
+
+/// Which output reports a pad takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Protocol {
+    DualSense(Transport),
+    DualShock4(Transport),
+    /// USB report `0x01` (sent as a SET_REPORT by `hidpad`).
+    DualShock3,
+    /// Subcommand `0x30` (player lights) only; rumble is not encoded.
+    Switch,
+}
+
+impl Protocol {
+    /// Writes `state`'s report into `buf` and returns its length. `first`
+    /// is the connection's first report.
+    fn encode(
+        self,
+        state: OutputState,
+        mode: LightbarMode,
+        sequence: &mut u8,
+        first: bool,
+        buf: &mut [u8],
+    ) -> usize {
+        use super::hid_reports as reports;
+        let mut put = |r: &[u8]| {
+            buf[..r.len()].copy_from_slice(r);
+            r.len()
+        };
+        match self {
+            Protocol::DualSense(Transport::Usb) => put(&build_usb_report(state, mode)),
+            Protocol::DualSense(Transport::Bluetooth) => {
+                let r = build_bluetooth_report(state, mode, *sequence, first);
+                *sequence = (*sequence + 1) & 0x0f;
+                put(&r)
+            }
+            Protocol::DualShock4(Transport::Usb) => put(&reports::ds4_usb_report(state, mode)),
+            Protocol::DualShock4(Transport::Bluetooth) => {
+                put(&reports::ds4_bluetooth_report(state, mode))
+            }
+            Protocol::DualShock3 => put(&reports::ds3_report(state)),
+            Protocol::Switch => {
+                let r = reports::switch_leds_report(*sequence, state.player);
+                *sequence = (*sequence + 1) & 0x0f;
+                put(&r)
+            }
+        }
+    }
 }
 
 /// How the pad is connected; each has its own output report.
@@ -216,8 +298,12 @@ const COMMON: usize = 47;
 /// `valid_flag0`: compatible vibration, haptics select, right and left
 /// trigger. The other four bits would apply our zeroed audio volumes.
 const VALID_MOTORS: u8 = 0x0f;
-/// `valid_flag1`: lightbar color only.
+/// `valid_flag1`: lightbar color and player LEDs (`#284`).
 const VALID_LIGHTBAR: u8 = 0x04;
+const VALID_PLAYER_LEDS: u8 = 0x10;
+/// The five player LEDs for players 1 to 4, centred as the console lights
+/// them.
+const PLAYER_LEDS: [u8; 4] = [0x04, 0x0a, 0x15, 0x1b];
 /// Trigger effect modes: constant resistance from a position, and released.
 const TRIGGER_RESIST: u8 = 0x01;
 const TRIGGER_OFF: u8 = 0x05;
@@ -225,7 +311,7 @@ const TRIGGER_OFF: u8 = 0x05;
 /// Fills the shared part of an output report.
 fn fill_common(c: &mut [u8], state: OutputState, mode: LightbarMode) {
     c[0] = VALID_MOTORS;
-    c[1] = VALID_LIGHTBAR;
+    c[1] = VALID_LIGHTBAR | VALID_PLAYER_LEDS;
     c[2] = state.high_motor; // right grip
     c[3] = state.low_motor; // left grip
     // Right trigger at 10, left at 21: mode, start position, force.
@@ -240,6 +326,10 @@ fn fill_common(c: &mut [u8], state: OutputState, mode: LightbarMode) {
             c[at] = TRIGGER_OFF;
         }
     }
+    c[43] = match state.player {
+        1..=4 => PLAYER_LEDS[usize::from(state.player - 1)],
+        _ => 0,
+    };
     c[44..47].copy_from_slice(&mode.resolve(state.lightbar));
 }
 
@@ -276,8 +366,9 @@ pub fn build_bluetooth_report(
     r
 }
 
-/// The Bluetooth trailer: IEEE CRC-32 over the byte `0xA2` and then `report`.
-fn output_crc(report: &[u8]) -> u32 {
+/// The Bluetooth trailer: IEEE CRC-32 over the byte `0xA2` and then `report`
+/// (DualSense and DualShock 4).
+pub(crate) fn output_crc(report: &[u8]) -> u32 {
     !std::iter::once(&0xa2)
         .chain(report)
         .fold(!0u32, |crc, &byte| {
@@ -287,7 +378,7 @@ fn output_crc(report: &[u8]) -> u32 {
         })
 }
 
-/// The fields of an input report, in the shape `dualsense::state` takes.
+/// The fields of an input report, in the shape `hid_reports::dualsense_raw` takes.
 #[derive(Debug, PartialEq)]
 pub struct RawInput {
     /// Left X, left Y, right X, right Y.
@@ -335,7 +426,7 @@ const SHUTDOWN_WAIT: Duration = Duration::from_millis(100);
 /// A connected, writable pad.
 struct Port<S> {
     sink: S,
-    transport: Transport,
+    protocol: Protocol,
     /// The user's lightbar setting.
     mode: LightbarMode,
     /// The device's output report length; Windows refuses shorter writes.
@@ -348,24 +439,20 @@ struct Port<S> {
 impl<S: ReportSink> Port<S> {
     fn send(&mut self, state: OutputState, mode: LightbarMode) -> bool {
         let mut buf = [0u8; MAX_REPORT];
-        let len = match self.transport {
-            Transport::Usb => {
-                let r = build_usb_report(state, mode);
-                buf[..r.len()].copy_from_slice(&r);
-                r.len()
-            }
-            Transport::Bluetooth => {
-                let r = build_bluetooth_report(state, mode, self.sequence, self.sent.is_none());
-                self.sequence = (self.sequence + 1) & 0x0f;
-                buf[..r.len()].copy_from_slice(&r);
-                r.len()
-            }
-        };
+        let first = self.sent.is_none();
+        let len = self
+            .protocol
+            .encode(state, mode, &mut self.sequence, first, &mut buf);
         let written = self.sink.write(&buf[..len.max(self.len.min(MAX_REPORT))]);
         if written {
-            self.sent = Some(state);
+            self.sent = Some(state.relevant(self.protocol));
         }
         written
+    }
+
+    /// Whether `state` would change what the pad was last told.
+    fn needs(&self, state: OutputState) -> bool {
+        self.sent != Some(state.relevant(self.protocol))
     }
 }
 
@@ -415,10 +502,27 @@ impl<S: ReportSink> Output<S> {
         }
     }
 
-    /// Wants `state` on the pad. Never blocks on the device; with no pad
-    /// connected it is only remembered.
+    /// Wants `state`'s rumble, triggers and lightbar on the pad; the player
+    /// LEDs stay what [`Output::set_player`] said. Never blocks on the
+    /// device; with no pad connected it is only remembered.
     pub fn set(&self, state: OutputState) {
+        self.update(|target| OutputState {
+            player: target.player,
+            ..state
+        });
+    }
+
+    /// Lights the player LEDs for player `player` (1 to 4; 0 is off).
+    ///
+    /// INVARIANT (#284): rumble ([`Output::set`]) and the slot's lights are
+    /// separate fields of one target, so neither ever undoes the other.
+    pub fn set_player(&self, player: u8) {
+        self.update(|target| OutputState { player, ..target });
+    }
+
+    fn update(&self, change: impl FnOnce(OutputState) -> OutputState) {
         let mut pending = lock(&self.pending);
+        let state = change(pending.target);
         // INVARIANT (#222): nothing restarts a motor after `shutdown`.
         if pending.closed || pending.target == state {
             return;
@@ -428,7 +532,8 @@ impl<S: ReportSink> Output<S> {
         self.changed.notify_all();
     }
 
-    /// Stops motors and releases triggers; later [`Output::set`] calls work.
+    /// Stops motors and releases triggers (the lights stay); later
+    /// [`Output::set`] calls work.
     pub fn reset(&self) {
         self.set(OutputState::IDLE);
     }
@@ -436,7 +541,7 @@ impl<S: ReportSink> Output<S> {
     /// A pad connected. It starts idle, never with rumble asked for before,
     /// and its first flush says so, which releases whatever a killed process
     /// left running. `len` is its output report length.
-    pub fn attach(&self, sink: S, transport: Transport, len: usize, mode: LightbarMode) {
+    pub fn attach(&self, sink: S, protocol: Protocol, len: usize, mode: LightbarMode) {
         let mut port = lock(&self.port);
         let mut pending = lock(&self.pending);
         if pending.closed {
@@ -444,7 +549,7 @@ impl<S: ReportSink> Output<S> {
         }
         *port = Some(Port {
             sink,
-            transport,
+            protocol,
             mode,
             len,
             sequence: 0,
@@ -475,8 +580,8 @@ impl<S: ReportSink> Output<S> {
             pending.target
         };
         // INVARIANT (#222): only changes are written.
-        if port.sent != Some(state) && !port.send(state, port.mode) {
-            tracing::warn!("DualSense output write failed; rumble stops until it reconnects");
+        if port.needs(state) && !port.send(state, port.mode) {
+            tracing::warn!("controller output write failed; rumble stops until it reconnects");
             *slot = None;
         }
     }
@@ -577,11 +682,14 @@ pub(crate) mod tests {
         left_trigger_force: 30,
         right_trigger_force: 40,
         lightbar: [1, 2, 3],
+        player: 0,
     };
+
+    const USB: Protocol = Protocol::DualSense(Transport::Usb);
 
     fn usb() -> (Output<Fake>, Fake) {
         let (out, pad) = (Output::new(), Fake::default());
-        out.attach(pad.clone(), Transport::Usb, 48, LightbarMode::Dynamic);
+        out.attach(pad.clone(), USB, 48, LightbarMode::Dynamic);
         (out, pad)
     }
 
@@ -647,7 +755,7 @@ pub(crate) mod tests {
     fn usb_report_layout() {
         let r = build_usb_report(STATE, LightbarMode::Dynamic);
         let mut expected = [0u8; 48];
-        expected[..5].copy_from_slice(&[0x02, 0x0f, 0x04, 20, 10]);
+        expected[..5].copy_from_slice(&[0x02, 0x0f, 0x14, 20, 10]);
         expected[11..14].copy_from_slice(&[0x01, 0, 40]);
         expected[22..25].copy_from_slice(&[0x01, 0, 30]);
         expected[45..].copy_from_slice(&[1, 2, 3]);
@@ -659,6 +767,11 @@ pub(crate) mod tests {
         assert_eq!(r[45..], [7, 8, 9]);
         let r = build_usb_report(STATE, LightbarMode::Off);
         assert_eq!(r[45..], [0, 0, 0]);
+        // Player LEDs (#284): the console's centred patterns, off for 0.
+        for (player, leds) in [(1, 0x04), (2, 0x0a), (3, 0x15), (4, 0x1b), (0, 0), (7, 0)] {
+            let r = build_usb_report(OutputState { player, ..STATE }, LightbarMode::Dynamic);
+            assert_eq!(r[44], leds, "player {player}");
+        }
     }
 
     #[test]
@@ -670,11 +783,11 @@ pub(crate) mod tests {
         let usb = build_usb_report(STATE, LightbarMode::Dynamic);
         assert_eq!(r[3..50], usb[1..], "the shared part matches USB");
         assert!(r[50..74].iter().all(|&b| b == 0));
-        assert_eq!(r[74..], 0x6d63_7f48_u32.to_le_bytes());
+        assert_eq!(r[74..], 0xfb57_ea3f_u32.to_le_bytes());
 
         let first = build_bluetooth_report(STATE, LightbarMode::Dynamic, 0, true);
         assert_eq!((first[41], first[44]), (0x02, 0x02));
-        assert_eq!(first[74..], 0xd73b_d826_u32.to_le_bytes());
+        assert_eq!(first[74..], 0x410f_4d51_u32.to_le_bytes());
     }
 
     #[test]
@@ -724,7 +837,7 @@ pub(crate) mod tests {
         let (out, pad) = (Output::new(), Fake::default());
         out.attach(
             pad.clone(),
-            Transport::Bluetooth,
+            Protocol::DualSense(Transport::Bluetooth),
             547,
             LightbarMode::Dynamic,
         );
@@ -766,12 +879,7 @@ pub(crate) mod tests {
             ..STATE
         }); // while away
         let pad = Fake::default();
-        out.attach(
-            pad.clone(),
-            Transport::Usb,
-            48,
-            LightbarMode::Fixed([7, 8, 9]),
-        );
+        out.attach(pad.clone(), USB, 48, LightbarMode::Fixed([7, 8, 9]));
         out.flush();
         assert_eq!(pad.last()[3..5], [0, 0]);
         assert_eq!(pad.last()[45..], [7, 8, 9], "the user's color");
@@ -794,7 +902,7 @@ pub(crate) mod tests {
         out.flush();
         out.quiet_now();
         let late = Fake::default();
-        out.attach(late.clone(), Transport::Usb, 48, LightbarMode::Dynamic);
+        out.attach(late.clone(), USB, 48, LightbarMode::Dynamic);
         out.flush();
         assert_eq!((pad.count(), late.count()), (count, 0));
     }
@@ -813,5 +921,75 @@ pub(crate) mod tests {
         let held = lock(&out.pending);
         out.quiet_now();
         drop(held);
+    }
+
+    #[test]
+    fn rumble_and_player_lights_never_undo_each_other() {
+        let (out, pad) = usb();
+        out.set_player(3);
+        out.flush();
+        assert_eq!(pad.last()[44], 0x15);
+        out.set(STATE);
+        out.flush();
+        assert_eq!(
+            (pad.last()[3], pad.last()[44]),
+            (20, 0x15),
+            "rumble keeps the lights"
+        );
+        out.set_player(1);
+        out.flush();
+        assert_eq!(
+            (pad.last()[3], pad.last()[44]),
+            (20, 0x04),
+            "lights keep the rumble"
+        );
+        out.reset();
+        out.flush();
+        assert_eq!((pad.last()[3], pad.last()[44]), (0, 0x04));
+    }
+
+    #[test]
+    fn each_protocol_writes_its_own_report_and_only_relevant_changes() {
+        let cases = [
+            (Protocol::DualShock4(Transport::Usb), 32, 0x05),
+            (Protocol::DualShock4(Transport::Bluetooth), 78, 0x11),
+            (Protocol::DualShock3, 49, 0x01),
+            (Protocol::Switch, 49, 0x01),
+        ];
+        for (protocol, len, id) in cases {
+            let (out, pad) = (Output::new(), Fake::default());
+            out.attach(pad.clone(), protocol, len, LightbarMode::Dynamic);
+            out.flush();
+            assert_eq!(pad.count(), 1, "{protocol:?}: one idle report on connect");
+            assert_eq!((pad.last().len(), pad.last()[0]), (len, id), "{protocol:?}");
+            // Trigger forces mean nothing to these pads: no write.
+            out.set(OutputState {
+                left_trigger_force: 99,
+                ..OutputState::IDLE
+            });
+            out.flush();
+            assert_eq!(pad.count(), 1, "{protocol:?}");
+            out.set_player(2);
+            out.flush();
+            let lit = pad.count();
+            out.set(OutputState {
+                low_motor: 200,
+                ..OutputState::IDLE
+            });
+            out.flush();
+            match protocol {
+                Protocol::Switch => assert_eq!(pad.count(), lit, "no rumble subcommand"),
+                _ => assert_eq!(pad.count(), lit + 1, "{protocol:?} rumble"),
+            }
+        }
+        // The Switch packet counter advances per report.
+        let (out, pad) = (Output::new(), Fake::default());
+        out.attach(pad.clone(), Protocol::Switch, 49, LightbarMode::Dynamic);
+        out.flush();
+        out.set_player(4);
+        out.flush();
+        let reports = lock(&pad.reports).clone();
+        assert_eq!((reports[0][1], reports[1][1]), (0, 1));
+        assert_eq!((reports[0][10], reports[1][11]), (0x30, 0x08));
     }
 }

@@ -4,10 +4,17 @@
 //! turns host state into readings (a new one per change) and runs device
 //! callbacks on connect and disconnect.
 //!
+//! Gamepads (`#284`): XInput pads keep their slots; pads Boxon reads over
+//! HID (`hidpad`: DualSense, DualShock 4 / 3, Switch, anything a mapping
+//! line covers) fill the slots XInput leaves empty. Every pad's reading goes
+//! through the user's remap (`pad_map::mapper`, `boxon_core::controller`)
+//! before the title sees it, and the pad in slot 0 decides the published
+//! prompt style.
+//!
 //! Rumble goes the other way, on the title's thread under the source lock:
 //! `SetRumbleState` -> `Source::rumble` -> [`dispatch_rumble`], then either
-//! XInput or the DualSense output (`dualsense_output`, which never blocks the
-//! caller on the device).
+//! XInput or the HID pad's output (`dualsense_output::Output`, which never
+//! blocks the caller on the device).
 //!
 //! The stand-in pad's keys are matched by **physical scancode**
 //! (`boxon_core::key_bindings`, `#274`), never by virtual key: a virtual key
@@ -30,6 +37,8 @@ use std::time::{Duration, Instant};
 
 #[cfg(any(windows, test))]
 use super::dualsense_output::{Haptics, Output, ReportSink};
+#[cfg(any(windows, test))]
+use boxon_core::controller::PadOutput;
 use boxon_core::key_bindings::{Action, Bindings, Scancode};
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
@@ -175,20 +184,19 @@ impl<S: Source + ?Sized> Source for Box<S> {
     }
 }
 
-/// Sends one pad's four levels where they can play. While a DualSense plays
-/// slot 0 (`on_dualsense`) they become its output state, triggers included.
-/// Otherwise returns the `(low, high)` speeds for XInput, which has no
-/// trigger motors: those are dropped, or folded into the high-frequency
-/// motor when the trigger strength is off.
+/// Sends one pad's four levels where they can play. While a HID pad plays
+/// the slot (`hid`) they become its output state (a DualSense plays the
+/// trigger levels as adaptive-trigger resistance; other models use what
+/// they have). Otherwise returns the `(low, high)` speeds for XInput, which
+/// has no trigger motors: those are dropped, or folded into the
+/// high-frequency motor when the trigger strength is off.
 ///
 /// shortcut: Xbox impulse trigger motors are not driven; XInput cannot.
 #[cfg(any(windows, test))]
 fn dispatch_rumble<S: ReportSink>(
-    slot: usize,
     motors: Motors,
-    on_dualsense: bool,
+    hid: Option<&Output<S>>,
     haptics: Haptics,
-    dualsense: &Output<S>,
 ) -> Option<(u16, u16)> {
     let levels = [
         motors.low,
@@ -198,14 +206,33 @@ fn dispatch_rumble<S: ReportSink>(
     ]
     .map(|speed| f32::from(speed) / f32::from(u16::MAX));
     // INVARIANT (#222): rumble follows the device that plays the slot.
-    if slot == 0 && on_dualsense {
-        dualsense.set(haptics.output_state(levels));
+    if let Some(output) = hid {
+        output.set(haptics.output_state(levels));
         return None;
     }
     let [low, high, ..] = haptics
         .levels(levels)
         .map(|level| (level * f32::from(u16::MAX)).round() as u16);
     Some((low, high))
+}
+
+/// The title's pad for a remapped controller reading: held button actions
+/// become button bits (analog actions are already in the axes).
+#[cfg(any(windows, test))]
+fn pad_state(out: PadOutput) -> PadState {
+    PadState {
+        buttons: Action::ALL
+            .into_iter()
+            .filter(|&a| out.holds(a))
+            .filter_map(button_bit)
+            .fold(0, |all, bit| all | bit),
+        left_trigger: out.left_trigger,
+        right_trigger: out.right_trigger,
+        left_x: out.left_x,
+        left_y: out.left_y,
+        right_x: out.right_x,
+        right_y: out.right_y,
+    }
 }
 
 /// The stand-in pad the keyboard drives, with the configured bindings.
@@ -1412,51 +1439,107 @@ mod host {
         GetForegroundWindow, GetWindowThreadProcessId,
     };
 
-    use super::super::dualsense;
+    use boxon_core::controller::{Control, Family, LogicalPad};
+
+    use super::super::{hidpad, pad_map};
     use super::*;
 
     /// Asking XInput about an empty slot is slow; look again this often.
     const EMPTY_SLOT_RECHECK: Duration = Duration::from_secs(1);
 
-    const BUTTONS: [(u16, u32); 14] = [
-        (XINPUT_GAMEPAD_START, MENU),
-        (XINPUT_GAMEPAD_BACK, VIEW),
-        (XINPUT_GAMEPAD_A, A),
-        (XINPUT_GAMEPAD_B, B),
-        (XINPUT_GAMEPAD_X, X),
-        (XINPUT_GAMEPAD_Y, Y),
-        (XINPUT_GAMEPAD_DPAD_UP, UP),
-        (XINPUT_GAMEPAD_DPAD_DOWN, DOWN),
-        (XINPUT_GAMEPAD_DPAD_LEFT, LEFT),
-        (XINPUT_GAMEPAD_DPAD_RIGHT, RIGHT),
-        (XINPUT_GAMEPAD_LEFT_SHOULDER, LEFT_SHOULDER),
-        (XINPUT_GAMEPAD_RIGHT_SHOULDER, RIGHT_SHOULDER),
-        (XINPUT_GAMEPAD_LEFT_THUMB, LEFT_STICK),
-        (XINPUT_GAMEPAD_RIGHT_THUMB, RIGHT_STICK),
+    const BUTTONS: [(u16, Control); 14] = [
+        (XINPUT_GAMEPAD_START, Control::Start),
+        (XINPUT_GAMEPAD_BACK, Control::Back),
+        (XINPUT_GAMEPAD_A, Control::A),
+        (XINPUT_GAMEPAD_B, Control::B),
+        (XINPUT_GAMEPAD_X, Control::X),
+        (XINPUT_GAMEPAD_Y, Control::Y),
+        (XINPUT_GAMEPAD_DPAD_UP, Control::DpUp),
+        (XINPUT_GAMEPAD_DPAD_DOWN, Control::DpDown),
+        (XINPUT_GAMEPAD_DPAD_LEFT, Control::DpLeft),
+        (XINPUT_GAMEPAD_DPAD_RIGHT, Control::DpRight),
+        (XINPUT_GAMEPAD_LEFT_SHOULDER, Control::LeftShoulder),
+        (XINPUT_GAMEPAD_RIGHT_SHOULDER, Control::RightShoulder),
+        (XINPUT_GAMEPAD_LEFT_THUMB, Control::LeftStick),
+        (XINPUT_GAMEPAD_RIGHT_THUMB, Control::RightStick),
     ];
 
-    /// Raw values, no dead zone: titles apply their own.
-    pub(super) fn convert(pad: &XINPUT_GAMEPAD) -> PadState {
+    /// An XInput pad as an Xbox-layout logical pad. Raw values: the dead
+    /// zone is the user's (`pad_map`), 0 by default, and titles apply their
+    /// own.
+    pub(super) fn convert(pad: &XINPUT_GAMEPAD) -> LogicalPad {
         let stick = |v: i16| (f32::from(v) / 32767.0).max(-1.0);
-        PadState {
-            buttons: BUTTONS
-                .iter()
-                .filter(|(host, _)| pad.wButtons & host != 0)
-                .fold(0, |all, (_, bit)| all | bit),
-            left_trigger: f32::from(pad.bLeftTrigger) / 255.0,
-            right_trigger: f32::from(pad.bRightTrigger) / 255.0,
-            left_x: stick(pad.sThumbLX),
-            left_y: stick(pad.sThumbLY),
-            right_x: stick(pad.sThumbRX),
-            right_y: stick(pad.sThumbRY),
+        let mut logical = LogicalPad {
+            buttons: 0,
+            axes: [
+                stick(pad.sThumbLX),
+                stick(pad.sThumbLY),
+                stick(pad.sThumbRX),
+                stick(pad.sThumbRY),
+                f32::from(pad.bLeftTrigger) / 255.0,
+                f32::from(pad.bRightTrigger) / 255.0,
+            ],
+        };
+        for &(host, control) in &BUTTONS {
+            if pad.wButtons & host != 0 {
+                logical.press(control);
+            }
         }
+        logical
     }
 
     #[derive(Default)]
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
-        /// A DualSense, not an XInput pad, was last read in slot 0.
-        on_dualsense: bool,
+        /// XInput answered for the slot on its last query.
+        xinput: [bool; PADS],
+        /// The HID pad (`hidpad` index) playing each slot.
+        hid: [Option<usize>; PADS],
+    }
+
+    impl Host {
+        /// The HID pad that plays `slot` now, updating who plays it: a pad
+        /// that stops playing a slot stops vibrating.
+        fn assign(&mut self, slot: usize, now: Option<usize>) {
+            let before = std::mem::replace(&mut self.hid[slot], now);
+            if before != now
+                && let Some(old) = before
+            {
+                // INVARIANT (#222): the pad that stops playing the slot
+                // stops vibrating.
+                hidpad::output(old).reset();
+            }
+        }
+
+        fn slot_pad(&mut self, slot: usize) -> Option<(Family, PadState)> {
+            let empty = self.empty_until[slot].is_some_and(|until| Instant::now() < until);
+            if !empty {
+                let mut state = XINPUT_STATE::default();
+                // SAFETY: room for the state.
+                if unsafe { XInputGetState(slot as u32, &mut state) } == 0 {
+                    self.empty_until[slot] = None;
+                    self.xinput[slot] = true;
+                    self.assign(slot, None);
+                    let family = hidpad::xinput_family();
+                    let out = pad_map::mapper(family).apply(convert(&state.Gamepad));
+                    return Some((family, pad_state(out)));
+                }
+                self.empty_until[slot] = Some(Instant::now() + EMPTY_SLOT_RECHECK);
+            }
+            self.xinput[slot] = false;
+            // HID pads (a DualSense, a DualShock, a mapped pad) play the
+            // slots no XInput pad answers in.
+            let now = pad_map::hid_pad_for_slot(slot, &self.xinput, &hidpad::connected());
+            self.assign(slot, now);
+            let index = now?;
+            let reading = hidpad::latest(index)?;
+            hidpad::output(index).set_player(pad_map::player_for_slot(
+                pad_map::settings().player_leds,
+                slot,
+            ));
+            let out = pad_map::mapper(reading.family).apply(reading.pad);
+            Some((reading.family, pad_state(out)))
+        }
     }
 
     impl Source for Host {
@@ -1470,42 +1553,11 @@ mod host {
                 }
                 pad
             };
-            let empty = self.empty_until[slot].is_some_and(|until| Instant::now() < until);
-            if !empty {
-                let mut state = XINPUT_STATE::default();
-                // SAFETY: room for the state.
-                if unsafe { XInputGetState(slot as u32, &mut state) } == 0 {
-                    self.empty_until[slot] = None;
-                    if slot == 0 && std::mem::take(&mut self.on_dualsense) {
-                        // INVARIANT (#222): the pad that stops playing the
-                        // slot stops vibrating.
-                        dualsense::output().reset();
-                    }
-                    return Some(merge_scripted(slot, convert(&state.Gamepad)));
-                }
-                self.empty_until[slot] = Some(Instant::now() + EMPTY_SLOT_RECHECK);
-            }
-            // A DualSense is a HID device, not an XInput one; it plays slot 0
-            // when no XInput pad answers there.
-            let dualsense = (slot == 0).then(dualsense::latest).flatten();
+            let played = self.slot_pad(slot);
             if slot == 0 {
-                self.on_dualsense = dualsense.is_some();
+                pad_map::publish_prompt(played.map(|(family, _)| family));
             }
-            if let Some(pad) = dualsense {
-                return Some(merge_scripted(
-                    slot,
-                    PadState {
-                        buttons: pad.buttons,
-                        left_trigger: pad.left_trigger,
-                        right_trigger: pad.right_trigger,
-                        left_x: pad.left_x,
-                        left_y: pad.left_y,
-                        right_x: pad.right_x,
-                        right_y: pad.right_y,
-                    },
-                ));
-            }
-            None
+            played.map(|(_, pad)| merge_scripted(slot, pad))
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
@@ -1550,13 +1602,8 @@ mod host {
         }
 
         fn rumble(&mut self, slot: usize, motors: Motors) {
-            let Some((low, high)) = dispatch_rumble(
-                slot,
-                motors,
-                self.on_dualsense,
-                Haptics::from_env(),
-                dualsense::output(),
-            ) else {
+            let hid = self.hid.get(slot).copied().flatten().map(hidpad::output);
+            let Some((low, high)) = dispatch_rumble(motors, hid, Haptics::from_env()) else {
                 return;
             };
             let speeds = XINPUT_VIBRATION {
@@ -1587,7 +1634,11 @@ mod host {
             sThumbLY: 32767,
             ..Default::default()
         };
-        let state = convert(&pad);
+        let state = pad_state(
+            boxon_core::controller::ControllerSettings::default()
+                .mapper(Family::XInput)
+                .apply(convert(&pad)),
+        );
         assert_eq!(state.buttons, A | MENU | LEFT);
         assert_eq!(
             (
@@ -1722,14 +1773,7 @@ mod replay {
     /// drive when running inside Proton/Wine (`cfg(windows)`), leaving Windows
     /// drive paths (`C:\...`, `Z:\...`) and native host test paths unchanged.
     pub(super) fn resolve_host_path(raw: &OsStr) -> PathBuf {
-        #[cfg(windows)]
-        if let Some(s) = raw.to_str()
-            && s.starts_with('/')
-            && !s.starts_with("//")
-        {
-            return PathBuf::from(format!("Z:{}", s.replace('/', "\\")));
-        }
-        PathBuf::from(raw)
+        super::super::pad_map::host_path(raw)
     }
 
     #[derive(Clone)]
@@ -2561,7 +2605,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::super::dualsense_output::tests::Fake as FakePad;
-    use super::super::dualsense_output::{LightbarMode, Transport, TriggerStrength};
+    use super::super::dualsense_output::{LightbarMode, Protocol, Transport, TriggerStrength};
     use super::*;
     use crate::HleResolver;
     use crate::HostPolicy;
@@ -3065,9 +3109,8 @@ mod tests {
         }
         fn rumble(&mut self, slot: usize, motors: Motors) {
             let haptics = Haptics::default();
-            if let Some((low, high)) =
-                dispatch_rumble(slot, motors, self.on_dualsense, haptics, &self.out)
-            {
+            let hid = (slot == 0 && self.on_dualsense).then_some(&*self.out);
+            if let Some((low, high)) = dispatch_rumble(motors, hid, haptics) {
                 self.xinput.lock().unwrap().push((slot, low, high));
             }
         }
@@ -3079,7 +3122,12 @@ mod tests {
     fn set_rumble_reaches_the_dualsense_report() {
         let out = Arc::new(Output::new());
         let pad = FakePad::default();
-        out.attach(pad.clone(), Transport::Usb, 48, LightbarMode::Dynamic);
+        out.attach(
+            pad.clone(),
+            Protocol::DualSense(Transport::Usb),
+            48,
+            LightbarMode::Dynamic,
+        );
         let xinput = Arc::new(Mutex::new(Vec::new()));
         let hub = Hub::new(Box::new(DualSenseHost {
             out: Arc::clone(&out),
@@ -3101,6 +3149,67 @@ mod tests {
         assert_eq!(*xinput.lock().unwrap(), [(1, 65535, 32767)]);
     }
 
+    /// `#284`: a HID pad's reading goes through the user's remap (back
+    /// paddle and touchpad to buttons, a face button to a trigger) before the
+    /// title sees it.
+    #[test]
+    fn remapped_controller_readings_reach_the_title_pad() {
+        use boxon_core::controller::{Control, ControllerSettings, Family, LogicalPad};
+        let mut settings = ControllerSettings::default();
+        settings.bind("all", "paddle1", "a").unwrap();
+        settings.bind("dualshock4", "touchpad", "view").unwrap();
+        settings.bind("dualshock4", "y", "left_trigger").unwrap();
+        settings.bind("dualshock4", "guide", "none").unwrap();
+        let mut pad = LogicalPad::default();
+        for c in [
+            Control::Paddle1,
+            Control::Touchpad,
+            Control::Y,
+            Control::Guide,
+        ] {
+            pad.press(c);
+        }
+        pad.axes[0] = 0.5;
+        let state = pad_state(settings.mapper(Family::DualShock4).apply(pad));
+        assert_eq!(state.buttons, A | VIEW);
+        assert_eq!((state.left_trigger, state.left_x), (1.0, 0.5));
+        // The defaults keep #222's PS-as-Menu and add nothing else.
+        let state = pad_state(
+            ControllerSettings::default()
+                .mapper(Family::DualShock4)
+                .apply(pad),
+        );
+        assert_eq!(state.buttons, MENU | Y);
+    }
+
+    /// `#284`: rumble for a slot a DualShock 4 plays becomes its `0x05`
+    /// report; XInput is not asked.
+    #[test]
+    fn rumble_reaches_a_dualshock4_in_any_slot() {
+        let out = Output::new();
+        let pad = FakePad::default();
+        out.attach(
+            pad.clone(),
+            Protocol::DualShock4(Transport::Usb),
+            32,
+            LightbarMode::Fixed([1, 2, 3]),
+        );
+        out.set_player(2);
+        let motors = Motors {
+            low: 65535,
+            high: 32768,
+            left_trigger: 65535,
+            right_trigger: 0,
+        };
+        assert_eq!(
+            dispatch_rumble(motors, Some(&out), Haptics::default()),
+            None
+        );
+        out.flush();
+        let report = pad.last();
+        assert_eq!(report[..9], [0x05, 0x07, 0, 0, 128, 255, 1, 2, 3]);
+    }
+
     #[test]
     fn without_a_dualsense_triggers_drop_or_fold_into_xinput() {
         let out = Output::<FakePad>::new();
@@ -3110,12 +3219,12 @@ mod tests {
             left_trigger: 65535,
             right_trigger: 0,
         };
-        let send = |on_dualsense, strength| {
+        let send = |on_dualsense: bool, strength| {
             let haptics = Haptics {
                 strength,
                 ..Haptics::default()
             };
-            dispatch_rumble(0, motors, on_dualsense, haptics, &out)
+            dispatch_rumble(motors, on_dualsense.then_some(&out), haptics)
         };
         assert_eq!(send(false, TriggerStrength::Medium), Some((65535, 0)));
         assert_eq!(send(false, TriggerStrength::Off), Some((65535, 32768)));

@@ -13,12 +13,13 @@ pub mod apu;
 pub mod audio;
 pub mod display;
 pub mod dsp;
-#[cfg(windows)]
-pub mod dualsense;
 pub mod dualsense_output;
 #[cfg(windows)]
 pub mod files;
 pub mod gameinput;
+pub mod hid_reports;
+#[cfg(windows)]
+pub mod hidpad;
 pub mod kernel;
 #[cfg(windows)]
 pub mod lifecycle;
@@ -26,6 +27,7 @@ pub mod lifecycle;
 pub mod media;
 #[cfg(windows)]
 pub mod net;
+pub mod pad_map;
 pub mod party;
 pub mod speech;
 pub mod storage;
@@ -50,9 +52,12 @@ use crate::HleModule;
 /// Safe to call more than once.
 pub fn before_process_end() {
     // INVARIANT (#222): a pad keeps its motors and trigger resistance after
-    // its handle closes, so every exit path releases it here.
+    // its handle closes, so every exit path releases it here. Since #284
+    // that is every HID pad's output, not only the DualSense's.
     #[cfg(windows)]
-    dualsense::output().shutdown();
+    for output in hidpad::outputs() {
+        output.shutdown();
+    }
     boxon_gpu_vk::unixgate::close();
 }
 
@@ -60,7 +65,9 @@ pub fn before_process_end() {
 /// trigger resistance without waiting on any lock.
 pub fn quiet_controllers() {
     #[cfg(windows)]
-    dualsense::output().quiet_now();
+    for output in hidpad::outputs() {
+        output.quiet_now();
+    }
 }
 
 pub(crate) fn all() -> Vec<HleModule> {
