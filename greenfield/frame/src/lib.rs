@@ -35,6 +35,7 @@ pub mod memrestore;
 pub mod logb;
 pub mod objects;
 pub mod passes;
+pub mod present;
 pub mod rawdesc;
 pub mod rd;
 pub mod texture;

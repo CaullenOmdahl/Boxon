@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex};
 
 mod blend;
+pub mod compose;
 mod fsr;
 mod line;
 mod menu;
@@ -37,9 +38,11 @@ use xcb as platform;
 use win32 as platform;
 
 /// What a present shows: the title's frame (with the compile line over it for a moment after a
-/// wait, `line`), or the last one shown with the compile line over it (`pipewait`).
+/// wait, `line`), or the last one shown with the compile line over it (`pipewait`). `over` is the
+/// `PresentX` UI plane, if any, and `planes` the two planes' validated parameters (#216,
+/// `compose::PlaneDesc`; defaults without them).
 pub enum Source<'a> {
-    Title { src: vk::Image, w: u32, h: u32, fmt: vk::Format, over: Option<(vk::Image, u32, u32, vk::Format)>, line: Option<(&'a str, usize, usize)> },
+    Title { src: vk::Image, w: u32, h: u32, fmt: vk::Format, over: Option<(vk::Image, u32, u32, vk::Format)>, planes: compose::Planes, line: Option<(&'a str, usize, usize)> },
     Overlay { text: &'a str, done: usize, total: usize },
 }
 
@@ -360,20 +363,39 @@ impl Presenter {
         let (ew, eh) = (self.extent.width, self.extent.height);
         unsafe {
             match *what {
-                Source::Title { src, w, h, fmt, over, line } => {
+                Source::Title { src, w, h, fmt, over, planes, line } => {
                     let (ox, oy, bw, bh) = present_rect(ew, eh, w, h, ultrawide_on());
-                    // A shrink, an upscaler enlargement, a 2-plane composite, or present sharpening
-                    // goes through the compute shader (scale.rs); an uncomposited 1:1 copy or plain
-                    // enlargement goes through the blit.
+                    // The compositor model (compose.rs, #216): a shrink (with the `scale` filter),
+                    // an upscaler enlargement, a UI plane, plane rectangles, or RCAS goes through the
+                    // compute shader (scale.rs); an uncomposited 1:1 copy, a plain enlargement, or
+                    // the `blit` filter alone goes through the blit.
                     let sharpen = crate::config_overlay::sharpen();
                     let shrink = (bw as u32) < w || (bh as u32) < h;
                     let enlarge = (bw as u32) > w || (bh as u32) > h;
                     let fsr_on = fsr::FsrHook::cached().allow_compute_upscale();
                     let eff_sharpen = if fsr_on { fsr::default_rcas_sharpness(enlarge, sharpen) } else { sharpen };
-                    let use_scale = shrink || (enlarge && fsr_on) || over.is_some() || eff_sharpen > 0.0;
-                    let flags = if use_scale { scale::flags_for(d, fmt) } else { None };
-                    let filter = match (self.scale.as_mut(), flags) {
-                        (Some(sc), Some(_)) => match sc.prepare(d, cb, src, fmt, bw as u32, bh as u32, over.map(|(img, _, _, fmt)| (img, fmt))) {
+                    let over = over.filter(|&(_, _, _, ofmt)| {
+                        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                        let ok = scale::sampleable(d, ofmt);
+                        if !ok && !SAID.swap(true, Relaxed) {
+                            eprintln!("vkback live: the UI plane's format {ofmt:?} cannot be sampled; it is not composited");
+                        }
+                        ok
+                    });
+                    // INVARIANT (#216): a UI plane, plane rectangles or RCAS always go through the
+                    // compute compositor (scene filtered and sharpened in linear light, then the UI
+                    // composited, then one encode); `Frame::needs_compute` never lets the blit take
+                    // such a frame (`compose::tests::the_compositor_is_used_whenever_the_blit_cannot_do_the_frame`).
+                    let frame = compose::Frame {
+                        scene: compose::PlaneIn { w, h, enc: compose::encoding(fmt), desc: planes.scene },
+                        ui: over.map(|(_, ow, oh, ofmt)| compose::PlaneIn { w: ow, h: oh, enc: compose::encoding(ofmt), desc: planes.ui }),
+                        out: (bw as u32, bh as u32),
+                        filter: crate::config_overlay::present_filter(),
+                        sharpen: eff_sharpen,
+                    };
+                    let use_scale = frame.needs_compute(fsr_on) && scale::sampleable(d, fmt);
+                    let filter = match (self.scale.as_mut(), use_scale) {
+                        (Some(sc), true) => match sc.prepare(d, cb, src, fmt, bw as u32, bh as u32, over.map(|(img, _, _, fmt)| (img, fmt))) {
                             Ok(()) => true,
                             Err(e) => {
                                 eprintln!("vkback live: {e}; this frame is shrunk with the bilinear blit");
@@ -438,7 +460,7 @@ impl Presenter {
                         }
                     }
                     if filter {
-                        self.scale.as_ref().unwrap().record(cb, (w, h), (bw as u32, bh as u32), over.map(|(_, ow, oh, _)| (ow, oh)), flags.unwrap(), eff_sharpen);
+                        self.scale.as_ref().unwrap().record(cb, &frame.push());
                         // The filter's write -> the copies' read, and the clears -> the copies.
                         let b = vk::MemoryBarrier::default()
                             .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
@@ -759,11 +781,11 @@ impl Presenter {
                 self.src_seen = Some((w, h, fmt));
                 log(&format!(
                     "vkback live: presented title frame {w}x{h} {fmt:?} (display-encoded values, averaged in linear light: {}), window {}x{} {:?} {:?} present {:?}; shrink: {}",
-                    match scale::flags_for(d, fmt) {
-                        Some(0) => "float taken as linear",
-                        Some(2) => "sRGB format, decoded by the sampler",
-                        Some(_) => "UNORM decoded with the sRGB curve",
-                        None => "not sampleable",
+                    match (scale::sampleable(d, fmt), compose::encoding(fmt)) {
+                        (false, _) => "not sampleable",
+                        (true, compose::Encoding::Linear) => "float taken as linear",
+                        (true, compose::Encoding::SrgbView) => "sRGB format, decoded by the sampler",
+                        (true, compose::Encoding::SrgbValues) => "UNORM decoded with the sRGB curve",
                     },
                     self.extent.width,
                     self.extent.height,

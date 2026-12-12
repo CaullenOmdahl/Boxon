@@ -98,7 +98,10 @@ pub enum Call<'a> {
     Execute { lists: Vec<Obj> },
     Signal { fence: Obj, value: u64 },
     Wait { fence: Obj, value: u64 },
-    Present { planes: u32, params: Option<&'a [u8]>, resources: Vec<Obj> },
+    /// `PresentX(planes, plane parameters, present parameters)`: the plane count, the planes' first
+    /// structure bytes as recorded, plane 0's resources, and (#216; recordings since then) every
+    /// plane's parameters decoded from the bridge's blob (`crate::present`; empty for older ones).
+    Present { planes: u32, params: Option<&'a [u8]>, resources: Vec<Obj>, plane_params: Option<crate::present::PresentPlanes> },
     CopyPageMappings,
     CopyPageMappingsRanges { count: u32, batches: Option<&'a [u8]>, ranges: Vec<Option<&'a [u8]>>, pool: u64, pool_pages: u32, flags: u32 },
     CreateCbv { desc: Option<&'a [u8]>, handle: u64 },
@@ -382,7 +385,10 @@ pub fn decode_call<'a>(entry: u16, this: u64, args: &'a [u8]) -> Result<CallRec<
         Present => {
             let planes = a.u32();
             let params = a.bytes();
-            Call::Present { planes, params, resources: u64s(a.bytes()) }
+            let resources = u64s(a.bytes());
+            // #216: the plane blob is a trailing argument; older recordings end before it.
+            let plane_params = if a.rest() > 0 { a.bytes().and_then(crate::present::parse) } else { None };
+            Call::Present { planes, params, resources, plane_params }
         }
         CopyPageMappings => Call::CopyPageMappings,
         CopyPageMappingsRanges => {
@@ -694,5 +700,52 @@ mod clear_uav_tests {
             assert_eq!((words, rects.len()), (None, 2));
             assert_eq!((rects[0].left, rects[0].top, rects[0].right, rects[0].bottom), (0, 1, 4, 5));
         }
+    }
+}
+
+#[cfg(test)]
+mod present_tests {
+    use super::*;
+    use crate::present::{encode, PresentPlane};
+
+    fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
+        out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        out.extend_from_slice(b);
+    }
+
+    /// boxon-gpu-vk `queue::present`: planes, the planes' first 24 bytes each, plane 0's resources,
+    /// and (#216) the plane blob; recordings made before #216 stop after the resources.
+    fn wire(blob: Option<&[u8]>) -> Vec<u8> {
+        let mut a = 2u32.to_le_bytes().to_vec();
+        put_bytes(&mut a, &[0u8; 48]);
+        put_bytes(&mut a, &0xA000u64.to_le_bytes());
+        if let Some(b) = blob {
+            put_bytes(&mut a, b);
+        }
+        a
+    }
+
+    #[test]
+    fn present_plane_params_round_trip_and_old_recordings_still_decode() {
+        let old_wire = wire(None);
+        let old = decode_call(Entry::Present as u16, 0, &old_wire).unwrap();
+        let Call::Present { planes, resources, plane_params, .. } = old.call else { panic!("not a present") };
+        assert_eq!((planes, resources, plane_params), (2, vec![0xA000], None));
+
+        let src = Rect { left: 0, top: 0, right: 3840, bottom: 2160 };
+        let dst = [0.25f32, 0.0, 0.75, 1.0].map(f32::to_bits);
+        let ps = vec![
+            PresentPlane { token: 9, resources: vec![0xA000], color_space: 0, flags: 0, src_rects: None, dst_rects: Some(vec![dst]) },
+            PresentPlane { token: 9, resources: vec![0xB000], color_space: 0, flags: 2, src_rects: Some(vec![src]), dst_rects: None },
+        ];
+        let blob = encode(48, &ps);
+        let new_wire = wire(Some(&blob));
+        let r = decode_call(Entry::Present as u16, 0, &new_wire).unwrap();
+        assert_eq!(r.leftover, 0);
+        let Call::Present { plane_params: Some(pp), .. } = r.call else { panic!("no plane params") };
+        assert_eq!(pp.planes, ps);
+        assert_eq!(pp.planes[1].src_rects.as_ref().unwrap()[0], src);
+        assert_eq!(pp.planes[0].dst_rects.as_ref().unwrap()[0].map(f32::from_bits), [0.25, 0.0, 0.75, 1.0]);
+        assert_eq!(pp.planes[1].flags, 2, "the alpha-mode word round-trips");
     }
 }

@@ -1,7 +1,10 @@
 //! In-game quality & graphics configuration overlay state, persistence, and live settings.
 //!
-//! Tier 1 (`vkback` live): PresentMode, Forced Anisotropic Filtering, Mip LOD Bias, Present
-//! Sharpening, Streaming Detile Budget (`VKB_REFRESH_MB`), and Mini-HUD (`Off`/`Compact`/`Detailed`).
+//! Tier 1 (`vkback` live): PresentMode, Forced Anisotropic Filtering, Mip LOD Bias, RCAS Present
+//! Sharpening (scene plane only, before the UI plane, #216), Present Scaling Filter (`scale` = linear
+//! area / Catmull-Rom, `blit` = bilinear; #216), Streaming Detile Budget (`VKB_REFRESH_MB`), and
+//! Mini-HUD (`Off`/`Compact`/`Detailed`). Both present rows are read by `present.rs` at every present
+//! (`present::compose`), so an F10 change applies on the next frame.
 //! Tier 2 (`boxon-loader` / `boxon-gpu-vk` live + `[Restart]`): live Render Scale (`0.50..=1.00`,
 //! clamped `>= 0.67` on FSR Upscaler 7), live FPS Limit (`30`/`40`/`45`/`48`/`60`/`90`/`120`/
 //! `Uncapped`/`Title Native`), plus `[Restart]` Output Resolution and Console Profile persisted
@@ -61,6 +64,37 @@ impl PresentModeChoice {
     }
 }
 
+/// The present scaling filter (#216, `overlay.conf` `present_filter`): how the scene plane is
+/// resampled into the window. Locked to [`PresentFilter::Scale`] in a Series S/X profile.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum PresentFilter {
+    /// Linear-light area filter (shrink) / Catmull-Rom (enlarge): the console-authentic default.
+    #[default]
+    Scale = 0,
+    /// One bilinear tap: `vkCmdBlitImage` when nothing else needs the compositor, else the
+    /// compositor's bilinear mode (the UI plane is composited either way).
+    Blit = 1,
+}
+
+impl PresentFilter {
+    pub fn as_str(self) -> &'static str {
+        match self { Self::Scale => "scale", Self::Blit => "blit" }
+    }
+    pub fn label(self) -> &'static str {
+        match self { Self::Scale => "Linear Area / Catmull-Rom", Self::Blit => "Bilinear Blit" }
+    }
+    pub fn from_u8(v: u8) -> Self {
+        if v == 1 { Self::Blit } else { Self::Scale }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "scale" | "area" | "linear" => Some(Self::Scale),
+            "blit" | "bilinear" => Some(Self::Blit),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MiniHudMode { Off = 0, Compact = 1, Detailed = 2 }
 
@@ -108,6 +142,8 @@ static ANISO: AtomicU8 = AtomicU8::new(0);
 static MIP_BIAS_STEPS: AtomicI8 = AtomicI8::new(0);
 static SAMPLER_EPOCH: AtomicU64 = AtomicU64::new(1);
 static SHARPEN_TENTHS: AtomicU8 = AtomicU8::new(0);
+/// [`PresentFilter`] as u8 (#216).
+static PRESENT_FILTER: AtomicU8 = AtomicU8::new(0);
 static REFRESH_MB: AtomicU32 = AtomicU32::new(64);
 static MIP_DROP: AtomicU8 = AtomicU8::new(0);
 static MAX_TEX_DIM: AtomicU32 = AtomicU32::new(0);
@@ -300,6 +336,7 @@ fn apply_conf_text(s: &mut OverlayState, text: &str) {
             } else if let Ok(sh) = v.parse::<f32>() && sh.is_finite() {
                 SHARPEN_TENTHS.store(if sh <= 0.05 { 0 } else { ((sh * 10.0).round() as u8).clamp(2, 10) }, Ordering::Relaxed);
             },
+            "present_filter" => if let Some(f) = PresentFilter::parse(v) { PRESENT_FILTER.store(f as u8, Ordering::Relaxed); },
             "refresh_mb" => if let Ok(mb) = v.parse::<u32>() && REFRESH_MB_CHOICES.contains(&mb) { REFRESH_MB.store(mb, Ordering::Relaxed); },
             "mip_drop" => if let Ok(md) = v.parse::<u8>() { MIP_DROP.store(md.min(3), Ordering::Relaxed); },
             "max_tex_dim" => if v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("auto") || v == "0" {
@@ -420,6 +457,7 @@ fn format_conf(s: &OverlayState) -> String {
     }
     out.push_str(&format!("vrs_mode = {}\n", crate::dev::vrs::VrsMode::from_u8(VRS_MODE.load(Ordering::Relaxed)).as_str()));
     out.push_str(if QUAD_SAMPLE_FADES.load(Ordering::Relaxed) { "quad_sample_fades = on\n" } else { "quad_sample_fades = off\n" });
+    out.push_str(&format!("present_filter = {}\n", PresentFilter::from_u8(PRESENT_FILTER.load(Ordering::Relaxed)).as_str()));
     out
 }
 
@@ -644,6 +682,20 @@ pub fn sharpen() -> f32 {
     if t == 0 { 0.0 } else { f32::from(t) * 0.1 }
 }
 
+/// The present scaling filter (#216), read at every present. A locked Series S/X profile is always
+/// [`PresentFilter::Scale`] (console-authentic linear-light scaling, AGENTS.md rule 8).
+#[inline]
+pub fn present_filter() -> PresentFilter {
+    if !INIT_DONE.load(Ordering::Acquire) {
+        let mut g = state().lock().unwrap_or_else(|p| p.into_inner());
+        ensure_init(&mut g);
+    }
+    if PROFILE_LOCKED.load(Ordering::Relaxed) {
+        return PresentFilter::Scale;
+    }
+    PresentFilter::from_u8(PRESENT_FILTER.load(Ordering::Relaxed))
+}
+
 #[inline]
 pub fn refresh_mb() -> u32 {
     REFRESH_MB.load(Ordering::Relaxed)
@@ -834,9 +886,12 @@ fn keep_visible(g: &mut OverlayState, _count: usize) {
     }
 }
 
+/// Rows of the Renderer tab (`snapshot`); every one is reachable by `NAV_UP` / `NAV_DOWN`.
+const RENDERER_ROWS: usize = 10;
+
 fn row_count(g: &OverlayState) -> usize {
     match g.tab {
-        Tab::Renderer => 8,
+        Tab::Renderer => RENDERER_ROWS,
         Tab::Display => 4,
         Tab::ExternalConfig => match &g.ext_schema {
             None => 1,
@@ -856,10 +911,10 @@ fn cycle_index(len: usize, cur: usize, dir: i32) -> usize {
 fn adjust_row(g: &mut OverlayState, dir: i32, confirm: bool) {
     if PROFILE_LOCKED.load(Ordering::Relaxed) {
         // The locked Series S/X profiles are the hardware spec: aniso, mip bias,
-        // sharpen, mip drop, and every Display row stay native. Host-only rows
-        // (present mode, detile budget, mini-HUD) remain adjustable.
+        // sharpen, mip drop, VRS, LOD fades, the present filter, and every Display row
+        // stay native. Host-only rows (present mode, detile budget, mini-HUD) remain adjustable.
         let locked = match g.tab {
-            Tab::Renderer => matches!(g.selected, 1 | 2 | 3 | 6 | 7 | 8),
+            Tab::Renderer => matches!(g.selected, 1 | 2 | 3 | 6 | 7 | 8 | 9),
             Tab::Display => true,
             Tab::ExternalConfig => false,
         };
@@ -928,6 +983,11 @@ fn adjust_row(g: &mut OverlayState, dir: i32, confirm: bool) {
                 8 => {
                     let on = QUAD_SAMPLE_FADES.load(Ordering::Relaxed);
                     QUAD_SAMPLE_FADES.store(!on, Ordering::Relaxed);
+                }
+                // Present scaling filter (#216).
+                9 => {
+                    let cur = PRESENT_FILTER.load(Ordering::Relaxed) as usize;
+                    PRESENT_FILTER.store(cycle_index(2, cur.min(1), dir) as u8, Ordering::Relaxed);
                 }
                 _ => {}
             }
@@ -1026,7 +1086,7 @@ pub fn snapshot() -> MenuSnapshot {
             MenuRow { label: "Present Mode".into(), value: present_mode().label().into(), restart_required: false },
             MenuRow { label: "Forced Aniso".into(), value: match aniso_override() { 0 => "Off".into(), a => format!("{a}x") }, restart_required: false },
             MenuRow { label: "Mip LOD Bias".into(), value: format!("{:+.2}", mip_lod_bias()), restart_required: false },
-            MenuRow { label: "Present Sharpen".into(), value: match SHARPEN_TENTHS.load(Ordering::Relaxed) { 0 => "Off".into(), t => format!("{:.1}", f32::from(t) * 0.1) }, restart_required: false },
+            MenuRow { label: "RCAS Sharpen (Scene)".into(), value: match SHARPEN_TENTHS.load(Ordering::Relaxed) { 0 => "Off".into(), t => format!("{:.1}", f32::from(t) * 0.1) }, restart_required: false },
             MenuRow { label: "Detile Budget".into(), value: format!("{} MiB", refresh_mb()), restart_required: false },
             MenuRow { label: "Mini-HUD".into(), value: mini_hud_mode().label().into(), restart_required: false },
             MenuRow {
@@ -1042,6 +1102,11 @@ pub fn snapshot() -> MenuSnapshot {
             MenuRow {
                 label: if PROFILE_LOCKED.load(Ordering::Relaxed) { "LOD Dither Fades (locked)".into() } else { "LOD Dither Fades".into() },
                 value: if quad_sample_fades() { "On (Console Native)".into() } else { "Off".into() },
+                restart_required: false,
+            },
+            MenuRow {
+                label: if PROFILE_LOCKED.load(Ordering::Relaxed) { "Present Filter (locked)".into() } else { "Present Filter".into() },
+                value: present_filter().label().into(),
                 restart_required: false,
             },
         ],
@@ -1357,6 +1422,53 @@ precision = 2
         assert!(quad_sample_fades(), "a locked profile is console native whatever the setting");
         PROFILE_LOCKED.store(false, Ordering::Relaxed);
         QUAD_SAMPLE_FADES.store(true, Ordering::Relaxed);
+    }
+
+    /// `present_filter` (#216): parsed from `overlay.conf` and written back, cycled by the F10
+    /// Renderer row (every row reachable), and locked to `scale` by a Series S/X profile.
+    #[test]
+    fn present_filter_roundtrips_cycles_and_is_locked_by_a_profile() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        {
+            let mut st = state().lock().unwrap_or_else(|p| p.into_inner());
+            st.initialized = true;
+            st.conf_path_override = None;
+            st.tab = Tab::Renderer;
+            INIT_DONE.store(true, Ordering::Release);
+        }
+        PROFILE_LOCKED.store(false, Ordering::Relaxed);
+        PRESENT_FILTER.store(0, Ordering::Relaxed);
+        assert_eq!(present_filter(), PresentFilter::Scale, "scale by default");
+        let mut g = OverlayState { initialized: true, ..Default::default() };
+        apply_conf_text(&mut g, "present_filter = blit\n");
+        assert_eq!(present_filter(), PresentFilter::Blit);
+        assert!(format_conf(&g).contains("present_filter = blit\n"));
+        apply_conf_text(&mut g, "present_filter = nonsense\n");
+        assert_eq!(present_filter(), PresentFilter::Blit, "an unknown value leaves it");
+        apply_conf_text(&mut g, "present_filter = scale\n");
+        assert!(format_conf(&g).contains("present_filter = scale\n"));
+
+        // Every Renderer row is reachable and the last one is the filter.
+        assert_eq!(snapshot().rows.len(), RENDERER_ROWS);
+        assert_eq!(row_count(&g), RENDERER_ROWS);
+        assert!(snapshot().rows[9].label.starts_with("Present Filter"));
+        assert!(snapshot().rows[3].label.starts_with("RCAS Sharpen"));
+        g.tab = Tab::Renderer;
+        g.selected = 9;
+        adjust_row(&mut g, 1, false);
+        assert_eq!(present_filter(), PresentFilter::Blit);
+        adjust_row(&mut g, -1, false);
+        assert_eq!(present_filter(), PresentFilter::Scale);
+
+        // A locked profile: the row does not move and the effective filter is `scale`.
+        PRESENT_FILTER.store(1, Ordering::Relaxed);
+        PROFILE_LOCKED.store(true, Ordering::Relaxed);
+        assert_eq!(present_filter(), PresentFilter::Scale, "a Series profile is console native");
+        adjust_row(&mut g, 1, false);
+        assert_eq!(PRESENT_FILTER.load(Ordering::Relaxed), 1, "the locked row did not move");
+        assert!(snapshot().rows[9].label.contains("locked"));
+        PROFILE_LOCKED.store(false, Ordering::Relaxed);
+        PRESENT_FILTER.store(0, Ordering::Relaxed);
     }
 
     #[test]

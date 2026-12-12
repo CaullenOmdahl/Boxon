@@ -36,6 +36,7 @@ function inferOverlayProfileMode(cfg) {
   const controllerNative =
     (cfg.trigger_haptics || "medium") === "medium" && (cfg.controller_lightbar || "dynamic") === "dynamic";
   const xdspReverb = cfg.xdsp_reverb ?? true;
+  const presentFilter = cfg.present_filter || "scale";
   const autoScale = cfg.render_scale_auto ?? false;
   const scale = Number(cfg.render_scale ?? 1.0);
   const present = cfg.present_mode || "mailbox";
@@ -55,6 +56,7 @@ function inferOverlayProfileMode(cfg) {
     quadFades &&
     controllerNative &&
     xdspReverb &&
+    presentFilter === "scale" &&
     fpsNative &&
     present === "mailbox" &&
     shadow === "native" &&
@@ -578,6 +580,9 @@ function renderProfiles() {
   const shownRes = isPw ? "3840x2160" : cfg.output_resolution;
   const shownAniso = isPw ? "off" : cfg.aniso;
   const shownSharpen = isPw ? 0 : Number(cfg.sharpen ?? 0);
+  // #216: the present scaling filter (`overlay.conf` `present_filter`); PortWatch and the Series
+  // profiles lock the console's linear-light scaling.
+  const shownPresentFilter = isPw ? "scale" : (cfg.present_filter === "blit" ? "blit" : "scale");
   const shownGamescope = isPw ? true : cfg.use_gamescope;
   const shownMipDrop = isPw ? 0 : Number(cfg.mip_drop ?? 0);
   const shownBudgetMb = isPw ? 0 : Number(cfg.streaming_budget_mb ?? 0);
@@ -668,8 +673,8 @@ function renderProfiles() {
                <div class="muted" style="font-size:12.5px;margin-top:4px;">
                  ${
                    profileMode === "series-s"
-                     ? "1920x1080 Base Target · Render Scale 1.00× · Ray Tracing On · LOD Dither Fades On · Medium Trigger Haptics · Dynamic Lightbar · 60 FPS · Mailbox Present · Native Shadows · Mip Drop 0 · Auto Pool Budget"
-                     : "3840x2160 Base Target · Render Scale 0.67× · Ray Tracing On · LOD Dither Fades On · Medium Trigger Haptics · Dynamic Lightbar · 60 FPS · Mailbox Present · Native Shadows · Mip Drop 0 · Auto Pool Budget"
+                     ? "1920x1080 Base Target · Render Scale 1.00× · Ray Tracing On · LOD Dither Fades On · Medium Trigger Haptics · Dynamic Lightbar · 60 FPS · Mailbox Present · Linear-Light Present Scaling + UI Composite · Native Shadows · Mip Drop 0 · Auto Pool Budget"
+                     : "3840x2160 Base Target · Render Scale 0.67× · Ray Tracing On · LOD Dither Fades On · Medium Trigger Haptics · Dynamic Lightbar · 60 FPS · Mailbox Present · Linear-Light Present Scaling + UI Composite · Native Shadows · Mip Drop 0 · Auto Pool Budget"
                  }
                </div>
              </div>`
@@ -831,7 +836,13 @@ function renderProfiles() {
                    .join("")}
                </div>
 
-               <div class="form-label">Present sharpening</div>
+               <div class="form-label">Present scaling filter ${pwLock} ${hintTip("How the game frame is resampled into the window, in linear light, with the 4K UI plane composited over it in linear light either way. Linear Area / Catmull-Rom is console-authentic (what Series S / Series X lock); Bilinear Blit uses one bilinear tap. Takes effect live from F10, Renderer.")}</div>
+               <div class="segmented">
+                 <button class="seg-btn ${shownPresentFilter === "scale" ? "active" : ""}" data-ov-present-filter="scale" type="button" ${isPw ? "disabled" : ""}>Linear Area / Catmull-Rom</button>
+                 <button class="seg-btn ${shownPresentFilter === "blit" ? "active" : ""}" data-ov-present-filter="blit" type="button" ${isPw ? "disabled" : ""}>Bilinear Blit</button>
+               </div>
+
+               <div class="form-label">RCAS present sharpening ${hintTip("Sharpens the game scene (plane 0) only, in linear light, before the UI plane is composited: HUD and subtitles are never sharpened. 0 = Off.")}</div>
                <div class="range-wrap">
                  <input id="inp-sharpen" type="range" min="0" max="1" step="0.1" value="${shownSharpen}">
                  <span id="lbl-sharpen" class="mono">${shownSharpen <= 0.05 ? "Off" : shownSharpen.toFixed(1)}</span>
@@ -1434,8 +1445,8 @@ function bindViewHandlers(root) {
 
   // Overlay & Profiles
   const LOCKED_PROFILES = {
-    "series-s": { label: "Series S", console_profile: "series-s", output_resolution: "1920x1080", render_scale_auto: false, render_scale: 0.67, rt_enabled: true, quad_sample_fades: true, trigger_haptics: "medium", controller_lightbar: "dynamic", xdsp_reverb: true, present_mode: "mailbox", shadow_scale: "native", mip_drop: 0, streaming_budget_mb: 0, sharpen: 0, aniso: "off", upscaler: "auto", vrs_mode: "native" },
-    "series-x": { label: "Series X", console_profile: "series-x", output_resolution: "3840x2160", render_scale_auto: false, render_scale: 0.67, rt_enabled: true, quad_sample_fades: true, trigger_haptics: "medium", controller_lightbar: "dynamic", xdsp_reverb: true, present_mode: "mailbox", shadow_scale: "native", mip_drop: 0, streaming_budget_mb: 0, sharpen: 0, aniso: "off", upscaler: "auto", vrs_mode: "native" },
+    "series-s": { label: "Series S", console_profile: "series-s", output_resolution: "1920x1080", render_scale_auto: false, render_scale: 0.67, rt_enabled: true, quad_sample_fades: true, trigger_haptics: "medium", controller_lightbar: "dynamic", xdsp_reverb: true, present_filter: "scale", present_mode: "mailbox", shadow_scale: "native", mip_drop: 0, streaming_budget_mb: 0, sharpen: 0, aniso: "off", upscaler: "auto", vrs_mode: "native" },
+    "series-x": { label: "Series X", console_profile: "series-x", output_resolution: "3840x2160", render_scale_auto: false, render_scale: 0.67, rt_enabled: true, quad_sample_fades: true, trigger_haptics: "medium", controller_lightbar: "dynamic", xdsp_reverb: true, present_filter: "scale", present_mode: "mailbox", shadow_scale: "native", mip_drop: 0, streaming_budget_mb: 0, sharpen: 0, aniso: "off", upscaler: "auto", vrs_mode: "native" },
   };
   root.querySelectorAll("[data-ov-profile-mode]").forEach((btn) => {
     btn.onclick = async () => {
@@ -1459,6 +1470,7 @@ function bindViewHandlers(root) {
       state.config.trigger_haptics = p.trigger_haptics;
       state.config.controller_lightbar = p.controller_lightbar;
       state.config.xdsp_reverb = p.xdsp_reverb;
+      state.config.present_filter = p.present_filter;
       state.config.present_mode = p.present_mode;
       state.config.shadow_scale = p.shadow_scale;
       state.config.mip_drop = p.mip_drop;
@@ -1563,6 +1575,13 @@ function bindViewHandlers(root) {
     btn.onclick = () => {
       if (btn.disabled) return;
       state.config.vrs_mode = btn.dataset.ovVrs === "off" ? "off" : "native";
+      render();
+    };
+  });
+  root.querySelectorAll("[data-ov-present-filter]").forEach((btn) => {
+    btn.onclick = () => {
+      if (btn.disabled) return;
+      state.config.present_filter = btn.dataset.ovPresentFilter === "blit" ? "blit" : "scale";
       render();
     };
   });

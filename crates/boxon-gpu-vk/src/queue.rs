@@ -278,16 +278,21 @@ fn system_timestamp() -> u64 {
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
 
-/// A present: recorded; vkback shows the first plane's first resource in the title's window.
+/// A present: recorded; vkback composites the planes (scene, and the UI plane when there is one) into
+/// the title's window, with every plane's parameters (#216, `present_planes`).
 extern "system" fn present(
     this: This,
     planes: u32,
     plane_parameters: *const Plane,
     _parameters: *const u8,
 ) -> HRESULT {
+    // #216: every plane's parameters (rectangles, colour space, flags) follow as one blob read with
+    // fault-safe copies (`present_planes`); vkback's compositor validates and applies them.
+    #[cfg(all(windows, feature = "vklive"))]
+    let plane_blob = if crate::record::taking() { crate::present_planes::record_blob(plane_parameters.cast(), planes) } else { Vec::new() };
     // SAFETY: the title passes a valid `plane_parameters` for `planes > 0`; the pointer is checked non-null here.
     #[cfg(all(windows, feature = "vklive"))]
-    crate::record::call!(crate::record::Entry::Present, this, planes, crate::record::Bytes::of(plane_parameters, planes as usize), crate::record::Bytes::of(if planes > 0 && !plane_parameters.is_null() { unsafe { (*plane_parameters).resources } } else { std::ptr::null() }, if planes > 0 && !plane_parameters.is_null() { unsafe { (*plane_parameters).count as usize } } else { 0 }));
+    crate::record::call!(crate::record::Entry::Present, this, planes, crate::record::Bytes::of(plane_parameters, planes as usize), crate::record::Bytes::of(if planes > 0 && !plane_parameters.is_null() { unsafe { (*plane_parameters).resources } } else { std::ptr::null() }, if planes > 0 && !plane_parameters.is_null() { unsafe { (*plane_parameters).count as usize } } else { 0 }), crate::record::Bytes(plane_blob.as_ptr(), plane_blob.len()));
     let called = crate::timeline::span("the title's Present");
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::title_thread();
