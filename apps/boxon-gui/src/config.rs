@@ -81,7 +81,9 @@ pub struct GlobalConfig {
     pub key_bindings: Overrides,
     /// Physical controllers (#284): remap profiles, dead zones, Nintendo labels, player LEDs,
     /// prompt style and the user's mapping file. Exported by `ControllerSettings::to_env`, which
-    /// `boxon-hle` `pad_map::settings` reads with `ControllerSettings::from_vars`.
+    /// `boxon-hle` `pad_map::settings` reads with `ControllerSettings::from_vars`. Read
+    /// leniently: see [`deserialize_controller`].
+    #[serde(deserialize_with = "deserialize_controller")]
     pub controller: ControllerSettings,
 }
 
@@ -491,6 +493,53 @@ where
             List::Other(_) => None,
         })
         .collect())
+}
+
+/// Reads `[controller]` without ever failing the whole file (#284).
+///
+/// INVARIANT (#284): as for `[key_bindings]` (#274), `backend::get_bootstrap`
+/// loads the config with `unwrap_or_default()`, so one value
+/// `ControllerSettings` cannot hold (`player_leds = "blink"`,
+/// `deadzone = "x"`, a remap entry that is not a string) would otherwise
+/// reset every launcher setting. Each field that does not read keeps its
+/// default, a remap entry that is not a string is dropped (unknown ids are
+/// reported by `ControllerSettings::notes` and dropped by `normalized`), and
+/// a `controller` that is not a table is ignored.
+fn deserialize_controller<'de, D>(
+    deserializer: D,
+) -> std::result::Result<ControllerSettings, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let Ok(toml::Value::Table(table)) = toml::Value::deserialize(deserializer) else {
+        return Ok(ControllerSettings::default());
+    };
+    let mut usable = toml::Table::new();
+    for (key, mut value) in table {
+        if key == "profiles"
+            && let toml::Value::Table(profiles) = &mut value
+        {
+            profiles.retain(|_, profile| profile.is_table());
+            for (_, profile) in profiles.iter_mut() {
+                if let toml::Value::Table(parts) = profile {
+                    parts.retain(|_, part| part.is_table());
+                    for (_, part) in parts.iter_mut() {
+                        if let toml::Value::Table(entries) = part {
+                            entries.retain(|_, v| v.is_str());
+                        }
+                    }
+                }
+            }
+        }
+        let one = toml::Table::from_iter([(key.clone(), value.clone())]);
+        if toml::Value::Table(one)
+            .try_into::<ControllerSettings>()
+            .is_ok()
+        {
+            usable.insert(key, value);
+        }
+    }
+    Ok(toml::Value::Table(usable).try_into().unwrap_or_default())
 }
 
 fn default_vulkan_backend() -> String {
@@ -984,6 +1033,44 @@ mod tests {
         assert_eq!(
             load_global_config(&path).unwrap().controller,
             cfg.controller
+        );
+    }
+
+    /// #284: a bad `[controller]` value keeps that field's default and never resets the other
+    /// launcher settings (the same rule as `[key_bindings]`, #274).
+    #[test]
+    fn a_bad_controller_value_never_resets_the_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("boxon-gui.toml");
+        std::fs::write(
+            &path,
+            "fps_limit = 30\n\
+             [controller]\nplayer_leds = \"blink\"\ndeadzone = \"x\"\nnintendo_labels = true\n\
+             prompt_style = \"playstation\"\nmapping_db = 7\n\
+             [controller.profiles.all.buttons]\na = 3\nb = \"a\"\n\
+             [controller.profiles.dualsense]\nbuttons = \"touchpad\"\n",
+        )
+        .unwrap();
+        let cfg = load_global_config(&path).unwrap();
+        assert_eq!(cfg.fps_limit, 30);
+        let c = &cfg.controller;
+        assert_eq!(c.player_leds, ControllerSettings::default().player_leds);
+        assert_eq!(c.deadzone, 0.0);
+        assert!(c.nintendo_labels);
+        assert_eq!(
+            c.prompt_style,
+            boxon_core::controller::PromptStyle::PlayStation
+        );
+        assert_eq!(c.mapping_db, "");
+        assert_eq!(c.profiles.len(), 1);
+        assert_eq!(c.profiles["all"].buttons.len(), 1);
+        assert_eq!(c.profiles["all"].buttons["b"], "a");
+
+        std::fs::write(&path, "fps_limit = 30\ncontroller = 5\n").unwrap();
+        let cfg = load_global_config(&path).unwrap();
+        assert_eq!(
+            (cfg.fps_limit, cfg.controller),
+            (30, ControllerSettings::default())
         );
     }
 
