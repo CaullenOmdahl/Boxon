@@ -1868,6 +1868,31 @@ mod tests {
         assert_eq!(f.get(&(4096 + 4096)), Some(&(100_000 - 3096 - 4096)));
     }
 
+    /// The scan weighs exactly `FIT_CANDIDATES` fits: the least padded of them wins even when a gap-free fit
+    /// lies one range further, and a gap-free fit among them is taken (`#273`).
+    #[test]
+    fn padding_weighs_at_most_fit_candidates_fits_273() {
+        // Fits whose gap shrinks with the address, then a gap-free one as fit number `FIT_CANDIDATES + 1`.
+        let gapped = |n: u64| {
+            (0..n)
+                .map(|i| (i * MIB + 16 * (i + 1), 65536))
+                .collect::<BTreeMap<u64, u64>>()
+        };
+        let k = FIT_CANDIDATES as u64;
+        let mut f = gapped(k);
+        f.insert(k * MIB, 65536);
+        let last = (k - 1) * MIB;
+        assert_eq!(
+            take_fit(&mut f, &mut None, 4096, 4096),
+            Some((last + 4096, 4096 - 16 * k)),
+            "the 17th fit is not weighed"
+        );
+        // The gap-free fit as the last weighed candidate wins.
+        let mut f = gapped(k - 1);
+        f.insert(last, 65536);
+        assert_eq!(take_fit(&mut f, &mut None, 4096, 4096), Some((last, 0)));
+    }
+
     /// Property: over random free lists, sizes and power-of-two alignments, `take_fit` answers exactly when
     /// the first fit does, never pads more than it, hands out an aligned piece inside one free range,
     /// removes only that piece, and keeps the counted lengths and joins consistent.
