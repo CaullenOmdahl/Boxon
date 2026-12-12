@@ -139,6 +139,15 @@ pub mod root;
 mod root_blob;
 #[cfg(windows)]
 mod safecopy;
+
+/// Reads title memory at `src` into `dst` without faulting; false if a page of it cannot be read
+/// (never mapped, or unmapped or freed meanwhile by the title). For readers of title memory that
+/// run off the title's threads and outlive the call that named it: the audio DSP's impulse
+/// response preparation (`boxon-hle` `dsp::prep`, #219).
+#[cfg(windows)]
+pub fn read_title_memory(src: *const u8, dst: &mut [u8]) -> bool {
+    safecopy::read_into(src, dst)
+}
 pub mod sampler_feedback;
 #[cfg(windows)]
 mod spread;
