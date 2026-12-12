@@ -1923,6 +1923,16 @@ mod tests {
         assert_eq!(env_get(&pw_plan.env, "BOXON_RT").as_deref(), Some("1"));
         assert_eq!(env_get(&pw_plan.env, "VKB_VRS_MODE").as_deref(), Some("native"));
         assert_eq!(env_get(&pw_plan.env, "BOXON_HDR").as_deref(), Some("sdr"));
+        // Rule 10 (#217): the CLI harness (tools/run-env.sh: smoke-gate, playtest) exports the same
+        // HDR settings as a PortWatch launch, so it never falls back to vkback's `auto`.
+        let run_env = include_str!("../../../tools/run-env.sh");
+        for k in ["BOXON_HDR", "BOXON_HDR_NITS", "BOXON_HDR_PAPER_WHITE"] {
+            let v = env_get(&pw_plan.env, k).unwrap();
+            assert!(
+                run_env.contains(&format!("export {k}=\"{v}\"\n")),
+                "tools/run-env.sh must export {k}=\"{v}\" (PortWatch)"
+            );
+        }
         assert_eq!(env_get(&pw_plan.env, "BOXON_FPS_LIMIT").as_deref(), Some("0"));
         assert_eq!(
             env_get(&pw_plan.env, "BOXON_FRAME_INTERVAL_MS").as_deref(),
