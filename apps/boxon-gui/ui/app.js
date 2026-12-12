@@ -1466,14 +1466,26 @@ function browserPads() {
   return Array.from(navigator.getGamepads() || []).filter(Boolean);
 }
 
-// The browser pad shown for the device: the user's pick, else the one with its ids, else the first.
+// The selected device's entry in the device list (null for "All controllers").
+function calDevice() {
+  return calDevices().find((d) => d.key === state.cal.device) || null;
+}
+
+// The browser pads that are the selected device: those whose Gamepad id carries its vendor and product.
+function calMatchingPads() {
+  const dev = calDevice();
+  if (!dev || !dev.vendor) return [];
+  const want = `${String(dev.vendor).toLowerCase().padStart(4, "0")}:${String(dev.product).toLowerCase().padStart(4, "0")}`;
+  return browserPads().filter((p) => (padIds(p.id) || []).join(":") === want);
+}
+
+// The browser pad shown for the device: the user's pick among the pads with its ids, else the first of those.
+// INVARIANT (#297): a capture reads only a pad whose ids match the selected device, never "the first pad", or
+// another pad's centre and range could be saved under this device. "All controllers" shows any pad (live view
+// only; captures are blocked there).
 function calPad() {
-  const pads = browserPads();
-  const picked = pads.find((p) => p.index === state.cal.pad);
-  if (picked) return picked;
-  const dev = calDevices().find((d) => d.key === state.cal.device);
-  const byIds = dev && dev.vendor ? pads.find((p) => (padIds(p.id) || []).join(":") === `${dev.vendor}:${dev.product}`) : null;
-  return byIds || pads[0] || null;
+  const pads = state.cal.device === "all" ? browserPads() : calMatchingPads();
+  return pads.find((p) => p.index === state.cal.pad) || pads[0] || null;
 }
 
 // A browser pad's reading in the runtime's order: sticks with Y up, triggers 0..1.
@@ -1487,8 +1499,10 @@ function padAxes(pad) {
 function calCaptureBlock() {
   if (typeof navigator.getGamepads !== "function") return "This launcher's web view has no Gamepad API, so it cannot read live axes; set the values by hand.";
   if (state.cal.device === "all") return "Centre and range belong to one pad: choose it above.";
+  const dev = calDevice();
+  if (!dev || !dev.vendor) return "This device's vendor and product ids are not known, so the web view's pads cannot be matched to it; set the values by hand.";
   const pad = calPad();
-  if (!pad) return "No pad is visible to the web view yet: press a button on it.";
+  if (!pad) return `The web view sees no pad with this device's ids (${dev.vendor}:${dev.product}): press a button on it, or set the values by hand.`;
   if (pad.mapping !== "standard") return "The web view does not report this pad in the standard layout, so its axes cannot be told apart; set the values by hand.";
   return "";
 }
@@ -1553,7 +1567,7 @@ function renderCalibration(cv) {
   const cal = state.cal.draft;
   const own = state.cal.device !== "all" && (ctlSettings().calibration || {})[state.cal.device];
   const block = calCaptureBlock();
-  const pads = browserPads();
+  const pads = state.cal.device === "all" ? browserPads() : calMatchingPads();
   const pad = calPad();
   const cap = state.cal.capture;
   const stickControls = (side, name) => {
@@ -1600,7 +1614,7 @@ function renderCalibration(cv) {
           : `
       <div class="form-row" style="margin-top:8px;gap:8px;flex-wrap:wrap;">
         <span class="muted" style="font-size:12px;">Live from:</span>
-        <select class="select" id="sel-cal-pad" ${pads.length ? "" : "disabled"}>${pads.length ? pads.map((p) => `<option value="${p.index}" ${pad && p.index === pad.index ? "selected" : ""}>${esc(p.id)}</option>`).join("") : `<option>No pad seen by the web view</option>`}</select>
+        <select class="select" id="sel-cal-pad" ${pads.length ? "" : "disabled"}>${pads.length ? pads.map((p) => `<option value="${p.index}" ${pad && p.index === pad.index ? "selected" : ""}>${esc(p.id)}</option>`).join("") : `<option>${state.cal.device === "all" ? "No pad seen by the web view" : "No pad with this device's ids"}</option>`}</select>
         <button class="btn btn-sm" id="btn-cal-center" type="button" ${block || cap ? `disabled title="${esc(block || "A capture is running")}"` : ""}>Capture centre</button>
         <button class="btn btn-sm" id="btn-cal-range" type="button" ${block || (cap && cap.kind !== "range") ? `disabled title="${esc(block || "A capture is running")}"` : ""}>${cap && cap.kind === "range" ? "Done: save range" : "Capture range"}</button>
       </div>
