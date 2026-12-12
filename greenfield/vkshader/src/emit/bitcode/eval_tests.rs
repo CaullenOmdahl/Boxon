@@ -2,8 +2,8 @@
 //! would, so a lowering's arithmetic is checked on the very instructions it emits (#261).
 //! The choices D3D leaves to the host ([`Host`]: how `f32tof16` rounds, whether f32
 //! denormals are flushed, whether a multiply is fused into the add that reads it, what NaN
-//! an operation makes) are inputs, so one sequence can be compared with another on every
-//! host at once.
+//! an operation makes, whether the driver takes float values as never NaN or infinite) are
+//! inputs, so one sequence can be compared with another on every host at once.
 //!
 //! Every value is 32 bits wide in a slot (`i1` as 0 or 1); the block's one input is slot 0.
 //! An instruction the evaluator does not model panics, and so does a shift by 32 or more
@@ -26,7 +26,18 @@ pub(crate) struct Host {
     /// A float operation that makes a NaN makes the canonical `0x7FC0_0000` (else its first
     /// NaN operand, quieted, or `0xFFC0_0000` when no operand is a NaN).
     pub canonical_nan: bool,
+    /// The driver takes float values as never NaN or infinite (fast-math `nnan ninf`, which
+    /// Vulkan allows without `SignedZeroInfNanPreserve`): `fcmp uno` folds to false, an
+    /// ordered comparison with a NaN operand may come out true, and a float operation
+    /// (`fabs` and `Round_ne` included) that takes or makes a NaN or an infinity gives
+    /// [`POISON`]. Integer tests on the bits and the conversions are unaffected (#261,
+    /// review of #305).
+    pub finite_only: bool,
 }
+
+/// What a [`Host::finite_only`] float operation on a NaN or an infinity gives: 1.0, which
+/// a correct sequence leaves in an arm it does not select.
+pub(crate) const POISON: u32 = 0x3F80_0000;
 
 #[derive(Clone, Copy)]
 enum Step {
@@ -218,9 +229,13 @@ impl Straight {
                 f32::from_bits(x)
             }
         };
+        let finite_only = self.host.finite_only;
         // A float result: flushed if denormal, the host's NaN if a NaN.
         let done = |r: f32, operands: &[u32]| {
-            if r.is_nan() {
+            let wild = |x: f32| !x.is_finite();
+            if finite_only && (wild(r) || operands.iter().any(|&x| wild(f32::from_bits(x)))) {
+                POISON
+            } else if r.is_nan() {
                 self.nan(operands)
             } else {
                 daz(r.to_bits()).to_bits()
@@ -264,7 +279,10 @@ impl Straight {
                     let (x, y) = (s[a], s[b]);
                     let (f, g) = (daz(x), daz(y));
                     let unordered = f.is_nan() || g.is_nan();
+                    let folded = finite_only && p < 16;
                     u32::from(match p {
+                        pred::UNO if folded => false,
+                        pred::OEQ..=pred::OLE if folded && unordered => true,
                         pred::OEQ => f == g,
                         pred::OGT => f > g,
                         pred::OGE => f >= g,
@@ -291,6 +309,7 @@ impl Straight {
                         s[b]
                     }
                 }
+                Step::FAbs(a) if finite_only && !f32::from_bits(s[a]).is_finite() => POISON,
                 Step::FAbs(a) => daz(s[a]).to_bits() & 0x7FFF_FFFF,
                 Step::RoundNe(a) => done(daz(s[a]).round_ties_even(), &[s[a]]),
                 Step::UMax(a, b) => s[a].max(s[b]),

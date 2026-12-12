@@ -122,11 +122,17 @@ fn f16_pair(host: Host) -> (Straight, Straight) {
     )
 }
 
-/// `x` through both sequences agrees bit for bit, and (not a NaN) is the IEEE half.
+/// `x` through both sequences agrees bit for bit, and (not a NaN) is the IEEE half. On a
+/// [`Host::finite_only`] host only the step sequence is checked: the halves sequence does
+/// float arithmetic on the infinity its conversion makes (from 65520 up it gives 0x7C01, a
+/// NaN, there; it is the default and stays as it is).
 fn check_f16(old: &Straight, new: &Straight, x: u32, slots: &mut Vec<u32>, host: Host) {
-    let (a, b) = (old.run(x, slots), new.run(x, slots));
-    assert_eq!(a, b, "{x:#010x} ({}): halves {a:#06x}, step {b:#06x}, {host:?}", f32::from_bits(x));
     let f = f32::from_bits(x);
+    let b = new.run(x, slots);
+    if !host.finite_only {
+        let a = old.run(x, slots);
+        assert_eq!(a, b, "{x:#010x} ({f}): halves {a:#06x}, step {b:#06x}, {host:?}");
+    }
     let want = if is_nan(x) {
         nan_half(x)
     } else if host.flush && x & 0x7F80_0000 == 0 {
@@ -222,9 +228,36 @@ fn f16_step_edge_cases() {
     }
 }
 
-/// Every f32 on the four conversion hosts, and every NaN with canonical NaNs too.
+/// INVARIANT (#261, review of #305): on a driver that takes float values as never NaN or
+/// infinite (fast-math; Vulkan allows it without `SignedZeroInfNanPreserve`), the step
+/// sequence still gives the IEEE half, and a NaN's own conversion: its NaN and overflow
+/// tests are on the bits and its infinity is made from them, so no folded `fcmp uno` or
+/// poisoned `f * inf` reaches the result. (With `fcmp uno` and `f * inf`, a NaN gave the
+/// half of the evaluator's `POISON` (1.0), 0x3C00, and 65520 and up too.)
 #[test]
-#[ignore = "minutes in release: every f32 on four hosts"]
+fn f16_step_holds_on_a_finite_only_host() {
+    let mut cases = f16_cases();
+    cases.extend([0x7F80_0000, 0xFF80_0000, 0x7F80_0001, 0x7FC0_0000, 0x7FFF_FFFF, 0xFFBF_FFFF]);
+    for host in hosts() {
+        for canonical_nan in [false, true] {
+            let host = Host {
+                canonical_nan,
+                finite_only: true,
+                ..host
+            };
+            let (old, new) = f16_pair(host);
+            let mut slots = Vec::new();
+            for &x in &cases {
+                check_f16(&old, &new, x, &mut slots, host);
+            }
+        }
+    }
+}
+
+/// Every f32 on the four conversion hosts, and every NaN with canonical NaNs too, and every
+/// f32 on a host that folds NaN and infinity away ([`Host::finite_only`]).
+#[test]
+#[ignore = "minutes in release: every f32 on five hosts"]
 fn f16_step_every_f32() {
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16) as u64;
     let mut runs: Vec<(Host, bool)> = hosts().into_iter().map(|h| (h, false)).collect();
@@ -234,6 +267,14 @@ fn f16_step_every_f32() {
             ..Host::default()
         },
         true,
+    ));
+    runs.push((
+        Host {
+            canonical_nan: true,
+            finite_only: true,
+            ..Host::default()
+        },
+        false,
     ));
     for (host, nans_only) in runs {
         let started = std::time::Instant::now();
@@ -324,7 +365,7 @@ fn snorm_split_is_the_integer_quotient_for_every_code() {
 #[test]
 fn the_step_sequences_are_shorter() {
     let (old, new) = f16_pair(Host::default());
-    assert_eq!((old.ops, new.ops), (25, 14), "f16: halves vs step");
+    assert_eq!((old.ops, new.ops), (25, 15), "f16: halves vs step");
     let mut report = String::new();
     for w in 1..=16u32 {
         let channel = |opt: u32| {

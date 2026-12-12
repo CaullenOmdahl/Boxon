@@ -90,7 +90,9 @@ pub const GUARDS: u32 = 256;
 /// INVARIANT (#228): not `512`, which the wave-uniform slice prototype
 /// (`t3/wave-uniform-slice-fastpath`) takes, so both can be A/B'd apart.
 pub const FORWARD: u32 = 1024;
-/// Not a pass over the module: on an AMD RDNA host, the lowering rounds an
+/// Not a pass over the module: on a host declared AMD RDNA
+/// (`host_is_rdna`; `set_vkback_host` declares every vendor so today, so
+/// NVIDIA gets it too wherever the bit is set), the lowering rounds an
 /// f32 to the nearest half (ties to even) by a power-of-two step on the f32
 /// before `legacyF32ToF16` (`lower/valu.rs`, `f16_nearest_step`) instead of
 /// converting toward zero and stepping back and up in halves. The same

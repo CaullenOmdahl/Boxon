@@ -318,9 +318,10 @@ pub fn builder_bounds() -> bool {
 ///   is left of a stretch under a narrowed EXEC (`bitcode::opt::FORWARD`,
 ///   #228; not on unless asked: `1343` is the default set with it).
 ///   65536 halves rounded to nearest by a power-of-two step on the f32
-///   (`bitcode::opt::F16STEP`, #261; AMD RDNA hosts only, elsewhere the
-///   bit changes nothing; not on unless asked: `65855` is the default set
-///   with it). 131072 normalized buffer codes by two float multiplies
+///   (`bitcode::opt::F16STEP`, #261; only where the host is declared AMD
+///   RDNA, which `set_vkback_host` declares on every vendor today, so it
+///   applies wherever the bit is set; not on unless asked: `65855` is the
+///   default set with it). 131072 normalized buffer codes by two float multiplies
 ///   instead of integer division (`bitcode::opt::NORMDIV`, #261; not on
 ///   unless asked: `131391`; `196927` is the default set with both).
 ///

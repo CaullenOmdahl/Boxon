@@ -69,7 +69,8 @@ pub(super) fn f16_nearest_halves(s: &mut Shader, c: usize, f: V) -> V {
 /// `f` as an f16 in the low bits, rounded to nearest, ties to even, by a power-of-two
 /// step on the f32 ([`bitcode::opt::F16STEP`], #261): the same half as
 /// [`f16_nearest_halves`] for every f32 on every host the tests model (conversion to
-/// nearest or toward zero, denormals kept or flushed), NaNs bit for bit. 14 instructions.
+/// nearest or toward zero, denormals kept or flushed, NaN and infinity folded away or
+/// not), NaNs bit for bit. 15 instructions.
 ///
 /// `f` is rounded while it is still an f32: scaled by the inverse of the spacing of the
 /// halves around it (`2^(e - 10)` for `|f|` in `[2^e, 2^(e+1))`, at least `2^-24`, the
@@ -79,18 +80,25 @@ pub(super) fn f16_nearest_halves(s: &mut Shader, c: usize, f: V) -> V {
 /// at least `2^-24` apart), so the host's conversion, whichever way it rounds, cannot
 /// move it. A carry out of the top mantissa bit lands on the next power of two, which
 /// is a half too: no integer carry to propagate. From 65520 up the nearest half is
-/// infinity: `f * inf`. A NaN takes none of that arithmetic and goes to the conversion
-/// as it is, so its half is the host's conversion of it, as in the halves sequence.
+/// infinity, of `f`'s sign, made from the bits. A NaN takes none of that arithmetic and
+/// goes to the conversion as it is, so its half is the host's conversion of it, as in the
+/// halves sequence.
 // INVARIANT (#261): only exact float operations on the way to `legacyF32ToF16` (a
 // power-of-two scale each side of `Round_ne`); never an add-and-subtract of a large
 // constant, which a driver may fold away. The NaN select must stay last: a NaN through
-// a multiply may come out another NaN.
+// a multiply may come out another NaN. Every test (NaN, 65520 and up) is on the bits and
+// the infinity is made from them, never `fcmp uno` or `f * inf`: a driver that takes
+// float values as never NaN or infinite (fast-math; `is_nan_f32`, `bitcode::pred`) may
+// fold those away, which the float arithmetic here then only feeds an unselected arm
+// (`exact_tests`, `Host::finite_only`; review of #305).
 pub(super) fn f16_nearest_step(s: &mut Shader, c: usize, f: V) -> V {
     let (i32t, f32t) = (s.t.i32, s.t.f32);
     let bits = s.m.cast(c, Cast::Bitcast, f, i32t);
+    let magnitude = s.m.i32(0x7FFF_FFFF);
+    let abs = s.m.bin(c, Bin::And, bits, magnitude);
     // The exponent field, no lower than that of 2^-14 (the smallest normal half).
     let exponent = s.m.i32(0x7F80_0000);
-    let e = s.m.bin(c, Bin::And, bits, exponent);
+    let e = s.m.bin(c, Bin::And, abs, exponent);
     let least = s.m.i32(0x3880_0000);
     let e = s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[e, least]);
     // The spacing 2^(e - 10) and its inverse (1 / 2^k has the bits `0x7F00_0000 - bits(2^k)`).
@@ -103,14 +111,15 @@ pub(super) fn f16_nearest_step(s: &mut Shader, c: usize, f: V) -> V {
     let n = s.op(c, "unary.f32", Attr::ReadNone, f32t, 26, &[q]);
     let step = s.m.cast(c, Cast::Bitcast, step, f32t);
     let near = s.m.bin(c, Bin::Mul, n, step);
-    // 65520 and up (ordered: never a NaN) round to infinity.
-    let fa = fabs_at(s, c, f);
-    let bound = s.m.f32(65520.0f32.to_bits());
-    let below = s.m.cmp(c, pred::OLT, fa, bound);
-    let inf = s.m.f32(f32::INFINITY.to_bits());
-    let past = s.m.bin(c, Bin::Mul, f, inf);
+    // 65520 and up (an infinity and a NaN too, on the bits) round to infinity.
+    let bound = s.m.i32(65520.0f32.to_bits());
+    let below = s.m.cmp(c, pred::IULT, abs, bound);
+    let sign = s.m.bin(c, Bin::Xor, bits, abs);
+    let past = s.m.bin(c, Bin::Or, sign, exponent);
+    let past = s.m.cast(c, Cast::Bitcast, past, f32t);
     let v = s.m.select(c, below, near, past);
-    let nan = s.m.cmp(c, pred::UNO, f, f);
+    // Above the infinity's bits: a NaN (`is_nan_f32`).
+    let nan = s.m.cmp(c, pred::IUGT, abs, exponent);
     let v = s.m.select(c, nan, f, v);
     s.op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[v])
 }
