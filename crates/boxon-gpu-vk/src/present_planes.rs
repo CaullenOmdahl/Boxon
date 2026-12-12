@@ -9,7 +9,7 @@
 //!
 //! Layout of the title's per-plane structure as read here. Only the first 24 bytes (token, resource
 //! count, resource array) are confirmed by the present path working since the first recordings; the
-//! rest is a hypothesis, U-TBD(#216) in docs/wiki/unknowns.md, confirmed or refuted by the
+//! rest is a hypothesis, U28 in docs/wiki/unknowns.md, confirmed or refuted by the
 //! `PresentX plane parameters` vk.log line of a live 2-plane run:
 //!
 //! ```text
@@ -18,7 +18,7 @@
 //! 40 u32 colour space  44 u32 flags              stride 48
 //! ```
 
-/// The per-plane structure stride assumed (U-TBD(#216)).
+/// The per-plane structure stride assumed (U28).
 pub(crate) const PLANE_STRIDE: usize = 48;
 /// Resources per plane read at most (frame `present::MAX_PLANE_RESOURCES`).
 pub(crate) const MAX_RESOURCES: u32 = 16;
@@ -71,7 +71,7 @@ pub(crate) struct PlaneRead {
 }
 
 /// The wire blob (frame `present.rs` layout) for `planes`, with `raw` (the title's plane records as
-/// read, at most [`RAW_MAX`] bytes: the layout probe, U-TBD(#216)) ahead of them.
+/// read, at most [`RAW_MAX`] bytes: the layout probe, U28) ahead of them.
 // INVARIANT (#216): this is frame `present::parse`'s layout byte for byte; change both together with
 // their shared fixture (`wire_bytes_match_the_frame_decoder_fixture` / `wire_bytes_are_the_documented_layout`).
 pub(crate) fn plane_wire(planes: &[PlaneRead], raw: &[u8]) -> Vec<u8> {
@@ -239,7 +239,7 @@ mod tests {
         assert_eq!(b.len(), 12 + 24 + 16);
     }
 
-    /// The raw plane records ride ahead of the planes, clamped to `RAW_MAX` (U-TBD(#216)).
+    /// The raw plane records ride ahead of the planes, clamped to `RAW_MAX` (U28).
     #[test]
     fn raw_records_precede_the_planes_and_are_clamped() {
         let raw: Vec<u8> = (0..96u8).collect();

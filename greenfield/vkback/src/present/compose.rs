@@ -118,7 +118,7 @@ impl PlaneDesc {
     /// (out of the image, empty, not finite, an unknown colour space, HDR10 before #217) is left at
     /// its default and named in the returned list.
     ///
-    /// The plane's alpha mode is read from the low two bits of its flags word (U-TBD(#216): 0/1
+    /// The plane's alpha mode is read from the low two bits of its flags word (U28: 0/1
     /// premultiplied, 2 straight, 3 opaque); plane 0 (the scene, nothing under it) is opaque.
     pub fn from_present(
         p: &frame::present::PresentPlane,

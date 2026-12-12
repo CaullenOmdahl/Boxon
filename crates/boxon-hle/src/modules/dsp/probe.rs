@@ -1,4 +1,4 @@
-//! The impulse-response probe (#219, U-TBD(#219)): one log line per distinct convolution stream
+//! The impulse-response probe (#219, U27): one log line per distinct convolution stream
 //! descriptor that lets a single live run judge the IR layout, and one line per guard that stops
 //! a stream from convolving.
 //!
@@ -385,7 +385,7 @@ pub fn wants_summary(desc: Desc) -> bool {
 /// `detail` of the first occurrence. `outcome` says what the stream does instead.
 pub fn log_guard(reason: &'static str, outcome: &str, detail: &str) {
     if probe().first_guard(reason) {
-        tracing::warn!("audio DSP convolution guard (U-TBD(#219)): {reason}: {outcome}; {detail}");
+        tracing::warn!("audio DSP convolution guard (U27): {reason}: {outcome}; {detail}");
     }
 }
 

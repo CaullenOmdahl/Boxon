@@ -12,7 +12,7 @@
 //! ```text
 //! u32 version, u32 struct stride the bridge read the planes with
 //! version 2 only: u32 raw length r (<= RAW_MAX), r raw bytes: the title's plane records as read from
-//! the start of the plane array (the layout probe, U-TBD(#216)), then the planes:
+//! the start of the plane array (the layout probe, U28), then the planes:
 //! per plane:
 //!   u64 token, u32 resource count n, u32 colour space, u32 flags, u32 present bits
 //!   n x u64 resource objects
@@ -23,7 +23,7 @@
 //! Older recordings have no blob: their `Present` decodes with no plane parameters.
 //!
 //! The offsets the bridge reads these fields at in the title's structure are a hypothesis
-//! (U-TBD(#216), docs/wiki/unknowns.md): vkback only applies them when `VKB_PRESENT_PLANE_PARAMS=1`
+//! (U28, docs/wiki/unknowns.md): vkback only applies them when `VKB_PRESENT_PLANE_PARAMS=1`
 //! and they validate, and logs what it decoded either way.
 
 use crate::d3d::Rect;
@@ -62,7 +62,7 @@ pub struct PresentPlane {
 pub struct PresentPlanes {
     pub stride: u32,
     /// The title's plane records as read from the start of the plane array (at most [`RAW_MAX`]
-    /// bytes; empty for version 1 blobs): the evidence for the stride and field layout (U-TBD(#216)).
+    /// bytes; empty for version 1 blobs): the evidence for the stride and field layout (U28).
     pub raw: Vec<u8>,
     pub planes: Vec<PresentPlane>,
 }
@@ -272,7 +272,7 @@ mod tests {
         assert_eq!(b, want);
     }
 
-    /// Version 2 carries the title's raw plane records (the layout probe, U-TBD(#216)); version 1
+    /// Version 2 carries the title's raw plane records (the layout probe, U28); version 1
     /// blobs (no raw section) still parse, and an oversized or truncated raw section is refused.
     #[test]
     fn raw_plane_records_round_trip_and_version_1_still_parses() {

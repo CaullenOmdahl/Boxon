@@ -6,7 +6,7 @@
 //! `present::compose` -> `shaders/present_scale.comp`.
 //!
 //! The field offsets the bridge reads past the first 24 bytes of a plane are a hypothesis
-//! (U-TBD(#216), docs/wiki/unknowns.md). So the decoded parameters are applied only with
+//! (U28, docs/wiki/unknowns.md). So the decoded parameters are applied only with
 //! `VKB_PRESENT_PLANE_PARAMS=1` (the live run that confirms them), and validated even then
 //! (`PlaneDesc::from_present`); without it the planes are chosen as before (plane 0's resources,
 //! then the textures handed to the display) with default parameters. Either way [`PlaneProbe`]
@@ -114,7 +114,7 @@ fn plausible_record(raw: &[u8], at: usize) -> Option<bool> {
 /// What the raw bytes say about the plane-record stride: for each candidate, whether record 0 and
 /// record 1 (at `+stride`) both look like plane records (`plausible_record`). The stride that is
 /// `yes` while its neighbours are `no` is the layout; `n/a` means the dump ended before it (a
-/// one-plane present proves nothing about the stride). U-TBD(#216).
+/// one-plane present proves nothing about the stride). U28.
 pub(super) fn stride_check(raw: &[u8], planes: usize) -> String {
     const CANDIDATES: [usize; 6] = [24, 32, 40, 48, 56, 64];
     // One plane proves nothing: a 48-byte dump is one record at stride 48 or two at stride 24.
@@ -166,7 +166,7 @@ fn signature(d: &PresentPlanes) -> u64 {
 ///
 /// The line carries the title's raw plane records as hex next to the decoded fields and a stride
 /// check over the raw bytes, so one 2-plane run confirms or refutes the stride and offsets
-/// (`docs/wiki/unknowns.md`, U-TBD(#216)).
+/// (`docs/wiki/unknowns.md`, U28).
 #[derive(Default)]
 pub(super) struct PlaneProbe {
     last: Option<u64>,
@@ -214,7 +214,7 @@ impl PlaneProbe {
             );
         }
         Some(format!(
-            "vkback live: PresentX plane parameters (layout U-TBD(#216)): tokens {:x?} stride {} planes {}{fields}; raw {} bytes [{}]; stride check {}; {}{}",
+            "vkback live: PresentX plane parameters (layout U28): tokens {:x?} stride {} planes {}{fields}; raw {} bytes [{}]; stride check {}; {}{}",
             d.planes.iter().map(|p| p.token).collect::<Vec<_>>(),
             d.stride,
             d.planes.len(),

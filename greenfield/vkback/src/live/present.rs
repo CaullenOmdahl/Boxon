@@ -280,13 +280,13 @@ impl Live {
         let complete = self.be.pipelines_at_present(&mut *self.log);
         self.be.pf("present: pipelines (compile hold, collect, warm-up, sweep)", t0);
         let hinted = std::mem::take(&mut self.present_planes);
-        // INVARIANT (#216): decoded plane parameters (read at hypothesis offsets, U-TBD(#216)) apply
+        // INVARIANT (#216): decoded plane parameters (read at hypothesis offsets, U28) apply
         // only with `VKB_PRESENT_PLANE_PARAMS=1`; the probe line is written either way.
         let use_params = planes::apply_params();
         let Some((src, over_id)) = planes::choose(resources, &hinted, self.present_hint, plane_params, use_params) else { return };
         let Some((img, w, h, fmt)) = self.be.image_of(src) else { return };
         // A UI plane named by the decoded parameters that is not a known image falls back to the
-        // old choice (the parameters are a hypothesis until confirmed, U-TBD(#216)).
+        // old choice (the parameters are a hypothesis until confirmed, U28).
         let image = |id: u64| Some((id, self.be.image_of(id)?));
         let over = over_id.and_then(image).or_else(|| planes::choose(resources, &hinted, self.present_hint, plane_params, false).and_then(|(_, o)| o).and_then(image));
         // INVARIANT (#216): plane 1's parameters apply only to the image that plane names (`planes::descs`).

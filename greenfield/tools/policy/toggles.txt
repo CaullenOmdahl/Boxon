@@ -68,7 +68,7 @@ VKB_PIPE_THREADS       tune   pipeline workers during play (default 3; all cores
 VKB_PORTWATCH_CSV      path   frame time CSV log written by Presenter::present (present.rs)
 VKB_PRESENT_MODE       option swapchain present mode override (fifo, mailbox, immediate; default prefers immediate/mailbox, fifo uses 3 images for vsync/streaming, present.rs)
 VKB_PRESENT_WAIT       ab     0 = disable VK_KHR_present_id / VK_KHR_present_wait scanout pacing (default on when driver supports both, present.rs)
-VKB_PRESENT_PLANE_PARAMS debug  1 = apply the decoded PresentX plane parameters (rects, alpha mode, colour space) in the present compositor; off until the bridge's layout hypothesis U-TBD(#216) is confirmed live, then the default flips and this goes (live/planes.rs)
+VKB_PRESENT_PLANE_PARAMS debug  1 = apply the decoded PresentX plane parameters (rects, alpha mode, colour space) in the present compositor; off until the bridge's layout hypothesis U28 is confirmed live, then the default flips and this goes (live/planes.rs)
 VKB_ASYNC_QUEUES       ab     0 = disable dedicated async compute queue fill handoff (default on when a second compute queue exists, dev.rs)
 VKB_PTRACE_ANY         debug  prctl(PR_SET_PTRACER_ANY) for eu-stack
 VKB_REFRESH_MB         tune

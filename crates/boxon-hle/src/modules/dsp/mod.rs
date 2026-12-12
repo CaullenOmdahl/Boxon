@@ -40,7 +40,7 @@
 //! run (`docs/wiki/unknowns.md`, `#219`); `BOXON_XDSP_IR_LAYOUT=time` reads
 //! the IR as plain taps instead, for that discriminating test.
 //!
-//! The IR layout evidence (U-TBD(#219)): [`probe`] logs, once per distinct
+//! The IR layout evidence (U27): [`probe`] logs, once per distinct
 //! convolution descriptor, an `audio DSP impulse response summary` line (IR
 //! size and channel split, first and last floats, peak, energy, partition
 //! energy envelopes and the zero-pad leak that tells a spectrum from taps),
@@ -368,12 +368,12 @@ fn engine(desc: &StreamDesc, settings: Settings) -> Result<Engine, HRESULT> {
     } else {
         1
     } as usize;
-    // The one-time evidence line for this descriptor (U-TBD(#219)): decided before the scan, so a
+    // The one-time evidence line for this descriptor (U27): decided before the scan, so a
     // repeated descriptor costs a lookup.
     if !floats.is_empty() && probe::wants_summary(desc_key) {
         let s = probe::summarize(floats, ir_channels, frames as usize);
         tracing::info!(
-            "audio DSP impulse response summary (U-TBD(#219)): {}",
+            "audio DSP impulse response summary (U27): {}",
             probe::line(desc_key, settings.layout, SAMPLE_RATE, &s)
         );
         for (reason, outcome) in probe::summary_guards(&s, settings.layout, frames as usize) {
