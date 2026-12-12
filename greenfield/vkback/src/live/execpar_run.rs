@@ -4,6 +4,11 @@
 //! Ownership & Threading: Dispatches immutable `&BackendSnap` + `&[TaskSpec]` jobs from `vkback-live`
 //! onto `vkback-list*` workers under `PoolWait` synchronization, then merges `ListOut` deltas and
 //! virtual `TapeData` handles back into `&mut Live` in deterministic D3D12 submission order.
+//!
+//! Profile labels (`vk.log` `profile since the last line`, `#269`): `execpar: stage2+3 record+merge`
+//! is split into `caller drain` (the renderer records lists itself), `helper wait` (it then blocks
+//! for `vkback-list*` still recording) and `stage3 merge`; `stage1 precheck` and `stage1 slots
+//! checked` are the slot precheck's time and deduplicated slot reads inside `stage1 prepare`.
 
 use super::*;
 
@@ -63,6 +68,9 @@ impl Live {
         let want_helpers = if total_calls < 128 { 0 } else { (total_calls / 128).min(n.saturating_sub(1)).min(max_helpers) };
         let pool = list_pool();
         let helpers = if want_helpers == 0 { 0 } else { ensure_workers(pool, want_helpers) };
+        // #269: stage 2+3 is split into `caller drain` (the renderer records lists itself), `helper
+        // wait` (it then blocks for the `vkback-list*` workers still recording) and `stage3 merge`.
+        let t_drain = crate::tick::Tick::now();
         if helpers == 0 {
             CALLER_TLS.with(|cell| {
                 let (rec, att, ws) = &mut *cell.borrow_mut();
@@ -70,6 +78,7 @@ impl Live {
                     record_one_list(&snap, spec, rec, att, ws, out);
                 }
             });
+            self.be.pf("execpar: caller drain", t_drain);
         } else {
             order.clear();
             order.extend(0..n as u32);
@@ -105,9 +114,14 @@ impl Live {
                 let (rec, att, ws) = &mut *cell.borrow_mut();
                 drain_job(&job, rec, att, ws);
             });
+            self.be.pf("execpar: caller drain", t_drain);
+            let t_wait = crate::tick::Tick::now();
+            drop(_wait);
+            self.be.pf("execpar: helper wait", t_wait);
         }
 
         // Stage 3: deterministic submission-order merge.
+        let t_merge = crate::tick::Tick::now();
         let present_no = self.be.present_no;
         for (spec, out) in specs.drain(..).zip(outs.iter_mut().take(n)) {
             self.be.status.push(crate::ListStatus {
@@ -164,6 +178,7 @@ impl Live {
         }
         CHUNK_POOL.with(|p| *p.borrow_mut() = (outs, order));
         slabs.clear();
+        self.be.pf("execpar: stage3 merge", t_merge);
         self.be.pf("execpar: stage2+3 record+merge", t_s23);
     }
 
@@ -223,6 +238,9 @@ impl Live {
         }
         self.be.pf_batch("execpar: stage1 prepare", t_s1, s1_n);
         self.flush_parallel_chunk(&mut specs, &mut slabs);
+        // #269: Stage 1's slot precheck, and the deduplicated slot reads it checked (U20).
+        self.be.pf_add("execpar: stage1 precheck", std::mem::take(&mut slabs.precheck));
+        self.be.pf_count_n("execpar: stage1 slots checked (count only)", std::mem::take(&mut slabs.slots_checked));
         SLAB_POOL.with(|p| *p.borrow_mut() = slabs);
         self.be.pf("live: run_list (total)", t0);
     }

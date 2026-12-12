@@ -321,8 +321,12 @@ impl VulkanBackend {
         self.submit_thread_prof(&mut v);
         v.sort_by(|a, b| b.1.0.partial_cmp(&a.1.0).unwrap());
         self.prof.borrow_mut().clear();
-        // The 24 costliest timed labels, then every count-only one (`pf_count`: no time to sort by).
-        v.iter().filter(|(_, (t, _))| *t > 0.0).take(24).chain(v.iter().filter(|(_, (t, _))| *t == 0.0)).map(|(k, (t, n))| format!("{k} {:.0} ms/{n}", t * 1e3)).collect::<Vec<_>>().join("; ")
+        // The 24 costliest timed labels, every timed `execpar:` label below them (#269: the stage 1/2/3
+        // split is read from this line), then every count-only one (`pf_count`: no time to sort by).
+        let timed = v.iter().filter(|(_, (t, _))| *t > 0.0);
+        let head = timed.clone().take(24);
+        let execpar = timed.skip(24).filter(|(k, _)| k.starts_with("execpar:"));
+        head.chain(execpar).chain(v.iter().filter(|(_, (t, _))| *t == 0.0)).map(|(k, (t, n))| format!("{k} {:.0} ms/{n}", t * 1e3)).collect::<Vec<_>>().join("; ")
     }
 
     /// Live debugging: every op submitted and waited for alone, with pipeline statistics per draw

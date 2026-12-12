@@ -561,11 +561,14 @@ impl Live {
         slabs.exact_slots.clear();
         slabs.miss_calls.clear();
         let tb_base = slabs.texback_ids.len();
+        let t_pre = crate::tick::Tick::now();
         let slot_pre = {
             let (fast_start, fast_bytes, fast) = self.slot_cache.fast_view();
             let snap = SlotScanSnap { fast_start, fast_bytes, fast, be: &self.be };
             precheck_one_list_slots(&snap, cl, &mut slabs.exact_slots, &mut slabs.texback_ids, tb_base)
         };
+        slabs.precheck += t_pre.elapsed();
+        slabs.slots_checked += cl.dedup_slots.len() as u64;
         match slot_pre {
             SlotPre::Impure => {
                 self.be.pf_count("execpar: fb: slots (precheck, count only)");
