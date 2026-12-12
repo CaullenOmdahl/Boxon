@@ -18,6 +18,12 @@
 //! XInput's two grip motors. The outputs (`dualsense_output::Output`) never
 //! block the caller on the device.
 //!
+//! Under Wine / Proton with Boxon's SDL3 input library (`#296`,
+//! `BOXON_INPUT_BACKEND`, `sdl_pads`) the library reads every pad instead:
+//! the slots go to its pads in connection order, XInput, the HID reader and
+//! `Windows.Gaming.Input` are never asked (one owner per physical pad,
+//! `sdl_pads::readers`), and rumble goes to the SDL pad's output only.
+//!
 //! An XInput slot's family (for its remap profile and the prompt style)
 //! comes from the slot's own ids (`XInputGetCapabilitiesEx`, read once per
 //! connection, `hidpad::slot_family`), so a USB Xbox pad on native Windows,
@@ -1495,7 +1501,7 @@ mod host {
 
     use boxon_core::controller::{Control, Family, LogicalPad};
 
-    use super::super::{hidpad, pad_map, wgi_triggers};
+    use super::super::{hidpad, pad_map, sdl_pads, wgi_triggers};
     use super::*;
 
     /// The host's keyboard layout from what its layout maps each probe
@@ -1580,7 +1586,24 @@ mod host {
             }
         }
 
+        /// The SDL3 library's pad playing `slot` (connection order); the
+        /// library is polled once per input poll, at slot 0.
+        fn sdl_slot(slot: usize) -> Option<(Family, PadState)> {
+            let pads = sdl_pads::pads()?;
+            if slot == 0 {
+                pads.refresh();
+            }
+            let (family, pad) = pads.slot(slot)?;
+            Some((family, pad_state(pad_map::mapper(family).apply(pad))))
+        }
+
         fn slot_pad(&mut self, slot: usize) -> Option<(Family, PadState)> {
+            // INVARIANT (#296): one owner per physical pad. Under `unixlib`
+            // SDL3 reads every pad and XInput / the HID reader (and so Wine's
+            // `IG_` twins) are never asked, so no pad plays two slots.
+            if sdl_pads::readers(sdl_pads::backend()).sdl {
+                return Self::sdl_slot(slot);
+            }
             let empty = self.empty_until[slot].is_some_and(|until| Instant::now() < until);
             if !empty {
                 let mut state = XINPUT_STATE::default();
@@ -1681,6 +1704,13 @@ mod host {
         }
 
         fn rumble(&mut self, slot: usize, motors: Motors) {
+            if sdl_pads::readers(sdl_pads::backend()).sdl {
+                // INVARIANT (#222, #296): rumble follows the device that
+                // plays the slot, here the SDL3 pad; never XInput as well.
+                let out = sdl_pads::pads().and_then(|p| p.output(slot));
+                dispatch_rumble(motors, out, Haptics::from_env());
+                return;
+            }
             let set_xinput = |low, high| {
                 let speeds = XINPUT_VIBRATION {
                     wLeftMotorSpeed: low,

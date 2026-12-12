@@ -29,6 +29,7 @@ pub mod media;
 pub mod net;
 pub mod pad_map;
 pub mod party;
+pub mod sdl_pads;
 pub mod speech;
 pub mod storage;
 pub mod vk_hle;
@@ -56,6 +57,9 @@ pub fn before_process_end() {
     // its handle closes, so every exit path releases it here. Since #284
     // that is every HID pad's output, not only the DualSense's, and every
     // Xbox pad's impulse trigger motors (`wgi_triggers`, native Windows).
+    // INVARIANT (#296): the SDL3 library's pads stop before `unixgate::close`
+    // refuses the calls that would stop them.
+    sdl_pads::shutdown();
     #[cfg(windows)]
     {
         for output in hidpad::outputs() {
@@ -71,6 +75,7 @@ pub fn before_process_end() {
 /// For a crash the process may not get past: stops controller motors,
 /// trigger resistance and impulse triggers without waiting on any lock.
 pub fn quiet_controllers() {
+    sdl_pads::quiet();
     #[cfg(windows)]
     {
         for output in hidpad::outputs() {

@@ -337,6 +337,7 @@ dependencies = [
  "boxon-gpu-vk",
  "boxon-loader",
  "boxon-pe",
+ "input-abi",
  "miniz_oxide 0.9.1",
  "opus-pure",
  "tempfile",

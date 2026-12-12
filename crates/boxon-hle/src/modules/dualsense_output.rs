@@ -4,7 +4,9 @@
 //! [`Protocol`] (DualSense here, DualShock 4 / DualShock 3 / Switch layouts in
 //! [`super::hid_reports`]), and Xbox impulse triggers on native Windows
 //! ([`Protocol::ImpulseTriggers`], written by [`super::wgi_triggers`] through
-//! `Windows.Gaming.Input` instead of a HID handle).
+//! `Windows.Gaming.Input` instead of a HID handle). Since `#296` it also
+//! drives pads of Boxon's native SDL3 library under Wine ([`Protocol::Sdl`],
+//! [`Protocol::SdlDualSense`], written by [`super::sdl_pads`] as unix calls).
 //!
 //! This is the half of [`super::hidpad`] with no Windows calls, so its
 //! encoding and state rules are tested on every host. It owns the user's
@@ -207,7 +209,7 @@ impl OutputState {
     /// writes nothing (a Switch pad gets a subcommand only for its lights).
     fn relevant(self, protocol: Protocol) -> OutputState {
         match protocol {
-            Protocol::DualSense(_) => self,
+            Protocol::DualSense(_) | Protocol::Sdl | Protocol::SdlDualSense => self,
             Protocol::DualShock4(_) => OutputState {
                 left_trigger_force: 0,
                 right_trigger_force: 0,
@@ -247,6 +249,17 @@ pub enum Protocol {
     /// `[left grip, right grip, left trigger, right trigger]`, each 0 to 255,
     /// the triggers at the user's [`TriggerStrength`] (`#284`).
     ImpulseTriggers,
+    /// A pad of Boxon's SDL3 library (`#296`): the "report" is [`sdl_levels`]
+    /// (grip and trigger motors, the resolved lightbar, the player), which
+    /// `sdl_pads` sends as `OP_OUTPUT` (SDL rumble, trigger rumble, LED,
+    /// player index; the library leaves out what the pad cannot play).
+    Sdl,
+    /// A DualSense on Boxon's SDL3 library (`#296`): the 47-byte effect block
+    /// of the DualSense output report ([`effect_block`], SDL's
+    /// `DS5EffectsState_t`), sent with `SDL_SendGamepadEffect`, so grip
+    /// rumble, adaptive-trigger resistance, lightbar and player LEDs are the
+    /// bytes `#222` sends over HID.
+    SdlDualSense,
 }
 
 impl Protocol {
@@ -283,6 +296,8 @@ impl Protocol {
                 put(&r)
             }
             Protocol::ImpulseTriggers => put(&impulse_levels(state)),
+            Protocol::Sdl => put(&sdl_levels(state, mode)),
+            Protocol::SdlDualSense => put(&effect_block(state, mode)),
         }
     }
 }
@@ -317,8 +332,33 @@ pub fn impulse_levels(state: OutputState) -> [u8; 4] {
     ]
 }
 
+/// [`Protocol::Sdl`]'s levels: low (left grip), high (right grip), left
+/// trigger, right trigger, the lightbar after `mode`, and the player (1 to
+/// 4, 0 off).
+pub fn sdl_levels(state: OutputState, mode: LightbarMode) -> [u8; 8] {
+    let [r, g, b] = mode.resolve(state.lightbar);
+    [
+        state.low_motor,
+        state.high_motor,
+        state.left_trigger_force,
+        state.right_trigger_force,
+        r,
+        g,
+        b,
+        state.player,
+    ]
+}
+
 /// Bytes of the part both output reports share.
-const COMMON: usize = 47;
+pub const COMMON: usize = 47;
+
+/// The DualSense effect block (the part both output reports share), for
+/// [`Protocol::SdlDualSense`].
+pub fn effect_block(state: OutputState, mode: LightbarMode) -> [u8; COMMON] {
+    let mut block = [0u8; COMMON];
+    fill_common(&mut block, state, mode);
+    block
+}
 
 /// `valid_flag0`: compatible vibration, haptics select, right and left
 /// trigger. The other four bits would apply our zeroed audio volumes.

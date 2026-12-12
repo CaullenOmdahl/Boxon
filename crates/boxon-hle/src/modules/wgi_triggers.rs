@@ -5,7 +5,9 @@
 //! (`Gamepad::SetVibration` with a `GamepadVibration`). Wine has no
 //! `Windows.Gaming.Input`, so under Wine / Proton this module never calls it
 //! (Rule 15: the launcher shows the feature disabled with that reason,
-//! `Family::support` with [`runtime_platform`]).
+//! `Family::support` with [`runtime_platform`]); there Boxon's SDL3 library
+//! drives trigger motors instead (`sdl_pads`, `#296`). WGI runs only when
+//! `sdl_pads::readers` says so (the `native` backend).
 //!
 //! **Slot matching.** The title's rumble goes to an XInput slot, and WGI does
 //! not say which slot a `Gamepad` plays. [`match_slots`] pairs them: only WGI
@@ -42,17 +44,18 @@ pub const PADS: usize = 4;
 /// Whether a WGI pad plays slot `slot`'s rumble now; the matcher sets it.
 static ROUTED: [AtomicBool; PADS] = [const { AtomicBool::new(false) }; PADS];
 
-/// Where the runtime's Windows calls land: [`Platform::Wine`] under Wine or
-/// Proton (and for a launcher on Linux, which always runs the runtime under
-/// Wine), [`Platform::NativeWindows`] otherwise.
+/// What the runtime's pads are driven through: the run's input backend
+/// (`sdl_pads::platform`, `#296`: [`Platform::Unixlib`] for Boxon's SDL3
+/// library, [`Platform::Wine`] for Wine's HID / XInput,
+/// [`Platform::NativeWindows`] on Windows). Off Windows (a launcher on
+/// Linux) it is [`Platform::Wine`]; the launcher asks
+/// `backend::expected` for what a run would pick.
 pub fn runtime_platform() -> Platform {
     #[cfg(windows)]
     {
-        if super::vk_hle::xmem::on_wine() {
-            Platform::Wine
-        } else {
-            Platform::NativeWindows
-        }
+        // The run's input backend (`#296`): native Windows, Wine's HID /
+        // XInput, or Boxon's SDL3 library.
+        super::sdl_pads::platform()
     }
     #[cfg(not(windows))]
     {
@@ -337,11 +340,13 @@ mod host {
     pub(super) fn start() {
         static START: Once = Once::new();
         START.call_once(|| {
-            if runtime_platform() == Platform::Wine {
-                // INVARIANT (#284): never call Windows.Gaming.Input under
-                // Wine; the launcher shows why (`Family::support`).
+            if !super::super::sdl_pads::readers(super::super::sdl_pads::backend()).wgi {
+                // INVARIANT (#284, #296): never call Windows.Gaming.Input
+                // under Wine or another input backend; the launcher shows why
+                // (`Family::support`).
                 tracing::info!(
-                    "impulse triggers off: Wine has no Windows.Gaming.Input; XInput plays the grip motors"
+                    platform = ?runtime_platform(),
+                    "impulse triggers off here: no Windows.Gaming.Input; XInput plays the grip motors"
                 );
                 return;
             }
