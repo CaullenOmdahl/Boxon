@@ -344,7 +344,7 @@ fn parse_env_defaults(contents: &str) -> Vec<(String, String)> {
             continue;
         };
         let key = k.trim().to_owned();
-        if key.is_empty() || key == "ENABLE_VICTORY_PLACED" {
+        if key.is_empty() {
             continue;
         }
         let mut val = v.trim();
@@ -379,10 +379,7 @@ fn find_env_proton(searched: &mut Vec<PathBuf>) -> Option<PathBuf> {
 fn find_boxon_proton(searched: &mut Vec<PathBuf>) -> Option<PathBuf> {
     let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
     let home = PathBuf::from(home);
-    let roots = [
-        home.join(".local/share/boxon-proton"),
-        home.join(".local/share/victory-proton"),
-    ];
+    let roots = [home.join(".local/share/boxon-proton")];
     for dir in &roots {
         for rel in ["proton-custom/proton", "proton-patched/proton"] {
             let cand = dir.join(rel);
@@ -813,12 +810,6 @@ pub(crate) fn compat_data_path_from(
     if let Some(o) = own.clone().filter(|o| o.is_dir()) {
         return o;
     }
-    if let Some(legacy) = home
-        .map(|h| h.join(".local/share/victory-proton-custom"))
-        .filter(|l| l.is_dir())
-    {
-        return legacy;
-    }
     own.unwrap_or_else(|| PathBuf::from("/tmp/boxon-proton-compat"))
 }
 
@@ -917,9 +908,9 @@ fn resolve_compat_client_path(runner: &Path) -> Option<PathBuf> {
     }
     if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
         let home = PathBuf::from(home);
-        let own = [".local/share/boxon-proton", ".local/share/victory-proton"].map(|r| home.join(r));
-        if let Some(bp) = own.iter().find(|bp| runner.starts_with(bp)) {
-            return Some(bp.clone());
+        let bp = home.join(".local/share/boxon-proton");
+        if runner.starts_with(&bp) {
+            return Some(bp);
         }
         // A Proton that lives in a Steam install (native or Flatpak) belongs to that install.
         if let Some(steam) = steam_install_roots(&home)
@@ -928,8 +919,8 @@ fn resolve_compat_client_path(runner: &Path) -> Option<PathBuf> {
         {
             return Some(steam);
         }
-        if let Some(bp) = own.iter().find(|bp| bp.is_dir()) {
-            return Some(bp.clone());
+        if bp.is_dir() {
+            return Some(bp);
         }
         if let Some(steam) = steam_install_roots(&home).into_iter().find(|s| s.is_dir()) {
             return Some(steam);
@@ -2899,7 +2890,6 @@ mod tests {
 export BOXON_OUTPUT=1920x1080
 export BOXON_AMBIENT_SPECULAR="0.5,0.6"
 BOXON_THIN='1'
-export ENABLE_VICTORY_PLACED=1
 INVALID_LINE
 "#,
         );

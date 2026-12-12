@@ -32,6 +32,9 @@ pub const WRITTEN: u8 = 9;
 /// dispatch per read, ~300,000 a frame in the world.
 pub const SLOTS: u8 = 10;
 
+// INVARIANT (#267): the capture file's magic is an on-disk format identifier, kept as it is so
+// existing capture folders still decode, and equal in `boxon-gpu-vk/src/record.rs` (writer) and
+// `boxrec/src/event.rs` (reader). Change it only together with a format bump (wiki `U-TBD(#267)`).
 pub const MAGIC: &[u8; 8] = b"VICREC02";
 
 macro_rules! entries {

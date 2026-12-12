@@ -6,7 +6,7 @@ description = "Native Linux replayer skeleton: decodes a VICREC02 capture into t
 publish = false
 
 [dependencies]
-vicrec = { path = "../vicrec" }
+boxrec = { path = "../boxrec" }
 boxon-formats = { path = "../../crates/boxon-formats" }
 blake3 = "1"
 lz4_flex = "0.14"

@@ -43,7 +43,7 @@ Converting them ahead of time from files is only a warm-up.
 | `greenfield/umem` | sparse `dma-buf` zero-copy unified memory manager |
 | `greenfield/vkback` | Direct Vulkan 1.3 renderer, parallel list/descriptor execution, and capture replay |
 | `greenfield/vkshader` | RDNA2 ISA & Xbox DXIL → SPIR-V compiler |
-| `greenfield/frame`, `vicrec` | frame capture/analysis and deterministic replay tooling |
+| `greenfield/frame`, `boxrec` | frame capture/analysis and deterministic replay tooling |
 | `greenfield/wine/vkback-unix` | Wine unixlib transport (`libvkback_unix.so`) |
 | `apps/boxon` | command-line front end |
 | `apps/boxon-gui` | multi-title Tauri 2 desktop launcher GUI |

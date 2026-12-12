@@ -4,8 +4,8 @@
 
 use crate::objects::{Kind, ObjectTable};
 use crate::scan::Scan;
+use boxrec::restore::RangeSet;
 use std::collections::BTreeMap;
-use vicrec::restore::RangeSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum AddrClass {
@@ -44,7 +44,7 @@ impl AddrIndex {
             }
         }
         let mut uploads: BTreeMap<u64, Vec<(u64, u64)>> = BTreeMap::new();
-        for c in scan.log.calls.iter().filter(|c| c.entry == vicrec::event::Entry::AllocateUpload as u16) {
+        for c in scan.log.calls.iter().filter(|c| c.entry == boxrec::event::Entry::AllocateUpload as u16) {
             let a = scan.log.args(c);
             let (size, at) = (crate::rd::u64_at(a, 0), crate::rd::u64_at(a, 16));
             uploads.entry(at).or_default().push((at + size, c.seq));

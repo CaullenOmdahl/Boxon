@@ -6,8 +6,8 @@
 use crate::d3d::ResourceDesc;
 use crate::decode::{Create, CreateRec};
 use crate::gfx::GraphicsState;
+use boxrec::event::Entry;
 use std::collections::HashMap;
-use vicrec::event::Entry;
 
 /// Index into [`ObjectTable::shaders`].
 pub type ShaderIdx = u32;

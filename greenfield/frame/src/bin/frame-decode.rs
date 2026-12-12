@@ -1,8 +1,8 @@
 //! Decodes every CALL and CREATE of a capture and counts what did not
 //! decode cleanly (unknown entries, truncated or leftover arguments).
+use boxrec::event::{Parsed, Reader};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use vicrec::event::{Parsed, Reader};
 
 fn main() {
     let folder = PathBuf::from(std::env::args().nth(1).expect("usage: frame-decode <capture>"));

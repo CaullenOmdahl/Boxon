@@ -14,7 +14,7 @@
 //! Usage: `vk-xlcost <translate-dir out> <out.tsv> [--probe <dxil-probe>] [--jobs N]
 //! [--only <file of hashes>] [--isa <dir>] [--wave 32|64]` (`--isa`: keep each shader's assembly as `<dir>/<hash>.s`;
 //! `--wave`: force one required subgroup size on every shader, the what-if of the #228 Wave32/Wave64 audit).
-//! The probe defaults to `~/.cache/boxon-vulkan/bin/dxil-probe` / `~/.local/share/boxon/vkback/dxil-probe` (with legacy fallback).
+//! The probe defaults to `~/.cache/boxon-vulkan/bin/dxil-probe` / `~/.local/share/boxon/vkback/dxil-probe`.
 //!
 //! Why home-made (rule 19): RGP and Fossilize need a run or a capture; this needs neither and covers
 //! all ~2,700 compute shaders of the store in minutes. Cost: GPU-driver compiles only (no

@@ -1,4 +1,4 @@
-use vicrec::event::{Parsed, Reader};
+use boxrec::event::{Parsed, Reader};
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let scan = frame::scan::Scan::open(std::path::Path::new(&a[1])).unwrap();

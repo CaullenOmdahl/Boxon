@@ -79,7 +79,7 @@ impl Cut {
 /// before any work joins the waits of the part it starts. A list without a reset and a close is
 /// one part of all its calls.
 pub(super) fn cut_parts(calls: &[Rec], args_buf: &[u8], list_id: u64) -> Vec<(Vec<ValueWait>, Cut)> {
-    use vicrec::event::Entry;
+    use boxrec::event::Entry;
     let has_wait = calls.iter().any(|c| matches!(Entry::from_u16(c.entry), Some(Entry::WaitValue | Entry::WaitValue64)));
     if !has_wait {
         let reset = calls.iter().position(|c| c.entry == Entry::ListReset as u16);
@@ -147,7 +147,7 @@ fn whole(n: usize) -> Vec<(Vec<ValueWait>, Cut)> {
 mod tests {
     use super::*;
     use crate::live::Rec;
-    use vicrec::event::Entry;
+    use boxrec::event::Entry;
 
     fn rec(buf: &mut Vec<u8>, e: Entry, args: &[u8]) -> Rec {
         let off = buf.len() as u32;
