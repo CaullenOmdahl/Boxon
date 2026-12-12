@@ -16,8 +16,9 @@
 //! - **Axis A, render scale (DRS) and RCAS:** step one entry of [`SCALE_STEPS`] down after
 //!   [`SUSTAIN_DOWN`] consecutive frames of a GPU-bound overload (fast trimmed frame time
 //!   `> 1.06 * T` with fast trimmed CPU time `< 0.75 *` that frame time), one entry up after
-//!   [`SUSTAIN_UP`] consecutive frames of slow trimmed frame time `< 0.84 * T`. Nothing moves
-//!   inside the `[0.84 T, 1.06 T]` deadband. Sharpening follows the scale
+//!   [`SUSTAIN_UP`] consecutive frames of slow trimmed frame time `< 0.84 * T` while the fast
+//!   window is not over budget (a lagging slow window never steps the scale up into an
+//!   overload). Nothing moves inside the `[0.84 T, 1.06 T]` deadband. Sharpening follows the scale
 //!   ([`coupled_sharpen`]). Runs only when a live scale hook exists
 //!   ([`GovernorConfig::scale_hook`]).
 //! - **Axis B, detile pacing (`REFRESH_MB`):** while the streaming backlog is non-empty, step the
@@ -418,6 +419,9 @@ impl Governor {
 
     /// Axis A: one step down after a sustained GPU-bound overload, one step up after a sustained
     /// headroom, nothing inside the deadband.
+    ///
+    /// Postcondition: a step up never happens on a tick whose fast window is over budget
+    /// ([`Bound::Gpu`] or [`Bound::Cpu`]).
     fn axis_scale(&mut self, bound: Bound, slow_ms: Option<f32>, t: f32) -> Option<(f32, f32)> {
         if !self.cfg.scale_hook {
             return None;
@@ -427,8 +431,13 @@ impl Governor {
         } else {
             0
         };
+        // INVARIANT (#211): the slow window lags a load jump by ~10 frames, so it can still read
+        // headroom while the fast window is already over budget. A headroom frame only counts
+        // while the fast window agrees (`Within`); otherwise a recovery count built before the
+        // jump steps the scale up into the overload and the next SUSTAIN_DOWN frames step it
+        // straight back down (ping-pong).
         self.under = match slow_ms {
-            Some(m) if m < HEADROOM * t => self.under.saturating_add(1),
+            Some(m) if m < HEADROOM * t && bound == Bound::Within => self.under.saturating_add(1),
             _ => 0,
         };
         let from = SCALE_STEPS[self.idx];
