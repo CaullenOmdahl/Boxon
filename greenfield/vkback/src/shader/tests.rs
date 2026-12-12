@@ -596,6 +596,8 @@ fn a_run_without_a_store_pins_its_containers() {
 /// A writer that refuses (its queue is full) leaves the bytes where they are; the next pass tries again.
 #[test]
 fn a_refused_write_keeps_the_bytes_for_the_next_pass() {
+    // Not the module-level import: that one is `cfg(unix)` and this test also builds for Windows.
+    use crate::shaderdb::Write;
     let mem = Mem::default();
     mem.container_new("vertex", "aa", vec![1, 2, 3]);
     let pass = mem.release_pass(true, u64::MAX, |_, _, _| false);

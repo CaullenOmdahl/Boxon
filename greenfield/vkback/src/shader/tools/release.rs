@@ -245,7 +245,7 @@ impl Tools {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl Tools {
     /// These tools with `writer` in place of their own (tests: a writer they can hold up).
     pub(crate) fn with_writer(&self, writer: Arc<shaderdb::Writer>) -> Tools {
