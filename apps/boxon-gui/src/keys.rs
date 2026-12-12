@@ -487,6 +487,31 @@ mod tests {
         assert!(!text.contains("vk:") && !text.contains('"') || text.contains("key_layout"));
         assert_eq!(load_global_config(&path).unwrap(), cfg);
 
+        // INVARIANT (#274): junk in `[key_bindings]` never fails the file (the
+        // bootstrap would reset every setting); the action keeps its defaults.
+        std::fs::write(
+            &path,
+            "console_profile = \"series-s\"\nfps_limit = 30\n[key_bindings]\na = [70000]\nb = [-1, \"vk:0x5A\"]\nx = [true]\ny = \"W\"\nmenu = []\n",
+        )
+        .unwrap();
+        let junk = load_global_config(&path).unwrap();
+        assert_eq!(
+            (junk.console_profile.as_str(), junk.fps_limit),
+            ("series-s", 30)
+        );
+        let env = Bindings::from_env_spec(&junk.key_bindings_env()).bindings;
+        assert_eq!(env.keys(Action::A), Action::A.default_keys());
+        assert_eq!(env.keys(Action::B), &[sc::Z]);
+        assert_eq!(env.keys(Action::X), Action::X.default_keys());
+        assert_eq!(env.keys(Action::Y), Action::Y.default_keys());
+        assert!(
+            env.keys(Action::Menu).is_empty(),
+            "an empty list still unbinds"
+        );
+        std::fs::write(&path, "fps_limit = 30\nkey_bindings = 5\n").unwrap();
+        let junk = load_global_config(&path).unwrap();
+        assert!(junk.fps_limit == 30 && junk.key_bindings.is_empty());
+
         // An old config with no bindings at all is just the defaults.
         std::fs::write(&path, "console_profile = \"series-s\"\n").unwrap();
         let old = load_global_config(&path).unwrap();
