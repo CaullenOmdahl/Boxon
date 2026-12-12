@@ -54,7 +54,8 @@ pub enum AlphaMode {
 /// UNORM swapchain).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Transfer {
-    /// Written as is: a float (linear) scene is passed through unencoded, as the blit always did.
+    /// Written as is: a float (linear) scene is passed through unencoded, as the blit always did;
+    /// the UI plane is then composited as stored (not decoded), so it keeps its stored look.
     Linear = 0,
     /// The piecewise sRGB curve (SDR).
     Srgb = 1,
@@ -254,7 +255,11 @@ impl Frame {
         }
         if let Some(ui) = self.ui {
             f |= flags::COMPOSITE | (ui.desc.alpha as u32) << flags::UI_ALPHA_SHIFT;
-            if ui.desc.encoding(ui.enc) == Encoding::SrgbValues {
+            // INVARIANT (#216): the UI is decoded only when the output is encoded again. A
+            // pass-through (`Transfer::Linear`) scene is written as stored, so its UI is composited
+            // as stored too (as before #216); decoding it without the encode darkened every UI
+            // pixel (`compose::tests::a_pass_through_scene_composites_the_ui_unencoded`).
+            if self.transfer() != Transfer::Linear && ui.desc.encoding(ui.enc) == Encoding::SrgbValues {
                 f |= flags::DECODE_UI;
             }
         }
