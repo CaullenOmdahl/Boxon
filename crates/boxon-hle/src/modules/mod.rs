@@ -32,6 +32,7 @@ pub mod party;
 pub mod sdl_pads;
 pub mod speech;
 pub mod storage;
+pub mod switch_hid;
 pub mod vk_hle;
 pub mod wgi_triggers;
 pub mod xasync;
