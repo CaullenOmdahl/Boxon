@@ -1,18 +1,24 @@
 //! The console's audio DSP (`chad.dll`, the `XDsp*` API): streams that
 //! convolve blocks of float samples with an impulse response (reverb), or
 //! run a block transform (FFT), on a coprocessor. Here both run on the host
-//! CPU, inline in `XDspSubmitCommand` (#219).
+//! CPU, inline in `XDspSubmitCommand` (#219); a convolution stream's impulse
+//! response is read and decoded off the title's threads ([`prep`]).
 //!
 //! Ownership: a connection ([`Dsp`], from `XDspConnectWithMaximumStreamLimit`)
 //! owns its settings and its active-stream count; each stream ([`Stream`],
 //! from `XDspActivate`) owns its engine, an input copy buffer and its
-//! [`Status`] block, all allocated at activation. The title's memory block
-//! for the DSP (`base`) is validated but not used: host buffers replace it.
+//! [`Status`] block, all allocated at activation, except a convolution
+//! engine, which the [`prep`] worker builds and hands over ([`Wet`]). The
+//! title's memory block for the DSP (`base`) is validated but not used: host
+//! buffers replace it.
 //!
 //! Threading: one thread submits to a stream at a time (the title's audio
 //! thread); other title threads may poll the stream's status block. The
 //! command runs to completion before `XDspSubmitCommand` returns, so a
-//! command is never late and never overruns.
+//! command is never late and never overruns. `XDspActivate` never reads the
+//! impulse response: the title's IR sits in memory that is slow for the CPU
+//! to read (U27), so one worker thread copies and decodes it ([`prep`]) while
+//! the stream runs dry (silent wet output, tickets completed as usual).
 //!
 //! Dataflow per command: guest input (`frames * channels` interleaved
 //! floats) -> copied into the stream's buffer (input and output may be the
@@ -48,9 +54,12 @@
 //! a stream from convolving (refused activation, no IR, floats zeroed, a cut
 //! partition, bypass). One live run's log judges the layout.
 //!
-//! Cost evidence (U27): activation (IR scan, decode, buffers) and each command
-//! are timed on the submitting thread. `decode_us` is in the `decoded` line
-//! (`ir_len_ms` there is the IR's length, not a time), `CommandStats` logs
+//! Cost evidence (U27): activation and each command are timed on the title's
+//! thread; the worker's `decoded` line carries the hand-off's phases
+//! (`queued_us`, `copy_us`, `summary_us`, `decode_us`, `handoff_us`,
+//! `cpu_read_slow`; `ir_len_ms` there is the IR's length, not a time), the
+//! submitter's `convolving` line the dry blocks before the engine arrived,
+//! and `CommandStats` logs
 //! `audio DSP command cost` at the 64th, 128th, 256th, ... command of a
 //! stream, and one `convolution guard` line each says when an activation
 //! (`ACTIVATION_BUDGET`) or a command (`COMMAND_BUDGET`) ran over.
@@ -64,17 +73,19 @@
 
 pub mod conv;
 pub mod fft;
+pub mod prep;
 pub mod probe;
 #[cfg(test)]
 mod tests;
 
 use std::ffi::c_void;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use self::conv::{Convolver, Ir, IrLayout};
+use self::conv::{Convolver, IrLayout};
 use self::fft::{RealFft, pack, unpack};
+use self::prep::{Handoff, Job, Sink};
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
@@ -92,8 +103,10 @@ const SAMPLE_RATE: u32 = 48_000;
 /// Largest IR a stream may give: the connection's 128 s ceiling, two
 /// channels, at the spectrum layout's two floats per tap.
 const MAX_IR_FLOATS: u32 = 0x80 * SAMPLE_RATE * 2 * 2;
-/// What activation (the IR scan, the partition decode and every buffer) may
-/// take on the title's thread before a guard line says it did not (U27).
+/// What activation may take on the title's thread before a guard line says
+/// it did not (U27). Activation queues the IR's preparation and returns, so
+/// it takes microseconds; the bound also caps the worker's CPU cost of
+/// preparing a realistic IR from host memory (the offline tests).
 pub const ACTIVATION_BUDGET: Duration = Duration::from_millis(10);
 /// What one `XDspSubmitCommand` may take before a guard line says it did not
 /// (U27): a block is `10.7` / `21.3 ms` of audio, and the title's presenting
@@ -146,6 +159,8 @@ pub struct Dsp {
     max_streams: u32,
     active: Mutex<u32>,
     settings: Settings,
+    /// Where its convolution streams' IR preparations go.
+    sink: Sink,
 }
 
 /// What activation describes.
@@ -221,9 +236,55 @@ impl Transform {
 
 /// What a stream runs per command.
 pub enum Engine {
-    /// A convolution stream; `None` when the connection is in [`Mode::Bypass`].
-    Convolution(Option<Box<Convolver>>),
+    Convolution(Wet),
     Transform(Box<Transform>),
+}
+
+/// A convolution stream's wet path.
+pub enum Wet {
+    /// Silence for good: [`Mode::Bypass`], no IR, or a preparation that could
+    /// not be queued or failed (each says so in a guard line).
+    Dry,
+    /// The worker prepares the engine; silence until it is handed over.
+    Pending(Pending),
+    Ready(Box<Convolver>),
+}
+
+/// A stream waiting for its engine.
+pub struct Pending {
+    handoff: Arc<Handoff>,
+    /// Blocks completed dry so far.
+    dry_blocks: u64,
+}
+
+impl Drop for Pending {
+    /// A stream deactivated (or handed its engine) wants no more preparation.
+    fn drop(&mut self) {
+        self.handoff.cancel();
+    }
+}
+
+impl Wet {
+    /// Takes the engine if the worker has handed it over: one atomic load per
+    /// block until then, and never a wait (see the INVARIANT on [`Handoff`]).
+    fn poll(&mut self) {
+        let Wet::Pending(p) = self else { return };
+        if let Some(conv) = p.handoff.take() {
+            tracing::info!(
+                dry_blocks = p.dry_blocks,
+                activation_to_wet_us = p.handoff.queued_at.elapsed().as_micros() as u64,
+                "audio DSP stream convolving (U27)"
+            );
+            *self = Wet::Ready(conv);
+        } else if p.handoff.failed() {
+            *self = Wet::Dry;
+        }
+    }
+
+    /// Whether this block convolves (and so reads the title's input).
+    fn wet(&self) -> bool {
+        matches!(self, Wet::Ready(_))
+    }
 }
 
 /// What a stream's commands have cost the submitting thread (U27 evidence).
@@ -342,6 +403,7 @@ fn connect(
         max_streams,
         active: Mutex::new(0),
         settings,
+        sink: Sink::Worker,
     });
     // SAFETY: checked non-null.
     unsafe { out.write(Box::into_raw(dsp)) };
@@ -372,7 +434,10 @@ fn valid(desc: &StreamDesc) -> bool {
 }
 
 /// Builds a stream's engine; `Err` is the activation's failure code.
-fn engine(desc: &StreamDesc, settings: Settings) -> Result<Engine, HRESULT> {
+///
+/// Runs on the title's thread and never reads the IR: a convolution stream
+/// with an IR gets [`Wet::Pending`] and its preparation is queued on `sink`.
+fn engine(desc: &StreamDesc, settings: Settings, sink: &Sink) -> Result<Engine, HRESULT> {
     let (kind, options, frames, channels) = (desc.kind, desc.options, desc.frames, desc.channels);
     let (ir_floats, ir) = (desc.ir_floats, desc.ir);
     if kind != CONVOLUTION {
@@ -395,7 +460,7 @@ fn engine(desc: &StreamDesc, settings: Settings) -> Result<Engine, HRESULT> {
             "convolution streams output silence with the usual ticket completion",
             &format!("first stream: {desc_key:?}, IR not decoded"),
         );
-        return Ok(Engine::Convolution(None));
+        return Ok(Engine::Convolution(Wet::Dry));
     }
     if ir_floats > MAX_IR_FLOATS {
         probe::log_guard(
@@ -405,74 +470,66 @@ fn engine(desc: &StreamDesc, settings: Settings) -> Result<Engine, HRESULT> {
         );
         return Err(E_OUTOFMEMORY);
     }
-    let floats: &[f32] = if ir.is_null() || ir_floats == 0 {
+    if ir.is_null() || ir_floats == 0 {
         probe::log_guard(
             "no IR",
             "the stream's reverb is silence",
             &format!("ir null: {}, {desc_key:?}", ir.is_null()),
         );
-        &[]
-    } else {
-        // SAFETY: the title's IR of `ir_floats` floats, read during activation.
-        unsafe { std::slice::from_raw_parts(ir, ir_floats as usize) }
-    };
+        return Ok(Engine::Convolution(Wet::Dry));
+    }
     let ir_channels = if options & STEREO_OPTIONS != 0 {
         channels
     } else {
         1
     } as usize;
-    // The one-time evidence line for this descriptor (U27): decided before the scan, so a
-    // repeated descriptor costs a lookup.
-    if !floats.is_empty() && probe::wants_summary(desc_key) {
-        let s = probe::summarize(floats, ir_channels, frames as usize);
-        tracing::info!(
-            "audio DSP impulse response summary (U27): {}",
-            probe::line(desc_key, settings.layout, SAMPLE_RATE, &s)
-        );
-        for (reason, outcome) in probe::summary_guards(&s, settings.layout, frames as usize) {
-            probe::log_guard(reason, &outcome, &format!("{desc_key:?}"));
-        }
-    }
-    // INVARIANT (#219): the IR decode and every buffer of the engine are built
-    // here, on the title's thread, in `O(partitions * frames * log frames)`:
-    // measured `3-10 ms` (release) for a stereo 2 s IR, `ACTIVATION_BUDGET`
-    // at most, and linear in the IR length (a title's longest IR is 128 s).
-    // `ir_len_ms` below is the IR's LENGTH in audio milliseconds, not a time
-    // spent (U27 first misread it as `1.5-2 s` of decoding). Asserted by
-    // `tests::activation_cost_is_linear_in_the_ir_and_inside_its_budget`.
-    let decode_started = Instant::now();
-    let fft = RealFft::new(2 * frames as usize);
-    let ir = Ir::decode(&fft, settings.layout, floats, ir_channels).map_err(|_| {
-        probe::log_guard(
-            "IR decode out of memory",
-            "activation refused (E_OUTOFMEMORY)",
-            &format!("{desc_key:?}"),
-        );
-        E_OUTOFMEMORY
-    })?;
-    let partitions = ir.partitions();
-    let conv = Convolver::new(fft, ir, channels as usize).map_err(|_| E_OUTOFMEMORY)?;
-    let decode = decode_started.elapsed();
-    tracing::info!(
-        partitions,
+    // INVARIANT (#219): the title's thread never reads the IR. It lives in
+    // memory `umem` may place in VRAM or write-combined GTT, where the CPU
+    // reads `1.2-12.6 MB/s` (U27: in-place passes held the title's audio
+    // thread `6-15 s` per activation and the title stopped presenting). The
+    // `prep` worker copies it once, summarizes and decodes the copy, and
+    // hands the engine over; the stream is dry until then. Asserted by
+    // `tests::activation_returns_before_preparation_and_blocks_stay_dry_until_the_handoff`
+    // and `tests::the_title_thread_never_reads_the_ir`.
+    let handoff = Arc::new(Handoff::new());
+    let job = Job {
+        ir: ir as usize,
+        ir_floats: ir_floats as usize,
         ir_channels,
-        ir_len_ms = (partitions as u64 * u64::from(frames) * 1000) / u64::from(SAMPLE_RATE),
-        decode_us = decode.as_micros() as u64,
-        "audio DSP impulse response decoded"
-    );
-    Ok(Engine::Convolution(Some(Box::new(conv))))
+        frames: frames as usize,
+        channels: channels as usize,
+        layout: settings.layout,
+        desc: desc_key,
+        handoff: Arc::clone(&handoff),
+    };
+    if sink.submit(job).is_err() {
+        probe::log_guard(
+            "XDsp IR preparation not queued",
+            "the stream stays dry (the preparation queue is full or its thread could not start)",
+            &format!("max queued {}; {desc_key:?}", prep::MAX_QUEUED),
+        );
+        return Ok(Engine::Convolution(Wet::Dry));
+    }
+    Ok(Engine::Convolution(Wet::Pending(Pending {
+        handoff,
+        dry_blocks: 0,
+    })))
 }
 
 /// Activates a stream.
 ///
 /// Preconditions: `status`/`stream` non-null (else `E_POINTER`); `dsp`,
 /// `desc` non-null and `desc` a valid shape (see the module docs; else
-/// `E_INVALIDARG`); the IR (`ir`, `ir_floats`) readable for the call.
+/// `E_INVALIDARG`); the IR (`ir`, `ir_floats`) readable until the stream's
+/// engine is handed over or the stream is deactivated (a page that is not
+/// readable then leaves the stream dry, with a guard line; it never faults).
 /// Fewer than `max_streams` active (else `E_OUTOFMEMORY`), and an IR the
 /// host can hold (else `E_OUTOFMEMORY`). Postcondition: `*stream` is a
 /// stream whose state starts silent and `*status` its status block (all
-/// zero, `result` `S_OK`), valid until `XDspDeactivate`. The IR is copied:
-/// later writes to it do not change the stream.
+/// zero, `result` `S_OK`), valid until `XDspDeactivate`. The IR is not read
+/// here: the [`prep`] worker copies it once, soon after (the `decoded`
+/// line's `handoff_us`), and later writes to it do not change the stream.
+/// Until the engine is handed over the stream's blocks are dry.
 pub extern "system" fn XDspActivate(
     dsp: *mut Dsp,
     desc: *const StreamDesc,
@@ -516,7 +573,7 @@ pub extern "system" fn XDspActivate(
         *active += 1;
     }
     let started = Instant::now();
-    let engine = match engine(desc, conn.settings) {
+    let engine = match engine(desc, conn.settings, &conn.sink) {
         Ok(engine) => engine,
         Err(hr) => {
             *conn.active.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
@@ -527,7 +584,7 @@ pub extern "system" fn XDspActivate(
     if took > ACTIVATION_BUDGET {
         probe::log_guard(
             "XDspActivate over budget",
-            "the title's thread waited on the activation (IR scan + decode + buffers)",
+            "the title's thread waited on the activation (the IR is prepared off it)",
             &format!(
                 "{} us > {} us; kind {kind}, frames {frames}, channels {channels}, ir_floats {ir_floats}",
                 took.as_micros(),
@@ -562,7 +619,8 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     if stream.is_null() {
         return E_INVALIDARG;
     }
-    // SAFETY: made by `XDspActivate`; deactivated once.
+    // SAFETY: made by `XDspActivate`; deactivated once. Dropping a pending
+    // engine cancels its preparation without waiting for the worker.
     let stream = unsafe { Box::from_raw(stream) };
     // SAFETY: the connection outlives its streams.
     let dsp = unsafe { &*stream.dsp };
@@ -577,7 +635,9 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
 /// `input` / `output` holds `frames * channels` floats (they may overlap).
 /// A null input is silence; a null output still advances the stream.
 /// Postconditions: the output block is written, then `result` is `S_OK`,
-/// then `completed` equals the new ticket, which is also `*ticket`.
+/// then `completed` equals the new ticket, which is also `*ticket`. A dry
+/// convolution block (bypass, or the engine not yet handed over) writes
+/// silence and does not read the input.
 pub extern "system" fn XDspSubmitCommand(
     stream: *mut Stream,
     command: *const Command,
@@ -593,7 +653,16 @@ pub extern "system" fn XDspSubmitCommand(
     let next = status.submitted.load(Ordering::Relaxed).wrapping_add(1);
     status.submitted.store(next, Ordering::Release);
     let samples = (stream.frames * stream.channels) as usize;
-    if command.input.is_null() {
+    let reads_input = match &mut stream.engine {
+        Engine::Convolution(wet) => {
+            wet.poll();
+            wet.wet()
+        }
+        Engine::Transform(_) => true,
+    };
+    if !reads_input {
+        // A dry block: the title's input is not needed (and is slow to read, U27).
+    } else if command.input.is_null() {
         stream.input.fill(0.0);
     } else {
         // SAFETY: the title's input block; copied before the output is
@@ -607,8 +676,13 @@ pub extern "system" fn XDspSubmitCommand(
         Some(unsafe { std::slice::from_raw_parts_mut(command.output, samples) })
     };
     match &mut stream.engine {
-        Engine::Convolution(Some(conv)) => conv.process(Some(&stream.input), output, command.gains),
-        Engine::Convolution(None) => {
+        Engine::Convolution(Wet::Ready(conv)) => {
+            conv.process(Some(&stream.input), output, command.gains)
+        }
+        Engine::Convolution(wet) => {
+            if let Wet::Pending(p) = wet {
+                p.dry_blocks += 1;
+            }
             if let Some(out) = output {
                 out.fill(0.0);
             }

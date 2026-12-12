@@ -1,0 +1,368 @@
+//! Impulse-response preparation off the title's threads (#219, U27).
+//!
+//! Why: a title's convolution IR lives in title memory that `umem` places in VRAM or
+//! write-combined GTT (every IR of the `series-x` `outside` run: `cpu_read_slow=true`), where a
+//! CPU read runs at `1.2-12.6 MB/s` (measured live: `40-690 ms` per 0.6-0.8 MB pass, all user
+//! CPU time, no kernel time, so neither a lock wait nor page faults). Reading it in place on the
+//! activating thread, as the layout probe's scan did (about ten passes) plus the decode's own
+//! pass, held the title's audio thread for `6-15 s` per activation; the title stopped
+//! presenting and later crashed. The same work on an owned copy costs under 1.5 ms.
+//!
+//! Ownership and threading:
+//! * `XDspActivate` (the title's thread) only builds a [`Job`] (the IR's address and shape) and
+//!   an [`Arc<Handoff>`], pushes the job onto the process-wide bounded FIFO ([`MAX_QUEUED`]) and
+//!   returns. It never reads the IR.
+//! * One worker thread (`boxon-xdsp-ir`, started at the first convolution activation) pops jobs
+//!   in order and runs [`run`]: one copy of the IR out of title memory in [`CHUNK_FLOATS`] chunks
+//!   (fault-safe on Windows: a page the title has unmapped or freed fails the read instead of
+//!   faulting), the layout probe's summary and the partition decode on that owned copy, then the
+//!   [`Convolver`] is published in the hand-off slot.
+//! * `XDspSubmitCommand` (the stream's submitter) checks the hand-off with one atomic load per
+//!   block until it is published, then takes the engine with `try_lock` (never waits) and
+//!   convolves from that block on. Until then the stream is dry: its wet output is silence, the
+//!   title's input is not read, and the ticket completes inline exactly as for any block.
+//! * `XDspDeactivate` (any title thread) marks the hand-off cancelled and never waits; the worker
+//!   skips a cancelled job, stops copying a cancelled one at the next chunk, and drops a result
+//!   that arrives after cancellation.
+//!
+//! Bounds: the queue holds at most [`MAX_QUEUED`] jobs (a connection allows 256 streams); a job
+//! that does not fit leaves its stream dry with a guard line, it never blocks or grows the queue.
+//! The title's thread holds the queue lock only for an O(1) push; the worker holds it only for an
+//! O(1) pop. One job's owned copy (at most `MAX_IR_FLOATS` floats) exists at a time.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use super::conv::{Convolver, Ir, IrLayout};
+use super::fft::RealFft;
+use super::{SAMPLE_RATE, probe};
+
+/// Jobs the worker's FIFO holds at most: one per stream activation not yet prepared.
+pub const MAX_QUEUED: usize = 256;
+/// Floats the worker copies out of title memory between two cancellation checks (64 KiB).
+pub const CHUNK_FLOATS: usize = 16 << 10;
+
+const PENDING: u8 = 0;
+const READY: u8 = 1;
+const FAILED: u8 = 2;
+
+/// The meeting point of one stream and its preparation.
+///
+/// INVARIANT (#219): the worker stores the engine in `slot`, releases the lock, and only then
+/// stores `READY` (release); the submitter takes it only after loading `READY` (acquire), with
+/// `try_lock`, so it never waits on the worker and never sees a half-built engine. Asserted by
+/// `tests::activation_returns_before_preparation_and_blocks_stay_dry_until_the_handoff`.
+pub struct Handoff {
+    state: AtomicU8,
+    cancelled: AtomicBool,
+    slot: Mutex<Option<Box<Convolver>>>,
+    /// When `XDspActivate` queued the job.
+    pub queued_at: Instant,
+}
+
+impl Handoff {
+    pub fn new() -> Self {
+        Self {
+            state: AtomicU8::new(PENDING),
+            cancelled: AtomicBool::new(false),
+            slot: Mutex::new(None),
+            queued_at: Instant::now(),
+        }
+    }
+
+    /// The stream no longer wants the engine (deactivated). Never waits.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Whether preparation ended without an engine: the stream stays dry.
+    pub fn failed(&self) -> bool {
+        self.state.load(Ordering::Acquire) == FAILED
+    }
+
+    /// The published engine, once: `None` while it is not ready (or already taken). Never waits.
+    pub fn take(&self) -> Option<Box<Convolver>> {
+        if self.state.load(Ordering::Acquire) != READY {
+            return None;
+        }
+        self.slot.try_lock().ok()?.take()
+    }
+
+    /// Publishes `conv` unless the stream was deactivated meanwhile (then it is dropped).
+    fn publish(&self, conv: Box<Convolver>) -> bool {
+        {
+            let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            if self.cancelled() {
+                return false;
+            }
+            *slot = Some(conv);
+        }
+        self.state.store(READY, Ordering::Release);
+        true
+    }
+
+    fn fail(&self) {
+        self.state.store(FAILED, Ordering::Release);
+    }
+}
+
+impl Default for Handoff {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// What the worker needs to prepare one stream's engine.
+pub struct Job {
+    /// Address of the title's IR (`ir_floats` floats).
+    pub ir: usize,
+    pub ir_floats: usize,
+    pub ir_channels: usize,
+    pub frames: usize,
+    pub channels: usize,
+    pub layout: IrLayout,
+    pub desc: probe::Desc,
+    pub handoff: Arc<Handoff>,
+}
+
+/// A bounded FIFO of jobs.
+pub struct Queue {
+    jobs: Mutex<VecDeque<Job>>,
+    wake: Condvar,
+    capacity: usize,
+}
+
+impl Queue {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            jobs: Mutex::new(VecDeque::with_capacity(capacity)),
+            wake: Condvar::new(),
+            capacity,
+        }
+    }
+
+    /// Queues `job`; gives it back when the queue is full. O(1), never waits on a job.
+    pub fn push(&self, job: Job) -> Result<(), Job> {
+        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        if jobs.len() >= self.capacity {
+            return Err(job);
+        }
+        jobs.push_back(job);
+        drop(jobs);
+        self.wake.notify_one();
+        Ok(())
+    }
+
+    /// The oldest job, if any.
+    pub fn try_pop(&self) -> Option<Job> {
+        self.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
+    }
+
+    /// Jobs waiting.
+    pub fn len(&self) -> usize {
+        self.jobs.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The oldest job, waiting for one (the worker only).
+    fn pop(&self) -> Job {
+        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(job) = jobs.pop_front() {
+                return job;
+            }
+            jobs = self.wake.wait(jobs).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+/// Where a connection's jobs go.
+#[derive(Clone)]
+pub enum Sink {
+    /// The process-wide worker thread.
+    Worker,
+    /// A queue nobody drains on its own: tests run its jobs with [`run`] when they choose.
+    #[cfg(test)]
+    Manual(Arc<Queue>),
+}
+
+impl Sink {
+    /// Queues `job`; gives it back when it cannot be queued (full, or no worker thread).
+    pub fn submit(&self, job: Job) -> Result<(), Job> {
+        match self {
+            Self::Worker => match worker() {
+                Some(queue) => queue.push(job),
+                None => Err(job),
+            },
+            #[cfg(test)]
+            Self::Manual(queue) => queue.push(job),
+        }
+    }
+}
+
+/// The worker's queue, starting its thread at the first call; `None` if the thread could not
+/// be started (then convolution streams stay dry, with a guard line).
+fn worker() -> Option<&'static Queue> {
+    static WORKER: OnceLock<Option<&'static Queue>> = OnceLock::new();
+    *WORKER.get_or_init(|| {
+        let queue: &'static Queue = Box::leak(Box::new(Queue::new(MAX_QUEUED)));
+        std::thread::Builder::new()
+            .name("boxon-xdsp-ir".to_owned())
+            .spawn(move || {
+                loop {
+                    run(queue.pop());
+                }
+            })
+            .ok()
+            .map(|_| queue)
+    })
+}
+
+/// Copies `dst.len()` floats of title memory at `src` into `dst`, a chunk at a time; false if a
+/// page could not be read or the hand-off was cancelled meanwhile.
+fn copy_out(src: usize, dst: &mut [f32], handoff: &Handoff) -> bool {
+    for (k, chunk) in dst.chunks_mut(CHUNK_FLOATS).enumerate() {
+        if handoff.cancelled() {
+            return false;
+        }
+        let at = src + k * CHUNK_FLOATS * 4;
+        // SAFETY: `chunk` is our own memory of `chunk.len() * 4` bytes; viewed as bytes it has no
+        // alignment requirement.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(chunk.as_mut_ptr().cast::<u8>(), chunk.len() * 4) };
+        if !read_title(at, bytes) {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(windows)]
+fn read_title(src: usize, dst: &mut [u8]) -> bool {
+    boxon_gpu_vk::read_title_memory(src as *const u8, dst)
+}
+
+/// Off Windows there is no title (tests): the IR is our own memory, alive for the job.
+#[cfg(not(windows))]
+fn read_title(src: usize, dst: &mut [u8]) -> bool {
+    // SAFETY: tests keep the IR alive until its job has run.
+    unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst.as_mut_ptr(), dst.len()) };
+    true
+}
+
+/// Whether `umem` backs the IR with memory slow for the CPU to read (VRAM, write-combined GTT).
+fn cpu_read_slow(at: usize, len: usize) -> bool {
+    #[cfg(windows)]
+    {
+        crate::modules::vk_hle::umem::is_cpu_read_slow(at, len)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (at, len);
+        false
+    }
+}
+
+fn us(d: Duration) -> u64 {
+    d.as_micros() as u64
+}
+
+/// Prepares one job (the worker's whole work for a stream): copy, summary, decode, publish.
+///
+/// Postcondition: the hand-off is ready (holding the engine), failed (the stream stays dry, with
+/// a guard line saying why), or cancelled (nothing published).
+pub fn run(job: Job) {
+    let Job {
+        ir,
+        ir_floats,
+        ir_channels,
+        frames,
+        channels,
+        layout,
+        desc,
+        handoff,
+    } = job;
+    let started = Instant::now();
+    if handoff.cancelled() {
+        return;
+    }
+    let mut floats = Vec::new();
+    if floats.try_reserve_exact(ir_floats).is_err() {
+        probe::log_guard(
+            "IR copy out of memory",
+            "the stream stays dry",
+            &format!("{desc:?}"),
+        );
+        handoff.fail();
+        return;
+    }
+    floats.resize(ir_floats, 0.0f32);
+    let slow = cpu_read_slow(ir, ir_floats * 4);
+    if !copy_out(ir, &mut floats, &handoff) {
+        if !handoff.cancelled() {
+            probe::log_guard(
+                "IR unreadable",
+                "the stream stays dry (a page of the title's IR could not be read)",
+                &format!("{desc:?}"),
+            );
+            handoff.fail();
+        }
+        return;
+    }
+    let copied = Instant::now();
+    if probe::wants_summary(desc) {
+        let s = probe::summarize(&floats, ir_channels, frames);
+        tracing::info!(
+            "audio DSP impulse response summary (U27): {}",
+            probe::line(desc, layout, SAMPLE_RATE, &s)
+        );
+        for (reason, outcome) in probe::summary_guards(&s, layout, frames) {
+            probe::log_guard(reason, &outcome, &format!("{desc:?}"));
+        }
+    }
+    let summarized = Instant::now();
+    let fft = RealFft::new(2 * frames);
+    let Ok(ir_spectra) = Ir::decode(&fft, layout, &floats, ir_channels) else {
+        probe::log_guard(
+            "IR decode out of memory",
+            "the stream stays dry",
+            &format!("{desc:?}"),
+        );
+        handoff.fail();
+        return;
+    };
+    drop(floats);
+    let partitions = ir_spectra.partitions();
+    let Ok(conv) = Convolver::new(fft, ir_spectra, channels) else {
+        probe::log_guard(
+            "convolver out of memory",
+            "the stream stays dry",
+            &format!("{desc:?}"),
+        );
+        handoff.fail();
+        return;
+    };
+    let decoded = Instant::now();
+    let published = handoff.publish(Box::new(conv));
+    tracing::info!(
+        partitions,
+        ir_channels,
+        ir_len_ms = (partitions as u64 * frames as u64 * 1000) / u64::from(SAMPLE_RATE),
+        cpu_read_slow = slow,
+        queued_us = us(started - handoff.queued_at),
+        copy_us = us(copied - started),
+        summary_us = us(summarized - copied),
+        decode_us = us(decoded - summarized),
+        handoff_us = us(decoded - handoff.queued_at),
+        published,
+        "audio DSP impulse response decoded (off the title's thread)"
+    );
+}

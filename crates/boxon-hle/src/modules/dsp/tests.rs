@@ -1,12 +1,18 @@
 //! Synthetic tests for the audio DSP (#219): the convolution engine against
 //! a direct (naive) convolution, the block transform, and the `XDsp*` ABI as
-//! a title drives it. All data is generated here.
+//! a title drives it, and the impulse response's preparation off the title's
+//! thread (`prep`). All data is generated here.
+//!
+//! The ABI tests use a manual preparation sink: `Conn::activate` runs the
+//! queued preparation at once (the engine is handed over at the first
+//! block), `Conn::activate_pending` leaves it queued for the test to run.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 use super::conv::{Convolver, Ir, IrLayout};
 use super::fft::{RealFft, pack};
+use super::prep::Queue;
 use std::time::{Duration, Instant};
 
 use super::*;
@@ -377,10 +383,22 @@ fn tiny_input_and_ir_values_never_reach_the_delay_line_as_denormals() {
 struct Conn {
     dsp: *mut Dsp,
     _base: Vec<u8>,
+    /// The connection's preparation queue, run by the test.
+    jobs: Arc<Queue>,
 }
 
 impl Conn {
+    /// A connection whose IR preparations wait in `jobs` until the test runs them.
     fn new(mode: Mode, max_streams: u32) -> Self {
+        let mut conn = Self::with_worker(mode, max_streams);
+        // SAFETY: the connection was just made; no stream exists yet.
+        unsafe { (*conn.dsp).sink = Sink::Manual(Arc::clone(&conn.jobs)) };
+        conn.jobs = Arc::clone(&conn.jobs);
+        conn
+    }
+
+    /// A connection as a title gets it: the process-wide worker thread prepares.
+    fn with_worker(mode: Mode, max_streams: u32) -> Self {
         let mut base = vec![0u8; 0x1_0000];
         let mut dsp = std::ptr::null_mut();
         let settings = Settings {
@@ -399,14 +417,33 @@ impl Conn {
             ),
             S_OK
         );
-        Self { dsp, _base: base }
+        Self {
+            dsp,
+            _base: base,
+            jobs: Arc::new(Queue::new(prep::MAX_QUEUED)),
+        }
     }
 
+    /// Activates and runs the queued preparation (the engine is handed over at the first block).
     fn activate(&self, desc: &StreamDesc) -> Result<(*const Status, *mut Stream), HRESULT> {
+        let r = self.activate_pending(desc);
+        self.prepare();
+        r
+    }
+
+    /// Activates and leaves the preparation queued.
+    fn activate_pending(&self, desc: &StreamDesc) -> Result<(*const Status, *mut Stream), HRESULT> {
         let (mut status, mut stream) = (std::ptr::null(), std::ptr::null_mut());
         match XDspActivate(self.dsp, desc, &mut status, &mut stream) {
             S_OK => Ok((status, stream)),
             hr => Err(hr),
+        }
+    }
+
+    /// Runs every queued preparation, as the worker would.
+    fn prepare(&self) {
+        while let Some(job) = self.jobs.try_pop() {
+            prep::run(job);
         }
     }
 }
@@ -578,7 +615,9 @@ fn bypass_outputs_silence_with_identical_ticket_completion() {
     let n = 0x400usize;
     let ir = to_spectrum(&noise(2 * n, 4), n);
     let (on, bypass) = (Conn::new(Mode::On, 2), Conn::new(Mode::Bypass, 2));
-    let d = desc(CONVOLUTION, 2 | 8, 0x400, 2, &[ir.clone(), ir].concat());
+    // The IR stays alive until its preparation has read it.
+    let stereo_ir = [ir.clone(), ir].concat();
+    let d = desc(CONVOLUTION, 2 | 8, 0x400, 2, &stereo_ir);
     let (s_on, on_stream) = on.activate(&d).unwrap();
     let (s_by, by_stream) = bypass.activate(&d).unwrap();
     let x = noise(2 * n, 9);
@@ -741,12 +780,15 @@ fn steady_state_blocks_allocate_nothing() {
     let n = 0x400usize;
     let conn = Conn::new(Mode::On, 2);
     let ir = to_spectrum(&noise(4 * n, 1), n);
+    let stereo_ir = [ir.clone(), ir].concat();
     let (_, conv) = conn
-        .activate(&desc(CONVOLUTION, 2, 0x400, 2, &[ir.clone(), ir].concat()))
+        .activate(&desc(CONVOLUTION, 2, 0x400, 2, &stereo_ir))
         .unwrap();
     let (_, fwd) = conn.activate(&desc(2, 0, 0x800, 1, &[])).unwrap();
     let x = noise(2 * n, 2);
     let mut out = vec![0.0; 2 * n];
+    // The first block takes the handed-over engine (and logs `convolving` once).
+    submit(conv, [1.0, 1.0], Some(&x), Some(&mut out));
     // The one-time over-budget guard line (the unoptimised test build is slower than the
     // budget) may allocate once; it is a diagnostic, so log it before counting.
     probe::log_guard("XDspSubmitCommand over budget", "test", "pre-logged");
@@ -811,33 +853,42 @@ fn best_of(reps: u32, mut f: impl FnMut()) -> Duration {
 
 #[test]
 fn activation_cost_is_linear_in_the_ir_and_inside_its_budget() {
-    // U27: the live log's `ir_ms = 1514..2026` is the IR's length, and activation of such
-    // an IR (scan + partition decode + every buffer) stays inside `ACTIVATION_BUDGET`.
+    // U27: the live log's `ir_ms = 1514..2026` is the IR's length. On the title's thread an
+    // activation only queues the preparation; the worker's preparation of such an IR from
+    // host memory (copy + scan + partition decode + every buffer) stays inside
+    // `ACTIVATION_BUDGET` of CPU time.
     for (frames, secs) in [(1024u32, 2usize), (512, 2), (1024, 4)] {
         let floats = realistic_ir(frames as usize, secs, 2);
         let conn = Conn::new(Mode::On, 8);
         let d = desc(1, 2, frames, 2, &floats);
-        // The first activation of a descriptor is the cold one: it also runs the one-time
+        // The first preparation of a descriptor is the cold one: it also runs the one-time
         // layout probe (`probe::summarize`) and first-touches every buffer.
         let activate = || {
             let t = Instant::now();
-            let (_, stream) = conn.activate(&d).unwrap();
-            let took = t.elapsed();
+            let (_, stream) = conn.activate_pending(&d).unwrap();
+            let title = t.elapsed();
+            conn.prepare();
+            let total = t.elapsed();
             assert_eq!(XDspDeactivate(stream), S_OK);
-            took
+            (title, total)
         };
-        let first = activate();
+        let (first_title, first) = activate();
         let warm = best_of(5, || {
             activate();
         });
         eprintln!(
-            "activate N={frames} {secs}s stereo ({} floats): first {first:?}, warm {warm:?}",
+            "activate N={frames} {secs}s stereo ({} floats): title thread {first_title:?}, \
+             first preparation {first:?}, warm {warm:?}",
             floats.len()
+        );
+        assert!(
+            first_title <= Duration::from_millis(1) * SLACK,
+            "the title's part of activating N={frames} {secs}s stereo took {first_title:?}"
         );
         for (what, took) in [("first", first), ("warm", warm)] {
             assert!(
                 took <= ACTIVATION_BUDGET * SLACK,
-                "{what} activation of N={frames} {secs}s stereo took {took:?}"
+                "{what} preparation of N={frames} {secs}s stereo took {took:?}"
             );
         }
     }
@@ -911,4 +962,169 @@ fn command_stats_count_over_budget_commands_and_log_at_powers_of_two() {
     }
     assert_eq!(logged, [64, 128, 256, 512]);
     assert_eq!(CommandStats::default().mean_us(), 0);
+}
+
+// --- Preparation off the title's thread (U27) ------------------------------------
+
+/// The convolver a stream gets once its preparation is handed over: a fresh one built from the
+/// same IR, fed only the blocks from the hand-off on.
+fn fresh(n: usize, ir: &[f32], channels: usize, ir_channels: usize) -> Convolver {
+    let fft = RealFft::new(2 * n);
+    let ir = Ir::decode(&fft, IrLayout::Spectrum, ir, ir_channels).unwrap();
+    Convolver::new(fft, ir, channels).unwrap()
+}
+
+#[test]
+fn activation_returns_before_preparation_and_blocks_stay_dry_until_the_handoff() {
+    let n = 0x400usize;
+    let ir = to_spectrum(&noise(3 * n, 11), n);
+    let conn = Conn::new(Mode::On, 4);
+    let (status, stream) = conn.activate_pending(&desc(CONVOLUTION, 0, 0x400, 1, &ir)).unwrap();
+    assert_eq!(conn.jobs.len(), 1, "activation queued the preparation");
+    let x = noise(8 * n, 12);
+    let blocks: Vec<&[f32]> = x.chunks(n).collect();
+    // Dry while pending: every block completes inline with silence, none is skipped.
+    for (b, block) in blocks[..3].iter().enumerate() {
+        let mut out = vec![1.0; n];
+        let t = submit(stream, [1.0, 1.0], Some(block), Some(&mut out));
+        assert_eq!(t, b as u32 + 1);
+        assert_eq!(status_words(status), (t, t, S_OK));
+        assert!(out.iter().all(|&v| v == 0.0), "block {b} is dry while pending");
+    }
+    // SAFETY: the live stream; only this thread submits.
+    match unsafe { &(*stream).engine } {
+        Engine::Convolution(Wet::Pending(p)) => assert_eq!(p.dry_blocks, 3),
+        _ => panic!("the stream is pending"),
+    }
+    conn.prepare();
+    // From the first block after the hand-off on, the stream convolves exactly like a fresh
+    // convolver fed those blocks.
+    let mut want = fresh(n, &ir, 1, 1);
+    for (b, block) in blocks[3..].iter().enumerate() {
+        let mut out = vec![0.0; n];
+        let t = submit(stream, [0.5, 0.5], Some(block), Some(&mut out));
+        assert_eq!(t, b as u32 + 4);
+        assert_eq!(status_words(status), (t, t, S_OK));
+        let mut expect = vec![0.0; n];
+        want.process(Some(block), Some(&mut expect), [0.5, 0.5]);
+        assert_eq!(out, expect, "block {} after the hand-off", b + 3);
+        assert!(out.iter().any(|&v| v != 0.0));
+    }
+    assert_eq!(XDspDeactivate(stream), S_OK);
+}
+
+#[test]
+fn the_title_thread_never_reads_the_ir() {
+    // The IR is read by the preparation, after activation returned: what the title writes
+    // there in between is what the stream convolves with.
+    let n = 0x200usize;
+    let mut ir = to_spectrum(&noise(2 * n, 21), n);
+    let conn = Conn::new(Mode::On, 2);
+    let (_, stream) = conn.activate_pending(&desc(CONVOLUTION, 0, 0x200, 1, &ir)).unwrap();
+    let later = to_spectrum(&noise(2 * n, 22), n);
+    ir.copy_from_slice(&later);
+    conn.prepare();
+    let x = noise(n, 23);
+    let mut out = vec![0.0; n];
+    submit(stream, [1.0, 1.0], Some(&x), Some(&mut out));
+    let mut expect = vec![0.0; n];
+    fresh(n, &later, 1, 1).process(Some(&x), Some(&mut expect), [1.0, 1.0]);
+    assert_eq!(out, expect);
+    assert_eq!(XDspDeactivate(stream), S_OK);
+    drop(ir);
+}
+
+#[test]
+fn deactivating_a_pending_stream_cancels_its_preparation_without_waiting() {
+    let n = 0x400usize;
+    let ir = to_spectrum(&noise(2 * n, 31), n);
+    let conn = Conn::new(Mode::On, 1);
+    let (_, stream) = conn.activate_pending(&desc(CONVOLUTION, 0, 0x400, 1, &ir)).unwrap();
+    // SAFETY: the live stream.
+    let handoff = match unsafe { &(*stream).engine } {
+        Engine::Convolution(Wet::Pending(p)) => Arc::clone(&p.handoff),
+        _ => panic!("the stream is pending"),
+    };
+    let t = Instant::now();
+    assert_eq!(XDspDeactivate(stream), S_OK);
+    assert!(t.elapsed() < Duration::from_millis(50), "deactivation does not wait");
+    assert!(handoff.cancelled());
+    // The worker then skips it and publishes nothing; the stream slot is free again.
+    conn.prepare();
+    assert!(handoff.take().is_none() && !handoff.failed());
+    let (_, again) = conn.activate(&desc(CONVOLUTION, 0, 0x400, 1, &ir)).unwrap();
+    assert_eq!(XDspDeactivate(again), S_OK);
+    // A result that arrives after cancellation is dropped, not handed over.
+    let late = Handoff::new();
+    late.cancel();
+    assert!(late.take().is_none());
+}
+
+#[test]
+fn the_preparation_queue_is_bounded_and_a_stream_it_cannot_take_stays_dry() {
+    let n = 0x200usize;
+    let ir = to_spectrum(&noise(2 * n, 41), n);
+    let conn = Conn::new(Mode::On, 8);
+    // SAFETY: no stream exists yet.
+    unsafe { (*conn.dsp).sink = Sink::Manual(Arc::new(Queue::new(2))) };
+    let d = desc(CONVOLUTION, 0, 0x200, 1, &ir);
+    let streams: Vec<_> = (0..3).map(|_| conn.activate_pending(&d).unwrap().1).collect();
+    // SAFETY: live streams.
+    let kinds: Vec<bool> = streams
+        .iter()
+        .map(|&s| matches!(unsafe { &(*s).engine }, Engine::Convolution(Wet::Pending(_))))
+        .collect();
+    assert_eq!(kinds, [true, true, false], "the third does not fit and stays dry");
+    let mut out = vec![1.0; n];
+    let t = submit(streams[2], [1.0, 1.0], Some(&noise(n, 1)), Some(&mut out));
+    assert_eq!(t, 1);
+    assert!(out.iter().all(|&v| v == 0.0));
+    for s in streams {
+        assert_eq!(XDspDeactivate(s), S_OK);
+    }
+    // The queue itself.
+    let q = Queue::new(1);
+    let job = |h: &Arc<Handoff>| prep::Job {
+        ir: ir.as_ptr() as usize,
+        ir_floats: ir.len(),
+        ir_channels: 1,
+        frames: n,
+        channels: 1,
+        layout: IrLayout::Spectrum,
+        desc: probe::Desc { kind: 1, options: 0, frames: n as u32, channels: 1, ir_floats: ir.len() as u32 },
+        handoff: Arc::clone(h),
+    };
+    let h = Arc::new(Handoff::new());
+    assert!(q.push(job(&h)).is_ok());
+    assert!(q.push(job(&h)).is_err(), "full");
+    assert_eq!(q.len(), 1);
+    assert!(q.try_pop().is_some() && q.is_empty());
+}
+
+#[test]
+fn the_worker_thread_hands_the_engine_over() {
+    // As a title runs it: the process-wide worker prepares while the title keeps submitting.
+    let n = 0x400usize;
+    let ir = realistic_ir(n, 2, 1);
+    let conn = Conn::with_worker(Mode::On, 2);
+    let t = Instant::now();
+    let (status, stream) = conn.activate_pending(&desc(CONVOLUTION, 0, 0x400, 1, &ir)).unwrap();
+    assert!(t.elapsed() <= Duration::from_millis(1) * SLACK, "activation took {:?}", t.elapsed());
+    let x = noise(n, 51);
+    let mut ticket;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let mut out = vec![0.0; n];
+        ticket = submit(stream, [1.0, 1.0], Some(&x), Some(&mut out));
+        assert_eq!(status_words(status), (ticket, ticket, S_OK));
+        if out.iter().any(|&v| v != 0.0) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the worker never handed the engine over");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // SAFETY: the live stream.
+    assert!(matches!(unsafe { &(*stream).engine }, Engine::Convolution(Wet::Ready(_))));
+    assert!(ticket >= 1);
+    assert_eq!(XDspDeactivate(stream), S_OK);
 }
