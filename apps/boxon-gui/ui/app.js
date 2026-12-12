@@ -32,6 +32,9 @@ function inferOverlayProfileMode(cfg) {
   const console = cfg.console_profile || "series-x";
   const rt = cfg.rt_enabled ?? true;
   const quadFades = cfg.quad_sample_fades ?? true;
+  // Medium trigger haptics and the dynamic lightbar are the console's own (#222).
+  const controllerNative =
+    (cfg.trigger_haptics || "medium") === "medium" && (cfg.controller_lightbar || "dynamic") === "dynamic";
   const autoScale = cfg.render_scale_auto ?? false;
   const scale = Number(cfg.render_scale ?? 1.0);
   const present = cfg.present_mode || "mailbox";
@@ -49,6 +52,7 @@ function inferOverlayProfileMode(cfg) {
   const native =
     rt &&
     quadFades &&
+    controllerNative &&
     fpsNative &&
     present === "mailbox" &&
     shadow === "native" &&
@@ -585,6 +589,8 @@ function renderProfiles() {
   // Series profiles and PortWatch run the console's own shading: VRS `native`, `off` is a Custom choice.
   const shownVrs = isPw || vrsUnsupported ? "native" : (cfg.vrs_mode || "native");
   const shownQuadFades = cfg.quad_sample_fades ?? true;
+  const shownTriggerHaptics = cfg.trigger_haptics || "medium";
+  const shownLightbar = cfg.controller_lightbar || "dynamic";
   const shownFpsNative = isPw ? false : Boolean(cfg.fps_title_native ?? false);
   const shownFps = isPw ? 0 : Number(cfg.fps_limit ?? 60);
   const modeLock = isPw ? lockBadge("PortWatch") : isDiag ? lockBadge("Diagnostic") : "";
@@ -658,8 +664,8 @@ function renderProfiles() {
                <div class="muted" style="font-size:12.5px;margin-top:4px;">
                  ${
                    profileMode === "series-s"
-                     ? "1920x1080 Base Target · Render Scale 1.00× · Ray Tracing On · LOD Dither Fades On · 60 FPS · Mailbox Present · Native Shadows · Mip Drop 0 · Auto Pool Budget"
-                     : "3840x2160 Base Target · Render Scale 0.67× · Ray Tracing On · LOD Dither Fades On · 60 FPS · Mailbox Present · Native Shadows · Mip Drop 0 · Auto Pool Budget"
+                     ? "1920x1080 Base Target · Render Scale 1.00× · Ray Tracing On · LOD Dither Fades On · Medium Trigger Haptics · Dynamic Lightbar · 60 FPS · Mailbox Present · Native Shadows · Mip Drop 0 · Auto Pool Budget"
+                     : "3840x2160 Base Target · Render Scale 0.67× · Ray Tracing On · LOD Dither Fades On · Medium Trigger Haptics · Dynamic Lightbar · 60 FPS · Mailbox Present · Native Shadows · Mip Drop 0 · Auto Pool Budget"
                  }
                </div>
              </div>`
@@ -700,6 +706,33 @@ function renderProfiles() {
                <div class="segmented">
                  <button class="seg-btn ${shownQuadFades ? "active" : ""}" data-ov-quad="on" type="button">On (Console Native)</button>
                  <button class="seg-btn ${!shownQuadFades ? "active" : ""}" data-ov-quad="off" type="button">Off</button>
+               </div>
+
+               <div class="form-label">Trigger haptics ${hintTip("How hard a DualSense's adaptive triggers push back where the title sends trigger force (BOXON_DS_TRIGGER_STRENGTH). Medium is the console default and what the Series S / Series X profiles lock. Off leaves both triggers free and folds the trigger cues into the grip rumble (and the high-frequency motor on other pads). Xbox impulse trigger motors are not driven yet.")}</div>
+               <div class="segmented">
+                 ${[
+                   ["strong", "Strong"],
+                   ["medium", "Medium (Console)"],
+                   ["weak", "Weak"],
+                   ["off", "Off (Fold into Rumble)"],
+                 ]
+                   .map(([val, lbl]) => `<button class="seg-btn ${shownTriggerHaptics === val ? "active" : ""}" data-ov-trigger-haptics="${val}" type="button">${lbl}</button>`)
+                   .join("")}
+               </div>
+
+               <div class="form-label">Controller lightbar ${hintTip("DualSense lightbar color (BOXON_DS_LIGHTBAR). Dynamic is the runtime's own blue and what the Series S / Series X profiles lock; Off turns it dark; the others hold one color.")}</div>
+               <div class="segmented">
+                 ${[
+                   ["dynamic", "Dynamic"],
+                   ["off", "Off"],
+                   ["blue", "Blue"],
+                   ["red", "Red"],
+                   ["green", "Green"],
+                   ["white", "White"],
+                   ["purple", "Purple"],
+                 ]
+                   .map(([val, lbl]) => `<button class="seg-btn ${shownLightbar === val ? "active" : ""}" data-ov-lightbar="${val}" type="button">${lbl}</button>`)
+                   .join("")}
                </div>
 
                <div class="form-label">Shadow / probe scale ${hintTip("Scales shadow and lighting probe cost on lower-tier GPUs.")}</div>
@@ -1391,8 +1424,8 @@ function bindViewHandlers(root) {
 
   // Overlay & Profiles
   const LOCKED_PROFILES = {
-    "series-s": { label: "Series S", console_profile: "series-s", output_resolution: "1920x1080", render_scale_auto: false, render_scale: 0.67, rt_enabled: true, quad_sample_fades: true, present_mode: "mailbox", shadow_scale: "native", mip_drop: 0, streaming_budget_mb: 0, sharpen: 0, aniso: "off", upscaler: "auto", vrs_mode: "native" },
-    "series-x": { label: "Series X", console_profile: "series-x", output_resolution: "3840x2160", render_scale_auto: false, render_scale: 0.67, rt_enabled: true, quad_sample_fades: true, present_mode: "mailbox", shadow_scale: "native", mip_drop: 0, streaming_budget_mb: 0, sharpen: 0, aniso: "off", upscaler: "auto", vrs_mode: "native" },
+    "series-s": { label: "Series S", console_profile: "series-s", output_resolution: "1920x1080", render_scale_auto: false, render_scale: 0.67, rt_enabled: true, quad_sample_fades: true, trigger_haptics: "medium", controller_lightbar: "dynamic", present_mode: "mailbox", shadow_scale: "native", mip_drop: 0, streaming_budget_mb: 0, sharpen: 0, aniso: "off", upscaler: "auto", vrs_mode: "native" },
+    "series-x": { label: "Series X", console_profile: "series-x", output_resolution: "3840x2160", render_scale_auto: false, render_scale: 0.67, rt_enabled: true, quad_sample_fades: true, trigger_haptics: "medium", controller_lightbar: "dynamic", present_mode: "mailbox", shadow_scale: "native", mip_drop: 0, streaming_budget_mb: 0, sharpen: 0, aniso: "off", upscaler: "auto", vrs_mode: "native" },
   };
   root.querySelectorAll("[data-ov-profile-mode]").forEach((btn) => {
     btn.onclick = async () => {
@@ -1413,6 +1446,8 @@ function bindViewHandlers(root) {
       state.config.fps_title_native = true;
       state.config.rt_enabled = p.rt_enabled;
       state.config.quad_sample_fades = p.quad_sample_fades;
+      state.config.trigger_haptics = p.trigger_haptics;
+      state.config.controller_lightbar = p.controller_lightbar;
       state.config.present_mode = p.present_mode;
       state.config.shadow_scale = p.shadow_scale;
       state.config.mip_drop = p.mip_drop;
@@ -1522,6 +1557,12 @@ function bindViewHandlers(root) {
   });
   root.querySelectorAll("[data-ov-quad]").forEach((btn) => {
     btn.onclick = () => { state.config.quad_sample_fades = btn.dataset.ovQuad === "on"; render(); };
+  });
+  root.querySelectorAll("[data-ov-trigger-haptics]").forEach((btn) => {
+    btn.onclick = () => { state.config.trigger_haptics = btn.dataset.ovTriggerHaptics; render(); };
+  });
+  root.querySelectorAll("[data-ov-lightbar]").forEach((btn) => {
+    btn.onclick = () => { state.config.controller_lightbar = btn.dataset.ovLightbar; render(); };
   });
   root.querySelectorAll("[data-ov-rt]").forEach((btn) => {
     btn.onclick = () => { state.config.rt_enabled = btn.dataset.ovRt === "on"; render(); };

@@ -574,7 +574,9 @@ Report bytes, CRC and state rules are unit-tested against the layouts in the Lin
 - **Does the title send trigger levels?** `BOXON_PAD_LOG` does not log rumble; a nonzero trigger force shows on the pad only.
 - Kill switch: `BOXON_DS_TRIGGER_STRENGTH=off` must leave both triggers free.
 
-Still open on `#222`: Xbox impulse trigger motors (XInput has none), launcher controls and preset tests, DualShock 4.
+- **Launcher controls** (`Trigger haptics`, `Controller lightbar` in the Custom panel) are unit-tested down to the exported environment (`config::tests::controller_haptics_*`, `runner::tests::custom_controller_haptics_reach_the_run_environment`) but their buttons have not been clicked in a running launcher.
+
+Still open on `#222`: Xbox impulse trigger motors (XInput has none; needs a Linux/Proton output path), DualShock 4.
 
 ---
 

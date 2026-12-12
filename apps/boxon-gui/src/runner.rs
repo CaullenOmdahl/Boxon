@@ -1080,6 +1080,17 @@ impl LaunchPlan {
             crate::config::normalize_vrs_mode(&cfg.vrs_mode)
         };
         env.push(("VKB_VRS_MODE".to_owned(), vrs_mode.to_owned()));
+        // INVARIANT (#222): always push explicit controller haptics, which `dualsense_output::Haptics`
+        // reads once at the first rumble, so a `BOXON_DS_*` left in the user's shell cannot override
+        // the launcher; the locked Series profiles carry the console default (medium, dynamic).
+        env.push((
+            "BOXON_DS_TRIGGER_STRENGTH".to_owned(),
+            crate::config::normalize_trigger_haptics(&cfg.trigger_haptics).to_owned(),
+        ));
+        env.push((
+            "BOXON_DS_LIGHTBAR".to_owned(),
+            crate::config::normalize_controller_lightbar(&cfg.controller_lightbar).to_owned(),
+        ));
         let window_mode = match cfg.window_mode.trim().to_ascii_lowercase().as_str() {
             "fullscreen" => "fullscreen",
             "windowed" => "windowed",
@@ -2388,6 +2399,10 @@ INVALID_LINE
             };
             assert_eq!(env_get("BOXON_PROFILE_MODE").as_deref(), Some(console));
             assert_eq!(env_get("VKB_QUAD_SAMPLE_FADES").as_deref(), Some("on"));
+            // #222: a locked profile carries the console's controller haptics.
+            let strength = env_get("BOXON_DS_TRIGGER_STRENGTH");
+            assert_eq!(strength.as_deref(), Some("medium"));
+            assert_eq!(env_get("BOXON_DS_LIGHTBAR").as_deref(), Some("dynamic"));
             assert_eq!(env_get("BOXON_FPS_LIMIT").as_deref(), Some("native"));
             assert_eq!(
                 env_get("BOXON_FRAME_INTERVAL_MS").as_deref(),
@@ -2416,8 +2431,49 @@ INVALID_LINE
                 .map(|(_, v)| v.clone())
         };
         assert_eq!(env_get("BOXON_PROFILE_MODE"), None);
+        let strength = env_get("BOXON_DS_TRIGGER_STRENGTH");
+        assert_eq!(strength.as_deref(), Some("medium"));
+        assert_eq!(env_get("BOXON_DS_LIGHTBAR").as_deref(), Some("dynamic"));
         assert_eq!(env_get("BOXON_RENDER_SCALE").as_deref(), Some("0.75"));
         assert_eq!(env_get("BOXON_FPS_LIMIT").as_deref(), Some("30"));
+    }
+
+    /// #222: a Custom launcher choice reaches the title's environment, and unknown values fall back
+    /// to the console default.
+    #[test]
+    fn custom_controller_haptics_reach_the_run_environment() {
+        let rt = RuntimePaths {
+            boxon_bin: PathBuf::from("/home/user/.cache/boxon-vulkan/bin/boxon-release.exe"),
+            host_boxon_bin: None,
+            vk_store_bin: None,
+            runner_bin: Some(PathBuf::from("proton")),
+            umem_so: None,
+            compat_data_path: Some(PathBuf::from("/tmp/compat-data")),
+            compat_client_path: None,
+        };
+        for (haptics, lightbar, want_haptics, want_lightbar) in [
+            ("strong", "purple", "strong", "purple"),
+            ("off", "off", "off", "off"),
+            ("weak", "Blue", "weak", "blue"),
+            ("bogus", "bogus", "medium", "dynamic"),
+        ] {
+            let global = crate::config::GlobalConfig {
+                trigger_haptics: haptics.to_owned(),
+                controller_lightbar: lightbar.to_owned(),
+                ..Default::default()
+            };
+            let cfg = EffectiveConfig::resolve(&global, None);
+            let plan =
+                LaunchPlan::build_warm_and_run_commands(&rt, Path::new("app.exe"), None, &cfg);
+            let get = |key: &str| {
+                plan.env
+                    .iter()
+                    .find(|(k, _)| k == key)
+                    .map(|(_, v)| v.as_str())
+            };
+            assert_eq!(get("BOXON_DS_TRIGGER_STRENGTH"), Some(want_haptics));
+            assert_eq!(get("BOXON_DS_LIGHTBAR"), Some(want_lightbar));
+        }
     }
 
     #[test]
