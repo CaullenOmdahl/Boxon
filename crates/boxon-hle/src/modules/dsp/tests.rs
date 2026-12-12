@@ -1,0 +1,737 @@
+//! Synthetic tests for the audio DSP (#219): the convolution engine against
+//! a direct (naive) convolution, the block transform, and the `XDsp*` ABI as
+//! a title drives it. All data is generated here.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+
+use super::conv::{Convolver, Ir, IrLayout};
+use super::fft::{RealFft, pack};
+use super::*;
+
+// --- Allocation counting (steady-state zero-allocation proof) -------------
+
+struct Counting;
+
+thread_local! {
+    /// `Some(n)` while this thread counts its allocations.
+    static ALLOCS: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+fn bump() {
+    let _ = ALLOCS.try_with(|c| {
+        if let Some(n) = c.get() {
+            c.set(Some(n + 1));
+        }
+    });
+}
+
+// SAFETY: forwards to the system allocator unchanged.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        bump();
+        // SAFETY: forwarded.
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: forwarded.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        bump();
+        // SAFETY: forwarded.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        bump();
+        // SAFETY: forwarded.
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static COUNTING: Counting = Counting;
+
+/// Allocations `f` makes on this thread.
+fn allocations(f: impl FnOnce()) -> usize {
+    ALLOCS.with(|c| c.set(Some(0)));
+    f();
+    ALLOCS.with(|c| c.replace(None)).unwrap_or(0)
+}
+
+// --- Signals and references ------------------------------------------------
+
+fn noise(len: usize, seed: u32) -> Vec<f32> {
+    let mut s = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
+    (0..len)
+        .map(|_| {
+            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (s >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0
+        })
+        .collect()
+}
+
+/// A linear sine sweep from 20 Hz to 16 kHz at 48 kHz.
+fn sweep(len: usize) -> Vec<f32> {
+    let rate = 48_000.0f64;
+    let (f0, f1) = (20.0f64, 16_000.0f64);
+    let t_end = len as f64 / rate;
+    (0..len)
+        .map(|i| {
+            let t = i as f64 / rate;
+            let phase = 2.0 * std::f64::consts::PI * (f0 * t + (f1 - f0) * t * t / (2.0 * t_end));
+            (0.8 * phase.sin()) as f32
+        })
+        .collect()
+}
+
+/// Direct linear convolution, `x.len()` outputs.
+fn naive(x: &[f32], h: &[f32]) -> Vec<f32> {
+    (0..x.len())
+        .map(|i| {
+            let mut acc = 0.0f64;
+            for (j, &hj) in h.iter().enumerate().take(i + 1) {
+                acc += f64::from(hj) * f64::from(x[i - j]);
+            }
+            acc as f32
+        })
+        .collect()
+}
+
+/// `taps` as the spectrum layout for blocks of `n` frames.
+fn to_spectrum(taps: &[f32], n: usize) -> Vec<f32> {
+    let fft = RealFft::new(2 * n);
+    let (mut re, mut im) = (vec![0.0; n + 1], vec![0.0; n + 1]);
+    let mut out = Vec::new();
+    for chunk in taps.chunks(n) {
+        let mut window = vec![0.0; 2 * n];
+        window[..chunk.len()].copy_from_slice(chunk);
+        fft.forward(&window, &mut re, &mut im);
+        let mut packed = vec![0.0; 2 * n];
+        pack(&re, &im, &mut packed);
+        out.extend(packed);
+    }
+    out
+}
+
+fn ir_floats(taps: &[&[f32]], n: usize, layout: IrLayout) -> Vec<f32> {
+    // Planar, every channel padded to whole partitions.
+    let len = taps.iter().map(|t| t.len()).max().unwrap_or(0).div_ceil(n) * n;
+    let mut out = Vec::new();
+    for t in taps {
+        let mut padded = t.to_vec();
+        padded.resize(len, 0.0);
+        match layout {
+            IrLayout::Time => out.extend(padded),
+            IrLayout::Spectrum => out.extend(to_spectrum(&padded, n)),
+        }
+    }
+    out
+}
+
+fn convolver(n: usize, layout: IrLayout, taps: &[&[f32]], channels: usize) -> Convolver {
+    let fft = RealFft::new(2 * n);
+    let floats = ir_floats(taps, n, layout);
+    let ir = Ir::decode(&fft, layout, &floats, taps.len()).unwrap();
+    Convolver::new(fft, ir, channels).unwrap()
+}
+
+/// Runs `x` (interleaved) through `conv` block by block.
+fn run(conv: &mut Convolver, x: &[f32], channels: usize, gains: [f32; 2]) -> Vec<f32> {
+    let block = conv.frames() * channels;
+    let mut out = vec![0.0; x.len()];
+    for (i, o) in x.chunks(block).zip(out.chunks_mut(block)) {
+        conv.process(Some(i), Some(o), gains);
+    }
+    out
+}
+
+fn assert_close(got: &[f32], want: &[f32], what: &str) {
+    let peak = want.iter().fold(1.0f32, |m, v| m.max(v.abs()));
+    let tol = 2e-4 * peak;
+    for (i, (g, w)) in got.iter().zip(want).enumerate() {
+        assert!(
+            (g - w).abs() <= tol,
+            "{what}: sample {i}: got {g}, want {w}"
+        );
+    }
+}
+
+// --- Engine ----------------------------------------------------------------
+
+#[test]
+fn convolution_matches_a_direct_convolution_across_partition_boundaries() {
+    for n in [512usize, 1024] {
+        for len in [1, n - 1, n, n + 1, 2 * n, 3 * n + 7] {
+            for layout in [IrLayout::Spectrum, IrLayout::Time] {
+                let h = noise(len, len as u32);
+                let x = noise((len.div_ceil(n) + 3) * n, 99);
+                let mut conv = convolver(n, layout, &[&h], 1);
+                let got = run(&mut conv, &x, 1, [1.0, 1.0]);
+                assert_close(&got, &naive(&x, &h), &format!("n {n} len {len} {layout:?}"));
+            }
+        }
+    }
+}
+
+#[test]
+fn dirac_impulse_is_recovered_with_gain_and_sample_accurate_delay() {
+    let n = 512;
+    for delay in [0usize, 1, n - 1, n, n + 37, 3 * n - 1] {
+        let mut h = vec![0.0; delay + 1];
+        h[delay] = 1.0;
+        let x = sweep(6 * n * 2);
+        let mut conv = convolver(n, IrLayout::Spectrum, &[&h], 2);
+        let gains = [0.5, -2.0];
+        let got = run(&mut conv, &x, 2, gains);
+        for i in 0..x.len() / 2 {
+            for c in 0..2 {
+                let want = if i >= delay {
+                    gains[c] * x[(i - delay) * 2 + c]
+                } else {
+                    0.0
+                };
+                let g = got[i * 2 + c];
+                assert!(
+                    (g - want).abs() < 1e-5,
+                    "delay {delay} frame {i} ch {c}: {g} vs {want}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn sine_sweep_has_no_discontinuity_at_block_seams() {
+    let n = 1024;
+    let blocks = 12;
+    let x = sweep(blocks * n);
+    // A short smoothing IR spanning a partition boundary.
+    let h: Vec<f32> = (0..n + 64)
+        .map(|i| (-(i as f32) / 200.0).exp() / 60.0)
+        .collect();
+    let mut conv = convolver(n, IrLayout::Spectrum, &[&h], 1);
+    let got = run(&mut conv, &x, 1, [1.0, 1.0]);
+    assert_close(&got, &naive(&x, &h), "sweep");
+    let step = |i: usize| (got[i] - got[i - 1]).abs();
+    let interior = (1..got.len())
+        .filter(|i| i % n != 0)
+        .map(step)
+        .fold(0.0f32, f32::max);
+    for b in 1..blocks {
+        assert!(
+            step(b * n) <= interior + 1e-4,
+            "click at seam {b}: {} > {interior}",
+            step(b * n)
+        );
+    }
+}
+
+#[test]
+fn stereo_takes_one_ir_per_channel_or_shares_one() {
+    let n = 512;
+    let (hl, hr) = (noise(700, 1), noise(300, 2));
+    let x = noise(5 * n * 2, 3);
+    let (xl, xr): (Vec<f32>, Vec<f32>) = x.chunks(2).map(|f| (f[0], f[1])).unzip();
+    let gains = [0.75, 1.5];
+    let scaled = |v: Vec<f32>, g: f32| v.into_iter().map(|s| s * g).collect::<Vec<_>>();
+
+    let mut two = convolver(n, IrLayout::Spectrum, &[&hl, &hr], 2);
+    let got = run(&mut two, &x, 2, gains);
+    let (gl, gr): (Vec<f32>, Vec<f32>) = got.chunks(2).map(|f| (f[0], f[1])).unzip();
+    assert_close(&gl, &scaled(naive(&xl, &hl), gains[0]), "left, own IR");
+    assert_close(&gr, &scaled(naive(&xr, &hr), gains[1]), "right, own IR");
+
+    let mut shared = convolver(n, IrLayout::Spectrum, &[&hl], 2);
+    let got = run(&mut shared, &x, 2, gains);
+    let (gl, gr): (Vec<f32>, Vec<f32>) = got.chunks(2).map(|f| (f[0], f[1])).unzip();
+    assert_close(&gl, &scaled(naive(&xl, &hl), gains[0]), "left, shared IR");
+    assert_close(&gr, &scaled(naive(&xr, &hl), gains[1]), "right, shared IR");
+}
+
+#[test]
+fn tail_rings_across_silent_and_unwritten_blocks_and_a_new_stream_starts_clean() {
+    let n = 512;
+    let h = noise(3 * n, 5);
+    let mut x = noise(n, 6);
+    x.resize(5 * n, 0.0);
+    let want = naive(&x, &h);
+    let mut conv = convolver(n, IrLayout::Spectrum, &[&h], 1);
+    let mut got = vec![0.0; 5 * n];
+    // Block 0's output is not written; blocks 1.. have no input.
+    conv.process(Some(&x[..n]), None, [1.0, 1.0]);
+    for b in 1..5 {
+        conv.process(None, Some(&mut got[b * n..(b + 1) * n]), [1.0, 1.0]);
+    }
+    assert_close(&got[n..], &want[n..], "tail");
+    assert!(
+        got[4 * n..].iter().all(|v| v.abs() < 1e-5),
+        "the tail ends with the IR"
+    );
+
+    // A fresh convolver for the same IR carries nothing over.
+    let mut fresh = convolver(n, IrLayout::Spectrum, &[&h], 1);
+    assert_close(&run(&mut fresh, &x, 1, [1.0, 1.0]), &want, "fresh");
+}
+
+#[test]
+fn empty_ir_and_partial_spectrum_partitions() {
+    let n = 512;
+    let fft = RealFft::new(2 * n);
+    let empty = Ir::decode(&fft, IrLayout::Spectrum, &[], 1).unwrap();
+    assert_eq!(empty.partitions(), 0);
+    let mut conv = Convolver::new(fft, empty, 2).unwrap();
+    let mut out = vec![1.0; 2 * n];
+    conv.process(Some(&noise(2 * n, 1)), Some(&mut out), [1.0, 1.0]);
+    assert!(out.iter().all(|&v| v == 0.0));
+
+    // A trailing partial spectrum partition is dropped; partial taps are padded.
+    let fft = RealFft::new(2 * n);
+    let floats = vec![0.25; 2 * 2 * n + 5];
+    assert_eq!(
+        Ir::decode(&fft, IrLayout::Spectrum, &floats, 1)
+            .unwrap()
+            .partitions(),
+        2
+    );
+    assert_eq!(
+        Ir::decode(&fft, IrLayout::Time, &floats, 1)
+            .unwrap()
+            .partitions(),
+        5
+    );
+    // Planar stereo halves.
+    assert_eq!(
+        Ir::decode(&fft, IrLayout::Spectrum, &floats, 2)
+            .unwrap()
+            .partitions(),
+        1
+    );
+}
+
+#[test]
+fn non_finite_input_and_ir_values_do_not_poison_the_stream() {
+    let n = 512;
+    let mut h = noise(n + 3, 1);
+    h[10] = f32::NAN;
+    let fft = RealFft::new(2 * n);
+    let ir = Ir::decode(&fft, IrLayout::Time, &h, 1).unwrap();
+    let mut conv = Convolver::new(fft, ir, 1).unwrap();
+    let mut x = noise(4 * n, 2);
+    x[5] = f32::INFINITY;
+    x[n + 9] = f32::NAN;
+    let got = run(&mut conv, &x, 1, [1.0, 1.0]);
+    assert!(got.iter().all(|v| v.is_finite()));
+    let (mut hc, mut xc) = (h.clone(), x.clone());
+    conv::sanitize(&mut hc);
+    assert_eq!(conv::sanitize(&mut xc), 2);
+    assert_close(&got, &naive(&xc, &hc), "sanitized");
+}
+
+// --- ABI ---------------------------------------------------------------------
+
+struct Conn {
+    dsp: *mut Dsp,
+    _base: Vec<u8>,
+}
+
+impl Conn {
+    fn new(mode: Mode, max_streams: u32) -> Self {
+        let mut base = vec![0u8; 0x1_0000];
+        let mut dsp = std::ptr::null_mut();
+        let settings = Settings {
+            mode,
+            layout: IrLayout::Spectrum,
+        };
+        assert_eq!(
+            connect(
+                base.as_mut_ptr().cast(),
+                0x1_0000,
+                24,
+                max_streams,
+                2,
+                &mut dsp,
+                settings
+            ),
+            S_OK
+        );
+        Self { dsp, _base: base }
+    }
+
+    fn activate(&self, desc: &StreamDesc) -> Result<(*const Status, *mut Stream), HRESULT> {
+        let (mut status, mut stream) = (std::ptr::null(), std::ptr::null_mut());
+        match XDspActivate(self.dsp, desc, &mut status, &mut stream) {
+            S_OK => Ok((status, stream)),
+            hr => Err(hr),
+        }
+    }
+}
+
+impl Drop for Conn {
+    fn drop(&mut self) {
+        assert_eq!(XDspDisconnect(self.dsp), S_OK);
+    }
+}
+
+fn desc(kind: u32, options: u32, frames: u32, channels: u32, ir: &[f32]) -> StreamDesc {
+    StreamDesc {
+        kind,
+        options,
+        frames,
+        channels,
+        ir_floats: ir.len() as u32,
+        ir: if ir.is_empty() {
+            std::ptr::null()
+        } else {
+            ir.as_ptr()
+        },
+    }
+}
+
+/// Submits one block; returns the ticket.
+fn submit(
+    stream: *mut Stream,
+    gains: [f32; 2],
+    input: Option<&[f32]>,
+    output: Option<&mut [f32]>,
+) -> u32 {
+    let command = Command {
+        gains,
+        input: input.map_or(std::ptr::null(), <[f32]>::as_ptr),
+        output: output.map_or(std::ptr::null_mut(), <[f32]>::as_mut_ptr),
+        reserved: 0,
+    };
+    let mut ticket = 0;
+    assert_eq!(XDspSubmitCommand(stream, &command, &mut ticket), S_OK);
+    ticket
+}
+
+fn status_words(status: *const Status) -> (u32, u32, HRESULT) {
+    // SAFETY: a live stream's status block.
+    let s = unsafe { &*status };
+    (
+        s.submitted.load(Ordering::Acquire),
+        s.completed.load(Ordering::Acquire),
+        s.result.load(Ordering::Acquire),
+    )
+}
+
+#[test]
+fn status_block_layout_is_four_words() {
+    assert_eq!(std::mem::size_of::<Status>(), 16);
+    let s = Status {
+        submitted: AtomicU32::new(0),
+        completed: AtomicU32::new(0),
+        reserved: AtomicU32::new(0),
+        result: AtomicI32::new(0),
+    };
+    let base = &s as *const Status as usize;
+    assert_eq!(&s.completed as *const AtomicU32 as usize - base, 4);
+    assert_eq!(&s.result as *const AtomicI32 as usize - base, 12);
+    assert_eq!(std::mem::size_of::<StreamDesc>(), 28);
+    assert_eq!(std::mem::size_of::<Command>(), 32);
+}
+
+/// The title's path end to end: a forward block transform stream turns each
+/// IR partition into the spectrum layout, a convolution stream takes it, and
+/// a Dirac IR returns the input delayed and scaled by the gains.
+#[test]
+fn transform_prepared_ir_convolves_a_dirac_through_the_abi() {
+    for (frames, channels, options) in [(0x400u32, 2u32, 2u32), (0x200, 1, 0), (0x400, 2, 8)] {
+        let n = frames as usize;
+        let conn = Conn::new(Mode::On, 8);
+        let (_, fwd) = conn.activate(&desc(2, 0, 2 * frames, 1, &[])).unwrap();
+        let delay = n + 37;
+        let ir_channels = if options & STEREO_OPTIONS != 0 {
+            channels as usize
+        } else {
+            1
+        };
+        let mut ir = Vec::new();
+        for _ in 0..ir_channels {
+            for p in 0..2 {
+                let mut window = vec![0.0; 2 * n];
+                if p == delay / n {
+                    window[delay % n] = 1.0;
+                }
+                let mut spectrum = vec![0.0; 2 * n];
+                submit(fwd, [0.0, 0.0], Some(&window), Some(&mut spectrum));
+                ir.extend(spectrum);
+            }
+        }
+        assert_eq!(XDspDeactivate(fwd), S_OK);
+        let (status, conv) = conn
+            .activate(&desc(CONVOLUTION, options, frames, channels, &ir))
+            .unwrap();
+        drop(ir); // The stream keeps its own copy.
+        let ch = channels as usize;
+        let x = sweep(5 * n * ch);
+        let gains = [0.5, 0.25];
+        let mut got = vec![0.0; x.len()];
+        for (b, (i, o)) in x.chunks(n * ch).zip(got.chunks_mut(n * ch)).enumerate() {
+            let ticket = submit(conv, gains, Some(i), Some(o));
+            assert_eq!(ticket, b as u32 + 1);
+            assert_eq!(status_words(status), (ticket, ticket, S_OK));
+        }
+        for i in 0..x.len() / ch {
+            for c in 0..ch {
+                let want = if i >= delay {
+                    gains[c] * x[(i - delay) * ch + c]
+                } else {
+                    0.0
+                };
+                assert!(
+                    (got[i * ch + c] - want).abs() < 1e-5,
+                    "frames {frames} frame {i} ch {c}"
+                );
+            }
+        }
+        assert_eq!(XDspDeactivate(conv), S_OK);
+    }
+}
+
+#[test]
+fn block_transform_forward_and_inverse_round_trip() {
+    let conn = Conn::new(Mode::Bypass, 4);
+    for frames in [0x200u32, 0x400, 0x800] {
+        let n = frames as usize;
+        let (_, fwd) = conn.activate(&desc(2, 0, frames, 1, &[])).unwrap();
+        let (_, inv) = conn
+            .activate(&desc(2, NOT_FOR_CONVOLUTION, frames, 1, &[]))
+            .unwrap();
+        let x = noise(n, frames);
+        let mut spectrum = vec![0.0; n];
+        submit(fwd, [1.0, 1.0], Some(&x), Some(&mut spectrum));
+        // Forward is the unscaled DFT in the packed layout; Bypass does not touch transforms.
+        let fft = RealFft::new(n);
+        let (mut re, mut im) = (vec![0.0; n / 2 + 1], vec![0.0; n / 2 + 1]);
+        fft.forward(&x, &mut re, &mut im);
+        let mut want = vec![0.0; n];
+        pack(&re, &im, &mut want);
+        assert_eq!(spectrum, want);
+        let mut back = vec![0.0; n];
+        submit(inv, [0.0, 0.0], Some(&spectrum), Some(&mut back));
+        assert_close(&back, &x, "inverse");
+        // In place: input and output are the same buffer.
+        let mut buf = x.clone();
+        let p = buf.as_mut_ptr();
+        let command = Command {
+            gains: [1.0, 1.0],
+            input: p,
+            output: p,
+            reserved: 0,
+        };
+        assert_eq!(XDspSubmitCommand(fwd, &command, std::ptr::null_mut()), S_OK);
+        assert_eq!(buf, want);
+        assert_eq!(XDspDeactivate(fwd), S_OK);
+        assert_eq!(XDspDeactivate(inv), S_OK);
+    }
+}
+
+/// Custom "Bypass (Dry)": silence out, the same ticket completion as `On`.
+#[test]
+fn bypass_outputs_silence_with_identical_ticket_completion() {
+    let n = 0x400usize;
+    let ir = to_spectrum(&noise(2 * n, 4), n);
+    let (on, bypass) = (Conn::new(Mode::On, 2), Conn::new(Mode::Bypass, 2));
+    let d = desc(CONVOLUTION, 2 | 8, 0x400, 2, &[ir.clone(), ir].concat());
+    let (s_on, on_stream) = on.activate(&d).unwrap();
+    let (s_by, by_stream) = bypass.activate(&d).unwrap();
+    let x = noise(2 * n, 9);
+    for _ in 0..4 {
+        let (mut out_on, mut out_by) = (vec![1.0; 2 * n], vec![1.0; 2 * n]);
+        let t_on = submit(on_stream, [1.0, 1.0], Some(&x), Some(&mut out_on));
+        let t_by = submit(by_stream, [1.0, 1.0], Some(&x), Some(&mut out_by));
+        assert_eq!(t_on, t_by);
+        assert_eq!(status_words(s_on), status_words(s_by));
+        assert_eq!(status_words(s_by), (t_by, t_by, S_OK));
+        assert!(out_by.iter().all(|&v| v == 0.0), "bypass is dry");
+        assert!(out_on.iter().any(|&v| v != 0.0), "on is wet");
+    }
+    assert_eq!(XDspDeactivate(on_stream), S_OK);
+    assert_eq!(XDspDeactivate(by_stream), S_OK);
+}
+
+#[test]
+fn activation_validates_shapes_limits_and_pointers() {
+    let conn = Conn::new(Mode::On, 2);
+    let ir = vec![0.0f32; 0x800];
+    let bad = |d: &StreamDesc| conn.activate(d).err();
+    // Convolution: 512/1024 frames, 1-2 channels, no option 4, stereo options need stereo.
+    assert_eq!(
+        bad(&desc(CONVOLUTION, 0, 0x800, 1, &ir)),
+        Some(E_INVALIDARG)
+    );
+    assert_eq!(
+        bad(&desc(CONVOLUTION, 0, 0x300, 1, &ir)),
+        Some(E_INVALIDARG)
+    );
+    assert_eq!(
+        bad(&desc(CONVOLUTION, 0, 0x400, 3, &ir)),
+        Some(E_INVALIDARG)
+    );
+    assert_eq!(
+        bad(&desc(CONVOLUTION, 0, 0x400, 0, &ir)),
+        Some(E_INVALIDARG)
+    );
+    assert_eq!(
+        bad(&desc(CONVOLUTION, 4, 0x400, 1, &ir)),
+        Some(E_INVALIDARG)
+    );
+    assert_eq!(
+        bad(&desc(CONVOLUTION, 2, 0x400, 1, &ir)),
+        Some(E_INVALIDARG)
+    );
+    assert_eq!(
+        bad(&desc(CONVOLUTION, 8, 0x400, 1, &ir)),
+        Some(E_INVALIDARG)
+    );
+    // Transforms: mono only.
+    assert_eq!(bad(&desc(2, 0, 0x400, 2, &[])), Some(E_INVALIDARG));
+    assert_eq!(bad(&desc(2, 0, 0x100, 1, &[])), Some(E_INVALIDARG));
+    // An IR the host cannot hold, and the count stays right afterwards.
+    let huge = StreamDesc {
+        ir_floats: MAX_IR_FLOATS + 1,
+        ..desc(CONVOLUTION, 0, 0x400, 1, &ir)
+    };
+    assert_eq!(bad(&huge), Some(E_OUTOFMEMORY));
+    // Stream limit.
+    let (_, a) = conn.activate(&desc(CONVOLUTION, 0, 0x400, 1, &ir)).unwrap();
+    let (_, b) = conn.activate(&desc(CONVOLUTION, 0, 0x200, 1, &[])).unwrap();
+    assert_eq!(bad(&desc(2, 0, 0x400, 1, &[])), Some(E_OUTOFMEMORY));
+    assert_eq!(XDspDeactivate(b), S_OK);
+    let (_, c) = conn.activate(&desc(2, 0, 0x400, 1, &[])).unwrap();
+    // Null arguments.
+    let d = desc(CONVOLUTION, 0, 0x400, 1, &ir);
+    let (mut status, mut stream) = (std::ptr::null(), std::ptr::null_mut());
+    assert_eq!(
+        XDspActivate(conn.dsp, &d, std::ptr::null_mut(), &mut stream),
+        E_POINTER
+    );
+    assert_eq!(
+        XDspActivate(conn.dsp, &d, &mut status, std::ptr::null_mut()),
+        E_POINTER
+    );
+    assert_eq!(
+        XDspActivate(std::ptr::null_mut(), &d, &mut status, &mut stream),
+        E_INVALIDARG
+    );
+    assert_eq!(
+        XDspActivate(conn.dsp, std::ptr::null(), &mut status, &mut stream),
+        E_INVALIDARG
+    );
+    let command = Command {
+        gains: [1.0, 1.0],
+        input: std::ptr::null(),
+        output: std::ptr::null_mut(),
+        reserved: 0,
+    };
+    assert_eq!(
+        XDspSubmitCommand(std::ptr::null_mut(), &command, std::ptr::null_mut()),
+        E_INVALIDARG
+    );
+    assert_eq!(
+        XDspSubmitCommand(a, std::ptr::null(), std::ptr::null_mut()),
+        E_INVALIDARG
+    );
+    assert_eq!(XDspDeactivate(std::ptr::null_mut()), E_INVALIDARG);
+    assert_eq!(XDspDisconnect(std::ptr::null_mut()), E_INVALIDARG);
+    assert_eq!(XDspDeactivate(a), S_OK);
+    assert_eq!(XDspDeactivate(c), S_OK);
+}
+
+#[test]
+fn connect_validates_its_arguments() {
+    let mut base = vec![0u8; 0x1_0000];
+    let p = base.as_mut_ptr().cast();
+    let mut dsp = std::ptr::null_mut();
+    let s = Settings::parse(None, None);
+    assert_eq!(
+        connect(std::ptr::null_mut(), 0x1_0000, 24, 128, 2, &mut dsp, s),
+        E_INVALIDARG
+    );
+    assert_eq!(connect(p, 0xFFFF, 24, 128, 2, &mut dsp, s), E_INVALIDARG);
+    assert_eq!(
+        connect(p, 0x1F40_0001, 24, 128, 2, &mut dsp, s),
+        E_INVALIDARG
+    );
+    assert_eq!(
+        connect(p, 0x1_0000, 0x81, 128, 2, &mut dsp, s),
+        E_INVALIDARG
+    );
+    assert_eq!(
+        connect(p, 0x1_0000, 24, 0x101, 2, &mut dsp, s),
+        E_INVALIDARG
+    );
+    assert_eq!(connect(p, 0x1_0000, 24, 128, 3, &mut dsp, s), E_INVALIDARG);
+    assert_eq!(
+        connect(p, 0x1_0000, 24, 128, 2, std::ptr::null_mut(), s),
+        E_POINTER
+    );
+}
+
+#[test]
+fn empty_or_missing_ir_is_silence_and_still_completes() {
+    let conn = Conn::new(Mode::On, 2);
+    let missing = StreamDesc {
+        ir_floats: 0x800,
+        ..desc(CONVOLUTION, 0, 0x400, 1, &[])
+    };
+    for d in [desc(CONVOLUTION, 0, 0x400, 1, &[]), missing] {
+        let (status, s) = conn.activate(&d).unwrap();
+        let mut out = vec![1.0; 0x400];
+        let t = submit(s, [1.0, 1.0], Some(&noise(0x400, 1)), Some(&mut out));
+        assert!(out.iter().all(|&v| v == 0.0));
+        assert_eq!(status_words(status), (t, t, S_OK));
+        // A null input and a null output still complete.
+        let t2 = submit(s, [1.0, 1.0], None, None);
+        assert_eq!((t2, status_words(status)), (t + 1, (t + 1, t + 1, S_OK)));
+        assert_eq!(XDspDeactivate(s), S_OK);
+    }
+}
+
+#[test]
+fn steady_state_blocks_allocate_nothing() {
+    // The counter sees an allocation when there is one.
+    assert!(allocations(|| drop(std::hint::black_box(vec![0u8; 64]))) > 0);
+    let n = 0x400usize;
+    let conn = Conn::new(Mode::On, 2);
+    let ir = to_spectrum(&noise(4 * n, 1), n);
+    let (_, conv) = conn
+        .activate(&desc(CONVOLUTION, 2, 0x400, 2, &[ir.clone(), ir].concat()))
+        .unwrap();
+    let (_, fwd) = conn.activate(&desc(2, 0, 0x800, 1, &[])).unwrap();
+    let x = noise(2 * n, 2);
+    let mut out = vec![0.0; 2 * n];
+    let count = allocations(|| {
+        for _ in 0..8 {
+            submit(conv, [1.0, 1.0], Some(&x), Some(&mut out));
+            submit(fwd, [1.0, 1.0], Some(&x), Some(&mut out));
+        }
+    });
+    assert_eq!(count, 0, "XDspSubmitCommand allocated");
+    assert_eq!(XDspDeactivate(conv), S_OK);
+    assert_eq!(XDspDeactivate(fwd), S_OK);
+}
+
+#[test]
+fn settings_parse_mode_and_layout() {
+    assert_eq!(
+        Settings::parse(None, None),
+        Settings {
+            mode: Mode::On,
+            layout: IrLayout::Spectrum
+        }
+    );
+    for v in ["bypass", " Dry ", "off", "0", "FALSE"] {
+        assert_eq!(Settings::parse(Some(v), None).mode, Mode::Bypass, "{v}");
+    }
+    for v in ["on", "1", "true", "", "bogus"] {
+        assert_eq!(Settings::parse(Some(v), None).mode, Mode::On, "{v}");
+    }
+    assert_eq!(Settings::parse(None, Some(" Time ")).layout, IrLayout::Time);
+    assert_eq!(
+        Settings::parse(None, Some("spectrum")).layout,
+        IrLayout::Spectrum
+    );
+}
