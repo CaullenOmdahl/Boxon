@@ -8,7 +8,16 @@
 //!
 //! **Ownership.** Process-wide, never freed (a patched site jumps into them for the life of the
 //! process): the site table ([`SITES`]), the thunk arenas, six TLS indices whose TEB slots hold
-//! borrowed XMM registers while a thunk runs, and one function-table entry per thunk.
+//! borrowed XMM registers while a thunk runs, and one growable function table per image whose
+//! sites have unwind entries (each patched thunk an indirect entry in it).
+//!
+//! **Unwind tables.** Wine resolves a PC outside modules by the *first registered* dynamic table
+//! whose range (`[base, base + last EndAddress)` for `RtlAddFunctionTable`) holds it, and a table
+//! that holds no entry for it ends the search. So thunks are not given one table each (a lower
+//! thunk would fall into an earlier table's range): each image gets one growable table over one
+//! arena above it, thunks and entries ascending, and an arena is placed where it lies in exactly
+//! one table's range ([`t::arena_is_unambiguous`]). Module code is resolved through its module
+//! first, so a range that starts at the image base does not shadow it.
 //!
 //! **Threading.** [`on_trap`] runs on the faulting thread, inside the vectored handler. The one
 //! thread that claims a site patches it under [`PATCHING`] (one patch at a time, so no two
@@ -27,8 +36,7 @@ use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use windows_sys::Win32::System::Diagnostics::Debug::{
-    FlushInstructionCache, IMAGE_RUNTIME_FUNCTION_ENTRY, M128A, RtlAddFunctionTable,
-    RtlDeleteFunctionTable, RtlLookupFunctionEntry,
+    FlushInstructionCache, M128A, RtlLookupFunctionEntry,
 };
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READWRITE,
@@ -49,11 +57,29 @@ static REFUSED: AtomicU64 = AtomicU64::new(0);
 /// One patch at a time.
 static PATCHING: Mutex<()> = Mutex::new(());
 
-/// Thunk memory: (address, bytes used) of each 64 KiB arena.
-static ARENAS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
-const ARENA_LEN: usize = 64 << 10;
-/// Room taken per thunk: its bytes and its 12-byte function-table entry.
-const ROOM: usize = t::MAX_THUNK + 16;
+/// Thunk memory. A *based* arena (one per image whose functions have unwind entries) lies above
+/// its image and starts with that image's growable function table ([`ENTRIES`] entries), then
+/// its thunks in ascending order, as the table needs them. A *leaf* arena holds thunks of sites
+/// without an unwind entry (unwound as leaves, as their sites are).
+struct Arena {
+    /// The image base the arena's table entries are relative to (`None`: a leaf arena).
+    base: Option<usize>,
+    at: usize,
+    /// Bytes used from `at` (a based arena's table room included).
+    used: usize,
+    /// The growable function table (based arenas) and the entries in it.
+    table: usize,
+    entries: u32,
+}
+static ARENAS: Mutex<Vec<Arena>> = Mutex::new(Vec::new());
+const BASED_LEN: usize = 1 << 20;
+const LEAF_LEN: usize = 64 << 10;
+/// Function-table entries a based arena holds, and the room they take at its start.
+const ENTRIES: u32 = 2048;
+const TABLE_ROOM: usize = 32 << 10;
+const _: () = assert!(ENTRIES as usize * 12 <= TABLE_ROOM);
+/// Room taken per thunk.
+const ROOM: usize = t::MAX_THUNK;
 
 /// `TEB.TlsSlots` on x64: slot `i` is `gs:[0x1480 + 8 * i]` for `i < 64`.
 const TLS_SLOTS: u32 = 0x1480;
@@ -223,41 +249,126 @@ unsafe fn parent(at: usize) -> Result<Option<(usize, usize)>, Refusal> {
     Ok(Some((base as usize, entry as usize)))
 }
 
-/// Whether a thunk at `place` reaches the site `at..at + len` and back, and lies within the
-/// 4 GiB above `base` that function-table RVAs can name.
-fn fits(place: usize, at: usize, len: usize, base: Option<usize>) -> bool {
-    t::jump(at, place).is_some()
-        && t::rel32(place + ROOM, at + len).is_some()
-        && base.is_none_or(|b| place >= b && place + ROOM - b <= u32::MAX as usize)
+/// Whether a thunk at `place` reaches the site `at..at + len` and back.
+fn fits(place: usize, at: usize, len: usize) -> bool {
+    t::jump(at, place).is_some() && t::rel32(place + ROOM, at + len).is_some()
 }
 
-/// A new arena above `at` (so above any image base below it) within reach.
+/// A leaf arena above `at` within reach.
 ///
 /// # Safety
 /// None beyond allocating memory.
-unsafe fn arena_above(at: usize, len: usize, base: Option<usize>) -> Option<usize> {
+unsafe fn leaf_arena(at: usize, len: usize) -> Option<usize> {
     for k in 1..0x700usize {
         let place = (at & !0xffff) + k * 0x10_0000;
-        if !fits(place, at, len, base) {
+        if !fits(place, at, len) {
             return None;
         }
-        // SAFETY: reserves free memory at that address or fails.
-        let got = unsafe {
-            VirtualAlloc(
-                place as *const _,
-                ARENA_LEN,
-                MEM_COMMIT | MEM_RESERVE,
-                PAGE_READWRITE,
-            )
-        } as usize;
-        if got != 0 {
-            let mut old = 0;
-            // SAFETY: the memory just allocated.
-            unsafe { VirtualProtect(got as *const _, ARENA_LEN, PAGE_EXECUTE_READ, &mut old) };
+        // SAFETY: allocates memory only.
+        if let Some(got) = unsafe { allocate(place, LEAF_LEN) } {
             return Some(got);
         }
     }
     None
+}
+
+/// Read-execute memory at `place`, if it is free.
+///
+/// # Safety
+/// None beyond allocating memory.
+unsafe fn allocate(place: usize, len: usize) -> Option<usize> {
+    // SAFETY: reserves free memory at that address or fails; then protects what it got.
+    unsafe {
+        let got = VirtualAlloc(
+            place as *const _,
+            len,
+            MEM_COMMIT | MEM_RESERVE,
+            PAGE_READWRITE,
+        ) as usize;
+        if got == 0 {
+            return None;
+        }
+        let mut old = 0;
+        VirtualProtect(got as *const _, len, PAGE_EXECUTE_READ, &mut old);
+        Some(got)
+    }
+}
+
+/// `SizeOfImage` of the PE image mapped at `base`, if its headers are there.
+///
+/// # Safety
+/// None: the headers are read only after `VirtualQuery` says the page is readable.
+unsafe fn image_size(base: usize) -> Option<usize> {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+    };
+    // SAFETY: plain data filled in by the query.
+    let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer of the right size.
+    let found = unsafe { VirtualQuery(base as *const _, &mut m, size_of_val(&m)) } != 0;
+    let readable = found
+        && m.State == MEM_COMMIT
+        && m.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0
+        && m.BaseAddress as usize + m.RegionSize >= base + 0x400;
+    if !readable {
+        return None;
+    }
+    // SAFETY: the first 0x400 bytes at `base` are readable (above).
+    unsafe {
+        let read32 = |off: usize| ((base + off) as *const u32).read_unaligned();
+        let pe = read32(0x3c) as usize;
+        let ok = read32(0) & 0xffff == 0x5a4d && pe + 24 + 60 <= 0x400 && read32(pe) == 0x4550;
+        // PE32+: the optional header follows the 24-byte file header; SizeOfImage at 56.
+        ok.then(|| read32(pe + 24 + 56) as usize)
+    }
+}
+
+/// A based arena and its registered function table for the image at `base`, placed above it so
+/// that every arena lies in exactly one table's range (`t::arena_is_unambiguous`).
+///
+/// # Safety
+/// None beyond allocating memory and registering a table over it.
+unsafe fn based_arena(base: usize, arenas: &[Arena]) -> Result<(usize, usize), Refusal> {
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlAddGrowableFunctionTable;
+    // SAFETY: reads headers only where they are readable.
+    let size = unsafe { image_size(base) }.ok_or(Refusal::NoUnwind)?;
+    let tables: Vec<(usize, usize, usize)> = arenas
+        .iter()
+        .filter_map(|a| a.base.map(|b| (b, a.at, a.at + BASED_LEN)))
+        .collect();
+    let start = (base + size).next_multiple_of(0x1_0000);
+    for k in 0..0x800usize {
+        let place = start + k * 0x1_0000;
+        // Every site of the image reaches every thunk of the arena, and back.
+        if place + BASED_LEN - base > 0x7fff_0000 {
+            break;
+        }
+        if !t::arena_is_unambiguous(base, place, BASED_LEN, &tables) {
+            continue;
+        }
+        // SAFETY: allocates memory only.
+        let Some(got) = (unsafe { allocate(place, BASED_LEN) }) else {
+            continue;
+        };
+        let mut table = null_mut();
+        // SAFETY: an empty table at the start of the arena, which is never freed; its RVAs are
+        // relative to `base`, its range ends with the arena.
+        let status = unsafe {
+            RtlAddGrowableFunctionTable(
+                &mut table,
+                got as *const _,
+                0,
+                ENTRIES,
+                base,
+                got + BASED_LEN,
+            )
+        };
+        if status != 0 {
+            return Err(Refusal::NoUnwind);
+        }
+        return Ok((got, table as usize));
+    }
+    Err(Refusal::NoRoom)
 }
 
 /// Writes `bytes` into arena memory at `at` (made read-write-execute and put back).
@@ -288,6 +399,11 @@ unsafe fn write_arena(at: usize, bytes: &[u8]) -> bool {
 /// Patches the site `at` (`what`, `len` bytes, the first of them `code`): the thunk's address,
 /// or why not and whether the site's bytes are as they were.
 ///
+/// The thunk and (for a site with an unwind entry) its indirect entry are in place and the
+/// entry is published (`RtlGrowFunctionTable`) before the first store, so a thread that takes
+/// the jump is unwound correctly from its first instruction. An entry of a patch that failed
+/// afterwards stays (a growable table only grows); nothing reaches its thunk.
+///
 /// # Safety
 /// `at` is title code that just faulted with `what`; `site` is its claimed slot.
 unsafe fn patch(
@@ -297,6 +413,7 @@ unsafe fn patch(
     code: &[u8],
     site: &t::Site,
 ) -> Result<usize, (Refusal, bool)> {
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlGrowFunctionTable;
     let untouched = |why| (why, true);
     if code.len() < 5 || !std::is_x86_feature_detected!("cmpxchg16b") {
         return Err(untouched(Refusal::Write));
@@ -307,58 +424,87 @@ unsafe fn patch(
     let _one = PATCHING.lock().unwrap_or_else(|e| e.into_inner());
     let base = parent.map(|p| p.0);
     let mut arenas = ARENAS.lock().unwrap_or_else(|e| e.into_inner());
-    let k = match arenas
-        .iter()
-        .position(|&(a, used)| used + ROOM <= ARENA_LEN && fits(a + used, at, len, base))
-    {
-        Some(k) => k,
+    let k = match base {
+        Some(b) => match arenas.iter().position(|a| a.base == Some(b)) {
+            Some(k) => k,
+            None => {
+                // SAFETY: allocates memory and registers a table over it only.
+                let (got, table) = unsafe { based_arena(b, &arenas) }.map_err(untouched)?;
+                arenas.push(Arena {
+                    base,
+                    at: got,
+                    used: TABLE_ROOM,
+                    table,
+                    entries: 0,
+                });
+                arenas.len() - 1
+            }
+        },
         None => {
-            // SAFETY: allocates memory only.
-            let a = unsafe { arena_above(at, len, base) }.ok_or(untouched(Refusal::NoRoom))?;
-            arenas.push((a, 0));
-            arenas.len() - 1
+            let free = |a: &Arena| {
+                a.base.is_none() && a.used + ROOM <= LEAF_LEN && fits(a.at + a.used, at, len)
+            };
+            match arenas.iter().position(free) {
+                Some(k) => k,
+                None => {
+                    // SAFETY: allocates memory only.
+                    let got = unsafe { leaf_arena(at, len) }.ok_or(untouched(Refusal::NoRoom))?;
+                    arenas.push(Arena {
+                        base: None,
+                        at: got,
+                        used: 0,
+                        table: 0,
+                        entries: 0,
+                    });
+                    arenas.len() - 1
+                }
+            }
         }
     };
-    let thunk_at = arenas[k].0 + arenas[k].1;
+    let a = &mut arenas[k];
+    let room = if a.base.is_some() {
+        BASED_LEN
+    } else {
+        LEAF_LEN
+    };
+    let thunk_at = a.at + a.used;
+    if a.used + ROOM > room || a.entries >= ENTRIES || !fits(thunk_at, at, len) {
+        return Err(untouched(Refusal::NoRoom));
+    }
     let thunk = t::thunk(what, thunk_at, at + len, &scratch).ok_or(untouched(Refusal::NoRoom))?;
     let jump = t::jump(at, thunk_at).ok_or(untouched(Refusal::NoRoom))?;
     let stores = t::stores(at, jump).ok_or(untouched(Refusal::WordEnd))?;
-    let entry_at = thunk_at + thunk.bytes.len().next_multiple_of(16);
-    let mut bytes = thunk.bytes.clone();
-    bytes.resize(entry_at - thunk_at, 0xcc);
     let entry = match parent {
-        Some((b, p)) => {
-            let [begin, end, unwind] = t::indirect_entry(thunk_at, thunk_at + thunk.code_len, b, p)
-                .ok_or(untouched(Refusal::NoUnwind))?;
-            bytes.extend([begin, end, unwind].iter().flat_map(|v| v.to_le_bytes()));
-            Some((entry_at as *const IMAGE_RUNTIME_FUNCTION_ENTRY, b))
-        }
+        Some((b, p)) => Some(
+            t::indirect_entry(thunk_at, thunk_at + thunk.code_len, b, p)
+                .ok_or(untouched(Refusal::NoUnwind))?,
+        ),
         None => None,
     };
-    if bytes.len() > ROOM {
+    if thunk.bytes.len() > ROOM {
         return Err(untouched(Refusal::NoRoom));
     }
-    arenas[k].1 += bytes.len().next_multiple_of(16);
-    drop(arenas);
+    a.used += thunk.bytes.len().next_multiple_of(16);
     // SAFETY: unused room of the arena, taken above.
-    if !unsafe { write_arena(thunk_at, &bytes) } {
+    if !unsafe { write_arena(thunk_at, &thunk.bytes) } {
         return Err(untouched(Refusal::Write));
     }
-    if let Some((entry, b)) = entry {
-        // SAFETY: an entry in arena memory that is never freed, relative to `b`.
-        if !unsafe { RtlAddFunctionTable(entry, 1, b as u64) } {
-            return Err(untouched(Refusal::NoUnwind));
+    if let Some(entry) = entry {
+        let bytes: Vec<u8> = entry.iter().flat_map(|v| v.to_le_bytes()).collect();
+        // SAFETY: the next free entry of the arena's table room; then published. Entries are
+        // appended in thunk order, so the table stays sorted.
+        unsafe {
+            if !write_arena(a.at + 12 * a.entries as usize, &bytes) {
+                return Err(untouched(Refusal::Write));
+            }
+            a.entries += 1;
+            RtlGrowFunctionTable(a.table as *mut _, a.entries);
         }
     }
+    drop(arenas);
     site.set_jump(jump);
     // SAFETY: the stores go to the faulting instruction's own bytes.
-    if let Err(rolled_back) = unsafe { store_all(at, code, &stores) } {
-        if rolled_back && let Some((entry, _)) = entry {
-            // SAFETY: the table registered above, which nothing reaches.
-            unsafe { RtlDeleteFunctionTable(entry) };
-        }
-        return Err((Refusal::Write, rolled_back));
-    }
+    unsafe { store_all(at, code, &stores) }.map_err(|untouched| (Refusal::Write, untouched))?;
     Ok(thunk_at)
 }
 
@@ -466,6 +612,9 @@ unsafe fn store_all(at: usize, code: &[u8], stores: &[t::Store]) -> Result<(), b
 mod tests {
     use super::*;
     use std::arch::x86_64::__m128i;
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        RtlAddFunctionTable, RtlDeleteFunctionTable,
+    };
 
     fn page() -> usize {
         // SAFETY: fresh memory of the test's own (never freed: a thunk may name it).
@@ -528,11 +677,8 @@ mod tests {
             assert_eq!(unsafe { *(at as *const u8) }, code[0], "not yet");
             trap(&sites, at, 1, 3);
             // SAFETY: as above.
-            assert_eq!(
-                unsafe { *(at as *const u8) },
-                0xe9,
-                "patched at the threshold"
-            );
+            let first = unsafe { *(at as *const u8) };
+            assert_eq!(first, 0xe9, "patched at the threshold");
             assert_eq!(sites.state(at), Some(t::PATCHED));
             let (a, b) = ([0x1111_2222_3333_4444, 0x5555], [0xabcd, 0x6666]);
             let mut want = [[0; 2]; 16];
@@ -557,10 +703,8 @@ mod tests {
         trap(&sites, at, 10, 2);
         assert_eq!(sites.state(at), Some(t::REFUSED));
         // SAFETY: as above.
-        assert_eq!(
-            unsafe { std::slice::from_raw_parts(at as *const u8, 5) },
-            code
-        );
+        let now = unsafe { std::slice::from_raw_parts(at as *const u8, 5) };
+        assert_eq!(now, code);
     }
 
     /// A thread stopped inside a thunk unwinds as one in the patched function's body: the
@@ -579,6 +723,12 @@ mod tests {
         let entry = [0x100u32, 0x100 + f.len() as u32, 0x200];
         // SAFETY: the test's page.
         unsafe {
+            // Headers enough for a PE image of one page at `p` (its table is based there).
+            let put32 = |off: usize, v: u32| ((p + off) as *mut u32).write_unaligned(v);
+            put32(0, 0x5a4d);
+            put32(0x3c, 0x40);
+            put32(0x40, 0x4550);
+            put32(0x40 + 24 + 56, 0x1000);
             std::ptr::copy_nonoverlapping(f.as_ptr(), (p + 0x100) as *mut u8, f.len());
             std::ptr::copy_nonoverlapping(info.as_ptr(), (p + 0x200) as *mut u8, info.len());
             std::ptr::copy_nonoverlapping(entry.as_ptr(), (p + 0x300) as *mut u32, 3);

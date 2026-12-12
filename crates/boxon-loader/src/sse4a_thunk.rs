@@ -492,6 +492,22 @@ pub(crate) fn indirect_entry(
     (b < e && p & 3 == 0).then_some([b, e, p | 1])
 }
 
+/// Whether a based thunk arena at `arena..arena + len` for the image at `base` can be told apart
+/// from the `tables` already registered (each `(base, arena, arena end)`, their range being
+/// `base..arena end`): it overlaps no other table's range, and its own range `base..arena + len`
+/// holds no other arena. Then every thunk address lies in exactly one table's range, whatever
+/// order a lookup searches tables in (Wine: the first registered that holds the address).
+pub(crate) fn arena_is_unambiguous(
+    base: usize,
+    arena: usize,
+    len: usize,
+    tables: &[(usize, usize, usize)],
+) -> bool {
+    tables
+        .iter()
+        .all(|&(b, a, end)| !(arena < end && arena + len > b) && !(base..arena + len).contains(&a))
+}
+
 /// Whether `site` lies past the prologue (`prolog` bytes) of the function that starts at
 /// `base + begin`.
 pub(crate) fn past_prolog(site: usize, base: usize, begin: u32, prolog: u8) -> bool {
