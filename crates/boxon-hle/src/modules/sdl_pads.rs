@@ -31,8 +31,12 @@
 //! takes its effect block ([`Protocol::SdlDualSense`]: grip rumble,
 //! adaptive-trigger resistance, lightbar, player LEDs), every other pad
 //! [`Protocol::Sdl`] (rumble, impulse triggers where SDL's driver has them,
-//! LED, player index). A writer thread per slot (`sdl-out-N`) flushes it.
-//! [`shutdown`] and [`quiet`] stop every motor on the way out.
+//! LED, player index). An Xbox pad whose connection has no trigger motors
+//! ([`trigger_motors_missing`]) gets the trigger cues in its grips
+//! ([`Pads::haptics`]), and the run says so once per pad. A writer thread per slot (`sdl-out-N`) flushes it.
+//! [`shutdown`] and [`quiet`] stop every motor on the way out through the
+//! library's own stop calls only (`op::SHUTDOWN`, bounded; `op::QUIET`, a
+//! try-lock), never an output write that waits on the library's lock.
 //!
 //! Gyro is not wired: the title's gamepad reading has no motion fields, so
 //! the library never enables SDL's sensors (`Family::support` says why).
@@ -51,7 +55,7 @@ use boxon_core::controller::family::Platform;
 use boxon_core::controller::{Control, Family, LogicalPad, PadCal};
 use input_abi::{self as abi, PadRecord, Wire, button};
 
-use super::dualsense_output::{COMMON, Haptics, Output, Protocol, ReportSink};
+use super::dualsense_output::{COMMON, Haptics, Output, Protocol, ReportSink, TriggerStrength};
 use super::pad_map;
 
 /// The title's pad slots.
@@ -116,16 +120,24 @@ pub fn hello(lib: &dyn Call) -> Result<(), String> {
     Ok(())
 }
 
-/// `op::INIT` with `lines` (SDL mapping lines): `Ok` with SDL's version and
-/// what became of the lines, `Err` with the library's reason (SDL3 missing,
-/// `SDL_Init` failing).
+/// `op::INIT` with `lines` (SDL mapping lines): `Ok` with SDL's version, which
+/// SDL3 loaded (`BOXON_SDL3_LIB`, bundled next to the library, or the
+/// system's) and what became of the lines, `Err` with the library's reason
+/// (no SDL3 loads, `SDL_Init` failing). The run logs either once
+/// ([`selection`]).
 pub fn init(lib: &dyn Call, lines: &str) -> Result<String, String> {
     let mut init = abi::Init::new(lines.as_bytes());
     match invoke(lib, abi::op::INIT, &mut init) {
         Ok(()) => {
             let v = init.sdl_version;
+            let from = abi::get_str(&init.sdl_from);
+            let from = if from.is_empty() {
+                String::new()
+            } else {
+                format!(" ({from})")
+            };
             Ok(format!(
-                "SDL {}.{}.{}; {} of your mapping lines added, {} refused",
+                "SDL {}.{}.{}{from}; {} of your mapping lines added, {} refused",
                 v / 1_000_000,
                 v / 1000 % 1000,
                 v % 1000,
@@ -248,6 +260,21 @@ pub fn readers(backend: InputBackend) -> Readers {
         hid: windows,
         wgi: backend.uses_wgi(),
     }
+}
+
+/// What the run logs, once per pad, when a pad whose model has impulse
+/// trigger motors connects without them.
+pub const TRIGGER_MOTORS_UNAVAILABLE: &str = "trigger motors unavailable on this connection";
+
+/// Whether `record` is a pad whose model has impulse trigger motors (Xbox One
+/// / Series / Elite) but whose connection gives SDL none: SDL's per-pad
+/// `SDL_PROP_GAMEPAD_CAP_TRIGGER_RUMBLE_BOOLEAN` (`CAP_TRIGGER_RUMBLE`, read
+/// by the library when it opens the pad) is false, e.g. over USB through
+/// Linux's `xpad` driver. Such a pad's trigger cues fold into its grips.
+pub fn trigger_motors_missing(record: &PadRecord) -> bool {
+    record.kind != abi::kind::PS5
+        && record.caps & abi::CAP_TRIGGER_RUMBLE == 0
+        && family(record).hardware().trigger_motors
 }
 
 /// Sends a pad's output state as unix calls.
@@ -395,6 +422,13 @@ impl Pads {
                     caps = %caps_text(p.caps),
                     "controller connected (SDL3)"
                 );
+                if trigger_motors_missing(p) {
+                    tracing::warn!(
+                        id = p.id,
+                        family = family(p).id(),
+                        "{TRIGGER_MOTORS_UNAVAILABLE} (SDL has no trigger rumble for this pad, e.g. USB through Linux's xpad driver; Bluetooth has it); its trigger cues fold into the grip rumble"
+                    );
+                }
             }
             for p in seen
                 .pads
@@ -459,6 +493,28 @@ impl Pads {
         })
     }
 
+    /// The haptics settings the rumble path uses for the pad playing `slot`:
+    /// `haptics`, with the trigger strength `Off` when the pad's connection
+    /// has no trigger motors ([`trigger_motors_missing`]).
+    ///
+    /// INVARIANT (#296): a trigger cue is never silently dropped on an Xbox
+    /// pad SDL drives without trigger rumble; it folds into the grips by the
+    /// `#222` `Off` rule (`Haptics::levels`), as on Wine's XInput path.
+    pub fn haptics(&self, slot: usize, haptics: Haptics) -> Haptics {
+        let missing = lock(&self.seen)
+            .pads
+            .get(slot)
+            .is_some_and(trigger_motors_missing);
+        if missing {
+            Haptics {
+                strength: TriggerStrength::Off,
+                ..haptics
+            }
+        } else {
+            haptics
+        }
+    }
+
     /// The output of the pad playing `slot`, if one does.
     pub fn output(&self, slot: usize) -> Option<&'static Output<UnixSink>> {
         let outputs = self.outputs;
@@ -470,21 +526,34 @@ impl Pads {
             .map(|_| &outputs[slot])
     }
 
-    /// The end of the process: every output's final all-off report, then
-    /// `op::SHUTDOWN` (the library stops motors, releases DualSense triggers
-    /// and quits SDL).
+    /// The end of the process (also a crash the title's filter does not
+    /// handle, `abort` and `TerminateProcess`): closes every output without
+    /// writing, then `op::SHUTDOWN`, which stops the motors, releases DualSense
+    /// triggers, turns the lights off and quits SDL, waiting at most the
+    /// library's `SHUTDOWN_WAIT` for its lock.
+    ///
+    /// INVARIANT (#296): the exit path never sends `op::OUTPUT` / `op::EFFECT`,
+    /// which wait on the library's lock without a bound; a thread that faulted
+    /// inside SDL may hold it for good. Past the bound the library leaves a
+    /// stop request for the holder instead.
     pub fn shutdown(&self) {
         for out in self.outputs {
-            out.shutdown();
+            out.close_now();
         }
         let _ = invoke(self.lib, abi::op::SHUTDOWN, &mut abi::Bare::new());
     }
 
-    /// A crash or a panic: idle outputs without waiting, and `op::QUIET`
-    /// (a try-lock in the library).
+    /// A crash or a panic: `op::QUIET` only (a try-lock in the library that
+    /// leaves a stop request when the lock is held), and every output wants
+    /// idle without writing.
+    ///
+    /// INVARIANT (#296): the crash path never waits. It never sends
+    /// `op::OUTPUT` / `op::EFFECT` (an output engine's write takes the
+    /// library's lock), so a fault inside SDL that reaches the crash handler
+    /// while that lock is held cannot deadlock here.
     pub fn quiet(&self) {
         for out in self.outputs {
-            out.quiet_now();
+            out.idle_now();
         }
         let _ = invoke(self.lib, abi::op::QUIET, &mut abi::Bare::new());
     }
@@ -565,6 +634,15 @@ fn start_library() -> Result<String, String> {
 }
 
 /// The run's backend and why, decided (and logged) once.
+///
+/// The first caller decides, and that is the input poll (`gameinput`'s
+/// source, under its lock, on the title's thread at the hub's first poll):
+/// under Wine with `auto` / `unixlib` it loads the library and runs
+/// `SDL_Init(SDL_INIT_GAMEPAD)` there, once, before that poll returns
+/// (`U-TBD(#296)` P11). It is not moved to a background thread on purpose:
+/// until the backend is known no reader may run (the one-owner rule,
+/// [`readers`]), so the first polls would report no pads, or a Windows reader
+/// would take the pads and then hand them to SDL mid-run.
 pub fn selection() -> &'static Selection {
     static SELECTION: OnceLock<Selection> = OnceLock::new();
     SELECTION.get_or_init(|| {
@@ -692,6 +770,10 @@ pub(crate) mod tests {
         /// Effect packets the fake refuses (SDL without HIDAPI).
         pub(crate) refuse_effects: bool,
         pub(crate) init_error: Option<String>,
+        /// The library's lock is held by a thread stuck inside SDL: a call
+        /// that waits on it (`op::OUTPUT`, `op::EFFECT`) would never return,
+        /// so it panics here; the stop calls answer `ST_BUSY`.
+        pub(crate) stuck: std::sync::atomic::AtomicBool,
     }
 
     impl FakeLib {
@@ -751,6 +833,7 @@ pub(crate) mod tests {
                     None => {
                         init.sdl_version = 3_004_022;
                         init.mappings_added = init.mappings_len.min(1);
+                        put_str(&mut init.sdl_from, "bundled: /opt/boxon/libSDL3.so.0");
                         abi::ST_OK
                     }
                 }),
@@ -763,6 +846,23 @@ pub(crate) mod tests {
                     }
                     abi::ST_OK
                 }),
+                abi::op::OUTPUT | abi::op::EFFECT
+                    if self.stuck.load(std::sync::atomic::Ordering::SeqCst) =>
+                {
+                    panic!("op {op} waits on the library's lock, which a stuck thread holds")
+                }
+                abi::op::SHUTDOWN | abi::op::QUIET
+                    if self.stuck.load(std::sync::atomic::Ordering::SeqCst) =>
+                {
+                    with::<abi::Bare>(args, |_| {
+                        lock(&self.got).push(if op == abi::op::QUIET {
+                            Got::Quiet
+                        } else {
+                            Got::Shutdown
+                        });
+                        abi::ST_BUSY
+                    })
+                }
                 abi::op::OUTPUT => with::<abi::Output>(args, |o| {
                     if !lock(&self.pads).iter().any(|p| p.id == o.id) {
                         return abi::ST_NO_DEVICE;
@@ -859,7 +959,9 @@ pub(crate) mod tests {
 
         let detail = init(lib, "line\n").unwrap();
         assert!(
-            detail.starts_with("SDL 3.4.22; 1 of your mapping lines added"),
+            detail.starts_with(
+                "SDL 3.4.22 (bundled: /opt/boxon/libSDL3.so.0); 1 of your mapping lines added"
+            ),
             "{detail}"
         );
         let missing = FakeLib {
@@ -1113,6 +1215,58 @@ pub(crate) mod tests {
         assert!(pads.output(1).is_none());
     }
 
+    /// INVARIANT (#296) P10: an Xbox pad SDL drives without trigger rumble
+    /// (USB through `xpad`) gets the title's trigger cues in its grips by the
+    /// `#222` `Off` rule; with trigger motors (Bluetooth) they stay on the
+    /// triggers. The DualSense and pads without trigger motors are untouched.
+    #[test]
+    fn trigger_cues_fold_into_the_grips_without_trigger_motors() {
+        let mut usb = xbox_series(7);
+        usb.caps = CAP_RUMBLE;
+        assert!(trigger_motors_missing(&usb));
+        assert!(!trigger_motors_missing(&xbox_series(8)));
+        assert!(!trigger_motors_missing(&dualsense(9)));
+        let ds4 = record(10, 0x054c, 0x09cc, abi::kind::PS4, CAP_RUMBLE, "DS4");
+        assert!(!trigger_motors_missing(&ds4), "no trigger motors to miss");
+
+        let lib = FakeLib::default().leak();
+        lib.plug(usb);
+        lib.plug(xbox_series(8));
+        let pads = pads(lib);
+        pads.refresh();
+        let base = Haptics::default();
+        assert_eq!(pads.haptics(0, base).strength, TriggerStrength::Off);
+        assert_eq!(pads.haptics(1, base), base);
+        assert_eq!(pads.haptics(3, base), base, "no pad: unchanged");
+
+        let last = |id| {
+            lib.got()
+                .into_iter()
+                .rev()
+                .find_map(|g| match g {
+                    Got::Output(o) if o.id == id => Some(o),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        // A right-trigger cue only.
+        let cue = [0.0, 0.0, 0.0, 1.0];
+        for slot in 0..2 {
+            let out = pads.output(slot).unwrap();
+            out.flush();
+            out.set(pads.haptics(slot, base).output_state(cue));
+            out.flush();
+        }
+        let folded = last(7);
+        assert_eq!(
+            (folded.high, folded.left_trigger, folded.right_trigger),
+            (128 * 257, 0, 0),
+            "half strength into the right grip"
+        );
+        let kept = last(8);
+        assert_eq!((kept.high, kept.right_trigger), (0, 170 * 257));
+    }
+
     #[test]
     fn a_dualsense_without_effect_packets_keeps_rumble_and_light() {
         let lib = FakeLib {
@@ -1142,21 +1296,56 @@ pub(crate) mod tests {
         lib.plug(xbox_series(7));
         let pads = pads(lib);
         pads.refresh();
-        pads.output(0)
-            .unwrap()
-            .set(Haptics::default().output_state([1.0; 4]));
+        let out = pads.output(0).unwrap();
+        out.flush();
+        out.set(Haptics::default().output_state([1.0; 4]));
+        out.flush();
+        lib.got.lock().unwrap().clear();
         pads.quiet();
-        assert_eq!(lib.got().last(), Some(&Got::Quiet));
-        pads.shutdown();
-        let got = lib.got();
-        assert_eq!(got.last(), Some(&Got::Shutdown));
-        let Got::Output(o) = &got[got.len() - 2] else {
-            panic!("{got:?}");
-        };
-        assert_eq!(
-            (o.low, o.high, o.left_trigger, o.right_trigger),
-            (0, 0, 0, 0)
+        assert_eq!(lib.got(), [Got::Quiet], "quiet writes no output");
+        // Not final: the title's next rumble is written again, even the same
+        // levels as before the panic.
+        out.set(Haptics::default().output_state([1.0; 4]));
+        out.flush();
+        assert!(
+            matches!(lib.got().last(), Some(Got::Output(o)) if o.low == 0xffff),
+            "{:?}",
+            lib.got()
         );
+        lib.got.lock().unwrap().clear();
+        pads.shutdown();
+        assert_eq!(lib.got(), [Got::Shutdown], "the library stops and darkens");
+        // Final: nothing is written after it.
+        out.set(Haptics::default().output_state([1.0; 4]));
+        out.flush();
+        assert_eq!(lib.got(), [Got::Shutdown]);
+    }
+
+    /// INVARIANT (#296) P5: a fault inside SDL that reaches the crash handler
+    /// (or the exit path) while the library's lock is held never deadlocks
+    /// it: only `op::QUIET` / `op::SHUTDOWN` are sent (the fake panics on any
+    /// call that would wait on the lock), with a DualSense and an Xbox pad
+    /// rumbling and a writer mid-way.
+    #[test]
+    fn the_stop_path_sends_nothing_that_waits_on_the_librarys_lock() {
+        let lib = FakeLib::default().leak();
+        lib.plug(xbox_series(7));
+        lib.plug(dualsense(9));
+        let pads = pads(lib);
+        pads.refresh();
+        for slot in 0..2 {
+            let out = pads.output(slot).unwrap();
+            out.flush();
+            out.set(Haptics::default().output_state([1.0; 4]));
+            out.flush();
+        }
+        lib.stuck.store(true, std::sync::atomic::Ordering::SeqCst);
+        lib.got.lock().unwrap().clear();
+        let started = std::time::Instant::now();
+        pads.quiet();
+        pads.shutdown();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(lib.got(), [Got::Quiet, Got::Shutdown]);
     }
 
     /// The library's own release block (sent at shutdown, `#222`) is this

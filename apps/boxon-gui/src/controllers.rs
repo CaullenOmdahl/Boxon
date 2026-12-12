@@ -204,15 +204,29 @@ pub struct CalLimits {
 
 /// The backend a run of the launcher's runtime would pick for `request`: the
 /// runtime runs under Wine unless the launcher itself is on Windows, and
-/// `unixlib` needs the library where the launcher would point the run
-/// (`runner::find_input_so`).
+/// `unixlib` needs the library where a launch would point the run.
+///
+/// INVARIANT (#296): the library is looked up exactly as the launch looks it
+/// up (`runner::configured_input_so`: the runtime the saved Runtime / Wine
+/// paths and launch mode find, then `runner::launch_input_so`), and only when
+/// the answer can change the pick.
 pub fn launch_backend(request: BackendRequest) -> InputBackend {
     let on_wine = !cfg!(windows);
-    backend::expected(
-        request,
-        on_wine,
-        on_wine && crate::runner::find_input_so(&[]).is_some(),
-    )
+    let needs_library =
+        on_wine && matches!(request, BackendRequest::Auto | BackendRequest::Unixlib);
+    let library_found = needs_library && {
+        let cfg = crate::config::load_global_config(
+            &crate::backend::default_config_dir().join("boxon-gui.toml"),
+        )
+        .unwrap_or_default();
+        crate::runner::configured_input_so(
+            &cfg.runtime_path,
+            &cfg.wine_path,
+            cfg.launch_mode.eq_ignore_ascii_case("diagnostic"),
+        )
+        .is_some()
+    };
+    backend::expected(request, on_wine, library_found)
 }
 
 /// What [`Family::support`] describes the pads with for `request`.

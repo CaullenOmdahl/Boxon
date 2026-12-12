@@ -713,6 +713,48 @@ impl<S: ReportSink> Output<S> {
             port.send(OutputState::IDLE, port.mode);
         }
     }
+
+    /// For a panic or a crash when the pad's own stop goes another way that
+    /// never waits (`sdl_pads`: the library's `op::QUIET`): wants idle and
+    /// forgets what the pad was sent, so the next flush writes the wanted
+    /// state again. Writes nothing and waits for no lock; not final.
+    ///
+    /// INVARIANT (#296): unlike [`Output::quiet_now`] this never calls the
+    /// sink, whose write may wait on a lock the failing thread holds.
+    pub fn idle_now(&self) {
+        if let Some(mut pending) = try_lock(&self.pending)
+            && !pending.closed
+        {
+            pending.target = OutputState::IDLE;
+        }
+        if let Some(mut slot) = try_lock(&self.port)
+            && let Some(port) = slot.as_mut()
+        {
+            port.sent = None;
+        }
+    }
+
+    /// For the end of the process when the pad's own final stop goes another
+    /// way (`sdl_pads`: the library's bounded `op::SHUTDOWN`): refuses
+    /// everything after it without writing. Waits at most [`SHUTDOWN_WAIT`],
+    /// and only for the wanted state's lock, which no write holds.
+    ///
+    /// INVARIANT (#296): unlike [`Output::shutdown`] this never calls the
+    /// sink, whose write may wait on a lock a thread that faulted holds.
+    pub fn close_now(&self) {
+        let deadline = Instant::now() + SHUTDOWN_WAIT;
+        loop {
+            if let Some(mut pending) = try_lock(&self.pending) {
+                pending.closed = true;
+                pending.target = OutputState::default();
+                return;
+            }
+            if Instant::now() >= deadline {
+                return;
+            }
+            std::thread::yield_now();
+        }
+    }
 }
 
 #[cfg(test)]

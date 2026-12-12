@@ -8,7 +8,16 @@
 //!
 //! Rumble lasts until it is changed, as the title asks for it: each output is sent with a
 //! [`RUMBLE_MS`] lease and every poll renews the lease of a pad still rumbling (SDL only moves
-//! the expiry when the values are unchanged), so a stalled poll lets it run out.
+//! the expiry when the values are unchanged). Every nonzero rumble and trigger rumble SDL is
+//! given carries that bounded lease; the stops (zero levels) carry none.
+//!
+//! The lease is **not** a stop guarantee. SDL checks rumble expiry only in
+//! `SDL_UpdateJoysticks`, which runs inside `SDL_PumpEvents`, i.e. inside [`Core::poll`]. While
+//! polls keep coming the lease is renewed anyway; when they stop (a stalled title thread, a
+//! crash, a thread stuck inside SDL) nothing pumps SDL, so the lease never runs out and the pad
+//! keeps the last rumble. What stops a pad is the stop path: [`Core::quiet`] through `op::QUIET`
+//! / `op::SHUTDOWN` (never waiting on a lock, `crate::Library`), and the PE side's reset of a
+//! slot's output when its pad changes.
 //!
 //! Threading: one `Core` lives behind the library's mutex (`crate::State`); nothing here locks.
 
@@ -19,7 +28,11 @@ use input_abi::{
 
 use crate::sdl::{PadInfo, Sdl, SdlEvent};
 
-/// How long one rumble command lasts unless renewed by a poll.
+/// How long one rumble command lasts unless renewed by a poll, counted only while SDL is pumped
+/// (module docs: a stalled poll does not let it run out).
+///
+/// INVARIANT (#296): every nonzero `SDL_RumbleGamepad` / `SDL_RumbleGamepadTriggers` the library
+/// makes carries this bounded duration, never 0 (SDL's "until changed").
 pub const RUMBLE_MS: u32 = 1000;
 
 /// Hints set before `SDL_Init`.
@@ -49,9 +62,11 @@ struct Pad {
 }
 
 /// How start-up went.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Started {
     pub sdl_version: u32,
+    /// Which SDL3 loaded, from where ([`Sdl::origin`]).
+    pub sdl_from: String,
     pub mappings_added: u32,
     pub mappings_failed: u32,
 }
@@ -90,6 +105,7 @@ impl<S: Sdl> Core<S> {
         let sdl_version = sdl.init()?;
         let mut started = Started {
             sdl_version,
+            sdl_from: sdl.origin(),
             ..Started::default()
         };
         // After `SDL_Init`: SDL keeps its mapping list in the gamepad subsystem. A pad already
@@ -260,11 +276,23 @@ impl<S: Sdl> Core<S> {
         }
     }
 
-    /// [`Core::quiet`], then closes every pad and quits SDL.
+    /// [`Core::quiet`], then turns every pad's lightbar and player LEDs off, closes every pad
+    /// and quits SDL.
+    ///
+    /// INVARIANT (#296): the lights go off here, under the bounded `op::SHUTDOWN`, not in a
+    /// final `op::OUTPUT` from the PE side's output engine, which would wait on the library's
+    /// lock at the end of the process (`boxon-hle` `sdl_pads::Pads::shutdown`).
     pub fn shutdown(mut self) {
         self.quiet();
         for pad in std::mem::take(&mut self.pads) {
-            self.sdl.close(pad.record.id);
+            let (id, caps) = (pad.record.id, pad.record.caps);
+            if caps & CAP_RGB_LED != 0 {
+                self.sdl.set_led(id, [0; 3]);
+            }
+            if caps & CAP_PLAYER_LED != 0 {
+                self.sdl.set_player(id, -1);
+            }
+            self.sdl.close(id);
         }
         self.sdl.quit();
     }
@@ -278,6 +306,7 @@ impl<S: Sdl> Core<S> {
 #[cfg(test)]
 pub(crate) mod fake {
     use std::collections::{BTreeMap, VecDeque};
+    use std::sync::mpsc::{Receiver, Sender};
     use std::sync::{Arc, Mutex};
 
     use super::*;
@@ -326,6 +355,9 @@ pub(crate) mod fake {
         pub bad_mapping: Option<String>,
         /// `SDL_SendGamepadEffect` fails (a pad read without SDL's HIDAPI driver).
         pub refuse_effects: bool,
+        /// `SDL_PumpEvents` says it entered on the sender and stays inside until the receiver
+        /// gets a message: a call stuck inside SDL while it holds the library's lock.
+        pub pump_gate: Option<(Sender<()>, Receiver<()>)>,
     }
 
     impl FakeSdl {
@@ -341,6 +373,9 @@ pub(crate) mod fake {
     }
 
     impl Sdl for FakeSdl {
+        fn origin(&self) -> String {
+            "bundled: /opt/boxon/libSDL3.so.0".into()
+        }
         fn set_hint(&mut self, name: &str, value: &str) {
             self.log.push(Call::Hint(name.into(), value.into()));
         }
@@ -355,7 +390,12 @@ pub(crate) mod fake {
             self.log.push(Call::Mapping(line.into()));
             !self.bad_mapping.as_ref().is_some_and(|b| line.contains(b))
         }
-        fn pump(&mut self) {}
+        fn pump(&mut self) {
+            if let Some((entered, release)) = &self.pump_gate {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
+        }
         fn poll_event(&mut self) -> Option<SdlEvent> {
             self.events.pop_front()
         }
@@ -452,6 +492,7 @@ mod tests {
             started,
             Started {
                 sdl_version: 3_004_022,
+                sdl_from: "bundled: /opt/boxon/libSDL3.so.0".into(),
                 mappings_added: 1,
                 mappings_failed: 1
             }
@@ -628,6 +669,60 @@ mod tests {
         assert_eq!(log.calls().last(), Some(&Call::Player(9, -1)));
     }
 
+    /// INVARIANT (#296) P6: every nonzero rumble SDL is given (output, renewal at a poll, the
+    /// trigger motors) has the bounded [`RUMBLE_MS`] lease; only the stops have none.
+    #[test]
+    fn every_rumble_is_bounded() {
+        let mut sdl = FakeSdl::default();
+        sdl.plug(7, xbox_series());
+        sdl.plug(9, dualsense());
+        let (mut core, log) = started(sdl);
+        poll(&mut core);
+        for (id, low, high, left, right) in [(7, 1, 0, 0, 2), (9, 0, 3, 4, 0), (7, 0, 0, 0, 0)] {
+            let mut o = Output::new(id);
+            (o.flags, o.low, o.high) = (OUT_RUMBLE | OUT_TRIGGERS, low, high);
+            (o.left_trigger, o.right_trigger) = (left, right);
+            core.output(&o);
+            poll(&mut core);
+        }
+        core.quiet();
+        let calls = log.calls();
+        let mut nonzero = 0;
+        for call in &calls {
+            if let Call::Rumble(_, a, b, ms) | Call::Triggers(_, a, b, ms) = *call
+                && (a != 0 || b != 0)
+            {
+                nonzero += 1;
+                assert_eq!(ms, RUMBLE_MS, "{call:?}");
+            }
+        }
+        assert!(nonzero >= 4, "{calls:?}");
+    }
+
+    /// P10: an Xbox pad SDL reports without trigger rumble (USB through `xpad`) gets no
+    /// `SDL_RumbleGamepadTriggers`, and the trigger part is not reported applied; the record
+    /// carries the missing cap so the PE side folds the cues into the grips.
+    #[test]
+    fn a_pad_without_trigger_rumble_on_its_connection_gets_none() {
+        let mut usb = xbox_series();
+        usb.caps = input_abi::CAP_RUMBLE;
+        let mut sdl = FakeSdl::default();
+        sdl.plug(7, usb);
+        let (mut core, log) = started(sdl);
+        let out = poll(&mut core);
+        assert_eq!(out.pads[0].caps & CAP_TRIGGER_RUMBLE, 0);
+        log.clear();
+        let mut o = Output::new(7);
+        (o.flags, o.high, o.right_trigger) = (OUT_RUMBLE | OUT_TRIGGERS, 5, 6);
+        assert_eq!(core.output(&o), (ST_OK, OUT_RUMBLE));
+        poll(&mut core);
+        assert!(
+            log.calls().iter().all(|c| !matches!(c, Call::Triggers(..))),
+            "{:?}",
+            log.calls()
+        );
+    }
+
     #[test]
     fn quiet_and_shutdown_stop_motors_release_triggers_and_quit() {
         let mut sdl = FakeSdl::default();
@@ -654,7 +749,14 @@ mod tests {
 
         core.shutdown();
         let mut expected = quiet;
-        expected.extend([Call::Close(7), Call::Close(9), Call::Quit]);
+        // The lights go off with the pads that have them (the DualSense here).
+        expected.extend([
+            Call::Close(7),
+            Call::Led(9, [0; 3]),
+            Call::Player(9, -1),
+            Call::Close(9),
+            Call::Quit,
+        ]);
         assert_eq!(log.calls(), expected);
     }
 }

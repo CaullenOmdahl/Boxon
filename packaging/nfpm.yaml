@@ -67,6 +67,8 @@ contents:
   - src: "../../libboxon_input_unix.so"
     dst: "/usr/lib/boxon/wine/x86_64-unix/boxon_input.so"
     type: symlink
+  # #296: build-release-packages.sh inserts the bundled libSDL3.so.0 and its licence after this
+  # line when they are staged. @BUNDLED_SDL3@
   - src: "${STAGE_DIR}/usr/share/applications/boxon.desktop"
     dst: "/usr/share/applications/boxon.desktop"
     file_info:

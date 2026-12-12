@@ -1,17 +1,30 @@
-//! SDL3 loaded at run time: `dlopen("libSDL3.so.0")` and a table of the functions the library
-//! calls (`Fns`), behind [`Sdl`].
+//! SDL3 loaded at run time: `dlopen` of the first SDL3 that loads ([`candidates`]) and a table of
+//! the functions the library calls (`Fns`), behind [`Sdl`].
 //!
-//! No link-time dependency: a machine without SDL3 (or with one too old to have a function in
-//! `Fns`) gets an `Err` from [`DlSdl::load`], which `op::INIT` reports as
+//! **Which SDL3** ([`candidates`], tried in order, the first that opens and has every function
+//! wins; `op::INIT` reports which one, the PE side logs it):
+//! 1. `BOXON_SDL3_LIB` ([`SDL3_VAR`]): an explicit path, for a user or a test.
+//! 2. `libSDL3.so.0` **bundled next to this library**: the directory of this library as Wine
+//!    loaded it and of its canonical path (the builtin stub's `x86_64-unix/boxon_input.so` is a
+//!    symlink to `../../libboxon_input_unix.so`), found with `dladdr` on this library's own
+//!    code, never from the working directory. The packages ship the build host's SDL3 there,
+//!    because Steam's pressure-vessel runtime container may not expose the host's.
+//! 3. The system's `libSDL3.so.0` (the dynamic linker's search).
+//!
+//! No link-time dependency: a machine without any SDL3 (or with ones too old to have a function in
+//! `Fns`) gets an `Err` from [`DlSdl::load`] naming every attempt, which `op::INIT` reports as
 //! `input_abi::ST_NO_SDL`, and the PE side falls back to the Wine HID path. SDL is never
-//! unloaded (`SDL_Quit` stops it; the handle stays open for the life of the process, so no
-//! function pointer outlives its code).
+//! unloaded once it is used (`SDL_Quit` stops it; the handle stays open for the life of the
+//! process, so no function pointer outlives its code); a candidate that lacks a function is
+//! closed before the next is tried.
 //!
 //! Threading: one `DlSdl` lives behind the library's mutex; it holds raw `SDL_Gamepad`
 //! pointers, which SDL lets any thread use.
 
 use std::collections::BTreeMap;
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::ffi::{CStr, CString, OsStr, c_char, c_int, c_void};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 
 use input_abi::{
     CAP_PLAYER_LED, CAP_RGB_LED, CAP_RUMBLE, CAP_TRIGGER_RUMBLE, CONNECTION_UNKNOWN,
@@ -20,13 +33,124 @@ use input_abi::{
 
 use crate::sdl::{EVENT_SIZE, PadInfo, Sdl, SdlEvent, decode_event};
 
-/// The soname SDL3 installs (`libsdl3`, SDL 3.2 and later).
-pub const SONAME: &CStr = c"libSDL3.so.0";
+/// The soname SDL3 installs (`libsdl3`, SDL 3.2 and later), and the file name a bundled copy has.
+pub const SONAME: &str = "libSDL3.so.0";
+
+/// The variable naming an SDL3 to try first.
+pub const SDL3_VAR: &str = "BOXON_SDL3_LIB";
+
+/// Where an SDL3 candidate comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    /// [`SDL3_VAR`].
+    Env,
+    /// Next to this library.
+    Bundled,
+    /// The dynamic linker's search for [`SONAME`].
+    System,
+}
+
+impl Origin {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Origin::Env => SDL3_VAR,
+            Origin::Bundled => "bundled",
+            Origin::System => "system",
+        }
+    }
+}
+
+/// The SDL3 libraries to try, in order: `env` ([`SDL3_VAR`], when set and not empty), then
+/// [`SONAME`] in each of `lib_dirs` (this library's directories, [`lib_dirs`]) that `is_file`
+/// says has one, then the bare [`SONAME`] for the dynamic linker.
+///
+/// INVARIANT (#296): an explicit path wins, a bundled copy next to this library comes before the
+/// system's, and the bundled copy is looked up next to the library, never in the working
+/// directory.
+pub fn candidates(
+    env: Option<&OsStr>,
+    lib_dirs: &[PathBuf],
+    is_file: impl Fn(&Path) -> bool,
+) -> Vec<(Origin, PathBuf)> {
+    let mut out = Vec::new();
+    if let Some(env) = env.filter(|v| !v.is_empty()) {
+        out.push((Origin::Env, PathBuf::from(env)));
+    }
+    for dir in lib_dirs {
+        let bundled = dir.join(SONAME);
+        if is_file(&bundled) && !out.iter().any(|(_, p)| *p == bundled) {
+            out.push((Origin::Bundled, bundled));
+        }
+    }
+    out.push((Origin::System, PathBuf::from(SONAME)));
+    out
+}
+
+/// The directories a bundled SDL3 may sit in for a library loaded as `path` (canonically
+/// `canonical`): `path`'s directory, then `canonical`'s when it differs (a symlinked stub).
+pub fn lib_dirs(path: &Path, canonical: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for dir in [Some(path), canonical]
+        .into_iter()
+        .flatten()
+        .filter_map(Path::parent)
+    {
+        if !dir.as_os_str().is_empty() && !dirs.iter().any(|d| d == dir) {
+            dirs.push(dir.to_path_buf());
+        }
+    }
+    dirs
+}
+
+/// Tries `candidates` in order with `open`; the first that opens wins. `Err` names every attempt
+/// and why it failed.
+pub fn load_first<T>(
+    candidates: &[(Origin, PathBuf)],
+    mut open: impl FnMut(&Path) -> Result<T, String>,
+) -> Result<(T, Origin, PathBuf), String> {
+    let mut failed = Vec::new();
+    for (origin, path) in candidates {
+        match open(path) {
+            Ok(loaded) => return Ok((loaded, *origin, path.clone())),
+            Err(why) => failed.push(format!("{} {}: {why}", origin.as_str(), path.display())),
+        }
+    }
+    Err(format!("SDL3 not found ({})", failed.join("; ")))
+}
+
+/// The file the code at `addr` was loaded from (`dladdr`), as the loader names it.
+fn file_of(addr: *const c_void) -> Option<PathBuf> {
+    // SAFETY: an all-zero `Dl_info` is valid (null pointers); dladdr fills it.
+    let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
+    // SAFETY: any address may be asked about; 0 means none.
+    if unsafe { libc::dladdr(addr, &mut info) } == 0 || info.dli_fname.is_null() {
+        return None;
+    }
+    // SAFETY: the loader's NUL-terminated name, valid while the object is loaded.
+    let name = unsafe { CStr::from_ptr(info.dli_fname) };
+    Some(PathBuf::from(OsStr::from_bytes(name.to_bytes())))
+}
+
+/// This library's directories ([`lib_dirs`] of its own file, found with `dladdr`).
+fn this_lib_dirs() -> Vec<PathBuf> {
+    let anchor = this_lib_dirs as fn() -> Vec<PathBuf>;
+    let Some(path) = file_of(anchor as *const c_void) else {
+        return Vec::new();
+    };
+    let canonical = std::fs::canonicalize(&path).ok();
+    lib_dirs(&path, canonical.as_deref())
+}
 
 /// `SDL_INIT_GAMEPAD` (implies joystick and events).
 const INIT_GAMEPAD: u32 = 0x0000_2000;
 
-/// `SDL_PROP_GAMEPAD_CAP_*` names and the `CAP_*` bit each sets.
+/// `SDL_PROP_GAMEPAD_CAP_*` names and the `CAP_*` bit each sets, read per pad from
+/// `SDL_GetGamepadProperties` when it opens.
+///
+/// INVARIANT (#296): `CAP_TRIGGER_RUMBLE` is SDL's own answer for this pad on this connection
+/// (`SDL_PROP_GAMEPAD_CAP_TRIGGER_RUMBLE_BOOLEAN`; false over USB through Linux's `xpad`), never
+/// the model's, so the PE side folds trigger cues into the grips where SDL has no trigger motors
+/// (`sdl_pads::trigger_motors_missing`).
 const CAPS: [(&CStr, u32); 4] = [
     (c"SDL.joystick.cap.rumble", CAP_RUMBLE),
     (c"SDL.joystick.cap.trigger_rumble", CAP_TRIGGER_RUMBLE),
@@ -59,8 +183,7 @@ macro_rules! sdl_fns {
                         let at = unsafe { libc::dlsym(handle, $sym.as_ptr()) };
                         if at.is_null() {
                             return Err(format!(
-                                "{} has no {}: SDL 3.2 or later is needed",
-                                SONAME.to_string_lossy(),
+                                "no {}: SDL 3.2 or later is needed",
                                 $sym.to_string_lossy()
                             ));
                         }
@@ -104,35 +227,55 @@ sdl_fns! {
 pub struct DlSdl {
     fns: Fns,
     open: BTreeMap<u32, Gamepad>,
+    /// Which SDL3 this is, for `op::INIT` ([`Sdl::origin`]).
+    origin: String,
 }
 
 // SAFETY: SDL's gamepad functions may be called from any thread; the library calls them under
 // its own mutex only, so a `DlSdl` is never used by two threads at once.
 unsafe impl Send for DlSdl {}
 
-impl DlSdl {
-    /// Opens `libSDL3.so.0` and resolves `Fns`. `Err` says what is missing.
-    pub fn load() -> Result<DlSdl, String> {
-        // SAFETY: a NUL-terminated soname; RTLD_LOCAL keeps SDL's symbols out of Wine's way.
-        let handle = unsafe { libc::dlopen(SONAME.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-        if handle.is_null() {
-            // SAFETY: dlerror returns a message for the failed dlopen, or null.
-            let why = unsafe { libc::dlerror() };
-            let why = if why.is_null() {
-                "not found".to_owned()
-            } else {
-                // SAFETY: a NUL-terminated message owned by libdl.
-                unsafe { CStr::from_ptr(why) }
-                    .to_string_lossy()
-                    .into_owned()
-            };
-            return Err(format!("SDL3 not found ({why})"));
+/// `dlopen`s `path` and resolves `Fns`; a handle without every function is closed again.
+fn open_sdl(path: &Path) -> Result<Fns, String> {
+    let name = CString::new(path.as_os_str().as_bytes()).map_err(|_| "NUL in path".to_owned())?;
+    // SAFETY: a NUL-terminated name; RTLD_LOCAL keeps SDL's symbols out of Wine's way.
+    let handle = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+    if handle.is_null() {
+        // SAFETY: dlerror returns a message for the failed dlopen, or null.
+        let why = unsafe { libc::dlerror() };
+        return Err(if why.is_null() {
+            "not found".to_owned()
+        } else {
+            // SAFETY: a NUL-terminated message owned by libdl.
+            unsafe { CStr::from_ptr(why) }
+                .to_string_lossy()
+                .into_owned()
+        });
+    }
+    // SAFETY: a live handle of a library named SDL3; checked symbol by symbol.
+    match unsafe { Fns::resolve(handle) } {
+        Ok(fns) => Ok(fns),
+        Err(why) => {
+            // SAFETY: nothing from this handle is kept.
+            unsafe { libc::dlclose(handle) };
+            Err(why)
         }
-        // SAFETY: a live SDL3 handle; never closed (module docs).
-        let fns = unsafe { Fns::resolve(handle) }?;
+    }
+}
+
+impl DlSdl {
+    /// Loads the first SDL3 of [`candidates`] that has every function in `Fns`. `Err` names
+    /// every attempt.
+    pub fn load() -> Result<DlSdl, String> {
+        let env = std::env::var_os(SDL3_VAR);
+        let candidates = candidates(env.as_deref(), &this_lib_dirs(), Path::is_file);
+        let (fns, origin, path) = load_first(&candidates, open_sdl)?;
+        // The file the dynamic linker picked (for the system search), else the path tried.
+        let file = file_of(fns.init as *const c_void).unwrap_or(path);
         Ok(DlSdl {
             fns,
             open: BTreeMap::new(),
+            origin: format!("{}: {}", origin.as_str(), file.display()),
         })
     }
 
@@ -165,6 +308,10 @@ impl DlSdl {
 }
 
 impl Sdl for DlSdl {
+    fn origin(&self) -> String {
+        self.origin.clone()
+    }
+
     fn set_hint(&mut self, name: &str, value: &str) {
         let (Ok(name), Ok(value)) = (CString::new(name), CString::new(value)) else {
             return;
@@ -303,9 +450,91 @@ impl Sdl for DlSdl {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn the_event_buffer_is_an_sdl_event() {
-        assert_eq!(size_of::<super::RawEvent>(), 128);
-        assert_eq!(align_of::<super::RawEvent>(), 8);
+        assert_eq!(size_of::<RawEvent>(), 128);
+        assert_eq!(align_of::<RawEvent>(), 8);
+    }
+
+    /// INVARIANT (#296) P7: `BOXON_SDL3_LIB`, then a copy bundled next to the library (as loaded,
+    /// then canonical), then the system's; a directory without a copy is skipped.
+    #[test]
+    fn sdl3_is_searched_explicit_then_bundled_then_system() {
+        let dirs = lib_dirs(
+            Path::new("/opt/boxon/wine/x86_64-unix/boxon_input.so"),
+            Some(Path::new("/opt/boxon/libboxon_input_unix.so")),
+        );
+        assert_eq!(
+            dirs,
+            [
+                PathBuf::from("/opt/boxon/wine/x86_64-unix"),
+                PathBuf::from("/opt/boxon")
+            ]
+        );
+        let bundled = |p: &Path| p == Path::new("/opt/boxon/libSDL3.so.0");
+        let env = OsStr::new("/home/me/sdl/libSDL3.so.0");
+        assert_eq!(
+            candidates(Some(env), &dirs, bundled),
+            [
+                (Origin::Env, PathBuf::from("/home/me/sdl/libSDL3.so.0")),
+                (Origin::Bundled, PathBuf::from("/opt/boxon/libSDL3.so.0")),
+                (Origin::System, PathBuf::from("libSDL3.so.0")),
+            ]
+        );
+        // No variable (or an empty one) and nothing bundled: the system's only.
+        for env in [None, Some(OsStr::new(""))] {
+            assert_eq!(
+                candidates(env, &dirs, |_| false),
+                [(Origin::System, PathBuf::from("libSDL3.so.0"))]
+            );
+        }
+        // Loaded by its real path: one directory, one bundled candidate.
+        let real = Path::new("/opt/boxon/libboxon_input_unix.so");
+        let dirs = lib_dirs(real, Some(real));
+        assert_eq!(dirs, [PathBuf::from("/opt/boxon")]);
+        assert_eq!(candidates(None, &dirs, bundled).len(), 2);
+        // A bare name has no directory to look in (never the working directory).
+        assert!(lib_dirs(Path::new("libboxon_input_unix.so"), None).is_empty());
+    }
+
+    #[test]
+    fn the_first_sdl3_that_loads_wins_and_failures_say_why() {
+        let list = candidates(
+            Some(OsStr::new("/bad/libSDL3.so.0")),
+            &[PathBuf::from("/opt/boxon")],
+            |_| true,
+        );
+        let mut tried = Vec::new();
+        let (loaded, origin, path) = load_first(&list, |p| {
+            tried.push(p.to_path_buf());
+            if p.starts_with("/bad") {
+                Err("cannot open".to_owned())
+            } else {
+                Ok(7)
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            (loaded, origin, path.as_path()),
+            (7, Origin::Bundled, Path::new("/opt/boxon/libSDL3.so.0"))
+        );
+        assert_eq!(tried.len(), 2, "the system's is not tried once one loaded");
+
+        let none = load_first(&list, |_| Err::<(), _>("no".to_owned())).unwrap_err();
+        assert_eq!(
+            none,
+            "SDL3 not found (BOXON_SDL3_LIB /bad/libSDL3.so.0: no; \
+             bundled /opt/boxon/libSDL3.so.0: no; system libSDL3.so.0: no)"
+        );
+    }
+
+    /// `dladdr` names this code's file (the test binary here; the `.so` in a run).
+    #[test]
+    fn this_library_finds_its_own_directory() {
+        let dirs = this_lib_dirs();
+        assert!(!dirs.is_empty());
+        assert!(dirs.iter().all(|d| d.is_absolute()), "{dirs:?}");
     }
 }

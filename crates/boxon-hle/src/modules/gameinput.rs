@@ -1710,8 +1710,13 @@ mod host {
             if sdl_pads::readers(sdl_pads::backend()).sdl {
                 // INVARIANT (#222, #296): rumble follows the device that
                 // plays the slot, here the SDL3 pad; never XInput as well.
-                let out = sdl_pads::pads().and_then(|p| p.output(slot));
-                dispatch_rumble(motors, out, Haptics::from_env());
+                // INVARIANT (#296): an Xbox pad without trigger motors on
+                // this connection gets the trigger cues in its grips.
+                let pads = sdl_pads::pads();
+                let out = pads.and_then(|p| p.output(slot));
+                let haptics =
+                    pads.map_or_else(Haptics::from_env, |p| p.haptics(slot, Haptics::from_env()));
+                dispatch_rumble(motors, out, haptics);
                 return;
             }
             let set_xinput = |low, high| {

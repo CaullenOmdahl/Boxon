@@ -23,8 +23,10 @@
 //! Threading: values only.
 
 /// Bumped on any change to a struct, an op or a constant's meaning (2: [`op::EFFECT`] reports
-/// [`ST_REFUSED`] when SDL refuses the packet).
-pub const ABI_VERSION: u32 = 2;
+/// [`ST_REFUSED`] when SDL refuses the packet; 3: [`op::QUIET`] leaves a stop request when the
+/// library is busy and [`op::SHUTDOWN`] waits a bounded time, and [`Init::sdl_from`] says which
+/// SDL3 loaded).
+pub const ABI_VERSION: u32 = 3;
 /// `BXIN`, little endian.
 pub const MAGIC: u32 = u32::from_le_bytes(*b"BXIN");
 
@@ -34,6 +36,8 @@ pub const MAX_PADS: usize = 8;
 pub const NAME_LEN: usize = 64;
 /// Bytes of an error message, NUL padded.
 pub const ERROR_LEN: usize = 128;
+/// Bytes of a library path, NUL padded.
+pub const PATH_LEN: usize = 256;
 /// Largest effect packet ([`Effect`]); a DualSense effect block is 47 bytes.
 pub const EFFECT_LEN: usize = 64;
 
@@ -49,9 +53,14 @@ pub mod op {
     pub const OUTPUT: u32 = 3;
     /// A raw effect packet for one pad (`SDL_SendGamepadEffect`, [`Effect`](super::Effect)).
     pub const EFFECT: u32 = 4;
-    /// Stops every motor, closes the pads and quits SDL; later calls report [`ST_NOT_READY`](super::ST_NOT_READY).
+    /// Stops every motor, turns the lights off, closes the pads and quits SDL; later calls
+    /// report [`ST_NOT_READY`](super::ST_NOT_READY). Waits a bounded time for the library's lock:
+    /// when it is still held, the call leaves a stop request (as [`QUIET`]) and reports
+    /// [`ST_BUSY`](super::ST_BUSY).
     pub const SHUTDOWN: u32 = 5;
-    /// Stops every motor now without waiting for a lock (a crash or a panic); not final.
+    /// Stops every motor now without waiting for a lock (a crash or a panic); not final. When the
+    /// library is busy it leaves a stop request that the call holding the lock carries out
+    /// before it returns (or the next call does), and reports [`ST_BUSY`](super::ST_BUSY).
     pub const QUIET: u32 = 6;
     /// Entries in the library's call table. Wine does not bounds-check a call code.
     pub const COUNT: u32 = 7;
@@ -70,7 +79,8 @@ pub const ST_OK: i32 = 0;
 pub const ST_VERSION: i32 = 1;
 /// [`op::INIT`] has not succeeded, or [`op::SHUTDOWN`] ran.
 pub const ST_NOT_READY: i32 = 2;
-/// `libSDL3.so.0` is missing or lacks a function the library calls.
+/// No SDL3 loads (`BOXON_SDL3_LIB`, the bundled copy, the system's), or it lacks a function the
+/// library calls ([`Init::error`] names every attempt).
 pub const ST_NO_SDL: i32 = 3;
 /// `SDL_Init` failed ([`Init::error`] says why).
 pub const ST_SDL_FAILED: i32 = 4;
@@ -78,7 +88,8 @@ pub const ST_SDL_FAILED: i32 = 4;
 pub const ST_NO_DEVICE: i32 = 5;
 /// An effect longer than [`EFFECT_LEN`].
 pub const ST_BAD_ARGS: i32 = 6;
-/// [`op::QUIET`] found the library busy and did nothing.
+/// [`op::QUIET`] (or [`op::SHUTDOWN`], after its bounded wait) found the library busy: it left a
+/// stop request for the call holding the lock instead of waiting.
 pub const ST_BUSY: i32 = 7;
 /// The library panicked inside the call; the call did nothing.
 pub const ST_PANIC: i32 = 8;
@@ -243,6 +254,9 @@ pub struct Init {
     pub mappings_failed: u32,
     /// Out: why it failed (NUL padded UTF-8), on [`ST_NO_SDL`] / [`ST_SDL_FAILED`].
     pub error: [u8; ERROR_LEN],
+    /// Out: which SDL3 loaded and its file (`BOXON_SDL3_LIB`, `bundled` next to the library, or
+    /// `system`), NUL padded UTF-8, on [`ST_OK`].
+    pub sdl_from: [u8; PATH_LEN],
 }
 
 /// One open pad, as [`op::POLL`] reports it.
@@ -322,7 +336,7 @@ pub struct Bare {
 const _: () = {
     assert!(size_of::<Header>() == 16);
     assert!(size_of::<Hello>() == 16 + 8);
-    assert!(size_of::<Init>() == 16 + 8 + 4 * 4 + ERROR_LEN);
+    assert!(size_of::<Init>() == 16 + 8 + 4 * 4 + ERROR_LEN + PATH_LEN);
     assert!(size_of::<PadRecord>() == 4 + 2 + 2 + 4 + 12 + 4 + 1 + 1 + 2 + NAME_LEN);
     assert!(size_of::<Poll>() == 16 + 8 + MAX_PADS * size_of::<PadRecord>());
     assert!(size_of::<Output>() == 16 + 4 + 4 + 8 + 3 + 1 + 4);
@@ -410,6 +424,7 @@ impl Init {
             mappings_added: 0,
             mappings_failed: 0,
             error: [0; ERROR_LEN],
+            sdl_from: [0; PATH_LEN],
         }
     }
 }
