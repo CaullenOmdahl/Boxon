@@ -468,6 +468,34 @@ pub fn allowed_cpus() -> Vec<usize> {
     Vec::new()
 }
 
+/// The CPU list on the `Cpus_allowed_list:` line of a `/proc/<pid>/status` text.
+pub fn parse_status_allowed(text: &str) -> Option<Vec<usize>> {
+    let line = text
+        .lines()
+        .find_map(|l| l.strip_prefix("Cpus_allowed_list:"))?;
+    parse_cpu_list(line.trim())
+}
+
+/// The CPUs the *process* may run on: the thread-group leader's mask (`/proc/self/status`), which
+/// a title thread's own affinity call does not narrow; the calling thread's mask when that cannot
+/// be read.
+///
+/// INVARIANT (#268): the plan's baseline is this, never the mask of whichever thread builds the plan
+/// first. `vkback-live` is created lazily from a title thread that carries the title's own mask
+/// (`0-13` on a 5900X under a Series profile), which cut the placed domain to its first six
+/// logical CPUs (`6-11`, no SMT siblings) and packed every `vkback-*` thread onto them (U18).
+pub fn process_allowed_cpus() -> Vec<usize> {
+    #[cfg(target_os = "linux")]
+    if let Some(cpus) = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|t| parse_status_allowed(&t))
+        .filter(|c| !c.is_empty())
+    {
+        return cpus;
+    }
+    allowed_cpus()
+}
+
 /// Sets the calling thread's affinity to `cpus` (Linux `sched_setaffinity`).
 ///
 /// # Errors
@@ -498,8 +526,8 @@ pub fn apply(cpus: &[usize]) -> std::io::Result<()> {
 
 /// This host's plan, made once from the environment, `sysfs` and the process's allowed CPUs.
 ///
-/// The first call must come from a thread this crate has not placed: it captures the baseline from
-/// the calling thread's mask. It always does, because [`pin`] goes through here before it places.
+/// The baseline is the process's allowed CPUs ([`process_allowed_cpus`]), not the calling thread's mask,
+/// so the first caller may be any thread, a title thread with a narrower mask included.
 pub fn host() -> &'static Plan {
     static PLAN: OnceLock<Plan> = OnceLock::new();
     PLAN.get_or_init(|| {
@@ -508,7 +536,7 @@ pub fn host() -> &'static Plan {
         } else {
             Vec::new()
         };
-        plan(&Config::from_env(), &domains, &allowed_cpus())
+        plan(&Config::from_env(), &domains, &process_allowed_cpus())
     })
 }
 
@@ -817,6 +845,31 @@ mod tests {
             line.contains("L3 domains 2 [0-5,12-17 | 6-11,18-23]"),
             "{line}"
         );
+    }
+
+    #[test]
+    fn the_status_line_gives_the_process_mask_not_a_threads_268() {
+        let status =
+            "Name:\tmain\nCpus_allowed:\tffffff\nCpus_allowed_list:\t0-23\nMems_allowed:\t1\n";
+        assert_eq!(parse_status_allowed(status), Some((0..24).collect()));
+        assert_eq!(parse_status_allowed("Name:\tx\n"), None);
+        // With the process mask as the baseline, domain 1 keeps its SMT siblings (`6-11,18-23`),
+        // where a title thread's `0-13` left only `6-11`.
+        let p = plan(
+            &cfg("auto", ""),
+            &two_ccd(),
+            &parse_status_allowed(status).unwrap(),
+        );
+        assert!(
+            p.describe()
+                .contains("placing offload+renderer on cpus 6-11,18-23")
+        );
+        let narrow = plan(
+            &cfg("auto", ""),
+            &two_ccd(),
+            &parse_cpu_list("0-13").unwrap(),
+        );
+        assert!(narrow.describe().contains("cpus 6-11 "));
     }
 
     #[cfg(target_os = "linux")]
