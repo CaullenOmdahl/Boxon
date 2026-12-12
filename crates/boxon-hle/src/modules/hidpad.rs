@@ -14,8 +14,9 @@
 //!
 //! Devices: a scanner (`hidpad-scan`) enumerates HID interfaces every two
 //! seconds. It skips XInput interfaces (`IG_` in the path) and any HID pad
-//! whose vendor and product an XInput interface also has (Wine and some
-//! drivers expose one pad both ways: XInput keeps it). It skips families
+//! whose vendor and product an XInput interface or an XInput slot also has
+//! (`host::xinput_ids`; Wine and some drivers expose one pad both ways:
+//! XInput keeps it). It skips families
 //! XInput or Steam Input own ([`Family::read_over_hid`]), pads Steam Input
 //! presents as its virtual pad (`SDL_GAMECONTROLLER_IGNORE_DEVICES`,
 //! [`SteamIgnore`]), devices whose top collection is not a joystick, gamepad
@@ -472,6 +473,13 @@ fn scan() {
         }
     }
     with_registry(|r| r.xinput_ids = xinput_ids.clone());
+    if !candidates.is_empty() {
+        // INVARIANT (#284): the slots' own ids too, as the launcher's
+        // detector decides (`host::xinput_ids`): a pad XInput plays without
+        // an `IG_` interface is not also read over HID. Asked only when a new
+        // interface is probed (an empty slot is slow to ask).
+        xinput_ids = host::xinput_ids(&xinput_ids, &xinput_records());
+    }
     for path in candidates {
         let Some(found) = probe(&path) else { continue };
         let family = Family::resolve(found.vendor, found.product, &found.name);

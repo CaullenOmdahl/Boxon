@@ -8,6 +8,8 @@
 //! (`boxon-gui` `controllers`) all decide with the functions here, so they
 //! agree, and the decisions are unit-tested on every host.
 //!
+//! * [`xinput_ids`]: the ids XInput has (`IG_` interfaces and the slots'
+//!   own), by which a HID twin of an XInput pad is skipped.
 //! * [`xinput_slot_family`]: the family of the pad in an XInput slot, from
 //!   its own ids (`XInputGetCapabilitiesEx`) or, when those are unknown, from
 //!   the XInput (`IG_`) HID interfaces when they all agree.
@@ -64,6 +66,20 @@ pub struct XInputRecord {
     pub ids: Option<(u16, u16)>,
     /// `XINPUT_CAPS_WIRELESS`.
     pub wireless: bool,
+}
+
+/// The vendor and product ids XInput has, which `boxon-hle`
+/// `pad_map::hid_skip` drops HID twins by: those of the XInput (`IG_`) HID
+/// interfaces, then the slots' own ([`XInputRecord::ids`]).
+///
+/// INVARIANT (#284): the HLE's HID scan and the launcher's Windows detector
+/// both build the list here, so a pad XInput plays without an `IG_`
+/// interface (the slot's own ids only) is neither read over HID as a second
+/// slot nor hidden by the launcher while the run reads it twice.
+pub fn xinput_ids(ig_ids: &[(u16, u16)], slots: &[XInputRecord]) -> Vec<(u16, u16)> {
+    let mut ids = ig_ids.to_vec();
+    ids.extend(slots.iter().filter_map(|s| s.ids));
+    ids
 }
 
 /// Steam Input's virtual XInput pad (`28de:11ff`): it stands for a physical
@@ -188,6 +204,25 @@ mod tests {
             Family::XInput
         );
         assert_eq!(xinput_slot_family(None, &[]), Family::XInput);
+    }
+
+    /// A pad XInput plays with no `IG_` interface (the slot's own ids only)
+    /// is still an XInput twin; slots without ids add nothing.
+    #[test]
+    fn xinput_ids_take_ig_interfaces_and_the_slots_own_ids() {
+        let slot = |slot, ids| XInputRecord {
+            slot,
+            ids,
+            wireless: false,
+        };
+        assert_eq!(
+            xinput_ids(
+                &[(0x045e, 0x0b12)],
+                &[slot(0, Some((0x2dc8, 0x3106))), slot(1, None)]
+            ),
+            [(0x045e, 0x0b12), (0x2dc8, 0x3106)]
+        );
+        assert_eq!(xinput_ids(&[], &[]), []);
     }
 
     #[test]
