@@ -1,7 +1,7 @@
-//! Sparse reads of `memory.bin` (`VICMEM02`/`VICMEM01`, see
-//! `boxrec::memfile`): the headers are walked (and the stored bytes skipped
-//! by seeking) to collect the snapshot's ranges, and only blocks that
-//! overlap a wanted address are decompressed. Never a full restore.
+//! Sparse reads of `memory.bin` (magics `BOXMEM03`, and the older `02` and `01`, all decided by
+//! `boxrec::memfile::records_body`; format see `boxrec::memfile`): the headers are walked (and the
+//! stored bytes skipped by seeking) to collect the snapshot's ranges, and only blocks that overlap
+//! a wanted address are decompressed. Never a full restore.
 
 use boxrec::restore::RangeSet;
 use std::collections::HashMap;
@@ -93,11 +93,10 @@ pub fn walk(path: &Path, mem: &mut SparseMemory) -> io::Result<SnapshotInfo> {
     let mut side = File::open(path)?;
     let mut magic = [0u8; 8];
     f.read_exact(&mut magic)?;
-    let v2 = match &magic {
-        b"VICMEM02" => true,
-        b"VICMEM01" => false,
-        _ => return Err(io::Error::other("not a Boxon memory snapshot")),
-    };
+    // INVARIANT (#267): the magics are `boxrec::memfile`'s (`03` read and written, `02` read, `01`
+    // read); one decision for both readers of `memory.bin`.
+    let v2 = boxrec::memfile::records_body(&magic)
+        .ok_or_else(|| io::Error::other("not a Boxon memory snapshot"))?;
     let mut info = SnapshotInfo::default();
     let mut index: HashMap<u64, (u64, u32, u32)> = HashMap::new();
     let mut pos = 8u64;
@@ -177,4 +176,86 @@ pub fn walk(path: &Path, mem: &mut SparseMemory) -> io::Result<SnapshotInfo> {
         }
     }
     Ok(info)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A temp file removed on drop.
+    struct Tmp(std::path::PathBuf);
+    impl Tmp {
+        fn with(name: &str, bytes: &[u8]) -> Tmp {
+            let p = std::env::temp_dir()
+                .join(format!("frame-snapshot-test-{}-{name}", std::process::id()));
+            std::fs::write(&p, bytes).unwrap();
+            Tmp(p)
+        }
+    }
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// The pre-rename magics as bytes, with the given version digits.
+    fn old_magic(version: &[u8; 2]) -> [u8; 8] {
+        let mut m = [0x56, 0x49, 0x43, 0x4D, 0x45, 0x4D, 0, 0];
+        m[6..].copy_from_slice(version);
+        m
+    }
+
+    /// Records body of `03` / `02`: one plain data record at `0x1000`.
+    fn records() -> Vec<u8> {
+        let mut b = vec![1u8];
+        b.extend_from_slice(&0x1000u64.to_le_bytes());
+        b.extend_from_slice(&4u32.to_le_bytes());
+        b.extend_from_slice(&4u32.to_le_bytes());
+        b.extend_from_slice(b"ABCD");
+        b
+    }
+
+    /// Body of `01`: addr, len, plain bytes.
+    fn plain() -> Vec<u8> {
+        let mut b = 0x1000u64.to_le_bytes().to_vec();
+        b.extend_from_slice(&4u32.to_le_bytes());
+        b.extend_from_slice(b"ABCD");
+        b
+    }
+
+    /// Walks a file of `magic` + `body` wanting the page at `0x1000`: the bytes read back, and the
+    /// walk's block count.
+    fn walk_file(name: &str, magic: &[u8; 8], body: &[u8]) -> io::Result<([u8; 4], u64)> {
+        let mut bytes = magic.to_vec();
+        bytes.extend_from_slice(body);
+        let tmp = Tmp::with(name, &bytes);
+        let mut mem = SparseMemory::default();
+        mem.want(0x1000, 4);
+        let info = walk(&tmp.0, &mut mem)?;
+        let mut out = [0u8; 4];
+        assert!(mem.read(0x1000, &mut out));
+        Ok((out, info.blocks))
+    }
+
+    #[test]
+    fn walk_reads_v03_v02_and_v01_the_same() {
+        let v3 = walk_file("v3", boxrec::memfile::MAGIC, &records()).unwrap();
+        let v2 = walk_file("v2", &old_magic(b"02"), &records()).unwrap();
+        let v1 = walk_file("v1", &old_magic(b"01"), &plain()).unwrap();
+        assert_eq!(v3, (*b"ABCD", 1));
+        assert_eq!(v2, v3);
+        assert_eq!(v1, v3);
+    }
+
+    #[test]
+    fn walk_refuses_unknown_magics() {
+        for (name, magic) in [
+            ("x4", *b"BOXMEM04"),
+            ("x0", [0u8; 8]),
+            ("xnew2", *b"BOXMEM02"),
+        ] {
+            let err = walk_file(name, &magic, &records()).unwrap_err();
+            assert_eq!(err.to_string(), "not a Boxon memory snapshot", "{name}");
+        }
+    }
 }

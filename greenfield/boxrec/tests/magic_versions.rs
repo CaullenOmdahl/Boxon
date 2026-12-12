@@ -1,7 +1,8 @@
-//! `events.bin` magic versions through the tools (`#267`): `boxrec-stat` and `boxrec-restore`
-//! read a synthetic `03` capture and a synthetic `02` one (same body, pre-rename magic built from
-//! bytes) and give the same report; `01` and unknown magics are refused. Offline: the folders are
-//! built here from bytes (no real capture data), in the temp directory.
+//! `events.bin` and `memory.bin` magic versions through the tools (`#267`): `boxrec-stat` and
+//! `boxrec-restore` read a synthetic `03` capture and a synthetic `02` one (same body, pre-rename
+//! magic built from bytes) and give the same report; `01` and unknown magics are refused. The same
+//! for `memory.bin` (`BOXMEM03`, `02`, `01`). Offline: the folders are built here from bytes (no
+//! real capture data), in the temp directory.
 
 use boxrec::event;
 use boxrec::restore::{Counting, restore};
@@ -46,7 +47,7 @@ fn folder(name: &str, magic: &[u8; 8]) -> Folder {
         events.extend_from_slice(payload);
     }
     std::fs::write(dir.join("events.bin"), events).unwrap();
-    std::fs::write(dir.join("memory.bin"), b"VICMEM02").unwrap();
+    std::fs::write(dir.join("memory.bin"), boxrec::memfile::MAGIC).unwrap();
     std::fs::write(dir.join("regions.txt"), "").unwrap();
     Folder(dir)
 }
@@ -172,5 +173,89 @@ fn shaders_binary_reads_both_versions_and_refuses_v01() {
             String::from_utf8_lossy(&out.stderr)
         );
         assert_eq!(out_dir.join("index.tsv").exists(), ok, "{name}");
+    }
+}
+
+/// The pre-rename `memory.bin` magic as bytes, with the given version digits.
+fn old_memory_magic(version: &[u8; 2]) -> [u8; 8] {
+    let mut m = [0x56, 0x49, 0x43, 0x4D, 0x45, 0x4D, 0, 0];
+    m[6..].copy_from_slice(version);
+    m
+}
+
+/// `memory.bin` of `03` / `02`: one plain data record (`4` bytes at `0x1000`).
+fn memory_records() -> Vec<u8> {
+    let mut b = vec![1u8];
+    b.extend_from_slice(&0x1000u64.to_le_bytes());
+    b.extend_from_slice(&4u32.to_le_bytes());
+    b.extend_from_slice(&4u32.to_le_bytes());
+    b.extend_from_slice(b"ABCD");
+    b
+}
+
+/// `memory.bin` of `01`: addr, len, plain bytes.
+fn memory_plain() -> Vec<u8> {
+    let mut b = 0x1000u64.to_le_bytes().to_vec();
+    b.extend_from_slice(&4u32.to_le_bytes());
+    b.extend_from_slice(b"ABCD");
+    b
+}
+
+fn with_memory(name: &str, magic: &[u8; 8], body: &[u8]) -> Folder {
+    let f = folder(name, event::MAGIC);
+    let mut bytes = magic.to_vec();
+    bytes.extend_from_slice(body);
+    std::fs::write(f.0.join("memory.bin"), bytes).unwrap();
+    f
+}
+
+/// INVARIANT (#267): a `memory.bin` of the new `BOXMEM03` magic, of the pre-rename `02` (same
+/// body) and of `01` (plain body) restore the same snapshot; any other magic is refused.
+#[test]
+fn restore_reads_memory_bin_v03_v02_and_v01_and_refuses_the_rest() {
+    for (name, magic, body) in [
+        ("mem3", *boxrec::memfile::MAGIC, memory_records()),
+        ("mem2", old_memory_magic(b"02"), memory_records()),
+        ("mem1", old_memory_magic(b"01"), memory_plain()),
+    ] {
+        let f = with_memory(name, &magic, &body);
+        let r = restore(&f.0, &mut Counting::default(), None).unwrap();
+        assert_eq!(
+            (r.snapshot_blocks, r.snapshot_bytes, r.write_failures),
+            (1, 4, 0),
+            "{name}"
+        );
+    }
+    for (name, magic) in [
+        ("memx4", *b"BOXMEM04"),
+        ("memx0", [0u8; 8]),
+        ("memxnew2", *b"BOXMEM02"),
+        ("memxhost", *b"BOXHST03"),
+    ] {
+        let f = with_memory(name, &magic, &memory_records());
+        let err = restore(&f.0, &mut Counting::default(), None).unwrap_err();
+        assert_eq!(err.to_string(), "not a Boxon memory snapshot", "{name}");
+    }
+}
+
+#[test]
+fn restore_binary_reads_memory_bin_of_both_magics() {
+    let bin = env!("CARGO_BIN_EXE_boxrec-restore");
+    for (name, magic) in [
+        ("membin3", *boxrec::memfile::MAGIC),
+        ("membin2", old_memory_magic(b"02")),
+    ] {
+        let f = with_memory(name, &magic, &memory_records());
+        let out = run(bin, &f, &["--dry"]);
+        assert!(
+            out.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("snapshot (memory.bin): 1 blocks"),
+            "{name}: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
     }
 }

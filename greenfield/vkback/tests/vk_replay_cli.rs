@@ -139,7 +139,13 @@ fn dry_run(version: &str, magic: &[u8]) {
         events.extend_from_slice(payload);
     }
     fs::write(capture.join("events.bin"), events).unwrap();
-    fs::write(capture.join("memory.bin"), b"VICMEM02").unwrap();
+    // A `03` capture carries `BOXMEM03`; a `02` one the pre-rename `memory.bin` magic (as bytes).
+    let memory_magic: &[u8] = if version == "v02" {
+        &[0x56, 0x49, 0x43, 0x4D, 0x45, 0x4D, 0x30, 0x32]
+    } else {
+        b"BOXMEM03"
+    };
+    fs::write(capture.join("memory.bin"), memory_magic).unwrap();
     fs::write(capture.join("views.bin"), [0; 12]).unwrap();
     fs::write(capture.join("regions.txt"), "").unwrap();
 
@@ -176,7 +182,7 @@ fn unsupported_capture_magics_are_refused() {
         let dir = missing_path(&format!("refused-{name}"));
         fs::create_dir(&dir).unwrap();
         fs::write(dir.join("events.bin"), &magic).unwrap();
-        fs::write(dir.join("memory.bin"), b"VICMEM02").unwrap();
+        fs::write(dir.join("memory.bin"), b"BOXMEM03").unwrap();
         fs::write(dir.join("views.bin"), [0; 12]).unwrap();
         fs::write(dir.join("regions.txt"), "").unwrap();
         let output = Command::new(replay_bin())

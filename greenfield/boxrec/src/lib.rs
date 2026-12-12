@@ -5,7 +5,7 @@
 //! (`<capture checkout>`, `capture/step1-probes`):
 //! - `event`: `crates/boxon-gpu-vk/src/record.rs` (kinds, entries, framing,
 //!   `each_event`),
-//! - `memfile`: `snapshot.rs` (`memory.bin`, `VICMEM01/02`),
+//! - `memfile`: `snapshot.rs` (`memory.bin`, magic `BOXMEM03`, `02` and `01` still read),
 //! - `regions`: `probe.rs` (`regions.txt`),
 //! - `pipeline`: `replay.rs` (`CreatePipeline` argument layout).
 //!
