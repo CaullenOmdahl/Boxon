@@ -38,7 +38,6 @@ function inferOverlayProfileMode(cfg) {
   // Medium trigger haptics and the dynamic lightbar are the console's own (#222).
   const controllerNative =
     (cfg.trigger_haptics || "medium") === "medium" && (cfg.controller_lightbar || "dynamic") === "dynamic";
-  const xdspReverb = cfg.xdsp_reverb ?? true;
   const presentFilter = cfg.present_filter || "scale";
   const autoScale = cfg.render_scale_auto ?? false;
   const scale = Number(cfg.render_scale ?? 1.0);
@@ -58,7 +57,6 @@ function inferOverlayProfileMode(cfg) {
     rt &&
     quadFades &&
     controllerNative &&
-    xdspReverb &&
     presentFilter === "scale" &&
     fpsNative &&
     present === "mailbox" &&
@@ -601,8 +599,6 @@ function renderProfiles() {
   const shownQuadFades = cfg.quad_sample_fades ?? true;
   const shownTriggerHaptics = cfg.trigger_haptics || "medium";
   const shownLightbar = cfg.controller_lightbar || "dynamic";
-  // PortWatch runs the console's convolution reverb (#219); Bypass is a Custom choice.
-  const shownXdsp = isPw ? true : (cfg.xdsp_reverb ?? true);
   const shownFpsNative = isPw ? false : Boolean(cfg.fps_title_native ?? false);
   const shownFps = isPw ? 0 : Number(cfg.fps_limit ?? 60);
   const modeLock = isPw ? lockBadge("PortWatch") : isDiag ? lockBadge("Diagnostic") : "";
@@ -745,12 +741,6 @@ function renderProfiles() {
                  ]
                    .map(([val, lbl]) => `<button class="seg-btn ${shownLightbar === val ? "active" : ""}" data-ov-lightbar="${val}" type="button">${lbl}</button>`)
                    .join("")}
-               </div>
-
-               <div class="form-label">Hardware Convolution Reverb (XDsp) ${pwLock} ${hintTip("The console's audio DSP convolution reverb: the wet returns of rooms, interiors and tunnels, computed on the CPU block by block (BOXON_XDSP). On is console native and what the Series S / Series X profiles lock; Bypass (Dry) outputs silent reverb returns to A/B the acoustics or shed DSP load on low-core-count CPUs. Applies at launch.")}</div>
-               <div class="segmented">
-                 <button class="seg-btn ${shownXdsp ? "active" : ""}" data-ov-xdsp="on" type="button" ${isPw ? "disabled" : ""}>On (Console Native)</button>
-                 <button class="seg-btn ${!shownXdsp ? "active" : ""}" data-ov-xdsp="bypass" type="button" ${isPw ? "disabled" : ""}>Bypass (Dry)</button>
                </div>
 
                <div class="form-label">Shadow / probe scale ${hintTip("Scales shadow and lighting probe cost on lower-tier GPUs.")}</div>
@@ -1682,8 +1672,8 @@ function bindViewHandlers(root) {
 
   // Overlay & Profiles
   const LOCKED_PROFILES = {
-    "series-s": { label: "Series S", console_profile: "series-s", output_resolution: "1920x1080", render_scale_auto: false, render_scale: 0.67, rt_enabled: true, quad_sample_fades: true, trigger_haptics: "medium", controller_lightbar: "dynamic", xdsp_reverb: true, present_filter: "scale", present_mode: "mailbox", shadow_scale: "native", mip_drop: 0, streaming_budget_mb: 0, sharpen: 0, aniso: "off", upscaler: "auto", vrs_mode: "native" },
-    "series-x": { label: "Series X", console_profile: "series-x", output_resolution: "3840x2160", render_scale_auto: false, render_scale: 0.67, rt_enabled: true, quad_sample_fades: true, trigger_haptics: "medium", controller_lightbar: "dynamic", xdsp_reverb: true, present_filter: "scale", present_mode: "mailbox", shadow_scale: "native", mip_drop: 0, streaming_budget_mb: 0, sharpen: 0, aniso: "off", upscaler: "auto", vrs_mode: "native" },
+    "series-s": { label: "Series S", console_profile: "series-s", output_resolution: "1920x1080", render_scale_auto: false, render_scale: 0.67, rt_enabled: true, quad_sample_fades: true, trigger_haptics: "medium", controller_lightbar: "dynamic", present_filter: "scale", present_mode: "mailbox", shadow_scale: "native", mip_drop: 0, streaming_budget_mb: 0, sharpen: 0, aniso: "off", upscaler: "auto", vrs_mode: "native" },
+    "series-x": { label: "Series X", console_profile: "series-x", output_resolution: "3840x2160", render_scale_auto: false, render_scale: 0.67, rt_enabled: true, quad_sample_fades: true, trigger_haptics: "medium", controller_lightbar: "dynamic", present_filter: "scale", present_mode: "mailbox", shadow_scale: "native", mip_drop: 0, streaming_budget_mb: 0, sharpen: 0, aniso: "off", upscaler: "auto", vrs_mode: "native" },
   };
   root.querySelectorAll("[data-ov-profile-mode]").forEach((btn) => {
     btn.onclick = async () => {
@@ -1706,7 +1696,6 @@ function bindViewHandlers(root) {
       state.config.quad_sample_fades = p.quad_sample_fades;
       state.config.trigger_haptics = p.trigger_haptics;
       state.config.controller_lightbar = p.controller_lightbar;
-      state.config.xdsp_reverb = p.xdsp_reverb;
       state.config.present_filter = p.present_filter;
       state.config.present_mode = p.present_mode;
       state.config.shadow_scale = p.shadow_scale;
@@ -1830,13 +1819,6 @@ function bindViewHandlers(root) {
   });
   root.querySelectorAll("[data-ov-lightbar]").forEach((btn) => {
     btn.onclick = () => { state.config.controller_lightbar = btn.dataset.ovLightbar; render(); };
-  });
-  root.querySelectorAll("[data-ov-xdsp]").forEach((btn) => {
-    btn.onclick = () => {
-      if (btn.disabled) return;
-      state.config.xdsp_reverb = btn.dataset.ovXdsp === "on";
-      render();
-    };
   });
   root.querySelectorAll("[data-ov-rt]").forEach((btn) => {
     btn.onclick = () => { state.config.rt_enabled = btn.dataset.ovRt === "on"; render(); };
