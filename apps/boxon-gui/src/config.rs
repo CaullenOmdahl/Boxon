@@ -56,6 +56,14 @@ pub struct GlobalConfig {
     /// apply. On is the console's behaviour and what the locked Series S/X profiles require;
     /// Custom may turn it off. Written to `overlay.conf` and `VKB_QUAD_SAMPLE_FADES`.
     pub quad_sample_fades: bool,
+    /// Controller trigger haptics (#222): `strong`, `medium`, `weak` or `off`. A DualSense plays the
+    /// title's trigger levels as adaptive-trigger resistance at this strength; `off` leaves its triggers
+    /// free and folds the cues into the grip motors (and into XInput's high-frequency motor on other
+    /// pads). Medium is what the locked Series S/X profiles require. Exported as `BOXON_DS_TRIGGER_STRENGTH`.
+    pub trigger_haptics: String,
+    /// DualSense lightbar (#222): `dynamic` (the runtime's own blue), `off`, or a fixed `blue`, `red`,
+    /// `green`, `white` or `purple`. Dynamic is what the locked profiles require. Exported as `BOXON_DS_LIGHTBAR`.
+    pub controller_lightbar: String,
 }
 
 impl Default for GlobalConfig {
@@ -95,6 +103,8 @@ impl Default for GlobalConfig {
             rt_enabled: true,
             vrs_mode: "native".to_owned(),
             quad_sample_fades: true,
+            trigger_haptics: "medium".to_owned(),
+            controller_lightbar: "dynamic".to_owned(),
         }
     }
 }
@@ -123,6 +133,7 @@ impl GlobalConfig {
             &self.output_resolution,
             &self.vrs_mode,
             self.quad_sample_fades,
+            controller_native(&self.trigger_haptics, &self.controller_lightbar),
         )
     }
 }
@@ -178,6 +189,9 @@ pub struct EffectiveConfig {
     pub vrs_mode: String,
     /// Global-only (no per-title override): the 2x2 quad sample fades (#215).
     pub quad_sample_fades: bool,
+    /// Global-only (no per-title override): controller trigger haptics and lightbar (#222).
+    pub trigger_haptics: String,
+    pub controller_lightbar: String,
     pub monitor_size: Option<(u32, u32)>,
 }
 
@@ -227,6 +241,9 @@ impl EffectiveConfig {
             rt_enabled: global.rt_enabled,
             vrs_mode: normalize_vrs_mode(&global.vrs_mode).to_owned(),
             quad_sample_fades: global.quad_sample_fades,
+            trigger_haptics: normalize_trigger_haptics(&global.trigger_haptics).to_owned(),
+            controller_lightbar: normalize_controller_lightbar(&global.controller_lightbar)
+                .to_owned(),
             monitor_size: None,
         }
     }
@@ -251,6 +268,7 @@ impl EffectiveConfig {
             &self.output_resolution,
             &self.vrs_mode,
             self.quad_sample_fades,
+            controller_native(&self.trigger_haptics, &self.controller_lightbar),
         )
     }
 }
@@ -293,6 +311,38 @@ pub fn normalize_vrs_mode(raw: &str) -> &'static str {
     } else {
         "native"
     }
+}
+
+/// Returns the canonical trigger haptics id (`strong`, `medium`, `weak`, `off`) as
+/// `BOXON_DS_TRIGGER_STRENGTH` reads it; unknown values become `medium`, the console default.
+pub fn normalize_trigger_haptics(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "strong" => "strong",
+        "weak" | "low" => "weak",
+        "off" | "0" | "none" | "false" => "off",
+        _ => "medium",
+    }
+}
+
+/// Returns the canonical lightbar id (`dynamic`, `off`, `blue`, `red`, `green`, `white`, `purple`) as
+/// `BOXON_DS_LIGHTBAR` reads it; unknown values become `dynamic`.
+pub fn normalize_controller_lightbar(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" | "0" | "none" => "off",
+        "blue" => "blue",
+        "red" => "red",
+        "green" => "green",
+        "white" => "white",
+        "purple" => "purple",
+        _ => "dynamic",
+    }
+}
+
+/// Whether the controller settings are the console's own: medium trigger haptics, dynamic lightbar.
+/// A locked Series S/X profile requires it.
+pub fn controller_native(trigger_haptics: &str, controller_lightbar: &str) -> bool {
+    normalize_trigger_haptics(trigger_haptics) == "medium"
+        && normalize_controller_lightbar(controller_lightbar) == "dynamic"
 }
 
 /// Returns the canonical upscaler id (`auto`, `fsr`, `spatial`, `bilinear`); unknown values become `auto`.
@@ -418,9 +468,11 @@ pub fn locked_profile(
     output_resolution: &str,
     vrs_mode: &str,
     quad_sample_fades: bool,
+    controller_native: bool,
 ) -> Option<&'static str> {
     let native = rt_enabled
         && quad_sample_fades
+        && controller_native
         && fps_title_native
         && present_mode.trim().eq_ignore_ascii_case("mailbox")
         && shadow_scale.trim().eq_ignore_ascii_case("native")
@@ -711,6 +763,71 @@ mod tests {
         // An older config file without the key loads as on.
         let old: GlobalConfig = toml::from_str("console_profile = \"series-s\"\n").unwrap();
         assert!(old.quad_sample_fades);
+    }
+
+    /// #222: the locked Series S/X profiles carry medium trigger haptics and the dynamic lightbar;
+    /// anything else is Custom, and an older config file without the keys loads as the default.
+    #[test]
+    fn controller_haptics_default_to_the_console_and_leave_a_locked_profile_when_changed() {
+        let mut cfg = GlobalConfig {
+            console_profile: "series-x".to_owned(),
+            output_resolution: "3840x2160".to_owned(),
+            present_mode: "mailbox".to_owned(),
+            render_scale_auto: false,
+            render_scale: 0.67,
+            fps_title_native: true,
+            ..GlobalConfig::default()
+        };
+        assert_eq!(cfg.trigger_haptics, "medium");
+        assert_eq!(cfg.controller_lightbar, "dynamic");
+        assert_eq!(cfg.locked_profile(), Some("series-x"));
+        for haptics in ["strong", "weak", "off"] {
+            cfg.trigger_haptics = haptics.to_owned();
+            let eff = EffectiveConfig::resolve(&cfg, None);
+            assert_eq!(cfg.locked_profile(), None, "{haptics}");
+            assert_eq!(eff.locked_profile(), None, "{haptics}");
+        }
+        cfg.trigger_haptics = "Medium ".to_owned();
+        assert_eq!(cfg.locked_profile(), Some("series-x"), "case is ignored");
+        cfg.controller_lightbar = "red".to_owned();
+        assert_eq!(cfg.locked_profile(), None);
+        let eff = EffectiveConfig::resolve(&cfg, None);
+        assert_eq!(eff.trigger_haptics, "medium");
+        assert_eq!(eff.controller_lightbar, "red");
+
+        let toml = "console_profile = \"series-s\"\n";
+        let old: GlobalConfig = toml::from_str(toml).unwrap();
+        assert_eq!(old.trigger_haptics, "medium");
+        assert_eq!(old.controller_lightbar, "dynamic");
+    }
+
+    /// #222: what the launcher exports is what `dualsense_output` parses.
+    #[test]
+    fn controller_haptics_ids_are_the_ones_the_runtime_parses() {
+        for (raw, id) in [
+            ("strong", "strong"),
+            ("Weak", "weak"),
+            ("low", "weak"),
+            ("OFF", "off"),
+            ("none", "off"),
+            ("medium", "medium"),
+            ("bogus", "medium"),
+            ("", "medium"),
+        ] {
+            assert_eq!(normalize_trigger_haptics(raw), id, "{raw:?}");
+        }
+        for (raw, id) in [
+            ("dynamic", "dynamic"),
+            ("off", "off"),
+            ("Blue", "blue"),
+            ("red", "red"),
+            ("green", "green"),
+            ("white", "white"),
+            ("PURPLE", "purple"),
+            ("bogus", "dynamic"),
+        ] {
+            assert_eq!(normalize_controller_lightbar(raw), id, "{raw:?}");
+        }
     }
 
     #[test]

@@ -172,7 +172,7 @@ BOXON_BIN_DIR="$HOME/.cache/boxon-vulkan/bin" \
 ```
 
 - **GPU Selection:** `BOXON_GPU=pci:0000:03:00.0` or `[gpu] device` in `boxon.toml`; run `boxon config` (or `./target/release/boxon config`) to inspect detected GPUs ([docs/gpu-selection.md](docs/gpu-selection.md)).
-- **Controls & Overlay:** XInput / DualSense controllers (DualSense rumble, adaptive triggers and lightbar: `BOXON_DS_TRIGGER_STRENGTH=strong|medium|weak|off`, `BOXON_DS_LIGHTBAR=dynamic|off|blue|red|green|white|purple`, `BOXON_HAPTICS_GAIN_DB=-30..6`; Xbox impulse trigger motors are not driven yet), keyboard fallback (`WASD`/`IJKL`, `Enter`/`O`, `Alt+Enter`/`F11` fullscreen), and **`F10` / 250 ms `View + Menu` hold** (or `boxon-gui`) for frame limiter, resolution/shadow scale, `rt_enabled`, `vrs_mode` (Variable Rate Shading, `native`|`off`, disabled on GPUs without `VK_KHR_fragment_shading_rate`), and VRAM presets.
+- **Controls & Overlay:** XInput / DualSense controllers (DualSense rumble, adaptive triggers and lightbar: `BOXON_DS_TRIGGER_STRENGTH=strong|medium|weak|off`, `BOXON_DS_LIGHTBAR=dynamic|off|blue|red|green|white|purple`, `BOXON_HAPTICS_GAIN_DB=-30..6`; the launcher's Custom panel sets the first two; Xbox impulse trigger motors are not driven yet), keyboard fallback (`WASD`/`IJKL`, `Enter`/`O`, `Alt+Enter`/`F11` fullscreen), and **`F10` / 250 ms `View + Menu` hold** (or `boxon-gui`) for frame limiter, resolution/shadow scale, `rt_enabled`, `vrs_mode` (Variable Rate Shading, `native`|`off`, disabled on GPUs without `VK_KHR_fragment_shading_rate`), and VRAM presets.
 
 ## Local CI & Release Builds
 
