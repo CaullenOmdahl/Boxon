@@ -21,7 +21,7 @@
 //! left the dirty set with the failed try and waited for the next write report, which often never
 //! matched (the pool-window writes are matched by backing address, and the backing ranges were
 //! those of the last fill that worked): stale textures (audit A1).
-use crate::fx::{HashMap, HashSet};
+use crate::fx::HashMap;
 use ash::vk;
 use std::collections::BTreeSet;
 use std::sync::Mutex;
@@ -116,9 +116,14 @@ pub struct TexWatch {
     /// Sorted, merged `[start, end)` virtual descriptor-heap windows bound by the current `Execute`'s
     /// root descriptor tables so active-draw slots get priority headroom and drain first (#210).
     pub active_root_ranges: Vec<(u64, u64)>,
-    /// Paced speculative `index_slots` placed-image slot addresses queued for a future present.
-    pub paced_slots: std::collections::VecDeque<u64>,
-    pub paced_set: HashSet<u64>,
+    /// Paced speculative `index_slots` placed-image slot addresses queued for a future present, in
+    /// four fixed FIFO priority buckets drained strictly `0 -> 1 -> 2 -> 3` (#283, `PacedBucket`).
+    // INVARIANT (#283): `paced_set` records each queued slot's *current* bucket; a bucket entry is
+    // live only while `paced_set[addr] == its bucket`, so a slot re-queued at a higher priority
+    // leaves a stale lower-priority entry that `drain_paced_slots` skips. Never sort, never scan.
+    pub paced_buckets: [std::collections::VecDeque<u64>; PACED_BUCKETS],
+    /// Slot address -> index of the bucket that holds its live entry (see `paced_buckets`).
+    pub paced_set: HashMap<u64, u8>,
     pub paced_pop_frame: Option<u64>,
 }
 
@@ -167,6 +172,11 @@ pub(crate) const INDEX_TAIL_FALLBACK_MAX: u32 = 2_048;
 /// Per-present pre-`Execute` `ViewEntry` placed-image prewarm budget (#210).
 pub(crate) const PREWARM_PLACED_MAX_COUNT: u32 = 64;
 pub(crate) const PREWARM_PLACED_MAX_US: u64 = 1_500;
+/// Number of priority buckets of the paced placed-texture fill queue (#283).
+pub(crate) const PACED_BUCKETS: usize = 4;
+/// Largest estimated placed-texture size (all mips and layers) that drains in the `Normal` bucket;
+/// bigger non-active-draw textures are `Low` speculative upgrades (#283).
+pub(crate) const PACED_NORMAL_MAX_BYTES: u64 = 256 * 1024;
 /// Root-table priority window size in bytes (`128` 32-byte descriptor slots from table base).
 pub(crate) const ROOT_TABLE_PRIORITY_WINDOW: u64 = 128 * 32;
 
