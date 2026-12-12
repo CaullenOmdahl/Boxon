@@ -735,7 +735,8 @@ impl Bindings {
 
     /// Applies persisted `overrides` over the defaults. `layout` resolves the
     /// legacy label-based spellings. Never fails: what cannot be used is
-    /// dropped and reported in [`Resolved::notes`].
+    /// dropped and reported in [`Resolved::notes`], and an action left with no
+    /// usable key keeps its defaults (only an empty list means unbound).
     pub fn resolve(overrides: &Overrides, layout: Layout) -> Resolved {
         let mut bindings = Bindings::default();
         let mut notes = Vec::new();
@@ -771,6 +772,14 @@ impl Bindings {
                     }
                     Some(k) => list.push(k),
                 }
+            }
+            // INVARIANT (#274): only an explicitly empty list unbinds. A list
+            // none of whose keys could be used (a typo in
+            // `BOXON_KEY_BINDINGS`, an F-key, junk in a hand-edited file)
+            // keeps the defaults, so bad input never silently disables a
+            // button; the notes above say what was dropped.
+            if list.is_empty() && !entries.is_empty() {
+                continue;
             }
             bindings.keys[action.index()] = list;
         }
@@ -1218,5 +1227,22 @@ mod tests {
         let r = Bindings::from_env_spec("nonsense;a=zz;x=2d");
         assert_eq!(r.bindings.keys(Action::X), &[0x2D]);
         assert_eq!(r.notes.len(), 2);
+        // INVARIANT (#274): a typo never unbinds; only `a=` does.
+        assert_eq!(r.bindings.keys(Action::A), Action::A.default_keys());
+        for bad in ["a=zz", "a=3b", "a=0", "a=ffffff", "a=zz,3b"] {
+            let r = Bindings::from_env_spec(bad);
+            assert_eq!(r.bindings.keys(Action::A), &[sc::ENTER], "{bad}");
+            assert!(!r.notes.is_empty(), "{bad}");
+        }
+        assert!(
+            Bindings::from_env_spec("a=")
+                .bindings
+                .keys(Action::A)
+                .is_empty()
+        );
+        assert_eq!(
+            Bindings::from_env_spec("a=zz,39").bindings.keys(Action::A),
+            &[sc::SPACE]
+        );
     }
 }
