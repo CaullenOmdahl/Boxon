@@ -18,8 +18,9 @@ use crate::gpu::{
 };
 use crate::library::{DiscoveryReport, TitleEntry, discover_library};
 use crate::runner::{
-    LaunchController, LaunchPlan, LaunchStatus, RuntimeProbe, WarmProgress, parse_progress_line,
-    run_isolated_child_streaming,
+    LaunchController, LaunchPlan, LaunchStatus, RuntimeProbe, WarmProgress, check_x11_display,
+    ensure_live_log_dir, live_log_dir, parse_progress_line, plan_needs_host_x11,
+    proton_prefix_ready, run_isolated_child_streaming,
 };
 use crate::saves::{
     backup_save_root, export_container, import_container, inspect_blob_metadata, list_containers,
@@ -512,9 +513,9 @@ pub async fn launch_title(
             eff.monitor_size = monitor_size;
             let overlay_cfg = effective_overlay_config(&cfg, &eff);
             let _ = write_overlay_conf(&config_dir_probe, &overlay_cfg);
-            if eff.diagnostic_log || !eff.launch_mode.eq_ignore_ascii_case("normal") {
-                let dir = Path::new("/tmp/vkback-live");
-                let _ = std::fs::create_dir_all(dir);
+            if (eff.diagnostic_log || !eff.launch_mode.eq_ignore_ascii_case("normal"))
+                && let Ok(dir) = ensure_live_log_dir()
+            {
                 let _ = std::fs::remove_file(dir.join("shot.req"));
                 let _ = std::fs::remove_file(dir.join("shot.trace"));
             }
@@ -522,6 +523,11 @@ pub async fn launch_title(
             let shaders_opt = warm_first.then_some(scan_dir.as_path());
             let mut plan =
                 LaunchPlan::build_warm_and_run_commands(&runtime, &exe, shaders_opt, &eff);
+            // Boxon presents through `winex11`: refuse up front, with the fix, rather than
+            // opening a window that never draws.
+            if plan_needs_host_x11(&plan, &runtime) {
+                check_x11_display(std::env::var("DISPLAY").ok().as_deref())?;
+            }
             let overlay_rt = overlay_cfg.rt_enabled;
             let pending_stamp = warm_first.then(|| {
                 compute_warm_stamp(
@@ -552,7 +558,8 @@ pub async fn launch_title(
 
     let title_id_for_stamp = entry.title_id.clone();
     let has_warm = plan.warm_cmd.is_some() || !plan.pipeline_steps.is_empty();
-    let initial = if has_warm {
+    let has_bootstrap = plan.prefix_bootstrap.is_some();
+    let initial = if has_warm || has_bootstrap {
         LaunchStatus::Warming
     } else {
         LaunchStatus::Running
@@ -589,8 +596,10 @@ pub async fn launch_title(
         );
     }
 
-    if has_warm {
-        let initial_stage = if already_seeded {
+    if has_warm || has_bootstrap {
+        let initial_stage = if has_bootstrap {
+            "Preparing Wine prefix\u{2026}"
+        } else if already_seeded {
             "Checking for new pipelines..."
         } else {
             "Scanning game files..."
@@ -609,6 +618,67 @@ pub async fn launch_title(
 
     let title_name = entry.display_name.clone();
     std::thread::spawn(move || {
+        if let Some(ref dir) = compat_data_dir {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Some((_, prefix)) = plan.env.iter().find(|(k, _)| k == "WINEPREFIX")
+            && let Some(parent) = Path::new(prefix).parent()
+        {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Some(ref step) = plan.prefix_bootstrap {
+            // `proton runinprefix` never runs `setup_prefix()`: create the prefix once first.
+            push_session_log(
+                &session_logs,
+                &log_batcher,
+                &app,
+                &format!("[boxon] {}: {}", step.label, step.cmd.join(" ")),
+            );
+            let logs_cb = Arc::clone(&session_logs);
+            let batcher_cb = Arc::clone(&log_batcher);
+            let app_cb = app.clone();
+            let (prog, args) = step.cmd.split_first().expect("bootstrap command has a program");
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let (mut res, _) = run_isolated_child_streaming(
+                Path::new(prog),
+                &arg_refs,
+                &step.env,
+                None,
+                &ctrl,
+                move |line| push_session_log(&logs_cb, &batcher_cb, &app_cb, line),
+            );
+            flush_session_logs(&log_batcher, &app);
+            if matches!(res, LaunchStatus::Exited(0))
+                && let Some(ref compat) = compat_data_dir
+                && !proton_prefix_ready(compat)
+            {
+                res = LaunchStatus::Failed(format!(
+                    "Proton did not create a Wine prefix in {}.",
+                    compat.display()
+                ));
+            }
+            if matches!(res, LaunchStatus::Failed(_) | LaunchStatus::Stopped) {
+                finalize_warm_progress(&warm_progress, &res, String::new());
+                emit_warm_progress(&app, &warm_progress);
+                *launch_state.lock().unwrap_or_else(|e| e.into_inner()) = res.clone();
+                emit_launch_status(&app, &res);
+                if let LaunchStatus::Failed(ref err) = res {
+                    emit_notice(&app, "fault", "Wine prefix setup failed:", err.clone());
+                }
+                return;
+            }
+            if has_warm {
+                warm_progress.lock().unwrap_or_else(|e| e.into_inner()).stage =
+                    "Scanning game files...".to_owned();
+            } else {
+                let mut p = warm_progress.lock().unwrap_or_else(|e| e.into_inner());
+                p.active = false;
+                p.finished_ok = Some(true);
+                p.stage = "Wine prefix ready".to_owned();
+                p.detail = "Wine prefix created.".to_owned();
+            }
+            emit_warm_progress(&app, &warm_progress);
+        }
         if has_warm {
             let (warm_res, _) = run_warm_pipeline(
                 &plan,
@@ -639,14 +709,6 @@ pub async fn launch_title(
             {
                 let _ = save_warm_stamp(&config_dir, &title_id_for_stamp, stamp);
             }
-        }
-        if let Some(ref dir) = compat_data_dir {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if let Some((_, prefix)) = plan.env.iter().find(|(k, _)| k == "WINEPREFIX")
-            && let Some(parent) = Path::new(prefix).parent()
-        {
-            let _ = std::fs::create_dir_all(parent);
         }
         *launch_state.lock().unwrap_or_else(|e| e.into_inner()) = LaunchStatus::Running;
         emit_launch_status(&app, &LaunchStatus::Running);
@@ -903,24 +965,23 @@ pub fn clear_session_logs(state: State<'_, AppState>) {
 
 #[tauri::command]
 pub fn open_diagnostic_log() -> Result<(), String> {
-    let dir = Path::new("/tmp/vkback-live");
-    if !dir.exists() {
-        std::fs::create_dir_all(dir)
-            .map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
-    }
-    open_in_file_manager(dir)
+    let dir = ensure_live_log_dir()
+        .map_err(|e| format!("Could not create {}: {e}", live_log_dir().display()))?;
+    open_in_file_manager(&dir)
 }
 
 #[tauri::command]
 pub fn trigger_diagnostic_capture() -> Result<String, String> {
-    let dir = Path::new("/tmp/vkback-live");
-    std::fs::create_dir_all(dir)
-        .map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
+    let dir = ensure_live_log_dir()
+        .map_err(|e| format!("Could not create {}: {e}", live_log_dir().display()))?;
     std::fs::write(dir.join("shot.req"), b"\n")
         .map_err(|e| format!("Could not arm frame screenshot: {e}"))?;
     std::fs::write(dir.join("shot.trace"), b"\n")
         .map_err(|e| format!("Could not arm list trace: {e}"))?;
-    Ok("Armed next-frame screenshot & draw trace in /tmp/vkback-live/.".to_owned())
+    Ok(format!(
+        "Armed next-frame screenshot & draw trace in {}/.",
+        dir.display()
+    ))
 }
 
 #[tauri::command]
@@ -1242,18 +1303,34 @@ pub(crate) fn default_config_dir() -> PathBuf {
     PathBuf::from(".boxon")
 }
 
+/// The launcher's default save/data directory: the one `boxon-core` (the CLI and the Wine run's
+/// `BOXON_DATA_DIR`) resolves, `<XDG data>/boxon/data`, so the Saves panel, the CLI and the title
+/// all see the same containers. A launcher that predates the shared path kept them in
+/// `<XDG data>/boxon/saves`; that directory is still used (read and written in place, never
+/// moved) while the shared one does not exist yet.
 fn default_data_dir() -> PathBuf {
-    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(xdg).join("boxon").join("saves");
+    let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let legacy = env("XDG_DATA_HOME")
+        .map(|xdg| xdg.join("boxon").join("saves"))
+        .or_else(|| env("HOME").map(|h| h.join(".local/share/boxon/saves")));
+    let shared = boxon_core::config::default_data_dir()
+        .unwrap_or_else(|_| PathBuf::from(".boxon-data"));
+    choose_data_dir(shared, legacy)
+}
+
+/// `shared` unless it is not the primary `boxon/data` directory or does not exist yet and the
+/// `legacy` launcher `saves` directory does.
+fn choose_data_dir(shared: PathBuf, legacy: Option<PathBuf>) -> PathBuf {
+    let primary_exists = shared.is_dir()
+        && shared.file_name().is_some_and(|n| n == "data")
+        && shared
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|n| n.eq_ignore_ascii_case("boxon"));
+    match legacy {
+        Some(legacy) if !primary_exists && legacy.is_dir() => legacy,
+        _ => shared,
     }
-    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(home)
-            .join(".local")
-            .join("share")
-            .join("boxon")
-            .join("saves");
-    }
-    PathBuf::from(".boxon-saves")
 }
 
 fn default_cache_dir() -> PathBuf {
@@ -1379,14 +1456,14 @@ pub(crate) fn summarize_translate_output(stdout: &str) -> String {
     }
 }
 
+/// Whether a failed pipeline-bake step only means the store has nothing recorded yet.
+///
+/// INVARIANT (#fatal-launch): only the tool's own `no recorded pipelines` message is benign. A
+/// `could not start .../dxil-probe: No such file or directory`, a missing `translate-dir` or any
+/// other "missing" / "not found" / "empty" failure is a broken install, and treating it as an
+/// empty store launched the title into a black screen.
 fn is_benign_empty_pipeline_store(err: &str) -> bool {
-    let lower = err.to_ascii_lowercase();
-    lower.contains("no such file")
-        || lower.contains("not found")
-        || lower.contains("no tr-")
-        || lower.contains("no recorded")
-        || lower.contains("missing")
-        || lower.contains("empty")
+    err.to_ascii_lowercase().contains("no recorded pipelines")
 }
 
 fn summarize_pipeline_output(stdout: &str) -> Option<String> {
@@ -1661,6 +1738,7 @@ mod tests {
             env: Vec::new(),
         };
         let mut plan = LaunchPlan {
+            prefix_bootstrap: None,
             warm_cmd: Some(vec!["boxon".to_owned(), "translate".to_owned()]),
             warm_env: Vec::new(),
             pipeline_steps: vec![
@@ -1713,5 +1791,51 @@ mod tests {
         std::fs::OpenOptions::new().write(true).open(&dxil_probe).unwrap().set_modified(future2).unwrap();
         let updated_dp = compute_warm_stamp(&scan_dir, Some(&vk_store), "vulkan", "16x", true, false, "");
         assert!(!is_warm_stamp_current(&cfg_dir, "test-title", &updated_dp));
+    }
+
+    #[test]
+    fn only_the_stores_own_empty_message_is_benign() {
+        assert!(is_benign_empty_pipeline_store(
+            "process exited with code 1: vk-store: No recorded pipelines in tr-1234.sqlite"
+        ));
+        // A broken install must surface, not pose as an empty store (black screen at launch).
+        for broken in [
+            "could not start /usr/lib/boxon/dxil-probe: No such file or directory (os error 2)",
+            "could not start /usr/lib/boxon/translate-dir: No such file or directory (os error 2)",
+            "process exited with code 1: dxil-probe not found",
+            "process exited with code 1: shader store is empty",
+            "process exited with code 101: missing translation db",
+        ] {
+            assert!(!is_benign_empty_pipeline_store(broken), "{broken}");
+        }
+    }
+
+    #[test]
+    fn save_directory_is_the_shared_data_dir_with_a_legacy_saves_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("boxon");
+        let data = base.join("data");
+        let saves = base.join("saves");
+
+        // Nothing exists yet: the shared `boxon/data`, the directory `boxon-core` (CLI, Wine run)
+        // resolves, not a launcher-only `saves`.
+        assert_eq!(choose_data_dir(data.clone(), Some(saves.clone())), data);
+        // A pre-existing launcher `saves` directory keeps being used until `data` exists.
+        std::fs::create_dir_all(&saves).unwrap();
+        assert_eq!(choose_data_dir(data.clone(), Some(saves.clone())), saves);
+        std::fs::create_dir_all(&data).unwrap();
+        assert_eq!(choose_data_dir(data.clone(), Some(saves.clone())), data);
+        // A legacy `victory/data` that core fell back to does not hide the launcher's `saves`.
+        let victory = tmp.path().join("victory/data");
+        std::fs::create_dir_all(&victory).unwrap();
+        assert_eq!(choose_data_dir(victory, Some(saves.clone())), saves);
+
+        let default = default_data_dir();
+        let core = boxon_core::config::default_data_dir().ok();
+        assert!(
+            core.is_none_or(|c| default == c || default.ends_with("boxon/saves")),
+            "{}",
+            default.display()
+        );
     }
 }

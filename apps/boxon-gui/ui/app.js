@@ -38,7 +38,7 @@ const state = {
 
 function inferOverlayProfileMode(cfg) {
   if (!cfg) return "custom";
-  const console = cfg.console_profile || "series-x";
+  const console = cfg.console_profile || "series-s";
   const rt = cfg.rt_enabled ?? true;
   const quadFades = cfg.quad_sample_fades ?? true;
   // Medium trigger haptics and the dynamic lightbar are the console's own (#222).
@@ -46,7 +46,7 @@ function inferOverlayProfileMode(cfg) {
     (cfg.trigger_haptics || "medium") === "medium" && (cfg.controller_lightbar || "dynamic") === "dynamic";
   const presentFilter = cfg.present_filter || "scale";
   const autoScale = cfg.render_scale_auto ?? false;
-  const scale = Number(cfg.render_scale ?? 1.0);
+  const scale = Number(cfg.render_scale ?? 0.67);
   const present = cfg.present_mode || "mailbox";
   const shadow = cfg.shadow_scale || "native";
   const mip = Number(cfg.mip_drop ?? 0);
@@ -431,7 +431,7 @@ function renderLibrary() {
 
   const entry = selectedEntry();
   const isActive = state.launchStatus.active;
-  const effProfile = (state.config?.console_profile || "series-x") === "series-s" ? "Series S" : "Series X";
+  const effProfile = (state.config?.console_profile || "series-s") === "series-s" ? "Series S" : "Series X";
   const effNativeFps = state.titleOverride?.fps_limit == null && Boolean(state.config?.fps_title_native);
   const effFps = state.titleOverride?.fps_limit ?? state.config?.fps_limit ?? 60;
   const fpsLabel = effNativeFps ? "Title Native FPS" : effFps === 0 ? "Uncapped FPS" : `${effFps} FPS`;
@@ -577,7 +577,7 @@ function renderProfiles() {
   const isDiag = launchMode === "diagnostic";
   const lockBadge = (tag) => `<span class="lock-pill">${esc(tag)}</span>`;
   const hasFfxProfile = !!(state.profile?.doc && state.profile.doc.schema_version);
-  const effScale = isPw ? 0.67 : Math.min(1.0, Math.max(0.67, Number(cfg.render_scale ?? 1.0)));
+  const effScale = isPw ? 0.67 : Math.min(1.0, Math.max(0.67, Number(cfg.render_scale ?? 0.67)));
   // Present-path upscalers only run when the internal render is smaller than the output.
   const presentScalerIdle = !isPw && !(cfg.render_scale_auto ?? false) && effScale >= 1.0;
   const upscaler = (() => {
@@ -626,7 +626,7 @@ function renderProfiles() {
   const modeLock = isPw ? lockBadge("PortWatch") : isDiag ? lockBadge("Diagnostic") : "";
   const pwLock = isPw ? lockBadge("PortWatch") : "";
   const diagLock = isDiag ? lockBadge("Diagnostic") : "";
-  const shownConsole = isPw ? "series-x" : (cfg.console_profile || "series-x");
+  const shownConsole = isPw ? "series-x" : (cfg.console_profile || "series-s");
   if (!state.overlayProfileMode) {
     state.overlayProfileMode = inferOverlayProfileMode(cfg);
   }
@@ -2520,7 +2520,7 @@ function bindViewHandlers(root) {
       if (btn.dataset.ovUpscaler === "fsr" && !hasProfile) return;
       if (btn.disabled) return;
       state.config.upscaler = btn.dataset.ovUpscaler;
-      if (state.config.upscaler === "fsr" && Number(state.config.render_scale ?? 1.0) < 0.67) {
+      if (state.config.upscaler === "fsr" && Number(state.config.render_scale ?? 0.67) < 0.67) {
         state.config.render_scale = 0.67;
       }
       render();

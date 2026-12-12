@@ -195,6 +195,14 @@ fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// The default persistent data (save) directory: the one [`Config::load`] uses when neither
+/// `BOXON_DATA_DIR` nor `[paths].data_dir` is set. The launcher, the CLI and the title's Wine
+/// run (`BOXON_DATA_DIR`) all take it from here so they agree on one location
+/// (`$XDG_DATA_HOME/boxon/data`, else `~/.local/share/boxon/data`).
+pub fn default_data_dir() -> Result<PathBuf> {
+    default_dir("data")
+}
+
 /// Default per-user directory for `"data"` or `"cache"`:
 /// - Windows/Proton (`LOCALAPPDATA` set): `%LOCALAPPDATA%\Boxon\<name>`.
 /// - Linux: `$XDG_DATA_HOME/boxon/data` (else `$HOME/.local/share/boxon/data`)
@@ -405,6 +413,23 @@ mod tests {
             default_dir_with("data", env).unwrap(),
             local.join("Boxon").join("data")
         );
+    }
+
+    #[test]
+    fn launcher_and_cli_share_one_default_data_dir() {
+        // The launcher asks `default_data_dir`; the CLI (`Config::load`) resolves its default
+        // the same way, so saves are never split between two directories.
+        let cli = Config::resolve(FilePaths::default(), None, |_| None)
+            .ok()
+            .map(|c| c.data_dir);
+        assert_eq!(default_data_dir().ok(), cli);
+        if let Ok(dir) = default_data_dir() {
+            assert!(
+                dir.ends_with("data") || dir.ends_with("Boxon/data") || dir.ends_with("victory/data"),
+                "{}",
+                dir.display()
+            );
+        }
     }
 
     #[test]

@@ -2,13 +2,16 @@
 //!
 //! The same `--gpu-json` report carries the host display's HDR10 answer (#217: vkback's
 //! throwaway-surface probe, top-level `"hdr10"`), which gates the launcher's HDR10 choice.
+//!
+//! Each adapter also carries its Vulkan device-local heap (`local_heap_bytes` → `vram_mb`), the
+//! only VRAM source auto-tune uses; unknown VRAM is read as a small (<= 8 GB) card (`O75`).
 
 use std::path::Path;
 use std::process::Command;
 
 use serde::Serialize;
 
-use crate::runner::RuntimeProbe;
+use crate::runner::{RuntimeProbe, missing_runtime_tools};
 
 /// One graphics adapter reported to the launcher UI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -21,6 +24,10 @@ pub struct DetectedGpu {
     /// `VK_KHR_fragment_shading_rate` is available on this adapter (`boxon config --gpu-json`, #214); `None` when
     /// the enumerator could not say (the launcher then leaves the VRS control enabled).
     pub vrs: Option<bool>,
+    /// Size in MiB of the adapter's largest `DEVICE_LOCAL` Vulkan heap (`local_heap_bytes` of
+    /// `boxon config --gpu-json`, the engine's own VRAM rule); `None` when the enumerator did not
+    /// say (older runtime, sysfs fallback). Auto-tune reads unknown as a small (<= 8 GB) card.
+    pub vram_mb: Option<u64>,
 }
 
 /// One setup health check powering the sidebar status pill and Problems view.
@@ -89,17 +96,29 @@ fn graphics_check(gpus: &[DetectedGpu]) -> SetupHealthCheck {
             id: "graphics".to_owned(),
             label: "Graphics adapter".to_owned(),
             ok: false,
-            why: if reasons.is_empty() {
-                "No Vulkan 1.3 capable graphics card was reported.".to_owned()
-            } else {
+            why: if !reasons.is_empty() {
                 format!("No graphics card can run Boxon: {}", reasons.join("; "))
+            } else if let Some(first) = gpus.first() {
+                // Adapters exist (kernel DRM sysfs fallback) but none is confirmed Vulkan 1.3 capable.
+                format!("{} was found, but Boxon could not confirm that it supports Vulkan 1.3.", first.name)
+            } else {
+                "No Vulkan 1.3 capable graphics card was reported.".to_owned()
             },
-            steps: vec![
-                "Install or update Mesa RADV / AMD, Intel, or NVIDIA Vulkan 1.3 drivers."
-                    .to_owned(),
-                "Reconnect your external GPU if one was detached, then click Detect graphics again."
-                    .to_owned(),
-            ],
+            steps: if reasons.is_empty() && !gpus.is_empty() {
+                vec![
+                    "Install or update the Vulkan driver (Mesa RADV / ANV, or the NVIDIA proprietary driver) and check `vulkaninfo --summary`."
+                        .to_owned(),
+                    "Make sure the Boxon runtime is installed (see Boxon runtime & tools), then click Detect graphics again."
+                        .to_owned(),
+                ]
+            } else {
+                vec![
+                    "Install or update Mesa RADV / AMD, Intel, or NVIDIA Vulkan 1.3 drivers."
+                        .to_owned(),
+                    "Reconnect your external GPU if one was detached, then click Detect graphics again."
+                        .to_owned(),
+                ]
+            },
         }
     }
 }
@@ -171,6 +190,7 @@ pub fn detect_hardware(
 
     checks.push(match &runtime_res {
         Ok(rt) => {
+            let missing = missing_runtime_tools(rt);
             let mut parts = vec![format!("Found runtime at {}.", rt.boxon_bin.display())];
             if let Some(ref runner) = rt.runner_bin {
                 parts.push(format!("Runner: {}.", runner.display()));
@@ -181,12 +201,29 @@ pub fn detect_hardware(
             if let Some(ref vk_store) = rt.vk_store_bin {
                 parts.push(format!("Pipeline baker: {}.", vk_store.display()));
             }
-            SetupHealthCheck {
-                id: "runtime".to_owned(),
-                label: "Boxon runtime & runner".to_owned(),
-                ok: true,
-                why: parts.join(" "),
-                steps: Vec::new(),
+            if missing.is_empty() {
+                SetupHealthCheck {
+                    id: "runtime".to_owned(),
+                    label: "Boxon runtime & runner".to_owned(),
+                    ok: true,
+                    why: parts.join(" "),
+                    steps: Vec::new(),
+                }
+            } else {
+                parts.push(format!("Missing: {}.", missing.join(", ")));
+                SetupHealthCheck {
+                    id: "runtime".to_owned(),
+                    label: "Boxon runtime & runner".to_owned(),
+                    ok: false,
+                    why: parts.join(" "),
+                    steps: vec![
+                        format!(
+                            "Reinstall Boxon so {} sit next to `boxon-release.exe` (for example in `/usr/lib/boxon`).",
+                            missing.join(", ")
+                        ),
+                        "A launch without them would shade nothing or end on a black screen, so the launcher flags it here instead.".to_owned(),
+                    ],
+                }
             }
         }
         Err(e) => SetupHealthCheck {
@@ -195,9 +232,9 @@ pub fn detect_hardware(
             ok: false,
             why: e.to_string(),
             steps: vec![
-                "Build `boxon.exe` with `tools/build-boxon-vulkan.sh` or set its path in Settings -> Developer options."
+                "Install the Boxon package, or unpack the release folder so `boxon-release.exe`, `libvkback_unix.so`, `vk-store`, `translate-dir`, `dxil-probe` and `rect-gs` sit together; or choose `boxon-release.exe` in Settings -> Developer options."
                     .to_owned(),
-                "On Linux running Windows binaries, install Victory Proton, Steam Proton, or Wine and configure its runner path."
+                "To run it on Linux, install Steam and a Proton build from Steam (Library -> Tools -> Proton), or install Wine, and pick its runner in Settings -> Developer options if it is not detected."
                     .to_owned(),
             ],
         },
@@ -252,6 +289,7 @@ fn query_gpus(boxon_bin: Option<&Path>) -> (Vec<DetectedGpu>, Option<bool>) {
         usable: true,
         detail: "Managed automatically by Boxon (`BOXON_GPU` unset).".to_owned(),
         vrs: None,
+        vram_mb: None,
     };
     (vec![auto], None)
 }
@@ -317,6 +355,18 @@ pub(crate) fn parse_gpu_json_minimal(raw: &str) -> Vec<DetectedGpu> {
         if usable && !warnings.is_empty() {
             detail += &format!("{WARNING_MARK}{}", warnings.join("; "));
         }
+        let vram_mb = chunk
+            .split_once("\"local_heap_bytes\"")
+            .and_then(|(_, rest)| {
+                let digits: String = rest
+                    .trim_start_matches([':', ' '])
+                    .chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect();
+                digits.parse::<u64>().ok()
+            })
+            .map(|bytes| bytes >> 20)
+            .filter(|mb| *mb > 0);
         out.push(DetectedGpu {
             name: name.clone(),
             kind,
@@ -324,6 +374,7 @@ pub(crate) fn parse_gpu_json_minimal(raw: &str) -> Vec<DetectedGpu> {
             usable,
             detail,
             vrs,
+            vram_mb,
         });
     }
     out
@@ -398,13 +449,16 @@ fn probe_linux_drm_sysfs() -> Vec<DetectedGpu> {
             name: label.clone(),
             kind: "Detected".to_owned(),
             selector: if slot.is_empty() { label } else { slot.clone() },
-            usable: true,
+            // The kernel only says an adapter is there, not that it runs Vulkan 1.3: not
+            // usable until the Boxon runtime's own enumerator (`--gpu-json`) confirms it.
+            usable: false,
             detail: if slot.is_empty() {
-                "PCI adapter detected".to_owned()
+                "PCI adapter detected; Vulkan 1.3 support not verified".to_owned()
             } else {
-                format!("PCI slot {slot}")
+                format!("PCI slot {slot}; Vulkan 1.3 support not verified")
             },
             vrs: None,
+            vram_mb: None,
         });
     }
     seen
@@ -425,6 +479,13 @@ pub struct SystemProfile {
     pub mailbox_supported: bool,
     pub gamescope_available: bool,
 }
+
+/// Video memory (MiB) from which auto-tune offers Series X at all (0.90x); below it, or unknown,
+/// it keeps the safe Series S 0.67x profile.
+const SERIES_X_BALANCED_VRAM_MB: u64 = 10240;
+
+/// Video memory (MiB) from which auto-tune offers Series X at the full 1.00x render scale.
+const SERIES_X_FULL_VRAM_MB: u64 = 12288;
 
 /// Recommended configuration paired with the detected system profile and rationales.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -458,7 +519,9 @@ pub fn probe_system_profile(
         .unwrap_or_default();
     let gpu_name_lower = gpu_name.to_ascii_lowercase();
 
-    let vram_mb = probe_linux_vram_mb();
+    // The Vulkan device-local heap of the active adapter (the engine's own VRAM rule); never the
+    // amdgpu-only sysfs counter, which says nothing for NVIDIA / Intel or for the selected card.
+    let vram_mb = active_gpu.and_then(|g| g.vram_mb);
     let is_integrated = gpu_kind_lower.contains("integrated")
         || gpu_name_lower.contains("integrated")
         || gpu_name_lower.contains("uhd graphics")
@@ -508,30 +571,40 @@ pub fn recommend_settings(
     let mut cfg = base.clone();
     let mut notes = Vec::new();
 
-    if p.gpu_discrete && p.vram_mb.is_none_or(|v| v >= 8192) {
-        cfg.console_profile = "series-x".to_owned();
-        cfg.render_scale = 1.0;
-        notes.push(format!(
-            "Console & scale: Series X @ 1.00x ({} handles full 4K target cleanly).",
-            p.gpu_name
-        ));
-    } else if !p.gpu_discrete || p.vram_mb.is_some_and(|v| v < 6144) {
+    // INVARIANT (#gui-defaults): VRAM that the Vulkan enumerator did not report is read as a
+    // small (<= 8 GB) card, never as a big one: Series X at 1.00x exhausts an 8 GB GPU.
+    let vram = p.vram_mb;
+    if !p.gpu_discrete || vram.is_some_and(|v| v < 6144) {
         cfg.console_profile = "series-s".to_owned();
         cfg.render_scale = 0.85;
         notes.push(
             "Console & scale: Series S @ 0.85x to keep GPU memory and shader bandwidth comfortable."
                 .to_owned(),
         );
-    } else {
+    } else if vram.is_none_or(|v| v < SERIES_X_BALANCED_VRAM_MB) {
+        cfg.console_profile = "series-s".to_owned();
+        cfg.render_scale = 0.67;
+        notes.push(format!(
+            "Console & scale: Series S @ 0.67x ({} of video memory; Series X would not fit).",
+            vram.map_or("unknown amount".to_owned(), |v| format!("{} GB", (v + 512) / 1024))
+        ));
+    } else if vram.is_some_and(|v| v < SERIES_X_FULL_VRAM_MB) {
         cfg.console_profile = "series-x".to_owned();
         cfg.render_scale = 0.90;
         notes.push(
             "Console & scale: Series X @ 0.90x for balanced visual fidelity and headroom."
                 .to_owned(),
         );
+    } else {
+        cfg.console_profile = "series-x".to_owned();
+        cfg.render_scale = 1.0;
+        notes.push(format!(
+            "Console & scale: Series X @ 1.00x ({} handles full 4K target cleanly).",
+            p.gpu_name
+        ));
     }
 
-    let capped_1080p = !p.gpu_discrete || p.vram_mb.is_some_and(|v| v < 6144);
+    let capped_1080p = !p.gpu_discrete || vram.is_none_or(|v| v < SERIES_X_BALANCED_VRAM_MB);
     let preset = if capped_1080p {
         if p.display_height >= 1080 {
             "1920x1080"
@@ -683,32 +756,6 @@ fn probe_linux_ram_mb() -> Option<u64> {
 
 #[cfg(not(target_os = "linux"))]
 fn probe_linux_ram_mb() -> Option<u64> {
-    None
-}
-
-#[cfg(target_os = "linux")]
-fn probe_linux_vram_mb() -> Option<u64> {
-    let entries = std::fs::read_dir("/sys/class/drm").ok()?;
-    let mut max_mb: Option<u64> = None;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if !name_str.starts_with("card") || name_str.contains('-') {
-            continue;
-        }
-        let vram_path = entry.path().join("device").join("mem_info_vram_total");
-        if let Ok(raw) = std::fs::read_to_string(vram_path)
-            && let Ok(bytes) = raw.trim().parse::<u64>()
-        {
-            let mb = bytes >> 20;
-            max_mb = Some(max_mb.map_or(mb, |cur| cur.max(mb)));
-        }
-    }
-    max_mb
-}
-
-#[cfg(not(target_os = "linux"))]
-fn probe_linux_vram_mb() -> Option<u64> {
     None
 }
 
@@ -879,5 +926,85 @@ mod tests {
         assert_eq!(low.config.present_mode, "fifo");
         assert_eq!(low.config.output_resolution, "1920x1080");
         assert_eq!(low.config.fps_limit, 60);
+    }
+
+    #[test]
+    fn vram_comes_from_the_vulkan_device_local_heap() {
+        let parsed = parse_gpu_json_minimal(
+            r#"{"devices":[{"name":"A","type":"Discrete","vendor_id":"1002","pci":"0000:03:00.0","local_heap_bytes":8573157376,"select_with":"pci:0000:03:00.0","able":true},{"name":"B","type":"Integrated","pci":"0000:04:00.0","local_heap_bytes":0,"able":true}]}"#,
+        );
+        assert_eq!(parsed[0].vram_mb, Some(8176));
+        assert_eq!(parsed[1].vram_mb, None, "0 bytes is unknown");
+        let old = parse_gpu_json_minimal(r#"{"devices":[{"name":"A","type":"Discrete","pci":"x","able":true}]}"#);
+        assert_eq!(old[0].vram_mb, None, "older enumerators do not say");
+    }
+
+    #[test]
+    fn unknown_or_eight_gb_vram_gets_the_safe_series_s_profile() {
+        let base = crate::config::GlobalConfig::default();
+        let card = |vram_mb: Option<u64>| SystemProfile {
+            gpu_name: "Discrete GPU".to_owned(),
+            gpu_discrete: true,
+            vram_mb,
+            cpu_threads: 12,
+            ram_mb: Some(32768),
+            display_width: 3840,
+            display_height: 2160,
+            display_hz: 60,
+            vrr_capable: false,
+            mailbox_supported: true,
+            gamescope_available: false,
+        };
+        for vram in [None, Some(8176), Some(8192)] {
+            let r = recommend_settings(&base, &card(vram));
+            assert_eq!(r.config.console_profile, "series-s", "vram {vram:?}");
+            assert!((r.config.render_scale - 0.67).abs() < 0.001, "vram {vram:?}");
+            assert_eq!(r.config.output_resolution, "1920x1080", "vram {vram:?}: capped to 1080p");
+        }
+        let mid = recommend_settings(&base, &card(Some(10240)));
+        assert_eq!(mid.config.console_profile, "series-x");
+        assert!((mid.config.render_scale - 0.90).abs() < 0.001);
+        let big = recommend_settings(&base, &card(Some(16384)));
+        assert_eq!(big.config.console_profile, "series-x");
+        assert_eq!(big.config.render_scale, 1.0);
+        assert_eq!(big.config.output_resolution, "3840x2160");
+    }
+
+    #[test]
+    fn probe_reads_vram_from_the_active_adapter_only() {
+        let gpu = |name: &str, vram_mb: Option<u64>| DetectedGpu {
+            name: name.to_owned(),
+            kind: "Discrete".to_owned(),
+            selector: name.to_owned(),
+            usable: true,
+            detail: String::new(),
+            vrs: None,
+            vram_mb,
+        };
+        let hw = HardwareReport {
+            gpus: vec![gpu("small", Some(8176)), gpu("big", Some(24576))],
+            selected_gpu: Some("small".to_owned()),
+            checks: Vec::new(),
+            hdr10: None,
+        };
+        assert_eq!(probe_system_profile(&hw, None).vram_mb, Some(8176));
+        let unknown = HardwareReport {
+            gpus: vec![gpu("x", None)],
+            selected_gpu: None,
+            checks: Vec::new(),
+            hdr10: None,
+        };
+        assert_eq!(probe_system_profile(&unknown, None).vram_mb, None);
+    }
+
+    #[test]
+    fn runtime_health_hints_no_longer_point_at_the_legacy_toolchain() {
+        let dir = tempfile::tempdir().unwrap();
+        let report = detect_hardware(Some(Path::new("/nonexistent/boxon")), None, dir.path(), dir.path());
+        let rt = report.checks.iter().find(|c| c.id == "runtime").unwrap();
+        assert!(!rt.ok);
+        let text = format!("{} {}", rt.why, rt.steps.join(" "));
+        assert!(!text.contains("Victory") && !text.contains("build-boxon-vulkan"), "{text}");
+        assert!(text.contains("Steam") && text.contains("dxil-probe") && text.contains("rect-gs"), "{text}");
     }
 }

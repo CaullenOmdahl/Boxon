@@ -1,4 +1,9 @@
 //! Runtime binary probing, warm-and-launch command generation, and isolated child execution.
+//!
+//! Threading: pure helpers (`proton_rank`, `compat_data_path_from`, `live_log_dir_from`,
+//! `check_x11_display`, `steer_wine_to_x11`) are side-effect free and unit-tested; the streaming
+//! child runner spawns one reader thread per pipe and the calling thread polls for exit, a stop
+//! request or the first fatal output line (`detect_fatal_line`). Obligation: `O75`.
 
 use std::fmt;
 use std::io::{BufRead, BufReader};
@@ -121,7 +126,7 @@ impl RuntimeProbe {
                 return Err(RuntimeError::MissingRuntime {
                     component: "boxon".to_owned(),
                     searched: searched_boxon,
-                    hint: "Select `boxon.exe` in Settings -> Developer options, or choose it or build it with `tools/build-boxon-vulkan.sh`.".to_owned(),
+                    hint: "Select `boxon-release.exe` in Settings -> Developer options, or clear the path to auto-detect an installed Boxon.".to_owned(),
                 });
             }
         } else if cfg!(windows) {
@@ -135,14 +140,14 @@ impl RuntimeProbe {
                 .ok_or_else(|| RuntimeError::MissingRuntime {
                     component: "boxon".to_owned(),
                     searched: searched_boxon,
-                    hint: "Make sure `boxon.exe` sits next to Boxon Launcher, or choose it in Settings -> Developer options.".to_owned(),
+                    hint: "Make sure `boxon-release.exe` sits next to Boxon Launcher, or choose it in Settings -> Developer options.".to_owned(),
                 })?
         } else {
             find_windows_boxon_on_unix(&mut searched_boxon, diagnostic).ok_or_else(|| {
                 RuntimeError::MissingRuntime {
                     component: "boxon.exe".to_owned(),
                     searched: searched_boxon,
-                    hint: "Build `boxon.exe` with `tools/build-boxon-vulkan.sh` (places it in `~/.cache/boxon-vulkan/bin/boxon.exe`), or select `boxon.exe` in Settings -> Developer options.".to_owned(),
+                    hint: "Install the Boxon package (it provides `/usr/lib/boxon/boxon-release.exe`), or select `boxon-release.exe` in Settings -> Developer options.".to_owned(),
                 }
             })?
         };
@@ -165,7 +170,7 @@ impl RuntimeProbe {
                 return Err(RuntimeError::MissingRuntime {
                     component: "Wine/Proton".to_owned(),
                     searched,
-                    hint: "Choose a working Wine or Proton runner in Settings -> Developer options, or install Boxon Proton / Steam Proton / Wine.".to_owned(),
+                    hint: "Choose a working Wine or Proton runner in Settings -> Developer options, or install Steam and a Proton build (Library -> Tools -> Proton), or Wine.".to_owned(),
                 });
             }
         } else if boxon_bin
@@ -181,7 +186,7 @@ impl RuntimeProbe {
                 .ok_or_else(|| RuntimeError::MissingRuntime {
                     component: "Wine/Proton".to_owned(),
                     searched: searched_wine,
-                    hint: "Install Boxon Proton, Steam Proton, or Wine, or choose the runner executable in Settings -> Developer options.".to_owned(),
+                    hint: "Install Steam and a Proton build from it (Library -> Tools -> Proton), or install Wine, or choose the runner executable in Settings -> Developer options.".to_owned(),
                 })?;
             Some(wine)
         } else {
@@ -507,6 +512,107 @@ fn find_vk_store(boxon_bin: &Path) -> Option<PathBuf> {
     find_in_path(&[bin_name], &mut searched)
 }
 
+/// Per-user directory for the diagnostic log, frame screenshots and PortWatch CSV of a run:
+/// `$XDG_RUNTIME_DIR/boxon` (private to the user, tmpfs), else `/tmp/boxon-<uid>`. It replaces the
+/// shared, world-writable `/tmp/vkback-live`, which another user on the machine could have created
+/// first or read.
+pub(crate) fn live_log_dir() -> PathBuf {
+    let xdg = std::env::var("XDG_RUNTIME_DIR").ok();
+    live_log_dir_from(xdg.as_deref(), current_uid())
+}
+
+pub(crate) fn live_log_dir_from(xdg_runtime: Option<&str>, uid: Option<u32>) -> PathBuf {
+    if let Some(xdg) = xdg_runtime.map(str::trim).filter(|v| !v.is_empty()) {
+        return PathBuf::from(xdg).join("boxon");
+    }
+    match uid {
+        Some(uid) => PathBuf::from(format!("/tmp/boxon-{uid}")),
+        None => std::env::temp_dir().join("boxon"),
+    }
+}
+
+#[cfg(unix)]
+fn current_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata("/proc/self").ok().map(|m| m.uid())
+}
+
+#[cfg(not(unix))]
+fn current_uid() -> Option<u32> {
+    None
+}
+
+/// Creates [`live_log_dir`] readable by the user alone and returns it.
+pub(crate) fn ensure_live_log_dir() -> std::io::Result<PathBuf> {
+    let dir = live_log_dir();
+    std::fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(dir)
+}
+
+/// Pre-flight for a Wine/Proton launch: Boxon presents through `winex11`, which needs an X
+/// server (XWayland on a Wayland desktop). Without `DISPLAY` Wine opens no window at all, or, if
+/// it picks `winewayland`, a blank one that never receives a frame.
+pub(crate) fn check_x11_display(display: Option<&str>) -> Result<(), String> {
+    if display.is_some_and(|d| !d.trim().is_empty()) {
+        return Ok(());
+    }
+    Err("No X11 display is available (`DISPLAY` is not set). Boxon presents through X11 under Wine/Proton. On a Wayland desktop enable XWayland in your compositor and start the launcher from a session that exports `DISPLAY`, or log in to an X11 session, then launch again.".to_owned())
+}
+
+/// `WINEDLLOVERRIDES` for a launch: whatever the user already set plus `winewayland.drv=d`, which
+/// keeps Wine/Proton on the X11 driver (a `winewayland` window under Boxon's `winex11` present
+/// path stays blank and silent).
+pub(crate) fn steer_wine_to_x11(existing: Option<&str>) -> String {
+    let existing = existing.map(str::trim).filter(|v| !v.is_empty());
+    match existing {
+        Some(v) if v.contains("winewayland") => v.to_owned(),
+        Some(v) => format!("{v};winewayland.drv=d"),
+        None => "winewayland.drv=d".to_owned(),
+    }
+}
+
+/// Whether a launch needs the host's X server itself: Gamescope brings its own for the game.
+pub(crate) fn plan_needs_host_x11(plan: &LaunchPlan, runtime: &RuntimePaths) -> bool {
+    runtime.runner_bin.is_some() && !plan.run_cmd.iter().any(|a| a == "gamescope")
+}
+
+/// The helper programs a Boxon runtime needs beside `boxon-release.exe`, by file name, that
+/// cannot be found: the Wine unix bridge, then `vk-store`, `translate-dir`, `dxil-probe`,
+/// `rect-gs`, looked for next to the runtime and `vk-store` (`VKB_TRANSLATE_DIR` /
+/// `VKB_DXIL_PROBE` may point elsewhere).
+pub(crate) fn missing_runtime_tools(rt: &RuntimePaths) -> Vec<&'static str> {
+    let mut missing = Vec::new();
+    if !cfg!(windows) && rt.runner_bin.is_some() && rt.umem_so.is_none() {
+        missing.push("libvkback_unix.so");
+    }
+    let mut dirs: Vec<&Path> = Vec::new();
+    dirs.extend(rt.vk_store_bin.as_deref().and_then(Path::parent));
+    dirs.extend(rt.boxon_bin.parent());
+    if rt.vk_store_bin.is_none() {
+        missing.push("vk-store");
+    }
+    for (name, env) in [
+        ("translate-dir", Some("VKB_TRANSLATE_DIR")),
+        ("dxil-probe", Some("VKB_DXIL_PROBE")),
+        ("rect-gs", None),
+    ] {
+        let file = if cfg!(windows) { format!("{name}.exe") } else { name.to_owned() };
+        let via_env = env
+            .and_then(std::env::var_os)
+            .filter(|v| !v.is_empty())
+            .is_some_and(|v| Path::new(&v).is_file());
+        if !via_env && !dirs.iter().any(|d| d.join(&file).is_file()) {
+            missing.push(name);
+        }
+    }
+    missing
+}
+
 fn resolve_wine_prefix_path() -> PathBuf {
     if let Some(xdg_data) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
         return PathBuf::from(xdg_data).join("boxon/wine-prefix");
@@ -547,50 +653,117 @@ fn build_winedllpath(boxon_bin: &Path, umem_so: Option<&Path>) -> Option<String>
     Some(joined.join(":"))
 }
 
-/// Detects fatal runtime panics or Wine unix-bridge load failures that Proton can mask behind exit code 0.
-fn detect_fatal_session_output(stdout: &str, stderr: &str) -> Option<String> {
-    for stream in [stderr, stdout] {
-        for line in stream.lines() {
-            let trimmed = line.trim();
-            if trimmed.contains("vkback: the unix library did not load") {
-                return Some(
-                    "Vulkan Wine bridge failed to load (`libvkback_unix.so`). Ensure Wine/Proton and `boxon_vkback.dll` are installed."
-                        .to_owned(),
-                );
-            }
-            if trimmed.contains("thread caused non-unwinding panic. aborting.")
-                || trimmed.contains("panic in a function that cannot unwind")
-            {
-                return Some("Boxon runtime aborted unexpectedly (check Live session log).".to_owned());
-            }
-            if trimmed.starts_with("Boxon: unhandled exception") {
-                return Some(trimmed.to_owned());
-            }
-        }
+/// Classifies one output line of a Boxon / Wine / Proton session as a fatal failure, giving the
+/// user-facing reason, or `None` for any other line.
+///
+/// INVARIANT (#fatal-launch): `renderer did not start` is the vkback bridge's own fatal line (it
+/// logs it both plain and as `vkback live: ERROR renderer did not start: ...`, `wine/vkback-bridge`):
+/// the window opens but nothing is ever drawn, so the launcher must say so instead of "Running".
+/// Other `vkback live: ERROR ...` lines (page-mapping copy timeout, shader-store read) say in their
+/// own text that the renderer goes on, so they are *not* fatal.
+fn detect_fatal_line(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if trimmed.contains("vkback: the unix library did not load") {
+        return Some(
+            "Vulkan Wine bridge failed to load (`libvkback_unix.so`). Ensure Wine/Proton and `boxon_vkback.dll` are installed."
+                .to_owned(),
+        );
+    }
+    if let Some((_, why)) = trimmed.split_once("renderer did not start") {
+        let why = why.trim_start_matches([':', ' ']).trim();
+        return Some(if why.is_empty() {
+            "The Vulkan renderer did not start (check the Live session log and `vk.log`).".to_owned()
+        } else {
+            format!("The Vulkan renderer did not start: {why}")
+        });
+    }
+    if trimmed.contains("thread caused non-unwinding panic. aborting.")
+        || trimmed.contains("panic in a function that cannot unwind")
+    {
+        return Some("Boxon runtime aborted unexpectedly (check Live session log).".to_owned());
+    }
+    if trimmed.starts_with("Boxon: unhandled exception") {
+        return Some(trimmed.to_owned());
     }
     None
 }
 
+/// Detects fatal runtime panics, renderer start failures or Wine unix-bridge load failures that
+/// Proton can mask behind exit code 0 (see [`detect_fatal_line`]).
+fn detect_fatal_session_output(stdout: &str, stderr: &str) -> Option<String> {
+    [stderr, stdout]
+        .into_iter()
+        .flat_map(str::lines)
+        .find_map(detect_fatal_line)
+}
+
 fn resolve_compat_data_path() -> PathBuf {
-    if let Some(val) = std::env::var_os("STEAM_COMPAT_DATA_PATH").filter(|v| !v.is_empty()) {
-        return PathBuf::from(val);
+    let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    compat_data_path_from(
+        env("STEAM_COMPAT_DATA_PATH"),
+        env("HOME").as_deref(),
+        env("XDG_DATA_HOME").as_deref(),
+    )
+}
+
+/// The Proton prefix parent (`STEAM_COMPAT_DATA_PATH`) for a launch, first match wins:
+/// an explicitly configured `explicit` path, a `~/.local/share/boxon-proton-custom` the user set
+/// up, Boxon's own `<data>/boxon/proton-compat` once it exists, a pre-rename
+/// `~/.local/share/victory-proton-custom` that still exists, and finally Boxon's own path (created
+/// and initialised on first launch, see [`proton_prefix_ready`]). So the legacy prefix is only ever
+/// reused when Boxon has not made its own, never in preference to it.
+pub(crate) fn compat_data_path_from(
+    explicit: Option<PathBuf>,
+    home: Option<&Path>,
+    xdg_data: Option<&Path>,
+) -> PathBuf {
+    if let Some(p) = explicit {
+        return p;
     }
-    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        let home = PathBuf::from(&home);
-        for rel in [".local/share/boxon-proton-custom", ".local/share/victory-proton-custom"] {
-            let compat = home.join(rel);
-            if compat.is_dir() {
-                return compat;
-            }
-        }
+    let own = match (xdg_data, home) {
+        (Some(xdg), _) => Some(xdg.join("boxon/proton-compat")),
+        (None, Some(home)) => Some(home.join(".local/share/boxon/proton-compat")),
+        (None, None) => None,
+    };
+    let custom = home.map(|h| h.join(".local/share/boxon-proton-custom"));
+    if let Some(c) = custom.filter(|c| c.is_dir()) {
+        return c;
     }
-    if let Some(xdg_data) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(xdg_data).join("boxon/proton-compat");
+    if let Some(o) = own.clone().filter(|o| o.is_dir()) {
+        return o;
     }
-    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(home).join(".local/share/boxon/proton-compat");
+    if let Some(legacy) = home
+        .map(|h| h.join(".local/share/victory-proton-custom"))
+        .filter(|l| l.is_dir())
+    {
+        return legacy;
     }
-    PathBuf::from("/tmp/boxon-proton-compat")
+    own.unwrap_or_else(|| PathBuf::from("/tmp/boxon-proton-compat"))
+}
+
+/// Whether Proton has already built the Wine prefix inside `compat_data` (`<compat>/pfx` with
+/// its registry hive). `proton runinprefix` never creates one (it skips `setup_prefix()`), so a
+/// prefix that is not ready must be created once with [`prefix_bootstrap_step`] first.
+pub(crate) fn proton_prefix_ready(compat_data: &Path) -> bool {
+    compat_data.join("pfx/system.reg").is_file()
+}
+
+/// The one-time command that makes Proton create (`setup_prefix()`) and initialise the prefix:
+/// `proton waitforexitandrun wineboot -u`, which returns once Wine has finished updating it.
+pub(crate) fn prefix_bootstrap_step(
+    runner: &Path,
+    env: &[(String, String)],
+) -> PipelineWarmStep {
+    PipelineWarmStep {
+        label: "Preparing Wine prefix\u{2026}".to_owned(),
+        cmd: vec![
+            runner.display().to_string(),
+            "waitforexitandrun".to_owned(),
+            "wineboot".to_owned(),
+            "-u".to_owned(),
+        ],
+        env: env.to_vec(),
+    }
 }
 
 fn resolve_compat_client_path(runner: &Path) -> Option<PathBuf> {
@@ -601,19 +774,22 @@ fn resolve_compat_client_path(runner: &Path) -> Option<PathBuf> {
     }
     if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
         let home = PathBuf::from(home);
-        for rel in [".local/share/boxon-proton", ".local/share/victory-proton"] {
-            let bp = home.join(rel);
-            if runner.starts_with(&bp) || bp.is_dir() {
-                return Some(bp);
-            }
+        let own = [".local/share/boxon-proton", ".local/share/victory-proton"].map(|r| home.join(r));
+        if let Some(bp) = own.iter().find(|bp| runner.starts_with(bp)) {
+            return Some(bp.clone());
         }
-        let steam_local = home.join(".local/share/Steam");
-        if steam_local.is_dir() {
-            return Some(steam_local);
+        // A Proton that lives in a Steam install (native or Flatpak) belongs to that install.
+        if let Some(steam) = steam_install_roots(&home)
+            .into_iter()
+            .find(|steam| runner.starts_with(steam))
+        {
+            return Some(steam);
         }
-        let steam_dot = home.join(".steam/steam");
-        if steam_dot.is_dir() {
-            return Some(steam_dot);
+        if let Some(bp) = own.iter().find(|bp| bp.is_dir()) {
+            return Some(bp.clone());
+        }
+        if let Some(steam) = steam_install_roots(&home).into_iter().find(|s| s.is_dir()) {
+            return Some(steam);
         }
     }
     runner
@@ -661,24 +837,77 @@ pub(crate) fn find_boxon_in_dirs(
     None
 }
 
-fn find_steam_proton(searched: &mut Vec<PathBuf>) -> Option<PathBuf> {
-    let mut roots = Vec::new();
-    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        let home = PathBuf::from(home);
-        roots.push(home.join(".local/share/Steam/steamapps/common"));
-        roots.push(home.join(".steam/steam/steamapps/common"));
-        roots.push(home.join(".steam/root/steamapps/common"));
-        roots.push(home.join(".steam/root/compatibilitytools.d"));
-    }
-    roots.push(PathBuf::from("/usr/share/steam/compatibilitytools.d"));
-    find_proton_under_roots(&roots, searched)
+/// Steam install roots under `home`: native, `~/.steam` symlinks and the Flatpak Steam
+/// (`com.valvesoftware.Steam`) data directory, in that order.
+fn steam_install_roots(home: &Path) -> Vec<PathBuf> {
+    vec![
+        home.join(".local/share/Steam"),
+        home.join(".steam/steam"),
+        home.join(".steam/root"),
+        home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam"),
+        home.join(".var/app/com.valvesoftware.Steam/data/Steam"),
+    ]
 }
 
+/// Directories that hold Proton builds: each Steam root's `steamapps/common` (official Proton)
+/// and `compatibilitytools.d` (GE-Proton and other custom builds), plus the system-wide tool dir.
+pub(crate) fn steam_proton_roots(home: Option<&Path>) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(home) = home {
+        for steam in steam_install_roots(home) {
+            roots.push(steam.join("steamapps/common"));
+            roots.push(steam.join("compatibilitytools.d"));
+        }
+    }
+    roots.push(PathBuf::from("/usr/share/steam/compatibilitytools.d"));
+    roots
+}
+
+fn find_steam_proton(searched: &mut Vec<PathBuf>) -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    find_proton_under_roots(&steam_proton_roots(home.as_deref()), searched)
+}
+
+/// Preference of one Proton directory name; the larger value is chosen.
+///
+/// Class first (an official numbered release beats a custom build such as `GE-Proton10-4`, which
+/// beats `Proton - Experimental`, which beats the stop-gap `Proton Hotfix`), then the numeric
+/// components of the name compared as numbers, so `Proton 10.0` outranks `Proton 9.0` and
+/// `GE-Proton10-1` outranks `GE-Proton9-27` (a plain string sort puts `10` before `9`).
+fn proton_rank(dir_name: &str) -> (u8, Vec<u64>) {
+    let lower = dir_name.to_ascii_lowercase();
+    let mut version = Vec::new();
+    let mut digits = String::new();
+    for c in lower.chars().chain(std::iter::once(' ')) {
+        if c.is_ascii_digit() {
+            digits.push(c);
+        } else if !digits.is_empty() {
+            if let Ok(n) = digits.parse() {
+                version.push(n);
+            }
+            digits.clear();
+        }
+    }
+    let class = if lower.contains("hotfix") {
+        0
+    } else if lower.contains("experimental") || version.is_empty() {
+        1
+    } else if lower.starts_with("proton ") {
+        3
+    } else {
+        2
+    };
+    (class, version)
+}
+
+/// The most preferred `proton` script under `roots` (see [`proton_rank`]; ties go to the later name).
 pub(crate) fn find_proton_under_roots(
     roots: &[PathBuf],
     searched: &mut Vec<PathBuf>,
 ) -> Option<PathBuf> {
-    let mut candidates = Vec::new();
+    let mut candidates: Vec<((u8, Vec<u64>), String, PathBuf)> = Vec::new();
     for root in roots {
         let Ok(rd) = std::fs::read_dir(root) else {
             continue;
@@ -694,12 +923,12 @@ pub(crate) fn find_proton_under_roots(
             if (dir_name.to_ascii_lowercase().contains("proton") || root.ends_with("compatibilitytools.d"))
                 && proton_bin.is_file()
             {
-                candidates.push(proton_bin);
+                candidates.push((proton_rank(&dir_name), dir_name, proton_bin));
             }
         }
     }
     candidates.sort();
-    candidates.pop()
+    candidates.pop().map(|(_, _, bin)| bin)
 }
 
 fn find_in_path(names: &[&str], searched: &mut Vec<PathBuf>) -> Option<PathBuf> {
@@ -879,6 +1108,10 @@ pub struct PipelineWarmStep {
 /// Pre-computed warm + launch invocation plan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchPlan {
+    /// One-time Proton prefix creation (`Preparing Wine prefix…`) that must finish before
+    /// `run_cmd`: `proton runinprefix` skips `setup_prefix()`, so a prefix Proton has never
+    /// initialised would fail or hang the run.
+    pub prefix_bootstrap: Option<PipelineWarmStep>,
     pub warm_cmd: Option<Vec<String>>,
     pub warm_env: Vec<(String, String)>,
     pub pipeline_steps: Vec<PipelineWarmStep>,
@@ -1112,13 +1345,15 @@ impl LaunchPlan {
             format!("{:.3}", 1000.0 / f64::from(fps_limit))
         };
         env.push(("BOXON_FRAME_INTERVAL_MS".to_owned(), frame_interval_env));
+        let log_dir = live_log_dir();
+        let log_file = |name: &str| log_dir.join(name).display().to_string();
         if cfg.diagnostic_log || is_diag {
-            env.push(("VKB_LIVE_LOG".to_owned(), "/tmp/vkback-live/vk.log".to_owned()));
+            env.push(("VKB_LIVE_LOG".to_owned(), log_file("vk.log")));
         }
         if is_diag || (is_pw && cfg.diagnostic_log) {
             env.push(("VKB_STATS".to_owned(), "1".to_owned()));
             env.push(("VKB_MARKS".to_owned(), "1".to_owned()));
-            env.push(("VKB_LIVE_SHOT".to_owned(), "/tmp/vkback-live/shot".to_owned()));
+            env.push(("VKB_LIVE_SHOT".to_owned(), log_file("shot")));
         }
         // INVARIANT: Always push explicit `BOXON_RT` (`"1"` or `"0"`) so `plan.env` and
         // `pipeline_steps` (`vk-store`) never depend implicitly on prior `overlay.conf` state.
@@ -1129,7 +1364,7 @@ impl LaunchPlan {
             ));
             env.push((
                 "VKB_PORTWATCH_CSV".to_owned(),
-                "/tmp/vkback-live/portwatch-frametimes.csv".to_owned(),
+                log_file("portwatch-frametimes.csv"),
             ));
         } else {
             env.push((
@@ -1233,6 +1468,11 @@ impl LaunchPlan {
                     env.push(("WINE_UPSCALER_REPLACE".to_owned(), "0".to_owned()));
                 }
                 env.push(("SteamAppId".to_owned(), "0".to_owned()));
+                // INVARIANT (#wayland-x11): Boxon presents through `winex11`; Proton's opt-in
+                // Wayland driver would open a blank window, so keep it off. `WINEDLLOVERRIDES`
+                // stays Proton's own (the stock-Wine branch below sets `winewayland.drv=d`).
+                env.push(("PROTON_ENABLE_WAYLAND".to_owned(), "0".to_owned()));
+                env.push(("PROTON_USE_WINEWAYLAND".to_owned(), "0".to_owned()));
             } else {
                 // INVARIANT: For stock system `wine`, isolate Boxon into its own prefix and
                 // disable Mono/Gecko installer popups so first-time launch never stalls.
@@ -1242,9 +1482,13 @@ impl LaunchPlan {
                         resolve_wine_prefix_path().display().to_string(),
                     ));
                 }
-                if std::env::var_os("WINEDLLOVERRIDES").is_none() {
-                    env.push(("WINEDLLOVERRIDES".to_owned(), "mscoree,mshtml=".to_owned()));
-                }
+                // Same `winewayland` guard as the Proton branch (#wayland-x11).
+                let overrides = std::env::var("WINEDLLOVERRIDES")
+                    .unwrap_or_else(|_| "mscoree,mshtml=".to_owned());
+                env.push((
+                    "WINEDLLOVERRIDES".to_owned(),
+                    steer_wine_to_x11(Some(&overrides)),
+                ));
             }
             if let Some(dll_path) = build_winedllpath(&runtime.boxon_bin, runtime.umem_so.as_deref()) {
                 env.push(("WINEDLLPATH".to_owned(), dll_path));
@@ -1369,7 +1613,17 @@ impl LaunchPlan {
             });
         }
 
+        let prefix_bootstrap = match (&runtime.runner_bin, &runtime.compat_data_path) {
+            (Some(runner), Some(compat))
+                if is_proton_runner(runner) && !proton_prefix_ready(compat) =>
+            {
+                Some(prefix_bootstrap_step(runner, &env))
+            }
+            _ => None,
+        };
+
         Self {
+            prefix_bootstrap,
             warm_cmd,
             warm_env,
             pipeline_steps,
@@ -1621,12 +1875,26 @@ where
 
     let cb = Arc::new(Mutex::new(on_line));
     let cb_out = Arc::clone(&cb);
+    // The first fatal line either stream prints (see `detect_fatal_line`): the wait loop below
+    // ends the session on it at once, so a window that will never draw is reported as a failure
+    // while the process is still alive instead of staying "Running" until the user closes it.
+    let fatal: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let fatal_out = Arc::clone(&fatal);
+    let fatal_err = Arc::clone(&fatal);
+    let note_fatal = |slot: &Mutex<Option<String>>, line: &str| {
+        if let Some(reason) = detect_fatal_line(line) {
+            slot.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert(reason);
+        }
+    };
     let stdout_handle = child.stdout.take().map(|pipe| {
         std::thread::spawn(move || {
             let mut buf = String::new();
             let reader = BufReader::new(pipe);
             for line in reader.lines().map_while(Result::ok) {
                 (cb_out.lock().unwrap_or_else(|e| e.into_inner()))(&line);
+                note_fatal(&fatal_out, &line);
                 buf.push_str(&line);
                 buf.push('\n');
             }
@@ -1640,6 +1908,7 @@ where
             let reader = BufReader::new(pipe);
             for line in reader.lines().map_while(Result::ok) {
                 (cb.lock().unwrap_or_else(|e| e.into_inner()))(&line);
+                note_fatal(&fatal_err, &line);
                 buf.push_str(&line);
                 buf.push('\n');
             }
@@ -1656,6 +1925,16 @@ where
             drop(stdout_handle);
             drop(stderr_handle);
             return (LaunchStatus::Stopped, String::new());
+        }
+        let fatal_reason = fatal.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(reason) = fatal_reason {
+            ctrl.active_pid.store(0, Ordering::Release);
+            terminate_process_tree(pid, program, args, env);
+            let _ = child.kill();
+            let _ = child.wait();
+            drop(stdout_handle);
+            drop(stderr_handle);
+            return (LaunchStatus::Failed(reason), String::new());
         }
         match child.try_wait() {
             Ok(Some(st)) => {
@@ -1708,6 +1987,11 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file in this host's per-user diagnostic directory (`live_log_dir`).
+    fn live_file(name: &str) -> String {
+        live_log_dir().join(name).display().to_string()
+    }
     use std::sync::Arc;
 
     #[test]
@@ -1806,6 +2090,22 @@ mod tests {
             ]
         );
         assert_eq!(plan.warm_cmd, None);
+        // The prefix does not exist yet: Proton must create it once before `runinprefix`.
+        let boot = plan.prefix_bootstrap.as_ref().expect("fresh prefix is bootstrapped");
+        assert_eq!(
+            boot.cmd,
+            vec![
+                "/home/user/.local/share/boxon-proton/proton-custom/proton",
+                "waitforexitandrun",
+                "wineboot",
+                "-u",
+            ]
+        );
+        assert_eq!(boot.label, "Preparing Wine prefix\u{2026}");
+        assert!(boot.env.iter().any(|(k, _)| k == "STEAM_COMPAT_DATA_PATH"));
+        // Boxon presents through X11: Proton is steered off its Wayland driver.
+        assert_eq!(env_of(&plan, "PROTON_ENABLE_WAYLAND").as_deref(), Some("0"));
+        assert_eq!(env_of(&plan, "PROTON_USE_WINEWAYLAND").as_deref(), Some("0"));
         assert_eq!(plan.pipeline_steps.len(), 4);
         assert_eq!(
             plan.pipeline_steps[0].cmd,
@@ -1907,6 +2207,7 @@ mod tests {
             diagnostic_log: true,
             use_gamescope: false,
             window_mode: "fullscreen".to_owned(),
+            render_scale_auto: true,
             ..global.clone()
         };
         let ov_cfg = EffectiveConfig::resolve(&ov_global, None);
@@ -1930,7 +2231,7 @@ mod tests {
         );
         assert_eq!(
             env_get(&ov_plan.env, "VKB_LIVE_LOG").as_deref(),
-            Some("/tmp/vkback-live/vk.log")
+            Some(live_file("vk.log").as_str())
         );
         assert_eq!(
             env_get(&ov_plan.env, "BOXON_WINDOW_MODE").as_deref(),
@@ -1938,6 +2239,17 @@ mod tests {
         );
         assert!(env_get(&ov_plan.env, "BOXON_RENDER_SCALE").is_none());
         assert!(env_get(&ov_plan.env, "BOXON_UPSCALER").is_none());
+
+        // A brand-new profile launches the safe Series S at 0.67x, not Series X at "Max".
+        let fresh = EffectiveConfig::resolve(&crate::config::GlobalConfig::default(), None);
+        let fresh_plan = LaunchPlan::build_warm_and_run_commands(
+            &rt,
+            Path::new("/path/to/game.exe"),
+            None,
+            &fresh,
+        );
+        assert_eq!(env_get(&fresh_plan.env, "BOXON_CONSOLE").as_deref(), Some("series-s"));
+        assert_eq!(env_get(&fresh_plan.env, "BOXON_RENDER_SCALE").as_deref(), Some("0.67"));
 
         let fsr_global = crate::config::GlobalConfig {
             upscaler: "fsr".to_owned(),
@@ -1976,13 +2288,13 @@ mod tests {
         );
         assert_eq!(
             env_get(&diag_plan.env, "VKB_LIVE_LOG").as_deref(),
-            Some("/tmp/vkback-live/vk.log")
+            Some(live_file("vk.log").as_str())
         );
         assert_eq!(env_get(&diag_plan.env, "VKB_STATS").as_deref(), Some("1"));
         assert_eq!(env_get(&diag_plan.env, "VKB_MARKS").as_deref(), Some("1"));
         assert_eq!(
             env_get(&diag_plan.env, "VKB_LIVE_SHOT").as_deref(),
-            Some("/tmp/vkback-live/shot")
+            Some(live_file("shot").as_str())
         );
         assert!(env_get(&diag_plan.env, "VKB_SHADER_OVERLAY").is_none());
 
@@ -2033,7 +2345,7 @@ mod tests {
         assert!(env_get(&pw_plan.env, "VKB_LIVE_SHOT").is_none());
         assert_eq!(
             env_get(&pw_plan.env, "VKB_PORTWATCH_CSV").as_deref(),
-            Some("/tmp/vkback-live/portwatch-frametimes.csv")
+            Some(live_file("portwatch-frametimes.csv").as_str())
         );
 
         let pw_fsr_diag_global = crate::config::GlobalConfig {
@@ -2066,7 +2378,7 @@ mod tests {
         assert_eq!(env_get(&pw_fsr_diag_plan.env, "BOXON_RT").as_deref(), Some("0"));
         assert_eq!(
             env_get(&pw_fsr_diag_plan.env, "VKB_LIVE_LOG").as_deref(),
-            Some("/tmp/vkback-live/vk.log")
+            Some(live_file("vk.log").as_str())
         );
         assert_eq!(
             env_get(&pw_fsr_diag_plan.env, "VKB_STATS").as_deref(),
@@ -2078,7 +2390,7 @@ mod tests {
         );
         assert_eq!(
             env_get(&pw_fsr_diag_plan.env, "VKB_LIVE_SHOT").as_deref(),
-            Some("/tmp/vkback-live/shot")
+            Some(live_file("shot").as_str())
         );
         assert!(!pw_fsr_diag_plan.run_cmd.iter().any(|a| a == "gamescope"));
 
@@ -3045,5 +3357,272 @@ INVALID_LINE
             find_input_so(&[Path::new("/nonexistent"), tmp.path()]),
             Some(so)
         );
+    }
+
+    fn env_of(plan: &LaunchPlan, key: &str) -> Option<String> {
+        plan.env.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+    }
+
+    fn fake_proton(root: &Path, name: &str) -> PathBuf {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("proton"), b"#!/bin/sh").unwrap();
+        dir.join("proton")
+    }
+
+    #[test]
+    fn proton_versions_sort_numerically_and_official_beats_hotfix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let common = tmp.path().join("common");
+        for name in ["Proton 9.0", "Proton 10.0", "Proton 9.0-4", "Proton Hotfix"] {
+            fake_proton(&common, name);
+        }
+        let mut searched = Vec::new();
+        assert_eq!(
+            find_proton_under_roots(std::slice::from_ref(&common), &mut searched),
+            Some(common.join("Proton 10.0/proton")),
+            "10.0 outranks 9.0 (a string sort puts `Proton 9.0` last)"
+        );
+
+        let only_old = tmp.path().join("old");
+        for name in ["Proton Hotfix", "Proton 9.0-4", "Proton 9.0"] {
+            fake_proton(&only_old, name);
+        }
+        assert_eq!(
+            find_proton_under_roots(std::slice::from_ref(&only_old), &mut searched),
+            Some(only_old.join("Proton 9.0-4/proton")),
+            "official stable beats Proton Hotfix; 9.0-4 is newer than 9.0"
+        );
+
+        let ge = tmp.path().join("compatibilitytools.d");
+        for name in ["GE-Proton9-27", "GE-Proton10-4", "GE-Proton10-12", "GE-Proton9-5"] {
+            fake_proton(&ge, name);
+        }
+        assert_eq!(
+            find_proton_under_roots(std::slice::from_ref(&ge), &mut searched),
+            Some(ge.join("GE-Proton10-12/proton")),
+            "GE-Proton10-12 > 10-4 > 9-27"
+        );
+        assert!(proton_rank("Proton - Experimental") < proton_rank("GE-Proton9-1"));
+        assert!(proton_rank("GE-Proton9-1") < proton_rank("Proton 8.0"));
+        assert!(proton_rank("Proton Hotfix") < proton_rank("Proton - Experimental"));
+    }
+
+    #[test]
+    fn steam_proton_roots_include_flatpak_steam() {
+        let roots = steam_proton_roots(Some(Path::new("/home/u")));
+        for want in [
+            "/home/u/.local/share/Steam/steamapps/common",
+            "/home/u/.steam/steam/compatibilitytools.d",
+            "/home/u/.var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common",
+            "/home/u/.var/app/com.valvesoftware.Steam/.local/share/Steam/compatibilitytools.d",
+            "/usr/share/steam/compatibilitytools.d",
+        ] {
+            assert!(roots.contains(&PathBuf::from(want)), "missing {want}");
+        }
+
+        // A Flatpak Steam's Proton is found through those roots.
+        let tmp = tempfile::tempdir().unwrap();
+        let flatpak = tmp
+            .path()
+            .join(".var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common");
+        let proton = fake_proton(&flatpak, "Proton 10.0");
+        let mut searched = Vec::new();
+        assert_eq!(
+            find_proton_under_roots(&steam_proton_roots(Some(tmp.path())), &mut searched),
+            Some(proton)
+        );
+    }
+
+    #[test]
+    fn boxon_prefix_is_preferred_over_the_legacy_one_unless_configured() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let own = home.join(".local/share/boxon/proton-compat");
+        let legacy = home.join(".local/share/victory-proton-custom");
+
+        // Nothing exists: Boxon's own (to be created and bootstrapped).
+        assert_eq!(compat_data_path_from(None, Some(home), None), own);
+        // Only the legacy prefix exists: it is still reused rather than rebuilt.
+        std::fs::create_dir_all(&legacy).unwrap();
+        assert_eq!(compat_data_path_from(None, Some(home), None), legacy);
+        // Both exist: Boxon's own wins.
+        std::fs::create_dir_all(&own).unwrap();
+        assert_eq!(compat_data_path_from(None, Some(home), None), own);
+        // A `boxon-proton-custom` set up by the user outranks the default location.
+        let custom = home.join(".local/share/boxon-proton-custom");
+        std::fs::create_dir_all(&custom).unwrap();
+        assert_eq!(compat_data_path_from(None, Some(home), None), custom);
+        // An explicit `STEAM_COMPAT_DATA_PATH` outranks all of them.
+        assert_eq!(
+            compat_data_path_from(Some(legacy.clone()), Some(home), None),
+            legacy
+        );
+        // XDG data home places Boxon's own prefix.
+        let xdg = home.join("xdg");
+        assert_eq!(
+            compat_data_path_from(None, None, Some(&xdg)),
+            xdg.join("boxon/proton-compat")
+        );
+    }
+
+    #[test]
+    fn an_uninitialised_proton_prefix_is_bootstrapped_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let compat = tmp.path().join("compat");
+        std::fs::create_dir_all(&compat).unwrap();
+        assert!(!proton_prefix_ready(&compat));
+        std::fs::create_dir_all(compat.join("pfx")).unwrap();
+        assert!(!proton_prefix_ready(&compat), "an empty pfx is not initialised");
+        std::fs::write(compat.join("pfx/system.reg"), b"WINE REGISTRY").unwrap();
+        assert!(proton_prefix_ready(&compat));
+
+        let rt = |compat: &Path| RuntimePaths {
+            boxon_bin: PathBuf::from("/b/boxon.exe"),
+            host_boxon_bin: None,
+            vk_store_bin: None,
+            runner_bin: Some(PathBuf::from("/p/proton")),
+            umem_so: None,
+            compat_data_path: Some(compat.to_path_buf()),
+            compat_client_path: None,
+        };
+        let cfg = EffectiveConfig::resolve(&crate::config::GlobalConfig::default(), None);
+        let plan = |compat: &Path| {
+            LaunchPlan::build_warm_and_run_commands(&rt(compat), Path::new("/g.exe"), None, &cfg)
+        };
+        assert!(plan(&compat).prefix_bootstrap.is_none(), "ready prefix: no bootstrap");
+        let fresh = tmp.path().join("fresh");
+        let boot = plan(&fresh).prefix_bootstrap.expect("fresh prefix");
+        assert_eq!(boot.cmd, vec!["/p/proton", "waitforexitandrun", "wineboot", "-u"]);
+        // The run itself still goes through `runinprefix`, after the bootstrap.
+        assert_eq!(plan(&fresh).run_cmd[1], "runinprefix");
+    }
+
+    #[test]
+    fn x11_preflight_and_winewayland_steering() {
+        assert!(check_x11_display(Some(":0")).is_ok());
+        let err = check_x11_display(None).unwrap_err();
+        assert!(err.contains("DISPLAY") && err.contains("XWayland"), "{err}");
+        assert!(check_x11_display(Some("  ")).is_err());
+
+        assert_eq!(steer_wine_to_x11(None), "winewayland.drv=d");
+        assert_eq!(
+            steer_wine_to_x11(Some("mscoree,mshtml=")),
+            "mscoree,mshtml=;winewayland.drv=d"
+        );
+        assert_eq!(
+            steer_wine_to_x11(Some("winewayland.drv=n")),
+            "winewayland.drv=n",
+            "an explicit user choice is kept"
+        );
+
+        // A stock-wine launch carries the guard together with the Mono/Gecko opt-out.
+        let rt = RuntimePaths {
+            boxon_bin: PathBuf::from("/b/boxon.exe"),
+            host_boxon_bin: None,
+            vk_store_bin: None,
+            runner_bin: Some(PathBuf::from("/usr/bin/wine")),
+            umem_so: None,
+            compat_data_path: None,
+            compat_client_path: None,
+        };
+        let cfg = EffectiveConfig::resolve(&crate::config::GlobalConfig::default(), None);
+        let plan = LaunchPlan::build_warm_and_run_commands(&rt, Path::new("/g.exe"), None, &cfg);
+        let overrides = plan
+            .env
+            .iter()
+            .find(|(k, _)| k == "WINEDLLOVERRIDES")
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+        assert!(overrides.contains("winewayland.drv=d"), "{overrides}");
+        // Gamescope brings its own X server; a plain Wine launch needs the host's.
+        assert!(plan_needs_host_x11(&plan, &rt));
+        let mut gs = plan.clone();
+        gs.run_cmd.insert(0, "gamescope".to_owned());
+        assert!(!plan_needs_host_x11(&gs, &rt));
+    }
+
+    #[test]
+    fn diagnostic_logs_live_in_a_per_user_directory() {
+        assert_eq!(
+            live_log_dir_from(Some("/run/user/1000"), Some(1000)),
+            PathBuf::from("/run/user/1000/boxon")
+        );
+        assert_eq!(
+            live_log_dir_from(None, Some(1000)),
+            PathBuf::from("/tmp/boxon-1000")
+        );
+        assert_eq!(
+            live_log_dir_from(Some(" "), Some(7)),
+            PathBuf::from("/tmp/boxon-7")
+        );
+        assert_ne!(live_log_dir(), PathBuf::from("/tmp/vkback-live"));
+    }
+
+    #[test]
+    fn missing_runtime_tools_names_every_absent_helper() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path();
+        let rt = RuntimePaths {
+            boxon_bin: bin.join("boxon-release.exe"),
+            host_boxon_bin: None,
+            vk_store_bin: Some(bin.join("vk-store")),
+            runner_bin: Some(PathBuf::from("/p/proton")),
+            umem_so: None,
+            compat_data_path: None,
+            compat_client_path: None,
+        };
+        assert_eq!(
+            missing_runtime_tools(&rt),
+            vec!["libvkback_unix.so", "translate-dir", "dxil-probe", "rect-gs"]
+        );
+        let mut full = RuntimePaths {
+            umem_so: Some(bin.join("libvkback_unix.so")),
+            ..rt
+        };
+        for f in ["translate-dir", "dxil-probe", "rect-gs"] {
+            std::fs::write(bin.join(f), b"x").unwrap();
+        }
+        assert!(missing_runtime_tools(&full).is_empty());
+        full.vk_store_bin = None;
+        assert_eq!(missing_runtime_tools(&full), vec!["vk-store"]);
+    }
+
+    #[test]
+    fn renderer_start_failure_is_fatal_but_recoverable_errors_are_not() {
+        let why = detect_fatal_session_output(
+            "",
+            "vkback live: ERROR renderer did not start: no shader cache key: boom\n",
+        )
+        .expect("renderer did not start is fatal");
+        assert!(why.contains("renderer did not start") && why.contains("no shader cache key"), "{why}");
+        assert!(
+            detect_fatal_session_output("vkback live: renderer did not start: no thread\n", "")
+                .is_some()
+        );
+        assert!(detect_fatal_session_output(
+            "vkback live: ERROR page-mapping copy 3 of queue 0x1 not done after 5 s; its queue goes on without it (map-order)\n",
+            ""
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn a_renderer_that_never_starts_fails_the_session_while_the_process_is_alive() {
+        let ctrl = LaunchController::default();
+        let started = Instant::now();
+        let (st, _) = run_isolated_child_streaming(
+            Path::new("/bin/sh"),
+            &["-c", "echo 'vkback live: ERROR renderer did not start: no device' >&2; sleep 30"],
+            &[],
+            None,
+            &ctrl,
+            |_| {},
+        );
+        assert!(started.elapsed() < Duration::from_secs(20), "waited for the process");
+        match st {
+            LaunchStatus::Failed(msg) => assert!(msg.contains("renderer did not start"), "{msg}"),
+            other => panic!("expected a failure, got {other:?}"),
+        }
     }
 }

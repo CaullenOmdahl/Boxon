@@ -119,9 +119,11 @@ impl Default for GlobalConfig {
             runtime_path: String::new(),
             wine_path: String::new(),
             backend: "vulkan".to_owned(),
-            console_profile: "series-x".to_owned(),
+            // Safe first-run profile (#gui-defaults): Series S at 0.67x fits an 8 GB GPU; Series X
+            // at 1.00x ("Max") exhausts its VRAM. Auto-tune raises it for bigger cards.
+            console_profile: "series-s".to_owned(),
             gpu_selector: String::new(),
-            render_scale: 1.0,
+            render_scale: 0.67,
             fps_limit: 60,
             fps_title_native: false,
             cache_dir: String::new(),
@@ -142,7 +144,7 @@ impl Default for GlobalConfig {
             window_mode: "borderless".to_owned(),
             launch_mode: "normal".to_owned(),
             upscaler: "auto".to_owned(),
-            render_scale_auto: true,
+            render_scale_auto: false,
             mip_drop: 0,
             streaming_budget_mb: 0,
             shadow_scale: "native".to_owned(),
@@ -1632,5 +1634,16 @@ mod tests {
         .unwrap();
         let c = load_global_config(&path).unwrap().controller;
         assert!(c.nintendo_labels && c.calibration.is_empty());
+    }
+
+    #[test]
+    fn new_profiles_default_to_the_safe_series_s_profile() {
+        let d = GlobalConfig::default();
+        assert_eq!(d.console_profile, "series-s");
+        assert!((d.render_scale - 0.67).abs() < 0.001);
+        assert!(!d.render_scale_auto, "the 0.67x default is honoured, not left to `auto`");
+        assert_eq!(d.output_resolution, "1920x1080");
+        let eff = EffectiveConfig::resolve(&d, None);
+        assert_eq!(eff.console_profile, "series-s");
     }
 }
