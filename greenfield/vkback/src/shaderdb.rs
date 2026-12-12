@@ -592,6 +592,11 @@ impl Writer {
         }
     }
 
+    /// Bytes waiting in the queue now (the footprint's writer bucket, #275).
+    pub fn queued_bytes(&self) -> usize {
+        self.lock().bytes
+    }
+
     /// Waits until everything pushed is written or lost (tools and tests); `false` past `timeout`.
     pub fn flush(&self, timeout: Duration) -> bool {
         let q = self.lock();

@@ -107,6 +107,9 @@ impl Live {
             }
             (self.log)(&format!("  shaders so far: cache entries unusable and made again {}; {}", crate::shader::cache_remade_report(), crate::xlate::report()));
             (self.log)(&format!("  {}", self.be.cfg.tools.report()));
+            for l in self.be.footprint_lines() {
+                (self.log)(&l);
+            }
             // INVARIANT (#232): the texture-life and memory lines (2-3 ms each to build) are written
             // at the next two presents, so the window's present carries neither.
             self.tele_deferred = 2;

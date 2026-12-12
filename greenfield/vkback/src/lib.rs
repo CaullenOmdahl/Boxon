@@ -98,6 +98,7 @@ mod pins;
 mod imgpool;
 mod xlate;
 pub mod shaderstore;
+pub mod footprint;
 pub mod shaderdb;
 pub mod state;
 mod backend_diag;

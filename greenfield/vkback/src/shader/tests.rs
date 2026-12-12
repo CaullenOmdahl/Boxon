@@ -483,3 +483,132 @@ fn tool_candidates_checks_user_dirs_before_system_lib_dirs() {
     assert!(xdg_idx < sys_idx);
     assert!(sys_idx < local_sys_idx);
 }
+
+// ---- #275: releasing the containers a run keeps in memory once the store has them ----
+
+#[test]
+fn the_container_release_is_on_unless_switched_off() {
+    use crate::shader::tools::release_enabled;
+    assert!(release_enabled(None) && release_enabled(Some("")) && release_enabled(Some("1")));
+    for off in ["0", "off", "OFF", "false", " 0 "] {
+        assert!(!release_enabled(Some(off)), "{off:?}");
+    }
+}
+
+/// INVARIANT (#275): a container whose write was dropped (the writer was behind) stays in memory
+/// until the store has it; the release pass hands it to the writer again and the commit frees it.
+/// A late translation (a compile after the release) reads it back from the store.
+#[cfg(unix)]
+#[test]
+fn a_release_pass_persists_a_stuck_container_then_frees_it_and_a_late_compile_reloads_it() {
+    let (d, translate_dir, probe) = fake_tools("release");
+    let source = d.join("store").join(shaderdb::SOURCE_FILE);
+    let tools = Tools::live(Some(source.clone()), d.join("store").join("db").join("tr-test.sqlite"), translate_dir, probe);
+    // The writer dropped this container's write: it is in memory only (what `write_created` leaves then).
+    let bytes = b"console container bytes".to_vec();
+    let hash = crate::shaderstore::hex(&crate::shaderstore::hash16(&bytes));
+    assert!(tools.mem.container_new("vertex", &hash, bytes.clone()).is_some());
+    let held = tools.mem.held();
+    assert_eq!((held.entries, held.bytes, held.released), (1, bytes.len() as u64, 0));
+    assert_eq!(tools.footprint_buckets().containers, bytes.len() as u64, "the footprint's container bucket");
+    assert!(Db::open(&source, Kind::Source).map_or(true, |s| s.container("vertex", &hash).unwrap().is_none()), "not in the store yet");
+
+    let pass = tools.release_after_warmup();
+    assert_eq!((pass.resubmitted, pass.resubmitted_bytes, pass.in_use, pass.pinned, pass.refused), (1, bytes.len() as u64, 0, 0, 0));
+    let writer = tools.writer.as_ref().unwrap();
+    assert!(writer.flush(std::time::Duration::from_secs(20)));
+    assert_eq!((writer.dropped.load(Relaxed), writer.failed.load(Relaxed)), (0, 0), "{}", writer.report());
+    // Committed: the bytes left memory, the key stays (the store has it), the store has the bytes.
+    let held = tools.mem.held();
+    assert_eq!((held.entries, held.bytes, held.released), (0, 0, 1));
+    assert!(tools.container_written("vertex", &hash));
+    assert_eq!(Db::open(&source, Kind::Source).unwrap().container("vertex", &hash).unwrap().as_deref(), Some(&bytes[..]));
+    // A late pipeline compile still works: the container comes back from the store.
+    assert_eq!(&**tools.container("vertex", &hash).unwrap(), &bytes[..]);
+    assert_eq!(settled(|| tools.obtain("vertex", &hash)).unwrap().user_dwords, 16);
+    // A second pass has nothing to do.
+    let again = tools.release_after_warmup();
+    assert_eq!((again.resubmitted, again.in_use, again.refused), (0, 0, 0));
+    assert!(tools.release_report().contains("2 passes, 1 handed to the writer again"), "{}", tools.release_report());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// INVARIANT (#275): no release while a compile still references a container: a pass skips bytes
+/// somebody else holds, leaves them in memory, and frees them in a later pass once they are let go.
+#[cfg(unix)]
+#[test]
+fn a_container_a_compile_holds_is_not_released_until_it_lets_go() {
+    let (d, translate_dir, probe) = fake_tools("release-held");
+    let source = d.join("store").join(shaderdb::SOURCE_FILE);
+    let tools = Tools::live(Some(source.clone()), d.join("store").join("db").join("tr-test.sqlite"), translate_dir, probe);
+    let bytes = b"held by a translation".to_vec();
+    let hash = crate::shaderstore::hex(&crate::shaderstore::hash16(&bytes));
+    tools.mem.container_new("pixel", &hash, bytes.clone());
+    // A translation job's own handle (`Tools::container` from memory).
+    let job = tools.container("pixel", &hash).unwrap();
+    let pass = tools.release_after_warmup();
+    assert_eq!((pass.in_use, pass.resubmitted), (1, 0));
+    let writer = tools.writer.as_ref().unwrap();
+    assert!(writer.flush(std::time::Duration::from_secs(20)));
+    assert_eq!(tools.mem.held().entries, 1, "still in memory while the job holds it");
+    assert_eq!(&job[..], &bytes[..]);
+    drop(job);
+    let pass = tools.release_after_warmup();
+    assert_eq!((pass.in_use, pass.resubmitted), (0, 1));
+    assert!(writer.flush(std::time::Duration::from_secs(20)));
+    assert_eq!(tools.mem.held(), crate::shader::tools::release::Held { entries: 0, bytes: 0, released: 1 });
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A holder's bytes survive the commit that clears the map's slot.
+#[cfg(unix)]
+#[test]
+fn a_holders_bytes_outlive_the_release() {
+    let (d, translate_dir, probe) = fake_tools("release-outlive");
+    let source = d.join("store").join(shaderdb::SOURCE_FILE);
+    let tools = Tools::live(Some(source), d.join("store").join("db").join("tr-test.sqlite"), translate_dir, probe);
+    let bytes = b"outlives the map".to_vec();
+    let hash = crate::shaderstore::hex(&crate::shaderstore::hash16(&bytes));
+    let kept = tools.mem.container_new("compute", &hash, bytes.clone()).unwrap();
+    tools.store(Write::Container { stage: "compute".into(), hash: hash.clone(), code: kept.clone() }).unwrap();
+    assert!(tools.writer.as_ref().unwrap().flush(std::time::Duration::from_secs(20)));
+    assert_eq!(tools.mem.held().entries, 0);
+    assert_eq!(&**kept, &bytes[..]);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A run without a store has no copy but the memory: nothing is released, counted as pinned.
+#[cfg(unix)]
+#[test]
+fn a_run_without_a_store_pins_its_containers() {
+    let (d, translate_dir, probe) = fake_tools("release-nostore");
+    let tools = Tools::live(None, d.join("run").join("tr-test.sqlite"), translate_dir, probe);
+    crate::shaderstore::write_created(&tools, false, vec![("vertex".into(), b"only copy".to_vec())], None);
+    assert!(!tools.has_store());
+    let pass = tools.release_after_warmup();
+    assert_eq!((pass.pinned, pass.resubmitted, pass.in_use), (1, 0, 0));
+    assert_eq!(tools.mem.held().entries, 1);
+    let hash = crate::shaderstore::hex(&crate::shaderstore::hash16(b"only copy"));
+    assert_eq!(settled(|| tools.obtain("vertex", &hash)).unwrap().user_dwords, 16);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A writer that refuses (its queue is full) leaves the bytes where they are; the next pass tries again.
+#[test]
+fn a_refused_write_keeps_the_bytes_for_the_next_pass() {
+    let mem = Mem::default();
+    mem.container_new("vertex", "aa", vec![1, 2, 3]);
+    let pass = mem.release_pass(true, |_, _, _| false);
+    assert_eq!((pass.refused, pass.resubmitted), (1, 0));
+    assert_eq!(mem.held().entries, 1);
+    // The retry persists; `written` (the writer's callback) is what clears the slot.
+    let mut seen = vec![];
+    let pass = mem.release_pass(true, |stage, hash, bytes| {
+        seen.push((stage.to_owned(), hash.to_owned(), bytes.len()));
+        mem.written(&Write::Container { stage: stage.to_owned(), hash: hash.to_owned(), code: bytes.clone() });
+        true
+    });
+    assert_eq!((pass.resubmitted, pass.resubmitted_bytes), (1, 3));
+    assert_eq!(seen, [("vertex".to_owned(), "aa".to_owned(), 3)]);
+    assert_eq!(mem.held(), crate::shader::tools::release::Held { entries: 0, bytes: 0, released: 1 });
+}

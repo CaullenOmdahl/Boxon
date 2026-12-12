@@ -43,6 +43,8 @@ impl VulkanBackend {
             let dbuf1 = d.buffer(2048 * sampler_size, vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT | vk::BufferUsageFlags::TRANSFER_DST, false)?;
             desccheck::set_bases(dbuf0.addr, dbuf1.addr);
             let stage = d.buffer(STAGE_SIZE, vk::BufferUsageFlags::TRANSFER_SRC, true)?;
+            // #275: the footprint line names the staging buffer's configured size (not what is resident).
+            crate::footprint::STAGING_BYTES.store(STAGE_SIZE, std::sync::atomic::Ordering::Relaxed);
             let mut tl = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
             let timeline = d.dev.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut tl), None).map_err(e)?;
             // umem's sparse unbinds wait for this timeline at the last value submitted (`dev::submit_on`).
