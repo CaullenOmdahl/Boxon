@@ -473,8 +473,7 @@ pub unsafe fn describe(instance: &ash::Instance, pdev: vk::PhysicalDevice) -> Gp
     let f = instance.get_physical_device_features(pdev);
     let qfs = instance.get_physical_device_queue_family_properties(pdev);
     let mp = instance.get_physical_device_memory_properties(pdev);
-    let local_heap = mp.memory_heaps[..mp.memory_heap_count as usize].iter()
-        .filter(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)).map(|h| h.size).max().unwrap_or(0);
+    let local_heap = largest_device_local_heap(&mp).map_or(0, |h| mp.memory_heaps[h as usize].size);
     let text = |c: Result<&std::ffi::CStr, _>| c.map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
     GpuInfo {
         name: text(props.device_name_as_c_str()),
@@ -515,6 +514,70 @@ pub fn list() -> Result<Vec<GpuInfo>, String> {
     }
 }
 
+/// The device's real VRAM heap: the index of the largest `DEVICE_LOCAL` heap (the first of equal
+/// sizes), or `None` when no heap is device-local. The one rule for "how much VRAM does this card
+/// have": [`describe`] (`GpuInfo::local_heap`), [`clamp_vram_limit_for_device`] and the `auto`
+/// streaming budget ([`local_heap_budget`], vkback `streambudget`, #272) all use it.
+///
+/// INVARIANT (#272): never the heap of the first `DEVICE_LOCAL | HOST_VISIBLE` type (`Kind::Vram`):
+/// without resizable BAR, RADV and the NVIDIA driver put that type on a separate ~256 MiB
+/// CPU-visible heap, while the rest of VRAM (where `OPTIMAL` images are placed) is another heap.
+/// On a UMA / integrated device the largest device-local heap is the carve-out or the shared
+/// system-RAM heap; callers clamp what they derive from it (`streambudget` never exceeds the
+/// legacy soft-cap ceiling).
+pub fn largest_device_local_heap(mp: &vk::PhysicalDeviceMemoryProperties) -> Option<u32> {
+    let n = (mp.memory_heap_count as usize).min(mp.memory_heaps.len());
+    let mut best: Option<(u32, u64)> = None;
+    for (i, h) in mp.memory_heaps[..n].iter().enumerate() {
+        if h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+            && best.is_none_or(|(_, s)| h.size > s)
+        {
+            best = Some((i as u32, h.size));
+        }
+    }
+    best.map(|(i, _)| i)
+}
+
+/// `Budget` of heap `h` from the device's memory properties and, when `VK_EXT_memory_budget` is
+/// enabled, its budget properties (`heap_budget`/`heap_usage` of that heap, `budget_ext = true`);
+/// without the extension the budget is the heap size and the usage a placeholder `0`. `held` and
+/// `used` are left `0` (they are per-`Kind`, `Memory::budget`). Pure: unit-tested with injected
+/// heap layouts.
+pub fn heap_budget_of(
+    mp: &vk::PhysicalDeviceMemoryProperties,
+    bud: Option<&vk::PhysicalDeviceMemoryBudgetPropertiesEXT<'_>>,
+    h: u32,
+) -> crate::Budget {
+    let h = h as usize;
+    let size = mp.memory_heaps.get(h).map_or(0, |x| x.size);
+    match bud {
+        Some(b) => crate::Budget {
+            heap_size: size,
+            heap_budget: b.heap_budget.get(h).copied().unwrap_or(0),
+            heap_usage: b.heap_usage.get(h).copied().unwrap_or(0),
+            budget_ext: true,
+            ..Default::default()
+        },
+        None => crate::Budget {
+            heap_size: size,
+            heap_budget: size,
+            heap_usage: 0,
+            budget_ext: false,
+            ..Default::default()
+        },
+    }
+}
+
+/// The largest `DEVICE_LOCAL` heap ([`largest_device_local_heap`]) and its [`heap_budget_of`], or
+/// `None` when the device has no device-local heap. What the `auto` streaming budget tiers from
+/// (#272); `Memory::local_heap_budget` is this over the live device.
+pub fn local_heap_budget(
+    mp: &vk::PhysicalDeviceMemoryProperties,
+    bud: Option<&vk::PhysicalDeviceMemoryBudgetPropertiesEXT<'_>>,
+) -> Option<(u32, crate::Budget)> {
+    largest_device_local_heap(mp).map(|h| (h, heap_budget_of(mp, bud, h)))
+}
+
 /// Clamps `vram_limit` based on detected device-local physical VRAM so low-VRAM GPUs (<= 8 GiB)
 /// reserve room for host render targets and image arenas instead of letting guest write-combined
 /// heaps claim 3.5 GiB of device-local VRAM before spilling to GTT-WC.
@@ -533,11 +596,7 @@ pub fn effective_vram_limit(vram_bytes: u64, requested: Option<u64>) -> Option<u
 }
 
 pub(crate) fn clamp_vram_limit_for_device(mp: &vk::PhysicalDeviceMemoryProperties, cfg: &mut crate::Config) {
-    let vram_bytes = (0..mp.memory_heap_count)
-        .filter(|&i| mp.memory_heaps[i as usize].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
-        .map(|i| mp.memory_heaps[i as usize].size)
-        .max()
-        .unwrap_or(0);
+    let vram_bytes = largest_device_local_heap(mp).map_or(0, |h| mp.memory_heaps[h as usize].size);
     let prev = cfg.vram_limit;
     cfg.vram_limit = effective_vram_limit(vram_bytes, prev);
     if cfg.vram_limit != prev {
@@ -742,5 +801,99 @@ mod tests {
         assert_eq!((depth, in_str), (0, false));
         let e = report(&[], Some("pci:zz"), LIVE, &[], true);
         assert!(e.contains(r#""chosen":null"#) && e.contains(r#""error":"GPU selector \"pci:zz\": not a PCI address"#), "{e}");
+    }
+
+    /// `heaps`: (size, device-local); one type per heap (the selection reads heaps only).
+    fn heaps(hs: &[(u64, bool)]) -> vk::PhysicalDeviceMemoryProperties {
+        let mut mp = vk::PhysicalDeviceMemoryProperties {
+            memory_heap_count: hs.len() as u32,
+            ..Default::default()
+        };
+        for (i, &(size, local)) in hs.iter().enumerate() {
+            let flags = if local {
+                vk::MemoryHeapFlags::DEVICE_LOCAL
+            } else {
+                vk::MemoryHeapFlags::empty()
+            };
+            mp.memory_heaps[i] = vk::MemoryHeap { size, flags };
+        }
+        mp
+    }
+
+    /// INVARIANT (#272): the largest `DEVICE_LOCAL` heap, not the ~256 MiB BAR heap a card without
+    /// resizable BAR also marks device-local; the first of equal sizes; `None` without one.
+    #[test]
+    fn largest_device_local_heap_skips_the_bar_heap_and_host_heaps() {
+        let g = crate::GIB;
+        let m = crate::MIB;
+        assert_eq!(
+            largest_device_local_heap(&heaps(&[(8 * g, true), (32 * g, false), (256 * m, true)])),
+            Some(0)
+        );
+        assert_eq!(
+            largest_device_local_heap(&heaps(&[(256 * m, true), (32 * g, false), (8 * g, true)])),
+            Some(2)
+        );
+        assert_eq!(
+            largest_device_local_heap(&heaps(&[(6 * g, true), (6 * g, true)])),
+            Some(0)
+        );
+        assert_eq!(
+            largest_device_local_heap(&heaps(&[(24 * g, true)])),
+            Some(0)
+        );
+        assert_eq!(largest_device_local_heap(&heaps(&[(32 * g, false)])), None);
+        assert_eq!(largest_device_local_heap(&heaps(&[])), None);
+        // `memory_heap_count` bounds the scan: a stale larger heap past it is ignored.
+        let mut mp = heaps(&[(4 * g, true)]);
+        mp.memory_heaps[1] = vk::MemoryHeap {
+            size: 16 * g,
+            flags: vk::MemoryHeapFlags::DEVICE_LOCAL,
+        };
+        assert_eq!(largest_device_local_heap(&mp), Some(0));
+    }
+
+    #[test]
+    fn heap_budget_of_reads_the_extension_only_when_given() {
+        let g = crate::GIB;
+        let mp = heaps(&[(8 * g, true), (32 * g, false), (256 * crate::MIB, true)]);
+        let plain = heap_budget_of(&mp, None, 0);
+        assert_eq!(
+            (
+                plain.heap_size,
+                plain.heap_budget,
+                plain.heap_usage,
+                plain.budget_ext
+            ),
+            (8 * g, 8 * g, 0, false)
+        );
+        let mut bud = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        bud.heap_budget[0] = 7 * g;
+        bud.heap_usage[0] = g;
+        bud.heap_budget[2] = 200 * crate::MIB;
+        let (h, b) = local_heap_budget(&mp, Some(&bud)).unwrap();
+        assert_eq!(
+            (h, b.heap_size, b.heap_budget, b.heap_usage, b.budget_ext),
+            (0, 8 * g, 7 * g, g, true)
+        );
+        assert_eq!((b.held, b.used), (0, 0));
+        assert!(local_heap_budget(&heaps(&[(32 * g, false)]), Some(&bud)).is_none());
+        // Out-of-range heap index: zeros, no panic.
+        assert_eq!(heap_budget_of(&mp, None, 99).heap_size, 0);
+    }
+
+    /// `vram_limit` clamping and the `auto` streaming budget read the same heap.
+    #[test]
+    fn vram_limit_clamp_uses_the_largest_device_local_heap() {
+        let g = crate::GIB;
+        let mut cfg = crate::Config {
+            vram_limit: None,
+            ..Default::default()
+        };
+        clamp_vram_limit_for_device(
+            &heaps(&[(8 * g, true), (32 * g, false), (256 * crate::MIB, true)]),
+            &mut cfg,
+        );
+        assert_eq!(cfg.vram_limit, effective_vram_limit(8 * g, None));
     }
 }
