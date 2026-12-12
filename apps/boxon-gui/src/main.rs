@@ -4,6 +4,7 @@
 
 mod backend;
 mod config;
+mod controllers;
 mod desktop;
 mod gpu;
 mod keys;
@@ -22,6 +23,11 @@ fn main() {
             backend::save_config,
             keys::key_bindings_view,
             keys::key_bindings_edit,
+            controllers::controllers_view,
+            controllers::controllers_edit,
+            controllers::controllers_detect,
+            controllers::controllers_db_check,
+            controllers::controllers_prompt_status,
             backend::auto_tune_system,
             backend::rescan_library,
             backend::refresh_hardware,

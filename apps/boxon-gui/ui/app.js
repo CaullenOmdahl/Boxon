@@ -28,6 +28,9 @@ const state = {
   // Keyboard rebinding (#274): the view from `key_bindings_view`, the slot waiting for a key
   // press, a conflict waiting for "Replace", and the host's own key labels when available.
   keys: { view: null, loading: false, failed: false, capture: null, conflict: null, layoutMap: null },
+  // Controllers (#284): the view from `controllers_view` for `profile`, the last device scan,
+  // the mapping-file check, the published prompt style, and a running Gamepad API listen.
+  ctl: { view: null, loading: false, failed: false, profile: "all", detect: null, detecting: false, dbCheck: null, prompt: null, listen: null, focus: null },
 };
 
 function inferOverlayProfileMode(cfg) {
@@ -723,7 +726,7 @@ function renderProfiles() {
                    .join("")}
                </div>
 
-               <div class="form-label">Controller lightbar ${hintTip("DualSense lightbar color (BOXON_DS_LIGHTBAR). Dynamic is the runtime's own blue and what the Series S / Series X profiles lock; Off turns it dark; the others hold one color.")}</div>
+               <div class="form-label">Controller lightbar ${hintTip("DualSense and DualShock 4 lightbar color (BOXON_DS_LIGHTBAR). Dynamic is the runtime's own blue and what the Series S / Series X profiles lock; Off turns it dark; the others hold one color.")}</div>
                <div class="segmented">
                  ${[
                    ["dynamic", "Dynamic"],
@@ -1069,6 +1072,7 @@ function renderSettings() {
     </div>
 
     ${renderKeyboardPanel()}
+    ${renderControllersPanel()}
   `;
 }
 
@@ -1269,6 +1273,396 @@ function bindKeyboardHandlers(root) {
   });
 }
 
+// ---- Controllers (#284) ---------------------------------------------------------------------
+// The remap, feel and device settings live in `state.config.controller` (`ControllerSettings`);
+// every remap edit goes through `controllers_edit` (`controllers.rs`), the same code the runtime
+// resolves profiles with. Targets are the same actions the keyboard binds (#274). Detection reads
+// Linux sysfs and never opens a device. Lightbar color and trigger haptics stay in Overlay &
+// Profiles -> Custom, because the Series profiles lock them.
+
+// Browser "standard" Gamepad API button index -> SDL control id (6 and 7 are the triggers,
+// which are axes here; 17 is the touchpad click where the browser reports it).
+const STANDARD_GAMEPAD_CONTROLS = [
+  "a", "b", "x", "y", "leftshoulder", "rightshoulder", null, null, "back", "start",
+  "leftstick", "rightstick", "dpup", "dpdown", "dpleft", "dpright", "guide", "touchpad",
+];
+
+function ctlSettings() {
+  if (!state.config.controller) state.config.controller = {};
+  return state.config.controller;
+}
+
+async function refreshControllerView() {
+  if (state.ctl.loading) return;
+  state.ctl.loading = true;
+  try {
+    state.ctl.view = await invoke("controllers_view", { settings: ctlSettings(), profile: state.ctl.profile });
+    state.ctl.prompt = await invoke("controllers_prompt_status");
+  } catch (e) {
+    state.ctl.failed = true; // do not retry on every render
+    addToast("fault", "Controllers:", e);
+  } finally {
+    state.ctl.loading = false;
+  }
+  if (state.view === "settings") render();
+}
+
+async function refreshControllerDevices() {
+  state.ctl.detecting = true;
+  render();
+  try {
+    state.ctl.detect = await invoke("controllers_detect", { mappingDb: ctlSettings().mapping_db || "" });
+  } catch (e) {
+    addToast("fault", "Controller detection:", e);
+  } finally {
+    state.ctl.detecting = false;
+  }
+  if (state.view === "settings") render();
+}
+
+async function saveControllerSettings() {
+  try {
+    state.hardware = await invoke("save_config", { cfg: state.config });
+  } catch (e) {
+    addToast("fault", "Save failed:", e);
+  }
+  await refreshControllerView();
+}
+
+async function applyControllerEdit(op) {
+  let r;
+  try {
+    r = await invoke("controllers_edit", { settings: ctlSettings(), profile: state.ctl.profile, op });
+  } catch (e) {
+    addToast("fault", "Controllers:", e);
+    return;
+  }
+  state.ctl.view = r.view;
+  if (r.status === "ok") {
+    state.config.controller = r.settings;
+    try {
+      state.hardware = await invoke("save_config", { cfg: state.config });
+    } catch (e) {
+      addToast("fault", "Save failed:", e);
+    }
+  } else {
+    addToast("fault", "Controllers:", `Not applied (${r.status}).`);
+  }
+  render();
+}
+
+function featureBadges(features, compact) {
+  return features
+    .filter((f) => f.state !== "absent")
+    .map((f) => {
+      const tip = f.state === "driven" ? (f.detail ? `Driven: ${f.detail}` : "Driven") : `Not driven: ${f.detail}`;
+      const mark = f.state === "driven" ? "" : " (off)";
+      return `<span class="chip ctl-feature ctl-${f.state}" title="${esc(tip)}">${esc(f.label)}${compact ? "" : mark}</span>`;
+    })
+    .join("");
+}
+
+const MAPPING_TEXT = {
+  not_needed: "Read through XInput",
+  built_in: "Built-in mapping",
+  user: "Mapping from your file",
+  missing: "No mapping line: add one to your mapping file to use it in HID mode",
+};
+
+function renderControllerDevices() {
+  const d = state.ctl.detect;
+  const body = !d
+    ? `<div class="muted" style="font-size:12.5px;">Press Refresh to list connected controllers.</div>`
+    : !d.supported || !d.devices.length
+      ? `<div class="muted" style="font-size:12.5px;">${esc(d.message)}</div>`
+      : d.devices
+          .map(
+            (dev) => `
+          <div class="ctl-device">
+            <div><b>${esc(dev.family.label)}</b> <span class="muted" style="font-size:12px;">${esc(dev.name)} &middot; ${esc(dev.vendor)}:${esc(dev.product)} &middot; ${dev.bus === "bluetooth" ? "Bluetooth" : dev.bus === "usb" ? "USB" : "Other bus"}</span></div>
+            <div class="muted" style="font-size:12px;${dev.mapping === "missing" ? "color:var(--fault);" : ""}">${esc(MAPPING_TEXT[dev.mapping] || dev.mapping)}</div>
+            <div class="ctl-features">${featureBadges(dev.family.features, false)}</div>
+          </div>`
+          )
+          .join("");
+  return `
+    <div class="form-row" style="justify-content:space-between;margin-top:4px;">
+      <div style="font-weight:700;">Connected controllers</div>
+      <button class="btn btn-sm" id="btn-ctl-detect" type="button" ${state.ctl.detecting ? "disabled" : ""}>${state.ctl.detecting ? "Scanning..." : "Refresh"}</button>
+    </div>
+    ${body}`;
+}
+
+function renderControllersPanel() {
+  const s = ctlSettings();
+  const cv = state.ctl.view;
+  const header = `
+    <div class="panel-title">Controllers</div>
+    <p class="muted" style="margin:0 0 12px;font-size:12.5px;">
+      Xbox pads are read through XInput. DualSense, DualShock 4, DualShock 3 and Switch Pro pads are read directly,
+      and other pads through a mapping line (SDL GameControllerDB format) from your own file.
+      Remaps apply per controller family on top of "All controllers". Changes apply the next time a game starts.
+      Lightbar color and trigger haptics are in Overlay &amp; Profiles, Custom.
+    </p>`;
+  if (!cv) return `<div class="panel">${header}<div class="muted">${state.ctl.failed ? "Controller settings could not be loaded." : "Loading controller settings..."}</div></div>`;
+
+  const targetOptions = (current) =>
+    [`<option value="none" ${current === "none" ? "selected" : ""}>Nothing</option>`]
+      .concat(cv.targets.map((t) => `<option value="${t.id}" ${current === t.id ? "selected" : ""}>${esc(t.group)}: ${esc(t.label)}</option>`))
+      .join("");
+  const targetLabel = (id) => (id === "none" ? "Nothing" : cv.targets.find((t) => t.id === id)?.label || id);
+  const profile = cv.profiles.find((p) => p.key === cv.profile);
+  const family = cv.families.find((f) => f.id === cv.profile);
+  const listen = state.ctl.listen;
+  const padApi = typeof navigator.getGamepads === "function";
+
+  const controls = cv.controls
+    .map((c) => {
+      const changed = c.target !== c.inherited;
+      const focus = state.ctl.focus === c.id;
+      return `<div class="key-row ${focus ? "ctl-focus" : ""}">
+        <div class="key-action">${esc(c.label)}${c.extra ? ` <span class="muted" style="font-size:11px;">extra</span>` : ""}</div>
+        <div class="key-slots">
+          <select class="select ctl-select" data-ctl-target="${c.id}">${targetOptions(c.target)}</select>
+          ${changed ? `<span class="muted" style="font-size:12px;">was ${esc(targetLabel(c.inherited))}</span>` : ""}
+        </div>
+        <div>${changed ? `<button class="btn btn-sm" data-ctl-revert="${c.id}" data-ctl-to="${c.inherited}" type="button">Reset</button>` : ""}</div>
+      </div>`;
+    })
+    .join("");
+  const axisLabel = (id) => cv.axes.find((a) => a.id === id)?.label || id;
+  const axes = cv.axes
+    .map((a) => {
+      const changed = a.source !== a.inherited_source || a.inverted !== a.inherited_inverted;
+      return `<div class="key-row">
+        <div class="key-action">${esc(a.label)}</div>
+        <div class="key-slots">
+          <select class="select ctl-select" data-ctl-axis="${a.id}">
+            ${cv.axis_ids.map((id) => `<option value="${id}" ${a.source === id ? "selected" : ""}>${esc(axisLabel(id))}</option>`).join("")}
+          </select>
+          <label class="form-row" style="cursor:pointer;gap:6px;"><input type="checkbox" data-ctl-invert="${a.id}" ${a.inverted ? "checked" : ""}><span style="font-size:12.5px;">Invert</span></label>
+        </div>
+        <div>${changed ? `<button class="btn btn-sm" data-ctl-axis-revert="${a.id}" data-ctl-to="${a.inherited_source}" data-ctl-inv="${a.inherited_inverted}" type="button">Reset</button>` : ""}</div>
+      </div>`;
+    })
+    .join("");
+  const notes = (cv.notes || []).map((n) => `<div class="muted" style="font-size:12px;">${esc(n)}</div>`).join("");
+  const db = state.ctl.dbCheck;
+  const prompt = state.ctl.prompt;
+  const deadzone = Number(s.deadzone ?? 0);
+  const outer = Number(s.outer_threshold ?? 1);
+  const gain = Number(state.config.rumble_gain_db ?? 0);
+
+  return `
+    <div class="panel">
+      ${header}
+      ${renderControllerDevices()}
+
+      <div class="form-grid" style="margin-top:16px;">
+        <div class="form-label">Prompt style ${hintTip("Which button glyphs a title profile or mod hook should show. Auto follows the pad in slot 1. The run publishes the result to prompt-style.txt in the launcher's config folder; Boxon ships no glyphs itself.")}</div>
+        <div class="form-row">
+          <div class="segmented">
+            ${cv.prompt_styles
+              .map((p) => `<button class="seg-btn ${(s.prompt_style || "auto") === p ? "active" : ""}" data-ctl-prompt="${p}" type="button">${p === "playstation" ? "PlayStation" : p[0].toUpperCase() + p.slice(1)}</button>`)
+              .join("")}
+          </div>
+          <span class="muted" style="font-size:12px;">${prompt && prompt.published ? `Last run: ${esc(prompt.style)} (slot 1: ${esc(prompt.slot0)})` : "Not published yet"}</span>
+        </div>
+
+        <div class="form-label">Player LEDs ${hintTip("DualSense, DualShock 4 / 3 and Switch Pro player lights show the pad's slot, as the console does. Xbox 360 pads light their own ring.")}</div>
+        <div class="segmented">
+          ${cv.player_leds
+            .map((p) => `<button class="seg-btn ${(s.player_leds || "slot") === p ? "active" : ""}" data-ctl-leds="${p}" type="button">${p === "slot" ? "Show slot" : "Off"}</button>`)
+            .join("")}
+        </div>
+
+        <div class="form-label">Nintendo buttons ${hintTip("Off (console behaviour): the bottom face button is A on every pad. On: Switch pads are read by their labels, so the button marked A (on the right) is A.")}</div>
+        <label class="form-row" style="cursor:pointer;"><input id="chk-ctl-nintendo" type="checkbox" ${s.nintendo_labels ? "checked" : ""}><span>Read Switch pads by label</span></label>
+
+        <div class="form-label">Stick dead zone ${hintTip("Radial inner dead zone of both sticks. 0 is the console behaviour.")}</div>
+        <div class="form-row"><input id="rng-ctl-deadzone" type="range" min="0" max="${cv.max_deadzone}" step="0.01" value="${deadzone}"><span class="muted" id="lbl-ctl-deadzone">${Math.round(deadzone * 100)}%</span></div>
+
+        <div class="form-label">Stick outer threshold ${hintTip("Deflection that already reads as full. 100% is the console behaviour.")}</div>
+        <div class="form-row"><input id="rng-ctl-outer" type="range" min="0.5" max="1" step="0.01" value="${outer}"><span class="muted" id="lbl-ctl-outer">${Math.round(outer * 100)}%</span></div>
+
+        <div class="form-label">Rumble strength ${hintTip("Gain on every rumble motor and trigger effect, XInput and HID pads alike (BOXON_HAPTICS_GAIN_DB). 0 dB is unchanged.")}</div>
+        <div class="form-row"><input id="rng-ctl-gain" type="range" min="-30" max="6" step="1" value="${gain}"><span class="muted" id="lbl-ctl-gain">${gain > 0 ? "+" : ""}${gain} dB</span></div>
+
+        <div class="form-label">Mapping file ${hintTip("Your own SDL GameControllerDB-format file. Its Windows lines override Boxon's built-in ones; pads without a built-in line (8BitDo in D-input mode, Joy-Con, other HID pads) need one here.")}</div>
+        <div class="form-row">
+          <input class="input grow" id="inp-ctl-db" type="text" value="${esc(s.mapping_db || "")}" placeholder="None (built-in lines only)">
+          <button class="btn" id="btn-ctl-db-browse" type="button">Browse...</button>
+          <button class="btn" id="btn-ctl-db-check" type="button">Check</button>
+        </div>
+        ${db ? `<div></div><div class="muted" style="font-size:12px;${db.ok ? "" : "color:var(--fault);"}">${esc(db.message)}${db.errors.slice(0, 5).map((e) => `<div>${esc(e)}</div>`).join("")}</div>` : ""}
+      </div>
+
+      <div class="form-row" style="margin-top:18px;justify-content:space-between;">
+        <div class="form-row">
+          <span style="font-weight:700;">Remap</span>
+          <select class="select" id="sel-ctl-profile">
+            ${cv.profiles.map((p) => `<option value="${p.key}" ${p.key === cv.profile ? "selected" : ""}>${esc(p.label)}${p.customized ? " *" : ""}</option>`).join("")}
+          </select>
+        </div>
+        <div class="form-row">
+          <button class="btn btn-sm" id="btn-ctl-listen" type="button" ${padApi ? "" : 'disabled title="This launcher\'s web view has no Gamepad API; pick the control from the list."'}>${listen ? "Press a button on the pad..." : "Find a button by pressing it"}</button>
+          <button class="btn btn-sm" id="btn-ctl-reset-profile" type="button" ${profile && profile.customized ? "" : "disabled"}>Reset ${esc(profile ? profile.label : "")}</button>
+        </div>
+      </div>
+      ${family ? `<div class="ctl-features" style="margin-top:6px;">${featureBadges(family.features, false)}</div>` : ""}
+      <div class="key-table" style="margin-top:8px;"><div class="key-group">Buttons</div>${controls}<div class="key-group">Axes</div>${axes}</div>
+      ${notes}
+      <details style="margin-top:14px;">
+        <summary class="muted" style="cursor:pointer;font-size:12.5px;">Supported controllers and features</summary>
+        ${cv.families
+          .map((f) => `<div class="ctl-device"><div><b>${esc(f.label)}</b> <span class="muted" style="font-size:12px;">${esc(f.group)}</span></div><div class="ctl-features">${featureBadges(f.features, false)}</div></div>`)
+          .join("")}
+      </details>
+    </div>`;
+}
+
+function stopPadListen() {
+  if (state.ctl.listen) cancelAnimationFrame(state.ctl.listen.frame);
+  state.ctl.listen = null;
+}
+
+function startPadListen() {
+  const pressed = () =>
+    Array.from(navigator.getGamepads() || [])
+      .filter(Boolean)
+      .map((p) => p.buttons.map((b) => b.pressed));
+  const baseline = pressed();
+  const started = performance.now();
+  const tick = () => {
+    if (!state.ctl.listen) return;
+    const now = pressed();
+    for (let pi = 0; pi < now.length; pi++) {
+      const idx = now[pi].findIndex((down, i) => down && !(baseline[pi] && baseline[pi][i]));
+      if (idx >= 0) {
+        stopPadListen();
+        const control = STANDARD_GAMEPAD_CONTROLS[idx];
+        if (control) {
+          state.ctl.focus = control;
+          render();
+          document.querySelector(`[data-ctl-target="${control}"]`)?.focus();
+        } else {
+          addToast("fault", "Controllers:", idx === 6 || idx === 7 ? "Triggers are axes: remap them under Axes." : "The browser does not name that button; pick it from the list.");
+          render();
+        }
+        return;
+      }
+    }
+    if (performance.now() - started > 10000) {
+      stopPadListen();
+      addToast("fault", "Controllers:", "No button press seen. The web view may not see this pad; pick the control from the list.");
+      render();
+      return;
+    }
+    state.ctl.listen.frame = requestAnimationFrame(tick);
+  };
+  state.ctl.listen = { frame: requestAnimationFrame(tick) };
+}
+
+function bindControllerHandlers(root) {
+  const s = ctlSettings();
+  const setAndSave = (fn) => {
+    fn();
+    saveControllerSettings();
+  };
+  root.querySelectorAll("[data-ctl-prompt]").forEach((btn) => {
+    btn.onclick = () => setAndSave(() => (s.prompt_style = btn.dataset.ctlPrompt));
+  });
+  root.querySelectorAll("[data-ctl-leds]").forEach((btn) => {
+    btn.onclick = () => setAndSave(() => (s.player_leds = btn.dataset.ctlLeds));
+  });
+  const chk = root.querySelector("#chk-ctl-nintendo");
+  if (chk) chk.onchange = () => setAndSave(() => (s.nintendo_labels = chk.checked));
+  const slider = (id, label, fmt, apply) => {
+    const el = root.querySelector(`#${id}`);
+    if (!el) return;
+    el.oninput = () => {
+      const l = root.querySelector(`#${label}`);
+      if (l) l.textContent = fmt(Number(el.value));
+    };
+    el.onchange = () => setAndSave(() => apply(Number(el.value)));
+  };
+  slider("rng-ctl-deadzone", "lbl-ctl-deadzone", (v) => `${Math.round(v * 100)}%`, (v) => (s.deadzone = v));
+  slider("rng-ctl-outer", "lbl-ctl-outer", (v) => `${Math.round(v * 100)}%`, (v) => (s.outer_threshold = v));
+  slider("rng-ctl-gain", "lbl-ctl-gain", (v) => `${v > 0 ? "+" : ""}${v} dB`, (v) => (state.config.rumble_gain_db = v));
+  const db = root.querySelector("#inp-ctl-db");
+  if (db) {
+    db.onchange = () =>
+      setAndSave(() => {
+        s.mapping_db = db.value.trim();
+        state.ctl.dbCheck = null;
+      });
+  }
+  const on = (id, fn) => {
+    const el = root.querySelector(`#${id}`);
+    if (el) el.onclick = fn;
+  };
+  on("btn-ctl-detect", () => refreshControllerDevices());
+  on("btn-ctl-db-browse", async () => {
+    try {
+      const picked = await invoke("pick_file_dialog", { title: "Choose a controller mapping file", startDir: s.mapping_db || "" });
+      if (picked) {
+        s.mapping_db = picked;
+        state.ctl.dbCheck = await invoke("controllers_db_check", { path: picked });
+        await saveControllerSettings();
+      }
+    } catch (e) {
+      addToast("fault", "Mapping file:", e);
+    }
+  });
+  on("btn-ctl-db-check", async () => {
+    try {
+      state.ctl.dbCheck = await invoke("controllers_db_check", { path: s.mapping_db || "" });
+    } catch (e) {
+      addToast("fault", "Mapping file:", e);
+    }
+    render();
+  });
+  on("btn-ctl-reset-profile", () => applyControllerEdit({ op: "reset_profile" }));
+  on("btn-ctl-listen", () => {
+    if (state.ctl.listen) stopPadListen();
+    else startPadListen();
+    render();
+  });
+  const profileSel = root.querySelector("#sel-ctl-profile");
+  if (profileSel) {
+    profileSel.onchange = () => {
+      state.ctl.profile = profileSel.value;
+      state.ctl.focus = null;
+      state.ctl.view = null;
+      refreshControllerView();
+    };
+  }
+  root.querySelectorAll("[data-ctl-target]").forEach((sel) => {
+    sel.onchange = () => {
+      state.ctl.focus = null;
+      applyControllerEdit({ op: "bind", control: sel.dataset.ctlTarget, target: sel.value });
+    };
+  });
+  root.querySelectorAll("[data-ctl-revert]").forEach((btn) => {
+    btn.onclick = () => applyControllerEdit({ op: "bind", control: btn.dataset.ctlRevert, target: btn.dataset.ctlTo });
+  });
+  const axisEdit = (axis) => {
+    const src = root.querySelector(`[data-ctl-axis="${axis}"]`);
+    const inv = root.querySelector(`[data-ctl-invert="${axis}"]`);
+    applyControllerEdit({ op: "set_axis", axis, source: src.value, inverted: inv.checked });
+  };
+  root.querySelectorAll("[data-ctl-axis]").forEach((sel) => {
+    sel.onchange = () => axisEdit(sel.dataset.ctlAxis);
+  });
+  root.querySelectorAll("[data-ctl-invert]").forEach((chk) => {
+    chk.onchange = () => axisEdit(chk.dataset.ctlInvert);
+  });
+  root.querySelectorAll("[data-ctl-axis-revert]").forEach((btn) => {
+    btn.onclick = () =>
+      applyControllerEdit({ op: "set_axis", axis: btn.dataset.ctlAxisRevert, source: btn.dataset.ctlTo, inverted: btn.dataset.ctlInv === "true" });
+  });
+}
+
 function renderProblems() {
   const failing = (state.hardware.checks || []).filter((c) => !c.ok);
   return `
@@ -1435,6 +1829,11 @@ function render() {
   if (state.view === "settings") {
     bindKeyboardHandlers(container);
     if (!state.keys.view && !state.keys.failed) refreshKeyView();
+    bindControllerHandlers(container);
+    if (!state.ctl.view && !state.ctl.failed) refreshControllerView();
+    if (!state.ctl.detect && !state.ctl.detecting) refreshControllerDevices();
+  } else if (state.ctl.listen) {
+    stopPadListen();
   }
   bindActionButtons(container);
   renderWarmOnly();

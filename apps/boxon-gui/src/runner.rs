@@ -1098,6 +1098,21 @@ impl LaunchPlan {
             "BOXON_KEY_BINDINGS".to_owned(),
             cfg.key_bindings_env.clone(),
         ));
+        // INVARIANT (#284): always push every controller variable (`ControllerSettings::to_env`,
+        // empty / identity values for the defaults), the rumble gain and the prompt-style file, so
+        // a stale shell value never changes a launcher run and a CLI run without them maps pads
+        // the same way (Rule 10). `boxon-hle` `pad_map` and `dualsense_output::Haptics` read them.
+        for (key, value) in &cfg.controller_env {
+            env.push(((*key).to_owned(), value.clone()));
+        }
+        env.push((
+            "BOXON_HAPTICS_GAIN_DB".to_owned(),
+            crate::config::normalize_rumble_gain(cfg.rumble_gain_db).to_string(),
+        ));
+        env.push((
+            "BOXON_PROMPT_STYLE_FILE".to_owned(),
+            cfg.prompt_style_file.clone(),
+        ));
         let window_mode = match cfg.window_mode.trim().to_ascii_lowercase().as_str() {
             "fullscreen" => "fullscreen",
             "windowed" => "windowed",
@@ -2416,6 +2431,79 @@ INVALID_LINE
         assert!(runtime.notes.is_empty());
         assert_eq!(runtime.bindings.keys(Action::A), &[sc::SPACE]);
         assert_eq!(runtime.bindings.keys(Action::X), &[0x27]);
+    }
+
+    /// #284: every controller variable is always exported (identity values by default), and a
+    /// remap saved in the launcher reaches the HLE's mapper unchanged: config -> launch env ->
+    /// `ControllerSettings::from_vars` (what `pad_map::settings` runs) -> `Mapper`.
+    #[test]
+    fn controller_settings_round_trip_through_the_launch_env() {
+        use boxon_core::controller::remap::PlayerLeds;
+        use boxon_core::controller::{Control, ControllerSettings, Family, LogicalPad};
+        use boxon_core::key_bindings::Action;
+        let rt = RuntimePaths {
+            boxon_bin: PathBuf::from("/home/user/.cache/boxon-vulkan/bin/boxon-release.exe"),
+            host_boxon_bin: None,
+            vk_store_bin: None,
+            runner_bin: Some(PathBuf::from("proton")),
+            umem_so: None,
+            compat_data_path: Some(PathBuf::from("/tmp/compat-data")),
+            compat_client_path: None,
+        };
+        let env_of = |global: &crate::config::GlobalConfig, prompt_file: &str| {
+            let mut cfg = EffectiveConfig::resolve(global, None);
+            cfg.prompt_style_file = prompt_file.to_owned();
+            LaunchPlan::build_warm_and_run_commands(&rt, Path::new("app.exe"), None, &cfg).env
+        };
+        let get = |env: &[(String, String)], key: &str| {
+            env.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+        };
+
+        let defaults = env_of(&crate::config::GlobalConfig::default(), "");
+        for (key, value) in ControllerSettings::default().to_env() {
+            assert_eq!(get(&defaults, key), Some(value), "{key}");
+        }
+        assert_eq!(get(&defaults, "BOXON_PAD_REMAP").as_deref(), Some(""));
+        assert_eq!(
+            get(&defaults, "BOXON_HAPTICS_GAIN_DB").as_deref(),
+            Some("0")
+        );
+        assert_eq!(
+            get(&defaults, "BOXON_PROMPT_STYLE_FILE").as_deref(),
+            Some("")
+        );
+
+        let mut global = crate::config::GlobalConfig {
+            rumble_gain_db: -6.0,
+            ..Default::default()
+        };
+        global.controller.bind("all", "paddle1", "a").unwrap();
+        global
+            .controller
+            .bind("dualsense", "touchpad", "view")
+            .unwrap();
+        global.controller.player_leds = PlayerLeds::Off;
+        global.controller.deadzone = 0.1;
+        let env = env_of(&global, "/cfg/prompt-style.txt");
+        assert_eq!(
+            get(&env, "BOXON_PAD_REMAP").as_deref(),
+            Some("all:paddle1=a|dualsense:touchpad=view")
+        );
+        assert_eq!(get(&env, "BOXON_HAPTICS_GAIN_DB").as_deref(), Some("-6"));
+        assert_eq!(
+            get(&env, "BOXON_PROMPT_STYLE_FILE").as_deref(),
+            Some("/cfg/prompt-style.txt")
+        );
+        let (runtime, notes) = ControllerSettings::from_vars(|k| get(&env, k));
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(runtime, global.controller.normalized());
+        let mut pad = LogicalPad::default();
+        pad.press(Control::Paddle1);
+        pad.press(Control::Touchpad);
+        let out = runtime.mapper(Family::DualSense).apply(pad);
+        assert!(out.holds(Action::A) && out.holds(Action::View));
+        let out = runtime.mapper(Family::XboxSeries).apply(pad);
+        assert!(out.holds(Action::A) && !out.holds(Action::View));
     }
 
     #[test]
