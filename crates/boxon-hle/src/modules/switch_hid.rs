@@ -14,7 +14,12 @@
 //! argument `0x30`) and turns each one into the *same* [`RawState`] a simple
 //! report gives ([`full_report`]), calibrated, so the mapping line (built-in
 //! or the user's) is unchanged. If the pad never answers, it stays in simple
-//! mode and reads as before, uncalibrated. At the end of the process the
+//! mode and reads as before, uncalibrated. The retries ([`Setup`]) are paced
+//! by a monotonic clock, not by input (a pad in simple mode reports only
+//! changes), and the switch is sent again until a full report arrives
+//! (bounded, [`MODE_ATTEMPTS`]); "reading full reports" is claimed then, not
+//! when the request is sent. Every request, and the restore, is as long as
+//! the pad's own output report ([`padded`]). At the end of the process the
 //! reader puts it back in simple mode ([`report_mode_request`] `0x3F`),
 //! unless the pad was already sending full reports when it was found
 //! ([`FoundMode`]: another driver, such as Linux `hid-nintendo` or Steam,
@@ -49,6 +54,8 @@
 //! (`Family::support`, `Feature::FactoryCalibration`).
 //!
 //! Threading: values only.
+
+use std::time::Duration;
 
 use boxon_core::controller::calibrate::AxisCal;
 use boxon_core::controller::sdl::RawState;
@@ -349,6 +356,206 @@ impl CalRead {
     }
 }
 
+/// A pad's output report with `report` padded with zeroes to the pad's own
+/// output report length `len` (`HidP_GetCaps`' `OutputReportByteLength`:
+/// 49 over Bluetooth, usually 64 over USB). A longer request is kept whole.
+///
+/// INVARIANT (#297): the setup requests and the exit restore
+/// ([`restore_simple_mode`]) both pad through this one function, so no
+/// write uses a length other than the one the pad declared (a HID write of
+/// any other length fails).
+pub fn padded(mut report: Vec<u8>, len: usize) -> Vec<u8> {
+    report.resize(len.max(report.len()), 0);
+    report
+}
+
+/// Somewhere output reports go (a pad's write handle; a fake in tests).
+pub trait Device {
+    /// Writes one whole output report; `false` when the write failed.
+    fn write(&mut self, report: &[u8]) -> bool;
+}
+
+/// Monotonic time for retry pacing, as the time since some fixed origin
+/// (`Instant`-based on a pad, a settable fake in tests).
+pub trait Clock {
+    fn now(&self) -> Duration;
+}
+
+/// Puts a pad back in simple HID mode (the end of the process), padding the
+/// request to the pad's own output length `len` as the setup does
+/// ([`padded`]). Best effort: nothing waits on a reply.
+pub fn restore_simple_mode(device: &mut impl Device, len: usize) -> bool {
+    device.write(&padded(report_mode_request(0, SIMPLE_REPORT), len))
+}
+
+/// How long an SPI read may go unanswered before it is sent again, and how
+/// many times it is sent.
+pub const SPI_RETRY: Duration = Duration::from_millis(500);
+pub const SPI_ATTEMPTS: u32 = 3;
+/// How long the switch to full reports may go without a full report before
+/// it is sent again, and how many times it is sent.
+pub const MODE_RETRY: Duration = Duration::from_millis(500);
+pub const MODE_ATTEMPTS: u32 = 5;
+
+/// What the setup did that the reader logs or records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Event {
+    /// The calibration block is in and the first switch to full reports is
+    /// sent. The pad may now be in full mode, so `restore` says whether it
+    /// goes back to simple mode at exit ([`FoundMode::restore`]).
+    SwitchSent { user_block: bool, restore: bool },
+    /// The first full report arrived: the pad is calibrated and read in
+    /// full mode from here on.
+    FullReports,
+    /// The pad never answered the calibration read (simple mode,
+    /// uncalibrated).
+    CalibrationUnanswered,
+    /// The pad answered the calibration read but sent no full report after
+    /// every switch request (simple mode, uncalibrated).
+    FullReportsUnanswered,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    /// SPI reads in flight.
+    Reading,
+    /// Switch requests in flight, no full report seen yet.
+    Switching,
+    /// A full report has arrived.
+    Full,
+    /// Out of tries; the pad stays in simple mode.
+    GaveUp,
+}
+
+/// Reading a Switch Pro's stick calibration and switching it to full
+/// reports (`#297`): SPI reads at connect (sent again while unanswered),
+/// then the switch request, sent again until a full report (`0x30`) arrives,
+/// each retry paced by the clock, not by input (a Switch Pro in simple mode
+/// sends reports only when something changes, so a quiet pad would
+/// otherwise stall its own setup). Until a full report, and for good if the
+/// pad never answers, it reads in simple mode as before, uncalibrated.
+///
+/// Threading: values only. The caller calls [`Setup::tick`] on a timer and
+/// [`Setup::on_report`] for each input report, serialised (one lock).
+pub struct Setup<D, C> {
+    device: D,
+    clock: C,
+    len: usize,
+    counter: u8,
+    read: CalRead,
+    found: FoundMode,
+    phase: Phase,
+    attempts: u32,
+    sent: Option<Duration>,
+    cal: Option<SwitchCal>,
+    switch_attempts: u32,
+    switch_sent: Duration,
+}
+
+impl<D: Device, C: Clock> Setup<D, C> {
+    /// A setup for a pad whose output reports are `len` bytes; the first SPI
+    /// reads are sent now. Events are appended to `events`.
+    pub fn start(device: D, clock: C, len: usize, events: &mut Vec<Event>) -> Self {
+        let mut setup = Setup {
+            device,
+            clock,
+            len,
+            counter: 0,
+            read: CalRead::default(),
+            found: FoundMode::default(),
+            phase: Phase::Reading,
+            attempts: 0,
+            sent: None,
+            cal: None,
+            switch_attempts: 0,
+            switch_sent: Duration::ZERO,
+        };
+        setup.tick(events);
+        setup
+    }
+
+    fn send(&mut self, mut report: Vec<u8>) {
+        self.counter = self.counter.wrapping_add(1);
+        report[1] = self.counter & 0x0f;
+        self.device.write(&padded(report, self.len));
+    }
+
+    fn send_switch(&mut self, now: Duration, events: &mut Vec<Event>) {
+        if self.switch_attempts == 0 {
+            events.push(Event::SwitchSent {
+                user_block: self.read.user.is_some(),
+                restore: self.found.restore().is_some(),
+            });
+        }
+        self.send(report_mode_request(0, FULL_REPORT));
+        self.switch_attempts += 1;
+        self.switch_sent = now;
+    }
+
+    /// Sends what is due: unanswered reads, or the switch to full reports.
+    /// Call it on a timer; it does nothing before a retry is due.
+    pub fn tick(&mut self, events: &mut Vec<Event>) {
+        let now = self.clock.now();
+        match self.phase {
+            Phase::Reading => {
+                let due = self.sent.is_none_or(|t| now.saturating_sub(t) >= SPI_RETRY);
+                let out_of_tries = self.attempts >= SPI_ATTEMPTS;
+                if self.read.done() || (self.read.factory.is_some() && out_of_tries && due) {
+                    self.cal = self.read.cal();
+                    self.phase = Phase::Switching;
+                    self.send_switch(now, events);
+                } else if due && !out_of_tries {
+                    for range in self.read.missing() {
+                        self.send(spi_read_request(0, range));
+                    }
+                    self.attempts += 1;
+                    self.sent = Some(now);
+                } else if due && self.read.factory.is_none() {
+                    self.phase = Phase::GaveUp;
+                    events.push(Event::CalibrationUnanswered);
+                }
+            }
+            Phase::Switching if now.saturating_sub(self.switch_sent) >= MODE_RETRY => {
+                if self.switch_attempts < MODE_ATTEMPTS {
+                    self.send_switch(now, events);
+                } else {
+                    self.phase = Phase::GaveUp;
+                    events.push(Event::FullReportsUnanswered);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Takes one input report: an SPI reply is kept, a full report becomes
+    /// the calibrated raw state (`None` for everything else, which the
+    /// simple-mode path reads as before).
+    pub fn on_report(&mut self, report: &[u8], events: &mut Vec<Event>) -> Option<RawState> {
+        if self.phase == Phase::Reading {
+            self.found.on_report(report);
+        }
+        self.read.on_report(report);
+        // INVARIANT (#297): "full reports" is claimed only once one has
+        // arrived after the switch request, never on the request alone (a
+        // lost request leaves the pad in simple mode); a full report after
+        // the give-up still counts (a late reply to a request).
+        if report.first() == Some(&FULL_REPORT)
+            && self.cal.is_some()
+            && matches!(self.phase, Phase::Switching | Phase::GaveUp)
+        {
+            self.phase = Phase::Full;
+            events.push(Event::FullReports);
+        }
+        self.tick(events);
+        full_report(report, self.cal.as_ref()?)
+    }
+
+    /// Nothing more to send: full reports are flowing, or it gave up.
+    pub fn settled(&self) -> bool {
+        matches!(self.phase, Phase::Full | Phase::GaveUp)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -494,6 +701,222 @@ mod tests {
         let mut empty = FoundMode::default();
         empty.on_report(&[]);
         assert_eq!(empty.restore(), Some(SIMPLE_REPORT));
+    }
+
+    /// A fake pad: records every write, and rejects any whose length is not
+    /// the pad's own output length (as a HID write of another length fails).
+    #[derive(Clone)]
+    struct FakePad {
+        len: usize,
+        writes: std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>>,
+    }
+
+    impl FakePad {
+        fn new(len: usize) -> Self {
+            FakePad {
+                len,
+                writes: Default::default(),
+            }
+        }
+
+        /// The subcommand ids written so far (`0x10` read, `0x03` mode).
+        fn subcommands(&self) -> Vec<(u8, u8)> {
+            self.writes
+                .borrow()
+                .iter()
+                .map(|r| (r[10], r[11]))
+                .collect()
+        }
+
+        fn count(&self, id: u8, arg: u8) -> usize {
+            self.subcommands()
+                .into_iter()
+                .filter(|&(i, a)| i == id && (id != 0x03 || a == arg))
+                .count()
+        }
+    }
+
+    impl Device for FakePad {
+        fn write(&mut self, report: &[u8]) -> bool {
+            if report.len() != self.len {
+                return false;
+            }
+            self.writes.borrow_mut().push(report.to_vec());
+            true
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct FakeClock(std::rc::Rc<std::cell::Cell<Duration>>);
+
+    impl FakeClock {
+        fn advance(&self, ms: u64) {
+            self.0.set(self.0.get() + Duration::from_millis(ms));
+        }
+    }
+
+    impl Clock for FakeClock {
+        fn now(&self) -> Duration {
+            self.0.get()
+        }
+    }
+
+    fn setup(len: usize) -> (Setup<FakePad, FakeClock>, FakePad, FakeClock, Vec<Event>) {
+        let pad = FakePad::new(len);
+        let clock = FakeClock::default();
+        let mut events = Vec::new();
+        let s = Setup::start(pad.clone(), clock.clone(), len, &mut events);
+        (s, pad, clock, events)
+    }
+
+    /// `#297` review: the exit write is padded to the pad's own output
+    /// length (USB descriptors declare 64, Bluetooth 49), the same as the
+    /// setup requests; a fixed 49 would be rejected by a 64-byte pad.
+    #[test]
+    fn restore_writes_the_pads_own_output_length() {
+        for len in [49, 64] {
+            let mut pad = FakePad::new(len);
+            assert!(restore_simple_mode(&mut pad, len), "len {len}");
+            let writes = pad.writes.borrow();
+            assert_eq!(writes.len(), 1);
+            assert_eq!(writes[0].len(), len);
+            assert_eq!(writes[0][10..12], [0x03, SIMPLE_REPORT]);
+        }
+        // A 64-byte pad rejects the old fixed length.
+        let mut usb = FakePad::new(64);
+        assert!(!usb.write(&padded(report_mode_request(0, SIMPLE_REPORT), 49)));
+        // The setup's requests use the same padding.
+        let (_s, pad, _clock, _events) = setup(64);
+        assert!(pad.writes.borrow().iter().all(|r| r.len() == 64));
+        assert!(!pad.writes.borrow().is_empty(), "the first reads were sent");
+        // A request longer than the pad's length is kept whole.
+        assert_eq!(padded(vec![1, 2, 3], 2), [1, 2, 3]);
+    }
+
+    /// `#297` review: with no input at all, retries and the give-up still
+    /// happen, paced by the clock alone.
+    #[test]
+    fn a_quiet_pad_still_retries_then_gives_up() {
+        let (mut s, pad, clock, mut events) = setup(64);
+        assert_eq!(pad.count(0x10, 0), 2, "user and factory reads");
+        // Nothing is due before the retry interval.
+        clock.advance(499);
+        s.tick(&mut events);
+        assert_eq!(pad.count(0x10, 0), 2);
+        for sent in [4, 6] {
+            clock.advance(501);
+            s.tick(&mut events);
+            assert_eq!(pad.count(0x10, 0), sent);
+        }
+        assert!(!s.settled());
+        // Out of tries and no factory block: give up, once.
+        clock.advance(500);
+        s.tick(&mut events);
+        assert!(s.settled());
+        assert_eq!(events, [Event::CalibrationUnanswered]);
+        clock.advance(5_000);
+        s.tick(&mut events);
+        assert_eq!(events.len(), 1, "logged once");
+        assert_eq!(
+            pad.count(0x03, FULL_REPORT),
+            0,
+            "never asked for full reports"
+        );
+        assert_eq!(pad.count(0x10, 0), 6);
+    }
+
+    /// `#297` review: a lost switch request is sent again until a full
+    /// report arrives; "full reports" is claimed only then.
+    #[test]
+    fn a_lost_mode_switch_is_resent_until_a_full_report_arrives() {
+        let (mut s, pad, clock, mut events) = setup(64);
+        let factory = reply(FACTORY_STICKS, &[0xff; 18]);
+        let user = reply(USER_STICKS, &[0xff; 22]);
+        assert_eq!(s.on_report(&factory, &mut events), None);
+        assert!(events.is_empty(), "the user block is still missing");
+        assert_eq!(s.on_report(&user, &mut events), None);
+        assert_eq!(
+            events,
+            [Event::SwitchSent {
+                user_block: true,
+                restore: true
+            }]
+        );
+        assert_eq!(pad.count(0x03, FULL_REPORT), 1);
+        // The request was lost: only the clock moves, the pad is quiet.
+        for sent in [2, 3, 4, 5] {
+            clock.advance(500);
+            s.tick(&mut events);
+            assert_eq!(pad.count(0x03, FULL_REPORT), sent);
+        }
+        assert_eq!(events.len(), 1, "no 'full reports' claim yet");
+        // A simple report is not proof of full mode.
+        assert_eq!(s.on_report(&[SIMPLE_REPORT; 12], &mut events), None);
+        assert_eq!(events.len(), 1);
+        // The next resend is not lost: a full report arrives.
+        let raw = s.on_report(&full([0x04, 0, 0], (2048, 2048), (2048, 2048)), &mut events);
+        assert_eq!(events.last(), Some(&Event::FullReports));
+        assert!(raw.is_some_and(|r| r.buttons == 1), "calibrated state");
+        assert!(s.settled());
+        let sent = pad.count(0x03, FULL_REPORT);
+        clock.advance(5_000);
+        s.tick(&mut events);
+        assert_eq!(pad.count(0x03, FULL_REPORT), sent, "no more requests");
+        s.on_report(&full([0; 3], (2048, 2048), (2048, 2048)), &mut events);
+        assert_eq!(
+            events.iter().filter(|e| **e == Event::FullReports).count(),
+            1,
+            "claimed once"
+        );
+    }
+
+    /// `#297` review: a pad that never sends a full report gets a bounded
+    /// number of requests, then stays in simple mode, logged once.
+    #[test]
+    fn mode_switch_attempts_are_bounded() {
+        let (mut s, pad, clock, mut events) = setup(49);
+        s.on_report(&reply(FACTORY_STICKS, &[0xff; 18]), &mut events);
+        s.on_report(&reply(USER_STICKS, &[0xff; 22]), &mut events);
+        for _ in 0..20 {
+            clock.advance(500);
+            s.tick(&mut events);
+        }
+        assert_eq!(pad.count(0x03, FULL_REPORT), MODE_ATTEMPTS as usize);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| **e == Event::FullReportsUnanswered)
+                .count(),
+            1
+        );
+        assert!(!events.contains(&Event::FullReports));
+        assert!(s.settled());
+        // Simple reports keep going to the simple-mode path.
+        assert_eq!(s.on_report(&[SIMPLE_REPORT; 12], &mut events), None);
+    }
+
+    /// The success path in order, with an unanswered first read: the factory
+    /// block alone is enough once the retries run out; a pad found sending
+    /// full reports is not restored at exit.
+    #[test]
+    fn calibration_goes_on_with_the_factory_block_alone_and_keeps_a_full_mode_pad() {
+        let (mut s, pad, clock, mut events) = setup(64);
+        // The pad is already sending full reports (another driver's work).
+        s.on_report(&[FULL_REPORT; 12], &mut events);
+        s.on_report(&reply(FACTORY_STICKS, &[0xff; 18]), &mut events);
+        assert!(events.is_empty());
+        for _ in 0..3 {
+            clock.advance(500);
+            s.tick(&mut events);
+        }
+        assert_eq!(
+            events,
+            [Event::SwitchSent {
+                user_block: false,
+                restore: false
+            }]
+        );
+        assert_eq!(pad.count(0x03, FULL_REPORT), 1);
     }
 
     fn full(buttons: [u8; 3], left: (u16, u16), right: (u16, u16)) -> Vec<u8> {

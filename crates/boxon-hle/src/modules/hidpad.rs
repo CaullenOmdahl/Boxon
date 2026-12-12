@@ -52,7 +52,8 @@
 #![allow(non_snake_case)]
 
 use std::collections::HashSet;
-use std::sync::{Mutex, MutexGuard, Once, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError};
 use std::time::{Duration, Instant};
 
 use boxon_core::controller::family::{HidDriver, InputPath};
@@ -84,7 +85,7 @@ use windows_sys::Win32::UI::Input::XboxController::{
 use super::dualsense_output::{Haptics, Output, Protocol, ReportSink, Transport, bluetooth_input};
 use super::hid_reports::{self, HidLayout, ValueCap};
 use super::pad_map;
-use super::switch_hid::{self, CalRead, FoundMode, SwitchCal};
+use super::switch_hid;
 
 /// Pads read at once (the title has four slots).
 pub const MAX_PADS: usize = 4;
@@ -585,42 +586,42 @@ fn run(index: usize, path: &[u16], family: Family, mapping: &Mapping, cal: &'sta
     with_registry(|r| r.order.push(index));
     // Factory stick calibration (#297): the Switch Pro's, from its flash.
     let switch = (family == Family::SwitchPro)
-        .then(|| SwitchSetup::start(path, pad.output_len))
+        .then(|| SwitchSetup::start(index, path, pad.output_len))
         .flatten();
     read_reports(index, &pad, family, mapping, cal, switch);
 }
 
-/// Pads switched to full reports (their paths), put back in simple mode at
-/// the end of the process; a pad found already in full mode is not listed
-/// ([`FoundMode::restore`]).
-static FULL_MODE: Mutex<Vec<Vec<u16>>> = Mutex::new(Vec::new());
+/// Pads switched to full reports (their paths and output report lengths),
+/// put back in simple mode at the end of the process; a pad found already in
+/// full mode is not listed ([`FoundMode::restore`]).
+static FULL_MODE: Mutex<Vec<(Vec<u16>, usize)>> = Mutex::new(Vec::new());
 
 fn forget_full_mode(path: &[u16]) {
     FULL_MODE
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .retain(|p| p != path);
+        .retain(|(p, _)| p != path);
 }
 
 /// Puts every Switch pad this process switched to full reports back in
 /// simple HID mode, as it found them (other programs may read only that).
 /// For the end of the process; best effort, nothing waits on a reply.
+///
+/// INVARIANT (#297): each write is as long as that pad's own output report
+/// ([`switch_hid::restore_simple_mode`], the same padding as the setup's
+/// requests), not a fixed Bluetooth length: a USB descriptor declares more,
+/// and a HID write of another length fails.
 pub fn restore_report_modes() {
-    let paths = std::mem::take(&mut *FULL_MODE.lock().unwrap_or_else(PoisonError::into_inner));
-    for path in paths {
+    let pads = std::mem::take(&mut *FULL_MODE.lock().unwrap_or_else(PoisonError::into_inner));
+    for (path, len) in pads {
         let Some(handle) = open(&path, GENERIC_WRITE) else {
             continue;
         };
-        let mut report = switch_hid::report_mode_request(0, switch_hid::SIMPLE_REPORT);
-        report.resize(SWITCH_OUTPUT_LEN, 0);
-        write_report(handle, &report);
+        switch_hid::restore_simple_mode(&mut HandleDevice(handle), len);
         // SAFETY: the handle came from CreateFileW above.
         unsafe { CloseHandle(handle) };
     }
 }
-
-/// A Switch pad's output report length over Bluetooth.
-const SWITCH_OUTPUT_LEN: usize = 49;
 
 fn write_report(handle: HANDLE, report: &[u8]) -> bool {
     let mut written = 0u32;
@@ -636,45 +637,128 @@ fn write_report(handle: HANDLE, report: &[u8]) -> bool {
     }
 }
 
-/// How long a Switch SPI read may go unanswered before it is sent again,
-/// and how many times it is sent.
-const SPI_RETRY: Duration = Duration::from_millis(500);
-const SPI_ATTEMPTS: u32 = 3;
+/// A pad's write handle as the setup's output ([`switch_hid::Device`]); it
+/// does not close the handle.
+struct HandleDevice(HANDLE);
 
-/// Reading a Switch Pro's stick calibration and switching it to full
-/// reports (`#297`, [`switch_hid`]): SPI reads at connect (sent again while
-/// unanswered), then full reports once the factory block is in. Until then,
-/// and for good if the pad never answers, it reads in simple mode as before.
-struct SwitchSetup {
-    /// A handle of its own for the requests (the output writer has another).
-    writer: HANDLE,
-    len: usize,
-    path: Vec<u16>,
-    counter: u8,
-    read: CalRead,
-    attempts: u32,
-    sent: Option<Instant>,
-    cal: Option<SwitchCal>,
-    gave_up: bool,
-    /// The mode the pad was sending in before the switch to full reports.
-    found: FoundMode,
+impl switch_hid::Device for HandleDevice {
+    fn write(&mut self, report: &[u8]) -> bool {
+        write_report(self.0, report)
+    }
 }
 
-// SAFETY: a file handle may be used from any thread; the setup lives on the
-// pad's reader thread.
-unsafe impl Send for SwitchSetup {}
+/// The request handle of a [`SwitchSetup`]: closed when the setup is
+/// dropped (the last holder of it, reader or timer).
+struct SetupHandle(HANDLE);
+
+// SAFETY: a file handle may be used from any thread; it is used under the
+// setup's lock.
+unsafe impl Send for SetupHandle {}
+
+impl switch_hid::Device for SetupHandle {
+    fn write(&mut self, report: &[u8]) -> bool {
+        write_report(self.0, report)
+    }
+}
+
+impl Drop for SetupHandle {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from CreateFileW and is ours.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// Retry pacing runs on the monotonic clock.
+struct Monotonic(Instant);
+
+impl switch_hid::Clock for Monotonic {
+    fn now(&self) -> Duration {
+        self.0.elapsed()
+    }
+}
+
+/// How often a setup's timer looks for a retry that is due (the retries'
+/// own intervals are `switch_hid::SPI_RETRY` / `MODE_RETRY`).
+const SETUP_TICK: Duration = Duration::from_millis(100);
+
+type SetupState = switch_hid::Setup<SetupHandle, Monotonic>;
+
+/// What the reader thread and the setup's timer thread share.
+struct SetupShared {
+    state: Mutex<SetupState>,
+    path: Vec<u16>,
+    len: usize,
+    /// The reader is gone; the timer ends.
+    stop: AtomicBool,
+}
+
+impl SetupShared {
+    fn lock(&self) -> MutexGuard<'_, SetupState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Logs what the setup did, and lists the pad for the restore at exit.
+    fn handle(&self, events: Vec<switch_hid::Event>) {
+        use switch_hid::Event;
+        for event in events {
+            match event {
+                Event::SwitchSent {
+                    user_block,
+                    restore,
+                } => {
+                    // INVARIANT (#297): only a pad this reader switched goes
+                    // back to simple mode at exit; one found in full mode
+                    // stays there. Listed when the first request is sent,
+                    // not when a full report arrives: a late reply to it
+                    // must still be undone.
+                    if restore {
+                        FULL_MODE
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .push((self.path.clone(), self.len));
+                    }
+                    tracing::info!(
+                        user_block,
+                        restore_simple_mode_at_exit = restore,
+                        "Switch Pro stick calibration read from the pad; asking for full reports"
+                    );
+                }
+                Event::FullReports => {
+                    tracing::info!("Switch Pro is sending full reports; reading full reports");
+                }
+                Event::CalibrationUnanswered => tracing::warn!(
+                    "Switch Pro did not answer the calibration read; it reads in simple mode, uncalibrated"
+                ),
+                Event::FullReportsUnanswered => tracing::warn!(
+                    "Switch Pro did not switch to full reports; it reads in simple mode, uncalibrated"
+                ),
+            }
+        }
+    }
+}
+
+/// Reading a Switch Pro's stick calibration and switching it to full
+/// reports (`#297`, [`switch_hid::Setup`] does the work): the reader thread
+/// feeds it each input report, and a timer thread (`hidpad-setup-N`, until
+/// the setup settles or the reader ends) sends the retries that are due, so
+/// a pad that sends nothing (simple mode reports only changes) still gets
+/// them. Until a full report, and for good if the pad never answers, it
+/// reads in simple mode as before.
+struct SwitchSetup {
+    shared: Arc<SetupShared>,
+}
 
 impl Drop for SwitchSetup {
     fn drop(&mut self) {
-        // SAFETY: the handle came from CreateFileW and is ours.
-        unsafe { CloseHandle(self.writer) };
+        self.shared.stop.store(true, Ordering::Relaxed);
     }
 }
 
 impl SwitchSetup {
-    /// Opens the request handle and sends the first reads; `None` when the
-    /// pad takes no writes (it then reads in simple mode, uncalibrated).
-    fn start(path: &[u16], output_len: usize) -> Option<SwitchSetup> {
+    /// Opens the request handle, sends the first reads and starts the
+    /// timer; `None` when the pad takes no writes (it then reads in simple
+    /// mode, uncalibrated).
+    fn start(index: usize, path: &[u16], output_len: usize) -> Option<SwitchSetup> {
         if output_len == 0 {
             return None;
         }
@@ -685,78 +769,52 @@ impl SwitchSetup {
             );
             return None;
         };
-        let mut setup = SwitchSetup {
-            writer,
-            len: output_len,
+        let mut events = Vec::new();
+        let state = switch_hid::Setup::start(
+            SetupHandle(writer),
+            Monotonic(Instant::now()),
+            output_len,
+            &mut events,
+        );
+        let shared = Arc::new(SetupShared {
+            state: Mutex::new(state),
             path: path.to_vec(),
-            counter: 0,
-            read: CalRead::default(),
-            attempts: 0,
-            sent: None,
-            cal: None,
-            gave_up: false,
-            found: FoundMode::default(),
-        };
-        setup.step();
-        Some(setup)
-    }
-
-    fn send(&mut self, mut report: Vec<u8>) {
-        self.counter = self.counter.wrapping_add(1);
-        report[1] = self.counter & 0x0f;
-        report.resize(self.len.max(report.len()), 0);
-        write_report(self.writer, &report);
-    }
-
-    /// Sends what is due: unanswered reads, or the switch to full reports.
-    fn step(&mut self) {
-        if self.cal.is_some() || self.gave_up {
-            return;
+            len: output_len,
+            stop: AtomicBool::new(false),
+        });
+        shared.handle(events);
+        let timer = Arc::clone(&shared);
+        let spawned = std::thread::Builder::new()
+            .name(format!("hidpad-setup-{index}"))
+            .spawn(move || {
+                while !timer.stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(SETUP_TICK);
+                    let mut events = Vec::new();
+                    let settled = {
+                        let mut state = timer.lock();
+                        state.tick(&mut events);
+                        state.settled()
+                    };
+                    timer.handle(events);
+                    if settled {
+                        break;
+                    }
+                }
+            });
+        if spawned.is_err() {
+            tracing::warn!("Switch Pro setup timer did not start; retries follow input only");
         }
-        let due = self.sent.is_none_or(|t| t.elapsed() >= SPI_RETRY);
-        let out_of_tries = self.attempts >= SPI_ATTEMPTS;
-        if self.read.done() || (self.read.factory.is_some() && out_of_tries && due) {
-            self.cal = self.read.cal();
-            self.send(switch_hid::report_mode_request(0, switch_hid::FULL_REPORT));
-            // INVARIANT (#297): only a pad this reader switched goes back to
-            // simple mode at exit; one found in full mode stays there.
-            let restore = self.found.restore().is_some();
-            if restore {
-                FULL_MODE
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(self.path.clone());
-            }
-            tracing::info!(
-                user_block = self.read.user.is_some(),
-                restore_simple_mode_at_exit = restore,
-                "Switch Pro stick calibration read from the pad; reading full reports"
-            );
-        } else if due && !out_of_tries {
-            for range in self.read.missing() {
-                self.send(switch_hid::spi_read_request(0, range));
-            }
-            self.attempts += 1;
-            self.sent = Some(Instant::now());
-        } else if due && self.read.factory.is_none() {
-            self.gave_up = true;
-            tracing::warn!(
-                "Switch Pro did not answer the calibration read; it reads in simple mode, uncalibrated"
-            );
-        }
+        Some(SwitchSetup { shared })
     }
 
     /// Takes one input report: an SPI reply is kept, a full report becomes
     /// the calibrated raw state (`None` for everything else, which the
     /// simple-mode path reads as before).
     fn raw(&mut self, report: &[u8]) -> Option<RawState> {
-        if self.cal.is_none() {
-            self.found.on_report(report);
-        }
-        if self.read.on_report(report) || self.cal.is_none() {
-            self.step();
-        }
-        switch_hid::full_report(report, self.cal.as_ref()?)
+        let mut events = Vec::new();
+        let raw = self.shared.lock().on_report(report, &mut events);
+        self.shared.handle(events);
+        raw
     }
 }
 
