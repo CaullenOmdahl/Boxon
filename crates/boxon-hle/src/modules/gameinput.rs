@@ -23,7 +23,7 @@ use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
-use boxon_core::key_bindings::{Action, Bindings, Scancode};
+use boxon_core::key_bindings::{Action, Bindings, Scancode, host_position};
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
@@ -179,8 +179,14 @@ fn fallback(keys: &[KeyState]) -> PadState {
 /// INVARIANT (#274): keys match on `KeyState::scan_code` (the physical key),
 /// never on `virtual_key` (the label). Host sources fill `scan_code` from the
 /// position of the key, which is the same on QWERTY, AZERTY and QWERTZ.
+/// `key_bindings::host_position` reads it: the virtual key only restores the
+/// `0xE0` prefix Wine drops (the arrows) and covers a missing scan code.
 fn fallback_with(bindings: &Bindings, keys: &[KeyState]) -> PadState {
-    let held = |scancode: Scancode| keys.iter().any(|k| k.scan_code == u32::from(scancode));
+    let positions: Vec<Scancode> = keys
+        .iter()
+        .filter_map(|k| host_position(k.virtual_key, k.scan_code))
+        .collect();
+    let held = |scancode: Scancode| positions.contains(&scancode);
     let on = |action: Action| f32::from(u8::from(bindings.is_down(action, held)));
     PadState {
         buttons: Action::ALL
@@ -1479,7 +1485,9 @@ mod host {
                 down.extend(held);
             }
             // `scan_code` is the physical key behind each virtual key on the
-            // active layout (INVARIANT (#274): the stand-in pad matches it).
+            // active layout (INVARIANT (#274): the stand-in pad matches it,
+            // through `key_bindings::host_position`, which puts back the
+            // `0xE0` Wine's `MapVirtualKeyW` drops for the arrows).
             let script = scripted();
             down.into_iter()
                 .map(|vk| KeyState {
@@ -2841,6 +2849,32 @@ mod tests {
             assert_eq!(pad(&[sc::W]).left_y, 0.0, "W lost the left stick");
             assert_eq!(pad(&[sc::ESC]).buttons, 0, "an unbound action stays dead");
         }
+    }
+
+    /// INVARIANT (#274): a Wine host reports the arrows without `0xE0`
+    /// (`MapVirtualKeyEx` gives `0x48` for both the up arrow and numpad 8);
+    /// the default arrow D-pad still fires, as it did by virtual key, and
+    /// numpad 8 does not.
+    #[test]
+    fn arrows_drive_the_dpad_with_wine_scan_codes() {
+        let wine = |virtual_key: u8, scan_code: u32| KeyState {
+            scan_code,
+            virtual_key,
+            ..Default::default()
+        };
+        let pad = |keys: &[KeyState]| fallback_with(&Bindings::default(), keys);
+        assert_eq!(pad(&[wine(0x26, 0x48)]).buttons, UP);
+        assert_eq!(pad(&[wine(0x28, 0x50)]).buttons, DOWN);
+        assert_eq!(pad(&[wine(0x25, 0x4B)]).buttons, LEFT);
+        assert_eq!(pad(&[wine(0x27, 0x4D)]).buttons, RIGHT);
+        assert_eq!(pad(&[wine(0x68, 0x48)]).buttons, 0, "numpad 8 is unbound");
+        // A rebind onto numpad 8 does not fire from the up arrow.
+        let mut numpad = Bindings::default();
+        numpad.bind(Action::LeftStickUp, 0, 0x48, false).unwrap();
+        assert_eq!(fallback_with(&numpad, &[wine(0x68, 0x48)]).left_y, 1.0);
+        assert_eq!(fallback_with(&numpad, &[wine(0x26, 0x48)]).left_y, 0.0);
+        // No scan code at all: the key still counts, at its QWERTY position.
+        assert_eq!(pad(&[wine(b'W', 0)]).left_y, 1.0);
     }
 
     #[test]
