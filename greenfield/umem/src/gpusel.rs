@@ -578,6 +578,53 @@ pub fn local_heap_budget(
     largest_device_local_heap(mp).map(|h| (h, heap_budget_of(mp, bud, h)))
 }
 
+/// The first memory type (lowest index) whose flags contain `want` and none of `not`.
+pub fn find_memory_type(
+    mp: &vk::PhysicalDeviceMemoryProperties,
+    want: vk::MemoryPropertyFlags,
+    not: vk::MemoryPropertyFlags,
+) -> Option<u32> {
+    (0..mp.memory_type_count).find(|&i| {
+        let f = mp.memory_types[i as usize].property_flags;
+        f.contains(want) && !f.intersects(not)
+    })
+}
+
+/// The memory type `Kind::Vram` allocates from: the first `DEVICE_LOCAL | HOST_VISIBLE |
+/// HOST_COHERENT` type without `HOST_CACHED` (`Memory::new` uses this one rule for `types[0]`).
+pub fn vram_kind_type(mp: &vk::PhysicalDeviceMemoryProperties) -> Option<u32> {
+    use vk::MemoryPropertyFlags as F;
+    find_memory_type(
+        mp,
+        F::DEVICE_LOCAL | F::HOST_VISIBLE | F::HOST_COHERENT,
+        F::HOST_CACHED,
+    )
+}
+
+/// The budget the physical VRAM line reads (vkback `residency`: `compute_over_line`,
+/// `vram_high_pressure`, `vram_has_safety_floor`): the largest `DEVICE_LOCAL` heap's
+/// ([`local_heap_budget`]), or, on a device with no device-local heap (or one that reports a zero
+/// budget), the heap of `Kind::Vram`'s type (`kind_vram_heap`), which is what the line read before
+/// `#272`. `held`/`used` are `0` (they are per-`Kind`, `Memory::budget`). Pure: unit-tested with
+/// injected heap layouts.
+///
+/// INVARIANT (#272): the pressure signals must read the heap the streaming budget is sized from
+/// ([`local_heap_budget`]) and the heap streamed textures, render targets and arena blocks are
+/// placed in, never `Kind::Vram`'s heap alone. Without resizable BAR that heap is the ~256 MiB
+/// CPU-visible one, so the line would measure title-memory (BAR) pressure and be blind to the
+/// large heap. ReBAR, and UMA devices with one device-local heap, return the same numbers either
+/// way.
+pub fn physical_line_budget(
+    mp: &vk::PhysicalDeviceMemoryProperties,
+    bud: Option<&vk::PhysicalDeviceMemoryBudgetPropertiesEXT<'_>>,
+    kind_vram_heap: u32,
+) -> crate::Budget {
+    match local_heap_budget(mp, bud) {
+        Some((_, b)) if b.heap_budget > 0 => b,
+        _ => heap_budget_of(mp, bud, kind_vram_heap),
+    }
+}
+
 /// Clamps `vram_limit` based on detected device-local physical VRAM so low-VRAM GPUs (<= 8 GiB)
 /// reserve room for host render targets and image arenas instead of letting guest write-combined
 /// heaps claim 3.5 GiB of device-local VRAM before spilling to GTT-WC.

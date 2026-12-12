@@ -20,9 +20,12 @@
 //! 256 MiB card. Streamed textures are arena images in the first plain `DEVICE_LOCAL` type
 //! (`Dev::find_mem`), i.e. in that large heap, so both the floor and the no-extension cap are sized
 //! from it, and `residency::apply_streaming_budget` bounds the cap by it too. The physical line
-//! (`compute_over_line`), `vram_high_pressure` and `vram_has_safety_floor` keep reading
-//! `Kind::Vram`'s heap (unchanged by #272; on a non-ReBAR card that is the BAR heap, an open
-//! question in `docs/wiki/unknowns.md` `U-TBD(#272)`). On a UMA / integrated device the largest
+//! (`compute_over_line`), `vram_high_pressure` and `vram_has_safety_floor` read that same heap's
+//! budget and `VK_EXT_memory_budget` usage (`umem::Memory::physical_line_budget`, INVARIANT
+//! (#272)), so the pressure signals guard the heap the budget was sized from; before this they read
+//! `Kind::Vram`'s heap, which on a non-ReBAR card is the BAR heap (`docs/wiki/unknowns.md`
+//! `U-TBD(#272)`). Only a device with no device-local heap falls back to `Kind::Vram`'s heap (and
+//! `auto` to the legacy behaviour). On a UMA / integrated device the largest
 //! device-local heap is the carve-out or shared system RAM; the floor never exceeds
 //! [`SOFT_CAP_CEILING`] and from [`HIGH_TIER_LIMIT`] up `auto` equals the legacy behaviour, so a
 //! large shared heap cannot produce an absurd floor or cap.
@@ -175,9 +178,10 @@ pub fn tier_name(v: u64) -> &'static str {
 
 /// The one `vk.log` line saying what the setting resolved to (review r272 #7): the setting, the
 /// heap it was resolved from (index, size, budget, whether `VK_EXT_memory_budget` gave the budget),
-/// the tier, the pool floor and the cap, and the size of the physical line's heap (`Kind::Vram`;
-/// smaller than the resolved heap on a card without resizable BAR), so a live run can attribute
-/// residency behaviour to the resolution.
+/// the tier, the pool floor and the cap, and the size of the physical line's heap
+/// (`Memory::physical_line_budget`; INVARIANT (#272): the same heap as the resolved one on every
+/// card with a device-local heap, so a live run can check that the two agree), so a live run can
+/// attribute residency behaviour to the resolution.
 pub fn report_line(
     setting: Setting,
     heap: Option<u32>,
@@ -558,15 +562,43 @@ mod tests {
         }
 
         /// The heap `umem` `Kind::Vram` reads (`device.rs`: the first `DEVICE_LOCAL | HOST_VISIBLE |
-        /// HOST_COHERENT` type without `HOST_CACHED`): what `auto` tiered from before this fix.
+        /// HOST_COHERENT` type without `HOST_CACHED`, `umem::gpusel::vram_kind_type`): what `auto`
+        /// tiered from, and the physical line read, before `#272`'s review fixes.
         fn kind_vram_heap(mp: &vk::PhysicalDeviceMemoryProperties) -> u32 {
-            let t = (0..mp.memory_type_count as usize)
-                .find(|&i| {
-                    let f = mp.memory_types[i].property_flags;
-                    f.contains(DL | HV | HC) && !f.contains(CA)
-                })
-                .expect("a DEVICE_LOCAL | HOST_VISIBLE type");
-            mp.memory_types[t].heap_index
+            let t = umem::gpusel::vram_kind_type(mp).expect("a DEVICE_LOCAL | HOST_VISIBLE type");
+            mp.memory_types[t as usize].heap_index
+        }
+
+        /// What `Memory::physical_line_budget` returns live on this layout: the budget the physical
+        /// line, `vram_high_pressure` and `vram_has_safety_floor` read.
+        fn line(
+            mp: &vk::PhysicalDeviceMemoryProperties,
+            bud: Option<&vk::PhysicalDeviceMemoryBudgetPropertiesEXT<'_>>,
+        ) -> umem::Budget {
+            umem::gpusel::physical_line_budget(
+                mp,
+                bud,
+                umem::gpusel::vram_kind_type(mp)
+                    .map_or(0, |t| mp.memory_types[t as usize].heap_index),
+            )
+        }
+
+        /// What the physical line read before: `Kind::Vram`'s heap.
+        fn old_line(
+            mp: &vk::PhysicalDeviceMemoryProperties,
+            bud: Option<&vk::PhysicalDeviceMemoryBudgetPropertiesEXT<'_>>,
+        ) -> umem::Budget {
+            umem::gpusel::heap_budget_of(mp, bud, kind_vram_heap(mp))
+        }
+
+        /// `(over_vram, high_pressure, has_safety_floor)` the pressure signals give for `b`, with
+        /// no render targets and no arena holes (so `ov` is the line against usage alone).
+        fn signals(b: umem::Budget) -> (i64, bool, bool) {
+            (
+                crate::residency::compute_over_line(b.heap_usage, b.heap_budget, 0, 0, 0, 0).0,
+                crate::residency::vram_high_pressure(b.heap_usage, b.heap_budget),
+                crate::residency::has_safety_floor(b.heap_usage, b.heap_budget),
+            )
         }
 
         #[test]
@@ -708,6 +740,140 @@ mod tests {
             }
         }
 
+        /// INVARIANT (#272): the physical line reads the heap the streaming budget is sized from,
+        /// on every layout and with and without `VK_EXT_memory_budget`: ReBAR (one big
+        /// `DEVICE_LOCAL | HOST_VISIBLE` heap), non-ReBAR (big `DEVICE_LOCAL` heap + a ~256 MiB BAR
+        /// heap, AMD and NVIDIA type orders) and UMA (one shared device-local heap).
+        #[test]
+        fn the_physical_line_reads_the_heap_the_budget_was_sized_from() {
+            for g in [4u64, 6, 8, 12, 16] {
+                let v = g * GIB;
+                let layouts = [
+                    ("rebar", rebar(v)),
+                    ("amd no rebar", amd_no_rebar(v)),
+                    ("nvidia no rebar", nvidia_no_rebar(v)),
+                    ("uma", uma(v)),
+                ];
+                for (name, mp) in &layouts {
+                    for ext in [true, false] {
+                        let bud = budget(mp, 94);
+                        let b = ext.then_some(&bud);
+                        let (h, local) = umem::gpusel::local_heap_budget(mp, b).unwrap();
+                        let l = line(mp, b);
+                        assert_eq!(
+                            (l.heap_size, l.heap_budget, l.heap_usage, l.budget_ext),
+                            (
+                                local.heap_size,
+                                local.heap_budget,
+                                local.heap_usage,
+                                local.budget_ext
+                            ),
+                            "{name} {g} GiB ext={ext}: the line's heap is the budget's heap (heap {h})"
+                        );
+                        assert_eq!(l.heap_size, v, "{name} {g} GiB ext={ext}: the card's VRAM");
+                        assert_eq!(
+                            resolve(Setting::Auto, l.into()),
+                            auto(mp, ext).1,
+                            "{name} {g} GiB ext={ext}: `auto` resolves identically from the line's budget"
+                        );
+                    }
+                }
+            }
+        }
+
+        /// The defect this fixes, and what it does not change: on a non-ReBAR card `Kind::Vram`'s
+        /// heap is the 256 MiB BAR heap, so the old signals were independent of the large heap: `ov`
+        /// stayed under the line however full the large heap was, while `vram_high_pressure` (a
+        /// `1536 MiB` headroom floor against a ~240 MiB budget) was true and the safety floor false
+        /// at every usage, i.e. permanent high pressure; on ReBAR and UMA cards the two readings are
+        /// identical field by field.
+        #[test]
+        fn non_rebar_pressure_is_seen_in_the_large_heap_and_rebar_and_uma_are_unchanged() {
+            for g in [4u64, 6, 8, 16] {
+                let v = g * GIB;
+                for mp in [amd_no_rebar(v), nvidia_no_rebar(v)] {
+                    // Streamed textures and targets fill the large heap (heap 0) to 94 % of its
+                    // budget while the BAR heap (title memory) holds 64 MiB.
+                    let mut bud = budget(&mp, 94);
+                    bud.heap_usage[0] = v / 100 * 93;
+                    bud.heap_usage[2] = 64 * MIB;
+                    let new = signals(line(&mp, Some(&bud)));
+                    let old = signals(old_line(&mp, Some(&bud)));
+                    assert_eq!(
+                        old_line(&mp, Some(&bud)).heap_size,
+                        BAR,
+                        "{g} GiB: `Kind::Vram` is the BAR heap"
+                    );
+                    assert!(
+                        new.0 > 0 && new.1 && !new.2,
+                        "{g} GiB non-ReBAR: over the line, high pressure, no safety floor; got {new:?}"
+                    );
+                    assert!(
+                        old.0 < 0 && old.1 && !old.2,
+                        "{g} GiB non-ReBAR: the old reading never saw the large heap; got {old:?}"
+                    );
+                    // The same card with the large heap nearly empty is calm now; the old reading
+                    // still said high pressure with no safety floor.
+                    bud.heap_usage[0] = v / 10;
+                    let calm = signals(line(&mp, Some(&bud)));
+                    let old_calm = signals(old_line(&mp, Some(&bud)));
+                    assert!(calm.0 < 0 && !calm.1 && calm.2, "{g} GiB idle: {calm:?}");
+                    assert_eq!(
+                        old_calm, old,
+                        "{g} GiB: the old signals did not depend on the large heap"
+                    );
+                }
+                // One device-local heap (ReBAR, UMA): the two readings are the same, every field.
+                for mp in [rebar(v), uma(v)] {
+                    for ext in [true, false] {
+                        let mut bud = budget(&mp, 94);
+                        bud.heap_usage[0] = v / 100 * 93;
+                        let b = ext.then_some(&bud);
+                        let (l, o) = (line(&mp, b), old_line(&mp, b));
+                        assert_eq!(
+                            (l.heap_size, l.heap_budget, l.heap_usage, l.budget_ext),
+                            (o.heap_size, o.heap_budget, o.heap_usage, o.budget_ext),
+                            "{g} GiB ext={ext}"
+                        );
+                        assert_eq!(signals(l), signals(o));
+                    }
+                }
+            }
+        }
+
+        /// A device with no device-local heap, or one whose budget extension reports `0` for it,
+        /// keeps reading `Kind::Vram`'s heap, exactly as before `#272`.
+        #[test]
+        fn a_device_without_a_usable_device_local_heap_falls_back_to_kind_vram() {
+            let host_only = props(&[(HOST, false)], &[(HV | HC, 0)]);
+            assert!(umem::gpusel::vram_kind_type(&host_only).is_none());
+            let l = umem::gpusel::physical_line_budget(&host_only, None, 0);
+            assert_eq!((l.heap_size, l.heap_budget), (HOST, HOST));
+            // The extension reports a zero budget for the large heap: the BAR heap's, as before.
+            let mp = amd_no_rebar(8 * GIB);
+            let mut bud = budget(&mp, 94);
+            bud.heap_budget[0] = 0;
+            let l = line(&mp, Some(&bud));
+            assert_eq!(l.heap_size, BAR);
+            assert_eq!(l.heap_budget, bud.heap_budget[2]);
+        }
+
+        #[test]
+        fn kind_vram_type_is_the_first_visible_device_local_type_without_host_cached() {
+            let g = GIB;
+            assert_eq!(umem::gpusel::vram_kind_type(&rebar(8 * g)), Some(2));
+            assert_eq!(umem::gpusel::vram_kind_type(&amd_no_rebar(8 * g)), Some(2));
+            assert_eq!(
+                umem::gpusel::vram_kind_type(&nvidia_no_rebar(8 * g)),
+                Some(5)
+            );
+            assert_eq!(umem::gpusel::vram_kind_type(&uma(8 * g)), Some(1));
+            assert_eq!(
+                umem::gpusel::vram_kind_type(&props(&[(g, true)], &[(DL, 0)])),
+                None
+            );
+        }
+
         #[test]
         fn no_device_local_heap_resolves_to_legacy() {
             let mp = props(&[(HOST, false)], &[(HV | HC, 0)]);
@@ -731,7 +897,13 @@ mod tests {
             let mp = amd_no_rebar(8 * GIB);
             let (h, b) = umem::gpusel::local_heap_budget(&mp, None).unwrap();
             let r = resolve(Setting::Auto, b.into());
-            let line = report_line(Setting::Auto, Some(h), b.into(), BAR, r);
+            let line_heap = line(&mp, None).heap_size;
+            assert_eq!(
+                line_heap,
+                8 * GIB,
+                "the physical line reads the same heap as the tier"
+            );
+            let line = report_line(Setting::Auto, Some(h), b.into(), line_heap, r);
             assert!(
                 line.starts_with("vkback streaming budget: auto, tier mid; floor 2048 MiB, cap "),
                 "{line}"
@@ -746,14 +918,14 @@ mod tests {
                 ),
                 "{line}"
             );
-            assert!(line.ends_with("physical-line heap 256 MiB"), "{line}");
+            assert!(line.ends_with("physical-line heap 8192 MiB"), "{line}");
             let bud = budget(&mp, 94);
             let (_, b) = umem::gpusel::local_heap_budget(&mp, Some(&bud)).unwrap();
             let line = report_line(
                 Setting::Auto,
                 Some(0),
                 b.into(),
-                BAR,
+                8 * GIB,
                 resolve(Setting::Auto, b.into()),
             );
             assert!(
