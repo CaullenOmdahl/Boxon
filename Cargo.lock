@@ -1855,6 +1855,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "input-abi"
+version = "0.1.0"
+
+[[package]]
+name = "input-unix"
+version = "0.1.0"
+dependencies = [
+ "input-abi",
+ "libc",
+]
+
+[[package]]
 name = "ipnet"
 version = "2.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

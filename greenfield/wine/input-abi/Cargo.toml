@@ -1,0 +1,14 @@
+[package]
+name = "input-abi"
+description = "The unix-call ABI between boxon-hle and the native SDL3 input library (input-unix, #296)."
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = false
+
+[lib]
+name = "input_abi"
+crate-type = ["rlib"]
+
+[lints]
+workspace = true

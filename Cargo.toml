@@ -12,6 +12,8 @@ members = [
     "greenfield/vkback",
     "greenfield/vkback/translate",
     "greenfield/tools/isa-disasm",
+    "greenfield/wine/input-abi",
+    "greenfield/wine/input-unix",
     "greenfield/wine/umem-ops",
     "greenfield/wine/umem-unix",
     "greenfield/wine/umem-pe",
