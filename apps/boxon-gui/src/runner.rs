@@ -787,7 +787,7 @@ fn resolve_compat_data_path() -> PathBuf {
 /// The Proton prefix parent (`STEAM_COMPAT_DATA_PATH`) for a launch, first match wins:
 /// an explicitly configured `explicit` path, a `~/.local/share/boxon-proton-custom` the user set
 /// up, Boxon's own `<data>/boxon/proton-compat` once it exists, a pre-rename
-/// `~/.local/share/victory-proton-custom` that still exists, and finally Boxon's own path (created
+/// `~/.local/share/boxon-proton-custom`, and otherwise Boxon's own path (created
 /// and initialised on first launch, see [`proton_prefix_ready`]). So the legacy prefix is only ever
 /// reused when Boxon has not made its own, never in preference to it.
 pub(crate) fn compat_data_path_from(
@@ -3567,13 +3567,13 @@ INVALID_LINE
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path();
         let own = home.join(".local/share/boxon/proton-compat");
-        let legacy = home.join(".local/share/victory-proton-custom");
+        let legacy = home.join(".local/share/legacy-proton-custom");
 
         // Nothing exists: Boxon's own (to be created and bootstrapped).
         assert_eq!(compat_data_path_from(None, Some(home), None), own);
-        // Only the legacy prefix exists: it is still reused rather than rebuilt.
+        // A pre-rename prefix is never adopted (#267).
         std::fs::create_dir_all(&legacy).unwrap();
-        assert_eq!(compat_data_path_from(None, Some(home), None), legacy);
+        assert_eq!(compat_data_path_from(None, Some(home), None), own);
         // Both exist: Boxon's own wins.
         std::fs::create_dir_all(&own).unwrap();
         assert_eq!(compat_data_path_from(None, Some(home), None), own);

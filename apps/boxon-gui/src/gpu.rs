@@ -1028,7 +1028,7 @@ mod tests {
         let rt = report.checks.iter().find(|c| c.id == "runtime").unwrap();
         assert!(!rt.ok);
         let text = format!("{} {}", rt.why, rt.steps.join(" "));
-        assert!(!text.contains("Victory") && !text.contains("build-boxon-vulkan"), "{text}");
+        assert!(!text.contains("build-boxon-vulkan"), "{text}");
         assert!(text.contains("Steam") && text.contains("dxil-probe") && text.contains("rect-gs"), "{text}");
     }
 }

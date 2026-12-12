@@ -1825,10 +1825,10 @@ mod tests {
         assert_eq!(choose_data_dir(data.clone(), Some(saves.clone())), saves);
         std::fs::create_dir_all(&data).unwrap();
         assert_eq!(choose_data_dir(data.clone(), Some(saves.clone())), data);
-        // A legacy `victory/data` that core fell back to does not hide the launcher's `saves`.
-        let victory = tmp.path().join("victory/data");
-        std::fs::create_dir_all(&victory).unwrap();
-        assert_eq!(choose_data_dir(victory, Some(saves.clone())), saves);
+        // A non-boxon `data` directory does not hide the launcher's `saves`.
+        let other = tmp.path().join("legacy-name/data");
+        std::fs::create_dir_all(&other).unwrap();
+        assert_eq!(choose_data_dir(other, Some(saves.clone())), saves);
 
         let default = default_data_dir();
         let core = boxon_core::config::default_data_dir().ok();
