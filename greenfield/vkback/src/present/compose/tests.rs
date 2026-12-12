@@ -769,3 +769,27 @@ fn premultiplied_ui_with_tiny_alpha_stays_bounded_and_continuous() {
     let valid = at(0.5);
     assert!(close(valid, encode(decode(1.0) * 0.5), 1e-5), "{valid}");
 }
+
+/// A pass-through (linear transfer, never encoded) scene: the UI plane is composited as stored, as
+/// before #216. Decoding it to linear and then writing it unencoded darkened every UI pixel (an
+/// opaque 0.5 grey was shown as 0.21).
+#[test]
+fn a_pass_through_scene_composites_the_ui_unencoded() {
+    let mut f = frame((2, 2), Some((2, 2, AlphaMode::Opaque)), (2, 2), 0.0);
+    f.scene.enc = Encoding::Linear;
+    assert_eq!(f.transfer(), Transfer::Linear);
+    assert_eq!(f.flags() & flags::DECODE_UI, 0, "no decode without an encode");
+    let out = reference(
+        &f.push(),
+        &Img::fill(2, 2, [0.0, 0.0, 0.0, 1.0]),
+        Some(&Img::fill(2, 2, [0.5, 0.5, 0.5, 1.0])),
+    );
+    assert!(close(out.at(1, 1)[0], 0.5, 1e-6), "{}", out.at(1, 1)[0]);
+    // The same through a linear colour-space override of a UNORM scene.
+    let mut g = frame((2, 2), Some((2, 2, AlphaMode::Premultiplied)), (2, 2), 0.0);
+    g.scene.desc.linear = true;
+    assert_eq!(g.flags() & flags::DECODE_UI, 0);
+    // An encoding (sRGB) output still decodes the UI.
+    let h = frame((2, 2), Some((2, 2, AlphaMode::Premultiplied)), (2, 2), 0.0);
+    assert_ne!(h.flags() & flags::DECODE_UI, 0);
+}
