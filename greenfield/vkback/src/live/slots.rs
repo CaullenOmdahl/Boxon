@@ -988,6 +988,7 @@ mod tests {
     use frame::views::{VIEW_TAG, View};
 
     static EMPTY_GONE: std::sync::LazyLock<crate::fx::HashSet<u64>> = std::sync::LazyLock::new(crate::fx::HashSet::default);
+    static EMPTY_PACED: std::sync::LazyLock<crate::fx::HashMap<u64, u8>> = std::sync::LazyLock::new(crate::fx::HashMap::default);
     static EMPTY_KNOWN: std::sync::LazyLock<crate::fx::HashSet<u64>> = std::sync::LazyLock::new(crate::fx::HashSet::default);
     static EMPTY_NULLS: std::sync::LazyLock<HashMap<(u32, bool), (crate::Img, ash::vk::ImageView)>> = std::sync::LazyLock::new(HashMap::default);
     static EMPTY_FRESH: std::sync::LazyLock<std::collections::HashMap<ash::vk::Image, u64>> = std::sync::LazyLock::new(std::collections::HashMap::default);
@@ -1148,7 +1149,7 @@ mod tests {
             desc_boff: [0, 0],
             desc_dsz: [64, 64],
             desc_cnt: [crate::desc_counts(1_245_184)[0], crate::desc_counts(1_245_184)[1]],
-            paced_set: &EMPTY_GONE,
+            paced_set: &EMPTY_PACED,
             structure_views: &EMPTY_STRUCT_VIEWS,
             sampler_cache: &EMPTY_SAMPLERS,
             sampler_heaps: &EMPTY_HEAPS,
@@ -1275,7 +1276,7 @@ mod tests {
             desc_boff: [0, 0],
             desc_dsz: [64, 64],
             desc_cnt: [crate::desc_counts(1_245_184)[0], crate::desc_counts(1_245_184)[1]],
-            paced_set: &EMPTY_GONE,
+            paced_set: &EMPTY_PACED,
             structure_views: &EMPTY_STRUCT_VIEWS,
             sampler_cache: &EMPTY_SAMPLERS,
             sampler_heaps: &EMPTY_HEAPS,
@@ -1373,7 +1374,7 @@ mod tests {
             desc_boff: [0, 0],
             desc_dsz: [64, 64],
             desc_cnt: [crate::desc_counts(1_245_184)[0], crate::desc_counts(1_245_184)[1]],
-            paced_set: &EMPTY_GONE,
+            paced_set: &EMPTY_PACED,
             structure_views: &EMPTY_STRUCT_VIEWS,
             sampler_cache: &EMPTY_SAMPLERS,
             sampler_heaps: &EMPTY_HEAPS,
@@ -1531,7 +1532,7 @@ mod tests {
             desc_boff: [0, 0],
             desc_dsz: [64, 64],
             desc_cnt: [crate::desc_counts(1_245_184)[0], crate::desc_counts(1_245_184)[1]],
-            paced_set: &EMPTY_GONE,
+            paced_set: &EMPTY_PACED,
             structure_views: &EMPTY_STRUCT_VIEWS,
             sampler_cache: &EMPTY_SAMPLERS,
             sampler_heaps: &EMPTY_HEAPS,
@@ -1652,7 +1653,7 @@ mod tests {
             desc_boff: [0, 0],
             desc_dsz: [64, 64],
             desc_cnt: [crate::desc_counts(1_245_184)[0], crate::desc_counts(1_245_184)[1]],
-            paced_set: &EMPTY_GONE,
+            paced_set: &EMPTY_PACED,
             structure_views: &EMPTY_STRUCT_VIEWS,
             sampler_cache: &EMPTY_SAMPLERS,
             sampler_heaps: &EMPTY_HEAPS,
@@ -1770,7 +1771,7 @@ mod tests {
             desc_boff: [0, 0],
             desc_dsz: [64, 64],
             desc_cnt: [crate::desc_counts(1_245_184)[0], crate::desc_counts(1_245_184)[1]],
-            paced_set: &EMPTY_GONE,
+            paced_set: &EMPTY_PACED,
             structure_views: &EMPTY_STRUCT_VIEWS,
             sampler_cache: &EMPTY_SAMPLERS,
             sampler_heaps: &EMPTY_HEAPS,
@@ -1895,7 +1896,7 @@ mod tests {
             desc_boff: [0, 0],
             desc_dsz: [64, 64],
             desc_cnt: [crate::desc_counts(1_245_184)[0], crate::desc_counts(1_245_184)[1]],
-            paced_set: &EMPTY_GONE,
+            paced_set: &EMPTY_PACED,
             structure_views: &EMPTY_STRUCT_VIEWS,
             sampler_cache: &EMPTY_SAMPLERS,
             sampler_heaps: &EMPTY_HEAPS,
@@ -1993,7 +1994,7 @@ mod tests {
             desc_boff: [0, 0],
             desc_dsz: [64, 64],
             desc_cnt: [crate::desc_counts(1_245_184)[0], crate::desc_counts(1_245_184)[1]],
-            paced_set: &EMPTY_GONE,
+            paced_set: &EMPTY_PACED,
             structure_views: &EMPTY_STRUCT_VIEWS,
             sampler_cache: &EMPTY_SAMPLERS,
             sampler_heaps: &EMPTY_HEAPS,
@@ -2145,7 +2146,7 @@ mod tests {
             desc_boff: [0, 0],
             desc_dsz: [64, 64],
             desc_cnt: [crate::desc_counts(1_245_184)[0], crate::desc_counts(1_245_184)[1]],
-            paced_set: &EMPTY_GONE,
+            paced_set: &EMPTY_PACED,
             structure_views: &EMPTY_STRUCT_VIEWS,
             sampler_cache: &EMPTY_SAMPLERS,
             sampler_heaps: &EMPTY_HEAPS,
@@ -2265,7 +2266,7 @@ mod tests {
             desc_boff: [0, 0],
             desc_dsz: [64, 64],
             desc_cnt: [crate::desc_counts(1_245_184)[0], crate::desc_counts(1_245_184)[1]],
-            paced_set: &EMPTY_GONE,
+            paced_set: &EMPTY_PACED,
             structure_views: &EMPTY_STRUCT_VIEWS,
             sampler_cache: &EMPTY_SAMPLERS,
             sampler_heaps: &EMPTY_HEAPS,
@@ -2428,7 +2429,7 @@ mod tests {
             desc_boff: [0, 0],
             desc_dsz: [64, 64],
             desc_cnt: [crate::desc_counts(1_245_184)[0], crate::desc_counts(1_245_184)[1]],
-            paced_set: &EMPTY_GONE,
+            paced_set: &EMPTY_PACED,
             structure_views: &EMPTY_STRUCT_VIEWS,
             sampler_cache: &EMPTY_SAMPLERS,
             sampler_heaps: &EMPTY_HEAPS,
@@ -2619,7 +2620,7 @@ mod tests {
             desc_boff: [0, 0],
             desc_dsz: [32, 32],
             desc_cnt: [crate::desc_counts(1_245_184)[0], crate::desc_counts(1_245_184)[1]],
-            paced_set: &EMPTY_GONE,
+            paced_set: &EMPTY_PACED,
             structure_views: &EMPTY_STRUCT_VIEWS,
             sampler_cache: &EMPTY_SAMPLERS,
             sampler_heaps: &EMPTY_HEAPS,
@@ -2734,7 +2735,7 @@ mod tests {
             desc_boff: [0, 0],
             desc_dsz: [32, 32],
             desc_cnt: [crate::desc_counts(1_245_184)[0], crate::desc_counts(1_245_184)[1]],
-            paced_set: &EMPTY_GONE,
+            paced_set: &EMPTY_PACED,
             structure_views: &structure_views,
             sampler_cache: &EMPTY_SAMPLERS,
             sampler_heaps: &EMPTY_HEAPS,
@@ -2928,7 +2929,7 @@ mod tests {
             desc_boff: [0, 0],
             desc_dsz: [32, 32],
             desc_cnt: [crate::desc_counts(1_245_184)[0], crate::desc_counts(1_245_184)[1]],
-            paced_set: &EMPTY_GONE,
+            paced_set: &EMPTY_PACED,
             structure_views: &EMPTY_STRUCT_VIEWS,
             sampler_cache: &sampler_cache,
             sampler_heaps: &sampler_heaps,
@@ -3098,7 +3099,7 @@ mod tests {
             desc_boff: [0, 0],
             desc_dsz: [64, 64],
             desc_cnt: [crate::desc_counts(1_245_184)[0], crate::desc_counts(1_245_184)[1]],
-            paced_set: &EMPTY_GONE,
+            paced_set: &EMPTY_PACED,
             structure_views: &EMPTY_STRUCT_VIEWS,
             sampler_cache: &EMPTY_SAMPLERS,
             sampler_heaps: &EMPTY_HEAPS,
@@ -3252,8 +3253,8 @@ mod tests {
         let mut shown0 = vec![0u64; 16];
         // Test pre-existing paced address for a different slot: slot 1 must still take op=5,
         // and transition cleanly from buffer_slots to image_slots with stride zeroing jobs.
-        let mut paced_other = crate::fx::HashSet::default();
-        paced_other.insert(heap_start + 64);
+        let mut paced_other = crate::fx::HashMap::<u64, u8>::default();
+        paced_other.insert(heap_start + 64, 2);
 
         let view_heaps = vec![(heap_start, heap_end, 0)];
         let buffers = HashMap::default();
@@ -3368,8 +3369,8 @@ mod tests {
         assert_eq!(slot_img[1], res_id);
 
         // When slot 1's own address IS in paced_set, it must fall back to ChunkItem::TexPresharded (so paced_set.remove runs).
-        let mut paced_self = crate::fx::HashSet::default();
-        paced_self.insert(heap_start + 32);
+        let mut paced_self = crate::fx::HashMap::<u64, u8>::default();
+        paced_self.insert(heap_start + 32, 2);
         let mut fresh_cache = crate::slotcache::SlotCache::default();
         fresh_cache.set_fast_range(heap_start, heap_end);
         let snap_paced = SlotPrepSnap {
@@ -3521,7 +3522,7 @@ mod tests {
                 desc_boff: [0, 0],
                 desc_dsz: [32, 32],
                 desc_cnt: [crate::desc_counts(1_245_184)[0], crate::desc_counts(1_245_184)[1]],
-                paced_set: &EMPTY_GONE,
+                paced_set: &EMPTY_PACED,
                 structure_views: &EMPTY_STRUCT_VIEWS,
                 sampler_cache: &EMPTY_SAMPLERS,
                 sampler_heaps: &EMPTY_HEAPS,
@@ -3842,7 +3843,7 @@ mod tests {
             desc_boff: [0, 0],
             desc_dsz: [64, 64],
             desc_cnt: [crate::desc_counts(1_245_184)[0], crate::desc_counts(1_245_184)[1]],
-            paced_set: &EMPTY_GONE,
+            paced_set: &EMPTY_PACED,
             structure_views: &EMPTY_STRUCT_VIEWS,
             sampler_cache: &EMPTY_SAMPLERS,
             sampler_heaps: &EMPTY_HEAPS,
@@ -4061,7 +4062,7 @@ mod tests {
             desc_boff: [0, 0],
             desc_dsz: [32, 32],
             desc_cnt: [crate::desc_counts(1_245_184)[0], crate::desc_counts(1_245_184)[1]],
-            paced_set: &EMPTY_GONE,
+            paced_set: &EMPTY_PACED,
             structure_views: &EMPTY_STRUCT_VIEWS,
             sampler_cache: &EMPTY_SAMPLERS,
             sampler_heaps: &sampler_heaps,
@@ -4222,7 +4223,7 @@ mod tests {
             desc_boff: [0, 0],
             desc_dsz: [32, 32],
             desc_cnt: [crate::desc_counts(1_245_184)[0], crate::desc_counts(1_245_184)[1]],
-            paced_set: &EMPTY_GONE,
+            paced_set: &EMPTY_PACED,
             structure_views: &EMPTY_STRUCT_VIEWS,
             sampler_cache: &EMPTY_SAMPLERS,
             sampler_heaps: &EMPTY_HEAPS,
@@ -4336,7 +4337,7 @@ mod tests {
                 desc_boff: [0, 0],
                 desc_dsz: [32, 32],
                 desc_cnt: [crate::desc_counts(1_245_184)[0], crate::desc_counts(1_245_184)[1]],
-                paced_set: &EMPTY_GONE,
+                paced_set: &EMPTY_PACED,
                 structure_views: &EMPTY_STRUCT_VIEWS,
                 sampler_cache: &EMPTY_SAMPLERS,
                 sampler_heaps: &EMPTY_HEAPS,
