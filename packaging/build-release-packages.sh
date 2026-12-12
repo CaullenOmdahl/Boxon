@@ -50,9 +50,43 @@ SDL3_LICENSE="$STAGE_DIR/usr/share/licenses/boxon/SDL3-LICENSE.txt"
 if [[ -f "$STAGE_DIR/usr/lib/boxon/libSDL3.so.0" && -f "$SDL3_LICENSE" ]]; then
   cp -a "$SDL3_LICENSE" "$TAR_STAGE/SDL3-LICENSE.txt"
 fi
-cp -a "$SCRIPT_DIR/boxon.desktop.in" "$TAR_STAGE/boxon.desktop"
+# A tarball has no fixed install path, so it ships no desktop file with a hardcoded Exec: the
+# installer script writes the entry (absolute path of the extracted folder) on request.
+cp -a "$SCRIPT_DIR/install-desktop-entry.sh" "$TAR_STAGE/install-desktop-entry.sh"
 cp -a "$STAGE_DIR/usr/share/icons/hicolor/scalable/apps/boxon.svg" "$TAR_STAGE/boxon.svg"
 tar -C "$TAR_ROOT" -czf "$OUT_DIR/boxon-linux-x86_64.tar.gz" "boxon-linux-x86_64"
+
+# 1b. AppImage: the same FHS stage as an AppDir. It bundles Boxon's own files (including the
+#     SDL3 and dxil-spirv libraries) and relies on the host's GTK3 / webkit2gtk-4.1 / libsoup3 /
+#     Vulkan loader, like the packages do. Needs appimagetool ($APPIMAGETOOL or on PATH);
+#     BOXON_REQUIRE_APPIMAGE=1 turns a missing one into an error.
+APPIMAGETOOL="${APPIMAGETOOL:-$(command -v appimagetool || true)}"
+if [[ -n "$APPIMAGETOOL" ]]; then
+  APPDIR="$(mktemp -d)/Boxon.AppDir"
+  mkdir -p "$APPDIR/usr"
+  cp -a "$STAGE_DIR/usr/bin" "$STAGE_DIR/usr/lib" "$STAGE_DIR/usr/share" "$APPDIR/usr/"
+  install -Dm644 "$SCRIPT_DIR/boxon.desktop.in" "$APPDIR/boxon.desktop"
+  install -Dm644 "$STAGE_DIR/usr/share/icons/hicolor/scalable/apps/boxon.svg" "$APPDIR/boxon.svg"
+  ln -sf boxon.svg "$APPDIR/.DirIcon"
+  # AppRun runs boxon-gui from the mounted image; the guest runtime, vk-store, translate-dir,
+  # dxil-probe, the Wine builtin stub and SDL3 are in usr/lib/boxon, the layout the packages
+  # install under /usr/lib/boxon.
+  cat > "$APPDIR/AppRun" <<'APPRUN'
+#!/bin/sh
+HERE="$(dirname "$(readlink -f "$0")")"
+export PATH="$HERE/usr/bin:$PATH"
+export BOXON_BIN_DIR="${BOXON_BIN_DIR:-$HERE/usr/lib/boxon}"
+exec "$HERE/usr/bin/boxon-gui" "$@"
+APPRUN
+  chmod 755 "$APPDIR/AppRun"
+  ARCH=x86_64 "$APPIMAGETOOL" --appimage-extract-and-run "$APPDIR" "$OUT_DIR/Boxon-$VERSION-x86_64.AppImage"
+  rm -rf "$(dirname "$APPDIR")"
+elif [[ "${BOXON_REQUIRE_APPIMAGE:-0}" == "1" ]]; then
+  echo "appimagetool not found (set APPIMAGETOOL or put it on PATH)" >&2
+  exit 1
+else
+  echo "==> no appimagetool: skipping the AppImage" >&2
+fi
 
 # 2. Arch Linux (.pkg.tar.zst) via native makepkg
 ARCH_BUILD="$(mktemp -d)"
@@ -64,37 +98,46 @@ cp "$SCRIPT_DIR/arch/PKGBUILD.in" "$ARCH_BUILD/PKGBUILD"
 )
 rm -rf "$ARCH_BUILD"
 
-# 3. Ubuntu 24.04+ (.deb) and Fedora 40+ (.rpm) via nfpm
+# 3. Ubuntu 22.04+ (.deb) and Fedora 40+ (.rpm) via nfpm: a local nfpm when there is one (the
+#    release container has it), else its container image under podman or docker.
+if command -v nfpm >/dev/null 2>&1; then
+  NFPM_STAGE_REF="$STAGE_DIR"
+  NFPM_RUN() { (cd "$NFPM_WORK" && nfpm "$@"); }
+else
+  ENGINE="${CONTAINER_ENGINE:-$(command -v podman >/dev/null 2>&1 && echo podman || echo docker)}"
+  NFPM_STAGE_REF="/stage"
+  NFPM_RUN() {
+    "$ENGINE" run --rm \
+      -v "$STAGE_DIR:/stage:ro" \
+      -v "$NFPM_WORK:/work:ro" \
+      -v "$OUT_DIR:/out:rw" \
+      ghcr.io/goreleaser/nfpm:v2.45.0 "$@"
+  }
+fi
 NFPM_WORK="$(mktemp -d)"
+NFPM_TARGET="/out/"
+[[ "$NFPM_STAGE_REF" == "$STAGE_DIR" ]] && NFPM_TARGET="$OUT_DIR/"
+NFPM_CONFIG="/work/nfpm.yaml"
+[[ "$NFPM_STAGE_REF" == "$STAGE_DIR" ]] && NFPM_CONFIG="$NFPM_WORK/nfpm.yaml"
 # #296: the bundled SDL3 and its licence go in at the `@BUNDLED_SDL3@` marker when staged.
 : > "$NFPM_WORK/sdl3.yaml"
 if [[ -f "$STAGE_DIR/usr/lib/boxon/libSDL3.so.0" && -f "$SDL3_LICENSE" ]]; then
-  cat > "$NFPM_WORK/sdl3.yaml" <<'YAML'
-  - src: "/stage/usr/lib/boxon/libSDL3.so.0"
+  cat > "$NFPM_WORK/sdl3.yaml" <<YAML
+  - src: "$NFPM_STAGE_REF/usr/lib/boxon/libSDL3.so.0"
     dst: "/usr/lib/boxon/libSDL3.so.0"
     file_info:
       mode: 0755
-  - src: "/stage/usr/share/licenses/boxon/SDL3-LICENSE.txt"
+  - src: "$NFPM_STAGE_REF/usr/share/licenses/boxon/SDL3-LICENSE.txt"
     dst: "/usr/share/licenses/boxon/SDL3-LICENSE.txt"
     file_info:
       mode: 0644
 YAML
 fi
-sed -e "s|\${VERSION}|${VERSION}|g" -e "s|\${STAGE_DIR}|/stage|g" \
+sed -e "s|\${VERSION}|${VERSION}|g" -e "s|\${STAGE_DIR}|$NFPM_STAGE_REF|g" \
   -e "/@BUNDLED_SDL3@/r $NFPM_WORK/sdl3.yaml" \
   "$SCRIPT_DIR/nfpm.yaml" > "$NFPM_WORK/nfpm.yaml"
-docker run --rm \
-  -v "$STAGE_DIR:/stage:ro" \
-  -v "$NFPM_WORK:/work:ro" \
-  -v "$OUT_DIR:/out:rw" \
-  ghcr.io/goreleaser/nfpm:v2.45.0 \
-  package --config /work/nfpm.yaml --packager deb --target /out/
-docker run --rm \
-  -v "$STAGE_DIR:/stage:ro" \
-  -v "$NFPM_WORK:/work:ro" \
-  -v "$OUT_DIR:/out:rw" \
-  ghcr.io/goreleaser/nfpm:v2.45.0 \
-  package --config /work/nfpm.yaml --packager rpm --target /out/
+NFPM_RUN package --config "$NFPM_CONFIG" --packager deb --target "$NFPM_TARGET"
+NFPM_RUN package --config "$NFPM_CONFIG" --packager rpm --target "$NFPM_TARGET"
 rm -rf "$NFPM_WORK"
 
 # 4. Copy staged Windows executables when present

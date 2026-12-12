@@ -61,7 +61,7 @@ find_host_sdl3() {
 
 mkdir -p "$TARGET_VULKAN" "$TARGET_WINE" "$TARGET_GREENFIELD" "$BIN_DIR"
 
-if [ "$MODE" = "all" ] && [ ! -x "$BIN_DIR/dxil-probe" ]; then
+if [ "$MODE" = "all" ] && { [ ! -x "$BIN_DIR/dxil-probe" ] || [ ! -f "$BIN_DIR/libdxil-spirv-c-shared.so.2" ]; }; then
     "$SCRIPT_DIR/build-dxil-probe.sh"
 fi
 

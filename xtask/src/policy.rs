@@ -27,6 +27,8 @@ const ALLOWED_NAMES: &[&str] = &[
     "LICENSE-MIT",
     "LICENSE-APACHE",
     "CREDITS.md",
+    // packaging/: the Ubuntu 22.04 release-build container recipe (a text file we wrote).
+    "Dockerfile.ubuntu2204",
 ];
 
 /// Paths explicitly exempted, with a reason. Keep this empty if at all possible.

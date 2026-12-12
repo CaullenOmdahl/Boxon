@@ -136,23 +136,24 @@ flowchart LR
 ## Quick Start (Linux + Wine/Proton)
 
 > [!NOTE]
-> **Requirements:** Linux `x86_64`, a Vulkan 1.3+ GPU with Shader Model 6.6 & mesh shaders (Mesa RADV / AMD RDNA2+ recommended), and Wine or Steam/UMU Proton (custom Wine from [`boxon-radv-runtime`](https://github.com/CaullenOmdahl/boxon-radv-runtime) is recommended for lowest frame-time overhead; release packages also ship a universal `boxon_vkback.dll` builtin unixlib fallback for Wine 8/9/10 and Proton).
+> **Requirements:** Linux `x86_64` (glibc 2.35+: Ubuntu 22.04+, Debian 12+, Fedora 40+, Arch / CachyOS) and an **AMD RDNA2 or newer GPU on Mesa RADV** (Vulkan 1.3, Shader Model 6.6, mesh shaders). That is the only Linux GPU configuration Boxon is built and tested on. NVIDIA and Intel GPUs are **not supported yet**: they run 32-lane waves where the console's shaders assume 64, and that work is tracked in [docs/wave64-on-wave32.md](docs/wave64-on-wave32.md). You also need a Wine-family runtime: Steam / UMU **Proton** works as is, and a system **Wine** is optional (the packages recommend it rather than require it). The custom Wine from [`boxon-radv-runtime`](https://github.com/CaullenOmdahl/boxon-radv-runtime) gives the lowest frame-time overhead; release packages also ship a universal `boxon_vkback.dll` builtin unixlib fallback for Wine 8/9/10 and Proton.
 
 ### Option A — Install a Release Package (Recommended)
 
-Download the package for your distro from the GitHub Releases page (`.pkg.tar.zst` for Arch/CachyOS, `.deb` for Ubuntu 24.04+, `.rpm` for Fedora 40+, or the portable `boxon-linux-x86_64.tar.gz`). Each package is self-contained and installs:
+Download the package for your distro from the GitHub Releases page: `.pkg.tar.zst` for Arch/CachyOS, `.deb` for Ubuntu 22.04+, `.rpm` for Fedora 40+, a `.AppImage`, or the portable `boxon-linux-x86_64.tar.gz` (run `./install-desktop-entry.sh` in the extracted folder to add a menu entry). The Linux binaries are built in an Ubuntu 22.04 container, so they need glibc 2.35 or newer. Each package installs:
 
 - `/usr/bin/{boxon,boxon-gui,boxon-bench,boxon-save-tool}`
-- `/usr/lib/boxon/{boxon-release.exe,libvkback_unix.so,vk-store,translate-dir,rect-gs}` and the Wine builtin unixlib stub (`/usr/lib/boxon/wine/`)
+- `/usr/lib/boxon/{boxon-release.exe,libvkback_unix.so,libboxon_input_unix.so,vk-store,translate-dir,rect-gs,dxil-probe,libdxil-spirv-c-shared.so.2}` (plus a bundled `libSDL3.so.0` when the build host had one) and the Wine builtin unixlib stub (`/usr/lib/boxon/wine/`)
 
-Launch **`boxon-gui`**, point it at your user-supplied D3D12.X executable, pick a console profile (`Series S`, `Series X`, or `Custom`), and click **Launch**.
+The GTK 3, webkit2gtk-4.1, libsoup 3 and Vulkan loader libraries come from your distro (package dependencies; the AppImage uses the host's). Launch **`boxon-gui`**, point it at your user-supplied D3D12.X executable, pick a console profile (`Series S`, `Series X`, or `Custom`), and click **Launch**.
 
 ### Option B — Build & Run from Source
 
-Requires the pinned Rust toolchain ([`rust-toolchain.toml`](rust-toolchain.toml)), `cargo-xwin`, `cmake`, `ninja`, `g++` (for `dxil-probe`), and `wine`.
+Requires the pinned Rust toolchain ([`rust-toolchain.toml`](rust-toolchain.toml)), `cargo-xwin`, `cmake`, `ninja`, `g++` (for `dxil-probe`), and Wine or Proton.
 
 ```bash
 # 1. Build the Vulkan runtime, Windows guest binary (boxon-release.exe), and shader tools
+#    (dxil-probe + libdxil-spirv-c-shared.so.2, relocatable via RUNPATH $ORIGIN)
 #    Staged into ~/.cache/boxon-vulkan/bin/ (override with BOXON_BIN_DIR)
 ./tools/build-boxon-vulkan.sh
 
@@ -179,7 +180,7 @@ BOXON_BIN_DIR="$HOME/.cache/boxon-vulkan/bin" \
 GitHub Actions is disabled on purpose: checks and release artifacts are produced on the developer machine.
 
 - **Checks:** [`tools/ci-local.sh`](tools/ci-local.sh) is the authoritative CI. It runs clippy (Linux and Windows, default and `--all-features`), `cargo test --workspace`, the `vkback` policy test and `cargo xtask policy`, prints `PASS` / `FAIL` per step and exits non-zero when any step fails. Add `--wine-tests` to also build and run `boxon-hle`'s Windows tests under Wine: one Wine process per test in a prefix of its own, a `PASS` / `FAIL` / `TIMEOUT` / `CRASH` / `SKIP` verdict per test in `$LOG_DIR/wine-boxon-hle.summary`, failure logs in `$LOG_DIR/wine-failures/`, and cleanup that only kills the Wine processes the run started (uses the GPU, so keep it away from a benchmark sweep).
-- **Release artifacts:** [`packaging/stage-release.sh`](packaging/stage-release.sh) builds every target from the release commit (Linux apps, Windows exes via `cargo xwin`, the Vulkan runtime) and [`packaging/build-release-packages.sh`](packaging/build-release-packages.sh) packages them.
+- **Release artifacts:** [`packaging/stage-release.sh`](packaging/stage-release.sh) builds every target from the release commit (Linux apps, Windows exes via `cargo xwin`, the Vulkan runtime) and [`packaging/build-release-packages.sh`](packaging/build-release-packages.sh) packages them. [`packaging/build-linux-portable.sh`](packaging/build-linux-portable.sh) is the release entry point: it builds every Linux binary in an Ubuntu 22.04 container ([`packaging/Dockerfile.ubuntu2204`](packaging/Dockerfile.ubuntu2204), podman or docker) so they run on glibc 2.35+, fails the build if a binary needs a newer glibc ([`packaging/check-glibc-floor.sh`](packaging/check-glibc-floor.sh)), and produces the `.AppImage`, `.deb`, `.rpm`, `.pkg.tar.zst` and `.tar.gz`.
 - **Benchmarks:** [`tools/bench-scenarios.sh`](tools/bench-scenarios.sh) drives a preset sweep from a scenario manifest (see [`tools/bench-scenarios.example.json`](tools/bench-scenarios.example.json)) and warms every shader-cache key the plan needs before the first timed run; [`docs/release-benchmark-policy.md`](docs/release-benchmark-policy.md) defines the presets, protocol and release gate.
 
 ## Attribution & License

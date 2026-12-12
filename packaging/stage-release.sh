@@ -9,8 +9,12 @@
 #   usr/bin/{boxon,boxon-gui,boxon-bench,boxon-save-tool}          native Linux (cargo --release)
 #   usr/lib/boxon/boxon-release.exe                                  Windows guest runtime (xwin)
 #   usr/lib/boxon/{libvkback_unix.so,libboxon_input_unix.so,vk-store,translate-dir,rect-gs} tools/build-boxon-vulkan.sh
+#   usr/lib/boxon/{dxil-probe,libdxil-spirv-c-shared.so.2}           the shader translator (RUNPATH $ORIGIN, no build-host path)
 #   usr/lib/boxon/libSDL3.so.0 + usr/share/licenses/boxon/SDL3-LICENSE.txt   the build host's SDL3 (#296), when it has one
 #   windows/boxon-windows-x86_64.exe, windows/boxon-gui-windows-x86_64.exe  Windows (xwin)
+# Every staged Linux ELF is checked against a glibc symbol floor (packaging/check-glibc-floor.sh,
+# BOXON_GLIBC_FLOOR, default 2.35): a warning on a developer machine, a failure under
+# BOXON_GLIBC_FLOOR_STRICT=1 (packaging/build-linux-portable.sh sets it in the 22.04 container).
 # The Wine builtin stub (usr/lib/boxon/wine/...) is made by build-release-packages.sh.
 set -euo pipefail
 
@@ -51,7 +55,8 @@ install -Dm755 "$WIN/boxon-gui.exe" "$STAGE/windows/boxon-gui-windows-x86_64.exe
 
 echo "==> guest runtime + vkback (build-boxon-vulkan.sh, release profile)"
 BOXON_BIN_DIR="$RUNTIME_BIN" CARGO_TARGET_ROOT="$TARGET_ROOT/runtime" ./tools/build-boxon-vulkan.sh
-for b in boxon-release.exe libvkback_unix.so libboxon_input_unix.so vk-store translate-dir rect-gs; do
+for b in boxon-release.exe libvkback_unix.so libboxon_input_unix.so vk-store translate-dir rect-gs \
+  dxil-probe libdxil-spirv-c-shared.so.2; do
   install -Dm755 "$RUNTIME_BIN/$b" "$STAGE/usr/lib/boxon/$b"
 done
 # #296: the build host's SDL3, bundled next to libboxon_input_unix.so (which loads it before the
@@ -68,6 +73,9 @@ echo "==> desktop entry, icon, licence"
 install -Dm644 packaging/boxon.desktop.in "$STAGE/usr/share/applications/boxon.desktop"
 install -Dm644 brand/logos/boxon-icon-16.svg "$STAGE/usr/share/icons/hicolor/scalable/apps/boxon.svg"
 install -Dm644 LICENSE "$STAGE/usr/share/licenses/boxon/LICENSE"
+
+echo "==> glibc symbol floor"
+"$REPO/packaging/check-glibc-floor.sh" "${BOXON_GLIBC_FLOOR:-2.35}" "$STAGE/usr/bin" "$STAGE/usr/lib/boxon"
 
 echo "==> staged from $(git rev-parse --short HEAD)$(git diff --quiet || echo ' (dirty tree)')"
 find "$STAGE" -type f -printf '%10s  %P\n' | sort -k2

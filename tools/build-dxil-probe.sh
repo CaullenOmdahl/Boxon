@@ -20,12 +20,32 @@ git -C "$DEPS_DIR" submodule update --init --recursive
 cmake -S "$DEPS_DIR" -B "$DEPS_DIR/build" -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build "$DEPS_DIR/build" --parallel
 
+# dxil-probe is relocatable: it finds libdxil-spirv-c-shared.so.2 next to itself ($ORIGIN), never
+# through a build-host path, so the copy staged into the packages (/usr/lib/boxon) and the one in
+# ~/.cache/boxon-vulkan/bin both run anywhere. The shared library is installed beside it (SONAME
+# name, the real file) and packaging/stage-release.sh ships both.
+DXIL_LIB="$(readlink -f "$DEPS_DIR/build/libdxil-spirv-c-shared.so.2")"
+if [ ! -f "$DXIL_LIB" ]; then
+    echo "missing $DEPS_DIR/build/libdxil-spirv-c-shared.so.2 after the dxil-spirv build" >&2
+    exit 1
+fi
+install -m755 "$DXIL_LIB" "$BIN_DIR/libdxil-spirv-c-shared.so.2.tmp"
+mv -f "$BIN_DIR/libdxil-spirv-c-shared.so.2.tmp" "$BIN_DIR/libdxil-spirv-c-shared.so.2"
+
 g++ -O2 -std=c++17 \
     "$REPO_ROOT/greenfield/vkback/tools/probe.cpp" \
     -I"$DEPS_DIR" \
-    -L"$DEPS_DIR/build" \
-    -ldxil-spirv-c-shared \
-    -Wl,-rpath,"$DEPS_DIR/build" \
-    -o "$BIN_DIR/dxil-probe"
+    -L"$BIN_DIR" \
+    -l:libdxil-spirv-c-shared.so.2 \
+    -Wl,-rpath,'$ORIGIN' \
+    -o "$BIN_DIR/dxil-probe.tmp"
+mv -f "$BIN_DIR/dxil-probe.tmp" "$BIN_DIR/dxil-probe"
 
-echo "Built $BIN_DIR/dxil-probe"
+# A hardcoded build-host RUNPATH would make the packaged binary depend on this machine.
+if readelf -d "$BIN_DIR/dxil-probe" | grep -E 'R(UN)?PATH' | grep -q '/home/\|/tmp/\|/root/'; then
+    echo "dxil-probe carries a build-host RUNPATH:" >&2
+    readelf -d "$BIN_DIR/dxil-probe" | grep -E 'R(UN)?PATH' >&2
+    exit 1
+fi
+
+echo "Built $BIN_DIR/dxil-probe (+ libdxil-spirv-c-shared.so.2, RUNPATH \$ORIGIN)"

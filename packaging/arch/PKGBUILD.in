@@ -6,8 +6,9 @@ pkgdesc='Custom Xbox Series X|S Software Runtime & Vulkan Backend'
 arch=('x86_64')
 url='https://github.com/CaullenOmdahl/Boxon'
 license=('GPL-3.0-or-later')
-depends=('gtk3' 'webkit2gtk-4.1' 'libsoup3' 'dbus' 'vulkan-icd-loader' 'wine')
+depends=('gtk3' 'webkit2gtk-4.1' 'libsoup3' 'dbus' 'vulkan-icd-loader')
 optdepends=(
+  'wine: run under the system Wine (not needed with Steam / UMU Proton)'
   'gamescope: microcompositor window isolation'
 )
 options=('!strip' '!debug')
@@ -18,7 +19,8 @@ package() {
   for bin in boxon boxon-gui boxon-bench boxon-save-tool; do
     install -Dm755 "$BOXON_STAGE_DIR/usr/bin/$bin" "$pkgdir/usr/bin/$bin"
   done
-  for bin in boxon-release.exe libvkback_unix.so libboxon_input_unix.so vk-store translate-dir rect-gs; do
+  for bin in boxon-release.exe libvkback_unix.so libboxon_input_unix.so vk-store translate-dir rect-gs \
+    dxil-probe libdxil-spirv-c-shared.so.2; do
     install -Dm755 "$BOXON_STAGE_DIR/usr/lib/boxon/$bin" "$pkgdir/usr/lib/boxon/$bin"
   done
   install -Dm755 "$BOXON_STAGE_DIR/usr/lib/boxon/wine/x86_64-windows/boxon_vkback.dll" \

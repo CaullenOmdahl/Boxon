@@ -2,7 +2,7 @@
 Type=Application
 Name=Boxon
 Comment=Custom Xbox Series X|S Software Runtime
-Exec=/usr/bin/boxon-gui
+Exec=boxon-gui
 Icon=boxon
 Terminal=false
 Categories=Game;Emulator;
