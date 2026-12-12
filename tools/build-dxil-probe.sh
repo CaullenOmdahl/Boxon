@@ -5,6 +5,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 DEPS_DIR="${BOXON_DEPS_DIR:-$HOME/.cache/boxon-vulkan/deps/dxil-spirv}"
 BIN_DIR="${BOXON_BIN_DIR:-$HOME/.cache/boxon-vulkan/bin}"
+# shellcheck source=tools/lib/gpu-lock.sh
+. "$SCRIPT_DIR/lib/gpu-lock.sh"
 DXIL_SPIRV_COMMIT="b540c8a2484eecc7c2155994c806bbd8a8706f41"
 
 mkdir -p "$(dirname "$DEPS_DIR")" "$BIN_DIR"
@@ -26,6 +28,12 @@ g++ -O2 -std=c++17 \
     -L"$DEPS_DIR/build" \
     -ldxil-spirv-c-shared \
     -Wl,-rpath,"$DEPS_DIR/build" \
-    -o "$BIN_DIR/dxil-probe"
+    -o "$DEPS_DIR/build/dxil-probe.new"
+
+# Installed under the GPU run lock (#306), by rename, so a running title keeps the binary it started.
+boxon_gpu_lock build-dxil-probe || exit 1
+cp "$DEPS_DIR/build/dxil-probe.new" "$BIN_DIR/dxil-probe.tmp"
+mv -f "$BIN_DIR/dxil-probe.tmp" "$BIN_DIR/dxil-probe"
+boxon_gpu_unlock
 
 echo "Built $BIN_DIR/dxil-probe"

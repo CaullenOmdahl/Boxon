@@ -3,7 +3,8 @@
 #  1. builds translate-dir and vk-xlcost from <worktree> (build lock),
 #  2. translates every store container (<scratch>/known-wrong/xl/all, 19,112) into <out>/tr (build lock, 6 jobs),
 #  3. compiles every compute shader with RADV and writes <out>/host.tsv (vk-xlcost, 6 jobs, GPU driver compiles only;
-#     a build's worth of CPU, so under the build lock too: it waits while the user plays).
+#     a build's worth of CPU, so under the build lock too: it waits while the user plays; and under the GPU run
+#     lock, /tmp/boxon-smoke-gate.lock, since RADV compiles on the GPU device).
 # Then: python3 greenfield/tools/xlcost/rank.py <out> > rank.md (console counts, GPU ms). SKIP_TR=1 reuses <out>/tr.
 set -euo pipefail
 W=$(realpath "$1"); OUT=$(realpath -m "$2"); mkdir -p "$OUT"
@@ -18,5 +19,9 @@ if [ -z "${SKIP_TR:-}" ]; then
   $B xlcost-xl-$N env RAYON_NUM_THREADS=6 BOXON_SHADER_LOOP_LIMIT=4096 "$TARGET/release/translate-dir" "$ALL" "$OUT/tr" > "$OUT/translate.log" 2>&1
   echo "translate: $(tail -n 1 "$OUT/translate.log"); failures $(wc -l < "$OUT/tr/failures.tsv")"
 fi
-$B xlcost-xc-$N nice -n 10 "$TARGET/release/vk-xlcost" "$OUT/tr" "$OUT/host.tsv" --jobs ${JOBS:-6} ${ISA:+--isa "$OUT/isa"} 2> "$OUT/xlcost.log"
+# RADV compiles on the GPU device: the GPU run lock (#306) is taken inside the build-locked command, so
+# the lock is never held while this script waits for the build lock.
+$B xlcost-xc-$N bash -c '. "$1"; boxon_gpu_lock xlcost || exit 1; shift; exec nice -n 10 "$@"' _ \
+  "$(dirname "$0")/../../../tools/lib/gpu-lock.sh" \
+  "$TARGET/release/vk-xlcost" "$OUT/tr" "$OUT/host.tsv" --jobs ${JOBS:-6} ${ISA:+--isa "$OUT/isa"} 2> "$OUT/xlcost.log"
 tail -n 1 "$OUT/xlcost.log"

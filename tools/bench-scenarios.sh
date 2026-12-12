@@ -146,6 +146,14 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+# One GPU run lock for the whole sweep (#306): the build's install, the warm and bake steps and every
+# run, so another agent's run cannot land between the arms of an A/B sweep, swap the binaries or share
+# this sweep's wineserver. The runs below find BOXON_GPU_LOCK_HELD=1 and pass through. Taken before
+# the release idle check, which must sample the machine after the previous holder is done.
+# shellcheck source=tools/lib/gpu-lock.sh
+. "$SCRIPT_DIR/lib/gpu-lock.sh"
+boxon_gpu_lock bench-scenarios || exit 1
+
 # Testing runs and release-gate runs are different measurements: the fast loop (early exit at
 # --window-frames settled frames, one wineserver for the sweep) measures the first seconds after the
 # world settles and carries wineserver state between runs, which a release number must not.
