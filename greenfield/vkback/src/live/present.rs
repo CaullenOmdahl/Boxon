@@ -1,5 +1,9 @@
 //! The present step of [`Live`] (moved out of live.rs to keep it under the rule-4 line limit, 2026-11-29).
 //!
+//! The planes shown (#216): the scene and the `PresentX` UI plane are chosen and their parameters
+//! validated by `planes.rs` (decoded parameters applied only with `VKB_PRESENT_PLANE_PARAMS=1`),
+//! then handed to the presenter (`show_title` -> `present::compose`).
+//!
 //! Runs on `vkback-live`. Every 60 presents (or 5 s) it writes the telemetry window; that
 //! present only formats cheap counters (`#232`): the texture-life and memory lines follow at the
 //! next two presents (`Live::tele_deferred`), and the VRAM demotion planner advances one bounded
@@ -7,7 +11,7 @@
 use super::*;
 
 impl Live {
-    pub(super) fn present(&mut self, resources: &[u64]) {
+    pub(super) fn present(&mut self, resources: &[u64], plane_params: Option<&frame::present::PresentPlanes>) {
         // (#276) What this present shows is read by the display: not dead work.
         if self.be.prof_tags.unread.armed() {
             self.be.unread_named(resources);
@@ -275,22 +279,30 @@ impl Live {
         let t0 = crate::tick::Tick::now();
         let complete = self.be.pipelines_at_present(&mut *self.log);
         self.be.pf("present: pipelines (compile hold, collect, warm-up, sweep)", t0);
-        let planes = std::mem::take(&mut self.present_planes);
-        let Some(src) = resources.first().copied().or_else(|| planes.first().copied()).or(self.present_hint) else { return };
+        let hinted = std::mem::take(&mut self.present_planes);
+        // INVARIANT (#216): decoded plane parameters (read at hypothesis offsets, U-TBD(#216)) apply
+        // only with `VKB_PRESENT_PLANE_PARAMS=1`; the probe line is written either way.
+        let use_params = planes::apply_params();
+        let Some((src, over_id)) = planes::choose(resources, &hinted, self.present_hint, plane_params, use_params) else { return };
         let Some((img, w, h, fmt)) = self.be.image_of(src) else { return };
-        let over_id = resources.get(1).copied().filter(|&r| r != src).or_else(|| planes.iter().copied().rfind(|&r| r != src));
-        let over = over_id.and_then(|id| self.be.image_of(id));
+        // A UI plane named by the decoded parameters that is not a known image falls back to the
+        // old choice (the parameters are a hypothesis until confirmed, U-TBD(#216)).
+        let over = over_id.and_then(|id| self.be.image_of(id)).or_else(|| planes::choose(resources, &hinted, self.present_hint, plane_params, false).and_then(|(_, o)| o).and_then(|id| self.be.image_of(id)));
+        let (plane_descs, refused) = planes::descs(plane_params, (w, h), over.map(|(_, ow, oh, _)| (ow, oh)), use_params);
+        if let Some(line) = self.plane_probe.note(plane_params, use_params, &refused) {
+            (self.log)(&line);
+        }
         if let Some((_, ow, oh, ofmt)) = over
             && !self.logged_two_plane
         {
             self.logged_two_plane = true;
-            (self.log)(&format!("vkback live: compositing 2 planes: scene {w}x{h} {fmt:?} + overlay {ow}x{oh} {ofmt:?}"));
+            (self.log)(&format!("vkback live: compositing 2 planes in linear light (#216): scene {w}x{h} {fmt:?} + overlay {ow}x{oh} {ofmt:?}; plane parameters {:?}", plane_descs));
         }
         if self.lag > self.lag_limit || !complete {
             return;
         }
         let t0 = crate::tick::Tick::now();
-        if self.be.show_title(img, w, h, fmt, over, &mut *self.log) {
+        if self.be.show_title(img, w, h, fmt, over, plane_descs, &mut *self.log) {
             self.stats.shown += 1;
         }
         self.be.pf("present: window show (acquire, record the blit)", t0);

@@ -1,11 +1,31 @@
 #version 450
 #extension GL_EXT_samplerless_texture_functions : require
-// Present downscale (present.rs, present/scale.rs): the title's finished frame shrunk into the
-// letterboxed window rectangle with an AREA (box) filter. Each output pixel is the
-// coverage-weighted average of every source pixel its footprint covers, so nothing is skipped
-// (a 2x2 bilinear tap reads a quarter of the pixels of a 1.5x shrink: aliasing and shimmer).
-// The average runs in linear light: the title writes display-encoded (sRGB) values into a UNORM
-// image, so they are decoded first and the result is encoded again.
+// Present compositor (present.rs, present/scale.rs, present/compose.rs): the title's finished
+// frame (plane 0, the scene) filtered into the letterboxed window rectangle, sharpened, with the
+// optional PresentX plane 1 (the UI) composited over it, all in linear light.
+//
+// Order per output pixel (INVARIANT (#216), checked by present/compose/tests.rs):
+//   1. scene: decode to linear, area filter (shrink) / Catmull-Rom (enlarge) / bilinear, inside the
+//      scene plane's destination rectangle (black outside it);
+//   2. RCAS on the scene alone (linear) - the UI is never sharpened;
+//   3. UI: decode to linear premultiplied alpha per its alpha mode, area filter, composite
+//      `ui + scene * (1 - a)` in linear light;
+//   4. encode_output: the one transfer-function site (sRGB today; #217 adds PQ here).
+//
+// The flag bits below are kept in lockstep with present/compose.rs (`flags` module; test
+// `shader_flag_bits_match_rust`).
+#define F_DECODE_SCENE 0x1u
+#define F_COMPOSITE 0x4u
+#define F_DECODE_UI 0x8u
+#define F_BILINEAR 0x10u
+#define UI_ALPHA_SHIFT 5u
+#define UI_ALPHA_PREMULTIPLIED 0u
+#define UI_ALPHA_STRAIGHT 1u
+#define UI_ALPHA_OPAQUE 2u
+#define OUT_TRANSFER_SHIFT 8u
+#define OUT_LINEAR 0u
+#define OUT_SRGB 1u
+
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0) uniform texture2D src;
 layout(set = 0, binding = 1, rgba8) uniform writeonly image2D dst;
@@ -14,8 +34,15 @@ layout(push_constant) uniform P {
     ivec2 src_size;
     ivec2 dst_size;
     ivec2 over_size;
-    uint flags; // bit 0: decode sRGB after the fetch (UNORM holding sRGB-encoded values), bit 1: encode the result, bit 2: composite over
+    uint flags;
     float sharpen;
+    // Plane rectangles: `*_dst` in output pixels of the intermediate (x0, y0, x1, y1), `*_src` in
+    // texels of the plane's image (x0, y0, x1, y1). Without PresentX plane parameters both cover
+    // the whole image / the whole letterbox rectangle.
+    vec4 scene_dst;
+    vec4 scene_src;
+    vec4 ui_dst;
+    vec4 ui_src;
 } p;
 
 vec3 decode(vec3 c) {
@@ -23,6 +50,14 @@ vec3 decode(vec3 c) {
 }
 vec3 encode(vec3 c) {
     return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, greaterThan(c, vec3(0.0031308)));
+}
+
+// The single output transfer-function site (#216; #217 adds HDR10/PQ as another OUT_* value).
+vec4 encode_output(vec4 c) {
+    vec3 rgb = clamp(c.rgb, 0.0, 1.0);
+    uint t = (p.flags >> OUT_TRANSFER_SHIFT) & 3u;
+    if (t == OUT_SRGB) rgb = encode(rgb);
+    return vec4(rgb, c.a);
 }
 
 vec4 cubic_weights(float x) {
@@ -36,20 +71,55 @@ vec4 cubic_weights(float x) {
     );
 }
 
-vec4 fetch_linear(ivec2 coord) {
-    vec4 c = texelFetch(src, clamp(coord, ivec2(0), p.src_size - 1), 0);
-    if ((p.flags & 1u) != 0u) c.rgb = decode(c.rgb);
+bool inside(vec2 pc, vec4 r) {
+    return all(greaterThanEqual(pc, r.xy)) && all(lessThan(pc, r.zw));
+}
+
+// Texel bounds [lo, hi) of a source rectangle, inside the image.
+ivec4 texel_bounds(vec4 r, ivec2 size) {
+    ivec2 lo = clamp(ivec2(floor(r.xy)), ivec2(0), size - 1);
+    ivec2 hi = clamp(ivec2(ceil(r.zw)), lo + 1, size);
+    return ivec4(lo, hi);
+}
+
+vec4 fetch_scene(ivec2 coord, ivec4 b) {
+    vec4 c = texelFetch(src, clamp(coord, b.xy, b.zw - 1), 0);
+    if ((p.flags & F_DECODE_SCENE) != 0u) c.rgb = decode(c.rgb);
     return c;
 }
 
-void main() {
-    ivec2 o = ivec2(gl_GlobalInvocationID.xy);
-    if (any(greaterThanEqual(o, p.dst_size))) return;
-    vec2 scale = vec2(p.src_size) / vec2(p.dst_size);
-    vec4 r;
-    if (p.dst_size.x > p.src_size.x || p.dst_size.y > p.src_size.y) {
+// A UI texel as linear light with premultiplied alpha, per the plane's alpha mode.
+vec4 fetch_ui(ivec2 coord) {
+    vec4 c = texelFetch(over, coord, 0);
+    bool dec = (p.flags & F_DECODE_UI) != 0u;
+    uint mode = (p.flags >> UI_ALPHA_SHIFT) & 3u;
+    if (mode == UI_ALPHA_OPAQUE) {
+        c.a = 1.0;
+        if (dec) c.rgb = decode(c.rgb);
+    } else if (mode == UI_ALPHA_STRAIGHT) {
+        if (dec) c.rgb = decode(c.rgb);
+        c.rgb *= c.a;
+    } else if (dec) {
+        // Premultiplied in the encoded domain (the UNORM image holds the encoded colour times a): divide the
+        // alpha out, decode, multiply it back. a == 0 keeps additive texels (decode(rgb)).
+        c.rgb = c.a > 0.0 ? decode(max(c.rgb / c.a, vec3(0.0))) * c.a : decode(c.rgb);
+    }
+    return c;
+}
+
+vec4 scene_filtered(ivec2 o, ivec4 b, vec2 sc, vec2 lo) {
+    vec2 hi = lo + sc;
+    if ((p.flags & F_BILINEAR) != 0u) {
+        vec2 uv = lo + 0.5 * sc - 0.5;
+        ivec2 base = ivec2(floor(uv));
+        vec2 f = uv - vec2(base);
+        vec4 a = mix(fetch_scene(base, b), fetch_scene(base + ivec2(1, 0), b), f.x);
+        vec4 c = mix(fetch_scene(base + ivec2(0, 1), b), fetch_scene(base + ivec2(1, 1), b), f.x);
+        return mix(a, c, f.y);
+    }
+    if (sc.x < 1.0 || sc.y < 1.0) {
         // Edge-clamped 4x4 Catmull-Rom upscaler in linear light for enlargement (e.g. 1440p -> 4K).
-        vec2 uv = (vec2(o) + 0.5) * scale - 0.5;
+        vec2 uv = lo + 0.5 * sc - 0.5;
         ivec2 base = ivec2(floor(uv));
         vec2 f = uv - vec2(base);
         vec4 wx = cubic_weights(f.x);
@@ -62,7 +132,7 @@ void main() {
             vec4 row = vec4(0.0);
             for (int i = -1; i <= 2; i++) {
                 float w_col = (i == -1) ? wx.x : (i == 0 ? wx.y : (i == 1 ? wx.z : wx.w));
-                vec4 c = fetch_linear(base + ivec2(i, j));
+                vec4 c = fetch_scene(base + ivec2(i, j), b);
                 if (i >= 0 && i <= 1 && j >= 0 && j <= 1) {
                     mn2 = min(mn2, c.rgb);
                     mx2 = max(mx2, c.rgb);
@@ -71,64 +141,78 @@ void main() {
             }
             acc += row * w_row;
         }
-        r = vec4(clamp(acc.rgb, mn2, mx2), clamp(acc.a, 0.0, 1.0));
-    } else {
-        vec2 lo = vec2(o) * scale;
-        vec2 hi = vec2(o + 1) * scale;
-        ivec2 j0 = ivec2(floor(lo));
-        ivec2 j1 = min(ivec2(ceil(hi)), p.src_size);
-        vec4 sum = vec4(0.0);
-        float wsum = 0.0;
-        for (int y = j0.y; y < j1.y; y++) {
-            float wy = min(hi.y, float(y + 1)) - max(lo.y, float(y));
-            for (int x = j0.x; x < j1.x; x++) {
-                float w = (min(hi.x, float(x + 1)) - max(lo.x, float(x))) * wy;
-                sum += fetch_linear(ivec2(x, y)) * w;
-                wsum += w;
+        return vec4(clamp(acc.rgb, mn2, mx2), clamp(acc.a, 0.0, 1.0));
+    }
+    // AREA (box) filter: each output pixel is the coverage-weighted average of every source texel
+    // its footprint covers.
+    vec2 clo = max(lo, vec2(b.xy));
+    vec2 chi = min(hi, vec2(b.zw));
+    ivec2 j0 = ivec2(floor(clo));
+    ivec2 j1 = ivec2(ceil(chi));
+    vec4 sum = vec4(0.0);
+    float wsum = 0.0;
+    for (int y = j0.y; y < j1.y; y++) {
+        float wy = min(chi.y, float(y + 1)) - max(clo.y, float(y));
+        for (int x = j0.x; x < j1.x; x++) {
+            float w = max((min(chi.x, float(x + 1)) - max(clo.x, float(x))) * wy, 0.0);
+            sum += fetch_scene(ivec2(x, y), b) * w;
+            wsum += w;
+        }
+    }
+    return wsum > 0.0 ? sum / wsum : fetch_scene(ivec2(floor(lo + 0.5 * sc)), b);
+}
+
+void main() {
+    ivec2 o = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(o, p.dst_size))) return;
+    vec2 pc = vec2(o) + 0.5;
+    vec4 r = vec4(0.0, 0.0, 0.0, 1.0);
+    vec2 sd = p.scene_dst.zw - p.scene_dst.xy;
+    if (inside(pc, p.scene_dst) && all(greaterThan(sd, vec2(0.0)))) {
+        ivec4 b = texel_bounds(p.scene_src, p.src_size);
+        vec2 sc = (p.scene_src.zw - p.scene_src.xy) / sd;
+        vec2 lo = p.scene_src.xy + (vec2(o) - p.scene_dst.xy) * sc;
+        r = scene_filtered(o, b, sc, lo);
+        // RCAS on the scene plane only, in linear light, before the UI (INVARIANT (#216)).
+        if (p.sharpen > 0.0) {
+            ivec2 center = clamp(ivec2(floor(lo + 0.5 * sc)), b.xy, b.zw - 1);
+            ivec2 step = max(ivec2(1), ivec2(round(sc)));
+            vec3 n = fetch_scene(center + ivec2(0, -step.y), b).rgb;
+            vec3 s = fetch_scene(center + ivec2(0, step.y), b).rgb;
+            vec3 e = fetch_scene(center + ivec2(step.x, 0), b).rgb;
+            vec3 w = fetch_scene(center + ivec2(-step.x, 0), b).rgb;
+            vec3 mn = min(r.rgb, min(min(n, s), min(e, w)));
+            vec3 mx = max(r.rgb, max(max(n, s), max(e, w)));
+            vec3 avg = 0.25 * (n + s + e + w);
+            vec3 amp = clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0);
+            r.rgb = clamp(r.rgb + (p.sharpen * 0.65) * sqrt(amp) * (r.rgb - avg), 0.0, 1.0);
+        }
+    }
+    if ((p.flags & F_COMPOSITE) != 0u) {
+        vec2 ud = p.ui_dst.zw - p.ui_dst.xy;
+        if (inside(pc, p.ui_dst) && all(greaterThan(ud, vec2(0.0)))) {
+            ivec4 ub = texel_bounds(p.ui_src, p.over_size);
+            vec2 us = (p.ui_src.zw - p.ui_src.xy) / ud;
+            vec2 o0 = max(p.ui_src.xy + (vec2(o) - p.ui_dst.xy) * us, vec2(ub.xy));
+            vec2 o1 = min(o0 + us, vec2(ub.zw));
+            ivec2 ox0 = clamp(ivec2(floor(o0)), ub.xy, ub.zw - 1);
+            ivec2 ox1 = clamp(ivec2(ceil(o1)) - 1, ub.xy, ub.zw - 1);
+            vec4 oa = vec4(0.0);
+            float ow = 0.0;
+            for (int y = ox0.y; y <= ox1.y; y++) {
+                float wy = min(float(y + 1), o1.y) - max(float(y), o0.y);
+                for (int x = ox0.x; x <= ox1.x; x++) {
+                    float wx = min(float(x + 1), o1.x) - max(float(x), o0.x);
+                    float w = max(wx * wy, 0.0);
+                    oa += fetch_ui(ivec2(x, y)) * w;
+                    ow += w;
+                }
             }
+            vec4 ov = ow > 0.0 ? oa / ow : vec4(0.0);
+            float a = clamp(ov.a, 0.0, 1.0);
+            r.rgb = ov.rgb + r.rgb * (1.0 - a);
         }
-        r = sum / max(wsum, 1e-6);
+        r.a = 1.0;
     }
-    if (p.sharpen > 0.0) {
-        ivec2 center = clamp(ivec2(floor((vec2(o) + 0.5) * scale)), ivec2(0), p.src_size - 1);
-        ivec2 step = max(ivec2(1), ivec2(round(scale)));
-        vec3 n = texelFetch(src, clamp(center + ivec2(0, -step.y), ivec2(0), p.src_size - 1), 0).rgb;
-        vec3 s = texelFetch(src, clamp(center + ivec2(0,  step.y), ivec2(0), p.src_size - 1), 0).rgb;
-        vec3 e = texelFetch(src, clamp(center + ivec2( step.x, 0), ivec2(0), p.src_size - 1), 0).rgb;
-        vec3 w = texelFetch(src, clamp(center + ivec2(-step.x, 0), ivec2(0), p.src_size - 1), 0).rgb;
-        if ((p.flags & 1u) != 0u) {
-            n = decode(n);
-            s = decode(s);
-            e = decode(e);
-            w = decode(w);
-        }
-        vec3 mn = min(r.rgb, min(min(n, s), min(e, w)));
-        vec3 mx = max(r.rgb, max(max(n, s), max(e, w)));
-        vec3 avg = 0.25 * (n + s + e + w);
-        vec3 amp = clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0);
-        r.rgb = clamp(r.rgb + (p.sharpen * 0.65) * sqrt(amp) * (r.rgb - avg), 0.0, 1.0);
-    }
-    if ((p.flags & 2u) != 0u) r.rgb = encode(clamp(r.rgb, 0.0, 1.0));
-    if ((p.flags & 4u) != 0u) {
-        vec2 os = vec2(p.over_size) / vec2(p.dst_size);
-        vec2 o0 = vec2(o) * os;
-        vec2 o1 = vec2(o + 1) * os;
-        ivec2 ox0 = clamp(ivec2(floor(o0)), ivec2(0), p.over_size - 1);
-        ivec2 ox1 = clamp(ivec2(ceil(o1)) - 1, ivec2(0), p.over_size - 1);
-        vec4 oa = vec4(0.0);
-        float ow = 0.0;
-        for (int y = ox0.y; y <= ox1.y; y++) {
-            float wy = min(float(y + 1), o1.y) - max(float(y), o0.y);
-            for (int x = ox0.x; x <= ox1.x; x++) {
-                float wx = min(float(x + 1), o1.x) - max(float(x), o0.x);
-                float w = max(wx * wy, 0.0);
-                oa += texelFetch(over, ivec2(x, y), 0) * w;
-                ow += w;
-            }
-        }
-        vec4 ov = ow > 0.0 ? oa / ow : vec4(0.0);
-        float a = clamp(ov.a, 0.0, 1.0);
-        r = vec4(clamp(ov.rgb + r.rgb * (1.0 - a), 0.0, 1.0), 1.0);
-    }
-    imageStore(dst, o, r);
+    imageStore(dst, o, encode_output(r));
 }

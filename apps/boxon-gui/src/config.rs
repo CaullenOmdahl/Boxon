@@ -56,6 +56,10 @@ pub struct GlobalConfig {
     /// apply. On is the console's behaviour and what the locked Series S/X profiles require;
     /// Custom may turn it off. Written to `overlay.conf` and `VKB_QUAD_SAMPLE_FADES`.
     pub quad_sample_fades: bool,
+    /// Present scaling filter (#216): `scale` (linear-light area / Catmull-Rom, the console-authentic
+    /// default the Series S/X profiles lock) or `blit` (bilinear). Written to `overlay.conf`
+    /// `present_filter`, read by vkback at every present (also settable live from F10, Renderer).
+    pub present_filter: String,
 }
 
 impl Default for GlobalConfig {
@@ -95,6 +99,7 @@ impl Default for GlobalConfig {
             rt_enabled: true,
             vrs_mode: "native".to_owned(),
             quad_sample_fades: true,
+            present_filter: "scale".to_owned(),
         }
     }
 }
@@ -123,6 +128,7 @@ impl GlobalConfig {
             &self.output_resolution,
             &self.vrs_mode,
             self.quad_sample_fades,
+            &self.present_filter,
         )
     }
 }
@@ -178,6 +184,8 @@ pub struct EffectiveConfig {
     pub vrs_mode: String,
     /// Global-only (no per-title override): the 2x2 quad sample fades (#215).
     pub quad_sample_fades: bool,
+    /// Global-only (no per-title override): the present scaling filter (#216).
+    pub present_filter: String,
     pub monitor_size: Option<(u32, u32)>,
 }
 
@@ -227,6 +235,7 @@ impl EffectiveConfig {
             rt_enabled: global.rt_enabled,
             vrs_mode: normalize_vrs_mode(&global.vrs_mode).to_owned(),
             quad_sample_fades: global.quad_sample_fades,
+            present_filter: normalize_present_filter(&global.present_filter).to_owned(),
             monitor_size: None,
         }
     }
@@ -251,6 +260,7 @@ impl EffectiveConfig {
             &self.output_resolution,
             &self.vrs_mode,
             self.quad_sample_fades,
+            &self.present_filter,
         )
     }
 }
@@ -275,6 +285,8 @@ pub fn effective_overlay_config(global: &GlobalConfig, eff: &EffectiveConfig) ->
         out.rt_enabled = eff.launch_mode.eq_ignore_ascii_case("portwatch_rt_on");
         // PortWatch measures the console's own shading (#214): VRS stays native.
         out.vrs_mode = "native".to_owned();
+        // ... and the console's own present scaling (#216).
+        out.present_filter = "scale".to_owned();
         // INVARIANT (#218): PortWatch benchmark runs execute uncapped (`fps_limit = 0`) so guest
         // frame-token waits never throttle benchmark throughput.
         out.fps_limit = 0;
@@ -284,6 +296,15 @@ pub fn effective_overlay_config(global: &GlobalConfig, eff: &EffectiveConfig) ->
         }
     }
     out
+}
+
+/// Returns the canonical present filter id (`scale`, `blit`); unknown values become `scale`.
+pub fn normalize_present_filter(raw: &str) -> &'static str {
+    if raw.trim().eq_ignore_ascii_case("blit") {
+        "blit"
+    } else {
+        "scale"
+    }
 }
 
 /// Returns the canonical VRS mode id (`native`, `off`); unknown values become `native`.
@@ -418,9 +439,11 @@ pub fn locked_profile(
     output_resolution: &str,
     vrs_mode: &str,
     quad_sample_fades: bool,
+    present_filter: &str,
 ) -> Option<&'static str> {
     let native = rt_enabled
         && quad_sample_fades
+        && normalize_present_filter(present_filter) == "scale"
         && fps_title_native
         && present_mode.trim().eq_ignore_ascii_case("mailbox")
         && shadow_scale.trim().eq_ignore_ascii_case("native")
@@ -505,6 +528,7 @@ pub fn write_overlay_conf(config_dir: &Path, cfg: &GlobalConfig) -> Result<()> {
     let rt_enabled = if cfg.rt_enabled { "true" } else { "false" };
     let vrs_mode = normalize_vrs_mode(&cfg.vrs_mode);
     let quad_sample_fades = if cfg.quad_sample_fades { "on" } else { "off" };
+    let present_filter = normalize_present_filter(&cfg.present_filter);
     let body = format!(
         "# Boxon in-game overlay configuration\n\
          present_mode = {present_mode}\n\
@@ -523,7 +547,8 @@ pub fn write_overlay_conf(config_dir: &Path, cfg: &GlobalConfig) -> Result<()> {
          shadow_scale = {shadow_scale}\n\
          rt_enabled = {rt_enabled}\n\
          vrs_mode = {vrs_mode}\n\
-         quad_sample_fades = {quad_sample_fades}\n"
+         quad_sample_fades = {quad_sample_fades}\n\
+         present_filter = {present_filter}\n"
     );
     write_text_atomic(&config_dir.join("overlay.conf"), &body)
 }
@@ -711,6 +736,43 @@ mod tests {
         // An older config file without the key loads as on.
         let old: GlobalConfig = toml::from_str("console_profile = \"series-s\"\n").unwrap();
         assert!(old.quad_sample_fades);
+    }
+
+    /// `present_filter` (#216): `scale` by default and locked by the Series profiles (and
+    /// PortWatch), `blit` means Custom, written to `overlay.conf` for vkback's present.
+    #[test]
+    fn present_filter_is_locked_scale_by_a_profile_and_written_to_overlay_conf() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = GlobalConfig {
+            console_profile: "series-x".to_owned(),
+            output_resolution: "3840x2160".to_owned(),
+            present_mode: "mailbox".to_owned(),
+            render_scale_auto: false,
+            render_scale: 0.67,
+            fps_title_native: true,
+            ..GlobalConfig::default()
+        };
+        assert_eq!(cfg.present_filter, "scale");
+        assert_eq!(cfg.locked_profile(), Some("series-x"));
+        write_overlay_conf(dir.path(), &cfg).unwrap();
+        let body = std::fs::read_to_string(dir.path().join("overlay.conf")).unwrap();
+        assert!(body.contains("present_filter = scale\n") && body.contains("profile_mode = series-x"));
+        cfg.present_filter = "blit".to_owned();
+        assert_eq!(cfg.locked_profile(), None, "bilinear is a Custom choice");
+        assert_eq!(EffectiveConfig::resolve(&cfg, None).present_filter, "blit");
+        write_overlay_conf(dir.path(), &cfg).unwrap();
+        let body = std::fs::read_to_string(dir.path().join("overlay.conf")).unwrap();
+        assert!(body.contains("present_filter = blit\n") && body.contains("profile_mode = custom"));
+        cfg.present_filter = "nonsense".to_owned();
+        assert_eq!(EffectiveConfig::resolve(&cfg, None).present_filter, "scale");
+        // PortWatch runs the console's own present scaling.
+        cfg.present_filter = "blit".to_owned();
+        cfg.launch_mode = "portwatch_rt_on".to_owned();
+        let eff = EffectiveConfig::resolve(&cfg, None);
+        assert_eq!(effective_overlay_config(&cfg, &eff).present_filter, "scale");
+        // An older config file without the key loads as scale.
+        let old: GlobalConfig = toml::from_str("console_profile = \"series-s\"\n").unwrap();
+        assert_eq!(old.present_filter, "scale");
     }
 
     #[test]

@@ -9,10 +9,15 @@
 //! console-parity output: it changes how that picture is shrunk for the window, not what the title
 //! renders.
 //!
+//! With a `PresentX` UI plane (#216) the same dispatch composites it over the scene, and the scene is
+//! sharpened (RCAS) before that, never the UI; what the shader is told (flags, plane rectangles,
+//! alpha mode, output transfer) is built by `compose.rs`, the model this file only records.
+//!
 //! Transfer function (rule 6): the title's SDR output is display-encoded (sRGB-like) values in a
 //! UNORM image, and the old blit passed those numbers straight to the UNORM swapchain. The filter
-//! averages in linear light: UNORM sources are decoded with the sRGB curve first, `_SRGB` formats
-//! are decoded by the sampler, and the result is encoded again. The piecewise sRGB curve is used
+//! and the UI composite run in linear light: UNORM planes are decoded with the sRGB curve first,
+//! `_SRGB` formats are decoded by the sampler, and the result is encoded once at the end
+//! (`encode_output`, the one transfer-function site). The piecewise sRGB curve is used
 //! as the stand-in for the console's display gamma; the error against a pure 2.2 or 2.4 power is
 //! a fraction of an 8-bit step after the averaging and does not change the shape of the result.
 //! Float sources are taken as already linear and averaged as they are (the old blit passed them
@@ -28,20 +33,11 @@
 //! (rule 28): the user played the filtered picture on their own screen (test-1129b, 2026-11-29), its
 //! removal condition. The blit stays for what the filter does not cover (same size, enlargement, a
 //! source it cannot read, a filter that could not be made).
+use super::compose::Push;
 use crate::dev::Dev;
 use ash::vk;
 
 const SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/present_scale.spv"));
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Push {
-    src: [i32; 2],
-    dst: [i32; 2],
-    over: [i32; 2],
-    flags: u32,
-    sharpen: f32,
-}
 
 struct Inter {
     image: vk::Image,
@@ -72,19 +68,11 @@ pub struct Scale {
     stats: (u32, f64, f64),
 }
 
-/// The flags of the push constants for a source format: bit 0 decode the fetched values from sRGB,
-/// bit 1 encode the average; None when the format cannot be sampled.
-pub fn flags_for(d: &Dev, fmt: vk::Format) -> Option<u32> {
+/// Whether the shader can read an image of `fmt` (sampled, optimal tiling); how its values hold
+/// light is `compose::encoding`.
+pub fn sampleable(d: &Dev, fmt: vk::Format) -> bool {
     let f = unsafe { d.instance.get_physical_device_format_properties(d.phys, fmt) }.optimal_tiling_features;
-    if !f.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE) {
-        return None;
-    }
-    use vk::Format as F;
-    Some(match fmt {
-        F::R16_SFLOAT | F::R16G16_SFLOAT | F::R16G16B16A16_SFLOAT | F::R32_SFLOAT | F::R32G32_SFLOAT | F::R32G32B32A32_SFLOAT | F::B10G11R11_UFLOAT_PACK32 => 0,
-        F::R8G8B8A8_SRGB | F::B8G8R8A8_SRGB | F::A8B8G8R8_SRGB_PACK32 => 2,
-        _ => 3,
-    })
+    f.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
 }
 
 impl Scale {
@@ -213,20 +201,15 @@ impl Scale {
         }
     }
 
-    /// Records the dispatch (after the barrier that makes the source readable).
-    pub unsafe fn record(&self, cb: vk::CommandBuffer, src: (u32, u32), dst: (u32, u32), over: Option<(u32, u32)>, flags: u32, sharpen: f32) {
-        let p = Push {
-            src: [src.0 as i32, src.1 as i32],
-            dst: [dst.0 as i32, dst.1 as i32],
-            over: over.map(|(w, h)| [w as i32, h as i32]).unwrap_or([0, 0]),
-            flags: if over.is_some() { flags | 4 } else { flags },
-            sharpen: sharpen.clamp(0.0, 1.0),
-        };
+    /// Records the dispatch of one frame `p` (`compose::Frame::push`; after the barrier that makes the
+    /// planes readable and `prepare` with the same planes).
+    pub unsafe fn record(&self, cb: vk::CommandBuffer, p: &Push) {
+        let (w, h) = (p.dst[0].max(0) as u32, p.dst[1].max(0) as u32);
         unsafe {
             self.dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipe);
             self.dev.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[self.set], &[]);
-            self.dev.cmd_push_constants(cb, self.layout, vk::ShaderStageFlags::COMPUTE, 0, std::slice::from_raw_parts((&raw const p).cast::<u8>(), std::mem::size_of::<Push>()));
-            self.dev.cmd_dispatch(cb, dst.0.div_ceil(8), dst.1.div_ceil(8), 1);
+            self.dev.cmd_push_constants(cb, self.layout, vk::ShaderStageFlags::COMPUTE, 0, std::slice::from_raw_parts(std::ptr::from_ref(p).cast::<u8>(), std::mem::size_of::<Push>()));
+            self.dev.cmd_dispatch(cb, w.div_ceil(8), h.div_ceil(8), 1);
         }
     }
 

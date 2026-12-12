@@ -316,12 +316,15 @@ impl VulkanBackend {
         self.pipes.hold.window = win;
     }
 
-    /// Shows the title's frame `src` (and optional `over` HUD/overlay plane) in the game window: whether it was shown.
-    pub fn show_title(&mut self, src: ash::vk::Image, w: u32, h: u32, fmt: ash::vk::Format, over: Option<(ash::vk::Image, u32, u32, ash::vk::Format)>, log: &mut dyn FnMut(&str)) -> bool {
+    /// Shows the title's frame `src` (and optional `over` UI plane, with both planes' `PresentX`
+    /// parameters `planes`, #216) in the game window: whether it was shown.
+    // reason: one present's independent inputs (scene image, its size and format, UI plane, plane parameters).
+    #[allow(clippy::too_many_arguments)]
+    pub fn show_title(&mut self, src: ash::vk::Image, w: u32, h: u32, fmt: ash::vk::Format, over: Option<(ash::vk::Image, u32, u32, ash::vk::Format)>, planes: crate::present::compose::Planes, log: &mut dyn FnMut(&str)) -> bool {
         let text = (self.pipes.hold.on && self.lingering(Instant::now())).then(|| self.line_counts());
         let line = text.as_ref().map(|(t, done, total)| (t.as_str(), *done, *total));
         let mut win = std::mem::take(&mut self.pipes.hold.window);
-        let shown = win.show(&self.d, &|f| self.queue_call(f), crate::present::Source::Title { src, w, h, fmt, over, line }, log);
+        let shown = win.show(&self.d, &|f| self.queue_call(f), crate::present::Source::Title { src, w, h, fmt, over, planes, line }, log);
         self.pipes.hold.window = win;
         shown
     }

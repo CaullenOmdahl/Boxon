@@ -114,6 +114,8 @@ pub fn title_window_made(hwnd: usize) {
     #[cfg(not(all(windows, feature = "vklive")))]
     let _ = hwnd;
 }
+#[cfg(any(test, all(windows, feature = "vklive")))]
+mod present_planes;
 pub mod query;
 pub mod queue;
 pub mod resource;

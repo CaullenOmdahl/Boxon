@@ -1,0 +1,746 @@
+//! #216: the compositor model against analytic linear-light references, a CPU reference of
+//! `shaders/present_scale.comp` driven by the same [`Push`], and the shader's own text (flag bits,
+//! pass order, the single encode site) so the GPU path cannot drift from what is tested here.
+
+use super::*;
+use frame::d3d::Rect;
+use frame::present::PresentPlane;
+
+const SHADER: &str = include_str!("../../../shaders/present_scale.comp");
+
+fn decode(c: f32) -> f32 {
+    if c > 0.04045 {
+        ((c + 0.055) / 1.055).powf(2.4)
+    } else {
+        c / 12.92
+    }
+}
+
+fn encode(c: f32) -> f32 {
+    if c > 0.003_130_8 {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    } else {
+        c * 12.92
+    }
+}
+
+/// An image of stored values (what the title wrote).
+#[derive(Clone, Debug, PartialEq)]
+struct Img {
+    w: usize,
+    h: usize,
+    px: Vec<[f32; 4]>,
+}
+
+impl Img {
+    fn fill(w: usize, h: usize, c: [f32; 4]) -> Img {
+        Img {
+            w,
+            h,
+            px: vec![c; w * h],
+        }
+    }
+    fn at(&self, x: i32, y: i32) -> [f32; 4] {
+        self.px[y as usize * self.w + x as usize]
+    }
+    fn set(&mut self, x: usize, y: usize, c: [f32; 4]) {
+        self.px[y * self.w + x] = c;
+    }
+}
+
+fn mix4(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
+}
+
+/// The CPU reference of `present_scale.comp` for the area (shrink / 1:1) and bilinear scene paths
+/// and the UI composite, in the shader's order.
+fn reference(p: &Push, scene: &Img, ui: Option<&Img>) -> Img {
+    let (dw, dh) = (p.dst[0] as usize, p.dst[1] as usize);
+    let mut out = Img::fill(dw, dh, [0.0; 4]);
+    let bounds = |r: [f32; 4], w: usize, h: usize| -> [i32; 4] {
+        let lo = [
+            (r[0].floor() as i32).clamp(0, w as i32 - 1),
+            (r[1].floor() as i32).clamp(0, h as i32 - 1),
+        ];
+        [
+            lo[0],
+            lo[1],
+            (r[2].ceil() as i32).clamp(lo[0] + 1, w as i32),
+            (r[3].ceil() as i32).clamp(lo[1] + 1, h as i32),
+        ]
+    };
+    let fetch_scene = |x: i32, y: i32, b: [i32; 4]| -> [f32; 4] {
+        let mut c = scene.at(x.clamp(b[0], b[2] - 1), y.clamp(b[1], b[3] - 1));
+        if p.flags & flags::DECODE_SCENE != 0 {
+            for v in &mut c[..3] {
+                *v = decode(*v);
+            }
+        }
+        c
+    };
+    let fetch_ui = |img: &Img, x: i32, y: i32| -> [f32; 4] {
+        let mut c = img.at(x, y);
+        let dec = p.flags & flags::DECODE_UI != 0;
+        match (p.flags >> flags::UI_ALPHA_SHIFT) & 3 {
+            2 => {
+                c[3] = 1.0;
+                if dec {
+                    c[..3].iter_mut().for_each(|v| *v = decode(*v));
+                }
+            }
+            1 => {
+                let a = c[3];
+                c[..3]
+                    .iter_mut()
+                    .for_each(|v| *v = if dec { decode(*v) } else { *v } * a);
+            }
+            _ if dec => {
+                let a = c[3];
+                c[..3].iter_mut().for_each(|v| {
+                    *v = if a > 0.0 {
+                        decode((*v / a).max(0.0)) * a
+                    } else {
+                        decode(*v)
+                    }
+                });
+            }
+            _ => {}
+        }
+        c
+    };
+    for oy in 0..dh {
+        for ox in 0..dw {
+            let pc = [ox as f32 + 0.5, oy as f32 + 0.5];
+            let inside =
+                |r: [f32; 4]| pc[0] >= r[0] && pc[1] >= r[1] && pc[0] < r[2] && pc[1] < r[3];
+            let mut r = [0.0, 0.0, 0.0, 1.0];
+            let sd = [
+                p.scene_dst[2] - p.scene_dst[0],
+                p.scene_dst[3] - p.scene_dst[1],
+            ];
+            if inside(p.scene_dst) && sd[0] > 0.0 && sd[1] > 0.0 {
+                let b = bounds(p.scene_src, scene.w, scene.h);
+                let sc = [
+                    (p.scene_src[2] - p.scene_src[0]) / sd[0],
+                    (p.scene_src[3] - p.scene_src[1]) / sd[1],
+                ];
+                let lo = [
+                    p.scene_src[0] + (ox as f32 - p.scene_dst[0]) * sc[0],
+                    p.scene_src[1] + (oy as f32 - p.scene_dst[1]) * sc[1],
+                ];
+                if p.flags & flags::BILINEAR != 0 {
+                    let uv = [lo[0] + 0.5 * sc[0] - 0.5, lo[1] + 0.5 * sc[1] - 0.5];
+                    let base = [uv[0].floor() as i32, uv[1].floor() as i32];
+                    let f = [uv[0] - base[0] as f32, uv[1] - base[1] as f32];
+                    let a = mix4(
+                        fetch_scene(base[0], base[1], b),
+                        fetch_scene(base[0] + 1, base[1], b),
+                        f[0],
+                    );
+                    let c = mix4(
+                        fetch_scene(base[0], base[1] + 1, b),
+                        fetch_scene(base[0] + 1, base[1] + 1, b),
+                        f[0],
+                    );
+                    r = mix4(a, c, f[1]);
+                } else {
+                    assert!(
+                        sc[0] >= 1.0 && sc[1] >= 1.0,
+                        "the reference covers the area path only"
+                    );
+                    let hi = [lo[0] + sc[0], lo[1] + sc[1]];
+                    let clo = [lo[0].max(b[0] as f32), lo[1].max(b[1] as f32)];
+                    let chi = [hi[0].min(b[2] as f32), hi[1].min(b[3] as f32)];
+                    let (mut sum, mut ws) = ([0.0f32; 4], 0.0f32);
+                    for y in clo[1].floor() as i32..chi[1].ceil() as i32 {
+                        let wy = chi[1].min(y as f32 + 1.0) - clo[1].max(y as f32);
+                        for x in clo[0].floor() as i32..chi[0].ceil() as i32 {
+                            let w =
+                                ((chi[0].min(x as f32 + 1.0) - clo[0].max(x as f32)) * wy).max(0.0);
+                            let c = fetch_scene(x, y, b);
+                            (0..4).for_each(|i| sum[i] += c[i] * w);
+                            ws += w;
+                        }
+                    }
+                    r = sum.map(|v| v / ws);
+                }
+                if p.sharpen > 0.0 {
+                    let cx = ((lo[0] + 0.5 * sc[0]).floor() as i32).clamp(b[0], b[2] - 1);
+                    let cy = ((lo[1] + 0.5 * sc[1]).floor() as i32).clamp(b[1], b[3] - 1);
+                    let (sx, sy) = ((sc[0].round() as i32).max(1), (sc[1].round() as i32).max(1));
+                    let nb = [
+                        fetch_scene(cx, cy - sy, b),
+                        fetch_scene(cx, cy + sy, b),
+                        fetch_scene(cx + sx, cy, b),
+                        fetch_scene(cx - sx, cy, b),
+                    ];
+                    for i in 0..3 {
+                        let mn = nb.iter().fold(r[i], |m, c| m.min(c[i]));
+                        let mx = nb.iter().fold(r[i], |m, c| m.max(c[i]));
+                        let avg = 0.25 * nb.iter().map(|c| c[i]).sum::<f32>();
+                        let amp = (mn.min(1.0 - mx) / mx.max(1e-4)).clamp(0.0, 1.0);
+                        r[i] =
+                            (r[i] + p.sharpen * 0.65 * amp.sqrt() * (r[i] - avg)).clamp(0.0, 1.0);
+                    }
+                }
+            }
+            if p.flags & flags::COMPOSITE != 0 {
+                let img = ui.expect("a UI image with COMPOSITE");
+                let ud = [p.ui_dst[2] - p.ui_dst[0], p.ui_dst[3] - p.ui_dst[1]];
+                if inside(p.ui_dst) && ud[0] > 0.0 && ud[1] > 0.0 {
+                    let ub = bounds(p.ui_src, img.w, img.h);
+                    let us = [
+                        (p.ui_src[2] - p.ui_src[0]) / ud[0],
+                        (p.ui_src[3] - p.ui_src[1]) / ud[1],
+                    ];
+                    let o0 = [
+                        (p.ui_src[0] + (ox as f32 - p.ui_dst[0]) * us[0]).max(ub[0] as f32),
+                        (p.ui_src[1] + (oy as f32 - p.ui_dst[1]) * us[1]).max(ub[1] as f32),
+                    ];
+                    let o1 = [
+                        (o0[0] + us[0]).min(ub[2] as f32),
+                        (o0[1] + us[1]).min(ub[3] as f32),
+                    ];
+                    let (mut oa, mut ow) = ([0.0f32; 4], 0.0f32);
+                    let (x0, x1) = (
+                        (o0[0].floor() as i32).clamp(ub[0], ub[2] - 1),
+                        (o1[0].ceil() as i32 - 1).clamp(ub[0], ub[2] - 1),
+                    );
+                    let (y0, y1) = (
+                        (o0[1].floor() as i32).clamp(ub[1], ub[3] - 1),
+                        (o1[1].ceil() as i32 - 1).clamp(ub[1], ub[3] - 1),
+                    );
+                    for y in y0..=y1 {
+                        let wy = o1[1].min(y as f32 + 1.0) - o0[1].max(y as f32);
+                        for x in x0..=x1 {
+                            let w =
+                                ((o1[0].min(x as f32 + 1.0) - o0[0].max(x as f32)) * wy).max(0.0);
+                            let c = fetch_ui(img, x, y);
+                            (0..4).for_each(|i| oa[i] += c[i] * w);
+                            ow += w;
+                        }
+                    }
+                    let ov = if ow > 0.0 {
+                        oa.map(|v| v / ow)
+                    } else {
+                        [0.0; 4]
+                    };
+                    let a = ov[3].clamp(0.0, 1.0);
+                    (0..3).for_each(|i| r[i] = ov[i] + r[i] * (1.0 - a));
+                }
+                r[3] = 1.0;
+            }
+            // encode_output: the one transfer-function site.
+            for v in &mut r[..3] {
+                *v = v.clamp(0.0, 1.0);
+                if (p.flags >> flags::OUT_TRANSFER_SHIFT) & 3 == Transfer::Srgb as u32 {
+                    *v = encode(*v);
+                }
+            }
+            out.set(ox, oy, r);
+        }
+    }
+    out
+}
+
+fn plane(w: u32, h: u32, desc: PlaneDesc) -> PlaneIn {
+    PlaneIn {
+        w,
+        h,
+        enc: Encoding::SrgbValues,
+        desc,
+    }
+}
+
+fn frame(
+    scene: (u32, u32),
+    ui: Option<(u32, u32, AlphaMode)>,
+    out: (u32, u32),
+    sharpen: f32,
+) -> Frame {
+    Frame {
+        scene: plane(scene.0, scene.1, PlaneDesc::default()),
+        ui: ui.map(|(w, h, alpha)| {
+            plane(
+                w,
+                h,
+                PlaneDesc {
+                    alpha,
+                    ..Default::default()
+                },
+            )
+        }),
+        out,
+        filter: PresentFilter::Scale,
+        sharpen,
+    }
+}
+
+fn close(a: f32, b: f32, eps: f32) -> bool {
+    (a - b).abs() <= eps
+}
+
+#[test]
+fn srgb_round_trip_every_8bit_code() {
+    for i in 0..=255u32 {
+        let c = i as f32 / 255.0;
+        assert!(close(encode(decode(c)), c, 2e-6), "code {i}");
+    }
+    assert!(close(encode(0.5), 0.735_357, 1e-5));
+    assert!(close(decode(0.5), 0.214_041, 1e-5));
+}
+
+/// 50% translucent white UI over a black scene and 50% black UI over a white scene: linear light
+/// gives `encode(0.5)` = 0.7354 for both; the old gamma-space blend gave 0.5 (darkened).
+#[test]
+fn translucent_ui_edges_match_the_linear_light_reference() {
+    for (alpha, ui_px) in [
+        (AlphaMode::Premultiplied, [0.5, 0.5, 0.5, 0.5]),
+        (AlphaMode::Straight, [1.0, 1.0, 1.0, 0.5]),
+    ] {
+        let f = frame((4, 4), Some((4, 4, alpha)), (4, 4), 0.0);
+        let out = reference(
+            &f.push(),
+            &Img::fill(4, 4, [0.0, 0.0, 0.0, 1.0]),
+            Some(&Img::fill(4, 4, ui_px)),
+        );
+        assert!(
+            close(out.at(1, 1)[0], encode(0.5), 1e-5),
+            "{alpha:?} white over black: {}",
+            out.at(1, 1)[0]
+        );
+        assert!(out.at(1, 1)[0] - 0.5 > 0.2, "not the gamma-space 0.5");
+        assert_eq!(out.at(1, 1)[3], 1.0);
+    }
+    let f = frame((4, 4), Some((4, 4, AlphaMode::Premultiplied)), (4, 4), 0.0);
+    let out = reference(
+        &f.push(),
+        &Img::fill(4, 4, [1.0; 4]),
+        Some(&Img::fill(4, 4, [0.0, 0.0, 0.0, 0.5])),
+    );
+    assert!(
+        close(out.at(2, 2)[1], encode(0.5), 1e-5),
+        "black over white: {}",
+        out.at(2, 2)[1]
+    );
+    // An opaque UI plane covers the scene; a transparent one leaves it exactly.
+    let f = frame((4, 4), Some((4, 4, AlphaMode::Opaque)), (4, 4), 0.0);
+    let out = reference(
+        &f.push(),
+        &Img::fill(4, 4, [1.0; 4]),
+        Some(&Img::fill(4, 4, [0.25, 0.25, 0.25, 0.0])),
+    );
+    assert!(close(out.at(0, 0)[2], 0.25, 1e-5));
+    let f = frame((4, 4), Some((4, 4, AlphaMode::Premultiplied)), (4, 4), 0.0);
+    let out = reference(
+        &f.push(),
+        &Img::fill(4, 4, [0.3, 0.6, 0.9, 1.0]),
+        Some(&Img::fill(4, 4, [0.0; 4])),
+    );
+    assert!(close(out.at(3, 3)[0], 0.3, 1e-5) && close(out.at(3, 3)[2], 0.9, 1e-5));
+}
+
+/// A one-texel white stroke in a 2x-supersampled UI plane (4K over a 1080p output) averages to 50%
+/// coverage in linear light: `encode(0.5)`, not the gamma-space 0.5 that thinned the strokes.
+#[test]
+fn subpixel_ui_strokes_downsample_in_linear_light() {
+    let mut ui = Img::fill(4, 2, [0.0; 4]);
+    for y in 0..2 {
+        ui.set(1, y, [1.0; 4]);
+    }
+    let f = frame((2, 1), Some((4, 2, AlphaMode::Premultiplied)), (2, 1), 0.0);
+    let out = reference(&f.push(), &Img::fill(2, 1, [0.0, 0.0, 0.0, 1.0]), Some(&ui));
+    assert!(
+        close(out.at(0, 0)[0], encode(0.5), 1e-5),
+        "{}",
+        out.at(0, 0)[0]
+    );
+    assert!(close(out.at(1, 0)[0], 0.0, 1e-6));
+    // The scene's own shrink is linear light too (black/white columns -> encode(0.5)).
+    let mut scene = Img::fill(4, 2, [0.0, 0.0, 0.0, 1.0]);
+    for y in 0..2 {
+        scene.set(0, y, [1.0; 4]);
+    }
+    let out = reference(&frame((4, 2), None, (2, 1), 0.0).push(), &scene, None);
+    assert!(close(out.at(0, 0)[0], encode(0.5), 1e-5));
+}
+
+fn checker(w: usize, h: usize) -> Img {
+    let mut s = Img::fill(w, h, [0.0, 0.0, 0.0, 1.0]);
+    for y in 0..h {
+        for x in 0..w {
+            let v = if (x + y) % 2 == 0 { 0.3 } else { 0.7 };
+            s.set(x, y, [v, v, v, 1.0]);
+        }
+    }
+    s
+}
+
+/// RCAS runs on the scene before the UI: an opaque UI pixel is the same with any sharpening, and a
+/// translucent one is exactly `ui + sharpened_scene * (1 - a)` (the UI itself never sharpened).
+#[test]
+fn rcas_sharpens_the_scene_before_the_ui_and_never_the_ui() {
+    let scene = checker(8, 8);
+    let mut ui = Img::fill(8, 8, [0.0; 4]);
+    for y in 0..8 {
+        for x in 0..4 {
+            ui.set(
+                x,
+                y,
+                if (x + y) % 2 == 0 {
+                    [0.2, 0.2, 0.2, 1.0]
+                } else {
+                    [0.8, 0.8, 0.8, 1.0]
+                },
+            );
+        }
+    }
+    let soft = reference(
+        &frame((8, 8), Some((8, 8, AlphaMode::Premultiplied)), (8, 8), 0.0).push(),
+        &scene,
+        Some(&ui),
+    );
+    let sharp = reference(
+        &frame((8, 8), Some((8, 8, AlphaMode::Premultiplied)), (8, 8), 1.0).push(),
+        &scene,
+        Some(&ui),
+    );
+    for y in 0..8 {
+        for x in 0..4 {
+            assert_eq!(
+                soft.at(x, y),
+                sharp.at(x, y),
+                "UI pixel ({x},{y}) changed by sharpening"
+            );
+        }
+    }
+    assert!(
+        (0..8).any(|y| (4..8).any(|x| soft.at(x, y) != sharp.at(x, y))),
+        "the scene is sharpened"
+    );
+
+    let tui = Img::fill(8, 8, [0.25, 0.25, 0.25, 0.5]);
+    let with_ui = reference(
+        &frame((8, 8), Some((8, 8, AlphaMode::Premultiplied)), (8, 8), 1.0).push(),
+        &scene,
+        Some(&tui),
+    );
+    let scene_only = reference(&frame((8, 8), None, (8, 8), 1.0).push(), &scene, None);
+    let ui_lin = decode(0.25 / 0.5) * 0.5;
+    for y in 0..8 {
+        for x in 0..8 {
+            let want = encode(ui_lin + decode(scene_only.at(x, y)[0]) * 0.5);
+            assert!(
+                close(with_ui.at(x, y)[0], want, 2e-5),
+                "({x},{y}): {} vs {want}",
+                with_ui.at(x, y)[0]
+            );
+        }
+    }
+}
+
+/// The plane rectangles: a source crop and a normalized destination placement map to output pixels.
+#[test]
+fn plane_rectangles_map_to_output_pixels() {
+    let d = PlaneDesc {
+        src_rect: Some([10, 20, 110, 70]),
+        dst_rect: Some([0.25, 0.0, 0.75, 1.0]),
+        ..Default::default()
+    };
+    assert_eq!(
+        d.rects((1920, 1080), (1000, 500)),
+        ([250.0, 0.0, 750.0, 500.0], [10.0, 20.0, 110.0, 70.0])
+    );
+    assert_eq!(
+        PlaneDesc::default().rects((1920, 1080), (1280, 720)),
+        ([0.0, 0.0, 1280.0, 720.0], [0.0, 0.0, 1920.0, 1080.0])
+    );
+    // Outside the scene's destination rectangle the output is black; inside it the crop is shown.
+    let mut f = frame((4, 2), None, (4, 2), 0.0);
+    f.scene.desc = PlaneDesc {
+        src_rect: Some([2, 0, 4, 2]),
+        dst_rect: Some([0.5, 0.0, 1.0, 1.0]),
+        ..Default::default()
+    };
+    let mut scene = Img::fill(4, 2, [0.0, 0.0, 0.0, 1.0]);
+    for y in 0..2 {
+        scene.set(2, y, [1.0; 4]);
+        scene.set(3, y, [1.0; 4]);
+    }
+    let out = reference(&f.push(), &scene, None);
+    assert_eq!((out.at(0, 0)[0], out.at(1, 1)[0]), (0.0, 0.0));
+    assert!(close(out.at(2, 0)[0], 1.0, 1e-6) && close(out.at(3, 1)[0], 1.0, 1e-6));
+}
+
+#[test]
+fn present_plane_parameters_validate_and_map() {
+    let p = PresentPlane {
+        token: 1,
+        resources: vec![1],
+        color_space: COLOR_SPACE_SRGB,
+        flags: 2,
+        src_rects: Some(vec![Rect {
+            left: 0,
+            top: 0,
+            right: 3840,
+            bottom: 2160,
+        }]),
+        dst_rects: Some(vec![[0.0f32, 0.0, 1.0, 1.0].map(f32::to_bits)]),
+    };
+    let (d, r) = PlaneDesc::from_present(&p, 1, 3840, 2160);
+    assert!(r.is_empty());
+    assert_eq!(
+        (d.src_rect, d.dst_rect, d.alpha, d.linear),
+        (
+            Some([0, 0, 3840, 2160]),
+            Some([0.0, 0.0, 1.0, 1.0]),
+            AlphaMode::Straight,
+            false
+        )
+    );
+    assert_eq!(
+        PlaneDesc::from_present(&p, 0, 3840, 2160).0.alpha,
+        AlphaMode::Opaque,
+        "the scene plane is opaque"
+    );
+    for (flags, want) in [
+        (0, AlphaMode::Premultiplied),
+        (1, AlphaMode::Premultiplied),
+        (3, AlphaMode::Opaque),
+    ] {
+        assert_eq!(
+            PlaneDesc::from_present(&PresentPlane { flags, ..p.clone() }, 1, 3840, 2160)
+                .0
+                .alpha,
+            want
+        );
+    }
+    let lin = PresentPlane {
+        color_space: COLOR_SPACE_LINEAR,
+        ..p.clone()
+    };
+    assert!(PlaneDesc::from_present(&lin, 1, 3840, 2160).0.linear);
+    let (_, r) = PlaneDesc::from_present(
+        &PresentPlane {
+            color_space: COLOR_SPACE_HDR10,
+            ..p.clone()
+        },
+        1,
+        3840,
+        2160,
+    );
+    assert_eq!(r, vec!["HDR10 colour space (#217)"]);
+    let bad = PresentPlane {
+        src_rects: Some(vec![Rect {
+            left: 0,
+            top: 0,
+            right: 4000,
+            bottom: 2160,
+        }]),
+        dst_rects: Some(vec![[f32::NAN, 0.0, 1.0, 1.0].map(f32::to_bits)]),
+        color_space: 99,
+        ..p
+    };
+    let (d, r) = PlaneDesc::from_present(&bad, 1, 3840, 2160);
+    assert_eq!((d.src_rect, d.dst_rect), (None, None));
+    assert_eq!(
+        r,
+        vec!["source rectangle", "destination rectangle", "colour space"]
+    );
+}
+
+#[test]
+fn flags_follow_formats_alpha_filter_and_transfer() {
+    assert_eq!(encoding(vk::Format::R8G8B8A8_UNORM), Encoding::SrgbValues);
+    assert_eq!(encoding(vk::Format::B8G8R8A8_SRGB), Encoding::SrgbView);
+    assert_eq!(encoding(vk::Format::R16G16B16A16_SFLOAT), Encoding::Linear);
+    let f = frame(
+        (1920, 1080),
+        Some((3840, 2160, AlphaMode::Premultiplied)),
+        (2560, 1440),
+        0.0,
+    );
+    assert_eq!(
+        f.flags(),
+        flags::DECODE_SCENE
+            | flags::COMPOSITE
+            | flags::DECODE_UI
+            | (Transfer::Srgb as u32) << flags::OUT_TRANSFER_SHIFT
+    );
+    let p = f.push();
+    assert_eq!(
+        (p.src, p.dst, p.over),
+        ([1920, 1080], [2560, 1440], [3840, 2160])
+    );
+    let mut g = frame(
+        (1920, 1080),
+        Some((3840, 2160, AlphaMode::Straight)),
+        (1920, 1080),
+        0.0,
+    );
+    g.filter = PresentFilter::Blit;
+    g.scene.enc = Encoding::SrgbView;
+    assert_eq!(
+        g.flags(),
+        flags::BILINEAR
+            | flags::COMPOSITE
+            | flags::DECODE_UI
+            | 1 << flags::UI_ALPHA_SHIFT
+            | 1 << flags::OUT_TRANSFER_SHIFT
+    );
+    g.scene.enc = Encoding::Linear;
+    assert_eq!(
+        g.transfer(),
+        Transfer::Linear,
+        "a float scene passes through unencoded, as the blit did"
+    );
+    g.scene.enc = Encoding::SrgbValues;
+    g.scene.desc.linear = true;
+    assert_eq!(
+        g.transfer(),
+        Transfer::Linear,
+        "a linear colour space overrides the format"
+    );
+    assert_eq!(f.push().sharpen, 0.0);
+    assert_eq!(
+        frame((8, 8), None, (8, 8), 3.0).push().sharpen,
+        1.0,
+        "clamped"
+    );
+}
+
+#[test]
+fn the_compositor_is_used_whenever_the_blit_cannot_do_the_frame() {
+    let one = |ui, out, sharpen, filter, fsr| {
+        let mut f = frame((1920, 1080), ui, out, sharpen);
+        f.filter = filter;
+        f.needs_compute(fsr)
+    };
+    let ui = Some((3840, 2160, AlphaMode::Premultiplied));
+    use PresentFilter::{Blit, Scale};
+    // The UI plane is composited whatever the filter, size or format: never bypassed at 1:1.
+    for filter in [Scale, Blit] {
+        for out in [(1920, 1080), (2560, 1440), (1280, 720)] {
+            assert!(one(ui, out, 0.0, filter, false), "{filter:?} {out:?}");
+        }
+        assert!(
+            one(None, (1920, 1080), 0.5, filter, false),
+            "sharpening needs the compositor"
+        );
+        assert!(
+            !one(None, (1920, 1080), 0.0, filter, true),
+            "1:1 alone is a copy"
+        );
+    }
+    assert!(
+        one(None, (1280, 720), 0.0, Scale, false),
+        "scale: a shrink is area filtered"
+    );
+    assert!(
+        !one(None, (1280, 720), 0.0, Blit, false),
+        "blit: the plain blit"
+    );
+    assert!(
+        !one(None, (2560, 1440), 0.0, Scale, false),
+        "plain enlargement: the blit"
+    );
+    assert!(
+        one(None, (2560, 1440), 0.0, Scale, true),
+        "an allowed compute enlargement"
+    );
+    let mut f = frame((1920, 1080), None, (1920, 1080), 0.0);
+    f.scene.desc.src_rect = Some([0, 0, 960, 540]);
+    assert!(
+        f.needs_compute(false),
+        "plane rectangles need the compositor"
+    );
+}
+
+/// The shader's `#define`s are the Rust constants (one source of truth for the wire between them).
+#[test]
+fn shader_flag_bits_match_rust() {
+    let defs: std::collections::HashMap<&str, u32> = SHADER
+        .lines()
+        .filter_map(|l| l.strip_prefix("#define "))
+        .filter_map(|l| l.split_once(' '))
+        .map(|(k, v)| {
+            let v = v.trim().trim_end_matches('u');
+            (
+                k,
+                v.strip_prefix("0x").map_or_else(
+                    || v.parse().unwrap(),
+                    |h| u32::from_str_radix(h, 16).unwrap(),
+                ),
+            )
+        })
+        .collect();
+    assert_eq!(defs["F_DECODE_SCENE"], flags::DECODE_SCENE);
+    assert_eq!(defs["F_COMPOSITE"], flags::COMPOSITE);
+    assert_eq!(defs["F_DECODE_UI"], flags::DECODE_UI);
+    assert_eq!(defs["F_BILINEAR"], flags::BILINEAR);
+    assert_eq!(defs["UI_ALPHA_SHIFT"], flags::UI_ALPHA_SHIFT);
+    assert_eq!(defs["OUT_TRANSFER_SHIFT"], flags::OUT_TRANSFER_SHIFT);
+    assert_eq!(
+        defs["UI_ALPHA_PREMULTIPLIED"],
+        AlphaMode::Premultiplied as u32
+    );
+    assert_eq!(defs["UI_ALPHA_STRAIGHT"], AlphaMode::Straight as u32);
+    assert_eq!(defs["UI_ALPHA_OPAQUE"], AlphaMode::Opaque as u32);
+    assert_eq!(defs["OUT_LINEAR"], Transfer::Linear as u32);
+    assert_eq!(defs["OUT_SRGB"], Transfer::Srgb as u32);
+    // The push block: the Rust struct's 96 bytes in the shader's order.
+    let block = &SHADER[SHADER.find("uniform P {").unwrap()..SHADER.find("} p;").unwrap()];
+    let fields: Vec<&str> = block
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.ends_with(';'))
+        .map(|l| l.trim_end_matches(';').rsplit(' ').next().unwrap())
+        .collect();
+    assert_eq!(
+        fields,
+        [
+            "src_size",
+            "dst_size",
+            "over_size",
+            "flags",
+            "sharpen",
+            "scene_dst",
+            "scene_src",
+            "ui_dst",
+            "ui_src"
+        ]
+    );
+}
+
+/// INVARIANT (#216): in the shader, RCAS precedes the UI composite, reads only the scene, and the
+/// output is encoded exactly once, after the composite (one transfer-function site for #217).
+#[test]
+fn shader_pass_order_is_rcas_then_ui_then_one_encode() {
+    let main = &SHADER[SHADER.find("void main()").unwrap()..];
+    let rcas = main.find("if (p.sharpen > 0.0)").unwrap();
+    let ui = main.find("if ((p.flags & F_COMPOSITE) != 0u)").unwrap();
+    let store = main.find("imageStore(dst, o, encode_output(r));").unwrap();
+    assert!(
+        rcas < ui && ui < store,
+        "RCAS, then the UI, then the encode"
+    );
+    let sharpen_block = &main[rcas..ui];
+    assert!(
+        !sharpen_block.contains("fetch_ui") && !sharpen_block.contains("over"),
+        "RCAS never reads the UI plane"
+    );
+    assert_eq!(
+        SHADER.matches("encode(").count(),
+        2,
+        "encode is defined once and called only by encode_output"
+    );
+    assert_eq!(
+        SHADER.matches("encode_output(").count(),
+        2,
+        "encode_output is defined once and called once"
+    );
+    assert!(
+        !main[..store].contains("encode_output("),
+        "nothing is encoded before the composite"
+    );
+}
