@@ -27,6 +27,7 @@ INPUT_ACTION="none"
 INPUT_REPLAY_PATH=""
 DISPLAY_INDEX=""
 GAMESCOPE_BACKEND=""
+HDR_MODE="sdr"
 MINI_HUD="off"
 MINI_HUD_SET=0
 WINDOW_FRAMES="0"
@@ -94,6 +95,8 @@ Usage: $0 [options]
   --display-index N        Run visibly on monitor index N via SDL fullscreen (e.g. 1)
   --gamescope-backend M    Gamescope backend: headless (default), sdl, wayland
   --rt-off                 Disable ray tracing (BOXON_RT=0)
+  --hdr MODE               Dynamic range (#217): sdr (default, deterministic 8-bit sRGB shots), auto or hdr10
+                           (exports BOXON_HDR=MODE and, unless sdr, starts Gamescope with --hdr-enabled, as the launcher)
   --title PATH             Path to guest executable (or set BOXON_TITLE_EXE)
   -h, --help               Show this help
 EOF
@@ -139,6 +142,7 @@ while [[ $# -gt 0 ]]; do
     --display-index) DISPLAY_INDEX="$2"; shift 2 ;;
     --gamescope-backend) GAMESCOPE_BACKEND="$2"; shift 2 ;;
     --rt-off) RT_OFF=1; RT_OFF_SET=1; shift ;;
+    --hdr) HDR_MODE="$2"; shift 2 ;;
     --title) TITLE_EXE="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -237,6 +241,14 @@ if [[ -z "$GAMESCOPE_BACKEND" ]]; then
     GAMESCOPE_BACKEND="headless"
   fi
 fi
+
+case "$HDR_MODE" in
+  sdr|auto|hdr10) ;;
+  *)
+    echo "[smoke-gate] ERROR: invalid --hdr '$HDR_MODE' (expected sdr, auto, or hdr10)" >&2
+    exit 2
+    ;;
+esac
 
 case "$GAMESCOPE_BACKEND" in
   headless|sdl|wayland) ;;
@@ -347,6 +359,9 @@ EXE="$BIN_DIR/boxon-release.exe"
 
 DATA_DIR_EFFECTIVE="$EFFECTIVE_DATA_DIR"
 boxon_export_env
+# #217: run-env.sh exports the deterministic BOXON_HDR=sdr; --hdr auto|hdr10 is the opt-in live HDR10
+# check, and its Gamescope gets --hdr-enabled below (as boxon-gui runner.rs does for a non-sdr mode).
+export BOXON_HDR="$HDR_MODE"
 export VKB_LIVE_LOG="$LIVE_DIR/vk.log"
 export VKB_LIVE_SHOT="$LIVE_DIR/shot"
 export VKB_TEXCHECK_LIMIT="$TEXCHECK_LIMIT"
@@ -388,7 +403,7 @@ INNER_SCRIPT="$OUT_DIR/inner.sh"
 cat > "$INNER_SCRIPT" <<INNER
 #!/usr/bin/env bash
 set -euo pipefail
-echo "[smoke-gate] gamescope backend=${GAMESCOPE_BACKEND} display_index=${DISPLAY_INDEX:-headless} DISPLAY=\$DISPLAY output=${OUTPUT_RES} scale=${RENDER_SCALE} fps_limit=${FPS_LIMIT} console=${CONSOLE_PROFILE} rt=${RT_BOOL} slot=${SAVE_SLOT:-default} input=${INPUT_ACTION} world_secs=${WORLD_SECS}"
+echo "[smoke-gate] gamescope backend=${GAMESCOPE_BACKEND} display_index=${DISPLAY_INDEX:-headless} DISPLAY=\$DISPLAY output=${OUTPUT_RES} scale=${RENDER_SCALE} fps_limit=${FPS_LIMIT} console=${CONSOLE_PROFILE} rt=${RT_BOOL} slot=${SAVE_SLOT:-default} input=${INPUT_ACTION} world_secs=${WORLD_SECS} hdr=${HDR_MODE}"
 "$PROTON" runinprefix "$EXE" run --execute --console "$CONSOLE_PROFILE" "$TITLE_EXE" >"$OUT_DIR/proton.log" 2>&1 &
 PID=\$!
 cleanup() {
@@ -539,6 +554,17 @@ GS_ARGS=(--backend "$GAMESCOPE_BACKEND")
 if [[ -n "$DISPLAY_INDEX" ]]; then
   GS_ARGS+=(--display-index "$DISPLAY_INDEX" -f)
 fi
+# #217: Gamescope offers the nested client an HDR10 (ST.2084) surface only with its HDR output on, and
+# only on a backend whose output reports HDR support: the headless backend never does (gamescope 3.17
+# HeadlessBackend SupportsHDR() is false, so GAMESCOPE_HDR_OUTPUT_FEEDBACK stays 0 and the WSI layer
+# exposes no HDR10 format), so a headless --hdr auto|hdr10 run checks the SDR fallback, not HDR10 output.
+if [[ "$HDR_MODE" != "sdr" ]]; then
+  GS_ARGS+=(--hdr-enabled)
+  if [[ "$GAMESCOPE_BACKEND" == "headless" ]]; then
+    echo "[smoke-gate] NOTE: --hdr $HDR_MODE on the headless Gamescope backend: it reports no HDR output, so vkback falls back to SDR; use --gamescope-backend sdl|wayland on an HDR desktop for HDR10 output" >&2
+  fi
+fi
+echo "[smoke-gate] gamescope ${GS_ARGS[*]} -w $OUT_W -h $OUT_H -W $OUT_W -H $OUT_H -r 60"
 if [[ "$GAMESCOPE_BACKEND" == "sdl" ]]; then
   SDL_VIDEODRIVER="${SDL_VIDEODRIVER:-x11}" gamescope "${GS_ARGS[@]}" -w "$OUT_W" -h "$OUT_H" -W "$OUT_W" -H "$OUT_H" -r 60 -- "$INNER_SCRIPT" 2>"$OUT_DIR/gamescope.log" &
 else
@@ -574,14 +600,14 @@ done
 
 python3 - "$OUT_DIR" "$NO_TEXCHECK" "$NO_SHOT" "$MAX_TEXCHECK_DIFF" "$GOLDEN_PNG" "$MAX_DIFF" \
   "$OUTPUT_RES" "$RENDER_SCALE" "$CONSOLE_PROFILE" "$FPS_LIMIT" "$RT_BOOL" \
-  "${SAVE_SLOT:-}" "$INPUT_ACTION" "$WORLD_SECS" "$PRESET" "$WINDOW_FRAMES" "$STRICT_PSO" "$MINI_HUD" <<'PY'
+  "${SAVE_SLOT:-}" "$INPUT_ACTION" "$WORLD_SECS" "$PRESET" "$WINDOW_FRAMES" "$STRICT_PSO" "$MINI_HUD" "$HDR_MODE" <<'PY'
 import csv, glob, json, math, os, re, statistics, sys
 
 (
     out_dir, no_texcheck, no_shot, max_tc_diff_s, golden_png, max_diff_s,
     output_res, render_scale, console_profile, fps_limit, rt_bool,
-    save_slot, input_action, world_secs, preset, window_frames_s, strict_pso, mini_hud
-) = sys.argv[1:19]
+    save_slot, input_action, world_secs, preset, window_frames_s, strict_pso, mini_hud, hdr_mode
+) = sys.argv[1:20]
 window_frames = int(window_frames_s)
 
 vk_log = os.path.join(out_dir, "vk.log")
@@ -699,6 +725,12 @@ if translated_max > 0:
     print(f"[smoke-gate] WARNING: {translated_max} shaders translated in this run (shader cache miss/cold)", file=sys.stderr)
 for tl in texcheck_lines:
     print(f"[smoke-gate] {tl}")
+# #217: the title's HDR answer and the swapchain's dynamic range, as the run logged them.
+for path in (vk_log, proton_log):
+    if os.path.exists(path):
+        for line in open(path, errors="replace"):
+            if "vkback hdr:" in line or "vkback present: dynamic range" in line or "HDR10 is not used" in line:
+                print(f"[smoke-gate] {line.strip()}")
 for shot in (pngs or ppms):
     print(f"[smoke-gate] shot: {shot}")
 
@@ -759,6 +791,7 @@ summary = {
         "input_action": input_action,
         "world_secs": int(world_secs),
         "mini_hud": mini_hud,
+        "hdr": hdr_mode,
         "window_frames": window_frames,
         "strict_pso": strict_pso == "1",
     },
