@@ -3,6 +3,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use boxon_core::key_bindings::{Bindings, Layout, Overrides};
 use serde::{Deserialize, Serialize};
 
 /// Default runtime configuration shared across all discovered titles.
@@ -64,6 +65,13 @@ pub struct GlobalConfig {
     /// DualSense lightbar (#222): `dynamic` (the runtime's own blue), `off`, or a fixed `blue`, `red`,
     /// `green`, `white` or `purple`. Dynamic is what the locked profiles require. Exported as `BOXON_DS_LIGHTBAR`.
     pub controller_lightbar: String,
+    /// Keyboard layout for keycap labels and for migrating label-based bindings
+    /// (`auto`, `qwerty`, `azerty`, `qwertz`, #274). It never moves a physical key.
+    pub key_layout: String,
+    /// Stand-in gamepad key bindings that differ from the defaults, by physical
+    /// scancode (#274). Absent actions keep their default keys. Last field: TOML
+    /// writes tables after plain values.
+    pub key_bindings: Overrides,
 }
 
 impl Default for GlobalConfig {
@@ -105,11 +113,33 @@ impl Default for GlobalConfig {
             quad_sample_fades: true,
             trigger_haptics: "medium".to_owned(),
             controller_lightbar: "dynamic".to_owned(),
+            key_layout: "auto".to_owned(),
+            key_bindings: Overrides::new(),
         }
     }
 }
 
 impl GlobalConfig {
+    /// The `BOXON_KEY_BINDINGS` value for this configuration (#274): empty for the
+    /// defaults, otherwise `Bindings::to_env_spec`. This is the one place the
+    /// launcher turns saved bindings into what the runtime reads.
+    pub fn key_bindings_env(&self) -> String {
+        Bindings::resolve(&self.key_bindings, Layout::parse(&self.key_layout))
+            .bindings
+            .to_env_spec()
+    }
+
+    /// Rewrites `key_bindings` as plain scancodes, resolving legacy label-based
+    /// spellings (`vk:0x57`, `"W"`) through `key_layout`, and normalizes the
+    /// layout id. Idempotent; run when a config is loaded.
+    pub fn migrate_key_bindings(&mut self) {
+        let layout = Layout::parse(&self.key_layout);
+        self.key_layout = layout.as_str().to_owned();
+        self.key_bindings = Bindings::resolve(&self.key_bindings, layout)
+            .bindings
+            .to_overrides();
+    }
+
     /// The locked console profile this configuration represents, or `None` for Custom.
     ///
     /// A locked profile is the console's base hardware spec and nothing else: its
@@ -192,6 +222,8 @@ pub struct EffectiveConfig {
     /// Global-only (no per-title override): controller trigger haptics and lightbar (#222).
     pub trigger_haptics: String,
     pub controller_lightbar: String,
+    /// Global-only: `BOXON_KEY_BINDINGS` for the run (#274), empty for the defaults.
+    pub key_bindings_env: String,
     pub monitor_size: Option<(u32, u32)>,
 }
 
@@ -244,6 +276,7 @@ impl EffectiveConfig {
             trigger_haptics: normalize_trigger_haptics(&global.trigger_haptics).to_owned(),
             controller_lightbar: normalize_controller_lightbar(&global.controller_lightbar)
                 .to_owned(),
+            key_bindings_env: global.key_bindings_env(),
             monitor_size: None,
         }
     }
@@ -389,8 +422,12 @@ where
 /// Loads [`GlobalConfig`] from TOML, returning defaults if the file is absent.
 pub fn load_global_config(path: &Path) -> Result<GlobalConfig> {
     match std::fs::read_to_string(path) {
-        Ok(text) => toml::from_str(&text)
-            .with_context(|| format!("parsing global config {}", path.display())),
+        Ok(text) => {
+            let mut cfg: GlobalConfig = toml::from_str(&text)
+                .with_context(|| format!("parsing global config {}", path.display()))?;
+            cfg.migrate_key_bindings();
+            Ok(cfg)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(GlobalConfig::default()),
         Err(e) => Err(e).with_context(|| format!("reading global config {}", path.display())),
     }

@@ -1,13 +1,19 @@
 //! `gameinput.dll`: input devices from the host. Gamepads come from XInput
 //! (host slots 0-3); while none is connected, the keyboard drives one
-//! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
-//! too. A poll thread turns host state into readings (a new one per change)
-//! and runs device callbacks on connect and disconnect.
+//! stand-in gamepad. The keyboard is a device of its own too. A poll thread
+//! turns host state into readings (a new one per change) and runs device
+//! callbacks on connect and disconnect.
 //!
 //! Rumble goes the other way, on the title's thread under the source lock:
 //! `SetRumbleState` -> `Source::rumble` -> [`dispatch_rumble`], then either
 //! XInput or the DualSense output (`dualsense_output`, which never blocks the
 //! caller on the device).
+//!
+//! The stand-in pad's keys are matched by **physical scancode**
+//! (`boxon_core::key_bindings`, `#274`), never by virtual key: a virtual key
+//! follows the label of a key, so on AZERTY or QWERTZ the default WASD cluster
+//! landed on the wrong keys. The launcher's rebinding reaches this module
+//! through `BOXON_KEY_BINDINGS`; unset or empty means the defaults.
 #![allow(non_snake_case)]
 // Title code calls these through the objects, passing pointers the real API
 // would trust.
@@ -24,6 +30,8 @@ use std::time::{Duration, Instant};
 
 #[cfg(any(windows, test))]
 use super::dualsense_output::{Haptics, Output, ReportSink};
+use boxon_core::key_bindings::{Action, Bindings, Scancode};
+
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
@@ -68,25 +76,45 @@ const DEVICES: usize = PADS + 2;
 const HISTORY: usize = 32;
 const POLL: Duration = Duration::from_millis(8);
 
-/// The keyboard's stand-in gamepad (virtual key, button); README lists it.
-/// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
-const FALLBACK_BUTTONS: [(u8, u32); 15] = [
-    (0x1B, MENU), // Esc
-    (0x09, VIEW), // Tab
-    (0x0D, A),    // Enter
-    (0x08, B),    // Backspace
-    (b'O', B),    // Circle, for PlayStation players
-    (b'X', X),
-    (b'Y', Y),
-    (0x26, UP), // arrows
-    (0x28, DOWN),
-    (0x25, LEFT),
-    (0x27, RIGHT),
-    (b'Q', LEFT_SHOULDER),
-    (b'E', RIGHT_SHOULDER),
-    (b'F', LEFT_STICK),
-    (b'H', RIGHT_STICK),
-];
+/// The pad button bit an action drives; sticks and triggers are analogue
+/// (see [`fallback_with`]) and have none.
+fn button_bit(action: Action) -> Option<u32> {
+    Some(match action {
+        Action::Menu => MENU,
+        Action::View => VIEW,
+        Action::A => A,
+        Action::B => B,
+        Action::X => X,
+        Action::Y => Y,
+        Action::DpadUp => UP,
+        Action::DpadDown => DOWN,
+        Action::DpadLeft => LEFT,
+        Action::DpadRight => RIGHT,
+        Action::LeftShoulder => LEFT_SHOULDER,
+        Action::RightShoulder => RIGHT_SHOULDER,
+        Action::LeftStickClick => LEFT_STICK,
+        Action::RightStickClick => RIGHT_STICK,
+        _ => return None,
+    })
+}
+
+/// The stand-in pad's keys: `BOXON_KEY_BINDINGS` over the defaults, read once.
+///
+/// INVARIANT (#274): the launcher exports exactly `Bindings::to_env_spec`
+/// and this reads it with `Bindings::from_env_spec`, so a CLI run and a
+/// launcher run with the same bindings press the same keys. Anything the
+/// variable got wrong is logged and dropped, never fatal.
+fn bindings() -> &'static Bindings {
+    static BINDINGS: LazyLock<Bindings> = LazyLock::new(|| {
+        let spec = boxon_core::env::var("KEY_BINDINGS").unwrap_or_default();
+        let resolved = Bindings::from_env_spec(&spec);
+        for note in &resolved.notes {
+            tracing::warn!(?note, "BOXON_KEY_BINDINGS");
+        }
+        resolved.bindings
+    });
+    &BINDINGS
+}
 
 /// A gamepad reading: triggers 0 to 1, sticks -1 to 1 (up positive).
 #[repr(C)]
@@ -180,25 +208,31 @@ fn dispatch_rumble<S: ReportSink>(
     Some((low, high))
 }
 
+/// The stand-in pad the keyboard drives, with the configured bindings.
 fn fallback(keys: &[KeyState]) -> PadState {
-    let on = |vk: u8| {
-        if keys.iter().any(|k| k.virtual_key == vk) {
-            1.0
-        } else {
-            0.0
-        }
-    };
+    fallback_with(bindings(), keys)
+}
+
+/// The stand-in pad for `keys` under `bindings`.
+///
+/// INVARIANT (#274): keys match on `KeyState::scan_code` (the physical key),
+/// never on `virtual_key` (the label). Host sources fill `scan_code` from the
+/// position of the key, which is the same on QWERTY, AZERTY and QWERTZ.
+fn fallback_with(bindings: &Bindings, keys: &[KeyState]) -> PadState {
+    let held = |scancode: Scancode| keys.iter().any(|k| k.scan_code == u32::from(scancode));
+    let on = |action: Action| f32::from(u8::from(bindings.is_down(action, held)));
     PadState {
-        buttons: FALLBACK_BUTTONS
-            .iter()
-            .filter(|(vk, _)| on(*vk) != 0.0)
-            .fold(0, |all, (_, bit)| all | bit),
-        left_trigger: on(b'Z'),
-        right_trigger: on(b'C'),
-        left_x: on(b'D') - on(b'A'),
-        left_y: on(b'W') - on(b'S'),
-        right_x: on(b'L') - on(b'J'),
-        right_y: on(b'I') - on(b'K'),
+        buttons: Action::ALL
+            .into_iter()
+            .filter(|&a| bindings.is_down(a, held))
+            .filter_map(button_bit)
+            .fold(0, |all, bit| all | bit),
+        left_trigger: on(Action::LeftTrigger),
+        right_trigger: on(Action::RightTrigger),
+        left_x: on(Action::LeftStickRight) - on(Action::LeftStickLeft),
+        left_y: on(Action::LeftStickUp) - on(Action::LeftStickDown),
+        right_x: on(Action::RightStickRight) - on(Action::RightStickLeft),
+        right_y: on(Action::RightStickUp) - on(Action::RightStickDown),
     }
 }
 
@@ -1429,13 +1463,10 @@ mod host {
         fn pad(&mut self, slot: usize) -> Option<PadState> {
             let merge_scripted = |slot: usize, mut pad: PadState| -> PadState {
                 if slot == 0 {
-                    for vk in scripted() {
-                        for &(mapped_vk, bit) in &FALLBACK_BUTTONS {
-                            if mapped_vk == vk {
-                                pad.buttons |= bit;
-                            }
-                        }
-                    }
+                    // Scripted keys are positions too (QWERTY ones, so a
+                    // script behaves alike on every layout).
+                    let held: Vec<KeyState> = scripted().into_iter().map(script_key).collect();
+                    pad.buttons |= fallback(&held).buttons;
                 }
                 pad
             };
@@ -1497,10 +1528,19 @@ mod host {
                     .collect();
                 down.extend(held);
             }
+            // `scan_code` is the physical key behind each virtual key on the
+            // active layout (INVARIANT (#274): the stand-in pad matches it).
+            let script = scripted();
             down.into_iter()
                 .map(|vk| KeyState {
-                    // SAFETY: plain query.
-                    scan_code: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },
+                    scan_code: script
+                        .contains(&vk)
+                        .then(|| script_key(vk).scan_code)
+                        .filter(|&sc| sc != 0)
+                        // SAFETY: plain query.
+                        .unwrap_or_else(|| unsafe {
+                            MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX)
+                        }),
                     virtual_key: vk,
                     // shortcut: no characters (code point 0); titles
                     // typically read scan codes and virtual keys only.
@@ -1585,6 +1625,17 @@ fn scripted() -> Vec<u8> {
         .map(|&(_, vk)| vk)
         .chain(asked())
         .collect()
+}
+
+/// A debug-script key held down, placed by its QWERTY position (`0` for a key
+/// without one) so a script presses the same physical key on every layout.
+#[cfg(any(windows, test))]
+fn script_key(vk: u8) -> KeyState {
+    KeyState {
+        scan_code: boxon_core::key_bindings::default_scancode_for_vk(vk).map_or(0, u32::from),
+        virtual_key: vk,
+        ..Default::default()
+    }
 }
 
 fn key_named(name: &str) -> Option<u8> {
@@ -2514,6 +2565,7 @@ mod tests {
     use super::*;
     use crate::HleResolver;
     use crate::HostPolicy;
+    use boxon_core::key_bindings::{Layout, legacy_vk_scancode, sc};
     use boxon_loader::Provenance;
     use boxon_pe::ImportSymbol;
 
@@ -2545,10 +2597,20 @@ mod tests {
         (hub, host)
     }
 
+    /// A key as a QWERTY host reports it: virtual key and the position behind it.
     fn key(virtual_key: u8) -> KeyState {
+        script_key(virtual_key)
+    }
+
+    /// The key at `scancode` as the host reports it on `layout`: the virtual
+    /// key follows the label, the scan code is the position.
+    fn os_key(scancode: Scancode, layout: Layout) -> KeyState {
+        let vk = (0..=u8::MAX)
+            .find(|&vk| legacy_vk_scancode(vk, layout) == Some(scancode))
+            .expect("every key the tests press has a virtual key");
         KeyState {
-            scan_code: u32::from(virtual_key) + 0x100,
-            virtual_key,
+            scan_code: u32::from(scancode),
+            virtual_key: vk,
             ..Default::default()
         }
     }
@@ -2758,6 +2820,95 @@ mod tests {
         release(r);
         // A keyboard reading is no gamepad reading.
         assert_eq!(current(hub, GAMEPAD_KIND, KEYBOARD), Err(READING_NOT_FOUND));
+    }
+
+    /// The stand-in pad as the pre-`#274` code computed it: by virtual key.
+    fn legacy_left_stick_up(keys: &[KeyState]) -> f32 {
+        let on = |vk: u8| f32::from(u8::from(keys.iter().any(|k| k.virtual_key == vk)));
+        on(b'W') - on(b'S')
+    }
+
+    /// Pressing the keys at the default WASD / IJKL / arrow / Enter positions
+    /// moves the stand-in pad the same way on every layout (`#274`).
+    #[test]
+    fn default_bindings_are_layout_invariant() {
+        let positions = [
+            sc::W,
+            sc::D,
+            sc::L,
+            sc::C,
+            sc::ENTER,
+            sc::Q,
+            sc::UP,
+            sc::X,
+            sc::Y,
+            sc::Z,
+        ];
+        let expected = PadState {
+            buttons: A | X | Y | UP | LEFT_SHOULDER,
+            left_trigger: 1.0,
+            right_trigger: 1.0,
+            left_x: 1.0,
+            left_y: 1.0,
+            right_x: 1.0,
+            right_y: 0.0,
+        };
+        for layout in [Layout::Qwerty, Layout::Azerty, Layout::Qwertz] {
+            let keys: Vec<_> = positions.iter().map(|&p| os_key(p, layout)).collect();
+            assert_eq!(
+                fallback_with(&Bindings::default(), &keys),
+                expected,
+                "{layout:?}"
+            );
+        }
+        // Why the old match was wrong: on AZERTY the key at W's position is
+        // labelled Z, so the virtual-key table never saw a `W`.
+        let azerty = [os_key(sc::W, Layout::Azerty)];
+        assert_eq!(azerty[0].virtual_key, b'Z');
+        assert_eq!(legacy_left_stick_up(&azerty), 0.0);
+        assert_eq!(fallback_with(&Bindings::default(), &azerty).left_y, 1.0);
+        // ... and a key that merely carries the label W elsewhere does nothing.
+        let label_only = [os_key(sc::Z, Layout::Azerty)];
+        assert_eq!(label_only[0].virtual_key, b'W');
+        assert_eq!(legacy_left_stick_up(&label_only), 1.0);
+        assert_eq!(fallback_with(&Bindings::default(), &label_only).left_y, 0.0);
+        assert_eq!(
+            fallback_with(&Bindings::default(), &label_only).left_trigger,
+            1.0,
+            "the QWERTY Z position is still the left trigger"
+        );
+    }
+
+    /// A rebind is a position: it holds on every layout.
+    #[test]
+    fn rebinds_follow_the_position_on_every_layout() {
+        let mut bindings = Bindings::default();
+        bindings.bind(Action::A, 0, sc::SPACE, false).unwrap();
+        bindings.bind(Action::LeftStickUp, 0, sc::UP, true).unwrap();
+        bindings.unbind(Action::Menu, 0);
+        let bindings = Bindings::from_env_spec(&bindings.to_env_spec()).bindings;
+        for layout in [Layout::Qwerty, Layout::Azerty, Layout::Qwertz] {
+            let pad = |positions: &[Scancode]| {
+                let keys: Vec<_> = positions.iter().map(|&p| os_key(p, layout)).collect();
+                fallback_with(&bindings, &keys)
+            };
+            assert_eq!(pad(&[sc::SPACE]).buttons, A, "{layout:?}");
+            assert_eq!(pad(&[sc::ENTER]).buttons, 0, "the old A key is free");
+            assert_eq!(pad(&[sc::UP]).left_y, 1.0);
+            assert_eq!(pad(&[sc::W]).left_y, 0.0, "W lost the left stick");
+            assert_eq!(pad(&[sc::ESC]).buttons, 0, "an unbound action stays dead");
+        }
+    }
+
+    #[test]
+    fn scripted_keys_sit_on_qwerty_positions() {
+        assert_eq!(script_key(b'W').scan_code, u32::from(sc::W));
+        assert_eq!(script_key(0x26).scan_code, u32::from(sc::UP));
+        assert_eq!(script_key(0x70).scan_code, 0, "no position, no key");
+        assert_eq!(
+            fallback_with(&Bindings::default(), &[script_key(b'W')]).left_y,
+            1.0
+        );
     }
 
     #[test]

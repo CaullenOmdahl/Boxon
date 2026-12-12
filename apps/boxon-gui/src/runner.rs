@@ -1091,6 +1091,13 @@ impl LaunchPlan {
             "BOXON_DS_LIGHTBAR".to_owned(),
             crate::config::normalize_controller_lightbar(&cfg.controller_lightbar).to_owned(),
         ));
+        // INVARIANT (#274): always push an explicit `BOXON_KEY_BINDINGS` (empty = the default
+        // scancode bindings) so a stale shell value never changes a launcher run, and a CLI run
+        // without it presses the same keys (Rule 10). `boxon-hle` `gameinput::bindings` reads it.
+        env.push((
+            "BOXON_KEY_BINDINGS".to_owned(),
+            cfg.key_bindings_env.clone(),
+        ));
         let window_mode = match cfg.window_mode.trim().to_ascii_lowercase().as_str() {
             "fullscreen" => "fullscreen",
             "windowed" => "windowed",
@@ -2361,6 +2368,54 @@ INVALID_LINE
             assert_eq!(env_get("BOXON_VRAM_TILES_MB"), None);
             assert_eq!(env_get("BOXON_AMBIENT_SPECULAR"), None);
         }
+    }
+
+    /// #274: the launcher always exports `BOXON_KEY_BINDINGS`; empty for the defaults (what a CLI
+    /// run without it uses, Rule 10), the saved scancodes otherwise.
+    #[test]
+    fn key_bindings_env_is_always_exported() {
+        use boxon_core::key_bindings::{Action, Bindings, KeyEntry, sc};
+        let rt = RuntimePaths {
+            boxon_bin: PathBuf::from("/home/user/.cache/boxon-vulkan/bin/boxon-release.exe"),
+            host_boxon_bin: None,
+            vk_store_bin: None,
+            runner_bin: Some(PathBuf::from("proton")),
+            umem_so: None,
+            compat_data_path: Some(PathBuf::from("/tmp/compat-data")),
+            compat_client_path: None,
+        };
+        let env_of = |global: &crate::config::GlobalConfig| -> Option<String> {
+            let cfg = EffectiveConfig::resolve(global, None);
+            let plan =
+                LaunchPlan::build_warm_and_run_commands(&rt, Path::new("app.exe"), None, &cfg);
+            plan.env
+                .iter()
+                .find(|(k, _)| k == "BOXON_KEY_BINDINGS")
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(
+            env_of(&crate::config::GlobalConfig::default()).as_deref(),
+            Some("")
+        );
+
+        let mut global = crate::config::GlobalConfig {
+            key_layout: "azerty".to_owned(),
+            ..Default::default()
+        };
+        global
+            .key_bindings
+            .insert("a".to_owned(), vec![KeyEntry::Scancode(sc::SPACE)]);
+        // A legacy label-based entry resolves through the layout on its way out too.
+        global
+            .key_bindings
+            .insert("x".to_owned(), vec![KeyEntry::Legacy("M".to_owned())]);
+        let value = env_of(&global).unwrap();
+        // On AZERTY the key labelled M is the one right of L (QWERTY `;`), not QWERTY's M.
+        assert_eq!(value, "a=39;x=27");
+        let runtime = Bindings::from_env_spec(&value);
+        assert!(runtime.notes.is_empty());
+        assert_eq!(runtime.bindings.keys(Action::A), &[sc::SPACE]);
+        assert_eq!(runtime.bindings.keys(Action::X), &[0x27]);
     }
 
     #[test]

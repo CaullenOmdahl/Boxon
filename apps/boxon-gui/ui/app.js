@@ -25,6 +25,9 @@ const state = {
   autoTuneReport: null,
   overlayProfileMode: null,
   toasts: [],
+  // Keyboard rebinding (#274): the view from `key_bindings_view`, the slot waiting for a key
+  // press, a conflict waiting for "Replace", and the host's own key labels when available.
+  keys: { view: null, loading: false, failed: false, capture: null, conflict: null, layoutMap: null },
 };
 
 function inferOverlayProfileMode(cfg) {
@@ -1064,7 +1067,206 @@ function renderSettings() {
         <button class="btn" id="btn-copy-diag" type="button">Copy diagnostics</button>
       </div>
     </div>
+
+    ${renderKeyboardPanel()}
   `;
+}
+
+// ---- Keyboard bindings (#274) --------------------------------------------------------------
+// Bindings are physical keys (scancodes): the stand-in gamepad's WASD cluster is the same
+// positions on AZERTY and QWERTZ. The layout only picks the keycap labels. Capturing a key sends
+// `KeyboardEvent.code` (a position); the backend (`keys.rs`) stores the scancode.
+
+function detectedKeyLayout() {
+  const m = state.keys.layoutMap;
+  if (!m) return null;
+  if (m.get("KeyQ") === "a") return "AZERTY";
+  if (m.get("KeyY") === "z") return "QWERTZ";
+  if (m.get("KeyQ") === "q") return "QWERTY";
+  return null;
+}
+
+function keyLabel(k) {
+  const auto = (state.config.key_layout || "auto") === "auto";
+  const host = auto && k.dom_code && state.keys.layoutMap ? state.keys.layoutMap.get(k.dom_code) : null;
+  const text = host && host.length ? host : k.label;
+  return text.length === 1 ? text.toUpperCase() : text;
+}
+
+async function refreshKeyView() {
+  if (state.keys.loading) return;
+  state.keys.loading = true;
+  try {
+    state.keys.view = await invoke("key_bindings_view", {
+      overrides: state.config.key_bindings || {},
+      layout: state.config.key_layout || "auto",
+    });
+  } catch (e) {
+    state.keys.failed = true; // do not retry on every render
+    addToast("fault", "Key bindings:", e);
+  } finally {
+    state.keys.loading = false;
+  }
+  if (state.view === "settings") render();
+}
+
+function renderKeyboardPanel() {
+  const cfg = state.config;
+  const kv = state.keys.view;
+  const layout = cfg.key_layout || "auto";
+  const detected = detectedKeyLayout();
+  const cap = state.keys.capture;
+  const conflict = state.keys.conflict;
+  const header = `
+    <div class="panel-title">Keyboard (no gamepad)</div>
+    <p class="muted" style="margin:0 0 12px;font-size:12.5px;">
+      Without a gamepad, the keyboard drives a stand-in pad. Keys are bound by <b>physical position</b>, so the
+      WASD cluster is the same keys on AZERTY and QWERTZ. The layout below only changes the key labels.
+      Changes apply the next time a game starts. F1-F12 are reserved for the overlay.
+    </p>
+    <div class="form-grid">
+      <div class="form-label">Layout labels</div>
+      <div class="form-row">
+        <div class="segmented">
+          ${["auto", "qwerty", "azerty", "qwertz"]
+            .map((l) => `<button class="seg-btn ${layout === l ? "active" : ""}" data-key-layout="${l}" type="button">${l === "auto" ? "Auto" : l.toUpperCase()}</button>`)
+            .join("")}
+        </div>
+        <span class="muted" style="font-size:12px;">${layout === "auto" ? (detected ? `Detected: ${detected}` : "Host labels when available, else QWERTY") : "Explicit layout"}</span>
+      </div>
+    </div>`;
+  if (!kv) return `<div class="panel">${header}<div class="muted" style="margin-top:12px;">${state.keys.failed ? "Key bindings could not be loaded." : "Loading key bindings..."}</div></div>`;
+
+  const banner = conflict
+    ? `<div class="warm-card" style="margin:12px 0;">
+         <div><b>${esc(conflict.keyLabel)}</b> is already <b>${esc(conflict.other)}</b>.</div>
+         <div class="form-row" style="margin-top:8px;">
+           <button class="btn btn-primary" id="btn-key-replace" type="button">Take it for ${esc(conflict.actionLabel)}</button>
+           <button class="btn" id="btn-key-conflict-cancel" type="button">Keep as it was</button>
+         </div>
+       </div>`
+    : "";
+  const notes = (kv.notes || []).map((n) => `<div class="muted" style="font-size:12px;">${esc(n)}</div>`).join("");
+
+  let lastGroup = null;
+  const rows = kv.actions
+    .map((a) => {
+      const groupHead = a.group !== lastGroup ? `<div class="key-group">${esc(a.group)}</div>` : "";
+      lastGroup = a.group;
+      const keys = a.keys
+        .map((k, i) => {
+          const waiting = cap && cap.action === a.id && cap.slot === i;
+          return `<span class="key-chip">
+            <button class="kbd-btn ${waiting ? "key-waiting" : ""}" data-key-slot="${a.id}:${i}" type="button" title="Click, then press the new key">${waiting ? "Press a key..." : esc(keyLabel(k))}</button>
+            <button class="kbd-btn" data-key-clear="${a.id}:${i}" type="button" title="Unbind" aria-label="Unbind ${esc(keyLabel(k))}">&times;</button>
+          </span>`;
+        })
+        .join("");
+      const addWaiting = cap && cap.action === a.id && cap.slot === a.keys.length;
+      const add = a.keys.length < a.max_keys
+        ? `<button class="kbd-btn ${addWaiting ? "key-waiting" : ""}" data-key-slot="${a.id}:${a.keys.length}" type="button">${addWaiting ? "Press a key..." : a.keys.length === 0 ? "Unbound: set key" : "+ key"}</button>`
+        : "";
+      const warn = a.conflicts_with.length ? `<span class="muted" style="color:var(--fault);font-size:12px;">Shares a key with ${esc(a.conflicts_with.join(", "))}</span>` : "";
+      const reset = a.is_default ? "" : `<button class="btn btn-sm" data-key-reset="${a.id}" type="button">Reset</button>`;
+      return `${groupHead}<div class="key-row"><div class="key-action">${esc(a.label)}</div><div class="key-slots">${keys}${add}${warn}</div><div>${reset}</div></div>`;
+    })
+    .join("");
+  return `
+    <div class="panel">
+      ${header}
+      ${banner}
+      <div class="key-table">${rows}</div>
+      ${notes}
+      <div class="form-row" style="margin-top:14px;">
+        <button class="btn" id="btn-keys-reset-all" type="button" ${kv.all_default ? "disabled" : ""}>Reset all to defaults</button>
+        ${cap ? `<span class="muted" style="font-size:12px;">Press the new key; <span class="kbd">Esc</span> cancels.</span>` : ""}
+      </div>
+    </div>`;
+}
+
+async function applyKeyEdit(op) {
+  state.keys.capture = null;
+  let r;
+  try {
+    r = await invoke("key_bindings_edit", {
+      overrides: state.config.key_bindings || {},
+      layout: state.config.key_layout || "auto",
+      op,
+    });
+  } catch (e) {
+    addToast("fault", "Key bindings:", e);
+    render();
+    return;
+  }
+  state.keys.view = r.view;
+  state.keys.conflict = null;
+  if (r.status === "ok") {
+    state.config.key_bindings = r.overrides;
+    try {
+      state.hardware = await invoke("save_config", { cfg: state.config });
+    } catch (e) {
+      addToast("fault", "Save failed:", e);
+    }
+    if (r.displaced) addToast("ok", "Key moved:", `It was ${r.displaced}; that action is now unbound.`);
+  } else if (r.status === "conflict") {
+    const action = r.view.actions.find((a) => a.id === op.action);
+    const pressed = state.keys.lastCode ? state.keys.lastCode : "";
+    state.keys.conflict = { op, other: r.conflict, actionLabel: action ? action.label : op.action, keyLabel: pressed };
+  } else if (r.status === "reserved") {
+    addToast("fault", "Reserved key:", "F1-F12 open the in-game overlay and cannot be bound.");
+  } else if (r.status === "unknown_key") {
+    addToast("fault", "Unknown key:", "That key cannot be bound.");
+  } else {
+    addToast("fault", "Key bindings:", `Not applied (${r.status}).`);
+  }
+  render();
+}
+
+function bindKeyboardHandlers(root) {
+  root.querySelectorAll("[data-key-layout]").forEach((btn) => {
+    btn.onclick = async () => {
+      state.config.key_layout = btn.dataset.keyLayout;
+      state.keys.conflict = null;
+      try {
+        state.hardware = await invoke("save_config", { cfg: state.config });
+      } catch (e) {
+        addToast("fault", "Save failed:", e);
+      }
+      state.keys.view = null;
+      state.keys.failed = false;
+      render();
+    };
+  });
+  root.querySelectorAll("[data-key-slot]").forEach((btn) => {
+    btn.onclick = () => {
+      const [action, slot] = btn.dataset.keySlot.split(":");
+      state.keys.capture = { action, slot: Number(slot) };
+      state.keys.conflict = null;
+      render();
+    };
+  });
+  root.querySelectorAll("[data-key-clear]").forEach((btn) => {
+    btn.onclick = () => {
+      const [action, slot] = btn.dataset.keyClear.split(":");
+      applyKeyEdit({ op: "clear", action, slot: Number(slot) });
+    };
+  });
+  root.querySelectorAll("[data-key-reset]").forEach((btn) => {
+    btn.onclick = () => applyKeyEdit({ op: "reset_action", action: btn.dataset.keyReset });
+  });
+  const on = (id, fn) => {
+    const el = root.querySelector(`#${id}`);
+    if (el) el.onclick = fn;
+  };
+  on("btn-keys-reset-all", () => applyKeyEdit({ op: "reset_all" }));
+  on("btn-key-replace", () => {
+    const c = state.keys.conflict;
+    if (c) applyKeyEdit({ ...c.op, replace: true });
+  });
+  on("btn-key-conflict-cancel", () => {
+    state.keys.conflict = null;
+    render();
+  });
 }
 
 function renderProblems() {
@@ -1230,6 +1432,10 @@ function render() {
   else container.innerHTML = renderSetup();
 
   bindViewHandlers(container);
+  if (state.view === "settings") {
+    bindKeyboardHandlers(container);
+    if (!state.keys.view && !state.keys.failed) refreshKeyView();
+  }
   bindActionButtons(container);
   renderWarmOnly();
   renderPalette();
@@ -2022,6 +2228,31 @@ function showContextMenu(x, y, items) {
 }
 
 function setupGlobalEvents() {
+  // Rebinding (#274): while a slot waits, the next key press is the binding. Capture phase, so
+  // nothing else (palette, shortcuts) sees it. `code` is the physical key, whatever the layout.
+  window.addEventListener(
+    "keydown",
+    (e) => {
+      const cap = state.keys.capture;
+      if (!cap) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (e.repeat) return;
+      if (e.code === "Escape") {
+        state.keys.capture = null;
+        render();
+        return;
+      }
+      const label = state.keys.layoutMap?.get(e.code) || e.key;
+      state.keys.lastCode = label && label.length === 1 ? label.toUpperCase() : label || e.code;
+      applyKeyEdit({ op: "bind", action: cap.action, slot: cap.slot, dom_code: e.code, replace: false });
+    },
+    true
+  );
+  navigator.keyboard?.getLayoutMap?.().then((m) => {
+    state.keys.layoutMap = m;
+    if (state.view === "settings") render();
+  }).catch(() => {});
   document.getElementById("win-min")?.addEventListener("click", () => appWindow?.minimize());
   document.getElementById("win-max")?.addEventListener("click", () => appWindow?.toggleMaximize());
   document.getElementById("win-close")?.addEventListener("click", () => appWindow?.close());
