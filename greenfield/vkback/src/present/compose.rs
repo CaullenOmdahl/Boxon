@@ -15,7 +15,7 @@
 //! 4. the result is encoded once, by the output [`Transfer`] (the single transfer-function site).
 //!
 //! HDR10 (#217): the working space depends on the scene. An SDR scene is linear BT.709 relative to
-//! SDR white (1.0 = paper white), as before. A scene the title renders in HDR ([`Encoding::Pq`]:
+//! SDR white (1.0 = paper white = `hdr::SDR_REFERENCE_WHITE_NITS`, 203 nits), as before. A scene the title renders in HDR ([`Encoding::Pq`]:
 //! ST.2084 BT.2020 10-bit; [`Encoding::ScRgb`]: linear BT.709 float, 1.0 = 80 nits) is decoded to
 //! *absolute* linear BT.2020 with 1.0 = 10000 nits, and the SDR UI plane is converted into it at paper
 //! white (`BT.709 -> BT.2020`, times paper white / 10000) before the composite. The output transfer
@@ -267,7 +267,7 @@ pub struct Push {
     pub scene_src: [f32; 4],
     pub ui_dst: [f32; 4],
     pub ui_src: [f32; 4],
-    /// #217: x = paper white / 10000 (SDR white in the absolute working space and the PQ output);
+    /// #217: x = SDR reference white / 10000 (`hdr::SDR_REFERENCE_WHITE_NITS`; SDR white in the absolute working space and the PQ output);
     /// zero for an SDR frame (unused there).
     pub hdr: [f32; 4],
 }
@@ -295,8 +295,6 @@ pub struct Frame {
     pub sharpen: f32,
     /// The swapchain is HDR10 (ST.2084): encode PQ (#217).
     pub pq_out: bool,
-    /// SDR / UI paper white in nits (#217, `hdr::Settings`): where SDR white lands in HDR10.
-    pub paper_white_nits: f32,
 }
 
 impl Frame {
@@ -371,7 +369,7 @@ impl Frame {
             ui_src,
             hdr: if self.hdr() {
                 [
-                    self.paper_white_nits / crate::hdr::PQ_MAX_NITS,
+                    crate::hdr::SDR_REFERENCE_WHITE_NITS / crate::hdr::PQ_MAX_NITS,
                     0.0,
                     0.0,
                     0.0,
@@ -409,13 +407,14 @@ impl Frame {
     }
 }
 
-/// An absolute linear BT.2020 colour (1.0 = 10000 nits) as linear BT.709 relative to paper white
+/// An absolute linear BT.2020 colour (1.0 = 10000 nits) as linear BT.709 relative to SDR white
+/// ([`crate::hdr::SDR_REFERENCE_WHITE_NITS`])
 /// for an SDR swapchain (#217: a title told HDR10 whose swapchain came out SDR, and HDR10 shots):
 /// negatives clipped, then a colour brighter than paper white scaled down to it with its hue kept,
 /// so everything up to paper white is shown as an SDR display would and highlights clip. The
 /// shader's `sdr_from_absolute` is this (CPU reference, `compose/tests.rs`).
-pub fn sdr_from_absolute(rgb: [f32; 3], paper_white_nits: f32) -> [f32; 3] {
-    let s = crate::hdr::PQ_MAX_NITS / paper_white_nits;
+pub fn sdr_from_absolute(rgb: [f32; 3]) -> [f32; 3] {
+    let s = crate::hdr::PQ_MAX_NITS / crate::hdr::SDR_REFERENCE_WHITE_NITS;
     let r = crate::hdr::mul3(&crate::hdr::BT2020_TO_BT709, rgb).map(|v| (v * s).max(0.0));
     let m = r[0].max(r[1]).max(r[2]).max(1.0);
     r.map(|v| v / m)

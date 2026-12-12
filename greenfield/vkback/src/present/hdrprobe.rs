@@ -6,14 +6,15 @@
 //! Ownership: called once per process (`hdr::display_probe` caches it), on the title's thread. It
 //! makes and destroys its own Vulkan instance (surface + xcb surface + `VK_EXT_swapchain_colorspace`),
 //! picks the GPU the live renderer would ([`NEEDS`], umem gpusel, `BOXON_GPU`), and an unmapped 1x1 X
-//! window that is never shown; nothing outlives the call.
+//! window that is never shown; nothing outlives the call. "Offers HDR10" means a format the whole HDR
+//! path can present: [`hdr10_path_format`] (blit-able swapchain format, `rgba16f` intermediate).
 //!
 //! INVARIANT (#217): the probe asks the device the presenter will use. The live renderer is umem's
 //! device with vkback on it (`Memory::new` with `full_features`, `gpusel::Needs::umem(true)`, the
 //! same choice vkback-bridge `gpu_report` shows), not the replay tools' `Dev::new`
 //! (`Needs::RENDERER`): with a renderer-able GPU that lacks title memory, those two pick different
 //! devices, and the title would be told what another GPU's surface offers.
-use crate::hdr::hdr10_format;
+use crate::hdr::hdr10_path_format;
 use ash::vk;
 use std::ffi::CStr;
 use umem::gpusel;
@@ -127,7 +128,12 @@ unsafe fn surface_offers_hdr10(
         let r = if presentable {
             surface_fn
                 .get_physical_device_surface_formats(phys, surf)
-                .map(|f| hdr10_format(&f).is_some())
+                .map(|f| {
+                    hdr10_path_format(&f, &|fmt| {
+                        instance.get_physical_device_format_properties(phys, fmt)
+                    })
+                    .is_some()
+                })
                 .map_err(|e| format!("surface formats: {e}"))
         } else {
             Err("the GPU cannot present to this display".into())

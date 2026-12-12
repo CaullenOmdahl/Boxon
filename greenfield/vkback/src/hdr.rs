@@ -5,15 +5,16 @@
 //!
 //! Ownership and dataflow:
 //! - [`Settings`] come from the launcher's environment (`BOXON_HDR` = `auto` | `hdr10` | `sdr`,
-//!   `BOXON_HDR_NITS` = peak nits, `BOXON_HDR_PAPER_WHITE` = SDR / UI paper-white nits; boxon-gui
-//!   `runner.rs` always exports all three), read once ([`Settings::get`]).
+//!   `BOXON_HDR_NITS` = peak nits; boxon-gui `runner.rs` always exports both), read once
+//!   ([`Settings::get`]). SDR white is not a setting: [`SDR_REFERENCE_WHITE_NITS`].
 //! - The title asks through boxon-hle `display.rs` -> boxon-gpu-vk `vklive` -> `OP_LIVE_HDR` ->
 //!   [`title_query`], on the title's thread. The first answer is latched (a title is never told HDR
 //!   and then SDR): with `auto` / `hdr10` it probes the display once ([`display_probe`], a throwaway
 //!   surface on the same WSI path the presenter uses) and reports HDR10 only when an HDR10 surface
-//!   format is offered.
+//!   format the compositor can present is offered ([`hdr10_path_format`]) and the presenter has not
+//!   reported its HDR compositor missing ([`set_compositor`]).
 //! - The presenter (`present/swapchain.rs`, the renderer thread) reads the latch ([`title_state`]) when
-//!   it makes a swapchain: [`want_hdr10_swapchain`] + [`pick_surface_format`] pick the format, and an
+//!   it makes a swapchain: [`want_hdr10_swapchain`] + [`pick_surface_format`] pick the format (HDR10 only on a device that can blit into it, [`hdr10_path_format`]), and an
 //!   HDR10 swapchain gets [`metadata`]. The compositor then encodes PQ (`present/compose.rs`
 //!   `Output::Pq`).
 //!
@@ -21,6 +22,7 @@
 //! SDR (`SRGB_NONLINEAR`) path is unchanged whenever the mode is `sdr` or `auto` resolved to SDR.
 use ash::vk;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 /// `BOXON_HDR`: the dynamic-range mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -29,7 +31,7 @@ pub enum Mode {
     #[default]
     Auto,
     /// HDR10 whenever the display offers it, also for a title that stays SDR (its frames are then
-    /// PQ-encoded at paper white); refused with a log line when the display offers none.
+    /// PQ-encoded at [`SDR_REFERENCE_WHITE_NITS`]); refused with a log line when the display offers none.
     Hdr10,
     /// SDR always (PortWatch, and the `Force SDR` choice).
     Sdr,
@@ -58,10 +60,17 @@ impl Mode {
 pub const PEAK_NITS_MIN: f32 = 400.0;
 pub const PEAK_NITS_MAX: f32 = 2000.0;
 pub const PEAK_NITS_DEFAULT: f32 = 1000.0;
-/// SDR / UI paper-white range and default (nits; 203 = ITU-R BT.2408 HDR reference white).
-pub const PAPER_WHITE_MIN: f32 = 80.0;
-pub const PAPER_WHITE_MAX: f32 = 400.0;
-pub const PAPER_WHITE_DEFAULT: f32 = 203.0;
+/// Where SDR white lands in HDR10: 203 nits, the ITU-R BT.2408 HDR reference white (SDR content, the
+/// UI plane and the overlays composited into PQ; the clip point of a PQ scene shown on an SDR
+/// swapchain). Deliberately not configurable: a title calibrates its own brightness from the peak
+/// nits Boxon reports (`BOXON_HDR_NITS`), so a paper-white slider would only fight it.
+///
+/// INVARIANT (#217): the one definition of SDR white in the absolute (1.0 = 10000 nits) working
+/// space. `present_scale.comp` (`p.hdr.x`), `blend.frag` (`pq_white`), the live-shot PQ decode and the
+/// CPU reference (`compose.rs`) all derive from it; there is no second source (the former
+/// `BOXON_HDR_PAPER_WHITE` / `hdr_paper_white_nits` control is gone; old configs that still hold the
+/// key are ignored). Pinned by `hdr::tests::sdr_reference_white_is_bt2408`.
+pub const SDR_REFERENCE_WHITE_NITS: f32 = 203.0;
 /// Minimum display luminance reported to the title and in the metadata: the GDK's own default
 /// `minToneMapLuminance` (0.01 nits; public `XDisplayTryEnableHdrMode` documentation).
 pub const MIN_NITS: f32 = 0.01;
@@ -75,7 +84,6 @@ pub const PQ_MAX_NITS: f32 = 10000.0;
 pub struct Settings {
     pub mode: Mode,
     pub peak_nits: f32,
-    pub paper_white_nits: f32,
 }
 
 impl Default for Settings {
@@ -83,7 +91,6 @@ impl Default for Settings {
         Settings {
             mode: Mode::Auto,
             peak_nits: PEAK_NITS_DEFAULT,
-            paper_white_nits: PAPER_WHITE_DEFAULT,
         }
     }
 }
@@ -95,35 +102,26 @@ fn nits(raw: Option<&str>, lo: f32, hi: f32, default: f32) -> f32 {
 }
 
 impl Settings {
-    /// From the three variables' values: an unset or unknown mode is `auto` (the GUI default, so a
-    /// CLI run without the launcher behaves as the GUI's default, rule 10); nits are clamped to their
-    /// range, unparsable ones take the default.
-    pub fn parse(mode: Option<&str>, peak: Option<&str>, paper_white: Option<&str>) -> Settings {
+    /// From the two variables' values: an unset or unknown mode is `auto` (the GUI default, so a
+    /// CLI run without the launcher behaves as the GUI's default, rule 10); the peak is clamped to its
+    /// range, an unparsable one takes the default.
+    pub fn parse(mode: Option<&str>, peak: Option<&str>) -> Settings {
         Settings {
             mode: mode.and_then(Mode::parse).unwrap_or_default(),
             peak_nits: nits(peak, PEAK_NITS_MIN, PEAK_NITS_MAX, PEAK_NITS_DEFAULT),
-            paper_white_nits: nits(
-                paper_white,
-                PAPER_WHITE_MIN,
-                PAPER_WHITE_MAX,
-                PAPER_WHITE_DEFAULT,
-            ),
         }
     }
 
     /// The process's settings (read once): each `BOXON_HDR*` variable, else its `overlay.conf` key
-    /// (`hdr_mode`, `hdr_peak_nits`, `hdr_paper_white_nits`; boxon-gui writes both the same, so a CLI
+    /// (`hdr_mode`, `hdr_peak_nits`; boxon-gui writes both the same, so a CLI
     /// run reading only `overlay.conf` gets the GUI's choice, rule 10), else the default.
     pub fn get() -> &'static Settings {
         static S: OnceLock<Settings> = OnceLock::new();
         S.get_or_init(|| {
-            let [mode, peak, white] = crate::config_overlay::hdr_conf();
+            let [mode, peak] = crate::config_overlay::hdr_conf();
             Settings::parse(
                 crate::envc!("BOXON_HDR").ok().or(mode.as_deref()),
                 crate::envc!("BOXON_HDR_NITS").ok().or(peak.as_deref()),
-                crate::envc!("BOXON_HDR_PAPER_WHITE")
-                    .ok()
-                    .or(white.as_deref()),
             )
         })
     }
@@ -145,9 +143,41 @@ pub struct TitleAnswer {
     pub reason: String,
 }
 
-/// The answer for `s` given what the display probe found (`Ok(offers HDR10)`, or why it could
-/// not tell). Pure; [`title_query`] latches it.
-pub fn answer(s: &Settings, display: Result<bool, String>) -> TitleAnswer {
+/// Whether the presenter's HDR compositor (the `rgba16f` PQ pipeline; the only thing that can
+/// encode PQ or decode an HDR scene) is known to exist.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Compositor {
+    /// The presenter has not been made yet (the usual state at the title's first query): the display
+    /// probe has already required what the compositor needs ([`hdr10_path_format`]).
+    Unknown,
+    Available,
+    /// The presenter could not make it: HDR10 would show black for the whole run.
+    Unavailable,
+}
+
+static COMPOSITOR: AtomicU8 = AtomicU8::new(0);
+
+/// The presenter's report (`Presenter::new`, and when its HDR pipeline cannot be built): whether the
+/// HDR compositor exists. Read by [`title_query`], so a title not yet asked is told SDR when it does not.
+pub fn set_compositor(ok: bool) {
+    COMPOSITOR.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
+}
+
+fn compositor() -> Compositor {
+    match COMPOSITOR.load(Ordering::Relaxed) {
+        1 => Compositor::Available,
+        2 => Compositor::Unavailable,
+        _ => Compositor::Unknown,
+    }
+}
+
+/// The answer for `s` given what the display probe found (`Ok(offers HDR10 with a path the
+/// compositor can write)`, or why it could not tell) and the compositor's state. Pure;
+/// [`title_query`] latches it.
+///
+/// INVARIANT (#217): the title is never told HDR10 when the presenter's compositor is known not to
+/// exist: its frames would be shown black for the whole run (`compose::Frame::blit_may_copy_source`).
+pub fn answer(s: &Settings, display: Result<bool, String>, comp: Compositor) -> TitleAnswer {
     let disabled = |reason: String| TitleAnswer {
         result: HDR_RESULT_DISABLED,
         info: [0.0; 3],
@@ -155,6 +185,10 @@ pub fn answer(s: &Settings, display: Result<bool, String>) -> TitleAnswer {
     };
     match (s.mode, display) {
         (Mode::Sdr, _) => disabled("BOXON_HDR=sdr".into()),
+        (m, Ok(true)) if comp == Compositor::Unavailable => disabled(format!(
+            "{}: the display offers HDR10 but the presenter's HDR compositor could not be made",
+            m.as_str()
+        )),
         (_, Ok(true)) => TitleAnswer {
             result: HDR_RESULT_ENABLED,
             info: [MIN_NITS, s.peak_nits, s.peak_nits],
@@ -193,9 +227,9 @@ pub fn title_query() -> &'static TitleAnswer {
         } else {
             display_probe()
         };
-        let a = answer(s, display);
+        let a = answer(s, display, compositor());
         eprintln!(
-            "vkback hdr: the title is told {} ({}; peak {} nits, paper white {} nits)",
+            "vkback hdr: the title is told {} ({}; peak {} nits, SDR white {} nits)",
             if a.result == HDR_RESULT_ENABLED {
                 "HDR10 enabled"
             } else {
@@ -203,7 +237,7 @@ pub fn title_query() -> &'static TitleAnswer {
             },
             a.reason,
             s.peak_nits,
-            s.paper_white_nits
+            SDR_REFERENCE_WHITE_NITS
         );
         a
     })
@@ -250,19 +284,47 @@ pub fn annotate_report(report: &str, json: bool, probe: &Result<bool, String>) -
     format!("{report}{:<11} : {what}\n", "display")
 }
 
-/// The HDR10 surface format among `formats`: `HDR10_ST2084_EXT` with a 10-bit UNORM format
-/// (`A2B10G10R10` preferred, as `present_scale` writes RGBA order, then `A2R10G10B10`).
-pub fn hdr10_format(formats: &[vk::SurfaceFormatKHR]) -> Option<vk::SurfaceFormatKHR> {
+/// The format of the compositor's HDR intermediate ([`present::scale::inter_format`] for PQ output).
+pub const HDR_INTERMEDIATE_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
+
+/// Whether the HDR compositor's `rgba16f` intermediate can be written by the shader (storage image)
+/// and blitted from (`vkCmdBlitImage` source), per the device's optimal-tiling format features.
+pub fn hdr_intermediate_ok(props: &dyn Fn(vk::Format) -> vk::FormatProperties) -> bool {
+    props(HDR_INTERMEDIATE_FORMAT)
+        .optimal_tiling_features
+        .contains(vk::FormatFeatureFlags::STORAGE_IMAGE | vk::FormatFeatureFlags::BLIT_SRC)
+}
+
+/// The HDR10 surface format among `formats` that the whole HDR path can use: `HDR10_ST2084_EXT` with a
+/// 10-bit UNORM format (`A2B10G10R10` preferred, as `present_scale` writes RGBA order, then
+/// `A2R10G10B10`) that the device can blit into (`BLIT_DST`: the compositor's `rgba16f` intermediate
+/// is blitted into the swapchain image), and an intermediate it can write and blit from
+/// ([`hdr_intermediate_ok`]). `None` means HDR10 is not usable on this device: SDR then.
+///
+/// INVARIANT (#217): format support is checked from the device's format properties, never assumed
+/// (the fallback `A2R10G10B10` is not guaranteed a blit destination); the display probe and the
+/// swapchain share this one decision, so the title is never told HDR10 for a path the presenter
+/// cannot present (`hdr::tests::hdr10_format_needs_blit_support`).
+pub fn hdr10_path_format(
+    formats: &[vk::SurfaceFormatKHR],
+    props: &dyn Fn(vk::Format) -> vk::FormatProperties,
+) -> Option<vk::SurfaceFormatKHR> {
+    if !hdr_intermediate_ok(props) {
+        return None;
+    }
     [
         vk::Format::A2B10G10R10_UNORM_PACK32,
         vk::Format::A2R10G10B10_UNORM_PACK32,
     ]
     .iter()
     .find_map(|&want| {
-        formats
-            .iter()
-            .copied()
-            .find(|f| f.color_space == vk::ColorSpaceKHR::HDR10_ST2084_EXT && f.format == want)
+        formats.iter().copied().find(|f| {
+            f.color_space == vk::ColorSpaceKHR::HDR10_ST2084_EXT
+                && f.format == want
+                && props(want)
+                    .optimal_tiling_features
+                    .contains(vk::FormatFeatureFlags::BLIT_DST)
+        })
     })
 }
 
@@ -280,19 +342,20 @@ pub fn sdr_format(formats: &[vk::SurfaceFormatKHR]) -> Option<vk::SurfaceFormatK
         .copied()
 }
 
-/// The swapchain format: HDR10 when wanted and offered, else SDR.
+/// The swapchain format: HDR10 when wanted and usable ([`hdr10_path_format`]), else SDR.
 pub fn pick_surface_format(
     formats: &[vk::SurfaceFormatKHR],
     want_hdr10: bool,
+    props: &dyn Fn(vk::Format) -> vk::FormatProperties,
 ) -> Option<vk::SurfaceFormatKHR> {
     want_hdr10
-        .then(|| hdr10_format(formats))
+        .then(|| hdr10_path_format(formats, props))
         .flatten()
         .or_else(|| sdr_format(formats))
 }
 
 /// Whether the presenter asks for an HDR10 swapchain: never without `VK_EXT_swapchain_colorspace`
-/// or in `sdr`; in `hdr10` whenever offered (a title left in SDR is PQ-encoded at paper white); in
+/// or in `sdr`; in `hdr10` whenever offered (a title left in SDR is PQ-encoded at SDR white); in
 /// `auto` only for a title that was told HDR10, so an SDR title keeps the unchanged SDR path.
 pub fn want_hdr10_swapchain(mode: Mode, title: TitleHdr, colorspace_ext: bool) -> bool {
     colorspace_ext
@@ -392,6 +455,17 @@ mod tests {
         );
     }
 
+    /// #217: SDR white is the fixed BT.2408 reference white, 58% PQ (the constant has no override).
+    #[test]
+    fn sdr_reference_white_is_bt2408() {
+        assert_eq!(SDR_REFERENCE_WHITE_NITS, 203.0);
+        let e = pq::oetf(SDR_REFERENCE_WHITE_NITS / PQ_MAX_NITS);
+        assert!(close(e, 0.580_688_9, 5e-6), "{e}");
+        // The settings no longer carry a white level: an old `BOXON_HDR_PAPER_WHITE` is not read.
+        let s = Settings::default();
+        assert_eq!((s.mode, s.peak_nits), (Mode::Auto, PEAK_NITS_DEFAULT));
+    }
+
     #[test]
     fn pq_round_trips_every_10bit_code() {
         for i in 0..=1023u32 {
@@ -473,19 +547,13 @@ mod tests {
 
     #[test]
     fn settings_parse_defaults_clamps_and_modes() {
-        assert_eq!(Settings::parse(None, None, None), Settings::default());
+        assert_eq!(Settings::parse(None, None), Settings::default());
         assert_eq!(Settings::default().mode, Mode::Auto);
-        let s = Settings::parse(Some("HDR10"), Some("1500"), Some("250"));
-        assert_eq!(
-            (s.mode, s.peak_nits, s.paper_white_nits),
-            (Mode::Hdr10, 1500.0, 250.0)
-        );
-        let s = Settings::parse(Some("sdr"), Some("99999"), Some("5"));
-        assert_eq!(
-            (s.mode, s.peak_nits, s.paper_white_nits),
-            (Mode::Sdr, PEAK_NITS_MAX, PAPER_WHITE_MIN)
-        );
-        let s = Settings::parse(Some("bogus"), Some("nan"), Some("x"));
+        let s = Settings::parse(Some("HDR10"), Some("1500"));
+        assert_eq!((s.mode, s.peak_nits), (Mode::Hdr10, 1500.0));
+        let s = Settings::parse(Some("sdr"), Some("99999"));
+        assert_eq!((s.mode, s.peak_nits), (Mode::Sdr, PEAK_NITS_MAX));
+        let s = Settings::parse(Some("bogus"), Some("nan"));
         assert_eq!(s, Settings::default());
         for m in [Mode::Auto, Mode::Hdr10, Mode::Sdr] {
             assert_eq!(Mode::parse(m.as_str()), Some(m));
@@ -510,34 +578,117 @@ mod tests {
         let hdr = sf(F::A2B10G10R10_UNORM_PACK32, C::HDR10_ST2084_EXT);
         let hdr_bgr = sf(F::A2R10G10B10_UNORM_PACK32, C::HDR10_ST2084_EXT);
         // Offered.
+        let all = &all_formats;
         assert_eq!(
-            pick_surface_format(&[sdr, hdr_bgr, hdr], true),
+            pick_surface_format(&[sdr, hdr_bgr, hdr], true, all),
             Some(hdr),
             "A2B10G10R10 first"
         );
-        assert_eq!(pick_surface_format(&[sdr, hdr_bgr], true), Some(hdr_bgr));
         assert_eq!(
-            pick_surface_format(&[sdr, hdr], false),
+            pick_surface_format(&[sdr, hdr_bgr], true, all),
+            Some(hdr_bgr)
+        );
+        assert_eq!(
+            pick_surface_format(&[sdr, hdr], false, all),
             Some(sdr),
             "not wanted: SDR"
         );
         // Not offered.
-        assert_eq!(pick_surface_format(&[sdr], true), Some(sdr));
+        assert_eq!(pick_surface_format(&[sdr], true, all), Some(sdr));
         // Partial: HDR10 only as FP16, 10-bit only in sRGB.
         let partial = [
             sf(F::R16G16B16A16_SFLOAT, C::HDR10_ST2084_EXT),
             sf(F::A2B10G10R10_UNORM_PACK32, C::SRGB_NONLINEAR),
             sdr,
         ];
-        assert_eq!(hdr10_format(&partial), None);
-        assert_eq!(pick_surface_format(&partial, true), Some(sdr));
+        assert_eq!(hdr10_path_format(&partial, all), None);
+        assert_eq!(pick_surface_format(&partial, true, all), Some(sdr));
         // SDR never takes another colour space even when it is listed first.
         let ext_first = [
             sf(F::B8G8R8A8_UNORM, C::EXTENDED_SRGB_LINEAR_EXT),
             sf(F::R8G8B8A8_UNORM, C::SRGB_NONLINEAR),
         ];
-        assert_eq!(pick_surface_format(&ext_first, false), Some(ext_first[1]));
-        assert_eq!(pick_surface_format(&[], true), None);
+        assert_eq!(
+            pick_surface_format(&ext_first, false, all),
+            Some(ext_first[1])
+        );
+        assert_eq!(pick_surface_format(&[], true, all), None);
+    }
+
+    /// Injected format properties: every format supports everything.
+    fn all_formats(_: vk::Format) -> vk::FormatProperties {
+        let f = vk::FormatFeatureFlags::STORAGE_IMAGE
+            | vk::FormatFeatureFlags::BLIT_SRC
+            | vk::FormatFeatureFlags::BLIT_DST;
+        vk::FormatProperties {
+            optimal_tiling_features: f,
+            ..Default::default()
+        }
+    }
+
+    /// Properties where `A2B10G10R10` / `A2R10G10B10` have `dst` features and the `rgba16f`
+    /// intermediate has `inter` ones.
+    fn props_with(
+        a2b10: vk::FormatFeatureFlags,
+        a2r10: vk::FormatFeatureFlags,
+        inter: vk::FormatFeatureFlags,
+    ) -> impl Fn(vk::Format) -> vk::FormatProperties {
+        move |f| vk::FormatProperties {
+            optimal_tiling_features: match f {
+                vk::Format::A2B10G10R10_UNORM_PACK32 => a2b10,
+                vk::Format::A2R10G10B10_UNORM_PACK32 => a2r10,
+                vk::Format::R16G16B16A16_SFLOAT => inter,
+                _ => vk::FormatFeatureFlags::empty(),
+            },
+            ..Default::default()
+        }
+    }
+
+    /// #217 (review r217 #5): the HDR10 format is chosen from the device's format properties. A
+    /// swapchain format that is not a `BLIT_DST` (the `A2R10G10B10` fallback in particular) is skipped
+    /// for one that is, or HDR10 is not used at all; so is a missing `rgba16f` intermediate
+    /// (`STORAGE_IMAGE` + `BLIT_SRC`). The presenter and the display probe share this decision.
+    #[test]
+    fn hdr10_format_needs_blit_support() {
+        use vk::ColorSpaceKHR as C;
+        use vk::Format as F;
+        use vk::FormatFeatureFlags as Ff;
+        let sdr = sf(F::B8G8R8A8_UNORM, C::SRGB_NONLINEAR);
+        let a2b = sf(F::A2B10G10R10_UNORM_PACK32, C::HDR10_ST2084_EXT);
+        let a2r = sf(F::A2R10G10B10_UNORM_PACK32, C::HDR10_ST2084_EXT);
+        let inter = Ff::STORAGE_IMAGE | Ff::BLIT_SRC;
+        let offered = [sdr, a2r, a2b];
+        // The preferred format blits: chosen.
+        let p = props_with(Ff::BLIT_DST, Ff::BLIT_DST, inter);
+        assert_eq!(hdr10_path_format(&offered, &p), Some(a2b));
+        // The preferred one cannot be blitted into, the fallback can: the fallback.
+        let p = props_with(Ff::empty(), Ff::BLIT_DST, inter);
+        assert_eq!(hdr10_path_format(&offered, &p), Some(a2r));
+        // Only the fallback is offered and it cannot be blitted into: no HDR10, SDR is picked.
+        let p = props_with(Ff::BLIT_DST, Ff::empty(), inter);
+        assert_eq!(hdr10_path_format(&[sdr, a2r], &p), None);
+        assert_eq!(pick_surface_format(&[sdr, a2r], true, &p), Some(sdr));
+        // Nothing blits: SDR.
+        let p = props_with(Ff::empty(), Ff::empty(), inter);
+        assert_eq!(pick_surface_format(&offered, true, &p), Some(sdr));
+        // Other (non-blit) features do not count.
+        let p = props_with(Ff::COLOR_ATTACHMENT | Ff::BLIT_SRC, Ff::empty(), inter);
+        assert_eq!(hdr10_path_format(&offered, &p), None);
+        // The intermediate must be a storage image and a blit source.
+        for bad in [Ff::STORAGE_IMAGE, Ff::BLIT_SRC, Ff::empty()] {
+            let p = props_with(Ff::BLIT_DST, Ff::BLIT_DST, bad);
+            assert!(!hdr_intermediate_ok(&p), "{bad:?}");
+            assert_eq!(hdr10_path_format(&offered, &p), None, "{bad:?}");
+            assert_eq!(pick_surface_format(&offered, true, &p), Some(sdr));
+        }
+        assert!(hdr_intermediate_ok(&props_with(
+            Ff::empty(),
+            Ff::empty(),
+            inter
+        )));
+        // SDR is unaffected by any of it.
+        let p = props_with(Ff::empty(), Ff::empty(), Ff::empty());
+        assert_eq!(pick_surface_format(&offered, false, &p), Some(sdr));
     }
 
     #[test]
@@ -563,31 +714,36 @@ mod tests {
         let s = Settings {
             mode: Mode::Auto,
             peak_nits: 1200.0,
-            paper_white_nits: 203.0,
         };
-        let a = answer(&s, Ok(true));
+        let a = answer(&s, Ok(true), Compositor::Unknown);
         assert_eq!(
             (a.result, a.info),
             (HDR_RESULT_ENABLED, [MIN_NITS, 1200.0, 1200.0])
         );
         assert_eq!(state_of(Some(&a)), TitleHdr::Hdr10);
-        let a = answer(&s, Ok(false));
+        let a = answer(&s, Ok(false), Compositor::Unknown);
         assert_eq!((a.result, a.info), (HDR_RESULT_DISABLED, [0.0; 3]));
         assert_eq!(state_of(Some(&a)), TitleHdr::Sdr);
-        assert_eq!(answer(&s, Err("no X".into())).result, HDR_RESULT_DISABLED);
+        assert_eq!(
+            answer(&s, Err("no X".into()), Compositor::Unknown).result,
+            HDR_RESULT_DISABLED
+        );
         let forced = Settings {
             mode: Mode::Hdr10,
             ..s
         };
-        let a = answer(&forced, Ok(false));
+        let a = answer(&forced, Ok(false), Compositor::Unknown);
         assert!(a.result == HDR_RESULT_DISABLED && a.reason.contains("refused"));
-        assert_eq!(answer(&forced, Ok(true)).result, HDR_RESULT_ENABLED);
+        assert_eq!(
+            answer(&forced, Ok(true), Compositor::Unknown).result,
+            HDR_RESULT_ENABLED
+        );
         let sdr = Settings {
             mode: Mode::Sdr,
             ..s
         };
         assert_eq!(
-            answer(&sdr, Ok(true)).result,
+            answer(&sdr, Ok(true), Compositor::Available).result,
             HDR_RESULT_DISABLED,
             "sdr is never HDR"
         );
@@ -596,6 +752,45 @@ mod tests {
             (HDR_RESULT_UNKNOWN, HDR_RESULT_ENABLED, HDR_RESULT_DISABLED),
             (0, 1, 2)
         );
+    }
+
+    /// #217 (review r217 #3): a display that offers HDR10 is not enough: when the presenter's HDR
+    /// compositor could not be made, the title is told SDR (else it would render HDR10 into a
+    /// presenter that shows black for the whole run). The reason says why; an available or not yet
+    /// known compositor changes nothing.
+    #[test]
+    fn the_title_is_told_hdr10_only_with_an_hdr_compositor() {
+        for mode in [Mode::Auto, Mode::Hdr10] {
+            let s = Settings {
+                mode,
+                ..Settings::default()
+            };
+            for comp in [Compositor::Unknown, Compositor::Available] {
+                let a = answer(&s, Ok(true), comp);
+                assert_eq!(a.result, HDR_RESULT_ENABLED, "{mode:?} {comp:?}");
+            }
+            let a = answer(&s, Ok(true), Compositor::Unavailable);
+            assert_eq!(
+                (a.result, a.info),
+                (HDR_RESULT_DISABLED, [0.0; 3]),
+                "{mode:?}"
+            );
+            assert!(a.reason.contains("compositor"), "{}", a.reason);
+            assert_eq!(state_of(Some(&a)), TitleHdr::Sdr);
+            // The other answers keep their reasons.
+            assert!(
+                answer(&s, Ok(false), Compositor::Unavailable)
+                    .reason
+                    .contains("no HDR10 surface format")
+            );
+        }
+        // The process-wide report feeds the same answer (this test is the only writer).
+        assert_eq!(compositor(), Compositor::Unknown);
+        set_compositor(true);
+        assert_eq!(compositor(), Compositor::Available);
+        set_compositor(false);
+        assert_eq!(compositor(), Compositor::Unavailable);
+        COMPOSITOR.store(0, Ordering::Relaxed);
     }
 
     #[test]

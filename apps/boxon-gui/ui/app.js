@@ -60,10 +60,9 @@ function inferOverlayProfileMode(cfg) {
     aniso === "off" &&
     upscaler === "auto" &&
     (cfg.vrs_mode || "native") === "native" &&
-    // #217: the Series profiles lock HDR10 Auto at 1000 nits peak, 203 nits paper white.
+    // #217: the Series profiles lock HDR10 Auto at 1000 nits peak.
     (cfg.hdr_mode || "auto") === "auto" &&
-    Number(cfg.hdr_peak_nits ?? 1000) === 1000 &&
-    Number(cfg.hdr_paper_white_nits ?? 203) === 203;
+    Number(cfg.hdr_peak_nits ?? 1000) === 1000;
   // Internal render scale and external display output are separate. The game's
   // FSR DLL measures Quality as a 1.5x upscale (0.67 internal): 1280x720 ->
   // 1920x1080 on Series S, 2560x1440 -> 3840x2160 on Series X. `max` (4K
@@ -607,7 +606,6 @@ function renderProfiles() {
   const shownHdr = isPw ? "sdr" : hdr10Unsupported && cfgHdr === "hdr10" ? "auto" : cfgHdr;
   const hdrNitsIdle = isPw || shownHdr === "sdr" || hdr10Unsupported;
   const shownHdrPeak = Math.min(2000, Math.max(400, Math.round(Number(cfg.hdr_peak_nits ?? 1000) / 100) * 100));
-  const shownHdrWhite = Math.min(400, Math.max(80, Math.round(Number(cfg.hdr_paper_white_nits ?? 203))));
   const shownFpsNative = isPw ? false : Boolean(cfg.fps_title_native ?? false);
   const shownFps = isPw ? 0 : Number(cfg.fps_limit ?? 60);
   const modeLock = isPw ? lockBadge("PortWatch") : isDiag ? lockBadge("Diagnostic") : "";
@@ -817,23 +815,17 @@ function renderProfiles() {
                  <button class="seg-btn ${shownPresentFilter === "blit" ? "active" : ""}" data-ov-present-filter="blit" type="button" ${isPw ? "disabled" : ""}>Bilinear Blit</button>
                </div>
 
-               <div class="form-label">Dynamic Range (HDR10) ${pwLock} ${hdr10Unsupported ? lockBadge("HDR10 unsupported by display/compositor") : ""} ${hintTip("Auto tells the title HDR10 is on when the display offers an HDR10 (ST.2084 PQ, BT.2020) surface and presents PQ; otherwise SDR. HDR10 also presents an SDR title as PQ at paper white. Force SDR never touches the display's HDR mode. Series S / Series X lock Auto; PortWatch locks SDR. Applies at the next launch (BOXON_HDR).")}</div>
+               <div class="form-label">Dynamic Range (HDR10) ${pwLock} ${hdr10Unsupported ? lockBadge("HDR10 unsupported by display/compositor") : ""} ${hintTip("Auto tells the title HDR10 is on when the display offers an HDR10 (ST.2084 PQ, BT.2020) surface and presents PQ; otherwise SDR. HDR10 also presents an SDR title as PQ with SDR white at 203 nits (the ITU-R BT.2408 reference white; fixed). Force SDR never touches the display's HDR mode. Series S / Series X lock Auto; PortWatch locks SDR. Applies at the next launch (BOXON_HDR).")}</div>
                <div class="segmented">
                  <button class="seg-btn ${shownHdr === "auto" ? "active" : ""}" data-ov-hdr="auto" type="button" ${isPw ? "disabled" : ""}>Auto</button>
                  <button class="seg-btn ${shownHdr === "hdr10" ? "active" : ""}" data-ov-hdr="hdr10" type="button" ${isPw || hdr10Unsupported ? "disabled" : ""}>HDR10 (ST.2084 PQ)</button>
                  <button class="seg-btn ${shownHdr === "sdr" ? "active" : ""}" data-ov-hdr="sdr" type="button" ${isPw ? "disabled" : ""}>Force SDR</button>
                </div>
 
-               <div class="form-label">HDR Peak Brightness (nits) ${hdrNitsIdle ? lockBadge("HDR10 only") : ""} ${hintTip("The display peak reported to the title (XDisplayTryEnableHdrMode max tone-map luminance) and in the HDR10 mastering metadata (BOXON_HDR_NITS).")}</div>
+               <div class="form-label">HDR Peak Brightness (nits) ${hdrNitsIdle ? lockBadge("HDR10 only") : ""} ${hintTip("The display peak reported to the title (XDisplayTryEnableHdrMode max tone-map luminance) and in the HDR10 mastering metadata (BOXON_HDR_NITS); titles calibrate their own in-game brightness from it. SDR white is fixed at 203 nits.")}</div>
                <div class="range-wrap">
                  <input id="inp-hdr-peak" type="range" min="400" max="2000" step="100" value="${shownHdrPeak}" ${hdrNitsIdle ? "disabled" : ""}>
                  <span id="lbl-hdr-peak" class="mono">${shownHdrPeak} nits</span>
-               </div>
-
-               <div class="form-label">HDR Paper White (nits) ${hdrNitsIdle ? lockBadge("HDR10 only") : ""} ${hintTip("Brightness of SDR white on an HDR10 display: the UI plane, an SDR title shown as HDR10, and the SDR view of an HDR title (BOXON_HDR_PAPER_WHITE). 203 nits is the ITU-R BT.2408 reference.")}</div>
-               <div class="range-wrap">
-                 <input id="inp-hdr-white" type="range" min="80" max="400" step="1" value="${shownHdrWhite}" ${hdrNitsIdle ? "disabled" : ""}>
-                 <span id="lbl-hdr-white" class="mono">${shownHdrWhite} nits</span>
                </div>
 
                <div class="form-label">RCAS present sharpening ${hintTip("Sharpens the game scene (plane 0) only, in linear light, before the UI plane is composited: HUD and subtitles are never sharpened. 0 = Off.")}</div>
@@ -1439,8 +1431,8 @@ function bindViewHandlers(root) {
 
   // Overlay & Profiles
   const LOCKED_PROFILES = {
-    "series-s": { label: "Series S", console_profile: "series-s", output_resolution: "1920x1080", render_scale_auto: false, render_scale: 0.67, rt_enabled: true, quad_sample_fades: true, present_filter: "scale", present_mode: "mailbox", shadow_scale: "native", mip_drop: 0, streaming_budget_mb: 0, sharpen: 0, aniso: "off", upscaler: "auto", vrs_mode: "native", hdr_mode: "auto", hdr_peak_nits: 1000, hdr_paper_white_nits: 203 },
-    "series-x": { label: "Series X", console_profile: "series-x", output_resolution: "3840x2160", render_scale_auto: false, render_scale: 0.67, rt_enabled: true, quad_sample_fades: true, present_filter: "scale", present_mode: "mailbox", shadow_scale: "native", mip_drop: 0, streaming_budget_mb: 0, sharpen: 0, aniso: "off", upscaler: "auto", vrs_mode: "native", hdr_mode: "auto", hdr_peak_nits: 1000, hdr_paper_white_nits: 203 },
+    "series-s": { label: "Series S", console_profile: "series-s", output_resolution: "1920x1080", render_scale_auto: false, render_scale: 0.67, rt_enabled: true, quad_sample_fades: true, present_filter: "scale", present_mode: "mailbox", shadow_scale: "native", mip_drop: 0, streaming_budget_mb: 0, sharpen: 0, aniso: "off", upscaler: "auto", vrs_mode: "native", hdr_mode: "auto", hdr_peak_nits: 1000 },
+    "series-x": { label: "Series X", console_profile: "series-x", output_resolution: "3840x2160", render_scale_auto: false, render_scale: 0.67, rt_enabled: true, quad_sample_fades: true, present_filter: "scale", present_mode: "mailbox", shadow_scale: "native", mip_drop: 0, streaming_budget_mb: 0, sharpen: 0, aniso: "off", upscaler: "auto", vrs_mode: "native", hdr_mode: "auto", hdr_peak_nits: 1000 },
   };
   root.querySelectorAll("[data-ov-profile-mode]").forEach((btn) => {
     btn.onclick = async () => {
@@ -1472,7 +1464,6 @@ function bindViewHandlers(root) {
       state.config.vrs_mode = p.vrs_mode;
       state.config.hdr_mode = p.hdr_mode;
       state.config.hdr_peak_nits = p.hdr_peak_nits;
-      state.config.hdr_paper_white_nits = p.hdr_paper_white_nits;
       try {
         state.hardware = await invoke("save_config", { cfg: state.config });
         render();
@@ -1586,14 +1577,6 @@ function bindViewHandlers(root) {
       state.config.hdr_peak_nits = Number(hdrPeakInp.value);
       const lbl = root.querySelector("#lbl-hdr-peak");
       if (lbl) lbl.textContent = `${state.config.hdr_peak_nits} nits`;
-    };
-  }
-  const hdrWhiteInp = root.querySelector("#inp-hdr-white");
-  if (hdrWhiteInp) {
-    hdrWhiteInp.oninput = () => {
-      state.config.hdr_paper_white_nits = Number(hdrWhiteInp.value);
-      const lbl = root.querySelector("#lbl-hdr-white");
-      if (lbl) lbl.textContent = `${state.config.hdr_paper_white_nits} nits`;
     };
   }
   root.querySelectorAll("[data-ov-present-filter]").forEach((btn) => {

@@ -68,14 +68,12 @@ pub struct GlobalConfig {
     /// tone-map peak and the HDR10 mastering metadata. `BOXON_HDR_NITS`, `overlay.conf`
     /// `hdr_peak_nits`. Series profiles lock 1000.
     pub hdr_peak_nits: u32,
-    /// HDR paper white in nits (80..=400; #217): where SDR content and the UI plane land in HDR10.
-    /// `BOXON_HDR_PAPER_WHITE`, `overlay.conf` `hdr_paper_white_nits`. Series profiles lock 203.
-    pub hdr_paper_white_nits: u32,
 }
 
-/// HDR10 defaults (#217): the Series profiles' values, matching vkback `hdr.rs`.
+/// HDR10 default (#217): the Series profiles' peak, matching vkback `hdr.rs`. SDR white is not a
+/// setting (fixed 203 nits, `hdr::SDR_REFERENCE_WHITE_NITS`); a `hdr_paper_white_nits` key left in an
+/// older `boxon-gui.toml` is ignored on load (serde skips unknown fields) and dropped at the next save.
 pub const HDR_PEAK_NITS_DEFAULT: u32 = 1000;
-pub const HDR_PAPER_WHITE_DEFAULT: u32 = 203;
 
 impl Default for GlobalConfig {
     fn default() -> Self {
@@ -117,7 +115,6 @@ impl Default for GlobalConfig {
             present_filter: "scale".to_owned(),
             hdr_mode: "auto".to_owned(),
             hdr_peak_nits: HDR_PEAK_NITS_DEFAULT,
-            hdr_paper_white_nits: HDR_PAPER_WHITE_DEFAULT,
         }
     }
 }
@@ -147,11 +144,7 @@ impl GlobalConfig {
             &self.vrs_mode,
             self.quad_sample_fades,
             &self.present_filter,
-            HdrChoice::of(
-                &self.hdr_mode,
-                self.hdr_peak_nits,
-                self.hdr_paper_white_nits,
-            ),
+            HdrChoice::of(&self.hdr_mode, self.hdr_peak_nits),
         )
     }
 }
@@ -209,10 +202,9 @@ pub struct EffectiveConfig {
     pub quad_sample_fades: bool,
     /// Global-only (no per-title override): the present scaling filter (#216).
     pub present_filter: String,
-    /// Global-only (no per-title override): dynamic range, peak and paper white (#217), normalized.
+    /// Global-only (no per-title override): dynamic range and peak (#217), normalized.
     pub hdr_mode: String,
     pub hdr_peak_nits: u32,
-    pub hdr_paper_white_nits: u32,
     pub monitor_size: Option<(u32, u32)>,
 }
 
@@ -265,7 +257,6 @@ impl EffectiveConfig {
             present_filter: normalize_present_filter(&global.present_filter).to_owned(),
             hdr_mode: normalize_hdr_mode(&global.hdr_mode).to_owned(),
             hdr_peak_nits: normalize_hdr_peak_nits(global.hdr_peak_nits),
-            hdr_paper_white_nits: normalize_hdr_paper_white(global.hdr_paper_white_nits),
             monitor_size: None,
         }
     }
@@ -291,11 +282,7 @@ impl EffectiveConfig {
             &self.vrs_mode,
             self.quad_sample_fades,
             &self.present_filter,
-            HdrChoice::of(
-                &self.hdr_mode,
-                self.hdr_peak_nits,
-                self.hdr_paper_white_nits,
-            ),
+            HdrChoice::of(&self.hdr_mode, self.hdr_peak_nits),
         )
     }
 }
@@ -350,33 +337,22 @@ pub fn normalize_hdr_peak_nits(v: u32) -> u32 {
     (v.clamp(400, 2000) + 50) / 100 * 100
 }
 
-/// HDR paper white nits: 80..=400.
-pub fn normalize_hdr_paper_white(v: u32) -> u32 {
-    v.clamp(80, 400)
-}
-
 /// The HDR settings a locked profile checks (#217).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HdrChoice<'a> {
     pub mode: &'a str,
     pub peak_nits: u32,
-    pub paper_white_nits: u32,
 }
 
 impl<'a> HdrChoice<'a> {
-    pub fn of(mode: &'a str, peak_nits: u32, paper_white_nits: u32) -> Self {
-        HdrChoice {
-            mode,
-            peak_nits,
-            paper_white_nits,
-        }
+    pub fn of(mode: &'a str, peak_nits: u32) -> Self {
+        HdrChoice { mode, peak_nits }
     }
 
-    /// The Series S / X values: `auto` at 1000 nits peak, 203 nits paper white (#217).
+    /// The Series S / X values: `auto` at 1000 nits peak (#217).
     fn native(self) -> bool {
         normalize_hdr_mode(self.mode) == "auto"
             && normalize_hdr_peak_nits(self.peak_nits) == HDR_PEAK_NITS_DEFAULT
-            && normalize_hdr_paper_white(self.paper_white_nits) == HDR_PAPER_WHITE_DEFAULT
     }
 }
 
@@ -615,7 +591,6 @@ pub fn write_overlay_conf(config_dir: &Path, cfg: &GlobalConfig) -> Result<()> {
     let present_filter = normalize_present_filter(&cfg.present_filter);
     let hdr_mode = normalize_hdr_mode(&cfg.hdr_mode);
     let hdr_peak_nits = normalize_hdr_peak_nits(cfg.hdr_peak_nits);
-    let hdr_paper_white_nits = normalize_hdr_paper_white(cfg.hdr_paper_white_nits);
     let body = format!(
         "# Boxon in-game overlay configuration\n\
          present_mode = {present_mode}\n\
@@ -637,8 +612,7 @@ pub fn write_overlay_conf(config_dir: &Path, cfg: &GlobalConfig) -> Result<()> {
          quad_sample_fades = {quad_sample_fades}\n\
          present_filter = {present_filter}\n\
          hdr_mode = {hdr_mode}\n\
-         hdr_peak_nits = {hdr_peak_nits}\n\
-         hdr_paper_white_nits = {hdr_paper_white_nits}\n"
+         hdr_peak_nits = {hdr_peak_nits}\n"
     );
     write_text_atomic(&config_dir.join("overlay.conf"), &body)
 }
@@ -830,9 +804,10 @@ mod tests {
 
     /// `present_filter` (#216): `scale` by default and locked by the Series profiles (and
     /// PortWatch), `blit` means Custom, written to `overlay.conf` for vkback's present.
-    /// #217: `hdr_mode` / peak / paper white: `auto` / 1000 / 203 by default and locked by the
-    /// Series profiles, anything else is Custom, PortWatch forces SDR, all three go to `overlay.conf`
-    /// normalized, and an older config file without the keys loads as the defaults.
+    /// #217: `hdr_mode` / peak: `auto` / 1000 by default and locked by the Series profiles, anything
+    /// else is Custom, PortWatch forces SDR, both go to `overlay.conf` normalized, and an older config
+    /// file without the keys loads as the defaults. The retired paper-white key is ignored on load and
+    /// never written.
     #[test]
     fn hdr_settings_lock_normalize_and_reach_overlay_conf() {
         let dir = tempfile::tempdir().unwrap();
@@ -845,52 +820,29 @@ mod tests {
             fps_title_native: true,
             ..GlobalConfig::default()
         };
-        assert_eq!(
-            (
-                cfg.hdr_mode.as_str(),
-                cfg.hdr_peak_nits,
-                cfg.hdr_paper_white_nits
-            ),
-            ("auto", 1000, 203)
-        );
+        assert_eq!((cfg.hdr_mode.as_str(), cfg.hdr_peak_nits), ("auto", 1000));
         assert_eq!(cfg.locked_profile(), Some("series-x"));
         write_overlay_conf(dir.path(), &cfg).unwrap();
         let body = std::fs::read_to_string(dir.path().join("overlay.conf")).unwrap();
         assert!(
-            body.contains("hdr_mode = auto\nhdr_peak_nits = 1000\nhdr_paper_white_nits = 203\n"),
+            body.contains("hdr_mode = auto\nhdr_peak_nits = 1000\n")
+                && !body.contains("paper_white"),
             "{body}"
         );
-        for (mode, peak, white) in [
-            ("hdr10", 1000, 203),
-            ("sdr", 1000, 203),
-            ("auto", 1400, 203),
-            ("auto", 1000, 250),
-        ] {
+        for (mode, peak) in [("hdr10", 1000), ("sdr", 1000), ("auto", 1400)] {
             cfg.hdr_mode = mode.to_owned();
             cfg.hdr_peak_nits = peak;
-            cfg.hdr_paper_white_nits = white;
-            assert_eq!(
-                cfg.locked_profile(),
-                None,
-                "{mode} {peak} {white} is Custom"
-            );
+            assert_eq!(cfg.locked_profile(), None, "{mode} {peak} is Custom");
         }
         cfg.hdr_mode = "PQ".to_owned();
         cfg.hdr_peak_nits = 1449;
-        cfg.hdr_paper_white_nits = 9000;
         let eff = EffectiveConfig::resolve(&cfg, None);
-        assert_eq!(
-            (
-                eff.hdr_mode.as_str(),
-                eff.hdr_peak_nits,
-                eff.hdr_paper_white_nits
-            ),
-            ("hdr10", 1400, 400)
-        );
+        assert_eq!((eff.hdr_mode.as_str(), eff.hdr_peak_nits), ("hdr10", 1400));
         write_overlay_conf(dir.path(), &cfg).unwrap();
         let body = std::fs::read_to_string(dir.path().join("overlay.conf")).unwrap();
         assert!(
-            body.contains("hdr_mode = hdr10\nhdr_peak_nits = 1400\nhdr_paper_white_nits = 400\n"),
+            body.contains("hdr_mode = hdr10\nhdr_peak_nits = 1400\n")
+                && !body.contains("paper_white"),
             "{body}"
         );
         assert_eq!(normalize_hdr_mode("nonsense"), "auto");
@@ -904,13 +856,21 @@ mod tests {
         assert_eq!(effective_overlay_config(&cfg, &eff).hdr_mode, "sdr");
         // An older config file without the keys loads as the defaults.
         let old: GlobalConfig = toml::from_str("console_profile = \"series-s\"\n").unwrap();
+        assert_eq!((old.hdr_mode.as_str(), old.hdr_peak_nits), ("auto", 1000));
+        // Migration: a config saved while the paper-white control existed still loads (the key is
+        // ignored), keeps its other HDR choices, is still the locked profile, and is not re-saved
+        // with the key.
+        let migrated: GlobalConfig = toml::from_str(
+            "console_profile = \"series-x\"\nhdr_mode = \"sdr\"\nhdr_peak_nits = 1400\nhdr_paper_white_nits = 250\n",
+        )
+        .unwrap();
         assert_eq!(
-            (
-                old.hdr_mode.as_str(),
-                old.hdr_peak_nits,
-                old.hdr_paper_white_nits
-            ),
-            ("auto", 1000, 203)
+            (migrated.hdr_mode.as_str(), migrated.hdr_peak_nits),
+            ("sdr", 1400)
+        );
+        assert!(
+            !toml::to_string(&migrated).unwrap().contains("paper_white"),
+            "a re-saved config drops the retired key"
         );
     }
 

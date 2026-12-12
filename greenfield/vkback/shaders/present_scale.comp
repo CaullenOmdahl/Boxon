@@ -57,7 +57,7 @@ layout(push_constant) uniform P {
     vec4 scene_src;
     vec4 ui_dst;
     vec4 ui_src;
-    // #217: x = paper white / 10000 nits (zero in an SDR frame).
+    // #217: x = SDR reference white (203 nits, `hdr::SDR_REFERENCE_WHITE_NITS`) / 10000 (zero in an SDR frame).
     vec4 hdr;
 } p;
 

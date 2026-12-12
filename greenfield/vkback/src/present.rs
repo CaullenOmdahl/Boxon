@@ -423,7 +423,6 @@ impl Presenter {
                         filter: crate::config_overlay::present_filter(),
                         sharpen: eff_sharpen,
                         pq_out: self.color_space == vk::ColorSpaceKHR::HDR10_ST2084_EXT,
-                        paper_white_nits: crate::hdr::Settings::get().paper_white_nits,
                     };
                     let use_scale = frame.needs_compute(fsr_on) && scale::sampleable(d, fmt);
                     let filter = match (self.scale.as_mut(), use_scale) {
@@ -752,12 +751,8 @@ impl Presenter {
         }
         let bgra = matches!(self.format, vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB);
         // #217: an HDR10 swapchain's PQ texels are decoded to sRGB by the shot thread.
-        let pq = (self.color_space == vk::ColorSpaceKHR::HDR10_ST2084_EXT).then(|| {
-            (
-                self.format == vk::Format::A2R10G10B10_UNORM_PACK32,
-                crate::hdr::Settings::get().paper_white_nits,
-            )
-        });
+        let pq = (self.color_space == vk::ColorSpaceKHR::HDR10_ST2084_EXT)
+            .then_some(self.format == vk::Format::A2R10G10B10_UNORM_PACK32);
         Some(shot::Taken {
             buf,
             w: ew,

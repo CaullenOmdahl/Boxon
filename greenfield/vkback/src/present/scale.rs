@@ -30,6 +30,11 @@
 //! intermediate, blitted 1:1 into the 10-bit swapchain (a blit converts float to UNORM; the values
 //! are PQ code values already). An SDR frame keeps the `rgba8` pipeline and intermediate unchanged.
 //!
+//! INVARIANT (#217): the HDR pipeline is built only when the swapchain is HDR10 ([`Scale::ensure_hdr`],
+//! from `Presenter::recreate` and `prepare`), never in [`Scale::new`]. An SDR run therefore never
+//! builds it, and a failure of that variant alone cannot cost the SDR compositor (and with it the
+//! UI plane and the linear-light filter); see [`Pipes`] and `scale::tests`.
+//!
 //! Build input: shaders/present_scale.spv is gitignored like the other .spv files; make it with
 //! `glslc --target-env=vulkan1.2 shaders/present_scale.comp -o shaders/present_scale.spv` (the loop in
 //! brief-common.md compiles every shaders/*.comp the same way).
@@ -44,6 +49,47 @@ use ash::vk;
 
 const SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/present_scale.spv"));
 const SPV_HDR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/present_scale_hdr.spv"));
+
+/// The compositor's compute pipelines: the SDR one, made with the [`Scale`], and the HDR (PQ,
+/// `rgba16f`) one, made on demand. Generic over the handle so the build order and failure handling
+/// are tested without a device.
+///
+/// INVARIANT (#217): constructing the set builds the SDR variant only, and a failed HDR build leaves
+/// the SDR variant usable (`scale::tests::an_hdr_pipeline_failure_never_costs_the_sdr_compositor`).
+#[derive(Debug)]
+struct Pipes<P: Copy> {
+    sdr: P,
+    hdr: Option<P>,
+}
+
+impl<P: Copy> Pipes<P> {
+    /// The SDR variant only; `build(false)` is its build.
+    fn new(build: &mut dyn FnMut(bool) -> Result<P, String>) -> Result<Self, String> {
+        Ok(Pipes {
+            sdr: build(false)?,
+            hdr: None,
+        })
+    }
+
+    /// The HDR variant, built on the first call (`build(true)`); a failure is returned and leaves the
+    /// set as it was, so it is tried again on the next swapchain.
+    fn ensure_hdr(
+        &mut self,
+        build: &mut dyn FnMut(bool) -> Result<P, String>,
+    ) -> Result<P, String> {
+        if let Some(h) = self.hdr {
+            return Ok(h);
+        }
+        let h = build(true)?;
+        self.hdr = Some(h);
+        Ok(h)
+    }
+
+    /// The variant for a frame; the HDR one only once made.
+    fn pick(&self, pq: bool) -> Option<P> {
+        if pq { self.hdr } else { Some(self.sdr) }
+    }
+}
 
 /// The intermediate's format: `rgba16f` for PQ output (#217), else `rgba8` (#216, unchanged).
 pub fn inter_format(pq_out: bool) -> vk::Format {
@@ -67,9 +113,8 @@ pub struct Scale {
     dev: ash::Device,
     set_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
-    pipe: vk::Pipeline,
-    /// The `PRESENT_HDR` build (rgba16f output) for PQ frames (#217).
-    pipe_hdr: vk::Pipeline,
+    /// The SDR pipeline, and the `PRESENT_HDR` build (rgba16f output) for PQ frames once made (#217).
+    pipes: Option<Pipes<vk::Pipeline>>,
     pool: vk::DescriptorPool,
     set: vk::DescriptorSet,
     inter: Option<Inter>,
@@ -106,8 +151,7 @@ impl Scale {
                 dev: d.dev.clone(),
                 set_layout: vk::DescriptorSetLayout::null(),
                 layout: vk::PipelineLayout::null(),
-                pipe: vk::Pipeline::null(),
-                pipe_hdr: vk::Pipeline::null(),
+                pipes: None,
                 pool: vk::DescriptorPool::null(),
                 set: vk::DescriptorSet::null(),
                 inter: None,
@@ -123,31 +167,8 @@ impl Scale {
             let pr = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(std::mem::size_of::<Push>() as u32)];
             let sl = [s.set_layout];
             s.layout = d.dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sl).push_constant_ranges(&pr), None).map_err(|x| e("layout", x))?;
-            for (spv, out) in [(SPV, &mut s.pipe), (SPV_HDR, &mut s.pipe_hdr)] {
-                let code: Vec<u32> = spv
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|c| u32::from_le_bytes(*c))
-                    .collect();
-                let m = d
-                    .dev
-                    .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)
-                    .map_err(|x| e("module", x))?;
-                let ci = vk::ComputePipelineCreateInfo::default()
-                    .stage(
-                        vk::PipelineShaderStageCreateInfo::default()
-                            .stage(vk::ShaderStageFlags::COMPUTE)
-                            .module(m)
-                            .name(c"main"),
-                    )
-                    .layout(s.layout);
-                let p = d
-                    .dev
-                    .create_compute_pipelines(vk::PipelineCache::null(), &[ci], None);
-                d.dev.destroy_shader_module(m, None);
-                *out = p.map_err(|(_, x)| e("pipeline", x))?[0];
-            }
+            let layout = s.layout;
+            s.pipes = Some(Pipes::new(&mut |hdr| Self::build_pipeline(&d.dev, layout, hdr))?);
             let sizes = [
                 vk::DescriptorPoolSize::default().ty(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(2),
                 vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_IMAGE).descriptor_count(1),
@@ -157,6 +178,41 @@ impl Scale {
             s.queries = d.dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2), None).map_err(|x| e("queries", x))?;
             Ok(s)
         }
+    }
+
+    /// One compute pipeline: the `PRESENT_HDR` build when `hdr`, else the SDR one.
+    fn build_pipeline(dev: &ash::Device, layout: vk::PipelineLayout, hdr: bool) -> Result<vk::Pipeline, String> {
+        let e = |what: &str, x: vk::Result| format!("present scale {what}: {x}");
+        let spv = if hdr { SPV_HDR } else { SPV };
+        let code: Vec<u32> = spv.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+        unsafe {
+            let m = dev
+                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)
+                .map_err(|x| e("module", x))?;
+            let ci = vk::ComputePipelineCreateInfo::default()
+                .stage(
+                    vk::PipelineShaderStageCreateInfo::default()
+                        .stage(vk::ShaderStageFlags::COMPUTE)
+                        .module(m)
+                        .name(c"main"),
+                )
+                .layout(layout);
+            let p = dev.create_compute_pipelines(vk::PipelineCache::null(), &[ci], None);
+            dev.destroy_shader_module(m, None);
+            Ok(p.map_err(|(_, x)| e("pipeline", x))?[0])
+        }
+    }
+
+    /// Makes the HDR (PQ) pipeline if it is not yet (#217): called when the swapchain is HDR10, so an
+    /// SDR run never builds it and its failure never reaches the SDR variant. Re-tried on every call
+    /// until it succeeds.
+    pub fn ensure_hdr(&mut self) -> Result<(), String> {
+        let (dev, layout) = (self.dev.clone(), self.layout);
+        self.pipes
+            .as_mut()
+            .ok_or_else(|| "present scale: no pipelines".to_owned())?
+            .ensure_hdr(&mut |hdr| Self::build_pipeline(&dev, layout, hdr))
+            .map(|_| ())
     }
 
     /// The intermediate image the filter writes (valid after `prepare`).
@@ -181,6 +237,9 @@ impl Scale {
         pq_out: bool,
     ) -> Result<(), String> {
         let ifmt = inter_format(pq_out);
+        if pq_out {
+            self.ensure_hdr()?;
+        }
         unsafe {
             if self
                 .inter
@@ -273,12 +332,13 @@ impl Scale {
         let (w, h) = (p.dst[0].max(0) as u32, p.dst[1].max(0) as u32);
         let pq = (p.flags >> super::compose::flags::OUT_TRANSFER_SHIFT) & 3
             == super::compose::Transfer::Pq as u32;
+        // `prepare` made the HDR pipeline for a PQ frame (it fails, and the frame is not recorded, if it
+        // cannot); the SDR one is the never-reached fallback.
+        let pipe = self.pipes.as_ref().and_then(|p| p.pick(pq).or(Some(p.sdr)));
+        debug_assert!(pipe.is_some(), "record without pipelines");
+        let Some(pipe) = pipe else { return };
         unsafe {
-            self.dev.cmd_bind_pipeline(
-                cb,
-                vk::PipelineBindPoint::COMPUTE,
-                if pq { self.pipe_hdr } else { self.pipe },
-            );
+            self.dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe);
             self.dev.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[self.set], &[]);
             self.dev.cmd_push_constants(cb, self.layout, vk::ShaderStageFlags::COMPUTE, 0, std::slice::from_raw_parts(std::ptr::from_ref(p).cast::<u8>(), std::mem::size_of::<Push>()));
             self.dev.cmd_dispatch(cb, w.div_ceil(8), h.div_ceil(8), 1);
@@ -347,10 +407,67 @@ impl Drop for Scale {
             }
             self.dev.destroy_query_pool(self.queries, None);
             self.dev.destroy_descriptor_pool(self.pool, None);
-            self.dev.destroy_pipeline(self.pipe, None);
-            self.dev.destroy_pipeline(self.pipe_hdr, None);
+            if let Some(p) = self.pipes.take() {
+                self.dev.destroy_pipeline(p.sdr, None);
+                if let Some(h) = p.hdr {
+                    self.dev.destroy_pipeline(h, None);
+                }
+            }
             self.dev.destroy_pipeline_layout(self.layout, None);
             self.dev.destroy_descriptor_set_layout(self.set_layout, None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #217: an SDR run builds only the SDR pipeline, and the HDR variant failing (now or on every
+    /// retry) never costs the SDR compositor; the HDR variant is made once, on demand.
+    #[test]
+    fn an_hdr_pipeline_failure_never_costs_the_sdr_compositor() {
+        let built = std::cell::RefCell::new(Vec::new());
+        // The HDR build is broken; the SDR one is fine.
+        let mut build = |hdr: bool| {
+            built.borrow_mut().push(hdr);
+            if hdr {
+                Err("module: out of memory".to_owned())
+            } else {
+                Ok(1u32)
+            }
+        };
+        let mut p = Pipes::new(&mut build).expect("the SDR compositor is made");
+        assert_eq!(*built.borrow(), [false], "only the SDR variant is built up front");
+        assert_eq!((p.pick(false), p.pick(true)), (Some(1), None));
+        assert!(p.ensure_hdr(&mut build).is_err());
+        assert!(p.ensure_hdr(&mut build).is_err(), "retried, still failing");
+        assert_eq!(
+            (p.pick(false), p.pick(true)),
+            (Some(1), None),
+            "SDR frames still composite"
+        );
+        assert_eq!(*built.borrow(), [false, true, true]);
+    }
+
+    #[test]
+    fn the_hdr_pipeline_is_built_once_when_first_needed() {
+        let built = std::cell::RefCell::new(Vec::new());
+        let mut build = |hdr: bool| {
+            built.borrow_mut().push(hdr);
+            Ok(if hdr { 2u32 } else { 1 })
+        };
+        let mut p = Pipes::new(&mut build).unwrap();
+        assert_eq!(p.ensure_hdr(&mut build), Ok(2));
+        assert_eq!(p.ensure_hdr(&mut build), Ok(2));
+        assert_eq!((p.pick(false), p.pick(true)), (Some(1), Some(2)));
+        assert_eq!(*built.borrow(), [false, true], "HDR built once");
+    }
+
+    /// The SDR variant failing is the compositor failing (the blit takes over, as before).
+    #[test]
+    fn a_failed_sdr_build_fails_the_compositor() {
+        let mut build = |hdr: bool| if hdr { Ok(2u32) } else { Err("pipeline".to_owned()) };
+        assert!(Pipes::new(&mut build).is_err());
     }
 }

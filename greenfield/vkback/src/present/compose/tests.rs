@@ -258,8 +258,7 @@ fn reference(p: &Push, scene: &Img, ui: Option<&Img>) -> Img {
                 r[..3].copy_from_slice(&y.map(crate::hdr::pq::oetf));
             } else {
                 if absolute {
-                    let w = p.hdr[0] * crate::hdr::PQ_MAX_NITS;
-                    let c = sdr_from_absolute([r[0], r[1], r[2]], w);
+                    let c = sdr_from_absolute([r[0], r[1], r[2]]);
                     r[..3].copy_from_slice(&c);
                 }
                 for v in &mut r[..3] {
@@ -306,7 +305,6 @@ fn frame(
         filter: PresentFilter::Scale,
         sharpen,
         pq_out: false,
-        paper_white_nits: crate::hdr::PAPER_WHITE_DEFAULT,
     }
 }
 
@@ -889,7 +887,7 @@ fn scene_encoding_follows_the_title() {
     );
     assert_eq!(
         f.push().hdr,
-        [crate::hdr::PAPER_WHITE_DEFAULT / 10000.0, 0.0, 0.0, 0.0]
+        [crate::hdr::SDR_REFERENCE_WHITE_NITS / 10000.0, 0.0, 0.0, 0.0]
     );
     assert_eq!(
         super::super::scale::inter_format(true),
@@ -1012,7 +1010,7 @@ fn an_hdr_scene_on_an_sdr_swapchain_is_shown_up_to_paper_white() {
         close(hot[0], 1.0, 1e-6) && hot[1] < hot[0] && hot[1] > 0.5,
         "{hot:?}"
     );
-    let c = sdr_from_absolute([0.0203, 0.0203, 0.0203], 203.0);
+    let c = sdr_from_absolute([0.0203, 0.0203, 0.0203]);
     assert!(c.iter().all(|&v| close(v, 1.0, 1e-4)), "{c:?}");
 }
 

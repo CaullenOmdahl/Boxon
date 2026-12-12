@@ -1101,10 +1101,6 @@ impl LaunchPlan {
             "BOXON_HDR_NITS".to_owned(),
             crate::config::normalize_hdr_peak_nits(cfg.hdr_peak_nits).to_string(),
         ));
-        env.push((
-            "BOXON_HDR_PAPER_WHITE".to_owned(),
-            crate::config::normalize_hdr_paper_white(cfg.hdr_paper_white_nits).to_string(),
-        ));
         let window_mode = match cfg.window_mode.trim().to_ascii_lowercase().as_str() {
             "fullscreen" => "fullscreen",
             "windowed" => "windowed",
@@ -1926,7 +1922,7 @@ mod tests {
         // Rule 10 (#217): the CLI harness (tools/run-env.sh: smoke-gate, playtest) exports the same
         // HDR settings as a PortWatch launch, so it never falls back to vkback's `auto`.
         let run_env = include_str!("../../../tools/run-env.sh");
-        for k in ["BOXON_HDR", "BOXON_HDR_NITS", "BOXON_HDR_PAPER_WHITE"] {
+        for k in ["BOXON_HDR", "BOXON_HDR_NITS"] {
             let v = env_get(&pw_plan.env, k).unwrap();
             assert!(
                 run_env.contains(&format!("export {k}=\"{v}\"\n")),
@@ -2023,24 +2019,23 @@ mod tests {
         let vrs_off_cfg = EffectiveConfig::resolve(&crate::config::GlobalConfig { vrs_mode: "off".to_owned(), ..rt_off_global.clone() }, None);
         let vrs_off_plan = LaunchPlan::build_warm_and_run_commands(&rt, Path::new("/path/to/game.exe"), None, &vrs_off_cfg);
         assert_eq!(env_get(&vrs_off_plan.env, "VKB_VRS_MODE").as_deref(), Some("off"));
-        // HDR (#217): defaults (and the locked Series profiles) run auto/1000/203; Custom passes
-        // its own normalized values; PortWatch is forced to SDR (asserted above).
+        // HDR (#217): defaults (and the locked Series profiles) run auto/1000; Custom passes its own
+        // normalized values; PortWatch is forced to SDR (asserted above). SDR white is fixed (no
+        // `BOXON_HDR_PAPER_WHITE` is exported by the launcher or the CLI harness).
+        assert!(env_get(&pw_plan.env, "BOXON_HDR_PAPER_WHITE").is_none());
+        assert!(!include_str!("../../../tools/run-env.sh").contains("BOXON_HDR_PAPER_WHITE"));
         for plan in [&rt_off_plan, &ov_plan] {
             assert_eq!(env_get(&plan.env, "BOXON_HDR").as_deref(), Some("auto"));
             assert_eq!(
                 env_get(&plan.env, "BOXON_HDR_NITS").as_deref(),
                 Some("1000")
             );
-            assert_eq!(
-                env_get(&plan.env, "BOXON_HDR_PAPER_WHITE").as_deref(),
-                Some("203")
-            );
+            assert!(env_get(&plan.env, "BOXON_HDR_PAPER_WHITE").is_none());
         }
         let hdr_custom_cfg = EffectiveConfig::resolve(
             &crate::config::GlobalConfig {
                 hdr_mode: "HDR10".to_owned(),
                 hdr_peak_nits: 1449,
-                hdr_paper_white_nits: 250,
                 ..rt_off_global.clone()
             },
             None,
@@ -2060,10 +2055,7 @@ mod tests {
             env_get(&hdr_custom_plan.env, "BOXON_HDR_NITS").as_deref(),
             Some("1400")
         );
-        assert_eq!(
-            env_get(&hdr_custom_plan.env, "BOXON_HDR_PAPER_WHITE").as_deref(),
-            Some("250")
-        );
+        assert!(env_get(&hdr_custom_plan.env, "BOXON_HDR_PAPER_WHITE").is_none());
 
         let manual_scale_global = crate::config::GlobalConfig {
             upscaler: "auto".to_owned(),

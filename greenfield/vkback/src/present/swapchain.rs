@@ -30,6 +30,8 @@ impl Presenter {
             if !scale_ok {
                 scales = Default::default();
             }
+            // #217: told to `hdr::title_query` (a title not asked yet is told SDR without it).
+            crate::hdr::set_compositor(scale_ok);
             let mut p = Presenter {
                 host,
                 parent,
@@ -198,22 +200,37 @@ impl Presenter {
             // encode PQ), the colour-space extension, and the mode / what the title was told.
             let hdr = crate::hdr::Settings::get();
             let title = crate::hdr::title_state();
-            let want_hdr10 = self.hdr_capable
+            let mut want_hdr10 = self.hdr_capable
                 && crate::hdr::want_hdr10_swapchain(hdr.mode, title, d.swapchain_colorspace);
+            // INVARIANT (#217): the HDR pipeline is made here, only for an HDR10 swapchain; if it
+            // cannot be, the presenter is SDR-only from now on (`hdr_capable`, which also stops
+            // `show` from asking for HDR10 again) and the SDR compositor is untouched.
+            if want_hdr10
+                && let Err(e) = self.ensure_hdr_pipelines()
+            {
+                log(&format!("vkback present: {e}; HDR10 is not used, frames stay on the SDR compositor"));
+                self.hdr_capable = false;
+                crate::hdr::set_compositor(false);
+                want_hdr10 = false;
+            }
             self.want_hdr10 = want_hdr10;
-            let f =
-                crate::hdr::pick_surface_format(&formats, want_hdr10).ok_or("no surface format")?;
+            // HDR10 only in a format the device can blit into (and with an intermediate it can write),
+            // from its format properties (INVARIANT (#217), `hdr::hdr10_path_format`).
+            let f = crate::hdr::pick_surface_format(&formats, want_hdr10, &|fmt| {
+                d.instance.get_physical_device_format_properties(d.phys, fmt)
+            })
+            .ok_or("no surface format")?;
             let hdr10 = f.color_space == vk::ColorSpaceKHR::HDR10_ST2084_EXT;
             if want_hdr10 || title == crate::hdr::TitleHdr::Hdr10 {
                 log(&format!(
-                    "vkback present: dynamic range {}: swapchain {:?} {:?} (mode {}, title {:?}, peak {} nits, paper white {} nits){}",
+                    "vkback present: dynamic range {}: swapchain {:?} {:?} (mode {}, title {:?}, peak {} nits, SDR white {} nits){}",
                     if hdr10 { "HDR10" } else { "SDR" },
                     f.format,
                     f.color_space,
                     hdr.mode.as_str(),
                     title,
                     hdr.peak_nits,
-                    hdr.paper_white_nits,
+                    crate::hdr::SDR_REFERENCE_WHITE_NITS,
                     if !hdr10 && title == crate::hdr::TitleHdr::Hdr10 {
                         "; the title renders HDR10 but no HDR10 swapchain was made: its frames are converted to SDR"
                     } else {
@@ -275,7 +292,7 @@ impl Presenter {
             // The device is idle (above): no present uses the old draw's views.
             self.blend = None;
             let pq_white = if hdr10 {
-                hdr.paper_white_nits / crate::hdr::PQ_MAX_NITS
+                crate::hdr::SDR_REFERENCE_WHITE_NITS / crate::hdr::PQ_MAX_NITS
             } else {
                 0.0
             };
@@ -305,6 +322,18 @@ impl Presenter {
                 }
             }
         }
+    }
+
+    /// Makes the HDR (PQ) compositor pipeline of every present slot (#217; `scale::Scale::ensure_hdr`),
+    /// only when an HDR10 swapchain is about to be made. The first failure is returned.
+    fn ensure_hdr_pipelines(&mut self) -> Result<(), String> {
+        for slot in &mut self.slots.slots {
+            match slot.scale.as_mut() {
+                Some(sc) => sc.ensure_hdr()?,
+                None => return Err("present scale: no compositor".to_owned()),
+            }
+        }
+        Ok(())
     }
 
     /// The held copy goes (the device is idle: no present reads it).

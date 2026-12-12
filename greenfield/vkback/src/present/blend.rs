@@ -10,7 +10,7 @@ mod spv {
 }
 
 /// The push constants of blend.vert/blend.frag: `rect` (NDC), the panel's address, its origin in
-/// the image and its width in pixels; `pq_white` > 0 on an HDR10 swapchain (#217: paper white / 10000
+/// the image and its width in pixels; `pq_white` > 0 on an HDR10 swapchain (#217: `hdr::SDR_REFERENCE_WHITE_NITS` / 10000
 /// nits, the panel is written as PQ at paper white).
 #[repr(C)]
 #[derive(Clone, Copy)]

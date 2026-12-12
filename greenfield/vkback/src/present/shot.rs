@@ -126,13 +126,13 @@ pub(super) struct Src {
 }
 
 /// A copy recorded in a present submission: `w` x `h` texels of 4 bytes (BGRA when `bgra`; PQ 10-bit
-/// when `pq` is set: (red in the high bits, i.e. `A2R10G10B10`; paper white nits), #217) in `buf`.
+/// when `pq` is set: `Some(red in the high bits, i.e. `A2R10G10B10`)`, #217) in `buf`.
 pub(super) struct Taken {
     pub buf: Option<Arc<ReadBuf>>,
     pub w: u32,
     pub h: u32,
     pub bgra: bool,
-    pub pq: Option<(bool, f32)>,
+    pub pq: Option<bool>,
     pub outs: Vec<Out>,
     pub src: Option<Src>,
     /// The `.req` path (removed after the request's last image).
@@ -311,7 +311,7 @@ fn convert(rx: Receiver<Taken>, tx: SyncSender<File>) {
             // presenter records nothing into the buffer while `busy`.
             let px = unsafe { std::slice::from_raw_parts(b.buf.ptr, n * 4) };
             let rgb = match t.pq {
-                Some((red_high, paper_white)) => pq_to_rgb(px, red_high, paper_white),
+                Some(red_high) => pq_to_rgb(px, red_high),
                 None => to_rgb(px, t.bgra),
             };
             b.busy.store(false, Release);
@@ -362,9 +362,9 @@ fn convert(rx: Receiver<Taken>, tx: SyncSender<File>) {
 }
 
 /// HDR10 swapchain texels (`A2B10G10R10`, or `A2R10G10B10` when `red_high`) holding PQ BT.2020 code
-/// values to packed sRGB RGB8: decoded to nits, to BT.709 relative to `paper_white` nits, clipped
+/// values to packed sRGB RGB8: decoded to nits, to BT.709 relative to `SDR_REFERENCE_WHITE_NITS`, clipped
 /// as the compositor does for an SDR swapchain (`compose::sdr_from_absolute`), sRGB-encoded (#217).
-pub(super) fn pq_to_rgb(px: &[u8], red_high: bool, paper_white: f32) -> Vec<u8> {
+pub(super) fn pq_to_rgb(px: &[u8], red_high: bool) -> Vec<u8> {
     let lut: Vec<f32> = (0..1024)
         .map(|c| crate::hdr::pq::eotf(c as f32 / 1023.0))
         .collect();
@@ -390,7 +390,7 @@ pub(super) fn pq_to_rgb(px: &[u8], red_high: bool, paper_white: f32) -> Vec<u8> 
         } else {
             [lo, mid, hi]
         };
-        let s = super::compose::sdr_from_absolute(c, paper_white);
+        let s = super::compose::sdr_from_absolute(c);
         rgb.extend_from_slice(&s.map(enc));
     }
     rgb
@@ -491,7 +491,7 @@ mod tests {
             pack(code(4000.0), code(4000.0), code(4000.0)),
         ]
         .concat();
-        let rgb = pq_to_rgb(&px, false, 203.0);
+        let rgb = pq_to_rgb(&px, false);
         assert!(
             rgb[..3].iter().all(|&v| v >= 253),
             "paper white is white: {:?}",
@@ -500,7 +500,7 @@ mod tests {
         assert_eq!(&rgb[3..6], &[0, 0, 0]);
         // A2B10G10R10: red in the low bits -> a red-dominant pixel; A2R10G10B10 swaps it to blue.
         assert!(rgb[6] > rgb[7] && rgb[6] > rgb[8], "{:?}", &rgb[6..9]);
-        let swapped = pq_to_rgb(&px, true, 203.0);
+        let swapped = pq_to_rgb(&px, true);
         assert!(swapped[8] > swapped[6], "{:?}", &swapped[6..9]);
         assert!(rgb[9..12].iter().all(|&v| v == 255), "{:?}", &rgb[9..12]);
     }
