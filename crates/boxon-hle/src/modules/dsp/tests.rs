@@ -7,6 +7,8 @@ use std::cell::Cell;
 
 use super::conv::{Convolver, Ir, IrLayout};
 use super::fft::{RealFft, pack};
+use std::time::{Duration, Instant};
+
 use super::*;
 
 // --- Allocation counting (steady-state zero-allocation proof) -------------
@@ -745,6 +747,9 @@ fn steady_state_blocks_allocate_nothing() {
     let (_, fwd) = conn.activate(&desc(2, 0, 0x800, 1, &[])).unwrap();
     let x = noise(2 * n, 2);
     let mut out = vec![0.0; 2 * n];
+    // The one-time over-budget guard line (the unoptimised test build is slower than the
+    // budget) may allocate once; it is a diagnostic, so log it before counting.
+    probe::log_guard("XDspSubmitCommand over budget", "test", "pre-logged");
     let count = allocations(|| {
         for _ in 0..8 {
             submit(conv, [1.0, 1.0], Some(&x), Some(&mut out));
@@ -776,4 +781,134 @@ fn settings_parse_mode_and_layout() {
         Settings::parse(None, Some("spectrum")).layout,
         IrLayout::Spectrum
     );
+}
+
+// --- Cost at realistic sizes ---------------------------------------------------
+
+/// Whether the timing bounds below are the release ones (`cargo test --release`,
+/// what `boxon-release.exe` runs) or the unoptimised test build's, `~30x` slower.
+const SLACK: u32 = if cfg!(debug_assertions) { 40 } else { 1 };
+
+/// A spectrum-layout IR of `secs` seconds per channel at `48 kHz`.
+fn realistic_ir(n: usize, secs: usize, channels: usize) -> Vec<f32> {
+    let taps = secs * 48_000;
+    let noise = noise(taps * channels, 7);
+    let per: Vec<&[f32]> = noise.chunks(taps).collect();
+    ir_floats(&per, n, IrLayout::Spectrum)
+}
+
+/// The best of `reps` runs: the cost without a scheduler hiccup.
+fn best_of(reps: u32, mut f: impl FnMut()) -> Duration {
+    (0..reps)
+        .map(|_| {
+            let t = Instant::now();
+            f();
+            t.elapsed()
+        })
+        .min()
+        .unwrap()
+}
+
+#[test]
+fn activation_cost_is_linear_in_the_ir_and_inside_its_budget() {
+    // U27: the live log's `ir_ms = 1514..2026` is the IR's length, and activation of such
+    // an IR (scan + partition decode + every buffer) stays inside `ACTIVATION_BUDGET`.
+    for (frames, secs) in [(1024u32, 2usize), (512, 2), (1024, 4)] {
+        let floats = realistic_ir(frames as usize, secs, 2);
+        let conn = Conn::new(Mode::On, 8);
+        let d = desc(1, 2, frames, 2, &floats);
+        // The first activation of a descriptor is the cold one: it also runs the one-time
+        // layout probe (`probe::summarize`) and first-touches every buffer.
+        let activate = || {
+            let t = Instant::now();
+            let (_, stream) = conn.activate(&d).unwrap();
+            let took = t.elapsed();
+            assert_eq!(XDspDeactivate(stream), S_OK);
+            took
+        };
+        let first = activate();
+        let warm = best_of(5, || {
+            activate();
+        });
+        eprintln!(
+            "activate N={frames} {secs}s stereo ({} floats): first {first:?}, warm {warm:?}",
+            floats.len()
+        );
+        for (what, took) in [("first", first), ("warm", warm)] {
+            assert!(
+                took <= ACTIVATION_BUDGET * SLACK,
+                "{what} activation of N={frames} {secs}s stereo took {took:?}"
+            );
+        }
+    }
+    // Linear, not quadratic: four times the IR costs about four times (an `O(P^2)` decode
+    // would cost sixteen); the bound is machine independent.
+    let cost = |secs| {
+        let floats = realistic_ir(1024, secs, 2);
+        let fft = RealFft::new(2048);
+        best_of(5, || {
+            Ir::decode(&fft, IrLayout::Spectrum, &floats, 2).unwrap();
+        })
+    };
+    let (short, long) = (cost(2), cost(8));
+    eprintln!("decode 2 s {short:?}, 8 s {long:?}");
+    assert!(
+        long < short * 8,
+        "decode is not linear: 2 s {short:?}, 8 s {long:?}"
+    );
+}
+
+#[test]
+fn a_block_of_a_long_reverb_stays_inside_the_command_budget() {
+    for (frames, secs) in [(1024u32, 2usize), (512, 2), (1024, 4)] {
+        let floats = realistic_ir(frames as usize, secs, 2);
+        let conn = Conn::new(Mode::On, 8);
+        let (status, stream) = conn.activate(&desc(1, 2, frames, 2, &floats)).unwrap();
+        let x = noise(frames as usize * 2, 3);
+        let mut y = vec![0.0; frames as usize * 2];
+        let blocks = 100;
+        let total = best_of(3, || {
+            for _ in 0..blocks {
+                submit(stream, [1.0, 1.0], Some(&x), Some(&mut y));
+            }
+        });
+        let per_block = total / blocks;
+        eprintln!("block N={frames} {secs}s stereo: {per_block:?}");
+        assert!(
+            per_block <= COMMAND_BUDGET * SLACK,
+            "N={frames} {secs}s block took {per_block:?}"
+        );
+        assert_eq!(
+            status_words(status).0,
+            status_words(status).1,
+            "completed inline"
+        );
+        assert_eq!(XDspDeactivate(stream), S_OK);
+    }
+}
+
+#[test]
+fn command_stats_count_over_budget_commands_and_log_at_powers_of_two() {
+    let budget = Duration::from_millis(1);
+    let mut stats = CommandStats::default();
+    assert!(!stats.record(Duration::from_micros(200), budget));
+    assert!(stats.record(Duration::from_millis(3), budget));
+    assert!(
+        !stats.record(budget, budget),
+        "exactly the budget is inside it"
+    );
+    assert_eq!(
+        (stats.commands, stats.over_budget, stats.max),
+        (3, 1, Duration::from_millis(3))
+    );
+    assert_eq!(stats.mean_us(), (200 + 3000 + 1000) / 3);
+    let mut logged = Vec::new();
+    for _ in 3..1000 {
+        stats.record(Duration::ZERO, budget);
+        if stats.due() {
+            logged.push(stats.commands);
+        }
+    }
+    assert_eq!(logged, [64, 128, 256, 512]);
+    assert_eq!(CommandStats::default().mean_us(), 0);
 }
