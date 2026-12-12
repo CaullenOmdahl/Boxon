@@ -766,7 +766,7 @@ pub(crate) mod tests {
                 }),
                 abi::op::EFFECT => with::<abi::Effect>(args, |e| {
                     if self.refuse_effects {
-                        return abi::ST_OK + 9;
+                        return abi::ST_REFUSED;
                     }
                     lock(&self.got).push(Got::Effect(e.id, e.bytes().unwrap().to_vec()));
                     abi::ST_OK
@@ -844,7 +844,12 @@ pub(crate) mod tests {
         }
         .leak();
         let err = hello(newer).unwrap_err();
-        assert!(err.contains("input ABI 2 but this build speaks 1"), "{err}");
+        let want = format!(
+            "input ABI {} but this build speaks {}",
+            abi::ABI_VERSION + 1,
+            abi::ABI_VERSION
+        );
+        assert!(err.contains(&want), "{err}");
 
         let detail = init(lib, "line\n").unwrap();
         assert!(

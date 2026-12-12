@@ -35,8 +35,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 
 use input_abi::{
     ABI_VERSION, Bare, Effect, Header, Hello, Init, MAGIC, Output, Poll, ST_BAD_ARGS, ST_BUSY,
-    ST_NO_SDL, ST_NOT_READY, ST_OK, ST_PANIC, ST_SDL_FAILED, ST_VERSION, STATUS_INVALID_PARAMETER,
-    STATUS_REVISION_MISMATCH, STATUS_SUCCESS, Wire, get_str, op, put_str,
+    ST_NO_SDL, ST_NOT_READY, ST_OK, ST_PANIC, ST_REFUSED, ST_SDL_FAILED, ST_VERSION,
+    STATUS_INVALID_PARAMETER, STATUS_REVISION_MISMATCH, STATUS_SUCCESS, Wire, get_str, op, put_str,
 };
 
 use crate::core::Core;
@@ -174,8 +174,12 @@ unsafe fn dispatch_checked<S: Sdl>(
                     return ST_BAD_ARGS;
                 };
                 match &mut *lock(state) {
+                    // INVARIANT (#296): a packet SDL refuses (no HIDAPI driver for the pad) is
+                    // reported, so the PE side falls back to rumble and LED (`sdl_pads::UnixSink`)
+                    // instead of a DualSense that plays nothing.
                     State::Running(core) => match core.effect(effect.id, bytes) {
-                        Ok(_) => ST_OK,
+                        Ok(true) => ST_OK,
+                        Ok(false) => ST_REFUSED,
                         Err(status) => status,
                     },
                     _ => ST_NOT_READY,
@@ -399,6 +403,17 @@ mod tests {
         effect.len = 999;
         call(&state, op::EFFECT, &mut effect);
         assert_eq!(effect.header.status, ST_BAD_ARGS);
+        // SDL without its HIDAPI driver for the pad refuses effect packets: the PE side is
+        // told, so it falls back to rumble and LED.
+        if let State::Running(core) = &mut *lock(&state) {
+            core.sdl_mut().refuse_effects = true;
+        }
+        let mut refused = Effect::new(9, &PS5_RELEASE_EFFECT).unwrap();
+        assert_eq!(call(&state, op::EFFECT, &mut refused), STATUS_SUCCESS);
+        assert_eq!(refused.header.status, ST_REFUSED);
+        if let State::Running(core) = &mut *lock(&state) {
+            core.sdl_mut().refuse_effects = false;
+        }
 
         let mut quiet = Bare::new();
         assert_eq!(call(&state, op::QUIET, &mut quiet), STATUS_SUCCESS);

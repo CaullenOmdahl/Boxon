@@ -324,6 +324,8 @@ pub(crate) mod fake {
         pub init_error: Option<String>,
         /// Mapping lines SDL refuses (contain this text).
         pub bad_mapping: Option<String>,
+        /// `SDL_SendGamepadEffect` fails (a pad read without SDL's HIDAPI driver).
+        pub refuse_effects: bool,
     }
 
     impl FakeSdl {
@@ -385,7 +387,7 @@ pub(crate) mod fake {
         }
         fn send_effect(&mut self, id: u32, data: &[u8]) -> bool {
             self.log.push(Call::Effect(id, data.to_vec()));
-            true
+            !self.refuse_effects
         }
         fn quit(&mut self) {
             self.log.push(Call::Quit);

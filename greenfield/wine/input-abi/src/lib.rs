@@ -22,8 +22,9 @@
 //!
 //! Threading: values only.
 
-/// Bumped on any change to a struct, an op or a constant's meaning.
-pub const ABI_VERSION: u32 = 1;
+/// Bumped on any change to a struct, an op or a constant's meaning (2: [`op::EFFECT`] reports
+/// [`ST_REFUSED`] when SDL refuses the packet).
+pub const ABI_VERSION: u32 = 2;
 /// `BXIN`, little endian.
 pub const MAGIC: u32 = u32::from_le_bytes(*b"BXIN");
 
@@ -81,6 +82,9 @@ pub const ST_BAD_ARGS: i32 = 6;
 pub const ST_BUSY: i32 = 7;
 /// The library panicked inside the call; the call did nothing.
 pub const ST_PANIC: i32 = 8;
+/// SDL refused the call: [`op::EFFECT`] on a pad SDL reads without its HIDAPI driver (no hidraw
+/// access), which takes no effect packets. The PE side falls back to [`op::OUTPUT`].
+pub const ST_REFUSED: i32 = 9;
 
 /// `SDL_GamepadButton` values: bit `1 << n` of [`PadRecord::buttons`].
 pub mod button {
