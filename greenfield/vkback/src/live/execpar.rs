@@ -31,6 +31,10 @@ use umem::switches::{Kind as SwKind, Switch};
 pub static LIST_THREADS: Switch = Switch::new("VKB_LIST_THREADS", SwKind::Num, 4);
 const MAX_LIST_THREADS: usize = 8;
 
+/// Runtime A/B switch (`<shot>.toggle`, `#269`): `0` re-derives every slot's Stage 1 verdict for every
+/// list of an `Execute` batch instead of reusing the pure-hit verdicts (`execmemo.rs`, `O44`).
+pub static STAGE1_MEMO: Switch = Switch::new("VKB_STAGE1_MEMO", SwKind::Flag, 1);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct SyncCarry {
     pub since: (vk::PipelineStageFlags2, vk::AccessFlags2),
@@ -136,6 +140,7 @@ impl ListOut {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SlotPre {
     Unchecked,
     Impure,
@@ -176,73 +181,18 @@ fn be_idx_hit_for_stage1(be: &crate::VulkanBackend, idx: u32) -> Stage1Hit {
     Some((None, tb))
 }
 
-pub(super) fn precheck_one_list_slots(
+/// Stage 1 slot precheck of one list over the live backend (`execmemo::precheck_with`, memoized
+/// per batch by `VKB_STAGE1_MEMO`, `O44`).
+fn precheck_one_list_slots(
     snap: &SlotScanSnap<'_>,
     cl: &ClosedList,
     exact_slots: &mut Vec<(u32, u32, crate::exact::Key, u64)>,
     texback_ids: &mut Vec<u64>,
     tb_base: usize,
+    memo: &mut Stage1Memo,
 ) -> SlotPre {
-    if cl.par_fb != 0 {
-        return SlotPre::Unchecked;
-    }
-    if cl.has_deduped_slot {
-        return SlotPre::HasMissOrSlow;
-    }
-    let slots = cl.dedup_slots.as_slice();
-    if slots.is_empty() {
-        return SlotPre::AllHits;
-    }
-    let (fstart, fbytes, fslice) = (snap.fast_start, snap.fast_bytes, snap.fast);
-    let sn = slots.len();
-    let mut has_exact = false;
-    for i in 0..sn {
-        if i + 12 < sn {
-            let na = unsafe { slots.get_unchecked(i + 12).addr };
-            let noff = na.wrapping_sub(fstart);
-            if noff < fbytes {
-                #[cfg(target_arch = "x86_64")]
-                unsafe {
-                    std::arch::x86_64::_mm_prefetch(
-                        fslice.as_ptr().add((noff >> 5) as usize).cast(),
-                        std::arch::x86_64::_MM_HINT_T0,
-                    );
-                }
-            }
-        }
-        let r = unsafe { slots.get_unchecked(i) };
-        let off = r.addr.wrapping_sub(fstart);
-        if off < fbytes && (off & 31) == 0 {
-            let sidx = (off >> 5) as u32;
-            let e = unsafe { *fslice.get_unchecked(sidx as usize) };
-            if e.set && e.val == super::slots::cache_words_for(r.words) {
-                match be_idx_hit_for_stage1(snap.be, sidx) {
-                    Some((ex, tb)) => {
-                        if ex.is_some() { has_exact = true; }
-                        if let Some(id) = tb && !texback_ids[tb_base..].contains(&id) { texback_ids.push(id); }
-                    }
-                    None => return SlotPre::Impure,
-                }
-                continue;
-            }
-        }
-        exact_slots.clear();
-        texback_ids.truncate(tb_base);
-        return SlotPre::HasMissOrSlow;
-    }
-    if !has_exact {
-        return SlotPre::AllHits;
-    }
-    let calls = cl.calls.as_slice();
-    for &cidx in &cl.slot_calls {
-        for r in cl.slots(&calls[cidx as usize]) {
-            let sidx = ((r.addr - fstart) >> 5) as u32;
-            if let Some((Some((key, koff)), _)) = be_idx_hit_for_stage1(snap.be, sidx) {
-                exact_slots.push((cidx, sidx, key, koff));
-            }
-        }
-    }
-    SlotPre::AllHits
+    let view = (snap.fast_start, snap.fast_bytes, snap.fast);
+    precheck_with(view, |idx| be_idx_hit_for_stage1(snap.be, idx), cl, exact_slots, texback_ids, tb_base, memo)
 }
 
 impl Default for SyncCarry {
@@ -339,6 +289,10 @@ pub(super) fn target_fmt(images: &HashMap<u64, crate::Img>, t: &TargetRef) -> vk
 unsafe impl Sync for BackendSnap<'_> {}
 
 
+#[path = "execmemo.rs"]
+mod memo;
+use memo::*;
+
 #[path = "execpool.rs"]
 mod pool;
 use pool::*;
@@ -396,6 +350,13 @@ impl Live {
             && !self.be.sync.conflict
             && self.be.pipes.scratch.is_some()
             && !debug_env_active()
+    }
+
+    /// What a Stage 1 memo verdict also depends on beyond the writers that bump the epoch themselves:
+    /// objects made while preparing (`create_object` registers heaps/resources) and the slot count.
+    #[inline]
+    fn stage1_memo_stamp(&self) -> (usize, u32) {
+        (self.created.len(), self.be.slot_cap())
     }
 
     #[inline]
@@ -561,11 +522,14 @@ impl Live {
         slabs.exact_slots.clear();
         slabs.miss_calls.clear();
         let tb_base = slabs.texback_ids.len();
+        slabs.memo.sync(self.stage1_memo_stamp());
+        let t_pre = crate::tick::Tick::now();
         let slot_pre = {
             let (fast_start, fast_bytes, fast) = self.slot_cache.fast_view();
             let snap = SlotScanSnap { fast_start, fast_bytes, fast, be: &self.be };
-            precheck_one_list_slots(&snap, cl, &mut slabs.exact_slots, &mut slabs.texback_ids, tb_base)
+            precheck_one_list_slots(&snap, cl, &mut slabs.exact_slots, &mut slabs.texback_ids, tb_base, &mut slabs.memo)
         };
+        slabs.memo.precheck += t_pre.elapsed();
         match slot_pre {
             SlotPre::Impure => {
                 self.be.pf_count("execpar: fb: slots (precheck, count only)");
@@ -809,6 +773,9 @@ impl Live {
                 }
             }
             self.ev_counts[6] += total_slots - accounted;
+            // INVARIANT (#269): `slot_read_one` wrote the slot cache and hook tables, so no Stage 1
+            // verdict stored before it may serve a later list of this batch.
+            slabs.memo.invalidate();
             self.be.desc.exact.clear_due();
             for id in self.be.texback.take_written() {
                 if !slabs.texback_ids[tb_base..].contains(&id) { slabs.texback_ids.push(id); }

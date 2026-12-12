@@ -34,7 +34,7 @@ mod slots;
 mod storestart;
 mod present;
 mod queuehook;
-pub use execpar::LIST_THREADS;
+pub use execpar::{LIST_THREADS, STAGE1_MEMO};
 pub use liststage::{Decoded, Decoder};
 use liststage::{ClosedList, Item, SyncStep};
 

@@ -88,6 +88,8 @@ pub(super) struct Stage1Slabs {
     pub(super) texback_ids: Vec<u64>,
     pub(super) exact_slots: Vec<(u32, u32, crate::exact::Key, u64)>,
     pub(super) miss_calls: Vec<u32>,
+    /// Per-batch Stage 1 slot verdict memo (`execmemo.rs`, `VKB_STAGE1_MEMO`, `O44`).
+    pub(super) memo: Stage1Memo,
 }
 
 impl Stage1Slabs {

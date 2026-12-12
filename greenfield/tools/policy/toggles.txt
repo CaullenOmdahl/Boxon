@@ -62,6 +62,7 @@ VKB_DEBUG_LABELS       debug  1 = emit VK_EXT_debug_utils pass/clamp/RTAS comman
 VKB_MSDEBUG            debug  mesh shader debug
 VKB_NO_PIPELINE_CACHE  debug
 VKB_PEEK               debug
+VKB_STAGE1_MEMO        ab     runtime  0 = re-derive every slot's Stage 1 verdict for every list of an Execute batch instead of memoizing pure hits per batch (#269, live/execmemo.rs, O44); removed when the live A/B decides
 VKB_LIST_THREADS       tune runtime   threads that translate closed command lists into tapes at Execute; 1 = serial on the renderer (live/execpar.rs)
 VKB_REC_THREADS        tune runtime   threads that record taped lists into Vulkan; 1 = every command on the renderer (tape.rs)
 VKB_PIPE_THREADS       tune   pipeline workers during play (default 3; all cores but two while waiting or warming, pipejob.rs)
