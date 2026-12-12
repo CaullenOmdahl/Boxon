@@ -1,17 +1,36 @@
 //! Tier-aware `streaming_budget_mb = auto` policy (#272): what the setting means for a card of a
 //! given size, as a pure function of the setting and the device's VRAM heap, so every tier is
-//! testable offline.
+//! testable offline (including the heap layouts of ReBAR, non-ReBAR and UMA devices, built as
+//! `vk::PhysicalDeviceMemoryProperties` and read through the same `umem::gpusel` code the live
+//! device uses).
 //!
 //! Ownership / dataflow:
 //! - `config_overlay` stores the setting as one `u32` (`0` = `auto`, else MiB) and uses [`parse_mb`]
 //!   for the text form, so `auto`, `AUTO` and `0` are the same setting.
-//! - `residency` builds a [`VramInfo`] from the cached `umem::Budget` (the real heap, read from
-//!   `VK_EXT_memory_budget` when present) and calls [`resolve`] in `over_line` (the cap on streamed
-//!   texture bytes) and in `let_go_idle` (the pool floor of the idle soft cap).
+//! - `residency` builds a [`VramInfo`] from the cached `umem::Memory::local_heap_budget` (the
+//!   largest `DEVICE_LOCAL` heap, `umem::gpusel::largest_device_local_heap`, with its
+//!   `VK_EXT_memory_budget` budget when present) and calls [`resolve`] in `over_line` (the cap on
+//!   streamed texture bytes) and in `let_go_idle` (the pool floor of the idle soft cap); the first
+//!   resolution (and each setting change) writes one `vk.log` line, [`report_line`].
+//!
+//! Which heap (INVARIANT, #272): the largest `DEVICE_LOCAL` heap, the rule `umem::gpusel` already
+//! uses for `vram_limit` and the GPU report. Not `umem::Kind::Vram`'s heap: that is the first
+//! `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` type, which without resizable BAR (RADV, the NVIDIA
+//! driver) sits on a separate ~256 MiB BAR heap, so `auto` would tier every non-ReBAR card as a
+//! 256 MiB card. Streamed textures are arena images in the first plain `DEVICE_LOCAL` type
+//! (`Dev::find_mem`), i.e. in that large heap, so both the floor and the no-extension cap are sized
+//! from it, and `residency::apply_streaming_budget` bounds the cap by it too. The physical line
+//! (`compute_over_line`), `vram_high_pressure` and `vram_has_safety_floor` keep reading
+//! `Kind::Vram`'s heap (unchanged by #272; on a non-ReBAR card that is the BAR heap, an open
+//! question in `docs/wiki/unknowns.md` `U-TBD(#272)`). On a UMA / integrated device the largest
+//! device-local heap is the carve-out or shared system RAM; the floor never exceeds
+//! [`SOFT_CAP_CEILING`] and from [`HIGH_TIER_LIMIT`] up `auto` equals the legacy behaviour, so a
+//! large shared heap cannot produce an absurd floor or cap.
 //! - Called from `vkback-live` (present sweep) and the descriptor shards (`over_line`); the
 //!   functions here are pure and take no locks.
 //!
-//! What `auto` does, by tier (`V` = `heap_budget` with the extension, `heap_size` without it):
+//! What `auto` does, by tier (`V` = the largest `DEVICE_LOCAL` heap's `heap_budget` with the
+//! extension, its `heap_size` without it):
 //! - **Pool floor** (lower bound of the idle streamed-texture soft cap, `residency::
 //!   arena_streamed_cap_bytes_for`): `min(1800 MiB, V/2)` below `6200 MiB`, `min(2048 MiB, V/2)`
 //!   at or above, never below today's `512 MiB`. `2048 MiB` is today's soft-cap ceiling, so the
@@ -74,10 +93,11 @@ pub fn parse_mb(v: &str) -> Option<u32> {
     }
 }
 
-/// The device-local heap as the policy sees it (built from `umem::Budget`; constructible in tests).
+/// The device's largest `DEVICE_LOCAL` heap as the policy sees it (built from the `umem::Budget`
+/// of `umem::Memory::local_heap_budget`; constructible in tests).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VramInfo {
-    /// `VkMemoryHeap::size` of the device-local heap.
+    /// `VkMemoryHeap::size` of the largest device-local heap.
     pub heap_size: u64,
     /// `VK_EXT_memory_budget` budget, or `heap_size` when the extension is absent.
     pub heap_budget: u64,
@@ -140,6 +160,48 @@ pub fn auto_pool_floor(v: u64) -> u64 {
         SOFT_CAP_CEILING
     };
     tier.min(v / 2).max(LEGACY_POOL_FLOOR)
+}
+
+/// The `auto` tier `v` bytes of VRAM fall in: `none` (device reported nothing), `small` (below
+/// [`SMALL_TIER_LIMIT`]), `mid` (below [`HIGH_TIER_LIMIT`]), `high`. For the `vk.log` line.
+pub fn tier_name(v: u64) -> &'static str {
+    match v {
+        0 => "none",
+        v if v < SMALL_TIER_LIMIT => "small",
+        v if v < HIGH_TIER_LIMIT => "mid",
+        _ => "high",
+    }
+}
+
+/// The one `vk.log` line saying what the setting resolved to (review r272 #7): the setting, the
+/// heap it was resolved from (index, size, budget, whether `VK_EXT_memory_budget` gave the budget),
+/// the tier, the pool floor and the cap, and the size of the physical line's heap (`Kind::Vram`;
+/// smaller than the resolved heap on a card without resizable BAR), so a live run can attribute
+/// residency behaviour to the resolution.
+pub fn report_line(
+    setting: Setting,
+    heap: Option<u32>,
+    vram: VramInfo,
+    line_heap_size: u64,
+    r: Resolved,
+) -> String {
+    let what = match setting {
+        Setting::Auto => format!("auto, tier {}", tier_name(vram.effective())),
+        Setting::Mb(mb) => format!("explicit {mb} MiB"),
+    };
+    let heap = heap.map_or_else(|| "none".to_owned(), |h| h.to_string());
+    let cap = match r.cap_bytes {
+        0 => "none".to_owned(),
+        c => format!("{} MiB", c / MIB),
+    };
+    format!(
+        "vkback streaming budget: {what}; floor {} MiB, cap {cap}; from device-local heap {heap} ({} MiB, budget {} MiB, VK_EXT_memory_budget {}); physical-line heap {} MiB",
+        r.pool_floor_bytes / MIB,
+        vram.heap_size / MIB,
+        vram.effective() / MIB,
+        if vram.budget_ext { "yes" } else { "no" },
+        line_heap_size / MIB,
+    )
 }
 
 /// Resolves `setting` for `vram`. Pure.
@@ -383,6 +445,348 @@ mod tests {
             },
         );
         assert_eq!(r.pool_floor_bytes, SMALL_TIER_FLOOR);
+    }
+
+    /// Injected heap layouts (#272, review r272 #3): built as `vk::PhysicalDeviceMemoryProperties`
+    /// and read through `umem::gpusel::local_heap_budget`, the same code `Memory::local_heap_budget`
+    /// runs on the live device.
+    mod layouts {
+        use super::super::*;
+        use ash::vk;
+
+        const GIB: u64 = 1024 * MIB;
+        const HOST: u64 = 32 * GIB;
+        const BAR: u64 = 256 * MIB;
+        const DL: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+        const HV: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::HOST_VISIBLE;
+        const HC: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::HOST_COHERENT;
+        const CA: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::HOST_CACHED;
+        const NONE: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::empty();
+
+        /// `heaps`: (size, device-local); `types`: (flags, heap index).
+        fn props(
+            heaps: &[(u64, bool)],
+            types: &[(vk::MemoryPropertyFlags, u32)],
+        ) -> vk::PhysicalDeviceMemoryProperties {
+            let mut mp = vk::PhysicalDeviceMemoryProperties {
+                memory_heap_count: heaps.len() as u32,
+                memory_type_count: types.len() as u32,
+                ..Default::default()
+            };
+            for (i, &(size, local)) in heaps.iter().enumerate() {
+                mp.memory_heaps[i] = vk::MemoryHeap {
+                    size,
+                    flags: if local {
+                        vk::MemoryHeapFlags::DEVICE_LOCAL
+                    } else {
+                        vk::MemoryHeapFlags::empty()
+                    },
+                };
+            }
+            for (i, &(property_flags, heap_index)) in types.iter().enumerate() {
+                mp.memory_types[i] = vk::MemoryType {
+                    property_flags,
+                    heap_index,
+                };
+            }
+            mp
+        }
+
+        /// One resizable-BAR heap: all of VRAM is device-local and host-visible.
+        fn rebar(v: u64) -> vk::PhysicalDeviceMemoryProperties {
+            props(
+                &[(v, true), (HOST, false)],
+                &[(DL, 0), (HV | HC, 1), (DL | HV | HC, 0), (HV | HC | CA, 1)],
+            )
+        }
+        /// RADV without resizable BAR: VRAM heap 0, GTT heap 1, the 256 MiB CPU-visible heap 2.
+        fn amd_no_rebar(v: u64) -> vk::PhysicalDeviceMemoryProperties {
+            props(
+                &[(v, true), (HOST, false), (BAR, true)],
+                &[(DL, 0), (HV | HC, 1), (DL | HV | HC, 2), (HV | HC | CA, 1)],
+            )
+        }
+        /// The NVIDIA driver without resizable BAR: a typeless host type first, the BAR heap last.
+        fn nvidia_no_rebar(v: u64) -> vk::PhysicalDeviceMemoryProperties {
+            props(
+                &[(v, true), (HOST, false), (BAR, true)],
+                &[
+                    (NONE, 1),
+                    (DL, 0),
+                    (DL, 0),
+                    (HV | HC, 1),
+                    (HV | HC | CA, 1),
+                    (DL | HV | HC, 2),
+                ],
+            )
+        }
+        /// Integrated / UMA: one device-local heap that is (part of) system RAM.
+        fn uma(v: u64) -> vk::PhysicalDeviceMemoryProperties {
+            props(&[(v, true)], &[(DL | HV | HC | CA, 0), (DL | HV | HC, 0)])
+        }
+
+        /// `VK_EXT_memory_budget` output: each heap's budget is `pct`% of its size, usage 1/8.
+        fn budget(
+            mp: &vk::PhysicalDeviceMemoryProperties,
+            pct: u64,
+        ) -> vk::PhysicalDeviceMemoryBudgetPropertiesEXT<'static> {
+            let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+            for h in 0..mp.memory_heap_count as usize {
+                b.heap_budget[h] = mp.memory_heaps[h].size / 100 * pct;
+                b.heap_usage[h] = mp.memory_heaps[h].size / 8;
+            }
+            b
+        }
+
+        /// What `auto` resolves to on this layout, and the heap it read.
+        fn auto(mp: &vk::PhysicalDeviceMemoryProperties, ext: bool) -> (Option<u32>, Resolved) {
+            let bud = budget(mp, 94);
+            match umem::gpusel::local_heap_budget(mp, ext.then_some(&bud)) {
+                Some((h, b)) => (Some(h), resolve(Setting::Auto, b.into())),
+                None => (
+                    None,
+                    resolve(
+                        Setting::Auto,
+                        VramInfo {
+                            heap_size: 0,
+                            heap_budget: 0,
+                            budget_ext: ext,
+                        },
+                    ),
+                ),
+            }
+        }
+
+        /// The heap `umem` `Kind::Vram` reads (`device.rs`: the first `DEVICE_LOCAL | HOST_VISIBLE |
+        /// HOST_COHERENT` type without `HOST_CACHED`): what `auto` tiered from before this fix.
+        fn kind_vram_heap(mp: &vk::PhysicalDeviceMemoryProperties) -> u32 {
+            let t = (0..mp.memory_type_count as usize)
+                .find(|&i| {
+                    let f = mp.memory_types[i].property_flags;
+                    f.contains(DL | HV | HC) && !f.contains(CA)
+                })
+                .expect("a DEVICE_LOCAL | HOST_VISIBLE type");
+            mp.memory_types[t].heap_index
+        }
+
+        #[test]
+        fn auto_resolves_identically_on_rebar_and_non_rebar_cards_of_the_same_vram() {
+            for g in [4u64, 6, 8, 12, 16] {
+                let v = g * GIB;
+                for ext in [true, false] {
+                    let (h_rebar, r_rebar) = auto(&rebar(v), ext);
+                    let (h_amd, r_amd) = auto(&amd_no_rebar(v), ext);
+                    let (h_nv, r_nv) = auto(&nvidia_no_rebar(v), ext);
+                    assert_eq!(
+                        (h_rebar, h_amd, h_nv),
+                        (Some(0), Some(0), Some(0)),
+                        "{g} GiB ext={ext}: the VRAM heap"
+                    );
+                    assert_eq!(r_amd, r_rebar, "{g} GiB ext={ext}: AMD without ReBAR");
+                    assert_eq!(r_nv, r_rebar, "{g} GiB ext={ext}: NVIDIA without ReBAR");
+                }
+            }
+            // The tiers #272 targets really lift on a non-ReBAR card: 1800 MiB at 4/6 GiB, 2048 MiB at 8.
+            let floors: Vec<u64> = [4u64, 6, 8]
+                .iter()
+                .map(|g| auto(&amd_no_rebar(g * GIB), true).1.pool_floor_bytes / MIB)
+                .collect();
+            assert_eq!(floors, vec![1800, 1800, 2048]);
+        }
+
+        #[test]
+        fn the_bar_heap_kind_vram_reads_would_mis_tier_a_non_rebar_card() {
+            // Regression evidence for review r272 #3: tiering from `Kind::Vram`'s heap (the old
+            // input) sees 256 MiB on a non-ReBAR 8 GiB card: legacy floor, and a cap clamped to it.
+            for mp in [amd_no_rebar(8 * GIB), nvidia_no_rebar(8 * GIB)] {
+                let h = kind_vram_heap(&mp);
+                assert_eq!(mp.memory_heaps[h as usize].size, BAR);
+                let bar = umem::gpusel::heap_budget_of(&mp, None, h);
+                let old = resolve(Setting::Auto, bar.into());
+                assert_eq!(old.pool_floor_bytes, LEGACY_POOL_FLOOR);
+                let new = auto(&mp, false).1;
+                assert_eq!(new.pool_floor_bytes, 2048 * MIB);
+                assert!(
+                    new.cap_bytes > BAR,
+                    "the no-extension cap is sized from VRAM, not the BAR heap"
+                );
+            }
+            // On a ReBAR card the two are the same heap: nothing changes there.
+            let mp = rebar(8 * GIB);
+            assert_eq!(
+                Some(kind_vram_heap(&mp)),
+                umem::gpusel::largest_device_local_heap(&mp)
+            );
+        }
+
+        #[test]
+        fn the_extension_budget_of_the_large_heap_feeds_the_tier() {
+            // A 16 GiB non-ReBAR card whose budget other processes squeezed to 5 GiB tiers small; the
+            // BAR heap's own budget is not what is read.
+            let mp = amd_no_rebar(16 * GIB);
+            let mut bud = budget(&mp, 94);
+            bud.heap_budget[0] = 5 * GIB;
+            let (h, b) = umem::gpusel::local_heap_budget(&mp, Some(&bud)).unwrap();
+            assert_eq!(
+                (h, b.heap_size, b.heap_budget, b.heap_usage, b.budget_ext),
+                (0, 16 * GIB, 5 * GIB, 2 * GIB, true)
+            );
+            let r = resolve(Setting::Auto, b.into());
+            assert_eq!((r.pool_floor_bytes, r.cap_bytes), (SMALL_TIER_FLOOR, 0));
+            // Without the extension the budget is the heap size and usage a placeholder.
+            let (_, b) = umem::gpusel::local_heap_budget(&mp, None).unwrap();
+            assert_eq!(
+                (b.heap_budget, b.heap_usage, b.budget_ext),
+                (16 * GIB, 0, false)
+            );
+        }
+
+        #[test]
+        fn the_largest_of_several_device_local_heaps_is_used() {
+            // BAR heap listed first, then two VRAM heaps: the largest wins, wherever it sits.
+            let mp = props(
+                &[(BAR, true), (HOST, false), (4 * GIB, true), (8 * GIB, true)],
+                &[(DL | HV | HC, 0), (HV | HC, 1), (DL, 2), (DL, 3)],
+            );
+            let (h, r) = auto(&mp, false);
+            assert_eq!(h, Some(3));
+            assert_eq!(r, auto(&rebar(8 * GIB), false).1);
+            // Equal sizes: the first.
+            let tie = props(&[(6 * GIB, true), (6 * GIB, true)], &[(DL, 0), (DL, 1)]);
+            assert_eq!(umem::gpusel::largest_device_local_heap(&tie), Some(0));
+            // A host heap larger than VRAM is never picked.
+            assert_eq!(
+                umem::gpusel::largest_device_local_heap(&amd_no_rebar(4 * GIB)),
+                Some(0)
+            );
+        }
+
+        #[test]
+        fn uma_heaps_never_produce_an_absurd_floor_or_cap() {
+            // A shared-RAM heap (24 GiB of a 32 GiB laptop, or a 64 GiB workstation's APU) is the
+            // high tier: no cap, floor at the legacy soft-cap ceiling, i.e. exactly legacy behaviour.
+            for g in [16u64, 24, 48] {
+                let v = g * GIB;
+                for ext in [true, false] {
+                    let (h, r) = auto(&uma(v), ext);
+                    assert_eq!(h, Some(0));
+                    assert_eq!(r.cap_bytes, 0, "{g} GiB UMA ext={ext}");
+                    assert_eq!(
+                        r.pool_floor_bytes, SOFT_CAP_CEILING,
+                        "{g} GiB UMA ext={ext}"
+                    );
+                    assert!(
+                        r.pool_floor_bytes <= (v / 6).clamp(512 * MIB, 2048 * MIB),
+                        "never above the legacy soft cap"
+                    );
+                }
+            }
+            // Small carve-outs: the floor never exceeds half the heap, never drops below 512 MiB.
+            // (Exact values without the extension; with it the 94% budget is the input, at most these.)
+            for (v, floor) in [
+                (GIB / 2, 512 * MIB),
+                (GIB, 512 * MIB),
+                (2 * GIB, GIB),
+                (4 * GIB, 1800 * MIB),
+            ] {
+                assert_eq!(
+                    auto(&uma(v), false).1.pool_floor_bytes,
+                    floor,
+                    "{} MiB carve-out",
+                    v / MIB
+                );
+                for ext in [true, false] {
+                    let r = auto(&uma(v), ext).1;
+                    assert!(
+                        r.pool_floor_bytes <= floor && r.pool_floor_bytes >= LEGACY_POOL_FLOOR,
+                        "{} MiB ext={ext}",
+                        v / MIB
+                    );
+                    assert!(r.pool_floor_bytes <= (v / 2).max(LEGACY_POOL_FLOOR));
+                    assert!(r.cap_bytes <= v, "the cap never exceeds the heap");
+                }
+            }
+        }
+
+        #[test]
+        fn no_device_local_heap_resolves_to_legacy() {
+            let mp = props(&[(HOST, false)], &[(HV | HC, 0)]);
+            assert!(umem::gpusel::local_heap_budget(&mp, None).is_none());
+            for ext in [true, false] {
+                assert_eq!(
+                    auto(&mp, ext),
+                    (
+                        None,
+                        Resolved {
+                            cap_bytes: 0,
+                            pool_floor_bytes: LEGACY_POOL_FLOOR
+                        }
+                    )
+                );
+            }
+        }
+
+        #[test]
+        fn report_line_names_the_heap_tier_floor_and_cap() {
+            let mp = amd_no_rebar(8 * GIB);
+            let (h, b) = umem::gpusel::local_heap_budget(&mp, None).unwrap();
+            let r = resolve(Setting::Auto, b.into());
+            let line = report_line(Setting::Auto, Some(h), b.into(), BAR, r);
+            assert!(
+                line.starts_with("vkback streaming budget: auto, tier mid; floor 2048 MiB, cap "),
+                "{line}"
+            );
+            assert!(
+                line.contains(&format!("cap {} MiB", r.cap_bytes / MIB)),
+                "{line}"
+            );
+            assert!(
+                line.contains(
+                    "from device-local heap 0 (8192 MiB, budget 8192 MiB, VK_EXT_memory_budget no)"
+                ),
+                "{line}"
+            );
+            assert!(line.ends_with("physical-line heap 256 MiB"), "{line}");
+            let bud = budget(&mp, 94);
+            let (_, b) = umem::gpusel::local_heap_budget(&mp, Some(&bud)).unwrap();
+            let line = report_line(
+                Setting::Auto,
+                Some(0),
+                b.into(),
+                BAR,
+                resolve(Setting::Auto, b.into()),
+            );
+            assert!(
+                line.contains("cap none") && line.contains("VK_EXT_memory_budget yes"),
+                "{line}"
+            );
+            let line = report_line(
+                Setting::Mb(1024),
+                None,
+                VramInfo {
+                    heap_size: 0,
+                    heap_budget: 0,
+                    budget_ext: false,
+                },
+                0,
+                resolve(Setting::Mb(1024), b.into()),
+            );
+            assert!(
+                line.contains(
+                    "explicit 1024 MiB; floor 512 MiB, cap 1024 MiB; from device-local heap none"
+                ),
+                "{line}"
+            );
+            assert_eq!(
+                [
+                    tier_name(0),
+                    tier_name(4 * GIB),
+                    tier_name(8 * GIB),
+                    tier_name(16 * GIB)
+                ],
+                ["none", "small", "mid", "high"]
+            );
+        }
     }
 
     #[test]

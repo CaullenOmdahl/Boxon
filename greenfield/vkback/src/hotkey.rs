@@ -70,7 +70,8 @@ pub fn set_sink(s: Sink) {
     let _ = SINK.set(s);
 }
 
-/// One line to vk.log (the screenshot threads, present/shot.rs).
+/// One line to vk.log (the screenshot threads, present/shot.rs; the `streambudget::report_line`
+/// resolution line, residency.rs).
 pub(crate) fn log(s: &str) {
     match SINK.get() {
         Some(f) => f(s),

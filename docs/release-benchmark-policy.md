@@ -22,7 +22,7 @@ All presets run uncapped (`fps_limit = 0`) on Direct Vulkan (`vkback` + `umem`) 
 
 ### `streaming_budget_mb = auto` (#272)
 
-`auto` is the default of every non-Bare preset. It is resolved **at launch from the card's real device-local heap** (`vkback::streambudget`, the heap size, or the `VK_EXT_memory_budget` budget when the extension is present), never from a hard-coded GPU list; the launcher's own VRAM probe does not feed it. A number is an explicit override and behaves exactly as before.
+`auto` is the default of every non-Bare preset. It is resolved **at launch from the card's real VRAM heap**, the largest `DEVICE_LOCAL` heap (`umem::gpusel::largest_device_local_heap`, the same rule as the `vram_limit` clamp; `vkback::streambudget`, the heap size, or that heap's `VK_EXT_memory_budget` budget when the extension is present), never from a hard-coded GPU list and never from the ~256 MiB CPU-visible heap a card without resizable BAR also marks device-local, so a ReBAR and a non-ReBAR card of the same VRAM resolve identically; the launcher's own VRAM probe does not feed it. The first resolution writes one `vk.log` line, `vkback streaming budget: ...` (setting, tier, floor, cap, the heap read with its size/budget/extension, and the physical-line heap's size). A number is an explicit override and behaves exactly as before.
 
 | Device-local VRAM `V` | Idle-texture pool floor | Streamed-bytes cap |
 | :--- | :--- | :--- |
@@ -30,7 +30,7 @@ All presets run uncapped (`fps_limit = 0`) on Direct Vulkan (`vkback` + `umem`) 
 | `6200 MiB` up to `12 GiB` (8-10 GB cards) | `min(2048 MiB, V/2)` | the same |
 | `12 GiB` and up (reference 16 GB card) | unchanged (the legacy `V/6` soft cap is already at `2048 MiB`) | none |
 
-Never below the legacy `512 MiB` floor. The floor lifts only the idle streamed-texture soft cap (`residency::arena_streamed_cap_bytes_for`); under VRAM pressure the tightened legacy cap still evicts. See Obligation `O-TBD(#272)` in [docs/wiki/obligations.md](wiki/obligations.md) and `U-TBD(#272)` in [docs/wiki/unknowns.md](wiki/unknowns.md).
+`V/2` and the tier floors never exceed the legacy `2048 MiB` soft-cap ceiling, so an integrated GPU whose device-local heap is shared system RAM resolves to the legacy behaviour (`12 GiB` and up) and a small carve-out to at most half of it. Any streamed-bytes cap (explicit or `auto`) is bounded by that same VRAM heap, the heap streamed textures are placed in. Never below the legacy `512 MiB` floor. The floor lifts only the idle streamed-texture soft cap (`residency::arena_streamed_cap_bytes_for`); under VRAM pressure the tightened legacy cap still evicts. See Obligation `O-TBD(#272)` in [docs/wiki/obligations.md](wiki/obligations.md) and `U-TBD(#272)` in [docs/wiki/unknowns.md](wiki/unknowns.md).
 
 ## Measurement Protocol
 

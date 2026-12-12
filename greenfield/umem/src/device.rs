@@ -427,18 +427,42 @@ impl Memory {
     }
 
     fn heap_budget(&self, kind: Kind) -> Budget {
-        unsafe {
-            let h = self.heaps[kind.index()] as usize;
-            let mut bud = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let (mp, bud) = self.memory_props_and_budget();
+        crate::gpusel::heap_budget_of(
+            &mp,
+            self.has_budget.then_some(&bud),
+            self.heaps[kind.index()],
+        )
+    }
+
+    /// The device's real VRAM heap (the largest `DEVICE_LOCAL` heap, `gpusel::local_heap_budget`)
+    /// and its budget: what the `auto` streaming budget tiers from (vkback `streambudget`, #272).
+    /// `held`/`used` are `0`. `None` when the device has no device-local heap.
+    ///
+    /// INVARIANT (#272): not `budget(Kind::Vram)`. That is the heap of the first
+    /// `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` type, a ~256 MiB BAR heap on cards without
+    /// resizable BAR; on a ReBAR card both are the same heap and return the same numbers.
+    pub fn local_heap_budget(&self) -> Option<(u32, Budget)> {
+        let (mp, bud) = self.memory_props_and_budget();
+        crate::gpusel::local_heap_budget(&mp, self.has_budget.then_some(&bud))
+    }
+
+    /// One `vkGetPhysicalDeviceMemoryProperties2` (with `VK_EXT_memory_budget` chained; its output
+    /// is all zeros when the extension is not enabled, and callers then ignore it).
+    fn memory_props_and_budget(
+        &self,
+    ) -> (
+        vk::PhysicalDeviceMemoryProperties,
+        vk::PhysicalDeviceMemoryBudgetPropertiesEXT<'static>,
+    ) {
+        let mut bud = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mp = unsafe {
             let mut p2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut bud);
-            self.instance.get_physical_device_memory_properties2(self.pdev, &mut p2);
-            let size = p2.memory_properties.memory_heaps[h].size;
-            if self.has_budget {
-                Budget { heap_size: size, heap_budget: bud.heap_budget[h], heap_usage: bud.heap_usage[h], budget_ext: true, ..Default::default() }
-            } else {
-                Budget { heap_size: size, heap_budget: size, heap_usage: 0, budget_ext: false, ..Default::default() }
-            }
-        }
+            self.instance
+                .get_physical_device_memory_properties2(self.pdev, &mut p2);
+            p2.memory_properties
+        };
+        (mp, bud)
     }
 
     /// Would one more buffer object of `size` fit the policy for `kind` (accounting for
