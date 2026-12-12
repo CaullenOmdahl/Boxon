@@ -260,11 +260,23 @@ impl<S: Sdl> Core<S> {
         }
     }
 
-    /// [`Core::quiet`], then closes every pad and quits SDL.
+    /// [`Core::quiet`], then turns every pad's lightbar and player LEDs off, closes every pad
+    /// and quits SDL.
+    ///
+    /// INVARIANT (#296): the lights go off here, under the bounded `op::SHUTDOWN`, not in a
+    /// final `op::OUTPUT` from the PE side's output engine, which would wait on the library's
+    /// lock at the end of the process (`boxon-hle` `sdl_pads::Pads::shutdown`).
     pub fn shutdown(mut self) {
         self.quiet();
         for pad in std::mem::take(&mut self.pads) {
-            self.sdl.close(pad.record.id);
+            let (id, caps) = (pad.record.id, pad.record.caps);
+            if caps & CAP_RGB_LED != 0 {
+                self.sdl.set_led(id, [0; 3]);
+            }
+            if caps & CAP_PLAYER_LED != 0 {
+                self.sdl.set_player(id, -1);
+            }
+            self.sdl.close(id);
         }
         self.sdl.quit();
     }
@@ -278,6 +290,7 @@ impl<S: Sdl> Core<S> {
 #[cfg(test)]
 pub(crate) mod fake {
     use std::collections::{BTreeMap, VecDeque};
+    use std::sync::mpsc::{Receiver, Sender};
     use std::sync::{Arc, Mutex};
 
     use super::*;
@@ -326,6 +339,9 @@ pub(crate) mod fake {
         pub bad_mapping: Option<String>,
         /// `SDL_SendGamepadEffect` fails (a pad read without SDL's HIDAPI driver).
         pub refuse_effects: bool,
+        /// `SDL_PumpEvents` says it entered on the sender and stays inside until the receiver
+        /// gets a message: a call stuck inside SDL while it holds the library's lock.
+        pub pump_gate: Option<(Sender<()>, Receiver<()>)>,
     }
 
     impl FakeSdl {
@@ -355,7 +371,12 @@ pub(crate) mod fake {
             self.log.push(Call::Mapping(line.into()));
             !self.bad_mapping.as_ref().is_some_and(|b| line.contains(b))
         }
-        fn pump(&mut self) {}
+        fn pump(&mut self) {
+            if let Some((entered, release)) = &self.pump_gate {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
+        }
         fn poll_event(&mut self) -> Option<SdlEvent> {
             self.events.pop_front()
         }
@@ -654,7 +675,14 @@ mod tests {
 
         core.shutdown();
         let mut expected = quiet;
-        expected.extend([Call::Close(7), Call::Close(9), Call::Quit]);
+        // The lights go off with the pads that have them (the DualSense here).
+        expected.extend([
+            Call::Close(7),
+            Call::Led(9, [0; 3]),
+            Call::Player(9, -1),
+            Call::Close(9),
+            Call::Quit,
+        ]);
         assert_eq!(log.calls(), expected);
     }
 }

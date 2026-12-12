@@ -32,7 +32,9 @@
 //! adaptive-trigger resistance, lightbar, player LEDs), every other pad
 //! [`Protocol::Sdl`] (rumble, impulse triggers where SDL's driver has them,
 //! LED, player index). A writer thread per slot (`sdl-out-N`) flushes it.
-//! [`shutdown`] and [`quiet`] stop every motor on the way out.
+//! [`shutdown`] and [`quiet`] stop every motor on the way out through the
+//! library's own stop calls only (`op::SHUTDOWN`, bounded; `op::QUIET`, a
+//! try-lock), never an output write that waits on the library's lock.
 //!
 //! Gyro is not wired: the title's gamepad reading has no motion fields, so
 //! the library never enables SDL's sensors (`Family::support` says why).
@@ -464,21 +466,34 @@ impl Pads {
             .map(|_| &outputs[slot])
     }
 
-    /// The end of the process: every output's final all-off report, then
-    /// `op::SHUTDOWN` (the library stops motors, releases DualSense triggers
-    /// and quits SDL).
+    /// The end of the process (also a crash the title's filter does not
+    /// handle, `abort` and `TerminateProcess`): closes every output without
+    /// writing, then `op::SHUTDOWN`, which stops the motors, releases DualSense
+    /// triggers, turns the lights off and quits SDL, waiting at most the
+    /// library's `SHUTDOWN_WAIT` for its lock.
+    ///
+    /// INVARIANT (#296): the exit path never sends `op::OUTPUT` / `op::EFFECT`,
+    /// which wait on the library's lock without a bound; a thread that faulted
+    /// inside SDL may hold it for good. Past the bound the library leaves a
+    /// stop request for the holder instead.
     pub fn shutdown(&self) {
         for out in self.outputs {
-            out.shutdown();
+            out.close_now();
         }
         let _ = invoke(self.lib, abi::op::SHUTDOWN, &mut abi::Bare::new());
     }
 
-    /// A crash or a panic: idle outputs without waiting, and `op::QUIET`
-    /// (a try-lock in the library).
+    /// A crash or a panic: `op::QUIET` only (a try-lock in the library that
+    /// leaves a stop request when the lock is held), and every output wants
+    /// idle without writing.
+    ///
+    /// INVARIANT (#296): the crash path never waits. It never sends
+    /// `op::OUTPUT` / `op::EFFECT` (an output engine's write takes the
+    /// library's lock), so a fault inside SDL that reaches the crash handler
+    /// while that lock is held cannot deadlock here.
     pub fn quiet(&self) {
         for out in self.outputs {
-            out.quiet_now();
+            out.idle_now();
         }
         let _ = invoke(self.lib, abi::op::QUIET, &mut abi::Bare::new());
     }
@@ -686,6 +701,10 @@ pub(crate) mod tests {
         /// Effect packets the fake refuses (SDL without HIDAPI).
         pub(crate) refuse_effects: bool,
         pub(crate) init_error: Option<String>,
+        /// The library's lock is held by a thread stuck inside SDL: a call
+        /// that waits on it (`op::OUTPUT`, `op::EFFECT`) would never return,
+        /// so it panics here; the stop calls answer `ST_BUSY`.
+        pub(crate) stuck: std::sync::atomic::AtomicBool,
     }
 
     impl FakeLib {
@@ -757,6 +776,23 @@ pub(crate) mod tests {
                     }
                     abi::ST_OK
                 }),
+                abi::op::OUTPUT | abi::op::EFFECT
+                    if self.stuck.load(std::sync::atomic::Ordering::SeqCst) =>
+                {
+                    panic!("op {op} waits on the library's lock, which a stuck thread holds")
+                }
+                abi::op::SHUTDOWN | abi::op::QUIET
+                    if self.stuck.load(std::sync::atomic::Ordering::SeqCst) =>
+                {
+                    with::<abi::Bare>(args, |_| {
+                        lock(&self.got).push(if op == abi::op::QUIET {
+                            Got::Quiet
+                        } else {
+                            Got::Shutdown
+                        });
+                        abi::ST_BUSY
+                    })
+                }
                 abi::op::OUTPUT => with::<abi::Output>(args, |o| {
                     if !lock(&self.pads).iter().any(|p| p.id == o.id) {
                         return abi::ST_NO_DEVICE;
@@ -1103,21 +1139,56 @@ pub(crate) mod tests {
         lib.plug(xbox_series(7));
         let pads = pads(lib);
         pads.refresh();
-        pads.output(0)
-            .unwrap()
-            .set(Haptics::default().output_state([1.0; 4]));
+        let out = pads.output(0).unwrap();
+        out.flush();
+        out.set(Haptics::default().output_state([1.0; 4]));
+        out.flush();
+        lib.got.lock().unwrap().clear();
         pads.quiet();
-        assert_eq!(lib.got().last(), Some(&Got::Quiet));
-        pads.shutdown();
-        let got = lib.got();
-        assert_eq!(got.last(), Some(&Got::Shutdown));
-        let Got::Output(o) = &got[got.len() - 2] else {
-            panic!("{got:?}");
-        };
-        assert_eq!(
-            (o.low, o.high, o.left_trigger, o.right_trigger),
-            (0, 0, 0, 0)
+        assert_eq!(lib.got(), [Got::Quiet], "quiet writes no output");
+        // Not final: the title's next rumble is written again, even the same
+        // levels as before the panic.
+        out.set(Haptics::default().output_state([1.0; 4]));
+        out.flush();
+        assert!(
+            matches!(lib.got().last(), Some(Got::Output(o)) if o.low == 0xffff),
+            "{:?}",
+            lib.got()
         );
+        lib.got.lock().unwrap().clear();
+        pads.shutdown();
+        assert_eq!(lib.got(), [Got::Shutdown], "the library stops and darkens");
+        // Final: nothing is written after it.
+        out.set(Haptics::default().output_state([1.0; 4]));
+        out.flush();
+        assert_eq!(lib.got(), [Got::Shutdown]);
+    }
+
+    /// INVARIANT (#296) P5: a fault inside SDL that reaches the crash handler
+    /// (or the exit path) while the library's lock is held never deadlocks
+    /// it: only `op::QUIET` / `op::SHUTDOWN` are sent (the fake panics on any
+    /// call that would wait on the lock), with a DualSense and an Xbox pad
+    /// rumbling and a writer mid-way.
+    #[test]
+    fn the_stop_path_sends_nothing_that_waits_on_the_librarys_lock() {
+        let lib = FakeLib::default().leak();
+        lib.plug(xbox_series(7));
+        lib.plug(dualsense(9));
+        let pads = pads(lib);
+        pads.refresh();
+        for slot in 0..2 {
+            let out = pads.output(slot).unwrap();
+            out.flush();
+            out.set(Haptics::default().output_state([1.0; 4]));
+            out.flush();
+        }
+        lib.stuck.store(true, std::sync::atomic::Ordering::SeqCst);
+        lib.got.lock().unwrap().clear();
+        let started = std::time::Instant::now();
+        pads.quiet();
+        pads.shutdown();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(lib.got(), [Got::Quiet, Got::Shutdown]);
     }
 
     /// The library's own release block (sent at shutdown, `#222`) is this

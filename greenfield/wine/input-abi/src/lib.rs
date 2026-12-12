@@ -23,8 +23,9 @@
 //! Threading: values only.
 
 /// Bumped on any change to a struct, an op or a constant's meaning (2: [`op::EFFECT`] reports
-/// [`ST_REFUSED`] when SDL refuses the packet).
-pub const ABI_VERSION: u32 = 2;
+/// [`ST_REFUSED`] when SDL refuses the packet; 3: [`op::QUIET`] leaves a stop request when the
+/// library is busy and [`op::SHUTDOWN`] waits a bounded time).
+pub const ABI_VERSION: u32 = 3;
 /// `BXIN`, little endian.
 pub const MAGIC: u32 = u32::from_le_bytes(*b"BXIN");
 
@@ -49,9 +50,14 @@ pub mod op {
     pub const OUTPUT: u32 = 3;
     /// A raw effect packet for one pad (`SDL_SendGamepadEffect`, [`Effect`](super::Effect)).
     pub const EFFECT: u32 = 4;
-    /// Stops every motor, closes the pads and quits SDL; later calls report [`ST_NOT_READY`](super::ST_NOT_READY).
+    /// Stops every motor, turns the lights off, closes the pads and quits SDL; later calls
+    /// report [`ST_NOT_READY`](super::ST_NOT_READY). Waits a bounded time for the library's lock:
+    /// when it is still held, the call leaves a stop request (as [`QUIET`]) and reports
+    /// [`ST_BUSY`](super::ST_BUSY).
     pub const SHUTDOWN: u32 = 5;
-    /// Stops every motor now without waiting for a lock (a crash or a panic); not final.
+    /// Stops every motor now without waiting for a lock (a crash or a panic); not final. When the
+    /// library is busy it leaves a stop request that the call holding the lock carries out
+    /// before it returns (or the next call does), and reports [`ST_BUSY`](super::ST_BUSY).
     pub const QUIET: u32 = 6;
     /// Entries in the library's call table. Wine does not bounds-check a call code.
     pub const COUNT: u32 = 7;
@@ -78,7 +84,8 @@ pub const ST_SDL_FAILED: i32 = 4;
 pub const ST_NO_DEVICE: i32 = 5;
 /// An effect longer than [`EFFECT_LEN`].
 pub const ST_BAD_ARGS: i32 = 6;
-/// [`op::QUIET`] found the library busy and did nothing.
+/// [`op::QUIET`] (or [`op::SHUTDOWN`], after its bounded wait) found the library busy: it left a
+/// stop request for the call holding the lock instead of waiting.
 pub const ST_BUSY: i32 = 7;
 /// The library panicked inside the call; the call did nothing.
 pub const ST_PANIC: i32 = 8;
