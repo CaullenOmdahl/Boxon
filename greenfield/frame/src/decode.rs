@@ -10,7 +10,7 @@
 
 use crate::d3d::*;
 use crate::rd::*;
-use vicrec::event::Entry;
+use boxrec::event::Entry;
 
 pub type Obj = u64;
 

@@ -444,21 +444,12 @@ fn tool_candidates(xdg_data_home: Option<&Path>, home: Option<&Path>) -> Vec<Pat
         dirs.push(PathBuf::from("/usr/lib/boxon"));
         dirs.push(PathBuf::from("/usr/local/lib/boxon"));
     }
-    if let Some(d) = xdg_data_home {
-        dirs.push(d.join("victory/vkback"));
-    }
-    if let Some(h) = home {
-        let p = h.join(".local/share/victory/vkback");
-        if !dirs.contains(&p) {
-            dirs.push(p);
-        }
-    }
     dirs
 }
 
 /// Finds an installed shader tool (`translate-dir`, `dxil-probe`) across:
 /// `~/.cache/boxon-vulkan/bin`, `$XDG_DATA_HOME/boxon/vkback` (or `~/.local/share/boxon/vkback`),
-/// system `/usr/lib/boxon` & `/usr/local/lib/boxon` (Unix), then legacy read-only fallback.
+/// system `/usr/lib/boxon` & `/usr/local/lib/boxon` (Unix).
 pub fn installed_tool(name: &str) -> Option<PathBuf> {
     let xdg = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()).map(|v| resolve_host_path(PathBuf::from(v)));
     let home = std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|v| resolve_host_path(PathBuf::from(v)));

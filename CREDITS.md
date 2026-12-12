@@ -13,7 +13,7 @@ Boxon stands directly on the work of two foundational upstream open-source proje
 1. **Upstream D3D12.X Runtime Project** (`GPL-3.0-or-later`; including contributions and fixes from upstream contributor forks)
    - Clean-room PE32+ image loader (`crates/boxon-loader`, `crates/boxon-pe`), console import resolution & HLE system libraries (`crates/boxon-hle`), initial `D3D12.X` object model (`crates/boxon-gpu`), GFX10 RDNA2-to-DXIL shader compiler (`crates/boxon-shader`), console texture/BCPack/XMA format decoders (`crates/boxon-formats`), offline asset pipeline (`crates/boxon-pipeline`), strict asset-policy tooling (`xtask`), and fast-core CPU affinity helpers (`crates/boxon-gpu-vk/src/cores.rs`).
 2. **Upstream Direct-Vulkan & Unified-Memory Runtime (`vkback` / `umem`)** (`GPL-3.0-or-later`)
-   - Direct Vulkan 1.3 renderer (`greenfield/vkback`), dma-buf zero-copy unified memory manager (`greenfield/umem`), frame capture/replay tools (`greenfield/frame`, `greenfield/vicrec`), Wine unixlib transport (`greenfield/wine/vkback-unix`), and software RDNA2 ray-tracing BVH instruction lowering.
+   - Direct Vulkan 1.3 renderer (`greenfield/vkback`), dma-buf zero-copy unified memory manager (`greenfield/umem`), frame capture/replay tools (`greenfield/frame`, `greenfield/boxrec`), Wine unixlib transport (`greenfield/wine/vkback-unix`), and software RDNA2 ray-tracing BVH instruction lowering.
 
 ---
 

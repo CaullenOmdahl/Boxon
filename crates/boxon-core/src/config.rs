@@ -200,10 +200,7 @@ fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
 /// - Linux: `$XDG_DATA_HOME/boxon/data` (else `$HOME/.local/share/boxon/data`)
 ///   and `$XDG_CACHE_HOME/boxon/cache` (else `$HOME/.cache/boxon/cache`).
 ///
-/// For `"data"`, if the primary directory does not exist yet, an existing
-/// legacy `victory/data` directory is reused so existing saves continue working.
-/// For `"cache"`, the primary `Boxon/cache` / `boxon/cache` path is always
-/// returned (read-only legacy fallback lives in `boxon-pipeline::Cache`).
+/// The primary path is always returned: there is no legacy-directory fallback.
 fn default_dir(name: &str) -> Result<PathBuf> {
     default_dir_with(name, |k| std::env::var_os(k).filter(|v| !v.is_empty()))
 }
@@ -214,46 +211,18 @@ fn default_dir_with(
 ) -> Result<PathBuf> {
     let non_empty = |k: &str| env(k).filter(|v| !v.is_empty());
     if let Some(local) = non_empty("LOCALAPPDATA") {
-        let base = PathBuf::from(local);
-        let primary = base.join("Boxon").join(name);
-        if name == "data" && !primary.exists() {
-            let legacy = base.join("victory").join("data");
-            if legacy.exists() {
-                return Ok(legacy);
-            }
-        }
-        return Ok(primary);
+        return Ok(PathBuf::from(local).join("Boxon").join(name));
     }
     if name == "data" {
         let xdg_data = non_empty("XDG_DATA_HOME").map(PathBuf::from);
         let home = non_empty("HOME").map(PathBuf::from);
-        let primary = match (&xdg_data, &home) {
-            (Some(data), _) => data.join("boxon").join("data"),
-            (None, Some(h)) => h.join(".local").join("share").join("boxon").join("data"),
+        return match (&xdg_data, &home) {
+            (Some(data), _) => Ok(data.join("boxon").join("data")),
+            (None, Some(h)) => Ok(h.join(".local").join("share").join("boxon").join("data")),
             (None, None) => anyhow::bail!(
                 "cannot determine a user directory; set BOXON_CACHE_DIR and BOXON_DATA_DIR"
             ),
         };
-        if !primary.exists() {
-            let mut legacy_candidates = Vec::new();
-            if let Some(data) = &xdg_data {
-                legacy_candidates.push(data.join("victory").join("data"));
-            } else {
-                if let Some(h) = &home {
-                    legacy_candidates.push(h.join(".local").join("share").join("victory").join("data"));
-                }
-                if let Some(xdg_cache) = non_empty("XDG_CACHE_HOME").map(PathBuf::from) {
-                    legacy_candidates.push(xdg_cache.join("victory").join("data"));
-                }
-                if let Some(h) = &home {
-                    legacy_candidates.push(h.join(".cache").join("victory").join("data"));
-                }
-            }
-            if let Some(found) = legacy_candidates.into_iter().find(|p| p.exists()) {
-                return Ok(found);
-            }
-        }
-        return Ok(primary);
     }
     let primary = if let Some(xdg_cache) = non_empty("XDG_CACHE_HOME") {
         PathBuf::from(xdg_cache).join("boxon").join(name)
@@ -381,11 +350,9 @@ mod tests {
     }
 
     #[test]
-    fn default_dir_uses_localappdata_when_set_and_reuses_legacy_data_only() {
+    fn default_dir_uses_localappdata_when_set() {
         let tmp = tempfile::tempdir().unwrap();
         let local = tmp.path().join("Local");
-        std::fs::create_dir_all(local.join("victory/data")).unwrap();
-        std::fs::create_dir_all(local.join("victory/cache")).unwrap();
         let env = |k: &str| match k {
             "LOCALAPPDATA" => Some(local.as_os_str().to_owned()),
             "HOME" => Some(OsString::from("/ignored-home")),
@@ -393,22 +360,16 @@ mod tests {
         };
         assert_eq!(
             default_dir_with("data", env).unwrap(),
-            local.join("victory").join("data")
+            local.join("Boxon").join("data")
         );
         assert_eq!(
             default_dir_with("cache", env).unwrap(),
             local.join("Boxon").join("cache")
         );
-
-        std::fs::create_dir_all(local.join("Boxon/data")).unwrap();
-        assert_eq!(
-            default_dir_with("data", env).unwrap(),
-            local.join("Boxon").join("data")
-        );
     }
 
     #[test]
-    fn default_dir_linux_xdg_and_legacy_data_fallbacks() {
+    fn default_dir_linux_xdg_and_home_defaults() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
@@ -426,31 +387,18 @@ mod tests {
             home.join(".cache/boxon/cache")
         );
 
-        // Legacy ~/.cache/victory/data is reused when ~/.local/share/boxon/data is absent.
-        std::fs::create_dir_all(home.join(".cache/victory/data")).unwrap();
+        // INVARIANT (#267): no pre-rename directory is ever reused, even when one
+        // exists next to the Boxon default; the Boxon default is always returned.
+        std::fs::create_dir_all(home.join(".local/share/legacy-name/data")).unwrap();
+        std::fs::create_dir_all(home.join(".cache/legacy-name/data")).unwrap();
         assert_eq!(
             default_dir_with("data", empty_local_env).unwrap(),
-            home.join(".cache/victory/data")
-        );
-
-        // Legacy ~/.local/share/victory/data takes priority over ~/.cache/victory/data.
-        std::fs::create_dir_all(home.join(".local/share/victory/data")).unwrap();
-        assert_eq!(
-            default_dir_with("data", empty_local_env).unwrap(),
-            home.join(".local/share/victory/data")
-        );
-
-        // Cache never falls back to legacy victory/cache in config.rs.
-        std::fs::create_dir_all(home.join(".cache/victory/cache")).unwrap();
-        assert_eq!(
-            default_dir_with("cache", empty_local_env).unwrap(),
-            home.join(".cache/boxon/cache")
+            home.join(".local/share/boxon/data")
         );
 
         // XDG overrides take precedence over HOME defaults.
         let xdg_data = tmp.path().join("xdg-data");
         let xdg_cache = tmp.path().join("xdg-cache");
-        std::fs::create_dir_all(xdg_cache.join("victory/data")).unwrap();
         let xdg_env = |k: &str| match k {
             "XDG_DATA_HOME" => Some(xdg_data.as_os_str().to_owned()),
             "XDG_CACHE_HOME" => Some(xdg_cache.as_os_str().to_owned()),
@@ -466,13 +414,6 @@ mod tests {
             xdg_cache.join("boxon/cache")
         );
 
-        // Explicit XDG_DATA_HOME reuses xdg_data/victory/data when present, ignoring HOME/XDG_CACHE_HOME.
-        std::fs::create_dir_all(xdg_data.join("victory/data")).unwrap();
-        assert_eq!(
-            default_dir_with("data", xdg_env).unwrap(),
-            xdg_data.join("victory/data")
-        );
-
         // Empty LOCALAPPDATA, XDG_DATA_HOME, and XDG_CACHE_HOME fall back to HOME.
         let empty_overrides = |k: &str| match k {
             "LOCALAPPDATA" | "XDG_DATA_HOME" | "XDG_CACHE_HOME" => Some(OsString::new()),
@@ -481,7 +422,7 @@ mod tests {
         };
         assert_eq!(
             default_dir_with("data", empty_overrides).unwrap(),
-            home.join(".local/share/victory/data")
+            home.join(".local/share/boxon/data")
         );
         assert_eq!(
             default_dir_with("cache", empty_overrides).unwrap(),

@@ -279,7 +279,7 @@ pub unsafe fn apply(name: &str, base: usize, size: usize, list: &str) -> usize {
     done
 }
 
-/// [`apply`] with the file `BOXON_WRITE_SITES` names (falling back to legacy env).
+/// [`apply`] with the file `BOXON_WRITE_SITES` names.
 ///
 /// # Safety
 /// As [`apply`].

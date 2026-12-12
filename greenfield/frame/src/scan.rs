@@ -8,12 +8,12 @@
 use crate::decode::{self, Call, DecodeError};
 use crate::objects::{Kind, ObjectTable};
 use crate::views::ViewTable;
+use boxrec::event::{self, Event, Parsed, Reader};
+use boxrec::regions::Regions;
+use boxrec::restore::RangeSet;
 use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
-use vicrec::event::{self, Event, Parsed, Reader};
-use vicrec::regions::Regions;
-use vicrec::restore::RangeSet;
 
 #[derive(Clone, Copy, Debug)]
 pub struct SlotRead {
@@ -229,7 +229,7 @@ fn heap_start(regions: &Regions, kind: u32, count: u32, handle: u64) -> Option<u
 impl Scan {
     /// Scans `events.bin`, loads `regions.txt` and `views.bin`.
     pub fn open(folder: &Path) -> io::Result<Scan> {
-        let regions = vicrec::regions::load(&folder.join("regions.txt"))?;
+        let regions = boxrec::regions::load(&folder.join("regions.txt"))?;
         let views = ViewTable::parse(&std::fs::read(folder.join("views.bin"))?)
             .ok_or_else(|| io::Error::other("views.bin does not parse"))?;
         let mut s = Scanner {

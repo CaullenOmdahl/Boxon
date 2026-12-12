@@ -10,7 +10,7 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 /// Environment variable that enables profile-supplied watchdog patches (`=1`).
 pub const NO_WATCHDOG_ENV: &str = "BOXON_NO_WATCHDOG";
 
-/// Returns `true` when `BOXON_NO_WATCHDOG` (or legacy fallback) is enabled (`1`).
+/// Returns `true` when `BOXON_NO_WATCHDOG` is enabled (`1`).
 pub fn no_watchdog_requested() -> bool {
     boxon_core::env::flag(NO_WATCHDOG_ENV)
 }

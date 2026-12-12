@@ -15,7 +15,7 @@ png = "0.18"
 umem = { path = "../umem" }
 # Where Boxon's worker threads run on a multi-CCD CPU (`BOXON_CCD`, #268).
 ccd = { path = "../ccd" }
-vicrec = { path = "../vicrec" }
+boxrec = { path = "../boxrec" }
 blake3 = "1"
 memchr = "2"
 miniz_oxide = "0.8"

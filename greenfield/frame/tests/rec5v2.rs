@@ -1,11 +1,11 @@
 //! Runs against the real capture when present (read-only, streamed).
+use boxrec::event::{Parsed, Reader};
 use frame::addr::AddrIndex;
 use frame::replay::Replayer;
 use frame::scan::Scan;
 use frame::stats::StatsBackend;
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use vicrec::event::{Parsed, Reader};
 
 fn folder() -> Option<PathBuf> {
     let p = PathBuf::from(std::env::var_os("HOME")?).join(".local/share/boxon/captures/rec5-v2");
@@ -54,7 +54,7 @@ fn views_graphics_state_and_host_index() {
     let (mut with, mut ok) = (0, 0);
     r.for_each(|e| {
         if let Parsed::Create { entry: 216, args, .. } = e.parse()
-            && let Some(g) = vicrec::pipeline::parse(args).unwrap().graphics
+            && let Some(g) = boxrec::pipeline::parse(args).unwrap().graphics
         {
             with += 1;
             ok += usize::from(frame::gfx::GraphicsState::parse(g).is_some());

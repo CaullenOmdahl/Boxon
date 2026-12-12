@@ -36,9 +36,6 @@ pub struct Mem {
     containers: Mutex<FxMap<String, Option<Arc<Vec<u8>>>>>,
     /// State blobs handed to the writer in this run.
     states: Mutex<FxSet<[u8; 16]>>,
-    /// Legacy cache keys found unusable in this run (skipped on subsequent lookups since the
-    /// legacy DB is read-only; retranslated into primary).
-    bad_legacy: Mutex<FxSet<String>>,
     /// Interface rows read at the start; rows looked up one by one; shaders translated in this
     /// run; SPIR-V a maker read from the database, and from memory.
     pub preloaded: AtomicU64,
@@ -125,12 +122,8 @@ pub struct Tools(Arc<ToolSet>);
 #[derive(Clone)]
 pub struct ToolSet {
     pub containers: Containers,
-    /// Optional read-only legacy `source.sqlite`.
-    pub legacy_source: Option<PathBuf>,
     /// The translations database of this translator key (`shaderdb::tr_path`).
     pub db: PathBuf,
-    /// Optional read-only legacy `tr-<key>.sqlite` for this translator key.
-    pub legacy_db: Option<PathBuf>,
     /// A folder for the tools' input and output files while they run (they are processes that
     /// read and write files); each call makes its own folder in it and removes it.
     pub scratch: PathBuf,
@@ -172,10 +165,6 @@ fn looks_whole(len: u64) -> Result<(), String> {
         return Err(format!("SPIR-V of {len} bytes (cut?)"));
     }
     Ok(())
-}
-
-fn same_path(a: &Path, b: &Path) -> bool {
-    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(ca), Ok(cb)) if ca == cb)
 }
 
 fn is_script_binary(path: &Path) -> bool {
@@ -348,17 +337,6 @@ fn translate_in_process(stage: &str, hash: &str, dir: &Path, container: &[u8]) -
     Ok(out_dir)
 }
 
-fn read_legacy<T>(path: Option<&PathBuf>, kind: Kind, f: impl FnOnce(&shaderdb::Db) -> Result<T, String>) -> Option<T> {
-    let p = path.filter(|p| p.is_file())?;
-    match shaderdb::with_readonly(p, kind, f) {
-        Ok(v) => Some(v),
-        Err(e) => {
-            db_error(&e);
-            None
-        }
-    }
-}
-
 fn preload_db(d: &shaderdb::Db, tool: &str, rows: &mut FxMap<String, Vec<u8>>, rect: &mut FxMap<String, Arc<Vec<u32>>>) -> Result<(), String> {
     d.interfaces(|hash, base, row| {
         if looks_whole(row.spirv_len).is_ok() {
@@ -378,7 +356,7 @@ impl Tools {
     /// For a tool or the replayer: reads and writes on the caller's threads.
     pub fn offline(containers: Containers, db: PathBuf, translate_dir: PathBuf, probe: PathBuf) -> Tools {
         let scratch = db.with_file_name("tmp");
-        Tools(Arc::new(ToolSet { containers, legacy_source: None, db, legacy_db: None, scratch, translate_dir, probe, derivatives: ComputeDerivatives::ALL, mem: Arc::default(), writer: None, in_process: false }))
+        Tools(Arc::new(ToolSet { containers, db, scratch, translate_dir, probe, derivatives: ComputeDerivatives::ALL, mem: Arc::default(), writer: None, in_process: false }))
     }
 
     /// For the live renderer: containers from the store's database `source` (`None`: no store)
@@ -392,7 +370,7 @@ impl Tools {
         if in_process {
             let _fp = in_process_translation_fingerprint();
         }
-        Tools(Arc::new(ToolSet { containers: Containers::Store(source), legacy_source: None, db, legacy_db: None, scratch, translate_dir, probe, derivatives: ComputeDerivatives::ALL, mem, writer: Some(writer), in_process }))
+        Tools(Arc::new(ToolSet { containers: Containers::Store(source), db, scratch, translate_dir, probe, derivatives: ComputeDerivatives::ALL, mem, writer: Some(writer), in_process }))
     }
 
     /// Translates for a GPU with `host` of `VK_KHR_compute_shader_derivatives`
@@ -400,18 +378,6 @@ impl Tools {
     pub fn with_derivatives(self, host: ComputeDerivatives) -> Tools {
         let mut inner = (*self.0).clone();
         inner.derivatives = host;
-        Tools(Arc::new(inner))
-    }
-
-    /// Attaches optional read-only legacy fallback databases (`source.sqlite` and `tr-<key>.sqlite`).
-    /// All writes continue going exclusively to the primary store/db.
-    pub fn with_legacy(self, legacy_source: Option<PathBuf>, legacy_db: Option<PathBuf>) -> Tools {
-        let mut inner = (*self.0).clone();
-        inner.legacy_source = match &inner.containers {
-            Containers::Store(Some(primary)) => legacy_source.filter(|p| p.is_file() && !same_path(p, primary)),
-            _ => None,
-        };
-        inner.legacy_db = legacy_db.filter(|p| p.is_file() && !same_path(p, &inner.db));
         Tools(Arc::new(inner))
     }
 
@@ -483,8 +449,7 @@ impl Tools {
         }
     }
 
-    /// A shader's container. Live: from memory, else a database read (primary, then read-only
-    /// legacy store): on a translation thread.
+    /// A shader's container. Live: from memory, else a database read: on a translation thread.
     pub fn container(&self, stage: &str, hash: &str) -> Result<Arc<Vec<u8>>, String> {
         let name = format!("{stage}-{hash}");
         match &self.containers {
@@ -497,11 +462,7 @@ impl Tools {
                     return Ok(c);
                 }
                 let source = source.as_ref().ok_or_else(|| format!("container {name} not in memory and the run has no store"))?;
-                if (source.is_file() || self.legacy_source.is_none())
-                    && let Some(code) = shaderdb::with(source, Kind::Source, |d| d.container(stage, hash))? {
-                        return Ok(Arc::new(code));
-                    }
-                if let Some(Some(code)) = read_legacy(self.legacy_source.as_ref(), Kind::Source, |d| d.container(stage, hash)) {
+                if let Some(code) = shaderdb::with(source, Kind::Source, |d| d.container(stage, hash))? {
                     return Ok(Arc::new(code));
                 }
                 Err(format!("container {name} not in {}", source.display()))
@@ -540,8 +501,7 @@ impl Tools {
 
     /// Reads every translation's interface row and every rectangle geometry stage into memory, so
     /// `ready` and `rect_ready` answer for all of them without a job each (live and `vk-store warm`,
-    /// once at the start): how many interfaces. Preloads legacy `db` before primary `db` so primary
-    /// entries override legacy.
+    /// once at the start): how many interfaces.
     ///
     /// // INVARIANT: Preload opens an existing primary DB strictly read-only (`with_readonly`) so
     /// // `vk-store warm` and live startup never acquire `READ_WRITE | CREATE` / WAL write locks,
@@ -551,10 +511,6 @@ impl Tools {
         let mut rows: FxMap<String, Vec<u8>> = FxMap::default();
         let mut rect_map: FxMap<String, Arc<Vec<u32>>> = FxMap::default();
         let tool = self.rect_tool();
-        if let Some(legacy) = self.legacy_db.as_ref().filter(|p| p.is_file())
-            && let Err(e) = shaderdb::with_readonly(legacy, Kind::Translations, |d| preload_db(d, tool, &mut rows, &mut rect_map)) {
-                db_error(&e);
-            }
         if self.db.is_file() {
             shaderdb::with_readonly(&self.db, Kind::Translations, |d| preload_db(d, tool, &mut rows, &mut rect_map))?;
         }
@@ -587,44 +543,29 @@ impl Tools {
         }
     }
 
-    /// Checks primary `db` then read-only `legacy_db` for a cached interface row.
+    /// Checks `db` for a cached interface row.
     /// Returns `(Some(t), None)` on hit, or `(None, Some(why))` if an existing entry was unusable.
     fn lookup_cached(&self, stage: &str, hash: &str) -> (Option<Translated>, Option<String>) {
         let base = push_base_of(stage);
-        if self.db.is_file() || self.legacy_db.is_none() {
-            match shaderdb::with(&self.db, Kind::Translations, |d| d.interface(hash, base)) {
-                Ok(Some(row)) => match self.from_row(stage, hash, &row) {
-                    Ok(t) => return (Some(t), None),
-                    Err(why) => {
-                        self.forget(stage, hash, &why);
-                        return (None, Some(why));
-                    }
-                },
-                Ok(None) => {}
-                // Deliberate: a database that cannot be read costs the translation, not the shader.
-                Err(e) => db_error(&e),
-            }
-        }
-        let key = stem(stage, hash);
-        if !lk(&self.mem.bad_legacy).contains(&key)
-            && let Some(Some(row)) = read_legacy(self.legacy_db.as_ref(), Kind::Translations, |d| d.interface(hash, base)) {
-                match self.from_row(stage, hash, &row) {
-                    Ok(t) => return (Some(t), None),
-                    Err(why) => {
-                        count_remade(hash, &why);
-                        lk(&self.mem.bad_legacy).insert(key);
-                        return (None, Some(why));
-                    }
+        match shaderdb::with(&self.db, Kind::Translations, |d| d.interface(hash, base)) {
+            Ok(Some(row)) => match self.from_row(stage, hash, &row) {
+                Ok(t) => return (Some(t), None),
+                Err(why) => {
+                    self.forget(stage, hash, &why);
+                    return (None, Some(why));
                 }
-            }
+            },
+            Ok(None) => {}
+            // Deliberate: a database that cannot be read costs the translation, not the shader.
+            Err(e) => db_error(&e),
+        }
         (None, None)
     }
 
-    /// The shader's interface: from memory, else from the database (primary, then read-only
-    /// legacy), else translated now (and written to primary). Reads the database and runs the
-    /// tools: on a translation thread (xlate.rs), or in a tool. An entry that is there and cannot
-    /// be used is removed (primary) or ignored (legacy), counted (`CACHE_REMADE`) and made again
-    /// once, here.
+    /// The shader's interface: from memory, else from the database, else translated now (and
+    /// written). Reads the database and runs the tools: on a translation thread (xlate.rs), or in
+    /// a tool. An entry that is there and cannot be used is removed, counted (`CACHE_REMADE`) and
+    /// made again once, here.
     pub fn obtain(&self, stage: &str, hash: &str) -> Result<Arc<Translated>, String> {
         if let Some(t) = self.ready(stage, hash) {
             return Ok(t);
@@ -652,10 +593,9 @@ impl Tools {
     }
 
     /// A translated shader's SPIR-V: from memory while its row is not committed, else read from
-    /// the database (primary, then read-only legacy), on the caller's thread: a pipeline maker's
-    /// (pipejob.rs), never the renderer's. SPIR-V that is not whole is an error; its row is
-    /// removed (primary) or ignored (legacy) and counted, so the shader is translated again at its
-    /// next need.
+    /// the database, on the caller's thread: a pipeline maker's (pipejob.rs), never the
+    /// renderer's. SPIR-V that is not whole is an error; its row is removed and counted, so the
+    /// shader is translated again at its next need.
     pub fn code(&self, stage: &str, hash: &str) -> Result<Vec<u32>, String> {
         let key = stem(stage, hash);
         let kept = lk(&self.mem.code).get(&key).cloned();
@@ -664,34 +604,18 @@ impl Tools {
             return spirv_words(&c);
         }
         let base = push_base_of(stage);
-        if (self.db.is_file() || self.legacy_db.is_none())
-            && let Some(b) = shaderdb::with(&self.db, Kind::Translations, |d| d.spirv(hash, base))? {
-                return match spirv_words(&b) {
-                    Ok(w) => {
-                        self.mem.code_db.fetch_add(1, Relaxed);
-                        Ok(w)
-                    }
-                    Err(why) => {
-                        self.forget(stage, hash, &why);
-                        Err(format!("{hash}: {why} (removed from the shader database)"))
-                    }
-                };
-            }
-        if !lk(&self.mem.bad_legacy).contains(&key)
-            && let Some(Some(b)) = read_legacy(self.legacy_db.as_ref(), Kind::Translations, |d| d.spirv(hash, base)) {
-                return match spirv_words(&b) {
-                    Ok(w) => {
-                        self.mem.code_db.fetch_add(1, Relaxed);
-                        Ok(w)
-                    }
-                    Err(why) => {
-                        count_remade(hash, &why);
-                        lk(&self.mem.bad_legacy).insert(key.clone());
-                        lk(&self.mem.shaders).remove(&key);
-                        Err(format!("{hash}: {why} (ignored in legacy shader database)"))
-                    }
-                };
-            }
+        if let Some(b) = shaderdb::with(&self.db, Kind::Translations, |d| d.spirv(hash, base))? {
+            return match spirv_words(&b) {
+                Ok(w) => {
+                    self.mem.code_db.fetch_add(1, Relaxed);
+                    Ok(w)
+                }
+                Err(why) => {
+                    self.forget(stage, hash, &why);
+                    Err(format!("{hash}: {why} (removed from the shader database)"))
+                }
+            };
+        }
         lk(&self.mem.shaders).remove(&key);
         Err(format!("{hash}: not in the shader database {}", self.db.display()))
     }
@@ -907,18 +831,12 @@ impl Tools {
 
 impl Tools {
     /// The DXIL boxon-vkshader makes of console shader `hash` (stage `stage`): kept in the
-    /// database (primary, then read-only legacy) when the shader was translated, else made again
-    /// from its container.
+    /// database when the shader was translated, else made again from its container.
     fn dxil(&self, stage: &str, hash: &str) -> Result<Vec<u8>, String> {
-        if self.db.is_file() || self.legacy_db.is_none() {
-            match shaderdb::with(&self.db, Kind::Translations, |d| d.dxil(hash)) {
-                Ok(Some(d)) => return Ok(d),
-                Ok(None) => {}
-                Err(e) => db_error(&e),
-            }
-        }
-        if let Some(Some(d)) = read_legacy(self.legacy_db.as_ref(), Kind::Translations, |d| d.dxil(hash)) {
-            return Ok(d);
+        match shaderdb::with(&self.db, Kind::Translations, |d| d.dxil(hash)) {
+            Ok(Some(d)) => return Ok(d),
+            Ok(None) => {}
+            Err(e) => db_error(&e),
         }
         let dir = self.scratch_new(&format!("dxil-{hash}"))?;
         let r = self.container(stage, hash).and_then(|c| self.translate_one(stage, hash, &dir, &c)).and_then(|out| std::fs::read(out.join(format!("{hash}.dxil"))).map_err(|e| e.to_string()));
@@ -951,7 +869,7 @@ impl Tools {
     /// pipeline/host.rs `rect_gs`): boxon-vkshader's `rect_list_gs` over the translated vertex and
     /// pixel shaders' DXIL (the `rect-gs` tool beside translate-dir), through dxil-spirv like any
     /// stage. It completes each rectangle from the three vertices the vertex shader made, for
-    /// every kind of draw. From memory, else the database (primary, then read-only legacy), else
+    /// every kind of draw. From memory, else the database, else
     /// made (both shaders must be translated first): on a translation thread.
     pub fn rect_gs(&self, vs: (&str, &str), ps: Option<(&str, &str)>) -> Result<Arc<Vec<u32>>, String> {
         let psn = ps.map_or("none", |p| p.1);
@@ -965,34 +883,19 @@ impl Tools {
             c
         };
         let tool = self.rect_tool();
-        let mut primary_unusable = false;
-        if self.db.is_file() || self.legacy_db.is_none() {
-            match shaderdb::with(&self.db, Kind::Translations, |d| d.rect_gs(tool, vs.1, psn)) {
-                Ok(Some(b)) => match spirv_words(&b) {
-                    Ok(w) => return Ok(keep(w)),
-                    Err(why) => {
-                        count_remade(&key, &why);
-                        if let Err(e) = self.store(Write::ForgetRectGs { tool: tool.to_owned(), vs: vs.1.to_owned(), ps: psn.to_owned() }) {
-                            db_error(&e);
-                        }
-                        primary_unusable = true;
-                    }
-                },
-                Ok(None) => {}
-                Err(e) => db_error(&e),
-            }
-        }
-        let legacy_key = format!("rectgs:{key}");
-        if !primary_unusable && !lk(&self.mem.bad_legacy).contains(&legacy_key)
-            && let Some(Some(b)) = read_legacy(self.legacy_db.as_ref(), Kind::Translations, |d| d.rect_gs(tool, vs.1, psn)) {
-                match spirv_words(&b) {
-                    Ok(w) => return Ok(keep(w)),
-                    Err(why) => {
-                        count_remade(&key, &why);
-                        lk(&self.mem.bad_legacy).insert(legacy_key);
+        match shaderdb::with(&self.db, Kind::Translations, |d| d.rect_gs(tool, vs.1, psn)) {
+            Ok(Some(b)) => match spirv_words(&b) {
+                Ok(w) => return Ok(keep(w)),
+                Err(why) => {
+                    count_remade(&key, &why);
+                    if let Err(e) = self.store(Write::ForgetRectGs { tool: tool.to_owned(), vs: vs.1.to_owned(), ps: psn.to_owned() }) {
+                        db_error(&e);
                     }
                 }
-            }
+            },
+            Ok(None) => {}
+            Err(e) => db_error(&e),
+        }
         let dir = self.scratch_new(&format!("rectgs-{key}"))?;
         let r = self.rect_make(vs, ps, &dir);
         let _ = std::fs::remove_dir_all(&dir);

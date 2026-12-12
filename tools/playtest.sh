@@ -185,6 +185,7 @@ finish() {
   echo "[playtest] run directory: $RUN"
   echo "[playtest] analyse with:  python3 $REPO_ROOT/greenfield/tools/frec/frames.py $RUN"
 }
+boxon_check_runner playtest
 trap finish EXIT
 trap 'exit 130' INT TERM HUP
 

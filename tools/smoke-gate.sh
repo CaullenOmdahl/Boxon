@@ -262,6 +262,7 @@ if [[ -z "$TITLE_EXE" ]]; then
   echo "[smoke-gate] ERROR: no title executable found. Pass --title PATH or set BOXON_TITLE_EXE." >&2
   exit 2
 fi
+boxon_check_runner smoke-gate
 
 if [[ "$NO_BUILD" -eq 0 ]]; then
   BUILD_ARGS=(--vkback-only)
@@ -398,7 +399,7 @@ cleanup() {
     kill -KILL "\$PID" 2>/dev/null || true
   fi
   if [[ "${KEEP_WINESERVER}" -eq 0 ]]; then
-    WINEPREFIX="\${WINEPREFIX:-\${STEAM_COMPAT_DATA_PATH}/pfx}" "$HOME/.local/share/victory-proton/proton-custom/files/bin/wineserver" -k 2>/dev/null || true
+    WINEPREFIX="\${WINEPREFIX:-\${STEAM_COMPAT_DATA_PATH}/pfx}" "$RUNENV_WINESERVER" -k 2>/dev/null || true
   fi
   cp -f "$LIVE_DIR/vk.log" "$OUT_DIR/vk.log" 2>/dev/null || true
   cp -f "$LIVE_DIR/portwatch-frametimes.csv" "$OUT_DIR/portwatch-frametimes.csv" 2>/dev/null || true

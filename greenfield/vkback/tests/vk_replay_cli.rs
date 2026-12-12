@@ -86,8 +86,24 @@ fn valid_shader_directory_reaches_capture_handling() {
     check_error(output, 1, "cannot open capture");
 }
 
+/// The capture's `events.bin` magic as bytes: the current `03`, and the pre-rename `02` (same
+/// body, read-only compatibility, `INVARIANT (#267)`); built from bytes so the old name is not
+/// text in the tree.
+fn magics() -> [(&'static str, Vec<u8>); 2] {
+    [
+        ("v03", boxrec::event::MAGIC.to_vec()),
+        ("v02", vec![0x56, 0x49, 0x43, 0x52, 0x45, 0x43, 0x30, 0x32]),
+    ]
+}
+
 #[test]
 fn an_explicit_shader_directory_allows_a_dry_run() {
+    for (version, magic) in magics() {
+        dry_run(version, &magic);
+    }
+}
+
+fn dry_run(version: &str, magic: &[u8]) {
     struct Scratch(PathBuf);
     impl Drop for Scratch {
         fn drop(&mut self) {
@@ -95,7 +111,7 @@ fn an_explicit_shader_directory_allows_a_dry_run() {
         }
     }
 
-    let dir = missing_path("dry-run");
+    let dir = missing_path(&format!("dry-run-{version}"));
     fs::create_dir(&dir).unwrap();
     let scratch = Scratch(dir);
     let capture = scratch.0.join("capture");
@@ -105,8 +121,8 @@ fn an_explicit_shader_directory_allows_a_dry_run() {
     fs::create_dir(&containers).unwrap();
 
     // A synthetic frame with no calls, objects, views or memory blocks.
-    use vicrec::event;
-    let mut events = event::MAGIC.to_vec();
+    use boxrec::event;
+    let mut events = magic.to_vec();
     let frame = 1u64.to_le_bytes();
     let start = [1u8, 0, 0, 0, 0, 0, 0, 0, 1];
     for (seq, (kind, payload)) in [
@@ -123,7 +139,13 @@ fn an_explicit_shader_directory_allows_a_dry_run() {
         events.extend_from_slice(payload);
     }
     fs::write(capture.join("events.bin"), events).unwrap();
-    fs::write(capture.join("memory.bin"), b"VICMEM02").unwrap();
+    // A `03` capture carries `BOXMEM03`; a `02` one the pre-rename `memory.bin` magic (as bytes).
+    let memory_magic: &[u8] = if version == "v02" {
+        &[0x56, 0x49, 0x43, 0x4D, 0x45, 0x4D, 0x30, 0x32]
+    } else {
+        b"BOXMEM03"
+    };
+    fs::write(capture.join("memory.bin"), memory_magic).unwrap();
     fs::write(capture.join("views.bin"), [0; 12]).unwrap();
     fs::write(capture.join("regions.txt"), "").unwrap();
 
@@ -143,4 +165,37 @@ fn an_explicit_shader_directory_allows_a_dry_run() {
     );
     assert!(String::from_utf8_lossy(&output.stdout).contains("shaders: 0 wanted, 0 translated"));
     assert!(out.is_dir());
+}
+
+/// Format `01` and an unknown magic are refused before any replay work, with the reader's own
+/// message (`INVARIANT (#267)`).
+#[test]
+fn unsupported_capture_magics_are_refused() {
+    for (name, magic, message) in [
+        (
+            "v01",
+            vec![0x56, 0x49, 0x43, 0x52, 0x45, 0x43, 0x30, 0x31],
+            "format 01 is not supported",
+        ),
+        ("unknown", b"BOXREC04".to_vec(), "bad magic"),
+    ] {
+        let dir = missing_path(&format!("refused-{name}"));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("events.bin"), &magic).unwrap();
+        fs::write(dir.join("memory.bin"), b"BOXMEM03").unwrap();
+        fs::write(dir.join("views.bin"), [0; 12]).unwrap();
+        fs::write(dir.join("regions.txt"), "").unwrap();
+        let output = Command::new(replay_bin())
+            .arg(&dir)
+            .arg("--containers")
+            .arg(std::env::temp_dir())
+            .env("VKB_DRY", "1")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(!output.status.success(), "{name}: {stderr}");
+        assert!(stderr.contains(message), "{name}: {stderr}");
+        assert!(!stderr.contains("panicked"), "{name}: {stderr}");
+    }
 }

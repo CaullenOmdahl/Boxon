@@ -5,7 +5,7 @@ members = [
     "apps/*",
     "xtask",
     "greenfield/ccd",
-    "greenfield/vicrec",
+    "greenfield/boxrec",
     "greenfield/frame",
     "greenfield/umem",
     "greenfield/vkshader",

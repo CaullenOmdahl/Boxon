@@ -1,8 +1,8 @@
 [package]
-name = "vicrec"
+name = "boxrec"
 version = "0.1.0"
 edition = "2024"
-description = "Native Linux reader for Boxon console-level captures (VICREC02) and a title-memory restore"
+description = "Native Linux reader for Boxon console-level captures (format 03, `BOXREC03`; 02 still read) and a title-memory restore"
 publish = false
 
 [dependencies]

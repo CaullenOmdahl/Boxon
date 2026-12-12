@@ -104,45 +104,6 @@ fn dir_from(vkb_shader_store: Option<&std::ffi::OsStr>, xdg_data_home: Option<&P
     }
 }
 
-/// Optional read-only legacy store when `VKB_SHADER_STORE` is unset.
-/// Checks `$XDG_DATA_HOME` then `$HOME/.local/share` legacy directories
-/// and returns the first existing directory.
-pub fn legacy_dir() -> Option<PathBuf> {
-    let vkb = std::env::var_os("VKB_SHADER_STORE");
-    let xdg = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()).map(|v| resolve_host_path(PathBuf::from(v)));
-    let home = std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|v| resolve_host_path(PathBuf::from(v)));
-    legacy_dir_from(vkb.as_deref(), xdg.as_deref(), home.as_deref())
-}
-
-fn legacy_dir_from(vkb_shader_store: Option<&std::ffi::OsStr>, xdg_data_home: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
-    if vkb_shader_store.is_some_and(|v| !v.is_empty()) {
-        return None;
-    }
-    [
-        xdg_data_home.map(|d| d.join("victory/shader-store")),
-        home.map(|h| h.join(".local/share/victory/shader-store")),
-    ]
-    .into_iter()
-    .flatten()
-    .find(|p| p.is_dir())
-}
-
-fn same_path(a: &Path, b: &Path) -> bool {
-    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(ca), Ok(cb)) if ca == cb)
-}
-
-/// Returns the legacy `source.sqlite` path corresponding to `primary` when `primary` is the
-/// default `dir()` store and a legacy `source.sqlite` exists on disk.
-pub fn legacy_source_for(primary: &Path) -> Option<PathBuf> {
-    let expected = dir().map(|d| source_path(&d))?;
-    if expected != primary {
-        return None;
-    }
-    legacy_dir()
-        .map(|d| source_path(&d))
-        .filter(|p| p.is_file() && !same_path(p, primary))
-}
-
 pub fn hex(h: &[u8]) -> String {
     h.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -206,34 +167,13 @@ pub fn db_base(dir: &Path) -> PathBuf {
     dir.join("db")
 }
 
-/// The recorded pipelines of the store whose database is `source` (merging read-only legacy
-/// fallback when `source` is the default primary store). Reads it: not on the renderer.
+/// The recorded pipelines of the store whose database is `source`. Reads it: not on the renderer.
 pub fn entries(source: &Path) -> Result<Vec<Entry>, String> {
-    entries_with_legacy(source, legacy_source_for(source).as_deref())
-}
-
-/// Like [`entries`], with an explicit optional read-only `legacy` `source.sqlite` fallback.
-pub fn entries_with_legacy(source: &Path, legacy: Option<&Path>) -> Result<Vec<Entry>, String> {
-    let legacy = legacy.filter(|p| p.is_file() && !same_path(p, source));
     let mut seen = FxSet::default();
     let mut out = vec![];
-    if let Some(leg) = legacy {
-        match shaderdb::with_readonly(leg, Kind::Source, |d| d.pipelines()) {
-            Ok(lines) => {
-                for e in lines.iter().filter_map(|l| Entry::parse(l)) {
-                    if seen.insert(e.key()) {
-                        out.push(e);
-                    }
-                }
-            }
-            Err(e) => crate::shader::tools::db_error(&e),
-        }
-    }
-    if source.is_file() || legacy.is_none() {
-        for e in shaderdb::with(source, Kind::Source, |d| d.pipelines())?.iter().filter_map(|l| Entry::parse(l)) {
-            if seen.insert(e.key()) {
-                out.push(e);
-            }
+    for e in shaderdb::with(source, Kind::Source, |d| d.pipelines())?.iter().filter_map(|l| Entry::parse(l)) {
+        if seen.insert(e.key()) {
+            out.push(e);
         }
     }
     Ok(out)
@@ -242,25 +182,10 @@ pub fn entries_with_legacy(source: &Path, legacy: Option<&Path>) -> Result<Vec<E
 /// Every shader the store wants translated: those of the recorded pipelines and of the `wanted`
 /// list, each once, as (stage, hash).
 pub fn wanted_shaders(source: &Path) -> Result<Vec<(String, String)>, String> {
-    wanted_shaders_with_legacy(source, legacy_source_for(source).as_deref())
-}
-
-/// Like [`wanted_shaders`], with an explicit optional read-only `legacy` `source.sqlite` fallback.
-pub fn wanted_shaders_with_legacy(source: &Path, legacy: Option<&Path>) -> Result<Vec<(String, String)>, String> {
-    let legacy = legacy.filter(|p| p.is_file() && !same_path(p, source));
+    let listed = shaderdb::with(source, Kind::Source, |d| d.wanted())?;
     let mut seen = FxSet::default();
     let mut out = vec![];
-    let mut listed = vec![];
-    if let Some(leg) = legacy {
-        match shaderdb::with_readonly(leg, Kind::Source, |d| d.wanted()) {
-            Ok(w) => listed.extend(w),
-            Err(e) => crate::shader::tools::db_error(&e),
-        }
-    }
-    if source.is_file() || legacy.is_none() {
-        listed.extend(shaderdb::with(source, Kind::Source, |d| d.wanted())?);
-    }
-    for s in entries_with_legacy(source, legacy)?.into_iter().flat_map(|e| e.shaders).chain(listed) {
+    for s in entries(source)?.into_iter().flat_map(|e| e.shaders).chain(listed) {
         if seen.insert(s.clone()) {
             out.push(s);
         }
@@ -328,40 +253,25 @@ pub fn read_start(tools: &Tools, source: Option<&Path>) -> StartData {
         s.took = t0.elapsed();
         return s;
     };
-    let legacy = tools.legacy_source.as_deref().filter(|p| p.is_file() && !same_path(p, source));
-    let (leg_containers, leg_lines, leg_states) = match legacy {
-        Some(leg) => match shaderdb::with_readonly(leg, Kind::Source, |d| Ok((d.containers()?, d.pipelines()?, d.states()?))) {
-            Ok(r) => r,
-            Err(e) => {
-                s.errors.push(e);
-                Default::default()
-            }
-        },
-        None => Default::default(),
-    };
-    let (pri_containers, pri_lines, pri_states) = if source.is_file() || legacy.is_none() {
-        match shaderdb::with(source, Kind::Source, |d| Ok((d.containers()?, d.pipelines()?, d.states()?))) {
-            Ok(r) => r,
-            Err(e) => {
-                s.errors.push(e);
-                Default::default()
-            }
+    let (pri_containers, pri_lines, pri_states) = match shaderdb::with(source, Kind::Source, |d| Ok((d.containers()?, d.pipelines()?, d.states()?))) {
+        Ok(r) => r,
+        Err(e) => {
+            s.errors.push(e);
+            Default::default()
         }
-    } else {
-        Default::default()
     };
     let mut len_of: FxMap<(&str, &str), u32> = FxMap::default();
-    for (st, h, n) in leg_containers.iter().chain(pri_containers.iter()) {
+    for (st, h, n) in pri_containers.iter() {
         len_of.insert((st.as_str(), h.as_str()), *n);
     }
     s.containers = len_of.len();
     let mut state_of: FxMap<&str, &[u8]> = FxMap::default();
-    for (h, b) in leg_states.iter().chain(pri_states.iter()) {
+    for (h, b) in pri_states.iter() {
         state_of.insert(h.as_str(), b.as_slice());
     }
     tools.mem.containers_known(len_of.keys().map(|(st, h)| format!("{st}-{h}")));
     let mut seen_keys = FxSet::default();
-    'entries: for e in leg_lines.iter().chain(pri_lines.iter()).filter_map(|l| Entry::parse(l)) {
+    'entries: for e in pri_lines.iter().filter_map(|l| Entry::parse(l)) {
         let key = e.key();
         if !seen_keys.insert(key) {
             continue;

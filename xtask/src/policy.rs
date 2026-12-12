@@ -44,6 +44,26 @@ const EXCEPTIONS: &[(&str, &str)] = &[
 /// Text source files exempted only from the 512 KiB size limit (magic/NUL/encoded-run checks still run).
 const SIZE_EXCEPTIONS: &[&str] = &[];
 
+/// Names retired by #267 that must not come back: (lower-case needle, whether the match ignores
+/// ASCII case, what it was). The needles are assembled at run time so this file does not contain
+/// them itself. There is no exemption: the capture file's pre-rename magic (format `02`, read-only
+/// compatibility) is built from bytes in `boxrec/src/event.rs`, so the retired crate name is
+/// rejected in any case, in any tracked text file or path.
+fn retired_names() -> [(String, bool, &'static str); 2] {
+    [
+        (
+            ["vic", "tory"].concat(),
+            true,
+            "legacy upstream name (paths, env vars, markers)",
+        ),
+        (
+            ["vic", "rec"].concat(),
+            true,
+            "pre-rename capture crate name or magic (now `boxrec` / `BOXREC03`)",
+        ),
+    ]
+}
+
 /// Signatures of formats that must never be committed.
 const FORBIDDEN_MAGIC: &[(&[u8], &str)] = &[
     (b"MZ", "PE executable"),
@@ -178,12 +198,33 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     }
     if content.contains(&0) {
         problems.push("binary content (NUL bytes)".to_owned());
-    } else if let Some(run) = longest_encoded_run(content)
-        && run > MAX_ENCODED_RUN
-    {
-        problems.push(format!("{run}-character hex/base64 run (embedded data?)"));
+    } else {
+        problems.extend(retired_name_problems(path, content));
+        if let Some(run) = longest_encoded_run(content)
+            && run > MAX_ENCODED_RUN
+        {
+            problems.push(format!("{run}-character hex/base64 run (embedded data?)"));
+        }
     }
     problems
+}
+
+/// Retired names (`retired_names`) found in `path` or `content`. Pure, for testing.
+fn retired_name_problems(path: &str, content: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(content);
+    let lower_text = text.to_ascii_lowercase();
+    let lower_path = path.to_ascii_lowercase();
+    retired_names()
+        .into_iter()
+        .filter(|(needle, any_case, _)| {
+            if *any_case {
+                lower_text.contains(needle.as_str()) || lower_path.contains(needle.as_str())
+            } else {
+                text.contains(needle.as_str()) || path.contains(needle.as_str())
+            }
+        })
+        .map(|(_, _, what)| format!("contains a retired name: {what} (#267)"))
+        .collect()
 }
 
 /// Longest run of characters that could be hex or base64 payload.
@@ -224,6 +265,61 @@ mod tests {
             !check("a.rs", &vec![b'a'; 600 * 1024]).is_empty(),
             "too big"
         );
+    }
+
+    #[test]
+    fn rejects_retired_names_in_any_case_with_no_magic_exemption() {
+        // INVARIANT (#267): the retired upstream name and the pre-rename crate name stay out, in
+        // any case. The capture format's old `02` magic is no exception: it is built from bytes.
+        let upstream = ["Vic", "tory"].concat();
+        let krate = ["vic", "rec"].concat();
+        assert!(!check("a.rs", format!("// {upstream}-proton\n").as_bytes()).is_empty());
+        assert!(
+            !check(
+                "a.sh",
+                format!("x=~/.local/share/{}\n", upstream.to_ascii_uppercase()).as_bytes()
+            )
+            .is_empty()
+        );
+        assert!(!check(&format!("greenfield/{krate}/Cargo.toml"), b"[package]\n").is_empty());
+        assert!(!check("a.rs", format!("use {krate}::event;\n").as_bytes()).is_empty());
+        // The old on-disk magic spelled as text, in a literal or a doc line, is rejected too.
+        let magic = [krate.to_ascii_uppercase().as_str(), "02"].concat();
+        for text in [
+            format!("const M: &[u8; 8] = b\"{magic}\";\n"),
+            format!("//! the magic `{magic}`\n"),
+        ] {
+            assert!(!check("a.rs", text.as_bytes()).is_empty(), "{text}");
+        }
+        // What replaced it is fine, as is the byte-array form (ASCII values) the reader uses.
+        assert!(check("a.rs", b"use boxrec::event;\n").is_empty());
+        assert!(check("a.rs", b"pub const MAGIC: &[u8; 8] = b\"BOXREC03\";\n").is_empty());
+        assert!(
+            check(
+                "a.rs",
+                b"const V2: &[u8; 8] = &[0x56, 0x49, 0x43, 0x52, 0x45, 0x43, 0x30, 0x32];\n"
+            )
+            .is_empty()
+        );
+    }
+
+    /// INVARIANT (#267): the writer (`boxon-gpu-vk`, Windows-only) and the reader (`boxrec`) name
+    /// the same magic literal, and it is the Boxon-named `03` one.
+    #[test]
+    fn capture_magic_sites_agree() {
+        let root = crate::workspace_root();
+        let literal = |rel: &str| {
+            let text = std::fs::read_to_string(root.join(rel)).unwrap();
+            let line = text
+                .lines()
+                .find(|l| l.starts_with("pub const MAGIC: &[u8; 8] = b\""))
+                .unwrap_or_else(|| panic!("no `pub const MAGIC` in {rel}"));
+            line.split('"').nth(1).unwrap().to_owned()
+        };
+        let writer = literal("crates/boxon-gpu-vk/src/record.rs");
+        let reader = literal("greenfield/boxrec/src/event.rs");
+        assert_eq!(writer, reader, "writer and reader magic must agree");
+        assert_eq!(reader, "BOXREC03");
     }
 
     #[test]
