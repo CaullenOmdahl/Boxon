@@ -5,6 +5,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 DEPS_DIR="${BOXON_DEPS_DIR:-$HOME/.cache/boxon-vulkan/deps/dxil-spirv}"
 BIN_DIR="${BOXON_BIN_DIR:-$HOME/.cache/boxon-vulkan/bin}"
+# shellcheck source=tools/lib/gpu-lock.sh
+. "$SCRIPT_DIR/lib/gpu-lock.sh"
 DXIL_SPIRV_COMMIT="b540c8a2484eecc7c2155994c806bbd8a8706f41"
 
 mkdir -p "$(dirname "$DEPS_DIR")" "$BIN_DIR"
@@ -29,17 +31,21 @@ if [ ! -f "$DXIL_LIB" ]; then
     echo "missing $DEPS_DIR/build/libdxil-spirv-c-shared.so.2 after the dxil-spirv build" >&2
     exit 1
 fi
-install -m755 "$DXIL_LIB" "$BIN_DIR/libdxil-spirv-c-shared.so.2.tmp"
-mv -f "$BIN_DIR/libdxil-spirv-c-shared.so.2.tmp" "$BIN_DIR/libdxil-spirv-c-shared.so.2"
-
 g++ -O2 -std=c++17 \
     "$REPO_ROOT/greenfield/vkback/tools/probe.cpp" \
     -I"$DEPS_DIR" \
-    -L"$BIN_DIR" \
+    -L"$DEPS_DIR/build" \
     -l:libdxil-spirv-c-shared.so.2 \
     -Wl,-rpath,'$ORIGIN' \
-    -o "$BIN_DIR/dxil-probe.tmp"
+    -o "$DEPS_DIR/build/dxil-probe.new"
+
+# Installed under the GPU run lock (#306), by rename, so a running title keeps the binary it started.
+boxon_gpu_lock build-dxil-probe || exit 1
+install -m755 "$DXIL_LIB" "$BIN_DIR/libdxil-spirv-c-shared.so.2.tmp"
+mv -f "$BIN_DIR/libdxil-spirv-c-shared.so.2.tmp" "$BIN_DIR/libdxil-spirv-c-shared.so.2"
+install -m755 "$DEPS_DIR/build/dxil-probe.new" "$BIN_DIR/dxil-probe.tmp"
 mv -f "$BIN_DIR/dxil-probe.tmp" "$BIN_DIR/dxil-probe"
+boxon_gpu_unlock
 
 # A hardcoded build-host RUNPATH would make the packaged binary depend on this machine.
 if readelf -d "$BIN_DIR/dxil-probe" | grep -E 'R(UN)?PATH' | grep -q '/home/\|/tmp/\|/root/'; then
