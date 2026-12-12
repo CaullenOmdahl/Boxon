@@ -24,7 +24,7 @@
 //! budget and `VK_EXT_memory_budget` usage (`umem::Memory::physical_line_budget`, INVARIANT
 //! (#272)), so the pressure signals guard the heap the budget was sized from; before this they read
 //! `Kind::Vram`'s heap, which on a non-ReBAR card is the BAR heap (`docs/wiki/unknowns.md`
-//! `U-TBD(#272)`). Only a device with no device-local heap falls back to `Kind::Vram`'s heap (and
+//! `U32`). Only a device with no device-local heap falls back to `Kind::Vram`'s heap (and
 //! `auto` to the legacy behaviour). On a UMA / integrated device the largest
 //! device-local heap is the carve-out or shared system RAM; the floor never exceeds
 //! [`SOFT_CAP_CEILING`] and from [`HIGH_TIER_LIMIT`] up `auto` equals the legacy behaviour, so a

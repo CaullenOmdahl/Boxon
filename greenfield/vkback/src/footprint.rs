@@ -24,7 +24,7 @@
 //! of the host-visible staging buffer, not what is resident, and is left out of `named`.
 //!
 //! Live measurement (a steady `outside` run, with and without the container release) is pending:
-//! see docs/wiki/unknowns.md (`U-TBD(#275)`).
+//! see docs/wiki/unknowns.md (`U30`).
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
