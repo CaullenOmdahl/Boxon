@@ -25,5 +25,6 @@ fi
 # the lock is never held while this script waits for the build lock.
 B xlcost-xc-$N bash -c '. "$1"; boxon_gpu_lock xlcost || exit 1; shift; exec nice -n 10 "$@"' _ \
   "$(dirname "$0")/../../../tools/lib/gpu-lock.sh" \
-  "$TARGET/release/vk-xlcost" "$OUT/tr" "$OUT/host.tsv" --jobs ${JOBS:-6} ${ISA:+--isa "$OUT/isa"} 2> "$OUT/xlcost.log"
+  "$TARGET/release/vk-xlcost" "$OUT/tr" "$OUT/host.tsv" --jobs ${JOBS:-6} ${ISA:+--isa "$OUT/isa"} 2> "$OUT/xlcost.log" \
+  || { tail -n 3 "$OUT/xlcost.log" >&2; exit 1; } # a GPU-lock timeout or a vk-xlcost failure, not a silent exit
 tail -n 1 "$OUT/xlcost.log"

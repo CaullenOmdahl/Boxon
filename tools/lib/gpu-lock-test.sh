@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Offline test of tools/lib/gpu-lock.sh (#306): a temporary lock path (BOXON_GPU_LOCK_FILE), no GPU,
 # no Wine. Covers held -> wait -> acquire, timeout, fail-fast, the BOXON_GPU_LOCK_HELD pass-through
-# (and the deadlock it prevents) and the .owner note. Usage: tools/lib/gpu-lock-test.sh
+# (and the deadlock it prevents), a leaked HELD that must not skip the lock, the ad-hoc `flock` wrapper
+# and the .owner note against the real holder. Usage: tools/lib/gpu-lock-test.sh
 set -uo pipefail
 
 LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/gpu-lock.sh"
@@ -40,7 +41,7 @@ START=$SECONDS
 OUT="$(run 'BOXON_GPU_LOCK_WAIT=2 boxon_gpu_lock t-late; echo "rc=$?"' 2>&1)"
 WAITED=$((SECONDS - START))
 check "timeout: rc=1 after the wait (${WAITED}s)" "$([[ "$OUT" == *"timed out after 2s"* && "$OUT" == *rc=1* && "$WAITED" -ge 2 && "$WAITED" -lt 6 ]]; echo $?)"
-check "timeout: the message names the holder" "$([[ "$OUT" == *"tool=t-holder"* ]]; echo $?)"
+check "timeout: the message names the holder" "$([[ "$OUT" == *"tool=t-holder"* && "$OUT" == *"[held by "* ]]; echo $?)"
 check "timeout: the holder's note is untouched" "$(grep -q 'tool=t-holder' "$BOXON_GPU_LOCK_FILE.owner"; echo $?)"
 
 # 4. BOXON_GPU_LOCK_WAIT=0 fails at once (playtest.sh's mode).
@@ -60,14 +61,35 @@ check "held pass-through: the child does not deadlock" "$([[ "$OUT" == *rc=0* &&
 OUT="$(run "boxon_gpu_lock t-parent && env -u BOXON_GPU_LOCK_HELD bash '$DIR/child.sh'" 2>&1)"
 check "control: without HELD the child conflicts with its parent" "$([[ "$OUT" == *"timed out after 2s"* && "$OUT" == *rc=1* ]]; echo $?)"
 
-# 6. The lock is released when the holder exits, and a dead holder pid is called out.
+# 6. The lock is released when the holder exits. A note left by an earlier holder is called stale and
+#    the real carriers (here an ad-hoc `flock <lock> sleep`, which writes no note) are named instead.
 check "released on exit" "$(flock -n "$BOXON_GPU_LOCK_FILE" true; echo $?)"
-printf 'pid=999999 tool=gone start=x cwd=/\n' > "$BOXON_GPU_LOCK_FILE.owner"
+printf 'pid=%s tool=gone start=x cwd=/\n' "$$" > "$BOXON_GPU_LOCK_FILE.owner"
 { flock "$BOXON_GPU_LOCK_FILE" sleep 3 & } 2>/dev/null
 sleep 0.3
 OUT="$(run 'BOXON_GPU_LOCK_WAIT=0 boxon_gpu_lock t-stale 2>&1; true')"
-check "a dead holder pid is reported as a leftover child" "$([[ "$OUT" == *"has exited"* ]]; echo $?)"
+check "a stale note is called stale, the real holder named" "$([[ "$OUT" == *"held by "*"(flock)"*"(sleep)"*"owner note is stale (pid=$$ tool=gone"* ]]; echo $?)"
+rm -f "$BOXON_GPU_LOCK_FILE.owner"
+OUT="$(run 'BOXON_GPU_LOCK_WAIT=0 boxon_gpu_lock t-nonote 2>&1; true')"
+check "no note: the real holder named" "$([[ "$OUT" == *"held by "*"(sleep)"*"no owner note"* ]]; echo $?)"
 wait
+
+# 7. A leaked BOXON_GPU_LOCK_HELD=1 (exported in a shell, or kept by a child started with 9>&-) never
+#    skips the lock: with the lock free it takes it; with another process holding it, it waits.
+OUT="$(BOXON_GPU_LOCK_HELD=1 run 'boxon_gpu_lock t-leak && echo "got rc=0"; flock -n "$BOXON_GPU_LOCK_FILE" true; echo "free=$?"; cat "$BOXON_GPU_LOCK_FILE.owner"' 2>&1)"
+check "leaked HELD, lock free: warns and takes the lock" "$([[ "$OUT" == *"leaked setting"* && "$OUT" == *"got rc=0"* && "$OUT" == *free=1* && "$OUT" == *tool=t-leak* ]]; echo $?)"
+{ flock "$BOXON_GPU_LOCK_FILE" sleep 4 & } 2>/dev/null
+sleep 0.3
+OUT="$(BOXON_GPU_LOCK_HELD=1 run 'BOXON_GPU_LOCK_WAIT=1 boxon_gpu_lock t-leak2; echo "rc=$?"' 2>&1)"
+check "leaked HELD, lock held elsewhere: waits, no pass-through" "$([[ "$OUT" == *"leaked setting"* && "$OUT" == *"timed out after 1s"* && "$OUT" == *rc=1* ]]; echo $?)"
+OUT="$(run "boxon_gpu_lock t-parent && bash -c '. \"$LIB\"; BOXON_GPU_LOCK_WAIT=1 boxon_gpu_lock t-closed; echo rc=\$?' 9>&-" 2>&1)"
+check "a 9>&- child of a holder does not pass through" "$([[ "$OUT" == *"leaked setting"* && "$OUT" == *rc=1* ]]; echo $?)"
+wait
+
+# 8. The documented ad-hoc wrapper passes through: flock(1)'s fd carries the lock into the script.
+START=$SECONDS
+OUT="$(flock "$BOXON_GPU_LOCK_FILE" env BOXON_GPU_LOCK_HELD=1 bash "$DIR/child.sh" 2>&1)"
+check "flock <lock> env BOXON_GPU_LOCK_HELD=1 <script> passes through" "$([[ "$OUT" == *rc=0* && "$OUT" != *Waiting* && "$OUT" != *leaked* && $((SECONDS - START)) -lt 2 ]]; echo $?)"
 
 echo
 if [[ "$FAILS" -eq 0 ]]; then echo "gpu-lock: all checks passed"; else echo "gpu-lock: $FAILS check(s) FAILED"; fi
