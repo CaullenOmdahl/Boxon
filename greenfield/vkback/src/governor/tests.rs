@@ -511,3 +511,46 @@ fn same_input_gives_the_same_output() {
     );
     assert_eq!(a, b);
 }
+
+#[test]
+fn a_lagging_slow_window_never_steps_the_scale_up_into_an_overload() {
+    // Regression (#211): 110 frames of recovery count, then a GPU overload. The slow window
+    // still reads headroom for ~10 frames after the jump while the fast window is already
+    // over budget; the scale must not step up there (it used to step 0.95 -> 1.0 at frame 163
+    // with the fast window at 1.7 T, then back down 15 frames later).
+    let mut g = Governor::new(GovernorConfig {
+        initial_scale: 0.95,
+        ..GovernorConfig::default()
+    });
+    let mut trace: Vec<_> = (0..WINDOW_SLOW + 110).map(|_| gpu(10.0)).collect();
+    trace.extend((0..60).map(|_| gpu(2.0 * T60)));
+    let ds = run(&mut g, trace);
+    assert!(
+        ds.iter()
+            .filter(|d| matches!(d.bound, Bound::Gpu | Bound::Cpu))
+            .any(|d| d.slow_ms.is_some_and(|m| m < HEADROOM * T60)),
+        "the trace must reach the lagging-slow-window state it guards"
+    );
+    for (i, d) in ds.iter().enumerate() {
+        if let Some((a, b)) = d.scale_step {
+            assert!(
+                b < a || d.bound == Bound::Within,
+                "frame {i}: stepped up {a} -> {b} while {:?}",
+                d.bound
+            );
+        }
+    }
+    let steps = scale_changes(&ds);
+    assert!(
+        !steps.is_empty() && steps.iter().all(|s| s.2 < s.1),
+        "{steps:?}"
+    );
+    // Same for a CPU-bound overload, which must also neither step down (rule 17) nor up.
+    let mut g = Governor::new(GovernorConfig {
+        initial_scale: 0.95,
+        ..GovernorConfig::default()
+    });
+    let mut trace: Vec<_> = (0..WINDOW_SLOW + 110).map(|_| gpu(10.0)).collect();
+    trace.extend((0..60).map(|_| cpu_bound(2.0 * T60)));
+    assert!(scale_changes(&run(&mut g, trace)).is_empty());
+}
