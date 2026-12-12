@@ -10,7 +10,8 @@ mod spv {
 }
 
 /// The push constants of blend.vert/blend.frag: `rect` (NDC), the panel's address, its origin in
-/// the image and its width in pixels.
+/// the image and its width in pixels; `pq_white` > 0 on an HDR10 swapchain (#217: paper white / 10000
+/// nits, the panel is written as PQ at paper white).
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Push {
@@ -18,6 +19,7 @@ struct Push {
     addr: [u32; 2],
     origin: [i32; 2],
     width: u32,
+    pq_white: f32,
 }
 
 pub struct Blend {
@@ -26,15 +28,22 @@ pub struct Blend {
     pipe: vk::Pipeline,
     /// One view per swapchain image.
     views: Vec<vk::ImageView>,
+    /// Paper white / 10000 on an HDR10 swapchain, else 0 (#217).
+    pq_white: f32,
 }
 
 impl Blend {
-    /// For swapchain `images` of `format`.
-    pub fn new(dev: &ash::Device, images: &[vk::Image], format: vk::Format) -> Result<Blend, String> {
+    /// For swapchain `images` of `format`; `pq_white` > 0 for an HDR10 (ST.2084) swapchain (#217).
+    pub fn new(
+        dev: &ash::Device,
+        images: &[vk::Image],
+        format: vk::Format,
+        pq_white: f32,
+    ) -> Result<Blend, String> {
         unsafe {
             let range = vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, offset: 0, size: std::mem::size_of::<Push>() as u32 };
             let layout = dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(std::slice::from_ref(&range)), None).map_err(|e| format!("blend layout: {e}"))?;
-            let mut b = Blend { dev: dev.clone(), layout, pipe: vk::Pipeline::null(), views: vec![] };
+            let mut b = Blend { dev: dev.clone(), layout, pipe: vk::Pipeline::null(), views: vec![], pq_white };
             let vs = dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(spv::VERT), None).map_err(|e| e.to_string())?;
             let fs = match dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(spv::FRAG), None) {
                 Ok(m) => m,
@@ -113,7 +122,13 @@ impl Blend {
         let att = vk::RenderingAttachmentInfo::default().image_view(self.views[idx]).image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL).load_op(vk::AttachmentLoadOp::LOAD).store_op(vk::AttachmentStoreOp::STORE);
         let ri = vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(std::slice::from_ref(&att));
         let ndc = |v: u32, size: u32| v as f32 / size as f32 * 2.0 - 1.0;
-        let push = Push { rect: [ndc(x, ew), ndc(y, eh), ndc(x + pw, ew), ndc(y + ph, eh)], addr: [addr as u32, (addr >> 32) as u32], origin: [x as i32, y as i32], width: pw };
+        let push = Push {
+            rect: [ndc(x, ew), ndc(y, eh), ndc(x + pw, ew), ndc(y + ph, eh)],
+            addr: [addr as u32, (addr >> 32) as u32],
+            origin: [x as i32, y as i32],
+            width: pw,
+            pq_white: self.pq_white,
+        };
         // SAFETY: `Push` is repr(C), plain data.
         let bytes = unsafe { std::slice::from_raw_parts((&push as *const Push).cast::<u8>(), std::mem::size_of::<Push>()) };
         unsafe {

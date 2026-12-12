@@ -119,6 +119,18 @@ pub struct Xcb {
     pub get_geometry_reply: unsafe extern "C" fn(*mut Conn, Cookie, *mut *mut GenericError) -> *mut GeometryReply,
     pub poll_for_event: unsafe extern "C" fn(*mut Conn) -> *mut GenericEvent,
     pub flush: unsafe extern "C" fn(*mut Conn) -> c_int,
+    /// `xcb_get_setup` and `xcb_setup_roots_iterator`: the first screen's root window, for the HDR10
+    /// display probe's throwaway window (`present/hdrprobe.rs`, #217).
+    pub get_setup: unsafe extern "C" fn(*mut Conn) -> *const c_void,
+    pub setup_roots_iterator: unsafe extern "C" fn(*const c_void) -> ScreenIter,
+}
+
+/// `xcb_screen_iterator_t` (`data` points at an `xcb_screen_t`, whose first field is the root).
+#[repr(C)]
+pub struct ScreenIter {
+    pub data: *const u32,
+    pub rem: c_int,
+    pub index: c_int,
 }
 
 unsafe fn sym<T>(lib: *mut c_void, name: &[u8]) -> Result<T, String> {
@@ -151,10 +163,24 @@ impl Xcb {
                 get_geometry_reply: sym(lib, b"xcb_get_geometry_reply\0")?,
                 poll_for_event: sym(lib, b"xcb_poll_for_event\0")?,
                 flush: sym(lib, b"xcb_flush\0")?,
+                get_setup: sym(lib, b"xcb_get_setup\0")?,
+                setup_roots_iterator: sym(lib, b"xcb_setup_roots_iterator\0")?,
             })
         })
         .as_ref()
         .map_err(Clone::clone)
+    }
+
+    /// The first screen's root window (0 when the server lists none).
+    pub fn root(&self, c: *mut Conn) -> u32 {
+        unsafe {
+            let it = (self.setup_roots_iterator)((self.get_setup)(c));
+            if it.data.is_null() || it.rem <= 0 {
+                0
+            } else {
+                *it.data
+            }
+        }
     }
 
     /// The window's size, or the X error code (9 = BadDrawable: it is gone; GetGeometry takes a drawable).
@@ -342,14 +368,6 @@ mod tests {
         assert_eq!(std::mem::offset_of!(GenericError, major_code), 10);
     }
 
-    /// `xcb_screen_t`'s first field; `xcb_screen_iterator_t`.
-    #[repr(C)]
-    struct ScreenIter {
-        data: *const u32,
-        rem: c_int,
-        index: c_int,
-    }
-
     /// Against the running X server (skipped without DISPLAY): a window made, watched, resized and
     /// destroyed, its events and errors decoded from the server's own bytes. The window is never
     /// mapped, so nothing shows.
@@ -363,10 +381,8 @@ mod tests {
         unsafe {
             let c = (x.connect)(std::ptr::null(), std::ptr::null_mut());
             assert_eq!((x.has_error)(c), 0);
-            let lib = libc::dlopen(c"libxcb.so.1".as_ptr(), libc::RTLD_NOW);
-            let setup: unsafe extern "C" fn(*mut Conn) -> *const c_void = sym(lib, b"xcb_get_setup\0").unwrap();
-            let roots: unsafe extern "C" fn(*const c_void) -> ScreenIter = sym(lib, b"xcb_setup_roots_iterator\0").unwrap();
-            let root = *roots(setup(c)).data;
+            let root = x.root(c);
+            assert_ne!(root, 0);
             // A top-level window's configure goes to the window manager (it redirects the root's
             // children); one level down, as Wine's whole window is ours, it does not.
             let top = x.child(c, root, 200, 100);

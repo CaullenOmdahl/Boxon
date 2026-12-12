@@ -1,7 +1,6 @@
 //! Swapchain lifecycle, surface/present-mode selection, held-frame copy management,
 //! window resize/visibility tracking, and async `vkQueuePresentKHR` dispatch for [`Presenter`].
 
-use super::pacer::{hdr10_on, pick_surface_format};
 use super::{blend, fsr, platform, scale, shot, FrameRing, PresentSlot, Presenter, ShowError, PRESENT_SLOTS};
 use crate::dev::Dev;
 use ash::vk;
@@ -55,8 +54,11 @@ impl Presenter {
                 panel: None,
                 blend: None,
                 scale: None,
+                hdr_capable: scale_ok,
+                want_hdr10: false,
                 color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
                 src_seen: None,
+                hdr_blit_refused: false,
                 mark_req: None,
                 ring: vec![],
                 present_family: None,
@@ -192,10 +194,32 @@ impl Presenter {
                 return Err("window has no size".into());
             }
             let formats = self.surface_fn.get_physical_device_surface_formats(d.phys, self.surface).map_err(|e| e.to_string())?;
-            let want_hdr10 = hdr10_on();
-            let f = pick_surface_format(&formats, want_hdr10).ok_or("no surface format")?;
-            if want_hdr10 && f.color_space == vk::ColorSpaceKHR::HDR10_ST2084_EXT {
-                log(&format!("vkback present: selected HDR10 ST2084 format {:?}", f.format));
+            // HDR10 (#217, hdr.rs): an HDR10 swapchain only with the compositor (the blit cannot
+            // encode PQ), the colour-space extension, and the mode / what the title was told.
+            let hdr = crate::hdr::Settings::get();
+            let title = crate::hdr::title_state();
+            let want_hdr10 = self.hdr_capable
+                && crate::hdr::want_hdr10_swapchain(hdr.mode, title, d.swapchain_colorspace);
+            self.want_hdr10 = want_hdr10;
+            let f =
+                crate::hdr::pick_surface_format(&formats, want_hdr10).ok_or("no surface format")?;
+            let hdr10 = f.color_space == vk::ColorSpaceKHR::HDR10_ST2084_EXT;
+            if want_hdr10 || title == crate::hdr::TitleHdr::Hdr10 {
+                log(&format!(
+                    "vkback present: dynamic range {}: swapchain {:?} {:?} (mode {}, title {:?}, peak {} nits, paper white {} nits){}",
+                    if hdr10 { "HDR10" } else { "SDR" },
+                    f.format,
+                    f.color_space,
+                    hdr.mode.as_str(),
+                    title,
+                    hdr.peak_nits,
+                    hdr.paper_white_nits,
+                    if !hdr10 && title == crate::hdr::TitleHdr::Hdr10 {
+                        "; the title renders HDR10 but no HDR10 swapchain was made: its frames are converted to SDR"
+                    } else {
+                        ""
+                    }
+                ));
             }
             let modes = self.surface_fn.get_physical_device_surface_present_modes(d.phys, self.surface).unwrap_or_default();
             crate::config_overlay::init_once();
@@ -238,10 +262,24 @@ impl Presenter {
             self.extent = extent;
             self.format = f.format;
             self.color_space = f.color_space;
+            // INVARIANT (#217): an HDR10 swapchain carries the mastering metadata the title was told.
+            if hdr10 {
+                match &d.hdr_metadata {
+                    Some(m) => m.set_hdr_metadata(&[self.swapchain], &[crate::hdr::metadata(hdr)]),
+                    None => log(
+                        "vkback present: no VK_EXT_hdr_metadata: the HDR10 swapchain has no mastering metadata (the display assumes its own)",
+                    ),
+                }
+            }
             self.size_ring(d);
             // The device is idle (above): no present uses the old draw's views.
             self.blend = None;
-            match blend::Blend::new(&d.dev, &self.images, f.format) {
+            let pq_white = if hdr10 {
+                hdr.paper_white_nits / crate::hdr::PQ_MAX_NITS
+            } else {
+                0.0
+            };
+            match blend::Blend::new(&d.dev, &self.images, f.format, pq_white) {
                 Ok(b) => self.blend = Some(b),
                 Err(e) => eprintln!("vkback live: overlay blend draw not made ({e}); overlays disabled"),
             }

@@ -61,13 +61,64 @@ pub const INTERFACES: &[Interface] = &[
 
 type This = *const Object;
 
-/// 2: disabled. We present in SDR, so the title must render SDR.
-// shortcut: HDR output is not done (see the presentation items in
-// `TODO.md`); report enabled, with the host display's luminance, once the
-// swap chain can present HDR.
-extern "system" fn try_enable_hdr(_: This, preference: u32, _info: *mut c_void) -> u32 {
-    tracing::info!(preference, "HDR mode: disabled (SDR presentation)");
-    2
+/// `XDisplayHdrModeResult` (public GDK `XDisplay.h`: `enum class XDisplayHdrModeResult : uint32_t
+/// { Unknown = 0, Enabled = 1, Disabled = 2 }`).
+pub const HDR_ENABLED: u32 = 1;
+pub const HDR_DISABLED: u32 = 2;
+
+/// `XDisplayHdrModeInfo` (public GDK `XDisplay.h`): tone-map luminances in nits, written only when
+/// HDR is enabled.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HdrModeInfo {
+    pub min_tone_map_luminance: f32,
+    pub max_tone_map_luminance: f32,
+    pub max_full_frame_tone_map_luminance: f32,
+}
+
+/// What the title gets for vkback's decision `from` (`None`: no vkback live, so SDR): the result,
+/// and the info written through `info` (optional, `_Out_opt_`) when enabled.
+fn hdr_answer(from: Option<(u32, [f32; 3])>, info: *mut HdrModeInfo) -> u32 {
+    match from {
+        Some((HDR_ENABLED, [min, max, full])) => {
+            if !info.is_null() {
+                // SAFETY: the title's out parameter for this call.
+                unsafe {
+                    info.write_unaligned(HdrModeInfo {
+                        min_tone_map_luminance: min,
+                        max_tone_map_luminance: max,
+                        max_full_frame_tone_map_luminance: full,
+                    })
+                };
+            }
+            HDR_ENABLED
+        }
+        _ => HDR_DISABLED,
+    }
+}
+
+/// `XDisplayTryEnableHdrMode(preference, info)` (#217). vkback decides (`vkback::hdr`, through
+/// `boxon_gpu_vk::hdr_mode`): with `BOXON_HDR` `auto` / `hdr10` and a display that offers an HDR10
+/// surface format, Enabled (1) with the configured peak (`BOXON_HDR_NITS`) as max / max full-frame
+/// tone-map luminance, and the swap chain then presents HDR10 (ST.2084, BT.2020); otherwise
+/// Disabled (2) and the title renders SDR. The first answer is kept for the whole run.
+/// `preference` (`XDisplayHdrModePreference`: 0 PreferHdr, 1 PreferRefreshRate) changes nothing:
+/// the host display's refresh rate is not traded against HDR here.
+extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -> u32 {
+    let from = boxon_gpu_vk::hdr_mode();
+    let result = hdr_answer(from, info.cast());
+    tracing::info!(
+        preference,
+        result,
+        max_nits = from.map_or(0.0, |f| f.1[1]),
+        "HDR mode: {}",
+        if result == HDR_ENABLED {
+            "enabled (HDR10 presentation)"
+        } else {
+            "disabled (SDR presentation)"
+        }
+    );
+    result
 }
 
 /// Nothing launches URIs for the title: no store, browser or console app
@@ -173,6 +224,45 @@ static CAPTURE_VTABLE: Methods<6> = Methods([
     missing::<4> as *const (),    // 0x20 diagnostic clip
     take_screenshot as *const (), // 0x28
 ]);
+
+#[cfg(test)]
+mod hdr_tests {
+    use super::*;
+
+    /// #217: enabled writes the info, disabled and no vkback do not; the values are the GDK's.
+    #[test]
+    fn hdr_answer_follows_vkback_and_fills_the_info() {
+        let mut info = HdrModeInfo::default();
+        assert_eq!(
+            hdr_answer(Some((HDR_ENABLED, [0.01, 1000.0, 1000.0])), &mut info),
+            1
+        );
+        assert_eq!(
+            info,
+            HdrModeInfo {
+                min_tone_map_luminance: 0.01,
+                max_tone_map_luminance: 1000.0,
+                max_full_frame_tone_map_luminance: 1000.0
+            }
+        );
+        assert_eq!(
+            hdr_answer(
+                Some((HDR_ENABLED, [0.01, 600.0, 600.0])),
+                std::ptr::null_mut()
+            ),
+            1,
+            "the info is optional"
+        );
+        let mut untouched = HdrModeInfo::default();
+        assert_eq!(
+            hdr_answer(Some((HDR_DISABLED, [0.0; 3])), &mut untouched),
+            2
+        );
+        assert_eq!(hdr_answer(None, &mut untouched), 2, "no vkback live: SDR");
+        assert_eq!(untouched, HdrModeInfo::default());
+        assert_eq!(std::mem::size_of::<HdrModeInfo>(), 12);
+    }
+}
 
 #[cfg(all(test, windows))]
 mod tests {

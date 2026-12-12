@@ -107,6 +107,16 @@ pub fn overlay_sync() {
     vklive::overlay_sync();
 }
 
+/// boxon-hle (#217): the title's `XDisplayTryEnableHdrMode` as vkback decides it (`vkback::hdr`, through
+/// `OP_LIVE_HDR`): `(XDisplayHdrModeResult, [min, max, max full-frame tone-map luminance in nits])`.
+/// `None` without vkback live (nothing could present HDR10 then).
+pub fn hdr_mode() -> Option<(u32, [f32; 3])> {
+    #[cfg(all(windows, feature = "vklive"))]
+    return vklive::hdr_mode();
+    #[cfg(not(all(windows, feature = "vklive")))]
+    None
+}
+
 /// boxon-hle: the title made its top-level window `hwnd`; vkback presents into it.
 pub fn title_window_made(hwnd: usize) {
     #[cfg(all(windows, feature = "vklive"))]

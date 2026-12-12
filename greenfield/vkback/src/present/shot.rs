@@ -22,6 +22,11 @@
 //! buffer is not shot (the burst goes on at the next frame shown; said once per request with the count).
 //! If the file thread falls behind, finished images are dropped and counted, never waited for.
 //!
+//! HDR10 (#217): an HDR10 swapchain holds ST.2084 PQ BT.2020 10-bit texels; the `vkback-shot` thread
+//! decodes them ([`pq_to_rgb`]: PQ -> BT.709 relative to paper white -> the compositor's highlight clip ->
+//! sRGB), so a shot is an ordinary sRGB image of what an SDR display would show, never raw PQ bytes
+//! read as sRGB.
+//!
 //! Before (until 2026-11-29): each shot allocated a write-combined buffer, waited for the blit's fence on
 //! the renderer, read 10-14 MB back through uncached memory and wrote the PPM (and the source dump) in
 //! place: ~470 ms of renderer time per shot, an 8-shot burst ~9 s of stalled runtime (loudfail/runs/n2).
@@ -120,12 +125,14 @@ pub(super) struct Src {
     pub req: PathBuf,
 }
 
-/// A copy recorded in a present submission: `w` x `h` texels of 4 bytes (BGRA when `bgra`) in `buf`.
+/// A copy recorded in a present submission: `w` x `h` texels of 4 bytes (BGRA when `bgra`; PQ 10-bit
+/// when `pq` is set: (red in the high bits, i.e. `A2R10G10B10`; paper white nits), #217) in `buf`.
 pub(super) struct Taken {
     pub buf: Option<Arc<ReadBuf>>,
     pub w: u32,
     pub h: u32,
     pub bgra: bool,
+    pub pq: Option<(bool, f32)>,
     pub outs: Vec<Out>,
     pub src: Option<Src>,
     /// The `.req` path (removed after the request's last image).
@@ -303,7 +310,10 @@ fn convert(rx: Receiver<Taken>, tx: SyncSender<File>) {
             // SAFETY: the copy wrote `w * h * 4` bytes (checked when it was recorded), its fence is done and the
             // presenter records nothing into the buffer while `busy`.
             let px = unsafe { std::slice::from_raw_parts(b.buf.ptr, n * 4) };
-            let rgb = to_rgb(px, t.bgra);
+            let rgb = match t.pq {
+                Some((red_high, paper_white)) => pq_to_rgb(px, red_high, paper_white),
+                None => to_rgb(px, t.bgra),
+            };
             b.busy.store(false, Release);
             Arc::new(rgb)
         });
@@ -349,6 +359,41 @@ fn convert(rx: Receiver<Taken>, tx: SyncSender<File>) {
             }
         }
     }
+}
+
+/// HDR10 swapchain texels (`A2B10G10R10`, or `A2R10G10B10` when `red_high`) holding PQ BT.2020 code
+/// values to packed sRGB RGB8: decoded to nits, to BT.709 relative to `paper_white` nits, clipped
+/// as the compositor does for an SDR swapchain (`compose::sdr_from_absolute`), sRGB-encoded (#217).
+pub(super) fn pq_to_rgb(px: &[u8], red_high: bool, paper_white: f32) -> Vec<u8> {
+    let lut: Vec<f32> = (0..1024)
+        .map(|c| crate::hdr::pq::eotf(c as f32 / 1023.0))
+        .collect();
+    let enc = |v: f32| {
+        let v = v.clamp(0.0, 1.0);
+        let e = if v > 0.003_130_8 {
+            1.055 * v.powf(1.0 / 2.4) - 0.055
+        } else {
+            v * 12.92
+        };
+        (e * 255.0 + 0.5) as u8
+    };
+    let mut rgb = Vec::with_capacity(px.len() / 4 * 3);
+    for q in px.as_chunks::<4>().0.iter() {
+        let w = u32::from_le_bytes(*q);
+        let (lo, mid, hi) = (
+            lut[(w & 1023) as usize],
+            lut[((w >> 10) & 1023) as usize],
+            lut[((w >> 20) & 1023) as usize],
+        );
+        let c = if red_high {
+            [hi, mid, lo]
+        } else {
+            [lo, mid, hi]
+        };
+        let s = super::compose::sdr_from_absolute(c, paper_white);
+        rgb.extend_from_slice(&s.map(enc));
+    }
+    rgb
 }
 
 /// 4-byte texels to packed RGB (swapping B and R when `bgra`).
@@ -427,6 +472,37 @@ mod tests {
     fn bgra_and_rgba_become_rgb() {
         assert_eq!(to_rgb(&[1, 2, 3, 4, 5, 6, 7, 8], true), [3, 2, 1, 7, 6, 5]);
         assert_eq!(to_rgb(&[1, 2, 3, 4, 5, 6, 7, 8], false), [1, 2, 3, 5, 6, 7]);
+    }
+
+    /// #217: PQ paper white decodes to sRGB white, black to black, and the channel order follows the
+    /// format; brighter-than-paper-white highlights stay at most white.
+    #[test]
+    fn hdr10_shots_are_decoded_to_srgb() {
+        let code = |nits: f32| {
+            (crate::hdr::pq::oetf(nits / crate::hdr::PQ_MAX_NITS) * 1023.0).round() as u32
+        };
+        let pack =
+            |lo: u32, mid: u32, hi: u32| (3u32 << 30 | hi << 20 | mid << 10 | lo).to_le_bytes();
+        let white = code(203.0);
+        let px: Vec<u8> = [
+            pack(white, white, white),
+            pack(0, 0, 0),
+            pack(code(203.0), 0, 0),
+            pack(code(4000.0), code(4000.0), code(4000.0)),
+        ]
+        .concat();
+        let rgb = pq_to_rgb(&px, false, 203.0);
+        assert!(
+            rgb[..3].iter().all(|&v| v >= 253),
+            "paper white is white: {:?}",
+            &rgb[..3]
+        );
+        assert_eq!(&rgb[3..6], &[0, 0, 0]);
+        // A2B10G10R10: red in the low bits -> a red-dominant pixel; A2R10G10B10 swaps it to blue.
+        assert!(rgb[6] > rgb[7] && rgb[6] > rgb[8], "{:?}", &rgb[6..9]);
+        let swapped = pq_to_rgb(&px, true, 203.0);
+        assert!(swapped[8] > swapped[6], "{:?}", &swapped[6..9]);
+        assert!(rgb[9..12].iter().all(|&v| v == 255), "{:?}", &rgb[9..12]);
     }
 
     #[test]

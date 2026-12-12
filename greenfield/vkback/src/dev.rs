@@ -57,6 +57,12 @@ pub struct Dev {
     pub gpl_fast: bool,
     /// `VK_KHR_present_id` + `VK_KHR_present_wait` enabled for scanout pacing.
     pub present_wait: bool,
+    /// `VK_EXT_swapchain_colorspace` enabled on the instance: the presenter may ask for and use the
+    /// `HDR10_ST2084_EXT` colour space (#217, `hdr::pick_surface_format`).
+    pub swapchain_colorspace: bool,
+    /// `VK_EXT_hdr_metadata` dispatch when enabled: the presenter sets the HDR10 mastering metadata
+    /// on an HDR10 swapchain (#217, `hdr::metadata`).
+    pub hdr_metadata: Option<ash::ext::hdr_metadata::Device>,
     /// `VK_EXT_debug_utils` device handle when `VKB_DEBUG_LABELS=1` and supported (#226).
     pub debug_utils: Option<ash::ext::debug_utils::Device>,
     /// `VK_EXT_host_image_copy` handle and layout/memory safety capabilities (#224).
@@ -311,7 +317,7 @@ impl Dev {
                 has_hic && hic_f.host_image_copy == vk::TRUE,
             );
             let (async_timeline, async_pool) = init_async_queue(&dev, None);
-            Ok(Dev { entry, instance, phys, dev, queue, family, present_queue: None, compute_queue: None, transfer_queue: None, async_timeline, async_pool, mem, pool, name, limits, m5, min_lod: false, depth_bounds, conservative: false, custom_border: false, ray_query, vrs, fsr, gpl_fast: false, present_wait: false, debug_utils, host_image_copy, vendor_id, compute_derivatives, fmt_props: Default::default(), fmt_host_transfer: Default::default(), keep: None })
+            Ok(Dev { entry, instance, phys, dev, queue, family, present_queue: None, compute_queue: None, transfer_queue: None, async_timeline, async_pool, mem, pool, name, limits, m5, min_lod: false, depth_bounds, conservative: false, custom_border: false, ray_query, vrs, fsr, gpl_fast: false, present_wait: false, swapchain_colorspace: false, hdr_metadata: None, debug_utils, host_image_copy, vendor_id, compute_derivatives, fmt_props: Default::default(), fmt_host_transfer: Default::default(), keep: None })
         }
     }
 
@@ -352,12 +358,16 @@ impl Dev {
             robust::init(m.has_pipeline_robustness());
             let gpl_fast = m.has_gpl_fast();
             let present_wait = m.has_present_wait();
+            let swapchain_colorspace = m.has_swapchain_colorspace();
+            let hdr_metadata = m
+                .has_hdr_metadata()
+                .then(|| ash::ext::hdr_metadata::Device::new(&instance, &dev));
             let debug_utils = (crate::envc!("VKB_DEBUG_LABELS").is_ok_and(|v| v == "1") && m.has_debug_utils())
                 .then(|| ash::ext::debug_utils::Device::new(&instance, &dev));
             let host_image_copy = probe_host_image_copy(&instance, phys, &dev, &mem, m.has_host_image_copy());
             let (async_timeline, async_pool) = init_async_queue(&dev, compute_queue);
             let compute_derivatives = m.compute_derivatives();
-            Ok(Dev { entry, instance, phys, dev, queue, family, present_queue, compute_queue, transfer_queue, async_timeline, async_pool, mem, pool, name, limits, m5, min_lod, depth_bounds, conservative, custom_border, ray_query, vrs, fsr, gpl_fast, present_wait, debug_utils, host_image_copy, vendor_id, compute_derivatives, fmt_props: Default::default(), fmt_host_transfer: Default::default(), keep: Some(m) })
+            Ok(Dev { entry, instance, phys, dev, queue, family, present_queue, compute_queue, transfer_queue, async_timeline, async_pool, mem, pool, name, limits, m5, min_lod, depth_bounds, conservative, custom_border, ray_query, vrs, fsr, gpl_fast, present_wait, swapchain_colorspace, hdr_metadata, debug_utils, host_image_copy, vendor_id, compute_derivatives, fmt_props: Default::default(), fmt_host_transfer: Default::default(), keep: Some(m) })
         }
     }
 

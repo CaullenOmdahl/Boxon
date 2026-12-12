@@ -26,6 +26,9 @@
 BOXON_GPU              option Vulkan device selector (PCI address, UUID, or substring) over [gpu] device in boxon.toml (gpusel.rs)
 BOXON_CONSOLE          option console profile (series-x or series-s) for SW_64KB_R_X pipe/bank XOR tiling parity (config_overlay.rs)
 BOXON_PROFILE_MODE     option series-s/series-x locked profile (native tuning lock) or custom; written by boxon-gui, read by the overlay (config_overlay.rs)
+BOXON_HDR              option dynamic range (#217): auto (HDR10 when the display offers it; Series S/X), hdr10 (whenever offered), sdr (PortWatch, Force SDR); written by boxon-gui, read by hdr.rs (vkback) for the title's XDisplayTryEnableHdrMode answer and the swapchain
+BOXON_HDR_NITS         option HDR10 peak brightness in nits (400..=2000, default 1000; #217): the title's max tone-map luminance and the swapchain's HDR10 mastering metadata (hdr.rs)
+BOXON_HDR_PAPER_WHITE  option HDR10 paper white in nits (80..=400, default 203; #217): where SDR content and the UI plane land in PQ (hdr.rs, present_scale.comp, blend.frag)
 VKB_VRS_MODE           option native or off: variable rate shading (native = the title's own rates; off = force 1x1); locked native on a Series profile (config_overlay.rs, dev/vrs.rs)
 BOXON_FPS_LIMIT        option frame rate limit override (0/uncapped, native/title, or 1..=1000 Hz; config_overlay.rs, live_config.rs)
 BOXON_FRAME_INTERVAL_MS option frame interval override in milliseconds (0 = uncapped, native = title clock; config_overlay.rs, live_config.rs)
@@ -99,7 +102,6 @@ VKB_WATCH_SAVE         debug  save a watched op's bindless views and images (dum
 VKB_WATCH_SHADER       debug
 VKB_WINDOW             tune   collect window
 VKB_ULTRAWIDE          option 1 = native ultrawide presentation passthrough without 16:9 letterboxing (present.rs)
-VKB_HDR10              option 1 = prefer HDR10 ST2084 10-bit swapchain surface format when supported (present.rs)
 VKB_UPSCALER           option spatial upscaler mode override (auto, fsr, builtin, blit; present/fsr.rs)
 BOXON_UPSCALER         option spatial upscaler mode fallback alias (auto, fsr, builtin, blit; present/fsr.rs)
 VKB_FSR_PATH           path   folder or shared library path for external AMD FidelityFX FSR 3.1 Vulkan SDK (present/fsr.rs)

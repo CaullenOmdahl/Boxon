@@ -29,6 +29,8 @@ use swapchain::{color_range, lock_out, Out, PresentCall, PresentGuard, Queued};
 #[cfg(test)]
 use swapchain::pick_present_mode;
 #[cfg(unix)]
+mod hdrprobe;
+#[cfg(unix)]
 mod xcb;
 #[cfg(windows)]
 mod win32;
@@ -44,6 +46,15 @@ use win32 as platform;
 pub enum Source<'a> {
     Title { src: vk::Image, w: u32, h: u32, fmt: vk::Format, over: Option<(vk::Image, u32, u32, vk::Format)>, planes: compose::Planes, line: Option<(&'a str, usize, usize)> },
     Overlay { text: &'a str, done: usize, total: usize },
+}
+
+/// Whether the display offers an HDR10 surface format on the presenter's WSI path (#217,
+/// `hdr::display_probe` caches it). The Win32 presenter has no probe: HDR10 stays off there.
+pub(crate) fn hdr10_display_probe() -> Result<bool, String> {
+    #[cfg(unix)]
+    return hdrprobe::probe();
+    #[cfg(not(unix))]
+    Err("no HDR10 probe for the Win32 presenter".into())
 }
 
 /// The X window of the title's HWND (0: none known yet), from the PE side.
@@ -301,8 +312,15 @@ struct Presenter {
     scale: Option<scale::Scale>,
     /// The swapchain's colour space (logged with the title frame's format).
     color_space: vk::ColorSpaceKHR,
+    /// The compute compositor was made (#217: an HDR10 swapchain needs it to encode PQ).
+    hdr_capable: bool,
+    /// Whether the current swapchain was made asking for HDR10 (#217): when what the title was told
+    /// changes that, the swapchain is made again (`show`).
+    want_hdr10: bool,
     /// The title frame's (size, format) last logged.
     src_seen: Option<(u32, u32, vk::Format)>,
+    /// The "HDR frame not composited, shown black" line was logged (#217).
+    hdr_blit_refused: bool,
     /// Screenshots (shot.rs): the mark not taken yet (hotkey.rs; taken at the next title frame), and the
     /// readback buffers (made with the swapchain while `VKB_LIVE_SHOT` is set, host-cached).
     mark_req: Option<(u32, u64)>,
@@ -386,16 +404,39 @@ impl Presenter {
                     // compute compositor (scene filtered and sharpened in linear light, then the UI
                     // composited, then one encode); `Frame::needs_compute` never lets the blit take
                     // such a frame (`compose::tests::the_compositor_is_used_whenever_the_blit_cannot_do_the_frame`).
+                    // #217: the scene's encoding follows what the title was told (PQ / scRGB for an HDR10
+                    // title), the output is PQ on an HDR10 swapchain.
                     let frame = compose::Frame {
-                        scene: compose::PlaneIn { w, h, enc: compose::encoding(fmt), desc: planes.scene },
-                        ui: over.map(|(_, ow, oh, ofmt)| compose::PlaneIn { w: ow, h: oh, enc: compose::encoding(ofmt), desc: planes.ui }),
+                        scene: compose::PlaneIn {
+                            w,
+                            h,
+                            enc: compose::scene_encoding(fmt, crate::hdr::title_state()),
+                            desc: planes.scene,
+                        },
+                        ui: over.map(|(_, ow, oh, ofmt)| compose::PlaneIn {
+                            w: ow,
+                            h: oh,
+                            enc: compose::encoding(ofmt),
+                            desc: planes.ui,
+                        }),
                         out: (bw as u32, bh as u32),
                         filter: crate::config_overlay::present_filter(),
                         sharpen: eff_sharpen,
+                        pq_out: self.color_space == vk::ColorSpaceKHR::HDR10_ST2084_EXT,
+                        paper_white_nits: crate::hdr::Settings::get().paper_white_nits,
                     };
                     let use_scale = frame.needs_compute(fsr_on) && scale::sampleable(d, fmt);
                     let filter = match (self.scale.as_mut(), use_scale) {
-                        (Some(sc), true) => match sc.prepare(d, cb, src, fmt, bw as u32, bh as u32, over.map(|(img, _, _, fmt)| (img, fmt))) {
+                        (Some(sc), true) => match sc.prepare(
+                            d,
+                            cb,
+                            src,
+                            fmt,
+                            bw as u32,
+                            bh as u32,
+                            over.map(|(img, _, _, fmt)| (img, fmt)),
+                            frame.pq_out,
+                        ) {
                             Ok(()) => true,
                             Err(e) => {
                                 eprintln!("vkback live: {e}; this frame is shrunk with the bilinear blit");
@@ -469,8 +510,17 @@ impl Presenter {
                     } else {
                         tt(cb);
                     }
-                    d.dev.cmd_blit_image(cb, from, from_layout, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[blit], filter_kind);
-                    if let Some(h) = held {
+                    // INVARIANT (#217): `compose::Frame::blit_may_copy_source`: an HDR frame the
+                    // compositor could not take is left black rather than copied raw.
+                    let copy = filter || frame.blit_may_copy_source();
+                    if !copy && !self.hdr_blit_refused {
+                        self.hdr_blit_refused = true;
+                        eprintln!("vkback live: an HDR10 frame could not go through the compositor (not sampleable or prepare failed): it is shown black, never copied raw into the swapchain (#217)");
+                    }
+                    if copy {
+                        d.dev.cmd_blit_image(cb, from, from_layout, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[blit], filter_kind);
+                    }
+                    if let Some(h) = held.filter(|_| copy) {
                         d.dev.cmd_blit_image(cb, from, from_layout, h, vk::ImageLayout::GENERAL, &[blit], filter_kind);
                         self.held_full = true;
                     }
@@ -701,7 +751,25 @@ impl Presenter {
             return None;
         }
         let bgra = matches!(self.format, vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB);
-        Some(shot::Taken { buf, w: ew, h: eh, bgra, outs, src, req: req.then(|| base.with_extension("req")), shown: self.presented + 1, cost_us: 0.0 })
+        // #217: an HDR10 swapchain's PQ texels are decoded to sRGB by the shot thread.
+        let pq = (self.color_space == vk::ColorSpaceKHR::HDR10_ST2084_EXT).then(|| {
+            (
+                self.format == vk::Format::A2R10G10B10_UNORM_PACK32,
+                crate::hdr::Settings::get().paper_white_nits,
+            )
+        });
+        Some(shot::Taken {
+            buf,
+            w: ew,
+            h: eh,
+            bgra,
+            pq,
+            outs,
+            src,
+            req: req.then(|| base.with_extension("req")),
+            shown: self.presented + 1,
+            cost_us: 0.0,
+        })
     }
 
     fn show(&mut self, d: &Dev, run: &dyn Fn(Box<dyn FnOnce() + Send>), what: Source, log: &mut dyn FnMut(&str)) -> Result<(), ShowError> {
@@ -727,6 +795,17 @@ impl Presenter {
         if crate::config_overlay::take_swapchain_dirty() {
             self.recreate(d, log)?;
             log(&format!("vkback live: swapchain recreated for present mode {:?}", self.present_mode));
+        }
+        // #217: the title was told HDR10 after this swapchain was made (`auto`): make it again so the
+        // colour space follows.
+        if self.hdr_capable
+            && crate::hdr::want_hdr10_swapchain(
+                crate::hdr::Settings::get().mode,
+                crate::hdr::title_state(),
+                d.swapchain_colorspace,
+            ) != self.want_hdr10
+        {
+            self.recreate(d, log)?;
         }
         let fps_cap = crate::config_overlay::fps_limit();
         if fps_cap > 0 && fps_cap < u32::MAX {
@@ -781,11 +860,13 @@ impl Presenter {
                 self.src_seen = Some((w, h, fmt));
                 log(&format!(
                     "vkback live: presented title frame {w}x{h} {fmt:?} (display-encoded values, averaged in linear light: {}), window {}x{} {:?} {:?} present {:?}; shrink: {}",
-                    match (scale::sampleable(d, fmt), compose::encoding(fmt)) {
+                    match (scale::sampleable(d, fmt), compose::scene_encoding(fmt, crate::hdr::title_state())) {
                         (false, _) => "not sampleable",
                         (true, compose::Encoding::Linear) => "float taken as linear",
                         (true, compose::Encoding::SrgbView) => "sRGB format, decoded by the sampler",
                         (true, compose::Encoding::SrgbValues) => "UNORM decoded with the sRGB curve",
+                        (true, compose::Encoding::Pq) => "HDR10 title: ST.2084 PQ BT.2020 decoded to absolute linear (#217)",
+                        (true, compose::Encoding::ScRgb) => "HDR10 title: float taken as scRGB (80 nits = 1.0, #217)",
                     },
                     self.extent.width,
                     self.extent.height,

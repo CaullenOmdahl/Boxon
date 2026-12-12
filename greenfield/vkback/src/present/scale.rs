@@ -21,9 +21,14 @@
 //! as the stand-in for the console's display gamma; the error against a pure 2.2 or 2.4 power is
 //! a fraction of an 8-bit step after the averaging and does not change the shape of the result.
 //! Float sources are taken as already linear and averaged as they are (the old blit passed them
-//! through unchanged too; no float source has been presented so far). A 10-bit source (HDR10 would
-//! be PQ, not sRGB) is not handled specially: it is treated like UNORM and counted in the log
-//! line; none has been presented so far.
+//! through unchanged too; no float source has been presented so far). A 10-bit source of an SDR
+//! title is treated like UNORM (sRGB values) and counted in the log line.
+//!
+//! HDR10 (#217): a title told HDR10 presents PQ (10-bit) or scRGB (float) frames, decoded by the
+//! shader to absolute linear BT.2020; on an HDR10 swapchain the output is ST.2084 PQ written by a
+//! second pipeline (`present_scale_hdr`, the same shader built with `PRESENT_HDR`) into an `rgba16f`
+//! intermediate, blitted 1:1 into the 10-bit swapchain (a blit converts float to UNORM; the values
+//! are PQ code values already). An SDR frame keeps the `rgba8` pipeline and intermediate unchanged.
 //!
 //! Build input: shaders/present_scale.spv is gitignored like the other .spv files; make it with
 //! `glslc --target-env=vulkan1.2 shaders/present_scale.comp -o shaders/present_scale.spv` (the loop in
@@ -38,6 +43,16 @@ use crate::dev::Dev;
 use ash::vk;
 
 const SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/present_scale.spv"));
+const SPV_HDR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/present_scale_hdr.spv"));
+
+/// The intermediate's format: `rgba16f` for PQ output (#217), else `rgba8` (#216, unchanged).
+pub fn inter_format(pq_out: bool) -> vk::Format {
+    if pq_out {
+        vk::Format::R16G16B16A16_SFLOAT
+    } else {
+        vk::Format::R8G8B8A8_UNORM
+    }
+}
 
 struct Inter {
     image: vk::Image,
@@ -45,6 +60,7 @@ struct Inter {
     view: vk::ImageView,
     w: u32,
     h: u32,
+    fmt: vk::Format,
 }
 
 pub struct Scale {
@@ -52,6 +68,8 @@ pub struct Scale {
     set_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
     pipe: vk::Pipeline,
+    /// The `PRESENT_HDR` build (rgba16f output) for PQ frames (#217).
+    pipe_hdr: vk::Pipeline,
     pool: vk::DescriptorPool,
     set: vk::DescriptorSet,
     inter: Option<Inter>,
@@ -79,7 +97,6 @@ impl Scale {
     pub fn new(d: &Dev) -> Result<Scale, String> {
         let e = |what: &str, x: vk::Result| format!("present scale {what}: {x}");
         unsafe {
-            let code: Vec<u32> = SPV.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
             let binds = [
                 vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE),
                 vk::DescriptorSetLayoutBinding::default().binding(1).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE),
@@ -90,6 +107,7 @@ impl Scale {
                 set_layout: vk::DescriptorSetLayout::null(),
                 layout: vk::PipelineLayout::null(),
                 pipe: vk::Pipeline::null(),
+                pipe_hdr: vk::Pipeline::null(),
                 pool: vk::DescriptorPool::null(),
                 set: vk::DescriptorSet::null(),
                 inter: None,
@@ -105,11 +123,31 @@ impl Scale {
             let pr = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(std::mem::size_of::<Push>() as u32)];
             let sl = [s.set_layout];
             s.layout = d.dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sl).push_constant_ranges(&pr), None).map_err(|x| e("layout", x))?;
-            let m = d.dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(|x| e("module", x))?;
-            let ci = vk::ComputePipelineCreateInfo::default().stage(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(m).name(c"main")).layout(s.layout);
-            let p = d.dev.create_compute_pipelines(vk::PipelineCache::null(), &[ci], None);
-            d.dev.destroy_shader_module(m, None);
-            s.pipe = p.map_err(|(_, x)| e("pipeline", x))?[0];
+            for (spv, out) in [(SPV, &mut s.pipe), (SPV_HDR, &mut s.pipe_hdr)] {
+                let code: Vec<u32> = spv
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| u32::from_le_bytes(*c))
+                    .collect();
+                let m = d
+                    .dev
+                    .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)
+                    .map_err(|x| e("module", x))?;
+                let ci = vk::ComputePipelineCreateInfo::default()
+                    .stage(
+                        vk::PipelineShaderStageCreateInfo::default()
+                            .stage(vk::ShaderStageFlags::COMPUTE)
+                            .module(m)
+                            .name(c"main"),
+                    )
+                    .layout(s.layout);
+                let p = d
+                    .dev
+                    .create_compute_pipelines(vk::PipelineCache::null(), &[ci], None);
+                d.dev.destroy_shader_module(m, None);
+                *out = p.map_err(|(_, x)| e("pipeline", x))?[0];
+            }
             let sizes = [
                 vk::DescriptorPoolSize::default().ty(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(2),
                 vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_IMAGE).descriptor_count(1),
@@ -126,19 +164,35 @@ impl Scale {
         self.inter.as_ref().map_or(vk::Image::null(), |i| i.image)
     }
 
-    /// Makes ready one frame: the intermediate for `bw` x `bh` (made again when the size changed;
-    /// the previous present is done, see `Presenter::show`), a view of `src` (and optional `over`) and the descriptors.
+    /// Makes ready one frame: the intermediate for `bw` x `bh` in [`inter_format`]`(pq_out)` (made
+    /// again when the size or format changed; the previous present is done, see `Presenter::show`), a
+    /// view of `src` (and optional `over`) and the descriptors.
     // reason: one frame's prepare step; the arguments are its independent inputs.
     #[allow(clippy::too_many_arguments)]
-    pub unsafe fn prepare(&mut self, d: &Dev, cb: vk::CommandBuffer, src: vk::Image, fmt: vk::Format, bw: u32, bh: u32, over: Option<(vk::Image, vk::Format)>) -> Result<(), String> {
+    pub unsafe fn prepare(
+        &mut self,
+        d: &Dev,
+        cb: vk::CommandBuffer,
+        src: vk::Image,
+        fmt: vk::Format,
+        bw: u32,
+        bh: u32,
+        over: Option<(vk::Image, vk::Format)>,
+        pq_out: bool,
+    ) -> Result<(), String> {
+        let ifmt = inter_format(pq_out);
         unsafe {
-            if self.inter.as_ref().is_some_and(|i| (i.w, i.h) != (bw, bh)) {
+            if self
+                .inter
+                .as_ref()
+                .is_some_and(|i| (i.w, i.h, i.fmt) != (bw, bh, ifmt))
+            {
                 self.free_inter();
             }
             if self.inter.is_none() {
                 let ci = vk::ImageCreateInfo::default()
                     .image_type(vk::ImageType::TYPE_2D)
-                    .format(vk::Format::R8G8B8A8_UNORM)
+                    .format(ifmt)
                     .extent(vk::Extent3D { width: bw, height: bh, depth: 1 })
                     .mip_levels(1)
                     .array_layers(1)
@@ -153,11 +207,15 @@ impl Scale {
                         return Err(format!("present scale memory: {e}"));
                     }
                 };
-                let view = d.dev.bind_image_memory(image, mem, 0).map_err(|e| e.to_string()).and_then(|()| {
-                    d.dev
-                        .create_image_view(&view_info(image, vk::Format::R8G8B8A8_UNORM), None)
-                        .map_err(|e| format!("present scale view: {e}"))
-                });
+                let view = d
+                    .dev
+                    .bind_image_memory(image, mem, 0)
+                    .map_err(|e| e.to_string())
+                    .and_then(|()| {
+                        d.dev
+                            .create_image_view(&view_info(image, ifmt), None)
+                            .map_err(|e| format!("present scale view: {e}"))
+                    });
                 let view = match view {
                     Ok(v) => v,
                     Err(e) => {
@@ -166,7 +224,14 @@ impl Scale {
                         return Err(e);
                     }
                 };
-                self.inter = Some(Inter { image, mem, view, w: bw, h: bh });
+                self.inter = Some(Inter {
+                    image,
+                    mem,
+                    view,
+                    w: bw,
+                    h: bh,
+                    fmt: ifmt,
+                });
                 let b = vk::ImageMemoryBarrier::default()
                     .dst_access_mask(vk::AccessFlags::SHADER_WRITE)
                     .old_layout(vk::ImageLayout::UNDEFINED)
@@ -202,11 +267,18 @@ impl Scale {
     }
 
     /// Records the dispatch of one frame `p` (`compose::Frame::push`; after the barrier that makes the
-    /// planes readable and `prepare` with the same planes).
+    /// planes readable and `prepare` with the same planes and `pq_out`). A PQ frame (#217) takes the
+    /// `rgba16f` pipeline.
     pub unsafe fn record(&self, cb: vk::CommandBuffer, p: &Push) {
         let (w, h) = (p.dst[0].max(0) as u32, p.dst[1].max(0) as u32);
+        let pq = (p.flags >> super::compose::flags::OUT_TRANSFER_SHIFT) & 3
+            == super::compose::Transfer::Pq as u32;
         unsafe {
-            self.dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipe);
+            self.dev.cmd_bind_pipeline(
+                cb,
+                vk::PipelineBindPoint::COMPUTE,
+                if pq { self.pipe_hdr } else { self.pipe },
+            );
             self.dev.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[self.set], &[]);
             self.dev.cmd_push_constants(cb, self.layout, vk::ShaderStageFlags::COMPUTE, 0, std::slice::from_raw_parts(std::ptr::from_ref(p).cast::<u8>(), std::mem::size_of::<Push>()));
             self.dev.cmd_dispatch(cb, w.div_ceil(8), h.div_ceil(8), 1);
@@ -276,6 +348,7 @@ impl Drop for Scale {
             self.dev.destroy_query_pool(self.queries, None);
             self.dev.destroy_descriptor_pool(self.pool, None);
             self.dev.destroy_pipeline(self.pipe, None);
+            self.dev.destroy_pipeline(self.pipe_hdr, None);
             self.dev.destroy_pipeline_layout(self.layout, None);
             self.dev.destroy_descriptor_set_layout(self.set_layout, None);
         }

@@ -29,6 +29,31 @@ fn main() {
             .unwrap_or_else(|e| panic!("{glslc} (shaderc) is needed to build vkback's shaders: {e}"));
         assert!(o.status.success(), "{glslc} {}: {}", p.display(), String::from_utf8_lossy(&o.stderr));
     }
+    // #217: the present compositor once more with an `rgba16f` output image for HDR10 (PQ code values
+    // need more than 8 bits); present/scale.rs picks the pipeline per frame.
+    {
+        let p = Path::new("shaders").join("present_scale.comp");
+        let spv = Path::new(&out).join("present_scale_hdr.spv");
+        let o = Command::new(&glslc)
+            .args([
+                "--target-env=vulkan1.2",
+                "-fshader-stage=compute",
+                "-DPRESENT_HDR",
+            ])
+            .arg(&p)
+            .arg("-o")
+            .arg(&spv)
+            .output()
+            .unwrap_or_else(|e| {
+                panic!("{glslc} (shaderc) is needed to build vkback's shaders: {e}")
+            });
+        assert!(
+            o.status.success(),
+            "{glslc} {} (PRESENT_HDR): {}",
+            p.display(),
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
     // The overlay's blend draw (src/present/blend.vert, blend.frag): SPIR-V words in a generated
     // Rust file, `include!`d by present/blend.rs.
     let mut rs = String::new();

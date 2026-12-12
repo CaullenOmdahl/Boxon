@@ -94,8 +94,25 @@ const FUNCS: [Entry; LIVE_OP_COUNT] = live_table(
         gpu_report,
         live_demote_take,
         umem_migrate,
+        live_hdr,
     ],
 );
+
+/// `OP_LIVE_HDR` (#217): what the title is told by `XDisplayTryEnableHdrMode` (`vkback::hdr`).
+extern "C" fn live_hdr(args: *mut c_void) -> i32 {
+    let c = unsafe { &mut *(args as *mut Call) };
+    let a = vkback::hdr::title_query();
+    log_line(&format!(
+        "vkback live: HDR mode asked: result {} ({})",
+        a.result, a.reason
+    ));
+    c.o[0] = u64::from(a.result);
+    for (o, v) in c.o[1..4].iter_mut().zip(a.info) {
+        *o = u64::from(v.to_bits());
+    }
+    c.ret = 0;
+    0
+}
 
 /// `OP_GPU_REPORT`: the device list and the choice `init` would make (same needs: umem with vkback on it).
 extern "C" fn gpu_report(args: *mut c_void) -> i32 {
@@ -111,6 +128,8 @@ extern "C" fn gpu_report(args: *mut c_void) -> i32 {
             }
         };
         let text = umem::gpusel::report(&devs, sel.as_deref(), umem::gpusel::Needs::umem(true), &notes, c.a[4] == 1);
+        // #217: whether this display offers HDR10 (boxon-gui disables forced HDR10 without it).
+        let text = vkback::hdr::annotate_report(&text, c.a[4] == 1, &vkback::hdr::display_probe());
         if c.a[0] != 0 && text.len() as u64 <= c.a[1] {
             // SAFETY: the PE side's buffer of a1 bytes, alive for the call.
             unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), c.a[0] as *mut u8, text.len()) };

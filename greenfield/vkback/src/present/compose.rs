@@ -12,8 +12,20 @@
 //! 2. RCAS sharpens the scene alone;
 //! 3. plane 1 (the UI) is decoded to linear premultiplied alpha ([`AlphaMode`]), area filtered and
 //!    composited `ui + scene * (1 - a)`;
-//! 4. the result is encoded once, by the output [`Transfer`] (the single transfer-function site:
-//!    #217 adds HDR10/PQ there).
+//! 4. the result is encoded once, by the output [`Transfer`] (the single transfer-function site).
+//!
+//! HDR10 (#217): the working space depends on the scene. An SDR scene is linear BT.709 relative to
+//! SDR white (1.0 = paper white), as before. A scene the title renders in HDR ([`Encoding::Pq`]:
+//! ST.2084 BT.2020 10-bit; [`Encoding::ScRgb`]: linear BT.709 float, 1.0 = 80 nits) is decoded to
+//! *absolute* linear BT.2020 with 1.0 = 10000 nits, and the SDR UI plane is converted into it at paper
+//! white (`BT.709 -> BT.2020`, times paper white / 10000) before the composite. The output transfer
+//! is [`Transfer::Pq`] on an HDR10 swapchain (an SDR scene goes BT.709 -> BT.2020 -> paper white ->
+//! PQ there), and the sRGB curve on an SDR swapchain (an HDR scene is then converted back to BT.709
+//! relative to paper white, highlights clipped with their hue kept, [`sdr_from_absolute`]). `pq_out` needs an `rgba16f`
+//! intermediate (`present_scale_hdr`), as 8 bits are too few for PQ.
+//!
+//! INVARIANT (#217): with an SDR scene and an SDR swapchain the flags, push values and shader math
+//! are exactly #216's (test `sdr_frames_are_unchanged_by_hdr10`).
 //!
 //! The flag bits ([`flags`]) are lockstep with the shader's `#define`s (test
 //! `shader_flag_bits_match_rust`).
@@ -25,6 +37,8 @@ use ash::vk;
 pub mod flags {
     /// Decode the scene's fetched values from sRGB (a UNORM image holding sRGB-encoded values).
     pub const DECODE_SCENE: u32 = 0x1;
+    /// The scene holds ST.2084 (PQ) BT.2020 code values: decode to absolute linear BT.2020 (#217).
+    pub const SCENE_PQ: u32 = 0x2;
     /// Composite the UI plane.
     pub const COMPOSITE: u32 = 0x4;
     /// Decode the UI's fetched values from sRGB.
@@ -35,6 +49,8 @@ pub mod flags {
     pub const UI_ALPHA_SHIFT: u32 = 5;
     /// Two bits: the output [`super::Transfer`].
     pub const OUT_TRANSFER_SHIFT: u32 = 8;
+    /// The scene is scRGB (linear BT.709 float, 1.0 = 80 nits): to absolute linear BT.2020 (#217).
+    pub const SCENE_SCRGB: u32 = 0x400;
 }
 
 /// How a UI plane's alpha relates to its colour.
@@ -58,6 +74,8 @@ pub enum Transfer {
     Linear = 0,
     /// The piecewise sRGB curve (SDR).
     Srgb = 1,
+    /// SMPTE ST.2084 (PQ) in BT.2020: an HDR10 swapchain (#217).
+    Pq = 2,
 }
 
 /// How an image's values hold light.
@@ -69,6 +87,17 @@ pub enum Encoding {
     SrgbView,
     /// A float image: linear already.
     Linear,
+    /// ST.2084 (PQ) BT.2020 code values: a 10-bit scene of a title told HDR10 (#217).
+    Pq,
+    /// scRGB: linear BT.709, 1.0 = 80 nits (a float scene of a title told HDR10, #217).
+    ScRgb,
+}
+
+impl Encoding {
+    /// Decoded into the absolute (BT.2020, 1.0 = 10000 nits) working space.
+    pub fn absolute(self) -> bool {
+        matches!(self, Encoding::Pq | Encoding::ScRgb)
+    }
 }
 
 /// The encoding of an image of format `fmt`.
@@ -87,6 +116,26 @@ pub fn encoding(fmt: vk::Format) -> Encoding {
     }
 }
 
+/// The encoding of the scene image of format `fmt` given what the title was told (#217): a title
+/// told HDR10 presents PQ in its 10-bit UNORM formats and scRGB in float ones (the console's HDR10 and
+/// scRGB swap formats); anything else, and every frame of an SDR title, is [`encoding`]. This is the
+/// default path: it does not depend on the hypothesised plane colour-space word (U-TBD(#216)).
+pub fn scene_encoding(fmt: vk::Format, title: crate::hdr::TitleHdr) -> Encoding {
+    use vk::Format as F;
+    match (title, encoding(fmt)) {
+        (crate::hdr::TitleHdr::Hdr10, _)
+            if matches!(
+                fmt,
+                F::A2B10G10R10_UNORM_PACK32 | F::A2R10G10B10_UNORM_PACK32
+            ) =>
+        {
+            Encoding::Pq
+        }
+        (crate::hdr::TitleHdr::Hdr10, Encoding::Linear) => Encoding::ScRgb,
+        (_, e) => e,
+    }
+}
+
 /// One plane's validated `PresentX` parameters (defaults: the whole image into the whole letterbox
 /// rectangle, premultiplied, encoded as its format says).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -98,6 +147,8 @@ pub struct PlaneDesc {
     pub alpha: AlphaMode,
     /// The plane's colour space says linear light (overrides the format's encoding).
     pub linear: bool,
+    /// The plane's colour space says HDR10 (ST.2084 BT.2020; scene plane only, #217).
+    pub hdr10: bool,
 }
 
 /// The scene's and the UI's parameters for one present.
@@ -114,8 +165,9 @@ pub const COLOR_SPACE_HDR10: u32 = 12;
 
 impl PlaneDesc {
     /// Validates plane `index`'s decoded parameters for an image of `w` x `h`: what is implausible
-    /// (out of the image, empty, not finite, an unknown colour space, HDR10 before #217) is left at
-    /// its default and named in the returned list.
+    /// (out of the image, empty, not finite, an unknown colour space, HDR10 on the UI plane) is left
+    /// at its default and named in the returned list. HDR10 on the scene plane is taken (#217; only
+    /// with `VKB_PRESENT_PLANE_PARAMS=1`, the word's offset being U-TBD(#216)).
     ///
     /// The plane's alpha mode is read from the low two bits of its flags word (U-TBD(#216): 0/1
     /// premultiplied, 2 straight, 3 opaque); plane 0 (the scene, nothing under it) is opaque.
@@ -154,7 +206,8 @@ impl PlaneDesc {
         match p.color_space {
             COLOR_SPACE_SRGB => {}
             COLOR_SPACE_LINEAR => d.linear = true,
-            COLOR_SPACE_HDR10 => rejected.push("HDR10 colour space (#217)"),
+            COLOR_SPACE_HDR10 if index == 0 => d.hdr10 = true,
+            COLOR_SPACE_HDR10 => rejected.push("HDR10 colour space on the UI plane"),
             _ => rejected.push("colour space"),
         }
         d.alpha = if index == 0 {
@@ -175,7 +228,9 @@ impl PlaneDesc {
     }
 
     fn encoding(&self, fmt_enc: Encoding) -> Encoding {
-        if self.linear {
+        if self.hdr10 {
+            Encoding::Pq
+        } else if self.linear && fmt_enc != Encoding::ScRgb {
             Encoding::Linear
         } else {
             fmt_enc
@@ -198,7 +253,7 @@ impl PlaneDesc {
     }
 }
 
-/// The shader's push constants (`present_scale.comp` `P`; 96 bytes, under the 128 every device has).
+/// The shader's push constants (`present_scale.comp` `P`; 112 bytes, under the 128 every device has).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Push {
@@ -211,8 +266,12 @@ pub struct Push {
     pub scene_src: [f32; 4],
     pub ui_dst: [f32; 4],
     pub ui_src: [f32; 4],
+    /// #217: x = paper white / 10000 (SDR white in the absolute working space and the PQ output);
+    /// zero for an SDR frame (unused there).
+    pub hdr: [f32; 4],
 }
-const _: () = assert!(std::mem::size_of::<Push>() == 96);
+const _: () = assert!(std::mem::size_of::<Push>() == 112);
+const _: () = assert!(std::mem::offset_of!(Push, hdr) == 96);
 const _: () = assert!(std::mem::offset_of!(Push, scene_dst) == 32);
 
 /// A plane going into the compositor: its image size, how its values hold light, its parameters.
@@ -233,21 +292,43 @@ pub struct Frame {
     pub out: (u32, u32),
     pub filter: PresentFilter,
     pub sharpen: f32,
+    /// The swapchain is HDR10 (ST.2084): encode PQ (#217).
+    pub pq_out: bool,
+    /// SDR / UI paper white in nits (#217, `hdr::Settings`): where SDR white lands in HDR10.
+    pub paper_white_nits: f32,
 }
 
 impl Frame {
-    /// The output transfer: sRGB for a display-encoded scene, pass-through for a linear one.
+    fn scene_encoding(&self) -> Encoding {
+        self.scene.desc.encoding(self.scene.enc)
+    }
+
+    /// Whether this frame works in the absolute HDR space or writes PQ (needs the `hdr` push values).
+    pub fn hdr(&self) -> bool {
+        self.pq_out || self.scene_encoding().absolute()
+    }
+
+    /// The output transfer: PQ on an HDR10 swapchain; else sRGB for a display-encoded (or HDR,
+    /// converted back to SDR) scene, pass-through for a linear one.
     pub fn transfer(&self) -> Transfer {
-        match self.scene.desc.encoding(self.scene.enc) {
+        if self.pq_out {
+            return Transfer::Pq;
+        }
+        match self.scene_encoding() {
             Encoding::Linear => Transfer::Linear,
-            Encoding::SrgbValues | Encoding::SrgbView => Transfer::Srgb,
+            Encoding::SrgbValues | Encoding::SrgbView | Encoding::Pq | Encoding::ScRgb => {
+                Transfer::Srgb
+            }
         }
     }
 
     pub fn flags(&self) -> u32 {
         let mut f = (self.transfer() as u32) << flags::OUT_TRANSFER_SHIFT;
-        if self.scene.desc.encoding(self.scene.enc) == Encoding::SrgbValues {
-            f |= flags::DECODE_SCENE;
+        match self.scene_encoding() {
+            Encoding::SrgbValues => f |= flags::DECODE_SCENE,
+            Encoding::Pq => f |= flags::SCENE_PQ,
+            Encoding::ScRgb => f |= flags::SCENE_SCRGB,
+            Encoding::SrgbView | Encoding::Linear => {}
         }
         if self.filter == PresentFilter::Blit {
             f |= flags::BILINEAR;
@@ -283,22 +364,56 @@ impl Frame {
             scene_src,
             ui_dst,
             ui_src,
+            hdr: if self.hdr() {
+                [
+                    self.paper_white_nits / crate::hdr::PQ_MAX_NITS,
+                    0.0,
+                    0.0,
+                    0.0,
+                ]
+            } else {
+                [0.0; 4]
+            },
         }
     }
 
     /// Whether the frame goes through the compute compositor (`fsr_on`: the upscaler hook allows a
     /// compute enlargement) rather than one `vkCmdBlitImage`. A UI plane, sharpening or plane
-    /// rectangles always need it (the blit can do none of them); with the `scale` filter a shrink or
-    /// an allowed enlargement does too, with `blit` the plain blit takes those.
+    /// rectangles always need it (the blit can do none of them), and so does HDR10 (#217: PQ output or
+    /// an HDR scene, which only the shader converts); with the `scale` filter a shrink or an allowed
+    /// enlargement does too, with `blit` the plain blit takes those.
     pub fn needs_compute(&self, fsr_on: bool) -> bool {
         let (w, h, (bw, bh)) = (self.scene.w, self.scene.h, self.out);
         let shrink = bw < w || bh < h;
         let enlarge = bw > w || bh > h;
-        self.ui.is_some()
+        self.hdr()
+            || self.ui.is_some()
             || self.sharpen > 0.0
             || self.scene.desc.has_rects()
             || (self.filter == PresentFilter::Scale && (shrink || (enlarge && fsr_on)))
     }
+
+    /// Whether the plain-blit fallback (the compositor could not take the frame: source not
+    /// sampleable, or `Scale::prepare` failed) may copy the title's image into the swapchain.
+    ///
+    /// INVARIANT (#217): never for an HDR frame. The blit copies values as they are, so SDR values
+    /// in a PQ swapchain would read as up to 10000 nits, and PQ codes in an SDR one as a washed-out
+    /// picture; such a frame is left black (the cleared image) instead.
+    pub fn blit_may_copy_source(&self) -> bool {
+        !self.hdr()
+    }
+}
+
+/// An absolute linear BT.2020 colour (1.0 = 10000 nits) as linear BT.709 relative to paper white
+/// for an SDR swapchain (#217: a title told HDR10 whose swapchain came out SDR, and HDR10 shots):
+/// negatives clipped, then a colour brighter than paper white scaled down to it with its hue kept,
+/// so everything up to paper white is shown as an SDR display would and highlights clip. The
+/// shader's `sdr_from_absolute` is this (CPU reference, `compose/tests.rs`).
+pub fn sdr_from_absolute(rgb: [f32; 3], paper_white_nits: f32) -> [f32; 3] {
+    let s = crate::hdr::PQ_MAX_NITS / paper_white_nits;
+    let r = crate::hdr::mul3(&crate::hdr::BT2020_TO_BT709, rgb).map(|v| (v * s).max(0.0));
+    let m = r[0].max(r[1]).max(r[2]).max(1.0);
+    r.map(|v| v / m)
 }
 
 #[cfg(test)]

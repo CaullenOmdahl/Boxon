@@ -1,4 +1,7 @@
 //! GPU discovery (`boxon config --gpu-json` + sysfs fallback) and Rev 3 setup health checks.
+//!
+//! The same `--gpu-json` report carries the host display's HDR10 answer (#217: vkback's
+//! throwaway-surface probe, top-level `"hdr10"`), which gates the launcher's HDR10 choice.
 
 use std::path::Path;
 use std::process::Command;
@@ -36,6 +39,10 @@ pub struct HardwareReport {
     pub gpus: Vec<DetectedGpu>,
     pub selected_gpu: Option<String>,
     pub checks: Vec<SetupHealthCheck>,
+    /// The display offers an HDR10 (`HDR10_ST2084_EXT`, 10-bit) surface (#217, top-level
+    /// `"hdr10"` of `boxon config --gpu-json`); `None` when the probe could not say (older
+    /// runtime, no X display, sysfs fallback). Only `Some(false)` disables the HDR10 choice.
+    pub hdr10: Option<bool>,
 }
 
 impl HardwareReport {
@@ -71,7 +78,7 @@ pub fn detect_hardware(
     data_dir: &Path,
 ) -> HardwareReport {
     let runtime_res = RuntimeProbe::find_runtime(runtime_override, wine_override);
-    let gpus = query_gpus(
+    let (gpus, hdr10) = query_gpus(
         runtime_res
             .as_ref()
             .ok()
@@ -188,6 +195,7 @@ pub fn detect_hardware(
         gpus,
         selected_gpu,
         checks,
+        hdr10,
     }
 }
 
@@ -204,7 +212,8 @@ fn check_dir_writable(dir: &Path) -> bool {
     ok
 }
 
-fn query_gpus(boxon_bin: Option<&Path>) -> Vec<DetectedGpu> {
+/// The adapters, plus the display's HDR10 answer when the GPU enumerator gave one.
+fn query_gpus(boxon_bin: Option<&Path>) -> (Vec<DetectedGpu>, Option<bool>) {
     if let Some(bin) = boxon_bin
         && let Ok(out) = Command::new(bin).args(["config", "--gpu-json"]).output()
         && out.status.success()
@@ -212,7 +221,7 @@ fn query_gpus(boxon_bin: Option<&Path>) -> Vec<DetectedGpu> {
         let text = String::from_utf8_lossy(&out.stdout);
         let parsed = parse_gpu_json_minimal(&text);
         if !parsed.is_empty() {
-            return parsed;
+            return (parsed, parse_hdr10(&text));
         }
     }
 
@@ -220,18 +229,33 @@ fn query_gpus(boxon_bin: Option<&Path>) -> Vec<DetectedGpu> {
     {
         let sysfs = probe_linux_drm_sysfs();
         if !sysfs.is_empty() {
-            return sysfs;
+            return (sysfs, None);
         }
     }
 
-    vec![DetectedGpu {
+    let auto = DetectedGpu {
         name: "System Vulkan Adapter (Auto)".to_owned(),
         kind: "Auto".to_owned(),
         selector: String::new(),
         usable: true,
         detail: "Managed automatically by Boxon (`BOXON_GPU` unset).".to_owned(),
         vrs: None,
-    }]
+    };
+    (vec![auto], None)
+}
+
+/// The top-level `"hdr10"` of `boxon config --gpu-json` (#217): appended after `"chosen"`, so the
+/// last occurrence is the report's own. `null` or absent → `None`.
+pub(crate) fn parse_hdr10(raw: &str) -> Option<bool> {
+    let (_, rest) = raw.rsplit_once("\"hdr10\"")?;
+    let v = rest.trim_start_matches([':', ' ']);
+    if v.starts_with("true") {
+        Some(true)
+    } else if v.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 /// Lightweight parser for `boxon config --gpu-json` device entries without pulling in `serde_json`.
@@ -698,6 +722,22 @@ mod tests {
             r#"{"devices":[{"name":"A","type":"Discrete","pci":"0000:01:00.0","able":true,"missing":[],"vrs":true},{"name":"B","type":"Integrated","pci":"0000:02:00.0","able":true,"missing":[],"vrs":false}]}"#,
         );
         assert_eq!(vrs.iter().map(|g| g.vrs).collect::<Vec<_>>(), vec![Some(true), Some(false)]);
+
+        // The display's HDR10 answer (#217) is report-wide and does not disturb the devices.
+        let hdr = r#"{"devices":[{"name":"A","type":"Discrete","pci":"0000:01:00.0","able":true,"vrs":true}],"chosen":0,"hdr10":true}"#;
+        assert_eq!(parse_gpu_json_minimal(hdr).len(), 1);
+        assert_eq!(parse_gpu_json_minimal(hdr)[0].vrs, Some(true));
+        assert_eq!(parse_hdr10(hdr), Some(true));
+        assert_eq!(parse_hdr10(&hdr.replace("true}", "false}")), Some(false));
+        assert_eq!(
+            parse_hdr10(&hdr.replace(",\"hdr10\":true", ",\"hdr10\":null")),
+            None
+        );
+        assert_eq!(
+            parse_hdr10(r#"{"devices":[],"chosen":0}"#),
+            None,
+            "older runtimes do not say"
+        );
     }
 
     #[test]

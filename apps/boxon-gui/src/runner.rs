@@ -877,6 +877,14 @@ impl LaunchPlan {
         };
         let fps_native = !is_pw && cfg.fps_title_native;
         let fps_limit = if is_pw { 0 } else { cfg.fps_limit };
+        // INVARIANT (#217): PortWatch measures the SDR path only, so it always forces `sdr`; the
+        // locked Series profiles only exist while the HDR choice is `auto`/1000/203 (see
+        // `config::HdrChoice::native`), so the normalized values are what they run.
+        let hdr_mode = if is_pw {
+            "sdr"
+        } else {
+            crate::config::normalize_hdr_mode(&cfg.hdr_mode)
+        };
 
         let mut run_cmd = Vec::new();
         #[cfg(target_os = "linux")]
@@ -943,6 +951,12 @@ impl LaunchPlan {
                 "-r".to_owned(),
                 hz,
             ]);
+            // #217: gamescope only offers an HDR10 (ST.2084) surface to the nested client when
+            // its own HDR output is on; `auto` still lets vkback fall back to SDR when the display
+            // does not take it.
+            if hdr_mode != "sdr" {
+                run_cmd.push("--hdr-enabled".to_owned());
+            }
             if cfg.window_mode.eq_ignore_ascii_case("fullscreen") {
                 run_cmd.push("-f".to_owned());
             } else if cfg.window_mode.eq_ignore_ascii_case("borderless") {
@@ -1080,6 +1094,17 @@ impl LaunchPlan {
             crate::config::normalize_vrs_mode(&cfg.vrs_mode)
         };
         env.push(("VKB_VRS_MODE".to_owned(), vrs_mode.to_owned()));
+        // INVARIANT (#217): always push explicit HDR settings so a launcher run never inherits a
+        // stale `BOXON_HDR*` from the shell; vkback reads these first, then `overlay.conf`.
+        env.push(("BOXON_HDR".to_owned(), hdr_mode.to_owned()));
+        env.push((
+            "BOXON_HDR_NITS".to_owned(),
+            crate::config::normalize_hdr_peak_nits(cfg.hdr_peak_nits).to_string(),
+        ));
+        env.push((
+            "BOXON_HDR_PAPER_WHITE".to_owned(),
+            crate::config::normalize_hdr_paper_white(cfg.hdr_paper_white_nits).to_string(),
+        ));
         let window_mode = match cfg.window_mode.trim().to_ascii_lowercase().as_str() {
             "fullscreen" => "fullscreen",
             "windowed" => "windowed",
@@ -1897,6 +1922,7 @@ mod tests {
         );
         assert_eq!(env_get(&pw_plan.env, "BOXON_RT").as_deref(), Some("1"));
         assert_eq!(env_get(&pw_plan.env, "VKB_VRS_MODE").as_deref(), Some("native"));
+        assert_eq!(env_get(&pw_plan.env, "BOXON_HDR").as_deref(), Some("sdr"));
         assert_eq!(env_get(&pw_plan.env, "BOXON_FPS_LIMIT").as_deref(), Some("0"));
         assert_eq!(
             env_get(&pw_plan.env, "BOXON_FRAME_INTERVAL_MS").as_deref(),
@@ -1987,6 +2013,47 @@ mod tests {
         let vrs_off_cfg = EffectiveConfig::resolve(&crate::config::GlobalConfig { vrs_mode: "off".to_owned(), ..rt_off_global.clone() }, None);
         let vrs_off_plan = LaunchPlan::build_warm_and_run_commands(&rt, Path::new("/path/to/game.exe"), None, &vrs_off_cfg);
         assert_eq!(env_get(&vrs_off_plan.env, "VKB_VRS_MODE").as_deref(), Some("off"));
+        // HDR (#217): defaults (and the locked Series profiles) run auto/1000/203; Custom passes
+        // its own normalized values; PortWatch is forced to SDR (asserted above).
+        for plan in [&rt_off_plan, &ov_plan] {
+            assert_eq!(env_get(&plan.env, "BOXON_HDR").as_deref(), Some("auto"));
+            assert_eq!(
+                env_get(&plan.env, "BOXON_HDR_NITS").as_deref(),
+                Some("1000")
+            );
+            assert_eq!(
+                env_get(&plan.env, "BOXON_HDR_PAPER_WHITE").as_deref(),
+                Some("203")
+            );
+        }
+        let hdr_custom_cfg = EffectiveConfig::resolve(
+            &crate::config::GlobalConfig {
+                hdr_mode: "HDR10".to_owned(),
+                hdr_peak_nits: 1449,
+                hdr_paper_white_nits: 250,
+                ..rt_off_global.clone()
+            },
+            None,
+        );
+        assert!(hdr_custom_cfg.locked_profile().is_none());
+        let hdr_custom_plan = LaunchPlan::build_warm_and_run_commands(
+            &rt,
+            Path::new("/path/to/game.exe"),
+            None,
+            &hdr_custom_cfg,
+        );
+        assert_eq!(
+            env_get(&hdr_custom_plan.env, "BOXON_HDR").as_deref(),
+            Some("hdr10")
+        );
+        assert_eq!(
+            env_get(&hdr_custom_plan.env, "BOXON_HDR_NITS").as_deref(),
+            Some("1400")
+        );
+        assert_eq!(
+            env_get(&hdr_custom_plan.env, "BOXON_HDR_PAPER_WHITE").as_deref(),
+            Some("250")
+        );
 
         let manual_scale_global = crate::config::GlobalConfig {
             upscaler: "auto".to_owned(),
