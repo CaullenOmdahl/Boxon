@@ -923,6 +923,33 @@ pub(crate) mod tests {
         drop(held);
     }
 
+    /// `#284` review, DualSense parity with `#222`: for the same rumble,
+    /// trigger and lightbar state the reports are `#222`'s byte for byte but
+    /// for `valid_flag1`'s player-LED bit (`0x10`; USB byte 2, Bluetooth
+    /// byte 4) and the player-LED byte it validates (`0`, all off, for
+    /// player 0); the Bluetooth CRC follows. The vectors are `#222`'s pinned
+    /// ones (`usb_report_layout`, `bluetooth_report_layout_and_crc` at
+    /// `3b8a1bd`).
+    #[test]
+    fn dualsense_reports_match_222_but_for_the_player_led_flag() {
+        let mut usb = build_usb_report(STATE, LightbarMode::Dynamic);
+        assert_eq!((usb[2], usb[44]), (VALID_LIGHTBAR | VALID_PLAYER_LEDS, 0));
+        usb[2] &= !VALID_PLAYER_LEDS;
+        let mut want_222 = [0u8; 48];
+        want_222[..5].copy_from_slice(&[0x02, 0x0f, 0x04, 20, 10]);
+        want_222[11..14].copy_from_slice(&[0x01, 0, 40]);
+        want_222[22..25].copy_from_slice(&[0x01, 0, 30]);
+        want_222[45..].copy_from_slice(&[1, 2, 3]);
+        assert_eq!(usb, want_222);
+        for (sequence, first, crc_222) in [(0x1a, false, 0x6d63_7f48_u32), (0, true, 0xd73b_d826)] {
+            let mut bt = build_bluetooth_report(STATE, LightbarMode::Dynamic, sequence, first);
+            assert_eq!(bt[4] & VALID_PLAYER_LEDS, VALID_PLAYER_LEDS);
+            assert_eq!(bt[46], 0, "player 0 lights nothing");
+            bt[4] &= !VALID_PLAYER_LEDS;
+            assert_eq!(output_crc(&bt[..74]), crc_222, "first report: {first}");
+        }
+    }
+
     #[test]
     fn rumble_and_player_lights_never_undo_each_other() {
         let (out, pad) = usb();
