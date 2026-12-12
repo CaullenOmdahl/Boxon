@@ -51,6 +51,7 @@ Thank you to the maintainers and contributors of the broader Linux gaming, Vulka
 
 - **Wine, Wine-CachyOS & Valve Proton / `ntsync`:** PE64/Win32 execution environment, `ntsync` synchronization primitives, and the `cachyos-11.0` base powering `wine-cachyos-boxon-radv`.
 - **Khronos Group (Vulkan & SPIRV-Tools):** The Vulkan 1.3+ specification (`VK_KHR_dynamic_rendering`, `VK_KHR_ray_query`, `VK_EXT_descriptor_indexing`, `VK_EXT_map_memory_placed`) and `spirv-val` validation tooling used across our compiler gates.
+- **SDL3 (Simple DirectMedia Layer 3, `zlib` licence — © 1997–2026 Sam Lantinga & SDL contributors):** Boxon's native controller backend under Wine / Proton (`#296`, `greenfield/wine/input-unix`) loads the system's `libSDL3.so.0` at run time (`dlopen`) for gamepad input, rumble, trigger rumble, LEDs and DualSense effects. SDL3 is not vendored, linked or redistributed; no SDL source is copied (the event and enum values used are the public `SDL3/*.h` API).
 - **Rust & Desktop Libraries:** `ash`, `tauri`, `rusqlite`, `opus-pure` (`BSD-3-Clause`), `miniz_oxide`, `object`, `windows` / `windows-sys`, `serde` / `toml`, and `cargo-xwin`.
 
 ---

@@ -123,6 +123,7 @@ BO, exports a dma-buf, and mmaps it MAP_FIXED over ranges committed through `Vir
   other; `VirtualQuery` still says committed RW; `VirtualProtect` RO and back keeps data; `VirtualFree` of the first leaves
   the second intact. Raw syscalls (ioctl, mmap) from the .so are not trapped, because it is Linux code, not PE code.
 - **Live integration.** `umem` is linked into `greenfield/wine/vkback-unix` (`libvkback_unix.so`) and drives the default `BOXON_BACKEND=vulkan` Direct Vulkan backend, sharing the same Vulkan device with `vkback`.
+- **Input library (`#296`).** `wine/input-abi` (the versioned `#[repr(C)]` unix-call ABI, `ABI_VERSION`, shared by both sides) and `wine/input-unix` (`libboxon_input_unix.so`, cdylib exporting `__wine_unix_call_funcs`: hello, init, poll, output, effect, shutdown, quiet). It `dlopen`s `libSDL3.so.0` at `op::INIT` (no build-time SDL, nothing vendored) and is loaded from `crates/boxon-hle/src/modules/sdl_pads.rs` through `boxon-gpu-vk` `unixgate::load_unixlib`, exactly like `libvkback_unix.so` (class 1002 by path, else the `boxon_input.dll` builtin stub). Build in its own invocation: `cargo build --release -p input-unix` (`tools/build-boxon-vulkan.sh --input-only`).
 
 ## The title's page pool on umem (`BOXON_UMEM_POOL`)
 
