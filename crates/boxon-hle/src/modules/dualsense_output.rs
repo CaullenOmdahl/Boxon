@@ -631,6 +631,12 @@ impl<S: ReportSink> Output<S> {
         *lock(&self.port) = None;
     }
 
+    /// Whether a pad is attached: `false` after [`Output::detach`], and after
+    /// a refused write dropped the pad ([`Output::flush`]).
+    pub fn attached(&self) -> bool {
+        lock(&self.port).is_some()
+    }
+
     /// Writes the wanted state if the pad does not have it yet. A refused
     /// write drops the pad.
     pub fn flush(&self) {
@@ -926,9 +932,12 @@ pub(crate) mod tests {
         assert!(none.shutdown());
 
         let (out, pad) = usb();
+        assert!(out.attached());
         *lock(&pad.broken) = true;
         out.flush();
         assert!(lock(&out.port).is_none(), "a refused write drops the pad");
+        // `wgi_triggers` routes a slot back to XInput on this (#284).
+        assert!(!out.attached());
         out.set(STATE);
         out.flush();
         assert_eq!(pad.count(), 0);

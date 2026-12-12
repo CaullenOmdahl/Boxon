@@ -28,7 +28,8 @@
 //! **Shutdown.** `modules::before_process_end` zeroes every slot's motors
 //! (`Output::shutdown`), a crash or panic quiets them without waiting
 //! (`Output::quiet_now`), and a pad that stops playing a slot is zeroed when
-//! its sink drops.
+//! its sink drops. A pad whose `SetVibration` fails is dropped by its
+//! output, and the matcher then gives the slot back to XInput's grips.
 //!
 //! The pure half (matching, fingerprints, the platform) builds and is tested
 //! on every host; the WGI calls are in the Windows-only `host` module.
@@ -434,6 +435,19 @@ mod host {
         for slot in 0..PADS {
             let key = matching.pads[slot].map(|i| pads[i].key.clone());
             if key == keys[slot] {
+                // INVARIANT (#284): a refused `SetVibration` drops the
+                // output's pad (`Output::flush`); the slot's rumble then goes
+                // back to XInput's grip motors instead of nowhere. The pad
+                // is routed again once it stops playing the slot and returns.
+                if key.is_some()
+                    && !OUTPUTS[slot].attached()
+                    && ROUTED[slot].swap(false, Ordering::AcqRel)
+                {
+                    tracing::warn!(
+                        slot,
+                        "impulse triggers lost: Windows.Gaming.Input refused a write; XInput plays the slot"
+                    );
+                }
                 continue;
             }
             ROUTED[slot].store(false, Ordering::Release);

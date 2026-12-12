@@ -566,8 +566,7 @@ pub fn detect_windows(
         .filter(|r| r.xinput)
         .map(HidRecord::ids)
         .collect();
-    let mut xinput_ids = ig_ids.clone();
-    xinput_ids.extend(slots.iter().filter_map(|s| s.ids));
+    let xinput_ids = pads::xinput_ids(&ig_ids, &slots);
     let hex = |ids: Option<(u16, u16)>| {
         ids.map_or((String::new(), String::new()), |(v, p)| {
             (format!("{v:04x}"), format!("{p:04x}"))
