@@ -79,7 +79,9 @@ pub struct GlobalConfig {
     pub key_layout: String,
     /// Stand-in gamepad key bindings that differ from the defaults, by physical
     /// scancode (#274). Absent actions keep their default keys. Last field: TOML
-    /// writes tables after plain values.
+    /// writes tables after plain values. Read leniently: see
+    /// [`deserialize_key_bindings`].
+    #[serde(deserialize_with = "deserialize_key_bindings")]
     pub key_bindings: Overrides,
 }
 
@@ -427,6 +429,62 @@ where
 {
     let raw = Option::<String>::deserialize(deserializer)?;
     Ok(normalize_upscaler(raw.as_deref().unwrap_or("auto")))
+}
+
+/// Reads `[key_bindings]` without ever failing the whole file (#274).
+///
+/// INVARIANT (#274): `backend::get_bootstrap` loads the config with
+/// `unwrap_or_default()`, so one value `KeyEntry` cannot hold (`a = [70000]`,
+/// `a = [-1]`, `a = [true]`, `key_bindings = 5`) would otherwise reset *every*
+/// launcher setting, and the next save would write the defaults over the file.
+/// A bad key becomes an entry `Bindings::resolve` cannot use (the action keeps
+/// its defaults and the view reports it); a value that is not a list, or a
+/// `key_bindings` that is not a table, is ignored.
+fn deserialize_key_bindings<'de, D>(deserializer: D) -> std::result::Result<Overrides, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use boxon_core::key_bindings::KeyEntry;
+    use serde::de::IgnoredAny;
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Entry {
+        Key(KeyEntry),
+        Other(IgnoredAny),
+    }
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum List {
+        Keys(Vec<Entry>),
+        Other(IgnoredAny),
+    }
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Table {
+        Actions(std::collections::BTreeMap<String, List>),
+        Other(IgnoredAny),
+    }
+
+    let Table::Actions(actions) = Table::deserialize(deserializer)? else {
+        return Ok(Overrides::new());
+    };
+    Ok(actions
+        .into_iter()
+        .filter_map(|(id, list)| match list {
+            List::Keys(entries) => Some((
+                id,
+                entries
+                    .into_iter()
+                    .map(|e| match e {
+                        Entry::Key(key) => key,
+                        Entry::Other(_) => KeyEntry::Legacy("(not a key)".to_owned()),
+                    })
+                    .collect(),
+            )),
+            List::Other(_) => None,
+        })
+        .collect())
 }
 
 fn default_vulkan_backend() -> String {
