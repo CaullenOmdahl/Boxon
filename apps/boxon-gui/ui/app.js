@@ -1439,6 +1439,13 @@ function renderLogDrawer() {
 }
 
 function render() {
+  // #274: a key capture or conflict prompt belongs to the Settings page. Leaving it (sidebar,
+  // palette, problems link) cancels them; otherwise the next key typed anywhere would be
+  // swallowed and saved as a binding.
+  if (state.view !== "settings") {
+    state.keys.capture = null;
+    state.keys.conflict = null;
+  }
   applyTheme();
   const ctxEl = document.getElementById("titlebar-context");
   if (ctxEl) ctxEl.textContent = viewTitle(state.view);
@@ -2286,6 +2293,13 @@ function setupGlobalEvents() {
     },
     true
   );
+  // Focus loss cancels a waiting capture, so the first key typed after coming back is not
+  // taken as the new binding by surprise.
+  window.addEventListener("blur", () => {
+    if (!state.keys.capture) return;
+    state.keys.capture = null;
+    render();
+  });
   navigator.keyboard?.getLayoutMap?.().then((m) => {
     state.keys.layoutMap = m;
     if (state.view === "settings") render();
