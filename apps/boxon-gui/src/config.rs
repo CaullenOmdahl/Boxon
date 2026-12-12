@@ -73,6 +73,11 @@ pub struct GlobalConfig {
     /// (the runtime's own blue), `off`, or a fixed `blue`, `red`, `green`, `white` or `purple`. Dynamic is
     /// what the locked profiles require. Exported as `BOXON_DS_LIGHTBAR`.
     pub controller_lightbar: String,
+    /// `Hardware Convolution Reverb (XDsp)` (#219): the audio DSP's convolution streams compute
+    /// their reverb (`true`, the console's behaviour and what the locked Series S/X profiles
+    /// require) or output silence, a dry mix (`false`, Custom only). Exported as
+    /// `BOXON_XDSP=on|bypass`, read by `boxon-hle::modules::dsp` when the title connects.
+    pub xdsp_reverb: bool,
     /// Present scaling filter (#216): `scale` (linear-light area / Catmull-Rom, the console-authentic
     /// default the Series S/X profiles lock) or `blit` (bilinear). Written to `overlay.conf`
     /// `present_filter`, read by vkback at every present (also settable live from F10, Renderer).
@@ -151,6 +156,7 @@ impl Default for GlobalConfig {
             quad_sample_fades: true,
             trigger_haptics: "medium".to_owned(),
             controller_lightbar: "dynamic".to_owned(),
+            xdsp_reverb: true,
             present_filter: "scale".to_owned(),
             hdr_mode: "auto".to_owned(),
             hdr_peak_nits: HDR_PEAK_NITS_DEFAULT,
@@ -224,6 +230,7 @@ impl GlobalConfig {
             &self.vrs_mode,
             self.quad_sample_fades,
             controller_native(&self.trigger_haptics, &self.controller_lightbar),
+            self.xdsp_reverb,
             &self.present_filter,
             HdrChoice::of(&self.hdr_mode, self.hdr_peak_nits),
         )
@@ -284,6 +291,8 @@ pub struct EffectiveConfig {
     /// Global-only (no per-title override): controller trigger haptics and lightbar (#222).
     pub trigger_haptics: String,
     pub controller_lightbar: String,
+    /// Global-only (no per-title override): the audio DSP's convolution reverb (#219).
+    pub xdsp_reverb: bool,
     /// Global-only (no per-title override): the present scaling filter (#216).
     pub present_filter: String,
     /// Global-only: `BOXON_KEY_BINDINGS` for the run (#274), empty for the defaults.
@@ -350,6 +359,7 @@ impl EffectiveConfig {
             trigger_haptics: normalize_trigger_haptics(&global.trigger_haptics).to_owned(),
             controller_lightbar: normalize_controller_lightbar(&global.controller_lightbar)
                 .to_owned(),
+            xdsp_reverb: global.xdsp_reverb,
             present_filter: normalize_present_filter(&global.present_filter).to_owned(),
             key_bindings_env: global.key_bindings_env(),
             controller_env: global.controller.to_env(),
@@ -382,6 +392,7 @@ impl EffectiveConfig {
             &self.vrs_mode,
             self.quad_sample_fades,
             controller_native(&self.trigger_haptics, &self.controller_lightbar),
+            self.xdsp_reverb,
             &self.present_filter,
             HdrChoice::of(&self.hdr_mode, self.hdr_peak_nits),
         )
@@ -871,6 +882,7 @@ pub fn locked_profile(
     vrs_mode: &str,
     quad_sample_fades: bool,
     controller_native: bool,
+    xdsp_reverb: bool,
     present_filter: &str,
     hdr: HdrChoice<'_>,
 ) -> Option<&'static str> {
@@ -878,6 +890,7 @@ pub fn locked_profile(
         && quad_sample_fades
         && controller_native
         && hdr.native()
+        && xdsp_reverb
         && normalize_present_filter(present_filter) == "scale"
         && fps_title_native
         && present_mode.trim().eq_ignore_ascii_case("mailbox")
@@ -1344,6 +1357,40 @@ mod tests {
         ] {
             assert_eq!(normalize_controller_lightbar(raw), id, "{raw:?}");
         }
+    }
+
+    /// #219: the locked Series S/X profiles carry the hardware convolution reverb on; bypassing it
+    /// (a dry mix) is Custom, and an older config file without the key loads as on.
+    #[test]
+    fn xdsp_reverb_is_locked_on_by_a_profile_and_bypass_means_custom() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = GlobalConfig {
+            console_profile: "series-x".to_owned(),
+            output_resolution: "3840x2160".to_owned(),
+            present_mode: "mailbox".to_owned(),
+            shadow_scale: "native".to_owned(),
+            render_scale_auto: false,
+            render_scale: 0.67,
+            fps_title_native: true,
+            sharpen: 0.0,
+            aniso: "off".to_owned(),
+            upscaler: "auto".to_owned(),
+            ..GlobalConfig::default()
+        };
+        assert!(cfg.xdsp_reverb, "on by default");
+        assert_eq!(cfg.locked_profile(), Some("series-x"));
+        cfg.xdsp_reverb = false;
+        assert_eq!(cfg.locked_profile(), None);
+        let eff = EffectiveConfig::resolve(&cfg, None);
+        assert!(!eff.xdsp_reverb);
+        assert_eq!(eff.locked_profile(), None);
+        write_overlay_conf(dir.path(), &cfg).unwrap();
+        let body = std::fs::read_to_string(dir.path().join("overlay.conf")).unwrap();
+        assert!(body.contains("profile_mode = custom"));
+        let old: GlobalConfig = toml::from_str("console_profile = \"series-x\"\n").unwrap();
+        assert!(old.xdsp_reverb);
+        let saved: GlobalConfig = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
+        assert!(!saved.xdsp_reverb, "the choice round-trips");
     }
 
     /// `present_filter` (#216): `scale` by default and locked by the Series profiles (and
