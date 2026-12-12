@@ -1138,7 +1138,9 @@ mod tests {
                 emulate_at(EXCEPTION_ILLEGAL_INSTRUCTION, at as u64, 0, &mut xmm),
                 Some(6)
             );
-            assert_eq!(low(&xmm, 0), 0x44);
+            // The trap path's reference: bits 23:16 of the low quadword (0x66).
+            let want = crate::console_insn_decode::extrq(0x1122_3344_5566_7788, 8, 16);
+            assert_eq!((low(&xmm, 0), want), (0x66, 0x66));
             let mut old = 0;
             let next = page.add(0x1000).cast();
             assert_ne!(VirtualProtect(next, 0x1000, PAGE_NOACCESS, &mut old), 0);
