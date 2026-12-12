@@ -1216,9 +1216,12 @@ mod tests {
             ..ControllerSettings::default()
         };
         let v = view(&settings, "all");
-        let expected = if cfg!(windows) { "native" } else { "hid" };
-        assert_eq!(v.input_backend, expected);
-        assert_eq!(launch_backend(BackendRequest::Native).as_str(), expected);
+        // `hid` is Wine's / Windows' HID path everywhere (`backend::select`);
+        // `native` is Windows' own path, which under Wine means `hid`.
+        assert_eq!(v.input_backend, "hid");
+        let native = if cfg!(windows) { "native" } else { "hid" };
+        assert_eq!(launch_backend(BackendRequest::Native).as_str(), native);
+        assert_eq!(launch_backend(BackendRequest::Hid).as_str(), "hid");
         if !cfg!(windows) {
             // Wine's HID path: no impulse triggers on Xbox pads.
             let xbox = v.families.iter().find(|f| f.id == "xbox_series").unwrap();
