@@ -16,6 +16,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 # shellcheck source=tools/run-env.sh
 . "$SCRIPT_DIR/run-env.sh"
+# shellcheck source=tools/lib/gpu-lock.sh
+. "$SCRIPT_DIR/lib/gpu-lock.sh"
 
 PRESET=""
 DATA_DIR="${BOXON_DATA_DIR:-$HOME/.local/share/boxon/saves}"
@@ -93,9 +95,9 @@ if [[ "$GAMESCOPE_BACKEND" != "headless" && -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}
   [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]] || die "no desktop display found; run this from the desktop session"
 fi
 
-# One title run at a time: the same lock as smoke-gate.sh.
-exec 9>/tmp/boxon-smoke-gate.lock
-flock -n 9 || die "another Boxon run holds /tmp/boxon-smoke-gate.lock"
+# One title run at a time: the same lock as smoke-gate.sh. A person is at the keyboard, so a held
+# lock fails at once with the holder named; BOXON_GPU_LOCK_WAIT=<seconds> waits for it instead.
+BOXON_GPU_LOCK_WAIT="${BOXON_GPU_LOCK_WAIT:-0}" boxon_gpu_lock playtest || exit 1
 
 RUN="$OUT_ROOT/$(date +%Y%m%d-%H%M%S)-$PRESET"
 mkdir -p "$RUN"
