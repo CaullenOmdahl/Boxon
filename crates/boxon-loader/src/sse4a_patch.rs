@@ -663,14 +663,17 @@ mod tests {
     }
 
     /// A site traps until its threshold, is then a jump into a thunk, and runs natively (on any
-    /// CPU) to what the trap path computes: in one store, and in three across a 16-byte line.
+    /// CPU) to what the trap path computes: in two stores (`ud2`, then the jump) inside one
+    /// aligned 16 bytes, and in three across them.
     #[test]
     fn a_hot_site_becomes_a_native_thunk_with_the_trap_path_s_result() {
         let sites = t::Sites::<64>::new();
         let p = page();
         let insertq = [0xf2, 0x0f, 0x78, 0xc1, 0x10, 0x10, 0xc3];
         let extrq = [0x66, 0x0f, 0x78, 0xc0, 0x08, 0x14, 0xc3];
-        for (off, code, stores) in [(0x40, insertq, 1), (0x8d, extrq, 3), (0xc1, extrq, 1)] {
+        // INVARIANT (#271): `ud2` always goes first (`t::stores`), so a site inside one aligned
+        // 16 takes two stores, not one.
+        for (off, code, stores) in [(0x40, insertq, 2), (0x8d, extrq, 3), (0xc1, extrq, 2)] {
             let at = p + off;
             // SAFETY: the test's page.
             unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, code.len()) };
