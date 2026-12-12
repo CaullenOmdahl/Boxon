@@ -4,9 +4,9 @@
 
 use crate::scan::Scan;
 use crate::snapshot::{self, SparseMemory};
+use boxrec::event::{Parsed, Reader};
 use std::fs::File;
 use std::io;
-use vicrec::event::{Parsed, Reader};
 
 #[allow(unused_mut)]
 fn read_exact_at(f: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {

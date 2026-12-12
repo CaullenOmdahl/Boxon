@@ -13,7 +13,6 @@
 
 # Local configuration (contains paths to YOUR files)
 /boxon.toml
-/victory.toml
 .env
 .env.*
 

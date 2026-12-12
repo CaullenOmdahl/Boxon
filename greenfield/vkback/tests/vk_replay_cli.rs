@@ -105,7 +105,7 @@ fn an_explicit_shader_directory_allows_a_dry_run() {
     fs::create_dir(&containers).unwrap();
 
     // A synthetic frame with no calls, objects, views or memory blocks.
-    use vicrec::event;
+    use boxrec::event;
     let mut events = event::MAGIC.to_vec();
     let frame = 1u64.to_le_bytes();
     let start = [1u8, 0, 0, 0, 0, 0, 0, 0, 1];

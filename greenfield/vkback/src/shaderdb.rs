@@ -397,7 +397,7 @@ fn apply(c: &Connection, w: &Write) -> rusqlite::Result<()> {
 thread_local! {
     /// This thread's connections, by file.
     static CONNS: RefCell<Vec<Db>> = const { RefCell::new(Vec::new()) };
-    /// Separate read-only connections for legacy stores (never shared with read-write `CONNS`).
+    /// Separate read-only connections (`with_readonly`, never shared with read-write `CONNS`).
     static RO_CONNS: RefCell<Vec<(Db, Kind, u64, u64)>> = const { RefCell::new(Vec::new()) };
 }
 

@@ -402,6 +402,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "boxrec"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "libc",
+ "lz4_flex",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "brotli"
 version = "8.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1189,8 +1199,8 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "boxon-formats",
+ "boxrec",
  "lz4_flex",
- "vicrec",
 ]
 
 [[package]]
@@ -4429,16 +4439,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
-name = "vicrec"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "libc",
- "lz4_flex",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "vkback"
 version = "0.1.0"
 dependencies = [
@@ -4446,6 +4446,7 @@ dependencies = [
  "blake3",
  "boxon-formats",
  "boxon-vkshader",
+ "boxrec",
  "ccd",
  "frame",
  "libc",
@@ -4456,7 +4457,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "umem",
- "vicrec",
  "windows-sys 0.61.2",
 ]
 

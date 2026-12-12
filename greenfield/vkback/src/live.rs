@@ -26,7 +26,7 @@ use frame::texture::{self, TexKey, TextureInfo};
 use frame::views::{Resolved, TargetRecord, ViewTable};
 use crate::fx::{FxNew, HashMap};
 use std::sync::{Arc, Mutex};
-use vicrec::event::{Entry, Event, Parsed};
+use boxrec::event::{Entry, Event, Parsed};
 mod execpar;
 mod cmdstream;
 mod liststage;
@@ -473,7 +473,7 @@ impl Live {
         match i {
             Item::Event { kind, seq, at } => self.event(Event { kind: *kind, seq: *seq, payload: &bytes[at.clone()] }),
             Item::Execute { seq, at, slots, lists } => {
-                if let Parsed::Call { entry, this, args } = (Event { kind: vicrec::event::CALL, seq: *seq, payload: &bytes[at.clone()] }).parse() {
+                if let Parsed::Call { entry, this, args } = (Event { kind: boxrec::event::CALL, seq: *seq, payload: &bytes[at.clone()] }).parse() {
                     self.call(*seq, entry, this, args, slots, lists);
                 }
             }
@@ -498,9 +498,9 @@ impl Live {
     fn event(&mut self, e: Event<'_>) {
         // Timed by kind where an event can be long: creations, releases, title-memory writes.
         let label = match e.kind {
-            vicrec::event::CREATE => Some("live: ev create (objects, pipelines)"),
-            vicrec::event::GONE => Some("live: ev gone (destroy)"),
-            vicrec::event::WRITTEN => Some("live: ev title memory written (texture watch)"),
+            boxrec::event::CREATE => Some("live: ev create (objects, pipelines)"),
+            boxrec::event::GONE => Some("live: ev gone (destroy)"),
+            boxrec::event::WRITTEN => Some("live: ev title memory written (texture watch)"),
             _ => None,
         };
         let t0 = label.map(|_| crate::tick::Tick::now());
@@ -515,7 +515,7 @@ impl Live {
         if !demoted.is_empty() {
             self.be.refresh_demoted_texwatch(&demoted);
         }
-        if e.kind == vicrec::event::WRITTEN {
+        if e.kind == boxrec::event::WRITTEN {
             self.be.title_written(&crate::texwatch::parse_written(e.payload));
             return;
         }

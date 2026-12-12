@@ -10,9 +10,11 @@ fi
 
 BOXON_REPO="${BOXON_REPO:-$(cd "$(dirname "$SCRIPT_PATH")/.." && pwd)}"
 BIN_DIR="${BOXON_BIN_DIR:-$HOME/.cache/boxon-vulkan/bin}"
-PROTON="${BOXON_PROTON:-$HOME/.local/share/victory-proton/proton-custom/proton}"
+PROTON="${BOXON_PROTON:-$HOME/.local/share/boxon-proton/proton-custom/proton}"
 TITLE_EXE="${BOXON_TITLE_EXE:-}"
-FLAGS_FILE="${BOXON_FLAGS_FILE:-$HOME/Documents/Dev/GitHub/victory-proton-runtime/scripts/baseline_flags.env}"
+# INVARIANT (#267): no default flags file; baseline flags load only when `BOXON_FLAGS_FILE` is set
+# explicitly (AGENTS.md rule 10: GUI and CLI runs share identical default flags).
+FLAGS_FILE="${BOXON_FLAGS_FILE:-}"
 
 CONSOLE="series-s"
 UPSCALER_DEFAULT="6"
@@ -177,7 +179,7 @@ if [[ "$BAKE" == "1" ]]; then
 fi
 
 # Load baseline_flags.env defaults without clobbering user/Steam Launch Options overrides.
-if [[ -f "$FLAGS_FILE" ]]; then
+if [[ -n "$FLAGS_FILE" && -f "$FLAGS_FILE" ]]; then
     while IFS= read -r raw || [[ -n "$raw" ]]; do
         line="${raw#"${raw%%[![:space:]]*}"}"
         line="${line%"${line##*[![:space:]]}"}"
@@ -187,7 +189,6 @@ if [[ -f "$FLAGS_FILE" ]]; then
         key="${line%%=*}"
         val="${line#*=}"
         key="${key// /}"
-        [[ "$key" == "ENABLE_VICTORY_PLACED" ]] && continue
         # Strip surrounding quotes if present.
         if [[ "$val" =~ ^\"(.*)\"$ || "$val" =~ ^\'(.*)\'$ ]]; then
             val="${BASH_REMATCH[1]}"
@@ -198,8 +199,8 @@ if [[ -f "$FLAGS_FILE" ]]; then
     done < "$FLAGS_FILE"
 fi
 
-export STEAM_COMPAT_DATA_PATH="${STEAM_COMPAT_DATA_PATH:-$HOME/.local/share/victory-proton-custom}"
-export STEAM_COMPAT_CLIENT_INSTALL_PATH="${STEAM_COMPAT_CLIENT_INSTALL_PATH:-$HOME/.local/share/victory-proton}"
+export STEAM_COMPAT_DATA_PATH="${STEAM_COMPAT_DATA_PATH:-$HOME/.local/share/boxon-proton-custom}"
+export STEAM_COMPAT_CLIENT_INSTALL_PATH="${STEAM_COMPAT_CLIENT_INSTALL_PATH:-$HOME/.local/share/boxon-proton}"
 export SteamAppId=0
 export BOXON_BACKEND="${BOXON_BACKEND:-vulkan}"
 if [[ "$BOXON_BACKEND" == "vulkan" ]]; then
@@ -210,7 +211,7 @@ else
 fi
 export UMEM_LAZY_UNBIND="${UMEM_LAZY_UNBIND:-0}"
 export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-d3d12,d3d12core,dxgi,d3dcompiler_47=n}"
-export VKD3D_SHADER_CACHE_PATH="${VKD3D_SHADER_CACHE_PATH:-$HOME/.local/share/victory-proton-custom/vkd3d-cache}"
+export VKD3D_SHADER_CACHE_PATH="${VKD3D_SHADER_CACHE_PATH:-$HOME/.local/share/boxon-proton-custom/vkd3d-cache}"
 if [[ -n "$UPSCALER_DEFAULT" && -z "${BOXON_UPSCALER+x}" ]]; then
     export BOXON_UPSCALER="$UPSCALER_DEFAULT"
 fi

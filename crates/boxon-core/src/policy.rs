@@ -10,10 +10,9 @@ use std::path::{Component, Path, PathBuf};
 
 /// Marker file at the root of the source tree.
 pub const ROOT_MARKER: &str = ".boxon-root";
-const LEGACY_ROOT_MARKER: &str = ".victory-root";
 
 fn has_root_marker(dir: &Path) -> bool {
-    dir.join(ROOT_MARKER).is_file() || dir.join(LEGACY_ROOT_MARKER).is_file()
+    dir.join(ROOT_MARKER).is_file()
 }
 
 /// The source tree this binary was compiled from.
@@ -41,8 +40,8 @@ pub enum PolicyError {
 ///
 /// `path` does not have to exist yet. Two checks are made:
 /// 1. it is not below the source tree this binary was built from;
-/// 2. none of its ancestors contains `.boxon-root` (or the legacy root marker,
-///    catching other clones/copies of the repository).
+/// 2. none of its ancestors contains `.boxon-root`,
+///    catching other clones/copies of the repository.
 pub fn ensure_outside_repo(path: &Path) -> Result<(), PolicyError> {
     let resolved = resolve(path)?;
 
@@ -154,10 +153,6 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join(ROOT_MARKER), "").unwrap();
         assert!(ensure_outside_repo(&tmp.path().join("cache")).is_err());
-
-        let tmp_legacy = tempfile::tempdir().unwrap();
-        std::fs::write(tmp_legacy.path().join(LEGACY_ROOT_MARKER), "").unwrap();
-        assert!(ensure_outside_repo(&tmp_legacy.path().join("cache")).is_err());
     }
 
     #[test]

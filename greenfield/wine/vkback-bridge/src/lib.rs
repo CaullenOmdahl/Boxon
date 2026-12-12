@@ -320,7 +320,6 @@ fn renderer(rx: std::sync::mpsc::Receiver<Vec<u8>>) {
     // and recorded pipelines (the cold-cache test), and tests beside a store in use. Removal: not
     // planned (a path, not an A/B switch).
     let store = vkback::shaderstore::dir();
-    let legacy = vkback::shaderstore::legacy_dir();
     let live_cache = std::env::var_os("VKB_LIVE_CACHE").filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
     let db_base = live_cache.clone().unwrap_or_else(|| store.as_deref().map_or_else(|| dir.join("shader-db"), vkback::shaderstore::db_base));
     // translate-dir (greenfield/vkback/translate, built with `diagnostics` for the loop limit) and
@@ -349,18 +348,11 @@ fn renderer(rx: std::sync::mpsc::Receiver<Vec<u8>>) {
         }
     };
     let db = vkback::shaderdb::tr_path(&db_base, &folder);
-    let legacy_source = legacy.as_deref().map(vkback::shaderstore::source_path).filter(|p| p.is_file());
-    let legacy_db = if live_cache.is_none() && store.is_some() {
-        legacy.as_deref().map(|d| vkback::shaderdb::tr_path(&vkback::shaderstore::db_base(d), &folder)).filter(|p| p.is_file())
-    } else {
-        None
-    };
     log_line(&format!("vkback live: translator {} (build {build}), shader cache {folder}: {}", translate_dir.display(), db.display()));
     // Opens no file here: the databases are read on the translation threads and written on the
     // writer thread this starts (vkback shaderdb.rs names the thread of every access).
     let tools = vkback::shader::Tools::live(store.as_deref().map(vkback::shaderstore::source_path), db, translate_dir, probe)
-        .with_derivatives(derivatives)
-        .with_legacy(legacy_source, legacy_db);
+        .with_derivatives(derivatives);
     // Fail closed: a run without one of the tools gives a wrong picture that looks like a renderer
     // bug (rect-gs: the half-square grid, plan item 5), so the renderer refuses to start, loudly
     // in vk.log and on stderr (the run's log.txt), instead of a run that wastes its GPU minutes.

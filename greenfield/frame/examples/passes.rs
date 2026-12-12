@@ -1,9 +1,9 @@
 //! Lists the render passes (Targets..next Targets) of the lists executed in
 //! a present, smallest first, to pick a first pass to render.
+use boxrec::event::Entry;
 use frame::decode::Call;
 use frame::objects::Kind;
 use std::collections::{BTreeSet, HashMap};
-use vicrec::event::Entry;
 
 fn main() {
     let folder = std::path::PathBuf::from(std::env::args().nth(1).unwrap());

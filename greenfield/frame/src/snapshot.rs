@@ -1,13 +1,13 @@
 //! Sparse reads of `memory.bin` (`VICMEM02`/`VICMEM01`, see
-//! `vicrec::memfile`): the headers are walked (and the stored bytes skipped
+//! `boxrec::memfile`): the headers are walked (and the stored bytes skipped
 //! by seeking) to collect the snapshot's ranges, and only blocks that
 //! overlap a wanted address are decompressed. Never a full restore.
 
+use boxrec::restore::RangeSet;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
-use vicrec::restore::RangeSet;
 
 /// Title memory held sparsely: only the 4 KiB pages asked for.
 #[derive(Default)]

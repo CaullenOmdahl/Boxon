@@ -1,6 +1,6 @@
 //! `frame`: the replay skeleton for "one frame of the title on Vulkan".
 //!
-//! A native Linux replayer walks a console-level capture (`vicrec`) and
+//! A native Linux replayer walks a console-level capture (`boxrec`) and
 //! drives a [`backend::Backend`].
 //!
 //! Layers: [`decode`] (typed CALL/CREATE entries, layouts ported from the

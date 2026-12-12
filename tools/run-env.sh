@@ -6,9 +6,11 @@
 # RT_OFF, MIP_DROP, SHADOW_SCALE, STREAMING_BUDGET, FPS_LIMIT (each with a *_SET flag: 1 keeps an
 # explicit command-line value over the preset), MINI_HUD, TITLE_EXE, DATA_DIR_EFFECTIVE and BIN_DIR.
 
-RUNENV_PROTON_ROOT="$HOME/.local/share/victory-proton"
-RUNENV_PROTON="$RUNENV_PROTON_ROOT/proton-custom/proton"
-RUNENV_WINESERVER="$RUNENV_PROTON_ROOT/proton-custom/files/bin/wineserver"
+# The runner is `BOXON_PROTON` (the same variable scripts/boxon-steam-launch.sh and the launcher
+# read), else `~/.local/share/boxon-proton/proton-custom/proton`; its wineserver sits beside it.
+RUNENV_PROTON_ROOT="$HOME/.local/share/boxon-proton"
+RUNENV_PROTON="${BOXON_PROTON:-$RUNENV_PROTON_ROOT/proton-custom/proton}"
+RUNENV_WINESERVER="$(dirname "$RUNENV_PROTON")/files/bin/wineserver"
 RUNENV_OVERLAY_CONF="$HOME/.config/boxon/overlay.conf"
 RUNENV_OVERLAY_BAK=""
 
@@ -104,7 +106,7 @@ boxon_restore_overlay() {
 }
 
 boxon_kill_wineserver() {
-  local prefix="${WINEPREFIX:-${STEAM_COMPAT_DATA_PATH:-$HOME/.local/share/victory-proton-custom}/pfx}"
+  local prefix="${WINEPREFIX:-${STEAM_COMPAT_DATA_PATH:-$HOME/.local/share/boxon-proton-custom}/pfx}"
   WINEPREFIX="$prefix" "$RUNENV_WINESERVER" -k 2>/dev/null || true
 }
 
@@ -138,7 +140,7 @@ boxon_export_env() {
   export BOXON_HW_RT
   export BOXON_WINDOW_MODE="borderless"
   export BOXON_DATA_DIR="$DATA_DIR_EFFECTIVE"
-  export STEAM_COMPAT_DATA_PATH="$HOME/.local/share/victory-proton-custom"
+  export STEAM_COMPAT_DATA_PATH="$HOME/.local/share/boxon-proton-custom"
   export STEAM_COMPAT_CLIENT_INSTALL_PATH="$RUNENV_PROTON_ROOT"
   export PROTON_NO_PROTONFIXES="${PROTON_NO_PROTONFIXES:-1}"
   export PROTONFIXES_DISABLE="${PROTONFIXES_DISABLE:-1}"

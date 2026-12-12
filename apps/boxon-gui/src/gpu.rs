@@ -178,7 +178,7 @@ pub fn detect_hardware(
             steps: vec![
                 "Build `boxon.exe` with `tools/build-boxon-vulkan.sh` or set its path in Settings -> Developer options."
                     .to_owned(),
-                "On Linux running Windows binaries, install Victory Proton, Steam Proton, or Wine and configure its runner path."
+                "On Linux running Windows binaries, install Steam Proton or Wine and configure its runner path."
                     .to_owned(),
             ],
         },

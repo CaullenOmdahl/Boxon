@@ -1335,7 +1335,7 @@ mod tests {
         assert_eq!(release(allocator), 0);
     }
 
-    /// The recorded entries' numbers are the file format shared with vicrec (`event.rs`).
+    /// The recorded entries' numbers are the file format shared with boxrec (`event.rs`).
     #[cfg(all(windows, feature = "vklive"))]
     #[test]
     fn clear_unordered_access_view_entries_are_50_and_51() {
@@ -1365,7 +1365,7 @@ mod tests {
         assert!(state.set_quad_sample_mask(0));
     }
 
-    /// The recorded entry's number is the file format shared with vicrec (`event.rs`).
+    /// The recorded entry's number is the file format shared with boxrec (`event.rs`).
     #[cfg(all(windows, feature = "vklive"))]
     #[test]
     fn quad_sample_mask_entry_is_54() {

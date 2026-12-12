@@ -339,7 +339,7 @@ fn parse_env_defaults(contents: &str) -> Vec<(String, String)> {
             continue;
         };
         let key = k.trim().to_owned();
-        if key.is_empty() || key == "ENABLE_VICTORY_PLACED" {
+        if key.is_empty() {
             continue;
         }
         let mut val = v.trim();
@@ -374,10 +374,7 @@ fn find_env_proton(searched: &mut Vec<PathBuf>) -> Option<PathBuf> {
 fn find_boxon_proton(searched: &mut Vec<PathBuf>) -> Option<PathBuf> {
     let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
     let home = PathBuf::from(home);
-    let roots = [
-        home.join(".local/share/boxon-proton"),
-        home.join(".local/share/victory-proton"),
-    ];
+    let roots = [home.join(".local/share/boxon-proton")];
     for dir in &roots {
         for rel in ["proton-custom/proton", "proton-patched/proton"] {
             let cand = dir.join(rel);
@@ -526,11 +523,9 @@ fn resolve_compat_data_path() -> PathBuf {
     }
     if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
         let home = PathBuf::from(&home);
-        for rel in [".local/share/boxon-proton-custom", ".local/share/victory-proton-custom"] {
-            let compat = home.join(rel);
-            if compat.is_dir() {
-                return compat;
-            }
+        let compat = home.join(".local/share/boxon-proton-custom");
+        if compat.is_dir() {
+            return compat;
         }
     }
     if let Some(xdg_data) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
@@ -550,11 +545,9 @@ fn resolve_compat_client_path(runner: &Path) -> Option<PathBuf> {
     }
     if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
         let home = PathBuf::from(home);
-        for rel in [".local/share/boxon-proton", ".local/share/victory-proton"] {
-            let bp = home.join(rel);
-            if runner.starts_with(&bp) || bp.is_dir() {
-                return Some(bp);
-            }
+        let bp = home.join(".local/share/boxon-proton");
+        if runner.starts_with(&bp) || bp.is_dir() {
+            return Some(bp);
         }
         let steam_local = home.join(".local/share/Steam");
         if steam_local.is_dir() {
@@ -2288,7 +2281,6 @@ mod tests {
 export BOXON_OUTPUT=1920x1080
 export BOXON_AMBIENT_SPECULAR="0.5,0.6"
 BOXON_THIN='1'
-export ENABLE_VICTORY_PLACED=1
 INVALID_LINE
 "#,
         );

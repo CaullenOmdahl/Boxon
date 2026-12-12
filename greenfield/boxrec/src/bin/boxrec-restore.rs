@@ -1,10 +1,10 @@
-//! `vicrec-restore <folder> [--upto N] [--hold]`: rebuilds the title memory
+//! `boxrec-restore <folder> [--upto N] [--hold]`: rebuilds the title memory
 //! at the recorded addresses in this process and reports.
 //! `--upto N`: apply events up to the N-th present (0 = window start; the
 //! default is the start of the last present's window). `--hold` keeps the
 //! process alive (for inspecting `/proc/<pid>/maps`).
+use boxrec::restore::{AnonMmap, Clip, Counting, MemoryBackend, restore};
 use std::path::PathBuf;
-use vicrec::restore::{AnonMmap, Clip, Counting, MemoryBackend, restore};
 
 fn main() -> std::io::Result<()> {
     let mut folder = None;
@@ -26,7 +26,7 @@ fn main() -> std::io::Result<()> {
             _ => folder = Some(PathBuf::from(x)),
         }
     }
-    let folder = folder.expect("usage: vicrec-restore <folder> [--upto N] [--hold]");
+    let folder = folder.expect("usage: boxrec-restore <folder> [--upto N] [--hold]");
     let t = std::time::Instant::now();
     let mut backend: Box<dyn MemoryBackend> = if dry { Box::new(Counting::default()) } else { Box::new(AnonMmap::new()) };
     if let Some((start, end)) = window {

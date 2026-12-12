@@ -300,9 +300,9 @@ SWEEP_KEEP_WS=0
 # the server (rule 16: no orphan processes). Only reapers whose command names this sweep's run
 # directories are touched.
 cleanup_sweep() {
-  local run_prefix="${WINEPREFIX:-${STEAM_COMPAT_DATA_PATH:-$HOME/.local/share/victory-proton-custom}/pfx}"
+  local run_prefix="${WINEPREFIX:-${STEAM_COMPAT_DATA_PATH:-$HOME/.local/share/boxon-proton-custom}/pfx}"
   if [[ "$SWEEP_KEEP_WS" -eq 1 ]]; then
-    WINEPREFIX="$run_prefix" "$HOME/.local/share/victory-proton/proton-custom/files/bin/wineserver" -k 2>/dev/null || true
+    WINEPREFIX="$run_prefix" "$RUNENV_WINESERVER" -k 2>/dev/null || true
   fi
   local reapers r
   reapers="$(pgrep -f "^gamescopereaper -- $OUT_DIR/" || true)"

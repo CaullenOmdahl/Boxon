@@ -44,6 +44,25 @@ const EXCEPTIONS: &[(&str, &str)] = &[
 /// Text source files exempted only from the 512 KiB size limit (magic/NUL/encoded-run checks still run).
 const SIZE_EXCEPTIONS: &[&str] = &[];
 
+/// Names retired by #267 that must not come back: (lower-case needle, whether the match ignores
+/// ASCII case, what it was). The needles are assembled at run time so this file does not contain
+/// them itself. The capture format's on-disk magic (upper case) is deliberately not covered by the
+/// case-sensitive crate needle: it is a file-format identifier, not a crate or path name.
+fn retired_names() -> [(String, bool, &'static str); 2] {
+    [
+        (
+            ["vic", "tory"].concat(),
+            true,
+            "legacy upstream name (paths, env vars, markers)",
+        ),
+        (
+            ["vic", "rec"].concat(),
+            false,
+            "pre-rename capture crate name (now `boxrec`)",
+        ),
+    ]
+}
+
 /// Signatures of formats that must never be committed.
 const FORBIDDEN_MAGIC: &[(&[u8], &str)] = &[
     (b"MZ", "PE executable"),
@@ -178,12 +197,33 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     }
     if content.contains(&0) {
         problems.push("binary content (NUL bytes)".to_owned());
-    } else if let Some(run) = longest_encoded_run(content)
-        && run > MAX_ENCODED_RUN
-    {
-        problems.push(format!("{run}-character hex/base64 run (embedded data?)"));
+    } else {
+        problems.extend(retired_name_problems(path, content));
+        if let Some(run) = longest_encoded_run(content)
+            && run > MAX_ENCODED_RUN
+        {
+            problems.push(format!("{run}-character hex/base64 run (embedded data?)"));
+        }
     }
     problems
+}
+
+/// Retired names (`retired_names`) found in `path` or `content`. Pure, for testing.
+fn retired_name_problems(path: &str, content: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(content);
+    let lower_text = text.to_ascii_lowercase();
+    let lower_path = path.to_ascii_lowercase();
+    retired_names()
+        .into_iter()
+        .filter(|(needle, any_case, _)| {
+            if *any_case {
+                lower_text.contains(needle.as_str()) || lower_path.contains(needle.as_str())
+            } else {
+                text.contains(needle.as_str()) || path.contains(needle.as_str())
+            }
+        })
+        .map(|(_, _, what)| format!("contains a retired name: {what} (#267)"))
+        .collect()
 }
 
 /// Longest run of characters that could be hex or base64 payload.
@@ -224,6 +264,33 @@ mod tests {
             !check("a.rs", &vec![b'a'; 600 * 1024]).is_empty(),
             "too big"
         );
+    }
+
+    #[test]
+    fn rejects_retired_names_but_not_the_capture_magic() {
+        // INVARIANT (#267): the retired upstream name and the pre-rename crate name stay out.
+        let upstream = ["Vic", "tory"].concat();
+        let krate = ["vic", "rec"].concat();
+        assert!(!check("a.rs", format!("// {upstream}-proton\n").as_bytes()).is_empty());
+        assert!(
+            !check(
+                "a.sh",
+                format!("x=~/.local/share/{}\n", upstream.to_ascii_uppercase()).as_bytes()
+            )
+            .is_empty()
+        );
+        assert!(!check(&format!("greenfield/{krate}/Cargo.toml"), b"[package]\n").is_empty());
+        assert!(!check("a.rs", format!("use {krate}::event;\n").as_bytes()).is_empty());
+        // The capture file's magic bytes are a format identifier, not a crate name.
+        let magic = ["VIC", "REC02"].concat();
+        assert!(
+            check(
+                "a.rs",
+                format!("const M: &[u8; 8] = b\"{magic}\";\n").as_bytes()
+            )
+            .is_empty()
+        );
+        assert!(check("a.rs", b"use boxrec::event;\n").is_empty());
     }
 
     #[test]

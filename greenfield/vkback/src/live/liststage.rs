@@ -710,7 +710,7 @@ impl Decoder {
 
     fn event(&mut self, kind: u8, seq: u64, payload: &[u8], at: Range<usize>, items: &mut Vec<Item>, counts: &mut [u64; 4]) {
         counts[0] += 1;
-        if kind == vicrec::event::SLOTS {
+        if kind == boxrec::event::SLOTS {
             let n = payload.len() / 20;
             self.pending.reserve(n);
             let mut prev = self.pending.last().and_then(|r| (r.addr & DEDUPED == 0).then_some(r.addr));
@@ -736,11 +736,11 @@ impl Decoder {
             counts[2] += n as u64;
             return;
         }
-        if kind == vicrec::event::WRITTEN {
+        if kind == boxrec::event::WRITTEN {
             items.push(Item::Event { kind, seq, at });
             return;
         }
-        if kind == vicrec::event::CALL && payload.len() >= 10 {
+        if kind == boxrec::event::CALL && payload.len() >= 10 {
             let entry = u16::from_le_bytes([payload[0], payload[1]]);
             let this = u64::from_le_bytes(payload[2..10].try_into().unwrap());
             let args = &payload[10..];
@@ -1075,7 +1075,7 @@ mod tests {
         let mut p = entry.to_le_bytes().to_vec();
         p.extend_from_slice(&this.to_le_bytes());
         p.extend_from_slice(args);
-        ev(out, vicrec::event::CALL, seq, &p);
+        ev(out, boxrec::event::CALL, seq, &p);
     }
 
     fn slots(out: &mut Vec<u8>, seq: u64, n: u64) {
@@ -1086,7 +1086,7 @@ mod tests {
                 p.extend_from_slice(&w.to_le_bytes());
             }
         }
-        ev(out, vicrec::event::SLOTS, seq, &p);
+        ev(out, boxrec::event::SLOTS, seq, &p);
     }
 
     fn execute(out: &mut Vec<u8>, seq: u64, queue: u64, lists: &[u64]) {
@@ -1148,7 +1148,7 @@ mod tests {
         call(&mut s, 6, Entry::ListReset as u16, a, &[0; 16]);
         call(&mut s, 7, Entry::ListClose as u16, a, &[]);
         execute(&mut s, 8, 0x900, &[a]);
-        ev(&mut s, vicrec::event::GONE, 9, &a.to_le_bytes());
+        ev(&mut s, boxrec::event::GONE, 9, &a.to_le_bytes());
         execute(&mut s, 10, 0x900, &[a]);
         let mut dec = Decoder::default();
         let d = dec.decode(s);
@@ -1223,7 +1223,7 @@ mod tests {
                     p.extend_from_slice(&w.to_le_bytes());
                 }
             }
-            ev(out, vicrec::event::SLOTS, seq, &p);
+            ev(out, boxrec::event::SLOTS, seq, &p);
         };
         let mut s = vec![];
         call(&mut s, 1, Entry::ListReset as u16, a, &[0; 16]);
