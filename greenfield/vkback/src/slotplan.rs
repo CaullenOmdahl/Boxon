@@ -427,7 +427,7 @@ pub(crate) struct CachedPlanInput<'a> {
     pub(crate) uav_image_slots: &'a slotcache::SlotBits,
     pub(crate) structure_views: &'a std::collections::HashMap<u32, rtas::StructureViewBinding>,
     pub(crate) fresh_images: &'a std::collections::HashMap<vk::Image, u64>,
-    pub(crate) paced_set: &'a HashSet<u64>,
+    pub(crate) paced_set: &'a HashMap<u64, u8>,
     pub(crate) retry_bloom: Option<[u64; 16]>,
     pub(crate) heap_slots: u32,
     pub(crate) strides_cap: u64,
@@ -491,7 +491,7 @@ pub(crate) fn try_cached_blob<'a>(
             if *srv && input.uav_image_slots.contains(idx) {
                 return None;
             }
-            if !input.paced_set.is_empty() && input.paced_set.contains(&addr) {
+            if !input.paced_set.is_empty() && input.paced_set.contains_key(&addr) {
                 return None;
             }
             if *resource != 0 {
@@ -885,7 +885,7 @@ mod tests {
         let mut uav_image_slots = slotcache::SlotBits::new(64);
         let mut structure_views = std::collections::HashMap::new();
         let mut fresh_images = std::collections::HashMap::new();
-        let mut paced_set = HashSet::new();
+        let mut paced_set = HashMap::default();
         #[allow(clippy::too_many_arguments)]
         fn mk<'a>(
             cache: &'a ViewBlobCache,
@@ -895,7 +895,7 @@ mod tests {
             uav: &'a slotcache::SlotBits,
             sv: &'a std::collections::HashMap<u32, rtas::StructureViewBinding>,
             fresh: &'a std::collections::HashMap<vk::Image, u64>,
-            paced: &'a HashSet<u64>,
+            paced: &'a HashMap<u64, u8>,
             bloom: Option<[u64; 16]>,
         ) -> CachedPlanInput<'a> {
             CachedPlanInput {
@@ -947,7 +947,7 @@ mod tests {
         assert!(try_cached_blob(&input, 0x1000, Some(6), uav_tb_words).is_none());
 
         // paced_set reject.
-        paced_set.insert(0x1000);
+        paced_set.insert(0x1000, 3);
         let input = mk(&cache, &gone, &images, &read_hooks, &uav_image_slots, &structure_views, &fresh_images, &paced_set, None);
         assert!(try_cached_blob(&input, 0x1000, Some(5), srv_words).is_none());
         paced_set.clear();
