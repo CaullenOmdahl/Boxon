@@ -11,6 +11,9 @@
 RUNENV_PROTON_ROOT="$HOME/.local/share/boxon-proton"
 RUNENV_PROTON="${BOXON_PROTON:-$RUNENV_PROTON_ROOT/proton-custom/proton}"
 RUNENV_WINESERVER="$(dirname "$RUNENV_PROTON")/files/bin/wineserver"
+# The Proton compat-data folder (the Wine prefix is its `pfx`): its title-side caches and data live
+# inside it, so a different folder is a cold run.
+RUNENV_COMPAT_DATA="$HOME/.local/share/boxon-proton-custom"
 RUNENV_OVERLAY_CONF="$HOME/.config/boxon/overlay.conf"
 RUNENV_OVERLAY_BAK=""
 
@@ -105,8 +108,23 @@ boxon_restore_overlay() {
   fi
 }
 
+# boxon_check_runner TAG: stops the caller (exit 2) before anything runs when the runner is missing
+# (the default runner path is a Boxon-named folder, #267: a machine that still has its Proton under
+# another name must set BOXON_PROTON or link the folder, see docs/wiki/unknowns.md U-TBD(#267)), and
+# warns when the compat-data folder does not exist yet: Proton then makes a new prefix, and every
+# title-side cache in it starts cold (a run that cannot be compared with a cached baseline).
+boxon_check_runner() {
+  if [[ ! -x "$RUNENV_PROTON" ]]; then
+    echo "[$1] ERROR: Proton runner not found at $RUNENV_PROTON. Set BOXON_PROTON to a Proton 'proton' script or install one at $RUNENV_PROTON_ROOT/proton-custom (docs/wiki/unknowns.md U-TBD(#267))." >&2
+    exit 2
+  fi
+  if [[ ! -d "$RUNENV_COMPAT_DATA/pfx" ]]; then
+    echo "[$1] WARNING: no Wine prefix at $RUNENV_COMPAT_DATA/pfx: Proton creates a new one and every title-side cache in it starts cold." >&2
+  fi
+}
+
 boxon_kill_wineserver() {
-  local prefix="${WINEPREFIX:-${STEAM_COMPAT_DATA_PATH:-$HOME/.local/share/boxon-proton-custom}/pfx}"
+  local prefix="${WINEPREFIX:-${STEAM_COMPAT_DATA_PATH:-$RUNENV_COMPAT_DATA}/pfx}"
   WINEPREFIX="$prefix" "$RUNENV_WINESERVER" -k 2>/dev/null || true
 }
 
@@ -140,7 +158,7 @@ boxon_export_env() {
   export BOXON_HW_RT
   export BOXON_WINDOW_MODE="borderless"
   export BOXON_DATA_DIR="$DATA_DIR_EFFECTIVE"
-  export STEAM_COMPAT_DATA_PATH="$HOME/.local/share/boxon-proton-custom"
+  export STEAM_COMPAT_DATA_PATH="$RUNENV_COMPAT_DATA"
   export STEAM_COMPAT_CLIENT_INSTALL_PATH="$RUNENV_PROTON_ROOT"
   export PROTON_NO_PROTONFIXES="${PROTON_NO_PROTONFIXES:-1}"
   export PROTONFIXES_DISABLE="${PROTONFIXES_DISABLE:-1}"

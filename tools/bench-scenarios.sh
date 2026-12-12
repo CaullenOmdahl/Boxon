@@ -246,6 +246,7 @@ fi
 # Hardware RT is opt-in (BOXON_HW_RT=1; default 0): warm and bake with the same value smoke-gate.sh runs.
 # shellcheck source=tools/run-env.sh
 . "$SCRIPT_DIR/run-env.sh"
+boxon_check_runner bench-scenarios
 HW_RT_KEY="$(boxon_hw_rt_value)"
 declare -A WARM_RT=()
 while IFS='|' read -r S_NAME P_NAME _REST; do
@@ -300,7 +301,7 @@ SWEEP_KEEP_WS=0
 # the server (rule 16: no orphan processes). Only reapers whose command names this sweep's run
 # directories are touched.
 cleanup_sweep() {
-  local run_prefix="${WINEPREFIX:-${STEAM_COMPAT_DATA_PATH:-$HOME/.local/share/boxon-proton-custom}/pfx}"
+  local run_prefix="${WINEPREFIX:-${STEAM_COMPAT_DATA_PATH:-$RUNENV_COMPAT_DATA}/pfx}"
   if [[ "$SWEEP_KEEP_WS" -eq 1 ]]; then
     WINEPREFIX="$run_prefix" "$RUNENV_WINESERVER" -k 2>/dev/null || true
   fi

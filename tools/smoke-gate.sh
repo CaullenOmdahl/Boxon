@@ -262,6 +262,7 @@ if [[ -z "$TITLE_EXE" ]]; then
   echo "[smoke-gate] ERROR: no title executable found. Pass --title PATH or set BOXON_TITLE_EXE." >&2
   exit 2
 fi
+boxon_check_runner smoke-gate
 
 if [[ "$NO_BUILD" -eq 0 ]]; then
   BUILD_ARGS=(--vkback-only)
