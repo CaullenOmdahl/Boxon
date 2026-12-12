@@ -502,13 +502,21 @@ impl ControllerSettings {
         Calibrations::new(&self.calibration)
     }
 
-    /// The calibration entry `key` (`all` or a device id) has or inherits:
-    /// a device without its own entry gets `all`.
+    /// The calibration a run applies to the device `key` names (`all`, or a
+    /// device id as the launcher lists it), sanitized: `all` for `all` or a
+    /// key that is not a device id.
+    ///
+    /// INVARIANT (#297): resolved by [`Calibrations::lookup`], the runtime's
+    /// own rule (its serial's entry, else its ids' entry, else the only entry
+    /// with its ids for a key without a serial, else `all`), so the
+    /// launcher's editor and preview start from what a run applies, never
+    /// from `all` while an ids-only or serial entry is what the run uses.
     pub fn calibration_for(&self, key: &str) -> PadCal {
-        let own = calibrate::canonical_key(key).and_then(|k| self.calibration.get(&k).copied());
-        own.or_else(|| self.calibration.get(ALL_DEVICES).copied())
-            .unwrap_or_default()
-            .sanitized()
+        let cals = self.calibrations();
+        match calibrate::DeviceKey::parse(key) {
+            Some(k) => *cals.lookup(k.vendor, k.product, k.serial.as_deref()).0,
+            None => cals.all,
+        }
     }
 
     /// Sets the calibration of `key` (`all` or a device id), sanitized.
@@ -962,6 +970,43 @@ mod tests {
         s.calibration.insert("joypad".into(), PadCal::default());
         assert_eq!(s.notes(), [Note::UnknownDevice("joypad".into())]);
         assert!(s.normalized().calibration.is_empty());
+    }
+
+    /// `#297` review: the launcher's editor resolves a device as a run does
+    /// (`Calibrations::lookup`): a pad listed with its serial whose model has
+    /// an ids-only entry, or listed without a serial while one serial entry
+    /// has its ids, shows that entry, not `all`.
+    #[test]
+    fn the_editor_resolves_a_device_as_a_run_does() {
+        let mut s = ControllerSettings::default();
+        let dz = |v| PadCal {
+            left: calibrate::StickCal {
+                deadzone: v,
+                ..calibrate::StickCal::default()
+            },
+            ..PadCal::default()
+        };
+        s.set_calibration(ALL_DEVICES, dz(0.05)).unwrap();
+        s.set_calibration("054c:0ce6", dz(0.2)).unwrap();
+        s.set_calibration("057e:2009:abcd", dz(0.3)).unwrap();
+        let cals = s.calibrations();
+        for (key, (vendor, product), serial, want) in [
+            (
+                "054c:0ce6:a0ab51123456",
+                (0x054c, 0x0ce6),
+                Some("A0:AB:51:12:34:56"),
+                0.2,
+            ),
+            ("057e:2009", (0x057e, 0x2009), None, 0.3),
+            ("057e:2009:abcd", (0x057e, 0x2009), Some("ab-cd"), 0.3),
+            ("057e:2009:ffff", (0x057e, 0x2009), Some("ffff"), 0.05),
+            ("045e:0b12", (0x045e, 0x0b12), None, 0.05),
+        ] {
+            let shown = s.calibration_for(key);
+            assert_eq!(shown, *cals.lookup(vendor, product, serial).0, "{key}");
+            assert_eq!(shown.left.deadzone, want, "{key}");
+        }
+        assert_eq!(s.calibration_for(ALL_DEVICES).left.deadzone, 0.05);
     }
 
     #[test]

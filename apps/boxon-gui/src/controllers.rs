@@ -437,7 +437,8 @@ pub fn cal_preview(cal: &PadCal, axes: [f32; 6]) -> [f32; 6] {
     cal.sanitized().apply(axes)
 }
 
-/// The calibration `key` has or inherits, for the step's editor.
+/// The calibration a run applies to `key`, for the step's editor
+/// (`ControllerSettings::calibration_for`: the runtime's lookup rule).
 pub fn cal_for(settings: &ControllerSettings, key: &str) -> Option<PadCal> {
     calibrate::canonical_key(key).map(|k| settings.calibration_for(&k))
 }
@@ -870,7 +871,7 @@ pub fn controllers_cal_preview(cal: PadCal, axes: [f32; 6]) -> [f32; 6] {
     cal_preview(&cal, axes)
 }
 
-/// The calibration `device` has or inherits (`null` for a bad key).
+/// The calibration a run applies to `device` (`null` for a bad key).
 #[tauri::command]
 pub fn controllers_cal_get(settings: ControllerSettings, device: String) -> Option<PadCal> {
     cal_for(&settings, &device)
