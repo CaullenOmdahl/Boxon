@@ -109,12 +109,10 @@ fn reference(p: &Push, scene: &Img, ui: Option<&Img>) -> Img {
             }
             _ if dec => {
                 let a = c[3];
-                c[..3].iter_mut().for_each(|v| {
-                    *v = if a > 0.0 {
-                        decode((*v / a).max(0.0)) * a
-                    } else {
-                        decode(*v)
-                    }
+                c[..3].iter_mut().for_each(|x| {
+                    let v = x.clamp(0.0, a);
+                    let lin = if a > 0.0 { decode(v / a) * a } else { 0.0 };
+                    *x = lin + decode((*x - v).max(0.0));
                 });
             }
             _ => {}
@@ -1070,4 +1068,55 @@ fn shader_hdr_constants_match_hdr_rs() {
     ] {
         assert!(BLEND_FRAG.contains(c), "blend.frag's PQ constant {c}");
     }
+}
+
+/// INVARIANT (#216): a premultiplied UNORM UI texel whose colour exceeds its alpha (additive light:
+/// glows, `a` rounded down to a few 8-bit steps) stays bounded and continuous in `a`. Dividing the
+/// colour by a tiny alpha before the decode blew `rgb = 0.5, a = 1/255` up to ~390 (saturated white),
+/// while `a = 0` gave `decode(0.5)` = 0.21.
+#[test]
+fn premultiplied_ui_with_tiny_alpha_stays_bounded_and_continuous() {
+    let black = Img::fill(1, 1, [0.0, 0.0, 0.0, 1.0]);
+    let at = |a: f32| {
+        let f = frame((1, 1), Some((1, 1, AlphaMode::Premultiplied)), (1, 1), 0.0);
+        reference(&f.push(), &black, Some(&Img::fill(1, 1, [0.5, 0.5, 0.5, a])))
+            .at(0, 0)[0]
+    };
+    let zero = at(0.0);
+    assert!(close(zero, 0.5, 1e-5), "a = 0: additive, {zero}");
+    for k in 1..=8 {
+        let a = k as f32 / 255.0;
+        let v = at(a);
+        assert!(
+            (v - zero).abs() < 0.03,
+            "a = {k}/255: {v} jumps away from the a = 0 value {zero}"
+        );
+    }
+    // A valid premultiplied texel (colour <= alpha) is unchanged by the excess term.
+    let valid = at(0.5);
+    assert!(close(valid, encode(decode(1.0) * 0.5), 1e-5), "{valid}");
+}
+
+/// A pass-through (linear transfer, never encoded) scene: the UI plane is composited as stored, as
+/// before #216. Decoding it to linear and then writing it unencoded darkened every UI pixel (an
+/// opaque 0.5 grey was shown as 0.21).
+#[test]
+fn a_pass_through_scene_composites_the_ui_unencoded() {
+    let mut f = frame((2, 2), Some((2, 2, AlphaMode::Opaque)), (2, 2), 0.0);
+    f.scene.enc = Encoding::Linear;
+    assert_eq!(f.transfer(), Transfer::Linear);
+    assert_eq!(f.flags() & flags::DECODE_UI, 0, "no decode without an encode");
+    let out = reference(
+        &f.push(),
+        &Img::fill(2, 2, [0.0, 0.0, 0.0, 1.0]),
+        Some(&Img::fill(2, 2, [0.5, 0.5, 0.5, 1.0])),
+    );
+    assert!(close(out.at(1, 1)[0], 0.5, 1e-6), "{}", out.at(1, 1)[0]);
+    // The same through a linear colour-space override of a UNORM scene.
+    let mut g = frame((2, 2), Some((2, 2, AlphaMode::Premultiplied)), (2, 2), 0.0);
+    g.scene.desc.linear = true;
+    assert_eq!(g.flags() & flags::DECODE_UI, 0);
+    // An encoding (sRGB) output still decodes the UI.
+    let h = frame((2, 2), Some((2, 2, AlphaMode::Premultiplied)), (2, 2), 0.0);
+    assert_ne!(h.flags() & flags::DECODE_UI, 0);
 }
