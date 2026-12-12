@@ -1005,6 +1005,23 @@ thread_local! {
     pub(in crate::emit) static TEST_RDNA: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
+/// Whether the host's shaders run on AMD RDNA hardware ([`set_host_rdna`]), whatever
+/// `BOXON_RDNA_FLOAT` keeps of [`host_rdna`]'s bits: the gate of
+/// [`super::bitcode::opt::F16STEP`] (#261).
+pub(in crate::emit) fn host_is_rdna() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HOST_IS_RDNA.get() {
+        return on;
+    }
+    HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`host_is_rdna`], for its thread only.
+    pub(in crate::emit) static TEST_HOST_IS_RDNA: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// The bits of [`super::rdna`] that count on this host.
 pub(in crate::emit) fn host_rdna() -> u32 {
     #[cfg(test)]

@@ -1,7 +1,119 @@
 //! VALU operand decode, modifiers, 64-bit helpers, 16-bit VALU, packed f16 ops, and the
 //! materialisation of lane conditions (`boolean`).
+//!
+//! The f32 -> f16 rounding sequences are free functions of the [`Shader`] and the block
+//! ([`f16_toward_zero_at`], [`f16_nearest_halves`], [`f16_nearest_step`]) so that
+//! `exact_tests` runs the instructions they emit; [`Lower::f16_nearest`] picks one (#261).
 
 use super::*;
+
+/// `|f|` (`dx.op.unary.f32` FAbs).
+fn fabs_at(s: &mut Shader, c: usize, f: V) -> V {
+    let f32t = s.t.f32;
+    s.op(c, "unary.f32", Attr::ReadNone, f32t, 6, &[f])
+}
+
+/// `f` as an f16 in the low bits, rounded toward zero: the nearest-even
+/// conversion, one step back toward zero where it rounded away (which
+/// also turns an overflow to infinity into the largest finite half).
+/// A NaN gives what the host's conversion makes of it.
+pub(super) fn f16_toward_zero_at(s: &mut Shader, c: usize, f: V) -> V {
+    let i32t = s.t.i32;
+    let h = s.op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]);
+    let f32t = s.t.f32;
+    let back = s.op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[h]);
+    let (fa, ba) = (fabs_at(s, c, f), fabs_at(s, c, back));
+    // Ordered: never for NaN.
+    let away = s.m.cmp(c, pred::OGT, ba, fa);
+    let one = s.m.i32(1);
+    let stepped = s.m.bin(c, Bin::Sub, h, one);
+    s.m.select(c, away, stepped, h)
+}
+
+/// `f` as an f16 in the low bits, rounded to nearest, ties to even, in halves: the
+/// conversion toward zero ([`f16_toward_zero_at`]), or the next half away from zero where
+/// that one is nearer, or as near and the first one odd. Past the largest half the next
+/// one counts as 2^16, the bound IEEE rounds by, so 65520 and up become infinity. A NaN
+/// gives what the host's conversion makes of it. 25 instructions.
+/// (`f` is an f32 result of two halves where the console rounds; rounding it again to 16
+/// bits gives the rounding of the exact result, 24 bits being more than twice 11 and two.)
+pub(super) fn f16_nearest_halves(s: &mut Shader, c: usize, f: V) -> V {
+    let f32t = s.t.f32;
+    let lo = f16_toward_zero_at(s, c, f);
+    let (one, zero) = (s.m.i32(1), s.m.i32(0));
+    let hi = s.m.bin(c, Bin::Add, lo, one);
+    let size = |s: &mut Shader, h: V| {
+        let w = s.op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[h]);
+        fabs_at(s, c, w)
+    };
+    let (below, above) = (size(s, lo), size(s, hi));
+    let (magnitude, infinity) = (s.m.i32(0x7FFF), s.m.i32(0x7C00));
+    let m = s.m.bin(c, Bin::And, hi, magnitude);
+    let top = s.m.cmp(c, pred::EQ, m, infinity);
+    let bound = s.m.f32(65536.0f32.to_bits());
+    let above = s.m.select(c, top, bound, above);
+    let fa = fabs_at(s, c, f);
+    // (both differences are exact: the three values lie within one half's step)
+    let under = s.m.bin(c, Bin::Sub, fa, below);
+    let over = s.m.bin(c, Bin::Sub, above, fa);
+    // Ordered: never for NaN, which stays what the conversion made of it.
+    let nearer = s.m.cmp(c, pred::OLT, over, under);
+    let tie = s.m.cmp(c, pred::OEQ, over, under);
+    let odd = s.m.bin(c, Bin::And, lo, one);
+    let odd = s.m.cmp(c, pred::NE, odd, zero);
+    let tie = s.m.bin(c, Bin::And, tie, odd);
+    let up = s.m.bin(c, Bin::Or, nearer, tie);
+    s.m.select(c, up, hi, lo)
+}
+
+/// `f` as an f16 in the low bits, rounded to nearest, ties to even, by a power-of-two
+/// step on the f32 ([`bitcode::opt::F16STEP`], #261): the same half as
+/// [`f16_nearest_halves`] for every f32 on every host the tests model (conversion to
+/// nearest or toward zero, denormals kept or flushed), NaNs bit for bit. 14 instructions.
+///
+/// `f` is rounded while it is still an f32: scaled by the inverse of the spacing of the
+/// halves around it (`2^(e - 10)` for `|f|` in `[2^e, 2^(e+1))`, at least `2^-24`, the
+/// spacing of the subnormal halves), rounded to an integer to nearest even (`Round_ne`),
+/// and scaled back. Both scales are powers of two applied to values within the f32's
+/// normal range, so exact; the result is a half already (at most 11 significant bits,
+/// at least `2^-24` apart), so the host's conversion, whichever way it rounds, cannot
+/// move it. A carry out of the top mantissa bit lands on the next power of two, which
+/// is a half too: no integer carry to propagate. From 65520 up the nearest half is
+/// infinity: `f * inf`. A NaN takes none of that arithmetic and goes to the conversion
+/// as it is, so its half is the host's conversion of it, as in the halves sequence.
+// INVARIANT (#261): only exact float operations on the way to `legacyF32ToF16` (a
+// power-of-two scale each side of `Round_ne`); never an add-and-subtract of a large
+// constant, which a driver may fold away. The NaN select must stay last: a NaN through
+// a multiply may come out another NaN.
+pub(super) fn f16_nearest_step(s: &mut Shader, c: usize, f: V) -> V {
+    let (i32t, f32t) = (s.t.i32, s.t.f32);
+    let bits = s.m.cast(c, Cast::Bitcast, f, i32t);
+    // The exponent field, no lower than that of 2^-14 (the smallest normal half).
+    let exponent = s.m.i32(0x7F80_0000);
+    let e = s.m.bin(c, Bin::And, bits, exponent);
+    let least = s.m.i32(0x3880_0000);
+    let e = s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[e, least]);
+    // The spacing 2^(e - 10) and its inverse (1 / 2^k has the bits `0x7F00_0000 - bits(2^k)`).
+    let ten = s.m.i32(10 << 23);
+    let step = s.m.bin(c, Bin::Sub, e, ten);
+    let one_over = s.m.i32(0x7F00_0000);
+    let scale = s.m.bin(c, Bin::Sub, one_over, step);
+    let scale = s.m.cast(c, Cast::Bitcast, scale, f32t);
+    let q = s.m.bin(c, Bin::Mul, f, scale);
+    let n = s.op(c, "unary.f32", Attr::ReadNone, f32t, 26, &[q]);
+    let step = s.m.cast(c, Cast::Bitcast, step, f32t);
+    let near = s.m.bin(c, Bin::Mul, n, step);
+    // 65520 and up (ordered: never a NaN) round to infinity.
+    let fa = fabs_at(s, c, f);
+    let bound = s.m.f32(65520.0f32.to_bits());
+    let below = s.m.cmp(c, pred::OLT, fa, bound);
+    let inf = s.m.f32(f32::INFINITY.to_bits());
+    let past = s.m.bin(c, Bin::Mul, f, inf);
+    let v = s.m.select(c, below, near, past);
+    let nan = s.m.cmp(c, pred::UNO, f, f);
+    let v = s.m.select(c, nan, f, v);
+    s.op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[v])
+}
 
 impl<'a> Lower<'a> {
     // ---- operands ----
@@ -231,62 +343,27 @@ impl<'a> Lower<'a> {
         )
     }
 
-    /// `f` as an f16 in the low bits, rounded toward zero: the nearest-even
-    /// conversion, one step back toward zero where it rounded away (which
-    /// also turns an overflow to infinity into the largest finite half).
+    /// `f` as an f16 in the low bits, rounded toward zero ([`f16_toward_zero_at`]).
     pub(super) fn f16_toward_zero(&mut self, f: V) -> V {
-        let c = self.cur;
-        let i32t = self.s.t.i32;
-        let h = self
-            .s
-            .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]);
-        let back = self
-            .s
-            .op(c, "legacyF16ToF32", Attr::ReadNone, self.s.t.f32, 131, &[h]);
-        let (fa, ba) = (self.unary(6, f), self.unary(6, back));
-        // Ordered: never for NaN.
-        let away = self.s.m.cmp(c, pred::OGT, ba, fa);
-        let one = self.s.m.i32(1);
-        let stepped = self.s.m.bin(c, Bin::Sub, h, one);
-        self.s.m.select(c, away, stepped, h)
+        f16_toward_zero_at(&mut self.s, self.cur, f)
     }
 
     /// `f` as an f16 in the low bits, rounded to nearest, ties to even, as the console's
     /// 16-bit float operations round, whatever the host's own conversion does: D3D lets
     /// `f32tof16` round toward zero, and the NVIDIA driver's does (measured on an RTX 4070:
-    /// `wave64_tests`). The conversion toward zero, or the next half away from zero where
-    /// that one is nearer, or as near and the first one odd. Past the largest half the next
-    /// one counts as 2^16, the bound IEEE rounds by, so 65520 and up become infinity.
-    /// (`f` is an f32 result of two halves here; rounding it again to 16 bits gives the
-    /// rounding of the exact result, 24 bits being more than twice 11 and two.)
+    /// `wave64_tests`). By [`f16_nearest_halves`], or by [`f16_nearest_step`] where
+    /// `BOXON_SHADER_OPT` asks for [`bitcode::opt::F16STEP`] and the host is AMD RDNA
+    /// ([`host_is_rdna`]): the same half for every f32 either way (`exact_tests`).
+    // INVARIANT (#261): `F16STEP` stays off on a host that does not declare itself RDNA
+    // (`set_host_rdna(false)` keeps the halves sequence; `set_vkback_host` declares RDNA on
+    // every vendor today, and the step sequence is exact on a toward-zero host too), and
+    // the translation fingerprint keys on the host kind whenever the bit is on
+    // (`emit::translation_fingerprint`).
     pub(super) fn f16_nearest(&mut self, f: V) -> V {
-        let c = self.cur;
-        let f32t = self.s.t.f32;
-        let lo = self.f16_toward_zero(f);
-        let (one, zero) = (self.s.m.i32(1), self.s.m.i32(0));
-        let hi = self.s.m.bin(c, Bin::Add, lo, one);
-        let size = |l: &mut Self, h: V| {
-            let w = l.s.op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[h]);
-            l.unary(6, w)
-        };
-        let (below, above) = (size(self, lo), size(self, hi));
-        let (magnitude, infinity) = (self.s.m.i32(0x7FFF), self.s.m.i32(0x7C00));
-        let m = self.s.m.bin(c, Bin::And, hi, magnitude);
-        let top = self.s.m.cmp(c, pred::EQ, m, infinity);
-        let bound = self.s.m.f32(65536.0f32.to_bits());
-        let above = self.s.m.select(c, top, bound, above);
-        let fa = self.unary(6, f);
-        // (both differences are exact: the three values lie within one half's step)
-        let under = self.s.m.bin(c, Bin::Sub, fa, below);
-        let over = self.s.m.bin(c, Bin::Sub, above, fa);
-        // Ordered: never for NaN, which stays what the conversion made of it.
-        let nearer = self.s.m.cmp(c, pred::OLT, over, under);
-        let tie = self.s.m.cmp(c, pred::OEQ, over, under);
-        let odd = self.s.m.bin(c, Bin::And, lo, one);
-        let odd = self.s.m.cmp(c, pred::NE, odd, zero);
-        let tie = self.s.m.bin(c, Bin::And, tie, odd);
-        let up = self.s.m.bin(c, Bin::Or, nearer, tie);
-        self.s.m.select(c, up, hi, lo)
+        if shader_opt() & bitcode::opt::F16STEP != 0 && host_is_rdna() {
+            return f16_nearest_step(&mut self.s, self.cur, f);
+        }
+        f16_nearest_halves(&mut self.s, self.cur, f)
     }
 
     /// `(a >> off[4:0]) & ((1 << width) - 1)`, sign-extended from the field's

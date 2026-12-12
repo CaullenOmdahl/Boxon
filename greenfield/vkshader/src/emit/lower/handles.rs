@@ -1,6 +1,240 @@
 //! Descriptor handle resolution, `slot_word`, sampler indices, and typed buffer format loads.
+//!
+//! The normalized channels of a typed load ([`unorm_channel`], [`snorm_channel`]) are free
+//! functions of the [`Shader`] and the block, so `exact_tests` runs the very instructions
+//! they emit for every code of every width; their quotient is [`norm_quotient_at`]: integer
+//! division by default, two float multiplies under `BOXON_SHADER_OPT`'s
+//! [`bitcode::opt::NORMDIV`] (#261). Both give the float nearest `a / (2^w - 1)`.
 
 use super::*;
+
+/// The bits of the float of an unsigned normalized channel `field` of `w` bits (`field`
+/// zero-extended): `field / (2^w - 1)`, exactly 1.0 at the top code.
+pub(super) fn unorm_channel(s: &mut Shader, c: usize, field: V, w: u32) -> V {
+    let f32t = s.t.f32;
+    let top = (1u64 << w) - 1;
+    let q = if w <= 16 {
+        let q = norm_quotient_at(s, c, field, w);
+        s.m.cast(c, Cast::Bitcast, q, f32t)
+    } else {
+        let f = s.m.cast(c, Cast::UiToFp, field, f32t);
+        let max = s.m.f32((top as f32).to_bits());
+        s.m.bin(c, Bin::SDiv, f, max)
+    };
+    let (high, one) = (s.m.i32(top as u32), s.m.f32(1.0f32.to_bits()));
+    let at_top = s.m.cmp(c, pred::EQ, field, high);
+    let q = s.m.select(c, at_top, one, q);
+    s.m.cast(c, Cast::Bitcast, q, s.t.i32)
+}
+
+/// The bits of the float of a signed normalized channel of `w` bits, `sv` its code
+/// sign-extended: `sv / (2^(w-1) - 1)`, exactly 1.0 at the top code and -1.0 at the
+/// lowest two.
+pub(super) fn snorm_channel(s: &mut Shader, c: usize, sv: V, w: u32) -> V {
+    let f32t = s.t.f32;
+    let top = (1u32 << (w - 1)) - 1;
+    let q = if w <= 17 {
+        // The magnitude's quotient, signed (codes at and
+        // below -top are -1.0 below).
+        let (zero, sign) = (s.m.i32(0), s.m.i32(0x8000_0000));
+        let neg = s.m.cmp(c, pred::SLT, sv, zero);
+        let minus = s.m.bin(c, Bin::Sub, zero, sv);
+        let m = s.m.select(c, neg, minus, sv);
+        let q = norm_quotient_at(s, c, m, w - 1);
+        let sign = s.m.select(c, neg, sign, zero);
+        let q = s.m.bin(c, Bin::Or, q, sign);
+        s.m.cast(c, Cast::Bitcast, q, f32t)
+    } else {
+        let f = s.m.cast(c, Cast::SiToFp, sv, f32t);
+        let max = s.m.f32((top as f32).to_bits());
+        s.m.bin(c, Bin::SDiv, f, max)
+    };
+    // The lowest value is -1.0 too, as is the one above it.
+    let (high, one) = (s.m.i32(top), s.m.f32(1.0f32.to_bits()));
+    let at_top = s.m.cmp(c, pred::SGE, sv, high);
+    let q = s.m.select(c, at_top, one, q);
+    let low = s.m.i32(top.wrapping_neg());
+    let minus_one = s.m.f32((-1.0f32).to_bits());
+    let at_bottom = s.m.cmp(c, pred::SLE, sv, low);
+    let q = s.m.select(c, at_bottom, minus_one, q);
+    s.m.cast(c, Cast::Bitcast, q, s.t.i32)
+}
+
+/// The bits of the float nearest `a / (2^w - 1)` for a code `0 <= a < 2^w - 1`, `w <= 16`
+/// (the callers select the top codes' ±1.0 themselves): [`split_norm`] where
+/// `BOXON_SHADER_OPT` asks for [`bitcode::opt::NORMDIV`], else [`norm_quotient_int`]. The
+/// same bits either way (`exact_tests`).
+pub(super) fn norm_quotient_at(s: &mut Shader, c: usize, a: V, w: u32) -> V {
+    if shader_opt() & bitcode::opt::NORMDIV != 0 {
+        return split_norm(s, c, a, w);
+    }
+    norm_quotient_int(s, c, a, w)
+}
+
+/// The bits of the float nearest `a / d`, `d = 2^w - 1`, for every code
+/// `0 <= a <= d` of every width `1 <= w <= 16`, by two float multiplies
+/// and an add ([`bitcode::opt::NORMDIV`], #261): no integer division.
+///
+/// `1 / d = 2^-w + 2^-w / d`: `a * 2^-w` is exact (`a` has at most 16
+/// bits), and `a * lo`, `lo` the float nearest `2^-w / d`, is the rest to
+/// within far less than half an ulp of the quotient. Their sum rounds to
+/// the correctly rounded quotient for every such code, whether the host
+/// fuses either multiply into the add or not, and `a / d` is never a tie
+/// for `0 < a < d` (checked for all of them: `exact_tests`). The integer
+/// `a` converts exactly (at most 2^16), and no operand or product is an f32
+/// denormal (the smallest, `lo`, is above 2^-33), so flushing changes
+/// nothing either.
+// INVARIANT (#261): the two products stay apart. `a * (2^-w + lo)` is not
+// the quotient (one rounding of the sum of the constants loses `lo`'s low
+// bits); dxil-spirv marks these operations NoContraction, which also keeps
+// a driver from factoring `a` out.
+pub(super) fn split_norm(s: &mut Shader, c: usize, a: V, w: u32) -> V {
+    let hi = 1.0 / f64::from(1u32 << w);
+    let lo = (1.0 / f64::from((1u32 << w) - 1) - hi) as f32;
+    let (i32t, f32t) = (s.t.i32, s.t.f32);
+    let a = s.m.cast(c, Cast::UiToFp, a, f32t);
+    let (hi, lo) = (s.m.f32((hi as f32).to_bits()), s.m.f32(lo.to_bits()));
+    let x = s.m.bin(c, Bin::Mul, a, hi);
+    let y = s.m.bin(c, Bin::Mul, a, lo);
+    let q = s.m.bin(c, Bin::Add, x, y);
+    s.m.cast(c, Cast::Bitcast, q, i32t)
+}
+
+/// The bits of the float nearest to `a / d`, `d = 2^w - 1`, for codes
+/// `0 <= a < d` and `w <= 16`: what the console's buffer unit gives for
+/// a normalized code. The host's division is not exact (the RX 6700 XT
+/// returns 8-bit codes one ulp high and some 16-bit codes one ulp low),
+/// and titles truncate `x * d` back to the code (a material index in a
+/// vertex colour's alpha), which a quotient one ulp low turns into the
+/// code below.
+///
+/// `Q = floor(a * 2^32 / d) = a * K + floor(a * r / d)` with `K =
+/// floor(2^32 / d)` and `r = 2^32 mod d` (no division when `r` is 1:
+/// widths dividing 32). `a / d` is never exact for `0 < a < d` (`d`
+/// odd, `r` coprime to it), so `Q` rounds to 24 bits up exactly when
+/// its highest dropped bit is set, and the result is that integer (at
+/// most 2^24, so its conversion is exact on any host) scaled by a power
+/// of two; `Q` itself when it fits, the quotient's further bits then
+/// lying below half an ulp. That holds for every code of every width but
+/// 11 and 12 (checked for all codes of widths 2 to 16), which take
+/// [`exact_norm_at`]. The host's conversion of a larger integer is
+/// not relied on: WARP rounds those above 2^31 otherwise.
+fn norm_quotient_int(s: &mut Shader, c: usize, a: V, w: u32) -> V {
+    if matches!(w, 11 | 12) {
+        return exact_norm_at(s, c, a, w);
+    }
+    let d = (1u64 << w) - 1;
+    let (kk, r) = ((1u64 << 32) / d, (1u64 << 32) % d);
+    let k = |s: &mut Shader, v: u64| s.m.i32(v as u32);
+    let (one, kv) = (k(s, 1), k(s, kk));
+    let mut q = s.m.bin(c, Bin::Mul, a, kv);
+    if r != 1 {
+        let (rv, dv) = (k(s, r), k(s, d));
+        let t = s.m.bin(c, Bin::Mul, a, rv);
+        let more = s.m.bin(c, Bin::UDiv, t, dv);
+        q = s.m.bin(c, Bin::Add, q, more);
+    }
+    // The bits to drop (1 to 8) from the exponent of `q >> 8`, which
+    // converts exactly (fewer than 25 bits); none when `q` fits.
+    let k8 = k(s, 8);
+    let top = s.m.bin(c, Bin::LShr, q, k8);
+    let top = s.m.cast(c, Cast::UiToFp, top, s.t.f32);
+    let top = s.m.cast(c, Cast::Bitcast, top, s.t.i32);
+    let k23 = k(s, 23);
+    let e = s.m.bin(c, Bin::LShr, top, k23);
+    let bias = k(s, 127 + 15);
+    let shift = s.m.bin(c, Bin::Sub, e, bias);
+    let (zero, b24) = (k(s, 0), k(s, 1 << 24));
+    let fits = s.m.cmp(c, pred::IULT, q, b24);
+    let shift = s.m.select(c, fits, zero, shift);
+    // Rounded up when the highest dropped bit is set: `a / d` is never
+    // exact, so a dropped half is more than half, never a tie.
+    let up = s.m.bin(c, Bin::Shl, q, one);
+    let up = s.m.bin(c, Bin::LShr, up, shift);
+    let up = s.m.bin(c, Bin::And, up, one);
+    let m = s.m.bin(c, Bin::LShr, q, shift);
+    let m = s.m.bin(c, Bin::Add, m, up);
+    // At most 2^24: exact as a float, and so its scale by 2^(shift - 32).
+    let f = s.m.cast(c, Cast::UiToFp, m, s.t.f32);
+    let b95 = k(s, 127 - 32);
+    let scale = s.m.bin(c, Bin::Add, shift, b95);
+    let scale = s.m.bin(c, Bin::Shl, scale, k23);
+    let scale = s.m.cast(c, Cast::Bitcast, scale, s.t.f32);
+    let f = s.m.bin(c, Bin::Mul, f, scale);
+    s.m.cast(c, Cast::Bitcast, f, s.t.i32)
+}
+
+/// [`norm_quotient_int`] in integers only, for any width up to 16: `Q`
+/// as there, 8 more bits when that leaves fewer than 25 (codes of wide
+/// formats near 0), then rounded to 24 bits to nearest even with the
+/// remainder as sticky bit, and assembled as float bits.
+fn exact_norm_at(s: &mut Shader, c: usize, a: V, w: u32) -> V {
+    let d = (1u64 << w) - 1;
+    let (kk, r) = ((1u64 << 32) / d, (1u64 << 32) % d);
+    let k = |s: &mut Shader, v: u64| s.m.i32(v as u32);
+    let (one, zero, dv, k8) = (k(s, 1), k(s, 0), k(s, d), k(s, 8));
+    let kv = k(s, kk);
+    let mut q = s.m.bin(c, Bin::Mul, a, kv);
+    let mut rem = a;
+    if r != 1 {
+        let rv = k(s, r);
+        let t = s.m.bin(c, Bin::Mul, a, rv);
+        let more = s.m.bin(c, Bin::UDiv, t, dv);
+        q = s.m.bin(c, Bin::Add, q, more);
+        rem = s.m.bin(c, Bin::URem, t, dv);
+    }
+    // The exponent's bias less the 32 (or 40) fraction bits of `q`; the
+    // shift below is added.
+    let mut bias = k(s, 127 + 23 - 32);
+    if kk < 1 << 24 {
+        // Fewer than 25 bits for the smallest codes: 8 more.
+        let t = s.m.bin(c, Bin::Shl, rem, k8);
+        let more = s.m.bin(c, Bin::UDiv, t, dv);
+        let rest = s.m.bin(c, Bin::URem, t, dv);
+        let wide = s.m.bin(c, Bin::Shl, q, k8);
+        let wide = s.m.bin(c, Bin::Or, wide, more);
+        let limit = k(s, 1 << 24);
+        let small = s.m.cmp(c, pred::IULT, q, limit);
+        q = s.m.select(c, small, wide, q);
+        rem = s.m.select(c, small, rest, rem);
+        let b40 = k(s, 127 + 23 - 40);
+        bias = s.m.select(c, small, b40, bias);
+    }
+    // Bits to drop: the bit length less 24, 1 to 8.
+    let mut shift = one;
+    for bit in 25..32 {
+        let at = k(s, 1 << bit);
+        let ge = s.m.cmp(c, pred::IUGE, q, at);
+        let add = s.m.select(c, ge, one, zero);
+        shift = s.m.bin(c, Bin::Add, shift, add);
+    }
+    let mant = s.m.bin(c, Bin::LShr, q, shift);
+    let below = s.m.bin(c, Bin::Sub, shift, one);
+    let half = s.m.bin(c, Bin::LShr, q, below);
+    let half = s.m.bin(c, Bin::And, half, one);
+    let low = s.m.bin(c, Bin::Shl, one, below);
+    let low = s.m.bin(c, Bin::Sub, low, one);
+    let low = s.m.bin(c, Bin::And, q, low);
+    let rest = s.m.bin(c, Bin::Or, low, rem);
+    let sticky = s.m.cmp(c, pred::NE, rest, zero);
+    let odd = s.m.bin(c, Bin::And, mant, one);
+    let tie = s.m.select(c, sticky, one, odd);
+    let up = s.m.bin(c, Bin::And, half, tie);
+    let mant = s.m.bin(c, Bin::Add, mant, up);
+    // Rounding up to 2^24 moves to the next exponent.
+    let k24 = k(s, 24);
+    let carry = s.m.bin(c, Bin::LShr, mant, k24);
+    let mant = s.m.bin(c, Bin::LShr, mant, carry);
+    let e = s.m.bin(c, Bin::Add, bias, shift);
+    let e = s.m.bin(c, Bin::Add, e, carry);
+    let k23 = k(s, 23);
+    let e = s.m.bin(c, Bin::Shl, e, k23);
+    let fraction = k(s, 0x7F_FFFF);
+    let m = s.m.bin(c, Bin::And, mant, fraction);
+    let bits = s.m.bin(c, Bin::Or, e, m);
+    let is_zero = s.m.cmp(c, pred::EQ, a, zero);
+    s.m.select(c, is_zero, zero, bits)
+}
 
 impl<'a> Lower<'a> {
     /// `channels` channels of the element at byte `off` of raw buffer `h`,
@@ -70,49 +304,10 @@ impl<'a> Lower<'a> {
             // may divide through a reciprocal and land just below 1.0: RDNA
             // 4 loaded 16_16_UNORM's 65535 as the half 0x3BFF, not 0x3C00.
             let x = match numeric {
-                Numeric::Unorm => {
-                    let top = (1u64 << w) - 1;
-                    let q = if w <= 16 {
-                        let q = self.norm_quotient(field, w);
-                        self.as_float(q)
-                    } else {
-                        let f = self.s.m.cast(c, Cast::UiToFp, field, f32t);
-                        let max = self.s.m.f32((top as f32).to_bits());
-                        self.s.m.bin(c, Bin::SDiv, f, max)
-                    };
-                    let (high, one) = (self.s.m.i32(top as u32), self.s.m.f32(1.0f32.to_bits()));
-                    let at_top = self.s.m.cmp(c, pred::EQ, field, high);
-                    let q = self.s.m.select(c, at_top, one, q);
-                    float(self, q)
-                }
+                Numeric::Unorm => unorm_channel(&mut self.s, c, field, w),
                 Numeric::Snorm => {
                     let s = signed(self);
-                    let top = (1u32 << (w - 1)) - 1;
-                    let q = if w <= 17 {
-                        // The magnitude's quotient, signed (codes at and
-                        // below -top are -1.0 below).
-                        let (zero, sign) = (self.s.m.i32(0), self.s.m.i32(0x8000_0000));
-                        let neg = self.s.m.cmp(c, pred::SLT, s, zero);
-                        let minus = self.s.m.bin(c, Bin::Sub, zero, s);
-                        let m = self.s.m.select(c, neg, minus, s);
-                        let q = self.norm_quotient(m, w - 1);
-                        let sign = self.s.m.select(c, neg, sign, zero);
-                        let q = self.s.m.bin(c, Bin::Or, q, sign);
-                        self.as_float(q)
-                    } else {
-                        let f = self.s.m.cast(c, Cast::SiToFp, s, f32t);
-                        let max = self.s.m.f32((top as f32).to_bits());
-                        self.s.m.bin(c, Bin::SDiv, f, max)
-                    };
-                    // The lowest value is -1.0 too, as is the one above it.
-                    let (high, one) = (self.s.m.i32(top), self.s.m.f32(1.0f32.to_bits()));
-                    let at_top = self.s.m.cmp(c, pred::SGE, s, high);
-                    let q = self.s.m.select(c, at_top, one, q);
-                    let low = self.s.m.i32(top.wrapping_neg());
-                    let minus_one = self.s.m.f32((-1.0f32).to_bits());
-                    let at_bottom = self.s.m.cmp(c, pred::SLE, s, low);
-                    let q = self.s.m.select(c, at_bottom, minus_one, q);
-                    float(self, q)
+                    snorm_channel(&mut self.s, c, s, w)
                 }
                 Numeric::Uscaled => {
                     let f = self.s.m.cast(c, Cast::UiToFp, field, f32t);
@@ -151,144 +346,6 @@ impl<'a> Lower<'a> {
         }
         out.truncate(channels as usize);
         Ok(out)
-    }
-
-    /// The bits of the float nearest to `a / d`, `d = 2^w - 1`, for codes
-    /// `0 <= a < d` and `w <= 16`: what the console's buffer unit gives for
-    /// a normalized code. The host's division is not exact (the RX 6700 XT
-    /// returns 8-bit codes one ulp high and some 16-bit codes one ulp low),
-    /// and titles truncate `x * d` back to the code (a material index in a
-    /// vertex colour's alpha), which a quotient one ulp low turns into the
-    /// code below.
-    ///
-    /// `Q = floor(a * 2^32 / d) = a * K + floor(a * r / d)` with `K =
-    /// floor(2^32 / d)` and `r = 2^32 mod d` (no division when `r` is 1:
-    /// widths dividing 32). `a / d` is never exact for `0 < a < d` (`d`
-    /// odd, `r` coprime to it), so `Q` rounds to 24 bits up exactly when
-    /// its highest dropped bit is set, and the result is that integer (at
-    /// most 2^24, so its conversion is exact on any host) scaled by a power
-    /// of two; `Q` itself when it fits, the quotient's further bits then
-    /// lying below half an ulp. That holds for every code of every width but
-    /// 11 and 12 (checked for all codes of widths 2 to 16), which take
-    /// [`Self::exact_norm`]. The host's conversion of a larger integer is
-    /// not relied on: WARP rounds those above 2^31 otherwise.
-    pub(super) fn norm_quotient(&mut self, a: V, w: u32) -> V {
-        if matches!(w, 11 | 12) {
-            return self.exact_norm(a, w);
-        }
-        let c = self.cur;
-        let d = (1u64 << w) - 1;
-        let (kk, r) = ((1u64 << 32) / d, (1u64 << 32) % d);
-        let k = |l: &mut Self, v: u64| l.s.m.i32(v as u32);
-        let (one, kv) = (k(self, 1), k(self, kk));
-        let mut q = self.s.m.bin(c, Bin::Mul, a, kv);
-        if r != 1 {
-            let (rv, dv) = (k(self, r), k(self, d));
-            let t = self.s.m.bin(c, Bin::Mul, a, rv);
-            let more = self.s.m.bin(c, Bin::UDiv, t, dv);
-            q = self.s.m.bin(c, Bin::Add, q, more);
-        }
-        // The bits to drop (1 to 8) from the exponent of `q >> 8`, which
-        // converts exactly (fewer than 25 bits); none when `q` fits.
-        let k8 = k(self, 8);
-        let top = self.s.m.bin(c, Bin::LShr, q, k8);
-        let top = self.s.m.cast(c, Cast::UiToFp, top, self.s.t.f32);
-        let top = self.as_int(top);
-        let k23 = k(self, 23);
-        let e = self.s.m.bin(c, Bin::LShr, top, k23);
-        let bias = k(self, 127 + 15);
-        let shift = self.s.m.bin(c, Bin::Sub, e, bias);
-        let (zero, b24) = (k(self, 0), k(self, 1 << 24));
-        let fits = self.s.m.cmp(c, pred::IULT, q, b24);
-        let shift = self.s.m.select(c, fits, zero, shift);
-        // Rounded up when the highest dropped bit is set: `a / d` is never
-        // exact, so a dropped half is more than half, never a tie.
-        let up = self.s.m.bin(c, Bin::Shl, q, one);
-        let up = self.s.m.bin(c, Bin::LShr, up, shift);
-        let up = self.s.m.bin(c, Bin::And, up, one);
-        let m = self.s.m.bin(c, Bin::LShr, q, shift);
-        let m = self.s.m.bin(c, Bin::Add, m, up);
-        // At most 2^24: exact as a float, and so its scale by 2^(shift - 32).
-        let f = self.s.m.cast(c, Cast::UiToFp, m, self.s.t.f32);
-        let b95 = k(self, 127 - 32);
-        let scale = self.s.m.bin(c, Bin::Add, shift, b95);
-        let scale = self.s.m.bin(c, Bin::Shl, scale, k23);
-        let scale = self.as_float(scale);
-        let f = self.s.m.bin(c, Bin::Mul, f, scale);
-        self.as_int(f)
-    }
-
-    /// [`Self::norm_quotient`] in integers only, for any width up to 16: `Q`
-    /// as there, 8 more bits when that leaves fewer than 25 (codes of wide
-    /// formats near 0), then rounded to 24 bits to nearest even with the
-    /// remainder as sticky bit, and assembled as float bits.
-    pub(super) fn exact_norm(&mut self, a: V, w: u32) -> V {
-        let c = self.cur;
-        let d = (1u64 << w) - 1;
-        let (kk, r) = ((1u64 << 32) / d, (1u64 << 32) % d);
-        let k = |l: &mut Self, v: u64| l.s.m.i32(v as u32);
-        let (one, zero, dv, k8) = (k(self, 1), k(self, 0), k(self, d), k(self, 8));
-        let kv = k(self, kk);
-        let mut q = self.s.m.bin(c, Bin::Mul, a, kv);
-        let mut rem = a;
-        if r != 1 {
-            let rv = k(self, r);
-            let t = self.s.m.bin(c, Bin::Mul, a, rv);
-            let more = self.s.m.bin(c, Bin::UDiv, t, dv);
-            q = self.s.m.bin(c, Bin::Add, q, more);
-            rem = self.s.m.bin(c, Bin::URem, t, dv);
-        }
-        // The exponent's bias less the 32 (or 40) fraction bits of `q`; the
-        // shift below is added.
-        let mut bias = k(self, 127 + 23 - 32);
-        if kk < 1 << 24 {
-            // Fewer than 25 bits for the smallest codes: 8 more.
-            let t = self.s.m.bin(c, Bin::Shl, rem, k8);
-            let more = self.s.m.bin(c, Bin::UDiv, t, dv);
-            let rest = self.s.m.bin(c, Bin::URem, t, dv);
-            let wide = self.s.m.bin(c, Bin::Shl, q, k8);
-            let wide = self.s.m.bin(c, Bin::Or, wide, more);
-            let limit = k(self, 1 << 24);
-            let small = self.s.m.cmp(c, pred::IULT, q, limit);
-            q = self.s.m.select(c, small, wide, q);
-            rem = self.s.m.select(c, small, rest, rem);
-            let b40 = k(self, 127 + 23 - 40);
-            bias = self.s.m.select(c, small, b40, bias);
-        }
-        // Bits to drop: the bit length less 24, 1 to 8.
-        let mut shift = one;
-        for bit in 25..32 {
-            let at = k(self, 1 << bit);
-            let ge = self.s.m.cmp(c, pred::IUGE, q, at);
-            let add = self.s.m.select(c, ge, one, zero);
-            shift = self.s.m.bin(c, Bin::Add, shift, add);
-        }
-        let mant = self.s.m.bin(c, Bin::LShr, q, shift);
-        let below = self.s.m.bin(c, Bin::Sub, shift, one);
-        let half = self.s.m.bin(c, Bin::LShr, q, below);
-        let half = self.s.m.bin(c, Bin::And, half, one);
-        let low = self.s.m.bin(c, Bin::Shl, one, below);
-        let low = self.s.m.bin(c, Bin::Sub, low, one);
-        let low = self.s.m.bin(c, Bin::And, q, low);
-        let rest = self.s.m.bin(c, Bin::Or, low, rem);
-        let sticky = self.s.m.cmp(c, pred::NE, rest, zero);
-        let odd = self.s.m.bin(c, Bin::And, mant, one);
-        let tie = self.s.m.select(c, sticky, one, odd);
-        let up = self.s.m.bin(c, Bin::And, half, tie);
-        let mant = self.s.m.bin(c, Bin::Add, mant, up);
-        // Rounding up to 2^24 moves to the next exponent.
-        let k24 = k(self, 24);
-        let carry = self.s.m.bin(c, Bin::LShr, mant, k24);
-        let mant = self.s.m.bin(c, Bin::LShr, mant, carry);
-        let e = self.s.m.bin(c, Bin::Add, bias, shift);
-        let e = self.s.m.bin(c, Bin::Add, e, carry);
-        let k23 = k(self, 23);
-        let e = self.s.m.bin(c, Bin::Shl, e, k23);
-        let fraction = k(self, 0x7F_FFFF);
-        let m = self.s.m.bin(c, Bin::And, mant, fraction);
-        let bits = self.s.m.bin(c, Bin::Or, e, m);
-        let is_zero = self.s.m.cmp(c, pred::EQ, a, zero);
-        self.s.m.select(c, is_zero, zero, bits)
     }
 
     /// Channels of buffer format `format`, as [`Self::format_load`] gives

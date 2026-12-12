@@ -32,6 +32,11 @@
 //!   (`guard_forward`), so the selects of a register's earlier guarded
 //!   writes are left unread.
 //!
+//! - [`F16STEP`] and [`NORMDIV`] (opt-in, #261): not passes over the
+//!   module but bit-exact choices of the lowering (round-to-nearest halves
+//!   by a power-of-two step on the f32, normalized buffer codes by two
+//!   float multiplies instead of integer division).
+//!
 //! Which passes run is `emit::shader_opt()` (`BOXON_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
 
@@ -85,6 +90,24 @@ pub const GUARDS: u32 = 256;
 /// INVARIANT (#228): not `512`, which the wave-uniform slice prototype
 /// (`t3/wave-uniform-slice-fastpath`) takes, so both can be A/B'd apart.
 pub const FORWARD: u32 = 1024;
+/// Not a pass over the module: on an AMD RDNA host, the lowering rounds an
+/// f32 to the nearest half (ties to even) by a power-of-two step on the f32
+/// before `legacyF32ToF16` (`lower/valu.rs`, `f16_nearest_step`) instead of
+/// converting toward zero and stepping back and up in halves. The same
+/// half for every f32, NaNs included (#261). Opt-in: outside [`ALL`] and
+/// [`DEFAULT`] until a GPU A/B promotes it (`65855` is the default set with
+/// it).
+// INVARIANT (#261): not `512` (the shelved #228 wave-uniform slice), `1024`
+// ([`FORWARD`]) or `2048..=32768` (the shelved #261 graph passes on
+// `t3/shelved-261-vkshader-cfg-loop`), so every arm can be A/B'd apart.
+pub const F16STEP: u32 = 1 << 16;
+/// Not a pass over the module: the lowering converts a normalized buffer
+/// code `a` of `w` bits to `a / (2^w - 1)` as `a * 2^-w + a * lo` (two
+/// float multiplies and an add, `lower/handles.rs`, `split_norm`) instead of
+/// by integer division. The same float for every code of every width
+/// `1..=16`, fused into a multiply-add or not (#261). Opt-in like
+/// [`F16STEP`] (`131391` is the default set with it).
+pub const NORMDIV: u32 = 1 << 17;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS;
 /// Every pass.
