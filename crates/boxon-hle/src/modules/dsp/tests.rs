@@ -390,10 +390,9 @@ struct Conn {
 impl Conn {
     /// A connection whose IR preparations wait in `jobs` until the test runs them.
     fn new(mode: Mode, max_streams: u32) -> Self {
-        let mut conn = Self::with_worker(mode, max_streams);
+        let conn = Self::with_worker(mode, max_streams);
         // SAFETY: the connection was just made; no stream exists yet.
         unsafe { (*conn.dsp).sink = Sink::Manual(Arc::clone(&conn.jobs)) };
-        conn.jobs = Arc::clone(&conn.jobs);
         conn
     }
 
@@ -1127,4 +1126,73 @@ fn the_worker_thread_hands_the_engine_over() {
     assert!(matches!(unsafe { &(*stream).engine }, Engine::Convolution(Wet::Ready(_))));
     assert!(ticket >= 1);
     assert_eq!(XDspDeactivate(stream), S_OK);
+}
+
+#[test]
+fn a_full_queue_makes_room_by_dropping_cancelled_jobs() {
+    // Activate / deactivate churn while the worker is busy (one copy out of slow memory can take
+    // seconds) must not keep a live stream out: the full queue drops its cancelled jobs first.
+    let n = 0x200usize;
+    let ir = to_spectrum(&noise(2 * n, 61), n);
+    let conn = Conn::new(Mode::On, 8);
+    let jobs = Arc::new(Queue::new(2));
+    // SAFETY: no stream exists yet.
+    unsafe { (*conn.dsp).sink = Sink::Manual(Arc::clone(&jobs)) };
+    let d = desc(CONVOLUTION, 0, 0x200, 1, &ir);
+    let pending = |s: *mut Stream| {
+        // SAFETY: a live stream.
+        matches!(unsafe { &(*s).engine }, Engine::Convolution(Wet::Pending(_)))
+    };
+    for _ in 0..2 {
+        let (_, s) = conn.activate_pending(&d).unwrap();
+        assert!(pending(s));
+        assert_eq!(XDspDeactivate(s), S_OK);
+    }
+    assert_eq!(jobs.len(), 2, "both cancelled jobs still queued");
+    let (_, live) = conn.activate_pending(&d).unwrap();
+    assert!(pending(live), "a live stream takes a cancelled job's place");
+    assert_eq!(jobs.len(), 1);
+    // Live jobs are never dropped: with the queue full of them, the next stream stays dry.
+    let (_, live2) = conn.activate_pending(&d).unwrap();
+    let (_, dry) = conn.activate_pending(&d).unwrap();
+    assert!(pending(live2) && !pending(dry));
+    while let Some(job) = jobs.try_pop() {
+        prep::run(job);
+    }
+    let x = noise(n, 62);
+    let mut out = vec![0.0; n];
+    submit(live, [1.0, 1.0], Some(&x), Some(&mut out));
+    assert!(out.iter().any(|&v| v != 0.0), "the live stream got its engine");
+    for s in [live, live2, dry] {
+        assert_eq!(XDspDeactivate(s), S_OK);
+    }
+}
+
+#[test]
+fn a_panicking_preparation_fails_its_handoff_and_the_worker_goes_on() {
+    // `frames = 1` is not a valid FFT length (activation never queues it): the preparation
+    // panics, and the stream must end dry rather than pending forever.
+    let ir = vec![0.5f32; 64];
+    let h = Arc::new(Handoff::new());
+    let job = prep::Job {
+        ir: ir.as_ptr() as usize,
+        ir_floats: ir.len(),
+        ir_channels: 1,
+        frames: 1,
+        channels: 1,
+        layout: IrLayout::Time,
+        desc: probe::Desc { kind: 1, options: 0, frames: 1, channels: 1, ir_floats: ir.len() as u32 },
+        handoff: Arc::clone(&h),
+    };
+    prep::run_caught(job);
+    assert!(h.failed() && h.take().is_none());
+    let mut wet = Wet::Pending(Pending { handoff: Arc::clone(&h), dry_blocks: 0 });
+    wet.poll();
+    assert!(matches!(wet, Wet::Dry), "a failed preparation leaves the stream dry for good");
+    // A late failure never takes back a published engine.
+    let n = 0x40usize;
+    let ready = Handoff::new();
+    assert!(ready.publish(Box::new(fresh(n, &to_spectrum(&noise(n, 63), n), 1, 1))));
+    ready.fail();
+    assert!(!ready.failed() && ready.take().is_some());
 }
