@@ -39,6 +39,31 @@ pub(crate) mod vklive;
 /// DirectStorage requests and bytes since the last title present (boxon-hle dstorage
 /// `enqueue_request`), for the frame flight recorder (vklive.rs `frame_note`, vkback frec.rs).
 pub static FRAME_IO: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// What the title's mapping calls cost since the last title present, microseconds, for the frame flight
+/// recorder (boxon-hle `vk_hle/physlock.rs`; swapped by vklive.rs `frame_note`, `frec` `mapus`, `maplockus`,
+/// `mapwrus`, `remapus`): `[0]` the title's `XMemMapPhysicalPages` / `...Scatter` calls from entry to return,
+/// `[1]` the title's waits for the mapping lock (`PHYSICAL`, any holder), `[2]` the title's waits for the change
+/// of mapping (`title_memory_remapping`), `[3]` the time the GPU's page-mapping copies (the PE remapper) held
+/// `PHYSICAL`. Always on (relaxed atomic adds on the mapping paths).
+pub static FRAME_MAP: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// Microseconds in the title's DirectStorage entry points (`submit`, `enqueue_request`, `enqueue_status`,
+/// `is_complete`) since the last title present, the same (`frec` `dsus`).
+pub static FRAME_DS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Pool pages one group of the page-mapping copies and scatter maps may hold the title's mapping lock for
+/// (`BOXON_MAP_POOL_GROUP`; default 512; `0`: no cap, the pre-#231 behaviour, for the A/B). Read once.
+///
+/// // INVARIANT (#231): a group is bounded in pool pages as well as in non-pool pages (`GROUP`, 64), so the
+/// title's own mapping calls wait for one group, not for a whole `CopyPageMappingsBatchX` of thousands of
+/// pages; between groups the lock is dropped and a waiter let in (xmem.rs `map_aliases`, `scatter`).
+pub fn map_pool_group() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let n = boxon_core::env::var("BOXON_MAP_POOL_GROUP").and_then(|v| v.trim().parse().ok()).unwrap_or(512);
+        tracing::info!(pool_group = n, "title mapping: pool pages per group under the mapping lock (BOXON_MAP_POOL_GROUP; 0 = uncapped)");
+        n
+    })
+}
 /// Heap-sync microseconds since the last title present (`descriptor::sync_heaps`, all threads), the same.
 #[cfg(windows)]
 pub(crate) static FRAME_SYNC_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

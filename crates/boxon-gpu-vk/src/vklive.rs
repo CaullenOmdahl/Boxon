@@ -156,6 +156,11 @@ fn send_window() {
     tracing::info!(hwnd = format_args!("{hwnd:#x}"), xid = format_args!("{xid:#x}"), status = st, "vkback live: the title's window handed to the unix side");
 }
 
+/// The packing of the frame note's words, shared with vkback's `frec` (the reader).
+mod note {
+    include!("../../../greenfield/wine/frame_note.rs");
+}
+
 /// The frame flight recorder's note of title present `frame` (vkback frec.rs, `OP_LIVE_FRAME`), on the
 /// title's thread at its Present: one unix call that only stores five words (~1 us). Only once the live
 /// path has loaded the library, as [`hotkey`].
@@ -174,7 +179,22 @@ pub(crate) fn frame_note(frame: u64) {
     static MISSES: AtomicU64 = AtomicU64::new(0);
     let misses = crate::shader_cache::counts().1;
     let fresh = misses.saturating_sub(MISSES.swap(misses, Relaxed));
-    let mut call = Call { a: [frame, wall, crate::FRAME_SYNC_US.swap(0, Relaxed), io[0], io[1] >> 10, fresh], ..Default::default() };
+    // What the title's mapping calls and DirectStorage entry points cost since the last note (#231), one
+    // counter in the high half of each of the five words (frame_note.rs).
+    let [map_us, map_lock_us, map_wr_us, remap_us] = std::array::from_fn(|i| crate::FRAME_MAP[i].swap(0, Relaxed));
+    let ds_us = crate::FRAME_DS.swap(0, Relaxed);
+    let pack = note::note_pack;
+    let mut call = Call {
+        a: [
+            frame,
+            pack(wall, map_us),
+            pack(crate::FRAME_SYNC_US.swap(0, Relaxed), map_lock_us),
+            pack(io[0], map_wr_us),
+            pack(io[1] >> 10, remap_us),
+            pack(fresh, ds_us),
+        ],
+        ..Default::default()
+    };
     // SAFETY: as in `send`.
     let st = unsafe { crate::unixgate::dispatch(c.dispatch, c.funcs, codes::OP_LIVE_FRAME, (&raw mut call).cast()) };
     if st == 0 {

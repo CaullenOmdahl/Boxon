@@ -7,6 +7,8 @@ pub mod d3d12x;
 #[cfg(windows)]
 pub mod dstorage;
 #[cfg(windows)]
+pub(crate) mod physlock;
+#[cfg(windows)]
 pub mod xmem;
 
 #[cfg(windows)]

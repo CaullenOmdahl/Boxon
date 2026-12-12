@@ -15,7 +15,7 @@
 //!   (pipejob.rs, any thread), translation jobs and their time (xlate.rs pool threads), title bytes
 //!   received (vkback-unix's call thread);
 //! - the PE side's note for the same title present ([`pe_frame`], `OP_LIVE_FRAME`): title heap-sync
-//!   time, the title thread's wall time between presents (its CPU time comes from schedsamp.py, by the thread id `ttid`), DirectStorage requests and bytes. Tied by the
+//!   time, the title thread's wall time between presents (its CPU time comes from schedsamp.py, by the thread id `ttid`), DirectStorage requests and bytes, and (#231) what the title's mapping calls cost: `mapus`, `maplockus`, `mapwrus`, `remapus`, `dsus` (`PE_WORDS`). Tied by the
 //!   title's present number (the PE side counts Present calls as the renderer does).
 //!
 //! GPU time per frame is not here: the trace's `gpu`/`gpuend` pairs per submission already give it,
@@ -54,17 +54,39 @@ pub fn add(c: C, v: u64) {
     CNT[c as usize].fetch_add(v, Relaxed);
 }
 
-/// Words of a PE frame note (`OP_LIVE_FRAME` a1..a5, and the Linux id of the title's presenting thread).
-/// `pexl`: shader translations that missed the PE side's cache (fresh shader work: the frame is exempt
-/// from the goal, frames.py).
-pub const PE_WORDS: usize = 6;
+/// Words of a PE frame note (`OP_LIVE_FRAME` a1..a5 split into the low and high halves frame_note.rs
+/// `note_pack` puts in each, and the Linux id of the title's presenting thread). `pexl`: shader
+/// translations that missed the PE side's cache (fresh shader work: the frame is exempt from the goal,
+/// frames.py). `mapus`: the title's mapping calls (`XMemMapPhysicalPages` / `...Scatter`) from entry to
+/// return; `maplockus`: its wait for the mapping lock (`PHYSICAL`, any holder); `mapwrus`: its wait for the
+/// change of mapping (`title_memory_remapping`); `remapus`: how long the GPU's page-mapping copies held the
+/// mapping lock; `dsus`: time in the title's DirectStorage entry points (#231).
+pub const PE_WORDS: usize = 11;
 /// Names of the PE words in the record.
-const PE_NAMES: [&str; PE_WORDS] = ["tframeus", "hsyncus", "dsreq", "dskb", "pexl", "ttid"];
+const PE_NAMES: [&str; PE_WORDS] =
+    ["tframeus", "hsyncus", "dsreq", "dskb", "pexl", "ttid", "mapus", "maplockus", "mapwrus", "remapus", "dsus"];
 const PE_RING: usize = 64;
 /// (frame, words) by frame % PE_RING: written by the PE side's call thread, read by the renderer.
 /// The frame word is stored last (Release) and checked again after the read, so a torn read is
 /// dropped, never reported as another frame's.
 static PE: [[AtomicU64; PE_WORDS + 1]; PE_RING] = [const { [const { AtomicU64::new(0) }; PE_WORDS + 1] }; PE_RING];
+
+/// Packing of the frame note's words: one definition for both sides (greenfield/wine/frame_note.rs).
+pub mod note {
+    include!("../../wine/frame_note.rs");
+}
+
+/// The words of a PE frame note as `OP_LIVE_FRAME` carries them (`a1..a5`, each packing two counters,
+/// [`note::note_pack`]) and the title thread's id, in [`PE_NAMES`] order: the five low halves, the id, then
+/// the five high halves.
+pub fn pe_words(a: [u64; 5], tid: u64) -> [u64; PE_WORDS] {
+    let (lo, hi): (Vec<u64>, Vec<u64>) = a.iter().map(|&w| note::note_unpack(w)).unzip();
+    let mut w = [0; PE_WORDS];
+    w[..5].copy_from_slice(&lo);
+    w[5] = tid;
+    w[6..].copy_from_slice(&hi);
+    w
+}
 
 /// The PE side's note of title present `frame`.
 pub fn pe_frame(frame: u64, w: [u64; PE_WORDS]) {
@@ -216,8 +238,8 @@ mod tests {
 
     #[test]
     fn pe_notes_are_found_by_frame_only() {
-        pe_frame(70, [1, 2, 3, 4, 5, 6]);
-        assert_eq!(pe_take(70), Some([1, 2, 3, 4, 5, 6]));
+        pe_frame(70, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+        assert_eq!(pe_take(70), Some([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]));
         assert_eq!(pe_take(70 + PE_RING as u64), None);
         assert_eq!(pe_take(71), None);
     }
@@ -233,5 +255,29 @@ mod tests {
         let mut r = Rec { arm: Some((0.0, 1000.0, 0.0)), ..Default::default() };
         r.at_present(1, 0, vec![]);
         assert!(r.at_present(2, 0, vec![]).keep_report);
+    }
+
+    /// #231: the five counters of the frame note ride in the high halves of the five old words; each
+    /// half comes back as it went in, and a counter past 32 bits saturates instead of spilling.
+    #[test]
+    fn pe_note_words_round_trip_through_their_halves() {
+        let old = [170_000, 4_300, 2_891, 41_000, 3];
+        let new = [184_000, 60_000, 12, 22_300, 900];
+        let a: [u64; 5] = std::array::from_fn(|i| note::note_pack(old[i], new[i]));
+        let w = pe_words(a, 4242);
+        assert_eq!(&w[..5], &old);
+        assert_eq!(w[5], 4242);
+        assert_eq!(&w[6..], &new);
+        assert_eq!(PE_NAMES[5], "ttid");
+        assert_eq!(&PE_NAMES[6..], ["mapus", "maplockus", "mapwrus", "remapus", "dsus"]);
+        // Saturation: neither half can disturb the other.
+        let big = note::note_pack(u64::MAX, 7);
+        assert_eq!(note::note_unpack(big), (u32::MAX as u64, 7));
+        let big = note::note_pack(5, u64::MAX);
+        assert_eq!(note::note_unpack(big), (5, u32::MAX as u64));
+        // And through the ring, as the renderer reads it.
+        pe_frame(9001, w);
+        assert_eq!(pe_take(9001), Some(w));
+        assert_eq!(pe_take(9002), None);
     }
 }

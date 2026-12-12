@@ -126,9 +126,13 @@ pub const OP_LIVE_REMAPS: u32 = 29;
 /// side's input poll thread sends F1-F12 only); vkback hotkey.rs maps keys to actions. ret 0.
 pub const OP_LIVE_HOTKEY: u32 = 30;
 /// vkback live (vkback-unix only): the PE side's note of one title present for the frame flight
-/// recorder (vkback frec.rs). a0 = present number (counted as the renderer counts them), a1 = us since
-/// the title's previous Present, a2 = the title thread's CPU us in that time, a3 = heap-sync us (all
-/// threads), a4 = DirectStorage requests, a5 = DirectStorage KiB. ret 0; never waits.
+/// recorder (vkback frec.rs). a0 = present number (counted as the renderer counts them). a1..a5 each pack
+/// two counters (frame_note.rs `note_pack`: low 32 bits, high 32 bits): a1 = us since the title's previous
+/// Present | the title's mapping calls' us (`mapus`), a2 = heap-sync us (all threads) | the title's wait
+/// for the mapping lock, us (`maplockus`), a3 = DirectStorage requests | the title's wait for the change
+/// of mapping, us (`mapwrus`), a4 = DirectStorage KiB | us the page-mapping copies held the mapping lock
+/// (`remapus`), a5 = shader translations that missed the PE cache | us in the title's DirectStorage entry
+/// points (`dsus`). ret 0; never waits.
 pub const OP_LIVE_FRAME: u32 = 31;
 /// vkback live (vkback-unix only): in-game quality overlay input & live config sync.
 /// a0 = command (0 = sync, 1 = nav action in a1, 2 = storage path ptr in a1 / len in a2).

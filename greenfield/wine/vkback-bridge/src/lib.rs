@@ -641,7 +641,7 @@ extern "C" fn live_frame(args: *mut c_void) -> i32 {
     let tid = unsafe { libc::gettid() } as u64;
     #[cfg(windows)]
     let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() } as u64;
-    vkback::frec::pe_frame(c.a[0], [c.a[1], c.a[2], c.a[3], c.a[4], c.a[5], tid]);
+    vkback::frec::pe_frame(c.a[0], vkback::frec::pe_words([c.a[1], c.a[2], c.a[3], c.a[4], c.a[5]], tid));
     fill_overlay_outputs(c);
     c.ret = 0;
     0

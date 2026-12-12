@@ -33,6 +33,7 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::core::BOOL;
 
 use super::budget::{self, Class};
+use super::physlock::{self, Role, Timed, Tracked};
 use crate::{HleModule, hle_export};
 
 const MIB: usize = 1 << 20;
@@ -335,7 +336,7 @@ pub extern "system" fn XMemVirtualQuery(
         // title's queries (its BVH builder asks for graphics memory) see committed memory as expected.
         let at = address as usize;
         if gpu_only_space(at, 1) {
-            let physical = physical();
+            let physical = physical_timed(Role::Other);
             let view = physical.views.range(..=at).next_back().filter(|(b, (size, s))| at < *b + size && s.section.pool.is_some());
             if let Some((&b, &(size, _))) = view {
                 let page = at / PAGE * PAGE;
@@ -943,11 +944,21 @@ pub(crate) fn stream_notice() -> bool {
 }
 
 /// The views, changed by the title's mapping calls; held for as long as
-/// those take (the host maps, commits and unmaps under it).
-static PHYSICAL: LazyLock<Mutex<Physical>> = LazyLock::new(Default::default);
+/// those take (the host maps, commits and unmaps under it). Taken through
+/// [`physical_timed`] only: who holds it and who waits behind whom is noted
+/// per frame (`physlock.rs`, `frec` `mapus` / `maplockus` / `remapus`, #231).
+static PHYSICAL: LazyLock<Tracked<Physical>> = LazyLock::new(|| Tracked::new(Physical::default()));
 
-fn physical() -> MutexGuard<'static, Physical> {
-    PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
+/// [`PHYSICAL`], taken as `role` (the title's own mapping call, the GPU's page-mapping copy, or
+/// anything else), with the wait and the hold timed and attributed to the roles involved.
+fn physical_timed(role: Role) -> Timed<Physical> {
+    PHYSICAL.lock(role)
+}
+
+/// Threads blocked on [`PHYSICAL`] now: a holder that has just let go of it between groups
+/// ([`group_len`]) yields when this is above zero.
+fn physical_waiters() -> usize {
+    PHYSICAL.waiters()
 }
 
 /// The title's pages. Apart from the views: DirectStorage looks pages up at
@@ -1334,7 +1345,8 @@ pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
 }
 
 /// What the title's mapping calls cost since the last asking, for the
-/// streaming log, counted only while that log is on: calls, pages,
+/// streaming log (the `M` line; the first fifteen columns are counted only while that log is on,
+/// the last twenty-two, [`physlock::take_costs`], always): calls, pages,
 /// milliseconds in all, the longest one's and waiting for the lock; the same
 /// of the GPU's page-mapping copies ([`map_alias`]; calls and milliseconds);
 /// and by system call (unmap, split, map, commit) how many and their
@@ -1344,14 +1356,16 @@ static MAPPING: [std::sync::atomic::AtomicU64; 15] = [const { std::sync::atomic:
 pub(crate) fn map_costs() -> Option<String> {
     let n: [u64; 15] = std::array::from_fn(|i| MAPPING[i].swap(0, Ordering::Relaxed));
     let time = |i: usize| matches!(i, 2 | 3 | 4 | 6 | 8 | 10 | 12 | 14);
-    (n[0] + n[5] > 0).then(|| {
+    // Then, always on, who held and who waited for [`PHYSICAL`] (22 columns, `physlock::take_costs`).
+    let (held, who) = physlock::take_costs();
+    (n[0] + n[5] > 0 || held).then(|| {
         let all: Vec<String> = n
             .iter()
             .enumerate()
             .map(|(i, &n)| if time(i) { n / 1_000_000 } else { n })
             .map(|n| n.to_string())
             .collect();
-        all.join("\t")
+        format!("{}\t{who}", all.join("\t"))
     })
 }
 
@@ -1585,10 +1599,11 @@ pub extern "system" fn XMemMapPhysicalPages(
     {
         arrange(base, pages);
     }
+    let _role = physlock::enter(Role::Title);
     let mut costed = Costed::begin(Some(n));
     let _called = boxon_gpu_vk::timeline::span("the title's XMemMapPhysicalPages");
     let _busy = Busy::begin();
-    let mut physical = physical();
+    let mut physical = physical_timed(Role::Title);
     if let Some(costed) = &mut costed {
         costed.waited = costed.started.elapsed().as_nanos() as u64;
     }
@@ -1596,7 +1611,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     // maps what stays of them again, and a mapped view is a reservation
     // until it is committed. A read of title memory in place must not fall
     // into that gap (`boxon_gpu_vk::title_memory_remapping`).
-    let _changing = boxon_gpu_vk::title_memory_remapping();
+    let _changing = physlock::remapping(Role::Title);
     // Pages that show the pages asked for already, at these addresses:
     // nothing to do ("remap same", above `Physical`).
     if let Some(pages) = &pages
@@ -1674,6 +1689,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         return 1;
     }
     lift_thread();
+    let _role = physlock::enter(Role::Title);
     if n > 1 {
         // Read before any lock is taken, as in `XMemMapPhysicalPages`.
         let wanted: Vec<(usize, usize)> = (0..n)
@@ -1710,11 +1726,12 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
 /// heap. Page by page; false if a source page is not mapped physical memory.
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let (to, from, len) = (to as usize, from as usize, len as usize);
+    let _role = physlock::enter(Role::Remap);
     let _costed = Costed::begin(None);
     let _busy = Busy::begin();
-    let mut physical = physical();
+    let mut physical = physical_timed(Role::Remap);
     // As in `XMemMapPhysicalPages`: no read in place meets the gap.
-    let _changing = boxon_gpu_vk::title_memory_remapping();
+    let _changing = physlock::remapping(Role::Remap);
     // Every page of `to` shows what `from` shows there already: nothing to do
     // ("remap same", above `Physical`).
     if from != 0
@@ -1794,7 +1811,15 @@ pub fn refused_counts() -> [u64; 2] {
 /// // INVARIANT (#210): Always route page-aligned pool batches through `change()` (even when
 /// // `side_by_side() <= 1`) and cap only non-pool host ops at `GROUP` (`64`), while still breaking
 /// // groups on self-overlapping `(to, from)` pages so in-order copy semantics remain exact.
+/// // INVARIANT (#231): pool pages are capped too, at `BOXON_MAP_POOL_GROUP` (512) a group
+/// // ([`group_len`]; `0` is the old uncapped group), because a group is what [`PHYSICAL`] is held for:
+/// // one `CopyPageMappingsBatchX` of thousands of pool pages held it for tens of milliseconds while the
+/// // title's own mapping calls waited (U19, 102 ms call, 60 ms of it lock wait). Between groups the lock
+/// // and the change of mapping are both dropped, and a thread waiting for [`PHYSICAL`] is let in with a
+/// // `yield_now` (never while either is held); the groups still run in order, so a later group sees the
+/// // earlier ones' mappings and the copy's result is the same as one big group's.
 pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
+    let _role = physlock::enter(Role::Remap);
     let _costed = Costed::begin(None);
     lift_thread();
     for &(to, from, len) in ranges {
@@ -1814,116 +1839,166 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
             (0..len as usize).step_by(PAGE).map(move |k| (to as usize + k, (from != 0).then_some(from as usize + k)))
         })
         .collect();
+    let pool_group = boxon_gpu_vk::map_pool_group();
     let mut ok = true;
     let mut at = 0;
     while at < pages.len() {
-        let _busy = Busy::begin();
-        let mut physical = physical();
-        let mut ops: Vec<Op> = Vec::new();
-        let mut touched = std::collections::HashSet::new();
-        let mut non_pool = 0usize;
-        for &(to, from) in &pages[at..] {
-            // A page the group changes already, or one it would be mapped
-            // from: after it.
-            if touched.contains(&to) || from.is_some_and(|from| touched.contains(&from)) {
-                break;
+        {
+            let _busy = Busy::begin();
+            let mut physical = physical_timed(Role::Remap);
+            // What each page of the group shows, looked up as the group is cut (the first page that
+            // does not belong to it is looked up too, and left for the next group).
+            let mut looked: Vec<(Option<Option<Slice>>, bool)> = Vec::new();
+            let len = group_len(
+                pages[at..].iter().map(|&(to, from)| {
+                    let slice = from.map(|from| physical.slice_at(from));
+                    let is_pool = match &slice {
+                        Some(Some(s)) => s.section.pool.is_some(),
+                        Some(None) => true,
+                        None => physical
+                            .views
+                            .range(..=to)
+                            .next_back()
+                            .filter(|(b, (sz, _))| to < *b + *sz)
+                            .is_none_or(|(_, (_, s))| s.section.pool.is_some()),
+                    };
+                    looked.push((slice, is_pool));
+                    (to, from, is_pool)
+                }),
+                pool_group,
+            );
+            let mut ops: Vec<Op> = Vec::new();
+            for (&(to, from), (slice, _)) in pages[at..at + len].iter().zip(looked) {
+                // A source that shows no physical page leaves its destination as it was (whereas an
+                // empty op would unmap the destination). Earlier
+                // ranges of this call are in place already: a group ends before a page it maps from.
+                if let Some(None) = slice {
+                    ok = false;
+                    refused(Refused::CopySource, || {
+                        format!("page-mapping copy (batched) to {to:#x} from {:#x}: source shows no physical page; destination left as it was", from.unwrap_or(0))
+                    });
+                    continue;
+                }
+                ops.push(Op::new(to, slice.flatten()));
             }
-            let slice = from.map(|from| physical.slice_at(from));
-            let is_pool = match &slice {
-                Some(Some(s)) => s.section.pool.is_some(),
-                Some(None) => true,
-                None => physical
-                    .views
-                    .range(..=to)
-                    .next_back()
-                    .filter(|(b, (sz, _))| to < *b + *sz)
-                    .is_none_or(|(_, (_, s))| s.section.pool.is_some()),
-            };
-            if !is_pool && non_pool == GROUP {
-                break;
-            }
-            touched.insert(to);
-            at += 1;
-            // A source that shows no physical page leaves its destination as it was (whereas an
-            // empty op would unmap the destination). Earlier
-            // ranges of this call are in place already: a group ends before a page it maps from.
-            if let Some(None) = slice {
-                ok = false;
-                refused(Refused::CopySource, || {
-                    format!("page-mapping copy (batched) to {to:#x} from {:#x}: source shows no physical page; destination left as it was", from.unwrap_or(0))
-                });
-                continue;
-            }
-            if !is_pool {
-                non_pool += 1;
-            }
-            ops.push(Op::new(to, slice.flatten()));
+            at += len;
+            let _changing = physlock::remapping(Role::Remap);
+            ok &= change(&mut physical, ops);
         }
-        let _changing = boxon_gpu_vk::title_memory_remapping();
-        ok &= change(&mut physical, ops);
+        // Neither lock is held here: a thread that waited for [`PHYSICAL`] through that group
+        // (the title's own mapping call) gets to take it before this one asks again.
+        if at < pages.len() && physical_waiters() > 0 {
+            std::thread::yield_now();
+        }
     }
     ok
+}
+
+/// How many of the leading pages of a mapping batch make one group, which [`PHYSICAL`] and the change of
+/// mapping are held for as a whole. A page is `(to, from, is_pool)`: the address it is mapped at, the
+/// address of the page it is to show (copies; `None` for an unmap or a page number), and whether it
+/// is a pool page (its op coalesces with its neighbours inside [`change`]). The group ends before a page that
+///
+/// - is mapped at an address the group maps already, or shows a page the group maps (in-order
+///   semantics: the later one sees the earlier one's result, so it goes after it);
+/// - would be the 65th non-pool page ([`GROUP`]: each is a system call of its own under the lock);
+/// - would be the `pool_group`+1st pool page (`BOXON_MAP_POOL_GROUP`, [`boxon_gpu_vk::map_pool_group`];
+///   `0`: no cap, as before #231).
+///
+/// A non-empty batch gives at least one page, so a caller that cuts groups always advances. Cutting a
+/// batch into consecutive groups and concatenating them gives the batch in order.
+fn group_len(pages: impl IntoIterator<Item = (usize, Option<usize>, bool)>, pool_group: usize) -> usize {
+    let mut touched = std::collections::HashSet::new();
+    let (mut non_pool, mut pool) = (0usize, 0usize);
+    let mut len = 0;
+    for (to, from, is_pool) in pages {
+        if touched.contains(&to) || from.is_some_and(|from| touched.contains(&from)) {
+            break;
+        }
+        if is_pool {
+            if pool_group != 0 && pool == pool_group {
+                break;
+            }
+            pool += 1;
+        } else {
+            if non_pool == GROUP {
+                break;
+            }
+            non_pool += 1;
+        }
+        touched.insert(to);
+        len += 1;
+    }
+    len
 }
 
 /// Maps (page number not 0) or unmaps each address; false if a page is not
 /// the title's or the host refuses one.
 fn scatter(wanted: &[(usize, usize)]) -> bool {
+    let pool_group = boxon_gpu_vk::map_pool_group();
     let mut ok = true;
     let mut at = 0;
     while at < wanted.len() {
-        let _busy = Busy::begin();
-        let mut costed = Costed::begin(None);
-        let mut ops: Vec<Op> = Vec::new();
-        let mut physical = physical();
-        if let Some(costed) = &mut costed {
-            costed.waited = costed.started.elapsed().as_nanos() as u64;
-        }
         {
-            let table = page_table();
-            let mut touched = std::collections::HashSet::new();
-            let mut non_pool = 0usize;
-            for &(to, page) in &wanted[at..] {
-                let slice = (page != 0).then(|| table.pages.get(&page).cloned()).flatten();
-                // Only cap non-pool host ops at `GROUP`; pool ops coalesce inside `change()`.
-                let is_pool = match &slice {
-                    Some(s) => s.section.pool.is_some(),
-                    None if page == 0 => physical
-                        .views
-                        .range(..=to)
-                        .next_back()
-                        .filter(|(b, (sz, _))| to < *b + *sz)
-                        .is_none_or(|(_, (_, s))| s.section.pool.is_some()),
-                    None => true,
-                };
-                if (!is_pool && non_pool == GROUP) || !touched.insert(to) {
-                    break;
-                }
-                at += 1;
-                // An unknown page leaves its address as it was (it was unmapped), as in
-                // `XMemMapPhysicalPages`.
-                if page != 0 && slice.is_none() {
-                    refused(Refused::UnknownPage, || {
-                        format!("XMemMapPhysicalPagesScatter: page {page:#x} for {to:#x} is not the title's; that address left as it was")
-                    });
-                    ok = false;
-                    continue;
-                }
-                if !is_pool {
-                    non_pool += 1;
-                }
-                ops.push(Op::new(to, slice));
+            let _busy = Busy::begin();
+            let mut costed = Costed::begin(None);
+            let mut physical = physical_timed(Role::Title);
+            if let Some(costed) = &mut costed {
+                costed.waited = costed.started.elapsed().as_nanos() as u64;
             }
+            let mut ops: Vec<Op> = Vec::new();
+            {
+                let table = page_table();
+                // The slice of each page of the group (see `map_aliases`), `None` for an unknown page.
+                let mut looked: Vec<(Option<Slice>, bool)> = Vec::new();
+                let len = group_len(
+                    wanted[at..].iter().map(|&(to, page)| {
+                        let slice = (page != 0).then(|| table.pages.get(&page).cloned()).flatten();
+                        // Pool ops coalesce inside `change()`; only non-pool host ops are capped at `GROUP`.
+                        let is_pool = match &slice {
+                            Some(s) => s.section.pool.is_some(),
+                            None if page == 0 => physical
+                                .views
+                                .range(..=to)
+                                .next_back()
+                                .filter(|(b, (sz, _))| to < *b + *sz)
+                                .is_none_or(|(_, (_, s))| s.section.pool.is_some()),
+                            None => true,
+                        };
+                        looked.push((slice, is_pool));
+                        (to, None, is_pool)
+                    }),
+                    pool_group,
+                );
+                for (&(to, page), (slice, _)) in wanted[at..at + len].iter().zip(looked) {
+                    // An unknown page leaves its address as it was (it was unmapped), as in
+                    // `XMemMapPhysicalPages`.
+                    if page != 0 && slice.is_none() {
+                        refused(Refused::UnknownPage, || {
+                            format!("XMemMapPhysicalPagesScatter: page {page:#x} for {to:#x} is not the title's; that address left as it was")
+                        });
+                        ok = false;
+                        continue;
+                    }
+                    ops.push(Op::new(to, slice));
+                }
+                at += len;
+            }
+            if let Some(costed) = &mut costed {
+                costed.pages = Some(ops.len());
+            }
+            let _changing = physlock::remapping(Role::Title);
+            ok &= change(&mut physical, ops);
         }
-        if let Some(costed) = &mut costed {
-            costed.pages = Some(ops.len());
+        // As in `map_aliases`: nothing is held here.
+        if at < wanted.len() && physical_waiters() > 0 {
+            std::thread::yield_now();
         }
-        let _changing = boxon_gpu_vk::title_memory_remapping();
-        ok &= change(&mut physical, ops);
     }
     ok
 }
 
-/// Pages changed under the locks at once.
+/// Non-pool pages changed under the locks at once (pool pages: [`group_len`]).
 const GROUP: usize = 64;
 
 /// How many threads map a group of pages side by side (`BOXON_MAP_THREADS`;
@@ -2227,14 +2302,19 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                         continue;
                     }
                 }
-            } else if in_proc {
-                // In-process Windows `umem` replaces the placeholder directly via `MapViewOfFile3`.
-                // SAFETY: `op.at` is inside a placeholder; ensure it is split to `PAGE`.
-                unsafe { VirtualFree(op.at as *mut c_void, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) };
-            } else {
-                // SAFETY: `op.at` is a `PAGE`-sized placeholder (`split` or `hide` above).
+            } else if !in_proc {
+                // In-process Windows `umem` replaces the placeholder directly via `MapViewOfFile3`
+                // and needs nothing here; under Wine the placeholder is replaced by a commit here.
+                //
+                // INVARIANT (#231): by here `op.at` is a `PAGE`-sized placeholder: `change` cut it out
+                // (`split(op.at, PAGE)`), or took the hole that was one (`op.own`), or it was a one-page
+                // view that `hide` turned back into one. A `VirtualFree(op.at, PAGE, MEM_PRESERVE_PLACEHOLDER)`
+                // of a placeholder that is `PAGE` long changes nothing but costs a system call under
+                // `PHYSICAL` for every pool page of every batch (in-process and Wine branches both had
+                // it: about twice the splits and frees of U19's `4-9k` a second); it was removed, not
+                // gated. Test: `a_page_long_placeholder_is_unchanged_by_a_second_release`.
+                // SAFETY: `op.at` is a `PAGE`-sized placeholder.
                 let at = unsafe {
-                    VirtualFree(op.at as *mut c_void, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
                     VirtualAlloc2(
                         GetCurrentProcess(),
                         op.at as *const c_void,
@@ -2799,7 +2879,7 @@ pub(crate) fn write_title(at: usize, data: &[u8]) -> bool {
         let a = at + done;
         let n = (PAGE - a % PAGE).min(data.len() - done);
         let target = if gpu_only_space(a, n) {
-            let slice = physical().slice_at(a).filter(|s| s.section.pool.is_some());
+            let slice = physical_timed(Role::Other).slice_at(a).filter(|s| s.section.pool.is_some());
             match slice.and_then(|s| s.section.window(s.index, 1)) {
                 Some(w) => Some(w + a % PAGE),
                 None => {
@@ -3962,7 +4042,7 @@ mod tests {
         assert_eq!(XMemMapPhysicalPages(at(0), 4, pages.as_ptr()), at(0));
         assert!(map_aliases(&[(a as u64, 0, (2 * N * PAGE) as u64)]));
         assert!((0..2 * N).all(|k| query(at(k)).host.State == MEM_RESERVE));
-        assert!(physical().views.range(a..a + 2 * N * PAGE).next().is_none());
+        assert!(physical_timed(Role::Other).views.range(a..a + 2 * N * PAGE).next().is_none());
         assert_eq!(XMemFreePhysicalPages(N, pages.as_ptr()), 1);
     }
 
@@ -4031,7 +4111,7 @@ mod tests {
         }
 
         // The view is still the one view it was.
-        let view = physical().views.get(&(a as usize)).map(|v| v.0);
+        let view = physical_timed(Role::Other).views.get(&(a as usize)).map(|v| v.0);
         assert_eq!(view, Some(2 * PAGE));
         assert_eq!(query(a).host.State, MEM_COMMIT);
         assert_eq!(query(second).host.State, MEM_COMMIT);
@@ -4248,5 +4328,161 @@ mod tests {
         assert!(page_window(&[a[0], b[0]], 0, PAGE).is_some());
         assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    /// #231 lever B (T1): the pool path no longer frees `PAGE` of a placeholder that is `PAGE` long
+    /// already (`change`: `split`, a hole or `hide` made it so). That call is a no-op on such a
+    /// placeholder: the same region size and state before and after, so dropping it changes nothing but
+    /// the system calls under `PHYSICAL`.
+    #[test]
+    fn a_page_long_placeholder_is_unchanged_by_a_second_release() {
+        let base = XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, GRAPHICS | ADDRESS_32BIT, PAGE_NOACCESS);
+        assert!(!base.is_null());
+        let at = base as usize + PAGE;
+        // Cut one page out of the larger placeholder, as `change` does for a page that has no hole.
+        split(at, PAGE);
+        let before = query(at as *const c_void).host;
+        assert_eq!(before.State, MEM_RESERVE);
+        // The removed call, on it: nothing changes.
+        // SAFETY: acts only on a placeholder of ours.
+        unsafe { VirtualFree(at as *mut c_void, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) };
+        let after = query(at as *const c_void).host;
+        assert_eq!((after.BaseAddress, after.RegionSize, after.State), (before.BaseAddress, before.RegionSize, before.State));
+        // The neighbours are untouched too.
+        assert_eq!(query(base).host.State, MEM_RESERVE);
+        // SAFETY: the whole reservation, merged back and released.
+        unsafe { VirtualFree(base, 0, MEM_RELEASE) };
+    }
+
+    /// #231 lever A: `(to, from, is_pool)` of `n` distinct pages, `pool` or not, apart from each other.
+    fn pages_of(n: usize, is_pool: bool, first: usize) -> Vec<(usize, Option<usize>, bool)> {
+        (0..n).map(|k| ((first + k) * PAGE, None, is_pool)).collect()
+    }
+
+    /// Cuts `pages` into consecutive groups, as `map_aliases` does, and returns their lengths.
+    fn cut(pages: &[(usize, Option<usize>, bool)], pool_group: usize) -> Vec<usize> {
+        let mut lens = Vec::new();
+        let mut at = 0;
+        while at < pages.len() {
+            let n = group_len(pages[at..].iter().copied(), pool_group);
+            assert!(n >= 1, "a group always advances");
+            lens.push(n);
+            at += n;
+        }
+        lens
+    }
+
+    /// Groups concatenate to the batch in order: every page is in exactly one group, the groups are in
+    /// order, and the sum of their lengths is the batch.
+    #[test]
+    fn groups_concatenate_to_the_batch_in_order() {
+        let mut pages = pages_of(700, true, 0);
+        pages.extend(pages_of(150, false, 10_000));
+        pages.extend(pages_of(300, true, 20_000));
+        for pool_group in [0, 1, 7, 64, 512, 4096] {
+            let lens = cut(&pages, pool_group);
+            assert_eq!(lens.iter().sum::<usize>(), pages.len(), "pool_group {pool_group}");
+            // Re-cutting the same batch gives the same cut (the function is pure).
+            assert_eq!(lens, cut(&pages, pool_group));
+            // Each group, taken alone, is one group: nothing in it would have ended it earlier.
+            let mut at = 0;
+            for &n in &lens {
+                assert_eq!(group_len(pages[at..at + n].iter().copied(), pool_group), n);
+                at += n;
+            }
+        }
+    }
+
+    #[test]
+    fn a_repeated_destination_ends_the_group() {
+        let pages = [(PAGE, None, true), (2 * PAGE, None, true), (PAGE, None, true), (3 * PAGE, None, true)];
+        assert_eq!(group_len(pages, 512), 2);
+        assert_eq!(cut(&pages, 512), [2, 2]);
+        // Also for non-pool pages, and with the repeat first in line for the next group.
+        let pages = [(PAGE, None, false), (PAGE, None, false)];
+        assert_eq!(cut(&pages, 512), [1, 1]);
+    }
+
+    #[test]
+    fn a_source_the_group_maps_already_ends_the_group() {
+        // The second page shows what the first page's address shows: after it, not beside it.
+        let pages = [(PAGE, Some(9 * PAGE), true), (2 * PAGE, Some(PAGE), true), (3 * PAGE, Some(4 * PAGE), true)];
+        assert_eq!(group_len(pages, 512), 1);
+        assert_eq!(cut(&pages, 512), [1, 2]);
+        // A source nothing of the group maps does not.
+        let pages = [(PAGE, Some(9 * PAGE), true), (2 * PAGE, Some(8 * PAGE), true)];
+        assert_eq!(group_len(pages, 512), 2);
+    }
+
+    #[test]
+    fn pool_pages_are_capped_at_the_pool_group_and_others_at_64() {
+        assert_eq!(group_len(pages_of(5000, true, 0), 512), 512);
+        assert_eq!(cut(&pages_of(1100, true, 0), 512), [512, 512, 76]);
+        assert_eq!(group_len(pages_of(5000, false, 0), 512), GROUP);
+        assert_eq!(GROUP, 64);
+        assert_eq!(cut(&pages_of(150, false, 0), 512), [64, 64, 22]);
+        // The two kinds count apart: 64 plain pages and 512 pool pages make one group, the next page
+        // of either kind the next.
+        let mut mixed = Vec::new();
+        for k in 0..600 {
+            mixed.push((k * PAGE, None, k % 8 == 0));
+        }
+        let first = group_len(mixed.iter().copied(), 512);
+        let (plain, pool) = mixed[..first].iter().fold((0, 0), |(a, b), p| if p.2 { (a, b + 1) } else { (a + 1, b) });
+        assert!(plain <= 64 && pool <= 512 && (plain == 64 || pool == 512), "{plain} plain, {pool} pool");
+        // A cap of one pool page.
+        assert_eq!(cut(&pages_of(3, true, 0), 1), [1, 1, 1]);
+    }
+
+    /// `BOXON_MAP_POOL_GROUP=0` is the pre-#231 behaviour: pool pages are not capped (non-pool ones
+    /// still are, as before).
+    #[test]
+    fn a_pool_group_of_zero_is_the_legacy_uncapped_group() {
+        assert_eq!(group_len(pages_of(5000, true, 0), 0), 5000);
+        assert_eq!(cut(&pages_of(5000, true, 0), 0), [5000]);
+        assert_eq!(cut(&pages_of(100, false, 0), 0), [64, 36]);
+        // The legacy rule, written out: break on a touched `to` / `from` or a 65th plain page.
+        let mut pages = pages_of(3000, true, 0);
+        pages.push((5 * PAGE, None, true));
+        assert_eq!(cut(&pages, 0), [3000, 1]);
+    }
+
+    /// #231 obligation O44: while the remapper holds `PHYSICAL`, the title's wait for it is
+    /// attributed to the remapper (`Remap`), and the per-frame counters `frec` reads move: the title's
+    /// `maplockus` and the remapper's `remapus`.
+    #[test]
+    fn the_titles_wait_for_the_mapping_lock_is_blamed_on_the_remapper() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let barrier = std::sync::Barrier::new(2);
+        let (lock0, remap0) = (boxon_gpu_vk::FRAME_MAP[1].load(Relaxed), boxon_gpu_vk::FRAME_MAP[3].load(Relaxed));
+        let waited = std::thread::scope(|s| {
+            s.spawn(|| {
+                let _role = physlock::enter(Role::Remap);
+                let _held = physical_timed(Role::Remap);
+                barrier.wait();
+                std::thread::sleep(std::time::Duration::from_millis(80));
+            });
+            barrier.wait();
+            let _role = physlock::enter(Role::Title);
+            let title = physical_timed(Role::Title);
+            title.waited
+        });
+        let waited = waited.expect("the remapper held the lock");
+        assert_eq!(waited.behind, Role::Remap);
+        assert!(waited.took >= std::time::Duration::from_millis(40), "{:?}", waited.took);
+        // The counters other tests move too, so only a lower bound.
+        assert!(boxon_gpu_vk::FRAME_MAP[1].load(Relaxed) - lock0 >= 40_000);
+        assert!(boxon_gpu_vk::FRAME_MAP[3].load(Relaxed) - remap0 >= 40_000);
+    }
+
+    /// The `M` line's new columns: nine waits, three counts, three holds, three maxima, three
+    /// `mapwr`, the most waiters.
+    #[test]
+    fn the_cost_line_has_a_fixed_number_of_columns() {
+        let _held = physical_timed(Role::Other);
+        drop(_held);
+        let (moved, line) = physlock::take_costs();
+        assert!(moved);
+        assert_eq!(line.split('\t').count(), 22, "{line}");
     }
 }

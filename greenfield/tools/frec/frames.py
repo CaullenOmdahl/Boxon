@@ -385,7 +385,7 @@ for x in sorted(frames, key=lambda x: -x['f'])[:N]:
     print(f"\n== present {x['n']} world {x['w']:7.2f} s  {x['f']:6.1f} ms [{x['cls']}]{' (gpuprof frame)' if fr.get('gpuprof') else ''}: "
           f"renderer busy {x['r']:.1f} (cpu {fr.get('rcpu', 0)/1000:.1f}), title wait {x['tw']:.1f}, stage {x['sw']:.1f}, GPU {x['g']:.1f}, title {x['nb']/1e6:.2f} MB")
     tc = title_cpu(x['lo'], x['hi'], fr.get('ttid'))
-    pe = [f"{k} {fr[k]/1000:.1f} ms" for k in ('tframeus', 'hsyncus') if k in fr] + ([f"{'presenting' if fr.get('ttid') else 'busiest'} title thread on CPU {tc:.1f} ms"] if tc is not None else []) + [f"{k} {fr[k]}" for k in ('dsreq', 'dskb') if k in fr]
+    pe = [f"{k} {fr[k]/1000:.1f} ms" for k in ('tframeus', 'hsyncus') if k in fr] + ([f"{'presenting' if fr.get('ttid') else 'busiest'} title thread on CPU {tc:.1f} ms"] if tc is not None else []) + [f"{k} {fr[k]}" for k in ('dsreq', 'dskb') if k in fr] + [f"{k} {fr[k]/1000:.1f} ms" for k in ('mapus', 'maplockus', 'mapwrus', 'remapus', 'dsus') if fr.get(k)]
     oth = [f"{k} {fr[k]}" for k in ('pipe', 'pipeus', 'xl', 'xlus') if k in fr]
     if pe or oth: print('   title/PE: ' + ', '.join(pe) + ('  | jobs: ' + ', '.join(oth) if oth else ''))
     if x['grp']: print('   renderer groups: ' + ', '.join(f'{k} {v:.1f}' for k, v in x['grp'].most_common()))
