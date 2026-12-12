@@ -26,6 +26,8 @@ mod crash;
 pub mod descriptor_sites;
 #[cfg(windows)]
 mod console_insn;
+#[cfg(any(windows, test))]
+mod console_insn_decode;
 #[cfg(windows)]
 pub mod hooks;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -36,6 +38,10 @@ pub mod prepare;
 pub mod resolution;
 pub mod resolution_discover;
 pub mod resolve;
+#[cfg(windows)]
+mod sse4a_patch;
+#[cfg(any(windows, test))]
+mod sse4a_thunk;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod stacks;
 #[cfg(windows)]

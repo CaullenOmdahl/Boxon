@@ -104,3 +104,9 @@ Every refactor or performance pass MUST preserve all obligations below. Each obl
 
 Offline status: T1 only (static + unit tests). The live acceptance (6 GB and 8 GB VRAM caps on the reference rig: no resident-over-budget windows, `0` faults, `0` dropped lists, 1% low within noise of uncapped) is **not run**; `#272` stays open.
 
+
+### #271 — SSE4a `extrq` / `insertq` hot-site thunks (`O-TBD(#271)`)
+
+| ID | Issue(s) | Obligation | Anchor(s) | Verification |
+| :--- | :--- | :--- | :--- | :--- |
+| **O-TBD(#271)** | `#271` | A patched SSE4a site, a site mid-patch and a trapped site compute **the same** result: `sse4a_thunk::apply` (destination low quadword per `console_insn_decode::{extrq, insertq}`, length 0 = 64, high quadword kept, no GPR / `rsp` / flag change) is the one reference for the trap path (`crash::emulate_amd_only` -> `sse4a_patch::on_trap`) and every emitted thunk. A thunk borrows XMM registers only through per-thread TEB TLS slots and returns with `jo`/`jno` (no `rsp` change, no flag change). The 5-byte jump is written only inside the instruction's own bytes (never `< 5`-byte sites, never neighbours); each store leaves the original instruction, `ud2` or the whole jump, and the trap path emulates the saved decode at all three. The trap path stays the fallback for every refused site (Rule 7). `BOXON_PATCH_SSE4A` unset/`0` is a strict no-op, and nothing is patched on a CPU with SSE4a. | `// INVARIANT (#271)` in `sse4a_thunk.rs` (`apply`, `stores`), `sse4a_patch.rs` (`store_all`), `crash.rs` (`emulate_amd_only`) | `sse4a_thunk::tests::*` (incl. `native::thunks_match_the_trap_path_*`: every emitted thunk executed on Linux x86-64 against `apply`, GPRs and flags checked), `every_store_leaves_a_runnable_or_trapping_site`; Windows-only `sse4a_patch::tests::*` (native run after patch, refusal, unwind through a thunk) |
