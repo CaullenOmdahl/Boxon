@@ -391,8 +391,11 @@ const KEYS: &[(Scancode, &str, &str)] = &[
 ];
 
 /// The scancode of a browser `KeyboardEvent.code` (a physical position).
+///
+/// Numpad Enter captures as Enter: the host cannot tell the two apart (see
+/// [`host_position`]), so a numpad Enter binding would never fire.
 pub fn from_dom_code(code: &str) -> Option<Scancode> {
-    KEYS.iter().find(|k| k.1 == code).map(|k| k.0)
+    KEYS.iter().find(|k| k.1 == code).map(|k| canonical(k.0))
 }
 
 /// The `KeyboardEvent.code` of a scancode, for looking up the host's label.
@@ -477,6 +480,63 @@ pub fn legacy_vk_scancode(vk: u8, layout: Layout) -> Option<Scancode> {
 /// script behaves the same on every layout.
 pub fn default_scancode_for_vk(vk: u8) -> Option<Scancode> {
     legacy_vk_scancode(vk, Layout::Qwerty)
+}
+
+/// Virtual keys that only an extended (`0xE0`-prefixed) key produces: the
+/// navigation cluster, the arrows, numpad `/`, right Ctrl / Alt, the Windows
+/// and menu keys.
+const EXTENDED_VKS: [u8; 16] = [
+    0x21, 0x22, 0x23, 0x24, // Page Up, Page Down, End, Home
+    0x25, 0x26, 0x27, 0x28, // arrows
+    0x2D, 0x2E, // Insert, Delete
+    0x5B, 0x5C, 0x5D, // Windows keys, menu
+    0x6F, // numpad /
+    0xA3, 0xA5, // right Ctrl, right Alt
+];
+
+/// Virtual keys whose position is never extended, whatever a host adds:
+/// Enter (the host's virtual key cannot tell numpad Enter apart), Num Lock,
+/// numpad digits / `.` / Clear.
+fn never_extended_vk(vk: u8) -> bool {
+    matches!(vk, 0x0C | 0x0D | 0x60..=0x69 | 0x6E | 0x90)
+}
+
+/// The position of a held key a host reports as virtual key `vk` and scan code
+/// `scan` (`MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX)`), in this module's form.
+///
+/// Precondition: `scan` came from the virtual key (not from a raw keyboard
+/// event). Postcondition: `Some` position comparable with [`Bindings`] keys.
+///
+/// INVARIANT (#274): Wine's `MapVirtualKeyEx` (winex11 and the win32u
+/// default) drops the `0xE0` prefix except for right Ctrl / Alt, so the up
+/// arrow comes back as `0x48`, the numpad 8 position. The virtual key says
+/// which of the two it was, so the prefix is put back (or removed) here;
+/// without this the default arrow-key D-pad never fires under Wine. A host that
+/// reports no scan code (`0`) falls back to the QWERTY position of the virtual
+/// key, the pre-`#274` match, rather than dropping the key.
+pub fn host_position(vk: u8, scan: u32) -> Option<Scancode> {
+    if scan == 0 {
+        return default_scancode_for_vk(vk);
+    }
+    let scan = Scancode::try_from(scan).ok()?;
+    let low = scan & 0xFF;
+    Some(if EXTENDED_VKS.contains(&vk) {
+        0xE000 | low
+    } else if never_extended_vk(vk) {
+        low
+    } else {
+        scan
+    })
+}
+
+/// The one position the host can report for `scancode`: numpad Enter shares
+/// Enter's virtual key, so the host only ever reports Enter for it.
+fn canonical(scancode: Scancode) -> Scancode {
+    match scancode {
+        0xE01C => sc::ENTER,
+        0xE045 => 0x45, // Num Lock, which some hosts mark extended
+        other => other,
+    }
 }
 
 /// One persisted key: a scancode, or a legacy label-based spelling to migrate.
@@ -689,7 +749,8 @@ impl Bindings {
                 let resolved = match entry {
                     KeyEntry::Scancode(k) => Some(*k).filter(|&k| k != 0),
                     KeyEntry::Legacy(text) => parse_legacy(text, layout),
-                };
+                }
+                .map(canonical);
                 match resolved {
                     None => notes.push(Note::UnresolvedKey {
                         action,
@@ -882,7 +943,7 @@ mod tests {
     #[test]
     fn dom_codes_are_unique_and_map_both_ways() {
         for &(code, dom, _) in KEYS {
-            assert_eq!(from_dom_code(dom), Some(code));
+            assert_eq!(from_dom_code(dom), Some(canonical(code)));
             assert_eq!(to_dom_code(code), Some(dom));
         }
         for (i, a) in KEYS.iter().enumerate() {
@@ -891,6 +952,82 @@ mod tests {
         assert_eq!(from_dom_code("KeyW"), Some(sc::W));
         assert_eq!(from_dom_code("ArrowUp"), Some(sc::UP));
         assert_eq!(from_dom_code("Unidentified"), None);
+    }
+
+    /// What Wine's `MapVirtualKeyEx(vk, MAPVK_VK_TO_VSC_EX)` returns (winex11
+    /// and the win32u default table): no `0xE0` except right Ctrl / Alt.
+    fn wine_scan(vk: u8) -> u32 {
+        match vk {
+            0x26 | 0x68 => 0x48, // up arrow and numpad 8 share 0x48
+            0x25 | 0x64 => 0x4B,
+            0x27 | 0x66 => 0x4D,
+            0x28 | 0x62 => 0x50,
+            0x24 | 0x67 => 0x47,
+            0x2D | 0x60 => 0x52,
+            0x2E | 0x6E => 0x53,
+            0x6F | 0xBF => 0x35, // numpad / and the / key
+            0x0D => 0x1C,
+            0xA3 => 0xE01D,
+            0xA5 => 0xE038,
+            b'W' => 0x11,
+            _ => unreachable!("{vk:#x}"),
+        }
+    }
+
+    /// INVARIANT (#274): under Wine the arrows come back without `0xE0`; the
+    /// virtual key restores it, so the default D-pad fires and the numpad /
+    /// navigation positions stay distinct.
+    #[test]
+    fn host_positions_restore_the_extended_prefix_wine_drops() {
+        let pos = |vk: u8| host_position(vk, wine_scan(vk));
+        assert_eq!(pos(0x26), Some(sc::UP));
+        assert_eq!(pos(0x25), Some(sc::LEFT));
+        assert_eq!(pos(0x27), Some(sc::RIGHT));
+        assert_eq!(pos(0x28), Some(sc::DOWN));
+        assert_eq!(pos(0x68), Some(0x48), "numpad 8 is not the up arrow");
+        assert_eq!(pos(0x24), Some(0xE047));
+        assert_eq!(pos(0x67), Some(0x47));
+        assert_eq!(pos(0x2D), Some(0xE052));
+        assert_eq!(pos(0x60), Some(0x52));
+        assert_eq!(pos(0x2E), Some(0xE053));
+        assert_eq!(pos(0x6E), Some(0x53));
+        assert_eq!(pos(0x6F), Some(0xE035), "numpad / is not the / key");
+        assert_eq!(pos(0xBF), Some(0x35));
+        assert_eq!(pos(0xA3), Some(0xE01D));
+        assert_eq!(pos(0xA5), Some(0xE038));
+        assert_eq!(pos(0x0D), Some(sc::ENTER));
+        assert_eq!(pos(b'W'), Some(sc::W));
+        // A host that already reports the prefix keeps it; Enter never has one.
+        assert_eq!(host_position(0x26, 0xE048), Some(sc::UP));
+        assert_eq!(host_position(0x0D, 0xE01C), Some(sc::ENTER));
+        assert_eq!(host_position(0x90, 0xE045), Some(0x45));
+        // No scan code: the QWERTY position of the virtual key, not nothing.
+        assert_eq!(host_position(b'W', 0), Some(sc::W));
+        assert_eq!(host_position(0x26, 0), Some(sc::UP));
+        assert_eq!(host_position(0x70, 0), None);
+        // Every default key is reachable from its virtual key under Wine.
+        let defaults = Bindings::default();
+        for vk in [0x26, 0x25, 0x27, 0x28, 0x0D] {
+            assert!(
+                !defaults.actions_for(pos(vk).unwrap()).is_empty(),
+                "{vk:#x}"
+            );
+        }
+    }
+
+    /// Numpad Enter cannot be told from Enter by the host, so it is Enter.
+    #[test]
+    fn numpad_enter_is_stored_as_enter() {
+        assert_eq!(from_dom_code("NumpadEnter"), Some(sc::ENTER));
+        let mut o = Overrides::new();
+        o.insert("x".into(), vec![KeyEntry::Scancode(0xE01C)]);
+        o.insert("a".into(), vec![]);
+        let r = Bindings::resolve(&o, Layout::Qwerty);
+        assert_eq!(r.bindings.keys(Action::X), &[sc::ENTER]);
+        assert_eq!(
+            Bindings::from_env_spec("y=e01c").bindings.keys(Action::Y),
+            &[sc::ENTER]
+        );
     }
 
     /// Old configs followed the label: `W` meant the key labelled W.
