@@ -328,6 +328,48 @@ fn non_finite_input_and_ir_values_do_not_poison_the_stream() {
     assert_close(&got, &naive(&xc, &hc), "sanitized");
 }
 
+/// INVARIANT (#219) regression: a fading mix (samples in the denormal range,
+/// or small enough that their products are) and an IR with denormal bins
+/// never put a subnormal operand into the multiply-accumulate.
+#[test]
+fn tiny_input_and_ir_values_never_reach_the_delay_line_as_denormals() {
+    let n = 512;
+    for layout in [IrLayout::Spectrum, IrLayout::Time] {
+        let mut h = noise(3 * n, 1);
+        // Subnormal taps, and (spectrum layout) subnormal bins.
+        for v in h.iter_mut().skip(n).step_by(3) {
+            *v = 1e-40;
+        }
+        let fft = RealFft::new(2 * n);
+        let mut floats = ir_floats(&[&h], n, layout);
+        if layout == IrLayout::Spectrum {
+            for v in floats.iter_mut().skip(2 * n).step_by(5) {
+                *v = -3e-39;
+            }
+        }
+        let ir = Ir::decode(&fft, layout, &floats, 1).unwrap();
+        let mut conv = Convolver::new(fft, ir, 2).unwrap();
+        assert_eq!(conv.subnormals(), 0, "{layout:?}: IR bins are flushed");
+        let loud = noise(2 * n, 2);
+        let mut out = vec![0.0; 2 * n];
+        conv.process(Some(&loud), Some(&mut out), [1.0, 1.0]);
+        for scale in [1e-39f32, 1e-30, 1e-20] {
+            let tiny: Vec<f32> = noise(2 * n, 3).iter().map(|v| v * scale).collect();
+            for _ in 0..4 {
+                conv.process(Some(&tiny), Some(&mut out), [1.0, 1.0]);
+                assert_eq!(conv.subnormals(), 0, "{layout:?}: input scale {scale}");
+                assert!(out.iter().all(|v| v.is_finite()));
+            }
+        }
+    }
+    assert_eq!(conv::clean(f32::MIN_POSITIVE / 2.0), 0.0);
+    assert_eq!(conv::clean(-1e-19), 0.0);
+    assert_eq!(conv::clean(f32::NAN), 0.0);
+    assert_eq!(conv::clean(f32::NEG_INFINITY), 0.0);
+    assert_eq!(conv::clean(-0.25), -0.25);
+    assert_eq!(conv::clean(conv::FLUSH_BELOW), conv::FLUSH_BELOW);
+}
+
 // --- ABI ---------------------------------------------------------------------
 
 struct Conn {

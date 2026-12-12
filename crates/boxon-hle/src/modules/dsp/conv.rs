@@ -9,16 +9,18 @@
 //! Dataflow per block of `N` frames and per channel, with `L = 2N`:
 //! 1. the channel's `L`-sample window slides by `N` and takes the new input
 //!    (non-finite input samples become zero, so one bad sample cannot
-//!    poison the delay line for the whole impulse response);
-//! 2. its spectrum (`N + 1` bins) goes into slot `head` of the channel's
-//!    frequency-domain delay line of `P` spectra;
+//!    poison the delay line for the whole impulse response; samples below
+//!    [`FLUSH_BELOW`] become zero too, see the INVARIANT there);
+//! 2. its spectrum (`N + 1` bins, flushed like the samples) goes into slot
+//!    `head` of the channel's frequency-domain delay line of `P` spectra;
 //! 3. `Y = Σ_k X[head - k] · H_k` over the `P` partitions (split re/im
 //!    arrays: a straight multiply-accumulate loop);
 //! 4. the inverse transform's last `N` samples, times `gain / L`, are the
 //!    output block (overlap-save discards the circular first half).
 //!
-//! The result is exactly the linear convolution of the input stream with the
-//! impulse response, continuous across blocks.
+//! The result is the linear convolution of the input stream with the
+//! impulse response, continuous across blocks (exact but for the values
+//! under [`FLUSH_BELOW`], hundreds of dB below anything audible).
 
 use super::fft::{RealFft, unpack};
 
@@ -64,7 +66,8 @@ impl Ir {
     /// [`IrLayout::Time`] they are taps, zero-padded up to whole partitions;
     /// in [`IrLayout::Spectrum`] they are whole `2N`-float partitions and a
     /// trailing partial partition is dropped (a cut spectrum is not a
-    /// partition). Non-finite values become zero. An empty IR has zero
+    /// partition). Non-finite values become zero, and so do partition bins
+    /// below [`FLUSH_BELOW`]. An empty IR has zero
     /// partitions and convolves to silence.
     pub fn decode(
         fft: &RealFft,
@@ -94,11 +97,15 @@ impl Ir {
                         window[..taps.len()].copy_from_slice(taps);
                         sanitize(&mut window);
                         fft.forward(&window, hr, hi);
+                        flush(hr);
+                        flush(hi);
                     }
                     IrLayout::Spectrum => {
                         window.copy_from_slice(&src[p * l..(p + 1) * l]);
                         sanitize(&mut window);
                         unpack(&window, hr, hi);
+                        flush(hr);
+                        flush(hi);
                     }
                 }
             }
@@ -117,6 +124,31 @@ impl Ir {
     }
 }
 
+/// Magnitude below which input samples and impulse-response bins are
+/// flushed to zero (about -360 dBFS, far under any audible or 24-bit level).
+///
+/// INVARIANT (#219): denormal operands make every multiply-accumulate of the
+/// delay line slow (measured 2.7x per block on Zen 3, worse on cores with a
+/// microcode assist), and an input spectrum stays in the delay line for the
+/// whole impulse response, so a fading guest mix would slow every block for
+/// seconds. Flushing the operands keeps the products normal
+/// (`FLUSH_BELOW^2 > f32::MIN_POSITIVE`). Do not change the thread's MXCSR
+/// instead: it is the title's thread. Asserted by
+/// `tests::tiny_input_and_ir_values_never_reach_the_delay_line_as_denormals`.
+pub const FLUSH_BELOW: f32 = 1e-18;
+const _: () = assert!(FLUSH_BELOW * FLUSH_BELOW > f32::MIN_POSITIVE);
+
+/// A sample or bin as the convolver takes it: zero when non-finite or
+/// smaller in magnitude than [`FLUSH_BELOW`], else unchanged.
+#[inline]
+pub fn clean(v: f32) -> f32 {
+    if v.is_finite() && v.abs() >= FLUSH_BELOW {
+        v
+    } else {
+        0.0
+    }
+}
+
 /// Replaces non-finite samples with zero; returns how many there were.
 pub fn sanitize(x: &mut [f32]) -> usize {
     let mut bad = 0;
@@ -127,6 +159,13 @@ pub fn sanitize(x: &mut [f32]) -> usize {
         }
     }
     bad
+}
+
+/// Applies [`clean`] to every value.
+fn flush(x: &mut [f32]) {
+    for v in x {
+        *v = clean(*v);
+    }
 }
 
 /// A running convolution of `channels` interleaved channels.
@@ -167,6 +206,16 @@ impl Convolver {
         })
     }
 
+    /// Subnormal values held in the delay line and the impulse response.
+    #[cfg(test)]
+    pub fn subnormals(&self) -> usize {
+        [&self.fdl_re, &self.fdl_im, &self.ir.re, &self.ir.im]
+            .iter()
+            .flat_map(|v| v.iter())
+            .filter(|v| v.is_subnormal())
+            .count()
+    }
+
     /// Frames per block, `N`.
     pub fn frames(&self) -> usize {
         self.fft.size() / 2
@@ -199,8 +248,7 @@ impl Convolver {
             match input {
                 Some(inp) => {
                     for (i, w) in win[n..].iter_mut().enumerate() {
-                        let v = inp[i * ch + c];
-                        *w = if v.is_finite() { v } else { 0.0 };
+                        *w = clean(inp[i * ch + c]);
                     }
                 }
                 None => win[n..].fill(0.0),
@@ -212,6 +260,8 @@ impl Convolver {
                 &mut self.fdl_re[slot..slot + bins],
                 &mut self.fdl_im[slot..slot + bins],
             );
+            flush(&mut self.fdl_re[slot..slot + bins]);
+            flush(&mut self.fdl_im[slot..slot + bins]);
             self.acc_re.fill(0.0);
             self.acc_im.fill(0.0);
             let h = c.min(self.ir.channels - 1) * p * bins;
