@@ -738,7 +738,7 @@ mod present_tests {
             PresentPlane { token: 9, resources: vec![0xA000], color_space: 0, flags: 0, src_rects: None, dst_rects: Some(vec![dst]) },
             PresentPlane { token: 9, resources: vec![0xB000], color_space: 0, flags: 2, src_rects: Some(vec![src]), dst_rects: None },
         ];
-        let blob = encode(48, &ps);
+        let blob = encode(48, &[], &ps);
         let new_wire = wire(Some(&blob));
         let r = decode_call(Entry::Present as u16, 0, &new_wire).unwrap();
         assert_eq!(r.leftover, 0);
