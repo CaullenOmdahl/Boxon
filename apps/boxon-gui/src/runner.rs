@@ -1080,9 +1080,10 @@ impl LaunchPlan {
             crate::config::normalize_vrs_mode(&cfg.vrs_mode)
         };
         env.push(("VKB_VRS_MODE".to_owned(), vrs_mode.to_owned()));
-        // INVARIANT (#274): always push an explicit `BOXON_KEY_BINDINGS` (empty = the default
-        // scancode bindings) so a stale shell value never changes a launcher run, and a CLI run
-        // without it presses the same keys (Rule 10). `boxon-hle` `gameinput::bindings` reads it.
+        // INVARIANT (#274): always push an explicit `BOXON_KEY_BINDINGS` (empty = `auto` and the
+        // default scancode bindings, `layout=<id>` when the layout is set) so a stale shell value
+        // never changes a launcher run, and a CLI run without it presses the same keys as the
+        // launcher on `auto` (Rule 10). `boxon-hle` `gameinput::bindings` reads it.
         env.push((
             "BOXON_KEY_BINDINGS".to_owned(),
             cfg.key_bindings_env.clone(),
@@ -2399,12 +2400,21 @@ INVALID_LINE
             .key_bindings
             .insert("x".to_owned(), vec![KeyEntry::Legacy("M".to_owned())]);
         let value = env_of(&global).unwrap();
-        // On AZERTY the key labelled M is the one right of L (QWERTY `;`), not QWERTY's M.
-        assert_eq!(value, "a=39;x=27");
-        let runtime = Bindings::from_env_spec(&value);
+        // On AZERTY the key labelled M is the one right of L (QWERTY `;`), not QWERTY's M;
+        // the explicit layout is forwarded so the runtime builds the same defaults.
+        assert_eq!(value, "layout=azerty;a=39;x=27");
+        let runtime = Bindings::from_env_spec(&value, || None);
         assert!(runtime.notes.is_empty());
+        assert_eq!(
+            runtime.bindings.layout(),
+            boxon_core::key_bindings::Layout::Azerty
+        );
         assert_eq!(runtime.bindings.keys(Action::A), &[sc::SPACE]);
         assert_eq!(runtime.bindings.keys(Action::X), &[0x27]);
+
+        // `auto` with a rebind exports no layout, like a CLI run without the variable.
+        global.key_layout = "auto".to_owned();
+        assert_eq!(env_of(&global).as_deref(), Some("a=39;x=32"));
     }
 
     #[test]

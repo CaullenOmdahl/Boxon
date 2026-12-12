@@ -8,17 +8,62 @@
 //! the *position* of a key and is the same on every layout, so a binding made
 //! by scancode moves the same physical key everywhere.
 //!
+//! # Layout-aware defaults
+//!
+//! The default of each action is either **positional** (chosen for where the
+//! key sits, so it is the same physical key on every layout: on AZERTY the
+//! movement cluster is the keys labelled ZQSD) or **mnemonic** (chosen for the
+//! letter it carries, so it follows the label to the selected [`Layout`]).
+//! Only defaults follow a layout; what the user rebinds is a scancode and never
+//! moves. [`Action::default_kind`] is the one classification table:
+//!
+//! | Action(s) | QWERTY default | Kind | Why |
+//! |---|---|---|---|
+//! | Left stick up/left/down/right | `W A S D` | positional | the WASD hand shape |
+//! | Right stick up/left/down/right | `I J K L` | positional | the right hand's mirror of it |
+//! | Left / right bumper | `Q` / `E` | positional | flank the movement keys |
+//! | Left / right stick click | `F` / `H` | positional | beside `D` / `J` |
+//! | Right trigger | `C` | positional | beside `X` in the bottom row |
+//! | B | `Backspace` and `O` | positional | `O` sits above the IJKL cluster; no letter names B |
+//! | D-pad, Menu, View, A | arrows, `Esc`, `Tab`, `Enter` | positional | not letter keys |
+//! | X | `X` | **mnemonic** | the key is named like the button |
+//! | Y | `Y` | **mnemonic** | the key is named like the button |
+//! | Left trigger | `Z` | **mnemonic** | the Z trigger of console pads; needed so the QWERTZ Y/Z swap has no collision |
+//!
+//! Per layout (labels in brackets are what the key at that position shows):
+//!
+//! * `qwerty`: the table above.
+//! * `azerty`: every default stays at its QWERTY *position*. X and Y are on the
+//!   same positions; the Z label sits on the left-stick-up position, which a
+//!   positional default owns, so the left trigger keeps its bottom-row key
+//!   (labelled `W`). The labels change, the keys do not.
+//! * `qwertz`: Y moves to the position labelled `Y` (QWERTY's `Z` position) and
+//!   the left trigger to the position labelled `Z` (QWERTY's `Y` position).
+//!
+//! A mnemonic default whose label position is held by a positional default (or
+//! by a key the user rebound) stays at its QWERTY position instead of moving, so
+//! the default table never has two actions on one key; see [`Bindings::defaults`].
+//!
+//! `auto` is resolved before bindings are made: the launcher asks the browser
+//! engine's layout map, the runtime asks the host keyboard layout
+//! (`MapVirtualKeyW` per position), both through [`Layout::detect`]; when the
+//! host reports nothing recognizable (Dvorak, Colemak, no probe) `auto` is
+//! QWERTY. An explicit layout forces the mapping. The setting travels in
+//! `BOXON_KEY_BINDINGS` as `layout=<id>`; no token means `auto`, which is what
+//! a CLI run without the variable does, so it matches the launcher on `auto`.
+//!
 //! Ownership and dataflow:
 //!
 //! * This module is pure (no OS calls) and shared: the launcher
 //!   (`apps/boxon-gui`) edits and persists [`Overrides`], exports them as
 //!   [`Bindings::to_env_spec`] in `BOXON_KEY_BINDINGS`, and the HLE reads the
 //!   same variable with [`Bindings::from_env_spec`]. Empty means the defaults
-//!   below, so a CLI run and a launcher run start from identical bindings.
-//! * [`Layout`] (`auto`, `qwerty`, `azerty`, `qwertz`) only names which keycap
-//!   labels to show and how a legacy label-based binding (`vk:0x57`, `"W"`) is
-//!   resolved to a position when an old config is migrated; it never changes
-//!   which physical key triggers an action.
+//!   on the host's layout, so a CLI run and a launcher run start from
+//!   identical bindings.
+//! * [`Layout`] (`auto`, `qwerty`, `azerty`, `qwertz`) picks the mnemonic
+//!   defaults, the keycap labels and how a legacy label-based binding
+//!   (`vk:0x57`, `"W"`) is resolved to a position when an old config is
+//!   migrated.
 //! * Scancodes are Windows set-1 make codes; extended keys carry `0xE000`
 //!   (`0xE048` is the up arrow). The browser's `KeyboardEvent.code` maps to
 //!   them through [`from_dom_code`], so the rebinding UI captures positions.
@@ -35,18 +80,23 @@ pub type Scancode = u16;
 /// Most keys one action can have (the default `B` has two: Backspace and `O`).
 pub const MAX_KEYS_PER_ACTION: usize = 2;
 
-/// Host keyboard layout the user declares for labels and legacy migration.
+/// Keyboard layout the mnemonic defaults, keycap labels and legacy label
+/// migration follow (`#274`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Layout {
-    /// Labels come from the host (the launcher asks the browser engine's
-    /// keyboard layout map) and fall back to QWERTY.
+    /// The host's own layout ([`Layout::detect`]), QWERTY when it reports
+    /// nothing recognizable. Never the layout of a [`Bindings`]: resolve it
+    /// with [`Layout::resolve`] first.
     #[default]
     Auto,
     Qwerty,
     Azerty,
     Qwertz,
 }
+
+/// The positions whose label tells the layouts apart (QWERTY `Q W Y A Z`).
+const DETECT_POSITIONS: [Scancode; 5] = [0x10, 0x11, 0x15, 0x1E, 0x2C];
 
 impl Layout {
     /// All values, in the order the launcher shows them.
@@ -62,13 +112,62 @@ impl Layout {
         }
     }
 
-    /// Parses an id, ignoring case; anything unknown is [`Layout::Auto`].
-    pub fn parse(raw: &str) -> Layout {
+    /// Parses an id, ignoring case and surrounding blanks.
+    pub fn try_parse(raw: &str) -> Option<Layout> {
         Layout::ALL
             .into_iter()
             .find(|l| l.as_str().eq_ignore_ascii_case(raw.trim()))
-            .unwrap_or(Layout::Auto)
     }
+
+    /// Parses an id, ignoring case; anything unknown is [`Layout::Auto`].
+    pub fn parse(raw: &str) -> Layout {
+        Layout::try_parse(raw).unwrap_or(Layout::Auto)
+    }
+
+    /// The layout to build bindings for: an explicit one as is, `Auto` the one
+    /// `detect` reports (not asked for an explicit layout), QWERTY when it
+    /// reports nothing.
+    pub fn resolve_with(self, detect: impl FnOnce() -> Option<Layout>) -> Layout {
+        match self {
+            Layout::Auto => detect()
+                .filter(|&l| l != Layout::Auto)
+                .unwrap_or(Layout::Qwerty),
+            explicit => explicit,
+        }
+    }
+
+    /// [`Layout::resolve_with`] with no host to ask: `Auto` is QWERTY.
+    pub fn resolve(self) -> Layout {
+        self.resolve_with(|| None)
+    }
+
+    /// The layout of a host that reports the letter on a key by position:
+    /// `label_at(scancode)` is the letter that key types (the launcher's
+    /// `KeyboardEvent.code` layout map, or `MapVirtualKeyW(scancode,
+    /// MAPVK_VSC_TO_VK)` on the HLE side), `None` for a key that is no letter.
+    ///
+    /// Only the five positions that differ between QWERTY, AZERTY and QWERTZ
+    /// are asked, and all must agree with one layout; anything else (Dvorak,
+    /// Colemak, a host that cannot say) is `None`, which [`Layout::resolve`]
+    /// turns into QWERTY.
+    pub fn detect(label_at: impl Fn(Scancode) -> Option<char>) -> Option<Layout> {
+        [Layout::Qwerty, Layout::Azerty, Layout::Qwertz]
+            .into_iter()
+            .find(|&layout| {
+                DETECT_POSITIONS
+                    .iter()
+                    .all(|&sc| label_at(sc).map(|c| c.to_ascii_uppercase()) == letter(sc, layout))
+            })
+    }
+}
+
+/// How an action's default key is chosen (`#274`); see [`Action::default_kind`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DefaultKind {
+    /// The same physical key on every layout.
+    Positional,
+    /// The key carrying the action's letter on the selected layout.
+    Mnemonic,
 }
 
 /// One thing the stand-in pad can do. Ids are persisted; never rename one.
@@ -224,7 +323,54 @@ impl Action {
             .expect("every action is in ALL")
     }
 
-    /// The default keys (QWERTY positions; the same positions on every layout).
+    /// Whether the default follows the position or the label of its key.
+    ///
+    /// INVARIANT (#274): the classification table in the module docs. A
+    /// positional default is the same physical key on every layout; a
+    /// mnemonic default is the key *labelled* [`Action::mnemonic_letter`] on
+    /// the selected layout. Changing a row changes every user's default keys.
+    pub fn default_kind(self) -> DefaultKind {
+        match self {
+            // The letter names the button, or (left trigger) is the console
+            // pad's Z trigger; see the module docs for why Z is in this set.
+            Action::X | Action::Y | Action::LeftTrigger => DefaultKind::Mnemonic,
+            // WASD / IJKL clusters, the keys flanking them, the stick clicks,
+            // the right trigger beside X, and every non-letter key.
+            Action::LeftStickUp
+            | Action::LeftStickDown
+            | Action::LeftStickLeft
+            | Action::LeftStickRight
+            | Action::RightStickUp
+            | Action::RightStickDown
+            | Action::RightStickLeft
+            | Action::RightStickRight
+            | Action::LeftShoulder
+            | Action::RightShoulder
+            | Action::LeftStickClick
+            | Action::RightStickClick
+            | Action::RightTrigger
+            | Action::B
+            | Action::A
+            | Action::Menu
+            | Action::View
+            | Action::DpadUp
+            | Action::DpadDown
+            | Action::DpadLeft
+            | Action::DpadRight => DefaultKind::Positional,
+        }
+    }
+
+    /// The letter a [mnemonic](DefaultKind::Mnemonic) default is named for:
+    /// the QWERTY label of its default key. `None` for positional actions.
+    pub fn mnemonic_letter(self) -> Option<char> {
+        (self.default_kind() == DefaultKind::Mnemonic)
+            .then(|| letter(*self.default_keys().first()?, Layout::Qwerty))
+            .flatten()
+    }
+
+    /// The default keys on QWERTY positions: where every positional default
+    /// is on every layout and where a mnemonic one rests when its label has
+    /// no free position. [`Bindings::defaults`] has the keys of a layout.
     pub fn default_keys(self) -> &'static [Scancode] {
         match self {
             Action::Menu => &[sc::ESC],
@@ -577,6 +723,8 @@ pub struct Conflict {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Note {
     UnknownAction(String),
+    /// `layout=<id>` in `BOXON_KEY_BINDINGS` named no layout; `auto` is used.
+    UnknownLayout(String),
     UnresolvedKey {
         action: Action,
         entry: String,
@@ -597,27 +745,127 @@ pub struct Resolved {
     pub notes: Vec<Note>,
 }
 
-/// The keys of every action.
+/// The default keys of every action on `layout` (`Auto` is QWERTY), given the
+/// `claimed` keys the user bound explicitly.
+///
+/// Positional defaults are the QWERTY positions. A mnemonic default moves to
+/// the position labelled with its letter on `layout`, unless that position is
+/// a positional default's, a `claimed` key, or a position another mnemonic
+/// default stays on; then it keeps its QWERTY position. The last rule repeats
+/// until nothing changes, so the table never has two defaults on one key and
+/// a user's rebind is never taken over by a default that moved.
+fn default_table(layout: Layout, claimed: &[Scancode]) -> Vec<Vec<Scancode>> {
+    let mut table: Vec<Vec<Scancode>> = Action::ALL
+        .iter()
+        .map(|a| a.default_keys().to_vec())
+        .collect();
+    let layout = layout.resolve();
+    if layout == Layout::Qwerty {
+        return table;
+    }
+    let mnemonic: Vec<Action> = Action::ALL
+        .into_iter()
+        .filter(|a| a.default_kind() == DefaultKind::Mnemonic)
+        .collect();
+    let blocked: Vec<Scancode> = Action::ALL
+        .into_iter()
+        .filter(|a| a.default_kind() == DefaultKind::Positional)
+        .flat_map(|a| a.default_keys().iter().copied())
+        .chain(claimed.iter().copied())
+        .collect();
+    // (action, label position on `layout`) for every mnemonic default whose
+    // label is somewhere else than its QWERTY position.
+    let mut moving: Vec<(Action, Scancode)> = mnemonic
+        .iter()
+        .filter_map(|&a| {
+            let target = scancode_for_letter(a.mnemonic_letter()?, layout)?;
+            (a.default_keys() != [target] && !blocked.contains(&target)).then_some((a, target))
+        })
+        .collect();
+    loop {
+        let before = moving.len();
+        let staying: Vec<Scancode> = mnemonic
+            .iter()
+            .filter(|a| !moving.iter().any(|(m, _)| m == *a))
+            .flat_map(|a| a.default_keys().iter().copied())
+            .collect();
+        let mut seen: Vec<Scancode> = Vec::new();
+        moving.retain(|&(_, target)| {
+            let keep = !staying.contains(&target) && !seen.contains(&target);
+            seen.push(target);
+            keep
+        });
+        if moving.len() == before {
+            break;
+        }
+    }
+    for (action, target) in moving {
+        table[action.index()] = vec![target];
+    }
+    table
+}
+
+/// The keys of every action, on one layout.
+///
+/// An action is either at its layout default (it follows the layout) or
+/// *explicit*: the user bound, unbound or cleared it, and it keeps exactly
+/// those scancodes whatever the layout.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bindings {
     keys: Vec<Vec<Scancode>>,
+    /// Per action: the user's choice, not the layout's default.
+    explicit: Vec<bool>,
+    /// The layout the defaults were made for; never [`Layout::Auto`].
+    layout: Layout,
 }
 
 impl Default for Bindings {
+    /// The QWERTY defaults.
     fn default() -> Self {
-        Bindings {
-            keys: Action::ALL
-                .iter()
-                .map(|a| a.default_keys().to_vec())
-                .collect(),
-        }
+        Bindings::defaults(Layout::Qwerty)
     }
 }
 
 impl Bindings {
+    /// The defaults of `layout` (`Auto` is QWERTY), nothing explicit.
+    pub fn defaults(layout: Layout) -> Bindings {
+        let layout = layout.resolve();
+        Bindings {
+            keys: default_table(layout, &[]),
+            explicit: vec![false; Action::ALL.len()],
+            layout,
+        }
+    }
+
+    /// The layout the defaults follow.
+    pub fn layout(&self) -> Layout {
+        self.layout
+    }
+
     /// The keys bound to `action`, in slot order.
     pub fn keys(&self, action: Action) -> &[Scancode] {
         &self.keys[action.index()]
+    }
+
+    /// Whether the user chose `action`'s keys (they then never move with the
+    /// layout). Rebinding a key to the one it already has still counts.
+    pub fn is_explicit(&self, action: Action) -> bool {
+        self.explicit[action.index()]
+    }
+
+    /// The default keys of `action` on this layout (what a reset restores).
+    pub fn default_keys_of(&self, action: Action) -> Vec<Scancode> {
+        Bindings::defaults(self.layout).keys[action.index()].clone()
+    }
+
+    /// Whether `action` is at its default keys on this layout.
+    pub fn is_default_action(&self, action: Action) -> bool {
+        self.keys(action) == self.default_keys_of(action)
+    }
+
+    /// Whether `action`'s layout default is another key than on QWERTY.
+    pub fn default_moved(&self, action: Action) -> bool {
+        self.default_keys_of(action) != action.default_keys()
     }
 
     /// Whether `action` is held given the held scancodes.
@@ -633,9 +881,9 @@ impl Bindings {
             .collect()
     }
 
-    /// Whether every action still has its default keys.
+    /// Whether every action has the default keys of this layout.
     pub fn is_default(&self) -> bool {
-        *self == Bindings::default()
+        self.keys == Bindings::defaults(self.layout).keys
     }
 
     /// Keys held by more than one action.
@@ -652,9 +900,29 @@ impl Bindings {
             .collect()
     }
 
+    /// Re-derives every action that follows the layout from the keys the user
+    /// holds explicitly. Run after anything that changes who is explicit.
+    ///
+    /// INVARIANT (#274): explicit keys are only ever changed by the user's own
+    /// edit; a layout default that would land on one stays off it.
+    fn refresh(&mut self) {
+        let claimed: Vec<Scancode> = Action::ALL
+            .into_iter()
+            .filter(|&a| self.explicit[a.index()])
+            .flat_map(|a| self.keys[a.index()].iter().copied())
+            .collect();
+        let table = default_table(self.layout, &claimed);
+        for a in Action::ALL {
+            if !self.explicit[a.index()] {
+                self.keys[a.index()] = table[a.index()].clone();
+            }
+        }
+    }
+
     /// Binds `scancode` as key number `slot` of `action` (`slot` equal to the
-    /// current count appends). A key another action uses is refused unless
-    /// `replace`, which takes it away from that action and returns it.
+    /// current count appends); the action is then explicit. A key another
+    /// action uses is refused unless `replace`, which takes it away from that
+    /// action (also explicit then) and returns it.
     pub fn bind(
         &mut self,
         action: Action,
@@ -677,6 +945,7 @@ impl Bindings {
                 return Err(BindError::Conflict { action: other });
             }
             self.keys[other.index()].retain(|&k| k != scancode);
+            self.explicit[other.index()] = true;
             displaced = Some(other);
         }
         let list = &mut self.keys[action.index()];
@@ -688,39 +957,48 @@ impl Bindings {
         // The same key twice on one action is one key.
         let mut first = true;
         list.retain(|&k| k != scancode || std::mem::take(&mut first));
+        self.explicit[action.index()] = true;
+        self.refresh();
         Ok(displaced)
     }
 
-    /// Removes key number `slot` of `action` (a no-op past the end).
+    /// Removes key number `slot` of `action` (a no-op past the end); the
+    /// action is then explicit.
     pub fn unbind(&mut self, action: Action, slot: usize) {
         let list = &mut self.keys[action.index()];
         if slot < list.len() {
             list.remove(slot);
+            self.explicit[action.index()] = true;
+            self.refresh();
         }
     }
 
-    /// Gives `action` its default keys back, taking any of them from other
-    /// actions that hold them now (a default can never be in conflict).
+    /// Gives `action` its default keys on this layout back (it follows the
+    /// layout again), taking any of them from actions the user bound to them
+    /// (a default can never be in conflict).
     pub fn reset_action(&mut self, action: Action) {
-        let defaults = action.default_keys();
+        let defaults = self.default_keys_of(action);
         for other in Action::ALL {
-            if other != action {
+            if other != action && self.explicit[other.index()] {
                 self.keys[other.index()].retain(|k| !defaults.contains(k));
             }
         }
-        self.keys[action.index()] = defaults.to_vec();
+        self.explicit[action.index()] = false;
+        self.refresh();
     }
 
-    /// Back to the defaults for everything.
+    /// Back to the defaults of this layout for everything.
     pub fn reset_all(&mut self) {
-        *self = Bindings::default();
+        *self = Bindings::defaults(self.layout);
     }
 
-    /// The differences from the defaults, as persisted (scancodes only).
+    /// What the user chose, as persisted (scancodes only): the explicit
+    /// actions. An action at its layout default is absent and follows the
+    /// layout.
     pub fn to_overrides(&self) -> Overrides {
         Action::ALL
             .into_iter()
-            .filter(|&a| self.keys(a) != a.default_keys())
+            .filter(|&a| self.is_explicit(a))
             .map(|a| {
                 (
                     a.id().to_owned(),
@@ -733,12 +1011,13 @@ impl Bindings {
             .collect()
     }
 
-    /// Applies persisted `overrides` over the defaults. `layout` resolves the
-    /// legacy label-based spellings. Never fails: what cannot be used is
+    /// Applies persisted `overrides` over the defaults of `layout` (`Auto`
+    /// is QWERTY; resolve it first to use the host's). `layout` also resolves
+    /// the legacy label-based spellings. Never fails: what cannot be used is
     /// dropped and reported in [`Resolved::notes`], and an action left with no
     /// usable key keeps its defaults (only an empty list means unbound).
     pub fn resolve(overrides: &Overrides, layout: Layout) -> Resolved {
-        let mut bindings = Bindings::default();
+        let mut bindings = Bindings::defaults(layout);
         let mut notes = Vec::new();
         for (id, entries) in overrides {
             let Some(action) = Action::from_id(id) else {
@@ -749,7 +1028,7 @@ impl Bindings {
             for entry in entries {
                 let resolved = match entry {
                     KeyEntry::Scancode(k) => Some(*k).filter(|&k| k != 0),
-                    KeyEntry::Legacy(text) => parse_legacy(text, layout),
+                    KeyEntry::Legacy(text) => parse_legacy(text, bindings.layout),
                 }
                 .map(canonical);
                 match resolved {
@@ -782,36 +1061,57 @@ impl Bindings {
                 continue;
             }
             bindings.keys[action.index()] = list;
+            bindings.explicit[action.index()] = true;
         }
+        bindings.refresh();
         notes.extend(bindings.conflicts().into_iter().map(Note::Conflict));
         Resolved { bindings, notes }
     }
 
-    /// Compact form for `BOXON_KEY_BINDINGS`: `action=11,e048;other=` listing
-    /// only actions that differ from the defaults (hex scancodes). Empty for
-    /// the defaults.
-    pub fn to_env_spec(&self) -> String {
-        Action::ALL
+    /// Compact form for `BOXON_KEY_BINDINGS`: `layout=azerty;action=11,e048;
+    /// other=` (hex scancodes), the layout setting first unless it is `auto`,
+    /// then only the explicit actions. Empty for `auto` and the defaults, which
+    /// is exactly what a CLI run without the variable uses.
+    ///
+    /// `setting` is the user's layout setting (not [`Bindings::layout`], which
+    /// is what `auto` resolved to on this host): `auto` stays out of the spec
+    /// so the runtime asks its own host, like a run without the variable.
+    pub fn to_env_spec(&self, setting: Layout) -> String {
+        let layout = (setting != Layout::Auto).then(|| format!("layout={}", setting.as_str()));
+        let actions = Action::ALL
             .into_iter()
-            .filter(|&a| self.keys(a) != a.default_keys())
+            .filter(|&a| self.is_explicit(a))
             .map(|a| {
                 let keys: Vec<String> = self.keys(a).iter().map(|k| format!("{k:x}")).collect();
                 format!("{}={}", a.id(), keys.join(","))
-            })
+            });
+        layout
+            .into_iter()
+            .chain(actions)
             .collect::<Vec<_>>()
             .join(";")
     }
 
-    /// Reads [`Bindings::to_env_spec`] (empty or blank = defaults). Unreadable
-    /// parts are dropped and reported, so a bad variable never hides the rest.
-    pub fn from_env_spec(spec: &str) -> Resolved {
+    /// Reads [`Bindings::to_env_spec`] (empty or blank = `auto` and the
+    /// defaults). `detect` is asked only for `auto`: the host's own layout, see
+    /// [`Layout::detect`]. Unreadable parts are dropped and reported, so a bad
+    /// variable never hides the rest.
+    pub fn from_env_spec(spec: &str, detect: impl FnOnce() -> Option<Layout>) -> Resolved {
         let mut overrides = Overrides::new();
         let mut notes = Vec::new();
+        let mut setting = Layout::Auto;
         for part in spec.split(';').map(str::trim).filter(|p| !p.is_empty()) {
             let Some((id, keys)) = part.split_once('=') else {
                 notes.push(Note::UnknownAction(part.to_owned()));
                 continue;
             };
+            if id.trim() == "layout" {
+                match Layout::try_parse(keys) {
+                    Some(l) => setting = l,
+                    None => notes.push(Note::UnknownLayout(keys.trim().to_owned())),
+                }
+                continue;
+            }
             let entries = keys
                 .split(',')
                 .map(str::trim)
@@ -823,7 +1123,7 @@ impl Bindings {
                 .collect();
             overrides.insert(id.trim().to_owned(), entries);
         }
-        let mut resolved = Bindings::resolve(&overrides, Layout::Qwerty);
+        let mut resolved = Bindings::resolve(&overrides, setting.resolve_with(detect));
         notes.append(&mut resolved.notes);
         resolved.notes = notes;
         resolved
@@ -1034,7 +1334,9 @@ mod tests {
         let r = Bindings::resolve(&o, Layout::Qwerty);
         assert_eq!(r.bindings.keys(Action::X), &[sc::ENTER]);
         assert_eq!(
-            Bindings::from_env_spec("y=e01c").bindings.keys(Action::Y),
+            Bindings::from_env_spec("y=e01c", || None)
+                .bindings
+                .keys(Action::Y),
             &[sc::ENTER]
         );
     }
@@ -1073,8 +1375,10 @@ mod tests {
                 .all(|e| matches!(e, KeyEntry::Scancode(_)))
         );
         assert_eq!(
-            Bindings::resolve(&written, Layout::Qwertz).bindings,
-            azerty.bindings
+            Bindings::resolve(&written, Layout::Qwertz)
+                .bindings
+                .to_overrides(),
+            written
         );
     }
 
@@ -1205,44 +1509,369 @@ mod tests {
         b.reset_all();
         assert!(b.is_default());
         assert!(b.to_overrides().is_empty());
-        assert_eq!(b.to_env_spec(), "");
+        assert_eq!(b.to_env_spec(Layout::Auto), "");
     }
 
     #[test]
     fn env_spec_round_trips_and_defaults_are_empty() {
-        assert!(Bindings::from_env_spec("").bindings.is_default());
-        assert!(Bindings::from_env_spec("  ;; ").bindings.is_default());
+        let spec = |s: &str| Bindings::from_env_spec(s, || None);
+        assert!(spec("").bindings.is_default());
+        assert!(spec("  ;; ").bindings.is_default());
         let mut b = Bindings::default();
         b.bind(Action::LeftStickUp, 0, sc::UP, true).unwrap();
         b.bind(Action::DpadUp, 0, sc::W, false).unwrap();
         b.unbind(Action::View, 0);
-        let spec = b.to_env_spec();
-        assert_eq!(spec, "left_stick_up=e048;dpad_up=11;view=");
-        let r = Bindings::from_env_spec(&spec);
+        let text = b.to_env_spec(Layout::Auto);
+        assert_eq!(text, "left_stick_up=e048;dpad_up=11;view=");
+        let r = spec(&text);
         assert_eq!(r.bindings, b);
         assert!(r.notes.is_empty(), "{:?}", r.notes);
         // Order is fixed by `Action::ALL`, so the spec is stable.
-        assert_eq!(spec, r.bindings.to_env_spec());
+        assert_eq!(text, r.bindings.to_env_spec(Layout::Auto));
         // Garbage is reported, the rest still applies.
-        let r = Bindings::from_env_spec("nonsense;a=zz;x=2d");
+        let r = spec("nonsense;a=zz;x=2d");
         assert_eq!(r.bindings.keys(Action::X), &[0x2D]);
         assert_eq!(r.notes.len(), 2);
         // INVARIANT (#274): a typo never unbinds; only `a=` does.
         assert_eq!(r.bindings.keys(Action::A), Action::A.default_keys());
         for bad in ["a=zz", "a=3b", "a=0", "a=ffffff", "a=zz,3b"] {
-            let r = Bindings::from_env_spec(bad);
+            let r = spec(bad);
             assert_eq!(r.bindings.keys(Action::A), &[sc::ENTER], "{bad}");
             assert!(!r.notes.is_empty(), "{bad}");
         }
-        assert!(
-            Bindings::from_env_spec("a=")
-                .bindings
-                .keys(Action::A)
-                .is_empty()
+        assert!(spec("a=").bindings.keys(Action::A).is_empty());
+        assert_eq!(spec("a=zz,39").bindings.keys(Action::A), &[sc::SPACE]);
+    }
+
+    /// The setting travels in the spec: `auto` as nothing (a CLI run), an
+    /// explicit layout as `layout=<id>`, and the host is asked only for `auto`.
+    #[test]
+    fn env_spec_carries_the_layout_setting() {
+        for layout in [Layout::Qwerty, Layout::Azerty, Layout::Qwertz] {
+            let b = Bindings::defaults(layout);
+            assert_eq!(b.to_env_spec(layout), format!("layout={}", layout.as_str()));
+            let r = Bindings::from_env_spec(&b.to_env_spec(layout), || {
+                panic!("an explicit layout never asks the host")
+            });
+            assert_eq!(r.bindings, b);
+            assert_eq!(r.bindings.layout(), layout);
+            assert!(r.notes.is_empty());
+        }
+        // `auto` is absent from the spec, so a run with and one without agree.
+        let mut b = Bindings::defaults(Layout::Azerty);
+        b.bind(Action::A, 0, sc::SPACE, false).unwrap();
+        assert_eq!(b.to_env_spec(Layout::Auto), "a=39");
+        assert_eq!(b.to_env_spec(Layout::Azerty), "layout=azerty;a=39");
+        let from_cli = Bindings::from_env_spec("", || Some(Layout::Qwertz));
+        let from_launcher = Bindings::from_env_spec(
+            &Bindings::defaults(Layout::Auto).to_env_spec(Layout::Auto),
+            || Some(Layout::Qwertz),
+        );
+        assert_eq!(from_cli, from_launcher, "launcher on auto == CLI");
+        assert_eq!(from_cli.bindings.layout(), Layout::Qwertz);
+        // Not recognized, or `auto` written out: QWERTY / the host's.
+        assert_eq!(
+            Bindings::from_env_spec("", || None).bindings.layout(),
+            Layout::Qwerty
         );
         assert_eq!(
-            Bindings::from_env_spec("a=zz,39").bindings.keys(Action::A),
-            &[sc::SPACE]
+            Bindings::from_env_spec("layout=auto", || Some(Layout::Azerty))
+                .bindings
+                .layout(),
+            Layout::Azerty
         );
+        let bad = Bindings::from_env_spec("layout=dvorak;a=39", || Some(Layout::Qwertz));
+        assert_eq!(bad.notes, vec![Note::UnknownLayout("dvorak".into())]);
+        assert_eq!(bad.bindings.layout(), Layout::Qwertz, "a bad id is auto");
+        assert_eq!(
+            Bindings::from_env_spec(" LAYOUT = AZERTY ", || None)
+                .bindings
+                .layout(),
+            Layout::Qwerty,
+            "the key is exact; only the value ignores case",
+        );
+        assert_eq!(
+            Bindings::from_env_spec("layout= AZERTY ", || None)
+                .bindings
+                .layout(),
+            Layout::Azerty
+        );
+        // An explicit Auto setting with a host that names Auto is still QWERTY.
+        assert_eq!(
+            Layout::Auto.resolve_with(|| Some(Layout::Auto)),
+            Layout::Qwerty
+        );
+    }
+
+    /// Every layout's default table is conflict-free and keeps the same
+    /// physical keys for the positional actions.
+    #[test]
+    fn default_tables_per_layout() {
+        let qwerty = Bindings::defaults(Layout::Qwerty);
+        for layout in [Layout::Qwerty, Layout::Azerty, Layout::Qwertz] {
+            let b = Bindings::defaults(layout);
+            assert_eq!(b.layout(), layout);
+            assert!(b.conflicts().is_empty(), "{layout:?}");
+            assert!(b.is_default() && b.to_overrides().is_empty());
+            for a in Action::ALL {
+                assert!(b.keys(a).iter().all(|&k| !is_reserved(k)));
+                assert!(!b.keys(a).is_empty(), "{a:?} {layout:?}");
+                assert_eq!(b.keys(a).len(), a.default_keys().len());
+                if a.default_kind() == DefaultKind::Positional {
+                    assert_eq!(b.keys(a), qwerty.keys(a), "{a:?} on {layout:?}");
+                    assert!(!b.default_moved(a));
+                }
+                // The label on a default key is what the layout prints there.
+                let _ = label(b.keys(a)[0], layout);
+            }
+        }
+        // Auto is QWERTY until resolved.
+        assert_eq!(Bindings::defaults(Layout::Auto), qwerty);
+        assert_eq!(Bindings::default(), qwerty);
+
+        // AZERTY: positions as QWERTY (the Z label sits on the stick-up
+        // position, which is positional), only the labels differ.
+        let azerty = Bindings::defaults(Layout::Azerty);
+        for a in Action::ALL {
+            assert_eq!(azerty.keys(a), qwerty.keys(a), "{a:?}");
+        }
+        assert_eq!(
+            label(azerty.keys(Action::LeftStickUp)[0], Layout::Azerty),
+            "Z"
+        );
+        assert_eq!(
+            label(azerty.keys(Action::LeftStickLeft)[0], Layout::Azerty),
+            "Q"
+        );
+        assert_eq!(
+            label(azerty.keys(Action::LeftShoulder)[0], Layout::Azerty),
+            "A"
+        );
+        assert_eq!(
+            label(azerty.keys(Action::LeftTrigger)[0], Layout::Azerty),
+            "W"
+        );
+        assert_eq!(label(azerty.keys(Action::Y)[0], Layout::Azerty), "Y");
+        assert_eq!(label(azerty.keys(Action::X)[0], Layout::Azerty), "X");
+
+        // QWERTZ: Y and Z swap positions with their labels; nothing else moves.
+        let qwertz = Bindings::defaults(Layout::Qwertz);
+        assert_eq!(qwertz.keys(Action::Y), &[0x2C]);
+        assert_eq!(qwertz.keys(Action::LeftTrigger), &[0x15]);
+        assert_eq!(label(0x2C, Layout::Qwertz), "Y");
+        assert_eq!(label(0x15, Layout::Qwertz), "Z");
+        let moved: Vec<Action> = Action::ALL
+            .into_iter()
+            .filter(|&a| qwertz.keys(a) != qwerty.keys(a))
+            .collect();
+        assert_eq!(moved, [Action::Y, Action::LeftTrigger]);
+        assert!(moved.iter().all(|&a| qwertz.default_moved(a)));
+        assert!(!qwerty.default_moved(Action::Y));
+        assert!(!azerty.default_moved(Action::LeftTrigger));
+        // The mnemonic defaults carry their letter's label on every layout
+        // where they could move; the left trigger stays put where it could not.
+        for (action, ch) in [
+            (Action::X, 'X'),
+            (Action::Y, 'Y'),
+            (Action::LeftTrigger, 'Z'),
+        ] {
+            assert_eq!(action.mnemonic_letter(), Some(ch));
+            assert_eq!(
+                label(qwertz.keys(action)[0], Layout::Qwertz),
+                ch.to_string()
+            );
+            assert_eq!(
+                label(qwerty.keys(action)[0], Layout::Qwerty),
+                ch.to_string()
+            );
+        }
+        assert_eq!(Action::LeftStickUp.mnemonic_letter(), None);
+    }
+
+    /// The classification is deliberate: pin it so a table edit is a decision.
+    #[test]
+    fn the_classification_table() {
+        let mnemonic: Vec<Action> = Action::ALL
+            .into_iter()
+            .filter(|a| a.default_kind() == DefaultKind::Mnemonic)
+            .collect();
+        assert_eq!(mnemonic, [Action::X, Action::Y, Action::LeftTrigger]);
+        assert_eq!(
+            Action::ALL
+                .into_iter()
+                .filter(|a| a.default_kind() == DefaultKind::Positional)
+                .count(),
+            21
+        );
+        // Every mnemonic action is a single letter key with a QWERTY label.
+        for a in mnemonic {
+            assert_eq!(a.default_keys().len(), 1);
+            assert!(a.mnemonic_letter().is_some_and(|c| c.is_ascii_uppercase()));
+        }
+    }
+
+    /// A user's rebind is a scancode: no layout change moves it, and a default
+    /// never lands on it.
+    #[test]
+    fn rebinds_win_over_every_layout() {
+        for from in [Layout::Qwerty, Layout::Azerty, Layout::Qwertz] {
+            let mut b = Bindings::defaults(from);
+            b.bind(Action::LeftTrigger, 0, sc::SPACE, false).unwrap();
+            b.bind(Action::Y, 0, 0x30, false).unwrap();
+            b.bind(Action::LeftStickUp, 0, sc::UP, true).unwrap();
+            let saved = b.to_overrides();
+            assert_eq!(saved.len(), 4, "{from:?}: three rebinds and the taken key");
+            for to in [Layout::Qwerty, Layout::Azerty, Layout::Qwertz] {
+                let r = Bindings::resolve(&saved, to);
+                assert!(r.notes.is_empty(), "{from:?}->{to:?} {:?}", r.notes);
+                for a in [
+                    Action::LeftTrigger,
+                    Action::Y,
+                    Action::LeftStickUp,
+                    Action::DpadUp,
+                ] {
+                    assert_eq!(r.bindings.keys(a), b.keys(a), "{a:?} {from:?}->{to:?}");
+                    assert!(r.bindings.is_explicit(a));
+                }
+                assert_eq!(r.bindings.to_overrides(), saved);
+                assert!(r.bindings.conflicts().is_empty());
+            }
+        }
+    }
+
+    /// Binding a key an action already has still pins it: the choice is the
+    /// user's, so a later layout change does not move it.
+    #[test]
+    fn rebinding_to_the_default_key_pins_it() {
+        let mut b = Bindings::defaults(Layout::Qwerty);
+        assert!(!b.is_explicit(Action::Y));
+        b.bind(Action::Y, 0, sc::Y, false).unwrap();
+        assert!(b.is_explicit(Action::Y) && b.is_default());
+        assert_eq!(b.to_overrides().len(), 1);
+        let on_qwertz = Bindings::resolve(&b.to_overrides(), Layout::Qwertz).bindings;
+        assert_eq!(
+            on_qwertz.keys(Action::Y),
+            &[sc::Y],
+            "pinned to the position"
+        );
+        assert!(!on_qwertz.is_default_action(Action::Y), "shown as modified");
+        // LT still follows the label, and does not collide with the pinned Y.
+        assert_eq!(
+            on_qwertz.keys(Action::LeftTrigger),
+            &[sc::Z],
+            "Y holds 0x15"
+        );
+        assert!(on_qwertz.conflicts().is_empty());
+        // An unpinned default follows.
+        let free = Bindings::resolve(&Overrides::new(), Layout::Qwertz).bindings;
+        assert_eq!(free.keys(Action::Y), &[sc::Z]);
+    }
+
+    /// Reset gives the layout's defaults, per action and for everything.
+    #[test]
+    fn reset_yields_the_layouts_defaults() {
+        let mut b = Bindings::defaults(Layout::Qwertz);
+        b.bind(Action::Y, 0, sc::SPACE, false).unwrap();
+        b.bind(Action::RightStickUp, 0, 0x2C, true).unwrap(); // takes Y's old key? it is free now
+        b.unbind(Action::LeftTrigger, 0);
+        assert!(!b.is_default());
+        b.reset_action(Action::Y);
+        assert_eq!(b.keys(Action::Y), &[0x2C], "the QWERTZ default, not 0x15");
+        assert!(!b.is_explicit(Action::Y));
+        assert!(
+            b.keys(Action::RightStickUp).is_empty(),
+            "the explicit holder lost the key the default needs"
+        );
+        b.reset_action(Action::LeftTrigger);
+        assert_eq!(b.keys(Action::LeftTrigger), &[0x15]);
+        b.reset_action(Action::RightStickUp);
+        assert_eq!(b.keys(Action::RightStickUp), &[sc::I]);
+        assert!(b.conflicts().is_empty());
+        let mut all = Bindings::defaults(Layout::Azerty);
+        all.bind(Action::A, 0, sc::SPACE, false).unwrap();
+        all.reset_all();
+        assert!(all.is_default() && all.to_env_spec(Layout::Azerty) == "layout=azerty");
+        assert_eq!(all.layout(), Layout::Azerty);
+        assert_eq!(all, Bindings::defaults(Layout::Azerty));
+    }
+
+    /// A user key on a mnemonic default's label position keeps it from moving.
+    #[test]
+    fn a_default_never_lands_on_a_rebound_key() {
+        // On QWERTY the user frees 0x2C... and parks the right stick on 0x15.
+        let mut b = Bindings::defaults(Layout::Qwerty);
+        b.bind(Action::Y, 0, 0x30, false).unwrap(); // Y leaves 0x15
+        b.bind(Action::RightStickUp, 0, sc::Y, false).unwrap(); // takes 0x15
+        let saved = b.to_overrides();
+        let r = Bindings::resolve(&saved, Layout::Qwertz);
+        // LT's label (Z) is 0x15, now the right stick's: LT keeps 0x2C.
+        assert_eq!(r.bindings.keys(Action::LeftTrigger), &[sc::Z]);
+        assert_eq!(r.bindings.keys(Action::RightStickUp), &[sc::Y]);
+        assert!(r.bindings.conflicts().is_empty());
+        assert!(r.notes.is_empty(), "{:?}", r.notes);
+    }
+
+    /// `auto` finds the layout from the five positions that tell them apart.
+    #[test]
+    fn auto_detection() {
+        for layout in [Layout::Qwerty, Layout::Azerty, Layout::Qwertz] {
+            let probe = |sc: Scancode| letter(sc, layout);
+            assert_eq!(Layout::detect(probe), Some(layout));
+            // Case does not matter (a layout map reports lowercase).
+            let lower = |sc: Scancode| letter(sc, layout).map(|c| c.to_ascii_lowercase());
+            assert_eq!(Layout::detect(lower), Some(layout));
+        }
+        // No probe, or a host that reports nothing or something else.
+        assert_eq!(Layout::detect(|_| None), None);
+        assert_eq!(Layout::detect(|_| Some('x')), None);
+        // Dvorak / Colemak-like: Q and W at home but Y position is not Y.
+        let colemak = |sc: Scancode| match sc {
+            0x10 => Some('Q'),
+            0x11 => Some('W'),
+            0x15 => Some('J'),
+            0x1E => Some('A'),
+            0x2C => Some('Z'),
+            _ => None,
+        };
+        assert_eq!(Layout::detect(colemak), None);
+        // Fallbacks: auto is the host's, QWERTY otherwise; explicit is itself.
+        assert_eq!(Layout::Auto.resolve(), Layout::Qwerty);
+        assert_eq!(
+            Layout::Auto.resolve_with(|| Layout::detect(colemak)),
+            Layout::Qwerty
+        );
+        assert_eq!(
+            Layout::Auto.resolve_with(|| Layout::detect(|s| letter(s, Layout::Azerty))),
+            Layout::Azerty
+        );
+        assert_eq!(
+            Layout::Qwertz.resolve_with(|| Some(Layout::Azerty)),
+            Layout::Qwertz
+        );
+        // Auto on an AZERTY host moves nothing but the labels; on QWERTZ the Y/Z pair.
+        let host = Layout::detect(|s| letter(s, Layout::Qwertz));
+        let auto = Bindings::defaults(Layout::Auto.resolve_with(|| host));
+        assert_eq!(auto.keys(Action::Y), &[0x2C]);
+    }
+
+    /// Configs written before the layout moved defaults keep their meaning:
+    /// the explicit scancodes stay, the unbound actions follow the layout.
+    #[test]
+    fn older_configs_keep_working() {
+        let old: Overrides =
+            toml::from_str("left_stick_up = [72]\nmenu = []\nright_trigger = [\"M\"]\n").unwrap();
+        for (layout, m, y) in [
+            (Layout::Qwerty, 0x32, 0x15),
+            (Layout::Azerty, 0x27, 0x15),
+            (Layout::Qwertz, 0x32, 0x2C),
+        ] {
+            let r = Bindings::resolve(&old, layout);
+            assert!(r.notes.is_empty(), "{layout:?}: {:?}", r.notes);
+            assert_eq!(r.bindings.keys(Action::LeftStickUp), &[0x48]);
+            assert!(r.bindings.keys(Action::Menu).is_empty());
+            // A legacy label resolves by the layout; the rest follows it.
+            assert_eq!(r.bindings.keys(Action::RightTrigger), &[m], "{layout:?}");
+            assert_eq!(r.bindings.keys(Action::Y), &[y], "{layout:?}");
+        }
     }
 }

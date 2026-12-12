@@ -57,11 +57,13 @@ pub struct GlobalConfig {
     /// apply. On is the console's behaviour and what the locked Series S/X profiles require;
     /// Custom may turn it off. Written to `overlay.conf` and `VKB_QUAD_SAMPLE_FADES`.
     pub quad_sample_fades: bool,
-    /// Keyboard layout for keycap labels and for migrating label-based bindings
-    /// (`auto`, `qwerty`, `azerty`, `qwertz`, #274). It never moves a physical key.
+    /// Keyboard layout (`auto`, `qwerty`, `azerty`, `qwertz`, #274): picks the
+    /// keycap labels and which physical keys the *mnemonic* defaults (X, Y, left
+    /// trigger) use; the positional defaults (WASD, IJKL, ...) and everything
+    /// the user rebound never move. `auto` is the host's layout.
     pub key_layout: String,
-    /// Stand-in gamepad key bindings that differ from the defaults, by physical
-    /// scancode (#274). Absent actions keep their default keys. Last field: TOML
+    /// Stand-in gamepad key bindings the user chose, by physical scancode
+    /// (#274). Absent actions follow the layout's default keys. Last field: TOML
     /// writes tables after plain values. Read leniently: see
     /// [`deserialize_key_bindings`].
     #[serde(deserialize_with = "deserialize_key_bindings")]
@@ -112,18 +114,27 @@ impl Default for GlobalConfig {
 }
 
 impl GlobalConfig {
-    /// The `BOXON_KEY_BINDINGS` value for this configuration (#274): empty for the
-    /// defaults, otherwise `Bindings::to_env_spec`. This is the one place the
-    /// launcher turns saved bindings into what the runtime reads.
+    /// The `BOXON_KEY_BINDINGS` value for this configuration (#274):
+    /// `Bindings::to_env_spec` of the layout setting and the user's bindings,
+    /// empty for `auto` with no rebinds. This is the one place the launcher
+    /// turns saved bindings into what the runtime reads.
+    ///
+    /// INVARIANT (#274): `auto` is exported as no `layout=` token (not as the
+    /// layout the launcher detected), so the runtime asks its own host exactly
+    /// like a CLI run without the variable; an explicit layout is forwarded.
     pub fn key_bindings_env(&self) -> String {
-        Bindings::resolve(&self.key_bindings, Layout::parse(&self.key_layout))
+        let setting = Layout::parse(&self.key_layout);
+        Bindings::resolve(&self.key_bindings, setting)
             .bindings
-            .to_env_spec()
+            .to_env_spec(setting)
     }
 
     /// Rewrites `key_bindings` as plain scancodes, resolving legacy label-based
-    /// spellings (`vk:0x57`, `"W"`) through `key_layout`, and normalizes the
-    /// layout id. Idempotent; run when a config is loaded.
+    /// spellings (`vk:0x57`, `"W"`) through `key_layout` (`auto` = QWERTY
+    /// labels, the only layout the old defaults were right for), and normalizes
+    /// the layout id. Idempotent; run when a config is loaded. Existing
+    /// `key_layout` values keep their meaning; only the defaults they pick
+    /// changed (#274).
     pub fn migrate_key_bindings(&mut self) {
         let layout = Layout::parse(&self.key_layout);
         self.key_layout = layout.as_str().to_owned();
