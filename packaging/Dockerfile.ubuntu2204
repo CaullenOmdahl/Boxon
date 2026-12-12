@@ -69,6 +69,16 @@ RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-to
     && cargo +"$RUST_TOOLCHAIN" install --locked cargo-xwin --version "$CARGO_XWIN_VERSION" \
     && chmod -R a+rwX /opt/rustup /opt/cargo
 
+# glslc (shaderc) for greenfield/vkback/build.rs; Ubuntu 22.04 does not package glslc in universe.
+RUN curl -fsSL https://packages.lunarg.com/lunarg-signing-key-pub.asc \
+      -o /etc/apt/trusted.gpg.d/lunarg.asc \
+    && curl -fsSL https://packages.lunarg.com/vulkan/lunarg-vulkan-jammy.list \
+      -o /etc/apt/sources.list.d/lunarg-vulkan-jammy.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends shaderc \
+    && rm -rf /var/lib/apt/lists/* \
+    && glslc --version
+
 ENV HOME=/tmp/boxon-home \
     XWIN_CACHE_DIR=/cache/xwin
 WORKDIR /src
