@@ -541,7 +541,8 @@ mod wave_analysis;
 mod wave_ops;
 
 pub use wave_analysis::{
-    VKBACK_RAW_VIEWS, host_settings, set_host_max_wave, set_host_rdna, set_vkback_host,
+    AMD_VENDOR_ID, HOST_VENDOR_ENV, VKBACK_RAW_VIEWS, host_settings, host_vendor_amd,
+    set_host_max_wave, set_host_rdna, set_host_vendor_amd, set_vkback_host, vendor_is_amd,
 };
 pub(super) use wave_analysis::*;
 use io::*;

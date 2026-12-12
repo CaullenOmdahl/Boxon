@@ -118,7 +118,10 @@ pub use bitcode::pairs::with_wave_pairs;
 pub use halves::HalfView;
 pub use rayquery::{parse_hw_rt_switch, set_hw_rt_lift_override};
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, set_host_max_wave, set_host_rdna, set_vkback_host, VKBACK_RAW_VIEWS};
+pub use lower::{
+    host_settings, host_vendor_amd, set_host_max_wave, set_host_rdna, set_host_vendor_amd,
+    set_vkback_host, vendor_is_amd, AMD_VENDOR_ID, HOST_VENDOR_ENV, VKBACK_RAW_VIEWS,
+};
 pub use rect::rect_list_gs;
 pub use shader::{
     FLAT_PAST, FLAT_PAST_ENTRIES, FLAT_PAST_TABLE, FLAT_SLICE_BITS, FLAT_VIEW_BYTES, FLAT_VIEWS, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_STRIDES, SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT,
@@ -318,9 +321,9 @@ pub fn builder_bounds() -> bool {
 ///   is left of a stretch under a narrowed EXEC (`bitcode::opt::FORWARD`,
 ///   #228; not on unless asked: `1343` is the default set with it).
 ///   65536 halves rounded to nearest by a power-of-two step on the f32
-///   (`bitcode::opt::F16STEP`, #261; only where the host is declared AMD
-///   RDNA, which `set_vkback_host` declares on every vendor today, so it
-///   applies wherever the bit is set; not on unless asked: `65855` is the
+///   (`bitcode::opt::F16STEP`, #261; only where the translating process
+///   says its GPU is AMD's, [`set_host_vendor_amd`]: NVIDIA and an unknown
+///   GPU keep the halves sequence; not on unless asked: `65855` is the
 ///   default set with it). 131072 normalized buffer codes by two float multiplies
 ///   instead of integer division (`bitcode::opt::NORMDIV`, #261; not on
 ///   unless asked: `131391`; `196927` is the default set with both).
@@ -426,12 +429,13 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.extend_from_slice(&loop_limit().to_le_bytes());
     out.push(group_sync());
     out.extend_from_slice(&shader_opt().to_le_bytes());
-    // INVARIANT (#261): `F16STEP` applies on RDNA hosts only, and
-    // `host_rdna` above is 0 there too when `BOXON_RDNA_FLOAT=0`: the host
-    // kind is keyed, but only while the bit is on, so the default key (and
-    // the shader store under it) does not move.
+    // INVARIANT (#261): `F16STEP` applies on AMD GPUs only
+    // (`set_host_vendor_amd`, a fact of its own: `host_rdna` above is the
+    // same on every vendor). The vendor is keyed, but only while the bit is
+    // on, so the default key (and the shader store under it) does not move
+    // on any vendor.
     if shader_opt() & bitcode::opt::F16STEP != 0 {
-        out.push(u8::from(lower::host_is_rdna()));
+        out.push(u8::from(lower::host_is_amd()));
     }
     out.push(u8::from(early_depth()));
     out.push(u8::from(rayquery::hw_rt_lift_enabled()));
@@ -1420,16 +1424,17 @@ mod tests {
         EARLY_DEPTH_FOR_TESTS.with(|c| c.set(None));
     }
 
-    /// INVARIANT (#261): the host kind moves the fingerprint only while
-    /// `F16STEP` is asked for; the default fingerprint does not see it.
+    /// INVARIANT (#261): the GPU's vendor (AMD or not) moves the fingerprint
+    /// only while `F16STEP` is asked for; the default fingerprint does not see
+    /// it on any vendor.
     #[test]
-    fn the_host_kind_moves_the_fingerprint_only_under_f16step() {
-        use lower::TEST_HOST_IS_RDNA;
-        let print = |opt: u32, rdna: bool| {
+    fn the_vendor_moves_the_fingerprint_only_under_f16step() {
+        use lower::TEST_HOST_AMD;
+        let print = |opt: u32, amd: bool| {
             TEST_SHADER_OPT.set(Some(opt));
-            TEST_HOST_IS_RDNA.set(Some(rdna));
+            TEST_HOST_AMD.set(Some(amd));
             let f = translation_fingerprint();
-            TEST_HOST_IS_RDNA.set(None);
+            TEST_HOST_AMD.set(None);
             TEST_SHADER_OPT.set(None);
             f
         };

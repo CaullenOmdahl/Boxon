@@ -6,6 +6,10 @@
 //! tool's settings and the environment's switches applied: everything a translation made by this
 //! process environment depends on besides the container. vkback keys its shader cache on it
 //! (`shader::cache_folder`), so every switch the translator reads is in the key (audit A24).
+//!
+//! `VKB_HOST_VENDOR` (hex PCI vendor, `emit::HOST_VENDOR_ENV`): the GPU the translations are for,
+//! set by vkback for every child it starts. Only `BOXON_SHADER_OPT`'s `F16STEP` reads it (AMD:
+//! `1002`); unset is not AMD (#261).
 use std::{fmt::Write as _, fs, path::PathBuf};
 use rayon::prelude::*;
 use boxon_vkshader::{HwStage, RootType};
@@ -78,6 +82,9 @@ fn main() {
     }
     // vkback's host settings (one definition, shared with the PE side's translation).
     emit::set_vkback_host();
+    // The GPU's PCI vendor, from the parent that knows its device (vkback `shader::apply_vendor_env`:
+    // the live renderer, `vk-store`, `vk-replay`). Unset or not AMD: the halves sequence (#261).
+    emit::set_host_vendor_amd(emit::vendor_is_amd(std::env::var(emit::HOST_VENDOR_ENV).ok().as_deref()));
     // Pixel programs whose DB_SHADER_CONTROL has DEPTH_BEFORE_SHADER get the early depth-stencil
     // test, as the console runs them (boxon-vkshader `early_depth`). Was
     // VKB_EARLY_DEPTH=1; on for good since validate1 (2026-11-28: hair seam artifact gone).

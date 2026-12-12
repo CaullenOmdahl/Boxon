@@ -105,7 +105,8 @@ fn main() {
         translate_dir,
         concat!(env!("CARGO_MANIFEST_DIR"), "/tools/dxil-probe").into(),
     )
-    .with_derivatives(vkback::shader::selected_gpu_derivatives());
+    .with_derivatives(vkback::shader::selected_gpu_derivatives())
+    .with_vendor(vkback::shader::selected_gpu_vendor());
     let heap_slots = std::env::var("VKB_HEAP_SLOTS").ok().and_then(|v| v.parse().ok()).unwrap_or(1_245_184);
     let cfg = Config { tools, capture: folder.clone(), shaders, skip_upload: refs.iter().copied().collect(), heap_slots, heap_addrs: scan.objects.iter().filter(|o| matches!(o.kind, frame::objects::Kind::Heap { .. })).filter_map(|o| o.addresses.first().map(|a| (o.id, *a))).collect() };
     // Dry run: which title memory do the lists use?

@@ -716,5 +716,7 @@ fn probe_advertisements_match_enabled_device_extensions() {
         let made = code.matches("Tools::offline(").count() + code.matches("Tools::live(").count();
         assert!(made > 0, "{rel}: no Tools made here any more: update this test");
         assert_eq!(code.matches(".with_derivatives(").count(), made, "{rel}: a Tools without .with_derivatives()");
+        // INVARIANT (#261): and of what vendor it is (`F16STEP` is AMD's only).
+        assert_eq!(code.matches(".with_vendor(").count(), made, "{rel}: a Tools without .with_vendor()");
     }
 }

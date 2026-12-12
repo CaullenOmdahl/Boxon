@@ -15,7 +15,7 @@ use super::Lowered;
 use super::handles::{snorm_channel, split_norm, unorm_channel};
 use super::tests::{S_ENDPGM, lower_with, probe_and_validate_spirv, root};
 use super::valu::{f16_nearest_halves, f16_nearest_step};
-use super::wave_analysis::{TEST_F16_NEAREST, TEST_HOST_IS_RDNA};
+use super::wave_analysis::{TEST_F16_NEAREST, TEST_HOST_AMD};
 use crate::native::{ResourceType, RootType, UsedResource};
 
 /// A block with one opaque i32 input (as an f32 when `float`), and what `make` builds on it.
@@ -418,29 +418,57 @@ fn calls(l: &Lowered, name: &str) -> usize {
     l.op_names.iter().filter(|n| *n == name).count()
 }
 
-/// `F16STEP` changes `v_add_f16`'s rounding on an RDNA host only, and validates.
+/// `F16STEP` changes `v_add_f16`'s rounding on an AMD GPU only, and validates.
 #[test]
-fn f16_step_lowering_validates_on_rdna_only() {
+fn f16_step_lowering_validates_on_amd_only() {
     // v_add_f16 v1, v0, v0
     let mut words = vec![0x6402_0100];
     words.extend(keep(1));
     words.push(S_ENDPGM);
     TEST_F16_NEAREST.set(Some(true));
-    let arm = |opt: u32, rdna: bool, tag: &str| {
-        TEST_HOST_IS_RDNA.set(Some(rdna));
+    let arm = |opt: u32, amd: bool, tag: &str| {
+        TEST_HOST_AMD.set(Some(amd));
         let l = lowered(&words, opt, tag);
-        TEST_HOST_IS_RDNA.set(None);
+        TEST_HOST_AMD.set(None);
         l
     };
     let before = arm(DEFAULT, true, "f16-before");
+    let before_other = arm(DEFAULT, false, "f16-before-other-host");
     let after = arm(DEFAULT | F16STEP, true, "f16-after");
     let other = arm(DEFAULT | F16STEP, false, "f16-other-host");
     TEST_F16_NEAREST.set(None);
     // The halves sequence widens three halves back to compare them; the step one none.
     assert_eq!(calls(&after, "legacyF16ToF32") + 3, calls(&before, "legacyF16ToF32"));
     assert!(calls(&after, "unary.f32") > 0 && calls(&after, "binary.i32") > 0);
-    // INVARIANT (#261): another host keeps the halves sequence, byte for byte.
+    assert_ne!(after.dxil, before.dxil);
+    // INVARIANT (#261): without the bit the vendor changes nothing, and a GPU that is not
+    // AMD's (NVIDIA, or one the process does not know) keeps the halves sequence with it,
+    // byte for byte.
+    assert_eq!(before_other.dxil, before.dxil);
     assert_eq!(other.dxil, before.dxil);
+}
+
+/// INVARIANT (#261): the vendor is a fact of its own. `set_vkback_host` (every vkback process,
+/// every vendor) leaves it alone and its RDNA declaration does not stand in for it; only
+/// `set_host_vendor_amd` moves it.
+#[test]
+fn the_vendor_is_said_apart_from_the_vkback_host() {
+    use super::wave_analysis::host_is_amd;
+    use super::{host_vendor_amd, set_host_vendor_amd, set_vkback_host, vendor_is_amd};
+    // The parse of what vkback hands translate-dir (`{:04x}`).
+    assert!(vendor_is_amd(Some("1002")) && vendor_is_amd(Some(" 0x1002 ")));
+    for other in [None, Some(""), Some("10de"), Some("8086"), Some("amd"), Some("0")] {
+        assert!(!vendor_is_amd(other), "{other:?}");
+    }
+    set_vkback_host();
+    let was = host_vendor_amd();
+    set_host_vendor_amd(true);
+    set_vkback_host();
+    assert!(host_vendor_amd() && host_is_amd(), "set_vkback_host reset the vendor");
+    set_host_vendor_amd(false);
+    set_vkback_host();
+    assert!(!host_vendor_amd() && !host_is_amd(), "set_vkback_host declared AMD");
+    set_host_vendor_amd(was);
 }
 
 /// `NORMDIV` changes every normalized format's load, and each validates.

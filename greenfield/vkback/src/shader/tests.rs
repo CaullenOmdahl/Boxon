@@ -36,7 +36,7 @@ fn the_cache_folder_follows_the_gpus_compute_derivatives() {
     let d = scratch("derivs-folder");
     let tool = script(&d, "translate-dir", "echo 00aa");
     let probe = script(&d, "dxil-probe", "exit 0");
-    let name = |host| settled(|| cache_folder(&tool, &probe, host)).unwrap().0;
+    let name = |host| settled(|| cache_folder(&tool, &probe, host, 0)).unwrap().0;
     let all = name(ALL);
     assert_eq!(name(ComputeDerivatives { quads: false, ..ALL }), all, "same probe arguments, same translations");
     assert_ne!(name(NO_MESH), all);
@@ -61,6 +61,44 @@ fn the_probe_is_run_with_the_gpus_derivative_arguments() {
         let args = std::fs::read_to_string(d.join("probe-args")).unwrap();
         let said: Vec<&str> = args.split_whitespace().filter(|a| a.ends_with("-derivatives")).collect();
         assert_eq!(said, want.into_iter().collect::<Vec<_>>(), "{args}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// INVARIANT (#261): the GPU's vendor reaches translate-dir's `--fingerprint` (which keys it only
+/// while `F16STEP` is on), and `cache_folder` adds nothing of its own for it: a translator whose
+/// answer does not carry it (the default arm) names one database on every vendor.
+#[cfg(unix)]
+#[test]
+fn the_cache_folder_hears_the_vendor_only_through_the_translator() {
+    let d = scratch("vendor-folder");
+    let probe = script(&d, "dxil-probe", "exit 0");
+    let keyed = script(&d, "translate-dir", "[ \"$1\" = --fingerprint ] || exit 2\necho \"00aa$VKB_HOST_VENDOR\"");
+    let name = |tool: &Path, vendor| settled(|| cache_folder(tool, &probe, ALL, vendor)).unwrap().0;
+    assert_ne!(name(&keyed, 0x1002), name(&keyed, 0x10de), "the vendor did not reach translate-dir");
+    assert_ne!(name(&keyed, 0x1002), name(&keyed, 0), "an unknown vendor is not AMD");
+    let plain = script(&d, "translate-dir-plain", "[ \"$1\" = --fingerprint ] || exit 2\necho 00aa");
+    assert_eq!(name(&plain, 0x1002), name(&plain, 0x10de), "cache_folder keyed the vendor itself");
+    assert_eq!(name(&plain, 0x1002), name(&plain, 0));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// INVARIANT (#261): [`Tools::with_vendor`] reaches every translate-dir child (as hex, the form
+/// boxon-vkshader's `vendor_is_amd` reads), and a `Tools` not told one says `0000` (not AMD)
+/// rather than letting the parent's environment through.
+#[cfg(unix)]
+#[test]
+fn translate_dir_is_told_the_tools_vendor() {
+    for (name, vendor, want) in [("vendor-amd", Some(0x1002), "1002"), ("vendor-nv", Some(0x10de), "10de"), ("vendor-none", None, "0000")] {
+        let (d, tools) = offline(name);
+        let tools = match vendor {
+            Some(v) => tools.with_vendor(v),
+            None => tools,
+        };
+        settled(|| tools.translate("vertex", HASH)).unwrap();
+        let said = std::fs::read_to_string(d.join("vendors")).unwrap();
+        assert_eq!(said.trim(), want);
+        assert_eq!(boxon_vkshader::emit::vendor_is_amd(Some(said.trim())), vendor == Some(0x1002));
         let _ = std::fs::remove_dir_all(&d);
     }
 }
@@ -108,16 +146,16 @@ fn the_cache_folder_follows_the_translators_fingerprint() {
     let probe = script(&d, "dxil-probe", "exit 0");
     let says = d.join("translate-dir.says");
     std::fs::write(&says, "00aa").unwrap();
-    let (a, build) = settled(|| cache_folder(&tool, &probe, ALL)).unwrap();
+    let (a, build) = settled(|| cache_folder(&tool, &probe, ALL, 0)).unwrap();
     assert!(a.starts_with("tr-") && a.len() == 3 + 16, "{a}");
     assert_eq!(Some(build), tools_fingerprint(&tool, &probe));
-    assert_eq!(settled(|| cache_folder(&tool, &probe, ALL)).unwrap().0, a, "one answer, one name");
+    assert_eq!(settled(|| cache_folder(&tool, &probe, ALL, 0)).unwrap().0, a, "one answer, one name");
     std::fs::write(&says, "00ab").unwrap();
-    let (b, _) = settled(|| cache_folder(&tool, &probe, ALL)).unwrap();
+    let (b, _) = settled(|| cache_folder(&tool, &probe, ALL, 0)).unwrap();
     assert_ne!(a, b, "another fingerprint, the same name");
     // Another build of a tool with the same answer: another name too.
     let probe2 = script(&d, "dxil-probe-2", "exit 0 # rebuilt");
-    assert_ne!(settled(|| cache_folder(&tool, &probe2, ALL)).unwrap().0, b);
+    assert_ne!(settled(|| cache_folder(&tool, &probe2, ALL, 0)).unwrap().0, b);
     // And so another database file (audit A24: the fingerprint keys everything).
     assert_ne!(shaderdb::tr_path(&d, &a), shaderdb::tr_path(&d, &b));
     let _ = std::fs::remove_dir_all(&d);
@@ -137,7 +175,7 @@ const HASH: &str = "00aa11bb22cc33dd44ee55ff66778899";
 fn fake_tools(name: &str) -> (PathBuf, PathBuf, PathBuf) {
     let d = scratch(name);
     let translate_dir = script(&d, "translate-dir", &format!(
-        "echo run >> \"$(dirname \"$0\")/runs\"\nfor f in \"$1\"/*.bin; do n=$(basename \"$f\" .bin); h=${{n#*-}}; mkdir -p \"$2/VS\"; echo dxil > \"$2/VS/$h.dxil\"; echo '{META}' > \"$2/VS/$h.meta.json\"; done"));
+        "echo run >> \"$(dirname \"$0\")/runs\"\necho \"${{VKB_HOST_VENDOR-unset}}\" >> \"$(dirname \"$0\")/vendors\"\nfor f in \"$1\"/*.bin; do n=$(basename \"$f\" .bin); h=${{n#*-}}; mkdir -p \"$2/VS\"; echo dxil > \"$2/VS/$h.dxil\"; echo '{META}' > \"$2/VS/$h.meta.json\"; done"));
     let probe = script(&d, "dxil-probe", concat!(
         "[ -e \"$(dirname \"$0\")/probe-fails\" ] && { echo '{\"status\":\"error\"}'; exit 0; }\n",
         "printf '\\003\\002\\043\\007\\000\\000\\001\\000\\000\\000\\000\\000\\010\\000\\000\\000\\000\\000\\000\\000' > \"$2\"\n",
@@ -388,14 +426,14 @@ fn no_fingerprint_no_cache_folder() {
     let probe = script(&d, "dxil-probe", "exit 0");
     // A translate-dir from before --fingerprint takes it for a folder and fails.
     let old = script(&d, "old", "echo 'thread main panicked' >&2\nexit 101");
-    assert!(settled(|| cache_folder(&old, &probe, ALL)).unwrap_err().contains("--fingerprint"));
+    assert!(settled(|| cache_folder(&old, &probe, ALL, 0)).unwrap_err().contains("--fingerprint"));
     let silent = script(&d, "silent", "exit 0");
-    assert!(settled(|| cache_folder(&silent, &probe, ALL)).is_err());
+    assert!(settled(|| cache_folder(&silent, &probe, ALL, 0)).is_err());
     let words = script(&d, "words", "echo translated 0, failed 0");
-    assert!(settled(|| cache_folder(&words, &probe, ALL)).is_err());
-    assert!(cache_folder(&d.join("missing"), &probe, ALL).is_err());
+    assert!(settled(|| cache_folder(&words, &probe, ALL, 0)).is_err());
+    assert!(cache_folder(&d.join("missing"), &probe, ALL, 0).is_err());
     let ok = script(&d, "ok", "echo 1f");
-    assert!(cache_folder(&ok, &d.join("missing"), ALL).is_err());
+    assert!(cache_folder(&ok, &d.join("missing"), ALL, 0).is_err());
     let _ = std::fs::remove_dir_all(&d);
 }
 

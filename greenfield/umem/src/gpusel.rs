@@ -10,7 +10,9 @@
 //! what it lacks.
 //!
 //! The choice ([`choose`]) is a pure function over [`GpuInfo`] (unit-tested without a GPU);
-//! [`describe`] fills a `GpuInfo` from Vulkan. docs/gpu-selection.md.
+//! [`describe`] fills a `GpuInfo` from Vulkan. docs/gpu-selection.md. Tools that need a fact of
+//! the chosen GPU before any device exists (vkback `vk-store`: its compute derivatives, its vendor
+//! for the translator, #266 / #261) ask [`with_selected_gpu`].
 
 use ash::vk;
 use std::fmt;
@@ -512,6 +514,36 @@ pub fn list() -> Result<Vec<GpuInfo>, String> {
         instance.destroy_instance(None);
         r
     }
+}
+
+/// `f` of the GPU a renderer would open (`BOXON_GPU`, else [`choose`]'s default, with umem's
+/// needs), from an instance of its own (Vulkan 1.3) that is destroyed afterwards: no device is
+/// made. For tools that translate before they have a device (vkback `vk-store`, `vk-replay`),
+/// whose translations must be the ones a run on this machine reads.
+pub fn with_selected_gpu<T>(f: impl FnOnce(&ash::Instance, vk::PhysicalDevice, &GpuInfo) -> T) -> Result<T, String> {
+    let entry = crate::load_entry().map_err(|e| e.to_string())?;
+    let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
+    // SAFETY: the instance is used only here and destroyed before `entry` goes.
+    unsafe {
+        let instance = entry
+            .create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None)
+            .map_err(|e| format!("vkCreateInstance: {e}"))?;
+        let found = (|| {
+            let pdevs = instance.enumerate_physical_devices().map_err(|e| format!("vkEnumeratePhysicalDevices: {e}"))?;
+            let gpus: Vec<GpuInfo> = pdevs.iter().map(|&p| describe(&instance, p)).collect();
+            let sel = Selector::parse_setting(env_selector().as_deref())?;
+            let choice = choose(&gpus, sel.as_ref(), Needs::umem(true))?;
+            Ok(f(&instance, pdevs[choice.index], &gpus[choice.index]))
+        })();
+        instance.destroy_instance(None);
+        found
+    }
+}
+
+/// The PCI vendor id (`VkPhysicalDeviceProperties::vendorID`, AMD `0x1002`) of the GPU a renderer
+/// would open ([`with_selected_gpu`]).
+pub fn selected_vendor_id() -> Result<u32, String> {
+    with_selected_gpu(|_, _, gpu| gpu.vendor_id)
 }
 
 /// The device's real VRAM heap: the index of the largest `DEVICE_LOCAL` heap (the first of equal

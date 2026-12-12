@@ -147,6 +147,9 @@ pub struct ToolSet {
     /// The GPU's compute-derivative support, as `cache_folder` keyed `db` ([`Tools::with_derivatives`];
     /// all of it unless said).
     pub derivatives: ComputeDerivatives,
+    /// The GPU's PCI vendor, as `cache_folder` keyed `db` ([`Tools::with_vendor`]; `0`, not
+    /// known, unless said): what translate-dir and the in-process translator are told (#261).
+    pub vendor: u32,
     pub mem: Arc<Mem>,
     /// Live: the thread that writes. `None`: written by the caller (tools, the replayer).
     pub writer: Option<Arc<shaderdb::Writer>>,
@@ -195,24 +198,29 @@ fn is_script_binary(path: &Path) -> bool {
     f.read_exact(&mut magic).is_ok() && &magic == b"#!"
 }
 
-fn init_inprocess_translator() {
+/// The in-process translator's host settings, as translate-dir sets them for a child started
+/// with `vendor` ([`super::apply_vendor_env`]).
+// INVARIANT (#261): the vendor is set on every call, not once: it is the `Tools`' own value,
+// and a process-wide default (not AMD) must not stand in for it.
+fn init_inprocess_translator(vendor: u32) {
     static ONCE: OnceLock<()> = OnceLock::new();
     ONCE.get_or_init(|| {
         boxon_vkshader::emit::set_vkback_host();
         boxon_vkshader::emit::set_early_depth(true);
     });
+    boxon_vkshader::emit::set_host_vendor_amd(vendor == boxon_vkshader::emit::AMD_VENDOR_ID);
 }
 
 /// Returns the BLAKE3 digest of `boxon_vkshader::emit::translation_fingerprint()` after
-/// initializing the in-process translator host settings via [`init_inprocess_translator`] and
-/// applying [`crate::shader::hw_rt_lift_wanted`].
+/// initializing the in-process translator host settings for a GPU of PCI vendor `vendor` via
+/// [`init_inprocess_translator`] and applying [`crate::shader::hw_rt_lift_wanted`].
 ///
 /// INVARIANT (#196): In-process translation applies the exact same host settings
-/// (`set_vkback_host`, `set_early_depth(true)`, and `set_hw_rt_lift_override`) as
+/// (`set_vkback_host`, `set_early_depth(true)`, `set_hw_rt_lift_override`, and the vendor, #261) as
 /// `translate-dir --fingerprint` before reading `boxon_vkshader::emit::translation_fingerprint()`,
 /// ensuring in-process translator keys match the subprocess `translate-dir` cache key.
-pub(crate) fn in_process_translation_fingerprint() -> [u8; 32] {
-    init_inprocess_translator();
+pub(crate) fn in_process_translation_fingerprint(vendor: u32) -> [u8; 32] {
+    init_inprocess_translator(vendor);
     boxon_vkshader::emit::set_hw_rt_lift_override(Some(crate::shader::hw_rt_lift_wanted()));
     *blake3::hash(&boxon_vkshader::emit::translation_fingerprint()).as_bytes()
 }
@@ -330,8 +338,8 @@ fn cs_threads(container: &[u8]) -> Option<[u32; 3]> {
     })
 }
 
-fn translate_in_process(stage: &str, hash: &str, dir: &Path, container: &[u8]) -> Result<PathBuf, String> {
-    init_inprocess_translator();
+fn translate_in_process(stage: &str, hash: &str, dir: &Path, container: &[u8], vendor: u32) -> Result<PathBuf, String> {
+    init_inprocess_translator(vendor);
     boxon_vkshader::emit::set_hw_rt_lift_override(Some(crate::shader::hw_rt_lift_wanted()));
     let res = std::panic::catch_unwind(|| boxon_vkshader::emit::translate(container));
     let hs = match res {
@@ -386,7 +394,7 @@ impl Tools {
     /// For a tool or the replayer: reads and writes on the caller's threads.
     pub fn offline(containers: Containers, db: PathBuf, translate_dir: PathBuf, probe: PathBuf) -> Tools {
         let scratch = db.with_file_name("tmp");
-        Tools(Arc::new(ToolSet { containers, legacy_source: None, db, legacy_db: None, scratch, translate_dir, probe, derivatives: ComputeDerivatives::ALL, mem: Arc::default(), writer: None, in_process: false }))
+        Tools(Arc::new(ToolSet { containers, legacy_source: None, db, legacy_db: None, scratch, translate_dir, probe, derivatives: ComputeDerivatives::ALL, vendor: 0, mem: Arc::default(), writer: None, in_process: false }))
     }
 
     /// For the live renderer: containers from the store's database `source` (`None`: no store)
@@ -398,9 +406,11 @@ impl Tools {
         let scratch = db.with_file_name("tmp");
         let in_process = !is_script_binary(&translate_dir);
         if in_process {
-            let _fp = in_process_translation_fingerprint();
+            // Sets the translator's process-wide host settings; the vendor is the `Tools`' own,
+            // set again before each translation (`translate_in_process`).
+            let _fp = in_process_translation_fingerprint(0);
         }
-        Tools(Arc::new(ToolSet { containers: Containers::Store(source), legacy_source: None, db, legacy_db: None, scratch, translate_dir, probe, derivatives: ComputeDerivatives::ALL, mem, writer: Some(writer), in_process }))
+        Tools(Arc::new(ToolSet { containers: Containers::Store(source), legacy_source: None, db, legacy_db: None, scratch, translate_dir, probe, derivatives: ComputeDerivatives::ALL, vendor: 0, mem, writer: Some(writer), in_process }))
     }
 
     /// Translates for a GPU with `host` of `VK_KHR_compute_shader_derivatives`
@@ -408,6 +418,15 @@ impl Tools {
     pub fn with_derivatives(self, host: ComputeDerivatives) -> Tools {
         let mut inner = (*self.0).clone();
         inner.derivatives = host;
+        Tools(Arc::new(inner))
+    }
+
+    /// Translates for a GPU of PCI vendor `vendor` (`0x1002`: AMD; `0`: not known, so not AMD),
+    /// the value `db`'s `cache_folder` key was made with: translate-dir children are told it
+    /// (`shader::apply_vendor_env`) and the in-process translator is set to it (#261).
+    pub fn with_vendor(self, vendor: u32) -> Tools {
+        let mut inner = (*self.0).clone();
+        inner.vendor = vendor;
         Tools(Arc::new(inner))
     }
 
@@ -764,6 +783,7 @@ impl Tools {
             let mut cmd = Command::new(&self.translate_dir);
             cmd.arg(&tin).arg(&tout);
             super::apply_rt_env(&mut cmd);
+            super::apply_vendor_env(&mut cmd, self.vendor);
             let _ = cmd.output();
             // (dir, hash) of every translated shader
             let mut found = vec![];
@@ -832,7 +852,7 @@ impl Tools {
     /// translate-dir over the one container in `dir`: the folder its output has the shader in.
     fn translate_one(&self, stage: &str, hash: &str, dir: &Path, container: &[u8]) -> Result<PathBuf, String> {
         if self.in_process {
-            return translate_in_process(stage, hash, dir, container);
+            return translate_in_process(stage, hash, dir, container, self.vendor);
         }
         let (tmp_in, tmp_out) = (dir.join("in"), dir.join("out"));
         std::fs::create_dir_all(&tmp_in).map_err(|e| e.to_string())?;
@@ -841,6 +861,7 @@ impl Tools {
         let mut cmd = Command::new(&self.translate_dir);
         cmd.arg(&tmp_in).arg(&tmp_out);
         super::apply_rt_env(&mut cmd);
+        super::apply_vendor_env(&mut cmd, self.vendor);
         let o = cmd.output().map_err(|e| e.to_string())?;
         if !o.status.success() {
             return Err(format!("translate-dir: {}", String::from_utf8_lossy(&o.stderr)));
@@ -1078,11 +1099,15 @@ mod inprocess_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The tests that set the in-process translator's vendor (process-wide in boxon-vkshader).
+    static VENDOR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn translate_in_process_returns_err_on_corrupt_container() {
+        let _g = VENDOR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("vkback-inproc-err-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let err = translate_in_process("compute", "deadbeef", &dir, b"not a valid xbox container")
+        let err = translate_in_process("compute", "deadbeef", &dir, b"not a valid xbox container", 0)
             .expect_err("corrupt bytes must error cleanly");
         assert!(err.contains("boxon-vkshader failed"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1090,9 +1115,33 @@ mod inprocess_tests {
 
     #[test]
     fn in_process_translation_fingerprint_is_deterministic() {
-        let a = in_process_translation_fingerprint();
-        let b = in_process_translation_fingerprint();
+        let _g = VENDOR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let a = in_process_translation_fingerprint(0);
+        let b = in_process_translation_fingerprint(0);
         assert_ne!(a, [0u8; 32]);
         assert_eq!(a, b);
+    }
+
+    /// INVARIANT (#261): the in-process translator is set to the `Tools`' vendor on every call
+    /// (as translate-dir is told it), and without `F16STEP` the vendor leaves the key alone.
+    #[test]
+    fn the_in_process_translator_takes_the_tools_vendor() {
+        use boxon_vkshader::emit::{host_vendor_amd, AMD_VENDOR_ID};
+        let _g = VENDOR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let amd = in_process_translation_fingerprint(AMD_VENDOR_ID);
+        assert!(host_vendor_amd());
+        let nvidia = in_process_translation_fingerprint(0x10de);
+        assert!(!host_vendor_amd());
+        // `1 << 16`: boxon-vkshader's `bitcode::opt::F16STEP` (not public); unset in tests.
+        if boxon_vkshader::emit::shader_opt() & (1 << 16) == 0 {
+            assert_eq!(amd, nvidia, "the default key moved with the vendor");
+        }
+        let dir = std::env::temp_dir().join(format!("vkback-inproc-vendor-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _ = translate_in_process("compute", "deadbeef", &dir, b"not a container", AMD_VENDOR_ID);
+        assert!(host_vendor_amd(), "translate_in_process did not set the vendor");
+        let _ = translate_in_process("compute", "deadbeef", &dir, b"not a container", 0);
+        assert!(!host_vendor_amd());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

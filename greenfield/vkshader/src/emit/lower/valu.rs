@@ -361,15 +361,17 @@ impl<'a> Lower<'a> {
     /// 16-bit float operations round, whatever the host's own conversion does: D3D lets
     /// `f32tof16` round toward zero, and the NVIDIA driver's does (measured on an RTX 4070:
     /// `wave64_tests`). By [`f16_nearest_halves`], or by [`f16_nearest_step`] where
-    /// `BOXON_SHADER_OPT` asks for [`bitcode::opt::F16STEP`] and the host is AMD RDNA
-    /// ([`host_is_rdna`]): the same half for every f32 either way (`exact_tests`).
-    // INVARIANT (#261): `F16STEP` stays off on a host that does not declare itself RDNA
-    // (`set_host_rdna(false)` keeps the halves sequence; `set_vkback_host` declares RDNA on
-    // every vendor today, and the step sequence is exact on a toward-zero host too), and
-    // the translation fingerprint keys on the host kind whenever the bit is on
+    /// `BOXON_SHADER_OPT` asks for [`bitcode::opt::F16STEP`] and the host's GPU is AMD's
+    /// ([`host_is_amd`], `set_host_vendor_amd`): the same half for every f32 either way
+    /// (`exact_tests`).
+    // INVARIANT (#261): `F16STEP` stays off on a GPU not said to be AMD's (NVIDIA, or a
+    // process that does not know its GPU, keeps the halves sequence byte for byte; the step
+    // sequence is exact on a toward-zero host too, the gate is the owner's choice on #261).
+    // The vendor is its own fact, not `set_host_rdna`, which `set_vkback_host` declares on
+    // every vendor; the translation fingerprint keys on it whenever the bit is on
     // (`emit::translation_fingerprint`).
     pub(super) fn f16_nearest(&mut self, f: V) -> V {
-        if shader_opt() & bitcode::opt::F16STEP != 0 && host_is_rdna() {
+        if shader_opt() & bitcode::opt::F16STEP != 0 && host_is_amd() {
             return f16_nearest_step(&mut self.s, self.cur, f);
         }
         f16_nearest_halves(&mut self.s, self.cur, f)
