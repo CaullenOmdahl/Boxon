@@ -700,7 +700,10 @@ extern "system" fn slot_470(this: This, value: u64) {
     let _ = (this, value);
 }
 
+// The vtable entries must exist without vkback live (`vklive`), where their recording call (and with
+// it the use of their arguments) is configured out.
 #[cfg(windows)]
+#[cfg_attr(not(feature = "vklive"), allow(unused_variables))]
 pub(crate) mod state {
     use super::{This, with_state};
     use windows::Win32::Foundation::RECT;

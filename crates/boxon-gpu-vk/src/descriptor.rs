@@ -18,9 +18,9 @@ pub(crate) mod range;
 pub(crate) mod sent;
 mod views;
 pub(crate) use views::*;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "vklive"))]
 mod sync;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "vklive"))]
 pub(crate) use sync::{sync_heaps, sync_line};
 
 const HEAP_IIDS: [Iid; 4] = [
@@ -706,7 +706,7 @@ fn live_forget(i: u32, generation: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "vklive"))]
     use super::sync::changed_slots;
     use crate::object::{S_OK, slot};
 
@@ -720,7 +720,7 @@ mod tests {
         create_heap(std::ptr::null(), &extended.0, &HEAP_IIDS[0], out)
     }
 
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "vklive"))]
     #[test]
     fn raw_heap_sync_stops_before_dynamic_host_slots() {
         let start = 0x1000usize;

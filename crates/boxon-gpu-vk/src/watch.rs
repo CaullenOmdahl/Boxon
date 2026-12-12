@@ -797,10 +797,12 @@ fn tally(what: usize, n: u64) {
 // ---- vkback live: title writes pushed to the renderer (watch/live.rs) --------------------------
 mod guards;
 pub use guards::{
-    kernel_writing, lock_waits, migrate_freeze, migrate_unfreeze, title_memory_freed, title_memory_reading,
+    kernel_writing, lock_waits, title_memory_freed, title_memory_reading,
     title_memory_remapped, title_memory_remapping, title_memory_splitting, title_memory_unmapping,
     title_memory_written, writing,
 };
+#[cfg(any(feature = "vklive", test))]
+pub use guards::{migrate_freeze, migrate_unfreeze};
 pub(crate) use guards::{MANY_VIEWS, views_mapped};
 use guards::{
     Guards, PageHash, came_back, guard, guards, lock_waited, open, protect_alias, title_memory_reading_now,
@@ -813,6 +815,7 @@ pub(crate) use umemranges::gpu_only_blocks;
 use umemranges::{umem_has, umem_overlaps};
 mod live;
 use live::{live_note, live_reopen};
+#[cfg(feature = "vklive")]
 pub(crate) use live::{live_guard, live_take_written};
 
 /// Registers the handler that takes writes to guarded blocks, once, ahead
