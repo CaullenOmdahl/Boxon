@@ -8,7 +8,16 @@
 //!
 //! Rumble lasts until it is changed, as the title asks for it: each output is sent with a
 //! [`RUMBLE_MS`] lease and every poll renews the lease of a pad still rumbling (SDL only moves
-//! the expiry when the values are unchanged), so a stalled poll lets it run out.
+//! the expiry when the values are unchanged). Every nonzero rumble and trigger rumble SDL is
+//! given carries that bounded lease; the stops (zero levels) carry none.
+//!
+//! The lease is **not** a stop guarantee. SDL checks rumble expiry only in
+//! `SDL_UpdateJoysticks`, which runs inside `SDL_PumpEvents`, i.e. inside [`Core::poll`]. While
+//! polls keep coming the lease is renewed anyway; when they stop (a stalled title thread, a
+//! crash, a thread stuck inside SDL) nothing pumps SDL, so the lease never runs out and the pad
+//! keeps the last rumble. What stops a pad is the stop path: [`Core::quiet`] through `op::QUIET`
+//! / `op::SHUTDOWN` (never waiting on a lock, `crate::Library`), and the PE side's reset of a
+//! slot's output when its pad changes.
 //!
 //! Threading: one `Core` lives behind the library's mutex (`crate::State`); nothing here locks.
 
@@ -19,7 +28,11 @@ use input_abi::{
 
 use crate::sdl::{PadInfo, Sdl, SdlEvent};
 
-/// How long one rumble command lasts unless renewed by a poll.
+/// How long one rumble command lasts unless renewed by a poll, counted only while SDL is pumped
+/// (module docs: a stalled poll does not let it run out).
+///
+/// INVARIANT (#296): every nonzero `SDL_RumbleGamepad` / `SDL_RumbleGamepadTriggers` the library
+/// makes carries this bounded duration, never 0 (SDL's "until changed").
 pub const RUMBLE_MS: u32 = 1000;
 
 /// Hints set before `SDL_Init`.
@@ -647,6 +660,36 @@ mod tests {
         (off.flags, off.player) = (OUT_PLAYER, 0);
         core.output(&off);
         assert_eq!(log.calls().last(), Some(&Call::Player(9, -1)));
+    }
+
+    /// INVARIANT (#296) P6: every nonzero rumble SDL is given (output, renewal at a poll, the
+    /// trigger motors) has the bounded [`RUMBLE_MS`] lease; only the stops have none.
+    #[test]
+    fn every_rumble_is_bounded() {
+        let mut sdl = FakeSdl::default();
+        sdl.plug(7, xbox_series());
+        sdl.plug(9, dualsense());
+        let (mut core, log) = started(sdl);
+        poll(&mut core);
+        for (id, low, high, left, right) in [(7, 1, 0, 0, 2), (9, 0, 3, 4, 0), (7, 0, 0, 0, 0)] {
+            let mut o = Output::new(id);
+            (o.flags, o.low, o.high) = (OUT_RUMBLE | OUT_TRIGGERS, low, high);
+            (o.left_trigger, o.right_trigger) = (left, right);
+            core.output(&o);
+            poll(&mut core);
+        }
+        core.quiet();
+        let calls = log.calls();
+        let mut nonzero = 0;
+        for call in &calls {
+            if let Call::Rumble(_, a, b, ms) | Call::Triggers(_, a, b, ms) = *call
+                && (a != 0 || b != 0)
+            {
+                nonzero += 1;
+                assert_eq!(ms, RUMBLE_MS, "{call:?}");
+            }
+        }
+        assert!(nonzero >= 4, "{calls:?}");
     }
 
     #[test]
