@@ -4,7 +4,8 @@
 //! One [`SrvShadowCache`] per [`crate::VulkanBackend`], shared as an `Arc` with `descjob::Ctx` so
 //! the descriptor helper thread (`vkback-desc`), inline descriptor jobs on `vkback-live`, the
 //! recording workers (`BackendSnap`), and the renderer's invalidation hooks all see the same slab
-//! and page state. Every field behind [`Inner`] is guarded by one mutex; the slab allocator inside
+//! and page state. Every field behind [`Inner`] is guarded by an `RwLock` (concurrent read hits
+//! across descriptor/recording workers) plus lock-free atomic counters; the slab allocator inside
 //! also serves the helper thread.
 //!
 //! # Dataflow
@@ -27,8 +28,9 @@
 use crate::fx::{FxMap, FxSet};
 use crate::texwatch::{GUARD_REQUESTS, PAGE, UNGUARD};
 use ash::vk;
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// A slab's size: allocated on demand, sub-allocated in 256-byte slices.
 pub(crate) const SLAB_BYTES: u64 = 64 << 20;
@@ -149,10 +151,20 @@ struct Free {
 
 #[derive(Default)]
 struct Counters {
-    hits: u64,
-    misses: u64,
     cpu_inv: u64,
     gpu_copy_sync: u64,
+}
+
+#[derive(Default)]
+struct AtomicStats {
+    hits: AtomicU64,
+    misses: AtomicU64,
+    skip_len: AtomicU64,
+    skip_kind: AtomicU64,
+    skip_span: AtomicU64,
+    skip_excl: AtomicU64,
+    skip_read: AtomicU64,
+    skip_alloc: AtomicU64,
 }
 
 struct Inner {
@@ -166,6 +178,8 @@ struct Inner {
     slab_bytes: u64,
     free: Vec<Free>,
     entries: FxMap<Key, Entry>,
+    /// Monotonic invalidation generation bumped on CPU/GPU writes to fence lockless reads (#312).
+    inv_gen: u64,
     /// Guest page -> entries referencing it (the guard reference count).
     page_entries: FxMap<u64, Vec<Key>>,
     /// Backing page address -> entries (the dual lookup for pool-window writes/remaps).
@@ -206,9 +220,10 @@ pub(crate) type ExclStamp = (usize, usize, usize, usize, u64);
 
 /// The opt-in stable-SRV shadow cache.
 pub(crate) struct SrvShadowCache {
-    inner: Mutex<Inner>,
+    inner: RwLock<Inner>,
     excl_stamp: Mutex<ExclStamp>,
     serial: Arc<AtomicU64>,
+    stats: AtomicStats,
 }
 
 impl SrvShadowCache {
@@ -247,7 +262,7 @@ impl SrvShadowCache {
     pub(crate) fn new(alloc: Box<dyn SlabAllocator>, budget: u64, free_vram: Box<dyn Fn() -> Option<u64> + Send + Sync>) -> Self {
         let serial = Arc::new(AtomicU64::new(0));
         Self {
-            inner: Mutex::new(Inner {
+            inner: RwLock::new(Inner {
                 budget,
                 serial: serial.clone(),
                 disabled: false,
@@ -255,6 +270,7 @@ impl SrvShadowCache {
                 slab_bytes: 0,
                 free: vec![],
                 entries: FxMap::default(),
+                inv_gen: 0,
                 page_entries: FxMap::default(),
                 backing_pages: FxMap::default(),
                 page_refs: FxMap::default(),
@@ -274,6 +290,7 @@ impl SrvShadowCache {
             }),
             excl_stamp: Mutex::new((usize::MAX, 0, 0, 0, 0)),
             serial,
+            stats: AtomicStats::default(),
         }
     }
 
@@ -287,8 +304,12 @@ impl SrvShadowCache {
         self.serial.load(Relaxed)
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    fn read(&self) -> RwLockReadGuard<'_, Inner> {
+        self.inner.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn lock(&self) -> RwLockWriteGuard<'_, Inner> {
+        self.inner.write().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Descriptor heaps, hard/range pins, and targets are never mirrored: synced by
@@ -373,6 +394,18 @@ impl SrvShadowCache {
         (first..=last).step_by(PAGE as usize)
     }
 
+    fn backing_matches(m: &umem::Memory, addr: u64, len: u64, e: &Entry) -> bool {
+        let first = Self::page_of(addr);
+        let last = Self::page_of(addr + len - 1);
+        match (e.pages.first(), e.backing.first(), e.pages.last(), e.backing.last()) {
+            (Some(&p0), Some(&b0), Some(&p1), Some(&b1)) => {
+                (m.backing_of(p0 as usize).map(|x| x.0) == Some(b0) && m.backing_of(p1 as usize).map(|x| x.0) == Some(b1))
+                    || p0 == p1 && first == p0 && last == p1 && m.backing_of(p0 as usize).map(|x| x.0) == Some(b0)
+            }
+            _ => false,
+        }
+    }
+
     /// Mirrors `[addr, addr + len)` when eligible and returns the shadow device address; `None`
     /// leaves the caller on `loc.device_address`. Called from `descjob::Ctx::buf_view` on the
     /// descriptor helper thread or inline on the renderer.
@@ -380,94 +413,162 @@ impl SrvShadowCache {
     // are mirrored; `VIEW_ADDRESSES` keeps the guest VA, only the `buf_blob` address changes.
     pub(crate) fn mirror(&self, m: &umem::Memory, addr: u64, len: u64, slot: u32) -> Option<u64> {
         if addr == 0 || !(MIN_RANGE..=MAX_RANGE).contains(&len) {
+            self.stats.skip_len.fetch_add(1, Relaxed);
             return None;
         }
-        let mut s = self.lock();
+        enum LookupState {
+            CheckWrite,
+            Cold(u64),
+        }
         let key = (addr, len);
-        let had_entry = s.entries.contains_key(&key);
-        let hit = if let Some(e) = s.entries.get(&key) {
-            let first = Self::page_of(addr);
-            let last = Self::page_of(addr + len - 1);
-            let ok = match (e.pages.first(), e.backing.first(), e.pages.last(), e.backing.last()) {
-                (Some(&p0), Some(&b0), Some(&p1), Some(&b1)) => {
-                    (m.backing_of(p0 as usize).map(|x| x.0) == Some(b0) && m.backing_of(p1 as usize).map(|x| x.0) == Some(b1))
-                        || p0 == p1 && first == p0 && last == p1 && m.backing_of(p0 as usize).map(|x| x.0) == Some(b0)
-                }
-                _ => false,
-            };
-            ok.then_some(e.da)
-        } else {
-            None
-        };
-        if let Some(da) = hit {
-            s.counters.hits += 1;
-            if let Some(e) = s.entries.get_mut(&key)
-                && !e.slots.contains(&slot)
-            {
-                e.slots.push(slot);
+        let state = {
+            let r = self.read();
+            if r.disabled {
+                return None;
             }
-            return Some(da);
-        }
-        if had_entry {
-            // INVARIANT (#312): a mirror whose backing fingerprint changed is evicted and this view
-            // falls back to the original `loc.device_address` (never served stale, never re-copied
-            // during a remap race).
-            Self::evict_locked(&mut s, key, false);
-            return None;
-        }
-        // Eligibility: purely GttCached, fully mapped (never a partial/unmapped span).
+            if let Some(e) = r.entries.get(&key) {
+                if Self::backing_matches(m, addr, len, e) {
+                    if e.slots.contains(&slot) {
+                        self.stats.hits.fetch_add(1, Relaxed);
+                        return Some(e.da);
+                    }
+                    LookupState::CheckWrite
+                } else {
+                    LookupState::CheckWrite
+                }
+            } else {
+                if Self::overlaps_desc_heap(&r, addr, len) || Self::excluded(&r, Self::pages(addr, len)) {
+                    self.stats.skip_excl.fetch_add(1, Relaxed);
+                    return None;
+                }
+                LookupState::Cold(r.inv_gen)
+            }
+        };
+        let inv_gen = match state {
+            LookupState::CheckWrite => {
+                let mut s = self.lock();
+                if s.disabled {
+                    return None;
+                }
+                if let Some(e) = s.entries.get(&key) {
+                    if Self::backing_matches(m, addr, len, e) {
+                        let da = e.da;
+                        if !e.slots.contains(&slot)
+                            && let Some(em) = s.entries.get_mut(&key)
+                        {
+                            em.slots.push(slot);
+                        }
+                        self.stats.hits.fetch_add(1, Relaxed);
+                        return Some(da);
+                    }
+                    // Stale backing: evict immediately before attempting a lockless re-read so a
+                    // subsequent read failure cannot leave a stale mirror in the map (#312).
+                    Self::evict_locked(&mut s, key, false);
+                }
+                if Self::overlaps_desc_heap(&s, addr, len) || Self::excluded(&s, Self::pages(addr, len)) {
+                    self.stats.skip_excl.fetch_add(1, Relaxed);
+                    return None;
+                }
+                s.inv_gen
+            }
+            LookupState::Cold(g) => g,
+        };
+        // Handle backing mismatch or cold miss without holding the cache write lock across `umem`.
         let kinds = m.kinds_in(addr as usize, len);
         if kinds.len() != 1 || kinds[0] != umem::Kind::GttCached {
+            self.stats.skip_kind.fetch_add(1, Relaxed);
             return None;
         }
-        let loc = m.locate_span(addr as usize, len)?;
+        let Some(loc) = m.locate_span(addr as usize, len) else {
+            self.stats.skip_span.fetch_add(1, Relaxed);
+            return None;
+        };
         if loc.remaining < len {
-            return None;
-        }
-        if Self::overlaps_desc_heap(&s, addr, len) || Self::excluded(&s, Self::pages(addr, len)) {
+            self.stats.skip_span.fetch_add(1, Relaxed);
             return None;
         }
         let mut backing = Vec::new();
         for p in Self::pages(addr, len) {
-            backing.push(m.backing_of(p as usize)?.0);
+            let Some((b, _)) = m.backing_of(p as usize) else {
+                self.stats.skip_span.fetch_add(1, Relaxed);
+                return None;
+            };
+            backing.push(b);
         }
-        let serial = self.serial.load(Relaxed);
-        let (slab, off) = Self::alloc_locked(&mut s, len, serial)?;
-        let slab_ptr = s.slabs[slab].ptr as *mut u8;
-        let mut chunk_buf = [0u8; PAGE as usize];
-        let mut copied = 0u64;
-        // INVARIANT (#312): stream directly through a 64 KiB stack buffer into ReBAR WC memory;
-        // an unreadable or short source retires the slice and leaves the view on its original address.
-        while copied < len {
-            let n = (len - copied).min(PAGE) as usize;
-            if !crate::selfread::read_self(addr + copied, &mut chunk_buf[..n]) {
-                Self::release_locked(&mut s, slab, off, (len + SLICE_ALIGN - 1) & !(SLICE_ALIGN - 1), serial);
+
+        // Read directly from `umem`'s backing (`with_cached_mapping` -> `copy_from_wc`) into a
+        // thread-local scratch buffer BEFORE taking the write lock or allocating a ReBAR slice:
+        // works on Linux dma-buf PFN mappings (`process_vm_readv` returns `-EFAULT`) and GPU-only
+        // pool spaces alike, and never leaks `Free` slices on failed reads.
+        thread_local! {
+            static STAGING: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+        }
+        STAGING.with(|cell| {
+            let mut staging = cell.borrow_mut();
+            staging.resize(len as usize, 0);
+            if m.read_backing(addr as usize, &mut staging[..len as usize]).is_err() {
+                self.stats.skip_read.fetch_add(1, Relaxed);
                 return None;
             }
+            let mut s = self.lock();
+            if let Some(e) = s.entries.get(&key) {
+                if Self::backing_matches(m, addr, len, e) {
+                    let da = e.da;
+                    if !e.slots.contains(&slot)
+                        && let Some(em) = s.entries.get_mut(&key)
+                    {
+                        em.slots.push(slot);
+                    }
+                    self.stats.hits.fetch_add(1, Relaxed);
+                    return Some(da);
+                }
+                Self::evict_locked(&mut s, key, false);
+            }
+            let first = Self::page_of(addr);
+            let last = Self::page_of(addr + len - 1);
+            let backing_ok = m.backing_of(first as usize).map(|x| x.0) == backing.first().copied()
+                && m.backing_of(last as usize).map(|x| x.0) == backing.last().copied();
+            if !backing_ok {
+                self.stats.skip_span.fetch_add(1, Relaxed);
+                return None;
+            }
+            if s.disabled
+                || s.inv_gen != inv_gen
+                || Self::overlaps_desc_heap(&s, addr, len)
+                || Self::excluded(&s, Self::pages(addr, len))
+            {
+                self.stats.skip_excl.fetch_add(1, Relaxed);
+                return None;
+            }
+            let serial = self.serial.load(Relaxed);
+            let Some((slab, off)) = Self::alloc_locked(&mut s, len, serial) else {
+                self.stats.skip_alloc.fetch_add(1, Relaxed);
+                return None;
+            };
+            let slab_ptr = s.slabs[slab].ptr as *mut u8;
             unsafe {
-                std::ptr::copy_nonoverlapping(chunk_buf.as_ptr(), slab_ptr.add((off + copied) as usize), n);
+                std::ptr::copy_nonoverlapping(staging.as_ptr(), slab_ptr.add(off as usize), len as usize);
             }
-            copied += n as u64;
-        }
-        let da = s.slabs[slab].da + off;
-        let pages: Vec<u64> = Self::pages(addr, len).collect();
-        let entry = Entry { addr, len, slab, off, da, pages, backing, slots: vec![slot] };
-        // Guards are requested once per page; a shared page is only unguarded at refcount 0.
-        for (i, &p) in entry.pages.iter().enumerate() {
-            s.page_entries.entry(p).or_default().push(key);
-            *s.page_refs.entry(p).or_insert(0) += 1;
-            if let Some(b) = entry.backing.get(i).copied() {
-                s.backing_pages.entry(b).or_default().push(key);
+            let da = s.slabs[slab].da + off;
+            let pages: Vec<u64> = Self::pages(addr, len).collect();
+            let entry = Entry { addr, len, slab, off, da, pages, backing, slots: vec![slot] };
+            // Guards are requested once per page; a shared page is only unguarded at refcount 0.
+            for (i, &p) in entry.pages.iter().enumerate() {
+                s.page_entries.entry(p).or_default().push(key);
+                *s.page_refs.entry(p).or_insert(0) += 1;
+                if let Some(b) = entry.backing.get(i).copied() {
+                    s.backing_pages.entry(b).or_default().push(key);
+                }
+                if s.page_entries.get(&p).is_some_and(|v| v.len() == 1) {
+                    s.unguarded.remove(&p);
+                    push_guard((p, PAGE));
+                }
             }
-            if s.page_entries.get(&p).is_some_and(|v| v.len() == 1) {
-                s.unguarded.remove(&p);
-                push_guard((p, PAGE));
-            }
-        }
-        s.bytes += len;
-        s.counters.misses += 1;
-        s.entries.insert(key, entry);
-        Some(da)
+            s.bytes += len;
+            self.stats.misses.fetch_add(1, Relaxed);
+            s.entries.insert(key, entry);
+            Some(da)
+        })
     }
 
     fn alloc_locked(s: &mut Inner, len: u64, serial: u64) -> Option<(usize, u64)> {
@@ -507,8 +608,22 @@ impl SrvShadowCache {
         (skip + need <= SLAB_BYTES).then_some((idx, skip))
     }
 
-    fn release_locked(s: &mut Inner, slab: usize, off: u64, len: u64, serial: u64) {
-        s.free.push(Free { slab, off, len, retire_at: serial.saturating_add(RETIRE_SERIALS) });
+    fn push_free_coalesced(free: &mut Vec<Free>, slab: usize, mut off: u64, mut len: u64, retire_at: u64, serial: u64) {
+        if retire_at <= serial {
+            let mut merged = true;
+            while merged {
+                merged = false;
+                if let Some(i) = free.iter().position(|f| {
+                    f.slab == slab && f.retire_at <= serial && (f.off + f.len == off || off + len == f.off)
+                }) {
+                    let f = free.swap_remove(i);
+                    off = off.min(f.off);
+                    len += f.len;
+                    merged = true;
+                }
+            }
+        }
+        free.push(Free { slab, off, len, retire_at });
     }
 
     /// Evicts one entry: its slots go to the retry list, its pages are unguarded at refcount 0, and
@@ -544,8 +659,9 @@ impl SrvShadowCache {
             }
         }
         s.pending_retry.extend(e.slots.iter().copied());
-        let retire_at = s.serial.load(Relaxed).saturating_add(RETIRE_SERIALS);
-        s.free.push(Free { slab: e.slab, off: e.off, len: (e.len + SLICE_ALIGN - 1) & !(SLICE_ALIGN - 1), retire_at });
+        let serial = s.serial.load(Relaxed);
+        let retire_at = serial.saturating_add(RETIRE_SERIALS);
+        Self::push_free_coalesced(&mut s.free, e.slab, e.off, (e.len + SLICE_ALIGN - 1) & !(SLICE_ALIGN - 1), retire_at, serial);
         if cpu {
             s.counters.cpu_inv += 1;
         }
@@ -556,6 +672,7 @@ impl SrvShadowCache {
     pub(crate) fn title_written(&self, ranges: &[(u64, u64)], backing: impl Fn(u64) -> Option<(u64, u64)>) -> usize {
         let mut s = self.lock();
         let before = s.counters.cpu_inv;
+        let mut bumped = false;
         for &(start, len) in ranges {
             if len == 0 {
                 continue;
@@ -573,6 +690,10 @@ impl SrvShadowCache {
                 let watched = !keys.is_empty() || s.strikes.contains_key(&p) || s.cpu_hot.contains(&p);
                 if !watched {
                     continue;
+                }
+                if !bumped {
+                    s.inv_gen = s.inv_gen.wrapping_add(1);
+                    bumped = true;
                 }
                 keys.sort_unstable();
                 keys.dedup();
@@ -599,11 +720,22 @@ impl SrvShadowCache {
         if len == 0 {
             return 0;
         }
+        {
+            let r = self.read();
+            if Self::pages(addr, len).all(|p| r.gpu_written.contains(&p) && !r.page_entries.contains_key(&p)) {
+                return 0;
+            }
+        }
         let mut s = self.lock();
         let before = s.entries.len();
+        let mut bumped = false;
         for p in Self::pages(addr, len) {
-            s.gpu_written.insert(p);
+            let inserted = s.gpu_written.insert(p);
             let keys: Vec<Key> = s.page_entries.get(&p).cloned().unwrap_or_default();
+            if (inserted || !keys.is_empty()) && !bumped {
+                s.inv_gen = s.inv_gen.wrapping_add(1);
+                bumped = true;
+            }
             for key in keys {
                 Self::evict_locked(&mut s, key, false);
             }
@@ -618,6 +750,12 @@ impl SrvShadowCache {
         if len == 0 {
             return vec![];
         }
+        {
+            let r = self.read();
+            if r.entries.is_empty() || !Self::pages(addr, len).any(|p| r.page_entries.contains_key(&p)) {
+                return vec![];
+            }
+        }
         let mut s = self.lock();
         let mut keys: Vec<Key> = Vec::new();
         for p in Self::pages(addr, len) {
@@ -625,6 +763,10 @@ impl SrvShadowCache {
                 keys.extend(v.iter().copied());
             }
         }
+        if keys.is_empty() {
+            return vec![];
+        }
+        s.inv_gen = s.inv_gen.wrapping_add(1);
         keys.sort_unstable();
         keys.dedup();
         let mut out = Vec::new();
@@ -667,25 +809,32 @@ impl SrvShadowCache {
 
     /// One telemetry line for the 60-present window.
     pub(crate) fn telemetry_line(&self) -> String {
-        let s = self.lock();
+        let s = self.read();
         let (used, budget) = (s.bytes, s.budget);
         format!(
-            "srv_shadow: entries={} ({:.1} / {:.1} MiB) hits={} misses={} cpu_inv={} gpu_copy_sync={} hot_banned={} retry_slots={}",
+            "srv_shadow: entries={} ({:.1} / {:.1} MiB) hits={} misses={} cpu_inv={} gpu_copy_sync={} hot_banned={} retry_slots={} skip=(len:{},kind:{},span:{},excl:{},read:{},alloc:{})",
             s.entries.len(),
             used as f64 / (1u64 << 20) as f64,
             budget as f64 / (1u64 << 20) as f64,
-            s.counters.hits,
-            s.counters.misses,
+            self.stats.hits.load(Relaxed),
+            self.stats.misses.load(Relaxed),
             s.counters.cpu_inv,
             s.counters.gpu_copy_sync,
             s.cpu_hot.len(),
-            s.pending_retry.len()
+            s.pending_retry.len(),
+            self.stats.skip_len.load(Relaxed),
+            self.stats.skip_kind.load(Relaxed),
+            self.stats.skip_span.load(Relaxed),
+            self.stats.skip_excl.load(Relaxed),
+            self.stats.skip_read.load(Relaxed),
+            self.stats.skip_alloc.load(Relaxed),
         )
     }
 
     /// Releases every slab; called from `VulkanBackend::drop` before the device is torn down.
     pub(crate) fn shutdown(&self, dev: &crate::Dev) {
         let mut s = self.lock();
+        s.disabled = true;
         for slab in s.slabs.drain(..) {
             unsafe {
                 if slab.ptr != 0 {
@@ -955,5 +1104,26 @@ mod tests {
         let s = c.lock();
         assert!(SrvShadowCache::overlaps_desc_heap(&s, 0x1000_8000, 256), "same 64 KiB page as heap must be excluded");
         assert!(!SrvShadowCache::overlaps_desc_heap(&s, 0x1001_0000, 256));
+    }
+
+    #[test]
+    fn unwatched_gpu_copy_and_repeat_gpu_written_leave_inv_gen_untouched() {
+        let c = cache(128);
+        assert_eq!(c.read().inv_gen, 0);
+        // No active entries: gpu_copy takes the read fast path without bumping inv_gen.
+        assert!(c.gpu_copy(0x4000_0000, 4096).is_empty());
+        assert_eq!(c.read().inv_gen, 0);
+
+        // With an active entry on a disjoint page, unwatched gpu_copy still leaves inv_gen intact.
+        insert(&c, 0x7ffb_0000_0000, 0x1000, 1, &[0x3456_0000]);
+        let _ = drain_guards(&[0x7ffb_0000_0000]);
+        assert!(c.gpu_copy(0x4000_0000, 4096).is_empty());
+        assert_eq!(c.read().inv_gen, 0);
+
+        // First gpu_written on an address bumps inv_gen once; repeating it hits the read fast path.
+        assert_eq!(c.gpu_written(0x4000_0000, 4096), 0);
+        assert_eq!(c.read().inv_gen, 1);
+        assert_eq!(c.gpu_written(0x4000_0000, 4096), 0);
+        assert_eq!(c.read().inv_gen, 1);
     }
 }
