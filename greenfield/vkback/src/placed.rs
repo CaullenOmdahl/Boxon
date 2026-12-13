@@ -347,6 +347,13 @@ impl VulkanBackend {
     /// slots, outside `img_slots`). Callers null the slots they know of first, as `unmake` does.
     pub(crate) fn retire_image(&mut self, img: crate::Img, views: Vec<vk::ImageView>, why: &'static str) {
         use vk::Handle;
+        self.res.opt_layout_images.remove(&img.image);
+        // INVARIANT (#313): a retired image can no longer be named by a D3D12 barrier. Drop its
+        // mode 3 transition record (keyed by resource id) so a recycled `VkImage` handle can never
+        // be transitioned on behalf of a dead resource.
+        if !self.res.opt_images.is_empty() {
+            self.res.opt_images.retain(|_, o| o.image != img.image);
+        }
         let raw = img.image.as_raw();
         if let Some(&n) = self.res.shown.1.get(&raw) {
             self.note(why, || format!("{n} slots; kept until they are written again"));
@@ -869,6 +876,7 @@ mod tests {
             depth: false,
             base: 2,
             host_transfer: false,
+            opt_layout: false,
         };
         be.res.images.insert(id, img);
         be.res.held_from.insert(id, 2);

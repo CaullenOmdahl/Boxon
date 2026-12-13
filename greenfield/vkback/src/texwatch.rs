@@ -47,7 +47,12 @@ struct Entry {
 }
 
 /// Queued setup image layout transitions and clears, as taken by `take_pending_img_setup`.
-type ImgSetup = (Vec<(vk::Image, vk::ImageSubresourceRange)>, Vec<(vk::Image, vk::ImageSubresourceRange, bool)>);
+/// Each barrier entry carries `(image, range, opt_layout)` and each clear entry carries
+/// `(image, range, is_depth, opt_layout)` (`#313`).
+type ImgSetup = (
+    Vec<(vk::Image, vk::ImageSubresourceRange, bool)>,
+    Vec<(vk::Image, vk::ImageSubresourceRange, bool, bool)>,
+);
 
 #[derive(Default)]
 pub struct TexWatch {
@@ -101,8 +106,8 @@ pub struct TexWatch {
     pub refresh_bytes: u64,
     pub in_refresh: bool,
     /// Pending `UNDEFINED -> GENERAL` image transitions and clears queued for the setup command buffer.
-    pub pending_img_barriers: Vec<(vk::Image, vk::ImageSubresourceRange)>,
-    pub pending_img_clears: Vec<(vk::Image, vk::ImageSubresourceRange, bool)>,
+    pub pending_img_barriers: Vec<(vk::Image, vk::ImageSubresourceRange, bool)>,
+    pub pending_img_clears: Vec<(vk::Image, vk::ImageSubresourceRange, bool, bool)>,
     /// Per-present budget tracking for speculative `index_slots` placed-image creation.
     pub placed_frame: u64,
     pub placed_index_made: u32,
@@ -603,9 +608,9 @@ impl TexWatch {
         self.refresh_bytes = self.refresh_bytes.saturating_add(bytes);
     }
 
-    /// Queues an `UNDEFINED -> GENERAL` layout transition for `image` in the active setup batch.
-    pub fn queue_img_barrier(&mut self, image: vk::Image, range: vk::ImageSubresourceRange) {
-        self.pending_img_barriers.push((image, range));
+    /// Queues an `UNDEFINED -> resting_layout(opt_layout)` layout transition for `image` in the active setup batch.
+    pub fn queue_img_barrier(&mut self, image: vk::Image, range: vk::ImageSubresourceRange, opt_layout: bool) {
+        self.pending_img_barriers.push((image, range, opt_layout));
     }
 
     /// Removes `image` from `pending_img_barriers` after `vkTransitionImageLayoutEXT` completes
@@ -614,13 +619,13 @@ impl TexWatch {
     /// Returns `true` if a pending barrier was removed.
     pub fn cancel_img_barrier(&mut self, image: vk::Image) -> bool {
         let before = self.pending_img_barriers.len();
-        self.pending_img_barriers.retain(|(im, _)| *im != image);
+        self.pending_img_barriers.retain(|(im, _, _)| *im != image);
         self.pending_img_barriers.len() != before
     }
 
     /// Queues a whole-image zero clear for `image` in the active setup batch (after its barrier).
-    pub fn queue_img_clear(&mut self, image: vk::Image, range: vk::ImageSubresourceRange, is_depth: bool) {
-        self.pending_img_clears.push((image, range, is_depth));
+    pub fn queue_img_clear(&mut self, image: vk::Image, range: vk::ImageSubresourceRange, is_depth: bool, opt_layout: bool) {
+        self.pending_img_clears.push((image, range, is_depth, opt_layout));
     }
 
     /// Returns true if any setup image layout transitions or clears are queued.
@@ -804,9 +809,9 @@ mod tests {
         let mut w = TexWatch::default();
         let r1 = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
         let r2 = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::DEPTH).level_count(2).layer_count(1);
-        w.queue_img_barrier(vk::Image::from_raw(10), r1);
-        w.queue_img_barrier(vk::Image::from_raw(20), r2);
-        w.queue_img_clear(vk::Image::from_raw(20), r2, true);
+        w.queue_img_barrier(vk::Image::from_raw(10), r1, false);
+        w.queue_img_barrier(vk::Image::from_raw(20), r2, false);
+        w.queue_img_clear(vk::Image::from_raw(20), r2, true, false);
         let (barriers, clears) = w.take_pending_img_setup();
         assert_eq!(barriers.len(), 2);
         assert_eq!(barriers[0].0.as_raw(), 10);
@@ -868,8 +873,8 @@ mod tests {
         use vk::Handle;
         let mut w = TexWatch::default();
         let r = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
-        w.queue_img_barrier(vk::Image::from_raw(10), r);
-        w.queue_img_barrier(vk::Image::from_raw(20), r);
+        w.queue_img_barrier(vk::Image::from_raw(10), r, false);
+        w.queue_img_barrier(vk::Image::from_raw(20), r, false);
         assert!(w.cancel_img_barrier(vk::Image::from_raw(10)));
         assert!(!w.cancel_img_barrier(vk::Image::from_raw(10)));
         let (barriers, _) = w.take_pending_img_setup();

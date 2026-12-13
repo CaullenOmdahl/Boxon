@@ -70,6 +70,22 @@ impl Live {
                 s.slots_retried, self.be.desc.remade.report()
             );
             (self.log)(&line);
+            // INVARIANT (#313): optimal-layout A/B counters, only when the toggle is on: how many
+            // images were created optimal, how many are still optimal now (never bound as UAV),
+            // how many demoted one-way on their first real UAV bind/clear (mode 2), and the
+            // stateless mode 3 UAV barrier transitions since the last line (`optlayout`).
+            let opt_mode = crate::optlayout::mode();
+            if opt_mode > 0 {
+                let (uav_enter, uav_exit) = crate::optlayout::take_uav_transitions();
+                (self.log)(&format!(
+                    "  opt_layout (mode={opt_mode}): eligible={} active_now={} demoted_on_uav={} uav_enter={} uav_exit={}",
+                    self.be.res.opt_layout_eligible,
+                    self.be.res.opt_layout_images.len(),
+                    self.be.res.opt_layout_demoted_uav,
+                    uav_enter,
+                    uav_exit
+                ));
+            }
             if let Some(l) = self.be.queue_idle.take_line(v.len()) {
                 (self.log)(&format!("  {l}"));
             }

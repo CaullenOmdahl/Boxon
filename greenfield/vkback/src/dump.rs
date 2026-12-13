@@ -84,16 +84,25 @@ impl VulkanBackend {
         out
     }
 
-    /// Mip 0, layer 0 of one aspect of `image` (in GENERAL), after all work submitted so far.
+    /// Mip 0, layer 0 of one aspect of `image` (in its resting layout), after all work submitted so far.
     fn read_aspect(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, w: u32, h: u32, size: u64) -> Result<Vec<u8>, String> {
         let st = self.d.buffer(size, vk::BufferUsageFlags::TRANSFER_DST, true)?;
         let region = vk::BufferImageCopy::default()
             .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(aspect).layer_count(1))
             .image_extent(vk::Extent3D { width: w, height: h, depth: 1 });
+        let opt_layout = self.res.opt_layout_images.contains(&image);
         let r = self.one_shot_timed(|cb| unsafe {
             let b = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ);
             self.vk.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[b], &[], &[]);
-            self.vk.cmd_copy_image_to_buffer(cb, image, vk::ImageLayout::GENERAL, st.buf, &[region]);
+            if opt_layout {
+                let to_src = crate::optlayout::to_transfer_src(image);
+                self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_src)));
+            }
+            self.vk.cmd_copy_image_to_buffer(cb, image, crate::optlayout::transfer_src_layout(opt_layout), st.buf, &[region]);
+            if opt_layout {
+                let to_rest = crate::optlayout::from_transfer_src(image);
+                self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_rest)));
+            }
         });
         let out = r.map(|_| {
             let mut out = vec![0u8; size as usize];

@@ -320,9 +320,11 @@ impl crate::VulkanBackend {
             (Vec::new(), vk::Extent2D { width: 0, height: 0 }, u32::MAX, None, false);
         // The pass's shading-rate attachment (#214): kept with an open pass, decided at the start of a new one.
         let mut pass_vrs = crate::dev::vrs::PassVrs::default();
+        let mut pass_opt = crate::optlayout::PassOptImgs::default();
         if can_reuse {
             ext = self.sync.pass_open.as_ref().unwrap().2;
             pass_vrs = self.sync.pass_open.as_ref().unwrap().3;
+            pass_opt = self.sync.pass_open.as_ref().unwrap().4;
         } else {
             for i in 0..self.rec.targets.len() {
                 let r = self.rec.targets[i].resource;
@@ -340,11 +342,21 @@ impl crate::VulkanBackend {
                 if !self.res.images.contains_key(&t.resource) && self.null_target(&t, &mut colors) {
                     continue;
                 }
+                let opt_img = self.res.images.get(&t.resource).filter(|im| im.opt_layout).map(|im| im.image);
                 match self.attach_view(&t) {
                     Ok((v, e, l)) => {
                         ext = e;
                         att_layers = att_layers.min(l);
-                        colors.push(vk::RenderingAttachmentInfo::default().image_view(v).image_layout(vk::ImageLayout::GENERAL).load_op(vk::AttachmentLoadOp::LOAD).store_op(vk::AttachmentStoreOp::STORE));
+                        if let Some(im) = opt_img {
+                            pass_opt.push(im);
+                        }
+                        colors.push(
+                            vk::RenderingAttachmentInfo::default()
+                                .image_view(v)
+                                .image_layout(crate::optlayout::attachment_layout(opt_img.is_some()))
+                                .load_op(vk::AttachmentLoadOp::LOAD)
+                                .store_op(vk::AttachmentStoreOp::STORE),
+                        );
                     }
                     Err(e) => {
                         self.fail("color target unavailable", || e);
@@ -448,13 +460,20 @@ impl crate::VulkanBackend {
                 if self.d.has_debug_labels() {
                     self.vk.cmd_begin_debug_label(cb, c"pass: draw", [0.25, 0.65, 0.95, 1.0]);
                 }
+                // INVARIANT (#313): Transition bound opt_layout color targets from canonical
+                // SHADER_READ_ONLY_OPTIMAL to COLOR_ATTACHMENT_OPTIMAL before vkCmdBeginRendering.
+                if !pass_opt.is_empty() {
+                    let (bars, n) = pass_opt.begin_barriers();
+                    let dep = vk::DependencyInfo::default().image_memory_barriers(&bars[..n]);
+                    self.vk.cmd_pipeline_barrier2(cb, &dep);
+                }
                 let want = crate::dev::vrs::want_attachment(self.rec.vrs_att, &self.d.vrs, crate::config_overlay::vrs_mode());
                 let (pv, vrs_pass) = crate::dev::vrs::begin_pass(want, ext, &self.d.vrs);
                 pass_vrs = pv;
                 self.vk.cmd_begin_rendering_vrs(cb, &ri, vrs_pass);
                 self.prof_render_pass(ext);
                 if keep {
-                    self.sync.pass_open = Some((self.rec.targets.clone(), self.rec.depth_target, ext, pass_vrs));
+                    self.sync.pass_open = Some((self.rec.targets.clone(), self.rec.depth_target, ext, pass_vrs, pass_opt));
                 }
             }
             if self.marks_on {
@@ -545,6 +564,11 @@ impl crate::VulkanBackend {
                             if self.d.has_debug_labels() {
                                 self.vk.cmd_end_debug_label(cb);
                             }
+                            if !pass_opt.is_empty() {
+                                let (bars, n) = pass_opt.end_barriers();
+                                let dep = vk::DependencyInfo::default().image_memory_barriers(&bars[..n]);
+                                self.vk.cmd_pipeline_barrier2(cb, &dep);
+                            }
                             if self.marks_on {
                                 self.prof_tags.notify_end_pass();
                             }
@@ -587,6 +611,11 @@ impl crate::VulkanBackend {
                 self.vk.cmd_end_rendering(cb);
                 if self.d.has_debug_labels() {
                     self.vk.cmd_end_debug_label(cb);
+                }
+                if !pass_opt.is_empty() {
+                    let (bars, n) = pass_opt.end_barriers();
+                    let dep = vk::DependencyInfo::default().image_memory_barriers(&bars[..n]);
+                    self.vk.cmd_pipeline_barrier2(cb, &dep);
                 }
                 if self.marks_on {
                     self.prof_tags.notify_end_pass();

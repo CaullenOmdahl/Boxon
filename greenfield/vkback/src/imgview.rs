@@ -13,7 +13,15 @@ impl VulkanBackend {
             return blob;
         }
         let (ty, sz) = if binding == 0 { (vk::DescriptorType::SAMPLED_IMAGE, self.desc.dsz[0]) } else { (vk::DescriptorType::STORAGE_IMAGE, self.desc.dsz[1]) };
-        let info = vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL);
+        // INVARIANT (#313): Under VKB_OPT_LAYOUT=1|2|3, eligible color render targets rest in
+        // SHADER_READ_ONLY_OPTIMAL, so sampled image descriptors (binding 0) for their views bind
+        // SHADER_READ_ONLY_OPTIMAL. Storage descriptors (binding 1) and all non-opt_layout / null
+        // views stay in VK_IMAGE_LAYOUT_GENERAL. A Phase 2 demotion (`optdemote.rs`) removes the
+        // view from `opt_layout_views` and rebuilds this blob in GENERAL.
+        let opt_sampled = binding == 0 && self.res.opt_layout_views.contains(&view.as_raw());
+        let info = vk::DescriptorImageInfo::default()
+            .image_view(view)
+            .image_layout(crate::optlayout::sampled_layout(opt_sampled));
         let mut out = Blob::new(sz);
         let g = if binding == 0 { vk::DescriptorGetInfoEXT::default().ty(ty).data(vk::DescriptorDataEXT { p_sampled_image: &info }) } else { vk::DescriptorGetInfoEXT::default().ty(ty).data(vk::DescriptorDataEXT { p_storage_image: &info }) };
         unsafe { self.desc.dbx.get_descriptor(&g, &mut out) };
@@ -47,6 +55,9 @@ impl VulkanBackend {
         let v = unsafe { self.d.dev.create_image_view(&ci, None) }.map_err(|e| format!("create_image_view {key:?}: {e}"))?;
         self.res.views.insert(key, v);
         self.res.views_of.entry(key.image).or_default().push(key);
+        if self.res.opt_layout_images.contains(&key.image) {
+            self.res.opt_layout_views.insert(v.as_raw());
+        }
         Ok(v)
     }
 
@@ -61,6 +72,7 @@ impl VulkanBackend {
             let raw = v.as_raw();
             self.desc.img_blobs.remove(&(0, raw));
             self.desc.img_blobs.remove(&(1, raw));
+            self.res.opt_layout_views.remove(&raw);
         }
         self.bump_tex_epoch();
         taken

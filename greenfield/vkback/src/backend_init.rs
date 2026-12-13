@@ -99,6 +99,7 @@ impl VulkanBackend {
                     view_cache: viewcache::ViewBlobCache::new(),
                     tex_epoch: 0,
                     img_blobs: HashMap::new(),
+                    slot_view: HashMap::new(),
                     aside: Default::default(),
                     heaps: HashMap::new(),
                     view_heaps: Vec::new(),
@@ -143,6 +144,11 @@ impl VulkanBackend {
                     views_of: HashMap::new(),
                     attach_cache: HashMap::new(),
                     attach_of: HashMap::new(),
+                    opt_layout_images: HashSet::new(),
+                    opt_layout_views: HashSet::new(),
+                    opt_images: HashMap::new(),
+                    opt_layout_eligible: 0,
+                    opt_layout_demoted_uav: 0,
                     nulls: HashMap::new(),
                     target_bytes: Default::default(),
                     buffers: HashMap::new(),
@@ -234,6 +240,8 @@ impl VulkanBackend {
                     since: (vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE),
                     body_ops: 0,
                     pass_open: None,
+                    stage1_preparing: false,
+                    opt_demote_deferred: false,
                     bound: (vk::CommandBuffer::null(), [vk::Pipeline::null(); 2], [vk::PipelineLayout::null(); 2]),
                     desc_bound: [false; 2],
                     last_quad: None,
@@ -804,15 +812,22 @@ impl VulkanBackend {
     /// shading-rate attachment (a pass takes it only at `vkCmdBeginRendering`, #214).
     pub(crate) fn same_pass(&self) -> bool {
         let want = crate::dev::vrs::want_attachment(self.rec.vrs_att, &self.d.vrs, crate::config_overlay::vrs_mode());
-        self.sync.pass_open.as_ref().is_some_and(|(t, d, _, v)| *t == self.rec.targets && *d == self.rec.depth_target && crate::dev::vrs::same_attachment(want, v))
+        self.sync.pass_open.as_ref().is_some_and(|(t, d, _, v, _)| *t == self.rec.targets && *d == self.rec.depth_target && crate::dev::vrs::same_attachment(want, v))
     }
 
     pub(crate) fn end_pass(&mut self, cb: vk::CommandBuffer) {
-        if self.sync.pass_open.take().is_some() {
+        if let Some((_, _, _, _, opt_imgs)) = self.sync.pass_open.take() {
             unsafe {
                 self.vk.cmd_end_rendering(cb);
                 if self.d.has_debug_labels() {
                     self.vk.cmd_end_debug_label(cb);
+                }
+                // INVARIANT (#313): Return opt_layout color targets to canonical resting layout
+                // (SHADER_READ_ONLY_OPTIMAL) immediately after vkCmdEndRendering.
+                if !opt_imgs.is_empty() {
+                    let (bars, n) = opt_imgs.end_barriers();
+                    let dep = vk::DependencyInfo::default().image_memory_barriers(&bars[..n]);
+                    self.vk.cmd_pipeline_barrier2(cb, &dep);
                 }
             }
             if self.marks_on {
@@ -998,13 +1013,21 @@ impl VulkanBackend {
         if let Some(f) = unmapped {
             self.fail("host.bin footprint format unmapped", || format!("{f}"));
         }
-        let (sb, image) = (st.buf, img.image);
+        let (sb, image, opt_layout) = (st.buf, img.image, img.opt_layout);
         if self.prof_tags.unread.armed() {
             use ash::vk::Handle;
             self.prof_tags.unread.upload(image.as_raw(), data.len() as u64);
         }
         let r = self.record_setup(crate::gpuprof::SETUP_UPLOADS, |d, cb| unsafe {
-            d.dev.cmd_copy_buffer_to_image(cb, sb, image, vk::ImageLayout::GENERAL, &regions);
+            if opt_layout {
+                let to_dst = crate::optlayout::to_transfer_dst(image, false);
+                d.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_dst)));
+            }
+            d.dev.cmd_copy_buffer_to_image(cb, sb, image, crate::optlayout::transfer_dst_layout(opt_layout), &regions);
+            if opt_layout {
+                let to_rest = crate::optlayout::from_transfer_dst(image);
+                d.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_rest)));
+            }
         });
         self.release_temp(st);
         r

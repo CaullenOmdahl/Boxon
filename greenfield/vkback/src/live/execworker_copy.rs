@@ -72,38 +72,57 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
                     })
             })
             .collect();
-        self.cur_tape().push(Op::CopyImage(s.image, vk::ImageLayout::GENERAL, d.image, vk::ImageLayout::GENERAL, regions));
+        let plan = crate::optlayout::CopyLayouts::plan(s.image, s.opt_layout, d.image, d.opt_layout);
+        let tape = self.cur_tape();
+        tape.img_barriers2(plan.pre_barriers());
+        tape.push(Op::CopyImage(s.image, plan.src_layout, d.image, plan.dst_layout, regions));
+        tape.img_barriers2(plan.post_barriers());
         self.out.dirty = true;
     }
 
     pub(super) fn copy_texture_region(&mut self, pc: &PreparedTexCopy) {
         self.pre_op("op: copy");
-        match pc {
-            PreparedTexCopy::BufToImg { src_buf, dst_img, region, .. } => {
-                self.cur_tape().push(Op::CopyBufferToImage(
-                    *src_buf,
-                    *dst_img,
-                    vk::ImageLayout::GENERAL,
-                    vec![*region],
+        match *pc {
+            PreparedTexCopy::BufToImg { src_buf, dst_img, dst_opt, region, .. } => {
+                let tape = self.cur_tape();
+                if dst_opt {
+                    tape.img_barriers2(&[crate::optlayout::to_transfer_dst(dst_img, false)]);
+                }
+                tape.push(Op::CopyBufferToImage(
+                    src_buf,
+                    dst_img,
+                    crate::optlayout::transfer_dst_layout(dst_opt),
+                    vec![region],
                 ));
+                if dst_opt {
+                    tape.img_barriers2(&[crate::optlayout::from_transfer_dst(dst_img)]);
+                }
             }
-            PreparedTexCopy::ImgToImg { src_img, dst_img, region, .. } => {
-                self.cur_tape().push(Op::CopyImage(
-                    *src_img,
-                    vk::ImageLayout::GENERAL,
-                    *dst_img,
-                    vk::ImageLayout::GENERAL,
-                    vec![*region],
+            PreparedTexCopy::ImgToImg { src_img, src_opt, dst_img, dst_opt, region, .. } => {
+                let plan = crate::optlayout::CopyLayouts::plan(src_img, src_opt, dst_img, dst_opt);
+                let tape = self.cur_tape();
+                tape.img_barriers2(plan.pre_barriers());
+                tape.push(Op::CopyImage(
+                    src_img,
+                    plan.src_layout,
+                    dst_img,
+                    plan.dst_layout,
+                    vec![region],
                 ));
+                tape.img_barriers2(plan.post_barriers());
             }
-            PreparedTexCopy::Resolve { src_img, dst_img, region, .. } => {
-                self.cur_tape().push(Op::ResolveImage(
-                    *src_img,
-                    vk::ImageLayout::GENERAL,
-                    *dst_img,
-                    vk::ImageLayout::GENERAL,
-                    vec![*region],
+            PreparedTexCopy::Resolve { src_img, src_opt, dst_img, dst_opt, region, .. } => {
+                let plan = crate::optlayout::CopyLayouts::plan(src_img, src_opt, dst_img, dst_opt);
+                let tape = self.cur_tape();
+                tape.img_barriers2(plan.pre_barriers());
+                tape.push(Op::ResolveImage(
+                    src_img,
+                    plan.src_layout,
+                    dst_img,
+                    plan.dst_layout,
+                    vec![region],
                 ));
+                tape.img_barriers2(plan.post_barriers());
             }
         }
         self.out.dirty = true;
@@ -144,5 +163,5 @@ pub(in crate::live::execpar) fn prepare_resolve_call(
     let (ss, ds) = (crate::copysub::sub_layers(s.fmt, s.mips, s.layers, src_sub), crate::copysub::sub_layers(d.fmt, d.mips, d.layers, dst_sub));
     let ext = crate::copysub::resolve_extent((s.desc.width as u32, s.desc.height), (d.desc.width as u32, d.desc.height), ss.mip_level, ds.mip_level);
     let region = vk::ImageResolve::default().src_subresource(ss).dst_subresource(ds).extent(ext);
-    Some(PreparedTexCopy::Resolve { call_idx, src_img: s.image, dst_img: d.image, region })
+    Some(PreparedTexCopy::Resolve { call_idx, src_img: s.image, src_opt: s.opt_layout, dst_img: d.image, dst_opt: d.opt_layout, region })
 }

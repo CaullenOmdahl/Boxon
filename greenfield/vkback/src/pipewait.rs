@@ -323,8 +323,10 @@ impl VulkanBackend {
     pub fn show_title(&mut self, src: ash::vk::Image, w: u32, h: u32, fmt: ash::vk::Format, over: Option<(ash::vk::Image, u32, u32, ash::vk::Format)>, planes: crate::present::compose::Planes, log: &mut dyn FnMut(&str)) -> bool {
         let text = (self.pipes.hold.on && self.lingering(Instant::now())).then(|| self.line_counts());
         let line = text.as_ref().map(|(t, done, total)| (t.as_str(), *done, *total));
+        let src_opt = self.res.opt_layout_images.contains(&src);
+        let over_opt = over.is_some_and(|(img, ..)| self.res.opt_layout_images.contains(&img));
         let mut win = std::mem::take(&mut self.pipes.hold.window);
-        let shown = win.show(&self.d, &|f| self.queue_call(f), crate::present::Source::Title { src, w, h, fmt, over, planes, line }, log);
+        let shown = win.show(&self.d, &|f| self.queue_call(f), crate::present::Source::Title { src, src_opt, w, h, fmt, over, over_opt, planes, line }, log);
         self.pipes.hold.window = win;
         shown
     }

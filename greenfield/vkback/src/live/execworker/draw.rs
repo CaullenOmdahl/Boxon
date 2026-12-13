@@ -168,6 +168,7 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
             let n_colors = self.rec.targets.len();
             let mut colors = [vk::RenderingAttachmentInfo::default(); 8];
             let mut att_layers = u32::MAX;
+            let mut pass_opt = crate::optlayout::PassOptImgs::default();
             // reason: `i` also indexes `cur_rt_views` and `rec.targets`, and names the attachment in the failure.
             #[allow(clippy::needless_range_loop)]
             for i in 0..n_colors {
@@ -177,9 +178,12 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
                 };
                 ext = att.ext;
                 att_layers = att_layers.min(att.layers);
+                if att.opt_layout {
+                    pass_opt.push(att.image);
+                }
                 colors[i] = vk::RenderingAttachmentInfo::default()
                     .image_view(att.view)
-                    .image_layout(vk::ImageLayout::GENERAL)
+                    .image_layout(crate::optlayout::attachment_layout(att.opt_layout))
                     .load_op(vk::AttachmentLoadOp::LOAD)
                     .store_op(vk::AttachmentStoreOp::STORE);
             }
@@ -218,6 +222,12 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
                     color: [0.25, 0.65, 0.95, 1.0],
                 });
             }
+            // INVARIANT (#313): Transition bound opt_layout color targets to COLOR_ATTACHMENT_OPTIMAL
+            // before begin_rendering_vrs; end_pass transitions them back to SHADER_READ_ONLY_OPTIMAL.
+            if !pass_opt.is_empty() {
+                let (bars, n) = pass_opt.begin_barriers();
+                self.cur_tape().img_barriers2(&bars[..n]);
+            }
             let want = crate::dev::vrs::want_attachment(self.rec.vrs_att, &self.snap.vrs, crate::config_overlay::vrs_mode());
             let (pv, vrs_pass) = crate::dev::vrs::begin_pass(want, ext, &self.snap.vrs);
             pass_vrs = pv;
@@ -225,7 +235,7 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
             let mut rts = [TargetRef { handle: 0, resource: 0, desc: None, depth: false }; 8];
             let n = self.rec.targets.len().min(8);
             rts[..n].copy_from_slice(&self.rec.targets[..n]);
-            self.pass_open = Some((rts, n as u8, self.rec.depth_target, ext, pass_vrs));
+            self.pass_open = Some((rts, n as u8, self.rec.depth_target, ext, pass_vrs, pass_opt));
         }
         let (vp_buf, sc_buf, n_vp) = viewport::rects(&self.rec.viewports, &self.rec.scissors, ext);
         let (vp, sc) = (&vp_buf[..n_vp], &sc_buf[..n_vp]);
@@ -432,9 +442,10 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
         );
         let layers = if att.layers == u32::MAX { 1 } else { att.layers.max(1) };
         self.end_pass();
+        let opt_color = aspect.contains(vk::ImageAspectFlags::COLOR) && att.opt_layout;
         let a_info = vk::RenderingAttachmentInfo::default()
             .image_view(att.view)
-            .image_layout(vk::ImageLayout::GENERAL)
+            .image_layout(crate::optlayout::attachment_layout(opt_color))
             .load_op(vk::AttachmentLoadOp::LOAD)
             .store_op(vk::AttachmentStoreOp::STORE);
         let colors = [a_info];
@@ -452,9 +463,15 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
         let clear = vec![vk::ClearAttachment { aspect_mask: aspect, color_attachment: 0, clear_value: value }];
         let cr: Vec<vk::ClearRect> = rects.iter().map(|&rect| vk::ClearRect { rect, base_array_layer: 0, layer_count: layers }).collect();
         let tape = self.cur_tape();
+        if opt_color {
+            tape.img_barriers2(&[crate::optlayout::to_color_attachment(att.image)]);
+        }
         tape.begin_rendering(&ri);
         tape.push(Op::ClearAttachments(clear, cr));
         tape.push(Op::EndRendering);
+        if opt_color {
+            tape.img_barriers2(&[crate::optlayout::from_color_attachment(att.image)]);
+        }
         self.out.dirty = true;
     }
 
@@ -466,7 +483,7 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
             self.fail("clear of a target without image", format!("{:#x}", t.resource));
             return;
         };
-        let (image, dim) = (img.image, img.desc.dimension);
+        let (image, dim, opt_layout) = (img.image, img.desc.dimension, img.opt_layout);
         let sub = snap_target_sub(self.snap.images, &t);
         let (mip, layer, layers) = match sub {
             Some((_, _, m, l, n, ..)) if dim != 4 => (m, l, n),
@@ -486,7 +503,14 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
             .level_count(1)
             .base_array_layer(layer)
             .layer_count(layers);
-        self.cur_tape().push(Op::ClearColor(image, vk::ImageLayout::GENERAL, c, vec![range]));
+        let tape = self.cur_tape();
+        if opt_layout {
+            tape.img_barriers2(&[crate::optlayout::to_transfer_dst(image, false)]);
+        }
+        tape.push(Op::ClearColor(image, crate::optlayout::transfer_dst_layout(opt_layout), c, vec![range]));
+        if opt_layout {
+            tape.img_barriers2(&[crate::optlayout::from_transfer_dst(image)]);
+        }
         self.out.dirty = true;
     }
 
@@ -510,7 +534,7 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
                     self.out.dirty = true;
                 }
                 Some(p) => {
-                    let att = ResolvedAtt { view: p.view, ext: p.extent, layers: p.layers, has_stencil: false };
+                    let att = ResolvedAtt { view: p.view, image: c.image, opt_layout: false, ext: p.extent, layers: p.layers, has_stencil: false };
                     self.clear_rects_pass(c.id, att, vk::ImageAspectFlags::COLOR, vk::ClearValue { color: c.value }, &p.rects, false);
                 }
             },

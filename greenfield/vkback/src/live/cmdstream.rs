@@ -43,6 +43,10 @@ pub(super) trait CmdSink {
         let _ = need;
         self.be_mut().barrier_groups(&[]);
     }
+    /// `#313` mode 3: emits stateless UAV layout transitions from the raw `BarrierGroupsFull`
+    /// payload on the same fast path that avoids `Vec<BarrierGroup>` (the `marks_on` path goes
+    /// through [`Self::be_mut`] -> `Backend::barrier_groups` instead).
+    fn barrier_groups_transitions(&mut self, _args: &[u8]) {}
     /// Ensures object `id` is created/alive in the backend at stream sequence `seq`.
     fn obj(&mut self, id: u64, seq: u64);
     /// Resolves a render-target or depth-stencil handle against the call's captured `records`.
@@ -87,6 +91,11 @@ impl CmdSink for Live {
     #[inline]
     fn barrier_groups_classified(&mut self, need: crate::sync::EBarrierNeed) {
         self.be.apply_ebarrier_need(need);
+    }
+
+    #[inline]
+    fn barrier_groups_transitions(&mut self, args: &[u8]) {
+        self.be.opt_layout_raw_transitions(args);
     }
 
     #[inline]
@@ -855,6 +864,7 @@ impl<S: CmdSink> FastCmdVisitor for CmdSinkAdapter<'_, S> {
                     sink.record_present_hint(id);
                 }
             });
+            sink.barrier_groups_transitions(args);
             sink.barrier_groups_classified(need);
             return;
         }

@@ -368,7 +368,7 @@ impl VulkanBackend {
         let mut out = vec![];
         for id in ids {
             let Some(i) = self.res.images.get(&id) else { continue };
-            let (img, w, h, fmt, bpp) = (i.image, i.desc.width as u32, i.desc.height.max(1), i.fmt, i.bpp.max(1));
+            let (img, w, h, fmt, bpp, opt_layout) = (i.image, i.desc.width as u32, i.desc.height.max(1), i.fmt, i.bpp.max(1), i.opt_layout);
             let bytes = u64::from(w) * u64::from(h) * u64::from(bpp);
             if bytes == 0 || bytes > (256 << 20) {
                 continue;
@@ -380,7 +380,15 @@ impl VulkanBackend {
             let r = self.d.one_shot(|cb| unsafe {
                 let b = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ);
                 self.vk.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[b], &[], &[]);
-                self.vk.cmd_copy_image_to_buffer(cb, img, vk::ImageLayout::GENERAL, buf.buf, &[region]);
+                if opt_layout {
+                    let to_src = crate::optlayout::to_transfer_src(img);
+                    self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_src)));
+                }
+                self.vk.cmd_copy_image_to_buffer(cb, img, crate::optlayout::transfer_src_layout(opt_layout), buf.buf, &[region]);
+                if opt_layout {
+                    let to_rest = crate::optlayout::from_transfer_src(img);
+                    self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_rest)));
+                }
             });
             if r.is_ok() {
                 let data = unsafe { std::slice::from_raw_parts(buf.ptr, bytes as usize) };

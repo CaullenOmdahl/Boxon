@@ -368,9 +368,19 @@ impl VulkanBackend {
                     let t_fill = crate::tick::Tick::now();
                     if from > img.base {
                         self.flush_pending_img_barriers()?;
-                        let (image, fmt) = (img.image, img.fmt);
+                        let (image, fmt, opt_layout) = (img.image, img.fmt, img.opt_layout);
                         let range = vk::ImageSubresourceRange::default().aspect_mask(aspect_of(fmt, true)).level_count((from - img.base).min(img.mips)).layer_count(vk::REMAINING_ARRAY_LAYERS);
-                        self.record_setup(crate::gpuprof::SETUP_OTHER, |d, cb| unsafe { d.dev.cmd_clear_color_image(cb, image, vk::ImageLayout::GENERAL, &vk::ClearColorValue::default(), &[range]) })?;
+                        self.record_setup(crate::gpuprof::SETUP_OTHER, |d, cb| unsafe {
+                            if opt_layout {
+                                let to_dst = crate::optlayout::to_transfer_dst(image, false);
+                                d.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_dst)));
+                            }
+                            d.dev.cmd_clear_color_image(cb, image, crate::optlayout::transfer_dst_layout(opt_layout), &vk::ClearColorValue::default(), &[range]);
+                            if opt_layout {
+                                let to_rest = crate::optlayout::from_transfer_dst(image);
+                                d.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_rest)));
+                            }
+                        })?;
                     }
                     let mut temps = vec![];
                     let mut rec = vec![];
@@ -890,7 +900,7 @@ impl VulkanBackend {
             self.res.byte_run_fills.0 += 1;
             self.res.byte_run_fills.1 += byte_copies.len() as u64;
         }
-        rec.push(FillWork { dispatches, byte_copies, lin: lin_buf, image: img.image, regions, pieces, lin_off, bytes: lin_len, partial, sampled: img.desc.flags & 7 == 0 });
+        rec.push(FillWork { dispatches, byte_copies, lin: lin_buf, image: img.image, regions, pieces, lin_off, bytes: lin_len, partial, sampled: img.desc.flags & 7 == 0, opt_layout: img.opt_layout });
         self.res.gpu_filled += 1;
         Prepared::Yes
     }
@@ -1040,7 +1050,17 @@ impl VulkanBackend {
     pub(crate) fn record_fill_phases(&self, cb: vk::CommandBuffer, work: &[FillWork]) {
         record_detile(&self.vk, self.pipes.detile.1, cb, work);
         for w in work {
-            unsafe { self.vk.cmd_copy_buffer_to_image(cb, w.lin, w.image, vk::ImageLayout::GENERAL, &w.regions) };
+            unsafe {
+                if w.opt_layout {
+                    let to_dst = crate::optlayout::to_transfer_dst(w.image, false);
+                    self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_dst)));
+                }
+                self.vk.cmd_copy_buffer_to_image(cb, w.lin, w.image, crate::optlayout::transfer_dst_layout(w.opt_layout), &w.regions);
+                if w.opt_layout {
+                    let to_rest = crate::optlayout::from_transfer_dst(w.image);
+                    self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_rest)));
+                }
+            };
         }
     }
 
@@ -1114,10 +1134,18 @@ impl VulkanBackend {
                     .image_extent(vk::Extent3D { width: s.width, height: s.height, depth: s.depth.max(1) })
             })
             .collect();
-        let (sb, image) = (sbuf, img.image);
+        let (sb, image, opt_layout) = (sbuf, img.image, img.opt_layout);
         self.flush_pending_img_barriers()?;
         let r = self.record_setup(crate::gpuprof::SETUP_UPLOADS, |d, cb| unsafe {
-            d.dev.cmd_copy_buffer_to_image(cb, sb, image, vk::ImageLayout::GENERAL, &regions);
+            if opt_layout {
+                let to_dst = crate::optlayout::to_transfer_dst(image, false);
+                d.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_dst)));
+            }
+            d.dev.cmd_copy_buffer_to_image(cb, sb, image, crate::optlayout::transfer_dst_layout(opt_layout), &regions);
+            if opt_layout {
+                let to_rest = crate::optlayout::from_transfer_dst(image);
+                d.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_rest)));
+            }
         });
         if let Some(st) = own {
             self.release_temp(st);
@@ -1494,6 +1522,7 @@ mod tests {
                 bytes: want.len() as u64,
                 partial: false,
                 sampled: false,
+                opt_layout: false,
             }];
             d.one_shot(|cb| unsafe {
                 record_detile(&d, detile.1, cb, &work);
@@ -1516,7 +1545,7 @@ mod tests {
                 }
                 pc[16..24].copy_from_slice(&tb.addr.to_le_bytes());
                 pc[24..28].copy_from_slice(&count.to_le_bytes());
-                let work = [FillWork { dispatches: vec![(detile.2, pc, count)], byte_copies: vec![], lin: lin.buf, image: vk::Image::null(), regions: vec![], pieces: std::sync::Arc::from([]), lin_off: 0, bytes: want.len() as u64, partial: false, sampled: false }];
+                let work = [FillWork { dispatches: vec![(detile.2, pc, count)], byte_copies: vec![], lin: lin.buf, image: vk::Image::null(), regions: vec![], pieces: std::sync::Arc::from([]), lin_off: 0, bytes: want.len() as u64, partial: false, sampled: false, opt_layout: false }];
                 d.one_shot(|cb| unsafe {
                     record_detile(&d, detile.1, cb, &work);
                     let b = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
@@ -2001,6 +2030,7 @@ mod tests {
                 bytes: want.len() as u64,
                 partial: false,
                 sampled: true,
+                opt_layout: false,
             }];
             be.d.one_shot(|cb| unsafe {
                 record_detile(&be.d, be.pipes.detile.1, cb, &work);
@@ -2083,6 +2113,7 @@ mod tests {
             bytes: want.len() as u64,
             partial: false,
             sampled: true,
+            opt_layout: false,
         }];
         be.d.one_shot(|cb| unsafe {
             record_detile(&be.d, be.pipes.detile.1, cb, &work);

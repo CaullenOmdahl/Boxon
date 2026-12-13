@@ -102,11 +102,20 @@ impl VulkanBackend {
     /// plane with a colour image (`ds_colour_copy`); a pair of unequal texels is not copied (counted).
     pub(crate) fn copy_image_region(&mut self, cb: vk::CommandBuffer, s: &crate::Img, d: &crate::Img, r: vk::ImageCopy) {
         if s.depth == d.depth {
-            unsafe { self.vk.cmd_copy_image(cb, s.image, vk::ImageLayout::GENERAL, d.image, vk::ImageLayout::GENERAL, &[r]) };
+            let plan = crate::optlayout::CopyLayouts::plan(s.image, s.opt_layout, d.image, d.opt_layout);
+            unsafe {
+                if !plan.pre_barriers().is_empty() {
+                    self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(plan.pre_barriers()));
+                }
+                self.vk.cmd_copy_image(cb, s.image, plan.src_layout, d.image, plan.dst_layout, &[r]);
+                if !plan.post_barriers().is_empty() {
+                    self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(plan.post_barriers()));
+                }
+            };
             return;
         }
         match ds_colour_pair(s.fmt, r.src_subresource.aspect_mask, s.bpp, d.fmt, r.dst_subresource.aspect_mask, d.bpp) {
-            Ok(bytes) => self.ds_colour_copy(cb, s.image, d.image, r, bytes),
+            Ok(bytes) => self.ds_colour_copy(cb, s.image, s.opt_layout, d.image, d.opt_layout, r, bytes),
             Err(e) => self.note("depth-colour copy of unequal texels (not copied)", || e),
         }
     }
@@ -115,7 +124,8 @@ impl VulkanBackend {
     /// through a buffer, in each image's own texel layout (vkd3d-proton copies these with
     /// maintenance8, which ash 0.38 does not have; its meta fallback renders them). The buffer is
     /// freed once the list's batch is done (as a twin's, `inflight_temps`).
-    pub(crate) fn ds_colour_copy(&mut self, cb: vk::CommandBuffer, src: vk::Image, dst: vk::Image, region: vk::ImageCopy, bytes: u32) {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ds_colour_copy(&mut self, cb: vk::CommandBuffer, src: vk::Image, src_opt: bool, dst: vk::Image, dst_opt: bool, region: vk::ImageCopy, bytes: u32) {
         let e = region.extent;
         let size = (u64::from(e.width) * u64::from(e.height) * u64::from(e.depth.max(1)) * u64::from(bytes)).max(16);
         let Ok(buf) = self.d.buffer(size, vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST, false) else {
@@ -124,11 +134,18 @@ impl VulkanBackend {
         };
         let to_buf = vk::BufferImageCopy::default().image_subresource(region.src_subresource).image_offset(region.src_offset).image_extent(e);
         let from_buf = vk::BufferImageCopy::default().image_subresource(region.dst_subresource).image_offset(region.dst_offset).image_extent(e);
+        let plan = crate::optlayout::CopyLayouts::plan(src, src_opt, dst, dst_opt);
         unsafe {
-            self.vk.cmd_copy_image_to_buffer(cb, src, vk::ImageLayout::GENERAL, buf.buf, &[to_buf]);
+            if !plan.pre_barriers().is_empty() {
+                self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(plan.pre_barriers()));
+            }
+            self.vk.cmd_copy_image_to_buffer(cb, src, plan.src_layout, buf.buf, &[to_buf]);
             let m = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ);
             self.vk.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[m], &[], &[]);
-            self.vk.cmd_copy_buffer_to_image(cb, buf.buf, dst, vk::ImageLayout::GENERAL, &[from_buf]);
+            self.vk.cmd_copy_buffer_to_image(cb, buf.buf, dst, plan.dst_layout, &[from_buf]);
+            if !plan.post_barriers().is_empty() {
+                self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(plan.post_barriers()));
+            }
         }
         self.note("depth-colour copy through a buffer", || format!("{:?} -> {:?} {}x{}x{}", region.src_subresource.aspect_mask, region.dst_subresource.aspect_mask, e.width, e.height, e.depth));
         self.sync.inflight_temps.push((self.sync.serial + 1, vec![buf]));

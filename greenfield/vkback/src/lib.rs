@@ -97,6 +97,8 @@ pub mod notes;
 pub mod landing;
 mod pipewait;
 mod imgmake;
+pub(crate) mod optlayout;
+mod optdemote;
 mod vrsatt;
 mod pins;
 mod imgpool;
@@ -157,6 +159,8 @@ struct FillWork {
     partial: bool,
     /// True for sampled textures (`desc.flags & 7 == 0`) created with async queue sharing.
     sampled: bool,
+    /// True when the destination image uses canonical optimal layouts (`#313`).
+    opt_layout: bool,
 }
 
 /// `tex_keys` hash of a texture the GPU fills from title memory (refreshed without a CPU read).
@@ -211,6 +215,12 @@ pub(crate) struct Img {
     /// True when created with `VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT` for direct host copies
     /// (`#224`); always false for GPU-written targets, depth images, and `umem`-filled textures.
     pub(crate) host_transfer: bool,
+    /// True under `VKB_OPT_LAYOUT=1|2|3` for eligible color render targets whose canonical resting
+    /// layout is `VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL` (`#313`, obligation O79). Mode 2 images
+    /// may carry `ALLOW_UNORDERED_ACCESS`; their first real UAV bind/clear flips this to `false`
+    /// one-way and transitions them to `VK_IMAGE_LAYOUT_GENERAL` (`optdemote.rs`). Mode 3 keeps it
+    /// `true` for life and moves the image per D3D12 barrier instead (`optlayout::uav_transition`).
+    pub(crate) opt_layout: bool,
 }
 
 impl Img {

@@ -262,6 +262,9 @@ struct BackendSnap<'a> {
     signatures: &'a HashMap<u64, IndirectKind>,
     buffers: &'a HashMap<u64, (u64, u64)>,
     images: &'a HashMap<u64, crate::Img>,
+    /// `mode == 3` (`#313` Phase 3): active optimal-layout resources for stateless D3D12 UAV barrier
+    /// transitions, keyed by resource id. Empty unless `optlayout::mode() == 3`.
+    opt_images: &'a HashMap<u64, crate::optlayout::OptImg>,
     tm: Option<&'a crate::tmem::TitleMemory>,
     /// Opt-in stable-SRV mirror (#312): copies into title memory also refresh its slices.
     srv_shadow: Option<&'a crate::srvshadow::SrvShadowCache>,
@@ -901,7 +904,13 @@ impl Live {
                         }
                         rt_fmts[i] = target_fmt(&self.be.res.images, &tr);
                         rts[i] = tr;
-                        rt_views[i] = Some(ResolvedAtt { view, ext, layers, has_stencil: false });
+                        let (image, opt_layout) = self
+                            .be
+                            .res
+                            .images
+                            .get(&tr.resource)
+                            .map_or((vk::Image::null(), false), |im| (im.image, im.opt_layout));
+                        rt_views[i] = Some(ResolvedAtt { view, image, opt_layout, ext, layers, has_stencil: false });
                     }
                     let mut depth_fmt = vk::Format::UNDEFINED;
                     let depth = match wt.depth {
@@ -915,7 +924,8 @@ impl Live {
                             let ro = tr.desc.map_or((false, false), |w| viewdesc::dsv_read_only(&w));
                             self.be.depth_written(tr.resource, [!ro.0, !ro.1]);
                             depth_fmt = target_fmt(&self.be.res.images, &tr);
-                            Some((tr, ResolvedAtt { view, ext, layers, has_stencil }))
+                            let image = self.be.res.images.get(&tr.resource).map_or(vk::Image::null(), |im| im.image);
+                            Some((tr, ResolvedAtt { view, image, opt_layout: false, ext, layers, has_stencil }))
                         }
                         None => None,
                     };
@@ -954,8 +964,11 @@ impl Live {
                     }
                     let att = if has_rects {
                         let (view, ext, layers) = self.be.attach_view(&tr).ok()?;
-                        let has_stencil = is_dsv && self.be.res.images.get(&tr.resource).is_some_and(|im| fmt::has_stencil(im.fmt));
-                        Some(ResolvedAtt { view, ext, layers, has_stencil })
+                        let (image, opt_layout, has_stencil) = self.be.res.images.get(&tr.resource).map_or(
+                            (vk::Image::null(), false, false),
+                            |im| (im.image, !is_dsv && im.opt_layout, is_dsv && fmt::has_stencil(im.fmt)),
+                        );
+                        Some(ResolvedAtt { view, image, opt_layout, ext, layers, has_stencil })
                     } else {
                         None
                     };
@@ -1055,6 +1068,7 @@ impl Live {
                                 call_idx: cidx,
                                 src_buf: loc.buffer,
                                 dst_img: img.image,
+                                dst_opt: img.opt_layout,
                                 region,
                             });
                         }
@@ -1077,7 +1091,9 @@ impl Live {
                             slabs.tex_copies.push(PreparedTexCopy::ImgToImg {
                                 call_idx: cidx,
                                 src_img: s.image,
+                                src_opt: s.opt_layout,
                                 dst_img: d.image,
+                                dst_opt: d.opt_layout,
                                 region,
                             });
                         }
@@ -1118,6 +1134,16 @@ impl Live {
                 }
                 _ => {}
             }
+        }
+
+        // INVARIANT (#313): a UAV clear planned above may have asked to demote a Phase 2
+        // optimal-layout image. The one-way `SHADER_READ_ONLY_OPTIMAL -> GENERAL` barrier must be
+        // recorded in Execute order (after earlier lists, before later ones), which the setup
+        // stream cannot provide, so replay this list serially: `run_list_inner` re-plans the clear
+        // with an open command buffer and `demote_opt_layout_on_uav` emits the barrier there.
+        if std::mem::take(&mut self.be.sync.opt_demote_deferred) {
+            self.be.pf_count("execpar: fallback: opt_layout demotion (count only)");
+            return None;
         }
 
         let scratch_base = self.be.pipes.scratch_next;

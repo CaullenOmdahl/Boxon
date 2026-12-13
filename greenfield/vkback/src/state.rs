@@ -46,6 +46,10 @@ pub struct DescriptorState {
     /// Monotonic invalidation epoch bumped on image/view/target/`held_from`/`partial_min_lod` changes (`#197`).
     pub(crate) tex_epoch: u64,
     pub(crate) img_blobs: HashMap<(u32, u64), Blob>,
+    /// Slot index -> raw `VkImageView` last written as that slot's sampled (binding 0) image
+    /// descriptor. Kept only for `opt_layout` images so `optdemote.rs` can rewrite a shown SRV in
+    /// `GENERAL` immediately when its image demotes (`#313`).
+    pub(crate) slot_view: HashMap<u32, u64>,
     /// Helper-thread descriptor staging queue (`descjob`).
     pub(crate) aside: std::cell::RefCell<descjob::Aside>,
     pub(crate) heaps: HashMap<u64, Heap>,
@@ -102,6 +106,22 @@ pub struct ResidencyState {
     pub(crate) views_of: HashMap<vk::Image, Vec<ViewKey>>,
     pub(crate) attach_cache: HashMap<(ViewKey, u32), vk::ImageView>,
     pub(crate) attach_of: HashMap<vk::Image, Vec<(ViewKey, u32)>>,
+    /// Active `VkImage` handles created with `opt_layout = true` (`#313`, `VKB_OPT_LAYOUT=1|2|3`).
+    /// Images leave this set only when `demote_opt_layout_on_uav` demotes them one-way (`mode 2`).
+    pub(crate) opt_layout_images: HashSet<vk::Image>,
+    /// Raw `VkImageView` handles belonging to `opt_layout_images` (`#313`; cleaned in `take_views`
+    /// and on demotion).
+    pub(crate) opt_layout_views: HashSet<u64>,
+    /// `mode == 3` (`#313` Phase 3) transition snapshot: every active `opt_layout` resource keyed by
+    /// its D3D12 resource id, with the `VkImage` geometry a barrier's `D3D12_BARRIER_SUBRESOURCE_RANGE`
+    /// needs. Empty unless `optlayout::mode() == 3`; an entry is dropped in
+    /// `placed::retire_image` / `destroy_object`. Snapshotted into `BackendSnap::opt_images`.
+    pub(crate) opt_images: HashMap<u64, crate::optlayout::OptImg>,
+    /// Cumulative images ever created with `opt_layout = true` (`#313` telemetry `eligible`).
+    pub opt_layout_eligible: u64,
+    /// Cumulative one-way demotions to `GENERAL` on a real UAV bind/clear (`#313` telemetry
+    /// `demoted_on_uav`).
+    pub opt_layout_demoted_uav: u64,
     pub(crate) nulls: HashMap<(u32, bool), (Img, vk::ImageView)>,
     pub(crate) target_bytes: std::cell::Cell<(Option<std::time::Instant>, u64, u64)>,
     pub(crate) buffers: HashMap<u64, (u64, u64)>,
@@ -150,6 +170,15 @@ pub struct ResidencyState {
     pub(crate) fill_clock: fillgpu::FillClock,
 }
 
+/// Open dynamic-rendering pass state on the serial path (`SyncState::pass_open`).
+pub(crate) type OpenPass = (
+    Vec<TargetRef>,
+    Option<TargetRef>,
+    vk::Extent2D,
+    crate::dev::vrs::PassVrs,
+    crate::optlayout::PassOptImgs,
+);
+
 /// Timeline serials, command-buffer/setup queues, background `Submitter`, and precise-epoch
 /// barrier/clamp synchronization state owned by [`crate::VulkanBackend`] (`be.sync`).
 pub struct SyncState {
@@ -197,7 +226,14 @@ pub struct SyncState {
     pub(crate) pro_root_uavs: Vec<u64>,
     pub(crate) since: (vk::PipelineStageFlags2, vk::AccessFlags2),
     pub(crate) body_ops: u32,
-    pub(crate) pass_open: Option<(Vec<TargetRef>, Option<TargetRef>, vk::Extent2D, crate::dev::vrs::PassVrs)>,
+    pub(crate) pass_open: Option<OpenPass>,
+    /// True while `execpar` Stage 1 plans lists (`prepare_list_spec`) before any tape is recorded.
+    /// `optdemote.rs` defers a Phase 2 demotion requested here to a serial list replay so the
+    /// one-way `SHADER_READ_ONLY_OPTIMAL -> GENERAL` barrier lands in Execute order (`#313`).
+    pub(crate) stage1_preparing: bool,
+    /// Set when Stage 1 planned a UAV clear that needs a one-way demotion; cleared by the Stage 1
+    /// caller, which then replays that list serially (`#313`).
+    pub(crate) opt_demote_deferred: bool,
     pub(crate) bound: (vk::CommandBuffer, [vk::Pipeline; 2], [vk::PipelineLayout; 2]),
     /// Whether `Op::BindDescriptors` (descriptor buffer addresses + sets 0 & 1 offsets) has been
     /// emitted for each bind point (0 graphics, 1 compute) in `bound.0`.

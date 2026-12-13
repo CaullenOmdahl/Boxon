@@ -19,6 +19,13 @@ pub(crate) fn linear_in_place_allowed(uav: bool, is_device_local: bool) -> bool 
 
 impl VulkanBackend {
     pub(crate) fn make_image(&mut self, desc: &ResourceDesc, id: u64, key: Option<frame::texture::TexKey>) -> Result<Img, String> {
+        self.make_image_with_init(desc, id, key, false)
+    }
+
+    /// Creates a `VkImage` and queues its setup transition and initial clear, keeping resources
+    /// created in `UNORDERED_ACCESS` (`initial_uav == true` under `VKB_OPT_LAYOUT=3`) in
+    /// `VK_IMAGE_LAYOUT_GENERAL` on setup ahead of their first UAV write/exit barrier (`#313`).
+    pub(crate) fn make_image_with_init(&mut self, desc: &ResourceDesc, id: u64, key: Option<frame::texture::TexKey>, initial_uav: bool) -> Result<Img, String> {
         // Past the VRAM line, a texture filled from title memory goes to GTT (`texture_place`, srclife.rs); taken here
         // so no other image takes it.
         let gtt_wanted = std::mem::take(&mut self.res.life.next_in_gtt);
@@ -91,6 +98,23 @@ impl VulkanBackend {
             && !is_depth
             && !in_umem
             && self.d.format_host_image_transfer(fmt);
+        let is_placed_no_obj = matches!(key, Some(frame::texture::TexKey::Placed { .. }));
+        let opt_mode = crate::optlayout::mode();
+        // INVARIANT (#313): Placed UAV+RT textures without an `ID3D12Resource` handle cannot be
+        // named by `D3D12_TEXTURE_BARRIER` / `ResBarrier::Transition`, so clamp to mode `<= 1`
+        // (keeping UAV-capable placed targets in `VK_IMAGE_LAYOUT_GENERAL`).
+        let eff_opt_mode = if is_placed_no_obj && (desc.flags & 4) != 0 {
+            opt_mode.min(1)
+        } else {
+            opt_mode
+        };
+        // INVARIANT (#313): Under VKB_OPT_LAYOUT=1|2|3, eligible color render targets narrow
+        // MUTABLE_FORMAT (including B8G8R8A8/X8_TYPELESS via a 2-format sRGB/UNORM list) and rest
+        // in SHADER_READ_ONLY_OPTIMAL; modes 2 and 3 also admit ALLOW_RT|ALLOW_UAV targets (mode 2
+        // demotes them one-way on the first real UAV bind/clear, mode 3 keeps them and moves them per
+        // D3D12 barrier; `optdemote.rs`, `optlayout.rs`).
+        // VKB_OPT_LAYOUT=0 keeps 100% GENERAL behavior.
+        let opt_layout = crate::optlayout::eligible_with_mode(eff_opt_mode, desc, is_depth, props);
         let (usage, flags, fmt_pair) = image_usage_and_flags(
             desc,
             fmt,
@@ -102,6 +126,7 @@ impl VulkanBackend {
             props,
             extended,
             host_transfer,
+            eff_opt_mode,
         );
         // INVARIANT (#214): the shading-rate attachment usage of an `R8_UINT` UAV texture (`dev::vrs::image_eligible`),
         // here and in the pre-creation key below, so `VulkanBackend::vrs_attachment` can always make its view.
@@ -173,8 +198,8 @@ impl VulkanBackend {
                 }
                 // INVARIANT (#195): preserve O5 timeline gating without vkWaitSemaphores.
                 self.res.arena.made(image, self.sync.last_draw_serial);
-                self.res.texw.queue_img_barrier(image, range);
-                let img = Img { image, mem: vk::DeviceMemory::null(), desc: *desc, fmt, bpp, layers, mips, depth: false, base, host_transfer };
+                self.res.texw.queue_img_barrier(image, range, false);
+                let img = Img { image, mem: vk::DeviceMemory::null(), desc: *desc, fmt, bpp, layers, mips, depth: false, base, host_transfer, opt_layout: false };
                 let t_up = crate::tick::Tick::now();
                 if let Err(e) = self.upload(id, &img, key) {
                     unsafe { self.d.dev.destroy_image(image, None); }
@@ -185,7 +210,7 @@ impl VulkanBackend {
                 }
                 self.pf("img:  upload (provider, fill prepare, record)", t_up);
                 if !self.tex_filled(id) {
-                    self.res.texw.queue_img_clear(image, range, false);
+                    self.res.texw.queue_img_clear(image, range, false, false);
                 }
                 self.res.img_pool.track_live(image, hit_key);
                 return Ok(img);
@@ -293,30 +318,54 @@ impl VulkanBackend {
             let clear_depth = vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 };
             // Live: the clear only for images no fill covers (a filled texture is all overwritten).
             let live = self.live;
+            if opt_layout {
+                self.res.opt_layout_images.insert(image);
+                self.res.opt_layout_eligible += 1;
+                // INVARIANT (#313): Phase 3 keeps every eligible non-placed-UAV image optimal for
+                // its whole life, so record its creation geometry under its D3D12 resource id for
+                // the stateless serial/worker barrier transitions (`optlayout::d3d_subresource_range`).
+                if !is_placed_no_obj && id != 0 && eff_opt_mode == 3 {
+                    self.res.opt_images.insert(id, crate::optlayout::OptImg { image, mips, layers });
+                }
+            }
+            // INVARIANT (#313): Resources created with `InitialLayout/State == UNORDERED_ACCESS`
+            // start in `VK_IMAGE_LAYOUT_GENERAL` on the setup stream ahead of their first UAV
+            // write/exit barrier, while still keeping `opt_layout = true` and `res.opt_images`.
+            let init_opt = opt_layout && !(initial_uav && eff_opt_mode == 3);
             if live || host_transfer {
-                self.res.texw.queue_img_barrier(image, range);
+                self.res.texw.queue_img_barrier(image, range, init_opt);
             } else {
                 self.record_setup(crate::gpuprof::SETUP_OTHER, |d, cb| {
-                    let b = img_init_barrier(image, range);
-                    let dep = vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&b));
-                    d.dev.cmd_pipeline_barrier2(cb, &dep);
-                    if is_depth {
-                        d.dev.cmd_clear_depth_stencil_image(cb, image, vk::ImageLayout::GENERAL, &clear_depth, &[range]);
+                    if init_opt {
+                        let to_dst = crate::optlayout::to_transfer_dst(image, true);
+                        let dep = vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_dst));
+                        d.dev.cmd_pipeline_barrier2(cb, &dep);
+                        d.dev.cmd_clear_color_image(cb, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &clear_color, &[range]);
+                        let to_rest = crate::optlayout::from_transfer_dst(image);
+                        let dep = vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_rest));
+                        d.dev.cmd_pipeline_barrier2(cb, &dep);
                     } else {
-                        d.dev.cmd_clear_color_image(cb, image, vk::ImageLayout::GENERAL, &clear_color, &[range]);
+                        let b = img_init_barrier(image, range, false);
+                        let dep = vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&b));
+                        d.dev.cmd_pipeline_barrier2(cb, &dep);
+                        if is_depth {
+                            d.dev.cmd_clear_depth_stencil_image(cb, image, vk::ImageLayout::GENERAL, &clear_depth, &[range]);
+                        } else {
+                            d.dev.cmd_clear_color_image(cb, image, vk::ImageLayout::GENERAL, &clear_color, &[range]);
+                        }
                     }
                 })?;
             }
             let _ = aspect;
-            let img = Img { image, mem, desc: *desc, fmt, bpp, layers, mips, depth: is_depth, base, host_transfer };
+            let img = Img { image, mem, desc: *desc, fmt, bpp, layers, mips, depth: is_depth, base, host_transfer, opt_layout };
             let t0 = crate::tick::Tick::now();
             self.upload(id, &img, key)?;
             self.pf("img:  upload (provider, fill prepare, record)", t0);
             if live && !self.tex_filled(id) {
-                self.res.texw.queue_img_clear(image, range, is_depth);
+                self.res.texw.queue_img_clear(image, range, is_depth, init_opt);
             } else if !live && host_transfer && self.res.texw.cancel_img_barrier(image) {
                 self.record_setup(crate::gpuprof::SETUP_OTHER, |d, cb| {
-                    let b = img_init_barrier(image, range);
+                    let b = img_init_barrier(image, range, false);
                     let dep = vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&b));
                     d.dev.cmd_pipeline_barrier2(cb, &dep);
                     if is_depth {
@@ -380,6 +429,7 @@ impl VulkanBackend {
             props,
             extended,
             false,
+            0,
         );
         let usage = usage | crate::dev::vrs::usage_for(&desc, fmt, &self.d.vrs);
         let (_, async_len) = self.d.async_families_buf();
@@ -420,14 +470,40 @@ impl VulkanBackend {
         }
     }
 
-    /// Emits one batched `UNDEFINED -> GENERAL` `cmd_pipeline_barrier2` for all pending setup
-    /// images, followed by any pending whole-image zero clears.
+    /// Emits one batched `UNDEFINED -> resting_layout` `cmd_pipeline_barrier2` for all pending
+    /// setup images, followed by any pending whole-image zero clears (transitioning `opt_layout`
+    /// images through `TRANSFER_DST_OPTIMAL` and back to `SHADER_READ_ONLY_OPTIMAL`, `#313`).
     pub(crate) fn flush_pending_img_barriers(&mut self) -> Result<(), String> {
         let (pending, clears) = self.res.texw.take_pending_img_setup();
         if pending.is_empty() && clears.is_empty() {
             return Ok(());
         }
-        let barriers: Vec<vk::ImageMemoryBarrier2<'_>> = pending.into_iter().map(|(image, range)| img_init_barrier(image, range)).collect();
+        let mut opt_clear_imgs: HashSet<vk::Image> = HashSet::new();
+        for &(image, _, _, opt_layout) in &clears {
+            if opt_layout {
+                opt_clear_imgs.insert(image);
+            }
+        }
+        let mut opt_in_pending: HashSet<vk::Image> = HashSet::new();
+        let mut barriers: Vec<vk::ImageMemoryBarrier2<'_>> = Vec::with_capacity(pending.len() + opt_clear_imgs.len());
+        for (image, range, opt_layout) in pending {
+            if opt_layout && opt_clear_imgs.contains(&image) {
+                opt_in_pending.insert(image);
+                barriers.push(crate::optlayout::to_transfer_dst(image, true));
+            } else {
+                barriers.push(img_init_barrier(image, range, opt_layout));
+            }
+        }
+        for &(image, _, _, opt_layout) in &clears {
+            if opt_layout && !opt_in_pending.contains(&image) {
+                barriers.push(crate::optlayout::to_transfer_dst(image, false));
+            }
+        }
+        let post_clears: Vec<vk::ImageMemoryBarrier2<'_>> = clears
+            .iter()
+            .filter(|&&(_, _, _, opt_layout)| opt_layout)
+            .map(|&(image, _, _, _)| crate::optlayout::from_transfer_dst(image))
+            .collect();
         let clear_color = vk::ClearColorValue::default();
         let clear_depth = vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 };
         self.record_setup(crate::gpuprof::SETUP_OTHER, |d, cb| unsafe {
@@ -435,12 +511,22 @@ impl VulkanBackend {
                 let dep = vk::DependencyInfo::default().image_memory_barriers(&barriers);
                 d.dev.cmd_pipeline_barrier2(cb, &dep);
             }
-            for (image, range, is_depth) in clears {
+            for (image, range, is_depth, opt_layout) in clears {
                 if is_depth {
                     d.dev.cmd_clear_depth_stencil_image(cb, image, vk::ImageLayout::GENERAL, &clear_depth, &[range]);
                 } else {
-                    d.dev.cmd_clear_color_image(cb, image, vk::ImageLayout::GENERAL, &clear_color, &[range]);
+                    d.dev.cmd_clear_color_image(
+                        cb,
+                        image,
+                        crate::optlayout::transfer_dst_layout(opt_layout),
+                        &clear_color,
+                        &[range],
+                    );
                 }
+            }
+            if !post_clears.is_empty() {
+                let dep = vk::DependencyInfo::default().image_memory_barriers(&post_clears);
+                d.dev.cmd_pipeline_barrier2(cb, &dep);
             }
         })
     }
@@ -527,7 +613,7 @@ impl VulkanBackend {
             // without sparse `Window` indirection; keep hard-pinned until `retire()`/`Drop` destroys `image`.
             self.res.pins.pin_linear_image(image, address, req.size);
             // The memory is umem's: never freed with the image (a null memory frees nothing).
-            Ok(Some(Img { image, mem: vk::DeviceMemory::null(), desc: *desc, fmt, bpp, layers: 1, mips: 1, depth: false, base: 0, host_transfer: false }))
+            Ok(Some(Img { image, mem: vk::DeviceMemory::null(), desc: *desc, fmt, bpp, layers: 1, mips: 1, depth: false, base: 0, host_transfer: false, opt_layout: false }))
         }
     }
 
@@ -775,7 +861,7 @@ impl VulkanBackend {
 }
 
 /// Derives D3D12-accurate `VkImageUsageFlags`, `VkImageCreateFlags`, and optional
-/// `_UNORM <-> _SRGB` `VkImageFormatListCreateInfo` pair (#196).
+/// `_UNORM <-> _SRGB` `VkImageFormatListCreateInfo` pair (#196, #313).
 ///
 /// INVARIANT (#196): Gate `VK_IMAGE_USAGE_STORAGE_BIT` on `D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS`
 /// (`desc.flags & 4 != 0`) and `VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT` on
@@ -783,6 +869,15 @@ impl VulkanBackend {
 /// depth targets (`is_depth`) and single-format non-typeless non-UAV color render targets, and supply
 /// a 2-format `[fmt, twin]` format list on `_UNORM`/`_SRGB` non-typeless non-UAV color render targets
 /// so Mesa RADV does not disable DCC (`radv_disable_dcc_stores` / unrestricted mutable format).
+///
+/// INVARIANT (#313): `STORAGE` stays enabled for every `ALLOW_UNORDERED_ACCESS` image whose format
+/// (or `EXTENDED_USAGE` linear twin) supports it, so Phase 2's one-way demotion to
+/// `VK_IMAGE_LAYOUT_GENERAL` can create the storage view without recreating the `VkImage`. Under
+/// `opt_mode == 2`, `ALLOW_RENDER_TARGET | ALLOW_UNORDERED_ACCESS` targets take the same narrowing:
+/// a single-format RT (no `_UNORM`/`_SRGB` twin, e.g. `R16G16B16A16_SFLOAT`, `B10G11R11_UFLOAT`,
+/// `A2B10G10R10_UNORM`, `R8G8_UNORM`, `R32_UINT`) omits `MUTABLE_FORMAT` entirely (DCC-safe even
+/// with `STORAGE` usage), and a twin-bearing RT keeps the 2-format list. Other images keep
+/// unrestricted `MUTABLE_FORMAT`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn image_usage_and_flags(
     desc: &ResourceDesc,
@@ -795,6 +890,7 @@ pub(crate) fn image_usage_and_flags(
     props: vk::FormatFeatureFlags,
     extended: bool,
     host_transfer: bool,
+    opt_mode: u8,
 ) -> (vk::ImageUsageFlags, vk::ImageCreateFlags, Option<[vk::Format; 2]>) {
     let mut usage = vk::ImageUsageFlags::SAMPLED
         | vk::ImageUsageFlags::TRANSFER_SRC
@@ -805,6 +901,8 @@ pub(crate) fn image_usage_and_flags(
     if host_transfer && (desc.flags & 7) == 0 && !is_depth {
         usage |= vk::ImageUsageFlags::HOST_TRANSFER_EXT;
     }
+    // INVARIANT (#313): keep STORAGE for every UAV-capable image the format can store to (directly
+    // or through `EXTENDED_USAGE`), so a Phase 2 demotion never has to recreate the image.
     if allow_uav && (props.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) || extended) {
         usage |= vk::ImageUsageFlags::STORAGE;
     }
@@ -814,9 +912,19 @@ pub(crate) fn image_usage_and_flags(
         usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
     }
     let mut fmt_pair = None;
+    // INVARIANT (#313): Under VKB_OPT_LAYOUT=1|2|3, also narrow B8G8R8A8_TYPELESS (90) and
+    // B8G8R8X8_TYPELESS (92) color render targets to their exact 2-format [UNORM, SRGB]
+    // VkImageFormatListCreateInfo pair so RADV keeps DCC enabled. Modes 2 and 3 extend the same
+    // narrowing to ALLOW_RENDER_TARGET | ALLOW_UNORDERED_ACCESS targets.
+    let narrow_mutable = allow_rt
+        && (desc.flags & 0x20) == 0
+        && !crate::texback::wanted(desc)
+        && (opt_mode >= 2 || !allow_uav)
+        && (!fmt::is_typeless_dxgi(desc.format)
+            || (opt_mode > 0 && crate::optlayout::is_srgb_pair_typeless_dxgi(desc.format)));
     let mut flags = if is_depth {
         vk::ImageCreateFlags::empty()
-    } else if allow_rt && !allow_uav && !fmt::is_typeless_dxgi(desc.format) {
+    } else if narrow_mutable {
         if let Some(twin) = fmt::linear_of(fmt).or_else(|| fmt::srgb_of(fmt)) {
             fmt_pair = Some([fmt, twin]);
             vk::ImageCreateFlags::MUTABLE_FORMAT
@@ -838,15 +946,8 @@ pub(crate) fn image_usage_and_flags(
     (usage, flags, fmt_pair)
 }
 
-fn img_init_barrier(image: vk::Image, range: vk::ImageSubresourceRange) -> vk::ImageMemoryBarrier2<'static> {
-    vk::ImageMemoryBarrier2::default()
-        .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
-        .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER | vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::ALL_GRAPHICS)
-        .dst_access_mask(vk::AccessFlags2::MEMORY_WRITE)
-        .old_layout(vk::ImageLayout::UNDEFINED)
-        .new_layout(vk::ImageLayout::GENERAL)
-        .image(image)
-        .subresource_range(range)
+fn img_init_barrier(image: vk::Image, range: vk::ImageSubresourceRange, opt_layout: bool) -> vk::ImageMemoryBarrier2<'static> {
+    crate::optlayout::init_barrier(image, range, opt_layout)
 }
 
 #[inline]
@@ -920,38 +1021,21 @@ mod tests {
             layout: 0,
             flags,
         };
+        let call = |desc: &ResourceDesc, fmt: vk::Format, is_depth: bool, host_transfer: bool, opt_mode: u8| {
+            super::image_usage_and_flags(desc, fmt, is_depth, vk::ImageType::TYPE_2D, 1920, 1080, 1, all_feats, false, host_transfer, opt_mode)
+        };
+
         // Streamed texture (flags == 0): neither STORAGE nor COLOR_ATTACHMENT.
-        let (u_tex, f_tex, p_tex) = super::image_usage_and_flags(
-            &mk_desc(28, 0),
-            vk::Format::R8G8B8A8_UNORM,
-            false,
-            vk::ImageType::TYPE_2D,
-            1920,
-            1080,
-            1,
-            all_feats,
-            false,
-            true,
-        );
+        let (u_tex, f_tex, p_tex) = call(&mk_desc(28, 0), vk::Format::R8G8B8A8_UNORM, false, true, 0);
         assert!(u_tex.contains(vk::ImageUsageFlags::HOST_TRANSFER_EXT));
         assert!(!u_tex.contains(vk::ImageUsageFlags::STORAGE));
         assert!(!u_tex.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT));
         assert!(f_tex.contains(vk::ImageCreateFlags::MUTABLE_FORMAT));
         assert!(p_tex.is_none());
 
-        // Typed HDR color RT without UAV (format 10 = R16G16B16A16_FLOAT, flags == 1): COLOR_ATTACHMENT only, no MUTABLE_FORMAT.
-        let (u_hdr, f_hdr, p_hdr) = super::image_usage_and_flags(
-            &mk_desc(10, 1),
-            vk::Format::R16G16B16A16_SFLOAT,
-            false,
-            vk::ImageType::TYPE_2D,
-            1920,
-            1080,
-            1,
-            all_feats,
-            false,
-            true,
-        );
+        // Typed HDR color RT without UAV (format 10 = R16G16B16A16_FLOAT, flags == 1): COLOR_ATTACHMENT only,
+        // no MUTABLE_FORMAT (no `_UNORM`/`_SRGB` twin).
+        let (u_hdr, f_hdr, p_hdr) = call(&mk_desc(10, 1), vk::Format::R16G16B16A16_SFLOAT, false, true, 0);
         assert!(!u_hdr.contains(vk::ImageUsageFlags::HOST_TRANSFER_EXT));
         assert!(u_hdr.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT));
         assert!(!u_hdr.contains(vk::ImageUsageFlags::STORAGE));
@@ -959,40 +1043,90 @@ mod tests {
         assert!(p_hdr.is_none());
 
         // Typed UNORM color RT without UAV (format 28 = R8G8B8A8_UNORM, flags == 1): 2-format DCC list.
-        let (u_rt8, f_rt8, p_rt8) = super::image_usage_and_flags(
-            &mk_desc(28, 1),
-            vk::Format::R8G8B8A8_UNORM,
-            false,
-            vk::ImageType::TYPE_2D,
-            1920,
-            1080,
-            1,
-            all_feats,
-            false,
-            false,
-        );
+        let (u_rt8, f_rt8, p_rt8) = call(&mk_desc(28, 1), vk::Format::R8G8B8A8_UNORM, false, false, 0);
         assert!(u_rt8.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT));
         assert!(!u_rt8.contains(vk::ImageUsageFlags::STORAGE));
         assert!(f_rt8.contains(vk::ImageCreateFlags::MUTABLE_FORMAT));
         assert_eq!(p_rt8, Some([vk::Format::R8G8B8A8_UNORM, vk::Format::R8G8B8A8_SRGB]));
 
+        // Typeless B8G8R8A8_TYPELESS (90) non-UAV color RT: unconstrained at mode 0,
+        // 2-format [B8G8R8A8_UNORM, B8G8R8A8_SRGB] format list at mode 1 (#313).
+        let (_, f_bgra_off, p_bgra_off) = call(&mk_desc(90, 1), vk::Format::B8G8R8A8_UNORM, false, false, 0);
+        assert!(f_bgra_off.contains(vk::ImageCreateFlags::MUTABLE_FORMAT));
+        assert!(p_bgra_off.is_none());
+        let (_, f_bgra_on, p_bgra_on) = call(&mk_desc(90, 1), vk::Format::B8G8R8A8_UNORM, false, false, 1);
+        assert!(f_bgra_on.contains(vk::ImageCreateFlags::MUTABLE_FORMAT));
+        assert_eq!(p_bgra_on, Some([vk::Format::B8G8R8A8_UNORM, vk::Format::B8G8R8A8_SRGB]));
+
         // Depth target (flags == 2): DEPTH_STENCIL_ATTACHMENT, no MUTABLE_FORMAT.
-        let (u_ds, f_ds, p_ds) = super::image_usage_and_flags(
-            &mk_desc(55, 2),
-            vk::Format::D16_UNORM,
-            true,
-            vk::ImageType::TYPE_2D,
-            512,
-            512,
-            1,
-            vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT,
-            false,
-            true,
-        );
+        let (u_ds, f_ds, p_ds) = call(&mk_desc(55, 2), vk::Format::D16_UNORM, true, true, 0);
         assert!(!u_ds.contains(vk::ImageUsageFlags::HOST_TRANSFER_EXT));
         assert!(u_ds.contains(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT));
         assert!(!f_ds.contains(vk::ImageCreateFlags::MUTABLE_FORMAT));
         assert!(p_ds.is_none());
+    }
+
+    /// Phase 2 (#313): `ALLOW_RENDER_TARGET | ALLOW_UNORDERED_ACCESS` targets still keep `STORAGE`
+    /// (demotion must not need a new `VkImage`) and narrow the format list exactly like Phase 1 RTs:
+    /// a single-format RT omits `MUTABLE_FORMAT`, an sRGB/UNORM pair keeps the 2-format list.
+    #[test]
+    fn phase2_uav_render_targets_keep_storage_and_narrow_format_list() {
+        use ash::vk;
+        use frame::d3d::ResourceDesc;
+        let all_feats = vk::FormatFeatureFlags::STORAGE_IMAGE | vk::FormatFeatureFlags::COLOR_ATTACHMENT;
+        let mk_desc = |format: u32, flags: u32| ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 1920,
+            height: 1080,
+            depth_or_array: 1,
+            mips: 1,
+            format,
+            samples: 1,
+            quality: 0,
+            layout: 0,
+            flags,
+        };
+        let call = |desc: &ResourceDesc, fmt: vk::Format, opt_mode: u8| {
+            super::image_usage_and_flags(desc, fmt, false, vk::ImageType::TYPE_2D, 1920, 1080, 1, all_feats, false, false, opt_mode)
+        };
+        // Single-format RT + UAV: STORAGE stays, MUTABLE_FORMAT is dropped (DCC-safe with STORAGE).
+        for (fmt, f) in [
+            (10u32, vk::Format::R16G16B16A16_SFLOAT),
+            (26, vk::Format::B10G11R11_UFLOAT_PACK32),
+            (24, vk::Format::A2B10G10R10_UNORM_PACK32),
+            (49, vk::Format::R8G8_UNORM),
+            (42, vk::Format::R32_UINT),
+        ] {
+            let (u, flags, pair) = call(&mk_desc(fmt, 1 | 4), f, 2);
+            assert!(u.contains(vk::ImageUsageFlags::STORAGE), "format {fmt}: demotion keeps STORAGE");
+            assert!(u.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT));
+            assert!(!flags.contains(vk::ImageCreateFlags::MUTABLE_FORMAT), "format {fmt}: single-format RT is not mutable");
+            assert!(pair.is_none(), "format {fmt}: no format list");
+        }
+        // sRGB/UNORM twin RT + UAV: 2-format list + MUTABLE_FORMAT at mode 2.
+        let (u, flags, pair) = call(&mk_desc(28, 1 | 4), vk::Format::R8G8B8A8_UNORM, 2);
+        assert!(u.contains(vk::ImageUsageFlags::STORAGE));
+        assert!(flags.contains(vk::ImageCreateFlags::MUTABLE_FORMAT));
+        assert_eq!(pair, Some([vk::Format::R8G8B8A8_UNORM, vk::Format::R8G8B8A8_SRGB]));
+        // Mode 1 keeps Phase 1 behavior for UAV targets: unrestricted MUTABLE_FORMAT, no format list.
+        let (_, flags1, pair1) = call(&mk_desc(10, 1 | 4), vk::Format::R16G16B16A16_SFLOAT, 1);
+        assert!(flags1.contains(vk::ImageCreateFlags::MUTABLE_FORMAT));
+        assert!(pair1.is_none());
+        // Mode 0 is byte-identical to `main` for the same UAV target.
+        let (_, flags0, pair0) = call(&mk_desc(28, 1 | 4), vk::Format::R8G8B8A8_UNORM, 0);
+        assert!(flags0.contains(vk::ImageCreateFlags::MUTABLE_FORMAT));
+        assert!(pair0.is_none());
+        // Simultaneous-access and texback simulation maps stay unrestricted MUTABLE_FORMAT even at mode 3.
+        let (_, flags_sim, pair_sim) = call(&mk_desc(10, 1 | 4 | 0x20), vk::Format::R16G16B16A16_SFLOAT, 3);
+        assert!(flags_sim.contains(vk::ImageCreateFlags::MUTABLE_FORMAT));
+        assert!(pair_sim.is_none());
+        let mut texback_desc = mk_desc(10, 1 | 4);
+        texback_desc.width = 256;
+        texback_desc.height = 256;
+        let (_, flags_tb, pair_tb) = call(&texback_desc, vk::Format::R16G16B16A16_SFLOAT, 3);
+        assert!(flags_tb.contains(vk::ImageCreateFlags::MUTABLE_FORMAT));
+        assert!(pair_tb.is_none());
     }
 
     #[test]

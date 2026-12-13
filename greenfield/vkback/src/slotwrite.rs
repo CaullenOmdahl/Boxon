@@ -706,8 +706,14 @@ impl VulkanBackend {
                 }
                 if !srv {
                     self.desc.uav_image_slots.insert(index);
+                    // INVARIANT (#313): a real image UAV bind demotes a Phase 2 optimal-layout
+                    // target one-way to GENERAL before its storage descriptor is written.
+                    self.demote_opt_layout_on_uav(resource);
                 }
                 let blob = self.img_blob(binding, view);
+                if srv && crate::optlayout::mode() == 2 && im.is_some_and(|i| self.res.opt_layout_images.contains(&i)) {
+                    self.desc.slot_view.insert(index, vk::Handle::as_raw(view));
+                }
                 if gpu_ordered {
                     self.queue_desc_gpu_ordered(binding, index, &blob);
                 } else {
@@ -1122,6 +1128,7 @@ mod tests {
             depth: false,
             base,
             host_transfer: false,
+            opt_layout: false,
         }
     }
 

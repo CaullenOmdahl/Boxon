@@ -44,7 +44,17 @@ use win32 as platform;
 /// `PresentX` UI plane, if any, and `planes` the two planes' validated parameters (#216,
 /// `compose::PlaneDesc`; defaults without them).
 pub enum Source<'a> {
-    Title { src: vk::Image, w: u32, h: u32, fmt: vk::Format, over: Option<(vk::Image, u32, u32, vk::Format)>, planes: compose::Planes, line: Option<(&'a str, usize, usize)> },
+    Title {
+        src: vk::Image,
+        src_opt: bool,
+        w: u32,
+        h: u32,
+        fmt: vk::Format,
+        over: Option<(vk::Image, u32, u32, vk::Format)>,
+        over_opt: bool,
+        planes: compose::Planes,
+        line: Option<(&'a str, usize, usize)>,
+    },
     Overlay { text: &'a str, done: usize, total: usize },
 }
 
@@ -381,7 +391,7 @@ impl Presenter {
         let (ew, eh) = (self.extent.width, self.extent.height);
         unsafe {
             match *what {
-                Source::Title { src, w, h, fmt, over, planes, line } => {
+                Source::Title { src, src_opt, w, h, fmt, over, over_opt, planes, line } => {
                     let (ox, oy, bw, bh) = present_rect(ew, eh, w, h, ultrawide_on());
                     // The compositor model (compose.rs, #216): a shrink (with the `scale` filter),
                     // an upscaler enlargement, a UI plane, plane rectangles, or RCAS goes through the
@@ -425,15 +435,18 @@ impl Presenter {
                         pq_out: self.color_space == vk::ColorSpaceKHR::HDR10_ST2084_EXT,
                     };
                     let use_scale = frame.needs_compute(fsr_on) && scale::sampleable(d, fmt);
+                    let src_rest = crate::optlayout::resting_layout(src_opt);
+                    let over_rest = crate::optlayout::resting_layout(over_opt);
                     let filter = match (self.scale.as_mut(), use_scale) {
                         (Some(sc), true) => match sc.prepare(
                             d,
                             cb,
                             src,
                             fmt,
+                            src_rest,
                             bw as u32,
                             bh as u32,
-                            over.map(|(img, _, _, fmt)| (img, fmt)),
+                            over.map(|(img, _, _, fmt)| (img, fmt, over_rest)),
                             frame.pq_out,
                         ) {
                             Ok(()) => true,
@@ -444,11 +457,16 @@ impl Presenter {
                         },
                         _ => false,
                     };
+                    // INVARIANT (#313): Under VKB_OPT_LAYOUT=1|2|3, opt_layout scene/overlay images
+                    // rest in SHADER_READ_ONLY_OPTIMAL: compute compositor samples them directly
+                    // in SHADER_READ_ONLY_OPTIMAL, while the blit path transitions src
+                    // SHADER_READ_ONLY_OPTIMAL -> TRANSFER_SRC_OPTIMAL -> SHADER_READ_ONLY_OPTIMAL.
+                    let src_use_layout = if filter { src_rest } else { crate::optlayout::transfer_src_layout(src_opt) };
                     let src_b = vk::ImageMemoryBarrier::default()
                         .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
                         .dst_access_mask(if filter { vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ } else { vk::AccessFlags::TRANSFER_READ })
-                        .old_layout(vk::ImageLayout::GENERAL)
-                        .new_layout(vk::ImageLayout::GENERAL)
+                        .old_layout(src_rest)
+                        .new_layout(src_use_layout)
                         .image(src)
                         .subresource_range(range);
                     let mut img_barriers = [to_dst, src_b, vk::ImageMemoryBarrier::default()];
@@ -457,8 +475,8 @@ impl Presenter {
                         img_barriers[2] = vk::ImageMemoryBarrier::default()
                             .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
                             .dst_access_mask(vk::AccessFlags::SHADER_READ)
-                            .old_layout(vk::ImageLayout::GENERAL)
-                            .new_layout(vk::ImageLayout::GENERAL)
+                            .old_layout(over_rest)
+                            .new_layout(over_rest)
                             .image(oimg)
                             .subresource_range(range);
                         n_barriers = 3;
@@ -475,7 +493,7 @@ impl Presenter {
                     let (from, from_layout, from_size, filter_kind) = if filter {
                         (self.scale.as_ref().unwrap().image(), vk::ImageLayout::GENERAL, (bw, bh), vk::Filter::NEAREST)
                     } else {
-                        (src, vk::ImageLayout::GENERAL, (w as i32, h as i32), if shrink || (bw as u32, bh as u32) != (w, h) { vk::Filter::LINEAR } else { vk::Filter::NEAREST })
+                        (src, src_use_layout, (w as i32, h as i32), if shrink || (bw as u32, bh as u32) != (w, h) { vk::Filter::LINEAR } else { vk::Filter::NEAREST })
                     };
                     let blit = vk::ImageBlit::default()
                         .src_subresource(layers)
@@ -522,6 +540,10 @@ impl Presenter {
                     if let Some(h) = held.filter(|_| copy) {
                         d.dev.cmd_blit_image(cb, from, from_layout, h, vk::ImageLayout::GENERAL, &[blit], filter_kind);
                         self.held_full = true;
+                    }
+                    if !filter && src_opt {
+                        let back = crate::optlayout::from_transfer_src(src);
+                        d.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&back)));
                     }
                     if let Some(sc) = self.scale.as_mut() {
                         sc.stamp_end(cb);
@@ -769,9 +791,9 @@ impl Presenter {
 
     fn show(&mut self, d: &Dev, run: &dyn Fn(Box<dyn FnOnce() + Send>), what: Source, log: &mut dyn FnMut(&str)) -> Result<(), ShowError> {
         // The title frame's source (for a source dump); none for the overlay.
-        let (src, w, h, fmt) = match what {
-            Source::Title { src, w, h, fmt, .. } => (src, w, h, fmt),
-            Source::Overlay { .. } => (vk::Image::null(), 0, 0, vk::Format::UNDEFINED),
+        let (src, src_opt, w, h, fmt) = match what {
+            Source::Title { src, src_opt, w, h, fmt, .. } => (src, src_opt, w, h, fmt),
+            Source::Overlay { .. } => (vk::Image::null(), false, 0, 0, vk::Format::UNDEFINED),
         };
         // The last present's outcome (it ran on the submission thread since).
         let (submitted, presented) = {
@@ -918,7 +940,15 @@ impl Presenter {
                     let region = vk::BufferImageCopy::default()
                         .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
                         .image_extent(vk::Extent3D { width: w, height: h, depth: 1 });
-                    d.dev.cmd_copy_image_to_buffer(cb, src, vk::ImageLayout::GENERAL, sd.buf.buf.buf, &[region]);
+                    if src_opt {
+                        let to_src = crate::optlayout::to_transfer_src(src);
+                        d.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_src)));
+                    }
+                    d.dev.cmd_copy_image_to_buffer(cb, src, crate::optlayout::transfer_src_layout(src_opt), sd.buf.buf.buf, &[region]);
+                    if src_opt {
+                        let to_rest = crate::optlayout::from_transfer_src(src);
+                        d.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_rest)));
+                    }
                 }
                 let mut last = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
                 if let Some(b) = taken.as_ref().and_then(|t| t.buf.as_ref()) {

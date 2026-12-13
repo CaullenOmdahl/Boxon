@@ -109,7 +109,7 @@ impl crate::VulkanBackend {
             self.fail("clear of a target without image", || format!("{:#x}", t.resource));
             return;
         };
-        let (image, dim) = (img.image, img.desc.dimension);
+        let (image, dim, opt_layout) = (img.image, img.desc.dimension, img.opt_layout);
         // The view's subresources only, as ClearRenderTargetView clears them (3D: the image's
         // own layer count is 1, so the whole mip); the value as the view's format takes it.
         let sub = self.target_sub(&t);
@@ -122,13 +122,25 @@ impl crate::VulkanBackend {
         // The value as vkd3d-proton converts it for the view's format.
         let c = color_value(view_fmt, color);
         if let Some(r) = sub.as_ref().ok().and_then(|s| clip(rects, s.5))
-            && self.clear_rects(cb, &t, vk::ImageAspectFlags::COLOR, vk::ClearValue { color: c }, &r, false) {
+            && self.clear_rects(cb, &t, vk::ImageAspectFlags::COLOR, vk::ClearValue { color: c }, &r, false, false) {
                 self.sync.dirty = true;
                 self.sync_op(|| format!("clear rtv rects {:#x}", t.resource));
                 return;
             }
         let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).base_mip_level(mip).level_count(1).base_array_layer(layer).layer_count(layers);
-        unsafe { self.vk.cmd_clear_color_image(cb, image, vk::ImageLayout::GENERAL, &c, &[range]) };
+        // INVARIANT (#313): Whole-subresource clear_rtv transitions opt_layout images
+        // SHADER_READ_ONLY_OPTIMAL -> TRANSFER_DST_OPTIMAL -> SHADER_READ_ONLY_OPTIMAL.
+        unsafe {
+            if opt_layout {
+                let to_dst = crate::optlayout::to_transfer_dst(image, false);
+                self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_dst)));
+            }
+            self.vk.cmd_clear_color_image(cb, image, crate::optlayout::transfer_dst_layout(opt_layout), &c, &[range]);
+            if opt_layout {
+                let to_rest = crate::optlayout::from_transfer_dst(image);
+                self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_rest)));
+            }
+        };
         self.sync.dirty = true;
         self.sync_op(|| format!("clear rtv {:#x}", t.resource));
     }
@@ -157,7 +169,7 @@ impl crate::VulkanBackend {
         let (mip, layer, layers) = sub.as_ref().map_or((0, 0, 1), |&(_, _, m, l, n, ..)| (m, l, n));
         let c = vk::ClearDepthStencilValue { depth, stencil: u32::from(stencil) };
         if let Some(r) = sub.as_ref().ok().and_then(|s| clip(rects, s.5))
-            && self.clear_rects(cb, &t, aspect, vk::ClearValue { depth_stencil: c }, &r, stencil_fmt) {
+            && self.clear_rects(cb, &t, aspect, vk::ClearValue { depth_stencil: c }, &r, stencil_fmt, false) {
                 self.sync.dirty = true;
                 self.sync_op(|| format!("clear dsv rects {:#x}", t.resource));
                 return;
@@ -171,7 +183,13 @@ impl crate::VulkanBackend {
     /// Clears `rects` of target `t` (its view's subresource, every layer of it) with
     /// vkCmdClearAttachments in a render pass of its own, as vkd3d-proton's clears of part of an
     /// image (`d3d12_command_list_clear_attachment_inline`, command.c:3606). Whether it could.
-    pub(crate) fn clear_rects(&mut self, cb: vk::CommandBuffer, t: &frame::backend::TargetRef, aspect: vk::ImageAspectFlags, value: vk::ClearValue, rects: &[vk::Rect2D], stencil_too: bool) -> bool {
+    ///
+    /// `in_uav_layout` says the caller already put the image in `VK_IMAGE_LAYOUT_GENERAL` (a
+    /// `ClearUnorderedAccessView*` under `VKB_OPT_LAYOUT=3`, `#313`): the pass then renders in
+    /// `GENERAL` with no `SHADER_READ_ONLY_OPTIMAL` transition, leaving the image in the UAV layout
+    /// for the title's following barrier.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn clear_rects(&mut self, cb: vk::CommandBuffer, t: &frame::backend::TargetRef, aspect: vk::ImageAspectFlags, value: vk::ClearValue, rects: &[vk::Rect2D], stencil_too: bool, in_uav_layout: bool) -> bool {
         let (view, ext, layers) = match self.attach_view(t) {
             Ok(v) => v,
             Err(e) => {
@@ -186,7 +204,14 @@ impl crate::VulkanBackend {
         self.note("clear rects: part of a target cleared (vkCmdClearAttachments)", || format!("{:#x} {} rects, first {:?}, extent {}x{}", t.resource, rects.len(), rects[0], ext.width, ext.height));
         let layers = if layers == u32::MAX { 1 } else { layers.max(1) };
         self.end_pass(cb);
-        let att = vk::RenderingAttachmentInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL).load_op(vk::AttachmentLoadOp::LOAD).store_op(vk::AttachmentStoreOp::STORE);
+        let opt_img = (aspect.contains(vk::ImageAspectFlags::COLOR) && !in_uav_layout)
+            .then(|| self.res.images.get(&t.resource).filter(|i| i.opt_layout).map(|i| i.image))
+            .flatten();
+        let att = vk::RenderingAttachmentInfo::default()
+            .image_view(view)
+            .image_layout(crate::optlayout::attachment_layout(opt_img.is_some()))
+            .load_op(vk::AttachmentLoadOp::LOAD)
+            .store_op(vk::AttachmentStoreOp::STORE);
         let colors = [att];
         let mut ri = vk::RenderingInfo::default().render_area(vk::Rect2D { offset: vk::Offset2D::default(), extent: ext }).layer_count(layers);
         if aspect.contains(vk::ImageAspectFlags::COLOR) {
@@ -200,9 +225,17 @@ impl crate::VulkanBackend {
         let clear = [vk::ClearAttachment { aspect_mask: aspect, color_attachment: 0, clear_value: value }];
         let cr: Vec<vk::ClearRect> = rects.iter().map(|&rect| vk::ClearRect { rect, base_array_layer: 0, layer_count: layers }).collect();
         unsafe {
+            if let Some(image) = opt_img {
+                let to_att = crate::optlayout::to_color_attachment(image);
+                self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_att)));
+            }
             self.vk.cmd_begin_rendering(cb, &ri);
             self.vk.cmd_clear_attachments(cb, &clear, &cr);
             self.vk.cmd_end_rendering(cb);
+            if let Some(image) = opt_img {
+                let to_rest = crate::optlayout::from_color_attachment(image);
+                self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_rest)));
+            }
         }
         true
     }

@@ -22,6 +22,11 @@ impl VulkanBackend {
         clamped: bool,
         known_placed: bool,
     ) -> Option<bool> {
+        // INVARIANT (#313): a real image UAV descriptor bind demotes a Phase 2 optimal-layout
+        // target one-way to GENERAL before its storage descriptor is written.
+        if !srv {
+            self.demote_opt_layout_on_uav(resource);
+        }
         let prev_had_img = self.desc.image_slots.contains(index);
         if !self.res.arena.is_fresh(image) {
             let index = self.begin_fast_slot_with_reset(addr, Some(index), false)?;

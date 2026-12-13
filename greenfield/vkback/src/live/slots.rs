@@ -844,6 +844,11 @@ impl Live {
                     if !c.tex_img_deltas.is_empty() || !c.tex_res_deltas.is_empty() {
                         self.be.apply_fast_tex_deltas(&c.tex_img_deltas, &c.tex_res_deltas);
                     }
+                    // INVARIANT (#313): record which sampled view each optimal-layout SRV slot
+                    // shows so a mid-frame UAV demotion can rewrite it in GENERAL immediately.
+                    for &(idx, view) in &c.slot_views {
+                        self.be.desc.slot_view.insert(idx, view);
+                    }
                 }
                 fast_dur = tfp.elapsed();
             }
@@ -1459,6 +1464,7 @@ mod tests {
             depth: false,
             base: 0,
             host_transfer: false,
+            opt_layout: false,
         };
         let mut images = HashMap::default();
         images.insert(res_id, img);
@@ -2092,6 +2098,7 @@ mod tests {
             depth: false,
             base: 0,
             host_transfer: false,
+            opt_layout: false,
         };
         let mut nulls = HashMap::default();
         nulls.insert((4u32, true), (null_img, null_vk_view));
@@ -2529,6 +2536,7 @@ mod tests {
             depth: false,
             base: 0,
             host_transfer: false,
+            opt_layout: false,
         };
         let mut images = HashMap::default();
         images.insert(res_id, img);
@@ -2812,6 +2820,7 @@ mod tests {
             desc: desc_res,
             base: 0,
             host_transfer: false,
+            opt_layout: false,
         };
         let mut images = HashMap::default();
         images.insert(res_id, img);
@@ -3017,6 +3026,7 @@ mod tests {
             depth: false,
             base: 0,
             host_transfer: false,
+            opt_layout: false,
         };
         let mut images = HashMap::default();
         images.insert(tex_id, img);
@@ -3207,6 +3217,7 @@ mod tests {
             depth: false,
             base: 0,
             host_transfer: false,
+            opt_layout: false,
         });
         let mut views = HashMap::default();
         views.insert(crate::ViewKey {
@@ -3780,6 +3791,7 @@ mod tests {
             depth: false,
             base: 0,
             host_transfer: false,
+            opt_layout: false,
         });
         let mut views = HashMap::default();
         views.insert(crate::ViewKey {
@@ -3957,6 +3969,7 @@ mod tests {
             depth: false,
             base: 0,
             host_transfer: false,
+            opt_layout: false,
         });
         images.insert(res_table, crate::Img {
             image: img_table,
@@ -3969,6 +3982,7 @@ mod tests {
             depth: false,
             base: 0,
             host_transfer: false,
+            opt_layout: false,
         });
 
         // Slot 1 already shows `res_placed` / `img_placed` -> Stage C hits FastCommit op=4.
@@ -4156,7 +4170,7 @@ mod tests {
                 depth_or_array: 1, mips: 1, format: 28, samples: 1, quality: 0, layout: 0, flags: 0,
             },
             fmt: ash::vk::Format::R8G8B8A8_UNORM,
-            bpp: 4, layers: 1, mips: 1, depth: false, base: 0, host_transfer: false,
+            bpp: 4, layers: 1, mips: 1, depth: false, base: 0, host_transfer: false, opt_layout: false,
         });
         let mut views = HashMap::default();
         views.insert(crate::ViewKey {

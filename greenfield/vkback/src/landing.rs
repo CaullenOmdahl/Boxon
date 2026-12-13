@@ -80,7 +80,19 @@ impl VulkanBackend {
             if loc.remaining >= len {
                 self.shadow_gpu_written(at, len);
                 self.res.pins.pin_transient(at, len);
-                unsafe { self.vk.cmd_copy_image_to_buffer(cb, img.image, vk::ImageLayout::GENERAL, loc.buffer, &[region(loc.offset)]) };
+                let opt_layout = img.opt_layout;
+                let src_image = img.image;
+                unsafe {
+                    if opt_layout {
+                        let to_src = crate::optlayout::to_transfer_src(src_image);
+                        self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_src)));
+                    }
+                    self.vk.cmd_copy_image_to_buffer(cb, src_image, crate::optlayout::transfer_src_layout(opt_layout), loc.buffer, &[region(loc.offset)]);
+                    if opt_layout {
+                        let to_rest = crate::optlayout::from_transfer_src(src_image);
+                        self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_rest)));
+                    }
+                };
             }
             return;
         }

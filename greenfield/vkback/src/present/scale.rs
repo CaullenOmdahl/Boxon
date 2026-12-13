@@ -231,9 +231,10 @@ impl Scale {
         cb: vk::CommandBuffer,
         src: vk::Image,
         fmt: vk::Format,
+        src_layout: vk::ImageLayout,
         bw: u32,
         bh: u32,
-        over: Option<(vk::Image, vk::Format)>,
+        over: Option<(vk::Image, vk::Format, vk::ImageLayout)>,
         pq_out: bool,
     ) -> Result<(), String> {
         let ifmt = inter_format(pq_out);
@@ -308,13 +309,15 @@ impl Scale {
                 self.over_view = vk::ImageView::null();
             }
             self.src_view = d.dev.create_image_view(&view_info(src, fmt), None).map_err(|e| format!("present scale source view: {e}"))?;
-            if let Some((oimg, ofmt)) = over {
+            let mut over_layout = src_layout;
+            if let Some((oimg, ofmt, olayout)) = over {
                 self.over_view = d.dev.create_image_view(&view_info(oimg, ofmt), None).map_err(|e| format!("present scale overlay view: {e}"))?;
+                over_layout = olayout;
             }
             let over_desc_view = if self.over_view != vk::ImageView::null() { self.over_view } else { self.src_view };
-            let s = [vk::DescriptorImageInfo::default().image_view(self.src_view).image_layout(vk::ImageLayout::GENERAL)];
+            let s = [vk::DescriptorImageInfo::default().image_view(self.src_view).image_layout(src_layout)];
             let o = [vk::DescriptorImageInfo::default().image_view(self.inter.as_ref().unwrap().view).image_layout(vk::ImageLayout::GENERAL)];
-            let ov = [vk::DescriptorImageInfo::default().image_view(over_desc_view).image_layout(vk::ImageLayout::GENERAL)];
+            let ov = [vk::DescriptorImageInfo::default().image_view(over_desc_view).image_layout(over_layout)];
             let w = [
                 vk::WriteDescriptorSet::default().dst_set(self.set).dst_binding(0).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&s),
                 vk::WriteDescriptorSet::default().dst_set(self.set).dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&o),

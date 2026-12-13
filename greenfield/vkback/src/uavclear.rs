@@ -7,6 +7,12 @@
 //!   (`execworker/draw.rs::clear_uav`) to tape. Both emit the same two commands: `vkCmdClearColorImage`
 //!   / `vkCmdClearAttachments` for images and `vkCmdFillBuffer` for buffers, after `pre_op("op: copy")`
 //!   (a transfer write: a full epoch barrier before it, as for copies).
+//! - `plan_uav_clear` also runs the one-way Phase 2 demotion (`optdemote.rs`) for an
+//!   `UavPlan::Image` (`#313`): during Stage 1 it only flags `SyncState::opt_demote_deferred` so the
+//!   list replays serially and the `SHADER_READ_ONLY_OPTIMAL -> GENERAL` barrier is recorded in
+//!   Execute order; on the serial path it emits the barrier right there. Mode 3 never demotes: the
+//!   preceding D3D12 `UNORDERED_ACCESS` barrier already moved the image, so the clear records in
+//!   `GENERAL` and the image keeps its `opt_layout` status for the following barrier to restore.
 //! - Pure value conversion ([`image_value`], [`buffer_pattern`]) has no Vulkan state and is unit tested.
 //!
 //! ## Dataflow
@@ -282,7 +288,10 @@ pub(crate) fn window_summary() -> Option<String> {
 
 impl VulkanBackend {
     /// Resolves a UAV clear (counted for [`window_summary`]). May make the view's image
-    /// (`ensure_image`), never records a command.
+    /// (`ensure_image`) and, for an image clear under `VKB_OPT_LAYOUT=2`, demote the target one-way
+    /// to `GENERAL` (`demote_opt_layout_on_uav`: a setup-stream barrier, or one on the current
+    /// command buffer after `end_pass`); it never records the clear itself. Mode 3 keeps the image
+    /// `opt_layout` and relies on the title's preceding `UNORDERED_ACCESS` barrier.
     pub(crate) fn plan_uav_clear(&mut self, uav: &UavRef, values: [u32; 4], float: bool, rects: &[Rect]) -> UavPlan {
         let plan = self.plan_uav_clear_uncounted(uav, values, float, rects);
         let k = match plan {
@@ -359,6 +368,7 @@ impl VulkanBackend {
             height: (img.desc.height >> (mip + img.base)).max(1),
         };
         let Some(clipped) = crate::clear::clip(rects, extent) else {
+            self.demote_opt_layout_on_uav(id);
             return UavPlan::Image(plan);
         };
         if clipped.is_empty() {
@@ -381,6 +391,9 @@ impl VulkanBackend {
         let target = frame::backend::TargetRef { handle: 0, resource: id, desc: Some(d), depth: false };
         match self.attach_view(&target) {
             Ok((view, extent, layers)) => {
+                // INVARIANT (#313): an image UAV clear is a real UAV use, so a Phase 2
+                // optimal-layout target demotes one-way to GENERAL before the clear is taped.
+                self.demote_opt_layout_on_uav(id);
                 plan.part = Some(PartClear { rects: clipped, target, view, extent, layers });
                 UavPlan::Image(plan)
             }
@@ -429,7 +442,10 @@ impl VulkanBackend {
                 match &c.part {
                     None => unsafe { self.vk.cmd_clear_color_image(cb, c.image, vk::ImageLayout::GENERAL, &c.value, &[c.range]) },
                     Some(p) => {
-                        if !self.clear_rects(cb, &p.target, vk::ImageAspectFlags::COLOR, vk::ClearValue { color: c.value }, &p.rects, false) {
+                        // INVARIANT (#313): under mode 3 the preceding D3D12 UAV barrier already
+                        // put the image in GENERAL; the rectangle pass renders there directly.
+                        let in_uav_layout = crate::optlayout::mode() == 3;
+                        if !self.clear_rects(cb, &p.target, vk::ImageAspectFlags::COLOR, vk::ClearValue { color: c.value }, &p.rects, false, in_uav_layout) {
                             return;
                         }
                     }

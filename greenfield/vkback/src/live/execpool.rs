@@ -5,6 +5,8 @@ use super::*;
 #[derive(Clone, Copy)]
 pub(super) struct ResolvedAtt {
     pub(super) view: vk::ImageView,
+    pub(super) image: vk::Image,
+    pub(super) opt_layout: bool,
     pub(super) ext: vk::Extent2D,
     pub(super) layers: u32,
     pub(super) has_stencil: bool,
@@ -39,9 +41,9 @@ pub(super) struct PreClearCall {
 }
 
 pub(super) enum PreparedTexCopy {
-    BufToImg { call_idx: u32, src_buf: vk::Buffer, dst_img: vk::Image, region: vk::BufferImageCopy },
-    ImgToImg { call_idx: u32, src_img: vk::Image, dst_img: vk::Image, region: vk::ImageCopy },
-    Resolve { call_idx: u32, src_img: vk::Image, dst_img: vk::Image, region: vk::ImageResolve },
+    BufToImg { call_idx: u32, src_buf: vk::Buffer, dst_img: vk::Image, dst_opt: bool, region: vk::BufferImageCopy },
+    ImgToImg { call_idx: u32, src_img: vk::Image, src_opt: bool, dst_img: vk::Image, dst_opt: bool, region: vk::ImageCopy },
+    Resolve { call_idx: u32, src_img: vk::Image, src_opt: bool, dst_img: vk::Image, dst_opt: bool, region: vk::ImageResolve },
 }
 
 impl PreparedTexCopy {

@@ -751,6 +751,7 @@ mod tests {
             depth: false,
             base,
             host_transfer: false,
+            opt_layout: false,
         }
     }
 
