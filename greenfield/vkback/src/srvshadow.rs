@@ -53,6 +53,10 @@ pub(crate) const HEADROOM: u64 = 3 << 30;
 pub(crate) const MAX_VRAM_PCT: u64 = 78;
 /// Number of independent shards in immutable [`ReadSnap`] snapshots (#312).
 pub(crate) const SNAP_SHARDS: usize = 64;
+/// Virtual address bound covered by L2 atomic 64 KiB page exclusion bitsets (`128 GiB`).
+pub(crate) const BITSET_LIMIT: u64 = 1u64 << 37;
+const BITSET_PAGES: u64 = BITSET_LIMIT >> 16;
+const BITSET_WORDS: usize = (BITSET_PAGES / 64) as usize;
 
 /// A slab-backed buffer: persistently mapped, its base device address cached.
 #[derive(Clone, Copy)]
@@ -143,28 +147,19 @@ fn shard_of(key: Key) -> usize {
 }
 
 #[derive(Clone)]
-enum FastVal {
-    Mirrored {
-        da: u64,
-        p0: u64,
-        b0: u64,
-        p1: u64,
-        b1: u64,
-        alive: Arc<AtomicBool>,
-        slots: Arc<FxSet<u32>>,
-    },
-    /// Permanently excluded guest VA (`gpu_written` or `cpu_hot`).
-    PermExcluded,
-    /// Excluded under `excl_gen` (`desc_heaps`, `pin_pages`, `target_pages`).
-    StampExcluded(u64),
-    /// Non-`GttCached` single-allocation range (`Kind::Vram` / `GttWriteCombined`), valid while
-    /// `(p0, p1)` remain mapped to `(b0, b1)`.
-    KindExcluded { p0: u64, b0: u64, p1: u64, b1: u64 },
+struct MirroredEntry {
+    da: u64,
+    p0: u64,
+    b0: u64,
+    p1: u64,
+    b1: u64,
+    alive: Arc<AtomicBool>,
+    slots: Arc<FxSet<u32>>,
 }
 
-/// Immutable 64-shard snapshot for lock-free descriptor-worker lookups (#312).
+/// Immutable 64-shard snapshot of active mirrored views only for lock-free worker lookups (#312).
 pub(crate) struct ReadSnap {
-    shards: [Arc<FxMap<Key, FastVal>>; SNAP_SHARDS],
+    shards: [Arc<FxMap<Key, MirroredEntry>>; SNAP_SHARDS],
 }
 
 const STAT_HITS: usize = 1;
@@ -196,12 +191,12 @@ struct Entry {
 }
 
 impl Entry {
-    fn fast_val(&self) -> FastVal {
+    fn mirrored_entry(&self) -> MirroredEntry {
         let p0 = *self.pages.first().unwrap_or(&0);
         let b0 = *self.backing.first().unwrap_or(&0);
         let p1 = *self.pages.last().unwrap_or(&p0);
         let b1 = *self.backing.last().unwrap_or(&b0);
-        FastVal::Mirrored {
+        MirroredEntry {
             da: self.da,
             p0,
             b0,
@@ -247,14 +242,22 @@ struct Inner {
     snap_dirty: Arc<AtomicBool>,
     /// Packed `(serial_bucket << 1) | has_room` cache for pre-read slab growth checks.
     room_probe: Arc<AtomicU64>,
+    /// L2 atomic 64 KiB page bitset for permanent exclusions (`gpu_written` / `cpu_hot`) < 128 GiB.
+    perm_excl_bits: Arc<[AtomicU64]>,
+    /// L2 atomic 64 KiB page bitset for stamp exclusions (`desc_heaps` / `pins` / `targets`) < 128 GiB.
+    dyn_excl_bits: Arc<[AtomicU64]>,
+    /// Set whenever any exclusion page or heap lies at or above `BITSET_LIMIT`.
+    high_excl: Arc<AtomicBool>,
+    /// Shadow copy of `dyn_excl_bits` words so stamp updates write only changed words.
+    dyn_prev: Vec<u64>,
     /// The allocator found no usable ReBAR slab: stop retrying (cleanly disabled mirroring).
     disabled: bool,
     slabs: Vec<Slab>,
     slab_bytes: u64,
     free: Vec<Free>,
     entries: FxMap<Key, Entry>,
-    snap_shards: [Arc<FxMap<Key, FastVal>>; SNAP_SHARDS],
-    snap_pending: FxMap<Key, Option<FastVal>>,
+    snap_shards: [Arc<FxMap<Key, MirroredEntry>>; SNAP_SHARDS],
+    snap_pending: FxMap<Key, Option<MirroredEntry>>,
     current_snap: Arc<ReadSnap>,
     /// Monotonic invalidation generation bumped on CPU/GPU writes to fence lockless reads (#312).
     inv_gen: u64,
@@ -300,9 +303,11 @@ pub(crate) type ExclStamp = (usize, usize, usize, usize, u64);
 pub(crate) struct SrvShadowCache {
     inner: RwLock<Inner>,
     excl_stamp: Mutex<ExclStamp>,
-    excl_gen: AtomicU64,
     snap_dirty: Arc<AtomicBool>,
     room_probe: Arc<AtomicU64>,
+    perm_excl_bits: Arc<[AtomicU64]>,
+    dyn_excl_bits: Arc<[AtomicU64]>,
+    high_excl: Arc<AtomicBool>,
     serial: Arc<AtomicU64>,
     stats: AtomicStats,
 }
@@ -362,7 +367,10 @@ impl SrvShadowCache {
         let serial = Arc::new(AtomicU64::new(0));
         let snap_dirty = Arc::new(AtomicBool::new(false));
         let room_probe = Arc::new(AtomicU64::new(0));
-        let snap_shards: [Arc<FxMap<Key, FastVal>>; SNAP_SHARDS] = std::array::from_fn(|_| Arc::new(FxMap::default()));
+        let perm_excl_bits: Arc<[AtomicU64]> = std::iter::repeat_with(|| AtomicU64::new(0)).take(BITSET_WORDS).collect();
+        let dyn_excl_bits: Arc<[AtomicU64]> = std::iter::repeat_with(|| AtomicU64::new(0)).take(BITSET_WORDS).collect();
+        let high_excl = Arc::new(AtomicBool::new(false));
+        let snap_shards: [Arc<FxMap<Key, MirroredEntry>>; SNAP_SHARDS] = std::array::from_fn(|_| Arc::new(FxMap::default()));
         let current_snap = Arc::new(ReadSnap { shards: snap_shards.clone() });
         Self {
             inner: RwLock::new(Inner {
@@ -370,6 +378,10 @@ impl SrvShadowCache {
                 serial: serial.clone(),
                 snap_dirty: snap_dirty.clone(),
                 room_probe: room_probe.clone(),
+                perm_excl_bits: perm_excl_bits.clone(),
+                dyn_excl_bits: dyn_excl_bits.clone(),
+                high_excl: high_excl.clone(),
+                dyn_prev: vec![0u64; BITSET_WORDS],
                 disabled: false,
                 slabs: vec![],
                 slab_bytes: 0,
@@ -397,9 +409,11 @@ impl SrvShadowCache {
                 vram_room,
             }),
             excl_stamp: Mutex::new((usize::MAX, 0, 0, 0, 0)),
-            excl_gen: AtomicU64::new(1),
             snap_dirty,
             room_probe,
+            perm_excl_bits,
+            dyn_excl_bits,
+            high_excl,
             serial,
             stats: AtomicStats::default(),
         }
@@ -533,9 +547,48 @@ impl SrvShadowCache {
             *prev = stamp;
         }
         let (heaps, pins, targets) = build();
+        let mut tmp = vec![0u64; BITSET_WORDS];
+        let mut any_high = false;
+        let mark_page = |tmp: &mut [u64], any_high: &mut bool, p: u64| {
+            let p_idx = p >> 16;
+            if p_idx < BITSET_PAGES {
+                tmp[(p_idx >> 6) as usize] |= 1u64 << (p_idx & 63);
+            } else {
+                *any_high = true;
+            }
+        };
+        for &p in &pins {
+            mark_page(&mut tmp, &mut any_high, p);
+        }
+        for &p in &targets {
+            mark_page(&mut tmp, &mut any_high, p);
+        }
+        for &(hs, he) in &heaps {
+            if hs >= he {
+                continue;
+            }
+            if he > BITSET_LIMIT {
+                any_high = true;
+            }
+            let capped_end = he.min(BITSET_LIMIT);
+            if hs < capped_end {
+                for p in Self::pages(hs, capped_end - hs) {
+                    mark_page(&mut tmp, &mut any_high, p);
+                }
+            }
+        }
         let mut s = self.lock();
-        self.excl_gen.fetch_add(1, Release);
         s.inv_gen = s.inv_gen.wrapping_add(1);
+        for (w, &word) in tmp.iter().enumerate() {
+            if word != s.dyn_prev[w] {
+                s.dyn_excl_bits[w].store(word, Relaxed);
+                s.dyn_prev[w] = word;
+            }
+        }
+        if !any_high {
+            any_high = s.gpu_written.iter().chain(s.cpu_hot.iter()).any(|&p| p >= BITSET_LIMIT);
+        }
+        s.high_excl.store(any_high, Relaxed);
         s.desc_heaps = heaps;
         s.pin_pages = pins.into_iter().collect();
         s.target_pages = targets.into_iter().collect();
@@ -555,6 +608,39 @@ impl SrvShadowCache {
         for key in evict_keys {
             Self::evict_locked(&mut s, key, false);
         }
+    }
+
+    #[inline]
+    fn set_perm_bit(bits: &[AtomicU64], high: &AtomicBool, page: u64) {
+        let p_idx = page >> 16;
+        if p_idx < BITSET_PAGES {
+            bits[(p_idx >> 6) as usize].fetch_or(1u64 << (p_idx & 63), Relaxed);
+        } else {
+            high.store(true, Relaxed);
+        }
+    }
+
+    /// Lock-free L2 bitset check for `[addr, addr + len)` with `addr + len <= BITSET_LIMIT` and `len > 0`.
+    #[inline]
+    pub(crate) fn bitset_has_any(perm: &[AtomicU64], dyn_b: &[AtomicU64], addr: u64, len: u64) -> bool {
+        let first_page = (addr >> 16) as usize;
+        let last_page = ((addr + len - 1) >> 16) as usize;
+        let w0 = first_page >> 6;
+        let w1 = last_page >> 6;
+        let lo_mask = u64::MAX << (first_page & 63);
+        let hi_mask = u64::MAX >> (63 - (last_page & 63));
+        if w0 == w1 {
+            return ((perm[w0].load(Relaxed) | dyn_b[w0].load(Relaxed)) & (lo_mask & hi_mask)) != 0;
+        }
+        if ((perm[w0].load(Relaxed) | dyn_b[w0].load(Relaxed)) & lo_mask) != 0 {
+            return true;
+        }
+        for w in (w0 + 1)..w1 {
+            if (perm[w].load(Relaxed) | dyn_b[w].load(Relaxed)) != 0 {
+                return true;
+            }
+        }
+        ((perm[w1].load(Relaxed) | dyn_b[w1].load(Relaxed)) & hi_mask) != 0
     }
 
     /// The page a title address falls in (`64 KiB`).
@@ -630,17 +716,6 @@ impl SrvShadowCache {
         }
     }
 
-    fn push_excl_snap(&self, s: &mut Inner, key: Key, addr: u64, len: u64) {
-        let is_perm = Self::pages(addr, len).any(|p| s.gpu_written.contains(&p) || s.cpu_hot.contains(&p));
-        let fv = if is_perm {
-            FastVal::PermExcluded
-        } else {
-            FastVal::StampExcluded(self.excl_gen.load(Acquire))
-        };
-        s.snap_pending.insert(key, Some(fv));
-        s.snap_dirty.store(true, Release);
-    }
-
     /// Mirrors `[addr, addr + len)` without a pre-fetched snapshot (convenience wrapper).
     #[allow(dead_code)]
     pub(crate) fn mirror(&self, m: &umem::Memory, addr: u64, len: u64, slot: u32) -> Option<u64> {
@@ -649,7 +724,8 @@ impl SrvShadowCache {
 
     /// Mirrors `[addr, addr + len)` when eligible and returns the shadow device address; `None`
     /// leaves the caller on `loc.device_address`. Called from `descjob::Ctx::buf_view` on the
-    /// descriptor helper thread (`ReadSnap` fast path avoids any `LOCK` instruction) or inline.
+    /// descriptor helper thread (`ReadSnap` + L2 atomic exclusion bitsets avoid any `LOCK`
+    /// instruction or heap allocation on steady-state hits and rejections).
     // INVARIANT (#312): only read-only SRV storage/texel views over purely GttCached title memory
     // are mirrored; `VIEW_ADDRESSES` keeps the guest VA, only the `buf_blob` address changes.
     pub(crate) fn mirror_with_snap(&self, snap: Option<&ReadSnap>, m: &umem::Memory, addr: u64, len: u64, slot: u32) -> Option<u64> {
@@ -657,40 +733,32 @@ impl SrvShadowCache {
             self.bump_stat(STAT_SKIP_LEN);
             return None;
         }
+        if addr.saturating_add(len) <= BITSET_LIMIT {
+            if Self::bitset_has_any(&self.perm_excl_bits, &self.dyn_excl_bits, addr, len) {
+                self.bump_stat(STAT_SKIP_EXCL);
+                return None;
+            }
+        } else if self.high_excl.load(Relaxed) {
+            let r = self.read();
+            if Self::overlaps_desc_heap(&r, addr, len) || Self::excluded(&r, Self::pages(addr, len)) {
+                self.bump_stat(STAT_SKIP_EXCL);
+                return None;
+            }
+        }
         let key = (addr, len);
         if let Some(snap) = snap
-            && let Some(fv) = snap.shards[shard_of(key)].get(&key)
+            && let Some(e) = snap.shards[shard_of(key)].get(&key)
+            && e.alive.load(Acquire)
+            && e.slots.contains(&slot)
+            && m.backing_of(e.p0 as usize).map(|x| x.0) == Some(e.b0)
+            && (e.p0 == e.p1 || m.backing_of(e.p1 as usize).map(|x| x.0) == Some(e.b1))
         {
-            match fv {
-                FastVal::PermExcluded => {
-                    self.bump_stat(STAT_SKIP_EXCL);
-                    return None;
-                }
-                FastVal::StampExcluded(g) => {
-                    if *g == self.excl_gen.load(Acquire) {
-                        self.bump_stat(STAT_SKIP_EXCL);
-                        return None;
-                    }
-                }
-                FastVal::KindExcluded { p0, b0, p1, b1 } => {
-                    if m.backing_of(*p0 as usize).map(|x| x.0) == Some(*b0)
-                        && (*p0 == *p1 || m.backing_of(*p1 as usize).map(|x| x.0) == Some(*b1))
-                    {
-                        self.bump_stat(STAT_SKIP_KIND);
-                        return None;
-                    }
-                }
-                FastVal::Mirrored { da, p0, b0, p1, b1, alive, slots } => {
-                    if alive.load(Acquire)
-                        && slots.contains(&slot)
-                        && m.backing_of(*p0 as usize).map(|x| x.0) == Some(*b0)
-                        && (*p0 == *p1 || m.backing_of(*p1 as usize).map(|x| x.0) == Some(*b1))
-                    {
-                        self.bump_stat(STAT_HITS);
-                        return Some(*da);
-                    }
-                }
-            }
+            self.bump_stat(STAT_HITS);
+            return Some(e.da);
+        }
+        if !m.is_all_kind(addr as usize, len, umem::Kind::GttCached) {
+            self.bump_stat(STAT_SKIP_KIND);
+            return None;
         }
         self.mirror_slow(m, addr, len, slot)
     }
@@ -709,35 +777,11 @@ impl SrvShadowCache {
             }
             if let Some(e) = r.entries.get(&key) {
                 if Self::backing_matches(m, addr, len, e) && e.slots.contains(&slot) {
-                    let da = e.da;
-                    if !r.snap_pending.contains_key(&key) {
-                        let fv = e.fast_val();
-                        drop(r);
-                        let mut s = self.lock();
-                        if !s.snap_pending.contains_key(&key)
-                            && let Some(em) = s.entries.get(&key)
-                            && Self::backing_matches(m, addr, len, em)
-                        {
-                            s.snap_pending.insert(key, Some(fv));
-                            s.snap_dirty.store(true, Release);
-                        }
-                    }
                     self.bump_stat(STAT_HITS);
-                    return Some(da);
+                    return Some(e.da);
                 }
                 LookupState::CheckWrite
             } else if Self::overlaps_desc_heap(&r, addr, len) || Self::excluded(&r, Self::pages(addr, len)) {
-                if !r.snap_pending.contains_key(&key) {
-                    drop(r);
-                    let mut s = self.lock();
-                    if !s.disabled
-                        && !s.entries.contains_key(&key)
-                        && !s.snap_pending.contains_key(&key)
-                        && (Self::overlaps_desc_heap(&s, addr, len) || Self::excluded(&s, Self::pages(addr, len)))
-                    {
-                        self.push_excl_snap(&mut s, key, addr, len);
-                    }
-                }
                 self.bump_stat(STAT_SKIP_EXCL);
                 return None;
             } else {
@@ -754,7 +798,7 @@ impl SrvShadowCache {
                     if Self::backing_matches(m, addr, len, e) {
                         let da = e.da;
                         if Arc::make_mut(&mut e.slots).insert(slot) {
-                            let fv = e.fast_val();
+                            let fv = e.mirrored_entry();
                             s.snap_pending.insert(key, Some(fv));
                             s.snap_dirty.store(true, Release);
                         }
@@ -766,7 +810,6 @@ impl SrvShadowCache {
                     Self::evict_locked(&mut s, key, false);
                 }
                 if Self::overlaps_desc_heap(&s, addr, len) || Self::excluded(&s, Self::pages(addr, len)) {
-                    self.push_excl_snap(&mut s, key, addr, len);
                     self.bump_stat(STAT_SKIP_EXCL);
                     return None;
                 }
@@ -775,25 +818,6 @@ impl SrvShadowCache {
             LookupState::Cold(g) => g,
         };
         // Handle backing mismatch or cold miss without holding the cache write lock across `umem`.
-        let kinds = m.kinds_in(addr as usize, len);
-        if kinds.len() != 1 || kinds[0] != umem::Kind::GttCached {
-            if kinds.len() == 1 {
-                let p0 = Self::page_of(addr);
-                let p1 = Self::page_of(addr + len - 1);
-                if let (Some((b0, _)), Some((b1, _))) = (m.backing_of(p0 as usize), m.backing_of(p1 as usize)) {
-                    let need_q = !self.read().snap_pending.contains_key(&key);
-                    if need_q {
-                        let mut s = self.lock();
-                        if !s.disabled && !s.entries.contains_key(&key) && !s.snap_pending.contains_key(&key) {
-                            s.snap_pending.insert(key, Some(FastVal::KindExcluded { p0, b0, p1, b1 }));
-                            s.snap_dirty.store(true, Release);
-                        }
-                    }
-                }
-            }
-            self.bump_stat(STAT_SKIP_KIND);
-            return None;
-        }
         let Some(loc) = m.locate_span(addr as usize, len) else {
             self.bump_stat(STAT_SKIP_SPAN);
             return None;
@@ -853,19 +877,19 @@ impl SrvShadowCache {
                 return None;
             }
             let mut s = self.lock();
-            if let Some(e) = s.entries.get_mut(&key) {
-                if Self::backing_matches(m, addr, len, e) {
-                    let da = e.da;
-                    if Arc::make_mut(&mut e.slots).insert(slot) {
-                        let fv = e.fast_val();
-                        s.snap_pending.insert(key, Some(fv));
-                        s.snap_dirty.store(true, Release);
+                if let Some(e) = s.entries.get_mut(&key) {
+                    if Self::backing_matches(m, addr, len, e) {
+                        let da = e.da;
+                        if Arc::make_mut(&mut e.slots).insert(slot) {
+                            let fv = e.mirrored_entry();
+                            s.snap_pending.insert(key, Some(fv));
+                            s.snap_dirty.store(true, Release);
+                        }
+                        self.bump_stat(STAT_HITS);
+                        return Some(da);
                     }
-                    self.bump_stat(STAT_HITS);
-                    return Some(da);
+                    Self::evict_locked(&mut s, key, false);
                 }
-                Self::evict_locked(&mut s, key, false);
-            }
             let first = Self::page_of(addr);
             let last = Self::page_of(addr + len - 1);
             let backing_ok = m.backing_of(first as usize).map(|x| x.0) == backing.first().copied()
@@ -906,7 +930,7 @@ impl SrvShadowCache {
                 slots: Arc::new(slots),
                 alive: Arc::new(AtomicBool::new(true)),
             };
-            let fv = entry.fast_val();
+            let fv = entry.mirrored_entry();
             // Guards are requested once per page; a shared page is only unguarded at refcount 0.
             for (i, &p) in entry.pages.iter().enumerate() {
                 s.page_entries.entry(p).or_default().push(key);
@@ -991,8 +1015,7 @@ impl SrvShadowCache {
     fn evict_locked(s: &mut Inner, key: Key, cpu: bool) {
         let Some(e) = s.entries.remove(&key) else { return };
         e.alive.store(false, Release);
-        let perm = e.pages.iter().any(|p| s.gpu_written.contains(p) || s.cpu_hot.contains(p));
-        s.snap_pending.insert(key, perm.then_some(FastVal::PermExcluded));
+        s.snap_pending.insert(key, None);
         s.snap_dirty.store(true, Release);
         s.bytes = s.bytes.saturating_sub(e.len);
         for (i, &p) in e.pages.iter().enumerate() {
@@ -1065,6 +1088,7 @@ impl SrvShadowCache {
                 let n = s.strikes.entry(p).or_insert(0);
                 *n = n.saturating_add(1);
                 if *n >= 2 && s.cpu_hot.insert(p) {
+                    Self::set_perm_bit(&s.perm_excl_bits, &s.high_excl, p);
                     // Permanently hot: evict anything a later miss bound and unguard once.
                     let keys: Vec<Key> = s.page_entries.get(&p).cloned().unwrap_or_default();
                     for key in keys {
@@ -1093,6 +1117,9 @@ impl SrvShadowCache {
         let mut bumped = false;
         for p in Self::pages(addr, len) {
             let inserted = s.gpu_written.insert(p);
+            if inserted {
+                Self::set_perm_bit(&s.perm_excl_bits, &s.high_excl, p);
+            }
             let keys: Vec<Key> = s.page_entries.get(&p).cloned().unwrap_or_default();
             if (inserted || !keys.is_empty()) && !bumped {
                 s.inv_gen = s.inv_gen.wrapping_add(1);
@@ -1151,7 +1178,9 @@ impl SrvShadowCache {
             out.push(ShadowCopy { buf: s.slabs[slab].buf, shadow_off: eoff + entry_off, sub_off: copy_off, len: sub_len });
             if ban {
                 for p in epages {
-                    s.gpu_written.insert(p);
+                    if s.gpu_written.insert(p) {
+                        Self::set_perm_bit(&s.perm_excl_bits, &s.high_excl, p);
+                    }
                 }
                 Self::evict_locked(&mut s, key, false);
             }
@@ -1359,7 +1388,7 @@ mod tests {
             slots: Arc::new(slots),
             alive: Arc::new(AtomicBool::new(true)),
         };
-        let fv = entry.fast_val();
+        let fv = entry.mirrored_entry();
         s.entries.insert(key, entry);
         s.snap_pending.insert(key, Some(fv));
         s.snap_dirty.store(true, Release);
@@ -1535,8 +1564,8 @@ mod tests {
         assert!(!c.has_pending_snap());
 
         let key = (base, 0x1000);
-        let Some(FastVal::Mirrored { alive, slots, .. }) = snap.shards[shard_of(key)].get(&key) else {
-            panic!("expected Mirrored entry in ReadSnap");
+        let Some(MirroredEntry { alive, slots, .. }) = snap.shards[shard_of(key)].get(&key) else {
+            panic!("expected MirroredEntry in ReadSnap");
         };
         assert!(alive.load(Acquire));
         assert!(slots.contains(&42));
@@ -1559,5 +1588,33 @@ mod tests {
         // On a 16 GiB heap, 78% (12,779 MiB) vs 3 GiB headroom (13,312 MiB) picks the tighter 78%.
         let cap16 = 16_384u64 << 20;
         assert_eq!(SrvShadowCache::room_in_budget(0, cap16), cap16 * MAX_VRAM_PCT / 100);
+    }
+
+    #[test]
+    fn bitset_has_any_covers_single_word_cross_word_and_multi_word_ranges() {
+        let perm: Vec<AtomicU64> = std::iter::repeat_with(|| AtomicU64::new(0)).take(BITSET_WORDS).collect();
+        let dyn_b: Vec<AtomicU64> = std::iter::repeat_with(|| AtomicU64::new(0)).take(BITSET_WORDS).collect();
+        let high = AtomicBool::new(false);
+
+        assert!(!SrvShadowCache::bitset_has_any(&perm, &dyn_b, 0x1000_0000, PAGE));
+
+        // Page 63 (word 0, bit 63) in perm_excl_bits.
+        SrvShadowCache::set_perm_bit(&perm, &high, 63 * PAGE);
+        assert!(!high.load(Relaxed));
+        assert!(SrvShadowCache::bitset_has_any(&perm, &dyn_b, 63 * PAGE, 256));
+        assert!(!SrvShadowCache::bitset_has_any(&perm, &dyn_b, 62 * PAGE, PAGE));
+        assert!(!SrvShadowCache::bitset_has_any(&perm, &dyn_b, 64 * PAGE, PAGE));
+        // Cross-word query 63..=64 catches page 63.
+        assert!(SrvShadowCache::bitset_has_any(&perm, &dyn_b, 63 * PAGE, 2 * PAGE));
+
+        // Middle word check: page 65 (word 1, bit 1) in dyn_b, query spans 0..=129 (words 0..=2).
+        dyn_b[1].store(1 << 1, Relaxed);
+        assert!(SrvShadowCache::bitset_has_any(&perm, &dyn_b, 0, 129 * PAGE));
+        assert!(!SrvShadowCache::bitset_has_any(&perm, &dyn_b, 64 * PAGE, PAGE));
+        assert!(SrvShadowCache::bitset_has_any(&perm, &dyn_b, 65 * PAGE, 512));
+
+        // High address >= BITSET_LIMIT flips high_excl instead of indexing past BITSET_WORDS.
+        SrvShadowCache::set_perm_bit(&perm, &high, BITSET_LIMIT);
+        assert!(high.load(Relaxed));
     }
 }

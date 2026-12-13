@@ -61,6 +61,13 @@ impl Memory {
         out
     }
 
+    /// Lock-free, zero-allocation check whether every byte of `[cpu, cpu + len)` is mapped with
+    /// `Kind == want` (with no unmapped gaps).
+    #[inline]
+    pub fn is_all_kind(&self, cpu: usize, len: u64, want: Kind) -> bool {
+        all_kind_in(&self.lookup, cpu as u64, len, want)
+    }
+
     /// The device memory behind CPU address `cpu` (for an image bound in place over title memory):
     /// (memory, offset in it, bytes that follow in the same mapping and chunk, memory type index).
     /// Lock-free from the lookup's record (the state lock and a walk of the following mappings before: 98 µs a
@@ -129,6 +136,19 @@ impl Memory {
         Some(GpuLocation { buffer: <vk::Buffer as vk::Handle>::from_raw(d.buffer), offset,
             device_address: d.device_base + offset, remaining: d.len - delta })
     }
+}
+
+fn all_kind_in(lookup: &Lookup, cpu: u64, len: u64, want: Kind) -> bool {
+    let want_id = want as u64;
+    let end = cpu.saturating_add(len.max(1));
+    let mut at = cpu;
+    while at < end {
+        match lookup.get_or_gap(at) {
+            Ok(d) if d.kind == want_id => at = d.start + d.len,
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// [`Memory::locate_span`] over `lookup`.
@@ -248,5 +268,31 @@ mod tests {
             }
         }
         assert_eq!(span_in(&l, WIN_SIZE, 3 * PAGE).unwrap().remaining, 2 * PAGE);
+    }
+
+    #[test]
+    fn all_kind_in_rejects_gaps_and_mismatched_kinds() {
+        let l = Lookup::new();
+        for i in 0..3 {
+            let kind = if i == 2 { Kind::Vram } else { Kind::GttCached };
+            l.insert(RecordData {
+                start: BASE + i * PAGE,
+                len: PAGE,
+                buffer: 7,
+                buffer_offset: i * PAGE,
+                device_base: 0x1000,
+                run: PAGE,
+                backing: 0,
+                memory: 0,
+                memory_off: i * PAGE,
+                memory_size: 1 << 30,
+                kind: kind as u64,
+                mem_type: 0,
+            })
+            .unwrap();
+        }
+        assert!(all_kind_in(&l, BASE, 2 * PAGE, Kind::GttCached));
+        assert!(!all_kind_in(&l, BASE, 3 * PAGE, Kind::GttCached), "page 2 is Vram");
+        assert!(!all_kind_in(&l, BASE, 4 * PAGE, Kind::GttCached), "page 3 is unmapped");
     }
 }
