@@ -181,6 +181,8 @@ pub(crate) struct Ctx {
     title_win: Option<(vk::Buffer, u64)>,
     /// Opt-in stable-SRV ReBAR shadow cache (#312): `None` when `VKB_SRV_SHADOW` is off.
     srv: Option<std::sync::Arc<crate::srvshadow::SrvShadowCache>>,
+    /// Immutable 64-shard snapshot paired with `srv` for lockless worker lookups (#312).
+    srv_snap: Option<std::sync::Arc<crate::srvshadow::ReadSnap>>,
 }
 
 /// Size of `umem`'s contiguous sparse title-memory window (`128 GiB`).
@@ -350,7 +352,7 @@ impl Ctx {
         // the device address handed to `buf_blob` becomes the ReBAR shadow slice. `loc` stays the
         // original location for views the shadow cannot cover (UAV/CBV, partial spans, excluded pages).
         let shadow_da = match (self.srv.as_deref(), mem) {
-            (Some(s), Some(m)) if !j.cbv && j.kind == 0 => s.mirror(m, addr, store_range, index),
+            (Some(s), Some(m)) if !j.cbv && j.kind == 0 => s.mirror_with_snap(self.srv_snap.as_deref(), m, addr, store_range, index),
             _ => None,
         };
         let view_da = shadow_da.unwrap_or(loc.device_address);
@@ -773,14 +775,18 @@ fn wait_shard_pool<'a>(hub: &'a ShardPoolHub) -> std::sync::MutexGuard<'a, Shard
 }
 
 fn run_jobs_slice(jobs: &[Job], ctx: &Ctx, mem: Option<&umem::Memory>, notes: &mut Notes) -> bool {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         for j in jobs {
             if ctx.run(j, mem, &mut |s, o, b| ctx.write(s, o, b), notes) == Located::Uncommitted {
                 note_uncommitted(notes, j, "made aside");
             }
         }
     }))
-    .is_err()
+    .is_err();
+    if let Some(s) = &ctx.srv {
+        s.flush_tls_stats();
+    }
+    err
 }
 
 fn start_helper() -> Option<Helper> {
@@ -1002,8 +1008,9 @@ fn start_helper() -> Option<Helper> {
 
 impl VulkanBackend {
     fn desc_ctx(&mut self) -> Arc<Ctx> {
+        let mut need_snap = false;
         // #312: refresh the exclusions the helper thread's mirroring consults only when counts
-        // or the first view heap base change. Off: one Option check.
+        // or the first view heap base change, and publish any pending ReadSnap updates. Off: one Option check.
         if let Some(sh) = &self.srvshadow {
             let stamp = (
                 self.desc.heaps.len(),
@@ -1030,15 +1037,21 @@ impl VulkanBackend {
                 targets.dedup();
                 (heaps, pins, targets)
             });
+            need_snap = sh.has_pending_snap();
         }
         let need_win = self.tm.is_some();
-        if let Some(c) = &self.desc.aside.borrow().ctx
+        if !need_snap
+            && let Some(c) = &self.desc.aside.borrow().ctx
             && (!need_win || c.title_win.is_some())
+            && (self.srvshadow.is_none() || c.srv_snap.is_some())
         {
             return c.clone();
         }
         let l = &self.d.limits;
         let title_win = self.tm.as_ref().and_then(|t| t.m.title_window());
+        let srv_snap = self.srvshadow.as_ref().map(|sh| {
+            if need_snap { sh.flush_snapshot() } else { sh.current_snapshot() }
+        });
         let ctx = Arc::new(Ctx {
             ptr: [self.desc.dbuf0.ptr as usize, self.desc.dbuf1.ptr as usize, self.desc.strides.as_ref().map_or(0, |b| b.ptr as usize)],
             boff: std::array::from_fn(|i| self.desc.boff.get(i).copied().unwrap_or(0)),
@@ -1049,6 +1062,7 @@ impl VulkanBackend {
             lim: [u64::from(l.max_storage_buffer_range), u64::from(l.max_uniform_buffer_range), u64::from(l.max_texel_buffer_elements)],
             title_win,
             srv: self.srvshadow.clone(),
+            srv_snap,
         });
         self.desc.aside.borrow_mut().ctx = Some(ctx.clone());
         ctx
@@ -1220,6 +1234,9 @@ impl VulkanBackend {
         let bufs = [self.desc.dbuf0.buf, self.desc.dbuf1.buf, self.desc.strides.as_ref().map_or(vk::Buffer::null(), |b| b.buf)];
         for job in &local {
             let _ = ctx.run(job, mem, &mut |s, o, b| self.queue_write(bufs[s as usize], o, b), &mut notes);
+        }
+        if let Some(s) = &ctx.srv {
+            s.flush_tls_stats();
         }
         let mut local = local;
         local.clear();
