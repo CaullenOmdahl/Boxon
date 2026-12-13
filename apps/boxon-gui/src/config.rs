@@ -93,6 +93,12 @@ pub struct GlobalConfig {
     /// Rumble gain in dB on every pad's motors (#284), `-30` to `6`, `0` unchanged. Exported as
     /// `BOXON_HAPTICS_GAIN_DB`, which `dualsense_output::Haptics` reads for HID and XInput rumble alike.
     pub rumble_gain_db: f32,
+    /// Whether `boxon-gui` automatically checks GitHub Releases for newer versions on startup (#318).
+    pub auto_check_updates: bool,
+    /// Release tag skipped by the user (empty when none; `#318`).
+    pub skipped_update_version: String,
+    /// Optional override URL for telemetry report submission; empty uses the built-in endpoint (#318).
+    pub telemetry_endpoint: String,
     /// Keyboard layout (`auto`, `qwerty`, `azerty`, `qwertz`, #274): picks the
     /// keycap labels and which physical keys the *mnemonic* defaults (X, Y, left
     /// trigger) use; the positional defaults (WASD, IJKL, ...) and everything
@@ -163,6 +169,9 @@ impl Default for GlobalConfig {
             hdr_mode: "auto".to_owned(),
             hdr_peak_nits: HDR_PEAK_NITS_DEFAULT,
             rumble_gain_db: 0.0,
+            auto_check_updates: true,
+            skipped_update_version: String::new(),
+            telemetry_endpoint: String::new(),
             key_layout: "auto".to_owned(),
             key_bindings: Overrides::new(),
             controller: ControllerSettings::default(),
@@ -1692,5 +1701,17 @@ mod tests {
         assert_eq!(d.output_resolution, "1920x1080");
         let eff = EffectiveConfig::resolve(&d, None);
         assert_eq!(eff.console_profile, "series-s");
+    }
+
+    #[test]
+    fn legacy_config_without_telemetry_or_updater_keys_loads_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("boxon-gui.toml");
+        std::fs::write(&path, "console_profile = \"series-x\"\n").unwrap();
+        let cfg = load_global_config(&path).unwrap();
+        assert_eq!(cfg.console_profile, "series-x");
+        assert!(cfg.auto_check_updates);
+        assert!(cfg.skipped_update_version.is_empty());
+        assert!(cfg.telemetry_endpoint.is_empty());
     }
 }

@@ -12,10 +12,13 @@ mod library;
 mod runner;
 mod saves;
 mod schema;
+mod telemetry;
+mod updater;
 
 use backend::AppState;
 
 fn main() {
+    updater::cleanup_stale_old_exe();
     tauri::Builder::default()
         .manage(AppState::new())
         .invoke_handler(tauri::generate_handler![
@@ -56,6 +59,15 @@ fn main() {
             backend::import_save,
             backend::load_profile,
             backend::save_profile,
+            backend::open_url,
+            telemetry::prepare_telemetry_report,
+            telemetry::submit_telemetry_report,
+            telemetry::export_telemetry_bundle,
+            telemetry::list_local_reports,
+            updater::check_for_updates,
+            updater::install_update,
+            updater::skip_update_version,
+            updater::relaunch_after_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Boxon Launcher");

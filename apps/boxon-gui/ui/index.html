@@ -66,6 +66,8 @@
           <span class="sep">·</span>
           <button id="btn-logs" class="link-btn" type="button">Logs</button>
           <span class="sep">·</span>
+          <button id="btn-report" class="link-btn" type="button">Report</button>
+          <span class="sep">·</span>
           <button id="btn-setup" class="link-btn" type="button">Setup</button>
           <span class="sep">·</span>
           <button id="btn-recheck" class="link-btn accent-link" type="button">Recheck</button>
@@ -74,12 +76,14 @@
     </aside>
 
     <main class="main-stage">
+      <div id="update-banner" class="update-banner hidden" role="status"></div>
       <div id="view-container" class="view-container"></div>
       <div id="floating-warm-dock" class="floating-warm-dock hidden"></div>
       <section id="log-drawer" class="log-drawer hidden" aria-label="Live session log">
         <div class="log-drawer-head">
           <span class="log-drawer-title">Live session log</span>
           <div class="header-actions">
+            <button id="btn-log-report" class="btn" type="button" style="height:26px;padding:0 10px;font-size:11.5px;">Send Report</button>
             <button id="btn-log-copy" class="btn" type="button" style="height:26px;padding:0 10px;font-size:11.5px;">Copy</button>
             <button id="btn-log-clear" class="btn" type="button" style="height:26px;padding:0 10px;font-size:11.5px;">Clear</button>
             <button id="btn-log-close" class="btn" type="button" style="height:26px;padding:0 10px;font-size:11.5px;">Close</button>
@@ -106,6 +110,10 @@
 
   <div id="launch-modal-backdrop" class="palette-backdrop hidden" style="align-items:center;padding-top:0;">
     <div id="launch-modal" class="launch-modal" role="dialog" aria-modal="true" aria-label="Launch game"></div>
+  </div>
+
+  <div id="report-modal-backdrop" class="palette-backdrop hidden" style="align-items:center;padding-top:0;">
+    <div id="report-modal" class="report-modal" role="dialog" aria-modal="true" aria-label="Send crash or session report"></div>
   </div>
 
   <div id="context-menu" class="context-menu hidden" role="menu"></div>
