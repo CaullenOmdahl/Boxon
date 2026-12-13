@@ -147,6 +147,35 @@ fn ds_bpermute_b32(vdst: u8, vaddr: u8, vdata: u8) -> [u32; 2] {
     ]
 }
 
+/// `ds_write_b32 vaddr, vdata` (DS op 0x0D).
+fn ds_write_b32(vaddr: u8, vdata: u8) -> [u32; 2] {
+    [
+        0xD800_0000 | (0x0D << 18),
+        (u32::from(vdata) << 8) | u32::from(vaddr),
+    ]
+}
+
+/// `ds_read_b32 vdst, vaddr` (DS op 0x36).
+fn ds_read_b32(vdst: u8, vaddr: u8) -> [u32; 2] {
+    [
+        0xD800_0000 | (0x36 << 18),
+        (u32::from(vdst) << 24) | u32::from(vaddr),
+    ]
+}
+
+/// `s_or_saveexec_b32 sdst, -1` (SOP1 op 0x3D, inline const -1 = 0xC1).
+fn s_or_saveexec_b32_neg1(sdst: u8) -> u32 {
+    0xBE80_3D00 | (u32::from(sdst) << 16) | 0xC1
+}
+
+/// `v_cndmask_b32_e64 vdst, src0, src1, ssrc2` (VOP3a op 0x101).
+fn v_cndmask_b32_e64(vdst: u8, src0: u16, src1: u16, ssrc2: u16) -> [u32; 2] {
+    [
+        0xD501_0000 | u32::from(vdst),
+        (u32::from(ssrc2) << 18) | (u32::from(src1) << 9) | u32::from(src0),
+    ]
+}
+
 /// `s_load_dwordx4 s[dst..+4], s[base..+2], imm_off` (SMEM op 0x02).
 fn s_load_dwordx4(sdst: u8, sbase: u8, imm_off: u32) -> [u32; 2] {
     [
@@ -453,6 +482,7 @@ fn eval_compute_module(
     init_mem: &BTreeMap<u32, u32>,
 ) -> BTreeMap<u32, u32> {
     let mut mem = init_mem.clone();
+    let mut lds: BTreeMap<u32, u32> = BTreeMap::new();
     let mut vals: Vec<Vec<Option<EvalVal>>> = vec![vec![None; m.insts.len()]; lanes];
     let mut pc: Vec<Option<usize>> = vec![Some(0); lanes];
     let mut prev: Vec<usize> = vec![usize::MAX; lanes];
@@ -763,6 +793,20 @@ fn eval_compute_module(
                                     EvalVal::Struct(elems) => EvalVal::Scalar(elems[*field as usize]),
                                     _ => panic!("extract on non-struct"),
                                 }
+                            }
+                            Op::Gep(_, _, idx) => {
+                                let off = idx.last().map_or(0, |&v| get_u64(&vals, l, v));
+                                EvalVal::Scalar(off)
+                            }
+                            Op::Load(ptr) => {
+                                let idx = get_u64(&vals, l, *ptr) as u32;
+                                EvalVal::Scalar(u64::from(lds.get(&idx).copied().unwrap_or(0)))
+                            }
+                            Op::Store(val, ptr) => {
+                                let idx = get_u64(&vals, l, *ptr) as u32;
+                                let v = get_u64(&vals, l, *val) as u32;
+                                lds.insert(idx, v);
+                                EvalVal::Scalar(0)
                             }
                             other => panic!("unsupported op in test interpreter: {other:?}"),
                         };
@@ -1256,4 +1300,304 @@ fn given_checked_restricts_nested_guard_exactly() {
     assert!(bools.support(rel).len() < bools.support(inner).len());
     // And `inner => rel`, while `outer & rel == inner` (checked via support / implies).
     assert!(bools.implies_ro(inner, rel));
+}
+
+/// 11. Whole-wave section (`self.sections`, Finding 1 & Finding 7): a guarded
+///     region that produces both a VGPR and a narrowed `EXEC` (`v_cmpx`) consumed
+///     only through a subsequent whole-wave section's `Shape::Masked(v5, saved, 0)`
+///     must mark both live-out at `join`, and must not swallow `sec.end`.
+#[test]
+fn whole_wave_section_marks_saved_mask_and_vgpr_live_out() {
+    let mut w = prologue_lane_bit_test();
+    w.extend([
+        v_and_b32_sv(4, 1, 2), // v4 = (s1 & (1 << lane))
+        v_mov_imm(5, 0x1111)[0],
+        v_mov_imm(5, 0x1111)[1],
+        s_and_saveexec_b32(6, 0x6A), // outer guard (m0)
+        v_add_nc_u32_iv(5, 0x81, 5), // 1
+        v_xor_b32_iv(5, 0x82, 5),    // 2
+        v_add_nc_u32_iv(5, 0x83, 5), // 3
+        v_xor_b32_iv(5, 0x84, 5),    // 4
+        v_add_nc_u32_iv(5, 0x85, 5), // 5
+        v_cmpx_ne_u32_iv(0x80, 4),   // narrows EXEC inside region; lane_bits read ONLY by section!
+        v_add_nc_u32_iv(5, 0x86, 5), // 6 (under nested guard m0 & m1)
+        // Whole-wave section starts here: saves narrowed EXEC into s7, masks v5 by s7, restores EXEC.
+        s_or_saveexec_b32_neg1(7),
+    ]);
+    w.extend(v_cndmask_b32_e64(8, 0x80, 0x105, 7)); // v8 = s7 ? v5 : 0 (Shape::Masked)
+    w.push(s_restore_exec_b32(7)); // sec.end
+    w.push(s_restore_exec_b32(6));
+    w.extend(buffer_store_dword(8, 20, 12, 0));
+    w.push(S_ENDPGM);
+
+    let native = standard_native(&w, 32, 0);
+    let p = spill::build(&native).expect("spill::build");
+    assert!(!super::wave::sections(&p, 0).is_empty(), "expected whole-wave section");
+    let arms = assert_64_mask_equivalence(&native, 6, &BTreeMap::new(), |mask| {
+        vec![mask, mask.rotate_right(1) & 0x3F, 0, 0, 0]
+    });
+    assert!(
+        cond_br_count(&arms[1].module) >= 1,
+        "pre-section guarded stretch should coalesce into a region"
+    );
+}
+
+/// 12. Lazy `mask_dword` consumer splitters (Finding 2): an `Atom::Opaque` guard
+///     or VALU selector (`v_cndmask_b32` reading an opaque mask) must split so
+///     `mask_dword` / lane-bit extraction never runs under a narrowed region.
+#[test]
+fn opaque_mask_guard_and_selector_split_region() {
+    // Part A: `Atom::Opaque(s0)` directly in `EXEC` guard.
+    let mut wa = vec![s_mov_b32(5, 0x80)];
+    wa.extend(s_load_dwordx4(12, 4, 0x20));
+    wa.extend([
+        v_lshlrev_b32_iv(20, 0x82, 0),
+        v_mov_imm(5, 7)[0],
+        v_mov_imm(5, 7)[1],
+        s_and_saveexec_b32(6, 0), // s0 is an untracked scalar -> Atom::Opaque(s0)
+        v_add_nc_u32_iv(5, 0x81, 5),
+        v_xor_b32_iv(5, 0x82, 5),
+        v_add_nc_u32_iv(5, 0x83, 5),
+        v_xor_b32_iv(5, 0x84, 5),
+        v_add_nc_u32_iv(5, 0x85, 5),
+        v_xor_b32_iv(5, 0x86, 5),
+        s_restore_exec_b32(6),
+    ]);
+    wa.extend(buffer_store_dword(5, 20, 12, 0));
+    wa.push(S_ENDPGM);
+    let native_a = standard_native(&wa, 32, 0);
+    let arms_a = assert_64_mask_equivalence(&native_a, 6, &BTreeMap::new(), |mask| {
+        vec![mask, 0, 0, 0, 0]
+    });
+    assert_eq!(
+        cond_br_count(&arms_a[1].module),
+        0,
+        "Atom::Opaque outer guard must split and emit 0 region diamonds"
+    );
+
+    // Part B: `v_cndmask_b32_e64` selecting on a tracked mask containing `Atom::Opaque(s1)`
+    // in the middle of an otherwise clean guarded stretch splits it into two regions.
+    // (`s_bcnt1` on an unrelated mask enables `console_lanes` so `Atom::Opaque(s1)` lowers.)
+    let mut wb = prologue_lane_bit_test();
+    wb.extend([
+        v_and_b32_sv(4, 1, 2),
+        v_mov_imm(5, 3)[0],
+        v_mov_imm(5, 3)[1],
+        v_mov_imm(7, 9)[0],
+        v_mov_imm(7, 9)[1],
+        s_and_b32(8, 0x6A, 1), // s8 = vcc & s1 (tracked mask with Atom::Opaque(s1))
+        s_bcnt1_i32_b32(9, 8), // enables `console_lanes` (reads s8 as data; vcc stays clean)
+        s_and_saveexec_b32(6, 0x6A),
+        v_add_nc_u32_iv(5, 0x81, 5), // 1
+        v_xor_b32_iv(5, 0x82, 5),    // 2
+        v_add_nc_u32_iv(5, 0x83, 5), // 3
+        v_xor_b32_iv(5, 0x84, 5),    // 4
+        v_add_nc_u32_iv(5, 0x85, 5), // 5
+        v_xor_b32_iv(5, 0x86, 5),    // 6
+    ]);
+    wb.extend(v_cndmask_b32_e64(5, 0x105, 0x107, 8)); // opaque selector -> splitter!
+    wb.extend([
+        v_add_nc_u32_iv(5, 0x81, 5), // 1
+        v_xor_b32_iv(5, 0x82, 5),    // 2
+        v_add_nc_u32_iv(5, 0x83, 5), // 3
+        v_xor_b32_iv(5, 0x84, 5),    // 4
+        v_add_nc_u32_iv(5, 0x85, 5), // 5
+        v_xor_b32_iv(5, 0x86, 5),    // 6
+        s_restore_exec_b32(6),
+    ]);
+    wb.extend(buffer_store_dword(5, 20, 12, 0));
+    wb.push(S_ENDPGM);
+    let native_b = standard_native(&wb, 32, 0);
+    let arms_b = assert_64_mask_equivalence(&native_b, 6, &BTreeMap::new(), |mask| {
+        vec![mask, mask ^ 0x2A, 0, 0, 0]
+    });
+    assert_eq!(
+        cond_br_count(&arms_b[1].module),
+        2,
+        "v_cndmask_b32 with Atom::Opaque selector must split into 2 regions"
+    );
+}
+
+/// 13. SGPR hoist cap (`MAX_HOISTED_SGPR_DWORDS = 16`): a long guarded stretch
+///     interleaved with >16 hoisted SGPR dwords splits into multiple regions
+///     rather than hoisting every scalar into one `head_blk`.
+#[test]
+fn sgpr_hoist_cap_splits_long_scalar_interleaved_region() {
+    let mut w = prologue_lane_bit_test();
+    w.extend([
+        v_mov_imm(5, 1)[0],
+        v_mov_imm(5, 1)[1],
+        s_and_saveexec_b32(6, 0x6A),
+    ]);
+    // 25 independent `s_add_u32` writes (> 16 SGPR dwords), interleaved with guarded VALU ops,
+    // leaving >= 6 VALU ops after the cap split so a second region also qualifies under T_B=6.
+    for i in 0..25u8 {
+        let sdst = 20 + i;
+        w.push(s_add_u32(sdst, 2, 3));
+        w.push(v_add_nc_u32_sv(5, sdst, 5));
+    }
+    w.push(s_restore_exec_b32(6));
+    w.extend(buffer_store_dword(5, 20, 12, 0));
+    w.push(S_ENDPGM);
+
+    let native = standard_native(&w, 32, 0);
+    let arms = assert_64_mask_equivalence(&native, 6, &BTreeMap::new(), |mask| {
+        vec![mask, 0, 3, 5, 0]
+    });
+    assert!(
+        cond_br_count(&arms[1].module) >= 2,
+        "25 hoisted SGPR dwords must split past the 16-dword hoist cap (got {} CondBr)",
+        cond_br_count(&arms[1].module)
+    );
+}
+
+/// 14. Guarded `ds_read_b32` does not open `begin_guarded` in baseline lowering
+///     (`ds.rs:479-499`), so a tiny `< min_valu` stretch containing only
+///     `ds_read_b32` stays branchless instead of opening a spurious diamond.
+#[test]
+fn guarded_ds_read_stays_branchless_below_valu_threshold() {
+    let mut w = prologue_lane_bit_test();
+    w.extend([
+        v_mov_imm(5, 0x55)[0],
+        v_mov_imm(5, 0x55)[1],
+        v_add_nc_u32_iv(6, 0x90, 0),
+    ]);
+    w.extend(ds_write_b32(20, 6));
+    w.extend([
+        0xBF8A_0000, // s_barrier
+        s_and_saveexec_b32(6, 0x6A),
+        v_add_nc_u32_iv(7, 0x80, 20), // 1
+    ]);
+    w.extend(ds_read_b32(5, 7)); // 2 (ds_read does NOT count as branch-opening mem_op)
+    w.extend([
+        v_cmp_lt_u32_iv(0x92, 5),
+        s_restore_exec_b32(6),
+    ]);
+    w.extend(buffer_store_dword(5, 20, 12, 0));
+    w.push(S_ENDPGM);
+
+    let native = standard_native(&w, 32, 1);
+    let arms = assert_64_mask_equivalence(&native, 6, &BTreeMap::new(), |mask| {
+        vec![mask, 0, 0, 0, 0]
+    });
+    let base_brs = cond_br_count(&arms[0].module);
+    assert_eq!(
+        cond_br_count(&arms[1].module),
+        base_brs,
+        "tiny ds_read stretch must add 0 CondBr under T_B (2367)"
+    );
+    assert_eq!(
+        cond_br_count(&arms[3].module),
+        base_brs,
+        "tiny ds_read stretch must add 0 CondBr under T_A (6463)"
+    );
+}
+
+/// 15. `scalar_inst_reads` (Finding 3): a candidate hoisted `Smem` whose
+///     descriptor `Source::Lanes` selects via a tracked mask must report both
+///     the mask `Value` and every `Atom::{Lane, Uniform, Opaque}` value (plus
+///     `pair_high` for `Opaque`) so hoisting never crosses an inner definition.
+#[test]
+fn scalar_inst_reads_tracks_source_lanes_mask_atoms() {
+    let mut w = prologue_lane_bit_test();
+    w.extend([
+        v_and_b32_sv(4, 1, 2),
+        s_and_b32(8, 0x6A, 1), // tracked mask combining Atom::Lane(vcc) & Atom::Opaque(s1)
+        s_restore_exec_b32(6),
+        S_ENDPGM,
+    ]);
+    let native = standard_native(&w, 32, 0);
+    let p = spill::build(&native).expect("spill::build");
+    let st = structure::structure(&p).expect("structure");
+    // Locate the `s_and_b32 s8, vcc_lo, s1` write value in `st.masks`.
+    let (s8_val, s8_bool) = p.blocks[0]
+        .insts
+        .iter()
+        .find_map(|inst| {
+            (inst.name() == "s_and_b32")
+                .then(|| inst.write(crate::ir::Reg::S(8)))
+                .flatten()
+                .and_then(|v| st.masks.get(&v).map(|&b| (v, b)))
+        })
+        .expect("expected tracked mask s8");
+    let atoms = st.bools.support(s8_bool);
+    let lane_val = atoms
+        .iter()
+        .find_map(|a| match *a {
+            structure::Atom::Lane(v) => Some(v),
+            _ => None,
+        })
+        .expect("expected Atom::Lane");
+    let opaque_val = atoms
+        .iter()
+        .find_map(|a| match *a {
+            structure::Atom::Opaque(v) => Some(v),
+            _ => None,
+        })
+        .expect("expected Atom::Opaque");
+    let fake_hi = crate::ir::Value(999_999);
+    let src = resource::Source::Lanes {
+        mask: s8_val,
+        args: vec![resource::Source::Constant(vec![0; 4]), resource::Source::Constant(vec![1; 4])],
+    };
+    let mut descriptors = HashMap::new();
+    descriptors.insert(((0usize, 0usize), false), &src);
+    let reads = lower::guard_region::scalar_inst_reads(
+        &p,
+        &st,
+        &HashMap::new(),
+        &descriptors,
+        |v| (v == opaque_val).then_some(fake_hi),
+        0,
+        0,
+    );
+    assert!(reads.contains(&s8_val), "must include Source::Lanes mask value");
+    assert!(reads.contains(&lane_val), "must include Atom::Lane dependency");
+    assert!(reads.contains(&opaque_val), "must include Atom::Opaque dependency");
+    assert!(reads.contains(&fake_hi), "must include pair_high of Atom::Opaque");
+}
+
+/// 16. `reads_mask_operand_as_data` (Finding 2b): `v_cndmask_b32` `src[2]` is
+///     skipped ONLY when `code` is in `st.masks`; when untracked, both `code`
+///     (e.g. a `st.highs` dword) and `code + 1` in Wave64 are flagged as
+///     mask-as-data consumers.
+#[test]
+fn untracked_cndmask_src2_flags_tracked_mask_lo_and_wave64_hi() {
+    // Wave64 shader: `v_cmp_ne_u32` writes `vcc` (`s106` in `st.masks`, `s107` in `st.highs`).
+    // Then `v_cndmask_b32_e64` passes `src[2] = s105` (untracked `s105`, while `s106 = code+1`
+    // IS a tracked mask!) and another passes `src[2] = s107` (`st.highs`, not in `st.masks`).
+    let mut w = vec![
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0x7D8A_0080, // v_cmp_ne_u32_e32 vcc, 0, v0  -> s106 in st.masks, s107 in st.highs
+        0xBE95_0380, // s_mov_b32 s21, 0
+    ];
+    // `v_cndmask_b32_e64 v5, v0, v0, s105` (code=105 untracked, code+1=106 in st.masks!)
+    w.extend(v_cndmask_b32_e64(5, 0x100, 0x100, 105));
+    // `v_cndmask_b32_e64 v6, v0, v0, s107` (code=107 in st.highs, not in st.masks!)
+    w.extend(v_cndmask_b32_e64(6, 0x100, 0x100, 107));
+    // `v_cndmask_b32_e64 v7, v0, v0, vcc_lo` (code=106 in st.masks -> normal selector!)
+    w.extend(v_cndmask_b32_e64(7, 0x100, 0x100, 106));
+    w.push(S_ENDPGM);
+    let mut native = standard_native(&w, 64, 0);
+    native.wave64 = true;
+    let p = spill::build(&native).expect("spill::build");
+    let st = structure::structure(&p).expect("structure");
+    let cndmasks: Vec<&crate::ir::Inst> = p.blocks[0]
+        .insts
+        .iter()
+        .filter(|i| i.name() == "v_cndmask_b32")
+        .collect();
+    assert_eq!(cndmasks.len(), 3);
+    assert!(
+        lower::guard_region::reads_mask_operand_as_data(true, &st, cndmasks[0]),
+        "wave64 untracked src[2] whose code+1 is a tracked mask must flag mask-as-data"
+    );
+    assert!(
+        lower::guard_region::reads_mask_operand_as_data(true, &st, cndmasks[1]),
+        "src[2] holding a st.highs dword (not in st.masks) must flag mask-as-data"
+    );
+    assert!(
+        !lower::guard_region::reads_mask_operand_as_data(true, &st, cndmasks[2]),
+        "normal src[2] in st.masks must NOT flag mask-as-data"
+    );
 }

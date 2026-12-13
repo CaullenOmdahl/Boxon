@@ -10,24 +10,32 @@
 //! as one `head -> then -> join` diamond:
 //!
 //! - **I1 (Hard splitters):** `s_barrier`, `Exp`, `Ds` under `split_lds`,
-//!   whole-wave sections (`self.sections`), waterfall compares, DPP, and
+//!   whole-wave sections (`self.sections`, inclusive `s..=sec.end`), waterfall
+//!   compares, `Atom::Opaque` guard/selector/descriptor consumers, DPP, and
 //!   cross-lane/wave ops (`ds_swizzle*`, `ds_*permute*`, `v_mbcnt*`,
 //!   `v_readlane*`, `v_readfirstlane*`, `v_writelane*`, `v_permlane*`) split.
 //! - **I2 (Mask-as-data / ballot splitters):** Any op reading a lane mask or
-//!   `scc_some` as data, or writing a mask/`scc_some` read as data elsewhere,
+//!   `scc_some` as data (including untracked `v_cndmask_b32`/`_co_ci_` `src[2]`
+//!   low/high dwords), or writing a mask/`scc_some` read as data elsewhere,
 //!   splits so wave-wide ballots always run with full block participation.
 //! - **I3 (Scalar handling):** `s_nop`/`s_waitcnt*` and pure DXIL-no-op
 //!   `EXEC`/mask `Sop`s pass through; independent pure `Sop`s and pre-write
-//!   `Smem` loads hoist into `head` before `CondBr`.
+//!   `Smem` loads (tracking `Source::Lanes` mask atoms) hoist into `head`
+//!   before `CondBr` up to `MAX_HOISTED_SGPR_DWORDS` (`16`) per region so long
+//!   scalar-interleaved stretches split cleanly instead of spilling SGPRs.
 //! - **I4 (Guard & `DispatchX` preservation):** `self.cur_ir_guard` keeps the
 //!   original IR guard (`valu_ops.rs`) and `effect_guard` keeps `partial_active`.
 //! - **I5 (Exact `join` merges):** Live-out VGPR entering values resolve in
-//!   `head` before `CondBr` (`0` fallback matches `write_placed`); live-out
-//!   `lane_bits` merge via `Phi(then_bit, false)` (`0`-outside-`EXEC`).
+//!   `head` before `CondBr` (`0` fallback matches `write_placed`; `mask_ok` is
+//!   restored before `boolean(region.guard)`), `self.sections` `Shape` inputs
+//!   and masks count as external uses, and live-out `lane_bits` merge via
+//!   `Phi(then_bit, false)` (`0`-outside-`EXEC`).
 //! - **I6 (Float cache, flat-run bounds, cost filter):** Inner writes are
 //!   evicted from `self.floats` on exit, `flat_load_run` never crosses region
 //!   bounds, and regions require `mem_ops >= 1 || valu_writes >= min_valu` (`6`,
-//!   or `4` with [`super::bitcode::opt::REGIONS_T4`]).
+//!   or `4` with [`super::bitcode::opt::REGIONS_T4`]), where `mem_ops` counts
+//!   only ops that open `begin_guarded` in baseline (`Buffer`/`Image`/`Flat`/
+//!   non-`ds_read` `Ds`; `ds_read*` counts as `valu_writes`).
 //!
 //! Ownership & Threading: Single-threaded methods on `&mut Lower<'a>` invoked
 //! per shader translation with no shared global mutable state.
@@ -70,6 +78,10 @@ struct UseIndex {
     lane_atom_uses: HashMap<Value, Vec<UseSite>>,
     uniform_atoms: HashSet<Value>,
     masks_read_as_data: HashSet<Value>,
+    /// Instructions whose guard, VALU selector mask, or descriptor `Source::Lanes`
+    /// mask depends on an `Atom::Opaque` (requires lazy `mask_dword` / full-wave
+    /// participation; must split in `is_hard_splitter`).
+    opaque_sites: HashSet<(usize, usize)>,
 }
 
 struct UseBuilder<'a, F: Fn(Value) -> Option<Value>> {
@@ -81,7 +93,7 @@ struct UseBuilder<'a, F: Fn(Value) -> Option<Value>> {
 }
 
 impl<'a, F: Fn(Value) -> Option<Value>> UseBuilder<'a, F> {
-    fn record_atoms(&mut self, b: Bool, site: UseSite) {
+    fn record_atoms(&mut self, b: Bool, site: UseSite, origin: Option<(usize, usize)>) {
         let st = self.x.st;
         let atoms = self.cache.entry(b).or_insert_with(|| st.bools.support(b));
         for &a in atoms.iter() {
@@ -92,6 +104,9 @@ impl<'a, F: Fn(Value) -> Option<Value>> UseBuilder<'a, F> {
                     self.idx.val_uses.entry(v).or_default().push(site);
                 }
                 Atom::Opaque(v) => {
+                    if let Some(pos) = origin {
+                        self.idx.opaque_sites.insert(pos);
+                    }
                     for x in std::iter::once(v).chain((self.pair_high)(v)) {
                         self.opaque.insert(x);
                         self.idx.val_uses.entry(x).or_default().push(site);
@@ -109,7 +124,13 @@ impl<'a, F: Fn(Value) -> Option<Value>> UseBuilder<'a, F> {
         }
     }
 
-    fn record_source(&mut self, scalar: &HashMap<Site, Address>, src: &Source, site: UseSite) {
+    fn record_source(
+        &mut self,
+        scalar: &HashMap<Site, Address>,
+        src: &Source,
+        site: UseSite,
+        origin: Option<(usize, usize)>,
+    ) {
         let mut masks = Vec::new();
         walk_source(
             self.x.p,
@@ -121,14 +142,18 @@ impl<'a, F: Fn(Value) -> Option<Value>> UseBuilder<'a, F> {
         );
         for (m, s) in masks {
             if let Some(&mb) = self.x.st.masks.get(&m) {
-                self.record_atoms(mb, s);
+                self.record_atoms(mb, s, origin);
             }
         }
     }
 }
 
 impl UseIndex {
-    fn build(x: &Parts<'_>, pair_high: impl Fn(Value) -> Option<Value>) -> Self {
+    fn build(
+        x: &Parts<'_>,
+        sections: &HashMap<usize, HashMap<usize, super::wave::Section>>,
+        pair_high: impl Fn(Value) -> Option<Value>,
+    ) -> Self {
         let (p, st) = (x.p, x.st);
         let mut bld = UseBuilder {
             x,
@@ -138,6 +163,7 @@ impl UseIndex {
                 lane_atom_uses: HashMap::new(),
                 uniform_atoms: HashSet::new(),
                 masks_read_as_data: HashSet::new(),
+                opaque_sites: HashSet::new(),
             },
             opaque: HashSet::new(),
             cache: HashMap::new(),
@@ -157,7 +183,7 @@ impl UseIndex {
             }
             for (i, inst) in block.insts.iter().enumerate() {
                 let site = UseSite::Inst(b, i);
-                let data_mask_op = reads_mask_as_data(st, inst) || reads_mask_operand_as_data(st, inst);
+                let data_mask_op = reads_mask_as_data(st, inst) || reads_mask_operand_as_data(p.wave64, st, inst);
                 for &(r, v) in &inst.reads {
                     bld.idx.val_uses.entry(v).or_default().push(site);
                     if data_mask_op && is_tracked_mask(st, v) {
@@ -168,7 +194,7 @@ impl UseIndex {
                     }
                 }
                 if let Some(g) = st.guards[b][i] {
-                    bld.record_atoms(g, site);
+                    bld.record_atoms(g, site, Some((b, i)));
                 }
                 if let Fields::Valu(vf) = &inst.fields {
                     let name = inst.name();
@@ -185,16 +211,40 @@ impl UseIndex {
                     if let Some(mv) = mask_val
                         && let Some(&mb) = st.masks.get(&mv)
                     {
-                        bld.record_atoms(mb, site);
+                        bld.record_atoms(mb, site, Some((b, i)));
                     }
                 }
             }
             if let LaneExit::Branch { when, .. } = st.exits[b] {
-                bld.record_atoms(when, UseSite::Outside);
+                bld.record_atoms(when, UseSite::Outside, None);
             }
         }
         for args in st.phi_masks.values() {
-            args.iter().for_each(|&g| bld.record_atoms(g, UseSite::Outside));
+            args.iter().for_each(|&g| bld.record_atoms(g, UseSite::Outside, None));
+        }
+        // INVARIANT (#228): whole-wave sections materialize `Shape` values/masks
+        // in `wave_ops::shape`, bypassing inner reads; mark them live outside.
+        for sec in sections.values().flat_map(|m| m.values()) {
+            for &shape in sec.shapes.values().chain(sec.reads.values()) {
+                let mut mark = |v| bld.idx.val_uses.entry(v).or_default().push(UseSite::Outside);
+                match shape {
+                    super::wave::Shape::K(_) => {}
+                    super::wave::Shape::Value(src) => mark(src),
+                    super::wave::Shape::Masked(src, mask, _)
+                    | super::wave::Shape::Active(_, src, mask, _)
+                    | super::wave::Shape::Prefix(_, src, mask, _, _) => {
+                        mark(src);
+                        mark(mask);
+                        if let Some(&mb) = st.masks.get(&mask) { bld.record_atoms(mb, UseSite::Outside, None); }
+                    }
+                    super::wave::Shape::ActiveF64(lo, hi, mask, _) => {
+                        mark(lo);
+                        mark(hi);
+                        mark(mask);
+                        if let Some(&mb) = st.masks.get(&mask) { bld.record_atoms(mb, UseSite::Outside, None); }
+                    }
+                }
+            }
         }
         let scalar_map: HashMap<Site, Address> = x.res.scalar.iter().copied().collect();
         for &(site, addr) in &x.res.scalar {
@@ -203,7 +253,7 @@ impl UseIndex {
             }
         }
         for d in &x.res.descriptors {
-            bld.record_source(&scalar_map, &d.source, UseSite::Inst(d.site.0, d.site.1));
+            bld.record_source(&scalar_map, &d.source, UseSite::Inst(d.site.0, d.site.1), Some(d.site));
         }
         for u in bld.idx.uniform_atoms.iter().copied().collect::<Vec<_>>() {
             if st.scc_some.contains_key(&u) || is_tracked_mask(st, u) {
@@ -215,7 +265,7 @@ impl UseIndex {
         }
         for m in bld.idx.masks_read_as_data.iter().copied().collect::<Vec<_>>() {
             if let Some(&b) = st.masks.get(&m).or_else(|| st.scc_some.get(&m)) {
-                bld.record_atoms(b, UseSite::Outside);
+                bld.record_atoms(b, UseSite::Outside, None);
             }
         }
         bld.idx
@@ -238,7 +288,7 @@ fn is_tracked_mask(st: &Structured, v: Value) -> bool {
 /// Catches scalar mask operands read as data beyond `reads_mask_as_data`
 /// (`src[0]`/`src[1]` of `v_cndmask_b32`/`_co_ci_`, or non-`EXEC` mask scalars
 /// on memory/image/buffer ops).
-fn reads_mask_operand_as_data(st: &Structured, inst: &Inst) -> bool {
+pub(in super::super) fn reads_mask_operand_as_data(wave64: bool, st: &Structured, inst: &Inst) -> bool {
     let reads_non_exec = || {
         inst.reads.iter().any(|&(r, v)| matches!(r, Reg::S(c) if c != EXEC && c != EXEC + 1) && is_tracked_mask(st, v))
     };
@@ -249,11 +299,15 @@ fn reads_mask_operand_as_data(st: &Structured, inst: &Inst) -> bool {
                 && reads_non_exec()
         }
         Fields::Valu(v) => {
-            let skip2 = inst.name() == "v_cndmask_b32" || inst.name().contains("_co_ci_");
+            let sel2 = inst.name() == "v_cndmask_b32" || inst.name().contains("_co_ci_");
             v.src.iter().enumerate().any(|(k, op)| {
-                !(skip2 && k == 2)
-                    && matches!(*op, Operand::Scalar { code, .. }
-                        if code != NULL && inst.read(Reg::S(code)).is_some_and(|val| is_tracked_mask(st, val)))
+                let Operand::Scalar { code, .. } = *op else { return false };
+                if code == NULL { return false; }
+                let lo_val = inst.read(Reg::S(code));
+                if sel2 && k == 2 && lo_val.is_some_and(|val| st.masks.contains_key(&val)) { return false; }
+                lo_val.is_some_and(|val| is_tracked_mask(st, val))
+                    || (sel2 && k == 2 && wave64
+                        && inst.read(Reg::S(code.wrapping_add(1))).is_some_and(|val| is_tracked_mask(st, val)))
             })
         }
         Fields::Buffer { .. } | Fields::Image { .. } | Fields::Ds { .. } | Fields::Flat { .. } => reads_non_exec(),
@@ -294,7 +348,7 @@ fn walk_source(
         }
         Source::Built { address, .. } => address.dynamic.into_iter().for_each(|v| on_val(v, out)),
         Source::Constant(_) => {}
-        Source::Phi { args, .. } => args.iter().for_each(|a| walk_source(p, scalar, a, out, on_val, on_mask)),
+        Source::Phi { args, .. } => args.iter().for_each(|a| walk_source(p, scalar, a, true, on_val, on_mask)),
         Source::Select { scc, args } => {
             on_val(*scc, out);
             args.iter().for_each(|a| walk_source(p, scalar, a, out, on_val, on_mask));
@@ -311,17 +365,32 @@ fn walk_source(
 
 /// Collects all SSA values read (directly or via `Resources`) by a candidate
 /// hoistable scalar instruction at `(b, k)`.
-fn scalar_inst_reads(
+pub(in super::super) fn scalar_inst_reads(
     p: &Program,
+    st: &Structured,
     scalar: &HashMap<Site, Address>,
     descriptors: &HashMap<(Site, bool), &Source>,
+    pair_high: impl Fn(Value) -> Option<Value>,
     b: usize,
     k: usize,
 ) -> Vec<Value> {
     let mut out: Vec<Value> = p.blocks[b].insts[k].reads.iter().map(|r| r.1).collect();
     out.extend(scalar.get(&(b, k)).and_then(|a| a.dynamic));
     if let Some(&src) = descriptors.get(&((b, k), false)) {
-        walk_source(p, scalar, src, false, &mut |v, _| out.push(v), &mut |_, _| {});
+        let mut masks = Vec::new();
+        walk_source(p, scalar, src, false, &mut |v, _| out.push(v), &mut |m, _| masks.push(m));
+        for m in masks {
+            out.push(m);
+            if let Some(&mb) = st.masks.get(&m) {
+                for a in st.bools.support(mb) {
+                    match a {
+                        Atom::Lane(v) | Atom::Uniform(v) => out.push(v),
+                        Atom::Opaque(v) => { out.push(v); out.extend(pair_high(v)); }
+                        Atom::Phi(_) | Atom::Quad(_) | Atom::Constant(_) => {}
+                    }
+                }
+            }
+        }
     }
     out
 }
@@ -341,7 +410,7 @@ impl<'a> Lower<'a> {
             return;
         }
         let min_valu: usize = if opt & super::bitcode::opt::REGIONS_T4 != 0 { 4 } else { 6 };
-        let uses = UseIndex::build(self.x, |lo| self.pair_high(lo));
+        let uses = UseIndex::build(self.x, &self.sections, |lo| self.pair_high(lo));
         for b in 0..self.x.p.blocks.len() {
             if lifted_loops.contains_key(&b) || self.x.p.blocks[b].insts.is_empty() {
                 continue;
@@ -354,7 +423,10 @@ impl<'a> Lower<'a> {
     }
 
     fn is_hard_splitter(&self, b: usize, k: usize, in_section: &[bool], uses: &UseIndex) -> bool {
-        if in_section[k] || self.x.res.waterfall.compares.contains(&(b, k)) {
+        if in_section[k]
+            || self.x.res.waterfall.compares.contains(&(b, k))
+            || uses.opaque_sites.contains(&(b, k))
+        {
             return true;
         }
         let inst = &self.x.p.blocks[b].insts[k];
@@ -371,7 +443,7 @@ impl<'a> Lower<'a> {
             || matches!(&inst.fields, Fields::Valu(v) if v.dpp.is_some());
         // INVARIANT (#228, I2): ballot / mask-as-data / scc_some ops split.
         let mask_data = reads_mask_as_data(st, inst)
-            || reads_mask_operand_as_data(st, inst)
+            || reads_mask_operand_as_data(self.x.p.wave64, st, inst)
             || inst.reads.iter().any(|&(r, v)| r == Reg::Scc && st.scc_some.contains_key(&v))
             || inst.writes.iter().any(|&(_, w)| uses.masks_read_as_data.contains(&w));
         cross_lane || mask_data
@@ -383,12 +455,21 @@ impl<'a> Lower<'a> {
         let mut in_section = vec![false; insts.len()];
         if let Some(secs) = self.sections.get(&b) {
             for (&s, sec) in secs {
-                in_section[s..sec.end.min(insts.len())].fill(true);
+                in_section[s..sec.end.saturating_add(1).min(insts.len())].fill(true);
             }
         }
-        let is_mem = |f: &Fields| {
-            matches!(f, Fields::Buffer { .. } | Fields::Image { .. } | Fields::Ds { .. } | Fields::Flat { .. })
+        // INVARIANT (#228): Only ops opening `begin_guarded` in baseline count as
+        // `guarded_mem`; `ds_read*` loads unconditionally (`ds.rs:425-499`) and
+        // counts as `valu_writes` so tiny `ds_read` stretches stay branchless.
+        let is_guarded_mem = |inst: &Inst| match &inst.fields {
+            Fields::Buffer { .. } | Fields::Image { .. } | Fields::Flat { .. } => true,
+            Fields::Ds { .. } => !inst.name().starts_with("ds_read"),
+            _ => false,
         };
+        // INVARIANT (#228): Cap hoisted SGPR dwords per region at 16 so long
+        // scalar-interleaved stretches split rather than blowing RDNA's SGPR file.
+        const MAX_HOISTED_SGPR_DWORDS: usize = 16;
+        let sgpr_write_dwords = |inst: &Inst| inst.writes.iter().filter(|&&(r, _)| matches!(r, Reg::S(_))).count();
         let (mut out, mut i) = (HashMap::new(), 0);
         while i < insts.len() {
             let Some(outer_g) = st.guards[b][i] else {
@@ -404,11 +485,12 @@ impl<'a> Lower<'a> {
             }
             let (start, mut last_vec_end, mut hoisted_at_last_vec) = (i, i + 1, 0usize);
             let mut hoisted_scalars = Vec::new();
+            let mut hoisted_sgpr_dwords = 0usize;
             let mut inner_defs: HashSet<Value> = insts[i].writes.iter().map(|w| w.1).collect();
             let mut seen_mem_write = is_mem_write(&insts[i]);
-            let mut mem_ops = usize::from(is_mem(&insts[i].fields));
+            let mut mem_ops = usize::from(is_guarded_mem(&insts[i]));
             let mut valu_writes = usize::from(
-                !is_mem(&insts[i].fields) && insts[i].writes.iter().any(|&(r, _)| matches!(r, Reg::V(_))),
+                !is_guarded_mem(&insts[i]) && insts[i].writes.iter().any(|&(r, _)| matches!(r, Reg::V(_))),
             );
             for (k, inst) in insts.iter().enumerate().skip(i + 1) {
                 if self.is_hard_splitter(b, k, &in_section, uses) {
@@ -426,7 +508,7 @@ impl<'a> Lower<'a> {
                         }
                         inner_defs.extend(inst.writes.iter().map(|w| w.1));
                         seen_mem_write |= is_mem_write(inst);
-                        if is_mem(&inst.fields) {
+                        if is_guarded_mem(inst) {
                             mem_ops += 1;
                         } else if inst.writes.iter().any(|&(r, _)| matches!(r, Reg::V(_))) {
                             valu_writes += 1;
@@ -450,26 +532,32 @@ impl<'a> Lower<'a> {
                             inner_defs.extend(inst.writes.iter().map(|w| w.1));
                             continue;
                         }
-                        if matches!(name, "s_setreg_imm32_b32" | "s_setreg_b32" | "s_swappc_b64" | "s_version")
+                        let dwords = sgpr_write_dwords(inst);
+                        if hoisted_sgpr_dwords + dwords > MAX_HOISTED_SGPR_DWORDS
+                            || matches!(name, "s_setreg_imm32_b32" | "s_setreg_b32" | "s_swappc_b64" | "s_version")
                             || name.starts_with("s_waitcnt")
-                            || scalar_inst_reads(p, &self.scalar, &self.descriptors, b, k)
+                            || scalar_inst_reads(p, st, &self.scalar, &self.descriptors, |lo| self.pair_high(lo), b, k)
                                 .iter()
                                 .any(|v| inner_defs.contains(v))
                         {
                             break;
                         }
+                        hoisted_sgpr_dwords += dwords;
                         hoisted_scalars.push(k);
                     }
                     Fields::Smem { .. } => {
+                        let dwords = sgpr_write_dwords(inst);
                         if seen_mem_write
+                            || hoisted_sgpr_dwords + dwords > MAX_HOISTED_SGPR_DWORDS
                             || !(name.starts_with("s_load_") || name.starts_with("s_buffer_load_"))
                             || self.x.res.waterfall.loads.contains(&(b, k))
-                            || scalar_inst_reads(p, &self.scalar, &self.descriptors, b, k)
+                            || scalar_inst_reads(p, st, &self.scalar, &self.descriptors, |lo| self.pair_high(lo), b, k)
                                 .iter()
                                 .any(|v| inner_defs.contains(v))
                         {
                             break;
                         }
+                        hoisted_sgpr_dwords += dwords;
                         hoisted_scalars.push(k);
                     }
                 }
@@ -544,6 +632,7 @@ impl<'a> Lower<'a> {
             .iter()
             .map(|lv| (lv.val, lv.first_entering.and_then(|o| self.i32_of(o).ok()).unwrap_or_else(|| self.s.m.i32(0))))
             .collect();
+        self.mask_ok = self.mask_data == MaskData::Console;
         let offset = self.x.p.blocks[b].insts[region.start].machine.offset;
         let cond = self.boolean(region.guard, self.cur).map_err(|w| unsupported(offset, w))?;
         let head_blk = self.cur;

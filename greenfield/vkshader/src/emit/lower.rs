@@ -520,7 +520,7 @@ mod control_flow;
 #[path = "lower/ds.rs"]
 mod ds;
 #[path = "lower/guard_region.rs"]
-mod guard_region;
+pub(super) mod guard_region;
 #[path = "lower/handles.rs"]
 mod handles;
 #[path = "lower/image.rs"]
@@ -1139,19 +1139,9 @@ impl<'a> Lower<'a> {
                     if p.blocks[b].insts[i].name() == "v_readfirstlane_b32" {
                         self.pair_readfirstlane_inst(b, i)?;
                     } else {
-                        if let Some(region) = self.guard_regions.get(&b).and_then(|m| m.get(&i)).cloned() {
-                    self.lower_guard_region(b, &region)?;
-                    i = region.end;
-                    continue;
-                }
-                self.inst(b, i)?;
+                        self.inst(b, i)?;
                         self.swap_pair_half(1);
-                        if let Some(region) = self.guard_regions.get(&b).and_then(|m| m.get(&i)).cloned() {
-                    self.lower_guard_region(b, &region)?;
-                    i = region.end;
-                    continue;
-                }
-                self.inst(b, i)?;
+                        self.inst(b, i)?;
                         self.swap_pair_half(0);
                     }
                     i += 1;
