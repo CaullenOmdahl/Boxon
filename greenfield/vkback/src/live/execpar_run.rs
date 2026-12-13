@@ -216,7 +216,11 @@ impl Live {
         let mut s1_n = 0u64;
         for &(l, v) in items {
             let mark = slabs.marks();
+            // INVARIANT (#313): Stage 1 plans before any tape exists; a Phase 2 optimal-layout
+            // demotion requested here is deferred to a serial replay (`opt_demote_deferred`).
+            self.be.sync.stage1_preparing = true;
             let prep = self.prepare_list_spec(l, v, &mut carry, &mut slabs);
+            self.be.sync.stage1_preparing = false;
             s1_n += 1;
             if let Some(spec) = prep {
                 specs.push(spec);
@@ -227,6 +231,9 @@ impl Live {
                 s1_n = 0;
                 self.flush_parallel_chunk(&mut specs, &mut slabs);
                 self.run_list_inner(l, v, (0..v.len()).map(|i| (i, true)));
+                // INVARIANT (#313): a serial replay applies (and consumes) any demotion this list
+                // deferred while it was being planned; never carry the flag into the next list.
+                self.be.sync.opt_demote_deferred = false;
                 self.sync_fast_view_heaps();
                 self.stats.lists_run += 1;
                 carry = SyncCarry {

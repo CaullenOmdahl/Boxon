@@ -844,6 +844,11 @@ impl Live {
                     if !c.tex_img_deltas.is_empty() || !c.tex_res_deltas.is_empty() {
                         self.be.apply_fast_tex_deltas(&c.tex_img_deltas, &c.tex_res_deltas);
                     }
+                    // INVARIANT (#313): record which sampled view each optimal-layout SRV slot
+                    // shows so a mid-frame UAV demotion can rewrite it in GENERAL immediately.
+                    for &(idx, view) in &c.slot_views {
+                        self.be.desc.slot_view.insert(idx, view);
+                    }
                 }
                 fast_dur = tfp.elapsed();
             }

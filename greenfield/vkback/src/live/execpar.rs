@@ -1133,6 +1133,16 @@ impl Live {
             }
         }
 
+        // INVARIANT (#313): a UAV clear planned above may have asked to demote a Phase 2
+        // optimal-layout image. The one-way `SHADER_READ_ONLY_OPTIMAL -> GENERAL` barrier must be
+        // recorded in Execute order (after earlier lists, before later ones), which the setup
+        // stream cannot provide, so replay this list serially: `run_list_inner` re-plans the clear
+        // with an open command buffer and `demote_opt_layout_on_uav` emits the barrier there.
+        if std::mem::take(&mut self.be.sync.opt_demote_deferred) {
+            self.be.pf_count("execpar: fallback: opt_layout demotion (count only)");
+            return None;
+        }
+
         let scratch_base = self.be.pipes.scratch_next;
         self.be.pipes.scratch_next += n_indirects;
         let mut clamp_head_base = self.be.pipes.clamp_tags.job_head;

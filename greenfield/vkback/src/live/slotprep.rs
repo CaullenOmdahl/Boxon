@@ -160,6 +160,9 @@ pub(super) struct ChunkOut {
     pub(super) fast_commits: [Vec<FastCommit>; COMMIT_SHARDS],
     pub(super) tex_img_deltas: Vec<(u64, u64)>,
     pub(super) tex_res_deltas: Vec<(u64, u64, u32)>,
+    /// `(slot, raw view)` for sampled descriptors of `opt_layout` images this chunk wrote, so
+    /// `optdemote.rs` can rewrite the slot in `GENERAL` on a mid-frame demotion (`#313`).
+    pub(super) slot_views: Vec<(u32, u64)>,
     pub(super) base_idx: usize,
     pub(super) hits: u64,
     pub(super) buf_count: usize,
@@ -505,6 +508,11 @@ impl<'a, 'b> ChunkState<'a, 'b> {
     fn push_tex(&mut self, addr: u64, idx: u32, cache_fast: bool, words: [u32; 3], resource: u64, image: ash::vk::Image, view: ash::vk::ImageView, srv: bool, known_placed: bool, clamped: bool) {
         self.out.tex_count += 1;
         let binding = usize::from(!srv);
+        // INVARIANT (#313): remember which sampled view each slot shows when its image is a
+        // Phase 2 optimal-layout target, so a later demotion can rewrite the slot in GENERAL.
+        if srv && resource != 0 && crate::optlayout::mode() > 0 && self.snap.images.get(&resource).is_some_and(|i| i.opt_layout) {
+            self.out.slot_views.push((idx, ash::vk::Handle::as_raw(view)));
+        }
         let uav_needs_texback = !srv && resource != 0 && self.snap.images.get(&resource).is_some_and(|i| crate::texback::wanted(&i.desc));
         if !uav_needs_texback
             && self.snap.fast_aside

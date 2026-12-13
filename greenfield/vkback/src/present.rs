@@ -457,7 +457,7 @@ impl Presenter {
                         },
                         _ => false,
                     };
-                    // INVARIANT (#313): Under VKB_OPT_LAYOUT=1, opt_layout scene/overlay images
+                    // INVARIANT (#313): Under VKB_OPT_LAYOUT=1|2, opt_layout scene/overlay images
                     // rest in SHADER_READ_ONLY_OPTIMAL: compute compositor samples them directly
                     // in SHADER_READ_ONLY_OPTIMAL, while the blit path transitions src
                     // SHADER_READ_ONLY_OPTIMAL -> TRANSFER_SRC_OPTIMAL -> SHADER_READ_ONLY_OPTIMAL.

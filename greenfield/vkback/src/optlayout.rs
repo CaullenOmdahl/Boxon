@@ -2,9 +2,14 @@
 //!
 //! On RADV NAVI21 (which does not expose `VK_KHR_unified_image_layouts`), leaving color render
 //! targets in `VK_IMAGE_LAYOUT_GENERAL` disables DCC across the entire frame. When opted in via
-//! `VKB_OPT_LAYOUT=1` (default `0` / unset keeps `VK_IMAGE_LAYOUT_GENERAL` everywhere, 100%
-//! bit-identical to `main`), eligible non-UAV color render targets use a **canonical resting
+//! `VKB_OPT_LAYOUT=1|2` (default `0` / unset keeps `VK_IMAGE_LAYOUT_GENERAL` everywhere, 100%
+//! bit-identical to `main`), eligible color render targets use a **canonical resting
 //! layout** of `VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL`:
+//!
+//! - `1` (Phase 1): eligible `!ALLOW_UNORDERED_ACCESS` color render targets only.
+//! - `2` (Phase 2): also `ALLOW_RENDER_TARGET | ALLOW_UNORDERED_ACCESS` targets (optimistic); the
+//!   first real image UAV bind or UAV clear demotes that image one-way to
+//!   `VK_IMAGE_LAYOUT_GENERAL` (`optdemote.rs`). Images that never bind a UAV view stay optimal.
 //!
 //! - Every `opt_layout == true` image rests in `SHADER_READ_ONLY_OPTIMAL` between operations,
 //!   across command lists, across parallel `execpar`/`execworker` tapes, and at `present`.
@@ -42,11 +47,18 @@ const OPT_REST_ACCESS: vk::AccessFlags2 = vk::AccessFlags2::from_raw(
         | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE.as_raw(),
 );
 
-/// Returns `true` when `VKB_OPT_LAYOUT=1` is set (opt-in A/B toggle for #313; default `false`
-/// keeps `VK_IMAGE_LAYOUT_GENERAL` everywhere).
+/// Returns the `VKB_OPT_LAYOUT` mode: `0` (default; `VK_IMAGE_LAYOUT_GENERAL` everywhere), `1`
+/// (Phase 1: eligible non-UAV color render targets only) or `2` (Phase 2: optimistic
+/// `ALLOW_RENDER_TARGET | ALLOW_UNORDERED_ACCESS` targets with lazy one-way demotion). Parsed once;
+/// any other value is `0`.
 #[inline]
-pub(crate) fn enabled() -> bool {
-    crate::envc!("VKB_OPT_LAYOUT").is_ok_and(|v| v == "1")
+pub(crate) fn mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match crate::envc!("VKB_OPT_LAYOUT") {
+        Ok("2") => 2,
+        Ok("1") => 1,
+        _ => 0,
+    })
 }
 
 /// Returns `true` for DXGI `_TYPELESS` formats whose entire DXGI format family contains only an
@@ -58,28 +70,40 @@ pub(crate) const fn is_srgb_pair_typeless_dxgi(dxgi_fmt: u32) -> bool {
     matches!(dxgi_fmt, 90 | 92)
 }
 
-/// Returns `true` when a color render target is eligible for optimal layouts under `opt_enabled`.
+/// Returns `true` when a color render target is eligible for optimal layouts under `mode`.
 ///
-/// INVARIANT (#313): Only non-depth, non-UAV (`desc.flags & 4 == 0`), `ALLOW_RENDER_TARGET`
-/// (`desc.flags & 1 != 0`) color images with `COLOR_ATTACHMENT` format support and either a
-/// non-typeless DXGI format or an sRGB/UNORM-only typeless format (`90 | 92`) are eligible.
-/// UAV-capable, depth, and general typeless images must stay in `VK_IMAGE_LAYOUT_GENERAL`.
+/// INVARIANT (#313): `mode == 0` is never eligible. Mode 1 keeps Phase 1's `!allow_uav` gate; mode 2
+/// is optimistic and admits `desc.flags & 4 != 0` too. Both require a non-depth,
+/// `ALLOW_RENDER_TARGET` (`desc.flags & 1 != 0`) color image with `COLOR_ATTACHMENT` format support
+/// and either a non-typeless DXGI format or an sRGB/UNORM-only typeless format (`90 | 92`).
+/// Depth, non-RT, and general typeless images must stay in `VK_IMAGE_LAYOUT_GENERAL`.
 #[inline]
-pub(crate) fn eligible_with_flag(
-    opt_enabled: bool,
+pub(crate) fn eligible_with_mode(
+    mode: u8,
     desc: &ResourceDesc,
     is_depth: bool,
     props: vk::FormatFeatureFlags,
 ) -> bool {
-    if !opt_enabled || is_depth {
+    if mode == 0 || is_depth {
         return false;
     }
     let allow_rt = (desc.flags & 1) != 0;
     let allow_uav = (desc.flags & 4) != 0;
     allow_rt
-        && !allow_uav
+        && (mode >= 2 || !allow_uav)
         && props.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT)
         && (!fmt::is_typeless_dxgi(desc.format) || is_srgb_pair_typeless_dxgi(desc.format))
+}
+
+/// One-way, idempotent demotion of an image's `opt_layout` flag (`true -> false`).
+///
+/// Returns `true` only on the call that actually flipped it, so `VulkanBackend` records the
+/// `SHADER_READ_ONLY_OPTIMAL -> GENERAL` transition and rebuilds descriptors exactly once.
+#[inline]
+pub(crate) fn demote_once(opt_layout: &mut bool) -> bool {
+    let first = *opt_layout;
+    *opt_layout = false;
+    first
 }
 
 /// Canonical resting layout for an image (`SHADER_READ_ONLY_OPTIMAL` if `opt_layout`, else `GENERAL`).
@@ -283,6 +307,26 @@ pub(crate) fn from_general_self_copy(image: vk::Image) -> vk::ImageMemoryBarrier
         .subresource_range(whole_color_range())
 }
 
+/// One-way demotion barrier `SHADER_READ_ONLY_OPTIMAL -> GENERAL` (#313 Phase 2).
+///
+/// INVARIANT (#313): emitted exactly once per image, only from
+/// `VulkanBackend::demote_opt_layout_on_uav`. `GENERAL` is read/written by graphics, compute and
+/// transfers, so the destination scope is `ALL_COMMANDS` with memory read/write visibility. The
+/// caller must have ended any open dynamic render pass first (the image is then in
+/// `SHADER_READ_ONLY_OPTIMAL`, never `COLOR_ATTACHMENT_OPTIMAL`).
+#[inline]
+pub(crate) fn to_general_demote(image: vk::Image) -> vk::ImageMemoryBarrier2<'static> {
+    vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(OPT_REST_STAGES)
+        .src_access_mask(OPT_REST_ACCESS)
+        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+        .old_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        .new_layout(vk::ImageLayout::GENERAL)
+        .image(image)
+        .subresource_range(whole_color_range())
+}
+
 /// Stack-allocated, deduplicated list of `opt_layout` color render targets active in an open pass.
 ///
 /// INVARIANT (#313): Every `VkImage` pushed into `PassOptImgs` is transitioned
@@ -437,22 +481,54 @@ mod tests {
         let depth = mk_desc(40, 2); // D32_FLOAT
 
         // VKB_OPT_LAYOUT=0 (disabled): nothing is eligible -> 100% GENERAL.
-        assert!(!eligible_with_flag(false, &hdr_rt, false, rt_props));
-        assert!(!eligible_with_flag(false, &srgb_rt, false, rt_props));
-        assert!(!eligible_with_flag(false, &bgra_typeless_rt, false, rt_props));
+        assert!(!eligible_with_mode(0, &hdr_rt, false, rt_props));
+        assert!(!eligible_with_mode(0, &srgb_rt, false, rt_props));
+        assert!(!eligible_with_mode(0, &bgra_typeless_rt, false, rt_props));
 
-        // VKB_OPT_LAYOUT=1 (enabled): non-UAV non-typeless RTs and B8G8R8A8/X8_TYPELESS RTs are eligible.
-        assert!(eligible_with_flag(true, &hdr_rt, false, rt_props));
-        assert!(eligible_with_flag(true, &srgb_rt, false, rt_props));
-        assert!(eligible_with_flag(true, &bgra_typeless_rt, false, rt_props));
-        assert!(eligible_with_flag(true, &bgrx_typeless_rt, false, rt_props));
+        // VKB_OPT_LAYOUT=1 (Phase 1): non-UAV non-typeless RTs and B8G8R8A8/X8_TYPELESS RTs.
+        assert!(eligible_with_mode(1, &hdr_rt, false, rt_props));
+        assert!(eligible_with_mode(1, &srgb_rt, false, rt_props));
+        assert!(eligible_with_mode(1, &bgra_typeless_rt, false, rt_props));
+        assert!(eligible_with_mode(1, &bgrx_typeless_rt, false, rt_props));
 
-        // Disqualified: general typeless, UAV-capable, non-RT, depth, or missing COLOR_ATTACHMENT feature.
-        assert!(!eligible_with_flag(true, &rgba_typeless_rt, false, rt_props));
-        assert!(!eligible_with_flag(true, &uav_rt, false, rt_props));
-        assert!(!eligible_with_flag(true, &plain_tex, false, rt_props));
-        assert!(!eligible_with_flag(true, &depth, true, rt_props));
-        assert!(!eligible_with_flag(true, &hdr_rt, false, vk::FormatFeatureFlags::SAMPLED_IMAGE));
+        // Phase 1 still disqualifies UAV-capable, general typeless, non-RT, depth, no COLOR_ATTACHMENT.
+        assert!(!eligible_with_mode(1, &uav_rt, false, rt_props));
+        assert!(!eligible_with_mode(1, &rgba_typeless_rt, false, rt_props));
+        assert!(!eligible_with_mode(1, &plain_tex, false, rt_props));
+        assert!(!eligible_with_mode(1, &depth, true, rt_props));
+        assert!(!eligible_with_mode(1, &hdr_rt, false, vk::FormatFeatureFlags::SAMPLED_IMAGE));
+
+        // VKB_OPT_LAYOUT=2 (Phase 2): the same set plus optimistic ALLOW_RT|ALLOW_UAV targets.
+        assert!(eligible_with_mode(2, &hdr_rt, false, rt_props));
+        assert!(eligible_with_mode(2, &srgb_rt, false, rt_props));
+        assert!(eligible_with_mode(2, &bgra_typeless_rt, false, rt_props));
+        assert!(eligible_with_mode(2, &uav_rt, false, rt_props));
+        // Still disqualified: general typeless, non-RT, depth, and missing COLOR_ATTACHMENT.
+        assert!(!eligible_with_mode(2, &rgba_typeless_rt, false, rt_props));
+        assert!(!eligible_with_mode(2, &plain_tex, false, rt_props));
+        assert!(!eligible_with_mode(2, &depth, true, rt_props));
+        assert!(!eligible_with_mode(2, &hdr_rt, false, vk::FormatFeatureFlags::SAMPLED_IMAGE));
+    }
+
+    #[test]
+    fn demotion_is_one_way_and_idempotent() {
+        let mut opt = true;
+        assert!(demote_once(&mut opt), "the first UAV use demotes");
+        assert!(!opt);
+        assert!(!demote_once(&mut opt), "a second UAV use is a no-op");
+        assert!(!opt);
+        // An image that was never optimal is never reported as freshly demoted.
+        let mut general = false;
+        assert!(!demote_once(&mut general));
+        assert_eq!(resting_layout(false), vk::ImageLayout::GENERAL);
+
+        // The demotion barrier moves the canonical resting layout to GENERAL exactly once.
+        let img = vk::Image::from_raw(7);
+        let bar = to_general_demote(img);
+        assert_eq!(bar.old_layout, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        assert_eq!(bar.new_layout, vk::ImageLayout::GENERAL);
+        assert_eq!(bar.src_stage_mask, OPT_REST_STAGES);
+        assert_eq!(bar.dst_stage_mask, vk::PipelineStageFlags2::ALL_COMMANDS);
     }
 
     #[test]

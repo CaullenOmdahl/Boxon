@@ -91,11 +91,13 @@ impl VulkanBackend {
             && !is_depth
             && !in_umem
             && self.d.format_host_image_transfer(fmt);
-        let opt_enabled = crate::optlayout::enabled();
-        // INVARIANT (#313): Under VKB_OPT_LAYOUT=1, eligible non-UAV color render targets narrow
+        let opt_mode = crate::optlayout::mode();
+        // INVARIANT (#313): Under VKB_OPT_LAYOUT=1|2, eligible color render targets narrow
         // MUTABLE_FORMAT (including B8G8R8A8/X8_TYPELESS via a 2-format sRGB/UNORM list) and rest
-        // in SHADER_READ_ONLY_OPTIMAL; VKB_OPT_LAYOUT=0 keeps 100% GENERAL behavior.
-        let opt_layout = crate::optlayout::eligible_with_flag(opt_enabled, desc, is_depth, props);
+        // in SHADER_READ_ONLY_OPTIMAL; mode 2 also admits ALLOW_RT|ALLOW_UAV targets and demotes
+        // them one-way to GENERAL on their first real UAV bind/clear (`optdemote.rs`).
+        // VKB_OPT_LAYOUT=0 keeps 100% GENERAL behavior.
+        let opt_layout = crate::optlayout::eligible_with_mode(opt_mode, desc, is_depth, props);
         let (usage, flags, fmt_pair) = image_usage_and_flags(
             desc,
             fmt,
@@ -107,7 +109,7 @@ impl VulkanBackend {
             props,
             extended,
             host_transfer,
-            opt_enabled,
+            opt_mode,
         );
         // INVARIANT (#214): the shading-rate attachment usage of an `R8_UINT` UAV texture (`dev::vrs::image_eligible`),
         // here and in the pre-creation key below, so `VulkanBackend::vrs_attachment` can always make its view.
@@ -301,6 +303,7 @@ impl VulkanBackend {
             let live = self.live;
             if opt_layout {
                 self.res.opt_layout_images.insert(image);
+                self.res.opt_layout_eligible += 1;
             }
             if live || host_transfer {
                 self.res.texw.queue_img_barrier(image, range, opt_layout);
@@ -399,7 +402,7 @@ impl VulkanBackend {
             props,
             extended,
             false,
-            false,
+            0,
         );
         let usage = usage | crate::dev::vrs::usage_for(&desc, fmt, &self.d.vrs);
         let (_, async_len) = self.d.async_families_buf();
@@ -831,7 +834,7 @@ impl VulkanBackend {
 }
 
 /// Derives D3D12-accurate `VkImageUsageFlags`, `VkImageCreateFlags`, and optional
-/// `_UNORM <-> _SRGB` `VkImageFormatListCreateInfo` pair (#196).
+/// `_UNORM <-> _SRGB` `VkImageFormatListCreateInfo` pair (#196, #313).
 ///
 /// INVARIANT (#196): Gate `VK_IMAGE_USAGE_STORAGE_BIT` on `D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS`
 /// (`desc.flags & 4 != 0`) and `VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT` on
@@ -839,6 +842,15 @@ impl VulkanBackend {
 /// depth targets (`is_depth`) and single-format non-typeless non-UAV color render targets, and supply
 /// a 2-format `[fmt, twin]` format list on `_UNORM`/`_SRGB` non-typeless non-UAV color render targets
 /// so Mesa RADV does not disable DCC (`radv_disable_dcc_stores` / unrestricted mutable format).
+///
+/// INVARIANT (#313): `STORAGE` stays enabled for every `ALLOW_UNORDERED_ACCESS` image whose format
+/// (or `EXTENDED_USAGE` linear twin) supports it, so Phase 2's one-way demotion to
+/// `VK_IMAGE_LAYOUT_GENERAL` can create the storage view without recreating the `VkImage`. Under
+/// `opt_mode == 2`, `ALLOW_RENDER_TARGET | ALLOW_UNORDERED_ACCESS` targets take the same narrowing:
+/// a single-format RT (no `_UNORM`/`_SRGB` twin, e.g. `R16G16B16A16_SFLOAT`, `B10G11R11_UFLOAT`,
+/// `A2B10G10R10_UNORM`, `R8G8_UNORM`, `R32_UINT`) omits `MUTABLE_FORMAT` entirely (DCC-safe even
+/// with `STORAGE` usage), and a twin-bearing RT keeps the 2-format list. Other images keep
+/// unrestricted `MUTABLE_FORMAT`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn image_usage_and_flags(
     desc: &ResourceDesc,
@@ -851,7 +863,7 @@ pub(crate) fn image_usage_and_flags(
     props: vk::FormatFeatureFlags,
     extended: bool,
     host_transfer: bool,
-    opt_enabled: bool,
+    opt_mode: u8,
 ) -> (vk::ImageUsageFlags, vk::ImageCreateFlags, Option<[vk::Format; 2]>) {
     let mut usage = vk::ImageUsageFlags::SAMPLED
         | vk::ImageUsageFlags::TRANSFER_SRC
@@ -862,6 +874,8 @@ pub(crate) fn image_usage_and_flags(
     if host_transfer && (desc.flags & 7) == 0 && !is_depth {
         usage |= vk::ImageUsageFlags::HOST_TRANSFER_EXT;
     }
+    // INVARIANT (#313): keep STORAGE for every UAV-capable image the format can store to (directly
+    // or through `EXTENDED_USAGE`), so a Phase 2 demotion never has to recreate the image.
     if allow_uav && (props.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) || extended) {
         usage |= vk::ImageUsageFlags::STORAGE;
     }
@@ -871,13 +885,14 @@ pub(crate) fn image_usage_and_flags(
         usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
     }
     let mut fmt_pair = None;
-    // INVARIANT (#313): Under VKB_OPT_LAYOUT=1, also narrow B8G8R8A8_TYPELESS (90) and
-    // B8G8R8X8_TYPELESS (92) non-UAV color render targets to their exact 2-format [UNORM, SRGB]
-    // VkImageFormatListCreateInfo pair so RADV keeps DCC enabled.
+    // INVARIANT (#313): Under VKB_OPT_LAYOUT=1|2, also narrow B8G8R8A8_TYPELESS (90) and
+    // B8G8R8X8_TYPELESS (92) color render targets to their exact 2-format [UNORM, SRGB]
+    // VkImageFormatListCreateInfo pair so RADV keeps DCC enabled. Mode 2 extends the same narrowing
+    // to ALLOW_RENDER_TARGET | ALLOW_UNORDERED_ACCESS targets.
     let narrow_mutable = allow_rt
-        && !allow_uav
+        && (opt_mode >= 2 || !allow_uav)
         && (!fmt::is_typeless_dxgi(desc.format)
-            || (opt_enabled && crate::optlayout::is_srgb_pair_typeless_dxgi(desc.format)));
+            || (opt_mode > 0 && crate::optlayout::is_srgb_pair_typeless_dxgi(desc.format)));
     let mut flags = if is_depth {
         vk::ImageCreateFlags::empty()
     } else if narrow_mutable {
@@ -977,40 +992,21 @@ mod tests {
             layout: 0,
             flags,
         };
+        let call = |desc: &ResourceDesc, fmt: vk::Format, is_depth: bool, host_transfer: bool, opt_mode: u8| {
+            super::image_usage_and_flags(desc, fmt, is_depth, vk::ImageType::TYPE_2D, 1920, 1080, 1, all_feats, false, host_transfer, opt_mode)
+        };
+
         // Streamed texture (flags == 0): neither STORAGE nor COLOR_ATTACHMENT.
-        let (u_tex, f_tex, p_tex) = super::image_usage_and_flags(
-            &mk_desc(28, 0),
-            vk::Format::R8G8B8A8_UNORM,
-            false,
-            vk::ImageType::TYPE_2D,
-            1920,
-            1080,
-            1,
-            all_feats,
-            false,
-            true,
-            false,
-        );
+        let (u_tex, f_tex, p_tex) = call(&mk_desc(28, 0), vk::Format::R8G8B8A8_UNORM, false, true, 0);
         assert!(u_tex.contains(vk::ImageUsageFlags::HOST_TRANSFER_EXT));
         assert!(!u_tex.contains(vk::ImageUsageFlags::STORAGE));
         assert!(!u_tex.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT));
         assert!(f_tex.contains(vk::ImageCreateFlags::MUTABLE_FORMAT));
         assert!(p_tex.is_none());
 
-        // Typed HDR color RT without UAV (format 10 = R16G16B16A16_FLOAT, flags == 1): COLOR_ATTACHMENT only, no MUTABLE_FORMAT.
-        let (u_hdr, f_hdr, p_hdr) = super::image_usage_and_flags(
-            &mk_desc(10, 1),
-            vk::Format::R16G16B16A16_SFLOAT,
-            false,
-            vk::ImageType::TYPE_2D,
-            1920,
-            1080,
-            1,
-            all_feats,
-            false,
-            true,
-            false,
-        );
+        // Typed HDR color RT without UAV (format 10 = R16G16B16A16_FLOAT, flags == 1): COLOR_ATTACHMENT only,
+        // no MUTABLE_FORMAT (no `_UNORM`/`_SRGB` twin).
+        let (u_hdr, f_hdr, p_hdr) = call(&mk_desc(10, 1), vk::Format::R16G16B16A16_SFLOAT, false, true, 0);
         assert!(!u_hdr.contains(vk::ImageUsageFlags::HOST_TRANSFER_EXT));
         assert!(u_hdr.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT));
         assert!(!u_hdr.contains(vk::ImageUsageFlags::STORAGE));
@@ -1018,75 +1014,80 @@ mod tests {
         assert!(p_hdr.is_none());
 
         // Typed UNORM color RT without UAV (format 28 = R8G8B8A8_UNORM, flags == 1): 2-format DCC list.
-        let (u_rt8, f_rt8, p_rt8) = super::image_usage_and_flags(
-            &mk_desc(28, 1),
-            vk::Format::R8G8B8A8_UNORM,
-            false,
-            vk::ImageType::TYPE_2D,
-            1920,
-            1080,
-            1,
-            all_feats,
-            false,
-            false,
-            false,
-        );
+        let (u_rt8, f_rt8, p_rt8) = call(&mk_desc(28, 1), vk::Format::R8G8B8A8_UNORM, false, false, 0);
         assert!(u_rt8.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT));
         assert!(!u_rt8.contains(vk::ImageUsageFlags::STORAGE));
         assert!(f_rt8.contains(vk::ImageCreateFlags::MUTABLE_FORMAT));
         assert_eq!(p_rt8, Some([vk::Format::R8G8B8A8_UNORM, vk::Format::R8G8B8A8_SRGB]));
 
-        // Typeless B8G8R8A8_TYPELESS (90) non-UAV color RT: unconstrained when opt_enabled=false,
-        // 2-format [B8G8R8A8_UNORM, B8G8R8A8_SRGB] format list when opt_enabled=true (#313).
-        let (_, f_bgra_off, p_bgra_off) = super::image_usage_and_flags(
-            &mk_desc(90, 1),
-            vk::Format::B8G8R8A8_UNORM,
-            false,
-            vk::ImageType::TYPE_2D,
-            1920,
-            1080,
-            1,
-            all_feats,
-            false,
-            false,
-            false,
-        );
+        // Typeless B8G8R8A8_TYPELESS (90) non-UAV color RT: unconstrained at mode 0,
+        // 2-format [B8G8R8A8_UNORM, B8G8R8A8_SRGB] format list at mode 1 (#313).
+        let (_, f_bgra_off, p_bgra_off) = call(&mk_desc(90, 1), vk::Format::B8G8R8A8_UNORM, false, false, 0);
         assert!(f_bgra_off.contains(vk::ImageCreateFlags::MUTABLE_FORMAT));
         assert!(p_bgra_off.is_none());
-        let (_, f_bgra_on, p_bgra_on) = super::image_usage_and_flags(
-            &mk_desc(90, 1),
-            vk::Format::B8G8R8A8_UNORM,
-            false,
-            vk::ImageType::TYPE_2D,
-            1920,
-            1080,
-            1,
-            all_feats,
-            false,
-            false,
-            true,
-        );
+        let (_, f_bgra_on, p_bgra_on) = call(&mk_desc(90, 1), vk::Format::B8G8R8A8_UNORM, false, false, 1);
         assert!(f_bgra_on.contains(vk::ImageCreateFlags::MUTABLE_FORMAT));
         assert_eq!(p_bgra_on, Some([vk::Format::B8G8R8A8_UNORM, vk::Format::B8G8R8A8_SRGB]));
 
         // Depth target (flags == 2): DEPTH_STENCIL_ATTACHMENT, no MUTABLE_FORMAT.
-        let (u_ds, f_ds, p_ds) = super::image_usage_and_flags(
-            &mk_desc(55, 2),
-            vk::Format::D16_UNORM,
-            true,
-            vk::ImageType::TYPE_2D,
-            512,
-            512,
-            1,
-            vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT,
-            false,
-            true,
-            false,
-        );
+        let (u_ds, f_ds, p_ds) = call(&mk_desc(55, 2), vk::Format::D16_UNORM, true, true, 0);
         assert!(!u_ds.contains(vk::ImageUsageFlags::HOST_TRANSFER_EXT));
         assert!(u_ds.contains(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT));
         assert!(!f_ds.contains(vk::ImageCreateFlags::MUTABLE_FORMAT));
         assert!(p_ds.is_none());
+    }
+
+    /// Phase 2 (#313): `ALLOW_RENDER_TARGET | ALLOW_UNORDERED_ACCESS` targets still keep `STORAGE`
+    /// (demotion must not need a new `VkImage`) and narrow the format list exactly like Phase 1 RTs:
+    /// a single-format RT omits `MUTABLE_FORMAT`, an sRGB/UNORM pair keeps the 2-format list.
+    #[test]
+    fn phase2_uav_render_targets_keep_storage_and_narrow_format_list() {
+        use ash::vk;
+        use frame::d3d::ResourceDesc;
+        let all_feats = vk::FormatFeatureFlags::STORAGE_IMAGE | vk::FormatFeatureFlags::COLOR_ATTACHMENT;
+        let mk_desc = |format: u32, flags: u32| ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 1920,
+            height: 1080,
+            depth_or_array: 1,
+            mips: 1,
+            format,
+            samples: 1,
+            quality: 0,
+            layout: 0,
+            flags,
+        };
+        let call = |desc: &ResourceDesc, fmt: vk::Format, opt_mode: u8| {
+            super::image_usage_and_flags(desc, fmt, false, vk::ImageType::TYPE_2D, 1920, 1080, 1, all_feats, false, false, opt_mode)
+        };
+        // Single-format RT + UAV: STORAGE stays, MUTABLE_FORMAT is dropped (DCC-safe with STORAGE).
+        for (fmt, f) in [
+            (10u32, vk::Format::R16G16B16A16_SFLOAT),
+            (26, vk::Format::B10G11R11_UFLOAT_PACK32),
+            (24, vk::Format::A2B10G10R10_UNORM_PACK32),
+            (49, vk::Format::R8G8_UNORM),
+            (42, vk::Format::R32_UINT),
+        ] {
+            let (u, flags, pair) = call(&mk_desc(fmt, 1 | 4), f, 2);
+            assert!(u.contains(vk::ImageUsageFlags::STORAGE), "format {fmt}: demotion keeps STORAGE");
+            assert!(u.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT));
+            assert!(!flags.contains(vk::ImageCreateFlags::MUTABLE_FORMAT), "format {fmt}: single-format RT is not mutable");
+            assert!(pair.is_none(), "format {fmt}: no format list");
+        }
+        // sRGB/UNORM twin RT + UAV: 2-format list + MUTABLE_FORMAT at mode 2.
+        let (u, flags, pair) = call(&mk_desc(28, 1 | 4), vk::Format::R8G8B8A8_UNORM, 2);
+        assert!(u.contains(vk::ImageUsageFlags::STORAGE));
+        assert!(flags.contains(vk::ImageCreateFlags::MUTABLE_FORMAT));
+        assert_eq!(pair, Some([vk::Format::R8G8B8A8_UNORM, vk::Format::R8G8B8A8_SRGB]));
+        // Mode 1 keeps Phase 1 behavior for UAV targets: unrestricted MUTABLE_FORMAT, no format list.
+        let (_, flags1, pair1) = call(&mk_desc(10, 1 | 4), vk::Format::R16G16B16A16_SFLOAT, 1);
+        assert!(flags1.contains(vk::ImageCreateFlags::MUTABLE_FORMAT));
+        assert!(pair1.is_none());
+        // Mode 0 is byte-identical to `main` for the same UAV target.
+        let (_, flags0, pair0) = call(&mk_desc(28, 1 | 4), vk::Format::R8G8B8A8_UNORM, 0);
+        assert!(flags0.contains(vk::ImageCreateFlags::MUTABLE_FORMAT));
+        assert!(pair0.is_none());
     }
 
     #[test]

@@ -98,6 +98,7 @@ pub mod landing;
 mod pipewait;
 mod imgmake;
 pub(crate) mod optlayout;
+mod optdemote;
 mod vrsatt;
 mod pins;
 mod imgpool;
@@ -214,8 +215,10 @@ pub(crate) struct Img {
     /// True when created with `VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT` for direct host copies
     /// (`#224`); always false for GPU-written targets, depth images, and `umem`-filled textures.
     pub(crate) host_transfer: bool,
-    /// True under `VKB_OPT_LAYOUT=1` for eligible non-UAV color render targets whose canonical
-    /// resting layout is `VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL` (`#313`, obligation O75).
+    /// True under `VKB_OPT_LAYOUT=1|2` for eligible color render targets whose canonical resting
+    /// layout is `VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL` (`#313`, obligation O75). Mode 2 images
+    /// may carry `ALLOW_UNORDERED_ACCESS`; their first real UAV bind/clear flips this to `false`
+    /// one-way and transitions them to `VK_IMAGE_LAYOUT_GENERAL` (`optdemote.rs`).
     pub(crate) opt_layout: bool,
 }
 
