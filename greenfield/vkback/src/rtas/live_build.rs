@@ -21,6 +21,16 @@ const TLAS_RING_SLOTS: usize = 4;
 const MAX_TLAS_INSTANCES: usize = 65_536;
 const GEOM_STRIDE: usize = 56;
 const RETIRE_SERIAL_MARGIN: u64 = 64;
+
+/// Computes the retirement serial for any replaced, evicted, or compacted BLAS handle and slab
+/// range (`#280`).
+// INVARIANT (#280): Always apply the full `RETIRE_SERIAL_MARGIN` (64 serials, ~3 frames) rather
+// than `+ 2` (~1/10th of a frame at ~21 submits/frame) so an in-flight setup copy, TLAS build, or
+// ray-query dispatch can never read a recycled/overwritten BLAS slab range (`gfxhub` GPUVM fault).
+#[inline]
+const fn blas_retire_serial(current_serial: u64) -> u64 {
+    current_serial.saturating_add(RETIRE_SERIAL_MARGIN)
+}
 const COMPACT_QUERY_CAP: u32 = 4096;
 const COMPACT_DRAIN_BUDGET: usize = 256;
 
@@ -422,7 +432,7 @@ impl VulkanBackend {
         }
         let completed = self.completed_serial();
         if let Some(old) = self.rtas.live.guest_blas.remove(&dst_va) {
-            let retire = self.sync.serial + if self.rtas.live.is_blas_pinned(old.device_address) { RETIRE_SERIAL_MARGIN } else { 2 };
+            let retire = blas_retire_serial(self.sync.serial);
             self.rtas.queue_retire(retire, old.accel, vk::Buffer::null(), vk::DeviceMemory::null());
             self.rtas.live.free_ranges.push((retire, old.slab_buf, old.offset, old.capacity));
             self.rtas.live.guest_blas_alias.retain(|_, &mut (_, da)| da != old.device_address);
@@ -436,7 +446,7 @@ impl VulkanBackend {
                     Some(found)
                 } else {
                     let mut accels = Vec::new();
-                    let retire = self.sync.serial + 2;
+                    let retire = blas_retire_serial(self.sync.serial);
                     let evicted = self.rtas.live.evict_tiered_blas(self.present_no, retire, &mut accels);
                     for a in accels {
                         self.rtas.queue_retire(retire, a, vk::Buffer::null(), vk::DeviceMemory::null());
@@ -690,7 +700,7 @@ impl VulkanBackend {
                             *da = compact_da;
                         }
                     }
-                    let retire = self.sync.serial + if self.rtas.live.is_blas_pinned(p.orig_da) { RETIRE_SERIAL_MARGIN } else { 2 };
+                    let retire = blas_retire_serial(self.sync.serial);
                     self.rtas.queue_retire(retire, old_entry.accel, vk::Buffer::null(), vk::DeviceMemory::null());
                     self.rtas.live.free_ranges.push((retire, old_entry.slab_buf, old_entry.offset, old_entry.capacity));
                 }
@@ -1507,5 +1517,12 @@ mod tests {
         assert_eq!(st.setup_epoch, 2);
         assert!(!st.blas_builds_pending_barrier);
         assert!(!st.blas_update_war_guarded);
+    }
+
+    #[test]
+    fn blas_retire_serial_always_uses_full_margin_280() {
+        assert_eq!(blas_retire_serial(0), RETIRE_SERIAL_MARGIN);
+        assert_eq!(blas_retire_serial(100), 100 + RETIRE_SERIAL_MARGIN);
+        assert_eq!(blas_retire_serial(u64::MAX), u64::MAX);
     }
 }
