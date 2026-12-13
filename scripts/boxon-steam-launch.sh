@@ -17,6 +17,9 @@ TITLE_EXE="${BOXON_TITLE_EXE:-}"
 FLAGS_FILE="${BOXON_FLAGS_FILE:-}"
 
 CONSOLE="series-s"
+PROFILE_MODE="series-s"
+OUTPUT_DEFAULT="1920x1080"
+RENDER_SCALE_DEFAULT="0.67"
 UPSCALER_DEFAULT="6"
 PROFILE="release"
 REBUILD=0
@@ -40,10 +43,16 @@ while (($#)); do
     case "$1" in
         --series-s-taa)
             CONSOLE="series-s"
+            PROFILE_MODE="series-s"
+            OUTPUT_DEFAULT="1920x1080"
+            RENDER_SCALE_DEFAULT="0.67"
             UPSCALER_DEFAULT="6"
             ;;
         --series-x)
             CONSOLE="series-x"
+            PROFILE_MODE="series-x"
+            OUTPUT_DEFAULT="3840x2160"
+            RENDER_SCALE_DEFAULT="0.67"
             UPSCALER_DEFAULT=""
             ;;
         --d3d12)
@@ -53,11 +62,11 @@ while (($#)); do
             export BOXON_BACKEND="vulkan"
             ;;
         --fps30)
-            export BOXON_FRAME_INTERVAL_MS="33"
+            export BOXON_FRAME_INTERVAL_MS="33.333"
             FPS_HZ="30"
             ;;
         --fps60)
-            export BOXON_FRAME_INTERVAL_MS="16"
+            export BOXON_FRAME_INTERVAL_MS="16.667"
             FPS_HZ="60"
             ;;
         --vsync)
@@ -71,6 +80,7 @@ while (($#)); do
             RES="${RES,,}"
             if is_title_mode "$RES"; then
                 export BOXON_OUTPUT="$RES"
+                export BOXON_DISPLAY_MODE="$RES"
             else
                 echo "[boxon-proxy] WARNING: --res=$RES is not one of the title's modes (1280x720, 1664x936, 1920x1080, 2560x1440, 3840x2160); leaving BOXON_OUTPUT untouched" >&2
             fi
@@ -84,6 +94,7 @@ while (($#)); do
             RES="${1,,}"
             if is_title_mode "$RES"; then
                 export BOXON_OUTPUT="$RES"
+                export BOXON_DISPLAY_MODE="$RES"
             else
                 echo "[boxon-proxy] WARNING: --res $RES is not one of the title's modes (1280x720, 1664x936, 1920x1080, 2560x1440, 3840x2160); leaving BOXON_OUTPUT untouched" >&2
             fi
@@ -130,35 +141,31 @@ fi
 
 mkdir -p "$BIN_DIR"
 
+# INVARIANT (Rule 18): sync_if_newer runs only when `--rebuild` is explicit so normal launches
+# never overwrite `$BIN_DIR` from stale cargo-target caches.
+sync_if_newer() {
+    local src="$1" dst="$2"
+    if [[ -f "$src" ]] && { [[ ! -f "$dst" ]] || [[ "$src" -nt "$dst" ]]; }; then
+        cp "$src" "$dst.tmp.$$" && mv -f "$dst.tmp.$$" "$dst"
+        echo "[boxon-proxy] synced $src -> $dst" >&2
+    fi
+}
+
 if [[ "$REBUILD" == "1" ]]; then
     if [[ "$DRY_RUN" == "1" ]]; then
-        echo "[boxon-proxy] dry-run: would rebuild boxon (xwin $PROFILE) and vkback-unix in $BOXON_REPO"
+        echo "[boxon-proxy] dry-run: would rebuild boxon (xwin $PROFILE) and vkback-unix in $BOXON_REPO and sync into $BIN_DIR"
     else
         CARGO_TARGET_DIR="$HOME/.cache/cargo-target/boxon-pe" \
             cargo xwin build --manifest-path "$BOXON_REPO/Cargo.toml" --release --target x86_64-pc-windows-msvc -p boxon
         CARGO_TARGET_DIR="$HOME/.cache/cargo-target/boxon-wine" \
             cargo build --manifest-path "$BOXON_REPO/Cargo.toml" -p vkback-unix --release
+        sync_if_newer "$HOME/.cache/cargo-target/boxon-pe/x86_64-pc-windows-msvc/release/boxon.exe" "$BIN_DIR/boxon-release.exe"
+        sync_if_newer "$HOME/.cache/cargo-target/boxon-pe/x86_64-pc-windows-msvc/diag/boxon.exe" "$BIN_DIR/boxon-diag.exe"
+        sync_if_newer "$HOME/.cache/cargo-target/boxon-wine/release/libvkback_unix.so" "$BIN_DIR/libvkback_unix.so"
+        sync_if_newer "$HOME/.cache/cargo-target/boxon-wine/release/libboxon_input_unix.so" "$BIN_DIR/libboxon_input_unix.so"
+        sync_if_newer "$HOME/.cache/cargo-target/boxon-greenfield/release/vk-store" "$BIN_DIR/vk-store"
     fi
 fi
-
-# Auto-sync newer artifacts from cargo-target caches into $BIN_DIR so every run stays up to date.
-sync_if_newer() {
-    local src="$1" dst="$2"
-    if [[ -f "$src" ]] && { [[ ! -f "$dst" ]] || [[ "$src" -nt "$dst" ]]; }; then
-        if [[ "$DRY_RUN" == "1" ]]; then
-            echo "[boxon-proxy] dry-run: would sync $src -> $dst"
-        else
-            cp "$src" "$dst.tmp.$$" && mv -f "$dst.tmp.$$" "$dst"
-            echo "[boxon-proxy] synced $src -> $dst" >&2
-        fi
-    fi
-}
-
-sync_if_newer "$HOME/.cache/cargo-target/boxon-pe/x86_64-pc-windows-msvc/release/boxon.exe" "$BIN_DIR/boxon-release.exe"
-sync_if_newer "$HOME/.cache/cargo-target/boxon-pe/x86_64-pc-windows-msvc/diag/boxon.exe" "$BIN_DIR/boxon-diag.exe"
-sync_if_newer "$HOME/.cache/cargo-target/boxon-wine/release/libvkback_unix.so" "$BIN_DIR/libvkback_unix.so"
-sync_if_newer "$HOME/.cache/cargo-target/boxon-wine/release/libboxon_input_unix.so" "$BIN_DIR/libboxon_input_unix.so"
-sync_if_newer "$HOME/.cache/cargo-target/boxon-greenfield/release/vk-store" "$BIN_DIR/vk-store"
 
 if [[ "$PROFILE" == "diag" ]]; then
     EXE="$BIN_DIR/boxon-diag.exe"
@@ -200,6 +207,18 @@ if [[ -n "$FLAGS_FILE" && -f "$FLAGS_FILE" ]]; then
     done < "$FLAGS_FILE"
 fi
 
+boxon_hw_rt_value() {
+    local val="0"
+    local v
+    for v in "${VKB_HW_RT:-}" "${BOXON_HW_RT:-}"; do
+        case "${v,,}" in
+            1|true|on) val="1" ;;
+            0|false|off) val="0" ;;
+        esac
+    done
+    printf '%s' "$val"
+}
+
 export STEAM_COMPAT_DATA_PATH="${STEAM_COMPAT_DATA_PATH:-$HOME/.local/share/boxon-proton-custom}"
 export STEAM_COMPAT_CLIENT_INSTALL_PATH="${STEAM_COMPAT_CLIENT_INSTALL_PATH:-$HOME/.local/share/boxon-proton}"
 export SteamAppId=0
@@ -210,6 +229,29 @@ if [[ "$BOXON_BACKEND" == "vulkan" ]]; then
 else
     unset BOXON_VKBACK || true
 fi
+export BOXON_CONSOLE="${BOXON_CONSOLE:-$CONSOLE}"
+export BOXON_PROFILE_MODE="${BOXON_PROFILE_MODE:-$PROFILE_MODE}"
+export BOXON_OUTPUT="${BOXON_OUTPUT:-$OUTPUT_DEFAULT}"
+export BOXON_DISPLAY_MODE="${BOXON_DISPLAY_MODE:-$BOXON_OUTPUT}"
+export BOXON_RENDER_SCALE="${BOXON_RENDER_SCALE:-$RENDER_SCALE_DEFAULT}"
+export BOXON_FPS_LIMIT="${BOXON_FPS_LIMIT:-${FPS_HZ:-native}}"
+export BOXON_RT="${BOXON_RT:-1}"
+BOXON_HW_RT="$(boxon_hw_rt_value)"
+export BOXON_HW_RT
+export BOXON_HDR="${BOXON_HDR:-auto}"
+export BOXON_HDR_NITS="${BOXON_HDR_NITS:-1000}"
+export VKB_QUAD_SAMPLE_FADES="${VKB_QUAD_SAMPLE_FADES:-on}"
+export VKB_VRS_MODE="${VKB_VRS_MODE:-native}"
+export BOXON_XDSP="${BOXON_XDSP:-on}"
+export BOXON_DS_TRIGGER_STRENGTH="${BOXON_DS_TRIGGER_STRENGTH:-medium}"
+export BOXON_DS_LIGHTBAR="${BOXON_DS_LIGHTBAR:-dynamic}"
+export BOXON_INPUT_BACKEND="${BOXON_INPUT_BACKEND:-auto}"
+export BOXON_DATA_DIR="${BOXON_DATA_DIR:-$HOME/.local/share/boxon/saves}"
+export PULSE_LATENCY_MSEC="${PULSE_LATENCY_MSEC:-60}"
+export PROTON_NO_PROTONFIXES="${PROTON_NO_PROTONFIXES:-1}"
+export PROTONFIXES_DISABLE="${PROTONFIXES_DISABLE:-1}"
+export PROTON_FSR4_UPGRADE="${PROTON_FSR4_UPGRADE:-0}"
+export WINE_UPSCALER_REPLACE="${WINE_UPSCALER_REPLACE:-0}"
 export UMEM_LAZY_UNBIND="${UMEM_LAZY_UNBIND:-0}"
 # #296: the SDL3 input library (optional; without it `auto` reads pads through Wine's HID path).
 export BOXON_INPUT_SO="${BOXON_INPUT_SO:-$BIN_DIR/libboxon_input_unix.so}"
@@ -230,7 +272,7 @@ fi
 VIRTUAL_DISPLAY="off"
 LAUNCH_PREFIX=()
 if [[ "$VIRTUAL" == "1" ]]; then
-    VRES="${VIRTUAL_RES:-${RES:-1920x1080}}"
+    VRES="${VIRTUAL_RES:-${RES:-$BOXON_OUTPUT}}"
     VW="${VRES%%[xX]*}"
     VH="${VRES#*[xX]}"
     VHZ="${FPS_HZ:-60}"
@@ -240,6 +282,7 @@ if [[ "$VIRTUAL" == "1" ]]; then
     fi
     if [[ -n "$VIRTUAL_RES" && -z "$RES" ]] && is_title_mode "${VW}x${VH}"; then
         export BOXON_OUTPUT="${VW}x${VH}"
+        export BOXON_DISPLAY_MODE="${VW}x${VH}"
     fi
     if command -v gamescope >/dev/null 2>&1; then
         VIRTUAL_DISPLAY="gamescope windowed ${VW}x${VH}@${VHZ}Hz"
@@ -254,13 +297,31 @@ if [[ "$DRY_RUN" == "1" ]]; then
     echo "PROTON=$PROTON"
     echo "EXE=$EXE"
     echo "CONSOLE=$CONSOLE"
+    echo "BOXON_CONSOLE=$BOXON_CONSOLE"
+    echo "BOXON_PROFILE_MODE=$BOXON_PROFILE_MODE"
     echo "BOXON_BACKEND=$BOXON_BACKEND"
     echo "BOXON_VKBACK=${BOXON_VKBACK:-<unset>}"
     echo "UMEM_LAZY_UNBIND=$UMEM_LAZY_UNBIND"
     echo "BOXON_UPSCALER=${BOXON_UPSCALER:-<unset>}"
-    echo "BOXON_OUTPUT=${BOXON_OUTPUT:-<unset>}"
+    echo "BOXON_OUTPUT=$BOXON_OUTPUT"
+    echo "BOXON_DISPLAY_MODE=$BOXON_DISPLAY_MODE"
+    echo "BOXON_RENDER_SCALE=$BOXON_RENDER_SCALE"
+    echo "BOXON_FPS_LIMIT=$BOXON_FPS_LIMIT"
     echo "BOXON_FRAME_INTERVAL_MS=${BOXON_FRAME_INTERVAL_MS:-<unset>}"
+    echo "BOXON_RT=$BOXON_RT"
+    echo "BOXON_HW_RT=$BOXON_HW_RT"
+    echo "BOXON_HDR=$BOXON_HDR"
+    echo "BOXON_HDR_NITS=$BOXON_HDR_NITS"
     echo "VKB_PRESENT_MODE=${VKB_PRESENT_MODE:-<unset>}"
+    echo "VKB_QUAD_SAMPLE_FADES=$VKB_QUAD_SAMPLE_FADES"
+    echo "VKB_VRS_MODE=$VKB_VRS_MODE"
+    echo "BOXON_XDSP=$BOXON_XDSP"
+    echo "BOXON_DS_TRIGGER_STRENGTH=$BOXON_DS_TRIGGER_STRENGTH"
+    echo "BOXON_DS_LIGHTBAR=$BOXON_DS_LIGHTBAR"
+    echo "BOXON_INPUT_BACKEND=$BOXON_INPUT_BACKEND"
+    echo "BOXON_DATA_DIR=$BOXON_DATA_DIR"
+    echo "PULSE_LATENCY_MSEC=$PULSE_LATENCY_MSEC"
+    echo "BOXON_FLAGS_FILE=${FLAGS_FILE:-<unset>}"
     echo "VIRTUAL_DISPLAY=$VIRTUAL_DISPLAY"
     echo "BOXON_UMEM_SO=${BOXON_UMEM_SO:-<unset>}"
     echo "STEAM_COMPAT_DATA_PATH=$STEAM_COMPAT_DATA_PATH"
@@ -272,6 +333,65 @@ if [[ "$DRY_RUN" == "1" ]]; then
     printf '\n'
     exit 0
 fi
+
+sync_overlay_conf() {
+    local conf_dir="${XDG_CONFIG_HOME:-$HOME/.config}/boxon"
+    local conf="$conf_dir/overlay.conf"
+    local aniso="off" mip_lod_bias="0.00" sharpen="off" refresh_mb="128" mini_hud="detailed"
+    local mip_drop="0" streaming_budget_mb="auto" shadow_scale="native" present_filter="rcas"
+    if [[ -f "$conf" ]]; then
+        while IFS= read -r raw || [[ -n "$raw" ]]; do
+            local line="${raw%%#*}"
+            [[ "$line" == *=* ]] || continue
+            local k="${line%%=*}" v="${line#*=}"
+            k="${k#"${k%%[![:space:]]*}"}"; k="${k%"${k##*[![:space:]]}"}"
+            v="${v#"${v%%[![:space:]]*}"}"; v="${v%"${v##*[![:space:]]}"}"
+            case "$k" in
+                aniso) aniso="$v" ;;
+                mip_lod_bias) mip_lod_bias="$v" ;;
+                sharpen) sharpen="$v" ;;
+                refresh_mb) refresh_mb="$v" ;;
+                mini_hud) mini_hud="$v" ;;
+                mip_drop) mip_drop="$v" ;;
+                streaming_budget_mb) streaming_budget_mb="$v" ;;
+                shadow_scale) shadow_scale="$v" ;;
+                present_filter) present_filter="$v" ;;
+            esac
+        done < "$conf"
+    fi
+    local rt_bool="true"
+    case "${BOXON_RT,,}" in
+        0|false|off) rt_bool="false" ;;
+    esac
+    local present_mode="${VKB_PRESENT_MODE:-mailbox}"
+    mkdir -p "$conf_dir"
+    cat > "$conf.tmp.$$" <<EOF
+# Boxon in-game overlay configuration
+present_mode = $present_mode
+aniso = $aniso
+mip_lod_bias = $mip_lod_bias
+sharpen = $sharpen
+refresh_mb = $refresh_mb
+mini_hud = $mini_hud
+render_scale = $BOXON_RENDER_SCALE
+output_resolution = $BOXON_OUTPUT
+console_profile = $BOXON_CONSOLE
+profile_mode = $BOXON_PROFILE_MODE
+fps_limit = $BOXON_FPS_LIMIT
+mip_drop = $mip_drop
+streaming_budget_mb = $streaming_budget_mb
+shadow_scale = $shadow_scale
+rt_enabled = $rt_bool
+vrs_mode = $VKB_VRS_MODE
+quad_sample_fades = $VKB_QUAD_SAMPLE_FADES
+present_filter = $present_filter
+hdr_mode = $BOXON_HDR
+hdr_peak_nits = $BOXON_HDR_NITS
+EOF
+    mv -f "$conf.tmp.$$" "$conf"
+}
+
+sync_overlay_conf
 
 mkdir -p "$(dirname "$VKB_LIVE_LOG")" "$(dirname "$VKB_LIVE_SHOT")"
 rm -f "$VKB_LIVE_LOG"

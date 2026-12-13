@@ -1,8 +1,7 @@
 //! The present step of [`Live`] (moved out of live.rs to keep it under the rule-4 line limit, 2026-11-29).
 //!
 //! The planes shown (#216): the scene and the `PresentX` UI plane are chosen and their parameters
-//! validated by `planes.rs` (decoded parameters applied only with `VKB_PRESENT_PLANE_PARAMS=1`),
-//! then handed to the presenter (`show_title` -> `present::compose`).
+//! validated by `planes.rs`, then handed to the presenter (`show_title` -> `present::compose`).
 //!
 //! Runs on `vkback-live`. Every 60 presents (or 5 s) it writes the telemetry window; that
 //! present only formats cheap counters (`#232`): the texture-life and memory lines follow at the
@@ -302,19 +301,17 @@ impl Live {
         let complete = self.be.pipelines_at_present(&mut *self.log);
         self.be.pf("present: pipelines (compile hold, collect, warm-up, sweep)", t0);
         let hinted = std::mem::take(&mut self.present_planes);
-        // INVARIANT (#216): decoded plane parameters (read at hypothesis offsets, U28) apply
-        // only with `VKB_PRESENT_PLANE_PARAMS=1`; the probe line is written either way.
-        let use_params = planes::apply_params();
-        let Some((src, over_id)) = planes::choose(resources, &hinted, self.present_hint, plane_params, use_params) else { return };
+        // INVARIANT (#216): validated decoded PresentX plane parameters (72-byte stride, U28)
+        // apply by default; a plane 1 resource that is not a known image falls back to the
+        // pre-#216 UI choice without applying plane 1's parameters (`planes::descs`).
+        let Some((src, over_id)) = planes::choose(resources, &hinted, self.present_hint, plane_params, true) else { return };
         let Some((img, w, h, fmt)) = self.be.image_of(src) else { return };
-        // A UI plane named by the decoded parameters that is not a known image falls back to the
-        // old choice (the parameters are a hypothesis until confirmed, U28).
         let image = |id: u64| Some((id, self.be.image_of(id)?));
         let over = over_id.and_then(image).or_else(|| planes::choose(resources, &hinted, self.present_hint, plane_params, false).and_then(|(_, o)| o).and_then(image));
         // INVARIANT (#216): plane 1's parameters apply only to the image that plane names (`planes::descs`).
-        let (plane_descs, refused) = planes::descs(plane_params, (w, h), over.map(|(id, (_, ow, oh, _))| (id, ow, oh)), use_params);
+        let (plane_descs, refused) = planes::descs(plane_params, (w, h), over.map(|(id, (_, ow, oh, _))| (id, ow, oh)), true);
         let over = over.map(|(_, o)| o);
-        if let Some(line) = self.plane_probe.note(plane_params, use_params, &refused) {
+        if let Some(line) = self.plane_probe.note(plane_params, true, &refused) {
             (self.log)(&line);
         }
         if let Some((_, ow, oh, ofmt)) = over

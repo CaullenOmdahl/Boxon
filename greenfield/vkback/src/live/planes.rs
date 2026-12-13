@@ -5,21 +5,13 @@
 //! every plane's parameters -> frame `present::parse` -> here -> `Source::Title { planes }` ->
 //! `present::compose` -> `shaders/present_scale.comp`.
 //!
-//! The field offsets the bridge reads past the first 24 bytes of a plane are a hypothesis
-//! (U28, docs/wiki/unknowns.md). So the decoded parameters are applied only with
-//! `VKB_PRESENT_PLANE_PARAMS=1` (the live run that confirms them), and validated even then
-//! (`PlaneDesc::from_present`); without it the planes are chosen as before (plane 0's resources,
-//! then the textures handed to the display) with default parameters. Either way [`PlaneProbe`]
-//! writes what was decoded to vk.log whenever it changes (a few lines a run): the read-only
-//! evidence that settles the hypothesis.
+//! The field offsets past the first 24 bytes (72-byte stride, confirmed live in U28,
+//! docs/wiki/unknowns.md) are read by the bridge and applied here after validation
+//! (`PlaneDesc::from_present`). [`PlaneProbe`] writes what was decoded to vk.log whenever it
+//! changes (a few lines a run).
 
 use crate::present::compose::{PlaneDesc, Planes};
 use frame::present::PresentPlanes;
-
-/// Whether decoded plane parameters are applied (`VKB_PRESENT_PLANE_PARAMS=1`; read once).
-pub(super) fn apply_params() -> bool {
-    crate::envc!("VKB_PRESENT_PLANE_PARAMS").is_ok_and(|v| v.trim() == "1")
-}
 
 /// The scene resource and the UI plane's, if any.
 ///
@@ -116,8 +108,8 @@ fn plausible_record(raw: &[u8], at: usize) -> Option<bool> {
 /// `yes` while its neighbours are `no` is the layout; `n/a` means the dump ended before it (a
 /// one-plane present proves nothing about the stride). U28.
 pub(super) fn stride_check(raw: &[u8], planes: usize) -> String {
-    const CANDIDATES: [usize; 6] = [24, 32, 40, 48, 56, 64];
-    // One plane proves nothing: a 48-byte dump is one record at stride 48 or two at stride 24.
+    const CANDIDATES: [usize; 8] = [24, 32, 40, 48, 56, 64, 72, 80];
+    // One plane proves nothing: a 72-byte dump is one record at stride 72 or three at stride 24.
     let first = plausible_record(raw, 0).filter(|_| planes >= 2);
     CANDIDATES
         .iter()
@@ -222,9 +214,9 @@ impl PlaneProbe {
             hex_groups(&d.raw),
             stride_check(&d.raw, d.planes.len()),
             if applied {
-                "applied (VKB_PRESENT_PLANE_PARAMS=1)"
+                "applied"
             } else {
-                "not applied (VKB_PRESENT_PLANE_PARAMS unset)"
+                "not applied"
             },
             if refused.is_empty() {
                 String::new()
@@ -244,7 +236,7 @@ mod tests {
 
     fn two_planes() -> PresentPlanes {
         PresentPlanes {
-            stride: 48,
+            stride: 72,
             raw: Vec::new(),
             planes: vec![
                 PresentPlane {
@@ -371,35 +363,35 @@ mod tests {
 
     #[test]
     fn stride_check_picks_the_stride_the_second_record_sits_at() {
-        // Two records at stride 48 (24 bytes of fields past the header each).
-        let mut raw = record(9, 1, 0x7ff0_0000_1000, &[0; 24]);
-        raw.extend(record(9, 1, 0x7ff0_0000_2000, &[0; 24]));
+        // Two records at stride 72 (48 bytes of fields + trailing pad past the header each).
+        let mut raw = record(9, 1, 0x7ff0_0000_1000, &[0; 48]);
+        raw.extend(record(9, 1, 0x7ff0_0000_2000, &[0; 48]));
         assert_eq!(
             stride_check(&raw, 2),
-            "24:no 32:no 40:no 48:yes 56:no 64:no",
-            "only 48 puts a plausible record 1 in the dump (56 and 64 land inside record 1)"
+            "24:no 32:no 40:no 48:no 56:no 64:no 72:yes 80:no",
+            "only 72 puts a plausible record 1 in the dump (80 lands inside record 1)"
         );
         // The same records at stride 24 (header only).
         let mut raw = record(9, 1, 0x7ff0_0000_1000, &[]);
         raw.extend(record(9, 2, 0x7ff0_0000_2000, &[]));
-        raw.extend_from_slice(&[0; 48]);
+        raw.extend_from_slice(&[0; 72]);
         let c = stride_check(&raw, 2);
         assert!(c.starts_with("24:yes 32:no 40:no 48:no"), "{c}");
     }
 
     #[test]
     fn stride_check_is_not_applicable_to_one_plane_and_rejects_garbage() {
-        let one = record(1, 1, 0x1000_0000, &[0; 24]);
+        let one = record(1, 1, 0x1000_0000, &[0; 48]);
         assert_eq!(
             stride_check(&one, 1),
-            "24:n/a 32:n/a 40:n/a 48:n/a 56:n/a 64:n/a"
+            "24:n/a 32:n/a 40:n/a 48:n/a 56:n/a 64:n/a 72:n/a 80:n/a"
         );
         assert_eq!(
             stride_check(&[], 2),
-            "24:n/a 32:n/a 40:n/a 48:n/a 56:n/a 64:n/a"
+            "24:n/a 32:n/a 40:n/a 48:n/a 56:n/a 64:n/a 72:n/a 80:n/a"
         );
         // Record 0 itself implausible (count 0, null pointer): everything `no`.
-        let bad = vec![0u8; 96];
+        let bad = vec![0u8; 144];
         assert!(
             stride_check(&bad, 2)
                 .split(' ')
@@ -421,20 +413,20 @@ mod tests {
     #[test]
     fn the_logged_line_carries_raw_hex_and_the_stride_check() {
         let mut d = two_planes();
-        let mut raw = record(0xAB, 1, 0x7ff0_0000_1000, &[0; 24]);
-        raw.extend(record(0xAB, 1, 0x7ff0_0000_2000, &[0; 24]));
+        let mut raw = record(0xAB, 1, 0x7ff0_0000_1000, &[0; 48]);
+        raw.extend(record(0xAB, 1, 0x7ff0_0000_2000, &[0; 48]));
         d.raw = raw.clone();
         let line = PlaneProbe::default().note(Some(&d), false, &[]).unwrap();
         assert!(
-            line.contains(&format!("raw 96 bytes [{}]", hex_groups(&raw))),
+            line.contains(&format!("raw 144 bytes [{}]", hex_groups(&raw))),
             "{line}"
         );
         assert!(
-            line.contains("stride check 24:no 32:no 40:no 48:yes"),
+            line.contains("stride check 24:no 32:no 40:no 48:no 56:no 64:no 72:yes 80:no"),
             "{line}"
         );
         assert!(
-            line.contains("stride 48 planes 2; plane 0: resources [a]"),
+            line.contains("stride 72 planes 2; plane 0: resources [a]"),
             "{line}"
         );
         // A recording from before the dump decodes with no raw bytes: the line says so.

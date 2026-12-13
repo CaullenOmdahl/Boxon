@@ -22,9 +22,8 @@
 //!
 //! Older recordings have no blob: their `Present` decodes with no plane parameters.
 //!
-//! The offsets the bridge reads these fields at in the title's structure are a hypothesis
-//! (U28, docs/wiki/unknowns.md): vkback only applies them when `VKB_PRESENT_PLANE_PARAMS=1`
-//! and they validate, and logs what it decoded either way.
+//! Validated by vkback (`PlaneDesc::from_present`) before applying; the 72-byte stride and field
+//! offsets are confirmed live (U28, docs/wiki/unknowns.md).
 
 use crate::d3d::Rect;
 use crate::rd::Rd;
@@ -33,8 +32,8 @@ use crate::rd::Rd;
 pub const WIRE_VERSION: u32 = 2;
 /// The first version, without the raw dump.
 const WIRE_VERSION_1: u32 = 1;
-/// At most this many raw bytes of the title's plane records are carried (`4 x 48`).
-pub const RAW_MAX: u32 = 192;
+/// At most this many raw bytes of the title's plane records are carried (`4 x 72`).
+pub const RAW_MAX: u32 = 288;
 /// Present bit: the plane carries source rectangles.
 pub const HAS_SRC_RECTS: u32 = 1;
 /// Present bit: the plane carries destination placement rectangles.
@@ -200,7 +199,7 @@ mod tests {
             src_rects: None,
             dst_rects: None,
         };
-        (48, vec![scene, ui])
+        (72, vec![scene, ui])
     }
 
     #[test]
@@ -208,7 +207,7 @@ mod tests {
         let (stride, planes) = fixture();
         let blob = encode(stride, &[], &planes);
         let back = parse(&blob).expect("decodes");
-        assert_eq!(back.stride, 48);
+        assert_eq!(back.stride, 72);
         assert_eq!(back.planes, planes);
         assert_eq!(back.planes[1].flags, 2, "the alpha-mode word survives");
         assert_eq!(
@@ -256,9 +255,9 @@ mod tests {
             }]),
             dst_rects: None,
         };
-        let b = encode(48, &[], &[p]);
+        let b = encode(72, &[], &[p]);
         let mut want = Vec::new();
-        for w in [2u32, 48, 0] {
+        for w in [2u32, 72, 0] {
             want.extend_from_slice(&w.to_le_bytes());
         }
         want.extend_from_slice(&7u64.to_le_bytes());
