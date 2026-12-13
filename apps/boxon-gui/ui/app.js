@@ -11,6 +11,7 @@ const state = {
   warmProgress: { active: false, title_name: "", stage: "", files_done: 0, files_total: 0, shaders_done: 0, shaders_total: 0, current_file: "", detail: "", finished_ok: null, elapsed_secs: 0 },
   resolvedCacheDir: "",
   osArch: "",
+  appVersion: "",
   selectedTitleId: null,
   titleOverride: { fps_limit: null, render_scale: null },
   artUrls: new Map(), // key: `${titleId}:${kind}` -> objectURL | ""
@@ -20,6 +21,33 @@ const state = {
   busy: { library: false, hardware: false },
   palette: { open: false, query: "", activeIdx: 0 },
   launchModal: { open: false, titleId: null, phase: "ask" },
+  reportModal: {
+    open: false,
+    loading: false,
+    submitting: false,
+    exporting: false,
+    autoPrompted: false,
+    autoReason: "",
+    kind: "bug",
+    localReportId: "",
+    includeVkLog: true,
+    includeSessionLog: true,
+    summary: "",
+    userNotes: "",
+    draft: null,
+    submitted: null,
+    previewOpen: false,
+    error: "",
+  },
+  updater: {
+    checking: false,
+    installing: false,
+    info: null,
+    progress: null,
+    result: null,
+    error: "",
+    bannerDismissed: false,
+  },
   logs: [],
   logDrawerOpen: false,
   autoTuneReport: null,
@@ -1114,6 +1142,8 @@ function renderSettings() {
                 <input class="input grow" id="inp-wine-path" type="text" value="${esc(cfg.wine_path)}" placeholder="Auto-detected">
                 <button class="btn" id="btn-wine-browse" type="button">Browse...</button>
               </div>
+              <div class="form-label">Telemetry endpoint ${hintTip("Optional HTTPS override URL for anonymized crash/session reports. Leave blank for the default endpoint.")}</div>
+              <input class="input grow" id="inp-telemetry-endpoint" type="text" value="${esc(cfg.telemetry_endpoint || "")}" placeholder="https://boxon.dumawtf.com/v1/reports">
             </div>`
           : ""
       }
@@ -1121,11 +1151,129 @@ function renderSettings() {
       <div class="form-row" style="margin-top:18px;">
         <button class="btn btn-primary" id="btn-save-settings" type="button">Save settings</button>
         <button class="btn" id="btn-copy-diag" type="button">Copy diagnostics</button>
+        <button class="btn" id="btn-settings-report" type="button">Send report...</button>
       </div>
     </div>
 
+    ${renderUpdatesPanel()}
     ${renderKeyboardPanel()}
     ${renderControllersPanel()}
+  `;
+}
+
+function buildUpdateProgressHtml() {
+  const u = state.updater;
+  const prog = u.progress;
+  if (!u.installing && !prog) return "";
+  const progPct =
+    prog && prog.total_bytes > 0
+      ? Math.min(100, Math.round((prog.downloaded_bytes / prog.total_bytes) * 100))
+      : null;
+  return `
+    <div style="margin-top:12px;">
+      <div class="progress-track">
+        <div class="progress-fill ${progPct === null ? "indeterminate" : ""}" style="width:${progPct ?? 38}%"></div>
+      </div>
+      <div class="warm-sub">
+        <span>${esc(prog?.message || "Working...")}</span>
+        <span class="mono">${prog && prog.total_bytes > 0 ? `${fmtBytes(prog.downloaded_bytes)} / ${fmtBytes(prog.total_bytes)}` : ""}</span>
+      </div>
+    </div>`;
+}
+
+function renderUpdateProgressOnly() {
+  const slot = document.getElementById("update-progress-slot");
+  if (slot) slot.innerHTML = buildUpdateProgressHtml();
+}
+
+function renderUpdatesPanel() {
+  const cfg = state.config || {};
+  const u = state.updater;
+  const info = u.info;
+  const installedVer = state.appVersion || info?.current_version || "";
+  const busy = state.launchStatus.active;
+  const prog = u.progress;
+
+  let statusCard = `<p class="muted" style="margin:12px 0 0;font-size:12.5px;">Checks <span class="mono">api.github.com</span> for official releases and verifies <span class="mono">SHA256SUMS.txt</span> before replacing any files.</p>`;
+  if (u.error) {
+    statusCard = `<div class="report-crash-callout" style="margin:12px 0 0;">${esc(u.error)}</div>`;
+  } else if (u.result) {
+    statusCard = `
+      <div class="warm-card" style="margin-top:12px;">
+        <div style="font-weight:700;">${esc(u.result.message)}</div>
+        <div class="form-row" style="margin-top:10px;">
+          ${u.result.restart_required ? `<button class="btn btn-play" id="btn-update-relaunch" type="button">Restart Boxon</button>` : ""}
+          ${u.result.downloaded_path ? `<button class="btn" id="btn-update-open-folder" type="button">Open Downloads folder</button>` : ""}
+        </div>
+      </div>`;
+  } else if (info && info.update_available) {
+    const installLbl = info.can_self_update ? `Download & Install ${info.tag_name}` : `Download package (${info.tag_name})`;
+    statusCard = `
+      <div class="warm-card" style="margin-top:12px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+          <div>
+            <div style="font-weight:700;">Update available: ${esc(info.tag_name)}</div>
+            <div class="muted" style="font-size:12px;margin-top:2px;">
+              Installed: <span class="mono">v${esc(info.current_version)}</span> · Latest: <span class="mono">v${esc(info.latest_version)}</span>
+              ${info.target_asset_name ? ` · Asset: <span class="mono">${esc(info.target_asset_name)}</span>` : ""}
+            </div>
+          </div>
+          <div class="form-row">
+            <button class="btn btn-play" id="btn-update-install" type="button" ${busy || u.installing ? "disabled" : ""}>${u.installing ? "Installing..." : esc(installLbl)}</button>
+            <button class="btn" id="btn-update-skip" type="button" ${u.installing ? "disabled" : ""}>Skip version</button>
+            ${info.release_url ? `<button class="btn" id="btn-update-release" type="button">Release notes</button>` : ""}
+          </div>
+        </div>
+        ${busy ? `<div class="muted" style="font-size:12px;margin-top:8px;">Stop the running game or shader preparation before installing an update.</div>` : ""}
+        ${
+          info.release_notes
+            ? `<details class="update-notes"><summary>View changelog</summary><pre class="report-preview">${esc(info.release_notes)}</pre></details>`
+            : ""
+        }
+      </div>`;
+  } else if (info) {
+    statusCard = `<p class="muted" style="margin:12px 0 0;font-size:12.5px;">${
+      info.skipped
+        ? `Update ${esc(info.tag_name)} is currently skipped. Click "Check for updates" to inspect it anyway.`
+        : `Up to date on v${esc(info.current_version)} (latest release ${esc(info.tag_name)}).`
+    }</p>`;
+  }
+
+  return `
+    <div class="panel">
+      <div class="page-header" style="margin-bottom:10px;">
+        <div>
+          <h2 class="panel-title" style="margin:0;">Updates</h2>
+          <p class="muted" style="margin:4px 0 0;font-size:12.5px;">
+            Current version: <span class="mono">v${esc(installedVer || "0.12.0")}</span>
+            ${info?.install_label ? ` · Install mode: ${esc(info.install_label)}` : ""}
+          </p>
+        </div>
+        <div class="header-actions">
+          <button class="btn" id="btn-update-check" type="button" ${u.checking || u.installing ? "disabled" : ""}>
+            ${u.checking ? "Checking..." : "Check for updates"}
+          </button>
+        </div>
+      </div>
+
+      <label class="form-row" style="cursor:pointer;">
+        <input id="chk-auto-updates" type="checkbox" ${cfg.auto_check_updates !== false ? "checked" : ""}>
+        <span>Check GitHub Releases automatically on startup</span>
+      </label>
+
+      ${
+        cfg.skipped_update_version
+          ? `<div class="form-row" style="margin-top:8px;">
+               <span class="muted" style="font-size:12px;">Skipped release: <span class="mono">${esc(cfg.skipped_update_version)}</span></span>
+               <button class="link-btn" id="btn-update-clear-skip" type="button">Clear skip</button>
+             </div>`
+          : ""
+      }
+
+      <div id="update-progress-slot">${buildUpdateProgressHtml()}</div>
+
+      ${statusCard}
+    </div>
   `;
 }
 
@@ -2276,10 +2424,363 @@ function render() {
     stopCalibrationLive();
   }
   bindActionButtons(container);
+  renderUpdateBanner();
   renderWarmOnly();
   renderPalette();
   renderLaunchModal();
   renderLogDrawer();
+}
+
+function renderUpdateBanner() {
+  const banner = document.getElementById("update-banner");
+  if (!banner) return;
+  const info = state.updater.info;
+  const show = !state.view.startsWith("setup-") && info?.update_available && !state.updater.bannerDismissed && !state.updater.result?.applied;
+  banner.classList.toggle("hidden", !show);
+  if (!show) return;
+
+  banner.innerHTML = `
+    <div class="update-banner-text">
+      <span class="lock-pill">Update</span>
+      <strong>Boxon ${esc(info.tag_name)} is available</strong>
+      <span class="muted">(installed v${esc(info.current_version)})</span>
+    </div>
+    <div class="update-banner-actions">
+      <button class="btn btn-play btn-sm" id="btn-banner-install" type="button" ${state.launchStatus.active || state.updater.installing ? "disabled" : ""}>${state.updater.installing ? "Updating..." : "Update now"}</button>
+      <button class="btn btn-sm" id="btn-banner-details" type="button">Details</button>
+      <button class="btn btn-sm" id="btn-banner-skip" type="button">Skip</button>
+      <button class="toast-close" id="btn-banner-dismiss" type="button" aria-label="Dismiss">&times;</button>
+    </div>
+  `;
+  document.getElementById("btn-banner-install").onclick = () => startInstallUpdate();
+  document.getElementById("btn-banner-details").onclick = () => {
+    state.view = "settings";
+    render();
+  };
+  document.getElementById("btn-banner-skip").onclick = () => skipUpdateVersion(info.tag_name);
+  document.getElementById("btn-banner-dismiss").onclick = () => {
+    state.updater.bannerDismissed = true;
+    renderUpdateBanner();
+  };
+}
+
+async function checkForUpdates(force = false) {
+  if (state.updater.checking) return;
+  state.updater.checking = true;
+  state.updater.error = "";
+  if (force) state.updater.result = null;
+  if (state.view === "settings") render();
+  try {
+    const info = await invoke("check_for_updates", { force });
+    state.updater.info = info;
+    if (force) state.updater.bannerDismissed = false;
+    if (force && !info.update_available) {
+      addToast("ok", "Up to date:", `Boxon v${info.current_version} matches ${info.tag_name}.`);
+    }
+  } catch (e) {
+    const msg = String(e);
+    if (force) {
+      state.updater.error = msg;
+      addToast("fault", "Update check failed:", msg);
+    }
+  } finally {
+    state.updater.checking = false;
+    renderUpdateBanner();
+    if (state.view === "settings") render();
+  }
+}
+
+async function startInstallUpdate() {
+  if (state.updater.installing) return;
+  if (state.launchStatus.active) {
+    addToast("warn", "Session active:", "Stop the running game or shader preparation before updating.");
+    return;
+  }
+  state.updater.installing = true;
+  state.updater.error = "";
+  state.updater.progress = { stage: "starting", downloaded_bytes: 0, total_bytes: 0, message: "Starting verified update..." };
+  renderUpdateBanner();
+  if (state.view === "settings") render();
+  try {
+    const res = await invoke("install_update");
+    state.updater.result = res;
+    state.updater.progress = null;
+    addToast("ok", res.applied ? "Update installed:" : "Package ready:", res.message);
+    if (res.restart_required) {
+      state.view = "settings";
+    }
+  } catch (e) {
+    const msg = String(e);
+    state.updater.error = msg;
+    state.updater.progress = null;
+    addToast("fault", "Update failed:", msg);
+  } finally {
+    state.updater.installing = false;
+    renderUpdateBanner();
+    render();
+  }
+}
+
+async function skipUpdateVersion(version) {
+  try {
+    await invoke("skip_update_version", { version });
+    if (state.config) state.config.skipped_update_version = version;
+    if (state.updater.info) {
+      state.updater.info.update_available = false;
+      state.updater.info.skipped = Boolean(version);
+    }
+    addToast("info", version ? "Skipped:" : "Cleared:", version ? `Ignored update ${version}.` : "Cleared skipped update filter.");
+  } catch (e) {
+    addToast("fault", "Update setting failed:", e);
+  }
+  renderUpdateBanner();
+  if (state.view === "settings") render();
+}
+
+async function openReportModal(opts = {}) {
+  const m = state.reportModal;
+  m.open = true;
+  m.autoPrompted = Boolean(opts.autoPrompted);
+  m.autoReason = opts.reason || "";
+  m.kind = opts.kind || (state.launchStatus?.status?.kind === "Failed" ? "crash" : "bug");
+  m.localReportId = opts.localReportId || "";
+  m.submitted = null;
+  m.error = "";
+  m.previewOpen = false;
+  m.summary = "";
+  m.userNotes = "";
+  await refreshReportDraft({ resetText: true });
+}
+
+async function refreshReportDraft({ resetText = false } = {}) {
+  const m = state.reportModal;
+  m.loading = true;
+  m.error = "";
+  renderReportModal();
+  try {
+    const draft = await invoke("prepare_telemetry_report", {
+      kind: m.kind,
+      includeVkLog: m.includeVkLog,
+      includeSessionLog: m.includeSessionLog,
+      localReportId: m.localReportId || null,
+    });
+    m.draft = draft;
+    if (resetText || !m.summary.trim()) {
+      m.summary = draft.report?.summary || "";
+    }
+    if (resetText) {
+      m.userNotes = draft.report?.user_notes || "";
+    }
+  } catch (e) {
+    m.error = String(e);
+  } finally {
+    m.loading = false;
+    renderReportModal();
+  }
+}
+
+function renderReportModal() {
+  const backdrop = document.getElementById("report-modal-backdrop");
+  const modal = document.getElementById("report-modal");
+  if (!backdrop || !modal) return;
+  const m = state.reportModal;
+  if (!m.open) {
+    backdrop.classList.add("hidden");
+    return;
+  }
+  backdrop.classList.remove("hidden");
+  const draft = m.draft;
+  const locals = draft?.local_reports || [];
+  const prettyBytes = draft?.pretty_json ? new Blob([draft.pretty_json]).size : 0;
+  const ghUrl = m.submitted?.github_issue_url || draft?.github_issue_url || "https://github.com/CaullenOmdahl/Boxon/issues/new";
+
+  modal.innerHTML = `
+    <div class="report-modal-head">
+      <div>
+        <h2 class="launch-modal-title">${m.autoPrompted ? "Session ended with an error — review report" : "Send crash or session report"}</h2>
+        <div class="launch-modal-sub">Opt-in only. Paths, usernames, and title names are redacted locally before you send or export.</div>
+      </div>
+      <button class="toast-close" id="btn-report-x" type="button" aria-label="Close" ${m.submitting ? "disabled" : ""}>&times;</button>
+    </div>
+
+    ${m.autoPrompted && m.autoReason ? `<div class="report-crash-callout"><strong>Detected failure:</strong> ${esc(m.autoReason)}</div>` : ""}
+    ${m.error ? `<div class="report-crash-callout">${esc(m.error)}</div>` : ""}
+
+    <div class="form-grid" style="grid-template-columns:150px 1fr;">
+      <div class="form-label">Source session</div>
+      <select class="select" id="sel-report-local" ${m.loading || m.submitting ? "disabled" : ""}>
+        <option value="" ${!m.localReportId ? "selected" : ""}>Current launcher state &amp; live logs</option>
+        ${locals
+          .map(
+            (r) => `<option value="${esc(r.local_id)}" ${m.localReportId === r.local_id ? "selected" : ""}>${esc(r.created_at)} · ${esc(r.kind)} (${esc(r.exit_kind)}) — ${esc(r.summary.slice(0, 46))}</option>`
+          )
+          .join("")}
+      </select>
+
+      <div class="form-label">Report category</div>
+      <select class="select" id="sel-report-kind" ${m.submitting ? "disabled" : ""}>
+        ${[
+          ["crash", "Crash / Launch failure"],
+          ["bug", "Visual / Audio / Gameplay bug"],
+          ["perf", "Performance / Stutter"],
+          ["compat", "Compatibility"],
+          ["session", "Clean session benchmark"],
+        ]
+          .map(([v, l]) => `<option value="${v}" ${m.kind === v ? "selected" : ""}>${l}</option>`)
+          .join("")}
+      </select>
+
+      <div class="form-label">Summary</div>
+      <input class="input grow" id="inp-report-summary" type="text" value="${esc(m.summary)}" placeholder="Short description of the issue" ${m.submitting ? "disabled" : ""}>
+
+      <div class="form-label">Reproduction notes</div>
+      <textarea class="input report-textarea" id="inp-report-notes" placeholder="Optional steps to reproduce or what changed right before it happened..." ${m.submitting ? "disabled" : ""}>${esc(m.userNotes)}</textarea>
+
+      <div class="form-label">Log attachments</div>
+      <div class="form-row">
+        <label class="form-row" style="cursor:pointer;">
+          <input id="chk-report-vklog" type="checkbox" ${m.includeVkLog ? "checked" : ""} ${m.submitting ? "disabled" : ""}>
+          <span>Redacted vk.log tail</span>
+        </label>
+        <label class="form-row" style="cursor:pointer;">
+          <input id="chk-report-sesslog" type="checkbox" ${m.includeSessionLog ? "checked" : ""} ${m.submitting ? "disabled" : ""}>
+          <span>Redacted session log</span>
+        </label>
+      </div>
+    </div>
+
+    ${
+      draft
+        ? `<details class="report-preview-box" id="det-report-preview" ${m.previewOpen ? "open" : ""}>
+             <summary>Inspect exact redacted JSON payload (${(prettyBytes / 1024).toFixed(1)} KiB)</summary>
+             <pre class="report-preview">${esc(draft.pretty_json)}</pre>
+           </details>`
+        : `<div class="muted" style="margin-top:12px;font-size:12.5px;">Preparing redacted report preview...</div>`
+    }
+
+    ${
+      m.submitted
+        ? `<div class="report-success-callout">
+             <div class="form-row" style="justify-content:space-between;">
+               <span><strong>Report sent!</strong> Reference ID: <code class="mono">${esc(m.submitted.report_id)}</code></span>
+               <button class="btn btn-sm" id="btn-report-copy-id" type="button">Copy ID</button>
+             </div>
+             <div class="muted" style="font-size:12px;margin-top:4px;">You can attach this Report ID to a GitHub issue below.</div>
+           </div>`
+        : ""
+    }
+
+    <div class="launch-modal-actions">
+      <button class="btn" id="btn-report-close" type="button" ${m.submitting ? "disabled" : ""}>Close</button>
+      <button class="btn" id="btn-report-export" type="button" ${m.loading || m.exporting || m.submitting ? "disabled" : ""}>${m.exporting ? "Exporting..." : "Export .tar.gz..."}</button>
+      <button class="btn" id="btn-report-github" type="button" ${m.loading ? "disabled" : ""}>Open GitHub Issue</button>
+      <button class="btn btn-play" id="btn-report-send" type="button" ${m.loading || m.submitting ? "disabled" : ""}>${m.submitting ? "Sending..." : m.submitted ? "Send again" : "Send Report"}</button>
+    </div>
+  `;
+
+  const closeModal = () => {
+    if (m.submitting) return;
+    m.open = false;
+    renderReportModal();
+  };
+  modal.querySelector("#btn-report-x").onclick = closeModal;
+  modal.querySelector("#btn-report-close").onclick = closeModal;
+
+  const selLocal = modal.querySelector("#sel-report-local");
+  if (selLocal) {
+    selLocal.onchange = () => {
+      m.localReportId = selLocal.value;
+      m.submitted = null;
+      refreshReportDraft({ resetText: true });
+    };
+  }
+  const selKind = modal.querySelector("#sel-report-kind");
+  if (selKind) {
+    selKind.onchange = () => {
+      m.kind = selKind.value;
+      refreshReportDraft({ resetText: false });
+    };
+  }
+  const inpSum = modal.querySelector("#inp-report-summary");
+  if (inpSum) inpSum.oninput = () => { m.summary = inpSum.value; };
+  const inpNotes = modal.querySelector("#inp-report-notes");
+  if (inpNotes) inpNotes.oninput = () => { m.userNotes = inpNotes.value; };
+  const chkVk = modal.querySelector("#chk-report-vklog");
+  if (chkVk) {
+    chkVk.onchange = () => {
+      m.includeVkLog = chkVk.checked;
+      refreshReportDraft({ resetText: false });
+    };
+  }
+  const chkSess = modal.querySelector("#chk-report-sesslog");
+  if (chkSess) {
+    chkSess.onchange = () => {
+      m.includeSessionLog = chkSess.checked;
+      refreshReportDraft({ resetText: false });
+    };
+  }
+  const det = modal.querySelector("#det-report-preview");
+  if (det) {
+    det.ontoggle = () => { m.previewOpen = det.open; };
+  }
+  const copyBtn = modal.querySelector("#btn-report-copy-id");
+  if (copyBtn && m.submitted) {
+    copyBtn.onclick = async () => {
+      await navigator.clipboard.writeText(m.submitted.report_id);
+      addToast("ok", "Copied:", `Report ID ${m.submitted.report_id} copied.`);
+    };
+  }
+  modal.querySelector("#btn-report-github").onclick = () => {
+    invoke("open_url", { url: ghUrl }).catch((e) => addToast("fault", "Open URL failed:", e));
+  };
+  modal.querySelector("#btn-report-export").onclick = async () => {
+    const picked = await invoke("pick_directory", { title: "Choose Report Bundle Export Folder", startDir: state.config?.data_dir || "" });
+    if (!picked) return;
+    m.exporting = true;
+    m.error = "";
+    renderReportModal();
+    try {
+      const res = await invoke("export_telemetry_bundle", {
+        kind: m.kind,
+        summary: m.summary,
+        userNotes: m.userNotes,
+        includeVkLog: m.includeVkLog,
+        includeSessionLog: m.includeSessionLog,
+        localReportId: m.localReportId || null,
+        destDir: picked,
+      });
+      addToast("ok", "Exported bundle:", `${res.path} (${(res.bytes / 1024).toFixed(1)} KiB)`);
+    } catch (e) {
+      m.error = String(e);
+      addToast("fault", "Export failed:", e);
+    } finally {
+      m.exporting = false;
+      renderReportModal();
+    }
+  };
+  modal.querySelector("#btn-report-send").onclick = async () => {
+    m.submitting = true;
+    m.error = "";
+    renderReportModal();
+    try {
+      const res = await invoke("submit_telemetry_report", {
+        kind: m.kind,
+        summary: m.summary,
+        userNotes: m.userNotes,
+        includeVkLog: m.includeVkLog,
+        includeSessionLog: m.includeSessionLog,
+        localReportId: m.localReportId || null,
+      });
+      m.submitted = res;
+      addToast("ok", "Report sent:", `Reference ID ${res.report_id}`);
+    } catch (e) {
+      m.error = String(e);
+      addToast("fault", "Send failed:", e);
+    } finally {
+      m.submitting = false;
+      renderReportModal();
+    }
+  };
 }
 
 function openLaunchPrompt(titleId) {
@@ -2814,7 +3315,7 @@ function bindViewHandlers(root) {
   });
   const chkDev = root.querySelector("#chk-dev");
   if (chkDev) {
-    chkDev.onchange = () => { state.config.developer_mode = chkDev.checked; render(); };
+    chkDev.onchange = () => { syncSettingsFields(); state.config.developer_mode = chkDev.checked; render(); };
   }
   const syncSettingsFields = () => {
     const gpuSel = root.querySelector("#sel-gpu");
@@ -2829,6 +3330,8 @@ function bindViewHandlers(root) {
     if (rt) state.config.runtime_path = rt.value;
     const wp = root.querySelector("#inp-wine-path");
     if (wp) state.config.wine_path = wp.value;
+    const tep = root.querySelector("#inp-telemetry-endpoint");
+    if (tep) state.config.telemetry_endpoint = tep.value.trim();
   };
   on("btn-data-browse", async () => {
     syncSettingsFields();
@@ -2866,6 +3369,40 @@ function bindViewHandlers(root) {
     const report = await invoke("build_diagnostics");
     await navigator.clipboard.writeText(report);
     addToast("ok", "Copied:", "Diagnostics copied to clipboard.");
+  });
+  on("btn-settings-report", () => openReportModal({}));
+
+  // Updates (#318)
+  const chkAutoUpd = root.querySelector("#chk-auto-updates");
+  if (chkAutoUpd) {
+    chkAutoUpd.onchange = async () => {
+      syncSettingsFields();
+      state.config.auto_check_updates = chkAutoUpd.checked;
+      try {
+        state.hardware = await invoke("save_config", { cfg: state.config });
+      } catch (e) {
+        addToast("fault", "Save failed:", e);
+      }
+      render();
+    };
+  }
+  on("btn-update-check", () => checkForUpdates(true));
+  on("btn-update-install", () => startInstallUpdate());
+  on("btn-update-skip", () => {
+    const tag = state.updater.info?.tag_name;
+    if (tag) skipUpdateVersion(tag);
+  });
+  on("btn-update-clear-skip", () => skipUpdateVersion(""));
+  on("btn-update-release", () => {
+    const url = state.updater.info?.release_url;
+    if (url) invoke("open_url", { url }).catch((e) => addToast("fault", "Open URL failed:", e));
+  });
+  on("btn-update-relaunch", () => {
+    invoke("relaunch_after_update").catch((e) => addToast("fault", "Restart failed:", e));
+  });
+  on("btn-update-open-folder", () => {
+    const p = state.updater.result?.downloaded_path;
+    if (p) invoke("open_folder", { path: p }).catch((e) => addToast("fault", "Open folder failed:", e));
   });
 
   // Problems
@@ -2980,6 +3517,20 @@ function getPaletteCommands() {
         const rep = await invoke("build_diagnostics");
         await navigator.clipboard.writeText(rep);
         addToast("ok", "Copied:", "Diagnostics copied to clipboard.");
+      },
+    },
+    {
+      label: "Send crash or session report",
+      cat: "Support",
+      run: () => openReportModal({}),
+    },
+    {
+      label: "Check for Boxon updates",
+      cat: "Updates",
+      run: () => {
+        state.view = "settings";
+        render();
+        checkForUpdates(true);
       },
     },
     {
@@ -3263,6 +3814,10 @@ function setupGlobalEvents() {
           addToast("ok", "Copied:", "Diagnostics copied to clipboard.");
         },
       },
+      {
+        label: "Send crash / session report",
+        run: () => openReportModal({}),
+      },
     ]);
   });
 
@@ -3297,6 +3852,12 @@ function setupGlobalEvents() {
       renderLaunchModal();
     }
   };
+  document.getElementById("report-modal-backdrop").onclick = (e) => {
+    if (e.target.id === "report-modal-backdrop" && !state.reportModal.submitting) {
+      state.reportModal.open = false;
+      renderReportModal();
+    }
+  };
   document.getElementById("palette-input").oninput = (e) => {
     state.palette.query = e.target.value;
     state.palette.activeIdx = 0;
@@ -3305,6 +3866,11 @@ function setupGlobalEvents() {
 
   window.addEventListener("keydown", (e) => {
     if (e.key === "Escape") closeContextMenu();
+    if (e.key === "Escape" && state.reportModal.open && !state.reportModal.submitting) {
+      state.reportModal.open = false;
+      renderReportModal();
+      return;
+    }
     if (e.key === "Escape" && state.launchModal.open && state.launchModal.phase === "ask") {
       state.launchModal.open = false;
       renderLaunchModal();
@@ -3369,6 +3935,8 @@ function setupGlobalEvents() {
     state.logDrawerOpen = !state.logDrawerOpen;
     renderLogDrawer();
   };
+  document.getElementById("btn-report").onclick = () => openReportModal({});
+  document.getElementById("btn-log-report").onclick = () => openReportModal({});
   document.getElementById("btn-log-close").onclick = () => {
     state.logDrawerOpen = false;
     renderLogDrawer();
@@ -3387,7 +3955,7 @@ function setupGlobalEvents() {
 let lastPadAt = 0;
 function pollGamepad() {
   const now = performance.now();
-  if (now - lastPadAt > 200 && state.view === "library" && !state.palette.open && !state.launchModal.open) {
+  if (now - lastPadAt > 200 && state.view === "library" && !state.palette.open && !state.launchModal.open && !state.reportModal.open) {
     const pads = navigator.getGamepads ? navigator.getGamepads() : [];
     const pad = pads.find(Boolean);
     if (pad) {
@@ -3439,6 +4007,22 @@ async function init() {
     }
   });
 
+  await listen("session-report-ready", (ev) => {
+    const p = ev.payload || {};
+    if (p.auto_prompt && !state.reportModal.open) {
+      openReportModal({
+        autoPrompted: true,
+        kind: p.kind || "crash",
+        localReportId: p.report_id || "",
+        reason: p.reason || "",
+      });
+    }
+  });
+  await listen("update-progress", (ev) => {
+    state.updater.progress = ev.payload || null;
+    if (state.view === "settings") renderUpdateProgressOnly();
+  });
+
   const boot = await invoke("get_bootstrap");
   state.logs = await invoke("get_session_logs");
   state.config = boot.config;
@@ -3448,6 +4032,7 @@ async function init() {
   state.warmProgress = boot.warm_progress;
   state.resolvedCacheDir = boot.resolved_cache_dir;
   state.osArch = boot.os_arch;
+  state.appVersion = boot.app_version || "";
   state.saves.root = boot.config.data_dir || "";
 
   if (!boot.config.setup_completed && boot.library.entries.length === 0) {
@@ -3460,6 +4045,9 @@ async function init() {
     await selectTitle(boot.library.entries[0].title_id);
   } else {
     render();
+  }
+  if (state.config?.auto_check_updates !== false) {
+    checkForUpdates(false);
   }
   requestAnimationFrame(pollGamepad);
 }

@@ -16,6 +16,8 @@ const MAX_ENCODED_RUN: usize = 512;
 const ALLOWED_EXTENSIONS: &[&str] = &[
     "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh",
     "comp", "vert", "frag", "glsl", "cpp", "c", "h", "in", "py", "css", "html", "js", "svg",
+    // services/telemetry-worker/: Cloudflare Worker TypeScript source & D1 SQL migrations (#318).
+    "ts", "sql",
 ];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",
@@ -248,6 +250,8 @@ mod tests {
     #[test]
     fn accepts_source() {
         assert!(check("crates/x/src/lib.rs", b"fn main() {}\n").is_empty());
+        assert!(check("services/telemetry-worker/src/index.ts", b"export default {};\n").is_empty());
+        assert!(check("services/telemetry-worker/migrations/0001_init.sql", b"CREATE TABLE t (id TEXT);\n").is_empty());
         assert!(check(".gitignore", b"/target/\n").is_empty());
         assert!(check(".githooks/pre-commit", b"#!/bin/sh\n").is_empty());
     }

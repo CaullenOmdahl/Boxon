@@ -64,6 +64,49 @@ pub fn open_in_file_manager(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("Could not open {}: {e}", target.display()))
 }
 
+/// Validates that `url` is a clean `https://` URL and opens it in the user's browser.
+pub fn open_external_url(url: &str) -> Result<(), String> {
+    let clean = url.trim();
+    if clean.is_empty()
+        || !clean.starts_with("https://")
+        || clean.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("Only valid https:// URLs can be opened externally.".to_owned());
+    }
+
+    #[cfg(target_os = "linux")]
+    let mut cmd = {
+        let mut c = Command::new("xdg-open");
+        c.arg(clean);
+        c
+    };
+
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut c = Command::new("cmd");
+        c.args(["/C", "start", "", clean]);
+        c.creation_flags(CREATE_NO_WINDOW);
+        c
+    };
+
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = Command::new("open");
+        c.arg(clean);
+        c
+    };
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    return Err("Opening external links is not supported on this platform.".to_owned());
+
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Could not open URL: {e}"))
+}
+
 #[cfg(target_os = "linux")]
 fn pick_native(is_dir: bool, title: &str, start_dir: Option<&Path>) -> Option<PathBuf> {
     let mut zenity = Command::new("zenity");
@@ -205,5 +248,19 @@ mod tests {
         assert!(!sanitized.contains("exampleuser"));
         assert!(sanitized.contains("~/Games/Library"));
         assert!(sanitized.contains("~/.local/share/boxon/saves"));
+    }
+
+    #[test]
+    fn open_external_url_rejects_non_https_and_control_chars() {
+        for bad in [
+            "",
+            "http://example.com",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "https://example.com/with space",
+            "https://example.com/\necho bad",
+        ] {
+            assert!(open_external_url(bad).is_err(), "expected rejection for {bad:?}");
+        }
     }
 }

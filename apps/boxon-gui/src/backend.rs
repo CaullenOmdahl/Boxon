@@ -12,7 +12,9 @@ use crate::config::{
     load_global_config, load_title_override, reset_title_override, save_global_config,
     save_title_override, write_overlay_conf,
 };
-use crate::desktop::{open_in_file_manager, pick_file, pick_folder, sanitize_home_in_text};
+use crate::desktop::{
+    open_external_url, open_in_file_manager, pick_file, pick_folder, sanitize_home_in_text,
+};
 use crate::gpu::{
     AutoTuneReport, HardwareReport, detect_hardware, probe_system_profile, recommend_settings,
 };
@@ -53,6 +55,7 @@ pub struct NoticeEvent {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BootstrapPayload {
+    pub app_version: String,
     pub config: GlobalConfig,
     pub library: DiscoveryReport,
     pub hardware: HardwareReport,
@@ -263,6 +266,7 @@ pub fn get_bootstrap(state: State<'_, AppState>) -> BootstrapPayload {
         .snapshot();
     let resolved_cache_dir = resolve_cache_dir(&cfg.cache_dir).display().to_string();
     BootstrapPayload {
+        app_version: env!("CARGO_PKG_VERSION").to_owned(),
         config: cfg,
         library,
         hardware,
@@ -271,6 +275,11 @@ pub fn get_bootstrap(state: State<'_, AppState>) -> BootstrapPayload {
         resolved_cache_dir,
         os_arch: format!("{} / {}", std::env::consts::OS, std::env::consts::ARCH),
     }
+}
+
+#[tauri::command]
+pub fn open_url(url: String) -> Result<(), String> {
+    open_external_url(&url)
 }
 
 #[tauri::command]
@@ -489,6 +498,11 @@ pub async fn launch_title(
     let config_dir_probe = config_dir.clone();
     let entry_root = entry.root_dir.clone();
     let entry_tid = entry.title_id.clone();
+    let telemetry_cfg = cfg.clone();
+    let telemetry_hw = state.hardware.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let telemetry_lib = state.report.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let telemetry_root = entry_root.clone();
+    let telemetry_exe = exe.clone();
 
     // INVARIANT: Offload `RuntimeProbe`, `write_overlay_conf`, and `compute_warm_stamp`
     // (`walk_dir_stats`) onto `spawn_blocking` so Play/Launch never freezes the GTK main loop.
@@ -664,6 +678,20 @@ pub async fn launch_title(
                 emit_launch_status(&app, &res);
                 if let LaunchStatus::Failed(ref err) = res {
                     emit_notice(&app, "fault", "Wine prefix setup failed:", err.clone());
+                    let logs_snap = session_logs.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    crate::telemetry::capture_session_report(
+                        &app,
+                        telemetry_cfg,
+                        telemetry_hw,
+                        telemetry_lib,
+                        &res,
+                        &logs_snap,
+                        crate::telemetry::CaptureTitle {
+                            name: Some(&title_name),
+                            root: Some(&telemetry_root),
+                            exe: Some(&telemetry_exe),
+                        },
+                    );
                 }
                 return;
             }
@@ -702,6 +730,20 @@ pub async fn launch_title(
                 emit_launch_status(&app, &warm_res);
                 if let LaunchStatus::Failed(ref err) = warm_res {
                     emit_notice(&app, "fault", "Preparation failed:", err.clone());
+                    let logs_snap = session_logs.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    crate::telemetry::capture_session_report(
+                        &app,
+                        telemetry_cfg,
+                        telemetry_hw,
+                        telemetry_lib,
+                        &warm_res,
+                        &logs_snap,
+                        crate::telemetry::CaptureTitle {
+                            name: Some(&title_name),
+                            root: Some(&telemetry_root),
+                            exe: Some(&telemetry_exe),
+                        },
+                    );
                 }
                 return;
             } else if matches!(warm_res, LaunchStatus::Exited(0))
@@ -756,6 +798,20 @@ pub async fn launch_title(
                 }
             }
             flush_session_logs(&log_batcher, &app);
+            let logs_snap = session_logs.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            crate::telemetry::capture_session_report(
+                &app,
+                telemetry_cfg,
+                telemetry_hw,
+                telemetry_lib,
+                &res,
+                &logs_snap,
+                crate::telemetry::CaptureTitle {
+                    name: Some(&title_name),
+                    root: Some(&telemetry_root),
+                    exe: Some(&telemetry_exe),
+                },
+            );
         }
     });
 
@@ -1308,7 +1364,7 @@ pub(crate) fn default_config_dir() -> PathBuf {
 /// all see the same containers. A launcher that predates the shared path kept them in
 /// `<XDG data>/boxon/saves`; that directory is still used (read and written in place, never
 /// moved) while the shared one does not exist yet.
-fn default_data_dir() -> PathBuf {
+pub(crate) fn default_data_dir() -> PathBuf {
     let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
     let legacy = env("XDG_DATA_HOME")
         .map(|xdg| xdg.join("boxon").join("saves"))
