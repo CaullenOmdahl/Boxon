@@ -5,21 +5,19 @@
 //! (`safecopy::read_into`: a wrong pointer fails the read instead of faulting), and returns one blob
 //! in the wire layout of frame `present.rs` (lockstep: both crates test the same bytes; version 2
 //! also carries the title's plane records verbatim, `raw_attempts`, for the layout probe). The blob is
-//! the `Present` record's trailing argument; vkback decodes, validates and (opt-in) applies it.
+//! the `Present` record's trailing argument; vkback decodes, validates and applies it.
 //!
-//! Layout of the title's per-plane structure as read here. Only the first 24 bytes (token, resource
-//! count, resource array) are confirmed by the present path working since the first recordings; the
-//! rest is a hypothesis, U28 in docs/wiki/unknowns.md, confirmed or refuted by the
-//! `PresentX plane parameters` vk.log line of a live 2-plane run:
+//! Layout of the title's per-plane structure as read here (confirmed live in 2-plane
+//! `PresentX` raw dumps, U28 in docs/wiki/unknowns.md):
 //!
 //! ```text
 //!  0 u64 token          8 u32 resource count     16 ptr resources (object pointers)
 //! 24 ptr source rects (4 x i32 each, nullable)   32 ptr destination placement (4 x f32 each, nullable)
-//! 40 u32 colour space  44 u32 flags              stride 48
+//! 40 u32 colour space  44 u32 flags              48..72 padding (zeroed)   stride 72
 //! ```
 
-/// The per-plane structure stride assumed (U28).
-pub(crate) const PLANE_STRIDE: usize = 48;
+/// The per-plane structure stride confirmed live in 2-plane `PresentX` raw dumps (U28).
+pub(crate) const PLANE_STRIDE: usize = 72;
 /// Resources per plane read at most (frame `present::MAX_PLANE_RESOURCES`).
 pub(crate) const MAX_RESOURCES: u32 = 16;
 /// Planes read at most.
@@ -27,7 +25,7 @@ pub(crate) const MAX_RESOURCES: u32 = 16;
 pub(crate) const MAX_PLANES: u32 = 4;
 const WIRE_VERSION: u32 = 2;
 /// Raw bytes of the title's plane records carried at most (frame `present::RAW_MAX`).
-const RAW_MAX: usize = 192;
+const RAW_MAX: usize = 288;
 const HAS_SRC: u32 = 1;
 const HAS_DST: u32 = 2;
 
@@ -185,7 +183,7 @@ mod tests {
         };
         let b = plane_wire(&[p], &[]);
         let mut want = Vec::new();
-        for w in [2u32, 48, 0] {
+        for w in [2u32, 72, 0] {
             want.extend_from_slice(&w.to_le_bytes());
         }
         want.extend_from_slice(&7u64.to_le_bytes());
@@ -252,9 +250,13 @@ mod tests {
 
     #[test]
     fn raw_dump_falls_back_from_the_hypothesised_stride_to_24_bytes() {
-        assert_eq!(raw_attempts(2), vec![96, 48, 24]);
-        assert_eq!(raw_attempts(1), vec![48, 24]);
-        assert_eq!(raw_attempts(0), vec![48, 24], "at least one record");
-        assert_eq!(raw_attempts(9), vec![192, 96, 24], "capped at four records");
+        assert_eq!(raw_attempts(2), vec![144, 48, 24]);
+        assert_eq!(raw_attempts(1), vec![72, 24]);
+        assert_eq!(raw_attempts(0), vec![72, 24], "at least one record");
+        assert_eq!(
+            raw_attempts(9),
+            vec![288, 96, 24],
+            "capped at four records"
+        );
     }
 }

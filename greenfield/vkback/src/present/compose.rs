@@ -167,8 +167,8 @@ pub const COLOR_SPACE_HDR10: u32 = 12;
 impl PlaneDesc {
     /// Validates plane `index`'s decoded parameters for an image of `w` x `h`: what is implausible
     /// (out of the image, empty, not finite, an unknown colour space, HDR10 on the UI plane) is left
-    /// at its default and named in the returned list. HDR10 on the scene plane is taken (#217; only
-    /// with `VKB_PRESENT_PLANE_PARAMS=1`, the word's offset being U28).
+    /// at its default and named in the returned list. HDR10 on the scene plane is taken (#217;
+    /// confirmed at the 72-byte `PresentX` plane stride, U28).
     ///
     /// The plane's alpha mode is read from the low two bits of its flags word (U28: 0/1
     /// premultiplied, 2 straight, 3 opaque); plane 0 (the scene, nothing under it) is opaque.
