@@ -10,6 +10,7 @@ Living architecture reference, behavioral obligation ledger, and diagnosis playb
 - **[Obligation & Invariant Ledger](obligations.md)** — Cross-crate wire contracts and numbered behavioral obligations (`O1`–`O24`) that must survive every optimization and refactor, each linked to its `// INVARIANT (<issue>):` anchor and mechanical test.
 - **[Active Unknowns Ledger](unknowns.md)** — Unresolved rendering/behavior defects (`#207`, `#201`), ruled-out hypotheses, and next falsifiable experiments so dead ends are never re-run.
 - **[Diagnosis & Visual Gates Playbook](diagnosis-and-visual-gates.md)** — Required workflow for isolating shader, descriptor, residency, and visual bugs using `smoke-gate.sh`, `shot.gpuprof`, `shot.texcheck`, and `vk-store`.
+- **[Contributor Contract](../../CONTRIBUTING.md)** — Non-negotiable rules for upstream and downstream contributors, including the issue **Definition of Ready** ([research and reinforcement gate](../issue-reporting.md#5-definition-of-ready--research-and-reinforcement-gate)), commit/PR format, AI accountability, and validation gates.
 
 ## Crate & Subsystem Map
 

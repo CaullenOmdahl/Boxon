@@ -1,0 +1,13 @@
+# Boxon code ownership.
+# The project owner is the default reviewer. Add narrower owners only when the
+# person has accepted the maintenance responsibility for that area.
+*                       @CaullenOmdahl
+
+/.github/               @CaullenOmdahl
+/xtask/                 @CaullenOmdahl
+/docs/                  @CaullenOmdahl
+/greenfield/vkback/     @CaullenOmdahl
+/greenfield/vkshader/   @CaullenOmdahl
+/greenfield/umem/       @CaullenOmdahl
+/crates/                @CaullenOmdahl
+/packaging/             @CaullenOmdahl

@@ -3,8 +3,9 @@
 #
 # Usage: tools/ci-local.sh [--fast] [--wine-tests]
 #
-#   --fast         inner-loop check: parallel Linux+Windows default clippy, policy test, and
-#                  xtask policy (skips --all-features clippy and full workspace test).
+#   --fast         inner-loop check: parallel Linux+Windows default clippy, policy test,
+#                  xtask validator tests, and xtask policy (skips --all-features clippy and
+#                  the full workspace test).
 #   --wine-tests   also build boxon-hle's Windows test target with cargo xwin and run every test
 #                  under Wine, each in its own process with a 120 s timeout (the vk_hle tests share
 #                  process-global state: run after other tests in one process, the dstorage ones
@@ -134,6 +135,10 @@ linux_test() {
 
 policy_test() {
     CARGO_TARGET_DIR="$CACHE_ROOT/test" cargo test -p vkback --locked --test policy
+}
+
+xtask_tests() {
+    CARGO_TARGET_DIR="$CACHE_ROOT/test" cargo test -p xtask --locked
 }
 
 wine_hle_tests() {
@@ -283,6 +288,7 @@ if [ "$FAST_MODE" -eq 0 ]; then
     step test-workspace linux_test
 fi
 step test-policy policy_test
+step test-xtask xtask_tests
 step xtask-policy cargo xtask policy
 if [ "$WINE_TESTS" -eq 1 ]; then
     step wine-boxon-hle wine_hle_tests

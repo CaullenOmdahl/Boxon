@@ -1,0 +1,106 @@
+name: Feature or parity request
+description: A missing capability, API, hardware path, or platform-parity gap with a concrete contract.
+title: "feat(<scope>): <capability>"
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A feature request is a design contract. Describe the gap, the users it
+        affects, the smallest acceptable implementation, and how it will be
+        verified. Read [CONTRIBUTING.md](https://github.com/CaullenOmdahl/Boxon/blob/main/CONTRIBUTING.md)
+        and the [asset policy](https://github.com/CaullenOmdahl/Boxon/blob/main/docs/asset-policy.md).
+
+  - type: checkboxes
+    id: asset_policy
+    attributes:
+      label: Asset policy
+      options:
+        - label: I confirm this request contains no proprietary assets, target binaries, extracted tables, captures, title names, save paths, or derived data.
+          required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: The missing capability or parity gap in 2-6 sentences. No vendor marketing.
+      placeholder: "Boxon currently ...; this request would ..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: gap
+    attributes:
+      label: Gap in Boxon
+      description: Exact files, symbols, and the current limitation or stub behaviour.
+      placeholder: |
+        `<path/to/file.rs:L10-L50>` (`symbol`): current limitation
+    validations:
+      required: true
+
+  - type: textarea
+    id: prior_art
+    attributes:
+      label: Prior art and existing contracts
+      description: Search issues, docs/wiki/obligations.md, docs/wiki/unknowns.md, and relevant specifications. What already exists, and what must not be duplicated?
+      placeholder: |
+        Related issues/PRs:
+        Existing obligations/invariants:
+        Relevant specs:
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed implementation
+      description: Numbered steps naming files, functions, and invariants. Include the smallest version that delivers the capability.
+      placeholder: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives and out of scope
+      description: What else was considered, why it was rejected, and what this request explicitly will not do.
+      placeholder: |
+        Alternative A:
+        Alternative B:
+        Out of scope:
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: Objective checks required before closing, including tests and platform scope.
+      placeholder: |
+        - [ ] Unit/integration tests for ...
+        - [ ] Live verification on ...
+        - [ ] cargo xtask policy and tools/ci-local.sh pass
+    validations:
+      required: true
+
+  - type: dropdown
+    id: ai_assisted
+    attributes:
+      label: AI assistance
+      description: Disclose AI involvement in this request. A human owns every factual claim.
+      options:
+        - "No"
+        - "Yes — tool/model named below"
+    validations:
+      required: true
+
+  - type: input
+    id: ai_tool
+    attributes:
+      label: AI tool/model (if any)
+      description: Name the tool and model, and what it touched.
+      placeholder: "Claude Sonnet 5.5 — drafting only; all claims verified by the reporter"

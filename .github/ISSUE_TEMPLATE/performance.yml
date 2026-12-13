@@ -1,0 +1,122 @@
+name: Performance report
+description: A measured frame-time, stutter, memory, throughput, or stall problem with a critical-path argument.
+title: "perf(<scope>): <measured bottleneck>"
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A performance issue is a measurement contract, not a request to "make it
+        faster". Read [docs/release-benchmark-policy.md](https://github.com/CaullenOmdahl/Boxon/blob/main/docs/release-benchmark-policy.md)
+        and [docs/contributing/validation.md](https://github.com/CaullenOmdahl/Boxon/blob/main/docs/contributing/validation.md).
+
+        Name the bottleneck class (CPU, GPU, memory/IO, or stall), prove it is on
+        the active critical path (or a measured `p99` / `1% low` tail), and give
+        before/after numbers with sample size and noise bounds. Do not
+        "optimize" by lowering fidelity or budgets.
+
+  - type: checkboxes
+    id: asset_policy
+    attributes:
+      label: Asset policy
+      options:
+        - label: I confirm this report contains no proprietary assets, target binaries, extracted tables, captures, title names, save paths, or derived data, and all logs are redacted.
+          required: true
+
+  - type: textarea
+    id: baseline
+    attributes:
+      label: Baseline and environment
+      description: Commit, OS, GPU/driver, preset, resolution/render scale, BOXON_RT, build profile, sample size, and the full percentile set.
+      placeholder: |
+        Commit:
+        OS / GPU / driver:
+        Preset / resolution @ scale / BOXON_RT:
+        Build profile:
+        n:
+        Mean / p50 / p95 / p99 / 1% low:
+        Faults / dropped lists / warm PSO stalls:
+    validations:
+      required: true
+
+  - type: textarea
+    id: profiler
+    attributes:
+      label: Profiler breakdown and critical path
+      description: The exact gpuprof/vk.log/timer evidence that identifies the dominant stage and proves this is the #1 remaining bottleneck.
+      placeholder: |
+        Tool/command:
+        Stage breakdown:
+        Active critical path or tail spike:
+        Co-dominant ceiling, if any:
+    validations:
+      required: true
+
+  - type: textarea
+    id: prior_art
+    attributes:
+      label: Prior art and evidence tier
+      description: Search issues, docs/wiki/unknowns.md, docs/wiki/obligations.md, and git history. Link what you found, and state T0-T3.
+      placeholder: |
+        Related issues/PRs:
+        Unknowns/obligations searched:
+        Falsified hypotheses not to repeat:
+        Evidence tier (T0-T3):
+    validations:
+      required: true
+
+  - type: textarea
+    id: isolated_area
+    attributes:
+      label: Isolated area of concern
+      description: Exact file paths, line ranges, symbols, and the measured cost mechanism.
+      placeholder: |
+        greenfield/vkback/src/...:L10-L40 (`symbol`)
+        Measured cost:
+        Mechanism:
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change and alternatives
+      description: The smallest targeted change, plus the alternatives considered and why they were rejected.
+      placeholder: |
+        1.
+        2.
+        Alternatives considered:
+    validations:
+      required: true
+
+  - type: textarea
+    id: kill_switch
+    attributes:
+      label: Kill switch and acceptance criteria
+      description: The exact subsystem metric that must move, the headline guardrails, and the revert condition.
+      placeholder: |
+        Target metric:
+        Expected delta:
+        Headline guardrails (p50/p95/1% low, faults, dropped lists):
+        Revert if:
+    validations:
+      required: true
+
+  - type: dropdown
+    id: ai_assisted
+    attributes:
+      label: AI assistance
+      description: Disclose AI involvement in this report. A human owns every factual claim.
+      options:
+        - "No"
+        - "Yes — tool/model named below"
+    validations:
+      required: true
+
+  - type: input
+    id: ai_tool
+    attributes:
+      label: AI tool/model (if any)
+      description: Name the tool and model, and what it touched.
+      placeholder: "Claude Sonnet 5.5 — analysis only; all numbers reproduced by the reporter"

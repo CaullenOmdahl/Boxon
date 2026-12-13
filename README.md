@@ -9,6 +9,7 @@
   <a href="#architecture"><kbd>ARCHITECTURE</kbd></a>&nbsp;&nbsp;·&nbsp;
   <a href="#key-efficiency-gains"><kbd>EFFICIENCY</kbd></a>&nbsp;&nbsp;·&nbsp;
   <a href="#quick-start-linux--wineproton"><kbd>QUICK START</kbd></a>&nbsp;&nbsp;·&nbsp;
+  <a href="CONTRIBUTING.md"><kbd>CONTRIBUTING</kbd></a>&nbsp;&nbsp;·&nbsp;
   <a href="docs/roadmap.md"><kbd>ROADMAP</kbd></a>
 </p>
 
@@ -175,11 +176,43 @@ BOXON_BIN_DIR="$HOME/.cache/boxon-vulkan/bin" \
 - **GPU Selection:** `BOXON_GPU=pci:0000:03:00.0` or `[gpu] device` in `boxon.toml`; run `boxon config` (or `./target/release/boxon config`) to inspect detected GPUs ([docs/gpu-selection.md](docs/gpu-selection.md)).
 - **Controls & Overlay:** XInput, DualSense / Edge, DualShock 4 / 3 and Switch Pro controllers, plus any HID pad with an `SDL_GameControllerDB`-format line in your own file (`BOXON_PAD_DB`); per-family remapping, Nintendo label swap, player LEDs and prompt-style preference in `boxon-gui` Settings -> Controllers (`BOXON_PAD_REMAP`, `BOXON_PAD_NINTENDO_LABELS`, `BOXON_PAD_LEDS`, `BOXON_PROMPT_STYLE`); **per-device stick and trigger calibration** in the same panel (`BOXON_PAD_CAL`, keyed by `vendor:product[:serial]` or `all`): per-axis centre and range captured live from the pad (the launcher's Gamepad API reading; the capture buttons say why when it cannot see the pad), radial dead zone, anti-dead zone, outer range, gate shape (circle / square / octagon), trigger dead zone and full point, and reset to factory; the defaults pass readings through unchanged, full diagonals included; a Switch Pro's own factory stick calibration is read from its flash on the HID path (`BOXON_INPUT_BACKEND=hid` / native Windows) and applied by SDL3 under `unixlib`, never both; `BOXON_PAD_DEADZONE` (#284) is replaced and its saved value moves to `all`; DualSense / DualShock 4 rumble and lightbar, DualSense adaptive triggers (`BOXON_DS_TRIGGER_STRENGTH=strong|medium|weak|off`, `BOXON_DS_LIGHTBAR=dynamic|off|blue|red|green|white|purple`, `BOXON_HAPTICS_GAIN_DB=-30..6`; the launcher's Custom panel sets the first two), Xbox One / Series / Elite impulse triggers at the same strength through `Windows.Gaming.Input` on native Windows, **under Wine / Proton through Boxon's native SDL3 input library** (`libboxon_input_unix.so`, a Wine unix library like `libvkback_unix.so`; it loads the system's SDL3 at run time and reads each physical pad once, with impulse triggers, paddles, the DualSense mic / Series share button, adaptive triggers, lightbar, player LEDs and hot-plug; gyro is not passed on; `BOXON_INPUT_BACKEND=auto|unixlib|hid|native`, Settings -> Controllers -> Input backend; `auto` falls back to Wine's HID / XInput path when the library or SDL3 is missing and the log says why), connected-pad detection in the launcher on Linux (sysfs) and Windows (HID + XInput), keyboard fallback (`WASD`/`IJKL`, `Enter`/`O`, `Alt+Enter`/`F11` fullscreen; bound by physical key position, so the movement and D-pad keys are the same keys on AZERTY and QWERTZ; the keyboard layout setting (`auto` = the host's, `qwerty`, `azerty`, `qwertz`) moves only the defaults named after a letter (X, Y, left trigger follow the key with that label, e.g. Y and left trigger swap on QWERTZ), never a key you rebound; rebindable in `boxon-gui` Settings -> Keyboard or with `BOXON_KEY_BINDINGS`, e.g. `layout=qwertz;a=39`), and **`F10` / 250 ms `View + Menu` hold** (or `boxon-gui`) for frame limiter, resolution/shadow scale, `rt_enabled`, `vrs_mode` (Variable Rate Shading, `native`|`off`, disabled on GPUs without `VK_KHR_fragment_shading_rate`), and VRAM presets.
 
+## Contributing
+
+Boxon is built to a strict, local-first contribution contract. Every
+contributor — human or AI-assisted — follows the same rules:
+
+- **[CONTRIBUTING.md](CONTRIBUTING.md)** — the ten non-negotiable rules, setup,
+  validation loop, and merge gates.
+- **[docs/contributing/](docs/contributing/README.md)** — the rule registry:
+  workflow, commits, pull requests, code review, validation, AI policy, and
+  downstream fork requirements.
+- **[docs/issue-reporting.md](docs/issue-reporting.md)** — the issue standard,
+  including the **Definition of Ready**: reproduce, research prior art, isolate
+  the causal chain, state competing hypotheses, map the blast radius, and name
+  the kill switch *before* implementation.
+- **[docs/asset-policy.md](docs/asset-policy.md)** — Rule #1. No proprietary
+  assets, target binaries, captures, or derived data, ever.
+- **[SECURITY.md](SECURITY.md)** — private vulnerability and asset-leak reporting.
+- **[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)** — expected behaviour.
+
+Every commit is checked for Conventional Commit format, a DCO sign-off, and an
+`AI-Assisted:` disclosure. Every PR is checked for a linked issue, complete
+evidence, and an explicit human reviewer:
+
+```bash
+cargo xtask install-hooks
+cargo xtask check-commit --file .git/COMMIT_EDITMSG
+cargo xtask check-pr --body-file /tmp/pr-body.md --base origin/main
+```
+
+Downstream forks must preserve the licence, attribution, asset policy, and
+commit provenance; see [docs/contributing/downstream.md](docs/contributing/downstream.md).
+
 ## Local CI & Release Builds
 
 GitHub Actions is disabled on purpose: checks and release artifacts are produced on the developer machine.
 
-- **Checks:** [`tools/ci-local.sh`](tools/ci-local.sh) is the authoritative CI. It runs clippy (Linux and Windows, default and `--all-features`), `cargo test --workspace`, the `vkback` policy test and `cargo xtask policy`, prints `PASS` / `FAIL` per step and exits non-zero when any step fails. Add `--wine-tests` to also build and run `boxon-hle`'s Windows tests under Wine: one Wine process per test in a prefix of its own, a `PASS` / `FAIL` / `TIMEOUT` / `CRASH` / `SKIP` verdict per test in `$LOG_DIR/wine-boxon-hle.summary`, failure logs in `$LOG_DIR/wine-failures/`, and cleanup that only kills the Wine processes the run started (uses the GPU, so keep it away from a benchmark sweep).
+- **Checks:** [`tools/ci-local.sh`](tools/ci-local.sh) is the authoritative CI. It runs clippy (Linux and Windows, default and `--all-features`), `cargo test --workspace`, the `vkback` policy test, the `xtask` validator tests and `cargo xtask policy`, prints `PASS` / `FAIL` per step and exits non-zero when any step fails. Add `--wine-tests` to also build and run `boxon-hle`'s Windows tests under Wine: one Wine process per test in a prefix of its own, a `PASS` / `FAIL` / `TIMEOUT` / `CRASH` / `SKIP` verdict per test in `$LOG_DIR/wine-boxon-hle.summary`, failure logs in `$LOG_DIR/wine-failures/`, and cleanup that only kills the Wine processes the run started (uses the GPU, so keep it away from a benchmark sweep).
 - **Release artifacts:** [`packaging/stage-release.sh`](packaging/stage-release.sh) builds every target from the release commit (Linux apps, Windows exes via `cargo xwin`, the Vulkan runtime) and [`packaging/build-release-packages.sh`](packaging/build-release-packages.sh) packages them. [`packaging/build-linux-portable.sh`](packaging/build-linux-portable.sh) is the release entry point: it builds every Linux binary in an Ubuntu 22.04 container ([`packaging/Dockerfile.ubuntu2204`](packaging/Dockerfile.ubuntu2204), podman or docker) so they run on glibc 2.35+, fails the build if a binary needs a newer glibc ([`packaging/check-glibc-floor.sh`](packaging/check-glibc-floor.sh)), and produces the `.AppImage`, `.deb`, `.rpm`, `.pkg.tar.zst` and `.tar.gz`.
 - **Benchmarks:** [`tools/bench-scenarios.sh`](tools/bench-scenarios.sh) drives a preset sweep from a scenario manifest (see [`tools/bench-scenarios.example.json`](tools/bench-scenarios.example.json)) and warms every shader-cache key the plan needs before the first timed run; [`docs/release-benchmark-policy.md`](docs/release-benchmark-policy.md) defines the presets, protocol and release gate.
 

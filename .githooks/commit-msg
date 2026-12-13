@@ -1,0 +1,8 @@
+#!/bin/sh
+# Enforces the commit standard on every commit:
+#   - Conventional Commit type/scope/subject/body
+#   - issue reference for code-bearing types
+#   - DCO Signed-off-by
+#   - AI-Assisted disclosure
+# Install with: cargo xtask install-hooks
+exec cargo xtask check-commit --file "$1"

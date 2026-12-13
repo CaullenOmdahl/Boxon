@@ -2,6 +2,16 @@
 
 This document defines the standard structure, naming conventions, labels, and policy rules for GitHub issues in Boxon (`CaullenOmdahl/Boxon`). Contributors and autonomous agents should follow this format so every issue isolates a validated problem, points to exact code locations, and includes concrete verification criteria.
 
+An issue is **a research contract before it is a work item**. The project has
+measurably better outcomes when an issue is reproduced, researched, and
+reinforced before anyone edits production code. The **Definition of Ready** in
+[§5](#5-definition-of-ready--research-and-reinforcement-gate) is the gate that
+separates "someone has a hunch" from "this is ready to attack".
+
+Rule index: `I1` asset policy · `I2` title · `I3` labels/priority · `I4` body
+sections · `I5` definition of ready · `I6` templates · `I7` lifecycle/triage ·
+`I8` closure · `I9` CLI/automation · `I10` AI-written issues.
+
 ---
 
 ## 1. Asset Policy (Rule #1 — Mandatory)
@@ -37,9 +47,12 @@ Use Conventional-Commit-style prefixes with a specific crate/subsystem scope and
 - `test` — missing test coverage, live harness validation, or regression guard
 - `docs` — documentation updates or policy specs
 - `refactor` — structural cleanup or file-size-cap compliance without behavior change
+- `build` — build system, dependency, toolchain, or packaging change
+- `ci` — local CI, hooks, checks, or contributor tooling
+- `chore` — repository housekeeping with no product behavior change
 
 **Canonical `<scope>` values:**
-`vkback`, `vkback/rtas`, `vkshader`, `umem`, `gpu-vk`, `gpu`, `hle/<module>` (e.g. `hle/xmem`, `hle/xasync`, `hle/storage`, `hle/audio`, `hle/dualsense`), `formats`, `loader`, `core`, `gui`, `windows`
+`vkback`, `vkback/rtas`, `vkshader`, `umem`, `gpu-vk`, `gpu`, `hle/<module>` (e.g. `hle/xmem`, `hle/xasync`, `hle/storage`, `hle/audio`, `hle/dualsense`), `formats`, `loader`, `core`, `gui`, `windows`, `packaging`, `tools`, `docs`, `repo`
 
 Multiple scopes can be comma-separated when cohesive (e.g. `fix(vkshader,vkback): ...`).
 
@@ -96,7 +109,84 @@ List objective checks required before closing:
 
 ---
 
-## 5. Copy-Paste Templates
+## 5. Definition of Ready — research and reinforcement gate
+
+**No implementation starts until the issue passes this gate.** The gate exists
+because the cheapest bug is the one that is understood before it is attacked.
+A maintainer or the issue author marks the issue `status: ready` only after the
+following are recorded in the issue body or in a linked research comment.
+
+### 5.1 Research: prove the problem, not the guess
+
+- **Reproduce it.** Provide a deterministic reproducer, or the exact conditions
+  and frequency if it is intermittent. State what was tried and what did not
+  reproduce it.
+- **Search before you study.** Check open and closed issues, `docs/wiki/unknowns.md`,
+  `docs/wiki/obligations.md`, the relevant crate README, `git log -S<symbol>`,
+  and the upstream PR/commit history. Link the prior art. Never re-run a
+  hypothesis that is already recorded as falsified unless new evidence changes
+  the premise.
+- **Isolate the area.** Cite exact `file:line` ranges and symbols. Trace the
+  causal chain from trigger to symptom or overhead. "Somewhere in vkback" is not
+  an isolation.
+- **State competing hypotheses.** List at least two explanations and the cheapest
+  discriminating test for each. If only one hypothesis exists, say why the
+  alternatives are implausible.
+- **Classify the evidence tier.** T0 (hypothesis), T1 (static-proven), T2
+  (runtime-attributed), or T3 (verified). Do not describe a T0 hunch as a bug.
+  See [docs/wiki/diagnosis-and-visual-gates.md](wiki/diagnosis-and-visual-gates.md).
+
+### 5.2 Reinforcement: make the contract hard to break
+
+- **Name the invariant.** What must remain true after the fix? Add the
+  `// INVARIANT (<issue>):` site(s) and the regression test that will guard it.
+- **Map the blast radius.** Which crates, callers, threads, formats, platforms,
+  and user-visible behaviours can this touch? What is explicitly out of scope?
+- **Define the test strategy before the fix.** Unit, differential, integration,
+  live visual, benchmark, or packaging. State the test that must fail first.
+- **Set the kill switch.** The exact metric, counter, frame, or check that must
+  move. If it does not move, the change is reverted rather than rationalized.
+- **Record the unknowns.** Anything unresolved goes into
+  `docs/wiki/unknowns.md` with the cheapest next experiment. Do not smuggle an
+  unknown into the implementation as a guess.
+- **Get a second read.** For cross-subsystem, security, performance, or
+  architecture changes, a maintainer or a second contributor reviews the
+  research before the issue is labelled ready.
+
+### 5.3 Ready checklist
+
+Paste this into the issue and check every box before starting:
+
+```markdown
+- [ ] Reproducer or exact observed conditions recorded
+- [ ] Prior issues, PRs, wiki unknowns, and obligations searched and linked
+- [ ] Exact `file:line` area and causal chain identified
+- [ ] At least two hypotheses or a written reason only one is plausible
+- [ ] Evidence tier (T0–T3) stated
+- [ ] Invariant and regression test named
+- [ ] Blast radius and out-of-scope list written
+- [ ] Kill switch / acceptance metric defined
+- [ ] Unknowns recorded in `docs/wiki/unknowns.md` (or "none")
+- [ ] Maintainer or second contributor has reviewed the research
+```
+
+### 5.4 Attack: implementation starts now
+
+- Branch from `upstream/main` and link the issue in the branch/PR.
+- Make the smallest change that satisfies the contract. One variable at a time
+  for live investigations.
+- If the research is invalidated by the first experiment, **stop and update the
+  issue**. Do not bend the implementation to preserve the original hypothesis.
+- If the scope grows, split the issue before the diff grows. A partial fix keeps
+  the issue open and reports the measured progress ([AGENTS.md](https://github.com/CaullenOmdahl/Boxon/blob/main/AGENTS.md) Rule 14).
+
+---
+
+## 6. Copy-Paste Templates
+
+Every issue created from these templates MUST also include the Definition of
+Ready checklist from §5.3 (or the equivalent issue-form fields). A template
+without the research/reinforcement block is a draft, not a work item.
 
 ### Template A: Bug / Visual or Correctness Regression
 
@@ -164,7 +254,7 @@ List objective checks required before closing:
 
 ---
 
-## 6. CLI Quick Reference & Lifecycle Hygiene
+## 7. CLI Quick Reference & Lifecycle Hygiene
 
 ### Opening an Issue
 ```bash
@@ -179,5 +269,85 @@ gh issue create --repo CaullenOmdahl/Boxon \
    ```text
    fix(vkback): clear gone_ids on resource recreate (#172)
    ```
-2. Always run `cargo xtask policy --staged` before `git commit`.
-3. Close the issue only after fixes are verified, committed, and pushed. Include the pushed commit SHA, passing unit/policy test counts, and live/visual verification metrics in the closing comment (still obeying `docs/asset-policy.md`).
+2. Always run `cargo xtask policy --staged` and
+   `cargo xtask check-commit --file .git/COMMIT_EDITMSG` before `git commit`
+   (the hooks do both after `cargo xtask install-hooks`). Sign off with
+   `git commit -s` and add an `AI-Assisted:` trailer.
+3. Close the issue only after fixes are verified, committed, and pushed. Include
+   the pushed commit SHA, passing unit/policy test counts, and live/visual
+   verification metrics in the closing comment (still obeying
+   `docs/asset-policy.md`).
+
+## 8. Issue lifecycle, triage, and closure
+
+### 8.1 States
+
+| State | Label | Meaning |
+| :--- | :--- | :--- |
+| New | `needs-triage` | Not yet reviewed by a maintainer. |
+| Researching | `status: researching` | Reproducer, prior art, and hypotheses are being collected. |
+| Ready | `status: ready` | Passed the Definition of Ready (§5); may be claimed and implemented. |
+| In progress | `status: in-progress` | An owner and branch exist. |
+| Blocked | `blocked` | A named external dependency or decision is missing. |
+| Shelved | `shelved-masked` | A measured win exists but is masked by a co-dominant ceiling; see `AGENTS.md` Rule 17. |
+| Closed | — | Every acceptance criterion verified on a merged commit, or the issue was withdrawn as duplicate/invalid. |
+
+An issue is **not** ready because it has a title and a guess. It is ready when
+the research and reinforcement checklist in §5 is complete.
+
+Maintainers create the `status:*`, priority, kind, and `shelved-masked` labels
+once in the GitHub repository settings. If a label is missing, apply the closest
+existing label and note the gap in a comment; do not invent a parallel taxonomy.
+
+### 8.2 Triage
+
+A maintainer SHOULD triage a new issue within **5 business days**:
+
+1. Confirm the asset policy and redact anything that slipped through.
+2. Check for duplicates and link the canonical issue.
+3. Classify the evidence tier. A T0 hunch stays `status: researching`; it does
+   not become a work item until it is reproduced or statically proven.
+4. Assign a priority (`P0`–`P3`) using §3.
+5. Ask for the missing research rather than filling it in speculatively.
+6. Mark `status: ready` only after §5 is complete and a second read happened.
+
+### 8.3 Stale issues
+
+- An issue waiting on the author for **30 days** is marked `needs-info`.
+- After another **30 days** without a response, it is closed with a comment that
+  explains how to reopen it.
+- A `shelved-masked` issue is not stale: it records a reproducible patch and a
+  reopen trigger. Keep it open until the trigger fires or the patch is removed.
+- Security issues follow [SECURITY.md](../SECURITY.md), not the stale clock.
+
+### 8.4 Closure
+
+Close an issue only when:
+
+- every acceptance criterion is checked against the merge commit, not a local
+  branch;
+- the verification evidence is in the closing comment (commands, metrics,
+  visual artefact, `0` faults/dropped lists where relevant);
+- the docs/rustdoc/obligation ledger are updated in the same PR;
+- the PR is merged and the branch is deleted;
+- any follow-up work has its own issue.
+
+If only part of the scope is done, **keep the issue open** and post the measured
+progress. `Closes #N` in a partial PR is a process violation (`AGENTS.md`
+Rule 14).
+
+## 9. AI-written issues
+
+An AI agent may draft an issue, but a human owns it.
+
+- Disclose the tool/model in the issue body or a first comment, using the same
+  `AI-Assisted:` vocabulary as commits.
+- Do not let an agent invent a reproducer, a stack trace, a benchmark, or a
+  `file:line` citation. Verify every factual claim against the code or a real
+  run.
+- The agent must follow the asset policy for logs and context, and must not
+  paste proprietary target data into the issue.
+- The Definition of Ready applies with the same force. An AI-generated issue
+  that has not been reproduced is `status: researching`, not ready.
+- A human maintainer marks `status: ready`; an agent cannot promote its own
+  issue to ready.

@@ -23,6 +23,8 @@ const ALLOWED_NAMES: &[&str] = &[
     ".editorconfig",
     ".boxon-root",
     "pre-commit",
+    "commit-msg",
+    "CODEOWNERS",
     "LICENSE",
     "LICENSE-MIT",
     "LICENSE-APACHE",
@@ -250,6 +252,8 @@ mod tests {
         assert!(check("crates/x/src/lib.rs", b"fn main() {}\n").is_empty());
         assert!(check(".gitignore", b"/target/\n").is_empty());
         assert!(check(".githooks/pre-commit", b"#!/bin/sh\n").is_empty());
+        assert!(check(".githooks/commit-msg", b"#!/bin/sh\n").is_empty());
+        assert!(check(".github/CODEOWNERS", b"* @owner\n").is_empty());
     }
 
     #[test]

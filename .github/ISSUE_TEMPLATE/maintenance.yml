@@ -1,0 +1,95 @@
+name: Maintenance, docs, or tooling
+description: A documentation, CI, build, test, or repository-hygiene change with a concrete contract.
+title: "chore(<scope>): <maintenance change>"
+labels:
+  - documentation
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form for docs, local CI, hooks, build metadata, tests, or
+        repository hygiene that does not change runtime behaviour. A trivial
+        typo may go straight to a `docs` PR with `N/A — docs-only` in the PR
+        template; anything else needs this issue.
+
+        Read [CONTRIBUTING.md](https://github.com/CaullenOmdahl/Boxon/blob/main/CONTRIBUTING.md)
+        and the [asset policy](https://github.com/CaullenOmdahl/Boxon/blob/main/docs/asset-policy.md).
+
+  - type: checkboxes
+    id: asset_policy
+    attributes:
+      label: Asset policy
+      options:
+        - label: I confirm this report contains no proprietary assets, target binaries, extracted tables, captures, title names, save paths, or derived data.
+          required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: What is wrong or missing, and why does it matter to contributors or maintainers?
+      placeholder: "The current ... causes ...; this issue tracks ..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope and affected files
+      description: Exact paths, rules, templates, or workflows. State what is explicitly out of scope.
+      placeholder: |
+        Files:
+        Affected contributors:
+        Out of scope:
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change
+      description: Numbered steps. If this changes a rule or validator, name the test that must change with it.
+      placeholder: |
+        1.
+        2.
+    validations:
+      required: true
+
+  - type: textarea
+    id: validation
+    attributes:
+      label: Validation
+      description: The exact checks that prove the change (for example `cargo xtask policy`, `cargo test -p xtask`, `cargo xtask check-pr`).
+      placeholder: |
+        Commands:
+        Expected result:
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: Objective conditions required before closing.
+      placeholder: |
+        - [ ] ...
+    validations:
+      required: true
+
+  - type: dropdown
+    id: ai_assisted
+    attributes:
+      label: AI assistance
+      description: Disclose AI involvement in this report. A human owns every factual claim.
+      options:
+        - "No"
+        - "Yes — tool/model named below"
+    validations:
+      required: true
+
+  - type: input
+    id: ai_tool
+    attributes:
+      label: AI tool/model (if any)
+      description: Name the tool and model, and what it touched.
+      placeholder: "Claude Sonnet 5.5 — drafting only; all claims verified by the reporter"

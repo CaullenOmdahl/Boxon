@@ -1,0 +1,135 @@
+name: Bug report
+description: A correctness, crash, hang, visual, or regression defect with a reproducible contract.
+title: "fix(<scope>): <concise symptom>"
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Read [CONTRIBUTING.md](https://github.com/CaullenOmdahl/Boxon/blob/main/CONTRIBUTING.md),
+        [docs/issue-reporting.md](https://github.com/CaullenOmdahl/Boxon/blob/main/docs/issue-reporting.md),
+        and the [asset policy](https://github.com/CaullenOmdahl/Boxon/blob/main/docs/asset-policy.md)
+        before submitting. Redact title names, paths, and proprietary identifiers.
+
+        A bug report is a **research contract**. It is not ready to implement
+        until the reproduction, prior-art search, causal chain, hypotheses, and
+        kill switch are filled in. Security issues must use the private channel
+        in [SECURITY.md](https://github.com/CaullenOmdahl/Boxon/blob/main/SECURITY.md),
+        not this form.
+
+  - type: checkboxes
+    id: asset_policy
+    attributes:
+      label: Asset policy
+      description: Rule #1 is absolute.
+      options:
+        - label: I confirm this report contains no proprietary assets, target binaries, extracted tables, captures, title names, save paths, or derived data, and all logs are redacted.
+          required: true
+
+  - type: textarea
+    id: validation_context
+    attributes:
+      label: Validation and context
+      description: Commit, OS, GPU/driver, preset, resolution/render scale, BOXON_RT, and the exact numbers.
+      placeholder: |
+        Commit:
+        OS / GPU / driver:
+        Preset / resolution @ scale / BOXON_RT:
+        Symptom and measured evidence:
+        Frequency:
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction
+      description: The smallest deterministic reproducer, or the exact conditions and frequency if intermittent. State what did not reproduce it.
+      placeholder: |
+        1. Build with ...
+        2. Run ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: prior_art
+    attributes:
+      label: Prior art and evidence tier
+      description: Search open/closed issues, docs/wiki/unknowns.md, docs/wiki/obligations.md, and git history. Link what you found. State T0, T1, T2, or T3.
+      placeholder: |
+        Related issues/PRs:
+        Unknowns/obligations searched:
+        Ruled out:
+        Evidence tier (T0-T3):
+    validations:
+      required: true
+
+  - type: textarea
+    id: isolated_area
+    attributes:
+      label: Isolated area of concern
+      description: Exact file paths, line ranges, symbols, and the causal chain. Not a guess at a subsystem.
+      placeholder: |
+        greenfield/vkback/src/...:L100-L150 (`symbol`)
+        Causal chain:
+    validations:
+      required: true
+
+  - type: textarea
+    id: hypotheses
+    attributes:
+      label: Hypotheses and discriminating tests
+      description: At least two plausible explanations, or a written reason only one is plausible. Give the cheapest test that separates them.
+      placeholder: |
+        H1:
+          Cheapest test:
+        H2:
+          Cheapest test:
+    validations:
+      required: true
+
+  - type: textarea
+    id: reinforcement
+    attributes:
+      label: Invariant, blast radius, and kill switch
+      description: What must remain true, what can this touch, and which metric/frame/check must move for the fix to count?
+      placeholder: |
+        Invariant:
+        Regression test:
+        Blast radius:
+        Out of scope:
+        Kill switch / acceptance metric:
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: Objective, checkable conditions required before closing.
+      placeholder: |
+        - [ ] Regression test fails before the fix and passes after
+        - [ ] tools/ci-local.sh passes
+        - [ ] Visual/perf gate evidence attached
+    validations:
+      required: true
+
+  - type: dropdown
+    id: ai_assisted
+    attributes:
+      label: AI assistance
+      description: Disclose AI involvement in this report. A human owns every factual claim.
+      options:
+        - "No"
+        - "Yes — tool/model named below"
+    validations:
+      required: true
+
+  - type: input
+    id: ai_tool
+    attributes:
+      label: AI tool/model (if any)
+      description: Name the tool and model, and what it touched (issue text, logs, analysis).
+      placeholder: "Claude Sonnet 5.5 — drafting only; all claims verified by the reporter"
