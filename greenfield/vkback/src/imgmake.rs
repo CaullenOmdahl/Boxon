@@ -4,6 +4,19 @@
 
 use crate::*;
 
+/// Whether a linear title texture may bind in place over its `umem` chunk (`make_linear_in_place`).
+///
+/// INVARIANT (#312): Read-only (`!uav`) linear textures only bind in place when backed by
+/// `DEVICE_LOCAL` VRAM; non-`DEVICE_LOCAL` (`GttCached`) read-only linear textures return `false`
+/// so they take the `DEVICE_LOCAL` `OPTIMAL` arena copy + `TexWatch` dirty-refill path instead of
+/// forcing shader texel fetches over PCIe and hard-pinning `GttCached` chunks. `uav == true`
+/// stays in-place regardless of memory type (required by `texback.rs` so compute shaders write
+/// directly into title memory for linear simulation maps).
+#[inline]
+pub(crate) fn linear_in_place_allowed(uav: bool, is_device_local: bool) -> bool {
+    uav || is_device_local
+}
+
 impl VulkanBackend {
     pub(crate) fn make_image(&mut self, desc: &ResourceDesc, id: u64, key: Option<frame::texture::TexKey>) -> Result<Img, String> {
         // Past the VRAM line, a texture filled from title memory goes to GTT (`texture_place`, srclife.rs); taken here
@@ -460,6 +473,13 @@ impl VulkanBackend {
             return Ok(None);
         }
         let Some((mem, off, remaining, ty)) = self.tm.as_ref().and_then(|t| t.m.memory_of(address as usize)) else { return Ok(None) };
+        // INVARIANT (#312): Do not bind read-only (`!uav`) linear textures in place over host
+        // `GttCached` chunks (avoids PCIe texel fetches and hard `DirectBufferPins`); let them
+        // take the `DEVICE_LOCAL` `OPTIMAL` arena copy + `TexWatch` path. Keep `uav == true`
+        // in-place so linear simulation UAVs write directly into title memory (`texback.rs`).
+        if !linear_in_place_allowed(uav, self.device_local(ty)) {
+            return Ok(None);
+        }
         let feats = self.d.format_props(fmt).linear_tiling_features;
         if !feats.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE) || (uav && !feats.contains(vk::FormatFeatureFlags::STORAGE_IMAGE)) {
             return Ok(None);
@@ -967,5 +987,15 @@ mod tests {
         assert!(u_ds.contains(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT));
         assert!(!f_ds.contains(vk::ImageCreateFlags::MUTABLE_FORMAT));
         assert!(p_ds.is_none());
+    }
+
+    #[test]
+    fn linear_in_place_gates_readonly_on_device_local_and_keeps_uav() {
+        // Read-only (`!uav`) linear textures require `DEVICE_LOCAL` VRAM (#312).
+        assert!(!super::linear_in_place_allowed(false, false));
+        assert!(super::linear_in_place_allowed(false, true));
+        // UAV (`uav == true`) linear textures stay in-place regardless of memory type (`texback.rs`).
+        assert!(super::linear_in_place_allowed(true, false));
+        assert!(super::linear_in_place_allowed(true, true));
     }
 }

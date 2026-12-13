@@ -64,7 +64,8 @@ struct Job {
     dst: (u64, u64),
     /// Title virtual range `(address, tiled_bytes)` pinned in `DirectBufferPins`.
     title_range: (u64, u64),
-    /// Linear copy of the image (device local) and the swapped runs (host visible).
+    /// Linear copy of the image and the swapped runs (both `DEVICE_LOCAL` VRAM; `runs` is
+    /// uploaded once via `record_setup` + staging buffer, #312).
     lin: Buf,
     runs: Buf,
     count: u32,
@@ -115,9 +116,24 @@ pub(crate) fn is_texback_kind(w: u64, h: u32, fmt: u32) -> bool {
     photo_fmt && photo_size
 }
 
+/// `D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET`.
+const ALLOW_RENDER_TARGET: u32 = 1;
+
 /// Whether a texture of description `d` is of a kind written back.
+///
+/// INVARIANT (#32, #201): `KINDS` (heightfield/simulation maps) remain unconditional even
+/// when `ALLOW_RENDER_TARGET` is set.
+/// INVARIANT (#312): Photo-gallery `RGBA8`/`BGRA8` sizes exclude `ALLOW_RENDER_TARGET`
+/// (`d.flags & 1 != 0`) so full-screen scene/post-process/upscaler render-target UAVs do not
+/// trigger spurious `vkCmdCopyImageToBuffer` + `detile.comp` PCIe writebacks every frame.
 pub(crate) fn wanted(d: &ResourceDesc) -> bool {
-    d.dimension == 3 && d.samples <= 1 && is_texback_kind(d.width, d.height, d.format)
+    if d.dimension != 3 || d.samples > 1 {
+        return false;
+    }
+    if KINDS.contains(&(d.width, d.height, d.format)) {
+        return true;
+    }
+    d.flags & ALLOW_RENDER_TARGET == 0 && is_texback_kind(d.width, d.height, d.format)
 }
 
 impl TexBack {
@@ -383,13 +399,30 @@ impl VulkanBackend {
         // would do, plan item 8).
         self.note("texback: texture written back (first use; tiling, address)", || format!("{} {:?} swizzle {:?} mips {} at {address:#x}+{tiled_bytes:#x}, {} runs", what(), info.tiling, info.swizzle, info.mips, runs.len()));
         let words: Vec<u32> = runs.iter().flat_map(|r| [r[1] as u32, r[0] as u32, r[2] as u32]).collect();
-        let Ok(rb) = self.d.buffer(words.len() as u64 * 4, vk::BufferUsageFlags::STORAGE_BUFFER, true) else { return false };
-        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), rb.ptr, words.len() * 4) };
+        let run_bytes = words.len() as u64 * 4;
+        // INVARIANT (#312): Keep `runs` in `DEVICE_LOCAL` VRAM (uploaded once via `record_setup`
+        // + staging buffer) so `detile.comp` never streams run tables from host `GttCached` over PCIe.
+        let Ok(stage) = self.d.buffer(run_bytes, vk::BufferUsageFlags::TRANSFER_SRC, true) else { return false };
+        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), stage.ptr, words.len() * 4) };
+        let Ok(rb) = self.d.buffer(run_bytes, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST, false) else {
+            self.d.free_buf(stage);
+            return false;
+        };
         let lin_len = info.contents_bytes.next_multiple_of(4);
         let Ok(lin) = self.d.buffer(lin_len, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST, false) else {
             self.d.free_buf(rb);
+            self.d.free_buf(stage);
             return false;
         };
+        if self.record_setup(crate::gpuprof::SETUP_OTHER, |d, cb| unsafe {
+            d.dev.cmd_copy_buffer(cb, stage.buf, rb.buf, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: run_bytes }]);
+        }).is_err() {
+            self.d.free_buf(lin);
+            self.d.free_buf(rb);
+            self.d.free_buf(stage);
+            return false;
+        }
+        self.release_temp(stage);
         let aspect = aspect_of(img.fmt, false);
         let regions = info
             .subresources
@@ -426,6 +459,38 @@ mod tests {
         assert!(!wanted(&d(3840, 2160, 10)));
         assert!(!wanted(&d(1024, 1024, 2)));
         assert!(!wanted(&ResourceDesc { samples: 4, ..d(256, 256, 41) }));
+    }
+
+    #[test]
+    fn wanted_excludes_render_target_fullscreen_uavs_and_keeps_kinds_and_pure_uav_photos() {
+        let mk = |width, height, format, flags| ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width,
+            height,
+            depth_or_array: 1,
+            mips: 1,
+            format,
+            samples: 1,
+            quality: 0,
+            layout: 0,
+            flags,
+        };
+        // Full-screen render/post-process/upscaler UAVs (`ALLOW_RENDER_TARGET | ALLOW_UAV`) are excluded (#312).
+        for (w, h) in [(960, 540), (1280, 720), (1920, 1080)] {
+            for fmt in [28, 29, 87, 91] {
+                assert!(!wanted(&mk(w, h, fmt, 1 | 4)), "{w}x{h} fmt {fmt} RT+UAV must be excluded");
+            }
+        }
+        // Pure-UAV (`flags: 4`, no `ALLOW_RENDER_TARGET`) photo-gallery surfaces remain wanted (#85).
+        for (w, h, fmt) in [(1920, 1080, 87), (1280, 720, 28), (960, 540, 28), (512, 288, 28), (512, 512, 28)] {
+            assert!(wanted(&mk(w, h, fmt, 4)), "{w}x{h} fmt {fmt} pure UAV must stay wanted");
+        }
+        // `KINDS` heightfield/simulation maps remain unconditional even with `ALLOW_RENDER_TARGET` (#32, #201).
+        for (w, h, fmt) in KINDS {
+            assert!(wanted(&mk(w, h, fmt, 1 | 4)), "KINDS {w}x{h} fmt {fmt} RT+UAV must stay wanted");
+            assert!(wanted(&mk(w, h, fmt, 4)), "KINDS {w}x{h} fmt {fmt} pure UAV must stay wanted");
+        }
     }
 
     #[test]

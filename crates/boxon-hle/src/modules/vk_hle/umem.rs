@@ -10,7 +10,7 @@
 //! Environment:
 //! - On under Wine (`BOXON_UMEM`); `BOXON_UMEM_SO` the path of the .so
 //!   (default `/tmp/libumem_unix.so`).
-//! - Placement by the title's attributes (umem's kinds; was `UMEM_PLACE=auto`, see [`TITLE_VRAM_MAX`]).
+//! - Placement by the title's attributes (umem's kinds; dynamic `vram_limit` scaled by device VRAM).
 //! - 8 GiB per allocation and 16 GiB in all: what
 //!   is not taken stays ordinary memory.
 //!
@@ -102,19 +102,13 @@ fn client() -> Option<&'static Client> {
     CLIENT.get_or_init(|| if enabled() { load() } else { None }).as_ref()
 }
 
-/// The VRAM title memory may hold before umem spills it to GTT write-combined (umem `Config::vram_limit`,
-/// passed at init), so vkback's image arena keeps its room under its line (residency.rs `over_line` counts all
-/// VRAM use). Placement by attribute plus this cap (`UMEM_PLACE=auto`, `BOXON_UMEM_POOL_PLACE=space`) keeps
-/// 0x2404 heaps in GTT-WC and write-combined pool chunks in VRAM.
+/// Dynamic VRAM cap sentinel passed in `OP_INIT` (`a[1] = 0`).
 ///
-/// 3 GiB covers the full write-combined working set: 0x2404 heaps (2,199 MB)
-/// plus the write-combined pool allocation (768 MB), both allocated at boot.
-/// At 1 GiB the heaps spilled to GTT write-combined and the GPU read them over
-/// PCIe; keeping them in VRAM improves frame times. Pool chunks shown first
-/// through other spaces stay in GTT so CPU cached views avoid slow VRAM/WC
-/// reads. 3.5 GiB gives headroom for `XMemAllocDefault` write-combined types
-/// (~3,031 MB total working set).
-const TITLE_VRAM_MAX: u64 = 3584 * MIB;
+/// INVARIANT (#312): Passing `0` lets `umem` size `Config::vram_limit` dynamically from the
+/// active device's `DEVICE_LOCAL` VRAM heap (`gpusel::effective_vram_limit`: `max(3584 MiB,
+/// vram - 4096 MiB)` on >= 12 GiB GPUs, keeping at least 4 GiB reserved for `vkback` arenas and
+/// render targets, while clamping <= 2560 MiB on <= 10 GiB GPUs and <= 1536 MiB on <= 8 GiB GPUs).
+const TITLE_VRAM_DYNAMIC: u64 = 0;
 
 /// The GPU selector for the direct Vulkan engine (boxon-core `Config::gpu`: `BOXON_GPU`, else boxon.toml
 /// `[gpu] device`), as the user wrote it: umem parses it on the unix side (greenfield/umem/src/gpusel.rs).
@@ -147,7 +141,7 @@ fn load() -> Option<Client> {
     // shaders read title memory by address through the title window. Without it a buffer view over two buffer
     // objects was cut where the first ends (vk39: 1.26M views over 4 MiB cut); it cost nothing (vk51 16.3 fps
     // against vk34 16.0 fps, geometry.md, round 4).
-    init.a[1] = TITLE_VRAM_MAX;
+    init.a[1] = TITLE_VRAM_DYNAMIC;
     // The GPU (docs/gpu-selection.md): umem logs the device list and its choice; a selector naming a device
     // that cannot run the engine, or no able device at all, fails init with the reason (last_error).
     let gpu = configured_gpu();
@@ -172,8 +166,7 @@ fn load() -> Option<Client> {
         in_process = boxon_gpu_vk::unixgate::use_in_process(),
         capture_replay = init.o[1],
         device_bias = %format!("{:#x}", init.o[0]),
-        "umem: on (title GPU memory placed by umem by its attributes, VRAM title memory at most {} MiB)",
-        TITLE_VRAM_MAX / MIB
+        "umem: on (title GPU memory placed by umem by its attributes, dynamic VRAM limit from device heap)"
     );
     std::thread::Builder::new().name("umem-summary".into()).spawn(summary).ok();
     super::cpuprobe::start();
@@ -382,15 +375,18 @@ pub(crate) fn backs(at: usize) -> bool {
 /// allocation). Called before Wine does it: a release gives the buffer object back, a decommit of
 /// part of one only drops the mapping of that part.
 /// Memory of ours the title's lists hand out and its shaders read at the same address
-/// (`boxon_gpu_vk`'s upload arenas, committed read-write by the caller): GPU memory like the
-/// title's cached GPU allocations (attributes 0x2004: GTT, host cached; the CPU writes it and the
-/// card reads it). False: it stays ordinary memory.
+/// (`boxon_gpu_vk`'s upload arenas, committed read-write by the caller): CPU-write-only
+/// (`allocate_upload`, zero CPU reads) and GPU-read every frame (constants, RT instance
+/// descriptors). Placed in ReBAR VRAM (`0x2404`, `umem::Kind::Vram`), automatically spilling to
+/// `GttWriteCombined` if `vram_limit` or `vram_headroom` is reached. False: it stays ordinary memory.
 pub(crate) fn commit_upload(at: usize, len: usize) -> bool {
-    /// `XMemVirtualAlloc` attributes of cached GPU memory (`umem::Kind::from_xbox_attributes`).
-    const GPU_CACHED: u32 = 0x2004;
+    // INVARIANT (#312): `boxon_gpu_vk` upload arenas are CPU-write-only and GPU-read every frame;
+    // use `GPU_WRITE_COMBINE` (`0x2404` -> `umem::Kind::Vram` ReBAR, spilling to `GttWriteCombined`)
+    // instead of `GPU_CACHED` (`0x2004`) so constant/descriptor fetches stay off PCIe.
+    const GPU_WRITE_COMBINE: u32 = 0x2404;
     /// PAGE_READWRITE.
     const READWRITE: u32 = 4;
-    commit_range(GPU_CACHED, READWRITE, true, at, len)
+    commit_range(GPU_WRITE_COMBINE, READWRITE, true, at, len)
 }
 
 pub(crate) fn free_range(at: usize, len: usize, release: bool) {
@@ -748,7 +744,7 @@ pub(crate) fn gpu_only_unmap_op(at: usize, len: usize) -> codes::GpuPoolOp {
 fn pool_view(offset: u64, len: usize, at: usize, own: bool, gpu_only: bool) -> bool {
     let (Some(p), Some(Some(c))) = (POOL.get().and_then(Option::as_ref), CLIENT.get()) else { return false };
     let class = super::viewspace::class_at(at);
-    // Placed by space (`BOXON_UMEM_POOL_PLACE=space`, [`TITLE_VRAM_MAX`]): a chunk first shown through a write-combined space is backed in VRAM
+    // Placed by space (`BOXON_UMEM_POOL_PLACE=space`, [`TITLE_VRAM_DYNAMIC`]): a chunk first shown through a write-combined space is backed in VRAM
     // (spilling to GTT write-combined); every other chunk keeps the pool's kind. Why write-combined only: on x86 a page is not
     // mapped write-combined and cached at once (the console's CPU is x86 too), so a page the title shows
     // write-combined has no cached CPU view, and the title does not read it (uncached reads are slow there too).

@@ -838,19 +838,33 @@ pub fn physical_line_budget(
     }
 }
 
-/// Clamps `vram_limit` based on detected device-local physical VRAM so low-VRAM GPUs (<= 8 GiB)
-/// reserve room for host render targets and image arenas instead of letting guest write-combined
-/// heaps claim 3.5 GiB of device-local VRAM before spilling to GTT-WC.
+/// Minimum dynamic title VRAM cap on >= 12 GiB GPUs (3.5 GiB).
+const DYNAMIC_VRAM_FLOOR: u64 = 3584 * crate::MIB;
+/// Device-local VRAM reserved for `vkback` image arenas and render targets on >= 12 GiB GPUs.
+const VKBACK_VRAM_RESERVE: u64 = 4 * crate::GIB;
+
+/// Computes the effective `vram_limit` from detected device-local physical VRAM and an optional
+/// caller cap `requested`.
+///
+/// INVARIANT (#312): On >= 12 GiB GPUs, `vram_limit` scales dynamically as
+/// `max(3584 MiB, vram_bytes - 4096 MiB)` (keeping at least 4 GiB reserved for `vkback`
+/// arenas/render targets), while <= 10 GiB GPUs stay clamped (`<= 2560 MiB`, `<= 1536 MiB` at
+/// 8 GiB, `<= 512 MiB` at <= 6 GiB). An explicit `Some(r)` cap can only tighten the limit
+/// (preserving small test limits such as `8 MiB` / `32 MiB`).
 pub fn effective_vram_limit(vram_bytes: u64, requested: Option<u64>) -> Option<u64> {
-    if vram_bytes == 0 || vram_bytes >= 12 * crate::GIB {
+    if vram_bytes == 0 {
         return requested;
     }
     let cap = if vram_bytes <= 6 * crate::GIB {
         512 * crate::MIB
     } else if vram_bytes <= 8 * crate::GIB {
         1536 * crate::MIB
-    } else {
+    } else if vram_bytes < 12 * crate::GIB {
         2560 * crate::MIB
+    } else {
+        vram_bytes
+            .saturating_sub(VKBACK_VRAM_RESERVE)
+            .max(DYNAMIC_VRAM_FLOOR)
     };
     Some(requested.map_or(cap, |r| r.min(cap)))
 }
@@ -861,7 +875,7 @@ pub(crate) fn clamp_vram_limit_for_device(mp: &vk::PhysicalDeviceMemoryPropertie
     cfg.vram_limit = effective_vram_limit(vram_bytes, prev);
     if cfg.vram_limit != prev {
         (cfg.log)(&format!(
-            "umem: clamped vram_limit to {} MiB for {} MiB device-local VRAM",
+            "umem: vram_limit set to {} MiB for {} MiB device-local VRAM",
             cfg.vram_limit.unwrap_or(0) / crate::MIB,
             vram_bytes / crate::MIB,
         ));
@@ -891,12 +905,22 @@ mod tests {
     }
 
     #[test]
-    fn effective_vram_limit_clamps_for_low_vram_gpus() {
+    fn effective_vram_limit_scales_dynamically_and_clamps_for_low_vram_gpus() {
         use crate::{GIB, MIB};
+        // >= 12 GiB with dynamic (`None`) scales as `max(3584 MiB, vram - 4 GiB)` (#312).
+        assert_eq!(effective_vram_limit(24 * GIB, None), Some(20 * GIB));
+        assert_eq!(effective_vram_limit(16 * GIB, None), Some(12 * GIB));
+        assert_eq!(effective_vram_limit(12 * GIB, None), Some(8 * GIB));
+        // Explicit smaller caps remain honored as upper bounds (e.g., GPU spill tests).
         assert_eq!(effective_vram_limit(16 * GIB, Some(3584 * MIB)), Some(3584 * MIB));
-        assert_eq!(effective_vram_limit(16 * GIB, None), None);
+        assert_eq!(effective_vram_limit(16 * GIB, Some(32 * MIB)), Some(32 * MIB));
+        // Unknown VRAM size preserves requested cap unchanged.
         assert_eq!(effective_vram_limit(0, Some(3584 * MIB)), Some(3584 * MIB));
+        assert_eq!(effective_vram_limit(0, None), None);
+        // <= 10 GiB GPUs remain clamped <= 2560 MiB / 1536 MiB / 512 MiB.
+        assert_eq!(effective_vram_limit(10 * GIB, None), Some(2560 * MIB));
         assert_eq!(effective_vram_limit(10 * GIB, Some(3584 * MIB)), Some(2560 * MIB));
+        assert_eq!(effective_vram_limit(8 * GIB, None), Some(1536 * MIB));
         assert_eq!(effective_vram_limit(8 * GIB, Some(3584 * MIB)), Some(1536 * MIB));
         assert_eq!(effective_vram_limit(8 * GIB, Some(512 * MIB)), Some(512 * MIB));
         assert_eq!(effective_vram_limit(6 * GIB, Some(3584 * MIB)), Some(512 * MIB));
