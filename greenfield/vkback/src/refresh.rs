@@ -57,10 +57,11 @@ impl VulkanBackend {
     }
 
     /// A GPU write to `[addr, addr + len)` (#312): `srvshadow` marks the pages and evicts the
-    /// mirrors over them; their slots are queued for the next `take_retry_slots`.
-    pub(crate) fn shadow_gpu_written(&self, addr: u64, len: u64) {
-        if let Some(sh) = &self.srvshadow {
-            sh.gpu_written(addr, len);
+    /// mirrors over them, queuing evicted slots immediately into `desc.uncache`/`desc.retry_slots`.
+    pub(crate) fn shadow_gpu_written(&mut self, addr: u64, len: u64) {
+        let evicted = self.srvshadow.as_ref().map_or(0, |sh| sh.gpu_written(addr, len));
+        if evicted > 0 {
+            self.srv_shadow_retry_slots();
         }
     }
 

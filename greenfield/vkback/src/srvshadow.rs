@@ -194,16 +194,20 @@ struct Inner {
 /// A copy from the guest range into a live mirror, as recorded in the same command buffer.
 pub(crate) struct ShadowCopy {
     pub(crate) buf: vk::Buffer,
-    /// Offset in the shadow slab buffer.
+    /// Destination offset in the shadow slab buffer (`entry.off + entry_sub_off`).
     pub(crate) shadow_off: u64,
-    /// Offset of the subrange inside the guest copy range.
+    /// Offset of the overlapping subrange inside the source guest copy range (`s.offset + src_sub_off`).
     pub(crate) sub_off: u64,
     pub(crate) len: u64,
 }
 
+/// Change-detection stamp for [`SrvShadowCache::sync_exclusions_if_changed`].
+pub(crate) type ExclStamp = (usize, usize, usize, usize, u64);
+
 /// The opt-in stable-SRV shadow cache.
 pub(crate) struct SrvShadowCache {
     inner: Mutex<Inner>,
+    excl_stamp: Mutex<ExclStamp>,
     serial: Arc<AtomicU64>,
 }
 
@@ -268,6 +272,7 @@ impl SrvShadowCache {
                 alloc,
                 free_vram,
             }),
+            excl_stamp: Mutex::new((usize::MAX, 0, 0, 0, 0)),
             serial,
         }
     }
@@ -286,21 +291,25 @@ impl SrvShadowCache {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Descriptor heaps are never mirrored: synced by `descjob::VulkanBackend::desc_ctx`.
-    pub(crate) fn set_desc_heaps(&self, ranges: Vec<(u64, u64)>) {
-        self.lock().desc_heaps = ranges;
-    }
-
-    /// Pinned pages (hard/range/transient GPU reads) are never mirrored.
-    pub(crate) fn set_pins(&self, pages: Vec<u64>) {
+    /// Descriptor heaps, hard/range pins, and targets are never mirrored: synced by
+    /// `descjob::VulkanBackend::desc_ctx` only when `stamp` changes (#312).
+    pub(crate) fn sync_exclusions_if_changed(
+        &self,
+        stamp: ExclStamp,
+        build: impl FnOnce() -> (Vec<(u64, u64)>, Vec<u64>, Vec<u64>),
+    ) {
+        {
+            let mut prev = self.excl_stamp.lock().unwrap_or_else(|e| e.into_inner());
+            if *prev == stamp {
+                return;
+            }
+            *prev = stamp;
+        }
+        let (heaps, pins, targets) = build();
         let mut s = self.lock();
-        s.pin_pages = pages.into_iter().collect();
-    }
-
-    /// Target pages (GPU-written images placed at a title address) are never mirrored.
-    pub(crate) fn set_targets(&self, pages: Vec<u64>) {
-        let mut s = self.lock();
-        s.target_pages = pages.into_iter().collect();
+        s.desc_heaps = heaps;
+        s.pin_pages = pins.into_iter().collect();
+        s.target_pages = targets.into_iter().collect();
     }
 
     /// The page a title address falls in (`64 KiB`).
@@ -309,8 +318,10 @@ impl SrvShadowCache {
         addr & !(PAGE - 1)
     }
 
-    /// `(offset into entry, len)` of `copy` inside `entry`, or `None` when disjoint.
-    pub(crate) fn overlap(entry: (u64, u64), copy: (u64, u64)) -> Option<(u64, u64)> {
+    /// `(entry_off, copy_off, len)` of the intersection between `entry` and `copy`, or `None` when
+    /// disjoint (`#312`): `entry_off` is measured from `entry.0` (destination in the shadow slab)
+    /// and `copy_off` is measured from `copy.0` (source offset in the copy command).
+    pub(crate) fn overlap(entry: (u64, u64), copy: (u64, u64)) -> Option<(u64, u64, u64)> {
         let (ea, el) = entry;
         let (ca, cl) = copy;
         if el == 0 || cl == 0 {
@@ -320,7 +331,7 @@ impl SrvShadowCache {
         let (cs, ce) = (ca, ca.saturating_add(cl));
         let s = es.max(cs);
         let e = ee.min(ce);
-        (s < e).then_some((s - es, e - s))
+        (s < e).then_some((s - es, s - cs, e - s))
     }
 
     /// Maps a flat descriptor slot index to its guest slot address across `desc.view_heaps`
@@ -349,8 +360,10 @@ impl SrvShadowCache {
     }
 
     fn overlaps_desc_heap(inner: &Inner, addr: u64, len: u64) -> bool {
-        let end = addr.saturating_add(len);
-        inner.desc_heaps.iter().any(|&(s, e)| addr < e && s < end)
+        let first = addr & !(PAGE - 1);
+        let last = addr.saturating_add(len.saturating_sub(1)) & !(PAGE - 1);
+        let end = last.saturating_add(PAGE);
+        inner.desc_heaps.iter().any(|&(s, e)| first < e && s < end)
     }
 
     /// The watched pages of `[addr, addr + len)`.
@@ -420,15 +433,22 @@ impl SrvShadowCache {
         }
         let serial = self.serial.load(Relaxed);
         let (slab, off) = Self::alloc_locked(&mut s, len, serial)?;
-        let mut bytes = vec![0u8; len as usize];
-        // INVARIANT (#312): an unreadable or short source retires the slice and leaves the view on
-        // its original device address (never a partially filled mirror).
-        if !crate::selfread::read_self(addr, &mut bytes) {
-            Self::release_locked(&mut s, slab, off, (len + SLICE_ALIGN - 1) & !(SLICE_ALIGN - 1), serial);
-            return None;
-        }
         let slab_ptr = s.slabs[slab].ptr as *mut u8;
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), slab_ptr.add(off as usize), len as usize) };
+        let mut chunk_buf = [0u8; PAGE as usize];
+        let mut copied = 0u64;
+        // INVARIANT (#312): stream directly through a 64 KiB stack buffer into ReBAR WC memory;
+        // an unreadable or short source retires the slice and leaves the view on its original address.
+        while copied < len {
+            let n = (len - copied).min(PAGE) as usize;
+            if !crate::selfread::read_self(addr + copied, &mut chunk_buf[..n]) {
+                Self::release_locked(&mut s, slab, off, (len + SLICE_ALIGN - 1) & !(SLICE_ALIGN - 1), serial);
+                return None;
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(chunk_buf.as_ptr(), slab_ptr.add((off + copied) as usize), n);
+            }
+            copied += n as u64;
+        }
         let da = s.slabs[slab].da + off;
         let pages: Vec<u64> = Self::pages(addr, len).collect();
         let entry = Entry { addr, len, slab, off, da, pages, backing, slots: vec![slot] };
@@ -574,12 +594,13 @@ impl SrvShadowCache {
     }
 
     /// A GPU write (UAV, clear, label, query resolve, readback) marks every page and evicts the
-    /// mirrors overlapping them.
-    pub(crate) fn gpu_written(&self, addr: u64, len: u64) {
+    /// mirrors overlapping them, returning how many active entries were evicted.
+    pub(crate) fn gpu_written(&self, addr: u64, len: u64) -> usize {
         if len == 0 {
-            return;
+            return 0;
         }
         let mut s = self.lock();
+        let before = s.entries.len();
         for p in Self::pages(addr, len) {
             s.gpu_written.insert(p);
             let keys: Vec<Key> = s.page_entries.get(&p).cloned().unwrap_or_default();
@@ -587,6 +608,7 @@ impl SrvShadowCache {
                 Self::evict_locked(&mut s, key, false);
             }
         }
+        before.saturating_sub(s.entries.len())
     }
 
     /// In-stream GPU `CopyBuffer`/`CopyMemory` into `[addr, addr + len)`: the mirrors overlapping
@@ -608,10 +630,10 @@ impl SrvShadowCache {
         let mut out = Vec::new();
         for key in keys {
             let Some((ea, el, slab, eoff, epages)) = s.entries.get(&key).map(|e| (e.addr, e.len, e.slab, e.off, e.pages.clone())) else { continue };
-            let Some((sub_off, sub_len)) = Self::overlap((ea, el), (addr, len)) else { continue };
+            let Some((entry_off, copy_off, sub_len)) = Self::overlap((ea, el), (addr, len)) else { continue };
             let mut ban = false;
-            let first = (ea + sub_off) & !(PAGE - 1);
-            let end = ea + sub_off + sub_len;
+            let first = (ea + entry_off) & !(PAGE - 1);
+            let end = ea + entry_off + sub_len;
             for p in Self::pages(first, end.saturating_sub(first)) {
                 let n = s.gpu_copy_updates.entry(p).or_insert(0);
                 *n = n.saturating_add(1);
@@ -622,7 +644,7 @@ impl SrvShadowCache {
             // The copy is recorded even on the ban: the slice is retired for `serial + 64`, so it
             // is still valid for this submission and the descriptor keeps fresh bytes until the
             // retry rewrites it at the next Execute.
-            out.push(ShadowCopy { buf: s.slabs[slab].buf, shadow_off: eoff + sub_off, sub_off, len: sub_len });
+            out.push(ShadowCopy { buf: s.slabs[slab].buf, shadow_off: eoff + entry_off, sub_off: copy_off, len: sub_len });
             if ban {
                 for p in epages {
                     s.gpu_written.insert(p);
@@ -867,10 +889,10 @@ mod tests {
     #[test]
     fn copy_overlap_slice_math_covers_left_right_interior_and_span() {
         let entry = (0x1000u64, 0x1000u64);
-        assert_eq!(SrvShadowCache::overlap(entry, (0x0800, 0x1000)), Some((0, 0x0800)), "left overlap");
-        assert_eq!(SrvShadowCache::overlap(entry, (0x1800, 0x1000)), Some((0x0800, 0x0800)), "right overlap");
-        assert_eq!(SrvShadowCache::overlap(entry, (0x1400, 0x200)), Some((0x400, 0x200)), "interior");
-        assert_eq!(SrvShadowCache::overlap(entry, (0x0000, 0x3000)), Some((0, 0x1000)), "copy spans the entry");
+        assert_eq!(SrvShadowCache::overlap(entry, (0x0800, 0x1000)), Some((0, 0x0800, 0x0800)), "left overlap");
+        assert_eq!(SrvShadowCache::overlap(entry, (0x1800, 0x1000)), Some((0x0800, 0, 0x0800)), "right overlap");
+        assert_eq!(SrvShadowCache::overlap(entry, (0x1400, 0x200)), Some((0x400, 0, 0x200)), "interior");
+        assert_eq!(SrvShadowCache::overlap(entry, (0x0000, 0x3000)), Some((0, 0x1000, 0x1000)), "copy spans the entry");
         assert_eq!(SrvShadowCache::overlap(entry, (0x2000, 0x10)), None);
         assert_eq!(SrvShadowCache::overlap(entry, (0x0f00, 0x100)), None);
     }
@@ -881,12 +903,20 @@ mod tests {
         let c = cache(128);
         insert(&c, base, 0x1000, 9, &[0x1234_0000]);
         let _ = drain_guards(&[base]);
+        // Interior copy at base + 0x400: source starts at offset 0 of copy, destination at shadow_off 0x400.
         let out = c.gpu_copy(base + 0x400, 0x300);
         assert_eq!(out.len(), 1);
-        assert_eq!(out[0].sub_off, 0x400);
+        assert_eq!(out[0].sub_off, 0);
         assert_eq!(out[0].len, 0x300);
         assert_eq!(out[0].shadow_off, 0x400);
         assert_eq!(c.lock().counters.gpu_copy_sync, 1);
+
+        // Copy starting 0x200 before entry: source starts at sub_off=0x200, destination at shadow_off=0.
+        let out2 = c.gpu_copy(base - 0x200, 0x500);
+        assert_eq!(out2.len(), 1);
+        assert_eq!(out2[0].sub_off, 0x200);
+        assert_eq!(out2[0].len, 0x300);
+        assert_eq!(out2[0].shadow_off, 0);
     }
 
     #[test]
@@ -906,5 +936,24 @@ mod tests {
     #[test]
     fn descriptor_job_stays_48_bytes() {
         assert_eq!(std::mem::size_of::<crate::descjob::Job>(), 48);
+    }
+
+    #[test]
+    fn sync_exclusions_if_changed_skips_matching_stamp_and_checks_page_aligned_heap() {
+        let c = cache(128);
+        let mut builds = 0;
+        let stamp1 = (1, 0, 1, 1, 0x1000_0000);
+        c.sync_exclusions_if_changed(stamp1, || {
+            builds += 1;
+            (vec![(0x1000_0000, 0x1000_1000)], vec![0x2000_0000], vec![0x3000_0000])
+        });
+        c.sync_exclusions_if_changed(stamp1, || {
+            builds += 1;
+            (vec![], vec![], vec![])
+        });
+        assert_eq!(builds, 1, "identical stamp must skip rebuilding exclusions");
+        let s = c.lock();
+        assert!(SrvShadowCache::overlaps_desc_heap(&s, 0x1000_8000, 256), "same 64 KiB page as heap must be excluded");
+        assert!(!SrvShadowCache::overlaps_desc_heap(&s, 0x1001_0000, 256));
     }
 }

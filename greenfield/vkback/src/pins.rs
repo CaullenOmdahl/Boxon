@@ -96,17 +96,17 @@ impl DirectBufferPins {
         self.transient_rings[self.transient_idx].clear();
     }
 
-    /// Snapshot of every pinned 64 KiB page (hard/range plus the transient 1 MiB rings expanded to
-    /// 64 KiB pages), for `srvshadow`'s exclusion set (#312).
+    /// Snapshot of every hard/range-pinned 64 KiB page as a 64 KiB-aligned byte address
+    /// (`idx << PIN_PAGE_SHIFT`), excluding `transient_rings` (dynamic draw/copy reads), for
+    /// `srvshadow`'s exclusion set (#312).
     pub(crate) fn page_snapshot(&self) -> Vec<u64> {
-        let mut v: Vec<u64> = self.pages.keys().copied().collect();
-        for ring in &self.transient_rings {
-            for &p in ring {
-                let base = p << (TRANSIENT_PAGE_SHIFT - PIN_PAGE_SHIFT);
-                v.extend(base..base + (1 << (TRANSIENT_PAGE_SHIFT - PIN_PAGE_SHIFT)));
-            }
-        }
-        v
+        self.pages.keys().map(|&idx| idx << PIN_PAGE_SHIFT).collect()
+    }
+
+    /// Number of distinct hard/range-pinned 64 KiB pages (change-detection stamp for
+    /// `VulkanBackend::desc_ctx`, #312).
+    pub(crate) fn hard_page_count(&self) -> usize {
+        self.pages.len()
     }
 
     /// Returns `true` if any page intersecting `[addr, addr + len)` is pinned (hard, range, or transient).
@@ -229,5 +229,15 @@ mod tests {
         assert!(pins.is_range_pinned(0xA_0000_0000, 0x2_0000));
         pins.advance_frame();
         assert!(!pins.is_range_pinned(0xA_0000_0000, 0x2_0000));
+    }
+
+    #[test]
+    fn page_snapshot_returns_byte_addresses_and_excludes_transient_rings_312() {
+        let mut pins = DirectBufferPins::default();
+        pins.pin_range(0x1234_0000, 0x1_0000);
+        pins.pin_transient(0x5600_0000, 0x2_0000);
+        let snap = pins.page_snapshot();
+        assert_eq!(snap, vec![0x1234_0000u64]);
+        assert_eq!(pins.hard_page_count(), 1);
     }
 }

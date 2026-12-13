@@ -1002,19 +1002,34 @@ fn start_helper() -> Option<Helper> {
 
 impl VulkanBackend {
     fn desc_ctx(&mut self) -> Arc<Ctx> {
-        // #312: refresh the exclusions the helper thread's mirroring consults. Off: one Option check.
+        // #312: refresh the exclusions the helper thread's mirroring consults only when counts
+        // or the first view heap base change. Off: one Option check.
         if let Some(sh) = &self.srvshadow {
-            let mut heaps: Vec<(u64, u64)> = self.desc.heaps.values().map(|h| (h.start, h.start.saturating_add(u64::from(h.count) * 32))).collect();
-            // Released heaps stay unmapped for a while: never mirror their stale bytes either.
-            heaps.extend(self.desc.unmapped_view_heaps.iter().copied());
-            heaps.sort_unstable();
-            heaps.dedup();
-            sh.set_desc_heaps(heaps);
-            sh.set_pins(self.res.pins.page_snapshot());
-            let mut targets: Vec<u64> = self.res.targets_at.keys().map(|&a| srvshadow::SrvShadowCache::page_of(a)).collect();
-            targets.sort_unstable();
-            targets.dedup();
-            sh.set_targets(targets);
+            let stamp = (
+                self.desc.heaps.len(),
+                self.desc.unmapped_view_heaps.len(),
+                self.res.pins.hard_page_count(),
+                self.res.targets_at.len(),
+                self.desc.view_heaps.first().map_or(0, |h| h.0),
+            );
+            sh.sync_exclusions_if_changed(stamp, || {
+                let mut heaps: Vec<(u64, u64)> = self
+                    .desc
+                    .heaps
+                    .values()
+                    .map(|h| (h.start, h.start.saturating_add(u64::from(h.count) * 32)))
+                    .collect();
+                // Released heaps stay unmapped for a while: never mirror their stale bytes either.
+                heaps.extend(self.desc.unmapped_view_heaps.iter().copied());
+                heaps.sort_unstable();
+                heaps.dedup();
+                let pins = self.res.pins.page_snapshot();
+                let mut targets: Vec<u64> =
+                    self.res.targets_at.keys().map(|&a| srvshadow::SrvShadowCache::page_of(a)).collect();
+                targets.sort_unstable();
+                targets.dedup();
+                (heaps, pins, targets)
+            });
         }
         let need_win = self.tm.is_some();
         if let Some(c) = &self.desc.aside.borrow().ctx
