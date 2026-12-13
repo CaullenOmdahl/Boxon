@@ -173,19 +173,6 @@ else
     EXE="$BIN_DIR/boxon-release.exe"
 fi
 
-if [[ "$BAKE" == "1" ]]; then
-    if [[ -x "$BIN_DIR/vk-store" ]]; then
-        if [[ "$DRY_RUN" == "1" ]]; then
-            echo "[boxon-proxy] dry-run: would run $BIN_DIR/vk-store bake-compute && bake-pipelines"
-        else
-            "$BIN_DIR/vk-store" bake-compute
-            "$BIN_DIR/vk-store" bake-pipelines
-        fi
-    else
-        echo "[boxon-proxy] WARNING: vk-store not found at $BIN_DIR/vk-store" >&2
-    fi
-fi
-
 # Load baseline_flags.env defaults without clobbering user/Steam Launch Options overrides.
 if [[ -n "$FLAGS_FILE" && -f "$FLAGS_FILE" ]]; then
     while IFS= read -r raw || [[ -n "$raw" ]]; do
@@ -263,6 +250,21 @@ fi
 export VKB_LIVE_LOG="${VKB_LIVE_LOG:-/tmp/vkback-live-steam/vk.log}"
 export VKB_LIVE_SHOT="${VKB_LIVE_SHOT:-/tmp/vkback-live-steam/shot}"
 
+# INVARIANT (Rule 10, Rule 18): run --bake only after FLAGS_FILE, BOXON_BACKEND, BOXON_RT,
+# and BOXON_HW_RT are exported so vk-store bakes the active cache key, and hold the shared
+# GPU lock so pipeline baking never collides with another live GPU session.
+if [[ "$BAKE" == "1" ]]; then
+    if [[ -x "$BIN_DIR/vk-store" ]]; then
+        if [[ "$DRY_RUN" == "1" ]]; then
+            echo "[boxon-proxy] dry-run: would run flock /tmp/boxon-smoke-gate.lock $BIN_DIR/vk-store bake-compute && bake-pipelines (BOXON_RT=$BOXON_RT BOXON_HW_RT=$BOXON_HW_RT)"
+        else
+            flock /tmp/boxon-smoke-gate.lock bash -c '"$1" bake-compute && "$1" bake-pipelines' _ "$BIN_DIR/vk-store"
+        fi
+    else
+        echo "[boxon-proxy] WARNING: vk-store not found at $BIN_DIR/vk-store" >&2
+    fi
+fi
+
 [[ -x "$PROTON" ]] || { echo "[boxon-proxy] ERROR: Proton not found at $PROTON" >&2; exit 1; }
 [[ -f "$EXE" ]] || { echo "[boxon-proxy] ERROR: Boxon exe not found at $EXE" >&2; exit 1; }
 if [[ "$BOXON_BACKEND" == "vulkan" ]]; then
@@ -338,7 +340,7 @@ sync_overlay_conf() {
     local conf_dir="${XDG_CONFIG_HOME:-$HOME/.config}/boxon"
     local conf="$conf_dir/overlay.conf"
     local aniso="off" mip_lod_bias="0.00" sharpen="off" refresh_mb="128" mini_hud="detailed"
-    local mip_drop="0" streaming_budget_mb="auto" shadow_scale="native" present_filter="rcas"
+    local mip_drop="0" streaming_budget_mb="auto" shadow_scale="native" present_filter="scale"
     if [[ -f "$conf" ]]; then
         while IFS= read -r raw || [[ -n "$raw" ]]; do
             local line="${raw%%#*}"
@@ -355,7 +357,13 @@ sync_overlay_conf() {
                 mip_drop) mip_drop="$v" ;;
                 streaming_budget_mb) streaming_budget_mb="$v" ;;
                 shadow_scale) shadow_scale="$v" ;;
-                present_filter) present_filter="$v" ;;
+                present_filter)
+                    case "${v,,}" in
+                        scale|area|linear) present_filter="scale" ;;
+                        blit|bilinear) present_filter="blit" ;;
+                        *) present_filter="scale" ;;
+                    esac
+                    ;;
             esac
         done < "$conf"
     fi
