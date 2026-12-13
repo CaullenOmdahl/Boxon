@@ -44,11 +44,12 @@
 //! place) and batched submission. `VKB_DESC_ASIDE=0`: every job runs at once on the renderer, as
 //! before.
 //!
-//! `VKB_SRV_SHADOW` (#312): `Ctx::buf_view` may substitute a stable ReBAR mirror for the device
-//! address of a read-only SRV storage/texel view (`srvshadow::SrvShadowCache`). The job's bytes are
-//! made either on the helper thread or inline; the cache is internally locked and refreshes its
-//! exclusion sets in `desc_ctx`. Only `buf_blob`'s address changes; `VIEW_ADDRESSES` keeps the
-//! guest VA.
+//! `VKB_SRV_SHADOW` (#312, default-on, `0` disables): `Ctx::buf_view` may substitute a stable
+//! ReBAR mirror for the device address of a read-only SRV storage/texel view
+//! (`srvshadow::SrvShadowCache`). The job's bytes are made either on the helper thread or inline;
+//! the cache refreshes its L2 exclusion bitsets and `ReadSnap` in `desc_ctx` and tracks bound
+//! slots via lockless `slot_owner` + stack `MirrorLocal`. Only `buf_blob`'s address changes;
+//! `VIEW_ADDRESSES` keeps the guest VA.
 
 use crate::*;
 use std::sync::atomic::{AtomicUsize, Ordering::{Acquire, Release}};
@@ -179,7 +180,7 @@ pub(crate) struct Ctx {
     /// Sparse title-memory window `(buffer, base_device_address)` when active (`1 << 37` bytes,
     /// `residencyNonResidentStrict`), cached once in `desc_ctx` (#298).
     title_win: Option<(vk::Buffer, u64)>,
-    /// Opt-in stable-SRV ReBAR shadow cache (#312): `None` when `VKB_SRV_SHADOW` is off.
+    /// Default-on stable-SRV ReBAR shadow cache (#312); `None` when `VKB_SRV_SHADOW=0`.
     srv: Option<std::sync::Arc<crate::srvshadow::SrvShadowCache>>,
     /// Immutable 64-shard snapshot paired with `srv` for lockless worker lookups (#312).
     srv_snap: Option<std::sync::Arc<crate::srvshadow::ReadSnap>>,

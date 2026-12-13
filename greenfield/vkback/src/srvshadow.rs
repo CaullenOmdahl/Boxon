@@ -1,4 +1,4 @@
-//! Stable-SRV ReBAR VRAM shadow cache (`#312`, opt-in `VKB_SRV_SHADOW`).
+//! Stable-SRV ReBAR VRAM shadow cache (`#312`, default-on `VKB_SRV_SHADOW`).
 //!
 //! # Ownership & threading
 //! One [`SrvShadowCache`] per [`crate::VulkanBackend`], shared as an `Arc` with `descjob::Ctx` so
@@ -18,9 +18,9 @@
 //! * An evicted slice is not reusable until `serial + 64` (in-flight submissions are past it).
 //!
 //! # Switch
-//! `VKB_SRV_SHADOW` unset/`0` disables the cache (no allocation, no descriptor change); `1` enables
-//! it with a 1536 MiB budget; an integer `N >= 64` enables it with an `N` MiB budget. A slab is only
-//! created while at least 3 GiB of VRAM stays free.
+//! `VKB_SRV_SHADOW` unset, empty, or `1` enables the cache with a 1536 MiB default budget; `0`
+//! disables it (zero allocation, no descriptor change); an integer `N >= 64` selects an `N` MiB
+//! budget. Slab growth requires `>= 3 GiB` free VRAM and `<= 78%` VRAM usage (`room_in_budget`).
 //!
 //! # Obligations
 //! `O77` in `docs/wiki/obligations.md`, `// INVARIANT (#312)` anchors at the coupled sites.
@@ -44,6 +44,8 @@ pub(crate) const SLICE_ALIGN: u64 = 256;
 pub(crate) const RETIRE_SERIALS: u64 = 64;
 /// Smallest SRV range worth mirroring.
 pub(crate) const MIN_RANGE: u64 = 256;
+/// Default ReBAR shadow cache budget when `VKB_SRV_SHADOW` is unset, empty, or `1` (`1536 MiB`).
+pub(crate) const DEFAULT_BUDGET: u64 = 1536 << 20;
 /// Largest SRV range mirrored (a single view's copy is bounded).
 pub(crate) const MAX_RANGE: u64 = 32 << 20;
 /// VRAM that must stay free before a new slab is taken.
@@ -322,20 +324,23 @@ pub(crate) struct SrvShadowCache {
 }
 
 impl SrvShadowCache {
-    /// The budget `VKB_SRV_SHADOW` selects, or `None` when disabled.
+    /// The budget `VKB_SRV_SHADOW` selects (`DEFAULT_BUDGET` when unset), or `None` when disabled.
     pub(crate) fn budget_from_env() -> Option<u64> {
-        Self::budget_value(crate::envc!("VKB_SRV_SHADOW").ok()?)
+        match crate::envc!("VKB_SRV_SHADOW") {
+            Ok(v) => Self::budget_value(v),
+            Err(_) => Some(DEFAULT_BUDGET),
+        }
     }
 
-    /// `VKB_SRV_SHADOW` semantics: unset/empty/`0` off; `1` = 1536 MiB; an integer `N >= 64` =
+    /// `VKB_SRV_SHADOW` semantics: `0` off; unset/empty/`1` = `1536 MiB`; an integer `N >= 64` =
     /// `N` MiB; anything else off.
     pub(crate) fn budget_value(v: &str) -> Option<u64> {
         let v = v.trim();
-        if v.is_empty() || v == "0" {
+        if v == "0" {
             return None;
         }
-        if v == "1" {
-            return Some(1536 << 20);
+        if v.is_empty() || v == "1" {
+            return Some(DEFAULT_BUDGET);
         }
         let n: u64 = v.parse().ok()?;
         (n >= 64).then_some(n << 20)
@@ -354,7 +359,7 @@ impl SrvShadowCache {
 
     /// Builds the cache from the switch and the device. `None` when the switch is off or the
     /// device has no ReBAR memory type: every call site is then a plain `Option` check.
-    pub(crate) fn from_env(alloc: Option<Box<dyn SlabAllocator>>) -> Option<Arc<Self>> {
+    pub(crate) fn from_env(alloc: Option<Box<dyn SlabAllocator>>, num_slots: usize) -> Option<Arc<Self>> {
         let budget = Self::budget_from_env()?;
         let alloc = alloc?;
         let vram_room: Box<dyn Fn() -> Option<u64> + Send + Sync> = Box::new(|| {
@@ -369,7 +374,7 @@ impl SrvShadowCache {
             let r = room(b_vram);
             Some(if b_phys.budget_ext { r.min(room(b_phys)) } else { r })
         });
-        Some(Arc::new(Self::new_with_slots(alloc, budget, vram_room, crate::RAW_TWIN as usize)))
+        Some(Arc::new(Self::new_with_slots(alloc, budget, vram_room, num_slots)))
     }
 
     #[cfg(test)]
@@ -1363,9 +1368,10 @@ mod tests {
     #[test]
     fn budget_switch_reads_only_64_and_up() {
         assert_eq!(SrvShadowCache::budget_value("0"), None);
-        assert_eq!(SrvShadowCache::budget_value(""), None);
-        assert_eq!(SrvShadowCache::budget_value("1"), Some(1536 << 20));
-        assert_eq!(SrvShadowCache::budget_value(" 1 "), Some(1536 << 20));
+        assert_eq!(SrvShadowCache::budget_value(""), Some(DEFAULT_BUDGET));
+        assert_eq!(SrvShadowCache::budget_value("   "), Some(DEFAULT_BUDGET));
+        assert_eq!(SrvShadowCache::budget_value("1"), Some(DEFAULT_BUDGET));
+        assert_eq!(SrvShadowCache::budget_value(" 1 "), Some(DEFAULT_BUDGET));
         assert_eq!(SrvShadowCache::budget_value("64"), Some(64 << 20));
         assert_eq!(SrvShadowCache::budget_value("2048"), Some(2048 << 20));
         assert_eq!(SrvShadowCache::budget_value("63"), None, "2..=63 is not a budget and not the default");
