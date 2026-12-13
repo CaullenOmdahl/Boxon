@@ -31,6 +31,10 @@
 //!   instruction whose result only counts where `c` holds reads `new`
 //!   (`guard_forward`), so the selects of a register's earlier guarded
 //!   writes are left unread.
+//! - [`REGIONS`] / [`REGIONS_T4`] (opt-in, #228): coalesces contiguous
+//!   narrowed-`EXEC` compute stretches into structured `if (guard)` regions
+//!   (`emit/lower/guard_region.rs`) so only live-out VGPRs and lane-mask
+//!   bits merge at `join` via `Phi`.
 //!
 //! Which passes run is `emit::shader_opt()` (`BOXON_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
@@ -85,6 +89,17 @@ pub const GUARDS: u32 = 256;
 /// INVARIANT (#228): not `512`, which the wave-uniform slice prototype
 /// (`t3/wave-uniform-slice-fastpath`) takes, so both can be A/B'd apart.
 pub const FORWARD: u32 = 1024;
+/// Structured `if (guard)` region coalescing for compute shaders (`T_B`:
+/// `>= 1` memory/buffer/image/DS/flat/BVH op OR `>= 6` guarded VALU writes;
+/// `emit/lower/guard_region.rs`, #228). Outside [`ALL`] and [`DEFAULT`]:
+/// on only when `BOXON_SHADER_OPT` asks for bit `2048` (`2367` is the
+/// default set with it).
+pub const REGIONS: u32 = 2048;
+/// Lowers the pure-VALU region threshold of [`REGIONS`] from `6` to `4`
+/// (`T_A`: `mem >= 1 || valu >= 4`) for sensitivity testing (#228). Outside
+/// [`ALL`] and [`DEFAULT`]; has effect only when [`REGIONS`] is also set
+/// (`6463` is the default set with both).
+pub const REGIONS_T4: u32 = 4096;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS;
 /// Every pass.

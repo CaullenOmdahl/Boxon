@@ -475,6 +475,17 @@ impl Bools {
         }
         b
     }
+
+    /// `b` simplified assuming `known` holds, or `None` if the BDD table overflows.
+    ///
+    /// For every assignment where `known` holds, the returned condition equals `b`.
+    pub(crate) fn given_checked(&mut self, b: Bool, known: Bool) -> Option<Bool> {
+        if self.overflow {
+            return None;
+        }
+        let r = self.given(b, known);
+        (!self.overflow).then_some(r)
+    }
 }
 
 /// How a lane leaves a block.

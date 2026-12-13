@@ -89,6 +89,8 @@ pub mod rules;
 #[cfg(test)]
 mod firstlane_tests;
 #[cfg(test)]
+mod guard_region_tests;
+#[cfg(test)]
 mod lds_bounds_tests;
 #[cfg(test)]
 mod lds_init_tests;
@@ -317,12 +319,42 @@ pub fn builder_bounds() -> bool {
 ///   results only count under the same guard, so one select per register
 ///   is left of a stretch under a narrowed EXEC (`bitcode::opt::FORWARD`,
 ///   #228; not on unless asked: `1343` is the default set with it).
+///   2048 structured `if (guard)` region coalescing for compute shaders
+///   (`bitcode::opt::REGIONS`, #228; not on unless asked: `2367` is the
+///   default set with it).
+///   4096 lowers the pure-VALU region threshold from 6 to 4 when 2048 is set
+///   (`bitcode::opt::REGIONS_T4`, #228; not on unless asked: `6463` is the
+///   default set with both).
 ///
 /// Part of the translation: the shader cache keys on it (`boxon-gpu-vk`'s
 /// does).
 pub fn shader_opt() -> u32 {
+    #[cfg(test)]
+    if let Some(passes) = SHADER_OPT_FOR_TESTS.with(std::cell::Cell::get) {
+        return passes;
+    }
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| parse_shader_opt(crate::env_var("BOXON_SHADER_OPT").ok().as_deref()))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`shader_opt`] override for tests on this thread.
+    static SHADER_OPT_FOR_TESTS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with [`shader_opt`] returning `passes` on the current test thread.
+#[cfg(test)]
+pub(crate) fn with_shader_opt<T>(passes: u32, f: impl FnOnce() -> T) -> T {
+    let prev = SHADER_OPT_FOR_TESTS.with(|c| c.replace(Some(passes)));
+    struct Reset(Option<u32>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SHADER_OPT_FOR_TESTS.with(|c| c.set(self.0));
+        }
+    }
+    let _reset = Reset(prev);
+    f()
 }
 
 /// On a host whose shaders run on the console's own kind of hardware (AMD
@@ -424,10 +456,15 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             Some(hex) => u32::from_str_radix(hex, 16).ok(),
             None => v.parse().ok(),
         });
-    // INVARIANT (#165, #261, #228): `EXTRA` and `FORWARD` are outside `ALL`
-    // and `DEFAULT`, but a value that asks for their bits gets them.
+    // INVARIANT (#165, #261, #228): `EXTRA`, `FORWARD`, `REGIONS`, and
+    // `REGIONS_T4` are outside `ALL` and `DEFAULT`, but a value that asks for
+    // their bits gets them.
     parsed.map_or(bitcode::opt::DEFAULT, |n| {
-        n & (bitcode::opt::ALL | bitcode::opt::EXTRA | bitcode::opt::FORWARD)
+        n & (bitcode::opt::ALL
+            | bitcode::opt::EXTRA
+            | bitcode::opt::FORWARD
+            | bitcode::opt::REGIONS
+            | bitcode::opt::REGIONS_T4)
     })
 }
 
@@ -1360,11 +1397,20 @@ mod tests {
         let extra = super::bitcode::opt::EXTRA;
         assert_eq!(usual & extra, 0);
         assert_eq!(parse_shader_opt(Some("447")), usual | extra);
-        // INVARIANT (#228): `FORWARD` is reachable only when its bit is asked.
+        // INVARIANT (#228): `FORWARD`, `REGIONS`, and `REGIONS_T4` are
+        // reachable only when their bits are asked.
         let forward = super::bitcode::opt::FORWARD;
-        assert_eq!((usual | all | extra) & forward, 0);
+        let regions = super::bitcode::opt::REGIONS;
+        let regions_t4 = super::bitcode::opt::REGIONS_T4;
+        assert_eq!((usual | all | extra) & (forward | regions | regions_t4), 0);
         assert_eq!(parse_shader_opt(Some("1343")), usual | forward);
-        assert_eq!(parse_shader_opt(Some("0xffffffff")), all | extra | forward);
+        assert_eq!(parse_shader_opt(Some("2367")), usual | regions);
+        assert_eq!(parse_shader_opt(Some("3391")), usual | forward | regions);
+        assert_eq!(parse_shader_opt(Some("6463")), usual | regions | regions_t4);
+        assert_eq!(
+            parse_shader_opt(Some("0xffffffff")),
+            all | extra | forward | regions | regions_t4
+        );
         assert_eq!(parse_shader_opt(Some("on")), usual);
     }
 

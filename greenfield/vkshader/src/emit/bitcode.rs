@@ -16,7 +16,7 @@ mod reuse;
 mod uniformity;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(crate) struct Ty(u32);
+pub(crate) struct Ty(pub(in crate::emit) u32);
 
 /// What the lowering made an instruction for, where it says so (counted by
 /// [`census`], nothing else reads it).
@@ -31,7 +31,7 @@ pub(crate) enum Tag {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum TypeDef {
+pub(in crate::emit) enum TypeDef {
     Void,
     Int(u32),
     Float,
@@ -65,7 +65,7 @@ struct Global {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum Const {
+pub(in crate::emit) enum Const {
     Int(i64),
     Float(u32),
     Undef,
@@ -154,7 +154,7 @@ pub(crate) mod pred {
 }
 
 #[derive(Debug, Clone)]
-enum Op {
+pub(in crate::emit) enum Op {
     Bin(Bin, V, V),
     Cast(Cast, V),
     Cmp(u8, V, V),
@@ -174,9 +174,9 @@ enum Op {
 }
 
 #[derive(Debug, Clone)]
-struct Inst {
-    ty: Ty,
-    op: Op,
+pub(in crate::emit) struct Inst {
+    pub(in crate::emit) ty: Ty,
+    pub(in crate::emit) op: Op,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -187,10 +187,10 @@ pub(crate) enum Term {
 }
 
 #[derive(Debug, Clone, Default)]
-struct Block {
-    phis: Vec<u32>,
-    body: Vec<u32>,
-    term: Option<Term>,
+pub(in crate::emit) struct Block {
+    pub(in crate::emit) phis: Vec<u32>,
+    pub(in crate::emit) body: Vec<u32>,
+    pub(in crate::emit) term: Option<Term>,
 }
 
 /// Function attributes of a `dx.op` declaration.
@@ -203,8 +203,8 @@ pub(crate) enum Attr {
     NoDuplicate = 4,
 }
 
-struct Func {
-    name: String,
+pub(in crate::emit) struct Func {
+    pub(in crate::emit) name: String,
     ty: Ty,
     attr: Option<Attr>,
     body: bool,
@@ -222,19 +222,19 @@ enum MdDef {
 
 #[derive(Default)]
 pub(crate) struct Module {
-    types: Vec<TypeDef>,
+    pub(in crate::emit) types: Vec<TypeDef>,
     type_ids: HashMap<TypeDef, u32>,
-    consts: Vec<(Ty, Const)>,
+    pub(in crate::emit) consts: Vec<(Ty, Const)>,
     const_ids: HashMap<(Ty, Const), u32>,
     globals: Vec<Global>,
-    funcs: Vec<Func>,
+    pub(in crate::emit) funcs: Vec<Func>,
     func_ids: HashMap<String, u32>,
-    insts: Vec<Inst>,
-    blocks: Vec<Block>,
+    pub(in crate::emit) insts: Vec<Inst>,
+    pub(in crate::emit) blocks: Vec<Block>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
     /// See [`Tag`]: by instruction.
-    tags: HashMap<u32, Tag>,
+    pub(in crate::emit) tags: HashMap<u32, Tag>,
 }
 
 impl Module {

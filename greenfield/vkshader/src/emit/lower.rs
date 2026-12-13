@@ -121,6 +121,8 @@ pub(crate) struct Lowered {
     pub selects: usize,
     #[cfg(test)]
     pub bool_joins: usize,
+    #[cfg(test)]
+    pub module: super::bitcode::Module,
 }
 
 pub(crate) struct Parts<'a> {
@@ -500,8 +502,12 @@ pub(super) struct Lower<'a> {
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
+    /// Pre-scanned structured guarded regions per IR block, keyed by region start index
+    /// (`bitcode::opt::REGIONS`, #228). Empty when the pass is disabled.
+    guard_regions: HashMap<usize, HashMap<usize, guard_region::GuardRegion>>,
+    /// Active structured guarded region while lowering its `then` body: `(outer_guard, end_idx)`.
+    active_region_guard: Option<(Bool, usize)>,
 }
-
 
 #[path = "lower/buffer.rs"]
 mod buffer;
@@ -513,6 +519,8 @@ mod coherency;
 mod control_flow;
 #[path = "lower/ds.rs"]
 mod ds;
+#[path = "lower/guard_region.rs"]
+mod guard_region;
 #[path = "lower/handles.rs"]
 mod handles;
 #[path = "lower/image.rs"]
@@ -994,6 +1002,8 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             abort: None,
+            guard_regions: HashMap::new(),
+            active_region_guard: None,
         }
     }
 
@@ -1051,6 +1061,7 @@ impl<'a> Lower<'a> {
         self.hoist_lds_inits();
         if self.pairs.is_none() {
             self.find_sections();
+            self.find_guard_regions(&lifted_loops);
         }
         self.inputs()?;
         if self.pairs.is_some() {
@@ -1128,12 +1139,27 @@ impl<'a> Lower<'a> {
                     if p.blocks[b].insts[i].name() == "v_readfirstlane_b32" {
                         self.pair_readfirstlane_inst(b, i)?;
                     } else {
-                        self.inst(b, i)?;
+                        if let Some(region) = self.guard_regions.get(&b).and_then(|m| m.get(&i)).cloned() {
+                    self.lower_guard_region(b, &region)?;
+                    i = region.end;
+                    continue;
+                }
+                self.inst(b, i)?;
                         self.swap_pair_half(1);
-                        self.inst(b, i)?;
+                        if let Some(region) = self.guard_regions.get(&b).and_then(|m| m.get(&i)).cloned() {
+                    self.lower_guard_region(b, &region)?;
+                    i = region.end;
+                    continue;
+                }
+                self.inst(b, i)?;
                         self.swap_pair_half(0);
                     }
                     i += 1;
+                    continue;
+                }
+                if let Some(region) = self.guard_regions.get(&b).and_then(|m| m.get(&i)).cloned() {
+                    self.lower_guard_region(b, &region)?;
+                    i = region.end;
                     continue;
                 }
                 self.inst(b, i)?;
@@ -1161,6 +1187,34 @@ impl<'a> Lower<'a> {
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        #[cfg(test)]
+        let (
+            nonuniform_handles,
+            bounded_handles,
+            coherent_handles,
+            uav_handles,
+            op_names,
+            wave_ops,
+            early_depth,
+            cmp_preds,
+            selects,
+            bool_joins,
+        ) = (
+            self.s.nonuniform_handles,
+            self.s.bounded_handles,
+            self.s.coherent_handles,
+            self.s.uav_handles,
+            std::mem::take(&mut self.s.op_names),
+            self.s.flags & flags::WAVE_OPS != 0,
+            self.s.flags & flags::EARLY_DEPTH_STENCIL != 0,
+            self.s.m.cmp_preds(),
+            self.s.m.select_count(),
+            self.s.m.bool_join_count(),
+        );
+        #[cfg(test)]
+        let (dxil, module) = self.s.finish_with_module();
+        #[cfg(not(test))]
+        let dxil = self.s.finish();
         Ok(Lowered {
             wave_size,
             cmp_samplers,
@@ -1168,17 +1222,17 @@ impl<'a> Lower<'a> {
             root_srvs,
             root_uavs,
             #[cfg(test)]
-            nonuniform_handles: self.s.nonuniform_handles,
+            nonuniform_handles,
             #[cfg(test)]
-            bounded_handles: self.s.bounded_handles,
+            bounded_handles,
             #[cfg(test)]
-            coherent_handles: self.s.coherent_handles,
+            coherent_handles,
             #[cfg(test)]
-            uav_handles: self.s.uav_handles,
+            uav_handles,
             #[cfg(test)]
-            op_names: std::mem::take(&mut self.s.op_names),
+            op_names,
             #[cfg(test)]
-            wave_ops: self.s.flags & flags::WAVE_OPS != 0,
+            wave_ops,
             #[cfg(test)]
             memory_lookups: self.memory_lookups,
             #[cfg(test)]
@@ -1186,14 +1240,16 @@ impl<'a> Lower<'a> {
             #[cfg(test)]
             memory_shared: self.memory_shared,
             #[cfg(test)]
-            early_depth: self.s.flags & flags::EARLY_DEPTH_STENCIL != 0,
+            early_depth,
             #[cfg(test)]
-            cmp_preds: self.s.m.cmp_preds(),
+            cmp_preds,
             #[cfg(test)]
-            selects: self.s.m.select_count(),
+            selects,
             #[cfg(test)]
-            bool_joins: self.s.m.bool_join_count(),
-            dxil: self.s.finish(),
+            bool_joins,
+            #[cfg(test)]
+            module,
+            dxil,
             user_data,
             samplers: self.samplers,
             half_views: self.half_view_info.views,
