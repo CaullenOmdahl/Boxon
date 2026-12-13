@@ -170,6 +170,52 @@ pub(crate) struct Ctx {
     dbx: ash::ext::descriptor_buffer::Device,
     /// maxStorageBufferRange, maxUniformBufferRange, maxTexelBufferElements.
     lim: [u64; 3],
+    /// Sparse title-memory window `(buffer, base_device_address)` when active (`1 << 37` bytes,
+    /// `residencyNonResidentStrict`), cached once in `desc_ctx` (#298).
+    title_win: Option<(vk::Buffer, u64)>,
+}
+
+/// Size of `umem`'s contiguous sparse title-memory window (`128 GiB`).
+const TITLE_WIN_SIZE: u64 = 1u64 << 37;
+
+/// Resolves a buffer view's GPU location, falling back to `umem`'s contiguous sparse title window
+/// (`win_da + addr`, `residencyNonResidentStrict`) when `locate_span` misses an in-window guest VA
+/// (`[0x10000, TITLE_WIN_SIZE)`) or truncates `remaining` at an unmapped trailing page (#298).
+// INVARIANT (#298): Never permanently null or truncate an in-window buffer descriptor slot during
+// a streaming/remap race when the sparse title window is active; unbound sparse pages read 0 and
+// drop writes fault-free until `vkQueueBindSparse` binds the page, after which the descriptor
+// immediately sees live data with zero descriptor rewrite.
+pub(crate) fn resolve_sparse_buf_loc(
+    located: Option<umem::GpuLocation>,
+    title_win: Option<(vk::Buffer, u64)>,
+    addr: u64,
+    len: u64,
+) -> Option<umem::GpuLocation> {
+    match located {
+        Some(mut loc) => {
+            if let Some((win_buf, _)) = title_win
+                && loc.buffer == win_buf
+                && addr < TITLE_WIN_SIZE
+                && loc.remaining < len
+            {
+                loc.remaining = TITLE_WIN_SIZE - addr;
+            }
+            Some(loc)
+        }
+        None => {
+            let (win_buf, win_da) = title_win?;
+            if (0x10000..TITLE_WIN_SIZE).contains(&addr) {
+                Some(umem::GpuLocation {
+                    buffer: win_buf,
+                    offset: addr,
+                    device_address: win_da + addr,
+                    remaining: TITLE_WIN_SIZE - addr,
+                })
+            } else {
+                None
+            }
+        }
+    }
 }
 
 /// `binding`: 2 UTB, 3 STB, 4/5 SSBO, 6 UBO. `addr` 0 gives the null descriptor.
@@ -269,7 +315,12 @@ impl Ctx {
     fn buf_view(&self, j: &BufJob, mem: Option<&umem::Memory>, out: &mut Sink, notes: &mut Notes) -> Located {
         let (index, addr, len) = (j.index, j.addr, j.len);
         crate::maporder::check(addr, len);
-        let Some(loc) = mem.and_then(|m| m.locate_span(addr as usize, len)) else {
+        let Some(loc) = resolve_sparse_buf_loc(
+            mem.and_then(|m| m.locate_span(addr as usize, len)),
+            self.title_win,
+            addr,
+            len,
+        ) else {
             // Null, not the slot's previous view.
             self.null_slot(out, index, true);
             return Located::Uncommitted;
@@ -932,10 +983,14 @@ fn start_helper() -> Option<Helper> {
 
 impl VulkanBackend {
     fn desc_ctx(&mut self) -> Arc<Ctx> {
-        if let Some(c) = &self.desc.aside.borrow().ctx {
+        let need_win = self.tm.is_some();
+        if let Some(c) = &self.desc.aside.borrow().ctx
+            && (!need_win || c.title_win.is_some())
+        {
             return c.clone();
         }
         let l = &self.d.limits;
+        let title_win = self.tm.as_ref().and_then(|t| t.m.title_window());
         let ctx = Arc::new(Ctx {
             ptr: [self.desc.dbuf0.ptr as usize, self.desc.dbuf1.ptr as usize, self.desc.strides.as_ref().map_or(0, |b| b.ptr as usize)],
             boff: std::array::from_fn(|i| self.desc.boff.get(i).copied().unwrap_or(0)),
@@ -944,6 +999,7 @@ impl VulkanBackend {
             null: self.desc.null_blobs,
             dbx: self.desc.dbx.clone(),
             lim: [u64::from(l.max_storage_buffer_range), u64::from(l.max_uniform_buffer_range), u64::from(l.max_texel_buffer_elements)],
+            title_win,
         });
         self.desc.aside.borrow_mut().ctx = Some(ctx.clone());
         ctx
@@ -1429,5 +1485,31 @@ mod tests {
         assert_eq!(writes.iter().filter(|&&(sel, _)| sel == 0).count(), 11);
         assert!(writes.iter().any(|&(_, b)| b == 0));
         assert!(writes.iter().any(|&(_, b)| b == 1));
+    }
+
+    #[test]
+    fn sparse_window_buf_loc_preserves_unmapped_and_partial_in_window_views_298() {
+        use ash::vk::Handle as _;
+        let win_buf = vk::Buffer::from_raw(0x1234);
+        let win_da = 0x1_0000_0000_0000u64;
+        let win = Some((win_buf, win_da));
+        // Unmapped in-window VA resolves to win_da + addr instead of permanently nulling the slot.
+        let loc = resolve_sparse_buf_loc(None, win, 0x9_0000_0008, 4096).expect("in-window fallback");
+        assert_eq!(loc.buffer, win_buf);
+        assert_eq!(loc.device_address, win_da + 0x9_0000_0008);
+        assert_eq!(loc.remaining, TITLE_WIN_SIZE - 0x9_0000_0008);
+        // Partial span in the sparse window expands remaining across trailing unmapped pages.
+        let partial = umem::GpuLocation {
+            buffer: win_buf,
+            offset: 0x5_0000_0000,
+            device_address: win_da + 0x5_0000_0000,
+            remaining: 64 << 10,
+        };
+        let full = resolve_sparse_buf_loc(Some(partial), win, 0x5_0000_0000, 256 << 10).expect("expanded");
+        assert_eq!(full.remaining, TITLE_WIN_SIZE - 0x5_0000_0000);
+        // Null page (< 0x10000), above-window (>= 1 << 37), and non-sparse mode stay None.
+        assert!(resolve_sparse_buf_loc(None, win, 0x100, 64).is_none());
+        assert!(resolve_sparse_buf_loc(None, win, TITLE_WIN_SIZE, 64).is_none());
+        assert!(resolve_sparse_buf_loc(None, None, 0x9_0000_0008, 64).is_none());
     }
 }
