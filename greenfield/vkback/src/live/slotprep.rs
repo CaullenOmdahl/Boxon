@@ -510,7 +510,7 @@ impl<'a, 'b> ChunkState<'a, 'b> {
         let binding = usize::from(!srv);
         // INVARIANT (#313): remember which sampled view each slot shows when its image is a
         // Phase 2 optimal-layout target, so a later demotion can rewrite the slot in GENERAL.
-        if srv && resource != 0 && crate::optlayout::mode() > 0 && self.snap.images.get(&resource).is_some_and(|i| i.opt_layout) {
+        if srv && resource != 0 && crate::optlayout::mode() == 2 && self.snap.images.get(&resource).is_some_and(|i| i.opt_layout) {
             self.out.slot_views.push((idx, ash::vk::Handle::as_raw(view)));
         }
         let uav_needs_texback = !srv && resource != 0 && self.snap.images.get(&resource).is_some_and(|i| crate::texback::wanted(&i.desc));

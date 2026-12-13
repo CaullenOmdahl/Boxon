@@ -711,7 +711,7 @@ impl VulkanBackend {
                     self.demote_opt_layout_on_uav(resource);
                 }
                 let blob = self.img_blob(binding, view);
-                if srv && crate::optlayout::mode() > 0 && im.is_some_and(|i| self.res.opt_layout_images.contains(&i)) {
+                if srv && crate::optlayout::mode() == 2 && im.is_some_and(|i| self.res.opt_layout_images.contains(&i)) {
                     self.desc.slot_view.insert(index, vk::Handle::as_raw(view));
                 }
                 if gpu_ordered {

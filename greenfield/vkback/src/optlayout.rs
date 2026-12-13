@@ -1,10 +1,10 @@
 //! Optimal Vulkan image layouts and format-list narrowing for RADV DCC (#313, obligation O79).
 //!
 //! On RADV NAVI21 (which does not expose `VK_KHR_unified_image_layouts`), leaving color render
-//! targets in `VK_IMAGE_LAYOUT_GENERAL` disables DCC across the entire frame. When opted in via
-//! `VKB_OPT_LAYOUT=1|2|3` (default `0` / unset keeps `VK_IMAGE_LAYOUT_GENERAL` everywhere, 100%
-//! bit-identical to `main`), eligible color render targets use a **canonical resting
-//! layout** of `VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL`:
+//! targets in `VK_IMAGE_LAYOUT_GENERAL` disables DCC across the entire frame. When active
+//! (`VKB_OPT_LAYOUT=3` by default when unset or empty; `0` / `false` / `off` opts out to
+//! `VK_IMAGE_LAYOUT_GENERAL` everywhere, 100% bit-identical to pre-#313 `main`), eligible color
+//! render targets use a **canonical resting layout** of `VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL`:
 //!
 //! - `1` (Phase 1): eligible `!ALLOW_UNORDERED_ACCESS` color render targets only.
 //! - `2` (Phase 2): also `ALLOW_RENDER_TARGET | ALLOW_UNORDERED_ACCESS` targets (optimistic); the
@@ -53,27 +53,44 @@ const OPT_REST_ACCESS: vk::AccessFlags2 = vk::AccessFlags2::from_raw(
         | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE.as_raw(),
 );
 
-/// Returns the `VKB_OPT_LAYOUT` mode: `0` (default; `VK_IMAGE_LAYOUT_GENERAL` everywhere), `1`
-/// (Phase 1: eligible non-UAV color render targets only), `2` (Phase 2: optimistic
-/// `ALLOW_RENDER_TARGET | ALLOW_UNORDERED_ACCESS` targets with lazy one-way demotion) or `3`
-/// (Phase 3: the same eligibility and format lists with **stateless D3D12 barrier transitions**
-/// instead of permanent demotion). Parsed once; any other value is `0`.
+/// Returns the `VKB_OPT_LAYOUT` mode: `3` (default when unset or empty; Phase 3: optimistic
+/// `ALLOW_RENDER_TARGET | ALLOW_UNORDERED_ACCESS` eligibility and format lists with **stateless
+/// D3D12 barrier transitions** instead of permanent demotion), `0` (`0`/`false`/`off` opt-out;
+/// `VK_IMAGE_LAYOUT_GENERAL` everywhere), `1` (Phase 1: eligible non-UAV color render targets only),
+/// or `2` (Phase 2: optimistic `ALLOW_RENDER_TARGET | ALLOW_UNORDERED_ACCESS` targets with lazy
+/// one-way demotion). Parsed once; invalid non-empty values warn and keep default `3`.
 #[inline]
 pub(crate) fn mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| parse_mode(crate::envc!("VKB_OPT_LAYOUT").ok()))
+    *MODE.get_or_init(|| {
+        let raw = crate::envc!("VKB_OPT_LAYOUT").ok();
+        if let Some(v) = raw {
+            let trimmed = v.trim();
+            if !trimmed.is_empty()
+                && !matches!(trimmed, "0" | "1" | "2" | "3")
+                && !trimmed.eq_ignore_ascii_case("false")
+                && !trimmed.eq_ignore_ascii_case("off")
+            {
+                eprintln!("vkback: VKB_OPT_LAYOUT={v:?} is not 0|1|2|3: keeping default (3)");
+            }
+        }
+        parse_mode(raw)
+    })
 }
 
 /// Pure `VKB_OPT_LAYOUT` value parser used by [`mode`] (unit tested without touching the process
-/// environment): `"1"`, `"2"` and `"3"` select their phase; unset, empty and every other value is
-/// `0` (the bit-identical `VK_IMAGE_LAYOUT_GENERAL` path).
+/// environment): unset, empty, `"3"`, and unrecognized values select `3` (Phase 3 default); `"2"`
+/// and `"1"` select their phases; `"0"`, `"false"`, and `"off"` (ASCII case-insensitive, trimmed)
+/// select `0` (the bit-identical `VK_IMAGE_LAYOUT_GENERAL` opt-out path).
 #[inline]
 pub(crate) fn parse_mode(value: Option<&str>) -> u8 {
-    match value {
-        Some("3") => 3,
+    match value.map(str::trim) {
+        None | Some("" | "3") => 3,
         Some("2") => 2,
         Some("1") => 1,
-        _ => 0,
+        Some("0") => 0,
+        Some(s) if s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("off") => 0,
+        Some(_) => 3,
     }
 }
 
@@ -908,15 +925,20 @@ mod tests {
 
     #[test]
     fn mode_parses_phase_three_and_eligibility_matches_phase_two() {
-        // Pure parser: 3 is Phase 3, and every other value keeps its previous meaning.
+        // Pure parser: unset/empty/"3"/invalid default to Phase 3; "1"/"2" pick Phases 1/2;
+        // "0"/"false"/"off" (trimmed, case-insensitive) opt out to 0.
+        assert_eq!(parse_mode(None), 3);
+        assert_eq!(parse_mode(Some("")), 3);
+        assert_eq!(parse_mode(Some("   ")), 3);
         assert_eq!(parse_mode(Some("3")), 3);
         assert_eq!(parse_mode(Some("2")), 2);
+        assert_eq!(parse_mode(Some("2 ")), 2);
         assert_eq!(parse_mode(Some("1")), 1);
         assert_eq!(parse_mode(Some("0")), 0);
-        assert_eq!(parse_mode(None), 0);
-        assert_eq!(parse_mode(Some("")), 0);
-        assert_eq!(parse_mode(Some("4")), 0);
-        assert_eq!(parse_mode(Some("2 ")), 0);
+        assert_eq!(parse_mode(Some(" 0 ")), 0);
+        assert_eq!(parse_mode(Some("false")), 0);
+        assert_eq!(parse_mode(Some("OFF")), 0);
+        assert_eq!(parse_mode(Some("4")), 3);
 
         // Mode 3 uses Phase 2's exact eligibility set (non-depth RT, UAV admitted, sRGB-pair
         // typeless only, COLOR_ATTACHMENT feature required).

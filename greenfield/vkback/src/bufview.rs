@@ -170,7 +170,7 @@ impl VulkanBackend {
         self.texback_slot(index, (!srv).then_some(resource));
         self.update_img_binding_bits_ordered(index, srv, prev_had_img, gpu_ordered);
         let blob = self.img_blob(binding, view);
-        if srv && crate::optlayout::mode() > 0 && self.res.opt_layout_images.contains(&image) {
+        if srv && crate::optlayout::mode() == 2 && self.res.opt_layout_images.contains(&image) {
             self.desc.slot_view.insert(index, ash::vk::Handle::as_raw(view));
         }
         if gpu_ordered {
