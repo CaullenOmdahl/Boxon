@@ -20,6 +20,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 . "$SCRIPT_DIR/lib/gpu-lock.sh"
 
 PRESET=""
+OUTPUT_OVERRIDE=""
 DATA_DIR="${BOXON_DATA_DIR:-$HOME/.local/share/boxon/saves}"
 TITLE_EXE="${BOXON_TITLE_EXE:-}"
 MINI_HUD="off"
@@ -32,6 +33,7 @@ usage() {
   cat <<EOF
 Usage: $0 --preset series-x|series-s|bare [options]
   --preset NAME          series-x (4K@0.67), series-s (1080p@0.67), bare (1080p@0.50, RT off)
+  --output WxH           Override output resolution (e.g. 2560x1440, 1920x1080)
   --data-dir PATH        Saves to play with, written to as you play (default: $DATA_DIR)
   --title PATH           Path to the guest executable (default: BOXON_TITLE_EXE, else the launcher's library)
   --mini-hud MODE        In-game HUD: off (default), compact, detailed
@@ -46,6 +48,7 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --preset) PRESET="$2"; shift 2 ;;
+    --output) OUTPUT_OVERRIDE="$2"; shift 2 ;;
     --data-dir) DATA_DIR="$2"; shift 2 ;;
     --title) TITLE_EXE="$2"; shift 2 ;;
     --mini-hud) MINI_HUD="$2"; shift 2 ;;
@@ -73,6 +76,10 @@ case "$GAMESCOPE_BACKEND" in
   *) die "--gamescope-backend must be sdl, wayland or headless" ;;
 esac
 boxon_apply_preset "$PRESET"
+if [[ -n "$OUTPUT_OVERRIDE" ]]; then
+  [[ "$OUTPUT_OVERRIDE" =~ ^[0-9]+x[0-9]+$ ]] || die "--output must be WxH (e.g. 2560x1440)"
+  OUTPUT_RES="$OUTPUT_OVERRIDE"
+fi
 OUT_W="${OUTPUT_RES%x*}"
 OUT_H="${OUTPUT_RES#*x}"
 

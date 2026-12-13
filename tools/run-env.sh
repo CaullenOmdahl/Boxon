@@ -171,6 +171,9 @@ boxon_export_env() {
   export PROTONFIXES_DISABLE="${PROTONFIXES_DISABLE:-1}"
   export PROTON_FSR4_UPGRADE="${PROTON_FSR4_UPGRADE:-0}"
   export WINE_UPSCALER_REPLACE="${WINE_UPSCALER_REPLACE:-0}"
+  # INVARIANT (#310): Give Wine's pulse/PipeWire audio sink 60 ms headroom by default so 10-38 ms
+  # scheduler run-queue delays on the XMA/WASAPI threads do not trigger host buffer xruns.
+  export PULSE_LATENCY_MSEC="${PULSE_LATENCY_MSEC:-60}"
   export SteamAppId="0"
   export BOXON_VKBACK="2"
   export UMEM_LAZY_UNBIND="0"

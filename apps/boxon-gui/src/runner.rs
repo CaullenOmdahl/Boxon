@@ -656,6 +656,11 @@ fn wine_runtime_env(runtime: &RuntimePaths) -> Vec<(String, String)> {
         if std::env::var_os("WINE_UPSCALER_REPLACE").is_none() {
             env.push(("WINE_UPSCALER_REPLACE".to_owned(), "0".to_owned()));
         }
+        // INVARIANT (#310): Match tools/run-env.sh's 60 ms PulseAudio/PipeWire buffer floor
+        // (Rule 10 parity) so 10-38 ms scheduler run-queue waits do not cause live audio xruns.
+        if std::env::var_os("PULSE_LATENCY_MSEC").is_none() {
+            env.push(("PULSE_LATENCY_MSEC".to_owned(), "60".to_owned()));
+        }
         env.push(("SteamAppId".to_owned(), "0".to_owned()));
         // INVARIANT (#wayland-x11): Boxon presents through `winex11`; Proton's opt-in
         // Wayland driver would open a blank window, so keep it off. `WINEDLLOVERRIDES`
