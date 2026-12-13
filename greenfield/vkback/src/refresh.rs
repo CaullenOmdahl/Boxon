@@ -45,6 +45,41 @@ impl VulkanBackend {
             r
         });
         self.pf_add("tex:  of which backing lookups (umem state lock)", spent.get());
+        // INVARIANT (#312): a CPU/remap/DirectStorage write evicts every mirror over the written
+        // pages (matched by title page and by backing page alike) and queues their slots so
+        // `Live::forget_slots` + `Live::retry_slot_reads` rebind them before the next Execute.
+        if let Some(sh) = &self.srvshadow {
+            let n = sh.title_written(ranges, |a| tm.and_then(|t| t.backing(a)));
+            if n > 0 {
+                self.srv_shadow_retry_slots();
+            }
+        }
+    }
+
+    /// A GPU write to `[addr, addr + len)` (#312): `srvshadow` marks the pages and evicts the
+    /// mirrors over them; their slots are queued for the next `take_retry_slots`.
+    pub(crate) fn shadow_gpu_written(&self, addr: u64, len: u64) {
+        if let Some(sh) = &self.srvshadow {
+            sh.gpu_written(addr, len);
+        }
+    }
+
+    /// Moves the shadow cache's evicted slot indices into `desc.uncache`/`desc.retry_slots` as guest
+    /// slot addresses (#312), deduplicated.
+    pub(crate) fn srv_shadow_retry_slots(&mut self) {
+        let Some(sh) = &self.srvshadow else { return };
+        let slots = sh.take_retry_slots();
+        if slots.is_empty() {
+            return;
+        }
+        for index in slots {
+            let Some(addr) = srvshadow::SrvShadowCache::slot_addr(&self.desc.view_heaps, index) else { continue };
+            if self.desc.retry_slots.contains(&addr) {
+                continue;
+            }
+            self.desc.uncache.push(addr);
+            self.desc.retry_slots.push(addr);
+        }
     }
 
     /// A copy read `id`: idle from now on, not since its last slot went, and refills `id` alone

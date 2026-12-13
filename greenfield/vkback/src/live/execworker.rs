@@ -633,6 +633,9 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
             return;
         }
         self.pin_va(address, n);
+        if let Some(sh) = self.snap.srv_shadow {
+            sh.gpu_written(address, n);
+        }
         self.pre_op("op: copy");
         self.cur_tape().push_bytes(&bytes[..n as usize], |at, len| Op::UpdateBuffer {
             buf: d.buffer,
@@ -662,6 +665,9 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
             return;
         }
         self.pin_va(address, total);
+        if let Some(sh) = self.snap.srv_shadow {
+            sh.gpu_written(address, total);
+        }
         self.pre_op("op: copy");
         let mut stack = [0u8; 512];
         if (total as usize) <= stack.len() {
@@ -1160,6 +1166,7 @@ mod tests {
                 buffers: &built_empty.4,
                 images: &built_empty.5,
                 tm: None,
+                srv_shadow: None,
                 view_addr: &va,
                 strides_addr: None,
                 zero_buf: None,
@@ -1257,6 +1264,7 @@ mod tests {
             buffers: &built_empty.4,
             images: &built_empty.5,
             tm: None,
+            srv_shadow: None,
             view_addr: &va,
             strides_addr: None,
             zero_buf: None,
@@ -1382,6 +1390,7 @@ mod tests {
             buffers: &built_empty.4,
             images: &built_empty.5,
             tm: None,
+            srv_shadow: None,
             view_addr: &va,
             strides_addr: None,
             zero_buf: None,
@@ -1507,6 +1516,7 @@ mod tests {
             buffers: &built_empty.4,
             images: &built_empty.5,
             tm: None,
+            srv_shadow: None,
             view_addr: &va,
             strides_addr: None,
             zero_buf: None,

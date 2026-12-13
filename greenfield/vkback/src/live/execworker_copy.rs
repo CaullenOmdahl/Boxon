@@ -21,6 +21,18 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
                 d.buffer,
                 vec![vk::BufferCopy { src_offset: s.offset, dst_offset: d.offset, size: n }],
             ));
+            // INVARIANT (#312): a mirror over the copied destination is refreshed in the same
+            // command buffer, from the same source bytes, so a same-Execute draw sees them; the
+            // caller's `out.dirty` puts the transfer->shader barrier before the next draw/dispatch.
+            if let Some(sh) = self.snap.srv_shadow {
+                for o in sh.gpu_copy(dst, n) {
+                    self.cur_tape().push(Op::CopyBuffer(
+                        s.buffer,
+                        o.buf,
+                        vec![vk::BufferCopy { src_offset: s.offset + o.sub_off, dst_offset: o.shadow_off, size: o.len }],
+                    ));
+                }
+            }
             dst += n;
             src += n;
             len -= n;

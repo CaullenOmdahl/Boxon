@@ -96,6 +96,19 @@ impl DirectBufferPins {
         self.transient_rings[self.transient_idx].clear();
     }
 
+    /// Snapshot of every pinned 64 KiB page (hard/range plus the transient 1 MiB rings expanded to
+    /// 64 KiB pages), for `srvshadow`'s exclusion set (#312).
+    pub(crate) fn page_snapshot(&self) -> Vec<u64> {
+        let mut v: Vec<u64> = self.pages.keys().copied().collect();
+        for ring in &self.transient_rings {
+            for &p in ring {
+                let base = p << (TRANSIENT_PAGE_SHIFT - PIN_PAGE_SHIFT);
+                v.extend(base..base + (1 << (TRANSIENT_PAGE_SHIFT - PIN_PAGE_SHIFT)));
+            }
+        }
+        v
+    }
+
     /// Returns `true` if any page intersecting `[addr, addr + len)` is pinned (hard, range, or transient).
     #[cfg(test)]
     pub(crate) fn is_range_pinned(&self, addr: u64, len: u64) -> bool {

@@ -58,6 +58,10 @@ impl VulkanBackend {
             crate::config_overlay::set_vrs_supported(d.vrs.supported());
             let gpl_on = gpl::enabled(d.gpl_fast);
             let accel_fn = rtas::RtasPool::is_supported(&d).then(|| ash::khr::acceleration_structure::Device::new(&d.instance, &d.dev));
+            // #312: the opt-in stable-SRV ReBAR shadow cache; `None` off, or without a ReBAR type.
+            let srvshadow = srvshadow::SrvShadowCache::from_env(
+                srvshadow::VkAllocator::new(&d).map(|a| Box::new(a) as Box<dyn srvshadow::SlabAllocator>),
+            );
             let mut rtas = rtas::RtasPool::new(if accel_fn.is_some() { rtas::RtasPool::query_min_scratch_alignment(&d.instance, d.phys) } else { 256 });
             if accel_fn.is_some() { rtas.set_desc_layout(dbx.get_descriptor_set_layout_binding_offset(l0, layout::AS_BINDING), props.acceleration_structure_descriptor_size as u64, n.max(RAW_TWIN)); }
             let mut be = VulkanBackend {
@@ -123,6 +127,7 @@ impl VulkanBackend {
                     refused_slots: HashSet::new(),
                     slot_dbg: HashMap::new(),
                 },
+                srvshadow,
                 res: state::ResidencyState {
                     images: HashMap::new(),
                     retired: vec![],

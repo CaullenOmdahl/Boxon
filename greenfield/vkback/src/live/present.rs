@@ -109,6 +109,9 @@ impl Live {
                 let w = &self.be.res.texw;
                 (self.log)(&format!("  textures watched {} (writes reported {}, textures marked {}, through another view {}); tiling: linear {lin} (in place {}) swizzled {sw} xor {xor} (from title memory {xor_mem}) other {other}; CPU detile errors {}; GPU fills with byte runs {} ({} runs); pipelines queued {} draws dropped being made {}; placed textures superseded {} filled again from lower levels {}; placed views at 0 {} (target answered {}, targets at 0 {}); images from a level above 0 {} replaced {}; views with a min LOD clamp {}; let go idle {} refused (VRAM budget) {}; refills refused {} (put off though written again {}, filled later {}, waiting now {})", w.len(), w.reports.0, w.reports.1, w.reports.2, self.be.res.tex_in_place, frame::texture::detile_errors(), self.be.res.byte_run_fills.0, self.be.res.byte_run_fills.1, self.be.pipes.pipe_stats.0, self.be.pipes.pipe_stats.1, self.be.res.placed_gone, self.be.res.held_refills, self.be.res.at_zero.0, self.be.res.at_zero.1, self.be.res.at_zero.2, self.be.res.base_images, self.be.res.base_replaced, self.be.res.min_lod_views, self.be.res.let_go.0, self.be.res.let_go.1, w.put_off.0, w.put_off.1, w.put_off.2, w.refused_now()));
             }
+            if let Some(line) = self.be.srvshadow.as_ref().map(|s| s.telemetry_line()) {
+                (self.log)(&line);
+            }
             (self.log)(&format!("  shaders so far: cache entries unusable and made again {}; {}", crate::shader::cache_remade_report(), crate::xlate::report()));
             (self.log)(&format!("  {}", self.be.cfg.tools.report()));
             for l in self.be.footprint_lines() {

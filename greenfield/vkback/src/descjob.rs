@@ -43,6 +43,12 @@
 //! Only with direct descriptors (`use_direct_descriptors`: the CPU writes the descriptor buffer in
 //! place) and batched submission. `VKB_DESC_ASIDE=0`: every job runs at once on the renderer, as
 //! before.
+//!
+//! `VKB_SRV_SHADOW` (#312): `Ctx::buf_view` may substitute a stable ReBAR mirror for the device
+//! address of a read-only SRV storage/texel view (`srvshadow::SrvShadowCache`). The job's bytes are
+//! made either on the helper thread or inline; the cache is internally locked and refreshes its
+//! exclusion sets in `desc_ctx`. Only `buf_blob`'s address changes; `VIEW_ADDRESSES` keeps the
+//! guest VA.
 
 use crate::*;
 use std::sync::atomic::{AtomicUsize, Ordering::{Acquire, Release}};
@@ -173,6 +179,8 @@ pub(crate) struct Ctx {
     /// Sparse title-memory window `(buffer, base_device_address)` when active (`1 << 37` bytes,
     /// `residencyNonResidentStrict`), cached once in `desc_ctx` (#298).
     title_win: Option<(vk::Buffer, u64)>,
+    /// Opt-in stable-SRV ReBAR shadow cache (#312): `None` when `VKB_SRV_SHADOW` is off.
+    srv: Option<std::sync::Arc<crate::srvshadow::SrvShadowCache>>,
 }
 
 /// Size of `umem`'s contiguous sparse title-memory window (`128 GiB`).
@@ -326,7 +334,7 @@ impl Ctx {
             return Located::Uncommitted;
         };
         // Cut at the run and the device's limit, counted (`view_range`); nothing left: null.
-        let Some(range) = self.view_range(notes, index, addr, len, &loc, RangeKind::Storage) else {
+        let Some(store_range) = self.view_range(notes, index, addr, len, &loc, RangeKind::Storage) else {
             self.null_slot(out, index, true);
             return Located::Short;
         };
@@ -338,7 +346,15 @@ impl Ctx {
         // UAV the same bytes in bindings 5 and 4 (and its raw twin's, `write_twin`), a CBV a
         // uniform-buffer descriptor plus the storage-buffer one of its raw twin. Bindings 4 and 5
         // are both STORAGE_BUFFER of one size (`dsz`), so their descriptors are the same bytes.
-        let ssbo = buf_blob(&self.dbx, &self.dsz, 4, loc.device_address, range, vk::Format::UNDEFINED);
+        // INVARIANT (#312): the stride table (`VIEW_ADDRESSES`) keeps the original guest VA; only
+        // the device address handed to `buf_blob` becomes the ReBAR shadow slice. `loc` stays the
+        // original location for views the shadow cannot cover (UAV/CBV, partial spans, excluded pages).
+        let shadow_da = match (self.srv.as_deref(), mem) {
+            (Some(s), Some(m)) if !j.cbv && j.kind == 0 => s.mirror(m, addr, store_range, index),
+            _ => None,
+        };
+        let view_da = shadow_da.unwrap_or(loc.device_address);
+        let ssbo = buf_blob(&self.dbx, &self.dsz, 4, view_da, store_range, vk::Format::UNDEFINED);
         if j.cbv {
             // (maxUniformBufferRange may be below the storage limit: its own cut.)
             let urange = self.view_range(notes, index, addr, len, &loc, RangeKind::Uniform).unwrap_or(0);
@@ -369,11 +385,14 @@ impl Ctx {
                     .map_or(vf, |(f, _)| f);
                 let (blob, twin_blob) = match self.view_range(notes, index, loc.device_address, len, &loc, RangeKind::Texel(bytes)) {
                     Some(range) => {
-                        let primary = buf_blob(&self.dbx, &self.dsz, b, loc.device_address, range, vf);
+                        // The mirror was sized for the storage range; a wider texel range stays on
+                        // the original device address rather than reading past the slice.
+                        let tda = if range <= store_range { view_da } else { loc.device_address };
+                        let primary = buf_blob(&self.dbx, &self.dsz, b, tda, range, vf);
                         let twin = if twin_vf == vf {
                             primary
                         } else {
-                            buf_blob(&self.dbx, &self.dsz, b, loc.device_address, range, twin_vf)
+                            buf_blob(&self.dbx, &self.dsz, b, tda, range, twin_vf)
                         };
                         (primary, twin)
                     }
@@ -983,6 +1002,20 @@ fn start_helper() -> Option<Helper> {
 
 impl VulkanBackend {
     fn desc_ctx(&mut self) -> Arc<Ctx> {
+        // #312: refresh the exclusions the helper thread's mirroring consults. Off: one Option check.
+        if let Some(sh) = &self.srvshadow {
+            let mut heaps: Vec<(u64, u64)> = self.desc.heaps.values().map(|h| (h.start, h.start.saturating_add(u64::from(h.count) * 32))).collect();
+            // Released heaps stay unmapped for a while: never mirror their stale bytes either.
+            heaps.extend(self.desc.unmapped_view_heaps.iter().copied());
+            heaps.sort_unstable();
+            heaps.dedup();
+            sh.set_desc_heaps(heaps);
+            sh.set_pins(self.res.pins.page_snapshot());
+            let mut targets: Vec<u64> = self.res.targets_at.keys().map(|&a| srvshadow::SrvShadowCache::page_of(a)).collect();
+            targets.sort_unstable();
+            targets.dedup();
+            sh.set_targets(targets);
+        }
         let need_win = self.tm.is_some();
         if let Some(c) = &self.desc.aside.borrow().ctx
             && (!need_win || c.title_win.is_some())
@@ -1000,6 +1033,7 @@ impl VulkanBackend {
             dbx: self.desc.dbx.clone(),
             lim: [u64::from(l.max_storage_buffer_range), u64::from(l.max_uniform_buffer_range), u64::from(l.max_texel_buffer_elements)],
             title_win,
+            srv: self.srvshadow.clone(),
         });
         self.desc.aside.borrow_mut().ctx = Some(ctx.clone());
         ctx

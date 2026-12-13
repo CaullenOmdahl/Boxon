@@ -263,6 +263,8 @@ struct BackendSnap<'a> {
     buffers: &'a HashMap<u64, (u64, u64)>,
     images: &'a HashMap<u64, crate::Img>,
     tm: Option<&'a crate::tmem::TitleMemory>,
+    /// Opt-in stable-SRV mirror (#312): copies into title memory also refresh its slices.
+    srv_shadow: Option<&'a crate::srvshadow::SrvShadowCache>,
     view_addr: &'a crate::slotcache::Paged<u64>,
     strides_addr: Option<u64>,
     zero_buf: Option<(vk::Buffer, u64, u64)>,
