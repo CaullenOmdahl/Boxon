@@ -963,6 +963,25 @@ fn command_stats_count_over_budget_commands_and_log_at_powers_of_two() {
     assert_eq!(CommandStats::default().mean_us(), 0);
 }
 
+#[test]
+fn command_stats_track_copy_and_conv_phases() {
+    let budget = Duration::from_millis(1);
+    let mut stats = CommandStats::default();
+    assert_eq!((stats.copy_mean_us(), stats.conv_mean_us()), (0, 0));
+
+    stats.record(Duration::from_micros(300), budget);
+    stats.record_phases(Duration::from_micros(100), Duration::from_micros(200));
+    stats.record(Duration::from_micros(500), budget);
+    stats.record_phases(Duration::from_micros(200), Duration::from_micros(300));
+    stats.record(Duration::from_micros(100), budget);
+    stats.record_phases(Duration::from_micros(0), Duration::from_micros(100));
+
+    assert_eq!(stats.copy_mean_us(), 100);
+    assert_eq!(stats.copy_max, Duration::from_micros(200));
+    assert_eq!(stats.conv_mean_us(), 200);
+    assert_eq!(stats.conv_max, Duration::from_micros(300));
+}
+
 // --- Preparation off the title's thread (U27) ------------------------------------
 
 /// The convolver a stream gets once its preparation is handed over: a fresh one built from the

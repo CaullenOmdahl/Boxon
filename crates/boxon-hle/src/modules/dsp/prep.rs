@@ -352,7 +352,7 @@ pub(super) fn read_title(src: usize, dst: &mut [u8]) -> bool {
 }
 
 /// Whether `umem` backs the IR with memory slow for the CPU to read (VRAM, write-combined GTT).
-fn cpu_read_slow(at: usize, len: usize) -> bool {
+pub(super) fn cpu_read_slow(at: usize, len: usize) -> bool {
     #[cfg(windows)]
     {
         crate::modules::vk_hle::umem::is_cpu_read_slow(at, len)
