@@ -46,7 +46,7 @@ impl Backend for VulkanBackend {
                         self.res.lazy.insert(obj.id, (d, frame::texture::TexKey::Object(obj.id)));
                         return;
                     }
-                    match self.make_image(&d, obj.id, Some(frame::texture::TexKey::Object(obj.id))) {
+                    match self.make_image_with_init(&d, obj.id, Some(frame::texture::TexKey::Object(obj.id)), r.initial_uav) {
                         Ok(i) => {
                             self.res.images.insert(obj.id, i);
                             self.bump_tex_epoch();

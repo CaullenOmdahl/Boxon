@@ -19,6 +19,13 @@ pub(crate) fn linear_in_place_allowed(uav: bool, is_device_local: bool) -> bool 
 
 impl VulkanBackend {
     pub(crate) fn make_image(&mut self, desc: &ResourceDesc, id: u64, key: Option<frame::texture::TexKey>) -> Result<Img, String> {
+        self.make_image_with_init(desc, id, key, false)
+    }
+
+    /// Creates a `VkImage` and queues its setup transition and initial clear, keeping resources
+    /// created in `UNORDERED_ACCESS` (`initial_uav == true` under `VKB_OPT_LAYOUT=3`) in
+    /// `VK_IMAGE_LAYOUT_GENERAL` on setup ahead of their first UAV write/exit barrier (`#313`).
+    pub(crate) fn make_image_with_init(&mut self, desc: &ResourceDesc, id: u64, key: Option<frame::texture::TexKey>, initial_uav: bool) -> Result<Img, String> {
         // Past the VRAM line, a texture filled from title memory goes to GTT (`texture_place`, srclife.rs); taken here
         // so no other image takes it.
         let gtt_wanted = std::mem::take(&mut self.res.life.next_in_gtt);
@@ -91,14 +98,23 @@ impl VulkanBackend {
             && !is_depth
             && !in_umem
             && self.d.format_host_image_transfer(fmt);
+        let is_placed_no_obj = matches!(key, Some(frame::texture::TexKey::Placed { .. }));
         let opt_mode = crate::optlayout::mode();
+        // INVARIANT (#313): Placed UAV+RT textures without an `ID3D12Resource` handle cannot be
+        // named by `D3D12_TEXTURE_BARRIER` / `ResBarrier::Transition`, so clamp to mode `<= 1`
+        // (keeping UAV-capable placed targets in `VK_IMAGE_LAYOUT_GENERAL`).
+        let eff_opt_mode = if is_placed_no_obj && (desc.flags & 4) != 0 {
+            opt_mode.min(1)
+        } else {
+            opt_mode
+        };
         // INVARIANT (#313): Under VKB_OPT_LAYOUT=1|2|3, eligible color render targets narrow
         // MUTABLE_FORMAT (including B8G8R8A8/X8_TYPELESS via a 2-format sRGB/UNORM list) and rest
         // in SHADER_READ_ONLY_OPTIMAL; modes 2 and 3 also admit ALLOW_RT|ALLOW_UAV targets (mode 2
         // demotes them one-way on the first real UAV bind/clear, mode 3 keeps them and moves them per
         // D3D12 barrier; `optdemote.rs`, `optlayout.rs`).
         // VKB_OPT_LAYOUT=0 keeps 100% GENERAL behavior.
-        let opt_layout = crate::optlayout::eligible_with_mode(opt_mode, desc, is_depth, props);
+        let opt_layout = crate::optlayout::eligible_with_mode(eff_opt_mode, desc, is_depth, props);
         let (usage, flags, fmt_pair) = image_usage_and_flags(
             desc,
             fmt,
@@ -110,7 +126,7 @@ impl VulkanBackend {
             props,
             extended,
             host_transfer,
-            opt_mode,
+            eff_opt_mode,
         );
         // INVARIANT (#214): the shading-rate attachment usage of an `R8_UINT` UAV texture (`dev::vrs::image_eligible`),
         // here and in the pre-creation key below, so `VulkanBackend::vrs_attachment` can always make its view.
@@ -305,18 +321,22 @@ impl VulkanBackend {
             if opt_layout {
                 self.res.opt_layout_images.insert(image);
                 self.res.opt_layout_eligible += 1;
-                // INVARIANT (#313): Phase 3 keeps every eligible image optimal for its whole life,
-                // so record its creation geometry under its D3D12 resource id for the stateless
-                // serial/worker barrier transitions (`optlayout::d3d_subresource_range`).
-                if id != 0 && crate::optlayout::mode() == 3 {
+                // INVARIANT (#313): Phase 3 keeps every eligible non-placed-UAV image optimal for
+                // its whole life, so record its creation geometry under its D3D12 resource id for
+                // the stateless serial/worker barrier transitions (`optlayout::d3d_subresource_range`).
+                if !is_placed_no_obj && id != 0 && eff_opt_mode == 3 {
                     self.res.opt_images.insert(id, crate::optlayout::OptImg { image, mips, layers });
                 }
             }
+            // INVARIANT (#313): Resources created with `InitialLayout/State == UNORDERED_ACCESS`
+            // start in `VK_IMAGE_LAYOUT_GENERAL` on the setup stream ahead of their first UAV
+            // write/exit barrier, while still keeping `opt_layout = true` and `res.opt_images`.
+            let init_opt = opt_layout && !(initial_uav && eff_opt_mode == 3);
             if live || host_transfer {
-                self.res.texw.queue_img_barrier(image, range, opt_layout);
+                self.res.texw.queue_img_barrier(image, range, init_opt);
             } else {
                 self.record_setup(crate::gpuprof::SETUP_OTHER, |d, cb| {
-                    if opt_layout {
+                    if init_opt {
                         let to_dst = crate::optlayout::to_transfer_dst(image, true);
                         let dep = vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_dst));
                         d.dev.cmd_pipeline_barrier2(cb, &dep);
@@ -342,7 +362,7 @@ impl VulkanBackend {
             self.upload(id, &img, key)?;
             self.pf("img:  upload (provider, fill prepare, record)", t0);
             if live && !self.tex_filled(id) {
-                self.res.texw.queue_img_clear(image, range, is_depth, opt_layout);
+                self.res.texw.queue_img_clear(image, range, is_depth, init_opt);
             } else if !live && host_transfer && self.res.texw.cancel_img_barrier(image) {
                 self.record_setup(crate::gpuprof::SETUP_OTHER, |d, cb| {
                     let b = img_init_barrier(image, range, false);
@@ -897,6 +917,8 @@ pub(crate) fn image_usage_and_flags(
     // VkImageFormatListCreateInfo pair so RADV keeps DCC enabled. Modes 2 and 3 extend the same
     // narrowing to ALLOW_RENDER_TARGET | ALLOW_UNORDERED_ACCESS targets.
     let narrow_mutable = allow_rt
+        && (desc.flags & 0x20) == 0
+        && !crate::texback::wanted(desc)
         && (opt_mode >= 2 || !allow_uav)
         && (!fmt::is_typeless_dxgi(desc.format)
             || (opt_mode > 0 && crate::optlayout::is_srgb_pair_typeless_dxgi(desc.format)));
@@ -1095,6 +1117,16 @@ mod tests {
         let (_, flags0, pair0) = call(&mk_desc(28, 1 | 4), vk::Format::R8G8B8A8_UNORM, 0);
         assert!(flags0.contains(vk::ImageCreateFlags::MUTABLE_FORMAT));
         assert!(pair0.is_none());
+        // Simultaneous-access and texback simulation maps stay unrestricted MUTABLE_FORMAT even at mode 3.
+        let (_, flags_sim, pair_sim) = call(&mk_desc(10, 1 | 4 | 0x20), vk::Format::R16G16B16A16_SFLOAT, 3);
+        assert!(flags_sim.contains(vk::ImageCreateFlags::MUTABLE_FORMAT));
+        assert!(pair_sim.is_none());
+        let mut texback_desc = mk_desc(10, 1 | 4);
+        texback_desc.width = 256;
+        texback_desc.height = 256;
+        let (_, flags_tb, pair_tb) = call(&texback_desc, vk::Format::R16G16B16A16_SFLOAT, 3);
+        assert!(flags_tb.contains(vk::ImageCreateFlags::MUTABLE_FORMAT));
+        assert!(pair_tb.is_none());
     }
 
     #[test]

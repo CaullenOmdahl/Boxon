@@ -38,6 +38,9 @@ pub struct ResourceInfo {
     pub size_is_estimate: bool,
     /// Heap and offset for placed resources.
     pub heap: Option<(u64, u64)>,
+    /// Created directly in `UNORDERED_ACCESS` (`D3D12_RESOURCE_STATE_UNORDERED_ACCESS = 0x8`,
+    /// or `D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS` / queue aliases `3 | 20 | 26`).
+    pub initial_uav: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -133,14 +136,14 @@ pub fn texture_estimate(d: &ResourceDesc) -> u64 {
     (total as u64) * layers * u64::from(d.samples.max(1))
 }
 
-fn resource(entry: Entry, desc: Option<ResourceDesc>, address: Option<u64>, heap: Option<(u64, u64)>) -> Kind {
+fn resource(entry: Entry, desc: Option<ResourceDesc>, address: Option<u64>, heap: Option<(u64, u64)>, initial_uav: bool) -> Kind {
     let (size, est) = match &desc {
         Some(d) if d.is_buffer() => (d.width, false),
         Some(d) => (texture_estimate(d), true),
         None => (0, true),
     };
     let _ = entry;
-    Kind::Resource(ResourceInfo { desc, address, size, size_is_estimate: est, heap })
+    Kind::Resource(ResourceInfo { desc, address, size, size_is_estimate: est, heap, initial_uav })
 }
 
 impl ObjectTable {
@@ -215,9 +218,10 @@ impl ObjectTable {
                 Kind::DescriptorHeap { kind, count, flags: crate::rd::u32_at(d, 8), start: placed_heap_start(d) }
             }
             Create::Heap { desc } => Kind::Heap { size: crate::rd::u64_at(desc.unwrap_or(&[]), 0) },
-            Create::Committed { desc, .. } | Create::Committed3 { desc, .. } => resource(c.entry, *desc, addr0, None),
-            Create::Placed { heap, offset, desc, .. } => resource(c.entry, *desc, None, Some((*heap, *offset))),
-            Create::AtAddress { address, desc, .. } => resource(c.entry, *desc, Some(*address), None),
+            Create::Committed { desc, state, .. } => resource(c.entry, *desc, addr0, None, (*state & 0x8) != 0),
+            Create::Committed3 { desc, layout, .. } => resource(c.entry, *desc, addr0, None, matches!(*layout, 3 | 20 | 26)),
+            Create::Placed { heap, offset, desc, state, .. } => resource(c.entry, *desc, None, Some((*heap, *offset)), (*state & 0x8) != 0),
+            Create::AtAddress { address, desc, layout, .. } => resource(c.entry, *desc, Some(*address), None, matches!(*layout, 3 | 20 | 26)),
             Create::RegisterPagePool { address, pages } => Kind::PagePool { address: *address, pages: *pages },
             Create::Pipeline { shaders, graphics } => {
                 let mut list = Vec::with_capacity(shaders.len());
@@ -316,5 +320,50 @@ mod heap_tests {
         assert_eq!(placed_heap_start(&desc(0, 64, 0, 64 * 32)), None);
         assert_eq!(placed_heap_start(&desc(0, 64, 0x1000, 64 * 32)[..16]), None);
         assert_eq!(placed_heap_start(&desc(9, 64, 0x1000, 64 * 32)), None);
+    }
+
+    #[test]
+    fn initial_uav_tracks_committed_placed_and_enhanced_layouts() {
+        use super::{Kind, ObjectTable};
+        use crate::d3d::ResourceDesc;
+        use crate::decode::{Create, CreateRec};
+        use boxrec::event::Entry;
+
+        let tex = Some(ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 64,
+            height: 64,
+            depth_or_array: 1,
+            mips: 1,
+            format: 10,
+            samples: 1,
+            quality: 0,
+            layout: 0,
+            flags: 1 | 4,
+        });
+        let mut table = ObjectTable::default();
+        let rec = |id, entry, create| CreateRec { entry, this: 1, made: id, addresses: vec![0x1000], create, leftover: 0 };
+        table.create(1, &rec(10, Entry::CreateCommitted, Create::Committed { heap: None, flags: 0, desc: tex, state: 0x8, clear: None }));
+        table.create(2, &rec(11, Entry::CreateCommitted, Create::Committed { heap: None, flags: 0, desc: tex, state: 0x0, clear: None }));
+        table.create(3, &rec(12, Entry::CreatePlaced, Create::Placed { heap: 2, offset: 0, desc: tex, state: 0x8, clear: None }));
+        table.create(4, &rec(13, Entry::CreateCommitted3, Create::Committed3 { heap: None, flags: 0, desc: tex, layout: 3, clear: None, protected: 0, castable: 0 }));
+        table.create(5, &rec(14, Entry::CreateCommitted3, Create::Committed3 { heap: None, flags: 0, desc: tex, layout: 20, clear: None, protected: 0, castable: 0 }));
+        table.create(6, &rec(15, Entry::CreateAtAddress, Create::AtAddress { address: 0x2000, desc: tex, layout: 26, clear: None }));
+        table.create(7, &rec(16, Entry::CreateCommitted3, Create::Committed3 { heap: None, flags: 0, desc: tex, layout: 2, clear: None, protected: 0, castable: 0 }));
+        table.create(8, &rec(17, Entry::CreateAtAddress, Create::AtAddress { address: 0x3000, desc: tex, layout: 18, clear: None }));
+
+        let is_uav = |id| match &table.latest(id).unwrap().kind {
+            Kind::Resource(r) => r.initial_uav,
+            other => panic!("expected resource for {id}, got {other:?}"),
+        };
+        assert!(is_uav(10));
+        assert!(!is_uav(11));
+        assert!(is_uav(12));
+        assert!(is_uav(13));
+        assert!(is_uav(14));
+        assert!(is_uav(15));
+        assert!(!is_uav(16));
+        assert!(!is_uav(17));
     }
 }

@@ -91,9 +91,11 @@ pub(crate) const fn is_srgb_pair_typeless_dxgi(dxgi_fmt: u32) -> bool {
 ///
 /// INVARIANT (#313): `mode == 0` is never eligible. Mode 1 keeps Phase 1's `!allow_uav` gate; modes
 /// 2 and 3 are optimistic and admit `desc.flags & 4 != 0` too. All require a non-depth,
-/// `ALLOW_RENDER_TARGET` (`desc.flags & 1 != 0`) color image with `COLOR_ATTACHMENT` format support
-/// and either a non-typeless DXGI format or an sRGB/UNORM-only typeless format (`90 | 92`).
-/// Depth, non-RT, and general typeless images must stay in `VK_IMAGE_LAYOUT_GENERAL`.
+/// `ALLOW_RENDER_TARGET` (`desc.flags & 1 != 0`), `!ALLOW_SIMULTANEOUS_ACCESS` (`desc.flags & 0x20 == 0`),
+/// non-`texback::wanted` color image with `COLOR_ATTACHMENT` format support and either a non-typeless
+/// DXGI format or an sRGB/UNORM-only typeless format (`90 | 92`).
+/// Depth, non-RT, simultaneous-access, texback readback maps, and general typeless images must stay
+/// in `VK_IMAGE_LAYOUT_GENERAL`.
 #[inline]
 pub(crate) fn eligible_with_mode(
     mode: u8,
@@ -106,7 +108,10 @@ pub(crate) fn eligible_with_mode(
     }
     let allow_rt = (desc.flags & 1) != 0;
     let allow_uav = (desc.flags & 4) != 0;
+    let simultaneous = (desc.flags & 0x20) != 0;
     allow_rt
+        && !simultaneous
+        && !crate::texback::wanted(desc)
         && (mode >= 2 || !allow_uav)
         && props.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT)
         && (!fmt::is_typeless_dxgi(desc.format) || is_srgb_pair_typeless_dxgi(desc.format))
@@ -196,14 +201,13 @@ pub(crate) fn whole_color_range() -> vk::ImageSubresourceRange {
 ///
 /// INVARIANT (#313): mode 3 maps only `D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS` and its per-queue
 /// aliases to `VK_IMAGE_LAYOUT_GENERAL`; every other layout maps to the canonical
-/// `SHADER_READ_ONLY_OPTIMAL`. The Windows SDK spells the aliases `3` (`UNORDERED_ACCESS`),
-/// `0x14` (`DIRECT_QUEUE_UNORDERED_ACCESS`) and `0x1a` (`COMPUTE_QUEUE_UNORDERED_ACCESS`); the
-/// issue's wire text also names `0xc` / `0x12`, which are accepted here so a recording that labels
-/// the queue form that way still transitions to `GENERAL` (harmless for a colour target, which is
-/// never in a video/queue-common layout).
+/// `SHADER_READ_ONLY_OPTIMAL`. The Windows SDK defines `3` (`UNORDERED_ACCESS`), `20` (`0x14`,
+/// `DIRECT_QUEUE_UNORDERED_ACCESS`), and `26` (`0x1a`, `COMPUTE_QUEUE_UNORDERED_ACCESS`).
+/// `18` (`0x12`, `DIRECT_QUEUE_COMMON`) and `12` (`0xc`, `VIDEO_DECODE_READ`) must map to
+/// canonical resting layout, never UAV.
 #[inline]
 pub(crate) fn is_d3d_uav_layout(l: u32) -> bool {
-    matches!(l, 3 | 12 | 18 | 20 | 26)
+    matches!(l, 3 | 20 | 26)
 }
 
 /// Decodes one `D3D12_BARRIER_SUBRESOURCE_RANGE`
@@ -921,6 +925,10 @@ mod tests {
         let uav_rt = mk_desc(10, 1 | 4);
         let rgba_typeless_rt = mk_desc(27, 1);
         let depth = mk_desc(40, 2);
+        let simultaneous_rt = mk_desc(10, 1 | 4 | 0x20);
+        let mut texback_rt = mk_desc(10, 1 | 4);
+        texback_rt.width = 256;
+        texback_rt.height = 256;
         for desc in [&hdr_rt, &uav_rt] {
             assert_eq!(
                 eligible_with_mode(3, desc, false, rt_props),
@@ -932,14 +940,18 @@ mod tests {
         assert!(!eligible_with_mode(3, &rgba_typeless_rt, false, rt_props));
         assert!(!eligible_with_mode(3, &depth, true, rt_props));
         assert!(!eligible_with_mode(3, &hdr_rt, false, vk::FormatFeatureFlags::SAMPLED_IMAGE));
+        for mode in [1, 2, 3] {
+            assert!(!eligible_with_mode(mode, &simultaneous_rt, false, rt_props));
+            assert!(!eligible_with_mode(mode, &texback_rt, false, rt_props));
+        }
     }
 
     #[test]
     fn d3d_uav_layouts_are_the_unordered_access_aliases() {
-        for uav in [3, 12, 18, 20, 26] {
+        for uav in [3, 20, 26] {
             assert!(is_d3d_uav_layout(uav), "layout {uav} is UNORDERED_ACCESS");
         }
-        for other in [0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 31, u32::MAX] {
+        for other in [0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 18, 19, 21, 24, 27, 31, u32::MAX] {
             assert!(!is_d3d_uav_layout(other), "layout {other} is not UNORDERED_ACCESS");
         }
     }
