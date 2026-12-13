@@ -147,6 +147,12 @@ impl Backend for VulkanBackend {
     }
     fn barrier(&mut self, b: &[frame::d3d::ResBarrier]) {
         let skip_rr = crate::sync::skip_rr_enabled();
+        // INVARIANT (#313): Phase 3 has no permanent UAV demotion, so the D3D12 barrier itself has
+        // to move an `opt_layout` image between the canonical `SHADER_READ_ONLY_OPTIMAL` and
+        // `GENERAL`. Emitted here, at the title's own barrier point, before the epoch bookkeeping.
+        if crate::optlayout::mode() == 3 {
+            self.opt_layout_legacy_transitions(b);
+        }
         let needed = b.iter().any(|&x| crate::sync::res_barrier_needed(x, skip_rr));
         self.sync.sync_stats.title_barriers += 1;
         if self.marks_on {
@@ -160,6 +166,11 @@ impl Backend for VulkanBackend {
         }
     }
     fn barrier_groups(&mut self, g: &[frame::d3d::BarrierGroup]) {
+        // INVARIANT (#313): Phase 3's stateless `SHADER_READ_ONLY_OPTIMAL <-> GENERAL` transitions
+        // for decoded D3D12 Enhanced Barrier texture records; see `opt_layout_group_transitions`.
+        if crate::optlayout::mode() == 3 {
+            self.opt_layout_group_transitions(g);
+        }
         if self.marks_on {
             self.prof_tags.census.barrier_groups += 1;
             self.prof_tags.record_barrier_groups(g);
@@ -839,6 +850,120 @@ impl Backend for VulkanBackend {
 }
 
 impl VulkanBackend {
+    /// Emits `mode == 3` stateless layout transitions for a decoded D3D12 Enhanced Barrier batch.
+    ///
+    /// INVARIANT (#313): only resources in `res.opt_images` (created `opt_layout` under mode 3) are
+    /// transitioned, and only when the barrier's `layout` pair crosses `UNORDERED_ACCESS`
+    /// (`optlayout::uav_transition`). Everything else keeps the canonical
+    /// `SHADER_READ_ONLY_OPTIMAL`, so an image is never permanently demoted.
+    pub(crate) fn opt_layout_group_transitions(&mut self, groups: &[frame::d3d::BarrierGroup]) {
+        use frame::d3d::GroupBarrier;
+        if self.res.opt_images.is_empty() {
+            return;
+        }
+        for g in groups {
+            for b in &g.barriers {
+                let GroupBarrier::Texture { resource, layout, subresources, .. } = *b else { continue };
+                let Some(opt) = self.res.opt_images.get(&resource).copied() else { continue };
+                let Some(transition) = crate::optlayout::uav_transition(layout[0], layout[1]) else { continue };
+                let range = crate::optlayout::d3d_subresource_range(&subresources, opt.mips, opt.layers);
+                self.emit_opt_transition(opt.image, range, transition);
+            }
+        }
+    }
+
+    /// Emits `mode == 3` stateless transitions parsed from a raw `BarrierGroupsFull` payload.
+    ///
+    /// INVARIANT (#313): the live serial replay's fast path never decodes a `Vec<BarrierGroup>`
+    /// when gpuprof census marks are off, so it calls this through
+    /// `CmdSink::barrier_groups_transitions`; the marks-on path goes through
+    /// [`Self::opt_layout_group_transitions`] instead. Both emit identical transitions.
+    pub(crate) fn opt_layout_raw_transitions(&mut self, args: &[u8]) {
+        if crate::optlayout::mode() != 3 || self.res.opt_images.is_empty() {
+            return;
+        }
+        let opt_images = &self.res.opt_images;
+        let mut hits: Vec<(vk::Image, vk::ImageSubresourceRange, crate::optlayout::UavTransition)> = Vec::new();
+        crate::optlayout::for_each_raw_texture_barrier(args, |resource, before, after, sub| {
+            let Some(opt) = opt_images.get(&resource).copied() else { return };
+            let Some(transition) = crate::optlayout::uav_transition(before, after) else { return };
+            hits.push((opt.image, crate::optlayout::d3d_subresource_range(sub, opt.mips, opt.layers), transition));
+        });
+        for (image, range, transition) in hits {
+            self.emit_opt_transition(image, range, transition);
+        }
+    }
+
+    /// Emits `mode == 3` stateless transitions for legacy `ResBarrier::Transition` UAV state changes.
+    ///
+    /// INVARIANT (#313): `flags & 1` is `BEGIN_ONLY` (the `END_ONLY` half carries the state change),
+    /// so only the non-`BEGIN_ONLY` barrier transitions. `UNORDERED_ACCESS = 0x8`; a legacy
+    /// subresource index is encoded as `[index, 0, 0, 0, 0, 0]` and decoded by
+    /// `optlayout::d3d_subresource_range`.
+    pub(crate) fn opt_layout_legacy_transitions(&mut self, barriers: &[frame::d3d::ResBarrier]) {
+        use frame::d3d::ResBarrier;
+        if self.res.opt_images.is_empty() {
+            return;
+        }
+        for &b in barriers {
+            let ResBarrier::Transition { resource, subresource, before, after, flags } = b else { continue };
+            if flags & 1 != 0 {
+                continue;
+            }
+            let Some(opt) = self.res.opt_images.get(&resource).copied() else { continue };
+            let Some(transition) = crate::optlayout::legacy_uav_transition(before, after) else { continue };
+            let range = crate::optlayout::d3d_subresource_range(&[subresource, 0, 0, 0, 0, 0], opt.mips, opt.layers);
+            self.emit_opt_transition(opt.image, range, transition);
+        }
+    }
+
+    /// Records one `mode == 3` image transition on the current list buffer (after `end_pass`) or,
+    /// with no open command buffer, on the setup stream ahead of any Execute, and counts it.
+    pub(crate) fn emit_opt_transition(
+        &mut self,
+        image: vk::Image,
+        range: vk::ImageSubresourceRange,
+        transition: crate::optlayout::UavTransition,
+    ) {
+        match self.sync.cb {
+            Some(cb) => {
+                // INVARIANT (#313): never record an image barrier inside an open dynamic render
+                // pass. `end_pass` returns bound `opt_layout` targets to
+                // `SHADER_READ_ONLY_OPTIMAL`, exactly the `old_layout` of a UAV entry.
+                self.end_pass(cb);
+                let bar = crate::optlayout::transition_barrier(image, range, transition);
+                unsafe {
+                    let dep = vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&bar));
+                    self.vk.cmd_pipeline_barrier2(cb, &dep);
+                }
+            }
+            None => {
+                // INVARIANT (#313): the transition is queued on the setup stream here, so flush any
+                // earlier `UNDEFINED -> SHADER_READ_ONLY_OPTIMAL` setup transition for the same image
+                // first (as `optdemote.rs` does); otherwise the setup buffer could record the new
+                // layout before the image's initial one.
+                if let Err(e) = self.flush_pending_img_barriers() {
+                    self.note("opt_layout barrier: pending image setup flush failed", || e);
+                }
+                let _ = self.record_setup(crate::gpuprof::SETUP_OTHER, |d, cb| unsafe {
+                    let bar = crate::optlayout::transition_barrier(image, range, transition);
+                    let dep = vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&bar));
+                    d.dev.cmd_pipeline_barrier2(cb, &dep);
+                });
+            }
+        }
+        use std::sync::atomic::Ordering::Relaxed;
+        match transition {
+            crate::optlayout::UavTransition::Enter { .. } => {
+                crate::optlayout::OPT_UAV_ENTER.fetch_add(1, Relaxed);
+            }
+            crate::optlayout::UavTransition::Exit => {
+                crate::optlayout::OPT_UAV_EXIT.fetch_add(1, Relaxed);
+            }
+            crate::optlayout::UavTransition::Discard => {}
+        }
+    }
+
     /// Applies a pre-classified D3D12 Enhanced Barrier batch requirement on the live replay
     /// path, eliding pure read-to-read / `SYNC_NONE` batches and narrowing WAR-only batches to
     /// an execution-only barrier unless `VKB_SYNC=title-all` is set (#227).

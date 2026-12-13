@@ -117,6 +117,70 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
         self.out.sync.narrow_barriers += 1;
     }
 
+    /// Records one `mode == 3` stateless layout transition on the current tape (`#313`).
+    ///
+    /// INVARIANT (#313): the open dynamic render pass is ended first so its `end_pass` barriers
+    /// return every bound `opt_layout` target to `SHADER_READ_ONLY_OPTIMAL`, which is exactly the
+    /// `old_layout` a UAV entry expects. `img_barriers2` is the same tape op the serial path
+    /// records, so both replays emit identical `VkImageMemoryBarrier2`s.
+    fn emit_opt_transition(
+        &mut self,
+        image: vk::Image,
+        range: vk::ImageSubresourceRange,
+        transition: crate::optlayout::UavTransition,
+    ) {
+        self.end_pass();
+        let bar = crate::optlayout::transition_barrier(image, range, transition);
+        self.cur_tape().img_barriers2(std::slice::from_ref(&bar));
+        use std::sync::atomic::Ordering::Relaxed;
+        match transition {
+            crate::optlayout::UavTransition::Enter { .. } => {
+                crate::optlayout::OPT_UAV_ENTER.fetch_add(1, Relaxed);
+            }
+            crate::optlayout::UavTransition::Exit => {
+                crate::optlayout::OPT_UAV_EXIT.fetch_add(1, Relaxed);
+            }
+            crate::optlayout::UavTransition::Discard => {}
+        }
+        self.out.dirty = true;
+    }
+
+    /// `mode == 3` (`#313`): stateless transitions for a decoded legacy `ResBarrier` batch.
+    fn opt_legacy_transitions(&mut self, barriers: &[ResBarrier]) {
+        let opt_images = self.snap.opt_images;
+        if opt_images.is_empty() {
+            return;
+        }
+        for &b in barriers {
+            let ResBarrier::Transition { resource, subresource, before, after, flags } = b else { continue };
+            // BEGIN_ONLY carries no state change of its own; END_ONLY does.
+            if flags & 1 != 0 {
+                continue;
+            }
+            let Some(opt) = opt_images.get(&resource).copied() else { continue };
+            let Some(transition) = crate::optlayout::legacy_uav_transition(before, after) else { continue };
+            let range = crate::optlayout::d3d_subresource_range(&[subresource, 0, 0, 0, 0, 0], opt.mips, opt.layers);
+            self.emit_opt_transition(opt.image, range, transition);
+        }
+    }
+
+    /// `mode == 3` (`#313`): stateless transitions parsed from a raw `BarrierGroupsFull` payload.
+    ///
+    /// Parsed with the same zero-allocation wire reader `sync::classify_ebarrier_groups_raw` uses
+    /// (`optlayout::for_each_raw_texture_barrier`), so the worker never decodes a `Vec<BarrierGroup>`.
+    fn opt_raw_transitions(&mut self, args: &[u8]) {
+        if self.snap.opt_images.is_empty() {
+            return;
+        }
+        let opt_images = self.snap.opt_images;
+        crate::optlayout::for_each_raw_texture_barrier(args, |resource, before, after, sub| {
+            let Some(opt) = opt_images.get(&resource).copied() else { return };
+            let Some(transition) = crate::optlayout::uav_transition(before, after) else { return };
+            let range = crate::optlayout::d3d_subresource_range(sub, opt.mips, opt.layers);
+            self.emit_opt_transition(opt.image, range, transition);
+        });
+    }
+
     fn barrier_since(&mut self) {
         let (b, is_narrow) = self.carry.pending.step_all(&mut self.carry.since);
         if is_narrow {
@@ -898,6 +962,11 @@ impl super::super::cmdstream::FastCmdVisitor for WorkerVisitor<'_, '_, '_> {
     #[inline]
     fn barrier(&mut self, barriers: &[ResBarrier]) {
         self.w.out.sync.title_barriers += 1;
+        // INVARIANT (#313): mode 3 has no permanent demotion; the tape must carry the same
+        // `SHADER_READ_ONLY_OPTIMAL <-> GENERAL` transitions the serial replay would emit.
+        if crate::optlayout::mode() == 3 {
+            self.w.opt_legacy_transitions(barriers);
+        }
         if barriers.iter().any(|&x| crate::sync::res_barrier_needed(x, self.w.snap.skip_rr)) {
             self.w.need_barrier = true;
             self.w.war_barrier = None;
@@ -917,6 +986,10 @@ impl super::super::cmdstream::FastCmdVisitor for WorkerVisitor<'_, '_, '_> {
         // INVARIANT (#227): Classify raw wire groups with zero heap allocation identically
         // to `cmdstream.rs::barrier_groups_full` + `liststage.rs`.
         self.w.out.sync.title_barriers += 1;
+        // INVARIANT (#313): mode 3's stateless UAV transitions, parsed from the same raw payload.
+        if crate::optlayout::mode() == 3 {
+            self.w.opt_raw_transitions(args);
+        }
         if !self.w.snap.skip_rr {
             self.w.need_barrier = true;
             self.w.war_barrier = None;
@@ -1163,6 +1236,7 @@ mod tests {
                 HashMap::default(),
                 HashMap::default(),
                 HashMap::default(),
+                HashMap::default(),
             );
             let va = crate::slotcache::Paged::default();
             let snap = BackendSnap {
@@ -1172,6 +1246,7 @@ mod tests {
                 signatures: &built_empty.3,
                 buffers: &built_empty.4,
                 images: &built_empty.5,
+                opt_images: &built_empty.6,
                 tm: None,
                 srv_shadow: None,
                 view_addr: &va,
@@ -1261,6 +1336,7 @@ mod tests {
             HashMap::default(),
             HashMap::default(),
             HashMap::default(),
+            HashMap::default(),
         );
         let va = crate::slotcache::Paged::default();
         let snap = BackendSnap {
@@ -1270,6 +1346,7 @@ mod tests {
             signatures: &built_empty.3,
             buffers: &built_empty.4,
             images: &built_empty.5,
+            opt_images: &built_empty.6,
             tm: None,
             srv_shadow: None,
             view_addr: &va,
@@ -1386,6 +1463,7 @@ mod tests {
             HashMap::default(),
             HashMap::default(),
             HashMap::default(),
+            HashMap::default(),
         );
         let mut ring = vec![0u8; 2 * SCRATCH_SLOTS as usize * 32];
         let va = crate::slotcache::Paged::default();
@@ -1396,6 +1474,7 @@ mod tests {
             signatures: &built_empty.3,
             buffers: &built_empty.4,
             images: &built_empty.5,
+            opt_images: &built_empty.6,
             tm: None,
             srv_shadow: None,
             view_addr: &va,
@@ -1513,6 +1592,7 @@ mod tests {
             HashMap::default(),
             HashMap::default(),
             HashMap::default(),
+            HashMap::default(),
         );
         let va = crate::slotcache::Paged::default();
         let snap = BackendSnap {
@@ -1522,6 +1602,7 @@ mod tests {
             signatures: &built_empty.3,
             buffers: &built_empty.4,
             images: &built_empty.5,
+            opt_images: &built_empty.6,
             tm: None,
             srv_shadow: None,
             view_addr: &va,

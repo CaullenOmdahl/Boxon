@@ -122,7 +122,7 @@ impl crate::VulkanBackend {
         // The value as vkd3d-proton converts it for the view's format.
         let c = color_value(view_fmt, color);
         if let Some(r) = sub.as_ref().ok().and_then(|s| clip(rects, s.5))
-            && self.clear_rects(cb, &t, vk::ImageAspectFlags::COLOR, vk::ClearValue { color: c }, &r, false) {
+            && self.clear_rects(cb, &t, vk::ImageAspectFlags::COLOR, vk::ClearValue { color: c }, &r, false, false) {
                 self.sync.dirty = true;
                 self.sync_op(|| format!("clear rtv rects {:#x}", t.resource));
                 return;
@@ -169,7 +169,7 @@ impl crate::VulkanBackend {
         let (mip, layer, layers) = sub.as_ref().map_or((0, 0, 1), |&(_, _, m, l, n, ..)| (m, l, n));
         let c = vk::ClearDepthStencilValue { depth, stencil: u32::from(stencil) };
         if let Some(r) = sub.as_ref().ok().and_then(|s| clip(rects, s.5))
-            && self.clear_rects(cb, &t, aspect, vk::ClearValue { depth_stencil: c }, &r, stencil_fmt) {
+            && self.clear_rects(cb, &t, aspect, vk::ClearValue { depth_stencil: c }, &r, stencil_fmt, false) {
                 self.sync.dirty = true;
                 self.sync_op(|| format!("clear dsv rects {:#x}", t.resource));
                 return;
@@ -183,7 +183,13 @@ impl crate::VulkanBackend {
     /// Clears `rects` of target `t` (its view's subresource, every layer of it) with
     /// vkCmdClearAttachments in a render pass of its own, as vkd3d-proton's clears of part of an
     /// image (`d3d12_command_list_clear_attachment_inline`, command.c:3606). Whether it could.
-    pub(crate) fn clear_rects(&mut self, cb: vk::CommandBuffer, t: &frame::backend::TargetRef, aspect: vk::ImageAspectFlags, value: vk::ClearValue, rects: &[vk::Rect2D], stencil_too: bool) -> bool {
+    ///
+    /// `in_uav_layout` says the caller already put the image in `VK_IMAGE_LAYOUT_GENERAL` (a
+    /// `ClearUnorderedAccessView*` under `VKB_OPT_LAYOUT=3`, `#313`): the pass then renders in
+    /// `GENERAL` with no `SHADER_READ_ONLY_OPTIMAL` transition, leaving the image in the UAV layout
+    /// for the title's following barrier.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn clear_rects(&mut self, cb: vk::CommandBuffer, t: &frame::backend::TargetRef, aspect: vk::ImageAspectFlags, value: vk::ClearValue, rects: &[vk::Rect2D], stencil_too: bool, in_uav_layout: bool) -> bool {
         let (view, ext, layers) = match self.attach_view(t) {
             Ok(v) => v,
             Err(e) => {
@@ -198,8 +204,7 @@ impl crate::VulkanBackend {
         self.note("clear rects: part of a target cleared (vkCmdClearAttachments)", || format!("{:#x} {} rects, first {:?}, extent {}x{}", t.resource, rects.len(), rects[0], ext.width, ext.height));
         let layers = if layers == u32::MAX { 1 } else { layers.max(1) };
         self.end_pass(cb);
-        let opt_img = aspect
-            .contains(vk::ImageAspectFlags::COLOR)
+        let opt_img = (aspect.contains(vk::ImageAspectFlags::COLOR) && !in_uav_layout)
             .then(|| self.res.images.get(&t.resource).filter(|i| i.opt_layout).map(|i| i.image))
             .flatten();
         let att = vk::RenderingAttachmentInfo::default()

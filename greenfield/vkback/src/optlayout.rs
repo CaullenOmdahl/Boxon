@@ -1,8 +1,8 @@
-//! Optimal Vulkan image layouts and format-list narrowing for RADV DCC (#313, obligation O75).
+//! Optimal Vulkan image layouts and format-list narrowing for RADV DCC (#313, obligation O79).
 //!
 //! On RADV NAVI21 (which does not expose `VK_KHR_unified_image_layouts`), leaving color render
 //! targets in `VK_IMAGE_LAYOUT_GENERAL` disables DCC across the entire frame. When opted in via
-//! `VKB_OPT_LAYOUT=1|2` (default `0` / unset keeps `VK_IMAGE_LAYOUT_GENERAL` everywhere, 100%
+//! `VKB_OPT_LAYOUT=1|2|3` (default `0` / unset keeps `VK_IMAGE_LAYOUT_GENERAL` everywhere, 100%
 //! bit-identical to `main`), eligible color render targets use a **canonical resting
 //! layout** of `VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL`:
 //!
@@ -10,6 +10,12 @@
 //! - `2` (Phase 2): also `ALLOW_RENDER_TARGET | ALLOW_UNORDERED_ACCESS` targets (optimistic); the
 //!   first real image UAV bind or UAV clear demotes that image one-way to
 //!   `VK_IMAGE_LAYOUT_GENERAL` (`optdemote.rs`). Images that never bind a UAV view stay optimal.
+//! - `3` (Phase 3): identical eligibility to mode 2 with **no permanent demotion**. A target that
+//!   both renders and carries a UAV view keeps its optimal resting layout; every D3D12 barrier whose
+//!   layout pair crosses `UNORDERED_ACCESS` emits a stateless
+//!   `SHADER_READ_ONLY_OPTIMAL <-> GENERAL` `VkImageMemoryBarrier2` at that point in the command
+//!   stream, on the serial replay (`backend_ops.rs`) and on parallel worker tapes
+//!   (`live/execworker.rs`) alike, keyed by the `res_id` map in `ResidencyState::opt_images`.
 //!
 //! - Every `opt_layout == true` image rests in `SHADER_READ_ONLY_OPTIMAL` between operations,
 //!   across command lists, across parallel `execpar`/`execworker` tapes, and at `present`.
@@ -48,18 +54,29 @@ const OPT_REST_ACCESS: vk::AccessFlags2 = vk::AccessFlags2::from_raw(
 );
 
 /// Returns the `VKB_OPT_LAYOUT` mode: `0` (default; `VK_IMAGE_LAYOUT_GENERAL` everywhere), `1`
-/// (Phase 1: eligible non-UAV color render targets only) or `2` (Phase 2: optimistic
-/// `ALLOW_RENDER_TARGET | ALLOW_UNORDERED_ACCESS` targets with lazy one-way demotion). Parsed once;
-/// any other value is `0`.
+/// (Phase 1: eligible non-UAV color render targets only), `2` (Phase 2: optimistic
+/// `ALLOW_RENDER_TARGET | ALLOW_UNORDERED_ACCESS` targets with lazy one-way demotion) or `3`
+/// (Phase 3: the same eligibility and format lists with **stateless D3D12 barrier transitions**
+/// instead of permanent demotion). Parsed once; any other value is `0`.
 #[inline]
 pub(crate) fn mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match crate::envc!("VKB_OPT_LAYOUT") {
-        Ok("2") => 2,
-        Ok("1") => 1,
-        _ => 0,
-    })
+    *MODE.get_or_init(|| parse_mode(crate::envc!("VKB_OPT_LAYOUT").ok()))
 }
+
+/// Pure `VKB_OPT_LAYOUT` value parser used by [`mode`] (unit tested without touching the process
+/// environment): `"1"`, `"2"` and `"3"` select their phase; unset, empty and every other value is
+/// `0` (the bit-identical `VK_IMAGE_LAYOUT_GENERAL` path).
+#[inline]
+pub(crate) fn parse_mode(value: Option<&str>) -> u8 {
+    match value {
+        Some("3") => 3,
+        Some("2") => 2,
+        Some("1") => 1,
+        _ => 0,
+    }
+}
+
 
 /// Returns `true` for DXGI `_TYPELESS` formats whose entire DXGI format family contains only an
 /// `_UNORM` and `_UNORM_SRGB` pair (`DXGI_FORMAT_B8G8R8A8_TYPELESS` = 90,
@@ -72,8 +89,8 @@ pub(crate) const fn is_srgb_pair_typeless_dxgi(dxgi_fmt: u32) -> bool {
 
 /// Returns `true` when a color render target is eligible for optimal layouts under `mode`.
 ///
-/// INVARIANT (#313): `mode == 0` is never eligible. Mode 1 keeps Phase 1's `!allow_uav` gate; mode 2
-/// is optimistic and admits `desc.flags & 4 != 0` too. Both require a non-depth,
+/// INVARIANT (#313): `mode == 0` is never eligible. Mode 1 keeps Phase 1's `!allow_uav` gate; modes
+/// 2 and 3 are optimistic and admit `desc.flags & 4 != 0` too. All require a non-depth,
 /// `ALLOW_RENDER_TARGET` (`desc.flags & 1 != 0`) color image with `COLOR_ATTACHMENT` format support
 /// and either a non-typeless DXGI format or an sRGB/UNORM-only typeless format (`90 | 92`).
 /// Depth, non-RT, and general typeless images must stay in `VK_IMAGE_LAYOUT_GENERAL`.
@@ -95,7 +112,21 @@ pub(crate) fn eligible_with_mode(
         && (!fmt::is_typeless_dxgi(desc.format) || is_srgb_pair_typeless_dxgi(desc.format))
 }
 
-/// One-way, idempotent demotion of an image's `opt_layout` flag (`true -> false`).
+/// One active `mode == 3` optimal-layout resource, keyed by its D3D12 resource id in
+/// `ResidencyState::opt_images` and snapshotted into `BackendSnap::opt_images` for the parallel
+/// workers (#313).
+///
+/// INVARIANT (#313): `image`, `mips` and `layers` are exactly the `VkImage`'s creation geometry, so
+/// [`d3d_subresource_range`] can decode a legacy single-subresource index without touching the
+/// backend's image map on a worker thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OptImg {
+    pub(crate) image: vk::Image,
+    pub(crate) mips: u32,
+    pub(crate) layers: u32,
+}
+
+/// One-way, idempotent demotion of an image's `opt_layout` flag (`true -> false`, mode 2 only).
 ///
 /// Returns `true` only on the call that actually flipped it, so `VulkanBackend` records the
 /// `SHADER_READ_ONLY_OPTIMAL -> GENERAL` transition and rebuilds descriptors exactly once.
@@ -159,6 +190,234 @@ pub(crate) fn whole_color_range() -> vk::ImageSubresourceRange {
         .aspect_mask(vk::ImageAspectFlags::COLOR)
         .level_count(vk::REMAINING_MIP_LEVELS)
         .layer_count(vk::REMAINING_ARRAY_LAYERS)
+}
+
+/// Returns `true` for the D3D12 barrier layouts that mean `UNORDERED_ACCESS`.
+///
+/// INVARIANT (#313): mode 3 maps only `D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS` and its per-queue
+/// aliases to `VK_IMAGE_LAYOUT_GENERAL`; every other layout maps to the canonical
+/// `SHADER_READ_ONLY_OPTIMAL`. The Windows SDK spells the aliases `3` (`UNORDERED_ACCESS`),
+/// `0x14` (`DIRECT_QUEUE_UNORDERED_ACCESS`) and `0x1a` (`COMPUTE_QUEUE_UNORDERED_ACCESS`); the
+/// issue's wire text also names `0xc` / `0x12`, which are accepted here so a recording that labels
+/// the queue form that way still transitions to `GENERAL` (harmless for a colour target, which is
+/// never in a video/queue-common layout).
+#[inline]
+pub(crate) fn is_d3d_uav_layout(l: u32) -> bool {
+    matches!(l, 3 | 12 | 18 | 20 | 26)
+}
+
+/// Decodes one `D3D12_BARRIER_SUBRESOURCE_RANGE`
+/// (`[IndexOrFirstMipLevel, NumMipLevels, FirstArraySlice, NumArraySlices, FirstPlane, NumPlanes]`)
+/// into a colour `VkImageSubresourceRange` for `opt_layout` transitions (#313).
+///
+/// INVARIANT (#313): `sub[1] == 0` is the legacy single-subresource form, where `sub[0]` is
+/// `MipSlice + ArraySlice * MipLevels` (`u32::MAX` = all subresources). Otherwise `sub[0]`/`sub[2]`
+/// are the first mip/array slice and `sub[1]`/`sub[3]` their counts (`u32::MAX` = `REMAINING_*`).
+/// Depth is never `opt_layout`, so every range uses the colour aspect. The result is clamped only
+/// through `mips.max(1)`/`layers.max(1)`: it is a Vulkan range, not a title-memory lookup.
+#[inline]
+pub(crate) fn d3d_subresource_range(
+    sub: &[u32; 6],
+    img_mips: u32,
+    img_layers: u32,
+) -> vk::ImageSubresourceRange {
+    let mips = img_mips.max(1);
+    let layers = img_layers.max(1);
+    let (base_mip, level_count, base_layer, layer_count) = if sub[1] == 0 {
+        if sub[0] == u32::MAX {
+            (0, vk::REMAINING_MIP_LEVELS, 0, vk::REMAINING_ARRAY_LAYERS)
+        } else {
+            // Legacy `D3D12CalcSubresource`: array slice = index / mips, mip = index % mips.
+            let mip = sub[0] % mips;
+            let layer = (sub[0] / mips) % layers;
+            (mip, 1, layer, 1)
+        }
+    } else {
+        let level_count = if sub[1] == u32::MAX { vk::REMAINING_MIP_LEVELS } else { sub[1] };
+        let layer_count = if sub[3] == u32::MAX { vk::REMAINING_ARRAY_LAYERS } else { sub[3] };
+        (sub[0], level_count, sub[2], layer_count)
+    };
+    vk::ImageSubresourceRange::default()
+        .aspect_mask(vk::ImageAspectFlags::COLOR)
+        .base_mip_level(base_mip)
+        .level_count(level_count)
+        .base_array_layer(base_layer)
+        .layer_count(layer_count)
+}
+
+/// One stateless `mode == 3` UAV layout transition derived from a D3D12 barrier's layout/state pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UavTransition {
+    /// `SHADER_READ_ONLY_OPTIMAL -> GENERAL` (or `UNDEFINED -> GENERAL` after a discard).
+    Enter { from_undefined: bool },
+    /// `GENERAL -> SHADER_READ_ONLY_OPTIMAL`.
+    Exit,
+    /// `UNDEFINED -> SHADER_READ_ONLY_OPTIMAL` (canonical restore after a discard).
+    Discard,
+}
+
+/// Decides the stateless mode 3 transition for one D3D12 Enhanced Barrier `layout: [before, after]`.
+///
+/// INVARIANT (#313): mode 3 never demotes an image permanently, so its Vulkan layout is a pure
+/// function of the D3D12 layout pair: `UNORDERED_ACCESS` is `GENERAL`, every other layout is the
+/// canonical `SHADER_READ_ONLY_OPTIMAL`, and `UNDEFINED` discards. Pairs that stay on the same side
+/// (including `UNORDERED_ACCESS -> UNORDERED_ACCESS`) need no Vulkan transition.
+#[inline]
+pub(crate) fn uav_transition(before: u32, after: u32) -> Option<UavTransition> {
+    let was_uav = is_d3d_uav_layout(before);
+    let is_uav = is_d3d_uav_layout(after);
+    match (before == u32::MAX, was_uav, is_uav) {
+        (true, _, true) => Some(UavTransition::Enter { from_undefined: true }),
+        (true, _, false) => Some(UavTransition::Discard),
+        (false, false, true) => Some(UavTransition::Enter { from_undefined: false }),
+        (false, true, false) => Some(UavTransition::Exit),
+        _ => None,
+    }
+}
+
+/// Decides the stateless mode 3 transition for one legacy `ResBarrier` state pair
+/// (`D3D12_RESOURCE_STATE_UNORDERED_ACCESS = 0x8`); all other states read the image and map to the
+/// canonical `SHADER_READ_ONLY_OPTIMAL`.
+#[inline]
+pub(crate) fn legacy_uav_transition(before: u32, after: u32) -> Option<UavTransition> {
+    match (before & 0x8 != 0, after & 0x8 != 0) {
+        (false, true) => Some(UavTransition::Enter { from_undefined: false }),
+        (true, false) => Some(UavTransition::Exit),
+        _ => None,
+    }
+}
+
+/// `SHADER_READ_ONLY_OPTIMAL -> GENERAL` (or `UNDEFINED -> GENERAL`) for a D3D12 UAV entry.
+///
+/// INVARIANT (#313): `ALL_COMMANDS` with `MEMORY_READ | MEMORY_WRITE` on both sides makes the
+/// transition conservative and totally ordered with every earlier and later command, independent of
+/// the epoch barrier that the same D3D12 barrier request already schedules.
+#[inline]
+pub(crate) fn uav_enter_barrier(
+    image: vk::Image,
+    range: vk::ImageSubresourceRange,
+    from_undefined: bool,
+) -> vk::ImageMemoryBarrier2<'static> {
+    vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(if from_undefined {
+            vk::PipelineStageFlags2::TOP_OF_PIPE
+        } else {
+            vk::PipelineStageFlags2::ALL_COMMANDS
+        })
+        .src_access_mask(if from_undefined {
+            vk::AccessFlags2::empty()
+        } else {
+            vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE
+        })
+        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+        .old_layout(if from_undefined {
+            vk::ImageLayout::UNDEFINED
+        } else {
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+        })
+        .new_layout(vk::ImageLayout::GENERAL)
+        .image(image)
+        .subresource_range(range)
+}
+
+/// `GENERAL -> SHADER_READ_ONLY_OPTIMAL` for a D3D12 UAV exit (`#313` mode 3).
+#[inline]
+pub(crate) fn uav_exit_barrier(
+    image: vk::Image,
+    range: vk::ImageSubresourceRange,
+) -> vk::ImageMemoryBarrier2<'static> {
+    vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .src_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+        .old_layout(vk::ImageLayout::GENERAL)
+        .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        .image(image)
+        .subresource_range(range)
+}
+
+/// `UNDEFINED -> SHADER_READ_ONLY_OPTIMAL` after a D3D12 discard (`layout_before == UNDEFINED`).
+///
+/// INVARIANT (#313): `UNDEFINED` discards the image's contents, so the source stage is
+/// `TOP_OF_PIPE` with no source access (never `MEMORY_READ`, which would be a validation error);
+/// the canonical resting layout still has to be restored without a validation error.
+#[inline]
+pub(crate) fn uav_discard_barrier(
+    image: vk::Image,
+    range: vk::ImageSubresourceRange,
+) -> vk::ImageMemoryBarrier2<'static> {
+    vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
+        .src_access_mask(vk::AccessFlags2::empty())
+        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+        .old_layout(vk::ImageLayout::UNDEFINED)
+        .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        .image(image)
+        .subresource_range(range)
+}
+
+/// Builds the `VkImageMemoryBarrier2` for one stateless mode 3 [`UavTransition`].
+#[inline]
+pub(crate) fn transition_barrier(
+    image: vk::Image,
+    range: vk::ImageSubresourceRange,
+    transition: UavTransition,
+) -> vk::ImageMemoryBarrier2<'static> {
+    match transition {
+        UavTransition::Enter { from_undefined } => uav_enter_barrier(image, range, from_undefined),
+        UavTransition::Exit => uav_exit_barrier(image, range),
+        UavTransition::Discard => uav_discard_barrier(image, range),
+    }
+}
+
+/// Iterates the `D3D12_TEXTURE_BARRIER` records of a raw `BarrierGroupsFull` payload, yielding
+/// `(resource, layout_before, layout_after, subresources)` for each.
+///
+/// INVARIANT (#313): the parallel worker parses the raw wire bytes exactly like
+/// `sync::classify_ebarrier_groups_raw` (64-byte texture records: layouts at 16/20, resource at 24,
+/// the six-word subresource range at 32), so a mode 3 list tape emits the same UAV transitions the
+/// serial replay does without decoding into a `Vec<BarrierGroup>`.
+pub(crate) fn for_each_raw_texture_barrier(
+    args: &[u8],
+    mut f: impl FnMut(u64, u32, u32, &[u32; 6]),
+) {
+    let mut a = frame::rd::Rd::new(args);
+    let count = a.u32();
+    let groups = a.bytes().unwrap_or(&[]);
+    let n = (groups.len() / 16).min(count as usize);
+    for gi in 0..n {
+        let kind = frame::rd::u32_at(groups, gi * 16);
+        let b = a.bytes().unwrap_or(&[]);
+        if kind != 1 {
+            continue;
+        }
+        for chunk in b.as_chunks::<64>().0 {
+            let resource = frame::rd::u64_at(chunk, 24);
+            let before = frame::rd::u32_at(chunk, 16);
+            let after = frame::rd::u32_at(chunk, 20);
+            let mut sub = [0u32; 6];
+            for (i, s) in sub.iter_mut().enumerate() {
+                *s = frame::rd::u32_at(chunk, 32 + i * 4);
+            }
+            f(resource, before, after, &sub);
+        }
+    }
+}
+
+/// Mode 3 D3D12 UAV entry transitions emitted since the last telemetry line (`live/present.rs`
+/// reads and resets it).
+pub(crate) static OPT_UAV_ENTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Mode 3 D3D12 UAV exit transitions emitted since the last telemetry line.
+pub(crate) static OPT_UAV_EXIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Reads and resets both mode 3 transition counters (`live/present.rs`).
+#[inline]
+pub(crate) fn take_uav_transitions() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (OPT_UAV_ENTER.swap(0, Relaxed), OPT_UAV_EXIT.swap(0, Relaxed))
 }
 
 /// Initial `UNDEFINED -> resting_layout(opt_layout)` barrier for a newly created image.
@@ -641,5 +900,186 @@ mod tests {
         assert_eq!(self_copy.post_barriers().len(), 1);
         assert_eq!(self_copy.post_barriers()[0].old_layout, vk::ImageLayout::GENERAL);
         assert_eq!(self_copy.post_barriers()[0].new_layout, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+    }
+
+    #[test]
+    fn mode_parses_phase_three_and_eligibility_matches_phase_two() {
+        // Pure parser: 3 is Phase 3, and every other value keeps its previous meaning.
+        assert_eq!(parse_mode(Some("3")), 3);
+        assert_eq!(parse_mode(Some("2")), 2);
+        assert_eq!(parse_mode(Some("1")), 1);
+        assert_eq!(parse_mode(Some("0")), 0);
+        assert_eq!(parse_mode(None), 0);
+        assert_eq!(parse_mode(Some("")), 0);
+        assert_eq!(parse_mode(Some("4")), 0);
+        assert_eq!(parse_mode(Some("2 ")), 0);
+
+        // Mode 3 uses Phase 2's exact eligibility set (non-depth RT, UAV admitted, sRGB-pair
+        // typeless only, COLOR_ATTACHMENT feature required).
+        let rt_props = vk::FormatFeatureFlags::COLOR_ATTACHMENT;
+        let hdr_rt = mk_desc(10, 1);
+        let uav_rt = mk_desc(10, 1 | 4);
+        let rgba_typeless_rt = mk_desc(27, 1);
+        let depth = mk_desc(40, 2);
+        for desc in [&hdr_rt, &uav_rt] {
+            assert_eq!(
+                eligible_with_mode(3, desc, false, rt_props),
+                eligible_with_mode(2, desc, false, rt_props)
+            );
+        }
+        assert!(eligible_with_mode(3, &hdr_rt, false, rt_props));
+        assert!(eligible_with_mode(3, &uav_rt, false, rt_props));
+        assert!(!eligible_with_mode(3, &rgba_typeless_rt, false, rt_props));
+        assert!(!eligible_with_mode(3, &depth, true, rt_props));
+        assert!(!eligible_with_mode(3, &hdr_rt, false, vk::FormatFeatureFlags::SAMPLED_IMAGE));
+    }
+
+    #[test]
+    fn d3d_uav_layouts_are_the_unordered_access_aliases() {
+        for uav in [3, 12, 18, 20, 26] {
+            assert!(is_d3d_uav_layout(uav), "layout {uav} is UNORDERED_ACCESS");
+        }
+        for other in [0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 31, u32::MAX] {
+            assert!(!is_d3d_uav_layout(other), "layout {other} is not UNORDERED_ACCESS");
+        }
+    }
+
+    #[test]
+    fn d3d_subresource_range_decodes_legacy_and_enhanced_forms() {
+        // `vk::ImageSubresourceRange` has no `PartialEq`; compare its decoded fields instead.
+        let assert_range = |r: vk::ImageSubresourceRange, mip, levels, layer, layers| {
+            assert_eq!(
+                (
+                    r.aspect_mask,
+                    r.base_mip_level,
+                    r.level_count,
+                    r.base_array_layer,
+                    r.layer_count
+                ),
+                (vk::ImageAspectFlags::COLOR, mip, levels, layer, layers)
+            );
+        };
+
+        // Legacy single subresource: index = mip + array * mips (mips 4, layers 3).
+        assert_range(d3d_subresource_range(&[0, 0, 0, 0, 0, 0], 4, 3), 0, 1, 0, 1);
+        assert_range(d3d_subresource_range(&[5, 0, 0, 0, 0, 0], 4, 3), 1, 1, 1, 1);
+        // Legacy ALL_SUBRESOURCES.
+        assert_range(
+            d3d_subresource_range(&[u32::MAX, 0, 0, 0, 0, 0], 4, 3),
+            0, vk::REMAINING_MIP_LEVELS, 0, vk::REMAINING_ARRAY_LAYERS
+        );
+        // Degenerate creation geometry never divides by zero.
+        assert_range(d3d_subresource_range(&[7, 0, 0, 0, 0, 0], 0, 0), 0, 1, 0, 1);
+
+        // Enhanced form: first mip/level count/first layer/layer count.
+        assert_range(d3d_subresource_range(&[1, 2, 0, 3, 0, 1], 4, 3), 1, 2, 0, 3);
+        assert_range(
+            d3d_subresource_range(&[2, u32::MAX, 1, u32::MAX, 0, 1], 4, 3),
+            2, vk::REMAINING_MIP_LEVELS, 1, vk::REMAINING_ARRAY_LAYERS
+        );
+    }
+
+    #[test]
+    fn uav_transitions_are_stateless_and_cross_the_uav_layout_only() {
+        use UavTransition::*;
+        assert_eq!(uav_transition(2, 3), Some(Enter { from_undefined: false }));
+        assert_eq!(uav_transition(6, 20), Some(Enter { from_undefined: false }));
+        assert_eq!(uav_transition(3, 2), Some(Exit));
+        assert_eq!(uav_transition(26, 6), Some(Exit));
+        assert_eq!(uav_transition(u32::MAX, 2), Some(Discard));
+        assert_eq!(uav_transition(u32::MAX, 3), Some(Enter { from_undefined: true }));
+        assert_eq!(uav_transition(2, 6), None);
+        assert_eq!(uav_transition(3, 3), None);
+        assert_eq!(uav_transition(3, u32::MAX), Some(Exit));
+
+        // Legacy ResBarrier state bits: UNORDERED_ACCESS = 0x8.
+        assert_eq!(legacy_uav_transition(0x40, 0x8), Some(Enter { from_undefined: false }));
+        assert_eq!(legacy_uav_transition(0, 0x8), Some(Enter { from_undefined: false }));
+        assert_eq!(legacy_uav_transition(0x8, 0x40), Some(Exit));
+        assert_eq!(legacy_uav_transition(0x40, 0x80), None);
+        assert_eq!(legacy_uav_transition(0x8, 0x8), None);
+    }
+
+    #[test]
+    fn uav_barrier_builders_enter_exit_and_discard_cleanly() {
+        let img = vk::Image::from_raw(9);
+        let range = d3d_subresource_range(&[1, 2, 0, 1, 0, 0], 4, 3);
+
+        let enter = transition_barrier(img, range, UavTransition::Enter { from_undefined: false });
+        assert_eq!(enter.image, img);
+        assert_eq!(
+            (
+                enter.subresource_range.base_mip_level,
+                enter.subresource_range.level_count,
+                enter.subresource_range.base_array_layer,
+                enter.subresource_range.layer_count,
+            ),
+            (1, 2, 0, 1)
+        );
+        assert_eq!(enter.old_layout, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        assert_eq!(enter.new_layout, vk::ImageLayout::GENERAL);
+        assert_eq!(enter.src_stage_mask, vk::PipelineStageFlags2::ALL_COMMANDS);
+        assert_eq!(enter.dst_stage_mask, vk::PipelineStageFlags2::ALL_COMMANDS);
+        assert_eq!(enter.src_access_mask, vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE);
+        assert_eq!(enter.dst_access_mask, vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE);
+
+        let exit = transition_barrier(img, range, UavTransition::Exit);
+        assert_eq!(exit.old_layout, vk::ImageLayout::GENERAL);
+        assert_eq!(exit.new_layout, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        assert_eq!(exit.src_stage_mask, vk::PipelineStageFlags2::ALL_COMMANDS);
+
+        let discard = transition_barrier(img, range, UavTransition::Discard);
+        assert_eq!(discard.old_layout, vk::ImageLayout::UNDEFINED);
+        assert_eq!(discard.new_layout, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        assert_eq!(discard.src_stage_mask, vk::PipelineStageFlags2::TOP_OF_PIPE);
+        assert!(discard.src_access_mask.is_empty());
+
+        let fresh = transition_barrier(img, range, UavTransition::Enter { from_undefined: true });
+        assert_eq!(fresh.old_layout, vk::ImageLayout::UNDEFINED);
+        assert_eq!(fresh.new_layout, vk::ImageLayout::GENERAL);
+        assert_eq!(fresh.src_stage_mask, vk::PipelineStageFlags2::TOP_OF_PIPE);
+        assert!(fresh.src_access_mask.is_empty());
+    }
+
+    #[test]
+    fn raw_texture_barrier_scan_reads_layouts_resource_and_subresources() {
+        fn push_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+            out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(bytes);
+        }
+        let mut meta = Vec::new();
+        meta.extend_from_slice(&1u32.to_le_bytes()); // kind = texture group
+        meta.extend_from_slice(&1u32.to_le_bytes()); // one barrier
+        meta.extend_from_slice(&0u64.to_le_bytes());
+        let mut rec = [0u8; 64];
+        rec[16..20].copy_from_slice(&2u32.to_le_bytes()); // RENDER_TARGET
+        rec[20..24].copy_from_slice(&3u32.to_le_bytes()); // UNORDERED_ACCESS
+        rec[24..32].copy_from_slice(&0xabcd_u64.to_le_bytes());
+        for (i, s) in [2u32, 1, 0, 1, 0, 0].iter().enumerate() {
+            rec[32 + i * 4..36 + i * 4].copy_from_slice(&s.to_le_bytes());
+        }
+        let mut args = Vec::new();
+        args.extend_from_slice(&1u32.to_le_bytes()); // group count
+        push_bytes(&mut args, &meta);
+        push_bytes(&mut args, &rec);
+
+        let mut seen = None;
+        for_each_raw_texture_barrier(&args, |resource, before, after, sub| {
+            seen = Some((resource, before, after, *sub));
+        });
+        assert_eq!(seen, Some((0xabcd, 2, 3, [2, 1, 0, 1, 0, 0])));
+
+        // Non-texture groups are skipped.
+        let mut buffer_meta = Vec::new();
+        buffer_meta.extend_from_slice(&2u32.to_le_bytes());
+        buffer_meta.extend_from_slice(&1u32.to_le_bytes());
+        buffer_meta.extend_from_slice(&0u64.to_le_bytes());
+        let mut buffer_args = Vec::new();
+        buffer_args.extend_from_slice(&1u32.to_le_bytes());
+        push_bytes(&mut buffer_args, &buffer_meta);
+        push_bytes(&mut buffer_args, &[0u8; 40]);
+        let mut any = false;
+        for_each_raw_texture_barrier(&buffer_args, |_, _, _, _| any = true);
+        assert!(!any);
     }
 }

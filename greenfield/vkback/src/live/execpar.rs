@@ -262,6 +262,9 @@ struct BackendSnap<'a> {
     signatures: &'a HashMap<u64, IndirectKind>,
     buffers: &'a HashMap<u64, (u64, u64)>,
     images: &'a HashMap<u64, crate::Img>,
+    /// `mode == 3` (`#313` Phase 3): active optimal-layout resources for stateless D3D12 UAV barrier
+    /// transitions, keyed by resource id. Empty unless `optlayout::mode() == 3`.
+    opt_images: &'a HashMap<u64, crate::optlayout::OptImg>,
     tm: Option<&'a crate::tmem::TitleMemory>,
     /// Opt-in stable-SRV mirror (#312): copies into title memory also refresh its slices.
     srv_shadow: Option<&'a crate::srvshadow::SrvShadowCache>,

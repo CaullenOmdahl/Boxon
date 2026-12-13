@@ -1,4 +1,4 @@
-//! One-way lazy demotion of Phase 2 optimal-layout images to `VK_IMAGE_LAYOUT_GENERAL` (#313, O75).
+//! One-way lazy demotion of Phase 2 optimal-layout images to `VK_IMAGE_LAYOUT_GENERAL` (#313, O79).
 //!
 //! Under `VKB_OPT_LAYOUT=2` (`optlayout::mode()`), `ALLOW_RENDER_TARGET | ALLOW_UNORDERED_ACCESS`
 //! color render targets are created with the canonical `SHADER_READ_ONLY_OPTIMAL` resting layout so
@@ -20,10 +20,16 @@
 //!    those slots for a re-read (`uncache`/`retry_slots`), and bumps `tex_epoch` so `ViewBlobCache`
 //!    drops cached optimal blobs.
 //!
+//! INVARIANT (#313): demotion is **only** for `mode == 2`. Phase 3 (`mode == 3`) keeps every
+//! eligible image optimal for its whole life and emits stateless per-barrier
+//! `SHADER_READ_ONLY_OPTIMAL <-> GENERAL` transitions instead (`optlayout::uav_transition`,
+//! `backend_ops.rs`, `live/execworker.rs`), so this entry point is a no-op in mode 3 (and in modes
+//! 0/1, where no UAV-capable image is `opt_layout`).
+//!
 //! Ownership & Threading: `&mut VulkanBackend` on the single-threaded `vkback-live` renderer thread
 //! only (serial replay, slot reads, and `execpar` Stage 1). Never called from an `execworker`
 //! thread; workers only ever resolve views that already exist, so an image with a UAV view has
-//! already been demoted when they look at it.
+//! already been demoted when they look at it (mode 2).
 
 use crate::*;
 use ash::vk::Handle;
@@ -37,8 +43,10 @@ impl VulkanBackend {
     /// barrier is emitted on the current command buffer (after `end_pass`) or on the setup stream,
     /// never in the middle of an open dynamic render pass.
     pub(crate) fn demote_opt_layout_on_uav(&mut self, res_id: u64) {
-        // Fast path for `VKB_OPT_LAYOUT=0` (default): no image was ever created optimal.
-        if res_id == 0 || crate::optlayout::mode() == 0 {
+        // INVARIANT (#313): only Phase 2 demotes permanently. Mode 0/1 never make a UAV-capable
+        // image optimal; mode 3 keeps it optimal and relies on the caller's D3D12 barrier to emit a
+        // stateless `SHADER_READ_ONLY_OPTIMAL <-> GENERAL` transition (backend_ops/execworker).
+        if crate::optlayout::mode() != 2 || res_id == 0 {
             return;
         }
         let Some(&img) = self.res.images.get(&res_id) else {

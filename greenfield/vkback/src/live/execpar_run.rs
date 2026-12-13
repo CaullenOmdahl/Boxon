@@ -39,6 +39,7 @@ impl Live {
             signatures: &self.be.pipes.signatures,
             buffers: &self.be.res.buffers,
             images: &self.be.res.images,
+            opt_images: &self.be.res.opt_images,
             tm: self.be.tm.as_ref(),
             srv_shadow: self.be.srvshadow.as_deref(),
             view_addr: &self.be.desc.view_addr,

@@ -215,10 +215,11 @@ pub(crate) struct Img {
     /// True when created with `VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT` for direct host copies
     /// (`#224`); always false for GPU-written targets, depth images, and `umem`-filled textures.
     pub(crate) host_transfer: bool,
-    /// True under `VKB_OPT_LAYOUT=1|2` for eligible color render targets whose canonical resting
-    /// layout is `VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL` (`#313`, obligation O75). Mode 2 images
+    /// True under `VKB_OPT_LAYOUT=1|2|3` for eligible color render targets whose canonical resting
+    /// layout is `VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL` (`#313`, obligation O79). Mode 2 images
     /// may carry `ALLOW_UNORDERED_ACCESS`; their first real UAV bind/clear flips this to `false`
-    /// one-way and transitions them to `VK_IMAGE_LAYOUT_GENERAL` (`optdemote.rs`).
+    /// one-way and transitions them to `VK_IMAGE_LAYOUT_GENERAL` (`optdemote.rs`). Mode 3 keeps it
+    /// `true` for life and moves the image per D3D12 barrier instead (`optlayout::uav_transition`).
     pub(crate) opt_layout: bool,
 }
 

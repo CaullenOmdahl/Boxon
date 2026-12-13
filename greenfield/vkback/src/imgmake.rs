@@ -92,10 +92,11 @@ impl VulkanBackend {
             && !in_umem
             && self.d.format_host_image_transfer(fmt);
         let opt_mode = crate::optlayout::mode();
-        // INVARIANT (#313): Under VKB_OPT_LAYOUT=1|2, eligible color render targets narrow
+        // INVARIANT (#313): Under VKB_OPT_LAYOUT=1|2|3, eligible color render targets narrow
         // MUTABLE_FORMAT (including B8G8R8A8/X8_TYPELESS via a 2-format sRGB/UNORM list) and rest
-        // in SHADER_READ_ONLY_OPTIMAL; mode 2 also admits ALLOW_RT|ALLOW_UAV targets and demotes
-        // them one-way to GENERAL on their first real UAV bind/clear (`optdemote.rs`).
+        // in SHADER_READ_ONLY_OPTIMAL; modes 2 and 3 also admit ALLOW_RT|ALLOW_UAV targets (mode 2
+        // demotes them one-way on the first real UAV bind/clear, mode 3 keeps them and moves them per
+        // D3D12 barrier; `optdemote.rs`, `optlayout.rs`).
         // VKB_OPT_LAYOUT=0 keeps 100% GENERAL behavior.
         let opt_layout = crate::optlayout::eligible_with_mode(opt_mode, desc, is_depth, props);
         let (usage, flags, fmt_pair) = image_usage_and_flags(
@@ -304,6 +305,12 @@ impl VulkanBackend {
             if opt_layout {
                 self.res.opt_layout_images.insert(image);
                 self.res.opt_layout_eligible += 1;
+                // INVARIANT (#313): Phase 3 keeps every eligible image optimal for its whole life,
+                // so record its creation geometry under its D3D12 resource id for the stateless
+                // serial/worker barrier transitions (`optlayout::d3d_subresource_range`).
+                if id != 0 && crate::optlayout::mode() == 3 {
+                    self.res.opt_images.insert(id, crate::optlayout::OptImg { image, mips, layers });
+                }
             }
             if live || host_transfer {
                 self.res.texw.queue_img_barrier(image, range, opt_layout);
@@ -885,10 +892,10 @@ pub(crate) fn image_usage_and_flags(
         usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
     }
     let mut fmt_pair = None;
-    // INVARIANT (#313): Under VKB_OPT_LAYOUT=1|2, also narrow B8G8R8A8_TYPELESS (90) and
+    // INVARIANT (#313): Under VKB_OPT_LAYOUT=1|2|3, also narrow B8G8R8A8_TYPELESS (90) and
     // B8G8R8X8_TYPELESS (92) color render targets to their exact 2-format [UNORM, SRGB]
-    // VkImageFormatListCreateInfo pair so RADV keeps DCC enabled. Mode 2 extends the same narrowing
-    // to ALLOW_RENDER_TARGET | ALLOW_UNORDERED_ACCESS targets.
+    // VkImageFormatListCreateInfo pair so RADV keeps DCC enabled. Modes 2 and 3 extend the same
+    // narrowing to ALLOW_RENDER_TARGET | ALLOW_UNORDERED_ACCESS targets.
     let narrow_mutable = allow_rt
         && (opt_mode >= 2 || !allow_uav)
         && (!fmt::is_typeless_dxgi(desc.format)

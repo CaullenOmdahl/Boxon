@@ -106,12 +106,17 @@ pub struct ResidencyState {
     pub(crate) views_of: HashMap<vk::Image, Vec<ViewKey>>,
     pub(crate) attach_cache: HashMap<(ViewKey, u32), vk::ImageView>,
     pub(crate) attach_of: HashMap<vk::Image, Vec<(ViewKey, u32)>>,
-    /// Active `VkImage` handles created with `opt_layout = true` (`#313`, `VKB_OPT_LAYOUT=1|2`).
+    /// Active `VkImage` handles created with `opt_layout = true` (`#313`, `VKB_OPT_LAYOUT=1|2|3`).
     /// Images leave this set only when `demote_opt_layout_on_uav` demotes them one-way (`mode 2`).
     pub(crate) opt_layout_images: HashSet<vk::Image>,
     /// Raw `VkImageView` handles belonging to `opt_layout_images` (`#313`; cleaned in `take_views`
     /// and on demotion).
     pub(crate) opt_layout_views: HashSet<u64>,
+    /// `mode == 3` (`#313` Phase 3) transition snapshot: every active `opt_layout` resource keyed by
+    /// its D3D12 resource id, with the `VkImage` geometry a barrier's `D3D12_BARRIER_SUBRESOURCE_RANGE`
+    /// needs. Empty unless `optlayout::mode() == 3`; an entry is dropped in
+    /// `placed::retire_image` / `destroy_object`. Snapshotted into `BackendSnap::opt_images`.
+    pub(crate) opt_images: HashMap<u64, crate::optlayout::OptImg>,
     /// Cumulative images ever created with `opt_layout = true` (`#313` telemetry `eligible`).
     pub opt_layout_eligible: u64,
     /// Cumulative one-way demotions to `GENERAL` on a real UAV bind/clear (`#313` telemetry

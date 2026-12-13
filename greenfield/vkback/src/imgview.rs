@@ -13,7 +13,7 @@ impl VulkanBackend {
             return blob;
         }
         let (ty, sz) = if binding == 0 { (vk::DescriptorType::SAMPLED_IMAGE, self.desc.dsz[0]) } else { (vk::DescriptorType::STORAGE_IMAGE, self.desc.dsz[1]) };
-        // INVARIANT (#313): Under VKB_OPT_LAYOUT=1|2, eligible color render targets rest in
+        // INVARIANT (#313): Under VKB_OPT_LAYOUT=1|2|3, eligible color render targets rest in
         // SHADER_READ_ONLY_OPTIMAL, so sampled image descriptors (binding 0) for their views bind
         // SHADER_READ_ONLY_OPTIMAL. Storage descriptors (binding 1) and all non-opt_layout / null
         // views stay in VK_IMAGE_LAYOUT_GENERAL. A Phase 2 demotion (`optdemote.rs`) removes the

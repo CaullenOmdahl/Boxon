@@ -146,6 +146,7 @@ impl VulkanBackend {
                     attach_of: HashMap::new(),
                     opt_layout_images: HashSet::new(),
                     opt_layout_views: HashSet::new(),
+                    opt_images: HashMap::new(),
                     opt_layout_eligible: 0,
                     opt_layout_demoted_uav: 0,
                     nulls: HashMap::new(),
