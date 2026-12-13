@@ -195,12 +195,21 @@ impl VulkanBackend {
             let b = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ);
             self.vk.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[b], &[], &[]);
             for &(_, _, img, x0, y0, rw, rh, _, _, o, aspect) in &regions {
+                let opt_layout = self.res.opt_layout_images.contains(&img);
                 let region = vk::BufferImageCopy::default()
                     .buffer_offset(o)
                     .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(aspect).layer_count(1))
                     .image_offset(vk::Offset3D { x: x0 as i32, y: y0 as i32, z: 0 })
                     .image_extent(vk::Extent3D { width: rw, height: rh, depth: 1 });
-                self.vk.cmd_copy_image_to_buffer(cb, img, vk::ImageLayout::GENERAL, buf.0, &[region]);
+                if opt_layout {
+                    let to_src = crate::optlayout::to_transfer_src(img);
+                    self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_src)));
+                }
+                self.vk.cmd_copy_image_to_buffer(cb, img, crate::optlayout::transfer_src_layout(opt_layout), buf.0, &[region]);
+                if opt_layout {
+                    let to_rest = crate::optlayout::from_transfer_src(img);
+                    self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_rest)));
+                }
             }
         });
         if let Err(e) = r {

@@ -225,6 +225,17 @@ impl TapeData {
     pub fn mem_barrier2(&mut self, m: vk::MemoryBarrier2<'_>) {
         self.ops.push(Op::MemBarrier2(own!(MemoryBarrier2, &m)));
     }
+    /// Records one or more `VkImageMemoryBarrier2` layout transitions (`#313`).
+    pub fn img_barriers2(&mut self, img: &[vk::ImageMemoryBarrier2<'static>]) {
+        if !img.is_empty() {
+            self.ops.push(Op::Barrier2(Box::new(Barrier2Ops {
+                flags: vk::DependencyFlags::empty(),
+                mem: Vec::new(),
+                buf: Vec::new(),
+                img: img.to_vec(),
+            })));
+        }
+    }
 
     pub fn begin_rendering(&mut self, ri: &vk::RenderingInfo<'_>) {
         self.begin_rendering_vrs(ri, None);

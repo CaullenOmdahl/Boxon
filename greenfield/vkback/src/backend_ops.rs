@@ -111,7 +111,7 @@ impl Backend for VulkanBackend {
             if let Some(t) = self.desc.twins.remove(&(id, p)) {
                 // The twin goes with its depth texture, once the GPU is past them.
                 let views = self.take_views(t.image);
-                self.retire_image(Img { image: t.image, mem: t.mem, desc: t.desc, fmt: t.fmt, bpp: 0, layers: 1, mips: 1, depth: false, base: 0, host_transfer: false }, views, "depth twin destroyed while descriptors show it");
+                self.retire_image(Img { image: t.image, mem: t.mem, desc: t.desc, fmt: t.fmt, bpp: 0, layers: 1, mips: 1, depth: false, base: 0, host_transfer: false, opt_layout: false }, views, "depth twin destroyed while descriptors show it");
                 tex_changed = true;
             }
         }
@@ -502,7 +502,18 @@ impl Backend for VulkanBackend {
                 vk::ImageCopy::default().src_subresource(sub(&s)).dst_subresource(sub(&d)).extent(vk::Extent3D { width: (e.width >> m).max(1), height: (e.height >> m).max(1), depth: (e.depth >> m).max(1) })
             })
             .collect();
-        unsafe { self.vk.cmd_copy_image(cb, s.image, vk::ImageLayout::GENERAL, d.image, vk::ImageLayout::GENERAL, &regions) };
+        // INVARIANT (#313): Transition opt_layout src/dst to TRANSFER_SRC/DST (or GENERAL for
+        // self-copy) and back to canonical SHADER_READ_ONLY_OPTIMAL around cmd_copy_image.
+        let plan = crate::optlayout::CopyLayouts::plan(s.image, s.opt_layout, d.image, d.opt_layout);
+        unsafe {
+            if !plan.pre_barriers().is_empty() {
+                self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(plan.pre_barriers()));
+            }
+            self.vk.cmd_copy_image(cb, s.image, plan.src_layout, d.image, plan.dst_layout, &regions);
+            if !plan.post_barriers().is_empty() {
+                self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(plan.post_barriers()));
+            }
+        };
         self.sync.dirty = true;
         self.sync_op(|| format!("copy resource {dst:#x} <- {src:#x}"));
     }
@@ -569,7 +580,19 @@ impl Backend for VulkanBackend {
                     .image_subresource(sub)
                     .image_offset(vk::Offset3D { x: x as i32, y: y as i32, z: z as i32 })
                     .image_extent(vk::Extent3D { width: w, height: h, depth: d.max(1) });
-                unsafe { self.vk.cmd_copy_buffer_to_image(cb, sbuf, img.image, vk::ImageLayout::GENERAL, &[region]) };
+                let opt_layout = img.opt_layout;
+                let dst_image = img.image;
+                unsafe {
+                    if opt_layout {
+                        let to_dst = crate::optlayout::to_transfer_dst(dst_image, false);
+                        self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_dst)));
+                    }
+                    self.vk.cmd_copy_buffer_to_image(cb, sbuf, dst_image, crate::optlayout::transfer_dst_layout(opt_layout), &[region]);
+                    if opt_layout {
+                        let to_rest = crate::optlayout::from_transfer_dst(dst_image);
+                        self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_rest)));
+                    }
+                };
             }
             (Placed { offset, row_pitch, width, height, format, depth }, Subresource(n)) => {
                 let (Some(_), Some(&(base, _))) = (self.res.images.get(&src.resource), self.res.buffers.get(&dst.resource)) else {
@@ -634,7 +657,16 @@ impl Backend for VulkanBackend {
         let (ss, ds) = (copysub::sub_layers(s.fmt, s.mips, s.layers, src_sub), copysub::sub_layers(d.fmt, d.mips, d.layers, dst_sub));
         let ext = copysub::resolve_extent((s.desc.width as u32, s.desc.height), (d.desc.width as u32, d.desc.height), ss.mip_level, ds.mip_level);
         let r = vk::ImageResolve::default().src_subresource(ss).dst_subresource(ds).extent(ext);
-        unsafe { self.vk.cmd_resolve_image(cb, s.image, vk::ImageLayout::GENERAL, d.image, vk::ImageLayout::GENERAL, &[r]) };
+        let plan = crate::optlayout::CopyLayouts::plan(s.image, s.opt_layout, d.image, d.opt_layout);
+        unsafe {
+            if !plan.pre_barriers().is_empty() {
+                self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(plan.pre_barriers()));
+            }
+            self.vk.cmd_resolve_image(cb, s.image, plan.src_layout, d.image, plan.dst_layout, &[r]);
+            if !plan.post_barriers().is_empty() {
+                self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(plan.post_barriers()));
+            }
+        };
         self.sync.dirty = true;
     }
 

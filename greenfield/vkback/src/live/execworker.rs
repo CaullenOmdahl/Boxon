@@ -16,9 +16,10 @@ mod copy;
 mod draw;
 pub(super) use copy::{prepare_resolve_call, resolve_dry_ok};
 
-/// The open dynamic-rendering pass: its targets, their count, the depth target, its render extent and its
-/// shading-rate attachment (#214).
-type OpenPass = ([TargetRef; 8], u8, Option<TargetRef>, vk::Extent2D, crate::dev::vrs::PassVrs);
+/// The open dynamic-rendering pass: its targets, their count, the depth target, its render extent,
+/// its shading-rate attachment (#214), and any `opt_layout` color targets to return to
+/// `SHADER_READ_ONLY_OPTIMAL` on `end_pass` (#313).
+type OpenPass = ([TargetRef; 8], u8, Option<TargetRef>, vk::Extent2D, crate::dev::vrs::PassVrs, crate::optlayout::PassOptImgs);
 
 struct WorkerCtx<'a, 'b> {
     snap: &'a BackendSnap<'a>,
@@ -96,10 +97,16 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
     }
 
     fn end_pass(&mut self) {
-        if self.pass_open.take().is_some() {
+        if let Some((_, _, _, _, _, opt_imgs)) = self.pass_open.take() {
             self.cur_tape().push(Op::EndRendering);
             if self.snap.debug_labels {
                 self.cur_tape().push(Op::EndLabel);
+            }
+            // INVARIANT (#313): Parallel worker returns opt_layout color targets to canonical
+            // SHADER_READ_ONLY_OPTIMAL at end_pass so every list/worker boundary is layout-clean.
+            if !opt_imgs.is_empty() {
+                let (bars, n) = opt_imgs.end_barriers();
+                self.cur_tape().img_barriers2(&bars[..n]);
             }
         }
     }
@@ -280,7 +287,7 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
     /// shading-rate attachment, exactly as the serial `VulkanBackend::same_pass` (#214).
     fn same_pass(&self) -> bool {
         let want = crate::dev::vrs::want_attachment(self.rec.vrs_att, &self.snap.vrs, crate::config_overlay::vrs_mode());
-        self.pass_open.as_ref().is_some_and(|(t, n, d, _, v)| {
+        self.pass_open.as_ref().is_some_and(|(t, n, d, _, v, _)| {
             &t[..*n as usize] == self.rec.targets.as_slice() && *d == self.rec.depth_target && crate::dev::vrs::same_attachment(want, v)
         })
     }
@@ -1588,7 +1595,7 @@ mod tests {
         w.pre_op(INDIRECT_CLASS);
         w.pre_op("op: draw");
         // Simulate open render pass from draw #1; consecutive indirect draw #2 must NOT flush ALL_COMMANDS.
-        w.pass_open = Some(([TargetRef { handle: 0, resource: 0, desc: None, depth: false }; 8], 0, None, vk::Extent2D::default(), crate::dev::vrs::PassVrs::default()));
+        w.pass_open = Some(([TargetRef { handle: 0, resource: 0, desc: None, depth: false }; 8], 0, None, vk::Extent2D::default(), crate::dev::vrs::PassVrs::default(), crate::optlayout::PassOptImgs::default()));
         w.pre_op(INDIRECT_CLASS);
         assert!(w.pass_open.is_some(), "consecutive indirect draw must preserve open pass");
         w.pre_op("op: draw");

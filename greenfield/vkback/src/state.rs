@@ -102,6 +102,10 @@ pub struct ResidencyState {
     pub(crate) views_of: HashMap<vk::Image, Vec<ViewKey>>,
     pub(crate) attach_cache: HashMap<(ViewKey, u32), vk::ImageView>,
     pub(crate) attach_of: HashMap<vk::Image, Vec<(ViewKey, u32)>>,
+    /// Active `VkImage` handles created with `opt_layout = true` (`#313`, `VKB_OPT_LAYOUT=1`).
+    pub(crate) opt_layout_images: HashSet<vk::Image>,
+    /// Raw `VkImageView` handles belonging to `opt_layout_images` (`#313`; cleaned in `take_views`).
+    pub(crate) opt_layout_views: HashSet<u64>,
     pub(crate) nulls: HashMap<(u32, bool), (Img, vk::ImageView)>,
     pub(crate) target_bytes: std::cell::Cell<(Option<std::time::Instant>, u64, u64)>,
     pub(crate) buffers: HashMap<u64, (u64, u64)>,
@@ -150,6 +154,15 @@ pub struct ResidencyState {
     pub(crate) fill_clock: fillgpu::FillClock,
 }
 
+/// Open dynamic-rendering pass state on the serial path (`SyncState::pass_open`).
+pub(crate) type OpenPass = (
+    Vec<TargetRef>,
+    Option<TargetRef>,
+    vk::Extent2D,
+    crate::dev::vrs::PassVrs,
+    crate::optlayout::PassOptImgs,
+);
+
 /// Timeline serials, command-buffer/setup queues, background `Submitter`, and precise-epoch
 /// barrier/clamp synchronization state owned by [`crate::VulkanBackend`] (`be.sync`).
 pub struct SyncState {
@@ -197,7 +210,7 @@ pub struct SyncState {
     pub(crate) pro_root_uavs: Vec<u64>,
     pub(crate) since: (vk::PipelineStageFlags2, vk::AccessFlags2),
     pub(crate) body_ops: u32,
-    pub(crate) pass_open: Option<(Vec<TargetRef>, Option<TargetRef>, vk::Extent2D, crate::dev::vrs::PassVrs)>,
+    pub(crate) pass_open: Option<OpenPass>,
     pub(crate) bound: (vk::CommandBuffer, [vk::Pipeline; 2], [vk::PipelineLayout; 2]),
     /// Whether `Op::BindDescriptors` (descriptor buffer addresses + sets 0 & 1 offsets) has been
     /// emitted for each bind point (0 graphics, 1 compute) in `bound.0`.

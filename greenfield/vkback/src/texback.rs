@@ -284,7 +284,16 @@ impl VulkanBackend {
             self.barrier_all(cb);
             for id in &ready {
                 let j = &self.texback.jobs[id];
-                self.vk.cmd_copy_image_to_buffer(cb, j.image, vk::ImageLayout::GENERAL, j.lin.buf, &j.regions);
+                let opt_layout = self.res.opt_layout_images.contains(&j.image);
+                if opt_layout {
+                    let to_src = crate::optlayout::to_transfer_src(j.image);
+                    self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_src)));
+                }
+                self.vk.cmd_copy_image_to_buffer(cb, j.image, crate::optlayout::transfer_src_layout(opt_layout), j.lin.buf, &j.regions);
+                if opt_layout {
+                    let to_rest = crate::optlayout::from_transfer_src(j.image);
+                    self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_rest)));
+                }
             }
             let m = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ);
             self.vk.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &[m], &[], &[]);

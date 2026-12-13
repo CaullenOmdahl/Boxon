@@ -97,6 +97,7 @@ pub mod notes;
 pub mod landing;
 mod pipewait;
 mod imgmake;
+pub(crate) mod optlayout;
 mod vrsatt;
 mod pins;
 mod imgpool;
@@ -157,6 +158,8 @@ struct FillWork {
     partial: bool,
     /// True for sampled textures (`desc.flags & 7 == 0`) created with async queue sharing.
     sampled: bool,
+    /// True when the destination image uses canonical optimal layouts (`#313`).
+    opt_layout: bool,
 }
 
 /// `tex_keys` hash of a texture the GPU fills from title memory (refreshed without a CPU read).
@@ -211,6 +214,9 @@ pub(crate) struct Img {
     /// True when created with `VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT` for direct host copies
     /// (`#224`); always false for GPU-written targets, depth images, and `umem`-filled textures.
     pub(crate) host_transfer: bool,
+    /// True under `VKB_OPT_LAYOUT=1` for eligible non-UAV color render targets whose canonical
+    /// resting layout is `VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL` (`#313`, obligation O75).
+    pub(crate) opt_layout: bool,
 }
 
 impl Img {

@@ -15,11 +15,20 @@ impl VulkanBackend {
             .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(aspect_of(img.fmt, false)).layer_count(img.layers))
             .image_extent(vk::Extent3D { width: ext.0, height: ext.1, depth: ext.2 });
         let image = img.image;
+        let opt_layout = img.opt_layout;
         let desc = img.desc;
         self.one_shot_timed(|cb| unsafe {
             let b = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ);
             self.vk.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[b], &[], &[]);
-            self.vk.cmd_copy_image_to_buffer(cb, image, vk::ImageLayout::GENERAL, st.buf, &[region]);
+            if opt_layout {
+                let to_src = crate::optlayout::to_transfer_src(image);
+                self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_src)));
+            }
+            self.vk.cmd_copy_image_to_buffer(cb, image, crate::optlayout::transfer_src_layout(opt_layout), st.buf, &[region]);
+            if opt_layout {
+                let to_rest = crate::optlayout::from_transfer_src(image);
+                self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_rest)));
+            }
         })?;
         let mut out = vec![0u8; size as usize];
         unsafe { std::ptr::copy_nonoverlapping(st.ptr, out.as_mut_ptr(), size as usize) };
