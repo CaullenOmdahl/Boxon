@@ -55,7 +55,9 @@
 //! partition, bypass). One live run's log judges the layout.
 //!
 //! Cost evidence (U27): activation and each command are timed on the title's
-//! thread; the worker's `decoded` line carries the hand-off's phases
+//! thread; `XDspConnectWithMaximumStreamLimit` (`audio DSP connected`) and
+//! `XDspActivate` (`audio DSP stream activated`) record `base_slow` /
+//! `ir_slow` (`umem::is_cpu_read_slow`); the worker's `decoded` line carries the hand-off's phases
 //! (`queued_us`, `copy_us`, `summary_us`, `decode_us`, `handoff_us`,
 //! `cpu_read_slow`, `edge_us`: the activation's two edge reads; `ir_len_ms`
 //! there is the IR's length, not a time; the summary line also ends with
@@ -63,7 +65,8 @@
 //! and last 16 bytes at activation equal the worker's copy), the
 //! submitter's `convolving` line the dry blocks before the engine arrived,
 //! and `CommandStats` logs
-//! `audio DSP command cost` at the 64th, 128th, 256th, ... command of a
+//! `audio DSP command cost` (total, `copy_*`, and `conv_*` mean/max us) at
+//! the 64th, 128th, 256th, ... command of a
 //! stream, and one `convolution guard` line each says when an activation
 //! (`ACTIVATION_BUDGET`) or a command (`COMMAND_BUDGET`) ran over.
 //!
@@ -301,6 +304,10 @@ pub struct CommandStats {
     total: Duration,
     max: Duration,
     over_budget: u64,
+    copy_total: Duration,
+    copy_max: Duration,
+    conv_total: Duration,
+    conv_max: Duration,
 }
 
 impl CommandStats {
@@ -314,6 +321,14 @@ impl CommandStats {
         over
     }
 
+    /// Records the input-copy and engine-convolution phase durations of the last command.
+    pub fn record_phases(&mut self, copy: Duration, conv: Duration) {
+        self.copy_total += copy;
+        self.copy_max = self.copy_max.max(copy);
+        self.conv_total += conv;
+        self.conv_max = self.conv_max.max(conv);
+    }
+
     /// Whether the command just recorded is one whose running totals are logged.
     pub fn due(&self) -> bool {
         self.commands >= 64 && self.commands.is_power_of_two()
@@ -322,6 +337,20 @@ impl CommandStats {
     /// Mean command cost in microseconds.
     pub fn mean_us(&self) -> u64 {
         (self.total.as_micros() as u64)
+            .checked_div(self.commands)
+            .unwrap_or(0)
+    }
+
+    /// Mean input-copy phase cost in microseconds.
+    pub fn copy_mean_us(&self) -> u64 {
+        (self.copy_total.as_micros() as u64)
+            .checked_div(self.commands)
+            .unwrap_or(0)
+    }
+
+    /// Mean convolution/engine phase cost in microseconds.
+    pub fn conv_mean_us(&self) -> u64 {
+        (self.conv_total.as_micros() as u64)
             .checked_div(self.commands)
             .unwrap_or(0)
     }
@@ -400,6 +429,8 @@ fn connect(
         max_channels,
         mode = ?settings.mode,
         ir_layout = ?settings.layout,
+        base = format_args!("{:#x}", base as usize),
+        base_slow = prep::cpu_read_slow(base as usize, base_length as usize),
         "audio DSP connected"
     );
     let dsp = Box::new(Dsp {
@@ -562,12 +593,13 @@ pub extern "system" fn XDspActivate(
     if !valid(desc) {
         return E_INVALIDARG;
     }
-    let (kind, options, frames, channels, ir_floats) = (
+    let (kind, options, frames, channels, ir_floats, ir) = (
         desc.kind,
         desc.options,
         desc.frames,
         desc.channels,
         desc.ir_floats,
+        desc.ir,
     );
     tracing::info!(
         kind,
@@ -575,6 +607,8 @@ pub extern "system" fn XDspActivate(
         frames,
         channels,
         ir_floats,
+        ir = format_args!("{:#x}", ir as usize),
+        ir_slow = prep::cpu_read_slow(ir as usize, (ir_floats as usize).saturating_mul(4)),
         thread = ?std::thread::current().id(),
         "audio DSP stream activated"
     );
@@ -675,6 +709,7 @@ pub extern "system" fn XDspSubmitCommand(
         }
         Engine::Transform(_) => true,
     };
+    let copy_started = Instant::now();
     if !reads_input {
         // A dry block: the title's input is not needed (and is slow to read, U27).
     } else if command.input.is_null() {
@@ -684,12 +719,14 @@ pub extern "system" fn XDspSubmitCommand(
         // borrowed, so the two may be the same memory.
         unsafe { std::ptr::copy_nonoverlapping(command.input, stream.input.as_mut_ptr(), samples) };
     }
+    let copy_took = copy_started.elapsed();
     let output = if command.output.is_null() {
         None
     } else {
         // SAFETY: the title's output buffer holds one block of the stream.
         Some(unsafe { std::slice::from_raw_parts_mut(command.output, samples) })
     };
+    let conv_started = Instant::now();
     match &mut stream.engine {
         Engine::Convolution(Wet::Ready(conv)) => {
             conv.process(Some(&stream.input), output, command.gains)
@@ -704,6 +741,7 @@ pub extern "system" fn XDspSubmitCommand(
         }
         Engine::Transform(t) => t.process(&stream.input, output),
     }
+    let conv_took = conv_started.elapsed();
     // INVARIANT (#219): the title polls `completed` from other threads and
     // then reads the output block, so `completed` is stored last, with
     // release ordering, after every output sample and `result`. Never
@@ -727,12 +765,17 @@ pub extern "system" fn XDspSubmitCommand(
             },
         );
     }
+    stream.stats.record_phases(copy_took, conv_took);
     if stream.stats.due() {
         tracing::info!(
             commands = stream.stats.commands,
             mean_us = stream.stats.mean_us(),
             max_us = stream.stats.max.as_micros() as u64,
             over_budget = stream.stats.over_budget,
+            copy_mean_us = stream.stats.copy_mean_us(),
+            copy_max_us = stream.stats.copy_max.as_micros() as u64,
+            conv_mean_us = stream.stats.conv_mean_us(),
+            conv_max_us = stream.stats.conv_max.as_micros() as u64,
             frames = stream.frames,
             channels = stream.channels,
             "audio DSP command cost (U27)"

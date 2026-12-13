@@ -487,20 +487,35 @@ const PAGE_SIZE_2MB: u64 = 2;
 /// (umem places them like the title's own 0x2404 heaps), the others are GPU-cached 0x2004.
 /// Type 0 (heap, cacheable) stays CPU memory.
 ///
-/// Not proven: the numbering. It follows the GDK `XALLOC_MEMTYPE` order
-/// (1 write-combined, 9 physical uncached, 10 graphics uncached):
+/// Proven (`#310`, T2): `memtype=7` holds the title's audio DSP (`chad.dll`)
+/// pools (`base`, per-block `input`/`output`, and convolution IRs) and is
+/// heavily CPU-read on the title's audio thread, so placing it in
+/// `WRITE_COMBINE` (`0x2404` -> `umem::Kind::Vram`) stalls audio behind slow
+/// uncached PCIe BAR reads (`251-311 us` per 4 KiB block, `30-800 ms` per IR);
+/// `0x2004` (`Kind::GttCached`) keeps full GPU visibility and coherency while
+/// restoring cached CPU reads.
+///
+/// Other types follow the GDK `XALLOC_MEMTYPE` order (not all proven):
 /// 1 heap write-combined, 2 graphics cacheable, 3 graphics write-combined, 4 graphics
 /// write-combined GPU read-only, 5 graphics cacheable non-coherent GPU read-only, 6 physical
-/// cacheable, 7 physical write-combined, 8 physical write-combined GPU read-only, 9 physical
-/// uncached, 10 graphics uncached. A wrong entry changes where umem places the block (speed),
-/// not what either processor reads: every umem kind is coherent for the CPU and the GPU. The
-/// header quoted at this table would prove it.
+/// cacheable, 7 audio/CPU-read DSP cacheable (`0x2004`), 8 physical write-combined GPU read-only,
+/// 9 physical uncached, 10 graphics uncached. A wrong entry changes where umem places the block
+/// (speed), not what either processor reads: every umem kind is coherent for the CPU and the GPU.
 fn memory_type_protection(memory_type: u64) -> u32 {
     const GPU_CACHED: u32 = 0x2000;
     const WRITE_COMBINE: u32 = 0x400;
+    // INVARIANT (#310): XALLOC_MEMTYPE 7 holds CPU-read audio DSP buffers
+    // (`XDspConnectWithMaximumStreamLimit` base, per-block input/output, and
+    // convolution IRs). Placing it in `WRITE_COMBINE` (`0x2404` -> `umem::Kind::Vram`)
+    // makes every 4 KiB `XDspSubmitCommand` input read cost 251-311 us (max 4.56 ms)
+    // and every IR copy cost 30-800 ms, stalling 9-16 concurrent streams past the
+    // 10 ms WASAPI period (3-10/s 480-frame dropouts). `0x2004` (`Kind::GttCached`)
+    // keeps full GPU visibility and coherency in `umem`'s sparse title window while
+    // restoring cached CPU reads and freeing ~30 MiB of VRAM. Asserted by
+    // `tests::memtype_7_audio_dsp_memory_is_cpu_cached_gpu_memory_310`.
     match memory_type {
         0 => PAGE_READWRITE,
-        1 | 3 | 4 | 7 | 8 => PAGE_READWRITE | GPU_CACHED | WRITE_COMBINE,
+        1 | 3 | 4 | 8 => PAGE_READWRITE | GPU_CACHED | WRITE_COMBINE,
         _ => PAGE_READWRITE | GPU_CACHED,
     }
 }
@@ -3389,12 +3404,23 @@ mod tests {
     fn memory_types_are_gpu_memory_but_the_cacheable_heap() {
         assert_eq!(memory_type_protection(0), PAGE_READWRITE);
         // Write-combined types like the title's own 0x2404 heaps, the others GPU-cached 0x2004.
-        for t in [1, 3, 4, 7, 8] {
+        for t in [1, 3, 4, 8] {
             assert_eq!(memory_type_protection(t), 0x2404, "type {t}");
         }
-        for t in [2, 5, 6, 9, 10] {
+        for t in [2, 5, 6, 7, 9, 10] {
             assert_eq!(memory_type_protection(t), 0x2004, "type {t}");
         }
+    }
+
+    #[test]
+    fn memtype_7_audio_dsp_memory_is_cpu_cached_gpu_memory_310() {
+        // INVARIANT (#310): audio DSP allocations (`memtype=7`) must be GPU-visible
+        // cached GTT (`0x2004`), never write-combined VRAM (`0x2404`).
+        const GPU_CACHED: u32 = 0x2000;
+        const WRITE_COMBINE: u32 = 0x400;
+        let prot = memory_type_protection(7);
+        assert_eq!(prot, PAGE_READWRITE | GPU_CACHED);
+        assert_eq!(prot & WRITE_COMBINE, 0);
     }
 
     #[test]
