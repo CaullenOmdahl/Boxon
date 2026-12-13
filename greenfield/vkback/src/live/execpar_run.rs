@@ -40,6 +40,7 @@ impl Live {
             buffers: &self.be.res.buffers,
             images: &self.be.res.images,
             tm: self.be.tm.as_ref(),
+            srv_shadow: self.be.srvshadow.as_deref(),
             view_addr: &self.be.desc.view_addr,
             strides_addr: self.be.desc.strides.as_ref().map(|b| b.addr),
             zero_buf: self.be.desc.zero_buf.as_ref().map(|b| (b.buf, b.addr, b.size)),

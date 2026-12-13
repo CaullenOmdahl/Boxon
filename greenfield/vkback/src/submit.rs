@@ -136,6 +136,9 @@ impl VulkanBackend {
     pub(crate) fn bump_serial(&mut self) {
         self.sync.serial += 1;
         self.res.arena.set_serial(self.sync.serial);
+        if let Some(sh) = &self.srvshadow {
+            sh.set_serial(self.sync.serial);
+        }
         if let Some(m) = &self.d.keep {
             m.reader_reserve(self.sync.serial + 1);
         }

@@ -439,6 +439,7 @@ impl VulkanBackend {
             }
             UavPlan::Buffer(b) => {
                 for &(addr, len) in &b.runs {
+                    self.shadow_gpu_written(addr, len);
                     let (mut at, mut left) = (addr, len);
                     while left > 0 {
                         let Some(l) = self.tm.as_ref().and_then(|t| t.locate(at)) else {

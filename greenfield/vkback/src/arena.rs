@@ -1312,6 +1312,8 @@ impl crate::VulkanBackend {
     /// empties `uncache` before it reads them).
     pub(crate) fn take_retry_slots(&mut self) -> Vec<u64> {
         self.take_paced_slots();
+        // #312: slots whose descriptor bound an evicted shadow slice are written again now.
+        self.srv_shadow_retry_slots();
         if !self.desc.slot_retry.is_empty() {
             let due = self.desc.slot_retry.due(self.res.frame_no);
             self.desc.uncache.extend_from_slice(&due);

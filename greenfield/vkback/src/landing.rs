@@ -78,6 +78,7 @@ impl VulkanBackend {
         // written over another object's bytes (counted by `span`, not copied).
         if let Some(loc) = self.span(at, len, "texture readback footprint past its buffer object run") {
             if loc.remaining >= len {
+                self.shadow_gpu_written(at, len);
                 self.res.pins.pin_transient(at, len);
                 unsafe { self.vk.cmd_copy_image_to_buffer(cb, img.image, vk::ImageLayout::GENERAL, loc.buffer, &[region(loc.offset)]) };
             }
@@ -131,6 +132,7 @@ impl VulkanBackend {
             self.fail("query results unaligned or past its buffer object run", || format!("{address:#x}"));
             return;
         }
+        self.shadow_gpu_written(address, data.len() as u64);
         self.res.pins.pin_transient(address, data.len() as u64);
         if !self.sync.precise {
             self.barrier_all(cb);
@@ -159,6 +161,7 @@ impl VulkanBackend {
             self.fail("label write unaligned or past its buffer object run", || format!("{address:#x}"));
             return;
         }
+        self.shadow_gpu_written(address, n);
         self.res.pins.pin_transient(address, n);
         // Everything before it is done (and visible) first (a copy-class op is bracketed by barriers).
         if !self.sync.precise {

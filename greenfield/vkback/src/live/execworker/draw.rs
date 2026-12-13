@@ -516,6 +516,9 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
             },
             UavPlan::Buffer(b) => {
                 for &(addr, len) in &b.runs {
+                    if let Some(sh) = self.snap.srv_shadow {
+                        sh.gpu_written(addr, len);
+                    }
                     let (mut at, mut left) = (addr, len);
                     while left > 0 {
                         let Some(l) = self.snap.tm.and_then(|t| t.locate(at)) else {

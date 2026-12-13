@@ -86,6 +86,13 @@ impl crate::VulkanBackend {
             };
             let n = len.min(d.remaining).min(s.remaining);
             unsafe { self.vk.cmd_copy_buffer(cb, s.buffer, d.buffer, &[vk::BufferCopy { src_offset: s.offset, dst_offset: d.offset, size: n }]) };
+            // INVARIANT (#312): refresh an overlapping mirror from the same source bytes in this
+            // command buffer; `sync.dirty` below inserts the transfer->shader barrier.
+            if let Some(sh) = &self.srvshadow {
+                for o in sh.gpu_copy(dst, n) {
+                    unsafe { self.vk.cmd_copy_buffer(cb, s.buffer, o.buf, &[vk::BufferCopy { src_offset: s.offset + o.sub_off, dst_offset: o.shadow_off, size: o.len }]) };
+                }
+            }
             dst += n;
             src += n;
             len -= n;

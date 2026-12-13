@@ -533,6 +533,12 @@ impl VulkanBackend {
 
     /// `targets_at[address] = id`, with the ids' counts (`target_ids`) kept.
     pub(crate) fn target_at(&mut self, address: u64, id: u64) {
+        // INVARIANT (#312): a page a render/UAV target sits on is GPU-written; evict any mirror
+        // bound over it and never mirror it again.
+        if address != 0 {
+            let page = address & !(crate::texwatch::PAGE - 1);
+            self.shadow_gpu_written(page, crate::texwatch::PAGE);
+        }
         *self.res.target_ids.entry(id).or_insert(0) += 1;
         if let Some(old) = self.res.targets_at.insert(address, id)
             && let Some(n) = self.res.target_ids.get_mut(&old) {

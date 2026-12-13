@@ -66,6 +66,9 @@ impl Backend for VulkanBackend {
                     }
                 } else if let Some(a) = r.address.or_else(|| r.heap.and_then(|(h, off)| self.cfg.heap_addrs.get(&h).map(|b| b + off))) {
                     self.res.buffers.insert(obj.id, (a, r.size));
+                    if r.desc.is_some_and(|d| d.flags & 7 != 0) {
+                        self.shadow_gpu_written(a, r.size);
+                    }
                 } else {
                     let known = r.heap.map(|(h, _)| self.cfg.heap_addrs.contains_key(&h));
                     self.fail("buffer resource without an address", || format!("{:#x} entry {:?} heap {:?} (heap address known {known:?}) size {} noted {:x?}", obj.id, obj.entry, r.heap, r.size, obj.addresses));

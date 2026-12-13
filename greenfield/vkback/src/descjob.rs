@@ -43,6 +43,13 @@
 //! Only with direct descriptors (`use_direct_descriptors`: the CPU writes the descriptor buffer in
 //! place) and batched submission. `VKB_DESC_ASIDE=0`: every job runs at once on the renderer, as
 //! before.
+//!
+//! `VKB_SRV_SHADOW` (#312, default-on, `0` disables): `Ctx::buf_view` may substitute a stable
+//! ReBAR mirror for the device address of a read-only SRV storage/texel view
+//! (`srvshadow::SrvShadowCache`). The job's bytes are made either on the helper thread or inline;
+//! the cache refreshes its L2 exclusion bitsets and `ReadSnap` in `desc_ctx` and tracks bound
+//! slots via lockless `slot_owner` + stack `MirrorLocal`. Only `buf_blob`'s address changes;
+//! `VIEW_ADDRESSES` keeps the guest VA.
 
 use crate::*;
 use std::sync::atomic::{AtomicUsize, Ordering::{Acquire, Release}};
@@ -173,6 +180,10 @@ pub(crate) struct Ctx {
     /// Sparse title-memory window `(buffer, base_device_address)` when active (`1 << 37` bytes,
     /// `residencyNonResidentStrict`), cached once in `desc_ctx` (#298).
     title_win: Option<(vk::Buffer, u64)>,
+    /// Default-on stable-SRV ReBAR shadow cache (#312); `None` when `VKB_SRV_SHADOW=0`.
+    srv: Option<std::sync::Arc<crate::srvshadow::SrvShadowCache>>,
+    /// Immutable 64-shard snapshot paired with `srv` for lockless worker lookups (#312).
+    srv_snap: Option<std::sync::Arc<crate::srvshadow::ReadSnap>>,
 }
 
 /// Size of `umem`'s contiguous sparse title-memory window (`128 GiB`).
@@ -279,6 +290,23 @@ impl Ctx {
 
     /// Runs `job`, its bytes going to `out`.
     pub(crate) fn run(&self, job: &Job, mem: Option<&umem::Memory>, out: &mut Sink, notes: &mut Notes) -> Located {
+        let mut local = crate::srvshadow::MirrorLocal::default();
+        let r = self.run_with_local(job, mem, out, notes, &mut local);
+        if let Some(s) = &self.srv {
+            s.finish_local(&mut local);
+        }
+        r
+    }
+
+    /// Runs `job` inside a caller batch carrying stack-allocated [`crate::srvshadow::MirrorLocal`].
+    pub(crate) fn run_with_local(
+        &self,
+        job: &Job,
+        mem: Option<&umem::Memory>,
+        out: &mut Sink,
+        notes: &mut Notes,
+        local: &mut crate::srvshadow::MirrorLocal,
+    ) -> Located {
         match job {
             Job::Bytes { sel, len, off, data } => out(*sel, *off, &data[..*len as usize]),
             &Job::Null { index, zero_stride, clear_img } => {
@@ -298,7 +326,7 @@ impl Ctx {
                     out(2, u64::from(b.index) * 4, &e.to_le_bytes());
                     out(2, VIEW_ADDRESSES + u64::from(b.index) * 8, &va.to_le_bytes());
                 }
-                return self.buf_view(b, mem, out, notes);
+                return self.buf_view(b, mem, out, notes, local);
             }
         }
         Located::Yes
@@ -312,7 +340,14 @@ impl Ctx {
 
     /// `write_buffer` from `locate_span` on, then `write_twin` and `write_texel` (moved here from
     /// bufview.rs unchanged but for the sink).
-    fn buf_view(&self, j: &BufJob, mem: Option<&umem::Memory>, out: &mut Sink, notes: &mut Notes) -> Located {
+    fn buf_view(
+        &self,
+        j: &BufJob,
+        mem: Option<&umem::Memory>,
+        out: &mut Sink,
+        notes: &mut Notes,
+        local: &mut crate::srvshadow::MirrorLocal,
+    ) -> Located {
         let (index, addr, len) = (j.index, j.addr, j.len);
         crate::maporder::check(addr, len);
         let Some(loc) = resolve_sparse_buf_loc(
@@ -326,7 +361,7 @@ impl Ctx {
             return Located::Uncommitted;
         };
         // Cut at the run and the device's limit, counted (`view_range`); nothing left: null.
-        let Some(range) = self.view_range(notes, index, addr, len, &loc, RangeKind::Storage) else {
+        let Some(store_range) = self.view_range(notes, index, addr, len, &loc, RangeKind::Storage) else {
             self.null_slot(out, index, true);
             return Located::Short;
         };
@@ -338,7 +373,15 @@ impl Ctx {
         // UAV the same bytes in bindings 5 and 4 (and its raw twin's, `write_twin`), a CBV a
         // uniform-buffer descriptor plus the storage-buffer one of its raw twin. Bindings 4 and 5
         // are both STORAGE_BUFFER of one size (`dsz`), so their descriptors are the same bytes.
-        let ssbo = buf_blob(&self.dbx, &self.dsz, 4, loc.device_address, range, vk::Format::UNDEFINED);
+        // INVARIANT (#312): the stride table (`VIEW_ADDRESSES`) keeps the original guest VA; only
+        // the device address handed to `buf_blob` becomes the ReBAR shadow slice. `loc` stays the
+        // original location for views the shadow cannot cover (UAV/CBV, partial spans, excluded pages).
+        let shadow_da = match (self.srv.as_deref(), mem) {
+            (Some(s), Some(m)) if !j.cbv && j.kind == 0 => s.mirror_with_snap(self.srv_snap.as_deref(), m, addr, store_range, index, local),
+            _ => None,
+        };
+        let view_da = shadow_da.unwrap_or(loc.device_address);
+        let ssbo = buf_blob(&self.dbx, &self.dsz, 4, view_da, store_range, vk::Format::UNDEFINED);
         if j.cbv {
             // (maxUniformBufferRange may be below the storage limit: its own cut.)
             let urange = self.view_range(notes, index, addr, len, &loc, RangeKind::Uniform).unwrap_or(0);
@@ -369,11 +412,14 @@ impl Ctx {
                     .map_or(vf, |(f, _)| f);
                 let (blob, twin_blob) = match self.view_range(notes, index, loc.device_address, len, &loc, RangeKind::Texel(bytes)) {
                     Some(range) => {
-                        let primary = buf_blob(&self.dbx, &self.dsz, b, loc.device_address, range, vf);
+                        // The mirror was sized for the storage range; a wider texel range stays on
+                        // the original device address rather than reading past the slice.
+                        let tda = if range <= store_range { view_da } else { loc.device_address };
+                        let primary = buf_blob(&self.dbx, &self.dsz, b, tda, range, vf);
                         let twin = if twin_vf == vf {
                             primary
                         } else {
-                            buf_blob(&self.dbx, &self.dsz, b, loc.device_address, range, twin_vf)
+                            buf_blob(&self.dbx, &self.dsz, b, tda, range, twin_vf)
                         };
                         (primary, twin)
                     }
@@ -754,14 +800,19 @@ fn wait_shard_pool<'a>(hub: &'a ShardPoolHub) -> std::sync::MutexGuard<'a, Shard
 }
 
 fn run_jobs_slice(jobs: &[Job], ctx: &Ctx, mem: Option<&umem::Memory>, notes: &mut Notes) -> bool {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let mut local = crate::srvshadow::MirrorLocal::default();
+    let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         for j in jobs {
-            if ctx.run(j, mem, &mut |s, o, b| ctx.write(s, o, b), notes) == Located::Uncommitted {
+            if ctx.run_with_local(j, mem, &mut |s, o, b| ctx.write(s, o, b), notes, &mut local) == Located::Uncommitted {
                 note_uncommitted(notes, j, "made aside");
             }
         }
     }))
-    .is_err()
+    .is_err();
+    if let Some(s) = &ctx.srv {
+        s.finish_local(&mut local);
+    }
+    err
 }
 
 fn start_helper() -> Option<Helper> {
@@ -983,14 +1034,50 @@ fn start_helper() -> Option<Helper> {
 
 impl VulkanBackend {
     fn desc_ctx(&mut self) -> Arc<Ctx> {
+        let mut need_snap = false;
+        // #312: refresh the exclusions the helper thread's mirroring consults only when counts
+        // or the first view heap base change, and publish any pending ReadSnap updates. Off: one Option check.
+        if let Some(sh) = &self.srvshadow {
+            let stamp = (
+                self.desc.heaps.len(),
+                self.desc.unmapped_view_heaps.len(),
+                self.res.pins.hard_page_count(),
+                self.res.targets_at.len(),
+                self.desc.view_heaps.first().map_or(0, |h| h.0),
+            );
+            sh.sync_exclusions_if_changed(stamp, || {
+                let mut heaps: Vec<(u64, u64)> = self
+                    .desc
+                    .heaps
+                    .values()
+                    .map(|h| (h.start, h.start.saturating_add(u64::from(h.count) * 32)))
+                    .collect();
+                // Released heaps stay unmapped for a while: never mirror their stale bytes either.
+                heaps.extend(self.desc.unmapped_view_heaps.iter().copied());
+                heaps.sort_unstable();
+                heaps.dedup();
+                let pins = self.res.pins.page_snapshot();
+                let mut targets: Vec<u64> =
+                    self.res.targets_at.keys().map(|&a| srvshadow::SrvShadowCache::page_of(a)).collect();
+                targets.sort_unstable();
+                targets.dedup();
+                (heaps, pins, targets)
+            });
+            need_snap = sh.has_pending_snap();
+        }
         let need_win = self.tm.is_some();
-        if let Some(c) = &self.desc.aside.borrow().ctx
+        if !need_snap
+            && let Some(c) = &self.desc.aside.borrow().ctx
             && (!need_win || c.title_win.is_some())
+            && (self.srvshadow.is_none() || c.srv_snap.is_some())
         {
             return c.clone();
         }
         let l = &self.d.limits;
         let title_win = self.tm.as_ref().and_then(|t| t.m.title_window());
+        let srv_snap = self.srvshadow.as_ref().map(|sh| {
+            if need_snap { sh.flush_snapshot() } else { sh.current_snapshot() }
+        });
         let ctx = Arc::new(Ctx {
             ptr: [self.desc.dbuf0.ptr as usize, self.desc.dbuf1.ptr as usize, self.desc.strides.as_ref().map_or(0, |b| b.ptr as usize)],
             boff: std::array::from_fn(|i| self.desc.boff.get(i).copied().unwrap_or(0)),
@@ -1000,6 +1087,8 @@ impl VulkanBackend {
             dbx: self.desc.dbx.clone(),
             lim: [u64::from(l.max_storage_buffer_range), u64::from(l.max_uniform_buffer_range), u64::from(l.max_texel_buffer_elements)],
             title_win,
+            srv: self.srvshadow.clone(),
+            srv_snap,
         });
         self.desc.aside.borrow_mut().ctx = Some(ctx.clone());
         ctx
@@ -1169,8 +1258,12 @@ impl VulkanBackend {
         let mem: Option<&umem::Memory> = self.tm.as_ref().map(|t| unsafe { &*Arc::as_ptr(&t.m) });
         let mut notes = Notes::default();
         let bufs = [self.desc.dbuf0.buf, self.desc.dbuf1.buf, self.desc.strides.as_ref().map_or(vk::Buffer::null(), |b| b.buf)];
+        let mut mirror_local = crate::srvshadow::MirrorLocal::default();
         for job in &local {
-            let _ = ctx.run(job, mem, &mut |s, o, b| self.queue_write(bufs[s as usize], o, b), &mut notes);
+            let _ = ctx.run_with_local(job, mem, &mut |s, o, b| self.queue_write(bufs[s as usize], o, b), &mut notes, &mut mirror_local);
+        }
+        if let Some(s) = &ctx.srv {
+            s.finish_local(&mut mirror_local);
         }
         let mut local = local;
         local.clear();
@@ -1292,15 +1385,16 @@ impl VulkanBackend {
         let ctx = ctx.expect("jobs are collected after desc_ctx");
         let mem = self.tm.as_ref().map(|t| t.m.clone());
         let mut notes = Notes::default();
+        let mut local = crate::srvshadow::MirrorLocal::default();
         for j in &jobs {
-            if ctx.run(j, mem.as_deref(), &mut |s, o, b| ctx.write(s, o, b), &mut notes) == Located::Uncommitted {
+            if ctx.run_with_local(j, mem.as_deref(), &mut |s, o, b| ctx.write(s, o, b), &mut notes, &mut local) == Located::Uncommitted {
                 note_uncommitted(&mut notes, j, "collected");
             }
         }
         for chunk in &chunks {
             for shard in chunk {
                 for j in shard {
-                    if ctx.run(j, mem.as_deref(), &mut |s, o, b| ctx.write(s, o, b), &mut notes) == Located::Uncommitted {
+                    if ctx.run_with_local(j, mem.as_deref(), &mut |s, o, b| ctx.write(s, o, b), &mut notes, &mut local) == Located::Uncommitted {
                         note_uncommitted(&mut notes, j, "collected");
                     }
                 }
@@ -1308,10 +1402,13 @@ impl VulkanBackend {
         }
         for shard in &sharded {
             for j in shard {
-                if ctx.run(j, mem.as_deref(), &mut |s, o, b| ctx.write(s, o, b), &mut notes) == Located::Uncommitted {
+                if ctx.run_with_local(j, mem.as_deref(), &mut |s, o, b| ctx.write(s, o, b), &mut notes, &mut local) == Located::Uncommitted {
                     note_uncommitted(&mut notes, j, "collected");
                 }
             }
+        }
+        if let Some(s) = &ctx.srv {
+            s.finish_local(&mut local);
         }
         let mut jobs = jobs;
         jobs.clear();

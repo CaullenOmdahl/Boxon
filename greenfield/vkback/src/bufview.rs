@@ -318,6 +318,11 @@ impl VulkanBackend {
         // A view of address 0 (a null CBV, an unset buffer view) or a 0-element storage/texel view
         // reads as null, as the D3D12 path's "buffer None"; returning without a write left the
         // slot's previous descriptor in place (#203).
+        // INVARIANT (#312): a UAV buffer view can be written by the GPU, so its pages are never
+        // mirrored (a later write would make the mirror stale without a copy hook).
+        if !cbv && kind == 1 && len > 0 {
+            self.shadow_gpu_written(addr, len);
+        }
         let min_unit = if cbv {
             0
         } else if let Some((_, format)) = texel {

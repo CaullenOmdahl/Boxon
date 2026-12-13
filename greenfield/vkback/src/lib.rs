@@ -36,6 +36,7 @@ pub mod hotkey;
 pub mod config_overlay;
 pub mod governor;
 pub mod texwatch;
+pub mod srvshadow;
 pub mod backoff;
 pub mod pipejob;
 pub mod gpl;
@@ -317,6 +318,8 @@ pub struct VulkanBackend {
     pub desc: state::DescriptorState,
     /// Image/buffer maps, `Arena`, `ImgPool`, placed/target aliasing, LRU eviction, and detile rings (`#188`).
     pub res: state::ResidencyState,
+    /// Default-on stable-SRV ReBAR VRAM shadow cache (#312); `None` when `VKB_SRV_SHADOW=0` or without live `TitleMemory`.
+    pub(crate) srvshadow: Option<std::sync::Arc<srvshadow::SrvShadowCache>>,
     /// Timeline serials, command/setup queues, `Submitter`, and precise-epoch barrier tracking (`#188`).
     pub sync: state::SyncState,
     /// Pipeline tables, `pipejob::Workers`, `GplCache`, warm-up, indirect scratch/clamp, and helper passes (`#188`).

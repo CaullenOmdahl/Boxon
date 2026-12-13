@@ -504,6 +504,10 @@ impl Drop for VulkanBackend {
         self.aside_join();
         unsafe {
             let _ = self.d.dev.device_wait_idle();
+            // #312: the ReBAR shadow slabs are ours; free them before the device goes.
+            if let Some(sh) = &self.srvshadow {
+                sh.shutdown(&self.d);
+            }
             self.vk.shutdown();
             for (_, p) in self.pipes.built.drain() {
                 self.d.dev.destroy_pipeline(p.pipeline, None);
