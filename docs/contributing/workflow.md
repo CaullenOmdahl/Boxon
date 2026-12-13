@@ -112,9 +112,11 @@ git commit -s
 The sign-off certifies the [Developer Certificate of Origin 1.1](https://developercertificate.org/).
 It is a legal attestation, not a formality.
 
-- A human contributor signs for their own work.
-- An AI tool MUST NOT be given a sign-off line. The human who reviewed and
-  validated the change signs.
+- A human contributor owns the sign-off for their work.
+- An AI tool MUST NOT be listed as the signer in `Signed-off-by:`. An AI agent
+  may run `git commit -s` under the directing human's configured git identity
+  when explicitly instructed to commit; the human remains legally responsible
+  for the attestation.
 - If several people materially authored a commit, each adds their own
   `Signed-off-by:` trailer.
 - Corporate contributors must have permission to contribute under

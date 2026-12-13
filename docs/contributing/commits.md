@@ -213,7 +213,9 @@ AI-Assisted: no
 - The commit author is the person who owns the change. The sign-off is the person
   legally attesting to it.
 - AI tools are never authors, co-authors in the legal sense, or signatories. Use
-  `AI-Assisted:` to disclose them, not `Signed-off-by:`.
+  `AI-Assisted:` to disclose them, not `Signed-off-by:`. (An AI agent may pass
+  `git commit -s` using the directing human's configured git identity when
+  explicitly asked to commit.)
 - If a human pair-programmed materially, `Co-Authored-By:` is appropriate.
 - Do not fabricate a `Co-Authored-By:` or a `Signed-off-by:`. This is a
   permanent-ban offence.

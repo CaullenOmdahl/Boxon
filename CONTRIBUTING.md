@@ -48,7 +48,7 @@ If it sends work back, that work follows the upstream rules in full.
 | **R4** | **Evidence beats assertion.** State the tier (T0–T3), the exact command or probe, and the observed result. Never claim a visual fix from counters alone. | [validation.md](docs/contributing/validation.md) |
 | **R5** | **Local CI is the only CI.** `tools/ci-local.sh` is authoritative. GitHub Actions is disabled on purpose; do not add cloud CI. | [workflow.md](docs/contributing/workflow.md) |
 | **R6** | **Commits are contracts.** Conventional Commits, an issue reference, a DCO sign-off, and AI disclosure. | [commits.md](docs/contributing/commits.md) |
-| **R7** | **AI is a tool, not an author.** A human owns the PR, reviews every line, runs the checks, and signs the DCO. AI cannot approve, merge, or sign. | [ai.md](docs/contributing/ai.md) |
+| **R7** | **AI is a tool, not an author.** A human owns the PR and its decisions; an AI agent may programmatically execute commits (`git commit -s`), checks, merges, verified issue closures, tags, and releases when explicitly directed by an authorized human and all gates pass. | [ai.md](docs/contributing/ai.md) |
 | **R8** | **Docs and code ship together.** Rustdoc, `docs/`, `AGENTS.md`, and wiki pages are updated in the same PR as the behaviour they describe. | [validation.md](docs/contributing/validation.md) |
 | **R9** | **Downstream keeps the contract.** Forks preserve the licence, attribution, asset policy, and commit provenance; modified builds never imply upstream endorsement. | [downstream.md](docs/contributing/downstream.md) |
 | **R10** | **Review is a gate, not a courtesy.** Approval, resolved threads, and a green local CI are required. No self-merge, no rubber stamps. | [code-review.md](docs/contributing/code-review.md) |
@@ -220,8 +220,13 @@ Full rules and examples: [commits.md](docs/contributing/commits.md) and
 
 AI-assisted work is welcome. Unaccountable AI work is not.
 
-- A **human** must own the PR, understand the change, review every line, run the
-  validation, and sign the DCO. "The model wrote it" is not a defence.
+- A **human** owns the PR, understands the change, and is accountable for every
+  decision and DCO attestation. "The model wrote it" is not a defence.
+- When explicitly directed by an authorized human, an AI agent **SHOULD**
+  programmatically execute commits (`git commit -s` under the human's git
+  identity), local CI runs, PR merges, verified issue closures, tags, and
+  releases—provided all gates pass—to reduce manual input errors. AI MUST NOT
+  perform those privileged actions unilaterally.
 - Disclose the tool and model in the PR's `## AI Disclosure` section and in every
   commit trailer. Undisclosed AI involvement is a process violation.
 - Never paste proprietary target data, assets, secrets, or user data into a
@@ -319,7 +324,10 @@ Maintainers may re-run the same commands on the PR branch before merging.
 Boxon is licensed under **GPL-3.0-or-later**. By signing off a commit you
 certify the [Developer Certificate of Origin 1.1](https://developercertificate.org/):
 you wrote the change, or you have the right to submit it under this licence, and
-you understand it is public and permanent. AI tools cannot sign for you.
+you understand it is public and permanent. An AI tool is never listed as a
+signatory; an agent may pass `git commit -s` under your configured identity only
+at your explicit direction, and you remain legally responsible for the
+attestation.
 
 Contributions are accepted under the project licence. There is no separate CLA.
 If your employer owns your work, secure permission before contributing.
