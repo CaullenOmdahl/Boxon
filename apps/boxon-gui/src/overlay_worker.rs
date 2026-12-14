@@ -169,10 +169,26 @@ pub(crate) fn infer_report_kind(notes: &str) -> &'static str {
     }
 }
 
-/// Returns raw bytes of the newest valid `.png` inside `dir` within the private screenshot cap.
-pub(crate) fn newest_screenshot_in_dir(dir: &Path) -> Option<Vec<u8>> {
+const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+const PNG_IEND_TRAILER: &[u8; 12] = b"\x00\x00\x00\x00IEND\xae\x42\x60\x82";
+/// Maximum time `Send` waits for `vkback` to flush a freshly armed screenshot PNG.
+pub(crate) const SCREENSHOT_WAIT_TIMEOUT: Duration = Duration::from_millis(1500);
+const SCREENSHOT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+fn is_complete_png(bytes: &[u8]) -> bool {
+    bytes.len() >= PNG_MAGIC.len() + PNG_IEND_TRAILER.len()
+        && bytes.starts_with(PNG_MAGIC)
+        && bytes.ends_with(PNG_IEND_TRAILER)
+}
+
+/// Returns raw bytes of the newest complete `.png` inside `dir` whose modification time is at or
+/// after `armed_at` and within the private screenshot size cap.
+///
+/// Never returns PNGs predating `armed_at` so stale frames from earlier sessions cannot be leaked.
+pub(crate) fn newest_screenshot_in_dir_since(dir: &Path, armed_at: SystemTime) -> Option<Vec<u8>> {
+    // INVARIANT (#379): only accept PNGs written at or after the report attach arm timestamp.
     let entries = std::fs::read_dir(dir).ok()?;
-    let mut best: Option<(SystemTime, std::path::PathBuf)> = None;
+    let mut candidates: Vec<(SystemTime, std::path::PathBuf)> = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("png") {
@@ -186,17 +202,73 @@ pub(crate) fn newest_screenshot_in_dir(dir: &Path) -> Option<Vec<u8>> {
             continue;
         }
         let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
-        if best.as_ref().is_none_or(|(prev, _)| mtime > *prev) {
-            best = Some((mtime, path));
+        if mtime < armed_at {
+            continue;
+        }
+        candidates.push((mtime, path));
+    }
+    candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+    for (_, path) in candidates {
+        if let Ok(bytes) = std::fs::read(&path)
+            && is_complete_png(&bytes)
+        {
+            return Some(bytes);
         }
     }
-    let (_, path) = best?;
-    std::fs::read(path).ok()
+    None
 }
 
-/// Reads the newest captured PNG screenshot from [`live_log_dir`] for private report intake.
-pub(crate) fn capture_live_screenshot_bytes() -> Option<Vec<u8>> {
-    newest_screenshot_in_dir(&live_log_dir())
+/// Polls `dir` until a complete `.png` newer than `armed_at` appears or `timeout` elapses.
+pub(crate) fn wait_for_screenshot_in_dir(
+    dir: &Path,
+    armed_at: SystemTime,
+    timeout: Duration,
+    poll_interval: Duration,
+) -> Option<Vec<u8>> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(bytes) = newest_screenshot_in_dir_since(dir, armed_at) {
+            return Some(bytes);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        let step = poll_interval.min(deadline.saturating_duration_since(now));
+        if step.is_zero() {
+            return None;
+        }
+        std::thread::sleep(step);
+    }
+}
+
+/// Waits up to `timeout` for a freshly captured PNG in [`live_log_dir`] written at or after
+/// `armed_at`.
+pub(crate) fn capture_live_screenshot_since(
+    armed_at: SystemTime,
+    timeout: Duration,
+) -> Option<Vec<u8>> {
+    wait_for_screenshot_in_dir(&live_log_dir(), armed_at, timeout, SCREENSHOT_POLL_INTERVAL)
+}
+
+/// Builds the honest screenshot preview header matching what `Send` will actually upload.
+pub(crate) fn report_screenshot_preview_banner(
+    attach: bool,
+    armed_at: Option<SystemTime>,
+    dir: &Path,
+) -> &'static str {
+    if !attach {
+        return "No screenshot attached.\n\n";
+    }
+    match armed_at {
+        Some(ts) if newest_screenshot_in_dir_since(dir, ts).is_some() => {
+            "Private screenshot attached (sent ONLY on encrypted Send; stripped from local files and GitHub).\n\n"
+        }
+        Some(_) => {
+            "Private screenshot armed (waiting for next captured frame; if unavailable on Send, report sends without a screenshot; always excluded from local files and GitHub).\n\n"
+        }
+        None => "No screenshot attached.\n\n",
+    }
 }
 
 /// Clamps host dimensions so `panel_w * h <= MAX_OVERLAY_PIXELS` without clipping panel layout.
@@ -343,7 +415,12 @@ fn refresh_overlay_models(ui: &OverlayWindow, core: &AppCore, title_name: &str) 
     state.set_saves(ModelRc::new(VecModel::from(saves)));
 }
 
-fn refresh_overlay_report_preview(ui: &OverlayWindow, core: &AppCore, title_name: &str) {
+fn refresh_overlay_report_preview(
+    ui: &OverlayWindow,
+    core: &AppCore,
+    title_name: &str,
+    armed_at: Option<SystemTime>,
+) {
     let state = ui.global::<OverlayState>();
     let notes = state.get_report_text().to_string();
     let kind = infer_report_kind(&notes);
@@ -374,11 +451,7 @@ fn refresh_overlay_report_preview(ui: &OverlayWindow, core: &AppCore, title_name
         None,
     ) {
         Ok(draft) => {
-            let privacy = if attach {
-                "Private screenshot queued (included ONLY in encrypted Send upload; excluded from files and GitHub).\n\n"
-            } else {
-                "No screenshot attached.\n\n"
-            };
+            let privacy = report_screenshot_preview_banner(attach, armed_at, &live_log_dir());
             state.set_report_preview(SharedString::from(format!("{privacy}{}", draft.pretty_json)));
         }
         Err(e) => {
@@ -514,6 +587,7 @@ fn wire_overlay_callbacks(
     shm: Arc<OverlayShm>,
     on_event: EventSink,
     nav_dirty: Rc<Cell<bool>>,
+    report_attach_armed_at: Rc<Cell<Option<SystemTime>>>,
 ) {
     let state = ui.global::<OverlayState>();
     let ui_weak = ui.as_weak();
@@ -537,6 +611,7 @@ fn wire_overlay_callbacks(
         let shm = Arc::clone(&shm);
         let on_event = Arc::clone(&on_event);
         let nav_dirty = Rc::clone(&nav_dirty);
+        let armed_at = Rc::clone(&report_attach_armed_at);
         let ui_weak = ui_weak.clone();
         state.on_activate(move |id| {
             let Some(ui) = ui_weak.upgrade() else {
@@ -561,23 +636,33 @@ fn wire_overlay_callbacks(
             let os = ui.global::<OverlayState>();
             match id_str {
                 "overlay.report" => {
-                    // INVARIANT (#339, Rule #1): Screenshot attach is OFF by default on every open.
+                    // INVARIANT (#339, #379, Rule #1): Screenshot attach is OFF by default on every open.
                     os.set_report_attach(false);
-                    refresh_overlay_report_preview(&ui, &core, &title_name);
+                    armed_at.set(None);
+                    AppCore::clear_diagnostic_capture();
+                    refresh_overlay_report_preview(&ui, &core, &title_name, None);
                     os.set_report_open(true);
                     nav_dirty.set(true);
                 }
                 "overlay.report.close" => {
                     os.set_report_open(false);
+                    os.set_report_attach(false);
+                    armed_at.set(None);
+                    AppCore::clear_diagnostic_capture();
                     nav_dirty.set(true);
                 }
                 "overlay.report.attach" => {
                     let next = !os.get_report_attach();
                     os.set_report_attach(next);
                     if next {
+                        let now = SystemTime::now();
+                        armed_at.set(Some(now));
                         shm.request_shot();
+                    } else {
+                        armed_at.set(None);
+                        AppCore::clear_diagnostic_capture();
                     }
-                    refresh_overlay_report_preview(&ui, &core, &title_name);
+                    refresh_overlay_report_preview(&ui, &core, &title_name, armed_at.get());
                 }
                 "overlay.report.send" => os.invoke_report_send(),
                 "overlay.report.save-file" => os.invoke_report_save_file(),
@@ -587,7 +672,7 @@ fn wire_overlay_callbacks(
                     if let Some(tag) = id_str.strip_prefix("overlay.report.tag.") {
                         let next = apply_report_tag(os.get_report_text().as_str(), tag);
                         os.set_report_text(SharedString::from(next));
-                        refresh_overlay_report_preview(&ui, &core, &title_name);
+                        refresh_overlay_report_preview(&ui, &core, &title_name, armed_at.get());
                     }
                 }
             }
@@ -597,6 +682,7 @@ fn wire_overlay_callbacks(
     {
         let shm = Arc::clone(&shm);
         let nav_dirty = Rc::clone(&nav_dirty);
+        let armed_at = Rc::clone(&report_attach_armed_at);
         let ui_weak = ui_weak.clone();
         state.on_resume(move || {
             if let Some(ui) = ui_weak.upgrade() {
@@ -604,6 +690,8 @@ fn wire_overlay_callbacks(
                 os.set_report_open(false);
                 os.set_report_attach(false);
             }
+            armed_at.set(None);
+            AppCore::clear_diagnostic_capture();
             shm.set_open(false);
             nav_dirty.set(true);
         });
@@ -612,12 +700,17 @@ fn wire_overlay_callbacks(
     {
         let shm = Arc::clone(&shm);
         let nav_dirty = Rc::clone(&nav_dirty);
+        let armed_at = Rc::clone(&report_attach_armed_at);
         let ui_weak = ui_weak.clone();
         state.on_hold_confirmed(move |id| {
             if id.as_str() == "overlay.quit" {
                 if let Some(ui) = ui_weak.upgrade() {
-                    ui.global::<OverlayState>().set_report_open(false);
+                    let os = ui.global::<OverlayState>();
+                    os.set_report_open(false);
+                    os.set_report_attach(false);
                 }
+                armed_at.set(None);
+                AppCore::clear_diagnostic_capture();
                 shm.set_open(false);
                 shm.request_quit();
                 nav_dirty.set(true);
@@ -630,6 +723,7 @@ fn wire_overlay_callbacks(
         let title_name = title_name.clone();
         let on_event = Arc::clone(&on_event);
         let nav_dirty = Rc::clone(&nav_dirty);
+        let armed_at = Rc::clone(&report_attach_armed_at);
         let ui_weak = ui_weak.clone();
         state.on_report_send(move || {
             let Some(ui) = ui_weak.upgrade() else {
@@ -649,8 +743,11 @@ fn wire_overlay_callbacks(
                     .take(80)
                     .collect()
             };
-            let screenshot = if os.get_report_attach() {
-                capture_live_screenshot_bytes()
+            let attach_requested = os.get_report_attach();
+            let screenshot = if attach_requested {
+                armed_at
+                    .get()
+                    .and_then(|ts| capture_live_screenshot_since(ts, SCREENSHOT_WAIT_TIMEOUT))
             } else {
                 None
             };
@@ -672,10 +769,17 @@ fn wire_overlay_callbacks(
                 Ok(Ok(res)) => {
                     os.set_report_open(false);
                     os.set_report_attach(false);
+                    armed_at.set(None);
+                    AppCore::clear_diagnostic_capture();
                     nav_dirty.set(true);
+                    let suffix = if attach_requested && screenshot.is_none() {
+                        " (no fresh screenshot was captured)"
+                    } else {
+                        ""
+                    };
                     on_event(SessionEvent::Notice {
                         tone: StatusTone::Ok,
-                        message: format!("Sent problem report {}.", res.report_id),
+                        message: format!("Sent problem report {}{suffix}.", res.report_id),
                     });
                 }
                 Ok(Err(e)) | Err(e) => {
@@ -694,6 +798,7 @@ fn wire_overlay_callbacks(
         let title_name = title_name.clone();
         let on_event = Arc::clone(&on_event);
         let nav_dirty = Rc::clone(&nav_dirty);
+        let armed_at = Rc::clone(&report_attach_armed_at);
         let ui_weak = ui_weak.clone();
         state.on_report_save_file(move || {
             let Some(ui) = ui_weak.upgrade() else {
@@ -724,6 +829,8 @@ fn wire_overlay_callbacks(
                 Ok(res) => {
                     os.set_report_open(false);
                     os.set_report_attach(false);
+                    armed_at.set(None);
+                    AppCore::clear_diagnostic_capture();
                     nav_dirty.set(true);
                     on_event(SessionEvent::Notice {
                         tone: StatusTone::Ok,
@@ -741,6 +848,7 @@ fn wire_overlay_callbacks(
         let core = Arc::clone(&core);
         let on_event = Arc::clone(&on_event);
         let nav_dirty = Rc::clone(&nav_dirty);
+        let armed_at = Rc::clone(&report_attach_armed_at);
         let ui_weak = ui_weak.clone();
         state.on_report_github(move || {
             let Some(ui) = ui_weak.upgrade() else {
@@ -784,6 +892,8 @@ fn wire_overlay_callbacks(
                     } else {
                         os.set_report_open(false);
                         os.set_report_attach(false);
+                        armed_at.set(None);
+                        AppCore::clear_diagnostic_capture();
                         nav_dirty.set(true);
                         on_event(SessionEvent::Notice {
                             tone: StatusTone::Ok,
@@ -946,6 +1056,7 @@ fn run_overlay_worker(
     refresh_overlay_models(renderer.ui(), &core, &title_name);
 
     let nav_dirty = Rc::new(Cell::new(true));
+    let report_attach_armed_at: Rc<Cell<Option<SystemTime>>> = Rc::new(Cell::new(None));
     wire_overlay_callbacks(
         renderer.ui(),
         Arc::clone(&core),
@@ -953,12 +1064,15 @@ fn run_overlay_worker(
         Arc::clone(&shm),
         Arc::clone(&on_event),
         Rc::clone(&nav_dirty),
+        Rc::clone(&report_attach_armed_at),
     );
     renderer.binding().invalidate();
 
     let mut last_tick = Instant::now();
     let mut last_open = shm.is_open();
     let mut last_report_open = false;
+    let mut last_shot_check = Instant::now();
+    let mut last_shot_ready = false;
 
     while !stop.load(Ordering::Acquire) {
         let (hw, hh, hdr) = shm.host_state();
@@ -989,11 +1103,14 @@ fn run_overlay_worker(
 
         let is_open = shm.is_open();
         if toggled || (is_open && !last_open) {
-            // INVARIANT (#339): vkback already toggled shm open state in config_overlay::toggle;
+            // INVARIANT (#339, #379): vkback already toggled shm open state in config_overlay::toggle;
             // never flip shm.set_open here. Reset report sub-sheet & attach state on open/toggle.
             let os = renderer.ui().global::<OverlayState>();
             os.set_report_open(false);
             os.set_report_attach(false);
+            report_attach_armed_at.set(None);
+            last_shot_ready = false;
+            AppCore::clear_diagnostic_capture();
             refresh_overlay_models(renderer.ui(), &core, &title_name);
             nav_dirty.set(true);
         }
@@ -1006,8 +1123,26 @@ fn run_overlay_worker(
 
         let cur_report_open = renderer.ui().global::<OverlayState>().get_report_open();
         if cur_report_open != last_report_open {
+            if !cur_report_open {
+                report_attach_armed_at.set(None);
+                last_shot_ready = false;
+                AppCore::clear_diagnostic_capture();
+            }
             last_report_open = cur_report_open;
             nav_dirty.set(true);
+        }
+        if cur_report_open
+            && let Some(ts) = report_attach_armed_at.get()
+            && !last_shot_ready
+            && now.saturating_duration_since(last_shot_check) >= Duration::from_millis(250)
+        {
+            last_shot_check = now;
+            if newest_screenshot_in_dir_since(&live_log_dir(), ts).is_some() {
+                last_shot_ready = true;
+                refresh_overlay_report_preview(renderer.ui(), &core, &title_name, Some(ts));
+            }
+        } else if report_attach_armed_at.get().is_none() {
+            last_shot_ready = false;
         }
         if nav_dirty.replace(false) {
             renderer.binding().invalidate();
@@ -1099,6 +1234,106 @@ mod tests {
 
         stop.store(true, Ordering::Release);
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn stale_png_older_than_arm_time_is_never_attached_379() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_png = |payload: &[u8]| {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(PNG_MAGIC);
+            buf.extend_from_slice(payload);
+            buf.extend_from_slice(PNG_IEND_TRAILER);
+            buf
+        };
+
+        // 1. Existing stale PNG written before arm_time must never be attached.
+        let stale_path = dir.path().join("shot-stale.png");
+        let stale_bytes = make_png(b"stale-frame");
+        std::fs::write(&stale_path, &stale_bytes).unwrap();
+        let stale_mtime = std::fs::metadata(&stale_path).unwrap().modified().unwrap();
+        let armed_after_stale = stale_mtime + Duration::from_secs(2);
+        assert_eq!(
+            newest_screenshot_in_dir_since(dir.path(), armed_after_stale),
+            None,
+            "PNG older than arm time must never be returned"
+        );
+        let armed_banner =
+            report_screenshot_preview_banner(true, Some(armed_after_stale), dir.path());
+        assert!(
+            armed_banner.contains("armed (waiting"),
+            "preview must say armed/waiting when only stale PNG exists, got: {armed_banner}"
+        );
+
+        // 2. Incomplete PNG (still being written, missing IEND) is rejected even if fresh.
+        let armed_now = SystemTime::now() - Duration::from_secs(2);
+        let partial_path = dir.path().join("shot-partial.png");
+        let mut partial_bytes = PNG_MAGIC.to_vec();
+        partial_bytes.extend_from_slice(b"half-written-frame");
+        std::fs::write(&partial_path, &partial_bytes).unwrap();
+        // Remove stale so only partial is >= armed_now.
+        std::fs::remove_file(&stale_path).unwrap();
+        assert_eq!(
+            newest_screenshot_in_dir_since(dir.path(), armed_now),
+            None,
+            "truncated PNG without IEND trailer must not be attached"
+        );
+
+        // 3. Fresh complete PNG written after arm_time is accepted and preview matches.
+        let fresh_bytes = make_png(b"fresh-frame");
+        let fresh_path = dir.path().join("shot-fresh.png");
+        std::fs::write(&fresh_path, &fresh_bytes).unwrap();
+        assert_eq!(
+            newest_screenshot_in_dir_since(dir.path(), armed_now).as_deref(),
+            Some(fresh_bytes.as_slice())
+        );
+        let ready_banner = report_screenshot_preview_banner(true, Some(armed_now), dir.path());
+        assert!(
+            ready_banner.starts_with("Private screenshot attached"),
+            "preview must say attached once a fresh PNG is present, got: {ready_banner}"
+        );
+        assert_eq!(
+            report_screenshot_preview_banner(false, Some(armed_now), dir.path()),
+            "No screenshot attached.\n\n"
+        );
+
+        // 4. wait_for_screenshot_in_dir picks up an async capture and times out cleanly when absent.
+        let async_dir = tempfile::tempdir().unwrap();
+        let async_armed = SystemTime::now() - Duration::from_millis(50);
+        assert_eq!(
+            wait_for_screenshot_in_dir(
+                async_dir.path(),
+                async_armed,
+                Duration::from_millis(40),
+                Duration::from_millis(10),
+            ),
+            None,
+            "wait must time out cleanly when no screenshot arrives"
+        );
+        let target_path = async_dir.path().join("shot-async.png");
+        let expected = make_png(b"async-frame");
+        let expected_clone = expected.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(35));
+            std::fs::write(&target_path, &expected_clone).unwrap();
+        });
+        let got = wait_for_screenshot_in_dir(
+            async_dir.path(),
+            async_armed,
+            Duration::from_millis(500),
+            Duration::from_millis(10),
+        );
+        writer.join().unwrap();
+        assert_eq!(got.as_deref(), Some(expected.as_slice()));
+
+        // 5. clear_diagnostic_capture_in_dir removes leftover shot.req and shot.trace.
+        let req = dir.path().join("shot.req");
+        let trace = dir.path().join("shot.trace");
+        std::fs::write(&req, b"\n").unwrap();
+        std::fs::write(&trace, b"\n").unwrap();
+        AppCore::clear_diagnostic_capture_in_dir(dir.path());
+        assert!(!req.exists(), "shot.req must be removed");
+        assert!(!trace.exists(), "shot.trace must be removed");
     }
 
     #[test]

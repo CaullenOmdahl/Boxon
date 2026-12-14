@@ -190,6 +190,7 @@ struct ControllerState {
     sysfs_devices: Vec<controllers::DeviceView>,
     headless_test_mode: bool,
     last_check_user_initiated: bool,
+    report_attach_armed_at: Option<SystemTime>,
     #[cfg(test)]
     library_sync_count: std::cell::Cell<usize>,
     tx: Sender<UiMsg>,
@@ -280,6 +281,7 @@ impl GuiController {
             sysfs_devices,
             headless_test_mode,
             last_check_user_initiated: false,
+            report_attach_armed_at: None,
             #[cfg(test)]
             library_sync_count: std::cell::Cell::new(0),
             tx,
@@ -719,6 +721,10 @@ impl ControllerState {
                 }
                 if !matches!(status, LaunchStatus::Warming) {
                     self.core.invalidate_shader_ready_cache();
+                }
+                if app.global::<AppState>().get_sheet() == SheetKind::ReportProblem {
+                    self.sync_report_attach_availability(app);
+                    self.refresh_report_preview(app);
                 }
                 sync.library = true;
                 sync.tune = true;
@@ -1711,8 +1717,46 @@ impl ControllerState {
         s.set_saves(ModelRc::new(VecModel::from(items)));
     }
 
+    fn is_game_running(&self) -> bool {
+        matches!(
+            *self
+                .core
+                .launch_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            LaunchStatus::Running
+        )
+    }
+
+    fn clear_report_attach_state(&mut self, app: &BoxonApp) {
+        let s = app.global::<AppState>();
+        let had_armed = self.report_attach_armed_at.take().is_some() || s.get_report_attach();
+        s.set_report_attach(false);
+        if had_armed && !self.headless_test_mode {
+            AppCore::clear_diagnostic_capture();
+        }
+    }
+
+    fn sync_report_attach_availability(&mut self, app: &BoxonApp) {
+        let running = self.is_game_running();
+        let s = app.global::<AppState>();
+        s.set_report_attach_disabled(!running);
+        s.set_report_attach_disabled_reason(SharedString::from(if running {
+            ""
+        } else {
+            "Available while a game is running (or from the in-game Quick Menu)."
+        }));
+        if !running {
+            self.clear_report_attach_state(app);
+        }
+    }
+
     fn populate_sheet(&mut self, app: &BoxonApp, kind: SheetKind) {
         let s = app.global::<AppState>();
+        if kind != SheetKind::ReportProblem {
+            // INVARIANT (#379): leaving the report sheet disarms any pending shot.req / shot.trace.
+            self.clear_report_attach_state(app);
+        }
         if kind != SheetKind::PresetImport && kind != SheetKind::SaveImport {
             self.pending_import_preset = None;
             self.pending_import_save = None;
@@ -1768,8 +1812,10 @@ impl ControllerState {
             }
             SheetKind::ReportProblem => {
                 s.set_sheet_title(SharedString::from("Report a problem"));
-                // INVARIANT (#339, Rule #1): Screenshot attach starts OFF on every sheet open.
-                s.set_report_attach(false);
+                // INVARIANT (#339, #379, Rule #1): Screenshot attach starts OFF on every sheet open
+                // and is disabled in the launcher unless a game is actively running.
+                self.clear_report_attach_state(app);
+                self.sync_report_attach_availability(app);
                 self.refresh_report_preview(app);
             }
             SheetKind::TitleOverrides => {
@@ -2256,10 +2302,18 @@ impl ControllerState {
             None,
         ) {
             Ok(draft) => {
-                let privacy = if s.get_report_attach() {
-                    "Private screenshot attached (sent ONLY on encrypted Send; stripped from local files and GitHub).\n\n"
+                let privacy = if self.headless_test_mode {
+                    crate::overlay_worker::report_screenshot_preview_banner(
+                        s.get_report_attach(),
+                        self.report_attach_armed_at,
+                        &data_dir.join("live-shot-isolated"),
+                    )
                 } else {
-                    "No screenshot attached.\n\n"
+                    crate::overlay_worker::report_screenshot_preview_banner(
+                        s.get_report_attach(),
+                        self.report_attach_armed_at,
+                        &crate::runner::live_log_dir(),
+                    )
                 };
                 s.set_report_preview(SharedString::from(format!("{privacy}{}", draft.pretty_json)));
             }
@@ -3486,11 +3540,21 @@ impl ControllerState {
         let s = app.global::<AppState>();
         match id {
             "report.attach" => {
-                let next = !s.get_report_attach();
-                if next && !self.headless_test_mode {
-                    let _ = AppCore::trigger_diagnostic_capture();
+                if !self.is_game_running() {
+                    self.sync_report_attach_availability(app);
+                    self.refresh_report_preview(app);
+                    return;
                 }
-                s.set_report_attach(next);
+                let next = !s.get_report_attach();
+                if next {
+                    self.report_attach_armed_at = Some(SystemTime::now());
+                    if !self.headless_test_mode {
+                        let _ = AppCore::trigger_diagnostic_capture();
+                    }
+                    s.set_report_attach(true);
+                } else {
+                    self.clear_report_attach_state(app);
+                }
                 self.refresh_report_preview(app);
             }
             "report.send" => {
@@ -3507,8 +3571,14 @@ impl ControllerState {
                         .take(80)
                         .collect()
                 };
-                let screenshot = if s.get_report_attach() {
-                    crate::overlay_worker::capture_live_screenshot_bytes()
+                let attach_requested = s.get_report_attach() && self.is_game_running();
+                let screenshot = if attach_requested && !self.headless_test_mode {
+                    self.report_attach_armed_at.and_then(|ts| {
+                        crate::overlay_worker::capture_live_screenshot_since(
+                            ts,
+                            crate::overlay_worker::SCREENSHOT_WAIT_TIMEOUT,
+                        )
+                    })
                 } else {
                     None
                 };
@@ -3528,11 +3598,16 @@ impl ControllerState {
                     screenshot.as_deref(),
                 )) {
                     Ok(Ok(res)) => {
-                        s.set_report_attach(false);
+                        self.clear_report_attach_state(app);
                         self.close_sheet(app);
+                        let suffix = if attach_requested && screenshot.is_none() {
+                            " (no fresh screenshot was captured)"
+                        } else {
+                            ""
+                        };
                         self.show_toast(
                             app,
-                            &format!("Report {} sent to intake.", res.report_id),
+                            &format!("Report {} sent to intake{suffix}.", res.report_id),
                             None,
                         );
                     }
@@ -4431,5 +4506,70 @@ mod tests {
             1,
             "coalesced drain must run sync_library at most once per tick"
         );
+    }
+
+    #[test]
+    fn report_attach_disabled_when_idle_and_preview_matches_state_379() {
+        boxon_ui::overlay_host::install_headless_platform();
+        let dir = tempfile::tempdir().unwrap();
+        let core = Arc::new(AppCore::new_with_dirs(dir.path().to_path_buf(), true));
+        let (app, _window) =
+            boxon_ui::overlay_host::headless_window(BoxonApp::new).expect("headless BoxonApp");
+        let ctrl = GuiController::attach_headless_for_test(&app, Arc::clone(&core), None);
+
+        // 1. With no game running, ReportProblem disables Attach screenshot and refuses toggle.
+        ctrl.inner
+            .borrow_mut()
+            .open_sheet(&app, SheetKind::ReportProblem);
+        let s = app.global::<AppState>();
+        assert!(
+            s.get_report_attach_disabled(),
+            "Attach screenshot must be disabled in launcher when no game is running"
+        );
+        assert!(
+            !s.get_report_attach_disabled_reason().is_empty(),
+            "disabled Attach screenshot row must explain why it is disabled"
+        );
+        assert!(!s.get_report_attach());
+        assert!(
+            s.get_report_preview().starts_with("No screenshot attached."),
+            "preview must match no-screenshot state: {}",
+            s.get_report_preview()
+        );
+
+        ctrl.inner
+            .borrow_mut()
+            .handle_report_activate(&app, "report.attach");
+        assert!(
+            !s.get_report_attach(),
+            "toggling report.attach while idle must remain off"
+        );
+        assert!(ctrl.inner.borrow().report_attach_armed_at.is_none());
+
+        // 2. While a game is running, Attach screenshot becomes enabled and records an arm timestamp.
+        *core.launch_state.lock().unwrap() = LaunchStatus::Running;
+        ctrl.inner
+            .borrow()
+            .tx
+            .send(UiMsg::Session(SessionEvent::LaunchStatusChanged))
+            .unwrap();
+        ctrl.inner.borrow_mut().drain_messages();
+        assert!(!s.get_report_attach_disabled());
+
+        ctrl.inner
+            .borrow_mut()
+            .handle_report_activate(&app, "report.attach");
+        assert!(s.get_report_attach());
+        assert!(ctrl.inner.borrow().report_attach_armed_at.is_some());
+        assert!(
+            s.get_report_preview().contains("armed (waiting"),
+            "preview must report armed/waiting rather than falsely claiming attached: {}",
+            s.get_report_preview()
+        );
+
+        // 3. Closing the report sheet clears attach state and arm timestamp.
+        ctrl.inner.borrow_mut().close_sheet(&app);
+        assert!(!s.get_report_attach());
+        assert!(ctrl.inner.borrow().report_attach_armed_at.is_none());
     }
 }

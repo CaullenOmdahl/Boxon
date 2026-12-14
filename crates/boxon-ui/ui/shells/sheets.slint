@@ -150,6 +150,8 @@ export component AppSheetHost inherits Sheet {
         prefix: "report";
         text <=> AppState.report-text;
         attach: AppState.report-attach;
+        attach-disabled: AppState.report-attach-disabled;
+        attach-disabled-reason: AppState.report-attach-disabled-reason;
         preview: AppState.report-preview;
         attach-toggled => { AppState.activate("report.attach"); }
         quick-tag(tag) => { AppState.activate("report.tag." + tag); }
