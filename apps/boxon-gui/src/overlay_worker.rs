@@ -314,8 +314,17 @@ fn load_presets_for_overlay(core: &AppCore) -> Vec<PortablePreset> {
     list
 }
 
-const GOVERNOR_DISABLED_REASON: &str =
-    "Unavailable — dynamic governor is not wired to runtime yet (#211).";
+/// Returns `true` when `launch_mode` is one of the locked PortWatch benchmark modes.
+pub(crate) fn is_portwatch_launch_mode(launch_mode: &str) -> bool {
+    launch_mode.eq_ignore_ascii_case("portwatch_rt_on")
+        || launch_mode.eq_ignore_ascii_case("portwatch_rt_off")
+}
+
+/// Returns `true` when the active config locks the Dynamic Profile governor off (`#211`, Rule 8).
+fn governor_locked_by_profile(cfg: &GlobalConfig) -> bool {
+    is_portwatch_launch_mode(&cfg.launch_mode)
+        || matches!(cfg.console_profile.as_str(), "series-s" | "series-x")
+}
 
 fn build_overlay_items(
     core: &AppCore,
@@ -331,16 +340,30 @@ fn build_overlay_items(
     let preset_names: Vec<&str> = preset_list.iter().map(|p| p.name.as_str()).collect();
     let vib_on = cfg.ui_haptics && cfg.rumble_gain_db > -29.0;
 
+    let gov_locked = governor_locked_by_profile(&cfg);
     let mut governor_item = selector(
         "overlay.dynamic-governor",
         "Dynamic governor",
-        "Auto-adjusts render scale and FSR to hold target FPS.",
+        "Auto-adjusts render scale, RCAS sharpening, and detile budget to hold target FPS.",
         &DYNAMIC_GOVERNOR_LABELS,
-        dynamic_governor_index(&cfg.dynamic_profile),
+        dynamic_governor_index(if gov_locked {
+            "off"
+        } else {
+            &cfg.dynamic_profile
+        }),
     );
-    // INVARIANT (#398, Rule 15): Disable until #211 wires a live runtime governor.
-    governor_item.disabled = true;
-    governor_item.disabled_reason = SharedString::from(GOVERNOR_DISABLED_REASON);
+    if gov_locked {
+        // INVARIANT (#211, Rule 8 & Rule 10): Dynamic governor is locked off in Series S/X and
+        // PortWatch profiles so console/benchmark sessions stay deterministic.
+        governor_item.disabled = true;
+        governor_item.disabled_reason = SharedString::from(
+            if is_portwatch_launch_mode(&cfg.launch_mode) {
+                "Locked off in PortWatch"
+            } else {
+                "Custom profile only"
+            },
+        );
+    }
 
     let mut brightness_item = selector(
         "overlay.menu-brightness",
@@ -581,8 +604,14 @@ fn step_overlay_setting(
             apply_fps_index(&mut cfg, next);
         }
         "overlay.dynamic-governor" => {
-            // Disabled until #211 wires a live runtime governor (#398, Rule 15).
-            return;
+            // INVARIANT (#211, Rule 8 & Rule 10): Reject live steps on locked Series S/X and
+            // PortWatch profiles; Custom mode writes `overlay.conf` and bumps `config_epoch`.
+            if governor_locked_by_profile(&cfg) {
+                return;
+            }
+            let cur = dynamic_governor_index(&cfg.dynamic_profile);
+            let next = wrap_step(cur, DYNAMIC_GOVERNOR_VALUES.len(), delta);
+            cfg.dynamic_profile = DYNAMIC_GOVERNOR_VALUES[next].to_owned();
         }
         "overlay.menu-brightness" => {
             if !ui.global::<boxon_ui::Mode>().get_hdr() {
@@ -1886,17 +1915,21 @@ mod tests {
     }
 
     #[test]
-    fn overlay_controls_disable_unwired_governor_and_sdr_brightness_398() {
+    fn overlay_controls_gate_governor_by_profile_and_sdr_brightness_211_398() {
         let dir = tempfile::tempdir().unwrap();
         let core = AppCore::new_with_dirs(dir.path().to_path_buf(), true);
 
+        // Default locked Series X profile keeps dynamic governor disabled (#211, Rule 8).
         let (sdr_items, _, _) = build_overlay_items(&core, false);
         let gov = sdr_items
             .iter()
             .find(|i| i.id.as_str() == "overlay.dynamic-governor")
             .expect("governor row");
-        assert!(gov.disabled, "unwired dynamic governor must be disabled (#398)");
-        assert!(!gov.disabled_reason.is_empty());
+        assert!(
+            gov.disabled,
+            "locked console profile must disable overlay dynamic governor (#211)"
+        );
+        assert_eq!(gov.disabled_reason.as_str(), "Custom profile only");
 
         let bright_sdr = sdr_items
             .iter()
@@ -1905,8 +1938,33 @@ mod tests {
         assert!(bright_sdr.disabled, "menu brightness must be disabled in SDR (#398)");
         assert_eq!(bright_sdr.disabled_reason.as_str(), "HDR only");
 
-        let (hdr_items, _, _) = build_overlay_items(&core, true);
-        let bright_hdr = hdr_items
+        // Custom profile enables overlay dynamic governor (#211).
+        let mut custom_cfg = core.config();
+        custom_cfg.console_profile = "custom".to_owned();
+        custom_cfg.dynamic_profile = "45".to_owned();
+        core.save_and_sync_overlay(custom_cfg).unwrap();
+        let (custom_items, _, _) = build_overlay_items(&core, true);
+        let gov_custom = custom_items
+            .iter()
+            .find(|i| i.id.as_str() == "overlay.dynamic-governor")
+            .expect("governor row in custom");
+        assert!(!gov_custom.disabled, "custom profile must enable overlay dynamic governor (#211)");
+        assert_eq!(gov_custom.index, 2);
+
+        // PortWatch locks dynamic governor off even when console_profile is custom (#211, Rule 8).
+        let mut pw_cfg = core.config();
+        pw_cfg.launch_mode = "portwatch_rt_on".to_owned();
+        core.save_and_sync_overlay(pw_cfg).unwrap();
+        let (pw_items, _, _) = build_overlay_items(&core, true);
+        let gov_pw = pw_items
+            .iter()
+            .find(|i| i.id.as_str() == "overlay.dynamic-governor")
+            .expect("governor row in PortWatch");
+        assert!(gov_pw.disabled, "PortWatch must lock overlay dynamic governor off (#211)");
+        assert_eq!(gov_pw.disabled_reason.as_str(), "Locked off in PortWatch");
+        assert_eq!(gov_pw.index, 0);
+
+        let bright_hdr = pw_items
             .iter()
             .find(|i| i.id.as_str() == "overlay.menu-brightness")
             .expect("brightness row in HDR");
@@ -1965,6 +2023,54 @@ mod tests {
             backups[0].slot_count, 1,
             "per-card Back up must snapshot only the chosen container, not every save"
         );
+    }
+
+    #[test]
+    fn overlay_dynamic_governor_steps_in_custom_mode_and_bumps_config_epoch_211() {
+        install_headless_platform();
+        let dir = tempfile::tempdir().unwrap();
+        let core = Arc::new(AppCore::new_with_dirs(dir.path().to_path_buf(), true));
+        let shm_path = dir.path().join("overlay.shm");
+        let shm = OverlayShm::create(&shm_path).unwrap();
+        let renderer = OverlayRenderer::new(1280, 720).unwrap();
+        let status_until = Cell::new(None);
+        let sink: EventSink = Arc::new(|_| {});
+
+        // Locked Series X profile must reject live overlay steps (#211, Rule 8).
+        let epoch0 = shm.config_epoch();
+        step_overlay_setting(
+            renderer.ui(),
+            &core,
+            "Title",
+            &shm,
+            &sink,
+            &status_until,
+            "overlay.dynamic-governor",
+            1,
+        );
+        assert_eq!(core.config().dynamic_profile, "off");
+        assert_eq!(shm.config_epoch(), epoch0);
+
+        // Switching to Custom enables live stepping, writes overlay.conf, and bumps config_epoch.
+        let mut cfg = core.config();
+        cfg.console_profile = "custom".to_owned();
+        core.save_and_sync_overlay(cfg).unwrap();
+
+        step_overlay_setting(
+            renderer.ui(),
+            &core,
+            "Title",
+            &shm,
+            &sink,
+            &status_until,
+            "overlay.dynamic-governor",
+            1,
+        );
+        assert_eq!(core.config().dynamic_profile, "30");
+        assert_eq!(shm.config_epoch(), epoch0 + 1);
+        let ov_text = std::fs::read_to_string(dir.path().join("overlay.conf")).unwrap();
+        assert!(ov_text.contains("dynamic_profile = on\n"));
+        assert!(ov_text.contains("dynamic_target_fps = 30\n"));
     }
 
     #[test]
