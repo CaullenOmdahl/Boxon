@@ -1806,20 +1806,32 @@ mod tests {
         );
 
         let mut pixels = Vec::new();
-        let mut got_frame = false;
+        let mut last_seq = None;
         for _ in 0..100 {
-            if shm.read_frame_into(&mut pixels).is_some() {
-                got_frame = true;
+            if let Some(meta) = shm.read_frame_into(&mut pixels) {
+                last_seq = Some(meta.seq);
                 break;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(got_frame, "overlay must render initial frame");
+        let initial_seq = last_seq.expect("overlay must render initial frame");
         assert_eq!(shm.config_epoch(), 0);
 
-        // Move down from Preset to Frame rate limit, then step right to change it.
+        // Move down from Preset to Frame rate limit and wait for the worker to render the
+        // focus move before stepping right (avoids a fixed-sleep race under parallel test load).
         assert!(shm.push_nav(shm_nav::DOWN));
-        std::thread::sleep(Duration::from_millis(40));
+        let mut focus_moved = false;
+        for _ in 0..100 {
+            if matches!(
+                shm.read_frame_if_changed(initial_seq, &mut pixels),
+                boxon_formats::overlay_shm::OverlayRead::Updated(_)
+            ) {
+                focus_moved = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(focus_moved, "overlay must process DOWN and publish a new frame before RIGHT");
         assert!(shm.push_nav(shm_nav::RIGHT));
 
         let mut bumped = false;
