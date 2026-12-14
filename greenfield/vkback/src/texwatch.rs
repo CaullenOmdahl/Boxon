@@ -232,6 +232,29 @@ impl TexWatch {
         self.of.keys().copied().collect()
     }
 
+    /// Returns deduplicated IDs of watched textures whose title-address pages overlap `ranges`.
+    // INVARIANT (#231): Indexed by `by_title` (`O(demoted_pages)`) so `refresh_demoted_texwatch`
+    // never scans all `30k+` watched textures on `vkback-live`.
+    pub fn ids_in_title_ranges(&self, ranges: &[(u64, u64)]) -> Vec<u64> {
+        let mut seen = crate::fx::HashSet::default();
+        let mut out = Vec::new();
+        for &(start, len) in ranges {
+            if len == 0 {
+                continue;
+            }
+            for p in pages(start, len) {
+                if let Some(v) = self.by_title.get(&p) {
+                    for &id in v {
+                        if seen.insert(id) {
+                            out.push(id);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
     pub fn title_of(&self, id: u64) -> Option<(u64, u64)> {
         self.of.get(&id).map(|e| e.title)
     }
@@ -880,5 +903,17 @@ mod tests {
         let (barriers, _) = w.take_pending_img_setup();
         assert_eq!(barriers.len(), 1);
         assert_eq!(barriers[0].0.as_raw(), 20);
+    }
+
+    #[test]
+    fn ids_in_title_ranges_matches_overlapping_watched_textures_deduped_231() {
+        let mut w = TexWatch::default();
+        w.add(10, (0x10_0000, 2 * PAGE), vec![]);
+        w.add(20, (0x11_0000, PAGE), vec![]);
+        w.add(30, (0x40_0000, PAGE), vec![]);
+        let mut got = w.ids_in_title_ranges(&[(0x10_0000, 2 * PAGE), (0x11_0000, PAGE)]);
+        got.sort_unstable();
+        assert_eq!(got, vec![10, 20]);
+        assert!(w.ids_in_title_ranges(&[(0x20_0000, PAGE)]).is_empty());
     }
 }

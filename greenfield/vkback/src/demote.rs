@@ -63,14 +63,6 @@ pub fn take_demoted() -> Vec<(u64, u64)> {
 }
 
 #[inline]
-fn overlaps(a_s: u64, a_len: u64, b_s: u64, b_len: u64) -> bool {
-    a_len != 0
-        && b_len != 0
-        && a_s < b_s.saturating_add(b_len)
-        && b_s < a_s.saturating_add(a_len)
-}
-
-#[inline]
 fn merge_intervals(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     ranges.retain(|&(_, len)| len != 0);
     ranges.sort_unstable_by_key(|&(s, _)| s);
@@ -934,13 +926,10 @@ impl VulkanBackend {
             return;
         }
         let Some(tm) = self.tm.as_ref() else { return };
-        let ids = self.res.texw.ids();
+        let ids = self.res.texw.ids_in_title_ranges(ranges);
         let mut updated = 0usize;
         for id in ids {
             let Some((t_start, t_len)) = self.res.texw.title_of(id) else { continue };
-            if !ranges.iter().any(|&(rs, rl)| overlaps(t_start, t_len, rs, rl)) {
-                continue;
-            }
             let dev = backing_ranges_for(tm, t_start, t_len);
             if !dev.is_empty() {
                 self.res.texw.set_dev(id, dev);
