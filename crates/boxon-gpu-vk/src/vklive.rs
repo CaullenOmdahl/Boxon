@@ -650,7 +650,10 @@ pub(crate) fn remaps_released(out: &mut [u64], wait_ms: u64, done: u64) -> Optio
 }
 
 fn sync_overlay_outputs(call: &Call) {
-    boxon_core::live_config::set_overlay_open(call.o[0] != 0);
+    boxon_core::live_config::set_overlay_open((call.o[0] & 1) != 0);
+    if (call.o[0] & 2) != 0 {
+        boxon_core::live_config::trigger_quit_hook();
+    }
     if call.o[1] != 0 {
         boxon_core::live_config::set_live_render_scale(f32::from_bits(call.o[1] as u32));
     }
@@ -728,7 +731,7 @@ pub(crate) fn overlay_nav(action: u64) -> bool {
     let st = unsafe { crate::unixgate::dispatch(c.dispatch, c.funcs, OP_LIVE_OVERLAY, (&raw mut call).cast()) };
     if st == 0 {
         sync_overlay_outputs(&call);
-        call.o[0] != 0
+        (call.o[0] & 1) != 0
     } else {
         false
     }

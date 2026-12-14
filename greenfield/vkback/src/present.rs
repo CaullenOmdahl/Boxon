@@ -901,8 +901,11 @@ impl Presenter {
                 crate::hotkey::key(0x78);
             }
             if quit_req {
-                log("vkback live: quit requested by external overlay; exiting");
-                std::process::exit(0);
+                // INVARIANT (#397): Never call `std::process::exit(0)` from the present thread;
+                // signal the PE side via `config_overlay::set_quit_requested()` so
+                // `lifecycle::end_title()` runs title suspend/save-flush routines cleanly.
+                log("vkback live: quit requested by external overlay; requesting clean title shutdown");
+                crate::config_overlay::set_quit_requested();
             }
         }
         let fps_cap = crate::config_overlay::fps_limit();
