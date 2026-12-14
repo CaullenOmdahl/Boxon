@@ -155,6 +155,182 @@ pub(crate) fn d3d12_sync_to_vk(sync: u32) -> vk::PipelineStageFlags2 {
     out
 }
 
+/// Graphics-only `VkPipelineStageFlags2` bits that are illegal on a `COMPUTE`-only queue family
+/// (`VUID-VkMemoryBarrier2-srcStageMask-03906` / `dstStageMask-03906`, `#264`).
+pub(crate) const GRAPHICS_ONLY_STAGES2: vk::PipelineStageFlags2 = vk::PipelineStageFlags2::from_raw(
+    vk::PipelineStageFlags2::ALL_GRAPHICS.as_raw()
+        | vk::PipelineStageFlags2::VERTEX_INPUT.as_raw()
+        | vk::PipelineStageFlags2::INDEX_INPUT.as_raw()
+        | vk::PipelineStageFlags2::VERTEX_ATTRIBUTE_INPUT.as_raw()
+        | vk::PipelineStageFlags2::VERTEX_SHADER.as_raw()
+        | vk::PipelineStageFlags2::TESSELLATION_CONTROL_SHADER.as_raw()
+        | vk::PipelineStageFlags2::TESSELLATION_EVALUATION_SHADER.as_raw()
+        | vk::PipelineStageFlags2::GEOMETRY_SHADER.as_raw()
+        | vk::PipelineStageFlags2::FRAGMENT_SHADER.as_raw()
+        | vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS.as_raw()
+        | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS.as_raw()
+        | vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT.as_raw()
+        | vk::PipelineStageFlags2::PRE_RASTERIZATION_SHADERS.as_raw()
+        | vk::PipelineStageFlags2::TASK_SHADER_EXT.as_raw()
+        | vk::PipelineStageFlags2::MESH_SHADER_EXT.as_raw()
+        | vk::PipelineStageFlags2::FRAGMENT_SHADING_RATE_ATTACHMENT_KHR.as_raw()
+        | vk::PipelineStageFlags2::RESOLVE.as_raw()
+        | vk::PipelineStageFlags2::BLIT.as_raw(),
+);
+
+/// Graphics-only `VkAccessFlags2` bits that are illegal on a `COMPUTE`-only queue family
+/// (`VUID-VkMemoryBarrier2-srcAccessMask-03900` / `dstAccessMask-03900`, `#264`).
+pub(crate) const GRAPHICS_ONLY_ACCESS2: vk::AccessFlags2 = vk::AccessFlags2::from_raw(
+    vk::AccessFlags2::INDEX_READ.as_raw()
+        | vk::AccessFlags2::VERTEX_ATTRIBUTE_READ.as_raw()
+        | vk::AccessFlags2::INPUT_ATTACHMENT_READ.as_raw()
+        | vk::AccessFlags2::COLOR_ATTACHMENT_READ.as_raw()
+        | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE.as_raw()
+        | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ.as_raw()
+        | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE.as_raw()
+        | vk::AccessFlags2::FRAGMENT_SHADING_RATE_ATTACHMENT_READ_KHR.as_raw(),
+);
+
+/// Sanitizes a `VkPipelineStageFlags2` mask for a `COMPUTE | TRANSFER` queue family (`#264`).
+///
+/// INVARIANT (#264): A compute-family command buffer must never carry graphics-only pipeline
+/// stages. If a non-empty stage mask consisted solely of graphics-only stages, it degrades to
+/// `ALL_COMMANDS` rather than `NONE` so ordering is never silently dropped.
+#[inline]
+pub(crate) fn sanitize_compute_stage2(stage: vk::PipelineStageFlags2) -> vk::PipelineStageFlags2 {
+    if stage.is_empty() {
+        return vk::PipelineStageFlags2::NONE;
+    }
+    let cleaned = stage & !GRAPHICS_ONLY_STAGES2;
+    if cleaned.is_empty() {
+        vk::PipelineStageFlags2::ALL_COMMANDS
+    } else {
+        cleaned
+    }
+}
+
+/// Sanitizes a `VkAccessFlags2` mask against its already-sanitized `COMPUTE`-family stage mask (`#264`).
+#[inline]
+pub(crate) fn sanitize_compute_access2(
+    access: vk::AccessFlags2,
+    sanitized_stage: vk::PipelineStageFlags2,
+) -> vk::AccessFlags2 {
+    let no_access_stages = vk::PipelineStageFlags2::TOP_OF_PIPE | vk::PipelineStageFlags2::BOTTOM_OF_PIPE;
+    if sanitized_stage.is_empty() || (sanitized_stage & !no_access_stages).is_empty() {
+        return vk::AccessFlags2::NONE;
+    }
+    access & !GRAPHICS_ONLY_ACCESS2
+}
+
+/// Sanitizes a `VkMemoryBarrier2` for recording onto a `COMPUTE`-only command pool (`#264`).
+#[inline]
+pub(crate) fn sanitize_compute_memory_barrier2(
+    mut b: vk::MemoryBarrier2<'static>,
+) -> vk::MemoryBarrier2<'static> {
+    let src_stage = sanitize_compute_stage2(b.src_stage_mask);
+    let dst_stage = sanitize_compute_stage2(b.dst_stage_mask);
+    b.src_stage_mask = src_stage;
+    b.dst_stage_mask = dst_stage;
+    b.src_access_mask = sanitize_compute_access2(b.src_access_mask, src_stage);
+    b.dst_access_mask = sanitize_compute_access2(b.dst_access_mask, dst_stage);
+    b
+}
+
+/// Sanitizes a `VkBufferMemoryBarrier2` for recording onto a `COMPUTE`-only command pool (`#264`).
+#[inline]
+pub(crate) fn sanitize_compute_buffer_barrier2(
+    mut b: vk::BufferMemoryBarrier2<'static>,
+) -> vk::BufferMemoryBarrier2<'static> {
+    let src_stage = sanitize_compute_stage2(b.src_stage_mask);
+    let dst_stage = sanitize_compute_stage2(b.dst_stage_mask);
+    b.src_stage_mask = src_stage;
+    b.dst_stage_mask = dst_stage;
+    b.src_access_mask = sanitize_compute_access2(b.src_access_mask, src_stage);
+    b.dst_access_mask = sanitize_compute_access2(b.dst_access_mask, dst_stage);
+    b
+}
+
+/// Sanitizes a `VkImageMemoryBarrier2` for recording onto a `COMPUTE`-only command pool (`#264`).
+#[inline]
+pub(crate) fn sanitize_compute_image_barrier2(
+    mut b: vk::ImageMemoryBarrier2<'static>,
+) -> vk::ImageMemoryBarrier2<'static> {
+    let src_stage = sanitize_compute_stage2(b.src_stage_mask);
+    let dst_stage = sanitize_compute_stage2(b.dst_stage_mask);
+    b.src_stage_mask = src_stage;
+    b.dst_stage_mask = dst_stage;
+    b.src_access_mask = sanitize_compute_access2(b.src_access_mask, src_stage);
+    b.dst_access_mask = sanitize_compute_access2(b.dst_access_mask, dst_stage);
+    b
+}
+
+/// Sanitizes a legacy `VkPipelineStageFlags` mask for a `COMPUTE`-only command pool (`#264`).
+#[inline]
+pub(crate) fn sanitize_compute_stage_legacy(stage: vk::PipelineStageFlags) -> vk::PipelineStageFlags {
+    const GFX_ONLY: vk::PipelineStageFlags = vk::PipelineStageFlags::from_raw(
+        vk::PipelineStageFlags::ALL_GRAPHICS.as_raw()
+            | vk::PipelineStageFlags::VERTEX_INPUT.as_raw()
+            | vk::PipelineStageFlags::VERTEX_SHADER.as_raw()
+            | vk::PipelineStageFlags::TESSELLATION_CONTROL_SHADER.as_raw()
+            | vk::PipelineStageFlags::TESSELLATION_EVALUATION_SHADER.as_raw()
+            | vk::PipelineStageFlags::GEOMETRY_SHADER.as_raw()
+            | vk::PipelineStageFlags::FRAGMENT_SHADER.as_raw()
+            | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS.as_raw()
+            | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS.as_raw()
+            | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT.as_raw()
+            | vk::PipelineStageFlags::TASK_SHADER_EXT.as_raw()
+            | vk::PipelineStageFlags::MESH_SHADER_EXT.as_raw()
+            | vk::PipelineStageFlags::FRAGMENT_SHADING_RATE_ATTACHMENT_KHR.as_raw(),
+    );
+    if stage.is_empty() {
+        return vk::PipelineStageFlags::empty();
+    }
+    let cleaned = stage & !GFX_ONLY;
+    if cleaned.is_empty() {
+        vk::PipelineStageFlags::ALL_COMMANDS
+    } else {
+        cleaned
+    }
+}
+
+/// Sanitizes a legacy `VkAccessFlags` mask for a `COMPUTE`-only command pool (`#264`).
+#[inline]
+pub(crate) fn sanitize_compute_access_legacy(
+    access: vk::AccessFlags,
+    sanitized_stage: vk::PipelineStageFlags,
+) -> vk::AccessFlags {
+    const GFX_ONLY: vk::AccessFlags = vk::AccessFlags::from_raw(
+        vk::AccessFlags::INDEX_READ.as_raw()
+            | vk::AccessFlags::VERTEX_ATTRIBUTE_READ.as_raw()
+            | vk::AccessFlags::INPUT_ATTACHMENT_READ.as_raw()
+            | vk::AccessFlags::COLOR_ATTACHMENT_READ.as_raw()
+            | vk::AccessFlags::COLOR_ATTACHMENT_WRITE.as_raw()
+            | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ.as_raw()
+            | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE.as_raw()
+            | vk::AccessFlags::FRAGMENT_SHADING_RATE_ATTACHMENT_READ_KHR.as_raw(),
+    );
+    let no_access_stages = vk::PipelineStageFlags::TOP_OF_PIPE | vk::PipelineStageFlags::BOTTOM_OF_PIPE;
+    if sanitized_stage.is_empty() || (sanitized_stage & !no_access_stages).is_empty() {
+        return vk::AccessFlags::empty();
+    }
+    access & !GFX_ONLY
+}
+
+/// Maps `D3D12_BARRIER_SYNC` stage bits to `VkPipelineStageFlags2`, sanitizing for `COMPUTE`-only
+/// queues when `kind == QueueFamilyKind::Compute` (`#264`).
+#[allow(dead_code)] // Wired in #264 Phase 3 (title kind == 2 queue routing).
+#[inline]
+pub(crate) fn d3d12_sync_to_vk_for_queue(
+    sync: u32,
+    kind: crate::tape::QueueFamilyKind,
+) -> vk::PipelineStageFlags2 {
+    let raw = d3d12_sync_to_vk(sync);
+    match kind {
+        crate::tape::QueueFamilyKind::Graphics => raw,
+        crate::tape::QueueFamilyKind::Compute => sanitize_compute_stage2(raw),
+    }
+}
+
 /// Folds one Enhanced Barrier item's `(sync, access)` pair into an accumulated [`EBarrierNeed`] (#227).
 #[inline]
 pub(crate) fn merge_ebarrier_need(
@@ -1344,5 +1520,51 @@ mod tests {
         assert!(pre_op_needs_sync_mark(
             false, "op: draw", false, false, false, false, &SyncScopes::default(), false, true, false, false
         ));
+    }
+
+    #[test]
+    fn compute_barrier_sanitizer_strips_graphics_stages_and_accesses_264() {
+        use vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
+
+        // Pure graphics stage degrades to ALL_COMMANDS (never NONE).
+        assert_eq!(sanitize_compute_stage2(S::ALL_GRAPHICS), S::ALL_COMMANDS);
+        assert_eq!(sanitize_compute_stage2(S::VERTEX_SHADER | S::FRAGMENT_SHADER | S::COLOR_ATTACHMENT_OUTPUT), S::ALL_COMMANDS);
+        // NONE stays NONE.
+        assert_eq!(sanitize_compute_stage2(S::NONE), S::NONE);
+        // Mixed compute + graphics keeps only compute/transfer/indirect/AS stages.
+        let mixed = S::COMPUTE_SHADER | S::ALL_GRAPHICS | S::DRAW_INDIRECT | S::ALL_TRANSFER | S::ACCELERATION_STRUCTURE_BUILD_KHR;
+        let cleaned = sanitize_compute_stage2(mixed);
+        assert_eq!(cleaned, S::COMPUTE_SHADER | S::DRAW_INDIRECT | S::ALL_TRANSFER | S::ACCELERATION_STRUCTURE_BUILD_KHR);
+        assert!(!cleaned.intersects(GRAPHICS_ONLY_STAGES2));
+
+        // MemoryBarrier2 sanitization strips graphics access bits and clears accesses on TOP_OF_PIPE.
+        let b = sanitize_compute_memory_barrier2(
+            vk::MemoryBarrier2::default()
+                .src_stage_mask(S::ALL_GRAPHICS | S::ALL_TRANSFER)
+                .src_access_mask(A::COLOR_ATTACHMENT_WRITE | A::DEPTH_STENCIL_ATTACHMENT_WRITE | A::TRANSFER_WRITE)
+                .dst_stage_mask(S::ALL_GRAPHICS)
+                .dst_access_mask(A::VERTEX_ATTRIBUTE_READ | A::SHADER_READ | A::INDIRECT_COMMAND_READ),
+        );
+        assert_eq!(b.src_stage_mask, S::ALL_TRANSFER);
+        assert_eq!(b.src_access_mask, A::TRANSFER_WRITE);
+        assert_eq!(b.dst_stage_mask, S::ALL_COMMANDS);
+        assert_eq!(b.dst_access_mask, A::SHADER_READ | A::INDIRECT_COMMAND_READ);
+
+        let top = sanitize_compute_memory_barrier2(
+            vk::MemoryBarrier2::default()
+                .src_stage_mask(S::TOP_OF_PIPE)
+                .src_access_mask(A::SHADER_WRITE)
+                .dst_stage_mask(S::COMPUTE_SHADER)
+                .dst_access_mask(A::SHADER_READ),
+        );
+        assert_eq!(top.src_access_mask, A::NONE);
+        assert_eq!(top.dst_access_mask, A::SHADER_READ);
+
+        // d3d12_sync_to_vk_for_queue never emits graphics-only stages on Compute.
+        for bit in [0x1, 0x2, 0x4, 0x8, 0x10, 0x20, 0x40, 0x80, 0x100, 0x200, 0x400, 0x800, 0x1000, 0x2000, 0x4000, 0x8000, 0x0080_0000, 0x0100_0000] {
+            let st = d3d12_sync_to_vk_for_queue(bit, crate::tape::QueueFamilyKind::Compute);
+            assert!(!st.intersects(GRAPHICS_ONLY_STAGES2), "bit {bit:#x} leaked graphics stage {st:?}");
+            assert!(!st.is_empty(), "bit {bit:#x} degraded to empty");
+        }
     }
 }

@@ -94,11 +94,14 @@ impl VulkanBackend {
         // window accesses (`slice >= FLAT_VIEWS`) read zeros and drop writes without GPUVM faults,
         // while keeping per-element BDA offsets purely linear for RADV `global_load_dwordx4`
         // auto-vectorization.
-        let null_ci = vk::BufferCreateInfo::default()
-            .size(FLAT_BDA_NULL_BYTES)
-            .flags(vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY)
-            .usage(vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS);
-        match unsafe { self.d.dev.create_buffer(&null_ci, None) } {
+        let null_res = unsafe {
+            self.d.create_shared_buffer(
+                FLAT_BDA_NULL_BYTES,
+                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+                vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY,
+            )
+        };
+        match null_res {
             Ok(null_buf) => {
                 let null_da = unsafe {
                     self.d.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(null_buf))

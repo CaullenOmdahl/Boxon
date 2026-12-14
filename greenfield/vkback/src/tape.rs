@@ -60,6 +60,129 @@ pub fn real(cbs: &[vk::CommandBuffer]) -> Vec<vk::CommandBuffer> {
     cbs.iter().copied().filter(|c| !is_virtual(*c)).collect()
 }
 
+/// Queue family targeted by a recorded command buffer or [`Batch`] (`#264`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum QueueFamilyKind {
+    #[default]
+    Graphics,
+    Compute,
+}
+
+/// Returns `true` when `op` is legal to record into a `COMPUTE | TRANSFER`-only command pool
+/// (`#264`). Any graphics-only command (render passes, draws, graphics pipeline/descriptor binds,
+/// dynamic raster state, depth clears, resolves) returns `false`.
+pub fn is_compute_safe_op(op: &Op) -> bool {
+    match op {
+        Op::MemBarrier(..)
+        | Op::Barrier(..)
+        | Op::MemBarrier2(..)
+        | Op::Barrier2(..)
+        | Op::CopyBuffer(..)
+        | Op::CopyBufferToImage(..)
+        | Op::CopyImageToBuffer(..)
+        | Op::CopyImage(..)
+        | Op::ClearColor(..)
+        | Op::Push { .. }
+        | Op::UpdateBuffer { .. }
+        | Op::Dispatch(..)
+        | Op::DispatchIndirect(..)
+        | Op::FillBuffer(..)
+        | Op::Timestamp2(..)
+        | Op::ResetQueryPool(..)
+        | Op::BeginQuery(..)
+        | Op::EndQuery(..)
+        | Op::BeginLabel { .. }
+        | Op::EndLabel => true,
+        Op::BindPipeline(bp, _)
+        | Op::BindDescriptors(bp, _, _)
+        | Op::BindEmbeddedSamplers(bp, _) => *bp == vk::PipelineBindPoint::COMPUTE,
+        Op::ResolveImage(..)
+        | Op::ClearDepth(..)
+        | Op::ClearAttachments(..)
+        | Op::BeginRendering(..)
+        | Op::EndRendering
+        | Op::BindVertexBuffer { .. }
+        | Op::BindVertexBuffers(..)
+        | Op::BindIndexBuffer(..)
+        | Op::BindIndexBuffer2(..)
+        | Op::Draw(..)
+        | Op::DrawIndexed(..)
+        | Op::DrawIndirect(..)
+        | Op::DrawIndexedIndirect(..)
+        | Op::DrawMesh(..)
+        | Op::DrawMeshIndirect(..)
+        | Op::Viewport(..)
+        | Op::Viewports(..)
+        | Op::Scissor(..)
+        | Op::Scissors(..)
+        | Op::StencilReference(..)
+        | Op::StencilWriteMask(..)
+        | Op::BlendConstants(..)
+        | Op::DepthBounds(..)
+        | Op::DepthWriteEnable(..)
+        | Op::PrimitiveTopology(..)
+        | Op::PrimitiveRestartEnable(..)
+        | Op::FragmentShadingRate(..) => false,
+    }
+}
+
+/// Sanitizes `op` for replay onto a `COMPUTE`-only command pool (`#264`).
+/// Returns `None` if `op` is illegal on a compute queue (`!is_compute_safe_op(op)`).
+pub fn sanitize_op_for_compute(op: &Op) -> Option<Op> {
+    if !is_compute_safe_op(op) {
+        return None;
+    }
+    Some(match op {
+        Op::MemBarrier2(m) => Op::MemBarrier2(crate::sync::sanitize_compute_memory_barrier2(*m)),
+        Op::Barrier2(b) => {
+            let mut out = (**b).clone();
+            for m in &mut out.mem {
+                *m = crate::sync::sanitize_compute_memory_barrier2(*m);
+            }
+            for buf in &mut out.buf {
+                *buf = crate::sync::sanitize_compute_buffer_barrier2(*buf);
+            }
+            for img in &mut out.img {
+                *img = crate::sync::sanitize_compute_image_barrier2(*img);
+            }
+            Op::Barrier2(Box::new(out))
+        }
+        Op::MemBarrier(s, d, dep, m) => {
+            let ss = crate::sync::sanitize_compute_stage_legacy(*s);
+            let ds = crate::sync::sanitize_compute_stage_legacy(*d);
+            let mut mm = *m;
+            mm.src_access_mask = crate::sync::sanitize_compute_access_legacy(mm.src_access_mask, ss);
+            mm.dst_access_mask = crate::sync::sanitize_compute_access_legacy(mm.dst_access_mask, ds);
+            Op::MemBarrier(ss, ds, *dep, mm)
+        }
+        Op::Barrier(b) => {
+            let mut out = (**b).clone();
+            out.src = crate::sync::sanitize_compute_stage_legacy(out.src);
+            out.dst = crate::sync::sanitize_compute_stage_legacy(out.dst);
+            for m in &mut out.mem {
+                m.src_access_mask = crate::sync::sanitize_compute_access_legacy(m.src_access_mask, out.src);
+                m.dst_access_mask = crate::sync::sanitize_compute_access_legacy(m.dst_access_mask, out.dst);
+            }
+            for buf in &mut out.buf {
+                buf.src_access_mask = crate::sync::sanitize_compute_access_legacy(buf.src_access_mask, out.src);
+                buf.dst_access_mask = crate::sync::sanitize_compute_access_legacy(buf.dst_access_mask, out.dst);
+            }
+            for img in &mut out.img {
+                img.src_access_mask = crate::sync::sanitize_compute_access_legacy(img.src_access_mask, out.src);
+                img.dst_access_mask = crate::sync::sanitize_compute_access_legacy(img.dst_access_mask, out.dst);
+            }
+            Op::Barrier(Box::new(out))
+        }
+        Op::Timestamp2(s, p, q) => Op::Timestamp2(crate::sync::sanitize_compute_stage2(*s), *p, *q),
+        Op::Push { layout, stages, offset, at, len } => {
+            let cleaned = *stages & vk::ShaderStageFlags::COMPUTE;
+            let stages = if cleaned.is_empty() { vk::ShaderStageFlags::COMPUTE } else { cleaned };
+            Op::Push { layout: *layout, stages, offset: *offset, at: *at, len: *len }
+        }
+        other => other.clone(),
+    })
+}
+
 /// The device functions a replay calls (shared with the workers).
 #[derive(Clone)]
 pub struct Fns {
@@ -330,6 +453,18 @@ impl Store {
     /// The tapes of the virtual command buffers in `cbs` as one batch for submission `serial`; None
     /// when `cbs` has none.
     pub fn batch(&self, cbs: &[vk::CommandBuffer], serial: u64) -> Option<Batch> {
+        self.batch_for(cbs, serial, vk::Semaphore::null(), QueueFamilyKind::Graphics)
+    }
+
+    /// Like [`Self::batch`], tagging the batch with its target [`QueueFamilyKind`] and retirement
+    /// `timeline` (`#264`).
+    pub fn batch_for(
+        &self,
+        cbs: &[vk::CommandBuffer],
+        serial: u64,
+        timeline: vk::Semaphore,
+        kind: QueueFamilyKind,
+    ) -> Option<Batch> {
         let mut ids = vec![];
         let mut data = vec![];
         let mut t = self.tapes.borrow_mut();
@@ -355,6 +490,8 @@ impl Store {
             left: Mutex::new(()),
             cv: Condvar::new(),
             serial,
+            timeline,
+            kind,
         })
     }
 
@@ -430,9 +567,12 @@ impl TapeQueue {
 /// The renderer's side: virtual command buffers, their tapes, the workers.
 pub struct Tape {
     pub f: Arc<Fns>,
-    /// The renderer's command pool (real command buffers).
+    /// The renderer's command pool (real graphics command buffers).
     pool: vk::CommandPool,
     family: u32,
+    /// Optional renderer command pool + queue family for title async compute lists (`#264`).
+    compute_pool: Option<vk::CommandPool>,
+    compute_family: Option<u32>,
     pub store: Store,
     /// Whether the current list's command buffers are virtual (set at its start, `taping`).
     pub list_taping: Cell<bool>,
@@ -440,20 +580,51 @@ pub struct Tape {
     workers: RefCell<Vec<std::thread::JoinHandle<()>>>,
     /// Replays on the renderer when no worker thread could be started (deliberate fallback).
     fallback: RefCell<Option<WorkerState>>,
+    /// Compute-family fallback pool when no worker thread could be started (`#264`).
+    fallback_comp: RefCell<Option<WorkerState>>,
     /// Batches handed to the workers whose command buffers are not submitted yet (`flush_held`).
     pub pending: RefCell<Vec<Arc<Batch>>>,
     /// Command buffers whose replay failed (submitted without them), since the last ask.
     failed: Arc<AtomicU64>,
-    /// The life of every real command buffer of the renderer's pool (`cbpool.rs`).
+    /// The life of every real command buffer of the renderer's graphics pool (`cbpool.rs`).
     pub ledger: crate::cbpool::Ledger,
+    /// The life of every real command buffer of the renderer's compute pool (`#264`).
+    /// Kept separate from `ledger` so graphics and compute command buffers can never cross-recycle.
+    pub compute_ledger: crate::cbpool::Ledger,
     /// Which bind points of the command buffer being recorded have descriptor buffers bound
     /// (desccheck.rs; `VulkanBackend::bind_cached` checks its cache against it).
     pub desc: crate::desccheck::Bound,
 }
 
 impl Tape {
-    pub fn new(f: Fns, pool: vk::CommandPool, family: u32) -> Tape {
-        Tape { f: Arc::new(f), pool, family, store: Store::default(), list_taping: Cell::new(false), queue: Arc::new(TapeQueue::default()), workers: Default::default(), fallback: Default::default(), pending: Default::default(), failed: Default::default(), ledger: Default::default(), desc: Default::default() }
+    pub fn new(
+        f: Fns,
+        pool: vk::CommandPool,
+        family: u32,
+        compute: Option<(vk::CommandPool, u32)>,
+    ) -> Tape {
+        let (compute_pool, compute_family) = match compute {
+            Some((p, fam)) => (Some(p), Some(fam)),
+            None => (None, None),
+        };
+        Tape {
+            f: Arc::new(f),
+            pool,
+            family,
+            compute_pool,
+            compute_family,
+            store: Store::default(),
+            list_taping: Cell::new(false),
+            queue: Arc::new(TapeQueue::default()),
+            workers: Default::default(),
+            fallback: Default::default(),
+            fallback_comp: Default::default(),
+            pending: Default::default(),
+            failed: Default::default(),
+            ledger: Default::default(),
+            compute_ledger: Default::default(),
+            desc: Default::default(),
+        }
     }
 
     fn push(&self, cb: vk::CommandBuffer, op: Op) {
@@ -463,7 +634,19 @@ impl Tape {
     /// A command buffer for a list (or one of its epochs or prologues), recording: virtual when the
     /// list is taped (`list_taping`), else allocated from the renderer's pool and begun.
     pub fn new_cb(&self) -> vk::CommandBuffer {
-        let cb = if self.list_taping.get() { self.store.open() } else { self.ledger.alloc(&self.f.dev, self.pool).unwrap() };
+        self.new_cb_for(QueueFamilyKind::Graphics)
+    }
+
+    /// Like [`Self::new_cb`], targeting `kind` (`Graphics` or `Compute`, `#264`).
+    pub fn new_cb_for(&self, kind: QueueFamilyKind) -> vk::CommandBuffer {
+        let cb = if self.list_taping.get() {
+            self.store.open()
+        } else {
+            match (kind, self.compute_pool) {
+                (QueueFamilyKind::Compute, Some(cpool)) => self.compute_ledger.alloc(&self.f.dev, cpool).unwrap(),
+                _ => self.ledger.alloc(&self.f.dev, self.pool).unwrap(),
+            }
+        };
         self.desc.fresh(cb);
         cb
     }
@@ -496,14 +679,38 @@ impl Tape {
     /// At an Execute's submit (after `bump_serial`): hands the tapes of the virtual command buffers in
     /// `cbs` to the shared work-stealing worker pool, to be in Vulkan once `wait` returns.
     pub fn take(&self, cbs: &[vk::CommandBuffer], serial: u64, timeline: vk::Semaphore) -> Option<Arc<Batch>> {
-        let b = Arc::new(self.store.batch(cbs, serial)?);
+        self.take_for(cbs, serial, timeline, QueueFamilyKind::Graphics)
+    }
+
+    /// Like [`Self::take`], recording virtual command buffers onto the pool for `kind` (`#264`).
+    pub fn take_for(
+        &self,
+        cbs: &[vk::CommandBuffer],
+        serial: u64,
+        timeline: vk::Semaphore,
+        kind: QueueFamilyKind,
+    ) -> Option<Arc<Batch>> {
+        let eff_kind = match (kind, self.compute_family) {
+            (QueueFamilyKind::Compute, Some(_)) => QueueFamilyKind::Compute,
+            _ => QueueFamilyKind::Graphics,
+        };
+        let b = Arc::new(self.store.batch_for(cbs, serial, timeline, eff_kind)?);
         let n = b.tapes.len();
         let want = (REC_THREADS.get() as usize).clamp(1, MAX_THREADS);
         let mut w = self.workers.borrow_mut();
         while w.len() < want {
-            let (f, family, q, failed) = (self.f.clone(), self.family, self.queue.clone(), self.failed.clone());
+            let (f, family, comp_fam, q, failed) = (
+                self.f.clone(),
+                self.family,
+                self.compute_family,
+                self.queue.clone(),
+                self.failed.clone(),
+            );
             let k = w.len();
-            match std::thread::Builder::new().name(format!("vkback-rec{k}")).spawn(move || worker(&f, family, timeline, &q, &failed)) {
+            match std::thread::Builder::new()
+                .name(format!("vkback-rec{k}"))
+                .spawn(move || worker(&f, family, comp_fam, timeline, &q, &failed))
+            {
                 Ok(h) => w.push(h),
                 Err(_) => break,
             }
@@ -511,10 +718,14 @@ impl Tape {
         // INVARIANT (#199): Shared work-stealing TapeQueue prevents 1..7-tape batches from pinning to
         // worker 0 while idle workers sleep, and exact wakeup counts avoid thundering-herd futex churn.
         if w.is_empty() {
-            let mut fb = self.fallback.borrow_mut();
-            let st = fb.get_or_insert_with(|| WorkerState { pool: make_pool(&self.f.dev, self.family), free: vec![], inflight: Default::default() });
+            let (fb_cell, fam) = match eff_kind {
+                QueueFamilyKind::Compute => (&self.fallback_comp, self.compute_family.unwrap_or(self.family)),
+                QueueFamilyKind::Graphics => (&self.fallback, self.family),
+            };
+            let mut fb = fb_cell.borrow_mut();
+            let st = fb.get_or_insert_with(|| WorkerState { pool: make_pool(&self.f.dev, fam), free: vec![], inflight: Default::default() });
             st.retire(&self.f, timeline);
-            st.run(&b, &self.failed, |t, st| st.record(&self.f, timeline, t));
+            st.run(&b, &self.failed, |t, st| st.record(&self.f, timeline, eff_kind, t));
         } else {
             self.queue.push(b.clone(), n);
         }
@@ -537,6 +748,9 @@ impl Tape {
         if let Some(st) = self.fallback.borrow_mut().take() {
             unsafe { self.f.dev.destroy_command_pool(st.pool, None) };
         }
+        if let Some(st) = self.fallback_comp.borrow_mut().take() {
+            unsafe { self.f.dev.destroy_command_pool(st.pool, None) };
+        }
     }
 }
 
@@ -553,6 +767,8 @@ pub struct Batch {
     left: Mutex<()>,
     cv: Condvar,
     serial: u64,
+    timeline: vk::Semaphore,
+    kind: QueueFamilyKind,
 }
 
 // SAFETY: Every `tapes[i]` slot is claimed at most once by a single thread; completion is
@@ -683,7 +899,7 @@ impl WorkerState {
         }
     }
 
-    fn record(&mut self, f: &Fns, timeline: vk::Semaphore, t: &TapeData) -> Option<vk::CommandBuffer> {
+    fn record(&mut self, f: &Fns, timeline: vk::Semaphore, kind: QueueFamilyKind, t: &TapeData) -> Option<vk::CommandBuffer> {
         unsafe {
             if self.free.is_empty() {
                 self.retire(f, timeline);
@@ -697,7 +913,17 @@ impl WorkerState {
                 return None;
             }
             for op in &t.ops {
-                replay(f, cb, op, &t.bytes);
+                match kind {
+                    QueueFamilyKind::Graphics => replay(f, cb, op, &t.bytes),
+                    QueueFamilyKind::Compute => {
+                        let Some(sanitized) = sanitize_op_for_compute(op) else {
+                            let _ = f.dev.end_command_buffer(cb);
+                            self.free.push(cb);
+                            return None;
+                        };
+                        replay(f, cb, &sanitized, &t.bytes);
+                    }
+                }
             }
             if f.dev.end_command_buffer(cb).is_err() {
                 self.free.push(cb);
@@ -720,28 +946,65 @@ impl WorkerState {
     }
 }
 
-fn worker(f: &Fns, family: u32, timeline: vk::Semaphore, q: &TapeQueue, failed: &AtomicU64) {
+fn worker(
+    f: &Fns,
+    family: u32,
+    compute_family: Option<u32>,
+    default_timeline: vk::Semaphore,
+    q: &TapeQueue,
+    failed: &AtomicU64,
+) {
     ccd::pin(ccd::Group::Renderer);
     crate::submit::boost_thread_priority();
-    let mut st = WorkerState { pool: make_pool(&f.dev, family), free: vec![], inflight: Default::default() };
-    if st.pool != vk::CommandPool::null() {
-        st.alloc_cbs(&f.dev, 16);
+    let mut gfx = WorkerState { pool: make_pool(&f.dev, family), free: vec![], inflight: Default::default() };
+    if gfx.pool != vk::CommandPool::null() {
+        gfx.alloc_cbs(&f.dev, 16);
     }
+    let mut comp: Option<WorkerState> = None;
     while let Some((b, i)) = q.pop() {
-        if st.pool == vk::CommandPool::null() {
-            // No pool: every tape of the batch fails (counted), so the batch still completes.
-            st.pool = make_pool(&f.dev, family);
-            if st.pool != vk::CommandPool::null() {
-                st.alloc_cbs(&f.dev, 16);
+        let tl = if b.timeline != vk::Semaphore::null() { b.timeline } else { default_timeline };
+        match (b.kind, compute_family) {
+            (QueueFamilyKind::Compute, Some(cfam)) => {
+                let st = comp.get_or_insert_with(|| {
+                    let mut s = WorkerState { pool: make_pool(&f.dev, cfam), free: vec![], inflight: Default::default() };
+                    if s.pool != vk::CommandPool::null() {
+                        s.alloc_cbs(&f.dev, 8);
+                    }
+                    s
+                });
+                if st.pool == vk::CommandPool::null() {
+                    st.pool = make_pool(&f.dev, cfam);
+                    if st.pool != vk::CommandPool::null() {
+                        st.alloc_cbs(&f.dev, 8);
+                    }
+                }
+                if st.inflight.len() >= 64 {
+                    st.retire(f, tl);
+                }
+                st.run_one(&b, i, failed, |t, st| st.record(f, tl, QueueFamilyKind::Compute, t));
+            }
+            _ => {
+                if gfx.pool == vk::CommandPool::null() {
+                    // No pool: every tape of the batch fails (counted), so the batch still completes.
+                    gfx.pool = make_pool(&f.dev, family);
+                    if gfx.pool != vk::CommandPool::null() {
+                        gfx.alloc_cbs(&f.dev, 16);
+                    }
+                }
+                if gfx.inflight.len() >= 64 {
+                    gfx.retire(f, tl);
+                }
+                gfx.run_one(&b, i, failed, |t, st| st.record(f, tl, QueueFamilyKind::Graphics, t));
             }
         }
-        if st.inflight.len() >= 64 {
-            st.retire(f, timeline);
-        }
-        st.run_one(&b, i, failed, |t, st| st.record(f, timeline, t));
     }
-    // The backend is going (device idle): the pool and its command buffers with it.
-    if st.pool != vk::CommandPool::null() {
+    // The backend is going (device idle): the pools and their command buffers with them.
+    if gfx.pool != vk::CommandPool::null() {
+        unsafe { f.dev.destroy_command_pool(gfx.pool, None) };
+    }
+    if let Some(st) = comp
+        && st.pool != vk::CommandPool::null()
+    {
         unsafe { f.dev.destroy_command_pool(st.pool, None) };
     }
 }
@@ -1270,5 +1533,51 @@ mod tests {
             w.join().unwrap();
         }
         assert_eq!(failed.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn compute_op_safety_and_sanitization_264() {
+        use vk::{AccessFlags2 as A, PipelineBindPoint as BP, PipelineStageFlags2 as S};
+
+        // Compute / transfer ops are compute-safe.
+        assert!(is_compute_safe_op(&Op::Dispatch(1, 1, 1)));
+        assert!(is_compute_safe_op(&Op::BindPipeline(BP::COMPUTE, vk::Pipeline::null())));
+        assert!(is_compute_safe_op(&Op::FillBuffer(vk::Buffer::null(), 0, 16, 0)));
+
+        // Graphics-only ops are rejected.
+        assert!(!is_compute_safe_op(&Op::EndRendering));
+        assert!(!is_compute_safe_op(&Op::Draw(3, 1, 0, 0)));
+        assert!(!is_compute_safe_op(&Op::ClearAttachments(vec![], vec![])));
+        assert!(!is_compute_safe_op(&Op::BindPipeline(BP::GRAPHICS, vk::Pipeline::null())));
+        assert!(sanitize_op_for_compute(&Op::EndRendering).is_none());
+        assert!(sanitize_op_for_compute(&Op::ClearAttachments(vec![], vec![])).is_none());
+
+        // Memory barrier and push-constant stages are sanitized for compute queues.
+        let bar = Op::MemBarrier2(
+            vk::MemoryBarrier2::default()
+                .src_stage_mask(S::ALL_GRAPHICS)
+                .src_access_mask(A::COLOR_ATTACHMENT_WRITE)
+                .dst_stage_mask(S::COMPUTE_SHADER | S::FRAGMENT_SHADER)
+                .dst_access_mask(A::SHADER_READ | A::VERTEX_ATTRIBUTE_READ),
+        );
+        let Some(Op::MemBarrier2(san)) = sanitize_op_for_compute(&bar) else {
+            panic!("expected sanitized MemBarrier2");
+        };
+        assert_eq!(san.src_stage_mask, S::ALL_COMMANDS);
+        assert_eq!(san.src_access_mask, A::NONE);
+        assert_eq!(san.dst_stage_mask, S::COMPUTE_SHADER);
+        assert_eq!(san.dst_access_mask, A::SHADER_READ);
+
+        let push = Op::Push {
+            layout: vk::PipelineLayout::null(),
+            stages: vk::ShaderStageFlags::ALL_GRAPHICS,
+            offset: 0,
+            at: 0,
+            len: 4,
+        };
+        let Some(Op::Push { stages, .. }) = sanitize_op_for_compute(&push) else {
+            panic!("expected sanitized Push");
+        };
+        assert_eq!(stages, vk::ShaderStageFlags::COMPUTE);
     }
 }

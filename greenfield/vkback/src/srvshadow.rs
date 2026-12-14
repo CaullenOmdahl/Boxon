@@ -88,6 +88,8 @@ pub(crate) trait SlabAllocator: Send + Sync {
 pub(crate) struct VkAllocator {
     dev: ash::Device,
     mem: vk::PhysicalDeviceMemoryProperties,
+    /// Distinct queue families for `VK_SHARING_MODE_CONCURRENT` slab buffers (`#264`).
+    sharing_families: ([u32; 2], usize),
 }
 
 impl VkAllocator {
@@ -96,7 +98,7 @@ impl VkAllocator {
     pub(crate) fn new(dev: &crate::Dev) -> Option<Self> {
         let want = vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
         let any = (0..dev.mem.memory_type_count).any(|i| dev.mem.memory_types[i as usize].property_flags.contains(want));
-        any.then(|| Self { dev: dev.dev.clone(), mem: dev.mem })
+        any.then(|| Self { dev: dev.dev.clone(), mem: dev.mem, sharing_families: dev.async_families_buf() })
     }
 }
 
@@ -107,7 +109,14 @@ impl SlabAllocator for VkAllocator {
             | vk::BufferUsageFlags::TRANSFER_DST
             | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
         unsafe {
-            let buf = self.dev.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(usage), None).ok()?;
+            let (fams, fam_len) = self.sharing_families;
+            let mut bci = vk::BufferCreateInfo::default().size(size).usage(usage);
+            if fam_len > 1 {
+                bci = bci
+                    .sharing_mode(vk::SharingMode::CONCURRENT)
+                    .queue_family_indices(&fams[..fam_len]);
+            }
+            let buf = self.dev.create_buffer(&bci, None).ok()?;
             let req = self.dev.get_buffer_memory_requirements(buf);
             let want = vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
             let ty = (0..self.mem.memory_type_count).find(|&i| {

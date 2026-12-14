@@ -791,26 +791,32 @@ unsafe fn import_host_pointer_chunk(
     use vk::BufferUsageFlags as U;
     let mut ext_buf = vk::ExternalMemoryBufferCreateInfo::default()
         .handle_types(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
+    // INVARIANT (#264): Chunk backing buffers are `CONCURRENT` across graphics + compute families
+    // so direct chunk buffer accesses from async compute lists need no QFOT.
+    let (fams, fam_len) = mem.buffer_sharing_families();
+    let mut bci = vk::BufferCreateInfo::default()
+        .size(size)
+        .usage(
+            U::TRANSFER_SRC
+                | U::TRANSFER_DST
+                | U::SHADER_DEVICE_ADDRESS
+                | U::STORAGE_BUFFER
+                | U::UNIFORM_BUFFER
+                | U::VERTEX_BUFFER
+                | U::INDEX_BUFFER
+                | U::INDIRECT_BUFFER
+                | U::STORAGE_TEXEL_BUFFER
+                | U::UNIFORM_TEXEL_BUFFER,
+        )
+        .push_next(&mut ext_buf);
+    if fam_len > 1 {
+        bci = bci
+            .sharing_mode(vk::SharingMode::CONCURRENT)
+            .queue_family_indices(&fams[..fam_len]);
+    }
     let buffer = mem
         .device
-        .create_buffer(
-            &vk::BufferCreateInfo::default()
-                .size(size)
-                .usage(
-                    U::TRANSFER_SRC
-                        | U::TRANSFER_DST
-                        | U::SHADER_DEVICE_ADDRESS
-                        | U::STORAGE_BUFFER
-                        | U::UNIFORM_BUFFER
-                        | U::VERTEX_BUFFER
-                        | U::INDEX_BUFFER
-                        | U::INDIRECT_BUFFER
-                        | U::STORAGE_TEXEL_BUFFER
-                        | U::UNIFORM_TEXEL_BUFFER,
-                )
-                .push_next(&mut ext_buf),
-            None,
-        )
+        .create_buffer(&bci, None)
         .map_err(Error::from)?;
 
     let req = mem.device.get_buffer_memory_requirements(buffer);

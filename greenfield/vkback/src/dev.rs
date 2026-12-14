@@ -26,6 +26,14 @@ pub struct Dev {
     pub family: u32,
     pub present_queue: Option<(vk::Queue, u32)>,
     pub compute_queue: Option<(vk::Queue, u32)>,
+    /// Dedicated (or shared fallback) compute queue for title `kind == 2` lists when
+    /// `VKB_COMPUTE_QUEUE=1` (`#264`).
+    pub title_compute_queue: Option<(vk::Queue, u32)>,
+    /// Renderer-thread command pool for real command buffers on [`Self::title_compute_queue`].
+    pub title_compute_pool: Option<vk::CommandPool>,
+    /// True when [`Self::title_compute_queue`] is a dedicated hardware queue distinct from
+    /// [`Self::compute_queue`].
+    pub title_compute_dedicated: bool,
     pub transfer_queue: Option<(vk::Queue, u32)>,
     /// Dedicated timeline semaphore + command pool/queue for async transfer/compute handoff (`VKB_ASYNC_QUEUES`).
     pub async_timeline: vk::Semaphore,
@@ -130,6 +138,9 @@ unsafe fn probe_host_image_copy(
 impl Drop for Dev {
     fn drop(&mut self) {
         unsafe {
+            if let Some(cpool) = self.title_compute_pool.take() {
+                self.dev.destroy_command_pool(cpool, None);
+            }
             if let Some((apool, _, _)) = self.async_pool.take() {
                 self.dev.destroy_command_pool(apool, None);
             }
@@ -318,7 +329,7 @@ impl Dev {
                 has_hic && hic_f.host_image_copy == vk::TRUE,
             );
             let (async_timeline, async_pool) = init_async_queue(&dev, None);
-            Ok(Dev { entry, instance, phys, dev, queue, family, present_queue: None, compute_queue: None, transfer_queue: None, async_timeline, async_pool, mem, pool, name, limits, m5, min_lod: false, depth_bounds, conservative: false, custom_border: false, ray_query, vrs, fsr, gpl_fast: false, present_wait: false, swapchain_colorspace: false, hdr_metadata: None, debug_utils, host_image_copy, vendor_id, compute_derivatives, fmt_props: Default::default(), fmt_host_transfer: Default::default(), keep: None })
+            Ok(Dev { entry, instance, phys, dev, queue, family, present_queue: None, compute_queue: None, title_compute_queue: None, title_compute_pool: None, title_compute_dedicated: false, transfer_queue: None, async_timeline, async_pool, mem, pool, name, limits, m5, min_lod: false, depth_bounds, conservative: false, custom_border: false, ray_query, vrs, fsr, gpl_fast: false, present_wait: false, swapchain_colorspace: false, hdr_metadata: None, debug_utils, host_image_copy, vendor_id, compute_derivatives, fmt_props: Default::default(), fmt_host_transfer: Default::default(), keep: None })
         }
     }
 
@@ -351,6 +362,11 @@ impl Dev {
             let depth_bounds = instance.get_physical_device_features(phys).depth_bounds == vk::TRUE;
             let present_queue = m.present_queue();
             let compute_queue = m.compute_queue();
+            let (title_compute_queue, title_compute_pool, title_compute_dedicated) = init_title_compute_queue(
+                &dev,
+                m.title_compute_queue(),
+                m.title_compute_queue_dedicated(),
+            );
             let transfer_queue = m.transfer_queue();
             let mut ray_query = rtcaps::RayQueryCapabilities::probe(&instance, phys, |ext| has_ext(&instance, phys, ext));
             if !m.has_ray_query() || !crate::config_overlay::rt_enabled() {
@@ -369,7 +385,7 @@ impl Dev {
             let host_image_copy = probe_host_image_copy(&instance, phys, &dev, &mem, m.has_host_image_copy());
             let (async_timeline, async_pool) = init_async_queue(&dev, compute_queue);
             let compute_derivatives = m.compute_derivatives();
-            Ok(Dev { entry, instance, phys, dev, queue, family, present_queue, compute_queue, transfer_queue, async_timeline, async_pool, mem, pool, name, limits, m5, min_lod, depth_bounds, conservative, custom_border, ray_query, vrs, fsr, gpl_fast, present_wait, swapchain_colorspace, hdr_metadata, debug_utils, host_image_copy, vendor_id, compute_derivatives, fmt_props: Default::default(), fmt_host_transfer: Default::default(), keep: Some(m) })
+            Ok(Dev { entry, instance, phys, dev, queue, family, present_queue, compute_queue, title_compute_queue, title_compute_pool, title_compute_dedicated, transfer_queue, async_timeline, async_pool, mem, pool, name, limits, m5, min_lod, depth_bounds, conservative, custom_border, ray_query, vrs, fsr, gpl_fast, present_wait, swapchain_colorspace, hdr_metadata, debug_utils, host_image_copy, vendor_id, compute_derivatives, fmt_props: Default::default(), fmt_host_transfer: Default::default(), keep: Some(m) })
         }
     }
 
@@ -422,7 +438,7 @@ impl Dev {
     pub fn buffer(&self, size: u64, usage: vk::BufferUsageFlags, host: bool) -> Result<Buf, String> {
         unsafe {
             let usage = usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
-            let buf = self.dev.create_buffer(&vk::BufferCreateInfo::default().size(size.max(4)).usage(usage), None).map_err(|e| e.to_string())?;
+            let buf = self.create_shared_buffer(size.max(4), usage, vk::BufferCreateFlags::empty()).map_err(|e| e.to_string())?;
             let req = self.dev.get_buffer_memory_requirements(buf);
             let want = if host {
                 vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT
@@ -445,7 +461,7 @@ impl Dev {
     pub fn buffer_readback(&self, size: u64, usage: vk::BufferUsageFlags) -> Result<Buf, String> {
         unsafe {
             let usage = usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
-            let buf = self.dev.create_buffer(&vk::BufferCreateInfo::default().size(size.max(4)).usage(usage), None).map_err(|e| e.to_string())?;
+            let buf = self.create_shared_buffer(size.max(4), usage, vk::BufferCreateFlags::empty()).map_err(|e| e.to_string())?;
             let req = self.dev.get_buffer_memory_requirements(buf);
             let cached = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::HOST_CACHED;
             let want = if self.find_mem(req.memory_type_bits, cached).is_some() { cached } else { vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT };
@@ -469,7 +485,7 @@ impl Dev {
     pub fn buffer_bar(&self, size: u64, usage: vk::BufferUsageFlags) -> Result<Buf, String> {
         unsafe {
             let usage = usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
-            let buf = self.dev.create_buffer(&vk::BufferCreateInfo::default().size(size.max(4)).usage(usage), None).map_err(|e| e.to_string())?;
+            let buf = self.create_shared_buffer(size.max(4), usage, vk::BufferCreateFlags::empty()).map_err(|e| e.to_string())?;
             let req = self.dev.get_buffer_memory_requirements(buf);
             let _tag = { let loc = std::panic::Location::caller(); umem::memreport::enabled().then(|| umem::memreport::tag_default(umem::memreport::at(loc, "vkback buffer bar"))) };
             let mem = self.alloc(req, vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT, true)?;
@@ -564,20 +580,67 @@ pub fn queue_lock() -> std::sync::MutexGuard<'static, ()> {
 }
 
 impl Dev {
+    /// Creates a `VkBuffer` shared `CONCURRENT` across the graphics and async compute families
+    /// whenever a distinct compute family exists (`#264`).
+    ///
+    /// # Safety
+    /// Caller must ensure `self.dev` is valid and `size > 0`.
+    pub unsafe fn create_shared_buffer(
+        &self,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+        flags: vk::BufferCreateFlags,
+    ) -> ash::prelude::VkResult<vk::Buffer> {
+        // INVARIANT (#264): Buffers carry no DCC and are shared `CONCURRENT` across graphics +
+        // compute families so title async compute lists access descriptor/staging/indirect/BDA
+        // buffers without queue-family ownership transfers.
+        let (fams, fam_len) = self.async_families_buf();
+        let mut ci = vk::BufferCreateInfo::default().size(size).usage(usage).flags(flags);
+        if fam_len > 1 {
+            ci = ci
+                .sharing_mode(vk::SharingMode::CONCURRENT)
+                .queue_family_indices(&fams[..fam_len]);
+        }
+        unsafe { self.dev.create_buffer(&ci, None) }
+    }
+
     /// True when the dedicated async compute queue + timeline handoff pool is active.
     pub fn async_active(&self) -> bool {
         self.async_pool.is_some()
     }
 
-    /// Distinct queue family indices allowed to access streamed images when async queues are active.
-    pub fn async_families(&self) -> Vec<u32> {
-        dedup_queue_families(self.family, self.async_pool.map(|(_, _, f)| f))
+    /// True when title `kind == 2` async compute queue routing is enabled (`VKB_COMPUTE_QUEUE=1`)
+    /// and a compute queue + command pool were acquired (`#264`).
+    pub fn title_compute_active(&self) -> bool {
+        self.title_compute_queue.is_some() && self.title_compute_pool.is_some()
     }
 
-    /// Stack-allocated distinct queue families for image creation (`imgmake`) without per-image heap allocation.
+    /// Returns `(pool, queue_family_index)` for title `kind == 2` compute recording when active (`#264`).
+    pub fn title_compute_tape_target(&self) -> Option<(vk::CommandPool, u32)> {
+        match (self.title_compute_pool, self.title_compute_queue) {
+            (Some(pool), Some((_, fam))) => Some((pool, fam)),
+            _ => None,
+        }
+    }
+
+    /// Distinct queue family indices allowed to access streamed images when async queues are active.
+    pub fn async_families(&self) -> Vec<u32> {
+        let comp_qf = self
+            .title_compute_queue
+            .map(|(_, f)| f)
+            .or_else(|| self.async_pool.map(|(_, _, f)| f));
+        dedup_queue_families(self.family, comp_qf)
+    }
+
+    /// Stack-allocated distinct queue families for image/buffer creation (`imgmake`, `twin`, buffers)
+    /// without per-resource heap allocation.
     #[inline]
     pub fn async_families_buf(&self) -> ([u32; 2], usize) {
-        match self.async_pool.map(|(_, _, f)| f) {
+        let comp_qf = self
+            .title_compute_queue
+            .map(|(_, f)| f)
+            .or_else(|| self.async_pool.map(|(_, _, f)| f));
+        match comp_qf {
             Some(f) if f != self.family => ([self.family, f], 2),
             _ => ([self.family, 0], 1),
         }
@@ -709,6 +772,39 @@ fn init_async_queue(
         None
     };
     (async_timeline, pool)
+}
+
+/// Kill switch for title `kind == 2` async compute queue routing (`#264`).
+/// Defaults to `false` (`VKB_COMPUTE_QUEUE=0`) during bring-up until Phase 4 live A/B verifies
+/// zero faults and measurable overlap gains.
+pub fn compute_queue_enabled() -> bool {
+    crate::envc!("VKB_COMPUTE_QUEUE").is_ok_and(|v| v == "1")
+}
+
+fn init_title_compute_queue(
+    dev: &Device,
+    queue: Option<(vk::Queue, u32)>,
+    dedicated: bool,
+) -> (Option<(vk::Queue, u32)>, Option<vk::CommandPool>, bool) {
+    if !compute_queue_enabled() {
+        return (None, None, false);
+    }
+    let Some((q, f)) = queue else {
+        return (None, None, false);
+    };
+    let pool = unsafe {
+        dev.create_command_pool(
+            &vk::CommandPoolCreateInfo::default()
+                .queue_family_index(f)
+                .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+            None,
+        )
+    }
+    .ok();
+    match pool {
+        Some(p) => (Some((q, f)), Some(p), dedicated),
+        None => (None, None, false),
+    }
 }
 
 fn dedup_queue_families(primary: u32, async_qf: Option<u32>) -> Vec<u32> {
