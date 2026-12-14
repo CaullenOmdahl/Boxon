@@ -8,7 +8,7 @@
   <a href="#benchmarks"><kbd>BENCHMARKS</kbd></a>&nbsp;&nbsp;·&nbsp;
   <a href="#architecture"><kbd>ARCHITECTURE</kbd></a>&nbsp;&nbsp;·&nbsp;
   <a href="#key-efficiency-gains"><kbd>EFFICIENCY</kbd></a>&nbsp;&nbsp;·&nbsp;
-  <a href="#quick-start-linux--wineproton"><kbd>QUICK START</kbd></a>&nbsp;&nbsp;·&nbsp;
+  <a href="#quick-start"><kbd>QUICK START</kbd></a>&nbsp;&nbsp;·&nbsp;
   <a href="docs/roadmap.md"><kbd>ROADMAP</kbd></a>
 </p>
 
@@ -133,21 +133,53 @@ flowchart LR
   <img alt="" src="brand/readme/divider-dark.svg" width="100%">
 </picture>
 
-## Quick Start (Linux + Wine/Proton)
+## Quick Start
 
 > [!NOTE]
-> **Requirements:** Linux `x86_64` (glibc 2.35+: Ubuntu 22.04+, Debian 12+, Fedora 40+, Arch / CachyOS) and an **AMD RDNA2 or newer GPU on Mesa RADV** (Vulkan 1.3, Shader Model 6.6, mesh shaders). That is the only Linux GPU configuration Boxon is built and tested on. NVIDIA and Intel GPUs are **not supported yet**: they run 32-lane waves where the console's shaders assume 64, and that work is tracked in [docs/wave64-on-wave32.md](docs/wave64-on-wave32.md). You also need a Wine-family runtime: Steam / UMU **Proton** works as is, and a system **Wine** is optional (the packages recommend it rather than require it). The custom Wine from [`boxon-radv-runtime`](https://github.com/CaullenOmdahl/boxon-radv-runtime) gives the lowest frame-time overhead; release packages also ship a universal `boxon_vkback.dll` builtin unixlib fallback for Wine 8/9/10 and Proton.
+> **GPU Requirements:** **AMD RDNA2 or newer** with **Vulkan 1.3**, Shader Model 6.6, and mesh shaders (Mesa RADV on Linux; AMD Adrenalin on Windows). NVIDIA and Intel GPUs are **not supported yet** because they execute 32-lane waves where console shaders assume 64-lane waves ([docs/wave64-on-wave32.md](docs/wave64-on-wave32.md)).
 
-### Option A — Install a Release Package (Recommended)
+### Linux (Wine / Proton)
 
-Download the package for your distro from the GitHub Releases page: `.pkg.tar.zst` for Arch/CachyOS, `.deb` for Ubuntu 22.04+, `.rpm` for Fedora 40+, a `.AppImage`, or the portable `boxon-linux-x86_64.tar.gz` (run `./install-desktop-entry.sh` in the extracted folder to add a menu entry). The Linux binaries are built in an Ubuntu 22.04 container, so they need glibc 2.35 or newer. Each package installs:
+**1. Install a release package (Recommended)**
 
-- `/usr/bin/{boxon,boxon-gui,boxon-bench,boxon-save-tool}`
-- `/usr/lib/boxon/{boxon-release.exe,libvkback_unix.so,libboxon_input_unix.so,vk-store,translate-dir,rect-gs,dxil-probe,libdxil-spirv-c-shared.so.2}` (plus a bundled `libSDL3.so.0` when the build host had one) and the Wine builtin unixlib stub (`/usr/lib/boxon/wine/`)
+Download the package for your distro from the [GitHub Releases](https://github.com/CaullenOmdahl/Boxon/releases) page (`glibc 2.35+`: Ubuntu 22.04+, Debian 12+, Fedora 40+, Arch / CachyOS):
 
-Fontconfig, XKB (`libxkbcommon`), EGL (`libglvnd`), D-Bus, and Vulkan loader libraries come from your distro (package dependencies; the AppImage uses the host's). Launch **`boxon-gui`** (or pass `--leanback` for a 10-foot TV/controller shell), point it at your user-supplied D3D12.X executable, pick a preset (`Series S`, `Series X`, or `Custom`) or run **Auto-Tune**, and click **Continue**.
+- **Arch / CachyOS:** `boxon-<ver>-1-x86_64.pkg.tar.zst`
+- **Ubuntu / Debian:** `boxon_<ver>-1_amd64.deb`
+- **Fedora / RHEL:** `boxon-<ver>-1.x86_64.rpm`
+- **Universal / Portable:** `Boxon-<ver>-x86_64.AppImage` or `boxon-linux-x86_64.tar.gz` (run `./install-desktop-entry.sh` inside the extracted folder to add a launcher entry)
 
-### Option B — Build & Run from Source
+Each package installs `/usr/bin/{boxon,boxon-gui,boxon-bench,boxon-save-tool}`, the runtime & shader tools under `/usr/lib/boxon/`, and the Wine builtin unixlib stub (`/usr/lib/boxon/wine/`). The Slint GUI (`boxon-gui`) uses your distro's Fontconfig, `libxkbcommon`, EGL (`libglvnd`), D-Bus, and Vulkan loader libraries (no GTK/WebKit dependency).
+
+**2. Wine / Proton runtime**
+
+- **Stock Wine or Steam Proton (zero-config):** `boxon-gui` automatically detects installed Steam / UMU Proton builds and system Wine (`8/9/10+`), wiring the bundled universal `boxon_vkback.dll` unixlib fallback automatically.
+- **Custom runtime (optional, lowest overhead):** For minimum frame-time overhead (`vm_prot_stripes`, lockless `PAGEMAP_SCAN`, `VK_EXT_map_memory_placed`), install the custom build from [`boxon-radv-runtime`](https://github.com/CaullenOmdahl/boxon-radv-runtime) into `~/.local/share/boxon-proton/proton-custom/` (or select its runner binary in `boxon-gui` → **System → Developer options**).
+
+**3. Distro prerequisites**
+
+- **`vm.max_map_count`:** Debian, Ubuntu, and Fedora default to `65530`, which can cause mid-load virtual-memory exhaustion. Raise it to at least `524288` (`boxon-gui` also checks this at startup and offers a one-click copyable fix):
+  ```bash
+  sudo sysctl -w vm.max_map_count=1048576
+  ```
+- **Mesa RADV vs. `amdvlk`:** Boxon requires **Mesa RADV**. If both `amdvlk` and Mesa RADV are installed, `boxon-gui` automatically pins `VK_DRIVER_FILES` / `VK_ICD_FILENAMES` to RADV unless you explicitly override them.
+- **XWayland (`DISPLAY`):** Boxon presents through `winex11` under Wine/Proton (`PROTON_ENABLE_WAYLAND=0`). On Wayland desktops, ensure XWayland is enabled so `DISPLAY` is exported (or launch inside Gamescope).
+
+**4. Launch & first-run shader prep**
+
+Run **`boxon-gui`** (or pass `--leanback` for the 10-foot TV/controller shell), select your library folder containing a user-supplied D3D12.X executable, pick a preset (`Series S`, `Series X`, or `Custom`) or run **Auto-Tune**, and click **Prepare shaders** / **Continue**.
+
+- **First-run shader warming:** On first launch (or after a translator update), `boxon-gui` translates the title's shaders and bakes the Vulkan pipeline cache once (~1–2 minutes depending on CPU). Every subsequent launch loads the warmed cache in `< 0.5 s` with `0.0 s` in-game shader compilation stalls.
+
+### Windows (Native)
+
+1. Download **`boxon-gui-windows-x86_64.exe`** and **`boxon-windows-x86_64.exe`** from the [GitHub Releases](https://github.com/CaullenOmdahl/Boxon/releases) page and place both executables in the same folder.
+2. Ensure you have a current **AMD Adrenalin Vulkan 1.3** driver installed for your RDNA2+ GPU.
+3. Launch **`boxon-gui-windows-x86_64.exe`**, point it at your user-supplied D3D12.X executable, pick a preset (or run **Auto-Tune**), and click **Continue**.
+
+Boxon runs natively on Windows (`os_win` Vulkan backend + `Windows.Gaming.Input` / HID controller support, no Wine required).
+
+### Build & Run from Source (Linux)
 
 Requires the pinned Rust toolchain ([`rust-toolchain.toml`](rust-toolchain.toml)), `cargo-xwin`, `cmake`, `ninja`, `g++` (for `dxil-probe`), and Wine or Proton.
 
