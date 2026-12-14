@@ -565,6 +565,13 @@ static PUBLISHED: Bits = Bits::new();
 /// no view.
 static PROTECTED: Bits = Bits::new();
 
+/// Lock-free mirror of `Guards::clean` (`#231`): blocks tracked by the D3D12/descriptor-heap
+/// `guard()` path (`g.clean`), distinct from `vkback` live-guarded textures (`live_guard`).
+/// Post-write streaming notices (`title_memory_streamed_batch`) only need `GUARDS` when
+/// `CLEAN.any(first, last)` is true; `vkback`-only blocks stay `PAGE_READONLY` and receive
+/// their dirty range via `LIVE_WRITTEN` with zero `GUARDS`/`VirtualProtect` thrash.
+static CLEAN: Bits = Bits::new();
+
 /// The blocks the title's bytes were put in beside their guards
 /// ([`put_beside`]) and that no asking has told as written since. Such a
 /// block is as it was else: read-only, clean, and an asking that finds its
@@ -799,8 +806,8 @@ mod guards;
 pub use guards::{
     kernel_writing, lock_waits, title_memory_freed, title_memory_reading,
     title_memory_remapped, title_memory_remapped_batch, title_memory_remapping,
-    title_memory_splitting, title_memory_unmapping, title_memory_unmapping_batch,
-    title_memory_written, writing,
+    title_memory_splitting, title_memory_streamed, title_memory_streamed_batch,
+    title_memory_unmapping, title_memory_unmapping_batch, title_memory_written, writing,
 };
 #[cfg(any(feature = "vklive", test))]
 pub use migrate::migrate_begin;
@@ -2292,5 +2299,57 @@ mod many_askers_tests {
         }
         assert!(!super::guards().left_alone((a1 + PAGE) / PAGE));
         super::title_memory_unmapping_batch(&[(a1, PAGE), (b1, PAGE)]);
+    }
+
+    #[test]
+    fn streamed_post_write_keeps_vkback_guards_and_opens_d3d12_guards_231() {
+        // SAFETY: allocates a 3-page test section and maps a view for post-write streaming tests.
+        let (sec, base) = unsafe {
+            let sec = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, (3 * PAGE) as u32, std::ptr::null());
+            assert!(!sec.is_null());
+            let base = MapViewOfFile(sec, FILE_MAP_WRITE, 0, 0, 3 * PAGE).Value as usize;
+            assert!(base != 0);
+            (sec as usize, base)
+        };
+        crate::sections::title_memory_views_batch(&[(base, 3 * PAGE, sec, 0)]);
+
+        // 1. Live `vkback`-only blocks (`CLEAN == false`): `title_memory_streamed_batch` must
+        // deliver every range via `live_take_written` while leaving `PAGE_READONLY` guards intact.
+        super::live::live_guard(&[(base as u64, (3 * PAGE) as u64)]);
+        let _ = super::live::live_take_written();
+        assert!(super::guards().protected.contains(base / PAGE));
+        assert!(super::guards().protected.contains((base + PAGE) / PAGE));
+        assert!(super::guards().protected.contains((base + 2 * PAGE) / PAGE));
+        assert!(!super::CLEAN.any(base / PAGE, base / PAGE + 3));
+
+        super::title_memory_streamed_batch(&[(base, PAGE), (base + 2 * PAGE, PAGE)]);
+        assert!(super::guards().protected.contains(base / PAGE), "vkback-only block 0 must stay guarded");
+        assert!(super::guards().protected.contains((base + 2 * PAGE) / PAGE), "vkback-only block 2 must stay guarded");
+        let noted = super::live::live_take_written();
+        assert!(noted.iter().any(|&(s, e)| s <= base && e >= base + PAGE), "page 0 must be reported written");
+        assert!(
+            noted.iter().any(|&(s, e)| s <= base + 2 * PAGE && e >= base + 3 * PAGE),
+            "page 2 must be reported written"
+        );
+
+        // 2. D3D12/descriptor-heap `guard()` blocks (`CLEAN == true`): `title_memory_streamed`
+        // must open guarded blocks and coalesced `unguard` must restore `PAGE_READWRITE`.
+        assert!(super::guard(base, base + 3 * PAGE).is_some());
+        assert!(super::CLEAN.any(base / PAGE, base / PAGE + 3));
+        super::title_memory_streamed(base, 2 * PAGE);
+        assert!(!super::guards().protected.contains(base / PAGE), "clean block 0 must be opened");
+        assert!(!super::guards().protected.contains((base + PAGE) / PAGE), "clean block 1 must be opened");
+        assert!(!super::CLEAN.any(base / PAGE, base / PAGE + 2), "opened blocks must clear CLEAN");
+        assert!(super::guards().protected.contains((base + 2 * PAGE) / PAGE), "block 2 stays guarded");
+        // Verify coalesced `unguard` restored write access on both contiguous pages without faulting.
+        // SAFETY: `base..base + 2 * PAGE` is a valid writable mapped view.
+        unsafe {
+            *(base as *mut u8) = 0x5a;
+            *((base + PAGE) as *mut u8) = 0xa5;
+        }
+
+        // Cleanup.
+        super::live::live_guard(&[(base as u64, (3 * PAGE) as u64 | (1u64 << 63))]);
+        super::title_memory_unmapping_batch(&[(base, 3 * PAGE)]);
     }
 }

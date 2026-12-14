@@ -1363,10 +1363,10 @@ pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
         return;
     }
     let shown = super::dstorage::stream_log::timed(super::dstorage::stream_log::Stage::Look, || shown_at(pages, offset, len));
-    for (at, bytes) in shown {
-        if stream_notice() {
-            boxon_gpu_vk::kernel_will_write(at, bytes);
-        } else {
+    if stream_notice() {
+        boxon_gpu_vk::title_memory_streamed_batch(&shown);
+    } else {
+        for (at, bytes) in shown {
             boxon_gpu_vk::title_memory_written(at, bytes, true);
         }
     }
