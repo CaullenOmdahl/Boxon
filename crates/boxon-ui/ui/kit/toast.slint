@@ -1,4 +1,6 @@
 // Bottom-left notched notification with an optional Undo action (#339).
+// INVARIANT (#383): Toast lifetime is owned solely by Rust (`ControllerState::toast_hide_at`);
+// do not add a Slint `Timer` here or back-to-back toasts will dismiss early without resetting.
 
 import { Surface } from "../tokens/surface.slint";
 import { Scale } from "../tokens/scale.slint";
@@ -11,7 +13,6 @@ export component Toast inherits Rectangle {
     in property <string> message;
     in property <bool> has-undo: false;
     callback undo();
-    callback dismissed();
 
     width: Scale.u * 100;
     height: Scale.u * 14;
@@ -19,12 +20,6 @@ export component Toast inherits Rectangle {
     visible: root.opacity > 0.0;
     background: transparent;
     animate opacity { duration: Motion.fade; }
-
-    Timer {
-        interval: 5s;
-        running: root.shown;
-        triggered => { root.dismissed(); }
-    }
 
     NotchedPlate {
         width: 100%;
