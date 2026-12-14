@@ -786,14 +786,11 @@ impl VulkanBackend {
         if self.sync.pass_open.is_some() && (!keeps || !self.same_pass()) {
             self.end_pass(cb);
         }
-        if self.sync.need_barrier
-            || self.sync.after_barrier
-            || self.sync.conflict
-            || !self.desc.pending.is_empty()
-            || self.sync.dirty
-            || self.sync.sync_stats.pending.any()
-            || class == "op: copy"
-        {
+        // INVARIANT (#336): Only emit the `gpuprof` sync mark when `pre_op_precise`/`pre_op_inner`
+        // or `exact_copy_due` will actually emit barriers or copies for `class`; checking
+        // `pending.any()` unconditionally fires on persistent `pending.to_other` and inflates
+        // `gpuprof mode=op` with empty `ALL_COMMANDS` timestamp pairs.
+        if self.marks_on && self.pre_op_has_sync_work(class) {
             self.mark(cb, "sync: barriers + descriptor copies");
         }
         let cb = if self.sync.precise { self.pre_op_precise(cb, class) } else { self.pre_op_inner(cb); cb };
