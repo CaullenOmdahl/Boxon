@@ -802,7 +802,7 @@ pub use guards::{
     title_memory_written, writing,
 };
 #[cfg(any(feature = "vklive", test))]
-pub use guards::{migrate_freeze, migrate_unfreeze};
+pub use guards::migrate_begin;
 pub(crate) use guards::{MANY_VIEWS, views_mapped};
 use guards::{
     Guards, PageHash, came_back, guard, guards, lock_waited, open, protect_alias, title_memory_reading_now,
@@ -2220,16 +2220,22 @@ mod many_askers_tests {
         let _ = super::live::live_take_written();
 
         {
-            let _changing = super::title_memory_remapping();
-            let saved = super::migrate_freeze(at, PAGE);
-            assert_eq!(saved, vec![block]);
+            let freeze = super::migrate_begin(&[(at, PAGE)]);
+            assert_eq!(freeze.saved_blocks(), &[block]);
             assert!(!super::guards().protected.contains(block));
-            super::migrate_unfreeze(&saved);
+            assert!(super::guards::is_migrating_block(block));
+            assert!(!super::guards::is_migrating_block(block + 1));
+            // INVARIANT (#231): MigrationFreeze must NOT hold `MAPPING.write()`, so unrelated
+            // `title_memory_remapping` calls proceed without blocking on `migwait`.
+            let _remapping = super::title_memory_remapping();
+            drop(_remapping);
+            drop(freeze);
+            assert!(!super::guards::is_migrating_block(block));
             assert!(super::guards().protected.contains(block));
         }
         assert!(
             super::live::live_take_written().is_empty(),
-            "migrate_freeze/unfreeze must not emit spurious live dirty notifications"
+            "migrate_begin/drop must not emit spurious live dirty notifications"
         );
         super::title_memory_unmapping(at, PAGE);
     }
