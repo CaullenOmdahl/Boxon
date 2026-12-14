@@ -516,22 +516,22 @@ fn run_batch(c: &Client, class: u64, pairs: &[u64], between: impl FnOnce()) -> b
 /// compactions, each class as its own phase.
 ///
 /// Order in a phase, and who waits for what:
-/// 1. `OP_UMEM_MIGRATE` mode 2 parks `vkback-live` (`migpause`), *before* `title_memory_remapping()`
-///    (`MAPPING.write()`) so `vkback-remaps` never deadlocks on `MAPPING.write()` while `vkback-live`
-///    waits in `maporder::wait_done` (INVARIANT (#194)). A phase takes both afresh, so the second
-///    pause is never asked for under the first phase's `MAPPING.write()`.
-/// 2. Under both, the class's ranges' guards are suspended (`migrate_freeze`) and the batch is
-///    **submitted**: planned, claimed, CPU views frozen, one DMA command buffer. A compaction is also
-///    rebound there, its sparse binds gated on the GPU behind the copy and the CPU views' move
-///    (`umem::Memory::migrate_submit`).
+/// 1. `OP_UMEM_MIGRATE` mode 2 parks `vkback-live` (`migpause`) before suspending watch guards.
+/// 2. `migrate_begin` (`#231`) suspends the class's ranges' watch guards via `MigrationFreeze`
+///    (dedicated `MIGRATING` + `Guards::migrating`, *without* acquiring `MAPPING.write()` so
+///    unrelated `XMemMapPhysicalPages` and `vkback-remaps` calls never stall on `migwait`), then
+///    the batch is **submitted**: planned, claimed, CPU views frozen, one DMA command buffer. A
+///    compaction is also rebound there, its sparse binds gated on the GPU behind the copy and the
+///    CPU views' move (`umem::Memory::migrate_submit`).
 /// 3. The renderer is resumed (`migend`). The copy waits on the GPU for the frame in flight
-///    (27-74 ms), which no one on the title's send path or the renderer waits for any more.
+///    (27-74 ms), which no one on the title's send path, mapping path, or renderer waits for.
 ///    INVARIANT (#235): demotion sources (placed-texture sources, dead target backings) take no GPU
 ///    writes, so nothing is lost between the copy and the rebind; compactions' live buffers are safe
 ///    because every submission after the pause runs behind their gated rebinds.
 /// 4. The batch is **completed** on this thread: one fence wait, then rebind (demotions) or the CPU
 ///    views' move and the gate (compactions), and retire per range (retire only after the rebinds are
-///    queued, `O5`/`O7`). Title threads that touch a range are held by the remap fence as before.
+///    queued, `O5`/`O7`). Title threads that touch a migrating range wait on `MIGRATING` / umem's
+///    per-range `Claim`; unrelated ranges run concurrently.
 /// 5. Compactions start only after the demotions completed (their claims could otherwise collide).
 fn run_demotion(c: &Client, demote: &[u64], compact: &[u64]) {
     run_phase(c, 0, demote);
@@ -563,13 +563,9 @@ fn run_phase(c: &Client, class: u64, pairs: &[u64]) {
     let (pst, held) = migrate_call(c, 2, 0, 0, 0);
     let mut pause = UnixPause { c, held: pst == 0 && held > 0 };
 
-    let _changing = crate::watch::title_memory_remapping();
-    let mut saved_blocks = Vec::new();
-    for p in pairs.as_chunks::<2>().0.iter() {
-        saved_blocks.extend(crate::watch::migrate_freeze(p[0] as usize, p[1] as usize));
-    }
+    let ranges: Vec<(usize, usize)> = pairs.as_chunks::<2>().0.iter().map(|p| (p[0] as usize, p[1] as usize)).collect();
+    let _freeze = crate::watch::migrate_begin(&ranges);
     run_batch(c, class, pairs, || pause.end());
-    crate::watch::migrate_unfreeze(&saved_blocks);
 }
 
 /// Texture writes for vkback (`crate::watch` live guards): takes the ranges vkback wants guarded,

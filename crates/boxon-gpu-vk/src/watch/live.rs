@@ -81,10 +81,11 @@ pub(super) fn live_reopen(at: usize) -> bool {
     if !LIVE_ON.load(std::sync::atomic::Ordering::Relaxed) {
         return false;
     }
-    // INVARIANT (#194): While `title_memory_remapping` is active (`changes()` is odd), do not
-    // reopen `live`-guarded pages mid-DMA; fall through to `came_back` so guest writers wait
-    // until `migrate_unfreeze` restores `PAGE_READONLY` and drops `Remapping`.
-    if super::guards::changes() & 1 == 1 {
+    // INVARIANT (#194, #231): While `title_memory_remapping` is active (`changes()` is odd), or
+    // `at`'s block is frozen mid-DMA by `MigrationFreeze` (`is_migrating_block`), do not reopen
+    // `live`-guarded pages; fall through to `came_back` so guest writers wait until the remap or
+    // migration completes and restores `PAGE_READONLY`.
+    if super::guards::changes() & 1 == 1 || super::guards::is_migrating_block(at / BLOCK) {
         return false;
     }
     let block = at / BLOCK;
@@ -119,7 +120,7 @@ pub(crate) static LIVE_ALIASES: [std::sync::atomic::AtomicU64; 2] = [const { std
 /// so the caller tells them as written until they can be ([`cover`]: "not clean").
 fn live_protect(g: &mut Guards, covers: &mut BTreeMap<usize, usize>, blocks: impl Iterator<Item = usize>) -> Vec<usize> {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
-    let busy = |b: usize| g.kernel.iter().chain(&g.changing).any(|&(from, to)| from <= b && b < to);
+    let busy = |b: usize| g.kernel.iter().chain(&g.changing).chain(&g.migrating).any(|&(from, to)| from <= b && b < to);
     let asked: Vec<usize> = blocks.collect();
     let todo: Vec<usize> = asked.iter().copied().filter(|&b| !g.protected.contains(b) && !busy(b)).collect();
     let set = |from: usize, to: usize| {
