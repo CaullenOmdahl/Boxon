@@ -2383,8 +2383,13 @@ mod many_askers_tests {
         drop(remapping);
 
         // 2. Once the remapping drops, `live_take_written` drains `rearm` across multiple
-        // 64-block chunks and protects every block.
-        let _ = super::live::live_take_written();
+        // 64-block chunks, protects every block, AND reports the deferred range as written
+        // so any CPU write that landed while the blocks were unprotected is refilled.
+        let written = super::live::live_take_written();
+        assert!(
+            written.iter().any(|&(s, e)| s <= base && base + bytes <= e),
+            "deferred rearm blocks must be reported written when re-protected: {written:x?}"
+        );
         {
             let g = super::guards();
             for i in 0..pages {
@@ -2394,6 +2399,35 @@ mod many_askers_tests {
                 );
             }
         }
+
+        // 3. Simulate a write fault followed by a deferred rearm during remapping, then a
+        // second CPU write while still unprotected: the second write must not be missed when
+        // `rearm` is finally drained.
+        // SAFETY: `base` is a valid guarded page; writing faults once and opens it RW.
+        unsafe { *(base as *mut u8) = 0x11 };
+        let remapping = super::title_memory_remapping();
+        let batch1 = super::live::live_take_written();
+        assert!(
+            batch1.iter().any(|&(s, e)| s <= base && base + PAGE <= e),
+            "batch1 should report the faulted block: {batch1:x?}"
+        );
+        assert!(
+            !super::guards().protected.contains(base / PAGE),
+            "block must remain deferred in rearm while remapping is active"
+        );
+        drop(remapping);
+        // Second CPU write while still PAGE_READWRITE (no fault fires).
+        // SAFETY: `base` is currently unprotected (`PAGE_READWRITE`).
+        unsafe { *(base as *mut u8) = 0x22 };
+        let batch2 = super::live::live_take_written();
+        assert!(
+            batch2.iter().any(|&(s, e)| s <= base && base + PAGE <= e),
+            "batch2 must report deferred rearm block so unprotected CPU write is not missed: {batch2:x?}"
+        );
+        assert!(
+            super::guards().protected.contains(base / PAGE),
+            "block must be re-protected after batch2 drains rearm"
+        );
 
         // Cleanup.
         super::live::live_guard(&[(base as u64, (bytes as u64) | (1u64 << 63))]);
