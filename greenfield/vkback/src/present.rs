@@ -184,6 +184,9 @@ struct PresentSlot {
     in_flight: bool,
     pending: Option<shot::Taken>,
     panel: Option<crate::dev::Buf>,
+    ext_menu_panel: Option<crate::dev::Buf>,
+    ext_menu_uploaded_seq: u32,
+    ext_menu_uploaded_extent: (u32, u32),
     scale: Option<scale::Scale>,
     scale_used: bool,
 }
@@ -316,6 +319,11 @@ struct Presenter {
     held_full: bool,
     /// Scratch slot holding the active `PresentSlot`'s panel buffer while `compose` / `draw_line` runs.
     panel: Option<crate::dev::Buf>,
+    /// Scratch slot holding the active `PresentSlot`'s dedicated external Quick Menu GPU buffer
+    /// so unchanged `frame_seq` frames skip both SHM copies and GPU uploads (#395).
+    ext_menu_panel: Option<crate::dev::Buf>,
+    ext_menu_uploaded_seq: u32,
+    ext_menu_uploaded_extent: (u32, u32),
     /// The overlay's blend draw for the swapchain of the moment (none: it could not be made; the
     /// held frame is shown without the line, said once on stderr).
     blend: Option<blend::Blend>,
@@ -358,6 +366,7 @@ struct Presenter {
     hud_last_extent: (u32, u32),
     hud_cached_rect: Option<(u32, u32, u32, u32)>,
     menu_scratch: Vec<u32>,
+    ext_panel_cache: ext_overlay::PanelCache,
     pacer: FramePacer,
     present_wait_fn: Option<ash::khr::present_wait::Device>,
     next_present_id: u64,
@@ -655,42 +664,25 @@ impl Presenter {
             self.hud_cached_rect = None;
             None
         };
-        let (menu_rect, menu_pq_override) = if menu_open {
-            if ext_overlay::is_active() {
-                match ext_overlay::read_panel(&mut self.menu_scratch) {
-                    Some(panel) if panel.w > 0 && panel.h > 0 && ew > 0 && eh > 0 => {
-                        let x = panel.x.min(ew - 1);
-                        let y = panel.y.min(eh - 1);
-                        let pw = panel.w.min(ew - x);
-                        let ph = panel.h.min(eh - y);
-                        if pw > 0 && ph > 0 {
-                            if pw < panel.w {
-                                for row in 0..ph as usize {
-                                    let src_off = row * panel.w as usize;
-                                    let dst_off = row * pw as usize;
-                                    self.menu_scratch.copy_within(src_off..src_off + pw as usize, dst_off);
-                                }
-                            }
-                            self.menu_scratch.truncate((pw as usize) * (ph as usize));
-                            let pq = (self.color_space == vk::ColorSpaceKHR::HDR10_ST2084_EXT)
-                                .then_some(panel.ui_nits / crate::hdr::PQ_MAX_NITS);
-                            (Some((x, y, pw, ph)), pq)
-                        } else {
-                            self.menu_scratch.clear();
-                            (None, None)
-                        }
-                    }
-                    _ => {
-                        self.menu_scratch.clear();
-                        (None, None)
-                    }
-                }
-            } else {
-                let snap = crate::config_overlay::snapshot();
-                (menu::render_menu(&snap, ew, eh, &mut self.menu_scratch), None)
-            }
+        let ext_active = menu_open && ext_overlay::is_active();
+        let (ext_menu, menu_rect) = if ext_active {
+            // INVARIANT (#395): Retain last good frame across Busy writes and skip SHM+GPU
+            // copies when frame_seq is unchanged; ignore stale frames after reopen via open_epoch.
+            let ext = self.ext_panel_cache.poll(ew, eh).map(|(panel, _, seq)| {
+                let pq = (self.color_space == vk::ColorSpaceKHR::HDR10_ST2084_EXT)
+                    .then_some(panel.ui_nits / crate::hdr::PQ_MAX_NITS);
+                (panel, seq, pq)
+            });
+            (ext, None)
         } else {
-            (None, None)
+            self.ext_panel_cache.reset();
+            let builtin = if menu_open {
+                let snap = crate::config_overlay::snapshot();
+                menu::render_menu(&snap, ew, eh, &mut self.menu_scratch)
+            } else {
+                None
+            };
+            (None, builtin)
         };
 
         let mut total_words = 0usize;
@@ -703,36 +695,70 @@ impl Presenter {
         if menu_rect.is_some() {
             total_words += self.menu_scratch.len();
         }
-        if total_words == 0 {
+        if total_words == 0 && ext_menu.is_none() {
             return Ok(());
         }
-        let total_bytes = (total_words as u64) * 4;
-        if self.panel.as_ref().is_none_or(|b| b.size < total_bytes) {
-            if let Some(b) = self.panel.take() {
-                d.free_buf(b);
-            }
-            self.panel = Some(d.buffer(total_bytes, vk::BufferUsageFlags::STORAGE_BUFFER, true)?);
-        }
-        let b = self.panel.as_ref().unwrap();
         let bl = self.blend.as_ref().unwrap();
-        let mut byte_off = 0usize;
-        unsafe {
-            if let Some((x, y, pw, ph, ref px)) = line_px {
-                let bytes = px.len() * 4;
-                std::ptr::copy_nonoverlapping(px.as_ptr().cast::<u8>(), b.ptr.add(byte_off), bytes);
-                bl.record(cb, idx, dst, (ew, eh), b.addr + byte_off as u64, (x, y, pw, ph));
-                byte_off += bytes;
+        if total_words > 0 {
+            let total_bytes = (total_words as u64) * 4;
+            if self.panel.as_ref().is_none_or(|b| b.size < total_bytes) {
+                if let Some(b) = self.panel.take() {
+                    d.free_buf(b);
+                }
+                self.panel = Some(d.buffer(total_bytes, vk::BufferUsageFlags::STORAGE_BUFFER, true)?);
             }
-            if let Some((x, y, pw, ph)) = hud_rect {
-                let bytes = self.hud_scratch.len() * 4;
-                std::ptr::copy_nonoverlapping(self.hud_scratch.as_ptr().cast::<u8>(), b.ptr.add(byte_off), bytes);
-                bl.record(cb, idx, dst, (ew, eh), b.addr + byte_off as u64, (x, y, pw, ph));
-                byte_off += bytes;
+            let b = self.panel.as_ref().unwrap();
+            let mut byte_off = 0usize;
+            unsafe {
+                if let Some((x, y, pw, ph, ref px)) = line_px {
+                    let bytes = px.len() * 4;
+                    std::ptr::copy_nonoverlapping(px.as_ptr().cast::<u8>(), b.ptr.add(byte_off), bytes);
+                    bl.record(cb, idx, dst, (ew, eh), b.addr + byte_off as u64, (x, y, pw, ph));
+                    byte_off += bytes;
+                }
+                if let Some((x, y, pw, ph)) = hud_rect {
+                    let bytes = self.hud_scratch.len() * 4;
+                    std::ptr::copy_nonoverlapping(self.hud_scratch.as_ptr().cast::<u8>(), b.ptr.add(byte_off), bytes);
+                    bl.record(cb, idx, dst, (ew, eh), b.addr + byte_off as u64, (x, y, pw, ph));
+                    byte_off += bytes;
+                }
+                if let Some((x, y, pw, ph)) = menu_rect {
+                    let bytes = self.menu_scratch.len() * 4;
+                    std::ptr::copy_nonoverlapping(self.menu_scratch.as_ptr().cast::<u8>(), b.ptr.add(byte_off), bytes);
+                    bl.record_with_pq_white(cb, idx, dst, (ew, eh), b.addr + byte_off as u64, (x, y, pw, ph), None);
+                }
             }
-            if let Some((x, y, pw, ph)) = menu_rect {
-                let bytes = self.menu_scratch.len() * 4;
-                std::ptr::copy_nonoverlapping(self.menu_scratch.as_ptr().cast::<u8>(), b.ptr.add(byte_off), bytes);
-                bl.record_with_pq_white(cb, idx, dst, (ew, eh), b.addr + byte_off as u64, (x, y, pw, ph), menu_pq_override);
+        }
+        if let Some((panel, seq, menu_pq_override)) = ext_menu {
+            let px = self.ext_panel_cache.cached_pixels();
+            let bytes = (px.len() as u64) * 4;
+            if bytes > 0 {
+                let need_upload = self.ext_menu_panel.as_ref().is_none_or(|b| b.size < bytes)
+                    || self.ext_menu_uploaded_seq != seq
+                    || self.ext_menu_uploaded_extent != (ew, eh);
+                if self.ext_menu_panel.as_ref().is_none_or(|b| b.size < bytes) {
+                    if let Some(b) = self.ext_menu_panel.take() {
+                        d.free_buf(b);
+                    }
+                    self.ext_menu_panel = Some(d.buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER, true)?);
+                }
+                let ext_b = self.ext_menu_panel.as_ref().unwrap();
+                unsafe {
+                    if need_upload {
+                        std::ptr::copy_nonoverlapping(px.as_ptr().cast::<u8>(), ext_b.ptr, bytes as usize);
+                        self.ext_menu_uploaded_seq = seq;
+                        self.ext_menu_uploaded_extent = (ew, eh);
+                    }
+                    bl.record_with_pq_white(
+                        cb,
+                        idx,
+                        dst,
+                        (ew, eh),
+                        ext_b.addr,
+                        (panel.x, panel.y, panel.w, panel.h),
+                        menu_pq_override,
+                    );
+                }
             }
         }
         Ok(())
@@ -976,9 +1002,15 @@ impl Presenter {
                 d.dev.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty()).map_err(|e| Failed(e.to_string()))?;
                 d.dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| Failed(e.to_string()))?;
                 self.panel = self.slots.slots[slot_idx].panel.take();
+                self.ext_menu_panel = self.slots.slots[slot_idx].ext_menu_panel.take();
+                self.ext_menu_uploaded_seq = self.slots.slots[slot_idx].ext_menu_uploaded_seq;
+                self.ext_menu_uploaded_extent = self.slots.slots[slot_idx].ext_menu_uploaded_extent;
                 self.scale = self.slots.slots[slot_idx].scale.take();
                 let compose_res = self.compose(d, cb, idx as usize, dst, &what);
                 self.slots.slots[slot_idx].panel = self.panel.take();
+                self.slots.slots[slot_idx].ext_menu_panel = self.ext_menu_panel.take();
+                self.slots.slots[slot_idx].ext_menu_uploaded_seq = self.ext_menu_uploaded_seq;
+                self.slots.slots[slot_idx].ext_menu_uploaded_extent = self.ext_menu_uploaded_extent;
                 self.slots.slots[slot_idx].scale = self.scale.take();
                 compose_res?;
                 let scale_used = matches!(what, Source::Title { .. }) && self.slots.slots[slot_idx].scale.is_some();

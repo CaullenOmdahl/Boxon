@@ -1324,16 +1324,20 @@ fn run_overlay_worker(
             renderer.binding().invalidate();
         }
 
-        if is_open && let Some(frame) = renderer.render_if_dirty() {
-            let _ = shm.write_frame(
-                frame.x.max(0) as u32,
-                frame.y.max(0) as u32,
-                frame.w,
-                frame.h,
-                frame.game_dim,
-                frame.ui_nits,
-                frame.pixels,
-            );
+        if is_open {
+            let open_epoch = shm.open_epoch();
+            if let Some(frame) = renderer.render_if_dirty() {
+                let _ = shm.write_frame_for_epoch(
+                    frame.x.max(0) as u32,
+                    frame.y.max(0) as u32,
+                    frame.w,
+                    frame.h,
+                    frame.game_dim,
+                    frame.ui_nits,
+                    frame.pixels,
+                    open_epoch,
+                );
+            }
         }
 
         std::thread::sleep(Duration::from_millis(if is_open { 8 } else { 16 }));
