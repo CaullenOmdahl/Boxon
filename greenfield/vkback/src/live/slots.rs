@@ -784,6 +784,12 @@ impl Live {
                     }
                 }
             }
+            // INVARIANT (#312, #349): mark every parallel-prepared UAV buffer range
+            // `gpu_written` before `aside` flushes so `SrvShadowCache` evicts any
+            // overlapping mirrors and sets `perm_excl_bits` ahead of `descjob`.
+            for &(uav_addr, uav_len) in &chunk.uav_bufs {
+                self.be.shadow_gpu_written(uav_addr, uav_len);
+            }
             let ta = crate::tick::Tick::now();
             self.be.desc.aside.get_mut().take_sharded_chunk(&mut chunk.sharded, spares.pop());
             aside_dur += ta.elapsed();
@@ -1707,6 +1713,121 @@ mod tests {
             out.sharded[3].as_slice(),
             [crate::descjob::Job::Buf(crate::descjob::BufJob { index: 3, texel: Some((true, 42)), .. })]
         ));
+        assert!(
+            out.uav_bufs.is_empty(),
+            "CBV and SRV buffer views must not be recorded as GPU-written UAVs"
+        );
+    }
+
+    #[test]
+    fn fast_parallel_uav_buf_records_gpu_written_range_349() {
+        let heap_start = 0x1_0000_0000u64;
+        let heap_slots = 64u32;
+        let heap_end = heap_start + u64::from(heap_slots) * 32;
+        let mut cache = crate::slotcache::SlotCache::default();
+        cache.set_fast_range(heap_start, heap_end);
+        let mut table = ViewTable::default();
+        // View 0: resource UAV raw buffer (kind == 1, !cbv) at 0x5000_0000 + 16, len 64.
+        // UAV union starts at word 2: FirstElement at [2..4], NumElements at [4], Flags at [8].
+        let uav_desc = [39u32, 1, 4, 0, 16, 0, 0, 0, 1, 0];
+        // View 1: resource SRV buffer (kind == 0, !cbv) at 0x5000_0000 + 16, len 64.
+        // SRV union starts at word 4: FirstElement at [4..6], NumElements at [6].
+        let srv_desc = [42u32, 1, 0, 0, 4, 0, 16, 0, 0, 0];
+        table.entries.push((View::Unordered { resource: 100, counter: 0, desc: Some(uav_desc) }, 1));
+        table.entries.push((View::Shader { resource: 100, desc: Some(srv_desc) }, 1));
+        let mut buffers = HashMap::default();
+        buffers.insert(100, (0x5000_0000, 4096));
+        let stale_words = HashMap::default();
+        let mut known = crate::fx::HashSet::default();
+        known.insert(100);
+        let placed_ids = HashMap::default();
+        let targets_at = std::collections::BTreeMap::new();
+        let held_from = HashMap::default();
+        let images = HashMap::default();
+        let views = HashMap::default();
+        let partial_min_lod = std::collections::HashMap::new();
+        let read_hooks = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let image_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let non_null_slots = crate::slotcache::SlotBits::new(u64::from(heap_slots));
+        let view_heaps = vec![(heap_start, heap_end, 0)];
+        let snap = SlotPrepSnap {
+            slot_cache: cache.snap(),
+            stale_words: &stale_words,
+            table: &table,
+            view_heaps: &view_heaps,
+            buffers: &buffers,
+            gone_ids: &EMPTY_GONE,
+            known: &known,
+            placed_ids: &placed_ids,
+            placed_keys: &EMPTY_PLACED_KEYS,
+            tex_keys: &EMPTY_TEX_KEYS,
+            targets_at: &targets_at,
+            held_from: &held_from,
+            images: &images,
+            views: &views,
+            nulls: &EMPTY_NULLS,
+            partial_min_lod: &partial_min_lod,
+            read_hooks: &read_hooks,
+            image_slots: &image_slots,
+            uav_image_slots: &EMPTY_BITS,
+            non_null_slots: &non_null_slots,
+            buffer_slots: &non_null_slots,
+            instance: None,
+            phys: ash::vk::PhysicalDevice::null(),
+            heap_slots,
+            strides_cap: u64::from(heap_slots),
+            view_align: 4,
+            texel_align: 4,
+            fast_aside: true,
+            has_strides: false,
+            index_slots: true,
+            min_lod_supported: false,
+            slot_cache_fast_len: 0,
+            view_addr_fast_len: 0,
+            bits_words_len: 0,
+            retry_bloom: None,
+            sample_nav: false,
+            sample_az: false,
+            stride_owed_none: true,
+            watch_sh_tex_off: true,
+            fresh_images: &EMPTY_FRESH,
+            img_blobs: &EMPTY_BLOBS,
+            slot_img: &[],
+            shown0: &[],
+            desc_boff: [0, 0],
+            desc_dsz: [64, 64],
+            desc_cnt: [crate::desc_counts(1_245_184)[0], crate::desc_counts(1_245_184)[1]],
+            paced_set: &EMPTY_PACED,
+            structure_views: &EMPTY_STRUCT_VIEWS,
+            sampler_cache: &EMPTY_SAMPLERS,
+            sampler_heaps: &EMPTY_HEAPS,
+            sampler_size: 32,
+            view_cache: &EMPTY_VIEW_CACHE,
+            tex_epoch: 0,
+            sampler_epoch: 0,
+            sampler_epoch_ok: false,
+        };
+        let uav_words = [VIEW_TAG, 0, 1];
+        let srv_words = [VIEW_TAG, 1, 1];
+        let payload = (0x6000_0000u64 & ((1 << 47) - 1)) | (128u64 << 47);
+        let cbv_words = [VIEW_TAG, payload as u32, ((payload >> 32) as u32) | (1 << 30)];
+
+        let out = prepare_slots_chunk(
+            &snap,
+            &[
+                SlotRead { addr: heap_start + 32, words: uav_words },
+                SlotRead { addr: heap_start + 64, words: srv_words },
+                SlotRead { addr: heap_start + 96, words: cbv_words },
+            ],
+            0,
+        );
+        assert_eq!(out.buf_count, 3);
+        assert_eq!(out.fallback_count, 0);
+        assert_eq!(
+            out.uav_bufs,
+            vec![(0x5000_0010, 64)],
+            "only the UAV buffer view must be recorded for shadow_gpu_written (#349)"
+        );
     }
 
     #[test]

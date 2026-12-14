@@ -163,6 +163,9 @@ pub(super) struct ChunkOut {
     /// `(slot, raw view)` for sampled descriptors of `opt_layout` images this chunk wrote, so
     /// `optdemote.rs` can rewrite the slot in `GENERAL` on a mid-frame demotion (`#313`).
     pub(super) slot_views: Vec<(u32, u64)>,
+    /// `(buf_addr, len)` for non-CBV UAV buffer views (`!cbv && kind == 1 && len > 0`) emitted by
+    /// this chunk, drained into `shadow_gpu_written` before `aside` flushes (`#312`, `#349`).
+    pub(super) uav_bufs: Vec<(u64, u64)>,
     pub(super) base_idx: usize,
     pub(super) hits: u64,
     pub(super) buf_count: usize,
@@ -210,12 +213,18 @@ impl ChunkOut {
         tex_img_deltas.clear();
         let mut tex_res_deltas = std::mem::take(&mut self.tex_res_deltas);
         tex_res_deltas.clear();
+        let mut slot_views = std::mem::take(&mut self.slot_views);
+        slot_views.clear();
+        let mut uav_bufs = std::mem::take(&mut self.uav_bufs);
+        uav_bufs.clear();
         *self = Self {
             items,
             sharded,
             fast_commits,
             tex_img_deltas,
             tex_res_deltas,
+            slot_views,
+            uav_bufs,
             sorted_unique: true,
             ..Default::default()
         };
@@ -435,6 +444,12 @@ impl<'a, 'b> ChunkState<'a, 'b> {
         self.sharded[(idx as usize) & (crate::descjob::DESC_SHARDS - 1)].push(crate::descjob::Job::Buf(
             crate::descjob::BufJob { index: idx, kind: kind as u8, cbv, twin, addr: buf_addr, len, texel, entry: entry_opt, clear_img },
         ));
+        // INVARIANT (#312, #349): record parallel-prepared UAV buffer ranges so
+        // `commit_prepared_chunks` marks their pages `gpu_written` before `aside`
+        // flushes and `SrvShadowCache` never mirrors (or serves stale mirrors for) them.
+        if !cbv && kind == 1 && len > 0 {
+            self.out.uav_bufs.push((buf_addr, len));
+        }
         self.out.buf_count += 1;
         let img_bounds_ok = !clear_img || ((idx as usize) < self.snap.shown0.len() && (idx as usize) < self.snap.slot_img.len());
         if img_bounds_ok && can_fast_commit(self.snap, addr, idx, cache_fast, true) {
