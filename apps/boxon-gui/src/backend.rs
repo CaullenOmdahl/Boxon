@@ -18,7 +18,25 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::ThreadId;
+
+/// Thread ID of the Slint UI event-loop thread, registered by `main` (#376).
+/// Used by [`AppCore::refresh_hardware`] to assert slow Wine/Vulkan probes never run on the UI thread.
+static UI_EVENT_LOOP_THREAD: OnceLock<ThreadId> = OnceLock::new();
+
+/// Records the current thread as the Slint UI event-loop thread so blocking probes can assert
+/// they are never invoked synchronously from UI callbacks (#376).
+pub fn register_ui_event_loop_thread() {
+    let _ = UI_EVENT_LOOP_THREAD.set(std::thread::current().id());
+}
+
+/// Returns `true` if the caller is running on the registered Slint UI event-loop thread (#376).
+pub fn is_on_ui_event_loop_thread() -> bool {
+    UI_EVENT_LOOP_THREAD
+        .get()
+        .is_some_and(|id| *id == std::thread::current().id())
+}
 
 use boxon_formats::overlay_shm::OverlayShm;
 use boxon_ui::StatusTone;
@@ -124,9 +142,48 @@ pub struct AppCore {
 }
 
 impl AppCore {
-    /// Initializes configuration, runs initial library discovery, and probes hardware.
-    pub fn new() -> Self {
-        Self::new_with_dirs(default_config_dir(), false)
+    /// Initializes configuration synchronously without blocking startup on Wine GPU probes or
+    /// recursive library walks; [`crate::ui_controller::GuiController`] runs both on background
+    /// threads right after the window is shown (#376).
+    pub fn new_deferred() -> Self {
+        Self::new_with_dirs_deferred(default_config_dir())
+    }
+
+    /// Initializes an [`AppCore`] rooted at `config_dir` without running hardware probes or
+    /// recursive library discovery (#376).
+    pub fn new_with_dirs_deferred(config_dir: PathBuf) -> Self {
+        let mut global_cfg =
+            load_global_config(&config_dir.join("boxon-gui.toml")).unwrap_or_default();
+        if global_cfg.data_dir.is_empty() {
+            global_cfg.data_dir = default_data_dir().display().to_string();
+        }
+        Self {
+            config_dir,
+            global_cfg: Mutex::new(global_cfg),
+            report: Mutex::new(DiscoveryReport::default()),
+            hardware: Mutex::new(HardwareReport {
+                gpus: Vec::new(),
+                selected_gpu: None,
+                checks: Vec::new(),
+                hdr10: None,
+            }),
+            measured_probe: Mutex::new(None),
+            last_metrics: Mutex::new(None),
+            session_suggestion: Mutex::new(None),
+            update_check: Mutex::new(None),
+            update_installed: Mutex::new(None),
+            update_status: Mutex::new(("Up to date".to_owned(), StatusTone::Ok)),
+            launch_state: Arc::new(Mutex::new(LaunchStatus::Idle)),
+            launch_ctrl: Arc::new(LaunchController::default()),
+            warm_progress: Arc::new(Mutex::new(WarmProgress::default())),
+            skip_warm: Arc::new(AtomicBool::new(false)),
+            user_stopped: Arc::new(AtomicBool::new(false)),
+            session_logs: Arc::new(Mutex::new(Vec::new())),
+            updating: Arc::new(AtomicBool::new(false)),
+            selected_title_id: Mutex::new(None),
+            shader_ready_cache: Mutex::new(HashMap::new()),
+            pending_overlay_restore: Mutex::new(None),
+        }
     }
 
     /// Initializes an [`AppCore`] rooted at `config_dir` (allowing tests to skip slow live probes).
@@ -394,6 +451,12 @@ impl AppCore {
     }
 
     pub fn refresh_hardware(&self) -> HardwareReport {
+        // INVARIANT (#376): `detect_hardware` spawns Wine/Proton (`boxon config --gpu-json`) and
+        // must never execute synchronously on the Slint UI event-loop thread.
+        debug_assert!(
+            !is_on_ui_event_loop_thread(),
+            "INVARIANT (#376): refresh_hardware() must not be called on the UI event-loop thread"
+        );
         let cfg = self.config();
         let hw = detect_hardware(
             (!cfg.runtime_path.is_empty()).then(|| Path::new(&cfg.runtime_path)),
