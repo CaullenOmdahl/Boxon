@@ -117,6 +117,8 @@ pub(super) enum SyncStep {
     BarrierAlways,
     BarrierRrOnly,
     Indirect { sig: u64 },
+    /// Indirect `DispatchMeshX` (`indirect != 0`): clamp (`INDIRECT_CLASS`) + mesh draw (`"op: draw"`).
+    IndirectMesh,
     CondResolve { call_idx: u32 },
 }
 
@@ -194,6 +196,7 @@ fn push_sync(steps: &mut Vec<SyncStep>, s: SyncStep) {
         | (Some(SyncStep::BarrierAlways), SyncStep::BarrierRrOnly)
         | (Some(SyncStep::BarrierRrOnly), SyncStep::BarrierRrOnly) => {}
         (Some(SyncStep::Indirect { sig: a }), SyncStep::Indirect { sig: b }) if *a == b => {}
+        (Some(SyncStep::IndirectMesh), SyncStep::IndirectMesh) => {}
         (Some(SyncStep::BarrierRrOnly), SyncStep::BarrierAlways) => {
             *steps.last_mut().unwrap() = SyncStep::BarrierAlways;
         }
@@ -388,10 +391,18 @@ impl OpenList {
             Entry::DispatchMeshX => {
                 let mut a = frame::rd::Rd::new(args);
                 let (_groups, _flags, indirect, _payload) = (a.u32(), a.u64(), a.u64(), a.u64());
-                if indirect != 0 {
-                    // Recorded in Stage 2 (`execworker.rs`) with the same dropped-indirect note as serial.
-                } else if self.cur_pipe == 0 {
+                if self.cur_pipe == 0 {
                     cl.par_fb = 4;
+                } else if indirect != 0 {
+                    // INVARIANT (#278): Stage 2 (`execworker::record_mesh_indirect`) consumes one
+                    // clamp scratch slot and issues an indirect mesh draw (`INDIRECT_CLASS` +
+                    // `"op: draw"`). Stage 1 must account for the pipeline, scratch slot, sync
+                    // step, and op index so `execpar` never under-allocates `scratch_base` for
+                    // subsequent lists or drops the indirect sync carry.
+                    add_pipe(&mut cl.pipes, self.cur_pipe, seq, 1);
+                    cl.n_indirects += 1;
+                    push_sync(&mut cl.sync_steps, SyncStep::IndirectMesh);
+                    cl.last_op_idx = Some(cidx);
                 } else {
                     add_pipe(&mut cl.pipes, self.cur_pipe, seq, 1);
                     push_sync(&mut cl.sync_steps, SyncStep::Draw);
@@ -1364,31 +1375,75 @@ mod tests {
         let a = 0xD0u64;
         let mut s = vec![];
         call(&mut s, 1, Entry::ListReset as u16, a, &[0; 16]);
-        call(&mut s, 2, Entry::BarrierGroups as u16, a, &[0; 8]);
+        call(&mut s, 2, Entry::SetPipeline as u16, a, &0x55u64.to_le_bytes());
+        call(&mut s, 3, Entry::BarrierGroups as u16, a, &[0; 8]);
         let mut dmx = Vec::new();
         dmx.extend_from_slice(&0u32.to_le_bytes()); // groups
         dmx.extend_from_slice(&0u64.to_le_bytes()); // flags
         dmx.extend_from_slice(&0x1234_0000u64.to_le_bytes()); // indirect != 0
         dmx.extend_from_slice(&0u64.to_le_bytes()); // payload
-        call(&mut s, 3, Entry::DispatchMeshX as u16, a, &dmx);
+        call(&mut s, 4, Entry::DispatchMeshX as u16, a, &dmx);
         let mut res = Vec::new();
         res.extend_from_slice(&1u64.to_le_bytes()); // dst
         res.extend_from_slice(&0u32.to_le_bytes()); // dst_sub
         res.extend_from_slice(&2u64.to_le_bytes()); // src
         res.extend_from_slice(&0u32.to_le_bytes()); // src_sub
         res.extend_from_slice(&28u32.to_le_bytes()); // format
-        call(&mut s, 4, Entry::Resolve as u16, a, &res);
-        call(&mut s, 5, Entry::ListClose as u16, a, &[]);
-        execute(&mut s, 6, 0x900, &[a]);
+        call(&mut s, 5, Entry::Resolve as u16, a, &res);
+        call(&mut s, 6, Entry::ListClose as u16, a, &[]);
+        execute(&mut s, 7, 0x900, &[a]);
 
         let mut dec = Decoder::default();
         let d = dec.decode(s);
         let Item::Execute { lists, .. } = &d.items[0] else { panic!("expected Execute") };
         let cl = lists[0].as_ref().unwrap();
         assert_eq!(cl.par_fb, 0, "BarrierGroups, indirect DispatchMeshX, and Resolve must not force serial fallback");
-        assert_eq!(cl.special_calls, vec![3]);
-        assert_eq!(cl.last_op_idx, Some(3));
-        assert!(matches!(cl.sync_steps.as_slice(), [SyncStep::BarrierAlways, SyncStep::Copy]));
+        assert_eq!(cl.n_indirects, 1, "indirect DispatchMeshX must reserve one clamp scratch slot");
+        assert_eq!(cl.pipes, vec![(0x55, 4, 1)]);
+        assert_eq!(cl.special_calls, vec![4]);
+        assert_eq!(cl.last_op_idx, Some(4));
+        assert!(matches!(
+            cl.sync_steps.as_slice(),
+            [SyncStep::BarrierAlways, SyncStep::IndirectMesh, SyncStep::Copy]
+        ));
+    }
+
+    #[test]
+    fn indirect_dispatch_mesh_x_without_pipeline_falls_back_and_coalesces_sync_278() {
+        let mut dmx = Vec::new();
+        dmx.extend_from_slice(&0u32.to_le_bytes());
+        dmx.extend_from_slice(&0u64.to_le_bytes());
+        dmx.extend_from_slice(&0x1234_0000u64.to_le_bytes());
+        dmx.extend_from_slice(&0u64.to_le_bytes());
+
+        // Without a bound pipeline, indirect DispatchMeshX must mark `par_fb = 4`.
+        let a = 0xD1u64;
+        let b = 0xD2u64;
+        let mut s = vec![];
+        call(&mut s, 1, Entry::ListReset as u16, a, &[0; 16]);
+        call(&mut s, 2, Entry::DispatchMeshX as u16, a, &dmx);
+        call(&mut s, 3, Entry::ListClose as u16, a, &[]);
+        // Two back-to-back indirect mesh dispatches reserve 2 scratch slots and coalesce sync steps.
+        call(&mut s, 4, Entry::ListReset as u16, b, &[0; 16]);
+        call(&mut s, 5, Entry::SetPipeline as u16, b, &0x77u64.to_le_bytes());
+        call(&mut s, 6, Entry::DispatchMeshX as u16, b, &dmx);
+        call(&mut s, 7, Entry::DispatchMeshX as u16, b, &dmx);
+        call(&mut s, 8, Entry::ListClose as u16, b, &[]);
+        execute(&mut s, 9, 0x900, &[a, b]);
+
+        let mut dec = Decoder::default();
+        let d = dec.decode(s);
+        let Item::Execute { lists, .. } = &d.items[0] else { panic!("expected Execute") };
+        let cl_a = lists[0].as_ref().unwrap();
+        assert_eq!(cl_a.par_fb, 4);
+        assert_eq!(cl_a.n_indirects, 0);
+
+        let cl_b = lists[1].as_ref().unwrap();
+        assert_eq!(cl_b.par_fb, 0);
+        assert_eq!(cl_b.n_indirects, 2);
+        assert_eq!(cl_b.pipes, vec![(0x77, 7, 1)]);
+        assert_eq!(cl_b.last_op_idx, Some(3));
+        assert!(matches!(cl_b.sync_steps.as_slice(), [SyncStep::IndirectMesh]));
     }
 
     #[test]
