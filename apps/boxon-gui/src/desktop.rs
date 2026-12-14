@@ -64,6 +64,15 @@ pub fn open_in_file_manager(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("Could not open {}: {e}", target.display()))
 }
 
+/// Builds the Windows URL-opener command spec without invoking `cmd.exe`, so `&` and other
+/// query-string metacharacters in pre-filled GitHub issue URLs are never split by the shell.
+#[cfg(any(target_os = "windows", test))]
+fn windows_open_url_spec(url: &str) -> (&'static str, Vec<String>) {
+    // INVARIANT (#378): never route URLs through `cmd /C start`, which splits on unquoted `&`
+    // and drops query parameters such as `&body=...` on GitHub issue drafts.
+    ("rundll32", vec!["url.dll,FileProtocolHandler".to_owned(), url.to_owned()])
+}
+
 /// Validates that `url` is a clean `https://` URL and opens it in the user's browser.
 pub fn open_external_url(url: &str) -> Result<(), String> {
     let clean = url.trim();
@@ -85,8 +94,9 @@ pub fn open_external_url(url: &str) -> Result<(), String> {
     let mut cmd = {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let mut c = Command::new("cmd");
-        c.args(["/C", "start", "", clean]);
+        let (prog, args) = windows_open_url_spec(clean);
+        let mut c = Command::new(prog);
+        c.args(args);
         c.creation_flags(CREATE_NO_WINDOW);
         c
     };
@@ -262,5 +272,14 @@ mod tests {
         ] {
             assert!(open_external_url(bad).is_err(), "expected rejection for {bad:?}");
         }
+    }
+
+    #[test]
+    fn windows_open_url_preserves_ampersands_without_cmd_shell_378() {
+        let url = "https://github.com/CaullenOmdahl/Boxon/issues/new?title=Crash+report&body=Steps+to+reproduce&labels=bug";
+        let (prog, args) = windows_open_url_spec(url);
+        assert_eq!(prog, "rundll32", "must bypass cmd.exe so & is not treated as a command separator");
+        assert_eq!(args, vec!["url.dll,FileProtocolHandler", url]);
+        assert!(args[1].contains("&body=Steps+to+reproduce&labels=bug"));
     }
 }
