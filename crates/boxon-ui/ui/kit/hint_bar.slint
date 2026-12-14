@@ -1,5 +1,6 @@
 // Bottom action strip rendering (glyph, verb) pairs supplied by the Rust nav engine (#339).
 
+import { Mode } from "../tokens/mode.slint";
 import { Surface } from "../tokens/surface.slint";
 import { Scale } from "../tokens/scale.slint";
 import { Glyph, GlyphKind } from "glyph.slint";
@@ -11,18 +12,22 @@ export struct ActionHint {
 
 export component HintBar inherits Rectangle {
     in property <[ActionHint]> hints;
+    // INVARIANT (#400): Use compact padding and spacing inside the 40%-width Quick Menu
+    // (such as 1280x800 where panel_w = 512px) so every hint fits without clipping off the right edge.
+    property <bool> compact: Mode.overlay;
 
     height: Scale.u * 9;
     background: Surface.well;
+    clip: true;
 
     HorizontalLayout {
-        padding-left: Scale.safe-x;
-        padding-right: Scale.safe-x;
-        spacing: Scale.u * 6;
+        padding-left: root.compact ? Scale.u * 2 : Scale.safe-x;
+        padding-right: root.compact ? Scale.u * 2 : Scale.safe-x;
+        spacing: root.compact ? Scale.u * 3 : Scale.u * 6;
         alignment: end;
 
         for hint in root.hints: HorizontalLayout {
-            spacing: Scale.u * 2;
+            spacing: root.compact ? Scale.u * 1 : Scale.u * 2;
             Glyph {
                 y: (parent.height - self.height) / 2;
                 kind: hint.glyph;
@@ -33,6 +38,7 @@ export component HintBar inherits Rectangle {
                 font-size: Scale.t-caption;
                 font-weight: Scale.w-row;
                 vertical-alignment: center;
+                overflow: elide;
             }
         }
     }

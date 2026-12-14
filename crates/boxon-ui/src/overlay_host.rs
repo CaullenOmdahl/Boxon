@@ -329,4 +329,61 @@ mod tests {
             "overlay hint bar must not advertise LB/RB tab switching (got {verbs:?})"
         );
     }
+
+    #[test]
+    fn overlay_hint_bar_fits_inside_1280x800_panel_without_right_edge_clipping_400() {
+        use crate::GlyphKind;
+
+        assert!(install_headless_platform());
+        let mut renderer = OverlayRenderer::new(1280, 800).expect("overlay renderer");
+        // Populate the widest realistic Quick Menu hint set (Change + Close + Menu).
+        renderer.set_hints(vec![
+            ActionHint {
+                glyph: GlyphKind::Arrows,
+                verb: "Change".into(),
+            },
+            ActionHint {
+                glyph: GlyphKind::B,
+                verb: "Close".into(),
+            },
+            ActionHint {
+                glyph: GlyphKind::Guide,
+                verb: "Menu".into(),
+            },
+        ]);
+        let _ = renderer.tick(Duration::from_millis(16));
+        let frame = renderer.render_if_dirty().expect("rendered overlay frame");
+        assert_eq!((frame.x, frame.y, frame.w, frame.h), (768, 0, 512, 800));
+
+        // HintBar sits at the bottom of the Sheet (padding-bottom = 16px, padding-right = 20px,
+        // height = 36px -> y in [748, 784), x in [22, 492)). Inside HintBar, compact right padding
+        // is 8px (x in [484, 492)), so pixels at x = 486..490 must remain clean well background
+        // (no text clipped past the right padding) while ink appears to the left of x = 484.
+        let px = |x: u32, y: u32| frame.pixels[y as usize * frame.w as usize + x as usize];
+        let well_bg = px(30, 766);
+        let mut ink_inside = 0usize;
+        for y in 754..778 {
+            for x in 100..484 {
+                if px(x, y) != well_bg {
+                    ink_inside += 1;
+                }
+            }
+        }
+        assert!(
+            ink_inside > 80,
+            "expected rendered hint bar glyphs/text inside 1280x800 panel, got {ink_inside} ink pixels"
+        );
+        let mut clipped_right = 0usize;
+        for y in 754..778 {
+            for x in 486..491 {
+                if px(x, y) != well_bg {
+                    clipped_right += 1;
+                }
+            }
+        }
+        assert_eq!(
+            clipped_right, 0,
+            "hint bar text/glyphs clipped into right padding at 1280x800 ({clipped_right} pixels)"
+        );
+    }
 }
