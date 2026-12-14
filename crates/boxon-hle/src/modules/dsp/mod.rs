@@ -39,12 +39,15 @@
 //!   spectrum in, `1 / frames`-scaled samples out). Gains do not apply.
 //!
 //! The impulse response layout default ([`conv::IrLayout::Spectrum`]) is
-//! the block transform's own: partition `k` is the forward transform of
-//! `2 * frames` samples holding taps `k * frames ..` then zeros. A title
-//! that prepares its IR with a transform stream therefore convolves exactly.
-//! Whether the hardware's own layout matches is not yet known from a live
-//! run (`docs/wiki/unknowns.md`, `#219`); `BOXON_XDSP_IR_LAYOUT=time` reads
-//! the IR as plain taps instead, for that discriminating test.
+//! Scarlett's sliding-window spectrum format (verified live in U27, `#219`):
+//! partition `k` is the unscaled forward real FFT (`2 * frames` floats in
+//! [`fft::pack`] order) of `[h[(k-1)N..kN], h[kN..(k+1)N]]` with
+//! `h[-N..0] = 0`, optionally followed by one trailing `2 * frames`-float
+//! metadata partition starting with [`conv::FOOTER_MAGIC`] (`0xfffface1`,
+//! stripped at decode). Feeding zero-padded `[new_N, zeros(N)]` input blocks
+//! produces exact alias-free linear convolution in `time[N..2N]`.
+//! `BOXON_XDSP_IR_LAYOUT=time` reads plain time-domain taps into the same
+//! sliding partition representation.
 //!
 //! The IR layout evidence (U27): [`probe`] logs, once per distinct
 //! convolution descriptor, an `audio DSP impulse response summary` line (IR
