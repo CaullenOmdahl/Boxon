@@ -286,7 +286,7 @@ mod platform {
     use std::ffi::{CStr, CString, c_char, c_int, c_void};
     use std::os::unix::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use boxon_core::controller::Family;
 
@@ -407,10 +407,42 @@ mod platform {
         fns
     }
 
+    /// Scans `/dev/input/js*` for devices currently readable by this user.
+    fn scan_readable_js_devices() -> Vec<String> {
+        let Ok(entries) = std::fs::read_dir("/dev/input") else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if !name_str.starts_with("js") || !name_str[2..].bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            if let Ok(cpath) = CString::new(entry.path().as_os_str().as_bytes()) {
+                // SAFETY: NUL-terminated path passed to POSIX `access(R_OK)`.
+                if unsafe { libc::access(cpath.as_ptr(), libc::R_OK) } == 0 {
+                    out.push(name_str.to_owned());
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// Returns `true` if `current` contains at least one readable device absent from `previous`.
+    pub(super) fn has_new_readable_device(previous: &[String], current: &[String]) -> bool {
+        current.iter().any(|dev| !previous.contains(dev))
+    }
+
     pub(super) struct Backend {
         fns: Option<SdlFns>,
         initialized: bool,
         open: BTreeMap<u32, GamepadPtr>,
+        last_js_scan: Option<Instant>,
+        last_readable_js: Vec<String>,
     }
 
     impl Backend {
@@ -420,6 +452,8 @@ mod platform {
                 fns,
                 initialized: false,
                 open: BTreeMap::new(),
+                last_js_scan: None,
+                last_readable_js: scan_readable_js_devices(),
             }
         }
 
@@ -474,7 +508,26 @@ mod platform {
             // Lazy re-init on next poll.
         }
 
-        pub(super) fn poll(&mut self, _now: Instant) -> (RawPadSnapshot, Vec<ConnectedPad>) {
+        pub(super) fn poll(&mut self, now: Instant) -> (RawPadSnapshot, Vec<ConnectedPad>) {
+            // INVARIANT (#339): On Linux seats without `input` group membership, systemd-logind
+            // applies `uaccess` ACLs to hotplugged Bluetooth/USB controllers asynchronously after
+            // udev emits `add`. If SDL3's udev monitor saw `EACCES` before the ACL landed and dropped
+            // the device, recycle `SDL_INIT_GAMEPAD` once when a new readable `/dev/input/js*` node
+            // appears while no gamepads are open.
+            if self.initialized
+                && self.open.is_empty()
+                && self
+                    .last_js_scan
+                    .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(1))
+            {
+                self.last_js_scan = Some(now);
+                let current_js = scan_readable_js_devices();
+                let should_reinit = has_new_readable_device(&self.last_readable_js, &current_js);
+                self.last_readable_js = current_js;
+                if should_reinit {
+                    self.suspend();
+                }
+            }
             if !self.ensure_init() {
                 return (RawPadSnapshot::default(), Vec::new());
             }
@@ -909,5 +962,19 @@ mod tests {
         };
         assert_eq!(generic.family, Family::Generic);
         assert_eq!(generic.display_label(), "Custom Fightstick");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uaccess_hotplug_detector_triggers_only_on_newly_readable_device() {
+        let initial = vec!["js0".to_owned()];
+        // Static non-gamepad js0 must never re-trigger SDL re-init.
+        assert!(!platform::has_new_readable_device(&initial, &initial));
+        // Newly readable Bluetooth/USB pad triggers once.
+        let with_pad = vec!["js0".to_owned(), "js1".to_owned()];
+        assert!(platform::has_new_readable_device(&initial, &with_pad));
+        assert!(!platform::has_new_readable_device(&with_pad, &with_pad));
+        // Unplugging does not trigger re-init.
+        assert!(!platform::has_new_readable_device(&with_pad, &initial));
     }
 }
