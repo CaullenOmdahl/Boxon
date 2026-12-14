@@ -10,6 +10,7 @@ const state = {
   launchStatus: { status: { kind: "Idle" }, label: "Ready", active: false },
   warmProgress: { active: false, title_name: "", stage: "", files_done: 0, files_total: 0, shaders_done: 0, shaders_total: 0, current_file: "", detail: "", finished_ok: null, elapsed_secs: 0 },
   resolvedCacheDir: "",
+  liveLogDir: "",
   osArch: "",
   appVersion: "",
   selectedTitleId: null,
@@ -607,15 +608,20 @@ function renderProfiles() {
   const isDiag = launchMode === "diagnostic";
   const lockBadge = (tag) => `<span class="lock-pill">${esc(tag)}</span>`;
   const hasFfxProfile = !!(state.profile?.doc && state.profile.doc.schema_version);
-  const effScale = isPw ? 0.67 : Math.min(1.0, Math.max(0.67, Number(cfg.render_scale ?? 0.67)));
+  const rawUpscaler = cfg.upscaler || "auto";
+  const minScale = rawUpscaler === "fsr" && hasFfxProfile ? 0.67 : 0.50;
+  const effScale = isPw ? 0.67 : Math.min(1.0, Math.max(minScale, Number(cfg.render_scale ?? 0.67)));
   // Present-path upscalers only run when the internal render is smaller than the output.
   const presentScalerIdle = !isPw && !(cfg.render_scale_auto ?? false) && effScale >= 1.0;
   const upscaler = (() => {
-    const v = cfg.upscaler || "auto";
+    const v = rawUpscaler;
     if (v === "fsr") return hasFfxProfile ? "fsr" : "auto";
     if ((v === "spatial" || v === "bilinear") && !presentScalerIdle) return v;
     return "auto";
   })();
+  const logDir = state.liveLogDir || "$XDG_RUNTIME_DIR/boxon";
+  const curTitle = selectedEntry();
+  const titleOv = state.titleOverride || { fps_limit: null, render_scale: null };
   const shownHud = isDiag
     ? "detailed"
     : isPw
@@ -703,7 +709,7 @@ function renderProfiles() {
           <span>Show "Compiling shaders N/M" banner during pipeline waits</span>
         </label>
 
-        <div class="form-label">Live diagnostic log ${diagLock} ${hintTip("Writes detailed vkback Vulkan telemetry to /tmp/vkback-live/vk.log for debugging stutters or crashes.")}</div>
+        <div class="form-label">Live diagnostic log ${diagLock} ${hintTip(`Writes detailed vkback Vulkan telemetry to ${logDir}/vk.log for debugging stutters or crashes.`)}</div>
         <div class="form-row">
           <label class="form-row" style="cursor:${isDiag ? "not-allowed" : "pointer"};">
             <input id="chk-diag-log" type="checkbox" ${shownDiagLog ? "checked" : ""} ${isDiag ? "disabled" : ""}>
@@ -726,7 +732,7 @@ function renderProfiles() {
                <div class="muted" style="font-size:12.5px;margin-top:4px;">
                  ${
                    profileMode === "series-s"
-                     ? "1920x1080 Base Target · Render Scale 1.00× · Ray Tracing On · LOD Dither Fades On · Medium Trigger Haptics · Dynamic Lightbar · 60 FPS · Mailbox Present · Linear-Light Present Scaling + UI Composite · HDR10 Auto (1000 nits) · Native Shadows · Mip Drop 0 · Auto Pool Budget"
+                     ? "1920x1080 Base Target · Render Scale 0.67× · Ray Tracing On · LOD Dither Fades On · Medium Trigger Haptics · Dynamic Lightbar · 60 FPS · Mailbox Present · Linear-Light Present Scaling + UI Composite · HDR10 Auto (1000 nits) · Native Shadows · Mip Drop 0 · Auto Pool Budget"
                      : "3840x2160 Base Target · Render Scale 0.67× · Ray Tracing On · LOD Dither Fades On · Medium Trigger Haptics · Dynamic Lightbar · 60 FPS · Mailbox Present · Linear-Light Present Scaling + UI Composite · HDR10 Auto (1000 nits) · Native Shadows · Mip Drop 0 · Auto Pool Budget"
                  }
                </div>
@@ -738,9 +744,9 @@ function renderProfiles() {
                  <button class="seg-btn ${shownConsole !== "series-s" ? "active" : ""}" data-ov-console="series-x" type="button">Series X (3840x2160)</button>
                </div>
 
-               <div class="form-label">Render scale ${hintTip("Internal upscaler minimum scale (0.67–1.00), wired automatically via runtime own_scale discovery.")}</div>
+               <div class="form-label">Render scale ${hintTip("Internal render scale (0.50–1.00; 0.67–1.00 when Engine FSR is selected), wired automatically via runtime own_scale discovery.")}</div>
                <div class="range-wrap">
-                 <input id="inp-ov-scale-global" type="range" min="0.67" max="1.0" step="0.01" value="${effScale.toFixed(2)}">
+                 <input id="inp-ov-scale-global" type="range" min="${minScale.toFixed(2)}" max="1.0" step="0.01" value="${effScale.toFixed(2)}">
                  <span id="lbl-ov-scale-global" class="mono">${Math.round(effScale * 100)}% (${effScale.toFixed(2)}x)</span>
                </div>
 
@@ -870,8 +876,8 @@ function renderProfiles() {
                    .join("")}
                </div>
 
-               <div class="form-label">Window resolution ${shownWindow === "windowed" ? "" : lockBadge("Windowed mode only")} ${hintTip("Floating window dimensions passed to Win32 CreateWindowEx when Display mode is Windowed. Disabled in Fullscreen/Borderless because output resolution follows your display.")}</div>
-               <select class="select" id="sel-output-res" style="width:180px;" ${shownWindow === "windowed" ? "" : "disabled"}>
+               <div class="form-label">Output resolution ${pwLock} ${hintTip("Output dimensions exported to BOXON_OUTPUT, BOXON_DISPLAY_MODE, Gamescope (-W/-H), and Windowed CreateWindowEx.")}</div>
+               <select class="select" id="sel-output-res" style="width:180px;" ${isPw ? "disabled" : ""}>
                  ${resModes.map((m) => `<option value="${m}" ${shownRes === m ? "selected" : ""}>${m}</option>`).join("")}
                </select>
 
@@ -933,11 +939,11 @@ function renderProfiles() {
           ? `<div class="warm-card" style="margin-top:14px;">
               <div style="font-weight:700;margin-bottom:6px;">Diagnostic capture active on next launch</div>
               <div class="muted" style="font-size:12.5px;margin-bottom:10px;">
-                Enables <span class="mono">VKB_LIVE_LOG</span> (<span class="mono">/tmp/vkback-live/vk.log</span>), <span class="mono">VKB_STATS=1</span>, <span class="mono">VKB_MARKS=1</span>, <span class="mono">VKB_LIVE_SHOT=/tmp/vkback-live/shot</span>, shader compile banner, and Detailed Corner Mini-HUD.
+                Enables <span class="mono">VKB_LIVE_LOG</span> (<span class="mono">${esc(logDir)}/vk.log</span>), <span class="mono">VKB_STATS=1</span>, <span class="mono">VKB_MARKS=1</span>, <span class="mono">VKB_LIVE_SHOT=${esc(logDir)}/shot</span>, shader compile banner, and Detailed Corner Mini-HUD.
               </div>
               <div class="form-row">
                 <button class="btn" id="btn-diag-capture" type="button">Capture frame trace</button>
-                <button class="btn" id="btn-open-diag-callout" type="button">Open /tmp/vkback-live</button>
+                <button class="btn" id="btn-open-diag-callout" type="button">Open ${esc(logDir)}</button>
               </div>
             </div>`
           : ""
@@ -947,11 +953,11 @@ function renderProfiles() {
           ? `<div class="warm-card" style="margin-top:14px;">
               <div style="font-weight:700;margin-bottom:6px;">PortWatch Lab Benchmark Compliance (${launchMode === "portwatch_rt_on" ? "RT On" : "RT Off"})</div>
               <div class="muted" style="font-size:12.5px;line-height:1.5;">
-                Series X · 3840×2160 output · 67% (1440p) internal · No Frame Gen · Aniso Off · ${shownHud === "detailed" ? "Detailed" : "Compact"} HUD · CSV: <span class="mono">/tmp/vkback-live/portwatch-frametimes.csv</span>${shownDiagLog ? "" : " · Enable Live diagnostic log for frame traces"} · <span class="mono">Super+S</span> in Gamescope for 4K #evidence
+                Series X · 3840×2160 output · 67% (1440p) internal · No Frame Gen · Aniso Off · ${shownHud === "detailed" ? "Detailed" : "Compact"} HUD · CSV: <span class="mono">${esc(logDir)}/portwatch-frametimes.csv</span>${shownDiagLog ? "" : " · Enable Live diagnostic log for frame traces"} · <span class="mono">Super+S</span> in Gamescope for 4K #evidence
               </div>
               <div class="form-row" style="margin-top:10px;">
                 <button class="btn" id="btn-diag-capture" type="button">Capture frame trace</button>
-                <button class="btn" id="btn-open-diag-callout" type="button">Open /tmp/vkback-live</button>
+                <button class="btn" id="btn-open-diag-callout" type="button">Open ${esc(logDir)}</button>
               </div>
             </div>`
           : ""
@@ -971,6 +977,28 @@ function renderProfiles() {
               </ul>
             </div>`
           : ""
+      }
+    </div>
+
+    <div class="panel" id="panel-title-overrides">
+      <h2 class="panel-title">Per-game overrides</h2>
+      ${
+        curTitle
+          ? `<div style="margin-bottom:12px;">
+              <div style="font-weight:700;">${esc(curTitle.display_name)} <span class="mono muted" style="font-size:12px;">(${esc(curTitle.title_id)})</span></div>
+              <div class="muted" style="font-size:12.5px;margin-top:2px;">Leave a field blank to inherit the global setting above.</div>
+            </div>
+            <div class="form-grid">
+              <div class="form-label">FPS limit override ${hintTip("Optional per-title FPS cap (0 = uncapped, 1–240). Blank inherits global.")}</div>
+              <input class="input" id="inp-title-ov-fps" type="text" value="${titleOv.fps_limit == null ? "" : esc(String(titleOv.fps_limit))}" placeholder="Inherit global (${esc(String(cfg.fps_limit ?? 60))})" style="width:180px;">
+              <div class="form-label">Render scale override ${hintTip("Optional per-title internal render scale (0.50–1.00). Blank inherits global.")}</div>
+              <input class="input" id="inp-title-ov-scale" type="text" value="${titleOv.render_scale == null ? "" : esc(Number(titleOv.render_scale).toFixed(2))}" placeholder="Inherit global (${effScale.toFixed(2)})" style="width:180px;">
+            </div>
+            <div class="form-row" style="margin-top:14px;">
+              <button class="btn btn-primary" id="btn-title-ov-save" type="button">Save per-game overrides</button>
+              <button class="btn" id="btn-title-ov-reset" type="button">Reset to global</button>
+            </div>`
+          : `<p class="muted">Select a game in Library to configure per-game overrides.</p>`
       }
     </div>
 
@@ -3203,6 +3231,36 @@ function bindViewHandlers(root) {
     }
   });
 
+  // Per-game overrides (#321)
+  on("btn-title-ov-save", async () => {
+    const cur = selectedEntry();
+    if (!cur) return;
+    const fps = root.querySelector("#inp-title-ov-fps")?.value ?? "";
+    const scale = root.querySelector("#inp-title-ov-scale")?.value ?? "";
+    try {
+      state.titleOverride = await invoke("save_title_override_cmd", {
+        titleId: cur.title_id,
+        fps,
+        scale,
+      });
+      addToast("ok", "Per-game overrides saved:", `Updated overrides for ${cur.display_name}.`);
+      render();
+    } catch (e) {
+      addToast("fault", "Override save failed:", e);
+    }
+  });
+  on("btn-title-ov-reset", async () => {
+    const cur = selectedEntry();
+    if (!cur) return;
+    try {
+      state.titleOverride = await invoke("reset_title_override_cmd", { titleId: cur.title_id });
+      addToast("ok", "Overrides reset:", `${cur.display_name} now inherits global settings.`);
+      render();
+    } catch (e) {
+      addToast("fault", "Reset failed:", e);
+    }
+  });
+
   // Profiles
   on("btn-profile-browse", async () => {
     const p = await invoke("pick_file_dialog", { title: "Choose Profile File", startDir: state.profile.path });
@@ -3267,6 +3325,10 @@ function bindViewHandlers(root) {
   on("btn-backup-open", () => { syncSavesInputs(); invoke("open_folder", { path: state.saves.backupDir }).catch((e) => addToast("fault", "Open folder failed:", e)); });
   on("btn-backup-all", async () => {
     syncSavesInputs();
+    if (!state.saves.backupDir.trim()) {
+      addToast("warn", "Backup folder needed:", "Choose a Backup / Export folder above first.");
+      return;
+    }
     try {
       const n = await invoke("backup_saves", { root: state.saves.root, backupDir: state.saves.backupDir });
       addToast("ok", "Backup:", `Backed up ${n} file(s).`);
@@ -3317,11 +3379,27 @@ function bindViewHandlers(root) {
   if (chkDev) {
     chkDev.onchange = () => { syncSettingsFields(); state.config.developer_mode = chkDev.checked; render(); };
   }
+  const selGpu = root.querySelector("#sel-gpu");
+  const inpGpuRaw = root.querySelector("#inp-gpu-raw");
+  if (selGpu) {
+    selGpu.onchange = () => {
+      state.config.gpu_selector = selGpu.value;
+      if (inpGpuRaw) inpGpuRaw.value = selGpu.value;
+    };
+  }
+  if (inpGpuRaw) {
+    inpGpuRaw.oninput = () => {
+      state.config.gpu_selector = inpGpuRaw.value;
+    };
+  }
   const syncSettingsFields = () => {
     const gpuSel = root.querySelector("#sel-gpu");
-    if (gpuSel) state.config.gpu_selector = gpuSel.value;
     const gpuRaw = root.querySelector("#inp-gpu-raw");
-    if (gpuRaw) state.config.gpu_selector = gpuRaw.value;
+    if (gpuRaw && (!gpuSel || gpuRaw.value !== state.config.gpu_selector)) {
+      state.config.gpu_selector = gpuRaw.value;
+    } else if (gpuSel) {
+      state.config.gpu_selector = gpuSel.value;
+    }
     const dd = root.querySelector("#inp-data-dir");
     if (dd) state.config.data_dir = dd.value;
     const cd = root.querySelector("#inp-cache-dir");
@@ -3454,6 +3532,13 @@ function bindViewHandlers(root) {
   on("btn-setup-next2", async () => {
     const inp = root.querySelector("#inp-setup-lib");
     if (inp) state.config.library_root = inp.value;
+    if (state.config.library_root.trim()) {
+      try {
+        state.library = await invoke("rescan_library", { root: state.config.library_root });
+      } catch (e) {
+        addToast("fault", "Scan failed:", e);
+      }
+    }
     state.hardware = await invoke("save_config", { cfg: state.config });
     state.view = "setup-ready";
     render();
@@ -3560,6 +3645,7 @@ function getPaletteCommands() {
           const report = await invoke("auto_tune_system");
           state.config = report.config;
           state.autoTuneReport = report;
+          state.overlayProfileMode = inferOverlayProfileMode(state.config);
           addToast("ok", "Auto-tuned:", `Applied recommended settings for ${report.profile.gpu_name}.`);
           render();
         } catch (e) {
@@ -3743,8 +3829,9 @@ function setupGlobalEvents() {
           label: "Per-game overrides",
           run: async () => {
             await selectTitle(targetEntry.title_id);
-            state.view = "settings";
+            state.view = "profiles";
             render();
+            document.getElementById("panel-title-overrides")?.scrollIntoView({ behavior: "smooth", block: "start" });
           },
         },
         {
@@ -4031,6 +4118,7 @@ async function init() {
   state.launchStatus = boot.launch_status;
   state.warmProgress = boot.warm_progress;
   state.resolvedCacheDir = boot.resolved_cache_dir;
+  state.liveLogDir = boot.live_log_dir || "";
   state.osArch = boot.os_arch;
   state.appVersion = boot.app_version || "";
   state.saves.root = boot.config.data_dir || "";
