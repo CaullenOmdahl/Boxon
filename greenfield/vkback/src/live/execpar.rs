@@ -858,6 +858,11 @@ impl Live {
                         _ => sim_op(&mut sim_carry, &mut sim_need_barrier, "op: draw"),
                     }
                 }
+                SyncStep::IndirectMesh => {
+                    // INVARIANT (#278): matches `execworker::record_mesh_indirect` (clamp + mesh draw).
+                    sim_op(&mut sim_carry, &mut sim_need_barrier, INDIRECT_CLASS);
+                    sim_op(&mut sim_carry, &mut sim_need_barrier, "op: draw");
+                }
                 SyncStep::CondResolve { call_idx } => {
                     let c = &calls[call_idx as usize];
                     let mut a = frame::rd::Rd::new(cl.args(c));
