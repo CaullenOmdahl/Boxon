@@ -1191,9 +1191,13 @@ fn readable_view(at: usize) -> bool {
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
     let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+    // INVARIANT (#245): `umem` pool views (`show_pool`) are private commits (`MEM_PRIVATE`)
+    // registered via `title_umem_mapped` rather than `MEM_MAPPED` file views. `came_back`
+    // must recognize them as readable views (matching `is_view`) so a title thread reading a
+    // surviving page during an `XMemMapPhysicalPages` split retries instead of crashing.
     n != 0
         && info.State == MEM_COMMIT
-        && info.Type == MEM_MAPPED
+        && (info.Type == MEM_MAPPED || umem_has(at))
         && matches!(info.Protect, PAGE_READONLY | PAGE_READWRITE)
 }
 
