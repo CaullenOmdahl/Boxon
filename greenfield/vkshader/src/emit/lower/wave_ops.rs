@@ -1056,10 +1056,28 @@ impl<'a> Lower<'a> {
     }
 
     pub(super) fn guard(&mut self, b: usize, i: usize) -> Result<Option<V>, Why> {
-        match self.x.st.guards[b][i] {
-            None => Ok(None),
-            Some(g) => Ok(Some(self.boolean(g, self.cur)?)),
+        let Some(g) = self.x.st.guards[b][i] else {
+            return Ok(None);
+        };
+        // INVARIANT (#228): inside a structured `if (reg_g)` region, every vector op
+        // satisfies `implies_ro(g, reg_g)`, so `g == reg_g` needs no inner select and
+        // any strictly narrower sub-guard `g` reduces to `given(g, reg_g)`.
+        if let Some((reg_g, _)) = self.active_region_guard {
+            if g == reg_g {
+                return Ok(None);
+            }
+            let rel = self
+                .factored
+                .get_or_insert_with(|| self.x.st.bools.clone())
+                .given_checked(g, reg_g)
+                .unwrap_or(g);
+            return if rel == Bool::TRUE {
+                Ok(None)
+            } else {
+                Ok(Some(self.boolean(rel, self.cur)?))
+            };
         }
+        Ok(Some(self.boolean(g, self.cur)?))
     }
 
     // ---- results ----

@@ -608,7 +608,19 @@ impl Shader {
     }
 
     /// The finished container.
-    pub fn finish(mut self) -> Vec<u8> {
+    /// Emits the DXIL container (optimised with [`super::shader_opt`]).
+    pub fn finish(self) -> Vec<u8> {
+        self.finish_inner().0
+    }
+
+    /// Emits the DXIL container and returns the post-optimisation [`Module`]
+    /// for unit-test inspection and execution.
+    #[cfg(test)]
+    pub(crate) fn finish_with_module(self) -> (Vec<u8>, Module) {
+        self.finish_inner()
+    }
+
+    fn finish_inner(mut self) -> (Vec<u8>, Module) {
         if self.pixel {
             // Reading a per-vertex value with attributeAtVertex needs a
             // constant input, even when the source declaration was smooth.
@@ -1043,7 +1055,7 @@ impl Shader {
             parts.push((b"PSG1", &psg1));
         }
         parts.extend([(b"PSV0", &psv0[..]), (b"HASH", &hash), (b"DXIL", &dxil)]);
-        container::build(&parts)
+        (container::build(&parts), self.m)
     }
 
     /// The user-data buffer's annotation carries its size, known only now.

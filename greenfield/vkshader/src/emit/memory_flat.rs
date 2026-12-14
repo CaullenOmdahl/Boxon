@@ -99,8 +99,18 @@ impl<'a> Lower<'a> {
         };
         let guard = self.x.st.guards[b][i];
         let sections = self.sections.get(&b);
+        // INVARIANT (#228, I6): never let `flat_load_run` scan across a
+        // structured `GuardRegion` boundary (out of an active `then` body or
+        // from outside into a region's `start`).
+        let region_end = self.active_region_guard.map(|(_, end)| end);
+        let regions = self.guard_regions.get(&b);
         let mut run = vec![i];
         for (j, inst) in insts.iter().enumerate().skip(i + 1) {
+            if region_end.is_some_and(|end| j >= end)
+                || (region_end.is_none() && regions.is_some_and(|r| r.contains_key(&j)))
+            {
+                break;
+            }
             let name = inst.name();
             if name == "s_nop" || name.starts_with("s_waitcnt") {
                 continue;
