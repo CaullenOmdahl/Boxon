@@ -495,6 +495,19 @@ impl Store {
         })
     }
 
+    /// Returns `true` when every command buffer in `cbs` is virtual and every recorded [`Op`] in
+    /// its tape satisfies [`is_compute_safe_op`] (`#264`).
+    pub fn all_compute_safe(&self, cbs: &[vk::CommandBuffer]) -> bool {
+        if cbs.is_empty() || !cbs.iter().all(|c| is_virtual(*c)) {
+            return false;
+        }
+        let t = self.tapes.borrow();
+        cbs.iter().all(|c| {
+            let id = c.as_raw() & !TAG_MASK;
+            t.get(&id).is_some_and(|td| td.ops.iter().all(is_compute_safe_op))
+        })
+    }
+
     pub fn clear(&self) {
         self.tapes.borrow_mut().clear();
     }
@@ -674,6 +687,12 @@ impl Tape {
         if !is_virtual(cb) {
             unsafe { self.f.dev.end_command_buffer(cb).unwrap() };
         }
+    }
+
+    /// Returns `true` when every command buffer in `cbs` is virtual and contains only
+    /// compute-family-safe operations (`#264`).
+    pub fn all_compute_safe(&self, cbs: &[vk::CommandBuffer]) -> bool {
+        self.store.all_compute_safe(cbs)
     }
 
     /// At an Execute's submit (after `bump_serial`): hands the tapes of the virtual command buffers in
@@ -1579,5 +1598,23 @@ mod tests {
             panic!("expected sanitized Push");
         };
         assert_eq!(stages, vk::ShaderStageFlags::COMPUTE);
+    }
+
+    #[test]
+    fn store_all_compute_safe_rejects_graphics_ops_and_accepts_compute_ops_264() {
+        let store = Store::default();
+        let cb_comp = store.open();
+        store.push(cb_comp, Op::BindPipeline(vk::PipelineBindPoint::COMPUTE, vk::Pipeline::null()));
+        store.push(cb_comp, Op::Dispatch(4, 1, 1));
+        assert!(store.all_compute_safe(&[cb_comp]));
+        assert!(!store.all_compute_safe(&[]));
+        // Real (non-virtual) command buffers are never eligible for compute tape routing.
+        assert!(!store.all_compute_safe(&[vk::CommandBuffer::from_raw(0x1234)]));
+
+        let cb_gfx = store.open();
+        store.push(cb_gfx, Op::Dispatch(1, 1, 1));
+        store.push(cb_gfx, Op::ClearAttachments(vec![], vec![]));
+        assert!(!store.all_compute_safe(&[cb_gfx]));
+        assert!(!store.all_compute_safe(&[cb_comp, cb_gfx]));
     }
 }
