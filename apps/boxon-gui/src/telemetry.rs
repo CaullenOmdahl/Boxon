@@ -517,6 +517,19 @@ fn collect_redaction_tokens(snap: &CaptureSnapshot) -> Vec<String> {
                 set.insert(fname.to_owned());
             }
         }
+        // INVARIANT (#358, O80): Redact discovered package artwork paths and filenames so local
+        // title media paths never leak into telemetry reports or GitHub issue URLs.
+        for img in [entry.cover_image.as_ref(), entry.splash_image.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            set.insert(img.display().to_string());
+            if let Some(fname) = img.file_name().and_then(|s| s.to_str())
+                && fname.len() >= 4
+            {
+                set.insert(fname.to_owned());
+            }
+        }
     }
     set.into_iter().collect()
 }
@@ -2098,5 +2111,60 @@ vkback live: 32.4 fps, 30.9 ms/frame median | lists run 100 dropped 2 | presents
         assert!(md.contains("controllers=DualSense"), "{md}");
         assert!(md.contains("keyboard=azerty"), "{md}");
         assert!(md.contains("vm_max_map_count"), "{md}");
+    }
+
+    #[test]
+    fn collect_redaction_tokens_redacts_cover_and_splash_image_paths_358() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let root = PathBuf::from("/mnt/games/SecretPackage");
+        let cover = root.join("Assets/secret_cover_480.png");
+        let splash = root.join("Assets/secret_splash.png");
+        let snap = CaptureSnapshot {
+            cfg: GlobalConfig::default(),
+            library: DiscoveryReport {
+                entries: vec![crate::library::TitleEntry {
+                    title_id: "12345678".to_owned(),
+                    display_name: "SecretPackage".to_owned(),
+                    version: "1.0".to_owned(),
+                    root_dir: root.clone(),
+                    manifest_path: root.join("MicrosoftGame.config"),
+                    executable: Some(root.join("secret.exe")),
+                    splash_image: Some(splash.clone()),
+                    cover_image: Some(cover.clone()),
+                    warnings: Vec::new(),
+                }],
+                skipped: Vec::new(),
+            },
+            hw: HardwareReport {
+                gpus: Vec::new(),
+                selected_gpu: None,
+                checks: Vec::new(),
+                hdr10: None,
+            },
+            launch_status: LaunchStatus::Idle,
+            session_logs: vec![format!(
+                "loaded cover={} splash={}",
+                cover.display(),
+                splash.display()
+            )],
+            connected_controllers: Vec::new(),
+        };
+        let draft = build_report_draft(
+            &snap,
+            &data_dir,
+            "stable",
+            Some("bug"),
+            Some("Artwork log check"),
+            Some(&format!("cover file secret_cover_480.png and {}", splash.display())),
+            false,
+            true,
+            None,
+        )
+        .unwrap();
+        assert!(!draft.pretty_json.contains("secret_cover_480.png"), "{}", draft.pretty_json);
+        assert!(!draft.pretty_json.contains("secret_splash.png"), "{}", draft.pretty_json);
+        assert!(!draft.github_issue_url.contains("secret_cover_480.png"), "{}", draft.github_issue_url);
+        assert!(!draft.github_issue_url.contains("secret_splash.png"), "{}", draft.github_issue_url);
     }
 }
