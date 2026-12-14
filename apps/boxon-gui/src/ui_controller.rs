@@ -243,6 +243,9 @@ struct ControllerState {
     hw_refresh_gen: u64,
     report_sending: bool,
     picker_busy: bool,
+    // INVARIANT (#384): Keep a single `arboard::Clipboard` alive for the controller's lifetime so
+    // X11/Wayland clipboard selection ownership persists after copying without a clipboard manager.
+    clipboard: Option<arboard::Clipboard>,
     #[cfg(test)]
     library_sync_count: std::cell::Cell<usize>,
     tx: Sender<UiMsg>,
@@ -339,6 +342,7 @@ impl GuiController {
             hw_refresh_gen: 0,
             report_sending: false,
             picker_busy: false,
+            clipboard: None,
             #[cfg(test)]
             library_sync_count: std::cell::Cell::new(0),
             tx,
@@ -4515,7 +4519,12 @@ impl ControllerState {
             self.show_toast(app, &format!("Copied {label} to clipboard."), None);
             return;
         }
-        match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(text.to_owned())) {
+        match copy_with_persistent_clipboard(
+            &mut self.clipboard,
+            arboard::Clipboard::new,
+            |cb, value| cb.set_text(value.to_owned()),
+            text,
+        ) {
             Ok(()) => self.show_toast(app, &format!("Copied {label} to clipboard."), None),
             Err(e) => self.show_toast(app, &format!("Clipboard unavailable: {e}"), None),
         }
@@ -4601,6 +4610,29 @@ fn apply_hw_check(item: &mut SettingItem, checks: &[gpu::SetupHealthCheck], need
             StatusTone::Info
         };
     }
+}
+
+/// Writes `text` using a lazily created, long-lived clipboard handle stored in `slot`.
+///
+/// Keeping the handle alive in `slot` preserves X11/Wayland selection ownership after copy
+/// completes (#384). If a cached handle fails (for example after a display reconnect), it is
+/// dropped and recreated once.
+fn copy_with_persistent_clipboard<C, E>(
+    slot: &mut Option<C>,
+    mut create: impl FnMut() -> Result<C, E>,
+    mut set_text: impl FnMut(&mut C, &str) -> Result<(), E>,
+    text: &str,
+) -> Result<(), E> {
+    if let Some(cb) = slot.as_mut() {
+        if set_text(cb, text).is_ok() {
+            return Ok(());
+        }
+        *slot = None;
+    }
+    let mut cb = create()?;
+    set_text(&mut cb, text)?;
+    *slot = Some(cb);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -5316,5 +5348,87 @@ mod tests {
             .expire_toast_at(t1 + ControllerState::TOAST_LIFETIME);
         assert!(!app.global::<AppState>().get_toast_shown());
         assert!(!app.global::<AppState>().get_toast_undoable());
+    }
+
+    #[test]
+    fn persistent_clipboard_retains_handle_and_recovers_on_stale_error_384() {
+        #[derive(Debug)]
+        struct FakeClipboard {
+            id: usize,
+            last_text: String,
+            fail_next: bool,
+        }
+
+        let mut slot: Option<FakeClipboard> = None;
+        let mut created = 0usize;
+
+        copy_with_persistent_clipboard(
+            &mut slot,
+            || -> Result<FakeClipboard, &'static str> {
+                created += 1;
+                Ok(FakeClipboard {
+                    id: created,
+                    last_text: String::new(),
+                    fail_next: false,
+                })
+            },
+            |cb, value| {
+                if cb.fail_next {
+                    return Err("stale display connection");
+                }
+                cb.last_text = value.to_owned();
+                Ok(())
+            },
+            "diag-1",
+        )
+        .unwrap();
+        assert_eq!(created, 1);
+        assert_eq!(slot.as_ref().map(|c| (c.id, c.last_text.as_str())), Some((1, "diag-1")));
+
+        // Second copy reuses the live clipboard handle without dropping/recreating it.
+        copy_with_persistent_clipboard(
+            &mut slot,
+            || -> Result<FakeClipboard, &'static str> {
+                created += 1;
+                Ok(FakeClipboard {
+                    id: created,
+                    last_text: String::new(),
+                    fail_next: false,
+                })
+            },
+            |cb, value| {
+                cb.last_text = value.to_owned();
+                Ok(())
+            },
+            "diag-2",
+        )
+        .unwrap();
+        assert_eq!(created, 1, "must reuse retained clipboard handle");
+        assert_eq!(slot.as_ref().map(|c| (c.id, c.last_text.as_str())), Some((1, "diag-2")));
+
+        // Stale handle error recreates once and retains the new handle.
+        slot.as_mut().unwrap().fail_next = true;
+        copy_with_persistent_clipboard(
+            &mut slot,
+            || -> Result<FakeClipboard, &'static str> {
+                created += 1;
+                Ok(FakeClipboard {
+                    id: created,
+                    last_text: String::new(),
+                    fail_next: false,
+                })
+            },
+            |cb, value| {
+                if cb.fail_next {
+                    return Err("stale display connection");
+                }
+                cb.last_text = value.to_owned();
+                Ok(())
+            },
+            "diag-3",
+        )
+        .unwrap();
+        assert_eq!(created, 2);
+        assert_eq!(slot.as_ref().map(|c| (c.id, c.last_text.as_str())), Some((2, "diag-3")));
     }
 }

@@ -119,7 +119,26 @@ pub fn open_external_url(url: &str) -> Result<(), String> {
 
 #[cfg(target_os = "linux")]
 fn pick_native(is_dir: bool, title: &str, start_dir: Option<&Path>) -> Option<PathBuf> {
-    let mut zenity = Command::new("zenity");
+    pick_native_with_bins(
+        std::ffi::OsStr::new("zenity"),
+        std::ffi::OsStr::new("kdialog"),
+        is_dir,
+        title,
+        start_dir,
+    )
+}
+
+// INVARIANT (#384): Zenity exit code 1 means the user explicitly cancelled or closed the dialog;
+// return `None` immediately instead of falling back to `kdialog` and popping up a second picker.
+#[cfg(target_os = "linux")]
+fn pick_native_with_bins(
+    zenity_bin: &std::ffi::OsStr,
+    kdialog_bin: &std::ffi::OsStr,
+    is_dir: bool,
+    title: &str,
+    start_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    let mut zenity = Command::new(zenity_bin);
     zenity.arg("--file-selection").arg("--title").arg(title);
     if is_dir {
         zenity.arg("--directory");
@@ -131,16 +150,16 @@ fn pick_native(is_dir: bool, title: &str, start_dir: Option<&Path>) -> Option<Pa
         }
         zenity.arg("--filename").arg(formatted);
     }
-    if let Ok(out) = zenity.output()
-        && out.status.success()
-    {
-        let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        if !s.is_empty() {
-            return Some(PathBuf::from(s));
+    match zenity.output() {
+        Ok(out) if out.status.success() => {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            return (!s.is_empty()).then(|| PathBuf::from(s));
         }
+        Ok(out) if out.status.code() == Some(1) => return None,
+        Ok(_) | Err(_) => {}
     }
 
-    let mut kdialog = Command::new("kdialog");
+    let mut kdialog = Command::new(kdialog_bin);
     kdialog.arg("--title").arg(title);
     if is_dir {
         kdialog.arg("--getexistingdirectory");
@@ -281,5 +300,70 @@ mod tests {
         assert_eq!(prog, "rundll32", "must bypass cmd.exe so & is not treated as a command separator");
         assert_eq!(args, vec!["url.dll,FileProtocolHandler", url]);
         assert!(args[1].contains("&body=Steps+to+reproduce&labels=bug"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_zenity_cancel_does_not_open_kdialog_fallback_384() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let write_script = |name: &str, body: &str| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, body).unwrap();
+            let mut perms = std::fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&p, perms).unwrap();
+            p
+        };
+
+        let kdialog_marker = dir.path().join("kdialog-invoked");
+        let fake_kdialog = write_script(
+            "kdialog",
+            &format!(
+                "#!/bin/sh\ntouch \"{}\"\nprintf '/tmp/from-kdialog\\n'\nexit 0\n",
+                kdialog_marker.display()
+            ),
+        );
+
+        // 1. Zenity exit code 1 (Cancel) -> return None and never spawn kdialog.
+        let fake_zenity_cancel = write_script("zenity-cancel", "#!/bin/sh\nexit 1\n");
+        let picked = pick_native_with_bins(
+            fake_zenity_cancel.as_os_str(),
+            fake_kdialog.as_os_str(),
+            true,
+            "Choose folder",
+            None,
+        );
+        assert_eq!(picked, None, "zenity Cancel must return None");
+        assert!(
+            !kdialog_marker.exists(),
+            "zenity Cancel (exit 1) must not fall back to kdialog"
+        );
+
+        // 2. Zenity missing (ENOENT) -> fall back to kdialog.
+        let missing_zenity = dir.path().join("no-such-zenity");
+        let picked_fallback = pick_native_with_bins(
+            missing_zenity.as_os_str(),
+            fake_kdialog.as_os_str(),
+            true,
+            "Choose folder",
+            None,
+        );
+        assert_eq!(picked_fallback, Some(PathBuf::from("/tmp/from-kdialog")));
+        assert!(kdialog_marker.exists());
+
+        // 3. Zenity exit code 255 (error, not Cancel) -> fall back to kdialog.
+        std::fs::remove_file(&kdialog_marker).unwrap();
+        let fake_zenity_err = write_script("zenity-err", "#!/bin/sh\nexit 255\n");
+        let picked_err_fallback = pick_native_with_bins(
+            fake_zenity_err.as_os_str(),
+            fake_kdialog.as_os_str(),
+            false,
+            "Choose file",
+            None,
+        );
+        assert_eq!(picked_err_fallback, Some(PathBuf::from("/tmp/from-kdialog")));
+        assert!(kdialog_marker.exists());
     }
 }
