@@ -20,6 +20,7 @@ static OVERLAY_IO_DISABLED: AtomicBool = AtomicBool::new(false);
 static SCALE_HOOK: AtomicUsize = AtomicUsize::new(0);
 static FPS_HOOK: AtomicUsize = AtomicUsize::new(0);
 static FULLSCREEN_HOOK: AtomicUsize = AtomicUsize::new(0);
+static QUIT_HOOK: AtomicUsize = AtomicUsize::new(0);
 
 fn monotonic_ms() -> u64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -62,6 +63,25 @@ pub fn has_scale_hook() -> bool {
 /// Registers the loader hook called when FPS limit changes live mid-scene.
 pub fn register_fps_hook(hook: fn(u32)) {
     FPS_HOOK.store(hook as usize, Ordering::Release);
+}
+
+/// Registers the HLE lifecycle hook invoked when the in-game Quick Menu requests a clean exit
+/// (`#397`), allowing the title's suspend/save-flush routines to run instead of aborting from
+/// the present thread.
+pub fn register_quit_hook(hook: fn()) {
+    QUIT_HOOK.store(hook as usize, Ordering::Release);
+}
+
+/// Invokes the registered clean-quit hook, if any (`#397`). Returns `true` if a hook was called.
+pub fn trigger_quit_hook() -> bool {
+    let addr = QUIT_HOOK.load(Ordering::Acquire);
+    if addr != 0 {
+        // SAFETY: `addr` was stored from a `fn()` via `register_quit_hook`.
+        let hook: fn() = unsafe { std::mem::transmute(addr) };
+        hook();
+        return true;
+    }
+    false
 }
 
 /// Active upscaler kind (`6` = title's own, `7` = AMD FidelityFX).
@@ -965,5 +985,23 @@ console_profile = series-x
         SCALE_HOOK.store(0, Ordering::Release);
 
         reset_d3d12_state_for_test();
+    }
+
+    #[test]
+    fn quit_hook_registers_and_fires_cleanly_397() {
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+        fn dummy_quit() {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+
+        QUIT_HOOK.store(0, Ordering::Release);
+        assert!(!trigger_quit_hook());
+        assert_eq!(CALLS.load(Ordering::Relaxed), 0);
+
+        register_quit_hook(dummy_quit);
+        assert!(trigger_quit_hook());
+        assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+
+        QUIT_HOOK.store(0, Ordering::Release);
     }
 }

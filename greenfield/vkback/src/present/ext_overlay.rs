@@ -126,6 +126,12 @@ pub fn take_quit_and_shot() -> (bool, bool) {
     })
 }
 
+/// Non-destructively peeks whether the external overlay has requested a clean quit (#397).
+#[inline]
+pub fn peek_quit_requested() -> bool {
+    shm().is_some_and(|s| s.is_quit_requested())
+}
+
 /// Checks whether the overlay worker bumped `config_epoch` since `last_seen` (#393).
 ///
 /// Updates `*last_seen` and returns `true` once per epoch change so the presenter can reload

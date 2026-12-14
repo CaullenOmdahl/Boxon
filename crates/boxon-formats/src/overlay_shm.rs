@@ -351,8 +351,17 @@ impl OverlayShm {
     }
 
     /// Requests the running title to quit gracefully (`Quit to Boxon` action).
+    ///
+    /// Handled by `vkback` -> `boxon_hle::modules::lifecycle::end_title` so the title's suspend
+    /// routines flush saves cleanly, with a launcher `ProcessSupervisor` fallback if presents are
+    /// stalled (#397).
     pub fn request_quit(&self) {
         self.header().quit_requested.store(1, Ordering::Release);
+    }
+
+    /// Non-destructively checks whether a quit request is pending (#397).
+    pub fn is_quit_requested(&self) -> bool {
+        self.header().quit_requested.load(Ordering::Acquire) != 0
     }
 
     /// Consumes a pending quit request if set.

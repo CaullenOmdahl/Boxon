@@ -642,6 +642,29 @@ fn handle_overlay_save_action(
     false
 }
 
+/// Grace period after Quick Menu `Quit to Boxon` before the launcher's `ProcessSupervisor`
+/// escalates to `launch_ctrl.request_stop()` if the title's present/suspend loop is stalled (#397).
+const OVERLAY_QUIT_FALLBACK_TIMEOUT: Duration = Duration::from_secs(4);
+
+fn check_stalled_quit_fallback(
+    quit_requested_at: &Cell<Option<Instant>>,
+    now: Instant,
+    timeout: Duration,
+    launch_ctrl: &crate::runner::LaunchController,
+) -> bool {
+    if let Some(requested_at) = quit_requested_at.get()
+        && now.saturating_duration_since(requested_at) >= timeout
+    {
+        quit_requested_at.set(None);
+        // INVARIANT (#397): If the title's present/suspend path did not exit within the grace
+        // window (e.g., stalled presents or deadlocked title), terminate the session cleanly via
+        // the launcher's ProcessSupervisor.
+        launch_ctrl.request_stop();
+        return true;
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn wire_overlay_callbacks(
     ui: &OverlayWindow,
@@ -652,6 +675,7 @@ fn wire_overlay_callbacks(
     nav_dirty: Rc<Cell<bool>>,
     report_attach_armed_at: Rc<Cell<Option<SystemTime>>>,
     status_until: Rc<Cell<Option<Instant>>>,
+    quit_requested_at: Rc<Cell<Option<Instant>>>,
     report_sending: Rc<Cell<bool>>,
     report_tx: Sender<OverlayReportOutcome>,
 ) {
@@ -795,6 +819,7 @@ fn wire_overlay_callbacks(
         let shm = Arc::clone(&shm);
         let nav_dirty = Rc::clone(&nav_dirty);
         let armed_at = Rc::clone(&report_attach_armed_at);
+        let quit_requested_at = Rc::clone(&quit_requested_at);
         let ui_weak = ui_weak.clone();
         state.on_hold_confirmed(move |id| {
             if id.as_str() == "overlay.quit" {
@@ -807,6 +832,7 @@ fn wire_overlay_callbacks(
                 AppCore::clear_diagnostic_capture();
                 shm.set_open(false);
                 shm.request_quit();
+                quit_requested_at.set(Some(Instant::now()));
                 nav_dirty.set(true);
             }
         });
@@ -1219,6 +1245,7 @@ fn run_overlay_worker(
     let nav_dirty = Rc::new(Cell::new(true));
     let report_attach_armed_at: Rc<Cell<Option<SystemTime>>> = Rc::new(Cell::new(None));
     let status_until: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
+    let quit_requested_at: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
     let report_sending = Rc::new(Cell::new(false));
     let (report_tx, report_rx) = mpsc::channel::<OverlayReportOutcome>();
     wire_overlay_callbacks(
@@ -1230,6 +1257,7 @@ fn run_overlay_worker(
         Rc::clone(&nav_dirty),
         Rc::clone(&report_attach_armed_at),
         Rc::clone(&status_until),
+        Rc::clone(&quit_requested_at),
         Rc::clone(&report_sending),
         report_tx,
     );
@@ -1251,6 +1279,12 @@ fn run_overlay_worker(
 
     while !stop.load(Ordering::Acquire) {
         shm.touch_heartbeat();
+        check_stalled_quit_fallback(
+            &quit_requested_at,
+            Instant::now(),
+            OVERLAY_QUIT_FALLBACK_TIMEOUT,
+            &core.launch_ctrl,
+        );
         let (hw, hh, hdr) = shm.host_state();
         if hw > 0 && hh > 0 {
             let (cw, ch) = clamp_host_dimensions(hw, hh);
@@ -1736,6 +1770,38 @@ mod tests {
             conf.contains("fps_limit = 30"),
             "expected updated fps_limit = 30 in overlay.conf, got:\n{conf}"
         );
+    }
+
+    #[test]
+    fn stalled_quit_fallback_triggers_launch_stop_after_grace_timeout_397() {
+        let ctrl = crate::runner::LaunchController::default();
+        let armed = Cell::new(None);
+        let t0 = Instant::now();
+        let grace = Duration::from_secs(4);
+
+        // Not armed -> never stops.
+        assert!(!check_stalled_quit_fallback(&armed, t0, grace, &ctrl));
+        assert!(!ctrl.is_stop_requested());
+
+        // Armed, before grace timeout -> waits for title's clean suspend path.
+        armed.set(Some(t0));
+        assert!(!check_stalled_quit_fallback(
+            &armed,
+            t0 + Duration::from_secs(3),
+            grace,
+            &ctrl
+        ));
+        assert!(!ctrl.is_stop_requested());
+
+        // Past grace timeout (e.g., presents stalled) -> escalates to ProcessSupervisor stop.
+        assert!(check_stalled_quit_fallback(
+            &armed,
+            t0 + Duration::from_secs(4),
+            grace,
+            &ctrl
+        ));
+        assert!(ctrl.is_stop_requested());
+        assert!(armed.get().is_none(), "fallback fires once and disarms");
     }
 
     #[test]

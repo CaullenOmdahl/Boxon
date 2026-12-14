@@ -619,7 +619,9 @@ extern "C" fn live_remaps(args: *mut c_void) -> i32 {
 }
 
 fn fill_overlay_outputs(c: &mut Call) {
-    c.o[0] = vkback::config_overlay::is_open() as u64;
+    let open_bit = u64::from(vkback::config_overlay::is_open());
+    let quit_bit = u64::from(vkback::config_overlay::quit_requested()) << 1;
+    c.o[0] = open_bit | quit_bit;
     let (scale_bits, fps_limit, upscaler) = vkback::config_overlay::live_pe_outputs();
     c.o[1] = scale_bits;
     c.o[2] = fps_limit;

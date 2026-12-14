@@ -983,7 +983,14 @@ fn end() {
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }
 
+fn request_clean_quit() {
+    // INVARIANT (#397): Route Quick Menu Quit through `end_title` so the title's registered
+    // suspend routines flush any in-progress saves before process exit.
+    end_title("Quick Menu quit", Box::new(|| {}));
+}
+
 pub(crate) fn module() -> HleModule {
+    boxon_core::live_config::register_quit_hook(request_clean_quit);
     HleModule {
         name: "lifecycle",
         dlls: &[

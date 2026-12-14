@@ -190,6 +190,7 @@ static FPS_NATIVE_EXPLICIT: AtomicBool = AtomicBool::new(false);
 static UPSCALER: AtomicU32 = AtomicU32::new(6);
 static UI_EPOCH: AtomicU64 = AtomicU64::new(1);
 static INIT_DONE: AtomicBool = AtomicBool::new(false);
+static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Debug)]
 pub struct MenuRow {
@@ -952,6 +953,17 @@ pub fn fps_limit() -> u32 {
 #[inline]
 pub fn ui_epoch() -> u64 {
     UI_EPOCH.load(Ordering::Relaxed)
+}
+
+/// Records that the external Quick Menu requested a clean title shutdown (#397).
+pub fn set_quit_requested() {
+    QUIT_REQUESTED.store(true, Ordering::Release);
+}
+
+/// Returns whether a clean title shutdown has been requested by the Quick Menu (#397).
+#[inline]
+pub fn quit_requested() -> bool {
+    QUIT_REQUESTED.load(Ordering::Acquire) || crate::present::ext_overlay::peek_quit_requested()
 }
 
 /// Reports whether the PE loader registered a live render-scale hook (`OP_LIVE_OVERLAY` cmd 3,
