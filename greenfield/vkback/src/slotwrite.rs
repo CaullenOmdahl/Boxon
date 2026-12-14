@@ -929,6 +929,12 @@ impl VulkanBackend {
         {
             return false;
         }
+        // INVARIANT (#312, #349): a UAV buffer view can be written by the GPU, so its
+        // pages must be marked `gpu_written` on the serial fast path just as in
+        // `bufview.rs::write_buffer_at` so `SrvShadowCache` never serves stale mirrors.
+        if !cbv && kind == 1 && len > 0 {
+            self.shadow_gpu_written(addr, len);
+        }
         self.clear_structure_view_slot(index);
         self.desc.view_addr.insert_at(slot_addr, Some(index), addr);
         let entry_opt = if cbv {
@@ -949,7 +955,6 @@ impl VulkanBackend {
             entry: entry_opt,
             clear_img: false,
         });
-        self.clear_structure_view_slot(index);
         self.slot_writes.0 += 1;
         self.end_fast_slot(slot_addr);
         true
