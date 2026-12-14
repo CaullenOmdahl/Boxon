@@ -1273,7 +1273,7 @@ function renderUpdatesPanel() {
         <div>
           <h2 class="panel-title" style="margin:0;">Updates</h2>
           <p class="muted" style="margin:4px 0 0;font-size:12.5px;">
-            Current version: <span class="mono">v${esc(installedVer || "0.12.0")}</span>
+            Current version: <span class="mono">v${esc(installedVer || "0.13.0")}</span>
             ${info?.install_label ? ` · Install mode: ${esc(info.install_label)}` : ""}
           </p>
         </div>
