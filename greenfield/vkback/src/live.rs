@@ -234,6 +234,8 @@ pub struct Live {
     logged_two_plane: bool,
     /// The `PresentX` plane-parameter log lines (#216, `planes::PlaneProbe`).
     plane_probe: planes::PlaneProbe,
+    /// Closed-loop Dynamic Profile governor runtime adapter (#211; inactive unless opted in).
+    governor: crate::governor::LiveGovernor,
     rdc_on: bool,
     /// `<shot>.toggle`: runtime switches set mid-run (switches.rs).
     toggles: crate::switches::Toggles,
@@ -390,6 +392,7 @@ impl Live {
             present_planes: Vec::new(),
             logged_two_plane: false,
             plane_probe: planes::PlaneProbe::default(),
+            governor: crate::governor::LiveGovernor::default(),
             rdc_on: false,
             toggles: Default::default(),
             gpuprof: false,

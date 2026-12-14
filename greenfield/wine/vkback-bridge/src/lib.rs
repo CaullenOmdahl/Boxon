@@ -646,6 +646,7 @@ extern "C" fn live_overlay(args: *mut c_void) -> i32 {
                 vkback::config_overlay::set_storage_hint(s);
             }
         }
+        3 => vkback::config_overlay::set_scale_hook_available(c.a[1] != 0),
         _ => {}
     }
     fill_overlay_outputs(c);

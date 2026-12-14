@@ -200,6 +200,24 @@ pub(crate) fn frame_note(frame: u64) {
     if st == 0 {
         sync_overlay_outputs(&call);
     }
+    sync_scale_hook_capability(c);
+}
+
+/// Reports whether a live render-scale hook is installed to `vkback` (`OP_LIVE_OVERLAY`, cmd 3)
+/// once on startup and whenever the capability transitions (`#211` Axis A capability gate).
+fn sync_scale_hook_capability(c: &Client) {
+    static SENT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let has = boxon_core::live_config::has_scale_hook();
+    let tag = if has { 2 } else { 1 };
+    if SENT.load(Relaxed) == tag {
+        return;
+    }
+    let mut call = Call { a: [3, u64::from(has), 0, 0, 0, 0], ..Default::default() };
+    // SAFETY: as in `send`.
+    let st = unsafe { crate::unixgate::dispatch(c.dispatch, c.funcs, OP_LIVE_OVERLAY, (&raw mut call).cast()) };
+    if st == 0 {
+        SENT.store(tag, Relaxed);
+    }
 }
 
 /// Standalone: at each present, once a second, the frame line in the host's format.

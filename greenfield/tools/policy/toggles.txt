@@ -32,6 +32,7 @@ VKB_VRS_MODE           option native or off: variable rate shading (native = the
 BOXON_FPS_LIMIT        option frame rate limit override (0/uncapped, native/title, or 1..=1000 Hz; config_overlay.rs, live_config.rs)
 BOXON_FRAME_INTERVAL_MS option frame interval override in milliseconds (0 = uncapped, native = title clock; config_overlay.rs, live_config.rs)
 VKB_QUAD_SAMPLE_FADES  option on/off (1/0) = the title's 2x2 quad sample masks (OMSetSampleMaskX, slot 0x470) apply to pixel shaders; on by default and always on in a locked Series S/X profile; written by boxon-gui, read by the overlay (config_overlay.rs, spv_pass/quadmask.rs)
+VKB_DYNAMIC_PROFILE    option off/on/30/45/60 = opt-in closed-loop Dynamic Profile governor (#211); off by default and always off in a locked Series S/X profile or benchmark harness (config_overlay.rs, live/present.rs)
 BOXON_RT               option 0 = disable ray tracing via overlay/launcher preset (config_overlay.rs)
 BOXON_HW_RT            option default 0 (v0.9.0): software BVH traversal; 1 opts in to hardware VK_KHR_ray_query / RTAS (rtas.rs, rayquery.rs)
 BOXON_HW_RT_LIFT       option 0 = disable BVH loop lifting to VK_KHR_ray_query in vkshader when BOXON_HW_RT=1 (rayquery.rs, shader.rs)
