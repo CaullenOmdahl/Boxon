@@ -1210,6 +1210,19 @@ fn readable_view(at: usize) -> bool {
         && matches!(info.Protect, PAGE_READONLY | PAGE_READWRITE)
 }
 
+/// Number of threads currently waiting to acquire `MAPPING.write()` in [`title_memory_remapping`].
+///
+/// INVARIANT (#231): Non-blocking readers (`title_memory_reading_now`, `live_guard`,
+/// `live_take_written`) check this counter and yield immediately rather than acquiring or holding
+/// `MAPPING.read()` across large `VirtualProtect` batches while `xmem` / `vkback-remaps` waits on
+/// `MAPPING.write()` under `PHYSICAL`.
+static REMAPPING_WAITERS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Whether a thread is currently waiting for `MAPPING.write()` in [`title_memory_remapping`].
+pub(super) fn remapping_waiting() -> bool {
+    REMAPPING_WAITERS.load(std::sync::atomic::Ordering::Acquire) != 0
+}
+
 /// The runtime is about to map, unmap or move physical pages of title
 /// memory: until what it returns is dropped, no read of title memory in
 /// place is under way and none begins ([`title_memory_reading`]). Taken
@@ -1225,7 +1238,16 @@ pub fn title_memory_remapping() -> Remapping {
             tracing::info!(met, "accesses of title threads that waited for a change of mapping");
         }
     }
+    struct WaiterGuard;
+    impl Drop for WaiterGuard {
+        fn drop(&mut self) {
+            REMAPPING_WAITERS.fetch_sub(1, std::sync::atomic::Ordering::Release);
+        }
+    }
+    REMAPPING_WAITERS.fetch_add(1, std::sync::atomic::Ordering::Release);
+    let _waiter = WaiterGuard;
     let changing = MAPPING.write().unwrap_or_else(|e| e.into_inner());
+    drop(_waiter);
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     CHANGING.set((true, false));
     Remapping(changing)
@@ -1246,6 +1268,9 @@ pub fn title_memory_reading() -> Reading {
 /// runtime changes a mapping (or waits to), for a caller that has another
 /// way to read and would rather not wait.
 pub fn title_memory_reading_now() -> Option<Reading> {
+    if remapping_waiting() {
+        return None;
+    }
     match MAPPING.try_read() {
         Ok(guard) => Some(Reading(guard)),
         Err(std::sync::TryLockError::Poisoned(e)) => Some(Reading(e.into_inner())),
