@@ -664,18 +664,7 @@ impl ControllerState {
         self.last_tick = now;
 
         self.drain_messages();
-
-        if let Some(deadline) = self.toast_hide_at
-            && now >= deadline
-        {
-            self.toast_hide_at = None;
-            self.undo_action = None;
-            if let Some(app) = self.app_weak.upgrade() {
-                let s = app.global::<AppState>();
-                s.set_toast_shown(false);
-                s.set_toast_undoable(false);
-            }
-        }
+        self.expire_toast_at(now);
 
         let app = self.app_weak.upgrade()?;
 
@@ -1160,14 +1149,38 @@ impl ControllerState {
         })
     }
 
+    /// Duration a toast notification (and its optional Undo action) remains visible (#383).
+    const TOAST_LIFETIME: Duration = Duration::from_secs(7);
+
     fn show_toast(&mut self, app: &BoxonApp, msg: &str, undo: Option<UndoAction>) {
+        self.show_toast_at(app, msg, undo, Instant::now());
+    }
+
+    // INVARIANT (#383): Rust `toast_hide_at` is the sole toast timeout owner; showing a new
+    // toast always resets the full `TOAST_LIFETIME` window from `now` so back-to-back toasts
+    // never dismiss early.
+    fn show_toast_at(&mut self, app: &BoxonApp, msg: &str, undo: Option<UndoAction>, now: Instant) {
         let s = app.global::<AppState>();
         s.set_toast_message(SharedString::from(msg));
         s.set_toast_undoable(undo.is_some());
         s.set_toast_shown(true);
         self.undo_action = undo;
-        self.toast_hide_at = Some(Instant::now() + Duration::from_secs(7));
+        self.toast_hide_at = Some(now + Self::TOAST_LIFETIME);
         self.binding.invalidate();
+    }
+
+    fn expire_toast_at(&mut self, now: Instant) {
+        if let Some(deadline) = self.toast_hide_at
+            && now >= deadline
+        {
+            self.toast_hide_at = None;
+            self.undo_action = None;
+            if let Some(app) = self.app_weak.upgrade() {
+                let s = app.global::<AppState>();
+                s.set_toast_shown(false);
+                s.set_toast_undoable(false);
+            }
+        }
     }
 
     fn handle_toast_undo(&mut self) {
@@ -5260,5 +5273,48 @@ mod tests {
             !ctrl.inner.borrow().picker_busy,
             "Leanback guard must not mark picker_busy"
         );
+    }
+
+    #[test]
+    fn back_to_back_toasts_stay_visible_for_full_second_timeout_383() {
+        boxon_ui::overlay_host::install_headless_platform();
+        let dir = tempfile::tempdir().unwrap();
+        let core = Arc::new(AppCore::new_with_dirs(dir.path().to_path_buf(), true));
+        let app = BoxonApp::new().unwrap();
+        let ctrl = GuiController::attach_headless_for_test(
+            &app,
+            Arc::clone(&core),
+            Some(Shell::Desktop),
+        );
+
+        let t0 = Instant::now();
+        ctrl.inner
+            .borrow_mut()
+            .show_toast_at(&app, "First toast", None, t0);
+        // Second toast arrives 1s later: its deadline must be t0 + 1s + 7s = t0 + 8s.
+        let t1 = t0 + Duration::from_secs(1);
+        ctrl.inner
+            .borrow_mut()
+            .show_toast_at(&app, "Second toast", None, t1);
+
+        // At t0 + 6s (past the old 5s Slint timer) and t0 + 7s (first toast's deadline),
+        // the second toast must still be shown.
+        ctrl.inner
+            .borrow_mut()
+            .expire_toast_at(t0 + Duration::from_secs(6));
+        assert!(app.global::<AppState>().get_toast_shown());
+        assert_eq!(app.global::<AppState>().get_toast_message(), "Second toast");
+
+        ctrl.inner
+            .borrow_mut()
+            .expire_toast_at(t0 + Duration::from_secs(7));
+        assert!(app.global::<AppState>().get_toast_shown());
+
+        // At t1 + 7s (full timeout of the second toast), it dismisses cleanly.
+        ctrl.inner
+            .borrow_mut()
+            .expire_toast_at(t1 + ControllerState::TOAST_LIFETIME);
+        assert!(!app.global::<AppState>().get_toast_shown());
+        assert!(!app.global::<AppState>().get_toast_undoable());
     }
 }

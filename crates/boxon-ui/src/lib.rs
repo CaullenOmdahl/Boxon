@@ -1144,4 +1144,66 @@ mod tests {
             "OverlayWindow first DownArrow must move focus without Tab or click"
         );
     }
+
+    #[test]
+    fn toast_renders_above_open_sheet_scrim_and_undo_is_clickable_383() {
+        use slint::platform::{PointerEventButton, WindowEvent};
+        use slint::LogicalPosition;
+
+        assert!(install_headless_platform());
+        let (app, window) = headless_window(BoxonApp::new).expect("instantiate BoxonApp headless");
+        window.set_size(slint::PhysicalSize::new(960, 600));
+        let state = app.global::<AppState>();
+        let nav: SharedNav = Rc::new(RefCell::new(NavEngine::new()));
+        let binding = NavBinding::wire(&app, nav.clone());
+
+        let undo_clicks: Rc<RefCell<u32>> = Rc::default();
+        {
+            let undo_clicks = undo_clicks.clone();
+            state.on_toast_undo(move || *undo_clicks.borrow_mut() += 1);
+        }
+
+        // Open a sheet (which draws a 72% full-window scrim) and show an undoable toast.
+        state.set_sheet(SheetKind::Saves);
+        state.set_toast_message("Deleted preset.".into());
+        state.set_toast_undoable(true);
+        state.set_toast_shown(true);
+        app.show().expect("show app");
+        for _ in 0..3 {
+            binding.pump(&app, Duration::from_millis(16));
+            render_app(&window, 960, 600);
+        }
+
+        // Locate the reported `toast.undo` node; it must remain active while the sheet is open.
+        let click_pos = {
+            let nav_ref = nav.borrow();
+            let n = nav_ref
+                .node("toast.undo")
+                .expect("toast.undo node must be active while sheet is open");
+            LogicalPosition::new(n.x + n.w * 0.5, n.y + n.h * 0.5)
+        };
+        window.dispatch_event(WindowEvent::PointerMoved {
+            position: click_pos,
+        });
+        window.dispatch_event(WindowEvent::PointerPressed {
+            position: click_pos,
+            button: PointerEventButton::Left,
+        });
+        window.dispatch_event(WindowEvent::PointerReleased {
+            position: click_pos,
+            button: PointerEventButton::Left,
+        });
+        render_app(&window, 960, 600);
+
+        assert_eq!(
+            *undo_clicks.borrow(),
+            1,
+            "clicking Toast Undo above an open sheet must trigger toast-undo"
+        );
+        assert_eq!(
+            state.get_sheet(),
+            SheetKind::Saves,
+            "clicking Toast Undo must not hit the sheet scrim and close the sheet"
+        );
+    }
 }
