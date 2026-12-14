@@ -151,6 +151,8 @@ impl OverlayRenderer {
         let (ui, window) = headless_window(OverlayWindow::new)?;
         ui.global::<Mode>().set_overlay(true);
         let nav: SharedNav = Rc::new(RefCell::new(NavEngine::new()));
+        // INVARIANT (#398): The in-game Quick Menu has no top-level tabs; suppress LB/RB tab hints.
+        nav.borrow_mut().set_has_tabs(false);
         let binding = NavBinding::wire(&ui, nav.clone());
         let mut renderer = Self {
             ui,
@@ -302,5 +304,29 @@ impl OverlayRenderer {
     #[must_use]
     pub fn has_active_animations(&self) -> bool {
         self.window.has_active_animations()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use slint::Model;
+
+    #[test]
+    fn overlay_renderer_hint_bar_suppresses_tab_hints_398() {
+        assert!(install_headless_platform());
+        let mut renderer = OverlayRenderer::new(1280, 800).expect("overlay renderer");
+        let _ = renderer.tick(Duration::from_millis(16));
+        let _ = renderer.render_if_dirty();
+
+        let hints = renderer.ui().global::<OverlayState>().get_hints();
+        let verbs: Vec<String> = (0..hints.row_count())
+            .filter_map(|i| hints.row_data(i))
+            .map(|h| h.verb.to_string())
+            .collect();
+        assert!(
+            !verbs.iter().any(|v| v.contains("tab")),
+            "overlay hint bar must not advertise LB/RB tab switching (got {verbs:?})"
+        );
     }
 }

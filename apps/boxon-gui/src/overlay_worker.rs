@@ -129,12 +129,6 @@ pub(crate) fn dynamic_governor_index(raw: &str) -> usize {
         .unwrap_or(0)
 }
 
-/// Applies a [`DYNAMIC_GOVERNOR_LABELS`] index onto `cfg`.
-pub(crate) fn apply_dynamic_governor_index(cfg: &mut GlobalConfig, idx: usize) {
-    cfg.dynamic_profile =
-        DYNAMIC_GOVERNOR_VALUES[idx.min(DYNAMIC_GOVERNOR_VALUES.len() - 1)].to_owned();
-}
-
 /// Prepends a quick-symptom tag prefix (`crash`, `visual`, `perf`, `input`) to report text.
 pub(crate) fn apply_report_tag(existing: &str, tag: &str) -> String {
     let prefix = match tag {
@@ -295,7 +289,13 @@ fn load_presets_for_overlay(core: &AppCore) -> Vec<PortablePreset> {
     list
 }
 
-fn build_overlay_items(core: &AppCore) -> (Vec<SettingItem>, Vec<PortablePreset>, u32) {
+const GOVERNOR_DISABLED_REASON: &str =
+    "Unavailable — dynamic governor is not wired to runtime yet (#211).";
+
+fn build_overlay_items(
+    core: &AppCore,
+    hdr_active: bool,
+) -> (Vec<SettingItem>, Vec<PortablePreset>, u32) {
     let cfg = core.config();
     let preset_list = load_presets_for_overlay(core);
     let matched = presets::find_matching_preset_id(&preset_list, &cfg);
@@ -305,6 +305,30 @@ fn build_overlay_items(core: &AppCore) -> (Vec<SettingItem>, Vec<PortablePreset>
         .unwrap_or(0);
     let preset_names: Vec<&str> = preset_list.iter().map(|p| p.name.as_str()).collect();
     let vib_on = cfg.ui_haptics && cfg.rumble_gain_db > -29.0;
+
+    let mut governor_item = selector(
+        "overlay.dynamic-governor",
+        "Dynamic governor",
+        "Auto-adjusts render scale and FSR to hold target FPS.",
+        &DYNAMIC_GOVERNOR_LABELS,
+        dynamic_governor_index(&cfg.dynamic_profile),
+    );
+    // INVARIANT (#398, Rule 15): Disable until #211 wires a live runtime governor.
+    governor_item.disabled = true;
+    governor_item.disabled_reason = SharedString::from(GOVERNOR_DISABLED_REASON);
+
+    let mut brightness_item = selector(
+        "overlay.menu-brightness",
+        "Menu brightness",
+        "How bright this menu is, in nits (HDR10 swapchain).",
+        &UI_NITS_LABELS,
+        ui_nits_index(cfg.ui_nits),
+    );
+    if !hdr_active {
+        // INVARIANT (#398, Rule 15): `ui_nits` only scales the PQ composite on HDR10 swapchains.
+        brightness_item.disabled = true;
+        brightness_item.disabled_reason = SharedString::from("HDR only");
+    }
 
     let items = vec![
         selector(
@@ -321,20 +345,8 @@ fn build_overlay_items(core: &AppCore) -> (Vec<SettingItem>, Vec<PortablePreset>
             &FPS_LIMIT_LABELS,
             fps_index_from_cfg(cfg.fps_title_native, cfg.fps_limit),
         ),
-        selector(
-            "overlay.dynamic-governor",
-            "Dynamic governor",
-            "Auto-adjusts render scale and FSR to hold target FPS.",
-            &DYNAMIC_GOVERNOR_LABELS,
-            dynamic_governor_index(&cfg.dynamic_profile),
-        ),
-        selector(
-            "overlay.menu-brightness",
-            "Menu brightness",
-            "How bright this menu is, in nits.",
-            &UI_NITS_LABELS,
-            ui_nits_index(cfg.ui_nits),
-        ),
+        governor_item,
+        brightness_item,
         toggle(
             "overlay.vibration",
             "Controller vibration",
@@ -416,8 +428,9 @@ fn refresh_overlay_models(ui: &OverlayWindow, core: &AppCore, title_name: &str) 
     let mode = ui.global::<boxon_ui::Mode>();
     mode.set_prompt_style(ui_style);
     mode.set_nintendo_labels(swap_nintendo);
+    let hdr_active = mode.get_hdr();
 
-    let (items, _, ui_nits) = build_overlay_items(core);
+    let (items, _, ui_nits) = build_overlay_items(core, hdr_active);
     let saves = build_overlay_saves(core, title_name);
     ui.global::<Surface>()
         .set_ui_nits((ui_nits as f32).clamp(80.0, 400.0));
@@ -526,11 +539,13 @@ fn step_overlay_setting(
             apply_fps_index(&mut cfg, next);
         }
         "overlay.dynamic-governor" => {
-            let cur = dynamic_governor_index(&cfg.dynamic_profile);
-            let next = wrap_step(cur, DYNAMIC_GOVERNOR_LABELS.len(), delta);
-            apply_dynamic_governor_index(&mut cfg, next);
+            // Disabled until #211 wires a live runtime governor (#398, Rule 15).
+            return;
         }
         "overlay.menu-brightness" => {
+            if !ui.global::<boxon_ui::Mode>().get_hdr() {
+                return;
+            }
             let cur = ui_nits_index(cfg.ui_nits);
             let next = wrap_step(cur, UI_NITS_LABELS.len(), delta);
             apply_ui_nits_index(&mut cfg, next);
@@ -1121,9 +1136,9 @@ pub fn render_snapshot_to_shm(
             let mut renderer = OverlayRenderer::new(w, h).map_err(|e| e.to_string())?;
             renderer.set_hdr(hdr);
             let title_text = if title_name.trim().is_empty() {
-                "Paused".to_owned()
+                "Quick Menu".to_owned()
             } else {
-                format!("Paused · {title_name}")
+                format!("Quick Menu · {title_name}")
             };
             renderer
                 .ui()
@@ -1232,9 +1247,9 @@ fn run_overlay_worker(
     };
     renderer.set_hdr(cur_hdr);
     let title_text = if title_name.trim().is_empty() {
-        "Paused".to_owned()
+        "Quick Menu".to_owned()
     } else {
-        format!("Paused · {title_name}")
+        format!("Quick Menu · {title_name}")
     };
     renderer
         .ui()
@@ -1298,6 +1313,8 @@ fn run_overlay_worker(
         if hdr != cur_hdr {
             cur_hdr = hdr;
             renderer.set_hdr(cur_hdr);
+            refresh_overlay_models(renderer.ui(), &core, &title_name);
+            nav_dirty.set(true);
         }
 
         let mut toggled = false;
@@ -1802,6 +1819,34 @@ mod tests {
         ));
         assert!(ctrl.is_stop_requested());
         assert!(armed.get().is_none(), "fallback fires once and disarms");
+    }
+
+    #[test]
+    fn overlay_controls_disable_unwired_governor_and_sdr_brightness_398() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = AppCore::new_with_dirs(dir.path().to_path_buf(), true);
+
+        let (sdr_items, _, _) = build_overlay_items(&core, false);
+        let gov = sdr_items
+            .iter()
+            .find(|i| i.id.as_str() == "overlay.dynamic-governor")
+            .expect("governor row");
+        assert!(gov.disabled, "unwired dynamic governor must be disabled (#398)");
+        assert!(!gov.disabled_reason.is_empty());
+
+        let bright_sdr = sdr_items
+            .iter()
+            .find(|i| i.id.as_str() == "overlay.menu-brightness")
+            .expect("brightness row in SDR");
+        assert!(bright_sdr.disabled, "menu brightness must be disabled in SDR (#398)");
+        assert_eq!(bright_sdr.disabled_reason.as_str(), "HDR only");
+
+        let (hdr_items, _, _) = build_overlay_items(&core, true);
+        let bright_hdr = hdr_items
+            .iter()
+            .find(|i| i.id.as_str() == "overlay.menu-brightness")
+            .expect("brightness row in HDR");
+        assert!(!bright_hdr.disabled, "menu brightness must be enabled in HDR (#398)");
     }
 
     #[test]

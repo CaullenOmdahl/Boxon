@@ -219,12 +219,15 @@ pub fn tune_sections(opts: TuneOptions) -> Vec<SettingSection> {
             &["Console default", "Sharp spatial (RCAS)", "Bilinear"],
             0,
         ),
-        selector(
-            "tune.dynamic-governor",
-            "Dynamic governor",
-            "Automatically adjusts render scale and FSR to hold a target frame rate.",
-            &["Off", "Target 30 FPS", "Target 45 FPS", "Target 60 FPS"],
-            0,
+        disabled(
+            selector(
+                "tune.dynamic-governor",
+                "Dynamic governor",
+                "Automatically adjusts render scale and FSR to hold a target frame rate.",
+                &["Off", "Target 30 FPS", "Target 45 FPS", "Target 60 FPS"],
+                0,
+            ),
+            "Unavailable — dynamic governor is not wired to runtime yet (#211).",
         ),
         toggle(
             "tune.ray-tracing",
@@ -659,12 +662,15 @@ pub fn overlay_items() -> Vec<SettingItem> {
             ],
             5,
         ),
-        selector(
-            "overlay.dynamic-governor",
-            "Dynamic governor",
-            "Auto-adjusts render scale and FSR to hold target FPS.",
-            &["Off", "Target 30 FPS", "Target 45 FPS", "Target 60 FPS"],
-            0,
+        disabled(
+            selector(
+                "overlay.dynamic-governor",
+                "Dynamic governor",
+                "Auto-adjusts render scale and FSR to hold target FPS.",
+                &["Off", "Target 30 FPS", "Target 45 FPS", "Target 60 FPS"],
+                0,
+            ),
+            "Unavailable — dynamic governor is not wired to runtime yet (#211).",
         ),
         selector(
             "overlay.menu-brightness",
