@@ -265,6 +265,9 @@ pub struct GpuInfo {
     pub uuid: [u8; 16],
     /// Bytes of the largest DEVICE_LOCAL heap (VRAM; the carve-out on most integrated GPUs).
     pub local_heap: u64,
+    /// Effective GPU memory pool in bytes (`#362`): equals `local_heap` on discrete GPUs, and
+    /// combines carve-out + largest non-`DEVICE_LOCAL` GTT heap on multi-heap UMA APUs.
+    pub effective_budget: u64,
     pub caps: Caps,
 }
 
@@ -546,10 +549,13 @@ fn report_json(devs: &[GpuInfo], raw: Option<&str>, sel: Option<&Selector>, need
         let missing: Vec<String> = g.caps.missing(needs).into_iter().map(Cow::into_owned).collect();
         let warnings: Vec<String> = g.warnings().into_iter().map(str::to_owned).collect();
         // "able": the launcher's "usable" (apps/boxon-gui gpu.rs); "rebar" and "warnings" are non-fatal.
+        // INVARIANT (#362): `effective_budget_bytes` mirrors `effective_gpu_budget` so `boxon-gui`
+        // auto-tune sees the full UMA unified pool on integrated APUs instead of only the BIOS
+        // carve-out, while discrete GPUs keep `effective_budget_bytes == local_heap_bytes`.
         format!(
-            "{{\"name\":{},\"type\":{},\"vendor_id\":\"{:04x}\",\"device_id\":\"{:04x}\",\"driver\":{},\"pci\":{},\"uuid\":\"{}\",\"local_heap_bytes\":{},\"select_with\":{},\"able\":{},\"missing\":{},\"rebar\":{},\"warnings\":{},\"vrs\":{}}}",
+            "{{\"name\":{},\"type\":{},\"vendor_id\":\"{:04x}\",\"device_id\":\"{:04x}\",\"driver\":{},\"pci\":{},\"uuid\":\"{}\",\"local_heap_bytes\":{},\"effective_budget_bytes\":{},\"select_with\":{},\"able\":{},\"missing\":{},\"rebar\":{},\"warnings\":{},\"vrs\":{}}}",
             js(&g.name), js(g.kind.name()), g.vendor_id, g.device_id, js(&g.driver), opt(g.pci.map(|p| p.to_string())),
-            uuid_text(&g.uuid), g.local_heap, js(&g.selector().to_string()), missing.is_empty(), list(&missing), g.caps.rebar, list(&warnings), g.caps.fragment_shading_rate,
+            uuid_text(&g.uuid), g.local_heap, g.effective_budget, js(&g.selector().to_string()), missing.is_empty(), list(&missing), g.caps.rebar, list(&warnings), g.caps.fragment_shading_rate,
         )
     }).collect();
     let (chosen, why, error, unmatched) = match choice {
@@ -613,6 +619,7 @@ pub unsafe fn describe(instance: &ash::Instance, pdev: vk::PhysicalDevice) -> Gp
     let mp = instance.get_physical_device_memory_properties(pdev);
     let local_heap = largest_device_local_heap(&mp).map_or(0, |h| mp.memory_heaps[h as usize].size);
     let kind = GpuType::of(props.device_type);
+    let effective_budget = effective_gpu_budget(&mp, None, kind).map_or(local_heap, |(_, b)| b.heap_size);
     let subgroup = SubgroupLimits::query(instance, pdev);
     let has_export = has(ash::khr::external_memory_fd::NAME) && has(ash::ext::external_memory_dma_buf::NAME);
     // Software rasterizers are never the engine's device by default and their exports prove nothing.
@@ -627,6 +634,7 @@ pub unsafe fn describe(instance: &ash::Instance, pdev: vk::PhysicalDevice) -> Gp
         pci: has_pci.then_some(PciAddr { domain: pci.pci_domain, bus: pci.pci_bus as u8, device: pci.pci_device as u8, function: pci.pci_function as u8 }),
         uuid: id.device_uuid,
         local_heap,
+        effective_budget,
         caps: Caps {
             vulkan_1_3: props.api_version >= vk::API_VERSION_1_3,
             graphics_queue: qfs.iter().any(|q| q.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)),
@@ -970,7 +978,7 @@ mod tests {
     fn gpu(name: &str, kind: GpuType, bus: u8, caps: Caps) -> GpuInfo {
         GpuInfo {
             name: name.into(), kind, vendor_id: 0x1002, device_id: 0x7550, driver: "radv".into(),
-            pci: Some(pci(bus)), uuid: [bus; 16], local_heap: 16 << 30, caps,
+            pci: Some(pci(bus)), uuid: [bus; 16], local_heap: 16 << 30, effective_budget: 16 << 30, caps,
         }
     }
     const NO_SPARSE: Caps = Caps { sparse: false, ..Caps::ALL };
@@ -1460,5 +1468,25 @@ mod tests {
         assert_eq!(line_uma.heap_budget, 480 * m + 28 * g);
         let line_disc = physical_line_budget_for(&radv_apu, Some(&bud), 0, GpuType::Discrete);
         assert_eq!(line_disc.heap_budget, 480 * m);
+    }
+
+    /// `#362`: `report_json` emits `effective_budget_bytes` alongside `local_heap_bytes`.
+    #[test]
+    fn json_report_emits_effective_budget_bytes_for_uma_and_discrete_362() {
+        let mut apu = gpu("Radeon 8060S", GpuType::Integrated, 0xc5, Caps::ALL);
+        apu.local_heap = 512 * crate::MIB;
+        apu.effective_budget = 512 * crate::MIB + 48 * crate::GIB;
+        let disc = gpu("RX 6800", GpuType::Discrete, 0x0b, Caps::ALL);
+        let devs = [apu, disc];
+        let json = report(&devs, None, LIVE, &[], true);
+        assert!(json.contains(&format!("\"local_heap_bytes\":{}", 512 * crate::MIB)), "{json}");
+        assert!(
+            json.contains(&format!("\"effective_budget_bytes\":{}", 512 * crate::MIB + 48 * crate::GIB)),
+            "{json}"
+        );
+        assert!(
+            json.contains(&format!("\"effective_budget_bytes\":{}", 16u64 << 30)),
+            "{json}"
+        );
     }
 }
