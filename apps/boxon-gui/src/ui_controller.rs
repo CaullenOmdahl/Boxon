@@ -687,6 +687,9 @@ impl ControllerState {
             UiMsg::Session(SessionEvent::GameStarted) => {
                 self.gamepad.set_suspended(true);
                 if !self.headless_test_mode {
+                    // INVARIANT (#339): `main` runs `slint::run_event_loop_until_quit()` so hiding
+                    // the window keeps `boxon-gui`, `ProcessSupervisor`, and `overlay_worker`
+                    // alive until `SessionEvent::GameFinished` calls `app.show()`.
                     let _ = app.hide();
                 }
             }
@@ -698,6 +701,7 @@ impl ControllerState {
                     let _ = app.show();
                 }
                 self.sync_all(&app);
+                let auto_opened = report.as_ref().is_some_and(|r| r.auto_prompt);
                 if let Some(rep) = report
                     && rep.auto_prompt
                 {
@@ -708,6 +712,22 @@ impl ControllerState {
                         rep.reason
                     )));
                     self.open_sheet(&app, SheetKind::ReportProblem);
+                }
+                let failed_err = if !auto_opened {
+                    match *self
+                        .core
+                        .launch_state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                    {
+                        LaunchStatus::Failed(ref err) => Some(err.clone()),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(err) = failed_err {
+                    self.show_toast(&app, &format!("Launch failed: {err}"), None);
                 }
             }
             UiMsg::Session(SessionEvent::Notice { tone, message }) => {
@@ -3140,8 +3160,14 @@ impl ControllerState {
                         self.show_toast(app, "Restart queued (headless).", None);
                         return;
                     }
-                    if let Err(e) = relaunch_launcher_pure() {
-                        self.show_toast(app, &format!("Could not relaunch: {e}"), None);
+                    match relaunch_launcher_pure() {
+                        Ok(()) => {
+                            self.core.stop_active();
+                            let _ = slint::quit_event_loop();
+                        }
+                        Err(e) => {
+                            self.show_toast(app, &format!("Could not relaunch: {e}"), None);
+                        }
                     }
                 } else {
                     self.spawn_update_install(app);

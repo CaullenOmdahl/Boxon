@@ -6,7 +6,9 @@
 //!   `--help`, with automatic Leanback detection under Gamescope / Steam Gamepad UI sessions.
 //! * Cleans up any leftover self-update `.old` executable via [`updater::cleanup_stale_old_exe`].
 //! * Owns the shared [`backend::AppCore`], constructs the native [`boxon_ui::BoxonApp`] window,
-//!   attaches [`ui_controller::GuiController`], and enters Slint's main event loop.
+//!   attaches [`ui_controller::GuiController`], installs an explicit close-request handler, and
+//!   drives [`slint::run_event_loop_until_quit`] so hiding the launcher window on
+//!   [`backend::SessionEvent::GameStarted`] keeps the supervisor and Quick Menu alive while playing.
 //!
 //! # Threading
 //!
@@ -84,6 +86,25 @@ fn print_help() {
     );
 }
 
+/// Wires OS window-close requests (`X`, `Alt+F4`, compositor close) to stop any active
+/// warm/game session and quit the event loop.
+///
+/// INVARIANT (#339): `main` runs [`slint::run_event_loop_until_quit`] so programmatic
+/// `app.hide()` on `SessionEvent::GameStarted` keeps `boxon-gui` (and `ProcessSupervisor` +
+/// `overlay_worker`) alive while the game runs. Only explicit window-close requests or
+/// self-update restarts may terminate the event loop.
+fn install_window_close_handler(
+    app: &BoxonApp,
+    core: Arc<backend::AppCore>,
+    mut on_quit: impl FnMut() + 'static,
+) {
+    app.window().on_close_requested(move || {
+        core.stop_active();
+        on_quit();
+        slint::CloseRequestResponse::HideWindow
+    });
+}
+
 fn main() {
     let action = match parse_cli_action(std::env::args().skip(1), |k| std::env::var(k).ok()) {
         Ok(a) => a,
@@ -116,8 +137,11 @@ fn main() {
         }
     };
     let _controller = ui_controller::GuiController::attach(&app, Arc::clone(&core), initial_shell);
+    install_window_close_handler(&app, Arc::clone(&core), || {
+        let _ = slint::quit_event_loop();
+    });
 
-    if let Err(err) = app.run() {
+    if let Err(err) = app.show().and_then(|()| slint::run_event_loop_until_quit()) {
         eprintln!("Boxon UI exited with error: {err}");
         std::process::exit(1);
     }
@@ -171,5 +195,51 @@ mod tests {
             CliAction::Run(Some(Shell::Desktop))
         ));
         assert!(parse_cli_action(["--bogus-flag"], empty_env).is_err());
+    }
+
+    #[test]
+    fn window_close_handler_stops_active_session_and_quits_only_on_os_close() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        boxon_ui::overlay_host::install_headless_platform();
+        let (app, window) =
+            boxon_ui::overlay_host::headless_window(BoxonApp::new).expect("headless BoxonApp");
+        let temp = tempfile::tempdir().expect("tempdir");
+        let core = Arc::new(backend::AppCore::new_with_dirs(
+            temp.path().to_path_buf(),
+            true,
+        ));
+        core.launch_ctrl.reset();
+
+        let quits = Rc::new(Cell::new(0usize));
+        let quits_cb = Rc::clone(&quits);
+        install_window_close_handler(&app, Arc::clone(&core), move || {
+            quits_cb.set(quits_cb.get() + 1);
+        });
+
+        app.show().expect("show window");
+        app.hide().expect("hide window during active session");
+        app.show().expect("restore window after session");
+        assert_eq!(
+            quits.get(),
+            0,
+            "programmatic hide()/show() must never invoke the quit handler"
+        );
+        assert!(
+            !core.launch_ctrl.is_stop_requested(),
+            "programmatic hide()/show() must not stop the active session"
+        );
+
+        window.dispatch_event(slint::platform::WindowEvent::CloseRequested);
+        assert_eq!(
+            quits.get(),
+            1,
+            "OS CloseRequested must invoke the quit handler"
+        );
+        assert!(
+            core.launch_ctrl.is_stop_requested(),
+            "OS CloseRequested must request stop on the active session"
+        );
     }
 }
