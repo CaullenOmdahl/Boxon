@@ -26,6 +26,10 @@ pub struct OverlayPanel {
     pub y: u32,
     pub w: u32,
     pub h: u32,
+    /// Pixel buffer width in the staging/GPU buffer (equals `w` on 1:1 screens, differs when scaled #400).
+    pub src_w: u32,
+    /// Pixel buffer height in the staging/GPU buffer (equals `h` on 1:1 screens, differs when scaled #400).
+    pub src_h: u32,
     pub game_dim: f32,
     pub ui_nits: f32,
 }
@@ -170,6 +174,8 @@ fn read_panel_from(s: &OverlayShm, dst: &mut Vec<u32>) -> Option<OverlayPanel> {
         y: meta.y,
         w: meta.w,
         h: meta.h,
+        src_w: meta.w,
+        src_h: meta.h,
         game_dim,
         ui_nits,
     })
@@ -286,6 +292,37 @@ impl PanelCache {
     }
 }
 
+/// Computes the swapchain destination rectangle `(dst_x, dst_y, dst_w, dst_h)` for an external
+/// overlay frame on a `(ew, eh)` swapchain (#400).
+///
+/// Full-height right-edge Quick Menu sheets (`meta.y == 0`) that were clamped by `MAX_OVERLAY_PIXELS`
+/// (e.g. 5120x2160, 7680x4320) or minimum layout size (< 640x360) are anchored flush to the
+/// swapchain's right and bottom edges (`dst_x + dst_w == ew`, `dst_y + dst_h == eh`) so `blend.frag`
+/// scales them cleanly instead of misplacing or cropping the panel.
+pub fn destination_rect(
+    meta_x: u32,
+    meta_y: u32,
+    meta_w: u32,
+    meta_h: u32,
+    ew: u32,
+    eh: u32,
+) -> (u32, u32, u32, u32) {
+    if meta_w == 0 || meta_h == 0 || ew == 0 || eh == 0 {
+        return (0, 0, 0, 0);
+    }
+    if meta_y == 0 && (meta_x.saturating_add(meta_w) != ew || meta_h != eh) {
+        let dst_w = ew.saturating_mul(40).div_ceil(100).clamp(1, ew);
+        let dst_h = eh;
+        let dst_x = ew - dst_w;
+        return (dst_x, 0, dst_w, dst_h);
+    }
+    let x = meta_x.min(ew - 1);
+    let y = meta_y.min(eh - 1);
+    let pw = meta_w.min(ew - x);
+    let ph = meta_h.min(eh - y);
+    (x, y, pw, ph)
+}
+
 fn crop_meta_into(
     meta: OverlayFrameMeta,
     ew: u32,
@@ -296,28 +333,20 @@ fn crop_meta_into(
     if meta.w == 0 || meta.h == 0 || ew == 0 || eh == 0 {
         return None;
     }
-    let x = meta.x.min(ew - 1);
-    let y = meta.y.min(eh - 1);
-    let pw = meta.w.min(ew - x);
-    let ph = meta.h.min(eh - y);
-    if pw == 0 || ph == 0 {
-        return None;
-    }
     let need_src = (meta.w as usize).checked_mul(meta.h as usize)?;
     if src.len() < need_src {
         return None;
     }
-    let out_len = (pw as usize).checked_mul(ph as usize)?;
-    dst.clear();
-    dst.reserve(out_len);
-    if pw == meta.w {
-        dst.extend_from_slice(&src[..out_len]);
-    } else {
-        for row in 0..ph as usize {
-            let row_start = row * meta.w as usize;
-            dst.extend_from_slice(&src[row_start..row_start + pw as usize]);
-        }
+    // INVARIANT (#400): Anchor Quick Menu sheets flush to the right/bottom swapchain edges and
+    // retain full uncropped source pixels whenever the worker clamped above MAX_OVERLAY_PIXELS
+    // or below 640x360; `blend.frag` scales `(src_w, src_h)` into `(x, y, w, h)`.
+    let (x, y, pw, ph) = destination_rect(meta.x, meta.y, meta.w, meta.h, ew, eh);
+    if pw == 0 || ph == 0 {
+        return None;
     }
+    dst.clear();
+    dst.reserve(need_src);
+    dst.extend_from_slice(&src[..need_src]);
     let game_dim = if meta.game_dim.is_finite() {
         meta.game_dim.clamp(0.0, 1.0)
     } else {
@@ -333,6 +362,8 @@ fn crop_meta_into(
         y,
         w: pw,
         h: ph,
+        src_w: meta.w,
+        src_h: meta.h,
         game_dim,
         ui_nits,
     })
@@ -545,5 +576,30 @@ mod tests {
         assert_eq!(last_seen, 2);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn destination_rect_anchors_5k_8k_and_small_windows_to_screen_edges_400() {
+        // 5120x2160 clamped by worker to (2944, 0, 1963, 2070) must land flush to right & bottom.
+        let (x5, y5, w5, h5) = destination_rect(2944, 0, 1963, 2070, 5120, 2160);
+        assert_eq!(x5 + w5, 5120);
+        assert_eq!(y5 + h5, 2160);
+        assert_eq!((x5, y5, w5, h5), (3072, 0, 2048, 2160));
+
+        // 7680x4320 (8K) clamped by worker must land flush to right & bottom.
+        let (x8, y8, w8, h8) = destination_rect(2937, 0, 1958, 2065, 7680, 4320);
+        assert_eq!(x8 + w8, 7680);
+        assert_eq!(y8 + h8, 4320);
+        assert_eq!((x8, y8, w8, h8), (4608, 0, 3072, 4320));
+
+        // Small window (< 640x360) where worker rendered 640x360 logical -> (384, 0, 256, 360).
+        let (xs, ys, ws, hs) = destination_rect(384, 0, 256, 360, 480, 270);
+        assert_eq!(xs + ws, 480);
+        assert_eq!(ys + hs, 270);
+        assert_eq!((xs, ys, ws, hs), (288, 0, 192, 270));
+
+        // Normal 1:1 screens remain exact.
+        assert_eq!(destination_rect(768, 0, 512, 800, 1280, 800), (768, 0, 512, 800));
+        assert_eq!(destination_rect(2304, 0, 1536, 2160, 3840, 2160), (2304, 0, 1536, 2160));
     }
 }

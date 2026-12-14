@@ -746,13 +746,14 @@ impl Presenter {
                         self.ext_menu_uploaded_seq = seq;
                         self.ext_menu_uploaded_extent = (ew, eh);
                     }
-                    bl.record_with_pq_white(
+                    bl.record_scaled_with_pq_white(
                         cb,
                         idx,
                         dst,
                         (ew, eh),
                         ext_b.addr,
                         (panel.x, panel.y, panel.w, panel.h),
+                        (panel.src_w, panel.src_h),
                         menu_pq_override,
                     );
                 }

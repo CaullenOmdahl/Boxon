@@ -20,6 +20,8 @@ struct Push {
     origin: [i32; 2],
     width: u32,
     pq_white: f32,
+    inv_scale: [f32; 2],
+    src_max: [u32; 2],
 }
 
 pub struct Blend {
@@ -122,6 +124,38 @@ impl Blend {
         (x, y, pw, ph): (u32, u32, u32, u32),
         pq_white_override: Option<f32>,
     ) {
+        // SAFETY: 1:1 source-to-destination blend forwarded to `record_scaled_with_pq_white`.
+        unsafe {
+            self.record_scaled_with_pq_white(
+                cb,
+                idx,
+                dst,
+                (ew, eh),
+                addr,
+                (x, y, pw, ph),
+                (pw, ph),
+                pq_white_override,
+            );
+        }
+    }
+
+    /// Like [`Blend::record_with_pq_white`], scaling a `(src_w, src_h)` premultiplied RGBA8 panel
+    /// buffer into destination rectangle `(x, y, pw, ph)` on swapchain `(ew, eh)` (#400).
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn record_scaled_with_pq_white(
+        &self,
+        cb: vk::CommandBuffer,
+        idx: usize,
+        dst: vk::Image,
+        (ew, eh): (u32, u32),
+        addr: u64,
+        (x, y, pw, ph): (u32, u32, u32, u32),
+        (src_w, src_h): (u32, u32),
+        pq_white_override: Option<f32>,
+    ) {
+        if pw == 0 || ph == 0 || src_w == 0 || src_h == 0 || ew == 0 || eh == 0 {
+            return;
+        }
         let d = &self.dev;
         let range = super::color_range();
         let to_att = vk::ImageMemoryBarrier::default()
@@ -149,12 +183,19 @@ impl Blend {
         } else {
             0.0
         };
+        let inv_scale = if src_w == pw && src_h == ph {
+            [1.0, 1.0]
+        } else {
+            [src_w as f32 / pw as f32, src_h as f32 / ph as f32]
+        };
         let push = Push {
             rect: [ndc(x, ew), ndc(y, eh), ndc(x + pw, ew), ndc(y + ph, eh)],
             addr: [addr as u32, (addr >> 32) as u32],
             origin: [x as i32, y as i32],
-            width: pw,
+            width: src_w,
             pq_white: eff_pq_white,
+            inv_scale,
+            src_max: [src_w.saturating_sub(1), src_h.saturating_sub(1)],
         };
         // SAFETY: `Push` is repr(C), plain data.
         let bytes = unsafe { std::slice::from_raw_parts((&push as *const Push).cast::<u8>(), std::mem::size_of::<Push>()) };
