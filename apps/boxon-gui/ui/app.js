@@ -2580,19 +2580,22 @@ async function openReportModal(opts = {}) {
   await refreshReportDraft({ resetText: true });
 }
 
-async function refreshReportDraft({ resetText = false } = {}) {
+async function refreshReportDraft({ resetText = false, preserveSavedKind = false } = {}) {
   const m = state.reportModal;
   m.loading = true;
   m.error = "";
   renderReportModal();
   try {
     const draft = await invoke("prepare_telemetry_report", {
-      kind: m.kind,
+      kind: preserveSavedKind && m.localReportId ? null : m.kind,
       includeVkLog: m.includeVkLog,
       includeSessionLog: m.includeSessionLog,
       localReportId: m.localReportId || null,
     });
     m.draft = draft;
+    if (preserveSavedKind && draft.report?.kind) {
+      m.kind = draft.report.kind;
+    }
     if (resetText || !m.summary.trim()) {
       m.summary = draft.report?.summary || "";
     }
@@ -2719,7 +2722,7 @@ function renderReportModal() {
     selLocal.onchange = () => {
       m.localReportId = selLocal.value;
       m.submitted = null;
-      refreshReportDraft({ resetText: true });
+      refreshReportDraft({ resetText: true, preserveSavedKind: Boolean(selLocal.value) });
     };
   }
   const selKind = modal.querySelector("#sel-report-kind");
@@ -2758,8 +2761,24 @@ function renderReportModal() {
       addToast("ok", "Copied:", `Report ID ${m.submitted.report_id} copied.`);
     };
   }
-  modal.querySelector("#btn-report-github").onclick = () => {
-    invoke("open_url", { url: ghUrl }).catch((e) => addToast("fault", "Open URL failed:", e));
+  modal.querySelector("#btn-report-github").onclick = async () => {
+    try {
+      let url = m.submitted?.github_issue_url;
+      if (!url) {
+        const fresh = await invoke("prepare_telemetry_report", {
+          kind: m.kind,
+          summary: m.summary,
+          userNotes: m.userNotes,
+          includeVkLog: m.includeVkLog,
+          includeSessionLog: m.includeSessionLog,
+          localReportId: m.localReportId || null,
+        });
+        url = fresh?.github_issue_url || ghUrl;
+      }
+      await invoke("open_url", { url });
+    } catch (e) {
+      addToast("fault", "Open URL failed:", e);
+    }
   };
   modal.querySelector("#btn-report-export").onclick = async () => {
     const picked = await invoke("pick_directory", { title: "Choose Report Bundle Export Folder", startDir: state.config?.data_dir || "" });

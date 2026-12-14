@@ -245,6 +245,8 @@ pub(crate) fn capture_session_report(
 pub async fn prepare_telemetry_report(
     state: State<'_, AppState>,
     kind: Option<String>,
+    summary: Option<String>,
+    user_notes: Option<String>,
     include_vk_log: Option<bool>,
     include_session_log: Option<bool>,
     local_report_id: Option<String>,
@@ -256,6 +258,8 @@ pub async fn prepare_telemetry_report(
             &snap,
             &data_dir,
             kind.as_deref(),
+            summary.as_deref(),
+            user_notes.as_deref(),
             include_vk_log.unwrap_or(true),
             include_session_log.unwrap_or(true),
             local_report_id.as_deref(),
@@ -277,7 +281,7 @@ pub async fn submit_telemetry_report(
 ) -> Result<SubmitReportResult, String> {
     let snap = snapshot_app_state(&state);
     let data_dir = resolve_reports_base_dir(&snap.cfg);
-    let endpoint = resolve_endpoint(&snap.cfg);
+    let endpoint = validate_telemetry_endpoint(&snap.cfg.telemetry_endpoint)?;
     let report = tauri::async_runtime::spawn_blocking(move || {
         finalize_report_sync(
             &snap,
@@ -361,13 +365,22 @@ fn resolve_reports_base_dir(cfg: &GlobalConfig) -> PathBuf {
     }
 }
 
-pub fn resolve_endpoint(cfg: &GlobalConfig) -> String {
-    let custom = cfg.telemetry_endpoint.trim();
+/// Validates an optional telemetry endpoint override, requiring `https://` when set (`#326`).
+pub fn validate_telemetry_endpoint(raw: &str) -> Result<String, String> {
+    let custom = raw.trim();
     if custom.is_empty() {
-        DEFAULT_TELEMETRY_ENDPOINT.to_owned()
-    } else {
-        custom.to_owned()
+        return Ok(DEFAULT_TELEMETRY_ENDPOINT.to_owned());
     }
+    if !custom.starts_with("https://") || custom.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("Telemetry endpoint override must be a valid https:// URL.".to_owned());
+    }
+    Ok(custom.to_owned())
+}
+
+pub fn resolve_endpoint(cfg: &GlobalConfig) -> String {
+    validate_telemetry_endpoint(&cfg.telemetry_endpoint)
+        .unwrap_or_else(|_| DEFAULT_TELEMETRY_ENDPOINT.to_owned())
 }
 
 fn reports_dir(data_dir: &Path) -> PathBuf {
@@ -418,18 +431,21 @@ fn active_user_name() -> Option<String> {
         .filter(|s| !s.trim().is_empty())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_draft_sync(
     snap: &CaptureSnapshot,
     data_dir: &Path,
     kind_opt: Option<&str>,
+    summary_opt: Option<&str>,
+    user_notes_opt: Option<&str>,
     include_vk_log: bool,
     include_session_log: bool,
     local_report_id: Option<&str>,
 ) -> Result<ReportDraftDto, String> {
+    let extras = collect_redaction_tokens(snap);
     let mut report = if let Some(id) = local_report_id.map(str::trim).filter(|s| !s.is_empty()) {
         load_local_report(&reports_dir(data_dir), id)?
     } else {
-        let extras = collect_redaction_tokens(snap);
         let default_kind = kind_opt
             .map(normalize_kind)
             .unwrap_or_else(|| match &snap.launch_status {
@@ -450,6 +466,18 @@ fn build_draft_sync(
     };
     if let Some(k) = kind_opt {
         report.kind = normalize_kind(k);
+    }
+    let home = active_user_home();
+    let user = active_user_name();
+    if let Some(s) = summary_opt {
+        let clean = sanitize_telemetry_text(s.trim(), home.as_deref(), user.as_deref(), &extras);
+        if !clean.is_empty() {
+            report.summary = truncate_chars(&clean, 2000);
+        }
+    }
+    if let Some(n) = user_notes_opt {
+        let clean = sanitize_telemetry_text(n.trim(), home.as_deref(), user.as_deref(), &extras);
+        report.user_notes = truncate_chars(&clean, 8000);
     }
     if !include_vk_log {
         report.logs.vk_log = None;
@@ -1022,8 +1050,8 @@ pub fn parse_vk_log_metrics(vk_log: &str, frametimes_csv: Option<&str>) -> Sessi
             let tail_mean_ms =
                 dts[dts.len() - tail_count..].iter().sum::<f64>() / tail_count as f64;
             m.fps_p50 = Some((1000.0 / p50_ms * 10.0).round() / 10.0);
-            m.fps_p95 = Some((p95_ms * 100.0).round() / 100.0);
-            m.fps_p99 = Some((p99_ms * 100.0).round() / 100.0);
+            m.fps_p95 = Some((1000.0 / p95_ms * 10.0).round() / 10.0);
+            m.fps_p99 = Some((1000.0 / p99_ms * 10.0).round() / 10.0);
             m.fps_1pct_low = Some((1000.0 / tail_mean_ms * 10.0).round() / 10.0);
         }
     }
@@ -1402,7 +1430,12 @@ fn read_tail_text(path: &Path, max_bytes: usize) -> Option<String> {
         return None;
     }
     let slice = if bytes.len() > max_bytes {
-        &bytes[bytes.len() - max_bytes..]
+        let tail = &bytes[bytes.len() - max_bytes..];
+        // Drop any partial leading line so CSV/log parsers never see a truncated token (#326).
+        match tail.iter().position(|&b| b == b'\n') {
+            Some(nl) if nl + 1 < tail.len() => &tail[nl + 1..],
+            _ => tail,
+        }
     } else {
         &bytes[..]
     };
@@ -1504,7 +1537,74 @@ vkback live: 32.4 fps, 30.9 ms/frame median | lists run 100 dropped 2 | presents
         assert_eq!(m.unresolved_targets, Some(1));
         assert_eq!(m.frames, Some(4));
         assert!(m.fps_mean.unwrap() > 28.0 && m.fps_p50.unwrap() > 29.0);
+        // p95 and p99 are stored in FPS (1000 / ms), not raw milliseconds (#326).
+        assert_eq!(m.fps_p95, Some(25.0));
+        assert_eq!(m.fps_p99, Some(25.0));
         assert!(m.fps_1pct_low.unwrap() <= m.fps_mean.unwrap());
+    }
+
+    #[test]
+    fn read_tail_text_drops_partial_leading_line_when_truncated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("frames.csv");
+        std::fs::write(&p, "0.016,16.6\n0.033,33.3\n0.066,31.2\n").unwrap();
+        // Tail of 16 bytes lands mid-line inside `0.033,33.3\n`; must skip to `0.066,31.2\n`.
+        let tail = read_tail_text(&p, 16).unwrap();
+        assert_eq!(tail, "0.066,31.2\n");
+    }
+
+    #[test]
+    fn validate_telemetry_endpoint_requires_https_when_overridden() {
+        assert_eq!(
+            validate_telemetry_endpoint("").unwrap(),
+            DEFAULT_TELEMETRY_ENDPOINT
+        );
+        assert_eq!(
+            validate_telemetry_endpoint("  https://telemetry.example.org/v1/reports  ").unwrap(),
+            "https://telemetry.example.org/v1/reports"
+        );
+        assert!(validate_telemetry_endpoint("http://insecure.example.org/v1/reports").is_err());
+        assert!(validate_telemetry_endpoint("https://bad url.example.org").is_err());
+    }
+
+    #[test]
+    fn build_draft_preserves_saved_kind_and_applies_live_edits_to_github_url() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let saved = sample_test_report("saved01");
+        assert_eq!(saved.kind, "crash");
+        save_local_report(&data_dir, &saved).unwrap();
+
+        let snap = CaptureSnapshot {
+            cfg: GlobalConfig::default(),
+            library: DiscoveryReport::default(),
+            hw: HardwareReport {
+                gpus: Vec::new(),
+                selected_gpu: None,
+                checks: Vec::new(),
+                hdr10: None,
+            },
+            launch_status: LaunchStatus::Idle,
+            session_logs: Vec::new(),
+        };
+
+        // Selecting a saved report without overriding `kind` preserves `"crash"` (#326).
+        let draft = build_draft_sync(
+            &snap,
+            &data_dir,
+            None,
+            Some("Edited crash summary"),
+            Some("Step 1: boot title"),
+            true,
+            true,
+            Some("saved01"),
+        )
+        .unwrap();
+        assert_eq!(draft.report.kind, "crash");
+        assert_eq!(draft.report.summary, "Edited crash summary");
+        assert_eq!(draft.report.user_notes, "Step 1: boot title");
+        assert!(draft.github_issue_url.contains("Edited+crash+summary"));
+        assert!(draft.github_issue_url.contains("Step+1%3A+boot+title"));
     }
 
     #[test]
